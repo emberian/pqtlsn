@@ -1,0 +1,14 @@
+/target/
+**/target/
+/.lake/
+**/.lake/
+*.olean*
+*.ilean*
+*.trace
+*.pid
+*.log
+*.tmp
+.DS_Store
+.claude/
+.gemini/
+.agy/

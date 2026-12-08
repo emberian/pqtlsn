@@ -1,0 +1,10 @@
+[package]
+name = "pqtlsn-tls"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+pqtlsn-crypto = { path = "../pqtlsn-crypto" }
+pqtlsn-mpc = { path = "../pqtlsn-mpc" }
