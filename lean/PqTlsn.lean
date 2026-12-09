@@ -11,3 +11,5 @@ import PqTlsn.Circuit.Kdf
 import PqTlsn.Circuit.Handshake
 import PqTlsn.Circuit.ModArith
 import PqTlsn.Circuit.Arith
+import PqTlsn.Circuit.KeyUpdate
+import PqTlsn.Circuit.Text

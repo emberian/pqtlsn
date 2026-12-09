@@ -6,8 +6,10 @@ import PqTlsn.Circuit.ChaCha20
 import PqTlsn.Circuit.Kdf
 import PqTlsn.Circuit.Handshake
 import PqTlsn.Circuit.Arith
+import PqTlsn.Circuit.KeyUpdate
+import PqTlsn.Circuit.Text
 
-open PqTlsn.Circuit.XorAnd PqTlsn.Circuit.Prog
+open PqTlsn.Circuit.XorAnd PqTlsn.Circuit.Prog PqTlsn.Circuit.Text
 
 /-! `pqtlsn-circuit-emit emit DIR` | `pqtlsn-circuit-emit check DIR`
 
@@ -45,9 +47,10 @@ def artifacts : List (String × Circuit × String) :=
    ("printable_ascii", PqTlsn.Circuit.Arith.printableCircuit, "PqTlsn.Circuit.Arith.printable_circuit_eval"),
    ("cbd2_count", PqTlsn.Circuit.Arith.cbdCountCircuit, "PqTlsn.Circuit.Arith.cbdCount_circuit_eval")]
 
-/-- Programs of calls to the circuits above (`DIR/<name>.prog`, `PqTlsn.Circuit.Prog.renderProg`). -/
+/-- Programs of calls to the circuits above (`DIR/<name>.prog`, `PqTlsn.Circuit.Text.renderProg`). -/
 def programs : List (String × Prog × String) :=
-  [("app_keys_sha256", PqTlsn.Circuit.Kdf.appKeysProg, "PqTlsn.Circuit.Kdf.appKeys_eval")] ++
+  [("app_keys_sha256", PqTlsn.Circuit.Kdf.appKeysProg, "PqTlsn.Circuit.Kdf.appKeys_eval"),
+   ("key_update_sha256", PqTlsn.Circuit.KeyUpdate.keyUpdateProg, "PqTlsn.Circuit.KeyUpdate.keyUpdate_eval")] ++
   ([(4, 1), (5, 1), (4, 2), (5, 3), (5, 4)].map fun (k, n) =>
     (s!"handshake_mlkem_sha256_n{n + 1}_k{k + 2}", PqTlsn.Circuit.Handshake.hsProg k n,
       "PqTlsn.Circuit.Handshake.handshake_eval"))
@@ -68,16 +71,33 @@ def main (args : List String) : IO UInt32 := do
       IO.println s!"{dir}/{name}.prog  ({P.calls.length} calls; {thm})"
     return 0
   | ["check", dir] =>
+    -- Each committed file must be byte-identical to the re-emitted text and must parse
+    -- (`parseCircuit`, `parseProg`, whose round trips are `parse_renderCircuit` and
+    -- `parse_renderProg`) to the Lean term its theorem is about; each call of a program must
+    -- name an artifact whose circuit is the call's callee.
     let mut ok := true
     for (name, C, _) in artifacts do
       let path := s!"{dir}/{name}.xorand"
-      let same ← try pure ((← IO.FS.readFile path) == renderCircuit C) catch _ => pure false
-      if same && C.Wf then IO.println s!"{path}: matches" else
-        IO.eprintln s!"{path}: does not match the Lean circuit"; ok := false
+      let text ← try pure (some (← IO.FS.readFile path)) catch _ => pure none
+      match text with
+      | none => IO.eprintln s!"{path}: missing"; ok := false
+      | some t =>
+        let same := t == renderCircuit C
+        let parsed := decide (parseCircuit t = some C)
+        if same && parsed && C.Wf then IO.println s!"{path}: matches; parses to the Lean circuit" else
+          IO.eprintln s!"{path}: bytes {same}, parse {parsed}, well-formed {C.Wf}"; ok := false
     for (name, P, _) in programs do
       let path := s!"{dir}/{name}.prog"
-      let same ← try pure ((← IO.FS.readFile path) == renderProg P) catch _ => pure false
-      if same && P.Wf then IO.println s!"{path}: matches" else
-        IO.eprintln s!"{path}: does not match the Lean program"; ok := false
+      let text ← try pure (some (← IO.FS.readFile path)) catch _ => pure none
+      match text with
+      | none => IO.eprintln s!"{path}: missing"; ok := false
+      | some t =>
+        let same := t == renderProg P
+        let parsed := decide (parseProg t = some (skeleton P))
+        let callees := P.calls.all fun c =>
+          (c.name.toList.all fun ch => ch != ' ' && ch != '\n') &&
+            artifacts.any fun (n, C, _) => n == c.name && decide (C = c.callee)
+        if same && parsed && callees && P.Wf then IO.println s!"{path}: matches; parses to the Lean program" else
+          IO.eprintln s!"{path}: bytes {same}, parse {parsed}, callees {callees}, well-formed {P.Wf}"; ok := false
     return if ok then 0 else 1
   | _ => IO.eprintln "usage: pqtlsn-circuit-emit (emit | check) DIR"; return 2

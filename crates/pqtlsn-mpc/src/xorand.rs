@@ -510,11 +510,22 @@ pub enum Program {
     HandshakeN4K7,
     /// 5 parties, 7-bit shares.
     HandshakeN5K7,
+    /// RFC 8446 §7.2 for SHA-256: input a traffic secret (32 bytes), output
+    /// `HKDF-Expand-Label(secret, "traffic upd", "", 32)`. Theorem
+    /// `PqTlsn.Circuit.KeyUpdate.keyUpdate_eval`.
+    KeyUpdateSha256,
 }
 
 impl Program {
-    pub const ALL: [Self; 6] =
-        [Self::AppKeysSha256, Self::HandshakeN2K6, Self::HandshakeN2K7, Self::HandshakeN3K6, Self::HandshakeN4K7, Self::HandshakeN5K7];
+    pub const ALL: [Self; 7] = [
+        Self::AppKeysSha256,
+        Self::HandshakeN2K6,
+        Self::HandshakeN2K7,
+        Self::HandshakeN3K6,
+        Self::HandshakeN4K7,
+        Self::HandshakeN5K7,
+        Self::KeyUpdateSha256,
+    ];
 
     /// The handshake program for `parties` shares rounded to `bits` bits, if one is emitted.
     #[must_use]
@@ -538,6 +549,7 @@ impl Program {
             Self::HandshakeN3K6 => "handshake_mlkem_sha256_n3_k6",
             Self::HandshakeN4K7 => "handshake_mlkem_sha256_n4_k7",
             Self::HandshakeN5K7 => "handshake_mlkem_sha256_n5_k7",
+            Self::KeyUpdateSha256 => "key_update_sha256",
         }
     }
 
@@ -550,13 +562,14 @@ impl Program {
             Self::HandshakeN3K6 => include_str!("../artifacts/handshake_mlkem_sha256_n3_k6.prog"),
             Self::HandshakeN4K7 => include_str!("../artifacts/handshake_mlkem_sha256_n4_k7.prog"),
             Self::HandshakeN5K7 => include_str!("../artifacts/handshake_mlkem_sha256_n5_k7.prog"),
+            Self::KeyUpdateSha256 => include_str!("../artifacts/key_update_sha256.prog"),
         }
     }
 
     /// The parsed program (parsed once per process).
     #[must_use]
     pub fn prog(self) -> &'static Prog {
-        static CELLS: [OnceLock<Prog>; 6] = [const { OnceLock::new() }; 6];
+        static CELLS: [OnceLock<Prog>; 7] = [const { OnceLock::new() }; 7];
         CELLS[self as usize].get_or_init(|| Prog::parse(self.text()).unwrap_or_else(|e| panic!("{}: {e}", self.name())))
     }
 }
@@ -994,7 +1007,11 @@ mod tests {
             (130usize, Fe1305::modulus(), Artifact::AddModP1305, Artifact::SubModP1305),
             (255, Fe25519::modulus(), Artifact::AddModP25519, Artifact::SubModP25519),
         ] {
-            let pm1: Vec<u64> = { let mut v = p.to_vec(); v[0] -= 1; v };
+            let pm1: Vec<u64> = {
+                let mut v = p.to_vec();
+                v[0] -= 1;
+                v
+            };
             let mut i = bits_of(&pm1, w);
             i.extend(bits_of(&pm1, w));
             let mut want = p.to_vec();
@@ -1032,6 +1049,113 @@ mod tests {
             let c = (v & 1) + ((v >> 1) & 1) + (1 - ((v >> 2) & 1)) + (1 - ((v >> 3) & 1));
             assert_eq!(Artifact::Cbd2Count.circuit().eval(&i), (0..3).map(|j| (c >> j) & 1 == 1).collect::<Vec<_>>());
         }
+    }
+
+    /// The KeyUpdate program against `pqtlsn_crypto::kdf` on random secrets and the RFC 8448
+    /// client application traffic secret (§3, `c ap traffic`), by evaluation and through the
+    /// builder with the secret as party inputs.
+    #[test]
+    fn key_update_program_matches_the_key_schedule() {
+        use crate::circuit::{bits_to_bytes, bytes_to_bits, Circuit};
+        use pqtlsn_crypto::kdf::{hkdf_expand_label, HashAlg};
+        use pqtlsn_crypto::rng::Prg;
+        let p = Program::KeyUpdateSha256.prog();
+        assert_eq!(p.calls.len(), 4);
+        let mut prg = Prg::new(&[0x5d; 32], 0);
+        let rfc8448_cats0 = [
+            0x9e, 0x40, 0x64, 0x6c, 0xe7, 0x9a, 0x7f, 0x9d, 0xc0, 0x5a, 0xf8, 0x88, 0x9b, 0xce, 0x65, 0x52, 0x87, 0x5a, 0xfa, 0x0b, 0x06, 0xdf, 0x00,
+            0x87, 0xf7, 0x92, 0xeb, 0xb7, 0xc1, 0x75, 0x04, 0xa5,
+        ];
+        for s in [rfc8448_cats0, prg.seed(), prg.seed()] {
+            let want = hkdf_expand_label(HashAlg::Sha256, &s, "traffic upd", b"", 32);
+            assert_eq!(bits_to_bytes(&p.eval(&bytes_to_bits(&s))), want);
+            let mut b = Builder::new();
+            let ins = b.inputs(0, 256);
+            let outs = p.instantiate(&mut b, &ins);
+            let c = b.finish();
+            let w = c.eval(&bytes_to_bits(&s));
+            assert_eq!(bits_to_bytes(&outs.iter().map(|o| Circuit::read(&w, *o)).collect::<Vec<_>>()), want);
+        }
+    }
+
+    /// An evaluator of the artifact text written from the format description alone (lines split
+    /// on `" | "` and spaces; nothing shared with [`XorAnd::parse`] or [`Prog::parse`]); a
+    /// program's call re-reads its callee's text by name.
+    fn reference_eval(text: &str, x: &[bool]) -> Vec<bool> {
+        fn form(w: &[bool], f: &str) -> bool {
+            let mut t = f.split(' ');
+            let mut v = t.next() == Some("1");
+            for s in t {
+                v ^= w[s.parse::<usize>().expect("wire")];
+            }
+            v
+        }
+        let mut lines = text.lines();
+        let head: Vec<&str> = lines.next().expect("header").split(' ').collect();
+        let count = |i: usize| head[i].parse::<usize>().expect("count");
+        let (n_in, n_mid, n_out) = (count(2), count(4), count(6));
+        assert_eq!(x.len(), n_in);
+        let mut w = x.to_vec();
+        for _ in 0..n_mid {
+            let parts: Vec<&str> = lines.next().expect("line").split(" | ").collect();
+            if head[0] == "xorand" {
+                let out: usize = parts[0].parse().expect("out");
+                let v = (form(&w, parts[1]) & form(&w, parts[2])) ^ form(&w, parts[3]);
+                if w.len() <= out {
+                    w.resize(out + 1, false);
+                }
+                w[out] = v;
+            } else {
+                let callee = Artifact::ALL.iter().find(|a| a.name() == parts[0]).expect("callee").text();
+                let ins: Vec<bool> = parts[1..].iter().map(|f| form(&w, f)).collect();
+                w.extend(reference_eval(callee, &ins));
+            }
+        }
+        let outs: Vec<bool> = (0..n_out).map(|_| form(&w, lines.next().expect("output"))).collect();
+        assert!(lines.next().is_none());
+        outs
+    }
+
+    /// The loader's evaluation, the builder's instantiation (all inputs secret) and the
+    /// reference evaluator agree on random inputs, for every artifact and every program.
+    #[test]
+    fn loader_agrees_with_a_reference_evaluator() {
+        use crate::circuit::Circuit;
+        use pqtlsn_crypto::rng::Prg;
+        let mut prg = Prg::new(&[0x2e; 32], 0);
+        let mut random = |n: usize| (0..n).map(|_| prg.next_u64() & 1 == 1).collect::<Vec<bool>>();
+        let built = |n: usize, f: &dyn Fn(&mut Builder, &[Bit]) -> Vec<Bit>, x: &[bool]| {
+            let mut b = Builder::new();
+            let ins = b.inputs(0, n);
+            let outs = f(&mut b, &ins);
+            let c = b.finish();
+            let w = c.eval(x);
+            outs.iter().map(|o| Circuit::read(&w, *o)).collect::<Vec<bool>>()
+        };
+        for a in Artifact::ALL {
+            let c = a.circuit();
+            for _ in 0..3 {
+                let x = random(c.inputs as usize);
+                let want = reference_eval(a.text(), &x);
+                assert_eq!(c.eval(&x), want, "{}", a.name());
+                assert_eq!(built(c.inputs as usize, &|b, i| c.instantiate(b, i), &x), want, "{} built", a.name());
+            }
+        }
+        for p in Program::ALL {
+            let q = p.prog();
+            let x = random(q.inputs as usize);
+            let want = reference_eval(p.text(), &x);
+            assert_eq!(q.eval(&x), want, "{}", p.name());
+            assert_eq!(built(q.inputs as usize, &|b, i| q.instantiate(b, i), &x), want, "{} built", p.name());
+        }
+        // The reference evaluator itself notices a changed row.
+        let t = Artifact::Cbd2Count.text().replacen("5 | 1 0 1 2", "5 | 1 0 1 3", 1);
+        assert_ne!(t, Artifact::Cbd2Count.text());
+        let differs = (0..16u8).any(|v| {
+            let x: Vec<bool> = (0..4).map(|j| (v >> j) & 1 == 1).collect();
+            reference_eval(&t, &x) != reference_eval(Artifact::Cbd2Count.text(), &x)
+        });
+        assert!(differs);
     }
 
     #[test]

@@ -229,17 +229,4 @@ theorem PFresh.wf {α : Type} {act : PB α} {inputs : Nat} {V : Nat → α → P
     (outs : α → List Lin) : (program inputs act outs).Wf = true :=
   (h inputs (Nat.le_refl _)).1
 
-/-! ## Text
-
-`prog inputs I calls K outputs O`, then per call a line `NAME | C W... | C W... | ...` (the
-callee's artifact name and its input forms; its outputs are the next wires), then one line per
-output form. -/
-
-def renderCall (c : Call) : String :=
-  String.intercalate " | " (c.name :: c.ins.map renderLin)
-
-def renderProg (P : Prog) : String :=
-  let header := s!"prog inputs {P.inputs} calls {P.calls.length} outputs {P.outputs.length}"
-  String.intercalate "\n" (header :: P.calls.map renderCall ++ P.outputs.map renderLin) ++ "\n"
-
 end PqTlsn.Circuit.Prog
