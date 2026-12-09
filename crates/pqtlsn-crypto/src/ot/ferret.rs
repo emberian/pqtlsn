@@ -1,0 +1,706 @@
+//! Silent correlated OT: Ferret (Yang, Weng, Lan, Zhang, Wang, CCS 2020, ePrint 2020/924) with
+//! malicious security, primal LPN with regular noise, and bootstrapped iterations.
+//!
+//! One iteration turns `M = k + t * h + 128` correlated OTs under the sender's `Delta` into `n`
+//! fresh ones, of which `M` are kept as the base of the next iteration. The output relation is
+//! the one of [`super::ext`]: `M = K xor x * Delta` (the receiver holds the bit `x` and the MAC
+//! `M`, the sender the key `K`).
+//!
+//! Per iteration (Ferret Fig. 6, 7, 9 and App. C):
+//!
+//! 1. **Regular multi-point COT.** The noise vector `e` has exactly one 1 in each of the `t`
+//!    blocks of `2^h` positions. Each block is a single-point COT from a GGM tree: the sender
+//!    expands a fresh seed into `2^h` leaves `v`; for every level it sends the XOR of all left
+//!    children and of all right children, each masked by a hash of one end of a base COT. The
+//!    receiver can unmask exactly the side its random choice bit `r` selects, which is the
+//!    sibling of its path, so the punctured leaf is `alpha = not r` read MSB first. The sender
+//!    also sends `c = Delta xor sum v`, from which the receiver completes `w[alpha] = v[alpha] xor
+//!    Delta`. Deriving `alpha` from the base-COT choice bits (instead of a chosen `alpha` and a
+//!    derandomisation bit per level) is the random-input variant of Ferret's protocol: it saves
+//!    the receiver's first flight and gives the uniform regular noise LPN asks for.
+//! 2. **Batched consistency check (Ferret App. C).** After the trees are fixed the receiver picks
+//!    `chi` and opens, under the one-time pad of 128 base COTs, the bits of
+//!    `phi = sum_l chi^(alpha_l + 1)`; the sender returns `H'(V)` with
+//!    `V = sum_g chi^(g + 1) v[g] + Y` and the receiver compares with its `W`. The polynomial
+//!    coefficients are the `n / 2^128`-almost-universal hash of Ferret Sec. 4.2. A sender that
+//!    deviates passes only for the noise positions it guessed: each guess that is wrong aborts
+//!    (Ferret's selective-failure leakage on `e`, covered by the "LPN with static leakage"
+//!    assumption of Ferret App. E). A sender that is inconsistent in `Delta` fails the check.
+//! 3. **LPN expansion.** With `A` a public `k x n` `D`-local binary matrix,
+//!    `x = u A + e`, `z = w A + r` (receiver) and `y = v A + s` (sender).
+//!
+//! # Assumption
+//!
+//! Besides the hash ([`super::hash`], ideal-permutation model) this adds **binary LPN with
+//! regular noise** (equivalently regular syndrome decoding) for a `D`-local code, with the
+//! selective-failure leakage above. It is a code-based assumption; no quantum algorithm beats it
+//! beyond generic (Grover-type) speedups of the information-set-decoding search. Parameters and
+//! their estimates are in [`SETUP`] and [`MAIN`].
+
+use super::hash::{hash, hash4, tweak};
+use super::OtError;
+use crate::gf128;
+use crate::keccak::sha3_256_parts;
+use crate::rng::Prg;
+
+/// Nonzero entries per column of the public LPN matrix (Ferret Sec. 7.1, after BCGI18).
+pub const D: usize = 10;
+/// Base COTs per iteration spent on the consistency check.
+pub const CHECK: usize = 128;
+
+const DOMAIN_GGM: u32 = 0x4747_4d21; // "GGM!"
+const DOMAIN_SPCOT: u32 = 0x5350_4f54; // "SPOT"
+
+/// LPN parameters of one iteration: `n` outputs (`t` blocks of `2^log_block`), secret length `k`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Params {
+    pub n: usize,
+    pub k: usize,
+    pub t: usize,
+    pub log_block: u32,
+}
+
+impl Params {
+    /// Base COTs an iteration consumes.
+    #[must_use]
+    pub const fn base(&self) -> usize {
+        self.k + self.t * self.log_block as usize + CHECK
+    }
+
+    /// Fresh COTs an iteration yields beyond the next iteration's base.
+    #[must_use]
+    pub const fn output(&self) -> usize {
+        self.n - self.base()
+    }
+
+    const fn block(&self) -> usize {
+        1 << self.log_block
+    }
+
+    fn valid(&self) -> bool {
+        self.t * self.block() == self.n && self.k % 8 == 0 && self.n % 8 == 0 && self.k >= D && self.n > self.base()
+    }
+
+    /// Bytes of the sender's first flight.
+    #[must_use]
+    pub const fn msg1_len(&self) -> usize {
+        self.t * (32 * self.log_block as usize + 16)
+    }
+
+    fn code_seed(&self) -> [u8; 32] {
+        sha3_256_parts(&[
+            b"pqtlsn/ferret/local-code/v1",
+            &(self.n as u64).to_le_bytes(),
+            &(self.k as u64).to_le_bytes(),
+            &(D as u64).to_le_bytes(),
+        ])
+    }
+}
+
+/// The one-time setup iteration, fed by a KOS extension of `SETUP.base()` = 84,096 COTs.
+///
+/// Regular LPN over `F_2` with `n = 2^20`, `k = 2^16`, `t = 2048` (blocks of 512). Estimates, all
+/// for the binary field:
+/// * information-set decoding after the regular-to-exact reduction of Liu, Wang, Yang, Yu
+///   (ePrint 2022/712, Sec. 5.1), i.e. syndrome decoding with `(n - t, k - t, t)`: Prange's success
+///   exponent `sum_i log2((n' - i) / (n' - k' - i))` is 185 bits; the SD estimator of
+///   `cryptographic-estimators` (Esser-Bellini; Stern, Dumer, BJMM, May-Ozerov, Both-May) is in
+///   the lane report;
+/// * the refined hybrid algebraic attack on regular syndrome decoding of Kim, Kim, Lee, Lee
+///   (ePrint 2026/2563, which places Ferret's own `n = 609,728` set at 98.4 bits): see the lane
+///   report for the exact figure from their `findPar` tool. Its asymptotic exponent
+///   `t log2(1 / (1 - R + rho))` (their Sec. 4.3) is 185 bits here.
+///
+/// The code rate `R = 1/16` is deliberately higher than Ferret's (`R = 0.06` at `t = 1269`): the
+/// algebraic attacks gain from small `R * t`, and a larger `k` costs only base COTs.
+pub const SETUP: Params = Params { n: 1 << 20, k: 1 << 16, t: 2048, log_block: 9 };
+
+/// The main iteration: `n = 2^21`, `k = 2^19` (rate 1/4), `t = 512` (blocks of 4096); 1,566,592
+/// fresh COTs per iteration for 512 * (12 * 32 + 16) = 204,800 bytes from the sender, 48 bytes
+/// from the receiver and a 32-byte check answer. Prange's exponent for the exact instance
+/// `(n - t, k - t, t)` is 212 bits; the algebraic exponent `t log2(1 / (1 - R + rho))` 212 bits.
+pub const MAIN: Params = Params { n: 1 << 21, k: 1 << 19, t: 512, log_block: 12 };
+
+/// The `D` row indices of column `j` of the public code, for every column in order.
+struct Code {
+    prg: Prg,
+    mask: u32,
+    k: u32,
+}
+
+impl Code {
+    fn new(p: &Params) -> Self {
+        assert!(p.k.is_power_of_two() && p.k <= 1 << 31);
+        Self { prg: Prg::new(&p.code_seed(), 0), mask: (p.k - 1) as u32, k: p.k as u32 }
+    }
+
+    #[inline]
+    fn column(&mut self, out: &mut [u32; D]) {
+        let mut buf = [0u8; 4 * D];
+        self.prg.fill(&mut buf);
+        let mut have = 0;
+        for c in buf.chunks_exact(4) {
+            let r = u32::from_le_bytes(c.try_into().unwrap()) & self.mask;
+            if !out[..have].contains(&r) {
+                out[have] = r;
+                have += 1;
+            }
+        }
+        // Rare duplicates: draw more until the column has D distinct rows.
+        while have < D {
+            let mut b = [0u8; 4];
+            self.prg.fill(&mut b);
+            let r = u32::from_le_bytes(b) & self.mask;
+            if !out[..have].contains(&r) {
+                out[have] = r;
+                have += 1;
+            }
+        }
+        debug_assert!(out.iter().all(|r| *r < self.k));
+    }
+}
+
+/// `G(s)`: the two children of a GGM node.
+#[inline(always)]
+fn ggm(seed: u128, tw: u128) -> (u128, u128) {
+    let h = hash4(seed, 0, tw);
+    (h[0], h[1])
+}
+
+/// `x^e` in `GF(2^128)`.
+fn pow(x: u128, mut e: u64) -> u128 {
+    let (mut acc, mut b) = (1u128, x);
+    while e > 0 {
+        if e & 1 == 1 {
+            acc = gf128::mul(acc, b);
+        }
+        b = gf128::mul(b, b);
+        e >>= 1;
+    }
+    acc
+}
+
+/// `sum_g chi^(g + 1) v[g]` by Horner's rule.
+fn poly_hash(v: &[u128], chi: u128) -> u128 {
+    let mut acc = 0u128;
+    for x in v.iter().rev() {
+        acc = gf128::mul(acc ^ x, chi);
+    }
+    acc
+}
+
+/// `sum_i v[i] * X^i` for the 128 check COTs.
+fn b2f(v: &[u128]) -> u128 {
+    debug_assert_eq!(v.len(), CHECK);
+    let mut acc = 0u128;
+    for x in v.iter().rev() {
+        acc = gf128::mul(acc, 2) ^ x;
+    }
+    acc
+}
+
+fn challenge(seed: &[u8; 32]) -> u128 {
+    Prg::new(seed, 0x6665_7272_6574_6368).next_u128() // "ferretch"
+}
+
+fn check_digest(sid: &[u8; 32], iter: u64, v: u128) -> [u8; 32] {
+    sha3_256_parts(&[b"pqtlsn/ferret/check", sid, &iter.to_le_bytes(), &v.to_le_bytes()])
+}
+
+fn get_u128(b: &[u8]) -> u128 {
+    u128::from_le_bytes(b[..16].try_into().unwrap())
+}
+
+/// Deliberate deviations of a corrupted sender, for tests.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum SenderFault {
+    #[default]
+    None,
+    /// XOR `1` into both level messages of level `level` of tree 0.
+    BothLevelMessages { level: u32 },
+    /// XOR `1` into the level message of side `side` of level `level` of tree 0 only: a
+    /// selective-failure guess on one bit of the noise position.
+    OneLevelMessage { level: u32, side: u8 },
+    /// XOR `1` into the correction `c` of tree 0.
+    Correction,
+    /// Use `Delta xor 2` in the correction of every tree (an inconsistent global key).
+    OtherDelta,
+    /// XOR `1` into the check value before hashing.
+    CheckValue,
+}
+
+struct SenderPending {
+    params: Params,
+    keep: usize,
+    leaves: Vec<u128>,
+}
+
+/// The party holding `Delta` and the keys.
+pub struct FerretSender {
+    delta: u128,
+    sid: [u8; 32],
+    base: Vec<u128>,
+    iter: u64,
+    pending: Option<SenderPending>,
+    /// Test hook: a deviation to commit in the next iteration.
+    pub fault: SenderFault,
+}
+
+impl Drop for FerretSender {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.base);
+        zeroize::Zeroize::zeroize(&mut self.delta);
+        if let Some(p) = self.pending.as_mut() {
+            zeroize::Zeroize::zeroize(&mut p.leaves);
+        }
+    }
+}
+
+impl FerretSender {
+    /// From `base` keys of COTs under `delta` (the receiver holds the matching bits and MACs).
+    #[must_use]
+    pub fn new(delta: u128, sid: [u8; 32], base: Vec<u128>) -> Self {
+        Self { delta, sid, base, iter: 0, pending: None, fault: SenderFault::None }
+    }
+
+    #[must_use]
+    pub fn delta(&self) -> u128 {
+        self.delta
+    }
+
+    /// Base COTs available for the next iteration.
+    #[must_use]
+    pub fn base_len(&self) -> usize {
+        self.base.len()
+    }
+
+    /// First flight of an iteration: the GGM level messages and the per-tree corrections. The
+    /// first `keep` outputs (at least the next iteration's [`Params::base`]) are retained as the
+    /// next base and not returned.
+    pub fn round1(&mut self, p: &Params, keep: usize, prg: &mut Prg) -> Vec<u8> {
+        assert!(p.valid() && keep <= p.n && self.base.len() >= p.base() && self.pending.is_none(), "ferret sender state");
+        let (h, b) = (p.log_block as usize, p.block());
+        let lvl_base = p.k;
+        let mut leaves = vec![0u128; p.n];
+        let mut msg = Vec::with_capacity(p.msg1_len());
+        for tree in 0..p.t {
+            let nodes = &mut leaves[tree * b..(tree + 1) * b];
+            nodes[0] = prg.next_u128();
+            let mut sums = Vec::with_capacity(h);
+            for level in 1..=h {
+                let tw = tweak(DOMAIN_GGM, level as u32, self.iter);
+                let (mut k0, mut k1) = (0u128, 0u128);
+                for j in (0..1usize << (level - 1)).rev() {
+                    let (l, r) = ggm(nodes[j], tw);
+                    nodes[2 * j] = l;
+                    nodes[2 * j + 1] = r;
+                    k0 ^= l;
+                    k1 ^= r;
+                }
+                sums.push((k0, k1));
+            }
+            for (i, (k0, k1)) in sums.into_iter().enumerate() {
+                let q = self.base[lvl_base + tree * h + i];
+                let tw = tweak(DOMAIN_SPCOT, i as u32, self.iter * p.t as u64 + tree as u64);
+                let mut m0 = k0 ^ hash(q, tw);
+                let mut m1 = k1 ^ hash(q ^ self.delta, tw);
+                if tree == 0 {
+                    match self.fault {
+                        SenderFault::BothLevelMessages { level } if level as usize == i => {
+                            m0 ^= 1;
+                            m1 ^= 1;
+                        }
+                        SenderFault::OneLevelMessage { level, side } if level as usize == i => {
+                            if side == 0 {
+                                m0 ^= 1;
+                            } else {
+                                m1 ^= 1;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                msg.extend_from_slice(&m0.to_le_bytes());
+                msg.extend_from_slice(&m1.to_le_bytes());
+            }
+            let mut c = nodes.iter().fold(self.delta, |a, x| a ^ x);
+            if self.fault == SenderFault::OtherDelta {
+                c ^= 2;
+            }
+            if self.fault == SenderFault::Correction && tree == 0 {
+                c ^= 1;
+            }
+            msg.extend_from_slice(&c.to_le_bytes());
+        }
+        self.pending = Some(SenderPending { params: *p, keep, leaves });
+        msg
+    }
+
+    /// Third flight: the answer to the receiver's challenge. Returns it with the iteration's
+    /// fresh keys; the next iteration's base is retained.
+    pub fn round3(&mut self, msg2: &[u8]) -> Result<(Vec<u8>, Vec<u128>), OtError> {
+        let SenderPending { params: p, keep, mut leaves } = self.pending.take().ok_or(OtError::Malformed)?;
+        if msg2.len() != 48 {
+            zeroize::Zeroize::zeroize(&mut leaves);
+            return Err(OtError::Malformed);
+        }
+        let chi = challenge(&msg2[..32].try_into().unwrap());
+        let x_prime = get_u128(&msg2[32..]);
+        let chk = &self.base[p.k + p.t * p.log_block as usize..p.base()];
+        let y: Vec<u128> = (0..CHECK).map(|i| chk[i] ^ (self.delta & crate::ct::mask128((x_prime >> i) & 1 == 1))).collect();
+        let mut v = poly_hash(&leaves, chi) ^ b2f(&y);
+        if self.fault == SenderFault::CheckValue {
+            v ^= 1;
+        }
+        let answer = check_digest(&self.sid, self.iter, v).to_vec();
+        // y = v_base * A + s
+        let mut code = Code::new(&p);
+        let mut col = [0u32; D];
+        for out in &mut leaves {
+            code.column(&mut col);
+            for r in col {
+                *out ^= self.base[r as usize];
+            }
+        }
+        let fresh = leaves.split_off(keep);
+        zeroize::Zeroize::zeroize(&mut self.base);
+        self.base = leaves;
+        self.iter += 1;
+        self.fault = SenderFault::None;
+        Ok((answer, fresh))
+    }
+}
+
+struct ReceiverPending {
+    params: Params,
+    keep: usize,
+    /// MACs of the multi-point COT (`w`), punctured positions filled.
+    macs: Vec<u128>,
+    /// The noise positions, one per block.
+    alpha: Vec<u32>,
+    chi_seed: [u8; 32],
+}
+
+/// The party holding the bits and MACs.
+pub struct FerretReceiver {
+    sid: [u8; 32],
+    bits: Vec<u8>,
+    macs: Vec<u128>,
+    iter: u64,
+    pending: Option<ReceiverPending>,
+}
+
+impl Drop for FerretReceiver {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.bits);
+        zeroize::Zeroize::zeroize(&mut self.macs);
+        if let Some(p) = self.pending.as_mut() {
+            zeroize::Zeroize::zeroize(&mut p.macs);
+        }
+    }
+}
+
+impl FerretReceiver {
+    /// From base COTs: choice bits (one per byte) and their MACs.
+    #[must_use]
+    pub fn new(sid: [u8; 32], bits: Vec<u8>, macs: Vec<u128>) -> Self {
+        assert_eq!(bits.len(), macs.len());
+        Self { sid, bits, macs, iter: 0, pending: None }
+    }
+
+    #[must_use]
+    pub fn base_len(&self) -> usize {
+        self.bits.len()
+    }
+
+    /// Second flight: reconstruct the punctured trees from the sender's first flight, pick the
+    /// challenge, and open `phi` under the check pad. `keep` as in [`FerretSender::round1`].
+    pub fn round2(&mut self, p: &Params, keep: usize, msg1: &[u8], prg: &mut Prg) -> Result<Vec<u8>, OtError> {
+        assert!(p.valid() && keep <= p.n && self.bits.len() >= p.base() && self.pending.is_none(), "ferret receiver state");
+        if msg1.len() != p.msg1_len() {
+            return Err(OtError::Malformed);
+        }
+        let (h, b) = (p.log_block as usize, p.block());
+        let lvl_base = p.k;
+        let tree_bytes = 32 * h + 16;
+        let mut macs = vec![0u128; p.n];
+        let mut alpha = Vec::with_capacity(p.t);
+        for tree in 0..p.t {
+            let m = &msg1[tree * tree_bytes..(tree + 1) * tree_bytes];
+            let nodes = &mut macs[tree * b..(tree + 1) * b];
+            let mut path = 0usize; // index of the punctured node at the current level
+            for level in 1..=h {
+                let i = level - 1;
+                let r = self.bits[lvl_base + tree * h + i] & 1;
+                let t_mac = self.macs[lvl_base + tree * h + i];
+                let tw = tweak(DOMAIN_SPCOT, i as u32, self.iter * p.t as u64 + tree as u64);
+                let k_r = get_u128(&m[32 * i + 16 * usize::from(r)..]) ^ hash(t_mac, tw);
+                let gtw = tweak(DOMAIN_GGM, level as u32, self.iter);
+                let mut sum = 0u128; // XOR of the known children on side r
+                for j in (0..1usize << (level - 1)).rev() {
+                    if j == path {
+                        continue;
+                    }
+                    let (l, rr) = ggm(nodes[j], gtw);
+                    nodes[2 * j] = l;
+                    nodes[2 * j + 1] = rr;
+                    sum ^= if r == 1 { rr } else { l };
+                }
+                let a = 1 - usize::from(r);
+                nodes[2 * path + usize::from(r)] = k_r ^ sum;
+                nodes[2 * path + a] = 0;
+                path = 2 * path + a;
+            }
+            let c = get_u128(&m[32 * h..]);
+            nodes[path] = nodes.iter().fold(c, |acc, x| acc ^ x); // nodes[path] is 0 here
+            alpha.push(path as u32);
+        }
+        let chi_seed = prg.seed();
+        let chi = challenge(&chi_seed);
+        let phi = alpha.iter().enumerate().fold(0u128, |acc, (tree, a)| acc ^ pow(chi, (tree * b) as u64 + u64::from(*a) + 1));
+        let chk = p.k + p.t * h;
+        let x_star = (0..CHECK).fold(0u128, |acc, i| acc | (u128::from(self.bits[chk + i] & 1) << i));
+        let mut out = chi_seed.to_vec();
+        out.extend_from_slice(&(phi ^ x_star).to_le_bytes());
+        self.pending = Some(ReceiverPending { params: *p, keep, macs, alpha, chi_seed });
+        Ok(out)
+    }
+
+    /// Verify the sender's answer and expand. Returns the fresh bits (one per byte) and MACs;
+    /// the next iteration's base is retained.
+    pub fn finish(&mut self, msg3: &[u8]) -> Result<(Vec<u8>, Vec<u128>), OtError> {
+        let ReceiverPending { params: p, keep, mut macs, alpha, chi_seed } = self.pending.take().ok_or(OtError::Malformed)?;
+        let chi = challenge(&chi_seed);
+        let chk = p.k + p.t * p.log_block as usize;
+        let w = poly_hash(&macs, chi) ^ b2f(&self.macs[chk..chk + CHECK]);
+        if msg3.len() != 32 || !crate::ct::ct_eq(&check_digest(&self.sid, self.iter, w), msg3) {
+            zeroize::Zeroize::zeroize(&mut macs);
+            return Err(OtError::ConsistencyCheck);
+        }
+        // x = u A + e, z = w_base A + r
+        let mut bits = vec![0u8; p.n];
+        for (tree, a) in alpha.iter().enumerate() {
+            bits[tree * p.block() + *a as usize] = 1;
+        }
+        let mut code = Code::new(&p);
+        let mut col = [0u32; D];
+        for (x, z) in bits.iter_mut().zip(macs.iter_mut()) {
+            code.column(&mut col);
+            for r in col {
+                *x ^= self.bits[r as usize];
+                *z ^= self.macs[r as usize];
+            }
+        }
+        let fresh_bits = bits.split_off(keep);
+        let fresh_macs = macs.split_off(keep);
+        zeroize::Zeroize::zeroize(&mut self.bits);
+        zeroize::Zeroize::zeroize(&mut self.macs);
+        self.bits = bits;
+        self.macs = macs;
+        self.iter += 1;
+        Ok((fresh_bits, fresh_macs))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Small, insecure parameters for fast tests.
+    const TINY: Params = Params { n: 1 << 12, k: 1 << 9, t: 16, log_block: 8 };
+    const TINY2: Params = Params { n: 1 << 13, k: 1 << 10, t: 64, log_block: 7 };
+
+    /// Ideal base COTs.
+    fn base(p: &Params, delta: u128, prg: &mut Prg) -> (Vec<u128>, Vec<u8>, Vec<u128>) {
+        let keys: Vec<u128> = (0..p.base()).map(|_| prg.next_u128()).collect();
+        let bits: Vec<u8> = (0..p.base()).map(|_| u8::from(prg.next_bool())).collect();
+        let macs = keys.iter().zip(&bits).map(|(k, b)| k ^ (delta & crate::ct::mask128(*b == 1))).collect();
+        (keys, bits, macs)
+    }
+
+    fn pair(p: &Params, prg: &mut Prg) -> (FerretSender, FerretReceiver) {
+        let delta = prg.next_u128() | 1;
+        let (keys, bits, macs) = base(p, delta, prg);
+        let sid = [7u8; 32];
+        (FerretSender::new(delta, sid, keys), FerretReceiver::new(sid, bits, macs))
+    }
+
+    fn iterate(s: &mut FerretSender, r: &mut FerretReceiver, p: &Params, keep: usize, prg: &mut Prg) -> Result<(Vec<u128>, Vec<u8>, Vec<u128>), OtError> {
+        let m1 = s.round1(p, keep, prg);
+        let m2 = r.round2(p, keep, &m1, prg)?;
+        let (m3, keys) = s.round3(&m2)?;
+        let (bits, macs) = r.finish(&m3)?;
+        Ok((keys, bits, macs))
+    }
+
+    #[test]
+    fn parameter_sets_are_consistent() {
+        for p in [SETUP, MAIN, TINY, TINY2] {
+            assert!(p.valid(), "{p:?}");
+        }
+        assert_eq!(SETUP.base(), 84_096);
+        assert_eq!(MAIN.base(), 530_560);
+        assert_eq!(MAIN.output(), 1_566_592);
+        assert_eq!(MAIN.msg1_len(), 204_800);
+        // The setup iteration feeds the main one, and the main one feeds itself.
+        assert!(SETUP.n >= MAIN.base() + SETUP.base());
+        assert!(MAIN.n >= MAIN.base());
+    }
+
+    /// The MAC relation holds over bootstrapped iterations with changing parameters, and the
+    /// noise each iteration adds is regular: `x xor u A` has exactly one 1 per block.
+    #[test]
+    fn relation_holds_and_noise_is_regular() {
+        let mut prg = Prg::new(&[1u8; 32], 0);
+        let (mut s, mut r) = pair(&TINY, &mut prg);
+        let seq = [TINY, TINY, TINY2, TINY2, TINY2];
+        for round in 0..4 {
+            let (p, keep) = (&seq[round], seq[round + 1].base());
+            let (base_bits, base_macs) = (r.bits.clone(), r.macs.clone());
+            let base_keys = s.base.clone();
+            let (keys, bits, macs) = iterate(&mut s, &mut r, p, keep, &mut prg).unwrap();
+            assert_eq!(keys.len(), p.n - keep);
+            for i in 0..keys.len() {
+                assert_eq!(macs[i], keys[i] ^ (s.delta() & crate::ct::mask128(bits[i] == 1)), "round {round} cot {i}");
+            }
+            for i in 0..r.bits.len() {
+                assert_eq!(r.macs[i], s.base[i] ^ (s.delta() & crate::ct::mask128(r.bits[i] == 1)));
+            }
+            // Recompute u A from a dense copy of the code and recover e.
+            let all_bits: Vec<u8> = r.bits.iter().chain(&bits).copied().collect();
+            let mut code = Code::new(p);
+            let mut col = [0u32; D];
+            let mut e = vec![0u8; p.n];
+            for j in 0..p.n {
+                code.column(&mut col);
+                let mut distinct = col.to_vec();
+                distinct.sort_unstable();
+                distinct.dedup();
+                assert_eq!(distinct.len(), D);
+                e[j] = all_bits[j] ^ col.iter().fold(0, |a, r| a ^ base_bits[*r as usize]);
+            }
+            for blk in e.chunks(p.block()) {
+                assert_eq!(blk.iter().map(|b| u32::from(*b)).sum::<u32>(), 1, "round {round}");
+            }
+            let _ = (base_macs, base_keys);
+            // Bits are balanced.
+            let ones = bits.iter().filter(|b| **b == 1).count();
+            assert!(ones > bits.len() * 2 / 5 && ones < bits.len() * 3 / 5);
+        }
+    }
+
+    /// Regression vector (produced by this implementation, not an external one): fixed
+    /// randomness gives a fixed transcript and output, which pins the hash, the GGM layout, the
+    /// code and the check encoding against accidental change. Correctness itself is shown by
+    /// `relation_holds_and_noise_is_regular`, which recomputes the code densely.
+    #[test]
+    fn known_answer() {
+        let mut prg = Prg::new(&[9u8; 32], 0);
+        let (mut s, mut r) = pair(&TINY, &mut prg);
+        let m1 = s.round1(&TINY, TINY.base(), &mut prg);
+        let m2 = r.round2(&TINY, TINY.base(), &m1, &mut prg).unwrap();
+        let (m3, keys) = s.round3(&m2).unwrap();
+        let (bits, macs) = r.finish(&m3).unwrap();
+        let u128s = |v: &[u128]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        let digest = sha3_256_parts(&[&m1, &m2, &m3, &u128s(&keys), &bits, &u128s(&macs)]);
+        assert_eq!(digest[..8], KAT_DIGEST_PREFIX, "{:02x?}", &digest[..8]);
+    }
+    const KAT_DIGEST_PREFIX: [u8; 8] = [50, 100, 167, 198, 41, 2, 98, 66];
+
+    fn faulty(fault: SenderFault, seed: u8) -> Result<(Vec<u128>, Vec<u8>, Vec<u128>), OtError> {
+        let mut prg = Prg::new(&[seed; 32], 0);
+        let (mut s, mut r) = pair(&TINY, &mut prg);
+        s.fault = fault;
+        iterate(&mut s, &mut r, &TINY, TINY.base(), &mut prg)
+    }
+
+    #[test]
+    fn every_sender_deviation_is_caught() {
+        for (i, fault) in [
+            SenderFault::BothLevelMessages { level: 0 },
+            SenderFault::BothLevelMessages { level: 5 },
+            SenderFault::BothLevelMessages { level: 7 },
+            SenderFault::Correction,
+            SenderFault::OtherDelta,
+            SenderFault::CheckValue,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for seed in 0..4u8 {
+                assert_eq!(faulty(fault, 10 * i as u8 + seed).unwrap_err(), OtError::ConsistencyCheck, "{fault:?}");
+            }
+        }
+    }
+
+    /// Corrupting one side of one level is the selective-failure guess Ferret's functionality
+    /// allows: it aborts exactly when the receiver's path needs that side, i.e. it reveals one
+    /// bit of the noise position, at the price of aborting when the guess is wrong.
+    #[test]
+    fn a_one_sided_corruption_aborts_exactly_on_a_wrong_guess() {
+        let (mut aborted, mut passed) = (0, 0);
+        for seed in 0..24u8 {
+            let mut prg = Prg::new(&[100 + seed; 32], 0);
+            let (mut s, mut r) = pair(&TINY, &mut prg);
+            let r_bit = r.bits[TINY.k + 3] & 1; // tree 0, level index 3
+            s.fault = SenderFault::OneLevelMessage { level: 3, side: 0 };
+            let res = iterate(&mut s, &mut r, &TINY, TINY.base(), &mut prg);
+            // The receiver unmasks side r: the corrupted side 0 is used iff r = 0.
+            if r_bit == 0 {
+                assert_eq!(res.unwrap_err(), OtError::ConsistencyCheck);
+                aborted += 1;
+            } else {
+                res.unwrap();
+                passed += 1;
+            }
+        }
+        assert!(aborted > 0 && passed > 0);
+    }
+
+    #[test]
+    fn malformed_flights_are_refused() {
+        let mut prg = Prg::new(&[3u8; 32], 0);
+        let (mut s, mut r) = pair(&TINY, &mut prg);
+        let m1 = s.round1(&TINY, TINY.base(), &mut prg);
+        assert_eq!(r.round2(&TINY, TINY.base(), &m1[1..], &mut prg).unwrap_err(), OtError::Malformed);
+        let m2 = r.round2(&TINY, TINY.base(), &m1, &mut prg).unwrap();
+        assert_eq!(s.round3(&m2[1..]).unwrap_err(), OtError::Malformed);
+    }
+
+    #[test]
+    fn check_helpers_match_their_definitions() {
+        let mut prg = Prg::new(&[5u8; 32], 0);
+        let v: Vec<u128> = (0..37).map(|_| prg.next_u128()).collect();
+        let chi = prg.next_u128();
+        let direct = v.iter().enumerate().fold(0u128, |a, (g, x)| a ^ gf128::mul(*x, pow(chi, g as u64 + 1)));
+        assert_eq!(poly_hash(&v, chi), direct);
+        let w: Vec<u128> = (0..CHECK).map(|_| prg.next_u128()).collect();
+        let direct = w.iter().enumerate().fold(0u128, |a, (i, x)| a ^ gf128::mul(*x, 1u128 << i));
+        assert_eq!(b2f(&w), direct);
+        assert_eq!(pow(chi, 0), 1);
+        assert_eq!(pow(chi, 3), gf128::mul(chi, gf128::mul(chi, chi)));
+    }
+
+    /// `cargo test -p pqtlsn-crypto --lib -- --ignored ferret_throughput --nocapture`
+    #[test]
+    #[ignore = "measurement"]
+    fn ferret_throughput() {
+        let mut prg = Prg::from_os();
+        let (mut s, mut r) = pair(&SETUP, &mut prg);
+        for (p, keep) in [(SETUP, MAIN.base()), (MAIN, MAIN.base()), (MAIN, MAIN.base())] {
+            let t = std::time::Instant::now();
+            let m1 = s.round1(&p, keep, &mut prg);
+            let t1 = t.elapsed();
+            let m2 = r.round2(&p, keep, &m1, &mut prg).unwrap();
+            let t2 = t.elapsed();
+            let (m3, keys) = s.round3(&m2).unwrap();
+            let t3 = t.elapsed();
+            let (bits, _) = r.finish(&m3).unwrap();
+            println!(
+                "n = {}: {} fresh COTs, {} + {} + {} bytes; sender trees {:?}, receiver trees {:?}, sender check+code {:?}, receiver check+code {:?}",
+                p.n, keys.len(), m1.len(), m2.len(), m3.len(), t1, t2 - t1, t3 - t2, t.elapsed() - t3
+            );
+            assert_eq!(bits.len(), keys.len());
+        }
+    }
+}

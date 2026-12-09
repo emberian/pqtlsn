@@ -1,4 +1,6 @@
-//! Correlated-OT extension: IKNP with the KOS15 consistency check.
+//! Correlated-OT extension: IKNP with the KOS15 consistency check. In the MPC engine it runs once
+//! per ordered pair, for the base COTs of the first [`super::ferret`] iteration
+//! ([`super::ferret::SETUP`]`.base()` of them); every later COT comes from Ferret.
 //!
 //! From 128 base OTs the two parties stretch any number of correlated OTs under one global
 //! `Delta` held by the [`CotSender`]. For every bit `x` of the [`CotReceiver`] the outputs satisfy

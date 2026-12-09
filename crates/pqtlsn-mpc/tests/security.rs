@@ -185,12 +185,13 @@ fn the_clear_engine_applies_the_same_checks() {
     assert_eq!(clear.handshake(&ch, &sh).unwrap_err(), MpcError::KeyShareConsumed);
 }
 
-/// A notary that garbles a wrong row is caught by the prover's MAC check; a prover that lies
-/// about an output is caught by the notary's label check. The key share is gone either way.
+/// A notary that garbles wrong half-gate rows is caught by the prover's batch check of the AND
+/// gates (KRRW18); a prover that announces a wrong masked AND output is caught by the notary's
+/// half of the same check. The key share is gone either way.
 #[test]
 fn a_deviating_party_aborts_the_handshake() {
     let _g = serial();
-    for (cheater, fault, check) in [(1usize, Fault::GarbledRow, Check::Mac)] {
+    for (cheater, fault, check) in [(1usize, Fault::GarbledRow, Check::Garbling), (0, Fault::MaskedOutput, Check::Garbling)] {
         let group = NamedGroup::MlKem768;
         let (_, policy) = test_pki();
         let mut s = Session::unprepared(cfg(group), policy).unwrap();

@@ -1,7 +1,23 @@
-//! Authenticated AND triples for any number of parties, with active security.
+//! Authenticated AND triples with active security.
 //!
-//! A triple is three authenticated bits `(x, y, z)` with `z = x & y`. Following the structure of
-//! Wang, Ranellucci and Katz ("Global-Scale Secure Multiparty Computation", CCS 2017):
+//! A triple is three authenticated bits `(x, y, z)` with `z = x & y`. Both paths below first make
+//! *leaky* triples, whose `x` a cheating party can guess at the price of an abort on a wrong
+//! guess, then remove the leakage by bucketing (WRK17 Sec. 3.2, KRRW18 Sec. 5.1):
+//!
+//! **Two parties: the leaky AND of Katz, Ranellucci, Rosulek, Wang** ("Optimizing Authenticated
+//! Garbling for Faster Secure Two-Party Computation", CRYPTO 2018, ePrint 2018/578, Fig. 5).
+//! From random authenticated shares `<x1|x2>, <y1|y2>, <z1|r>` each party `P` with key `Delta_P`
+//! sends one block `G_P = H(K_P[x_Q] xor Delta_P) xor H(K_P[x_Q]) xor C_P`, the half-gate
+//! "selection on a shared value" by its peer's `x`. The parties then hold shares `S_P` of
+//! `((x1 xor x2)(y1 xor y2) xor z1 xor r)(Delta_A xor Delta_B)`; with `lsb(Delta_A xor Delta_B) =
+//! 1` the low bits open `d`, and `L_P = S_P xor d Delta_P` must agree (`F_eq`, here a hash of all
+//! `L` committed and revealed). A wrong `d` passes only by guessing a `Delta`; a corrupted `G`
+//! passes only if it guessed the peer's `x` (KRRW18 Thm. 2: `F_Land` with the query
+//! `(P1, p2, P3)`). Cost per leaky triple: 3 random authenticated bits per party, one block and one
+//! bit each way. Requires `lsb(Delta_0) != lsb(Delta_1)` ([`crate::abit::Pre::set_delta_lsb`]).
+//!
+//! **More parties: Wang, Ranellucci, Katz** ("Global-Scale Secure Multiparty Computation", CCS
+//! 2017):
 //!
 //! 1. **Half-authenticated AND.** The cross terms `x^i & y^j` are computed with one bit of
 //!    communication per ordered pair, using the authenticated bit `x^i` as a correlated OT: the
@@ -14,26 +30,29 @@
 //!    string OT per ordered pair (again keyed by the authenticated `x`), and verify that
 //!    `(x & y xor z) * Delta` is zero by opening a random linear combination over all triples
 //!    behind commitments. An incorrect triple passes only by guessing `Delta`.
-//!    A cheating sender in step 1 or 3 can make the check outcome depend on one honest `x` share:
-//!    the triple is *leaky* in `x` (a guess that is wrong aborts the protocol).
-//! 4. **Bucketing.** Leaky triples are randomly permuted and combined in buckets of
-//!    `B = ceil(40 / log2 N) + 1` so that the result's `x` is the XOR of `B` independent ones;
-//!    learning it requires all `B` guesses to land in one bucket, probability below `2^-40`.
 //!
-//! Eight rounds per batch including the three of the authenticated-bit extension, independent
-//! of the batch size.
+//! **Bucketing.** Leaky triples are randomly permuted and combined in buckets of
+//! `B = ceil(40 / log2 N) + 1` so that the result's `x` is the XOR of `B` independent ones;
+//! learning it requires all `B` guesses to land in one bucket, probability below `2^-40`.
+//!
+//! Rounds per batch, after the authenticated bits: five with two parties (G; low bits; commit to
+//! the equality hash and the bucketing coin; reveal; bucket openings), five with more.
 
 use crate::abit::{bytes_to_u128s, pack_bits, u128s_to_bytes, unpack_bits, AuthBits};
 use crate::error::{Check, MpcError, Result};
+use pqtlsn_crypto::ct::ct_eq;
+use pqtlsn_crypto::keccak::sha3_256_parts;
 use crate::party::{Fault, Party};
 use pqtlsn_crypto::ct::mask128;
 use pqtlsn_crypto::gf128;
-use pqtlsn_crypto::ot::hash::{hash4, tweak};
+use pqtlsn_crypto::keccak::Sponge;
+use pqtlsn_crypto::ot::hash::{hash, hash4, tweak};
 use pqtlsn_crypto::rng::Prg;
 
 /// Statistical security parameter of the bucketing.
 pub const RHO: u32 = 40;
 const DOMAIN_LEAKY_AND: u32 = 0x4c41_4e44; // "LAND"
+const DOMAIN_KRRW_LAND: u32 = 0x4b4c_4e44; // "KLND"
 
 /// Bucket size for a batch of `triples` output triples.
 #[must_use]
@@ -148,12 +167,115 @@ impl Party {
         Ok(([x, y, z], seed, v))
     }
 
+    /// `count` leaky triples between two parties (KRRW18 Fig. 5), checked; returns them with the
+    /// bucketing coin, opened only after every leak-carrying message was fixed. Four rounds.
+    fn gen_leaky_2pc(&mut self, count: usize) -> Result<([AuthBits; 3], [u8; 32])> {
+        let me = self.me();
+        let o = 1 - me;
+        let l = count;
+        let delta = self.pre.delta;
+        // The convention that gives lsb(Delta_0 xor Delta_1) = 1: the garbler (party 1) has
+        // lsb 1, as point-and-permute needs, the evaluator lsb 0.
+        if delta & 1 != me as u128 {
+            return Err(MpcError::Protocol("two-party triples need lsb(Delta) = 0 for party 0 and 1 for party 1"));
+        }
+        let mut all = self.gen_abits(3 * l)?;
+        let z = all.slice(2 * l..3 * l);
+        let y = all.slice(l..2 * l);
+        all.bits.truncate(l);
+        all.macs.truncate(l);
+        all.keys.truncate(l);
+        let x = all;
+        let base = self.pre.counter;
+        self.pre.counter += l as u64;
+
+        // G_P = H(K_P[x_Q] xor Delta_P) xor H(K_P[x_Q]) xor C_P,  C_P = y_P Delta_P xor K_P[y_Q] xor M_P[y_P].
+        let mut c_mine = vec![0u128; l];
+        let mut h_key = vec![0u128; l];
+        let mut msg = Vec::with_capacity(16 * l);
+        for t in 0..l {
+            let c = (delta & mask128(y.bits[t] == 1)) ^ y.key(t, o) ^ y.mac(t, o);
+            let k = x.key(t, o);
+            let tw = tweak(DOMAIN_KRRW_LAND, me as u32, base + t as u64);
+            let h0 = hash(k, tw);
+            let mut g = h0 ^ hash(k ^ delta, tw) ^ c;
+            if self.fault == Fault::LeakyAndG && t == 0 {
+                g ^= 1 << 64;
+            }
+            c_mine[t] = c;
+            h_key[t] = h0;
+            msg.extend_from_slice(&g.to_le_bytes());
+        }
+        self.net.send(o, msg)?;
+        let theirs = bytes_to_u128s(&self.net.recv(o)?)?;
+        if theirs.len() != l {
+            return Err(MpcError::Malformed("leaky AND message"));
+        }
+        // E_P = x_P G_Q xor H(M_P[x_P]) xor x_P C_P;  S_P = H(K_P[x_Q]) xor E_P xor (z_P Delta_P xor K_P[z_Q] xor M_P[z_P]).
+        let mut s_val = vec![0u128; l];
+        let mut low = vec![0u8; l];
+        for t in 0..l {
+            let xm = mask128(x.bits[t] == 1);
+            let e = (xm & (theirs[t] ^ c_mine[t])) ^ hash(x.mac(t, o), tweak(DOMAIN_KRRW_LAND, o as u32, base + t as u64));
+            s_val[t] = h_key[t] ^ e ^ (delta & mask128(z.bits[t] == 1)) ^ z.key(t, o) ^ z.mac(t, o);
+            low[t] = (s_val[t] & 1) as u8;
+        }
+        if self.fault == Fault::TripleShare {
+            low[0] ^= 1;
+        }
+        self.net.send(o, pack_bits(&low))?;
+        let other_low = unpack_bits(&self.net.recv(o)?, l)?;
+        let d: Vec<u8> = low.iter().zip(&other_low).map(|(a, b)| a ^ b).collect();
+        // F_eq on L_P = S_P xor d Delta_P, together with this party's share of the bucketing coin.
+        let mut h = Sponge::new(136, 0x06);
+        h.absorb(b"pqtlsn/krrw-land/eq");
+        for t in 0..l {
+            let mut lv = s_val[t] ^ (delta & mask128(d[t] == 1));
+            if self.fault == Fault::TripleCheckValue && t == 0 {
+                lv ^= 1;
+            }
+            h.absorb(&lv.to_le_bytes());
+        }
+        let mut eq = [0u8; 32];
+        h.squeeze(&mut eq);
+        zeroize::Zeroize::zeroize(&mut s_val);
+        let coin = self.prg.seed();
+        let mut data = eq.to_vec();
+        data.extend_from_slice(&coin);
+        let com = self.commit(b"krrw-land", data)?;
+        let opened = self.reveal(com)?;
+        if opened[o].len() != 64 {
+            return Err(MpcError::Malformed("triple check"));
+        }
+        if !ct_eq(&opened[o][..32], &eq) {
+            return Err(MpcError::Cheat { check: Check::Triple, peer: None });
+        }
+        let parts: Vec<&[u8]> = [&b"pqtlsn/coin"[..]].into_iter().chain(opened.iter().map(|v| &v[32..])).collect();
+        let seed = sha3_256_parts(&parts);
+        // [z_1]_1 := [r]_1 xor d: party 1 flips its share, party 0 shifts its key.
+        let mut z = z;
+        for t in 0..l {
+            if me == 1 {
+                z.bits[t] ^= d[t];
+            } else {
+                z.keys[t] ^= delta & mask128(d[t] == 1);
+            }
+        }
+        Ok(([x, y, z], seed))
+    }
+
     /// Produce `count` authenticated AND triples into the pool.
     fn gen_triple_batch(&mut self, count: usize) -> Result<()> {
         let b = bucket_size(count);
         let l = count * b;
-        let ([x, y, z], seed, v) = self.gen_leaky(l)?;
-        let com = self.commit(b"triple-check", v.to_le_bytes().to_vec())?;
+        let two_party = self.n() == 2;
+        let ([x, y, z], seed, com) = if two_party {
+            let (t, seed) = self.gen_leaky_2pc(l)?;
+            (t, seed, None)
+        } else {
+            let (t, seed, v) = self.gen_leaky(l)?;
+            (t, seed, Some(self.commit(b"triple-check", v.to_le_bytes().to_vec())?))
+        };
         // Public random permutation, fixed after every message that could carry a guess.
         let mut perm: Vec<u32> = (0..l as u32).collect();
         let mut prg = Prg::new(&seed, 0x6275_636b_6574_7321); // "buckets!"
@@ -175,16 +297,21 @@ impl Party {
         // The bucket openings travel with the check commitment; nothing is used before the
         // check value has been opened and found to be zero.
         self.open_send(&dvals)?;
-        let coms = self.net.recv_broadcasts()?;
-        let d = self.open_recv(&dvals)?;
-        let opened = self.reveal_after(com, coms)?;
-        let mut sum = 0u128;
-        for o in &opened {
-            sum ^= u128::from_le_bytes(o.as_slice().try_into().map_err(|_| MpcError::Malformed("triple check"))?);
-        }
-        if sum != 0 {
-            return Err(MpcError::Cheat { check: Check::Triple, peer: None });
-        }
+        let d = if let Some(com) = com {
+            let coms = self.net.recv_broadcasts()?;
+            let d = self.open_recv(&dvals)?;
+            let opened = self.reveal_after(com, coms)?;
+            let mut sum = 0u128;
+            for o in &opened {
+                sum ^= u128::from_le_bytes(o.as_slice().try_into().map_err(|_| MpcError::Malformed("triple check"))?);
+            }
+            if sum != 0 {
+                return Err(MpcError::Cheat { check: Check::Triple, peer: None });
+            }
+            d
+        } else {
+            self.open_recv(&dvals)?
+        };
         let start = self.pre.triples[0].len();
         for g in 0..count {
             let lead = perm[g * b] as usize;
@@ -244,7 +371,9 @@ mod tests {
             let before = stats.snapshot();
             all_ok(run_all(&mut parties, |p| p.ensure_triples(300, 1 << 16))).unwrap();
             let traffic = stats.snapshot().since(&before);
-            assert_eq!(traffic.rounds, 8, "n = {n}");
+            // Five rounds with two parties (their authenticated bits come straight from the
+            // Ferret pool), eight with more (three for the fix and its check).
+            assert_eq!(traffic.rounds, if n == 2 { 5 } else { 8 }, "n = {n}");
             let deltas: Vec<u128> = parties.iter().map(|p| p.pre.delta).collect();
             let vals: Vec<Vec<u8>> = (0..3)
                 .map(|c| {
@@ -262,16 +391,44 @@ mod tests {
 
     #[test]
     fn a_wrong_product_share_or_check_value_aborts_everyone() {
-        for fault in [Fault::TripleShare, Fault::TripleCheckValue] {
-            let (mut parties, _) = local_parties(3);
+        for (n, fault) in [(3, Fault::TripleShare), (3, Fault::TripleCheckValue), (2, Fault::TripleShare), (2, Fault::TripleCheckValue)] {
+            let (mut parties, _) = local_parties(n);
             all_ok(run_all(&mut parties, Party::setup_ot)).unwrap();
             parties[1].fault = fault;
             let r = run_all(&mut parties, |p| p.ensure_triples(64, 1 << 16));
-            for honest in [0, 2] {
-                assert_eq!(r[honest], Err(MpcError::Cheat { check: Check::Triple, peer: None }), "{fault:?}");
+            for honest in (0..n).filter(|p| *p != 1) {
+                assert_eq!(r[honest], Err(MpcError::Cheat { check: Check::Triple, peer: None }), "n = {n}, {fault:?}");
             }
             assert!(parties.iter().all(|p| p.pre.triples[0].is_empty()));
         }
+    }
+
+    /// KRRW18's leaky AND leaks by design: a corrupted `G` is the query of `F_Land` on the peer's
+    /// `x`. It aborts when the guess is wrong (`x = 1` selects the corrupted block) and passes
+    /// unnoticed otherwise; the triples that pass are still correct, and bucketing hides the bit.
+    #[test]
+    fn a_corrupted_leaky_and_block_aborts_exactly_on_a_wrong_guess() {
+        let (mut aborted, mut passed) = (0, 0);
+        for _ in 0..12 {
+            let (mut parties, _) = local_parties(2);
+            all_ok(run_all(&mut parties, Party::setup_ot)).unwrap();
+            parties[1].fault = Fault::LeakyAndG;
+            match all_ok(run_all(&mut parties, |p| p.ensure_triples(64, 1 << 16))) {
+                Err(e) => {
+                    assert_eq!(e, MpcError::Cheat { check: Check::Triple, peer: None });
+                    aborted += 1;
+                }
+                Ok(_) => {
+                    let deltas: Vec<u128> = parties.iter().map(|p| p.pre.delta).collect();
+                    let v: Vec<Vec<u8>> = (0..3)
+                        .map(|c| check_shares(&parties.iter().map(|p| p.pre.triples[c].clone()).collect::<Vec<_>>(), &deltas))
+                        .collect();
+                    assert!((0..64).all(|t| v[0][t] & v[1][t] == v[2][t]));
+                    passed += 1;
+                }
+            }
+        }
+        assert!(aborted > 0 && passed > 0, "aborted {aborted}, passed {passed}");
     }
 }
 

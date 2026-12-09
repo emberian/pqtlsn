@@ -15,10 +15,17 @@ use std::sync::Arc;
 pub enum Fault {
     #[default]
     None,
-    /// Send an OT-extension matrix with one row inconsistent across all columns.
+    /// Send a KOS (bootstrap) OT-extension matrix with one row inconsistent across all columns.
     CotMatrix,
+    /// (Ferret sender) corrupt both level messages of one GGM tree level.
+    SilentOtTree,
+    /// (More than two parties) fix a different bit towards one peer than towards the others.
+    AbitFix,
     /// Announce a wrong share of a triple's product.
     TripleShare,
+    /// (Two parties) corrupt the leaky-AND block `G` of the first triple: a selective-failure
+    /// guess of the peer's `x`.
+    LeakyAndG,
     /// Flip a share bit when opening an authenticated value.
     OpenShare,
     /// Corrupt every row of one garbled AND gate.
@@ -153,7 +160,12 @@ pub fn local_parties(n: usize) -> (Vec<Party>, Arc<Stats>) {
         .map(|net| {
             let me = net.id();
             let mut prg = Prg::from_os();
-            let pre = Pre::new(n, me, &mut prg);
+            let mut pre = Pre::new(n, me, &mut prg);
+            if n == 2 && me == 0 {
+                // Two-party authenticated garbling (KRRW18): the evaluator's key has lsb 0, the
+                // garbler's lsb 1. An engine that swaps roles resets it before `setup_ot`.
+                pre.set_delta_lsb(false);
+            }
             Party { net, prg, sid, pre, wires: Wires::new(n, me), triple_batch: 1 << 16, fault: Fault::None }
         })
         .collect();

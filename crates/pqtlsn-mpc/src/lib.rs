@@ -10,6 +10,7 @@ pub mod gadgets;
 pub mod garble;
 pub mod gtp;
 pub mod halfgates;
+pub mod krrw;
 pub mod net;
 pub mod notarize;
 pub mod party;

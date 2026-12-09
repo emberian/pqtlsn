@@ -13,6 +13,9 @@ pub enum Check {
     Triple,
     /// A garbled-circuit wire label presented as proof of a masked value.
     Label,
+    /// The two-party batch check that every AND gate's masked output is consistent with the
+    /// masks (KRRW18 Fig. 3, steps 6-8): a wrong garbled row, input label or masked value.
+    Garbling,
     /// Parties disagree about a broadcast message.
     Broadcast,
     /// Parties disagree about the public inputs or the circuit.

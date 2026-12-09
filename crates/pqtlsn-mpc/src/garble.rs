@@ -44,13 +44,13 @@ pub type Handle = u32;
 
 /// One party's view of the session's persistent secret wires.
 pub struct Wires {
-    masks: AuthBits,
+    pub(crate) masks: AuthBits,
     /// Garblers: the zero-label of each wire.
-    label0: Vec<u128>,
-    /// Evaluator: the masked value of each wire.
-    masked: Vec<u8>,
+    pub(crate) label0: Vec<u128>,
+    /// Evaluator (with two parties, both parties): the masked value of each wire.
+    pub(crate) masked: Vec<u8>,
     /// Evaluator: one label per garbler per wire.
-    labels: Vec<u128>,
+    pub(crate) labels: Vec<u128>,
 }
 
 impl Wires {
@@ -116,7 +116,7 @@ fn row_pad(la: u128, lb: u128, garbler: usize, gate: u64, row: usize, out: &mut 
     }
 }
 
-fn wire_rows(src: &AuthBits, n: usize, me: usize, wires: &[u32]) -> AuthBits {
+pub(crate) fn wire_rows(src: &AuthBits, n: usize, me: usize, wires: &[u32]) -> AuthBits {
     let mut out = AuthBits::zeros(n, me, wires.len());
     for (i, w) in wires.iter().enumerate() {
         out.set_row(i, src, *w as usize);
@@ -126,7 +126,7 @@ fn wire_rows(src: &AuthBits, n: usize, me: usize, wires: &[u32]) -> AuthBits {
 
 impl Party {
     /// Send this party's shares of `vals` to `to`, with a digest of their MACs under `to`'s key.
-    fn send_shares(&mut self, to: usize, vals: &AuthBits, tamper: bool) -> Result<()> {
+    pub(crate) fn send_shares(&mut self, to: usize, vals: &AuthBits, tamper: bool) -> Result<()> {
         let mut msg = pack_bits(&vals.bits);
         if tamper && !msg.is_empty() {
             msg[0] ^= 1;
@@ -142,7 +142,7 @@ impl Party {
     }
 
     /// Receive `from`'s shares of `vals` and verify their MACs against this party's keys.
-    fn recv_shares(&mut self, from: usize, vals: &AuthBits) -> Result<Vec<u8>> {
+    pub(crate) fn recv_shares(&mut self, from: usize, vals: &AuthBits) -> Result<Vec<u8>> {
         let len = vals.len();
         let msg = self.net.recv(from)?;
         if msg.len() != len.div_ceil(8) + 32 {
@@ -163,7 +163,12 @@ impl Party {
 
     /// Evaluate `stage`. `my_inputs` are this party's private input bits (one per byte) in the
     /// circuit's declaration order.
+    /// With two parties this is KRRW18's half-gates authenticated garbling ([`crate::krrw`]);
+    /// with more, the WRK17 multi-party protocol below.
     pub fn run_stage(&mut self, stage: &Stage, my_inputs: &[u8]) -> Result<StageResult> {
+        if self.n() == 2 {
+            return self.run_stage_2pc(stage, my_inputs);
+        }
         let (me, n) = (self.me(), self.n());
         let w = n - 1;
         let c = &stage.circuit;
@@ -717,7 +722,9 @@ mod tests {
                 p.run_stage(&stage2, &bits)
             }))
             .unwrap();
-            assert_eq!(stats.snapshot().since(&before).rounds, if n == 2 { 4 } else { 5 }, "n = {n}");
+            // Two parties: KRRW18's five rounds (the batch check adds one); more: WRK17's four
+            // plus the broadcast comparison.
+            assert_eq!(stats.snapshot().since(&before).rounds, 5, "n = {n}");
             let u_bits: Vec<bool> = r2[n - 1].outputs[0].as_ref().unwrap().iter().map(|x| *x == 1).collect();
             assert_eq!(bits_to_bytes(&u_bits), vec![(want_s ^ 0xff) & v_val], "n = {n}");
             assert_eq!(r2[0].outputs[1].as_ref().unwrap(), &vec![want_s & 1, 1]);
@@ -809,6 +816,36 @@ mod tests {
                     assert!(res.is_err(), "{fault:?}: honest party {p} must not output");
                 }
             }
+        }
+    }
+
+    /// Two parties (KRRW18): every deviation is caught before the honest party outputs. A wrong
+    /// garbled row, a wrong input label or a wrong masked output fails the batch check of the
+    /// AND gates; mask shares and openings are MAC-checked as with more parties.
+    #[test]
+    fn two_party_deviations_abort_before_any_output() {
+        let cases: [(usize, Fault, Check); 6] = [
+            (1, Fault::GarbledRow, Check::Garbling),
+            (1, Fault::InputLabel, Check::Garbling),
+            (1, Fault::OutputMask, Check::Mac),
+            (1, Fault::OpenShare, Check::Mac),
+            (0, Fault::MaskedOutput, Check::Garbling),
+            (0, Fault::OutputMask, Check::Mac),
+        ];
+        for (cheater, fault, check) in cases {
+            let (mut parties, _) = local_parties(2);
+            all_ok(run_all(&mut parties, Party::setup_ot)).unwrap();
+            let stage = and_stage(2);
+            let (ab, an) = (stage.circuit.inputs.len() + stage.circuit.ands, stage.circuit.ands);
+            all_ok(run_all(&mut parties, |p| {
+                p.ensure_abits(ab)?;
+                p.ensure_triples(an, 1 << 16)
+            }))
+            .unwrap();
+            parties[cheater].fault = fault;
+            let r = run_all(&mut parties, |p| p.run_stage(&stage, &[1; 8]));
+            let honest = 1 - cheater;
+            assert_eq!(r[honest].as_ref().err(), Some(&MpcError::Cheat { check, peer: Some(cheater) }), "{fault:?}");
         }
     }
 
