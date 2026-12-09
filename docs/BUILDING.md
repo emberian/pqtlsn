@@ -8,7 +8,7 @@ Nothing is deployed to a public cluster yet. Everything below runs against a loc
 
 | Piece | Depend on it | How |
 |---|---|---|
-| `crates/pqtlsn-sol-wire` | yes: it is the single source of every account layout, the statement, the release message and every instruction encoder | `no_std`, no dependencies, no allocation. Read accounts through its offset constants and `account::answer`; build instruction data with `ix::CreateRequest::encode`, `ix::commit`, `ix::release` and the rest. Never copy an offset or a tag into your own code by hand: the layouts change, and the crate changes with them. |
+| `crates/pqtlsn-sol-wire` | yes: it is the single source of every account layout, the statement, the release message and every instruction encoder | `no_std`, no dependencies, no allocation. Read accounts through its offset constants, `account::answer` (query 0's value and the request's policy) and `account::result` (each query's result, also in UNANSWERED); build instruction data with `ix::CreateRequest::encode`, `ix::commit`, `ix::release` and the rest. Never copy an offset or a tag into your own code by hand: the layouts change, and the crate changes with them. |
 | [`LAYOUTS.md`](LAYOUTS.md) | as a reference and a change log | generated from the wire crate by `cargo run -q -p pqtlsn-sol-wire --example layouts`; CI fails if it is stale, so every layout change is a diff of that file. |
 | `sol/consumer` | as a template to copy | an example consumer program: pins a server, a template, a query, a seat set and a minimum threshold, asks by CPI, reads the answer with no CPI. |
 | `sol/client` (`pqtlsn-sol`) | as a tool and a reference client | every instruction, with the PDAs, as `Ix` builders; the CLI below. |
@@ -17,7 +17,7 @@ Nothing is deployed to a public cluster yet. Everything below runs against a loc
 
 ### How you will know a layout changed
 
-- Every program account opens with an 8-byte magic whose last character is its layout version (`PQSLREQ6`,
+- Every program account opens with an 8-byte magic whose last character is its layout version (`PQSLREQ7`,
   `PQSLSTS5`, and the example consumer's `PQSLCON4`). The wire crate compares all eight bytes, so an old reader
   refuses a new account instead of misreading it. Check the magic in your own code the same way (or use the
   crate's readers, which do).
@@ -36,7 +36,7 @@ statement's role, the release message, Jorts Everyday80 seat keys, at most four 
 This runs a real session against a live API (api.kraken.com's public time endpoint, which serves TLS 1.3 with
 `X25519MLKEM768` and `TLS_CHACHA20_POLY1305_SHA256`) with two seats in their own processes, on a local
 validator, in mode A (the requester is its own prover). A 2-of-2 set reads the chain at `confirmed` from one
-endpoint; a set with `t < n` needs two endpoints on distinct hosts (DESIGN.md §6).
+endpoint; a set with `t < n` needs two endpoints on distinct hosts (DESIGN.md §5).
 
 Needs: Rust (`rustup`), `curl`, `openssl`, about 8 GB of free memory (the prover peaks near 3 GB, each seat less),
 and network access to api.kraken.com.
@@ -184,7 +184,7 @@ the cost model a payout scheme has to beat.
 ### An explorer for requests, seats and fees
 
 **Exists:** all state is in program accounts with fixed layouts. Find them with `getProgramAccounts` filtered by
-the magic at offset 0 (`PQSLREQ6` requests, `PQSLSTS5` seat sets), decode with the wire crate's offsets (or a port
+the magic at offset 0 (`PQSLREQ7` requests, `PQSLSTS5` seat sets), decode with the wire crate's offsets (or a port
 of [`LAYOUTS.md`](LAYOUTS.md)), and read the result with `account::answer`. Seat registration, rotation and expiry
 are logged as `pqtlsn/seat` events, expiries with silent seats as `pqtlsn/silent`. Per seat: `EARNED`, the leaf
 bitmap (how many releases a key has left), expiry. Per request: state, fees, bond, who released, who was wrong or
