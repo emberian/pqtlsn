@@ -15,7 +15,7 @@ use std::sync::Arc;
 pub enum Fault {
     #[default]
     None,
-    /// Send a KOS (bootstrap) OT-extension matrix with one row inconsistent across all columns.
+    /// Send an IKNP (bootstrap) OT-extension matrix with one row inconsistent across all columns.
     CotMatrix,
     /// (Ferret sender) corrupt both level messages of one GGM tree level.
     SilentOtTree,

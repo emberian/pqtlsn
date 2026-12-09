@@ -14,8 +14,9 @@
 //! Random authenticated bits come from correlated OT between every ordered pair:
 //!
 //! * **Setup** ([`Party::setup_ot`]): 128 ML-KEM-1024 base OTs per ordered pair
-//!   ([`pqtlsn_crypto::ot::base`]), one KOS extension of [`ferret::SETUP`]`.base()` COTs
-//!   ([`pqtlsn_crypto::ot::ext`], the only use of IKNP left), and one Ferret setup iteration.
+//!   ([`pqtlsn_crypto::ot::base`]), one IKNP extension of [`ferret::SETUP`]`.base()` COTs with
+//!   SoftSpokenOT's consistency check ([`pqtlsn_crypto::ot::ext`], the only use of IKNP left),
+//!   and one Ferret setup iteration.
 //! * **Bulk** ([`Party::refill_cots`]): Ferret main iterations ([`pqtlsn_crypto::ot::ferret`],
 //!   malicious, regular-noise primal LPN), about 0.13 bytes per COT instead of IKNP's 16.
 //!
@@ -23,8 +24,8 @@
 //! parties that is already a random authenticated bit. With more, a party keeps the bits it
 //! received towards its first peer, sends every other peer the difference (one bit per bit and
 //! peer, the "Fix" of Ferret Sec. 6.1 and CWYY23 Sec. 2.4), and proves it used the same bits
-//! everywhere with the KOS-style combination `x~` broadcast to all peers and the matching MAC
-//! combination sent to each ([`pqtlsn_crypto::ot::ext::receiver_check_x`]): a party that fixed
+//! everywhere with the combination `x~` broadcast to all peers and the matching MAC
+//! combination sent to each ([`pqtlsn_crypto::ot::ext::combine_bits`]): a party that fixed
 //! different bits towards two peers can match both only by guessing one peer's `Delta`.
 
 use crate::error::{cheat, Check, MpcError, Result};
@@ -328,8 +329,8 @@ fn unpack_all(bytes: &[u8]) -> Vec<u8> {
 }
 
 impl Party {
-    /// Base OTs, the KOS bootstrap and the Ferret setup iteration for every ordered pair. Six
-    /// rounds: two of base OT, then (KOS matrix) (KOS challenge + Ferret trees) (KOS check +
+    /// Base OTs, the IKNP bootstrap and the Ferret setup iteration for every ordered pair. Six
+    /// rounds: two of base OT, then (IKNP matrix) (check challenge + Ferret trees) (check answer +
     /// Ferret challenge) (Ferret answer).
     pub fn setup_ot(&mut self) -> Result<()> {
         let (me, delta) = (self.me(), self.pre.delta);
@@ -341,29 +342,29 @@ impl Party {
             self.net.send(p, msg)?;
             states.push(st);
         }
-        let mut kos_recv: Vec<Option<CotReceiver>> = (0..self.n()).map(|_| None).collect();
+        let mut iknp_recv: Vec<Option<CotReceiver>> = (0..self.n()).map(|_| None).collect();
         for &p in &peers {
             let msg = self.net.recv(p)?;
             let (pairs, reply) = sender_respond(&msg, KAPPA, &pair_sid(&self.sid, p, me), &mut self.prg)
                 .map_err(|_| MpcError::Malformed("base OT"))?;
-            kos_recv[p] = Some(CotReceiver::new(&pairs));
+            iknp_recv[p] = Some(CotReceiver::new(&pairs));
             self.net.send(p, reply)?;
         }
-        let mut kos_send: Vec<Option<CotSender>> = (0..self.n()).map(|_| None).collect();
+        let mut iknp_send: Vec<Option<CotSender>> = (0..self.n()).map(|_| None).collect();
         for (&p, st) in peers.iter().zip(states) {
             let reply = self.net.recv(p)?;
             let seeds = st.finish(&reply).map_err(|_| MpcError::Malformed("base OT"))?;
-            kos_send[p] = Some(CotSender::new(delta, &seeds));
+            iknp_send[p] = Some(CotSender::new(delta, &seeds));
         }
 
-        // ---- KOS: SETUP.base() random COTs plus the 128 the check sacrifices.
+        // ---- IKNP: SETUP.base() random COTs plus the 128 the check sacrifices.
         let m = ferret::SETUP.base();
         let keep = ferret::MAIN.base();
-        let mut kos_bits: Vec<Vec<u8>> = vec![Vec::new(); self.n()];
-        let mut kos_macs: Vec<Vec<u128>> = vec![Vec::new(); self.n()];
+        let mut iknp_bits: Vec<Vec<u8>> = vec![Vec::new(); self.n()];
+        let mut iknp_macs: Vec<Vec<u128>> = vec![Vec::new(); self.n()];
         for (k, &p) in peers.iter().enumerate() {
             let bits = self.prg.bytes((m + CHECK_BITS) / 8);
-            let (mut u, t) = kos_recv[p].as_mut().expect("set above").extend(&bits);
+            let (mut u, t) = iknp_recv[p].as_mut().expect("set above").extend(&bits);
             if self.fault == Fault::CotMatrix && k == 0 {
                 // Row 0 gets a different choice bit in a random half of the columns.
                 let flips = self.prg.bytes(KAPPA);
@@ -372,16 +373,16 @@ impl Party {
                 }
             }
             self.net.send(p, u)?;
-            kos_bits[p] = bits;
-            kos_macs[p] = t;
+            iknp_bits[p] = bits;
+            iknp_macs[p] = t;
         }
-        // As KOS sender: keys, a challenge chosen after the matrix, and the Ferret trees on the
+        // As IKNP sender: keys, a challenge chosen after the matrix, and the Ferret trees on the
         // (not yet checked) keys; the receiver's check below covers them before any use.
-        let mut kos_keys: Vec<Vec<u128>> = vec![Vec::new(); self.n()];
+        let mut iknp_keys: Vec<Vec<u128>> = vec![Vec::new(); self.n()];
         let mut chi_seeds: Vec<[u8; 32]> = vec![[0; 32]; self.n()];
         for &p in &peers {
             let u = self.net.recv(p)?;
-            let keys = kos_send[p]
+            let keys = iknp_send[p]
                 .as_mut()
                 .expect("set above")
                 .extend((m + CHECK_BITS) / 8, &u)
@@ -395,42 +396,39 @@ impl Party {
             let mut msg = chi_seeds[p].to_vec();
             msg.extend_from_slice(&sender.round1(&ferret::SETUP, keep, &mut self.prg));
             self.net.send(p, msg)?;
-            kos_keys[p] = keys;
+            iknp_keys[p] = keys;
             self.pre.cot_send[p] = Some(sender);
         }
-        // As KOS receiver: the KOS check values and the Ferret challenge.
+        // As IKNP receiver: the SoftSpokenOT check answer and the Ferret challenge.
         for &p in &peers {
             let msg = self.net.recv(p)?;
             if msg.len() != 32 + ferret::SETUP.msg1_len() {
                 return Err(MpcError::Malformed("OT setup"));
             }
-            let chi = ext::check_coefficients(&msg[..32].try_into().unwrap(), m);
-            let x = ext::receiver_check_x(&kos_bits[p], &chi);
-            let t = ext::receiver_check_t(&kos_macs[p], &chi);
-            let bits = unpack_all(&kos_bits[p])[..m].to_vec();
-            let mut receiver = FerretReceiver::new(ferret_sid(&self.sid, p, me), bits, kos_macs[p][..m].to_vec());
+            let (x, digest) = ext::consistency_proof(&msg[..32].try_into().unwrap(), &iknp_bits[p], &iknp_macs[p]);
+            let bits = unpack_all(&iknp_bits[p])[..m].to_vec();
+            let mut receiver = FerretReceiver::new(ferret_sid(&self.sid, p, me), bits, iknp_macs[p][..m].to_vec());
             receiver.threads = ferret_threads(self.n());
             let challenge =
                 receiver.round2(&ferret::SETUP, keep, &msg[32..], &mut self.prg).map_err(|_| MpcError::Malformed("Ferret trees"))?;
             let mut out = x.to_le_bytes().to_vec();
-            out.extend_from_slice(&t.to_le_bytes());
+            out.extend_from_slice(&digest);
             out.extend_from_slice(&challenge);
             self.net.send(p, out)?;
             self.pre.cot_recv[p] = Some(receiver);
         }
-        // As sender: verify KOS, answer the Ferret challenge.
+        // As sender: verify the extension, answer the Ferret challenge.
         for &p in &peers {
             let msg = self.net.recv(p)?;
-            if msg.len() < 32 {
+            if msg.len() < 48 {
                 return Err(MpcError::Malformed("OT setup"));
             }
-            let chi = ext::check_coefficients(&chi_seeds[p], m);
-            let (x, t) = (u128::from_le_bytes(msg[..16].try_into().unwrap()), u128::from_le_bytes(msg[16..32].try_into().unwrap()));
-            if ext::sender_check(delta, &kos_keys[p], &chi, x, t).is_err() {
+            let x = u128::from_le_bytes(msg[..16].try_into().unwrap());
+            if ext::verify_consistency(&chi_seeds[p], delta, &iknp_keys[p], x, &msg[16..48].try_into().unwrap()).is_err() {
                 return cheat(Check::OtConsistency, p);
             }
             let sender = self.pre.cot_send[p].as_mut().expect("set above");
-            let (answer, keys) = sender.round3(&msg[32..]).map_err(|_| MpcError::Malformed("Ferret challenge"))?;
+            let (answer, keys) = sender.round3(&msg[48..]).map_err(|_| MpcError::Malformed("Ferret challenge"))?;
             self.pre.cot_keys[p] = keys;
             self.net.send(p, answer)?;
         }
@@ -444,8 +442,8 @@ impl Party {
             self.pre.cot_bits[p] = bits;
             self.pre.cot_macs[p] = macs;
         }
-        zeroize::Zeroize::zeroize(&mut kos_macs);
-        zeroize::Zeroize::zeroize(&mut kos_keys);
+        zeroize::Zeroize::zeroize(&mut iknp_macs);
+        zeroize::Zeroize::zeroize(&mut iknp_keys);
         Ok(())
     }
 
@@ -567,10 +565,10 @@ impl Party {
             let seed = self.coin_open(coin)?;
             let chi = ext::check_coefficients(&seed, m);
             let packed = pack_bits(&bits);
-            let x_tilde = ext::receiver_check_x(&packed, &chi);
+            let x_tilde = ext::combine_bits(&packed, &chi);
             self.net.broadcast(&x_tilde.to_le_bytes())?;
             for &p in &peers {
-                self.net.send(p, ext::receiver_check_t(&macs[p], &chi).to_le_bytes().to_vec())?;
+                self.net.send(p, ext::combine_macs(&macs[p], &chi).to_le_bytes().to_vec())?;
             }
             let xs = self.net.recv_broadcasts()?;
             for &p in &peers {
@@ -578,7 +576,7 @@ impl Party {
                 let (Ok(x), Ok(t)) = (<[u8; 16]>::try_from(xs[p].as_slice()), <[u8; 16]>::try_from(t.as_slice())) else {
                     return Err(MpcError::Malformed("OT check"));
                 };
-                if ext::sender_check(self.pre.delta, &keys[p], &chi, u128::from_le_bytes(x), u128::from_le_bytes(t)).is_err() {
+                if ext::verify_combination(self.pre.delta, &keys[p], &chi, u128::from_le_bytes(x), u128::from_le_bytes(t)).is_err() {
                     return cheat(Check::OtConsistency, p);
                 }
             }
@@ -768,7 +766,7 @@ pub(crate) mod tests {
         assert_eq!(r[0], Err(MpcError::Cheat { check: Check::Mac, peer: Some(2) }));
         assert_eq!(r[1], Err(MpcError::Cheat { check: Check::Mac, peer: Some(2) }));
 
-        // A bad KOS matrix in the bootstrap, a corrupted Ferret tree in the setup iteration or in
+        // A bad IKNP matrix in the bootstrap, a corrupted Ferret tree in the setup iteration or in
         // a main iteration, and (with three parties) a party that fixes different bits towards
         // different peers: each is caught by the peer it cheated.
         for (n, fault, phase) in [(2usize, Fault::CotMatrix, 0), (2, Fault::SilentOtTree, 0), (3, Fault::AbitFix, 1)] {

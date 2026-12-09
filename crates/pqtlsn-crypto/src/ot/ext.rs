@@ -1,5 +1,5 @@
-//! Correlated-OT extension: IKNP with the KOS15 consistency check. In the MPC engine it runs once
-//! per ordered pair, for the base COTs of the first [`super::ferret`] iteration
+//! Correlated-OT extension: IKNP with the consistency check of SoftSpokenOT. In the MPC engine
+//! it runs once per ordered pair, for the base COTs of the first [`super::ferret`] iteration
 //! ([`super::ferret::SETUP`]`.base()` of them); every later COT comes from Ferret.
 //!
 //! From 128 base OTs the two parties stretch any number of correlated OTs under one global
@@ -15,17 +15,28 @@
 //! The roles of the base OTs are reversed: the COT sender is the base-OT *receiver* with the bits
 //! of `Delta` as its choices.
 //!
-//! Active security against a receiver that sends an inconsistent matrix comes from the KOS check
-//! ([`receiver_check_x`], [`receiver_check_t`], [`sender_check`]): after the matrix is fixed, a
-//! random linear combination of all rows over `GF(2^128)` is opened and must satisfy the MAC
-//! relation. The last [`CHECK_BITS`] rows of an extension are sacrificed to mask the opened
-//! combination. As in KOS, a cheating receiver passes with probability `2^-c` only by guessing
-//! `c` bits of `Delta`, which leaves forgeries at `2^-(128 - c)`. (Roy, ePrint 2022/192, points
-//! out that the published KOS proof has a gap for which no attack on this single-batch form is
-//! known; SoftSpokenOT's check is the drop-in tightening.)
+//! **Consistency check.** A receiver that sends an inconsistent matrix is caught by the check of
+//! Roy, "SoftSpokenOT" (CRYPTO 2022, ePrint 2022/192, Fig. 9) instantiated for IKNP (`p = q = 2`,
+//! `k = 1`, the repetition code): after the matrix is fixed the sender picks a linear hash
+//! `R = [R' | I_128]` with `R'` uniform (expanded from a seed), the receiver opens `U~ = R x`
+//! (128 bits) and the hash of `V~ = R M` (128 rows), and the sender checks
+//! `V~ = R K xor U~ Delta^T` ([`consistency_proof`], [`verify_consistency`]). `R` is
+//! `2^-128`-almost universal and its last 128 columns are the identity, so the sacrificed last
+//! [`CHECK_BITS`] rows hide what `U~` reveals. Thm. 4.5 bounds a cheating receiver's advantage by
+//! `2^-127 + 2^-64` (the second term only for the pre-commitment property); passing with
+//! inconsistent columns still requires guessing the bits of `Delta` they touch, a selective
+//! abort the base-OT layer already concedes. This replaces the KOS15 check, whose Lemma 1 Roy
+//! shows false (Sect. 4.1, a collision counterexample and a `2^(-3 lambda / 5)` attack with
+//! `2^(lambda / 5)` queries), with no sound proof known.
+//!
+//! The `GF(2^128)` combination functions ([`check_coefficients`], [`combine_bits`],
+//! [`combine_macs`], [`verify_combination`]) are a different, standard tool: a batched MAC check
+//! that opened bits match MACs that are already correct, used by the MPC engine to show that a
+//! party fixed the same bits towards every peer.
 
 use super::OtError;
 use crate::gf128;
+use crate::keccak::Sponge;
 use crate::rng::Prg;
 
 /// Number of base OTs, the width of `Delta`.
@@ -149,8 +160,8 @@ impl CotSender {
     }
 }
 
-/// The public coefficients `chi_t` of the check, expanded from a seed both parties agreed on
-/// *after* the matrix was sent.
+/// The public coefficients `chi_t` of a batched MAC check, expanded from a seed both parties
+/// agreed on *after* the checked values were fixed.
 #[must_use]
 pub fn check_coefficients(seed: &[u8; 32], count: usize) -> Vec<u128> {
     let mut prg = Prg::new(seed, 0x6b6f_735f_6368_6563); // "kos_chec"
@@ -162,12 +173,12 @@ fn bit(bits: &[u8], i: usize) -> bool {
     (bits[i / 8] >> (i % 8)) & 1 == 1
 }
 
-/// `x~ = sum_{t < m} chi_t x_t + (x_m .. x_(m+127) as a field element)`: the receiver's opened
-/// bit combination. `bits` holds `m + 128` bits, `chi.len() == m`. It depends only on the bits,
-/// so a party extending the same bits towards several peers sends the same `x~` to all of them,
-/// which is how the peers know it used the same bits with each.
+/// `x~ = sum_{t < m} chi_t x_t + (x_m .. x_(m+127) as a field element)`: the opened bit
+/// combination. `bits` holds `m + 128` bits, `chi.len() == m`. It depends only on the bits, so a
+/// party that holds MACs on the same bits towards several peers sends the same `x~` to all of
+/// them, which is how the peers know it used the same bits with each.
 #[must_use]
-pub fn receiver_check_x(bits: &[u8], chi: &[u128]) -> u128 {
+pub fn combine_bits(bits: &[u8], chi: &[u128]) -> u128 {
     let m = chi.len();
     assert_eq!(bits.len() * 8, m + CHECK_BITS);
     let mut x = 0u128;
@@ -189,16 +200,78 @@ fn combine(values: &[u128], chi: &[u128]) -> u128 {
     acc
 }
 
-/// `t~ = sum chi_t M_t + sum_h X^h M_(m+h)`: the receiver's opened MAC combination.
+/// `t~ = sum chi_t M_t + sum_h X^h M_(m+h)`: the matching MAC combination.
 #[must_use]
-pub fn receiver_check_t(macs: &[u128], chi: &[u128]) -> u128 {
+pub fn combine_macs(macs: &[u128], chi: &[u128]) -> u128 {
     combine(macs, chi)
 }
 
-/// The sender's verdict: `t~ == q~ + x~ * Delta`.
-pub fn sender_check(delta: u128, keys: &[u128], chi: &[u128], x_tilde: u128, t_tilde: u128) -> Result<(), OtError> {
+/// The key holder's verdict: `t~ == q~ + x~ * Delta`.
+pub fn verify_combination(delta: u128, keys: &[u128], chi: &[u128], x_tilde: u128, t_tilde: u128) -> Result<(), OtError> {
     let q = combine(keys, chi);
     if crate::ct::ct_eq(&(q ^ gf128::mul(x_tilde, delta)).to_le_bytes(), &t_tilde.to_le_bytes()) {
+        Ok(())
+    } else {
+        Err(OtError::ConsistencyCheck)
+    }
+}
+
+/// The first `rows` columns of `R'`, one 128-bit column per extension row, from the sender's seed.
+fn hash_columns(seed: &[u8; 32], rows: usize) -> Vec<u128> {
+    let mut prg = Prg::new(seed, 0x736f_6674_7370_6b6e); // "softspkn"
+    (0..rows).map(|_| prg.next_u128()).collect()
+}
+
+/// `R v` for 128-bit rows `v` (the last 128 rows enter through the identity block).
+fn hash_rows(cols: &[u128], v: &[u128]) -> [u128; CHECK_BITS] {
+    let m = cols.len();
+    let mut out = [0u128; CHECK_BITS];
+    out.copy_from_slice(&v[m..m + CHECK_BITS]);
+    for (c, row) in cols.iter().zip(&v[..m]) {
+        let mut c = *c;
+        while c != 0 {
+            let j = c.trailing_zeros() as usize;
+            out[j] ^= row;
+            c &= c - 1;
+        }
+    }
+    out
+}
+
+fn digest_rows(rows: &[u128; CHECK_BITS]) -> [u8; 32] {
+    let mut h = Sponge::new(136, 0x06);
+    h.absorb(b"pqtlsn/softspoken-check");
+    for r in rows {
+        h.absorb(&r.to_le_bytes());
+    }
+    let mut d = [0u8; 32];
+    h.squeeze(&mut d);
+    d
+}
+
+/// The receiver's answer to the sender's challenge `seed`: `U~ = R x` and `H(R M)`. `bits` are
+/// the packed choice bits of one extension (`m + 128` of them), `macs` its MACs.
+#[must_use]
+pub fn consistency_proof(seed: &[u8; 32], bits: &[u8], macs: &[u128]) -> (u128, [u8; 32]) {
+    let total = 8 * bits.len();
+    assert!(total == macs.len() && total > CHECK_BITS);
+    let cols = hash_columns(seed, total - CHECK_BITS);
+    let x: Vec<u128> = (0..total).map(|i| u128::from(bit(bits, i))).collect();
+    // U~ bit j is the parity of the x_i whose column has bit j set, plus x_(m+j).
+    let ux = hash_rows(&cols, &x);
+    let u_tilde = ux.iter().enumerate().fold(0u128, |a, (j, v)| a | ((v & 1) << j));
+    (u_tilde, digest_rows(&hash_rows(&cols, macs)))
+}
+
+/// The sender's verdict on [`consistency_proof`]: `H(R K xor U~ Delta^T) == H(R M)`.
+pub fn verify_consistency(seed: &[u8; 32], delta: u128, keys: &[u128], u_tilde: u128, digest: &[u8; 32]) -> Result<(), OtError> {
+    assert!(keys.len() > CHECK_BITS);
+    let cols = hash_columns(seed, keys.len() - CHECK_BITS);
+    let mut rk = hash_rows(&cols, keys);
+    for (j, r) in rk.iter_mut().enumerate() {
+        *r ^= delta & crate::ct::mask128((u_tilde >> j) & 1 == 1);
+    }
+    if crate::ct::ct_eq(&digest_rows(&rk), digest) {
         Ok(())
     } else {
         Err(OtError::ConsistencyCheck)
@@ -244,10 +317,32 @@ mod tests {
                 let want = keys[t] ^ if bit(&bits, t) { s.delta() } else { 0 };
                 assert_eq!(macs[t], want, "round {round} row {t}");
             }
-            let chi = check_coefficients(&prg.seed(), m);
-            let (x, t) = (receiver_check_x(&bits, &chi), receiver_check_t(&macs, &chi));
-            sender_check(s.delta(), &keys, &chi, x, t).unwrap();
-            assert_eq!(sender_check(s.delta(), &keys, &chi, x ^ 1, t), Err(OtError::ConsistencyCheck));
+            let seed = prg.seed();
+            let (ut, d) = consistency_proof(&seed, &bits, &macs);
+            verify_consistency(&seed, s.delta(), &keys, ut, &d).unwrap();
+            assert_eq!(verify_consistency(&seed, s.delta(), &keys, ut ^ 1, &d), Err(OtError::ConsistencyCheck));
+            // The combination check used for cross-peer consistency also accepts honest values.
+            let chi = check_coefficients(&seed, m);
+            verify_combination(s.delta(), &keys, &chi, combine_bits(&bits, &chi), combine_macs(&macs, &chi)).unwrap();
+        }
+    }
+
+    /// `U~` is `R x`, computed bit by bit from a dense `R`.
+    #[test]
+    fn the_linear_hash_matches_its_definition() {
+        let mut prg = Prg::new(&[6u8; 32], 0);
+        let m = 40;
+        let bits = prg.bytes((m + CHECK_BITS) / 8);
+        let macs: Vec<u128> = (0..m + CHECK_BITS).map(|_| prg.next_u128()).collect();
+        let seed = prg.seed();
+        let cols = hash_columns(&seed, m);
+        let (ut, _) = consistency_proof(&seed, &bits, &macs);
+        for j in 0..CHECK_BITS {
+            let mut want = bit(&bits, m + j);
+            for i in 0..m {
+                want ^= bit(&bits, i) & ((cols[i] >> j) & 1 == 1);
+            }
+            assert_eq!((ut >> j) & 1 == 1, want, "row {j}");
         }
     }
 
@@ -261,10 +356,10 @@ mod tests {
         // Flip one bit of one column: row 9 now uses a different choice bit in column 40 only.
         u[40 * bits.len() + 1] ^= 2;
         let keys = s.extend(bits.len(), &u).unwrap();
-        let chi = check_coefficients(&prg.seed(), m);
-        let (x, t) = (receiver_check_x(&bits, &chi), receiver_check_t(&macs, &chi));
-        let verdict = sender_check(s.delta(), &keys, &chi, x, t);
-        // The tampered row is consistent only if bit 40 of Delta is zero (the KOS guessing bound).
+        let seed = prg.seed();
+        let (ut, d) = consistency_proof(&seed, &bits, &macs);
+        let verdict = verify_consistency(&seed, s.delta(), &keys, ut, &d);
+        // The tampered row is consistent only if bit 40 of Delta is zero (a selective abort).
         if (s.delta() >> 40) & 1 == 1 {
             assert_eq!(verdict, Err(OtError::ConsistencyCheck));
         } else {
@@ -285,8 +380,8 @@ mod tests {
             u[j * bits.len()] ^= (prg.next_u64() & 1) as u8;
         }
         let keys = s.extend(bits.len(), &u).unwrap();
-        let chi = check_coefficients(&prg.seed(), m);
-        let (x, t) = (receiver_check_x(&bits, &chi), receiver_check_t(&macs, &chi));
-        assert_eq!(sender_check(s.delta(), &keys, &chi, x, t), Err(OtError::ConsistencyCheck));
+        let seed = prg.seed();
+        let (ut, d) = consistency_proof(&seed, &bits, &macs);
+        assert_eq!(verify_consistency(&seed, s.delta(), &keys, ut, &d), Err(OtError::ConsistencyCheck));
     }
 }
