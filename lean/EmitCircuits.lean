@@ -4,6 +4,7 @@ import PqTlsn.Circuit.Keccak
 import PqTlsn.Circuit.Decode
 import PqTlsn.Circuit.ChaCha20
 import PqTlsn.Circuit.Kdf
+import PqTlsn.Circuit.Handshake
 
 open PqTlsn.Circuit.XorAnd PqTlsn.Circuit.Prog
 
@@ -33,7 +34,10 @@ def artifacts : List (String × Circuit × String) :=
 
 /-- Programs of calls to the circuits above (`DIR/<name>.prog`, `PqTlsn.Circuit.Prog.renderProg`). -/
 def programs : List (String × Prog × String) :=
-  [("app_keys_sha256", PqTlsn.Circuit.Kdf.appKeysProg, "PqTlsn.Circuit.Kdf.appKeys_eval")]
+  [("app_keys_sha256", PqTlsn.Circuit.Kdf.appKeysProg, "PqTlsn.Circuit.Kdf.appKeys_eval")] ++
+  ([(4, 1), (5, 1), (4, 2), (5, 3), (5, 4)].map fun (k, n) =>
+    (s!"handshake_mlkem_sha256_n{n + 1}_k{k + 2}", PqTlsn.Circuit.Handshake.hsProg k n,
+      "PqTlsn.Circuit.Handshake.handshake_eval"))
 
 def main (args : List String) : IO UInt32 := do
   match args with

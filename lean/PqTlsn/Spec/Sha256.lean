@@ -1,7 +1,6 @@
 /-! # `PqTlsn.Spec.Sha256` — FIPS 180-4 SHA-256 compression, the specification
 
-Copied from `Dsig.Emit.RealCrypto` (dregg-winter-workshop `dsig-v2/lean/Dsig/Emit/RealCryptoDescriptors.lean`),
-the specification part only: the circuits in `PqTlsn.Circuit` are proved against these functions. -/
+The FIPS 180-4 specification: the circuits in `PqTlsn.Circuit` are proved against these functions. -/
 
 namespace PqTlsn.Spec.Sha256
 

@@ -455,15 +455,47 @@ pub enum Program {
     /// through the server `Finished` (bytes 32..64), SHA-256: `CATS_0 ‖ SATS_0 ‖ key(32) ‖
     /// iv(12)`, byte `i` bit `b` at `8 i + b`. Theorem `PqTlsn.Circuit.Kdf.appKeys_eval`.
     AppKeysSha256,
+    /// The handshake stage for ML-KEM groups and SHA-256 suites, 2 parties with 6-bit rounded
+    /// shares: inputs party `p`'s bit `j` of coefficient `i` at `(256 p + i) k + j`, then `H(ek)`
+    /// and the transcript hash through `ServerHello` (32 bytes each); outputs
+    /// `CHTS ‖ SHTS ‖ MS`. Theorem `PqTlsn.Circuit.Handshake.handshake_eval`.
+    HandshakeN2K6,
+    /// As [`Program::HandshakeN2K6`], 2 parties, 7-bit shares.
+    HandshakeN2K7,
+    /// 3 parties, 6-bit shares.
+    HandshakeN3K6,
+    /// 4 parties, 7-bit shares.
+    HandshakeN4K7,
+    /// 5 parties, 7-bit shares.
+    HandshakeN5K7,
 }
 
 impl Program {
-    pub const ALL: [Self; 1] = [Self::AppKeysSha256];
+    pub const ALL: [Self; 6] =
+        [Self::AppKeysSha256, Self::HandshakeN2K6, Self::HandshakeN2K7, Self::HandshakeN3K6, Self::HandshakeN4K7, Self::HandshakeN5K7];
+
+    /// The handshake program for `parties` shares rounded to `bits` bits, if one is emitted.
+    #[must_use]
+    pub fn handshake(parties: usize, bits: usize) -> Option<Self> {
+        match (parties, bits) {
+            (2, 6) => Some(Self::HandshakeN2K6),
+            (2, 7) => Some(Self::HandshakeN2K7),
+            (3, 6) => Some(Self::HandshakeN3K6),
+            (4, 7) => Some(Self::HandshakeN4K7),
+            (5, 7) => Some(Self::HandshakeN5K7),
+            _ => None,
+        }
+    }
 
     #[must_use]
     pub fn name(self) -> &'static str {
         match self {
             Self::AppKeysSha256 => "app_keys_sha256",
+            Self::HandshakeN2K6 => "handshake_mlkem_sha256_n2_k6",
+            Self::HandshakeN2K7 => "handshake_mlkem_sha256_n2_k7",
+            Self::HandshakeN3K6 => "handshake_mlkem_sha256_n3_k6",
+            Self::HandshakeN4K7 => "handshake_mlkem_sha256_n4_k7",
+            Self::HandshakeN5K7 => "handshake_mlkem_sha256_n5_k7",
         }
     }
 
@@ -471,13 +503,18 @@ impl Program {
     pub fn text(self) -> &'static str {
         match self {
             Self::AppKeysSha256 => include_str!("../artifacts/app_keys_sha256.prog"),
+            Self::HandshakeN2K6 => include_str!("../artifacts/handshake_mlkem_sha256_n2_k6.prog"),
+            Self::HandshakeN2K7 => include_str!("../artifacts/handshake_mlkem_sha256_n2_k7.prog"),
+            Self::HandshakeN3K6 => include_str!("../artifacts/handshake_mlkem_sha256_n3_k6.prog"),
+            Self::HandshakeN4K7 => include_str!("../artifacts/handshake_mlkem_sha256_n4_k7.prog"),
+            Self::HandshakeN5K7 => include_str!("../artifacts/handshake_mlkem_sha256_n5_k7.prog"),
         }
     }
 
     /// The parsed program (parsed once per process).
     #[must_use]
     pub fn prog(self) -> &'static Prog {
-        static CELLS: [OnceLock<Prog>; 1] = [const { OnceLock::new() }; 1];
+        static CELLS: [OnceLock<Prog>; 6] = [const { OnceLock::new() }; 6];
         CELLS[self as usize].get_or_init(|| Prog::parse(self.text()).unwrap_or_else(|e| panic!("{}: {e}", self.name())))
     }
 }
@@ -829,6 +866,57 @@ mod tests {
         // A program reading a wire it has not defined is refused.
         let bad = Program::AppKeysSha256.text().replacen("| 0 24 |", "| 0 600 |", 1);
         assert!(Prog::parse(&bad).is_err());
+    }
+
+    /// Every handshake program against the native RFC 8446 schedule on the message the rounded
+    /// shares decode to (`K = SHA3-512(m ‖ H(ek))[..32]`), by evaluation; the 2-party one also
+    /// through the builder with `H(ek)` and the transcript hash public.
+    #[test]
+    fn handshake_programs_match_the_key_schedule() {
+        use crate::circuit::{bits_to_bytes, bytes_to_bits, const_bytes, Circuit};
+        use pqtlsn_crypto::kdf::{hkdf_expand_label, hkdf_extract, HashAlg};
+        use pqtlsn_crypto::tls13::early_derived;
+        use pqtlsn_crypto::rng::Prg;
+        let alg = HashAlg::Sha256;
+        let mut prg = Prg::new(&[0x4b; 32], 0);
+        for (n, k) in [(2usize, 6usize), (2, 7), (3, 6), (4, 7), (5, 7)] {
+            let p = Program::handshake(n, k).unwrap().prog();
+            assert_eq!(p.calls.len(), 273);
+            let rs: Vec<Vec<u64>> = (0..n).map(|_| (0..256).map(|_| prg.below(1 << k)).collect()).collect();
+            let (ekh, hh) = (prg.seed(), prg.seed());
+            let mut m = [0u8; 32];
+            for i in 0..256 {
+                let s = rs.iter().map(|r| r[i]).sum::<u64>() % (1 << k);
+                if ((s >> (k - 1)) ^ (s >> (k - 2))) & 1 == 1 {
+                    m[i / 8] |= 1 << (i % 8);
+                }
+            }
+            let mut g_in = m.to_vec();
+            g_in.extend_from_slice(&ekh);
+            let ss = &pqtlsn_crypto::keccak::sha3_512(&g_in)[..32];
+            let hs = hkdf_extract(alg, &early_derived(alg), ss);
+            let mut want = hkdf_expand_label(alg, &hs, "c hs traffic", &hh, 32);
+            want.extend(hkdf_expand_label(alg, &hs, "s hs traffic", &hh, 32));
+            let derived = hkdf_expand_label(alg, &hs, "derived", &alg.hash(b""), 32);
+            want.extend(hkdf_extract(alg, &derived, &[0u8; 32]));
+            let mut x: Vec<bool> = rs.iter().flat_map(|r| r.iter().flat_map(move |v| (0..k).map(move |j| (v >> j) & 1 == 1))).collect();
+            let shares = x.clone();
+            x.extend(bytes_to_bits(&ekh));
+            x.extend(bytes_to_bits(&hh));
+            assert_eq!(bits_to_bytes(&p.eval(&x)), want, "n {n} k {k}");
+            if n == 2 {
+                let mut b = Builder::new();
+                let mut ins = b.inputs(0, shares.len());
+                ins.extend(const_bytes(&ekh));
+                ins.extend(const_bytes(&hh));
+                let outs = p.instantiate(&mut b, &ins);
+                let built = b.finish();
+                let w = built.eval(&shares);
+                let got: Vec<bool> = outs.iter().map(|o| Circuit::read(&w, *o)).collect();
+                assert_eq!(bits_to_bytes(&got), want);
+                eprintln!("handshake program n {n} k {k}: {} AND", built.ands);
+            }
+        }
     }
 
     #[test]

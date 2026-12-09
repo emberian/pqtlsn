@@ -4,8 +4,7 @@ The state is 25 lanes of 64 bits, lane `x + 5 y` (FIPS 202 §3.1.2 with `w = 64`
 is bit `z` of the `UInt64`, so the byte order of §3.1.2 is little-endian). One round is
 `ι ∘ χ ∘ π ∘ ρ ∘ θ` (§3.2.1–3.2.5, Algorithm 7). `ρ` and `π` are written together: position
 `i` of `π (ρ A)` is lane `piSrc[i]` of `A` rotated left by `rhoAt[i]`. The tables and the round
-constants are those of `Qsag.Oracle.Keccak` (dregg-winter-workshop `qsag/lean`), which checks them
-against the FIPS 202 SHA3 test vectors; here `keccakF_zero` checks the permutation of the zero
+constants are FIPS 202 Table 2 and §3.2.5; `keccakF_zero` checks the permutation of the zero
 state against the Keccak team's published intermediate values. -/
 
 namespace PqTlsn.Spec.Keccak

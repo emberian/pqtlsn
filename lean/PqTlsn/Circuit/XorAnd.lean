@@ -7,9 +7,7 @@ with a constant bit:
 
 An assignment `w` of bits to wires satisfies a circuit when every row holds (`Sat`). This is
 R1CS over `GF(2)` with one fresh wire per constraint: XOR, rotation, shift and copying cost
-nothing (they are forms), and an AND costs one row. The coprocessor that checks it
-(`crates/panzk-xorand` in dregg-winter-workshop, where this file comes from) runs one zero-check over the rows and one sumcheck over the table that
-reduces the three forms to one claim on the committed bits. pqtlsn's secure-computation engines
+nothing (they are forms), and an AND costs one row. pqtlsn's secure-computation engines
 evaluate the same rows as gates: each row is one AND of two XOR forms plus a third form.
 
 This file is the generic part:
