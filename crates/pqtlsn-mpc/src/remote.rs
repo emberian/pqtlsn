@@ -68,12 +68,13 @@ fn encode_config(cfg: &Config) -> Vec<u8> {
     v.extend_from_slice(&(cfg.max_request_len as u32).to_be_bytes());
     v.push(u8::from(cfg.seal_links));
     v.extend_from_slice(&cfg.context);
+    v.push(u8::try_from(cfg.rho).unwrap_or(u8::MAX));
     v
 }
 
 fn decode_config(b: &[u8]) -> Result<Config> {
     let bad = MpcError::Malformed("remote configuration");
-    if b.len() != 42 {
+    if b.len() != 43 {
         return Err(bad);
     }
     let group = NamedGroup::from_id(u16::from_be_bytes([b[0], b[1]])).ok_or(bad.clone())?;
@@ -84,6 +85,7 @@ fn decode_config(b: &[u8]) -> Result<Config> {
     cfg.max_request_len = u32::from_be_bytes(b[5..9].try_into().unwrap()) as usize;
     cfg.seal_links = b[9] == 1;
     cfg.context = b[10..42].try_into().unwrap();
+    cfg.rho = u32::from(b[42]);
     Ok(cfg)
 }
 
@@ -210,11 +212,13 @@ pub struct NotaryLimits {
     /// If set, serve only provers whose ML-DSA-87 key has one of these SHA3-256 digests. The
     /// sealed link then proves possession of the key before any OT or preprocessing.
     pub provers: Option<Vec<[u8; 32]>>,
+    /// Least bucketing parameter `rho` the notary runs the authenticated engine at. Default 40.
+    pub min_rho: u32,
 }
 
 impl Default for NotaryLimits {
     fn default() -> Self {
-        Self { max_request_len: (1 << 14) - 1, allow_unsealed: false, provers: None }
+        Self { max_request_len: (1 << 14) - 1, allow_unsealed: false, provers: None, min_rho: crate::triple::RHO }
     }
 }
 
@@ -252,6 +256,8 @@ pub fn serve_notary(mut stream: TcpStream, notary: &NotaryConfig, mut hook: impl
     }
     let refusal = if cfg.max_request_len > notary.limits.max_request_len {
         Some((&b"request too long"[..], "the prover asked for more request bytes than this notary preprocesses"))
+    } else if cfg.rho < notary.limits.min_rho || cfg.rho > 128 {
+        Some((&b"rho out of range"[..], "the prover asked for a statistical parameter this notary does not run"))
     } else if !cfg.seal_links && !notary.limits.allow_unsealed {
         Some((&b"links must be sealed"[..], "the prover asked for unsealed links"))
     } else if notary.limits.provers.as_ref().is_some_and(|p| !p.contains(&pqtlsn_crypto::keccak::sha3_256(&prover_key))) {

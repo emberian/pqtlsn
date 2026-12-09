@@ -64,6 +64,9 @@ pub struct Party {
     pub wires: Wires,
     /// Largest number of AND triples produced per preprocessing batch.
     pub triple_batch: usize,
+    /// Statistical security parameter of triple bucketing ([`crate::triple::bucket_size`]); every
+    /// party must use the same value (a mismatch desynchronises the bucketing and aborts).
+    pub rho: u32,
     pub(crate) fault: Fault,
 }
 
@@ -179,7 +182,7 @@ impl Party {
             // garbler's lsb 1. An engine that swaps roles resets it before `setup_ot`.
             pre.set_delta_lsb(false);
         }
-        Party { net, prg, sid, pre, wires: Wires::new(n, me), triple_batch: 1 << 16, fault: Fault::None }
+        Party { net, prg, sid, pre, wires: Wires::new(n, me), triple_batch: 1 << 16, rho: crate::triple::RHO, fault: Fault::None }
     }
 }
 

@@ -157,6 +157,12 @@ pub struct Config {
     /// a context before it runs and accept only that session's receipt (anti-reroll across
     /// sessions); this crate attaches no rule to it. Default: all zero.
     pub context: [u8; 32],
+    /// Statistical security parameter of the authenticated engine's triple bucketing: a cheater
+    /// owns a fully leaked bucket with probability at most `2^-rho` per batch, and otherwise each
+    /// leaky triple it tampered with is caught with probability 1/2 at the check (WRK17 section
+    /// 3, `crate::triple::bucket_size`). Default [`crate::triple::RHO`] = 40. The asymmetric
+    /// engine does not use triples.
+    pub rho: u32,
 }
 
 /// How the ML-KEM secret and error vectors are sampled.
@@ -178,7 +184,17 @@ pub enum Keygen {
 impl Config {
     #[must_use]
     pub const fn new(group: NamedGroup, suite: CipherSuite, mode: Mode) -> Self {
-        Self { group, suite, mode, engine: Engine::Authenticated, seal_links: true, max_request_len: 256, keygen: Keygen::Exact, context: [0; 32] }
+        Self {
+            group,
+            suite,
+            mode,
+            engine: Engine::Authenticated,
+            seal_links: true,
+            max_request_len: 256,
+            keygen: Keygen::Exact,
+            context: [0; 32],
+            rho: crate::triple::RHO,
+        }
     }
 
     fn params(&self) -> Params {
@@ -721,6 +737,7 @@ impl SessionParty {
         // Triples per preprocessing batch: one batch is one set of flights, and a larger batch
         // also needs smaller buckets (B = 3 from 276,325 triples). The bound is memory, which grows
         // with the number of peers per authenticated bit.
+        party.rho = cfg.rho;
         party.triple_batch = match party.n() {
             2 => 1 << 20,
             3 => 1 << 19,

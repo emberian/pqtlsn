@@ -126,6 +126,7 @@ fn a_notary_refuses_an_unsealed_or_oversized_hello() {
         cfg.extend_from_slice(&max_len.to_be_bytes());
         cfg.push(u8::from(seal));
         cfg.extend_from_slice(&[0; 32]);
+        cfg.push(40);
         block(&mut s, b"pqtlsn-remote-v1");
         block(&mut s, &cfg);
         block(&mut s, &pqtlsn_crypto::mldsa::SigningKey::from_seed(&[4; 32]).public_key());
@@ -174,4 +175,21 @@ fn a_server_key_update_is_followed_and_nothing_else_is_skipped() {
     let cert_request = [13u8, 0, 0, 0];
     assert!(decrypt_response(suite, &s0, &[rec(&k0, 0, CONTENT_HANDSHAKE, &cert_request)]).is_err());
     assert!(decrypt_response(suite, &s0, &[rec(&k0, 0, CONTENT_HANDSHAKE, &[&update[..], &ticket[..]].concat())]).is_err());
+}
+
+/// Hypothesis 7, measurement: one authenticated two-party session at `rho` 40 and 64
+/// (`--ignored --nocapture` prints both phase tables).
+#[test]
+#[ignore = "measurement"]
+fn rho_64_measurement() {
+    for rho in [40u32, 64] {
+        let _g = serial();
+        let (pki, policy) = test_pki();
+        let mut c = Config::new(NamedGroup::MlKem1024, CipherSuite::ChaCha20Poly1305Sha256, Mode::TwoParty);
+        c.rho = rho;
+        let mut session = Session::new(c, policy).unwrap();
+        let (r, _) = run_against_test_server(&mut session, pki, ServerFault::None, TEMPLATE, &[private_range()]);
+        r.unwrap();
+        println!("rho = {rho}\n{}", session.report());
+    }
 }

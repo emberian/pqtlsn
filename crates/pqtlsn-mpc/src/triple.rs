@@ -53,7 +53,7 @@ use pqtlsn_crypto::ot::aes_hash::GarbleHash;
 use pqtlsn_crypto::ot::hash::{hash4, tweak};
 use pqtlsn_crypto::rng::Prg;
 
-/// Statistical security parameter of the bucketing.
+/// Default statistical security parameter of the bucketing ([`crate::session::Config::rho`]).
 pub const RHO: u32 = 40;
 const DOMAIN_LEAKY_AND: u32 = 0x4c41_4e44; // "LAND"
 
@@ -66,14 +66,14 @@ fn bucket_failure_log2(n: usize, b: usize, k: usize) -> f64 {
 }
 
 /// Bucket size for a batch of `triples` output triples: the least `B` for which no number of
-/// leaks gives the cheater a fully leaked bucket with probability above `2^-RHO`. This is the
+/// leaks gives the cheater a fully leaked bucket with probability above `2^-rho`. This is the
 /// "exact formula" behind Table 4 of Wang, Ranellucci, Katz, ePrint 2017/030 (`RHO = 40`: `B = 3`
 /// from about 280K triples, `B = 4` from 3.1K, `B = 5` from 320), which the bound reproduces
 /// (276,325, 3,044, 320); it replaces the coarser `ceil(RHO / log2 N) + 1`.
 #[must_use]
-pub fn bucket_size(triples: usize) -> usize {
+pub fn bucket_size(triples: usize, rho: u32) -> usize {
     let n = triples.max(2);
-    (2usize..).find(|&b| (b..b + 256).all(|k| bucket_failure_log2(n, b, k) <= -f64::from(RHO))).expect("some bucket size suffices")
+    (2usize..).find(|&b| (b..b + 256).all(|k| bucket_failure_log2(n, b, k) <= -f64::from(rho))).expect("some bucket size suffices")
 }
 
 impl Party {
@@ -307,7 +307,7 @@ impl Party {
 
     /// Produce `count` authenticated AND triples into the pool.
     fn gen_triple_batch(&mut self, count: usize) -> Result<()> {
-        let b = bucket_size(count);
+        let b = bucket_size(count, self.rho);
         let l = count * b;
         let two_party = self.n() == 2;
         let ([x, y, z], seed, com) = if two_party {
@@ -379,7 +379,7 @@ impl Party {
         let (mut have, mut need) = (self.pre.triples[0].len(), 0);
         while have < count {
             let b = (count - have).clamp(64, batch);
-            need += self.cots_for_abits(3 * b * bucket_size(b));
+            need += self.cots_for_abits(3 * b * bucket_size(b, self.rho));
             have += b;
         }
         need
@@ -424,15 +424,21 @@ mod tests {
     /// The thresholds of WRK17a Table 4 (rho = 40): 320 triples for B = 5, 3.1K for 4, 280K for 3.
     #[test]
     fn bucket_sizes() {
-        assert_eq!(bucket_size(319), 6);
-        assert_eq!(bucket_size(320), 5);
-        assert_eq!(bucket_size(3_043), 5);
-        assert_eq!(bucket_size(3_044), 4);
-        assert_eq!(bucket_size(276_324), 4);
-        assert_eq!(bucket_size(276_325), 3);
-        assert_eq!(bucket_size(1 << 16), 4);
-        assert_eq!(bucket_size(1 << 20), 3);
-        assert!(bucket_size(64) >= 7);
+        assert_eq!(bucket_size(319, RHO), 6);
+        assert_eq!(bucket_size(320, RHO), 5);
+        assert_eq!(bucket_size(3_043, RHO), 5);
+        assert_eq!(bucket_size(3_044, RHO), 4);
+        assert_eq!(bucket_size(276_324, RHO), 4);
+        assert_eq!(bucket_size(276_325, RHO), 3);
+        assert_eq!(bucket_size(1 << 16, RHO), 4);
+        assert_eq!(bucket_size(1 << 20, RHO), 3);
+        assert!(bucket_size(64, RHO) >= 7);
+        // rho = 64 at the session's batch sizes (`--nocapture` prints the table).
+        for n in [320usize, 3_044, 1 << 16, 1 << 18, 1 << 19, 1 << 20] {
+            println!("batch {n:>8}: B = {} at rho 40, {} at rho 64", bucket_size(n, 40), bucket_size(n, 64));
+            assert!(bucket_size(n, 64) >= bucket_size(n, 40));
+        }
+        assert_eq!(bucket_size(1 << 20, 64), 4);
     }
 
     #[test]
