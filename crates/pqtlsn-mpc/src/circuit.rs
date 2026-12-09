@@ -177,6 +177,94 @@ impl Circuit {
     }
 }
 
+/// A gate list in order, however it is stored: what garbling, evaluation and IT-MAC passes read.
+pub trait Gates {
+    fn wires(&self) -> u32;
+    fn inputs(&self) -> &[(u32, Source)];
+    fn ands(&self) -> usize;
+    fn len(&self) -> usize;
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    fn gate(&self, i: usize) -> Gate;
+}
+
+impl Gates for Circuit {
+    fn wires(&self) -> u32 {
+        self.wires
+    }
+    fn inputs(&self) -> &[(u32, Source)] {
+        &self.inputs
+    }
+    fn ands(&self) -> usize {
+        self.ands
+    }
+    fn len(&self) -> usize {
+        self.gates.len()
+    }
+    #[inline(always)]
+    fn gate(&self, i: usize) -> Gate {
+        self.gates[i]
+    }
+}
+
+/// A slot-compiled circuit stored at 8 bytes per gate (kind and three 20-bit slot numbers),
+/// half of [`Circuit`]'s 16: for keeping circuits between their evaluation and a later proof.
+#[derive(Clone, Debug)]
+pub struct Packed {
+    wires: u32,
+    inputs: Vec<(u32, Source)>,
+    ands: usize,
+    gates: Vec<u64>,
+}
+
+const SLOT: u64 = (1 << 20) - 1;
+
+impl Packed {
+    /// Pack `c`, whose wires (slots) must number below 2^20.
+    #[must_use]
+    pub fn new(c: &Circuit) -> Option<Self> {
+        if u64::from(c.wires) > SLOT {
+            return None;
+        }
+        let gates = c
+            .gates
+            .iter()
+            .map(|g| match *g {
+                Gate::Xor { a, b, out } => u64::from(a) | (u64::from(b) << 20) | (u64::from(out) << 40),
+                Gate::And { a, b, out } => u64::from(a) | (u64::from(b) << 20) | (u64::from(out) << 40) | (1 << 60),
+                Gate::Inv { a, out } => u64::from(a) | (u64::from(out) << 40) | (2 << 60),
+            })
+            .collect();
+        Some(Self { wires: c.wires, inputs: c.inputs.clone(), ands: c.ands, gates })
+    }
+}
+
+impl Gates for Packed {
+    fn wires(&self) -> u32 {
+        self.wires
+    }
+    fn inputs(&self) -> &[(u32, Source)] {
+        &self.inputs
+    }
+    fn ands(&self) -> usize {
+        self.ands
+    }
+    fn len(&self) -> usize {
+        self.gates.len()
+    }
+    #[inline(always)]
+    fn gate(&self, i: usize) -> Gate {
+        let g = self.gates[i];
+        let (a, b, out) = ((g & SLOT) as u32, ((g >> 20) & SLOT) as u32, ((g >> 40) & SLOT) as u32);
+        match g >> 60 {
+            0 => Gate::Xor { a, b, out },
+            1 => Gate::And { a, b, out },
+            _ => Gate::Inv { a, out },
+        }
+    }
+}
+
 /// Builds a [`Circuit`].
 #[derive(Default)]
 pub struct Builder {
@@ -362,6 +450,9 @@ mod tests {
         let (cc, slots) = c.compile_slots(&outs);
         assert_eq!((cc.gates.len(), cc.ands, cc.inputs.len()), (c.gates.len(), c.ands, c.inputs.len()));
         assert!(cc.wires * 20 < c.wires, "{} slots for {} wires", cc.wires, c.wires);
+        let packed = Packed::new(&cc).unwrap();
+        assert_eq!((packed.len(), packed.ands(), packed.wires(), packed.inputs()), (cc.gates.len(), cc.ands, cc.wires, &cc.inputs[..]));
+        assert!((0..cc.gates.len()).all(|i| packed.gate(i) == cc.gates[i]));
         let mut prg = pqtlsn_crypto::rng::Prg::from_os();
         for _ in 0..4 {
             let inputs: Vec<bool> = (0..c.inputs.len()).map(|_| prg.next_bool()).collect();

@@ -107,7 +107,7 @@
 //! verifies. No statement is signed twice and nothing is revealed twice.
 
 use crate::abit::{pack_bits, unpack_bits, AuthBits};
-use crate::circuit::{Bit, Circuit, Gate, Source};
+use crate::circuit::{Bit, Circuit, Gate, Gates, Packed, Source};
 use crate::error::{cheat, Check, MpcError, Result};
 use crate::garble::{Handle, Output, Stage, StageResult};
 use crate::halfgates;
@@ -196,7 +196,8 @@ pub fn abits_for(stage: &Stage) -> usize {
 
 /// What a stage leaves for the proof.
 struct Record {
-    circuit: Circuit,
+    /// The slot-compiled stage circuit, packed (8 B/gate) until the proof.
+    circuit: Packed,
     carried: Vec<Handle>,
     outputs: Vec<Output>,
     keep: Vec<Bit>,
@@ -292,7 +293,7 @@ impl Gtp {
     /// AND gates the proof will cover so far.
     #[must_use]
     pub fn proof_ands(&self) -> usize {
-        self.records.iter().map(|r| r.circuit.ands).sum()
+        self.records.iter().map(|r| r.circuit.ands()).sum()
     }
 
     fn fault_here(&self, f: GtpFault) -> bool {
@@ -357,7 +358,7 @@ impl Gtp {
         };
 
         let mut record = Record {
-            circuit: Circuit { wires: 0, gates: Vec::new(), inputs: Vec::new(), ands: 0 },
+            circuit: Packed::new(&Circuit { wires: 0, gates: Vec::new(), inputs: Vec::new(), ands: 0 }).expect("empty"),
             carried: stage.carried.clone(),
             outputs: outputs.clone(),
             keep: keep.clone(),
@@ -584,7 +585,8 @@ impl Gtp {
             act.zeroize();
             value.zeroize();
         }
-        record.circuit = compiled;
+        record.circuit = Packed::new(&compiled).ok_or(MpcError::Protocol("a stage needs more than 2^20 live values"))?;
+        drop(compiled);
         self.records.push(record);
         Ok(StageResult { outputs: results, kept })
     }
@@ -630,7 +632,7 @@ impl Gtp {
             let c = &r.circuit;
             let (mut kp, mut kv, mut kc) = (0usize, 0usize, 0usize);
             let inputs: Vec<u128> = c
-                .inputs
+                .inputs()
                 .iter()
                 .map(|(_, s)| match s {
                     Source::Party(PROVER) => {
@@ -647,9 +649,9 @@ impl Gtp {
                     }
                 })
                 .collect();
-            let vole: Vec<u128> = (at..at + c.ands).map(|i| rows.key(i, PROVER)).collect();
-            let keys = verifier.circuit(c, &inputs, &vole, &d[at..at + c.ands]);
-            at += c.ands;
+            let vole: Vec<u128> = (at..at + c.ands()).map(|i| rows.key(i, PROVER)).collect();
+            let keys = verifier.circuit(c, &inputs, &vole, &d[at..at + c.ands()]);
+            at += c.ands();
             let (mut s, mut pad) = (0usize, kp);
             for o in &r.outputs {
                 let v = vis(o);
@@ -699,7 +701,7 @@ impl Gtp {
     ) -> Vec<T> {
         let (mut kp, mut kc) = (0usize, 0usize);
         r.circuit
-            .inputs
+            .inputs()
             .iter()
             .map(|(_, s)| match s {
                 Source::Party(PROVER) => {
@@ -750,8 +752,8 @@ impl Gtp {
         let mut state: Vec<u8> = Vec::new();
         for r in &self.records {
             let inputs = Self::proof_inputs(r, &y, &mut yk, &state, |i| r.commit_bits[i], u8::from);
-            let w = commit_ands(&r.circuit, &inputs, &rows.bits[at..at + r.circuit.ands], &mut d);
-            at += r.circuit.ands;
+            let w = commit_ands(&r.circuit, &inputs, &rows.bits[at..at + r.circuit.ands()], &mut d);
+            at += r.circuit.ands();
             for b in &r.keep {
                 state.push(match *b {
                     Bit::Wire(x) => w[x as usize],
@@ -773,10 +775,10 @@ impl Gtp {
         for r in &self.records {
             let c = &r.circuit;
             let inputs = Self::proof_inputs(r, &y, &mut yk, &state, |i| PBit { bit: r.commit_bits[i], mac: r.commit_macs[i] }, PBit::constant);
-            let vole: Vec<PBit> = (at..at + c.ands).map(|i| PBit { bit: rows.bits[i], mac: rows.mac(i, NOTARY) }).collect();
+            let vole: Vec<PBit> = (at..at + c.ands()).map(|i| PBit { bit: rows.bits[i], mac: rows.mac(i, NOTARY) }).collect();
             let w = prover.circuit(c, &inputs, &vole);
-            at += c.ands;
-            let mut pad = c.inputs_of(PROVER);
+            at += c.ands();
+            let mut pad = c.inputs().iter().filter(|(_, s)| *s == Source::Party(PROVER)).count();
             for o in &r.outputs {
                 let v = vis(o);
                 for x in wires(o) {

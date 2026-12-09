@@ -27,7 +27,7 @@
 //! digest's collision resistance for the batched openings. Zero knowledge is perfect given ideal
 //! VOLE: `V` sees `d_i` masked by uniform `nu_i`, and `U, V` masked by the VOPE.
 
-use crate::circuit::{Circuit, Gate};
+use crate::circuit::{Gate, Gates};
 use pqtlsn_crypto::ct::mask128;
 use pqtlsn_crypto::gf128;
 use pqtlsn_crypto::keccak::Sponge;
@@ -118,16 +118,16 @@ fn digest(mut s: Sponge) -> [u8; 32] {
 /// Pass 1, the prover alone, before the challenge: evaluate `c` in the clear and append
 /// `d_i = w_a w_b xor nu_i` for every AND gate. `inputs` follow `c.inputs`; `vole` holds the bits
 /// of the random authenticated bits, one per AND gate. Returns every wire's value.
-pub fn commit_ands(c: &Circuit, inputs: &[u8], vole: &[u8], d: &mut Vec<u8>) -> Vec<u8> {
-    assert_eq!(inputs.len(), c.inputs.len());
-    assert_eq!(vole.len(), c.ands);
-    let mut w = vec![0u8; c.wires as usize];
-    for ((wire, _), v) in c.inputs.iter().zip(inputs) {
+pub fn commit_ands(c: &impl Gates, inputs: &[u8], vole: &[u8], d: &mut Vec<u8>) -> Vec<u8> {
+    assert_eq!(inputs.len(), c.inputs().len());
+    assert_eq!(vole.len(), c.ands());
+    let mut w = vec![0u8; c.wires() as usize];
+    for ((wire, _), v) in c.inputs().iter().zip(inputs) {
         w[*wire as usize] = *v;
     }
     let mut k = 0usize;
-    for gate in &c.gates {
-        match *gate {
+    for i in 0..c.len() {
+        match c.gate(i) {
             Gate::Xor { a, b, out } => w[out as usize] = w[a as usize] ^ w[b as usize],
             Gate::Inv { a, out } => w[out as usize] = w[a as usize] ^ 1,
             Gate::And { a, b, out } => {
@@ -164,16 +164,16 @@ impl Prover {
 
     /// One circuit: `inputs` follow `c.inputs`, `vole` gives one random authenticated bit per AND
     /// gate (the same as in [`commit_ands`]). Returns every wire.
-    pub fn circuit(&mut self, c: &Circuit, inputs: &[PBit], vole: &[PBit]) -> Vec<PBit> {
-        assert_eq!(inputs.len(), c.inputs.len());
-        assert_eq!(vole.len(), c.ands);
-        let mut w = vec![PBit::constant(false); c.wires as usize];
-        for ((wire, _), v) in c.inputs.iter().zip(inputs) {
+    pub fn circuit(&mut self, c: &impl Gates, inputs: &[PBit], vole: &[PBit]) -> Vec<PBit> {
+        assert_eq!(inputs.len(), c.inputs().len());
+        assert_eq!(vole.len(), c.ands());
+        let mut w = vec![PBit::constant(false); c.wires() as usize];
+        for ((wire, _), v) in c.inputs().iter().zip(inputs) {
             w[*wire as usize] = *v;
         }
         let mut k = 0usize;
-        for gate in &c.gates {
-            match *gate {
+        for g in 0..c.len() {
+            match c.gate(g) {
                 Gate::Xor { a, b, out } => {
                     let (x, y) = (w[a as usize], w[b as usize]);
                     w[out as usize] = PBit { bit: x.bit ^ y.bit, mac: x.mac ^ y.mac };
@@ -194,7 +194,7 @@ impl Prover {
                 }
             }
         }
-        self.ands += c.ands;
+        self.ands += c.ands();
         w
     }
 
@@ -240,18 +240,18 @@ impl Verifier {
     }
 
     /// The mirror of [`Prover::circuit`]; `d` holds this circuit's `d_i`. Returns every wire's key.
-    pub fn circuit(&mut self, c: &Circuit, inputs: &[u128], vole: &[u128], d: &[u8]) -> Vec<u128> {
-        assert_eq!(inputs.len(), c.inputs.len());
-        assert_eq!(vole.len(), c.ands);
-        assert_eq!(d.len(), c.ands);
+    pub fn circuit(&mut self, c: &impl Gates, inputs: &[u128], vole: &[u128], d: &[u8]) -> Vec<u128> {
+        assert_eq!(inputs.len(), c.inputs().len());
+        assert_eq!(vole.len(), c.ands());
+        assert_eq!(d.len(), c.ands());
         let delta = self.delta;
-        let mut k = vec![0u128; c.wires as usize];
-        for ((wire, _), v) in c.inputs.iter().zip(inputs) {
+        let mut k = vec![0u128; c.wires() as usize];
+        for ((wire, _), v) in c.inputs().iter().zip(inputs) {
             k[*wire as usize] = *v;
         }
         let mut i = 0usize;
-        for gate in &c.gates {
-            match *gate {
+        for g in 0..c.len() {
+            match c.gate(g) {
                 Gate::Xor { a, b, out } => k[out as usize] = k[a as usize] ^ k[b as usize],
                 Gate::Inv { a, out } => k[out as usize] = k[a as usize] ^ delta,
                 Gate::And { a, b, out } => {

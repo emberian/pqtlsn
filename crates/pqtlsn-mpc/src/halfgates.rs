@@ -31,7 +31,7 @@
 //! The scheme is semi-honest on its own. [`crate::gtp`] obtains security against a malicious
 //! garbler by proving, after the fact, everything the evaluator decoded.
 
-use crate::circuit::{Circuit, Gate, Source};
+use crate::circuit::{Gate, Gates, Source};
 use pqtlsn_crypto::ct::mask128;
 use pqtlsn_crypto::ot::aes_hash::GarbleHash;
 
@@ -58,8 +58,8 @@ impl Position {
     }
 
     #[must_use]
-    pub fn done(&self, c: &Circuit) -> bool {
-        self.gate == c.gates.len()
+    pub fn done(&self, c: &impl Gates) -> bool {
+        self.gate == c.len()
     }
 }
 
@@ -67,12 +67,12 @@ impl Position {
 /// `(T_G, T_E)` per AND gate to `out`. `label0` (one entry per wire) must hold the zero-labels of
 /// every input wire before the first chunk. AND gate number `g` (session-wide) uses indices `2g`
 /// and `2g + 1`.
-pub fn garble_chunk(c: &Circuit, h: &GarbleHash, delta: u128, label0: &mut [u128], pos: &mut Position, max_ands: usize, out: &mut Vec<u128>) {
+pub fn garble_chunk(c: &impl Gates, h: &GarbleHash, delta: u128, label0: &mut [u128], pos: &mut Position, max_ands: usize, out: &mut Vec<u128>) {
     assert!(lsb(delta), "the free-XOR offset must have lsb 1 (point and permute)");
-    assert_eq!(label0.len(), c.wires as usize);
+    assert_eq!(label0.len(), c.wires() as usize);
     let mut budget = max_ands;
-    while pos.gate < c.gates.len() {
-        match c.gates[pos.gate] {
+    while pos.gate < c.len() {
+        match c.gate(pos.gate) {
             Gate::Xor { a, b, out } => label0[out as usize] = label0[a as usize] ^ label0[b as usize],
             Gate::Inv { a, out } => label0[out as usize] = label0[a as usize] ^ delta,
             Gate::And { a, b, out: o } => {
@@ -100,12 +100,12 @@ pub fn garble_chunk(c: &Circuit, h: &GarbleHash, delta: u128, label0: &mut [u128
 
 /// Evaluate from `pos` with the ciphertexts `tables` (two per AND gate), stopping when they are
 /// used up before the next AND gate, or at the end of the circuit.
-pub fn evaluate_chunk(c: &Circuit, h: &GarbleHash, labels: &mut [u128], pos: &mut Position, tables: &[u128]) {
-    assert_eq!(labels.len(), c.wires as usize);
+pub fn evaluate_chunk(c: &impl Gates, h: &GarbleHash, labels: &mut [u128], pos: &mut Position, tables: &[u128]) {
+    assert_eq!(labels.len(), c.wires() as usize);
     assert_eq!(tables.len() % BLOCKS_PER_AND, 0);
     let mut t = 0usize;
-    while pos.gate < c.gates.len() {
-        match c.gates[pos.gate] {
+    while pos.gate < c.len() {
+        match c.gate(pos.gate) {
             Gate::Xor { a, b, out } => labels[out as usize] = labels[a as usize] ^ labels[b as usize],
             Gate::Inv { a, out } => labels[out as usize] = labels[a as usize],
             Gate::And { a, b, out } => {
@@ -128,30 +128,30 @@ pub fn evaluate_chunk(c: &Circuit, h: &GarbleHash, labels: &mut [u128], pos: &mu
 
 /// Garble all of `c` (see [`garble_chunk`]); returns `2 * c.ands` ciphertexts.
 #[must_use]
-pub fn garble(c: &Circuit, h: &GarbleHash, delta: u128, label0: &mut [u128], gate_base: u64) -> Vec<u128> {
-    let mut out = Vec::with_capacity(BLOCKS_PER_AND * c.ands);
+pub fn garble(c: &impl Gates, h: &GarbleHash, delta: u128, label0: &mut [u128], gate_base: u64) -> Vec<u128> {
+    let mut out = Vec::with_capacity(BLOCKS_PER_AND * c.ands());
     let mut pos = Position::start(gate_base);
     garble_chunk(c, h, delta, label0, &mut pos, usize::MAX, &mut out);
     out
 }
 
 /// Evaluate all of `c` (see [`evaluate_chunk`]).
-pub fn evaluate(c: &Circuit, h: &GarbleHash, labels: &mut [u128], tables: &[u128], gate_base: u64) {
-    assert_eq!(tables.len(), BLOCKS_PER_AND * c.ands);
+pub fn evaluate(c: &impl Gates, h: &GarbleHash, labels: &mut [u128], tables: &[u128], gate_base: u64) {
+    assert_eq!(tables.len(), BLOCKS_PER_AND * c.ands());
     let mut pos = Position::start(gate_base);
     evaluate_chunk(c, h, labels, &mut pos, tables);
     assert!(pos.done(c));
 }
 
 /// The input wires of `c` with their sources, for callers that assign input labels.
-pub fn input_wires(c: &Circuit) -> impl Iterator<Item = (usize, Source)> + '_ {
-    c.inputs.iter().map(|(w, s)| (*w as usize, *s))
+pub fn input_wires(c: &impl Gates) -> impl Iterator<Item = (usize, Source)> + '_ {
+    c.inputs().iter().map(|(w, s)| (*w as usize, *s))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::circuit::{bits_to_bytes, bytes_to_bits, Bit, Builder};
+    use crate::circuit::{bits_to_bytes, bytes_to_bits, Bit, Builder, Circuit};
     use crate::gadgets;
     use pqtlsn_crypto::kdf::HashAlg;
     use pqtlsn_crypto::rng::Prg;
