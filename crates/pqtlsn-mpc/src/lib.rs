@@ -39,7 +39,7 @@
 
 pub use clear::ClearEngine;
 pub use error::{MpcError, Result};
-pub use notarize::{notarize, Notarized, Timing};
+pub use notarize::{notarize, notarize_resumed, Notarized, Timing};
 pub use quorum::Statement;
 pub use receipt::{Receipt, Verified};
 pub use session::{Config, Engine, HandshakeEngine, KeyExchange, Mode, Session};
@@ -63,6 +63,7 @@ pub mod quorum;
 pub mod receipt;
 pub mod relay;
 pub mod remote;
+pub mod resumption;
 pub mod session;
 pub mod shamir;
 pub mod split_hybrid;

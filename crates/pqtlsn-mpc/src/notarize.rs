@@ -65,7 +65,7 @@ use crate::quorum::{Release, Statement};
 use crate::session::{FlightOutcome, HandshakeEngine, HandshakeSecrets};
 use pqtlsn_crypto::rng::Prg;
 use pqtlsn_crypto::tls13::{self, CipherSuite};
-use pqtlsn_tls::flight::{build_client_hello, FlightReader};
+use pqtlsn_tls::flight::{build_client_hello, build_resumption_client_hello, FlightReader};
 use pqtlsn_tls::record::{parse_record, read_record, write_plain_record, RecordKeys};
 use pqtlsn_tls::wire::*;
 use std::io::{ErrorKind, Write};
@@ -156,13 +156,50 @@ pub fn notarize(
     private: &[Range<usize>],
     timing: Timing,
 ) -> Result<Notarized> {
+    drive(engine, stream, server_name, request, private, timing, None)
+}
+
+/// Run one notarized request as a TLS 1.3 session resumption: the resumption engine
+/// ([`crate::session::Engine::Resumption`], Ticket to Hide) or the clear reference running it
+/// ([`crate::ClearEngine::resuming`]). `ticket_stream` is a fresh connection to the same server:
+/// the notary's full handshake runs over it, relayed by the prover ([`HandshakeEngine::ticket`]);
+/// the notarized connection on `stream` then resumes the ticket under `psk_dhe_ke`. The statement's
+/// transcript fields are zero: the notary never learns them ([`crate::resumption`], item 3).
+pub fn notarize_resumed(
+    engine: &mut dyn HandshakeEngine,
+    ticket_stream: &mut TcpStream,
+    stream: &mut TcpStream,
+    server_name: &str,
+    request: &[u8],
+    private: &[Range<usize>],
+    timing: Timing,
+) -> Result<Notarized> {
+    ticket_stream.set_read_timeout(Some(timing.first_byte)).map_err(io)?;
+    let resumption = engine.ticket(ticket_stream)?.ok_or(MpcError::Protocol("this engine does not resume a ticket"))?;
+    drive(engine, stream, server_name, request, private, timing, Some(resumption))
+}
+
+fn drive(
+    engine: &mut dyn HandshakeEngine,
+    stream: &mut TcpStream,
+    server_name: &str,
+    request: &[u8],
+    private: &[Range<usize>],
+    timing: Timing,
+    resumption: Option<crate::resumption::Resumption>,
+) -> Result<Notarized> {
     let (group, suite) = (engine.group(), engine.suite());
     stream.set_read_timeout(Some(timing.first_byte)).map_err(io)?;
     let mut prg = Prg::from_os();
     let random: [u8; 32] = prg.seed();
     let session_id = prg.seed();
     let share = engine.client_key_share()?;
-    let client_hello = build_client_hello(server_name, group, &share, &random, &session_id, &[b"http/1.1".to_vec()], &[suite]).map_err(tls)?;
+    let alpn = [b"http/1.1".to_vec()];
+    let client_hello = match &resumption {
+        None => build_client_hello(server_name, group, &share, &random, &session_id, &alpn, &[suite]),
+        Some(r) => build_resumption_client_hello(server_name, group, &share, &random, &session_id, &alpn, suite, &r.offer(), &r.binder_key),
+    }
+    .map_err(tls)?;
     write_plain_record(stream, CONTENT_HANDSHAKE, &client_hello).map_err(tls)?;
     let hello_sent = Instant::now();
 
@@ -231,14 +268,16 @@ pub fn notarize(
         }
     }
     let resp_commit = engine.response(&response_records)?;
+    // A resumption's seats never hold the transcript; they sign zeros there.
+    let unseen = resumption.as_ref().map(|_| vec![0u8; suite.hash().out_len()]);
     let statement = Statement {
         group,
         suite,
         time_unix: crate::quorum::unix_now(),
         server_name: server_name.to_string(),
-        hello_hash: flight.hello_hash.clone(),
-        handshake_hash: flight.handshake_hash.clone(),
-        server_handshake_traffic_secret: secrets.server.clone(),
+        hello_hash: unseen.clone().unwrap_or_else(|| flight.hello_hash.clone()),
+        handshake_hash: unseen.clone().unwrap_or_else(|| flight.handshake_hash.clone()),
+        server_handshake_traffic_secret: unseen.unwrap_or_else(|| secrets.server.clone()),
         server_cert_digest: flight.server_cert_digest,
         req_commit: engine.request_commitment(),
         resp_ciphertext_commit: resp_commit,

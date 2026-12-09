@@ -120,6 +120,13 @@ pub enum Engine {
     /// No forged receipt, but a cheating prover can learn the keys before the response commitment
     /// (it then gets no receipt): not peek resistant.
     Asymmetric,
+    /// Ticket to Hide (Little, Roche, Varia, ePrint 2026/540; [`crate::resumption`]) on the
+    /// garble-then-prove core, two parties only: the notary authenticates the server in its own
+    /// full handshake and holds the resumption PSK and the key exchange alone; the prover holds the
+    /// transcript; the notarized connection is a ticket resumption (`psk_dhe_ke`), and only the
+    /// four Expands that need both run jointly. Not peek resistant (the same core as
+    /// [`Engine::Asymmetric`]).
+    Resumption,
 }
 
 impl Engine {
@@ -129,6 +136,7 @@ impl Engine {
         match self {
             Self::Authenticated => 1,
             Self::Asymmetric => 2,
+            Self::Resumption => 3,
         }
     }
 
@@ -137,6 +145,7 @@ impl Engine {
         match id {
             1 => Some(Self::Authenticated),
             2 => Some(Self::Asymmetric),
+            3 => Some(Self::Resumption),
             _ => None,
         }
     }
@@ -363,6 +372,12 @@ pub trait HandshakeEngine {
     fn response(&mut self, records: &[Vec<u8>]) -> Result<[u8; 32]>;
     /// Have the statement signed and obtain `server_application_traffic_secret_0`.
     fn commit_and_release(&mut self, statement: &Statement) -> Result<Release>;
+    /// Engines that resume a ticket ([`Engine::Resumption`], [`crate::ClearEngine::resuming`]):
+    /// obtain one over `conn`, a fresh connection to the server, and return what the resumption
+    /// `ClientHello` offers ([`crate::notarize::notarize_resumed`]). Others: `None`.
+    fn ticket(&mut self, _conn: &mut std::net::TcpStream) -> Result<Option<crate::resumption::Resumption>> {
+        Ok(None)
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -746,7 +761,7 @@ pub struct SessionParty {
     /// [`crate::quorum::sats_commitment`], output by the application stage.
     pub(crate) sats_commitment: Option<[u8; 32]>,
     /// `CATS_0 || key || iv` (application stage), kept shared.
-    client_keys: Option<Vec<Handle>>,
+    pub(crate) client_keys: Option<Vec<Handle>>,
     /// `CATS_1` after a client key update: at a seat from the key-update stage, at the prover
     /// once the seats hand it over after the response commitment.
     client_update: Option<Vec<u8>>,
@@ -773,6 +788,8 @@ pub struct SessionParty {
     pub(crate) released: bool,
     /// The asymmetric engine's state; `None` under [`Engine::Authenticated`].
     pub gtp: Option<crate::gtp::Gtp>,
+    /// The resumption engine's state; `None` under the other engines.
+    pub(crate) resumption: Option<crate::resumption::PartyState>,
     /// Work done before the `ClientHello` ([`SessionParty::garble_ahead`]).
     ahead: Ahead,
 }
@@ -807,6 +824,9 @@ impl Drop for SessionParty {
 /// count depends slightly on the public constants folded into the circuits.
 #[must_use]
 pub fn preprocessing_budget(cfg: &Config) -> (usize, usize) {
+    if cfg.engine == Engine::Resumption {
+        return crate::resumption::preprocessing_budget(cfg);
+    }
     let n = cfg.mode.parties();
     let hl = cfg.suite.hash().out_len();
     let stages = [
@@ -869,7 +889,7 @@ impl SessionParty {
     /// A session party around `party`, which may be on an in-process or a TCP mesh.
     #[must_use]
     pub fn new(mut party: Party, cfg: Config, identity: mldsa::SigningKey, roster: Vec<Vec<u8>>, policy: FlightPolicy) -> Self {
-        if cfg.engine == Engine::Asymmetric && party.me() == 0 {
+        if matches!(cfg.engine, Engine::Asymmetric | Engine::Resumption) && party.me() == 0 {
             // The prover garbles with half-gates: point and permute needs lsb(Delta) = 1.
             party.pre.delta |= 1;
         }
@@ -914,7 +934,8 @@ impl SessionParty {
             share_commitments: None,
             signed_statement: None,
             released: false,
-            gtp: (cfg.engine == Engine::Asymmetric).then(crate::gtp::Gtp::new),
+            gtp: matches!(cfg.engine, Engine::Asymmetric | Engine::Resumption).then(crate::gtp::Gtp::new),
+            resumption: (cfg.engine == Engine::Resumption).then(Default::default),
             ahead: Ahead::default(),
         }
     }
@@ -985,6 +1006,9 @@ impl SessionParty {
     /// Distributed key generation; returns the client `key_share`: a joint coin for `rho`, the
     /// noise stage, then commit-and-reveal of the public shares.
     pub fn keygen(&mut self) -> Result<Vec<u8>> {
+        if self.resumption.is_some() {
+            return crate::resumption::keygen(self);
+        }
         if self.key_generated {
             return Err(MpcError::Protocol("the client key share was already generated"));
         }
@@ -1057,6 +1081,9 @@ impl SessionParty {
     /// `ServerHello` and the opened handshake secrets only input labels cross the network. The
     /// authenticated engine builds the handshake stage now.
     pub fn garble_ahead(&mut self) -> Result<()> {
+        if self.resumption.is_some() {
+            return crate::resumption::garble_ahead(self);
+        }
         if !self.key_generated || self.key.is_none() {
             return Err(MpcError::Protocol("garble ahead after key generation and before the handshake"));
         }
@@ -1180,6 +1207,9 @@ impl SessionParty {
     /// Hello binding, decapsulation and the handshake key schedule; opens CHTS and SHTS. The key
     /// share is consumed first, so any failure below leaves nothing that could decapsulate again.
     pub fn handshake(&mut self, hellos: Option<(&[u8], &[u8])>) -> Result<HandshakeSecrets> {
+        if self.resumption.is_some() {
+            return crate::resumption::handshake(self, hellos);
+        }
         if !self.key_generated {
             return Err(MpcError::Protocol("generate the client key share first"));
         }
@@ -1255,6 +1285,9 @@ impl SessionParty {
     /// The encrypted server flight through the server `Finished`, relayed to every party, and
     /// verified by every party with the opened SHTS.
     pub fn server_flight(&mut self, records: Option<&[Vec<u8>]>) -> Result<FlightOutcome> {
+        if self.resumption.is_some() {
+            return crate::resumption::server_flight(self, records);
+        }
         let cfg = self.cfg;
         let shts = self.handshake_secrets.as_ref().map(|s| s.server.clone()).ok_or(MpcError::Protocol("handshake first"))?;
         if self.handshake_hash.is_some() {
@@ -1307,12 +1340,15 @@ impl SessionParty {
 
     /// Application traffic keys, and the seats' commitments to their shares of `SATS_0 xor pad`.
     pub fn application_keys(&mut self) -> Result<[u8; 32]> {
+        if self.resumption.is_some() {
+            return crate::resumption::application_keys(self);
+        }
         let cfg = self.cfg;
         let hl = cfg.suite.hash().out_len();
         let handshake_hash = self.handshake_hash.clone().ok_or(MpcError::Protocol("verify the server flight first"))?;
         let master = self.master.take().ok_or(MpcError::Protocol("handshake secrets first"))?;
         let (me, seats, t) = (self.party.me(), cfg.mode.seats(), cfg.mode.threshold());
-        let mut mine = self.party.prg.bytes(if me == 0 { hl } else { (t - 1) * hl });
+        let mine = self.party.prg.bytes(if me == 0 { hl } else { (t - 1) * hl });
         let mut inputs = transcript_bits(me, &handshake_hash);
         inputs.extend(to_bits(&mine));
         let out = match (self.ahead.application_id.take(), self.gtp.as_mut()) {
@@ -1322,9 +1358,20 @@ impl SessionParty {
         inputs.zeroize();
         let out = out?;
         check_agree(&out, seats + 1, cfg.mode.parties())?;
+        let kept = out.kept.clone();
+        self.finish_application(&out, mine, kept)
+    }
+
+    /// After an application stage (whatever engine built it): the commitment to `SATS_0` from
+    /// output `seats`, the client keys kept, and the seats' commitments to their shares of
+    /// `SATS_0 xor pad` (output `seat - 1`), broadcast and collected. `mine` is the prover's pad, or
+    /// a seat's own coefficients (wiped).
+    pub(crate) fn finish_application(&mut self, out: &crate::garble::StageResult, mut mine: Vec<u8>, client_keys: Vec<Handle>) -> Result<[u8; 32]> {
+        let cfg = self.cfg;
+        let (me, seats) = (self.party.me(), cfg.mode.seats());
         let sats_commitment: [u8; 32] = from_bits(out.outputs[seats].as_ref().expect("public output")).try_into().expect("256 bits");
         self.sats_commitment = Some(sats_commitment);
-        self.client_keys = Some(out.kept);
+        self.client_keys = Some(client_keys);
         let sid = self.party.sid;
         if me == 0 {
             self.sats_pad = Some(core::mem::take(&mut mine));
@@ -1599,8 +1646,11 @@ impl Session {
         if !split_allowed(&cfg) {
             return Err(MpcError::Protocol("a key-update request split needs the two-party mode (or relaying seats)"));
         }
-        if cfg.engine == Engine::Asymmetric && cfg.mode != Mode::TwoParty {
-            return Err(MpcError::Protocol("the asymmetric engine serves the two-party mode only"));
+        if matches!(cfg.engine, Engine::Asymmetric | Engine::Resumption) && cfg.mode != Mode::TwoParty {
+            return Err(MpcError::Protocol("the garble-then-prove engines serve the two-party mode only"));
+        }
+        if cfg.engine == Engine::Resumption && (cfg.suite != CipherSuite::ChaCha20Poly1305Sha256 || cfg.request_split != RequestSplit::Joint) {
+            return Err(MpcError::Protocol("the resumption engine runs TLS_CHACHA20_POLY1305_SHA256 with a joint request"));
         }
         crate::split_hybrid::check_config(&cfg)?;
         let (parties, stats) = local_parties(n);
@@ -1735,6 +1785,16 @@ impl Session {
         s
     }
 
+    /// What the TLS client sees of a phase: under [`Engine::Resumption`] only the prover holds the
+    /// handshake secrets and the transcript, so its view is the result; otherwise every party's.
+    fn prover_view<T: PartialEq + Clone>(&self, values: Vec<T>) -> Result<T> {
+        if self.cfg.engine == Engine::Resumption {
+            values.into_iter().next().ok_or(MpcError::Protocol("no prover"))
+        } else {
+            Self::agree(values)
+        }
+    }
+
     fn agree<T: PartialEq + Clone>(values: Vec<T>) -> Result<T> {
         if values.windows(2).all(|w| w[0] == w[1]) {
             Ok(values[0].clone())
@@ -1768,18 +1828,40 @@ impl HandshakeEngine for Session {
     // `handshake` has no early return: every party consumes its key share before it checks
     // anything, so a refused or failed attempt cannot be followed by another decapsulation.
     fn handshake(&mut self, client_hello: &[u8], server_hello: &[u8]) -> Result<HandshakeSecrets> {
-        Self::agree(self.phase("handshake", |p| p.handshake((p.party.me() == 0).then_some((client_hello, server_hello))))?)
+        let all = self.phase("handshake", |p| p.handshake((p.party.me() == 0).then_some((client_hello, server_hello))))?;
+        self.prover_view(all)
     }
 
     fn server_flight(&mut self, records: &[Vec<u8>]) -> Result<FlightOutcome> {
         if self.parties[0].handshake_secrets.is_none() || self.parties[0].handshake_hash.is_some() {
             return Err(MpcError::Protocol("handshake first, flight once"));
         }
-        Self::agree(self.phase("server-flight", |p| p.server_flight((p.party.me() == 0).then_some(records)))?)
+        let all = self.phase("server-flight", |p| p.server_flight((p.party.me() == 0).then_some(records)))?;
+        self.prover_view(all)
+    }
+
+    fn ticket(&mut self, conn: &mut std::net::TcpStream) -> Result<Option<crate::resumption::Resumption>> {
+        if self.cfg.engine != Engine::Resumption {
+            return Ok(None);
+        }
+        if self.remote {
+            return Err(MpcError::Protocol("the resumption engine runs with every party in this process"));
+        }
+        let conn = std::sync::Mutex::new(conn);
+        let all = self.phase("ticket", |p| {
+            if p.party.me() == 0 {
+                let mut c = conn.lock().map_err(|_| MpcError::Protocol("ticket connection"))?;
+                crate::resumption::ticket(p, Some(&mut **c))
+            } else {
+                crate::resumption::ticket(p, None)
+            }
+        })?;
+        Ok(all.into_iter().next().flatten())
     }
 
     fn application_keys(&mut self) -> Result<[u8; 32]> {
-        if self.parties[0].handshake_hash.is_none() || self.parties[0].master.is_none() {
+        let resumed = self.cfg.engine == Engine::Resumption;
+        if self.parties[0].handshake_hash.is_none() || (!resumed && self.parties[0].master.is_none()) {
             return Err(MpcError::Protocol("verify the server flight first"));
         }
         Self::agree(self.phase("application-keys", SessionParty::application_keys)?)

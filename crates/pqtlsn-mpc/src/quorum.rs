@@ -370,14 +370,22 @@ impl SessionParty {
     /// the session. `None` before it verified a server flight and committed to a response.
     #[must_use]
     pub fn own_statement(&self, time_unix: u64) -> Option<Statement> {
+        // Under the resumption engine a seat never holds the transcript (`crate::resumption`,
+        // item 3): it signs zeros there, and the certificate digest is of its own ticket connection.
+        let (hello_hash, handshake_hash, shts) = if self.cfg.engine == Engine::Resumption {
+            let z = vec![0u8; self.cfg.suite.hash().out_len()];
+            (z.clone(), z.clone(), z)
+        } else {
+            (self.hello_hash.clone()?, self.handshake_hash.clone()?, self.handshake_secrets.as_ref()?.server.clone())
+        };
         Some(Statement {
             group: self.cfg.group,
             suite: self.cfg.suite,
             time_unix,
             server_name: self.policy.server_name.clone(),
-            hello_hash: self.hello_hash.clone()?,
-            handshake_hash: self.handshake_hash.clone()?,
-            server_handshake_traffic_secret: self.handshake_secrets.as_ref()?.server.clone(),
+            hello_hash,
+            handshake_hash,
+            server_handshake_traffic_secret: shts,
             server_cert_digest: self.server_cert_digest?,
             req_commit: self.request_commit,
             resp_ciphertext_commit: self.resp_commit?,

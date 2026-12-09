@@ -2,7 +2,9 @@
 //! TLS client behind it. It exists so the TLS layer can be developed and tested against the seam
 //! without running a multi-party protocol, and as the plain reference for what the MPC computes.
 //! It decapsulates with the full FO transform, holds every secret in the clear, and runs the same
-//! hello and flight checks as each MPC party.
+//! hello and flight checks as each MPC party. [`ClearEngine::resuming`] makes it the reference for
+//! [`crate::session::Engine::Resumption`]: it fetches the ticket itself over a first connection
+//! ([`crate::resumption::fetch_ticket`]) and resumes it with `psk_dhe_ke` on the notarized one.
 
 use crate::error::{MpcError, Result};
 use crate::keyupdate::{self, RequestSplit};
@@ -48,6 +50,9 @@ pub struct ClearEngine {
     pub context: [u8; 32],
     /// Where the request changes keys ([`crate::keyupdate`]), as [`crate::session::Config::request_split`].
     pub request_split: RequestSplit,
+    /// Resume a ticket this engine fetches ([`ClearEngine::resuming`]).
+    resuming: bool,
+    ticket: Option<crate::resumption::Ticket>,
 }
 
 impl ClearEngine {
@@ -77,7 +82,17 @@ impl ClearEngine {
             request_template: [0; 32],
             context: [0; 32],
             request_split: RequestSplit::Joint,
+            resuming: false,
+            ticket: None,
         }
+    }
+
+    /// The clear reference of the resumption engine: [`HandshakeEngine::ticket`] fetches a ticket
+    /// over a first connection, and the notarized connection resumes it.
+    #[must_use]
+    pub fn resuming(mut self) -> Self {
+        self.resuming = true;
+        self
     }
 }
 
@@ -121,13 +136,31 @@ impl HandshakeEngine for ClearEngine {
         Ok(share)
     }
 
+    fn ticket(&mut self, conn: &mut std::net::TcpStream) -> Result<Option<crate::resumption::Resumption>> {
+        if !self.resuming {
+            return Ok(None);
+        }
+        if self.ticket.is_some() || self.generated {
+            return Err(MpcError::Protocol("one ticket, before the key share"));
+        }
+        let t = crate::resumption::fetch_ticket(conn, self.group, self.suite, &self.policy, &mut self.prg)?;
+        let r = t.resumption();
+        self.cert_digest = Some(t.cert_digest);
+        self.ticket = Some(t);
+        Ok(Some(r))
+    }
+
     fn handshake(&mut self, client_hello: &[u8], server_hello: &[u8]) -> Result<HandshakeSecrets> {
         if !self.generated {
             return Err(MpcError::Protocol("generate the client key share first"));
         }
         let (dk, x) = self.key.take().ok_or(MpcError::KeyShareConsumed)?;
-        let binding = check_hellos(client_hello, server_hello, self.group, &self.client_share, &self.policy.server_name, &[self.suite])
-            .map_err(|_| MpcError::Refused("the hellos do not bind the client key share"))?;
+        let binding = match &self.ticket {
+            Some(_) => pqtlsn_tls::flight::check_resumed_hellos(client_hello, server_hello, self.group, self.suite)
+                .map_err(|_| MpcError::Refused("the server did not resume the offered ticket"))?,
+            None => check_hellos(client_hello, server_hello, self.group, &self.client_share, &self.policy.server_name, &[self.suite])
+                .map_err(|_| MpcError::Refused("the hellos do not bind the client key share"))?,
+        };
         let alg = self.suite.hash();
         let server_key_share = &binding.server_share;
         let ct_len = dk.params().ct_len();
@@ -141,7 +174,10 @@ impl HandshakeEngine for ClearEngine {
             }
             ss.extend_from_slice(&dh);
         }
-        let mut hs = tls13::handshake_secret(alg, &ss);
+        let mut hs = match &self.ticket {
+            Some(t) => tls13::psk_handshake_secret(alg, &t.early_secret(), &ss),
+            None => tls13::handshake_secret(alg, &ss),
+        };
         ss.zeroize();
         let hello_hash = alg.hash(&binding.transcript);
         let (client, server) = tls13::handshake_traffic_secrets(alg, &hs, &hello_hash);
@@ -157,6 +193,19 @@ impl HandshakeEngine for ClearEngine {
     fn server_flight(&mut self, records: &[Vec<u8>]) -> Result<FlightOutcome> {
         let shts = self.hs.as_ref().map(|s| s.server.clone()).ok_or(MpcError::Protocol("handshake first"))?;
         let transcript = self.hellos.take().ok_or(MpcError::Protocol("handshake first, flight once"))?;
+        if let Some(t) = &self.ticket {
+            let flight = pqtlsn_tls::flight::verify_resumed_flight(self.suite, &shts, transcript, &self.policy.alpn_protocols, records)
+                .map_err(|_| MpcError::Refused("the resumed server flight does not verify"))?;
+            let handshake_hash = self.suite.hash().hash(&flight.transcript);
+            self.handshake_hash = Some(handshake_hash.clone());
+            return Ok(FlightOutcome {
+                hello_hash: self.hello_hash.clone().expect("set with the secrets"),
+                handshake_hash,
+                transcript: flight.transcript,
+                server_cert_digest: t.cert_digest,
+                certificate_chain: t.certificate_chain.clone(),
+            });
+        }
         let verified = verify_flight(&self.policy, self.suite, &shts, transcript, records)
             .map_err(|_| MpcError::Refused("the server flight does not verify"))?;
         let digest = cert_chain_digest(&verified.certificate_chain);
@@ -250,14 +299,16 @@ impl HandshakeEngine for ClearEngine {
     }
 
     fn commit_and_release(&mut self, statement: &Statement) -> Result<Release> {
+        // A resumption's seats never hold the transcript: the statement carries zeros there.
+        let unseen = self.ticket.is_some().then(|| vec![0u8; self.suite.hash().out_len()]);
         let own = Statement {
             group: self.group,
             suite: self.suite,
             time_unix: statement.time_unix,
             server_name: self.policy.server_name.clone(),
-            hello_hash: self.hello_hash.clone().unwrap_or_default(),
-            handshake_hash: self.handshake_hash.clone().unwrap_or_default(),
-            server_handshake_traffic_secret: self.hs.as_ref().map(|s| s.server.clone()).unwrap_or_default(),
+            hello_hash: unseen.clone().or_else(|| self.hello_hash.clone()).unwrap_or_default(),
+            handshake_hash: unseen.clone().or_else(|| self.handshake_hash.clone()).unwrap_or_default(),
+            server_handshake_traffic_secret: unseen.or_else(|| self.hs.as_ref().map(|s| s.server.clone())).unwrap_or_default(),
             server_cert_digest: self.cert_digest.unwrap_or_default(),
             req_commit: self.request_commit,
             resp_ciphertext_commit: self.resp_commit.unwrap_or_default(),

@@ -64,8 +64,16 @@
 //! * anything about plaintext unless the secret is disclosed; nothing in this repository proves
 //!   statements about undisclosed plaintext;
 //! * freshness beyond the signed time;
-//! * peek resistance under [`Engine::Asymmetric`]: there the prover could have read the response
-//!   before committing to it ([`Verified::peek_resistant`] is false; [`crate::session::Engine`]).
+//! * peek resistance under [`Engine::Asymmetric`] or [`Engine::Resumption`]: there the prover could
+//!   have read the response before committing to it ([`Verified::peek_resistant`] is false;
+//!   [`crate::session::Engine`]).
+//!
+//! Under [`Engine::Resumption`] (Ticket to Hide, [`crate::resumption`]) the first bullet reads
+//! differently: the seat verified the chain and `CertificateVerify` in **its own** full handshake
+//! with `server_name` in the same session, and the notarized connection resumed the ticket that
+//! handshake issued, so the server proved possession of the resumption PSK rather than signing
+//! this transcript. The statement's `hello_hash`, `handshake_hash` and server handshake traffic
+//! secret are zero, and the receipt carries no hellos: the seat never knew them, and must not.
 //!
 //! Under [`KeyExchange::SplitHybrid`] ([`Verified::key_exchange`]; engine bytes 3 and 4) the
 //! first point above holds only if, in addition, X25519 was not broken by the prover during the
@@ -144,13 +152,17 @@ impl Receipt {
     /// The receipt of a notarized session; `disclose_response` puts the released secret in it.
     #[must_use]
     pub fn new(n: &Notarized, seat_keys: Vec<Vec<u8>>, disclose_response: bool) -> Self {
+        // A resumption's seats never saw the hellos, which carry the client random: the receipt
+        // does not either (`crate::resumption`, items 1 and 3).
+        let resumed = SignedMessage::parse(&n.release.signed_message).is_ok_and(|m| m.engine == Engine::Resumption);
+        let hello = |h: &Vec<u8>| if resumed { Vec::new() } else { h.clone() };
         Self {
             signed_message: n.release.signed_message.clone(),
             seat_keys,
             signatures: n.release.signatures.clone(),
             certificate_chain: n.flight.certificate_chain.clone(),
-            client_hello: n.client_hello.clone(),
-            server_hello: n.server_hello.clone(),
+            client_hello: hello(&n.client_hello),
+            server_hello: hello(&n.server_hello),
             request_records: n.request_records.clone(),
             response_records: n.response_records.clone(),
             disclosed_sats: disclose_response.then(|| n.release.server_application_traffic_secret.clone()),
@@ -250,17 +262,29 @@ impl Receipt {
         if cert_chain_digest(&self.certificate_chain) != st.server_cert_digest {
             return Err(refused("the certificate chain is not the one the seats verified"));
         }
-        let hellos = [self.client_hello.as_slice(), self.server_hello.as_slice()].concat();
-        if st.suite.hash().hash(&hellos) != st.hello_hash {
-            return Err(refused("the hellos are not the ones the seats hashed"));
+        if m.engine == Engine::Resumption {
+            // The seats held no transcript and signed zeros for it; the chain is the one the seat
+            // verified in its own ticket connection.
+            let zero = |v: &[u8]| v.len() == st.suite.hash().out_len() && v.iter().all(|b| *b == 0);
+            if !(zero(&st.hello_hash) && zero(&st.handshake_hash) && zero(&st.server_handshake_traffic_secret)) {
+                return Err(refused("a resumption statement carries no transcript values"));
+            }
+            if !self.client_hello.is_empty() || !self.server_hello.is_empty() {
+                return Err(refused("a resumption receipt carries no hellos"));
+            }
+        } else {
+            let hellos = [self.client_hello.as_slice(), self.server_hello.as_slice()].concat();
+            if st.suite.hash().hash(&hellos) != st.hello_hash {
+                return Err(refused("the hellos are not the ones the seats hashed"));
+            }
+            // The hellos are a TLS 1.3 exchange for the statement's name, group and suite (the
+            // share binding itself the seats checked against the share they generated).
+            let ch = parse_client_hello_body(parse_handshake_message(&self.client_hello, HS_CLIENT_HELLO).map_err(|_| refused("ClientHello"))?)
+                .map_err(|_| refused("ClientHello"))?;
+            let share = ch.key_shares().ok().and_then(|s| s.first().map(|e| e.1.clone())).ok_or(refused("ClientHello key share"))?;
+            check_hellos(&self.client_hello, &self.server_hello, st.group, &share, &st.server_name, &[st.suite])
+                .map_err(|_| refused("the hellos are not an exchange for the statement's server, group and suite"))?;
         }
-        // The hellos are a TLS 1.3 exchange for the statement's name, group and suite (the share
-        // binding itself the seats checked against the share they generated).
-        let ch = parse_client_hello_body(parse_handshake_message(&self.client_hello, HS_CLIENT_HELLO).map_err(|_| refused("ClientHello"))?)
-            .map_err(|_| refused("ClientHello"))?;
-        let share = ch.key_shares().ok().and_then(|s| s.first().map(|e| e.1.clone())).ok_or(refused("ClientHello key share"))?;
-        check_hellos(&self.client_hello, &self.server_hello, st.group, &share, &st.server_name, &[st.suite])
-            .map_err(|_| refused("the hellos are not an exchange for the statement's server, group and suite"))?;
         if request_commitment(&self.request_records) != st.req_commit {
             return Err(refused("the request records are not the ones the seats committed to"));
         }

@@ -494,6 +494,67 @@ impl Gtp {
         self.pending.len()
     }
 
+    /// A stage the proof covers but nobody garbles: the prover commits to its inputs (one flight,
+    /// `e = x xor r` on its commitment rows), and the proof shows that every output bit is zero
+    /// on those inputs and the carried wires, at one authenticated bit and one bit of traffic per
+    /// AND gate (QuickSilver), with no garbled table. It asserts a relation between values the
+    /// computation already holds, which the prover could otherwise choose freely: the resumption
+    /// engine's inner HMAC digests ([`crate::resumption::attest_stage`]). An attested stage has no
+    /// notary input (the notary's values are constants of its circuit), keeps nothing, and its
+    /// outputs go to the notary alone; it may carry only wires of stages already run (the proof
+    /// replays the stages in the order they ran).
+    pub fn attest(&mut self, party: &mut Party, stage: &Stage, my_inputs: &[u8]) -> Result<()> {
+        if party.n() != 2 {
+            return Err(MpcError::Protocol("the asymmetric engine runs between a prover and one notary"));
+        }
+        if self.phase != Phase::Session {
+            return Err(MpcError::Protocol("the notary's inputs were already revealed"));
+        }
+        let known: usize = self.records.iter().map(|r| r.keep.len()).sum();
+        if stage.carried.len() != stage.circuit.carried() || stage.carried.iter().any(|h| *h as usize >= known) {
+            return Err(MpcError::Protocol("an attested stage carries only wires of stages already run"));
+        }
+        let shape = stage.circuit.inputs_of(NOTARY) == 0
+            && stage.keep.is_empty()
+            && stage.outputs.iter().all(|o| o.to == [NOTARY])
+            && !stage.outputs.iter().flat_map(|o| &o.bits).any(|b| matches!(b, Bit::Const(true)));
+        if !shape {
+            return Err(MpcError::Protocol("an attested stage has no notary input, keeps nothing, and asserts zeros to the notary"));
+        }
+        let (compiled, outputs, _) = compile(stage);
+        let np = compiled.inputs_of(PROVER);
+        if my_inputs.len() != if party.me() == PROVER { np } else { 0 } {
+            return Err(MpcError::Protocol("stage inputs do not match the circuit"));
+        }
+        party.ensure_abits(np)?;
+        let crows = party.pre.pool.take(np);
+        let delta = party.pre.delta;
+        let mut record = Record {
+            circuit: Packed::new(&compiled).ok_or(MpcError::Protocol("a stage needs more than 2^20 live values"))?,
+            carried: stage.carried.clone(),
+            outputs,
+            keep: Vec::new(),
+            inputs: Vec::new(),
+            commit_bits: Vec::new(),
+            commit_macs: Vec::new(),
+            seen: Vec::new(),
+            notary_labels: Vec::new(),
+        };
+        if party.me() == PROVER {
+            let x: Vec<u8> = my_inputs.iter().map(|b| b & 1).collect();
+            let e: Vec<u8> = x.iter().zip(&crows.bits).map(|(x, r)| x ^ r).collect();
+            party.net.send(NOTARY, pack_bits(&e))?;
+            record.commit_macs = (0..np).map(|i| crows.mac(i, NOTARY)).collect();
+            record.commit_bits = x;
+        } else {
+            let e = unpack_bits(&party.net.recv(PROVER)?, np)?;
+            record.commit_macs = (0..np).map(|i| crows.key(i, PROVER) ^ (delta & mask128(e[i] == 1))).collect();
+            record.seen = vec![0; notary_wires(&record.outputs).len()];
+        }
+        self.records.push(record);
+        Ok(())
+    }
+
     fn push_label(&mut self, l: u128) -> Handle {
         self.labels.push(l);
         (self.labels.len() - 1) as Handle
@@ -1251,6 +1312,52 @@ mod tests {
 
     fn prove(ps: &mut [Two]) -> Vec<Result<bool>> {
         run_all(ps, |p| if p.party.me() == PROVER { p.gtp.prover_prove(&mut p.party) } else { p.gtp.notary_reveal_and_verify(&mut p.party, true) })
+    }
+
+    /// An attested relation: a garbled stage keeps the prover's input `a`; the attested stage
+    /// asserts `a == y` for the prover's committed `y`. With `y = a` the proof verifies; with any
+    /// other `y` the session runs to the end and the notary refuses at the proof. An attested
+    /// stage that carries a wire of a stage not yet run, or takes a notary input, is refused.
+    #[test]
+    fn an_attested_relation_is_proved_and_a_false_one_is_refused() {
+        let mut b = Builder::new();
+        let a = b.inputs(PROVER, 8);
+        let y = b.inputs(NOTARY, 8);
+        let s = b.xor_many(&a, &y);
+        let s0 = Stage { id: [20; 32], circuit: b.finish(), carried: vec![], outputs: vec![Output { bits: s, to: vec![NOTARY] }], keep: a };
+        let attest = || {
+            let mut b = Builder::new();
+            let y = b.inputs(PROVER, 8);
+            let a = b.carried(8);
+            // An AND gate, so the proof has a multiplication to check: (a ^ y) & 1 per bit.
+            let d: Vec<Bit> = a.iter().zip(&y).map(|(x, z)| b.xor(*x, *z)).collect();
+            let d: Vec<Bit> = d.iter().map(|x| b.and(*x, *x)).collect();
+            Stage { id: [21; 32], circuit: b.finish(), carried: (0..8).collect(), outputs: vec![Output { bits: d, to: vec![NOTARY] }], keep: vec![] }
+        };
+        for (claimed, ok) in [(A, true), (A ^ 0x10, false)] {
+            let mut ps = pair();
+            all_ok(run_all(&mut ps, |p| {
+                let me = p.party.me();
+                // Carrying a wire of a stage that has not run is refused.
+                assert!(p.gtp.attest(&mut p.party, &attest(), &if me == PROVER { bits(claimed) } else { vec![] }).is_err());
+                p.gtp.run_stage(&mut p.party, &s0, &bits(if me == PROVER { A } else { B }))?;
+                p.gtp.attest(&mut p.party, &attest(), &if me == PROVER { bits(claimed) } else { vec![] })
+            }))
+            .unwrap();
+            let r = prove(&mut ps);
+            if ok {
+                assert!(r.iter().all(|x| matches!(x, Ok(true))), "{r:?}");
+            } else {
+                assert!(matches!(r[NOTARY], Err(MpcError::Cheat { check: Check::Proof, .. })), "{:?}", r[NOTARY]);
+            }
+        }
+        // A notary input is refused.
+        let mut b = Builder::new();
+        let x = b.inputs(NOTARY, 1);
+        let bad = Stage { id: [22; 32], circuit: b.finish(), carried: vec![], outputs: vec![Output { bits: x, to: vec![NOTARY] }], keep: vec![] };
+        let mut ps = pair();
+        let r = run_all(&mut ps, |p| p.gtp.attest(&mut p.party, &bad, &[]));
+        assert!(r.iter().all(Result::is_err));
     }
 
     #[test]
