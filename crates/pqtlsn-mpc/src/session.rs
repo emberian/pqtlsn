@@ -701,7 +701,7 @@ pub fn handshake_stage(cfg: &Config, ek_hash: &[u8; 32]) -> Stage {
 /// cost is `8 len` AND gates per seat beyond the first. A seat that inputs a wrong hash only makes the
 /// derived secrets wrong (the server flight then fails to verify), which any seat can do by
 /// aborting.
-fn transcript_input(b: &mut Builder, n: usize, len: usize) -> (Bits, Option<Bit>) {
+pub(crate) fn transcript_input(b: &mut Builder, n: usize, len: usize) -> (Bits, Option<Bit>) {
     let first = b.inputs(1, 8 * len);
     let mut differ: Option<Bit> = None;
     for seat in 2..n {
@@ -722,7 +722,7 @@ fn transcript_input(b: &mut Builder, n: usize, len: usize) -> (Bits, Option<Bit>
 }
 
 /// The seats-disagree flag of [`transcript_input`], opened to every party (none with one seat).
-fn agree_output(differ: Option<Bit>, n: usize) -> Vec<Output> {
+pub(crate) fn agree_output(differ: Option<Bit>, n: usize) -> Vec<Output> {
     differ.map(|d| Output { bits: vec![d], to: everyone(n) }).into_iter().collect()
 }
 
@@ -830,8 +830,30 @@ pub fn application_stage(cfg: &Config, master: &[Handle]) -> Stage {
         keep.extend_from_slice(&out[2 * s..2 * s + kv]);
         (out[s..2 * s].to_vec(), keep, out[2 * s + kv..].to_vec())
     };
+    let mut outputs = sats_release(&mut b, cfg, &sats, &commitment);
+    outputs.extend(agree_output(agree, n));
+    let committee = cfg.committee.map(Committee::to_bytes);
+    let mut id_parts: Vec<&[u8]> = Vec::with_capacity(3);
+    let suite_id = cfg.suite.id().to_be_bytes();
+    let shape = [n as u8, seats as u8, t as u8];
+    id_parts.push(&suite_id);
+    id_parts.push(&shape);
+    if let Some(c) = committee.as_ref() {
+        id_parts.push(c);
+    }
+    Stage { id: stage_id("application", &id_parts), circuit: b.finish(), carried: master.to_vec(), outputs, keep }
+}
+
+/// The release outputs of an application stage: `SATS_0 xor pad` as Shamir shares (outputs
+/// `0 .. seats`: a computing seat's share privately, an outer seat's under its pad), and the
+/// commitment to `SATS_0` to every party (output `seats`). Declares, in order, the prover's pad,
+/// the seats' coefficient inputs, and the outer seats' pad pieces.
+pub(crate) fn sats_release(b: &mut Builder, cfg: &Config, sats: &[Bit], commitment: &[Bit]) -> Vec<Output> {
+    let n = cfg.computing();
+    let hl = cfg.suite.hash().out_len();
+    let (seats, t) = (cfg.mode.seats(), cfg.mode.threshold());
     let pad = b.inputs(0, 8 * hl);
-    let q = b.xor_many(&sats, &pad);
+    let q = b.xor_many(sats, &pad);
     // Every seat contributes to every coefficient: unknown unless all seats collude.
     let coeffs: Vec<Bits> = (1..t)
         .map(|_| {
@@ -843,7 +865,7 @@ pub fn application_stage(cfg: &Config, master: &[Handle]) -> Stage {
             c
         })
         .collect();
-    let shares = gadgets::shamir_shares(&mut b, &q, &coeffs, seats);
+    let shares = gadgets::shamir_shares(b, &q, &coeffs, seats);
     // Output `j - 1` is seat `j`'s share: private to a computing seat; for a seat outside the
     // committee, `share xor R_j`, public in the computation, where `R_j` is the XOR of one input of
     // every committee seat, each sent to seat `j` alone afterwards
@@ -863,18 +885,8 @@ pub fn application_stage(cfg: &Config, master: &[Handle]) -> Stage {
             }
         }
     }
-    outputs.push(Output { bits: commitment, to: everyone(n) });
-    outputs.extend(agree_output(agree, n));
-    let committee = cfg.committee.map(Committee::to_bytes);
-    let mut id_parts: Vec<&[u8]> = Vec::with_capacity(3);
-    let suite_id = cfg.suite.id().to_be_bytes();
-    let shape = [n as u8, seats as u8, t as u8];
-    id_parts.push(&suite_id);
-    id_parts.push(&shape);
-    if let Some(c) = committee.as_ref() {
-        id_parts.push(c);
-    }
-    Stage { id: stage_id("application", &id_parts), circuit: b.finish(), carried: master.to_vec(), outputs, keep }
+    outputs.push(Output { bits: commitment.to_vec(), to: everyone(n) });
+    outputs
 }
 
 /// The plaintext bits of a request record: public bytes as constants, private bytes as the
@@ -1040,6 +1052,8 @@ pub struct SessionParty {
     pub(crate) resumption: Option<crate::resumption::PartyState>,
     /// Work done before the `ClientHello` ([`SessionParty::garble_ahead`]).
     ahead: Ahead,
+    /// [`crate::kschedule`]: the opened `IV1(MS)` and the handles of the kept `IV2(MS)`.
+    ks_ms: Option<([u32; 8], Vec<Handle>)>,
     /// Prover under [`Fault::ForgeResponse`]: the commitment to the forged copy it relayed.
     pub(crate) forged_response: Option<[u8; 32]>,
 }
@@ -1055,6 +1069,8 @@ struct Ahead {
     garbled: Option<crate::ywz::Garbled>,
     handshake_id: Option<[u8; 32]>,
     application_id: Option<[u8; 32]>,
+    /// The five stages of the opened-inner-state key schedule ([`crate::kschedule`]), garbled.
+    ks_ids: Option<[[u8; 32]; 5]>,
 }
 
 impl AsParty for SessionParty {
@@ -1099,7 +1115,18 @@ pub fn preprocessing_budget(cfg: &Config) -> (usize, usize) {
     }
     let n = cfg.computing();
     let hl = cfg.suite.hash().out_len();
-    let mut stages = vec![keygen_stage(cfg, &[0x5a; 32]), handshake_stage(cfg, &[0x5a; 32]), application_stage(cfg, &vec![0; 8 * hl])];
+    let mut stages = if crate::kschedule::applies(cfg) {
+        vec![
+            keygen_stage(cfg, &[0x5a; 32]),
+            crate::kschedule::h1_stage(cfg, &[0x5a; 32]),
+            crate::kschedule::h2_stage(cfg, &[0; 256]),
+            crate::kschedule::ms_stage(cfg, &[0; 768]),
+            crate::kschedule::a1_stage(cfg, &[0; 256]),
+            crate::kschedule::a2_stage(cfg, &[0; 256]),
+        ]
+    } else {
+        vec![keygen_stage(cfg, &[0x5a; 32]), handshake_stage(cfg, &[0x5a; 32]), application_stage(cfg, &vec![0; 8 * hl])]
+    };
     stages.extend(record_stages(cfg, 0, &vec![0x5a; cfg.max_request_len + 1], &vec![ByteClass::Printable; cfg.max_request_len + 1]));
     let asymmetric = cfg.engine == Engine::Asymmetric;
     let (mut abits, mut triples) = (0usize, 0usize);
@@ -1197,6 +1224,7 @@ impl SessionParty {
             gtp: matches!(cfg.engine, Engine::Asymmetric | Engine::Resumption).then(crate::gtp::Gtp::new),
             resumption: (cfg.engine == Engine::Resumption).then(Default::default),
             ahead: Ahead::default(),
+            ks_ms: None,
             forged_response: None,
         }
     }
@@ -1404,6 +1432,25 @@ impl SessionParty {
             return Err(MpcError::Protocol("the handshake stage was already prepared"));
         }
         let cfg = self.cfg;
+        if crate::kschedule::applies(&cfg) {
+            // The authenticated engine builds the key-schedule stages as it runs them.
+            if let Some(g) = self.gtp.as_mut() {
+                use crate::kschedule as ks;
+                let h1 = ks::h1_stage(&cfg, &self.ek_hash);
+                let k1 = g.pregarble(&mut self.party, &h1)?;
+                let h2 = ks::h2_stage(&cfg, &k1);
+                let k2 = g.pregarble(&mut self.party, &h2)?;
+                let ms = ks::ms_stage(&cfg, &k2);
+                let k3 = g.pregarble(&mut self.party, &ms)?;
+                let a1 = ks::a1_stage(&cfg, &k3);
+                let k4 = g.pregarble(&mut self.party, &a1)?;
+                let a2 = ks::a2_stage(&cfg, &k4[256..]);
+                g.pregarble(&mut self.party, &a2)?;
+                self.ahead.ks_ids = Some([h1.id, h2.id, ms.id, a1.id, a2.id]);
+                return self.garbling_acknowledged();
+            }
+            return Ok(());
+        }
         let stage = handshake_stage(&cfg, &self.ek_hash);
         match self.gtp.as_mut() {
             Some(g) => {
@@ -1414,18 +1461,7 @@ impl SessionParty {
                 let app = application_stage(&cfg, &master);
                 g.pregarble(&mut self.party, &app)?;
                 self.ahead.application_id = Some(app.id);
-                // The notary acknowledges the tables it stored, and the prover waits for that
-                // before it sends the ClientHello: otherwise, on a slow uplink, the tables are
-                // still queued in the network when the ServerHello arrives and the handshake's
-                // input labels wait behind them (measured: 19.9 MB at 20 Mbit/s put 7.9 s between
-                // the ServerHello and the client Finished, and the server dropped the connection).
-                if self.party.me() == 0 {
-                    if !self.party.net.recv(1)?.is_empty() {
-                        return Err(MpcError::Malformed("garbling acknowledgement"));
-                    }
-                } else {
-                    self.party.net.send(0, Vec::new())?;
-                }
+                self.garbling_acknowledged()?;
             }
             None => {
                 if self.party.n() >= 3 {
@@ -1435,6 +1471,90 @@ impl SessionParty {
             }
         }
         Ok(())
+    }
+
+    /// The notary acknowledges the tables it stored, and the prover waits for that before it sends
+    /// the ClientHello: otherwise, on a slow uplink, the tables are still queued in the network
+    /// when the ServerHello arrives and the handshake's input labels wait behind them (measured:
+    /// 19.9 MB at 20 Mbit/s put 7.9 s between the ServerHello and the client Finished, and the
+    /// server dropped the connection).
+    fn garbling_acknowledged(&mut self) -> Result<()> {
+        if self.party.me() == 0 {
+            if !self.party.net.recv(1)?.is_empty() {
+                return Err(MpcError::Malformed("garbling acknowledgement"));
+            }
+        } else {
+            self.party.net.send(0, Vec::new())?;
+        }
+        Ok(())
+    }
+
+    /// Stage `idx` of [`crate::kschedule`]: its garbled copy if the asymmetric engine garbled it
+    /// ahead, else built now by `build` and run.
+    fn ks_run(&mut self, idx: usize, build: impl FnOnce(&Config) -> Stage, inputs: &[u8]) -> Result<crate::garble::StageResult> {
+        match (self.ahead.ks_ids.map(|ids| ids[idx]), self.gtp.as_mut()) {
+            (Some(id), Some(g)) => g.run_pregarbled(&mut self.party, &id, inputs),
+            _ => {
+                let stage = build(&self.cfg);
+                self.run_stage(&stage, inputs)
+            }
+        }
+    }
+
+    /// [`Self::handshake`] under [`crate::kschedule`]: H1 opens `IV1(HS)`, every party computes the
+    /// inner digests, H2 opens `IV1(D)`, and Ms opens `CHTS ‖ SHTS` and `IV1(MS)`. `inputs` are this
+    /// party's handshake-stage inputs; a seat's transcript hash at their end is dropped (H1 takes
+    /// none: the hash enters H2 through the digests).
+    fn ks_handshake(&mut self, mut inputs: Vec<u8>, hello_hash: Vec<u8>, transcript: Vec<u8>) -> Result<HandshakeSecrets> {
+        use crate::kschedule as ks;
+        let (cfg, me) = (self.cfg, self.party.me());
+        let n = cfg.computing();
+        if me != 0 {
+            inputs.truncate(inputs.len() - 8 * hello_hash.len());
+        }
+        let ek_hash = self.ek_hash;
+        let o1 = self.ks_run(0, |c| ks::h1_stage(c, &ek_hash), &inputs);
+        inputs.zeroize();
+        let o1 = o1?;
+        let iv1_hs = ks::state_from_bits(o1.outputs[0].as_ref().expect("public output"));
+        let o2 = self.ks_run(1, |c| ks::h2_stage(c, &o1.kept), &transcript_bits(me, &ks::h2_digests(&iv1_hs, &hello_hash)))?;
+        check_agree(&o2, 1, n)?;
+        let iv1_d = ks::state_from_bits(o2.outputs[0].as_ref().expect("public output"));
+        // CHTS and SHTS open before the server flight is held: every party verifies the flight's
+        // CertificateVerify itself (`crate::notarize` states the argument).
+        let o3 = self.ks_run(2, |c| ks::ms_stage(c, &o2.kept), &transcript_bits(me, &ks::ms_digest(&iv1_d)))?;
+        check_agree(&o3, 2, n)?;
+        self.ks_ms = Some((ks::state_from_bits(o3.outputs[1].as_ref().expect("public output")), o3.kept.clone()));
+        let bytes = from_bits(o3.outputs[0].as_ref().expect("public output"));
+        self.tell_outer(b"handshake-secrets", &bytes);
+        let (chts, shts) = bytes.split_at(32);
+        let secrets = HandshakeSecrets { client: chts.to_vec(), server: shts.to_vec() };
+        self.handshake_secrets = Some(secrets.clone());
+        self.hello_hash = Some(hello_hash);
+        self.hellos = Some(transcript);
+        Ok(secrets)
+    }
+
+    /// [`Self::application_keys`] under [`crate::kschedule`]: A1 releases `SATS_0` as the
+    /// application stage does and opens `IV1(CATS_0)`; A2 gives the client write key and IV.
+    fn ks_application_keys(&mut self, handshake_hash: &[u8]) -> Result<[u8; 32]> {
+        use crate::kschedule as ks;
+        let cfg = self.cfg;
+        let (me, n, seats, t) = (self.party.me(), cfg.computing(), cfg.mode.seats(), cfg.mode.threshold());
+        let (iv1_ms, iv2_ms) = self.ks_ms.take().ok_or(MpcError::Protocol("handshake secrets first"))?;
+        let mine = self.party.prg.bytes(if me == 0 { 32 } else { (t - 1 + cfg.outer_seats().len()) * 32 });
+        let mut inputs = transcript_bits(me, &ks::a1_digests(&iv1_ms, handshake_hash));
+        inputs.extend(to_bits(&mine));
+        let o4 = self.ks_run(3, |c| ks::a1_stage(c, &iv2_ms), &inputs);
+        inputs.zeroize();
+        let o4 = o4?;
+        check_agree(&o4, seats + 2, n)?;
+        let iv1_c = ks::state_from_bits(o4.outputs[seats + 1].as_ref().expect("public output"));
+        let o5 = self.ks_run(4, |c| ks::a2_stage(c, &o4.kept[256..]), &transcript_bits(me, &ks::a2_digests(&iv1_c)))?;
+        check_agree(&o5, 0, n)?;
+        let mut keys = o4.kept[..256].to_vec();
+        keys.extend_from_slice(&o5.kept);
+        self.finish_application(&o4, mine, keys)
     }
 
     /// The log a seat checks what the prover relays against: its own, if it forwards the
@@ -1620,6 +1740,9 @@ impl SessionParty {
         } else {
             self.shared_inputs(key, &server_share, &hello_hash)?
         };
+        if crate::kschedule::applies(&cfg) {
+            return self.ks_handshake(inputs, hello_hash, transcript);
+        }
         let out = match (self.ahead.handshake_id.take(), self.gtp.as_mut()) {
             (Some(id), Some(g)) => g.run_pregarbled(&mut self.party, &id, &inputs),
             _ => {
@@ -1713,6 +1836,9 @@ impl SessionParty {
         let handshake_hash = self.handshake_hash.clone().ok_or(MpcError::Protocol("verify the server flight first"))?;
         if self.is_outer() {
             return self.outer_application();
+        }
+        if crate::kschedule::applies(&cfg) {
+            return self.ks_application_keys(&handshake_hash);
         }
         let master = self.master.take().ok_or(MpcError::Protocol("handshake secrets first"))?;
         let (me, seats, t) = (self.party.me(), cfg.mode.seats(), cfg.mode.threshold());
@@ -2344,7 +2470,7 @@ impl HandshakeEngine for Session {
 
     fn application_keys(&mut self) -> Result<[u8; 32]> {
         let resumed = self.cfg.engine == Engine::Resumption;
-        if self.parties[0].handshake_hash.is_none() || (!resumed && self.parties[0].master.is_none()) {
+        if self.parties[0].handshake_hash.is_none() || (!resumed && self.parties[0].master.is_none() && self.parties[0].ks_ms.is_none()) {
             return Err(MpcError::Protocol("verify the server flight first"));
         }
         Self::agree(self.phase("application-keys", SessionParty::application_keys)?)

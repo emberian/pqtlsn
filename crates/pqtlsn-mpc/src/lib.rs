@@ -57,6 +57,7 @@ pub mod gtp;
 pub mod identity;
 pub mod keyupdate;
 pub mod krrw;
+pub mod kschedule;
 pub mod mesh;
 pub mod net;
 pub mod notarize;
