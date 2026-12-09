@@ -11,15 +11,19 @@
 //! The one piece of public data an opcode carries is the redacted request plaintext (and its
 //! private ranges), which the in-process session hands to seats directly.
 //!
+//! A pair can run many sessions on one connection ([`Session::renew`]): the sealed link, the
+//! base OTs, Ferret's state and the unused authenticated bits carry over, so only preprocessing
+//! (topping the pool up) and the session itself are paid per session.
+//!
 //! Before any MPC message the two sides exchange a hello: the configuration the prover asks for,
 //! each side's ML-DSA-87 identity key and a nonce; the session id is a hash of both nonces and
 //! the configuration. The notary accepts only engines it is configured to serve. Identities are
 //! taken from the hello as presented (trust on first use): a deployment pins the notary's key.
 
 use crate::error::{MpcError, Result};
-use crate::net::tcp_net;
+use crate::garble::Wires;
+use crate::net::{local_mesh, tcp_net};
 use crate::party::Party;
-use crate::quorum::Statement;
 use crate::session::{Config, Engine, Mode, Phase, Session, SessionParty};
 use pqtlsn_crypto::keccak::sha3_256_parts;
 use pqtlsn_crypto::mldsa;
@@ -157,6 +161,37 @@ pub fn connect_prover(cfg: Config, policy: FlightPolicy, mut stream: TcpStream) 
     Ok(Session::remote_prover(cfg, policy, Party::new(net, sid), stats, identity, roster))
 }
 
+/// Start the next session of the same party: keep its links, OT state, pool and tweak counter;
+/// move to a fresh session id; reset everything that belonged to the session.
+fn renew_party(sp: &mut SessionParty) {
+    let n = sp.party.n();
+    let (mut nets, _) = local_mesh(n);
+    let placeholder = Party::new(nets.swap_remove(sp.party.me()), [0; 32]);
+    let mut party = std::mem::replace(&mut sp.party, placeholder);
+    party.sid = sha3_256_parts(&[b"pqtlsn/renew", &party.sid]);
+    party.wires = Wires::new(n, party.me());
+    let identity = std::mem::replace(&mut sp.identity, mldsa::SigningKey::from_seed(&[0; 32]));
+    let (cfg, roster, policy) = (sp.cfg, sp.roster.clone(), sp.policy.clone());
+    // The old session state (key shares, pads, records) is dropped, and wiped, here.
+    *sp = SessionParty::new(party, cfg, identity, roster, policy);
+}
+
+impl Session {
+    /// End this session and start the next one between the same parties, paying only the
+    /// session's own preprocessing again: links, base OTs and Ferret setup carry over. With a
+    /// remote notary, tells it to do the same.
+    pub fn renew(&mut self) -> Result<()> {
+        if self.remote {
+            self.parties[0].party.net.send(1, opcode("renew", &[]))?;
+        }
+        for sp in &mut self.parties {
+            renew_party(sp);
+        }
+        self.phases.clear();
+        Ok(())
+    }
+}
+
 /// What the notary serves.
 pub struct NotaryConfig {
     /// The notary's own policy for the server name the prover asks it to attest (`None`: refuse).
@@ -214,11 +249,14 @@ pub fn serve_notary(mut stream: TcpStream, notary: &NotaryConfig, mut hook: impl
     let mut sp = SessionParty::new(Party::new(net, sid), cfg, identity, roster, policy);
     let mut phases = Vec::new();
     let (mut linked, mut setup, mut released) = (false, false, false);
+    // Between sessions (before the first phase, after a release, right after a renew) a hang-up
+    // is the normal end of the connection.
+    let mut idle = true;
     loop {
         let msg = match sp.party.net.recv(0) {
             Ok(m) => m,
             // The prover hangs up after the release: the session is over.
-            Err(MpcError::PeerAborted) if released || phases.is_empty() => break,
+            Err(MpcError::PeerAborted) if released || idle => break,
             Err(e) => return Err(e),
         };
         let (name, args) = parse_opcode(&msg)?;
@@ -233,12 +271,19 @@ pub fn serve_notary(mut stream: TcpStream, notary: &NotaryConfig, mut hook: impl
             "request" => "request",
             "response" => "response",
             "release" => "release",
+            "renew" => {
+                renew_party(&mut sp);
+                released = false;
+                idle = true;
+                continue;
+            }
             _ => return Err(MpcError::Protocol("unknown phase")),
         };
         // Sealed links first if configured, then OT setup, before any session step.
         if (cfg.seal_links && !linked && name != "links") || (!setup && !matches!(name, "links" | "base-ot")) {
             return Err(MpcError::Protocol("phase out of order"));
         }
+        idle = false;
         let before = stats.snapshot();
         let start = Instant::now();
         let r = match name {
@@ -246,21 +291,14 @@ pub fn serve_notary(mut stream: TcpStream, notary: &NotaryConfig, mut hook: impl
             "base-ot" => sp.party.setup_ot().map(|()| setup = true),
             "preprocessing" => sp.preprocess(),
             "keygen" => sp.keygen().map(drop),
-            "handshake" => sp.handshake(None),
+            "handshake" => sp.handshake(None).map(drop),
             "server-flight" => sp.server_flight(None).map(drop),
             "application-keys" => sp.application_keys(),
             "request" => decode_request(args).and_then(|(text, ranges)| sp.encrypt_request(&text, &ranges).map(drop)),
             "response" => sp.response(None).map(drop),
             _ => {
-                // The seat reads the statement from the prover; the argument is not used.
-                let placeholder = Statement {
-                    group: cfg.group,
-                    suite: cfg.suite,
-                    server_cert_digest: [0; 32],
-                    req_commit: [0; 32],
-                    resp_ciphertext_commit: [0; 32],
-                };
-                sp.commit_release(&placeholder).map(|_| released = true)
+                // The seat reads the statement from the prover and compares it with its own.
+                sp.commit_release(None).map(|_| released = true)
             }
         };
         if r.is_err() {

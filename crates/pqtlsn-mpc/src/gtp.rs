@@ -227,8 +227,6 @@ impl Drop for Record {
 pub struct Gtp {
     /// Session wires: zero-labels at the prover, active labels at the notary.
     labels: Vec<u128>,
-    /// Next unused half-gates index.
-    counter: u64,
     records: Vec<Record>,
     phase: Phase,
     pub fault: GtpFault,
@@ -275,7 +273,7 @@ fn label_digest(labels: impl Iterator<Item = u128>) -> [u8; 32] {
 impl Gtp {
     #[must_use]
     pub fn new() -> Self {
-        Self { labels: Vec::new(), counter: 0, records: Vec::new(), phase: Phase::Session, fault: GtpFault::None, fault_stage: 0 }
+        Self { labels: Vec::new(), records: Vec::new(), phase: Phase::Session, fault: GtpFault::None, fault_stage: 0 }
     }
 
     /// Whether the reveal-and-prove phase completed with an accepted proof.
@@ -333,8 +331,10 @@ impl Gtp {
         let vrows = party.pre.pool.take(nv);
         let crows = party.pre.pool.take(n_commit);
         let delta = party.pre.delta;
-        let base = self.counter;
-        self.counter += c.ands as u64;
+        // Half-gates indices come from the party's tweak counter, which persists across the
+        // sessions of a pair (same Delta_0), so no index is ever used twice.
+        let base = party.pre.counter;
+        party.pre.counter += c.ands as u64;
         let chunks = c.ands.div_ceil(CHUNK_ANDS).max(1);
         let notary_wires: Vec<usize> = outputs.iter().filter(|o| matches!(vis(o), Vis::Both | Vis::Notary)).flat_map(wires).collect();
         let to_prover: Vec<(usize, bool)> = outputs

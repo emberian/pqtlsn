@@ -219,7 +219,7 @@ use common::server::{ServerFault, RESPONSE};
 use common::{run_against_test_server, serial, test_pki};
 use pqtlsn_mpc::error::{Check, MpcError};
 use pqtlsn_mpc::gtp::GtpFault;
-use pqtlsn_mpc::quorum::{signed_engine, verify_release};
+use pqtlsn_mpc::quorum::{verify_release, SignedMessage};
 use pqtlsn_mpc::session::{Engine as SessionEngine, Session};
 
 fn asymmetric(group: NamedGroup) -> Config {
@@ -239,7 +239,7 @@ fn asymmetric_session(group: NamedGroup) {
     assert_eq!(n.release.server_application_traffic_secret, seen.sats);
     assert_eq!(n.response_plaintext, RESPONSE);
     verify_release(&session.seat_keys(), 1, &n.release).unwrap();
-    assert_eq!(signed_engine(&n.release.signed_message), Ok(SessionEngine::Asymmetric), "the receipt names its engine");
+    assert_eq!(SignedMessage::parse(&n.release.signed_message).unwrap().engine, SessionEngine::Asymmetric, "the receipt names its engine");
     assert!(session.parties[NOTARY].gtp.as_ref().unwrap().proven(), "the notary signed after the proof");
     assert!(session.key_consumed_everywhere());
     assert_eq!(session.pool().1, 0, "no AND triples");
@@ -328,7 +328,7 @@ fn remote_session(engine: SessionEngine) {
     assert_eq!(n.release.server_application_traffic_secret, seen.sats);
     assert_eq!(session.seat_keys(), vec![notary_key.clone()]);
     verify_release(&[notary_key], 1, &n.release).unwrap();
-    assert_eq!(signed_engine(&n.release.signed_message), Ok(engine));
+    assert_eq!(SignedMessage::parse(&n.release.signed_message).unwrap().engine, engine);
     println!("prover\n{}", session.report());
     drop(session);
     let report = server.join().unwrap().unwrap();
@@ -342,4 +342,50 @@ fn remote_session(engine: SessionEngine) {
 #[test]
 fn remote_asymmetric_notary_over_tcp() {
     remote_session(SessionEngine::Asymmetric);
+}
+
+/// A persistent pair: two sessions on one TCP connection. The second pays no link or OT setup;
+/// both are notarized and verify.
+#[test]
+fn remote_pair_serves_two_sessions_on_one_setup() {
+    use pqtlsn_mpc::remote::{connect_prover, serve_notary, NotaryConfig};
+    let _g = serial();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    // Two server PKIs (each test server consumes its own), one policy that trusts both roots.
+    let mut pkis = vec![common::server::pki(), common::server::pki()];
+    let mut policy = common::policy(&pkis[0].root_der);
+    policy.roots = pqtlsn_tls::webpki::Roots::Custom(pkis.iter().map(|p| p.root_der.clone()).collect());
+    let notary_policy = policy.clone();
+    let notary = NotaryConfig {
+        policy: Box::new(move |name| (name == common::HOST).then(|| notary_policy.clone())),
+        engines: vec![SessionEngine::Asymmetric],
+        identity_seed: [8; 32],
+    };
+    let key = notary.public_key();
+    let server = std::thread::spawn(move || serve_notary(listener.accept().unwrap().0, &notary, |_| {}));
+    let mut session = connect_prover(asymmetric(NamedGroup::MlKem1024), policy, std::net::TcpStream::connect(addr).unwrap()).unwrap();
+    session.prepare().unwrap();
+    let mut sids = Vec::new();
+    for round in 0..2 {
+        let pki = pkis.remove(0);
+        let (r, seen) = run_against_test_server(&mut session, pki, ServerFault::None, REQUEST, &[bearer_range()]);
+        let Ok(n) = r else {
+            drop(session);
+            panic!("session {round}: prover {:?}, notary {:?}", r.err(), server.join().unwrap().err());
+        };
+        assert_eq!(seen.request, REQUEST, "session {round}");
+        assert_eq!(n.release.server_application_traffic_secret, seen.sats, "session {round}");
+        verify_release(&[key.clone()], 1, &n.release).unwrap();
+        sids.push(n.release.signed_message[..32].to_vec());
+        let names: Vec<&str> = session.phases.iter().map(|p| p.name).collect();
+        assert_eq!(names.contains(&"base-ot"), round == 0, "{names:?}");
+        if let Err(e) = session.renew() {
+            drop(session);
+            panic!("renew after session {round}: {e:?}; notary {:?}", server.join().unwrap().map(|r| r.phases.iter().map(|p| p.name).collect::<Vec<_>>()));
+        }
+    }
+    assert_ne!(sids[0], sids[1], "each session signs under its own session id");
+    drop(session);
+    server.join().unwrap().unwrap();
 }
