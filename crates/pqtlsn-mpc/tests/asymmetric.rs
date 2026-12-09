@@ -148,8 +148,8 @@ fn run(f: &Fixture, asymmetric: bool) -> (Vec<Seat>, Outcome) {
         let ap = application_stage(&cfg, master);
         let a = s.run(&ap, &if me == PROVER { to_bits(&f.pad) } else { transcript_bits(me, &f.handshake_hash) })?;
         let classes: Vec<ByteClass> = flags.iter().map(|p| if *p { ByteClass::Printable } else { ByteClass::Public }).collect();
-        // The application stage keeps CATS_0 || key || iv; the request stage carries key || iv.
-        let rq = request_stage(&cfg, &a.kept[8 * 32..], 0, &inner, &classes);
+        // The application stage keeps CATS_0 || key || iv || SATS_0; the request stage carries key || iv.
+        let rq = request_stage(&cfg, &a.kept[8 * 32..8 * 32 + 352], 0, &inner, &classes);
         let mine = if me == PROVER { private.clone() } else { (0..130).map(|i| u8::from(f.r_notary.bit(i))).collect() };
         let q = s.run(&rq, &mine)?;
         let ku = s.run(&key_update_stage(&cfg, &a.kept[..8 * 32]), &[])?;

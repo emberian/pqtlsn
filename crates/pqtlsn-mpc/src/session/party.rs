@@ -42,6 +42,9 @@ pub struct SessionParty {
     pub(crate) pad_salt: Option<[u8; 32]>,
     /// `CATS_0 || key || iv` (application stage), kept shared.
     pub(crate) client_keys: Option<Vec<Handle>>,
+    /// The wires of `SATS_0`, which [`super::application_stage`] keeps (no gate) for a fact proved
+    /// after the reveal ([`crate::fact`]). `None` under the key-schedule stages and resumption.
+    pub(crate) sats_wires: Option<Vec<Handle>>,
     /// `CATS_1` after a client key update: at a seat from the key-update stage, at the prover
     /// once the seats hand it over after the response commitment.
     pub(super) client_update: Option<Vec<u8>>,
@@ -158,6 +161,7 @@ impl SessionParty {
             pad_commitment: None,
             pad_salt: None,
             client_keys: None,
+            sats_wires: None,
             client_update: None,
             tail: None,
             request_records: Vec::new(),
@@ -768,7 +772,8 @@ impl SessionParty {
         inputs.zeroize();
         let out = out?;
         check_agree(&out, seats + 1, cfg.computing())?;
-        let kept = out.kept.clone();
+        let mut kept = out.kept.clone();
+        self.sats_wires = Some(kept.split_off(kept.len() - 8 * hl));
         self.finish_application(&out, mine, kept)
     }
 

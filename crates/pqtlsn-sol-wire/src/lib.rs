@@ -15,12 +15,15 @@
 //! * [`statement`]: the fixed-width statement the seats sign (ML-DSA-87 over its bytes for
 //!   verifiers off-chain, Jorts Everyday80 over its Keccak-256 digest for the program).
 //! * [`release`]: what a seat signs to release its share, and the reconstruction from `t` shares.
+//! * [`fact`]: a FACT outcome: the request's predicate, the submitter's posted output, what a seat
+//!   signs for it.
 //! * [`jorts`]: the Everyday80 one-time-signature-under-a-Merkle-tree verifier.
 
 #![no_std]
 
 pub mod account;
 pub mod digest;
+pub mod fact;
 pub mod ix;
 pub mod jorts;
 pub mod merkle;

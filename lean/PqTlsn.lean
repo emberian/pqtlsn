@@ -26,5 +26,6 @@ import PqTlsn.Spec.Aes
 import PqTlsn.Circuit.Aes
 import PqTlsn.Spec.Gf128
 import PqTlsn.Circuit.Gf128
+import PqTlsn.Circuit.Fact
 import PqTlsn.Spec.Sha3
 import PqTlsn.Spec.MlKem

@@ -1343,6 +1343,7 @@ version = "0.1.0"
 dependencies = [
  "peak_alloc",
  "pqtlsn-crypto",
+ "pqtlsn-sol-extract",
  "pqtlsn-sol-wire",
  "pqtlsn-tls",
  "rcgen",

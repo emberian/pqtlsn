@@ -219,7 +219,7 @@ pub fn application_stage(cfg: &Config, master: &[Handle]) -> Stage {
     // Keccak-256("pqtlsn/sats" ‖ SATS_0) ([`crate::quorum::sats_commitment`]): the Lean-emitted
     // program `app_stage_sha256.prog` / `app_stage_sha384.prog`, proved to output
     // CATS_0 ‖ SATS_0 ‖ key ‖ iv ‖ commitment (`PqTlsn.Circuit.AppStage.appStage_eval`,
-    // `PqTlsn.Circuit.Stages384.app384_eval`). Kept: CATS_0 ‖ key ‖ iv (CATS_0 for a client
+    // `PqTlsn.Circuit.Stages384.app384_eval`). Kept: CATS_0 ‖ key ‖ iv ‖ SATS_0 (CATS_0 for a client
     // KeyUpdate, [`keyupdate::key_update_stage`]; keeping costs no gate).
     // `app_stage_sha256_k16.prog` is the same program with the 16-byte key of
     // `TLS_AES_128_GCM_SHA256` (the length is inside the HkdfLabel).
@@ -237,6 +237,9 @@ pub fn application_stage(cfg: &Config, master: &[Handle]) -> Stage {
         let out = program.prog().instantiate(&mut b, &x);
         let mut keep = out[..s].to_vec();
         keep.extend_from_slice(&out[2 * s..2 * s + kv]);
+        // SATS_0 last: a fact proved after the reveal derives the server key from it
+        // (`crate::fact`); the session splits it off the client keys.
+        keep.extend_from_slice(&out[s..2 * s]);
         (out[s..2 * s].to_vec(), keep, out[2 * s + kv..].to_vec())
     };
     let mut outputs = sats_release(&mut b, cfg, &sats, &commitment);

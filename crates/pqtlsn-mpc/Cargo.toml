@@ -15,6 +15,7 @@ pqtlsn-crypto = { path = "../pqtlsn-crypto" }
 pqtlsn-tls = { path = "../pqtlsn-tls" }
 # The statement and record layouts shared with the Solana program.
 pqtlsn-sol-wire = { path = "../pqtlsn-sol-wire" }
+pqtlsn-sol-extract = { path = "../pqtlsn-sol-extract" }
 zeroize = { workspace = true }
 
 # The signer daemon (src/signer.rs): the connecting process's uid from the kernel (SO_PEERCRED)

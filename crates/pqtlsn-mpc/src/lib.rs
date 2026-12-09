@@ -52,6 +52,7 @@ pub mod circuit;
 pub mod clear;
 pub mod daemon;
 pub mod error;
+pub mod fact;
 pub mod gadgets;
 pub mod garble;
 pub mod gtp;
