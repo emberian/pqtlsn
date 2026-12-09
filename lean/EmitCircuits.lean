@@ -13,6 +13,7 @@ import PqTlsn.Circuit.KeySchedule
 import PqTlsn.Circuit.HandshakeSplit
 import PqTlsn.Circuit.Resumption
 import PqTlsn.Circuit.Hybrid
+import PqTlsn.Circuit.Stages384
 
 open PqTlsn.Circuit.XorAnd PqTlsn.Circuit.Prog PqTlsn.Circuit.Text
 
@@ -70,6 +71,10 @@ def programs : List (String × Prog × String) :=
   ([(4, 1), (4, 2), (5, 3), (5, 4)].map fun (k, n) =>
     (s!"handshake_x25519mlkem_sha256_n{n + 1}_k{k + 2}", PqTlsn.Circuit.Hybrid.hybridProg k n,
       "PqTlsn.Circuit.Hybrid.hybrid_eval")) ++
+  [("app_stage_sha384", PqTlsn.Circuit.Stages384.app384Prog, "PqTlsn.Circuit.Stages384.app384_eval")] ++
+  ([(4, 1), (4, 2), (5, 3), (5, 4)].map fun (k, n) =>
+    (s!"handshake_mlkem_sha384_n{n + 1}_k{k + 2}", PqTlsn.Circuit.Stages384.hs384Prog k n,
+      "PqTlsn.Circuit.Stages384.hs384_eval")) ++
   ([(4, 1), (5, 1), (4, 2), (5, 3), (5, 4)].map fun (k, n) =>
     (s!"handshake_mlkem_sha256_n{n + 1}_k{k + 2}", PqTlsn.Circuit.Handshake.hsProg k n,
       "PqTlsn.Circuit.Handshake.handshake_eval"))

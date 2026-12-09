@@ -18,3 +18,6 @@ import PqTlsn.Circuit.KeySchedule
 import PqTlsn.Circuit.HandshakeSplit
 import PqTlsn.Circuit.Resumption
 import PqTlsn.Circuit.Hybrid
+import PqTlsn.Spec.Kdf384
+import PqTlsn.Circuit.Kdf384
+import PqTlsn.Circuit.Stages384

@@ -438,18 +438,16 @@ pub fn handshake_stage(cfg: &Config, ek_hash: &[u8; 32]) -> Stage {
     // on `K ‖ le32(Σ u_p mod 2^255 - 19)` with the X25519 shares summed by the proved
     // `add_mod_p25519` (`PqTlsn.Circuit.Hybrid.hybrid_eval`); its X25519 inputs follow the
     // transcript hash, party `p`'s 255 bits at `255 p + j`.
+    //
+    // ML-KEM groups with SHA-384: `handshake_mlkem_sha384_n*_k*.prog`
+    // (`PqTlsn.Circuit.Stages384.hs384_eval`), 48-byte transcript hash and secrets.
     let hybrid = cfg.group.has_x25519();
-    let program = (alg == pqtlsn_crypto::kdf::HashAlg::Sha256)
-        .then(|| {
-            gadgets::decode_rounding_bits(n).and_then(|k| {
-                if hybrid {
-                    crate::xorand::Program::hybrid(n, k)
-                } else {
-                    crate::xorand::Program::handshake(n, k)
-                }
-            })
-        })
-        .flatten();
+    let program = gadgets::decode_rounding_bits(n).and_then(|k| match (alg, hybrid) {
+        (pqtlsn_crypto::kdf::HashAlg::Sha256, true) => crate::xorand::Program::hybrid(n, k),
+        (pqtlsn_crypto::kdf::HashAlg::Sha256, false) => crate::xorand::Program::handshake(n, k),
+        (pqtlsn_crypto::kdf::HashAlg::Sha384, false) => crate::xorand::Program::handshake384(n, k),
+        (pqtlsn_crypto::kdf::HashAlg::Sha384, true) => None,
+    });
     if let Some(program) = program {
         let u_in: Vec<Bits> = if hybrid { (0..n).map(|p| b.inputs(p, 255)).collect() } else { Vec::new() };
         let (hello_hash, agree) = transcript_input(&mut b, n, hl);
@@ -603,30 +601,23 @@ pub fn application_stage(cfg: &Config, master: &[Handle]) -> Stage {
     // The transcript hash through the server Finished: the seats' first inputs.
     let (handshake_hash, agree) = transcript_input(&mut b, n, hl);
     // RFC 8446 §7.1/§7.3: SATS_0, the client write key and IV, and the commitment
-    // SHA3-512("pqtlsn/sats" ‖ SATS_0)[..32] ([`crate::quorum::sats_commitment`]). For SHA-256
-    // this is the Lean-emitted program `app_stage_sha256.prog`, proved to output
-    // CATS_0 ‖ SATS_0 ‖ key ‖ iv ‖ commitment (`PqTlsn.Circuit.AppStage.appStage_eval`);
-    // SHA-384 composes the HMAC and SHA3 gadgets. Kept: CATS_0 ‖ key ‖ iv (CATS_0 for a client
+    // SHA3-512("pqtlsn/sats" ‖ SATS_0)[..32] ([`crate::quorum::sats_commitment`]): the Lean-emitted
+    // program `app_stage_sha256.prog` / `app_stage_sha384.prog`, proved to output
+    // CATS_0 ‖ SATS_0 ‖ key ‖ iv ‖ commitment (`PqTlsn.Circuit.AppStage.appStage_eval`,
+    // `PqTlsn.Circuit.Stages384.app384_eval`). Kept: CATS_0 ‖ key ‖ iv (CATS_0 for a client
     // KeyUpdate, [`keyupdate::key_update_stage`]; keeping costs no gate).
-    let (sats, keep, commitment) = if alg == pqtlsn_crypto::kdf::HashAlg::Sha256 {
+    let program = match alg {
+        pqtlsn_crypto::kdf::HashAlg::Sha256 => crate::xorand::Program::AppStageSha256,
+        pqtlsn_crypto::kdf::HashAlg::Sha384 => crate::xorand::Program::AppStageSha384,
+    };
+    let (sats, keep, commitment) = {
+        let s = 8 * hl;
         let mut x = ms.clone();
         x.extend_from_slice(&handshake_hash);
-        let out = crate::xorand::Program::AppStageSha256.prog().instantiate(&mut b, &x);
-        let mut keep = out[..256].to_vec();
-        keep.extend_from_slice(&out[512..864]);
-        (out[256..512].to_vec(), keep, out[864..].to_vec())
-    } else {
-        let ms_key = gadgets::hmac_key(&mut b, alg, &ms);
-        let cats = gadgets::hkdf_expand_label_bits(&mut b, &ms_key, "c ap traffic", &handshake_hash, hl);
-        let sats = gadgets::hkdf_expand_label_bits(&mut b, &ms_key, "s ap traffic", &handshake_hash, hl);
-        let c_key = gadgets::hmac_key(&mut b, alg, &cats);
-        let mut keep = cats.clone();
-        keep.extend(gadgets::hkdf_expand_label(&mut b, &c_key, "key", b"", 32));
-        keep.extend(gadgets::hkdf_expand_label(&mut b, &c_key, "iv", b"", 12));
-        let mut committed = const_bytes(crate::quorum::SATS_COMMITMENT_DOMAIN);
-        committed.extend_from_slice(&sats);
-        let commitment = gadgets::sha3_512_short(&mut b, &committed)[..256].to_vec();
-        (sats, keep, commitment)
+        let out = program.prog().instantiate(&mut b, &x);
+        let mut keep = out[..s].to_vec();
+        keep.extend_from_slice(&out[2 * s..2 * s + 352]);
+        (out[s..2 * s].to_vec(), keep, out[2 * s + 352..].to_vec())
     };
     let pad = b.inputs(0, 8 * hl);
     let q = b.xor_many(&sats, &pad);

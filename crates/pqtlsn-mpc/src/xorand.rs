@@ -559,10 +559,24 @@ pub enum Program {
     HybridN4K7,
     /// 5 parties, 7-bit shares.
     HybridN5K7,
+    /// The SHA-384 application stage's computed outputs: from the master secret and the transcript
+    /// hash (48 bytes each), `CATS_0 ‖ SATS_0 (48 each) ‖ key(32) ‖ iv(12) ‖
+    /// SHA3-512("pqtlsn/sats" ‖ SATS_0)[..32]`. Theorem `PqTlsn.Circuit.Stages384.app384_eval`.
+    AppStageSha384,
+    /// The ML-KEM handshake stage for SHA-384 suites, 2 parties with 6-bit shares: inputs as
+    /// [`Program::HandshakeN2K6`] with a 48-byte transcript hash; outputs `CHTS ‖ SHTS ‖ MS`
+    /// (48 bytes each). Theorem `PqTlsn.Circuit.Stages384.hs384_eval`.
+    Sha384N2K6,
+    /// As [`Program::Sha384N2K6`], 3 parties, 6-bit shares.
+    Sha384N3K6,
+    /// 4 parties, 7-bit shares.
+    Sha384N4K7,
+    /// 5 parties, 7-bit shares.
+    Sha384N5K7,
 }
 
 impl Program {
-    pub const ALL: [Self; 21] = [
+    pub const ALL: [Self; 26] = [
         Self::HandshakeN2K6,
         Self::HandshakeN2K7,
         Self::HandshakeN3K6,
@@ -584,6 +598,11 @@ impl Program {
         Self::HybridN3K6,
         Self::HybridN4K7,
         Self::HybridN5K7,
+        Self::AppStageSha384,
+        Self::Sha384N2K6,
+        Self::Sha384N3K6,
+        Self::Sha384N4K7,
+        Self::Sha384N5K7,
     ];
 
     /// Stage H1 of the key schedule with opened inner states for `parties` shares rounded to
@@ -596,6 +615,18 @@ impl Program {
             (3, 6) => Some(Self::KsH1N3K6),
             (4, 7) => Some(Self::KsH1N4K7),
             (5, 7) => Some(Self::KsH1N5K7),
+            _ => None,
+        }
+    }
+
+    /// The ML-KEM handshake program for SHA-384 suites, `parties` shares rounded to `bits` bits.
+    #[must_use]
+    pub fn handshake384(parties: usize, bits: usize) -> Option<Self> {
+        match (parties, bits) {
+            (2, 6) => Some(Self::Sha384N2K6),
+            (3, 6) => Some(Self::Sha384N3K6),
+            (4, 7) => Some(Self::Sha384N4K7),
+            (5, 7) => Some(Self::Sha384N5K7),
             _ => None,
         }
     }
@@ -635,6 +666,11 @@ impl Program {
             Self::HandshakeN5K7 => "handshake_mlkem_sha256_n5_k7",
             Self::AppStageSha256 => "app_stage_sha256",
             Self::KeyUpdateSha256 => "key_update_sha256",
+            Self::AppStageSha384 => "app_stage_sha384",
+            Self::Sha384N2K6 => "handshake_mlkem_sha384_n2_k6",
+            Self::Sha384N3K6 => "handshake_mlkem_sha384_n3_k6",
+            Self::Sha384N4K7 => "handshake_mlkem_sha384_n4_k7",
+            Self::Sha384N5K7 => "handshake_mlkem_sha384_n5_k7",
             Self::HybridN2K6 => "handshake_x25519mlkem_sha256_n2_k6",
             Self::HybridN3K6 => "handshake_x25519mlkem_sha256_n3_k6",
             Self::HybridN4K7 => "handshake_x25519mlkem_sha256_n4_k7",
@@ -662,6 +698,11 @@ impl Program {
             Self::HandshakeN5K7 => include_str!("../artifacts/handshake_mlkem_sha256_n5_k7.prog"),
             Self::AppStageSha256 => include_str!("../artifacts/app_stage_sha256.prog"),
             Self::KeyUpdateSha256 => include_str!("../artifacts/key_update_sha256.prog"),
+            Self::AppStageSha384 => include_str!("../artifacts/app_stage_sha384.prog"),
+            Self::Sha384N2K6 => include_str!("../artifacts/handshake_mlkem_sha384_n2_k6.prog"),
+            Self::Sha384N3K6 => include_str!("../artifacts/handshake_mlkem_sha384_n3_k6.prog"),
+            Self::Sha384N4K7 => include_str!("../artifacts/handshake_mlkem_sha384_n4_k7.prog"),
+            Self::Sha384N5K7 => include_str!("../artifacts/handshake_mlkem_sha384_n5_k7.prog"),
             Self::HybridN2K6 => include_str!("../artifacts/handshake_x25519mlkem_sha256_n2_k6.prog"),
             Self::HybridN3K6 => include_str!("../artifacts/handshake_x25519mlkem_sha256_n3_k6.prog"),
             Self::HybridN4K7 => include_str!("../artifacts/handshake_x25519mlkem_sha256_n4_k7.prog"),
@@ -682,7 +723,7 @@ impl Program {
     /// The parsed program (parsed once per process).
     #[must_use]
     pub fn prog(self) -> &'static Prog {
-        static CELLS: [OnceLock<Prog>; 21] = [const { OnceLock::new() }; 21];
+        static CELLS: [OnceLock<Prog>; 26] = [const { OnceLock::new() }; 26];
         CELLS[self as usize].get_or_init(|| Prog::parse(self.text()).unwrap_or_else(|e| panic!("{}: {e}", self.name())))
     }
 }
@@ -1165,6 +1206,53 @@ mod tests {
         let bad = Program::AppStageSha256.text().replacen("| 0 24 |", "| 0 600 |", 1);
         assert_ne!(bad, Program::AppStageSha256.text());
         assert!(Prog::parse(&bad).is_err());
+    }
+
+    /// The SHA-384 handshake and application-stage programs against `pqtlsn_crypto`'s schedule.
+    #[test]
+    fn sha384_programs_match_the_key_schedule() {
+        use crate::circuit::{bits_to_bytes, bytes_to_bits};
+        use pqtlsn_crypto::kdf::{derive_secret, hkdf_expand_label, hkdf_extract, HashAlg};
+        use pqtlsn_crypto::rng::Prg;
+        let alg = HashAlg::Sha384;
+        let mut prg = Prg::new(&[0x38; 32], 0);
+        for (n, k) in [(2usize, 6usize), (3, 6), (4, 7), (5, 7)] {
+            let p = Program::handshake384(n, k).unwrap().prog();
+            let rs: Vec<Vec<u64>> = (0..n).map(|_| (0..256).map(|_| prg.below(1 << k)).collect()).collect();
+            let ekh = prg.seed();
+            let hh = alg.hash(&prg.seed());
+            let mut m = [0u8; 32];
+            for i in 0..256 {
+                let s = rs.iter().map(|r| r[i]).sum::<u64>() % (1 << k);
+                if ((s >> (k - 1)) ^ (s >> (k - 2))) & 1 == 1 {
+                    m[i / 8] |= 1 << (i % 8);
+                }
+            }
+            let kk = &pqtlsn_crypto::keccak::sha3_512(&[&m[..], &ekh[..]].concat())[..32];
+            let hs = hkdf_extract(alg, &pqtlsn_crypto::tls13::early_derived(alg), kk);
+            let mut want = derive_secret(alg, &hs, "c hs traffic", &hh);
+            want.extend(derive_secret(alg, &hs, "s hs traffic", &hh));
+            want.extend(hkdf_extract(alg, &derive_secret(alg, &hs, "derived", &alg.hash(b"")), &[0u8; 48]));
+            let mut x: Vec<bool> = rs.iter().flat_map(|r| r.iter().flat_map(move |v| (0..k).map(move |j| (v >> j) & 1 == 1))).collect();
+            x.extend(bytes_to_bits(&ekh));
+            x.extend(bytes_to_bits(&hh));
+            assert_eq!(bits_to_bytes(&p.eval(&x)), want, "n {n}");
+        }
+        let p = Program::AppStageSha384.prog();
+        for _ in 0..2 {
+            let ms = alg.hash(&prg.seed());
+            let hh = alg.hash(&prg.seed());
+            let cats = derive_secret(alg, &ms, "c ap traffic", &hh);
+            let sats = derive_secret(alg, &ms, "s ap traffic", &hh);
+            let mut want = cats.clone();
+            want.extend_from_slice(&sats);
+            want.extend(hkdf_expand_label(alg, &cats, "key", b"", 32));
+            want.extend(hkdf_expand_label(alg, &cats, "iv", b"", 12));
+            want.extend_from_slice(&crate::quorum::sats_commitment(&sats));
+            let mut x = bytes_to_bits(&ms);
+            x.extend(bytes_to_bits(&hh));
+            assert_eq!(bits_to_bytes(&p.eval(&x)), want);
+        }
     }
 
     /// Every X25519MLKEM768 handshake program against the native schedule on
