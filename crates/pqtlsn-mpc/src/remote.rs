@@ -72,12 +72,14 @@ pub(crate) fn encode_config(cfg: &Config) -> Vec<u8> {
     v.push(u8::from(cfg.seal_links));
     v.extend_from_slice(&cfg.context);
     v.push(u8::try_from(cfg.rho).unwrap_or(u8::MAX));
+    // The committee ([`crate::session::Committee`]): all zero when every seat computes.
+    v.extend_from_slice(&cfg.committee.map_or([0; 16], crate::session::Committee::to_bytes));
     v
 }
 
 pub(crate) fn decode_config(b: &[u8]) -> Result<Config> {
     let bad = MpcError::Malformed("remote configuration");
-    if b.len() != 43 {
+    if b.len() != 59 {
         return Err(bad);
     }
     let group = NamedGroup::from_id(u16::from_be_bytes([b[0], b[1]])).ok_or(bad.clone())?;
@@ -90,6 +92,7 @@ pub(crate) fn decode_config(b: &[u8]) -> Result<Config> {
     cfg.seal_links = b[9] == 1;
     cfg.context = b[10..42].try_into().unwrap();
     cfg.rho = u32::from(b[42]);
+    cfg.committee = crate::session::Committee::from_bytes(b[43..59].try_into().unwrap());
     Ok(cfg)
 }
 
@@ -141,6 +144,7 @@ pub fn connect_prover_as(cfg: Config, policy: FlightPolicy, mut stream: TcpStrea
     if cfg.mode != Mode::TwoParty {
         return Err(MpcError::Protocol("a remote notary serves the two-party mode"));
     }
+    cfg.check().map_err(MpcError::Protocol)?;
     let mut prg = Prg::from_os();
     let nonce = prg.seed();
     let cfg_bytes = encode_config(&cfg);
@@ -195,8 +199,13 @@ impl Session {
     /// remote notary, tells it to do the same.
     pub fn renew(&mut self) -> Result<()> {
         if self.remote {
-            for seat in 1..self.config().mode.parties() {
-                self.parties[0].party.net.send(seat, opcode("renew", &[]))?;
+            let cfg = *self.config();
+            for seat in 1..cfg.mode.parties() {
+                if cfg.outer(seat) {
+                    self.parties[0].party.net.offer_physical(seat, opcode("renew", &[]));
+                } else {
+                    self.parties[0].party.net.send_physical(seat, opcode("renew", &[]))?;
+                }
             }
         }
         for sp in &mut self.parties {
@@ -282,6 +291,7 @@ pub(crate) fn check_hello(
     prover_key: &[u8],
     server_name: &str,
 ) -> std::result::Result<FlightPolicy, (&'static [u8], &'static str)> {
+    cfg.check().map_err(|why| (&b"invalid configuration"[..], why))?;
     if !notary.engines.contains(&cfg.engine) {
         return Err((b"engine not served", "the prover asked for an engine this notary does not serve"));
     }
@@ -445,7 +455,7 @@ pub(crate) fn seat_loop(
         let start = Instant::now();
         let r = match name {
             "links" => sp.link().map(|()| linked = true),
-            "base-ot" => sp.party.setup_ot().map(|()| setup = true),
+            "base-ot" => sp.setup_ot().map(|()| setup = true),
             "preprocessing" => sp.preprocess(),
             "keygen" => sp.keygen().map(drop),
             "garble-ahead" => sp.garble_ahead(),

@@ -1,8 +1,5 @@
-//! Attacks on the whole notary, each run end to end against a TLS 1.3 server over a real socket.
-//!
-//! Every test here was first written as the attack succeeding against the tree before its fix
-//! (see `PQTLSN_OPUS_MALICE_PASS.md` for the output of those runs); each now asserts that the
-//! attack is refused.
+//! Attacks on the whole notary, each run end to end against a TLS 1.3 server over a real socket;
+//! each test asserts that its attack is refused.
 
 mod common;
 
@@ -66,11 +63,10 @@ fn crlf_in_a_private_value_is_refused_asymmetric() {
     crlf_in_a_private_value(Engine::Asymmetric);
 }
 
-/// Hypotheses 2 and 3. Before, the statement named the request only by a chain over its
-/// ciphertext (no one without the client key could tell what was asked) and carried nothing a
-/// layer above could have fixed before the session. Now it carries the digest of the template
-/// every party checked, the template travels with the result, and the application context set
-/// before key generation is signed.
+/// The statement carries the digest of the request template every party checked (a chain over
+/// the ciphertext alone would not say what was asked), the template travels with the result, and
+/// the application context set before key generation is signed, so a layer above can fix it
+/// before the session.
 #[test]
 fn the_statement_names_the_request_template_and_the_context() {
     use pqtlsn_mpc::quorum::SignedMessage;

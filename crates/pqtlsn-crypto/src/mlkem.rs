@@ -15,7 +15,7 @@
 //! the MPC engine. The party-side secret is [`SecretShare`], which is neither `Clone` nor `Copy`.
 
 use crate::ct;
-use crate::keccak::{sha3_256, sha3_512_parts, shake128, shake256, shake256_parts};
+use crate::keccak::{sha3_256, sha3_512_parts, shake128, shake256_parts};
 use crate::rng::Prg;
 use zeroize::Zeroize;
 
@@ -58,11 +58,6 @@ impl Params {
     #[must_use]
     pub const fn ct_len(&self) -> usize {
         32 * (self.du * self.k + self.dv)
-    }
-    /// Length of the `u` part of a ciphertext.
-    #[must_use]
-    pub const fn ct_u_len(&self) -> usize {
-        32 * self.du * self.k
     }
 }
 
@@ -825,18 +820,6 @@ pub fn module_add(a: &[Poly], b: &[Poly], subtract: bool) -> Vec<Poly> {
             r
         })
         .collect()
-}
-
-/// A SHAKE256-based helper for callers that need a domain-separated 32-byte digest.
-#[must_use]
-pub fn xof32(parts: &[&[u8]]) -> [u8; 32] {
-    let mut s = shake256();
-    for p in parts {
-        s.absorb(p);
-    }
-    let mut out = [0u8; 32];
-    s.squeeze(&mut out);
-    out
 }
 
 #[cfg(test)]

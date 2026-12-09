@@ -33,7 +33,7 @@ use crate::party::Party;
 use crate::remote::{
     check_hello, decode_config, encode_config, read_block, seat_loop, write_block, NotaryConfig, NotaryReport, HELLO_CONTEXT, MAX_PUZZLE_BITS,
 };
-use crate::session::{Config, Engine, Mode, Phase, Session, SessionParty};
+use crate::session::{Config, Mode, Phase, Session, SessionParty};
 use pqtlsn_crypto::keccak::sha3_256_parts;
 use pqtlsn_crypto::mldsa;
 use pqtlsn_crypto::rng::Prg;
@@ -116,6 +116,7 @@ pub fn connect_quorum(cfg: Config, policy: FlightPolicy, roster: &Roster) -> Res
     if cfg.mode != roster.mode() || roster.seats.is_empty() {
         return Err(MpcError::Protocol("the configuration's mode is not the roster's"));
     }
+    cfg.check().map_err(MpcError::Protocol)?;
     let n = roster.seats.len();
     let server_name = policy.server_name.clone();
     let mut prg = Prg::from_os();
@@ -163,7 +164,10 @@ pub fn connect_quorum(cfg: Config, policy: FlightPolicy, roster: &Roster) -> Res
     }
     let mut links: Vec<Option<TcpStream>> = vec![None];
     links.extend(streams.into_iter().map(Some));
-    let (net, stats) = tcp_net(0, links).map_err(|_| MpcError::PeerAborted)?;
+    let (mut net, stats) = tcp_net(0, links).map_err(|_| MpcError::PeerAborted)?;
+    if cfg.committee.is_some() {
+        net.restrict(&cfg.computing_parties());
+    }
     let mut keys = vec![identity.public_key()];
     keys.extend(roster.seats.iter().map(|s| s.key.clone()));
     Ok(Session::remote_prover(cfg, policy, Party::new(net, sid), stats, Arc::new(identity), keys))
@@ -291,8 +295,6 @@ pub fn serve_seat(mut stream: TcpStream, notary: &NotaryConfig, daemon: &DaemonC
         Some((b"other roster", "the prover named another roster"))
     } else if j == 0 || j > n || roster.seats[j - 1].key != identity.public_key() {
         Some((b"not this seat", "the prover named this seat at an index that is not its own"))
-    } else if cfg.engine == Engine::Asymmetric {
-        Some((b"engine not served", "the asymmetric engine serves two parties only"))
     } else {
         None
     };
@@ -358,7 +360,12 @@ pub fn serve_seat(mut stream: TcpStream, notary: &NotaryConfig, daemon: &DaemonC
         Ok(links)
     })();
     quorum.unregister(&sid);
-    let (net, stats) = tcp_net(j, links?).map_err(|_| MpcError::PeerAborted)?;
+    let (mut net, stats) = tcp_net(j, links?).map_err(|_| MpcError::PeerAborted)?;
+    // A committee seat computes in the committee's view; a seat outside it keeps the whole mesh
+    // and computes nothing.
+    if cfg.committee.is_some() && !cfg.outer(j) {
+        net.restrict(&cfg.computing_parties());
+    }
     let mut keys = vec![prover_key];
     keys.extend(roster.seats.iter().map(|s| s.key.clone()));
     let mut sp = SessionParty::new(Party::new(net, sid), cfg, identity, keys, policy);
@@ -381,6 +388,7 @@ fn connect_until(address: &str, until: Instant) -> Result<TcpStream> {
 mod tests {
     use super::*;
     use crate::daemon::{Admission, Deadlines};
+    use crate::session::Engine;
     use pqtlsn_crypto::tls13::{CipherSuite, NamedGroup};
 
     /// Three seat daemons on loopback ports and a prover: the hellos, the contributed session id,

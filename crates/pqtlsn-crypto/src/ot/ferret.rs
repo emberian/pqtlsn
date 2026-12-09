@@ -47,7 +47,6 @@
 //! [`MAIN`].
 
 use super::aes_hash::GarbleHash;
-use super::hash::tweak;
 use super::OtError;
 use crate::gf128;
 use crate::keccak::sha3_256_parts;
@@ -115,9 +114,9 @@ impl Params {
 /// | Pooled Gauss (Prange) on `(n - t, k - t, t)` | 229.8 | 137.2 | 114.9 |
 /// | Stern ISD on `(n - t, k - t, t)` | 204.8 | | 102.4 |
 ///
-/// Reproduce (`tools/` is `crates/pqtlsn-crypto/tools/`; the Python needs `numpy`):
-/// `python3 tools/rsd_algebraic.py 1048576 65536 2048` for the first row ((i) also by the paper's
-/// own `./rsd 1048576 65536 2048 1 0.5`, 163.45), `python3 tools/ferret_lpn_estimates.py` for the
+/// Reproduce (from the repository root; the Python needs `numpy`):
+/// `python3 analysis/rsd_algebraic.py 1048576 65536 2048` for the first row ((i) also by the paper's
+/// own `./rsd 1048576 65536 2048 1 0.5`, 163.45), `python3 analysis/ferret_lpn_estimates.py` for the
 /// others (Gauss is the formula of Liu, Wang, Yang, Yu, ePrint 2022/712, whose Sec. 5.1 is the
 /// regular-to-exact reduction); (iii) is (i) halved. The same tools give Ferret's own setup set
 /// `(609,728, 36,288, 1,269)` 98.4 in (i), as the 2026 paper reports, and 78.1 in (ii).
@@ -133,7 +132,7 @@ pub const SETUP: Params = Params { n: 1 << 20, k: 1 << 16, t: 2048, log_block: 9
 /// | Pooled Gauss (Prange) | 265.5 | 159.4 | 132.8 |
 /// | Stern ISD | 237.0 | | 118.5 |
 ///
-/// Reproduce: `python3 tools/rsd_algebraic.py 2097152 524288 512`, `python3 tools/ferret_lpn_estimates.py`.
+/// Reproduce: `python3 analysis/rsd_algebraic.py 2097152 524288 512`, `python3 analysis/ferret_lpn_estimates.py`.
 /// MAIN has no slack to give back under (ii): halving `k` gives 92.7 (`2097152 262144 512`) and
 /// halving `t` 98.4 (`2097152 524288 256`), with Grover-Prange 99.6 and 106.3.
 ///
@@ -303,11 +302,16 @@ fn encode_bits(p: &Params, base_bits: &[u8], base_macs: &[u128], bits: &mut [u8]
 /// The GGM length-doubling PRG `G(s) = (H(s, 2l), H(s, 2l + 1))` at level `l`, with `H` the
 /// fixed-key-AES MMO hash of [`super::aes_hash`] under a Ferret-only public key. In the
 /// ideal-permutation model `MMO_sigma` is a PRG on a uniform secret seed (Guo, Katz, Wang, Yu,
-/// S&P 2020); one AES call per child against one ChaCha20 block for [`super::hash`].
+/// S&P 2020); one AES call per child.
 #[inline(always)]
 fn ggm(h: &GarbleHash, seed: u128, level: u64) -> (u128, u128) {
     let [l, r] = h.hash_n([seed, seed], [2 * level, 2 * level + 1]);
     (l, r)
+}
+
+/// A 128-bit tweak from a 32-bit domain tag, a 32-bit sub-index and a 64-bit counter.
+const fn tweak(domain: u32, sub: u32, counter: u64) -> u128 {
+    ((domain as u128) << 96) | ((sub as u128) << 64) | counter as u128
 }
 
 /// The SPCOT mask hash `MMO^(x, i) = E(i, sigma(x)) xor sigma(x)`: AES-128 keyed by the tweak

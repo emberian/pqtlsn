@@ -15,9 +15,34 @@
 //! Released shares are checked against their commitments. A seat that committed to a wrong share
 //! in the first place is corrected by Gao's Reed-Solomon decoder as long as
 //! `2 * wrong <= released - t`.
+//!
+//! # The committee
+//!
+//! With [`crate::session::Committee`], only the prover and a committee `C` of at least `t` seats
+//! compute; the outer seats check, hold a share and sign. Let at most `f` seats be corrupt, possibly
+//! with the prover; `|C| >= t > f`, so `C` holds an honest seat.
+//!
+//! * Peek resistance: before the release the adversary holds the prover's pad and the shares of the
+//!   corrupt seats, at most `f < t`. An honest outer seat's share leaves the computation as
+//!   `share xor R`, `R` the XOR of one piece per committee seat, each sent to that seat alone.
+//! * No forged receipt: `t` signers include an honest one. An honest outer seat compares the
+//!   relayed bytes with every computing party's digest, accepts a computed value only if every
+//!   committee seat sent the same, and checks the hellos, the flight (its own roots) and the request
+//!   template itself; its statement is then the honest committee seat's.
+//! * One statement per session: honest seats hold the same bytes and values, so their statements
+//!   differ only in the proposed time; `2t - N > f` bounds that.
+//! * The prover's hidden bytes: its own inputs, private while the prover is honest, whatever `C`.
+//! * Liveness: outer seats send nothing before the release, so none can stop a session; a committee
+//!   seat can, and since blame is neither shared nor transferable the prover retries with another
+//!   committee. A corrupt committee seat can spoil an outer seat's share with a wrong piece (a
+//!   release that fails after the request); a share from an outer seat is therefore checked through
+//!   [`sats_commitment`], by decoding and, failing that, by the first `t`-subset that opens to it.
+//! * The prover chooses `C`: every property but liveness holds for every `C` of at least `t` seats,
+//!   and choosing lets it route around a seat that failed it. The signed message names `C`.
 
 use crate::error::{Check, MpcError, Result};
 use crate::party::{commitment, Fault};
+use crate::relay::RequestBinding;
 use crate::session::{Engine, SessionParty};
 use crate::shamir;
 use crate::split_hybrid::KeyExchange;
@@ -28,7 +53,7 @@ use pqtlsn_crypto::tls13::{CipherSuite, NamedGroup};
 use zeroize::Zeroize;
 
 /// ML-DSA context string of statement signatures.
-pub const STATEMENT_CONTEXT: &[u8] = b"pqtlsn/statement/v4";
+pub const STATEMENT_CONTEXT: &[u8] = b"pqtlsn/statement/v5";
 
 /// How far the statement's time may be from a seat's clock, in seconds, for the seat to sign.
 pub const STATEMENT_TIME_SKEW: u64 = 120;
@@ -46,6 +71,16 @@ pub const SATS_COMMITMENT_DOMAIN: &[u8] = b"pqtlsn/sats";
 #[must_use]
 pub fn sats_commitment(sats: &[u8]) -> [u8; 32] {
     sha3_512_parts(&[SATS_COMMITMENT_DOMAIN, sats])[..32].try_into().unwrap()
+}
+
+/// The share commitment of a seat outside the committee ([`crate::session::Committee`]):
+/// `SHA3-256("pqtlsn/outer-share" || sid || seat || v)` of the masked share `v` the computation
+/// output publicly. That seat never holds its share inside the computation, so it cannot commit
+/// to it; this binds the signed message to what it was given. Its released share is checked
+/// through [`sats_commitment`] instead (`SessionParty::commit_release`).
+#[must_use]
+pub fn outer_share_commitment(sid: &[u8; 32], seat: usize, masked: &[u8]) -> [u8; 32] {
+    sha3_256_parts(&[b"pqtlsn/outer-share", sid, &(seat as u16).to_be_bytes(), masked])
 }
 
 /// What the notary seats attest. Every field is a value each seat computed itself.
@@ -227,31 +262,50 @@ pub fn request_commitment(records: &[Vec<u8>]) -> [u8; 32] {
     records.iter().fold([0u8; 32], |c, r| extend_request_commitment(&c, r))
 }
 
-/// Length of the signed message before the share commitments: session, quorum shape, engine.
-pub const SIGNED_HEADER_LEN: usize = 37;
+/// Length of the fixed part of the signed message: session, quorum shape, engine, request
+/// binding. The committee bitmap (`ceil(N / 8)` bytes) follows, then the share commitments.
+pub const SIGNED_HEADER_LEN: usize = 38;
 
-/// The byte string a seat signs: the session, the quorum shape, the engine, every seat's share
-/// commitment, and the statement. The engine byte ([`KeyExchange::engine_byte`]) names the
-/// evaluation core and the key exchange; the seat writes it from its own configuration. The
-/// engines do not give the same guarantee (see [`crate::session::Engine`] and [`crate::split_hybrid`]): a
-/// verifier that needs peek resistance reads it with [`SignedMessage::parse`] and refuses
-/// [`Engine::Asymmetric`], and one that will not rest integrity on X25519 refuses
-/// [`KeyExchange::SplitHybrid`].
+/// Offset of the engine byte in the signed message.
+pub const ENGINE_BYTE: usize = 36;
+
+/// Offset of the request-binding byte ([`RequestBinding`]) in the signed message.
+pub const BINDING_BYTE: usize = 37;
+
+/// The byte string a seat signs: the session, the quorum shape, the engine, who saw the request
+/// reach the server, every seat's share commitment, and the statement. The engine byte
+/// ([`KeyExchange::engine_byte`]) names the evaluation core and the key exchange, the binding
+/// byte ([`RequestBinding::byte`]) the seat holding the server connection or none; the seat
+/// writes both from its own configuration. They do not give the same guarantees (see
+/// [`crate::session::Engine`], [`crate::split_hybrid`] and [`RequestBinding`]): a verifier that
+/// needs peek resistance reads them with [`SignedMessage::parse`] and refuses
+/// [`Engine::Asymmetric`], one that will not rest integrity on X25519 refuses
+/// [`KeyExchange::SplitHybrid`], and one that will not trust a single seat for what the server
+/// received refuses [`RequestBinding::Seat`].
 #[must_use]
+#[allow(clippy::too_many_arguments)]
 pub fn signed_message(
     sid: &[u8; 32],
     seats: usize,
     threshold: usize,
     engine: Engine,
     key_exchange: KeyExchange,
+    binding: RequestBinding,
+    committee: &[usize],
     share_commitments: &[[u8; 32]],
     statement: &Statement,
 ) -> Vec<u8> {
-    let mut v = Vec::with_capacity(SIGNED_HEADER_LEN + 32 * share_commitments.len() + 100);
+    let mut v = Vec::with_capacity(SIGNED_HEADER_LEN + seats.div_ceil(8) + 32 * share_commitments.len() + 100);
     v.extend_from_slice(sid);
     v.extend_from_slice(&(seats as u16).to_be_bytes());
     v.extend_from_slice(&(threshold as u16).to_be_bytes());
     v.push(key_exchange.engine_byte(engine));
+    v.push(binding.byte());
+    let mut bitmap = vec![0u8; seats.div_ceil(8)];
+    for s in committee {
+        bitmap[(s - 1) / 8] |= 1 << ((s - 1) % 8);
+    }
+    v.extend_from_slice(&bitmap);
     for c in share_commitments {
         v.extend_from_slice(c);
     }
@@ -269,6 +323,11 @@ pub struct SignedMessage {
     pub engine: Engine,
     /// The key exchange, written in the same byte as the engine.
     pub key_exchange: KeyExchange,
+    /// Who saw the request records reach the server.
+    pub request_binding: RequestBinding,
+    /// The seats that computed with the prover (every seat without a committee), ascending. Each
+    /// seat writes it from its own configuration; there are at least `threshold` of them.
+    pub committee: Vec<usize>,
     pub share_commitments: Vec<[u8; 32]>,
     pub statement: Statement,
 }
@@ -282,21 +341,53 @@ impl SignedMessage {
         }
         let seats = usize::from(u16::from_be_bytes([m[32], m[33]]));
         let threshold = usize::from(u16::from_be_bytes([m[34], m[35]]));
-        let (engine, key_exchange) = KeyExchange::from_engine_byte(m[36]).ok_or(MpcError::Malformed("signed engine"))?;
+        let (engine, key_exchange) = KeyExchange::from_engine_byte(m[ENGINE_BYTE]).ok_or(MpcError::Malformed("signed engine"))?;
         if seats == 0 || threshold == 0 || threshold > seats || m.len() < SIGNED_HEADER_LEN + 32 * seats {
             return Err(bad);
         }
-        let end = SIGNED_HEADER_LEN + 32 * seats;
-        let share_commitments = m[SIGNED_HEADER_LEN..end].chunks_exact(32).map(|c| c.try_into().unwrap()).collect();
+        let request_binding = RequestBinding::from_byte(m[BINDING_BYTE], seats).ok_or(MpcError::Malformed("signed request binding"))?;
+        let start = SIGNED_HEADER_LEN + seats.div_ceil(8);
+        let end = start + 32 * seats;
+        if m.len() < end {
+            return Err(bad);
+        }
+        let bitmap = &m[SIGNED_HEADER_LEN..start];
+        let committee: Vec<usize> = (1..=8 * bitmap.len()).filter(|s| (bitmap[(s - 1) / 8] >> ((s - 1) % 8)) & 1 == 1).collect();
+        // A committee names seats of the quorum, at least `threshold` of them (the computation is
+        // then as hard to break as the release).
+        if committee.len() < threshold || committee.last().is_some_and(|s| *s > seats) {
+            return Err(MpcError::Malformed("signed committee"));
+        }
+        let share_commitments = m[start..end].chunks_exact(32).map(|c| c.try_into().unwrap()).collect();
         let statement = Statement::from_bytes(&m[end..])?;
-        let parsed = Self { sid: m[..32].try_into().unwrap(), seats, threshold, engine, key_exchange, share_commitments, statement };
+        let parsed = Self {
+            sid: m[..32].try_into().unwrap(),
+            seats,
+            threshold,
+            engine,
+            key_exchange,
+            request_binding,
+            committee,
+            share_commitments,
+            statement,
+        };
         debug_assert_eq!(parsed.to_bytes(), m);
         Ok(parsed)
     }
 
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
-        signed_message(&self.sid, self.seats, self.threshold, self.engine, self.key_exchange, &self.share_commitments, &self.statement)
+        signed_message(
+            &self.sid,
+            self.seats,
+            self.threshold,
+            self.engine,
+            self.key_exchange,
+            self.request_binding,
+            &self.committee,
+            &self.share_commitments,
+            &self.statement,
+        )
     }
 }
 
@@ -411,21 +502,41 @@ impl SessionParty {
         let commitments = self.share_commitments.clone().ok_or(MpcError::Protocol("application keys first"))?;
         let sid = self.party.sid;
         let seat_keys: Vec<Vec<u8>> = self.roster[1..].to_vec();
-        if self.party.me() == 0 {
-            let statement = statement.ok_or(MpcError::Protocol("the prover names the statement"))?;
-            let message = signed_message(&sid, seats, t, cfg.engine, cfg.key_exchange, &commitments, statement);
-            self.party.net.send_all(&statement.to_bytes())?;
+        let committee = cfg.committee_seats();
+        // Seats by seat index, inside the committee or not. A seat outside the committee that has
+        // gone away is a seat that did not sign; one inside it would have stopped the computation.
+        let recv_seat = |party: &mut crate::party::Party, seat: usize| match party.net.recv_physical(seat) {
+            Err(MpcError::PeerAborted) if cfg.outer(seat) => Ok(Vec::new()),
+            r => r,
+        };
+        let send_seat = |party: &mut crate::party::Party, seat: usize, data: Vec<u8>| {
+            if cfg.outer(seat) {
+                party.net.offer_physical(seat, data);
+                Ok(())
+            } else {
+                party.net.send_physical(seat, data)
+            }
+        };
+        if self.party.net.physical_id() == 0 {
+            let mut statement = statement.ok_or(MpcError::Protocol("the prover names the statement"))?.clone();
+            if let Some(c) = self.forged_response.filter(|_| self.party.fault == Fault::ForgeResponse) {
+                statement.resp_ciphertext_commit = c;
+            }
+            let statement = &statement;
+            let message = signed_message(&sid, seats, t, cfg.engine, cfg.key_exchange, cfg.request_binding(), &committee, &commitments, statement);
+            for seat in 1..=seats {
+                send_seat(&mut self.party, seat, statement.to_bytes())?;
+            }
             // Asymmetric engine: the seat opens its inputs only for a statement it accepts, and
             // signs only after the proof of every garbled stage verifies.
             if let Some(g) = self.gtp.as_mut() {
                 g.prover_prove(&mut self.party)?;
             }
-            let replies = self.party.net.recv_all()?;
             let mut receipts = Vec::new();
             for seat in 0..seats {
-                let sig = &replies[seat + 1];
-                if mldsa::verify(&seat_keys[seat], &message, STATEMENT_CONTEXT, sig) {
-                    receipts.push(SeatSignature { seat, signature: sig.clone() });
+                let sig = recv_seat(&mut self.party, seat + 1)?;
+                if mldsa::verify(&seat_keys[seat], &message, STATEMENT_CONTEXT, &sig) {
+                    receipts.push(SeatSignature { seat, signature: sig });
                 }
             }
             let quorum = receipts.len() >= t;
@@ -433,8 +544,13 @@ impl SessionParty {
             if self.party.fault == Fault::ShortCertificate {
                 certificate.truncate(t - 1);
             }
-            self.party.net.send_all(&encode_signatures(&certificate))?;
-            let released = self.party.net.recv_all()?;
+            for seat in 1..=seats {
+                send_seat(&mut self.party, seat, encode_signatures(&certificate))?;
+            }
+            let mut released = vec![Vec::new(); seats + 1];
+            for seat in 1..=seats {
+                released[seat] = recv_seat(&mut self.party, seat)?;
+            }
             if !quorum {
                 return Ok(ReleaseOutcome::NotReleased("fewer than t seats signed the statement"));
             }
@@ -450,8 +566,10 @@ impl SessionParty {
                     continue;
                 }
                 let (share, salt) = msg.split_at(hl);
+                // A seat outside the committee never committed to its share (it learns it only
+                // after the computation): its share is checked through the secret's commitment.
                 let c = commitment(b"sats-share", &sid, seat + 1, share, salt.try_into().unwrap());
-                if ct_eq(&c, &commitments[seat]) {
+                if cfg.outer(seat + 1) || ct_eq(&c, &commitments[seat]) {
                     good.push((shamir::eval_point(seat), share.to_vec()));
                 } else {
                     rejected.push(seat);
@@ -460,22 +578,56 @@ impl SessionParty {
             if good.len() < t {
                 return Ok(ReleaseOutcome::NotReleased("fewer than t seats released a share"));
             }
-            let decoded = shamir::gao_decode(&good, t).map_err(|_| MpcError::Reconstruction("too many wrong shares"))?;
-            let pad = self.sats_pad.take().ok_or(MpcError::Protocol("the server traffic secret was already released"))?;
-            let mut sats = decoded.secret;
-            for (s, p) in sats.iter_mut().zip(pad.iter()) {
-                *s ^= p;
-            }
+            let pad = self.sats_pad.clone().ok_or(MpcError::Protocol("the server traffic secret was already released"))?;
+            let committed = self.sats_commitment;
             // The secret the statement commits to, or nothing: a wrong reconstruction beyond the
             // decoding radius is caught here rather than handed to the caller.
-            if Some(sats_commitment(&sats)) != self.sats_commitment {
-                sats.zeroize();
-                return Err(MpcError::Reconstruction("the reconstructed secret does not match its commitment"));
+            let unpad = |mut secret: Vec<u8>| {
+                secret.iter_mut().zip(pad.iter()).for_each(|(s, p)| *s ^= p);
+                if Some(sats_commitment(&secret)) == committed {
+                    Some(secret)
+                } else {
+                    secret.zeroize();
+                    None
+                }
+            };
+            let decoded = shamir::gao_decode(&good, t);
+            let why = if decoded.is_err() { "too many wrong shares" } else { "the reconstructed secret does not match its commitment" };
+            let mut found = decoded.ok().and_then(|d| unpad(d.secret).map(|s| (s, d.corrupt)));
+            // Unchecked shares beyond the decoding radius (2-of-3: one wrong share among three is
+            // beyond it): the `t`-subsets that open to the committed secret, and of those the one
+            // whose polynomial agrees with the most shares. Two wrong shares can cancel at zero, so a
+            // subset holding them may open too; the true polynomial agrees with every right share.
+            if found.is_none() && cfg.committee.is_some() && good.len() <= 16 {
+                let mut best: Option<(usize, Vec<u8>, Vec<u8>)> = None;
+                for subset in subsets(good.len(), t) {
+                    let pts: Vec<(u8, Vec<u8>)> = subset.iter().map(|i| good[*i].clone()).collect();
+                    let Some(secret) = shamir::reconstruct(&pts, t).and_then(&unpad) else { continue };
+                    let off: Vec<u8> = good
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, sh)| {
+                            !subset.contains(i)
+                                && !matches!(shamir::gao_decode(&[pts.clone(), vec![(*sh).clone()]].concat(), t), Ok(d) if d.corrupt.is_empty())
+                        })
+                        .map(|(_, (x, _))| *x)
+                        .collect();
+                    if best.as_ref().is_none_or(|(n, _, _)| off.len() < *n) {
+                        best = Some((off.len(), secret, off));
+                    }
+                }
+                found = best.map(|(_, secret, off)| (secret, off));
             }
-            let corrected = decoded.corrupt.iter().map(|x| usize::from(*x) - 1).collect();
             for (_, share) in good.iter_mut() {
                 share.zeroize();
             }
+            let Some((sats, corrupt)) = found else {
+                return Err(MpcError::Reconstruction(why));
+            };
+            if let Some(mut p) = self.sats_pad.take() {
+                p.zeroize();
+            }
+            let corrected = corrupt.iter().map(|x| usize::from(*x) - 1).collect();
             Ok(ReleaseOutcome::Prover(Release {
                 server_application_traffic_secret: sats,
                 signatures: receipts,
@@ -484,7 +636,7 @@ impl SessionParty {
                 corrected_seats: corrected,
             }))
         } else {
-            let stmt_bytes = self.party.net.recv(0)?;
+            let stmt_bytes = self.party.net.recv_physical(0)?;
             // A seat signs one statement per session, and only one that matches what it saw.
             // Equal to the seat's own statement at the proposed time, and that time is the seat's
             // own clock within the skew.
@@ -494,14 +646,18 @@ impl SessionParty {
                 && self.signed_statement.as_ref().is_none_or(|prev| *prev == stmt_bytes)
                 && !self.released
                 && self.sats_share.is_some()
-                && self.party.fault != Fault::RefuseToSign;
+                && self.party.fault != Fault::RefuseToSign
+                || self.party.fault == Fault::Collude && self.sats_share.is_some();
             // The statement fixes the response commitment, so the inputs can be opened now.
             let acceptable = match self.gtp.as_mut() {
                 Some(g) => g.notary_reveal_and_verify(&mut self.party, acceptable)?,
                 None => acceptable,
             };
             let message = acceptable
-                .then(|| Statement::from_bytes(&stmt_bytes).map(|s| signed_message(&sid, seats, t, cfg.engine, cfg.key_exchange, &commitments, &s)))
+                .then(|| {
+                    Statement::from_bytes(&stmt_bytes)
+                        .map(|s| signed_message(&sid, seats, t, cfg.engine, cfg.key_exchange, cfg.request_binding(), &committee, &commitments, &s))
+                })
                 .transpose()?;
             let sig = match &message {
                 Some(m) => {
@@ -510,8 +666,8 @@ impl SessionParty {
                 }
                 None => Vec::new(),
             };
-            self.party.net.send(0, sig)?;
-            let cert = self.party.net.recv(0)?;
+            self.party.net.send_physical(0, sig)?;
+            let cert = self.party.net.recv_physical(0)?;
             let quorum = match (&message, decode_signatures(&cert)) {
                 (Some(m), Ok(receipts)) => count_valid_signatures(&seat_keys, m, &receipts) >= t,
                 _ => false,
@@ -528,8 +684,25 @@ impl SessionParty {
             } else {
                 Vec::new()
             };
-            self.party.net.send(0, reply)?;
+            self.party.net.send_physical(0, reply)?;
             Ok(ReleaseOutcome::Seat { signed: message.is_some(), released: quorum })
+        }
+    }
+}
+
+/// Every `k`-subset of `0..n`, as ascending indices, in lexicographic order.
+fn subsets(n: usize, k: usize) -> Vec<Vec<usize>> {
+    let mut out = Vec::new();
+    let mut cur: Vec<usize> = (0..k).collect();
+    if k > n {
+        return out;
+    }
+    loop {
+        out.push(cur.clone());
+        let Some(i) = (0..k).rev().find(|&i| cur[i] < n - k + i) else { return out };
+        cur[i] += 1;
+        for j in i + 1..k {
+            cur[j] = cur[j - 1] + 1;
         }
     }
 }
@@ -581,7 +754,7 @@ mod tests {
         let mut prg = Prg::new(&[1u8; 32], 0);
         let keys: Vec<mldsa::SigningKey> = (0..3).map(|_| mldsa::SigningKey::generate(&mut prg)).collect();
         let pks: Vec<Vec<u8>> = keys.iter().map(mldsa::SigningKey::public_key).collect();
-        let msg = signed_message(&[7; 32], 3, 2, Engine::Authenticated, KeyExchange::Shared, &[[9; 32]; 3], &s);
+        let msg = signed_message(&[7; 32], 3, 2, Engine::Authenticated, KeyExchange::Shared, RequestBinding::Prover, &[1, 2, 3], &[[9; 32]; 3], &s);
         let r0 = SeatSignature { seat: 0, signature: keys[0].sign(&msg, STATEMENT_CONTEXT, &mut prg) };
         let r2 = SeatSignature { seat: 2, signature: keys[2].sign(&msg, STATEMENT_CONTEXT, &mut prg) };
         // Duplicates, wrong seats and out-of-range seats do not count.
@@ -590,11 +763,12 @@ mod tests {
         assert_eq!(count_valid_signatures(&pks, &msg, &[r0.clone(), r0.clone(), forged, far]), 1);
         assert_eq!(count_valid_signatures(&pks, &msg, &[r0.clone(), r2.clone()]), 2);
         // A signature on another quorum shape or another statement does not count.
-        let other = signed_message(&[7; 32], 3, 1, Engine::Authenticated, KeyExchange::Shared, &[[9; 32]; 3], &s);
+        let other = signed_message(&[7; 32], 3, 1, Engine::Authenticated, KeyExchange::Shared, RequestBinding::Prover, &[1, 2, 3], &[[9; 32]; 3], &s);
         assert_eq!(count_valid_signatures(&pks, &other, &[r0.clone(), r2.clone()]), 0);
         // Nor does one relabelled to the other engine: a receipt from the asymmetric engine
         // cannot pass for one from the authenticated engine, or the reverse.
-        let relabelled = signed_message(&[7; 32], 3, 2, Engine::Asymmetric, KeyExchange::Shared, &[[9; 32]; 3], &s);
+        let relabelled =
+            signed_message(&[7; 32], 3, 2, Engine::Asymmetric, KeyExchange::Shared, RequestBinding::Prover, &[1, 2, 3], &[[9; 32]; 3], &s);
         assert_eq!(SignedMessage::parse(&msg).unwrap().engine, Engine::Authenticated);
         assert_eq!(SignedMessage::parse(&relabelled).unwrap().engine, Engine::Asymmetric);
         let parsed = SignedMessage::parse(&msg).unwrap();
@@ -602,24 +776,34 @@ mod tests {
         assert_eq!(parsed.to_bytes(), msg);
         assert!(SignedMessage::parse(&msg[..msg.len() - 1]).is_err());
         let mut bad_engine = msg.clone();
-        bad_engine[SIGNED_HEADER_LEN - 1] = 0;
+        bad_engine[ENGINE_BYTE] = 0;
         assert!(SignedMessage::parse(&bad_engine).is_err());
         assert_eq!(relabelled.len(), msg.len());
         assert_eq!(count_valid_signatures(&pks, &relabelled, &[r0.clone(), r2.clone()]), 0);
         let mut flipped = msg.clone();
-        flipped[SIGNED_HEADER_LEN - 1] = Engine::Asymmetric.id();
+        flipped[ENGINE_BYTE] = Engine::Asymmetric.id();
         assert_eq!(flipped, relabelled);
         // A receipt from the split-hybrid key exchange cannot pass for one from the shared key
         // exchange under either core, or the reverse.
         for engine in [Engine::Authenticated, Engine::Asymmetric] {
-            let split = signed_message(&[7; 32], 3, 2, engine, KeyExchange::SplitHybrid, &[[9; 32]; 3], &s);
+            let split = signed_message(&[7; 32], 3, 2, engine, KeyExchange::SplitHybrid, RequestBinding::Prover, &[1, 2, 3], &[[9; 32]; 3], &s);
             let parsed = SignedMessage::parse(&split).unwrap();
             assert_eq!((parsed.engine, parsed.key_exchange), (engine, KeyExchange::SplitHybrid));
             assert_eq!(count_valid_signatures(&pks, &split, &[r0.clone(), r2.clone()]), 0);
         }
-        let mut five = msg.clone();
-        five[SIGNED_HEADER_LEN - 1] = 5;
-        assert!(SignedMessage::parse(&five).is_err());
+        // Engine byte 5 is the resumption engine; 6 names nothing.
+        let mut six = msg.clone();
+        six[ENGINE_BYTE] = 6;
+        assert!(SignedMessage::parse(&six).is_err());
+        // The request binding: none, or one of the seats; a receipt under one cannot pass for the
+        // other, and a seat outside the quorum is not a binding.
+        assert_eq!(SignedMessage::parse(&msg).unwrap().request_binding, RequestBinding::Prover);
+        let wire = signed_message(&[7; 32], 3, 2, Engine::Authenticated, KeyExchange::Shared, RequestBinding::Seat(3), &[1, 2, 3], &[[9; 32]; 3], &s);
+        assert_eq!(SignedMessage::parse(&wire).unwrap().request_binding, RequestBinding::Seat(3));
+        assert_eq!(count_valid_signatures(&pks, &wire, &[r0.clone(), r2.clone()]), 0);
+        let mut far = wire.clone();
+        far[BINDING_BYTE] = 4;
+        assert!(SignedMessage::parse(&far).is_err());
         assert_eq!(decode_signatures(&encode_signatures(&[r0.clone(), r2.clone()])).unwrap(), vec![r0, r2]);
     }
 
@@ -654,6 +838,11 @@ mod tests {
     fn synthetic_until(seats: usize, t: usize, bad: &[usize], not_after: Option<u64>) -> (Session, Vec<u8>) {
         let mut cfg = Config::new(NamedGroup::MlKem1024, CipherSuite::ChaCha20Poly1305Sha256, Mode::Quorum { seats, threshold: t });
         cfg.seal_links = false;
+        // At most five parties compute: beyond four seats, seats 1..=4 are the committee and the
+        // others hold shares the prover checks through the secret's commitment.
+        if seats > 4 {
+            cfg.committee = Some(crate::session::Committee::new(&[1, 2, 3, 4]).unwrap());
+        }
         let (root, chain) = test_chain(not_after);
         let policy = FlightPolicy { roots: pqtlsn_tls::webpki::Roots::Custom(vec![root]), ..FlightPolicy::web("notary.test", 0) };
         let mut s = Session::unprepared(cfg, policy).unwrap();
@@ -855,15 +1044,19 @@ mod tests {
     #[test]
     fn a_wrongly_committed_share_is_corrected_by_reed_solomon_decoding() {
         // N = 7, t = 5: one wrong share among seven is within the decoding radius.
-        let (mut s, sats) = synthetic(7, 5, &[4]);
+        let (mut s, sats) = synthetic(7, 4, &[4]);
         let r = s.commit_and_release(&statement(&s, 1)).unwrap();
         assert_eq!(r.server_application_traffic_secret, sats);
         assert_eq!(r.corrected_seats, vec![4]);
         assert!(r.rejected_seats.is_empty());
-        // Two wrong shares exceed it: the decoder fails, or the secret it finds fails its
-        // commitment; never a silent success.
-        let (mut s, sats) = synthetic(7, 5, &[1, 4]);
-        let _ = sats;
+        // Two wrong shares among seven are beyond the decoding radius (one); the subset search,
+        // checked by the secret's commitment, still finds four right shares and names the two.
+        let (mut s, sats) = synthetic(7, 4, &[1, 4]);
+        let r = s.commit_and_release(&statement(&s, 1)).unwrap();
+        assert_eq!(r.server_application_traffic_secret, sats);
+        assert_eq!(r.corrected_seats, vec![1, 4]);
+        // With four wrong, no four right shares remain.
+        let (mut s, _) = synthetic(7, 4, &[0, 1, 4, 6]);
         assert!(matches!(s.commit_and_release(&statement(&s, 1)), Err(MpcError::Reconstruction(_))));
     }
 

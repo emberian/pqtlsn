@@ -436,21 +436,6 @@ pub fn alpn_from_encrypted_extensions(exts: &[(u16, Vec<u8>)]) -> Result<Option<
     Ok(Some(proto.to_vec()))
 }
 
-/// Strictly parse the body of a post-handshake NewSessionTicket only enough to ensure it is
-/// well-formed. The ticket is deliberately never accepted for resumption.
-pub fn check_new_session_ticket_body(body: &[u8]) -> Result<()> {
-    let mut c = Cursor::new(body);
-    let _lifetime = c.u32()?;
-    let _age_add = c.u32()?;
-    let _nonce = c.vec8()?;
-    let ticket = c.vec16()?;
-    if ticket.is_empty() {
-        return handshake("NewSessionTicket carries an empty ticket");
-    }
-    let _extensions = c.vec16()?;
-    c.finish()
-}
-
 /// The plaintext of a TLS 1.3 `TLSInnerPlaintext`, after removing the trailing content type and
 /// zero padding. RFC 8446 §5.2 requires every padding byte after the content byte to be zero.
 pub fn split_inner_plaintext(record: &[u8]) -> Result<(&[u8], u8)> {

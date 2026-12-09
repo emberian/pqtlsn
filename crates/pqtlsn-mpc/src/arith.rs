@@ -24,14 +24,24 @@ use crate::error::{MpcError, Result};
 use crate::party::Party;
 use pqtlsn_crypto::field::Fe25519;
 use pqtlsn_crypto::field::Fp;
-use pqtlsn_crypto::ot::hash::{hash4, tweak};
+use pqtlsn_crypto::keccak::sha3_256_parts;
+use pqtlsn_crypto::ot::aes_hash::GarbleHash;
 use pqtlsn_crypto::wei25519::WeiPoint;
 
-const DOMAIN_MTA: u32 = 0x4d54_4121; // "MTA!"
+/// The OT pad hash from the sender `from` to `to` for the batch at `base`: [`GarbleHash`] (GKWY20
+/// `H_S`, fixed-key AES) keyed per direction and batch. OT `t` hashes its key pair `K`,
+/// `K xor Delta_from` at indices `4t..4t + 4`, used with no other key, so the pad the receiver
+/// cannot select is pseudorandom to it (correlation robustness, GKWY20 Thm. 3).
+fn mta_hash(sid: &[u8; 32], from: usize, to: usize, base: u64) -> GarbleHash {
+    let k = sha3_256_parts(&[b"pqtlsn/mta/hash", sid, &(from as u32).to_le_bytes(), &(to as u32).to_le_bytes(), &base.to_le_bytes()]);
+    GarbleHash::new(u128::from_le_bytes(k[..16].try_into().unwrap()))
+}
 
+/// A field element from 512 hash bits (negligible bias for the 255- and 130-bit fields).
 #[inline]
-fn hash_to_field<const K: u32, const C: u64>(block: u128, tw: u128) -> Fp<K, C> {
-    let h = hash4(block, 0, tw);
+fn hash_to_field<const K: u32, const C: u64>(h: &GarbleHash, block: u128, t: usize) -> Fp<K, C> {
+    let i = 4 * t as u64;
+    let h = h.hash_n([block; 4], [i, i + 1, i + 2, i + 3]);
     let mut wide = [0u8; 64];
     for (i, v) in h.iter().enumerate() {
         wide[16 * i..16 * i + 16].copy_from_slice(&v.to_le_bytes());
@@ -66,13 +76,12 @@ impl Party {
         let el = elem_len::<K, C>();
         for &p in &peers {
             let dp = unpack_bits(&ds[p], total)?;
-            let sub = ((me as u32) << 16) | p as u32;
+            let h = mta_hash(&self.sid, me, p, base);
             let mut msg = Vec::with_capacity(total * el);
             for t in 0..total {
                 let key = ots.key(t, p);
-                let tw = tweak(DOMAIN_MTA, sub, base + t as u64);
-                let p0: Fp<K, C> = hash_to_field(key, tw);
-                let p1: Fp<K, C> = hash_to_field(key ^ delta, tw);
+                let p0: Fp<K, C> = hash_to_field(&h, key, t);
+                let p1: Fp<K, C> = hash_to_field(&h, key ^ delta, t);
                 let c1 = p0.add(&p1).add(&x[t / k].mul(&Fp::pow2(t % k)));
                 msg.extend_from_slice(&c1.to_bytes_le()[..el]);
                 let m0 = Fp::select(dp[t] == 1, &p1, &p0);
@@ -85,9 +94,9 @@ impl Party {
             if msg.len() != total * el {
                 return Err(MpcError::Malformed("multiplication message"));
             }
-            let sub = ((p as u32) << 16) | me as u32;
+            let h = mta_hash(&self.sid, p, me, base);
             for t in 0..total {
-                let px: Fp<K, C> = hash_to_field(ots.mac(t, p), tweak(DOMAIN_MTA, sub, base + t as u64));
+                let px: Fp<K, C> = hash_to_field(&h, ots.mac(t, p), t);
                 let c1 = Fp::from_bytes_le(&msg[t * el..(t + 1) * el]);
                 let term = Fp::select(bits[t] == 1, &c1.sub(&px), &px);
                 out[t / k] = out[t / k].add(&term);

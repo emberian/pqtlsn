@@ -937,8 +937,7 @@ mod tests {
             let got: Vec<bool> = outs.iter().map(|o| crate::circuit::Circuit::read(&w, *o)).collect();
             assert_eq!(words(&got), want);
         }
-        // AND rows of the artifact, and what the builder keeps with every input secret: the
-        // hand-written circuit this replaced also paid 22,573.
+        // AND rows of the artifact, and what the builder keeps with every input secret.
         assert_eq!(c.and_rows(), 22_632);
         assert_eq!(built.ands, 22_573);
 
@@ -1099,7 +1098,7 @@ mod tests {
             let got: Vec<bool> = outs.iter().map(|o| Circuit::read(&w, *o)).collect();
             assert_eq!(words(&got), want.to_vec());
         }
-        // The hand-written SHA-512 compression this replaced also paid 57,947 with every input secret.
+        // AND rows of the artifact, and what the builder keeps with every input secret.
         assert_eq!((c.and_rows(), built.ands), (58_040, 57_947));
         let mut bad = c.clone();
         bad.rows[9000].c.c ^= true;

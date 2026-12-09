@@ -77,6 +77,18 @@ fn aes128_gcm_request_hybrid_group() {
     run(NamedGroup::X25519MlKem768, CipherSuite::Aes128GcmSha256, Mode::TwoParty, Engine::Authenticated);
 }
 
+/// `X25519MLKEM768` with the SHA-384 key schedule: the X25519 sum and the ML-KEM key enter one
+/// SHA-384 `HKDF-Extract`.
+#[test]
+fn aes256_gcm_request_hybrid_group() {
+    run(NamedGroup::X25519MlKem768, CipherSuite::Aes256GcmSha384, Mode::TwoParty, Engine::Authenticated);
+}
+
+#[test]
+fn aes256_gcm_request_hybrid_group_asymmetric() {
+    run(NamedGroup::X25519MlKem768, CipherSuite::Aes256GcmSha384, Mode::TwoParty, Engine::Asymmetric);
+}
+
 /// Three parties (two seats, both needed): every seat garbles the AES and GHASH stages.
 #[test]
 fn aes256_gcm_request_two_of_two_quorum() {

@@ -26,12 +26,6 @@ pub fn const_word(v: u128, width: usize) -> Bits {
     (0..width).map(|i| Bit::Const(i < 128 && (v >> i) & 1 == 1)).collect()
 }
 
-/// Little-endian limbs as `width` constant bits.
-#[must_use]
-pub fn const_limbs(limbs: &[u64], width: usize) -> Bits {
-    (0..width).map(|i| Bit::Const(i / 64 < limbs.len() && (limbs[i / 64] >> (i % 64)) & 1 == 1)).collect()
-}
-
 /// `x + y + cin` over `x.len()` bits: `(sum, carry_out)`. One AND per bit.
 pub fn add_carry(b: &mut Builder, x: &[Bit], y: &[Bit], cin: Bit) -> (Bits, Bit) {
     assert_eq!(x.len(), y.len());

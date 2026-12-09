@@ -7,7 +7,7 @@
 //!   FO decapsulation) and the additive-share linear helpers for distributed key generation and
 //!   distributed decapsulation over `Z_3329[X]/(X^256 + 1)`.
 //! * [`mldsa`]: FIPS 204 ML-DSA-87 signatures for notary attestations.
-//! * [`ot`]: Masny-Rindal endemic base OT over ML-KEM-1024's K-PKE and KOS-checked correlated OT extension,
+//! * [`ot`]: Masny-Rindal endemic base OT over ML-KEM-1024's K-PKE and SoftSpokenOT-checked correlated OT extension,
 //!   whose outputs are the information-theoretic MACs (authenticated bits) of the MPC engine.
 //! * [`keccak`], [`sha2`], [`kdf`], [`tls13`]: SHA-3 / SHAKE / `Keccak-f[1600]`, SHA-256 / SHA-384,
 //!   HMAC, HKDF and the RFC 8446 key schedule.

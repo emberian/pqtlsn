@@ -487,7 +487,7 @@ mod tests {
     /// Differential test on the real circuits: the handshake stage (ML-KEM-1024 decode, G,
     /// HKDF to CHTS/SHTS, master secret kept) and the application-key stage that consumes the
     /// kept master secret, run with identical random inputs through KRRW18 (`run_stage`, two
-    /// parties) and through the WRK17 engine it replaced (`run_stage_multiparty`, also two
+    /// parties) and through the WRK17 engine (`run_stage_multiparty`, also two
     /// parties), and evaluated in the clear. All three agree on every output, and the opened
     /// master secret agrees with the clear value.
     #[test]

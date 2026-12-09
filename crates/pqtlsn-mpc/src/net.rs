@@ -100,6 +100,11 @@ enum Tx {
 }
 
 /// One party's endpoint of the mesh.
+///
+/// A mesh has *physical* indices (`0..n`, one per link) and a *view*: the parties the MPC above it
+/// runs among, renumbered `0..view.len()` in physical order. Every method but the `*_physical` ones
+/// speaks view indices, so the engines are unchanged when only some parties compute
+/// ([`Net::restrict`]: a quorum's committee); the session reaches the others physically.
 pub struct Net {
     me: usize,
     n: usize,
@@ -109,7 +114,11 @@ pub struct Net {
     clock: u64,
     stats: Arc<Stats>,
     abort: Arc<AtomicBool>,
-    /// Running digest of every broadcast of each party, as this party saw it.
+    /// View index to physical index (the identity until [`Net::restrict`]).
+    view: Vec<usize>,
+    /// This party's view index.
+    vme: usize,
+    /// Running digest of every broadcast of each party (view index), as this party saw it.
     echo: Vec<[u8; 32]>,
     /// A receive still waiting at this instant fails and aborts the session ([`Net::set_deadline`]).
     deadline: Option<Instant>,
@@ -122,20 +131,86 @@ fn nonce(ctr: u64) -> [u8; 12] {
 }
 
 impl Net {
+    /// This party's index in the view.
     #[must_use]
     pub fn id(&self) -> usize {
+        self.vme
+    }
+
+    /// Number of parties in the view.
+    #[must_use]
+    pub fn parties(&self) -> usize {
+        self.view.len()
+    }
+
+    /// The other parties of the view, in index order.
+    pub fn peers(&self) -> impl Iterator<Item = usize> {
+        let me = self.vme;
+        (0..self.view.len()).filter(move |p| *p != me)
+    }
+
+    /// Restrict the view to the physical parties `members` (ascending, this party among them):
+    /// they become view parties `0..members.len()` in that order. Done once, before anything is
+    /// sent in the view; the other links stay usable through the `*_physical` methods.
+    pub fn restrict(&mut self, members: &[usize]) {
+        assert!(members.windows(2).all(|w| w[0] < w[1]) && members.iter().all(|p| *p < self.n), "members ascending, in the mesh");
+        self.vme = members.iter().position(|p| *p == self.me).expect("a party restricts to a view it is in");
+        self.view = members.to_vec();
+        self.echo = vec![[0u8; 32]; members.len()];
+    }
+
+    /// The physical index of view party `p`.
+    #[must_use]
+    pub fn physical(&self, p: usize) -> usize {
+        self.view[p]
+    }
+
+    /// This party's physical index.
+    #[must_use]
+    pub fn physical_id(&self) -> usize {
         self.me
     }
 
+    /// Number of physical parties.
     #[must_use]
-    pub fn parties(&self) -> usize {
+    pub fn physical_parties(&self) -> usize {
         self.n
     }
 
-    /// The other parties, in index order.
-    pub fn peers(&self) -> impl Iterator<Item = usize> {
-        let me = self.me;
-        (0..self.n).filter(move |p| *p != me)
+    /// Send to physical party `to`, inside or outside the view.
+    pub fn send_physical(&mut self, to: usize, data: Vec<u8>) -> Result<()> {
+        self.send_to(to, data)
+    }
+
+    /// Receive from physical party `from`, inside or outside the view.
+    pub fn recv_physical(&mut self, from: usize) -> Result<Vec<u8>> {
+        self.recv_from(from)
+    }
+
+    /// Send to physical party `to` if it is still connected; a party that has gone away does not
+    /// fail the sender. For parties nobody waits on (a quorum's seats outside its committee).
+    pub fn offer_physical(&mut self, to: usize, data: Vec<u8>) {
+        if self.tx[to].is_some() {
+            let aborted = self.abort.load(Ordering::SeqCst);
+            if !aborted && self.send_to(to, data).is_err() {
+                self.tx[to] = None;
+            }
+        }
+    }
+
+    /// Drop every link, as a crashed host does: peers' receives from this party fail with
+    /// [`MpcError::PeerAborted`] and their sends to it fail (or, offered, are dropped). The shared
+    /// abort flag is left alone, so parties that do not wait on this one continue.
+    pub fn disconnect(&mut self) {
+        for t in self.tx.iter_mut() {
+            if let Some(Tx::Tcp(s)) = t {
+                let _ = s.shutdown(std::net::Shutdown::Both);
+            }
+            *t = None;
+        }
+        for r in self.rx.iter_mut() {
+            *r = None;
+        }
     }
 
     /// Fail, and abort the session, if a receive is still waiting at `deadline` (`None`: wait
@@ -155,7 +230,19 @@ impl Net {
         self.clock = self.stats.rounds.load(Ordering::Relaxed);
     }
 
+    /// Send to view party `to`.
     pub fn send(&mut self, to: usize, data: Vec<u8>) -> Result<()> {
+        debug_assert!(to != self.vme && to < self.view.len());
+        self.send_to(self.view[to], data)
+    }
+
+    /// Receive from view party `from`.
+    pub fn recv(&mut self, from: usize) -> Result<Vec<u8>> {
+        debug_assert!(from != self.vme && from < self.view.len());
+        self.recv_from(self.view[from])
+    }
+
+    fn send_to(&mut self, to: usize, data: Vec<u8>) -> Result<()> {
         debug_assert!(to != self.me && to < self.n);
         if self.abort.load(Ordering::SeqCst) {
             return Err(MpcError::PeerAborted);
@@ -172,7 +259,7 @@ impl Net {
         self.stats.bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
         self.stats.messages.fetch_add(1, Ordering::Relaxed);
         self.stats.rounds.fetch_max(depth, Ordering::Relaxed);
-        match self.tx[to].as_mut().expect("link") {
+        match self.tx[to].as_mut().ok_or(MpcError::PeerAborted)? {
             Tx::Local(tx) => tx.send(Frame { depth, data }).map_err(|_| MpcError::PeerAborted),
             Tx::Tcp(s) => {
                 let len = u32::try_from(data.len()).map_err(|_| MpcError::Malformed("frame too long"))?;
@@ -184,9 +271,9 @@ impl Net {
         }
     }
 
-    pub fn recv(&mut self, from: usize) -> Result<Vec<u8>> {
+    fn recv_from(&mut self, from: usize) -> Result<Vec<u8>> {
         debug_assert!(from != self.me && from < self.n);
-        let rx = self.rx[from].as_ref().expect("link");
+        let rx = self.rx[from].as_ref().ok_or(MpcError::PeerAborted)?;
         let started = Instant::now();
         let frame = loop {
             match rx.recv_timeout(Duration::from_millis(20)) {
@@ -225,7 +312,7 @@ impl Net {
 
     /// One message from every other party, indexed by party (own slot empty).
     pub fn recv_all(&mut self) -> Result<Vec<Vec<u8>>> {
-        let mut out = vec![Vec::new(); self.n];
+        let mut out = vec![Vec::new(); self.view.len()];
         for p in self.peers().collect::<Vec<_>>() {
             out[p] = self.recv(p)?;
         }
@@ -238,7 +325,7 @@ impl Net {
 
     /// Send the same message to everyone and record it for [`Self::check_broadcasts`].
     pub fn broadcast(&mut self, data: &[u8]) -> Result<()> {
-        self.absorb_echo(self.me, data);
+        self.absorb_echo(self.vme, data);
         self.send_all(data)
     }
 
@@ -255,7 +342,7 @@ impl Net {
     /// party's. A party that told different peers different things is caught here. With two
     /// parties there is nothing to compare.
     pub fn check_broadcasts(&mut self) -> Result<()> {
-        if self.n == 2 {
+        if self.view.len() == 2 {
             return Ok(());
         }
         let parts: Vec<&[u8]> = self.echo.iter().map(|e| e.as_slice()).collect();
@@ -271,11 +358,12 @@ impl Net {
     }
 
     /// Key every link with ML-KEM-1024 under ML-DSA-87 identities and seal all later traffic with
-    /// ChaCha20-Poly1305. `roster[p]` is party `p`'s verification key. Two rounds.
+    /// ChaCha20-Poly1305. Physical indices: every connected link, inside the view or not, and
+    /// `roster[p]` is physical party `p`'s verification key. Two rounds.
     pub fn secure_links(&mut self, identity: &dyn crate::identity::Identity, roster: &[Vec<u8>], sid: &[u8], prg: &mut Prg) -> Result<()> {
         const CTX: &[u8] = crate::identity::LINK_CONTEXT;
-        let peers: Vec<usize> = self.peers().collect();
         let me = self.me;
+        let peers: Vec<usize> = (0..self.n).filter(|p| *p != me && self.tx[*p].is_some()).collect();
         // The lower index initiates.
         let mut dks: Vec<Option<DecapsKey>> = (0..self.n).map(|_| None).collect();
         let mut eks: Vec<Vec<u8>> = vec![Vec::new(); self.n];
@@ -285,14 +373,14 @@ impl Net {
             let to_sign = sha3_256_parts(&[sid, &[self.me as u8, p as u8], &ek]);
             let mut msg = ek.clone();
             msg.extend_from_slice(&identity.sign(&to_sign, CTX)?);
-            self.send(p, msg)?;
+            self.send_to(p, msg)?;
             eks[p] = ek;
             dks[p] = Some(dk);
         }
         let mut keys: Vec<Option<[u8; 32]>> = vec![None; self.n];
         let mut transcripts: Vec<[u8; 32]> = vec![[0; 32]; self.n];
         for &p in peers.iter().filter(|p| **p < me) {
-            let msg = self.recv(p)?;
+            let msg = self.recv_from(p)?;
             let ek_len = ML_KEM_1024.ek_len();
             if msg.len() != ek_len + mldsa::SIG_LEN {
                 return Err(MpcError::Malformed("link hello"));
@@ -306,12 +394,12 @@ impl Net {
             let th = sha3_256_parts(&[sid, &[p as u8, self.me as u8], ek, &ct]);
             let mut reply = ct;
             reply.extend_from_slice(&identity.sign(&th, CTX)?);
-            self.send(p, reply)?;
+            self.send_to(p, reply)?;
             keys[p] = Some(k);
             transcripts[p] = th;
         }
         for &p in peers.iter().filter(|p| **p > me) {
-            let msg = self.recv(p)?;
+            let msg = self.recv_from(p)?;
             let ct_len = ML_KEM_1024.ct_len();
             if msg.len() != ct_len + mldsa::SIG_LEN {
                 return Err(MpcError::Malformed("link reply"));
@@ -369,6 +457,8 @@ pub fn local_mesh(n: usize) -> (Vec<Net>, Arc<Stats>) {
             clock: 0,
             stats: stats.clone(),
             abort: abort.clone(),
+            view: (0..n).collect(),
+            vme: me,
             echo: vec![[0u8; 32]; n],
             deadline: None,
         })
@@ -430,6 +520,8 @@ pub fn tcp_net(me: usize, links: Vec<Option<TcpStream>>) -> std::io::Result<(Net
         clock: 0,
         stats: stats.clone(),
         abort: Arc::new(AtomicBool::new(false)),
+        view: (0..n).collect(),
+        vme: me,
         echo: vec![[0u8; 32]; n],
         deadline: None,
     };
@@ -467,6 +559,37 @@ mod tests {
         assert_eq!(a.recv(2).unwrap(), vec![4]);
         let t = stats.snapshot();
         assert_eq!((t.bytes, t.messages, t.rounds), (5, 4, 3));
+    }
+
+    #[test]
+    fn a_view_renumbers_its_members_and_leaves_the_others_reachable() {
+        // Physical parties 0..4; the view is {0, 2, 3}, so physical 2 is view 1 and 3 is view 2.
+        let (mut nets, _) = local_mesh(4);
+        for (p, net) in nets.iter_mut().enumerate() {
+            if p != 1 {
+                net.restrict(&[0, 2, 3]);
+            }
+        }
+        assert_eq!((nets[2].id(), nets[2].parties(), nets[2].physical_id(), nets[3].physical(1)), (1, 3, 2, 2));
+        assert_eq!(nets[3].peers().collect::<Vec<_>>(), vec![0, 1]);
+        nets[0].send(2, vec![7]).unwrap();
+        assert_eq!(nets[3].recv(0).unwrap(), vec![7]);
+        nets[0].broadcast(&[5]).unwrap();
+        nets[3].broadcast(&[7]).unwrap();
+        assert_eq!(nets[2].recv_broadcasts().unwrap(), vec![vec![5], vec![], vec![7]]);
+        // Outside the view, physically: 2 -> 1 and back.
+        nets[2].send_physical(1, vec![9]).unwrap();
+        assert_eq!(nets[1].recv_physical(2).unwrap(), vec![9]);
+        nets[1].send(3, vec![8]).unwrap(); // party 1 has the whole mesh as its view
+        assert_eq!(nets[3].recv_physical(1).unwrap(), vec![8]);
+        // A party that disconnects: receives from it fail, offers to it are dropped, sends fail,
+        // and nobody else is aborted.
+        nets[1].disconnect();
+        assert_eq!(nets[0].recv_physical(1), Err(MpcError::PeerAborted));
+        nets[0].offer_physical(1, vec![1]);
+        assert_eq!(nets[0].send_physical(1, vec![1]), Err(MpcError::PeerAborted));
+        nets[0].send(1, vec![3]).unwrap();
+        assert_eq!(nets[2].recv(0).unwrap(), vec![3]);
     }
 
     /// Two processes' worth of endpoints over loopback TCP: depth, sealing and abort behave as in

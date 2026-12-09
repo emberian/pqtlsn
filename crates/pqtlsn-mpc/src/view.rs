@@ -74,6 +74,14 @@ pub fn view(receipt: &Receipt, template: Option<&[u8]>, cats1: Option<&[u8]>) ->
     if !verified.peek_resistant {
         unchecked.push("the engine does not prevent the prover from reading the response before committing to it (it got a receipt only by not deviating, but could have retried)");
     }
+    match verified.request_binding {
+        crate::relay::RequestBinding::Prover => unchecked.push(
+            "that the server received every request record: the prover held the connection and could have withheld the last ones (no proper prefix of the request is a complete HTTP request, so the server then answered an incomplete one, if at all)",
+        ),
+        crate::relay::RequestBinding::Seat(_) => unchecked.push(
+            "that the server received exactly the request records, beyond the word of the one seat that held the connection to the server",
+        ),
+    }
     match verified.close_notify {
         None => unchecked.push("the response: server_application_traffic_secret_0 was not disclosed"),
         Some(false) => unchecked.push("that the response is complete: the records do not end with the server's close_notify"),

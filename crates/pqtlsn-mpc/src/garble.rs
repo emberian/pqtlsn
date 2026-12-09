@@ -35,9 +35,7 @@ use crate::error::{cheat, Check, MpcError, Result};
 use crate::party::{Fault, Party};
 use pqtlsn_crypto::ct::{ct_eq, mask128};
 use pqtlsn_crypto::keccak::{sha3_256_parts, Sponge};
-use pqtlsn_crypto::ot::hash::{hash4, tweak};
-
-const DOMAIN_GARBLE: u32 = 0x4752_424c; // "GRBL"
+use pqtlsn_crypto::ot::aes_hash::GarbleHash;
 
 /// A secret bit held by the session between stages.
 pub type Handle = u32;
@@ -107,12 +105,28 @@ pub struct StageResult {
     pub kept: Vec<Handle>,
 }
 
-/// The pad for one garbled row: `count` blocks.
+/// Garbler `garbler`'s row hash for the stage whose first AND gate is `gate_base`: `H_S` of Guo,
+/// Katz, Wang, Yu (S&P 2020) over fixed-key AES ([`pqtlsn_crypto::ot::aes_hash`]), circular
+/// correlation robust for naturally derived keys (their Thm. 3 with Thm. 5) with AES an ideal
+/// permutation. `S` is public, fixed by the session, the garbler and the stage.
+fn row_hash(sid: &[u8; 32], garbler: usize, gate_base: u64) -> GarbleHash {
+    let k = sha3_256_parts(&[b"pqtlsn/wrk-garble/hash", sid, &(garbler as u32).to_le_bytes(), &gate_base.to_le_bytes()]);
+    GarbleHash::new(u128::from_le_bytes(k[..16].try_into().unwrap()))
+}
+
+/// The pad for one garbled row of the stage's AND gate `gate`: block `k` is
+/// `H_S(L_a, i) xor H_S(L_b, i + 1)`, with `i` distinct for every gate, row and block. Each index
+/// is used with one key, `L_a` or `L_a xor Delta` (likewise `L_b`), which is the
+/// naturally-derived-keys setting of the hash; on every row but the one the evaluator opens, one of
+/// the two keys is offset by the garbler's `Delta`.
 #[inline]
-fn row_pad(la: u128, lb: u128, garbler: usize, gate: u64, row: usize, out: &mut [u128]) {
-    for (c, chunk) in out.chunks_mut(4).enumerate() {
-        let h = hash4(la, lb, tweak(DOMAIN_GARBLE, ((garbler as u32) << 8) | c as u32, gate * 4 + row as u64));
-        chunk.copy_from_slice(&h[..chunk.len()]);
+fn row_pad(h: &GarbleHash, la: u128, lb: u128, gate: u64, row: usize, out: &mut [u128]) {
+    debug_assert!(out.len() <= 256);
+    let base = (gate * 4 + row as u64) << 9;
+    for (k, o) in out.iter_mut().enumerate() {
+        let i = base | (k as u64) << 1;
+        let [x, y] = h.hash_n([la, lb], [i, i | 1]);
+        *o = x ^ y;
     }
 }
 
@@ -164,12 +178,15 @@ impl Party {
     /// Evaluate `stage`. `my_inputs` are this party's private input bits (one per byte) in the
     /// circuit's declaration order.
     /// With two parties this is KRRW18's half-gates authenticated garbling ([`crate::krrw`]);
-    /// with more, the WRK17 multi-party protocol below.
+    /// with three to five, Yang-Wang-Zhang's multi-party garbling with partial half-gates and
+    /// batched circuit authentication ([`crate::ywz`]). The WRK17 multi-party protocol below is
+    /// the reference both are tested against.
     pub fn run_stage(&mut self, stage: &Stage, my_inputs: &[u8]) -> Result<StageResult> {
-        if self.n() == 2 {
-            return self.run_stage_2pc(stage, my_inputs);
+        match self.n() {
+            2 => self.run_stage_2pc(stage, my_inputs),
+            3..=5 => self.run_stage_ywz(stage, my_inputs),
+            _ => self.run_stage_multiparty(stage, my_inputs),
         }
-        self.run_stage_multiparty(stage, my_inputs)
     }
 
     /// WRK17 multi-party authenticated garbling. It also runs with two parties, which the
@@ -323,6 +340,7 @@ impl Party {
         if !evaluator {
             let peers: Vec<usize> = self.net.peers().collect();
             let mut table = vec![0u8; c.ands * gate_bytes];
+            let hash = row_hash(&self.sid, me, gate_base);
             let mut pad = vec![0u128; w + 2];
             let mut g_idx = 0usize;
             for gate in &c.gates {
@@ -340,7 +358,7 @@ impl Party {
                     if j {
                         bit ^= masks.bits[a];
                     }
-                    row_pad(label0[a] ^ (delta & mask128(i)), label0[b] ^ (delta & mask128(j)), me, gate_base + g_idx as u64, row, &mut pad);
+                    row_pad(&hash, label0[a] ^ (delta & mask128(i)), label0[b] ^ (delta & mask128(j)), g_idx as u64, row, &mut pad);
                     let mut key_sum = 0u128;
                     let cells = &mut entry[1 + row * row_bytes..1 + (row + 1) * row_bytes];
                     for (s, &p) in peers.iter().enumerate() {
@@ -425,6 +443,7 @@ impl Party {
                     labels[wi * w + g - 1] = u128::from_le_bytes(msg[16 * k..16 * k + 16].try_into().unwrap());
                 }
             }
+            let hashes: Vec<GarbleHash> = (0..n).map(|g| row_hash(&self.sid, g, gate_base)).collect();
             let mut pad = vec![0u128; w + 2];
             let mut g_idx = 0usize;
             // Scratch per AND gate: the bit and MAC fields each garbler's row carried.
@@ -459,7 +478,7 @@ impl Party {
                             z ^= masks.bits[a];
                         }
                         for g in 1..n {
-                            row_pad(labels[a * w + g - 1], labels[b * w + g - 1], g, gate_base + g_idx as u64, row, &mut pad);
+                            row_pad(&hashes[g], labels[a * w + g - 1], labels[b * w + g - 1], g_idx as u64, row, &mut pad);
                             let entry = &tables[g][g_idx * gate_bytes..(g_idx + 1) * gate_bytes];
                             let cells = &entry[1 + row * row_bytes..1 + (row + 1) * row_bytes];
                             let bit = ((entry[0] >> row) & 1) ^ (pad[w + 1] & 1) as u8;
@@ -713,9 +732,11 @@ mod tests {
                 p.run_stage(&stage2, &bits)
             }))
             .unwrap();
-            // Two parties: KRRW18's five rounds (the batch check adds one); more: WRK17's four
-            // plus the broadcast comparison.
-            assert_eq!(stats.snapshot().since(&before).rounds, 5, "n = {n}");
+            // Two parties: KRRW18's five rounds (the batch check adds one). More: YWZ20 with
+            // garbling and evaluation in one call, seven (`crate::ywz`: open the triple offsets;
+            // tables and masked inputs; input labels; Lambda and the label hash; the check value;
+            // the evaluator's output-mask shares; the broadcast comparison).
+            assert_eq!(stats.snapshot().since(&before).rounds, if n == 2 { 5 } else { 7 }, "n = {n}");
             let u_bits: Vec<bool> = r2[n - 1].outputs[0].as_ref().unwrap().iter().map(|x| *x == 1).collect();
             assert_eq!(bits_to_bytes(&u_bits), vec![(want_s ^ 0xff) & v_val], "n = {n}");
             assert_eq!(r2[0].outputs[1].as_ref().unwrap(), &vec![want_s & 1, 1]);
@@ -790,7 +811,8 @@ mod tests {
             }))
             .unwrap();
             parties[cheater].fault = fault;
-            let r = run_all(&mut parties, |p| p.run_stage(&stage, &[1; 8]));
+            // WRK17, the reference engine (three or more parties run `crate::ywz`, tested there).
+            let r = run_all(&mut parties, |p| p.run_stage_multiparty(&stage, &[1; 8]));
             // The designated witness names the cheater unless another honest party's abort
             // reached it first; some honest party always does.
             let expected = MpcError::Cheat { check, peer };

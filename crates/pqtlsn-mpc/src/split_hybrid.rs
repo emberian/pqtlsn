@@ -141,7 +141,6 @@ use crate::session::{Config, Engine, EphemeralKeyShare, SessionParty};
 use pqtlsn_crypto::field::Fe25519;
 use pqtlsn_crypto::keccak::sha3_256;
 use pqtlsn_crypto::mlkem::{self, DecapsKey, ML_KEM_768};
-use pqtlsn_crypto::tls13::NamedGroup;
 use pqtlsn_crypto::wei25519::WeiPoint;
 use pqtlsn_crypto::x25519;
 use zeroize::Zeroize;
@@ -222,26 +221,6 @@ pub fn handshake_stage(cfg: &Config) -> Stage {
     let id = crate::session::stage_id("handshake-split-hybrid", &[&cfg.group.id().to_be_bytes(), &cfg.suite.id().to_be_bytes()]);
     let keep = crate::xorand::Program::HandshakeSplitSha256.prog().instantiate(&mut b, &x);
     Stage { id, circuit: b.finish(), carried: vec![], outputs: vec![], keep }
-}
-
-/// Refuse configurations the split key exchange does not cover.
-pub(crate) fn check_config(cfg: &Config) -> Result<()> {
-    if cfg.key_exchange != KeyExchange::SplitHybrid {
-        return Ok(());
-    }
-    if cfg.engine == Engine::Resumption {
-        return Err(MpcError::Protocol("the resumption engine has no shared key exchange to split"));
-    }
-    if cfg.mode.parties() != 2 {
-        return Err(MpcError::Protocol("the split-hybrid key exchange is for two parties"));
-    }
-    if cfg.group != NamedGroup::X25519MlKem768 {
-        return Err(MpcError::Protocol("the split-hybrid key exchange needs X25519MLKEM768"));
-    }
-    if cfg.suite.hash() != pqtlsn_crypto::kdf::HashAlg::Sha256 {
-        return Err(MpcError::Protocol("the split-hybrid key exchange is implemented for SHA-256 suites"));
-    }
-    Ok(())
 }
 
 impl EphemeralKeyShare {
@@ -338,6 +317,7 @@ mod tests {
     use crate::session::Mode;
     use pqtlsn_crypto::kdf::{self, hkdf_extract};
     use pqtlsn_crypto::rng::Prg;
+    use pqtlsn_crypto::tls13::NamedGroup;
     use pqtlsn_crypto::tls13::{self, CipherSuite};
 
     /// The split stage against the native RFC 8446 schedule on `K || ss`, for random halves:

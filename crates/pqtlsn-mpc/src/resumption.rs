@@ -1092,7 +1092,7 @@ mod tests {
             request_template: [5; 32],
             context: [6; 32],
         };
-        let m = signed_message(&[7; 32], 1, 1, Engine::Resumption, KeyExchange::Shared, &[[8; 32]], &st);
+        let m = signed_message(&[7; 32], 1, 1, Engine::Resumption, KeyExchange::Shared, crate::relay::RequestBinding::Prover, &[1], &[[8; 32]], &st);
         assert_eq!(m[36], 5);
         let p = SignedMessage::parse(&m).unwrap();
         assert_eq!((p.engine, p.key_exchange), (Engine::Resumption, KeyExchange::Shared));
@@ -1101,7 +1101,7 @@ mod tests {
         }
         let mut split = cfg();
         split.key_exchange = KeyExchange::SplitHybrid;
-        assert!(crate::split_hybrid::check_config(&split).is_err());
+        assert!(split.check().is_err());
     }
 
     struct Two {

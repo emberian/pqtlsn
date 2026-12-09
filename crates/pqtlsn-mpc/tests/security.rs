@@ -76,9 +76,9 @@ fn a_clienthello_without_the_joint_share_is_refused_and_burns_the_key() {
     assert!(matches!(s.client_key_share(), Err(MpcError::Protocol(_))));
 }
 
-/// The old seam took the transcript hash and the server share as two prover-supplied values.
-/// Now each party derives both from the same bytes; a prover that shows the seat a ServerHello
-/// other than its own is caught by the digest exchange, before any garbled stage.
+/// Each party derives the transcript hash and the server share from the same hello bytes; a
+/// prover that shows the seat a ServerHello other than its own is caught by the digest exchange,
+/// before any garbled stage.
 #[test]
 fn a_seat_shown_other_hellos_than_the_prover_uses_refuses() {
     let group = NamedGroup::MlKem1024;

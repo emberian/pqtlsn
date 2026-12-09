@@ -25,9 +25,9 @@
 //! [`CHECK_BITS`] rows hide what `U~` reveals. Thm. 4.5 bounds a cheating receiver's advantage by
 //! `2^-127 + 2^-64` (the second term only for the pre-commitment property); passing with
 //! inconsistent columns still requires guessing the bits of `Delta` they touch, a selective
-//! abort the base-OT layer already concedes. This replaces the KOS15 check, whose Lemma 1 Roy
-//! shows false (Sect. 4.1, a collision counterexample and a `2^(-3 lambda / 5)` attack with
-//! `2^(lambda / 5)` queries), with no sound proof known.
+//! abort the base-OT layer already concedes. The KOS15 check is not used: Roy shows its Lemma 1
+//! false (Sect. 4.1, a collision counterexample and a `2^(-3 lambda / 5)` attack with
+//! `2^(lambda / 5)` queries), and no sound proof of it is known.
 //!
 //! The `GF(2^128)` combination functions ([`check_coefficients`], [`combine_bits`],
 //! [`combine_macs`], [`verify_combination`]) are a different, standard tool: a batched MAC check

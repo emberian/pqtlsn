@@ -80,15 +80,6 @@ impl NamedGroup {
             Self::X25519MlKem768 => 1088 + 32,
         }
     }
-
-    /// Length of the (EC)DHE input to the key schedule.
-    #[must_use]
-    pub const fn shared_secret_len(self) -> usize {
-        match self {
-            Self::MlKem768 | Self::MlKem1024 => 32,
-            Self::X25519MlKem768 => 64,
-        }
-    }
 }
 
 /// Cipher suites the notary speaks.

@@ -36,7 +36,17 @@ fn receipt(n: &Notarized, engine: Engine, disclose: bool) -> (Receipt, Vec<mldsa
 fn receipt_kx(n: &Notarized, engine: Engine, kx: KeyExchange, disclose: bool) -> (Receipt, Vec<mldsa::SigningKey>) {
     let mut prg = Prg::from_os();
     let keys: Vec<mldsa::SigningKey> = (0..3).map(|_| mldsa::SigningKey::generate(&mut prg)).collect();
-    let msg = signed_message(&prg.seed(), 3, 2, engine, kx, &[[1; 32], [2; 32], [3; 32]], &n.statement);
+    let msg = signed_message(
+        &prg.seed(),
+        3,
+        2,
+        engine,
+        kx,
+        pqtlsn_mpc::relay::RequestBinding::Prover,
+        &[1, 2, 3],
+        &[[1; 32], [2; 32], [3; 32]],
+        &n.statement,
+    );
     let mut n = n.clone();
     n.release.signed_message = msg.clone();
     n.release.signatures = [0, 2].iter().map(|&seat| SeatSignature { seat, signature: keys[seat].sign(&msg, STATEMENT_CONTEXT, &mut prg) }).collect();

@@ -16,6 +16,7 @@ use pqtlsn_crypto::tls13::{CipherSuite, NamedGroup};
 use pqtlsn_mpc::error::{Check, MpcError};
 use pqtlsn_mpc::keyupdate::{self, RequestSplit};
 use pqtlsn_mpc::party::Fault;
+use pqtlsn_mpc::receipt::RequestBinding;
 use pqtlsn_mpc::session::{Config, Engine, HandshakeEngine, Mode, Session};
 use pqtlsn_mpc::view::view;
 use pqtlsn_mpc::{ClearEngine, Receipt};
@@ -109,7 +110,8 @@ fn two_party_key_update_split_end_to_end() {
         // unchecked, and under the asymmetric engine that the prover could have peeked.
         let hidden_line = "the hidden bytes' values (only their positions, lengths and classes are attested)";
         assert_eq!(rp.unchecked.last(), Some(&hidden_line));
-        assert_eq!(rp.unchecked.len(), if engine == Engine::Asymmetric { 2 } else { 1 }, "{:?}", rp.unchecked);
+        assert!(rp.unchecked[0].starts_with("that the server received every request record"), "{:?}", rp.unchecked);
+        assert_eq!(rp.unchecked.len(), if engine == Engine::Asymmetric { 3 } else { 2 }, "{:?}", rp.unchecked);
         // Another CATS_1, another template, or none: refused, or listed as unchecked.
         let mut wrong = cats1.clone();
         wrong[0] ^= 1;
@@ -124,14 +126,23 @@ fn two_party_key_update_split_end_to_end() {
     }
 }
 
-/// In the quorum every seat would hold `CATS_1`: one corrupt seat could let the prover put another
-/// tail on the wire. Refused at configuration, and by every party if asked anyway.
+/// In the quorum every seat would hold `CATS_1`: the seat holding the server connection could put
+/// another tail on the wire by itself (`the_wire_seat_of_a_quorum_can_replace_the_tail`). Refused
+/// at configuration unless that seat is named, and so trusted, for request binding.
 #[test]
-fn the_quorum_refuses_a_split_without_relaying_seats() {
+fn the_quorum_refuses_a_split_without_a_named_wire_seat() {
     let (_, policy) = test_pki();
     let mut cfg = config(Engine::Authenticated, RequestSplit::KeyUpdate { ask_server: false }, 200);
     cfg.mode = Mode::Quorum { seats: 3, threshold: 2 };
     assert!(matches!(Session::unprepared(cfg, policy.clone()), Err(MpcError::Protocol(_))));
+    for not_a_seat in [0, 4] {
+        cfg.wire_seat = Some(not_a_seat);
+        assert!(matches!(Session::unprepared(cfg, policy.clone()), Err(MpcError::Protocol(_))));
+    }
+    cfg.wire_seat = Some(3);
+    assert_eq!(cfg.request_binding(), RequestBinding::Seat(3));
+    assert!(Session::unprepared(cfg, policy.clone()).is_ok());
+    cfg.wire_seat = None;
     cfg.request_split = RequestSplit::Joint;
     assert!(Session::unprepared(cfg, policy).is_ok());
 }
@@ -187,9 +198,9 @@ fn measure_request_modes() {
     }
 }
 
-/// Every seat on the path ([`pqtlsn_mpc::relay`]): a quorum may then split the request, because each
-/// honest seat sees every record that goes up. The seats check the hellos, flight, response and the
-/// request records against their log; a relaying seat without a log refuses.
+/// The seat holding the server connection ([`pqtlsn_mpc::relay`]) named: a quorum may then split
+/// the request, trusting that seat for it. It checks the hellos, flight, response and the request
+/// records against its log; without a log it refuses.
 #[test]
 fn a_relayed_quorum_splits_the_request() {
     let _g = serial();
@@ -198,16 +209,14 @@ fn a_relayed_quorum_splits_the_request() {
         let (pki, policy) = test_pki();
         let mut cfg = config(Engine::Authenticated, RequestSplit::KeyUpdate { ask_server: true }, 200);
         cfg.mode = Mode::Quorum { seats: 2, threshold: 2 };
-        cfg.relay = true;
+        cfg.wire_seat = Some(2);
         let (port, server) = common::server::serve_shaped(pki, cfg.group, cfg.suite, ServerFault::None, SHAPE);
         let front = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = front.local_addr().unwrap();
         let (log, relay) = pqtlsn_mpc::relay::spawn(front, format!("127.0.0.1:{port}")).unwrap();
         let mut s = Session::new(cfg, policy).unwrap();
         if with_log {
-            for p in &mut s.parties[1..] {
-                p.wire_log = Some(log.clone());
-            }
+            s.parties[2].wire_log = Some(log.clone());
         }
         let mut tcp = std::net::TcpStream::connect(addr).unwrap();
         tcp.set_read_timeout(Some(std::time::Duration::from_secs(60))).unwrap();
@@ -218,10 +227,131 @@ fn a_relayed_quorum_splits_the_request() {
         if with_log {
             let n = r.unwrap();
             check_exchange(&n, &seen, &req, &cred, &s.client_update_secret().unwrap());
+            assert_eq!(Receipt::new(&n, s.seat_keys(), true).verify().unwrap().request_binding, RequestBinding::Seat(2));
             println!("relayed 2-of-2 quorum, key-update split:\n{}", s.report());
         } else {
             assert!(r.is_err());
-            assert!(matches!(s.last_errors[1], Some(MpcError::Protocol(_))), "{:?}", s.last_errors);
+            assert!(matches!(s.last_errors[2], Some(MpcError::Protocol(_))), "{:?}", s.last_errors);
         }
     }
+}
+
+/// A proxy that forwards everything down and, up, every record but the protected ones after the
+/// first `keep`: the prover, which holds the connection, sending only a prefix of the request.
+fn withholding_proxy(front: std::net::TcpListener, port: u16, keep: usize) {
+    use std::io::{Read, Write};
+    let (mut prover, _) = front.accept().unwrap();
+    let mut server = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let (mut p2, mut s2) = (prover.try_clone().unwrap(), server.try_clone().unwrap());
+    let down = std::thread::spawn(move || {
+        let _ = std::io::copy(&mut s2, &mut p2);
+        let _ = p2.shutdown(std::net::Shutdown::Write);
+    });
+    let (mut pending, mut buf, mut protected) = (Vec::new(), vec![0u8; 1 << 16], 0);
+    while let Ok(n) = prover.read(&mut buf) {
+        if n == 0 {
+            break;
+        }
+        pending.extend_from_slice(&buf[..n]);
+        while pending.len() >= 5 {
+            let len = 5 + usize::from(u16::from_be_bytes([pending[3], pending[4]]));
+            if pending.len() < len {
+                break;
+            }
+            let record: Vec<u8> = pending.drain(..len).collect();
+            if record[0] == pqtlsn_tls::wire::CONTENT_APPLICATION_DATA {
+                protected += 1;
+                if protected > keep {
+                    continue;
+                }
+            }
+            server.write_all(&record).unwrap();
+        }
+    }
+    let _ = server.shutdown(std::net::Shutdown::Write);
+    down.join().unwrap();
+}
+
+/// GLM audit B1. Without a seat on the wire the prover holds the connection and can send the
+/// server a prefix of the request records: here the client `Finished`, the head and the
+/// `KeyUpdate`, not the tail. The seats cannot tell and sign; the receipt says the server received
+/// a prefix ([`RequestBinding::Prover`]), and, the request being inside the grammar (exact
+/// `Content-Length`, one request), the server never took the prefix for a request: there is no
+/// response that the receipt could present as the answer.
+#[test]
+fn a_prover_holding_the_connection_can_send_only_a_prefix() {
+    let _g = serial();
+    let (req, cred) = request(2_000);
+    let (pki, policy) = test_pki();
+    let cfg = config(Engine::Asymmetric, RequestSplit::KeyUpdate { ask_server: false }, 200);
+    let mut s = Session::new(cfg, policy).unwrap();
+    let (port, server) = common::server::serve_shaped(pki, cfg.group, cfg.suite, ServerFault::None, Shape::Fixed);
+    let front = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = front.local_addr().unwrap();
+    let proxy = std::thread::spawn(move || withholding_proxy(front, port, 3));
+    let mut tcp = std::net::TcpStream::connect(addr).unwrap();
+    let timing = pqtlsn_mpc::Timing { first_byte: std::time::Duration::from_secs(3), response_idle: std::time::Duration::from_secs(1) };
+    let r = pqtlsn_mpc::notarize(&mut s, &mut tcp, common::HOST, &req, std::slice::from_ref(&cred), timing);
+    drop(tcp);
+    let seen = server.join().unwrap();
+    proxy.join().unwrap();
+    let n = r.unwrap();
+    // Head, KeyUpdate, tail: the server got the first two and so a proper prefix of the request.
+    assert_eq!(n.request_records.len(), 3);
+    assert!(seen.request.len() < req.len() && req.starts_with(&seen.request), "the server got {} bytes", seen.request.len());
+    assert!(seen.response.is_empty() && n.response_records.is_empty());
+    let v = Receipt::new(&n, s.seat_keys(), true).verify().unwrap();
+    assert_eq!(v.request_binding, RequestBinding::Prover);
+    assert_eq!(v.close_notify, Some(false));
+    assert_ne!(v.http, Some(Completeness::Complete));
+    // No proper prefix of the request is a complete HTTP/1.1 request.
+    let complete = |r: &[u8]| {
+        let Some(end) = r.windows(4).position(|w| w == b"\r\n\r\n") else { return false };
+        let head = String::from_utf8_lossy(&r[..end]).to_ascii_lowercase();
+        let cl = head.lines().find_map(|l| l.strip_prefix("content-length:").and_then(|v| v.trim().parse::<usize>().ok())).unwrap_or(0);
+        r.len() >= end + 4 + cl
+    };
+    assert!(complete(&req) && (0..req.len()).all(|k| !complete(&req[..k])));
+}
+
+/// The key-update split in a quorum trusts one seat. Every seat holds `CATS_1`, and a connection
+/// has one far end: with the seats in a chain (prover, seat 1, seat 2, server), seat 2 seals a
+/// tail of its own and sends it to the server in place of the agreed one, while seat 1, which saw
+/// the agreed tail go by, signs. So the configuration must name seat 2 as the seat holding the
+/// server connection (without it the split is refused), and the receipt says so.
+#[test]
+fn the_wire_seat_of_a_quorum_can_replace_the_tail() {
+    let _g = serial();
+    let (req, cred) = request(2_000);
+    let (pki, policy) = test_pki();
+    let mut cfg = config(Engine::Authenticated, RequestSplit::KeyUpdate { ask_server: false }, 200);
+    cfg.mode = Mode::Quorum { seats: 2, threshold: 2 };
+    assert!(matches!(Session::unprepared(cfg, policy.clone()), Err(MpcError::Protocol(_))));
+    cfg.wire_seat = Some(2);
+    let (port, server) = common::server::serve_shaped(pki, cfg.group, cfg.suite, ServerFault::None, Shape::Fixed);
+    let at_seat2 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let seat2 = at_seat2.local_addr().unwrap();
+    let (log2, relay2) = pqtlsn_mpc::relay::spawn(at_seat2, format!("127.0.0.1:{port}")).unwrap();
+    let at_seat1 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let seat1 = at_seat1.local_addr().unwrap();
+    let (log1, relay1) = pqtlsn_mpc::relay::spawn(at_seat1, seat2.to_string()).unwrap();
+    let mut s = Session::new(cfg, policy).unwrap();
+    s.parties[1].wire_log = Some(log1);
+    s.parties[2].wire_log = Some(log2);
+    s.parties[2].party.inject_fault(Fault::ForgeTail);
+    let mut tcp = std::net::TcpStream::connect(seat1).unwrap();
+    tcp.set_read_timeout(Some(std::time::Duration::from_secs(60))).unwrap();
+    let r = pqtlsn_mpc::notarize(&mut s, &mut tcp, common::HOST, &req, std::slice::from_ref(&cred), pqtlsn_mpc::Timing::default());
+    drop(tcp);
+    let seen = server.join().unwrap();
+    let _ = relay1.join();
+    let _ = relay2.join();
+    let n = r.unwrap();
+    // The server answered a request the seats did not agree; both seats signed the agreed one.
+    assert_eq!(seen.request.len(), req.len());
+    assert_ne!(seen.request, req);
+    assert!(!seen.response.is_empty());
+    let v = Receipt::new(&n, s.seat_keys(), true).verify().unwrap();
+    assert_eq!(v.signers.len(), 2);
+    assert_eq!(v.request_binding, RequestBinding::Seat(2));
 }

@@ -3,7 +3,7 @@
 /// Which verification caught a deviating peer.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Check {
-    /// The KOS correlation check of an OT extension.
+    /// The consistency check of an OT extension.
     OtConsistency,
     /// A hash commitment did not open to the committed value.
     Commitment,

@@ -11,8 +11,12 @@
 //! `eps = 2pq/2^rho + q^2/2^(k+1)` for `p` permutation queries, `q` oracle queries, `rho` the
 //! min-entropy of the global offset), and `H_S` is then circular correlation robust *for naturally
 //! derived keys* (Thm. 3: `eps' = 2 eps + q^2/2^(k+1)`), which is exactly the property the
-//! half-gates proof of Zahur, Rosulek and Evans uses (GKWY §5). One AES call per hash, against one
-//! ChaCha20 block for [`super::hash`] (which remains the hash of the OT and abit layers).
+//! half-gates proof of Zahur, Rosulek and Evans uses (GKWY §5), and what every other use here
+//! needs: the two-party authenticated garbling and leaky AND (`pqtlsn_mpc::krrw`,
+//! `pqtlsn_mpc::triple`), the multi-party garbled rows and half-AND (`pqtlsn_mpc::garble`,
+//! `pqtlsn_mpc::triple`), the OT-based multiplication (`pqtlsn_mpc::arith`) and Ferret's GGM
+//! trees. Each use hashes a key and its offset by one party's `Delta` at indices no other key
+//! uses. One AES call per hash.
 //!
 //! `rho` is 127 here (the offset's lsb is 1). The model is classical: as for every 128-bit-label
 //! garbling, a recorded transcript gives a quantum adversary nothing better than a search for the

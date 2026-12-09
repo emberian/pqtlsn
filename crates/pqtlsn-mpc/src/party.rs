@@ -50,6 +50,14 @@ pub enum Fault {
     ShortCertificate,
     /// (Prover) relay different bytes to the last seat than to the others.
     RelayTamper,
+    /// (Seat) go away at the start of the handshake: drop every link, as a crashed host does.
+    Stop,
+    /// (Prover) show the last seat the response with its last byte flipped, with the digest of
+    /// that copy, and propose the statement over it.
+    ForgeResponse,
+    /// (Seat, colluding with a [`Fault::ForgeResponse`] prover) send the last seat the digest of
+    /// the forged response, and sign whatever statement the prover proposes.
+    Collude,
     /// (Prover) skip its own checks of the hellos, so only the seats' checks stand.
     SkipChecks,
     /// (Split-hybrid key exchange) publish an invalid public half: the prover an encapsulation key
@@ -62,6 +70,10 @@ pub enum Fault {
     TailTamper,
     /// (Seat, key-update split) hand the prover a wrong `CATS_1` after the response commitment.
     WrongClientUpdate,
+    /// (The seat holding the server connection, key-update split in a quorum) send the server a
+    /// tail of its own under `CATS_1` in place of the agreed one, through its relay
+    /// ([`crate::relay`]), and sign the agreed one.
+    ForgeTail,
 }
 
 pub struct Party {
@@ -165,6 +177,26 @@ impl Party {
     }
 }
 
+/// `n` parties on an in-process mesh of which only `computing` (party indices, ascending) run the
+/// computation: their nets are restricted to that view ([`Net::restrict`]), the others keep the
+/// whole mesh and never compute. All `n` compute when `computing` names them all.
+#[must_use]
+pub fn local_parties_viewed(n: usize, computing: &[usize]) -> (Vec<Party>, Arc<Stats>) {
+    let (nets, stats) = local_mesh(n);
+    let sid = Prg::from_os().seed();
+    let parties = nets
+        .into_iter()
+        .enumerate()
+        .map(|(p, mut net)| {
+            if computing.len() < n && computing.contains(&p) {
+                net.restrict(computing);
+            }
+            Party::new(net, sid)
+        })
+        .collect();
+    (parties, stats)
+}
+
 /// `n` parties on an in-process mesh with fresh randomness and a common session identifier.
 #[must_use]
 pub fn local_parties(n: usize) -> (Vec<Party>, Arc<Stats>) {
@@ -199,6 +231,12 @@ impl Party {
 /// Anything that contains a [`Party`] and can be driven on its own thread.
 pub trait AsParty: Send {
     fn party(&mut self) -> &mut Party;
+
+    /// Whether this party's failure leaves the others running ([`run_all`] does not abort the
+    /// session for it): a party nobody waits on.
+    fn quiet_on_error(&self) -> bool {
+        false
+    }
 }
 
 impl AsParty for Party {
@@ -229,7 +267,7 @@ pub fn run_all<P: AsParty, T: Send>(parties: &mut [P], f: impl Fn(&mut P) -> Res
                 s.spawn(move || {
                     let guard = AbortOnPanic(p);
                     let r = f(&mut *guard.0);
-                    if r.is_err() {
+                    if r.is_err() && !guard.0.quiet_on_error() {
                         guard.0.party().net.abort();
                     }
                     r

@@ -45,8 +45,15 @@
 //!   signing seat against its own roots at the statement's time) completed this handshake: it
 //!   signed `CertificateVerify` over a transcript containing a key share fresh to the session.
 //!   That signature is the certificate's scheme, today classical (RSA, ECDSA, Ed25519);
-//! * the request records are the only records that exist under the client application key, and
-//!   they are what the server received, in order;
+//! * the request records are the only records that can exist under the client application key
+//!   (made inside the computation, or, after a key-update split, by the seats), in order;
+//! * of what the server received, only what [`Verified::request_binding`] says: with
+//!   [`RequestBinding::Prover`] (the default: the prover held the connection) a **prefix** of
+//!   those records, since the prover could withhold the rest; with [`RequestBinding::Seat`]
+//!   exactly those records, on the word of that one seat, which held the connection to the server
+//!   and checked its own log of it ([`crate::relay`]). No proper prefix of a request in the
+//!   grammar the seats check is a complete HTTP/1.1 request, so under [`RequestBinding::Prover`]
+//!   a server that frames by RFC 9112 answered either the whole request or an incomplete one;
 //! * the response records were fixed before anyone on the prover's side could hold
 //!   `server_application_traffic_secret_0`, so once that secret is known they open to what the
 //!   server sent at sequence numbers `0..k`;
@@ -88,6 +95,7 @@ use crate::quorum::{
     cert_chain_digest, count_valid_signatures, record_digest, request_commitment, response_commitment, sats_commitment, SeatSignature, SignedMessage,
     Statement,
 };
+pub use crate::relay::RequestBinding;
 use crate::session::Engine;
 use crate::split_hybrid::KeyExchange;
 use pqtlsn_crypto::keccak::sha3_256;
@@ -125,6 +133,9 @@ pub struct Verified {
     pub key_exchange: KeyExchange,
     /// Whether the engine prevents the prover from reading the response before it is committed.
     pub peek_resistant: bool,
+    /// What the server is attested to have received of the request records: a prefix
+    /// ([`RequestBinding::Prover`]), or exactly them on one seat's word ([`RequestBinding::Seat`]).
+    pub request_binding: RequestBinding,
     pub seats: usize,
     pub threshold: usize,
     /// Seats whose signature verified.
@@ -306,6 +317,7 @@ impl Receipt {
             engine: m.engine,
             key_exchange: m.key_exchange,
             peek_resistant: m.engine == Engine::Authenticated,
+            request_binding: m.request_binding,
             seats: m.seats,
             threshold: m.threshold,
             signers,

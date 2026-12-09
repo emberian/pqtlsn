@@ -5,6 +5,12 @@
 //! server after the client `Finished`, with nothing else ([`WireLog::check_relayed`],
 //! [`WireLog::check_request`]).
 //!
+//! A TCP connection has one far end. However many seats forward it, they form a chain, and only
+//! the last one, the seat holding the connection to the server ([`crate::session::Config::wire_seat`]),
+//! sees what the server received; a seat upstream sees what it forwarded. So the physical binding
+//! below rests on that one seat, and the signed message says which seat it is
+//! ([`RequestBinding`]).
+//!
 //! # What changes in the security argument
 //!
 //! Without a relay a seat knows only what the prover shows it. Every byte from the server is then
@@ -21,11 +27,14 @@
 //! server. If the prover can intercept this network traffic, then P can break soundness." The
 //! same requirement appears as panzk's "unmediated" view of each committee member.
 //!
-//! What it buys: a request record the seat did not help make cannot reach the server unseen, so
-//! a client key held outside the computation (by the seats, or by the prover) binds what was
-//! asked only through observation, and that observation is this log. In particular a quorum can
-//! use the key-update split ([`crate::keyupdate`]): an honest relaying seat refuses if anything but
-//! the agreed records crossed after the client `Finished`.
+//! What it buys: the server received exactly the request records, not a prefix of them (without
+//! it the prover holds the socket and can withhold the last records: [`RequestBinding::Prover`]),
+//! and a request record the seat did not help make cannot reach the server unseen. A client key
+//! held outside the computation binds what was asked only through this observation. In a quorum
+//! with the key-update split ([`crate::keyupdate`]) every seat holds `CATS_1`, so the seat holding
+//! the connection could seal and send another tail by itself while every seat upstream signs what
+//! it forwarded (`tests/realistic.rs`, `the_wire_seat_of_a_quorum_can_replace_the_tail`): the split
+//! is then allowed only with that seat named, which the signed message records.
 //!
 //! What a relaying seat can now do that it could not: drop, delay, reorder or inject TCP bytes on
 //! the prover's connection, and see its timing. It holds no traffic key it did not hold before,
@@ -57,6 +66,51 @@ pub enum Dir {
     Down,
 }
 
+/// Who saw the request records reach the server: the request-binding byte of the signed message
+/// ([`crate::quorum::signed_message`]), which each seat writes from its own configuration
+/// ([`crate::session::Config::wire_seat`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum RequestBinding {
+    /// The prover held the connection to the server. The request records are the only records
+    /// that can exist under the client key (made by the computation, or after a key-update split
+    /// by the two-party notary), and the server received a **prefix** of them, in order: the
+    /// prover can withhold the rest, not reorder, alter or add. No proper prefix of a request in
+    /// the grammar every seat checks ([`pqtlsn_tls::request`]) is a complete HTTP/1.1 request: the
+    /// header section ends in its last bytes, or an exact `Content-Length` counts the body to its
+    /// last byte. So a server that frames by RFC 9112 either received the whole request or
+    /// answered an incomplete one (with nothing, or an error such as 400 or 408 after a timeout or
+    /// a close); a response is the answer to the signed request unless it is such an answer.
+    #[default]
+    Prover,
+    /// Seat `k` (party index, `1..=N`) held the connection to the server, logged it and checked
+    /// that exactly these records went up after the client `Finished`, nothing more: the server
+    /// received exactly these if that seat is honest and its view of the server unmediated. This
+    /// rests on that one seat whatever the threshold. In a quorum with a key-update split it also
+    /// held `CATS_1`, so the request after the split rests on it entirely.
+    Seat(usize),
+}
+
+impl RequestBinding {
+    /// The signed byte: 0, or the seat's party index.
+    #[must_use]
+    pub fn byte(self) -> u8 {
+        match self {
+            Self::Prover => 0,
+            Self::Seat(k) => u8::try_from(k).expect("at most 200 parties"),
+        }
+    }
+
+    /// The inverse of [`Self::byte`] for a quorum of `seats`.
+    #[must_use]
+    pub fn from_byte(b: u8, seats: usize) -> Option<Self> {
+        match usize::from(b) {
+            0 => Some(Self::Prover),
+            k if k <= seats => Some(Self::Seat(k)),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Default)]
 struct State {
     up: Vec<u8>,
@@ -72,6 +126,9 @@ pub struct WireLog {
     changed: Condvar,
     /// Protected records the server flight took, once checked: where the response begins.
     flight: Mutex<usize>,
+    /// Records this seat forwards in place of others (`Fault::ForgeTail`: a corrupt seat holding
+    /// the connection; the attack in the module documentation).
+    substitute: Mutex<Vec<(Vec<u8>, Vec<u8>)>>,
 }
 
 /// How long a seat waits for its log to catch up with what the prover relays: the proxy logs a
@@ -220,22 +277,41 @@ impl WireLog {
     pub fn records(&self, dir: Dir) -> Vec<Vec<u8>> {
         self.records_when(dir, Duration::ZERO, |_| true)
     }
+
+    /// Forward `forged` up in place of `honest`, record by record (a corrupt seat's relay).
+    pub(crate) fn substitute(&self, honest: &[Vec<u8>], forged: &[Vec<u8>]) {
+        let mut sub = self.substitute.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        sub.extend(honest.iter().cloned().zip(forged.iter().cloned()));
+    }
 }
 
-/// Copy `from` to `to`, logging each read in `dir` before forwarding it.
+/// Copy `from` to `to`, logging each read in `dir` before forwarding it. Up, whole records are
+/// forwarded, so that a registered substitution applies to a record however TCP cut it.
 fn pump(mut from: TcpStream, mut to: TcpStream, log: &WireLog, dir: Dir) {
     let mut buf = vec![0u8; 1 << 16];
+    let mut pending = Vec::new();
     loop {
         match from.read(&mut buf) {
             Ok(0) | Err(_) => break,
             Ok(n) => {
                 log.push(dir, &buf[..n]);
-                if to.write_all(&buf[..n]).is_err() {
+                let out = match dir {
+                    Dir::Down => buf[..n].to_vec(),
+                    Dir::Up => {
+                        pending.extend_from_slice(&buf[..n]);
+                        let whole = split_records(&pending);
+                        pending.drain(..whole.iter().map(Vec::len).sum::<usize>());
+                        let sub = log.substitute.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        whole.into_iter().flat_map(|r| sub.iter().find(|(h, _)| *h == r).map_or(r, |(_, f)| f.clone())).collect()
+                    }
+                };
+                if to.write_all(&out).is_err() {
                     break;
                 }
             }
         }
     }
+    let _ = to.write_all(&pending);
     log.close(dir);
     let _ = to.shutdown(Shutdown::Write);
 }
@@ -283,7 +359,7 @@ mod tests {
         log.push(Dir::Up, &rec(CONTENT_HANDSHAKE, &ch[3..]));
         log.push(Dir::Down, &rec(CONTENT_HANDSHAKE, &sh));
         log.push(Dir::Down, &rec(CONTENT_CHANGE_CIPHER_SPEC, &[1]));
-        let flight = vec![rec(23, b"ee+cert"), rec(23, b"cv+fin")];
+        let flight = [rec(23, b"ee+cert"), rec(23, b"cv+fin")];
         let response = vec![rec(23, b"r0"), rec(23, b"r1")];
         for r in flight.iter().chain(&response) {
             log.push(Dir::Down, r);

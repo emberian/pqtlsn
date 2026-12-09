@@ -58,7 +58,7 @@ fn full_session(engine: Engine) {
     assert!(session.key_consumed_everywhere());
     let m = SignedMessage::parse(&n.release.signed_message).unwrap();
     assert_eq!((m.engine, m.key_exchange), (engine, KeyExchange::SplitHybrid));
-    assert_eq!(n.release.signed_message[pqtlsn_mpc::quorum::SIGNED_HEADER_LEN - 1], KeyExchange::SplitHybrid.engine_byte(engine));
+    assert_eq!(n.release.signed_message[pqtlsn_mpc::quorum::ENGINE_BYTE], KeyExchange::SplitHybrid.engine_byte(engine));
     let v = Receipt::from_bytes(&Receipt::new(&n, session.seat_keys(), true).to_bytes()).unwrap().verify().unwrap();
     assert_eq!((v.engine, v.key_exchange, v.peek_resistant), (engine, KeyExchange::SplitHybrid, engine == Engine::Authenticated));
     println!("{}", session.report());

@@ -366,7 +366,17 @@ mod tests {
     }
 
     fn message(sid: u8, st: &Statement) -> Vec<u8> {
-        signed_message(&[sid; 32], 1, 1, Engine::Asymmetric, crate::split_hybrid::KeyExchange::Shared, &[[9; 32]], st)
+        signed_message(
+            &[sid; 32],
+            1,
+            1,
+            Engine::Asymmetric,
+            crate::split_hybrid::KeyExchange::Shared,
+            crate::relay::RequestBinding::Prover,
+            &[1],
+            &[[9; 32]],
+            st,
+        )
     }
 
     fn dir(tag: &str) -> PathBuf {

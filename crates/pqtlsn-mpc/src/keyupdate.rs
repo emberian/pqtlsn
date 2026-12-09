@@ -52,10 +52,17 @@
 //! computation, so the prover cannot move the switch either. A seat signs a request commitment
 //! over records it made or computed itself.
 //!
-//! In the quorum every seat holds `CATS_1`. A prover colluding with **one** seat can then send the
-//! server another tail than the seats signed. Without a relay (a seat on the path, which then reads
-//! the tail on the wire itself) the request's public part is therefore attested only against coalitions that
-//! include no seat; the credential stays private and the response guarantees are unchanged.
+//! In the quorum every seat holds `CATS_1`, so one corrupt seat could seal another tail. With the
+//! prover holding the connection, a prover colluding with that seat sends it; with seats relaying
+//! the connection, they form a chain (a TCP connection has one far end), and the seat at the
+//! server's end sends it by itself while every seat upstream signs the agreed tail it saw go by
+//! (`tests/realistic.rs`, `the_wire_seat_of_a_quorum_can_replace_the_tail`). Either way the
+//! request after the split rests on **one** seat. So a quorum runs the split only if its
+//! configuration names the seat holding the server connection
+//! ([`crate::session::Config::wire_seat`], [`crate::session::split_allowed`]), and every seat
+//! signs that name ([`crate::relay::RequestBinding::Seat`]): a verifier that will not trust one
+//! seat for the request refuses the receipt. The credential stays private and the response
+//! guarantees are unchanged.
 //!
 //! # What the seats and a relying party learn
 //!
@@ -76,7 +83,6 @@
 //! all later ones.
 
 use crate::circuit::Builder;
-use crate::gadgets;
 use crate::garble::{Handle, Output, Stage};
 use crate::session::Config;
 use pqtlsn_crypto::kdf::HashAlg;
@@ -209,20 +215,19 @@ pub fn tail_digest(sid: &[u8; 32], records: &[Vec<u8>]) -> [u8; 32] {
 /// (two of them keying the HMAC).
 #[must_use]
 pub fn key_update_stage(cfg: &Config, cats: &[Handle]) -> Stage {
-    let n = cfg.mode.parties();
+    let n = cfg.computing();
     let alg = cfg.suite.hash();
     let hl = alg.out_len();
     let mut b = Builder::new();
     let secret = b.carried(8 * hl);
-    // SHA-256: the Lean-emitted program `key_update_sha256.prog`, proved to output
-    // HKDF-Expand-Label(input, "traffic upd", "", 32) (`PqTlsn.Circuit.KeyUpdate.keyUpdate_eval`);
-    // SHA-384 composes the HMAC gadgets.
-    let next = if alg == HashAlg::Sha256 {
-        crate::xorand::Program::KeyUpdateSha256.prog().instantiate(&mut b, &secret)
-    } else {
-        let key = gadgets::hmac_key(&mut b, alg, &secret);
-        gadgets::hkdf_expand_label(&mut b, &key, "traffic upd", b"", hl)
+    // The Lean-emitted program `key_update_sha256.prog` / `key_update_sha384.prog`, proved to
+    // output HKDF-Expand-Label(input, "traffic upd", "", Hash.length)
+    // (`PqTlsn.Circuit.KeyUpdate.keyUpdate_eval`, `PqTlsn.Circuit.Stages384.keyUpdate384_eval`).
+    let program = match alg {
+        HashAlg::Sha256 => crate::xorand::Program::KeyUpdateSha256,
+        HashAlg::Sha384 => crate::xorand::Program::KeyUpdateSha384,
     };
+    let next = program.prog().instantiate(&mut b, &secret);
     let outputs = (1..n).map(|seat| Output { bits: next.clone(), to: vec![seat] }).collect();
     Stage {
         id: sha3_256_parts(&[b"pqtlsn/stage/key-update", &cfg.suite.id().to_be_bytes(), &[n as u8]]),

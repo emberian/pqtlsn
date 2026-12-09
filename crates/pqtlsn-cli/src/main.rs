@@ -185,6 +185,15 @@ enum Commands {
         /// `-n` and `-t` must match it. Without it the seats run in this process.
         #[arg(long)]
         roster: Option<String>,
+        /// The seats that compute with the prover, comma-separated seat indices (`1..=n`), at
+        /// least `t` of them; the others check what they are shown, hold a share and sign. Default:
+        /// seats `1..=t`. If a committee seat fails the session, run again naming another
+        /// committee: honest seats cannot tell who failed, the prover can route around it.
+        #[arg(long, value_delimiter = ',')]
+        committee: Vec<usize>,
+        /// Every seat computes (no committee): costlier, and any one seat can stop the session.
+        #[arg(long, conflicts_with = "committee")]
+        all_seats_compute: bool,
     },
     /// Print the ML-DSA-87 verification key (hex) of a key seed file, for a roster.
     NotaryKey {
@@ -384,6 +393,7 @@ fn notarize(
     disclose_response: bool,
     engine: Engine,
     key_exchange: KeyExchange,
+    committee: Option<&[usize]>,
     remote: Remote<'_>,
     out: &str,
 ) -> Result<(), String> {
@@ -406,6 +416,7 @@ fn notarize(
     cfg.max_request_len = request.len();
     cfg.engine = engine;
     cfg.key_exchange = key_exchange;
+    cfg.committee = committee.map(pqtlsn_mpc::session::Committee::new).transpose().map_err(|e| e.to_string())?;
     let started = std::time::Instant::now();
     let policy = FlightPolicy::web(url.host.clone(), now_unix());
     let mut session = match remote {
@@ -456,6 +467,10 @@ fn render(v: &Verified) -> serde_json::Value {
         "engine": format!("{:?}", v.engine),
         "key_exchange": format!("{:?}", v.key_exchange),
         "peek_resistant": v.peek_resistant,
+        "request_received_by_server": match v.request_binding {
+            pqtlsn_mpc::receipt::RequestBinding::Prover => "a prefix of the request records (the prover held the connection)".to_string(),
+            pqtlsn_mpc::receipt::RequestBinding::Seat(k) => format!("exactly the request records, on the word of seat {k}, which held the connection"),
+        },
         "seats": v.seats,
         "threshold": v.threshold,
         "signers": v.signers,
@@ -744,11 +759,30 @@ fn main() {
                 disclose_response,
                 engine.engine(),
                 kx,
+                None,
                 notary.as_deref().map_or(Remote::InProcess, Remote::Pair),
                 &out,
             )
         }
-        Commands::NotarizeQuorum { t, n, url, redact_header, headers, group, suite, disclose_response, out, roster } => {
+        Commands::NotarizeQuorum {
+            t,
+            n,
+            url,
+            redact_header,
+            headers,
+            group,
+            suite,
+            disclose_response,
+            out,
+            roster,
+            committee,
+            all_seats_compute,
+        } => {
+            let committee = match (all_seats_compute, committee.is_empty()) {
+                (true, _) => None,
+                (false, true) => Some((1..=usize::from(t)).collect::<Vec<_>>()),
+                (false, false) => Some(committee),
+            };
             match roster.as_deref().map(read_roster).transpose() {
                 Err(e) => Err(e),
                 Ok(Some(r)) if r.seats.len() != usize::from(n) || r.threshold != usize::from(t) => Err("-n and -t must match the roster".into()),
@@ -763,6 +797,7 @@ fn main() {
                     disclose_response,
                     Engine::Authenticated,
                     KeyExchange::Shared,
+                    committee.as_deref(),
                     r.as_ref().map_or(Remote::InProcess, Remote::Quorum),
                     &out,
                 ),

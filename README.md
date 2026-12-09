@@ -115,24 +115,26 @@ What it needs and what it gives:
   header are encrypted inside the computation; the client then sends a TLS 1.3 `KeyUpdate`; the next client
   key is derived inside the computation and goes to the notary, which encrypts the rest of the request (public
   anyway) in the clear. The cost no longer grows with the request: about 4 MB for a 10 kB prompt against 44 to
-  58 MB. It is sound for two parties. In a quorum the session currently allows it when the seats relay the
-  connection, but the one seat that holds the connection to the server could then replace the body by itself:
-  that mode trusts that seat, and is being restricted.
+  58 MB. It is sound for two parties. In a quorum every seat holds the next key, so the one seat at the
+  server's end of the connection could replace the body by itself: a quorum runs the split only if its
+  configuration names that seat (`Config::wire_seat`), and the receipt carries the name, so a verifier can
+  refuse to trust one seat for the request.
 
 ### Where the notary sits
 
 By default the prover holds the connection to the server and the seats see only what it relays; everything
-they accept is authenticated cryptographically. A notary can instead sit on the TCP path
-(`pqtlsn_mpc::relay`) and compare what the prover relays with its own log of the wire. That adds a physical
-binding under one assumption, that the prover does not control the notary's own connection to the server. A
-connection has one far end, so this describes one notary, not a quorum.
+they accept is authenticated cryptographically, but the prover can withhold the last request records, so the
+server received a prefix of them. One seat can instead hold the connection to the server (`pqtlsn_mpc::relay`,
+`Config::wire_seat`), log it, and check that exactly the agreed request records went up. That adds a physical
+binding under one assumption, that the prover does not control that seat's own connection to the server. A
+connection has one far end, so it rests on that one seat, whatever the quorum; the receipt names the seat.
 
 ## What a receipt says
 
 A receipt (`pqtlsn_mpc::receipt::Receipt`, byte format `pqtlsn-receipt/1`) carries the bytes the seats
-signed: the session, the quorum shape, the evaluation core and key-exchange mode, an optional application
-context fixed before key generation, and a statement with the server name, a time each seat checked against
-its own clock, the hello and handshake transcript hashes, the server handshake traffic secret, the
+signed: the session, the quorum shape, the evaluation core and key-exchange mode, the seat holding the server
+connection (or none), an optional application context fixed before key generation, and a statement with
+the server name, a time each seat checked against its own clock, the hello and handshake transcript hashes, the server handshake traffic secret, the
 certificate digest, a digest of the request as the seats saw it (public bytes, and where the hidden bytes are
 and of what class), hash chains over the request and response records by sequence number, and a commitment to
 the server application traffic secret. A seat signs only a statement equal to the one it computes itself.
@@ -140,9 +142,12 @@ the server application traffic secret. A seat signs only a statement equal to th
 under the verifier's own roots.
 
 It attests that a server holding the certified key for that name completed this handshake; that the request
-records are the only ones that can exist under the client key (or, with the key-update split, that the notary
-produced the rest); and that the response ciphertext was fixed before anyone on the prover's side could hold
-the server's key. It attests ciphertext: what the response said is known only if the prover discloses the
+records are the only ones that can exist under the client key (or, with the key-update split, that the seats
+produced the rest); of what the server received, a prefix of those records when the prover held the
+connection, or exactly those records on the word of the one seat that held it (the receipt says which); and
+that the response ciphertext was fixed before anyone on the prover's side could hold the server's key. No
+proper prefix of a request in the grammar is a complete HTTP request, so a server that received only a prefix
+answered an incomplete request, if at all. It attests ciphertext: what the response said is known only if the prover discloses the
 released secret, which the commitment then binds. The verifier reports whether the stream ended with the
 server's encrypted `close_notify` and whether the response is one whole HTTP message; it does not assume
 either. A receipt does not say the prover ran no other session; the context field and the values fixed

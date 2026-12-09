@@ -50,12 +50,10 @@ use pqtlsn_crypto::gf128;
 use pqtlsn_crypto::keccak::sha3_256_parts;
 use pqtlsn_crypto::keccak::Sponge;
 use pqtlsn_crypto::ot::aes_hash::GarbleHash;
-use pqtlsn_crypto::ot::hash::{hash4, tweak};
 use pqtlsn_crypto::rng::Prg;
 
 /// Default statistical security parameter of the bucketing ([`crate::session::Config::rho`]).
 pub const RHO: u32 = 40;
-const DOMAIN_LEAKY_AND: u32 = 0x4c41_4e44; // "LAND"
 
 /// `log2` of the probability that a cheater who leaked `k` of the `n * b` leaky triples (each leak
 /// costing a factor 1/2) owns a whole bucket after the random partition into `n` buckets of `b`:
@@ -69,11 +67,21 @@ fn bucket_failure_log2(n: usize, b: usize, k: usize) -> f64 {
 /// leaks gives the cheater a fully leaked bucket with probability above `2^-rho`. This is the
 /// "exact formula" behind Table 4 of Wang, Ranellucci, Katz, ePrint 2017/030 (`RHO = 40`: `B = 3`
 /// from about 280K triples, `B = 4` from 3.1K, `B = 5` from 320), which the bound reproduces
-/// (276,325, 3,044, 320); it replaces the coarser `ceil(RHO / log2 N) + 1`.
+/// (276,325, 3,044, 320).
 #[must_use]
 pub fn bucket_size(triples: usize, rho: u32) -> usize {
     let n = triples.max(2);
     (2usize..).find(|&b| (b..b + 256).all(|k| bucket_failure_log2(n, b, k) <= -f64::from(rho))).expect("some bucket size suffices")
+}
+
+/// The multi-party half-AND hash from the key holder `from` to `to` for the batch at `base`:
+/// [`GarbleHash`] (GKWY20 `H_S`, fixed-key AES), keyed per direction and batch like the two-party
+/// leaky AND. Triple `t` uses indices `2t` (the string) and `2t + 1` (the bit), each with the one
+/// key pair `K`, `K xor Delta_from`: naturally derived keys (GKWY20 Thm. 3), so `H(K xor Delta)`
+/// stays pseudorandom to the MAC holder.
+fn half_and_hash(sid: &[u8; 32], from: usize, to: usize, base: u64) -> GarbleHash {
+    let k = sha3_256_parts(&[b"pqtlsn/wrk-land/hash", sid, &(from as u32).to_le_bytes(), &(to as u32).to_le_bytes(), &base.to_le_bytes()]);
+    GarbleHash::new(u128::from_le_bytes(k[..16].try_into().unwrap()))
 }
 
 impl Party {
@@ -134,19 +142,18 @@ impl Party {
         let mut str_acc = vec![0u128; l];
         // As sender towards each peer: keyed by this party's key on the peer's x.
         for &p in &peers {
-            let sub = ((me as u32) << 16) | p as u32;
+            let h = half_and_hash(&self.sid, me, p, base);
             let mut c = vec![0u8; l];
             let mut u = vec![0u128; l];
             for t in 0..l {
                 let k = x.key(t, p);
-                let tw = tweak(DOMAIN_LEAKY_AND, sub, base + t as u64);
-                let h0 = hash4(k, 0, tw);
-                let h1 = hash4(k ^ delta, 0, tw);
-                let s = (h0[1] & 1) as u8;
-                c[t] = (h1[1] & 1) as u8 ^ s ^ y.bits[t];
-                u[t] = h1[0] ^ h0[0] ^ phi[t];
+                let i = 2 * t as u64;
+                let [h0, h0_bit, h1, h1_bit] = h.hash_n([k, k, k ^ delta, k ^ delta], [i, i + 1, i, i + 1]);
+                let s = (h0_bit & 1) as u8;
+                c[t] = (h1_bit & 1) as u8 ^ s ^ y.bits[t];
+                u[t] = h1 ^ h0 ^ phi[t];
                 bit_acc[t] ^= s;
-                str_acc[t] ^= h0[0];
+                str_acc[t] ^= h0;
             }
             let mut msg = pack_bits(&c);
             msg.extend_from_slice(&u128s_to_bytes(&u));
@@ -161,12 +168,14 @@ impl Party {
             }
             let c = unpack_bits(&msg[..nb], l)?;
             let u = bytes_to_u128s(&msg[nb..])?;
-            let sub = ((p as u32) << 16) | me as u32;
+            let h = half_and_hash(&self.sid, p, me, base);
             for t in 0..l {
-                let g = hash4(x.mac(t, p), 0, tweak(DOMAIN_LEAKY_AND, sub, base + t as u64));
+                let m = x.mac(t, p);
+                let i = 2 * t as u64;
+                let [g, g_bit] = h.hash_n([m, m], [i, i + 1]);
                 let xb = x.bits[t];
-                bit_acc[t] ^= (c[t] & xb) ^ (g[1] & 1) as u8;
-                str_acc[t] ^= g[0] ^ (u[t] & mask128(xb == 1));
+                bit_acc[t] ^= (c[t] & xb) ^ (g_bit & 1) as u8;
+                str_acc[t] ^= g ^ (u[t] & mask128(xb == 1));
             }
         }
         // Announce d = z xor r and turn r into the authenticated share of z.

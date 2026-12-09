@@ -2,7 +2,6 @@
 //! and depths of the session's stages (measurement):
 //! `cargo run --release -p pqtlsn-mpc --example asym_profile`
 
-use pqtlsn_crypto::ot::hash::{hash, tweak};
 use pqtlsn_crypto::rng::Prg;
 use pqtlsn_crypto::tls13::{CipherSuite, NamedGroup};
 use pqtlsn_mpc::circuit::{Circuit, Gate};
@@ -104,13 +103,7 @@ fn components() {
         let mut prg = Prg::from_os();
         // Hash rate.
         let n = 1_000_000u64;
-        let t = Instant::now();
         let mut acc = 0u128;
-        for i in 0..n {
-            acc ^= hash(acc ^ u128::from(i), tweak(1, 0, i));
-        }
-        let hr = n as f64 / t.elapsed().as_secs_f64();
-        println!("  ot::hash: {:.2} M hashes/s ({acc:x})", hr / 1e6);
         let gh = pqtlsn_crypto::ot::aes_hash::GarbleHash::new(5);
         let t = Instant::now();
         for i in 0..n {

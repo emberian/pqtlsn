@@ -1,7 +1,6 @@
 //! ChaCha20 (RFC 8439): the block function, the keystream, and the bare permutation.
 //!
-//! The permutation is also the core of [`crate::rng::Prg`] and of the correlation-robust hash in
-//! [`crate::ot::hash`].
+//! The permutation is also the core of [`crate::rng::Prg`].
 
 /// `"expand 32-byte k"`.
 pub const SIGMA: [u32; 4] = [0x6170_7865, 0x3320_646e, 0x7962_2d32, 0x6b20_6574];

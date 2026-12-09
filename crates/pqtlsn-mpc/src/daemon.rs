@@ -27,7 +27,7 @@
 //! the session id, which names the prover's key). A ticket from a payment system would bind cost
 //! to money instead of CPU; it needs that system, which this crate does not have.
 
-use crate::session::{Config, Engine, Mode};
+use crate::session::{Config, Engine};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -46,9 +46,9 @@ pub fn session_memory(cfg: &Config) -> usize {
         Engine::Asymmetric => (490 * MB, 12 << 10),
         _ => (900 * MB, 32 << 10),
     };
-    let seats = cfg.mode.seats();
-    // A seat's state grows with the number of peers its authenticated bits are MAC'd to.
-    let peers = if cfg.mode == Mode::TwoParty { 1 } else { seats };
+    // A seat's state grows with the number of peers its authenticated bits are MAC'd to: the
+    // other computing parties (a committee's, not the quorum's).
+    let peers = cfg.computing() - 1;
     (base + per_byte * cfg.max_request_len) * peers.max(1)
 }
 
@@ -274,6 +274,7 @@ pub fn puzzle_ok(sid: &[u8; 32], bits: u8, x: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session::Mode;
     use pqtlsn_crypto::tls13::{CipherSuite, NamedGroup};
 
     #[test]

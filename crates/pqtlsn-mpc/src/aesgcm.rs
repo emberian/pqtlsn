@@ -172,7 +172,7 @@ fn counter_block(nonce: &[Bit], counter: u32) -> Bits {
 /// (128 or 256 bits) and IV (96 bits); bytes flagged private in `classes` are the prover's inputs.
 #[must_use]
 pub fn request_stage(cfg: &Config, key_iv: &[Handle], seq: u64, inner: &[u8], classes: &[ByteClass]) -> Stage {
-    let n = cfg.mode.parties();
+    let n = cfg.computing();
     let key_len = key_bits(cfg.suite).expect("an AES suite");
     assert_eq!(key_iv.len(), key_len + 96);
     let mut b = Builder::new();
@@ -212,7 +212,7 @@ pub fn request_stage(cfg: &Config, key_iv: &[Handle], seq: u64, inner: &[u8], cl
 /// kept `H || E_K(J0)` of [`request_stage`], opened to every party.
 #[must_use]
 pub fn tag_stage(cfg: &Config, kept: &[Handle], seq: u64, aad: &[u8], ciphertext: &[u8]) -> Stage {
-    let n = cfg.mode.parties();
+    let n = cfg.computing();
     assert_eq!(kept.len(), 256);
     let mut b = Builder::new();
     let h = b.carried(128);

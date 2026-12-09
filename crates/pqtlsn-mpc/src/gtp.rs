@@ -65,7 +65,7 @@
 //!
 //! # Security statement
 //!
-//! Assumptions: the abit layer's (ML-KEM-1024 endemic base OT, IKNP with the KOS check, as stated
+//! Assumptions: the abit layer's (ML-KEM-1024 endemic base OT, IKNP with the SoftSpokenOT check, as stated
 //! in [`crate::abit`]; a party does not learn the other's `Delta`); three-halves privacy and
 //! authenticity (Rosulek-Roy, ePrint 2021/749, Thm. 3) for the randomized tweakable circular
 //! correlation robust hash [`pqtlsn_crypto::ot::rtccr`] (keyed AES as an ideal permutation, its
