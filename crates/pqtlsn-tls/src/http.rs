@@ -22,15 +22,9 @@ pub fn build_get_request(host: &str, path: &str, headers: &[(String, String)]) -
         return http("HTTPS URL path must be absolute");
     }
     reject_ctl("path", path)?;
-    let mut out =
-        format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: pqtlsn/0.1\r\nAccept: */*\r\n")
-            .into_bytes();
+    let mut out = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: pqtlsn/0.1\r\nAccept: */*\r\n").into_bytes();
     for (name, value) in headers {
-        if name.is_empty()
-            || !name
-                .bytes()
-                .all(|b| matches!(b, b'!'..=b'~') && b != b':' && b != b' ')
-        {
+        if name.is_empty() || !name.bytes().all(|b| matches!(b, b'!'..=b'~') && b != b':' && b != b' ') {
             return http("invalid HTTP header field name");
         }
         reject_ctl("HTTP header value", value)?;
@@ -50,14 +44,11 @@ fn parse_content_length(headers: &[(String, Vec<u8>)]) -> Result<Option<usize>> 
     let mut found = None;
     for (name, value) in headers {
         if name.eq_ignore_ascii_case("content-length") {
-            let text = std::str::from_utf8(value)
-                .map_err(|_| Error::Http("non-ASCII Content-Length".into()))?;
+            let text = std::str::from_utf8(value).map_err(|_| Error::Http("non-ASCII Content-Length".into()))?;
             if !text.bytes().all(|b| b.is_ascii_digit()) {
                 return http("non-numeric Content-Length");
             }
-            let n = text
-                .parse::<usize>()
-                .map_err(|_| Error::Http("Content-Length overflow".into()))?;
+            let n = text.parse::<usize>().map_err(|_| Error::Http("Content-Length overflow".into()))?;
             if found.replace(n).is_some_and(|old| old != n) {
                 return http("conflicting Content-Length headers");
             }
@@ -68,10 +59,7 @@ fn parse_content_length(headers: &[(String, Vec<u8>)]) -> Result<Option<usize>> 
 
 fn is_chunked(headers: &[(String, Vec<u8>)]) -> bool {
     headers.iter().any(|(n, v)| {
-        n.eq_ignore_ascii_case("transfer-encoding")
-            && String::from_utf8_lossy(v)
-                .split(',')
-                .any(|x| x.trim().eq_ignore_ascii_case("chunked"))
+        n.eq_ignore_ascii_case("transfer-encoding") && String::from_utf8_lossy(v).split(',').any(|x| x.trim().eq_ignore_ascii_case("chunked"))
     })
 }
 
@@ -81,29 +69,21 @@ fn parse_head(response: &[u8]) -> Result<Option<(usize, u16, String, Vec<(String
     };
     let head_len = pos + 4;
     let head = &response[..pos];
-    let text = std::str::from_utf8(head)
-        .map_err(|_| Error::Http("response head is not UTF-8/ASCII".into()))?;
+    let text = std::str::from_utf8(head).map_err(|_| Error::Http("response head is not UTF-8/ASCII".into()))?;
     let mut lines = text.split("\r\n");
-    let status = lines
-        .next()
-        .ok_or_else(|| Error::Http("empty response head".into()))?;
+    let status = lines.next().ok_or_else(|| Error::Http("empty response head".into()))?;
     let mut sp = status.splitn(3, ' ');
     if sp.next() != Some("HTTP/1.1") && !status.starts_with("HTTP/1.0 ") {
         return http("unsupported HTTP response version");
     }
-    let code = sp
-        .next()
-        .and_then(|s| s.parse::<u16>().ok())
-        .ok_or_else(|| Error::Http("malformed status line".into()))?;
+    let code = sp.next().and_then(|s| s.parse::<u16>().ok()).ok_or_else(|| Error::Http("malformed status line".into()))?;
     if !(100..=999).contains(&code) {
         return http("HTTP status code outside valid range");
     }
     let reason = sp.next().unwrap_or("").to_string();
     let mut headers = Vec::new();
     for line in lines {
-        let (name, value) = line
-            .split_once(':')
-            .ok_or_else(|| Error::Http("malformed response header line".into()))?;
+        let (name, value) = line.split_once(':').ok_or_else(|| Error::Http("malformed response header line".into()))?;
         if name.is_empty() {
             return http("empty response header name");
         }
@@ -119,17 +99,12 @@ fn decode_chunked(mut input: &[u8]) -> Result<Option<(Vec<u8>, usize)>> {
         let Some(line_end) = input.windows(2).position(|w| w == b"\r\n") else {
             return Ok(None);
         };
-        let line = std::str::from_utf8(&input[..line_end])
-            .map_err(|_| Error::Http("non-ASCII chunk size".into()))?;
+        let line = std::str::from_utf8(&input[..line_end]).map_err(|_| Error::Http("non-ASCII chunk size".into()))?;
         let size_text = line.split(';').next().unwrap_or("");
-        if size_text.is_empty()
-            || size_text.len() > 12
-            || !size_text.bytes().all(|b| b.is_ascii_hexdigit())
-        {
+        if size_text.is_empty() || size_text.len() > 12 || !size_text.bytes().all(|b| b.is_ascii_hexdigit()) {
             return http("malformed chunk size");
         }
-        let size = usize::from_str_radix(size_text, 16)
-            .map_err(|_| Error::Http("chunk size overflow".into()))?;
+        let size = usize::from_str_radix(size_text, 16).map_err(|_| Error::Http("chunk size overflow".into()))?;
         let after_line = line_end + 2;
         if size == 0 {
             // last-chunk is followed by an (empty) trailer section and a final CRLF; unlike a

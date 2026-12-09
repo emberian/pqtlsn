@@ -51,4 +51,3 @@ pub(crate) fn certificate<T>(why: impl Into<String>) -> Result<T> {
 pub(crate) fn http<T>(why: impl Into<String>) -> Result<T> {
     Err(Error::Http(why.into()))
 }
-

@@ -48,12 +48,7 @@ pub fn pki() -> TestPki {
     let leaf_key = KeyPair::generate_for(&PKCS_ED25519).unwrap();
     let leaf = CertificateParams::new(vec!["notary.test".to_string()]).unwrap().signed_by(&leaf_key, &issuer).unwrap();
     let other = CertificateParams::new(vec!["elsewhere.test".to_string()]).unwrap().signed_by(&leaf_key, &issuer).unwrap();
-    TestPki {
-        root_der: root.der().to_vec(),
-        chain: vec![leaf.der().to_vec()],
-        other_chain: vec![other.der().to_vec()],
-        leaf_key,
-    }
+    TestPki { root_der: root.der().to_vec(), chain: vec![leaf.der().to_vec()], other_chain: vec![other.der().to_vec()], leaf_key }
 }
 
 pub const RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 14\r\nConnection: close\r\n\r\n{\"balance\":42}";

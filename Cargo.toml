@@ -13,6 +13,16 @@ edition = "2021"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/emberian/pqtlsn"
 
+# Lints the whole workspace takes from clippy's defaults, with two exceptions:
+# * needless_range_loop: the cryptographic loops index several parallel arrays (shares, MACs, keys)
+#   by one position; `zip` chains of four arrays read worse and check nothing more.
+# * type_complexity: protocol functions return tuples of their outputs by design.
+# * single_range_in_vec_init: private request ranges are slices of ranges, often of one.
+[workspace.lints.clippy]
+needless_range_loop = "allow"
+type_complexity = "allow"
+single_range_in_vec_init = "allow"
+
 [workspace.dependencies]
 zeroize = { version = "1.8", default-features = false, features = ["alloc"] }
 getrandom = "0.2"

@@ -351,7 +351,8 @@ fn get_u128(b: &[u8]) -> u128 {
     u128::from_le_bytes(b[..16].try_into().unwrap())
 }
 
-/// Deliberate deviations of a corrupted sender, for tests.
+/// Deliberate deviations of a corrupted sender, for tests. Injected only with
+/// `FerretSender::inject_fault`, which exists under `cfg(test)` or the `fault-injection` feature.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum SenderFault {
     #[default]
@@ -465,8 +466,8 @@ pub struct FerretSender {
     pending: Option<SenderPending>,
     /// Worker threads for the trees, the check and the expansion.
     pub threads: usize,
-    /// Test hook: a deviation to commit in the next iteration.
-    pub fault: SenderFault,
+    /// Test hook: a deviation to commit in the next iteration (`FerretSender::inject_fault`).
+    fault: SenderFault,
 }
 
 impl Drop for FerretSender {
@@ -480,6 +481,12 @@ impl Drop for FerretSender {
 }
 
 impl FerretSender {
+    /// Commit `fault` in the next iteration. For tests that show the receiver aborting.
+    #[cfg(any(test, feature = "fault-injection"))]
+    pub fn inject_fault(&mut self, fault: SenderFault) {
+        self.fault = fault;
+    }
+
     /// From `base` keys of COTs under `delta` (the receiver holds the matching bits and MACs).
     #[must_use]
     pub fn new(delta: u128, sid: [u8; 32], base: Vec<u128>) -> Self {
@@ -774,7 +781,7 @@ mod tests {
     fn faulty(fault: SenderFault, seed: u8) -> Result<(Vec<u128>, Vec<u8>, Vec<u128>), OtError> {
         let mut prg = Prg::new(&[seed; 32], 0);
         let (mut s, mut r) = pair(&TINY, &mut prg);
-        s.fault = fault;
+        s.inject_fault(fault);
         iterate(&mut s, &mut r, &TINY, TINY.base(), &mut prg)
     }
 
@@ -807,7 +814,7 @@ mod tests {
             let mut prg = Prg::new(&[100 + seed; 32], 0);
             let (mut s, mut r) = pair(&TINY, &mut prg);
             let r_bit = r.bits[TINY.k + 3] & 1; // tree 0, level index 3
-            s.fault = SenderFault::OneLevelMessage { level: 3, side: 0 };
+            s.inject_fault(SenderFault::OneLevelMessage { level: 3, side: 0 });
             let res = iterate(&mut s, &mut r, &TINY, TINY.base(), &mut prg);
             // The receiver unmasks side r: the corrupted side 0 is used iff r = 0.
             if r_bit == 0 {

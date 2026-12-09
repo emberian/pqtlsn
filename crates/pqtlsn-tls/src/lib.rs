@@ -15,6 +15,44 @@
 //! [`pqtlsn_crypto::tls13`], and the client that holds key material is a
 //! `pqtlsn_mpc::session::HandshakeEngine` (a multi-party session, or `pqtlsn_mpc::clear::ClearEngine`
 //! for one ordinary client), driven over a socket by `pqtlsn_mpc::notarize::notarize`.
+//!
+//! # Example
+//!
+//! The check every party runs on the hellos before any secret computation: the `ClientHello`
+//! must carry exactly the key share the parties generated, for the name being notarized.
+//!
+//! ```
+//! use pqtlsn_crypto::tls13::{CipherSuite, NamedGroup};
+//! use pqtlsn_tls::flight::{build_client_hello, check_hellos};
+//! use pqtlsn_tls::wire::*;
+//!
+//! let group = NamedGroup::MlKem1024;
+//! let suite = CipherSuite::ChaCha20Poly1305Sha256;
+//! let share = vec![7u8; group.client_share_len()]; // the jointly generated encapsulation key
+//! let ch = build_client_hello("example.com", group, &share, &[1; 32], &[2; 32], &[b"http/1.1".to_vec()], &[suite])?;
+//!
+//! // A ServerHello answering it in the same group and suite (the ciphertext here is filler).
+//! let mut body = vec![3, 3];
+//! body.extend_from_slice(&[9; 32]);
+//! encode_vec8(&mut body, &[2; 32]);
+//! body.extend_from_slice(&suite.id().to_be_bytes());
+//! body.push(0);
+//! let mut exts = EXT_SUPPORTED_VERSIONS.to_be_bytes().to_vec();
+//! exts.extend_from_slice(&[0, 2, 3, 4]);
+//! let mut ks = group.id().to_be_bytes().to_vec();
+//! encode_vec16(&mut ks, &vec![5; group.server_share_len()]);
+//! exts.extend_from_slice(&EXT_KEY_SHARE.to_be_bytes());
+//! encode_vec16(&mut exts, &ks);
+//! encode_vec16(&mut body, &exts);
+//! let sh = handshake_message(HS_SERVER_HELLO, &body);
+//!
+//! let binding = check_hellos(&ch, &sh, group, &share, "example.com", &[suite])?;
+//! assert_eq!(binding.transcript, [ch.clone(), sh.clone()].concat());
+//! // Another share, or another name, is refused.
+//! assert!(check_hellos(&ch, &sh, group, &vec![8u8; share.len()], "example.com", &[suite]).is_err());
+//! assert!(check_hellos(&ch, &sh, group, &share, "example.org", &[suite]).is_err());
+//! # Ok::<(), pqtlsn_tls::Error>(())
+//! ```
 #![forbid(unsafe_code)]
 
 pub mod error;

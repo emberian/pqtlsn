@@ -50,7 +50,7 @@ fn keyed(group: NamedGroup, fault: Fault) -> (Session, Vec<u8>) {
     let (_, policy) = test_pki();
     let mut s = Session::unprepared(cfg(group), policy).unwrap();
     s.setup().unwrap();
-    s.parties[0].party.fault = fault;
+    s.parties[0].party.inject_fault(fault);
     let share = s.client_key_share().unwrap();
     (s, share)
 }
@@ -172,7 +172,7 @@ fn a_flight_shown_differently_to_the_seat_is_refused() {
         reader.push_record(&r).unwrap();
         flight.push(r.encode());
     }
-    session.parties[0].party.fault = Fault::RelayTamper;
+    session.parties[0].party.inject_fault(Fault::RelayTamper);
     let phases = session.phases.len();
     assert!(matches!(session.server_flight(&flight).unwrap_err(), MpcError::Cheat { check: Check::Broadcast, .. }));
     assert_eq!(session.last_errors[1], Some(MpcError::Cheat { check: Check::Broadcast, peer: Some(0) }));
@@ -210,7 +210,7 @@ fn a_deviating_party_aborts_the_handshake() {
         s.setup().unwrap();
         let share = s.client_key_share().unwrap();
         let (ch, sh) = hellos(group, &share);
-        s.parties[cheater].party.fault = fault;
+        s.parties[cheater].party.inject_fault(fault);
         assert_eq!(s.handshake(&ch, &sh).unwrap_err(), MpcError::Cheat { check, peer: Some(cheater) }, "{fault:?}");
         assert!(s.key_consumed_everywhere());
         assert!(s.application_keys().is_err());
@@ -223,7 +223,7 @@ fn a_bad_triple_aborts_preprocessing() {
     let _g = serial();
     let (_, policy) = test_pki();
     let mut session = Session::unprepared(cfg(NamedGroup::MlKem768), policy).unwrap();
-    session.parties[1].party.fault = Fault::TripleShare;
+    session.parties[1].party.inject_fault(Fault::TripleShare);
     assert_eq!(session.prepare().unwrap_err(), MpcError::Cheat { check: Check::Triple, peer: None });
     assert_eq!(session.pool(), (0, 0));
 }

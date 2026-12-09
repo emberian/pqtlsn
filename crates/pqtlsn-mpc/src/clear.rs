@@ -5,7 +5,9 @@
 //! hello and flight checks as each MPC party.
 
 use crate::error::{MpcError, Result};
-use crate::quorum::{cert_chain_digest, extend_request_commitment, response_commitment, sats_commitment, unix_now, Release, Statement, STATEMENT_TIME_SKEW};
+use crate::quorum::{
+    cert_chain_digest, extend_request_commitment, response_commitment, sats_commitment, unix_now, Release, Statement, STATEMENT_TIME_SKEW,
+};
 use crate::session::{FlightOutcome, HandshakeEngine, HandshakeSecrets};
 use pqtlsn_crypto::mlkem::{DecapsKey, ML_KEM_1024, ML_KEM_768};
 use pqtlsn_crypto::rng::Prg;
@@ -110,7 +112,7 @@ impl HandshakeEngine for ClearEngine {
         }
         let (dk, x) = self.key.take().ok_or(MpcError::KeyShareConsumed)?;
         let binding = check_hellos(client_hello, server_hello, self.group, &self.client_share, &self.policy.server_name, &[self.suite])
-        .map_err(|_| MpcError::Refused("the hellos do not bind the client key share"))?;
+            .map_err(|_| MpcError::Refused("the hellos do not bind the client key share"))?;
         let alg = self.suite.hash();
         let server_key_share = &binding.server_share;
         let ct_len = dk.params().ct_len();
@@ -182,7 +184,8 @@ impl HandshakeEngine for ClearEngine {
         if private.iter().any(|r| r.end > plaintext.len() || r.start > r.end) {
             return Err(MpcError::Protocol("private range outside the plaintext"));
         }
-        let record = keys.seal(self.seq, CONTENT_APPLICATION_DATA, plaintext).map_err(|_| MpcError::Protocol("request too long for one record"))?.encode();
+        let record =
+            keys.seal(self.seq, CONTENT_APPLICATION_DATA, plaintext).map_err(|_| MpcError::Protocol("request too long for one record"))?.encode();
         self.seq += 1;
         self.request_commit = extend_request_commitment(&self.request_commit, &record);
         Ok(record)

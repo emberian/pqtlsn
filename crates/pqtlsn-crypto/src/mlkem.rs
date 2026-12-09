@@ -95,7 +95,7 @@ impl std::error::Error for MlKemError {}
 
 const QQ: u32 = Q as u32;
 /// `ceil(2^36 / q)`: `(n * DIV_M) >> 36 == n / q` exactly for all `n < 2^24`.
-const DIV_M: u64 = ((1u64 << 36) + (Q as u64 - 1)) / Q as u64;
+const DIV_M: u64 = (1u64 << 36).div_ceil(Q as u64);
 
 #[inline(always)]
 const fn div_q(n: u32) -> u32 {
@@ -405,7 +405,6 @@ fn kpke_encrypt(params: &Params, ek: &[u8], m: &[u8; 32], r: &[u8; 32], ct: &mut
 }
 
 /// The decompressed ciphertext `(NTT(u), v)`.
-#[must_use]
 pub fn parse_ciphertext(params: &Params, ct: &[u8]) -> Result<(Vec<Poly>, Poly), MlKemError> {
     if ct.len() != params.ct_len() {
         return Err(MlKemError::Length);

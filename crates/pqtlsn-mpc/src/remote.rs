@@ -323,7 +323,7 @@ mod tests {
         assert!(parse_opcode(&[9, b'a']).is_err());
         let text = b"GET / HTTP/1.1\r\nAuthorization: \0\0\0\0\r\n\r\n".to_vec();
         let r = 31..35;
-        let enc = encode_request(&text, &[r.clone()]);
+        let enc = encode_request(&text, std::slice::from_ref(&r));
         assert_eq!(decode_request(&enc).unwrap(), (text.clone(), vec![r]));
         // A private range over bytes the notary can read, or out of bounds, is refused.
         assert!(decode_request(&encode_request(&text, &[0..3])).is_err());

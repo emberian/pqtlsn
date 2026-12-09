@@ -11,6 +11,8 @@ use pqtlsn_crypto::rng::Prg;
 use std::sync::Arc;
 
 /// A deliberate deviation, for tests that show honest parties abort before any output opens.
+/// Injected only with `Party::inject_fault`, which exists under `cfg(test)` or the
+/// `fault-injection` feature; otherwise every party's fault is `None`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Fault {
     #[default]
@@ -62,7 +64,7 @@ pub struct Party {
     pub wires: Wires,
     /// Largest number of AND triples produced per preprocessing batch.
     pub triple_batch: usize,
-    pub fault: Fault,
+    pub(crate) fault: Fault,
 }
 
 /// `SHA3-256(tag || sid || party || len || data || salt)`.
@@ -163,6 +165,12 @@ pub fn local_parties(n: usize) -> (Vec<Party>, Arc<Stats>) {
 }
 
 impl Party {
+    /// Make this party deviate as `fault` says. For tests.
+    #[cfg(any(test, feature = "fault-injection"))]
+    pub fn inject_fault(&mut self, fault: Fault) {
+        self.fault = fault;
+    }
+
     /// A party on `net` (in process or TCP) with fresh randomness and the agreed session id.
     #[must_use]
     pub fn new(net: Net, sid: [u8; 32]) -> Self {
@@ -234,7 +242,7 @@ pub fn all_ok<T>(results: Vec<Result<T>>) -> Result<Vec<T>> {
     let worst = results.iter().filter_map(|r| r.as_ref().err()).min_by_key(|e| rank(e)).cloned();
     match worst {
         Some(e) => Err(e),
-        None => Ok(results.into_iter().map(|r| r.ok().expect("checked")).collect()),
+        None => Ok(results.into_iter().map(|r| r.expect("checked")).collect()),
     }
 }
 

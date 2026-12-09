@@ -428,7 +428,13 @@ impl Drop for ServerFlight {
 
 /// Verify a complete flight given as raw records: the server `Finished` must arrive in the last
 /// record that is not a compatibility `change_cipher_spec`, and nothing may follow it.
-pub fn verify_flight(policy: &FlightPolicy, suite: CipherSuite, server_handshake_traffic_secret: &[u8], transcript: Vec<u8>, records: &[Vec<u8>]) -> Result<VerifiedFlight> {
+pub fn verify_flight(
+    policy: &FlightPolicy,
+    suite: CipherSuite,
+    server_handshake_traffic_secret: &[u8],
+    transcript: Vec<u8>,
+    records: &[Vec<u8>],
+) -> Result<VerifiedFlight> {
     let mut f = ServerFlight::new(policy, suite, server_handshake_traffic_secret, transcript)?;
     for raw in records {
         f.push_record(&parse_record(raw)?)?;
@@ -443,7 +449,16 @@ mod tests {
     const SHARE: [u8; 1568] = [7; 1568];
 
     fn ch_with(exts_patch: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
-        let mut m = build_client_hello("host.test", NamedGroup::MlKem1024, &SHARE, &[1; 32], &[2; 32], &[b"http/1.1".to_vec()], &[CipherSuite::ChaCha20Poly1305Sha256]).unwrap();
+        let mut m = build_client_hello(
+            "host.test",
+            NamedGroup::MlKem1024,
+            &SHARE,
+            &[1; 32],
+            &[2; 32],
+            &[b"http/1.1".to_vec()],
+            &[CipherSuite::ChaCha20Poly1305Sha256],
+        )
+        .unwrap();
         exts_patch(&mut m);
         m
     }
@@ -496,7 +511,16 @@ mod tests {
         // a short share: each refused.
         let mut other = SHARE;
         other[0] ^= 1;
-        let ch_other = build_client_hello("host.test", NamedGroup::MlKem1024, &other, &[1; 32], &[2; 32], &[b"http/1.1".to_vec()], &[CipherSuite::ChaCha20Poly1305Sha256]).unwrap();
+        let ch_other = build_client_hello(
+            "host.test",
+            NamedGroup::MlKem1024,
+            &other,
+            &[1; 32],
+            &[2; 32],
+            &[b"http/1.1".to_vec()],
+            &[CipherSuite::ChaCha20Poly1305Sha256],
+        )
+        .unwrap();
         assert!(check(&ch_other, &good, "host.test").is_err());
         assert!(check(&ch, &good, "other.test").is_err());
         assert!(check(&ch, &sh(0x0202, 0x1303, &[3; 32], 1568), "host.test").is_err());

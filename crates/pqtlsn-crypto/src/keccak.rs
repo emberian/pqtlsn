@@ -70,7 +70,7 @@ impl Sponge {
         assert!(!self.squeezing, "absorb after squeeze");
         // Whole lanes when aligned.
         while !data.is_empty() {
-            if self.pos % 8 == 0 && data.len() >= 8 && self.rate - self.pos >= 8 {
+            if self.pos.is_multiple_of(8) && data.len() >= 8 && self.rate - self.pos >= 8 {
                 self.state[self.pos / 8] ^= u64::from_le_bytes(data[..8].try_into().unwrap());
                 self.pos += 8;
                 data = &data[8..];

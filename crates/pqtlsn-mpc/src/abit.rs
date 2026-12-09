@@ -35,7 +35,9 @@ use pqtlsn_crypto::keccak::Sponge;
 use pqtlsn_crypto::keccak::sha3_256_parts;
 use pqtlsn_crypto::ot::base::{sender_respond, BaseOtReceiver};
 use pqtlsn_crypto::ot::ext::{self, CotReceiver, CotSender, CHECK_BITS, KAPPA};
-use pqtlsn_crypto::ot::ferret::{self, FerretReceiver, FerretSender, SenderFault};
+#[cfg(any(test, feature = "fault-injection"))]
+use pqtlsn_crypto::ot::ferret::SenderFault;
+use pqtlsn_crypto::ot::ferret::{self, FerretReceiver, FerretSender};
 use pqtlsn_crypto::rng::Prg;
 
 /// One party's shares of a vector of authenticated bits.
@@ -406,8 +408,9 @@ impl Party {
             chi_seeds[p] = self.prg.seed();
             let mut sender = FerretSender::new(delta, ferret_sid(&self.sid, me, p), keys[..m].to_vec());
             sender.threads = ferret_threads(self.n());
+            #[cfg(any(test, feature = "fault-injection"))]
             if self.fault == Fault::SilentOtTree {
-                sender.fault = SenderFault::BothLevelMessages { level: 0 };
+                sender.inject_fault(SenderFault::BothLevelMessages { level: 0 });
             }
             let mut msg = chi_seeds[p].to_vec();
             msg.extend_from_slice(&sender.round1(&ferret::SETUP, keep, &mut self.prg));
@@ -479,8 +482,9 @@ impl Party {
         // As sender: the first trees.
         for &p in &peers {
             let sender = self.pre.cot_send[p].as_mut().ok_or(MpcError::Protocol("setup_ot first"))?;
+            #[cfg(any(test, feature = "fault-injection"))]
             if self.fault == Fault::SilentOtTree {
-                sender.fault = SenderFault::BothLevelMessages { level: 3 };
+                sender.inject_fault(SenderFault::BothLevelMessages { level: 3 });
             }
             let msg = sender.round1(&p_main, keep, &mut self.prg);
             self.net.send(p, msg)?;

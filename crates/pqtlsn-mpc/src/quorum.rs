@@ -49,8 +49,9 @@ pub fn sats_commitment(sats: &[u8]) -> [u8; 32] {
 
 /// What the notary seats attest. Every field is a value each seat computed itself.
 ///
-/// The transcript fields are what a later proof about record contents needs (the shape panzk's
-/// `zktls` session notary signs): a proof that some handshake secret derives `SHTS` under
+/// The transcript fields are what a later proof about record contents needs (the fields a zkTLS
+/// session notary signs over a record: server name, both transcript hashes, SHTS, the record's
+/// sequence number and `H(aad, ciphertext, tag)`): a proof that some handshake secret derives `SHTS` under
 /// `hello_hash` and, through the master secret and `handshake_hash`, the key and nonce under
 /// which a committed record opens. Nothing in this repository proves such a statement; the
 /// receipt only carries what one would start from.
@@ -218,7 +219,7 @@ pub const SIGNED_HEADER_LEN: usize = 37;
 /// The byte string a seat signs: the session, the quorum shape, the engine, every seat's share
 /// commitment, and the statement. The seat writes the engine from its own configuration: the two
 /// engines do not give the same guarantee (see [`crate::session::Engine`]), and a verifier that
-/// needs peek resistance reads it with [`signed_engine`] and refuses [`Engine::Asymmetric`].
+/// needs peek resistance reads it with [`SignedMessage::parse`] and refuses [`Engine::Asymmetric`].
 #[must_use]
 pub fn signed_message(sid: &[u8; 32], seats: usize, threshold: usize, engine: Engine, share_commitments: &[[u8; 32]], statement: &Statement) -> Vec<u8> {
     let mut v = Vec::with_capacity(SIGNED_HEADER_LEN + 32 * share_commitments.len() + 100);
@@ -304,7 +305,7 @@ fn encode_signatures(receipts: &[SeatSignature]) -> Vec<u8> {
 
 fn decode_signatures(b: &[u8]) -> Result<Vec<SeatSignature>> {
     let item = 2 + mldsa::SIG_LEN;
-    if b.len() % item != 0 {
+    if !b.len().is_multiple_of(item) {
         return Err(MpcError::Malformed("quorum certificate"));
     }
     Ok(b.chunks_exact(item)

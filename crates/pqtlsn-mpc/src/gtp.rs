@@ -123,7 +123,8 @@ pub const PROVER: usize = 0;
 /// The evaluator and verifier.
 pub const NOTARY: usize = 1;
 
-/// A deliberate deviation, for tests that show the honest side refusing.
+/// A deliberate deviation, for tests that show the honest side refusing. Injected only with
+/// `Gtp::inject_fault`, under `cfg(test)` or the `fault-injection` feature.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum GtpFault {
     #[default]
@@ -229,9 +230,9 @@ pub struct Gtp {
     labels: Vec<u128>,
     records: Vec<Record>,
     phase: Phase,
-    pub fault: GtpFault,
+    pub(crate) fault: GtpFault,
     /// The stage (counted from zero) at which a stage-level fault applies.
-    pub fault_stage: usize,
+    pub(crate) fault_stage: usize,
 }
 
 impl Default for Gtp {
@@ -271,6 +272,13 @@ fn label_digest(labels: impl Iterator<Item = u128>) -> [u8; 32] {
 }
 
 impl Gtp {
+    /// Make this side deviate as `fault` says, at stage `stage` for stage-level faults. For tests.
+    #[cfg(any(test, feature = "fault-injection"))]
+    pub fn inject_fault(&mut self, fault: GtpFault, stage: usize) {
+        self.fault = fault;
+        self.fault_stage = stage;
+    }
+
     #[must_use]
     pub fn new() -> Self {
         Self { labels: Vec::new(), records: Vec::new(), phase: Phase::Session, fault: GtpFault::None, fault_stage: 0 }

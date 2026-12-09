@@ -16,9 +16,9 @@ numbers change daily. Do not rely on it for anything of value.**
 | Crate | Content |
 |---|---|
 | `pqtlsn-crypto` | ML-KEM-768/1024 (FIPS 203) with additive key-share helpers, ML-DSA-87 (via `fips204`), SHA-2, SHA-3, HKDF, the RFC 8446 key schedule, ChaCha20-Poly1305, AES-GCM, X25519 and Wei25519, Masny-Rindal base OT over ML-KEM-1024's K-PKE, OT extension |
-| `pqtlsn-mpc` | The shared TLS client: key generation, decapsulation and key schedule on shares, request encryption with prover-private bytes, deferred release, receipts. Two evaluation engines behind one trait (below) |
-| `pqtlsn-tls` | A TLS 1.3 client (records, handshake messages, WebPKI verification, HTTP/1.1) that drives an engine |
-| `pqtlsn-cli` | `pqtlsn probe`, `notarize-2pc`, `notarize-quorum`, `verify` |
+| `pqtlsn-mpc` | The shared TLS client: key generation, decapsulation and key schedule on shares, request encryption with prover-private bytes, deferred release. Two evaluation engines behind one trait, `HandshakeEngine` (below), and a one-party `ClearEngine` behind the same trait; the driver that runs any of them against a server over TCP (`notarize`); the prover and notary in separate processes (`remote`); receipts and their verifier (`receipt`) |
+| `pqtlsn-tls` | What every party checks about a TLS 1.3 handshake it helps complete: the hello binding, the encrypted server flight, WebPKI; records and handshake messages; the HTTP/1.1 request. It holds no key material |
+| `pqtlsn-cli` | `pqtlsn probe`, `notarize-2pc` (in-process or `--notary host:port`), `notary-serve`, `notarize-quorum`, `verify` |
 | `lean/` | Lean 4: circuits as XOR-AND rows with theorems that the emitted circuit computes its specification (SHA-256 compression so far), and the arithmetic of the rounded ML-KEM decode |
 
 ## Two engines
@@ -59,8 +59,8 @@ measurements.
 ## Measured
 
 The authenticated engine, all parties as threads of one process on one laptop, sealed links, live
-servers, single runs (`pqtlsn notarize-2pc` / `notarize-quorum`, ChaCha20-Poly1305; see the reports
-in the coordination directory for the per-phase tables):
+servers, single runs (`pqtlsn notarize-2pc` / `notarize-quorum`, ChaCha20-Poly1305; each command prints
+its per-phase table):
 
 | run | offline (preprocessing) | online | online rounds | total wall |
 |---|---|---|---|---|
@@ -75,6 +75,15 @@ memory with every party in one process: 3.0 GB (2PC), 6.5 GB (2-of-3).
 Our claim, stated narrowly: ML-KEM decapsulation with a secret-shared key, against a stock TLS 1.3
 server, implemented and measured, for two parties and for a `(t, N)` quorum.
 
+## Receipts
+
+A receipt (`pqtlsn_mpc::receipt::Receipt`, byte format `pqtlsn-receipt/1`) carries the bytes the seats
+signed: the session, the quorum shape, the engine, and a statement with the server name, a time each seat
+checked against its own clock, the hello and handshake transcript hashes, the server handshake traffic
+secret, the certificate digest, hash chains over the request and response records by sequence number,
+and a commitment to the server application traffic secret. A seat signs only a statement equal to the
+one it computes itself. `pqtlsn verify receipt.pqtlsn --pin <seat key digest>` checks it.
+
 ## Known limits
 
 - The server is authenticated by its WebPKI certificate, which today is almost always a classical
@@ -82,7 +91,11 @@ server, implemented and measured, for two parties and for a `(t, N)` quorum.
 - The X25519 half of the hybrid group and the Poly1305 key shares use passively secure multiplication; an
   active cheater can learn one selective-failure bit per session about a single-use value.
 - Silent OT adds a learning-parity-with-noise assumption.
-- Parties currently run as threads in one process; there is no network transport between them yet.
+- In the quorum mode every party runs in one process; only the two-party mode can put the notary in
+  another process (`pqtlsn notary-serve`, `pqtlsn notarize-2pc --notary host:port`).
+- A receipt attests ciphertext. It says what the response was only if the prover discloses the
+  released secret, and that the response is complete only if its last record is the server's
+  encrypted `close_notify` (see `pqtlsn_mpc::receipt` for exactly what is and is not attested).
 - Request encryption inside the computation exists only for `TLS_CHACHA20_POLY1305_SHA256`.
 
 ## Build
@@ -92,3 +105,7 @@ cargo build --release
 cargo run --release -p pqtlsn-cli -- probe www.google.com:443
 cd lean && lake build
 ```
+
+## License
+
+MIT or Apache-2.0, at your option (`LICENSE-MIT`, `LICENSE-APACHE`).

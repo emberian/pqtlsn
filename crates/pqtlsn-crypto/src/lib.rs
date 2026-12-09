@@ -50,7 +50,7 @@ pub fn hex(bytes: &[u8]) -> String {
 /// Bytes of a hex string; panics on a malformed one (test vectors and constants only).
 pub fn unhex(s: &str) -> Vec<u8> {
     let s: Vec<u8> = s.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-    assert!(s.len() % 2 == 0, "odd hex length");
+    assert!(s.len().is_multiple_of(2), "odd hex length");
     let v = |c: u8| match c {
         b'0'..=b'9' => c - b'0',
         b'a'..=b'f' => c - b'a' + 10,

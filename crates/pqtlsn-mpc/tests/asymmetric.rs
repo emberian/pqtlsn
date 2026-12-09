@@ -271,8 +271,7 @@ fn refused_after_the_session(fault: GtpFault, stage: usize) {
     let (pki, policy) = test_pki();
     let mut session = Session::new(asymmetric(NamedGroup::MlKem1024), policy).unwrap();
     let g = session.parties[PROVER].gtp.as_mut().unwrap();
-    g.fault = fault;
-    g.fault_stage = stage;
+    g.inject_fault(fault, stage);
     let (r, seen) = run_against_test_server(&mut session, pki, ServerFault::None, REQUEST, &[bearer_range()]);
     assert_eq!(seen.request, REQUEST, "{fault:?}: the TLS session itself succeeded");
     assert!(r.is_err(), "{fault:?}: no receipt");
@@ -300,7 +299,7 @@ fn asymmetric_notary_opening_a_wrong_share_is_refused() {
     let _g = serial();
     let (pki, policy) = test_pki();
     let mut session = Session::new(asymmetric(NamedGroup::MlKem1024), policy).unwrap();
-    session.parties[NOTARY].gtp.as_mut().unwrap().fault = GtpFault::NotaryWrongReveal;
+    session.parties[NOTARY].gtp.as_mut().unwrap().inject_fault(GtpFault::NotaryWrongReveal, 0);
     let (r, _) = run_against_test_server(&mut session, pki, ServerFault::None, REQUEST, &[bearer_range()]);
     assert!(r.is_err());
     assert_eq!(session.last_errors[PROVER], Some(MpcError::Cheat { check: Check::Label, peer: Some(NOTARY) }));
@@ -380,7 +379,7 @@ fn remote_pair_serves_two_sessions_on_one_setup() {
         };
         assert_eq!(seen.request, REQUEST, "session {round}");
         assert_eq!(n.release.server_application_traffic_secret, seen.sats, "session {round}");
-        verify_release(&[key.clone()], 1, &n.release).unwrap();
+        verify_release(std::slice::from_ref(&key), 1, &n.release).unwrap();
         sids.push(n.release.signed_message[..32].to_vec());
         let names: Vec<&str> = session.phases.iter().map(|p| p.name).collect();
         assert_eq!(names.contains(&"base-ot"), round == 0, "{names:?}");

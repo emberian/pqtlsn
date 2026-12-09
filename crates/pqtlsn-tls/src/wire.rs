@@ -35,8 +35,8 @@ pub const TLS13_VERSION: u16 = 0x0304;
 
 /// The `ServerHello.random` value which RFC 8446 uses to signal HelloRetryRequest.
 pub const HELLO_RETRY_REQUEST_RANDOM: [u8; 32] = [
-    0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8, 0x91,
-    0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e, 0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c,
+    0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8, 0x91, 0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e,
+    0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c,
 ];
 
 /// Five-byte TLS record header.
@@ -49,13 +49,7 @@ pub struct RecordHeader {
 
 impl RecordHeader {
     pub fn encode(self) -> [u8; 5] {
-        [
-            self.content_type,
-            (self.legacy_version >> 8) as u8,
-            self.legacy_version as u8,
-            (self.length >> 8) as u8,
-            self.length as u8,
-        ]
+        [self.content_type, (self.legacy_version >> 8) as u8, self.legacy_version as u8, (self.length >> 8) as u8, self.length as u8]
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
@@ -198,10 +192,7 @@ pub fn parse_handshake_message(message: &[u8], expected_type: u8) -> Result<&[u8
         return handshake("handshake message shorter than its header");
     }
     if message[0] != expected_type {
-        return handshake(format!(
-            "expected handshake type {expected_type}, got {}",
-            message[0]
-        ));
+        return handshake(format!("expected handshake type {expected_type}, got {}", message[0]));
     }
     let n = ((message[1] as usize) << 16) | ((message[2] as usize) << 8) | message[3] as usize;
     if n + 4 != message.len() {
@@ -226,8 +217,7 @@ impl HandshakeReassembler {
         if self.buf.len() < 4 {
             return None;
         }
-        let n =
-            ((self.buf[1] as usize) << 16) | ((self.buf[2] as usize) << 8) | self.buf[3] as usize;
+        let n = ((self.buf[1] as usize) << 16) | ((self.buf[2] as usize) << 8) | self.buf[3] as usize;
         if self.buf.len() < 4 + n {
             return None;
         }
@@ -255,15 +245,11 @@ pub fn parse_server_hello_body(body: &[u8]) -> Result<ServerHello> {
     let mut c = Cursor::new(body);
     let legacy_version = c.u16()?;
     if legacy_version != TLS12_LEGACY_VERSION {
-        return handshake(format!(
-            "ServerHello legacy_version is {legacy_version:#x}, not 0x0303"
-        ));
+        return handshake(format!("ServerHello legacy_version is {legacy_version:#x}, not 0x0303"));
     }
     let random: [u8; 32] = c.take(32)?.try_into().unwrap();
     if random == HELLO_RETRY_REQUEST_RANDOM {
-        return handshake(
-            "server sent HelloRetryRequest; this client offers one exact PQ group/key_share and refuses downgrade-driven retry",
-        );
+        return handshake("server sent HelloRetryRequest; this client offers one exact PQ group/key_share and refuses downgrade-driven retry");
     }
     let session_id_echo = c.vec8()?.to_vec();
     let cipher_suite = c.u16()?;
@@ -319,19 +305,9 @@ pub fn parse_server_hello_body(body: &[u8]) -> Result<ServerHello> {
     if !saw_supported_version {
         return handshake("ServerHello does not select TLS 1.3");
     }
-    let selected_group = selected_group
-        .ok_or_else(|| crate::error::Error::Handshake("ServerHello carries no key_share".into()))?;
-    let key_exchange = key_exchange.ok_or_else(|| {
-        crate::error::Error::Handshake("ServerHello carries no key_exchange bytes".into())
-    })?;
-    Ok(ServerHello {
-        random,
-        session_id_echo,
-        cipher_suite,
-        selected_group,
-        key_exchange,
-        alpn_protocol,
-    })
+    let selected_group = selected_group.ok_or_else(|| crate::error::Error::Handshake("ServerHello carries no key_share".into()))?;
+    let key_exchange = key_exchange.ok_or_else(|| crate::error::Error::Handshake("ServerHello carries no key_exchange bytes".into()))?;
+    Ok(ServerHello { random, session_id_echo, cipher_suite, selected_group, key_exchange, alpn_protocol })
 }
 
 /// Parse a TLS 1.3 Certificate body into `(request_context, DER certificates)`.

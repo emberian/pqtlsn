@@ -9,7 +9,7 @@ use pqtlsn_mpc::notarize::{notarize, Notarized, Timing};
 use pqtlsn_mpc::session::HandshakeEngine;
 use pqtlsn_tls::flight::FlightPolicy;
 use pqtlsn_tls::webpki::{P256CaPolicy, Roots};
-use server::{ServerFault, Seen};
+use server::{Seen, ServerFault};
 use std::sync::{Mutex, MutexGuard};
 
 use pqtlsn_crypto::kdf::HashAlg;

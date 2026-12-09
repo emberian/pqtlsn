@@ -5,12 +5,35 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+# Setters that make a party deviate from the protocol (`Party::inject_fault`, `Gtp::inject_fault`),
+# for tests that show the honest parties abort. Never enable in a deployment.
+fault-injection = ["pqtlsn-crypto/fault-injection"]
+
 [dependencies]
 pqtlsn-crypto = { path = "../pqtlsn-crypto" }
 pqtlsn-tls = { path = "../pqtlsn-tls" }
 zeroize = { workspace = true }
 
 [dev-dependencies]
+# The unit tests inject faults into the silent OT sender too.
+pqtlsn-crypto = { path = "../pqtlsn-crypto", features = ["fault-injection"] }
 # Measurement only (tests/asym_profile.rs): a global allocator that tracks current and peak heap.
 peak_alloc = "0.3"
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
+
+[lints]
+workspace = true
+
+# These tests inject deviations: `cargo test -p pqtlsn-mpc --features fault-injection --test <name>`.
+[[test]]
+name = "security"
+required-features = ["fault-injection"]
+
+[[test]]
+name = "asymmetric"
+required-features = ["fault-injection"]
+
+[[test]]
+name = "quorum"
+required-features = ["fault-injection"]

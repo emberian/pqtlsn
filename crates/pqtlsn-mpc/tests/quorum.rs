@@ -25,7 +25,7 @@ fn two_of_three_quorum_with_deferred_decryption() {
     let cfg = Config::new(NamedGroup::MlKem1024, CipherSuite::ChaCha20Poly1305Sha256, Mode::Quorum { seats: 3, threshold: 2 });
     let mut session = Session::new(cfg, policy).unwrap();
     // One seat releases a share that breaks its commitment: two good shares remain.
-    session.parties[3].party.fault = Fault::WrongShareRelease;
+    session.parties[3].party.inject_fault(Fault::WrongShareRelease);
     let (r, seen) = run_against_test_server(&mut session, pki, ServerFault::None, REQUEST, &[key_range()]);
     let n = r.unwrap();
     assert_eq!(seen.request, REQUEST);

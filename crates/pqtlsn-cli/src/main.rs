@@ -117,10 +117,7 @@ enum Commands {
 }
 
 fn now_unix() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("system clock before epoch")
-        .as_secs()
+    SystemTime::now().duration_since(UNIX_EPOCH).expect("system clock before epoch").as_secs()
 }
 
 fn split_host_port(host_port: &str) -> Result<(String, u16), String> {
@@ -139,9 +136,7 @@ struct HttpsUrl {
 }
 
 fn parse_https_url(url: &str) -> Result<HttpsUrl, String> {
-    let rest = url
-        .strip_prefix("https://")
-        .ok_or("only https:// URLs are supported")?;
+    let rest = url.strip_prefix("https://").ok_or("only https:// URLs are supported")?;
     if rest.contains('#') || rest.contains('@') {
         return Err("fragments and userinfo are not accepted in HTTPS URLs".into());
     }
@@ -149,40 +144,27 @@ fn parse_https_url(url: &str) -> Result<HttpsUrl, String> {
         Some(i) => (&rest[..i], &rest[i..]),
         None => (rest, "/"),
     };
-    if authority.is_empty()
-        || authority
-            .bytes()
-            .any(|b| b == 0 || b == b'\r' || b == b'\n')
-    {
+    if authority.is_empty() || authority.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n') {
         return Err("invalid URL authority".into());
     }
     let (host, port) = if let Some((h, p)) = authority.rsplit_once(':') {
         if h.contains(':') {
             return Err("IPv6 literals are not yet supported by this CLI".into());
         }
-        (
-            h.to_string(),
-            p.parse::<u16>().map_err(|_| "invalid HTTPS port")?,
-        )
+        (h.to_string(), p.parse::<u16>().map_err(|_| "invalid HTTPS port")?)
     } else {
         (authority.to_string(), 443)
     };
     if host.is_empty() {
         return Err("empty URL host".into());
     }
-    Ok(HttpsUrl {
-        host,
-        port,
-        path: path.to_string(),
-    })
+    Ok(HttpsUrl { host, port, path: path.to_string() })
 }
 
 fn parse_headers(raw: &[String]) -> Result<Vec<(String, String)>, String> {
     raw.iter()
         .map(|h| {
-            let (name, value) = h
-                .split_once(':')
-                .ok_or_else(|| format!("header {h:?} is not `Name: value`"))?;
+            let (name, value) = h.split_once(':').ok_or_else(|| format!("header {h:?} is not `Name: value`"))?;
             Ok((name.trim().to_string(), value.trim().to_string()))
         })
         .collect()
@@ -306,7 +288,8 @@ fn notarize(
         }
     };
     let mut stream = connect(&url.host, url.port)?;
-    let n = mpc_notarize(&mut session, &mut stream, &url.host, &request, &private, Timing::default()).map_err(|e| format!("{e}\n{}", session.report()))?;
+    let n = mpc_notarize(&mut session, &mut stream, &url.host, &request, &private, Timing::default())
+        .map_err(|e| format!("{e}\n{}", session.report()))?;
     eprintln!("{}", session.report());
     eprintln!("total wall time including preprocessing: {:.2} s", started.elapsed().as_secs_f64());
     let receipt = Receipt::new(&n, session.seat_keys(), disclose_response);
@@ -360,8 +343,7 @@ fn notary_serve(listen: &str, engines: &[EngineChoice], sessions: Option<usize>)
     eprintln!("notary key (ML-DSA-87) sha3-256: {}", hex::encode(pqtlsn_crypto::keccak::sha3_256(&notary.public_key())));
     let listener = std::net::TcpListener::bind(listen).map_err(|e| e.to_string())?;
     eprintln!("listening on {}", listener.local_addr().map_err(|e| e.to_string())?);
-    let mut served = 0usize;
-    for conn in listener.incoming() {
+    for (served, conn) in (1usize..).zip(listener.incoming()) {
         let stream = conn.map_err(|e| e.to_string())?;
         let started = std::time::Instant::now();
         let mut online = (0f64, 0u64, 0f64);
@@ -394,7 +376,6 @@ fn notary_serve(listen: &str, engines: &[EngineChoice], sessions: Option<usize>)
             ),
             Err(e) => eprintln!("session failed: {e}"),
         }
-        served += 1;
         if sessions.is_some_and(|n| served >= n) {
             break;
         }

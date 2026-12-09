@@ -12,20 +12,15 @@ use crate::error::{certificate, Error, Result};
 /// Unix timestamp of 2027-03-15T00:00:00Z, Chrome's announced P-256 CA distrust date.
 pub const CHROME_P256_CA_SUNSET_UNIX: u64 = 1_805_068_800;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum P256CaPolicy {
     /// Enforce Chrome parity: P-256 CA keys become fatal at `CHROME_P256_CA_SUNSET_UNIX`.
+    #[default]
     ChromeSunset2027,
     /// Enforce the future policy now (useful for migration testing; much of today's WebPKI fails).
     RejectP256CaRoots,
     /// Measure and report, but do not enforce. This is not the default for notarization.
     ReportOnly,
-}
-
-impl Default for P256CaPolicy {
-    fn default() -> Self {
-        Self::ChromeSunset2027
-    }
 }
 
 /// What a successful verification found about the path.
@@ -49,15 +44,10 @@ fn is_p256_spki(spki_der: &[u8]) -> bool {
     }
     // id-ecPublicKey parameters for secp256r1/P-256, OID 1.2.840.10045.3.1.7,
     // as the raw content octets of the OBJECT IDENTIFIER.
-    spki.algorithm
-        .parameters
-        .map(|p| p.data == [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07])
-        .unwrap_or(false)
+    spki.algorithm.parameters.map(|p| p.data == [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07]).unwrap_or(false)
 }
 
-fn map_cert_verify_scheme(
-    scheme: u16,
-) -> Result<&'static dyn rustls_pki_types::SignatureVerificationAlgorithm> {
+fn map_cert_verify_scheme(scheme: u16) -> Result<&'static dyn rustls_pki_types::SignatureVerificationAlgorithm> {
     use webpki::ring::*;
     match scheme {
         0x0403 => Ok(ECDSA_P256_SHA256),
@@ -66,9 +56,7 @@ fn map_cert_verify_scheme(
         0x0805 => Ok(RSA_PSS_2048_8192_SHA384_LEGACY_KEY),
         0x0806 => Ok(RSA_PSS_2048_8192_SHA512_LEGACY_KEY),
         0x0807 => Ok(ED25519),
-        _ => certificate(format!(
-            "unsupported TLS 1.3 CertificateVerify signature scheme {scheme:#06x}"
-        )),
+        _ => certificate(format!("unsupported TLS 1.3 CertificateVerify signature scheme {scheme:#06x}")),
     }
 }
 
@@ -107,15 +95,9 @@ pub fn verify_server_certificate(
     }
 
     let leaf_der = CertificateDer::from(chain[0].as_slice());
-    let intermediates: Vec<CertificateDer<'_>> = chain[1..]
-        .iter()
-        .map(|c| CertificateDer::from(c.as_slice()))
-        .collect();
-    let leaf = EndEntityCert::try_from(&leaf_der).map_err(|e| {
-        Error::Certificate(format!("leaf certificate is not parseable X.509: {e:?}"))
-    })?;
-    let server_name = ServerName::try_from(hostname)
-        .map_err(|e| Error::Certificate(format!("invalid server name for WebPKI: {e:?}")))?;
+    let intermediates: Vec<CertificateDer<'_>> = chain[1..].iter().map(|c| CertificateDer::from(c.as_slice())).collect();
+    let leaf = EndEntityCert::try_from(&leaf_der).map_err(|e| Error::Certificate(format!("leaf certificate is not parseable X.509: {e:?}")))?;
+    let server_name = ServerName::try_from(hostname).map_err(|e| Error::Certificate(format!("invalid server name for WebPKI: {e:?}")))?;
     let time = UnixTime::since_unix_epoch(Duration::from_secs(now_unix));
     let custom_der: Vec<CertificateDer<'_>> = match roots {
         Roots::Mozilla => Vec::new(),
@@ -123,38 +105,21 @@ pub fn verify_server_certificate(
     };
     let custom: Vec<rustls_pki_types::TrustAnchor<'_>> = custom_der
         .iter()
-        .map(|d| {
-            webpki::anchor_from_trusted_cert(d)
-                .map_err(|e| Error::Certificate(format!("unusable trust anchor: {e:?}")))
-        })
+        .map(|d| webpki::anchor_from_trusted_cert(d).map_err(|e| Error::Certificate(format!("unusable trust anchor: {e:?}"))))
         .collect::<Result<_>>()?;
     let anchors: &[rustls_pki_types::TrustAnchor<'_>] = match roots {
         Roots::Mozilla => webpki_roots::TLS_SERVER_ROOTS,
         Roots::Custom(_) => &custom,
     };
     let path = leaf
-        .verify_for_usage(
-            webpki::ALL_VERIFICATION_ALGS,
-            anchors,
-            &intermediates,
-            time,
-            KeyUsage::server_auth(),
-            None,
-            None,
-        )
+        .verify_for_usage(webpki::ALL_VERIFICATION_ALGS, anchors, &intermediates, time, KeyUsage::server_auth(), None, None)
         .map_err(|e| Error::Certificate(format!("WebPKI path validation failed: {e:?}")))?;
     leaf.verify_is_valid_for_subject_name(&server_name)
-        .map_err(|e| {
-            Error::Certificate(format!("certificate SAN does not match {hostname}: {e:?}"))
-        })?;
+        .map_err(|e| Error::Certificate(format!("certificate SAN does not match {hostname}: {e:?}")))?;
 
     let sig_alg = map_cert_verify_scheme(signature_scheme)?;
     leaf.verify_signature(sig_alg, signed_content, signature)
-        .map_err(|e| {
-            Error::Certificate(format!(
-                "TLS 1.3 CertificateVerify signature invalid: {e:?}"
-            ))
-        })?;
+        .map_err(|e| Error::Certificate(format!("TLS 1.3 CertificateVerify signature invalid: {e:?}")))?;
 
     let mut p256_ca = is_p256_spki(path.anchor().subject_public_key_info.as_ref());
     let mut verified_intermediate_count = 0;
@@ -170,11 +135,7 @@ pub fn verify_server_certificate(
     if enforce && p256_ca {
         return Err(Error::Policy(format!(
             "verified certificate path uses a P-256 CA key, distrusted by Chrome policy at {}",
-            if policy == P256CaPolicy::RejectP256CaRoots {
-                "the requested early-enforcement time"
-            } else {
-                "2027-03-15"
-            }
+            if policy == P256CaPolicy::RejectP256CaRoots { "the requested early-enforcement time" } else { "2027-03-15" }
         )));
     }
 
@@ -195,18 +156,15 @@ mod tests {
     #[test]
     fn chrome_sunset_timestamp_is_2027_03_15() {
         // 2027-01-01T00Z is 1798761600; March 15 follows 31 January + 28 February + 14 March days.
-        assert_eq!(
-            CHROME_P256_CA_SUNSET_UNIX,
-            1_798_761_600 + (31 + 28 + 14) * 86_400
-        );
+        assert_eq!(CHROME_P256_CA_SUNSET_UNIX, 1_798_761_600 + (31 + 28 + 14) * 86_400);
     }
 
     #[test]
     fn p256_spki_oid_detection_is_exact() {
         // DER SubjectPublicKeyInfo with algorithm id-ecPublicKey + explicit secp256r1 parameters.
         let mut p256 = vec![
-            0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06,
-            0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00, 0x04,
+            0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07,
+            0x03, 0x42, 0x00, 0x04,
         ];
         p256.extend_from_slice(&[1u8; 64]);
         assert!(is_p256_spki(&p256));
