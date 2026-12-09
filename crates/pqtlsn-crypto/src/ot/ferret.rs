@@ -17,7 +17,12 @@
 //!    also sends `c = Delta xor sum v`, from which the receiver completes `w[alpha] = v[alpha] xor
 //!    Delta`. Deriving `alpha` from the base-COT choice bits (instead of a chosen `alpha` and a
 //!    derandomisation bit per level) is the random-input variant of Ferret's protocol: it saves
-//!    the receiver's first flight and gives the uniform regular noise LPN asks for.
+//!    the receiver's first flight and gives the uniform regular noise LPN asks for. It is a
+//!    deviation from Ferret Fig. 6, which sends `b_i = r_i xor alpha_i xor 1`; the price is that a
+//!    selective-failure guess on `alpha` is also a guess on those base choice bits. They are
+//!    retained outputs of the previous iteration that are never handed out, pseudorandom and
+//!    independent of the handed-out COTs under the same LPN assumption, so the leakage is the
+//!    one Ferret's `F_MPCOT` already grants (one guess per noise position, abort if wrong).
 //! 2. **Batched consistency check (Ferret App. C).** After the trees are fixed the receiver picks
 //!    `chi` and opens, under the one-time pad of 128 base COTs, the bits of
 //!    `phi = sum_l chi^(alpha_l + 1)`; the sender returns `H'(V)` with
@@ -31,13 +36,16 @@
 //!
 //! # Assumption
 //!
-//! Besides the hash ([`super::hash`], ideal-permutation model) this adds **binary LPN with
+//! Besides the hashes (the GGM PRG is MMO over fixed-key AES-128, [`super::aes_hash`], a PRG in
+//! the ideal-permutation model; the OT masks are AES keyed by the tweak, S-mTCCRL in the
+//! ideal-cipher model, see [`TweakHash`]) this adds **binary LPN with
 //! regular noise** (equivalently regular syndrome decoding) for a `D`-local code, with the
 //! selective-failure leakage above. It is a code-based assumption; no quantum algorithm beats it
 //! beyond generic (Grover-type) speedups of the information-set-decoding search. Parameters and
 //! their estimates are in [`SETUP`] and [`MAIN`].
 
-use super::hash::{hash, hash4, tweak};
+use super::aes_hash::GarbleHash;
+use super::hash::tweak;
 use super::OtError;
 use crate::gf128;
 use crate::keccak::sha3_256_parts;
@@ -48,7 +56,6 @@ pub const D: usize = 10;
 /// Base COTs per iteration spent on the consistency check.
 pub const CHECK: usize = 128;
 
-const DOMAIN_GGM: u32 = 0x4747_4d21; // "GGM!"
 const DOMAIN_SPCOT: u32 = 0x5350_4f54; // "SPOT"
 
 /// LPN parameters of one iteration: `n` outputs (`t` blocks of `2^log_block`), secret length `k`.
@@ -99,26 +106,31 @@ impl Params {
 
 /// The one-time setup iteration, fed by a KOS extension of `SETUP.base()` = 84,096 COTs.
 ///
-/// Regular LPN over `F_2` with `n = 2^20`, `k = 2^16`, `t = 2048` (blocks of 512). Estimates, all
-/// for the binary field:
-/// * information-set decoding after the regular-to-exact reduction of Liu, Wang, Yang, Yu
-///   (ePrint 2022/712, Sec. 5.1), i.e. syndrome decoding with `(n - t, k - t, t)`: Prange's success
-///   exponent `sum_i log2((n' - i) / (n' - k' - i))` is 185 bits; the SD estimator of
-///   `cryptographic-estimators` (Esser-Bellini; Stern, Dumer, BJMM, May-Ozerov, Both-May) is in
-///   the lane report;
-/// * the refined hybrid algebraic attack on regular syndrome decoding of Kim, Kim, Lee, Lee
-///   (ePrint 2026/2563, which places Ferret's own `n = 609,728` set at 98.4 bits): see the lane
-///   report for the exact figure from their `findPar` tool. Its asymptotic exponent
-///   `t log2(1 / (1 - R + rho))` (their Sec. 4.3) is 185 bits here.
+/// Binary LPN with regular noise, `n = 2^20`, `k = 2^16` (rate 1/16), `t = 2048` (blocks of 512).
+/// Concrete attack costs in `log2` operations, all for the binary field:
 ///
-/// The code rate `R = 1/16` is deliberately higher than Ferret's (`R = 0.06` at `t = 1269`): the
-/// algebraic attacks gain from small `R * t`, and a larger `k` costs only base COTs.
+/// | attack | cost | source |
+/// |---|---|---|
+/// | refined hybrid algebraic attack on regular syndrome decoding | **163.5** | Kim, Kim, Lee, Lee, ePrint 2026/2563, their `findPar` (`./rsd 1048576 65536 2048 1 0.5`) |
+/// | Stern ISD on the exact instance `(n - t, k - t, t)` | 204.8 | `tools/ferret_lpn_estimates.py` |
+/// | Pooled Gauss (Prange) | 229.8 | same, the formula of Liu, Wang, Yang, Yu, ePrint 2022/712 |
+/// | Grover-accelerated Prange | 137.2 | same |
+///
+/// The regular-to-exact reduction is LWYY Sec. 5.1. The same `findPar` reproduces the 2026
+/// paper's 98.4 bits for Ferret's own setup set `(609,728, 36,288, 1,269)`, which is why the
+/// rate here is higher: those attacks gain from a small `R * t`, and a larger `k` costs only
+/// base COTs.
 pub const SETUP: Params = Params { n: 1 << 20, k: 1 << 16, t: 2048, log_block: 9 };
 
 /// The main iteration: `n = 2^21`, `k = 2^19` (rate 1/4), `t = 512` (blocks of 4096); 1,566,592
 /// fresh COTs per iteration for 512 * (12 * 32 + 16) = 204,800 bytes from the sender, 48 bytes
-/// from the receiver and a 32-byte check answer. Prange's exponent for the exact instance
-/// `(n - t, k - t, t)` is 212 bits; the algebraic exponent `t log2(1 / (1 - R + rho))` 212 bits.
+/// from the receiver and a 32-byte check answer.
+///
+/// | attack | cost | source |
+/// |---|---|---|
+/// | Stern ISD on `(n - t, k - t, t)` | 237.0 | `tools/ferret_lpn_estimates.py` |
+/// | Pooled Gauss (Prange) | 265.5 | same |
+/// | Grover-accelerated Prange | 159.4 | same |
 pub const MAIN: Params = Params { n: 1 << 21, k: 1 << 19, t: 512, log_block: 12 };
 
 /// Columns of the public code per independent generator stream (so that threads can expand
@@ -169,22 +181,51 @@ fn per_thread(len: usize, unit: usize, threads: usize) -> usize {
     (len.div_ceil(unit)).div_ceil(threads.max(1)).max(1) * unit
 }
 
-/// `out[j] ^= sum_{r in column j} base[r]` for every column (the sender's `v A`).
-fn encode_keys(p: &Params, base: &[u128], out: &mut [u128], threads: usize) {
+/// The rows of every column of the public code of `p`, `D` per column, generated with `threads`
+/// workers. The code is public and fixed per parameter set, and the same matrix may serve every
+/// iteration (Ferret Sec. 6.2); [`code_rows`] keeps the one of [`MAIN`] for the process.
+fn generate_rows(p: &Params, threads: usize) -> Vec<u32> {
     let seed = p.code_seed();
-    let span = per_thread(out.len(), CODE_CHUNK, threads);
+    let mut rows = vec![0u32; p.n * D];
+    let span = per_thread(p.n, CODE_CHUNK, threads) * D;
     std::thread::scope(|sc| {
-        for (ti, part) in out.chunks_mut(span).enumerate() {
+        for (ti, part) in rows.chunks_mut(span).enumerate() {
             let seed = &seed;
             sc.spawn(move || {
                 let mut col = [0u32; D];
-                for (ci, chunk) in part.chunks_mut(CODE_CHUNK).enumerate() {
-                    let mut code = Code::chunk(p, seed, ti * span / CODE_CHUNK + ci);
-                    for o in chunk {
+                for (ci, chunk) in part.chunks_mut(CODE_CHUNK * D).enumerate() {
+                    let mut code = Code::chunk(p, seed, ti * span / (CODE_CHUNK * D) + ci);
+                    for c in chunk.chunks_mut(D) {
                         code.column(&mut col);
-                        for r in col {
-                            *o ^= base[r as usize];
-                        }
+                        c.copy_from_slice(&col);
+                    }
+                }
+            });
+        }
+    });
+    rows
+}
+
+/// The code of `p`: shared for [`MAIN`] (84 MB, generated once per process), fresh otherwise.
+fn code_rows(p: &Params, threads: usize) -> std::sync::Arc<Vec<u32>> {
+    static MAIN_ROWS: std::sync::OnceLock<std::sync::Arc<Vec<u32>>> = std::sync::OnceLock::new();
+    if *p == MAIN {
+        MAIN_ROWS.get_or_init(|| std::sync::Arc::new(generate_rows(p, threads))).clone()
+    } else {
+        std::sync::Arc::new(generate_rows(p, threads))
+    }
+}
+
+/// `out[j] ^= sum_{r in column j} base[r]` for every column (the sender's `v A`).
+fn encode_keys(p: &Params, base: &[u128], out: &mut [u128], threads: usize) {
+    let rows = code_rows(p, threads);
+    let span = per_thread(out.len(), CODE_CHUNK, threads);
+    std::thread::scope(|sc| {
+        for (part, rws) in out.chunks_mut(span).zip(rows.chunks(span * D)) {
+            sc.spawn(move || {
+                for (o, col) in part.iter_mut().zip(rws.chunks_exact(D)) {
+                    for r in col {
+                        *o ^= base[*r as usize];
                     }
                 }
             });
@@ -194,21 +235,15 @@ fn encode_keys(p: &Params, base: &[u128], out: &mut [u128], threads: usize) {
 
 /// The receiver's `u A` and `w A`, added into `bits` and `macs`.
 fn encode_bits(p: &Params, base_bits: &[u8], base_macs: &[u128], bits: &mut [u8], macs: &mut [u128], threads: usize) {
-    let seed = p.code_seed();
+    let rows = code_rows(p, threads);
     let span = per_thread(bits.len(), CODE_CHUNK, threads);
     std::thread::scope(|sc| {
-        for (ti, (pb, pm)) in bits.chunks_mut(span).zip(macs.chunks_mut(span)).enumerate() {
-            let seed = &seed;
+        for ((pb, pm), rws) in bits.chunks_mut(span).zip(macs.chunks_mut(span)).zip(rows.chunks(span * D)) {
             sc.spawn(move || {
-                let mut col = [0u32; D];
-                for (ci, (cb, cm)) in pb.chunks_mut(CODE_CHUNK).zip(pm.chunks_mut(CODE_CHUNK)).enumerate() {
-                    let mut code = Code::chunk(p, seed, ti * span / CODE_CHUNK + ci);
-                    for (x, z) in cb.iter_mut().zip(cm.iter_mut()) {
-                        code.column(&mut col);
-                        for r in col {
-                            *x ^= base_bits[r as usize];
-                            *z ^= base_macs[r as usize];
-                        }
+                for ((x, z), col) in pb.iter_mut().zip(pm.iter_mut()).zip(rws.chunks_exact(D)) {
+                    for r in col {
+                        *x ^= base_bits[*r as usize];
+                        *z ^= base_macs[*r as usize];
                     }
                 }
             });
@@ -216,11 +251,47 @@ fn encode_bits(p: &Params, base_bits: &[u8], base_macs: &[u128], bits: &mut [u8]
     });
 }
 
-/// `G(s)`: the two children of a GGM node.
+/// The GGM length-doubling PRG `G(s) = (H(s, 2l), H(s, 2l + 1))` at level `l`, with `H` the
+/// fixed-key-AES MMO hash of [`super::aes_hash`] under a Ferret-only public key. In the
+/// ideal-permutation model `MMO_sigma` is a PRG on a uniform secret seed (Guo, Katz, Wang, Yu,
+/// S&P 2020); one AES call per child against one ChaCha20 block for [`super::hash`].
 #[inline(always)]
-fn ggm(seed: u128, tw: u128) -> (u128, u128) {
-    let h = hash4(seed, 0, tw);
-    (h[0], h[1])
+fn ggm(h: &GarbleHash, seed: u128, level: u64) -> (u128, u128) {
+    let [l, r] = h.hash_n([seed, seed], [2 * level, 2 * level + 1]);
+    (l, r)
+}
+
+/// The SPCOT mask hash `MMO^(x, i) = E(i, sigma(x)) xor sigma(x)`: AES-128 keyed by the tweak
+/// `i`, with the linear orthomorphism `sigma(hi || lo) = (hi xor lo) || hi`. It is the hash for
+/// which Cui, Guo, Guo, Wang, Yang, Yu (ePrint 2025/1818) prove the simulation-based notion
+/// S-mTCCRL in the ideal-cipher model (Sect. 5.3), the notion their corrected UC proof of
+/// Ferret's malicious SPCOT needs (App. G, Thm. 4; the original proof's simulation of the
+/// corrections against a corrupted receiver fails once the distinguisher holds `Delta`).
+struct TweakHash(aes::Aes128);
+
+impl TweakHash {
+    fn new(tweak: u128) -> Self {
+        use aes::cipher::KeyInit;
+        Self(aes::Aes128::new(&aes::cipher::Array::from(tweak.to_le_bytes())))
+    }
+
+    #[inline]
+    fn hash2(&self, x: [u128; 2]) -> [u128; 2] {
+        use aes::cipher::BlockCipherEncrypt;
+        let sig = x.map(|v| {
+            let (hi, lo) = (v >> 64, v as u64 as u128);
+            ((hi ^ lo) << 64) | hi
+        });
+        let mut blocks = sig.map(|v| aes::cipher::Array::from(v.to_le_bytes()));
+        self.0.encrypt_blocks(&mut blocks);
+        [u128::from_le_bytes(blocks[0].0) ^ sig[0], u128::from_le_bytes(blocks[1].0) ^ sig[1]]
+    }
+}
+
+/// The public key of the GGM hash for iteration `iter` (distinct per iteration).
+fn ggm_hash(iter: u64) -> GarbleHash {
+    let k = sha3_256_parts(&[b"pqtlsn/ferret/ggm-aes", &iter.to_le_bytes()]);
+    GarbleHash::new(u128::from_le_bytes(k[..16].try_into().unwrap()))
 }
 
 /// `x^e` in `GF(2^128)`.
@@ -303,12 +374,12 @@ pub enum SenderFault {
 #[allow(clippy::too_many_arguments)]
 fn garble_tree(nodes: &mut [u128], msg: &mut [u8], seed: u128, lvl: &[u128], delta: u128, iter: u64, t: u64, tree: usize, fault: SenderFault) {
     let h = lvl.len();
+    let g = ggm_hash(iter);
     nodes[0] = seed;
     for level in 1..=h {
-        let tw = tweak(DOMAIN_GGM, level as u32, iter);
         let (mut k0, mut k1) = (0u128, 0u128);
         for j in (0..1usize << (level - 1)).rev() {
-            let (l, r) = ggm(nodes[j], tw);
+            let (l, r) = ggm(&g, nodes[j], level as u64);
             nodes[2 * j] = l;
             nodes[2 * j + 1] = r;
             k0 ^= l;
@@ -316,9 +387,9 @@ fn garble_tree(nodes: &mut [u128], msg: &mut [u8], seed: u128, lvl: &[u128], del
         }
         let i = level - 1;
         let q = lvl[i];
-        let tw = tweak(DOMAIN_SPCOT, i as u32, iter * t + tree as u64);
-        let mut m0 = k0 ^ hash(q, tw);
-        let mut m1 = k1 ^ hash(q ^ delta, tw);
+        let [h0, h1] = TweakHash::new(tweak(DOMAIN_SPCOT, i as u32, iter * t + tree as u64)).hash2([q, q ^ delta]);
+        let mut m0 = k0 ^ h0;
+        let mut m1 = k1 ^ h1;
         if tree == 0 {
             match fault {
                 SenderFault::BothLevelMessages { level } if level as usize == i => {
@@ -352,19 +423,19 @@ fn garble_tree(nodes: &mut [u128], msg: &mut [u8], seed: u128, lvl: &[u128], del
 /// messages it can unmask, completes that leaf from the correction, and returns its index.
 fn eval_tree(nodes: &mut [u128], m: &[u8], bits: &[u8], macs: &[u128], iter: u64, t: u64, tree: usize) -> u32 {
     let h = bits.len();
+    let g = ggm_hash(iter);
     let mut path = 0usize; // index of the punctured node at the current level
     for level in 1..=h {
         let i = level - 1;
         let r = bits[i] & 1;
-        let tw = tweak(DOMAIN_SPCOT, i as u32, iter * t + tree as u64);
-        let k_r = get_u128(&m[32 * i + 16 * usize::from(r)..]) ^ hash(macs[i], tw);
-        let gtw = tweak(DOMAIN_GGM, level as u32, iter);
+        let [h, _] = TweakHash::new(tweak(DOMAIN_SPCOT, i as u32, iter * t + tree as u64)).hash2([macs[i], 0]);
+        let k_r = get_u128(&m[32 * i + 16 * usize::from(r)..]) ^ h;
         let mut sum = 0u128; // XOR of the known children on side r
         for j in (0..1usize << (level - 1)).rev() {
             if j == path {
                 continue;
             }
-            let (l, rr) = ggm(nodes[j], gtw);
+            let (l, rr) = ggm(&g, nodes[j], level as u64);
             nodes[2 * j] = l;
             nodes[2 * j + 1] = rr;
             sum ^= if r == 1 { rr } else { l };
@@ -698,7 +769,7 @@ mod tests {
         let digest = sha3_256_parts(&[&m1, &m2, &m3, &u128s(&keys), &bits, &u128s(&macs)]);
         assert_eq!(digest[..8], KAT_DIGEST_PREFIX, "{:02x?}", &digest[..8]);
     }
-    const KAT_DIGEST_PREFIX: [u8; 8] = [50, 100, 167, 198, 41, 2, 98, 66];
+    const KAT_DIGEST_PREFIX: [u8; 8] = [59, 198, 60, 45, 38, 87, 160, 2];
 
     fn faulty(fault: SenderFault, seed: u8) -> Result<(Vec<u128>, Vec<u8>, Vec<u128>), OtError> {
         let mut prg = Prg::new(&[seed; 32], 0);
@@ -781,6 +852,21 @@ mod tests {
         assert_eq!(r.round2(&TINY, TINY.base(), &m1[1..], &mut prg).unwrap_err(), OtError::Malformed);
         let m2 = r.round2(&TINY, TINY.base(), &m1, &mut prg).unwrap();
         assert_eq!(s.round3(&m2[1..]).unwrap_err(), OtError::Malformed);
+    }
+
+    /// The SPCOT mask hash against the FIPS 197 Appendix C.1 AES-128 vector: with the tweak as
+    /// the key and `x = sigma^-1(plaintext)`, the hash is `ciphertext xor plaintext`.
+    #[test]
+    fn tweak_hash_known_answer() {
+        let key: [u8; 16] = core::array::from_fn(|i| i as u8);
+        let pt: [u8; 16] = core::array::from_fn(|i| (i as u8) * 0x11);
+        let ct: [u8; 16] = [0x69, 0xc4, 0xe0, 0xd8, 0x6a, 0x7b, 0x04, 0x30, 0xd8, 0xcd, 0xb7, 0x80, 0x70, 0xb4, 0xc5, 0x5a];
+        let p = u128::from_le_bytes(pt);
+        // sigma(hi || lo) = (hi xor lo) || hi, so hi = low half of p, lo = high half xor hi.
+        let hi = p & u128::from(u64::MAX);
+        let x = (hi << 64) | ((p >> 64) ^ hi);
+        let [h, _] = TweakHash::new(u128::from_le_bytes(key)).hash2([x, 0]);
+        assert_eq!(h, u128::from_le_bytes(ct) ^ p);
     }
 
     #[test]
