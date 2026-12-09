@@ -25,10 +25,11 @@ solana-compute-budget-interface = "3.1"
 wincode = "0.6.3"
 ureq = { version = "2.12", default-features = false, features = ["tls", "json"] }
 serde_json = "1"
+# The example consumer's layout, for `pqtlsn-sol consumer-*`.
+pqtlsn-sol-consumer = { path = "../consumer", features = ["no-entrypoint"] }
 base64 = "0.22"
 
 [dev-dependencies]
-pqtlsn-sol-consumer = { path = "../consumer", features = ["no-entrypoint"] }
 litesvm = "0.18.3"
 solana-clock = "=3.2.1"
 solana-account = "4.7"

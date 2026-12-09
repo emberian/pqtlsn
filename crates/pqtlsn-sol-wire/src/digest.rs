@@ -7,6 +7,8 @@ use crate::Keccak;
 pub const SATS_DOMAIN: &[u8] = b"pqtlsn/sats";
 /// Domain of [`pad_commitment`].
 pub const PAD_DOMAIN: &[u8] = b"pqtlsn/pad";
+/// Domain of [`seat_keys`].
+pub const SEAT_KEYS_DOMAIN: &[u8] = b"pqtlsn/seat-keys";
 /// Domain of [`server_id`].
 pub const SERVER_DOMAIN: &[u8] = b"pqtlsn/server";
 /// Domain of [`transcript_id`].
@@ -33,6 +35,21 @@ pub fn sats_commitment<H: Keccak>(h: &H, sats: &[u8]) -> [u8; 32] {
 #[must_use]
 pub fn pad_commitment<H: Keccak>(h: &H, pad: &[u8], salt: &[u8; 32]) -> [u8; 32] {
     h.hashv(&[PAD_DOMAIN, pad, salt])
+}
+
+/// `Keccak-256("pqtlsn/seat-keys" || d_1 || .. || d_N)` over each seat's key digest
+/// (`SHA3-256` of its ML-DSA-87 verification key, what a verifier pins), by seat index: the keys
+/// the signing seats held for every seat, so a receipt that carries another key for any index
+/// (one seat's key repeated under every index, say) does not verify (sol-review-2 G2).
+#[must_use]
+pub fn seat_keys<H: Keccak>(h: &H, key_digests: &[[u8; 32]]) -> [u8; 32] {
+    assert!(key_digests.len() <= 199, "at most 199 seats");
+    let mut parts: [&[u8]; 200] = [&[]; 200];
+    parts[0] = SEAT_KEYS_DOMAIN;
+    for (p, d) in parts[1..].iter_mut().zip(key_digests) {
+        *p = d;
+    }
+    h.hashv(&parts[..=key_digests.len()])
 }
 
 /// `Keccak-256("pqtlsn/server" || len (1) || server_name || SHA-256(SubjectPublicKeyInfo))`: the

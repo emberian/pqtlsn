@@ -39,6 +39,9 @@ fn receipt_kx(n: &Notarized, engine: Engine, kx: KeyExchange, disclose: bool) ->
     // The session's own id, to which the record commitments are bound: the clear engine that
     // produced `n` has no seats and commits under its fixed one.
     let sid = pqtlsn_mpc::clear::CLEAR_SID;
+    // The seats' keys as each signing seat's roster holds them.
+    let mut statement = n.statement.clone();
+    statement.seat_keys = pqtlsn_mpc::quorum::seat_keys_digest(&keys.iter().map(mldsa::SigningKey::public_key).collect::<Vec<_>>());
     let msg = signed_message(
         &sid,
         3,
@@ -49,7 +52,7 @@ fn receipt_kx(n: &Notarized, engine: Engine, kx: KeyExchange, disclose: bool) ->
         pqtlsn_mpc::keyupdate::RequestSplit::Joint,
         &[1, 2, 3],
         &[[1; 32], [2; 32], [3; 32]],
-        &n.statement,
+        &statement,
     );
     let mut n = n.clone();
     n.release.signed_message = msg.clone();
@@ -86,7 +89,9 @@ fn a_receipt_round_trips_and_verifies() {
     let v = r.verify().unwrap();
     assert_eq!((v.seats, v.threshold, v.signers.clone()), (3, 2, vec![0, 2]));
     assert!(v.peek_resistant);
-    assert_eq!(v.statement, n.statement);
+    // The session's statement, with the seats' keys as the signing seats held them.
+    let keys_digest = pqtlsn_mpc::quorum::seat_keys_digest(&r.seat_keys);
+    assert_eq!(v.statement, pqtlsn_mpc::quorum::Statement { seat_keys: keys_digest, ..n.statement.clone() });
     assert_eq!(v.response_plaintext.as_deref(), Some(RESPONSE));
     assert_eq!(v.close_notify, Some(true));
     assert_eq!(v.http, Some(Completeness::Complete));
@@ -142,6 +147,10 @@ fn every_check_refuses_a_receipt_that_violates_it() {
     assert!(refused(&one_seat));
     let digests = good.verify().unwrap().seat_key_digests;
     assert!(one_seat.verify_pinned(&digests).is_err(), "with every real key pinned");
+    // review-2 G2 part 3: another key for a seat that did not sign (seats 0 and 2 did): the
+    // signatures still verify, but the keys are not the ones the seats signed for.
+    let other = mldsa::SigningKey::generate(&mut Prg::from_os()).public_key();
+    assert!(refused(&mutate(&|r| r.seat_keys[1] = other.clone())), "a substituted non-signer's key");
     // The signed message: any byte (here the engine and the statement's time) breaks it.
     assert!(refused(&mutate(&|r| r.signed_message[36] = Engine::Asymmetric.id())));
     // Relabelled to the split-hybrid key exchange (or from it): the signatures no longer verify.

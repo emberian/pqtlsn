@@ -1088,6 +1088,7 @@ mod tests {
             resp_ciphertext_commit: [3; 32],
             sats_commitment: [4; 32],
             pad_commitment: [0; 32],
+            seat_keys: [0; 32],
             request_template: [5; 32],
             context: [6; 32],
             release: crate::quorum::ReleaseOrder::Relayed,

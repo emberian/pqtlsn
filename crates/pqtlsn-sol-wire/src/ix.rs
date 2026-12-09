@@ -20,8 +20,11 @@ pub const REGISTER_SERVER: u8 = 2;
 /// `[creator s w, seat_set w, vault w, mint, token_program, system]`
 /// `set_id u64, genesis (32), t u8, n u8, n x (owner (32), pk_seed (20), pk_root (20), expiry_slot u64)`.
 pub const CREATE_SEAT_SET: u8 = 3;
-/// `[payer s, seat_set w]` `seat u8, new_pk_seed (20), new_pk_root (20), new_expiry_slot u64,
-/// sig (868)`; the signature is by the seat's current (unexpired) key over [`Rotation::digest`].
+/// `[payer s w, seat_set w, system, seat_key w]` `seat u8, new_pk_seed (20), new_pk_root (20),
+/// new_expiry_slot u64, sig (868)`; the signature is by the seat's current (unexpired) key over
+/// [`Rotation::digest`]. The key it replaces is kept in `seat_key`
+/// ([`crate::account::SEAT_KEY_SEED`] at the current epoch), so its double signatures stay
+/// slashable.
 pub const ROTATE_SEAT_ROOT: u8 = 4;
 /// `[owner s, seat_set w, owner_token w, vault w, mint, token_program]` `seat u8, amount u64`.
 pub const DEPOSIT_STAKE: u8 = 5;
@@ -47,24 +50,31 @@ pub const RECONSTRUCT: u8 = 10;
 /// `[payer s, request w]` `flags u8, (header (5), tag (16) if flags & STREAM_BEGIN), n_proof u8,
 /// proof (n_proof x 32), ciphertext`. Anyone, in order from record 0; the stream so far with
 /// `proof` ([`crate::records::RecordStream::commitment_with`]) must give the stored commitment, or
-/// the transaction fails. The payer of the transaction that concludes is the finisher.
+/// the transaction fails.
 pub const STREAM: u8 = 11;
-/// `[request w, escrow w, seat_set w, vault w, prover_token w, requester_token w, finisher_token w,
-/// treasury w, mint w, token_program]`.
+/// `[request w, escrow w, seat_set w, vault w, prover_token w, requester_token w, treasury w,
+/// mint w, token_program]`.
 pub const SETTLE: u8 = 12;
 /// `[requester s w, request w, escrow w, requester_token w, mint, token_program]`: after
 /// settlement; whatever the escrow still holds goes to `requester_token`.
 pub const CLOSE_REQUEST: u8 = 13;
-/// `[challenger s w, slash w, seat_set, system]` `seat u8, digest (32), sig (868)`.
+/// `[challenger s w, slash w, seat_set, system, seat_key?]` `seat u8, digest (32), sig (868)`: a
+/// signature by the seat's current key, or, with its [`crate::account::SEAT_KEY_SEED`] account,
+/// by a key it held in an earlier epoch.
 pub const SLASH_STAGE: u8 = 14;
 /// `[challenger s w, slash w, seat_set w, vault w, challenger_token w, mint, token_program]`
-/// `digest (32), sig (868)`: a second valid signature by the staged leaf over another digest.
+/// `digest (32), sig (868)`: a second valid signature by the staged key and leaf over another
+/// digest; the stake goes to the challenger and the seat's key expires now.
 pub const SLASH_FINISH: u8 = 15;
 /// `[owner s, seat_set w, owner_token w, vault w, mint, token_program]` `seat u8, amount u64`: from
 /// earned fees only (stake stays while the seat set exists).
 pub const WITHDRAW_EARNED: u8 = 16;
 /// `[owner s, seat_set w]` `seat u8`: the seat's owner ends the seat's key now.
 pub const EXPIRE_SEAT: u8 = 17;
+/// `[owner s, seat_set w, owner_token w, vault w, mint, token_program]` `seat u8`: the seat's
+/// whole stake, once its key has expired and [`crate::account::seats::STAKE_CHALLENGE_SLOTS`]
+/// have passed since.
+pub const WITHDRAW_STAKE: u8 = 18;
 
 /// [`STREAM`] flag: this transaction begins the next record with its header and tag.
 pub const STREAM_BEGIN: u8 = 1;
@@ -109,7 +119,7 @@ fn put(out: &mut [u8], at: &mut usize, b: &[u8]) -> Option<()> {
     Some(())
 }
 
-/// [`COMMIT`] data: `1 + 506 + 32 + 4 + 32 + 32` bytes: the statement, the response commitment,
+/// [`COMMIT`] data: `1 + 538 + 32 + 4 + 32 + 32` bytes: the statement, the response commitment,
 /// the record count, and the prover's pad with the salt that open the statement's pad commitment.
 pub const COMMIT_LEN: usize = 1 + STATEMENT_LEN + 32 + 4 + 64;
 

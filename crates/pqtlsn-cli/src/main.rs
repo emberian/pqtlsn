@@ -643,8 +643,10 @@ fn notarize(
     if let Some(sol) = sol {
         cfg.release = pqtlsn_mpc::quorum::ReleaseOrder::ChainOrdered;
         cfg.context = sol.request;
-        // The newest finalized slot dates the session after the claim (every seat checks it).
-        (cfg.chain_slot, cfg.chain_slot_hash) = pqtlsn_mpc::chain::newest_slot(&*sol.view).map_err(|e| e.to_string())?;
+        // A finalized slot at or after the claim dates the session (every seat checks it); right
+        // after the claim finalizes the chain may not report one yet, so this waits for it.
+        (cfg.chain_slot, cfg.chain_slot_hash) =
+            pqtlsn_mpc::chain::session_slot(&*sol.view, &sol.request, Duration::from_millis(500), sol.timeout).map_err(|e| e.to_string())?;
         cfg.check().map_err(|e| format!("chain-ordered release: {e}"))?;
         // The request is claimed, open and accepts this engine before anything runs.
         pqtlsn_mpc::chain::check_registered(&*sol.view, &sol.request, engine).map_err(|e| e.to_string())?;
@@ -805,13 +807,14 @@ fn read_seed(path: &str) -> Result<[u8; 32], String> {
 ///   "deadlines_s": { "hello": 20, "phase": 60, "idle": 60 },
 ///   "limits": { "max_request_len": 16383, "puzzle_bits": 18, "provers": null, "split_hybrid": false,
 ///               "hold_connection_port": null },
-///   "chain": { "rpc": "127.0.0.1:8899", "program": "<base58>", "genesis": "<base58>",
-///              "poll_ms": 500, "timeout_s": 300 },
+///   "chain": { "rpc": ["127.0.0.1:8899", "https://rpc.example.org"], "program": "<base58>",
+///              "genesis": "<base58>", "poll_ms": 500, "timeout_s": 300 },
 ///   "log": "-" }
 /// ```
 ///
-/// `chain` (optional) serves chain-ordered release for sol-pqtlsn (`pqtlsn_mpc::chain`): the
-/// validator this seat trusts for finality, the program whose request accounts it reads, the
+/// `chain` (optional) serves chain-ordered release for sol-pqtlsn (`pqtlsn_mpc::chain`): at least
+/// two RPC endpoints this seat reads finality from, which must agree (a validator on this host as
+/// `127.0.0.1:port`, or `https://`), the program whose request accounts it reads, the
 /// cluster's genesis hash (default: the validator's answer), `owner`, the Solana key (base58) that
 /// owns this seat in its seat set (the seat works only for requests whose set lists its key with
 /// this owner), and `release_cmd`, the shell command that posts its release (`PQTLSN_SOL_RELEASE`

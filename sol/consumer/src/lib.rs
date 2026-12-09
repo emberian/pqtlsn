@@ -20,7 +20,7 @@
 
 /// Consumer account layout.
 pub mod layout {
-    pub const MAGIC: [u8; 8] = *b"PQSLCON2";
+    pub const MAGIC: [u8; 8] = *b"PQSLCON3";
     pub const SOL_PROGRAM: usize = 8;
     pub const SERVER_ID: usize = 40;
     pub const TEMPLATE: usize = 72;
@@ -36,14 +36,17 @@ pub mod layout {
     pub const PRICE_MICRO: usize = 176; // u64
     pub const PRICE_DATE: usize = 184; // u64, the server's Date
     pub const PRICE_SLOT: usize = 192; // u64
-    pub const QUERY: usize = 200; // QUERY_LEN
+    /// The seat set this consumer trusts, and the least threshold it takes an answer under.
+    pub const SEAT_SET: usize = 200; // 32
+    pub const MIN_THRESHOLD: usize = 232; // u8
+    pub const QUERY: usize = 240; // QUERY_LEN
     pub const QUERY_LEN: usize = core::mem::size_of::<pqtlsn_sol_extract::Query>();
     pub const URL: usize = QUERY + QUERY_LEN; // up to MAX_URL
     pub const MAX_URL: usize = pqtlsn_sol_wire::account::request::MAX_URL;
     pub const LEN: usize = URL + MAX_URL;
     pub const SEED: &[u8] = b"consumer";
     /// `Init` data before the URL: everything from `sol_program` to `url_len`.
-    pub const INIT_FIXED: usize = 32 * 3 + 4 + 1 + 8 * 4 + 32 + 2;
+    pub const INIT_FIXED: usize = 32 * 3 + 4 + 1 + 8 * 4 + 32 + 32 + 1 + 2;
 }
 
 /// `"0.0421"` as millionths; `None` for anything but `digits[.digits]` with at most 6 decimals.
@@ -168,9 +171,11 @@ mod program {
         c[L::REQUIRE_AUTHENTICATED] = d[100];
         c[L::FEE..L::CLAIM_WINDOW + 8].copy_from_slice(&d[101..133]);
         c[L::ADMIN..L::ADMIN + 32].copy_from_slice(&d[133..165]);
-        c[L::URL_LEN..L::URL_LEN + 2].copy_from_slice(&d[165..167]);
-        c[L::URL..L::URL + url_len].copy_from_slice(&d[167..167 + url_len]);
-        c[L::QUERY..L::QUERY + L::QUERY_LEN].copy_from_slice(&d[167 + url_len..]);
+        c[L::SEAT_SET..L::SEAT_SET + 32].copy_from_slice(&d[165..197]);
+        c[L::MIN_THRESHOLD] = d[197];
+        c[L::URL_LEN..L::URL_LEN + 2].copy_from_slice(&d[198..200]);
+        c[L::URL..L::URL + url_len].copy_from_slice(&d[200..200 + url_len]);
+        c[L::QUERY..L::QUERY + L::QUERY_LEN].copy_from_slice(&d[200 + url_len..]);
         Ok(())
     }
 
@@ -192,6 +197,9 @@ mod program {
             }
             if sol.address().as_array() != &arr::<32>(&c, L::SOL_PROGRAM)? {
                 return Err(ProgramError::IncorrectProgramId);
+            }
+            if seat_set.address().as_array() != &arr::<32>(&c, L::SEAT_SET)? {
+                return Err(STATE);
             }
             let deadline = Clock::get()?.slot.saturating_add(u64::from_le_bytes(arr(&c, L::DEADLINE_SLOTS)?));
             let url_len = usize::from(u16::from_le_bytes(arr(&c, L::URL_LEN)?));
@@ -250,13 +258,23 @@ mod program {
         let r = request.try_borrow()?;
         let ans = account::answer(&r).ok_or(ProgramError::Custom(1))?;
         // The server, the template and the very query this consumer asks: an answer to another
-        // question (another JSON pointer on the same server) is not this one.
+        // question (another JSON pointer on the same server) is not this one. And the seats it
+        // trusts, at its threshold, under the engine it requires, for a request it made.
         if ans.server_id != arr::<32>(&c, L::SERVER_ID)?
             || ans.template != arr::<32>(&c, L::TEMPLATE)?
             || ans.query.get(..L::QUERY_LEN) != Some(&c[L::QUERY..L::QUERY + L::QUERY_LEN])
             || ans.kind != pqtlsn_sol_extract::TYPE_NUMBER
+            || ans.seat_set != arr::<32>(&c, L::SEAT_SET)?
+            || ans.threshold < c[L::MIN_THRESHOLD]
+            || (c[L::REQUIRE_AUTHENTICATED] != 0 && ans.engine != pqtlsn_sol_wire::statement::ENGINE_AUTHENTICATED_SHARED)
+            || ans.requester != *consumer.address().as_array()
         {
             return Err(ProgramError::Custom(2));
+        }
+        // Never older than the price it holds (sol-review-3 L3): anyone may call this with any
+        // fulfilled request of this consumer still inside the age limit.
+        if ans.date_unix <= u64::from_le_bytes(arr(&c, L::PRICE_DATE)?) {
+            return Err(ProgramError::Custom(5));
         }
         let now = Clock::get()?.unix_timestamp;
         if now.saturating_sub(ans.date_unix as i64) > i64::from(u32::from_le_bytes(arr(&c, L::MAX_AGE)?)) {

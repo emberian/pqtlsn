@@ -88,6 +88,15 @@ pub fn pad_commitment(pad: &[u8], salt: &[u8; 32]) -> [u8; 32] {
     pqtlsn_sol_wire::digest::pad_commitment(&pqtlsn_crypto::keccak::Keccak256, pad, salt)
 }
 
+/// [`pqtlsn_sol_wire::digest::seat_keys`] of `SHA3-256` of each key in `keys` (the seats' ML-DSA-87
+/// verification keys, by seat index): what a seat writes from its own roster and a receipt's
+/// carried keys must hash to (sol-review-2 G2).
+#[must_use]
+pub fn seat_keys_digest(keys: &[Vec<u8>]) -> [u8; 32] {
+    let digests: Vec<[u8; 32]> = keys.iter().map(|k| pqtlsn_crypto::keccak::sha3_256(k)).collect();
+    pqtlsn_sol_wire::digest::seat_keys(&Keccak256, &digests)
+}
+
 /// The share commitment of a seat outside the committee ([`crate::session::Committee`]):
 /// `SHA3-256("pqtlsn/outer-share" || sid || seat || v)` of the masked share `v` the computation
 /// output publicly. That seat never holds its share inside the computation, so it cannot commit
@@ -137,6 +146,9 @@ pub struct Statement {
     /// Under [`ReleaseOrder::ChainOrdered`], [`pad_commitment`] of the prover's pad on that secret
     /// and its salt, output by the application stage; zero otherwise.
     pub pad_commitment: [u8; 32],
+    /// [`seat_keys_digest`] of every seat's ML-DSA-87 key, by seat index, as the session's roster
+    /// holds them.
+    pub seat_keys: [u8; 32],
     /// [`pqtlsn_tls::request::template_digest`] of the request as every seat checked it: the
     /// public bytes, and where the private bytes are with their class. All zero if the session
     /// sent no request. A verifier given the template sees exactly what was asked.
@@ -311,6 +323,7 @@ pub fn signed_message(
         slot: st.chain.slot,
         slot_hash: st.chain.slot_hash,
         pad_commit: st.pad_commitment,
+        seat_keys: st.seat_keys,
     };
     let mut v = wire.to_bytes().to_vec();
     v.push(u8::try_from(st.server_name.len()).expect("a DNS name is at most 253 bytes"));
@@ -398,6 +411,7 @@ impl SignedMessage {
             resp_ciphertext_commit: w.resp_commit,
             sats_commitment: w.sats_commit,
             pad_commitment: w.pad_commit,
+            seat_keys: w.seat_keys,
             request_template: w.template,
             context: w.request_account,
             release: w.release,
@@ -544,6 +558,7 @@ impl SessionParty {
             resp_ciphertext_commit: self.resp_commit?,
             sats_commitment: self.sats_commitment?,
             pad_commitment: if self.cfg.release == ReleaseOrder::ChainOrdered { self.pad_commitment? } else { [0; 32] },
+            seat_keys: seat_keys_digest(&self.roster[1..]),
             request_template: self.request_template.unwrap_or_default(),
             context: self.cfg.context,
             release: self.cfg.release,
@@ -1067,6 +1082,7 @@ mod tests {
             release: p.cfg.release,
             chain: p.chain_binding().unwrap(),
             pad_commitment: p.pad_commitment.unwrap_or_default(),
+            seat_keys: seat_keys_digest(&p.roster[1..]),
             ..statement_with(p.sats_commitment.unwrap(), resp, p.request_commit().unwrap())
         }
     }
@@ -1075,6 +1091,7 @@ mod tests {
         Statement {
             sats_commitment,
             pad_commitment: [0; 32],
+            seat_keys: [0; 32],
             group: NamedGroup::MlKem1024,
             suite: CipherSuite::ChaCha20Poly1305Sha256,
             time_unix: unix_now(),

@@ -338,6 +338,10 @@ impl HandshakeEngine for Session {
         self.parties[0].pad_commitment.unwrap_or_default()
     }
 
+    fn seat_keys(&self) -> [u8; 32] {
+        crate::quorum::seat_keys_digest(&self.parties[0].roster[1..])
+    }
+
     fn request_template(&self) -> [u8; 32] {
         self.parties[0].request_template.unwrap_or_default()
     }

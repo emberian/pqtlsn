@@ -567,7 +567,8 @@ fn chain_ordered_asymmetric(chain: &Arc<FakeChain>, posting: Arc<Posting>, journ
     let mut cfg = asymmetric(NamedGroup::MlKem1024);
     cfg.release = pqtlsn_mpc::quorum::ReleaseOrder::ChainOrdered;
     cfg.context = ACCT;
-    (cfg.chain_slot, cfg.chain_slot_hash) = pqtlsn_mpc::chain::newest_slot(&**chain).unwrap();
+    (cfg.chain_slot, cfg.chain_slot_hash) =
+        pqtlsn_mpc::chain::session_slot(&**chain, &ACCT, std::time::Duration::from_millis(5), std::time::Duration::from_secs(20)).unwrap();
     let (pki, policy) = test_pki();
     let mut s = Session::unprepared(cfg, policy).unwrap();
     let jorts = JortsSeat::new(pqtlsn_crypto::jorts::JortsKey::generate([4; 32], [5; 20]), Some(journal)).unwrap();

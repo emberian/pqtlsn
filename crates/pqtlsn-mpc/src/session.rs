@@ -223,6 +223,11 @@ pub trait HandshakeEngine {
     fn pad_commitment(&self) -> [u8; 32] {
         [0; 32]
     }
+    /// [`crate::quorum::seat_keys_digest`] of the seats' keys as this party's roster holds them
+    /// (none for an engine without seats).
+    fn seat_keys(&self) -> [u8; 32] {
+        crate::quorum::seat_keys_digest(&[])
+    }
     /// The server's encrypted application records, as received and before anyone can read them;
     /// returns their commitment as every party computed it.
     fn response(&mut self, records: &[Vec<u8>]) -> Result<[u8; 32]>;

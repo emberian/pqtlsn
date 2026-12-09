@@ -295,6 +295,10 @@ impl Receipt {
         if self.seat_keys.iter().enumerate().any(|(i, k)| self.seat_keys[..i].contains(k)) {
             return Err(refused("the receipt carries one seat key under two indices"));
         }
+        // The keys, by index, are the ones every signing seat held (review-2 G2, part 3).
+        if crate::quorum::seat_keys_digest(&self.seat_keys) != st.seat_keys {
+            return Err(refused("the receipt's seat keys are not the ones the seats signed for"));
+        }
         let mut signers = Vec::new();
         for s in &self.signatures {
             if count_valid_signatures(&self.seat_keys, &self.signed_message, std::slice::from_ref(s)) == 1 && !signers.contains(&s.seat) {

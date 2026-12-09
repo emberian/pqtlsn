@@ -181,19 +181,20 @@ above can require a session to be registered in advance.
 
 ## sol-pqtlsn: answers for Solana programs
 
-**Status: not deployed, under independent review; do not deploy this commit.** The reviews' high findings
-(F1 to F4, G1, G2) have fixes in this commit that the reviewers have not yet re-read. Known open, each line
-removed when its fix lands:
-- No instruction returns a seat's stake; it is locked forever (review F8a).
-- A seat that double-signed escapes slashing by rotating its key first (F8b).
-- Seat keys are not bound into the signed statement; off-chain verifiers rely on `verify` refusing a repeated
-  key and on `--pin` listing each seat's key in order (G2, part 3).
+**Status: not deployed, under independent review; do not deploy this commit.** The reviews' findings
+(F1 to F8, G1 to G3, and the third review's H1, H3 for `t < n`, M1 to M3, L1 to L7) have fixes in this
+commit that the reviewers have not yet re-read. Known open, each line removed when its fix lands:
 - A prover is paid in full for a server alert it provoked, without fetching anything (review-3 H2; the
   payout rule awaits a design decision).
 - With `t = n`, a seat that posts a wrong share cannot be told apart and the request ends with the seats
   silent (H3, the `t = n` part).
 
-Low findings of the third review (L1 to L5, L7) are also open.
+The design as a reviewer should attack it, with its open questions (Q1 to Q16), is
+[`docs/sol-pqtlsn-design.md`](docs/sol-pqtlsn-design.md). Among those the code does not settle: under the
+asymmetric engine a prover that peeked can commit anything and get its bond back (Q1); a bad tag or a server
+alert counts against the prover although an on-path party can cause either (Q3); a release that lands after the
+secret is out is refused, so the slowest honest seat is unpaid (Q14); a chain-ordered request is one record, at
+most 16 KB (Q16).
 
 A Solana program asks for a value from an HTTPS API, a prover fetches it in a pqtlsn session, and the
 program decrypts the server's response and extracts the value itself. The seats attest as little as
@@ -205,8 +206,9 @@ a deadline and a claim window. A prover claims it with a bond and runs a session
 account (`pqtlsn notarize-2pc` or `notarize-quorum` with `--sol-request`, `--sol-rpc`, `--sol-program`,
 `--sol-session`). When the response has arrived, the prover posts `Commit`: the statement the seats are about
 to sign and a commitment to the response ciphertext (a Keccak Merkle tree over each record's header and tag
-and its 64-byte chunks). Each seat waits until it reads that commitment, at **finalized** commitment, from a
-validator its own operator chose (and, under the asymmetric engine, until the proof of the whole computation
+and its 64-byte chunks). Each seat waits until it reads that commitment, at **finalized** commitment, from at
+least two RPC endpoints its own operator chose (a validator on its host, or HTTPS through pqtlsn's own TLS
+client), which must agree (and, under the asymmetric engine, until the proof of the whole computation
 verifies), and only then posts its own `Release`: its Shamir share of the server traffic secret and its
 signature over the share and the commitment it read. The prover never holds a release the chain has not seen.
 The seats hold Shamir shares of the secret xor the prover's pad, never the secret: the application stage
@@ -232,9 +234,11 @@ quorum shape; that the statement's time is near the chain's clock and after the 
 one the chain's `SlotHashes` holds for a slot inside the claim window (so the session began after the claim).
 One commitment per request, from the submitter only, before the deadline.
 
-**What the seats sign.** A fixed 474-byte statement `H_C` (`pqtlsn_sol_wire::statement`): the session, the
-server's name and key, the transcript, the request template and request record commitment, the commitment to
-the traffic secret, the engine, the program, cluster, request account and submitter, and the slot. It names no
+**What the seats sign.** A fixed 538-byte statement `H_C` (`pqtlsn_sol_wire::statement`, tag
+`sol-pqtlsn/C/v4`): the session, the server's name and key, the transcript, the request template and request
+record commitment, the commitment to the traffic secret, the engine, the program, cluster, request account and
+submitter, the slot, the prover's pad commitment, and a digest of every seat's ML-DSA-87 key (`pqtlsn verify`
+refuses a receipt whose carried keys do not hash to it). It names no
 response, and is signed with ML-DSA-87 for verifiers off-chain. On-chain, each seat's release is signed with its
 own Jorts Everyday80 key (868 bytes) over `Keccak-256` of the program, the request account, the statement's
 digest, the response commitment and record count the seat read from the finalized account, its seat index and
@@ -245,31 +249,39 @@ seat set lists its own key with its own owner; it releases once per request acco
 (synced) before it leaves, so a crash neither reuses a leaf nor signs twice, and a retry posts the same
 signature. The last leaf of a key is kept to sign its rotation. The keys live
 in the seat's signer process (`pqtlsn notary-signer --jorts-seed-file`) or its daemon (`"jorts_seed_file"`),
-and the daemon's `"chain"` block names its validator. A seat key is rotated by a signature of its current
-key, and expires at a slot it was registered with.
+and the daemon's `"chain"` block names its RPC endpoints (at least two). A seat key is rotated by a signature of
+its current key, and expires at a slot it was registered with; the replaced key stays on-chain, so a seat that
+double-signed is slashed after a rotation too. A seat's owner withdraws its stake once the seat has expired and
+432,000 slots (the challenge period) have passed.
 
 **Two engines.** Under the authenticated engine nobody on the prover's side can read the response before it
 is committed, so a prover cannot look and then decide whether to commit. Under the two-party asymmetric
 engine a cheating prover can learn the keys early; it still cannot fabricate a response, because the notary
 opens its inputs only after the finalized commitment and signs only if the proof of the whole computation
 verifies (`tests/asymmetric.rs`, `asymmetric_prover_fabricating_records_gets_no_signature_under_chain_ordering`).
-What it can do is look and walk away before committing, and only its bond deters that; a request that needs no
-reroll by construction demands the authenticated engine. After the commitment a prover cannot withhold an
+What it can do is look and walk away before committing, which costs its bond, or look and commit anything: the
+proof then fails, the notary does not release, and the request expires with the seats marked silent and the bond
+returned, since the chain cannot tell a failed proof from a silent seat (design Q1, open). A request that needs
+no reroll by construction demands the authenticated engine. After the commitment a prover cannot withhold an
 answer under either engine: the seats release on-chain themselves, and a released request that is not opened
 by the deadline plus a grace period costs the prover its bond, since only the prover holds the committed
 ciphertext and nothing else can stop a stream.
 
 **Fees.** Fees, prover bonds and seat stake are in the DREGG token (Token-2022) only; SOL pays transaction
-fees and rent. The requester escrows the fee; on opening it is split between the prover, the releasing seats,
-whoever landed the concluding stream transaction (reimbursed, at most a tenth of the fee), a burn share and a
-treasury share (burn plus treasury capped at 2,000 bps by a program constant); the split is fixed when the
+fees and rent. The requester escrows the fee; on opening it is split between the prover (with the opener's reward, at most
+a tenth of the fee: only the prover holds the ciphertext, so a front-runner copying the concluding stream
+transaction gains nothing), the seats whose released share was on the reconstructed polynomial, a burn share and
+a treasury share (burn plus treasury capped at 2,000 bps by a program constant); the split is fixed when the
 request is created. Every server outcome pays the prover and returns its bond: a value, an HTTP error status,
 a body too long, or no match. The bond goes to the requester for a record failing its tag, committed records
 that stop before the HTTP message ends, no commitment within the claim window, or a released request not
 streamed to its end by the deadline plus the grace period. If the commitment landed and fewer than `t` seats
 released by the deadline, the seats are at fault: the requester gets the fee, the prover its bond, and the
 silent seats are recorded in the account and logged. A seat that
-signs two different digests with one leaf loses its stake to whoever posts both.
+signs two different digests with one leaf loses its stake to whoever posts both. A consumer reading an answer
+checks what `account::answer` returns besides the value (the seat set, the threshold, the engine and the
+requester), since whoever creates a request chooses its seats; the example consumer pins a seat set and a
+minimum threshold and refuses an answer no newer than the last one it used.
 
 **Measured** (LiteSVM, SBF v3): ChaCha20-Poly1305 4,395 CU per 64 bytes; with every stream transaction
 carrying its proof, a 330-byte response opens in 4 stream transactions and 108k CU, 1.2 kB in 5 and 189k CU,
@@ -279,9 +291,17 @@ bytes each.
 **Not built.** Mode T (the seats release the single-use ML-KEM decapsulation key and the chain re-derives the
 whole handshake, so the seats attest only ordering and key generation); threshold signing (one Jorts signature
 per seat today); suites other than `TLS_CHACHA20_POLY1305_SHA256` on-chain; a fraud-proof or succinct path for
-responses beyond what streaming carries (about 0.9 kB per transaction). Not yet run end to end with a live
-pqtlsn session and seats in separate processes on a validator; the program has been run on a local
-`solana-test-validator` with canned sessions.
+responses beyond what streaming carries (about 0.9 kB per transaction).
+
+**Run end to end** (2026-12-09, Mac, local `solana-test-validator` 4.0.2, not a public cluster): api.kraken.com
+`GET /0/public/Time`, three `pqtlsn notary-daemon` seats in their own processes (`t = 2`, authenticated engine),
+the prover `notarize-quorum --sol-request`, each seat posting its own release; FULFILLED in three runs, one of them
+asked and read by the example consumer. With the seats' and the prover's chain view over two HTTPS endpoints (two Cloudflare tunnels to
+the validator, through pqtlsn's own TLS client), the session took 39 s wall: 4.4 s preprocessing, 20.8 s in the release phase
+(17 s of it the commitment's finality), and about 13 s outside the MPC phases (the chain reads over HTTPS and
+the wait for a finalized slot at or after the claim, not timed apart); 843k AND triples, prover peak
+2.8 GB; releases 64k and 81k CU, the open 5 stream transactions and 201k CU. In each run the third seat's release
+came after the secret was out and was refused.
 
 ## Machine-checked
 

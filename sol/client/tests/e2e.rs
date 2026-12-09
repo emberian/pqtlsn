@@ -34,10 +34,11 @@ const CONFIG: ConfigParams = ConfigParams { seats_bps: 1_000, burn_bps: 500, tre
 const CLAIM_WINDOW: u64 = 300;
 const SEAT_EXPIRY: u64 = 1_000_000;
 
-/// What the prover receives from a fee for an outcome that pays it (bond excluded).
+/// What the prover receives from a fee for an outcome that pays it (bond excluded): the opener's
+/// reward and its share of the rest.
 fn prover_share(fee: u64) -> u64 {
     let rest = fee - CONFIG.opener_reward;
-    rest - rest / 10 - rest / 20 - rest / 20
+    CONFIG.opener_reward + rest - rest / 10 - rest / 20 - rest / 20
 }
 
 fn seat_keys() -> &'static [JortsKey; 3] {
@@ -356,7 +357,7 @@ impl World {
     }
 
     fn settle(&mut self, req: Address) -> Result<u64, String> {
-        let ix = self.ix.settle(req, self.set, self.prover_token, self.requester_token, self.opener_token, self.treasury);
+        let ix = self.ix.settle(req, self.set, self.prover_token, self.requester_token, self.treasury);
         self.send("settle", &[ix], &[])
     }
 
@@ -542,7 +543,8 @@ fn forged_chunk_or_reordered_records_fail_their_transaction_and_progress_stands(
     // The first transaction again: out of order.
     assert!(w.stream_tx(req, &honest[0]).is_err(), "replayed from record 0");
     assert_eq!(w.data(&req), mark, "no failed transaction changed the account");
-    // A stranger, paying its own transactions, finishes and is the finisher.
+    // A stranger, paying its own transactions, finishes (it gains nothing by it: the opener's
+    // reward is the prover's, sol-review-3 L4).
     let stranger = Keypair::new();
     w.svm.airdrop(&stranger.pubkey(), 1_000_000_000).unwrap();
     for tx in &honest[first..] {
@@ -550,8 +552,10 @@ fn forged_chunk_or_reordered_records_fail_their_transaction_and_progress_stands(
         w.send("stream", &[ix], &[&stranger]).unwrap();
     }
     assert_eq!(w.state(&req), rq::FULFILLED);
-    let d = w.data(&req);
-    assert_eq!(d[rq::FINISHER..rq::FINISHER + 32], stranger.pubkey().to_bytes());
+    let (bp, bs) = (w.balance(&w.prover_token), w.balance(&w.opener_token));
+    w.settle(req).unwrap();
+    assert_eq!(w.balance(&w.prover_token) - bp, prover_share(FEE) + BOND, "the reward is the prover's");
+    assert_eq!(w.balance(&w.opener_token), bs, "the stranger's transactions earn nothing");
 }
 
 #[test]
@@ -572,7 +576,7 @@ fn truncated_response_is_the_provers_fault() {
     assert_eq!(w.state(&req), rq::FAULTED);
     let before = w.balance(&w.requester_token);
     w.settle(req).unwrap();
-    assert_eq!(w.balance(&w.requester_token) - before, FEE - CONFIG.opener_reward + BOND);
+    assert_eq!(w.balance(&w.requester_token) - before, FEE + BOND);
 }
 
 #[test]
@@ -988,11 +992,13 @@ fn a_reused_leaf_is_refused_and_double_signing_is_slashed() {
     // The challenger pays its own transactions (one signature each).
     let ch = w.payer.pubkey();
     let ch_token = token_acct(&mut w.svm, &ch, 0);
-    w.send("slash_stage", &[w.ix.slash_stage(ch, w.set, 0, &d1, &sig1)], &[]).unwrap();
+    w.send("slash_stage", &[w.ix.slash_stage(ch, w.set, 0, None, &d1, &sig1)], &[]).unwrap();
     // Seven accounts and an 868-byte signature need the lookup table to fit.
     assert!(w.send_v0("slash_finish", &[w.ix.slash_finish(ch, w.set, ch_token, &d1, &sig1)]).is_err(), "same digest");
     w.send_v0("slash_finish", &[w.ix.slash_finish(ch, w.set, ch_token, &d2, &sig2)]).unwrap();
     assert_eq!(w.balance(&ch_token), 1_000_000);
+    // sol-review F8b: the slashed seat attests no more.
+    assert!(w.release(req2, &s2, 0, 109).is_err(), "a slashed seat's release");
 }
 
 #[test]
@@ -1018,18 +1024,21 @@ fn rotation_replaces_a_seats_root_and_logs_it() {
     w.commit(req, &s).unwrap();
     w.release(req, &s, 1, 4).unwrap();
     let reused = seat_keys()[1].sign(4, &d, &[1; 20]).unwrap();
-    assert!(w.send("rotate", &[w.ix.rotate_seat_root(w.payer.pubkey(), w.set, 1, &new_pk, exp, &reused)], &[]).is_err(), "a leaf spent on a release");
+    assert!(
+        w.send("rotate", &[w.ix.rotate_seat_root(w.payer.pubkey(), w.set, 1, 0, &new_pk, exp, &reused)], &[]).is_err(),
+        "a leaf spent on a release"
+    );
     let bad = seat_keys()[0].sign(5, &d, &[1; 20]).unwrap();
-    assert!(w.send("rotate", &[w.ix.rotate_seat_root(w.payer.pubkey(), w.set, 1, &new_pk, exp, &bad)], &[]).is_err(), "signed by another seat");
+    assert!(w.send("rotate", &[w.ix.rotate_seat_root(w.payer.pubkey(), w.set, 1, 0, &new_pk, exp, &bad)], &[]).is_err(), "signed by another seat");
     let sig = seat_keys()[1].sign(5, &d, &[1; 20]).unwrap();
     assert!(
-        w.send("rotate", &[w.ix.rotate_seat_root(w.payer.pubkey(), w.set, 1, &new_pk, exp + 1, &sig)], &[]).is_err(),
+        w.send("rotate", &[w.ix.rotate_seat_root(w.payer.pubkey(), w.set, 1, 0, &new_pk, exp + 1, &sig)], &[]).is_err(),
         "expiry not the signed one"
     );
-    w.send("rotate", &[w.ix.rotate_seat_root(w.payer.pubkey(), w.set, 1, &new_pk, exp, &sig)], &[]).unwrap();
+    w.send("rotate", &[w.ix.rotate_seat_root(w.payer.pubkey(), w.set, 1, 0, &new_pk, exp, &sig)], &[]).unwrap();
     assert!(w.last_logs.iter().any(|l| l.starts_with("Program data: ")), "rotation event logged: {:?}", w.last_logs);
     // The replayed rotation is refused (the epoch moved).
-    assert!(w.send("rotate", &[w.ix.rotate_seat_root(w.payer.pubkey(), w.set, 1, &new_pk, exp, &sig)], &[]).is_err());
+    assert!(w.send("rotate", &[w.ix.rotate_seat_root(w.payer.pubkey(), w.set, 1, 0, &new_pk, exp, &sig)], &[]).is_err());
     // The rotated-out key no longer counts; the new one does.
     let req = w.create_request(80, &price_query(), true);
     let sats = [0x80; 32];
@@ -1038,6 +1047,43 @@ fn rotation_replaces_a_seats_root_and_logs_it() {
     assert!(w.release(req, &s, 1, 30).is_err(), "rotated-out root");
     let rel = w.seat_release(req, &s, 1);
     w.release_signed(req, &new, &rel, 30).unwrap();
+    // sol-review F8b: a double signature by the rotated-out key (epoch 0) is still slashable,
+    // through the key the rotation kept.
+    let (d1, d2) = ([0xd1; 32], [0xd2; 32]);
+    let (sig1, sig2) = (seat_keys()[1].sign(9, &d1, &[1; 20]).unwrap(), seat_keys()[1].sign(9, &d2, &[2; 20]).unwrap());
+    let ch = w.payer.pubkey();
+    let ch_token = token_acct(&mut w.svm, &ch, 0);
+    assert!(w.send("slash_stage", &[w.ix.slash_stage(ch, w.set, 1, None, &d1, &sig1)], &[]).is_err(), "not the current key");
+    // Five accounts and an 868-byte signature need the lookup table to fit.
+    w.send_v0("slash_stage", &[w.ix.slash_stage(ch, w.set, 1, Some(0), &d1, &sig1)]).unwrap();
+    w.send_v0("slash_finish", &[w.ix.slash_finish(ch, w.set, ch_token, &d2, &sig2)]).unwrap();
+    assert_eq!(w.balance(&ch_token), 1_000_000, "the stake, slashed after the rotation");
+}
+
+/// sol-review F8a: a seat's owner takes its stake back once its key has expired and the challenge
+/// period after it has passed, not before.
+#[test]
+fn a_seats_stake_is_withdrawn_after_expiry_and_the_challenge_period() {
+    let mut w = World::new();
+    let owner = w.seat_owners[2].insecure_clone();
+    let t = token_acct(&mut w.svm, &owner.pubkey(), 0);
+    let withdraw = |w: &mut World| w.send("withdraw_stake", &[w.ix.withdraw_stake(owner.pubkey(), w.set, t, 2)], &[&owner]);
+    assert!(withdraw(&mut w).is_err(), "a live seat");
+    w.send("expire_seat", &[w.ix.expire_seat(owner.pubkey(), w.set, 2)], &[&owner]).unwrap();
+    let (slot, _) = w.now();
+    assert!(withdraw(&mut w).is_err(), "inside the challenge period");
+    w.svm.warp_to_slot(slot + pqtlsn_sol_wire::account::seats::STAKE_CHALLENGE_SLOTS);
+    assert!(withdraw(&mut w).is_err(), "at its last slot");
+    w.svm.warp_to_slot(slot + pqtlsn_sol_wire::account::seats::STAKE_CHALLENGE_SLOTS + 1);
+    let stranger = Keypair::new();
+    w.svm.airdrop(&stranger.pubkey(), 1_000_000_000).unwrap();
+    let st = token_acct(&mut w.svm, &stranger.pubkey(), 0);
+    assert!(w.send("withdraw_stake", &[w.ix.withdraw_stake(stranger.pubkey(), w.set, st, 2)], &[&stranger]).is_err(), "not the owner");
+    withdraw(&mut w).unwrap();
+    assert_eq!(w.balance(&t), 1_000_000);
+    let set = w.data(&w.set);
+    let at = pqtlsn_sol_wire::account::seats::seat(2) + pqtlsn_sol_wire::account::seats::STAKE;
+    assert_eq!(u64::from_le_bytes(set[at..at + 8].try_into().unwrap()), 0);
 }
 
 #[test]
@@ -1160,7 +1206,7 @@ fn consumer_program_asks_by_cpi_and_reads_the_answer_without_cpi() {
     a.data[13..45].copy_from_slice(&p.to_bytes());
     w.svm.set_account(pd, a).unwrap();
     let url = b"https://api.example.com/v1/price?symbol=DREGG";
-    let (sol_program, server_id, pdas) = (w.program, w.server_id, w.ix.pdas);
+    let (sol_program, server_id, pdas, set) = (w.program, w.server_id, w.ix.pdas, w.set);
     let init_data = |q: &Query| {
         let mut d = vec![0u8];
         d.extend(sol_program.as_ref());
@@ -1173,6 +1219,8 @@ fn consumer_program_asks_by_cpi_and_reads_the_answer_without_cpi() {
         d.extend(2_000u64.to_le_bytes());
         d.extend(CLAIM_WINDOW.to_le_bytes());
         d.extend(p.to_bytes());
+        d.extend(set.to_bytes());
+        d.push(2);
         d.extend((url.len() as u16).to_le_bytes());
         d.extend(url);
         d.extend(q.encode());
@@ -1254,11 +1302,28 @@ fn consumer_program_asks_by_cpi_and_reads_the_answer_without_cpi() {
     // An answer to another query (another numeric field of the same server) at an address the
     // consumer would read is refused; the same account with the consumer's own query is taken.
     let other = Query::json(b"application/json", &[Seg::Key(b"data"), Seg::Key(b"volume")], TYPE_NUMBER, 1 << 20, true).unwrap();
+    // sol-review-3 L3: the same answer again is refused (never older than the price held).
+    assert!(w.send("consumer_use", &[use_ix(nonce)], &[]).is_err(), "not newer than the price held");
+    // A newer answer, one second later by the server's Date.
     let mut forged = w.svm.get_account(&req).unwrap();
+    let date = u64::from_le_bytes(forged.data[rq::RESULT_DATE..rq::RESULT_DATE + 8].try_into().unwrap());
+    forged.data[rq::RESULT_DATE..rq::RESULT_DATE + 8].copy_from_slice(&(date + 1).to_le_bytes());
     forged.data[rq::QUERY..rq::QUERY + L::QUERY_LEN].copy_from_slice(&other.encode());
     w.svm.set_account(w.ix.pdas.request(&consumer, 78), forged.clone()).unwrap();
     assert!(w.send("consumer_use", &[use_ix(78)], &[]).is_err(), "an answer to another query");
     forged.data[rq::QUERY..rq::QUERY + L::QUERY_LEN].copy_from_slice(&price_query().encode());
-    w.svm.set_account(w.ix.pdas.request(&consumer, 78), forged).unwrap();
+    // Coordinator Q11: another seat set, a lower threshold, the other engine, another requester.
+    let refused_with = |w: &mut World, f: &dyn Fn(&mut Vec<u8>)| {
+        let mut a = forged.clone();
+        f(&mut a.data);
+        w.svm.set_account(w.ix.pdas.request(&consumer, 78), a).unwrap();
+        w.send("consumer_use", &[use_ix(78)], &[]).is_err()
+    };
+    assert!(refused_with(&mut w, &|d| d[rq::SEAT_SET..rq::SEAT_SET + 32].copy_from_slice(&[9; 32])), "another seat set");
+    assert!(refused_with(&mut w, &|d| d[rq::THRESHOLD] = 1), "a threshold below the consumer's");
+    assert!(refused_with(&mut w, &|d| d[rq::ENGINE] = ENGINE_ASYMMETRIC_SHARED), "the two-party engine where authenticated is required");
+    assert!(refused_with(&mut w, &|d| d[rq::REQUESTER..rq::REQUESTER + 32].copy_from_slice(&[9; 32])), "another requester");
+    w.svm.set_account(w.ix.pdas.request(&consumer, 78), forged.clone()).unwrap();
     w.send("consumer_use", &[use_ix(78)], &[]).unwrap();
+    assert!(w.send("consumer_use", &[use_ix(nonce)], &[]).is_err(), "the older answer cannot roll the price back");
 }

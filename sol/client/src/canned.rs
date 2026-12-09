@@ -141,6 +141,7 @@ pub fn session(ctx: &Context, sats: [u8; 32], sid: [u8; 32], records: Vec<Vec<u8
         slot: ctx.slot,
         slot_hash: ctx.slot_hash,
         pad_commit: digest::pad_commitment(&Keccak256, &pad, &salt),
+        seat_keys: [0x44; 32],
     };
     Session { sats, pad, salt, statement, records, resp_commit }
 }

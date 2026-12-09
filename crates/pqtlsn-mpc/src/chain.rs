@@ -210,9 +210,35 @@ pub fn check_slot(view: &dyn ChainView, reg: &Registration, slot: u64, hash: &[u
     Ok(())
 }
 
-/// The newest finalized slot and its hash: what a prover proposes when its session starts.
-pub fn newest_slot(view: &dyn ChainView) -> Result<(u64, [u8; 32])> {
-    pqtlsn_sol_wire::slots::newest(&view.slot_hashes()?).ok_or(MpcError::Malformed("SlotHashes"))
+/// The slot a prover names for a session on request `account`: the newest `SlotHashes` entry at
+/// finalized commitment inside the claim window ([`check_slot`]). Right after the claim finalizes
+/// the newest entry can still be older than the claim, and every seat would refuse it; this waits,
+/// polling every `poll`, until the sysvar holds a slot at or after the claim. Refused when the
+/// account is not a claimed request, when the claim window is past before any entry falls in it,
+/// and when `timeout` elapses first.
+pub fn session_slot(view: &dyn ChainView, account: &[u8; 32], poll: Duration, timeout: Duration) -> Result<(u64, [u8; 32])> {
+    let start = Instant::now();
+    loop {
+        let reg = view
+            .account(account)?
+            .as_deref()
+            .and_then(Registration::read)
+            .filter(|r| r.state == request::CLAIMED)
+            .ok_or(MpcError::Refused("the context is not a claimed request account of the program"))?;
+        let window_end = reg.claim_slot.saturating_add(reg.claim_window);
+        let data = view.slot_hashes()?;
+        let mut entries = pqtlsn_sol_wire::slots::entries(&data).ok_or(MpcError::Malformed("SlotHashes"))?;
+        if let Some(e) = entries.find(|(s, _)| *s >= reg.claim_slot && *s <= window_end) {
+            return Ok(e);
+        }
+        if pqtlsn_sol_wire::slots::newest(&data).is_some_and(|(s, _)| s > window_end) {
+            return Err(MpcError::Refused("the request's claim window passed before the session could name a slot in it"));
+        }
+        if start.elapsed() >= timeout {
+            return Err(MpcError::Refused("no finalized slot at or after the claim within the timeout"));
+        }
+        std::thread::sleep(poll);
+    }
 }
 
 /// Wait until `account`, at finalized commitment, holds `digest` as its committed statement
@@ -802,11 +828,51 @@ mod tests {
         let reg = Registration::read(&b).unwrap();
         let (h49, h60, h151) = (chain.add_slot(49), chain.add_slot(60), chain.add_slot(151));
         assert!(check_slot(&chain, &reg, 60, &h60).is_ok());
-        assert_eq!(newest_slot(&chain).unwrap(), (151, h151));
         assert!(check_slot(&chain, &reg, 49, &h49).is_err(), "before the claim (a session run earlier)");
         assert!(check_slot(&chain, &reg, 151, &h151).is_err(), "after the claim window");
         assert!(check_slot(&chain, &reg, 60, &h49).is_err(), "another slot's hash");
         assert!(check_slot(&chain, &reg, 61, &[0; 32]).is_err(), "a slot the chain does not hold");
+    }
+
+    /// The live run's race: a prover started the moment the claim finalized found only slots older
+    /// than the claim in `SlotHashes`. It waits for one in the claim window, names the newest
+    /// there, and is refused once the window is past or the timeout elapses.
+    #[test]
+    fn the_prover_names_a_slot_only_once_the_chain_holds_one_after_the_claim() {
+        let chain = std::sync::Arc::new(FakeChain::default());
+        chain.register([1; 32], [2; 32], 400, false);
+        {
+            let mut accounts = chain.accounts.lock().unwrap();
+            let b = accounts.get_mut(&[1; 32]).unwrap();
+            b[request::CLAIM_SLOT..request::CLAIM_SLOT + 8].copy_from_slice(&50u64.to_le_bytes());
+            b[request::CLAIM_WINDOW..request::CLAIM_WINDOW + 8].copy_from_slice(&100u64.to_le_bytes());
+        }
+        let reg = Registration::read(&chain.account(&[1; 32]).unwrap().unwrap()).unwrap();
+        chain.add_slot(48);
+        let h49 = chain.add_slot(49);
+        let (poll, short) = (Duration::from_millis(1), Duration::from_millis(30));
+        // What the prover named before: the newest entry, older than the claim; every seat refuses it.
+        assert!(check_slot(&*chain, &reg, 49, &h49).is_err());
+        assert!(session_slot(&*chain, &[1; 32], poll, short).is_err(), "nothing after the claim yet");
+        let feeder = {
+            let chain = chain.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                chain.add_slot(50)
+            })
+        };
+        let (slot, hash) = session_slot(&*chain, &[1; 32], poll, Duration::from_secs(10)).unwrap();
+        assert_eq!((slot, hash), (50, feeder.join().unwrap()), "the claim's own slot, once the sysvar holds it");
+        assert!(check_slot(&*chain, &reg, slot, &hash).is_ok(), "a slot every seat accepts");
+        let h120 = chain.add_slot(120);
+        assert_eq!(session_slot(&*chain, &[1; 32], poll, short).unwrap(), (120, h120), "the newest in the window");
+        chain.add_slot(151);
+        assert_eq!(session_slot(&*chain, &[1; 32], poll, short).unwrap(), (120, h120), "not one past the window");
+        chain.slot_hashes.lock().unwrap().retain(|(s, _)| *s > 150);
+        assert!(session_slot(&*chain, &[1; 32], poll, short).is_err(), "the window is past");
+        chain.accounts.lock().unwrap().get_mut(&[1; 32]).unwrap()[request::STATE] = request::COMMITTED;
+        chain.add_slot(60);
+        assert!(session_slot(&*chain, &[1; 32], poll, short).is_err(), "not a claimed request");
     }
 
     #[test]

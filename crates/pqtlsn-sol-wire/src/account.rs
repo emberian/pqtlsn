@@ -20,6 +20,19 @@ pub const REQUEST_SEED: &[u8] = b"request";
 pub const ESCROW_SEED: &[u8] = b"escrow";
 /// Seeds `["slash", challenger, seat_set]` of a double-signing challenge in progress.
 pub const SLASH_SEED: &[u8] = b"slash";
+/// Seeds `["seatkey", seat_set, seat u8, epoch (4, LE)]` of a seat's key as it was in `epoch`,
+/// written when the key is rotated away, so a double signature under it stays slashable.
+pub const SEAT_KEY_SEED: &[u8] = b"seatkey";
+
+/// A seat's former key ([`SEAT_KEY_SEED`]).
+pub mod seat_key {
+    pub const MAGIC: [u8; 8] = *b"PQSLKEY1";
+    pub const SEAT_SET: usize = 8; // 32
+    pub const SEAT: usize = 40; // u8
+    pub const EPOCH: usize = 44; // u32
+    pub const PK: usize = 48; // 40: pk_seed || pk_root
+    pub const LEN: usize = 88;
+}
 
 /// Events the program logs (`sol_log_data`), each `[EVENT_TAG, kind, seat_set (32), seat u8,
 /// epoch (4, LE), pk_seed || pk_root (40), expiry (8, LE)]`: the seat set's audit trail.
@@ -110,6 +123,9 @@ pub mod seats {
     /// `ExpireSeat`.
     pub const EXPIRY: usize = 224; // u64
     pub const SEAT_LEN: usize = 232;
+    /// Slots after a seat's expiry before its owner may withdraw its stake: evidence of a double
+    /// signature by any of its keys can still be brought until then (about two days).
+    pub const STAKE_CHALLENGE_SLOTS: u64 = 432_000;
 
     pub const LEN: usize = SEAT0 + MAX * SEAT_LEN;
 
@@ -252,8 +268,7 @@ pub mod request {
     pub const OPENER_REWARD: usize = 816; // u64
     /// The slot at which the secret was reconstructed.
     pub const RELEASE_SLOT: usize = 824; // u64
-    /// Who landed the transaction that concluded the stream (paid the opener's reward).
-    pub const FINISHER: usize = 832; // 32
+                                         // 832..864 unused (formerly the finisher, whose reward now goes to the prover).
     /// The treasury token account as configured when the request was created.
     pub const TREASURY: usize = 864; // 32
     /// The prover's pad on the released secret, set at commit once it opens the statement's pad
@@ -272,6 +287,14 @@ pub mod request {
 pub struct Answer<'a> {
     pub server_id: [u8; 32],
     pub template: [u8; 32],
+    /// The seat set whose seats released the secret, the threshold their statement named, and
+    /// the engine byte it ran under: a consumer checks them against what it trusts (a request's
+    /// creator chooses all three).
+    pub seat_set: [u8; 32],
+    pub threshold: u8,
+    pub engine: u8,
+    /// Who created (and paid for) the request.
+    pub requester: [u8; 32],
     /// The account from [`request::QUERY`] on: the query's bytes first.
     pub query: &'a [u8],
     pub date_unix: u64,
@@ -295,6 +318,10 @@ pub fn answer(data: &[u8]) -> Option<Answer<'_>> {
     Some(Answer {
         server_id: arr(data, SERVER_ID)?,
         template: arr(data, TEMPLATE)?,
+        seat_set: arr(data, SEAT_SET)?,
+        threshold: *data.get(THRESHOLD)?,
+        engine: *data.get(ENGINE)?,
+        requester: arr(data, REQUESTER)?,
         query: data.get(QUERY..)?,
         date_unix: u64_at(data, RESULT_DATE)?,
         kind: *data.get(RESULT_KIND)?,

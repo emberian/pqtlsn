@@ -451,6 +451,7 @@ mod tests {
             resp_ciphertext_commit: [resp; 32],
             sats_commitment: [7; 32],
             pad_commitment: [0; 32],
+            seat_keys: [0; 32],
             request_template: [8; 32],
             context: [0; 32],
             release: crate::quorum::ReleaseOrder::Relayed,

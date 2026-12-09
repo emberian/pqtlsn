@@ -86,6 +86,10 @@ impl Pdas {
     pub fn slash(&self, challenger: &Address, seat_set: &Address) -> Address {
         Address::find_program_address(&[SLASH_SEED, challenger.as_ref(), seat_set.as_ref()], &self.program).0
     }
+    /// Seat `seat`'s key as it was in `epoch` (kept when rotated away).
+    pub fn seat_key(&self, seat_set: &Address, seat: u8, epoch: u32) -> Address {
+        Address::find_program_address(&[SEAT_KEY_SEED, seat_set.as_ref(), &[seat], &epoch.to_le_bytes()], &self.program).0
+    }
 }
 
 /// Instruction builders, one per program instruction (account lists as in `pqtlsn_sol_wire::ix`).
@@ -167,12 +171,28 @@ impl Ix {
         self.ix(vec![ws(creator), w(set), w(self.pdas.vault(&set)), r(dregg_mint()), r(token_2022()), r(SYSTEM)], d)
     }
 
-    pub fn rotate_seat_root(&self, payer: Address, set: Address, seat: u8, new_pk: &[u8; 40], new_expiry: u64, sig: &[u8]) -> Instruction {
+    /// `epoch` is the seat's current one (as the seat set holds it): the replaced key is kept at
+    /// [`Pdas::seat_key`] for it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rotate_seat_root(
+        &self,
+        payer: Address,
+        set: Address,
+        seat: u8,
+        epoch: u32,
+        new_pk: &[u8; 40],
+        new_expiry: u64,
+        sig: &[u8],
+    ) -> Instruction {
         let mut d = vec![ix::ROTATE_SEAT_ROOT, seat];
         d.extend(new_pk);
         d.extend(new_expiry.to_le_bytes());
         d.extend(sig);
-        self.ix(vec![rs(payer), w(set)], d)
+        self.ix(vec![ws(payer), w(set), r(SYSTEM), w(self.pdas.seat_key(&set, seat, epoch))], d)
+    }
+
+    pub fn withdraw_stake(&self, owner: Address, set: Address, owner_token: Address, seat: u8) -> Instruction {
+        self.ix(vec![rs(owner), w(set), w(owner_token), w(self.pdas.vault(&set)), r(dregg_mint()), r(token_2022())], vec![ix::WITHDRAW_STAKE, seat])
     }
 
     pub fn expire_seat(&self, authority: Address, set: Address, seat: u8) -> Instruction {
@@ -286,15 +306,7 @@ impl Ix {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn settle(
-        &self,
-        req: Address,
-        set: Address,
-        prover_token: Address,
-        requester_token: Address,
-        finisher_token: Address,
-        treasury: Address,
-    ) -> Instruction {
+    pub fn settle(&self, req: Address, set: Address, prover_token: Address, requester_token: Address, treasury: Address) -> Instruction {
         self.ix(
             vec![
                 w(req),
@@ -303,7 +315,6 @@ impl Ix {
                 w(self.pdas.vault(&set)),
                 w(prover_token),
                 w(requester_token),
-                w(finisher_token),
                 w(treasury),
                 w(dregg_mint()),
                 r(token_2022()),
@@ -316,11 +327,14 @@ impl Ix {
         self.ix(vec![ws(requester), w(req), w(self.pdas.escrow(&req)), w(requester_token), r(dregg_mint()), r(token_2022())], vec![ix::CLOSE_REQUEST])
     }
 
-    pub fn slash_stage(&self, challenger: Address, set: Address, seat: u8, digest: &[u8; 32], sig: &[u8; 868]) -> Instruction {
+    /// With `epoch`, the signature is by the key seat `seat` held in that earlier epoch.
+    pub fn slash_stage(&self, challenger: Address, set: Address, seat: u8, epoch: Option<u32>, digest: &[u8; 32], sig: &[u8; 868]) -> Instruction {
         let mut d = vec![ix::SLASH_STAGE, seat];
         d.extend(digest);
         d.extend(sig);
-        self.ix(vec![ws(challenger), w(self.pdas.slash(&challenger, &set)), r(set), r(SYSTEM)], d)
+        let mut accounts = vec![ws(challenger), w(self.pdas.slash(&challenger, &set)), r(set), r(SYSTEM)];
+        accounts.extend(epoch.map(|e| r(self.pdas.seat_key(&set, seat, e))));
+        self.ix(accounts, d)
     }
 
     pub fn slash_finish(&self, challenger: Address, set: Address, challenger_token: Address, digest: &[u8; 32], sig: &[u8; 868]) -> Instruction {

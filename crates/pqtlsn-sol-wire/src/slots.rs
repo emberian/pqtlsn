@@ -2,8 +2,9 @@
 //! three minutes), newest first, as `count u64 || count x (slot u64 || hash (32))`, little-endian.
 //!
 //! A chain-ordered statement names one of them ([`crate::statement`]): the prover takes the newest
-//! at finalized commitment when the session starts, each seat finds it in the sysvar its own
-//! validator reports, and the program finds it in the sysvar at `Commit`.
+//! at finalized commitment inside the request's claim window when the session starts (waiting for
+//! one at or after the claim), each seat finds it in the sysvar its own validator reports, and the
+//! program finds it in the sysvar at `Commit`.
 
 /// The sysvar's address, `SysvarS1otHashes111111111111111111111111111`.
 pub const ID: [u8; 32] =

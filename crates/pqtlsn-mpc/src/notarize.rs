@@ -305,6 +305,7 @@ fn drive(
         resp_ciphertext_commit: resp_commit,
         sats_commitment,
         pad_commitment: engine.pad_commitment(),
+        seat_keys: engine.seat_keys(),
         request_template: engine.request_template(),
         context: engine.context(),
         release,

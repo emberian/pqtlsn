@@ -2,7 +2,7 @@
 //!
 //! | offset | bytes | field |
 //! |---|---|---|
-//! | 0 | 16 | [`TAG`] `"sol-pqtlsn/C/v3\0"` |
+//! | 0 | 16 | [`TAG`] `"sol-pqtlsn/C/v4\0"` |
 //! | 16 | 32 | `program_id`: the Solana program that may consume it (zero off-chain) |
 //! | 48 | 32 | `genesis`: the cluster's genesis hash (zero off-chain) |
 //! | 80 | 32 | `sid`: the session id |
@@ -28,6 +28,7 @@
 //! | 434 | 8 | `slot`: a slot of the cluster at or after the claim, finalized when the session began (zero off-chain) |
 //! | 442 | 32 | `slot_hash`: that slot's bank hash, as the `SlotHashes` sysvar holds it ([`crate::slots`]) |
 //! | 474 | 32 | `pad_commit`: under [`Release::ChainOrdered`] `Keccak-256("pqtlsn/pad" ‖ pad ‖ salt)` of the prover's pad on the released secret ([`crate::digest::pad_commitment`]), computed in the MPC; zero under [`Release::Relayed`] |
+//! | 506 | 32 | `seat_keys` ([`crate::digest::seat_keys`]): the seats' ML-DSA-87 keys, by seat index, as each signing seat holds them |
 //!
 //! The prover proposes `(slot, slot_hash)` in the session's configuration, so it is fixed in the
 //! session id before any key exists; each seat checks it against the chain it watches and the
@@ -39,15 +40,15 @@
 //! coalition of seats holds `SATS_0` before the response is fixed on-chain, and a reconstruction
 //! that fails `sats_commit` is never the pad's doing.
 //!
-//! [`STATEMENT_LEN`] = 506 bytes. The seats sign the bytes with ML-DSA-87 for verifiers
+//! [`STATEMENT_LEN`] = 538 bytes. The seats sign the bytes with ML-DSA-87 for verifiers
 //! off-chain and their Keccak-256, [`Statement::digest`], with Jorts Everyday80 for the program.
 
 use crate::Keccak;
 
 /// The statement's first 16 bytes.
-pub const TAG: [u8; 16] = *b"sol-pqtlsn/C/v3\0";
+pub const TAG: [u8; 16] = *b"sol-pqtlsn/C/v4\0";
 /// Length of an encoded statement.
-pub const STATEMENT_LEN: usize = 506;
+pub const STATEMENT_LEN: usize = 538;
 /// The engine byte of the authenticated engine with the key exchange shared: nobody on the
 /// prover's side can read the response before it is committed.
 pub const ENGINE_AUTHENTICATED_SHARED: u8 = 1;
@@ -110,6 +111,7 @@ pub struct Statement {
     pub slot: u64,
     pub slot_hash: [u8; 32],
     pub pad_commit: [u8; 32],
+    pub seat_keys: [u8; 32],
 }
 
 /// Why an encoding is refused.
@@ -161,6 +163,7 @@ impl Statement {
         b[434..442].copy_from_slice(&self.slot.to_le_bytes());
         b[442..474].copy_from_slice(&self.slot_hash);
         b[474..506].copy_from_slice(&self.pad_commit);
+        b[506..538].copy_from_slice(&self.seat_keys);
         b
     }
 
@@ -201,6 +204,7 @@ impl Statement {
             slot: u64::from_le_bytes(arr(b, 434)),
             slot_hash: arr(b, 442),
             pad_commit: arr(b, 474),
+            seat_keys: arr(b, 506),
         };
         let (n, t) = (u32::from(s.seats), u32::from(s.threshold));
         let within = n >= 128 || s.committee >> n == 0;
@@ -289,6 +293,7 @@ mod tests {
             slot: 77,
             slot_hash: [12; 32],
             pad_commit: [13; 32],
+            seat_keys: [14; 32],
         }
     }
 

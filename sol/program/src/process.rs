@@ -166,6 +166,7 @@ pub fn process(id: &Address, accounts: &mut [AccountView], data: &[u8]) -> Progr
         ix::SLASH_FINISH => slash_finish(id, accounts, d),
         ix::WITHDRAW_EARNED => withdraw_earned(id, accounts, d),
         ix::EXPIRE_SEAT => expire_seat(id, accounts, d),
+        ix::WITHDRAW_STAKE => withdraw_stake(id, accounts, d),
         _ => Err(BAD),
     }
 }
@@ -396,13 +397,47 @@ fn seat_pk(s: &[u8], k: usize) -> Result<[u8; jorts::PK_LEN], ProgramError> {
 
 /// Verify `sig` by seat `k` over `msg`; returns the leaf.
 fn verify_seat(s: &[u8], k: usize, msg: &[u8; 32], sig: &[u8]) -> Result<u32, ProgramError> {
-    let pk = seat_pk(s, k)?;
+    verify_pk(&seat_pk(s, k)?, msg, sig)
+}
+
+/// Verify `sig` under the Jorts key `pk` over `msg`; returns the leaf.
+fn verify_pk(pk: &[u8; jorts::PK_LEN], msg: &[u8; 32], sig: &[u8]) -> Result<u32, ProgramError> {
     let sig: &[u8; jorts::SIG_LEN] = sig.try_into().map_err(|_| BAD)?;
-    jorts::verify(&SolKeccak, &pk, msg, sig).ok_or(e(err::SIGNATURE))
+    jorts::verify(&SolKeccak, pk, msg, sig).ok_or(e(err::SIGNATURE))
+}
+
+/// The owner takes the seat's whole stake once its key has expired and the challenge period after
+/// it has passed (sol-review F8a): until then a double signature by any key it held can still
+/// take the stake.
+fn withdraw_stake(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
+    let [owner, set, owner_token, vault, mint, token] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
+    signer(owner)?;
+    check(set, id, st::LEN, &st::MAGIC)?;
+    check_vault(id, set, vault)?;
+    let k = usize::from(*d.first().ok_or(BAD)?);
+    if d.len() != 1 {
+        return Err(BAD);
+    }
+    let dec = chain::dregg_decimals(mint)?;
+    let (slot, _) = chain::clock()?;
+    let stake = {
+        let mut s = set.try_borrow_mut()?;
+        let at = st::seat(k);
+        if k >= usize::from(s[st::N]) || s[at + st::OWNER..at + st::OWNER + 32] != *owner.address().as_array() {
+            return Err(SIGNER);
+        }
+        if slot <= rd_u64(&s, at + st::EXPIRY)?.saturating_add(st::STAKE_CHALLENGE_SLOTS) {
+            return Err(e(err::TOO_EARLY));
+        }
+        let stake = rd_u64(&s, at + st::STAKE)?;
+        wr(&mut s, at + st::STAKE, &0u64.to_le_bytes())?;
+        stake
+    };
+    pay_from_vault(set, vault, mint, owner_token, token, stake, dec)
 }
 
 fn rotate_seat_root(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
-    let [payer, set] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
+    let [payer, set, _system, key_log] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
     signer(payer)?;
     check(set, id, st::LEN, &st::MAGIC)?;
     let k = usize::from(*d.first().ok_or(BAD)?);
@@ -429,6 +464,18 @@ fn rotate_seat_root(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramRes
     let leaf = verify_seat(&s, k, &msg, sig)? as usize;
     if s[at + st::LEAVES + leaf / 8] & (1 << (leaf % 8)) != 0 {
         return Err(e(err::LEAF_USED));
+    }
+    // The key it replaces, kept for slashing (sol-review F8b).
+    let old = seat_pk(&s, k)?;
+    let (kb, eb) = ([k as u8], epoch.to_le_bytes());
+    create_pda(id, payer, key_log, &[SEAT_KEY_SEED, &set_addr, &kb, &eb], seat_key::LEN, id)?;
+    {
+        let mut x = key_log.try_borrow_mut()?;
+        x[..8].copy_from_slice(&seat_key::MAGIC);
+        wr(&mut x, seat_key::SEAT_SET, &set_addr)?;
+        x[seat_key::SEAT] = k as u8;
+        wr(&mut x, seat_key::EPOCH, &eb)?;
+        wr(&mut x, seat_key::PK, &old)?;
     }
     wr(&mut s, at + st::PK_SEED, &seed)?;
     wr(&mut s, at + st::PK_ROOT, &root)?;
@@ -939,10 +986,7 @@ fn stream(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     };
     match progress {
         Progress::More => Ok(()),
-        Progress::Done(outcome) => {
-            wr(&mut r, rq::FINISHER, payer.address().as_ref())?;
-            conclude(&mut r, outcome, slot)
-        }
+        Progress::Done(outcome) => conclude(&mut r, outcome, slot),
     }
 }
 
@@ -984,11 +1028,13 @@ fn conclude(r: &mut [u8], outcome: Outcome, slot: u64) -> ProgramResult {
 ///   bond back to the prover, the seats that did not release recorded in `SILENT`;
 /// * released, the stream not concluded by the deadline plus the grace period: the prover's fault
 ///   (it alone holds the committed ciphertext, and nothing else can stop a stream);
-/// * concluded: the finisher's reward first, then a fulfilled or unanswered request pays the prover,
-///   the releasing seats, the burn and the treasury (shares as at creation) and returns the bond; a
-///   faulted one gives the requester the rest of the fee and the bond.
+/// * concluded: a fulfilled or unanswered request pays the prover the opener's reward (it alone
+///   holds the committed ciphertext, so it is the one who streams; a front-runner copying the last
+///   transaction gains nothing: sol-review-3 L4) and its share, the seats whose share was right,
+///   the burn and the treasury (shares as at creation), and returns the bond; a faulted one gives
+///   the requester the fee and the bond.
 fn settle(id: &Address, a: &mut [AccountView], _d: &[u8]) -> ProgramResult {
-    let [req, escrow, set, vault, prover_token, requester_token, finisher_token, treasury, mint, token] = a else {
+    let [req, escrow, set, vault, prover_token, requester_token, treasury, mint, token] = a else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
     load_request(id, req)?;
@@ -998,7 +1044,7 @@ fn settle(id: &Address, a: &mut [AccountView], _d: &[u8]) -> ProgramResult {
     let (slot, _) = chain::clock()?;
     let req_addr = Address::new_from_array(*req.address().as_array());
     let n_seats = usize::from(set.try_borrow()?[st::N]);
-    let (state, expired, fee, bond, submitter, requester, nonce, bump, released, finisher, shares, reward) = {
+    let (state, expired, fee, bond, submitter, requester, nonce, bump, released, shares, reward) = {
         let mut r = req.try_borrow_mut()?;
         if r[rq::SETTLED] != 0 {
             return Err(e(err::WRONG_STATE));
@@ -1051,7 +1097,6 @@ fn settle(id: &Address, a: &mut [AccountView], _d: &[u8]) -> ProgramResult {
             nonce,
             bump,
             paid,
-            arr::<32>(&r, rq::FINISHER)?,
             shares,
             rd_u64(&r, rq::OPENER_REWARD)?,
         )
@@ -1064,12 +1109,11 @@ fn settle(id: &Address, a: &mut [AccountView], _d: &[u8]) -> ProgramResult {
     let seeds = [Seed::from(REQUEST_SEED), Seed::from(&requester), Seed::from(&nonce), Seed::from(&bump)];
     let sg = [Signer::from(&seeds)];
     let pay = |to: &AccountView, amount: u64| chain::transfer(token, escrow, mint, to, req, amount, dec, &sg);
-    // Whoever concluded the stream is reimbursed first, from the fee.
-    let concluded = matches!(state, rq::FULFILLED | rq::UNANSWERED | rq::FAULTED);
-    let reward = if concluded { reward.min(fee) } else { 0 };
+    // The prover, who streamed what only it held, is reimbursed first, from the fee.
+    let reward = if matches!(state, rq::FULFILLED | rq::UNANSWERED) { reward.min(fee) } else { 0 };
     if reward > 0 {
-        chain::check_token_account(finisher_token, &finisher)?;
-        pay(finisher_token, reward)?;
+        chain::check_token_account(prover_token, &submitter)?;
+        pay(prover_token, reward)?;
     }
     let fee = fee - reward;
     match state {
@@ -1105,7 +1149,7 @@ fn settle(id: &Address, a: &mut [AccountView], _d: &[u8]) -> ProgramResult {
             pay(requester_token, fee)?;
             pay(prover_token, bond)
         }
-        // Faulted, or expired by the prover: the requester gets the fee (less any finisher's
+        // Faulted, or expired by the prover: the requester gets the fee (less any opener's
         // reward) and the bond.
         _ => pay(requester_token, fee.checked_add(bond).ok_or(ProgramError::ArithmeticOverflow)?),
     }
@@ -1156,29 +1200,49 @@ fn close_request(id: &Address, a: &mut [AccountView], _d: &[u8]) -> ProgramResul
 // ---------------------------------------------------------------------------------------------
 // Slashing a seat that signed two digests with one leaf.
 
-const SLASH_MAGIC: [u8; 8] = *b"PQSLSLS1";
-const SLASH_LEN: usize = 8 + 1 + 3 + 4 + 4 + 32 + 4;
+const SLASH_MAGIC: [u8; 8] = *b"PQSLSLS2";
+/// `magic, seat u8 (at 8), leaf u32 (12), epoch u32 (16), first digest (20), the key (52, 40)`.
+const SLASH_LEN: usize = 8 + 1 + 3 + 4 + 4 + 32 + jorts::PK_LEN;
 
+/// Stage a double-signing challenge: a signature by seat `k`'s current key, or, with the seat's
+/// key log for an earlier epoch (written at its rotation), by the key it held then (sol-review
+/// F8b: rotating does not escape slashing).
 fn slash_stage(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
-    let [challenger, slash, set, _system] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
+    let (challenger, slash, set, key_log) = match a {
+        [challenger, slash, set, _system] => (challenger, slash, set, None),
+        [challenger, slash, set, _system, key_log] => (challenger, slash, set, Some(key_log)),
+        _ => return Err(ProgramError::NotEnoughAccountKeys),
+    };
     check(set, id, st::LEN, &st::MAGIC)?;
     let k = usize::from(*d.first().ok_or(BAD)?);
     let digest: [u8; 32] = ix_arr(d, 1)?;
     let sig = d.get(33..).ok_or(BAD)?;
-    let (leaf, epoch) = {
+    let (pk, epoch) = {
         let s = set.try_borrow()?;
         if k >= usize::from(s[st::N]) {
             return Err(BAD);
         }
-        (verify_seat(&s, k, &digest, sig)?, rd_u32(&s, st::seat(k) + st::EPOCH)?)
+        match key_log {
+            None => (seat_pk(&s, k)?, rd_u32(&s, st::seat(k) + st::EPOCH)?),
+            Some(log) => {
+                check(log, id, seat_key::LEN, &seat_key::MAGIC)?;
+                let x = log.try_borrow()?;
+                if x[seat_key::SEAT_SET..seat_key::SEAT_SET + 32] != *set.address().as_array() || usize::from(x[seat_key::SEAT]) != k {
+                    return Err(STATE);
+                }
+                (arr(&x, seat_key::PK)?, rd_u32(&x, seat_key::EPOCH)?)
+            }
+        }
     };
+    let leaf = verify_pk(&pk, &digest, sig)?;
     create_pda(id, challenger, slash, &[SLASH_SEED, challenger.address().as_ref(), set.address().as_ref()], SLASH_LEN, id)?;
     let mut x = slash.try_borrow_mut()?;
     x[..8].copy_from_slice(&SLASH_MAGIC);
     x[8] = k as u8;
     wr(&mut x, 12, &leaf.to_le_bytes())?;
     wr(&mut x, 16, &epoch.to_le_bytes())?;
-    wr(&mut x, 20, &digest)
+    wr(&mut x, 20, &digest)?;
+    wr(&mut x, 52, &pk)
 }
 
 fn slash_finish(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
@@ -1196,18 +1260,23 @@ fn slash_finish(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult 
     }
     let digest: [u8; 32] = ix_arr(d, 0)?;
     let sig = d.get(32..).ok_or(BAD)?;
-    let (k, leaf, epoch, first) = {
+    let (k, leaf, first, pk) = {
         let x = slash.try_borrow()?;
-        (usize::from(x[8]), rd_u32(&x, 12)?, rd_u32(&x, 16)?, arr::<32>(&x, 20)?)
+        (usize::from(x[8]), rd_u32(&x, 12)?, arr::<32>(&x, 20)?, arr::<{ jorts::PK_LEN }>(&x, 52)?)
     };
+    let (slot, _) = chain::clock()?;
     let stake = {
         let mut s = set.try_borrow_mut()?;
         let at = st::seat(k);
-        if digest == first || rd_u32(&s, at + st::EPOCH)? != epoch || verify_seat(&s, k, &digest, sig)? != leaf {
+        // The same key (its epoch's, as staged) signed another digest with the same leaf.
+        if digest == first || verify_pk(&pk, &digest, sig)? != leaf {
             return Err(e(err::SLASH));
         }
         let stake = rd_u64(&s, at + st::STAKE)?;
         wr(&mut s, at + st::STAKE, &0u64.to_le_bytes())?;
+        // A seat that signed twice with one leaf attests no more, from this slot on (sol-review F8b).
+        let expiry = rd_u64(&s, at + st::EXPIRY)?.min(slot.saturating_sub(1));
+        wr(&mut s, at + st::EXPIRY, &expiry.to_le_bytes())?;
         stake
     };
     pay_from_vault(set, vault, mint, challenger_token, token, stake, dec)?;

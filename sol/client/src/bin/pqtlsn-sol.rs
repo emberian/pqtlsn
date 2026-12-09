@@ -1,7 +1,8 @@
 //! `pqtlsn-sol`: submit sol-pqtlsn transactions to a validator.
 //!
-//! A prover's session directory holds `statement.bin` (474 B) and `resp_records.bin` (the response
-//! records as sent on the wire, `header || ciphertext || tag` each). A seat's release file is
+//! A prover's session directory holds `statement.bin` (538 B), `resp_records.bin` (the response
+//! records as sent on the wire, `header || ciphertext || tag` each) and `pad.bin` (the pad on the
+//! released secret and its salt, 32 + 32 B). A seat's release file is
 //! `seat u8 || share (32) || Jorts Everyday80 signature (868)`, the signature over the request's
 //! stored commitment (`pqtlsn_sol_wire::release::SeatRelease`); the seat posts it itself.
 //!
@@ -9,7 +10,7 @@
 //! pqtlsn-sol init-config     --rpc URL --program ID --keypair FILE --treasury ADDR [--seats-bps N --burn-bps N
 //!                            --treasury-bps N --opener-reward N --server-fee N]
 //! pqtlsn-sol register-server --rpc URL --program ID --keypair FILE --token ADDR --treasury ADDR --name HOST --spki HEX
-//! pqtlsn-sol create-seat-set --rpc URL --program ID --keypair FILE --set-id N -t T --seats OWNER:PKHEX,..
+//! pqtlsn-sol create-seat-set --rpc URL --program ID --keypair FILE --set-id N --threshold T --seats OWNER:PKHEX,..
 //!                            [--expiry-slots N] [--genesis HEX]
 //! pqtlsn-sol create-request  --rpc URL --program ID --keypair FILE --token ADDR --server-id HEX --seat-set ADDR
 //!                            --nonce N --fee N --bond N --deadline-slots N --claim-window N --template HEX --url URL
@@ -20,11 +21,17 @@
 //! pqtlsn-sol release         --rpc URL --program ID --keypair FILE --request ADDR --file FILE
 //! pqtlsn-sol open            --rpc URL --program ID --keypair FILE --request ADDR --session DIR [--wait-s N]
 //! pqtlsn-sol settle          --rpc URL --program ID --keypair FILE --request ADDR --prover-token ADDR
-//!                            --requester-token ADDR --finisher-token ADDR
-//! pqtlsn-sol rotate          --rpc URL --program ID --keypair FILE --seat-set ADDR --seat K --new-pk HEX
-//!                            --expiry SLOT --sig HEX          (from `pqtlsn jorts-rotate`)
+//!                            --requester-token ADDR
+//! pqtlsn-sol rotate          --rpc URL --program ID --keypair FILE --seat-set ADDR --seat K --epoch E
+//!                            --new-pk HEX --expiry SLOT --sig HEX          (from `pqtlsn jorts-rotate`)
 //! pqtlsn-sol show            --rpc URL --request ADDR
 //! pqtlsn-sol local-accounts  --out DIR --owner PUBKEY          (account files for solana-test-validator)
+//! pqtlsn-sol consumer-init   --rpc URL --program ID --keypair FILE --consumer PROG --server-id HEX --template HEX
+//!                            --seat-set ADDR --min-threshold T --fee N --bond N --deadline-slots N --claim-window N
+//!                            --url URL --pointer /a/b [--type ..] [--max-age-s N] [--require-date] [--allow-asymmetric]
+//! pqtlsn-sol consumer-ask    --rpc URL --program ID --keypair FILE --consumer PROG --nonce N --server-id HEX
+//!                            --seat-set ADDR --token ADDR
+//! pqtlsn-sol consumer-use    --rpc URL --program ID --keypair FILE --consumer PROG --nonce N
 //! pqtlsn-sol demo            --rpc URL --program ID --keypair FILE --token ADDR --treasury ADDR [--size N]
 //! ```
 //!
@@ -54,19 +61,18 @@ use std::time::{Duration, Instant};
 struct Args(HashMap<String, String>);
 
 impl Args {
-    fn parse(v: &[String]) -> Self {
+    /// `--key value` and `--flag` pairs; anything else (a stray word, a short option) is refused
+    /// rather than ignored, so a mistyped option never falls back to a default silently.
+    fn parse(v: &[String]) -> Res<Self> {
         let mut m = HashMap::new();
         let mut i = 0;
         while i < v.len() {
-            if let Some(k) = v[i].strip_prefix("--") {
-                let val = v.get(i + 1).filter(|x| !x.starts_with("--")).cloned();
-                i += if val.is_some() { 2 } else { 1 };
-                m.insert(k.to_string(), val.unwrap_or_default());
-            } else {
-                i += 1;
-            }
+            let k = v[i].strip_prefix("--").ok_or_else(|| format!("{}: options are --name value", v[i]))?;
+            let val = v.get(i + 1).filter(|x| !x.starts_with("--")).cloned();
+            i += if val.is_some() { 2 } else { 1 };
+            m.insert(k.to_string(), val.unwrap_or_default());
         }
-        Self(m)
+        Ok(Self(m))
     }
     fn get(&self, k: &str) -> Res<&str> {
         self.0.get(k).map(String::as_str).ok_or(format!("missing --{k}"))
@@ -284,15 +290,14 @@ fn create_seat_set(a: &Args) -> Res<()> {
         seats.push((owner.parse().map_err(|_| "seat owner: not an address")?, pk, expiry));
     }
     let id = a.num("set-id", 1)?;
-    let t = a.num("t", 1)? as u8;
+    let t = u8::try_from(a.num("threshold", 0)?).ok().filter(|t| *t > 0).ok_or("--threshold: the seats a release needs, 1 or more")?;
     c.send("create_seat_set", &[c.ix.create_seat_set(c.payer.pubkey(), id, &genesis, t, &seats)], "confirmed")?;
     println!("seat set {} ({} seats, threshold {t}, genesis {})", c.ix.pdas.seat_set(&c.payer.pubkey(), id), seats.len(), hex(&genesis));
     Ok(())
 }
 
-fn create_request(a: &Args) -> Res<()> {
-    let c = Ctx::new(a)?;
-    let server_id = a.hex32("server-id")?;
+/// The query of `--pointer`, `--type`, `--content-type`, `--max-body`, `--require-date`.
+fn query_of(a: &Args) -> Res<Query> {
     let path: Vec<String> = a.get("pointer")?.split('/').skip(1).map(str::to_string).collect();
     let segs: Vec<Seg> = path.iter().map(|p| p.parse::<u32>().map_or(Seg::Key(p.as_bytes()), Seg::Index)).collect();
     let ty = match a.0.get("type").map_or("number", String::as_str) {
@@ -303,7 +308,95 @@ fn create_request(a: &Args) -> Res<()> {
         t => return Err(format!("--type {t}")),
     };
     let ct = a.0.get("content-type").map_or("application/json", String::as_str);
-    let q = Query::json(ct.as_bytes(), &segs, ty, a.num("max-body", 1 << 16)? as u32, a.has("require-date")).map_err(|e| format!("query: {e:?}"))?;
+    Query::json(ct.as_bytes(), &segs, ty, a.num("max-body", 1 << 16)? as u32, a.has("require-date")).map_err(|e| format!("query: {e:?}"))
+}
+
+/// The example consumer (`sol/consumer`) at program `--consumer`: its account, `["consumer"]`.
+fn consumer_account(a: &Args) -> Res<(Address, Address)> {
+    let prog = a.addr("consumer")?;
+    Ok((prog, Address::find_program_address(&[pqtlsn_sol_consumer::layout::SEED], &prog).0))
+}
+
+/// `consumer-init`, by the consumer program's upgrade authority (the keypair): every term of the
+/// requests it will ask, the seat set and least threshold it trusts, and the keypair as admin.
+fn consumer_init(a: &Args) -> Res<()> {
+    let c = Ctx::new(a)?;
+    let (prog, consumer) = consumer_account(a)?;
+    let url = a.get("url")?;
+    let mut d = vec![0u8];
+    d.extend(c.ix.pdas.program.as_ref());
+    d.extend(a.hex32("server-id")?);
+    d.extend(a.hex32("template")?);
+    d.extend((a.num("max-age-s", 600)? as u32).to_le_bytes());
+    d.push(u8::from(!a.has("allow-asymmetric")));
+    for k in ["fee", "bond", "deadline-slots", "claim-window"] {
+        d.extend(a.num(k, 0)?.to_le_bytes());
+    }
+    d.extend(c.payer.pubkey().as_ref());
+    d.extend(a.addr("seat-set")?.as_ref());
+    d.push(u8::try_from(a.num("min-threshold", 1)?).map_err(|_| "--min-threshold")?);
+    d.extend((url.len() as u16).to_le_bytes());
+    d.extend(url.as_bytes());
+    d.extend(query_of(a)?.encode());
+    let accounts = vec![
+        solana_instruction::AccountMeta::new(c.payer.pubkey(), true),
+        solana_instruction::AccountMeta::new(consumer, false),
+        solana_instruction::AccountMeta::new_readonly(pqtlsn_sol_client::SYSTEM, false),
+        solana_instruction::AccountMeta::new_readonly(pqtlsn_sol_client::program_data(&prog), false),
+    ];
+    c.send("consumer_init", &[Instruction { program_id: prog, accounts, data: d }], "confirmed")?;
+    println!("consumer {consumer}");
+    Ok(())
+}
+
+/// `consumer-ask`, by its admin: the consumer creates request `(consumer, --nonce)` by CPI, paying
+/// the fee from `--token` (a DREGG account the consumer account owns).
+fn consumer_ask(a: &Args) -> Res<()> {
+    use solana_instruction::AccountMeta as M;
+    let c = Ctx::new(a)?;
+    let (prog, consumer) = consumer_account(a)?;
+    let nonce = a.num("nonce", 0)?;
+    let req = c.ix.pdas.request(&consumer, nonce);
+    let accounts = vec![
+        M::new(c.payer.pubkey(), true),
+        M::new_readonly(consumer, false),
+        M::new(req, false),
+        M::new(c.ix.pdas.escrow(&req), false),
+        M::new_readonly(c.ix.pdas.server(&a.hex32("server-id")?), false),
+        M::new_readonly(a.addr("seat-set")?, false),
+        M::new(a.addr("token")?, false),
+        M::new_readonly(dregg_mint(), false),
+        M::new_readonly(token_2022(), false),
+        M::new_readonly(pqtlsn_sol_client::SYSTEM, false),
+        M::new_readonly(c.ix.pdas.program, false),
+        M::new_readonly(c.ix.pdas.config(), false),
+    ];
+    c.send("consumer_ask", &[Instruction { program_id: prog, accounts, data: [vec![1u8], nonce.to_le_bytes().to_vec()].concat() }], "confirmed")?;
+    println!("request {req}");
+    Ok(())
+}
+
+/// `consumer-use`, by anyone: the consumer reads request `(consumer, --nonce)` and stores its value.
+fn consumer_use(a: &Args) -> Res<()> {
+    use pqtlsn_sol_consumer::layout as L;
+    let c = Ctx::new(a)?;
+    let (prog, consumer) = consumer_account(a)?;
+    let nonce = a.num("nonce", 0)?;
+    let accounts = vec![
+        solana_instruction::AccountMeta::new(consumer, false),
+        solana_instruction::AccountMeta::new_readonly(c.ix.pdas.request(&consumer, nonce), false),
+    ];
+    c.send("consumer_use", &[Instruction { program_id: prog, accounts, data: [vec![2u8], nonce.to_le_bytes().to_vec()].concat() }], "confirmed")?;
+    let (_, d) = c.rpc.account(&consumer)?.ok_or("no consumer account")?;
+    let u = |at: usize| u64::from_le_bytes(d[at..at + 8].try_into().unwrap());
+    println!("consumer price {} micro, date {}, slot {}", u(L::PRICE_MICRO), u(L::PRICE_DATE), u(L::PRICE_SLOT));
+    Ok(())
+}
+
+fn create_request(a: &Args) -> Res<()> {
+    let c = Ctx::new(a)?;
+    let server_id = a.hex32("server-id")?;
+    let q = query_of(a)?;
     let (slot, _) = c.rpc.clock()?;
     let nonce = a.num("nonce", slot)?;
     let me = c.payer.pubkey();
@@ -341,7 +434,8 @@ fn rotate(a: &Args) -> Res<()> {
     let pk: [u8; 40] = unhex(a.get("new-pk")?).and_then(|v| v.try_into().ok()).ok_or("--new-pk: 40 bytes of hex")?;
     let sig = unhex(a.get("sig")?).filter(|s| s.len() == 868).ok_or("--sig: 868 bytes of hex")?;
     let k: u8 = a.get("seat")?.parse().map_err(|_| "--seat")?;
-    c.send("rotate", &[c.ix.rotate_seat_root(c.payer.pubkey(), a.addr("seat-set")?, k, &pk, a.num("expiry", 0)?, &sig)], "confirmed")?;
+    let epoch = u32::try_from(a.num("epoch", 0)?).map_err(|_| "--epoch")?;
+    c.send("rotate", &[c.ix.rotate_seat_root(c.payer.pubkey(), a.addr("seat-set")?, k, epoch, &pk, a.num("expiry", 0)?, &sig)], "confirmed")?;
     Ok(())
 }
 
@@ -351,7 +445,7 @@ fn settle(a: &Args) -> Res<()> {
     let (_, d) = c.rpc.account(&req)?.ok_or("no such request")?;
     let set = Address::new_from_array(d[rq::SEAT_SET..rq::SEAT_SET + 32].try_into().unwrap());
     let treasury = Address::new_from_array(d[rq::TREASURY..rq::TREASURY + 32].try_into().unwrap());
-    let ix = c.ix.settle(req, set, a.addr("prover-token")?, a.addr("requester-token")?, a.addr("finisher-token")?, treasury);
+    let ix = c.ix.settle(req, set, a.addr("prover-token")?, a.addr("requester-token")?, treasury);
     c.send("settle", &[ix], "confirmed")?;
     show_request(&c.rpc, &req)
 }
@@ -492,13 +586,19 @@ fn demo(a: &Args) -> Res<()> {
     let (n, cu, max_b) = open_with(&c, req, &s.records)?;
     println!("response {} B in {} records: {n} stream transactions, {cu} CU, at most {max_b} B each", resp.len(), s.records.len());
     show_request(&c.rpc, &req)?;
-    c.send("settle", &[c.ix.settle(req, set, tok, tok, tok, treasury)], "confirmed")?;
+    c.send("settle", &[c.ix.settle(req, set, tok, tok, treasury)], "confirmed")?;
     Ok(())
 }
 
 fn main() {
     let v: Vec<String> = std::env::args().collect();
-    let a = Args::parse(&v[2.min(v.len())..]);
+    let a = match Args::parse(&v[2.min(v.len())..]) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("error: {e}");
+            std::process::exit(2);
+        }
+    };
     let r = match v.get(1).map(String::as_str) {
         Some("init-config") => init_config(&a),
         Some("register-server") => register_server(&a),
@@ -513,6 +613,9 @@ fn main() {
         Some("show") => a.addr("request").and_then(|r| show_request(&Rpc::new(a.get("rpc")?), &r)),
         Some("local-accounts") => local_accounts(&a),
         Some("demo") => demo(&a),
+        Some("consumer-init") => consumer_init(&a),
+        Some("consumer-ask") => consumer_ask(&a),
+        Some("consumer-use") => consumer_use(&a),
         _ => Err("usage: see the module documentation of src/bin/pqtlsn-sol.rs".into()),
     };
     if let Err(e) = r {

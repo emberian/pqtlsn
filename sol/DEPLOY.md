@@ -1,18 +1,19 @@
 # Deploying sol-pqtlsn (prepared; not done)
 
-**Status: not deployed, under independent review; do not deploy this commit.** The reviews' high findings
-(F1 to F4, G1, G2) have fixes in this commit that the reviewers have not yet re-read. Known open, each line
-removed when its fix lands:
-- No instruction returns a seat's stake; it is locked forever (review F8a).
-- A seat that double-signed escapes slashing by rotating its key first (F8b).
-- Seat keys are not bound into the signed statement; off-chain verifiers rely on `verify` refusing a repeated
-  key and on `--pin` listing each seat's key in order (G2, part 3).
+**Status: not deployed, under independent review; do not deploy this commit.** The reviews' findings
+(F1 to F8, G1 to G3, and the third review's H1, H3 for `t < n`, M1 to M3, L1 to L7) have fixes in this
+commit that the reviewers have not yet re-read. Known open, each line removed when its fix lands:
 - A prover is paid in full for a server alert it provoked, without fetching anything (review-3 H2; the
   payout rule awaits a design decision).
 - With `t = n`, a seat that posts a wrong share cannot be told apart and the request ends with the seats
   silent (H3, the `t = n` part).
 
-Low findings of the third review (L1 to L5, L7) are also open.
+The design as a reviewer should attack it, with its open questions (Q1 to Q16), is
+[`docs/sol-pqtlsn-design.md`](../docs/sol-pqtlsn-design.md). Among those the code does not settle: under the
+asymmetric engine a prover that peeked can commit anything and get its bond back (Q1); a bad tag or a server
+alert counts against the prover although an on-path party can cause either (Q3); a release that lands after the
+secret is out is refused, so the slowest honest seat is unpaid (Q14); a chain-ordered request is one record, at
+most 16 KB (Q16).
 
 Deployment to devnet or mainnet is ember's decision. Nothing below has been run against devnet; it
 has been run end to end against a local `solana-test-validator` (Agave 4.0.2).
