@@ -157,15 +157,16 @@
 //! handshake, which is why the notary's ticket connection leaves from the prover's address.
 //! generativelanguage.googleapis.com resumes only about half the time even from one address.
 
-use crate::circuit::{const_bytes, Bit, Builder};
+use crate::circuit::{const_bytes, Builder};
 use crate::error::{MpcError, Result};
-use crate::gadgets::{self, Bits};
+use crate::gadgets;
 use crate::garble::{Handle, Output, Stage};
 #[allow(unused_imports)]
 use crate::gtp::Gtp;
 use crate::party::Party;
 use crate::quorum::{cert_chain_digest, SATS_COMMITMENT_DOMAIN};
 use crate::session::{stage_id, Config};
+use crate::xorand::Program;
 use pqtlsn_crypto::hmac_states;
 use pqtlsn_crypto::kdf::{hkdf_label, HashAlg};
 use pqtlsn_crypto::mlkem::{DecapsKey, ML_KEM_1024, ML_KEM_768};
@@ -191,40 +192,13 @@ pub const HANDSHAKE_LABELS: [&str; 2] = ["c hs traffic", "s hs traffic"];
 pub const APPLICATION_LABELS: [&str; 2] = ["c ap traffic", "s ap traffic"];
 
 // ---------------------------------------------------------------------------------------------
-// The circuits. Each SHA-256 compression is the Lean-emitted, proved `sha256_compress` artifact
-// ([`gadgets::sha2_compress`]); the stages are thin compositions of it.
+// The circuits: the Lean-emitted programs of `PqTlsn.Circuit.Resumption` (`tth_outer_sha256`,
+// `tth_inner_hs_sha256`, `tth_inner_ap_sha256`), each two calls of the proved `sha256_compress`.
+// Their inputs are bytes with byte `i` bit `b` at `8 i + b`, as every party's input bits here.
 // ---------------------------------------------------------------------------------------------
 
-/// A SHA-256 chaining value given as its 32 big-endian bytes (byte `i` bit `j` at `8 i + j`), as
-/// the eight words (least significant bit first) [`gadgets::sha2_finish`] continues from.
-fn state_words(bytes: &[Bit]) -> Vec<Bits> {
-    assert_eq!(bytes.len(), 256);
-    (0..8).map(|i| (0..32).map(|j| bytes[8 * (4 * i + 3 - j / 8) + j % 8]).collect()).collect()
-}
-
-/// The outer step of an HMAC whose key block is behind `sb = f(IV, K xor opad)`: the digest of
-/// `(K xor opad) || d` for the 32-byte inner digest `d`. One compression.
-fn outer(b: &mut Builder, sb: &[Bits], d: &[Bit]) -> Bits {
-    gadgets::sha2_finish(b, HashAlg::Sha256, sb, 64, d)
-}
-
-/// `HkdfLabel(32, label, h) || 0x01`, the one-block HMAC message of `Derive-Secret(k, label, h)`
-/// with SHA-256 (55 bytes for the twelve-character labels used here), with `h` as bits.
-fn label_info(label: &str, h: &[Bit]) -> Bits {
-    let mut info = const_bytes(&hkdf_label(32, label, &[0; 32]));
-    let at = info.len() - 256;
-    info[at..].copy_from_slice(h);
-    info.extend(const_bytes(&[1]));
-    info
-}
-
-/// The inner digest of `Derive-Secret(k, label, h)` from `sa = f(IV, K xor ipad)`: the digest of
-/// `(K xor ipad) || HkdfLabel(32, label, h) || 0x01`. One compression.
-fn inner_digest(b: &mut Builder, sa: &[Bits], label: &str, h: &[Bit]) -> Bits {
-    gadgets::sha2_finish(b, HashAlg::Sha256, sa, 64, &label_info(label, h))
-}
-
-/// The native inner digest, as the prover computes it ([`inner_digest`] in the clear).
+/// The native inner digest, as the prover computes it (what [`Program::TthInnerHsSha256`] and
+/// [`Program::TthInnerApSha256`] compute).
 #[must_use]
 pub fn native_inner_digest(sa: &[u8; 32], label: &str, h: &[u8]) -> [u8; 32] {
     let mut info = hkdf_label(32, label, h);
@@ -241,9 +215,10 @@ pub fn handshake_stage(cfg: &Config) -> Stage {
     let mut b = Builder::new();
     let sb = b.inputs(NOTARY, 256);
     let d = b.inputs(PROVER, 512);
-    let sbw = state_words(&sb);
-    let mut secrets = outer(&mut b, &sbw, &d[..256]);
-    secrets.extend(outer(&mut b, &sbw, &d[256..]));
+    let mut x = sb;
+    x.extend_from_slice(&d);
+    // `PqTlsn.Circuit.Resumption.outer_eval`: CHTS || SHTS when Sb = Sb(hs) and d is honest.
+    let secrets = Program::TthOuterSha256.prog().instantiate(&mut b, &x);
     Stage {
         id: stage_id("resumption/handshake", &[&cfg.group.id().to_be_bytes(), &cfg.suite.id().to_be_bytes()]),
         circuit: b.finish(),
@@ -269,9 +244,10 @@ pub fn application_stage(cfg: &Config) -> Stage {
     let sb = b.inputs(NOTARY, 256);
     let d = b.inputs(PROVER, 512);
     let pad = b.inputs(PROVER, 256);
-    let sbw = state_words(&sb);
-    let cats = outer(&mut b, &sbw, &d[..256]);
-    let sats = outer(&mut b, &sbw, &d[256..]);
+    let mut x = sb;
+    x.extend_from_slice(&d);
+    let secrets = Program::TthOuterSha256.prog().instantiate(&mut b, &x);
+    let (cats, sats) = (secrets[..256].to_vec(), secrets[256..].to_vec());
     let ck = gadgets::hmac_key(&mut b, HashAlg::Sha256, &cats);
     let mut keep = cats.clone();
     keep.extend(gadgets::hkdf_expand_label(&mut b, &ck, "key", b"", 32));
@@ -297,15 +273,21 @@ pub fn application_stage(cfg: &Config) -> Stage {
 #[must_use]
 pub fn attest_stage(tag: &str, labels: [&str; 2], sa: &[u8; 32], digests: &[Handle]) -> Stage {
     assert_eq!(digests.len(), 512);
+    // `PqTlsn.Circuit.Resumption.inner_eval` for the two labels of the stage.
+    let program = if labels == HANDSHAKE_LABELS {
+        Program::TthInnerHsSha256
+    } else if labels == APPLICATION_LABELS {
+        Program::TthInnerApSha256
+    } else {
+        panic!("no emitted relation for labels {labels:?}");
+    };
     let mut b = Builder::new();
     let h = b.inputs(PROVER, 256);
     let d = b.carried(512);
-    let saw = state_words(&const_bytes(sa));
-    let mut diff = Vec::with_capacity(512);
-    for (i, label) in labels.iter().enumerate() {
-        let want = inner_digest(&mut b, &saw, label, &h);
-        diff.extend(b.xor_many(&want, &d[256 * i..256 * (i + 1)]));
-    }
+    let mut x = const_bytes(sa);
+    x.extend_from_slice(&h);
+    let want = program.prog().instantiate(&mut b, &x);
+    let diff = b.xor_many(&want, &d);
     Stage {
         id: stage_id(tag, &[sa, labels[0].as_bytes(), labels[1].as_bytes()]),
         circuit: b.finish(),
@@ -997,6 +979,7 @@ pub(crate) fn application_keys(p: &mut crate::session::SessionParty) -> Result<[
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::circuit::Bit;
     use crate::error::Check;
     use crate::party::{all_ok, local_parties, run_all, AsParty};
     use crate::session::{Engine, Mode};

@@ -573,10 +573,23 @@ pub enum Program {
     Sha384N4K7,
     /// 5 parties, 7-bit shares.
     Sha384N5K7,
+    /// The resumption engine's joint step (Ticket to Hide, ePrint 2026/540, section 5.5): inputs
+    /// `S` (32 bytes, the HMAC opad chaining value `Sb(k)` as big-endian bytes), `d1`, `d2` (32
+    /// bytes each, inner digests); outputs `T1 ‖ T2`, the SHA-256 continuation from `S` over `di`.
+    /// When `S = Sb(k)` and `di = SHA-256((k ⊕ ipad) ‖ mi)`, `Ti = HMAC(k, mi)`. Theorem
+    /// `PqTlsn.Circuit.Resumption.outer_eval`.
+    TthOuterSha256,
+    /// The resumption engine's attested relation for `CHTS`, `SHTS`: inputs `S` (32 bytes, the ipad
+    /// chaining value `Sa(k)`) and the transcript hash `h`; outputs the inner digests
+    /// `SHA-256((k ⊕ ipad) ‖ HkdfLabel(32, "c hs traffic" | "s hs traffic", h) ‖ 1)`. Theorem
+    /// `PqTlsn.Circuit.Resumption.inner_eval`.
+    TthInnerHsSha256,
+    /// As [`Program::TthInnerHsSha256`] for `CATS`, `SATS` (`"c ap traffic"`, `"s ap traffic"`).
+    TthInnerApSha256,
 }
 
 impl Program {
-    pub const ALL: [Self; 26] = [
+    pub const ALL: [Self; 29] = [
         Self::HandshakeN2K6,
         Self::HandshakeN2K7,
         Self::HandshakeN3K6,
@@ -603,6 +616,9 @@ impl Program {
         Self::Sha384N3K6,
         Self::Sha384N4K7,
         Self::Sha384N5K7,
+        Self::TthOuterSha256,
+        Self::TthInnerHsSha256,
+        Self::TthInnerApSha256,
     ];
 
     /// Stage H1 of the key schedule with opened inner states for `parties` shares rounded to
@@ -685,6 +701,9 @@ impl Program {
             Self::KsMsSha256 => "ks_ms_sha256",
             Self::KsA1Sha256 => "ks_a1_sha256",
             Self::KsA2Sha256 => "ks_a2_sha256",
+            Self::TthOuterSha256 => "tth_outer_sha256",
+            Self::TthInnerHsSha256 => "tth_inner_hs_sha256",
+            Self::TthInnerApSha256 => "tth_inner_ap_sha256",
         }
     }
 
@@ -717,13 +736,16 @@ impl Program {
             Self::KsMsSha256 => include_str!("../artifacts/ks_ms_sha256.prog"),
             Self::KsA1Sha256 => include_str!("../artifacts/ks_a1_sha256.prog"),
             Self::KsA2Sha256 => include_str!("../artifacts/ks_a2_sha256.prog"),
+            Self::TthOuterSha256 => include_str!("../artifacts/tth_outer_sha256.prog"),
+            Self::TthInnerHsSha256 => include_str!("../artifacts/tth_inner_hs_sha256.prog"),
+            Self::TthInnerApSha256 => include_str!("../artifacts/tth_inner_ap_sha256.prog"),
         }
     }
 
     /// The parsed program (parsed once per process).
     #[must_use]
     pub fn prog(self) -> &'static Prog {
-        static CELLS: [OnceLock<Prog>; 26] = [const { OnceLock::new() }; 26];
+        static CELLS: [OnceLock<Prog>; Program::ALL.len()] = [const { OnceLock::new() }; Program::ALL.len()];
         CELLS[self as usize].get_or_init(|| Prog::parse(self.text()).unwrap_or_else(|e| panic!("{}: {e}", self.name())))
     }
 }
