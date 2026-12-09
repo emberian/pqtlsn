@@ -14,7 +14,7 @@ use pqtlsn_crypto::{chacha20, poly1305};
 use pqtlsn_mpc::garble::{Stage, StageResult};
 use pqtlsn_mpc::gtp::{Gtp, NOTARY, PROVER};
 use pqtlsn_mpc::party::{all_ok, local_parties, run_all, AsParty, Party};
-use pqtlsn_mpc::session::{application_stage, handshake_stage, open_stage, request_stage, Config, Mode};
+use pqtlsn_mpc::session::{application_stage, handshake_stage, open_stage, request_stage, transcript_bits, Config, Mode};
 use pqtlsn_tls::request::ByteClass;
 
 const REQUEST: &[u8] =
@@ -138,12 +138,14 @@ fn run(f: &Fixture, asymmetric: bool) -> (Vec<Seat>, Outcome) {
     let private: Vec<u8> = inner.iter().zip(&flags).filter(|(_, p)| **p).flat_map(|(b, _)| to_bits(&[*b])).collect();
     let outs = all_ok(run_all(&mut seats, |s| {
         let me = s.party.me();
-        let hs = handshake_stage(&cfg, &f.ek_hash, &f.ct, &f.hello_hash);
-        let r = s.run(&hs, &f.w_bits[me])?;
+        let hs = handshake_stage(&cfg, &f.ek_hash);
+        let mut w = f.w_bits[me].clone();
+        w.extend(transcript_bits(me, &f.hello_hash));
+        let r = s.run(&hs, &w)?;
         let (secrets, master) = r.kept.split_at(16 * 32);
         let opened = s.run(&open_stage(&cfg, "handshake-secrets", secrets, b"flight"), &[])?;
-        let ap = application_stage(&cfg, master, &f.handshake_hash);
-        let a = s.run(&ap, &if me == PROVER { to_bits(&f.pad) } else { vec![] })?;
+        let ap = application_stage(&cfg, master);
+        let a = s.run(&ap, &if me == PROVER { to_bits(&f.pad) } else { transcript_bits(me, &f.handshake_hash) })?;
         let classes: Vec<ByteClass> = flags.iter().map(|p| if *p { ByteClass::Printable } else { ByteClass::Public }).collect();
         let rq = request_stage(&cfg, &a.kept, 0, &inner, &classes);
         let mine = if me == PROVER { private.clone() } else { (0..130).map(|i| u8::from(f.r_notary.bit(i))).collect() };

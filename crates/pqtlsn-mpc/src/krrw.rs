@@ -494,9 +494,8 @@ mod tests {
     fn krrw_matches_wrk17_and_the_clear_circuit_on_the_handshake_stages() {
         let cfg = Config::new(NamedGroup::MlKem1024, CipherSuite::ChaCha20Poly1305Sha256, Mode::TwoParty);
         let mut prg = Prg::from_os();
-        let server_share = prg.bytes(cfg.group.server_share_len());
-        let (ek_hash, hello, hs_hash) = (prg.seed(), prg.bytes(32), prg.bytes(32));
-        let hs = handshake_stage(&cfg, &ek_hash, &server_share, &hello);
+        let (ek_hash, hello) = (prg.seed(), prg.bytes(32));
+        let hs = handshake_stage(&cfg, &ek_hash);
         let inputs: Vec<Vec<u8>> = (0..2).map(|p| (0..hs.circuit.inputs_of(p)).map(|_| u8::from(prg.next_bool())).collect()).collect();
         let (want_hs, want_kept) = plain(&hs, &inputs, &[]);
         let want_master = &want_kept[16 * 32..];
@@ -522,7 +521,7 @@ mod tests {
             for r in &r_open {
                 assert_eq!(r.outputs[0].as_ref().unwrap(), &want_secrets, "CHTS || SHTS, wrk17 = {wrk}");
             }
-            let ap = application_stage(&cfg, &master, &hs_hash);
+            let ap = application_stage(&cfg, &master);
             let mut ap_prg = Prg::new(&[7u8; 32], 0);
             let ap_in: Vec<Vec<u8>> = (0..2).map(|p| (0..ap.circuit.inputs_of(p)).map(|_| u8::from(ap_prg.next_bool())).collect()).collect();
             let (want_ap, _) = plain(&ap, &ap_in, want_master);

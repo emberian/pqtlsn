@@ -370,16 +370,19 @@ fn everyone(n: usize) -> Vec<usize> {
 
 /// Decode, G, HKDF-Extract and the handshake-phase Derive-Secrets. Opens nothing: keeps
 /// `CHTS || SHTS` (opened by [`open_stage`] once every party holds the server flight) and the
-/// master secret.
+/// master secret. The transcript hash through the `ServerHello` is the seats' input
+/// ([`transcript_input`], declared after the key shares; with several seats their disagreement
+/// flag is the one output), so the stage depends only on `H(ek)` and is built, and under the
+/// asymmetric engine garbled, before the `ClientHello` ([`SessionParty::garble_ahead`]).
 #[must_use]
-pub fn handshake_stage(cfg: &Config, ek_hash: &[u8; 32], server_share: &[u8], hello_hash: &[u8]) -> Stage {
+pub fn handshake_stage(cfg: &Config, ek_hash: &[u8; 32]) -> Stage {
     let n = cfg.mode.parties();
     let alg = cfg.suite.hash();
     let hl = alg.out_len();
     let mut b = Builder::new();
     let width = gadgets::decode_rounding_bits(n).unwrap_or(12);
     let w_in: Vec<Vec<Bits>> = (0..n).map(|p| (0..256).map(|_| b.inputs(p, width)).collect()).collect();
-    let id = stage_id("handshake", &[&cfg.group.id().to_be_bytes(), &cfg.suite.id().to_be_bytes(), &[n as u8], ek_hash, server_share, hello_hash]);
+    let id = stage_id("handshake", &[&cfg.group.id().to_be_bytes(), &cfg.suite.id().to_be_bytes(), &[n as u8], ek_hash]);
     // ML-KEM groups with SHA-256: the Lean-emitted program `handshake_mlkem_sha256_n*_k*.prog`,
     // proved to output CHTS ‖ SHTS ‖ MS of RFC 8446 §7.1 on K = SHA3-512(m ‖ H(ek))[..32], where
     // m is the decode of the rounded shares (`PqTlsn.Circuit.Handshake.handshake_eval`, composed
@@ -389,13 +392,15 @@ pub fn handshake_stage(cfg: &Config, ek_hash: &[u8; 32], server_share: &[u8], he
         .then(|| gadgets::decode_rounding_bits(n).and_then(|k| crate::xorand::Program::handshake(n, k)))
         .flatten();
     if let Some(program) = program {
+        let (hello_hash, agree) = transcript_input(&mut b, n, hl);
         let mut x: Bits = w_in.into_iter().flatten().flatten().collect();
         x.extend(const_bytes(ek_hash));
-        x.extend(const_bytes(hello_hash));
+        x.extend(hello_hash);
         let keep = program.prog().instantiate(&mut b, &x);
-        return Stage { id, circuit: b.finish(), carried: vec![], outputs: vec![], keep };
+        return Stage { id, circuit: b.finish(), carried: vec![], outputs: agree_output(agree, n), keep };
     }
     let u_in: Option<Vec<Bits>> = cfg.group.has_x25519().then(|| (0..n).map(|p| b.inputs(p, 255)).collect());
+    let (hello_hash, agree) = transcript_input(&mut b, n, hl);
     let m = match gadgets::decode_rounding_bits(n) {
         Some(k) => gadgets::mlkem_decode_rounded(&mut b, &w_in, k),
         None => gadgets::mlkem_decode(&mut b, &w_in),
@@ -415,12 +420,65 @@ pub fn handshake_stage(cfg: &Config, ek_hash: &[u8; 32], server_share: &[u8], he
     let salt = gadgets::hmac_key(&mut b, alg, &const_bytes(&tls13::early_derived(alg)));
     let hs = gadgets::hmac(&mut b, &salt, &ikm);
     let hs_key = gadgets::hmac_key(&mut b, alg, &hs);
-    let mut secrets = gadgets::hkdf_expand_label(&mut b, &hs_key, "c hs traffic", hello_hash, hl);
-    secrets.extend(gadgets::hkdf_expand_label(&mut b, &hs_key, "s hs traffic", hello_hash, hl));
+    let mut secrets = gadgets::hkdf_expand_label_bits(&mut b, &hs_key, "c hs traffic", &hello_hash, hl);
+    secrets.extend(gadgets::hkdf_expand_label_bits(&mut b, &hs_key, "s hs traffic", &hello_hash, hl));
     let derived = gadgets::hkdf_expand_label(&mut b, &hs_key, "derived", &alg.hash(b""), hl);
     let d_key = gadgets::hmac_key(&mut b, alg, &derived);
     let ms = gadgets::hmac(&mut b, &d_key, &const_bytes(&vec![0u8; hl]));
-    Stage { id, circuit: b.finish(), carried: vec![], outputs: vec![], keep: secrets.into_iter().chain(ms).collect() }
+    Stage { id, circuit: b.finish(), carried: vec![], outputs: agree_output(agree, n), keep: secrets.into_iter().chain(ms).collect() }
+}
+
+/// A transcript hash of `len` bytes as circuit input, so that a stage can be built, and garbled,
+/// before the hash exists (the handshake stage before the `ClientHello`). The bits are seat 1's
+/// input; the prover supplies none, so it cannot substitute another transcript. With several
+/// seats every seat inputs the hash and the returned flag (opened to every party by
+/// [`agree_output`]) is set unless all seats input the same bits; each party then refuses. Its
+/// cost is `8 len` AND gates per seat beyond the first. A seat that inputs a wrong hash only makes the
+/// derived secrets wrong (the server flight then fails to verify), which any seat can do by
+/// aborting.
+fn transcript_input(b: &mut Builder, n: usize, len: usize) -> (Bits, Option<Bit>) {
+    let first = b.inputs(1, 8 * len);
+    let mut differ: Option<Bit> = None;
+    for seat in 2..n {
+        let other = b.inputs(seat, 8 * len);
+        for (x, y) in first.iter().zip(&other) {
+            let d = b.xor(*x, *y);
+            differ = Some(match differ {
+                None => d,
+                Some(acc) => {
+                    let both = b.and(acc, d);
+                    let either = b.xor(acc, d);
+                    b.xor(either, both)
+                }
+            });
+        }
+    }
+    (first, differ)
+}
+
+/// The seats-disagree flag of [`transcript_input`], opened to every party (none with one seat).
+fn agree_output(differ: Option<Bit>, n: usize) -> Vec<Output> {
+    differ.map(|d| Output { bits: vec![d], to: everyone(n) }).into_iter().collect()
+}
+
+/// This party's input bits for a transcript hash taken by [`transcript_input`]: the hash at every
+/// seat, nothing at the prover.
+#[must_use]
+pub fn transcript_bits(me: usize, hash: &[u8]) -> Vec<u8> {
+    if me == 0 {
+        Vec::new()
+    } else {
+        to_bits(hash)
+    }
+}
+
+/// Refuse a stage whose seats input different transcript hashes (output `at`, present with more
+/// than one seat).
+fn check_agree(out: &crate::garble::StageResult, at: usize, n: usize) -> Result<()> {
+    if n > 2 && out.outputs.get(at).and_then(|o| o.as_deref()) != Some(&[0]) {
+        return Err(MpcError::Cheat { check: Check::PublicInput, peer: None });
+    }
+    Ok(())
 }
 
 /// The noise of key generation: for each of the `2 k 256` coefficients of `s || e`, every party's
@@ -470,28 +528,32 @@ pub fn open_stage(cfg: &Config, tag: &str, handles: &[Handle], binding: &[u8]) -
 
 /// From the master secret: the client write key and IV (kept), `SATS_0 xor pad` as Shamir
 /// shares, one private output per seat, and [`crate::quorum::sats_commitment`] of `SATS_0` to
-/// every party (output index `seats`).
+/// every party (output index `seats`). The transcript hash through the server `Finished` is the
+/// seats' input ([`transcript_input`]; with several seats their disagreement flag is output
+/// `seats + 1`), so the stage can be built before the hash exists.
 #[must_use]
-pub fn application_stage(cfg: &Config, master: &[Handle], handshake_hash: &[u8]) -> Stage {
+pub fn application_stage(cfg: &Config, master: &[Handle]) -> Stage {
     let n = cfg.mode.parties();
     let alg = cfg.suite.hash();
     let hl = alg.out_len();
     let (seats, t) = (cfg.mode.seats(), cfg.mode.threshold());
     let mut b = Builder::new();
     let ms = b.carried(8 * hl);
+    // The transcript hash through the server Finished: the seats' first inputs.
+    let (handshake_hash, agree) = transcript_input(&mut b, n, hl);
     // RFC 8446 §7.1/§7.3: SATS_0 and the client write key and IV. For SHA-256 this is the
     // Lean-emitted program `app_keys_sha256.prog`, proved to output
     // CATS_0 ‖ SATS_0 ‖ key ‖ iv (`PqTlsn.Circuit.Kdf.appKeys_eval`); SHA-384 composes the
     // HMAC gadgets.
     let (sats, keep) = if alg == pqtlsn_crypto::kdf::HashAlg::Sha256 {
         let mut x = ms.clone();
-        x.extend(const_bytes(handshake_hash));
+        x.extend_from_slice(&handshake_hash);
         let out = crate::xorand::Program::AppKeysSha256.prog().instantiate(&mut b, &x);
         (out[256..512].to_vec(), out[512..].to_vec())
     } else {
         let ms_key = gadgets::hmac_key(&mut b, alg, &ms);
-        let cats = gadgets::hkdf_expand_label(&mut b, &ms_key, "c ap traffic", handshake_hash, hl);
-        let sats = gadgets::hkdf_expand_label(&mut b, &ms_key, "s ap traffic", handshake_hash, hl);
+        let cats = gadgets::hkdf_expand_label_bits(&mut b, &ms_key, "c ap traffic", &handshake_hash, hl);
+        let sats = gadgets::hkdf_expand_label_bits(&mut b, &ms_key, "s ap traffic", &handshake_hash, hl);
         let c_key = gadgets::hmac_key(&mut b, alg, &cats);
         let mut keep = gadgets::hkdf_expand_label(&mut b, &c_key, "key", b"", 32);
         keep.extend(gadgets::hkdf_expand_label(&mut b, &c_key, "iv", b"", 12));
@@ -516,8 +578,9 @@ pub fn application_stage(cfg: &Config, master: &[Handle], handshake_hash: &[u8])
     let commitment = gadgets::sha3_512_short(&mut b, &committed)[..256].to_vec();
     let mut outputs: Vec<Output> = shares.into_iter().enumerate().map(|(j, bits)| Output { bits, to: vec![j + 1] }).collect();
     outputs.push(Output { bits: commitment, to: everyone(n) });
+    outputs.extend(agree_output(agree, n));
     Stage {
-        id: stage_id("application", &[&cfg.suite.id().to_be_bytes(), &[n as u8, seats as u8, t as u8], handshake_hash]),
+        id: stage_id("application", &[&cfg.suite.id().to_be_bytes(), &[n as u8, seats as u8, t as u8]]),
         circuit: b.finish(),
         carried: master.to_vec(),
         outputs,
@@ -663,6 +726,17 @@ pub struct SessionParty {
     pub(crate) released: bool,
     /// The asymmetric engine's state; `None` under [`Engine::Authenticated`].
     pub gtp: Option<crate::gtp::Gtp>,
+    /// Work done before the `ClientHello` ([`SessionParty::garble_ahead`]).
+    ahead: Ahead,
+}
+
+/// Stages prepared before the `ClientHello`: the handshake stage built (authenticated engine), or
+/// the ids of the handshake and application stages garbled (asymmetric engine).
+#[derive(Default)]
+struct Ahead {
+    handshake: Option<Stage>,
+    handshake_id: Option<[u8; 32]>,
+    application_id: Option<[u8; 32]>,
 }
 
 impl AsParty for SessionParty {
@@ -690,8 +764,8 @@ pub fn preprocessing_budget(cfg: &Config) -> (usize, usize) {
     let hl = cfg.suite.hash().out_len();
     let stages = [
         keygen_stage(cfg, &[0x5a; 32]),
-        handshake_stage(cfg, &[0x5a; 32], &vec![0x5a; cfg.group.server_share_len()], &vec![0x5a; hl]),
-        application_stage(cfg, &vec![0; 8 * hl], &vec![0x5a; hl]),
+        handshake_stage(cfg, &[0x5a; 32]),
+        application_stage(cfg, &vec![0; 8 * hl]),
         request_stage(cfg, &[0; 352], 0, &vec![0x5a; cfg.max_request_len + 1], &vec![ByteClass::Printable; cfg.max_request_len + 1]),
         tag_stage(cfg, &[0; 128], 0, &[]),
     ];
@@ -771,6 +845,7 @@ impl SessionParty {
             signed_statement: None,
             released: false,
             gtp: (cfg.engine == Engine::Asymmetric).then(crate::gtp::Gtp::new),
+            ahead: Ahead::default(),
         }
     }
 
@@ -902,6 +977,36 @@ impl SessionParty {
         Ok(share)
     }
 
+    /// Everything about the handshake that does not depend on the server, done before the
+    /// `ClientHello` is sent: the handshake stage depends only on `H(ek)` once the transcript
+    /// hashes are inputs. The asymmetric engine garbles it, and the application-key stage that
+    /// carries its master secret, now ([`crate::gtp::Gtp::pregarble`]), so that between the
+    /// `ServerHello` and the opened handshake secrets only input labels cross the network. The
+    /// authenticated engine builds the handshake stage now.
+    pub fn garble_ahead(&mut self) -> Result<()> {
+        if !self.key_generated || self.key.is_none() {
+            return Err(MpcError::Protocol("garble ahead after key generation and before the handshake"));
+        }
+        if self.ahead.handshake.is_some() || self.ahead.handshake_id.is_some() {
+            return Err(MpcError::Protocol("the handshake stage was already prepared"));
+        }
+        let cfg = self.cfg;
+        let stage = handshake_stage(&cfg, &self.ek_hash);
+        match self.gtp.as_mut() {
+            Some(g) => {
+                let kept = g.pregarble(&mut self.party, &stage)?;
+                self.ahead.handshake_id = Some(stage.id);
+                drop(stage);
+                let master = kept[16 * cfg.suite.hash().out_len()..].to_vec();
+                let app = application_stage(&cfg, &master);
+                g.pregarble(&mut self.party, &app)?;
+                self.ahead.application_id = Some(app.id);
+            }
+            None => self.ahead.handshake = Some(stage),
+        }
+        Ok(())
+    }
+
     /// The prover hands `data` to every seat; returns this party's copy. Then every party
     /// broadcasts a digest of its copy and compares: a prover that showed two parties different
     /// bytes is caught here, before anything depends on them. Two rounds.
@@ -1007,9 +1112,17 @@ impl SessionParty {
             }
             inputs.extend((0..255).map(|i| u8::from(share.bit(i))));
         }
-        let stage = handshake_stage(&cfg, &self.ek_hash, &server_share, &hello_hash);
-        let out = self.run_stage(&stage, &inputs)?;
+        inputs.extend(transcript_bits(me, &hello_hash));
+        let out = match (self.ahead.handshake_id.take(), self.gtp.as_mut()) {
+            (Some(id), Some(g)) => g.run_pregarbled(&mut self.party, &id, &inputs),
+            _ => {
+                let stage = self.ahead.handshake.take().unwrap_or_else(|| handshake_stage(&cfg, &self.ek_hash));
+                self.run_stage(&stage, &inputs)
+            }
+        };
         inputs.zeroize();
+        let out = out?;
+        check_agree(&out, 0, cfg.mode.parties())?;
         let hl = cfg.suite.hash().out_len();
         let (secrets, master) = out.kept.split_at(16 * hl);
         self.master = Some(master.to_vec());
@@ -1076,10 +1189,17 @@ impl SessionParty {
         let hl = cfg.suite.hash().out_len();
         let handshake_hash = self.handshake_hash.clone().ok_or(MpcError::Protocol("verify the server flight first"))?;
         let master = self.master.take().ok_or(MpcError::Protocol("handshake secrets first"))?;
-        let stage = application_stage(&cfg, &master, &handshake_hash);
         let (me, seats, t) = (self.party.me(), cfg.mode.seats(), cfg.mode.threshold());
         let mut mine = self.party.prg.bytes(if me == 0 { hl } else { (t - 1) * hl });
-        let out = self.run_stage(&stage, &to_bits(&mine))?;
+        let mut inputs = transcript_bits(me, &handshake_hash);
+        inputs.extend(to_bits(&mine));
+        let out = match (self.ahead.application_id.take(), self.gtp.as_mut()) {
+            (Some(id), Some(g)) => g.run_pregarbled(&mut self.party, &id, &inputs),
+            _ => self.run_stage(&application_stage(&cfg, &master), &inputs),
+        };
+        inputs.zeroize();
+        let out = out?;
+        check_agree(&out, seats + 1, cfg.mode.parties())?;
         let sats_commitment: [u8; 32] = from_bits(out.outputs[seats].as_ref().expect("public output")).try_into().expect("256 bits");
         self.sats_commitment = Some(sats_commitment);
         self.client_keys = Some(out.kept);
@@ -1254,6 +1374,13 @@ impl Session {
     /// Links, base OTs and preprocessing.
     pub fn prepare(&mut self) -> Result<()> {
         self.setup()?;
+        self.preprocess()
+    }
+
+    /// The session's preprocessing (authenticated bits and triples sized by
+    /// [`preprocessing_budget`]). [`Session::prepare`] runs it after setup; a renewed session
+    /// ([`Session::renew`]) runs it before its `ClientHello`, or its first stage makes them on demand.
+    pub fn preprocess(&mut self) -> Result<()> {
         self.phase("preprocessing", SessionParty::preprocess)?;
         Ok(())
     }
@@ -1389,7 +1516,9 @@ impl HandshakeEngine for Session {
         if self.parties[0].key_generated {
             return Err(MpcError::Protocol("the client key share was already generated"));
         }
-        Self::agree(self.phase("keygen", SessionParty::keygen)?)
+        let share = Self::agree(self.phase("keygen", SessionParty::keygen)?)?;
+        self.phase("garble-ahead", SessionParty::garble_ahead)?;
+        Ok(share)
     }
 
     // `handshake` has no early return: every party consumes its key share before it checks
@@ -1500,7 +1629,7 @@ mod tests {
                 let (n, alg) = (mode.parties(), suite.hash());
                 let k = gadgets::decode_rounding_bits(n).expect("rounded decode");
                 let (ekh, hh) = (prg.seed(), alg.hash(&prg.seed()));
-                let st = handshake_stage(&cfg, &ekh, &vec![2; group.server_share_len()], &hh);
+                let st = handshake_stage(&cfg, &ekh);
                 let rs: Vec<Vec<u64>> = (0..n).map(|_| (0..256).map(|_| prg.below(1 << k)).collect()).collect();
                 let mut m = [0u8; 32];
                 for i in 0..256 {
@@ -1515,8 +1644,19 @@ mod tests {
                 want.extend(kdf::derive_secret(alg, &hs, "s hs traffic", &hh));
                 let derived = kdf::derive_secret(alg, &hs, "derived", &alg.hash(b""));
                 want.extend(hkdf_extract(alg, &derived, &vec![0u8; alg.out_len()]));
-                let x: Vec<bool> = rs.iter().flat_map(|r| r.iter().flat_map(move |v| (0..k).map(move |j| (v >> j) & 1 == 1))).collect();
+                let mut x: Vec<bool> = rs.iter().flat_map(|r| r.iter().flat_map(move |v| (0..k).map(move |j| (v >> j) & 1 == 1))).collect();
+                // Every seat inputs the transcript hash, after all the shares.
+                for seat in 1..n {
+                    x.extend(transcript_bits(seat, &hh).into_iter().map(|b| b == 1));
+                }
                 let w = st.circuit.eval(&x);
+                if n > 2 {
+                    assert!(!Circuit::read(&w, st.outputs[0].bits[0]), "seats that agree raise no flag");
+                    let last = x.len() - 1;
+                    x[last] = !x[last];
+                    assert!(Circuit::read(&st.circuit.eval(&x), st.outputs[0].bits[0]), "a seat with another hash raises the flag");
+                    x[last] = !x[last];
+                }
                 let got: Vec<bool> = st.keep.iter().map(|o| Circuit::read(&w, *o)).collect();
                 assert_eq!(crate::circuit::bits_to_bytes(&got), want, "{group:?} {suite:?} n {n}");
                 println!("handshake {group:?} {suite:?} n {n}: {} AND", st.circuit.ands);
@@ -1584,8 +1724,8 @@ mod tests {
         ] {
             let cfg = Config::new(group, suite, Mode::TwoParty);
             let hl = suite.hash().out_len();
-            let hs = handshake_stage(&cfg, &[1; 32], &vec![2; group.server_share_len()], &vec![3; hl]);
-            let ap = application_stage(&cfg, &vec![0; 8 * hl], &vec![3; hl]);
+            let hs = handshake_stage(&cfg, &[1; 32]);
+            let ap = application_stage(&cfg, &vec![0; 8 * hl]);
             let rq = request_stage(&cfg, &[0; 352], 0, &[0x41; 135], &[ByteClass::Printable; 135]);
             let tg = tag_stage(&cfg, &[0; 128], 0, &[]);
             println!(
