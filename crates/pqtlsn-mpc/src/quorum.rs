@@ -1146,7 +1146,7 @@ mod tests {
         let (mut s, sats) = synthetic(3, 2, &[]);
         let jorts_pks: Vec<[u8; 40]> = ids.iter().map(|id| crate::identity::Identity::jorts_public_key(&**id).unwrap()).collect();
         chain.add_seat_set(SEAT_SET, &(0..3).map(|k| (owner(k), jorts_pks[k])).collect::<Vec<_>>());
-        chain.register(ACCT, SUBMITTER, 1_000, true);
+        chain.register(ACCT, SUBMITTER, 1_000, TPL);
         let slot_hash = chain.add_slot(7);
         let mut prg = Prg::new(&[0x44; 32], 0);
         let (pad, pad_salt) = (prg.bytes(32), prg.seed());

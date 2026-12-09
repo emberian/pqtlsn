@@ -993,6 +993,21 @@ impl SessionParty {
         let checked = pqtlsn_tls::request::check_request(&template, private, &self.policy.server_name)
             .map_err(|_| MpcError::Refused("the request template is outside the request grammar"))?;
         let template_digest = pqtlsn_tls::request::template_digest(&pqtlsn_tls::request::encode_template(&template, private));
+        // Chain-ordered: the request account names the template it was made for (and a pool
+        // request carries its bytes); a session over any other request stops here, before a record
+        // is made.
+        if self.cfg.release == crate::quorum::ReleaseOrder::ChainOrdered {
+            if let Some(view) = self.chain.as_deref() {
+                let reg = view
+                    .account(&self.cfg.context)?
+                    .as_deref()
+                    .and_then(crate::chain::Registration::read)
+                    .ok_or(MpcError::Refused("the context is not a request account of the program"))?;
+                if reg.template != template_digest {
+                    return Err(MpcError::Refused("the request is not the template the request account names"));
+                }
+            }
+        }
         if self.is_outer() {
             // The records as every committee seat made them, against the template checked above.
             let records = unframe_records(&self.hear_committee(b"request")?).ok_or(MpcError::Malformed("request records"))?;

@@ -521,11 +521,18 @@ const SUBMITTER: [u8; 32] = [0x5b; 32];
 const SEAT_SET: [u8; 32] = [0x5e; 32];
 const OWNER: [u8; 32] = [0x0e; 32];
 
-/// Request account [`ACCT`], claimed by [`SUBMITTER`], naming a one-seat set that lists the
-/// notary's Jorts key `pk` with [`OWNER`].
+/// Request account [`ACCT`] for [`REQUEST`], claimed by [`SUBMITTER`], naming a one-seat set that
+/// lists the notary's Jorts key `pk` with [`OWNER`].
 fn register(chain: &FakeChain, pk: [u8; pqtlsn_sol_wire::jorts::PK_LEN]) {
+    register_for(chain, pk, REQUEST);
+}
+
+/// [`register`], the account naming the template of `request` (its bearer token private).
+fn register_for(chain: &FakeChain, pk: [u8; pqtlsn_sol_wire::jorts::PK_LEN], request: &[u8]) {
+    use pqtlsn_tls::request::{encode_template, redact, template_digest};
+    let private = [bearer_range()];
     chain.add_seat_set(SEAT_SET, &[(OWNER, pk)]);
-    chain.register(ACCT, SUBMITTER, 1_000, false);
+    chain.register(ACCT, SUBMITTER, 1_000, template_digest(&encode_template(&redact(request, &private), &private)));
 }
 
 /// The prover's committer: posts to the chain the records it is given, or, forging, those
@@ -582,6 +589,27 @@ fn chain_ordered_asymmetric(chain: &Arc<FakeChain>, posting: Arc<Posting>, journ
     }
     s.prepare().unwrap();
     (s, pki)
+}
+
+/// Design row 6: a seat refuses a session whose request differs by one byte from the template the
+/// request account names, before any request record is made, and nothing is committed. The
+/// control is [`asymmetric_chain_ordered_session_signs_after_the_finalized_commitment`].
+#[test]
+fn a_seat_refuses_a_request_one_byte_off_the_request_accounts_template() {
+    let _g = serial();
+    let chain = Arc::new(FakeChain::default());
+    let mut other = REQUEST.to_vec();
+    other[1] ^= 0x20; // "GET" -> "GeT"
+    register_for(&chain, pqtlsn_crypto::jorts::JortsKey::generate([4; 32], [5; 20]).public_key(), &other);
+    chain.add_slot(5);
+    let posting = Arc::new(Posting { chain: chain.clone(), forge: false, posted: Mutex::new(None) });
+    let journal = fresh_journal("template");
+    let (mut session, pki) = chain_ordered_asymmetric(&chain, posting.clone(), &journal);
+    let (r, _) = run_against_test_server(&mut session, pki, ServerFault::None, REQUEST, &[bearer_range()]);
+    let Err(e) = r else { panic!("a request off the account's template ran") };
+    assert!(format!("{e:?}").contains("template the request account names"), "{e:?}");
+    assert!(chain.pending.lock().unwrap().is_empty(), "nothing committed");
+    assert_eq!(leaves_spent(&journal), 0, "nothing signed");
 }
 
 /// The session id inside a signed statement message.

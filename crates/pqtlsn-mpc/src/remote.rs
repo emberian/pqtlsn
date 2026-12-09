@@ -694,11 +694,11 @@ pub(crate) fn check_hello(
     if notary.limits.provers.as_ref().is_some_and(|p| !p.contains(&pqtlsn_crypto::keccak::sha3_256(prover_key))) {
         return Err(b"prover not served");
     }
-    // Chain-ordered release: the session's request account is claimed, before its deadline, and
-    // accepts this engine, on the chain this seat watches, before anything is allocated (A5).
+    // Chain-ordered release: the session's request account is claimed and before its deadline,
+    // on the chain this seat watches, before anything is allocated (A5).
     if cfg.release == crate::quorum::ReleaseOrder::ChainOrdered {
         let chain = notary.limits.chain.as_ref().ok_or(&b"chain order not served"[..])?;
-        let reg = crate::chain::check_registered(&*chain.view, &cfg.context, cfg.engine).map_err(|_| &b"request not open"[..])?;
+        let reg = crate::chain::check_registered(&*chain.view, &cfg.context).map_err(|_| &b"request not open"[..])?;
         crate::chain::check_slot(&*chain.view, &reg, cfg.chain_slot, &cfg.chain_slot_hash).map_err(|_| &b"slot not after the claim"[..])?;
         // The request's seat set lists this seat's key and owner at its index, checked before any
         // work rather than at release (sol-review-3 L7; F7).

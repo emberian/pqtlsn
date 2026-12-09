@@ -36,7 +36,6 @@
 //! that, and signs only if the proof verifies: records fabricated after a peek get no signature.
 
 use crate::error::{MpcError, Result};
-use crate::session::Engine;
 use pqtlsn_sol_wire::account::request;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
@@ -88,7 +87,8 @@ pub trait Releaser: Send + Sync {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Registration {
     pub state: u8,
-    pub require_authenticated: bool,
+    /// The escrow was paid out: nothing more is taken, a release included.
+    pub settled: bool,
     pub seat_set: [u8; 32],
     pub submitter: [u8; 32],
     pub template: [u8; 32],
@@ -115,7 +115,7 @@ impl Registration {
         }
         Some(Self {
             state: *b.get(request::STATE)?,
-            require_authenticated: *b.get(request::REQUIRE_AUTHENTICATED)? != 0,
+            settled: *b.get(request::SETTLED)? != 0,
             seat_set: at(b, request::SEAT_SET)?,
             submitter: at(b, request::SUBMITTER)?,
             template: at(b, request::TEMPLATE)?,
@@ -161,8 +161,9 @@ impl ChainSeat {
 }
 
 /// Before a session for `account` runs: it is a request account of the watched program, claimed
-/// (a submitter posted a bond), not past its deadline, and accepting `engine`. Returns it.
-pub fn check_registered(view: &dyn ChainView, account: &[u8; 32], engine: Engine) -> Result<Registration> {
+/// (by a bonded pool prover, or by its requester as its own prover), and not past its deadline.
+/// Either engine (design D5). Returns it.
+pub fn check_registered(view: &dyn ChainView, account: &[u8; 32]) -> Result<Registration> {
     let r = view
         .account(account)?
         .as_deref()
@@ -173,9 +174,6 @@ pub fn check_registered(view: &dyn ChainView, account: &[u8; 32], engine: Engine
     }
     if view.finalized_slot()? >= r.deadline_slot {
         return Err(MpcError::Refused("the request's deadline has passed"));
-    }
-    if r.require_authenticated && engine != Engine::Authenticated {
-        return Err(MpcError::Refused("the request demands the authenticated engine"));
     }
     Ok(r)
 }
@@ -268,6 +266,14 @@ pub fn wait_committed(view: &dyn ChainView, account: &[u8; 32], digest: &[u8; 32
     }
 }
 
+/// Whether the program takes a release for `r` now (until its release window ends): committed,
+/// or past the secret's reconstruction and not yet settled. A seat slower than the first `t` is
+/// paid as they are (design §2.4, U6).
+#[must_use]
+pub fn takes_releases(r: &Registration) -> bool {
+    (request::COMMITTED..=request::NO_ANSWER).contains(&r.state) && !r.settled
+}
+
 /// How long a seat waits for a release it posted to show at finalized commitment before it posts
 /// the same signed release again (finality is about 32 slots, some 13 s).
 pub const REPOST_AFTER: Duration = Duration::from_secs(20);
@@ -304,8 +310,8 @@ pub fn post_until_finalized(
             if r.released_seats & (1 << seat) != 0 {
                 return Ok(());
             }
-            if r.state != request::COMMITTED {
-                return Err(MpcError::Refused("the request left the committed state without this seat's release"));
+            if !takes_releases(&r) {
+                return Err(MpcError::Refused("the request settled or expired without this seat's release"));
             }
             if view.finalized_slot()? > release_end || start.elapsed() >= timeout {
                 return Err(last.unwrap_or(MpcError::Refused("the release did not finalize in its window")));
@@ -349,13 +355,13 @@ impl FakeChain {
         h
     }
 
-    /// A claimed request account at `address` (claimed at slot 0, its claim window up to the
-    /// deadline).
-    pub fn register(&self, address: [u8; 32], submitter: [u8; 32], deadline_slot: u64, require_authenticated: bool) {
+    /// A claimed request account at `address` for the request template of digest `template`
+    /// (claimed at slot 0, its claim window up to the deadline).
+    pub fn register(&self, address: [u8; 32], submitter: [u8; 32], deadline_slot: u64, template: [u8; 32]) {
         let mut b = vec![0u8; request::HEAD_LEN];
         b[..8].copy_from_slice(&request::MAGIC);
         b[request::STATE] = request::CLAIMED;
-        b[request::REQUIRE_AUTHENTICATED] = u8::from(require_authenticated);
+        b[request::TEMPLATE..request::TEMPLATE + 32].copy_from_slice(&template);
         b[request::SEAT_SET..request::SEAT_SET + 32].copy_from_slice(&*self.seat_set.lock().unwrap());
         b[request::SUBMITTER..request::SUBMITTER + 32].copy_from_slice(&submitter);
         b[request::DEADLINE_SLOT..request::DEADLINE_SLOT + 8].copy_from_slice(&deadline_slot.to_le_bytes());
@@ -961,7 +967,7 @@ mod tests {
         let chain = FakeChain::default();
         chain.add_seat_set([9; 32], &[([8; 32], key.public_key())]);
         let (acct, sub) = ([1; 32], [2; 32]);
-        chain.register(acct, sub, 1_000, true);
+        chain.register(acct, sub, 1_000, [0; 32]);
         assert!(chain.post_commitment(&acct, &sub, &[7; 32], &[4; 32], 1, &[0; 32]));
         let rel = pqtlsn_sol_wire::release::SeatRelease {
             program_id: chain.cluster.program_id,
@@ -982,7 +988,7 @@ mod tests {
         // Never lands: refused once the finalized slot is past the release window.
         let chain = FakeChain::default();
         chain.add_seat_set([9; 32], &[([8; 32], key.public_key())]);
-        chain.register(acct, sub, 1_000, true);
+        chain.register(acct, sub, 1_000, [0; 32]);
         assert!(chain.post_commitment(&acct, &sub, &[7; 32], &[4; 32], 1, &[0; 32]));
         *chain.slot.lock().unwrap() = 1_001;
         let never = Lossy { chain: &chain, drop_first: usize::MAX, posts: Mutex::new(Vec::new()) };
@@ -1008,7 +1014,7 @@ mod tests {
     #[test]
     fn the_session_slot_is_after_the_claim_and_the_chains() {
         let chain = FakeChain::default();
-        chain.register([1; 32], [2; 32], 200, false);
+        chain.register([1; 32], [2; 32], 200, [0; 32]);
         let mut b = chain.accounts.lock().unwrap().get(&[1; 32]).unwrap().clone();
         b[request::CLAIM_SLOT..request::CLAIM_SLOT + 8].copy_from_slice(&50u64.to_le_bytes());
         b[request::CLAIM_WINDOW..request::CLAIM_WINDOW + 8].copy_from_slice(&100u64.to_le_bytes());
@@ -1027,7 +1033,7 @@ mod tests {
     #[test]
     fn the_prover_names_a_slot_only_once_the_chain_holds_one_after_the_claim() {
         let chain = std::sync::Arc::new(FakeChain::default());
-        chain.register([1; 32], [2; 32], 400, false);
+        chain.register([1; 32], [2; 32], 400, [0; 32]);
         {
             let mut accounts = chain.accounts.lock().unwrap();
             let b = accounts.get_mut(&[1; 32]).unwrap();
@@ -1062,18 +1068,27 @@ mod tests {
         assert!(session_slot(&*chain, &[1; 32], poll, short).is_err(), "not a claimed request");
     }
 
+    /// The digest a seat computes of the request it checked is the one the program recomputes from
+    /// the template's bytes a request account stores (design row 6).
+    #[test]
+    fn the_seats_template_digest_is_the_programs() {
+        use pqtlsn_tls::request::{encode_template, template_digest};
+        for (text, private) in [(&b"GET / HTTP/1.1\r\nHost: a.example\r\n\r\n"[..], vec![]), (b"GET /?k=0000 HTTP/1.1\r\n\r\n", vec![8..12])] {
+            let enc = encode_template(text, &private);
+            assert_eq!(template_digest(&enc), pqtlsn_sol_wire::digest::template_digest(&pqtlsn_crypto::keccak::Keccak256, &enc));
+        }
+    }
+
     #[test]
     fn registration_and_commitment_rules() {
         let chain = FakeChain::default();
         *chain.slot.lock().unwrap() = 100;
         let (acct, sub) = ([1; 32], [2; 32]);
-        assert!(check_registered(&chain, &acct, Engine::Authenticated).is_err(), "unregistered");
-        chain.register(acct, sub, 200, true);
-        assert!(check_registered(&chain, &acct, Engine::Authenticated).is_ok());
-        assert!(check_registered(&chain, &acct, Engine::Asymmetric).is_err(), "the request demands the authenticated engine");
-        chain.register([3; 32], sub, 100, false);
-        assert!(check_registered(&chain, &[3; 32], Engine::Asymmetric).is_err(), "past its deadline");
-        assert!(check_registered(&chain, &[3; 32], Engine::Asymmetric).is_err());
+        assert!(check_registered(&chain, &acct).is_err(), "unregistered");
+        chain.register(acct, sub, 200, [0; 32]);
+        assert!(check_registered(&chain, &acct).is_ok());
+        chain.register([3; 32], sub, 100, [0; 32]);
+        assert!(check_registered(&chain, &[3; 32]).is_err(), "past its deadline");
         let fast = Duration::from_millis(1);
         // A10: a junk commitment by anyone but the submitter does not land.
         assert!(!chain.post(&acct, &[9; 32], &[7; 32]));

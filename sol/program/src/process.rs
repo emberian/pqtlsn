@@ -12,7 +12,7 @@ use pinocchio::{
 };
 use pinocchio_system::instructions::{Allocate, Assign, CreateAccount, Transfer};
 use pqtlsn_sol_extract::Query;
-use pqtlsn_sol_wire::account::{config, request as rq, seats as st, server as sv, *};
+use pqtlsn_sol_wire::account::{request as rq, seats as st, *};
 use pqtlsn_sol_wire::release::{self, SeatRelease, SHARE_LEN};
 use pqtlsn_sol_wire::statement::{Release, Statement, ENGINE_ASYMMETRIC_SHARED, ENGINE_AUTHENTICATED_SHARED, STATEMENT_LEN};
 use pqtlsn_sol_wire::{digest, ix, jorts};
@@ -38,7 +38,7 @@ pub mod err {
     pub const STALE: u32 = 14;
     pub const SLASH: u32 = 15;
     pub const FUNDS: u32 = 16;
-    pub const CONFIG: u32 = 17;
+    // 17 retired (a configuration).
     pub const WINDOW: u32 = 18;
     pub const SEAT_EXPIRED: u32 = 19;
     /// The statement's slot is not in `SlotHashes` with its hash, or is outside the claim window.
@@ -48,6 +48,11 @@ pub mod err {
     /// The account to close is still referred to (a seat set with unsettled requests, open key
     /// logs, staged challenges, or stake or fees in its vault).
     pub const IN_USE: u32 = 22;
+    /// The template's bytes do not hash to the template digest the request names.
+    pub const TEMPLATE: u32 = 23;
+    /// The request's terms do not fit its mode (a self-proving request with a prover fee, a bond or
+    /// a claim window; a pool request with no claim window or no template bytes).
+    pub const MODE: u32 = 24;
 }
 
 fn e(code: u32) -> ProgramError {
@@ -151,9 +156,6 @@ fn create_pda(id: &Address, payer: &AccountView, target: &AccountView, seeds: &[
 pub fn process(id: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
     let (&op, d) = data.split_first().ok_or(BAD)?;
     match op {
-        ix::INIT_CONFIG => init_config(id, accounts, d),
-        ix::SET_CONFIG => set_config(id, accounts, d),
-        ix::REGISTER_SERVER => register_server(id, accounts, d),
         ix::CREATE_SEAT_SET => create_seat_set(id, accounts, d),
         ix::ROTATE_SEAT_ROOT => rotate_seat_root(id, accounts, d),
         ix::DEPOSIT_STAKE => deposit_stake(id, accounts, d),
@@ -172,87 +174,13 @@ pub fn process(id: &Address, accounts: &mut [AccountView], data: &[u8]) -> Progr
         ix::WITHDRAW_STAKE => withdraw_stake(id, accounts, d),
         ix::CLOSE_SEAT_SET => close_seat_set(id, accounts, d),
         ix::CLOSE_KEY_LOG => close_key_log(id, accounts, d),
-        ix::CLOSE_SERVER => close_server(id, accounts, d),
         ix::CANCEL_SLASH => cancel_slash(id, accounts, d),
         _ => Err(BAD),
     }
 }
 
 // ---------------------------------------------------------------------------------------------
-// Configuration, servers, seat sets.
-
-/// The configuration data: `seats_bps u16, burn_bps u16, opener_reward u64`.
-struct Cfg {
-    seats: u16,
-    burn: u16,
-    opener_reward: u64,
-}
-
-fn parse_cfg(d: &[u8]) -> Result<Cfg, ProgramError> {
-    if d.len() != 12 {
-        return Err(BAD);
-    }
-    let u16_at = |i: usize| u16::from_le_bytes([d[i], d[i + 1]]);
-    let c = Cfg { seats: u16_at(0), burn: u16_at(2), opener_reward: u64::from_le_bytes(ix_arr(d, 4)?) };
-    if c.burn > config::MAX_BURN_BPS || u32::from(c.seats) + u32::from(c.burn) > 10_000 {
-        return Err(e(err::CONFIG));
-    }
-    Ok(c)
-}
-
-fn write_cfg(c: &mut [u8], cfg: &Cfg) -> ProgramResult {
-    wr(c, config::SEATS_BPS, &cfg.seats.to_le_bytes())?;
-    wr(c, config::BURN_BPS, &cfg.burn.to_le_bytes())?;
-    wr(c, config::OPENER_REWARD, &cfg.opener_reward.to_le_bytes())
-}
-
-/// `BPFLoaderUpgradeab1e11111111111111111111111`, the loader that deploys this program.
-const UPGRADEABLE_LOADER: Address = Address::new_from_array([
-    2, 168, 246, 145, 78, 136, 161, 176, 226, 16, 21, 62, 247, 99, 174, 43, 0, 194, 185, 61, 22, 193, 36, 210, 192, 83, 122, 16, 4, 128, 0, 0,
-]);
-
-/// `admin` signs and is this program's upgrade authority: `program_data` is the upgradeable
-/// loader's ProgramData account of this program (its address derived from the program id, so no
-/// other account can stand in) and names `admin` (`ProgramData { slot, upgrade_authority:
-/// Some(admin) }`: tag `3u32`, slot `u64`, option byte, key). Whoever may replace the code is
-/// whoever may configure it; the first caller is nobody in particular, and a program made
-/// immutable (no authority) cannot be configured.
-fn check_upgrade_authority(id: &Address, admin: &AccountView, program_data: &AccountView) -> ProgramResult {
-    signer(admin)?;
-    let (addr, _) = Address::find_program_address(&[id.as_ref()], &UPGRADEABLE_LOADER);
-    if program_data.address() != &addr || !program_data.owned_by(&UPGRADEABLE_LOADER) {
-        return Err(e(err::CONFIG));
-    }
-    let d = program_data.try_borrow()?;
-    if d.get(..4) != Some(&3u32.to_le_bytes()[..]) || d.get(12) != Some(&1) || d.get(13..45) != Some(admin.address().as_ref()) {
-        return Err(SIGNER);
-    }
-    Ok(())
-}
-
-fn init_config(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
-    let [admin, cfg, _system, program_data] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
-    check_upgrade_authority(id, admin, program_data)?;
-    let c = parse_cfg(d)?;
-    let bump = create_pda(id, admin, cfg, &[CONFIG_SEED], config::LEN, id)?;
-    let mut b = cfg.try_borrow_mut()?;
-    b[..8].copy_from_slice(&config::MAGIC);
-    b[config::ADMIN..config::ADMIN + 32].copy_from_slice(admin.address().as_ref());
-    b[config::BUMP] = bump;
-    write_cfg(&mut b, &c)
-}
-
-fn set_config(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
-    let [admin, cfg] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
-    signer(admin)?;
-    check(cfg, id, config::LEN, &config::MAGIC)?;
-    let c = parse_cfg(d)?;
-    let mut b = cfg.try_borrow_mut()?;
-    if b[config::ADMIN..config::ADMIN + 32] != *admin.address().as_array() {
-        return Err(SIGNER);
-    }
-    write_cfg(&mut b, &c)
-}
+// Seat sets.
 
 /// Move all of `from`'s lamports to `to` and close `from` (an account this program owns).
 fn close_into(from: &mut AccountView, to: &mut AccountView) -> ProgramResult {
@@ -267,29 +195,6 @@ fn count(d: &mut [u8], at: usize, up: bool) -> ProgramResult {
     let v = rd_u32(d, at)?;
     let v = if up { v.checked_add(1) } else { v.checked_sub(1) }.ok_or(STATE)?;
     wr(d, at, &v.to_le_bytes())
-}
-
-fn register_server(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
-    let [payer, server, _system] = a else {
-        return Err(ProgramError::NotEnoughAccountKeys);
-    };
-    let spki: [u8; 32] = ix_arr(d, 0)?;
-    let n = usize::from(*d.get(32).ok_or(BAD)?);
-    let name = d.get(33..33 + n).ok_or(BAD)?;
-    if d.len() != 33 + n || n == 0 {
-        return Err(BAD);
-    }
-    let sid = digest::server_id(&SolKeccak, name, &spki).ok_or(BAD)?;
-    let bump = create_pda(id, payer, server, &[SERVER_SEED, &sid], sv::LEN, id)?;
-    let mut s = server.try_borrow_mut()?;
-    s[..8].copy_from_slice(&sv::MAGIC);
-    s[sv::SERVER_ID..sv::SERVER_ID + 32].copy_from_slice(&sid);
-    s[sv::SPKI_SHA256..sv::SPKI_SHA256 + 32].copy_from_slice(&spki);
-    s[sv::PAYER..sv::PAYER + 32].copy_from_slice(payer.address().as_ref());
-    s[sv::NAME_LEN] = n as u8;
-    s[sv::NAME..sv::NAME + n].copy_from_slice(name);
-    s[sv::BUMP] = bump;
-    Ok(())
 }
 
 fn create_seat_set(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
@@ -551,86 +456,104 @@ fn request_signer_parts(r: &[u8]) -> Result<([u8; 32], [u8; 8], [u8; 1]), Progra
 }
 
 fn create_request(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
-    let [payer, requester, req, escrow, server, set, requester_token, mint, token, _system, cfg] = a else {
+    let [payer, requester, req, escrow, set, requester_token, mint, token, _system] = a else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
     signer(requester)?;
-    check(cfg, id, config::LEN, &config::MAGIC)?;
-    check(server, id, sv::LEN, &sv::MAGIC)?;
     check(set, id, st::LEN, &st::MAGIC)?;
-    let nonce: [u8; 8] = ix_arr(d, 0)?;
-    let fee = u64::from_le_bytes(ix_arr(d, 8)?);
-    let bond = u64::from_le_bytes(ix_arr(d, 16)?);
-    let deadline = u64::from_le_bytes(ix_arr(d, 24)?);
-    let require_auth = *d.get(32).ok_or(BAD)?;
-    let template: [u8; 32] = ix_arr(d, 33)?;
-    let url_len = usize::from(u16::from_le_bytes(ix_arr(d, 65)?));
-    let url = d.get(67..67 + url_len).ok_or(BAD)?;
-    let claim_window = u64::from_le_bytes(ix_arr(d, 67 + url_len)?);
-    let qb = d.get(75 + url_len..).ok_or(BAD)?;
-    if require_auth > 1 || url_len > rq::MAX_URL || qb.len() != core::mem::size_of::<Query>() {
+    let c = ix::CreateRequest::parse(d).ok_or(BAD)?;
+    if c.url.len() > rq::MAX_URL
+        || c.query.len() != core::mem::size_of::<Query>()
+        || c.template_bytes.len() > rq::MAX_TEMPLATE
+        || c.server_name.is_empty()
+    {
         return Err(BAD);
     }
+    match c.mode {
+        // The requester is its own prover: nobody to pay or bond, nobody to exclude.
+        rq::MODE_SELF if c.prover_fee == 0 && c.bond == 0 && c.claim_window == 0 => {}
+        // A pool prover learns the request from the account: its bytes are required.
+        rq::MODE_POOL if c.claim_window > 0 && !c.template_bytes.is_empty() => {}
+        _ => return Err(e(err::MODE)),
+    }
+    if !c.template_bytes.is_empty() && digest::template_digest(&SolKeccak, c.template_bytes) != c.template {
+        return Err(e(err::TEMPLATE));
+    }
+    let server_id = digest::server_id(&SolKeccak, c.server_name, &c.spki_sha256).ok_or(BAD)?;
     // The query is copied into an aligned buffer and checked before anything is created.
     let mut qbuf = [0u64; tail::QUERY_SPACE / 8];
     // SAFETY: `qbuf` is `QUERY_SPACE >= size_of::<Query>()` bytes.
     let qbytes = unsafe { core::slice::from_raw_parts_mut(qbuf.as_mut_ptr().cast::<u8>(), tail::QUERY_SPACE) };
-    qbytes[..qb.len()].copy_from_slice(qb);
+    qbytes[..c.query.len()].copy_from_slice(c.query);
     let query: &Query = pod_ref(qbytes)?;
     if query.validate().is_err() {
         return Err(e(err::QUERY));
     }
-    let (slot, _) = chain::clock()?;
-    if deadline <= slot || claim_window == 0 {
+    let (slot, unix) = chain::clock()?;
+    if c.deadline_slot <= slot {
         return Err(e(err::DEADLINE));
     }
+    let (t, n) = {
+        let mut s = set.try_borrow_mut()?;
+        count(&mut s, st::OPEN_REQUESTS, true)?;
+        (s[st::T], s[st::N])
+    };
+    let escrowed = c.seat_fee.checked_mul(u64::from(n)).and_then(|x| x.checked_add(c.prover_fee)).ok_or(ProgramError::ArithmeticOverflow)?;
     let dec = chain::dregg_decimals(mint)?;
-    let bump = create_pda(id, payer, req, &[REQUEST_SEED, requester.address().as_ref(), &nonce], tail::LEN, id)?;
+    let nonce = c.nonce.to_le_bytes();
+    let len = tail::LEN + c.template_bytes.len();
+    let bump = create_pda(id, payer, req, &[REQUEST_SEED, requester.address().as_ref(), &nonce], len, id)?;
     let escrow_bump = create_pda(id, payer, escrow, &[ESCROW_SEED, req.address().as_ref()], chain::TOKEN_ACCOUNT_LEN, &chain::TOKEN_2022)?;
     chain::init_token_account(token, escrow, mint, req.address())?;
-    chain::transfer(token, requester_token, mint, escrow, requester, fee, dec, &[])?;
-    let (server_id, t) = {
-        let s = server.try_borrow()?;
-        let mut st_ = set.try_borrow_mut()?;
-        count(&mut st_, st::OPEN_REQUESTS, true)?;
-        (arr::<32>(&s, sv::SERVER_ID)?, st_[st::T])
-    };
+    chain::transfer(token, requester_token, mint, escrow, requester, escrowed, dec, &[])?;
     let mut r = req.try_borrow_mut()?;
     r[..8].copy_from_slice(&rq::MAGIC);
-    r[rq::STATE] = rq::OPEN;
     r[rq::BUMP] = bump;
     r[rq::ESCROW_BUMP] = escrow_bump;
-    r[rq::REQUIRE_AUTHENTICATED] = require_auth;
+    r[rq::MODE] = c.mode;
     wr(&mut r, rq::NONCE, &nonce)?;
     wr(&mut r, rq::REQUESTER, requester.address().as_ref())?;
     wr(&mut r, rq::SEAT_SET, set.address().as_ref())?;
-    wr(&mut r, rq::SERVER, server.address().as_ref())?;
+    wr(&mut r, rq::SPKI_SHA256, &c.spki_sha256)?;
     wr(&mut r, rq::SERVER_ID, &server_id)?;
-    wr(&mut r, rq::TEMPLATE, &template)?;
+    wr(&mut r, rq::TEMPLATE, &c.template)?;
     r[rq::THRESHOLD] = t;
     wr(&mut r, rq::CREATED_SLOT, &slot.to_le_bytes())?;
-    wr(&mut r, rq::DEADLINE_SLOT, &deadline.to_le_bytes())?;
-    wr(&mut r, rq::FEE, &fee.to_le_bytes())?;
-    wr(&mut r, rq::BOND, &bond.to_le_bytes())?;
-    wr(&mut r, rq::CLAIM_WINDOW, &claim_window.to_le_bytes())?;
-    // The fee split as configured now: no later configuration reaches a funded request.
-    {
-        let c = cfg.try_borrow()?;
-        for (at, from) in [(rq::SEATS_BPS, config::SEATS_BPS), (rq::BURN_BPS, config::BURN_BPS)] {
-            wr(&mut r, at, &c[from..from + 2])?;
-        }
-        let cap = (u128::from(fee) * u128::from(config::MAX_OPENER_REWARD_BPS) / 10_000) as u64;
-        let reward = rd_u64(&c, config::OPENER_REWARD)?.min(cap);
-        wr(&mut r, rq::OPENER_REWARD, &reward.to_le_bytes())?;
+    wr(&mut r, rq::DEADLINE_SLOT, &c.deadline_slot.to_le_bytes())?;
+    wr(&mut r, rq::PROVER_FEE, &c.prover_fee.to_le_bytes())?;
+    wr(&mut r, rq::SEAT_FEE, &c.seat_fee.to_le_bytes())?;
+    wr(&mut r, rq::BOND, &c.bond.to_le_bytes())?;
+    if c.mode == rq::MODE_SELF {
+        // Claimed by its creator now: the commitment window is the time to the deadline.
+        r[rq::STATE] = rq::CLAIMED;
+        wr(&mut r, rq::SUBMITTER, requester.address().as_ref())?;
+        wr(&mut r, rq::CLAIM_SLOT, &slot.to_le_bytes())?;
+        wr(&mut r, rq::CLAIM_WINDOW, &(c.deadline_slot - slot).to_le_bytes())?;
+        wr(&mut r, tail::CLAIM_UNIX, &unix.to_le_bytes())?;
+    } else {
+        r[rq::STATE] = rq::OPEN;
+        wr(&mut r, rq::CLAIM_WINDOW, &c.claim_window.to_le_bytes())?;
     }
     wr(&mut r, rq::PAYER, payer.address().as_ref())?;
-    wr(&mut r, rq::URL_LEN, &(url_len as u16).to_le_bytes())?;
-    wr(&mut r, rq::URL, url)?;
+    wr(&mut r, rq::URL_LEN, &(c.url.len() as u16).to_le_bytes())?;
+    wr(&mut r, rq::URL, c.url)?;
+    wr(&mut r, rq::TEMPLATE_LEN, &(c.template_bytes.len() as u16).to_le_bytes())?;
+    wr(&mut r, tail::LEN, c.template_bytes)?;
     wr(&mut r, tail::QUERY, &qbytes[..tail::QUERY_SPACE])
 }
 
+/// A request account of this program: its length is the program's layout plus the template's
+/// bytes it stores.
 fn load_request(id: &Address, req: &AccountView) -> ProgramResult {
-    check(req, id, tail::LEN, &rq::MAGIC)
+    if !req.owned_by(id) || req.data_len() < tail::LEN {
+        return Err(STATE);
+    }
+    let r = req.try_borrow()?;
+    let n = usize::from(u16::from_le_bytes(arr(&r, rq::TEMPLATE_LEN)?));
+    if r[..8] != rq::MAGIC || r.len() != tail::LEN + n {
+        return Err(STATE);
+    }
+    Ok(())
 }
 
 fn before_deadline(r: &[u8], slot: u64) -> ProgramResult {
@@ -693,10 +616,10 @@ fn check_statement(id: &Address, req: &AccountView, r: &[u8], set: &[u8], s: &St
     {
         return Err(bad());
     }
-    match s.engine {
-        ENGINE_AUTHENTICATED_SHARED => {}
-        ENGINE_ASYMMETRIC_SHARED if r[rq::REQUIRE_AUTHENTICATED] == 0 => {}
-        _ => return Err(e(err::ENGINE)),
+    // Either engine: a prover that reads the answer before committing forges nothing (its records
+    // open only under the secret the seats release after the commitment).
+    if s.engine != ENGINE_AUTHENTICATED_SHARED && s.engine != ENGINE_ASYMMETRIC_SHARED {
+        return Err(e(err::ENGINE));
     }
     let t = i64::try_from(s.time_unix).map_err(|_| bad())?;
     // The session ran after the claim (allowing clock skew) and recently.
@@ -784,7 +707,10 @@ fn before_release_end(r: &[u8], slot: u64) -> ProgramResult {
 
 /// Seat `k` releases its share. The signature is over the commitment stored now (statement
 /// digest, response commitment, record count) and the share, so it is worth nothing for any other
-/// commitment or share; the leaf is marked used.
+/// commitment or share; the leaf is marked used. Taken until the release window ends and the
+/// request settles, also after the secret is out: a seat slower than the first `t` is paid as they
+/// are (U6), its share checked against the polynomial they define and marked in [`rq::WRONG`] if
+/// it is off it.
 fn release(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     let [payer, req, set] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
     signer(payer)?;
@@ -800,11 +726,10 @@ fn release(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     let share: [u8; SHARE_LEN] = ix_arr(d, 1)?;
     let sig = &d[1 + SHARE_LEN..];
     let (slot, _) = chain::clock()?;
-    let msg = {
+    let (msg, state) = {
         let r = req.try_borrow()?;
-        // Only before the secret is out: after it every seat's share follows from the posted
-        // ones, and a release then would be a claim on the fee for nothing (sol-review-3 H3).
-        if r[rq::STATE] != rq::COMMITTED {
+        let state = r[rq::STATE];
+        if !matches!(state, rq::COMMITTED | rq::RELEASED | rq::FULFILLED | rq::UNANSWERED | rq::NO_ANSWER) || r[rq::SETTLED] != 0 {
             return Err(e(err::WRONG_STATE));
         }
         if r[rq::SEAT_SET..rq::SEAT_SET + 32] != *set.address().as_array() {
@@ -814,7 +739,7 @@ fn release(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
         if rd_u32(&r, rq::RELEASED_SEATS)? & (1 << k) != 0 {
             return Err(e(err::ALREADY_RELEASED));
         }
-        SeatRelease {
+        let msg = SeatRelease {
             program_id: *id.as_array(),
             request: *req.address().as_array(),
             statement_digest: arr(&r, rq::STATEMENT_DIGEST)?,
@@ -823,7 +748,8 @@ fn release(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
             seat: k as u8,
             share,
         }
-        .digest(&SolKeccak)
+        .digest(&SolKeccak);
+        (msg, state)
     };
     {
         let mut s = set.try_borrow_mut()?;
@@ -842,6 +768,15 @@ fn release(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     wr(&mut r, tail::SHARES + k * SHARE_LEN, &share)?;
     let m = rd_u32(&r, rq::RELEASED_SEATS)? | 1 << k;
     wr(&mut r, rq::RELEASED_SEATS, &m.to_le_bytes())?;
+    if state != rq::COMMITTED {
+        // After the secret: on the polynomial the reconstructing `t` define, or wrong.
+        let (pts, n) = points(&r, rd_u32(&r, rq::RECONSTRUCTED)?)?;
+        if release::interpolate_at(&pts[..n], k as u8 + 1) != Some(share) {
+            let wrong = rd_u32(&r, rq::WRONG)? | 1 << k;
+            wr(&mut r, rq::WRONG, &wrong.to_le_bytes())?;
+        }
+        return Ok(());
+    }
     let t = u32::from(r[rq::THRESHOLD]);
     if m.count_ones() >= t {
         // The lowest `t` released shares; a wrong one among them leaves the request committed, and
@@ -859,6 +794,19 @@ fn release(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     Ok(())
 }
 
+/// The released shares of the seats in `seats`, as interpolation points (seat `k` at `k + 1`).
+fn points(r: &[u8], seats: u32) -> Result<([(u8, [u8; SHARE_LEN]); st::MAX], usize), ProgramError> {
+    let mut pts = [(0u8, [0u8; SHARE_LEN]); st::MAX];
+    let mut n = 0;
+    for k in 0..st::MAX {
+        if seats & (1 << k) != 0 {
+            pts[n] = (k as u8, arr(r, tail::SHARES + k * SHARE_LEN)?);
+            n += 1;
+        }
+    }
+    Ok((pts, n))
+}
+
 /// Reconstruct the secret from the released shares in `seats` (exactly `t` of them), xor the pad
 /// posted at commit; if it is the committed one, the request is released and its open state
 /// keyed, and every other released share is checked against the polynomial those `t` define: one
@@ -868,14 +816,7 @@ fn try_release(r: &mut [u8], seats: u32, slot: u64) -> Result<bool, ProgramError
     if seats & !released != 0 || seats.count_ones() != u32::from(r[rq::THRESHOLD]) {
         return Err(e(err::QUORUM));
     }
-    let mut pts = [(0u8, [0u8; SHARE_LEN]); st::MAX];
-    let mut n = 0;
-    for k in 0..st::MAX {
-        if seats & (1 << k) != 0 {
-            pts[n] = (k as u8, arr(r, tail::SHARES + k * SHARE_LEN)?);
-            n += 1;
-        }
-    }
+    let (pts, n) = points(r, seats)?;
     let mut secret = release::reconstruct(&pts[..n]).ok_or(BAD)?;
     let pad = arr::<32>(r, rq::PAD)?;
     secret.iter_mut().zip(&pad).for_each(|(s, p)| *s ^= p);
@@ -889,6 +830,7 @@ fn try_release(r: &mut [u8], seats: u32, slot: u64) -> Result<bool, ProgramError
         }
     }
     wr(r, rq::WRONG, &wrong.to_le_bytes())?;
+    wr(r, rq::RECONSTRUCTED, &seats.to_le_bytes())?;
     r[rq::STATE] = rq::RELEASED;
     wr(r, rq::RELEASE_SLOT, &slot.to_le_bytes())?;
     let (q, o) = tail_mut(r)?;
@@ -997,9 +939,9 @@ fn conclude(r: &mut [u8], outcome: Outcome, slot: u64) -> ProgramResult {
             r[rq::STATE] = rq::UNANSWERED;
             wr(r, rq::RESULT_CODE, &code.to_le_bytes())
         }
-        Outcome::Faulted(code) => {
-            r[rq::STATE] = rq::FAULTED;
-            wr(r, rq::RESULT_CODE, &(0x100 | code).to_le_bytes())
+        Outcome::NoAnswer(code) => {
+            r[rq::STATE] = rq::NO_ANSWER;
+            wr(r, rq::RESULT_CODE, &code.to_le_bytes())
         }
     }
 }
@@ -1007,30 +949,38 @@ fn conclude(r: &mut [u8], outcome: Outcome, slot: u64) -> ProgramResult {
 // ---------------------------------------------------------------------------------------------
 // Settlement.
 
-/// Pay out the escrow for the request's outcome, or decide that there is none in time:
-/// * no commitment by the claim window or the deadline: the prover's fault, fee and bond to the
-///   requester;
-/// * committed, fewer than `t` releases by the deadline: the seats' fault, fee to the requester and
-///   bond back to the prover, the seats that did not release recorded in `SILENT`;
-/// * released, the stream not concluded by the deadline plus the grace period: the prover's fault
-///   (it alone holds the committed ciphertext, and nothing else can stop a stream);
-/// * concluded: a fulfilled or unanswered request pays the prover the opener's reward (it alone
-///   holds the committed ciphertext, so it is the one who streams; a front-runner copying the last
-///   transaction gains nothing: sol-review-3 L4) and its share, the seats whose share was right,
-///   and the burn (shares as at creation), and returns the bond; a faulted one gives
-///   the requester the fee and the bond.
+/// Pay out the escrow for the request's outcome once nothing can change it, or reopen a pool
+/// request whose claim lapsed. No escrowed amount goes from one party to another unless only that
+/// party's deviation reaches the outcome (design §1, §2.4):
+///
+/// | outcome | prover fee | seat fees | bond |
+/// |---|---|---|---|
+/// | [`rq::FULFILLED`], [`rq::UNANSWERED`] | prover | each correct release | prover |
+/// | [`rq::NO_ANSWER`] | requester | each correct release | prover |
+/// | [`rq::EXPIRED_UNOPENED`] (only the prover holds the ciphertext) | requester | each correct release | requester |
+/// | [`rq::EXPIRED_SEATS_SILENT`] | requester | requester | prover |
+/// | [`rq::EXPIRED_UNCOMMITTED`] | requester | requester | prover |
+///
+/// "Each correct release" is every seat whose release landed by [`rq::release_end`] and is on the
+/// polynomial of the secret ([`rq::WRONG`] clear), before or after the secret was out; every seat
+/// fee not paid returns to the requester. A concluded request therefore settles after its release
+/// window, or at once when every seat has released.
+///
+/// A pool request still claimed when its claim window ends with no commitment, before its
+/// deadline, reopens: the bond goes back to the prover and any prover may claim it again.
 fn settle(id: &Address, a: &mut [AccountView], _d: &[u8]) -> ProgramResult {
     let [req, escrow, set, vault, prover_token, requester_token, mint, token] = a else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
     load_request(id, req)?;
     check(set, id, st::LEN, &st::MAGIC)?;
-    check_vault(id, set, vault)?;
     let dec = chain::dregg_decimals(mint)?;
     let (slot, _) = chain::clock()?;
     let req_addr = Address::new_from_array(*req.address().as_array());
     let n_seats = usize::from(set.try_borrow()?[st::N]);
-    let (state, expired, fee, bond, submitter, requester, nonce, bump, released, shares, reward) = {
+    let all = (1u32 << n_seats) - 1;
+    let mut reopen = false;
+    let (state, expired, prover_fee, seat_fee, bond, submitter, requester, nonce, bump, paid) = {
         let mut r = req.try_borrow_mut()?;
         if r[rq::SETTLED] != 0 {
             return Err(e(err::WRONG_STATE));
@@ -1041,105 +991,103 @@ fn settle(id: &Address, a: &mut [AccountView], _d: &[u8]) -> ProgramResult {
         check_escrow_at(id, &req_addr, &r, escrow)?;
         let deadline = rd_u64(&r, rq::DEADLINE_SLOT)?;
         let released = rd_u32(&r, rq::RELEASED_SEATS)?;
-        // Paid: the seats whose share was on the polynomial of the secret.
-        let paid = released & !rd_u32(&r, rq::WRONG)?;
+        let commit = rd_u64(&r, rq::COMMIT_SLOT)?;
+        let submitter = arr::<32>(&r, rq::SUBMITTER)?;
+        let bond = if submitter != [0; 32] { rd_u64(&r, rq::BOND)? } else { 0 };
         let mut state = r[rq::STATE];
         let mut expired = 0;
-        if state < rq::FULFILLED {
-            let window_over = state == rq::CLAIMED && slot > rd_u64(&r, rq::CLAIM_SLOT)?.saturating_add(rd_u64(&r, rq::CLAIM_WINDOW)?);
-            let over = match state {
-                rq::RELEASED => slot > rq::open_end(deadline, rd_u64(&r, rq::RELEASE_SLOT)?, rd_u32(&r, rq::N_RECORDS)?),
-                rq::COMMITTED => slot > rq::release_end(deadline, rd_u64(&r, rq::COMMIT_SLOT)?),
-                _ => slot > deadline || window_over,
-            };
-            if !over {
-                return Err(e(err::TOO_EARLY));
-            }
-            expired = match state {
-                rq::COMMITTED => {
-                    let all = if n_seats >= 32 { u32::MAX } else { (1u32 << n_seats) - 1 };
-                    wr(&mut r, rq::SILENT, &(all & !released).to_le_bytes())?;
-                    rq::EXPIRED_SEATS_SILENT
+        match state {
+            rq::OPEN | rq::CLAIMED => {
+                let window_over = slot > rd_u64(&r, rq::CLAIM_SLOT)?.saturating_add(rd_u64(&r, rq::CLAIM_WINDOW)?);
+                if state == rq::CLAIMED && r[rq::MODE] == rq::MODE_POOL && window_over && slot <= deadline {
+                    reopen = true;
+                } else if slot <= deadline {
+                    return Err(e(err::TOO_EARLY));
+                } else {
+                    expired = rq::EXPIRED_UNCOMMITTED;
                 }
-                rq::RELEASED => rq::EXPIRED_UNOPENED,
-                _ => rq::EXPIRED_UNCOMMITTED,
-            };
-            state = rq::EXPIRED;
-            r[rq::STATE] = state;
-            wr(&mut r, rq::RESULT_CODE, &expired.to_le_bytes())?;
+            }
+            rq::COMMITTED => {
+                if slot <= rq::release_end(deadline, commit) {
+                    return Err(e(err::TOO_EARLY));
+                }
+                wr(&mut r, rq::SILENT, &(all & !released).to_le_bytes())?;
+                expired = rq::EXPIRED_SEATS_SILENT;
+            }
+            rq::RELEASED => {
+                if slot <= rq::open_end(deadline, rd_u64(&r, rq::RELEASE_SLOT)?, rd_u32(&r, rq::N_RECORDS)?) {
+                    return Err(e(err::TOO_EARLY));
+                }
+                expired = rq::EXPIRED_UNOPENED;
+            }
+            // Concluded: later seats may still release (and be paid) until the window ends.
+            _ => {
+                if slot <= rq::release_end(deadline, commit) && released & all != all {
+                    return Err(e(err::TOO_EARLY));
+                }
+            }
         }
-        r[rq::SETTLED] = 1;
-        let claimed = r[rq::SUBMITTER..rq::SUBMITTER + 32] != [0; 32];
+        if reopen {
+            r[rq::STATE] = rq::OPEN;
+            wr(&mut r, rq::SUBMITTER, &[0; 32])?;
+            wr(&mut r, rq::CLAIM_SLOT, &0u64.to_le_bytes())?;
+            wr(&mut r, tail::CLAIM_UNIX, &0i64.to_le_bytes())?;
+        } else {
+            if expired != 0 {
+                state = rq::EXPIRED;
+                r[rq::STATE] = state;
+                wr(&mut r, rq::RESULT_CODE, &expired.to_le_bytes())?;
+            }
+            r[rq::SETTLED] = 1;
+        }
         let (requester, nonce, bump) = request_signer_parts(&r)?;
-        let b = |i: usize| u128::from(u16::from_le_bytes([r[i], r[i + 1]]));
-        let shares = (b(rq::SEATS_BPS), b(rq::BURN_BPS));
-        (
-            state,
-            expired,
-            rd_u64(&r, rq::FEE)?,
-            if claimed { rd_u64(&r, rq::BOND)? } else { 0 },
-            arr::<32>(&r, rq::SUBMITTER)?,
-            requester,
-            nonce,
-            bump,
-            paid,
-            shares,
-            rd_u64(&r, rq::OPENER_REWARD)?,
-        )
+        // Paid: the seats whose share was on the polynomial of the secret, once there was one.
+        let paid = if matches!(expired, rq::EXPIRED_SEATS_SILENT | rq::EXPIRED_UNCOMMITTED) { 0 } else { released & all & !rd_u32(&r, rq::WRONG)? };
+        (state, expired, rd_u64(&r, rq::PROVER_FEE)?, rd_u64(&r, rq::SEAT_FEE)?, bond, submitter, requester, nonce, bump, paid)
     };
+    let seeds = [Seed::from(REQUEST_SEED), Seed::from(&requester), Seed::from(&nonce), Seed::from(&bump)];
+    let sg = [Signer::from(&seeds)];
+    let pay = |to: &AccountView, amount: u64| if amount == 0 { Ok(()) } else { chain::transfer(token, escrow, mint, to, req, amount, dec, &sg) };
+    if reopen {
+        chain::check_token_account(prover_token, &submitter)?;
+        return pay(prover_token, bond);
+    }
     if expired == rq::EXPIRED_SEATS_SILENT {
         silent_event(&req_addr, set.address(), &req.try_borrow()?);
     }
     // Settled: the request no longer needs its seat set.
     count(&mut set.try_borrow_mut()?, st::OPEN_REQUESTS, false)?;
-    let (seats_bps, burn_bps) = shares;
-    chain::check_token_account(requester_token, &requester)?;
-    let seeds = [Seed::from(REQUEST_SEED), Seed::from(&requester), Seed::from(&nonce), Seed::from(&bump)];
-    let sg = [Signer::from(&seeds)];
-    let pay = |to: &AccountView, amount: u64| chain::transfer(token, escrow, mint, to, req, amount, dec, &sg);
-    // The prover, who streamed what only it held, is reimbursed first, from the fee.
-    let reward = if matches!(state, rq::FULFILLED | rq::UNANSWERED) { reward.min(fee) } else { 0 };
-    if reward > 0 {
+    let to_prover = match state {
+        rq::FULFILLED | rq::UNANSWERED => prover_fee.checked_add(bond).ok_or(ProgramError::ArithmeticOverflow)?,
+        rq::EXPIRED if expired == rq::EXPIRED_UNOPENED => 0,
+        _ => bond,
+    };
+    let to_seats = seat_fee.checked_mul(u64::from(paid.count_ones())).ok_or(ProgramError::ArithmeticOverflow)?;
+    // The rest of the escrow as funded: the prover fee and seat fees not paid, a forfeited bond.
+    let funded = seat_fee
+        .checked_mul(n_seats as u64)
+        .and_then(|x| x.checked_add(prover_fee))
+        .and_then(|x| x.checked_add(bond))
+        .ok_or(ProgramError::ArithmeticOverflow)?;
+    let to_requester = funded - to_prover - to_seats;
+    if to_prover > 0 {
         chain::check_token_account(prover_token, &submitter)?;
-        pay(prover_token, reward)?;
+        pay(prover_token, to_prover)?;
     }
-    let fee = fee - reward;
-    match state {
-        // The prover ran an honest session whatever the server answered: it is paid, bond back.
-        rq::FULFILLED | rq::UNANSWERED => {
-            chain::check_token_account(prover_token, &submitter)?;
-            let part = |bps: u128| (u128::from(fee) * bps / 10_000) as u64;
-            let (seats_amt, burn_amt) = (part(seats_bps), part(burn_bps));
-            let prover_amt = fee - seats_amt - burn_amt;
-            pay(prover_token, prover_amt.checked_add(bond).ok_or(ProgramError::ArithmeticOverflow)?)?;
-            pay(vault, seats_amt)?;
-            chain::burn(token, escrow, mint, req, burn_amt, dec, &sg)?;
-            // The seats' share is owed to the seats that released a right share, equally; the
-            // remainder to the first.
-            let k = u64::from(released.count_ones().max(1));
-            let mut s = set.try_borrow_mut()?;
-            let mut first = true;
-            for i in 0..n_seats {
-                if released & (1 << i) == 0 {
-                    continue;
-                }
-                let share = seats_amt / k + if first { seats_amt % k } else { 0 };
-                first = false;
+    if to_seats > 0 {
+        check_vault(id, set, vault)?;
+        pay(vault, to_seats)?;
+        let mut s = set.try_borrow_mut()?;
+        for i in 0..n_seats {
+            if paid & (1 << i) != 0 {
                 let at = st::seat(i) + st::EARNED;
-                let v = rd_u64(&s, at)?.checked_add(share).ok_or(ProgramError::ArithmeticOverflow)?;
+                let v = rd_u64(&s, at)?.checked_add(seat_fee).ok_or(ProgramError::ArithmeticOverflow)?;
                 wr(&mut s, at, &v.to_le_bytes())?;
             }
-            Ok(())
         }
-        rq::EXPIRED if expired == rq::EXPIRED_SEATS_SILENT => {
-            chain::check_token_account(prover_token, &submitter)?;
-            pay(requester_token, fee)?;
-            pay(prover_token, bond)
-        }
-        // Faulted, or expired by the prover: the requester gets the fee (less any opener's
-        // reward) and the bond.
-        _ => pay(requester_token, fee.checked_add(bond).ok_or(ProgramError::ArithmeticOverflow)?),
     }
+    chain::check_token_account(requester_token, &requester)?;
+    pay(requester_token, to_requester)
 }
 
 /// Log the seats that had not released when the request expired as theirs:
@@ -1360,19 +1308,4 @@ fn close_key_log(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult
         count(&mut s, st::KEY_LOGS, false)?;
     }
     close_into(key_log, payer)
-}
-
-/// Whoever registered a server pin closes it. A pin is read only when a request is created, so
-/// no request depends on it afterwards; anyone may register it again.
-fn close_server(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
-    let [payer, server] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
-    signer(payer)?;
-    if !d.is_empty() {
-        return Err(BAD);
-    }
-    check(server, id, sv::LEN, &sv::MAGIC)?;
-    if server.try_borrow()?[sv::PAYER..sv::PAYER + 32] != *payer.address().as_array() {
-        return Err(SIGNER);
-    }
-    close_into(server, payer)
 }

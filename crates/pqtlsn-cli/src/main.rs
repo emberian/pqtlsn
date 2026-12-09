@@ -648,8 +648,8 @@ fn notarize(
         (cfg.chain_slot, cfg.chain_slot_hash) =
             pqtlsn_mpc::chain::session_slot(&*sol.view, &sol.request, Duration::from_millis(500), sol.timeout).map_err(|e| e.to_string())?;
         cfg.check().map_err(|e| format!("chain-ordered release: {e}"))?;
-        // The request is claimed, open and accepts this engine before anything runs.
-        pqtlsn_mpc::chain::check_registered(&*sol.view, &sol.request, engine).map_err(|e| e.to_string())?;
+        // The request is claimed and open before anything runs.
+        pqtlsn_mpc::chain::check_registered(&*sol.view, &sol.request).map_err(|e| e.to_string())?;
     }
     let started = std::time::Instant::now();
     let policy = FlightPolicy::web(url.host.clone(), now_unix());

@@ -3,15 +3,12 @@
 **Status: not deployed, under independent review; do not deploy this commit.** The reviews' findings
 (F1 to F8, G1 to G3, and the third review's H1, H3 for `t < n`, M1 to M3, L1 to L7) have fixes in this
 commit that the reviewers have not yet re-read. Known open, each line removed when its fix lands:
-- A prover is paid in full for a server alert it provoked, without fetching anything (review-3 H2; the
-  payout rule awaits a design decision).
 - With `t = n`, a seat that posts a wrong share cannot be told apart and the request ends with the seats
   silent (H3, the `t = n` part).
 
-Open design questions the code does not settle: under the asymmetric engine a prover that peeked can
-commit anything and get its bond back; a bad tag or a server alert counts against the prover although an
-on-path party can cause either; a release that lands after the secret is out is refused, so the slowest
-honest seat is unpaid; a chain-ordered request is one record, at most 16 KB.
+Open design questions the code does not settle: a chain-ordered request is one record, at most 16 KB; once
+the secret is out every seat's share follows from the posted ones, so a seat that skipped the session can
+still sign its interpolated share inside the release window and is paid as the others.
 
 Deployment to devnet or mainnet is ember's decision. Nothing below has been run against devnet; it
 has been run end to end against a local `solana-test-validator` (Agave 4.0.2).
@@ -70,21 +67,15 @@ Rent quoted by devnet `solana rent` on 2026-12-09:
   settlement, which the requester signs (`pqtlsn-sol close-request`; the example consumer's
   `Close`);
 - a seat set (3.8 KB) and its vault: refunded to the creator by `CloseSeatSet` once nothing refers
-  to the set; a key log to whoever posted the rotation, a server pin to its registrant.
+  to the set; a key log to whoever posted the rotation;
+- a pool request's template bytes (at most 4,096) add their rent to the request's.
 
-Then, once, from the program's upgrade authority (the deploying key, unless you passed
-`--upgrade-authority`):
-- `InitConfig`, with the seats' share, the burn share and the opener's reward. The burn may not
-  exceed 2,000 bps; this is a program constant. There is no treasury: the fee goes to the prover and
-  the seats.
-- `RegisterServer` for each pinned server.
+Then, from any key:
 - `CreateSeatSet` with each seat's Jorts Everyday80 public key, and `DepositStake` from each seat owner.
 
-`InitConfig` must be signed by the program's upgrade authority: the program reads its own
-ProgramData account (the upgradeable loader's address for the program id) and refuses any other
-signer, so nobody can front-run the deploy and take the admin seat. Its signer becomes the admin,
-and only the first call succeeds (the config is a PDA). A program deployed `--final` (no upgrade
-authority) cannot be configured: configure first, then make it immutable if you want to.
+There is nothing else to configure: no admin, no configuration account and no server registry. Each
+request names its server (name and key; the program computes the pin), its fees as absolute amounts,
+and its template, so the program can be deployed `--final`.
 
 ## Local validator, as run
 

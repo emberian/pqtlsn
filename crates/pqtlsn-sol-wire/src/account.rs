@@ -1,15 +1,12 @@
 //! The sol-pqtlsn program's accounts as other parties read them: fixed offsets, integers
 //! little-endian, every account opening with an 8-byte magic. Only the fields a seat, a prover or a
 //! consumer program needs are laid out here; the request account's opening state (past
-//! [`request::HEAD_LEN`]) is the program's own.
+//! [`request::HEAD_LEN`]) is the program's own, except the template's bytes at its end
+//! ([`request::template_bytes`]).
 //!
 //! Every account is a PDA of the program (`seeds` below plus a trailing bump byte), so a reader
 //! that checks the owner and the address knows the bytes came from the program.
 
-/// Seeds of the program's singleton configuration.
-pub const CONFIG_SEED: &[u8] = b"config";
-/// Seeds `["server", server_id]` of a pinned server.
-pub const SERVER_SEED: &[u8] = b"server";
 /// Seeds `["seats", creator, set_id (8, LE)]` of a seat set.
 pub const SEATS_SEED: &[u8] = b"seats";
 /// Seeds `["vault", seat_set]` of a seat set's DREGG token account (stake and earned fees).
@@ -55,48 +52,6 @@ fn arr<const N: usize>(b: &[u8], at: usize) -> Option<[u8; N]> {
 #[inline]
 fn u64_at(b: &[u8], at: usize) -> Option<u64> {
     arr::<8>(b, at).map(u64::from_le_bytes)
-}
-
-/// The configuration: who may change it and the fee split. The fee goes to the parties that do
-/// the work; nothing goes to the program's builders or to any treasury.
-///
-/// A fulfilled or unanswered request's fee pays, in order: the prover's fixed reward for
-/// streaming ([`config::OPENER_REWARD`], at most [`config::MAX_OPENER_REWARD_BPS`] of the fee),
-/// then of the rest [`config::SEATS_BPS`] to the releasing seats, [`config::BURN_BPS`] burned
-/// (at most [`config::MAX_BURN_BPS`], a constant of the program), and the remainder to the
-/// prover. Every one of these is copied into the request when it is created
-/// ([`request::SEATS_BPS`] and on), so a change of configuration never reaches a request already
-/// funded.
-pub mod config {
-    pub const MAGIC: [u8; 8] = *b"PQSLCFG3";
-    pub const ADMIN: usize = 8; // 32
-    pub const SEATS_BPS: usize = 40; // u16
-    pub const BURN_BPS: usize = 42; // u16
-    pub const BUMP: usize = 44; // u8
-    /// DREGG base units paid to the prover for the transaction that concludes an opening.
-    pub const OPENER_REWARD: usize = 48; // u64
-    pub const LEN: usize = 56;
-    /// Cap on the burn, in basis points.
-    pub const MAX_BURN_BPS: u16 = 2_000;
-    /// Cap on the opener's reward, in basis points of the request's fee.
-    pub const MAX_OPENER_REWARD_BPS: u16 = 1_000;
-}
-
-/// A pinned server: the DNS name together with the SHA-256 of the key its certificate certifies.
-/// Registration costs only the account's rent; whoever paid it ([`server::PAYER`]) may close the
-/// pin and take the rent back. A pin is read only when a request is created (the request copies
-/// its id), so closing one changes no request; anyone may register the same pin again.
-pub mod server {
-    pub const MAGIC: [u8; 8] = *b"PQSLSRV2";
-    /// [`crate::digest::server_id`] of the name and key below.
-    pub const SERVER_ID: usize = 8; // 32
-    pub const SPKI_SHA256: usize = 40; // 32
-    /// Who registered the pin and paid its rent.
-    pub const PAYER: usize = 72; // 32
-    pub const NAME_LEN: usize = 104; // u8
-    pub const NAME: usize = 105; // up to 255
-    pub const LEN: usize = 105 + 255 + 1;
-    pub const BUMP: usize = LEN - 1;
 }
 
 /// A seat set: up to [`seats::MAX`] seats, each with its own Jorts Everyday80 key.
@@ -152,40 +107,57 @@ pub mod seats {
 }
 
 /// A request. A seat reads [`request::STATE`], [`request::SEAT_SET`], [`request::SUBMITTER`],
-/// [`request::STATEMENT_DIGEST`], [`request::RESP_COMMIT`], [`request::N_RECORDS`] and
-/// [`request::COMMIT_SLOT`] before it releases; a consumer reads [`request::STATE`] and the
+/// [`request::TEMPLATE`], [`request::STATEMENT_DIGEST`], [`request::RESP_COMMIT`],
+/// [`request::N_RECORDS`] and [`request::COMMIT_SLOT`]; a pool prover reads the terms and the
+/// template's bytes ([`request::template_bytes`]); a consumer reads [`request::STATE`] and the
 /// result.
+///
+/// The escrow holds [`request::PROVER_FEE`] plus [`request::SEAT_FEE`] for every seat of the set,
+/// and the bond once a prover claims. No amount moves from one party to another unless the
+/// outcome can be reached only by that party deviating; every other outcome returns each amount to
+/// whoever posted it (see the states below).
 pub mod request {
-    pub const MAGIC: [u8; 8] = *b"PQSLREQ2";
+    pub const MAGIC: [u8; 8] = *b"PQSLREQ3";
 
-    /// Created, waiting for a prover's bond.
+    /// Mode B: any prover may claim the request by posting the bond.
+    pub const MODE_POOL: u8 = 0;
+    /// Mode A: the requester is its own prover. The request is [`CLAIMED`] by its creator at
+    /// creation, with no bond and no claim window: only the requester commits, until the deadline.
+    pub const MODE_SELF: u8 = 1;
+
+    /// Created in [`MODE_POOL`], waiting for a prover's bond; also a pool request whose claim
+    /// lapsed with no commitment (`Settle` reopens it and returns the bond).
     pub const OPEN: u8 = 0;
-    /// A prover posted its bond and is the only key that may commit.
+    /// The submitter is fixed: a prover that posted its bond, or the requester itself in
+    /// [`MODE_SELF`]. Only it may commit.
     pub const CLAIMED: u8 = 1;
-    /// The statement and the response commitment are on-chain; once this is finalized each seat
-    /// posts its release (its share and its signature over both).
+    /// The statement and the response commitment are on-chain; each seat posts its release (its
+    /// share and its signature over both).
     pub const COMMITTED: u8 = 2;
     /// `t` released shares reconstructed the traffic secret the statement commits to; anyone may
     /// stream the committed records, each transaction checked against the commitment.
     pub const RELEASED: u8 = 3;
-    /// The response opened, framed and matched the query: the result is set.
+    /// The response opened, framed and matched the query: the result is set. Prover fee to the
+    /// prover, bond back.
     pub const FULFILLED: u8 = 4;
-    /// The committed records are the server's (every tag verifies), but they do not answer the
-    /// query: status, framing, content type, size, extraction, a server alert. The prover ran an
-    /// honest session and is paid as for [`FULFILLED`]; [`RESULT_CODE`] says why.
+    /// The committed records carry a whole HTTP response that does not answer the query: status,
+    /// framing, content type, size, extraction ([`RESULT_CODE`] says which). The server answered
+    /// the requester's question as the requester posed it: prover fee to the prover, bond back.
     pub const UNANSWERED: u8 = 5;
-    /// A committed record does not open under the revealed key, or the committed records stop
-    /// before the HTTP message ends: the prover is at fault and forfeits its bond.
-    pub const FAULTED: u8 = 6;
-    /// No outcome in time. Whose fault is in [`RESULT_CODE`]:
-    /// * [`EXPIRED_UNCOMMITTED`]: the claim window or the deadline passed with no commitment; the
-    ///   prover's: fee and bond to the requester.
-    /// * [`EXPIRED_SEATS_SILENT`]: committed in time, but fewer than `t` seats released by the
-    ///   deadline; the seats': fee to the requester, bond back to the prover, and the seats that
-    ///   did not release in [`SILENT`].
-    /// * [`EXPIRED_UNOPENED`]: released, but the stream did not conclude by the deadline plus
-    ///   [`OPEN_GRACE_SLOTS`]; the prover's, who alone holds the committed ciphertext: fee and
-    ///   bond to the requester.
+    /// The committed records carry no HTTP response: a fatal server alert, records that stop
+    /// before the message ends, a record that fails its tag, a malformed TLS layer
+    /// ([`RESULT_CODE`]: `0x100 | fault` or `0x200 | level << 8 | description` for an alert).
+    /// None of these can be attributed to the prover on-chain: prover fee back to the requester,
+    /// bond back to the prover.
+    pub const NO_ANSWER: u8 = 6;
+    /// No outcome in time. Which one is in [`RESULT_CODE`]:
+    /// * [`EXPIRED_UNCOMMITTED`]: the deadline passed with no commitment. Everything returns:
+    ///   fees to the requester, the bond (if claimed) to the prover.
+    /// * [`EXPIRED_SEATS_SILENT`]: committed, but fewer than `t` correct shares by
+    ///   [`release_end`]: fees to the requester, bond to the prover, and the seats that did not
+    ///   release in [`SILENT`].
+    /// * [`EXPIRED_UNOPENED`]: released, but the stream did not conclude by [`open_end`]; only the
+    ///   prover holds the committed ciphertext: prover fee and bond to the requester.
     pub const EXPIRED: u8 = 7;
 
     pub const EXPIRED_UNCOMMITTED: u32 = 1;
@@ -202,8 +174,13 @@ pub mod request {
     /// under the two-party engine, after the proof verifies, so a commitment just before the
     /// deadline must not make honest seats silent (sol-review-3 M1).
     pub const RELEASE_WINDOW_SLOTS: u64 = 150;
+    /// Longest template ([`TEMPLATE_LEN`]) a request stores.
+    pub const MAX_TEMPLATE: usize = 4096;
+    /// Longest server name ([`crate::digest::server_id`]).
+    pub const MAX_SERVER_NAME: usize = 255;
 
     /// The last slot a release (or a `Reconstruct`) can land for a commitment at `commit_slot`.
+    /// Every correct release until then is paid [`SEAT_FEE`], before or after [`RELEASED`].
     #[must_use]
     pub const fn release_end(deadline: u64, commit_slot: u64) -> u64 {
         let w = commit_slot.saturating_add(RELEASE_WINDOW_SLOTS);
@@ -224,18 +201,22 @@ pub mod request {
     pub const STATE: usize = 8; // u8
     pub const BUMP: usize = 9; // u8
     pub const ESCROW_BUMP: usize = 10; // u8
-    /// 1: only `Engine::Authenticated` statements; 0: also the two-party asymmetric engine.
-    pub const REQUIRE_AUTHENTICATED: usize = 11; // u8
+    /// [`MODE_POOL`] or [`MODE_SELF`].
+    pub const MODE: usize = 11; // u8
     /// Bit `k`: seat `k`'s release is on-chain.
     pub const RELEASED_SEATS: usize = 12; // u32
     pub const NONCE: usize = 16; // u64
     pub const REQUESTER: usize = 24; // 32
     pub const SEAT_SET: usize = 56; // 32
-    pub const SERVER: usize = 88; // 32: the server account
+    /// The SHA-256 of the key the server's certificate must certify, as the requester pinned it.
+    pub const SPKI_SHA256: usize = 88; // 32
+    /// [`crate::digest::server_id`] of the name and key the requester gave, computed by the program.
     pub const SERVER_ID: usize = 120; // 32
-    /// The request template digest the statement must carry.
+    /// [`crate::digest::template_digest`] of the request template the statement must carry; the
+    /// program computed it from [`template_bytes`] when the request stores them.
     pub const TEMPLATE: usize = 152; // 32
-    /// Zero until claimed.
+    /// The key that alone may commit: zero until a pool prover claims; the requester in
+    /// [`MODE_SELF`].
     pub const SUBMITTER: usize = 184; // 32
     /// `Statement::digest` (`D_C`), set at commit: what each seat signs.
     pub const STATEMENT_DIGEST: usize = 216; // 32
@@ -249,17 +230,19 @@ pub mod request {
     /// 1 once the escrow was paid out for the outcome in [`STATE`].
     pub const SETTLED: usize = 350; // u8
     pub const CREATED_SLOT: usize = 352; // u64
+    /// The last slot for a commitment.
     pub const DEADLINE_SLOT: usize = 360; // u64
+    /// The slot the submitter was fixed: the claim, or the creation in [`MODE_SELF`].
     pub const CLAIM_SLOT: usize = 368; // u64
     pub const COMMIT_SLOT: usize = 376; // u64
-    /// DREGG base units paid on fulfilment.
-    pub const FEE: usize = 384; // u64
-    /// DREGG base units the prover must post at claim (the requester's minimum bond).
+    /// DREGG base units paid to the prover on [`FULFILLED`] or [`UNANSWERED`].
+    pub const PROVER_FEE: usize = 384; // u64
+    /// DREGG base units a pool prover posts at claim (0 in [`MODE_SELF`]).
     pub const BOND: usize = 392; // u64
     pub const URL_LEN: usize = 400; // u16
     pub const URL: usize = 402; // up to MAX_URL
     pub const MAX_URL: usize = 238;
-    /// The result (valid in [`FULFILLED`]); its error code in [`UNANSWERED`] / [`FAULTED`] /
+    /// The result (valid in [`FULFILLED`]); its error code in [`UNANSWERED`] / [`NO_ANSWER`] /
     /// [`EXPIRED`].
     pub const RESULT_CODE: usize = 640; // u32, 0 on success
     /// JSON type or 0 for a byte range.
@@ -269,22 +252,26 @@ pub mod request {
     pub const RESULT_DATE: usize = 648; // u64
     pub const RESULT_VALUE: usize = 656; // 128
     pub const RESULT_SLOT: usize = 784; // u64
-    /// Slots after the claim within which the commitment must land; past it with no commitment
-    /// the request expires and the bond goes to the requester.
+    /// Slots after the claim within which the commitment must land; past it with no commitment a
+    /// pool request reopens. In [`MODE_SELF`] the deadline less the creation slot.
     pub const CLAIM_WINDOW: usize = 792; // u64
     /// Bit `k`: seat `k` had not released when the request expired as [`EXPIRED_SEATS_SILENT`].
     pub const SILENT: usize = 800; // u32
-    /// The fee split and the opener's reward as configured when the request was created.
-    pub const SEATS_BPS: usize = 804; // u16
-    pub const BURN_BPS: usize = 806; // u16
-                                     // 808..812 unused (formerly a treasury's share).
-    /// Bit `k`: seat `k`'s released share is not on the polynomial the reconstruction found (set
-    /// when the request is released); such a seat is not paid.
+    /// DREGG base units paid to each seat whose release is correct and lands by [`release_end`].
+    pub const SEAT_FEE: usize = 804; // u64
+    /// Bit `k`: seat `k`'s released share is not on the polynomial the reconstruction found; such
+    /// a seat is not paid.
     pub const WRONG: usize = 812; // u32
-    pub const OPENER_REWARD: usize = 816; // u64
+    /// Length of the template's bytes, stored at the account's end ([`template_bytes`]); 0 when
+    /// only the digest is stored ([`MODE_SELF`] may keep its template to itself).
+    pub const TEMPLATE_LEN: usize = 816; // u16
+                                         // 818..824 unused.
     /// The slot at which the secret was reconstructed.
     pub const RELEASE_SLOT: usize = 824; // u64
-                                         // 832..864 unused (formerly the finisher, whose reward now goes to the prover).
+    /// The `t` seats whose shares reconstructed the secret: a release after [`RELEASED`] is
+    /// checked against the polynomial they define.
+    pub const RECONSTRUCTED: usize = 832; // u32
+                                          // 836..864 unused.
     /// Who paid the rent of the request and its escrow: `CloseRequest` returns it there.
     pub const PAYER: usize = 864; // 32
     /// The prover's pad on the released secret, set at commit once it opens the statement's pad
@@ -295,6 +282,20 @@ pub mod request {
     /// the head: a consumer compares it with the query it asked, so an answer to another question
     /// is not taken for its own.
     pub const QUERY: usize = HEAD_LEN;
+
+    /// The template's bytes ([`TEMPLATE_LEN`] of them, the account's last bytes; empty when only
+    /// the digest is stored); `None` for a malformed account.
+    #[must_use]
+    pub fn template_bytes(data: &[u8]) -> Option<&[u8]> {
+        if data.get(..8)? != MAGIC {
+            return None;
+        }
+        let n = usize::from(u16::from_le_bytes(data.get(TEMPLATE_LEN..TEMPLATE_LEN + 2)?.try_into().ok()?));
+        if n > MAX_TEMPLATE || data.len() < HEAD_LEN + n {
+            return None;
+        }
+        data.get(data.len() - n..)
+    }
 }
 
 /// What a consumer program reads from a request account it was handed, after checking the owner is

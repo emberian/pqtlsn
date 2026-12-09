@@ -13,6 +13,8 @@ pub const SEAT_KEYS_DOMAIN: &[u8] = b"pqtlsn/seat-keys";
 pub const SERVER_DOMAIN: &[u8] = b"pqtlsn/server";
 /// Domain of [`transcript_id`].
 pub const TRANSCRIPT_DOMAIN: &[u8] = b"pqtlsn/transcript";
+/// Domain of [`template_digest`].
+pub const TEMPLATE_DOMAIN: &[u8] = b"pqtlsn/request-template";
 /// Domain of [`share_root`].
 pub const SHARES_DOMAIN: &[u8] = b"pqtlsn/shares";
 
@@ -60,6 +62,16 @@ pub fn seat_keys<H: Keccak>(h: &H, key_digests: &[[u8; 32]]) -> [u8; 32] {
 pub fn server_id<H: Keccak>(h: &H, server_name: &[u8], spki_sha256: &[u8; 32]) -> Option<[u8; 32]> {
     let len = u8::try_from(server_name.len()).ok()?;
     Some(h.hashv(&[SERVER_DOMAIN, &[len], server_name, spki_sha256]))
+}
+
+/// `Keccak-256("pqtlsn/request-template" || encoded)`: the request every seat checked, over its
+/// encoding (`pqtlsn_tls::request::encode_template`: the plaintext with every private byte zeroed,
+/// and the private ranges). The statement carries it; a request account stores it, and the program
+/// recomputes it from the template's bytes when the request carries them, so a pool prover reads
+/// exactly the request the seats will accept.
+#[must_use]
+pub fn template_digest<H: Keccak>(h: &H, encoded: &[u8]) -> [u8; 32] {
+    h.hashv(&[TEMPLATE_DOMAIN, encoded])
 }
 
 /// `Keccak-256("pqtlsn/transcript" || hello_hash || handshake_hash || SHTS)`, the three values each

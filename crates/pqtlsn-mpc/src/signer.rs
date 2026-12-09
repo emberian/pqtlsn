@@ -181,7 +181,7 @@ impl Signer {
         }
         let reg =
             chain.account(&rel.request)?.as_deref().and_then(crate::chain::Registration::read).ok_or(MpcError::Refused("no such request account"))?;
-        if reg.state != pqtlsn_sol_wire::account::request::COMMITTED
+        if !crate::chain::takes_releases(&reg)
             || reg.statement_digest != rel.statement_digest
             || reg.resp_commit != rel.resp_commit
             || reg.n_records != rel.n_records
@@ -547,7 +547,7 @@ mod tests {
         c.cluster.program_id = [0x50; 32];
         let chain = Arc::new(c);
         *chain.slot.lock().unwrap() = 10;
-        chain.register([0; 32], [2; 32], 1_000, false);
+        chain.register([0; 32], [2; 32], 1_000, [0; 32]);
         let seat = || JortsSeat::new(JortsKey::generate([8; 32], [9; pqtlsn_sol_wire::jorts::N]), Some(&jj)).unwrap();
         let signer = Arc::new(Signer::new(mldsa::SigningKey::from_seed(&[3; 32]), policy.clone(), None).unwrap().with_jorts(seat(), chain.clone()));
         let listener = bind_socket(&sock).unwrap();
@@ -607,7 +607,7 @@ mod tests {
         c.cluster.program_id = [0x50; 32];
         let chain = Arc::new(c);
         *chain.slot.lock().unwrap() = 10;
-        chain.register([0; 32], [2; 32], 1_000, false);
+        chain.register([0; 32], [2; 32], 1_000, [0; 32]);
         let seat = JortsSeat::new(JortsKey::generate([8; 32], [9; pqtlsn_sol_wire::jorts::N]), Some(&d.join("j"))).unwrap();
         let signer = Signer::new(mldsa::SigningKey::from_seed(&[3; 32]), SignerPolicy::default(), None).unwrap().with_jorts(seat, chain.clone());
         let late = message(1, &statement("a.test", unix_now() - 310, 6));

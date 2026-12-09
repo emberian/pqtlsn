@@ -58,6 +58,15 @@ impl Rpc {
         Ok(Some((owner, data)))
     }
 
+    /// Whether the cluster accepts v1 transactions (SIMD-0385, up to 4,096 B): the feature
+    /// account `enable_tx_v1` records an activation slot. Validators before Agave 4.5 do not know
+    /// the feature and refuse anything over 1,232 B at `sendTransaction`.
+    pub fn tx_v1(&self) -> Res<bool> {
+        let feature = Address::from_str_const("txv1aq4pp281K9um3tnPgkfX8UqtFT6wcVW3hNezGLL");
+        let owner = Address::from_str_const("Feature111111111111111111111111111111111111");
+        Ok(self.account(&feature)?.is_some_and(|(o, d)| o == owner && d.first() == Some(&1)))
+    }
+
     pub fn airdrop(&self, to: &Address, lamports: u64) -> Res<()> {
         let sig = self.call("requestAirdrop", json!([b58(to), lamports]))?;
         self.confirm(sig.as_str().ok_or("airdrop sig")?, "confirmed").map(|_| ())
@@ -69,7 +78,7 @@ impl Rpc {
         let sig = self.call("sendTransaction", json!([b64, {"encoding": "base64", "preflightCommitment": "confirmed"}]))?;
         let sig = sig.as_str().ok_or("signature")?.to_string();
         self.confirm(&sig, commitment)?;
-        let t = self.call("getTransaction", json!([sig, {"commitment": "confirmed", "maxSupportedTransactionVersion": 0, "encoding": "json"}]))?;
+        let t = self.call("getTransaction", json!([sig, {"commitment": "confirmed", "maxSupportedTransactionVersion": 1, "encoding": "json"}]))?;
         Ok(t["meta"]["computeUnitsConsumed"].as_u64().unwrap_or(0))
     }
 

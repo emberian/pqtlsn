@@ -1,5 +1,5 @@
 //! The program's syscalls and cross-program calls: Keccak-256 and SHA-256 over the multi-slice
-//! hash syscalls (no part is copied), the clock, and Token-2022 transfers, burns and account
+//! hash syscalls (no part is copied), the clock, and Token-2022 transfers and account
 //! initialisation for the pinned DREGG mint.
 
 use pinocchio::{
@@ -188,33 +188,6 @@ pub fn transfer(
     ];
     let ix = InstructionView { program_id: &TOKEN_2022, data: &data, accounts: &metas };
     invoke_signed(&ix, &[from, mint, to, authority], signers)
-}
-
-/// Token-2022 `BurnChecked` (15).
-pub fn burn(
-    token_program: &AccountView,
-    from: &AccountView,
-    mint: &AccountView,
-    authority: &AccountView,
-    amount: u64,
-    decimals: u8,
-    signers: &[Signer],
-) -> ProgramResult {
-    if amount == 0 {
-        return Ok(());
-    }
-    check_token_program(token_program)?;
-    let mut data = [0u8; 10];
-    data[0] = 15;
-    data[1..9].copy_from_slice(&amount.to_le_bytes());
-    data[9] = decimals;
-    let metas = [
-        InstructionAccount::writable(from.address()),
-        InstructionAccount::writable(mint.address()),
-        InstructionAccount::readonly_signer(authority.address()),
-    ];
-    let ix = InstructionView { program_id: &TOKEN_2022, data: &data, accounts: &metas };
-    invoke_signed(&ix, &[from, mint, authority], signers)
 }
 
 /// Token-2022 `InitializeAccount3` (18) of `account` for `mint`, owned by `owner`.

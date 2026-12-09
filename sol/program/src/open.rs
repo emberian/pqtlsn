@@ -16,13 +16,15 @@
 //! released, so a wrong chunk fails its transaction and nothing a streamer sends can undo
 //! progress: anyone may stream, with no lock. The stream concludes after the last committed
 //! record, and then:
-//! * a record that fails its tag, or committed records that stop before the HTTP message ends, are
-//!   the submitter's fault ([`Outcome::Faulted`]): the first is not the server's record, the
-//!   second is the submitter cutting the server's answer short;
-//! * every other way the server's records fail the query (status, framing, content type, size,
-//!   extraction, a server alert, a malformed inner plaintext or handshake message, which passed the
-//!   server's own MAC) is the server's answer, and nobody's fault ([`Outcome::Unanswered`]);
-//! * otherwise the value stands ([`Outcome::Fulfilled`]).
+//! * the records carry a whole HTTP response that answers the query: the value stands
+//!   ([`Outcome::Fulfilled`]);
+//! * they carry a whole HTTP response that does not (status, framing, content type, size,
+//!   extraction): the server answered the question as the requester posed it
+//!   ([`Outcome::Unanswered`]);
+//! * they carry no HTTP response ([`Outcome::NoAnswer`]): a record that fails its tag, records that
+//!   stop before the HTTP message ends, a fatal server alert, a malformed inner plaintext or
+//!   handshake message. On-chain none of these can be told from an on-path party's doing (a flipped
+//!   bit, a forged alert before the server's MAC, a reset), so none is anyone's fault.
 
 use pqtlsn_sbf_crypto::hkdf::{self, Sha256};
 use pqtlsn_sbf_crypto::record::RecordOpen;
@@ -38,7 +40,7 @@ const APPLICATION_DATA: u8 = 23;
 const NEW_SESSION_TICKET: u8 = 4;
 const KEY_UPDATE: u8 = 24;
 
-/// Why the submitter is at fault (stored as `0x100 | code` in the result).
+/// Why the records carry no HTTP response at the TLS layer (stored as `0x100 | code` in the result).
 pub mod fault {
     pub const BAD_TAG: u32 = 1;
     pub const NO_CONTENT_TYPE: u32 = 2;
@@ -49,8 +51,8 @@ pub mod fault {
     pub const TRUNCATED: u32 = 7;
 }
 
-/// Why the response does not answer: an extractor error code, or a server alert.
-pub mod unanswered {
+/// A server alert other than `close_notify`, stored as `ALERT | level << 8 | description`.
+pub mod no_answer {
     pub const ALERT: u32 = 0x200;
 }
 
@@ -150,7 +152,7 @@ pub struct OpenState {
     pub alert_len: u8,
     pub alert: [u8; 4],
     /// Server alert (0 none): `ALERT | level << 8 | description`.
-    pub unanswered: u32,
+    pub alert_code: u32,
     pub record: RecordOpen,
     pub stream: [u8; STREAM_BYTES],
     pub framer: Framer,
@@ -175,8 +177,10 @@ pub struct Committed {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
     Fulfilled(Output),
+    /// An extractor error code.
     Unanswered(u32),
-    Faulted(u32),
+    /// `0x100 | fault` or a server alert ([`no_answer::ALERT`]).
+    NoAnswer(u32),
 }
 
 /// Result of feeding one transaction's worth.
@@ -204,7 +208,7 @@ impl OpenState {
         self.closed = 0;
         self.alert_len = 0;
         self.alert = [0; 4];
-        self.unanswered = 0;
+        self.alert_code = 0;
         self.record = RecordOpen::begin(&key, &iv, 0, &[0; 5]);
         self.stream = [0; STREAM_BYTES];
         RecordStream::new().write(&mut self.stream[..RecordStream::BYTES]);
@@ -341,8 +345,8 @@ impl OpenState {
                 }
                 if self.alert[1] == 0 {
                     self.closed = 1;
-                } else if self.unanswered == 0 {
-                    self.unanswered = unanswered::ALERT | u32::from(self.alert[0]) << 8 | u32::from(self.alert[1]);
+                } else if self.alert_code == 0 {
+                    self.alert_code = no_answer::ALERT | u32::from(self.alert[0]) << 8 | u32::from(self.alert[1]);
                     self.closed = 1;
                 }
             }
@@ -426,23 +430,18 @@ impl OpenState {
     }
 
     fn conclude(&mut self, query: &Query) -> Outcome {
-        // Only a record that fails its tag is not the server's: every other TLS-layer oddity
-        // passed the server's own MAC under a key nobody on the prover's side held at commit.
-        if self.fault == fault::BAD_TAG {
-            return Outcome::Faulted(self.fault);
-        }
         if self.fault != 0 {
-            return Outcome::Unanswered(0x100 | self.fault);
+            return Outcome::NoAnswer(0x100 | self.fault);
         }
         if self.framer.mid_message() {
-            return Outcome::Unanswered(0x100 | fault::SPLIT_HANDSHAKE);
+            return Outcome::NoAnswer(0x100 | fault::SPLIT_HANDSHAKE);
         }
-        if self.unanswered != 0 {
-            return Outcome::Unanswered(self.unanswered);
+        if self.alert_code != 0 {
+            return Outcome::NoAnswer(self.alert_code);
         }
         match self.ext.finish(query) {
             Ok(out) => Outcome::Fulfilled(out),
-            Err(ExtractError::Truncated) => Outcome::Faulted(fault::TRUNCATED),
+            Err(ExtractError::Truncated) => Outcome::NoAnswer(0x100 | fault::TRUNCATED),
             Err(e) => Outcome::Unanswered(u32::from(e.code())),
         }
     }

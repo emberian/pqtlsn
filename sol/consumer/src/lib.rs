@@ -1,21 +1,22 @@
 //! An example consumer of sol-pqtlsn, meant to be copied. Its upgrade authority, once, pins which
-//! sol-pqtlsn program, which server (`server_id`: name and key together), which request template,
-//! which query and which request terms it trusts, and who may ask. Asking is by CPI with the
-//! consumer's PDA as the requester (so the request account's address is derivable from the consumer
-//! and a nonce), every term from the consumer account; only the pinned admin may ask, since the fee
-//! comes from the consumer's token account. The answer is read straight from the request account
-//! with no CPI: owner, address, state, server, template, the query itself, the value's type and
-//! freshness are checked, and a JSON number such as `0.0421` is stored as an integer in
-//! millionths.
+//! sol-pqtlsn program, which server (its name and the key its certificate certifies), which request
+//! template (its bytes), which query and which request terms it trusts, and who may ask. Asking is
+//! by CPI with the consumer's PDA as the requester (so the request account's address is derivable
+//! from the consumer and a nonce), every term from the consumer account, as a pool request any
+//! prover may claim; only the pinned admin may ask, since the fees come from the consumer's token
+//! account. The answer is read straight from the request account with no CPI: owner, address,
+//! state, server, template, the query itself, the seat set and threshold, the requester, the
+//! value's type and freshness are checked, and a JSON number such as `0.0421` is stored as an
+//! integer in millionths.
 //!
 //! Instructions (`tag u8` first):
-//! * 0 `Init {sol_program (32), server_id (32), template (32), max_age_s u32, require_authenticated
-//!   u8, fee u64, bond u64, deadline_slots u64, claim_window u64, admin (32), url_len u16, url,
-//!   query}` `[authority s w, consumer w, system, program_data]`, `authority` the consumer program's
+//! * 0 `Init {sol_program (32), max_age_s u32, min_threshold u8, admin (32), prover_fee u64,
+//!   seat_fee u64, bond u64, deadline_slots u64, claim_window u64, seat_set (32), spki_sha256 (32),
+//!   name_len u8, name, template_len u16, template, url_len u16, url, query}`
+//!   `[authority s w, consumer w, system, program_data]`, `authority` the consumer program's
 //!   upgrade authority (named by its ProgramData account);
-//! * 1 `Ask {nonce u64}` `[admin s w, consumer, request w, escrow w, server, seat_set w,
-//!   consumer_token w, mint, token_program, system, sol_program, sol_config]`: the admin pays the
-//!   request's rent;
+//! * 1 `Ask {nonce u64}` `[admin s w, consumer, request w, escrow w, seat_set w, consumer_token w,
+//!   mint, token_program, system, sol_program]`: the admin pays the request's rent;
 //! * 2 `Use {nonce u64}` `[consumer w, request]`;
 //! * 3 `Close {}` `[admin s, consumer, request w, escrow w, consumer_token w, mint,
 //!   token_program, payer w, sol_program]`: once the request settled (and its answer was used, if
@@ -26,33 +27,43 @@
 
 /// Consumer account layout.
 pub mod layout {
-    pub const MAGIC: [u8; 8] = *b"PQSLCON3";
+    pub const MAGIC: [u8; 8] = *b"PQSLCON4";
     pub const SOL_PROGRAM: usize = 8;
+    /// `pqtlsn_sol_wire::digest::server_id` of [`NAME`] and [`SPKI`], computed at `Init`.
     pub const SERVER_ID: usize = 40;
+    /// `pqtlsn_sol_wire::digest::template_digest` of the template's bytes, computed at `Init`.
     pub const TEMPLATE: usize = 72;
     pub const MAX_AGE: usize = 104; // u32
     pub const BUMP: usize = 108; // u8
-    pub const REQUIRE_AUTHENTICATED: usize = 109; // u8
+    /// The least threshold it takes an answer under.
+    pub const MIN_THRESHOLD: usize = 109; // u8
     pub const URL_LEN: usize = 110; // u16
     pub const ADMIN: usize = 112; // 32
-    pub const FEE: usize = 144; // u64
-    pub const BOND: usize = 152; // u64
-    pub const DEADLINE_SLOTS: usize = 160; // u64
-    pub const CLAIM_WINDOW: usize = 168; // u64
-    pub const PRICE_MICRO: usize = 176; // u64
-    pub const PRICE_DATE: usize = 184; // u64, the server's Date
-    pub const PRICE_SLOT: usize = 192; // u64
-    /// The seat set this consumer trusts, and the least threshold it takes an answer under.
-    pub const SEAT_SET: usize = 200; // 32
-    pub const MIN_THRESHOLD: usize = 232; // u8
-    pub const QUERY: usize = 240; // QUERY_LEN
+    pub const PROVER_FEE: usize = 144; // u64
+    pub const SEAT_FEE: usize = 152; // u64
+    pub const BOND: usize = 160; // u64
+    pub const DEADLINE_SLOTS: usize = 168; // u64
+    pub const CLAIM_WINDOW: usize = 176; // u64
+    pub const PRICE_MICRO: usize = 184; // u64
+    pub const PRICE_DATE: usize = 192; // u64, the server's Date
+    pub const PRICE_SLOT: usize = 200; // u64
+    /// The seat set this consumer trusts.
+    pub const SEAT_SET: usize = 208; // 32
+    pub const SPKI: usize = 240; // 32
+    pub const NAME_LEN: usize = 272; // u8
+    pub const TEMPLATE_LEN: usize = 274; // u16
+    pub const NAME: usize = 276; // up to MAX_NAME
+    pub const MAX_NAME: usize = pqtlsn_sol_wire::account::request::MAX_SERVER_NAME;
+    pub const QUERY: usize = (NAME + MAX_NAME + 7) & !7; // QUERY_LEN
     pub const QUERY_LEN: usize = core::mem::size_of::<pqtlsn_sol_extract::Query>();
     pub const URL: usize = QUERY + QUERY_LEN; // up to MAX_URL
     pub const MAX_URL: usize = pqtlsn_sol_wire::account::request::MAX_URL;
-    pub const LEN: usize = URL + MAX_URL;
+    pub const TEMPLATE_BYTES: usize = URL + MAX_URL; // up to MAX_TEMPLATE
+    /// The longest template this example keeps (the program takes up to
+    /// `pqtlsn_sol_wire::account::request::MAX_TEMPLATE`).
+    pub const MAX_TEMPLATE: usize = 1024;
+    pub const LEN: usize = TEMPLATE_BYTES + MAX_TEMPLATE;
     pub const SEED: &[u8] = b"consumer";
-    /// `Init` data before the URL: everything from `sol_program` to `url_len`.
-    pub const INIT_FIXED: usize = 32 * 3 + 4 + 1 + 8 * 4 + 32 + 32 + 1 + 2;
 }
 
 /// `"0.0421"` as millionths; `None` for anything but `digits[.digits]` with at most 6 decimals.
@@ -145,13 +156,54 @@ mod program {
         Ok(())
     }
 
+    /// Keccak-256 (`sol_keccak256`) over at most four parts.
+    struct Kec;
+
+    impl pqtlsn_sol_wire::Keccak for Kec {
+        fn hashv(&self, parts: &[&[u8]]) -> [u8; 32] {
+            #[repr(C)]
+            struct Slice {
+                ptr: *const u8,
+                len: u64,
+            }
+            assert!(parts.len() <= 4, "at most four parts");
+            let mut s: [Slice; 4] = core::array::from_fn(|_| Slice { ptr: core::ptr::null(), len: 0 });
+            for (d, p) in s.iter_mut().zip(parts) {
+                *d = Slice { ptr: p.as_ptr(), len: p.len() as u64 };
+            }
+            let mut out = [0u8; 32];
+            // SAFETY: `s[..parts.len()]` are valid slice descriptors for the call; `out` is 32 bytes.
+            unsafe {
+                pinocchio::syscalls::sol_keccak256(s.as_ptr().cast(), parts.len() as u64, out.as_mut_ptr());
+            }
+            out
+        }
+    }
+
     fn init(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
         let [authority, consumer, _system, program_data] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
         check_upgrade_authority(id, authority, program_data)?;
-        let url_len = usize::from(u16::from_le_bytes(arr(d, L::INIT_FIXED - 2)?));
-        if url_len > L::MAX_URL || d.len() != L::INIT_FIXED + url_len + L::QUERY_LEN {
+        let mut at = 0usize;
+        let mut take = |n: usize| -> Result<&[u8], ProgramError> {
+            let s = d.get(at..at + n).ok_or(BAD)?;
+            at += n;
+            Ok(s)
+        };
+        // sol_program, max_age, min_threshold, admin, the five amounts and slot counts, seat_set, spki.
+        let fixed = take(32 + 4 + 1 + 32 + 5 * 8 + 32 + 32)?;
+        let name_len = usize::from(take(1)?[0]);
+        let name = take(name_len)?;
+        let tpl_len = usize::from(u16::from_le_bytes(take(2)?.try_into().map_err(|_| BAD)?));
+        let tpl = take(tpl_len)?;
+        let url_len = usize::from(u16::from_le_bytes(take(2)?.try_into().map_err(|_| BAD)?));
+        let url = take(url_len)?;
+        let query = take(L::QUERY_LEN)?;
+        if at != d.len() || name.is_empty() || name_len > L::MAX_NAME || tpl.is_empty() || tpl_len > L::MAX_TEMPLATE || url_len > L::MAX_URL {
             return Err(BAD);
         }
+        let spki: [u8; 32] = arr(fixed, 32 + 4 + 1 + 32 + 40 + 32)?;
+        let server_id = pqtlsn_sol_wire::digest::server_id(&Kec, name, &spki).ok_or(BAD)?;
+        let template = pqtlsn_sol_wire::digest::template_digest(&Kec, tpl);
         let (addr, bump) = Address::find_program_address(&[L::SEED], id);
         if consumer.address() != &addr || !consumer.owned_by(&pinocchio_system::ID) || consumer.data_len() != 0 {
             return Err(ProgramError::InvalidSeeds);
@@ -172,23 +224,29 @@ mod program {
         }
         let mut c = consumer.try_borrow_mut()?;
         c[..8].copy_from_slice(&L::MAGIC);
-        // sol_program, server_id, template, max_age.
-        c[L::SOL_PROGRAM..L::MAX_AGE + 4].copy_from_slice(&d[..100]);
+        c[L::SOL_PROGRAM..L::SOL_PROGRAM + 32].copy_from_slice(&fixed[..32]);
+        c[L::MAX_AGE..L::MAX_AGE + 4].copy_from_slice(&fixed[32..36]);
+        c[L::MIN_THRESHOLD] = fixed[36];
+        c[L::ADMIN..L::ADMIN + 32].copy_from_slice(&fixed[37..69]);
+        c[L::PROVER_FEE..L::PROVER_FEE + 40].copy_from_slice(&fixed[69..109]);
+        c[L::SEAT_SET..L::SEAT_SET + 32].copy_from_slice(&fixed[109..141]);
+        c[L::SPKI..L::SPKI + 32].copy_from_slice(&spki);
         c[L::BUMP] = bump;
-        c[L::REQUIRE_AUTHENTICATED] = d[100];
-        c[L::FEE..L::CLAIM_WINDOW + 8].copy_from_slice(&d[101..133]);
-        c[L::ADMIN..L::ADMIN + 32].copy_from_slice(&d[133..165]);
-        c[L::SEAT_SET..L::SEAT_SET + 32].copy_from_slice(&d[165..197]);
-        c[L::MIN_THRESHOLD] = d[197];
-        c[L::URL_LEN..L::URL_LEN + 2].copy_from_slice(&d[198..200]);
-        c[L::URL..L::URL + url_len].copy_from_slice(&d[200..200 + url_len]);
-        c[L::QUERY..L::QUERY + L::QUERY_LEN].copy_from_slice(&d[200 + url_len..]);
+        c[L::SERVER_ID..L::SERVER_ID + 32].copy_from_slice(&server_id);
+        c[L::TEMPLATE..L::TEMPLATE + 32].copy_from_slice(&template);
+        c[L::NAME_LEN] = name_len as u8;
+        c[L::NAME..L::NAME + name_len].copy_from_slice(name);
+        c[L::TEMPLATE_LEN..L::TEMPLATE_LEN + 2].copy_from_slice(&(tpl_len as u16).to_le_bytes());
+        c[L::TEMPLATE_BYTES..L::TEMPLATE_BYTES + tpl_len].copy_from_slice(tpl);
+        c[L::URL_LEN..L::URL_LEN + 2].copy_from_slice(&(url_len as u16).to_le_bytes());
+        c[L::URL..L::URL + url_len].copy_from_slice(url);
+        c[L::QUERY..L::QUERY + L::QUERY_LEN].copy_from_slice(query);
         Ok(())
     }
 
     /// The admin asks; every term of the request is the consumer's.
     fn ask(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
-        let [admin, consumer, request, escrow, server, seat_set, token_acc, mint, token, system, sol, sol_config] = a else {
+        let [admin, consumer, request, escrow, seat_set, token_acc, mint, token, system, sol] = a else {
             return Err(ProgramError::NotEnoughAccountKeys);
         };
         consumer_ok(id, consumer)?;
@@ -196,7 +254,7 @@ mod program {
         if d.len() != 8 {
             return Err(BAD);
         }
-        let mut data = [0u8; 1 + 75 + L::MAX_URL + L::QUERY_LEN];
+        let mut data = [0u8; 1 + 6 * 8 + 1 + 32 + 1 + L::MAX_NAME + 32 + 2 + L::MAX_TEMPLATE + 2 + L::MAX_URL + L::QUERY_LEN];
         let (bump, n) = {
             let c = consumer.try_borrow()?;
             if !admin.is_signer() || c[L::ADMIN..L::ADMIN + 32] != *admin.address().as_array() {
@@ -208,44 +266,42 @@ mod program {
             if seat_set.address().as_array() != &arr::<32>(&c, L::SEAT_SET)? {
                 return Err(STATE);
             }
-            let deadline = Clock::get()?.slot.saturating_add(u64::from_le_bytes(arr(&c, L::DEADLINE_SLOTS)?));
+            let u64_at = |at: usize| arr::<8>(&c, at).map(u64::from_le_bytes);
+            let name_len = usize::from(c[L::NAME_LEN]);
+            let tpl_len = usize::from(u16::from_le_bytes(arr(&c, L::TEMPLATE_LEN)?));
             let url_len = usize::from(u16::from_le_bytes(arr(&c, L::URL_LEN)?));
-            // CREATE_REQUEST: nonce, fee, bond, deadline, require_authenticated, template, url_len,
-            // url, claim_window, query.
-            data[0] = ix::CREATE_REQUEST;
-            data[1..9].copy_from_slice(&nonce);
-            data[9..25].copy_from_slice(&c[L::FEE..L::FEE + 16]);
-            data[25..33].copy_from_slice(&deadline.to_le_bytes());
-            data[33] = c[L::REQUIRE_AUTHENTICATED];
-            data[34..66].copy_from_slice(&c[L::TEMPLATE..L::TEMPLATE + 32]);
-            data[66..68].copy_from_slice(&c[L::URL_LEN..L::URL_LEN + 2]);
-            data[68..68 + url_len].copy_from_slice(&c[L::URL..L::URL + url_len]);
-            let at = 68 + url_len;
-            data[at..at + 8].copy_from_slice(&c[L::CLAIM_WINDOW..L::CLAIM_WINDOW + 8]);
-            data[at + 8..at + 8 + L::QUERY_LEN].copy_from_slice(&c[L::QUERY..L::QUERY + L::QUERY_LEN]);
-            (c[L::BUMP], at + 8 + L::QUERY_LEN)
+            let req = ix::CreateRequest {
+                nonce: u64::from_le_bytes(nonce),
+                prover_fee: u64_at(L::PROVER_FEE)?,
+                seat_fee: u64_at(L::SEAT_FEE)?,
+                bond: u64_at(L::BOND)?,
+                deadline_slot: Clock::get()?.slot.saturating_add(u64_at(L::DEADLINE_SLOTS)?),
+                claim_window: u64_at(L::CLAIM_WINDOW)?,
+                mode: account::request::MODE_POOL,
+                spki_sha256: arr(&c, L::SPKI)?,
+                server_name: &c[L::NAME..L::NAME + name_len],
+                template: arr(&c, L::TEMPLATE)?,
+                template_bytes: &c[L::TEMPLATE_BYTES..L::TEMPLATE_BYTES + tpl_len],
+                url: &c[L::URL..L::URL + url_len],
+                query: &c[L::QUERY..L::QUERY + L::QUERY_LEN],
+            };
+            (c[L::BUMP], req.encode(&mut data).ok_or(BAD)?)
         };
         let metas = [
             InstructionAccount::writable_signer(admin.address()),
             InstructionAccount::readonly_signer(consumer.address()),
             InstructionAccount::writable(request.address()),
             InstructionAccount::writable(escrow.address()),
-            InstructionAccount::readonly(server.address()),
             InstructionAccount::writable(seat_set.address()),
             InstructionAccount::writable(token_acc.address()),
             InstructionAccount::readonly(mint.address()),
             InstructionAccount::readonly(token.address()),
             InstructionAccount::readonly(system.address()),
-            InstructionAccount::readonly(sol_config.address()),
         ];
         let view = InstructionView { program_id: sol.address(), data: &data[..n], accounts: &metas };
         let b = [bump];
         let seeds = [Seed::from(L::SEED), Seed::from(&b)];
-        invoke_signed(
-            &view,
-            &[&*admin, &*consumer, &*request, &*escrow, &*server, &*seat_set, &*token_acc, &*mint, &*token, &*system, &*sol_config],
-            &[Signer::from(&seeds)],
-        )
+        invoke_signed(&view, &[&*admin, &*consumer, &*request, &*escrow, &*seat_set, &*token_acc, &*mint, &*token, &*system], &[Signer::from(&seeds)])
     }
 
     /// The admin closes a settled request of this consumer: the sol-pqtlsn program checks that it
@@ -303,14 +359,14 @@ mod program {
         let ans = account::answer(&r).ok_or(ProgramError::Custom(1))?;
         // The server, the template and the very query this consumer asks: an answer to another
         // question (another JSON pointer on the same server) is not this one. And the seats it
-        // trusts, at its threshold, under the engine it requires, for a request it made.
+        // trusts, at its threshold, for a request it made. Either engine: no forged answer
+        // survives the asymmetric one either.
         if ans.server_id != arr::<32>(&c, L::SERVER_ID)?
             || ans.template != arr::<32>(&c, L::TEMPLATE)?
             || ans.query.get(..L::QUERY_LEN) != Some(&c[L::QUERY..L::QUERY + L::QUERY_LEN])
             || ans.kind != pqtlsn_sol_extract::TYPE_NUMBER
             || ans.seat_set != arr::<32>(&c, L::SEAT_SET)?
             || ans.threshold < c[L::MIN_THRESHOLD]
-            || (c[L::REQUIRE_AUTHENTICATED] != 0 && ans.engine != pqtlsn_sol_wire::statement::ENGINE_AUTHENTICATED_SHARED)
             || ans.requester != *consumer.address().as_array()
         {
             return Err(ProgramError::Custom(2));
