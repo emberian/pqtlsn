@@ -22,6 +22,7 @@ const REQUEST: &[u8] = b"GET / HTTP/1.1\r\nHost: notary.test\r\nConnection: clos
 
 fn session(fault: ServerFault) -> Notarized {
     let (pki, policy) = test_pki();
+    ROOT.with(|r| *r.borrow_mut() = Some(pki.root_der.clone()));
     let mut engine = ClearEngine::new(NamedGroup::MlKem1024, CipherSuite::ChaCha20Poly1305Sha256, policy);
     let (r, _) = run_against_test_server(&mut engine, pki, fault, REQUEST, &[]);
     r.unwrap()
@@ -36,6 +37,15 @@ fn receipt(n: &Notarized, engine: Engine, disclose: bool) -> (Receipt, Vec<mldsa
     n.release.signed_message = msg.clone();
     n.release.signatures = [0, 2].iter().map(|&seat| SeatSignature { seat, signature: keys[seat].sign(&msg, STATEMENT_CONTEXT, &mut prg) }).collect();
     (Receipt::new(&n, keys.iter().map(mldsa::SigningKey::public_key).collect(), disclose), keys)
+}
+
+/// The root of the test PKI that issued `n`'s chain (recorded by [`session`]).
+fn test_roots(n: &Notarized) -> pqtlsn_tls::webpki::Roots {
+    ROOT.with(|r| pqtlsn_tls::webpki::Roots::Custom(vec![r.borrow().clone().unwrap_or_else(|| panic!("no root for {:?}", n.statement.server_name))]))
+}
+
+thread_local! {
+    static ROOT: std::cell::RefCell<Option<Vec<u8>>> = const { std::cell::RefCell::new(None) };
 }
 
 fn refused(r: &Receipt) -> bool {
@@ -60,6 +70,10 @@ fn a_receipt_round_trips_and_verifies() {
     assert_eq!(v.http, Some(Completeness::Complete));
     assert_eq!(v.response_record_digests.len(), n.response_records.len());
     assert_eq!(v.response_record_digests.iter().map(|d| d.0).collect::<Vec<_>>(), (0..n.response_records.len() as u64).collect::<Vec<_>>());
+    // The chain re-validates under the test root at the statement's time, not under the web's
+    // roots, and not for another name.
+    r.verify_chain(&test_roots(&n), pqtlsn_tls::webpki::P256CaPolicy::ReportOnly).unwrap();
+    assert!(r.verify_chain(&pqtlsn_tls::webpki::Roots::Mozilla, pqtlsn_tls::webpki::P256CaPolicy::ReportOnly).is_err());
     // Pinning: all keys pinned verifies; one missing does not.
     r.verify_pinned(&v.seat_key_digests).unwrap();
     assert!(r.verify_pinned(&v.seat_key_digests[..2]).is_err());

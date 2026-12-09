@@ -87,6 +87,23 @@ pub fn verify_server_certificate(
     policy: P256CaPolicy,
     roots: &Roots,
 ) -> Result<CertificateChainReport> {
+    verify(hostname, chain, Some((signature_scheme, signature, signed_content)), now_unix, policy, roots)
+}
+
+/// The chain checks of [`verify_server_certificate`] without a `CertificateVerify`: what a third
+/// party can re-check of a certificate chain carried in a receipt, under its own trust anchors.
+pub fn verify_chain(hostname: &str, chain: &[Vec<u8>], now_unix: u64, policy: P256CaPolicy, roots: &Roots) -> Result<CertificateChainReport> {
+    verify(hostname, chain, None, now_unix, policy, roots)
+}
+
+fn verify(
+    hostname: &str,
+    chain: &[Vec<u8>],
+    certificate_verify: Option<(u16, &[u8], &[u8])>,
+    now_unix: u64,
+    policy: P256CaPolicy,
+    roots: &Roots,
+) -> Result<CertificateChainReport> {
     if chain.is_empty() {
         return certificate("empty certificate chain");
     }
@@ -117,9 +134,11 @@ pub fn verify_server_certificate(
     leaf.verify_is_valid_for_subject_name(&server_name)
         .map_err(|e| Error::Certificate(format!("certificate SAN does not match {hostname}: {e:?}")))?;
 
-    let sig_alg = map_cert_verify_scheme(signature_scheme)?;
-    leaf.verify_signature(sig_alg, signed_content, signature)
-        .map_err(|e| Error::Certificate(format!("TLS 1.3 CertificateVerify signature invalid: {e:?}")))?;
+    if let Some((signature_scheme, signature, signed_content)) = certificate_verify {
+        let sig_alg = map_cert_verify_scheme(signature_scheme)?;
+        leaf.verify_signature(sig_alg, signed_content, signature)
+            .map_err(|e| Error::Certificate(format!("TLS 1.3 CertificateVerify signature invalid: {e:?}")))?;
+    }
 
     let mut p256_ca = is_p256_spki(path.anchor().subject_public_key_info.as_ref());
     let mut verified_intermediate_count = 0;

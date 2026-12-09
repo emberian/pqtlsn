@@ -54,6 +54,9 @@
 //!
 //! It does **not** attest:
 //!
+//! * that the certificate chain validates under the verifier's roots: the seats' roots are not in
+//!   the statement; [`Receipt::verify_chain`] re-checks the carried chain for the server name at the
+//!   statement's time under roots the verifier chooses;
 //! * that the response is complete: only [`Verified::close_notify`] (the server's encrypted
 //!   `close_notify` as the last committed record) marks the end of the stream, and
 //!   [`Verified::http`] whether the bytes are a whole HTTP message, both known only with the
@@ -74,6 +77,7 @@ use crate::session::Engine;
 use pqtlsn_crypto::keccak::sha3_256;
 use pqtlsn_tls::flight::check_hellos;
 use pqtlsn_tls::http::{completeness, Completeness};
+use pqtlsn_tls::webpki::{verify_chain, CertificateChainReport, P256CaPolicy, Roots};
 use pqtlsn_tls::wire::{parse_client_hello_body, parse_handshake_message, HS_CLIENT_HELLO};
 
 const MAGIC: &[u8; 16] = b"pqtlsn-receipt/1";
@@ -275,6 +279,17 @@ impl Receipt {
             close_notify: opened.as_ref().map(|o| o.close_notify),
             response_plaintext: opened.map(|o| o.plaintext),
         })
+    }
+
+    /// Re-validate the carried certificate chain for the statement's server name at the
+    /// statement's time under `roots` (the verifier's own trust anchors, which need not be the
+    /// seats'). [`Receipt::verify`] checks only that the chain is the one the seats verified; the
+    /// seats' roots are not in the statement. The `CertificateVerify` itself is not in the receipt:
+    /// that the server signed this handshake rests on the seats having checked it.
+    pub fn verify_chain(&self, roots: &Roots, policy: P256CaPolicy) -> Result<CertificateChainReport> {
+        let m = SignedMessage::parse(&self.signed_message)?;
+        verify_chain(&m.statement.server_name, &self.certificate_chain, m.statement.time_unix, policy, roots)
+            .map_err(|_| refused("the certificate chain does not validate for the server name at the statement's time"))
     }
 
     /// [`Receipt::verify`], and every seat key must be one of `pinned` (SHA3-256 digests).

@@ -403,7 +403,11 @@ fn verify(path: &str, pinned: &[String]) -> Result<(), String> {
     };
     match verified {
         Ok(v) => {
-            println!("{}", serde_json::to_string_pretty(&render(&v)).map_err(|e| e.to_string())?);
+            let mut out = render(&v);
+            // The seats verified the chain under their roots; re-check it under the web's.
+            let chain = receipt.verify_chain(&pqtlsn_tls::webpki::Roots::Mozilla, pqtlsn_tls::webpki::P256CaPolicy::ChromeSunset2027);
+            out["certificate_chain_valid_under_mozilla_roots"] = chain.is_ok().into();
+            println!("{}", serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?);
             Ok(())
         }
         Err(e) => {
