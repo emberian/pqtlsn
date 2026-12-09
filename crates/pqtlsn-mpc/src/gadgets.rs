@@ -8,6 +8,7 @@
 use crate::circuit::{const_bytes, Bit, Builder};
 use crate::shamir;
 use crate::xorand::Artifact;
+use pqtlsn_crypto::field::{Fe1305, Fe25519};
 use pqtlsn_crypto::kdf::{hkdf_label, HashAlg};
 use pqtlsn_crypto::keccak;
 use pqtlsn_crypto::mlkem::{DECODE_ONE_RANGE, Q};
@@ -78,26 +79,51 @@ pub fn ge_const(b: &mut Builder, x: &[Bit], c: &[u64]) -> Bit {
     add_carry(b, x, &not_c, Bit::ONE).1
 }
 
-/// `(a + b) mod p` for `a, b < p`, with `p` given as little-endian limbs and `a.len()` its bit
-/// length. Also correct whenever `a + b < 2p`.
-pub fn add_mod(b: &mut Builder, x: &[Bit], y: &[Bit], p: &[u64]) -> Bits {
-    let k = x.len();
-    let (mut s, carry) = add_carry(b, x, y, Bit::ZERO);
-    s.push(carry);
-    // t = s - p over k + 1 bits; the carry out says s >= p.
-    let not_p: Bits = (0..=k).map(|i| Bit::Const(!(i / 64 < p.len() && (p[i / 64] >> (i % 64)) & 1 == 1))).collect();
-    let (t, ge) = add_carry(b, &s, &not_p, Bit::ONE);
-    (0..k).map(|i| b.mux(ge, t[i], s[i])).collect()
+/// The Lean-emitted circuit for `x ± y mod p` at `x`'s width: Poly1305's `2^130 - 5`, Curve25519's
+/// `2^255 - 19` and (addition only) ML-KEM's `q`. Any other modulus has no proved circuit.
+fn modular(width: usize, p: &[u64], sub: bool) -> Artifact {
+    let trim = |l: &[u64]| {
+        let mut v = l.to_vec();
+        while v.last() == Some(&0) {
+            v.pop();
+        }
+        v
+    };
+    let p = trim(p);
+    match width {
+        130 if p == trim(&Fe1305::modulus()) => if sub { Artifact::SubModP1305 } else { Artifact::AddModP1305 },
+        255 if p == trim(&Fe25519::modulus()) => if sub { Artifact::SubModP25519 } else { Artifact::AddModP25519 },
+        12 if !sub && p == [u64::from(Q)] => Artifact::AddModQ,
+        w => panic!("no Lean-emitted modular {} on {w} bits for {p:?}", if sub { "subtractor" } else { "adder" }),
+    }
 }
 
-/// `(x - y) mod p` for `x, y < p`.
+/// `(x + y) mod p` for `x + y < 2 p` (in particular `x, y < p`), `p` given as little-endian limbs
+/// and `x.len()` its bit length: the Lean-emitted circuit with theorem
+/// `PqTlsn.Circuit.Arith.addMod_circuit_eval`, for the moduli [`modular`] lists.
+pub fn add_mod(b: &mut Builder, x: &[Bit], y: &[Bit], p: &[u64]) -> Bits {
+    assert_eq!(x.len(), y.len());
+    let mut i = x.to_vec();
+    i.extend_from_slice(y);
+    modular(x.len(), p, false).circuit().instantiate(b, &i)
+}
+
+/// `(x - y) mod p` for `x < p`, `y <= p`: the Lean-emitted circuit with theorem
+/// `PqTlsn.Circuit.Arith.subMod_circuit_eval`.
 pub fn sub_mod(b: &mut Builder, x: &[Bit], y: &[Bit], p: &[u64]) -> Bits {
-    let k = x.len();
-    // p - y over k bits (y < p, so no borrow): p + !y + 1.
-    let not_y: Bits = y.iter().map(|v| b.not(*v)).collect();
-    let (neg, _) = add_carry(b, &const_limbs(p, k), &not_y, Bit::ONE);
-    // neg may equal p (when y = 0); x + neg < 2p still holds.
-    add_mod(b, x, &neg, p)
+    assert_eq!(x.len(), y.len());
+    let mut i = x.to_vec();
+    i.extend_from_slice(y);
+    modular(x.len(), p, true).circuit().instantiate(b, &i)
+}
+
+/// `(x + y) mod 2^128`: the Lean-emitted circuit with theorem
+/// `PqTlsn.Circuit.Arith.add_circuit_eval` (Poly1305's final `acc + s`).
+pub fn add_2e128(b: &mut Builder, x: &[Bit], y: &[Bit]) -> Bits {
+    assert!(x.len() == 128 && y.len() == 128);
+    let mut i = x.to_vec();
+    i.extend_from_slice(y);
+    Artifact::Add2e128.circuit().instantiate(b, &i)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -360,27 +386,18 @@ pub fn mlkem_decode_rounded(b: &mut Builder, shares: &[Vec<Bits>], k: usize) -> 
 /// party `j + 1`'s uniform `r_(j+1)` in `0..q` (12 bits). The output, for party 0 only, is
 /// `(a1 + a2 + !b1 + !b2 + sum_j r_j) mod q`. With party 1 holding `-r_1 - 2` and every other
 /// party `-r_j`, the shares sum to `a1 + a2 - b1 - b2`, which is `CBD_2` exactly when one
-/// party's bits are uniform. Three AND gates for the bit count and one modular adder per mask.
+/// party's bits are uniform (`PqTlsn.Circuit.Arith.cbd_shares`). Three AND gates for the count and
+/// one modular adder per mask, both Lean-emitted circuits.
 pub fn cbd2_to_additive(b: &mut Builder, bits: &[[Bit; 4]], masks: &[Bits]) -> Bits {
     assert!(!bits.is_empty() && masks.len() + 1 == bits.len());
-    let mut x = [Bit::ZERO; 4];
+    let mut x = vec![Bit::ZERO; 4];
     for share in bits {
         for i in 0..4 {
             x[i] = b.xor(x[i], share[i]);
         }
     }
-    let (nb1, nb2) = (b.not(x[2]), b.not(x[3]));
-    // Full adder a1 + a2 + !b1, then add !b2: t in 0..=4 as three bits.
-    let p = b.xor(x[0], x[1]);
-    let s1 = b.xor(p, nb1);
-    let g = b.and(x[0], x[1]);
-    let pc = b.and(p, nb1);
-    let c1 = b.xor(g, pc);
-    let bit0 = b.xor(s1, nb2);
-    let c2 = b.and(s1, nb2);
-    let bit1 = b.xor(c1, c2);
-    let bit2 = b.and(c1, c2);
-    let mut acc: Bits = vec![bit0, bit1, bit2];
+    // a1 + a2 + !b1 + !b2 in 0..=4 (`PqTlsn.Circuit.Arith.cbdCount_circuit_eval`).
+    let mut acc = Artifact::Cbd2Count.circuit().instantiate(b, &x);
     acc.resize(12, Bit::ZERO);
     let q = [u64::from(Q)];
     for m in masks {
@@ -785,17 +802,12 @@ mod tests {
 }
 
 /// Whether one byte (eight bits, least significant first) is printable ASCII, `0x20..=0x7E`:
-/// `!b7 & (b6 | b5) & !(b0 & .. & b6)`. Nine AND gates (one in the OR, six in the run of ones,
-/// two to combine). The class of private header-value bytes (`pqtlsn_tls::request::ByteClass`):
+/// `!b7 & (b6 | b5) & !(b0 & .. & b6)`, nine AND gates: the Lean-emitted circuit with theorem
+/// `PqTlsn.Circuit.Arith.printable_circuit_eval`. The class of private header-value bytes (`pqtlsn_tls::request::ByteClass`):
 /// such a byte cannot be CR, LF, NUL or DEL, so it cannot end a header line.
 pub fn printable_ascii(b: &mut Builder, byte: &[Bit]) -> Bit {
     assert_eq!(byte.len(), 8);
-    let low_ones = byte[1..7].iter().fold(byte[0], |acc, x| b.and(acc, *x));
-    let not_del = b.not(low_ones);
-    let at_least_space = b.or(byte[6], byte[5]);
-    let not_high = b.not(byte[7]);
-    let ok = b.and(not_high, at_least_space);
-    b.and(ok, not_del)
+    Artifact::PrintableAscii.circuit().instantiate(b, byte)[0]
 }
 
 #[cfg(test)]

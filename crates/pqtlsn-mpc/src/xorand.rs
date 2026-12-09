@@ -298,10 +298,32 @@ pub enum Artifact {
     DecodeN4K7,
     /// 5 shares of 7 bits (`decode_n5_k7`, `Clear 261`).
     DecodeN5K7,
+    /// `(x + y) mod (2^130 - 5)` for `x + y < 2 p` (in particular `x, y < p`): `x` at `0 .. 129`,
+    /// `y` at `130 .. 259`, the result at `0 .. 129`. Theorem
+    /// `PqTlsn.Circuit.Arith.addMod_circuit_eval`.
+    AddModP1305,
+    /// `(x - y) mod (2^130 - 5)` for `x < p`, `y <= p`, layout as [`Artifact::AddModP1305`].
+    /// Theorem `PqTlsn.Circuit.Arith.subMod_circuit_eval`.
+    SubModP1305,
+    /// `(x + y) mod (2^255 - 19)` on 255-bit operands. `addMod_circuit_eval`.
+    AddModP25519,
+    /// `(x - y) mod (2^255 - 19)` on 255-bit operands. `subMod_circuit_eval`.
+    SubModP25519,
+    /// `(x + y) mod 3329` on 12-bit operands. `addMod_circuit_eval`.
+    AddModQ,
+    /// `(x + y) mod 2^128`. Theorem `PqTlsn.Circuit.Arith.add_circuit_eval`.
+    Add2e128,
+    /// One byte (bit `j` at input `j`) to `0x20 <= v <= 0x7e`. Theorem
+    /// `PqTlsn.Circuit.Arith.printable_circuit_eval` (all 256 bytes).
+    PrintableAscii,
+    /// `(a1, a2, b1, b2)` at inputs `0 .. 3` to `a1 + a2 + !b1 + !b2` on three bits. Theorem
+    /// `PqTlsn.Circuit.Arith.cbdCount_circuit_eval` (all 16 inputs); `cbd_shares` is the
+    /// key-generation consequence.
+    Cbd2Count,
 }
 
 impl Artifact {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 17] = [
         Self::Sha256Compress,
         Self::Sha512Compress,
         Self::KeccakF1600,
@@ -311,6 +333,14 @@ impl Artifact {
         Self::DecodeN3K6,
         Self::DecodeN4K7,
         Self::DecodeN5K7,
+        Self::AddModP1305,
+        Self::SubModP1305,
+        Self::AddModP25519,
+        Self::SubModP25519,
+        Self::AddModQ,
+        Self::Add2e128,
+        Self::PrintableAscii,
+        Self::Cbd2Count,
     ];
 
     /// The decode circuit for `parties` shares rounded to `bits` bits, if one is emitted.
@@ -339,6 +369,14 @@ impl Artifact {
             Self::DecodeN3K6 => "decode_rounded_n3_k6",
             Self::DecodeN4K7 => "decode_rounded_n4_k7",
             Self::DecodeN5K7 => "decode_rounded_n5_k7",
+            Self::AddModP1305 => "add_mod_p1305",
+            Self::SubModP1305 => "sub_mod_p1305",
+            Self::AddModP25519 => "add_mod_p25519",
+            Self::SubModP25519 => "sub_mod_p25519",
+            Self::AddModQ => "add_mod_q",
+            Self::Add2e128 => "add_2e128",
+            Self::PrintableAscii => "printable_ascii",
+            Self::Cbd2Count => "cbd2_count",
         }
     }
 
@@ -355,13 +393,21 @@ impl Artifact {
             Self::DecodeN3K6 => include_str!("../artifacts/decode_rounded_n3_k6.xorand"),
             Self::DecodeN4K7 => include_str!("../artifacts/decode_rounded_n4_k7.xorand"),
             Self::DecodeN5K7 => include_str!("../artifacts/decode_rounded_n5_k7.xorand"),
+            Self::AddModP1305 => include_str!("../artifacts/add_mod_p1305.xorand"),
+            Self::SubModP1305 => include_str!("../artifacts/sub_mod_p1305.xorand"),
+            Self::AddModP25519 => include_str!("../artifacts/add_mod_p25519.xorand"),
+            Self::SubModP25519 => include_str!("../artifacts/sub_mod_p25519.xorand"),
+            Self::AddModQ => include_str!("../artifacts/add_mod_q.xorand"),
+            Self::Add2e128 => include_str!("../artifacts/add_2e128.xorand"),
+            Self::PrintableAscii => include_str!("../artifacts/printable_ascii.xorand"),
+            Self::Cbd2Count => include_str!("../artifacts/cbd2_count.xorand"),
         }
     }
 
     /// The parsed circuit (parsed once per process).
     #[must_use]
     pub fn circuit(self) -> &'static XorAnd {
-        static CELLS: [OnceLock<XorAnd>; 9] = [const { OnceLock::new() }; 9];
+        static CELLS: [OnceLock<XorAnd>; 17] = [const { OnceLock::new() }; 17];
         CELLS[self as usize].get_or_init(|| XorAnd::parse(self.text()).unwrap_or_else(|e| panic!("{}: {e}", self.name())))
     }
 }
@@ -908,6 +954,83 @@ mod tests {
                 assert_eq!(bits_to_bytes(&got), want);
                 eprintln!("handshake program n {n} k {k}: {} AND", built.ands);
             }
+        }
+    }
+
+    /// The arithmetic artifacts against `u128`/field arithmetic on random operands and the edges
+    /// of their hypotheses (`0`, `p - 1`, `p` for the subtrahend), bit for bit.
+    #[test]
+    fn arithmetic_artifacts_match_the_fields() {
+        use crate::circuit::bytes_to_bits;
+        use pqtlsn_crypto::field::{Fe1305, Fe25519};
+        use pqtlsn_crypto::rng::Prg;
+        fn bits_of(limbs: &[u64], w: usize) -> Vec<bool> {
+            (0..w).map(|i| i / 64 < limbs.len() && (limbs[i / 64] >> (i % 64)) & 1 == 1).collect()
+        }
+        let mut prg = Prg::new(&[0x3a; 32], 0);
+        // GF(2^255 - 19) and GF(2^130 - 5) through the field types.
+        for _ in 0..40 {
+            let (x, y) = (Fe25519::random(&mut prg), Fe25519::random(&mut prg));
+            let mut i = bytes_to_bits(&x.to_bytes_le())[..255].to_vec();
+            i.extend_from_slice(&bytes_to_bits(&y.to_bytes_le())[..255]);
+            let mut s = Artifact::AddModP25519.circuit().eval(&i);
+            s.push(false);
+            assert_eq!(crate::circuit::bits_to_bytes(&s), x.add(&y).to_bytes_le());
+            let mut d = Artifact::SubModP25519.circuit().eval(&i);
+            d.push(false);
+            assert_eq!(crate::circuit::bits_to_bytes(&d), x.sub(&y).to_bytes_le());
+            let (x, y) = (Fe1305::random(&mut prg), Fe1305::random(&mut prg));
+            let mut i = bytes_to_bits(&x.to_bytes_le())[..130].to_vec();
+            i.extend_from_slice(&bytes_to_bits(&y.to_bytes_le())[..130]);
+            let mut s = Artifact::AddModP1305.circuit().eval(&i);
+            s.resize(136, false);
+            assert_eq!(crate::circuit::bits_to_bytes(&s), x.add(&y).to_bytes_le()[..17]);
+            let mut d = Artifact::SubModP1305.circuit().eval(&i);
+            d.resize(136, false);
+            assert_eq!(crate::circuit::bits_to_bytes(&d), x.sub(&y).to_bytes_le()[..17]);
+        }
+        // The edges: p - 1 + p - 1, 0 - (p - 1), x - p (the subtrahend may equal p).
+        for (w, p, add, sub) in [
+            (130usize, Fe1305::modulus(), Artifact::AddModP1305, Artifact::SubModP1305),
+            (255, Fe25519::modulus(), Artifact::AddModP25519, Artifact::SubModP25519),
+        ] {
+            let pm1: Vec<u64> = { let mut v = p.to_vec(); v[0] -= 1; v };
+            let mut i = bits_of(&pm1, w);
+            i.extend(bits_of(&pm1, w));
+            let mut want = p.to_vec();
+            want[0] -= 2;
+            assert_eq!(add.circuit().eval(&i), bits_of(&want, w), "{w}: (p-1)+(p-1)");
+            let mut i = bits_of(&[0], w);
+            i.extend(bits_of(&pm1, w));
+            assert_eq!(sub.circuit().eval(&i), bits_of(&[1], w), "{w}: 0-(p-1)");
+            let mut i = bits_of(&[7], w);
+            i.extend(bits_of(&p, w));
+            assert_eq!(sub.circuit().eval(&i), bits_of(&[7], w), "{w}: 7-p");
+        }
+        // q = 3329 exhaustively on a grid, and 2^128.
+        for x in (0..3329u64).step_by(37).chain([3328]) {
+            for y in (0..3329u64).step_by(41).chain([3328]) {
+                let mut i = bits_of(&[x], 12);
+                i.extend(bits_of(&[y], 12));
+                assert_eq!(Artifact::AddModQ.circuit().eval(&i), bits_of(&[(x + y) % 3329], 12));
+            }
+        }
+        for _ in 0..40 {
+            let (x, y) = (prg.next_u128(), prg.next_u128());
+            let mut i = bits_of(&[x as u64, (x >> 64) as u64], 128);
+            i.extend(bits_of(&[y as u64, (y >> 64) as u64], 128));
+            let s = x.wrapping_add(y);
+            assert_eq!(Artifact::Add2e128.circuit().eval(&i), bits_of(&[s as u64, (s >> 64) as u64], 128));
+        }
+        // The byte class and the CBD_2 count on every input.
+        for v in 0..=255u8 {
+            let i: Vec<bool> = (0..8).map(|j| (v >> j) & 1 == 1).collect();
+            assert_eq!(Artifact::PrintableAscii.circuit().eval(&i), vec![(0x20..=0x7e).contains(&v)], "{v:#04x}");
+        }
+        for v in 0..16u8 {
+            let i: Vec<bool> = (0..4).map(|j| (v >> j) & 1 == 1).collect();
+            let c = (v & 1) + ((v >> 1) & 1) + (1 - ((v >> 2) & 1)) + (1 - ((v >> 3) & 1));
+            assert_eq!(Artifact::Cbd2Count.circuit().eval(&i), (0..3).map(|j| (c >> j) & 1 == 1).collect::<Vec<_>>());
         }
     }
 

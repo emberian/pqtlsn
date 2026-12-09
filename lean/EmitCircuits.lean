@@ -5,6 +5,7 @@ import PqTlsn.Circuit.Decode
 import PqTlsn.Circuit.ChaCha20
 import PqTlsn.Circuit.Kdf
 import PqTlsn.Circuit.Handshake
+import PqTlsn.Circuit.Arith
 
 open PqTlsn.Circuit.XorAnd PqTlsn.Circuit.Prog
 
@@ -30,7 +31,19 @@ def artifacts : List (String × Circuit × String) :=
    ("decode_rounded_n2_k7", PqTlsn.Circuit.Decode.decodeCircuit 5 1, "PqTlsn.Circuit.Decode.decode_n2_k7"),
    ("decode_rounded_n3_k6", PqTlsn.Circuit.Decode.decodeCircuit 4 2, "PqTlsn.Circuit.Decode.decode_n3_k6"),
    ("decode_rounded_n4_k7", PqTlsn.Circuit.Decode.decodeCircuit 5 3, "PqTlsn.Circuit.Decode.decode_n4_k7"),
-   ("decode_rounded_n5_k7", PqTlsn.Circuit.Decode.decodeCircuit 5 4, "PqTlsn.Circuit.Decode.decode_n5_k7")]
+   ("decode_rounded_n5_k7", PqTlsn.Circuit.Decode.decodeCircuit 5 4, "PqTlsn.Circuit.Decode.decode_n5_k7"),
+   ("add_mod_p1305", PqTlsn.Circuit.Arith.addModCircuit 128 PqTlsn.Circuit.Arith.p1305,
+     "PqTlsn.Circuit.Arith.addMod_circuit_eval"),
+   ("sub_mod_p1305", PqTlsn.Circuit.Arith.subModCircuit 128 PqTlsn.Circuit.Arith.p1305,
+     "PqTlsn.Circuit.Arith.subMod_circuit_eval"),
+   ("add_mod_p25519", PqTlsn.Circuit.Arith.addModCircuit 253 PqTlsn.Circuit.Arith.p25519,
+     "PqTlsn.Circuit.Arith.addMod_circuit_eval"),
+   ("sub_mod_p25519", PqTlsn.Circuit.Arith.subModCircuit 253 PqTlsn.Circuit.Arith.p25519,
+     "PqTlsn.Circuit.Arith.subMod_circuit_eval"),
+   ("add_mod_q", PqTlsn.Circuit.Arith.addModCircuit 10 PqTlsn.Circuit.Arith.q, "PqTlsn.Circuit.Arith.addMod_circuit_eval"),
+   ("add_2e128", PqTlsn.Circuit.Arith.addCircuit 126, "PqTlsn.Circuit.Arith.add_circuit_eval"),
+   ("printable_ascii", PqTlsn.Circuit.Arith.printableCircuit, "PqTlsn.Circuit.Arith.printable_circuit_eval"),
+   ("cbd2_count", PqTlsn.Circuit.Arith.cbdCountCircuit, "PqTlsn.Circuit.Arith.cbdCount_circuit_eval")]
 
 /-- Programs of calls to the circuits above (`DIR/<name>.prog`, `PqTlsn.Circuit.Prog.renderProg`). -/
 def programs : List (String × Prog × String) :=
