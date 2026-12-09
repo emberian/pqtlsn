@@ -15,11 +15,11 @@
 //!   before the handshake traffic secrets are opened (DiStefano, ePrint 2023/1063, section 4.1),
 //!   so the prover cannot choose them knowing the keys.
 
-use crate::aead::RecordAead;
+use pqtlsn_crypto::tls13::{self, CipherSuite, NamedGroup};
+
 use crate::error::{handshake as hs_err, wire, Error, Result};
-use crate::groups::NamedGroup;
-use crate::key_schedule::{finished_verify_data, CipherSuite, TrafficKeys};
-use crate::webpki::{verify_server_certificate_with_roots, CertificateChainReport, P256CaPolicy, Roots};
+use crate::record::{parse_record, RecordKeys};
+use crate::webpki::{verify_server_certificate, CertificateChainReport, P256CaPolicy, Roots};
 use crate::wire::*;
 
 /// What a party requires of the server's authentication.
@@ -44,6 +44,81 @@ impl FlightPolicy {
             roots: Roots::Mozilla,
         }
     }
+}
+
+fn extension(ty: u16, body: &[u8]) -> Vec<u8> {
+    let mut out = ty.to_be_bytes().to_vec();
+    encode_vec16(&mut out, body);
+    out
+}
+
+/// The `ClientHello` handshake message every party will accept from [`check_hellos`]: exactly one
+/// group with its one key share, exactly the given `suites`, TLS 1.3 only, no PSK, no early data.
+/// One group with its share leaves the server no legitimate reason for a `HelloRetryRequest`.
+pub fn build_client_hello(
+    server_name: &str,
+    group: NamedGroup,
+    key_share: &[u8],
+    random: &[u8; 32],
+    legacy_session_id: &[u8],
+    alpn_protocols: &[Vec<u8>],
+    suites: &[CipherSuite],
+) -> Result<Vec<u8>> {
+    if suites.is_empty() {
+        return hs_err("no cipher suite offered");
+    }
+    if server_name.is_empty() || server_name.len() > 253 || server_name.bytes().any(|b| b == 0) {
+        return hs_err("invalid DNS server name");
+    }
+    if key_share.len() != group.client_share_len() {
+        return hs_err(format!("{} client key share is {} bytes, expected {}", group.name(), key_share.len(), group.client_share_len()));
+    }
+    if legacy_session_id.len() > 32 {
+        return hs_err("legacy_session_id longer than 32 bytes");
+    }
+    let mut body = TLS12_LEGACY_VERSION.to_be_bytes().to_vec();
+    body.extend_from_slice(random);
+    encode_vec8(&mut body, legacy_session_id);
+    let suite_bytes: Vec<u8> = suites.iter().flat_map(|s| s.id().to_be_bytes()).collect();
+    encode_vec16(&mut body, &suite_bytes);
+    encode_vec8(&mut body, &[0]);
+
+    let mut exts = Vec::new();
+    let mut sni_entry = vec![0u8];
+    encode_vec16(&mut sni_entry, server_name.as_bytes());
+    let mut sni = Vec::new();
+    encode_vec16(&mut sni, &sni_entry);
+    exts.extend(extension(EXT_SERVER_NAME, &sni));
+    exts.extend(extension(EXT_SUPPORTED_VERSIONS, &[2, 0x03, 0x04]));
+    let mut groups = Vec::new();
+    encode_vec16(&mut groups, &group.id().to_be_bytes());
+    exts.extend(extension(EXT_SUPPORTED_GROUPS, &groups));
+    let mut entry = group.id().to_be_bytes().to_vec();
+    encode_vec16(&mut entry, key_share);
+    let mut shares = Vec::new();
+    encode_vec16(&mut shares, &entry);
+    exts.extend(extension(EXT_KEY_SHARE, &shares));
+    // CertificateVerify schemes the WebPKI verifier accepts; RFC 8446 forbids PKCS#1 v1.5 here.
+    // rsa_pss_rsae_sha{256,384,512}, ecdsa_secp{256,384}r1_sha{256,384}, ed25519.
+    let schemes: Vec<u8> = [0x0804u16, 0x0805, 0x0806, 0x0403, 0x0503, 0x0807].iter().flat_map(|s| s.to_be_bytes()).collect();
+    let mut sigs = Vec::new();
+    encode_vec16(&mut sigs, &schemes);
+    exts.extend(extension(EXT_SIGNATURE_ALGORITHMS, &sigs));
+    exts.extend(extension(EXT_PSK_KEY_EXCHANGE_MODES, &[1, 1]));
+    if !alpn_protocols.is_empty() {
+        let mut list = Vec::new();
+        for proto in alpn_protocols {
+            if proto.is_empty() || proto.len() > 255 {
+                return hs_err("invalid ALPN protocol length");
+            }
+            encode_vec8(&mut list, proto);
+        }
+        let mut alpn = Vec::new();
+        encode_vec16(&mut alpn, &list);
+        exts.extend(extension(EXT_ALPN, &alpn));
+    }
+    encode_vec16(&mut body, &exts);
+    Ok(handshake_message(HS_CLIENT_HELLO, &body))
 }
 
 /// The result of [`check_hellos`].
@@ -83,13 +158,13 @@ pub fn check_hellos(
 ) -> Result<HelloBinding> {
     let ch = parse_client_hello_body(parse_handshake_message(client_hello, HS_CLIENT_HELLO)?)?;
     let shares = ch.key_shares()?;
-    if shares.len() != 1 || shares[0].0 != group.code() {
+    if shares.len() != 1 || shares[0].0 != group.id() {
         return hs_err("ClientHello must carry exactly one key_share, in the configured group");
     }
     if shares[0].1 != expected_client_share {
         return hs_err("ClientHello key_share is not the jointly generated client share");
     }
-    if ch.supported_groups()? != [group.code()] {
+    if ch.supported_groups()? != [group.id()] {
         return hs_err("ClientHello supported_groups must be exactly the configured group");
     }
     for forbidden in [EXT_PRE_SHARED_KEY, EXT_EARLY_DATA, EXT_COOKIE] {
@@ -109,13 +184,13 @@ pub fn check_hellos(
     if sh.session_id_echo != ch.legacy_session_id {
         return hs_err("ServerHello legacy_session_id_echo does not match ClientHello");
     }
-    if sh.selected_group != group.code() {
+    if sh.selected_group != group.id() {
         return hs_err("ServerHello selected another group");
     }
-    let suite = CipherSuite::from_u16(sh.cipher_suite)
-        .filter(|s| suites.contains(s) && ch.cipher_suites.contains(&s.code()))
+    let suite = CipherSuite::from_id(sh.cipher_suite)
+        .filter(|s| suites.contains(s) && ch.cipher_suites.contains(&s.id()))
         .ok_or_else(|| Error::Handshake(format!("ServerHello selected suite {:#06x}", sh.cipher_suite)))?;
-    if sh.key_exchange.len() != group.server_key_share_len() {
+    if sh.key_exchange.len() != group.server_share_len() {
         return hs_err("ServerHello key_share has the wrong length for the group");
     }
     let mut transcript = client_hello.to_vec();
@@ -147,16 +222,82 @@ enum Expect {
     Done,
 }
 
+/// Where the encrypted server flight ends: the record that completes the server `Finished`.
+///
+/// It decrypts each record under the server handshake traffic secret and reassembles handshake
+/// messages, and checks nothing about them: the prover uses it to know when to stop reading, and
+/// [`ServerFlight`] verifies what it yields.
+pub struct FlightReader {
+    keys: RecordKeys,
+    seq: u64,
+    reassembler: HandshakeReassembler,
+    finished: bool,
+}
+
+impl FlightReader {
+    #[must_use]
+    pub fn new(suite: CipherSuite, server_handshake_traffic_secret: &[u8]) -> Self {
+        Self { keys: RecordKeys::new(suite, server_handshake_traffic_secret), seq: 0, reassembler: HandshakeReassembler::default(), finished: false }
+    }
+
+    /// Whether a complete server `Finished` message has been read.
+    #[must_use]
+    pub fn finished(&self) -> bool {
+        self.finished
+    }
+
+    /// Feed one record exactly as received; returns the handshake messages it completed, up to
+    /// and including the first `Finished`. Compatibility `change_cipher_spec` records are
+    /// skipped; everything else must be a protected handshake record.
+    pub fn push_record(&mut self, record: &Record) -> Result<Vec<Vec<u8>>> {
+        if self.finished {
+            return hs_err("record after the server Finished in the handshake flight");
+        }
+        if record.header.content_type == CONTENT_CHANGE_CIPHER_SPEC {
+            if record.payload != [1] {
+                return wire("malformed compatibility change_cipher_spec record");
+            }
+            return Ok(Vec::new());
+        }
+        if record.header.content_type != CONTENT_APPLICATION_DATA {
+            return wire(format!("unexpected plaintext record type {} in encrypted server flight", record.header.content_type));
+        }
+        let (content, inner_type) = self.keys.open(self.seq, record)?;
+        self.seq += 1;
+        if inner_type != CONTENT_HANDSHAKE {
+            return hs_err(format!("unexpected inner content type {inner_type} in the server handshake flight"));
+        }
+        self.reassembler.push(&content);
+        let mut out = Vec::new();
+        while let Some(m) = self.reassembler.pop() {
+            let fin = m[0] == HS_FINISHED;
+            out.push(m);
+            if fin {
+                self.finished = true;
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Complete handshake messages after the `Finished` in its record (post-handshake messages).
+    #[must_use]
+    pub fn trailing(&mut self) -> Vec<u8> {
+        let mut t = Vec::new();
+        while let Some(m) = self.reassembler.pop() {
+            t.extend_from_slice(&m);
+        }
+        t
+    }
+}
+
 /// Incremental verification of the encrypted server flight.
 pub struct ServerFlight {
     policy: FlightPolicy,
     suite: CipherSuite,
     shts: Vec<u8>,
-    keys: TrafficKeys,
-    aead: RecordAead,
-    seq: u64,
+    reader: FlightReader,
     expect: Expect,
-    reassembler: HandshakeReassembler,
     transcript: Vec<u8>,
     chain: Vec<Vec<u8>>,
     cv: Option<(u16, Vec<u8>, Vec<u8>, CertificateChainReport)>,
@@ -166,17 +307,15 @@ pub struct ServerFlight {
 impl ServerFlight {
     /// Start after `ServerHello`; `transcript` is `ClientHello || ServerHello`.
     pub fn new(policy: &FlightPolicy, suite: CipherSuite, server_handshake_traffic_secret: &[u8], transcript: Vec<u8>) -> Result<Self> {
-        let keys = TrafficKeys::new(suite, server_handshake_traffic_secret.to_vec())?;
-        let aead = RecordAead::new(suite, &keys.key)?;
+        if server_handshake_traffic_secret.len() != suite.hash().out_len() {
+            return hs_err("server handshake traffic secret has the wrong length for the suite");
+        }
         Ok(Self {
             policy: policy.clone(),
             suite,
             shts: server_handshake_traffic_secret.to_vec(),
-            keys,
-            aead,
-            seq: 0,
+            reader: FlightReader::new(suite, server_handshake_traffic_secret),
             expect: Expect::EncryptedExtensions,
-            reassembler: HandshakeReassembler::default(),
             transcript,
             chain: Vec::new(),
             cv: None,
@@ -193,29 +332,7 @@ impl ServerFlight {
     /// Feed one record exactly as received. Compatibility `change_cipher_spec` records are
     /// skipped; everything else must be an encrypted handshake record of this flight.
     pub fn push_record(&mut self, record: &Record) -> Result<()> {
-        if self.done() {
-            return hs_err("record after the server Finished in the handshake flight");
-        }
-        if record.header.content_type == CONTENT_CHANGE_CIPHER_SPEC {
-            if record.payload != [1] {
-                return wire("malformed compatibility change_cipher_spec record");
-            }
-            return Ok(());
-        }
-        if record.header.content_type != CONTENT_APPLICATION_DATA {
-            return wire(format!("unexpected plaintext record type {} in encrypted server flight", record.header.content_type));
-        }
-        let aad = record.header.encode();
-        let nonce = crate::key_schedule::record_nonce(&self.keys.iv, self.seq);
-        let inner = self.aead.open(&nonce, &aad, &record.payload)?;
-        self.seq += 1;
-        let (content, inner_type) = split_inner_plaintext(&inner)?;
-        if inner_type != CONTENT_HANDSHAKE {
-            return hs_err(format!("unexpected inner content type {inner_type} in the server handshake flight"));
-        }
-        self.reassembler.push(content);
-        while !self.done() {
-            let Some(message) = self.reassembler.pop() else { break };
+        for message in self.reader.push_record(record)? {
             self.message(&message)?;
         }
         Ok(())
@@ -254,7 +371,7 @@ impl ServerFlight {
                 signed.extend_from_slice(b"TLS 1.3, server CertificateVerify");
                 signed.push(0);
                 signed.extend_from_slice(&self.suite.hash().hash(&self.transcript));
-                let report = verify_server_certificate_with_roots(
+                let report = verify_server_certificate(
                     &self.policy.server_name,
                     &self.chain,
                     scheme,
@@ -269,7 +386,8 @@ impl ServerFlight {
             }
             (Expect::Finished, HS_FINISHED) => {
                 let body = parse_handshake_message(message, HS_FINISHED)?;
-                let expected = finished_verify_data(self.suite, &self.shts, &self.transcript)?;
+                let alg = self.suite.hash();
+                let expected = tls13::finished_verify_data(alg, &self.shts, &alg.hash(&self.transcript));
                 if !pqtlsn_crypto::ct::ct_eq(body, &expected) {
                     return hs_err("server Finished verify_data mismatch");
                 }
@@ -288,10 +406,7 @@ impl ServerFlight {
             return hs_err("the server flight ended before a verified Finished");
         }
         let (scheme, sig, signed, report) = self.cv.take().expect("CertificateVerify precedes Finished");
-        let mut trailing = Vec::new();
-        while let Some(m) = self.reassembler.pop() {
-            trailing.extend_from_slice(&m);
-        }
+        let trailing = self.reader.trailing();
         Ok(VerifiedFlight {
             transcript: core::mem::take(&mut self.transcript),
             certificate_chain: core::mem::take(&mut self.chain),
@@ -321,27 +436,14 @@ pub fn verify_flight(policy: &FlightPolicy, suite: CipherSuite, server_handshake
     f.finish()
 }
 
-/// One complete record from its wire bytes.
-pub fn parse_record(raw: &[u8]) -> Result<Record> {
-    if raw.len() < 5 {
-        return wire("record shorter than its header");
-    }
-    let header = RecordHeader::decode(&raw[..5])?;
-    if usize::from(header.length) != raw.len() - 5 {
-        return wire("record length field does not match its bytes");
-    }
-    Ok(Record { header, payload: raw[5..].to_vec() })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::client::build_client_hello_with_suites;
 
     const SHARE: [u8; 1568] = [7; 1568];
 
     fn ch_with(exts_patch: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
-        let mut m = build_client_hello_with_suites("host.test", NamedGroup::MlKem1024, &SHARE, &[1; 32], &[2; 32], &[b"http/1.1".to_vec()], &[0x1303]).unwrap();
+        let mut m = build_client_hello("host.test", NamedGroup::MlKem1024, &SHARE, &[1; 32], &[2; 32], &[b"http/1.1".to_vec()], &[CipherSuite::ChaCha20Poly1305Sha256]).unwrap();
         exts_patch(&mut m);
         m
     }
@@ -394,7 +496,7 @@ mod tests {
         // a short share: each refused.
         let mut other = SHARE;
         other[0] ^= 1;
-        let ch_other = build_client_hello_with_suites("host.test", NamedGroup::MlKem1024, &other, &[1; 32], &[2; 32], &[b"http/1.1".to_vec()], &[0x1303]).unwrap();
+        let ch_other = build_client_hello("host.test", NamedGroup::MlKem1024, &other, &[1; 32], &[2; 32], &[b"http/1.1".to_vec()], &[CipherSuite::ChaCha20Poly1305Sha256]).unwrap();
         assert!(check(&ch_other, &good, "host.test").is_err());
         assert!(check(&ch, &good, "other.test").is_err());
         assert!(check(&ch, &sh(0x0202, 0x1303, &[3; 32], 1568), "host.test").is_err());

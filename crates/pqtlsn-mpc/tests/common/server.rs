@@ -23,7 +23,14 @@ pub enum ServerFault {
     WrongName,
     /// Send a ServerHello whose ciphertext differs from the one the keys come from.
     CorruptCiphertext,
+    /// Send the encrypted flight as six records (every message split, Certificate across two
+    /// records), with a pause of [`SLOW_GAP`] before each: longer than any silence a reader could
+    /// take for the end of the flight.
+    SlowSplitFlight,
 }
+
+/// The pause between flight records under [`ServerFault::SlowSplitFlight`].
+pub const SLOW_GAP: std::time::Duration = std::time::Duration::from_millis(700);
 
 pub struct TestPki {
     pub root_der: Vec<u8>,
@@ -195,10 +202,21 @@ fn run(s: &mut TcpStream, pki: &TestPki, group: NamedGroup, suite: CipherSuite, 
     let fin = handshake_message(HS_FINISHED, &fin_data);
     transcript.extend_from_slice(&fin);
     flight.extend_from_slice(&fin);
-    // EncryptedExtensions and Certificate in one record, CertificateVerify and Finished in another.
-    let split = ee.len() + cert.len();
-    s.write_all(&out.seal(CONTENT_HANDSHAKE, &flight[..split]))?;
-    s.write_all(&out.seal(CONTENT_HANDSHAKE, &flight[split..]))?;
+    if fault == ServerFault::SlowSplitFlight {
+        // EE | first half of Certificate | second half | CV first byte | rest of CV | Finished.
+        let (e, c, v) = (ee.len(), ee.len() + cert.len(), ee.len() + cert.len() + cv.len());
+        let cuts = [0, e, e + cert.len() / 2, c, c + 1, v, flight.len()];
+        for w in cuts.windows(2) {
+            std::thread::sleep(SLOW_GAP);
+            s.write_all(&out.seal(CONTENT_HANDSHAKE, &flight[w[0]..w[1]]))?;
+            s.flush()?;
+        }
+    } else {
+        // EncryptedExtensions and Certificate in one record, CertificateVerify and Finished in another.
+        let split = ee.len() + cert.len();
+        s.write_all(&out.seal(CONTENT_HANDSHAKE, &flight[..split]))?;
+        s.write_all(&out.seal(CONTENT_HANDSHAKE, &flight[split..]))?;
+    }
 
     let mut cin = Dir::new(suite, &chts);
     let ms = tls13::master_secret(alg, &hs);

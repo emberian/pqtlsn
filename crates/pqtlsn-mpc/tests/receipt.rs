@@ -1,0 +1,140 @@
+//! The receipt's byte format and verifier, on a real session against the offline server (the
+//! clear engine, so no multi-party computation), with seat signatures made over the exact
+//! signed-message shape the seats use. Every check is shown to refuse a receipt that violates it.
+//! Also: the server flight is delimited by its `Finished`, however slowly it arrives.
+
+mod common;
+
+use common::server::{ServerFault, RESPONSE, SLOW_GAP};
+use common::{run_against_test_server, test_pki};
+use pqtlsn_crypto::mldsa;
+use pqtlsn_crypto::rng::Prg;
+use pqtlsn_crypto::tls13::{CipherSuite, NamedGroup};
+use pqtlsn_mpc::clear::ClearEngine;
+use pqtlsn_mpc::error::MpcError;
+use pqtlsn_mpc::notarize::Notarized;
+use pqtlsn_mpc::quorum::{sats_commitment, signed_message, SeatSignature, STATEMENT_CONTEXT};
+use pqtlsn_mpc::receipt::Receipt;
+use pqtlsn_mpc::session::Engine;
+use pqtlsn_tls::http::Completeness;
+
+const REQUEST: &[u8] = b"GET / HTTP/1.1\r\nHost: notary.test\r\nConnection: close\r\n\r\n";
+
+fn session(fault: ServerFault) -> Notarized {
+    let (pki, policy) = test_pki();
+    let mut engine = ClearEngine::new(NamedGroup::MlKem1024, CipherSuite::ChaCha20Poly1305Sha256, policy);
+    let (r, _) = run_against_test_server(&mut engine, pki, fault, REQUEST, &[]);
+    r.unwrap()
+}
+
+/// A 2-of-3 receipt for `n`, signed by seats 0 and 2.
+fn receipt(n: &Notarized, engine: Engine, disclose: bool) -> (Receipt, Vec<mldsa::SigningKey>) {
+    let mut prg = Prg::from_os();
+    let keys: Vec<mldsa::SigningKey> = (0..3).map(|_| mldsa::SigningKey::generate(&mut prg)).collect();
+    let msg = signed_message(&prg.seed(), 3, 2, engine, &[[1; 32], [2; 32], [3; 32]], &n.statement);
+    let mut n = n.clone();
+    n.release.signed_message = msg.clone();
+    n.release.signatures = [0, 2].iter().map(|&seat| SeatSignature { seat, signature: keys[seat].sign(&msg, STATEMENT_CONTEXT, &mut prg) }).collect();
+    (Receipt::new(&n, keys.iter().map(mldsa::SigningKey::public_key).collect(), disclose), keys)
+}
+
+fn refused(r: &Receipt) -> bool {
+    matches!(r.verify(), Err(MpcError::Refused(_) | MpcError::Malformed(_)))
+}
+
+#[test]
+fn a_receipt_round_trips_and_verifies() {
+    let n = session(ServerFault::None);
+    let (r, _) = receipt(&n, Engine::Authenticated, true);
+    let bytes = r.to_bytes();
+    assert_eq!(&bytes[..16], b"pqtlsn-receipt/1");
+    assert_eq!(Receipt::from_bytes(&bytes).unwrap(), r);
+    assert!(Receipt::from_bytes(&bytes[..bytes.len() - 1]).is_err());
+    assert!(Receipt::from_bytes(&[bytes.clone(), vec![0]].concat()).is_err());
+    let v = r.verify().unwrap();
+    assert_eq!((v.seats, v.threshold, v.signers.clone()), (3, 2, vec![0, 2]));
+    assert!(v.peek_resistant);
+    assert_eq!(v.statement, n.statement);
+    assert_eq!(v.response_plaintext.as_deref(), Some(RESPONSE));
+    assert_eq!(v.close_notify, Some(true));
+    assert_eq!(v.http, Some(Completeness::Complete));
+    assert_eq!(v.response_record_digests.len(), n.response_records.len());
+    assert_eq!(v.response_record_digests.iter().map(|d| d.0).collect::<Vec<_>>(), (0..n.response_records.len() as u64).collect::<Vec<_>>());
+    // Pinning: all keys pinned verifies; one missing does not.
+    r.verify_pinned(&v.seat_key_digests).unwrap();
+    assert!(r.verify_pinned(&v.seat_key_digests[..2]).is_err());
+    // Undisclosed: verifies, says nothing about the plaintext or the end.
+    let (u, _) = receipt(&n, Engine::Asymmetric, false);
+    let v = u.verify().unwrap();
+    assert!(!v.peek_resistant && v.response_plaintext.is_none() && v.close_notify.is_none() && v.http.is_none());
+}
+
+#[test]
+fn every_check_refuses_a_receipt_that_violates_it() {
+    let n = session(ServerFault::None);
+    let (good, keys) = receipt(&n, Engine::Authenticated, true);
+    good.verify().unwrap();
+    let mutate = |f: &dyn Fn(&mut Receipt)| {
+        let mut r = good.clone();
+        f(&mut r);
+        r
+    };
+    // Signatures: below the threshold, a duplicate, a signature by the wrong seat.
+    assert!(refused(&mutate(&|r| r.signatures.truncate(1))));
+    assert!(refused(&mutate(&|r| r.signatures[1] = r.signatures[0].clone())));
+    assert!(refused(&mutate(&|r| r.signatures[1].seat = 1)));
+    // Seat keys: another count than the signed quorum, or another key.
+    assert!(refused(&mutate(&|r| {
+        r.seat_keys.pop();
+    })));
+    assert!(refused(&mutate(&|r| r.seat_keys[0] = r.seat_keys[1].clone())));
+    // The signed message: any byte (here the engine and the statement's time) breaks it.
+    assert!(refused(&mutate(&|r| r.signed_message[36] = Engine::Asymmetric.id())));
+    assert!(refused(&mutate(&|r| {
+        let l = r.signed_message.len();
+        r.signed_message[l - 140] ^= 1;
+    })));
+    // Public material that must hash to the statement.
+    assert!(refused(&mutate(&|r| r.certificate_chain[0][10] ^= 1)));
+    assert!(refused(&mutate(&|r| {
+        r.certificate_chain.pop();
+    })));
+    assert!(refused(&mutate(&|r| r.client_hello[40] ^= 1)));
+    assert!(refused(&mutate(&|r| r.server_hello[40] ^= 1)));
+    assert!(refused(&mutate(&|r| r.request_records[0][7] ^= 1)));
+    assert!(refused(&mutate(&|r| r.response_records[1][7] ^= 1)));
+    assert!(refused(&mutate(&|r| r.response_records.swap(0, 1))));
+    assert!(refused(&mutate(&|r| {
+        r.response_records.pop();
+    })));
+    // A disclosed secret other than the committed one is refused by the commitment, before
+    // anything is decrypted with it.
+    assert!(matches!(
+        mutate(&|r| r.disclosed_sats.as_mut().unwrap()[0] ^= 1).verify(),
+        Err(MpcError::Refused("the disclosed secret is not the one the seats committed to"))
+    ));
+    // A receipt re-signed over a statement whose commitment matches another secret still cannot
+    // pass with the real records unless they open under it: build one honestly for a different
+    // secret and see the records refuse.
+    let mut other = n.clone();
+    let fake = vec![0x5a; 32];
+    other.statement.sats_commitment = sats_commitment(&fake);
+    other.release.server_application_traffic_secret = fake;
+    let (r, _) = receipt(&other, Engine::Authenticated, true);
+    assert_eq!(r.verify().unwrap_err(), MpcError::Refused("a committed response record does not decrypt"));
+    drop(keys);
+}
+
+/// The flight arrives as six records with 700 ms gaps; the driver reads it to its `Finished`
+/// (where a 400 ms silence rule would have cut it after the first record).
+#[test]
+fn a_slow_split_flight_is_read_to_its_finished() {
+    let start = std::time::Instant::now();
+    let n = session(ServerFault::SlowSplitFlight);
+    assert!(start.elapsed() >= 6 * SLOW_GAP);
+    // The compatibility change_cipher_spec, then the six protected records.
+    assert_eq!(n.flight_records.len(), 7);
+    assert_eq!(n.response_plaintext, RESPONSE);
+    let (r, _) = receipt(&n, Engine::Authenticated, true);
+    r.verify().unwrap();
+}

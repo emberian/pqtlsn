@@ -12,9 +12,9 @@ use pqtlsn_mpc::error::MpcError;
 use pqtlsn_mpc::notarize::decrypt_response;
 use pqtlsn_mpc::quorum::Statement;
 use pqtlsn_mpc::session::{Config, HandshakeEngine, Mode, Session};
-use pqtlsn_tls::client::{build_client_hello_with_suites, read_record, write_plain_record};
+use pqtlsn_tls::flight::{build_client_hello, FlightReader};
+use pqtlsn_tls::record::{read_record, write_plain_record};
 use pqtlsn_tls::wire::CONTENT_HANDSHAKE;
-use pqtlsn_tls::{CipherSuite as TlsSuite, NamedGroup as TlsGroup};
 
 const REQUEST: &[u8] = b"GET / HTTP/1.1\r\nHost: notary.test\r\nConnection: close\r\n\r\n";
 
@@ -45,20 +45,40 @@ fn sha384_key_schedule_for_the_cnsa_suite() {
     let share = session.client_key_share().unwrap();
     let mut prg = Prg::from_os();
     let sid = prg.seed();
-    let ch = build_client_hello_with_suites(HOST, TlsGroup::from_mpc(group), &share, &prg.seed(), &sid, &[b"http/1.1".to_vec()], &[TlsSuite::from_mpc(cfg.suite).code()]).unwrap();
+    let ch = build_client_hello(HOST, group, &share, &prg.seed(), &sid, &[b"http/1.1".to_vec()], &[cfg.suite]).unwrap();
     write_plain_record(&mut stream, CONTENT_HANDSHAKE, &ch).unwrap();
     let sh = read_record(&mut stream).unwrap().payload;
-    session.handshake(&ch, &sh).unwrap();
-    let flight: Vec<Vec<u8>> = (0..3).map(|_| read_record(&mut stream).unwrap().encode()).collect();
+    let secrets = session.handshake(&ch, &sh).unwrap();
+    let mut reader = FlightReader::new(cfg.suite, &secrets.server);
+    let mut flight = Vec::new();
+    while !reader.finished() {
+        let r = read_record(&mut stream).unwrap();
+        reader.push_record(&r).unwrap();
+        flight.push(r.encode());
+    }
     let outcome = session.server_flight(&flight).unwrap();
-    session.application_keys().unwrap();
+    let sats_commitment = session.application_keys().unwrap();
     assert!(matches!(session.encrypt_request(REQUEST, &[]), Err(MpcError::Protocol(_))));
     let resp = session.response(&[]).unwrap();
-    let st = Statement { group, suite: cfg.suite, server_cert_digest: outcome.server_cert_digest, req_commit: session.request_commitment(), resp_ciphertext_commit: resp };
+    let st = Statement {
+        group,
+        suite: cfg.suite,
+        time_unix: pqtlsn_mpc::quorum::unix_now(),
+        server_name: HOST.into(),
+        hello_hash: outcome.hello_hash.clone(),
+        handshake_hash: outcome.handshake_hash.clone(),
+        server_handshake_traffic_secret: secrets.server.clone(),
+        server_cert_digest: outcome.server_cert_digest,
+        req_commit: session.request_commitment(),
+        resp_ciphertext_commit: resp,
+        sats_commitment,
+    };
+    assert_eq!(st.hello_hash.len(), 48);
     let release = session.commit_and_release(&st).unwrap();
     drop(stream);
     let seen = srv.join().unwrap();
     assert_eq!(release.server_application_traffic_secret, seen.sats);
+    assert_eq!(pqtlsn_mpc::quorum::sats_commitment(&seen.sats), sats_commitment);
     println!("{}", session.report());
 }
 
@@ -74,7 +94,8 @@ fn clear_engine_matches_the_server_for_all_groups_and_suites() {
             assert_eq!(seen.request, REQUEST);
             assert!(seen.client_finished_ok);
             assert_eq!(n.response_plaintext, RESPONSE);
-            assert_eq!(decrypt_response(TlsSuite::from_mpc(suite), &seen.sats, &n.response_records).unwrap(), RESPONSE);
+            assert_eq!(decrypt_response(suite, &seen.sats, &n.response_records).unwrap().plaintext, RESPONSE);
+            assert!(n.response_close_notify);
         }
     }
 }

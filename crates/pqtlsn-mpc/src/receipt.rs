@@ -1,0 +1,310 @@
+//! The notarization receipt: one type for both engines and both modes, its byte format, and the
+//! function that verifies it.
+//!
+//! A receipt carries the message the seats signed exactly as they signed it
+//! ([`crate::quorum::signed_message`]: session id, quorum shape, engine, share commitments, and the
+//! [`Statement`]), the seats' verification keys and signatures, and the public material a verifier
+//! recomputes the statement's digests from: the certificate chain, the hellos, and the request and
+//! response records as ciphertext. If the prover chose to disclose it, it also carries
+//! `server_application_traffic_secret_0`, and then anyone can read the response.
+//!
+//! # Byte format (`pqtlsn-receipt/1`)
+//!
+//! Integers are big-endian; `vec32(x)` is a four-byte length then `x`, `vec16`, `vec8` likewise.
+//!
+//! ```text
+//! magic              16 bytes  "pqtlsn-receipt/1"
+//! signed_message     vec32     exactly the bytes every seat signed
+//! seat_keys          u16 count, then count x vec16(ML-DSA-87 verification key), by seat index
+//! signatures         u16 count, then count x (u16 seat, vec16(ML-DSA-87 signature))
+//! certificate_chain  u16 count, then count x vec32(DER), as transmitted
+//! client_hello       vec32     the handshake message as sent
+//! server_hello       vec32     the handshake message as received
+//! request_records    u32 count, then count x vec32(record), in sequence order
+//! response_records   u32 count, then count x vec32(record), in sequence order
+//! disclosed_sats     vec8      server_application_traffic_secret_0, or empty
+//! ```
+//!
+//! Nothing may follow. A record is its wire bytes: the five-byte header (the AEAD's additional
+//! data), the ciphertext and the tag; record `i` of a direction has sequence number `i` under that
+//! direction's first application traffic secret. The JSON the CLI prints is a rendering of this
+//! type, not its definition.
+//!
+//! # What a receipt attests
+//!
+//! [`Receipt::verify`] checks that the signed message parses with the statement as its exact tail;
+//! that at least `t` distinct seats signed it under the keys carried (or under pinned keys,
+//! [`Receipt::verify_pinned`]); that the certificate chain, the hellos and both record lists hash
+//! to the statement's values; that the hellos are a TLS 1.3 exchange for the statement's server
+//! name, group and suite; and, if a secret is disclosed, that it is the one the statement commits
+//! to ([`crate::quorum::sats_commitment`]) before any record is opened with it, and that every
+//! response record opens under it. If that passes, and fewer than `t` seats are dishonest, and the
+//! verifier knows the seat keys to be the seats':
+//!
+//! * a server holding the private key of a WebPKI certificate for `server_name` (verified by each
+//!   signing seat against its own roots at the statement's time) completed this handshake: it
+//!   signed `CertificateVerify` over a transcript containing a key share fresh to the session.
+//!   That signature is the certificate's scheme, today classical (RSA, ECDSA, Ed25519);
+//! * the request records are the only records that exist under the client application key, and
+//!   they are what the server received, in order;
+//! * the response records were fixed before anyone on the prover's side could hold
+//!   `server_application_traffic_secret_0`, so once that secret is known they open to what the
+//!   server sent at sequence numbers `0..k`;
+//! * the seats signed within [`crate::quorum::STATEMENT_TIME_SKEW`] of `time_unix` by their clocks.
+//!
+//! It does **not** attest:
+//!
+//! * that the response is complete: only [`Verified::close_notify`] (the server's encrypted
+//!   `close_notify` as the last committed record) marks the end of the stream, and
+//!   [`Verified::http`] whether the bytes are a whole HTTP message, both known only with the
+//!   secret disclosed; otherwise the records may be a prefix;
+//! * anything about plaintext unless the secret is disclosed; nothing in this repository proves
+//!   statements about undisclosed plaintext;
+//! * freshness beyond the signed time;
+//! * peek resistance under [`Engine::Asymmetric`]: there the prover could have read the response
+//!   before committing to it ([`Verified::peek_resistant`] is false; [`crate::session::Engine`]).
+
+use crate::error::{MpcError, Result};
+use crate::notarize::{decrypt_response, Notarized};
+use crate::quorum::{
+    cert_chain_digest, count_valid_signatures, record_digest, request_commitment, response_commitment, sats_commitment, SeatSignature, SignedMessage,
+    Statement,
+};
+use crate::session::Engine;
+use pqtlsn_crypto::keccak::sha3_256;
+use pqtlsn_tls::flight::check_hellos;
+use pqtlsn_tls::http::{completeness, Completeness};
+use pqtlsn_tls::wire::{parse_client_hello_body, parse_handshake_message, HS_CLIENT_HELLO};
+
+const MAGIC: &[u8; 16] = b"pqtlsn-receipt/1";
+
+/// A notarization receipt (see the module documentation for its byte format).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Receipt {
+    /// The bytes every signing seat signed.
+    pub signed_message: Vec<u8>,
+    /// The seats' ML-DSA-87 verification keys, by seat index.
+    pub seat_keys: Vec<Vec<u8>>,
+    pub signatures: Vec<SeatSignature>,
+    pub certificate_chain: Vec<Vec<u8>>,
+    pub client_hello: Vec<u8>,
+    pub server_hello: Vec<u8>,
+    pub request_records: Vec<Vec<u8>>,
+    pub response_records: Vec<Vec<u8>>,
+    /// `server_application_traffic_secret_0`, if the prover disclosed it.
+    pub disclosed_sats: Option<Vec<u8>>,
+}
+
+/// What a receipt that verified says.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Verified {
+    pub statement: Statement,
+    pub engine: Engine,
+    /// Whether the engine prevents the prover from reading the response before it is committed.
+    pub peek_resistant: bool,
+    pub seats: usize,
+    pub threshold: usize,
+    /// Seats whose signature verified.
+    pub signers: Vec<usize>,
+    /// SHA3-256 of each seat's verification key, by seat index: what a verifier pins.
+    pub seat_key_digests: Vec<[u8; 32]>,
+    /// `(sequence number, H(aad, ciphertext, tag))` of every response record: what a proof about
+    /// a record's contents starts from.
+    pub response_record_digests: Vec<(u64, [u8; 32])>,
+    /// The response, if the secret was disclosed.
+    pub response_plaintext: Option<Vec<u8>>,
+    /// Whether the committed records end with the server's `close_notify` (known only if the
+    /// secret was disclosed).
+    pub close_notify: Option<bool>,
+    /// Whether the response is one whole HTTP/1.1 message (known only if the secret was disclosed;
+    /// `None` also if it does not parse as HTTP).
+    pub http: Option<Completeness>,
+}
+
+fn refused(why: &'static str) -> MpcError {
+    MpcError::Refused(why)
+}
+
+impl Receipt {
+    /// The receipt of a notarized session; `disclose_response` puts the released secret in it.
+    #[must_use]
+    pub fn new(n: &Notarized, seat_keys: Vec<Vec<u8>>, disclose_response: bool) -> Self {
+        Self {
+            signed_message: n.release.signed_message.clone(),
+            seat_keys,
+            signatures: n.release.signatures.clone(),
+            certificate_chain: n.flight.certificate_chain.clone(),
+            client_hello: n.client_hello.clone(),
+            server_hello: n.server_hello.clone(),
+            request_records: n.request_records.clone(),
+            response_records: n.response_records.clone(),
+            disclosed_sats: disclose_response.then(|| n.release.server_application_traffic_secret.clone()),
+        }
+    }
+
+    /// The canonical encoding.
+    #[must_use]
+    pub fn to_bytes(&self) -> Vec<u8> {
+        fn vec32(out: &mut Vec<u8>, b: &[u8]) {
+            out.extend_from_slice(&u32::try_from(b.len()).expect("field fits").to_be_bytes());
+            out.extend_from_slice(b);
+        }
+        fn vec16(out: &mut Vec<u8>, b: &[u8]) {
+            out.extend_from_slice(&u16::try_from(b.len()).expect("field fits").to_be_bytes());
+            out.extend_from_slice(b);
+        }
+        let count16 = |n: usize| u16::try_from(n).expect("count fits").to_be_bytes();
+        let mut v = MAGIC.to_vec();
+        vec32(&mut v, &self.signed_message);
+        v.extend_from_slice(&count16(self.seat_keys.len()));
+        for k in &self.seat_keys {
+            vec16(&mut v, k);
+        }
+        v.extend_from_slice(&count16(self.signatures.len()));
+        for s in &self.signatures {
+            v.extend_from_slice(&count16(s.seat));
+            vec16(&mut v, &s.signature);
+        }
+        v.extend_from_slice(&count16(self.certificate_chain.len()));
+        for c in &self.certificate_chain {
+            vec32(&mut v, c);
+        }
+        vec32(&mut v, &self.client_hello);
+        vec32(&mut v, &self.server_hello);
+        for list in [&self.request_records, &self.response_records] {
+            v.extend_from_slice(&u32::try_from(list.len()).expect("count fits").to_be_bytes());
+            for r in list {
+                vec32(&mut v, r);
+            }
+        }
+        let sats = self.disclosed_sats.as_deref().unwrap_or_default();
+        v.push(u8::try_from(sats.len()).expect("a traffic secret is short"));
+        v.extend_from_slice(sats);
+        v
+    }
+
+    /// Parse exactly the bytes [`Receipt::to_bytes`] produces.
+    pub fn from_bytes(b: &[u8]) -> Result<Self> {
+        let mut r = Reader { b, at: 0 };
+        if r.take(16)? != MAGIC {
+            return Err(MpcError::Malformed("receipt magic"));
+        }
+        let signed_message = r.vec(4)?;
+        let seat_keys = (0..r.int(2)?).map(|_| r.vec(2)).collect::<Result<_>>()?;
+        let signatures = (0..r.int(2)?).map(|_| Ok(SeatSignature { seat: r.int(2)?, signature: r.vec(2)? })).collect::<Result<_>>()?;
+        let certificate_chain = (0..r.int(2)?).map(|_| r.vec(4)).collect::<Result<_>>()?;
+        let client_hello = r.vec(4)?;
+        let server_hello = r.vec(4)?;
+        let request_records = (0..r.int(4)?).map(|_| r.vec(4)).collect::<Result<_>>()?;
+        let response_records = (0..r.int(4)?).map(|_| r.vec(4)).collect::<Result<_>>()?;
+        let sats = r.vec(1)?;
+        if r.at != b.len() {
+            return Err(MpcError::Malformed("bytes after the receipt"));
+        }
+        Ok(Self {
+            signed_message,
+            seat_keys,
+            signatures,
+            certificate_chain,
+            client_hello,
+            server_hello,
+            request_records,
+            response_records,
+            disclosed_sats: (!sats.is_empty()).then_some(sats),
+        })
+    }
+
+    /// Verify the receipt against the seat keys it carries. Those keys mean something only if the
+    /// verifier knows them to be the seats': compare [`Verified::seat_key_digests`] with keys
+    /// obtained out of band, or use [`Receipt::verify_pinned`].
+    pub fn verify(&self) -> Result<Verified> {
+        let m = SignedMessage::parse(&self.signed_message)?;
+        let st = &m.statement;
+        if self.seat_keys.len() != m.seats {
+            return Err(refused("the receipt carries another number of seat keys than the signed quorum"));
+        }
+        let mut signers = Vec::new();
+        for s in &self.signatures {
+            if count_valid_signatures(&self.seat_keys, &self.signed_message, std::slice::from_ref(s)) == 1 && !signers.contains(&s.seat) {
+                signers.push(s.seat);
+            }
+        }
+        if signers.len() < m.threshold {
+            return Err(refused("fewer than t seats signed"));
+        }
+        if cert_chain_digest(&self.certificate_chain) != st.server_cert_digest {
+            return Err(refused("the certificate chain is not the one the seats verified"));
+        }
+        let hellos = [self.client_hello.as_slice(), self.server_hello.as_slice()].concat();
+        if st.suite.hash().hash(&hellos) != st.hello_hash {
+            return Err(refused("the hellos are not the ones the seats hashed"));
+        }
+        // The hellos are a TLS 1.3 exchange for the statement's name, group and suite (the share
+        // binding itself the seats checked against the share they generated).
+        let ch = parse_client_hello_body(parse_handshake_message(&self.client_hello, HS_CLIENT_HELLO).map_err(|_| refused("ClientHello"))?)
+            .map_err(|_| refused("ClientHello"))?;
+        let share = ch.key_shares().ok().and_then(|s| s.first().map(|e| e.1.clone())).ok_or(refused("ClientHello key share"))?;
+        check_hellos(&self.client_hello, &self.server_hello, st.group, &share, &st.server_name, &[st.suite])
+            .map_err(|_| refused("the hellos are not an exchange for the statement's server, group and suite"))?;
+        if request_commitment(&self.request_records) != st.req_commit {
+            return Err(refused("the request records are not the ones the seats committed to"));
+        }
+        if response_commitment(&self.response_records) != st.resp_ciphertext_commit {
+            return Err(refused("the response records are not the ones the seats committed to"));
+        }
+        let opened = match &self.disclosed_sats {
+            Some(sats) => {
+                // The disclosed secret must be the committed one before it opens anything.
+                if sats_commitment(sats) != st.sats_commitment {
+                    return Err(refused("the disclosed secret is not the one the seats committed to"));
+                }
+                Some(decrypt_response(st.suite, sats, &self.response_records)?)
+            }
+            None => None,
+        };
+        Ok(Verified {
+            statement: st.clone(),
+            engine: m.engine,
+            peek_resistant: m.engine == Engine::Authenticated,
+            seats: m.seats,
+            threshold: m.threshold,
+            signers,
+            seat_key_digests: self.seat_keys.iter().map(|k| sha3_256(k)).collect(),
+            response_record_digests: self.response_records.iter().enumerate().map(|(i, r)| (i as u64, record_digest(r))).collect(),
+            http: opened.as_ref().and_then(|o| completeness(&o.plaintext).ok()),
+            close_notify: opened.as_ref().map(|o| o.close_notify),
+            response_plaintext: opened.map(|o| o.plaintext),
+        })
+    }
+
+    /// [`Receipt::verify`], and every seat key must be one of `pinned` (SHA3-256 digests).
+    pub fn verify_pinned(&self, pinned: &[[u8; 32]]) -> Result<Verified> {
+        let v = self.verify()?;
+        if v.seat_key_digests.iter().any(|d| !pinned.contains(d)) {
+            return Err(refused("a seat key is not pinned"));
+        }
+        Ok(v)
+    }
+}
+
+struct Reader<'a> {
+    b: &'a [u8],
+    at: usize,
+}
+
+impl Reader<'_> {
+    fn take(&mut self, n: usize) -> Result<&[u8]> {
+        let s = self.b.get(self.at..self.at.checked_add(n).ok_or(MpcError::Malformed("receipt"))?).ok_or(MpcError::Malformed("receipt truncated"))?;
+        self.at += n;
+        Ok(s)
+    }
+
+    fn int(&mut self, width: usize) -> Result<usize> {
+        Ok(self.take(width)?.iter().fold(0usize, |a, b| (a << 8) | usize::from(*b)))
+    }
+
+    fn vec(&mut self, width: usize) -> Result<Vec<u8>> {
+        let n = self.int(width)?;
+        Ok(self.take(n)?.to_vec())
+    }
+}

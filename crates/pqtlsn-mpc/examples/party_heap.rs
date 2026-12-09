@@ -62,7 +62,7 @@ fn main() {
             s.prepare().unwrap();
             let mut tls = std::net::TcpStream::connect((host.as_str(), 443)).unwrap();
             let n = notarize(&mut s, &mut tls, host, &request, &[], Timing::default()).unwrap();
-            eprintln!("prover: {} response bytes, {} receipts", n.response_plaintext.len(), n.release.receipts.len());
+            eprintln!("prover: {} response bytes, {} receipts", n.response_plaintext.len(), n.release.signatures.len());
         }
     }
 }

@@ -107,6 +107,7 @@ fn fixture() -> Fixture {
 /// the prover's share of `r`, from one engine.
 struct Outcome {
     chts_shts: Vec<u8>,
+    sats_commitment: Vec<u8>,
     sats_share: Vec<u8>,
     ciphertext: Vec<u8>,
     r_prover: Vec<u8>,
@@ -149,7 +150,9 @@ fn run(f: &Fixture, asymmetric: bool) -> (Vec<Seat>, Outcome) {
     assert_eq!(p.0.outputs[0], n.0.outputs[0], "both parties see the same handshake secrets");
     assert_eq!(p.2.outputs[0], n.2.outputs[0], "both parties see the same ciphertext");
     assert!(p.1.outputs[0].is_none() && p.2.outputs[1].as_ref().is_some() && n.2.outputs[1].is_none());
+    assert_eq!(p.1.outputs[1], n.1.outputs[1], "both parties see the same SATS_0 commitment");
     let outcome = Outcome {
+        sats_commitment: from_bits(p.1.outputs[1].as_ref().unwrap()),
         chts_shts: from_bits(p.0.outputs[0].as_ref().unwrap()),
         sats_share: from_bits(n.1.outputs[0].as_ref().unwrap()),
         ciphertext: from_bits(p.2.outputs[0].as_ref().unwrap()),
@@ -172,6 +175,7 @@ fn check_against_native(f: &Fixture, o: &Outcome, engine: &str) {
     let (cats, sats) = tls13::application_traffic_secrets(alg, &ms, &f.handshake_hash);
     let padded: Vec<u8> = sats.iter().zip(&f.pad).map(|(s, p)| s ^ p).collect();
     assert_eq!(o.sats_share, padded, "{engine}: the notary's (t = 1) share of SATS_0 xor pad");
+    assert_eq!(o.sats_commitment, pqtlsn_mpc::quorum::sats_commitment(&sats), "{engine}: the public commitment to SATS_0");
     let (key, iv) = tls13::traffic_keys(alg, &cats, 32);
     let key: [u8; 32] = key.try_into().unwrap();
     let nonce = tls13::record_nonce(&iv, 0);

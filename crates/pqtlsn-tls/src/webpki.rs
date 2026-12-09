@@ -5,13 +5,14 @@ use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
 use webpki::{EndEntityCert, KeyUsage};
 use x509_parser::prelude::{FromDer, SubjectPublicKeyInfo};
 
-use crate::commitment::sha3_512;
+use pqtlsn_crypto::keccak::sha3_256_parts;
+
 use crate::error::{certificate, Error, Result};
 
 /// Unix timestamp of 2027-03-15T00:00:00Z, Chrome's announced P-256 CA distrust date.
 pub const CHROME_P256_CA_SUNSET_UNIX: u64 = 1_805_068_800;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum P256CaPolicy {
     /// Enforce Chrome parity: P-256 CA keys become fatal at `CHROME_P256_CA_SUNSET_UNIX`.
     ChromeSunset2027,
@@ -27,14 +28,13 @@ impl Default for P256CaPolicy {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+/// What a successful verification found about the path.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CertificateChainReport {
-    #[serde(with = "hex::serde")]
-    pub cert_chain_sha3_512: Vec<u8>,
     pub chain_len: usize,
     pub verified_intermediate_count: usize,
-    #[serde(with = "hex::serde")]
-    pub trust_anchor_spki_sha3_512: Vec<u8>,
+    /// SHA3-256 of the trust anchor's SubjectPublicKeyInfo.
+    pub trust_anchor_spki_sha3_256: [u8; 32],
     pub p256_ca_key_in_verified_path: bool,
     pub policy: P256CaPolicy,
     pub verified_at_unix: u64,
@@ -82,36 +82,14 @@ pub enum Roots {
     Custom(Vec<Vec<u8>>),
 }
 
-/// Verify the server's exact transmitted chain to Mozilla WebPKI roots, its SAN for `hostname`,
-/// and its TLS 1.3 `CertificateVerify` signature over `signed_content`.
+/// Verify the server's exact transmitted chain to `roots`, its SAN for `hostname`, and its TLS 1.3
+/// `CertificateVerify` signature over `signed_content`.
 ///
 /// `rustls-webpki` performs validity-time, chain-signature, basic-constraints, serverAuth EKU,
 /// intermediate EKU chaining, and name-constraints processing. The additional sunset pass inspects
 /// the actual verified path returned by webpki, not merely the transmitted certificates.
-pub fn verify_server_certificate(
-    hostname: &str,
-    chain: &[Vec<u8>],
-    signature_scheme: u16,
-    signature: &[u8],
-    signed_content: &[u8],
-    now_unix: u64,
-    policy: P256CaPolicy,
-) -> Result<CertificateChainReport> {
-    verify_server_certificate_with_roots(
-        hostname,
-        chain,
-        signature_scheme,
-        signature,
-        signed_content,
-        now_unix,
-        policy,
-        &Roots::Mozilla,
-    )
-}
-
-/// [`verify_server_certificate`] against an explicit set of trust anchors.
 #[allow(clippy::too_many_arguments)]
-pub fn verify_server_certificate_with_roots(
+pub fn verify_server_certificate(
     hostname: &str,
     chain: &[Vec<u8>],
     signature_scheme: u16,
@@ -200,17 +178,10 @@ pub fn verify_server_certificate_with_roots(
         )));
     }
 
-    let concatenated: Vec<u8> = chain.concat();
-    let chain_hash = sha3_512(&[b"pqtlsn cert chain v1", &concatenated]);
-    let root_hash = sha3_512(&[
-        b"pqtlsn trust anchor spki v1",
-        path.anchor().subject_public_key_info.as_ref(),
-    ]);
     Ok(CertificateChainReport {
-        cert_chain_sha3_512: chain_hash.to_vec(),
         chain_len: chain.len(),
         verified_intermediate_count,
-        trust_anchor_spki_sha3_512: root_hash.to_vec(),
+        trust_anchor_spki_sha3_256: sha3_256_parts(&[path.anchor().subject_public_key_info.as_ref()]),
         p256_ca_key_in_verified_path: p256_ca,
         policy,
         verified_at_unix: now_unix,

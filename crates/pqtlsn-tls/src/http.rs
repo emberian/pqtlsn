@@ -1,23 +1,11 @@
-//! Minimal strict HTTP/1.1 client over the TLS record stream.
+//! The HTTP/1.1 request the notary client sends, and the completeness check of a response.
+//!
+//! Nobody can read the response before the release, so the prover cannot delimit it by its HTTP
+//! framing: it reads until the server closes (`Connection: close`) or falls silent, and commits to
+//! what arrived. After the release, [`completeness`] says whether the decrypted bytes are one whole
+//! HTTP/1.1 message.
 
-use std::io::{Read, Write};
-
-use crate::client::{TlsConnection, TlsEvent};
 use crate::error::{http, Error, Result};
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HttpExchange {
-    pub request: Vec<u8>,
-    pub response_head: Vec<u8>,
-    pub status_code: u16,
-    pub reason: String,
-    pub headers: Vec<(String, Vec<u8>)>,
-    pub body: Vec<u8>,
-    /// Complete response bytes exactly as reassembled across TLS records. This is plaintext kept in
-    /// memory for parsing only; receipts commit records and disclose selected leaves instead of
-    /// storing this whole value.
-    pub response: Vec<u8>,
-}
 
 fn reject_ctl(label: &str, value: &str) -> Result<()> {
     if value.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
@@ -37,7 +25,6 @@ pub fn build_get_request(host: &str, path: &str, headers: &[(String, String)]) -
     let mut out =
         format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: pqtlsn/0.1\r\nAccept: */*\r\n")
             .into_bytes();
-    let mut host_seen = false;
     for (name, value) in headers {
         if name.is_empty()
             || !name
@@ -48,14 +35,13 @@ pub fn build_get_request(host: &str, path: &str, headers: &[(String, String)]) -
         }
         reject_ctl("HTTP header value", value)?;
         if name.eq_ignore_ascii_case("host") {
-            host_seen = true;
+            return http("the Host header is set from the URL");
         }
         out.extend_from_slice(name.as_bytes());
         out.extend_from_slice(b": ");
         out.extend_from_slice(value.as_bytes());
         out.extend_from_slice(b"\r\n");
     }
-    let _ = host_seen;
     out.extend_from_slice(b"Connection: close\r\n\r\n");
     Ok(out)
 }
@@ -171,81 +157,71 @@ fn decode_chunked(mut input: &[u8]) -> Result<Option<(Vec<u8>, usize)>> {
     }
 }
 
-/// Send one GET request and read a complete HTTP/1.x response.
-pub fn get<S: Read + Write>(
-    conn: &mut TlsConnection<S>,
-    host: &str,
-    path: &str,
-    headers: &[(String, String)],
-    max_response_bytes: usize,
-) -> Result<HttpExchange> {
-    let request = build_get_request(host, path, headers)?;
-    conn.write_application_data(&request)?;
-    let mut response = Vec::new();
-    loop {
-        if response.len() > max_response_bytes {
-            return http("response exceeds caller's byte bound");
-        }
-        if let Some((head_len, code, reason, headers)) = parse_head(&response)? {
-            let body_bytes = &response[head_len..];
-            let complete_body = if is_chunked(&headers) {
-                match decode_chunked(body_bytes)? {
-                    Some((body, _)) => Some(body),
-                    None => None,
-                }
-            } else if let Some(len) = parse_content_length(&headers)? {
-                if body_bytes.len() >= len {
-                    Some(body_bytes[..len].to_vec())
-                } else {
-                    None
-                }
-            } else if code == 204 || code == 304 || (100..200).contains(&code) {
-                Some(Vec::new())
-            } else {
-                None
-            };
-            if let Some(body) = complete_body {
-                return Ok(HttpExchange {
-                    request,
-                    response_head: response[..head_len].to_vec(),
-                    status_code: code,
-                    reason,
-                    headers,
-                    body,
-                    response,
-                });
-            }
-        }
-        match conn.read_event()? {
-            TlsEvent::ApplicationData(bytes) => response.extend_from_slice(&bytes),
-            TlsEvent::CloseNotify | TlsEvent::TransportClosed => {
-                if let Some((head_len, code, reason, headers)) = parse_head(&response)? {
-                    if !is_chunked(&headers) && parse_content_length(&headers)?.is_none() {
-                        return Ok(HttpExchange {
-                            request,
-                            response_head: response[..head_len].to_vec(),
-                            status_code: code,
-                            reason,
-                            headers,
-                            body: response[head_len..].to_vec(),
-                            response,
-                        });
-                    }
-                }
-                let head_preview = String::from_utf8_lossy(&response[..response.len().min(300)])
-                    .replace('\r', "\\r")
-                    .replace('\n', "\\n");
-                let tail: String = response[response.len().saturating_sub(64)..]
-                    .iter()
-                    .map(|b| format!("{b:02x}"))
-                    .collect();
-                return http(format!("connection closed before a complete bounded HTTP response ({} response bytes), head={head_preview}, tail={tail}", response.len()));
-            }
-            TlsEvent::Alert { level, description } => {
-                return http(format!(
-                    "TLS alert during HTTP response: level={level} description={description}"
-                ))
-            }
-        }
+/// Whether a decrypted response is one whole HTTP/1.1 message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Completeness {
+    /// The head and a body delimited by `Content-Length` or the last chunk (or a status that has
+    /// no body); bytes after the message are not allowed.
+    Complete,
+    /// No `Content-Length` and not chunked: the body runs to the end of the connection, so it is
+    /// complete exactly when the record stream ended with `close_notify`.
+    CloseDelimited,
+    /// The head, the declared length or the last chunk is missing.
+    Truncated,
+}
+
+/// [`Completeness`] of `response`. Malformed heads, conflicting lengths and trailing bytes after
+/// a delimited message are errors.
+pub fn completeness(response: &[u8]) -> Result<Completeness> {
+    let Some((head_len, code, _reason, headers)) = parse_head(response)? else {
+        return Ok(Completeness::Truncated);
+    };
+    let body = &response[head_len..];
+    let delimited_len = if is_chunked(&headers) {
+        decode_chunked(body)?.map(|(_, used)| used)
+    } else if let Some(len) = parse_content_length(&headers)? {
+        (body.len() >= len).then_some(len)
+    } else if code == 204 || code == 304 || (100..200).contains(&code) {
+        Some(0)
+    } else {
+        return Ok(Completeness::CloseDelimited);
+    };
+    match delimited_len {
+        None => Ok(Completeness::Truncated),
+        Some(used) if used == body.len() => Ok(Completeness::Complete),
+        Some(_) => http("bytes after the end of the HTTP message"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn requests_are_strict() {
+        let r = build_get_request("example.com", "/a?b", &[("Authorization".into(), "Bearer x".into())]).unwrap();
+        assert_eq!(
+            r,
+            b"GET /a?b HTTP/1.1\r\nHost: example.com\r\nUser-Agent: pqtlsn/0.1\r\nAccept: */*\r\nAuthorization: Bearer x\r\nConnection: close\r\n\r\n"
+        );
+        assert!(build_get_request("example.com", "a", &[]).is_err());
+        assert!(build_get_request("example.com", "/\r\nX: y", &[]).is_err());
+        assert!(build_get_request("example.com", "/", &[("X".into(), "a\r\nY: b".into())]).is_err());
+        assert!(build_get_request("example.com", "/", &[("Bad Name".into(), "v".into())]).is_err());
+        assert!(build_get_request("example.com", "/", &[("host".into(), "evil.test".into())]).is_err());
+    }
+    #[test]
+    fn completeness_is_decided_by_the_framing() {
+        let head = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n";
+        assert_eq!(completeness(&[&head[..], b"hello"].concat()).unwrap(), Completeness::Complete);
+        assert_eq!(completeness(&[&head[..], b"hel"].concat()).unwrap(), Completeness::Truncated);
+        assert!(completeness(&[&head[..], b"hello!"].concat()).is_err());
+        assert_eq!(completeness(b"HTTP/1.1 200 OK\r\nContent-Le").unwrap(), Completeness::Truncated);
+        let chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
+        assert_eq!(completeness(chunked).unwrap(), Completeness::Complete);
+        assert_eq!(completeness(&chunked[..chunked.len() - 5]).unwrap(), Completeness::Truncated);
+        assert_eq!(completeness(b"HTTP/1.1 200 OK\r\n\r\nanything").unwrap(), Completeness::CloseDelimited);
+        assert_eq!(completeness(b"HTTP/1.1 204 No Content\r\n\r\n").unwrap(), Completeness::Complete);
+        assert!(completeness(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\nx").is_err());
     }
 }

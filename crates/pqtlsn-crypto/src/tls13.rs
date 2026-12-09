@@ -27,6 +27,16 @@ impl NamedGroup {
         }
     }
 
+    /// The IANA name.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::MlKem768 => "MLKEM768",
+            Self::MlKem1024 => "MLKEM1024",
+            Self::X25519MlKem768 => "X25519MLKEM768",
+        }
+    }
+
     #[must_use]
     pub const fn from_id(id: u16) -> Option<Self> {
         match id {
@@ -96,6 +106,15 @@ impl CipherSuite {
         match self {
             Self::Aes256GcmSha384 => 0x1302,
             Self::ChaCha20Poly1305Sha256 => 0x1303,
+        }
+    }
+
+    /// The IANA name.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Aes256GcmSha384 => "TLS_AES_256_GCM_SHA384",
+            Self::ChaCha20Poly1305Sha256 => "TLS_CHACHA20_POLY1305_SHA256",
         }
     }
 
@@ -178,6 +197,15 @@ pub fn traffic_keys(alg: HashAlg, traffic_secret: &[u8], key_len: usize) -> (Vec
     let key = hkdf_expand_label(alg, traffic_secret, "key", b"", key_len);
     let iv: [u8; 12] = hkdf_expand_label(alg, traffic_secret, "iv", b"", 12).try_into().unwrap();
     (key, iv)
+}
+
+/// `(write_key, write_iv)` of a traffic secret for `suite` (both suites have 32-byte keys).
+#[must_use]
+pub fn record_keys(suite: CipherSuite, traffic_secret: &[u8]) -> ([u8; 32], [u8; 12]) {
+    let (mut key, iv) = traffic_keys(suite.hash(), traffic_secret, crate::aead::KEY_LEN);
+    let out: [u8; 32] = key[..].try_into().expect("32-byte key");
+    zeroize::Zeroize::zeroize(&mut key);
+    (out, iv)
 }
 
 /// `finished_key` of a handshake traffic secret.

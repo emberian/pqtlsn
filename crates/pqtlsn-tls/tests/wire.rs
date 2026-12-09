@@ -1,9 +1,9 @@
-use pqtlsn_tls::client::build_client_hello;
-use pqtlsn_tls::groups::NamedGroup;
+use pqtlsn_crypto::tls13::{CipherSuite, NamedGroup};
+use pqtlsn_tls::flight::build_client_hello;
 use pqtlsn_tls::wire::{parse_extension_list, Cursor};
 
 fn ch_body() -> Vec<u8> {
-    let share = vec![7u8; NamedGroup::MlKem1024.client_key_share_len()];
+    let share = vec![7u8; NamedGroup::MlKem1024.client_share_len()];
     let random = [3u8; 32];
     let msg = build_client_hello(
         "example.com",
@@ -12,6 +12,7 @@ fn ch_body() -> Vec<u8> {
         &random,
         &[9u8; 32],
         &[b"http/1.1".to_vec()],
+        &[CipherSuite::Aes256GcmSha384, CipherSuite::ChaCha20Poly1305Sha256],
     )
     .unwrap();
     assert_eq!(msg[0], 1);
@@ -29,9 +30,7 @@ fn client_hello_is_exactly_one_group_and_one_matching_share() {
     let sid_len = r.u8().unwrap() as usize;
     r.take(sid_len).unwrap();
     let suites = r.vec16().unwrap();
-    assert!(suites.windows(2).any(|w| w == [0x13, 0x02]));
-    assert!(suites.windows(2).any(|w| w == [0x13, 0x03]));
-    assert!(suites.windows(2).any(|w| w == [0x13, 0x01]));
+    assert_eq!(suites, [0x13, 0x02, 0x13, 0x03]);
     assert_eq!(r.vec8().unwrap(), &[0]);
     let exts = r.vec16().unwrap().to_vec();
     assert!(r.finish().is_ok());
@@ -54,7 +53,7 @@ fn client_hello_is_exactly_one_group_and_one_matching_share() {
             let entries = s.vec16().unwrap();
             assert_eq!(&entries[..2], &0x0202u16.to_be_bytes());
             let share_len = u16::from_be_bytes(entries[2..4].try_into().unwrap()) as usize;
-            assert_eq!(share_len, NamedGroup::MlKem1024.client_key_share_len());
+            assert_eq!(share_len, NamedGroup::MlKem1024.client_share_len());
             assert_eq!(entries.len(), 4 + share_len);
         }
     }
@@ -63,10 +62,10 @@ fn client_hello_is_exactly_one_group_and_one_matching_share() {
 
 #[test]
 fn hybrid_rfc10024_wire_lengths_are_exact() {
-    assert_eq!(NamedGroup::X25519MlKem768.client_key_share_len(), 1184 + 32);
-    assert_eq!(NamedGroup::X25519MlKem768.server_key_share_len(), 1088 + 32);
-    assert_eq!(NamedGroup::MlKem1024.client_key_share_len(), 1568);
-    assert_eq!(NamedGroup::MlKem1024.server_key_share_len(), 1568);
-    assert_eq!(NamedGroup::X25519MlKem768.code(), 0x11ec);
-    assert_eq!(NamedGroup::MlKem1024.code(), 0x0202);
+    assert_eq!(NamedGroup::X25519MlKem768.client_share_len(), 1184 + 32);
+    assert_eq!(NamedGroup::X25519MlKem768.server_share_len(), 1088 + 32);
+    assert_eq!(NamedGroup::MlKem1024.client_share_len(), 1568);
+    assert_eq!(NamedGroup::MlKem1024.server_share_len(), 1568);
+    assert_eq!(NamedGroup::X25519MlKem768.id(), 0x11ec);
+    assert_eq!(NamedGroup::MlKem1024.id(), 0x0202);
 }

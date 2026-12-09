@@ -1,6 +1,6 @@
 use core::fmt;
 
-/// Errors produced by the TLS wire, certificate, HTTP, and receipt layers.
+/// Errors produced by the TLS wire, handshake, certificate and HTTP layers.
 #[derive(Debug)]
 pub enum Error {
     Io(std::io::Error),
@@ -10,8 +10,6 @@ pub enum Error {
     Certificate(String),
     Policy(String),
     Http(String),
-    Receipt(String),
-    Mpc(String),
 }
 
 impl fmt::Display for Error {
@@ -24,8 +22,6 @@ impl fmt::Display for Error {
             Self::Certificate(e) => write!(f, "certificate error: {e}"),
             Self::Policy(e) => write!(f, "certificate policy error: {e}"),
             Self::Http(e) => write!(f, "HTTP error: {e}"),
-            Self::Receipt(e) => write!(f, "receipt error: {e}"),
-            Self::Mpc(e) => write!(f, "MPC error: {e}"),
         }
     }
 }
@@ -48,10 +44,6 @@ pub(crate) fn handshake<T>(why: impl Into<String>) -> Result<T> {
     Err(Error::Handshake(why.into()))
 }
 
-pub(crate) fn crypto<T>(why: impl Into<String>) -> Result<T> {
-    Err(Error::Crypto(why.into()))
-}
-
 pub(crate) fn certificate<T>(why: impl Into<String>) -> Result<T> {
     Err(Error::Certificate(why.into()))
 }
@@ -60,6 +52,3 @@ pub(crate) fn http<T>(why: impl Into<String>) -> Result<T> {
     Err(Error::Http(why.into()))
 }
 
-pub(crate) fn receipt<T>(why: impl Into<String>) -> Result<T> {
-    Err(Error::Receipt(why.into()))
-}

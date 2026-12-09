@@ -30,7 +30,7 @@ fn two_of_three_quorum_with_deferred_decryption() {
     let n = r.unwrap();
     assert_eq!(seen.request, REQUEST);
     assert_eq!(n.release.rejected_seats, vec![2]);
-    assert_eq!(n.release.receipts.len(), 3);
+    assert_eq!(n.release.signatures.len(), 3);
     verify_release(&session.seat_keys(), 2, &n.release).unwrap();
     assert_eq!(n.release.server_application_traffic_secret, seen.sats);
     assert_eq!(n.response_plaintext, RESPONSE);

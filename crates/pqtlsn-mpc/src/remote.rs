@@ -293,7 +293,7 @@ pub fn serve_notary(mut stream: TcpStream, notary: &NotaryConfig, mut hook: impl
             "keygen" => sp.keygen().map(drop),
             "handshake" => sp.handshake(None).map(drop),
             "server-flight" => sp.server_flight(None).map(drop),
-            "application-keys" => sp.application_keys(),
+            "application-keys" => sp.application_keys().map(drop),
             "request" => decode_request(args).and_then(|(text, ranges)| sp.encrypt_request(&text, &ranges).map(drop)),
             "response" => sp.response(None).map(drop),
             _ => {

@@ -12,9 +12,9 @@ use pqtlsn_mpc::clear::ClearEngine;
 use pqtlsn_mpc::error::{Check, MpcError};
 use pqtlsn_mpc::party::Fault;
 use pqtlsn_mpc::session::{Config, HandshakeEngine, Mode, Session};
-use pqtlsn_tls::client::build_client_hello_with_suites;
+use pqtlsn_tls::flight::{build_client_hello, FlightReader};
+use pqtlsn_tls::record::{read_record, write_plain_record};
 use pqtlsn_tls::wire::*;
-use pqtlsn_tls::NamedGroup as TlsGroup;
 
 const REQUEST: &[u8] = b"GET / HTTP/1.1\r\nHost: notary.test\r\nConnection: close\r\n\r\n";
 
@@ -28,7 +28,7 @@ fn cfg(group: NamedGroup) -> Config {
 fn hellos(group: NamedGroup, share: &[u8]) -> (Vec<u8>, Vec<u8>) {
     let mut prg = Prg::from_os();
     let sid = prg.seed();
-    let ch = build_client_hello_with_suites(HOST, TlsGroup::from_mpc(group), share, &prg.seed(), &sid, &[b"http/1.1".to_vec()], &[0x1303]).unwrap();
+    let ch = build_client_hello(HOST, group, share, &prg.seed(), &sid, &[b"http/1.1".to_vec()], &[CipherSuite::ChaCha20Poly1305Sha256]).unwrap();
     let kx = common::server_key_exchange(group, share, &mut prg);
     let mut body = vec![3, 3];
     body.extend_from_slice(&prg.seed());
@@ -131,17 +131,25 @@ fn a_certificate_for_another_name_is_refused() {
 }
 
 /// Without the FO re-encryption, a ServerHello whose ciphertext is not the one the server keyed
-/// from is not rejected inside the MPC: it yields handshake secrets unrelated to the server's,
-/// and the server flight then fails to verify at every party.
+/// from is not rejected inside the MPC: it yields handshake secrets unrelated to the server's, so
+/// the first flight record does not open under the opened SHTS and the session ends there, with
+/// the key share consumed and nothing sent to the server.
 #[test]
 fn a_tampered_ciphertext_ends_in_a_refused_flight() {
-    flight_refused(ServerFault::CorruptCiphertext);
+    let _g = serial();
+    let (pki, policy) = test_pki();
+    let mut session = Session::unprepared(cfg(NamedGroup::MlKem768), policy).unwrap();
+    session.setup().unwrap();
+    let (r, seen) = run_against_test_server(&mut session, pki, ServerFault::CorruptCiphertext, REQUEST, &[]);
+    assert_eq!(r.unwrap_err(), MpcError::Tls("cryptographic error: record authentication failed".into()));
+    assert!(!seen.client_finished_ok && seen.request.is_empty());
+    assert!(session.key_consumed_everywhere());
 }
 
-/// The prover shows the seat a different encrypted flight than it holds itself: caught before
-/// the handshake traffic secrets open.
+/// The prover shows the seat a different encrypted flight than it holds itself: caught by the
+/// relay's digest comparison, before the seat verifies anything.
 #[test]
-fn a_flight_shown_differently_to_the_seat_is_refused_before_opening() {
+fn a_flight_shown_differently_to_the_seat_is_refused() {
     let _g = serial();
     let (pki, policy) = test_pki();
     let mut session = Session::unprepared(cfg(NamedGroup::MlKem768), policy).unwrap();
@@ -153,19 +161,22 @@ fn a_flight_shown_differently_to_the_seat_is_refused_before_opening() {
     let share = session.client_key_share().unwrap();
     let mut prg = Prg::from_os();
     let sid = prg.seed();
-    let ch = build_client_hello_with_suites(HOST, TlsGroup::from_mpc(group), &share, &prg.seed(), &sid, &[b"http/1.1".to_vec()], &[0x1303]).unwrap();
-    pqtlsn_tls::client::write_plain_record(&mut stream, CONTENT_HANDSHAKE, &ch).unwrap();
-    let sh = pqtlsn_tls::client::read_record(&mut stream).unwrap().payload;
-    session.handshake(&ch, &sh).unwrap();
+    let ch = build_client_hello(HOST, group, &share, &prg.seed(), &sid, &[b"http/1.1".to_vec()], &[CipherSuite::ChaCha20Poly1305Sha256]).unwrap();
+    write_plain_record(&mut stream, CONTENT_HANDSHAKE, &ch).unwrap();
+    let sh = read_record(&mut stream).unwrap().payload;
+    let secrets = session.handshake(&ch, &sh).unwrap();
+    let mut reader = FlightReader::new(CipherSuite::ChaCha20Poly1305Sha256, &secrets.server);
     let mut flight = Vec::new();
-    for _ in 0..3 {
-        flight.push(pqtlsn_tls::client::read_record(&mut stream).unwrap().encode());
+    while !reader.finished() {
+        let r = read_record(&mut stream).unwrap();
+        reader.push_record(&r).unwrap();
+        flight.push(r.encode());
     }
     session.parties[0].party.fault = Fault::RelayTamper;
     let phases = session.phases.len();
     assert!(matches!(session.server_flight(&flight).unwrap_err(), MpcError::Cheat { check: Check::Broadcast, .. }));
     assert_eq!(session.last_errors[1], Some(MpcError::Cheat { check: Check::Broadcast, peer: Some(0) }));
-    // The opening stage never ran: the failed phase moved no more than the relay's two rounds.
+    // The failed phase moved no more than the relay's two rounds.
     assert!(session.phases[phases].traffic.rounds <= 2);
     drop(stream);
     let _ = server.join();

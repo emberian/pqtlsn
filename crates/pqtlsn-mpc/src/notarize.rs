@@ -1,33 +1,74 @@
 //! Drive a [`HandshakeEngine`] through one TLS 1.3 connection to a real server.
 //!
-//! The prover owns the socket. It never holds a key that could decrypt server traffic before the
-//! notary releases it:
+//! The prover owns the socket. It never holds a key that could decrypt server application data
+//! before the notary releases it:
 //!
 //! 1. `ClientHello` with the engine's key share, offering exactly the engine's group and suite;
-//! 2. `ServerHello`, then both hellos to the engine (each party checks the binding and runs the
-//!    one decapsulation);
-//! 3. the encrypted server flight, read without decrypting until the server falls silent, to the
-//!    engine, which opens the handshake traffic secrets only after every party holds it and then
-//!    verifies it at every party;
-//! 4. the client `Finished` under the opened `CHTS`; application keys inside the engine;
+//! 2. `ServerHello`, then both hellos to the engine: each party checks the binding, runs the one
+//!    decapsulation, and the handshake traffic secrets `CHTS` and `SHTS` open to every party (the
+//!    master secret stays shared);
+//! 3. the encrypted server flight, read until a server `Finished` has been decrypted under `SHTS`
+//!    ([`FlightReader`]), to the engine, which relays exactly those records to every party, and
+//!    every party verifies them itself;
+//! 4. the client `Finished` under `CHTS`; application keys inside the engine;
 //! 5. the request record from the engine; the response records read until the server closes,
 //!    committed through the engine before anyone can read them;
 //! 6. the statement, the quorum's signatures, the released `SATS_0`, and only then decryption.
 //!
-//! The flight cannot be delimited without the keys, so step 3 ends when no byte arrives for
-//! [`Timing::flight_idle`]. Ending it early makes every party refuse the flight; the key share
-//! is already spent, so a retry is a new session.
+//! # Where the server flight ends, and why `SHTS` may open before it arrives
+//!
+//! The flight (`EncryptedExtensions`, `Certificate`, `CertificateVerify`, `Finished`) carries no
+//! plaintext length: it ends with the record that completes the server `Finished`, which only a
+//! holder of `SHTS` can find. So `SHTS` opens at the end of the handshake stage, the prover reads
+//! until a `Finished` decrypts, and completion is a fact of the protocol, not a guess from silence.
+//! A slow or split flight is read to its end however it is paced.
+//!
+//! DiStefano (Celi et al., ePrint 2023/1063, section 4.1) does the opposite: the client forwards
+//! the encrypted flight, with a commitment to its `SHTS` share, before the verifier discloses its
+//! own share, "to make AES-GCM act as a committing cipher from the perspective of V". There the
+//! verifier does not see the certificate (the server's identity is hidden behind a ring signature)
+//! and so relies on the server `Finished`, which anyone holding `SHTS` can compute. Its Appendix I
+//! shows the attack on a verifier that checks neither `CertificateVerify` nor the certificate,
+//! and names the remedy: "require that V learns the identity of S and the SCV value, allowing V to
+//! authenticate S".
+//!
+//! Here every party applies that remedy ([`crate::session`]): it verifies the chain for the name in
+//! its own [`pqtlsn_tls::flight::FlightPolicy`], and `CertificateVerify` over
+//! `Hash(ClientHello .. Certificate)`, where it checked the `ClientHello` carries the fresh key
+//! share it helped generate and decapsulated the ciphertext in the `ServerHello` itself. Assume the
+//! server's certificate key is not the prover's, EUF-CMA of the certificate's signature scheme,
+//! and collision resistance of the transcript hash. A prover that knows `SHTS` can encrypt any
+//! records under it, but it cannot make a party accept a `CertificateVerify` for another
+//! `EncryptedExtensions`, `Certificate` or hellos, because those are inside the signed transcript
+//! and the share in it is fresh. What `SHTS` gives the prover is:
+//!
+//! * replacing the signature by another valid signature on the same transcript (a malleable scheme
+//!   such as ECDSA) and recomputing `Finished`. That changes the handshake hash, so the application
+//!   secrets the parties derive differ from the server's: the server cannot read the request and no
+//!   response record opens under the released secret. The committed-before-open order prevented
+//!   this one; now it is a denial of service;
+//! * dropping or truncating the flight, which makes every party refuse. That is also a denial of
+//!   service, which a prover can always cause.
+//!
+//! The response is protected by `SATS_0`, derived from the master secret, never from `SHTS` (RFC
+//! 8446 section 7.1; DiStefano Appendix C.1: "the eventual application traffic secrets are
+//! independent of the handshake-encryption traffic keys"), and it stays committed before release.
+//! A failed attempt still consumes the key share at every party, as any failure after the
+//! decapsulation does.
+//!
+//! The response has no such marker either: it is read until the server closes (the request says
+//! `Connection: close`) or falls silent for [`Timing::response_idle`]. Ending early commits to a
+//! truncated response; it does not fail the session.
 
 use crate::error::{MpcError, Result};
 use crate::quorum::{Release, Statement};
-use crate::session::{FlightOutcome, HandshakeEngine};
+use crate::session::{FlightOutcome, HandshakeEngine, HandshakeSecrets};
 use pqtlsn_crypto::rng::Prg;
-use pqtlsn_tls::aead::RecordAead;
-use pqtlsn_tls::client::{build_client_hello_with_suites, open_record, read_record, seal_record, write_plain_record};
-use pqtlsn_tls::key_schedule::{finished_verify_data, TrafficKeys};
+use pqtlsn_crypto::tls13::{self, CipherSuite};
+use pqtlsn_tls::flight::{build_client_hello, FlightReader};
+use pqtlsn_tls::record::{parse_record, read_record, write_plain_record, RecordKeys};
 use pqtlsn_tls::wire::*;
-use pqtlsn_tls::{CipherSuite as TlsSuite, NamedGroup as TlsGroup};
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write};
 use std::net::TcpStream;
 use std::ops::Range;
 use std::time::Duration;
@@ -35,17 +76,16 @@ use std::time::Duration;
 /// Read timeouts of the driver.
 #[derive(Clone, Copy, Debug)]
 pub struct Timing {
-    /// Waiting for the server's first byte of a flight or response.
+    /// Waiting for the server's next byte during the handshake, and for the first byte of the
+    /// response.
     pub first_byte: Duration,
-    /// Silence after which the encrypted server flight is taken to be complete.
-    pub flight_idle: Duration,
     /// Silence after which the response is taken to be complete (if the server does not close).
     pub response_idle: Duration,
 }
 
 impl Default for Timing {
     fn default() -> Self {
-        Self { first_byte: Duration::from_secs(20), flight_idle: Duration::from_millis(400), response_idle: Duration::from_secs(3) }
+        Self { first_byte: Duration::from_secs(20), response_idle: Duration::from_secs(3) }
     }
 }
 
@@ -54,39 +94,35 @@ impl Default for Timing {
 pub struct Notarized {
     pub client_hello: Vec<u8>,
     pub server_hello: Vec<u8>,
+    pub secrets: HandshakeSecrets,
     pub flight: FlightOutcome,
+    /// The encrypted flight records as received and relayed.
+    pub flight_records: Vec<Vec<u8>>,
     pub request_records: Vec<Vec<u8>>,
     pub response_records: Vec<Vec<u8>>,
     pub statement: Statement,
     pub release: Release,
     /// The server's application data, decrypted after the release.
     pub response_plaintext: Vec<u8>,
+    /// Whether the committed records end with the server's `close_notify`.
+    pub response_close_notify: bool,
 }
 
 fn tls(e: pqtlsn_tls::Error) -> MpcError {
     MpcError::Tls(e.to_string())
 }
 
-fn timed_out(e: &std::io::Error) -> bool {
-    matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
+fn io(_: std::io::Error) -> MpcError {
+    MpcError::Malformed("socket")
 }
 
 /// Whether a byte arrives within `wait`; `Ok(false)` on silence or a closed connection.
-fn more_within(stream: &TcpStream, wait: Duration) -> Result<bool> {
-    stream.set_read_timeout(Some(wait)).map_err(|_| MpcError::Malformed("socket"))?;
+fn more_within(stream: &TcpStream, wait: Duration, restore: Duration) -> Result<bool> {
+    stream.set_read_timeout(Some(wait)).map_err(io)?;
     let mut b = [0u8; 1];
     let r = stream.peek(&mut b);
-    stream.set_read_timeout(Some(Duration::from_secs(20))).map_err(|_| MpcError::Malformed("socket"))?;
-    match r {
-        Ok(0) => Ok(false),
-        Ok(_) => Ok(true),
-        Err(e) if timed_out(&e) => Ok(false),
-        Err(_) => Ok(false),
-    }
-}
-
-fn raw(record: &Record) -> Vec<u8> {
-    record.encode()
+    stream.set_read_timeout(Some(restore)).map_err(io)?;
+    Ok(matches!(r, Ok(n) if n > 0))
 }
 
 /// Run one notarized request. `private` ranges of `request` never leave the prover in the clear.
@@ -98,14 +134,13 @@ pub fn notarize(
     private: &[Range<usize>],
     timing: Timing,
 ) -> Result<Notarized> {
-    let group = TlsGroup::from_mpc(engine.group());
-    let suite = TlsSuite::from_mpc(engine.suite());
+    let (group, suite) = (engine.group(), engine.suite());
+    stream.set_read_timeout(Some(timing.first_byte)).map_err(io)?;
     let mut prg = Prg::from_os();
     let random: [u8; 32] = prg.seed();
     let session_id = prg.seed();
     let share = engine.client_key_share()?;
-    let client_hello = build_client_hello_with_suites(server_name, group, &share, &random, &session_id, &[b"http/1.1".to_vec()], &[suite.code()])
-        .map_err(tls)?;
+    let client_hello = build_client_hello(server_name, group, &share, &random, &session_id, &[b"http/1.1".to_vec()], &[suite]).map_err(tls)?;
     write_plain_record(stream, CONTENT_HANDSHAKE, &client_hello).map_err(tls)?;
 
     let mut clear = HandshakeReassembler::default();
@@ -125,83 +160,107 @@ pub fn notarize(
     if clear.buffered_bytes() != 0 {
         return Err(MpcError::Malformed("plaintext handshake bytes after ServerHello"));
     }
-    engine.handshake(&client_hello, &server_hello)?;
+    let secrets = engine.handshake(&client_hello, &server_hello)?;
 
-    // The encrypted flight, as received, without decrypting.
-    let mut flight_records = vec![raw(&read_record(stream).map_err(tls)?)];
-    while more_within(stream, timing.flight_idle)? {
-        flight_records.push(raw(&read_record(stream).map_err(tls)?));
+    // The encrypted flight, as received, through the record that completes the server Finished.
+    let mut reader = FlightReader::new(suite, &secrets.server);
+    let mut flight_records = Vec::new();
+    while !reader.finished() {
+        let record = read_record(stream).map_err(tls)?;
+        reader.push_record(&record).map_err(tls)?;
+        flight_records.push(record.encode());
     }
     let flight = engine.server_flight(&flight_records)?;
 
     // Client Finished under the opened CHTS.
-    let chts = TrafficKeys::new(suite, flight.secrets.client.clone()).map_err(tls)?;
-    let verify = finished_verify_data(suite, &flight.secrets.client, &flight.transcript).map_err(tls)?;
-    let fin = seal_record(&RecordAead::new(suite, &chts.key).map_err(tls)?, &chts.iv, 0, CONTENT_HANDSHAKE, &handshake_message(HS_FINISHED, &verify))
-        .map_err(tls)?;
+    let alg = suite.hash();
+    let verify = tls13::finished_verify_data(alg, &secrets.client, &alg.hash(&flight.transcript));
+    let fin = RecordKeys::new(suite, &secrets.client).seal(0, CONTENT_HANDSHAKE, &handshake_message(HS_FINISHED, &verify)).map_err(tls)?;
     write_plain_record(stream, CONTENT_CHANGE_CIPHER_SPEC, &[1]).map_err(tls)?;
-    std::io::Write::write_all(stream, &fin.encode()).map_err(|_| MpcError::Malformed("socket"))?;
+    stream.write_all(&fin.encode()).map_err(io)?;
 
-    engine.application_keys()?;
+    let sats_commitment = engine.application_keys()?;
     let request_record = engine.encrypt_request(request, private)?;
-    std::io::Write::write_all(stream, &request_record).map_err(|_| MpcError::Malformed("socket"))?;
+    stream.write_all(&request_record).map_err(io)?;
 
-    // The response, as ciphertext, until the server closes or falls silent.
+    // The response, as ciphertext, until the server closes or falls silent. Only protected
+    // records belong to it; anything else (a plaintext alert) ends it.
     let mut response_records = Vec::new();
-    if more_within(stream, timing.first_byte)? {
+    if more_within(stream, timing.first_byte, timing.first_byte)? {
         loop {
             match read_record(stream) {
-                Ok(r) => response_records.push(raw(&r)),
+                Ok(r) if r.header.content_type == CONTENT_APPLICATION_DATA => response_records.push(r.encode()),
+                Ok(_) => break,
                 Err(pqtlsn_tls::Error::Io(e)) if e.kind() == ErrorKind::UnexpectedEof => break,
                 Err(e) => return Err(tls(e)),
             }
-            if !more_within(stream, timing.response_idle)? {
+            if !more_within(stream, timing.response_idle, timing.first_byte)? {
                 break;
             }
         }
     }
     let resp_commit = engine.response(&response_records)?;
     let statement = Statement {
-        group: engine.group(),
-        suite: engine.suite(),
+        group,
+        suite,
+        time_unix: crate::quorum::unix_now(),
+        server_name: server_name.to_string(),
+        hello_hash: flight.hello_hash.clone(),
+        handshake_hash: flight.handshake_hash.clone(),
+        server_handshake_traffic_secret: secrets.server.clone(),
         server_cert_digest: flight.server_cert_digest,
         req_commit: engine.request_commitment(),
         resp_ciphertext_commit: resp_commit,
+        sats_commitment,
     };
     let release = engine.commit_and_release(&statement)?;
-    let response_plaintext = decrypt_response(suite, &release.server_application_traffic_secret, &response_records)?;
+    let opened = decrypt_response(suite, &release.server_application_traffic_secret, &response_records)?;
     Ok(Notarized {
         client_hello,
         server_hello,
+        secrets,
         flight,
+        flight_records,
         request_records: vec![request_record],
         response_records,
         statement,
         release,
-        response_plaintext,
+        response_plaintext: opened.plaintext,
+        response_close_notify: opened.close_notify,
     })
 }
 
-/// Decrypt committed server application records with the released secret: application data is
-/// concatenated, post-handshake `NewSessionTicket`s are skipped, `close_notify` ends the stream.
-pub fn decrypt_response(suite: TlsSuite, sats: &[u8], records: &[Vec<u8>]) -> Result<Vec<u8>> {
-    let keys = TrafficKeys::new(suite, sats.to_vec()).map_err(tls)?;
-    let aead = RecordAead::new(suite, &keys.key).map_err(tls)?;
-    let mut seq = 0u64;
-    let mut out = Vec::new();
-    for raw in records {
-        let record = pqtlsn_tls::flight::parse_record(raw).map_err(tls)?;
-        if record.header.content_type == CONTENT_CHANGE_CIPHER_SPEC {
-            continue;
-        }
-        let (content, ty) = open_record(&aead, &keys.iv, seq, &record).map_err(|_| MpcError::Refused("a committed response record does not decrypt"))?;
-        seq += 1;
+/// The committed response records, opened.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpenedResponse {
+    /// The application data, concatenated.
+    pub plaintext: Vec<u8>,
+    /// Whether the last record is the server's `close_notify` alert: the only cryptographic end
+    /// of a TLS 1.3 stream (RFC 8446 section 6.1). Without it the records may be a prefix of what
+    /// the server sent.
+    pub close_notify: bool,
+}
+
+/// Decrypt committed server application records with the released secret. Record `i` has
+/// sequence number `i`; every record must open. Application data is concatenated, post-handshake
+/// `NewSessionTicket`s are skipped, and an alert must be the last record.
+pub fn decrypt_response(suite: CipherSuite, sats: &[u8], records: &[Vec<u8>]) -> Result<OpenedResponse> {
+    if sats.len() != suite.hash().out_len() {
+        return Err(MpcError::Malformed("server application traffic secret"));
+    }
+    let keys = RecordKeys::new(suite, sats);
+    let mut plaintext = Vec::new();
+    let mut close_notify = false;
+    for (seq, raw) in records.iter().enumerate() {
+        let record = parse_record(raw).map_err(tls)?;
+        let (content, ty) = keys.open(seq as u64, &record).map_err(|_| MpcError::Refused("a committed response record does not decrypt"))?;
         match ty {
-            CONTENT_APPLICATION_DATA => out.extend_from_slice(&content),
+            CONTENT_APPLICATION_DATA => plaintext.extend_from_slice(&content),
             CONTENT_HANDSHAKE => {}
-            CONTENT_ALERT => break,
+            CONTENT_ALERT if seq + 1 == records.len() => close_notify = content == [1, 0],
+            CONTENT_ALERT => return Err(MpcError::Malformed("records after an alert")),
             _ => return Err(MpcError::Malformed("response record type")),
         }
     }
-    Ok(out)
+    Ok(OpenedResponse { plaintext, close_notify })
 }
