@@ -1074,6 +1074,18 @@ impl SessionParty {
                 let app = application_stage(&cfg, &master);
                 g.pregarble(&mut self.party, &app)?;
                 self.ahead.application_id = Some(app.id);
+                // The notary acknowledges the tables it stored, and the prover waits for that
+                // before it sends the ClientHello: otherwise, on a slow uplink, the tables are
+                // still queued in the network when the ServerHello arrives and the handshake's
+                // input labels wait behind them (measured: 19.9 MB at 20 Mbit/s put 7.9 s between
+                // the ServerHello and the client Finished, and the server dropped the connection).
+                if self.party.me() == 0 {
+                    if !self.party.net.recv(1)?.is_empty() {
+                        return Err(MpcError::Malformed("garbling acknowledgement"));
+                    }
+                } else {
+                    self.party.net.send(0, Vec::new())?;
+                }
             }
             None => self.ahead.handshake = Some(stage),
         }
