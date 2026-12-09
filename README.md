@@ -15,7 +15,7 @@ numbers change daily. Do not rely on it for anything of value.**
 
 | Crate | Content |
 |---|---|
-| `pqtlsn-crypto` | ML-KEM-768/1024 (FIPS 203) with additive key-share helpers, ML-DSA-87 (via `fips204`), SHA-2, SHA-3, HKDF, the RFC 8446 key schedule, ChaCha20-Poly1305, AES-GCM, X25519 and Wei25519, base OT from ML-KEM-1024, OT extension |
+| `pqtlsn-crypto` | ML-KEM-768/1024 (FIPS 203) with additive key-share helpers, ML-DSA-87 (via `fips204`), SHA-2, SHA-3, HKDF, the RFC 8446 key schedule, ChaCha20-Poly1305, AES-GCM, X25519 and Wei25519, Masny-Rindal base OT over ML-KEM-1024's K-PKE, OT extension |
 | `pqtlsn-mpc` | The shared TLS client: key generation, decapsulation and key schedule on shares, request encryption with prover-private bytes, deferred release, receipts. Two evaluation engines behind one trait (below) |
 | `pqtlsn-tls` | A TLS 1.3 client (records, handshake messages, WebPKI verification, HTTP/1.1) that drives an engine |
 | `pqtlsn-cli` | `pqtlsn probe`, `notarize-2pc`, `notarize-quorum`, `verify` |
@@ -40,8 +40,13 @@ measurements.
 
 - Skipping the Fujisaki-Okamoto re-encryption for a single-use key rests on the line of work showing that
   TLS 1.3 needs only security against one decapsulation query (Huguenin-Dumittan and Vaudenay 2022; Jiang,
-  Ma, Zhang 2023). It is sound only because the ciphertext is hashed into the key schedule, so every party
-  here hashes the raw `ClientHello` and `ServerHello` itself. We apply it inside a multi-party computation.
+  Ma, Zhang 2023; Zhou, Jiang, Zhao 2024; Chen et al. 2026). It is sound only because the ciphertext is
+  hashed into the key schedule, so every party here hashes the raw `ClientHello` and `ServerHello`
+  itself, and only once per key: an aborted attempt consumes the key share at every party. We apply it
+  inside a multi-party computation, where it removes the re-encryption, comparison and fallback hash
+  that dominate threshold ML-KEM decapsulation.
+- The key is generated with the exact FIPS 203 noise distribution: the centered-binomial bits are
+  sampled inside the sharing and converted in one garbled stage.
 - Decoding ML-KEM message bits from locally rounded shares is Algorithm 13 of Coron, Gérard, Montoya,
   Zeitoun (ePrint 2021/1314).
 - Opening the handshake traffic secrets so that certificates are verified outside the computation, and
@@ -50,6 +55,25 @@ measurements.
 - *Ticket to Hide* (ePrint 2026/540) is a TLS oracle compatible with post-quantum key agreement that keeps
   key exchange out of the two-party computation; it needs session tickets and Encrypted Client Hello.
   This repository instead shares the ML-KEM decapsulation key and talks to a stock server.
+
+## Measured
+
+The authenticated engine, all parties as threads of one process on one laptop, sealed links, live
+servers, single runs (`pqtlsn notarize-2pc` / `notarize-quorum`, ChaCha20-Poly1305; see the reports
+in the coordination directory for the per-phase tables):
+
+| run | offline (preprocessing) | online | online rounds | total wall |
+|---|---|---|---|---|
+| 2PC, www.google.com, `MLKEM1024` (0x0202) | 3.6 s, 69 MB | 1.13 s, 23.0 MB | 50 | 5.8 s |
+| 2PC, pq.cloudflareresearch.com, `X25519MLKEM768` (0x11EC), redacted `Authorization` | 3.9 s, 70 MB | 1.56 s, 23.1 MB | 58 | 6.6 s |
+| 2-of-3 quorum, www.google.com, `MLKEM1024` | 31.0 s, 697 MB | 5.85 s, 648 MB | 52 | 38.9 s |
+
+These include key generation with the exact FIPS 203 noise (a garbled stage: 0.14 s and 3.4 MB for two
+parties, 1.5 s and 183 MB for four) and the rounded Decode (1,280 AND gates for two parties). Peak
+memory with every party in one process: 3.0 GB (2PC), 6.5 GB (2-of-3).
+
+Our claim, stated narrowly: ML-KEM decapsulation with a secret-shared key, against a stock TLS 1.3
+server, implemented and measured, for two parties and for a `(t, N)` quorum.
 
 ## Known limits
 
