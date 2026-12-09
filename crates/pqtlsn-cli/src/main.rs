@@ -68,6 +68,22 @@ enum Commands {
         disclose_response: bool,
         #[arg(long, default_value = "authenticated")]
         engine: EngineChoice,
+        /// Run the notary in another process (see `notary-serve`) at `host:port` instead of in
+        /// this one.
+        #[arg(long)]
+        notary: Option<String>,
+    },
+    /// Serve as the notary of `notarize-2pc --notary`: one session per connection, in this
+    /// process; verifies each server for the name the prover asks for against the web roots.
+    NotaryServe {
+        #[arg(long)]
+        listen: String,
+        /// Engines to serve (repeatable); default both.
+        #[arg(long)]
+        engine: Vec<EngineChoice>,
+        /// Stop after this many sessions.
+        #[arg(long)]
+        sessions: Option<usize>,
     },
     /// Notarize one HTTPS GET with the prover and `n` notary seats, `t` of which release.
     NotarizeQuorum {
@@ -259,6 +275,7 @@ fn notarize(
     choice: GroupChoice,
     disclose_response: bool,
     engine: Engine,
+    notary: Option<&str>,
 ) -> Result<(), String> {
     let url = parse_https_url(url_text)?;
     let headers = parse_headers(raw_headers)?;
@@ -274,7 +291,16 @@ fn notarize(
     cfg.max_request_len = request.len();
     cfg.engine = engine;
     let started = std::time::Instant::now();
-    let mut session = Session::new(cfg, FlightPolicy::web(url.host.clone(), now_unix())).map_err(|e| e.to_string())?;
+    let policy = FlightPolicy::web(url.host.clone(), now_unix());
+    let mut session = match notary {
+        None => Session::new(cfg, policy).map_err(|e| e.to_string())?,
+        Some(addr) => {
+            let link = std::net::TcpStream::connect(addr).map_err(|e| format!("notary {addr}: {e}"))?;
+            let mut s = pqtlsn_mpc::remote::connect_prover(cfg, policy, link).map_err(|e| e.to_string())?;
+            s.prepare().map_err(|e| e.to_string())?;
+            s
+        }
+    };
     let mut stream = std::net::TcpStream::connect((url.host.as_str(), url.port)).map_err(|e| e.to_string())?;
     stream.set_read_timeout(Some(Duration::from_secs(30))).map_err(|e| e.to_string())?;
     stream.set_nodelay(true).ok();
@@ -306,6 +332,58 @@ fn notarize(
         "response_head": if disclose_response { Some(head) } else { None },
     });
     println!("{}", serde_json::to_string_pretty(&receipt).map_err(|e| e.to_string())?);
+    Ok(())
+}
+
+fn notary_serve(listen: &str, engines: &[EngineChoice], sessions: Option<usize>) -> Result<(), String> {
+    use pqtlsn_mpc::remote::{serve_notary, NotaryConfig};
+    let engines: Vec<Engine> =
+        if engines.is_empty() { vec![Engine::Authenticated, Engine::Asymmetric] } else { engines.iter().map(|e| e.engine()).collect() };
+    let mut seed = [0u8; 32];
+    pqtlsn_crypto::rng::os_random(&mut seed);
+    let notary = NotaryConfig { policy: Box::new(|name| Some(FlightPolicy::web(name.to_string(), now_unix()))), engines, identity_seed: seed };
+    eprintln!("notary key (ML-DSA-87) sha3-256: {}", hex::encode(pqtlsn_crypto::keccak::sha3_256(&notary.public_key())));
+    let listener = std::net::TcpListener::bind(listen).map_err(|e| e.to_string())?;
+    eprintln!("listening on {}", listener.local_addr().map_err(|e| e.to_string())?);
+    let mut served = 0usize;
+    for conn in listener.incoming() {
+        let stream = conn.map_err(|e| e.to_string())?;
+        let started = std::time::Instant::now();
+        let mut online = (0f64, 0u64, 0f64);
+        let r = serve_notary(stream, &notary, |p| {
+            eprintln!(
+                "  {:<18} {:>9.1} ms {:>11} B sent {:>4} rounds, waiting {:>8.1} ms, working {:>8.1} ms",
+                p.name,
+                p.wall.as_secs_f64() * 1e3,
+                p.traffic.bytes,
+                p.traffic.rounds,
+                p.traffic.wait_ns as f64 / 1e6,
+                p.wall.as_secs_f64() * 1e3 - p.traffic.wait_ns as f64 / 1e6
+            );
+            if !matches!(p.name, "links" | "base-ot" | "preprocessing") {
+                online.0 += p.wall.as_secs_f64() * 1e3;
+                online.1 += p.traffic.bytes;
+                online.2 += p.traffic.wait_ns as f64 / 1e6;
+            }
+        });
+        match r {
+            Ok(rep) => eprintln!(
+                "session served ({:?}, group {:#06x}): online {:.1} ms, {} B sent, waiting {:.1} ms; signed: {}; {:.2} s",
+                rep.cfg.engine,
+                rep.cfg.group.id(),
+                online.0,
+                online.1,
+                online.2,
+                rep.signed.is_some(),
+                started.elapsed().as_secs_f64()
+            ),
+            Err(e) => eprintln!("session failed: {e}"),
+        }
+        served += 1;
+        if sessions.is_some_and(|n| served >= n) {
+            break;
+        }
+    }
     Ok(())
 }
 
@@ -397,11 +475,12 @@ fn main() {
     let cli = Cli::parse();
     let result = match cli.command {
         Commands::Probe { host_port } => probe(&host_port),
-        Commands::Notarize2pc { url, redact_header, headers, group, disclose_response, engine } => {
-            notarize(&url, 1, 1, &redact_header, &headers, group, disclose_response, engine.engine())
+        Commands::NotaryServe { listen, engine, sessions } => notary_serve(&listen, &engine, sessions),
+        Commands::Notarize2pc { url, redact_header, headers, group, disclose_response, engine, notary } => {
+            notarize(&url, 1, 1, &redact_header, &headers, group, disclose_response, engine.engine(), notary.as_deref())
         }
         Commands::NotarizeQuorum { t, n, url, redact_header, headers, group, disclose_response } => {
-            notarize(&url, usize::from(n), usize::from(t), &redact_header, &headers, group, disclose_response, Engine::Authenticated)
+            notarize(&url, usize::from(n), usize::from(t), &redact_header, &headers, group, disclose_response, Engine::Authenticated, None)
         }
         Commands::Verify { receipt_json } => verify(&receipt_json),
     };

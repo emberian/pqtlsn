@@ -311,7 +311,8 @@ fn remote_session(engine: SessionEngine) {
     let (pki, policy) = test_pki();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    let notary = NotaryConfig { policy: policy.clone(), engines: vec![SessionEngine::Asymmetric, SessionEngine::Authenticated], identity_seed: [7; 32] };
+    let notary_policy = policy.clone();
+    let notary = NotaryConfig { policy: Box::new(move |name| (name == common::HOST).then(|| notary_policy.clone())), engines: vec![SessionEngine::Asymmetric, SessionEngine::Authenticated], identity_seed: [7; 32] };
     let notary_key = notary.public_key();
     let server = std::thread::spawn(move || {
         let (stream, _) = listener.accept().unwrap();

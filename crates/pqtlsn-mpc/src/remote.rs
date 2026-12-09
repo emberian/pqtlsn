@@ -132,6 +132,7 @@ fn session_id(cfg: &[u8], prover_nonce: &[u8], notary_nonce: &[u8]) -> [u8; 32] 
 
 /// The prover's side: hello over `stream`, then a [`Session`] driving the notary at the other end.
 pub fn connect_prover(cfg: Config, policy: FlightPolicy, mut stream: TcpStream) -> Result<Session> {
+    let server_name = policy.server_name.clone();
     if cfg.mode != Mode::TwoParty {
         return Err(MpcError::Protocol("a remote notary serves the two-party mode"));
     }
@@ -143,13 +144,14 @@ pub fn connect_prover(cfg: Config, policy: FlightPolicy, mut stream: TcpStream) 
     write_block(&mut stream, &cfg_bytes)?;
     write_block(&mut stream, &identity.public_key())?;
     write_block(&mut stream, &nonce)?;
+    write_block(&mut stream, server_name.as_bytes())?;
     let verdict = read_block(&mut stream, 256)?;
     if verdict != b"ok" {
         return Err(MpcError::Refused("the notary does not serve this configuration"));
     }
     let notary_key = read_block(&mut stream, 4096)?;
     let notary_nonce = read_block(&mut stream, 32)?;
-    let sid = session_id(&cfg_bytes, &nonce, &notary_nonce);
+    let sid = sha3_256_parts(&[&session_id(&cfg_bytes, &nonce, &notary_nonce), server_name.as_bytes()]);
     let (net, stats) = tcp_net(0, vec![None, Some(stream)]).map_err(|_| MpcError::PeerAborted)?;
     let roster = vec![identity.public_key(), notary_key];
     Ok(Session::remote_prover(cfg, policy, Party::new(net, sid), stats, identity, roster))
@@ -157,8 +159,8 @@ pub fn connect_prover(cfg: Config, policy: FlightPolicy, mut stream: TcpStream) 
 
 /// What the notary serves.
 pub struct NotaryConfig {
-    /// The notary's own view of what a server must present.
-    pub policy: FlightPolicy,
+    /// The notary's own policy for the server name the prover asks it to attest (`None`: refuse).
+    pub policy: Box<dyn Fn(&str) -> Option<FlightPolicy> + Send + Sync>,
     pub engines: Vec<Engine>,
     /// Seed of the notary's long-term ML-DSA-87 identity.
     pub identity_seed: [u8; 32],
@@ -190,21 +192,26 @@ pub fn serve_notary(mut stream: TcpStream, notary: &NotaryConfig, mut hook: impl
     let cfg_bytes = read_block(&mut stream, 64)?;
     let prover_key = read_block(&mut stream, 4096)?;
     let prover_nonce = read_block(&mut stream, 32)?;
+    let server_name = String::from_utf8(read_block(&mut stream, 255)?).map_err(|_| MpcError::Malformed("server name"))?;
     let cfg = decode_config(&cfg_bytes)?;
     if !notary.engines.contains(&cfg.engine) {
         write_block(&mut stream, b"engine not served")?;
         return Err(MpcError::Refused("the prover asked for an engine this notary does not serve"));
     }
+    let Some(policy) = (notary.policy)(&server_name) else {
+        write_block(&mut stream, b"server not served")?;
+        return Err(MpcError::Refused("the prover asked for a server this notary does not attest"));
+    };
     write_block(&mut stream, b"ok")?;
     let mut prg = Prg::from_os();
     let nonce = prg.seed();
     let identity = mldsa::SigningKey::from_seed(&notary.identity_seed);
     write_block(&mut stream, &identity.public_key())?;
     write_block(&mut stream, &nonce)?;
-    let sid = session_id(&cfg_bytes, &prover_nonce, &nonce);
+    let sid = sha3_256_parts(&[&session_id(&cfg_bytes, &prover_nonce, &nonce), server_name.as_bytes()]);
     let (net, stats) = tcp_net(1, vec![Some(stream), None]).map_err(|_| MpcError::PeerAborted)?;
     let roster = vec![prover_key, identity.public_key()];
-    let mut sp = SessionParty::new(Party::new(net, sid), cfg, identity, roster, notary.policy.clone());
+    let mut sp = SessionParty::new(Party::new(net, sid), cfg, identity, roster, policy);
     let mut phases = Vec::new();
     let (mut linked, mut setup, mut released) = (false, false, false);
     loop {

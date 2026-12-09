@@ -287,3 +287,4 @@ fn heap_by_step() {
     drop(ps);
     step("dropped", Instant::now());
 }
+
