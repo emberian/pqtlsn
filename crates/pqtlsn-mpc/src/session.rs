@@ -462,6 +462,8 @@ mod tests {
             with(two, &|c| (c.engine, c.keygen) = (Engine::Resumption, Keygen::SplitCbd1)),
             with(two, &|c| (c.group, c.key_exchange, c.keygen) = (NamedGroup::X25519MlKem768, KeyExchange::SplitHybrid, Keygen::SplitCbd1)),
             with(two, &|c| c.rho = 129),
+            with(two, &|c| (c.engine, c.rho) = (Engine::Asymmetric, 64)),
+            with(two, &|c| (c.engine, c.rho) = (Engine::Resumption, 64)),
         ];
         for c in refused {
             assert!(c.check().is_err(), "{c:?}");
@@ -479,6 +481,7 @@ mod tests {
             with(two, &|c| (c.group, c.suite, c.key_exchange) = (NamedGroup::X25519MlKem768, CipherSuite::Aes128GcmSha256, KeyExchange::SplitHybrid)),
             with(two, &|c| c.keygen = Keygen::SplitCbd1),
             with(two, &|c| c.rho = 128),
+            with(two, &|c| c.engine = Engine::Asymmetric),
         ];
         for c in accepted {
             assert_eq!(c.check(), Ok(()), "{c:?}");

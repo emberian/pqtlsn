@@ -175,8 +175,8 @@ pub struct Config {
     /// Statistical security parameter of the authenticated engine's triple bucketing: a cheater
     /// owns a fully leaked bucket with probability at most `2^-rho` per batch, and otherwise each
     /// leaky triple it tampered with is caught with probability 1/2 at the check (WRK17 section
-    /// 3, `crate::triple::bucket_size`). Default [`crate::triple::RHO`] = 40. The asymmetric
-    /// engine does not use triples.
+    /// 3, `crate::triple::bucket_size`). Default [`crate::triple::RHO`] = 40. The garble-then-prove
+    /// engines make no triples, and [`Config::check`] refuses another value under them.
     pub rho: u32,
     /// Who holds the key-exchange secret: shared among all parties (default), or, for
     /// `X25519MLKEM768` with two parties, ML-KEM-768 at the prover and X25519 at the notary
@@ -299,6 +299,11 @@ impl Config {
         }
         if self.rho > 128 {
             return Err("rho above 128");
+        }
+        // `rho` sizes the authenticated engine's triple bucketing; the garble-then-prove engines
+        // make no triples, so another value there would be a setting that changes nothing.
+        if self.engine != Engine::Authenticated && self.rho != crate::triple::RHO {
+            return Err("rho is the authenticated engine's parameter: the garble-then-prove engines make no triples");
         }
         // The ML-KEM decode is the Lean-proved rounded circuit for two to five computing parties
         // (`gadgets::decode_rounding_bits`); there is no other. A larger quorum computes through a
