@@ -13,12 +13,15 @@
 //! * [`hash`]: the tweakable correlation-robust hash both layers of the MPC engine key by wire
 //!   labels and MAC keys.
 //! * [`aes_hash`]: the half-gates hash from fixed-key AES (GKWY20), one AES call per hash.
+//! * [`rtccr`]: the three-halves hash (Rosulek-Roy 2021): keyed AES with a universal tweak map,
+//!   randomized tweakable circular correlation robust for sliced labels.
 
 pub mod aes_hash;
 pub mod base;
 pub mod ext;
 pub mod ferret;
 pub mod hash;
+pub mod rtccr;
 
 /// Why an OT message was refused.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
