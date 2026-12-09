@@ -1,692 +1,624 @@
-# sol-pqtlsn: the design as it stands
+# sol-pqtlsn: the design to build next
 
-Date: 2026-12-09. Code: `main` at `375dc74` ("seats post their own releases; review fixes F1-F7, F8c-f, G1,
-G2, G3"). Where a lane report and the code disagree, this document follows the code and says so (§9).
+Date: 2026-12-09. Code: `main` at `e16931c`. This replaces the document written at `375dc74`. Where a lane report,
+a review or a critique disagrees with the code, the code is followed and the place is named.
 
-In flight, not on `main` when this was written:
-- `12a2467` (gate green, #9986): the opened-inner-state key schedule switched off (core-1). The working tree already has
-  `ENABLED = false`, so this document describes the fallback path.
-- core-fixes F2b (READY #9956): `Config::check` refuses the KeyUpdate request split in two-party mode, both engines.
-  F2c (agreed #9974, unbuilt): the split re-enabled with CATS_1 held by the prover and a key commitment (§2, Q16).
-- core-fixes lows (READY #9973): the relayed response must be every logged record, not a prefix; a test that the
-  asymmetric notary opens nothing before the commitment is finalized.
-- `pqtlsn-opus-sol-fixes-2` owns the sol tree and is replacing the zero pad with a checkable pad (Q4).
-- The browser seat was measured in a tab (`PQTLSN_OPUS_BROWSER_SEAT.md`; §4.5).
+What changed since the last version is ember's decisions of 2026-12-09 15:10 EST, which override earlier
+coordinator rulings:
 
-This is a statement of the design for a reviewer to attack. It covers what is built and what is decided but not
-built, and it marks which is which. It replaces the attack table of the original plan
-(`SOL_PQTLSN_PLAN_TRUSTLESS_DISCLOSURE.md` §8), which no longer describes the flow.
+1. **Resistance to rerolling is not a property of this protocol**: it belongs to another layer (ember, Dec 8).
+   Every mechanism that exists only to stop a prover choosing its moment or retrying goes: no engine
+   restriction, no bond, claim window or slot binding kept for that reason. The asymmetric engine is allowed
+   under chain order. Two things must hold: **no forged answer**, and **nobody loses money for something the
+   chain cannot attribute**.
+2. **Solo mode means the requester is its own prover.** The requester runs the prover, so a credential in the
+   request never leaves it. The seat is the other party: the relying counterparty (for example a browser tab),
+   a public seat or a TEE seat. A stranger's prover never serves a requester-held seat. A requester that is
+   its own prover needs no prover bond, no claim and no claim window.
+3. **A fee of a few dollars a request is acceptable.** Defaults are set so that every role covers its SOL.
+4. **No builder fee.** The treasury share and the server-registration fee are removed. Fees go to the parties
+   that do the work.
 
-Status words used throughout:
-- **built, reviewed**: in `375dc74` and read by at least one independent reviewer after its last change;
-- **built, unreviewed**: in `375dc74`, never read by a reviewer in its current form;
-- **decided, unbuilt**: a coordinator or ember decision that the code does not implement yet;
-- **open**: no decision.
+How this document reads rule 1's second half. No escrowed amount (fee or bond) moves from one party to
+another unless the outcome can only be reached by that party deviating. Transaction fees and off-chain work
+on a failed attempt stay with whoever spent them. Section 1 says where that still leaves a party out of
+pocket.
 
-Sources of the decisions: coordinator messages on xbus #9635 to #9909; ember's decisions on the coordination board
-(update 2026-12-09 04:45 onward); review reports F (first review), G (second), H/M/L (third), and the core review
-(two findings, here "core-1" and "core-2").
-
----
-
-## 0. Open questions and contradictions
-
-These are the reason this document exists. Each states what cannot hold together, or where a rule or argument is
-missing, and the options. None is resolved here.
-
-**Q1. Under the asymmetric engine a peeking prover keeps its bond by committing anything.**
-The asymmetric engine is admitted under chain order on the argument that "records fabricated after a peek get no
-signature, and the bond deters a prover that peeks and walks away" (#9635). The settle rule says a request still
-COMMITTED at the deadline is the seats' fault: fee to the requester, **bond back to the prover** (#9842(2)). A
-prover that deviates in garbling to learn SATS early, and dislikes the answer, commits its records anyway. The
-notary verifies the proof after the finalized commit, the proof fails, the notary does not release, and the request
-expires EXPIRED_SEATS_SILENT. The prover gets its bond back. The chain cannot tell "the seat refused after a failed
-proof" from "the seat was silent". So under the asymmetric engine the reroll costs nothing, and the stated
-deterrent does not exist. Options:
-(a) under the asymmetric engine, COMMITTED at the deadline forfeits the bond; an honest prover facing a silent
-seat then loses its bond, and in solo mode the requester's own seat could collect it (see Q6);
-(b) the notary posts a signed "proof failed" verdict and the program forfeits the bond on it; this trusts the
-single seat's word against the prover, which nothing else in the design does;
-(c) refuse the asymmetric engine under chain order. The browser-seat measurement makes this cheaper than it
-looked: the authenticated notary ran in a desktop tab in 8.8 s with a 738 MB peak and 51.9 MB up, against 3.85 s,
-398 MB and 3.0 MB for the asymmetric one (§4.5). The cost is upload and mobile memory, not feasibility;
-(d) accept that asymmetric requests are rerollable and say so to requesters (then REQUIRE_AUTHENTICATED is the
-only anti-reroll setting, and its default matters).
-
-**Q2. A late commitment makes the seats "silent" and returns the bond (review M1), which is a second free abort.**
-`commit` and `release` are both allowed up to the deadline, but a seat releases only after finality (about 32
-slots) and, under the asymmetric engine, after the proof. A commit in the last ~32 slots always ends
-EXPIRED_SEATS_SILENT with every seat marked silent and the bond returned. Under the asymmetric engine this is the
-same free reroll as Q1 without even needing a failed proof. M1's two fixes (a release window after the commit, or
-no commit in the last window) are accepted (#9909) and not built. Whichever is chosen fixes when settle may run
-for a COMMITTED request, which also fixes L6 (the grace period runs from the deadline, not the release).
-
-**Q3. Bad tags and server alerts blame the prover for things an on-path party can cause.**
-Under chain order nobody on the prover's side can check a response tag before committing: the prover holds no key
-and the seats never see the response. Today a record that fails its tag is FAULTED (bond to the requester). Review
-H2's fix, accepted (#9909), makes every fatal alert except close_notify FAULTED too. An attacker on the network path
-between prover and server can flip one bit of a response record (tag failure) or of the request record (the server
-answers `bad_record_mac`). Either way the honest prover is FAULTED and the requester collects the bond. ember's rule
-(board, solo-mode stalls) is "penalties only where the chain sees fault". A bad tag or a server alert is not
-attributable on-chain to the prover rather than to the network. The requester has a motive and may be on-path (it
-chose the server, and may run the prover's upstream). Options:
-(a) keep FAULTED for both, and say that the bond insures against the path, not against the prover;
-(b) make a bad tag or a fatal alert a no-fault outcome (fee and bond both refunded); under the asymmetric engine
-this is again a free reroll (commit garbage after a peek), so the rule would differ by engine;
-(c) under the authenticated engine, add a joint tag check before the commit (the seats see ciphertext again,
-which chain order was designed to avoid) so that only records that passed are committed;
-(d) H2's narrower variant: FAULTED only for the alerts a client's own bytes provoke, UNANSWERED for others. This
-still blames the prover for an on-path bit flip of the request.
-
-**Q4. The zero pad is still in the tree although it was reversed.**
-#9842(1) adopted the zero pad (seats hold shares of SATS itself). Review H1 showed that then one seat (two-party)
-or t seats (quorum) plus any on-path party forge any answer, without the prover. #9909 reverses it: a pad again,
-with `pad_commit = H(pad ‖ salt)` an output of the circuit, carried in the signed statement, posted by the prover
-in Commit and checked there; reconstruction is shares XOR pad. That message was sent after the fixes lane stopped
-(#9903), and `375dc74` still has `prover_pad_len = 0` under chain order (`session/stages.rs:262`); the successor
-lane `pqtlsn-opus-sol-fixes-2` is building the pad. Until it changes,
-every authenticity statement in §5 for the tree is the weaker one. Open sub-questions:
-- `pad_commit` needs a statement field (H_C v3, a new length and tag), a Keccak-f in the application circuit, and a
-  Lean program with an evaluation theorem. None exists.
-- The release stage (pad XOR, GF(2^8) Shamir sharing) was never a Lean program (`AppStage.lean:10-11`); it is Rust
-  `gadgets::shamir_shares`. The pad change touches exactly that unverified part.
-- After a padded Commit the pad is public. Nothing is lost by that, because R is fixed by then.
-
-**Q5. Mode T as planned has the same hole as the zero pad.**
-Mode T (decided direction, unbuilt) has the seats hold Shamir shares of the ML-KEM decapsulation key and release it
-after the commitment. If the shares are of the key itself, t seats can reconstruct it before the commitment,
-decapsulate the server's ciphertext, derive the traffic keys, and with an on-path position inject records the
-honest prover commits: H1 again. Mode T needs the same masking (a prover pad posted at Commit, or the prover's own
-KEM share kept out of the seats' sharing), and the plan does not have it.
-
-**Q6. Solo mode: the stall rules conflict with the bond rules, and the program cannot tell the modes apart.**
-ember's solo-mode rules (board, ~05:00): preprocess before the claim; a claim window of a few slots; a session with
-no commitment refunds both sides in full; a prover that failed a claim cannot re-claim that request; local
-blocklists and per-key completion counters; penalties only where the chain sees fault. "Pool-seat requests keep the
-bond-to-requester rule." Conflicts:
-- The program has one rule for CLAIMED past the window: bond to the requester. To apply "refund both" only to solo
-  requests, the request needs a mode field. The requester sets it. A requester who controls a seat and declares
-  *pool* mode collects the bond by stalling the session (the "requester collects bonds" attack). Seat keys are
-  unlinkable to the requester on-chain, so the prover cannot verify the declaration. The prover's only defence is
-  its own judgement of the seat set, which is unspecified.
-- "Cannot re-claim that request" presumes a request returns to OPEN after a failed claim. Today a claimed request
-  never returns to OPEN: CLAIMED past the window settles as EXPIRED, terminal. So either requests become re-claimable
-  (a new state transition, and the slot-hash/claim-window binding must be per claim) or the rule is moot.
-- With "refund both" and anyone allowed to claim, claim griefing is free: a stranger claims first, stalls, gets
-  refunded, and a fresh key repeats it. Per-key blocklists and counters do not stop fresh keys. Rule (1) (the
-  browser preprocesses with a chosen prover before the claim) implies the claim must be authorised by the seat or
-  name the prover in the request; neither is in the decision.
-- Q1 applies: the realistic browser seat is the asymmetric engine, where a deviating prover escapes with its bond.
-
-**Q7. Retry after a spoiled release does not exist, though a decision relies on it.**
-#9647(3) says the bond forfeits only at the deadline so that "the claiming prover may retry with a different
-committee" and, under the authenticated engine, retry "release-only with other seats over the same committed
-ciphertext". The F1 fix allows one Commit per request; each seat releases once per request account (journaled, the
-same release re-posted); the request names one seat set; `t` is fixed. A seat that releases a wrong share is routed
-around by `Reconstruct` only if `t` other correct shares exist (t < n). At t = n there is no retry at all. The
-decision's premise is gone; nothing replaced it.
-
-**Q8. The share commitments do not do what H3's t = n fix needs.**
-H3's fix (accepted) says: bind the share commitments into the statement so that each release is checked on its
-own. `H_C` already carries `share_root` (offset 370), the root of every seat's share commitment, and nothing
-on-chain uses it. In the code a computing seat's commitment is made **by the seat itself**, after it receives its
-share, with its own salt (`party.rs:882`, `commitment(b"sats-share", ...)`, with a `Fault::WrongShareCommitted`
-test fault). It is SHA3-256, which the program cannot recompute. The plan says share commitments are MPC outputs;
-for computing seats they are not (outer seats' commitments are of public masked outputs and are). Consequences:
-- A release that differs from the seat's own commitment can be blamed on-chain only after switching to Keccak and
-  carrying salt and path in the Release.
-- A seat that commits to a wrong share from the start passes that check. At t = n the chain sees honest-looking
-  releases that do not reconstruct, and cannot say whose share is wrong.
-Options: make each computing seat's share commitment an output of the circuit (a Keccak-f per seat, in Lean); or
-accept that blame at t = n is undecidable and treat it as SEATS_SILENT.
-
-**Q9. SILENT is not evidence, yet the queued work will read it.**
-EXPIRED_SEATS_SILENT records every seat that did not release. A seat ends in SILENT when: it was silent; the prover
-committed too late (Q2); its RPC lied (L1) and it journaled a release for another commitment; the proof failed
-(Q1); a wrong share among the lowest `t` stalled the automatic path and nobody called Reconstruct (M3); the request
-account was revived (L5); or the out-of-process signer's 300 s skew refused (M2). The queued "per-key completion
-counters" and any reputation built on SILENT would penalise these. ember's rule "no unverifiable slashing" is kept
-(nothing is slashed for SILENT), but the counters are a penalty in effect. Decide what SILENT may feed.
-
-**Q10. The response is public, and nothing says so where a requester chooses an endpoint.**
-After RELEASED the secret and the derived key and IV are in the request account, and every committed ciphertext
-byte is in a stream transaction. So every response under sol-pqtlsn becomes public in full: status line, headers,
-NewSessionTickets, body. The README states this only for the zero-pad variant ("a quorum of seats can decrypt").
-The request stays private (CATS never leaves the MPC). An endpoint whose response echoes a credential, sets a
-cookie, or carries personal data beyond the extracted field publishes it. This needs to be a stated property and a
-rule for templates.
-
-**Q11. A consumer that reads answers it did not ask for trusts whoever asked.**
-The plan says "a revealed fact may be read by many consumers". `account::answer` (the read path consumers copy)
-returns server, template, query, date, type and value. It does not return the seat set, the threshold, the engine
-or the requester. Anyone can create a request naming a seat set of its own keys with t = 1 (or, in solo mode, its
-browser) and produce a FULFILLED account with any value. The example consumer avoids this only because it derives
-the request PDA from itself (it asked). Either the read path returns the seat set, `t`, engine and requester and
-consumers must check them, or the doc must say that an answer is worth only what its requester's seat choice is
-worth to the reader.
-
-**Q12. The no-reroll property of the authenticated engine rests on the seats' RPCs, and on plain HTTP to one
-endpoint today.**
-A seat releases when its RPC says the account is COMMITTED at finalized with digest D. If `t` seats are told
-"COMMITTED with R" before anything is committed, they post releases; the transaction fails on-chain, but the
-shares are in it and visible to the leader and anyone watching. The prover reconstructs the secret, reads the
-answer, and commits only if it likes it, or walks away losing only its bond. That is a peek under the engine whose
-point is "no peek by construction". L1's fix (at least two RPCs over TLS that must agree; never journal on an
-unfinalized or single-source reading) is decided and unbuilt. Even built, it is "t seats' chosen RPC operators do
-not collude". A TEE seat has the same exposure to its host (§8).
-
-**Q13. Who may choose the moment.**
-The slot hash binds the session to `[claim_slot, claim_slot + claim_window]`, and the commit must land in the same
-window. When to claim is the prover's choice anywhere in `[created, deadline]`. So the prover picks the moment
-within the requester's deadline, not within the claim window. The plan's A12 answer ("short registration-to-
-deadline windows; the Date check") is the requester's and consumer's job; the example consumer checks only
-`MAX_AGE` of the Date header. State it as a requester obligation, or bound claim time on-chain.
-
-**Q14. Payment rules with unexamined incentives.**
-- H3 fix (accepted, unbuilt): pay only seats whose share is right and landed by the release slot. Seats then race;
-  a seat with a slower finality reading loses its share of the fee for honest work. Outer seats do far less work
-  than computing seats and are paid equally.
-- L4: the finisher's reward (up to 10% of the fee) goes to the payer of the concluding stream transaction, which
-  needs no signature, so a leader can copy it. Fix options: pay the submitter by default, or bind the finisher in an
-  earlier transaction. Undecided.
-- H2 (unbuilt): a prover is paid the full fee for provoking an alert. Q3 is the other side of the same rule.
-- Server fee and treasury share go to a treasury the upgrade authority names; while the program is upgradeable the
-  20% cap is as credible as the upgrade key (F6 residual). "Remove the admin" is queued.
-
-**Q15. The quorum's flow under chain order has no end-to-end run.**
-`Config::check` admits a chain-ordered quorum with a committee and outer seats; the program admits sets up to 16
-seats. The tests that exercise chain order are FakeChain unit tests and the two-party asymmetric session. No test
-runs a chain-ordered quorum with outer seats, and nothing argues how an outer seat checks finality and posts its
-own release with a share it received masked. The live run against a validator has not happened.
-
-**Q16. Requests longer than one record cannot be chain-ordered, and the agreed split repair does not change that.**
-Chain order requires one joint request record sent by the prover (binding 0, split 0; plan A3). The agreed F2c
-design (#9959, #9974) re-enables the KeyUpdate split only when the notary (two-party) or a named wire seat
-(quorum) holds the server connection, because the seats check the tail on the bytes the socket holder logged.
-That is RequestBinding::Seat, which chain order refuses. So chain-ordered requests stay capped at one record
-(16 KB) of request. Lifting the cap would put a seat on the server socket, where it sees the response ciphertext
-as it arrives. Under the zero pad that seat holds SATS (two-party) and could rewrite records itself, which is H1
-with no network attacker needed. Under the decided pad it cannot, but chain order's premise that seats never see
-the response is gone. Options: keep the cap and say so; or admit a seat-held socket only with the pad, and re-argue
-P1 with the seat as the on-path party.
+Sources. The three GLM critiques of 2026-12-09: design (GD), economics and UX (GE), code (GC), in
+`.../scratch/wave_layerless_bushel/PQTLSN_GLM_CRITIQUE_*.md`; the sol reviews (F, G, H/M/L) and the core
+review; the lane reports `PQTLSN_OPUS_SOL_FIXES_2.md`, `_3.md`, `PQTLSN_OPUS_CORE_FIXES.md`,
+`PQTLSN_OPUS_BROWSER_SEAT.md`, `PQTLSN_OPUS_PROVER_TRANSPORT.md`. Each critique claim used here was checked
+against the tree. Section 10 lists the outside facts and when they were read.
 
 ---
 
-## 1. Parties
+## 0. Every old question and every critique finding of consequence
 
-| Party | Who it is | Holds keys | Trusted for |
-|---|---|---|---|
-| Requester | Creates the request account and pays the fee in DREGG. In the example, a consumer program's PDA asking by CPI. | Solana key (Ed25519) | Choosing the server pin, template, query, seat set, deadline, claim window, bond, engine floor. Its seat-set choice is the reader's trust root (Q11). |
-| Prover | Claims the request (posts the bond), runs the TLS client with the seats, holds the TCP connection to the server, posts the commitment, streams the records. | Solana key; its ML-KEM key share; its MPC inputs; the pad (padded release); the response ciphertext. | Nothing. Every check against it is on-chain or by the seats. |
-| Seat (computing) | Runs the MPC with the prover. Two-party: the single notary. Quorum: a committee member (at most 4 seats plus the prover compute). | Jorts Ev80 key (1,024 one-time leaves) with a journal; ML-DSA-87 key (off-chain receipts and link authentication); its ML-KEM key share; its Shamir share of SATS (or SATS XOR pad). | That the server is who the pin says (it verifies the chain under its own roots), the key schedule, the request template; that it releases only after a finalized commitment. `t` of them colluding with the prover can forge. |
-| Seat (outer) | A quorum seat outside the committee. Computes nothing; receives the handshake values, request records and its share from the committee, accepts a value only if every committee seat sent the same. | Jorts and ML-DSA keys; its share (unmasked by pieces from each computing seat). | Signing and releasing. It adds a signature and nothing else against a fully corrupt committee. |
-| Seat kinds | Pool seat (a stranger's); requester-held seat (solo mode: the requester's browser); TEE seat (a pool seat in an attested VM). | as above | Solo: protects only its holder. TEE: decided acceptable, attestation checked off-chain, unbuilt. |
-| Relay | (Unbuilt, transport tier 3) another prover forwarding link bytes for a claim that names it. | Nothing of the session: links are sealed end to end with ML-KEM-1024 and ML-DSA-87. | Liveness only. |
-| Opener / finisher | Anyone who streams committed records after release. The payer of the concluding transaction is FINISHER and gets the opener reward. | Nothing secret (the secret is public by then). | Nothing: each stream transaction is checked against R. |
-| Bystander | Anyone else: may claim an OPEN request (with a bond), reconstruct, stream, settle. | — | Nothing. |
-| Upgrade authority | Deployer key. Initialises the config (the only path), can change config (not live requests' snapshot) and can upgrade the program. | Solana key | Everything, while the program is upgradeable. |
-| The chain | The sol-pqtlsn program and the Solana cluster. | Holds escrow (DREGG, Token-2022), seat sets, requests, the released shares and the derived key. | Ordering (finality), slot hashes, the clock (±300 s statement time), executing the program. |
-| Consumer | A program reading a FULFILLED request (`account::answer`, no CPI). | — | Checking what the answer is an answer to (Q11). |
+Dispositions: **decision** (resolved by one of ember's decisions above, cited by number); **code** (resolved
+at a named commit); **open** (no answer yet); **dissolved** (not a question once rerolling is not a goal);
+**proposed** (this document proposes an answer, §2 to §5, not yet decided).
 
----
+### 0.1 The old Q1 to Q16
 
-## 2. Secrets: who holds what, from when, until when
+| Q | Question | Disposition |
+|---|---|---|
+| Q1 | Under the asymmetric engine a prover that peeked keeps its bond by committing anything | **Dissolved** (decision 1). Peeking is allowed. No forged answer survives: the notary checks the proof after R is fixed and releases nothing if it fails. "The proof failed" and "the seat was silent" cannot be told apart on-chain, so no stake moves on that outcome (fee back to the requester, bond back to the prover). That is now the intended rule, not a hole. |
+| Q2 | A late commitment is a free abort | **Code** for the liveness half: M1, `release_end = max(deadline, commit + 150)` (`4a16f4e`). The "free reroll" half is **dissolved**. |
+| Q3 | Bad tags and server alerts blame the prover for what an on-path party can cause | **Decision** 1: none of those outcomes may take the bond, since the chain cannot attribute them. Unbuilt: the program still marks a bad tag or truncation FAULTED (bond to the requester) and pays the prover in full for an alert. §2.4 gives the outcome table. §4 proposes an MPC check that makes a bad tag attributable again. |
+| Q4 | The zero pad | **Code**, `4a16f4e`: the prover's pad, `pad_commit` as the output of a Lean program (`Release.lean`, `release_eval`, `padCommit_eval`) in H_C v3 (v4 since `eced0f8`), checked at Commit. What remains is the pad's entropy, which only the prover's generator provides (GD 3.1). That is **open** as a stated assumption (§6, P1). In mode A it is the requester's own generator. |
+| Q5 | Mode T has the same hole as the zero pad | **Open**, deferred. Mode T is not in the next design. Whoever builds it needs the mask (the prover's own KEM share kept out of the seats' sharing) and a release spread over several transactions (GD Q5). |
+| Q6 | Solo mode's stall rules conflict with its bond rules | **Dissolved** (decision 2). In mode A there is no claim, no bond and no claim window, so the requester cannot collect a bond and nobody can grief a claim. "Cannot re-claim", blocklists and per-key counters are dropped: they are statements about keys that cost nothing (GE S1). The conflict that nothing can be prepared before the claim (GD 1.4) goes with the slot binding (§3, deletion D7). |
+| Q7 | Retry after a spoiled release does not exist | **Dissolved.** The premise (#9647(3), bond forfeiture timed to allow retries) was about reroll costs. Before a commit a prover may run as many sessions as it likes; nothing refuses it. After a commit, `t < n` routes around `n - t` silent or wrong seats, and `t = n` has no redundancy by construction. |
+| Q8 | Share commitments do not let the chain blame a wrong share at `t = n` | **Dissolved** as a money question: no stake moves for silence or a wrong share (§2.4), so blame only decides who is paid. Proposed: pool seat sets use `t < n`; `share_root` is deleted from the statement (D8), since nothing on-chain reads it. A wrong share at `t = n` ends SEATS_SILENT with an empty SILENT bitmap and is paid to nobody (GD 3.4). |
+| Q9 | SILENT is not evidence | **Decision** 1: SILENT moves no money and feeds nothing. Completion counters and reputation are dropped from the plan. The bitmap and the `pqtlsn/silent` event stay as information. |
+| Q10 | The response is public, and nothing says so where a requester chooses an endpoint | **Proposed** as a stated property (§6, P3). In mode A the request's credential stays with the requester-prover, but the whole response, headers included, is public once released. Unbuilt: a warning in the page and the CLI before a request is created. |
+| Q11 | A consumer reading others' answers trusts whoever asked | **Code**, `eced0f8`: `account::answer` returns the seat set, threshold, engine and requester; the example consumer checks the set, a minimum threshold and the requester. Its "authenticated engine required" check is **dissolved** (D5). |
+| Q12 | No-reroll rests on the seats' RPCs | Its reroll half is **dissolved**. Its forgery half is answered here (**proposed**, §6 P1): a lying chain view cannot produce a forged answer, because a seat fixes R before it reveals anything and signs at most one release per session. L1's "at least two endpoints that agree" (built, `4a16f4e`) is then about liveness, not safety. D7 relaxes it. |
+| Q13 | Who may choose the moment | **Dissolved** (decision 1). Freshness stays: the statement's time must lie within 300 s of the chain's clock at Commit, and the consumer checks the response's `Date`. |
+| Q14 | Payment rules with unexamined incentives | L4 (opener reward front-run) is **code** (`eced0f8`: paid to the prover). The treasury share and the cap's credibility are **decision** 4 (removed). H2 (paid for a provoked alert) is **decision** 1: no fee to the prover for an alert (§2.4). The H3 race (the slowest honest seat is refused and its leaf spent) is **proposed**: a fixed fee per seat, paid for every correct release in the release window, before or after RELEASED (§2.4, item 4). |
+| Q15 | The quorum's chain-ordered flow has no end-to-end run | **Code**, partly: three live 2-of-3 runs on a local validator, committee {1, 2}, seat 0 outer, every seat posting its own release, FULFILLED (`PQTLSN_OPUS_SOL_FIXES_2.md` item 4, `_3.md` item 4; the tree that became `eced0f8`). **Open**: a public cluster, more than three seats. |
+| Q16 | A chain-ordered request is one record, at most 16 KB | **Open**. Recommendation: keep the cap. Lifting it puts a seat on the server socket, where it can alter or cut the bytes (GD Q16). |
 
-Phases: **K** keygen (before the ClientHello), **H** handshake, **A** application stage (key derivation and
-release sharing), **Q** request record, **R** response arrives at the prover, **C** commit finalized, **L** t
-releases on-chain (RELEASED), **S** stream concludes. Code paths: label-fixing stage programs; the opened-inner-state
-key schedule is off (`kschedule.rs:83`, `ENABLED = false`, core-1).
+### 0.2 Critique findings of consequence
 
-| Secret | Who holds it | From | Until | Notes |
-|---|---|---|---|---|
-| ML-KEM decapsulation key | Nobody whole. Each computing party (prover and computing seats) holds a share. | K | consumed at H (decapsulation inside the MPC); an aborted session burns it | Split-hybrid (X25519 in the clear on one side) is refused under chain order. |
-| HS, MS | Nobody: kept inside the MPC. | H | end of A | |
-| CHTS, SHTS | Every party, opened once all hold the server flight. | H | forever (SHTS's digest is in `transcript_id`, the values are in the receipt) | Seats decrypt and check the flight: certificate chain, CertificateVerify, Finished. |
-| CATS_0 (client traffic secret) | Nobody: the request record is encrypted inside the MPC. | A | never released | Holds only on the label-fixing path. Core-1 showed the opened schedule gave it to a two-party notary; that path is off. |
-| CATS_1 (after a KeyUpdate split) | Today: the seats; seat 1 seals the tail (core-2: a two-party notary could write the tail). F2b refuses the split in two-party mode. F2c (agreed): the prover only, with `C = H(sid, CATS_1)` to all; handed to the seats after the response commitment, who check C and the logged tail. | — | — | Refused under chain order in every form (Q16). |
-| SATS_0, **as in `375dc74` (zero pad)** | Shamir (t, N) shares of SATS_0 itself, one per seat. Two-party: the notary's share **is** SATS_0. | end of A (before Q and R) | public at L (on-chain, with key and IV) | H1: t seats (one in two-party) can seal records before R. Decision #9909 reverses this (Q4). |
-| SATS_0, **as decided (#9909)** | Shares of `SATS_0 XOR pad` at the seats; `pad` at the prover; `pad_commit` in H_C. | end of A | pad public at C (posted in Commit), SATS_0 public at L | Before C, only the prover together with t seats holds SATS_0. |
-| SATS_0 under the asymmetric engine | Also obtainable by the prover by deviating in garbling (peek). | A | | The proof, checked after C, catches the deviation; the seat then does not sign or release. Q1. |
-| Response ciphertext | The prover only. | R | public as streamed after L | Seats never see it. |
-| R (response commitment) | Public. | C | | Merkle root over records (header-and-tag leaf, then 64-byte chunks), bound with sid and n. |
-| A seat's release (share + Jorts signature) | The seat; then public in its Release transaction. | after C, finalized, plus the proof under asymmetric | | Journaled before it leaves the process; once per request account. |
-| The plaintext response | Everyone. | L | | Q10. |
-| Request private bytes (hidden header values) | The prover (and the server). | always | | Seats see public template bytes, hidden ranges and byte classes, and the request ciphertext. |
-| Jorts seat secret key | The seat (or its signer process). | seat registration | rotation | 1,024 leaves; last leaf reserved for rotation; leaf journal with flock; on-chain used-leaf bitmap. |
-
----
-
-## 3. On-chain accounts and the request's state machine
-
-Accounts: config (upgrade-authority-initialised; mint is a build-time constant; fee shares; opener reward;
-treasury; server fee), server pin (`server_id = Keccak("pqtlsn/server" ‖ len ‖ name ‖ SHA-256(SPKI))`), seat set
-(up to 16 seats; per seat: owner, Jorts pk seed and root, epoch, stake, earned, 1,024-bit used-leaf bitmap, expiry;
-the set's genesis, N, t), request (head, query, 16 share slots, open state), escrow token account (PDA of the
-request), seat vault.
-
-Slots are about 0.4 s. Finality is about 32 slots (13 s). `OPEN_GRACE_SLOTS = 1,500` (about 10 min).
-`STATEMENT_SKEW = 300 s`. SlotHashes holds the last 512 slots.
-
-### 3.1 States and transitions (built, reviewed by review-3 except where noted)
-
-| From | Instruction | Who | Condition | To |
-|---|---|---|---|---|
-| — | CreateRequest | requester (signs) | deadline > now; claim_window > 0; query valid; fee transferred to escrow; fee shares, opener reward (capped at 10% of fee) and treasury snapshotted | OPEN |
-| OPEN | Claim | anyone (signs; becomes SUBMITTER) | slot ≤ deadline; bond transferred to escrow | CLAIMED |
-| CLAIMED | Commit (statement 474 B, R, n) | SUBMITTER only | slot ≤ claim_slot + claim_window; slot ≤ deadline; statement passes `check_statement` (§4.1); statement slot in [claim, claim + window] and its hash in SlotHashes; n > 0 | COMMITTED (stores D = Keccak(H_C), R, n, sats_commit, sid, engine, commit slot) |
-| COMMITTED or RELEASED | Release (seat k, share, Jorts sig) | anyone pays; the signature is seat k's | slot ≤ deadline; seat k live (expiry); sig verifies under the set's key k over the release digest of the **stored** D, R, n; leaf unused (then marked); k not already released | same state; share stored. In COMMITTED, when ≥ t released: try the lowest t; if they reconstruct to sats_commit, RELEASED (key and IV derived) |
-| COMMITTED | Reconstruct (exactly t named released seats) | anyone | slot ≤ deadline; reconstruction equals sats_commit | RELEASED |
-| RELEASED | Stream (chunks with Merkle proof) | anyone | slot ≤ deadline + 1,500; each transaction's chunks must match R or it fails | RELEASED (progress), or on conclusion FULFILLED / UNANSWERED / FAULTED; FINISHER = payer |
-| any non-final | Settle | anyone | see 3.2 | EXPIRED (with a code) or payout of a concluded state; SETTLED = 1 |
-| settled | CloseRequest | requester | escrow residue swept to the requester first (F8d) | closed |
-
-There is no transition back to OPEN, no second Commit, and no release after the deadline.
-
-### 3.2 Terminal outcomes and who is paid or blamed
-
-| Outcome | When | Fee (after the finisher's reward, if concluded) | Bond | Blame recorded |
-|---|---|---|---|---|
-| FULFILLED | stream concluded, query extracted | seats_bps to the vault, credited equally to every seat in RELEASED_SEATS; burn_bps burned; treasury_bps to the treasury; rest to the prover | to the prover | — |
-| UNANSWERED | stream concluded; every tag valid; but status, framing, type, size, extraction, any alert other than close_notify, or a malformed inner message | as FULFILLED | to the prover | RESULT_CODE |
-| FAULTED | a committed record fails its tag on a stream matching R, or the records end before the HTTP message ends | to the requester | to the requester | RESULT_CODE |
-| EXPIRED_UNCOMMITTED | OPEN or CLAIMED past the deadline, or CLAIMED past the claim window | to the requester | to the requester (if claimed) | the prover |
-| EXPIRED_SEATS_SILENT | COMMITTED past the deadline | to the requester | **to the prover** | SILENT bitmap = seats not released; `pqtlsn/silent` event |
-| EXPIRED_UNOPENED | RELEASED, not concluded by deadline + 1,500 | to the requester | to the requester | the prover (only it holds the ciphertext) |
-
-Decided and unbuilt changes to this table: fatal alerts become FAULTED (H2, see Q3); seats are paid only if their
-share is right and landed by the release slot, wrong shares marked in a WRONG bitmap (H3, see Q8, Q14); a release
-window after the commit (M1, Q2); grace from `max(deadline, release slot)` (L6); solo-mode refund-both (Q6).
-
-### 3.3 Seat-set and stake instructions
-
-CreateSeatSet (permissionless, any keys, any owners, a genesis the creator states), RotateSeatRoot (signed by the
-seat's current key over the rotation digest; refuses a spent leaf; marks it), ExpireSeat (the seat's owner only,
-F8e), DepositStake, WithdrawEarned (owner), SlashStage / SlashFinish (two valid signatures on one leaf over
-different digests; stake to the challenger). Not built: stake withdrawal (F8a, stake is locked forever today);
-slashing under an earlier epoch and expiring a slashed seat (F8b).
+| Finding | Claim (checked against `e16931c`) | Disposition |
+|---|---|---|
+| GD 4.1 | "Cannot see the answer" protects nothing for read-only endpoints | **Dissolved.** P4 is withdrawn (§6). |
+| GD 1.4 | Solo "prepare before the claim" contradicts a session id that fixes a slot after the claim | **Dissolved**: mode A has no claim; D7 removes the slot from the session. |
+| GD 5.2 | Solo mode hands the requester's credential to a stranger | **Decision** 2. |
+| GD 1.1, 1.3, 1.5 | A finality gap leaves no trace on-chain; "two endpoints" is two spellings of one validator; a finality stall marks every seat SILENT and takes every bond | **Proposed** (§6 P1): finality is a liveness condition, not a safety one. With D7 seats read at `confirmed`, and an expiry moves no stake (§2.4), so a stall costs only time. |
+| GD 1.2 | A seat never checks which cluster its endpoints are on | **Open**, and cheap: compare `getGenesisHash` with the configured genesis on every session (liveness only, by the same argument). |
+| GD 6.1 | Five doors by which the socket path costs the prover its bond | **Decision** 1 plus §2.4 (no-fault outcomes) and §4 (the in-MPC check), and D11 for records the program cannot stream. |
+| GD 4.5 | P7 is false before the commitment: any seat can stall a prover and its bond goes to the requester | **Decision** 1: no commitment means no stake moves, and in mode B the request returns to OPEN. Unbuilt. |
+| GD 4.3 | Only the prover holds the ciphertext, so it reads first | **Proposed**: D11 (the upload is the commitment) puts the ciphertext on-chain before the key exists. |
+| GD 8.1, §9 | "Post-quantum" without a parameter: Jorts Ev80 is 80-bit against Grover, and every edge is classically authenticated | **Open**; stated in §6. The 128-bit Jorts profile may fit one 4,096-byte transaction beside a share (unmeasured). |
+| GD 7.1, 6.2 | The mandatory `Connection: close` invites close-delimited bodies; a pin on the leaf key breaks at the server's next key rotation | **Open** (operations). |
+| GD 5.4 | A seat does not authenticate its peer as the submitter | **Open**, low (it costs only the seat's work). Mode A names its seat in the request. Mode B could have the submitter sign the session id. |
+| GE E1, C1 | Nothing a user or consumer runs closes a request; the consumer's admin pays rent it never gets back | **Open** at `e16931c` (only `sol/client/tests/e2e.rs` calls `close_request`). **Proposed**: build item 2, a permissionless Close that pays the recorded payer. |
+| GE E2 | At the defaults every role loses money in SOL | **Decision** 3; defaults in §5. |
+| GE E3 | Streaming is sized for 1,232-byte transactions | **Open**. 4,096-byte v1 transactions are active on mainnet (§5.4); build item 8. |
+| GE E4 | The prover's cost grows with a response it cannot see | **Proposed**: the request's `max_body` caps the upload (D11), and the prover fee defaults cover the largest one. |
+| GE E5 | Rent that no instruction returns (seat sets, key logs, server pins) | **Proposed**: D2 (no server accounts), D9 (no key logs), a seat set sized by N (§3). |
+| GE S1, S2, G4 | Per-key rules cannot hold; standing is bought at the protocol's cut; stake is optional, so slashing takes nothing | **Dissolved**: no per-key rules, no protocol cut, and stake and slashing are proposed for deletion (D9), since neither rule needs them. |
+| GE M1 | `Claim` is a first-take-all race, a priority-fee auction | **Proposed**: an optional named prover in mode B (§2.3). Mode A has no claim. |
+| GE 6.1 | A pool prover cannot learn a request's template: only its digest is on-chain | **Open** at `e16931c`. **Proposed**: build item 6, the template's bytes in the request under a digest the program recomputes. |
+| GE G7 / GC 5.1 | Four idle links fill a prover's four unclaimed slots | **Open** at `e16931c`. Uncommitted work by another lane in `crates/pqtlsn-transport/src/admission.rs` and `wss.rs` addresses it. In mode A the prover can admit only the seat key its own request names. |
+| GC 3.1 | A silent TCP connection holds a notary-daemon thread forever | **Open** at `e16931c`. Uncommitted work by another lane in `daemon.rs`, `mesh.rs` and `remote.rs` addresses it. |
+| GC 6.1 | The browser seat runs without deadlines | **Open** at `e16931c`. Another lane has an uncommitted change in `seat/wasm/src/lib.rs`. |
+| GC 2.1 | The program's hashes silently stopped at eight parts | **Code**, `e16931c`. |
+| GC 3.3 | A seat posts its release once, at `confirmed`, through one RPC, and never looks again | **Open**, liveness: re-post until the account shows the bit. |
+| GC 8 | No test equates the MPC's GF(2^8) sharing with the program's | **Open**; build item 1. |
+| GC 5.2, 5.3 | The relay's browser half is unauthenticated, and a race can wedge a request | **Open** (the relay is not wired yet). |
+| GC 9 | The design document is fifteen rows stale | This document. |
+| GE T1 | DREGG's pool liquidity caps how many requests can be funded | A consequence of fees in the token (§5.3). |
 
 ---
 
-## 4. The protocol
+## 1. What must hold, and what is no longer claimed
 
-### 4.1 Common to every mode (built)
+**No forged answer.** The program concludes FULFILLED or UNANSWERED only with bytes a server holding the
+pinned name's certified key sent in that session. A forged answer needs the prover together with `t` seats (one
+seat in two-party), or a broken assumption (§6, P1).
 
-1. **Server pin.** RegisterServer(name, SPKI-SHA256) creates the server PDA by `server_id`; pays the server fee to
-   the treasury.
-2. **Seat set.** CreateSeatSet with each seat's owner and Jorts public key, N, t, genesis. Each seat registers its
-   own key (`pqtlsn notary-key --jorts`). Each register/rotate/expire emits a `pqtlsn/seat` event.
-3. **Request.** CreateRequest(nonce, fee, bond, deadline, REQUIRE_AUTHENTICATED, template digest, URL, claim
-   window, query). The template digest is `pqtlsn template` of exactly the request the prover will build. Binds:
-   server_id, set, t, fee split.
-4. **Claim.** The prover posts the bond. Its key becomes SUBMITTER. A seat reads the claim at finalized before it
-   accepts the session (`check_registered`).
-5. **Session configuration.** The prover proposes `release = ChainOrdered`, `context = request account`, the
-   submitter, and `(slot, slot_hash)` of a finalized slot at or after the claim. These enter the session id before
-   any key exists. Each seat, at hello and before allocating anything, refuses unless: it watches a chain;
-   the request is claimed, before its deadline, and accepts the engine; the slot is after the claim and within the
-   window and its hash is the chain's (`check_slot`). (L7: the seat-set check happens only at release; decided to
-   move it here.)
-6. **Statement checks at Commit** (`check_statement` + `check_chain_profile`): tag and length; program id; genesis
-   equal to the set's; release byte ChainOrdered; engine 1, or 2 only if the request allows; engine 2 only with
-   (N, t) = (1, 1); binding 0 (prover held the connection); split 0 (one joint request record); slot hash nonzero;
-   request account, submitter, server_id, template equal to the request's; resp_commit zero; suite 0x1303
-   (ChaCha20-Poly1305-SHA256) only; N and t equal to the set's; time within 300 s of the chain clock and not more
-   than 300 s before the claim.
+**No unattributable loss.** An escrowed amount (fee, bond) goes to another party only on an outcome that a
+party reaches only by deviating from the protocol. Today two outcomes qualify:
+- EXPIRED_UNOPENED: committed records never streamed. Only the prover holds the ciphertext. D11 removes the
+  case.
+- A bad tag, once the MPC check of §4 exists: an honest prover never commits a record the check failed.
 
-### 4.2 Two-party, a stranger's seat, authenticated engine (built; zero pad in tree, Q4)
+Every other failure returns each escrow to the party that posted it.
 
-| # | Who → whom | Message / action | Binds |
-|---|---|---|---|
-| 1 | prover ↔ seat | link handshake (ML-KEM-1024 + ML-DSA-87), hello with configuration | session id over the configuration, incl. request account, submitter, slot, slot hash |
-| 2 | seat → chain (read) | `check_registered`, `check_slot` at finalized | the request is claimed, open for this engine, slot valid |
-| 3 | prover ↔ seat | preprocessing, joint ML-KEM keygen | key shares |
-| 4 | prover → server | ClientHello with the joint `ek` (only suite 0x1303 offered) | |
-| 5 | server → prover → seat | ServerHello and encrypted flight | hello hash, handshake hash |
-| 6 | MPC | handshake stage; CHTS ‖ SHTS opened; seat checks certificate chain under its roots, CertificateVerify, Finished | server_id, transcript_id |
-| 7 | MPC | application stage: CATS_0 kept, SATS_0 shared (zero pad today; padded as decided), `sats_commit = Keccak("pqtlsn/sats" ‖ SATS_0)` output to all | sats_commit; share commitments → share_root |
-| 8 | MPC → prover → server | the one request record, encrypted jointly; seat checks it against the template (public bytes, hidden ranges' byte classes) | template, req_commit |
-| 9 | server → prover | response records | — (nobody can check a tag; Q3) |
-| 10 | prover → chain | Commit(H_C, R, n) by SUBMITTER; the prover's committer waits for finality | D, R, n on-chain |
-| 11 | seat ← chain | `wait_committed`: finalized, digest equals its own statement, commit slot ≤ deadline; reads R, n | |
-| 12 | seat | `check_seat`: the request's set lists its own key at index k with its own owner (F7) | |
-| 13 | seat | journal, then Jorts-sign the release digest; ML-DSA-sign H_C for the off-chain receipt | §5.2 |
-| 14 | seat → chain | Release(k, share, sig), posted by the seat itself | program verifies against stored D, R, n |
-| 15 | chain | t = 1: reconstruct = the share (XOR the pad once padded); check sats_commit; derive key and IV | RELEASED |
-| 16 | anyone → chain | Stream transactions (≈ 993 B of data each, chunks plus right siblings) | R |
-| 17 | anyone → chain | Settle | §3.2 |
+What is still lost on an unattributable failure, and stays lost: the transaction fees of whoever posted, and
+the off-chain work. In SEATS_SILENT a seat that did release correctly is unpaid, because the shortfall (other
+seats' silence, or a failed asymmetric proof) cannot be attributed. With the defaults in §5 these amounts are
+fractions of a cent, apart from MPC compute.
 
-### 4.3 Two-party, asymmetric engine (garble-then-prove) (built; request must set REQUIRE_AUTHENTICATED = 0)
+**No longer claimed:**
+- that the prover cannot read the answer before committing (the old P4/P5);
+- that a session began after the claim;
+- that the requester controls when the request is sent.
 
-Roles: the prover garbles (three-halves) and proves (QuickSilver); the notary evaluates and verifies, and holds the
-notary's ML-KEM key share. Differences from 4.2:
-- Steps 3-8: the prover can learn SATS_0 before committing by garbling something other than the stage (peek).
-- Step 11a: after the finalized commitment, the notary opens its inputs and verifies the proof of everything it
-  decoded. If the proof fails: "cheat Proof", nothing signed, no Jorts leaf used, no release. On-chain this looks
-  like silence: EXPIRED_SEATS_SILENT, bond back (Q1).
-- Records fabricated after a peek get no signature (F1 residual closed: the release binds R, one Commit only).
-- A peek followed by walking away before Commit costs the bond (EXPIRED_UNCOMMITTED). A peek followed by Commit of
-  anything costs nothing (Q1), as does a late Commit (Q2).
-
-### 4.4 Quorum (built in the MPC; chain-ordered quorum not run end to end, Q15)
-
-N seats, threshold t; at most five computing parties (the prover and up to four seats, YWZ authenticated garbling
-with the seats as garblers and the prover as evaluator); larger sets name a committee and the rest are outer seats.
-Differences from 4.2:
-- Step 7: each computing seat gets its share privately and broadcasts a commitment it makes itself (Q8); outer seats'
-  shares are public outputs masked by one piece per computing seat, unmasked by the outer seat.
-- Steps 11-14 run at every seat independently. Releases land in any order. When ≥ t are on-chain the program tries the
-  lowest t; a wrong share among them leaves the request COMMITTED and anyone may call Reconstruct with another t
-  (no client calls it today, M3).
-- Releases after RELEASED are still accepted and paid (H3, dilution).
-- Any t seats together hold SATS_0 before the response under the zero pad (H1); under the decided pad, t seats plus
-  the prover.
-
-### 4.5 Solo mode: the requester's browser is the seat (decided, unbuilt)
-
-Decided by ember (board ~05:00) and coordinator #9809:
-1. The page creates a request whose seat set holds the browser's key (Option A: a fresh 1,024-leaf key in a
-   one-seat set, t = n = 1; Option B later: a one-time key in the request).
-2. The browser dials the prover (WebRTC Direct to the prover's registered address, then wss on an IP certificate);
-   the two complete links, base OT and preprocessing **before** the prover claims.
-3. The prover claims; the claim window is a handful of slots (online phase ~1 s plus the commit).
-4. Online phase as 4.2 or 4.3. Measured in a tab (Mac, live google.com, MLKEM1024; `PQTLSN_OPUS_BROWSER_SEAT.md`):
-   asymmetric notary 3.85 s per session (stock Chrome 3.98 s, Firefox 4.30 s), 398 MB peak, 3.02 MB up and
-   17.66 MB down, bytes and rounds identical to native; authenticated notary 8.8 s, 738 MB peak, 51.9 MB up and
-   32.7 MB down. Prepare (links, base OT, preprocessing) 2.27 s asymmetric, 7.25 s authenticated; prepared state
-   was held 300 s before keygen and the session still completed (no protocol clock on a link; background tabs
-   untested). JSPI and SharedArrayBuffer performed alike. The prover's keygen opcode is the "run on claim" signal.
-   Jorts keygen 0.34-0.42 s in a tab. The wasm build is reproducible across Mac and bb2 (same sha256), which is what
-   page integrity will rest on.
-5. The browser reads finality itself from RPCs the user configures, at least two agreeing (scope item 7).
-6. A session with no commitment refunds both sides in full; a prover that failed a claim cannot re-claim that
-   request; blocklists in page and prover; per-key completion counters on-chain; a request may name preferred
-   provers. Penalties only where the chain sees fault: missed release after the commitment, wrong share, leaf reuse.
-
-What solo mode gives: "trust nobody else" for the requester, because every release-sufficient set contains the
-browser (t = n or two-party). It gives nothing to a third party reading the answer (Q11). Conflicts: Q1, Q6.
-
-### 4.6 Mode T: transparent requests, the chain checks the handshake (decided direction, unbuilt)
-
-Seats sign `H_T = (program, genesis, sid, group, suite, Keccak(ek ‖ x25519_pub), submitter, context,
-deadline_slot)` before the ClientHello; after a finalized commitment of the whole wire transcript the seats release
-the ML-KEM decapsulation key (plus the X25519 scalar if hybrid); the chain decapsulates, runs the key schedule,
-checks CertificateVerify (secp256r1/ed25519 precompile) and the server Finished, the request bytes and the response.
-Authenticated engine only (#9635: nothing gates on a proof). Ember: Mode T priority asked; coordinator suggests defer.
-Q5 applies.
+The authenticated engine still prevents the prover from reading the key early. Nothing rests on that.
 
 ---
 
-## 5. What a seat signs
+## 2. The two modes
 
-A seat signs three kinds of message. Nothing it signs names the response bytes; the release names the commitment.
+### 2.1 Shared ground (built unless marked)
 
-### 5.1 The statement H_C (474 bytes, tag `sol-pqtlsn/C/v2\0`): Keccak-256 of it is D
+- **Server pin**: `server_id = Keccak("pqtlsn/server" ‖ len ‖ name ‖ SHA-256(SPKI))`. The seats verify the
+  chain under their own roots and compare it with the pin. The server is the TLS peer: for a CDN-fronted API,
+  the edge.
+- **Session.** The prover and the seats jointly generate the ML-KEM key, decapsulate on shares, and run the
+  label-fixing key schedule. The opened-inner-state schedule is off (`12a2467`); its gated replacement is
+  built and switched off (`4a16f4e`). One request record is encrypted inside the MPC, with the prover's private
+  bytes as its input. The application stage outputs:
+  - Shamir shares of `SATS_0 ⊕ pad` to the seats;
+  - `sats_commit` and `pad_commit` to all.
+- **Statement** `H_C` v4, 538 bytes (`crates/pqtlsn-sol-wire/src/statement.rs`). The seats sign it with ML-DSA-87
+  for receipts. On-chain, each seat's release is a Jorts Everyday80 signature over
+  `Keccak(domain ‖ program ‖ request ‖ D ‖ R ‖ n ‖ seat ‖ share)` (`release.rs`).
+- **Commit** (the submitter only, once per request): `H_C`, R (a Keccak Merkle root over the records),
+  `n`, pad and salt. The program checks `check_statement`, `check_chain_profile` and the pad.
+- **Release** (the seat signs, anyone pays): only in COMMITTED, until `release_end`. Once `t` releases are
+  in, the program reconstructs, XORs the pad, checks `sats_commit`, and derives the key and IV (RELEASED).
+  Shares off the polynomial are marked in WRONG.
+- **Stream** (anyone, in practice the prover): ChaCha20-Poly1305 from record 0, HTTP/1.1 framing, extraction,
+  each transaction checked against R. FULFILLED, UNANSWERED or FAULTED.
+- **Settle** (anyone), then **Close**. Today Close needs the requester's signature (§3, D10).
 
-Signed off-chain with ML-DSA-87 under context `pqtlsn/statement/v6` (for `pqtlsn verify`, as `H_C ‖ preimage`).
-On-chain, D is stored at Commit and named inside every release; nothing signs D alone any more.
+### 2.2 Mode A: the requester is its own prover
 
-| Offset | Bytes | Field | Why it is there |
-|---|---|---|---|
-| 0 | 16 | tag | domain and version |
-| 16 | 32 | program_id | no replay to another program |
-| 48 | 32 | genesis | no replay to another cluster; checked only against the set creator's stated value; real binding is the slot hash |
-| 80 | 32 | sid | the session; sats_commit and share commitments are per sid |
-| 112 | 32 | request_account | the session was registered under this request (A5) |
-| 144 | 2 | group | key exchange (an ML-KEM group or the hybrid) |
-| 146 | 2 | suite | the program opens only 0x1303 |
-| 148 | 1 | engine | 1 authenticated, 2 asymmetric; the request's floor is checked (#9635) |
-| 149 | 1 | binding | 0: the prover held the connection; required under chain order |
-| 150 | 1 | split | 0: one joint request record (A3, core-2) |
-| 151 | 1 | N | must equal the set's |
-| 152 | 1 | t | must equal the set's |
-| 153 | 1 | release | ChainOrdered required on-chain |
-| 154 | 16 | committee | which seats computed |
-| 170 | 8 | time_unix | the seat's clock check (±120 s seat-side, 300 s signer and program) |
-| 178 | 32 | server_id | the server as verified under the seat's roots; compared with the pin |
-| 210 | 32 | transcript_id | Keccak(hello_hash ‖ handshake_hash ‖ SHTS): fixes the handshake |
-| 242 | 32 | sats_commit | the secret the releases must reconstruct; key-binding (neither TLS 1.3 AEAD commits to its key) |
-| 274 | 32 | template | the request as every seat checked it; compared byte for byte (still SHA3-256 based, so the chain cannot recompute it from a template; it compares) |
-| 306 | 32 | req_commit | the request record |
-| 338 | 32 | resp_commit | zero under chain order; R lives in the account and in the release |
-| 370 | 32 | share_root | root of the share commitments; **unused on-chain** (Q8) |
-| 402 | 32 | submitter | only this key could post the commitment (A10) |
-| 434 | 8 | slot | a slot at or after the claim, finalized when the session began |
-| 442 | 32 | slot_hash | that slot's bank hash; no session run before the claim (#9699(1)); cluster binding |
+For a requester that holds a credential (or wants one party it trusts to vouch), with a counterparty, public or
+TEE seat. Two parties, either engine. A quorum of public seats also works, under the authenticated engine.
 
-Missing by decision: `pad_commit` (Q4); seat-key digests (G2 part 3, decided, unbuilt).
-
-### 5.2 The release (Jorts Everyday80, 868-byte signature, one leaf)
-
-`Keccak-256("sol-pqtlsn/release/v1" ‖ program_id ‖ request ‖ D ‖ R ‖ n_records (LE32) ‖ seat k ‖ share (32))`
-
-| Field | Why |
+| Party | Holds |
 |---|---|
-| program_id | no replay to another deployment |
-| request | no replay to another request (incl. a revived PDA: new claim → new slot hash → new D) |
-| D | the statement this seat accepted, which carries everything in 5.1 |
-| R | the response commitment the seat read at finalized; a signature for R1 opens nothing under R2 (F1) |
-| n_records | so "the last record" is the committed one (A2) |
-| seat k | one seat cannot post another's release (the program verifies under the set's key k) |
-| share | the share is bound; a wrong share is the signer's (but see Q8 for whether the chain can tell it is wrong) |
+| Requester-prover | its Solana key; the credential (private request bytes, never leaving its process); its ML-KEM share; the pad and salt; the server socket; the response ciphertext |
+| Seat | its Jorts key with its journal, and its ML-DSA link key; its ML-KEM share; its share of `SATS_0 ⊕ pad`. A counterparty seat in a tab makes a fresh key per request (measured: 0.34 to 0.42 s). |
+| Chain | the request (seat set, server, template digest, query, fees, deadline), the escrow (the seat fees) |
 
-Not bound directly: the seat set (the request binds it), the mint (a build constant), the seat's epoch (the key
-binds it), the pad (Q4).
+Message sequence:
 
-The seat's rules before signing: finalized commit with its own D, before the deadline; its own key and owner in the
-request's set; under asymmetric, the proof verified; once per request account (the same release re-posted if asked
-again); journal line `release <leaf> <account> <digest> <sig>` written and synced first; fail-closed journal read;
-exclusive flock; last leaf reserved for rotation. The out-of-process signer reads the finalized account itself
-(F8f) and applies a 300 s skew (M2).
+| # | From → to | What | State after |
+|---|---|---|---|
+| 1 | requester → chain | `CreateRequest` naming itself as submitter, plus seat set, server, template digest, query, seat fee, deadline, `max_body` | CLAIMED (self). Unbuilt (item 5). Today: OPEN, then the requester claims its own request with a bond. |
+| 2 | prover ↔ seat | link (ML-KEM-1024 + ML-DSA-87); hello carrying the configuration. The seat checks the request at `confirmed`: it exists, names the seat's key and owner, and accepts the engine and suite. | |
+| 3 | prover ↔ seat | preprocessing, keygen, handshake. The seat checks the certificate chain, CertificateVerify and Finished. Application stage. The joint request record, checked against the template. | |
+| 4 | server → prover | response records. With §4: the joint check on every record's tag and type, and the prover commits only on a pass. | |
+| 5 | prover → chain | Commit | COMMITTED |
+| 6 | seat | reads COMMITTED (D equal to its own statement, R, n). Today it waits for finality; after D7, `confirmed`. Then it journals, signs and posts Release. | RELEASED |
+| 7 | prover → chain | Stream. After D11 the ciphertext is uploaded at step 5 and anyone opens it. | FULFILLED / UNANSWERED / NO_ANSWER |
+| 8 | anyone | Settle; Close returns the rent to the payer (D10) | settled, closed |
 
-### 5.3 Rotation
+- **Who pays whom.** The requester escrows `seat_fee × n`. Each seat with a correct release inside the release
+  window is paid `seat_fee`, and the rest returns at settle. A counterparty seat may take `seat_fee = 0`.
+- **Bonds.** None.
+- **Deadlines.** Two:
+  - `deadline`: the last slot for a Commit;
+  - `release_end = max(deadline, commit + 150)`: so that seats are never short of time to release.
 
-`Keccak-256("sol-pqtlsn/rotate/v2" ‖ program_id ‖ seat_set ‖ seat ‖ epoch ‖ new_pk_seed ‖ new_pk_root ‖ new_expiry)`,
-signed by the current key's reserved last leaf. The epoch stops replay of an old rotation. TEE seats will need the
-attestation digest written in the same instruction (decided, unbuilt).
+  Until D11, `open_end` too. No claim window.
+- **Who is protected against what:**
+  - The relying counterparty trusts nobody else for integrity: forgery needs its own seat. It does trust the
+    page it runs, which today prints its own wasm hash and pins nothing (GE O1).
+  - A public seat must not collude with the requester.
+  - A third party reading the answer trusts the seat choice, which `Answer` exposes (Q11).
 
----
+### 2.3 Mode B: a pool prover serves a requester that cannot run one
 
-## 6. Properties claimed
+For a requester with no off-chain presence (a program asking by CPI, a light client). Public data only: the
+prover sees every request byte. A quorum of public seats, authenticated engine. The asymmetric engine is
+two-party by construction; that is not a restriction for rerolling.
 
-Each property is a sentence that could be false, its assumptions, the argument, the findings that tested it, and
-its status in `375dc74`.
+| Party | Holds |
+|---|---|
+| Requester | its Solana key; the fee escrow |
+| Pool prover | its Solana key and the bond; its ML-KEM share; the pad; the socket; the ciphertext. No credential: the template is public, and its bytes are in the request (item 6). |
+| Seats (`t` of `n`, every seat computing: see D12) | as in mode A |
 
-**P1. Nobody can make the program conclude FULFILLED with bytes the server did not send, unless the prover colludes
-with t seats (one in two-party).**
-- Assumptions: ChaCha20-Poly1305 tags are unforgeable without the key; Keccak-256 collision resistance (R, Merkle,
-  D, release digest, sats_commit); Jorts Ev80 one-time unforgeability with no leaf reused; Solana finality; the
-  t seats' views of finality are true (P6); the seats' WebPKI roots.
-- Argument: R is fixed at finalized commitment. Each release signs R, and the program opens only records whose
-  chunks match R, transaction by transaction. A record's tag verifies only under SATS. Before the commitment
-  finalizes, SATS is held only by those listed in §2; under the decided pad that is the prover together with t
-  seats; under the asymmetric engine the prover can learn it alone, but then the proof fails and no release happens.
-- **False today** under the zero pad: t seats (one in two-party) plus any on-path party forge without the prover
-  (H1). Q4.
-- Findings: F1 (re-commit; fixed, built, reviewed), F3 (stream; fixed, reviewed), H1 (zero pad; decided, unbuilt),
-  plan A1 and #9635 (asymmetric fabrication; test `asymmetric_prover_fabricating_records_gets_no_signature_under_
-  chain_ordering`, which asserts the final state but not the order, core review).
+Message sequence:
 
-**P2. Nobody but the prover and the server learns the request's private bytes, unless all computing seats and the
-prover's own MPC inputs are compromised.**
-- Assumptions: the label-fixing stage programs (opened schedule off); the passively secure Poly1305-key and X25519
-  multiplications leak at most one bit under active cheating (A15); one joint request record.
-- Argument: CATS_0 never leaves the MPC; the request record is encrypted in it; under the label-fixing circuits a
-  wrong seat input only makes every secret wrong; all seats together still lack the prover's KEM share.
-- Findings: core-1 (critical, the opened schedule; fixed by turning it off, `12a2467`, gate green); core-2
-  (two-party KeyUpdate split; refused under chain order, and refused in two-party mode generally by F2b, READY;
-  F2c agreed for re-enabling it); the seat-view test (#9873: nothing the notary holds opens a request record).
-- Status: holds on the fallback path, built; the sound opened schedule (prover inputs its digests, compared) is a
-  core-fixes item, unbuilt. Caveat: a response that echoes the credential publishes it (Q10).
+| # | From → to | What | State after |
+|---|---|---|---|
+| 1 | requester → chain | `CreateRequest` with seat set, server, the template's bytes, query, prover fee, seat fee, bond, deadline, claim window, and optionally one named prover | OPEN |
+| 2 | prover → chain | Claim, posting the bond. If the request names a prover, only that key may claim. | CLAIMED |
+| 3-7 | | as in mode A, with `t` releases | |
+| 8 | anyone | the claim window passes with no Commit: Settle reopens the request and returns the bond | OPEN again. Unbuilt: today EXPIRED_UNCOMMITTED, bond to the requester. |
 
-**P3. The response is not confidential.** After RELEASED, anyone holds the key and every ciphertext byte. Before
-release, the prover (asymmetric, by deviating) and t seats (zero pad) can read it once they have the ciphertext.
-This is by design; it is not stated where requesters choose endpoints (Q10).
+Who pays whom (§2.4): `prover_fee` to the prover when the server's answer was opened (FULFILLED or
+UNANSWERED); `seat_fee` to each correct release in the window.
 
-**P4. Under the authenticated engine a prover cannot see the answer before it is fixed on-chain, so it cannot
-reroll or selectively disclose without losing its bond.**
-- Assumptions: as P1; t seats' finality views true (Q12); the slot hash.
-- Argument: SATS is unknown to the prover side until t releases, which follow a finalized commitment. After the
-  commitment, withholding the stream forfeits the bond (EXPIRED_UNOPENED). A session before the claim cannot carry a
-  valid slot hash. One commitment per request.
-- Findings: F2 (fixed: RELEASED unopened is the prover's fault), F3 (fixed), A5, #9699(1), M1 (open, Q2), L1 (open,
-  Q12).
-- Status: built and reviewed except M1 and L1.
+Bond:
+- needed only for the attributable post-commit faults of §1;
+- default `bond = seat_fee × n`, so that the requester is whole when it has paid seats for a session the
+  prover spoiled;
+- needed by nothing at all once D11 and §4 are both built and a bad tag stays no-fault. Keep it only if §4
+  is built.
 
-**P5. Under the asymmetric engine a prover cannot get a forged answer accepted; it can see the answer first and
-its only cost for walking away is its bond.**
-- The first half holds as P1. The second half is **false**: Q1 and Q2 give free exits.
+Deadlines: `deadline`, `claim_window`, `release_end` (and `open_end` until D11).
 
-**P6. A seat releases only after the commitment is finalized on the real chain.**
-- Assumptions: the seat's RPC is honest; for a signer process, it reads the chain itself.
-- Status: true for an honest RPC; one plain-HTTP endpoint today (L1, Q12); TEE hosts the same (§8).
+The claim window exists only to hand exclusive commit rights to one prover for a bounded time. Griefing by
+claiming and sitting costs the requester time only, up to `deadline`, and a named prover removes it. That
+residual is accepted.
 
-**P7. Seats cannot withhold to harm the prover beyond its unpaid work; t < n tolerates n − t silent seats.**
-- A silent COMMITTED request returns the bond to the prover and the fee to the requester.
-- Wrong shares: routed around by Reconstruct if t correct shares exist (no client does it yet, M3); at t = n the
-  request stalls to SEATS_SILENT with the wrong seat not marked (Q8).
-- A requester-held seat can stall a session before commitment; in pool mode that forfeits the prover's bond (Q6).
+### 2.4 Outcomes, under both modes
 
-**P8. Nobody can take escrowed funds except by the outcome rules of §3.2, and nothing is stranded except seat stake.**
-- Built and reviewed: single settle; snapshotted shares (F6); prefunded PDAs (F5); escrow residue swept (F8d);
-  token program and mint checked on every CPI; upgrade-authority-only InitConfig.
-- Open: stake has no withdrawal (F8a); H2 pays a prover for nothing; H3 pays idle and wrong seats; L4 lets a leader
-  take the opener reward; Q3 lets an on-path requester take the bond; the upgrade authority can change anything.
-
-**P9. A seat's Jorts key never signs two digests on one leaf.**
-- Argument: journal written and synced before signing; fail-closed read; flock; on-chain bitmap refuses a reused
-  leaf on-chain; double signing is slashable.
-- Open: journals are named by seed path, not by public key, so one key configured in two places has two journals
-  (L2); the on-chain bitmap only knows posted leaves.
-
-**P10. An off-chain verifier of a chain-ordered receipt learns: t distinct pinned seats signed this statement
-(server, template, sats_commit, request, slot); and, only if it supplies the request account's RESP_COMMIT, that the
-plaintext it decrypts is the committed response.**
-- Findings: G1 (fixed: `verify_with`, `response_bound`), G2 parts 1-2 (fixed: duplicate keys refused, ordered pins).
-- Open: G2 part 3 (seat-key digests not in the statement); the verifier trusts its own RPC for RESP_COMMIT.
-
-### Engines compared
-
-| | Authenticated (KRRW two-party, YWZ quorum) | Asymmetric (garble-then-prove, two-party only) |
-|---|---|---|
-| Forge by fabrication after a peek | no | no (proof fails, no release) |
-| Peek before the commitment | no (given P6) | yes, by deviating |
-| Cost of walking away after a peek | n/a | bond, but Q1/Q2 make it zero |
-| Notary cost (measured natively) | ~0.8 GB heap, ~61 MB up | ~0.43 GB heap, ~3 MB up |
-| Allowed by | default | request with REQUIRE_AUTHENTICATED = 0 |
-
----
-
-## 7. Attack table
-
-Status: **BR** built, reviewed; **BU** built, unreviewed; **DU** decided, unbuilt; **O** open.
-
-| # | Attack | Who mounts it | Gains | Defence | Status |
+| Outcome | When | Prover fee | Seat fees | Bond | Status at `e16931c` |
 |---|---|---|---|---|---|
-| A1 | Peek, then forge (fabricate records after learning SATS) | prover (asymmetric) | any answer | releases bind R; one Commit; notary verifies the proof after the commitment | BR (F1 fixed, review-3); the order (nothing opened before finality) now has its own test, READY #9973, not on main |
-| A2 | Tail truncation | prover | a prefix | n in R; complete HTTP message required; truncation FAULTED | BR |
-| A3 | Withhold request records | prover | server answers a prefix | one joint request record; split and seat binding refused | BR |
-| A4 | Context confusion from opening one record | prover | wrong field | stream from record 0, tags checked, chunk leaves carry (i, j) | BR |
-| A5 | Selective disclosure across sessions | prover | the favourable answer | registered, bonded sessions; one statement per account per seat; slot hash after claim | BR for authenticated; O for asymmetric (Q1, Q2) |
-| A6 | Prover chooses request bytes | prover | another question | template digest in H_C, compared; hidden ranges limited | BR |
-| A7 | Shared CDN keys | prover | another origin | server_id = name + SPKI; template's Host | BR (SNI check is Mode T) |
-| A8 | Reorg of the Commit | prover | re-commit forged records | seats release only at finalized | BR |
-| A9 | Lying RPC | anyone on the seat's path / RPC operator | peek (early release) or a burned release | one RPC today; ≥ 2 over TLS decided | DU (L1, Q12) |
-| A10 | Junk commitment | anyone | burn the session | only SUBMITTER commits | BR |
-| A11 | Payout front-running; query substitution | relayer | fee | beneficiary fixed; query stored in the request and in the consumer | BR (F4); L4 open |
-| A12 | Choosing the moment | prover | timing advantage | claim window + slot hash bound the session to the claim; claim time is free within the deadline | partly; Q13 |
-| A13 | Wrong share | minority seat | stall | Reconstruct over another t | BR in program; M3 (no client calls it) O; H3 blame DU |
-| A14 | Leaf reuse / out-of-order posting | seat or its operator | forgery under the leaf | journal, flock, bitmap not latch | BR; L2 O |
-| A15 | Active cheating on passively secure multiplications | minority seat | one bit of a one-time value | accepted, documented | accepted |
-| A16 | SHA3 vs Keccak confusion | implementation | wrong digest | Keccak everywhere on-chain; Lean `keccak256_ne_sha3_256`; KATs | BR |
-| A17 | Mode T fake HS | prover | forged flight | release dk, not HS | Mode T unbuilt |
-| F1 | Asymmetric re-commit after release | prover | any answer | one Commit; release binds R | BR |
-| F2 | Read and never reveal | prover | free reroll | RELEASED unopened forfeits | BR |
-| F3 | Opener lock held to the deadline | bystander/requester | the bond | no lock; per-transaction Merkle check | BR |
-| F4 | Consumer: open ask, unpinned query, first-caller init | anyone | spend treasury, wrong field | upgrade-authority init; admin ask; query compared | BR; L3 O |
-| F5 | Prefunded PDA blocks creation | anyone | denial | top-up + allocate + assign | BR |
-| F6 | Admin changes fee shares of live requests | admin | fee | snapshot at create; reward cap | BR |
-| F7 | Requester names honest seats with itself as owner | requester | seats' fee | seat checks its own key and owner | BR; runs only after the session (L7) DU |
-| F8a | Stake locked forever | — | stranding | withdrawal after expiry + challenge period | DU |
-| F8b | Escape slashing by rotating; slashed seat stays live | seat | keeps stake | evidence under any logged epoch; expire on slash | DU |
-| F8c | Rotation ignores leaf bitmap | seat | leaf reuse | rotation marks its leaf | BR |
-| F8d | 1 base unit blocks close | anyone | stranded rent | sweep residue | BR |
-| F8e | Set creator expires seats mid-request | requester | missed quorum | only the owner expires | BR |
-| F8f | Out-of-process signer signs without chain order | operator misconfig | early release | signer reads finalized account | BR; M2 O |
-| G1 | Forged chain-ordered receipt verifies off-chain | anyone with SATS | forged off-chain answer | no plaintext without RESP_COMMIT | BR |
-| G2 | One seat's key counted t times | one seat | notarize alone | duplicate keys refused, ordered pins; keys in statement | parts 1-2 BR; part 3 DU |
-| G3 | Journal fail-open / no lock | operator error | leaf reuse | fail-closed read, flock | BR |
-| G4 | Low: unverified jorts_signers, lax CLI flags, strict extractor, date 0, hmac parts, zero-length handshake | — | — | as listed in review-2 | mostly O, low |
-| H1 | Zero pad: seat(s) + on-path injector forge | t seats + network | any answer | checkable pad (pad_commit) | DU (Q4) |
-| H2 | Prover paid for a provoked alert | prover | fee + bond for nothing | fatal alerts FAULTED | DU; see Q3 for the cost |
-| H3 | Seat dilution; wrong share paid | idle seats; a bad seat | fee share | WRONG bitmap; pay only right, timely shares; share commitments | DU; Q8, Q14 |
-| M1 | Commit near the deadline | prover | free abort (asymmetric: free reroll) | release window after commit | DU (Q2) |
-| M2 | Signer skew refuses late releases | — | seats silent | check time against the commit | DU |
-| M3 | Wrong low-index share stalls; no client reconstructs | seat | stall, unblamed | try subsets; client Reconstruct | DU |
-| L1 | One plain-HTTP RPC | path attacker | early release; silent seat | ≥ 2 RPCs over TLS that agree | DU |
-| L2 | Journals not named by public key | operator | leaf reuse | name by pk | DU |
-| L3 | Consumer price rollback | anyone | stale price | require newer date/slot | DU |
-| L4 | Finisher reward front-run | leader/searcher | ≤ 10% of fee | pay submitter, or bind finisher | O |
-| L5 | Revived request PDA refused only at release | — | seats silent | check journal at registration | DU |
-| L6 | Grace from deadline, not release | seats' timing | prover loses bond | grace from max(deadline, release) | DU |
-| L7 | Seat-set check after the MPC | requester | wasted seat work; SATS held for a foreign set | check at registration | DU |
-| core-1 | Notary supplies an inner digest of another label | two-party notary | client key, private request bytes | opened schedule off (test `a_notary_digest_of_another_label_opens_the_client_key`); sound version (prover's digests input and compared, Lean) unbuilt | switched off, BU (`12a2467`, gate green) |
-| core-2 | Two-party KeyUpdate split: notary writes the request tail | notary (and a quorum's wire seat) | prover's credential used for another request | F2b: split refused in two-party mode (READY); F2c: prover holds CATS_1, commitment C in-circuit (Lean), seats check every logged tail record, nothing after the template (agreed #9974, unbuilt, needs independent review before re-enabling) | BU / DU; always refused under chain order (Q16) |
-| core-low | Relayed response checked as a prefix only | relaying seat | drop trailing records | all logged records required | BU (READY #9973) |
-| C1 | Peek then forge (conversation) | prover | any answer | = A1 | BR |
-| C2 | Selective disclosure | prover | favourable answer | = A5, F2 | BR (authenticated); O (asymmetric) |
-| C3 | Opener lock | bystander | bond | = F3 | BR |
-| C4 | Wrong pad posted in Commit | prover | read the answer, blame seats | zero pad (#9842) then pad_commit checked at Commit (#9909) | zero pad BR (but H1); pad_commit DU |
-| C5 | Zero pad with an on-path injector | seat + network | any answer | = H1 | DU |
-| C6 | Prover paid for an alert | prover | fee | = H2 | DU |
-| C7 | Seat dilution | idle seats | fee share | = H3 | DU |
-| C8 | Requester collects bonds in solo mode (its seat stalls) | requester | bonds | refund-both for no commitment; preprocess before claim | DU; Q6 (needs a mode the program can trust) |
-| C9 | Claim griefing | anyone | lock the request | costs the bond in pool mode; free under refund-both with fresh keys | pool BR; solo O (Q6) |
-| C10 | Relay drops or delays | relay | denial | links sealed end to end; liveness only; claim names the relay and its share | unbuilt; blame for a relay-caused stall is O |
-| C11 | Lying RPC | RPC operator / path | early release → peek; silent seat | = A9, L1 | DU |
-| C12 | TEE host fakes finality | TEE host | early release | in-TEE TLS to several RPCs at finalized | DU (TEE unbuilt) |
-| C13 | Rollback of sealed state | TEE host | leaf reuse, second release for an account | no sealed state; fresh keys per boot with on-chain rotation; seat posts its own release (built) | DU |
-| N1 | Asymmetric: peek, commit anything, notary refuses, bond back | prover | free reroll | none | O (Q1) |
-| N2 | On-path bit flip → bad tag or alert → FAULTED | requester or path attacker | prover's bond | none | O (Q3) |
-| N3 | Seat commits a wrong share from the start (t = n) | seat | stall, unblamed | none | O (Q8) |
-| N4 | Sock-puppet seat set answers for a consumer that reads others' requests | anyone | any answer to that consumer | consumer derives the request from itself (example); read path should expose set, t, engine | O (Q11) |
-| N5 | Mode T dk shares reconstructed before commit + on-path | t seats + network | any answer | a pad, as Q4 | O (Q5) |
+| FULFILLED | value extracted | to the prover | each correct release in the window | back | built. Today the seats' share is split equally among correct releases that came before RELEASED. |
+| UNANSWERED | a whole HTTP response the query does not match: another status, framing, type, size, no match | to the prover (the server answered) | as above | back | built |
+| NO_ANSWER | the stream carries no HTTP response: a fatal alert other than `close_notify`, records that stop before the message ends, a bad tag (until §4) | back to the requester | as above | back | **unbuilt**. Today alerts are UNANSWERED (paid, H2) and the others FAULTED (bond to the requester). |
+| FAULTED | a committed record fails its tag, or carries an alert or truncation the joint check had shown to the prover (only once §4 is built) | back to the requester | as above | to the requester | today: bad tag or truncation |
+| uncommitted | no Commit by the claim window (mode B) or the deadline | back (mode B reopens) | back | back | **unbuilt**. Today the bond goes to the requester. |
+| SEATS_SILENT | COMMITTED and fewer than `t` correct shares by `release_end` | back | back | back | built (SILENT bitmap and event) |
+| UNOPENED | RELEASED, not concluded by `open_end` (until D11) | back to the requester | as above | to the requester | built. Today seats are unpaid here. |
+
+UNANSWERED stays paid because the requester chose the server and the template. A vantage the server
+dislikes (a blocked network, a bot rule) is the one way a prover influences that answer. It is unattributable
+and stays a residual (GD 4.4). A requester that minds names its prover (§2.3).
 
 ---
 
-## 8. What is not built, and what each depends on
+## 3. Deletions from the program, by name
 
-| Item | State | Depends on |
+Each row says what the deleted thing existed for and what deleting it loses.
+
+| # | Delete | It existed for | Deleting it loses |
+|---|---|---|---|
+| D1 | `INIT_CONFIG`, `SET_CONFIG`, the config account (`ADMIN`, `SEATS_BPS`, `BURN_BPS`, `TREASURY_BPS`, `TREASURY`, `OPENER_REWARD`, `SERVER_FEE`). The request's copies `SEATS_BPS`, `BURN_BPS`, `TREASURY_BPS`, `TREASURY`, `OPENER_REWARD` are replaced by `PROVER_FEE` and `SEAT_FEE`, absolute amounts the requester sets. | a deployment-wide fee policy, a treasury, a burn | an admin and its policy (also F6's residual); the treasury and burn (decision 4; burn sent fees to nobody who works) |
+| D2 | `REGISTER_SERVER` and server accounts; the request's `SERVER`. The program computes `server_id` from the name and SPKI hash in `CreateRequest`. | a shared pin and a registration fee | one shared, permanent 329-byte record per pin (0.0023 SOL that is never returned) |
+| D3 | `CLOSE_REQUEST` requiring the requester's signature, replaced by a permissionless Close after settle that pays rent and residue to the recorded `PAYER` (D10) | — | nothing: today nothing shipped can close a consumer's request (GE E1, C1) |
+| D4 | `Claim`, bond and claim window in mode A (the submitter is fixed at creation) | exclusivity against strangers | nothing: the requester is the only possible submitter |
+| D5 | `REQUIRE_AUTHENTICATED` and the engine-floor check in `check_statement` (`process.rs:710-712`); the consumer's "authenticated required" check | the no-peek property | a requester's way to demand that property, which is no longer claimed |
+| D6 | The bond's forfeiture on uncommitted, bad-tag and alert outcomes (`settle`, `process.rs:1152-1154`) | deterring the prover | an incentive the chain had no right to apply (§2.4). Fault remains for UNOPENED and, with §4, a checked bad tag. |
+| D7 | `slot` and `slot_hash` in H_C (offsets 434 and 442); the SlotHashes account in Commit; `check_slot` and `session_slot`; `tail::CLAIM_UNIX` and the rule "not more than 300 s before the claim"; seats waiting for finality (read at `confirmed` instead); the requirement of two agreeing RPC endpoints (operator's choice) | binding a session to after its claim (moment choice); the cluster binding through SlotHashes; L1 | that binding, and the 13 to 17 s wait for finality before both the session and the release. No-forgery does not rest on them (§6 P1). Keep: the statement time within 300 s of the chain clock, `genesis` in H_C, and a per-session `getGenesisHash` check at the seat. |
+| D8 | `share_root` in H_C (offset 370) | Q8's blame at `t = n` | nothing on-chain reads it |
+| D9 | `DEPOSIT_STAKE`, `WITHDRAW_STAKE`, `SLASH_STAGE`, `SLASH_FINISH`, the slash and `seatkey` log accounts, `STAKE`, `STAKE_CHALLENGE_SLOTS` | a penalty for Jorts leaf reuse; a basis for pool sampling | the economic penalty for a seat that signs two digests on one leaf. Leaf safety remains the journal's (pk-named, flock, fail-closed) and the bitmap's. Neither rule of §1 uses stake, and stake is optional today anyway (GE G4). ember's call: slashing was a coordinator decision (#9797). |
+| D10 | — (an addition): `PAYER` in the request, so that rent returns to whoever paid it | | |
+| D11 | Stream's Merkle path (`records.rs` commitment, proofs in every stream transaction), `RESP_COMMIT` as a Merkle root, EXPIRED_UNOPENED, `OPEN_GRACE_SLOTS`, `OPEN_SLOTS_PER_RECORD`, `RELEASE_SLOT`. Replaced by: the commitment is an upload. Commit creates a ciphertext buffer of the declared length (at most `max_body` plus record overhead), paid by the prover. The submitter writes chunks at offsets, in parallel. `Seal` checks every record header (`17 03 03`, length) and fixes `R = Keccak(buffer)`. Seats release on the seal. After RELEASED anyone opens from the buffer, limited by compute rather than transaction size: about 20 KB per 1.4M-CU transaction at 4,395 CU per 64 bytes. | the prover's duty to stream; a front-run window (GD 4.3) | the property that a commitment is one transaction. Rent floats on the buffer until Close: 5,080 lamports a byte, so 0.0845 SOL ($5.17) for 16.5 kB, returned to the prover. |
+| D12 | Outer seats (committee smaller than the set): `Config` committee, the masked share hand-off, the statement's committee field | more signers than computing parties | sets above five computing parties. All computing seats together hold every share anyway (GD 3.3), so outer seats add a signature and no security. |
+
+Kept: `CREATE_REQUEST`, `CLAIM` (mode B), `COMMIT`, `RELEASE`, `RECONSTRUCT`, `STREAM` (or Open after D11),
+`SETTLE`, Close, `CREATE_SEAT_SET`, `ROTATE_SEAT_ROOT`, `EXPIRE_SEAT`, `WITHDRAW_EARNED`, and the WRONG and
+SILENT bitmaps.
+
+A seat set should be sized by N (`88 + 232 N` bytes) instead of the 3,800 bytes of 16 slots: a one-seat set's
+rent falls from 0.01995 SOL to 0.00228 SOL. One instruction should close a set whose seats have all expired.
+
+---
+
+## 4. Checking the response inside the MPC
+
+The proposal (GD 6.1, option (e)). Before the commit, the MPC checks each response record's Poly1305 tag and
+opens one bit per record, so that an on-path attacker cannot make an honest prover commit bytes that later fail.
+
+**What computes it.** The request record already gets its tag this way (`session/party.rs:1083-1131`, `mpc_record`):
+1. one ChaCha20 block under the client key in a garbled stage yields Poly1305's `r` (as additive shares mod
+   `2^130 - 5`, the prover's share an output) and keeps `s`;
+2. the powers of `r` come from Gilboa multiplications on shares (`arith.rs`), in two rounds per doubling of
+   depth;
+3. the accumulator over the public ciphertext is local;
+4. the tag comes out of a second garbled stage.
+
+For the response the same machinery runs under the server key and IV. Those must be kept as carried wires
+from the application stage, as the client key is kept for the request.
+
+**The ciphertext is shown to the seats.** It becomes public on-chain anyway (and under D11 before the key).
+Keeping it as the prover's private input would need a mod-`p` multiplier inside the circuit for every 16-byte
+block. The repo has none: a schoolbook 130 × 130 is about 17,000 AND, so about 1,060 AND per byte and about
+590 MB for a 16 KB response in two-party authenticated garbling. Rejected.
+
+**What it opens.** Per record: the equality bit `tag = received tag`, never the tag itself. An opened tag
+for a tampered ciphertext together with the real one gives `r` and `s` for that record. It also opens the
+record's last plaintext byte (the inner content type when unpadded), and for a three-byte alert record its two
+alert bytes. One more ChaCha20 block covers both.
+
+**Cost per record**, from the Lean-emitted circuits (`crates/pqtlsn-mpc/artifacts/*.xorand`, AND rows counted
+2026-12-09): ChaCha20 block 10,408; add mod `2^130 - 5` 390; add mod `2^128` 127; equality of 128 bits about
+127.
+
+| Item | AND gates, two parties |
+|---|---|
+| Poly1305 key block | 10,408 |
+| the prover's share of `r` (one subtraction per seat) | 390 |
+| the tag stage: the sum of shares, plus `s`, compared | 2 × 390 + 127 + 127 = 1,034 |
+| content-type and alert block | 10,408 |
+| **per record** | **about 22,240** (three parties about 23,000; four about 23,800) |
+
+Bytes per AND online, from the README's tables:
+
+| Engine | Parties | Bytes per AND | Per record |
+|---|---|---|---|
+| authenticated | 2 | 34 | 0.76 MB |
+| authenticated | 3 | 195 | 4.5 MB |
+| authenticated | 4 | 490 | 11.7 MB |
+| asymmetric | 2 | about 25 (derived from its online 18.4 MB against the matching circuit's 731k AND; not measured per gate) | about 0.56 MB |
+
+Gilboa (`arith.rs:58-111`) costs one multiplication per 16-byte block of `aad ‖ ct ‖ pad ‖ lengths`. Each
+party broadcasts 17 bytes and sends 2,210 bytes to each peer: about 4.4 KB per block for two parties, about
+13 KB for three. That is 0.1 MB for a 330-byte response and about 4.5 MB for 16 KB (two parties). Rounds: two
+garbled stages, plus two per doubling (about 22 for a 16 KB record).
+
+Against the two-party authenticated session's 24.8 MB online, a one-record 330-byte response adds about 0.9 MB
+(about 4 %), and a 16 KB one about 5.3 MB (about 21 %).
+
+**Security of the check.** The Gilboa legs are passively secure up to additive errors and one
+selective-failure bit (`arith.rs:9-19`):
+- A malicious seat can force "fail". That is a denial it could cause anyway by stopping.
+- It cannot force "pass" for an altered record: that needs an additive error equal to
+  `T' - tag(c', r, s)`, a value of a polynomial in the honest party's random share.
+- Under the asymmetric engine a cheating prover learns the key anyway. The check protects honest provers,
+  which is its purpose.
+
+**What it removes.** The prover's commit rule becomes: commit only if every record's tag passed, no record is
+a fatal alert, and (if the target servers send it) the stream ends in an authenticated `close_notify`. Then:
+- **Bad tag**: an honest prover never commits one, so a bad tag on-chain is a deviation, and FAULTED with the
+  bond is justified again.
+- **Server alert**: shown to the prover before the commit, so the honest prover does not commit, and a
+  committed alert is likewise a deviation. That settles H2 without paying anyone for an alert.
+- **Truncation**: removed only if the rule requires `close_notify`. RFC 8446 §6.1 says each party MUST send
+  it before closing its write side, but whether the five live targets and api.kraken.com do is unmeasured.
+  Where they do not, truncation stays NO_ANSWER.
+- **Unstreamable records** (a header the program refuses): need no MPC. The prover's commit builder should
+  apply the program's own header rule (`records.rs` `split` checks only the length; `begin` also requires
+  `17 03 03`). D11's seal check makes it a program rule.
+
+**What it does not remove.** Resets and drops before the commit: those are already no-fault (no commitment,
+§2.4).
+
+**Recommendation.** Build it (item 9), after the no-fault outcome table (item 4), because only the check makes
+a bad tag attributable. Until it exists, a bad tag is NO_ANSWER. Its cost is under a megabyte a record in
+two-party sessions.
+
+---
+
+## 5. Economics: fees in DREGG only, no builder fee
+
+### 5.1 The split
+
+The requester sets the amounts:
+- `prover_fee` (mode B only);
+- `seat_fee` per seat;
+- `bond` (mode B).
+
+The escrow holds `prover_fee + n × seat_fee`. At settle:
+- each correct release inside the window gets `seat_fee`, whether it lands before or after RELEASED (late
+  releases are checked against the reconstructed polynomial with `release::interpolate_at`, which exists);
+- the prover gets `prover_fee` on FULFILLED or UNANSWERED;
+- whatever is unpaid returns to the requester.
+
+There are no basis points, no treasury, no burn and no opener reward. The live runs show the race this ends:
+the third honest seat's release was refused and unpaid in every run, with its leaf spent.
+
+### 5.2 Prices, rent and transaction counts (read 2026-12-09, 19:27 UTC)
+
+- SOL $61.13 (CoinGecko simple price).
+- DREGG $0.0007032 (pumpswap pool `2XHrhk…`, DexScreener; liquidity $83,134). The critique's figures of the
+  same morning were $62.16 and $0.0007372.
+- Fee per signature 5,000 lamports, i.e. $0.000306. Recent prioritization fees: median 0 over the last 150
+  slots, globally and for the Token-2022 program (`getRecentPrioritizationFees`, mainnet).
+- Rent is now 5,080 lamports a byte including the 128-byte overhead (SIMD-0437-2, active since epoch 1033).
+  The critique used 6,960. `solana rent -um`:
+
+| Account | Bytes | Rent-exempt minimum |
 |---|---|---|
-| Checkable pad (pad_commit) | decided #9909 | H_C v3; a Keccak-f in the application circuit; Lean program and evaluation theorem for the release stage (pad XOR + GF(2^8) Shamir), which was never Lean; program check at Commit; reconstruction with the pad |
-| H2, H3, M1-M3, L1-L7 | decided #9909 | Q3 (H2's cost), Q8 (H3 at t = n), Q2 (M1 shape) |
-| G2 part 3 (seat keys in the statement) | decided #9842 | a statement change; best done with pad_commit in one version bump |
-| F8a, F8b (stake withdrawal; slashing across epochs) | decided #9797 | per-seat key history in the set; a two-step slash for transaction size |
-| Live run on a local validator | not done | all tools exist (fixes-lane report, Open 1) |
-| Mode T | direction decided, priority asked of ember | Q5; SBF ML-KEM decapsulation (est. 150-200k CU); signature_algorithms restricted to P-256/ed25519; precompile introspection; whole-transcript commitment |
-| Threshold signing (one signature for t seats) | not built; per-seat Jorts signatures instead | qsag's Shamir quorum is single-process with a dealer; no wire protocol for JortsKeccak |
-| Browser seat | measured, READY to the integrator, unreviewed (`seat/`, `crates/pqtlsn-host`): both two-party notaries run in a desktop tab (§4.5) | WebRTC page side (waits on the prover transport's rtc-direct); page integrity (the page is the seat's TCB; the reproducible wasm hash exists, the published pin and loader do not); in-browser finality from ≥ 2 user-chosen RPCs; posting its own Release from the tab (no chain-ordered session run from a tab yet; the tab's Jorts key is unused so far); Option A or B key; solo-mode rules (Q6); Q1 if asymmetric |
-| Transports and relays | in progress, unreviewed (`crates/pqtlsn-transport`: WebRTC Direct, wss, ICE, relay) | prover registration on-chain (38 B; no instruction exists); relay named in the claim with its share and settle paying it (no program support); blame for relay-caused stalls (C10) |
-| Seat deposits and share commitments | queued | Q8 (share commitments must be circuit outputs to blame); deposits need F8a/b |
-| Completion counters | queued | Q9 (what SILENT means) |
-| One-time seat key in the request (Option B) | queued | program path for a height-0 key |
-| Slot-hash sampling of seats from a pool | queued | a pool registry with deposits; sample from a slot after the claim (not prover-grindable) |
-| TEE seats | ember: acceptable, attestation off-chain; one rented machine later | real SNP vector and measurement pin; reproducible seat image; seat attestation module; attestation digest written with every rotation; in-TEE finality check (C12); no sealed state (C13) |
-| Removing the admin | queued | immutable program, mint and treasury fixed; F6 residual |
-| Devnet deployment | ember's call, not yet | everything above marked DU that touches money |
+| request | 3,400 (`tail::LEN`, printed from the crate) | 17,922,240 lamports (0.01792 SOL, $1.10) |
+| escrow | 165 | 1,488,440 lamports ($0.091) |
+| seat set (16 slots) | 3,800 | 19,954,240 lamports ($1.22) |
+| server pin | 329 | 2,321,560 lamports |
+
+Two of those claims elsewhere are wrong: `sol/DEPLOY.md:70` says "about 2.8 KB, about 0.01 SOL", and GE says
+0.0224 SOL per request.
+
+Measured transaction counts, from the three live runs (Kraken, a 330-byte body, 2-of-3) and the README's stream
+counts:
+
+| Role | Transactions | SOL, 330 B | SOL, 16.5 kB |
+|---|---|---|---|
+| requester | create, close: 2 | 10,000 lamports ($0.0006), plus 0.0194 SOL rent returned at Close | same |
+| prover (mode B) | claim, commit, stream × 5, settle: 8 | 40,000 lamports ($0.0024) | stream × 27: 33 tx, $0.010 |
+| seat | release: 1 (plus `WithdrawEarned`, amortized) | 5,000 lamports ($0.0003) | same |
+| mode A requester-prover | create, commit, stream × 5, settle, close: 9 | $0.0028 | $0.011 |
+
+With 4,096-byte transactions (§5.4) the stream for 16.5 kB falls to about 5 transactions. With D11 the upload is
+parallel and the open is 1 to 2 transactions.
+
+Off-chain, per session and party: authenticated 105 MB of traffic, 2.4 s, 1.45 GB; asymmetric 24 MB, 1.3 s,
+0.45 GB. At a cloud egress price of $0.05 to $0.09 a GB the traffic is $0.005 to $0.01 per session, more
+than the SOL.
+
+### 5.3 Defaults
+
+| Amount | Default | USD today | Covers |
+|---|---|---|---|
+| `prover_fee` (mode B) | 2,000 DREGG | $1.41 | the prover's SOL at 16.5 kB ($0.010) 140 times, and its traffic |
+| `seat_fee` | 300 DREGG each | $0.21 | a release ($0.0003) and the session's traffic about 20 times |
+| `bond` (mode B) | `seat_fee × n`: 900 DREGG for 3 seats | $0.63 | the seat fees the requester pays when the prover's fault spoils a session |
+| mode A seat fee | 300 DREGG (0 allowed for a counterparty seat) | $0.21 | as above |
+| `claim_window` (mode B) | 300 slots (about 2 min) | | one session (24 to 39 s measured) plus a commit, at `confirmed` |
+| `deadline` | 3,000 slots (about 20 min) | | |
+
+A 2-of-3 mode-B request then costs 2,900 DREGG ($2.04), within "a few dollars". The requester also fronts
+0.0194 SOL of rent, returned at Close, and with D11 the prover fronts the buffer's rent.
+
+Consequence of fees in the token: 10,000 such requests need 29 million DREGG, half the main pool's 57.9
+million (GE T1). The token's liquidity bounds usage. That is a fact to watch, not reopened here.
+
+### 5.4 Are 4,096-byte transactions usable on mainnet today?
+
+| | |
+|---|---|
+| **Confirmed** | The feature account `txv1aq4pp281K9um3tnPgkfX8UqtFT6wcVW3hNezGLL` (`enable_tx_v1`, "SIMD-0385: Transaction V1") is activated on mainnet-beta at slot 447,120,000 (epoch 1035), and on devnet at slot 492,480,000. Read with `getAccountInfo` on both public RPCs, 2026-12-09. |
+| **The format** (SIMD-0385, status Activated) | 4,096 bytes for v1 transactions only (version byte 129). No address lookup tables. At most 12 signatures, 64 accounts and 64 instructions. Compute-budget settings go in the header; ComputeBudget instructions are ignored. Legacy and v0 stay at 1,232 bytes. SIMD-0296, "Larger Transaction Size", is still in Review, but SIMD-0385 itself sets the limit. |
+| **Not confirmed** | That RPC `sendTransaction`, the TPU and QUIC ingestion accept v1 packets over 1,232 bytes in practice; that `solana-sdk`, `@solana/kit` or wallets build them; that `solana-test-validator` 4.0.2 accepts them. The client builds a legacy `Transaction` and refuses anything over 1,232 bytes (`pqtlsn-sol.rs:124-128`). No v1 transaction was sent. |
+
+The page `solana.com/upgrades/larger-transaction-sizes` returned a bot checkpoint and then HTTP 429.
+
+Nothing in the program needs a lookup table except `SLASH_STAGE`'s fifth account, which D9 deletes. Item 8
+begins with one v1 transaction on devnet.
 
 ---
 
-## 9. Where the reports and the code disagree (the code is followed)
+## 6. Properties
 
-- Plan §2: "share commitments are MPC outputs". For computing seats the code has each seat commit to its own share
-  after receiving it (`party.rs:882`); only outer seats' commitments are of circuit outputs (Q8).
-- Fixes-lane report and README: zero pad under chain order. The coordinator reversed it (#9909) after the lane
-  stopped; the code still has it (`stages.rs:262`). Q4.
-- Browser-seat scope: Attest / Reveal instructions and "threshold 1 Attest". Replaced by seat-posted Release and
-  on-chain reconstruction in `375dc74`.
-- Program-lane report: OPENING state, opener lock, re-commit under asymmetric, ATTESTED bitmap. All replaced: no lock,
-  one Commit, RELEASED_SEATS.
-- Plan §6: "Reveal and open: anyone". Release is by seat signature (anyone may pay); Reconstruct, Stream and Settle
-  are anyone's.
-- Release-wiring report: the seat signs the statement once per account. The fixes lane made the journal record and
-  re-post the same release; a seat still releases for at most one (D, R, n) per account.
+**P1. No forged answer, unless the prover colludes with `t` seats (one in two-party).**
+
+Assumptions:
+- ChaCha20-Poly1305 tags are unforgeable without the key.
+- Keccak-256 is collision resistant.
+- Jorts Ev80 is one-time unforgeable (80 bits against Grover; the profile was chosen so that a signature and a
+  share fit one 1,232-byte transaction).
+- The seats' WebPKI roots are sound, and the server's certificate signature (classical) holds.
+- The prover's pad is uniform. Its generator is the only source.
+
+Argument:
+1. A record's tag verifies only under `SATS_0`.
+2. Before any seat reveals anything, nobody on the prover's side holds `SATS_0`. The seats hold shares of
+   `SATS_0 ⊕ pad`, and the prover the pad. Under the asymmetric engine the prover may learn it by deviating,
+   and then its proof fails.
+3. A seat reads (D, R, n) and only then reveals. In the authenticated engine the reveal is its release. In the
+   asymmetric engine it is the opening of its inputs (`quorum.rs:836-852`: `chain_committed`, then
+   `notary_reveal_and_verify`, then `post_release` over the R read first). The out-of-process signer refuses
+   any R but the one in the release it is handed (`signer.rs`, `decide_jorts`).
+4. The journal holds at most one release per request account and claim. Asked again, it returns the journaled
+   signature.
+5. So every release names an R that was fixed before anyone on the prover's side could seal a record. The
+   program opens only records under that R.
+
+This holds **whatever the seat's chain view says**. A view that lies about the commitment makes the seat
+release early: the prover then learns the answer (a peek, no longer a concern), or the seat's release names an
+R that never lands (silence). Finality is therefore a liveness condition. D7 relaxes it to `confirmed`, and to
+one endpoint if the operator likes.
+
+To review before D7 is built:
+- the journal key must become (request account, D) once the claim slot is gone;
+- the refuting test is item 7's.
+
+Not new, and stated: whoever can prove can also ask the server itself.
+
+**P2. Nobody but the prover and the server learns the request's private bytes, unless every computing seat
+and the prover's own inputs are compromised.**
+
+Holds on the label-fixing schedule (`12a2467`), with one joint request record and the key-update split refused
+in two-party mode (`4784f62`). The passively secure multiplications (Poly1305 key, X25519) leak at most one bit
+of single-use values to an active cheater. In mode A the private bytes never leave the requester. In mode B
+there are none.
+
+**P3. The response is public.** After RELEASED the key and IV are in the account, and every committed
+ciphertext byte is on-chain. A response that echoes a credential, sets a cookie or carries personal data
+publishes it, permanently. Templates must be chosen with that in mind. The page and CLI should say so before
+creating a request (unbuilt).
+
+**P4. No escrow moves on an unattributable outcome** (§1, §2.4). Unbuilt in three places:
+- NO_ANSWER;
+- uncommitted → refund (and reopen in mode B);
+- the per-seat fee.
+
+**Withdrawn.** The old P4 (no peek under the authenticated engine) and P5 (the cost of walking away under the
+asymmetric engine). P6 (release only after finality) is no longer needed for P1.
+
+**Post-quantum, stated.** The key exchange is post-quantum, and so are the MPC links (ML-KEM-1024 + ML-DSA-87).
+The on-chain attestation is Jorts at 80 quantum bits. Classical:
+- the server's certificate;
+- every Solana signature (requests, claims, commits, the upgrade authority);
+- consensus;
+- RPC and page delivery over WebPKI;
+- the silent-OT setup set: `2^105` against the Grover-accelerated algebraic attack, by `ferret.rs`'s own table.
+
+---
+
+## 7. Attacks
+
+Status at `e16931c`:
+- **BR**: built and reviewed. Reviews F/G/H, the core review, and the GLM code critique, which read the
+  batches of `4a16f4e` and `eced0f8`.
+- **BU**: built, unreviewed.
+- **D**: decided, unbuilt.
+- **P**: proposed here.
+- **O**: open.
+
+| # | Attack | By | Defence | Status |
+|---|---|---|---|---|
+| A1 | fabricate records after learning `SATS_0` (asymmetric deviation) | prover | one Commit; releases bind R; the notary verifies the proof after reading R | BR (F1; GC 1: `gtp.rs`, `quicksilver.rs`, `threehalves.rs` read against the papers) |
+| A2 | `t` seats plus an on-path injector seal records (zero pad, H1) | seats + network | the pad, with `pad_commit` output by Lean and checked at Commit | BR (`4a16f4e`; GD 3.2, GC 12) |
+| A3 | a weak pad restores A2 | the prover's generator | assumption (P1). Mode A: the requester's own generator | O |
+| A4 | a lying chain view makes seats release early | RPC or path | R fixed before any reveal; one release per session (P1) | journal and order BR; the sufficiency argument P |
+| A5 | a release reused for another commitment, request or program | anyone | release digest binds program, request, D, R, n, seat, share | BR |
+| A6 | one seat's key counted `t` times | one seat | duplicate keys refused, ordered pins, `seat_keys` in H_C v4 | BR (G2, `eced0f8`) |
+| A7 | Jorts leaf reuse | seat operator | journal named by public key, flock, fail-closed; on-chain bitmap; slashing (D9 proposes deleting it) | BR (G3, L2) |
+| A8 | a quantum forger of seats' attestations | | Jorts Ev80 | O (parameter) |
+| A9 | substitute the request | prover | template digest in H_C, compared; one joint record | BR |
+| A10 | truncate or withhold request records | prover | one joint request record | BR |
+| A11 | hashing a prefix of what was named | implementation | asserts on more than 8 (or 6) parts | BR (`e16931c`) |
+| A12 | a consumer reads a sock-puppet's answer | anyone | `Answer` exposes set, `t`, engine, requester; the example checks them | BR (Q11, `eced0f8`) |
+| A13 | price rollback in the consumer | anyone | `Date` must be newer | BR (L3) |
+| A14 | notary supplies another label's inner digest (core-1) | two-party notary | opened schedule off; gated version built and off | BR (`12a2467`); gate BU (`4a16f4e`) |
+| A15 | notary writes the request tail (core-2) | notary | split refused in two-party mode | BR (`4784f62`) |
+| U1 | on-path flip, alert or reset costs the prover its bond | path, requester | NO_ANSWER and uncommitted refund (§2.4); the MPC check (§4) | D / P |
+| U2 | seat stalls before the commit, so the prover's bond goes to the requester | seat | uncommitted refunds both; mode A has no bond | D |
+| U3 | seat silent after the commit, or a failed proof | seat, prover | SEATS_SILENT: everything back | BR |
+| U4 | requester collects bonds through its own seat | requester | mode A has no bond; mode B seats are not the requester's | decision 2 |
+| U5 | finality stall expires every request | chain | expiry moves no stake; seats read at `confirmed` | D / P |
+| U6 | slowest honest seat refused and unpaid; leaf spent | timing | per-seat fee; correct late releases accepted | P |
+| U7 | prover paid for a provoked alert (H2) | prover | NO_ANSWER: no prover fee | D |
+| U8 | finisher reward front-run | leader | paid to the prover | BR (L4) |
+| U9 | request rent never returned | — | permissionless Close to `PAYER` | P |
+| G1 | claim and sit (mode B) | anyone | time only; reopen; named prover | P |
+| G2 | silent connections hold notary threads | anyone | read timeout and connection cap | O (another lane's uncommitted diff) |
+| G3 | four idle links fill the prover's unclaimed slots | anyone | admission by the request's named seat key (mode A) | O (another lane's uncommitted diff) |
+| G4 | a prover parks a browser seat | prover | deadlines in the tab | O (another lane's uncommitted diff) |
+| G5 | relay pre-emption and wedge | anyone | authenticate the browser half; clear `active` | O (unwired) |
+| G6 | a seat drafted into cloned sets and flooded | requester | the seat's server and set policy | O (operations) |
+| G7 | claim race by priority fee | provers | named prover | P |
+| R1 | the response published with personal data | requester's choice | stated (P3); warning | D |
+| R2 | active cheating on the passively secure multiplications | minority seat | one bit of a single-use value | accepted |
+| O1 | server key rotation breaks pins; close-delimited bodies refused | operations | | O |
+
+---
+
+## 8. Status at `e16931c`
+
+| Part | Built | Reviewed | Decided, unbuilt | Open |
+|---|---|---|---|---|
+| MPC session, both engines, chain-ordered release with the pad | yes | yes (core review, GC) | — | Q16 cap; the outer-seat deletion (D12, P) |
+| Program: commit, release, reconstruct, stream, settle, WRONG, M1, L6, H3 (`t < n`), stake withdrawal, slashing after rotation | yes | yes (review-3, GC) | — | D1-D11 (P) |
+| Fee split by basis points with treasury and burn; server fee | yes | yes | removal (decision 4) | — |
+| Outcome table of §2.4 | partly | — | NO_ANSWER, uncommitted refund (decision 1) | per-seat fee (P) |
+| Mode A (self-prover) | no | — | decision 2 | the program path (item 5) |
+| Mode B: template bytes on-chain, reopen after the claim window, named prover | no | — | — | items 4, 6 (P) |
+| Seat: two-endpoint RPC, pk-named journal, signer reads the account | yes | yes (GC 3.4) | — | D7 relaxes (P) |
+| Browser seat (wasm notary in a tab) | yes (`4a16f4e`) | partly (GC 6) | — | deadlines (in progress); chain-ordered session from a tab; page integrity |
+| Prover transports: WebRTC Direct, wss, ICE, relay | yes (`4a16f4e`, `cf9b074`, `74c9167`) | partly (GC 5) | — | admission (in progress); relay findings; wiring into a daemon |
+| Close path | instruction only, requester-signed | yes | — | D3 and D10 (P) |
+| v1 transactions | no | — | — | item 8 |
+| In-MPC response check | no | — | — | item 9 (P) |
+| Upload as commitment | no | — | — | item 10 (P) |
+| Mode T, threshold signing, TEE seats | no | — | TEE acceptable (earlier) | deferred |
+| Live runs | local validator, 2-of-3, FULFILLED, HTTPS chain view | — | — | a public cluster |
+
+---
+
+## 9. Build list, simplest first
+
+Each item names the test that would refute it. "LiteSVM" means `sol/client/tests/e2e.rs`. Every test is run
+filtered by name, never as a bare crate suite.
+
+| # | Item | Refuting test |
+|---|---|---|
+| 1 | A test that equates `pqtlsn_mpc::shamir::share_with_coeffs` and `reconstruct` with `pqtlsn_sol_wire::release::share` and `reconstruct` (GC 8) | For `t` in 1..=3 and `n` in `t..=5`: equal shares from the same coefficients, and every `t`-subset reconstructs the same secret in both. Fails on any difference in points, field or Horner order. |
+| 2 | Close (D3, D10): permissionless after settle; request rent, escrow rent and residue to `PAYER` | LiteSVM: a request asked by the example consumer settles; a third key closes it; the consumer admin gets back exactly the two accounts' rent (`17,922,240 + 1,488,440` lamports at today's rate). A Close before settle is refused. |
+| 3 | Fees as amounts (D1, D2): `prover_fee` and `seat_fee` in `CreateRequest`; no config, treasury, burn, server accounts or opener reward | LiteSVM: FULFILLED pays exactly `prover_fee` to the prover and `seat_fee` to each correct seat, and returns the rest to the requester. No instruction's account list contains a treasury. A statement whose `server_id` differs from `Keccak(name, spki)` of the request is refused. |
+| 4 | Outcomes (§2.4, D5, D6): NO_ANSWER; uncommitted refunds both and reopens (mode B); per-seat fee for every correct release until `release_end`, including after RELEASED; delete `REQUIRE_AUTHENTICATED` | LiteSVM: a record with a flipped tag bit, an alert record and a truncated body each settle with the bond returned and no prover fee. A claim that lapses reopens the request and a second prover fulfils it. A third correct release after RELEASED is paid; a wrong one is marked WRONG and unpaid. |
+| 5 | Mode A: `CreateRequest` naming its creator as submitter (CLAIMED at creation, no bond, no claim window) | LiteSVM: a Commit by any other key is refused; the self-request commits with no Claim; settle pays only seats. A Claim on it is refused. |
+| 6 | Template bytes in the request (mode B): stored, with a Keccak template digest the program recomputes and the seats compute too | LiteSVM: bytes that do not hash to the digest are refused at `CreateRequest`. A seat refuses a session whose request bytes differ from the stored ones by one byte. |
+| 7 | D7 and D8: H_C v5 without `slot`, `slot_hash`, `share_root`; no SlotHashes at Commit; seat admission and release read at `confirmed`; the journal keyed by (request account, D); one endpoint allowed | `tests/asymmetric.rs` and a quorum test against a lying `FakeChain` that shows COMMITTED with an R of the prover's choice before anything is committed. The prover then learns `SATS_0` from the early releases (authenticated) or openings (asymmetric), seals other records and commits their R. Assert that no release under that R exists and the request never FULFILLs. Plus: a second release for the same (account, D) returns the journaled signature. |
+| 8 | v1 transactions (4,096 bytes) in the client for stream (or upload) and release | First one v1 transaction to devnet carrying 3.9 kB of stream data, landed. Then LiteSVM, if it accepts v1: the 16.5 kB fixture opens in at most 6 stream transactions instead of 27. If either is refused, the item stops and the README's tables stand. |
+| 9 | The in-MPC response check (§4): server key carried; per record a tag-equality bit, the last plaintext byte and alert bytes; the prover's commit rule; FAULTED for a committed failing record | An on-path fault that flips one response bit: the honest prover reports the record and does not commit (authenticated and asymmetric). A `Fault` that makes a seat shift its share cannot turn a flipped record into a pass. A prover forced to commit anyway ends FAULTED with its bond paid to the requester. Measured: bytes and rounds per record against §4's estimate. |
+| 10 | Upload as commitment (D11): buffer, offset writes by the submitter, `Seal` with the record-header check and `R = Keccak(buffer)`, open from the buffer; delete the Merkle stream, UNOPENED and the grace period | LiteSVM: a buffer whose second record header is `17 03 01` cannot be sealed. Seats release only on a sealed buffer. A third party opens it after RELEASED in at most 2 transactions for 16.5 kB. A write after `Seal` is refused. Close returns the buffer's rent to the prover. |
+
+Not in the ten, and owned elsewhere or later: the daemon, admission and tab deadlines (another lane's
+uncommitted work); the genesis check at the seat; a seat set sized by N, with a close; D12 (outer seats); the
+`close_notify` probe of the live targets (needed by item 9's commit rule); the P3 warning in the page and CLI;
+re-posting a release until it is seen (GC 3.3).
+
+---
+
+## 10. Outside facts, and how they were obtained
+
+All read 2026-12-09.
+
+- Rent: `solana rent <bytes> -um` (solana-cli 4.0.2) for 3,400, 165, 3,800, 329 and 0 bytes.
+- `solana feature status -um`: SIMD-0437-2 ("Set lamports per byte to 5080") active since epoch 1033.
+  SIMD-0437-3 to 5 (2,575, 1,322, 696) inactive. SIMD-0326 (Alpenglow) inactive.
+- Mainnet slot 479,514,495, epoch 1109.
+- `getAccountInfo` of `txv1aq4pp281K9um3tnPgkfX8UqtFT6wcVW3hNezGLL` on `api.mainnet-beta.solana.com` and
+  `api.devnet.solana.com`: activated at slot 447,120,000 and 492,480,000.
+- SIMD-0385 and SIMD-0296 texts at `raw.githubusercontent.com/solana-foundation/solana-improvement-documents`
+  (read by a fetch agent, quoted in §5.4).
+- `getRecentPrioritizationFees` on mainnet: 150 slots, all zero globally. For the Token-2022 program, zero
+  to p90 with a maximum of 7,351,697.
+- CoinGecko `simple/price` for SOL. DexScreener `latest/dex/tokens/XkeTXo…pump` for DREGG.
+- AND gate counts: rows with two non-constant inputs in `crates/pqtlsn-mpc/artifacts/{chacha20_block,
+  add_mod_p1305, add_2e128, gf128_mul, keccak_f1600}.xorand`.
+- The request account's size: `pqtlsn_sol_program::tail::LEN`, printed by a scratch binary outside the repo.
