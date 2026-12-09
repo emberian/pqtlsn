@@ -26,7 +26,7 @@ from Lean together with proofs that they compute what the standards specify.
 | Crate | Content |
 |---|---|
 | `pqtlsn-crypto` | ML-KEM-768/1024 (FIPS 203) with additive key-share helpers, ML-DSA-87 (via `fips204`), SHA-2, SHA-3, HKDF, the RFC 8446 key schedule, ChaCha20-Poly1305, AES-GCM, X25519 and Wei25519, Masny-Rindal base OT over ML-KEM-1024's K-PKE, OT extension |
-| `pqtlsn-mpc` | The shared TLS client: key generation, decapsulation and key schedule on shares, request encryption with prover-private bytes, deferred release. Two evaluation engines behind one trait, `HandshakeEngine` (below), and a one-party `ClearEngine` behind the same trait; the driver that runs any of them against a server over TCP (`notarize`); the prover and notary in separate processes (`remote`); receipts and their verifier (`receipt`) |
+| `pqtlsn-mpc` | The shared TLS client: key generation, decapsulation and key schedule on shares, request encryption with prover-private bytes, deferred release. The evaluation engines behind one trait, `HandshakeEngine` (below), including the Ticket to Hide resumption engine (`resumption`), and a one-party `ClearEngine` behind the same trait; the driver that runs any of them against a server over TCP (`notarize`); the prover and notary in separate processes (`remote`); receipts and their verifier (`receipt`) |
 | `pqtlsn-tls` | What every party checks about a TLS 1.3 handshake it helps complete: the hello binding, the encrypted server flight, WebPKI; records and handshake messages; the HTTP/1.1 request. It holds no key material |
 | `pqtlsn-cli` | `pqtlsn probe`, `notarize-2pc` (in-process or `--notary host:port`), `notary-serve`, `notarize-quorum`, `verify` |
 | `lean/` | Lean 4: circuits as XOR-AND rows with theorems that the emitted circuit computes its specification: SHA-256 and SHA-512 compression, Keccak-f[1600], the ChaCha20 block, the rounded ML-KEM decode, and the handshake and application-key stages as whole programs that output what RFC 8446 specifies. The Rust side loads the emitted, pinned artifacts; no hand-written version of those circuits remains |
@@ -65,6 +65,44 @@ inputting its half. Privacy against the notary then rests on ML-KEM-768 alone; i
 rests on X25519 not being broken during the session (and, as always, on the server's certificate signature),
 not on ML-KEM. The receipt says which (engine bytes 3 and 4), and a notary serves it only if configured to
 (`notary-serve --serve-split-hybrid`). Two parties and the hybrid group only.
+
+### Resumption: Ticket to Hide (`--engine resumption`)
+
+This engine is the protocol of Ryan Little, Daniel S. Roche and Mayank Varia, *Ticket to Hide* (ePrint
+2026/540), in its single-server form, on the garble-then-prove core and with post-quantum groups (their
+section 5.7 notes the key exchange can be swapped; they did not build it). It partitions the TLS secrets
+instead of sharing them:
+
+- the notary first makes its own full TLS 1.3 connection to the server (relayed from the prover's address),
+  checks the certificate itself, and keeps the resumption PSK of the `NewSessionTicket`;
+- the notarized connection resumes that ticket (`psk_dhe_ke`): the notary alone generates the key share and
+  decapsulates (unmodified FIPS 203), so it alone holds the handshake and main secrets; the prover alone holds
+  the transcript (it chose the client random) and never shows the notary the hellos;
+- only the four `Derive-Secret`s that need both run jointly, one garbled SHA-256 compression each (43,298 AND
+  gates for the handshake stage; 200,843 for the application stage, which also derives the client key and IV
+  and commits to `SATS` inside). No key exchange runs in the computation, so the group costs nothing there.
+
+Their HMAC optimization (section 5.5), as published and in their code, lets the prover feed any inner HMAC
+digest; the one built from the `"derived"` label opens `Derive-Secret(hs, "derived", "")`, and with it every
+application key, before anything is committed and without a server. Here the proof also checks each inner
+digest against its label and one committed transcript hash (proved, not garbled: 40,951 AND gates per stage at
+one bit each); the unit test that runs the attack also shows it refused.
+
+What it needs and what it gives:
+
+- A server that issues tickets and resumes them from the prover's address. Probed 2026-12-08:
+  api.anthropic.com, api.openai.com, generativelanguage.googleapis.com (about half the time), www.google.com
+  and pq.cloudflareresearch.com resume from another address in the same region; across regions none does.
+  Pure `MLKEM1024` only on Google.
+- Privacy against the notary rests on the notary not learning the client random. A notary that never sees the
+  prover's connection learns nothing; one that records it reads everything unless the connection uses Encrypted
+  Client Hello, and ECH is classical (X25519 HPKE in every deployed config seen), so against a recording notary
+  privacy is not post-quantum. There is no ECH client here: do not run this engine behind a relaying or
+  wire-tapping notary.
+- Integrity against the prover rests on the PSK, which only the notary and the server hold. The receipt's
+  certificate digest is the chain the notary checked in its own connection, its transcript fields are zero, and
+  it carries no hellos (`pqtlsn_mpc::resumption` states exactly what it attests). Not peek resistant; two parties;
+  the notary runs in the prover's process for now.
 
 ### How the request is encrypted
 
@@ -147,14 +185,11 @@ and the Lean.
   withholding the server application key until the ciphertext is committed, follow DECO, TLSNotary,
   DiStefano and Garble-then-Prove. Garble-then-prove itself, three-halves garbling, QuickSilver, Ferret and
   authenticated garbling are used as published.
-- *Ticket to Hide* (Little, Roche, Varia, ePrint 2026/540) takes a different and, where it applies, cheaper
-  route to a post-quantum-compatible TLS oracle: the verifier alone holds the key exchange and a resumption
-  secret, the prover alone holds the transcript hash, and no key exchange happens inside the computation
-  (263K AND gates in their measurements, against about 680K here). It needs the server to issue session
-  tickets, and Encrypted Client Hello if the verifier can see the wire; ECH has no post-quantum mode, so
-  privacy against a recording verifier is classical. This repository shares the ML-KEM key instead, which
-  needs nothing of the server beyond stock TLS 1.3 and extends to a quorum. An engine implementing their
-  handshake with post-quantum groups is in progress here.
+- The resumption engine is *Ticket to Hide* (Little, Roche, Varia, ePrint 2026/540): the verifier alone holds
+  the key exchange and a resumption secret, the prover alone holds the transcript hash, and no key exchange
+  happens inside the computation (263K AND gates in their measurements). Ours are the post-quantum groups, the
+  integration, and the attested inner digests that close a gap in their HMAC optimization. The other engines
+  share the ML-KEM key instead, which needs nothing of the server beyond stock TLS 1.3 and extends to a quorum.
 
 ## Measured
 
