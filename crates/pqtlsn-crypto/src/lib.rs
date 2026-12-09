@@ -24,6 +24,7 @@ pub mod ct;
 pub mod field;
 pub mod gcm;
 pub mod gf128;
+pub mod hmac_states;
 pub mod kdf;
 pub mod keccak;
 pub mod mldsa;
