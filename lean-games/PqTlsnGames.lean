@@ -7,4 +7,5 @@ import PqTlsnGames.MlKemShares
 import PqTlsnGames.MlKemNoise
 import PqTlsnGames.MlKemNoiseSpec
 import PqTlsnGames.DecodeFailure
+import PqTlsnGames.KeySchedule
 import PqTlsnGames.Axioms
