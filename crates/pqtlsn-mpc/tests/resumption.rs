@@ -137,8 +137,8 @@ fn a_prover_feeding_the_derived_digest_gets_no_receipt() {
 }
 
 /// A notary that hands over a wrong inner HMAC state makes the prover's handshake secrets wrong:
-/// the resumed flight does not verify and the prover aborts before anything about its transcript
-/// depends on the notary's choice.
+/// the resumed flight does not decrypt (the driver's record layer fails first) or does not verify,
+/// and the prover aborts before anything about its transcript depends on the notary's choice.
 #[test]
 fn a_notary_with_a_wrong_inner_state_is_caught_by_the_prover() {
     let _g = serial();
@@ -146,6 +146,6 @@ fn a_notary_with_a_wrong_inner_state_is_caught_by_the_prover() {
     let mut session = Session::new(resumption(NamedGroup::MlKem1024), policy).unwrap();
     session.parties[NOTARY].inject_resumption_cheat(Cheat::WrongInnerState);
     let (r, _) = run_resumption(&mut session, pki, ResumeFault::None, REQUEST, &[bearer_range()]);
-    assert!(matches!(r, Err(MpcError::Refused(_))), "{r:?}");
+    assert!(matches!(r, Err(MpcError::Tls(_) | MpcError::Refused(_))), "{r:?}");
     assert!(session.parties[NOTARY].signed_statement().is_none());
 }

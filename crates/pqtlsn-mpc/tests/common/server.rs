@@ -429,14 +429,34 @@ pub fn serve_resumption(pki: TestPki, group: NamedGroup, suite: CipherSuite, fau
         s.set_read_timeout(Some(std::time::Duration::from_secs(120))).unwrap();
         let ticket = issue_ticket(&mut s, &pki, group, suite, fault, &mut prg, &mut r.ticket).ok().flatten();
         drop(s);
-        let (mut s, _) = listener.accept().unwrap();
-        s.set_read_timeout(Some(std::time::Duration::from_secs(120))).unwrap();
+        // Without a ticket the client never comes back; with one it may still fail before it does.
         if let Some(t) = ticket {
-            let _ = resume(&mut s, group, suite, fault, &t, &mut prg, &mut r);
+            if let Some(mut s) = accept_within(&listener, std::time::Duration::from_secs(60)) {
+                s.set_read_timeout(Some(std::time::Duration::from_secs(120))).unwrap();
+                let _ = resume(&mut s, group, suite, fault, &t, &mut prg, &mut r);
+            }
         }
         r
     });
     (port, h)
+}
+
+/// The next connection on `listener`, or `None` after `wait`.
+fn accept_within(listener: &TcpListener, wait: std::time::Duration) -> Option<TcpStream> {
+    listener.set_nonblocking(true).ok()?;
+    let until = std::time::Instant::now() + wait;
+    loop {
+        match listener.accept() {
+            Ok((s, _)) => {
+                s.set_nonblocking(false).ok()?;
+                return Some(s);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && std::time::Instant::now() < until => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(_) => return None,
+        }
+    }
 }
 
 /// The ticket connection: a full handshake, the client `Finished`, then one ticket under
