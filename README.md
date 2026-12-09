@@ -46,7 +46,7 @@ mode inside the signed bytes, and `pqtlsn verify` reports them, because they do 
 | Parties | prover + any number of seats | prover + one notary |
 | A forged receipt | prevented | prevented |
 | The prover reading the response before committing to it | prevented | **not prevented** (a cheating prover gets no receipt, but can look and retry) |
-| Cost of one session against a live server (single runs, subject to change) | about 95 MB; about 4 s and 1.65 GB per party | about 24 MB; about 2 s and 0.55 GB per party |
+| Cost of one session against a live server (single runs, subject to change) | about 85 MB; about 2.4 s and 1.45 GB per party | about 21 MB; about 1.3 s and 0.45 GB per party |
 
 The asymmetric core uses the fact that every secret the notary holds is single-use: the notary opens them to
 the prover after the response is committed, and signs only after a proof that everything it decoded was correct.
@@ -195,6 +195,9 @@ and the Lean.
   withholding the server application key until the ciphertext is committed, follow DECO, TLSNotary,
   DiStefano and Garble-then-Prove. Garble-then-prove itself, three-halves garbling, QuickSilver, Ferret and
   authenticated garbling are used as published.
+- The key schedule opens each secret HMAC key's inner state to every party and keeps the outer one, as
+  Garble-then-Prove §5 does for TLS 1.2: every inner hash is computed locally, and the SHA-256 suites take 18
+  compressions inside the computation instead of 26 (`pqtlsn_mpc::kschedule`).
 - The resumption engine is *Ticket to Hide* (Little, Roche, Varia, ePrint 2026/540): the verifier alone holds
   the key exchange and a resumption secret, the prover alone holds the transcript hash, and no key exchange
   happens inside the computation (263K AND gates in their measurements). Ours are the post-quantum groups, the
