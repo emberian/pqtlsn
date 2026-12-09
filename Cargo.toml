@@ -13,5 +13,21 @@ edition = "2021"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/emberian/pqtlsn"
 
+[workspace.dependencies]
+zeroize = { version = "1.8", default-features = false, features = ["alloc"] }
+getrandom = "0.2"
+fips204 = { version = "0.4.6", default-features = false, features = ["ml-dsa-87"] }
+
+# The MPC engine and its primitives are bit-level cryptography: unoptimised they are 30-50x slower,
+# so these two crates are always built optimised, in `dev` and `test` profiles as well.
+[profile.dev.package.pqtlsn-crypto]
+opt-level = 3
+[profile.dev.package.pqtlsn-mpc]
+opt-level = 3
+[profile.test.package.pqtlsn-crypto]
+opt-level = 3
+[profile.test.package.pqtlsn-mpc]
+opt-level = 3
+
 [profile.release]
 overflow-checks = true

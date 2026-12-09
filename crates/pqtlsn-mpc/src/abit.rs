@@ -1,0 +1,472 @@
+//! Authenticated bits: XOR shares of bits carrying pairwise information-theoretic MACs.
+//!
+//! Every party `i` holds a global key `Delta_i`. A secret bit `x = XOR_i x^i` is held as shares
+//! `x^i`, and for every ordered pair `(i, j)` party `i` holds a MAC `M_j[x^i]` and party `j` the
+//! key `K_j[x^i]` with
+//!
+//! ```text
+//! M_j[x^i] = K_j[x^i] xor x^i * Delta_j        over GF(2^128)
+//! ```
+//!
+//! Shares are linear: XOR of shares (bits, MACs and keys alike) is a share of the XOR. To lie about
+//! `x^i` towards `j`, party `i` must produce `M xor Delta_j`, i.e. guess `Delta_j`.
+//!
+//! Random authenticated bits come from correlated OT ([`pqtlsn_crypto::ot::ext`]) run between
+//! every ordered pair over ML-KEM-1024 base OTs; the KOS check value `x~` is broadcast, so a party
+//! that used different bits towards different peers is caught.
+
+use crate::error::{cheat, Check, MpcError, Result};
+use crate::party::{Fault, Party};
+use pqtlsn_crypto::ct::{ct_eq, mask128};
+use pqtlsn_crypto::keccak::Sponge;
+use pqtlsn_crypto::ot::base::{sender_respond, BaseOtReceiver};
+use pqtlsn_crypto::ot::ext::{self, CotReceiver, CotSender, CHECK_BITS, KAPPA};
+use pqtlsn_crypto::rng::Prg;
+
+/// One party's shares of a vector of authenticated bits.
+#[derive(Clone)]
+pub struct AuthBits {
+    w: usize,
+    me: usize,
+    /// This party's share bits, one per byte (0 or 1).
+    pub bits: Vec<u8>,
+    /// `macs[i * (n - 1) + slot(p)]`: this party's MAC on its bit `i` under party `p`'s key.
+    pub macs: Vec<u128>,
+    /// `keys[i * (n - 1) + slot(p)]`: this party's key for party `p`'s bit `i`.
+    pub keys: Vec<u128>,
+}
+
+impl AuthBits {
+    #[must_use]
+    pub fn new(n: usize, me: usize) -> Self {
+        Self { w: n - 1, me, bits: Vec::new(), macs: Vec::new(), keys: Vec::new() }
+    }
+
+    /// `len` shares of the public constant zero.
+    #[must_use]
+    pub fn zeros(n: usize, me: usize, len: usize) -> Self {
+        Self { w: n - 1, me, bits: vec![0; len], macs: vec![0; len * (n - 1)], keys: vec![0; len * (n - 1)] }
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.bits.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.bits.is_empty()
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub fn slot(&self, p: usize) -> usize {
+        debug_assert!(p != self.me);
+        if p < self.me {
+            p
+        } else {
+            p - 1
+        }
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub fn mac(&self, i: usize, p: usize) -> u128 {
+        self.macs[i * self.w + self.slot(p)]
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub fn key(&self, i: usize, p: usize) -> u128 {
+        self.keys[i * self.w + self.slot(p)]
+    }
+
+    /// Append row `i` of `src`.
+    pub fn push_row(&mut self, src: &Self, i: usize) {
+        self.bits.push(src.bits[i]);
+        self.macs.extend_from_slice(&src.macs[i * self.w..(i + 1) * self.w]);
+        self.keys.extend_from_slice(&src.keys[i * self.w..(i + 1) * self.w]);
+    }
+
+    /// Append a share of the public constant zero.
+    pub fn push_zero(&mut self) {
+        self.bits.push(0);
+        self.macs.resize(self.macs.len() + self.w, 0);
+        self.keys.resize(self.keys.len() + self.w, 0);
+    }
+
+    /// `self[i] ^= src[j]`.
+    #[inline]
+    pub fn xor_row(&mut self, i: usize, src: &Self, j: usize) {
+        self.bits[i] ^= src.bits[j];
+        for s in 0..self.w {
+            self.macs[i * self.w + s] ^= src.macs[j * self.w + s];
+            self.keys[i * self.w + s] ^= src.keys[j * self.w + s];
+        }
+    }
+
+    /// `self[dst] = self[a] ^ self[b]`.
+    #[inline]
+    pub fn set_xor(&mut self, dst: usize, a: usize, b: usize) {
+        self.bits[dst] = self.bits[a] ^ self.bits[b];
+        for s in 0..self.w {
+            self.macs[dst * self.w + s] = self.macs[a * self.w + s] ^ self.macs[b * self.w + s];
+            self.keys[dst * self.w + s] = self.keys[a * self.w + s] ^ self.keys[b * self.w + s];
+        }
+    }
+
+    /// `self[dst] = self[src]`.
+    #[inline]
+    pub fn set_copy(&mut self, dst: usize, src: usize) {
+        self.bits[dst] = self.bits[src];
+        for s in 0..self.w {
+            self.macs[dst * self.w + s] = self.macs[src * self.w + s];
+            self.keys[dst * self.w + s] = self.keys[src * self.w + s];
+        }
+    }
+
+    /// `self[dst] = src[j]`.
+    #[inline]
+    pub fn set_row(&mut self, dst: usize, src: &Self, j: usize) {
+        self.bits[dst] = src.bits[j];
+        self.macs[dst * self.w..(dst + 1) * self.w].copy_from_slice(&src.macs[j * self.w..(j + 1) * self.w]);
+        self.keys[dst * self.w..(dst + 1) * self.w].copy_from_slice(&src.keys[j * self.w..(j + 1) * self.w]);
+    }
+
+    /// XOR the public constant `c` into shared bit `i`: party 0 flips its share, every other
+    /// party offsets its key for party 0's share by its `delta`.
+    #[inline]
+    pub fn add_const(&mut self, i: usize, c: bool, delta: u128) {
+        if self.me == 0 {
+            self.bits[i] ^= u8::from(c);
+        } else {
+            let s = self.slot(0);
+            self.keys[i * self.w + s] ^= delta & mask128(c);
+        }
+    }
+
+    /// Remove and return the last `count` rows.
+    pub fn take(&mut self, count: usize) -> Self {
+        assert!(count <= self.len(), "authenticated-bit pool exhausted");
+        let at = self.len() - count;
+        Self {
+            w: self.w,
+            me: self.me,
+            bits: self.bits.split_off(at),
+            macs: self.macs.split_off(at * self.w),
+            keys: self.keys.split_off(at * self.w),
+        }
+    }
+
+    pub fn append(&mut self, mut other: Self) {
+        self.bits.append(&mut other.bits);
+        self.macs.append(&mut other.macs);
+        self.keys.append(&mut other.keys);
+    }
+
+    /// Rows `range` as a new vector.
+    #[must_use]
+    pub fn slice(&self, range: core::ops::Range<usize>) -> Self {
+        Self {
+            w: self.w,
+            me: self.me,
+            bits: self.bits[range.clone()].to_vec(),
+            macs: self.macs[range.start * self.w..range.end * self.w].to_vec(),
+            keys: self.keys[range.start * self.w..range.end * self.w].to_vec(),
+        }
+    }
+}
+
+/// A party's preprocessing state: its global key, its OT-extension endpoints, and its pools of
+/// unused authenticated bits and AND triples.
+pub struct Pre {
+    /// This party's global MAC key; its least significant bit is 1.
+    pub delta: u128,
+    cot_send: Vec<Option<CotSender>>,
+    cot_recv: Vec<Option<CotReceiver>>,
+    /// Unused random authenticated bits.
+    pub pool: AuthBits,
+    /// Unused authenticated AND triples `(x, y, z = x & y)`.
+    pub triples: [AuthBits; 3],
+    /// Tweak counter, advanced identically by all parties.
+    pub counter: u64,
+    /// Totals produced so far.
+    pub made_abits: u64,
+    pub made_triples: u64,
+}
+
+impl Pre {
+    #[must_use]
+    pub fn new(n: usize, me: usize, prg: &mut Prg) -> Self {
+        Self {
+            delta: prg.next_u128() | 1,
+            cot_send: (0..n).map(|_| None).collect(),
+            cot_recv: (0..n).map(|_| None).collect(),
+            pool: AuthBits::new(n, me),
+            triples: [AuthBits::new(n, me), AuthBits::new(n, me), AuthBits::new(n, me)],
+            counter: 0,
+            made_abits: 0,
+            made_triples: 0,
+        }
+    }
+}
+
+pub(crate) fn pack_bits(bits: &[u8]) -> Vec<u8> {
+    let mut out = vec![0u8; bits.len().div_ceil(8)];
+    for (i, b) in bits.iter().enumerate() {
+        out[i / 8] |= (b & 1) << (i % 8);
+    }
+    out
+}
+
+pub(crate) fn unpack_bits(bytes: &[u8], count: usize) -> Result<Vec<u8>> {
+    if bytes.len() != count.div_ceil(8) {
+        return Err(MpcError::Malformed("bit vector length"));
+    }
+    Ok((0..count).map(|i| (bytes[i / 8] >> (i % 8)) & 1).collect())
+}
+
+pub(crate) fn u128s_to_bytes(v: &[u128]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(v.len() * 16);
+    for x in v {
+        out.extend_from_slice(&x.to_le_bytes());
+    }
+    out
+}
+
+pub(crate) fn bytes_to_u128s(b: &[u8]) -> Result<Vec<u128>> {
+    if b.len() % 16 != 0 {
+        return Err(MpcError::Malformed("block vector length"));
+    }
+    Ok(b.chunks_exact(16).map(|c| u128::from_le_bytes(c.try_into().unwrap())).collect())
+}
+
+fn pair_sid(sid: &[u8; 32], sender: usize, receiver: usize) -> Vec<u8> {
+    let mut v = sid.to_vec();
+    v.extend_from_slice(&[sender as u8, receiver as u8]);
+    v
+}
+
+impl Party {
+    /// Base OTs for every ordered pair: 128 endemic OTs over ML-KEM-1024 in each direction.
+    /// Two rounds.
+    pub fn setup_ot(&mut self) -> Result<()> {
+        let (me, delta) = (self.me(), self.pre.delta);
+        let peers: Vec<usize> = self.net.peers().collect();
+        // As the future COT sender (key holder) this party is the base-OT receiver.
+        let mut states = Vec::new();
+        for &p in &peers {
+            let (st, msg) = BaseOtReceiver::start(&CotSender::base_choices(delta), &pair_sid(&self.sid, me, p), &mut self.prg);
+            self.net.send(p, msg)?;
+            states.push(st);
+        }
+        for &p in &peers {
+            let msg = self.net.recv(p)?;
+            let (pairs, reply) = sender_respond(&msg, KAPPA, &pair_sid(&self.sid, p, me), &mut self.prg)
+                .map_err(|_| MpcError::Malformed("base OT"))?;
+            self.pre.cot_recv[p] = Some(CotReceiver::new(&pairs));
+            self.net.send(p, reply)?;
+        }
+        for (&p, st) in peers.iter().zip(states) {
+            let reply = self.net.recv(p)?;
+            let seeds = st.finish(&reply).map_err(|_| MpcError::Malformed("base OT"))?;
+            self.pre.cot_send[p] = Some(CotSender::new(delta, &seeds));
+        }
+        Ok(())
+    }
+
+    /// `count` fresh random authenticated bits (rounded up to a multiple of 8). Three rounds.
+    pub fn gen_abits(&mut self, count: usize) -> Result<AuthBits> {
+        let (me, n) = (self.me(), self.n());
+        let m = count.div_ceil(8) * 8;
+        let peers: Vec<usize> = self.net.peers().collect();
+        let bits = self.prg.bytes((m + CHECK_BITS) / 8);
+        let mut macs: Vec<Vec<u128>> = vec![Vec::new(); n];
+        for (k, &p) in peers.iter().enumerate() {
+            let (mut u, t) = self.pre.cot_recv[p].as_mut().ok_or(MpcError::Protocol("setup_ot first"))?.extend(&bits);
+            if self.fault == Fault::CotMatrix && k == 0 {
+                // Row 0 gets a different choice bit in a random half of the columns.
+                let flips = self.prg.bytes(KAPPA);
+                for (j, f) in flips.iter().enumerate() {
+                    u[j * bits.len()] ^= f & 1;
+                }
+            }
+            self.net.send(p, u)?;
+            macs[p] = t;
+        }
+        let coin = self.coin_commit()?;
+        let mut keys: Vec<Vec<u128>> = vec![Vec::new(); n];
+        for &p in &peers {
+            let u = self.net.recv(p)?;
+            keys[p] = self.pre.cot_send[p]
+                .as_mut()
+                .ok_or(MpcError::Protocol("setup_ot first"))?
+                .extend(bits.len(), &u)
+                .map_err(|_| MpcError::Malformed("OT extension matrix"))?;
+        }
+        let seed = self.coin_open(coin)?;
+        let chi = ext::check_coefficients(&seed, m);
+        let x_tilde = ext::receiver_check_x(&bits, &chi);
+        self.net.broadcast(&x_tilde.to_le_bytes())?;
+        for &p in &peers {
+            self.net.send(p, ext::receiver_check_t(&macs[p], &chi).to_le_bytes().to_vec())?;
+        }
+        let xs = self.net.recv_broadcasts()?;
+        for &p in &peers {
+            let t = self.net.recv(p)?;
+            let (Ok(x), Ok(t)) = (<[u8; 16]>::try_from(xs[p].as_slice()), <[u8; 16]>::try_from(t.as_slice())) else {
+                return Err(MpcError::Malformed("OT check"));
+            };
+            if ext::sender_check(self.pre.delta, &keys[p], &chi, u128::from_le_bytes(x), u128::from_le_bytes(t)).is_err() {
+                return cheat(Check::OtConsistency, p);
+            }
+        }
+        let mut out = AuthBits::zeros(n, me, m);
+        for i in 0..m {
+            out.bits[i] = (bits[i / 8] >> (i % 8)) & 1;
+        }
+        for &p in &peers {
+            let s = out.slot(p);
+            for i in 0..m {
+                out.macs[i * (n - 1) + s] = macs[p][i];
+                out.keys[i * (n - 1) + s] = keys[p][i];
+            }
+        }
+        self.pre.made_abits += m as u64;
+        Ok(out)
+    }
+
+    /// Top the pool of random authenticated bits up to at least `count`.
+    pub fn ensure_abits(&mut self, count: usize) -> Result<()> {
+        const BATCH: usize = 1 << 20;
+        while self.pre.pool.len() < count {
+            let need = (count - self.pre.pool.len()).min(BATCH);
+            let fresh = self.gen_abits(need)?;
+            self.pre.pool.append(fresh);
+        }
+        Ok(())
+    }
+
+    /// Send this party's shares of `vals` to every peer with a digest of the MACs.
+    pub(crate) fn open_send(&mut self, vals: &AuthBits) -> Result<()> {
+        let mut packed = pack_bits(&vals.bits);
+        if self.fault == Fault::OpenShare && !packed.is_empty() {
+            packed[0] ^= 1;
+        }
+        for p in self.net.peers().collect::<Vec<_>>() {
+            let mut h = Sponge::new(136, 0x06);
+            for i in 0..vals.len() {
+                h.absorb(&vals.mac(i, p).to_le_bytes());
+            }
+            let mut msg = packed.clone();
+            let mut d = [0u8; 32];
+            h.squeeze(&mut d);
+            msg.extend_from_slice(&d);
+            self.net.send(p, msg)?;
+        }
+        Ok(())
+    }
+
+    /// Receive every peer's shares of `vals`, verify their MACs, and return the opened bits.
+    pub(crate) fn open_recv(&mut self, vals: &AuthBits) -> Result<Vec<u8>> {
+        let len = vals.len();
+        let mut out = vals.bits.clone();
+        for p in self.net.peers().collect::<Vec<_>>() {
+            let msg = self.net.recv(p)?;
+            if msg.len() != len.div_ceil(8) + 32 {
+                return Err(MpcError::Malformed("opening"));
+            }
+            let theirs = unpack_bits(&msg[..msg.len() - 32], len)?;
+            let mut h = Sponge::new(136, 0x06);
+            for i in 0..len {
+                let expect = vals.key(i, p) ^ (self.pre.delta & mask128(theirs[i] == 1));
+                h.absorb(&expect.to_le_bytes());
+                out[i] ^= theirs[i];
+            }
+            let mut d = [0u8; 32];
+            h.squeeze(&mut d);
+            if !ct_eq(&d, &msg[msg.len() - 32..]) {
+                return cheat(Check::Mac, p);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Open authenticated bits to everyone. One round.
+    pub fn open(&mut self, vals: &AuthBits) -> Result<Vec<u8>> {
+        self.open_send(vals)?;
+        self.open_recv(vals)
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::party::{all_ok, local_parties, run_all};
+
+    /// The MAC relation between every ordered pair, and the reconstructed bits.
+    pub(crate) fn check_shares(shares: &[AuthBits], deltas: &[u128]) -> Vec<u8> {
+        let n = shares.len();
+        let len = shares[0].len();
+        let mut value = vec![0u8; len];
+        for i in 0..n {
+            assert_eq!(shares[i].len(), len);
+            for t in 0..len {
+                value[t] ^= shares[i].bits[t];
+                for j in 0..n {
+                    if i != j {
+                        let want = shares[j].key(t, i) ^ if shares[i].bits[t] == 1 { deltas[j] } else { 0 };
+                        assert_eq!(shares[i].mac(t, j), want, "party {i} bit {t} under party {j}");
+                    }
+                }
+            }
+        }
+        value
+    }
+
+    #[test]
+    fn authenticated_bits_satisfy_the_mac_relation_and_open() {
+        for n in [2usize, 3] {
+            let (mut parties, _) = local_parties(n);
+            all_ok(run_all(&mut parties, Party::setup_ot)).unwrap();
+            let shares = all_ok(run_all(&mut parties, |p| p.gen_abits(1000))).unwrap();
+            let deltas: Vec<u128> = parties.iter().map(|p| p.pre.delta).collect();
+            let value = check_shares(&shares, &deltas);
+            assert!(value.iter().any(|b| *b == 1) && value.iter().any(|b| *b == 0));
+            let opened = all_ok(run_all(&mut parties, |p| {
+                let mine = shares[p.me()].clone();
+                p.open(&mine)
+            }))
+            .unwrap();
+            assert!(opened.iter().all(|o| *o == value));
+            // Linear combinations keep the relation, including public constants.
+            let mut combo: Vec<AuthBits> = shares.iter().map(|s| s.slice(0..3)).collect();
+            for (c, p) in combo.iter_mut().zip(&parties) {
+                c.set_xor(2, 0, 1);
+                c.add_const(0, true, p.pre.delta);
+            }
+            let v = check_shares(&combo, &deltas);
+            assert_eq!(v, vec![value[0] ^ 1, value[1], value[0] ^ value[1]]);
+        }
+    }
+
+    #[test]
+    fn a_flipped_opening_and_a_bad_ot_matrix_abort() {
+        let (mut parties, _) = local_parties(3);
+        all_ok(run_all(&mut parties, Party::setup_ot)).unwrap();
+        let shares = all_ok(run_all(&mut parties, |p| p.gen_abits(64))).unwrap();
+        parties[2].fault = Fault::OpenShare;
+        let r = run_all(&mut parties, |p| {
+            let mine = shares[p.me()].clone();
+            p.open(&mine)
+        });
+        assert_eq!(r[0], Err(MpcError::Cheat { check: Check::Mac, peer: Some(2) }));
+        assert_eq!(r[1], Err(MpcError::Cheat { check: Check::Mac, peer: Some(2) }));
+
+        let (mut parties, _) = local_parties(2);
+        all_ok(run_all(&mut parties, Party::setup_ot)).unwrap();
+        parties[1].fault = Fault::CotMatrix;
+        let r = run_all(&mut parties, |p| p.gen_abits(64));
+        assert_eq!(r[0].as_ref().err(), Some(&MpcError::Cheat { check: Check::OtConsistency, peer: Some(1) }));
+    }
+}

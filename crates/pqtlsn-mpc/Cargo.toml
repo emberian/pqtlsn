@@ -7,3 +7,4 @@ repository.workspace = true
 
 [dependencies]
 pqtlsn-crypto = { path = "../pqtlsn-crypto" }
+zeroize = { workspace = true }

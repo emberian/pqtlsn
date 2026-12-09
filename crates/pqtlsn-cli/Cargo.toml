@@ -7,5 +7,11 @@ repository.workspace = true
 
 [dependencies]
 pqtlsn-crypto = { path = "../pqtlsn-crypto" }
-pqtlsn-mpc = { path = "../pqtlsn-mpc" }
 pqtlsn-tls = { path = "../pqtlsn-tls" }
+clap = { version = "4.5.53", features = ["derive"] }
+hex = "0.4.3"
+serde_json = "1.0.145"
+
+[[bin]]
+name = "pqtlsn"
+path = "src/main.rs"

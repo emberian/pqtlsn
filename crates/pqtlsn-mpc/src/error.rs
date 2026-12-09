@@ -1,0 +1,68 @@
+//! Errors of the MPC engine.
+
+/// Which verification caught a deviating peer.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Check {
+    /// The KOS correlation check of an OT extension.
+    OtConsistency,
+    /// A hash commitment did not open to the committed value.
+    Commitment,
+    /// An information-theoretic MAC on an opened or garbled value.
+    Mac,
+    /// The correctness check of authenticated AND triples.
+    Triple,
+    /// A garbled-circuit wire label presented as proof of a masked value.
+    Label,
+    /// Parties disagree about a broadcast message.
+    Broadcast,
+    /// Parties disagree about the public inputs or the circuit.
+    PublicInput,
+    /// An ML-DSA-87 signature.
+    Signature,
+    /// The authenticated channel handshake or a sealed frame.
+    Channel,
+    /// A released Shamir share does not match its commitment.
+    ShareCommitment,
+}
+
+/// Why a protocol step failed.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum MpcError {
+    /// A check failed: some peer deviated from the protocol. The session is dead.
+    Cheat { check: Check, peer: Option<usize> },
+    /// Another party aborted (or its transport closed).
+    PeerAborted,
+    /// A message with an impossible length or encoding.
+    Malformed(&'static str),
+    /// The API was driven out of order.
+    Protocol(&'static str),
+    /// The ephemeral key share was already used for its one decapsulation.
+    KeyShareConsumed,
+    /// A notary seat refused: wrong statement, second commitment, or no quorum.
+    Refused(&'static str),
+    /// Too few or too many wrong shares to reconstruct.
+    Reconstruction(&'static str),
+}
+
+impl core::fmt::Display for MpcError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Cheat { check, peer: Some(p) } => write!(f, "{check:?} check failed against party {p}"),
+            Self::Cheat { check, peer: None } => write!(f, "{check:?} check failed"),
+            Self::PeerAborted => f.write_str("a peer aborted"),
+            Self::Malformed(m) => write!(f, "malformed message: {m}"),
+            Self::Protocol(m) => write!(f, "protocol misuse: {m}"),
+            Self::KeyShareConsumed => f.write_str("the ephemeral key share was already consumed"),
+            Self::Refused(m) => write!(f, "refused: {m}"),
+            Self::Reconstruction(m) => write!(f, "reconstruction failed: {m}"),
+        }
+    }
+}
+
+impl std::error::Error for MpcError {}
+
+pub type Result<T> = core::result::Result<T, MpcError>;
+
+pub(crate) fn cheat<T>(check: Check, peer: usize) -> Result<T> {
+    Err(MpcError::Cheat { check, peer: Some(peer) })
+}

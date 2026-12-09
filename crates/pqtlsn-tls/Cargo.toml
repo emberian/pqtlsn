@@ -7,4 +7,19 @@ repository.workspace = true
 
 [dependencies]
 pqtlsn-crypto = { path = "../pqtlsn-crypto" }
-pqtlsn-mpc = { path = "../pqtlsn-mpc" }
+aes-gcm = { version = "0.10.3", default-features = false, features = ["aes", "alloc"] }
+chacha20poly1305 = { version = "0.10.1", default-features = false, features = ["alloc"] }
+hex = { version = "0.4.3", features = ["serde"] }
+hmac = "0.12.1"
+p384 = { version = "0.13.1", default-features = false, features = ["arithmetic", "ecdh", "std"] }
+rand_core = { version = "0.6.4", features = ["getrandom"] }
+rustls-pki-types = "1.15.1"
+rustls-webpki = { version = "0.103.8", features = ["ring"] }
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.145"
+sha2 = "0.10.9"
+sha3 = "0.10.8"
+webpki-roots = "1.0.12"
+x509-parser = "0.18.1"
+zeroize = { version = "1.8", features = ["alloc"] }
+

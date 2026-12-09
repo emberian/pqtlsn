@@ -1,0 +1,405 @@
+//! Party-to-party transport: an in-process mesh with byte, message and round accounting, and an
+//! ML-KEM-1024 / ML-DSA-87 authenticated encryption layer for every link.
+//!
+//! *Rounds* are counted as message-dependency depth: a message sent after its sender has received
+//! messages of depth at most `d` has depth `d + 1`, and several messages sent back to back share a
+//! depth. The largest depth is the number of sequential network flights, i.e. the wall-clock cost
+//! in units of one-way latency, independent of how the threads happened to interleave.
+
+use crate::error::{cheat, Check, MpcError, Result};
+use pqtlsn_crypto::aead::{chacha20_poly1305_open, chacha20_poly1305_seal};
+use pqtlsn_crypto::kdf::{hkdf_expand_label, hkdf_extract, HashAlg};
+use pqtlsn_crypto::keccak::sha3_256_parts;
+use pqtlsn_crypto::mldsa;
+use pqtlsn_crypto::mlkem::{self, DecapsKey, ML_KEM_1024};
+use pqtlsn_crypto::rng::Prg;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::sync::Arc;
+use std::time::Duration;
+use zeroize::Zeroize;
+
+/// Shared traffic counters of a mesh.
+#[derive(Default)]
+pub struct Stats {
+    bytes: AtomicU64,
+    messages: AtomicU64,
+    rounds: AtomicU64,
+}
+
+/// A point-in-time reading of [`Stats`].
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct Traffic {
+    /// Payload bytes sent by all parties (including AEAD tags on sealed links).
+    pub bytes: u64,
+    pub messages: u64,
+    /// Message-dependency depth so far.
+    pub rounds: u64,
+}
+
+impl Traffic {
+    /// Traffic since `earlier`.
+    #[must_use]
+    pub fn since(&self, earlier: &Self) -> Self {
+        Self { bytes: self.bytes - earlier.bytes, messages: self.messages - earlier.messages, rounds: self.rounds - earlier.rounds }
+    }
+}
+
+impl Stats {
+    #[must_use]
+    pub fn snapshot(&self) -> Traffic {
+        Traffic {
+            bytes: self.bytes.load(Ordering::Relaxed),
+            messages: self.messages.load(Ordering::Relaxed),
+            rounds: self.rounds.load(Ordering::Relaxed),
+        }
+    }
+}
+
+struct Frame {
+    depth: u64,
+    data: Vec<u8>,
+}
+
+struct Sealed {
+    send_key: [u8; 32],
+    recv_key: [u8; 32],
+    send_ctr: u64,
+    recv_ctr: u64,
+}
+
+impl Drop for Sealed {
+    fn drop(&mut self) {
+        self.send_key.zeroize();
+        self.recv_key.zeroize();
+    }
+}
+
+/// One party's endpoint of the mesh.
+pub struct Net {
+    me: usize,
+    n: usize,
+    tx: Vec<Option<Sender<Frame>>>,
+    rx: Vec<Option<Receiver<Frame>>>,
+    sealed: Vec<Option<Sealed>>,
+    clock: u64,
+    stats: Arc<Stats>,
+    abort: Arc<AtomicBool>,
+    /// Running digest of every broadcast of each party, as this party saw it.
+    echo: Vec<[u8; 32]>,
+}
+
+fn nonce(ctr: u64) -> [u8; 12] {
+    let mut n = [0u8; 12];
+    n[4..].copy_from_slice(&ctr.to_be_bytes());
+    n
+}
+
+impl Net {
+    #[must_use]
+    pub fn id(&self) -> usize {
+        self.me
+    }
+
+    #[must_use]
+    pub fn parties(&self) -> usize {
+        self.n
+    }
+
+    /// The other parties, in index order.
+    pub fn peers(&self) -> impl Iterator<Item = usize> {
+        let me = self.me;
+        (0..self.n).filter(move |p| *p != me)
+    }
+
+    /// Mark the session dead so that every blocked party returns.
+    pub fn abort(&self) {
+        self.abort.store(true, Ordering::SeqCst);
+    }
+
+    /// Align this party's depth counter with the mesh maximum (phase boundaries).
+    pub fn sync_clock(&mut self) {
+        self.clock = self.stats.rounds.load(Ordering::Relaxed);
+    }
+
+    pub fn send(&mut self, to: usize, data: Vec<u8>) -> Result<()> {
+        debug_assert!(to != self.me && to < self.n);
+        if self.abort.load(Ordering::SeqCst) {
+            return Err(MpcError::PeerAborted);
+        }
+        let data = match &mut self.sealed[to] {
+            Some(s) => {
+                let ct = chacha20_poly1305_seal(&s.send_key, &nonce(s.send_ctr), &[self.me as u8, to as u8], &data);
+                s.send_ctr += 1;
+                ct
+            }
+            None => data,
+        };
+        let depth = self.clock + 1;
+        self.stats.bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
+        self.stats.messages.fetch_add(1, Ordering::Relaxed);
+        self.stats.rounds.fetch_max(depth, Ordering::Relaxed);
+        self.tx[to].as_ref().expect("link").send(Frame { depth, data }).map_err(|_| MpcError::PeerAborted)
+    }
+
+    pub fn recv(&mut self, from: usize) -> Result<Vec<u8>> {
+        debug_assert!(from != self.me && from < self.n);
+        let rx = self.rx[from].as_ref().expect("link");
+        let frame = loop {
+            match rx.recv_timeout(Duration::from_millis(20)) {
+                Ok(f) => break f,
+                Err(RecvTimeoutError::Timeout) => {
+                    if self.abort.load(Ordering::SeqCst) {
+                        return Err(MpcError::PeerAborted);
+                    }
+                }
+                Err(RecvTimeoutError::Disconnected) => return Err(MpcError::PeerAborted),
+            }
+        };
+        self.clock = self.clock.max(frame.depth);
+        match &mut self.sealed[from] {
+            Some(s) => {
+                let pt = chacha20_poly1305_open(&s.recv_key, &nonce(s.recv_ctr), &[from as u8, self.me as u8], &frame.data);
+                s.recv_ctr += 1;
+                pt.ok_or(MpcError::Cheat { check: Check::Channel, peer: Some(from) })
+            }
+            None => Ok(frame.data),
+        }
+    }
+
+    /// Send `data` to every other party.
+    pub fn send_all(&mut self, data: &[u8]) -> Result<()> {
+        for p in self.peers().collect::<Vec<_>>() {
+            self.send(p, data.to_vec())?;
+        }
+        Ok(())
+    }
+
+    /// One message from every other party, indexed by party (own slot empty).
+    pub fn recv_all(&mut self) -> Result<Vec<Vec<u8>>> {
+        let mut out = vec![Vec::new(); self.n];
+        for p in self.peers().collect::<Vec<_>>() {
+            out[p] = self.recv(p)?;
+        }
+        Ok(out)
+    }
+
+    fn absorb_echo(&mut self, sender: usize, data: &[u8]) {
+        self.echo[sender] = sha3_256_parts(&[&self.echo[sender], &(data.len() as u64).to_le_bytes(), data]);
+    }
+
+    /// Send the same message to everyone and record it for [`Self::check_broadcasts`].
+    pub fn broadcast(&mut self, data: &[u8]) -> Result<()> {
+        self.absorb_echo(self.me, data);
+        self.send_all(data)
+    }
+
+    /// Receive one broadcast from every other party.
+    pub fn recv_broadcasts(&mut self) -> Result<Vec<Vec<u8>>> {
+        let out = self.recv_all()?;
+        for p in self.peers().collect::<Vec<_>>() {
+            self.absorb_echo(p, &out[p]);
+        }
+        Ok(out)
+    }
+
+    /// Echo round: every party compares its record of all broadcasts so far with every other
+    /// party's. A party that told different peers different things is caught here. With two
+    /// parties there is nothing to compare.
+    pub fn check_broadcasts(&mut self) -> Result<()> {
+        if self.n == 2 {
+            return Ok(());
+        }
+        let parts: Vec<&[u8]> = self.echo.iter().map(|e| e.as_slice()).collect();
+        let digest = sha3_256_parts(&parts);
+        self.send_all(&digest)?;
+        let got = self.recv_all()?;
+        for p in self.peers() {
+            if got[p] != digest {
+                return cheat(Check::Broadcast, p);
+            }
+        }
+        Ok(())
+    }
+
+    /// Key every link with ML-KEM-1024 under ML-DSA-87 identities and seal all later traffic with
+    /// ChaCha20-Poly1305. `roster[p]` is party `p`'s verification key. Two rounds.
+    pub fn secure_links(&mut self, identity: &mldsa::SigningKey, roster: &[Vec<u8>], sid: &[u8], prg: &mut Prg) -> Result<()> {
+        const CTX: &[u8] = b"pqtlsn/link/v1";
+        let peers: Vec<usize> = self.peers().collect();
+        let me = self.me;
+        // The lower index initiates.
+        let mut dks: Vec<Option<DecapsKey>> = (0..self.n).map(|_| None).collect();
+        let mut eks: Vec<Vec<u8>> = vec![Vec::new(); self.n];
+        for &p in peers.iter().filter(|p| **p > me) {
+            let dk = DecapsKey::generate(&ML_KEM_1024, prg);
+            let ek = dk.encapsulation_key().to_vec();
+            let to_sign = sha3_256_parts(&[sid, &[self.me as u8, p as u8], &ek]);
+            let mut msg = ek.clone();
+            msg.extend_from_slice(&identity.sign(&to_sign, CTX, prg));
+            self.send(p, msg)?;
+            eks[p] = ek;
+            dks[p] = Some(dk);
+        }
+        let mut keys: Vec<Option<[u8; 32]>> = vec![None; self.n];
+        let mut transcripts: Vec<[u8; 32]> = vec![[0; 32]; self.n];
+        for &p in peers.iter().filter(|p| **p < me) {
+            let msg = self.recv(p)?;
+            let ek_len = ML_KEM_1024.ek_len();
+            if msg.len() != ek_len + mldsa::SIG_LEN {
+                return Err(MpcError::Malformed("link hello"));
+            }
+            let (ek, sig) = msg.split_at(ek_len);
+            let signed = sha3_256_parts(&[sid, &[p as u8, self.me as u8], ek]);
+            if !mldsa::verify(&roster[p], &signed, CTX, sig) {
+                return cheat(Check::Channel, p);
+            }
+            let (ct, k) = mlkem::encapsulate(&ML_KEM_1024, ek, prg).map_err(|_| MpcError::Malformed("link ek"))?;
+            let th = sha3_256_parts(&[sid, &[p as u8, self.me as u8], ek, &ct]);
+            let mut reply = ct;
+            reply.extend_from_slice(&identity.sign(&th, CTX, prg));
+            self.send(p, reply)?;
+            keys[p] = Some(k);
+            transcripts[p] = th;
+        }
+        for &p in peers.iter().filter(|p| **p > me) {
+            let msg = self.recv(p)?;
+            let ct_len = ML_KEM_1024.ct_len();
+            if msg.len() != ct_len + mldsa::SIG_LEN {
+                return Err(MpcError::Malformed("link reply"));
+            }
+            let (ct, sig) = msg.split_at(ct_len);
+            let th = sha3_256_parts(&[sid, &[self.me as u8, p as u8], &eks[p], ct]);
+            if !mldsa::verify(&roster[p], &th, CTX, sig) {
+                return cheat(Check::Channel, p);
+            }
+            let k = dks[p].take().expect("initiated").decapsulate(ct).map_err(|_| MpcError::Malformed("link ct"))?;
+            keys[p] = Some(k);
+            transcripts[p] = th;
+        }
+        for &p in &peers {
+            let mut k = keys[p].take().expect("keyed");
+            let mut prk = hkdf_extract(HashAlg::Sha384, &transcripts[p], &k);
+            k.zeroize();
+            let lo_to_hi: [u8; 32] = hkdf_expand_label(HashAlg::Sha384, &prk, "pqtlsn lo>hi", b"", 32).try_into().unwrap();
+            let hi_to_lo: [u8; 32] = hkdf_expand_label(HashAlg::Sha384, &prk, "pqtlsn hi>lo", b"", 32).try_into().unwrap();
+            prk.zeroize();
+            let (send_key, recv_key) = if self.me < p { (lo_to_hi, hi_to_lo) } else { (hi_to_lo, lo_to_hi) };
+            self.sealed[p] = Some(Sealed { send_key, recv_key, send_ctr: 0, recv_ctr: 0 });
+        }
+        Ok(())
+    }
+}
+
+/// A fully connected in-process mesh of `n` endpoints sharing one set of counters.
+#[must_use]
+pub fn local_mesh(n: usize) -> (Vec<Net>, Arc<Stats>) {
+    assert!((2..=255).contains(&n));
+    let stats = Arc::new(Stats::default());
+    let abort = Arc::new(AtomicBool::new(false));
+    let mut txs: Vec<Vec<Option<Sender<Frame>>>> = (0..n).map(|_| (0..n).map(|_| None).collect()).collect();
+    let mut rxs: Vec<Vec<Option<Receiver<Frame>>>> = (0..n).map(|_| (0..n).map(|_| None).collect()).collect();
+    for i in 0..n {
+        for j in 0..n {
+            if i != j {
+                let (tx, rx) = channel();
+                txs[i][j] = Some(tx);
+                rxs[j][i] = Some(rx);
+            }
+        }
+    }
+    let nets = txs
+        .into_iter()
+        .zip(rxs)
+        .enumerate()
+        .map(|(me, (tx, rx))| Net {
+            me,
+            n,
+            tx,
+            rx,
+            sealed: (0..n).map(|_| None).collect(),
+            clock: 0,
+            stats: stats.clone(),
+            abort: abort.clone(),
+            echo: vec![[0u8; 32]; n],
+        })
+        .collect();
+    (nets, stats)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn depth_counts_flights_not_messages() {
+        let (mut nets, stats) = local_mesh(3);
+        let (a, rest) = nets.split_at_mut(1);
+        let (b, c) = rest.split_at_mut(1);
+        let (a, b, c) = (&mut a[0], &mut b[0], &mut c[0]);
+        a.send(1, vec![1]).unwrap();
+        a.send(2, vec![2, 2]).unwrap(); // same flight
+        assert_eq!(b.recv(0).unwrap(), vec![1]);
+        b.send(2, vec![3]).unwrap(); // depends on a's message: depth 2
+        assert_eq!(c.recv(0).unwrap(), vec![2, 2]);
+        assert_eq!(c.recv(1).unwrap(), vec![3]);
+        c.send(0, vec![4]).unwrap(); // depth 3
+        assert_eq!(a.recv(2).unwrap(), vec![4]);
+        assert_eq!(stats.snapshot(), Traffic { bytes: 5, messages: 4, rounds: 3 });
+    }
+
+    #[test]
+    fn sealed_links_authenticate_and_encrypt() {
+        let (mut nets, stats) = local_mesh(3);
+        let mut prg = Prg::new(&[1u8; 32], 0);
+        let ids: Vec<mldsa::SigningKey> = (0..3).map(|_| mldsa::SigningKey::generate(&mut prg)).collect();
+        let roster: Vec<Vec<u8>> = ids.iter().map(mldsa::SigningKey::public_key).collect();
+        std::thread::scope(|s| {
+            for (net, id) in nets.iter_mut().zip(&ids) {
+                let roster = &roster;
+                s.spawn(move || {
+                    let mut prg = Prg::from_os();
+                    net.secure_links(id, roster, b"sid", &mut prg).unwrap();
+                });
+            }
+        });
+        let before = stats.snapshot();
+        nets[0].send(2, b"hello seat".to_vec()).unwrap();
+        assert_eq!(nets[2].recv(0).unwrap(), b"hello seat");
+        assert_eq!(stats.snapshot().since(&before).bytes, 10 + 16);
+        // A frame from the wrong position in the stream does not open.
+        nets[0].send(1, b"one".to_vec()).unwrap();
+        nets[0].send(1, b"two".to_vec()).unwrap();
+        nets[1].sealed[0].as_mut().unwrap().recv_ctr = 1;
+        assert_eq!(nets[1].recv(0), Err(MpcError::Cheat { check: Check::Channel, peer: Some(0) }));
+    }
+
+    #[test]
+    fn a_forged_identity_is_refused() {
+        let (mut nets, _) = local_mesh(2);
+        let mut prg = Prg::new(&[2u8; 32], 0);
+        let ids: Vec<mldsa::SigningKey> = (0..3).map(|_| mldsa::SigningKey::generate(&mut prg)).collect();
+        // Party 0 signs with a key that is not the one in the roster.
+        let roster = vec![ids[2].public_key(), ids[1].public_key()];
+        let results: Vec<Result<()>> = std::thread::scope(|s| {
+            let hs: Vec<_> = nets
+                .iter_mut()
+                .zip(&ids)
+                .map(|(net, id)| {
+                    let roster = &roster;
+                    s.spawn(move || {
+                        let mut prg = Prg::from_os();
+                        let r = net.secure_links(id, roster, b"sid", &mut prg);
+                        if r.is_err() {
+                            net.abort();
+                        }
+                        r
+                    })
+                })
+                .collect();
+            hs.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert_eq!(results[1], Err(MpcError::Cheat { check: Check::Channel, peer: Some(0) }));
+        assert!(results[0].is_err());
+    }
+}

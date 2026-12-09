@@ -6,3 +6,6 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+zeroize = { workspace = true }
+getrandom = { workspace = true }
+fips204 = { workspace = true }

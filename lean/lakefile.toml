@@ -1,0 +1,5 @@
+name = "pqtlsn"
+defaultTargets = ["PqTlsn"]
+
+[[lean_lib]]
+name = "PqTlsn"
