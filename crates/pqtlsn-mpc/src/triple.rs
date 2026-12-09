@@ -474,8 +474,13 @@ mod tests {
             all_ok(run_all(&mut parties, Party::setup_ot)).unwrap();
             parties[1].fault = fault;
             let r = run_all(&mut parties, |p| p.ensure_triples(64, 1 << 16));
+            // Some honest party names the check; every honest party fails (one that is still
+            // waiting for a message when another party has already aborted sees `PeerAborted`),
+            // and nobody holds a triple.
+            let cheat = MpcError::Cheat { check: Check::Triple, peer: None };
+            assert!((0..n).any(|p| p != 1 && r[p].as_ref().err() == Some(&cheat)), "n = {n}, {fault:?}: {r:?}");
             for honest in (0..n).filter(|p| *p != 1) {
-                assert_eq!(r[honest], Err(MpcError::Cheat { check: Check::Triple, peer: None }), "n = {n}, {fault:?}");
+                assert!(matches!(&r[honest], Err(e) if *e == cheat || *e == MpcError::PeerAborted), "n = {n}, {fault:?}: {r:?}");
             }
             assert!(parties.iter().all(|p| p.pre.triples[0].is_empty()));
         }
