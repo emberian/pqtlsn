@@ -8,12 +8,10 @@ commit that the reviewers have not yet re-read. Known open, each line removed wh
 - With `t = n`, a seat that posts a wrong share cannot be told apart and the request ends with the seats
   silent (H3, the `t = n` part).
 
-The design as a reviewer should attack it, with its open questions (Q1 to Q16), is
-[`docs/sol-pqtlsn-design.md`](../docs/sol-pqtlsn-design.md). Among those the code does not settle: under the
-asymmetric engine a prover that peeked can commit anything and get its bond back (Q1); a bad tag or a server
-alert counts against the prover although an on-path party can cause either (Q3); a release that lands after the
-secret is out is refused, so the slowest honest seat is unpaid (Q14); a chain-ordered request is one record, at
-most 16 KB (Q16).
+Open design questions the code does not settle: under the asymmetric engine a prover that peeked can
+commit anything and get its bond back; a bad tag or a server alert counts against the prover although an
+on-path party can cause either; a release that lands after the secret is out is refused, so the slowest
+honest seat is unpaid; a chain-ordered request is one record, at most 16 KB.
 
 Deployment to devnet or mainnet is ember's decision. Nothing below has been run against devnet; it
 has been run end to end against a local `solana-test-validator` (Agave 4.0.2).
