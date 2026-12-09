@@ -11,7 +11,7 @@ use crate::xorand::Artifact;
 use pqtlsn_crypto::field::{Fe1305, Fe25519};
 use pqtlsn_crypto::kdf::{hkdf_label, HashAlg};
 use pqtlsn_crypto::keccak;
-use pqtlsn_crypto::mlkem::{DECODE_ONE_RANGE, Q};
+use pqtlsn_crypto::mlkem::Q;
 use pqtlsn_crypto::sha2::{IV256, IV384};
 
 pub type Bits = Vec<Bit>;
@@ -24,53 +24,6 @@ pub type Bits = Vec<Bit>;
 #[must_use]
 pub fn const_word(v: u128, width: usize) -> Bits {
     (0..width).map(|i| Bit::Const(i < 128 && (v >> i) & 1 == 1)).collect()
-}
-
-/// `x + y + cin` over `x.len()` bits: `(sum, carry_out)`. One AND per bit.
-pub fn add_carry(b: &mut Builder, x: &[Bit], y: &[Bit], cin: Bit) -> (Bits, Bit) {
-    assert_eq!(x.len(), y.len());
-    let mut c = cin;
-    let mut sum = Vec::with_capacity(x.len());
-    for (xi, yi) in x.iter().zip(y) {
-        let xc = b.xor(*xi, c);
-        let yc = b.xor(*yi, c);
-        sum.push(b.xor(xc, *yi));
-        let t = b.and(xc, yc);
-        c = b.xor(c, t);
-    }
-    (sum, c)
-}
-
-/// `x + y` modulo `2^width`.
-pub fn add(b: &mut Builder, x: &[Bit], y: &[Bit]) -> Bits {
-    assert_eq!(x.len(), y.len());
-    let mut c = Bit::ZERO;
-    let n = x.len();
-    let mut sum = Vec::with_capacity(n);
-    for i in 0..n {
-        let xc = b.xor(x[i], c);
-        sum.push(b.xor(xc, y[i]));
-        if i + 1 < n {
-            let yc = b.xor(y[i], c);
-            let t = b.and(xc, yc);
-            c = b.xor(c, t);
-        }
-    }
-    sum
-}
-
-/// `x >= c` for the unsigned value `x` and a public constant given as little-endian limbs.
-pub fn ge_const(b: &mut Builder, x: &[Bit], c: &[u64]) -> Bit {
-    // Carry out of x + !c + 1.
-    let not_c: Bits = (0..x.len()).map(|i| Bit::Const(!(i / 64 < c.len() && (c[i / 64] >> (i % 64)) & 1 == 1))).collect();
-    for (i, limb) in c.iter().enumerate() {
-        for bit in 0..64 {
-            if 64 * i + bit >= x.len() && (limb >> bit) & 1 == 1 {
-                return Bit::ZERO; // c does not fit in x's width
-            }
-        }
-    }
-    add_carry(b, x, &not_c, Bit::ONE).1
 }
 
 /// The Lean-emitted circuit for `x ± y mod p` at `x`'s width: Poly1305's `2^130 - 5`, Curve25519's
@@ -307,40 +260,8 @@ pub fn chacha20_block(b: &mut Builder, key: &[Bit], counter: u32, nonce: &[Bit])
 // ML-KEM decoding.
 // ---------------------------------------------------------------------------------------------
 
-/// `Decode`: from every party's additive share of the 256 coefficients of
-/// `w = v - s^T u (mod q)` (12 bits each) to the 256 message bits, `m_i = 1` iff
-/// `w_i mod q` lies in `[833, 2496]`.
-///
-/// The integer sum `S` of `n` shares is `w + k q` for some `0 <= k < n`, so the bit is the parity
-/// of the number of thresholds `833 + k q` and `2497 + k q` that `S` reaches.
-pub fn mlkem_decode(b: &mut Builder, shares: &[Vec<Bits>]) -> Bits {
-    let n = shares.len();
-    assert!(n >= 1 && shares.iter().all(|s| s.len() == 256 && s.iter().all(|c| c.len() == 12)));
-    let width = 12 + (usize::BITS - (n - 1).leading_zeros()) as usize;
-    let q = u64::from(Q);
-    (0..256)
-        .map(|i| {
-            let mut sum: Bits = shares[0][i].clone();
-            sum.resize(width, Bit::ZERO);
-            for s in &shares[1..] {
-                let mut next = s[i].clone();
-                next.resize(width, Bit::ZERO);
-                sum = add(b, &sum, &next);
-            }
-            let mut m = Bit::ZERO;
-            for k in 0..n as u64 {
-                for t in [u64::from(DECODE_ONE_RANGE.0), u64::from(DECODE_ONE_RANGE.1) + 1] {
-                    let ge = ge_const(b, &sum, &[t + k * q]);
-                    m = b.xor(m, ge);
-                }
-            }
-            m
-        })
-        .collect()
-}
-
-/// The rounding width of [`mlkem_decode_rounded`] for `parties` shares, or `None` where the
-/// exact decode is used. Chosen in `analysis/decode_failure.py` so that a decapsulation fails with
+/// The rounding width of [`mlkem_decode_rounded`] for `parties` shares, or `None` above five
+/// (refused by [`crate::session::Config::check`]). Chosen in `analysis/decode_failure.py` so that a decapsulation fails with
 /// probability at most `2^-128` for ML-KEM-768 and ML-KEM-1024; the correctness margin for each
 /// width is proved in `lean/PqTlsn/LocalRounding.lean` (`rounded_six`, `rounded3_k6`,
 /// `rounded4_k7`, `rounded5_k7`).
@@ -477,37 +398,6 @@ mod tests {
     }
 
     #[test]
-    fn adders_and_comparisons() {
-        let mut prg = Prg::new(&[1u8; 32], 0);
-        for _ in 0..50 {
-            let (x, y, c) = (prg.next_u64() as u32, prg.next_u64() as u32, prg.next_u64() as u32);
-            let mut inp = x.to_le_bytes().to_vec();
-            inp.extend_from_slice(&y.to_le_bytes());
-            let (out, _) = run(&inp, |b, i| {
-                let mut o = add(b, &i[..32], &i[32..]);
-                let ge = ge_const(b, &i[..32], &[u64::from(c)]);
-                let (s2, carry) = add_carry(b, &i[..32], &i[32..], Bit::ONE);
-                o.push(ge);
-                o.push(carry);
-                o.extend(vec![Bit::ZERO; 6]);
-                o.extend(s2);
-                o
-            });
-            assert_eq!(out[..4], x.wrapping_add(y).to_le_bytes());
-            assert_eq!(out[4] & 1, u8::from(x >= c));
-            assert_eq!((out[4] >> 1) & 1, u8::from(u64::from(x) + u64::from(y) + 1 > u64::from(u32::MAX)));
-            assert_eq!(out[5..9], x.wrapping_add(y).wrapping_add(1).to_le_bytes());
-        }
-        // ge_const with a constant wider than the value.
-        let (out, _) = run(&[0xff], |b, i| {
-            let mut o = vec![ge_const(b, i, &[256]), ge_const(b, i, &[255]), ge_const(b, i, &[0])];
-            o.resize(8, Bit::ZERO);
-            o
-        });
-        assert_eq!(out[0], 0b110);
-    }
-
-    #[test]
     fn modular_adders_match_the_fields() {
         let mut prg = Prg::new(&[2u8; 32], 0);
         for _ in 0..20 {
@@ -641,52 +531,6 @@ mod tests {
         let (out, c) = run(&inp, |b, i| chacha20_block(b, &i[..256], 7, &i[256..]));
         assert_eq!(out, pqtlsn_crypto::chacha20::block(&key, 7, &nonce.clone().try_into().unwrap()));
         assert!(c.ands < 10_500, "{}", c.ands);
-    }
-
-    #[test]
-    fn mlkem_decode_matches_native_for_every_boundary() {
-        use pqtlsn_crypto::mlkem::decode_bit;
-        let mut prg = Prg::new(&[7u8; 32], 0);
-        for n in [2usize, 3, 5] {
-            // Coefficient i targets w = boundary values and random values, split into n shares.
-            let targets: Vec<u16> = (0..256)
-                .map(|i| match i {
-                    0 => 0,
-                    1 => 832,
-                    2 => 833,
-                    3 => 2496,
-                    4 => 2497,
-                    5 => 3328,
-                    _ => prg.below(3329) as u16,
-                })
-                .collect();
-            let mut shares = vec![vec![0u16; 256]; n];
-            for i in 0..256 {
-                let mut acc = 0u32;
-                for s in shares.iter_mut().take(n - 1) {
-                    s[i] = prg.below(3329) as u16;
-                    acc += u32::from(s[i]);
-                }
-                shares[n - 1][i] = ((u32::from(targets[i]) + 3329 * n as u32 - acc) % 3329) as u16;
-            }
-            let mut b = Builder::new();
-            let ins: Vec<Vec<Bits>> = (0..n).map(|p| (0..256).map(|_| b.inputs(p, 12)).collect()).collect();
-            let out = mlkem_decode(&mut b, &ins);
-            let c = b.finish();
-            let mut vals = Vec::new();
-            for s in &shares {
-                for coeff in s {
-                    vals.extend((0..12).map(|k| (coeff >> k) & 1 == 1));
-                }
-            }
-            let w = c.eval(&vals);
-            for i in 0..256 {
-                assert_eq!(Circuit::read(&w, out[i]), decode_bit(targets[i]) == 1, "n = {n}, w = {}", targets[i]);
-            }
-            if n == 2 {
-                assert!(c.ands < 17_000, "{}", c.ands);
-            }
-        }
     }
 
     /// Every boundary case the Lean theorems name, including the tightness witnesses: the

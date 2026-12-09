@@ -569,9 +569,9 @@ mod tests {
     #[test]
     fn chunked_equals_whole() {
         let mut b = Builder::new();
-        let x = b.inputs(0, 32);
-        let y = b.inputs(1, 32);
-        let _ = gadgets::add(&mut b, &x, &y);
+        let x = b.inputs(0, 128);
+        let y = b.inputs(1, 128);
+        let _ = gadgets::add_2e128(&mut b, &x, &y);
         let c = b.finish();
         let mut prg = Prg::from_os();
         let (delta, h) = setup(&mut prg);

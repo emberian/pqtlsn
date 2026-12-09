@@ -1,0 +1,1123 @@
+//! One party of a session ([`SessionParty`]): its key share, the stages it runs and checks,
+//! the statement it signs and the release, on an in-process or a TCP mesh.
+
+use super::*;
+
+/// A session party: the prover (index 0) or a notary seat.
+pub struct SessionParty {
+    pub party: Party,
+    pub(crate) cfg: Config,
+    pub(crate) identity: Arc<dyn crate::identity::Identity>,
+    /// ML-DSA-87 verification keys of all parties, by party index.
+    pub(crate) roster: Vec<Vec<u8>>,
+    /// What this party requires of the server's certificate and flight.
+    pub(crate) policy: FlightPolicy,
+    pub(crate) key: Option<EphemeralKeyShare>,
+    pub(crate) key_generated: bool,
+    pub(crate) ek_hash: [u8; 32],
+    /// The joint client `key_share`, as this party computed it at key generation.
+    pub(crate) client_share: Vec<u8>,
+    /// `ClientHello || ServerHello`, checked by this party.
+    pub(super) hellos: Option<Vec<u8>>,
+    /// `Hash(ClientHello || ServerHello)` of the hellos this party checked.
+    pub(crate) hello_hash: Option<Vec<u8>>,
+    /// CHTS and SHTS, opened at the end of the handshake stage.
+    pub(crate) handshake_secrets: Option<HandshakeSecrets>,
+    pub(crate) master: Option<Vec<Handle>>,
+    /// The transcript hash through the server `Finished`, from this party's own verification.
+    pub(crate) handshake_hash: Option<Vec<u8>>,
+    /// [`crate::quorum::cert_chain_digest`] of the chain this party verified.
+    pub(crate) server_cert_digest: Option<[u8; 32]>,
+    /// That chain. A seat validates it again at the time it signs
+    /// ([`SessionParty::own_statement`]), so the signed time is a time it was valid.
+    pub(crate) server_chain: Option<Vec<Vec<u8>>>,
+    /// This party's commitment to the response records it holds.
+    pub(crate) resp_commit: Option<[u8; 32]>,
+    /// [`crate::quorum::sats_commitment`], output by the application stage.
+    pub(crate) sats_commitment: Option<[u8; 32]>,
+    /// `CATS_0 || key || iv` (application stage), kept shared.
+    pub(crate) client_keys: Option<Vec<Handle>>,
+    /// `CATS_1` after a client key update: at a seat from the key-update stage, at the prover
+    /// once the seats hand it over after the response commitment.
+    pub(super) client_update: Option<Vec<u8>>,
+    /// Prover: the generation-one request records and their plaintext, to check `CATS_1`
+    /// against when the seats hand it over.
+    pub(super) tail: Option<(Vec<Vec<u8>>, Vec<u8>)>,
+    /// The request records this party made or agreed to, in wire order.
+    pub(super) request_records: Vec<Vec<u8>>,
+    /// This seat's log of the relayed connection ([`crate::relay`]), when it is on the path.
+    pub wire_log: Option<Arc<crate::relay::WireLog>>,
+    pub(super) seq: u64,
+    pub(crate) request_commit: [u8; 32],
+    /// [`pqtlsn_tls::request::template_digest`] of the request this party checked.
+    pub(crate) request_template: Option<[u8; 32]>,
+    /// Prover: the pad on `SATS_0`.
+    pub(crate) sats_pad: Option<Vec<u8>>,
+    /// Seat: its Shamir share and the salt of its commitment.
+    pub(crate) sats_share: Option<(Vec<u8>, [u8; 32])>,
+    /// Every seat's commitment to its share.
+    pub(crate) share_commitments: Option<Vec<[u8; 32]>>,
+    pub(crate) signed_statement: Option<Vec<u8>>,
+    pub(crate) released: bool,
+    /// The asymmetric engine's state; `None` under [`Engine::Authenticated`].
+    pub gtp: Option<crate::gtp::Gtp>,
+    /// The resumption engine's state; `None` under the other engines.
+    pub(crate) resumption: Option<crate::resumption::PartyState>,
+    /// Work done before the `ClientHello` ([`SessionParty::garble_ahead`]).
+    pub(super) ahead: Ahead,
+    /// [`crate::kschedule`]: the opened `IV1(MS)` and the handles of the kept `IV2(MS)`.
+    pub(super) ks_ms: Option<([u32; 8], Vec<Handle>)>,
+    /// Prover under [`Fault::ForgeResponse`]: the commitment to the forged copy it relayed.
+    pub(crate) forged_response: Option<[u8; 32]>,
+}
+
+/// Stages prepared before the `ClientHello`: the handshake stage built (authenticated engine), or
+/// the ids of the handshake and application stages garbled (asymmetric engine).
+#[derive(Default)]
+pub(super) struct Ahead {
+    pub(super) handshake: Option<Stage>,
+    /// Three or more computing parties: the handshake stage's garbling ([`crate::ywz`]), done
+    /// before the `ClientHello`, so that only inputs, labels and the check cross the network
+    /// between the `ServerHello` and the opened handshake secrets.
+    pub(super) garbled: Option<crate::ywz::Garbled>,
+    pub(super) handshake_id: Option<[u8; 32]>,
+    pub(super) application_id: Option<[u8; 32]>,
+    /// The five stages of the opened-inner-state key schedule ([`crate::kschedule`]), garbled.
+    pub(super) ks_ids: Option<[[u8; 32]; 5]>,
+}
+
+impl AsParty for SessionParty {
+    fn party(&mut self) -> &mut Party {
+        &mut self.party
+    }
+
+    fn quiet_on_error(&self) -> bool {
+        self.is_outer()
+    }
+}
+
+impl Drop for SessionParty {
+    fn drop(&mut self) {
+        if let Some(p) = self.sats_pad.as_mut() {
+            p.zeroize();
+        }
+        if let Some((s, _)) = self.sats_share.as_mut() {
+            s.zeroize();
+        }
+    }
+}
+
+impl SessionParty {
+    /// A session party around `party`, which may be on an in-process or a TCP mesh.
+    #[must_use]
+    pub fn new(mut party: Party, cfg: Config, identity: Arc<dyn crate::identity::Identity>, roster: Vec<Vec<u8>>, policy: FlightPolicy) -> Self {
+        if matches!(cfg.engine, Engine::Asymmetric | Engine::Resumption) && party.me() == 0 {
+            // The prover garbles with three-halves: point and permute needs lsb(Delta) = 1.
+            party.pre.delta |= 1;
+        }
+        // Triples per preprocessing batch: one batch is one set of flights, and a larger batch
+        // also needs smaller buckets (B = 3 from 276,325 triples). The bound is memory, which grows
+        // with the number of peers per authenticated bit.
+        party.rho = cfg.rho;
+        party.triple_batch = match party.n() {
+            2 => 1 << 20,
+            3 => 1 << 19,
+            _ => 1 << 18,
+        };
+        SessionParty {
+            party,
+            cfg,
+            identity,
+            roster,
+            policy,
+            key: None,
+            key_generated: false,
+            ek_hash: [0; 32],
+            client_share: Vec::new(),
+            hellos: None,
+            hello_hash: None,
+            handshake_secrets: None,
+            master: None,
+            handshake_hash: None,
+            server_cert_digest: None,
+            server_chain: None,
+            resp_commit: None,
+            sats_commitment: None,
+            client_keys: None,
+            client_update: None,
+            tail: None,
+            request_records: Vec::new(),
+            wire_log: None,
+            seq: 0,
+            request_commit: [0; 32],
+            request_template: None,
+            sats_pad: None,
+            sats_share: None,
+            share_commitments: None,
+            signed_statement: None,
+            released: false,
+            gtp: matches!(cfg.engine, Engine::Asymmetric | Engine::Resumption).then(crate::gtp::Gtp::new),
+            resumption: (cfg.engine == Engine::Resumption).then(Default::default),
+            ahead: Ahead::default(),
+            ks_ms: None,
+            forged_response: None,
+        }
+    }
+
+    /// Channels, base OTs, and all preprocessing. Nothing here depends on the TLS session.
+    pub fn link(&mut self) -> Result<()> {
+        if self.cfg.seal_links {
+            let sid = self.party.sid;
+            self.party.net.secure_links(&*self.identity, &self.roster, &sid, &mut self.party.prg)?;
+        }
+        Ok(())
+    }
+
+    /// Base OTs and the silent-OT setup with every other computing party; nothing outside a
+    /// committee.
+    pub fn setup_ot(&mut self) -> Result<()> {
+        if self.is_outer() {
+            return Ok(());
+        }
+        self.party.setup_ot()
+    }
+
+    pub fn preprocess(&mut self) -> Result<()> {
+        if self.is_outer() {
+            return Ok(());
+        }
+        let (abits, triples) = preprocessing_budget(&self.cfg);
+        let batch = self.party.triple_batch;
+        self.party.preprocess(triples, abits, batch)
+    }
+
+    /// The statement this seat signed, if any.
+    #[must_use]
+    pub fn signed_statement(&self) -> Option<&[u8]> {
+        self.signed_statement.as_deref()
+    }
+
+    /// Whether this party is a seat outside the committee ([`Committee`]): it computes nothing.
+    #[must_use]
+    pub fn is_outer(&self) -> bool {
+        self.cfg.outer(self.party.net.physical_id())
+    }
+
+    /// A committee seat hands every seat outside the committee `data` under `label`. Nobody waits
+    /// on those seats, so a seat that has gone away does not stop this one.
+    pub(crate) fn tell_outer(&mut self, label: &[u8], data: &[u8]) {
+        if self.party.me() == 0 || self.is_outer() {
+            return;
+        }
+        for j in self.cfg.outer_seats() {
+            let mut m = label.to_vec();
+            m.extend_from_slice(data);
+            self.party.net.offer_physical(j, m);
+        }
+    }
+
+    /// A seat outside the committee: the value every committee seat sent under `label`. They
+    /// must all agree; one of them is honest and sends only what the computation output to it.
+    pub(crate) fn hear_committee(&mut self, label: &[u8]) -> Result<Vec<u8>> {
+        let mut agreed: Option<Vec<u8>> = None;
+        for c in self.cfg.committee_seats() {
+            let m = self.party.net.recv_physical(c)?;
+            let data = m.strip_prefix(label).ok_or(MpcError::Malformed("committee message"))?;
+            if agreed.as_deref().is_some_and(|a| a != data) {
+                return Err(MpcError::Cheat { check: Check::PublicInput, peer: None });
+            }
+            agreed = Some(data.to_vec());
+        }
+        agreed.ok_or(MpcError::Protocol("a committee has a seat"))
+    }
+
+    /// One garbled stage under the configured [`Engine`].
+    pub(super) fn run_stage(&mut self, stage: &Stage, inputs: &[u8]) -> Result<crate::garble::StageResult> {
+        match self.gtp.as_mut() {
+            Some(g) => g.run_stage(&mut self.party, stage, inputs),
+            None => self.party.run_stage(stage, inputs),
+        }
+    }
+
+    /// This party's additive shares of `s` and `e`, sampled from `CBD_2` inside the sharing by
+    /// one garbled stage ([`keygen_stage`]).
+    pub(super) fn exact_noise_shares(&mut self, rho: &[u8; 32]) -> Result<(Vec<Poly>, Vec<Poly>)> {
+        let cfg = self.cfg;
+        let k = cfg.params().k;
+        let coeffs = 2 * k * 256;
+        let me = self.party.me();
+        let q = u32::from(mlkem::Q);
+        let mut inputs = Vec::with_capacity(coeffs * 16);
+        let mut masks = Vec::with_capacity(if me == 0 { 0 } else { coeffs });
+        let mut bits = self.party.prg.bytes(coeffs.div_ceil(2));
+        for c in 0..coeffs {
+            inputs.extend((0..4).map(|j| (bits[c / 2] >> (4 * (c % 2) + j)) & 1));
+            if me > 0 {
+                let r = self.party.prg.below(u64::from(q)) as u16;
+                inputs.extend((0..12).map(|j| ((r >> j) & 1) as u8));
+                masks.push(r);
+            }
+        }
+        bits.zeroize();
+        let out = self.run_stage(&keygen_stage(&cfg, rho), &inputs)?;
+        inputs.zeroize();
+        let values: Vec<u16> = if me == 0 {
+            let o = out.outputs[0].as_ref().ok_or(MpcError::Protocol("keygen output"))?;
+            o.chunks(12).map(|c| c.iter().enumerate().fold(0u16, |a, (j, b)| a | (u16::from(*b & 1) << j))).collect()
+        } else {
+            masks.iter().map(|r| ((2 * q - u32::from(*r) - if me == 1 { 2 } else { 0 }) % q) as u16).collect()
+        };
+        masks.zeroize();
+        let mut polys: Vec<Poly> = values.chunks(256).map(|c| c.try_into().expect("256 coefficients")).collect();
+        let e = polys.split_off(k);
+        Ok((polys, e))
+    }
+
+    /// Distributed key generation; returns the client `key_share`: a joint coin for `rho`, the
+    /// noise stage, then commit-and-reveal of the public shares.
+    pub fn keygen(&mut self) -> Result<Vec<u8>> {
+        if self.resumption.is_some() {
+            return crate::resumption::keygen(self);
+        }
+        if self.key_generated {
+            return Err(MpcError::Protocol("the client key share was already generated"));
+        }
+        if self.is_outer() {
+            // The joint share as the computing parties formed it; one committee seat is honest.
+            let share = self.hear_committee(b"client-share")?;
+            self.key_generated = true;
+            self.client_share = share.clone();
+            return Ok(share);
+        }
+        if self.cfg.key_exchange == KeyExchange::SplitHybrid {
+            return self.split_keygen();
+        }
+        let params = self.cfg.params();
+        let hybrid = self.cfg.group.has_x25519();
+        let rho = self.party.coin()?;
+        let (secret, t_share) = match self.cfg.keygen {
+            Keygen::SplitCbd1 => mlkem::keygen_share_eta(&params, &rho, 1, &mut self.party.prg),
+            Keygen::Exact => {
+                let (s, e) = self.exact_noise_shares(&rho)?;
+                mlkem::keygen_from_shares(&params, &rho, s, e)
+            }
+        };
+        let mut public = mlkem::encode_public_share(&t_share);
+        let scalar = if hybrid {
+            let x = wei25519::random_cofactor_scalar(&mut self.party.prg);
+            let point = WeiPoint::basepoint().mul(&x).ok_or(MpcError::Protocol("zero X25519 share"))?;
+            public.extend_from_slice(&point.x.to_bytes_le());
+            public.extend_from_slice(&point.y.to_bytes_le());
+            Some(x)
+        } else {
+            None
+        };
+        // Commit before revealing: nobody can choose a share as a function of the others'.
+        let com = self.party.commit(b"keygen", public)?;
+        let all = self.party.reveal(com)?;
+        let t_len = 384 * params.k;
+        let mut t_shares = Vec::with_capacity(all.len());
+        let mut sum: Option<WeiPoint> = None;
+        for o in &all {
+            if o.len() != t_len + if hybrid { 64 } else { 0 } {
+                return Err(MpcError::Malformed("key share"));
+            }
+            t_shares.push(mlkem::decode_public_share(&params, &o[..t_len]).map_err(|_| MpcError::Malformed("key share"))?);
+            if hybrid {
+                let pt = WeiPoint { x: Fe25519::from_bytes_le(&o[t_len..t_len + 32]), y: Fe25519::from_bytes_le(&o[t_len + 32..]) };
+                if !pt.is_on_curve() {
+                    return Err(MpcError::Malformed("X25519 share is not on the curve"));
+                }
+                sum = Some(match sum {
+                    None => pt,
+                    Some(acc) => acc.add(&pt).ok_or(MpcError::Protocol("X25519 shares cancel"))?,
+                });
+            }
+        }
+        let ek = mlkem::combine_public_shares(&params, &rho, &t_shares);
+        self.ek_hash = sha3_256(&ek);
+        let mut share = ek;
+        if let Some(x) = sum {
+            share.extend_from_slice(&x.to_montgomery_u().to_bytes_le());
+        }
+        self.key = Some(EphemeralKeyShare { mlkem: Some(secret), x25519: scalar, kem: None });
+        self.key_generated = true;
+        self.client_share = share.clone();
+        self.tell_outer(b"client-share", &share);
+        Ok(share)
+    }
+
+    /// Everything about the handshake that does not depend on the server, done before the
+    /// `ClientHello` is sent: the handshake stage depends only on `H(ek)` once the transcript
+    /// hashes are inputs. The asymmetric engine garbles it, and the application-key stage that
+    /// carries its master secret, now ([`crate::gtp::Gtp::pregarble`]), so that between the
+    /// `ServerHello` and the opened handshake secrets only input labels cross the network. The
+    /// authenticated engine builds the handshake stage now.
+    pub fn garble_ahead(&mut self) -> Result<()> {
+        if self.resumption.is_some() {
+            return crate::resumption::garble_ahead(self);
+        }
+        if self.is_outer() {
+            return Ok(());
+        }
+        if !self.key_generated || self.key.is_none() {
+            return Err(MpcError::Protocol("garble ahead after key generation and before the handshake"));
+        }
+        if self.ahead.handshake.is_some() || self.ahead.handshake_id.is_some() {
+            return Err(MpcError::Protocol("the handshake stage was already prepared"));
+        }
+        let cfg = self.cfg;
+        if crate::kschedule::applies(&cfg) {
+            // The authenticated engine builds the key-schedule stages as it runs them.
+            if let Some(g) = self.gtp.as_mut() {
+                use crate::kschedule as ks;
+                let h1 = ks::h1_stage(&cfg, &self.ek_hash);
+                let k1 = g.pregarble(&mut self.party, &h1)?;
+                let h2 = ks::h2_stage(&cfg, &k1);
+                let k2 = g.pregarble(&mut self.party, &h2)?;
+                let ms = ks::ms_stage(&cfg, &k2);
+                let k3 = g.pregarble(&mut self.party, &ms)?;
+                let a1 = ks::a1_stage(&cfg, &k3);
+                let k4 = g.pregarble(&mut self.party, &a1)?;
+                let a2 = ks::a2_stage(&cfg, &k4[256..]);
+                g.pregarble(&mut self.party, &a2)?;
+                self.ahead.ks_ids = Some([h1.id, h2.id, ms.id, a1.id, a2.id]);
+                return self.garbling_acknowledged();
+            }
+            return Ok(());
+        }
+        let stage = handshake_stage(&cfg, &self.ek_hash);
+        match self.gtp.as_mut() {
+            Some(g) => {
+                let kept = g.pregarble(&mut self.party, &stage)?;
+                self.ahead.handshake_id = Some(stage.id);
+                drop(stage);
+                let master = kept[16 * cfg.suite.hash().out_len()..].to_vec();
+                let app = application_stage(&cfg, &master);
+                g.pregarble(&mut self.party, &app)?;
+                self.ahead.application_id = Some(app.id);
+                self.garbling_acknowledged()?;
+            }
+            None => {
+                if self.party.n() >= 3 {
+                    self.ahead.garbled = Some(self.party.ywz_garble(&stage)?);
+                }
+                self.ahead.handshake = Some(stage);
+            }
+        }
+        Ok(())
+    }
+
+    /// The notary acknowledges the tables it stored, and the prover waits for that before it sends
+    /// the ClientHello: otherwise, on a slow uplink, the tables are still queued in the network
+    /// when the ServerHello arrives and the handshake's input labels wait behind them (measured:
+    /// 19.9 MB at 20 Mbit/s put 7.9 s between the ServerHello and the client Finished, and the
+    /// server dropped the connection).
+    pub(super) fn garbling_acknowledged(&mut self) -> Result<()> {
+        if self.party.me() == 0 {
+            if !self.party.net.recv(1)?.is_empty() {
+                return Err(MpcError::Malformed("garbling acknowledgement"));
+            }
+        } else {
+            self.party.net.send(0, Vec::new())?;
+        }
+        Ok(())
+    }
+
+    /// Stage `idx` of [`crate::kschedule`]: its garbled copy if the asymmetric engine garbled it
+    /// ahead, else built now by `build` and run.
+    pub(super) fn ks_run(&mut self, idx: usize, build: impl FnOnce(&Config) -> Stage, inputs: &[u8]) -> Result<crate::garble::StageResult> {
+        match (self.ahead.ks_ids.map(|ids| ids[idx]), self.gtp.as_mut()) {
+            (Some(id), Some(g)) => g.run_pregarbled(&mut self.party, &id, inputs),
+            _ => {
+                let stage = build(&self.cfg);
+                self.run_stage(&stage, inputs)
+            }
+        }
+    }
+
+    /// [`Self::handshake`] under [`crate::kschedule`]: H1 opens `IV1(HS)`, every party computes the
+    /// inner digests, H2 opens `IV1(D)`, and Ms opens `CHTS ‖ SHTS` and `IV1(MS)`. `inputs` are this
+    /// party's handshake-stage inputs; a seat's transcript hash at their end is dropped (H1 takes
+    /// none: the hash enters H2 through the digests).
+    pub(super) fn ks_handshake(&mut self, mut inputs: Vec<u8>, hello_hash: Vec<u8>, transcript: Vec<u8>) -> Result<HandshakeSecrets> {
+        use crate::kschedule as ks;
+        let (cfg, me) = (self.cfg, self.party.me());
+        let n = cfg.computing();
+        if me != 0 {
+            inputs.truncate(inputs.len() - 8 * hello_hash.len());
+        }
+        let ek_hash = self.ek_hash;
+        let o1 = self.ks_run(0, |c| ks::h1_stage(c, &ek_hash), &inputs);
+        inputs.zeroize();
+        let o1 = o1?;
+        let iv1_hs = ks::state_from_bits(o1.outputs[0].as_ref().expect("public output"));
+        let o2 = self.ks_run(1, |c| ks::h2_stage(c, &o1.kept), &transcript_bits(me, &ks::h2_digests(&iv1_hs, &hello_hash)))?;
+        check_agree(&o2, 1, n)?;
+        let iv1_d = ks::state_from_bits(o2.outputs[0].as_ref().expect("public output"));
+        // CHTS and SHTS open before the server flight is held: every party verifies the flight's
+        // CertificateVerify itself (`crate::notarize` states the argument).
+        let o3 = self.ks_run(2, |c| ks::ms_stage(c, &o2.kept), &transcript_bits(me, &ks::ms_digest(&iv1_d)))?;
+        check_agree(&o3, 2, n)?;
+        self.ks_ms = Some((ks::state_from_bits(o3.outputs[1].as_ref().expect("public output")), o3.kept.clone()));
+        let bytes = from_bits(o3.outputs[0].as_ref().expect("public output"));
+        self.tell_outer(b"handshake-secrets", &bytes);
+        let (chts, shts) = bytes.split_at(32);
+        let secrets = HandshakeSecrets { client: chts.to_vec(), server: shts.to_vec() };
+        self.handshake_secrets = Some(secrets.clone());
+        self.hello_hash = Some(hello_hash);
+        self.hellos = Some(transcript);
+        Ok(secrets)
+    }
+
+    /// [`Self::application_keys`] under [`crate::kschedule`]: A1 releases `SATS_0` as the
+    /// application stage does and opens `IV1(CATS_0)`; A2 gives the client write key and IV.
+    pub(super) fn ks_application_keys(&mut self, handshake_hash: &[u8]) -> Result<[u8; 32]> {
+        use crate::kschedule as ks;
+        let cfg = self.cfg;
+        let (me, n, seats, t) = (self.party.me(), cfg.computing(), cfg.mode.seats(), cfg.mode.threshold());
+        let (iv1_ms, iv2_ms) = self.ks_ms.take().ok_or(MpcError::Protocol("handshake secrets first"))?;
+        let mine = self.party.prg.bytes(if me == 0 { 32 } else { (t - 1 + cfg.outer_seats().len()) * 32 });
+        let mut inputs = transcript_bits(me, &ks::a1_digests(&iv1_ms, handshake_hash));
+        inputs.extend(to_bits(&mine));
+        let o4 = self.ks_run(3, |c| ks::a1_stage(c, &iv2_ms), &inputs);
+        inputs.zeroize();
+        let o4 = o4?;
+        check_agree(&o4, seats + 2, n)?;
+        let iv1_c = ks::state_from_bits(o4.outputs[seats + 1].as_ref().expect("public output"));
+        let o5 = self.ks_run(4, |c| ks::a2_stage(c, &o4.kept[256..]), &transcript_bits(me, &ks::a2_digests(&iv1_c)))?;
+        check_agree(&o5, 0, n)?;
+        let mut keys = o4.kept[..256].to_vec();
+        keys.extend_from_slice(&o5.kept);
+        self.finish_application(&o4, mine, keys)
+    }
+
+    /// The log a seat checks what the prover relays against: its own, if it forwards the
+    /// connection. The seat named [`Config::wire_seat`] must have one.
+    pub(super) fn wire_log(&self) -> Result<Option<Arc<crate::relay::WireLog>>> {
+        let me = self.party.me();
+        if me != 0 && self.cfg.wire_seat == Some(me) && self.wire_log.is_none() {
+            return Err(MpcError::Protocol("the seat holding the server connection has no wire log"));
+        }
+        Ok(self.wire_log.clone().filter(|_| me != 0))
+    }
+
+    /// The prover hands `data` to every seat; returns this party's copy. Then every party
+    /// sends every seat a digest of its copy, and each seat compares them all: a prover that
+    /// showed two parties different bytes is caught here, before anything depends on them. One
+    /// flight for the prover, two rounds for the seats.
+    pub(crate) fn relay(&mut self, tag: &'static [u8], data: Option<&[u8]>) -> Result<Vec<u8>> {
+        let cfg = self.cfg;
+        let (me, n) = (self.party.net.physical_id(), self.party.net.physical_parties());
+        let mine = if me == 0 {
+            let data = data.ok_or(MpcError::Protocol("the prover relays data it holds"))?.to_vec();
+            let last = n - 1;
+            for p in 1..n {
+                let mut copy = data.clone();
+                if self.party.fault == Fault::RelayTamper && p == last && !copy.is_empty() {
+                    let i = copy.len() / 2;
+                    copy[i] ^= 1;
+                }
+                if self.party.fault == Fault::ForgeResponse && tag == b"response" && p == last {
+                    copy = forged(&copy);
+                    self.forged_response = unframe_records(&copy).map(|r| response_commitment(&r));
+                }
+                if cfg.outer(p) {
+                    self.party.net.offer_physical(p, copy);
+                } else {
+                    self.party.net.send_physical(p, copy)?;
+                }
+            }
+            data
+        } else {
+            self.party.net.recv_physical(0)?
+        };
+        if let Some(log) = self.wire_log()? {
+            log.check_relayed(tag, &mine)?;
+        }
+        let digest = sha3_256_parts(&[b"pqtlsn/relay/", tag, &self.party.sid, &(mine.len() as u64).to_le_bytes(), &mine]);
+        // Only the seats act on what they were shown, so only the seats compare: every computing
+        // party sends its digest to every seat, and the prover waits for none. A prover that
+        // equivocates is still caught by every seat before anything depends on the bytes, and the
+        // prover saves a round trip per relay (between the server Finished and the client Finished
+        // in particular). A seat outside the committee sends no digest (nobody waits on it) and
+        // compares every computing party's, the honest committee seat's among them.
+        if !cfg.outer(me) {
+            for p in (1..n).filter(|p| *p != me) {
+                let lie = tag == b"response" && p == n - 1 && matches!(self.party.fault, Fault::ForgeResponse | Fault::Collude);
+                let d = if lie {
+                    let f = forged(&mine);
+                    sha3_256_parts(&[b"pqtlsn/relay/", tag, &self.party.sid, &(f.len() as u64).to_le_bytes(), &f]).to_vec()
+                } else {
+                    digest.to_vec()
+                };
+                if cfg.outer(p) {
+                    self.party.net.offer_physical(p, d);
+                } else {
+                    self.party.net.send_physical(p, d)?;
+                }
+            }
+        }
+        if me != 0 {
+            for p in cfg.computing_parties().into_iter().filter(|p| *p != me) {
+                if self.party.net.recv_physical(p)? != digest {
+                    return Err(MpcError::Cheat { check: Check::Broadcast, peer: Some(p) });
+                }
+            }
+        }
+        Ok(mine)
+    }
+
+    /// The handshake stage inputs under the shared key exchange: this party's share of the
+    /// decapsulation (`DecLin`, rounded locally), its share of the X25519 u-coordinate for the
+    /// hybrid group (ECtF), and the transcript hash (seats). Consumes the key share.
+    pub(super) fn shared_inputs(&mut self, key: EphemeralKeyShare, server_share: &[u8], hello_hash: &[u8]) -> Result<Vec<u8>> {
+        let cfg = self.cfg;
+        let ct_len = cfg.params().ct_len();
+        let me = self.party.me();
+        let mut dec = key.decapsulate(&server_share[..ct_len], me == 0)?;
+        let mut inputs: Vec<u8> = Vec::with_capacity(256 * 12 + 255);
+        // Each party rounds its own share locally (see `gadgets::mlkem_decode_rounded`).
+        let width = gadgets::decode_rounding_bits(cfg.computing());
+        for c in dec.w.iter() {
+            let (v, bits) = match width {
+                Some(k) => (gadgets::round_share(k, *c), k),
+                None => (*c, 12),
+            };
+            inputs.extend((0..bits).map(|k| ((v >> k) & 1) as u8));
+        }
+        if cfg.group.has_x25519() {
+            let mut u_bytes: [u8; 32] = server_share[ct_len..].try_into().unwrap();
+            u_bytes[31] &= 0x7f; // RFC 7748: the top bit of a u-coordinate is ignored
+            let peer = WeiPoint::from_montgomery_u(&Fe25519::from_bytes_le(&u_bytes))
+                .ok_or(MpcError::Malformed("server X25519 share is not on the curve"))?;
+            if peer.is_low_order() {
+                return Err(MpcError::Malformed("server X25519 share has small order"));
+            }
+            let mut scalar = dec.x25519.take().ok_or(MpcError::Protocol("missing X25519 share"))?;
+            let point = peer.mul(&scalar).ok_or(MpcError::Protocol("zero X25519 product"))?;
+            scalar.zeroize();
+            let mut share = self.party.ectf(&point)?;
+            if me == 0 {
+                share = share.sub(&wei25519::delta()); // Weierstrass x to Montgomery u
+            }
+            inputs.extend((0..255).map(|i| u8::from(share.bit(i))));
+        }
+        inputs.extend(transcript_bits(me, hello_hash));
+        Ok(inputs)
+    }
+
+    /// Hello binding, decapsulation and the handshake key schedule; opens CHTS and SHTS. The key
+    /// share is consumed first, so any failure below leaves nothing that could decapsulate again.
+    pub fn handshake(&mut self, hellos: Option<(&[u8], &[u8])>) -> Result<HandshakeSecrets> {
+        if self.resumption.is_some() {
+            return crate::resumption::handshake(self, hellos);
+        }
+        if !self.key_generated {
+            return Err(MpcError::Protocol("generate the client key share first"));
+        }
+        // The one decapsulation this key share will ever perform (a seat outside the committee has
+        // none).
+        let key = if self.is_outer() { None } else { Some(self.key.take().ok_or(MpcError::KeyShareConsumed)?) };
+        let cfg = self.cfg;
+        let joined = hellos.map(|(ch, sh)| {
+            let mut v = (ch.len() as u32).to_be_bytes().to_vec();
+            v.extend_from_slice(ch);
+            v.extend_from_slice(sh);
+            v
+        });
+        let got = self.relay(b"hellos", joined.as_deref())?;
+        if got.len() < 4 || got.len() - 4 < u32::from_be_bytes(got[..4].try_into().unwrap()) as usize {
+            return Err(MpcError::Malformed("relayed hellos"));
+        }
+        let ch_len = u32::from_be_bytes(got[..4].try_into().unwrap()) as usize;
+        let (ch, sh) = got[4..].split_at(ch_len);
+        let binding = if self.party.fault == Fault::SkipChecks {
+            None
+        } else {
+            Some(
+                check_hellos(ch, sh, cfg.group, &self.client_share, &self.policy.server_name, &[cfg.suite])
+                    .map_err(|_| MpcError::Cheat { check: Check::Transcript, peer: Some(0) })?,
+            )
+        };
+        let (server_share, transcript) = match binding {
+            Some(b) => (b.server_share, b.transcript),
+            None => {
+                // A prover that skips its own checks still has to use the bytes' share.
+                let parsed = pqtlsn_tls::wire::parse_handshake_message(sh, pqtlsn_tls::wire::HS_SERVER_HELLO)
+                    .and_then(pqtlsn_tls::wire::parse_server_hello_body)
+                    .map_err(|_| MpcError::Malformed("ServerHello"))?;
+                let mut t = ch.to_vec();
+                t.extend_from_slice(sh);
+                (parsed.key_exchange, t)
+            }
+        };
+        if server_share.len() != cfg.group.server_share_len() {
+            return Err(MpcError::Malformed("server key share length"));
+        }
+        let hello_hash = cfg.suite.hash().hash(&transcript);
+        let hl = cfg.suite.hash().out_len();
+        let Some(key) = key else {
+            // Outside the committee: CHTS || SHTS as every committee seat opened them.
+            let bytes = self.hear_committee(b"handshake-secrets")?;
+            if bytes.len() != 2 * hl {
+                return Err(MpcError::Malformed("handshake secrets"));
+            }
+            let (chts, shts) = bytes.split_at(hl);
+            let secrets = HandshakeSecrets { client: chts.to_vec(), server: shts.to_vec() };
+            self.handshake_secrets = Some(secrets.clone());
+            self.hello_hash = Some(hello_hash);
+            self.hellos = Some(transcript);
+            return Ok(secrets);
+        };
+        let mut inputs = if cfg.key_exchange == KeyExchange::SplitHybrid {
+            self.split_inputs(key, &server_share, &hello_hash)?
+        } else {
+            self.shared_inputs(key, &server_share, &hello_hash)?
+        };
+        if crate::kschedule::applies(&cfg) {
+            return self.ks_handshake(inputs, hello_hash, transcript);
+        }
+        let out = match (self.ahead.handshake_id.take(), self.gtp.as_mut()) {
+            (Some(id), Some(g)) => g.run_pregarbled(&mut self.party, &id, &inputs),
+            _ => {
+                let stage = self.ahead.handshake.take().unwrap_or_else(|| handshake_stage(&cfg, &self.ek_hash));
+                match self.ahead.garbled.take() {
+                    Some(g) => self.party.ywz_evaluate(&stage, g, &inputs),
+                    None => self.run_stage(&stage, &inputs),
+                }
+            }
+        };
+        inputs.zeroize();
+        let out = out?;
+        check_agree(&out, 0, cfg.computing())?;
+        let (secrets, master) = out.kept.split_at(16 * hl);
+        self.master = Some(master.to_vec());
+        // CHTS and SHTS open before the server flight is held: every party verifies the
+        // flight's CertificateVerify itself (`crate::notarize` states the argument).
+        let opened = self.run_stage(&open_stage(&cfg, "handshake-secrets", secrets, &hello_hash), &[])?;
+        let bytes = from_bits(opened.outputs[0].as_ref().expect("public output"));
+        self.tell_outer(b"handshake-secrets", &bytes);
+        let (chts, shts) = bytes.split_at(hl);
+        let secrets = HandshakeSecrets { client: chts.to_vec(), server: shts.to_vec() };
+        self.handshake_secrets = Some(secrets.clone());
+        self.hello_hash = Some(hello_hash);
+        self.hellos = Some(transcript);
+        Ok(secrets)
+    }
+
+    /// The encrypted server flight through the server `Finished`, relayed to every party, and
+    /// verified by every party with the opened SHTS.
+    pub fn server_flight(&mut self, records: Option<&[Vec<u8>]>) -> Result<FlightOutcome> {
+        if self.resumption.is_some() {
+            return crate::resumption::server_flight(self, records);
+        }
+        let cfg = self.cfg;
+        let shts = self.handshake_secrets.as_ref().map(|s| s.server.clone()).ok_or(MpcError::Protocol("handshake first"))?;
+        if self.handshake_hash.is_some() {
+            return Err(MpcError::Protocol("the server flight was already verified"));
+        }
+        let transcript = self.hellos.clone().ok_or(MpcError::Protocol("handshake first"))?;
+        let flight = self.relay(b"server-flight", records.map(frame_records).as_deref())?;
+        let recs = unframe_records(&flight).ok_or(MpcError::Malformed("relayed flight"))?;
+        let verified =
+            verify_flight(&self.policy, cfg.suite, &shts, transcript, &recs).map_err(|_| MpcError::Refused("the server flight does not verify"))?;
+        let digest = cert_chain_digest(&verified.certificate_chain);
+        let handshake_hash = cfg.suite.hash().hash(&verified.transcript);
+        self.handshake_hash = Some(handshake_hash.clone());
+        self.server_cert_digest = Some(digest);
+        self.server_chain = Some(verified.certificate_chain.clone());
+        Ok(FlightOutcome {
+            hello_hash: self.hello_hash.clone().expect("set with the secrets"),
+            handshake_hash,
+            transcript: verified.transcript,
+            server_cert_digest: digest,
+            certificate_chain: verified.certificate_chain,
+        })
+    }
+
+    /// Hold the server's encrypted application records and commit to them.
+    pub fn response(&mut self, records: Option<&[Vec<u8>]>) -> Result<[u8; 32]> {
+        if self.client_keys.is_none() {
+            return Err(MpcError::Protocol("application keys first"));
+        }
+        if self.resp_commit.is_some() {
+            return Err(MpcError::Protocol("the response is already committed"));
+        }
+        let got = self.relay(b"response", records.map(frame_records).as_deref())?;
+        // Each record is a protected record, so its position is its sequence number under SATS_0.
+        let recs = unframe_records(&got).ok_or(MpcError::Malformed("relayed response"))?;
+        if recs.iter().any(|r| r.len() < 5 || r[0] != pqtlsn_tls::wire::CONTENT_APPLICATION_DATA) {
+            return Err(MpcError::Malformed("a response record is not a protected record"));
+        }
+        // A relaying seat: what went up after the client Finished is exactly the agreed request.
+        if let Some(log) = self.wire_log()? {
+            log.check_request(&self.request_records)?;
+        }
+        let c = response_commitment(&recs);
+        self.resp_commit = Some(c);
+        // The response is fixed: CATS_1 can no longer change what the server answered.
+        self.hand_over_client_update()?;
+        Ok(c)
+    }
+
+    /// Application traffic keys, and the seats' commitments to their shares of `SATS_0 xor pad`.
+    pub fn application_keys(&mut self) -> Result<[u8; 32]> {
+        if self.resumption.is_some() {
+            return crate::resumption::application_keys(self);
+        }
+        let cfg = self.cfg;
+        let hl = cfg.suite.hash().out_len();
+        let handshake_hash = self.handshake_hash.clone().ok_or(MpcError::Protocol("verify the server flight first"))?;
+        if self.is_outer() {
+            return self.outer_application();
+        }
+        if crate::kschedule::applies(&cfg) {
+            return self.ks_application_keys(&handshake_hash);
+        }
+        let master = self.master.take().ok_or(MpcError::Protocol("handshake secrets first"))?;
+        let (me, seats, t) = (self.party.me(), cfg.mode.seats(), cfg.mode.threshold());
+        // A seat: its Shamir coefficients, then one pad piece per seat outside the committee.
+        let mine = self.party.prg.bytes(if me == 0 { hl } else { (t - 1 + cfg.outer_seats().len()) * hl });
+        let mut inputs = transcript_bits(me, &handshake_hash);
+        inputs.extend(to_bits(&mine));
+        let out = match (self.ahead.application_id.take(), self.gtp.as_mut()) {
+            (Some(id), Some(g)) => g.run_pregarbled(&mut self.party, &id, &inputs),
+            _ => self.run_stage(&application_stage(&cfg, &master), &inputs),
+        };
+        inputs.zeroize();
+        let out = out?;
+        check_agree(&out, seats + 1, cfg.computing())?;
+        let kept = out.kept.clone();
+        self.finish_application(&out, mine, kept)
+    }
+
+    /// After an application stage (whatever engine built it): the commitment to `SATS_0` from
+    /// output `seats`, the client keys kept, and the seats' commitments to their shares of
+    /// `SATS_0 xor pad` (output `seat - 1`), broadcast and collected. `mine` is the prover's pad, or
+    /// a seat's own coefficients (wiped).
+    pub(crate) fn finish_application(&mut self, out: &crate::garble::StageResult, mut mine: Vec<u8>, client_keys: Vec<Handle>) -> Result<[u8; 32]> {
+        let cfg = self.cfg;
+        let (me, seats, hl) = (self.party.me(), cfg.mode.seats(), cfg.suite.hash().out_len());
+        // Seats are named by their seat index (`1..=N`) in commitments, whatever their index in the
+        // computation.
+        let my_seat = self.party.net.physical_id();
+        let sats_commitment: [u8; 32] = from_bits(out.outputs[seats].as_ref().expect("public output")).try_into().expect("256 bits");
+        self.sats_commitment = Some(sats_commitment);
+        self.client_keys = Some(client_keys);
+        let sid = self.party.sid;
+        let mut pieces = if me == 0 { Vec::new() } else { mine.split_off(mine.len().min((cfg.mode.threshold() - 1) * hl)) };
+        if me == 0 {
+            self.sats_pad = Some(core::mem::take(&mut mine));
+            self.party.net.broadcast(&[])?;
+        } else {
+            mine.zeroize();
+            let mut share = from_bits(out.outputs[my_seat - 1].as_ref().expect("own share"));
+            if self.party.fault == Fault::WrongShareCommitted {
+                share[0] ^= 1;
+            }
+            let salt = self.party.prg.seed();
+            self.party.net.broadcast(&commitment(b"sats-share", &sid, my_seat, &share, &salt))?;
+            self.sats_share = Some((share, salt));
+        }
+        let got = self.party.net.recv_broadcasts()?;
+        let mut coms = Vec::with_capacity(seats);
+        let mut masked = Vec::new();
+        for seat in 1..=seats {
+            if seat == my_seat {
+                let (share, salt) = self.sats_share.as_ref().expect("just set");
+                coms.push(commitment(b"sats-share", &sid, my_seat, share, salt));
+            } else if let Some(i) = cfg.view_index(seat) {
+                coms.push(<[u8; 32]>::try_from(got[i].as_slice()).map_err(|_| MpcError::Malformed("share commitment"))?);
+            } else {
+                let v = from_bits(out.outputs[seat - 1].as_ref().expect("public output"));
+                coms.push(crate::quorum::outer_share_commitment(&sid, seat, &v));
+                masked.extend_from_slice(&v);
+            }
+        }
+        self.party.net.check_broadcasts()?;
+        // Every seat outside the committee gets the values it will sign over (it takes them only if
+        // every committee seat sent the same) and, from this seat alone, its piece of the mask.
+        if me != 0 && !masked.is_empty() {
+            let mut public = sats_commitment.to_vec();
+            coms.iter().for_each(|c| public.extend_from_slice(c));
+            public.extend_from_slice(&masked);
+            self.tell_outer(b"application", &public);
+            for (k, j) in cfg.outer_seats().into_iter().enumerate() {
+                let mut m = b"piece".to_vec();
+                m.extend_from_slice(&pieces[k * hl..(k + 1) * hl]);
+                self.party.net.offer_physical(j, m);
+            }
+        }
+        pieces.zeroize();
+        self.share_commitments = Some(coms);
+        Ok(sats_commitment)
+    }
+
+    /// The application keys at a seat outside the committee: the `SATS_0` commitment, every seat's
+    /// share commitment and the masked shares as every committee seat sent them, and this seat's
+    /// share unmasked with one piece from each committee seat. It holds no client key.
+    pub(super) fn outer_application(&mut self) -> Result<[u8; 32]> {
+        let cfg = self.cfg;
+        let (seats, hl, my_seat) = (cfg.mode.seats(), cfg.suite.hash().out_len(), self.party.net.physical_id());
+        let outer = cfg.outer_seats();
+        let public = self.hear_committee(b"application")?;
+        if public.len() != 32 + 32 * seats + hl * outer.len() {
+            return Err(MpcError::Malformed("application values"));
+        }
+        let sats_commitment: [u8; 32] = public[..32].try_into().expect("32 bytes");
+        let coms: Vec<[u8; 32]> = public[32..32 + 32 * seats].chunks_exact(32).map(|c| c.try_into().expect("32 bytes")).collect();
+        let k = outer.iter().position(|j| *j == my_seat).ok_or(MpcError::Protocol("not a seat outside the committee"))?;
+        let v = &public[32 + 32 * seats + k * hl..][..hl];
+        if coms[my_seat - 1] != crate::quorum::outer_share_commitment(&self.party.sid, my_seat, v) {
+            return Err(MpcError::Cheat { check: Check::PublicInput, peer: None });
+        }
+        let mut share = v.to_vec();
+        for c in cfg.committee_seats() {
+            let m = self.party.net.recv_physical(c)?;
+            let piece = m.strip_prefix(b"piece").filter(|p| p.len() == hl).ok_or(MpcError::Malformed("share piece"))?;
+            share.iter_mut().zip(piece).for_each(|(s, r)| *s ^= r);
+        }
+        if self.party.fault == Fault::WrongShareCommitted {
+            share[0] ^= 1;
+        }
+        self.sats_commitment = Some(sats_commitment);
+        self.share_commitments = Some(coms);
+        self.client_keys = Some(Vec::new());
+        self.sats_share = Some((share, [0; 32]));
+        Ok(sats_commitment)
+    }
+
+    /// The records of the one request of this session, in order.
+    ///
+    /// Every party checks the template it holds (zeros in the private bytes) against the request
+    /// grammar, which fixes each private byte's class; the circuit enforces the class. Under
+    /// [`RequestSplit::Joint`] the whole request is one record made by the computation. Under a key
+    /// update ([`crate::keyupdate`]): the computation's record of the bytes through
+    /// [`keyupdate::split_point`] (computed by every party from the checked template), the
+    /// computation's `KeyUpdate` record, then the rest sealed by the seats under `CATS_1`, which
+    /// only they hold; seat 1 hands those records to the prover and every party compares digests.
+    /// Nothing follows: a second call is refused.
+    pub fn encrypt_request(&mut self, plaintext: &[u8], private: &[Range<usize>]) -> Result<Vec<Vec<u8>>> {
+        let cfg = self.cfg;
+        let keys = self.client_keys.clone().ok_or(MpcError::Protocol("application keys first"))?;
+        // One request per session: a second record would be a second, pipelined request.
+        if self.seq != 0 || self.request_template.is_some() {
+            return Err(MpcError::Refused("one request per session"));
+        }
+        let template = pqtlsn_tls::request::redact(plaintext, private);
+        let checked = pqtlsn_tls::request::check_request(&template, private, &self.policy.server_name)
+            .map_err(|_| MpcError::Refused("the request template is outside the request grammar"))?;
+        let template_digest = pqtlsn_tls::request::template_digest(&pqtlsn_tls::request::encode_template(&template, private));
+        if self.is_outer() {
+            // The records as every committee seat made them, against the template checked above.
+            let records = unframe_records(&self.hear_committee(b"request")?).ok_or(MpcError::Malformed("request records"))?;
+            for r in &records {
+                self.request_commit = extend_request_commitment(&self.request_commit, r);
+            }
+            self.seq = records.len() as u64;
+            self.request_template = Some(template_digest);
+            self.request_records = records.clone();
+            return Ok(records);
+        }
+        let hl = cfg.suite.hash().out_len();
+        let (cats, key_iv) = keys.split_at(8 * hl);
+        let split = match cfg.request_split {
+            RequestSplit::Joint => plaintext.len(),
+            RequestSplit::KeyUpdate { .. } => keyupdate::split_point(&template, private),
+        };
+        // A split with nothing after it is the joint encryption.
+        let ask = match cfg.request_split {
+            RequestSplit::KeyUpdate { ask_server } if split < plaintext.len() => Some(ask_server),
+            _ => None,
+        };
+        let mut records = Vec::new();
+        if split > 0 {
+            // Seats never see the private bytes: their copy of the plaintext has them zeroed, and
+            // the circuit takes them from the prover's inputs.
+            let mut inner = plaintext[..split].to_vec();
+            inner.push(pqtlsn_tls::wire::CONTENT_APPLICATION_DATA);
+            let mut classes = checked.classes[..split].to_vec();
+            classes.push(ByteClass::Public);
+            records.push(self.mpc_record(key_iv, &inner, &classes)?);
+        }
+        if let Some(ask_server) = ask {
+            let inner = keyupdate::key_update_inner(ask_server);
+            records.push(self.mpc_record(key_iv, &inner, &vec![ByteClass::Public; inner.len()])?);
+            let out = self.run_stage(&keyupdate::key_update_stage(&cfg, cats), &[])?;
+            let me = self.party.me();
+            // After the split every byte is public, so the template is the plaintext there.
+            let tail = &template[split..];
+            let tail_records = if me == 0 {
+                unframe_records(&self.party.net.recv(1)?).ok_or(MpcError::Malformed("tail records"))?
+            } else {
+                let cats1 = from_bits(out.outputs[me - 1].as_ref().ok_or(MpcError::Protocol("CATS_1 output"))?);
+                let recs = keyupdate::seal_tail(cfg.suite, &cats1, tail)?;
+                if me == 1 {
+                    let mut sent = recs.clone();
+                    if self.party.fault == Fault::TailTamper {
+                        sent[0][7] ^= 1;
+                    }
+                    self.party.net.send(0, frame_records(&sent))?;
+                }
+                if self.party.fault == Fault::ForgeTail {
+                    // Another tail of the same length: the last byte before the body's end changed.
+                    let mut other = tail.to_vec();
+                    let i = other.len().saturating_sub(3);
+                    other[i] ^= 1;
+                    let forged = keyupdate::seal_tail(cfg.suite, &cats1, &other)?;
+                    if let Some(log) = &self.wire_log {
+                        log.substitute(&recs, &forged);
+                    }
+                }
+                self.client_update = Some(cats1);
+                recs
+            };
+            let digest = keyupdate::tail_digest(&self.party.sid, &tail_records);
+            self.party.net.send_all(&digest)?;
+            let got = self.party.net.recv_all()?;
+            for p in self.party.net.peers() {
+                if got[p] != digest {
+                    return Err(MpcError::Cheat { check: Check::Broadcast, peer: Some(p) });
+                }
+            }
+            for r in &tail_records {
+                self.request_commit = extend_request_commitment(&self.request_commit, r);
+            }
+            if me == 0 {
+                self.tail = Some((tail_records.clone(), tail.to_vec()));
+            }
+            records.extend(tail_records);
+        }
+        self.request_template = Some(template_digest);
+        self.request_records = records.clone();
+        self.tell_outer(b"request", &frame_records(&records));
+        Ok(records)
+    }
+
+    /// One record made by the computation under the client write key: ChaCha20 in a garbled
+    /// stage, Poly1305 on additive shares of the powers of `r`, the tag in a garbled stage.
+    /// `inner` is the TLS inner plaintext as this party holds it (zeros in private bytes at a
+    /// seat).
+    pub(super) fn mpc_record(&mut self, key_iv: &[Handle], inner: &[u8], classes: &[ByteClass]) -> Result<Vec<u8>> {
+        if crate::aesgcm::key_bits(self.cfg.suite).is_some() {
+            return self.mpc_record_aes_gcm(key_iv, inner, classes);
+        }
+        let cfg = self.cfg;
+        let me = self.party.me();
+        let stage = request_stage(&cfg, key_iv, self.seq, inner, classes);
+        let my_r = if me == 0 { None } else { Some(Fe1305::random(&mut self.party.prg)) };
+        let inputs: Vec<u8> = match &my_r {
+            None => inner.iter().zip(classes).filter(|(_, c)| c.is_private()).flat_map(|(b, _)| to_bits(&[*b])).collect(),
+            Some(a) => fe1305_bits(a),
+        };
+        let out = self.run_stage(&stage, &inputs)?;
+        if classes.contains(&ByteClass::Printable) && out.outputs[2].as_deref() != Some(&[1]) {
+            return Err(MpcError::Refused("a private request byte is outside its byte class"));
+        }
+        let ct = from_bits(out.outputs[0].as_ref().expect("public ciphertext"));
+        let r_share = match my_r {
+            Some(a) => a,
+            None => {
+                let mut bits = out.outputs[1].clone().expect("prover's share of r");
+                bits.resize(136, 0);
+                Fe1305::from_bytes_le(&from_bits(&bits))
+            }
+        };
+        // Poly1305 over aad || pad || ct || pad || lengths, on additive shares of r's powers.
+        let aad = tls13::record_aad(ct.len() + 16);
+        let blocks = poly1305::blocks(&chacha20_poly1305_mac_data(&aad, &ct));
+        let k = blocks.len();
+        let mut powers = vec![r_share];
+        while powers.len() < k {
+            let m = powers.len();
+            let cnt = m.min(k - m);
+            let top = vec![powers[m - 1]; cnt];
+            let more = self.party.arith_mul(&powers[..cnt], &top)?;
+            powers.extend(more);
+        }
+        let mut acc = Fe1305::ZERO;
+        for (i, c) in blocks.iter().enumerate() {
+            acc = acc.add(&c.mul(&powers[k - 1 - i]));
+        }
+        let tag_out = self.run_stage(&tag_stage(&cfg, &out.kept, self.seq, &ct), &fe1305_bits(&acc))?;
+        let tag = from_bits(tag_out.outputs[0].as_ref().expect("public tag"));
+        let mut record = aad.to_vec();
+        record.extend_from_slice(&ct);
+        record.extend_from_slice(&tag);
+        self.seq += 1;
+        self.request_commit = extend_request_commitment(&self.request_commit, &record);
+        Ok(record)
+    }
+
+    /// One AES-GCM record ([`crate::aesgcm`]): the CTR stage opens the ciphertext and keeps
+    /// `H || E_K(J0)`; the tag stage computes GHASH over the now public blocks. No input but the
+    /// prover's private bytes, and no multiplication outside a garbled stage.
+    pub(super) fn mpc_record_aes_gcm(&mut self, key_iv: &[Handle], inner: &[u8], classes: &[ByteClass]) -> Result<Vec<u8>> {
+        let cfg = self.cfg;
+        let stage = crate::aesgcm::request_stage(&cfg, key_iv, self.seq, inner, classes);
+        let inputs: Vec<u8> = if self.party.me() == 0 {
+            inner.iter().zip(classes).filter(|(_, c)| c.is_private()).flat_map(|(b, _)| to_bits(&[*b])).collect()
+        } else {
+            Vec::new()
+        };
+        let out = self.run_stage(&stage, &inputs)?;
+        if classes.contains(&ByteClass::Printable) && out.outputs[1].as_deref() != Some(&[1]) {
+            return Err(MpcError::Refused("a private request byte is outside its byte class"));
+        }
+        let ct = from_bits(out.outputs[0].as_ref().expect("public ciphertext"));
+        let aad = tls13::record_aad(ct.len() + 16);
+        let tag_out = self.run_stage(&crate::aesgcm::tag_stage(&cfg, &out.kept, self.seq, &aad, &ct), &[])?;
+        let tag = from_bits(tag_out.outputs[0].as_ref().expect("public tag"));
+        let mut record = aad.to_vec();
+        record.extend_from_slice(&ct);
+        record.extend_from_slice(&tag);
+        self.seq += 1;
+        self.request_commit = extend_request_commitment(&self.request_commit, &record);
+        Ok(record)
+    }
+
+    /// The seats hand `CATS_1` to the prover once the response is committed; the prover checks
+    /// that its tail records open under it to the bytes it asked for.
+    pub(super) fn hand_over_client_update(&mut self) -> Result<()> {
+        if self.party.me() != 0 {
+            if let Some(mut c) = self.client_update.clone() {
+                if self.party.fault == Fault::WrongClientUpdate {
+                    c[0] ^= 1;
+                }
+                self.party.net.send(0, c)?;
+            }
+            return Ok(());
+        }
+        let Some((records, plain)) = self.tail.take() else { return Ok(()) };
+        let mut agreed: Option<Vec<u8>> = None;
+        for seat in 1..self.party.n() {
+            let c = self.party.net.recv(seat)?;
+            if keyupdate::open_tail(self.cfg.suite, &c, &records).as_deref() != Some(plain.as_slice()) {
+                return Err(MpcError::Cheat { check: Check::PublicInput, peer: Some(seat) });
+            }
+            if agreed.as_ref().is_some_and(|a| *a != c) {
+                return Err(MpcError::Cheat { check: Check::PublicInput, peer: Some(seat) });
+            }
+            agreed = Some(c);
+        }
+        self.client_update = agreed;
+        Ok(())
+    }
+
+    /// [`keyupdate::client_update_commitment`] of `CATS_1`, all zero without a key update (or, at
+    /// the prover, before the response is committed).
+    #[must_use]
+    pub fn client_update_commitment(&self) -> [u8; 32] {
+        self.client_update.as_deref().map(keyupdate::client_update_commitment).unwrap_or_default()
+    }
+}
+
+/// The relayed bytes with the last one flipped ([`Fault::ForgeResponse`], [`Fault::Collude`]).
+pub(super) fn forged(data: &[u8]) -> Vec<u8> {
+    let mut c = data.to_vec();
+    if let Some(b) = c.last_mut() {
+        *b ^= 1;
+    }
+    c
+}
