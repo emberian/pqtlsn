@@ -64,6 +64,13 @@ fn main() {
             let mut tls = std::net::TcpStream::connect((host.as_str(), 443)).unwrap();
             let n = notarize(&mut s, &mut tls, host, &request, &[], Timing::default()).unwrap();
             eprintln!("prover: {} response bytes, {} receipts", n.response_plaintext.len(), n.release.signatures.len());
+            let w = n.windows;
+            eprintln!(
+                "windows: ClientHello->ServerHello {:.1} ms, ServerHello->client Finished (handshake timeout) {:.1} ms, Finished->request {:.1} ms",
+                w.hello.as_secs_f64() * 1e3,
+                w.handshake.as_secs_f64() * 1e3,
+                w.request.as_secs_f64() * 1e3
+            );
         }
     }
 }

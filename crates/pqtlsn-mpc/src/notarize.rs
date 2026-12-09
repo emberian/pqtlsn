@@ -71,7 +71,7 @@ use pqtlsn_tls::wire::*;
 use std::io::{ErrorKind, Write};
 use std::net::TcpStream;
 use std::ops::Range;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Read timeouts of the driver.
 #[derive(Clone, Copy, Debug)]
@@ -110,6 +110,24 @@ pub struct Notarized {
     pub response_plaintext: Vec<u8>,
     /// Whether the committed records end with the server's `close_notify`.
     pub response_close_notify: bool,
+    /// When the client's messages left and the server's arrived, as the server's timers see them.
+    pub windows: Windows,
+}
+
+/// The intervals of one connection that a TLS server's timers see.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Windows {
+    /// `ClientHello` written to the last byte of the `ServerHello` read: the server's own
+    /// computation and one round trip.
+    pub hello: Duration,
+    /// Last byte of the `ServerHello` read to the client `Finished` written: what the server's
+    /// handshake timeout sees. It holds the handshake phase (decapsulation, key schedule,
+    /// opening CHTS and SHTS), reading the server flight, and its relay and verification by
+    /// every party.
+    pub handshake: Duration,
+    /// Client `Finished` written to the request record written: the server's wait for the first
+    /// application data (the application keys and the request stage).
+    pub request: Duration,
 }
 
 fn tls(e: pqtlsn_tls::Error) -> MpcError {
@@ -146,6 +164,7 @@ pub fn notarize(
     let share = engine.client_key_share()?;
     let client_hello = build_client_hello(server_name, group, &share, &random, &session_id, &[b"http/1.1".to_vec()], &[suite]).map_err(tls)?;
     write_plain_record(stream, CONTENT_HANDSHAKE, &client_hello).map_err(tls)?;
+    let hello_sent = Instant::now();
 
     let mut clear = HandshakeReassembler::default();
     let server_hello = loop {
@@ -161,6 +180,7 @@ pub fn notarize(
             _ => return Err(MpcError::Refused("the server did not answer with a ServerHello")),
         }
     };
+    let hello_received = Instant::now();
     if clear.buffered_bytes() != 0 {
         return Err(MpcError::Malformed("plaintext handshake bytes after ServerHello"));
     }
@@ -182,10 +202,12 @@ pub fn notarize(
     let fin = RecordKeys::new(suite, &secrets.client).seal(0, CONTENT_HANDSHAKE, &handshake_message(HS_FINISHED, &verify)).map_err(tls)?;
     write_plain_record(stream, CONTENT_CHANGE_CIPHER_SPEC, &[1]).map_err(tls)?;
     stream.write_all(&fin.encode()).map_err(io)?;
+    let finished_sent = Instant::now();
 
     let sats_commitment = engine.application_keys()?;
     let request_record = engine.encrypt_request(request, private)?;
     stream.write_all(&request_record).map_err(io)?;
+    let windows = Windows { hello: hello_received - hello_sent, handshake: finished_sent - hello_received, request: Instant::now() - finished_sent };
 
     // The response, as ciphertext, until the server closes or falls silent. Only protected
     // records belong to it; anything else (a plaintext alert) ends it.
@@ -234,6 +256,7 @@ pub fn notarize(
         release,
         response_plaintext: opened.plaintext,
         response_close_notify: opened.close_notify,
+        windows,
     })
 }
 
