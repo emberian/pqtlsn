@@ -54,8 +54,8 @@ pub fn session_memory(cfg: &Config) -> usize {
         Engine::Asymmetric => (490 * MB, 12 << 10),
         _ => (900 * MB, 32 << 10),
     };
-    // A seat's state grows with the number of peers its authenticated bits are MAC'd to: the
-    // other computing parties (a committee's, not the quorum's).
+    // A seat's state grows with the number of peers its authenticated bits are MAC'd to: every
+    // other party.
     let peers = cfg.computing() - 1;
     // And every link it holds (to the prover and to each other seat) may hold its bounded backlog
     // of frames received ahead of the protocol.

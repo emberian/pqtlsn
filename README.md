@@ -45,7 +45,7 @@ mode inside the signed bytes, and `pqtlsn verify` reports them, because they do 
 | | Authenticated | Asymmetric |
 |---|---|---|
 | Construction | authenticated garbling over silent OT (Ferret): two parties after Katz, Ranellucci, Rosulek, Wang 2018, three to five after Yang, Wang, Zhang 2020 | garble-then-prove (Xie, Yang, Wang, Yu 2024) with three-halves garbling (Rosulek, Roy 2021) and a QuickSilver proof |
-| Parties | prover + seats, at most four of which compute (a larger quorum names a committee) | prover + one notary |
+| Parties | prover + up to four seats, every one computing | prover + one notary |
 | A forged receipt | prevented | prevented |
 | The prover reading the response before committing to it | prevented | **not prevented** (a cheating prover gets no receipt, but can look and retry) |
 | Cost of one session against a live server (single runs, subject to change) | about 105 MB; about 2.4 s and 1.45 GB per party | about 24 MB; about 1.3 s and 0.45 GB per party |
@@ -147,7 +147,7 @@ pqtlsn notarize-2pc --url https://api.anthropic.com/v1/messages \
 ```
 
 The prover's whole configuration (engine, key exchange, key generation, request split, the seat holding the
-connection, committee, and the rest) crosses the hello, and the notary runs what it reads there or refuses
+connection, and the rest) crosses the hello, and the notary runs what it reads there or refuses
 with a reason the prover prints (`pqtlsn_mpc::remote::encode_config`).
 
 ## What a receipt says
@@ -232,8 +232,8 @@ quorum shape; that the statement's time is near the chain's clock and after the 
 one the chain's `SlotHashes` holds for a slot inside the claim window (so the session began after the claim).
 One commitment per request, from the submitter only, before the deadline.
 
-**What the seats sign.** A fixed 538-byte statement `H_C` (`pqtlsn_sol_wire::statement`, tag
-`sol-pqtlsn/C/v4`): the session, the server's name and key, the transcript, the request template and request
+**What the seats sign.** A fixed 522-byte statement `H_C` (`pqtlsn_sol_wire::statement`, tag
+`sol-pqtlsn/C/v5`): the session, the server's name and key, the transcript, the request template and request
 record commitment, the commitment to the traffic secret, the engine, the program, cluster, request account and
 submitter, the slot, the prover's pad commitment, and a digest of every seat's ML-DSA-87 key (`pqtlsn verify`
 refuses a receipt whose carried keys do not hash to it). It names no
@@ -434,7 +434,9 @@ compression is 57,947 AND gates against SHA-256's 22,573.
 | 4, 3 | `MLKEM768` | `TLS_CHACHA20_POLY1305_SHA256` | 24.24 s, 1,340 MB | 6.51 s, 812.9 MB | 66 | 892,257 |
 
 Bytes per AND gate grow with the number of computing parties (about 34 for two, 195 for three, 490 for four,
-910 for five); a committee keeps that number at its own size whatever the quorum.
+910 for five). Every seat computes, so a quorum has at most four seats: seats that only checked, held a share
+and signed (a committee smaller than the quorum) were removed, since all computing seats together hold every
+share anyway and an outer seat added a signature and no security.
 
 ### Live servers
 
@@ -453,8 +455,9 @@ commit `74c9167`. Offline here is the preprocessing phase alone; peak RSS is the
 
 A 2-of-3 quorum across machines, live against www.google.com (`MLKEM1024`, `TLS_CHACHA20_POLY1305_SHA256`):
 the prover and seat 1 on persvati, seats 2 and 3 as two `pqtlsn notary-daemon` processes on bb2 across the
-public internet, committee {1, 2}, the prover holding the server connection, tree `40616fe`, with the
-opened-inner-state key schedule since withdrawn (not yet measured again). The receipt
+public internet, committee {1, 2} (seat 3 only checked and signed: a configuration since removed, every seat now
+computes), the prover holding the server connection, tree `40616fe`, with the opened-inner-state key schedule
+since withdrawn (not yet measured again). The receipt
 verified with three signatures against the threshold of two. Bytes are those of the prover's own links; peak RSS is the prover's process.
 
 | seats, threshold, committee | offline | online | online rounds | AND gates online | prover wall | peak RSS |

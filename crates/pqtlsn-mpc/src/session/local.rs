@@ -49,7 +49,7 @@ impl Session {
     pub fn unprepared(cfg: Config, policy: FlightPolicy) -> Result<Self> {
         cfg.check().map_err(MpcError::Protocol)?;
         let n = cfg.mode.parties();
-        let (parties, stats) = local_parties_viewed(n, &cfg.computing_parties());
+        let (parties, stats) = local_parties(n);
         let identities: Vec<mldsa::SigningKey> = (0..n).map(|_| mldsa::SigningKey::generate(&mut Prg::from_os())).collect();
         let roster: Vec<Vec<u8>> = identities.iter().map(mldsa::SigningKey::public_key).collect();
         let parties = parties
@@ -109,12 +109,7 @@ impl Session {
         if self.remote {
             // Every seat runs the phase the prover names (one remote seat, or a quorum's mesh).
             for seat in 1..self.cfg.mode.parties() {
-                let op = crate::remote::opcode(name, args);
-                if self.cfg.outer(seat) {
-                    self.parties[0].party.net.offer_physical(seat, op);
-                } else {
-                    self.parties[0].party.net.send_physical(seat, op)?;
-                }
+                self.parties[0].party.net.send(seat, crate::remote::opcode(name, args))?;
             }
         }
         let results = run_all(&mut self.parties, |p| {
@@ -125,10 +120,7 @@ impl Session {
             f(p)
         });
         self.last_errors = results.iter().map(|r| r.as_ref().err().cloned()).collect();
-        // A seat outside the committee that fails (gone away, or refusing what it was shown)
-        // does not fail the phase: nobody waits on it, and it will not sign.
-        let outer: Vec<bool> = self.parties.iter().map(SessionParty::is_outer).collect();
-        let r = all_ok(results.into_iter().zip(outer).filter(|(r, o)| !(*o && r.is_err())).map(|(r, _)| r).collect());
+        let r = all_ok(results);
         let phase = Phase { name, wall: start.elapsed(), traffic: self.stats.snapshot().since(&before) };
         if let Some(h) = self.phase_hook.as_mut() {
             h(&phase);
@@ -180,13 +172,12 @@ impl Session {
     #[must_use]
     pub fn report(&self) -> String {
         let mut s = format!(
-            "group 0x{:04x} suite 0x{:04x} parties {} computing (seats {}, threshold {}, committee {:?}) engine {:?} key exchange {:?} sealed links: {}\n",
+            "group 0x{:04x} suite 0x{:04x} parties {} (seats {}, threshold {}) engine {:?} key exchange {:?} sealed links: {}\n",
             self.cfg.group.id(),
             self.cfg.suite.id(),
             self.cfg.computing(),
             self.cfg.mode.seats(),
             self.cfg.mode.threshold(),
-            self.cfg.committee.map(Committee::seats),
             self.cfg.engine,
             self.cfg.key_exchange,
             self.cfg.seal_links

@@ -62,8 +62,10 @@ fn u64_at(b: &[u8], at: usize) -> Option<u64> {
 /// staged against it ([`seats::SLASHES`]), and no seat holds stake or unwithdrawn fees. A set made
 /// again at the same address then starts with none of the old one's history.
 pub mod seats {
-    pub const MAGIC: [u8; 8] = *b"PQSLSTS2";
-    pub const MAX: usize = 16;
+    pub const MAGIC: [u8; 8] = *b"PQSLSTS3";
+    /// Every seat computes with the prover and at most five parties compute, so a set has at most
+    /// four seats ([`crate::statement::MAX_SEATS`]).
+    pub const MAX: usize = crate::statement::MAX_SEATS as usize;
     pub const CREATOR: usize = 8; // 32
     pub const SET_ID: usize = 40; // u64
     /// The cluster's genesis hash, which every statement must carry.
@@ -117,7 +119,7 @@ pub mod seats {
 /// outcome can be reached only by that party deviating; every other outcome returns each amount to
 /// whoever posted it (see the states below).
 pub mod request {
-    pub const MAGIC: [u8; 8] = *b"PQSLREQ3";
+    pub const MAGIC: [u8; 8] = *b"PQSLREQ4";
 
     /// Mode B: any prover may claim the request by posting the bond.
     pub const MODE_POOL: u8 = 0;

@@ -66,7 +66,7 @@ Rent quoted by devnet `solana rent` on 2026-12-09:
   whoever paid them (`CreateRequest`'s payer, recorded in the request) by `CloseRequest` after
   settlement, which the requester signs (`pqtlsn-sol close-request`; the example consumer's
   `Close`);
-- a seat set (3.8 KB) and its vault: refunded to the creator by `CloseSeatSet` once nothing refers
+- a seat set (1 KB: at most four seats, every one computing) and its vault: refunded to the creator by `CloseSeatSet` once nothing refers
   to the set; a key log to whoever posted the rotation;
 - a pool request's template bytes (at most 4,096) add their rent to the request's.
 

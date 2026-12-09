@@ -171,10 +171,7 @@ pub fn connect_quorum(cfg: Config, policy: FlightPolicy, roster: &Roster) -> Res
     };
     let mut links: Vec<Option<TcpStream>> = vec![None];
     links.extend(streams.into_iter().map(Some));
-    let (mut net, stats) = tcp_net(0, links).map_err(|_| MpcError::PeerAborted)?;
-    if cfg.committee.is_some() {
-        net.restrict(&cfg.computing_parties());
-    }
+    let (net, stats) = tcp_net(0, links).map_err(|_| MpcError::PeerAborted)?;
     let mut keys = vec![identity.public_key()];
     keys.extend(roster.seats.iter().map(|s| s.key.clone()));
     let mut session = Session::remote_prover(cfg, policy, Party::new(net, sid), stats, Arc::new(identity), keys);
@@ -389,12 +386,7 @@ pub fn serve_seat(stream: TcpStream, notary: &NotaryConfig, daemon: &DaemonConfi
         Ok(links)
     })();
     quorum.unregister(&sid);
-    let (mut net, stats) = tcp_net(j, links?).map_err(|_| MpcError::PeerAborted)?;
-    // A committee seat computes in the committee's view; a seat outside it keeps the whole mesh
-    // and computes nothing.
-    if cfg.committee.is_some() && !cfg.outer(j) {
-        net.restrict(&cfg.computing_parties());
-    }
+    let (net, stats) = tcp_net(j, links?).map_err(|_| MpcError::PeerAborted)?;
     let mut keys = vec![prover_key];
     keys.extend(roster.seats.iter().map(|s| s.key.clone()));
     let mut sp = SessionParty::new(Party::new(net, sid), cfg, identity, keys, policy);

@@ -138,10 +138,9 @@ fn h1_program(cfg: &Config) -> Option<Program> {
 
 fn id(tag: &str, cfg: &Config, extra: &[u8]) -> [u8; 32] {
     let n = cfg.computing() as u8;
-    let committee = cfg.committee.map_or([0; 16], crate::session::Committee::to_bytes);
     crate::session::stage_id(
         tag,
-        &[&cfg.group.id().to_be_bytes(), &cfg.suite.id().to_be_bytes(), &[n, cfg.mode.seats() as u8, cfg.mode.threshold() as u8], &committee, extra],
+        &[&cfg.group.id().to_be_bytes(), &cfg.suite.id().to_be_bytes(), &[n, cfg.mode.seats() as u8, cfg.mode.threshold() as u8], extra],
     )
 }
 

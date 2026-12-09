@@ -50,7 +50,6 @@ fn receipt_kx(n: &Notarized, engine: Engine, kx: KeyExchange, disclose: bool) ->
         kx,
         pqtlsn_mpc::relay::RequestBinding::Prover,
         pqtlsn_mpc::keyupdate::RequestSplit::Joint,
-        &[1, 2, 3],
         &[[1; 32], [2; 32], [3; 32]],
         &statement,
     );

@@ -468,7 +468,6 @@ mod tests {
             crate::split_hybrid::KeyExchange::Shared,
             crate::relay::RequestBinding::Prover,
             crate::keyupdate::RequestSplit::Joint,
-            &[1],
             &[[9; 32]],
             st,
         )

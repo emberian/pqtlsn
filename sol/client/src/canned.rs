@@ -128,7 +128,6 @@ pub fn session(ctx: &Context, sats: [u8; 32], sid: [u8; 32], records: Vec<Vec<u8
         seats: ctx.seats,
         threshold: ctx.threshold,
         release: Release::ChainOrdered,
-        committee: 0,
         time_unix: ctx.time_unix,
         server_id: ctx.server_id,
         transcript_id: [0x11; 32],

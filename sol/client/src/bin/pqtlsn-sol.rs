@@ -1,6 +1,6 @@
 //! `pqtlsn-sol`: submit sol-pqtlsn transactions to a validator.
 //!
-//! A prover's session directory holds `statement.bin` (538 B), `resp_records.bin` (the response
+//! A prover's session directory holds `statement.bin` (522 B), `resp_records.bin` (the response
 //! records as sent on the wire, `header || ciphertext || tag` each) and `pad.bin` (the pad on the
 //! released secret and its salt, 32 + 32 B). A seat's release file is
 //! `seat u8 || share (32) || Jorts Everyday80 signature (868)`, the signature over the request's

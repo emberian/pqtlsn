@@ -300,7 +300,8 @@ enum Commands {
         #[arg(long)]
         sol_program: Option<String>,
     },
-    /// Notarize one HTTPS GET with the prover and `n` notary seats, `t` of which release.
+    /// Notarize one HTTPS GET with the prover and `n` notary seats (at most four, every one
+    /// computing with the prover), `t` of which release.
     NotarizeQuorum {
         #[arg(short)]
         t: u16,
@@ -325,15 +326,6 @@ enum Commands {
         /// `-n` and `-t` must match it. Without it the seats run in this process.
         #[arg(long)]
         roster: Option<String>,
-        /// The seats that compute with the prover, comma-separated seat indices (`1..=n`), at
-        /// least `t` of them; the others check what they are shown, hold a share and sign. Default:
-        /// seats `1..=t`. If a committee seat fails the session, run again naming another
-        /// committee: honest seats cannot tell who failed, the prover can route around it.
-        #[arg(long, value_delimiter = ',')]
-        committee: Vec<usize>,
-        /// Every seat computes (no committee): costlier, and any one seat can stop the session.
-        #[arg(long, conflicts_with = "committee")]
-        all_seats_compute: bool,
         #[command(flatten)]
         sol: SolArgs,
     },
@@ -604,7 +596,6 @@ fn notarize(
     disclose_response: bool,
     engine: Engine,
     key_exchange: KeyExchange,
-    committee: Option<&[usize]>,
     remote: Remote<'_>,
     options: &RequestOptions,
     out: &str,
@@ -639,7 +630,6 @@ fn notarize(
     }
     cfg.engine = engine;
     cfg.key_exchange = key_exchange;
-    cfg.committee = committee.map(pqtlsn_mpc::session::Committee::new).transpose().map_err(|e| e.to_string())?;
     if let Some(sol) = sol {
         cfg.release = pqtlsn_mpc::quorum::ReleaseOrder::ChainOrdered;
         cfg.context = sol.request;
@@ -1179,39 +1169,19 @@ fn main() {
                 disclose_response,
                 engine.engine(),
                 kx,
-                None,
                 notary.as_deref().map_or(Remote::InProcess, Remote::Pair),
                 &RequestOptions { data, notary_holds_connection },
                 &out,
                 sol.as_ref(),
             )
         }
-        Commands::NotarizeQuorum {
-            t,
-            n,
-            url,
-            redact_header,
-            headers,
-            group,
-            suite,
-            disclose_response,
-            out,
-            roster,
-            committee,
-            all_seats_compute,
-            sol,
-        } => {
+        Commands::NotarizeQuorum { t, n, url, redact_header, headers, group, suite, disclose_response, out, roster, sol } => {
             let sol = match sol.resolve() {
                 Ok(s) => s,
                 Err(e) => {
                     eprintln!("error: {e}");
                     std::process::exit(1);
                 }
-            };
-            let committee = match (all_seats_compute, committee.is_empty()) {
-                (true, _) => None,
-                (false, true) => Some((1..=usize::from(t)).collect::<Vec<_>>()),
-                (false, false) => Some(committee),
             };
             match roster.as_deref().map(read_roster).transpose() {
                 Err(e) => Err(e),
@@ -1227,7 +1197,6 @@ fn main() {
                     disclose_response,
                     Engine::Authenticated,
                     KeyExchange::Shared,
-                    committee.as_deref(),
                     r.as_ref().map_or(Remote::InProcess, Remote::Quorum),
                     &RequestOptions::default(),
                     &out,

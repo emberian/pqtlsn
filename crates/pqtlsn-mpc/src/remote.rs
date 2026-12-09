@@ -68,10 +68,10 @@ fn decode_request(b: &[u8]) -> Result<(Vec<u8>, Vec<Range<usize>>)> {
 }
 
 /// Version of the configuration bytes in a hello ([`encode_config`]).
-pub const CONFIG_VERSION: u8 = 5;
+pub const CONFIG_VERSION: u8 = 6;
 
 /// Length of [`encode_config`]'s output.
-pub const CONFIG_LEN: usize = 106;
+pub const CONFIG_LEN: usize = 90;
 
 /// The configuration as the prover sends it in a hello: every field of [`Config`], each of which
 /// the two sides must agree on. The session id hashes these bytes, so a byte changed on the way
@@ -83,13 +83,12 @@ pub const CONFIG_LEN: usize = 106;
 /// 5       engine and key exchange (KeyExchange::engine_byte)
 /// 6..10   max_request_len       10      seal_links
 /// 11..43  context               43      rho
-/// 44..60  committee (all zero: every seat computes)
-/// 60      keygen (0 Exact, 1 SplitCbd1)
-/// 61      request split (RequestSplit::id)
-/// 62      wire seat (0: the prover holds the connection)
-/// 63, 64  seats, threshold (1, 1: Mode::TwoParty)
-/// 65      release (ReleaseOrder: 0 relayed, 1 chain-ordered)
-/// 66..74  chain slot (u64 LE)   74..106 its hash (zero unless chain-ordered)
+/// 44      keygen (0 Exact, 1 SplitCbd1)
+/// 45      request split (RequestSplit::id)
+/// 46      wire seat (0: the prover holds the connection)
+/// 47, 48  seats, threshold (1, 1: Mode::TwoParty)
+/// 49      release (ReleaseOrder: 0 relayed, 1 chain-ordered)
+/// 50..58  chain slot (u64 LE)   58..90 its hash (zero unless chain-ordered)
 /// ```
 #[must_use]
 pub fn encode_config(cfg: &Config) -> Vec<u8> {
@@ -102,7 +101,6 @@ pub fn encode_config(cfg: &Config) -> Vec<u8> {
     v.push(u8::from(cfg.seal_links));
     v.extend_from_slice(&cfg.context);
     v.push(u8::try_from(cfg.rho).unwrap_or(u8::MAX));
-    v.extend_from_slice(&cfg.committee.map_or([0; 16], crate::session::Committee::to_bytes));
     v.push(match cfg.keygen {
         Keygen::Exact => 0,
         Keygen::SplitCbd1 => 1,
@@ -129,7 +127,7 @@ pub(crate) fn decode_config(b: &[u8]) -> std::result::Result<Config, &'static [u
     let group = NamedGroup::from_id(u16::from_be_bytes([b[1], b[2]])).ok_or(bad)?;
     let suite = CipherSuite::from_id(u16::from_be_bytes([b[3], b[4]])).ok_or(bad)?;
     let (engine, key_exchange) = KeyExchange::from_engine_byte(b[5]).ok_or(bad)?;
-    let mode = match (usize::from(b[63]), usize::from(b[64])) {
+    let mode = match (usize::from(b[47]), usize::from(b[48])) {
         (1, 1) => Mode::TwoParty,
         (1, _) => return Err(bad),
         (seats, threshold) => Mode::Quorum { seats, threshold },
@@ -145,17 +143,16 @@ pub(crate) fn decode_config(b: &[u8]) -> std::result::Result<Config, &'static [u
     };
     cfg.context = b[11..43].try_into().unwrap();
     cfg.rho = u32::from(b[43]);
-    cfg.committee = crate::session::Committee::from_bytes(b[44..60].try_into().unwrap());
-    cfg.keygen = match b[60] {
+    cfg.keygen = match b[44] {
         0 => Keygen::Exact,
         1 => Keygen::SplitCbd1,
         _ => return Err(bad),
     };
-    cfg.request_split = RequestSplit::from_id(b[61]).ok_or(bad)?;
-    cfg.wire_seat = (b[62] != 0).then_some(usize::from(b[62]));
-    cfg.release = crate::quorum::ReleaseOrder::from_byte(b[65]).ok_or(bad)?;
-    cfg.chain_slot = u64::from_le_bytes(b[66..74].try_into().unwrap());
-    cfg.chain_slot_hash = b[74..106].try_into().unwrap();
+    cfg.request_split = RequestSplit::from_id(b[45]).ok_or(bad)?;
+    cfg.wire_seat = (b[46] != 0).then_some(usize::from(b[46]));
+    cfg.release = crate::quorum::ReleaseOrder::from_byte(b[49]).ok_or(bad)?;
+    cfg.chain_slot = u64::from_le_bytes(b[50..58].try_into().unwrap());
+    cfg.chain_slot_hash = b[58..90].try_into().unwrap();
     Ok(cfg)
 }
 
@@ -498,7 +495,7 @@ fn connect_prover_on(cfg: Config, policy: FlightPolicy, mut stream: impl Conn, i
 /// the server connection (at `seat_ip`, the address the prover reaches that seat at), if any.
 pub(crate) fn relay_address(session: &mut Session, seat_ip: IpAddr) -> Result<Option<SocketAddr>> {
     let Some(k) = session.config().wire_seat else { return Ok(None) };
-    let port = session.parties[0].party.net.recv_physical(k)?;
+    let port = session.parties[0].party.net.recv(k)?;
     let port = u16::from_be_bytes(port.as_slice().try_into().map_err(|_| MpcError::Malformed("relay port"))?);
     Ok(Some(SocketAddr::new(seat_ip, port)))
 }
@@ -517,7 +514,7 @@ pub(crate) fn open_relay(sp: &mut SessionParty, upstream: Option<&str>, addresse
     let port = listener.local_addr().map_err(|_| MpcError::PeerAborted)?.port();
     let (log, _relay) = crate::relay::spawn_from(listener, upstream, Some(prover)).map_err(|_| MpcError::PeerAborted)?;
     sp.wire_log = Some(log);
-    sp.party.net.send_physical(0, port.to_be_bytes().to_vec())
+    sp.party.net.send(0, port.to_be_bytes().to_vec())
 }
 
 /// Start the next session of the same party: keep its links, OT state, pool and tweak counter;
@@ -545,11 +542,7 @@ impl Session {
         if self.remote {
             let cfg = *self.config();
             for seat in 1..cfg.mode.parties() {
-                if cfg.outer(seat) {
-                    self.parties[0].party.net.offer_physical(seat, opcode("renew", &[]));
-                } else {
-                    self.parties[0].party.net.send_physical(seat, opcode("renew", &[]))?;
-                }
+                self.parties[0].party.net.send(seat, opcode("renew", &[]))?;
             }
         }
         for sp in &mut self.parties {
@@ -960,13 +953,12 @@ mod tests {
             key_exchange,
             request_split,
             wire_seat,
-            committee,
             release,
             chain_slot,
             chain_slot_hash,
         } = c;
         format!(
-            "{group:?} {suite:?} {mode:?} {engine:?} {seal_links} {max_request_len} {keygen:?} {context:?} {rho} {key_exchange:?} {request_split:?} {wire_seat:?} {committee:?} {release:?} {chain_slot} {chain_slot_hash:?}"
+            "{group:?} {suite:?} {mode:?} {engine:?} {seal_links} {max_request_len} {keygen:?} {context:?} {rho} {key_exchange:?} {request_split:?} {wire_seat:?} {release:?} {chain_slot} {chain_slot_hash:?}"
         )
     }
 
@@ -1000,7 +992,6 @@ mod tests {
             with(&|c| c.chain_slot_hash = [0x5a; 32]),
             with(&|c| {
                 c.mode = Mode::Quorum { seats: 4, threshold: 3 };
-                c.committee = Some(crate::session::Committee::new(&[1, 3, 4]).unwrap());
                 c.wire_seat = Some(3);
             }),
         ]
@@ -1027,7 +1018,7 @@ mod tests {
         };
         assert_eq!(with(0, 2), Some(&b"configuration version"[..]));
         assert_eq!(decode_config(&b[..CONFIG_LEN - 1]).err(), Some(&b"malformed configuration"[..]));
-        for (at, x) in [(5, 0), (10, 2), (60, 2), (61, 3), (64, 2)] {
+        for (at, x) in [(5, 0), (10, 2), (44, 2), (45, 3), (48, 2)] {
             assert_eq!(with(at, x), Some(&b"malformed configuration"[..]), "byte {at} = {x}");
         }
     }

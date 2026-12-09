@@ -49,7 +49,7 @@ use crate::gadgets::{self, Bits};
 use crate::garble::{Handle, Output, Stage};
 use crate::keyupdate::{self, RequestSplit};
 use crate::net::{Stats, Traffic};
-use crate::party::{all_ok, commitment, local_parties_viewed, run_all, AsParty, Fault, Party};
+use crate::party::{all_ok, commitment, local_parties, run_all, AsParty, Fault, Party};
 use crate::quorum::{frame_records, response_commitment, server_key_digest, unframe_records, Release, ReleaseOrder, ReleaseOutcome, Statement};
 pub use crate::split_hybrid::KeyExchange;
 use pqtlsn_crypto::aead::chacha20_poly1305_mac_data;
@@ -254,80 +254,28 @@ mod tests {
         b.finish()
     }
 
+    /// Every seat of a quorum computes (design D12: no seats that only check and sign), so a
+    /// quorum is at most four seats, and the application stage gives each seat its share
+    /// privately: no share leaves the computation masked or public, and a seat that did not
+    /// compute holds none.
+    #[test]
+    fn every_seat_computes_and_a_quorum_is_at_most_four_seats() {
+        let base = |seats, threshold| Config::new(NamedGroup::MlKem1024, CipherSuite::ChaCha20Poly1305Sha256, Mode::Quorum { seats, threshold });
+        for (seats, t) in [(2, 2), (3, 2), (3, 3), (4, 3), (4, 4)] {
+            let cfg = base(seats, t);
+            assert!(cfg.check().is_ok(), "{t}-of-{seats}");
+            assert_eq!(cfg.computing(), seats + 1);
+            let st = application_stage(&cfg, &vec![0; 8 * cfg.suite.hash().out_len()]);
+            let to: Vec<Vec<usize>> = st.outputs.iter().take(seats).map(|o| o.to.clone()).collect();
+            assert_eq!(to, (1..=seats).map(|j| vec![j]).collect::<Vec<_>>(), "{t}-of-{seats}: each share to its seat alone");
+        }
+        assert!(base(5, 3).check().is_err(), "six parties would compute");
+        assert!(base(16, 9).check().is_err());
+    }
+
     /// The handshake stage for ML-KEM groups and SHA-256 (the Lean-emitted program) against the
     /// native RFC 8446 schedule on the message the rounded shares decode to, for every party count
     /// with an emitted program; the hybrid group and SHA-384 (gadget compositions) likewise.
-    /// 2-of-3 with committee {1, 2}: the stage computes among three parties, seats 1 and 2 get
-    /// their shares privately, and seat 3's share leaves the computation only masked by one input
-    /// of each committee seat. The prover with seat 1 holds every value but seat 2's piece, and
-    /// flipping that piece flips seat 3's masked share and nothing else.
-    #[test]
-    fn a_share_outside_the_committee_is_masked_by_every_committee_seat() {
-        let mut cfg = Config::new(NamedGroup::MlKem1024, CipherSuite::ChaCha20Poly1305Sha256, Mode::Quorum { seats: 3, threshold: 2 });
-        cfg.committee = Some(Committee::new(&[1, 2]).unwrap());
-        let hl = cfg.suite.hash().out_len();
-        let st = application_stage(&cfg, &vec![0; 8 * hl]);
-        assert_eq!(cfg.computing(), 3);
-        assert_eq!(st.outputs.iter().take(3).map(|o| o.to.clone()).collect::<Vec<_>>(), vec![vec![1], vec![2], vec![0, 1, 2]]);
-        let mut prg = Prg::new(&[0x3c; 32], 0);
-        let mut x: Vec<bool> = (0..st.circuit.inputs.len()).map(|_| prg.below(2) == 1).collect();
-        // Seat 2's transcript hash must equal seat 1's (the agreement flag): copy it.
-        let of = |p: usize| {
-            st.circuit.inputs.iter().enumerate().filter(move |(_, (_, s))| *s == crate::circuit::Source::Party(p)).map(|(i, _)| i).collect::<Vec<_>>()
-        };
-        let (one, two) = (of(1), of(2));
-        for j in 0..8 * hl {
-            x[two[j]] = x[one[j]];
-        }
-        let read = |w: &[bool], o: &Output| -> Vec<bool> { o.bits.iter().map(|b| Circuit::read(w, *b)).collect() };
-        let w = st.circuit.eval(&x);
-        // Seat 2's inputs: transcript, one coefficient, then its piece of seat 3's mask (last).
-        let piece = two[two.len() - 1];
-        x[piece] = !x[piece];
-        let w2 = st.circuit.eval(&x);
-        for (k, o) in st.outputs.iter().enumerate() {
-            let changed = read(&w, o) != read(&w2, o);
-            assert_eq!(changed, k == 2, "output {k}");
-        }
-        // Unmasked with both pieces, seat 3's share lies on the line through seats 1 and 2's shares.
-        let bytes = |b: Vec<bool>| crate::circuit::bits_to_bytes(&b);
-        let piece_bytes = |p: &[usize]| bytes(p[p.len() - 8 * hl..].iter().map(|i| x[*i]).collect());
-        let mut s3 = bytes(read(&w2, &st.outputs[2]));
-        for p in [&one, &two] {
-            s3.iter_mut().zip(piece_bytes(p)).for_each(|(a, b)| *a ^= b);
-        }
-        let shares = vec![
-            (crate::shamir::eval_point(0), bytes(read(&w2, &st.outputs[0]))),
-            (crate::shamir::eval_point(1), bytes(read(&w2, &st.outputs[1]))),
-            (crate::shamir::eval_point(2), s3),
-        ];
-        assert_eq!(crate::shamir::gao_decode(&shares, 2).unwrap().corrupt, Vec::<u8>::new());
-    }
-
-    #[test]
-    fn a_committee_has_at_least_threshold_seats_of_the_quorum_and_at_most_five_parties_compute() {
-        let base = |seats, threshold| Config::new(NamedGroup::MlKem1024, CipherSuite::ChaCha20Poly1305Sha256, Mode::Quorum { seats, threshold });
-        let with = |mut c: Config, s: &[usize]| {
-            c.committee = Some(Committee::new(s).unwrap());
-            c
-        };
-        assert!(with(base(3, 2), &[1, 3]).check().is_ok());
-        assert!(with(base(3, 2), &[2]).check().is_err(), "below the threshold");
-        assert!(with(base(3, 2), &[1, 4]).check().is_err(), "not a seat");
-        assert!(Committee::new(&[1, 1]).is_err() && Committee::new(&[]).is_err() && Committee::new(&[0]).is_err());
-        let mut two = with(base(3, 2), &[1, 2]);
-        two.mode = Mode::TwoParty;
-        assert!(two.check().is_err(), "a committee is for a quorum");
-        let mut wire = with(base(3, 2), &[1, 2]);
-        wire.wire_seat = Some(3);
-        assert!(wire.check().is_err(), "the seat on the wire computes");
-        // Five seats: six parties would compute; a committee of three makes it four.
-        assert!(base(5, 3).check().is_err());
-        assert!(with(base(5, 3), &[1, 2, 3]).check().is_ok());
-        assert!(with(base(7, 4), &[1, 2, 3, 4]).check().is_ok());
-        assert!(with(base(9, 5), &[1, 2, 3, 4, 5]).check().is_err());
-    }
-
     #[test]
     fn handshake_stage_matches_the_native_key_schedule() {
         use pqtlsn_crypto::kdf::{self, hkdf_extract};

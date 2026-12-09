@@ -2,7 +2,7 @@
 //!
 //! | offset | bytes | field |
 //! |---|---|---|
-//! | 0 | 16 | [`TAG`] `"sol-pqtlsn/C/v4\0"` |
+//! | 0 | 16 | [`TAG`] `"sol-pqtlsn/C/v5\0"` |
 //! | 16 | 32 | `program_id`: the Solana program that may consume it (zero off-chain) |
 //! | 48 | 32 | `genesis`: the cluster's genesis hash (zero off-chain) |
 //! | 80 | 32 | `sid`: the session id |
@@ -15,20 +15,19 @@
 //! | 151 | 1 | seats `N` |
 //! | 152 | 1 | threshold `t` |
 //! | 153 | 1 | [`Release`] |
-//! | 154 | 16 | committee: bit `s - 1` for seat `s` (zero: every seat computes) |
-//! | 170 | 8 | `time_unix`, the proposed time each signing seat checked against its clock |
-//! | 178 | 32 | `server_id` ([`crate::digest::server_id`]) |
-//! | 210 | 32 | `transcript_id` ([`crate::digest::transcript_id`]) |
-//! | 242 | 32 | `sats_commit` ([`crate::digest::sats_commitment`]) |
-//! | 274 | 32 | `template`: the request as every seat checked it (`pqtlsn_tls::request::template_digest`) |
-//! | 306 | 32 | `req_commit`: [`crate::records::commitment`] of the request records |
-//! | 338 | 32 | `resp_commit`: the response records' commitment under [`Release::Relayed`], zero under [`Release::ChainOrdered`] |
-//! | 370 | 32 | `share_root` ([`crate::digest::share_root`]) |
-//! | 402 | 32 | `submitter`: the Solana key allowed to post the response commitment (zero off-chain) |
-//! | 434 | 8 | `slot`: a slot of the cluster at or after the claim, finalized when the session began (zero off-chain) |
-//! | 442 | 32 | `slot_hash`: that slot's bank hash, as the `SlotHashes` sysvar holds it ([`crate::slots`]) |
-//! | 474 | 32 | `pad_commit`: under [`Release::ChainOrdered`] `Keccak-256("pqtlsn/pad" ‖ pad ‖ salt)` of the prover's pad on the released secret ([`crate::digest::pad_commitment`]), computed in the MPC; zero under [`Release::Relayed`] |
-//! | 506 | 32 | `seat_keys` ([`crate::digest::seat_keys`]): the seats' ML-DSA-87 keys, by seat index, as each signing seat holds them |
+//! | 154 | 8 | `time_unix`, the proposed time each signing seat checked against its clock |
+//! | 162 | 32 | `server_id` ([`crate::digest::server_id`]) |
+//! | 194 | 32 | `transcript_id` ([`crate::digest::transcript_id`]) |
+//! | 226 | 32 | `sats_commit` ([`crate::digest::sats_commitment`]) |
+//! | 258 | 32 | `template`: the request as every seat checked it (`pqtlsn_tls::request::template_digest`) |
+//! | 290 | 32 | `req_commit`: [`crate::records::commitment`] of the request records |
+//! | 322 | 32 | `resp_commit`: the response records' commitment under [`Release::Relayed`], zero under [`Release::ChainOrdered`] |
+//! | 354 | 32 | `share_root` ([`crate::digest::share_root`]) |
+//! | 386 | 32 | `submitter`: the Solana key allowed to post the response commitment (zero off-chain) |
+//! | 418 | 8 | `slot`: a slot of the cluster at or after the claim, finalized when the session began (zero off-chain) |
+//! | 426 | 32 | `slot_hash`: that slot's bank hash, as the `SlotHashes` sysvar holds it ([`crate::slots`]) |
+//! | 458 | 32 | `pad_commit`: under [`Release::ChainOrdered`] `Keccak-256("pqtlsn/pad" ‖ pad ‖ salt)` of the prover's pad on the released secret ([`crate::digest::pad_commitment`]), computed in the MPC; zero under [`Release::Relayed`] |
+//! | 490 | 32 | `seat_keys` ([`crate::digest::seat_keys`]): the seats' ML-DSA-87 keys, by seat index, as each signing seat holds them |
 //!
 //! The prover proposes `(slot, slot_hash)` in the session's configuration, so it is fixed in the
 //! session id before any key exists; each seat checks it against the chain it watches and the
@@ -40,15 +39,18 @@
 //! coalition of seats holds `SATS_0` before the response is fixed on-chain, and a reconstruction
 //! that fails `sats_commit` is never the pad's doing.
 //!
-//! [`STATEMENT_LEN`] = 538 bytes. The seats sign the bytes with ML-DSA-87 for verifiers
+//! [`STATEMENT_LEN`] = 522 bytes. The seats sign the bytes with ML-DSA-87 for verifiers
 //! off-chain and their Keccak-256, [`Statement::digest`], with Jorts Everyday80 for the program.
 
 use crate::Keccak;
 
 /// The statement's first 16 bytes.
-pub const TAG: [u8; 16] = *b"sol-pqtlsn/C/v4\0";
+pub const TAG: [u8; 16] = *b"sol-pqtlsn/C/v5\0";
+/// The most seats a statement names: every seat computes with the prover, and at most five
+/// parties compute (`pqtlsn_mpc::session::MAX_SEATS`).
+pub const MAX_SEATS: u32 = 4;
 /// Length of an encoded statement.
-pub const STATEMENT_LEN: usize = 538;
+pub const STATEMENT_LEN: usize = 522;
 /// The engine byte of the authenticated engine with the key exchange shared: nobody on the
 /// prover's side can read the response before it is committed.
 pub const ENGINE_AUTHENTICATED_SHARED: u8 = 1;
@@ -98,7 +100,6 @@ pub struct Statement {
     pub seats: u8,
     pub threshold: u8,
     pub release: Release,
-    pub committee: u128,
     pub time_unix: u64,
     pub server_id: [u8; 32],
     pub transcript_id: [u8; 32],
@@ -120,7 +121,7 @@ pub enum StatementError {
     Length,
     Tag,
     Release,
-    /// `0 < t <= N` and `2t > N` fail, or the committee names a seat beyond `N` or fewer than `t`.
+    /// `0 < t <= N` and `2t > N` fail, or more than [`MAX_SEATS`] seats.
     Quorum,
     /// A chain-ordered statement that names a response commitment, or a relayed one that names a
     /// pad commitment.
@@ -150,26 +151,25 @@ impl Statement {
         b[151] = self.seats;
         b[152] = self.threshold;
         b[153] = self.release as u8;
-        b[154..170].copy_from_slice(&self.committee.to_le_bytes());
-        b[170..178].copy_from_slice(&self.time_unix.to_le_bytes());
-        b[178..210].copy_from_slice(&self.server_id);
-        b[210..242].copy_from_slice(&self.transcript_id);
-        b[242..274].copy_from_slice(&self.sats_commit);
-        b[274..306].copy_from_slice(&self.template);
-        b[306..338].copy_from_slice(&self.req_commit);
-        b[338..370].copy_from_slice(&self.resp_commit);
-        b[370..402].copy_from_slice(&self.share_root);
-        b[402..434].copy_from_slice(&self.submitter);
-        b[434..442].copy_from_slice(&self.slot.to_le_bytes());
-        b[442..474].copy_from_slice(&self.slot_hash);
-        b[474..506].copy_from_slice(&self.pad_commit);
-        b[506..538].copy_from_slice(&self.seat_keys);
+        b[154..162].copy_from_slice(&self.time_unix.to_le_bytes());
+        b[162..194].copy_from_slice(&self.server_id);
+        b[194..226].copy_from_slice(&self.transcript_id);
+        b[226..258].copy_from_slice(&self.sats_commit);
+        b[258..290].copy_from_slice(&self.template);
+        b[290..322].copy_from_slice(&self.req_commit);
+        b[322..354].copy_from_slice(&self.resp_commit);
+        b[354..386].copy_from_slice(&self.share_root);
+        b[386..418].copy_from_slice(&self.submitter);
+        b[418..426].copy_from_slice(&self.slot.to_le_bytes());
+        b[426..458].copy_from_slice(&self.slot_hash);
+        b[458..490].copy_from_slice(&self.pad_commit);
+        b[490..522].copy_from_slice(&self.seat_keys);
         b
     }
 
     /// The inverse of [`Statement::to_bytes`]: exactly [`STATEMENT_LEN`] bytes, the tag, a known
-    /// release, a quorum shape the seats could have run (`0 < t <= N`, `2t > N`, a committee of at
-    /// least `t` seats among `1..=N` or none), and no response commitment under chain order.
+    /// release, a quorum shape the seats could have run (`0 < t <= N <= MAX_SEATS`, `2t > N`), and
+    /// no response commitment under chain order.
     pub fn from_bytes(b: &[u8]) -> Result<Self, StatementError> {
         if b.len() != STATEMENT_LEN {
             return Err(StatementError::Length);
@@ -191,25 +191,22 @@ impl Statement {
             seats: b[151],
             threshold: b[152],
             release,
-            committee: u128::from_le_bytes(arr(b, 154)),
-            time_unix: u64::from_le_bytes(arr(b, 170)),
-            server_id: arr(b, 178),
-            transcript_id: arr(b, 210),
-            sats_commit: arr(b, 242),
-            template: arr(b, 274),
-            req_commit: arr(b, 306),
-            resp_commit: arr(b, 338),
-            share_root: arr(b, 370),
-            submitter: arr(b, 402),
-            slot: u64::from_le_bytes(arr(b, 434)),
-            slot_hash: arr(b, 442),
-            pad_commit: arr(b, 474),
-            seat_keys: arr(b, 506),
+            time_unix: u64::from_le_bytes(arr(b, 154)),
+            server_id: arr(b, 162),
+            transcript_id: arr(b, 194),
+            sats_commit: arr(b, 226),
+            template: arr(b, 258),
+            req_commit: arr(b, 290),
+            resp_commit: arr(b, 322),
+            share_root: arr(b, 354),
+            submitter: arr(b, 386),
+            slot: u64::from_le_bytes(arr(b, 418)),
+            slot_hash: arr(b, 426),
+            pad_commit: arr(b, 458),
+            seat_keys: arr(b, 490),
         };
         let (n, t) = (u32::from(s.seats), u32::from(s.threshold));
-        let within = n >= 128 || s.committee >> n == 0;
-        let committee_ok = s.committee == 0 || (within && s.committee.count_ones() >= t);
-        if t == 0 || t > n || 2 * t <= n || !committee_ok {
+        if t == 0 || t > n || 2 * t <= n || n > MAX_SEATS {
             return Err(StatementError::Quorum);
         }
         if (release == Release::ChainOrdered && s.resp_commit != [0; 32]) || (release == Release::Relayed && s.pad_commit != [0; 32]) {
@@ -280,7 +277,6 @@ mod tests {
             seats: 3,
             threshold: 2,
             release: Release::ChainOrdered,
-            committee: 0,
             time_unix: 1_765_000_000,
             server_id: [5; 32],
             transcript_id: [6; 32],
@@ -330,9 +326,19 @@ mod tests {
         assert_eq!(bad(&|t| t.resp_commit = [1; 32]), Err(StatementError::ResponseUnderChainOrder));
         assert_eq!(bad(&|t| t.threshold = 1), Err(StatementError::Quorum));
         assert_eq!(bad(&|t| t.threshold = 4), Err(StatementError::Quorum));
-        assert_eq!(bad(&|t| t.committee = 0b1000), Err(StatementError::Quorum));
-        assert_eq!(bad(&|t| t.committee = 0b0001), Err(StatementError::Quorum));
-        assert!(bad(&|t| t.committee = 0b0011).is_ok());
+        // Every seat computes, so at most four.
+        assert!(bad(&|t| {
+            t.seats = 4;
+            t.threshold = 3;
+        })
+        .is_ok());
+        assert_eq!(
+            bad(&|t| {
+                t.seats = 5;
+                t.threshold = 3;
+            }),
+            Err(StatementError::Quorum)
+        );
         assert!(bad(&|t| {
             t.release = Release::Relayed;
             t.resp_commit = [1; 32];

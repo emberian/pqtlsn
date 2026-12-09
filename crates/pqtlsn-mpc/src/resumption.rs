@@ -1102,7 +1102,6 @@ mod tests {
             KeyExchange::Shared,
             crate::relay::RequestBinding::Prover,
             crate::keyupdate::RequestSplit::Joint,
-            &[1],
             &[[8; 32]],
             &st,
         );

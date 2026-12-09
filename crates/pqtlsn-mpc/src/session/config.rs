@@ -1,4 +1,4 @@
-//! A session's configuration: who takes part ([`Mode`], [`Committee`]), how the stages are
+//! A session's configuration: who takes part ([`Mode`]), how the stages are
 //! evaluated ([`Engine`], [`Keygen`]), and [`Config::check`], the one place a combination is refused.
 
 use super::*;
@@ -42,74 +42,10 @@ impl Mode {
     }
 }
 
-/// The seats of a quorum that run the computation with the prover ([`Config::committee`]): a set
-/// of seat indices in `1..=128`.
-///
-/// Every other seat (an *outer* seat) sends nothing during the session: it receives what the
-/// prover relays and compares it with every computing party's digest, takes each value the
-/// computation produced only if every committee seat sent it the same, checks the hellos, the
-/// server flight and the request template itself, and receives its share of `SATS_0 xor pad`
-/// masked by one piece from each committee seat. It signs and releases like any seat. A committee
-/// has at least `threshold` seats, so a coalition that could break the computation (all of it)
-/// could already reconstruct the secret: the committee never weakens what the threshold assumes.
-/// Why the prover may choose it, and what each property needs: [`crate::quorum`].
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Committee(u128);
-
-impl Committee {
-    /// The committee of `seats` (distinct seat indices in `1..=128`, any order).
-    pub fn new(seats: &[usize]) -> Result<Self> {
-        let mut bits = 0u128;
-        for &s in seats {
-            if s == 0 || s > 128 || (bits >> (s - 1)) & 1 == 1 {
-                return Err(MpcError::Protocol("a committee is distinct seats in 1..=128"));
-            }
-            bits |= 1 << (s - 1);
-        }
-        if bits == 0 {
-            return Err(MpcError::Protocol("a committee has at least one seat"));
-        }
-        Ok(Self(bits))
-    }
-
-    /// The seats, ascending.
-    #[must_use]
-    pub fn seats(self) -> Vec<usize> {
-        (1..=128).filter(|s| self.contains(*s)).collect()
-    }
-
-    #[must_use]
-    pub const fn contains(self, seat: usize) -> bool {
-        seat >= 1 && seat <= 128 && (self.0 >> (seat - 1)) & 1 == 1
-    }
-
-    #[must_use]
-    pub const fn len(self) -> usize {
-        self.0.count_ones() as usize
-    }
-
-    #[must_use]
-    pub const fn is_empty(self) -> bool {
-        self.0 == 0
-    }
-
-    /// The set from [`Committee::to_bytes`]; `None` for the empty set.
-    #[must_use]
-    pub const fn from_bytes(b: [u8; 16]) -> Option<Self> {
-        let bits = u128::from_le_bytes(b);
-        if bits == 0 {
-            None
-        } else {
-            Some(Self(bits))
-        }
-    }
-
-    /// The set as 16 little-endian bytes, bit `s - 1` for seat `s`.
-    #[must_use]
-    pub const fn to_bytes(self) -> [u8; 16] {
-        self.0.to_le_bytes()
-    }
-}
+/// The most seats a quorum has. Every seat computes with the prover (there are no seats that only
+/// check and sign: all computing seats together hold every share anyway), and the ML-KEM decode is
+/// the Lean-proved rounded circuit for two to five computing parties.
+pub const MAX_SEATS: usize = 4;
 
 /// How the garbled stages are computed.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -195,10 +131,6 @@ pub struct Config {
     /// the request-binding byte ([`crate::relay::RequestBinding`]). `None` (default): the prover
     /// holds the connection, and the server received a prefix of the request records.
     pub wire_seat: Option<usize>,
-    /// In a quorum, the seats that compute with the prover ([`Committee`]: at least `threshold`
-    /// of them; the others check, hold a share and sign). `None` (default): every seat computes.
-    /// Named in every signed message ([`crate::quorum::signed_message`]).
-    pub committee: Option<Committee>,
     /// When the seats release `SATS_0`: after a certificate on a statement naming the response
     /// they saw relayed ([`ReleaseOrder::Relayed`], default), or after each sees the response
     /// commitment finalized on a Solana cluster for the request account [`Config::context`]
@@ -245,7 +177,6 @@ impl Config {
             key_exchange: KeyExchange::Shared,
             request_split: RequestSplit::Joint,
             wire_seat: None,
-            committee: None,
             release: ReleaseOrder::Relayed,
             chain_slot: 0,
             chain_slot_hash: [0; 32],
@@ -269,10 +200,10 @@ impl Config {
         if matches!(self.mode, Mode::Quorum { seats: 0 | 1, .. }) {
             return Err("a quorum has at least two seats; one notary is Mode::TwoParty");
         }
-        // The release is the Lean-emitted program for the points 1 ..= 16 (`stages::sats_release`),
-        // as many seats as a sol-pqtlsn seat set holds.
-        if seats > super::stages::SHARE_POINTS {
-            return Err("at most 16 seats");
+        // Every seat computes, and the ML-KEM decode is the Lean-proved rounded circuit for two to
+        // five computing parties (`gadgets::decode_rounding_bits`); there is no other.
+        if seats > MAX_SEATS {
+            return Err("at most four seats: every seat computes, and at most five parties compute");
         }
         if t == 0 || t > seats {
             return Err("threshold must satisfy 1 <= t <= N");
@@ -326,12 +257,6 @@ impl Config {
         if self.engine != Engine::Authenticated && self.rho != crate::triple::RHO {
             return Err("rho is the authenticated engine's parameter: the garble-then-prove engines make no triples");
         }
-        // The ML-KEM decode is the Lean-proved rounded circuit for two to five computing parties
-        // (`gadgets::decode_rounding_bits`); there is no other. A larger quorum computes through a
-        // committee.
-        if self.computing() > 5 {
-            return Err("at most five parties compute (the prover and four seats): name a committee");
-        }
         // Chain-ordered release: the seats sign and release after a finalized commitment, never
         // having seen the response. Only engines under which records fabricated after a peek get
         // no signature (the authenticated engine; the two-party garble-then-prove engine, whose
@@ -351,61 +276,13 @@ impl Config {
                 return Err("chain-ordered release needs the slot the session begins after");
             }
         }
-        // A committee: a quorum's seats under the authenticated engine, at least `threshold` of
-        // them, with the seat holding the server connection among them.
-        if let Some(c) = self.committee {
-            if self.mode == Mode::TwoParty || self.engine != Engine::Authenticated {
-                return Err("a committee is for a quorum under the authenticated engine");
-            }
-            if c.seats().iter().any(|s| *s > seats) {
-                return Err("a committee seat is not a seat of the quorum");
-            }
-            if c.len() < t {
-                return Err("a committee has at least threshold seats");
-            }
-            if self.wire_seat.is_some_and(|w| !c.contains(w)) {
-                return Err("the seat holding the server connection is in the committee");
-            }
-        }
         Ok(())
     }
 
-    /// The parties that run the computation, by party index (`0` the prover, `1..=N` the seats),
-    /// ascending: the prover and the committee, or every party without one.
+    /// The number of parties in the computation: the prover and every seat.
     #[must_use]
-    pub fn computing_parties(&self) -> Vec<usize> {
-        let committee = self.committee;
-        core::iter::once(0).chain((1..=self.mode.seats()).filter(|s| committee.is_none_or(|c| c.contains(*s)))).collect()
-    }
-
-    /// The number of parties in the computation: the size of every garbled stage's party set.
-    #[must_use]
-    pub fn computing(&self) -> usize {
-        self.committee.map_or(self.mode.parties(), |c| c.len() + 1)
-    }
-
-    /// The computing seats, ascending.
-    #[must_use]
-    pub fn committee_seats(&self) -> Vec<usize> {
-        self.computing_parties().split_off(1)
-    }
-
-    /// Seats outside the committee, ascending (none without one).
-    #[must_use]
-    pub fn outer_seats(&self) -> Vec<usize> {
-        (1..=self.mode.seats()).filter(|s| self.outer(*s)).collect()
-    }
-
-    /// Whether party `p` is a seat outside the committee.
-    #[must_use]
-    pub fn outer(&self, p: usize) -> bool {
-        p != 0 && self.committee.is_some_and(|c| !c.contains(p))
-    }
-
-    /// The computation's index of party `p` (`None` for a seat outside the committee).
-    #[must_use]
-    pub fn view_index(&self, p: usize) -> Option<usize> {
-        self.computing_parties().iter().position(|q| *q == p)
+    pub const fn computing(&self) -> usize {
+        self.mode.parties()
     }
 
     pub(super) fn params(&self) -> Params {

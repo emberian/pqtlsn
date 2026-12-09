@@ -241,7 +241,6 @@ pub fn application_stage(cfg: &Config, master: &[Handle]) -> Stage {
     };
     let mut outputs = sats_release(&mut b, cfg, &sats, &commitment);
     outputs.extend(agree_output(agree, n));
-    let committee = cfg.committee.map(Committee::to_bytes);
     let mut id_parts: Vec<&[u8]> = Vec::with_capacity(3);
     let suite_id = cfg.suite.id().to_be_bytes();
     let shape = [n as u8, seats as u8, t as u8];
@@ -250,9 +249,6 @@ pub fn application_stage(cfg: &Config, master: &[Handle]) -> Stage {
     // The pad commitment under chain-ordered release: another circuit, another id.
     if cfg.release == crate::quorum::ReleaseOrder::ChainOrdered {
         id_parts.push(b"chain-ordered/pad-commit");
-    }
-    if let Some(c) = committee.as_ref() {
-        id_parts.push(c);
     }
     Stage { id: stage_id("application", &id_parts), circuit: b.finish(), carried: master.to_vec(), outputs, keep }
 }
@@ -266,10 +262,9 @@ pub(crate) fn prover_release_len(cfg: &Config) -> usize {
 }
 
 /// The release outputs of an application stage: `SATS_0 xor pad` as Shamir shares (outputs
-/// `0 .. seats`: a computing seat's share privately, an outer seat's under its pad), and the
-/// commitment to `SATS_0` to every party (output `seats`). Declares, in order, the prover's pad
-/// (and salt, under chain-ordered release), the seats' coefficient inputs, and the outer seats'
-/// pad pieces.
+/// `0 .. seats`, each seat's share to that seat alone), and the commitment to `SATS_0` to every
+/// party (output `seats`). Declares, in order, the prover's pad (and salt, under chain-ordered
+/// release) and the seats' coefficient inputs.
 ///
 /// The shares are the Lean-emitted `release_shares_h32` / `release_shares_h48`
 /// (`PqTlsn.Circuit.Release.release_eval`): the polynomial with constant term `SATS_0 xor pad`
@@ -314,25 +309,9 @@ pub(crate) fn sats_release(b: &mut Builder, cfg: &Config, sats: &[Bit], commitme
     }
     let program = if hl == 32 { Program::ReleaseSharesH32 } else { Program::ReleaseSharesH48 };
     let all = program.prog().instantiate(b, &x);
-    // Output `j - 1` is seat `j`'s share: private to a computing seat; for a seat outside the
-    // committee, `share xor R_j`, public in the computation, where `R_j` is the XOR of one input of
-    // every committee seat, each sent to seat `j` alone afterwards
-    // ([`SessionParty::finish_application`]). `R_j` is uniform to anyone missing one honest
-    // committee seat's piece.
-    let mut outputs: Vec<Output> = Vec::with_capacity(seats + 2);
-    for (j, bits) in all.chunks(8 * hl).take(seats).enumerate() {
-        match cfg.view_index(j + 1) {
-            Some(i) => outputs.push(Output { bits: bits.to_vec(), to: vec![i] }),
-            None => {
-                let mut v = bits.to_vec();
-                for i in 1..n {
-                    let r = b.inputs(i, 8 * hl);
-                    v = b.xor_many(&v, &r);
-                }
-                outputs.push(Output { bits: v, to: everyone(n) });
-            }
-        }
-    }
+    // Output `j - 1` is seat `j`'s share, to seat `j` alone.
+    let mut outputs: Vec<Output> =
+        all.chunks(8 * hl).take(seats).enumerate().map(|(j, bits)| Output { bits: bits.to_vec(), to: vec![j + 1] }).collect();
     let mut public = commitment.to_vec();
     public.extend(pad_commit.into_iter().flatten());
     outputs.push(Output { bits: public, to: everyone(n) });

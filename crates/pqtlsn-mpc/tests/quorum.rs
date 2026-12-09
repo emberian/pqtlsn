@@ -8,8 +8,8 @@ use common::{run_against_test_server, serial, test_pki};
 use pqtlsn_crypto::tls13::{CipherSuite, NamedGroup};
 use pqtlsn_mpc::error::MpcError;
 use pqtlsn_mpc::party::Fault;
-use pqtlsn_mpc::quorum::{verify_release, SignedMessage};
-use pqtlsn_mpc::session::{Committee, Config, HandshakeEngine, Mode, Session};
+use pqtlsn_mpc::quorum::verify_release;
+use pqtlsn_mpc::session::{Config, HandshakeEngine, Mode, Session};
 use pqtlsn_mpc::Receipt;
 
 const REQUEST: &[u8] =
@@ -130,124 +130,87 @@ fn relayed_quorum_with_a_joint_request() {
     println!("{}", session.report());
 }
 
-/// 2-of-3 whose committee is seats 1 and 2 (`f = 1`).
-fn committee_of(seats: &[usize]) -> Config {
-    let mut cfg = Config::new(NamedGroup::MlKem1024, CipherSuite::ChaCha20Poly1305Sha256, Mode::Quorum { seats: 3, threshold: 2 });
-    cfg.committee = Some(Committee::new(seats).unwrap());
-    cfg
+/// 2-of-3, every seat computing.
+fn two_of_three() -> Config {
+    Config::new(NamedGroup::MlKem1024, CipherSuite::ChaCha20Poly1305Sha256, Mode::Quorum { seats: 3, threshold: 2 })
 }
 
-/// Three parties compute (the prover and seats 1, 2); seat 3 only checks, holds a share and signs.
-/// Seat 1 releases a share that breaks its commitment, so the secret opens only if the share seat 3
-/// received outside the computation is right.
+/// Every seat computes (design D12), so a seat of the set that does not take part stops the
+/// session before anything exists that it could release: no seat holds a share, a handshake
+/// secret or a signed statement, and the prover holds no release. A seat that was absent from a
+/// session therefore cannot sign an interpolated share of it later and be paid for it: the
+/// session that reached a commitment ran with every seat.
 #[test]
-fn a_committee_of_two_computes_and_the_seat_outside_it_holds_a_share() {
+fn a_seat_that_does_not_take_part_stops_the_session_before_any_share_exists() {
     let _g = serial();
-    let (pki, policy) = test_pki();
-    let mut session = Session::unprepared(committee_of(&[1, 2]), policy).unwrap();
-    session.parties[1].party.inject_fault(Fault::WrongShareRelease);
-    session.prepare().unwrap();
-    let (r, seen) = run_against_test_server(&mut session, pki, ServerFault::None, REQUEST, &[key_range()]);
-    let n = r.unwrap();
-    assert_eq!(seen.request, REQUEST);
-    assert_eq!(n.release.rejected_seats, vec![0]);
-    assert_eq!(n.release.signatures.len(), 3, "the seat outside the committee signs too");
-    verify_release(&session.seat_keys(), 2, &n.release).unwrap();
-    assert_eq!(n.release.server_application_traffic_secret, seen.sats);
-    assert_eq!(n.response_plaintext, RESPONSE);
-    assert_eq!(SignedMessage::parse(&n.release.signed_message).unwrap().committee, vec![1, 2]);
-    // Seat 3 ran no part of the computation.
-    assert_eq!((session.parties[3].party.pre.evaluated_ands, session.parties[3].party.pre.made_triples), (0, 0));
-    assert!(session.parties[1].party.pre.evaluated_ands > 0);
-    let mut other = n.statement.clone();
-    other.resp_ciphertext_commit = [0xee; 32];
-    assert!(matches!(session.commit_and_release(&other), Err(MpcError::Refused(_))));
-    println!("{}", session.report());
-}
-
-/// A seat outside the committee that holds a wrong share, or that goes away, cannot stop the
-/// session: nobody waits on it, and the committee's two shares release.
-#[test]
-fn a_corrupt_or_stopped_seat_outside_the_committee_cannot_stop_the_session() {
-    let _g = serial();
-    for fault in [Fault::WrongShareCommitted, Fault::Stop] {
+    for stopped in 1..=3 {
         let (pki, policy) = test_pki();
-        let mut session = Session::unprepared(committee_of(&[1, 2]), policy).unwrap();
-        session.parties[3].party.inject_fault(fault);
+        let mut session = Session::unprepared(two_of_three(), policy).unwrap();
+        session.parties[stopped].party.inject_fault(Fault::Stop);
         session.prepare().unwrap();
-        let (r, seen) = run_against_test_server(&mut session, pki, ServerFault::None, REQUEST, &[key_range()]);
-        let n = r.unwrap_or_else(|e| panic!("{fault:?}: {e:?}"));
-        assert_eq!(n.release.server_application_traffic_secret, seen.sats, "{fault:?}");
-        if fault == Fault::Stop {
-            assert_eq!(n.release.signatures.iter().map(|s| s.seat).collect::<Vec<_>>(), vec![0, 1]);
-        } else {
-            // Its share carries no commitment the prover can check; the secret's commitment finds it.
-            assert_eq!(n.release.signatures.len(), 3);
-            assert_eq!(n.release.corrected_seats, vec![2]);
+        let (r, _) = run_against_test_server(&mut session, pki, ServerFault::None, REQUEST, &[key_range()]);
+        assert!(r.is_err(), "seat {stopped} stopped and the session went on");
+        for (k, p) in session.parties.iter().enumerate().skip(1) {
+            assert!(p.clear_secrets().is_empty(), "seat {k} holds a secret of a session seat {stopped} left");
+            assert!(p.signed_statement().is_none(), "seat {k} signed");
         }
     }
 }
 
-/// A committee seat that goes away stops its session: the computation needs every committee seat,
-/// and honest seats cannot agree who failed. The prover retries with a committee without it; that
-/// session succeeds while the same seat, now outside the committee, is still gone.
+/// A seat that commits to a wrong share: with every seat computing its share carries a
+/// commitment, which matches the wrong share, and a 2-of-3 set cannot decode around it (radius
+/// zero); the `t`-subsets checked against the secret's commitment find the right pair and name it.
 #[test]
-fn a_stopped_committee_seat_is_routed_around_by_the_next_committee() {
+fn a_wrongly_committed_share_is_found_through_the_secrets_commitment() {
     let _g = serial();
     let (pki, policy) = test_pki();
-    let mut first = Session::unprepared(committee_of(&[1, 2]), policy).unwrap();
-    first.parties[2].party.inject_fault(Fault::Stop);
-    first.prepare().unwrap();
-    let (r, _) = run_against_test_server(&mut first, pki, ServerFault::None, REQUEST, &[key_range()]);
-    assert!(r.is_err());
-    let (pki, policy) = test_pki();
-    let mut retry = Session::unprepared(committee_of(&[1, 3]), policy).unwrap();
-    retry.parties[2].party.inject_fault(Fault::Stop);
-    retry.prepare().unwrap();
-    let (r, seen) = run_against_test_server(&mut retry, pki, ServerFault::None, REQUEST, &[key_range()]);
+    let mut session = Session::unprepared(two_of_three(), policy).unwrap();
+    session.parties[3].party.inject_fault(Fault::WrongShareCommitted);
+    session.prepare().unwrap();
+    let (r, seen) = run_against_test_server(&mut session, pki, ServerFault::None, REQUEST, &[key_range()]);
     let n = r.unwrap();
     assert_eq!(n.release.server_application_traffic_secret, seen.sats);
-    assert_eq!(n.release.signatures.iter().map(|s| s.seat).collect::<Vec<_>>(), vec![0, 2]);
+    assert_eq!(n.release.signatures.len(), 3);
+    assert_eq!(n.release.corrected_seats, vec![2]);
+    assert!(n.release.rejected_seats.is_empty());
 }
 
-/// The prover colluding with committee seat 1 shows seat 3 a forged response, and both send seat 3
-/// the digest of the forgery; seat 1 signs whatever the prover proposes. Seat 2's digest disagrees,
-/// so seat 3 refuses the forgery, and the statement over it gets one signature, not two.
+/// The prover colluding with seat 1 shows seat 3 a forged response, and both send seat 3 the
+/// digest of the forgery; seat 2's digest disagrees, so seat 3 stops the session at the relay:
+/// nobody honest signs, and there is no receipt.
 #[test]
-fn a_prover_and_a_committee_seat_get_no_receipt_for_a_forged_response() {
+fn a_prover_and_a_seat_get_no_receipt_for_a_forged_response() {
     let _g = serial();
     let (pki, policy) = test_pki();
-    let mut session = Session::unprepared(committee_of(&[1, 2]), policy).unwrap();
+    let mut session = Session::unprepared(two_of_three(), policy).unwrap();
     session.parties[0].party.inject_fault(Fault::ForgeResponse);
     session.parties[1].party.inject_fault(Fault::Collude);
     session.prepare().unwrap();
     let (r, _) = run_against_test_server(&mut session, pki, ServerFault::None, REQUEST, &[key_range()]);
-    assert!(matches!(r, Err(MpcError::Refused("fewer than t seats signed the statement"))), "{r:?}");
-    assert!(session.parties[1].signed_statement().is_some(), "the colluding seat signed the forgery");
+    assert!(r.is_err(), "{r:?}");
     assert!(session.parties[2].signed_statement().is_none() && session.parties[3].signed_statement().is_none());
 }
 
-/// The committee across processes' transport: three seat daemons from a roster on loopback TCP
-/// (the shape of seats on separate hosts), committee {1, 2}, against the offline server. Seat 3 is
-/// reached only through the mesh, computes nothing, and still signs.
-#[test]
-fn a_committee_over_the_tcp_mesh_notarizes() {
+/// Seat daemons from a roster on loopback TCP (the shape of seats on separate hosts), serving the
+/// seats in `up`; the roster names `n` seats.
+fn mesh_roster(policy: &pqtlsn_tls::flight::FlightPolicy, n: usize, up: &[usize]) -> pqtlsn_mpc::mesh::Roster {
     use pqtlsn_crypto::mldsa;
     use pqtlsn_mpc::daemon::{Admission, DaemonConfig, Deadlines};
-    use pqtlsn_mpc::mesh::{connect_quorum, peek_hello, serve_join, serve_seat, Hello, QuorumSeat, Roster, RosterSeat};
+    use pqtlsn_mpc::mesh::{peek_hello, serve_join, serve_seat, Hello, QuorumSeat, Roster, RosterSeat};
     use pqtlsn_mpc::remote::{NotaryConfig, NotaryLimits};
     use pqtlsn_mpc::session::Engine;
     use std::sync::Arc;
 
-    let _g = serial();
-    let (pki, policy) = test_pki();
-    let listeners: Vec<std::net::TcpListener> = (0..3).map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap()).collect();
-    let keys: Vec<mldsa::SigningKey> = (0..3u8).map(|i| mldsa::SigningKey::from_seed(&[60 + i; 32])).collect();
+    let listeners: Vec<std::net::TcpListener> = (0..n).map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap()).collect();
+    let keys: Vec<mldsa::SigningKey> = (0..n as u8).map(|i| mldsa::SigningKey::from_seed(&[60 + i; 32])).collect();
     let roster = Roster {
         seats: listeners.iter().zip(&keys).map(|(l, k)| RosterSeat { address: l.local_addr().unwrap().to_string(), key: k.public_key() }).collect(),
-        threshold: 2,
+        threshold: n / 2 + 1,
     };
-    for (l, k) in listeners.into_iter().zip(keys) {
+    for (j, (l, k)) in listeners.into_iter().zip(keys).enumerate() {
+        if !up.contains(&(j + 1)) {
+            continue; // dropped: nothing listens at its address
+        }
         let seat_policy = policy.clone();
         let notary = Arc::new(NotaryConfig {
             policy: Box::new(move |name| (name == seat_policy.server_name).then(|| seat_policy.clone())),
@@ -269,14 +232,35 @@ fn a_committee_over_the_tcp_mesh_notarizes() {
             }
         });
     }
-    let mut cfg = committee_of(&[1, 2]);
+    roster
+}
+
+/// The quorum across processes' transport: three seat daemons, every seat computing, against the
+/// offline server; all three sign.
+#[test]
+fn a_quorum_over_the_tcp_mesh_notarizes() {
+    let _g = serial();
+    let (pki, policy) = test_pki();
+    let roster = mesh_roster(&policy, 3, &[1, 2, 3]);
+    let mut cfg = two_of_three();
     cfg.mode = roster.mode();
-    let mut session = connect_quorum(cfg, policy, &roster).unwrap();
+    let mut session = pqtlsn_mpc::mesh::connect_quorum(cfg, policy, &roster).unwrap();
     session.prepare().unwrap();
     let (r, seen) = run_against_test_server(&mut session, pki, ServerFault::None, REQUEST, &[key_range()]);
     let n = r.unwrap();
     assert_eq!(n.release.server_application_traffic_secret, seen.sats);
     assert_eq!(n.release.signatures.len(), 3);
-    assert_eq!(SignedMessage::parse(&n.release.signed_message).unwrap().committee, vec![1, 2]);
     println!("{}", session.report());
+}
+
+/// A roster seat whose daemon is down: the prover cannot open the mesh, so no session (and no
+/// share) exists for it, or for the two seats that are up.
+#[test]
+fn a_roster_seat_that_is_down_stops_the_mesh_before_the_client_hello() {
+    let _g = serial();
+    let (_, policy) = test_pki();
+    let roster = mesh_roster(&policy, 3, &[1, 2]);
+    let mut cfg = two_of_three();
+    cfg.mode = roster.mode();
+    assert!(pqtlsn_mpc::mesh::connect_quorum(cfg, policy, &roster).is_err());
 }
