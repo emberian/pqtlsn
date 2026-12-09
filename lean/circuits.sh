@@ -9,8 +9,9 @@ ART=../crates/pqtlsn-mpc/artifacts
 lake build pqtlsn-circuit-emit >/dev/null
 case "${1:-}" in
   emit)
-    .lake/build/bin/pqtlsn-circuit-emit emit "$ART"
-    (cd "$ART" && shasum -a 256 *.xorand *.prog > SHA256SUMS && cat SHA256SUMS) ;;
+    # Pin exactly the files the emitter wrote (not whatever else sits in the directory).
+    files=$(.lake/build/bin/pqtlsn-circuit-emit emit "$ART" | awk '{print $1}' | xargs -n1 basename)
+    (cd "$ART" && shasum -a 256 $files > SHA256SUMS && cat SHA256SUMS) ;;
   check)
     .lake/build/bin/pqtlsn-circuit-emit check "$ART"
     (cd "$ART" && shasum -a 256 -c SHA256SUMS) ;;
