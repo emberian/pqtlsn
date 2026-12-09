@@ -4,4 +4,7 @@ import PqTlsnGames.Attack
 import PqTlsnGames.KPke
 import PqTlsnGames.MlKemAlgebra
 import PqTlsnGames.MlKemShares
+import PqTlsnGames.MlKemNoise
+import PqTlsnGames.MlKemNoiseSpec
+import PqTlsnGames.DecodeFailure
 import PqTlsnGames.Axioms
