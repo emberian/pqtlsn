@@ -129,12 +129,29 @@ pub struct Config {
     pub seal_links: bool,
     /// Size the offline preprocessing for request records up to this many plaintext bytes.
     pub max_request_len: usize,
+    pub keygen: Keygen,
+}
+
+/// How the ML-KEM secret and error vectors are sampled.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Keygen {
+    /// `CBD_2` inside the sharing: every party contributes uniform bits, the joint bits are their
+    /// XOR, and one garbled stage converts each coefficient to additive shares modulo `q`
+    /// ([`gadgets::cbd2_to_additive`]). The key has exactly the FIPS 203 distribution for any
+    /// number of parties, and so the FIPS 203 decryption-failure rate.
+    Exact,
+    /// Two parties only: each samples `CBD_1` itself and the sum is `CBD_2` exactly, with no
+    /// MPC. The price is that each party's view of the secret is the other's `CBD_1` share: an
+    /// MLWE instance with `eta = 1`, core-SVP (Kyber security-estimates scripts) classical /
+    /// quantum 164 / 149 for ML-KEM-768 (181 / 164 with `CBD_2`) and 231 / 210 for ML-KEM-1024
+    /// (253 / 230). Every outside observer still faces the full `CBD_2` secret.
+    SplitCbd1,
 }
 
 impl Config {
     #[must_use]
     pub const fn new(group: NamedGroup, suite: CipherSuite, mode: Mode) -> Self {
-        Self { group, suite, mode, engine: Engine::Authenticated, seal_links: true, max_request_len: 256 }
+        Self { group, suite, mode, engine: Engine::Authenticated, seal_links: true, max_request_len: 256, keygen: Keygen::Exact }
     }
 
     fn params(&self) -> Params {
@@ -305,9 +322,13 @@ pub fn handshake_stage(cfg: &Config, ek_hash: &[u8; 32], server_share: &[u8], he
     let alg = cfg.suite.hash();
     let hl = alg.out_len();
     let mut b = Builder::new();
-    let w_in: Vec<Vec<Bits>> = (0..n).map(|p| (0..256).map(|_| b.inputs(p, 12)).collect()).collect();
+    let width = gadgets::decode_rounding_bits(n).unwrap_or(12);
+    let w_in: Vec<Vec<Bits>> = (0..n).map(|p| (0..256).map(|_| b.inputs(p, width)).collect()).collect();
     let u_in: Option<Vec<Bits>> = cfg.group.has_x25519().then(|| (0..n).map(|p| b.inputs(p, 255)).collect());
-    let m = gadgets::mlkem_decode(&mut b, &w_in);
+    let m = match gadgets::decode_rounding_bits(n) {
+        Some(k) => gadgets::mlkem_decode_rounded(&mut b, &w_in, k),
+        None => gadgets::mlkem_decode(&mut b, &w_in),
+    };
     let mut g_in = m;
     g_in.extend(const_bytes(ek_hash));
     let mut ikm = gadgets::sha3_512_short(&mut b, &g_in)[..256].to_vec();
@@ -337,6 +358,36 @@ pub fn handshake_stage(cfg: &Config, ek_hash: &[u8; 32], server_share: &[u8], he
         carried: vec![],
         outputs: vec![],
         keep: secrets.into_iter().chain(ms).collect(),
+    }
+}
+
+/// The noise of key generation: for each of the `2 k 256` coefficients of `s || e`, every party's
+/// XOR shares of four uniform bits and every seat's uniform mask `r_j`, to one `CBD_2` value in
+/// additive shares modulo `q` ([`gadgets::cbd2_to_additive`]); the prover's share is its private
+/// output, each seat's share is `-r_j` (and `-2` more at seat 1).
+#[must_use]
+pub fn keygen_stage(cfg: &Config, rho: &[u8; 32]) -> Stage {
+    let n = cfg.mode.parties();
+    let coeffs = 2 * cfg.params().k * 256;
+    let mut b = Builder::new();
+    let mut out = Vec::with_capacity(12 * coeffs);
+    for _ in 0..coeffs {
+        let mut bits = Vec::with_capacity(n);
+        let mut masks = Vec::with_capacity(n - 1);
+        for p in 0..n {
+            bits.push(<[Bit; 4]>::try_from(b.inputs(p, 4)).expect("four bits"));
+            if p > 0 {
+                masks.push(b.inputs(p, 12));
+            }
+        }
+        out.extend(gadgets::cbd2_to_additive(&mut b, &bits, &masks));
+    }
+    Stage {
+        id: stage_id("keygen-cbd2", &[&cfg.group.id().to_be_bytes(), &[n as u8], rho]),
+        circuit: b.finish(),
+        carried: vec![],
+        outputs: vec![Output { bits: out, to: vec![0] }],
+        keep: vec![],
     }
 }
 
@@ -537,6 +588,7 @@ pub fn preprocessing_budget(cfg: &Config) -> (usize, usize) {
     let n = cfg.mode.parties();
     let hl = cfg.suite.hash().out_len();
     let stages = [
+        keygen_stage(cfg, &[0x5a; 32]),
         handshake_stage(cfg, &[0x5a; 32], &vec![0x5a; cfg.group.server_share_len()], &vec![0x5a; hl]),
         application_stage(cfg, &vec![0; 8 * hl], &vec![0x5a; hl]),
         request_stage(cfg, &[0; 352], 0, &vec![0x5a; cfg.max_request_len + 1], &vec![true; cfg.max_request_len + 1]),
@@ -546,7 +598,10 @@ pub fn preprocessing_budget(cfg: &Config) -> (usize, usize) {
     let asymmetric = cfg.engine == Engine::Asymmetric;
     let (mut abits, mut triples) = (0usize, 0usize);
     for (i, s) in stages.iter().enumerate() {
-        if i >= 2 && !request_supported {
+        if i == 0 && cfg.keygen != Keygen::Exact {
+            continue;
+        }
+        if i >= 3 && !request_supported {
             continue;
         }
         if asymmetric {
@@ -583,8 +638,7 @@ impl SessionParty {
     pub fn preprocess(&mut self) -> Result<()> {
         let (abits, triples) = preprocessing_budget(&self.cfg);
         let batch = self.party.triple_batch;
-        self.party.ensure_triples(triples, batch)?;
-        self.party.ensure_abits(abits)
+        self.party.preprocess(triples, abits, batch)
     }
 
     /// The statement this seat signed, if any.
@@ -601,7 +655,42 @@ impl SessionParty {
         }
     }
 
-    /// Distributed key generation; returns the client `key_share`. Four rounds.
+    /// This party's additive shares of `s` and `e`, sampled from `CBD_2` inside the sharing by
+    /// one garbled stage ([`keygen_stage`]).
+    fn exact_noise_shares(&mut self, rho: &[u8; 32]) -> Result<(Vec<Poly>, Vec<Poly>)> {
+        let cfg = self.cfg;
+        let k = cfg.params().k;
+        let coeffs = 2 * k * 256;
+        let me = self.party.me();
+        let q = u32::from(mlkem::Q);
+        let mut inputs = Vec::with_capacity(coeffs * 16);
+        let mut masks = Vec::with_capacity(if me == 0 { 0 } else { coeffs });
+        let mut bits = self.party.prg.bytes(coeffs.div_ceil(2));
+        for c in 0..coeffs {
+            inputs.extend((0..4).map(|j| (bits[c / 2] >> (4 * (c % 2) + j)) & 1));
+            if me > 0 {
+                let r = self.party.prg.below(u64::from(q)) as u16;
+                inputs.extend((0..12).map(|j| ((r >> j) & 1) as u8));
+                masks.push(r);
+            }
+        }
+        bits.zeroize();
+        let out = self.run_stage(&keygen_stage(&cfg, rho), &inputs)?;
+        inputs.zeroize();
+        let values: Vec<u16> = if me == 0 {
+            let o = out.outputs[0].as_ref().ok_or(MpcError::Protocol("keygen output"))?;
+            o.chunks(12).map(|c| c.iter().enumerate().fold(0u16, |a, (j, b)| a | (u16::from(*b & 1) << j))).collect()
+        } else {
+            masks.iter().map(|r| ((2 * q - u32::from(*r) - if me == 1 { 2 } else { 0 }) % q) as u16).collect()
+        };
+        masks.zeroize();
+        let mut polys: Vec<Poly> = values.chunks(256).map(|c| c.try_into().expect("256 coefficients")).collect();
+        let e = polys.split_off(k);
+        Ok((polys, e))
+    }
+
+    /// Distributed key generation; returns the client `key_share`: a joint coin for `rho`, the
+    /// noise stage, then commit-and-reveal of the public shares.
     pub fn keygen(&mut self) -> Result<Vec<u8>> {
         if self.key_generated {
             return Err(MpcError::Protocol("the client key share was already generated"));
@@ -609,7 +698,18 @@ impl SessionParty {
         let params = self.cfg.params();
         let hybrid = self.cfg.group.has_x25519();
         let rho = self.party.coin()?;
-        let (secret, t_share) = mlkem::keygen_share(&params, &rho, &mut self.party.prg);
+        let (secret, t_share) = match self.cfg.keygen {
+            Keygen::SplitCbd1 => {
+                if self.cfg.mode.parties() != 2 {
+                    return Err(MpcError::Protocol("split CBD_1 key generation is for two parties"));
+                }
+                mlkem::keygen_share_eta(&params, &rho, 1, &mut self.party.prg)
+            }
+            Keygen::Exact => {
+                let (s, e) = self.exact_noise_shares(&rho)?;
+                mlkem::keygen_from_shares(&params, &rho, s, e)
+            }
+        };
         let mut public = mlkem::encode_public_share(&t_share);
         let scalar = if hybrid {
             let x = wei25519::random_cofactor_scalar(&mut self.party.prg);
@@ -733,8 +833,14 @@ impl SessionParty {
         let me = self.party.me();
         let mut dec = key.decapsulate(&server_share[..ct_len], me == 0)?;
         let mut inputs: Vec<u8> = Vec::with_capacity(256 * 12 + 255);
+        // Each party rounds its own share locally (see `gadgets::mlkem_decode_rounded`).
+        let width = gadgets::decode_rounding_bits(cfg.mode.parties());
         for c in dec.w.iter() {
-            inputs.extend((0..12).map(|k| ((c >> k) & 1) as u8));
+            let (v, bits) = match width {
+                Some(k) => (gadgets::round_share(k, *c), k),
+                None => (*c, 12),
+            };
+            inputs.extend((0..bits).map(|k| ((v >> k) & 1) as u8));
         }
         if cfg.group.has_x25519() {
             let mut u_bytes: [u8; 32] = server_share[ct_len..].try_into().unwrap();
@@ -998,10 +1104,13 @@ impl Session {
                     // The prover garbles with half-gates: point and permute needs lsb(Delta) = 1.
                     party.pre.delta |= 1;
                 }
+                // Triples per preprocessing batch: one batch is one set of flights, and a larger
+                // batch also needs smaller buckets (B = 3 from 276,325 triples). The bound is
+                // memory, which grows with the number of peers per authenticated bit.
                 party.triple_batch = match n {
                     2 => 1 << 20,
-                    3 => 1 << 18,
-                    _ => 1 << 16,
+                    3 => 1 << 19,
+                    _ => 1 << 18,
                 };
                 SessionParty {
                     party,
@@ -1105,6 +1214,23 @@ impl Session {
             online.iter().map(|p| p.wall.as_secs_f64() * 1e3).sum::<f64>(),
             online.iter().map(|p| p.traffic.bytes).sum::<u64>(),
             online.iter().map(|p| p.traffic.rounds).sum::<u64>()
+        ));
+        let pre = &self.parties[0].party.pre;
+        let prep: u64 = self.phases.iter().filter(|p| p.name == "preprocessing").map(|p| p.traffic.bytes).sum();
+        let on: u64 = online.iter().map(|p| p.traffic.bytes).sum();
+        s.push_str(&format!(
+            "  preprocessing made {} AND triples and {} authenticated bits ({} Ferret iterations): {:.1} bytes per triple
+",
+            pre.made_triples,
+            pre.made_abits,
+            pre.ferret_iterations,
+            prep as f64 / pre.made_triples.max(1) as f64
+        ));
+        s.push_str(&format!(
+            "  online evaluated {} AND gates: {:.1} bytes per AND gate (all online traffic)
+",
+            pre.evaluated_ands,
+            on as f64 / pre.evaluated_ands.max(1) as f64
         ));
         s
     }
@@ -1216,6 +1342,54 @@ mod tests {
         m.extend(const_bytes(&[0x5a; 32]));
         let _ = gadgets::sha3_512_short(&mut b, &m);
         (decode, b.finish())
+    }
+
+    /// The joint noise of exact key generation is `CBD_2`: every recombined coefficient lies in
+    /// `-2..=2`, with frequencies within a few standard deviations of `(1, 4, 6, 4, 1) / 16`.
+    #[test]
+    fn exact_keygen_noise_is_cbd2_for_two_and_three_parties() {
+        for mode in [Mode::TwoParty, Mode::Quorum { seats: 2, threshold: 2 }] {
+            let mut cfg = Config::new(NamedGroup::MlKem768, CipherSuite::ChaCha20Poly1305Sha256, mode);
+            cfg.seal_links = false;
+            let mut s = Session::unprepared(cfg, FlightPolicy::web("notary.test", 0)).unwrap();
+            s.setup().unwrap();
+            let rho = [3u8; 32];
+            let shares = s.phase("noise", |p| p.exact_noise_shares(&rho)).unwrap();
+            let q = u32::from(mlkem::Q);
+            let mut hist = [0u32; 5];
+            for poly in 0..6 {
+                for i in 0..256 {
+                    let v: u32 = shares
+                        .iter()
+                        .map(|(sv, ev)| u32::from(if poly < 3 { sv[poly][i] } else { ev[poly - 3][i] }))
+                        .sum::<u32>()
+                        % q;
+                    let centered = if v > q / 2 { v as i64 - i64::from(q) } else { i64::from(v) };
+                    assert!((-2..=2).contains(&centered), "{mode:?}: coefficient {centered}");
+                    hist[(centered + 2) as usize] += 1;
+                }
+            }
+            let total = 6.0 * 256.0;
+            for (j, w) in [1.0f64, 4.0, 6.0, 4.0, 1.0].iter().enumerate() {
+                let expect = total * w / 16.0;
+                let sd = (expect * (1.0 - w / 16.0)).sqrt();
+                assert!((f64::from(hist[j]) - expect).abs() < 5.0 * sd, "{mode:?}: {hist:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn split_cbd1_is_two_party_only() {
+        let p = FlightPolicy::web("notary.test", 0);
+        let mut cfg = Config::new(NamedGroup::MlKem1024, CipherSuite::ChaCha20Poly1305Sha256, Mode::TwoParty);
+        cfg.keygen = Keygen::SplitCbd1;
+        cfg.seal_links = false;
+        let mut s = Session::unprepared(cfg, p.clone()).unwrap();
+        let share = s.client_key_share().unwrap();
+        mlkem::validate_ek(&ML_KEM_1024, &share).unwrap();
+        cfg.mode = Mode::Quorum { seats: 2, threshold: 2 };
+        let mut s = Session::unprepared(cfg, p).unwrap();
+        assert!(matches!(s.client_key_share(), Err(MpcError::Protocol(_))));
     }
 
     /// The gate counts behind the report; `--nocapture` prints the table.

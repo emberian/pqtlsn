@@ -82,7 +82,12 @@ fn fixture() -> Fixture {
     let (ct, shared_secret) = mlkem::encapsulate(&ML_KEM_1024, &ek, &mut prg).unwrap();
     let w = |s, holds_v| -> Vec<u8> {
         let p = mlkem::decaps_share(s, &ct, holds_v).unwrap();
-        p.iter().flat_map(|c| (0..12).map(move |k| ((c >> k) & 1) as u8)).collect()
+        // Each party rounds its own share locally (session.rs does the same).
+        let k = pqtlsn_mpc::gadgets::decode_rounding_bits(2).unwrap();
+        p.iter().flat_map(|c| {
+            let r = pqtlsn_mpc::gadgets::round_share(k, *c);
+            (0..k).map(move |j| ((r >> j) & 1) as u8)
+        }).collect()
     };
     let w_bits = [w(s0, true), w(s1, false)];
     Fixture {
@@ -251,8 +256,9 @@ fn asymmetric_x25519mlkem768_session() {
     asymmetric_session(NamedGroup::X25519MlKem768);
 }
 
-/// Stage indices of a session with one request: handshake, open, application keys, request, tag.
-const REQUEST_STAGE: usize = 3;
+/// Stage indices of a session with one request: key-generation noise, handshake, open,
+/// application keys, request, tag.
+const REQUEST_STAGE: usize = 4;
 
 /// A session that completes on the wire (the server accepts the request and answers) but whose
 /// prover cheated in a way only the proof sees: the notary refuses to sign and nothing is released.

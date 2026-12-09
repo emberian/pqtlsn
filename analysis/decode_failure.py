@@ -1,68 +1,133 @@
-# Exhaustive check of the "local rounding" decode and exact failure probabilities.
-import numpy as np, math
-from fractions import Fraction
-q=3329
-def dec(w): return (q < 4*w) & (4*w < 3*q)
-w1=np.arange(q)[:,None]; w2=np.arange(q)[None,:]
-w=(w1+w2)%q
-res={}
-for k in range(2,11):
-    M=1<<k
-    r=lambda x:((2*M*x+q)//(2*q))%M          # round(M*x/q) mod M
-    u=(r(w1)+r(w2))%M
-    bit=((u>>(k-1))^(u>>(k-2)))&1 if k>=2 else None
-    bad=bit!=dec(w)
-    # worst distance from a decode boundary (q/4, 3q/4) at which a disagreement occurs, in units of 1/4
-    d=np.minimum(np.abs(4*w-q),np.abs(4*w-3*q))/4.0
-    res[k]=(int(bad.sum()), float(d[bad].max()) if bad.any() else 0.0, q/M)
-    print(f"k={k} M={M:5d} disagreements={bad.sum():8d}/{q*q}  max dist-from-boundary of a disagreement={res[k][1]:8.2f}  bound q/2^k={q/M:8.2f}")
-# exact ML-KEM decryption-noise distribution (per coefficient), standard Kyber failure analysis
-def cbd(eta):
-    d={}
-    for a in range(eta+1):
-        for b in range(eta+1):
-            d[a-b]=d.get(a-b,0)+math.comb(eta,a)*math.comb(eta,b)
-    t=sum(d.values()); return {x:c/t for x,c in d.items()}
-def conv(a,b):
-    o={}
-    for x,p in a.items():
-        for y,r in b.items(): o[x+y]=o.get(x+y,0)+p*r
-    return o
-def powc(a,n):
-    out={0:1.0}; base=a
-    while n:
-        if n&1: out=conv(out,base)
-        base=conv(base,base); n>>=1
-        # prune
-        out={x:p for x,p in out.items() if p>1e-320}; base={x:p for x,p in base.items() if p>1e-320}
+# Decoding ML-KEM message bits from locally rounded additive shares (Coron, Gerard, Montoya,
+# Zeitoun, ePrint 2021/1314, Algorithm 13): exhaustive check of the rounding bound for two shares,
+# and the exact failure probability per decapsulation for n shares and k rounding bits.
+#
+# Each of n parties rounds its share w_i to round(2^k w_i / q) mod 2^k; the k-bit sum is
+# 2^k w / q + eps (mod 2^k) with |eps| <= n/2, so the rounded decode equals the FIPS 203 decode
+# whenever w is farther than n q / 2^(k+1) from both boundaries q/4 and 3q/4
+# (lean/PqTlsn/LocalRounding.lean proves this for n = 2..5 at the k chosen here).
+# A decapsulation fails if any of its 256 coefficients has |noise| >= q/4 - n q / 2^(k+1).
+#
+# The noise law is FIPS 203's, exactly: e r + s (e1 + c_u) + e2 + c_v with s, e, r, e1, e2 from
+# CBD_eta and c_u, c_v the compression errors. Key generation samples s and e inside the sharing,
+# so this law holds for any number of parties.
+import math
+import numpy as np
+
+q = 3329
+
+
+def dec(w):
+    return (q < 4 * w) & (4 * w < 3 * q)
+
+
+def exhaustive_two_shares():
+    w1 = np.arange(q)[:, None]
+    w2 = np.arange(q)[None, :]
+    w = (w1 + w2) % q
+    out = {}
+    for k in range(3, 11):
+        M = 1 << k
+        r = lambda x: ((2 * M * x + q) // (2 * q)) % M
+        u = (r(w1) + r(w2)) % M
+        bit = ((u >> (k - 1)) ^ (u >> (k - 2))) & 1
+        bad = bit != dec(w)
+        d = np.minimum(np.abs(4 * w - q), np.abs(4 * w - 3 * q)) / 4.0
+        worst = float(d[bad].max()) if bad.any() else 0.0
+        out[k] = worst
+        print(f"k={k:2d}  disagreements={int(bad.sum()):8d}/{q*q}  farthest disagreement from a boundary={worst:7.2f}  bound n q/2^(k+1)={2*q/(2*M):7.2f}")
+        assert worst <= q / M, "the two-share bound q/2^k is violated"
     return out
-def comp_err(d):
-    o={}
+
+
+def cbd(eta):
+    d = {}
+    for a in range(eta + 1):
+        for b in range(eta + 1):
+            d[a - b] = d.get(a - b, 0) + math.comb(eta, a) * math.comb(eta, b) / 4 ** eta
+    return d
+
+
+def comp_err(dbits):
+    d = {}
     for x in range(q):
-        c=((x<<d)+q//2)//q % (1<<d); y=(c*q+(1<<(d-1)))>>d
-        e=(y-x)%q; e=e-q if e>q//2 else e
-        o[e]=o.get(e,0)+1/q
+        c = ((x << dbits) + q // 2) // q % (1 << dbits)
+        y = (c * q + (1 << (dbits - 1))) >> dbits
+        e = (y - x) % q
+        e = e - q if e > q // 2 else e
+        d[e] = d.get(e, 0) + 1 / q
+    return d
+
+
+def add(a, b):
+    o = {}
+    for x, p in a.items():
+        for y, r in b.items():
+            o[x + y] = o.get(x + y, 0) + p * r
     return o
-def prod(a,b):
-    o={}
-    for x,p in a.items():
-        for y,r in b.items(): o[x*y]=o.get(x*y,0)+p*r
+
+
+def mul(a, b):
+    o = {}
+    for x, p in a.items():
+        for y, r in b.items():
+            o[x * y] = o.get(x * y, 0) + p * r
     return o
-def tail(D,t): return sum(p for x,p in D.items() if abs(x)>=t)
-def noise(kk,eta1,eta2,du,dv,sum_parties=1):
-    s=cbd(eta1)
-    for _ in range(sum_parties-1): s=conv(s,cbd(eta1))   # s,e = sum of each party's own CBD sample
-    e=s; r=cbd(eta1); e1=conv(cbd(eta2),comp_err(du)); e2=cbd(eta2)
-    term=conv(prod(e,r),prod(s,e1))                 # e*r + s*(e1+cu)
-    D=powc(term,kk*256)
-    D=conv(D,conv(e2,comp_err(dv)))
-    return D
-for name,(kk,e1,e2,du,dv) in {"ML-KEM-768":(3,2,2,10,4),"ML-KEM-1024":(4,2,2,11,5)}.items():
-    for parties in (1,2):
-        D=noise(kk,e1,e2,du,dv,parties)
-        base=tail(D,q/4)*256
-        line=f"{name} keyshares={'standard' if parties==1 else 'sum of 2 CBD'}: spec decode fail log2={math.log2(base):7.1f}"
-        for k in (3,4,5,6,7,8):
-            f=tail(D,q/4-res[k][1])*256
-            line+=f" | k={k}:{math.log2(f):7.1f}"
-        print(line)
+
+
+B = 4000  # support [-B, B]; the clipped mass is reported and counted as failure
+
+
+def arr(d):
+    a = np.zeros(2 * B + 1)
+    for x, p in d.items():
+        a[x + B] += p
+    return a, 0.0
+
+
+def conv(x, y):
+    (a, la), (b, lb) = x, y
+    full = np.convolve(a, b)
+    lost = full[:B].sum() + full[3 * B + 1:].sum()
+    return full[B:3 * B + 1], la + lb + lost
+
+
+def power(x, n):
+    out, base = None, x
+    while n:
+        if n & 1:
+            out = base if out is None else conv(out, base)
+        n >>= 1
+        if n:
+            base = conv(base, base)
+    return out
+
+
+def noise(k, eta1, eta2, du, dv):
+    term = add(mul(cbd(eta1), cbd(eta1)), mul(cbd(eta1), add(cbd(eta2), comp_err(du))))
+    return conv(power(arr(term), 256 * k), arr(add(cbd(eta2), comp_err(dv))))
+
+
+def fail_log2(D, threshold):
+    a, lost = D
+    t = math.ceil(threshold)
+    p = a[: B - t + 1].sum() + a[B + t:].sum() + lost
+    return math.log2(256 * p) if p > 0 else float("-inf")
+
+
+if __name__ == "__main__":
+    print("Two shares, every pair (w1, w2):")
+    exhaustive_two_shares()
+    print()
+    target = -128
+    for name, (rank, eta1, eta2, du, dv) in {"ML-KEM-768": (3, 2, 2, 10, 4), "ML-KEM-1024": (4, 2, 2, 11, 5)}.items():
+        D = noise(rank, eta1, eta2, du, dv)
+        print(f"{name}: FIPS 203 decode, log2 failure per decapsulation = {fail_log2(D, q / 4):.1f}")
+        for n in range(2, 7):
+            row, chosen = [], None
+            for kbits in range(5, 12):
+                f = fail_log2(D, q / 4 - n * q / 2 ** (kbits + 1))
+                row.append(f"k={kbits}: {f:7.1f}")
+                if chosen is None and f <= target:
+                    chosen = kbits
+            print(f"  n={n}  " + "  ".join(row) + f"   -> smallest k with <= 2^{target}: {chosen}")

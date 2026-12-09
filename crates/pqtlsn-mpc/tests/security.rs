@@ -64,10 +64,11 @@ fn a_clienthello_without_the_joint_share_is_refused_and_burns_the_key() {
     let mut other = share.clone();
     other[5] ^= 1;
     let (ch, sh) = hellos(group, &other);
-    let pool = s.pool();
+    let evaluated = s.parties[1].party.pre.evaluated_ands;
     assert_eq!(s.handshake(&ch, &sh).unwrap_err(), MpcError::Cheat { check: Check::Transcript, peer: Some(0) });
-    assert_eq!(s.pool(), pool, "no garbled stage ran");
-    assert_eq!(s.parties[0].party.pre.made_triples, 0);
+    // The seat refused before the handshake stage: it evaluated no gate of it.
+    assert_eq!(s.last_errors[1], Some(MpcError::Cheat { check: Check::Transcript, peer: Some(0) }));
+    assert_eq!(s.parties[1].party.pre.evaluated_ands, evaluated, "no garbled stage ran");
     // No retry: every party's key share is gone, and a new key needs a new session.
     assert!(s.key_consumed_everywhere());
     let (ch, sh) = hellos(group, &share);
@@ -83,11 +84,11 @@ fn a_seat_shown_other_hellos_than_the_prover_uses_refuses() {
     let group = NamedGroup::MlKem1024;
     let (mut s, share) = keyed(group, Fault::RelayTamper);
     let (ch, sh) = hellos(group, &share);
-    let pool = s.pool();
+    let evaluated = s.parties[1].party.pre.evaluated_ands;
     assert!(matches!(s.handshake(&ch, &sh).unwrap_err(), MpcError::Cheat { check: Check::Broadcast, .. }));
     // The seat names the prover.
     assert_eq!(s.last_errors[1], Some(MpcError::Cheat { check: Check::Broadcast, peer: Some(0) }));
-    assert_eq!(s.pool(), pool);
+    assert_eq!(s.parties[1].party.pre.evaluated_ands, evaluated);
     assert!(s.key_consumed_everywhere());
 }
 

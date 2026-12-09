@@ -10,7 +10,8 @@ use crate::shamir;
 use pqtlsn_crypto::kdf::{hkdf_label, HashAlg};
 use pqtlsn_crypto::keccak;
 use pqtlsn_crypto::mlkem::{DECODE_ONE_RANGE, Q};
-use pqtlsn_crypto::sha2::{IV256, IV384, K256, K512};
+use crate::xorand::Artifact;
+use pqtlsn_crypto::sha2::{IV256, IV384, K512};
 
 pub type Bits = Vec<Bit>;
 
@@ -142,23 +143,28 @@ pub fn sha2_iv(alg: HashAlg) -> Vec<Bits> {
 
 /// One compression: `state` is eight words (least significant bit first), `block` one block of
 /// message bytes.
+///
+/// SHA-256 is the Lean-emitted circuit [`Artifact::Sha256Compress`], whose rows are proved to
+/// compute FIPS 180-4 §6.2.2 (`PqTlsn.Circuit.Sha256.sha256_circuit_eval`). SHA-384 is still
+/// the hand-written circuit below.
 pub fn sha2_compress(b: &mut Builder, alg: HashAlg, state: &[Bits], block: &[Bit]) -> Vec<Bits> {
     let w = word_bits(alg);
     let wb = w / 8;
     assert_eq!(block.len(), 16 * w);
     assert_eq!(state.len(), 8);
-    let (rounds, big0, big1, small0, small1) = match alg {
-        HashAlg::Sha256 => (64, [2, 13, 22], [6, 11, 25], [7, 18, 3], [17, 19, 10]),
-        HashAlg::Sha384 => (80, [28, 34, 39], [14, 18, 41], [1, 8, 7], [19, 61, 6]),
-    };
-    let k = |i: usize| match alg {
-        HashAlg::Sha256 => u128::from(K256[i]),
-        HashAlg::Sha384 => u128::from(K512[i]),
-    };
     // Big-endian words from the block's bytes.
-    let mut ws: Vec<Bits> = (0..16)
+    let words: Vec<Bits> = (0..16)
         .map(|i| (0..w).map(|j| block[8 * (wb * i + (wb - 1 - j / 8)) + j % 8]).collect())
         .collect();
+    if alg == HashAlg::Sha256 {
+        let mut x: Bits = state.concat();
+        x.extend(words.concat());
+        let out = Artifact::Sha256Compress.circuit().instantiate(b, &x);
+        return out.chunks(32).map(<[Bit]>::to_vec).collect();
+    }
+    let (rounds, big0, big1, small0, small1) = (80, [28, 34, 39], [14, 18, 41], [1, 8, 7], [19, 61, 6]);
+    let k = |i: usize| u128::from(K512[i]);
+    let mut ws = words;
     for i in 16..rounds {
         let s0 = xor3(b, &rotr(&ws[i - 15], small0[0]), &rotr(&ws[i - 15], small0[1]), &shr(&ws[i - 15], small0[2]));
         let s1 = xor3(b, &rotr(&ws[i - 2], small1[0]), &rotr(&ws[i - 2], small1[1]), &shr(&ws[i - 2], small1[2]));
@@ -410,6 +416,86 @@ pub fn mlkem_decode(b: &mut Builder, shares: &[Vec<Bits>]) -> Bits {
             m
         })
         .collect()
+}
+
+/// The rounding width of [`mlkem_decode_rounded`] for `parties` shares, or `None` where the
+/// exact decode is used. Chosen in `analysis/decode_failure.py` so that a decapsulation fails with
+/// probability at most `2^-128` for ML-KEM-768 and ML-KEM-1024; the correctness margin for each
+/// width is proved in `lean/PqTlsn/LocalRounding.lean` (`rounded_six`, `rounded3_k6`,
+/// `rounded4_k7`, `rounded5_k7`).
+#[must_use]
+pub const fn decode_rounding_bits(parties: usize) -> Option<usize> {
+    match parties {
+        2 | 3 => Some(6),
+        4 | 5 => Some(7),
+        _ => None,
+    }
+}
+
+/// One party's local rounding of its share `w < q`: `round(2^k w / q) mod 2^k`, half up.
+#[must_use]
+pub const fn round_share(k: usize, w: u16) -> u16 {
+    let q = Q as u32;
+    ((((w as u32) << (k + 1)) + q) / (2 * q) % (1 << k)) as u16
+}
+
+/// `Decode` from locally rounded shares (Coron, Gérard, Montoya, Zeitoun, ePrint 2021/1314,
+/// Algorithm 13): each party inputs [`round_share`] of its 256 coefficient shares (`k` bits each);
+/// the circuit adds them modulo `2^k` and reads the message bit as the XOR of the top two bits.
+/// `(n - 1)(k - 1)` AND gates per coefficient. Equal to the FIPS 203 decode whenever the
+/// coefficient lies farther than `n q / 2^(k+1)` from both decision boundaries.
+pub fn mlkem_decode_rounded(b: &mut Builder, shares: &[Vec<Bits>], k: usize) -> Bits {
+    assert!(!shares.is_empty() && k >= 2);
+    assert!(shares.iter().all(|s| s.len() == 256 && s.iter().all(|c| c.len() == k)));
+    (0..256)
+        .map(|i| {
+            let mut acc = shares[0][i].clone();
+            for s in &shares[1..] {
+                acc = add(b, &acc, &s[i]);
+            }
+            b.xor(acc[k - 1], acc[k - 2])
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Centered binomial noise from XOR-shared bits (keygen B2A).
+// ---------------------------------------------------------------------------------------------
+
+/// One `CBD_2` coefficient from XOR-shared bits, converted to additive shares modulo `q`.
+///
+/// `bits[p]` are party `p`'s shares of the four uniform bits `(a1, a2, b1, b2)`; `masks[j]` is
+/// party `j + 1`'s uniform `r_(j+1)` in `0..q` (12 bits). The output, for party 0 only, is
+/// `(a1 + a2 + !b1 + !b2 + sum_j r_j) mod q`. With party 1 holding `-r_1 - 2` and every other
+/// party `-r_j`, the shares sum to `a1 + a2 - b1 - b2`, which is `CBD_2` exactly when one
+/// party's bits are uniform. Three AND gates for the bit count and one modular adder per mask.
+pub fn cbd2_to_additive(b: &mut Builder, bits: &[[Bit; 4]], masks: &[Bits]) -> Bits {
+    assert!(!bits.is_empty() && masks.len() + 1 == bits.len());
+    let mut x = [Bit::ZERO; 4];
+    for share in bits {
+        for i in 0..4 {
+            x[i] = b.xor(x[i], share[i]);
+        }
+    }
+    let (nb1, nb2) = (b.not(x[2]), b.not(x[3]));
+    // Full adder a1 + a2 + !b1, then add !b2: t in 0..=4 as three bits.
+    let p = b.xor(x[0], x[1]);
+    let s1 = b.xor(p, nb1);
+    let g = b.and(x[0], x[1]);
+    let pc = b.and(p, nb1);
+    let c1 = b.xor(g, pc);
+    let bit0 = b.xor(s1, nb2);
+    let c2 = b.and(s1, nb2);
+    let bit1 = b.xor(c1, c2);
+    let bit2 = b.and(c1, c2);
+    let mut acc: Bits = vec![bit0, bit1, bit2];
+    acc.resize(12, Bit::ZERO);
+    let q = [u64::from(Q)];
+    for m in masks {
+        assert_eq!(m.len(), 12);
+        acc = add_mod(b, &acc, m, &q);
+    }
+    acc
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -679,6 +765,112 @@ mod tests {
                 assert!(c.ands < 17_000, "{}", c.ands);
             }
         }
+    }
+
+    /// Every boundary case the Lean theorems name, including the tightness witnesses: the
+    /// circuit equals the Lean definition of the rounded decode on the witnesses (which disagree
+    /// with FIPS 203) and equals FIPS 203 on every share split of the coefficients at the proved
+    /// margin.
+    #[test]
+    fn rounded_decode_matches_the_lean_statements() {
+        use pqtlsn_crypto::mlkem::decode_bit;
+        let q = u32::from(Q);
+        let eval = |shares: &[Vec<u16>], k: usize| -> Vec<bool> {
+            let n = shares.len();
+            let mut b = Builder::new();
+            let ins: Vec<Vec<Bits>> = (0..n).map(|p| (0..256).map(|_| b.inputs(p, k)).collect()).collect();
+            let out = mlkem_decode_rounded(&mut b, &ins, k);
+            let c = b.finish();
+            let mut vals = Vec::new();
+            for s in shares {
+                for w in s {
+                    let r = round_share(k, *w);
+                    vals.extend((0..k).map(|j| (r >> j) & 1 == 1));
+                }
+            }
+            let w = c.eval(&vals);
+            out.iter().map(|o| Circuit::read(&w, *o)).collect()
+        };
+        // Tightness witnesses from LocalRounding.lean: FIPS 203 says one, the rounded decode zero.
+        let witnesses: [(usize, &[u16]); 5] = [
+            (7, &[2484, 3316]),
+            (6, &[2679, 3095]),
+            (6, &[2679, 2679, 407]),
+            (7, &[3004, 3004, 3108, 3316]),
+            (7, &[3004, 3004, 3004, 3004, 407]),
+        ];
+        for (k, ws) in witnesses {
+            let shares: Vec<Vec<u16>> = ws.iter().map(|w| vec![*w; 256]).collect();
+            let w = ws.iter().map(|x| u32::from(*x)).sum::<u32>() % q;
+            assert_eq!(decode_bit(w as u16), 1);
+            assert!(eval(&shares, k).iter().all(|b| !b), "witness {ws:?}");
+        }
+        // At the proved margins (n, k, margin): every coefficient whose distance from a boundary
+        // is at least margin/4, split into n shares in 256 different ways, decodes as FIPS 203.
+        let mut prg = Prg::new(&[11u8; 32], 0);
+        for (n, k, margin) in [(2usize, 6usize, 208u32), (2, 7, 104), (3, 6, 313), (4, 7, 209), (5, 7, 261)] {
+            let clear = |w: u32| 4 * w + margin <= q || (q + margin <= 4 * w && 4 * w + margin <= 3 * q) || 3 * q + margin <= 4 * w;
+            // The extreme coefficients that are still clear, on both sides of both boundaries.
+            let edge: Vec<u32> = (0..q).filter(|w| clear(*w) && (!clear(w + 1) || *w == 0 || !clear(w - 1))).collect();
+            assert!(edge.len() >= 4);
+            for &w in &edge {
+                let mut shares = vec![vec![0u16; 256]; n];
+                for i in 0..256 {
+                    let mut acc = 0u32;
+                    for s in shares.iter_mut().take(n - 1) {
+                        s[i] = prg.below(3329) as u16;
+                        acc += u32::from(s[i]);
+                    }
+                    shares[n - 1][i] = ((w + q * n as u32 - acc) % q) as u16;
+                }
+                let want = decode_bit(w as u16) == 1;
+                assert!(eval(&shares, k).iter().all(|b| *b == want), "n = {n} k = {k} w = {w}");
+            }
+        }
+        // Cost: (n - 1)(k - 1) AND gates per coefficient.
+        let mut b = Builder::new();
+        let ins: Vec<Vec<Bits>> = (0..2).map(|p| (0..256).map(|_| b.inputs(p, 6)).collect()).collect();
+        let _ = mlkem_decode_rounded(&mut b, &ins, 6);
+        assert_eq!(b.and_count(), 256 * 5);
+    }
+
+    #[test]
+    fn cbd_gadget_gives_additive_shares_of_the_binomial_value() {
+        let mut prg = Prg::new(&[9u8; 32], 0);
+        for n in [2usize, 3] {
+            for trial in 0..64 {
+                let mut b = Builder::new();
+                let bits: Vec<[Bit; 4]> = (0..n).map(|p| b.inputs(p, 4).try_into().unwrap()).collect();
+                let masks: Vec<Bits> = (1..n).map(|p| b.inputs(p, 12)).collect();
+                let out = cbd2_to_additive(&mut b, &bits, &masks);
+                let c = b.finish();
+                let shares: Vec<[bool; 4]> = (0..n).map(|_| core::array::from_fn(|_| prg.next_bool())).collect();
+                let r: Vec<u16> = (1..n).map(|_| prg.below(3329) as u16).collect();
+                let mut vals = Vec::new();
+                for sh in &shares {
+                    vals.extend_from_slice(sh);
+                }
+                for m in &r {
+                    vals.extend((0..12).map(|k| (m >> k) & 1 == 1));
+                }
+                let w = c.eval(&vals);
+                let got: u32 = (0..12).map(|k| u32::from(Circuit::read(&w, out[k])) << k).sum();
+                let x: Vec<i32> = (0..4).map(|i| shares.iter().fold(0, |a, s| a ^ i32::from(s[i]))).collect();
+                let want = x[0] + x[1] - x[2] - x[3];
+                // Recombine: party 0 holds `got`, party 1 holds -r_1 - 2, others -r_j.
+                let mut sum = i64::from(got) - 2;
+                for m in &r {
+                    sum -= i64::from(*m);
+                }
+                assert!(got < 3329, "n = {n} trial {trial}");
+                assert_eq!(sum.rem_euclid(3329), i64::from(want).rem_euclid(3329), "n = {n} trial {trial}");
+            }
+        }
+        let mut b = Builder::new();
+        let bits: Vec<[Bit; 4]> = (0..2).map(|p| b.inputs(p, 4).try_into().unwrap()).collect();
+        let masks = vec![b.inputs(1, 12)];
+        let _ = cbd2_to_additive(&mut b, &bits, &masks);
+        assert!(b.and_count() <= 40, "{}", b.and_count());
     }
 
     #[test]
