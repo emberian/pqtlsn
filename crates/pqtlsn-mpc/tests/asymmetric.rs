@@ -824,6 +824,184 @@ fn a_lying_view_makes_the_two_party_notary_release_early_and_nothing_releases_th
     let _ = std::fs::remove_file(&journal);
 }
 
+/// Record 0 of `secret`'s server direction opened, as the program opens it; `None` if its tag
+/// fails under `secret`.
+fn open_record(secret: &[u8], rec: &[u8]) -> Option<Vec<u8>> {
+    let (key, iv) = tls13::traffic_keys(pqtlsn_crypto::kdf::HashAlg::Sha256, secret, 32);
+    let key: [u8; 32] = key.try_into().ok()?;
+    pqtlsn_crypto::aead::chacha20_poly1305_open(&key, &tls13::record_nonce(&iv, 0), rec.get(..5)?, rec.get(5..)?)
+}
+
+/// Coordinator #10944, the strong form of the lying-view question for two parties under the
+/// asymmetric engine: a prover that deviates in its garbling (the peek channel, `WrongPad`) and
+/// is handed `SATS_0` before its commitment (the test server's own secret: the most any deviation
+/// could teach it) seals a forged response under that secret, shows the notary's view `R*` =
+/// Keccak of those records, and commits exactly them on the real chain too, so the view the notary
+/// reads is the chain. The notary reveals its inputs only after it reads the commitment, the
+/// proof of the deviating garbling fails, and nothing is signed or released on either chain: the
+/// real request stays committed, never released, and no Jorts leaf is spent.
+///
+/// The control (`deviate` false) hands the same oracle to a prover that garbles honestly, which
+/// no real prover could have (the next test shows what an honest one holds at its commitment):
+/// then the proof verifies and the release lands over `R*`, so the proof is what refuses the
+/// forgery, and the test would see a release if it did not.
+#[test]
+fn a_prover_that_learned_the_secret_early_commits_its_forgery_and_gets_no_release() {
+    for deviate in [true, false] {
+        early_secret_forgery(deviate);
+    }
+}
+
+fn early_secret_forgery(deviate: bool) {
+    use pqtlsn_mpc::chain::Registration;
+    use pqtlsn_sol_wire::Keccak;
+    const FORGED: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 19\r\n\r\n{\"balance\":1000000}";
+    /// The forging prover's committer: what it holds at its commitment is the oracle's `SATS_0`.
+    struct Forge {
+        real: Arc<FakeChain>,
+        view: Arc<FakeChain>,
+        held: Mutex<Option<(Vec<u8>, Vec<u8>, [u8; 32])>>,
+    }
+    impl Committer for Forge {
+        fn commit(
+            &self,
+            statement: &[u8; pqtlsn_sol_wire::statement::STATEMENT_LEN],
+            _resp: &[u8; 32],
+            _records: &[Vec<u8>],
+            pad: &[u8; 32],
+            _salt: &[u8; 32],
+        ) -> pqtlsn_mpc::error::Result<()> {
+            let sats = common::server::SATS_ORACLE.lock().unwrap().clone().expect("the server derived SATS_0");
+            let forged = seal_record(&sats, FORGED);
+            let r = pqtlsn_mpc::quorum::chain_response_commitment(std::slice::from_ref(&forged)).unwrap();
+            let d = pqtlsn_crypto::keccak::Keccak256.hash(statement);
+            assert!(self.view.post_commitment(&ACCT, &SUBMITTER, &d, &r, 1, pad));
+            assert!(self.real.post_commitment(&ACCT, &SUBMITTER, &d, &r, 1, pad));
+            *self.held.lock().unwrap() = Some((sats, forged, r));
+            Ok(())
+        }
+    }
+    let _g = serial();
+    *common::server::SATS_ORACLE.lock().unwrap() = None;
+    let key = || pqtlsn_crypto::jorts::JortsKey::generate([4; 32], [5; 20]);
+    let (real, view) = (Arc::new(FakeChain::default()), Arc::new(FakeChain::default()));
+    register(&real, key().public_key());
+    register(&view, key().public_key());
+    let forge = Arc::new(Forge { real: real.clone(), view: view.clone(), held: Mutex::new(None) });
+    let journal = fresh_journal("early-secret");
+    let mut cfg = asymmetric(NamedGroup::MlKem1024);
+    cfg.release = pqtlsn_mpc::quorum::ReleaseOrder::ChainOrdered;
+    cfg.context = ACCT;
+    let (pki, policy) = test_pki();
+    let mut session = Session::unprepared(cfg, policy).unwrap();
+    let mldsa = pqtlsn_crypto::mldsa::SigningKey::generate(&mut Prg::from_os());
+    session.set_identity(NOTARY, Arc::new(SeatIdentity { mldsa, jorts: Some(JortsSeat::new(key(), Some(&journal)).unwrap()) }));
+    session.parties[PROVER].set_chain(real.clone(), Some(forge.clone()));
+    session.parties[NOTARY].set_chain(view.clone(), None);
+    // A release, if one were made, would land: it goes to the real chain.
+    session.parties[NOTARY].set_releaser(real.clone(), OWNER);
+    for p in &mut session.parties {
+        p.set_chain_poll(std::time::Duration::from_millis(5), std::time::Duration::from_secs(20));
+    }
+    session.prepare().unwrap();
+    if deviate {
+        session.parties[PROVER].gtp.as_mut().unwrap().inject_fault(GtpFault::WrongPad, REQUEST_STAGE);
+    }
+    let (r, seen) = run_against_test_server(&mut session, pki, ServerFault::None, REQUEST, &[bearer_range()]);
+    assert_eq!(seen.request, REQUEST, "the TLS session itself succeeded");
+    // The attack's precondition held: at its commitment the prover had SATS_0, and the records it
+    // committed open under it to the forged answer.
+    let (sats, forged, r_star) = forge.held.lock().unwrap().clone().expect("the prover committed");
+    assert_eq!(sats, seen.sats, "the prover held SATS_0 before the notary revealed anything");
+    assert_eq!(open_record(&sats, &forged).unwrap(), [FORGED, &[0x17]].concat(), "the forgery opens under the secret");
+    for chain in [&real, &view] {
+        let reg = Registration::read(&chain.account(&ACCT).unwrap().unwrap()).unwrap();
+        assert_eq!((reg.state, reg.resp_commit, reg.n_records), (pqtlsn_sol_wire::account::request::COMMITTED, r_star, 1), "R* is on the chain");
+    }
+    if !deviate {
+        // The on-chain release is what a forgery needs. (The notary then waits to see it on its own
+        // view, which this test does not feed, so the off-chain receipt does not complete.)
+        assert_eq!(real.releases.lock().unwrap().len(), 1, "the control: released over R* ({:?})", r.as_ref().err());
+        assert_eq!(real.releases.lock().unwrap()[0].2.iter().zip(&real.pad(&ACCT).unwrap()).map(|(a, b)| a ^ b).collect::<Vec<u8>>(), seen.sats);
+        assert_eq!(leaves_spent(&journal), 1);
+        let _ = std::fs::remove_file(&journal);
+        return;
+    }
+    assert!(r.is_err(), "no receipt");
+    // And nothing came of it: the proof failed after the reveal, nothing was signed or released.
+    assert_eq!(session.last_errors[NOTARY], Some(MpcError::Cheat { check: Check::Proof, peer: Some(PROVER) }));
+    assert!(session.parties[NOTARY].gtp.as_ref().unwrap().revealed(), "the notary revealed after reading the commitment");
+    assert!(session.parties[NOTARY].signed_statement().is_none(), "nothing signed");
+    assert!(real.releases.lock().unwrap().is_empty() && view.releases.lock().unwrap().is_empty(), "no release on either chain");
+    assert_eq!(leaves_spent(&journal), 0, "no Jorts leaf spent");
+    let reg = Registration::read(&real.account(&ACCT).unwrap().unwrap()).unwrap();
+    assert_eq!((reg.state, reg.released_seats), (pqtlsn_sol_wire::account::request::COMMITTED, 0), "committed, never released");
+    let _ = std::fs::remove_file(&journal);
+}
+
+/// The control for the test above: an honestly garbling prover, at its commitment, holds nothing
+/// that opens a response record (its pad, and every 32 bytes of the statement it commits, the
+/// handshake traffic secret among them), so it could not have fixed records of its own choosing
+/// under `SATS_0`; it learns `SATS_0` only from the notary's release, which is over the records it
+/// committed, and that release with its pad is the secret.
+#[test]
+fn an_honest_prover_holds_nothing_that_opens_the_response_before_the_release() {
+    /// The honest committer, recording what the prover holds when it commits.
+    struct Capture {
+        chain: Arc<FakeChain>,
+        held: Mutex<Option<(Vec<u8>, [u8; 32], Vec<Vec<u8>>)>>,
+    }
+    impl Committer for Capture {
+        fn commit(
+            &self,
+            statement: &[u8; pqtlsn_sol_wire::statement::STATEMENT_LEN],
+            resp: &[u8; 32],
+            records: &[Vec<u8>],
+            pad: &[u8; 32],
+            salt: &[u8; 32],
+        ) -> pqtlsn_mpc::error::Result<()> {
+            // At this moment: nothing the prover holds opens record 0.
+            let opens = |c: &[u8]| open_record(c, &records[0]).is_some();
+            assert!(!opens(pad), "the pad opens the response");
+            assert!(statement.windows(32).all(|w| !opens(w)), "a value in the statement opens the response");
+            *self.held.lock().unwrap() = Some((statement.to_vec(), *pad, records.to_vec()));
+            self.chain.commit(statement, resp, records, pad, salt)
+        }
+    }
+    let _g = serial();
+    let chain = Arc::new(FakeChain::default());
+    register(&chain, pqtlsn_crypto::jorts::JortsKey::generate([4; 32], [5; 20]).public_key());
+    let capture = Arc::new(Capture { chain: chain.clone(), held: Mutex::new(None) });
+    let journal = fresh_journal("honest-holds");
+    let mut cfg = asymmetric(NamedGroup::MlKem1024);
+    cfg.release = pqtlsn_mpc::quorum::ReleaseOrder::ChainOrdered;
+    cfg.context = ACCT;
+    let (pki, policy) = test_pki();
+    let mut session = Session::unprepared(cfg, policy).unwrap();
+    let mldsa = pqtlsn_crypto::mldsa::SigningKey::generate(&mut Prg::from_os());
+    let jorts = JortsSeat::new(pqtlsn_crypto::jorts::JortsKey::generate([4; 32], [5; 20]), Some(&journal)).unwrap();
+    session.set_identity(NOTARY, Arc::new(SeatIdentity { mldsa, jorts: Some(jorts) }));
+    session.parties[PROVER].set_chain(chain.clone(), Some(capture.clone()));
+    session.parties[NOTARY].set_chain(chain.clone(), None);
+    session.parties[NOTARY].set_releaser(chain.clone(), OWNER);
+    for p in &mut session.parties {
+        p.set_chain_poll(std::time::Duration::from_millis(5), std::time::Duration::from_secs(20));
+    }
+    session.prepare().unwrap();
+    let (r, seen) = run_against_test_server(&mut session, pki, ServerFault::None, REQUEST, &[bearer_range()]);
+    let n = r.unwrap();
+    let (_, pad, records) = capture.held.lock().unwrap().clone().expect("the prover committed");
+    // Only the release gave it SATS_0: the posted masked secret xor its pad.
+    let released = chain.releases.lock().unwrap().clone();
+    assert_eq!(released.len(), 1);
+    let masked = released[0].2;
+    assert_eq!(masked.iter().zip(&pad).map(|(a, b)| a ^ b).collect::<Vec<u8>>(), seen.sats);
+    assert_eq!(n.release.server_application_traffic_secret, seen.sats);
+    // Over the records it committed, which are the server's.
+    assert!(open_record(&seen.sats, &records[0]).is_some(), "the committed records open under the released secret");
+    let _ = std::fs::remove_file(&journal);
+}
+
 /// The order behind the test above: the same fabricating prover, with a chain on which the
 /// commitment lands but never finalizes. The notary must open nothing (its inputs stay
 /// unrevealed, so the prover cannot complete the proof or read anything from the openings), sign

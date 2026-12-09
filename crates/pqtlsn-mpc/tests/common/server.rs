@@ -62,6 +62,12 @@ pub fn pki_until(not_after: Option<u64>) -> TestPki {
 
 pub const RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 14\r\nConnection: close\r\n\r\n{\"balance\":42}";
 
+/// `server_application_traffic_secret_0` of the last full handshake, published as soon as the
+/// server derives it (before it reads the request): an oracle for tests that give a deviating
+/// prover the most any deviation could teach it, the session's secret before its commitment.
+/// Tests that read it hold the `serial()` guard.
+pub static SATS_ORACLE: std::sync::Mutex<Option<Vec<u8>>> = std::sync::Mutex::new(None);
+
 /// What the server saw.
 #[derive(Debug, Default)]
 pub struct Seen {
@@ -204,6 +210,7 @@ fn run(
     let alg = suite.hash();
     let (cats, sats) = tls13::application_traffic_secrets(alg, &ms, &alg.hash(&transcript));
     seen.sats = sats.clone();
+    *SATS_ORACLE.lock().unwrap() = Some(sats.clone());
     if client_finished(s, suite, &chts, &transcript, seen)?.is_none() {
         return Ok(());
     }
