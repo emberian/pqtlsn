@@ -31,6 +31,10 @@ name = "security"
 required-features = ["fault-injection"]
 
 [[test]]
+name = "realistic"
+required-features = ["fault-injection"]
+
+[[test]]
 name = "asymmetric"
 required-features = ["fault-injection"]
 

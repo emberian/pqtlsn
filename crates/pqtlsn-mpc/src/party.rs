@@ -52,6 +52,10 @@ pub enum Fault {
     RelayTamper,
     /// (Prover) skip its own checks of the hellos, so only the seats' checks stand.
     SkipChecks,
+    /// (Seat 1, key-update split) hand the prover a tail record with one bit flipped.
+    TailTamper,
+    /// (Seat, key-update split) hand the prover a wrong `CATS_1` after the response commitment.
+    WrongClientUpdate,
 }
 
 pub struct Party {

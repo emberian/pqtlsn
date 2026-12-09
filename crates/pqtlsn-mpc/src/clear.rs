@@ -5,6 +5,7 @@
 //! hello and flight checks as each MPC party.
 
 use crate::error::{MpcError, Result};
+use crate::keyupdate::{self, RequestSplit};
 use crate::quorum::{
     cert_chain_digest, extend_request_commitment, response_commitment, sats_commitment, unix_now, Release, Statement, STATEMENT_TIME_SKEW,
 };
@@ -15,7 +16,7 @@ use pqtlsn_crypto::tls13::{self, CipherSuite, NamedGroup};
 use pqtlsn_crypto::x25519;
 use pqtlsn_tls::flight::{check_hellos, verify_flight, FlightPolicy};
 use pqtlsn_tls::record::RecordKeys;
-use pqtlsn_tls::wire::CONTENT_APPLICATION_DATA;
+use pqtlsn_tls::wire::{CONTENT_APPLICATION_DATA, CONTENT_HANDSHAKE};
 use std::ops::Range;
 use zeroize::Zeroize;
 
@@ -35,12 +36,18 @@ pub struct ClearEngine {
     generated: bool,
     master: Option<Vec<u8>>,
     client_keys: Option<RecordKeys>,
+    /// `CATS_0`, for a key-update split.
+    cats: Option<Vec<u8>>,
+    /// `CATS_1` after a key-update split.
+    client_update: Option<Vec<u8>>,
     sats: Option<Vec<u8>>,
     seq: u64,
     request_commit: [u8; 32],
     request_template: [u8; 32],
     /// The application context ([`crate::session::Config::context`]).
     pub context: [u8; 32],
+    /// Where the request changes keys ([`crate::keyupdate`]), as [`crate::session::Config::request_split`].
+    pub request_split: RequestSplit,
 }
 
 impl ClearEngine {
@@ -62,11 +69,14 @@ impl ClearEngine {
             generated: false,
             master: None,
             client_keys: None,
+            cats: None,
+            client_update: None,
             sats: None,
             seq: 0,
             request_commit: [0; 32],
             request_template: [0; 32],
             context: [0; 32],
+            request_split: RequestSplit::Joint,
         }
     }
 }
@@ -79,7 +89,7 @@ impl Drop for ClearEngine {
         if let Some(m) = self.master.as_mut() {
             m.zeroize();
         }
-        if let Some(s) = self.sats.as_mut() {
+        for s in [self.sats.as_mut(), self.cats.as_mut(), self.client_update.as_mut()].into_iter().flatten() {
             s.zeroize();
         }
     }
@@ -169,7 +179,7 @@ impl HandshakeEngine for ClearEngine {
         let (mut cats, sats) = tls13::application_traffic_secrets(alg, &ms, &handshake_hash);
         ms.zeroize();
         self.client_keys = Some(RecordKeys::new(self.suite, &cats));
-        cats.zeroize();
+        self.cats = Some(core::mem::take(&mut cats));
         let c = sats_commitment(&sats);
         self.sats = Some(sats);
         Ok(c)
@@ -184,9 +194,10 @@ impl HandshakeEngine for ClearEngine {
         Ok(c)
     }
 
-    fn encrypt_request(&mut self, plaintext: &[u8], private: &[Range<usize>]) -> Result<Vec<u8>> {
+    fn encrypt_request(&mut self, plaintext: &[u8], private: &[Range<usize>]) -> Result<Vec<Vec<u8>>> {
         let keys = self.client_keys.as_ref().ok_or(MpcError::Protocol("application keys first"))?;
-        // The same grammar as every MPC party checks, so the clear engine signs the same statement.
+        // The same grammar and the same split as every MPC party, so the clear engine signs the
+        // same statement and puts the same plaintext under each key.
         if self.seq != 0 {
             return Err(MpcError::Refused("one request per session"));
         }
@@ -194,11 +205,36 @@ impl HandshakeEngine for ClearEngine {
         pqtlsn_tls::request::check_request(&template, private, &self.policy.server_name)
             .map_err(|_| MpcError::Refused("the request template is outside the request grammar"))?;
         self.request_template = pqtlsn_tls::request::template_digest(&pqtlsn_tls::request::encode_template(&template, private));
-        let record =
-            keys.seal(self.seq, CONTENT_APPLICATION_DATA, plaintext).map_err(|_| MpcError::Protocol("request too long for one record"))?.encode();
-        self.seq += 1;
-        self.request_commit = extend_request_commitment(&self.request_commit, &record);
-        Ok(record)
+        let split = match self.request_split {
+            RequestSplit::Joint => plaintext.len(),
+            RequestSplit::KeyUpdate { .. } => keyupdate::split_point(&template, private),
+        };
+        let ask = match self.request_split {
+            RequestSplit::KeyUpdate { ask_server } if split < plaintext.len() => Some(ask_server),
+            _ => None,
+        };
+        let too_long = |_| MpcError::Protocol("request too long for one record");
+        let mut records = Vec::new();
+        if split > 0 {
+            records.push(keys.seal(self.seq, CONTENT_APPLICATION_DATA, &plaintext[..split]).map_err(too_long)?.encode());
+            self.seq += 1;
+        }
+        if let Some(ask_server) = ask {
+            records.push(keys.seal(self.seq, CONTENT_HANDSHAKE, &keyupdate::key_update_message(ask_server)).map_err(too_long)?.encode());
+            self.seq += 1;
+            let cats = self.cats.as_ref().ok_or(MpcError::Protocol("application keys first"))?;
+            let cats1 = keyupdate::next_traffic_secret(self.suite.hash(), cats);
+            records.extend(keyupdate::seal_tail(self.suite, &cats1, &plaintext[split..])?);
+            self.client_update = Some(cats1);
+        }
+        for r in &records {
+            self.request_commit = extend_request_commitment(&self.request_commit, r);
+        }
+        Ok(records)
+    }
+
+    fn client_update_secret(&self) -> Option<Vec<u8>> {
+        self.client_update.clone()
     }
 
     fn request_commitment(&self) -> [u8; 32] {

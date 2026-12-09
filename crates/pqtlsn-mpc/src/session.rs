@@ -47,6 +47,7 @@ use crate::error::Check;
 use crate::error::{MpcError, Result};
 use crate::gadgets::{self, Bits};
 use crate::garble::{Handle, Output, Stage};
+use crate::keyupdate::{self, RequestSplit};
 use crate::net::{Stats, Traffic};
 use crate::party::{all_ok, commitment, local_parties, run_all, AsParty, Fault, Party};
 use crate::quorum::{
@@ -163,6 +164,15 @@ pub struct Config {
     /// 3, `crate::triple::bucket_size`). Default [`crate::triple::RHO`] = 40. The asymmetric
     /// engine does not use triples.
     pub rho: u32,
+    /// Where request bytes are encrypted ([`crate::keyupdate`]). With a split, `max_request_len`
+    /// sizes only the part through the last private byte. The quorum refuses a split until its
+    /// seats relay the connection (a seat holding the next generation could otherwise let the
+    /// prover put bytes on the wire no other seat sees).
+    pub request_split: RequestSplit,
+    /// Every seat is on the TCP path between the prover and the server and checks what the prover
+    /// relays against its own log ([`crate::relay`]); a seat configured so refuses to run without
+    /// a [`SessionParty::wire_log`]. Lets a quorum use a key-update split.
+    pub relay: bool,
 }
 
 /// How the ML-KEM secret and error vectors are sampled.
@@ -194,6 +204,8 @@ impl Config {
             keygen: Keygen::Exact,
             context: [0; 32],
             rho: crate::triple::RHO,
+            request_split: RequestSplit::Joint,
+            relay: false,
         }
     }
 
@@ -321,9 +333,16 @@ pub trait HandshakeEngine {
     /// [`crate::quorum::sats_commitment`] of `server_application_traffic_secret_0`, which every
     /// party obtains from the computation; nothing else is revealed.
     fn application_keys(&mut self) -> Result<[u8; 32]>;
-    /// Encrypt one application-data record (header, ciphertext, tag). Bytes in `private` ranges
-    /// are known to the prover only.
-    fn encrypt_request(&mut self, plaintext: &[u8], private: &[Range<usize>]) -> Result<Vec<u8>>;
+    /// Encrypt the one request of the session: its records (header, ciphertext, tag each), in the
+    /// order they go on the wire. Bytes in `private` ranges are known to the prover only. Under a
+    /// key-update split ([`crate::keyupdate`]) the records change generation after the
+    /// `KeyUpdate` record.
+    fn encrypt_request(&mut self, plaintext: &[u8], private: &[Range<usize>]) -> Result<Vec<Vec<u8>>>;
+    /// `CATS_1` after a key-update split, once the response is committed (for disclosure to a
+    /// relying party, who checks it against [`crate::keyupdate::client_update_commitment`]).
+    fn client_update_secret(&self) -> Option<Vec<u8>> {
+        None
+    }
     /// The commitment to all request records so far, as the seats compute it.
     fn request_commitment(&self) -> [u8; 32];
     /// [`pqtlsn_tls::request::template_digest`] of the request every party checked; all zero
@@ -544,18 +563,22 @@ pub fn application_stage(cfg: &Config, master: &[Handle]) -> Stage {
     // RFC 8446 §7.1/§7.3: SATS_0 and the client write key and IV. For SHA-256 this is the
     // Lean-emitted program `app_keys_sha256.prog`, proved to output
     // CATS_0 ‖ SATS_0 ‖ key ‖ iv (`PqTlsn.Circuit.Kdf.appKeys_eval`); SHA-384 composes the
-    // HMAC gadgets.
+    // HMAC gadgets. Kept: CATS_0 ‖ key ‖ iv (CATS_0 for a client KeyUpdate,
+    // [`keyupdate::key_update_stage`]; keeping costs no gate).
     let (sats, keep) = if alg == pqtlsn_crypto::kdf::HashAlg::Sha256 {
         let mut x = ms.clone();
         x.extend_from_slice(&handshake_hash);
         let out = crate::xorand::Program::AppKeysSha256.prog().instantiate(&mut b, &x);
-        (out[256..512].to_vec(), out[512..].to_vec())
+        let mut keep = out[..256].to_vec();
+        keep.extend_from_slice(&out[512..]);
+        (out[256..512].to_vec(), keep)
     } else {
         let ms_key = gadgets::hmac_key(&mut b, alg, &ms);
         let cats = gadgets::hkdf_expand_label_bits(&mut b, &ms_key, "c ap traffic", &handshake_hash, hl);
         let sats = gadgets::hkdf_expand_label_bits(&mut b, &ms_key, "s ap traffic", &handshake_hash, hl);
         let c_key = gadgets::hmac_key(&mut b, alg, &cats);
-        let mut keep = gadgets::hkdf_expand_label(&mut b, &c_key, "key", b"", 32);
+        let mut keep = cats.clone();
+        keep.extend(gadgets::hkdf_expand_label(&mut b, &c_key, "key", b"", 32));
         keep.extend(gadgets::hkdf_expand_label(&mut b, &c_key, "iv", b"", 12));
         (sats, keep)
     };
@@ -711,7 +734,20 @@ pub struct SessionParty {
     pub(crate) resp_commit: Option<[u8; 32]>,
     /// [`crate::quorum::sats_commitment`], output by the application stage.
     pub(crate) sats_commitment: Option<[u8; 32]>,
+    /// `CATS_0 || key || iv` (application stage), kept shared.
     client_keys: Option<Vec<Handle>>,
+    /// `CATS_1` after a client key update: at a seat from the key-update stage, at the prover
+    /// once the seats hand it over after the response commitment.
+    client_update: Option<Vec<u8>>,
+    /// Prover: the generation-one request records and their plaintext, to check `CATS_1`
+    /// against when the seats hand it over.
+    tail: Option<(Vec<Vec<u8>>, Vec<u8>)>,
+    /// The request records this party made or agreed to, in wire order.
+    request_records: Vec<Vec<u8>>,
+    /// Number of server flight records, where the response begins in a relay's log.
+    flight_len: usize,
+    /// This seat's log of the relayed connection ([`crate::relay`]), when it is on the path.
+    pub wire_log: Option<Arc<crate::relay::WireLog>>,
     seq: u64,
     pub(crate) request_commit: [u8; 32],
     /// [`pqtlsn_tls::request::template_digest`] of the request this party checked.
@@ -786,6 +822,24 @@ pub fn preprocessing_budget(cfg: &Config) -> (usize, usize) {
             abits += s.circuit.ands + s.circuit.inputs.len() - s.circuit.carried();
         }
     }
+    // A key update: the KeyUpdate record (one keystream block), its tag, and the derivation.
+    if request_supported && cfg.request_split != RequestSplit::Joint {
+        let ku = keyupdate::key_update_inner(false);
+        let more = [
+            request_stage(cfg, &[0; 352], 1, &ku, &vec![ByteClass::Public; ku.len()]),
+            tag_stage(cfg, &[0; 128], 1, &[]),
+            keyupdate::key_update_stage(cfg, &vec![0; 8 * hl]),
+        ];
+        for s in &more {
+            if asymmetric {
+                abits += crate::gtp::abits_for(s);
+            } else {
+                triples += s.circuit.ands;
+                abits += s.circuit.ands + s.circuit.inputs.len() - s.circuit.carried();
+            }
+        }
+        abits += 130 * 3;
+    }
     if asymmetric {
         abits += crate::quicksilver::MASK_BITS;
     }
@@ -836,6 +890,11 @@ impl SessionParty {
             resp_commit: None,
             sats_commitment: None,
             client_keys: None,
+            client_update: None,
+            tail: None,
+            request_records: Vec::new(),
+            flight_len: 0,
+            wire_log: None,
             seq: 0,
             request_commit: [0; 32],
             request_template: None,
@@ -1026,6 +1085,10 @@ impl SessionParty {
         } else {
             self.party.net.recv(0)?
         };
+        if self.party.me() != 0 && self.cfg.relay {
+            let log = self.wire_log.as_ref().ok_or(MpcError::Protocol("a relaying seat without its wire log"))?;
+            log.check_relayed(tag, &mine, self.flight_len)?;
+        }
         let digest = sha3_256_parts(&[b"pqtlsn/relay/", tag, &self.party.sid, &(mine.len() as u64).to_le_bytes(), &mine]);
         self.party.net.send_all(&digest)?;
         let got = self.party.net.recv_all()?;
@@ -1149,6 +1212,7 @@ impl SessionParty {
         let transcript = self.hellos.clone().ok_or(MpcError::Protocol("handshake first"))?;
         let flight = self.relay(b"server-flight", records.map(frame_records).as_deref())?;
         let recs = unframe_records(&flight).ok_or(MpcError::Malformed("relayed flight"))?;
+        self.flight_len = recs.len();
         let verified =
             verify_flight(&self.policy, cfg.suite, &shts, transcript, &recs).map_err(|_| MpcError::Refused("the server flight does not verify"))?;
         let digest = cert_chain_digest(&verified.certificate_chain);
@@ -1178,8 +1242,15 @@ impl SessionParty {
         if recs.iter().any(|r| r.len() < 5 || r[0] != pqtlsn_tls::wire::CONTENT_APPLICATION_DATA) {
             return Err(MpcError::Malformed("a response record is not a protected record"));
         }
+        // A relaying seat: what went up after the client Finished is exactly the agreed request.
+        if self.party.me() != 0 && self.cfg.relay {
+            let log = self.wire_log.as_ref().ok_or(MpcError::Protocol("a relaying seat without its wire log"))?;
+            log.check_request(&self.request_records)?;
+        }
         let c = response_commitment(&recs);
         self.resp_commit = Some(c);
+        // The response is fixed: CATS_1 can no longer change what the server answered.
+        self.hand_over_client_update()?;
         Ok(c)
     }
 
@@ -1232,40 +1303,113 @@ impl SessionParty {
         Ok(sats_commitment)
     }
 
-    /// One application-data record under the client write key.
-    pub fn encrypt_request(&mut self, plaintext: &[u8], private: &[Range<usize>]) -> Result<Vec<u8>> {
+    /// The records of the one request of this session, in order.
+    ///
+    /// Every party checks the template it holds (zeros in the private bytes) against the request
+    /// grammar, which fixes each private byte's class; the circuit enforces the class. Under
+    /// [`RequestSplit::Joint`] the whole request is one record made by the computation. Under a key
+    /// update ([`crate::keyupdate`]): the computation's record of the bytes through
+    /// [`keyupdate::split_point`] (computed by every party from the checked template), the
+    /// computation's `KeyUpdate` record, then the rest sealed by the seats under `CATS_1`, which
+    /// only they hold; seat 1 hands those records to the prover and every party compares digests.
+    /// Nothing follows: a second call is refused.
+    pub fn encrypt_request(&mut self, plaintext: &[u8], private: &[Range<usize>]) -> Result<Vec<Vec<u8>>> {
         let cfg = self.cfg;
         if cfg.suite != CipherSuite::ChaCha20Poly1305Sha256 {
             return Err(MpcError::Protocol("in-MPC record encryption is implemented for TLS_CHACHA20_POLY1305_SHA256 only"));
         }
         let keys = self.client_keys.clone().ok_or(MpcError::Protocol("application keys first"))?;
-        let me = self.party.me();
         // One request per session: a second record would be a second, pipelined request.
         if self.seq != 0 || self.request_template.is_some() {
             return Err(MpcError::Refused("one request per session"));
         }
-        // Every party checks the template it holds (zeros in the private bytes) against the
-        // request grammar, which fixes each private byte's class; the circuit enforces the class.
+        if !split_allowed(&cfg) {
+            return Err(MpcError::Refused("a key-update split needs the two-party mode"));
+        }
         let template = pqtlsn_tls::request::redact(plaintext, private);
         let checked = pqtlsn_tls::request::check_request(&template, private, &self.policy.server_name)
             .map_err(|_| MpcError::Refused("the request template is outside the request grammar"))?;
-        let mut inner = plaintext.to_vec();
-        inner.push(0x17); // TLSInnerPlaintext.type = application_data
-        let mut classes = checked.classes;
-        classes.push(ByteClass::Public);
-        // Seats never see the private bytes: their copy of the plaintext has them zeroed, and
-        // the circuit takes them from the prover's inputs.
-        let stage = request_stage(&cfg, &keys, self.seq, &inner, &classes);
+        let hl = cfg.suite.hash().out_len();
+        let (cats, key_iv) = keys.split_at(8 * hl);
+        let split = match cfg.request_split {
+            RequestSplit::Joint => plaintext.len(),
+            RequestSplit::KeyUpdate { .. } => keyupdate::split_point(&template, private),
+        };
+        // A split with nothing after it is the joint encryption.
+        let ask = match cfg.request_split {
+            RequestSplit::KeyUpdate { ask_server } if split < plaintext.len() => Some(ask_server),
+            _ => None,
+        };
+        let mut records = Vec::new();
+        if split > 0 {
+            // Seats never see the private bytes: their copy of the plaintext has them zeroed, and
+            // the circuit takes them from the prover's inputs.
+            let mut inner = plaintext[..split].to_vec();
+            inner.push(pqtlsn_tls::wire::CONTENT_APPLICATION_DATA);
+            let mut classes = checked.classes[..split].to_vec();
+            classes.push(ByteClass::Public);
+            records.push(self.mpc_record(key_iv, &inner, &classes)?);
+        }
+        if let Some(ask_server) = ask {
+            let inner = keyupdate::key_update_inner(ask_server);
+            records.push(self.mpc_record(key_iv, &inner, &vec![ByteClass::Public; inner.len()])?);
+            let out = self.run_stage(&keyupdate::key_update_stage(&cfg, cats), &[])?;
+            let me = self.party.me();
+            // After the split every byte is public, so the template is the plaintext there.
+            let tail = &template[split..];
+            let tail_records = if me == 0 {
+                unframe_records(&self.party.net.recv(1)?).ok_or(MpcError::Malformed("tail records"))?
+            } else {
+                let cats1 = from_bits(out.outputs[me - 1].as_ref().ok_or(MpcError::Protocol("CATS_1 output"))?);
+                let recs = keyupdate::seal_tail(cfg.suite, &cats1, tail)?;
+                self.client_update = Some(cats1);
+                if me == 1 {
+                    let mut sent = recs.clone();
+                    if self.party.fault == Fault::TailTamper {
+                        sent[0][7] ^= 1;
+                    }
+                    self.party.net.send(0, frame_records(&sent))?;
+                }
+                recs
+            };
+            let digest = keyupdate::tail_digest(&self.party.sid, &tail_records);
+            self.party.net.send_all(&digest)?;
+            let got = self.party.net.recv_all()?;
+            for p in self.party.net.peers() {
+                if got[p] != digest {
+                    return Err(MpcError::Cheat { check: Check::Broadcast, peer: Some(p) });
+                }
+            }
+            for r in &tail_records {
+                self.request_commit = extend_request_commitment(&self.request_commit, r);
+            }
+            if me == 0 {
+                self.tail = Some((tail_records.clone(), tail.to_vec()));
+            }
+            records.extend(tail_records);
+        }
+        self.request_template = Some(pqtlsn_tls::request::template_digest(&pqtlsn_tls::request::encode_template(&template, private)));
+        self.request_records = records.clone();
+        Ok(records)
+    }
+
+    /// One record made by the computation under the client write key: ChaCha20 in a garbled
+    /// stage, Poly1305 on additive shares of the powers of `r`, the tag in a garbled stage.
+    /// `inner` is the TLS inner plaintext as this party holds it (zeros in private bytes at a
+    /// seat).
+    fn mpc_record(&mut self, key_iv: &[Handle], inner: &[u8], classes: &[ByteClass]) -> Result<Vec<u8>> {
+        let cfg = self.cfg;
+        let me = self.party.me();
+        let stage = request_stage(&cfg, key_iv, self.seq, inner, classes);
         let my_r = if me == 0 { None } else { Some(Fe1305::random(&mut self.party.prg)) };
         let inputs: Vec<u8> = match &my_r {
-            None => inner.iter().zip(&classes).filter(|(_, c)| c.is_private()).flat_map(|(b, _)| to_bits(&[*b])).collect(),
+            None => inner.iter().zip(classes).filter(|(_, c)| c.is_private()).flat_map(|(b, _)| to_bits(&[*b])).collect(),
             Some(a) => fe1305_bits(a),
         };
         let out = self.run_stage(&stage, &inputs)?;
         if classes.contains(&ByteClass::Printable) && out.outputs[2].as_deref() != Some(&[1]) {
             return Err(MpcError::Refused("a private request byte is outside its byte class"));
         }
-        self.request_template = Some(pqtlsn_tls::request::template_digest(&pqtlsn_tls::request::encode_template(&template, private)));
         let ct = from_bits(out.outputs[0].as_ref().expect("public ciphertext"));
         let r_share = match my_r {
             Some(a) => a,
@@ -1300,6 +1444,50 @@ impl SessionParty {
         self.request_commit = extend_request_commitment(&self.request_commit, &record);
         Ok(record)
     }
+
+    /// The seats hand `CATS_1` to the prover once the response is committed; the prover checks
+    /// that its tail records open under it to the bytes it asked for.
+    fn hand_over_client_update(&mut self) -> Result<()> {
+        if self.party.me() != 0 {
+            if let Some(mut c) = self.client_update.clone() {
+                if self.party.fault == Fault::WrongClientUpdate {
+                    c[0] ^= 1;
+                }
+                self.party.net.send(0, c)?;
+            }
+            return Ok(());
+        }
+        let Some((records, plain)) = self.tail.take() else { return Ok(()) };
+        let mut agreed: Option<Vec<u8>> = None;
+        for seat in 1..self.party.n() {
+            let c = self.party.net.recv(seat)?;
+            if keyupdate::open_tail(self.cfg.suite, &c, &records).as_deref() != Some(plain.as_slice()) {
+                return Err(MpcError::Cheat { check: Check::PublicInput, peer: Some(seat) });
+            }
+            if agreed.as_ref().is_some_and(|a| *a != c) {
+                return Err(MpcError::Cheat { check: Check::PublicInput, peer: Some(seat) });
+            }
+            agreed = Some(c);
+        }
+        self.client_update = agreed;
+        Ok(())
+    }
+
+    /// [`keyupdate::client_update_commitment`] of `CATS_1`, all zero without a key update (or, at
+    /// the prover, before the response is committed).
+    #[must_use]
+    pub fn client_update_commitment(&self) -> [u8; 32] {
+        self.client_update.as_deref().map(keyupdate::client_update_commitment).unwrap_or_default()
+    }
+}
+
+/// Whether the configuration may split a request at a key update: in the two-party mode, where
+/// the one notary is the only holder of `CATS_1` before the response is committed, or when every
+/// seat relays the connection ([`crate::keyupdate`]: in a quorum without relaying seats, one
+/// corrupt seat could let the prover put bytes on the wire that no other seat sees).
+#[must_use]
+pub fn split_allowed(cfg: &Config) -> bool {
+    cfg.request_split == RequestSplit::Joint || cfg.mode == Mode::TwoParty || cfg.relay
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1356,6 +1544,9 @@ impl Session {
         // releases the secret, the second attests a response forged with it.
         if 2 * t <= seats {
             return Err(MpcError::Protocol("threshold must satisfy 2t > N so that any two quorums share a seat"));
+        }
+        if !split_allowed(&cfg) {
+            return Err(MpcError::Protocol("a key-update request split needs the two-party mode (or relaying seats)"));
         }
         if cfg.engine == Engine::Asymmetric && cfg.mode != Mode::TwoParty {
             return Err(MpcError::Protocol("the asymmetric engine serves the two-party mode only"));
@@ -1548,7 +1739,11 @@ impl HandshakeEngine for Session {
         Self::agree(self.phase("response", |p| p.response((p.party.me() == 0).then_some(records)))?)
     }
 
-    fn encrypt_request(&mut self, plaintext: &[u8], private: &[Range<usize>]) -> Result<Vec<u8>> {
+    fn client_update_secret(&self) -> Option<Vec<u8>> {
+        self.parties[0].client_update.clone()
+    }
+
+    fn encrypt_request(&mut self, plaintext: &[u8], private: &[Range<usize>]) -> Result<Vec<Vec<u8>>> {
         if self.cfg.suite != CipherSuite::ChaCha20Poly1305Sha256 {
             return Err(MpcError::Protocol("in-MPC record encryption is implemented for TLS_CHACHA20_POLY1305_SHA256 only"));
         }

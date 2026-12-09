@@ -93,7 +93,19 @@ pub fn run_against_test_server(
     request: &[u8],
     private: &[std::ops::Range<usize>],
 ) -> (MpcResult<Notarized>, Seen) {
-    let (port, server) = server::serve(pki, engine.group(), engine.suite(), fault);
+    run_shaped(engine, pki, fault, server::Shape::Fixed, request, private)
+}
+
+/// [`run_against_test_server`] with a chosen response shape.
+pub fn run_shaped(
+    engine: &mut dyn HandshakeEngine,
+    pki: server::TestPki,
+    fault: ServerFault,
+    shape: server::Shape,
+    request: &[u8],
+    private: &[std::ops::Range<usize>],
+) -> (MpcResult<Notarized>, Seen) {
+    let (port, server) = server::serve_shaped(pki, engine.group(), engine.suite(), fault, shape);
     let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
     stream.set_read_timeout(Some(std::time::Duration::from_secs(60))).unwrap();
     let r = notarize(engine, &mut stream, HOST, request, private, Timing::default());

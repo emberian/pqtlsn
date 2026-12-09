@@ -60,7 +60,42 @@ pub struct Seen {
     pub client_finished_ok: bool,
     /// `server_application_traffic_secret_0` as the server derived it.
     pub sats: Vec<u8>,
+    /// Client `KeyUpdate` messages followed while reading the request.
+    pub client_updates: usize,
+    /// The application data the server sent, in order.
+    pub response: Vec<u8>,
 }
+
+/// How the server answers a complete request.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Shape {
+    /// `NewSessionTicket`, [`RESPONSE`] in one record, `close_notify`.
+    Fixed,
+    /// `NewSessionTicket`, then a JSON body of `body` bytes, `Transfer-Encoding: chunked` with
+    /// chunks of `chunk` bytes, the HTTP bytes cut into records of `record` bytes; halfway through,
+    /// a server `KeyUpdate` and the rest under the next generation; then `close_notify`.
+    Large { body: usize, chunk: usize, record: usize },
+}
+
+/// The body [`Shape::Large`] sends: deterministic JSON of exactly `len` bytes (`len >= 16`).
+#[must_use]
+pub fn large_body(len: usize) -> Vec<u8> {
+    let mut v = b"{\"text\":\"".to_vec();
+    let fill = len - v.len() - 2;
+    v.extend((0..fill).map(|i| b'a' + (i % 26) as u8));
+    v.extend_from_slice(b"\"}");
+    v
+}
+
+/// Whether `req` holds a whole HTTP/1.1 request: the header section and `Content-Length` bytes.
+fn request_complete(req: &[u8]) -> bool {
+    let Some(end) = req.windows(4).position(|w| w == b"\r\n\r\n") else { return false };
+    let head = String::from_utf8_lossy(&req[..end]).to_ascii_lowercase();
+    let cl = head.lines().find_map(|l| l.strip_prefix("content-length:").and_then(|v| v.trim().parse::<usize>().ok())).unwrap_or(0);
+    req.len() >= end + 4 + cl
+}
+
+const KEY_UPDATE: [u8; 4] = [24, 0, 0, 1];
 
 fn read_record(s: &mut TcpStream) -> std::io::Result<(u8, Vec<u8>)> {
     let mut h = [0u8; 5];
@@ -111,19 +146,32 @@ impl Dir {
 
 /// Serve one connection on a fresh local port. Returns the port and the server thread.
 pub fn serve(pki: TestPki, group: NamedGroup, suite: CipherSuite, fault: ServerFault) -> (u16, JoinHandle<Seen>) {
+    serve_shaped(pki, group, suite, fault, Shape::Fixed)
+}
+
+/// [`serve`] with a chosen response [`Shape`].
+pub fn serve_shaped(pki: TestPki, group: NamedGroup, suite: CipherSuite, fault: ServerFault, shape: Shape) -> (u16, JoinHandle<Seen>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let h = std::thread::spawn(move || {
         let (mut s, _) = listener.accept().unwrap();
         s.set_read_timeout(Some(std::time::Duration::from_secs(120))).unwrap();
         let mut seen = Seen::default();
-        let _ = run(&mut s, &pki, group, suite, fault, &mut seen);
+        let _ = run(&mut s, &pki, group, suite, fault, shape, &mut seen);
         seen
     });
     (port, h)
 }
 
-fn run(s: &mut TcpStream, pki: &TestPki, group: NamedGroup, suite: CipherSuite, fault: ServerFault, seen: &mut Seen) -> std::io::Result<()> {
+fn run(
+    s: &mut TcpStream,
+    pki: &TestPki,
+    group: NamedGroup,
+    suite: CipherSuite,
+    fault: ServerFault,
+    shape: Shape,
+    seen: &mut Seen,
+) -> std::io::Result<()> {
     let mut prg = Prg::from_os();
     let (_, ch) = read_record(s)?;
     let body = parse_handshake_message(&ch, HS_CLIENT_HELLO).unwrap();
@@ -227,13 +275,61 @@ fn run(s: &mut TcpStream, pki: &TestPki, group: NamedGroup, suite: CipherSuite, 
         seen.client_finished_ok = msg == want;
         break;
     }
-    let mut app_in = Dir::new(suite, &cats);
-    let (_, payload) = read_record(s)?;
-    let Some((_, req)) = app_in.open(&payload) else { return Ok(()) };
-    seen.request = req;
-    let mut app_out = Dir::new(suite, &sats);
+    // The request: application data until a whole HTTP request, following client KeyUpdates
+    // (RFC 8446 section 4.6.3: the next record is the first, number 0, of the next generation).
+    let next = |secret: &[u8]| pqtlsn_crypto::kdf::hkdf_expand_label(alg, secret, "traffic upd", b"", alg.out_len());
+    let mut in_secret = cats.clone();
+    let mut app_in = Dir::new(suite, &in_secret);
+    let mut asked = false;
+    while !request_complete(&seen.request) {
+        let (_, payload) = read_record(s)?;
+        let Some((ty, content)) = app_in.open(&payload) else { return Ok(()) };
+        match ty {
+            CONTENT_APPLICATION_DATA => seen.request.extend_from_slice(&content),
+            CONTENT_HANDSHAKE if content.len() == 5 && content[..4] == KEY_UPDATE && content[4] <= 1 => {
+                in_secret = next(&in_secret);
+                app_in = Dir::new(suite, &in_secret);
+                seen.client_updates += 1;
+                asked |= content[4] == 1;
+            }
+            _ => return Ok(()),
+        }
+    }
+    let mut out_secret = sats.clone();
+    let mut app_out = Dir::new(suite, &out_secret);
+    let mut update = |s: &mut TcpStream, app_out: &mut Dir| -> std::io::Result<()> {
+        s.write_all(&app_out.seal(CONTENT_HANDSHAKE, &[24, 0, 0, 1, 0]))?;
+        out_secret = next(&out_secret);
+        *app_out = Dir::new(suite, &out_secret);
+        Ok(())
+    };
     s.write_all(&app_out.seal(CONTENT_HANDSHAKE, &handshake_message(HS_NEW_SESSION_TICKET, &[0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 0x42, 0, 0])))?;
-    s.write_all(&app_out.seal(CONTENT_APPLICATION_DATA, RESPONSE))?;
+    if asked {
+        update(s, &mut app_out)?;
+    }
+    match shape {
+        Shape::Fixed => {
+            s.write_all(&app_out.seal(CONTENT_APPLICATION_DATA, RESPONSE))?;
+            seen.response = RESPONSE.to_vec();
+        }
+        Shape::Large { body, chunk, record } => {
+            let mut http = b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n".to_vec();
+            for c in large_body(body).chunks(chunk) {
+                http.extend_from_slice(format!("{:x}\r\n", c.len()).as_bytes());
+                http.extend_from_slice(c);
+                http.extend_from_slice(b"\r\n");
+            }
+            http.extend_from_slice(b"0\r\n\r\n");
+            let pieces: Vec<&[u8]> = http.chunks(record).collect();
+            for (i, p) in pieces.iter().enumerate() {
+                if i == pieces.len() / 2 {
+                    update(s, &mut app_out)?;
+                }
+                s.write_all(&app_out.seal(CONTENT_APPLICATION_DATA, p))?;
+            }
+            seen.response = http;
+        }
+    }
     s.write_all(&app_out.seal(CONTENT_ALERT, &[1, 0]))?;
     s.flush()?;
     Ok(())

@@ -1,0 +1,288 @@
+//! A client `KeyUpdate` as the boundary between the private and the public part of a request.
+//!
+//! Encrypting a request inside the computation costs one ChaCha20 block, 10,416 AND gates, per
+//! 64 bytes (`session::request_stage`), about 5 kB of garbled tables per plaintext byte. A prompt
+//! of kilobytes is megabytes of tables. Only the credential needs the computation: everything
+//! after it is public to every seat anyway (the seats check the whole request template). So:
+//!
+//! ```text
+//! seq     key        record                                   who encrypts
+//! 0..h    CATS_0     request[0..B]: request line, credential  the computation (as before)
+//! h       CATS_0     KeyUpdate(update_not_requested)          the computation, all public
+//!         CATS_1 = HKDF-Expand-Label(CATS_0, "traffic upd", "", Hl): derived in the computation,
+//!                  opened to the seats only
+//! 0..     CATS_1     request[B..]: the rest, in 2^14-byte records  every seat, in the clear
+//! ```
+//!
+//! RFC 8446 section 4.6.3: a client may send `KeyUpdate` at any time after its `Finished`; the
+//! sender's next records use `application_traffic_secret_(N+1)`, numbered from 0 (section 5.3).
+//! HTTP/1.1 sees one byte stream: the key change is invisible to it. Measured on 2026-12-08 with
+//! OpenSSL 4.1 `s_client` (ChaCha20-Poly1305, `X25519MLKEM768`): `api.anthropic.com`,
+//! `api.openai.com` and `generativelanguage.googleapis.com` each decrypted a header block split by
+//! a client `KeyUpdate` and answered (401 to a dummy key) only after reading the bytes under the
+//! new key; each also answered `update_requested` with its own `KeyUpdate` before the response.
+//!
+//! # Split point
+//!
+//! [`split_point`]: zero if nothing is private; otherwise the end of the header line (its CR LF
+//! included) that holds the last private byte, or, if that byte is in the body, the end of the
+//! last private range. A prover that puts its credential header first pays for the request line
+//! and that one line. Seats compute the split from the template themselves.
+//!
+//! # What opening `CATS_1` reveals
+//!
+//! * Nothing about `CATS_0`, hence nothing about the records before the split: `CATS_1` is
+//!   `HMAC-Hash(CATS_0, info)` for a public `info`, and `CATS_0` is pseudorandom given the
+//!   transcript. Assumption: HMAC is a PRF (Bellare, "New proofs for NMAC and HMAC", Crypto 2006),
+//!   and the TLS 1.3 key-schedule security its analyses establish (Dowling, Fischlin, Günther,
+//!   Stebila, J. Cryptology 2021).
+//! * Nothing about `server_application_traffic_secret_0`, the master secret, or the resumption and
+//!   exporter secrets: those are Derive-Secret outputs of the master secret under other labels
+//!   (RFC 8446 section 7.1); `CATS_1` is a function of `CATS_0` alone. Same assumption.
+//!
+//! # Who can put bytes on the wire after the split (the integrity argument)
+//!
+//! A record under `CATS_1` needs the key derived from it: forging one is breaking the AEAD's
+//! integrity (ChaCha20-Poly1305: INT-CTXT, Procter, ePrint 2014/613; the Poly1305 bound of
+//! RFC 8439). Until the response is committed only the seats hold `CATS_1`, so in the two-party
+//! mode the prover can, at the server, only drop a suffix of the seats' records (the record
+//! numbers in the nonces fix the order): the server then waits for the rest of a body whose
+//! length the public `Content-Length` fixes. That is a denial of service, which a prover can
+//! always cause. Records before the split and the `KeyUpdate` itself are made by the
+//! computation, so the prover cannot move the switch either. A seat signs a request commitment
+//! over records it made or computed itself.
+//!
+//! In the quorum every seat holds `CATS_1`. A prover colluding with **one** seat can then send the
+//! server another tail than the seats signed. Without a relay (a seat on the path, which then reads
+//! the tail on the wire itself) the request's public part is therefore attested only against coalitions that
+//! include no seat; the credential stays private and the response guarantees are unchanged.
+//!
+//! # What the seats and a relying party learn
+//!
+//! The seats see what they saw before: the template (public bytes, holes, classes). They now also
+//! hold `CATS_1`, which opens nothing they have not seen. The seats hand `CATS_1` to the prover
+//! once the response is committed (then it can no longer change what the server answered); a
+//! relying party given it can open the records after the split and compare them with the template.
+//! [`client_update_commitment`] binds it, so no key-commitment property of the AEAD is needed for
+//! that comparison.
+//!
+//! # The response side
+//!
+//! The server decides when its own keys change. With `ask_server` the `KeyUpdate` says
+//! `update_requested`, and the server switches to `SATS_1` before its next application data; the
+//! verifier derives every later generation from the released `SATS_0`
+//! ([`crate::notarize::decrypt_response`]). That gives no privacy boundary inside a response:
+//! `SATS_(N+1)` is a function of `SATS_N`, so the secret that opens the first response record opens
+//! all later ones.
+
+use crate::circuit::Builder;
+use crate::gadgets;
+use crate::garble::{Handle, Output, Stage};
+use crate::session::Config;
+use pqtlsn_crypto::kdf::HashAlg;
+use pqtlsn_crypto::keccak::{sha3_256_parts, sha3_512_parts};
+use pqtlsn_crypto::tls13::CipherSuite;
+use pqtlsn_tls::record::RecordKeys;
+use pqtlsn_tls::wire::CONTENT_APPLICATION_DATA;
+use std::ops::Range;
+
+/// Where a request's plaintext is encrypted.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum RequestSplit {
+    /// Every byte inside the computation under `CATS_0`.
+    #[default]
+    Joint,
+    /// The part through the last private byte inside the computation, then a `KeyUpdate`, then
+    /// the rest by the seats under `CATS_1` (module documentation). `ask_server` sets
+    /// `update_requested`, so the server's response comes under `SATS_1`.
+    KeyUpdate { ask_server: bool },
+}
+
+impl RequestSplit {
+    /// The byte that names the split in configurations and stage identifiers.
+    #[must_use]
+    pub const fn id(self) -> u8 {
+        match self {
+            Self::Joint => 0,
+            Self::KeyUpdate { ask_server: false } => 1,
+            Self::KeyUpdate { ask_server: true } => 2,
+        }
+    }
+
+    #[must_use]
+    pub const fn from_id(id: u8) -> Option<Self> {
+        match id {
+            0 => Some(Self::Joint),
+            1 => Some(Self::KeyUpdate { ask_server: false }),
+            2 => Some(Self::KeyUpdate { ask_server: true }),
+            _ => None,
+        }
+    }
+}
+
+/// The largest content of one record (RFC 8446 section 5.1: `TLSInnerPlaintext` content is at most
+/// `2^14` bytes).
+pub const MAX_RECORD_CONTENT: usize = 1 << 14;
+
+/// The `KeyUpdate` handshake message (RFC 8446 section 4.6.3): type 24, length 1,
+/// `request_update`.
+#[must_use]
+pub const fn key_update_message(ask_server: bool) -> [u8; 5] {
+    [24, 0, 0, 1, ask_server as u8]
+}
+
+/// The TLS inner plaintext of the `KeyUpdate` record: the message, then content type `handshake`.
+#[must_use]
+pub fn key_update_inner(ask_server: bool) -> Vec<u8> {
+    let mut v = key_update_message(ask_server).to_vec();
+    v.push(pqtlsn_tls::wire::CONTENT_HANDSHAKE);
+    v
+}
+
+/// Where the computation's part of `template` ends (module documentation). `private` are the
+/// template's holes; `template` must already have passed `pqtlsn_tls::request::check_request`.
+#[must_use]
+pub fn split_point(template: &[u8], private: &[Range<usize>]) -> usize {
+    let Some(last) = private.iter().map(|r| r.end).max() else { return 0 };
+    let head_end = template.windows(4).position(|w| w == b"\r\n\r\n").map_or(template.len(), |i| i + 4);
+    if last > head_end {
+        return last;
+    }
+    // The CR LF that ends the line holding byte `last - 1`; every line break in the head is
+    // public (the grammar), so the first one at or after `last` is it.
+    template[last..].windows(2).position(|w| w == b"\r\n").map_or(template.len(), |i| last + i + 2)
+}
+
+/// `CATS_(N+1) = HKDF-Expand-Label(CATS_N, "traffic upd", "", Hl)` (RFC 8446 section 7.2).
+#[must_use]
+pub fn next_traffic_secret(alg: HashAlg, secret: &[u8]) -> Vec<u8> {
+    pqtlsn_crypto::kdf::hkdf_expand_label(alg, secret, "traffic upd", b"", alg.out_len())
+}
+
+/// Domain of [`client_update_commitment`].
+pub const CLIENT_UPDATE_DOMAIN: &[u8] = b"pqtlsn/cats1";
+
+/// `SHA3-512("pqtlsn/cats1" || CATS_1)[0..32]`: binds the generation-one client secret, as
+/// [`crate::quorum::sats_commitment`] binds `SATS_0`. All zero means no key update.
+#[must_use]
+pub fn client_update_commitment(cats1: &[u8]) -> [u8; 32] {
+    sha3_512_parts(&[CLIENT_UPDATE_DOMAIN, cats1])[..32].try_into().expect("32 bytes")
+}
+
+/// The records of `tail` under `secret` (generation one), numbered from 0, each at most
+/// [`MAX_RECORD_CONTENT`] bytes of content. Deterministic: every seat computes the same bytes.
+pub fn seal_tail(suite: CipherSuite, secret: &[u8], tail: &[u8]) -> crate::Result<Vec<Vec<u8>>> {
+    let keys = RecordKeys::new(suite, secret);
+    tail.chunks(MAX_RECORD_CONTENT)
+        .enumerate()
+        .map(|(seq, chunk)| {
+            keys.seal(seq as u64, CONTENT_APPLICATION_DATA, chunk).map(|r| r.encode()).map_err(|_| crate::MpcError::Protocol("a tail record"))
+        })
+        .collect()
+}
+
+/// Open `records` as generation-one records numbered from 0 and concatenate their application
+/// data; `None` if any fails or is not application data.
+#[must_use]
+pub fn open_tail(suite: CipherSuite, secret: &[u8], records: &[Vec<u8>]) -> Option<Vec<u8>> {
+    let keys = RecordKeys::new(suite, secret);
+    let mut out = Vec::new();
+    for (seq, raw) in records.iter().enumerate() {
+        let r = pqtlsn_tls::record::parse_record(raw).ok()?;
+        let (content, ty) = keys.open(seq as u64, &r).ok()?;
+        if ty != CONTENT_APPLICATION_DATA {
+            return None;
+        }
+        out.extend_from_slice(&content);
+    }
+    Some(out)
+}
+
+/// The digest every party compares of the tail records it computed or received.
+#[must_use]
+pub fn tail_digest(sid: &[u8; 32], records: &[Vec<u8>]) -> [u8; 32] {
+    let framed = crate::quorum::frame_records(records);
+    sha3_256_parts(&[b"pqtlsn/tail", sid, &framed])
+}
+
+/// From the kept `CATS_0`: `CATS_1`, one private output per seat. One HMAC: four compressions
+/// for SHA-256 (two of them keying the HMAC).
+#[must_use]
+pub fn key_update_stage(cfg: &Config, cats: &[Handle]) -> Stage {
+    let n = cfg.mode.parties();
+    let alg = cfg.suite.hash();
+    let hl = alg.out_len();
+    let mut b = Builder::new();
+    let secret = b.carried(8 * hl);
+    let key = gadgets::hmac_key(&mut b, alg, &secret);
+    let next = gadgets::hkdf_expand_label(&mut b, &key, "traffic upd", b"", hl);
+    let outputs = (1..n).map(|seat| Output { bits: next.clone(), to: vec![seat] }).collect();
+    Stage {
+        id: sha3_256_parts(&[b"pqtlsn/stage/key-update", &cfg.suite.id().to_be_bytes(), &[n as u8]]),
+        circuit: b.finish(),
+        carried: cats.to_vec(),
+        outputs,
+        keep: vec![],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::circuit::Circuit;
+
+    const REQ: &[u8] = b"POST /v1/messages HTTP/1.1\r\nx-api-key: SECRET\r\nHost: notary.test\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+
+    fn range(needle: &[u8]) -> Range<usize> {
+        let s = REQ.windows(needle.len()).position(|w| w == needle).unwrap();
+        s..s + needle.len()
+    }
+
+    #[test]
+    fn the_split_is_the_end_of_the_line_with_the_last_private_byte() {
+        let r = range(b"SECRET");
+        let b = split_point(REQ, std::slice::from_ref(&r));
+        assert_eq!(&REQ[..b], b"POST /v1/messages HTTP/1.1\r\nx-api-key: SECRET\r\n");
+        assert_eq!(split_point(REQ, &[]), 0);
+        // A private body byte: the split is the end of the last private range.
+        let body = REQ.len() - 1..REQ.len();
+        assert_eq!(split_point(REQ, &[r, body]), REQ.len());
+    }
+
+    /// The KeyUpdate stage evaluated in the clear equals RFC 8446's `traffic upd` derivation, for
+    /// both hashes; and the stage gives `CATS_1` to every seat and to nobody else.
+    #[test]
+    fn the_stage_computes_the_rfc_8446_next_generation() {
+        use crate::session::Mode;
+        use pqtlsn_crypto::tls13::NamedGroup;
+        for suite in [CipherSuite::ChaCha20Poly1305Sha256, CipherSuite::Aes256GcmSha384] {
+            let hl = suite.hash().out_len();
+            let secret: Vec<u8> = (0..hl as u8).map(|i| i.wrapping_mul(37) ^ 0x5a).collect();
+            let cfg = Config::new(NamedGroup::MlKem768, suite, Mode::Quorum { seats: 3, threshold: 2 });
+            let st = key_update_stage(&cfg, &vec![0; 8 * hl]);
+            let w = st.circuit.eval(&crate::circuit::bytes_to_bits(&secret));
+            let want = next_traffic_secret(suite.hash(), &secret);
+            assert_eq!(st.outputs.iter().map(|o| o.to.clone()).collect::<Vec<_>>(), vec![vec![1], vec![2], vec![3]]);
+            for o in &st.outputs {
+                let got: Vec<bool> = o.bits.iter().map(|b| Circuit::read(&w, *b)).collect();
+                assert_eq!(crate::circuit::bits_to_bytes(&got), want);
+            }
+            println!("{suite:?}: key-update stage {} AND", st.circuit.ands);
+        }
+    }
+
+    #[test]
+    fn tail_records_round_trip_and_refuse_another_secret() {
+        let suite = CipherSuite::ChaCha20Poly1305Sha256;
+        let s1 = next_traffic_secret(suite.hash(), &[7; 32]);
+        let tail = vec![b'x'; 2 * MAX_RECORD_CONTENT + 5];
+        let recs = seal_tail(suite, &s1, &tail).unwrap();
+        assert_eq!(recs.len(), 3);
+        assert_eq!(open_tail(suite, &s1, &recs).unwrap(), tail);
+        assert!(open_tail(suite, &[7; 32], &recs).is_none());
+        // Reordered records do not open (record numbers are in the nonces).
+        let swapped = vec![recs[1].clone(), recs[0].clone(), recs[2].clone()];
+        assert!(open_tail(suite, &s1, &swapped).is_none());
+        assert_ne!(client_update_commitment(&s1), client_update_commitment(&[7; 32]));
+    }
+}

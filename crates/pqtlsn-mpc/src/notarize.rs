@@ -205,8 +205,13 @@ pub fn notarize(
     let finished_sent = Instant::now();
 
     let sats_commitment = engine.application_keys()?;
-    let request_record = engine.encrypt_request(request, private)?;
-    stream.write_all(&request_record).map_err(io)?;
+    let request_records = engine.encrypt_request(request, private)?;
+    // A server may answer and close before it has read the whole request (an authentication
+    // failure decided from the header section): what it sent is still read below.
+    match stream.write_all(&request_records.concat()) {
+        Err(e) if matches!(e.kind(), ErrorKind::BrokenPipe | ErrorKind::ConnectionReset) => {}
+        r => r.map_err(io)?,
+    }
     let windows = Windows { hello: hello_received - hello_sent, handshake: finished_sent - hello_received, request: Instant::now() - finished_sent };
 
     // The response, as ciphertext, until the server closes or falls silent. Only protected
@@ -249,7 +254,7 @@ pub fn notarize(
         secrets,
         flight,
         flight_records,
-        request_records: vec![request_record],
+        request_records,
         request_template: pqtlsn_tls::request::encode_template(&pqtlsn_tls::request::redact(request, private), private),
         response_records,
         statement,
