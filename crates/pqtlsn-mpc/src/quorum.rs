@@ -20,6 +20,7 @@ use crate::error::{Check, MpcError, Result};
 use crate::party::{commitment, Fault};
 use crate::session::{Engine, SessionParty};
 use crate::shamir;
+use crate::split_hybrid::KeyExchange;
 use pqtlsn_crypto::ct::ct_eq;
 use pqtlsn_crypto::keccak::{sha3_256_parts, sha3_512_parts};
 use pqtlsn_crypto::mldsa;
@@ -230,15 +231,19 @@ pub fn request_commitment(records: &[Vec<u8>]) -> [u8; 32] {
 pub const SIGNED_HEADER_LEN: usize = 37;
 
 /// The byte string a seat signs: the session, the quorum shape, the engine, every seat's share
-/// commitment, and the statement. The seat writes the engine from its own configuration: the two
-/// engines do not give the same guarantee (see [`crate::session::Engine`]), and a verifier that
-/// needs peek resistance reads it with [`SignedMessage::parse`] and refuses [`Engine::Asymmetric`].
+/// commitment, and the statement. The engine byte ([`KeyExchange::engine_byte`]) names the
+/// evaluation core and the key exchange; the seat writes it from its own configuration. The
+/// engines do not give the same guarantee (see [`crate::session::Engine`] and [`crate::split_hybrid`]): a
+/// verifier that needs peek resistance reads it with [`SignedMessage::parse`] and refuses
+/// [`Engine::Asymmetric`], and one that will not rest integrity on X25519 refuses
+/// [`KeyExchange::SplitHybrid`].
 #[must_use]
 pub fn signed_message(
     sid: &[u8; 32],
     seats: usize,
     threshold: usize,
     engine: Engine,
+    key_exchange: KeyExchange,
     share_commitments: &[[u8; 32]],
     statement: &Statement,
 ) -> Vec<u8> {
@@ -246,7 +251,7 @@ pub fn signed_message(
     v.extend_from_slice(sid);
     v.extend_from_slice(&(seats as u16).to_be_bytes());
     v.extend_from_slice(&(threshold as u16).to_be_bytes());
-    v.push(engine.id());
+    v.push(key_exchange.engine_byte(engine));
     for c in share_commitments {
         v.extend_from_slice(c);
     }
@@ -262,6 +267,8 @@ pub struct SignedMessage {
     pub threshold: usize,
     /// The engine, written by each seat from its own configuration.
     pub engine: Engine,
+    /// The key exchange, written in the same byte as the engine.
+    pub key_exchange: KeyExchange,
     pub share_commitments: Vec<[u8; 32]>,
     pub statement: Statement,
 }
@@ -275,21 +282,21 @@ impl SignedMessage {
         }
         let seats = usize::from(u16::from_be_bytes([m[32], m[33]]));
         let threshold = usize::from(u16::from_be_bytes([m[34], m[35]]));
-        let engine = Engine::from_id(m[36]).ok_or(MpcError::Malformed("signed engine"))?;
+        let (engine, key_exchange) = KeyExchange::from_engine_byte(m[36]).ok_or(MpcError::Malformed("signed engine"))?;
         if seats == 0 || threshold == 0 || threshold > seats || m.len() < SIGNED_HEADER_LEN + 32 * seats {
             return Err(bad);
         }
         let end = SIGNED_HEADER_LEN + 32 * seats;
         let share_commitments = m[SIGNED_HEADER_LEN..end].chunks_exact(32).map(|c| c.try_into().unwrap()).collect();
         let statement = Statement::from_bytes(&m[end..])?;
-        let parsed = Self { sid: m[..32].try_into().unwrap(), seats, threshold, engine, share_commitments, statement };
+        let parsed = Self { sid: m[..32].try_into().unwrap(), seats, threshold, engine, key_exchange, share_commitments, statement };
         debug_assert_eq!(parsed.to_bytes(), m);
         Ok(parsed)
     }
 
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
-        signed_message(&self.sid, self.seats, self.threshold, self.engine, &self.share_commitments, &self.statement)
+        signed_message(&self.sid, self.seats, self.threshold, self.engine, self.key_exchange, &self.share_commitments, &self.statement)
     }
 }
 
@@ -390,7 +397,7 @@ impl SessionParty {
         let seat_keys: Vec<Vec<u8>> = self.roster[1..].to_vec();
         if self.party.me() == 0 {
             let statement = statement.ok_or(MpcError::Protocol("the prover names the statement"))?;
-            let message = signed_message(&sid, seats, t, cfg.engine, &commitments, statement);
+            let message = signed_message(&sid, seats, t, cfg.engine, cfg.key_exchange, &commitments, statement);
             self.party.net.send_all(&statement.to_bytes())?;
             // Asymmetric engine: the seat opens its inputs only for a statement it accepts, and
             // signs only after the proof of every garbled stage verifies.
@@ -478,7 +485,7 @@ impl SessionParty {
                 None => acceptable,
             };
             let message = acceptable
-                .then(|| Statement::from_bytes(&stmt_bytes).map(|s| signed_message(&sid, seats, t, cfg.engine, &commitments, &s)))
+                .then(|| Statement::from_bytes(&stmt_bytes).map(|s| signed_message(&sid, seats, t, cfg.engine, cfg.key_exchange, &commitments, &s)))
                 .transpose()?;
             let sig = match &message {
                 Some(m) => {
@@ -558,7 +565,7 @@ mod tests {
         let mut prg = Prg::new(&[1u8; 32], 0);
         let keys: Vec<mldsa::SigningKey> = (0..3).map(|_| mldsa::SigningKey::generate(&mut prg)).collect();
         let pks: Vec<Vec<u8>> = keys.iter().map(mldsa::SigningKey::public_key).collect();
-        let msg = signed_message(&[7; 32], 3, 2, Engine::Authenticated, &[[9; 32]; 3], &s);
+        let msg = signed_message(&[7; 32], 3, 2, Engine::Authenticated, KeyExchange::Shared, &[[9; 32]; 3], &s);
         let r0 = SeatSignature { seat: 0, signature: keys[0].sign(&msg, STATEMENT_CONTEXT, &mut prg) };
         let r2 = SeatSignature { seat: 2, signature: keys[2].sign(&msg, STATEMENT_CONTEXT, &mut prg) };
         // Duplicates, wrong seats and out-of-range seats do not count.
@@ -567,11 +574,11 @@ mod tests {
         assert_eq!(count_valid_signatures(&pks, &msg, &[r0.clone(), r0.clone(), forged, far]), 1);
         assert_eq!(count_valid_signatures(&pks, &msg, &[r0.clone(), r2.clone()]), 2);
         // A signature on another quorum shape or another statement does not count.
-        let other = signed_message(&[7; 32], 3, 1, Engine::Authenticated, &[[9; 32]; 3], &s);
+        let other = signed_message(&[7; 32], 3, 1, Engine::Authenticated, KeyExchange::Shared, &[[9; 32]; 3], &s);
         assert_eq!(count_valid_signatures(&pks, &other, &[r0.clone(), r2.clone()]), 0);
         // Nor does one relabelled to the other engine: a receipt from the asymmetric engine
         // cannot pass for one from the authenticated engine, or the reverse.
-        let relabelled = signed_message(&[7; 32], 3, 2, Engine::Asymmetric, &[[9; 32]; 3], &s);
+        let relabelled = signed_message(&[7; 32], 3, 2, Engine::Asymmetric, KeyExchange::Shared, &[[9; 32]; 3], &s);
         assert_eq!(SignedMessage::parse(&msg).unwrap().engine, Engine::Authenticated);
         assert_eq!(SignedMessage::parse(&relabelled).unwrap().engine, Engine::Asymmetric);
         let parsed = SignedMessage::parse(&msg).unwrap();
@@ -586,6 +593,17 @@ mod tests {
         let mut flipped = msg.clone();
         flipped[SIGNED_HEADER_LEN - 1] = Engine::Asymmetric.id();
         assert_eq!(flipped, relabelled);
+        // A receipt from the split-hybrid key exchange cannot pass for one from the shared key
+        // exchange under either core, or the reverse.
+        for engine in [Engine::Authenticated, Engine::Asymmetric] {
+            let split = signed_message(&[7; 32], 3, 2, engine, KeyExchange::SplitHybrid, &[[9; 32]; 3], &s);
+            let parsed = SignedMessage::parse(&split).unwrap();
+            assert_eq!((parsed.engine, parsed.key_exchange), (engine, KeyExchange::SplitHybrid));
+            assert_eq!(count_valid_signatures(&pks, &split, &[r0.clone(), r2.clone()]), 0);
+        }
+        let mut five = msg.clone();
+        five[SIGNED_HEADER_LEN - 1] = 5;
+        assert!(SignedMessage::parse(&five).is_err());
         assert_eq!(decode_signatures(&encode_signatures(&[r0.clone(), r2.clone()])).unwrap(), vec![r0, r2]);
     }
 

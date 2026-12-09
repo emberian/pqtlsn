@@ -24,7 +24,7 @@ use crate::error::{MpcError, Result};
 use crate::garble::Wires;
 use crate::net::{local_mesh, tcp_net};
 use crate::party::Party;
-use crate::session::{Config, Engine, Mode, Phase, Session, SessionParty};
+use crate::session::{Config, Engine, KeyExchange, Mode, Phase, Session, SessionParty};
 use pqtlsn_crypto::keccak::sha3_256_parts;
 use pqtlsn_crypto::mldsa;
 use pqtlsn_crypto::rng::Prg;
@@ -64,7 +64,7 @@ fn decode_request(b: &[u8]) -> Result<(Vec<u8>, Vec<Range<usize>>)> {
 fn encode_config(cfg: &Config) -> Vec<u8> {
     let mut v = cfg.group.id().to_be_bytes().to_vec();
     v.extend_from_slice(&cfg.suite.id().to_be_bytes());
-    v.push(cfg.engine.id());
+    v.push(cfg.key_exchange.engine_byte(cfg.engine));
     v.extend_from_slice(&(cfg.max_request_len as u32).to_be_bytes());
     v.push(u8::from(cfg.seal_links));
     v.extend_from_slice(&cfg.context);
@@ -79,9 +79,10 @@ fn decode_config(b: &[u8]) -> Result<Config> {
     }
     let group = NamedGroup::from_id(u16::from_be_bytes([b[0], b[1]])).ok_or(bad.clone())?;
     let suite = CipherSuite::from_id(u16::from_be_bytes([b[2], b[3]])).ok_or(bad.clone())?;
-    let engine = Engine::from_id(b[4]).ok_or(bad.clone())?;
+    let (engine, key_exchange) = KeyExchange::from_engine_byte(b[4]).ok_or(bad.clone())?;
     let mut cfg = Config::new(group, suite, Mode::TwoParty);
     cfg.engine = engine;
+    cfg.key_exchange = key_exchange;
     cfg.max_request_len = u32::from_be_bytes(b[5..9].try_into().unwrap()) as usize;
     cfg.seal_links = b[9] == 1;
     cfg.context = b[10..42].try_into().unwrap();
@@ -214,11 +215,15 @@ pub struct NotaryLimits {
     pub provers: Option<Vec<[u8; 32]>>,
     /// Least bucketing parameter `rho` the notary runs the authenticated engine at. Default 40.
     pub min_rho: u32,
+    /// Serve the split-hybrid key exchange ([`crate::split_hybrid`]): the prover then holds the
+    /// ML-KEM half of the shared secret, and what this notary signs rests on X25519 not being
+    /// broken by the prover during the session. Default: no.
+    pub split_hybrid: bool,
 }
 
 impl Default for NotaryLimits {
     fn default() -> Self {
-        Self { max_request_len: (1 << 14) - 1, allow_unsealed: false, provers: None, min_rho: crate::triple::RHO }
+        Self { max_request_len: (1 << 14) - 1, allow_unsealed: false, provers: None, min_rho: crate::triple::RHO, split_hybrid: false }
     }
 }
 
@@ -253,6 +258,10 @@ pub fn serve_notary(mut stream: TcpStream, notary: &NotaryConfig, mut hook: impl
     if !notary.engines.contains(&cfg.engine) {
         write_block(&mut stream, b"engine not served")?;
         return Err(MpcError::Refused("the prover asked for an engine this notary does not serve"));
+    }
+    if cfg.key_exchange == KeyExchange::SplitHybrid && !notary.limits.split_hybrid {
+        write_block(&mut stream, b"key exchange not served")?;
+        return Err(MpcError::Refused("the prover asked for the split-hybrid key exchange, which this notary does not serve"));
     }
     let refusal = if cfg.max_request_len > notary.limits.max_request_len {
         Some((&b"request too long"[..], "the prover asked for more request bytes than this notary preprocesses"))
@@ -375,6 +384,9 @@ mod tests {
         cfg.context = [0xc7; 32];
         let back = decode_config(&encode_config(&cfg)).unwrap();
         assert_eq!((back.group, back.suite, back.engine, back.max_request_len, back.seal_links), (cfg.group, cfg.suite, cfg.engine, 77, true));
+        assert_eq!(back.key_exchange, KeyExchange::Shared);
+        cfg.key_exchange = KeyExchange::SplitHybrid;
+        assert_eq!(decode_config(&encode_config(&cfg)).unwrap().key_exchange, KeyExchange::SplitHybrid);
         assert_eq!(back.context, [0xc7; 32]);
     }
 }

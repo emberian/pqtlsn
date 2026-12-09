@@ -52,6 +52,12 @@ pub enum Fault {
     RelayTamper,
     /// (Prover) skip its own checks of the hellos, so only the seats' checks stand.
     SkipChecks,
+    /// (Split-hybrid key exchange) publish an invalid public half: the prover an encapsulation key
+    /// that fails the FIPS 203 check, the notary a small-order X25519 point.
+    BadPublicHalf,
+    /// (Split-hybrid key exchange) input a half of the shared secret other than the one computed:
+    /// the prover a wrong `K`, the notary a wrong `ss`.
+    WrongKeyHalf,
     /// (Seat 1, key-update split) hand the prover a tail record with one bit flipped.
     TailTamper,
     /// (Seat, key-update split) hand the prover a wrong `CATS_1` after the response commitment.

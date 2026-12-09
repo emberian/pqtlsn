@@ -66,6 +66,13 @@
 //! * freshness beyond the signed time;
 //! * peek resistance under [`Engine::Asymmetric`]: there the prover could have read the response
 //!   before committing to it ([`Verified::peek_resistant`] is false; [`crate::session::Engine`]).
+//!
+//! Under [`KeyExchange::SplitHybrid`] ([`Verified::key_exchange`]; engine bytes 3 and 4) the
+//! first point above holds only if, in addition, X25519 was not broken by the prover during the
+//! session: the prover holds the ML-KEM half of the shared secret, so the notary's X25519 half is
+//! all that keeps the keys from it ([`crate::split_hybrid`], "What a relying party should
+//! conclude"). Privacy of the request and response against the notary then rests on ML-KEM-768
+//! alone.
 
 use crate::error::{MpcError, Result};
 use crate::notarize::{decrypt_response, Notarized};
@@ -74,6 +81,7 @@ use crate::quorum::{
     Statement,
 };
 use crate::session::Engine;
+use crate::split_hybrid::KeyExchange;
 use pqtlsn_crypto::keccak::sha3_256;
 use pqtlsn_tls::flight::check_hellos;
 use pqtlsn_tls::http::{completeness, Completeness};
@@ -104,6 +112,9 @@ pub struct Receipt {
 pub struct Verified {
     pub statement: Statement,
     pub engine: Engine,
+    /// Who held the key-exchange secret ([`crate::split_hybrid`]): what the first attested point
+    /// rests on.
+    pub key_exchange: KeyExchange,
     /// Whether the engine prevents the prover from reading the response before it is committed.
     pub peek_resistant: bool,
     pub seats: usize,
@@ -269,6 +280,7 @@ impl Receipt {
         Ok(Verified {
             statement: st.clone(),
             engine: m.engine,
+            key_exchange: m.key_exchange,
             peek_resistant: m.engine == Engine::Authenticated,
             seats: m.seats,
             threshold: m.threshold,

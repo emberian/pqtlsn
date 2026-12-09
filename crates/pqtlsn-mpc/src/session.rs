@@ -53,6 +53,7 @@ use crate::party::{all_ok, commitment, local_parties, run_all, AsParty, Fault, P
 use crate::quorum::{
     cert_chain_digest, extend_request_commitment, frame_records, response_commitment, unframe_records, Release, ReleaseOutcome, Statement,
 };
+pub use crate::split_hybrid::KeyExchange;
 use pqtlsn_crypto::aead::chacha20_poly1305_mac_data;
 use pqtlsn_crypto::field::{Fe1305, Fe25519};
 use pqtlsn_crypto::keccak::{sha3_256, sha3_256_parts};
@@ -164,6 +165,10 @@ pub struct Config {
     /// 3, `crate::triple::bucket_size`). Default [`crate::triple::RHO`] = 40. The asymmetric
     /// engine does not use triples.
     pub rho: u32,
+    /// Who holds the key-exchange secret: shared among all parties (default), or, for
+    /// `X25519MLKEM768` with two parties, ML-KEM-768 at the prover and X25519 at the notary
+    /// ([`crate::split_hybrid`]). Named in the signed engine byte.
+    pub key_exchange: KeyExchange,
     /// Where request bytes are encrypted ([`crate::keyupdate`]). With a split, `max_request_len`
     /// sizes only the part through the last private byte. The quorum refuses a split until its
     /// seats relay the connection (a seat holding the next generation could otherwise let the
@@ -204,6 +209,7 @@ impl Config {
             keygen: Keygen::Exact,
             context: [0; 32],
             rho: crate::triple::RHO,
+            key_exchange: KeyExchange::Shared,
             request_split: RequestSplit::Joint,
             relay: false,
         }
@@ -246,8 +252,10 @@ impl Config {
 /// }
 /// ```
 pub struct EphemeralKeyShare {
-    mlkem: Option<SecretShare>,
-    x25519: Option<[u8; 32]>,
+    pub(crate) mlkem: Option<SecretShare>,
+    pub(crate) x25519: Option<[u8; 32]>,
+    /// The prover's whole ML-KEM-768 key under [`KeyExchange::SplitHybrid`] (wiped on drop).
+    pub(crate) kem: Option<mlkem::DecapsKey>,
 }
 
 impl Drop for EphemeralKeyShare {
@@ -361,7 +369,7 @@ pub trait HandshakeEngine {
 // Bit plumbing.
 // ---------------------------------------------------------------------------------------------
 
-fn to_bits(bytes: &[u8]) -> Vec<u8> {
+pub(crate) fn to_bits(bytes: &[u8]) -> Vec<u8> {
     bytes.iter().flat_map(|b| (0..8).map(move |i| (b >> i) & 1)).collect()
 }
 
@@ -369,7 +377,7 @@ fn from_bits(bits: &[u8]) -> Vec<u8> {
     bits.chunks(8).map(|c| c.iter().enumerate().fold(0u8, |a, (i, b)| a | ((b & 1) << i))).collect()
 }
 
-fn stage_id(tag: &str, parts: &[&[u8]]) -> [u8; 32] {
+pub(crate) fn stage_id(tag: &str, parts: &[&[u8]]) -> [u8; 32] {
     let mut all: Vec<&[u8]> = vec![b"pqtlsn/stage/", tag.as_bytes()];
     let lens: Vec<[u8; 8]> = parts.iter().map(|p| (p.len() as u64).to_le_bytes()).collect();
     for (p, l) in parts.iter().zip(&lens) {
@@ -395,6 +403,9 @@ fn everyone(n: usize) -> Vec<usize> {
 /// asymmetric engine garbled, before the `ClientHello` ([`SessionParty::garble_ahead`]).
 #[must_use]
 pub fn handshake_stage(cfg: &Config, ek_hash: &[u8; 32]) -> Stage {
+    if cfg.key_exchange == KeyExchange::SplitHybrid {
+        return crate::split_hybrid::handshake_stage(cfg);
+    }
     let n = cfg.mode.parties();
     let alg = cfg.suite.hash();
     let hl = alg.out_len();
@@ -716,9 +727,9 @@ pub struct SessionParty {
     pub(crate) policy: FlightPolicy,
     pub(crate) key: Option<EphemeralKeyShare>,
     pub(crate) key_generated: bool,
-    ek_hash: [u8; 32],
+    pub(crate) ek_hash: [u8; 32],
     /// The joint client `key_share`, as this party computed it at key generation.
-    client_share: Vec<u8>,
+    pub(crate) client_share: Vec<u8>,
     /// `ClientHello || ServerHello`, checked by this party.
     hellos: Option<Vec<u8>>,
     /// `Hash(ClientHello || ServerHello)` of the hellos this party checked.
@@ -809,7 +820,7 @@ pub fn preprocessing_budget(cfg: &Config) -> (usize, usize) {
     let asymmetric = cfg.engine == Engine::Asymmetric;
     let (mut abits, mut triples) = (0usize, 0usize);
     for (i, s) in stages.iter().enumerate() {
-        if i == 0 && cfg.keygen != Keygen::Exact {
+        if i == 0 && (cfg.keygen != Keygen::Exact || cfg.key_exchange == KeyExchange::SplitHybrid) {
             continue;
         }
         if i >= 3 && !request_supported {
@@ -843,7 +854,7 @@ pub fn preprocessing_budget(cfg: &Config) -> (usize, usize) {
     if asymmetric {
         abits += crate::quicksilver::MASK_BITS;
     }
-    if cfg.group.has_x25519() {
+    if cfg.group.has_x25519() && cfg.key_exchange == KeyExchange::Shared {
         abits += 255 * (4 * (n - 1) - 1);
     }
     if request_supported {
@@ -977,6 +988,9 @@ impl SessionParty {
         if self.key_generated {
             return Err(MpcError::Protocol("the client key share was already generated"));
         }
+        if self.cfg.key_exchange == KeyExchange::SplitHybrid {
+            return self.split_keygen();
+        }
         let params = self.cfg.params();
         let hybrid = self.cfg.group.has_x25519();
         let rho = self.party.coin()?;
@@ -1030,7 +1044,7 @@ impl SessionParty {
         if let Some(x) = sum {
             share.extend_from_slice(&x.to_montgomery_u().to_bytes_le());
         }
-        self.key = Some(EphemeralKeyShare { mlkem: Some(secret), x25519: scalar });
+        self.key = Some(EphemeralKeyShare { mlkem: Some(secret), x25519: scalar, kem: None });
         self.key_generated = true;
         self.client_share = share.clone();
         Ok(share)
@@ -1112,6 +1126,45 @@ impl SessionParty {
         Ok(mine)
     }
 
+    /// The handshake stage inputs under the shared key exchange: this party's share of the
+    /// decapsulation (`DecLin`, rounded locally), its share of the X25519 u-coordinate for the
+    /// hybrid group (ECtF), and the transcript hash (seats). Consumes the key share.
+    fn shared_inputs(&mut self, key: EphemeralKeyShare, server_share: &[u8], hello_hash: &[u8]) -> Result<Vec<u8>> {
+        let cfg = self.cfg;
+        let ct_len = cfg.params().ct_len();
+        let me = self.party.me();
+        let mut dec = key.decapsulate(&server_share[..ct_len], me == 0)?;
+        let mut inputs: Vec<u8> = Vec::with_capacity(256 * 12 + 255);
+        // Each party rounds its own share locally (see `gadgets::mlkem_decode_rounded`).
+        let width = gadgets::decode_rounding_bits(cfg.mode.parties());
+        for c in dec.w.iter() {
+            let (v, bits) = match width {
+                Some(k) => (gadgets::round_share(k, *c), k),
+                None => (*c, 12),
+            };
+            inputs.extend((0..bits).map(|k| ((v >> k) & 1) as u8));
+        }
+        if cfg.group.has_x25519() {
+            let mut u_bytes: [u8; 32] = server_share[ct_len..].try_into().unwrap();
+            u_bytes[31] &= 0x7f; // RFC 7748: the top bit of a u-coordinate is ignored
+            let peer = WeiPoint::from_montgomery_u(&Fe25519::from_bytes_le(&u_bytes))
+                .ok_or(MpcError::Malformed("server X25519 share is not on the curve"))?;
+            if peer.is_low_order() {
+                return Err(MpcError::Malformed("server X25519 share has small order"));
+            }
+            let mut scalar = dec.x25519.take().ok_or(MpcError::Protocol("missing X25519 share"))?;
+            let point = peer.mul(&scalar).ok_or(MpcError::Protocol("zero X25519 product"))?;
+            scalar.zeroize();
+            let mut share = self.party.ectf(&point)?;
+            if me == 0 {
+                share = share.sub(&wei25519::delta()); // Weierstrass x to Montgomery u
+            }
+            inputs.extend((0..255).map(|i| u8::from(share.bit(i))));
+        }
+        inputs.extend(transcript_bits(me, hello_hash));
+        Ok(inputs)
+    }
+
     /// Hello binding, decapsulation and the handshake key schedule; opens CHTS and SHTS. The key
     /// share is consumed first, so any failure below leaves nothing that could decapsulate again.
     pub fn handshake(&mut self, hellos: Option<(&[u8], &[u8])>) -> Result<HandshakeSecrets> {
@@ -1157,37 +1210,11 @@ impl SessionParty {
             return Err(MpcError::Malformed("server key share length"));
         }
         let hello_hash = cfg.suite.hash().hash(&transcript);
-        let ct_len = cfg.params().ct_len();
-        let me = self.party.me();
-        let mut dec = key.decapsulate(&server_share[..ct_len], me == 0)?;
-        let mut inputs: Vec<u8> = Vec::with_capacity(256 * 12 + 255);
-        // Each party rounds its own share locally (see `gadgets::mlkem_decode_rounded`).
-        let width = gadgets::decode_rounding_bits(cfg.mode.parties());
-        for c in dec.w.iter() {
-            let (v, bits) = match width {
-                Some(k) => (gadgets::round_share(k, *c), k),
-                None => (*c, 12),
-            };
-            inputs.extend((0..bits).map(|k| ((v >> k) & 1) as u8));
-        }
-        if cfg.group.has_x25519() {
-            let mut u_bytes: [u8; 32] = server_share[ct_len..].try_into().unwrap();
-            u_bytes[31] &= 0x7f; // RFC 7748: the top bit of a u-coordinate is ignored
-            let peer = WeiPoint::from_montgomery_u(&Fe25519::from_bytes_le(&u_bytes))
-                .ok_or(MpcError::Malformed("server X25519 share is not on the curve"))?;
-            if peer.is_low_order() {
-                return Err(MpcError::Malformed("server X25519 share has small order"));
-            }
-            let mut scalar = dec.x25519.take().ok_or(MpcError::Protocol("missing X25519 share"))?;
-            let point = peer.mul(&scalar).ok_or(MpcError::Protocol("zero X25519 product"))?;
-            scalar.zeroize();
-            let mut share = self.party.ectf(&point)?;
-            if me == 0 {
-                share = share.sub(&wei25519::delta()); // Weierstrass x to Montgomery u
-            }
-            inputs.extend((0..255).map(|i| u8::from(share.bit(i))));
-        }
-        inputs.extend(transcript_bits(me, &hello_hash));
+        let mut inputs = if cfg.key_exchange == KeyExchange::SplitHybrid {
+            self.split_inputs(key, &server_share, &hello_hash)?
+        } else {
+            self.shared_inputs(key, &server_share, &hello_hash)?
+        };
         let out = match (self.ahead.handshake_id.take(), self.gtp.as_mut()) {
             (Some(id), Some(g)) => g.run_pregarbled(&mut self.party, &id, &inputs),
             _ => {
@@ -1563,6 +1590,7 @@ impl Session {
         if cfg.engine == Engine::Asymmetric && cfg.mode != Mode::TwoParty {
             return Err(MpcError::Protocol("the asymmetric engine serves the two-party mode only"));
         }
+        crate::split_hybrid::check_config(&cfg)?;
         let (parties, stats) = local_parties(n);
         let identities: Vec<mldsa::SigningKey> = (0..n).map(|_| mldsa::SigningKey::generate(&mut Prg::from_os())).collect();
         let roster: Vec<Vec<u8>> = identities.iter().map(mldsa::SigningKey::public_key).collect();
@@ -1653,13 +1681,14 @@ impl Session {
     #[must_use]
     pub fn report(&self) -> String {
         let mut s = format!(
-            "group 0x{:04x} suite 0x{:04x} parties {} (seats {}, threshold {}) engine {:?} sealed links: {}\n",
+            "group 0x{:04x} suite 0x{:04x} parties {} (seats {}, threshold {}) engine {:?} key exchange {:?} sealed links: {}\n",
             self.cfg.group.id(),
             self.cfg.suite.id(),
             self.cfg.mode.parties(),
             self.cfg.mode.seats(),
             self.cfg.mode.threshold(),
             self.cfg.engine,
+            self.cfg.key_exchange,
             self.cfg.seal_links
         );
         s.push_str("  phase               wall ms        bytes   rounds\n");

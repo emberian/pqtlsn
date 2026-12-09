@@ -7,7 +7,7 @@ use pqtlsn_crypto::tls13::{CipherSuite, NamedGroup};
 use pqtlsn_mpc::clear::ClearEngine;
 use pqtlsn_mpc::notarize::{notarize as mpc_notarize, Notarized, Timing};
 use pqtlsn_mpc::receipt::{Receipt, Verified};
-use pqtlsn_mpc::session::{Config, Engine, Mode, Session};
+use pqtlsn_mpc::session::{Config, Engine, KeyExchange, Mode, Session};
 use pqtlsn_tls::flight::FlightPolicy;
 
 #[derive(Parser)]
@@ -67,6 +67,12 @@ enum Commands {
         disclose_response: bool,
         #[arg(long, default_value = "authenticated")]
         engine: EngineChoice,
+        /// Split the X25519MLKEM768 key exchange instead of sharing it: this prover alone holds
+        /// the ML-KEM-768 key, the notary alone the X25519 scalar, and only the key schedule is
+        /// computed jointly. Privacy against the notary then rests on ML-KEM alone; the receipt
+        /// says its integrity rests on X25519 during the session (`pqtlsn_mpc::split_hybrid`).
+        #[arg(long)]
+        split_hybrid: bool,
         /// Where to write the receipt (its byte format is `pqtlsn_mpc::receipt`).
         #[arg(long, default_value = "receipt.pqtlsn")]
         out: String,
@@ -83,6 +89,10 @@ enum Commands {
         /// Engines to serve (repeatable); default both.
         #[arg(long)]
         engine: Vec<EngineChoice>,
+        /// Also serve the split-hybrid key exchange (`notarize-2pc --split-hybrid`): what this
+        /// notary signs for it rests on X25519 not being broken by the prover during the session.
+        #[arg(long)]
+        serve_split_hybrid: bool,
         /// Stop after this many sessions.
         #[arg(long)]
         sessions: Option<usize>,
@@ -261,12 +271,19 @@ fn notarize(
     choice: GroupChoice,
     disclose_response: bool,
     engine: Engine,
+    key_exchange: KeyExchange,
     notary: Option<&str>,
     out: &str,
 ) -> Result<(), String> {
     let url = parse_https_url(url_text)?;
     let headers = parse_headers(raw_headers)?;
-    let group = choose_group(&url, choice)?;
+    let group = match key_exchange {
+        KeyExchange::Shared => choose_group(&url, choice)?,
+        KeyExchange::SplitHybrid if matches!(choice, GroupChoice::Pure) => {
+            return Err("--split-hybrid needs the hybrid group X25519MLKEM768".into());
+        }
+        KeyExchange::SplitHybrid => NamedGroup::X25519MlKem768,
+    };
     let request = pqtlsn_tls::http::build_get_request(&url.host, &url.path, &headers).map_err(|e| e.to_string())?;
     let private = header_value_ranges(&request, redact_headers);
     if private.len() != redact_headers.len() {
@@ -276,6 +293,7 @@ fn notarize(
     let mut cfg = Config::new(group, CipherSuite::ChaCha20Poly1305Sha256, mode);
     cfg.max_request_len = request.len();
     cfg.engine = engine;
+    cfg.key_exchange = key_exchange;
     let started = std::time::Instant::now();
     let policy = FlightPolicy::web(url.host.clone(), now_unix());
     let mut session = match notary {
@@ -310,6 +328,7 @@ fn render(v: &Verified) -> serde_json::Value {
         "group": format!("{} ({:#06x})", st.group.name(), st.group.id()),
         "cipher_suite": format!("{} ({:#06x})", st.suite.name(), st.suite.id()),
         "engine": format!("{:?}", v.engine),
+        "key_exchange": format!("{:?}", v.key_exchange),
         "peek_resistant": v.peek_resistant,
         "seats": v.seats,
         "threshold": v.threshold,
@@ -333,7 +352,7 @@ fn render(v: &Verified) -> serde_json::Value {
     out
 }
 
-fn notary_serve(listen: &str, engines: &[EngineChoice], sessions: Option<usize>) -> Result<(), String> {
+fn notary_serve(listen: &str, engines: &[EngineChoice], split_hybrid: bool, sessions: Option<usize>) -> Result<(), String> {
     use pqtlsn_mpc::remote::{serve_notary, NotaryConfig};
     let engines: Vec<Engine> =
         if engines.is_empty() { vec![Engine::Authenticated, Engine::Asymmetric] } else { engines.iter().map(|e| e.engine()).collect() };
@@ -343,7 +362,7 @@ fn notary_serve(listen: &str, engines: &[EngineChoice], sessions: Option<usize>)
         policy: Box::new(|name| Some(FlightPolicy::web(name.to_string(), now_unix()))),
         engines,
         identity_seed: seed,
-        limits: pqtlsn_mpc::remote::NotaryLimits::default(),
+        limits: pqtlsn_mpc::remote::NotaryLimits { split_hybrid, ..Default::default() },
     };
     eprintln!("notary key (ML-DSA-87) sha3-256: {}", hex::encode(pqtlsn_crypto::keccak::sha3_256(&notary.public_key())));
     let listener = std::net::TcpListener::bind(listen).map_err(|e| e.to_string())?;
@@ -370,8 +389,9 @@ fn notary_serve(listen: &str, engines: &[EngineChoice], sessions: Option<usize>)
         });
         match r {
             Ok(rep) => eprintln!(
-                "session served ({:?}, group {:#06x}): online {:.1} ms, {} B sent, waiting {:.1} ms; signed: {}; {:.2} s",
+                "session served ({:?}, {:?}, group {:#06x}): online {:.1} ms, {} B sent, waiting {:.1} ms; signed: {}; {:.2} s",
                 rep.cfg.engine,
+                rep.cfg.key_exchange,
                 rep.cfg.group.id(),
                 online.0,
                 online.1,
@@ -421,13 +441,24 @@ fn main() {
     let cli = Cli::parse();
     let result = match cli.command {
         Commands::Probe { host_port } => probe(&host_port),
-        Commands::NotaryServe { listen, engine, sessions } => notary_serve(&listen, &engine, sessions),
-        Commands::Notarize2pc { url, redact_header, headers, group, disclose_response, engine, notary, out } => {
-            notarize(&url, 1, 1, &redact_header, &headers, group, disclose_response, engine.engine(), notary.as_deref(), &out)
+        Commands::NotaryServe { listen, engine, serve_split_hybrid, sessions } => notary_serve(&listen, &engine, serve_split_hybrid, sessions),
+        Commands::Notarize2pc { url, redact_header, headers, group, disclose_response, engine, split_hybrid, notary, out } => {
+            let kx = if split_hybrid { KeyExchange::SplitHybrid } else { KeyExchange::Shared };
+            notarize(&url, 1, 1, &redact_header, &headers, group, disclose_response, engine.engine(), kx, notary.as_deref(), &out)
         }
-        Commands::NotarizeQuorum { t, n, url, redact_header, headers, group, disclose_response, out } => {
-            notarize(&url, usize::from(n), usize::from(t), &redact_header, &headers, group, disclose_response, Engine::Authenticated, None, &out)
-        }
+        Commands::NotarizeQuorum { t, n, url, redact_header, headers, group, disclose_response, out } => notarize(
+            &url,
+            usize::from(n),
+            usize::from(t),
+            &redact_header,
+            &headers,
+            group,
+            disclose_response,
+            Engine::Authenticated,
+            KeyExchange::Shared,
+            None,
+            &out,
+        ),
         Commands::Verify { receipt, pins } => verify(&receipt, &pins),
     };
     if let Err(e) = result {

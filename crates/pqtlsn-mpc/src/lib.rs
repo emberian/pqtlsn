@@ -5,8 +5,10 @@
 //!
 //! * [`Session`] (all parties in this process) or [`remote::connect_prover`] /
 //!   [`remote::serve_notary`] (prover and notary in two processes over TCP), configured by a
-//!   [`Config`]: group, suite, [`Mode`], and [`Engine`] (authenticated garbling, or the lighter
-//!   asymmetric garble-then-prove engine that is not peek resistant).
+//!   [`Config`]: group, suite, [`Mode`], [`Engine`] (authenticated garbling, or the lighter
+//!   asymmetric garble-then-prove engine that is not peek resistant), and [`KeyExchange`] (the
+//!   key-exchange secret shared among all parties, or for `X25519MLKEM768` with two parties split:
+//!   ML-KEM-768 at the prover, X25519 at the notary, [`split_hybrid`]).
 //! * [`notarize()`]: drive any [`HandshakeEngine`] through one connection to a real server.
 //!   [`ClearEngine`] is one ordinary client behind the same trait (probing, reference).
 //! * [`Receipt`]: what the seats signed and what a third party checks ([`Receipt::verify`]), with
@@ -40,7 +42,7 @@ pub use error::{MpcError, Result};
 pub use notarize::{notarize, Notarized, Timing};
 pub use quorum::Statement;
 pub use receipt::{Receipt, Verified};
-pub use session::{Config, Engine, HandshakeEngine, Mode, Session};
+pub use session::{Config, Engine, HandshakeEngine, KeyExchange, Mode, Session};
 
 pub mod abit;
 pub mod arith;
@@ -63,6 +65,7 @@ pub mod relay;
 pub mod remote;
 pub mod session;
 pub mod shamir;
+pub mod split_hybrid;
 pub mod threehalves;
 pub mod triple;
 pub mod xorand;
