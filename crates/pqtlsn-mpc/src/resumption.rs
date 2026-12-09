@@ -690,9 +690,27 @@ pub fn preprocessing_budget(cfg: &Config) -> (usize, usize) {
 // [`crate::session::Engine::Resumption`]).
 // ---------------------------------------------------------------------------------------------
 
+/// A deliberate deviation, for tests that show the other party refusing. Injected only with
+/// [`crate::session::SessionParty::inject_resumption_cheat`], under `cfg(test)` or the
+/// `fault-injection` feature.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Cheat {
+    #[default]
+    None,
+    /// (Prover) commit to the handshake stage's attested relation a transcript hash other than
+    /// the one its inner digests were computed from.
+    WrongAttestedHash,
+    /// (Prover) feed the `"derived"` inner digest in the `CHTS` slot, the gap of the paper's
+    /// section 5.5: it receives the master secret's salt in place of `CHTS`.
+    DerivedDigest,
+    /// (Notary) hand the prover a wrong `Sa(hs)`.
+    WrongInnerState,
+}
+
 /// One party's state in the resumption engine.
 #[derive(Default)]
 pub(crate) struct PartyState {
+    pub(crate) cheat: Cheat,
     /// Notary: its ticket, until the handshake consumes it.
     ticket: Option<Ticket>,
     /// Notary: the resumed connection's key, until its one decapsulation.
@@ -710,6 +728,16 @@ pub(crate) struct PartyState {
     /// Ids of the two stages garbled ahead.
     handshake_id: Option<[u8; 32]>,
     application_id: Option<[u8; 32]>,
+}
+
+impl crate::session::SessionParty {
+    /// Make this party deviate as `cheat` says (resumption engine). For tests.
+    #[cfg(any(test, feature = "fault-injection"))]
+    pub fn inject_resumption_cheat(&mut self, cheat: Cheat) {
+        if let Some(st) = self.resumption.as_mut() {
+            st.cheat = cheat;
+        }
+    }
 }
 
 fn bits_of(bytes: &[u8]) -> Vec<u8> {
@@ -831,7 +859,11 @@ pub(crate) fn handshake(p: &mut crate::session::SessionParty, hellos: Option<(&[
         let ms = Zeroizing::new(tls13::master_secret(alg, &hs));
         let (msa, msb) = hmac_states::key_states(&ms);
         state(p)?.ms_states = Some(Zeroizing::new((hmac_states::state_bytes(&msa), hmac_states::state_bytes(&msb))));
-        p.party.net.send(PROVER, sa.to_vec())?;
+        let mut sent = sa;
+        if state(p)?.cheat == Cheat::WrongInnerState {
+            sent[0] ^= 1;
+        }
+        p.party.net.send(PROVER, sent.to_vec())?;
         let mut inputs = bits_of(&*sb);
         let out = run(p, id, handshake_stage, &inputs);
         inputs.zeroize();
@@ -846,15 +878,25 @@ pub(crate) fn handshake(p: &mut crate::session::SessionParty, hellos: Option<(&[
     p.party.net.send(NOTARY, binding.server_share.clone())?;
     let h1 = alg.hash(&binding.transcript);
     let sa: [u8; 32] = p.party.net.recv(NOTARY)?.try_into().map_err(|_| MpcError::Malformed("Sa(hs)"))?;
+    let cheat = state(p)?.cheat;
     let mut d = native_inner_digest(&sa, HANDSHAKE_LABELS[0], &h1).to_vec();
     d.extend_from_slice(&native_inner_digest(&sa, HANDSHAKE_LABELS[1], &h1));
+    if cheat == Cheat::DerivedDigest {
+        let mut derived = hkdf_label(32, "derived", &alg.hash(b""));
+        derived.push(1);
+        d[..32].copy_from_slice(&hmac_states::inner(&hmac_states::state_from_bytes(&sa), &derived));
+    }
     let mut inputs = bits_of(&d);
     let out = run(p, id, handshake_stage, &inputs);
     inputs.zeroize();
     d.zeroize();
     let out = out?;
     let attest = attest_stage("resumption/attest-handshake", HANDSHAKE_LABELS, &sa, &out.kept);
-    p.gtp.as_mut().expect("checked").attest(&mut p.party, &attest, &bits_of(&h1))?;
+    let mut committed = h1.clone();
+    if cheat == Cheat::WrongAttestedHash {
+        committed[0] ^= 1;
+    }
+    p.gtp.as_mut().expect("checked").attest(&mut p.party, &attest, &bits_of(&committed))?;
     let secrets = bytes_of(out.outputs[0].as_ref().ok_or(MpcError::Protocol("handshake secrets"))?);
     let (chts, shts) = secrets.split_at(alg.out_len());
     let hs = crate::session::HandshakeSecrets { client: chts.to_vec(), server: shts.to_vec() };

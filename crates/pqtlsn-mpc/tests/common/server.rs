@@ -173,11 +173,31 @@ fn run(
     seen: &mut Seen,
 ) -> std::io::Result<()> {
     let mut prg = Prg::from_os();
+    let (transcript, chts, ms) = full_handshake(s, pki, group, suite, fault, &mut prg)?;
+    let alg = suite.hash();
+    let (cats, sats) = tls13::application_traffic_secrets(alg, &ms, &alg.hash(&transcript));
+    seen.sats = sats.clone();
+    if client_finished(s, suite, &chts, &transcript, seen)?.is_none() {
+        return Ok(());
+    }
+    respond(s, suite, &cats, &sats, shape, seen)
+}
+
+/// A full handshake through the server `Finished`: returns `ClientHello .. server Finished`, the
+/// client handshake traffic secret and the master secret.
+fn full_handshake(
+    s: &mut TcpStream,
+    pki: &TestPki,
+    group: NamedGroup,
+    suite: CipherSuite,
+    fault: ServerFault,
+    prg: &mut Prg,
+) -> std::io::Result<(Vec<u8>, Vec<u8>, Vec<u8>)> {
     let (_, ch) = read_record(s)?;
     let body = parse_handshake_message(&ch, HS_CLIENT_HELLO).unwrap();
     let hello = parse_client_hello_body(body).unwrap();
     let share = hello.key_shares().unwrap()[0].1.clone();
-    let kx = super::server_key_exchange(group, &share, &mut prg);
+    let kx = super::server_key_exchange(group, &share, prg);
 
     let mut sh_body = vec![3, 3];
     sh_body.extend_from_slice(&prg.seed());
@@ -261,24 +281,34 @@ fn run(
         s.write_all(&out.seal(CONTENT_HANDSHAKE, &flight[split..]))?;
     }
 
-    let mut cin = Dir::new(suite, &chts);
-    let ms = tls13::master_secret(alg, &hs);
-    let (cats, sats) = tls13::application_traffic_secrets(alg, &ms, &alg.hash(&transcript));
-    seen.sats = sats.clone();
+    Ok((transcript, chts, tls13::master_secret(alg, &hs)))
+}
+
+/// Read the client `Finished` (over `transcript`, through the server `Finished`); returns it if it
+/// decrypted, and records whether it verified.
+fn client_finished(s: &mut TcpStream, suite: CipherSuite, chts: &[u8], transcript: &[u8], seen: &mut Seen) -> std::io::Result<Option<Vec<u8>>> {
+    let alg = suite.hash();
+    let mut cin = Dir::new(suite, chts);
     loop {
         let (ty, payload) = read_record(s)?;
         if ty == CONTENT_CHANGE_CIPHER_SPEC {
             continue;
         }
-        let Some((_, msg)) = cin.open(&payload) else { return Ok(()) };
-        let want = handshake_message(HS_FINISHED, &tls13::finished_verify_data(alg, &chts, &alg.hash(&transcript)));
+        let Some((_, msg)) = cin.open(&payload) else { return Ok(None) };
+        let want = handshake_message(HS_FINISHED, &tls13::finished_verify_data(alg, chts, &alg.hash(transcript)));
         seen.client_finished_ok = msg == want;
-        break;
+        return Ok(Some(msg));
     }
+}
+
+/// The request under `cats` (following client `KeyUpdate`s), then the response under `sats` in
+/// `shape`, then `close_notify`.
+fn respond(s: &mut TcpStream, suite: CipherSuite, cats: &[u8], sats: &[u8], shape: Shape, seen: &mut Seen) -> std::io::Result<()> {
+    let alg = suite.hash();
     // The request: application data until a whole HTTP request, following client KeyUpdates
     // (RFC 8446 section 4.6.3: the next record is the first, number 0, of the next generation).
     let next = |secret: &[u8]| pqtlsn_crypto::kdf::hkdf_expand_label(alg, secret, "traffic upd", b"", alg.out_len());
-    let mut in_secret = cats.clone();
+    let mut in_secret = cats.to_vec();
     let mut app_in = Dir::new(suite, &in_secret);
     let mut asked = false;
     while !request_complete(&seen.request) {
@@ -295,7 +325,7 @@ fn run(
             _ => return Ok(()),
         }
     }
-    let mut out_secret = sats.clone();
+    let mut out_secret = sats.to_vec();
     let mut app_out = Dir::new(suite, &out_secret);
     let mut update = |s: &mut TcpStream, app_out: &mut Dir| -> std::io::Result<()> {
         s.write_all(&app_out.seal(CONTENT_HANDSHAKE, &[24, 0, 0, 1, 0]))?;
@@ -333,4 +363,155 @@ fn run(
     s.write_all(&app_out.seal(CONTENT_ALERT, &[1, 0]))?;
     s.flush()?;
     Ok(())
+}
+
+/// A deliberate misbehaviour of the resumption server ([`serve_resumption`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ResumeFault {
+    None,
+    /// The ticket connection completes but no `NewSessionTicket` is sent.
+    NoTicket,
+    /// The second connection ignores the PSK and answers as a full handshake does.
+    FullHandshake,
+    /// The resumed server `Finished` is wrong.
+    BadFinished,
+}
+
+/// What the resumption server saw on its two connections.
+#[derive(Debug, Default)]
+pub struct Resumed {
+    /// The ticket connection.
+    pub ticket: Seen,
+    /// The resumed connection (`sats` there is the resumed `SATS_0`).
+    pub resumed: Seen,
+    /// Whether the resumed `ClientHello` offered the issued ticket with a binder that verified.
+    pub binder_ok: bool,
+}
+
+/// Serve two connections on a fresh local port: a full handshake that issues a real
+/// `NewSessionTicket` (RFC 8446 section 4.6.1), then a `psk_dhe_ke` resumption of that ticket
+/// (binder checked; `EncryptedExtensions` and `Finished`, no certificate), with the request and
+/// [`RESPONSE`] as [`serve`] answers them.
+pub fn serve_resumption(pki: TestPki, group: NamedGroup, suite: CipherSuite, fault: ResumeFault) -> (u16, JoinHandle<Resumed>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let h = std::thread::spawn(move || {
+        let mut r = Resumed::default();
+        let mut prg = Prg::from_os();
+        let (mut s, _) = listener.accept().unwrap();
+        s.set_read_timeout(Some(std::time::Duration::from_secs(120))).unwrap();
+        let ticket = issue_ticket(&mut s, &pki, group, suite, fault, &mut prg, &mut r.ticket).ok().flatten();
+        drop(s);
+        let (mut s, _) = listener.accept().unwrap();
+        s.set_read_timeout(Some(std::time::Duration::from_secs(120))).unwrap();
+        if let Some(t) = ticket {
+            let _ = resume(&mut s, group, suite, fault, &t, &mut prg, &mut r);
+        }
+        r
+    });
+    (port, h)
+}
+
+/// The ticket connection: a full handshake, the client `Finished`, then one ticket under
+/// `SATS_0`; returns `(ticket, psk)`.
+fn issue_ticket(
+    s: &mut TcpStream,
+    pki: &TestPki,
+    group: NamedGroup,
+    suite: CipherSuite,
+    fault: ResumeFault,
+    prg: &mut Prg,
+    seen: &mut Seen,
+) -> std::io::Result<Option<(Vec<u8>, Vec<u8>)>> {
+    let alg = suite.hash();
+    let (transcript, chts, ms) = full_handshake(s, pki, group, suite, ServerFault::None, prg)?;
+    let (_, sats) = tls13::application_traffic_secrets(alg, &ms, &alg.hash(&transcript));
+    let Some(fin) = client_finished(s, suite, &chts, &transcript, seen)? else { return Ok(None) };
+    if !seen.client_finished_ok || fault == ResumeFault::NoTicket {
+        return Ok(None);
+    }
+    let mut t = transcript;
+    t.extend_from_slice(&fin);
+    let rms = tls13::resumption_master_secret(alg, &ms, &alg.hash(&t));
+    let nonce = [0u8, 1];
+    let psk = tls13::resumption_psk(alg, &rms, &nonce);
+    let ticket = prg.bytes(48);
+    let mut body = 600u32.to_be_bytes().to_vec();
+    body.extend_from_slice(&prg.bytes(4));
+    encode_vec8(&mut body, &nonce);
+    encode_vec16(&mut body, &ticket);
+    encode_vec16(&mut body, &[]);
+    let mut out = Dir::new(suite, &sats);
+    s.write_all(&out.seal(CONTENT_HANDSHAKE, &handshake_message(HS_NEW_SESSION_TICKET, &body)))?;
+    s.flush()?;
+    // The client closes with close_notify.
+    let _ = read_record(s);
+    Ok(Some((ticket, psk)))
+}
+
+/// The resumed connection.
+fn resume(s: &mut TcpStream, group: NamedGroup, suite: CipherSuite, fault: ResumeFault, t: &(Vec<u8>, Vec<u8>), prg: &mut Prg, r: &mut Resumed) -> std::io::Result<()> {
+    let alg = suite.hash();
+    let (ticket, psk) = t;
+    let (_, ch) = read_record(s)?;
+    let hello = parse_client_hello_body(parse_handshake_message(&ch, HS_CLIENT_HELLO).unwrap()).unwrap();
+    let early = tls13::early_secret(alg, psk);
+    let Ok((n, binders)) = pqtlsn_tls::flight::binder_prefix(&ch) else { return Ok(()) };
+    let offered = hello.extension(EXT_PRE_SHARED_KEY).and_then(|b| {
+        let mut c = Cursor::new(b);
+        let mut ic = Cursor::new(c.vec16().ok()?);
+        ic.vec16().ok().map(<[u8]>::to_vec)
+    });
+    let binder = tls13::psk_binder(alg, &tls13::resumption_binder_key(alg, &early), &alg.hash(&ch[..n]));
+    r.binder_ok = offered.as_deref() == Some(ticket.as_slice()) && binders.first() == Some(&binder);
+    if !r.binder_ok {
+        return Ok(());
+    }
+    let share = hello.key_shares().unwrap()[0].1.clone();
+    let kx = super::server_key_exchange(group, &share, prg);
+    let mut sh_body = vec![3, 3];
+    sh_body.extend_from_slice(&prg.seed());
+    encode_vec8(&mut sh_body, &hello.legacy_session_id);
+    sh_body.extend_from_slice(&suite.id().to_be_bytes());
+    sh_body.push(0);
+    let mut exts = Vec::new();
+    exts.extend_from_slice(&EXT_SUPPORTED_VERSIONS.to_be_bytes());
+    exts.extend_from_slice(&[0, 2, 3, 4]);
+    let mut ks = group.id().to_be_bytes().to_vec();
+    encode_vec16(&mut ks, &kx.share);
+    exts.extend_from_slice(&EXT_KEY_SHARE.to_be_bytes());
+    encode_vec16(&mut exts, &ks);
+    if fault != ResumeFault::FullHandshake {
+        exts.extend_from_slice(&EXT_PRE_SHARED_KEY.to_be_bytes());
+        exts.extend_from_slice(&[0, 2, 0, 0]);
+    }
+    encode_vec16(&mut sh_body, &exts);
+    let sh = handshake_message(HS_SERVER_HELLO, &sh_body);
+    s.write_all(&record(CONTENT_HANDSHAKE, &sh))?;
+    s.write_all(&record(CONTENT_CHANGE_CIPHER_SPEC, &[1]))?;
+    if fault == ResumeFault::FullHandshake {
+        return Ok(());
+    }
+    let mut transcript = ch.clone();
+    transcript.extend_from_slice(&sh);
+    let hs = tls13::psk_handshake_secret(alg, &early, &kx.shared_secret);
+    let (chts, shts) = tls13::handshake_traffic_secrets(alg, &hs, &alg.hash(&transcript));
+    let ee = handshake_message(HS_ENCRYPTED_EXTENSIONS, &[0, 0]);
+    transcript.extend_from_slice(&ee);
+    let mut fin_data = tls13::finished_verify_data(alg, &shts, &alg.hash(&transcript));
+    if fault == ResumeFault::BadFinished {
+        fin_data[0] ^= 1;
+    }
+    let fin = handshake_message(HS_FINISHED, &fin_data);
+    transcript.extend_from_slice(&fin);
+    let mut out = Dir::new(suite, &shts);
+    s.write_all(&out.seal(CONTENT_HANDSHAKE, &[ee, fin].concat()))?;
+    s.flush()?;
+    let ms = tls13::master_secret(alg, &hs);
+    let (cats, sats) = tls13::application_traffic_secrets(alg, &ms, &alg.hash(&transcript));
+    r.resumed.sats = sats.clone();
+    if client_finished(s, suite, &chts, &transcript, &mut r.resumed)?.is_none() || !r.resumed.client_finished_ok {
+        return Ok(());
+    }
+    respond(s, suite, &cats, &sats, Shape::Fixed, &mut r.resumed)
 }

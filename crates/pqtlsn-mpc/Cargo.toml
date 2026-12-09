@@ -45,3 +45,7 @@ required-features = ["fault-injection"]
 [[test]]
 name = "split_hybrid"
 required-features = ["fault-injection"]
+
+[[test]]
+name = "resumption"
+required-features = ["fault-injection"]

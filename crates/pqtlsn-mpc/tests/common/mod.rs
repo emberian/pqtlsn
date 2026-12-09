@@ -5,7 +5,7 @@
 pub mod server;
 
 use pqtlsn_mpc::error::Result as MpcResult;
-use pqtlsn_mpc::notarize::{notarize, Notarized, Timing};
+use pqtlsn_mpc::notarize::{notarize, notarize_resumed, Notarized, Timing};
 use pqtlsn_mpc::session::HandshakeEngine;
 use pqtlsn_tls::flight::FlightPolicy;
 use pqtlsn_tls::webpki::{P256CaPolicy, Roots};
@@ -109,6 +109,25 @@ pub fn run_shaped(
     let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
     stream.set_read_timeout(Some(std::time::Duration::from_secs(60))).unwrap();
     let r = notarize(engine, &mut stream, HOST, request, private, Timing::default());
+    drop(stream);
+    (r, server.join().unwrap())
+}
+
+/// One notarized request as a resumption against a fresh resumption server
+/// ([`server::serve_resumption`]): the ticket connection first, then the resumed one.
+pub fn run_resumption(
+    engine: &mut dyn HandshakeEngine,
+    pki: server::TestPki,
+    fault: server::ResumeFault,
+    request: &[u8],
+    private: &[std::ops::Range<usize>],
+) -> (MpcResult<Notarized>, server::Resumed) {
+    let (port, server) = server::serve_resumption(pki, engine.group(), engine.suite(), fault);
+    let mut ticket = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream.set_read_timeout(Some(std::time::Duration::from_secs(60))).unwrap();
+    let r = notarize_resumed(engine, &mut ticket, &mut stream, HOST, request, private, Timing::default());
+    drop(ticket);
     drop(stream);
     (r, server.join().unwrap())
 }
