@@ -5,7 +5,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use clap::{Parser, Subcommand, ValueEnum};
 use pqtlsn_crypto::tls13::CipherSuite as MpcSuite;
 use pqtlsn_mpc::notarize::{decrypt_response, notarize as mpc_notarize, Timing};
-use pqtlsn_mpc::quorum::{cert_chain_digest, count_valid_receipts, request_commitment, response_commitment, Receipt, Statement};
+use pqtlsn_mpc::quorum::{cert_chain_digest, count_valid_receipts, request_commitment, response_commitment, signed_engine, Receipt, Statement, SIGNED_HEADER_LEN};
 use pqtlsn_mpc::session::{Config, Engine, Mode, Session};
 use pqtlsn_tls::flight::FlightPolicy;
 use pqtlsn_tls::receipt::{verify_receipt, PqNotarizedReceipt};
@@ -325,11 +325,16 @@ fn verify_mpc(v: &serde_json::Value) -> Result<(), String> {
     let signed = unhex(&v["signed_message"], "signed_message")?;
     let seats = v["seats"].as_u64().ok_or("seats")? as usize;
     let threshold = v["threshold"].as_u64().ok_or("threshold")? as usize;
-    if !signed.ends_with(&statement.to_bytes()) || signed.len() != 36 + 32 * seats + 100 {
+    if !signed.ends_with(&statement.to_bytes()) || signed.len() != SIGNED_HEADER_LEN + 32 * seats + 100 {
         return Err("the statement is not what the seats signed".into());
     }
     if signed[32..36] != [(seats >> 8) as u8, seats as u8, (threshold >> 8) as u8, threshold as u8] {
         return Err("the signed quorum shape differs from the receipt's".into());
+    }
+    // The engine is the seats' own claim; the receipt's label must agree with it.
+    let engine = signed_engine(&signed).map_err(|e| e.to_string())?;
+    if v["engine"].as_str().is_some_and(|label| label != format!("{engine:?}")) {
+        return Err("the receipt's engine label differs from the engine the seats signed".into());
     }
     let keys = unhex_list(&v["seat_public_keys"], "seat_public_keys")?;
     let receipts: Vec<Receipt> = v["receipts"]
@@ -355,6 +360,8 @@ fn verify_mpc(v: &serde_json::Value) -> Result<(), String> {
         "checks": checks.iter().map(|(k, ok)| serde_json::json!({"check": k, "ok": ok})).collect::<Vec<_>>(),
         "group": format!("{:#06x}", statement.group.id()),
         "cipher_suite": format!("{:#06x}", statement.suite.id()),
+        "engine": format!("{engine:?}"),
+        "peek_resistant": engine == Engine::Authenticated,
     });
     if let Some(s) = v["server_application_traffic_secret"].as_str() {
         let sats = hex::decode(s).map_err(|e| e.to_string())?;

@@ -214,7 +214,7 @@ use common::server::{ServerFault, RESPONSE};
 use common::{run_against_test_server, serial, test_pki};
 use pqtlsn_mpc::error::{Check, MpcError};
 use pqtlsn_mpc::gtp::GtpFault;
-use pqtlsn_mpc::quorum::verify_release;
+use pqtlsn_mpc::quorum::{signed_engine, verify_release};
 use pqtlsn_mpc::session::{Engine as SessionEngine, Session};
 
 fn asymmetric(group: NamedGroup) -> Config {
@@ -234,6 +234,7 @@ fn asymmetric_session(group: NamedGroup) {
     assert_eq!(n.release.server_application_traffic_secret, seen.sats);
     assert_eq!(n.response_plaintext, RESPONSE);
     verify_release(&session.seat_keys(), 1, &n.release).unwrap();
+    assert_eq!(signed_engine(&n.release.signed_message), Ok(SessionEngine::Asymmetric), "the receipt names its engine");
     assert!(session.parties[NOTARY].gtp.as_ref().unwrap().proven(), "the notary signed after the proof");
     assert!(session.key_consumed_everywhere());
     assert_eq!(session.pool().1, 0, "no AND triples");

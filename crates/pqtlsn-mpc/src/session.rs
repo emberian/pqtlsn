@@ -99,6 +99,26 @@ pub enum Engine {
     Asymmetric,
 }
 
+impl Engine {
+    /// The byte that names the engine in every signed message ([`crate::quorum::signed_message`]).
+    #[must_use]
+    pub const fn id(self) -> u8 {
+        match self {
+            Self::Authenticated => 1,
+            Self::Asymmetric => 2,
+        }
+    }
+
+    #[must_use]
+    pub const fn from_id(id: u8) -> Option<Self> {
+        match id {
+            1 => Some(Self::Authenticated),
+            2 => Some(Self::Asymmetric),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
     pub group: NamedGroup,
