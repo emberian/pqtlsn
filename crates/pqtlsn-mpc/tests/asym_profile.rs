@@ -1,0 +1,273 @@
+//! Component timings of the asymmetric engine on the real handshake circuit (measurement only).
+//! `cargo test --release -p pqtlsn-mpc --test asym_profile -- --ignored --nocapture`
+
+use pqtlsn_crypto::ot::hash::{hash, tweak};
+use pqtlsn_crypto::rng::Prg;
+use pqtlsn_crypto::tls13::{CipherSuite, NamedGroup};
+use pqtlsn_mpc::circuit::{Circuit, Gate};
+use pqtlsn_mpc::halfgates;
+use pqtlsn_mpc::quicksilver::{PBit, Prover, Verifier, MASK_BITS};
+use pqtlsn_mpc::session::{handshake_stage, Config, Mode};
+use std::time::Instant;
+
+use peak_alloc::PeakAlloc;
+
+#[global_allocator]
+static HEAP: PeakAlloc = PeakAlloc;
+
+fn ms(t: Instant) -> f64 {
+    t.elapsed().as_secs_f64() * 1e3
+}
+
+/// The largest number of wires whose value is still needed at some point of the gate order.
+fn max_live(c: &Circuit, outputs: &[u32]) -> usize {
+    let n = c.wires as usize;
+    let mut last = vec![0usize; n];
+    for (i, g) in c.gates.iter().enumerate() {
+        match *g {
+            Gate::Xor { a, b, .. } | Gate::And { a, b, .. } => {
+                last[a as usize] = i;
+                last[b as usize] = i;
+            }
+            Gate::Inv { a, .. } => last[a as usize] = i,
+        }
+    }
+    for o in outputs {
+        last[*o as usize] = usize::MAX;
+    }
+    let mut born = vec![usize::MAX; n];
+    for (w, _) in &c.inputs {
+        born[*w as usize] = 0;
+    }
+    let mut delta = vec![0i64; c.gates.len() + 2];
+    for (i, g) in c.gates.iter().enumerate() {
+        let out = match *g {
+            Gate::Xor { out, .. } | Gate::And { out, .. } | Gate::Inv { out, .. } => out,
+        };
+        born[out as usize] = i;
+    }
+    for w in 0..n {
+        if born[w] == usize::MAX {
+            continue;
+        }
+        delta[born[w]] += 1;
+        let end = if last[w] == usize::MAX { c.gates.len() + 1 } else { last[w] + 1 };
+        if end >= born[w] {
+            delta[end.min(c.gates.len() + 1)] -= 1;
+        }
+    }
+    let (mut cur, mut best) = (0i64, 0i64);
+    for d in delta {
+        cur += d;
+        best = best.max(cur);
+    }
+    best as usize
+}
+
+#[test]
+#[ignore = "measurement"]
+fn components() {
+    for group in [NamedGroup::MlKem1024, NamedGroup::X25519MlKem768] {
+        let cfg = Config::new(group, CipherSuite::ChaCha20Poly1305Sha256, Mode::TwoParty);
+        let t = Instant::now();
+        let st = handshake_stage(&cfg, &[1; 32], &vec![2; group.server_share_len()], &[3; 32]);
+        let build = ms(t);
+        let c = &st.circuit;
+        let (xors, invs) = c.gates.iter().fold((0, 0), |(x, i), g| match g {
+            Gate::Xor { .. } => (x + 1, i),
+            Gate::Inv { .. } => (x, i + 1),
+            Gate::And { .. } => (x, i),
+        });
+        let kept: Vec<u32> = st.keep.iter().filter_map(|b| if let pqtlsn_mpc::circuit::Bit::Wire(w) = b { Some(*w) } else { None }).collect();
+        println!(
+            "0x{:04x} handshake: wires {} gates {} (AND {} XOR {} INV {}) inputs {}; build {:.0} ms; circuit {:.1} MB; max live wires {}",
+            group.id(),
+            c.wires,
+            c.gates.len(),
+            c.ands,
+            xors,
+            invs,
+            c.inputs.len(),
+            build,
+            (c.gates.len() * std::mem::size_of::<Gate>()) as f64 / 1e6,
+            max_live(c, &kept)
+        );
+        let mut prg = Prg::from_os();
+        // Hash rate.
+        let n = 1_000_000u64;
+        let t = Instant::now();
+        let mut acc = 0u128;
+        for i in 0..n {
+            acc ^= hash(acc ^ u128::from(i), tweak(1, 0, i));
+        }
+        let hr = n as f64 / t.elapsed().as_secs_f64();
+        println!("  ot::hash: {:.2} M hashes/s ({acc:x})", hr / 1e6);
+        let gh = pqtlsn_crypto::ot::aes_hash::GarbleHash::new(5);
+        let t = Instant::now();
+        for i in 0..n {
+            acc ^= gh.hash(acc ^ u128::from(i), i);
+        }
+        let ar = n as f64 / t.elapsed().as_secs_f64();
+        let t = Instant::now();
+        for i in 0..n / 4 {
+            let h = gh.hash_n([acc, acc ^ 1, acc ^ 2, acc ^ 3], [i, i, i + 1, i + 1]);
+            acc ^= h[0] ^ h[1] ^ h[2] ^ h[3];
+        }
+        let ar4 = n as f64 / t.elapsed().as_secs_f64();
+        println!(
+            "  aes_hash: {:.1} M hashes/s one at a time, {:.1} M/s four per call (hardware AES: {}) ({acc:x})",
+            ar / 1e6,
+            ar4 / 1e6,
+            pqtlsn_crypto::ot::aes_hash::hardware_accelerated()
+        );
+        let delta = prg.next_u128() | 1;
+        let mut l0 = vec![0u128; c.wires as usize];
+        for (w, _) in &c.inputs {
+            l0[*w as usize] = prg.next_u128();
+        }
+        let t = Instant::now();
+        let tables = halfgates::garble(c, delta, &mut l0, 0);
+        let g_ms = ms(t);
+        let mut act: Vec<u128> = vec![0; c.wires as usize];
+        let inputs: Vec<bool> = (0..c.inputs.len()).map(|_| prg.next_bool()).collect();
+        for ((w, _), x) in c.inputs.iter().zip(&inputs) {
+            act[*w as usize] = l0[*w as usize] ^ if *x { delta } else { 0 };
+        }
+        let t = Instant::now();
+        halfgates::evaluate(c, &mut act, &tables, 0);
+        let e_ms = ms(t);
+        println!(
+            "  garble {:.0} ms ({:.0} ns/AND), evaluate {:.0} ms ({:.0} ns/AND), tables {:.1} MB",
+            g_ms,
+            g_ms * 1e6 / c.ands as f64,
+            e_ms,
+            e_ms * 1e6 / c.ands as f64,
+            tables.len() as f64 * 16.0 / 1e6
+        );
+        // Proof.
+        let dz = prg.next_u128();
+        let mk = |prg: &mut Prg, k: usize| -> (Vec<PBit>, Vec<u128>) {
+            (0..k)
+                .map(|_| {
+                    let b = u8::from(prg.next_bool());
+                    let key = prg.next_u128();
+                    (PBit { bit: b, mac: key ^ if b == 1 { dz } else { 0 } }, key)
+                })
+                .unzip()
+        };
+        let (pin, vin) = mk(&mut prg, c.inputs.len());
+        let (pv, vv) = mk(&mut prg, c.ands);
+        let (pm, vm) = mk(&mut prg, MASK_BITS);
+        let t = Instant::now();
+        let mut p = Prover::new();
+        let mut d = Vec::new();
+        let _w = p.circuit(c, &pin, &pv, &mut d);
+        let p_ms = ms(t);
+        let t = Instant::now();
+        let mut v = Verifier::new(dz);
+        let _k = v.circuit(c, &vin, &vv, &d);
+        let v_ms = ms(t);
+        let chi = prg.next_u128();
+        let t = Instant::now();
+        let (u, vv2, o) = p.finish(chi, &pm);
+        let pf = ms(t);
+        let t = Instant::now();
+        let ok = v.check(chi, &vm, u, vv2, &o);
+        let vf = ms(t);
+        println!(
+            "  prove pass {:.0} ms ({:.0} ns/AND), verify pass {:.0} ms ({:.0} ns/AND), combine P {:.0} ms V {:.0} ms, ok {ok}",
+            p_ms,
+            p_ms * 1e6 / c.ands as f64,
+            v_ms,
+            v_ms * 1e6 / c.ands as f64,
+            pf,
+            vf
+        );
+    }
+}
+
+fn mb(x: f32) -> f64 {
+    f64::from(x) / 1e6
+}
+
+/// Heap (current at the end, peak during) of each step of a two-party asymmetric run on the real
+/// stages, both parties in this process: the sum over parties.
+#[test]
+#[ignore = "measurement"]
+fn heap_by_step() {
+    use pqtlsn_mpc::garble::Stage;
+    use pqtlsn_mpc::gtp::{Gtp, PROVER};
+    use pqtlsn_mpc::party::{all_ok, local_parties, run_all, AsParty, Party};
+    use pqtlsn_mpc::session::{application_stage, open_stage, preprocessing_budget, request_stage, Engine};
+    struct Two {
+        party: Party,
+        gtp: Gtp,
+    }
+    impl AsParty for Two {
+        fn party(&mut self) -> &mut Party {
+            &mut self.party
+        }
+    }
+    let mut cfg = Config::new(NamedGroup::MlKem1024, CipherSuite::ChaCha20Poly1305Sha256, Mode::TwoParty);
+    cfg.engine = Engine::Asymmetric;
+    let step = |name: &str, t: Instant| {
+        println!("  {:<22} {:>8.0} ms  heap now {:>8.1} MB  peak {:>8.1} MB", name, ms(t), mb(HEAP.current_usage() as f32), mb(HEAP.peak_usage() as f32));
+        HEAP.reset_peak_usage();
+    };
+    HEAP.reset_peak_usage();
+    let t = Instant::now();
+    let (parties, _) = local_parties(2);
+    let mut ps: Vec<Two> = parties
+        .into_iter()
+        .map(|mut party| {
+            party.pre.delta |= u128::from(party.me() == PROVER);
+            Two { party, gtp: Gtp::new() }
+        })
+        .collect();
+    step("parties", t);
+    let t = Instant::now();
+    all_ok(run_all(&mut ps, |p| p.party.setup_ot())).unwrap();
+    step("base OT + Ferret setup", t);
+    let (abits, _) = preprocessing_budget(&cfg);
+    let t = Instant::now();
+    all_ok(run_all(&mut ps, |p| p.party.ensure_abits(abits))).unwrap();
+    step(&format!("abits ({abits})"), t);
+    let t = Instant::now();
+    let hs = handshake_stage(&cfg, &[1; 32], &vec![2; 1568], &[3; 32]);
+    step("build handshake", t);
+    let run = |ps: &mut Vec<Two>, st: &Stage, inputs: &(dyn Fn(usize) -> Vec<u8> + Sync)| {
+        all_ok(run_all(ps, |p| {
+            let me = p.party.me();
+            p.gtp.run_stage(&mut p.party, st, &inputs(me))
+        }))
+        .unwrap()
+    };
+    let t = Instant::now();
+    let hs_in = [hs.circuit.inputs_of(0), hs.circuit.inputs_of(1)];
+    let r = run(&mut ps, &hs, &|me| vec![1; hs_in[me]]);
+    step("handshake stage", t);
+    drop(hs);
+    let (sec, master) = r[0].kept.split_at(512);
+    let t = Instant::now();
+    run(&mut ps, &open_stage(&cfg, "o", sec, b""), &|_| vec![]);
+    step("open stage", t);
+    let t = Instant::now();
+    let ap = application_stage(&cfg, master, &[4; 32]);
+    let ap_in = [ap.circuit.inputs_of(0), ap.circuit.inputs_of(1)];
+    let a = run(&mut ps, &ap, &|me| vec![0; ap_in[me]]);
+    drop(ap);
+    step("application stage", t);
+    let t = Instant::now();
+    let inner = vec![0x41u8; 135];
+    let rq = request_stage(&cfg, &a[0].kept, 0, &inner, &[true; 135]);
+    let rq_in = [rq.circuit.inputs_of(0), rq.circuit.inputs_of(1)];
+    run(&mut ps, &rq, &|me| vec![0; rq_in[me]]);
+    drop(rq);
+    step("request stage", t);
+    let t = Instant::now();
+    let v = run_all(&mut ps, |p| if p.party.me() == 0 { p.gtp.prover_prove(&mut p.party) } else { p.gtp.notary_reveal_and_verify(&mut p.party, true) });
+    assert!(v.iter().all(|x| *x == Ok(true)));
+    step("reveal and prove", t);
+    drop(ps);
+    step("dropped", Instant::now());
+}

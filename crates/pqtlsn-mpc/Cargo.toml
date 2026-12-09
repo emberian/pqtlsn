@@ -11,4 +11,6 @@ pqtlsn-tls = { path = "../pqtlsn-tls" }
 zeroize = { workspace = true }
 
 [dev-dependencies]
+# Measurement only (tests/asym_profile.rs): a global allocator that tracks current and peak heap.
+peak_alloc = "0.3"
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }

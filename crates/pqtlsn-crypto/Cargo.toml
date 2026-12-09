@@ -9,3 +9,6 @@ repository.workspace = true
 zeroize = { workspace = true }
 getrandom = { workspace = true }
 fips204 = { workspace = true }
+# Fixed-key AES for the garbling hash (ot::aes_hash): ARMv8 / AES-NI instructions behind a safe API,
+# constant-time bitsliced fallback. RustCrypto, no further dependencies of note.
+aes = "0.9"

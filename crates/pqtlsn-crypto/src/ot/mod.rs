@@ -12,7 +12,9 @@
 //!   triples and garbled circuits.
 //! * [`hash`]: the tweakable correlation-robust hash both layers of the MPC engine key by wire
 //!   labels and MAC keys.
+//! * [`aes_hash`]: the half-gates hash from fixed-key AES (GKWY20), one AES call per hash.
 
+pub mod aes_hash;
 pub mod base;
 pub mod ext;
 pub mod ferret;
