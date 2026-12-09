@@ -26,7 +26,7 @@ numbers change daily. Do not rely on it for anything of value.**
 
 | | Authenticated | Asymmetric |
 |---|---|---|
-| Construction | authenticated garbling (Wang, Ranellucci, Katz 2017; two-party form after Katz, Ranellucci, Rosulek, Wang 2018) | garble-then-prove (Xie, Yang, Wang, Yu 2024) with half-gates and a QuickSilver proof |
+| Construction | authenticated garbling (Wang, Ranellucci, Katz 2017; two-party form after Katz, Ranellucci, Rosulek, Wang 2018) | garble-then-prove (Xie, Yang, Wang, Yu 2024) with three-halves garbling (Rosulek, Roy 2021: 24.6 bytes per AND gate against 32) and a QuickSilver proof |
 | Parties | prover + any number of seats | prover + one notary |
 | A forged receipt | prevented | prevented |
 | The prover reading the response before committing to it | prevented | **not prevented** (a cheating prover gets no receipt, but can look and retry) |

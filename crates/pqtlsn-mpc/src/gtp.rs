@@ -18,8 +18,9 @@
 //!
 //! # Roles
 //!
-//! * The **prover** (party 0) garbles every stage with half-gates and free XOR
-//!   ([`crate::halfgates`]) under its offset `Delta_0` (`lsb = 1`), and is the QuickSilver prover.
+//! * The **prover** (party 0) garbles every stage with three-halves garbling and free XOR
+//!   ([`crate::threehalves`], Rosulek-Roy 2021: 197 bits per AND gate) under its offset `Delta_0`
+//!   (`lsb = 1`), and is the QuickSilver prover.
 //! * The **notary** (party 1) evaluates, and is the QuickSilver verifier with key `Delta_1`.
 //!
 //! Both roles draw on the same pool of two-party authenticated bits ([`crate::abit`], relation
@@ -33,7 +34,7 @@
 //! 1. notary -> prover: `e` for the notary's inputs (omitted when it has none).
 //! 2. prover -> notary: the stage id; commitments to the prover's inputs **and to the decoding
 //!    bits ("pads") of every output wire that only the prover receives**; the prover's input
-//!    labels; the half-gates tables; the decoding bits of every wire the notary receives.
+//!    labels; the garbled tables; the decoding bits of every wire the notary receives.
 //! 3. notary -> prover: for every output wire the prover receives, the value (outputs to both) or
 //!    `lsb` of the active label (prover-only outputs, i.e. the value masked by the committed pad),
 //!    with a digest of the active labels. The prover checks the digest against
@@ -65,9 +66,11 @@
 //! # Security statement
 //!
 //! Assumptions: the abit layer's (ML-KEM-1024 endemic base OT, IKNP with the KOS check, as stated
-//! in [`crate::abit`]; a party does not learn the other's `Delta`); half-gates privacy and
-//! authenticity (ZRE15 Thm. 1) for the circular correlation-robust hash `pqtlsn_crypto::ot::hash`
-//! in the ideal-permutation model; SHA3-256 collision resistance for the batched digests;
+//! in [`crate::abit`]; a party does not learn the other's `Delta`); three-halves privacy and
+//! authenticity (Rosulek-Roy, ePrint 2021/749, Thm. 3) for the randomized tweakable circular
+//! correlation robust hash [`pqtlsn_crypto::ot::rtccr`] (keyed AES as an ideal permutation, its
+//! Lemmas 5 and 6), drawn per stage by the prover and published in the stage header after it
+//! garbled; SHA3-256 collision resistance for the batched digests;
 //! QuickSilver soundness `(t + 3) / 2^128` for `t` proved AND gates (ePrint 2021/076 Thm. 2).
 //!
 //! **Prover's privacy against a malicious notary.** The notary sees: `e` bits masked by the
@@ -110,12 +113,12 @@ use crate::abit::{pack_bits, unpack_bits, AuthBits};
 use crate::circuit::{Bit, Circuit, Gate, Gates, Packed, Source};
 use crate::error::{cheat, Check, MpcError, Result};
 use crate::garble::{Handle, Output, Stage, StageResult};
-use crate::halfgates;
+use crate::threehalves::{self, GarbledAnd, Tables};
 use crate::party::Party;
 use crate::quicksilver::{commit_ands, PBit, Prover, Verifier, MASK_BITS};
 use pqtlsn_crypto::ct::{ct_eq, mask128};
 use pqtlsn_crypto::keccak::Sponge;
-use pqtlsn_crypto::ot::aes_hash::GarbleHash;
+use pqtlsn_crypto::ot::rtccr::SlicedHash;
 use zeroize::Zeroize;
 
 /// The garbler and prover.
@@ -237,8 +240,8 @@ struct Garbled {
     keep: Vec<Bit>,
     /// Handles of the kept wires, if assigned when garbling ahead.
     kept: Vec<Handle>,
-    hash: GarbleHash,
-    /// Half-gates tweak base.
+    hash: SlicedHash,
+    /// Three-halves gate-number base (gate `g` uses tweaks `3g .. 3g + 2`).
     base: u64,
     /// Pool rows: the notary's input OTs, and the prover's commitments (inputs, then pads).
     vrows: AuthBits,
@@ -254,7 +257,7 @@ struct Garbled {
     pads: Vec<u8>,
     /// Notary: its active labels, and the stored tables of a stage garbled ahead.
     act: Vec<u128>,
-    tables: Vec<Vec<u128>>,
+    tables: Vec<Vec<GarbledAnd>>,
     /// The prover's committed input bits (prover) or their `e` (notary); the pads' `e` (notary);
     /// the decoding bits of the notary's outputs (notary).
     e_in: Vec<u8>,
@@ -392,10 +395,10 @@ impl Gtp {
             g.act = vec![0u128; g.circuit.wires() as usize];
             self.notary_inputs(&mut g, stage.carried.as_slice(), rest, my_inputs, &e_v)?;
             let chunks = g.circuit.ands().div_ceil(CHUNK_ANDS).max(1);
-            let mut pos = halfgates::Position::start(g.base);
+            let mut pos = threehalves::Position::start(g.base);
             for i in 0..chunks {
                 let t = Self::recv_chunk(party, &g, i, chunks)?;
-                halfgates::evaluate_chunk(&g.circuit, &g.hash, &mut g.act, &mut pos, &t);
+                threehalves::evaluate_chunk(&g.circuit, &g.hash, &mut g.act, &mut pos, &t);
             }
             if !pos.done(&g.circuit) {
                 return Err(MpcError::Malformed("garbled tables"));
@@ -477,9 +480,9 @@ impl Gtp {
             let msg = party.net.recv(PROVER)?;
             g.act = vec![0u128; g.circuit.wires() as usize];
             self.notary_inputs(&mut g, &carried, &msg, my_inputs, &e_v)?;
-            let mut pos = halfgates::Position::start(g.base);
+            let mut pos = threehalves::Position::start(g.base);
             for t in core::mem::take(&mut g.tables) {
-                halfgates::evaluate_chunk(&g.circuit, &g.hash, &mut g.act, &mut pos, &t);
+                threehalves::evaluate_chunk(&g.circuit, &g.hash, &mut g.act, &mut pos, &t);
             }
             if !pos.done(&g.circuit) {
                 return Err(MpcError::Malformed("garbled tables"));
@@ -560,7 +563,7 @@ impl Gtp {
         (self.labels.len() - 1) as Handle
     }
 
-    /// Checks, slot compilation, the pool rows and the half-gates tweak base of one stage.
+    /// Checks, slot compilation, the pool rows and the garbling's gate-number base of one stage.
     fn setup(&mut self, party: &mut Party, stage: &Stage) -> Result<(Garbled, Circuit)> {
         if party.n() != 2 {
             return Err(MpcError::Protocol("the asymmetric engine runs between a prover and one notary"));
@@ -583,11 +586,11 @@ impl Gtp {
         party.ensure_abits(nv + n_commit)?;
         let vrows = party.pre.pool.take(nv);
         let crows = party.pre.pool.take(n_commit);
-        // Half-gates indices come from the party's tweak counter, which persists across the
-        // sessions of a pair (same Delta_0), so no index is ever used twice.
+        // Gate numbers come from the party's tweak counter, which persists across the sessions of
+        // a pair (same Delta_0), so no tweak is ever used twice; the hash is also fresh per stage.
         let base = party.pre.counter;
         party.pre.counter += compiled.ands as u64;
-        let hash = GarbleHash::new(if party.me() == PROVER { party.prg.next_u128() } else { 0 });
+        let hash = if party.me() == PROVER { SlicedHash::new(party.prg.next_u128(), party.prg.next_u128()) } else { SlicedHash::new(0, 0) };
         let g = Garbled {
             id: stage.id,
             stage_index: self.records.len() + self.pending.len(),
@@ -640,7 +643,7 @@ impl Gtp {
         let delta = party.pre.delta;
         g.translate = e_v.is_none();
         g.label0 = vec![0u128; g.circuit.wires() as usize];
-        let wires: Vec<(usize, Source)> = halfgates::input_wires(&g.circuit).collect();
+        let wires: Vec<(usize, Source)> = threehalves::input_wires(&g.circuit).collect();
         let (mut kv, mut kc) = (0usize, 0usize);
         for (w, src) in wires {
             let l = match src {
@@ -665,25 +668,29 @@ impl Gtp {
     }
 
     fn header(&self, g: &Garbled) -> Vec<u8> {
-        let mut head = Vec::with_capacity(48);
+        let mut head = Vec::with_capacity(HEADER);
         head.extend_from_slice(&g.id);
         if self.fault_at(g, GtpFault::StageId) {
             head[0] ^= 1;
         }
-        head.extend_from_slice(&g.hash.key().to_le_bytes());
+        let (k, u) = g.hash.params();
+        head.extend_from_slice(&k.to_le_bytes());
+        head.extend_from_slice(&u.to_le_bytes());
         head
     }
 
-    /// Notary: check the stage id and take the hash key; returns the rest of the message.
+    /// Notary: check the stage id and take the hash's description `(k, u)`; returns the rest of
+    /// the message.
     fn check_header<'m>(&self, g: &mut Garbled, head: &'m [u8]) -> Result<&'m [u8]> {
-        if head.len() < 48 {
+        if head.len() < HEADER {
             return Err(MpcError::Malformed("garbled stage header"));
         }
         if !ct_eq(&head[..32], &g.id) {
             return cheat(Check::PublicInput, PROVER);
         }
-        g.hash = GarbleHash::new(u128::from_le_bytes(head[32..48].try_into().unwrap()));
-        Ok(&head[48..])
+        let word = |i: usize| u128::from_le_bytes(head[i..i + 16].try_into().unwrap());
+        g.hash = SlicedHash::new(word(32), word(48));
+        Ok(&head[HEADER..])
     }
 
     /// Prover: commitments to its inputs (`e = x xor r` on its commitment rows), the active
@@ -695,7 +702,7 @@ impl Gtp {
         let e_in: Vec<u8> = x.iter().zip(&g.crows.bits).map(|(x, r)| x ^ r).collect();
         let mut msg = pack_bits(&e_in);
         msg.reserve(16 * g.np + if g.translate { 16 * g.nv } else { 0 });
-        let wires: Vec<Source> = halfgates::input_wires(&g.circuit).map(|(_, s)| s).collect();
+        let wires: Vec<Source> = threehalves::input_wires(&g.circuit).map(|(_, s)| s).collect();
         let (mut kp, mut kv) = (0usize, 0usize);
         for (src, l) in wires.iter().zip(&g.in_label0) {
             match src {
@@ -734,7 +741,7 @@ impl Gtp {
             at += 16;
             u128::from_le_bytes(msg[at - 16..at].try_into().unwrap())
         };
-        let wires: Vec<(usize, Source)> = halfgates::input_wires(&g.circuit).collect();
+        let wires: Vec<(usize, Source)> = threehalves::input_wires(&g.circuit).collect();
         let (mut kv, mut kc) = (0usize, 0usize);
         for (w, src) in wires {
             g.act[w] = match src {
@@ -766,15 +773,11 @@ impl Gtp {
             g.label0.push(0);
         }
         let chunks = c.ands.div_ceil(CHUNK_ANDS).max(1);
-        let mut pos = halfgates::Position::start(g.base);
+        let mut pos = threehalves::Position::start(g.base);
         for _ in 0..chunks {
-            let mut t = Vec::with_capacity(halfgates::BLOCKS_PER_AND * CHUNK_ANDS);
-            halfgates::garble_chunk(gc, &g.hash, delta, &mut g.label0, &mut pos, CHUNK_ANDS, &mut t);
-            let mut msg = Vec::with_capacity(16 * t.len());
-            for x in &t {
-                msg.extend_from_slice(&x.to_le_bytes());
-            }
-            party.net.send(NOTARY, msg)?;
+            let mut t = Tables::with_capacity(CHUNK_ANDS);
+            threehalves::garble_chunk(gc, &g.hash, delta, &mut g.label0, &mut pos, CHUNK_ANDS, &mut party.prg, &mut t);
+            party.net.send(NOTARY, t.to_bytes())?;
         }
         debug_assert!(pos.done(gc));
         g.label0.truncate(nw);
@@ -790,14 +793,11 @@ impl Gtp {
         party.net.send(NOTARY, tail)
     }
 
-    fn recv_chunk(party: &mut Party, g: &Garbled, i: usize, chunks: usize) -> Result<Vec<u128>> {
+    fn recv_chunk(party: &mut Party, g: &Garbled, i: usize, chunks: usize) -> Result<Vec<GarbledAnd>> {
         let msg = party.net.recv(PROVER)?;
         let ands = g.circuit.ands();
-        let want = halfgates::BLOCKS_PER_AND * if i + 1 < chunks { CHUNK_ANDS } else { ands - (chunks - 1) * CHUNK_ANDS };
-        if msg.len() != 16 * want {
-            return Err(MpcError::Malformed("garbled tables"));
-        }
-        Ok(msg.chunks_exact(16).map(|b| u128::from_le_bytes(b.try_into().unwrap())).collect())
+        let want = if i + 1 < chunks { CHUNK_ANDS } else { ands - (chunks - 1) * CHUNK_ANDS };
+        Ok(Tables::from_bytes(&msg, want).ok_or(MpcError::Malformed("garbled tables"))?.gates)
     }
 
     fn notary_trailer(&self, party: &mut Party, g: &mut Garbled) -> Result<()> {
@@ -1172,8 +1172,11 @@ impl Gtp {
     }
 }
 
-/// AND gates per streamed chunk of garbled tables (512 kB).
+/// AND gates per streamed chunk of garbled tables (394 kB).
 pub const CHUNK_ANDS: usize = 1 << 14;
+
+/// Stage header: the stage id and the hash's description `(k, u)`.
+const HEADER: usize = 64;
 
 /// `stage`'s circuit over reused storage slots, with its outputs and kept bits renamed to slots.
 fn compile(stage: &Stage) -> (Circuit, Vec<Output>, Vec<Bit>) {

@@ -83,6 +83,7 @@ pub(crate) const V_INV: [u8; 5] = [0b0000_0001, 0b0000_0010, 0b0011_0011, 0b0000
 pub(crate) const M: [u8; 8] = [0b010001, 0b010100, 0b100001, 0b101000, 0b100010, 0b100100, 0b010010, 0b011000];
 
 /// `K` (§5.1), a basis of the cokernel of `M`, over the eight rows.
+#[cfg(test)]
 pub(crate) const K: [u8; 3] = [0b0101_0101, 0b1010_1010, 0b1101_1000];
 
 /// A 2x4 marginal view: two rows over `(A_L, A_R, B_L, B_R)` (bit 0 = `A_L`).
@@ -279,7 +280,16 @@ impl Position {
 /// Garble from `pos` until `max_ands` AND gates are garbled or the circuit ends, appending to
 /// `out`. `label0` (one entry per wire) must hold the zero-labels of every input wire before the
 /// first chunk; `prg` supplies `R̄_$` (one draw per AND gate, so chunking does not change the result).
-pub fn garble_chunk(c: &impl Gates, h: &SlicedHash, delta: u128, label0: &mut [u128], pos: &mut Position, max_ands: usize, prg: &mut Prg, out: &mut Tables) {
+pub fn garble_chunk(
+    c: &impl Gates,
+    h: &SlicedHash,
+    delta: u128,
+    label0: &mut [u128],
+    pos: &mut Position,
+    max_ands: usize,
+    prg: &mut Prg,
+    out: &mut Tables,
+) {
     assert!(lsb(delta), "the free-XOR offset must have lsb 1 (point and permute)");
     assert_eq!(label0.len(), c.wires() as usize);
     let mut budget = max_ands;
@@ -364,9 +374,7 @@ mod tests {
 
     /// `A B` over GF(2), with `A` (`n x k`) and `B` (`k x m`) as row bitmasks.
     fn mul(a: &[u8], b: &[u8], k: usize, m: usize) -> Vec<u8> {
-        a.iter()
-            .map(|&row| (0..m).fold(0u8, |acc, c| acc | (((0..k).fold(0u8, |s, i| s ^ ((row >> i & 1) & (b[i] >> c & 1)))) << c)))
-            .collect()
+        a.iter().map(|&row| (0..m).fold(0u8, |acc, c| acc | (((0..k).fold(0u8, |s, i| s ^ ((row >> i & 1) & (b[i] >> c & 1)))) << c))).collect()
     }
 
     /// The full 8x6 control matrix (Eq. 6) from four marginal views: columns
@@ -424,7 +432,8 @@ mod tests {
             }
             r
         };
-        let transpose = |m: &[u8], cols: usize| -> Vec<u8> { (0..cols).map(|c| (0..m.len()).fold(0u8, |acc, r| acc | (bit(m, r, c) << r))).collect() };
+        let transpose =
+            |m: &[u8], cols: usize| -> Vec<u8> { (0..cols).map(|c| (0..m.len()).fold(0u8, |acc, r| acc | (bit(m, r, c) << r))).collect() };
         assert_eq!(rank(&transpose(&M, 6)), 5);
         assert_eq!(rank(&transpose(&V, 5)), 5);
         // Eq. 7: K R_p, K R_a, K R_b (columns Delta_L, Delta_R are bits 4, 5).
@@ -640,7 +649,9 @@ mod tests {
     fn wire_form_is_exact() {
         let mut prg = Prg::from_os();
         for n in [0usize, 1, 7, 8, 9, 64, 100] {
-            let t = Tables { gates: (0..n).map(|_| GarbledAnd { g: [prg.next_u64(), prg.next_u64(), prg.next_u64()], z: (prg.next_u64() & 31) as u8 }).collect() };
+            let t = Tables {
+                gates: (0..n).map(|_| GarbledAnd { g: [prg.next_u64(), prg.next_u64(), prg.next_u64()], z: (prg.next_u64() & 31) as u8 }).collect(),
+            };
             let b = t.to_bytes();
             assert_eq!(b.len(), table_bytes(n));
             assert_eq!(Tables::from_bytes(&b, n).unwrap(), t);

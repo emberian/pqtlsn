@@ -5,7 +5,7 @@ use pqtlsn_crypto::ot::hash::{hash, tweak};
 use pqtlsn_crypto::rng::Prg;
 use pqtlsn_crypto::tls13::{CipherSuite, NamedGroup};
 use pqtlsn_mpc::circuit::{Circuit, Gate};
-use pqtlsn_mpc::halfgates;
+use pqtlsn_mpc::threehalves;
 use pqtlsn_mpc::quicksilver::{commit_ands, PBit, Prover, Verifier, MASK_BITS};
 use pqtlsn_mpc::session::{handshake_stage, Config, Mode};
 use std::time::Instant;
@@ -138,26 +138,26 @@ fn components() {
         println!("  compile_slots {:.0} ms: {} slots", ms(t), cc.wires);
         for (name, c) in [("wire-indexed", c), ("slot-compiled", &cc)] {
             let delta = prg.next_u128() | 1;
-            let h = pqtlsn_crypto::ot::aes_hash::GarbleHash::new(prg.next_u128());
+            let h = pqtlsn_crypto::ot::rtccr::SlicedHash::new(prg.next_u128(), prg.next_u128());
             let mut l0 = vec![0u128; c.wires as usize];
             for (w, _) in &c.inputs {
                 l0[*w as usize] = prg.next_u128();
             }
-            let (g_ms, tables) = best(7, || halfgates::garble(c, &h, delta, &mut l0.clone(), 0));
-            let _ = halfgates::garble(c, &h, delta, &mut l0, 0);
+            let seed = prg.seed();
+            let (g_ms, tables) = best(7, || threehalves::garble(c, &h, delta, &mut l0.clone(), 0, &mut Prg::new(&seed, 0)));
             let mut act: Vec<u128> = vec![0; c.wires as usize];
             let inputs: Vec<u8> = (0..c.inputs.len()).map(|_| u8::from(prg.next_bool())).collect();
             for ((w, _), x) in c.inputs.iter().zip(&inputs) {
                 act[*w as usize] = l0[*w as usize] ^ if *x == 1 { delta } else { 0 };
             }
-            let (e_ms, ()) = best(7, || halfgates::evaluate(c, &h, &mut act.clone(), &tables, 0));
+            let (e_ms, ()) = best(7, || threehalves::evaluate(c, &h, &mut act.clone(), &tables, 0));
             println!(
-                "  {name}: garble {:.0} ms ({:.0} ns/AND), evaluate {:.0} ms ({:.0} ns/AND), tables {:.1} MB",
+                "  {name}: three-halves garble {:.0} ms ({:.0} ns/AND), evaluate {:.0} ms ({:.0} ns/AND), tables {:.2} MB",
                 g_ms,
                 g_ms * 1e6 / c.ands as f64,
                 e_ms,
                 e_ms * 1e6 / c.ands as f64,
-                tables.len() as f64 * 16.0 / 1e6
+                threehalves::table_bytes(c.ands) as f64 / 1e6
             );
             let dz = prg.next_u128();
             let mk = |prg: &mut Prg, k: usize| -> (Vec<PBit>, Vec<u128>) {
