@@ -19,7 +19,7 @@ numbers change daily. Do not rely on it for anything of value.**
 | `pqtlsn-mpc` | The shared TLS client: key generation, decapsulation and key schedule on shares, request encryption with prover-private bytes, deferred release. Two evaluation engines behind one trait, `HandshakeEngine` (below), and a one-party `ClearEngine` behind the same trait; the driver that runs any of them against a server over TCP (`notarize`); the prover and notary in separate processes (`remote`); receipts and their verifier (`receipt`) |
 | `pqtlsn-tls` | What every party checks about a TLS 1.3 handshake it helps complete: the hello binding, the encrypted server flight, WebPKI; records and handshake messages; the HTTP/1.1 request. It holds no key material |
 | `pqtlsn-cli` | `pqtlsn probe`, `notarize-2pc` (in-process or `--notary host:port`), `notary-serve`, `notarize-quorum`, `verify` |
-| `lean/` | Lean 4: circuits as XOR-AND rows with theorems that the emitted circuit computes its specification (SHA-256 compression so far), and the arithmetic of the rounded ML-KEM decode |
+| `lean/` | Lean 4: circuits as XOR-AND rows with theorems that the emitted circuit computes its specification: SHA-256 and SHA-512 compression, Keccak-f[1600], the ChaCha20 block, the rounded ML-KEM decode, and the handshake and application-key stages as whole programs that output what RFC 8446 specifies. The Rust side loads the emitted, pinned artifacts; no hand-written version of those circuits remains |
 
 ## Two engines
 
@@ -29,7 +29,7 @@ numbers change daily. Do not rely on it for anything of value.**
 | Parties | prover + any number of seats | prover + one notary |
 | A forged receipt | prevented | prevented |
 | The prover reading the response before committing to it | prevented | **not prevented** (a cheating prover gets no receipt, but can look and retry) |
-| Cost of one handshake, measured in process against a live server, single runs, subject to change | about 108 MB | about 26 MB |
+| Cost of one session against a live server (single runs, subject to change) | about 95 MB; about 4 s and 1.65 GB per party | about 26 MB; about 1.6 s and 0.6 GB per party |
 
 Every receipt names its engine inside the signed bytes; `pqtlsn verify` reports it.
 
