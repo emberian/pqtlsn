@@ -54,9 +54,11 @@ pub mod no_answer {
     pub const ALERT: u32 = 0x200;
 }
 
-/// Errors of the instruction itself (the transaction fails; nothing changes).
+/// Errors of the instruction itself (the transaction fails; nothing changes). None is reachable
+/// for a buffer `Seal` took: `records::tile` checked the headers and lengths this walk reads, and
+/// `RecordOpen::update` refuses only an output shorter than its input.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StreamError {
+pub enum OpenError {
     /// Opening was asked for past the last record.
     OutOfOrder,
     /// The header is not a TLS 1.3 application-data record header of a valid length.
@@ -336,13 +338,13 @@ impl OpenState {
     /// 64-byte chunks of the open record, at least one, each record's tag taken at its end;
     /// concludes after the last record. An error leaves nothing changed that the caller keeps (the
     /// transaction fails).
-    pub fn open<S: Sha256>(&mut self, sha: &S, query: &Query, buf: &[u8], n_records: u32, budget: u32) -> Result<Progress, StreamError> {
+    pub fn open<S: Sha256>(&mut self, sha: &S, query: &Query, buf: &[u8], n_records: u32, budget: u32) -> Result<Progress, OpenError> {
         let mut left = budget.max(1) as usize;
         let mut chunk = [0u8; 64];
         let mut progressed = false;
         loop {
             if self.records >= n_records {
-                return Err(StreamError::OutOfOrder);
+                return Err(OpenError::OutOfOrder);
             }
             let at = self.offset as usize;
             if self.record_end == 0 {
@@ -352,13 +354,13 @@ impl OpenState {
                     return Ok(Progress::More);
                 }
                 left = left.saturating_sub(RECORD_COST);
-                let header: [u8; 5] = buf.get(at..at + 5).and_then(|h| h.try_into().ok()).ok_or(StreamError::BadHeader)?;
+                let header: [u8; 5] = buf.get(at..at + 5).and_then(|h| h.try_into().ok()).ok_or(OpenError::BadHeader)?;
                 let len = usize::from(u16::from_be_bytes([header[3], header[4]]));
                 if header[..3] != [0x17, 0x03, 0x03] || len <= 16 {
-                    return Err(StreamError::BadHeader);
+                    return Err(OpenError::BadHeader);
                 }
                 let end = at + 5 + len;
-                self.tag = buf.get(end - 16..end).and_then(|t| t.try_into().ok()).ok_or(StreamError::ChunkLength)?;
+                self.tag = buf.get(end - 16..end).and_then(|t| t.try_into().ok()).ok_or(OpenError::ChunkLength)?;
                 self.record = RecordOpen::begin(&self.key, &self.iv, self.seq, &header);
                 self.pending_zeros = 0;
                 self.have_last = 0;
@@ -374,11 +376,11 @@ impl OpenState {
                 return Ok(Progress::More);
             }
             let n = ((self.record_end - self.offset) as usize).min(64);
-            let c = buf.get(at..at + n).ok_or(StreamError::ChunkLength)?;
+            let c = buf.get(at..at + n).ok_or(OpenError::ChunkLength)?;
             if self.fault == 0 {
                 let out = &mut chunk[..n];
                 if !self.record.update(c, out) {
-                    return Err(StreamError::ChunkLength);
+                    return Err(OpenError::ChunkLength);
                 }
                 let pt = chunk;
                 self.plaintext(query, &pt[..n]);

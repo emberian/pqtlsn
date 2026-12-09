@@ -1967,6 +1967,7 @@ dependencies = [
  "base64",
  "litesvm",
  "pqtlsn-crypto",
+ "pqtlsn-sbf-crypto",
  "pqtlsn-sol-consumer",
  "pqtlsn-sol-extract",
  "pqtlsn-sol-program",

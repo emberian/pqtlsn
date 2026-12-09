@@ -1756,3 +1756,85 @@ fn a_closed_seat_set_cannot_come_back_at_its_address_with_other_keys() {
     // A request naming the closed set is refused.
     assert!(w.create_self(92, &price_query()).is_err());
 }
+
+/// A buffer is claimed only by a request it was made for: `Commit` takes only the account at
+/// `create_with_seed(submitter, buffer_seed(request), program)`, so a buffer its prover created in
+/// a transaction of its own cannot be claimed by another request's commitment (whose submitter
+/// would then get its rent at `CloseBuffer`).
+#[test]
+fn a_buffer_made_for_one_request_cannot_be_claimed_by_another() {
+    let mut w = World::new();
+    let spec = canned::Spec::new(&http("{\"data\":{\"price\":7}}"));
+    // The victim: a pool request the prover claimed, its buffer created on its own.
+    let victim = w.create_request(301, &price_query());
+    let sats = [0x31; 32];
+    let s = canned::session(&w.context(victim), sats, [0x31; 32], canned::records(&spec, &sats));
+    let buf = s.buffer();
+    let p = w.prover.insecure_clone();
+    let create = w.create_buffer(victim, buf.len(), &p);
+    w.send("create_buffer", &[create], &[&p]).unwrap();
+    let victims_buffer = w.ix.pdas.buffer(&p.pubkey(), &victim);
+    // The attacker: its own self-proving request, committed with the victim's buffer.
+    let attacker = w.requester.insecure_clone();
+    let theirs = w.create_self(302, &price_query()).unwrap();
+    let ctx = canned::Context { submitter: attacker.pubkey().to_bytes(), ..w.context(theirs) };
+    let sa = canned::session(&ctx, [0x32; 32], [0x32; 32], canned::records(&spec, &[0x32; 32]));
+    let mut ix = w.ix.commit(attacker.pubkey(), theirs, w.set, &sa.statement.to_bytes(), buf.len() as u32, &sa.pad, &sa.salt);
+    ix.accounts[3].pubkey = victims_buffer;
+    assert!(w.send("commit_foreign_buffer", &[ix], &[&attacker]).is_err(), "another request's buffer");
+    assert_eq!(w.data(&victims_buffer)[..32], [0u8; 32]);
+    // The victim commits with it, uploads and seals.
+    let ix = w.ix.commit(p.pubkey(), victim, w.set, &s.statement.to_bytes(), buf.len() as u32, &s.pad, &s.salt);
+    w.send("commit", &[ix], &[&p]).unwrap();
+    w.upload(victim, &buf, &p).unwrap();
+    w.seal(victim, &p).unwrap();
+    assert_eq!(w.buffer_of(victim), victims_buffer);
+}
+
+/// The outcome table's "pool claim lapsed, nothing sealed": a prover that commits and starts an
+/// upload but does not seal within its claim window reopens the request like one that never
+/// committed (the bond back, the request OPEN again with no buffer), its partial buffer's rent
+/// goes back to it (anyone closes the orphan), and a second prover fulfils the request.
+#[test]
+fn a_claim_that_lapses_unsealed_reopens_and_its_buffer_goes_back() {
+    let mut w = World::new();
+    let req = w.create_request(70, &price_query());
+    let sats = [0x70; 32];
+    let records = canned::records(&canned::Spec::new(&http("{\"data\":{\"price\":3}}")), &sats);
+    let s = canned::session(&w.context(req), sats, [70; 32], records.clone());
+    let p = w.prover.insecure_clone();
+    let buf = s.buffer();
+    let ix = w.ix.commit(p.pubkey(), req, w.set, &s.statement.to_bytes(), buf.len() as u32, &s.pad, &s.salt);
+    let create = w.create_buffer(req, buf.len(), &p);
+    w.send("commit", &[create, ix], &[&p]).unwrap();
+    w.send_paid("write", &[w.ix.write(p.pubkey(), req, 0, &buf[..22])], &p, &[]).unwrap();
+    let orphan = w.buffer_of(req);
+    assert!(w.settle(req).is_err(), "inside the window");
+    w.svm.warp_to_slot(w.now().0 + CLAIM_WINDOW + 1);
+    assert!(w.seal(req, &p).is_err(), "seal after the window");
+    let bp = w.balance(&w.prover_token);
+    w.settle(req).unwrap();
+    let d = w.data(&req);
+    assert_eq!((d[rq::STATE], d[rq::SETTLED]), (rq::OPEN, 0), "reopened");
+    assert_eq!(d[rq::SUBMITTER..rq::SUBMITTER + 32], [0; 32]);
+    assert_eq!(d[rq::BUFFER..rq::BUFFER + 32], [0; 32]);
+    assert_eq!(w.u32_at(&req, rq::BUFFER_LEN), 0);
+    assert_eq!(d[rq::STATEMENT_DIGEST..rq::STATEMENT_DIGEST + 32], [0; 32]);
+    assert_eq!(w.balance(&w.prover_token) - bp, BOND, "the bond back");
+    // The orphaned buffer: to its creator only, closed by anyone, at once.
+    let stranger = Keypair::new();
+    assert!(w.send("close_orphan_to_stranger", &[w.ix.close_buffer_to(req, orphan, stranger.pubkey())], &[]).is_err());
+    let (rent, before) = (w.lamports(&orphan), w.lamports(&p.pubkey()));
+    w.send("close_orphan", &[w.ix.close_buffer_to(req, orphan, p.pubkey())], &[]).unwrap();
+    assert_eq!(w.lamports(&orphan), 0);
+    assert_eq!(w.lamports(&p.pubkey()), before + rent);
+    // The same prover claims again and fulfils, its buffer at the same address made anew.
+    w.send("claim", &[w.ix.claim(p.pubkey(), req, w.prover_token)], &[&p]).unwrap();
+    w.svm.warp_to_slot(w.now().0 + 1);
+    let s2 = canned::session(&w.context(req), sats, [71; 32], records);
+    w.commit(req, &s2).unwrap();
+    w.release(req, &s2, 0, 71).unwrap();
+    w.release(req, &s2, 1, 71).unwrap();
+    w.open(req).unwrap();
+    assert_eq!(w.state(&req), rq::FULFILLED);
+}

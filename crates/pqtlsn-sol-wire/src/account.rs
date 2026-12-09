@@ -130,7 +130,7 @@ pub mod request {
     pub const MODE_SELF: u8 = 1;
 
     /// Created in [`MODE_POOL`], waiting for a prover's bond; also a pool request whose claim
-    /// lapsed with no commitment (`Settle` reopens it and returns the bond).
+    /// lapsed with nothing sealed (`Settle` reopens it and returns the bond).
     pub const OPEN: u8 = 0;
     /// The submitter is fixed: a prover that posted its bond, or the requester itself in
     /// [`MODE_SELF`]. Only it may commit. After `Commit` (the statement, the pad, a buffer of the
@@ -277,12 +277,26 @@ pub mod request {
     /// commitment: the secret is the seats' shares combined, xor this.
     pub const PAD: usize = 896; // 32
     /// The response buffer: an account the submitter created for the program (in the transaction
-    /// of `Commit`, its rent the submitter's) of [`BUFFER_HEAD`] + [`BUFFER_LEN`] bytes, whose
-    /// head `Commit` sets to this request's address; the records follow it.
+    /// of `Commit`, its rent the submitter's) of [`BUFFER_HEAD`] + [`BUFFER_LEN`] bytes, at
+    /// `create_with_seed(submitter, buffer_seed(request), program)`, whose head `Commit` sets to
+    /// this request's address; the records follow it.
     pub const BUFFER: usize = 928; // 32
     pub const HEAD_LEN: usize = 960;
     /// The buffer's head: the request it belongs to.
     pub const BUFFER_HEAD: usize = 32;
+
+    /// The seed of a request's buffer under its submitter: the request address's first 16 bytes
+    /// as lowercase hex (32 ASCII bytes, the most a seed may have).
+    #[must_use]
+    pub fn buffer_seed(request: &[u8; 32]) -> [u8; 32] {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut s = [0u8; 32];
+        for (i, b) in request[..16].iter().enumerate() {
+            s[2 * i] = HEX[usize::from(b >> 4)];
+            s[2 * i + 1] = HEX[usize::from(b & 15)];
+        }
+        s
+    }
     /// The query the request was created with (`pqtlsn_sol_extract::Query` bytes), right after
     /// the head: a consumer compares it with the query it asked, so an answer to another question
     /// is not taken for its own.
@@ -350,4 +364,18 @@ pub fn answer(data: &[u8]) -> Option<Answer<'_>> {
         value: data.get(RESULT_VALUE..RESULT_VALUE + len.min(128))?,
         slot: u64_at(data, RESULT_SLOT)?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_buffer_seed_is_the_requests_first_16_bytes_in_lowercase_hex() {
+        let mut req = [0u8; 32];
+        for (i, b) in req.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(37) ^ 0xa5;
+        }
+        let want: [u8; 32] = core::array::from_fn(|i| b"0123456789abcdef"[usize::from(if i % 2 == 0 { req[i / 2] >> 4 } else { req[i / 2] & 15 })]);
+        assert_eq!(super::request::buffer_seed(&req), want);
+        assert_eq!(&super::request::buffer_seed(&[0xab; 32])[..4], b"abab");
+    }
 }

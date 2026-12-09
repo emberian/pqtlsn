@@ -2,7 +2,7 @@
 //! `account::request::HEAD_LEN` is [`tail`].
 
 use crate::chain::{self, SolKeccak, SolSha};
-use crate::open::{OpenState, Outcome, Progress, StreamError};
+use crate::open::{OpenError, OpenState, Outcome, Progress};
 use crate::tail;
 use pinocchio::sysvars::{rent::Rent, Sysvar};
 use pinocchio::Resize;
@@ -12,6 +12,7 @@ use pinocchio::{
     AccountView, Address, ProgramResult,
 };
 use pinocchio_system::instructions::{Allocate, Assign, CreateAccount, Transfer};
+use pqtlsn_sbf_crypto::hkdf::Sha256 as _;
 use pqtlsn_sol_extract::Query;
 use pqtlsn_sol_wire::account::{request as rq, seats as st, *};
 use pqtlsn_sol_wire::release::{self, SeatRelease, SHARE_LEN};
@@ -33,7 +34,9 @@ pub mod err {
     pub const ALREADY_RELEASED: u32 = 7;
     pub const QUORUM: u32 = 8;
     pub const SATS: u32 = 9;
-    pub const STREAM: u32 = 11;
+    /// `Open` past the conclusion, or over records `Seal` would not have taken (unreachable for a
+    /// sealed buffer: see `open::OpenState::open`).
+    pub const OPEN: u32 = 11;
     pub const QUERY: u32 = 12;
     pub const TOO_EARLY: u32 = 13;
     pub const STALE: u32 = 14;
@@ -607,9 +610,13 @@ fn commit(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     }
     let digest = s.digest(&SolKeccak);
     // The buffer the response is uploaded into: a fresh account of the program (the submitter
-    // created it in this transaction, its rent the submitter's, back at `CloseBuffer`), which this
-    // request claims by writing its address at its head.
-    if !buffer.owned_by(id) || buffer.data_len() != rq::BUFFER_HEAD + buffer_len as usize {
+    // created it, its rent the submitter's, back at `CloseBuffer`), which this request claims by
+    // writing its address at its head. Only the one at `create_with_seed(submitter,
+    // buffer_seed(request), program)`: a buffer made for another request, or by another key, is
+    // not this request's to claim (its rent would go to this request's submitter).
+    let seed = rq::buffer_seed(req.address().as_array());
+    let expected = SolSha.hashv(&[submitter.address().as_ref(), &seed, id.as_ref()]);
+    if *buffer.address().as_array() != expected || !buffer.owned_by(id) || buffer.data_len() != rq::BUFFER_HEAD + buffer_len as usize {
         return Err(e(err::BUFFER));
     }
     {
@@ -874,9 +881,9 @@ fn tail_mut(r: &mut [u8]) -> Result<(&Query, &mut OpenState), ProgramError> {
     Ok((q, pod_mut(open)?))
 }
 
-/// Anyone streams the next records' bytes with the proof that they are the committed ones; a
-/// transaction whose stream does not check fails, so progress is never undone.
-/// Anyone, once the secret is out: open the next `budget` bytes of the sealed buffer.
+/// Anyone, once the secret is out: open the next `budget` bytes of the sealed buffer. Every call
+/// advances, and opening concludes for every buffer `Seal` took (`tests/open_concludes.rs`), so a
+/// RELEASED request always reaches an outcome `Settle` pays.
 fn open(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     let [payer, req, buffer] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
     signer(payer)?;
@@ -896,7 +903,7 @@ fn open(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     let progress = {
         let b = buffer.try_borrow()?;
         let (q, o) = tail_mut(&mut r)?;
-        o.open(&SolSha, q, &b[rq::BUFFER_HEAD..], n_records, budget).map_err(stream_err)?
+        o.open(&SolSha, q, &b[rq::BUFFER_HEAD..], n_records, budget).map_err(open_err)?
     };
     match progress {
         Progress::More => Ok(()),
@@ -904,9 +911,9 @@ fn open(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     }
 }
 
-fn stream_err(x: StreamError) -> ProgramError {
+fn open_err(x: OpenError) -> ProgramError {
     let _ = x;
-    e(err::STREAM)
+    e(err::OPEN)
 }
 
 fn conclude(r: &mut [u8], outcome: Outcome, slot: u64) -> ProgramResult {
@@ -943,7 +950,6 @@ fn conclude(r: &mut [u8], outcome: Outcome, slot: u64) -> ProgramResult {
 /// |---|---|---|---|
 /// | [`rq::FULFILLED`], [`rq::UNANSWERED`] | prover | each correct release | prover |
 /// | [`rq::NO_ANSWER`] | requester | each correct release | prover |
-/// | [`rq::EXPIRED_UNOPENED`] (only the prover holds the ciphertext) | requester | each correct release | requester |
 /// | [`rq::EXPIRED_SEATS_SILENT`] | requester | requester | prover |
 /// | [`rq::EXPIRED_UNCOMMITTED`] | requester | requester | prover |
 ///
@@ -952,8 +958,11 @@ fn conclude(r: &mut [u8], outcome: Outcome, slot: u64) -> ProgramResult {
 /// fee not paid returns to the requester. A concluded request therefore settles after its release
 /// window, or at once when every seat has released.
 ///
-/// A pool request still claimed when its claim window ends with no commitment, before its
-/// deadline, reopens: the bond goes back to the prover and any prover may claim it again.
+/// A [`rq::RELEASED`] request waits until anyone opens its sealed buffer to the end.
+///
+/// A pool request still claimed when its claim window ends with nothing sealed, before its
+/// deadline, reopens: the bond goes back to the prover, a buffer it began is an orphan its creator
+/// gets back by `CloseBuffer`, and any prover may claim it again.
 fn settle(id: &Address, a: &mut [AccountView], _d: &[u8]) -> ProgramResult {
     let [req, escrow, set, vault, prover_token, requester_token, mint, token] = a else {
         return Err(ProgramError::NotEnoughAccountKeys);
@@ -985,10 +994,9 @@ fn settle(id: &Address, a: &mut [AccountView], _d: &[u8]) -> ProgramResult {
         match state {
             rq::OPEN | rq::CLAIMED => {
                 let window_over = slot > rd_u64(&r, rq::CLAIM_SLOT)?.saturating_add(rd_u64(&r, rq::CLAIM_WINDOW)?);
-                // A claim that lapsed before an upload began reopens; a started, unsealed upload
-                // waits for the deadline and expires (its buffer then closes to the submitter).
-                let unstarted = rd_u32(&r, rq::BUFFER_LEN)? == 0;
-                if state == rq::CLAIMED && r[rq::MODE] == rq::MODE_POOL && window_over && unstarted && slot <= deadline {
+                // A pool claim that lapsed with nothing sealed reopens, whether or not an upload
+                // began (its buffer is then an orphan its creator closes at once).
+                if state == rq::CLAIMED && r[rq::MODE] == rq::MODE_POOL && window_over && slot <= deadline {
                     reopen = true;
                 } else if slot <= deadline {
                     return Err(e(err::TOO_EARLY));
@@ -1016,6 +1024,12 @@ fn settle(id: &Address, a: &mut [AccountView], _d: &[u8]) -> ProgramResult {
             r[rq::STATE] = rq::OPEN;
             wr(&mut r, rq::SUBMITTER, &[0; 32])?;
             wr(&mut r, rq::CLAIM_SLOT, &0u64.to_le_bytes())?;
+            // Everything `Commit` set: the next claimant commits afresh.
+            r[rq::ENGINE] = 0;
+            for at in [rq::BUFFER, rq::STATEMENT_DIGEST, rq::SATS_COMMIT, rq::SID, rq::PAD] {
+                wr(&mut r, at, &[0; 32])?;
+            }
+            wr(&mut r, rq::BUFFER_LEN, &0u32.to_le_bytes())?;
         } else {
             if expired != 0 {
                 state = rq::EXPIRED;
@@ -1090,21 +1104,33 @@ pub const SILENT_EVENT: &[u8] = b"pqtlsn/silent";
 /// Anyone, once the request settled: the buffer's rent back to the submitter that paid it.
 fn close_buffer(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     let [req, buffer, submitter] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
-    load_request(id, req)?;
-    let req_addr = Address::new_from_array(*req.address().as_array());
     if !d.is_empty() {
         return Err(BAD);
     }
+    // The rent goes only to the key that made the buffer for this request: its address is
+    // `create_with_seed(submitter, buffer_seed(request), program)`.
+    let seed = rq::buffer_seed(req.address().as_array());
+    if !buffer.owned_by(id)
+        || *buffer.address().as_array() != SolSha.hashv(&[submitter.address().as_ref(), &seed, id.as_ref()])
+        || buffer.data_len() < rq::BUFFER_HEAD
     {
+        return Err(STATE);
+    }
+    let head = arr::<32>(&buffer.try_borrow()?, 0)?;
+    if head != *req.address().as_array() && head != [0; 32] {
+        return Err(STATE);
+    }
+    // The request's own buffer waits for settlement. Any other is an orphan, closed at once: made
+    // and never committed, or the upload of a claim that lapsed unsealed (`Settle` reopened the
+    // request), or one whose request is gone.
+    if load_request(id, req).is_ok() {
         let mut r = req.try_borrow_mut()?;
-        if r[rq::SETTLED] == 0 || rd_u32(&r, rq::BUFFER_LEN)? == 0 {
-            return Err(e(err::WRONG_STATE));
+        if r[rq::BUFFER..rq::BUFFER + 32] == *buffer.address().as_array() {
+            if r[rq::SETTLED] == 0 || rd_u32(&r, rq::BUFFER_LEN)? == 0 {
+                return Err(e(err::WRONG_STATE));
+            }
+            wr(&mut r, rq::BUFFER_LEN, &0u32.to_le_bytes())?;
         }
-        if r[rq::SUBMITTER..rq::SUBMITTER + 32] != *submitter.address().as_array() {
-            return Err(STATE);
-        }
-        check_buffer(id, &req_addr, &r, buffer)?;
-        wr(&mut r, rq::BUFFER_LEN, &0u32.to_le_bytes())?;
     }
     close_into(buffer, submitter)
 }

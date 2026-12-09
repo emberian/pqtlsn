@@ -41,9 +41,6 @@ pub const RECORD_DEPTH: usize = 10;
 /// Frontier depth of the tree over records: fewer than `2^16` records per direction.
 pub const RECORDS_DEPTH: usize = 16;
 
-/// A protected record split into header, ciphertext and tag; `None` unless the header's length is
-/// the rest of the record, within RFC 8446's limit, with at least one ciphertext byte (the inner
-/// content type is always encrypted).
 /// The records a sealed response buffer holds (design D11): every header `17 03 03` with a length
 /// [`split`] accepts, the records tiling the buffer exactly. `None` otherwise, or for an empty
 /// buffer: a record the program would refuse to open cannot be sealed.
@@ -70,6 +67,9 @@ pub fn buffer_commitment<H: Keccak>(h: &H, records: &[&[u8]]) -> [u8; 32] {
     h.hashv(records)
 }
 
+/// A protected record split into header, ciphertext and tag; `None` unless the header's length is
+/// the rest of the record, within RFC 8446's limit, with at least one ciphertext byte (the inner
+/// content type is always encrypted).
 #[must_use]
 pub fn split(record: &[u8]) -> Option<([u8; 5], &[u8], [u8; TAG])> {
     let header: [u8; 5] = record.get(..5)?.try_into().ok()?;

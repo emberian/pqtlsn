@@ -47,7 +47,7 @@ chain-ordered session from a tab is not wired yet.
 For a requester with no off-chain presence: a program asking by CPI, a light client. Public data only, since the
 prover sees every request byte. The request carries the template's bytes, so a prover can read what to send.
 Any prover may `Claim` it by posting a bond; it then has the claim window to commit. A claim that lapses with
-nothing uploaded reopens the request and returns the bond. **Decided, not built:** a request naming its one
+nothing sealed reopens the request and returns the bond (a buffer it began goes back to it). **Decided, not built:** a request naming its one
 allowed prover.
 
 ## 3. The flow
@@ -113,7 +113,7 @@ The rule: no escrowed amount moves from one party to another unless only that pa
 | FULFILLED | to the prover | to each correct release in the window | back |
 | UNANSWERED | to the prover (the server answered the question as posed) | same | back |
 | NO_ANSWER | back to the requester | same | back |
-| pool claim lapsed, nothing uploaded | — | — | back; the request reopens |
+| pool claim lapsed, nothing sealed | — | — | back; the request reopens |
 | EXPIRED, uncommitted | back | back | back |
 | EXPIRED, seats silent | back | back (nobody is paid) | back |
 

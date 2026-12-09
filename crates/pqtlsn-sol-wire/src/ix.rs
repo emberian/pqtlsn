@@ -52,8 +52,8 @@ pub const RECONSTRUCT: u8 = 10;
 // Tag 11 (the Merkle-proved stream) is retired: the response is opened from the sealed buffer.
 /// `[request w, escrow w, seat_set w, vault w, prover_token w, requester_token w, mint,
 /// token_program]`: pays out the outcome (see [`crate::account::request`]) once nothing can change
-/// it, or reopens a pool request whose claim lapsed uncommitted before the deadline (the bond back
-/// to the prover). A concluded request settles after its release window, or at once when every
+/// it, or reopens a pool request whose claim lapsed unsealed before the deadline (the bond back to
+/// the prover; a buffer it began is an orphan, see [`CLOSE_BUFFER`]). A concluded request settles after its release window, or at once when every
 /// seat has released.
 pub const SETTLE: u8 = 12;
 /// `[requester s, request w, escrow w, requester_token w, mint, token_program, payer w]`: after
@@ -83,8 +83,10 @@ pub const SEAL: u8 = 24;
 /// the next `budget` ciphertext bytes of the sealed buffer (rounded to whole 64-byte chunks, at
 /// least one), from record 0 in order, concluding at the last record.
 pub const OPEN: u8 = 25;
-/// `[request w, buffer w, submitter w]`: anyone, once the request settled, closes the
-/// buffer; its rent goes to the submitter that paid it. `CloseRequest` waits for it.
+/// `[request w, buffer w, submitter w]`: anyone closes a buffer, its rent to the key its address
+/// derives from (`create_with_seed(submitter, buffer_seed(request), program)`): the request's own
+/// buffer once the request settled (`CloseRequest` waits for it), any other at once (one never
+/// committed, or the upload of a pool claim that lapsed unsealed, or one whose request is gone).
 pub const CLOSE_BUFFER: u8 = 26;
 
 /// Domain of [`Rotation::digest`].

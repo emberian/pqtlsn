@@ -83,10 +83,10 @@ impl Pdas {
     }
 }
 
-/// The seed of a request's buffer under its submitter: the request address's first 16 bytes, hex.
+/// The seed of a request's buffer under its submitter ([`request::buffer_seed`]).
 #[must_use]
 pub fn buffer_seed(request: &Address) -> String {
-    request.as_ref()[..16].iter().map(|b| format!("{b:02x}")).collect()
+    String::from_utf8(request::buffer_seed(request.as_array()).to_vec()).expect("hex")
 }
 
 /// Instruction builders, one per program instruction (account lists as in `pqtlsn_sol_wire::ix`).
@@ -224,7 +224,13 @@ impl Ix {
 
     /// Anyone, once the request settled: the buffer's rent to `submitter`, who paid it.
     pub fn close_buffer(&self, req: Address, submitter: Address) -> Instruction {
-        self.ix(vec![w(req), w(self.pdas.buffer(&submitter, &req)), w(submitter)], vec![ix::CLOSE_BUFFER])
+        self.close_buffer_to(req, self.pdas.buffer(&submitter, &req), submitter)
+    }
+
+    /// [`Ix::close_buffer`] of the buffer at `buffer`, its rent to `to` (the program pays only the
+    /// key the buffer's address derives from).
+    pub fn close_buffer_to(&self, req: Address, buffer: Address, to: Address) -> Instruction {
+        self.ix(vec![w(req), w(buffer), w(to)], vec![ix::CLOSE_BUFFER])
     }
 
     /// Seat `seat` releases `share` with its Jorts signature over the request's stored commitment
