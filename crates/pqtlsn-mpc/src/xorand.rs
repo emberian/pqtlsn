@@ -630,10 +630,25 @@ pub enum Program {
     /// HKDF-Expand-Label(s, "iv", "", 12)` (RFC 8446 section 7.3), the resumption engine's client write
     /// key and IV from `CATS`. Theorem `PqTlsn.Circuit.Resumption.trafficKeys_eval`.
     TrafficKeysSha256,
+    /// Stage H1 of the opened-inner-state key schedule for X25519MLKEM768, 2 parties, 6-bit shares:
+    /// inputs the shares, `H(ek)`, then party `p`'s X25519 share at `shareBits + 256 + 255 p + j`;
+    /// outputs `IV1(HS) ‖ IV2(HS)` with `HS` extracted from `K ‖ le32(Σ u_p mod p)`. Theorem
+    /// `PqTlsn.Circuit.HybridH1.hybridH1_eval`.
+    KsH1HybN2K6,
+    /// As [`Program::KsH1HybN2K6`], 3 parties, 6-bit shares.
+    KsH1HybN3K6,
+    /// 4 parties, 7-bit shares.
+    KsH1HybN4K7,
+    /// 5 parties, 7-bit shares.
+    KsH1HybN5K7,
+    /// RFC 8446 §7.2 for SHA-384: input a 48-byte traffic secret, output
+    /// `HKDF-Expand-Label(secret, "traffic upd", "", 48)`. Theorem
+    /// `PqTlsn.Circuit.Stages384.keyUpdate384_eval`.
+    KeyUpdateSha384,
 }
 
 impl Program {
-    pub const ALL: [Self; 31] = [
+    pub const ALL: [Self; 36] = [
         Self::HandshakeN2K6,
         Self::HandshakeN2K7,
         Self::HandshakeN3K6,
@@ -665,6 +680,11 @@ impl Program {
         Self::TthInnerApSha256,
         Self::AppStageSha256K16,
         Self::TrafficKeysSha256,
+        Self::KsH1HybN2K6,
+        Self::KsH1HybN3K6,
+        Self::KsH1HybN4K7,
+        Self::KsH1HybN5K7,
+        Self::KeyUpdateSha384,
     ];
 
     /// Stage H1 of the key schedule with opened inner states for `parties` shares rounded to
@@ -677,6 +697,18 @@ impl Program {
             (3, 6) => Some(Self::KsH1N3K6),
             (4, 7) => Some(Self::KsH1N4K7),
             (5, 7) => Some(Self::KsH1N5K7),
+            _ => None,
+        }
+    }
+
+    /// Stage H1 of the opened-inner-state key schedule for X25519MLKEM768.
+    #[must_use]
+    pub fn ks_h1_hybrid(parties: usize, bits: usize) -> Option<Self> {
+        match (parties, bits) {
+            (2, 6) => Some(Self::KsH1HybN2K6),
+            (3, 6) => Some(Self::KsH1HybN3K6),
+            (4, 7) => Some(Self::KsH1HybN4K7),
+            (5, 7) => Some(Self::KsH1HybN5K7),
             _ => None,
         }
     }
@@ -728,6 +760,11 @@ impl Program {
             Self::HandshakeN5K7 => "handshake_mlkem_sha256_n5_k7",
             Self::AppStageSha256 => "app_stage_sha256",
             Self::KeyUpdateSha256 => "key_update_sha256",
+            Self::KeyUpdateSha384 => "key_update_sha384",
+            Self::KsH1HybN2K6 => "ks_h1_x25519mlkem_sha256_n2_k6",
+            Self::KsH1HybN3K6 => "ks_h1_x25519mlkem_sha256_n3_k6",
+            Self::KsH1HybN4K7 => "ks_h1_x25519mlkem_sha256_n4_k7",
+            Self::KsH1HybN5K7 => "ks_h1_x25519mlkem_sha256_n5_k7",
             Self::AppStageSha256K16 => "app_stage_sha256_k16",
             Self::AppStageSha384 => "app_stage_sha384",
             Self::Sha384N2K6 => "handshake_mlkem_sha384_n2_k6",
@@ -765,6 +802,11 @@ impl Program {
             Self::HandshakeN5K7 => include_str!("../artifacts/handshake_mlkem_sha256_n5_k7.prog"),
             Self::AppStageSha256 => include_str!("../artifacts/app_stage_sha256.prog"),
             Self::KeyUpdateSha256 => include_str!("../artifacts/key_update_sha256.prog"),
+            Self::KeyUpdateSha384 => include_str!("../artifacts/key_update_sha384.prog"),
+            Self::KsH1HybN2K6 => include_str!("../artifacts/ks_h1_x25519mlkem_sha256_n2_k6.prog"),
+            Self::KsH1HybN3K6 => include_str!("../artifacts/ks_h1_x25519mlkem_sha256_n3_k6.prog"),
+            Self::KsH1HybN4K7 => include_str!("../artifacts/ks_h1_x25519mlkem_sha256_n4_k7.prog"),
+            Self::KsH1HybN5K7 => include_str!("../artifacts/ks_h1_x25519mlkem_sha256_n5_k7.prog"),
             Self::AppStageSha256K16 => include_str!("../artifacts/app_stage_sha256_k16.prog"),
             Self::AppStageSha384 => include_str!("../artifacts/app_stage_sha384.prog"),
             Self::Sha384N2K6 => include_str!("../artifacts/handshake_mlkem_sha384_n2_k6.prog"),
@@ -1295,6 +1337,49 @@ mod tests {
         assert!(Prog::parse(&bad).is_err());
     }
 
+    /// Hybrid H1 against the native IV1/IV2 of `HS = HKDF-Extract(early, K ‖ le32(Σ u mod p))`.
+    #[test]
+    fn hybrid_h1_programs_match_the_key_schedule() {
+        use crate::circuit::bytes_to_bits;
+        use pqtlsn_crypto::field::Fe25519;
+        use pqtlsn_crypto::kdf::{hkdf_extract, HashAlg};
+        use pqtlsn_crypto::rng::Prg;
+        use pqtlsn_crypto::sha2::{compress256, IV256};
+        let alg = HashAlg::Sha256;
+        let iv = |key: &[u8], c: u8| {
+            let mut b = [0u8; 64];
+            b[..key.len()].copy_from_slice(key);
+            let mut h = IV256;
+            compress256(&mut h, &b.map(|x| x ^ c));
+            h.iter().flat_map(|v| (0..32).map(move |j| (v >> j) & 1 == 1)).collect::<Vec<bool>>()
+        };
+        let mut prg = Prg::new(&[0x4a; 32], 0);
+        for (n, k) in [(2usize, 6usize), (3, 6), (4, 7), (5, 7)] {
+            let p = Program::ks_h1_hybrid(n, k).unwrap().prog();
+            let rs: Vec<Vec<u64>> = (0..n).map(|_| (0..256).map(|_| prg.below(1 << k)).collect()).collect();
+            let us: Vec<Fe25519> = (0..n).map(|_| Fe25519::random(&mut prg)).collect();
+            let ekh = prg.seed();
+            let mut m = [0u8; 32];
+            for i in 0..256 {
+                let s = rs.iter().map(|r| r[i]).sum::<u64>() % (1 << k);
+                if ((s >> (k - 1)) ^ (s >> (k - 2))) & 1 == 1 {
+                    m[i / 8] |= 1 << (i % 8);
+                }
+            }
+            let kk = pqtlsn_crypto::keccak::sha3_512(&[&m[..], &ekh[..]].concat());
+            let ss = us[1..].iter().fold(us[0], |a, u| a.add(u)).to_bytes_le();
+            let hs = hkdf_extract(alg, &pqtlsn_crypto::tls13::early_derived(alg), &[&kk[..32], &ss[..]].concat());
+            let mut x: Vec<bool> = rs.iter().flat_map(|r| r.iter().flat_map(move |v| (0..k).map(move |j| (v >> j) & 1 == 1))).collect();
+            x.extend(bytes_to_bits(&ekh));
+            for u in &us {
+                x.extend_from_slice(&bytes_to_bits(&u.to_bytes_le())[..255]);
+            }
+            let mut want = iv(&hs, 0x36);
+            want.extend(iv(&hs, 0x5c));
+            assert_eq!(p.eval(&x), want, "n {n}");
+        }
+    }
+
     /// The SHA-384 handshake and application-stage programs against `pqtlsn_crypto`'s schedule.
     #[test]
     fn sha384_programs_match_the_key_schedule() {
@@ -1515,6 +1600,14 @@ mod tests {
             let c = b.finish();
             let w = c.eval(&bytes_to_bits(&s));
             assert_eq!(bits_to_bytes(&outs.iter().map(|o| Circuit::read(&w, *o)).collect::<Vec<_>>()), want);
+        }
+        // SHA-384.
+        let p = Program::KeyUpdateSha384.prog();
+        assert_eq!(p.calls.len(), 4);
+        for _ in 0..2 {
+            let s = HashAlg::Sha384.hash(&prg.seed());
+            let want = hkdf_expand_label(HashAlg::Sha384, &s, "traffic upd", b"", 48);
+            assert_eq!(bits_to_bytes(&p.eval(&bytes_to_bits(&s))), want);
         }
     }
 

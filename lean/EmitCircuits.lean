@@ -14,6 +14,7 @@ import PqTlsn.Circuit.HandshakeSplit
 import PqTlsn.Circuit.Resumption
 import PqTlsn.Circuit.Hybrid
 import PqTlsn.Circuit.Stages384
+import PqTlsn.Circuit.HybridH1
 import PqTlsn.Circuit.Aes
 import PqTlsn.Circuit.Gf128
 
@@ -80,7 +81,11 @@ def programs : List (String × Prog × String) :=
   ([(4, 1), (4, 2), (5, 3), (5, 4)].map fun (k, n) =>
     (s!"handshake_x25519mlkem_sha256_n{n + 1}_k{k + 2}", PqTlsn.Circuit.Hybrid.hybridProg k n,
       "PqTlsn.Circuit.Hybrid.hybrid_eval")) ++
-  [("app_stage_sha384", PqTlsn.Circuit.Stages384.app384Prog, "PqTlsn.Circuit.Stages384.app384_eval")] ++
+  ([(4, 1), (4, 2), (5, 3), (5, 4)].map fun (k, n) =>
+    (s!"ks_h1_x25519mlkem_sha256_n{n + 1}_k{k + 2}", PqTlsn.Circuit.HybridH1.hybridH1Prog k n,
+      "PqTlsn.Circuit.HybridH1.hybridH1_eval")) ++
+  [("app_stage_sha384", PqTlsn.Circuit.Stages384.app384Prog, "PqTlsn.Circuit.Stages384.app384_eval"),
+   ("key_update_sha384", PqTlsn.Circuit.Stages384.keyUpdate384Prog, "PqTlsn.Circuit.Stages384.keyUpdate384_eval")] ++
   ([(4, 1), (4, 2), (5, 3), (5, 4)].map fun (k, n) =>
     (s!"handshake_mlkem_sha384_n{n + 1}_k{k + 2}", PqTlsn.Circuit.Stages384.hs384Prog k n,
       "PqTlsn.Circuit.Stages384.hs384_eval")) ++

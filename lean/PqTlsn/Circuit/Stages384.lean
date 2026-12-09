@@ -260,4 +260,47 @@ theorem app384_eval (ms hh : List UInt8) (hms : ms.length = 48) (hhh : hh.length
     simp [app384Spec, Kdf384.deriveSecret_length, expandLabel, hkdfExpand1, Kdf384.hmac_length, sha3_512]
   exact h.2 i (by rw [h.1, hl]; exact hi) b hb
 
+/-! ## KeyUpdate -/
+
+/-- RFC 8446 §7.2 for SHA-384: from a 48-byte traffic secret, the next one. -/
+def keyUpdate384P : PB (List Byte) := do
+  let k ← hmacKeyP (inBytes 0 48)
+  expandLabelP k "traffic upd" [] 48
+
+def keyUpdate384Spec (s : List UInt8) : List UInt8 := expandLabel s "traffic upd" [] 48
+
+theorem keyUpdate384P_sound (s : List UInt8) (hs : s.length = 48) :
+    PSound keyUpdate384P fun w d => BsDen w (inBytes 0 48) s → BsDen w d (keyUpdate384Spec s) := by
+  unfold keyUpdate384P
+  refine PSound.bind (hmacKeyP_sound _ s) fun k =>
+    (expandLabelP_sound k "traffic upd" [] 48 s [] (by omega)).mono fun w d h hk hs' =>
+      h (hk hs') ⟨rfl, fun i hi => absurd hi (Nat.not_lt_zero _)⟩
+
+theorem pfresh_keyUpdate384P : PFresh keyUpdate384P 384 fun n d => BytesBelow n d := by
+  unfold keyUpdate384P
+  exact PFresh.bind (pfresh_hmacKeyP (inBytes_below 0 48 384 (by decide))) fun k _ _ hk =>
+    pfresh_expandLabelP hk (BytesBelow.nil _) _ _
+
+def keyUpdate384Prog : Prog := program 384 keyUpdate384P fun d => d.flatMap fun x => x.toList
+
+theorem keyUpdate384Prog_wf : keyUpdate384Prog.Wf = true := PFresh.wf pfresh_keyUpdate384P _
+
+/-- **The emitted SHA-384 KeyUpdate program.** From the bits of a 48-byte traffic secret `s`,
+output `8 i + b` is bit `b` of byte `i` of `HKDF-Expand-Label(s, "traffic upd", "", 48)`. -/
+theorem keyUpdate384_eval (s : List UInt8) (hs : s.length = 48) :
+    ∀ (i : Nat) (_ : i < 48) (b : Nat) (_ : b < 8),
+      (keyUpdate384Prog.outputs.getD (8 * i + b) (Lin.const false)).val (keyUpdate384Prog.eval (bytesInput s)) =
+        ((keyUpdate384Spec s).getD i 0).toBitVec.getLsbD b := by
+  intro i hi b hb
+  let w := keyUpdate384Prog.eval (bytesInput s)
+  have hin : ∀ t, t < 384 → w t = bytesInput s t := fun t ht => keyUpdate384Prog.eval_input keyUpdate384Prog_wf _ t ht
+  have hm := inBytes_den w 0 s fun j hj c hc => by
+    rw [hin _ (by omega)]
+    simp only [bytesInput, show (8 * (0 + j) + c) / 8 = j by omega, show (8 * (0 + j) + c) % 8 = c by omega]
+  rw [hs] at hm
+  have h := (keyUpdate384P_sound s hs).program 384 _ w (keyUpdate384Prog.eval_sat keyUpdate384Prog_wf _) hm
+  show ((((keyUpdate384P.run 384).val.flatMap fun x => x.toList).getD (8 * i + b) (Lin.const false))).val w = _
+  rw [flatMap_getD_vec _ zeroB (fun j hj => by simp [zeroB]) i b hb]
+  exact h.2 i (by rw [h.1]; simpa [keyUpdate384Spec, expandLabel, hkdfExpand1, Kdf384.hmac_length] using hi) b hb
+
 end PqTlsn.Circuit.Stages384
