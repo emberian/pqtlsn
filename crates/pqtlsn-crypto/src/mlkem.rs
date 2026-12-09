@@ -564,6 +564,15 @@ impl DecapsKey {
         &self.dk[384 * k..768 * k + 32]
     }
 
+    /// `K-PKE.Decrypt(dk_PKE, c)` (FIPS 203 Algorithm 15): the message, with no re-encryption
+    /// check. See [`cpa_encrypt`].
+    pub fn cpa_decrypt(&self, ct: &[u8]) -> Result<[u8; 32], MlKemError> {
+        if ct.len() != self.params.ct_len() {
+            return Err(MlKemError::Length);
+        }
+        Ok(kpke_decrypt(&self.params, &self.dk[..384 * self.params.k], ct))
+    }
+
     /// `ML-KEM.Decaps_internal`: the shared secret, or the implicit-rejection secret `J(z || c)`
     /// if the re-encryption of the decrypted message differs from `ct` in any byte.
     pub fn decapsulate(&self, ct: &[u8]) -> Result<[u8; 32], MlKemError> {
@@ -591,6 +600,17 @@ impl DecapsKey {
         ct2.zeroize();
         Ok(out)
     }
+}
+
+/// `K-PKE.Encrypt(ek, m, r)` (FIPS 203 Algorithm 14) after the encapsulation-key check: the
+/// CPA-secure public-key encryption under ML-KEM, without the Fujisaki-Okamoto transform. FIPS 203
+/// does not offer it as an interface; it is here for the Masny-Rindal base OT, which is specified
+/// over exactly this scheme.
+pub fn cpa_encrypt(params: &Params, ek: &[u8], m: &[u8; 32], r: &[u8; 32]) -> Result<Vec<u8>, MlKemError> {
+    validate_ek(params, ek)?;
+    let mut ct = vec![0u8; params.ct_len()];
+    kpke_encrypt(params, ek, m, r, &mut ct);
+    Ok(ct)
 }
 
 /// `ML-KEM.Encaps_internal(ek, m)`: `(ciphertext, shared secret)`, after validating `ek`.

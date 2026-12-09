@@ -1,19 +1,32 @@
-//! Endemic 1-out-of-2 OT from ML-KEM-1024 (Masny and Rindal, "Endemic Oblivious Transfer",
-//! ePrint 2019/706, the KEM-based construction).
+//! Endemic 1-out-of-2 OT from Module-LWE: Masny and Rindal, "Endemic Oblivious Transfer"
+//! (CCS 2019, ePrint 2019/706), Appendix D.3, instantiated with ML-KEM-1024's K-PKE.
 //!
-//! For each OT the receiver with choice bit `b` generates an ML-KEM key pair with public vector
-//! `t_hat`, picks `r_(1-b)` uniformly in `R_q^k` and sets `r_b = t_hat - H_b(r_(1-b))`. The
-//! sender reconstructs two encapsulation keys `t_j = r_j + H_j(r_(1-j))` and encapsulates to
-//! both; the receiver can decapsulate only the one it generated. The two KEM secrets are the OT
-//! strings (the sender does not choose them: "endemic"). The receiver's bit is hidden because an
-//! ML-KEM public vector is indistinguishable from uniform (Module-LWE); the other string is hidden
-//! because the receiver cannot know a secret key for a key that a random oracle fixed after it
-//! committed to `r_b`.
+//! As D.3 specifies: the key agreement is Kyber's CPA public-key encryption (here FIPS 203 K-PKE,
+//! [`mlkem::cpa_encrypt`] / [`DecapsKey::cpa_decrypt`], with no Fujisaki-Okamoto transform); the
+//! public key is uncompressed (ML-KEM's 12-bit `t_hat` with `q = 3329 < 2^12`); both public keys
+//! of one OT share the receiver's `rho`; the hash to the key space expands a XOF stream and
+//! applies `Parse` (rejection sampling, [`mlkem::hash_to_module`]) to get a uniform element of
+//! `R_q^k`; the group operation is coefficient-wise addition of the `t` parts.
 //!
-//! A sender that sends a malformed ciphertext makes the receiver derive a string the sender does
-//! not know (ML-KEM implicit rejection). In the OT extension built on these seeds that is caught
-//! by the KOS check, and the abort reveals at most the guessed choice bits, the same bound KOS
-//! itself gives a cheating receiver; seeds are per session.
+//! For OT `i` the receiver with choice `b` generates a key pair `(t_hat, rho)`, picks `r_(1-b)`
+//! uniformly in `R_q^k` and sends `r_b = t_hat - H_b(r_(1-b))` and `r_(1-b)`. The sender
+//! reconstructs `t_j = r_j + H_j(r_(1-j))`, encrypts a fresh uniform 32-byte message `m_j` under
+//! `(t_j, rho)` and keeps `seed_j = H(sid, i, j, m_j)`; the receiver decrypts the ciphertext for
+//! its `b`. The strings are random ("endemic"): neither party chooses them.
+//!
+//! What is proven, and what is not (state it wherever this OT is relied on):
+//! * Corollary D.7 gives stand-alone security in the classical programmable random-oracle model:
+//!   against a malicious sender up to `(n - 1) eps_MLWE`, against a malicious receiver up to
+//!   `Q eps_MLWE` with a running-time loss `Q` (the proof rewinds) and an additional `Q^2` loss.
+//!   There is no QROM proof, and the paper withdrew its original UC claim.
+//! * Batching: McQuoid, Rosulek and Roy (Asiacrypt 2021, ePrint 2021/682, Lemma 1) show that
+//!   naive batching of Masny-Rindal OTs is insecure (a receiver can reuse one message in every
+//!   instance). Every hash here is bound to the session identifier and the instance index `i`,
+//!   which is their fix: the masks of different instances are independent random oracles.
+//! * K-PKE is not a FIPS 203 interface, so this OT is outside the validated ML-KEM boundary.
+//! * A decryption failure (probability below `2^-174` for ML-KEM-1024) gives the receiver a
+//!   string the sender does not hold; in the OT extension built on these seeds that is caught by
+//!   the consistency check, as is a sender that encrypts garbage.
 
 use super::OtError;
 use crate::keccak::shake256_parts;
@@ -38,7 +51,7 @@ fn mask(j: u8, other: &[u8], rho: &[u8], sid: &[u8], index: usize) -> Vec<Poly> 
     mlkem::hash_to_module(&P, &seed, j)
 }
 
-fn seed_from_secret(k: &[u8; 32], j: u8, sid: &[u8], index: usize) -> u128 {
+fn seed_from_message(k: &[u8; 32], j: u8, sid: &[u8], index: usize) -> u128 {
     let mut out = [0u8; 16];
     shake256_parts(&[b"pqtlsn/endemic-ot/seed", &(index as u64).to_le_bytes(), &[j], sid, k], &mut out);
     u128::from_le_bytes(out)
@@ -93,10 +106,10 @@ impl BaseOtReceiver {
             // Select the ciphertext without branching on b.
             let m = crate::ct::mask64(b) as u8;
             let ct: Vec<u8> = cts[..1568].iter().zip(&cts[1568..]).map(|(c0, c1)| (c1 & m) | (c0 & !m)).collect();
-            let mut k = dk.decapsulate(&ct).map_err(|_| OtError::Malformed)?;
-            let s0 = seed_from_secret(&k, 0, &self.sid, i);
-            let s1 = seed_from_secret(&k, 1, &self.sid, i);
-            k.zeroize();
+            let mut msg = dk.cpa_decrypt(&ct).map_err(|_| OtError::Malformed)?;
+            let s0 = seed_from_message(&msg, 0, &self.sid, i);
+            let s1 = seed_from_message(&msg, 1, &self.sid, i);
+            msg.zeroize();
             out.push(if b { s1 } else { s0 });
         }
         Ok(out)
@@ -122,9 +135,11 @@ pub fn sender_respond(receiver_msg: &[u8], count: usize, sid: &[u8], prg: &mut P
             let t = mlkem::module_add(mine, &mask(j, other_bytes, rho, sid, i), false);
             let mut ek = mlkem::encode_public_share(&t);
             ek.extend_from_slice(rho);
-            let (ct, mut k) = mlkem::encapsulate(&P, &ek, prg).map_err(|_| OtError::Malformed)?;
-            seeds[j as usize] = seed_from_secret(&k, j, sid, i);
-            k.zeroize();
+            let (mut msg, mut coins) = (prg.seed(), prg.seed());
+            let ct = mlkem::cpa_encrypt(&P, &ek, &msg, &coins).map_err(|_| OtError::Malformed)?;
+            seeds[j as usize] = seed_from_message(&msg, j, sid, i);
+            msg.zeroize();
+            coins.zeroize();
             reply.extend_from_slice(&ct);
         }
         out.push((seeds[0], seeds[1]));
@@ -167,5 +182,20 @@ mod tests {
         assert_eq!(sender_respond(&bad, 2, b"sid-a", &mut prg).unwrap_err(), OtError::Malformed);
         let (state, _) = BaseOtReceiver::start(&choices, b"sid-a", &mut prg);
         assert_eq!(state.finish(&m2[1..]).unwrap_err(), OtError::Malformed);
+    }
+
+    /// McQuoid-Rosulek-Roy's attack on naive batching sends the same receiver message in every
+    /// instance. With the instance index in every hash, the instances still get independent
+    /// strings: no string of one instance equals a string of another.
+    #[test]
+    fn a_repeated_receiver_message_does_not_repeat_strings() {
+        let mut prg = Prg::new(&[13u8; 32], 0);
+        let (_, one) = BaseOtReceiver::start(&[true], b"sid", &mut prg);
+        let repeated: Vec<u8> = (0..8).flat_map(|_| one.clone()).collect();
+        let (pairs, _) = sender_respond(&repeated, 8, b"sid", &mut prg).unwrap();
+        let mut all: Vec<u128> = pairs.iter().flat_map(|(a, b)| [*a, *b]).collect();
+        all.sort_unstable();
+        all.dedup();
+        assert_eq!(all.len(), 16);
     }
 }
