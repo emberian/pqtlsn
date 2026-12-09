@@ -35,6 +35,11 @@ enum EngineChoice {
     /// Garble-then-prove: an order of magnitude less traffic; no forged receipt, but a cheating
     /// prover can read the response before committing to it (it then gets no receipt).
     Asymmetric,
+    /// Ticket to Hide (Little, Roche, Varia, ePrint 2026/540) on garble-then-prove: the notary
+    /// fetches a resumption ticket over its own full handshake and holds the PSK and the key
+    /// exchange; the notarized connection resumes it (psk_dhe_ke). Needs a server that resumes
+    /// from the prover's address; not peek resistant; in-process notary only for now.
+    Resumption,
 }
 
 impl EngineChoice {
@@ -42,6 +47,7 @@ impl EngineChoice {
         match self {
             Self::Authenticated => Engine::Authenticated,
             Self::Asymmetric => Engine::Asymmetric,
+            Self::Resumption => Engine::Resumption,
         }
     }
 }
@@ -305,9 +311,19 @@ fn notarize(
             s
         }
     };
-    let mut stream = connect(&url.host, url.port)?;
-    let n = mpc_notarize(&mut session, &mut stream, &url.host, &request, &private, Timing::default())
-        .map_err(|e| format!("{e}\n{}", session.report()))?;
+    let n = if engine == Engine::Resumption {
+        if notary.is_some() {
+            return Err("--engine resumption runs the notary in this process for now".into());
+        }
+        // The notary's ticket connection, relayed from this address, then the resumed one.
+        let mut ticket = connect(&url.host, url.port)?;
+        let mut open = || connect(&url.host, url.port).map_err(std::io::Error::other);
+        pqtlsn_mpc::notarize_resumed(&mut session, &mut ticket, &mut open, &url.host, &request, &private, Timing::default())
+    } else {
+        let mut stream = connect(&url.host, url.port)?;
+        mpc_notarize(&mut session, &mut stream, &url.host, &request, &private, Timing::default())
+    }
+    .map_err(|e| format!("{e}\n{}", session.report()))?;
     eprintln!("{}", session.report());
     eprintln!("total wall time including preprocessing: {:.2} s", started.elapsed().as_secs_f64());
     let receipt = Receipt::new(&n, session.seat_keys(), disclose_response);

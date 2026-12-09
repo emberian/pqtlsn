@@ -124,10 +124,8 @@ pub fn run_resumption(
 ) -> (MpcResult<Notarized>, server::Resumed) {
     let (port, server) = server::serve_resumption(pki, engine.group(), engine.suite(), fault);
     let mut ticket = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
-    let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
-    stream.set_read_timeout(Some(std::time::Duration::from_secs(60))).unwrap();
-    let r = notarize_resumed(engine, &mut ticket, &mut stream, HOST, request, private, Timing::default());
+    let mut connect = || std::net::TcpStream::connect(("127.0.0.1", port));
+    let r = notarize_resumed(engine, &mut ticket, &mut connect, HOST, request, private, Timing::default());
     drop(ticket);
-    drop(stream);
     (r, server.join().unwrap())
 }

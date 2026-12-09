@@ -156,19 +156,22 @@ pub fn notarize(
     private: &[Range<usize>],
     timing: Timing,
 ) -> Result<Notarized> {
-    drive(engine, stream, server_name, request, private, timing, None)
+    drive(engine, &mut || stream.try_clone().map_err(io), server_name, request, private, timing, None)
 }
 
 /// Run one notarized request as a TLS 1.3 session resumption: the resumption engine
 /// ([`crate::session::Engine::Resumption`], Ticket to Hide) or the clear reference running it
-/// ([`crate::ClearEngine::resuming`]). `ticket_stream` is a fresh connection to the same server:
-/// the notary's full handshake runs over it, relayed by the prover ([`HandshakeEngine::ticket`]);
-/// the notarized connection on `stream` then resumes the ticket under `psk_dhe_ke`. The statement's
-/// transcript fields are zero: the notary never learns them ([`crate::resumption`], item 3).
+/// ([`crate::ClearEngine::resuming`]). `ticket_stream` is a fresh connection to the server: the
+/// notary's full handshake runs over it, relayed by the prover ([`HandshakeEngine::ticket`]).
+/// `connect` opens the notarized connection, which resumes the ticket under `psk_dhe_ke`; it is
+/// called once the key share exists, just before the `ClientHello`, because servers close a
+/// connection that stays silent for seconds (Cloudflare did, while the ticket was fetched). The
+/// statement's transcript fields are zero: the notary never learns them ([`crate::resumption`],
+/// item 3).
 pub fn notarize_resumed(
     engine: &mut dyn HandshakeEngine,
     ticket_stream: &mut TcpStream,
-    stream: &mut TcpStream,
+    connect: &mut dyn FnMut() -> std::io::Result<TcpStream>,
     server_name: &str,
     request: &[u8],
     private: &[Range<usize>],
@@ -176,12 +179,13 @@ pub fn notarize_resumed(
 ) -> Result<Notarized> {
     ticket_stream.set_read_timeout(Some(timing.first_byte)).map_err(io)?;
     let resumption = engine.ticket(ticket_stream)?.ok_or(MpcError::Protocol("this engine does not resume a ticket"))?;
-    drive(engine, stream, server_name, request, private, timing, Some(resumption))
+    drive(engine, &mut || connect().map_err(io), server_name, request, private, timing, Some(resumption))
 }
 
+/// One notarized connection: the key share, then `open` for the socket, then the exchange.
 fn drive(
     engine: &mut dyn HandshakeEngine,
-    stream: &mut TcpStream,
+    open: &mut dyn FnMut() -> Result<TcpStream>,
     server_name: &str,
     request: &[u8],
     private: &[Range<usize>],
@@ -189,11 +193,13 @@ fn drive(
     resumption: Option<crate::resumption::Resumption>,
 ) -> Result<Notarized> {
     let (group, suite) = (engine.group(), engine.suite());
-    stream.set_read_timeout(Some(timing.first_byte)).map_err(io)?;
     let mut prg = Prg::from_os();
     let random: [u8; 32] = prg.seed();
     let session_id = prg.seed();
     let share = engine.client_key_share()?;
+    let mut owned = open()?;
+    let stream = &mut owned;
+    stream.set_read_timeout(Some(timing.first_byte)).map_err(io)?;
     let alpn = [b"http/1.1".to_vec()];
     let client_hello = match &resumption {
         None => build_client_hello(server_name, group, &share, &random, &session_id, &alpn, &[suite]),

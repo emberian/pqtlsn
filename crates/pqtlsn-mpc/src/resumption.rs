@@ -563,13 +563,18 @@ impl ClientKey {
     }
 }
 
-/// How long the notary waits, after its `Finished`, for a `NewSessionTicket`: records read.
-const TICKET_RECORDS: usize = 16;
+/// How long the notary waits, after its request, for a `NewSessionTicket`: records read.
+const TICKET_RECORDS: usize = 64;
 
 /// The notary's ticket connection over `wire`: a full TLS 1.3 handshake in `group` and `suite`
 /// as an ordinary client (the hellos it builds itself, the chain, `CertificateVerify` and server
 /// `Finished` verified under `policy`), its `Finished`, then the first `NewSessionTicket`, from
 /// which the PSK follows (RFC 8446 section 4.6.1); a `close_notify` ends the connection.
+///
+/// Live servers (Google, Cloudflare) send their tickets only once the client has sent application
+/// data, or after about fifteen seconds of silence, so the notary sends one request of its own,
+/// `HEAD /` with `Connection: close` for `policy.server_name`, and reads past the server's
+/// application data to the ticket.
 pub fn fetch_ticket(wire: &mut dyn RecordWire, group: NamedGroup, suite: CipherSuite, policy: &FlightPolicy, prg: &mut Prg) -> Result<Ticket> {
     let alg = suite.hash();
     let (key, share) = ClientKey::generate(group, prg);
@@ -620,7 +625,11 @@ pub fn fetch_ticket(wire: &mut dyn RecordWire, group: NamedGroup, suite: CipherS
     let mut transcript = verified.transcript;
     transcript.extend_from_slice(&fin);
     let rms = Zeroizing::new(tls13::resumption_master_secret(alg, &ms, &alg.hash(&transcript)));
-    // Post-handshake messages under SATS_0, up to TICKET_RECORDS records, until a NewSessionTicket.
+    let client = RecordKeys::new(suite, &cats);
+    let head = format!("HEAD / HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n", policy.server_name);
+    wire.send(&client.seal(0, CONTENT_APPLICATION_DATA, head.as_bytes()).map_err(tls)?.encode())?;
+    // Records under SATS_0, up to TICKET_RECORDS, until a NewSessionTicket; application data (the
+    // answer to the request) is skipped.
     let keys = RecordKeys::new(suite, &sats);
     let mut post = HandshakeReassembler::default();
     post.push(&verified.trailing_handshake);
@@ -638,10 +647,11 @@ pub fn fetch_ticket(wire: &mut dyn RecordWire, group: NamedGroup, suite: CipherS
         }
         let (content, ty) = keys.open(seq, &r).map_err(tls)?;
         seq += 1;
-        if ty != CONTENT_HANDSHAKE {
-            return Err(MpcError::Refused("the server sent no ticket"));
+        match ty {
+            CONTENT_HANDSHAKE => post.push(&content),
+            CONTENT_APPLICATION_DATA => {}
+            _ => return Err(MpcError::Refused("the server sent no ticket")),
         }
-        post.push(&content);
     };
     if message[0] != HS_NEW_SESSION_TICKET {
         return Err(MpcError::Refused("a post-handshake message other than NewSessionTicket came first"));
@@ -649,7 +659,7 @@ pub fn fetch_ticket(wire: &mut dyn RecordWire, group: NamedGroup, suite: CipherS
     let t = parse_new_session_ticket_body(parse_handshake_message(&message, HS_NEW_SESSION_TICKET).map_err(tls)?).map_err(tls)?;
     let received = Instant::now();
     let psk = Zeroizing::new(tls13::resumption_psk(alg, &rms, &t.nonce));
-    let close = RecordKeys::new(suite, &cats).seal(0, CONTENT_ALERT, &[1, 0]).map_err(tls)?;
+    let close = client.seal(1, CONTENT_ALERT, &[1, 0]).map_err(tls)?;
     wire.send(&close.encode())?;
     let digest = cert_chain_digest(&verified.certificate_chain);
     Ok(Ticket {
