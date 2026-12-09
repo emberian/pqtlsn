@@ -238,7 +238,7 @@ impl Tables {
         }
         let (halves, bits) = bytes.split_at(HALF_BYTES_PER_AND * ands);
         let used = CONTROL_BITS_PER_AND * ands;
-        if used % 8 != 0 && bits[used / 8] >> (used % 8) != 0 {
+        if !used.is_multiple_of(8) && bits[used / 8] >> (used % 8) != 0 {
             return None;
         }
         let gates = halves
@@ -280,6 +280,7 @@ impl Position {
 /// Garble from `pos` until `max_ands` AND gates are garbled or the circuit ends, appending to
 /// `out`. `label0` (one entry per wire) must hold the zero-labels of every input wire before the
 /// first chunk; `prg` supplies `R̄_$` (one draw per AND gate, so chunking does not change the result).
+#[allow(clippy::too_many_arguments)]
 pub fn garble_chunk(
     c: &impl Gates,
     h: &SlicedHash,
