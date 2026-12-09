@@ -45,6 +45,10 @@
 //!   "HMAC is not swap-PRF secure, but may be for restricted inputs"; Millerjord, Stebila, Steckel,
 //!   CiC 2(4) 2025, give a standard-model split-key PRF because one is missing): this engine's
 //!   claims are in the random-oracle model.
+//!   In that model the property is proved in `lean-games/PqTlsnGames/Hybrid.lean` (`sk_le`): with
+//!   `K` chosen by the adversary and every other Derive-Secret of the same handshake secret opened,
+//!   the target secret's advantage is at most `q` times the probability of computing `ss` from the
+//!   public shares (a CDH solver's success) plus `q / 2^256`, for `q` HMAC queries.
 //! * **(MPC)** The evaluation core: authenticated garbling ([`crate::garble`]) or garble-then-prove
 //!   ([`crate::gtp`]), each with the assumptions its module states (the authenticated-bit layer's
 //!   ML-KEM-1024 base OT, OT extension or silent OT under LPN, and the correlation-robust hash in

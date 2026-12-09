@@ -261,8 +261,10 @@ pub fn chacha20_block(b: &mut Builder, key: &[Bit], counter: u32, nonce: &[Bit])
 // ---------------------------------------------------------------------------------------------
 
 /// The rounding width of [`mlkem_decode_rounded`] for `parties` shares, or `None` above five
-/// (refused by [`crate::session::Config::check`]). Chosen in `analysis/decode_failure.py` so that a decapsulation fails with
-/// probability at most `2^-128` for ML-KEM-768 and ML-KEM-1024; the correctness margin for each
+/// (refused by [`crate::session::Config::check`]). Chosen with `analysis/decode_failure.py`, whose estimate of the
+/// failure probability per decapsulation is at most `2^-128` for ML-KEM-768 and ML-KEM-1024 (compression errors
+/// treated as independent uniform noise); the proved bound, for every public matrix, is `2^-75` for ML-KEM-768 with
+/// two parties and `2^-68` with three (`lean-games`, `DecodeFailure.honest_fail_numbers`). The correctness margin for each
 /// width is proved in `lean/PqTlsn/LocalRounding.lean` (`rounded_six`, `rounded3_k6`,
 /// `rounded4_k7`, `rounded5_k7`).
 #[must_use]

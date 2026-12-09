@@ -1,6 +1,9 @@
 # Decoding ML-KEM message bits from locally rounded additive shares (Coron, Gerard, Montoya,
 # Zeitoun, ePrint 2021/1314, Algorithm 13): exhaustive check of the rounding bound for two shares,
-# and the exact failure probability per decapsulation for n shares and k rounding bits.
+# and the failure probability per decapsulation for n shares and k rounding bits, estimated as FIPS 203
+# estimates its own: the compression errors are independent uniform noise and the 256 k products
+# independent terms. lean-games/PqTlsnGames/DecodeFailure.lean proves a bound without that assumption,
+# for every public matrix: 2^-75 (ML-KEM-768, two shares) against the 2^-143 printed here.
 #
 # Each of n parties rounds its share w_i to round(2^k w_i / q) mod 2^k; the k-bit sum is
 # 2^k w / q + eps (mod 2^k) with |eps| <= n/2, so the rounded decode equals the FIPS 203 decode
@@ -8,8 +11,8 @@
 # (lean/PqTlsn/LocalRounding.lean proves this for n = 2..5 at the k chosen here).
 # A decapsulation fails if any of its 256 coefficients has |noise| >= q/4 - n q / 2^(k+1).
 #
-# The noise law is FIPS 203's, exactly: e r + s (e1 + c_u) + e2 + c_v with s, e, r, e1, e2 from
-# CBD_eta and c_u, c_v the compression errors. Key generation samples s and e inside the sharing,
+# The noise is FIPS 203's: e r + s (e1 + c_u) + e2 + c_v with s, e, r, e1, e2 from CBD_eta and
+# c_u, c_v the compression errors (modelled as above). Key generation samples s and e inside the sharing,
 # so this law holds for any number of parties.
 import math
 import numpy as np

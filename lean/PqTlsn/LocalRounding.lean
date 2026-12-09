@@ -19,7 +19,9 @@ The theorems below state exactly when the rounded decode equals the FIPS 203 dec
 `w` is at distance at least `q / 2ᵏ` from both decision boundaries. The `tight` lemmas exhibit
 shares just inside that distance on which the two disagree, so the bound cannot be improved.
 How often an honest ciphertext lands that close is a statement about the ML-KEM noise
-distribution and is computed in `analysis/decode_failure.py`.
+distribution: `lean-games/PqTlsnGames/DecodeFailure.lean` proves it is at most `2^-75` (ML-KEM-768,
+two shares) for every public matrix; `analysis/decode_failure.py` estimates it, treating the
+compression errors as independent uniform noise.
 -/
 
 namespace PqTlsn.LocalRounding
@@ -120,8 +122,12 @@ With `n` parties the rounding errors add: the `k`-bit sum is `2ᵏ w / q + ε` w
 the rounded decode is exact whenever `w` is farther than `n q / 2^(k+1)` from both boundaries.
 `sum_error` states the summed error for any list of shares; the theorems below instantiate it for
 the share counts and widths the MPC uses (`k = 6` for two and three shares, `k = 7` for four and
-five), chosen in `analysis/decode_failure.py` so that the decode fails with probability below
-`2^-128` per decapsulation for ML-KEM-768 and ML-KEM-1024. -/
+five), chosen with `analysis/decode_failure.py`, whose estimate of the failure probability per
+decapsulation is below `2^-128` for ML-KEM-768 and ML-KEM-1024 (it treats the compression errors as
+independent uniform noise, as FIPS 203's own figure does). The proved bound at these widths
+(`lean-games`, `DecodeFailure.honest_fail_numbers`, for every public matrix) is `2^-75`, `2^-68`,
+`2^-75`, `2^-72` for ML-KEM-768 and `2^-94`, `2^-86`, `2^-94`, `2^-90` for ML-KEM-1024, two to five
+shares. -/
 
 /-- The rounded sum of a list of shares, reduced once: `(Σ roundShare) mod 2^k`. -/
 def roundedSumN (k : Nat) (ws : List Nat) : Nat := (ws.map (roundShare k)).sum % 2 ^ k

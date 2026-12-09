@@ -30,7 +30,7 @@ from Lean together with proofs that they compute what the standards specify.
 | `pqtlsn-tls` | What every party checks about a TLS 1.3 handshake it helps complete: the hello binding, the encrypted server flight, WebPKI; records and handshake messages; the HTTP/1.1 request. It holds no key material |
 | `pqtlsn-cli` | `pqtlsn probe`, `notarize-2pc` (in-process or `--notary host:port`), `notary-serve`, `notarize-quorum`, `verify` |
 | `lean/` | Lean 4: circuits as XOR-AND rows with theorems that the emitted circuit computes its specification: SHA-256 and SHA-512 compression, Keccak-f[1600], the ChaCha20 block, the rounded ML-KEM decode, and the handshake and application-key stages as whole programs that output what RFC 8446 specifies. The Rust side loads the emitted, pinned artifacts; no hand-written version of those circuits remains |
-| `lean-games/` | Lean 4 with Mathlib, separate from `lean/`: a game-based proof in the random-oracle model that the KEM without the Fujisaki-Okamoto re-encryption is IND-1CCA once the ciphertext is in the key derivation (`PqTlsnGames.ind1cca_le`: advantage at most `2 (q_H + 1) · Adv^{IND-CPA}` of an explicit reduction `+ q_H (q_H + 1) / 2^256` at the real K-PKE), the NTT of FIPS 203 proved a ring isomorphism, and what is assumed (`lean-games/README.md`), and the one-query attack on the unbound KEM as an adversary in the same game |
+| `lean-games/` | Lean 4 with Mathlib, separate from `lean/`: proofs about the FIPS 203 definitions in `lean/`. Computing on shares is ML-KEM; the decryption-failure probability on shares is bounded; the KEM without the Fujisaki-Okamoto re-encryption, with keys derived as TLS 1.3 derives them, is IND-1CCA in the random-oracle model for `G` and HMAC (`MlKem.tls_real_bound_sha256`: advantage at most `4 (q + 1) · Adv^{IND-CPA}` of an explicit reduction `+ 6 q (q + 1) / 2^256 +` twice a transcript-hash collision); HKDF-Extract of `K ‖ ss` is split-key pseudorandom (`sk_le`); the one-query attack on the unbound KEM is an adversary in the same game (`lean-games/README.md`) |
 
 
 ## Choices a session makes
@@ -164,16 +164,33 @@ above can require a session to be registered in advance.
   programs with theorems that they output what RFC 8446 specifies. The emitted artifacts are pinned, and CI
   fails if re-emission is not byte-identical. What is trusted: the emitter that prints the rows and the Rust
   loader that reads them (covered by differential tests, not by proof).
-- `lean-games/` (Mathlib): the random-oracle bound of Jiang, Ma and Zhang (Theorem 4.1) for the KEM without
-  the Fujisaki-Okamoto re-encryption, once the ciphertext is in the key derivation, with an explicit
-  reduction; and the one-query attack on the unbound KEM as an adversary in the same game. It is stated at the
-  real K-PKE: `lean/PqTlsn/Spec/MlKem.lean` is FIPS 203 ML-KEM-768/1024, run against the 66 NIST ACVP lines
-  the Rust tests use (all pass), and its NTT is proved a ring isomorphism `R_q ≅ T_q` (`toRq_mul`). Coins
-  derived from the message (`r = G(m ‖ H(ek))`) are covered, assuming `G` and the key schedule over
-  `(m, transcript)` are one random-oracle family; a transcript-hash collision is an explicit term. Not yet
-  proved: the two-stage TLS key derivation as two random oracles, the hybrid group, the quantum random-oracle
-  bound, that the MPC's shares compute ML-KEM, and ML-KEM's own IND-CPA security, which is assumed
-  (`lean-games/README.md`).
+- `lean-games/` (Mathlib), about the scheme itself: `lean/PqTlsn/Spec/MlKem.lean` is FIPS 203 ML-KEM-768/1024,
+  run against the 66 NIST ACVP lines the Rust tests use (all pass), and its NTT is proved a ring isomorphism
+  `R_q ≅ T_q` (`toRq_mul`).
+  - Computing on shares is ML-KEM: key generation from additive shares gives the FIPS 203 encapsulation key of
+    the summed secret, and decapsulation on shares followed by the rounded decode gives Decaps without the
+    re-encryption check whenever no coefficient leaves the rounding margin (`MlKemShares.shares_are_mlkem`,
+    `joint_key_honest`). The key noise generated inside the computation has exactly the CBD distribution when
+    one party's bits are uniform (`keygen_noise_exact`).
+  - Decryption failure on shares: for every public matrix, an honest ciphertext leaves the margin or decodes a
+    wrong bit with probability at most `2^-75`, `2^-68`, `2^-75`, `2^-72` (ML-KEM-768, two to five parties) and
+    `2^-94`, `2^-86`, `2^-94`, `2^-90` (ML-KEM-1024) (`DecodeFailure.honest_fail_numbers`; see Known limits).
+  - The key exchange as TLS 1.3 derives keys: `(K, r) = G(m ‖ H(ek))`, `HS = HKDF-Extract(salt, K ‖ ss)`, the
+    traffic secret `Derive-Secret(HS, label, transcript hash)`. With `G` and HMAC as random oracles, the KEM
+    without the Fujisaki-Okamoto re-encryption is IND-1CCA: advantage at most `4 (q + 1)` times the IND-CPA
+    advantage of an explicit reduction against K-PKE, plus `6 q (q + 1) / 2^256`, plus twice the probability that
+    the adversary's decapsulation query is a transcript-hash collision (`MlKem.tls_real_bound_sha256`; Jiang, Ma
+    and Zhang's Theorem 4.1 carried through the two-stage derivation). The X25519 half `ss` may be known to or
+    chosen by the adversary. For the hybrid group the other direction also holds: with `K` known to the
+    adversary and every other Derive-Secret of the same handshake secret opened, the target secret is
+    pseudorandom up to `q` times the probability of computing the X25519 secret from the public shares, plus
+    `q / 2^256` (`sk_le`), which is what the split key exchange needs against the prover. The one-query attack
+    on the unbound KEM is an adversary in the same game.
+  - Assumed: IND-CPA of K-PKE (Module-LWE), the computational Diffie-Hellman problem for X25519 (not specified
+    in Lean here), `G` and HMAC as random oracles (no quantum random-oracle bound), and uniform PRF outputs as
+    the CBD sampler's input. The IND-1CCA game hands the adversary one Derive-Secret per challenge; handing it
+    the other Derive-Secrets of the same handshake secret as well, as the session does when it opens CHTS and
+    SHTS, is proved for the split key exchange only (`lean-games/README.md`).
 - Not machine-checked at all: the security of the garbling, OT and proof layers, which rest on the cited
   papers and on tests that remove each check and watch a test fail.
 
@@ -264,6 +281,13 @@ Wall-clock times vary by tens of percent between runs; bytes and rounds do not.
   blocks, the order of the GHASH products) is tested against NIST vectors, not proved.
 - A notarized exchange with a valid credential, and so a notarized successful API response, has not been
   run yet.
+- The proved probability that an honest ciphertext fails to decode on shares is `2^-75` for ML-KEM-768 with two
+  parties (`2^-68` with three) and `2^-94` for ML-KEM-1024 (`2^-86` with three), for every public matrix. The
+  rounding widths were chosen from `analysis/decode_failure.py`, which gives `2^-143` and `2^-153` for two
+  parties because it treats the compression errors as independent uniform noise, as FIPS 203's own failure
+  figure does; the proof bounds them in the worst case. A failure makes the session's keys disagree with the
+  server's and the session fails; the key share is single-use and the security bounds hold for any decryption
+  function.
 
 ## Build
 

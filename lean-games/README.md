@@ -16,52 +16,99 @@ headline theorem (`propext`, `Classical.choice`, `Quot.sound`; no `sorry`, no `n
    `i` (`ntt_spec`); Algorithm 10 is its two-sided inverse (`invNtt_ntt`, `ntt_invNtt`); arrays are in
    bijection with `R_q = ℤ_q[X]/(X²⁵⁶ + 1)` (`toRq_bijective`); and multiplication in the NTT domain
    is multiplication in `R_q` (`toRq_mul`, FIPS 203 eq. 4.9).
-3. **Assumption: IND-CPA of K-PKE.** Not proved and not stated as an axiom: every bound below has the
-   term `advCpa (realPke p) (reduction qH A)`, the advantage of an explicit adversary (`reduction`)
-   in the IND-CPA game over the real K-PKE (`realPke p`, SHA-3 inside, uniform 32-byte `d`, `m`, `r`).
-   That this is small is the Module-LWE assumption plus SHAKE as PRF/XOF; no reduction to Module-LWE
-   is formalised.
-4. **Assumption: random oracles.** The adversary is any oracle program (`Oracle.lean`) with one
-   decapsulation query and at most `qH` random-oracle queries; the random oracle is a uniformly drawn
+3. **Computing on shares is ML-KEM** (`MlKemShares.lean`). The Rust functions are modelled one to one
+   (`publicShare` is `keygen_from_shares`'s `t̂`, `decapsShare` is `decaps_share`). Key generation from
+   additive shares of `(s, e)` gives the FIPS 203 encapsulation key of the summed secret
+   (`keygen_shares`); the shares of `w` sum to K-PKE.Decrypt's `w` (`decaps_shares_sum`); the rounded
+   decode of two to five shares is K-PKE.Decrypt whenever no coefficient leaves the rounding margin
+   (`joint_message`), so the joint key is `Decaps` without the re-encryption check (`joint_key`, and for
+   an honest ciphertext the encapsulated key, `joint_key_honest`; together `shares_are_mlkem`). The key
+   noise generated inside the computation has exactly the CBD₂ distribution of FIPS 203 when one
+   party's bits are uniform (`keygen_noise_exact`).
+4. **Decryption failure on shares** (`DecodeFailure.lean`). For every `ρ` (so every public matrix
+   `Â`), every hash family and every message, the probability over the CBD noise of key generation
+   and encryption that an honest ciphertext's `w` leaves the rounding margin at some coefficient or
+   decodes a wrong bit is at most (`honest_fail_numbers`):
+
+   | parties | 2 | 3 | 4 | 5 |
+   |---|---|---|---|---|
+   | ML-KEM-768 | 2^-75 | 2^-68 | 2^-75 | 2^-72 |
+   | ML-KEM-1024 | 2^-94 | 2^-86 | 2^-94 | 2^-90 |
+
+   `analysis/decode_failure.py` gives 2^-143.4, 2^-133.0, 2^-143.4, 2^-138.1 and 2^-153.2, 2^-142.7,
+   2^-153.2, 2^-147.9 for the same widths. The script, like FIPS 203's own failure figure, treats the
+   compression errors of `u` and `v` as independent uniform noise and the 256·k products as independent
+   terms; the proof makes no such assumption: it bounds the compression error of `u` by the worst case
+   over the noise-free part of each coefficient and that of `v` deterministically, and pays about 68 bits
+   (768) and 59 bits (1024) for it. Method: a Chernoff bound with base 6/5 (768) and 11/9 (1024) on the
+   noise `eᵀy − sᵀc`, factored coordinate by coordinate over the sample space.
+5. **Assumption: IND-CPA of K-PKE.** Not proved and not stated as an axiom: every bound below has the
+   term `advCpa (realPke p) (reduction A)`, the advantage of an explicit adversary in the IND-CPA game
+   over the real K-PKE (`realPke p`, SHA-3 inside, uniform 32-byte `d`, `m`, `r`). That this is small is
+   the Module-LWE assumption plus SHAKE as PRF/XOF; no reduction to Module-LWE is formalised.
+6. **Assumption: random oracles.** The adversary is any oracle program (`Oracle.lean`) with one
+   decapsulation query and at most `qH` random-oracle queries; a random oracle is a uniformly drawn
    function on a finite domain.
-5. **The theorems.**
-   - `ind1cca_le_col` (`Kem.lean`), for any PKE with uniform coins and any transcript map `tr`:
-     `advCca1 ≤ Pr[Col] + 2 (qH+1) advCpa(reduction) + qH (qH+1) / |M|`, where `Col` is the event that
-     the adversary's decapsulation query is a different ciphertext with the challenge's transcript (the
-     success of the collision finder that runs the adversary). `ind1cca_le` drops `Pr[Col]` for
-     injective `tr`; `ind1cca_le_jmz23` is JMZ23 Theorem 4.1's published form.
-   - `derand_le` (`Derand.lean`): encryption coins derived from the message, `r = G(m ‖ H(ek))`, as
-     ML-KEM does: `advDerand ≤ 2 Pr[Col] + 2 (2 (qH+1) advCpa(reduction) + qH (qH+1)/|M|)`.
-   - `MlKem.real_bound`, `MlKem.real_derand_bound` (`KPke.lean`): both at the real K-PKE, `|M| = 2²⁵⁶`.
+7. **The KEM without the re-encryption check is IND-1CCA.**
+   - `ind1cca_le_col` (`Kem.lean`), for any PKE with uniform coins and any transcript map `tr`, one
+     random oracle on `(m, tr c)`: `advCca1 ≤ Pr[Col] + 2 (qH+1) advCpa(reduction) + qH (qH+1) / |M|`,
+     `Col` the event that the decapsulation query is a different ciphertext with the challenge's
+     transcript (the success of the collision finder that runs the adversary). `ind1cca_le` drops
+     `Pr[Col]` for injective `tr`; `ind1cca_le_jmz23` is JMZ23 Theorem 4.1's published form.
+   - `derand_le` (`Derand.lean`): coins `r = G(m ‖ H(ek))`, with `G` and the key schedule one
+     random-oracle family.
+   - **`tls_le` and `MlKem.tls_real_bound` (`KeySchedule.lean`): the derivation TLS 1.3 actually
+     performs.** `(K, r) = G(m ‖ H(ek))` with `c = Enc(ek, m; r)`, `HS = HKDF-Extract(salt, K ‖ ss)`,
+     and the traffic secret `Derive-Secret(HS, label, TH)` with `TH` the transcript hash of the hellos.
+     The random oracles are exactly `G(· ‖ H(ek))` and HMAC (one oracle for both HKDF-Extract and the
+     single HMAC call of Derive-Secret, their messages told apart by length). The transcript hash is any
+     function; its collisions are the explicit `Pr[Colk]`. For every adversary,
+     `Adv ≤ 2 Pr[Colk] + 4 (qH+1) advCpa(realPke p)(kred A) + 2 qH (qH+1) (2/2^256 + 1/|Key|)`, so
+     `6 qH (qH+1) / 2^256` for the SHA-256 suites (`tls_real_bound_sha256`). There is no term for
+     collisions of `G(·)[0..32]`: both oracles stay real in every game, and the proof pays only where the
+     adversary must find `K*` without querying `G(m*)` or `HS*` without querying its Extract point
+     (`Pr_lens_le`, resampling one coordinate of a random function).
    - `zero_queries_no_advantage`, `Toy.unbound_attack_advantage`, `Toy.bound_attack_fails`
-     (`Attack.lean`): the one-query mauling attack wins the game with advantage `1/2 − 1/(2|K|)` when
-     the ciphertext is left out of the key derivation, and has advantage 0 when it is in.
+     (`Attack.lean`): the one-query mauling attack wins with advantage `1/2 − 1/(2|K|)` when the
+     ciphertext is left out of the key derivation, and has advantage 0 when it is in.
+8. **The hybrid group `X25519MLKEM768`.**
+   - X25519 half known to or chosen by the adversary: `tls_le` with `Zx` the X25519 secret. The adversary
+     picks the X25519 input `aux*` after seeing the encapsulation key and the challenge ciphertext, and every
+     decapsulation query carries its own. This is the case the shared-key engines rely on when X25519 is
+     broken.
+   - ML-KEM half known to or chosen by the adversary: `sk_le` (`Hybrid.lean`), split-key pseudorandomness
+     of `HKDF-Extract(salt, K ‖ ss)` (Giacon, Heuer, Poettering, PKC 2018) in the random-oracle model for
+     HMAC. The adversary chooses `K` and the target transcript, sees the public X25519 shares, gets the
+     target Derive-Secret (real or uniform) and **every other Derive-Secret of the same handshake secret**,
+     and queries HMAC `qH` times: `Adv ≤ qH · advPred + qH / |Key|`, with `advPred` the probability that
+     an explicit predictor (it runs the adversary and outputs the X25519 half of a random query) computes
+     the X25519 secret from the public shares. For X25519 that is a CDH advantage. X25519 is not specified
+     in Lean here, so the theorem is stated for every secret source. This is the (KDF) assumption of
+     `crates/pqtlsn-mpc/src/split_hybrid.rs` against the prover.
 
 ## Modelling assumptions, exactly
 
-- `derand_le` uses one random-oracle family `H'` on `M × Option T`: `H'(m, none)` plays
-  `G(m ‖ H(ek))` (both `K` and `r`), `H'(m, some t)` plays the key schedule over the shared secret of
-  `m` and the transcript hash `t`. So it assumes that `G(· ‖ H(ek))` and
-  `(m, t) ↦ KDF(G(m ‖ H(ek))[0:32], t)` are jointly a random oracle. The TLS 1.3 derivation is two
-  stages (HKDF-Extract and Derive-Secret over `K = G(m ‖ H(ek))[0:32]`); reducing that to the single
-  family (both `G` and `KDF` random oracles, collisions of `G`'s first output among queried messages
-  bounded by about `q²/2²⁵⁶`) is **not proved**.
-- `tr` is the transcript hash of `ClientHello ‖ ServerHello(c)`; collision resistance enters only as
-  `Pr[Col]`, an explicit probability in the game, not as an abstract advantage.
+- `G(· ‖ H(ek))` for the session's `ek` and HMAC are random oracles (uniformly drawn functions on
+  finite domains). HMAC's message domain is `(K × ss) ⊕ TH`: Extract's input keying material (32 or 64
+  bytes) and Derive-Secret's `HkdfLabel ‖ 0x01` (55 bytes or more for a 32-byte hash) never coincide.
 - The decapsulation oracle answers only its first query (the one-shot key share of
-  `../lean/PqTlsn/OneShotKeyShare.lean`) and refuses the challenge ciphertext.
+  `../lean/PqTlsn/OneShotKeyShare.lean`) and refuses the challenge.
+- The CBD sampler's input bits (PRF outputs) are uniform in the decryption-failure bound.
 
 ## Not proved
 
-- The quantum random-oracle bound (JMZ23 Theorem 4.2).
-- Tightness: JMZ23 Theorem 5.1's lower bound is not formalised.
-- The hybrid group `X25519MLKEM768`: the theorems cover the ML-KEM half with the X25519 secret known to
-  the adversary (fold it into the transcript); the split-key PRF statement (Giacon, Heuer, Poettering)
-  and the symmetric case (X25519 secure, ML-KEM broken) are not formalised.
-- Correctness error: `MlKem.delta` is defined for the real scheme; no theorem above uses it (they hold
-  for any decryption function; `δ` only bounds the probability that honest parties derive different
-  keys), and no numerical bound on it is proved.
-- That the multi-party computation computes ML-KEM on shares (key generation from shares,
-  decapsulation on shares, local rounding and the decode circuit composed with Decrypt, and the
-  probability of leaving the rounding margin) is **not yet** proved here.
+- The quantum random-oracle bound (JMZ23 Theorem 4.2), and tightness (JMZ23 Theorem 5.1).
+- In the IND-1CCA game of `KeySchedule.lean` the adversary receives one Derive-Secret per challenge. In the
+  session CHTS and SHTS (other Derive-Secrets of the same handshake secret) are opened to every party. The
+  split-key game of `Hybrid.lean` hands them all out. Doing the same in the IND-1CCA game needs the reduction
+  to simulate them without `HS*` (the row swap of `sk_le`), plus care for a decapsulation query that falls
+  on the challenge's handshake secret. Not done.
+- The master-secret stage (`MS = HKDF-Extract(Derive-Secret(HS, "derived", ""), 0)` and the
+  application secrets below it) is HMAC applied to a secret the theorems show uniform. That last step is
+  argued, not proved.
+- X25519 and its CDH problem; a Lean specification of X25519.
+- A sharper decryption-failure bound. The script's figures need `u` and `v` to be close to uniform, which
+  holds for a uniformly random matrix `Â` (a random-oracle XOF), not for every matrix as proved here. Proving
+  it needs a statement over uniform `Â`, the distribution of `Âᵀy` for `y` drawn from CBD₂ (leftover-hash or
+  regularity of the module, not in Mathlib), and the compression error of a near-uniform coefficient.
 - The computational soundness of the garbling and OT layers: a different proof, not in this package.
