@@ -3,6 +3,7 @@ import PqTlsnGames.Derand
 import PqTlsnGames.Attack
 import PqTlsnGames.KPke
 import PqTlsnGames.MlKemAlgebra
+import PqTlsnGames.MlKemShares
 
 /-! The axioms every headline theorem rests on (expected: `propext`, `Classical.choice`,
 `Quot.sound`, nothing else). Printed on every build. -/
@@ -22,3 +23,12 @@ import PqTlsnGames.MlKemAlgebra
 #print axioms PqTlsnGames.MlKemAlgebra.red_toRq
 #print axioms PqTlsnGames.MlKemAlgebra.toRq_bijective
 #print axioms PqTlsnGames.MlKemAlgebra.toRq_mul
+#print axioms PqTlsnGames.MlKemShares.keygen_shares
+#print axioms PqTlsnGames.MlKemShares.decaps_shares_sum
+#print axioms PqTlsnGames.MlKemShares.byteDecode_byteEncode
+#print axioms PqTlsnGames.MlKemShares.joint_message
+#print axioms PqTlsnGames.MlKemShares.joint_key
+#print axioms PqTlsnGames.MlKemShares.joint_key_honest
+#print axioms PqTlsnGames.MlKemShares.shares_are_mlkem
+#print axioms PqTlsnGames.MlKemShares.keygen_noise_exact
+#print axioms PqTlsnGames.MlKemShares.cbd_shares_coeff
