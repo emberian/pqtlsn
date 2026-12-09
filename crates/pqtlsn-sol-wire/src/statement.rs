@@ -11,7 +11,7 @@
 //! | 146 | 2 | TLS `CipherSuite` |
 //! | 148 | 1 | engine and key exchange (`pqtlsn_mpc::split_hybrid::KeyExchange::engine_byte`) |
 //! | 149 | 1 | request binding: 0 the prover held the connection, `k` seat `k` held it |
-//! | 150 | 1 | request split: 0 joint, 1 or 2 at a key update |
+//! | 150 | 1 | request split (`pqtlsn_mpc::keyupdate::RequestSplit::id`): 0 joint; at a client key update, 1 or 2 the seats seal the rest, 3 or 4 the notary seals it and proves it to the prover (a proved tail), 5 or 6 the prover seals a private body alone; the odd value without, the even with `update_requested` |
 //! | 151 | 1 | seats `N` |
 //! | 152 | 1 | threshold `t` |
 //! | 153 | 1 | [`Release`] |
@@ -47,6 +47,16 @@ pub const TAG: [u8; 16] = *b"sol-pqtlsn/C/v6\0";
 /// The most seats a statement names: every seat computes with the prover, and at most five
 /// parties compute (`pqtlsn_mpc::session::MAX_SEATS`).
 pub const MAX_SEATS: u32 = 4;
+/// The split byte of a proved tail (`RequestSplit::ProvedTail`): the notary sealed the request after
+/// a client `KeyUpdate` and proved its keystream to the prover before it was sent; with `_ASK`, the
+/// `KeyUpdate` asked the server to update too. A notary also on the network path could have
+/// replaced that part once.
+pub const SPLIT_PROVED_TAIL: u8 = 3;
+pub const SPLIT_PROVED_TAIL_ASK: u8 = 4;
+/// The split byte of a prover-held tail (`RequestSplit::ProverTail`): after the `KeyUpdate`, a
+/// private body the prover sealed alone, attested only by its length.
+pub const SPLIT_PROVER_TAIL: u8 = 5;
+pub const SPLIT_PROVER_TAIL_ASK: u8 = 6;
 /// Length of an encoded statement.
 pub const STATEMENT_LEN: usize = 482;
 /// The engine byte of the authenticated engine with the key exchange shared: nobody on the
@@ -220,7 +230,9 @@ impl Statement {
     /// and under the latter only after its proof verifies, so records forged after a peek are
     /// never signed); not the resumption engine, whose seat signs a transcript it never held, nor
     /// the split key exchange, whose integrity rests on X25519; the prover holding the connection
-    /// with the request encrypted jointly (no seat alone vouches for what the server received);
+    /// (no seat alone vouches for what the server received), with the request made by the
+    /// computation, or split at a client `KeyUpdate` with the rest proved to the prover by the
+    /// notary (two-party asymmetric) or a private body sealed by the prover (the split byte);
     /// the named program and cluster; and the prover's pad committed. Which of the two engines a
     /// request accepts is the request's rule, not this one.
     pub fn check_chain_profile(&self, program_id: &[u8; 32], genesis: &[u8; 32]) -> Result<(), &'static str> {
@@ -233,8 +245,14 @@ impl Statement {
         if self.engine == ENGINE_ASYMMETRIC_SHARED && (self.seats, self.threshold) != (1, 1) {
             return Err("the asymmetric engine is two-party");
         }
-        if self.binding != 0 || self.split != 0 {
-            return Err("chain-ordered release needs one joint request record sent by the prover");
+        if self.binding != 0 {
+            return Err("chain-ordered release needs the request sent by the prover");
+        }
+        match self.split {
+            0 | SPLIT_PROVER_TAIL | SPLIT_PROVER_TAIL_ASK => {}
+            SPLIT_PROVED_TAIL | SPLIT_PROVED_TAIL_ASK if self.engine == ENGINE_ASYMMETRIC_SHARED => {}
+            SPLIT_PROVED_TAIL | SPLIT_PROVED_TAIL_ASK => return Err("a proved tail is a two-party asymmetric session"),
+            _ => return Err("chain-ordered release needs the request made by the computation, a proved tail or a prover-held tail"),
         }
         if self.program_id != *program_id || self.genesis != *genesis {
             return Err("the statement names another program or cluster");
@@ -353,6 +371,18 @@ mod tests {
         assert!(Statement { engine: 2, seats: 1, threshold: 1, ..s }.check_chain_profile(&[1; 32], &[2; 32]).is_ok());
         assert!(Statement { binding: 1, ..s }.check_chain_profile(&[1; 32], &[2; 32]).is_err());
         assert!(Statement { split: 1, ..s }.check_chain_profile(&[1; 32], &[2; 32]).is_err());
+        assert!(Statement { split: 2, ..s }.check_chain_profile(&[1; 32], &[2; 32]).is_err());
+        assert!(Statement { split: 7, ..s }.check_chain_profile(&[1; 32], &[2; 32]).is_err());
+        // A proved tail: the two-party asymmetric engine only. A prover-held tail: either engine.
+        let asym = Statement { engine: 2, seats: 1, threshold: 1, ..s };
+        for split in [SPLIT_PROVED_TAIL, SPLIT_PROVED_TAIL_ASK] {
+            assert!(Statement { split, ..s }.check_chain_profile(&[1; 32], &[2; 32]).is_err(), "split {split}");
+            assert!(Statement { split, ..asym }.check_chain_profile(&[1; 32], &[2; 32]).is_ok(), "split {split}");
+        }
+        for split in [SPLIT_PROVER_TAIL, SPLIT_PROVER_TAIL_ASK] {
+            assert!(Statement { split, ..s }.check_chain_profile(&[1; 32], &[2; 32]).is_ok(), "split {split}");
+            assert!(Statement { split, ..asym }.check_chain_profile(&[1; 32], &[2; 32]).is_ok(), "split {split}");
+        }
         assert!(Statement { release: Release::Relayed, ..s }.check_chain_profile(&[1; 32], &[2; 32]).is_err());
         assert!(Statement { pad_commit: [0; 32], ..s }.check_chain_profile(&[1; 32], &[2; 32]).is_err(), "no pad commitment");
         // A relayed statement names no pad commitment.

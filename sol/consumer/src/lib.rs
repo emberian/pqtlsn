@@ -257,7 +257,20 @@ mod program {
         if d.len() != 8 {
             return Err(BAD);
         }
-        let mut data = [0u8; 1 + 6 * 8 + 1 + 32 + 1 + L::MAX_NAME + 32 + 2 + L::MAX_TEMPLATE + 2 + L::MAX_URL + L::QUERY_LEN];
+        let mut data = [0u8; 1
+            + 6 * 8
+            + 1
+            + 2
+            + account::request::FACT_POLICY_LEN
+            + 32
+            + 1
+            + L::MAX_NAME
+            + 32
+            + 2
+            + L::MAX_TEMPLATE
+            + 2
+            + L::MAX_URL
+            + L::QUERY_LEN];
         let (bump, n) = {
             let c = consumer.try_borrow()?;
             if !admin.is_signer() || c[L::ADMIN..L::ADMIN + 32] != *admin.address().as_array() {
@@ -281,6 +294,9 @@ mod program {
                 deadline_slot: Clock::get()?.slot.saturating_add(u64_at(L::DEADLINE_SLOTS)?),
                 claim_window: u64_at(L::CLAIM_WINDOW)?,
                 mode: account::request::MODE_POOL,
+                shape: pqtlsn_sol_wire::account::request::SHAPE_JOINT,
+                disclosure: pqtlsn_sol_wire::account::request::DISCLOSE_FULL,
+                fact_policy: [0; pqtlsn_sol_wire::account::request::FACT_POLICY_LEN],
                 spki_sha256: arr(&c, L::SPKI)?,
                 server_name: &c[L::NAME..L::NAME + name_len],
                 template: arr(&c, L::TEMPLATE)?,

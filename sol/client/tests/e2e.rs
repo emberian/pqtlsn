@@ -273,6 +273,9 @@ impl World {
             deadline_slot: self.now().0 + deadline_in,
             claim_window,
             mode: rq::MODE_POOL,
+            shape: pqtlsn_sol_wire::account::request::SHAPE_JOINT,
+            disclosure: pqtlsn_sol_wire::account::request::DISCLOSE_FULL,
+            fact_policy: [0; pqtlsn_sol_wire::account::request::FACT_POLICY_LEN],
             spki_sha256: SPKI,
             server_name: SERVER_NAME,
             template: template(),
@@ -314,6 +317,9 @@ impl World {
             bond: 0,
             claim_window: 0,
             mode: rq::MODE_SELF,
+            shape: pqtlsn_sol_wire::account::request::SHAPE_JOINT,
+            disclosure: pqtlsn_sol_wire::account::request::DISCLOSE_FULL,
+            fact_policy: [0; pqtlsn_sol_wire::account::request::FACT_POLICY_LEN],
             template_bytes: &[],
             ..self.pool_terms(nonce, &q, &[], DEADLINE_IN, 0)
         };
@@ -332,6 +338,11 @@ impl World {
             threshold: 2,
             time_unix: self.now().1 as u64,
         }
+    }
+
+    /// [`World::context`] for a set of `seats` seats with threshold `t`.
+    fn context_with(&self, req: Address, seats: u8, t: u8) -> canned::Context {
+        canned::Context { seats, threshold: t, ..self.context(req) }
     }
 
     fn commit(&mut self, req: Address, s: &canned::Session) -> Result<u64, String> {
@@ -411,7 +422,12 @@ impl World {
     fn open(&mut self, req: Address) -> Result<usize, String> {
         let mut n = 0;
         while self.state(&req) == rq::RELEASED {
-            let ix = self.ix.open(self.payer.pubkey(), req, self.buffer_of(req), OPEN_BUDGET);
+            let ix = self.ix.open(
+                self.payer.pubkey(),
+                req,
+                self.buffer_of(req),
+                pqtlsn_sol_client::open_budget(usize::from(self.data(&req)[rq::N_QUERIES])),
+            );
             self.send("open", &[ix], &[])?;
             n += 1;
             if n > 64 {
@@ -1075,7 +1091,7 @@ fn a_release_after_the_secret_is_out_is_paid_and_a_wrong_one_is_marked() {
     let mut w = World::new();
     let (req, s) = up_to_release(&mut w, 31, &canned::Spec::new(&http("{\"data\":{\"price\":3}}")));
     let posted = w.data(&req);
-    let at = |k: usize| pqtlsn_sol_program::tail::SHARES + k * 32;
+    let at = |k: usize| pqtlsn_sol_program::tail::shares(1) + k * 32;
     let pts = [(0u8, posted[at(0)..at(0) + 32].try_into().unwrap()), (1u8, posted[at(1)..at(1) + 32].try_into().unwrap())];
     let interpolated = pqtlsn_sol_wire::release::interpolate_at(&pts, 3).unwrap();
     assert_eq!(interpolated, s.shares(3, 2)[2], "the polynomial is public once released");
@@ -1650,6 +1666,9 @@ fn a_self_proving_request_commits_without_a_claim_and_pays_only_seats() {
             bond: 0,
             claim_window: 0,
             mode: rq::MODE_SELF,
+            shape: pqtlsn_sol_wire::account::request::SHAPE_JOINT,
+            disclosure: pqtlsn_sol_wire::account::request::DISCLOSE_FULL,
+            fact_policy: [0; pqtlsn_sol_wire::account::request::FACT_POLICY_LEN],
             ..w.pool_terms(1, &q, &[], DEADLINE_IN, 0)
         };
         f(&mut t);
@@ -1714,7 +1733,7 @@ fn template_bytes_are_stored_under_the_digest_the_program_recomputes() {
     let d = w.data(&req);
     assert_eq!(rq::template_bytes(&d), Some(&tpl[..]));
     assert_eq!(d[rq::TEMPLATE..rq::TEMPLATE + 32], digest::template_digest(&Keccak256, &tpl));
-    assert_eq!(d.len(), pqtlsn_sol_program::tail::LEN + tpl.len(), "the account carries the bytes at its end");
+    assert_eq!(d.len(), pqtlsn_sol_program::tail::len(1) + tpl.len(), "the account carries the bytes at its end");
 }
 
 /// A seat set's address names its contents (public-data incentives study, 4.4): a creator that
@@ -1837,4 +1856,341 @@ fn a_claim_that_lapses_unsealed_reopens_and_its_buffer_goes_back() {
     w.release(req, &s2, 1, 71).unwrap();
     w.open(req).unwrap();
     assert_eq!(w.state(&req), rq::FULFILLED);
+}
+
+/// A pool request asking `queries` of one response, claimed by the world's prover.
+fn create_multi(w: &mut World, nonce: u64, queries: &[Query]) -> Result<Address, String> {
+    let qs: Vec<u8> = queries.iter().flat_map(|q| q.encode()).collect();
+    let tpl = template_bytes();
+    let req = w.create(&w.pool_terms(nonce, &qs, &tpl, DEADLINE_IN, CLAIM_WINDOW))?;
+    let p = w.prover.insecure_clone();
+    w.send("claim", &[w.ix.claim(p.pubkey(), req, w.prover_token)], &[&p]).unwrap();
+    Ok(req)
+}
+
+/// Study §6.4 I5 and I3: a request asks up to eight queries of one response. Every query's result
+/// is set (query 0's in the head, the others' in rows); the request is FULFILLED only when every
+/// query matched, else UNANSWERED naming the first that did not. Either way the server's `Date` is
+/// recorded, so an UNANSWERED request is evidence that, as of that date, the server returned no
+/// such value. Nine queries, none, or a cut query are refused at creation.
+#[test]
+fn up_to_eight_queries_and_the_date_of_an_unanswered_one() {
+    use pqtlsn_sol_wire::account::{answer, result};
+    let mut w = World::new();
+    // Eight queries are 1,568 bytes of instruction data: a v1 transaction (4,096 B) carries them.
+    w.v1 = true;
+    let price = price_query();
+    let symbol =
+        Query::json(b"application/json", &[Seg::Key(b"data"), Seg::Key(b"symbol")], pqtlsn_sol_extract::TYPE_STRING, 1 << 20, false).unwrap();
+    let missing = Query::json(b"application/json", &[Seg::Key(b"data"), Seg::Key(b"nope")], TYPE_NUMBER, 1 << 20, false).unwrap();
+    let date = pqtlsn_sol_extract::parse_imf_fixdate(b"Wed, 09 Dec 2026 07:00:00 GMT").unwrap();
+    let run = |w: &mut World, nonce: u64, queries: &[Query]| -> Address {
+        let req = create_multi(w, nonce, queries).unwrap();
+        let sats = [nonce as u8; 32];
+        let s = canned::session(&w.context(req), sats, [nonce as u8; 32], canned::records(&canned::Spec::new(&http(&body_of(400))), &sats));
+        w.commit(req, &s).unwrap();
+        w.release(req, &s, 0, 200 + nonce as u32).unwrap();
+        w.release(req, &s, 1, 200 + nonce as u32).unwrap();
+        w.open(req).unwrap();
+        req
+    };
+
+    // Three queries, the third without a match: UNANSWERED at query 2, the Date recorded, the
+    // first two values set.
+    let req = run(&mut w, 120, &[price, symbol, missing]);
+    let d = w.data(&req);
+    assert_eq!(d[rq::STATE], rq::UNANSWERED);
+    assert_eq!(d[rq::N_QUERIES], 3);
+    assert_eq!(d[rq::RESULT_QUERY], 2);
+    assert_eq!(u32::from_le_bytes(d[rq::RESULT_CODE..rq::RESULT_CODE + 4].try_into().unwrap()), 48, "target not found");
+    assert_eq!(u64::from_le_bytes(d[rq::RESULT_DATE..rq::RESULT_DATE + 8].try_into().unwrap()), date, "the Date of an unanswered request");
+    assert!(answer(&d).is_none(), "not every query matched");
+    let r0 = result(&d, 0).unwrap();
+    assert_eq!((r0.code, r0.kind, r0.value), (0, TYPE_NUMBER, &b"0.0421"[..]));
+    let r1 = result(&d, 1).unwrap();
+    assert_eq!((r1.code, r1.kind, r1.value), (0, pqtlsn_sol_extract::TYPE_STRING, &b"DREGG"[..]));
+    let r2 = result(&d, 2).unwrap();
+    assert_eq!((r2.code, r2.value), (48, &b""[..]));
+    assert!(result(&d, 3).is_none());
+
+    // Eight that all match: FULFILLED, every value set, `answer` reads query 0.
+    let eight = [price, symbol, price, symbol, price, symbol, price, symbol];
+    let req = run(&mut w, 121, &eight);
+    let d = w.data(&req);
+    assert_eq!(d[rq::STATE], rq::FULFILLED);
+    let a = answer(&d).unwrap();
+    assert_eq!((a.n_queries, a.value, a.date_unix), (8, &b"0.0421"[..], date));
+    for k in 0..8 {
+        let r = result(&d, k).unwrap();
+        assert_eq!((r.code, r.value), (0, if k % 2 == 0 { &b"0.0421"[..] } else { &b"DREGG"[..] }), "query {k}");
+    }
+    w.settle_late(req).unwrap();
+
+    // One query: the layout of a single-query request, its value where it always was.
+    let req = run(&mut w, 122, &[price]);
+    let d = w.data(&req);
+    assert_eq!((d[rq::STATE], d[rq::N_QUERIES]), (rq::FULFILLED, 1));
+    assert_eq!(d.len(), pqtlsn_sol_program::tail::len(1) + template_bytes().len());
+
+    // Refused at creation: none, nine, a cut query, an invalid one among valid ones.
+    let nine = [price; 9];
+    assert!(create_multi(&mut w, 123, &nine).is_err(), "nine queries");
+    let tpl = template_bytes();
+    let none = w.pool_terms(124, &[], &tpl, DEADLINE_IN, CLAIM_WINDOW);
+    assert!(w.create(&none).is_err(), "no query");
+    let cut: Vec<u8> = [price.encode().to_vec(), price.encode()[..100].to_vec()].concat();
+    let cut = w.pool_terms(125, &cut, &tpl, DEADLINE_IN, CLAIM_WINDOW);
+    assert!(w.create(&cut).is_err(), "a cut query");
+    let mut bad = symbol.encode();
+    bad[36] = 7; // require_date must be 0 or 1
+    let bad: Vec<u8> = [price.encode().to_vec(), bad.to_vec()].concat();
+    let bad = w.pool_terms(126, &bad, &tpl, DEADLINE_IN, CLAIM_WINDOW);
+    assert!(w.create(&bad).is_err(), "an invalid second query");
+}
+
+/// What eight queries cost to open against one: the 16.5 kB fixture opened under the client's
+/// per-query budget ([`pqtlsn_sol_client::open_budget`]); every transaction stays under the
+/// compute limit.
+#[test]
+fn opening_eight_queries_fits_each_transaction_and_is_measured() {
+    let symbol =
+        Query::json(b"application/json", &[Seg::Key(b"data"), Seg::Key(b"symbol")], pqtlsn_sol_extract::TYPE_STRING, 1 << 20, false).unwrap();
+    let mut rows = Vec::new();
+    for n in [1usize, 2, 4, 8] {
+        let mut w = World::new();
+        w.v1 = true;
+        let queries: Vec<Query> = (0..n).map(|k| if k % 2 == 0 { price_query() } else { symbol }).collect();
+        let req = create_multi(&mut w, 130, &queries).unwrap();
+        let sats = [0x13; 32];
+        let s = canned::session(&w.context(req), sats, [0x13; 32], canned::records(&canned::Spec::new(&http(&body_of(16_500))), &sats));
+        w.commit(req, &s).unwrap();
+        w.release(req, &s, 0, 300).unwrap();
+        w.release(req, &s, 1, 300).unwrap();
+        let (mut txs, mut total, mut most) = (0, 0u64, 0u64);
+        while w.state(&req) == rq::RELEASED {
+            let ix = w.ix.open(w.payer.pubkey(), req, w.buffer_of(req), pqtlsn_sol_client::open_budget(n));
+            let cu = w.send("open", &[ix], &[]).unwrap();
+            (txs, total, most) = (txs + 1, total + cu, most.max(cu));
+            assert!(txs < 64);
+        }
+        assert_eq!(w.state(&req), rq::FULFILLED);
+        let rent = w.lamports(&req);
+        rows.push(format!("{n} queries: {txs} open tx, {total} CU, max {most} CU/tx, request account {} B, rent {rent}", w.data(&req).len()));
+        assert!(most <= 1_400_000);
+    }
+    eprintln!("{}", rows.join("\n"));
+}
+
+/// A pool request with the given policy, claimed by the world's prover.
+fn create_with_policy(w: &mut World, nonce: u64, shape: u8, disclosure: u8, fact_policy: [u8; 34]) -> Result<Address, String> {
+    let (q, tpl) = (price_query().encode(), template_bytes());
+    let terms = pqtlsn_sol_wire::ix::CreateRequest { shape, disclosure, fact_policy, ..w.pool_terms(nonce, &q, &tpl, DEADLINE_IN, CLAIM_WINDOW) };
+    let req = w.create(&terms)?;
+    let p = w.prover.insecure_clone();
+    w.send("claim", &[w.ix.claim(p.pubkey(), req, w.prover_token)], &[&p]).unwrap();
+    Ok(req)
+}
+
+/// Item 3: the request's policy (how it is sent, what is disclosed) is fixed at creation, read
+/// back by `account::answer`, and checked at `Commit` against the statement: its split must be
+/// one the shape allows and the combination must be implemented (`request::policy_allows`). A
+/// request that discloses only a fact never has a share released. Under a tail shape a 408 is
+/// NO_ANSWER (the prover sends the last records itself and could provoke it); under the joint
+/// shape it stays UNANSWERED.
+#[test]
+fn the_request_policy_is_fixed_at_creation_and_checked_at_commit() {
+    use pqtlsn_sol_wire::fact::{FactPolicy, AT_LEAST};
+    use pqtlsn_sol_wire::statement::{SPLIT_PROVED_TAIL, SPLIT_PROVER_TAIL};
+    let mut w = World::new();
+    let fact = FactPolicy::new(AT_LEAST, b"1").unwrap().to_bytes();
+    // Refused at creation: an unknown shape or disclosure, fact bytes on a full request, a
+    // malformed fact.
+    assert!(create_with_policy(&mut w, 140, 3, rq::DISCLOSE_FULL, [0; 34]).is_err(), "unknown shape");
+    assert!(create_with_policy(&mut w, 141, rq::SHAPE_JOINT, 2, [0; 34]).is_err(), "unknown disclosure");
+    assert!(create_with_policy(&mut w, 142, rq::SHAPE_JOINT, rq::DISCLOSE_FULL, fact).is_err(), "fact bytes on a full request");
+    assert!(create_with_policy(&mut w, 143, rq::SHAPE_JOINT, rq::DISCLOSE_FACT, [9; 34]).is_err(), "a malformed fact");
+
+    let resp_408 = b"HTTP/1.1 408 Request Timeout\r\nDate: Wed, 09 Dec 2026 07:00:00 GMT\r\nContent-Length: 0\r\n\r\n".to_vec();
+    let run = |w: &mut World, nonce: u64, shape: u8, split: u8, resp: &[u8]| -> Result<Address, String> {
+        let req = create_with_policy(w, nonce, shape, rq::DISCLOSE_FULL, [0; 34])?;
+        let sats = [nonce as u8; 32];
+        let mut s = canned::session(&w.context(req), sats, [nonce as u8; 32], canned::records(&canned::Spec::new(resp), &sats));
+        s.statement.split = split;
+        w.commit(req, &s)?;
+        w.release(req, &s, 0, 400 + nonce as u32).unwrap();
+        w.release(req, &s, 1, 400 + nonce as u32).unwrap();
+        w.open(req).unwrap();
+        Ok(req)
+    };
+    // A prover-held tail on the 2-of-3 set, authenticated engine: the statement must say so.
+    assert!(run(&mut w, 150, rq::SHAPE_PROVER_TAIL, 0, &resp_408).is_err(), "a joint statement for a tail request");
+    let req = run(&mut w, 151, rq::SHAPE_PROVER_TAIL, SPLIT_PROVER_TAIL, &resp_408).unwrap();
+    let d = w.data(&req);
+    assert_eq!(d[rq::STATE], rq::NO_ANSWER, "a 408 under a tail");
+    assert_eq!(u32::from_le_bytes(d[rq::RESULT_CODE..rq::RESULT_CODE + 4].try_into().unwrap()), 0x300 | 408);
+    let req = run(&mut w, 152, rq::SHAPE_JOINT, 0, &resp_408).unwrap();
+    assert_eq!(w.state(&req), rq::UNANSWERED, "a 408 to a joint request is the server's answer");
+    assert!(run(&mut w, 153, rq::SHAPE_JOINT, SPLIT_PROVER_TAIL, &http("{}")).is_err(), "a tail statement for a joint request");
+    // A proved tail runs in two parties under the asymmetric engine only.
+    assert!(run(&mut w, 154, rq::SHAPE_PROVED_TAIL, SPLIT_PROVED_TAIL, &http("{}")).is_err(), "a proved tail on three seats");
+    // The policy reads back with the answer.
+    let req = run(&mut w, 155, rq::SHAPE_PROVER_TAIL, SPLIT_PROVER_TAIL, &http("{\"data\":{\"price\":5}}")).unwrap();
+    let d = w.data(&req);
+    let a = pqtlsn_sol_wire::account::answer(&d).unwrap();
+    assert_eq!((a.shape, a.disclosure, a.fact_policy), (rq::SHAPE_PROVER_TAIL, rq::DISCLOSE_FULL, [0; 34]));
+
+    // A fact: two parties, asymmetric. On the 2-of-3 set it does not commit; on a one-seat set
+    // it does, and no share of its secret is ever taken.
+    let req = create_with_policy(&mut w, 160, rq::SHAPE_JOINT, rq::DISCLOSE_FACT, fact).unwrap();
+    assert_eq!(w.data(&req)[rq::FACT_POLICY..rq::FACT_POLICY + 34], fact);
+    let sats = [0x60; 32];
+    let mut s = canned::session(&w.context(req), sats, [0x60; 32], canned::records(&canned::Spec::new(&http("{}")), &sats));
+    s.statement.engine = ENGINE_ASYMMETRIC_SHARED;
+    assert!(w.commit(req, &s).is_err(), "a fact on three seats");
+    let p = w.payer.pubkey();
+    let one = [(w.seat_owners[0].pubkey(), seat_keys()[0].public_key(), SEAT_EXPIRY)];
+    w.send("create_seat_set", &[w.ix.create_seat_set(p, &GENESIS, 1, &one)], &[]).unwrap();
+    w.set = w.ix.pdas.seat_set(&p, &GENESIS, 1, &one);
+    let req = create_with_policy(&mut w, 161, rq::SHAPE_JOINT, rq::DISCLOSE_FACT, fact).unwrap();
+    let mut ctx = w.context(req);
+    (ctx.seats, ctx.threshold) = (1, 1);
+    let mut s = canned::session(&ctx, sats, [0x61; 32], canned::records(&canned::Spec::new(&http("{}")), &sats));
+    s.statement.engine = ENGINE_ASYMMETRIC_SHARED;
+    // Under a fact no pad is posted (it would give the seat the secret).
+    assert!(w.commit(req, &s).is_err(), "a pad posted for a fact");
+    (s.pad, s.salt) = ([0; 32], [0; 32]);
+    let req = create_with_policy(&mut w, 162, rq::SHAPE_JOINT, rq::DISCLOSE_FACT, fact).unwrap();
+    let s = canned::session(&w.context_with(req, 1, 1), sats, [0x62; 32], canned::records(&canned::Spec::new(&http("{}")), &sats));
+    let s = canned::Session { pad: [0; 32], salt: [0; 32], statement: Statement { engine: ENGINE_ASYMMETRIC_SHARED, ..s.statement }, ..s };
+    w.commit(req, &s).unwrap();
+    assert_eq!(w.state(&req), rq::COMMITTED);
+    let err = w.release(req, &s, 0, 470).unwrap_err();
+    assert!(err.contains("Custom(26)"), "a share for a fact request: {err}");
+    assert_eq!(w.state(&req), rq::COMMITTED);
+    // The submitter never posted its fact: at the window's end the request expires with every
+    // amount back, and the seat, which had nothing to sign, is not recorded silent.
+    let (bp, br) = (w.balance(&w.prover_token), w.balance(&w.requester_token));
+    w.settle_late(req).unwrap();
+    let d = w.data(&req);
+    assert_eq!(d[rq::STATE], rq::EXPIRED);
+    assert_eq!(d[rq::RESULT_CODE..rq::RESULT_CODE + 4], rq::EXPIRED_SEATS_SILENT.to_le_bytes());
+    assert_eq!(d[rq::SILENT..rq::SILENT + 4], [0; 4], "no seat silent without a posted fact");
+    assert_eq!((w.balance(&w.prover_token) - bp, w.balance(&w.requester_token) - br), (BOND, PROVER_FEE + SEAT_FEE));
+}
+
+/// A FACT request concludes only on the value its submitter posted (selective-disclosure study
+/// §B.2): a seat's fact release before the post is refused (so `t` seats cannot conclude alone); only
+/// the submitter posts, once; a release signed for another output, another response commitment,
+/// another statement or another request is refused; the release over the posted fact concludes the
+/// request with the fact as its answer, and the share path stays shut.
+#[test]
+fn a_fact_concludes_only_on_the_value_the_submitter_posted() {
+    use pqtlsn_sol_wire::fact::{FactBody, FactPolicy, FactRelease, AT_LEAST, KIND_FACT};
+    let mut w = World::new();
+    let p = w.payer.pubkey();
+    let one = [(w.seat_owners[0].pubkey(), seat_keys()[0].public_key(), SEAT_EXPIRY)];
+    w.send("create_seat_set", &[w.ix.create_seat_set(p, &GENESIS, 1, &one)], &[]).unwrap();
+    w.set = w.ix.pdas.seat_set(&p, &GENESIS, 1, &one);
+    let policy = FactPolicy::new(AT_LEAST, b"1000").unwrap();
+    let req = create_with_policy(&mut w, 170, rq::SHAPE_JOINT, rq::DISCLOSE_FACT, policy.to_bytes()).unwrap();
+    let sats = [0x70; 32];
+    let s = canned::session(&w.context_with(req, 1, 1), sats, [0x70; 32], canned::records(&canned::Spec::new(&http("{\"balance\":1500}")), &sats));
+    let s = canned::Session { pad: [0; 32], salt: [0; 32], statement: Statement { engine: ENGINE_ASYMMETRIC_SHARED, ..s.statement }, ..s };
+    w.commit(req, &s).unwrap();
+    assert_eq!(w.state(&req), rq::COMMITTED);
+    let d = w.data(&req);
+    let program = w.program.to_bytes();
+    let rel = |output: u8| FactRelease {
+        program_id: program,
+        request: req.to_bytes(),
+        statement_digest: d[rq::STATEMENT_DIGEST..rq::STATEMENT_DIGEST + 32].try_into().unwrap(),
+        resp_commit: d[rq::RESP_COMMIT..rq::RESP_COMMIT + 32].try_into().unwrap(),
+        n_records: u32::from_le_bytes(d[rq::N_RECORDS..rq::N_RECORDS + 4].try_into().unwrap()),
+        seat: 0,
+        fact: FactBody::new(policy, output).unwrap().digest(&Keccak256),
+    };
+    let sign = |r: &FactRelease, leaf: u32| seat_keys()[0].sign(leaf, &r.digest(&Keccak256), &[3; 20]).unwrap();
+    let release = |w: &mut World, r: &FactRelease, leaf: u32| {
+        let ix = w.ix.fact_release(w.payer.pubkey(), req, w.set, 0, &sign(r, leaf));
+        w.send("fact_release", &[ix], &[])
+    };
+    // Seat signatures alone, before the submitter posted anything: refused.
+    assert!(release(&mut w, &rel(1), 500).is_err(), "a fact release before the post");
+    // Only the submitter posts.
+    let stranger = Keypair::new();
+    w.svm.airdrop(&stranger.pubkey(), 1_000_000_000).unwrap();
+    let ix = w.ix.post_fact(stranger.pubkey(), req, 1);
+    assert!(w.send("post_fact", &[ix], &[&stranger]).is_err(), "a post by another key");
+    let prover = w.prover.insecure_clone();
+    let ix = w.ix.post_fact(prover.pubkey(), req, 2);
+    assert!(w.send("post_fact", &[ix], &[&prover]).is_err(), "an output that is not a bit");
+    let ix = w.ix.post_fact(prover.pubkey(), req, 1);
+    w.send("post_fact", &[ix], &[&prover]).unwrap();
+    let ix = w.ix.post_fact(prover.pubkey(), req, 0);
+    assert!(w.send("post_fact", &[ix], &[&prover]).is_err(), "a second post");
+    assert_eq!(w.state(&req), rq::COMMITTED);
+    // Releases for anything but the posted fact under the stored commitment: refused.
+    let good = rel(1);
+    let r2 = pqtlsn_sol_wire::records::buffer_commitment(
+        &Keccak256,
+        &canned::records(&canned::Spec::new(&http("{\"balance\":10}")), &sats).iter().map(Vec::as_slice).collect::<Vec<_>>(),
+    );
+    for (what, r) in [
+        ("the other output", rel(0)),
+        ("another response commitment", FactRelease { resp_commit: r2, ..good }),
+        ("another statement", FactRelease { statement_digest: [1; 32], ..good }),
+        ("another request", FactRelease { request: [1; 32], ..good }),
+        ("another record count", FactRelease { n_records: good.n_records + 1, ..good }),
+    ] {
+        assert!(release(&mut w, &r, 510).is_err(), "{what}");
+    }
+    assert_eq!(w.state(&req), rq::COMMITTED);
+    let cu = release(&mut w, &good, 520).unwrap();
+    let d = w.data(&req);
+    assert_eq!(d[rq::STATE], rq::FULFILLED);
+    assert_eq!((d[rq::RESULT_KIND], d[rq::RESULT_LEN], d[rq::RESULT_VALUE]), (KIND_FACT, 1, 1));
+    let a = pqtlsn_sol_wire::account::answer(&d).unwrap();
+    assert_eq!((a.disclosure, a.fact_policy), (rq::DISCLOSE_FACT, policy.to_bytes()));
+    assert!(release(&mut w, &good, 521).is_err(), "a second release by the seat");
+    assert!(w.release(req, &s, 0, 530).is_err(), "the share path stays shut");
+    println!("fact release: {cu} CU");
+}
+
+/// A proved tail through the program (`pqtlsn_mpc::tailproof`): a request created with the
+/// proved-tail shape, a one-seat set, the asymmetric engine, the statement's split byte 4 (the
+/// notary sealed the request after a client `KeyUpdate` and proved it to the prover). It commits,
+/// the seat's release opens it, and the answer carries the shape. The same request refuses a
+/// statement that says the request was joint, and a proved-tail request on the authenticated
+/// engine does not commit.
+#[test]
+fn a_proved_tail_request_commits_and_fulfils_on_one_asymmetric_seat() {
+    use pqtlsn_sol_wire::statement::{ENGINE_AUTHENTICATED_SHARED, SPLIT_PROVED_TAIL_ASK};
+    let mut w = World::new();
+    let p = w.payer.pubkey();
+    let one = [(w.seat_owners[0].pubkey(), seat_keys()[0].public_key(), SEAT_EXPIRY)];
+    w.send("create_seat_set", &[w.ix.create_seat_set(p, &GENESIS, 1, &one)], &[]).unwrap();
+    w.set = w.ix.pdas.seat_set(&p, &GENESIS, 1, &one);
+    let sats = [0x70; 32];
+    let session = |w: &World, req: Address, engine: u8, split: u8, salt: u8| {
+        let s = canned::session(
+            &w.context_with(req, 1, 1),
+            sats,
+            [salt; 32],
+            canned::records(&canned::Spec::new(&http("{\"data\":{\"price\":5}}")), &sats),
+        );
+        canned::Session { statement: Statement { engine, split, ..s.statement }, ..s }
+    };
+    let req = create_with_policy(&mut w, 170, rq::SHAPE_PROVED_TAIL, rq::DISCLOSE_FULL, [0; 34]).unwrap();
+    assert!(w.commit(req, &session(&w, req, ENGINE_ASYMMETRIC_SHARED, 0, 0x71)).is_err(), "a joint statement for a proved-tail request");
+    assert!(
+        w.commit(req, &session(&w, req, ENGINE_AUTHENTICATED_SHARED, SPLIT_PROVED_TAIL_ASK, 0x72)).is_err(),
+        "a proved tail on the authenticated engine"
+    );
+    let s = session(&w, req, ENGINE_ASYMMETRIC_SHARED, SPLIT_PROVED_TAIL_ASK, 0x73);
+    w.commit(req, &s).unwrap();
+    w.release(req, &s, 0, 480).unwrap();
+    w.open(req).unwrap();
+    let d = w.data(&req);
+    assert_eq!(d[rq::STATE], rq::FULFILLED);
+    assert_eq!(pqtlsn_sol_wire::account::answer(&d).unwrap().shape, rq::SHAPE_PROVED_TAIL, "the answer names the policy");
 }

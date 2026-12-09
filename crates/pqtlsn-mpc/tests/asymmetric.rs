@@ -941,16 +941,14 @@ fn remote_notary_serves_chain_order_only_for_an_open_request_it_can_watch() {
     let _ = std::fs::remove_file(&journal);
 }
 
-/// The proved tail under chain-ordered release (`pqtlsn_mpc::tailproof`): a 20 kB body after the
-/// credential line, split at a client `KeyUpdate` with `update_requested`; the notary seals the
-/// two tail records and proves their keystream to the prover before they are sent. The server
-/// receives exactly the request, the commitment lands finalized, the notary signs after its
-/// forward proof and releases, and the signed statement names the policy (split byte 4).
-#[test]
-fn a_proved_tail_is_accepted_under_chain_order() {
+/// A chain-ordered proved-tail session for request account [`ACCT`] of shape `shape`: a 20 kB body
+/// after the credential line, split at a client `KeyUpdate` with `update_requested`.
+fn proved_tail_under_chain_order(
+    shape: u8,
+    tag: &str,
+) -> (Arc<FakeChain>, Arc<Posting>, std::path::PathBuf, Session, Vec<u8>, common::server::TestPki) {
     use pqtlsn_mpc::keyupdate::RequestSplit;
     use pqtlsn_tls::request::{encode_template, redact, template_digest};
-    let _g = serial();
     let body = common::server::large_body(20_000);
     let mut req = format!(
         "POST /v1/messages HTTP/1.1\r\nAuthorization: Bearer sk-live-0123456789abcdefghijklmnop\r\nHost: notary.test\r\n\
@@ -959,15 +957,14 @@ fn a_proved_tail_is_accepted_under_chain_order() {
     )
     .into_bytes();
     req.extend_from_slice(&body);
-    let start = req.windows(7).position(|w| w == b"Bearer ").unwrap() + 7;
-    let bearer = start..start + req[start..].iter().position(|b| *b == b'\r').unwrap();
     let chain = Arc::new(FakeChain::default());
     let pk = pqtlsn_crypto::jorts::JortsKey::generate([4; 32], [5; 20]).public_key();
     chain.add_seat_set(SEAT_SET, &[(OWNER, pk)]);
-    let private = [bearer.clone()];
+    let private = [proved_tail_bearer(&req)];
     chain.register(ACCT, SUBMITTER, 1_000, template_digest(&encode_template(&redact(&req, &private), &private)));
+    chain.set_shape(ACCT, shape);
     let posting = Arc::new(Posting { chain: chain.clone(), forge: false, posted: Mutex::new(None) });
-    let journal = fresh_journal("proved-tail");
+    let journal = fresh_journal(tag);
     let mut cfg = asymmetric(NamedGroup::X25519MlKem768);
     cfg.release = pqtlsn_mpc::quorum::ReleaseOrder::ChainOrdered;
     cfg.context = ACCT;
@@ -985,7 +982,26 @@ fn a_proved_tail_is_accepted_under_chain_order() {
         p.set_chain_poll(std::time::Duration::from_millis(5), std::time::Duration::from_secs(20));
     }
     session.prepare().unwrap();
-    let (r, seen) = run_against_test_server(&mut session, pki, ServerFault::None, &req, &private);
+    (chain, posting, journal, session, req, pki)
+}
+
+fn proved_tail_bearer(req: &[u8]) -> std::ops::Range<usize> {
+    let start = req.windows(7).position(|w| w == b"Bearer ").unwrap() + 7;
+    start..start + req[start..].iter().position(|b| *b == b'\r').unwrap()
+}
+
+/// The proved tail under chain-ordered release (`pqtlsn_mpc::tailproof`), for a request whose
+/// account asks for it (`REQUEST_SHAPE` proved tail): the notary seals the two tail records and
+/// proves their keystream to the prover before they are sent. The server receives exactly the
+/// request, the commitment lands finalized, the notary signs after its forward proof and releases,
+/// and the signed statement names the policy (split byte 4).
+#[test]
+fn a_proved_tail_is_accepted_under_chain_order() {
+    use pqtlsn_mpc::keyupdate::RequestSplit;
+    let _g = serial();
+    let (chain, _posting, journal, mut session, req, pki) =
+        proved_tail_under_chain_order(pqtlsn_sol_wire::account::request::SHAPE_PROVED_TAIL, "proved-tail");
+    let (r, seen) = run_against_test_server(&mut session, pki, ServerFault::None, &req, &[proved_tail_bearer(&req)]);
     let n = r.unwrap();
     assert_eq!(seen.request, req, "the server received exactly the request");
     assert_eq!(seen.client_updates, 1);
@@ -996,7 +1012,24 @@ fn a_proved_tail_is_accepted_under_chain_order() {
     let digest = pqtlsn_mpc::quorum::statement_digest(&n.release.signed_message).unwrap();
     assert_eq!(*chain.pending.lock().unwrap(), vec![(ACCT, digest, true)]);
     let resp = pqtlsn_mpc::quorum::chain_response_commitment(&n.response_records).unwrap();
+    let pk = pqtlsn_crypto::jorts::JortsKey::generate([4; 32], [5; 20]).public_key();
     check_release(&chain, &pk, &digest, &resp, n.response_records.len() as u32, &seen.sats);
     assert!(session.parties[NOTARY].gtp.as_ref().unwrap().proven(), "the notary signed after the forward proof");
+    let _ = std::fs::remove_file(&journal);
+}
+
+/// Nothing is forced on the requester: the same session for a request account that asked for a
+/// joint request is refused before any request record is made, and nothing is committed or signed.
+#[test]
+fn a_proved_tail_is_refused_for_a_request_that_asked_for_a_joint_one() {
+    let _g = serial();
+    let (chain, _posting, journal, mut session, req, pki) =
+        proved_tail_under_chain_order(pqtlsn_sol_wire::account::request::SHAPE_JOINT, "proved-tail-refused");
+    let (r, seen) = run_against_test_server(&mut session, pki, ServerFault::None, &req, &[proved_tail_bearer(&req)]);
+    let Err(e) = r else { panic!("a proved tail ran for a joint request") };
+    assert!(format!("{e:?}").contains("shape does not allow"), "{e:?}");
+    assert!(seen.request.is_empty(), "no request byte reached the server");
+    assert!(chain.pending.lock().unwrap().is_empty(), "nothing committed");
+    assert_eq!(leaves_spent(&journal), 0, "nothing signed");
     let _ = std::fs::remove_file(&journal);
 }

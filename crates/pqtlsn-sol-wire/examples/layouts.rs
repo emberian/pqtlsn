@@ -242,11 +242,15 @@ fn accounts(out: &mut String) {
         out,
         "Request head",
         &format!(
-            "`pqtlsn_sol_wire::account::request`, up to `HEAD_LEN`. After it: the query (`pqtlsn_sol_extract::Query`) at \
-             `QUERY` = {}, then the program's own state (released shares and the open's progress, \
-             `pqtlsn_sol_program::tail`), then the template's `TEMPLATE_LEN` bytes as the account's last bytes \
-             (`request::template_bytes`; at most {}).",
+            "`pqtlsn_sol_wire::account::request`, up to `HEAD_LEN`. After it: the `N_QUERIES` queries \
+             (`pqtlsn_sol_extract::Query`, {} bytes each, at most {}) at `QUERY` = {}, then the program's own state \
+             (released shares, the open's progress and the queries' extractors, `pqtlsn_sol_program::tail`), the result \
+             rows of queries 1.. at `RESULTS` ({} bytes each: code u32, kind u8, length u8, value at 8), then the \
+             template's `TEMPLATE_LEN` bytes as the account's last bytes (`request::template_bytes`; at most {}).",
+            rq::QUERY_SIZE,
+            rq::MAX_QUERIES,
             rq::QUERY,
+            rq::RESULT_ROW_LEN,
             rq::MAX_TEMPLATE
         ),
         vec![
@@ -282,6 +286,7 @@ fn accounts(out: &mut String) {
             f("RESULT_CODE", rq::RESULT_CODE, 4, "u32"),
             f("RESULT_KIND", rq::RESULT_KIND, 1, "u8"),
             f("RESULT_LEN", rq::RESULT_LEN, 1, "u8"),
+            f("RESULT_QUERY", rq::RESULT_QUERY, 1, "u8"),
             f("RESULT_DATE", rq::RESULT_DATE, 8, "u64 (unix s)"),
             f("RESULT_VALUE", rq::RESULT_VALUE, 128, "bytes"),
             f("RESULT_SLOT", rq::RESULT_SLOT, 8, "u64"),
@@ -290,12 +295,19 @@ fn accounts(out: &mut String) {
             f("SEAT_FEE", rq::SEAT_FEE, 8, "u64"),
             f("WRONG", rq::WRONG, 4, "u32 bitmap"),
             f("TEMPLATE_LEN", rq::TEMPLATE_LEN, 2, "u16"),
+            f("N_QUERIES", rq::N_QUERIES, 1, "u8"),
+            f("REQUEST_SHAPE", rq::REQUEST_SHAPE, 1, "u8"),
+            f("DISCLOSURE", rq::DISCLOSURE, 1, "u8"),
+            f("FACT_POSTED", rq::FACT_POSTED, 1, "u8"),
             f("BUFFER_LEN", rq::BUFFER_LEN, 4, "u32"),
             f("SEALED", rq::SEALED, 1, "u8"),
             f("RECONSTRUCTED", rq::RECONSTRUCTED, 4, "u32 bitmap"),
+            f("RESULTS", rq::RESULTS, 4, "u32 (offset)"),
             f("PAYER", rq::PAYER, 32, "32"),
             f("PAD", rq::PAD, 32, "32"),
             f("BUFFER", rq::BUFFER, 32, "32 (address)"),
+            f("FACT_POLICY", rq::FACT_POLICY, rq::FACT_POLICY_LEN, "fact::FactPolicy"),
+            f("FACT_DIGEST", rq::FACT_DIGEST, 32, "32"),
         ],
         rq::HEAD_LEN,
     );
@@ -451,6 +463,9 @@ fn create_request(out: &mut String) {
         deadline_slot: 0,
         claim_window: 0,
         mode: 0,
+        shape: pqtlsn_sol_wire::account::request::SHAPE_JOINT,
+        disclosure: pqtlsn_sol_wire::account::request::DISCLOSE_FULL,
+        fact_policy: [0; pqtlsn_sol_wire::account::request::FACT_POLICY_LEN],
         spki_sha256: [0; 32],
         server_name: name,
         template: [0; 32],
@@ -476,6 +491,9 @@ fn create_request(out: &mut String) {
         ("deadline_slot", "u64", enc(&ix::CreateRequest { deadline_slot: u64::MAX, ..c }), &[]),
         ("claim_window", "u64", enc(&ix::CreateRequest { claim_window: u64::MAX, ..c }), &[]),
         ("mode", "u8", enc(&ix::CreateRequest { mode: u8::MAX, ..c }), &[]),
+        ("shape", "u8", enc(&ix::CreateRequest { shape: u8::MAX, ..c }), &[]),
+        ("disclosure", "u8", enc(&ix::CreateRequest { disclosure: u8::MAX, ..c }), &[]),
+        ("fact_policy", "34", enc(&ix::CreateRequest { fact_policy: [0xff; 34], ..c }), &[]),
         ("spki_sha256", "32", enc(&ix::CreateRequest { spki_sha256: [0xff; 32], ..c }), &[]),
         ("name_len", "u8", enc(&ix::CreateRequest { server_name: b"abcd", ..c }), &[]),
         ("name", "name_len", enc(&ix::CreateRequest { server_name: &n2, ..c }), &[]),
@@ -484,7 +502,12 @@ fn create_request(out: &mut String) {
         ("template bytes", "template_len", enc(&ix::CreateRequest { template_bytes: &tb2, ..c }), &["name_len"]),
         ("url_len", "u16", enc(&ix::CreateRequest { url: &[0u8; 6], ..c }), &["name_len", "template_len"]),
         ("url", "url_len", enc(&ix::CreateRequest { url: &url2, ..c }), &["name_len", "template_len"]),
-        ("query", "rest (`pqtlsn_sol_extract::Query` bytes)", enc(&ix::CreateRequest { query: &q2, ..c }), &["name_len", "template_len", "url_len"]),
+        (
+            "queries",
+            "rest (1 to 8 `pqtlsn_sol_extract::Query`, 196 bytes each)",
+            enc(&ix::CreateRequest { query: &q2, ..c }),
+            &["name_len", "template_len", "url_len"],
+        ),
     ];
     let sample = |v: &str| match v {
         "name_len" => name.len(),

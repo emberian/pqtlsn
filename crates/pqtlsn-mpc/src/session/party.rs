@@ -865,6 +865,10 @@ impl SessionParty {
                 if reg.template != template_digest {
                     return Err(MpcError::Refused("the request is not the template the request account names"));
                 }
+                // The requester chose how its request may be sent; nothing else is run for it.
+                if !reg.allows(&cfg) {
+                    return Err(MpcError::Refused("the request account's shape does not allow this request split"));
+                }
             }
         }
         let hl = cfg.suite.hash().out_len();

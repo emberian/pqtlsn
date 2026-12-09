@@ -10,6 +10,7 @@ use crate::error::{MpcError, Result};
 use pqtlsn_crypto::jorts::JortsKey;
 use pqtlsn_crypto::mldsa;
 use pqtlsn_crypto::rng::Prg;
+use pqtlsn_sol_wire::fact::FactRelease;
 use pqtlsn_sol_wire::jorts;
 use pqtlsn_sol_wire::release::SeatRelease;
 use std::collections::HashMap;
@@ -36,6 +37,13 @@ pub trait Identity: Send + Sync {
     /// A Jorts Everyday80 signature releasing this seat's share ([`SeatRelease::digest`]) for the
     /// statement `message`, whose digest `rel` names; refused by a seat without such a key.
     fn release_jorts(&self, _message: &[u8], _rel: &SeatRelease) -> Result<Vec<u8>> {
+        Err(MpcError::Refused("this seat holds no Jorts key"))
+    }
+
+    /// A Jorts Everyday80 signature releasing a fact ([`FactRelease::digest`], `crate::fact`) under
+    /// the same once-per-request journal as [`Identity::release_jorts`]; refused by a seat without
+    /// such a key.
+    fn release_fact_jorts(&self, _rel: &FactRelease) -> Result<Vec<u8>> {
         Err(MpcError::Refused("this seat holds no Jorts key"))
     }
 }
@@ -85,6 +93,10 @@ impl Identity for SeatIdentity {
 
     fn release_jorts(&self, _message: &[u8], rel: &SeatRelease) -> Result<Vec<u8>> {
         self.jorts.as_ref().ok_or(MpcError::Refused("this seat holds no Jorts key"))?.release(rel)
+    }
+
+    fn release_fact_jorts(&self, rel: &FactRelease) -> Result<Vec<u8>> {
+        self.jorts.as_ref().ok_or(MpcError::Refused("this seat holds no Jorts key"))?.release_fact(rel)
     }
 }
 
@@ -233,15 +245,24 @@ impl JortsSeat {
     /// seat shown a commitment that never lands has released for that statement, and releases for
     /// it over nothing else.
     pub fn release(&self, rel: &SeatRelease) -> Result<Vec<u8>> {
-        let digest = rel.digest(&pqtlsn_crypto::keccak::Keccak256);
+        self.release_digest(&rel.request, &rel.statement_digest, rel.digest(&pqtlsn_crypto::keccak::Keccak256))
+    }
+
+    /// Sign a fact release ([`FactRelease`]) as [`JortsSeat::release`] signs a share release: one
+    /// release (of either kind) per request account and statement, journaled first.
+    pub fn release_fact(&self, rel: &FactRelease) -> Result<Vec<u8>> {
+        self.release_digest(&rel.request, &rel.statement_digest, rel.digest(&pqtlsn_crypto::keccak::Keccak256))
+    }
+
+    fn release_digest(&self, request: &[u8; 32], statement_digest: &[u8; 32], digest: [u8; 32]) -> Result<Vec<u8>> {
         let mut st = self.state.lock().map_err(|_| MpcError::Protocol("Jorts state"))?;
-        if let Some(bound) = st.legacy.get(&rel.request) {
+        if let Some(bound) = st.legacy.get(request) {
             return match bound.iter().find(|(d, s)| *d == digest && s.is_some()) {
                 Some((_, Some(sig))) => Ok(sig.clone()),
                 _ => Err(MpcError::Refused("this seat already released for this request account")),
             };
         }
-        match st.by_statement.get(&(rel.request, rel.statement_digest)) {
+        match st.by_statement.get(&(*request, *statement_digest)) {
             Some((d, sig)) if *d == digest => return Ok(sig.clone()),
             Some(_) => return Err(MpcError::Refused("this seat already released for this request and statement")),
             None => {}
@@ -255,12 +276,12 @@ impl JortsSeat {
         Prg::from_os().fill(&mut salt);
         let sig = self.key.sign(leaf, &digest, &salt).map(|s| s.to_vec()).ok_or(MpcError::Protocol("Jorts signing"))?;
         if let Some(f) = st.journal.as_mut() {
-            writeln!(f, "release-d {leaf} {} {} {} {}", hex(&rel.request), hex(&rel.statement_digest), hex(&digest), hex(&sig))
+            writeln!(f, "release-d {leaf} {} {} {} {}", hex(request), hex(statement_digest), hex(&digest), hex(&sig))
                 .and_then(|()| f.sync_data())
                 .map_err(|_| MpcError::Protocol("Jorts journal"))?;
         }
         st.next_leaf = leaf + 1;
-        st.by_statement.insert((rel.request, rel.statement_digest), (digest, sig.clone()));
+        st.by_statement.insert((*request, *statement_digest), (digest, sig.clone()));
         Ok(sig)
     }
 
@@ -340,6 +361,35 @@ mod tests {
         assert!(seat.release(&b).is_err());
         assert_eq!(seat.release(&a).unwrap(), sa);
         assert_eq!(verify(&pk, &rel(3, 1), &seat.release(&rel(3, 1)).unwrap()), Some(2));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A fact release shares the share release's journal: one release of either kind per request
+    /// account and statement; the same fact release again is the journaled signature; a fact
+    /// release for another output (another posted fact) is refused.
+    #[test]
+    fn a_fact_release_is_journaled_with_the_share_releases() {
+        let path = journal("fact");
+        let seat = JortsSeat::new(JortsKey::generate([7; 32], [8; jorts::N]), Some(&path)).unwrap();
+        let pk = seat.public_key();
+        let fact = |r: SeatRelease, f: u8| FactRelease {
+            program_id: r.program_id,
+            request: r.request,
+            statement_digest: r.statement_digest,
+            resp_commit: r.resp_commit,
+            n_records: r.n_records,
+            seat: r.seat,
+            fact: [f; 32],
+        };
+        let (a, b) = (rel(1, 1), rel(2, 1));
+        let fa = fact(a, 1);
+        let sig = seat.release_fact(&fa).unwrap();
+        assert_eq!(jorts::verify(&Keccak256, &pk, &fa.digest(&Keccak256), sig.as_slice().try_into().unwrap()), Some(0));
+        assert_eq!(seat.release_fact(&fa).unwrap(), sig);
+        assert!(seat.release_fact(&fact(a, 2)).is_err(), "another fact for the same request and statement");
+        assert!(seat.release(&a).is_err(), "a share release after a fact release");
+        seat.release(&b).unwrap();
+        assert!(seat.release_fact(&fact(b, 1)).is_err(), "a fact release after a share release");
         let _ = std::fs::remove_file(&path);
     }
 

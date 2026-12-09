@@ -14,13 +14,16 @@
 //! 4. at the record's end the tag decides whether anything counts, and the content type decides
 //!    which of the three speculative states is kept.
 //!
+//! A request asks one to [`MAX_QUERIES`] queries of the same response: each has its own extractor
+//! (a committed one and a speculative one, in [`Readers`]), fed the same bytes.
+//!
 //! Anyone may open, with no lock: an `Open` carries no data but how far to go, so nothing an opener
 //! sends can change what is opened. Opening concludes after the last sealed record, and then:
-//! * the records carry a whole HTTP response that answers the query: the value stands
+//! * the records carry a whole HTTP response that answers every query: the values stand
 //!   ([`Outcome::Fulfilled`]);
-//! * they carry a whole HTTP response that does not (status, framing, content type, size,
-//!   extraction): the server answered the question as the requester posed it
-//!   ([`Outcome::Unanswered`]);
+//! * they carry a whole HTTP response that does not answer one or more (status, framing, content
+//!   type, size, extraction): the server answered the question as the requester posed it
+//!   ([`Outcome::Unanswered`]; each query's own result is set either way);
 //! * they carry no HTTP response ([`Outcome::NoAnswer`]): a record that fails its tag, records that
 //!   stop before the HTTP message ends, a fatal server alert, a malformed inner plaintext or
 //!   handshake message. On-chain none of these can be told from an on-path party's doing (a flipped
@@ -28,7 +31,36 @@
 
 use pqtlsn_sbf_crypto::hkdf::{self, Sha256};
 use pqtlsn_sbf_crypto::record::RecordOpen;
-use pqtlsn_sol_extract::{Error as ExtractError, Extractor, Output, Query};
+use pqtlsn_sol_extract::{Error as ExtractError, Extractor, Query};
+
+/// Most queries one request asks of its response.
+pub const MAX_QUERIES: usize = pqtlsn_sol_wire::account::request::MAX_QUERIES;
+
+/// The queries and their extractors, in the request account beside [`OpenState`]
+/// (`crate::tail`): `ext[k]` holds what query `k` has kept through the last record that ended,
+/// `spec[k]` what it has read of the open record, kept only if that record is application data.
+pub struct Readers<'a> {
+    pub queries: &'a [Query],
+    pub ext: &'a mut [Extractor],
+    pub spec: &'a mut [Extractor],
+}
+
+impl Readers<'_> {
+    /// Every query's extractor in its initial state.
+    pub fn reset(&mut self) {
+        for e in self.ext.iter_mut().chain(self.spec.iter_mut()) {
+            *e = Extractor::new();
+        }
+    }
+}
+
+/// One query's result as [`OpenState::open`] concludes it: its extractor's error code (0 when it
+/// matched), the value's JSON type (0 for a byte range) and its bytes.
+pub struct QueryResult<'a> {
+    pub code: u32,
+    pub kind: u8,
+    pub value: &'a [u8],
+}
 
 /// TLS inner content types (RFC 8446 section 5.1).
 const ALERT: u8 = 21;
@@ -49,9 +81,11 @@ pub mod fault {
     pub const TRUNCATED: u32 = 7;
 }
 
-/// A server alert other than `close_notify`, stored as `ALERT | level << 8 | description`.
+/// A server alert other than `close_notify`, stored as `ALERT | level << 8 | description`; an HTTP
+/// status the prover could have provoked under its request's shape, stored as `STATUS | status`.
 pub mod no_answer {
     pub const ALERT: u32 = 0x200;
+    pub const STATUS: u32 = 0x300;
 }
 
 /// Errors of the instruction itself (the transaction fails; nothing changes). None is reachable
@@ -161,19 +195,20 @@ pub struct OpenState {
     pub _pad: u32,
     pub framer: Framer,
     pub framer_spec: Framer,
-    pub ext: Extractor,
-    pub ext_spec: Extractor,
 }
 
 /// What a record costs in [`OpenState::open`]'s budget besides its ciphertext bytes.
 pub const RECORD_COST: usize = 256;
 
-/// What a concluded stream says.
+/// What a concluded opening says; each query's result went to the caller's `put`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
-    Fulfilled(Output),
-    /// An extractor error code.
-    Unanswered(u32),
+    /// Every query matched. The server's `Date` (0 without one).
+    Fulfilled { date_unix: u64 },
+    /// A whole HTTP response, and query `query` is the first that did not match, with `code`.
+    /// The server's `Date` (0 without one): an authenticated "as of then, no such value". The
+    /// response's status code (0 if its status line did not parse).
+    Unanswered { code: u32, query: u8, date_unix: u64, status: u16 },
     /// `0x100 | fault` or a server alert ([`no_answer::ALERT`]).
     NoAnswer(u32),
 }
@@ -188,7 +223,7 @@ pub enum Progress {
 
 impl OpenState {
     /// The state right after the secret was reconstructed (and checked against the statement).
-    pub fn reveal<S: Sha256>(&mut self, sha: &S, query: &Query, secret: &[u8; 32]) {
+    pub fn reveal<S: Sha256>(&mut self, sha: &S, x: &mut Readers<'_>, secret: &[u8; 32]) {
         let (key, iv) = hkdf::traffic_key_iv(sha, secret);
         self.secret0 = *secret;
         self.secret = *secret;
@@ -208,9 +243,7 @@ impl OpenState {
         (self.offset, self.record_end, self.records, self._pad) = (0, 0, 0, 0);
         self.framer = Framer::default();
         self.framer_spec = Framer::default();
-        let _ = query;
-        self.ext = Extractor::new();
-        self.ext_spec = self.ext;
+        x.reset();
     }
 
     /// A copy of the open state stored at the start of `b` (a request account from
@@ -232,8 +265,10 @@ impl OpenState {
     }
 
     /// Pass plaintext bytes known to be record content to the three speculative readers.
-    fn emit(&mut self, query: &Query, b: &[u8]) {
-        let _ = self.ext_spec.feed(query, b);
+    fn emit(&mut self, x: &mut Readers<'_>, b: &[u8]) {
+        for (e, q) in x.spec.iter_mut().zip(x.queries) {
+            let _ = e.feed(q, b);
+        }
         self.framer_spec.feed(b);
         let have = self.alert_len as usize;
         let take = core::cmp::min(b.len(), 4usize.saturating_sub(have));
@@ -241,27 +276,27 @@ impl OpenState {
         self.alert_len = core::cmp::min(have + b.len(), 4) as u8;
     }
 
-    fn emit_zeros(&mut self, query: &Query, mut n: u32) {
+    fn emit_zeros(&mut self, x: &mut Readers<'_>, mut n: u32) {
         const Z: [u8; 64] = [0; 64];
         while n > 0 {
             let k = core::cmp::min(n, 64);
-            self.emit(query, &Z[..k as usize]);
+            self.emit(x, &Z[..k as usize]);
             n -= k;
         }
     }
 
     /// One decrypted piece of the open record's inner plaintext.
-    fn plaintext(&mut self, query: &Query, pt: &[u8]) {
+    fn plaintext(&mut self, x: &mut Readers<'_>, pt: &[u8]) {
         match pt.iter().rposition(|&b| b != 0) {
             None => self.pending_zeros = self.pending_zeros.saturating_add(pt.len() as u32),
             Some(k) => {
                 if self.have_last != 0 {
                     let last = [self.pending_last];
-                    self.emit(query, &last);
+                    self.emit(x, &last);
                 }
                 let z = self.pending_zeros;
-                self.emit_zeros(query, z);
-                self.emit(query, &pt[..k]);
+                self.emit_zeros(x, z);
+                self.emit(x, &pt[..k]);
                 self.pending_last = pt[k];
                 self.have_last = 1;
                 self.pending_zeros = (pt.len() - 1 - k) as u32;
@@ -270,7 +305,7 @@ impl OpenState {
     }
 
     /// The open record ended: check its tag and keep what its content type says.
-    fn end_record<S: Sha256>(&mut self, sha: &S) {
+    fn end_record<S: Sha256>(&mut self, sha: &S, x: &mut Readers<'_>) {
         let tag = self.tag;
         let tag_ok = self.record.finish(&tag);
         if self.fault != 0 {
@@ -294,7 +329,7 @@ impl OpenState {
             return;
         }
         match ty {
-            APPLICATION_DATA => self.ext = self.ext_spec,
+            APPLICATION_DATA => x.ext.copy_from_slice(x.spec),
             HANDSHAKE => {
                 if self.framer_spec.fault != 0 {
                     self.fault = self.framer_spec.fault;
@@ -338,7 +373,17 @@ impl OpenState {
     /// 64-byte chunks of the open record, at least one, each record's tag taken at its end;
     /// concludes after the last record. An error leaves nothing changed that the caller keeps (the
     /// transaction fails).
-    pub fn open<S: Sha256>(&mut self, sha: &S, query: &Query, buf: &[u8], n_records: u32, budget: u32) -> Result<Progress, OpenError> {
+    ///
+    /// At the conclusion each query's result is passed to `put(k, result)`, query 0 first.
+    pub fn open<S: Sha256>(
+        &mut self,
+        sha: &S,
+        x: &mut Readers<'_>,
+        buf: &[u8],
+        n_records: u32,
+        budget: u32,
+        put: impl FnMut(usize, QueryResult<'_>),
+    ) -> Result<Progress, OpenError> {
         let mut left = budget.max(1) as usize;
         let mut chunk = [0u8; 64];
         let mut progressed = false;
@@ -366,7 +411,7 @@ impl OpenState {
                 self.have_last = 0;
                 self.pending_last = 0;
                 self.alert_len = 0;
-                self.ext_spec = self.ext;
+                x.spec.copy_from_slice(x.ext);
                 self.framer_spec = self.framer;
                 self.offset = (at + 5) as u32;
                 self.record_end = (end - 16) as u32;
@@ -383,24 +428,24 @@ impl OpenState {
                     return Err(OpenError::ChunkLength);
                 }
                 let pt = chunk;
-                self.plaintext(query, &pt[..n]);
+                self.plaintext(x, &pt[..n]);
             }
             self.offset += n as u32;
             left = left.saturating_sub(n);
             progressed = true;
             if self.offset == self.record_end {
-                self.end_record(sha);
+                self.end_record(sha, x);
                 self.offset += 16;
                 self.record_end = 0;
                 self.records += 1;
                 if self.records == n_records {
-                    return Ok(Progress::Done(self.conclude(query)));
+                    return Ok(Progress::Done(self.conclude(x, put)));
                 }
             }
         }
     }
 
-    fn conclude(&mut self, query: &Query) -> Outcome {
+    fn conclude(&mut self, x: &mut Readers<'_>, mut put: impl FnMut(usize, QueryResult<'_>)) -> Outcome {
         if self.fault != 0 {
             return Outcome::NoAnswer(0x100 | self.fault);
         }
@@ -410,10 +455,24 @@ impl OpenState {
         if self.alert_code != 0 {
             return Outcome::NoAnswer(self.alert_code);
         }
-        match self.ext.finish(query) {
-            Ok(out) => Outcome::Fulfilled(out),
-            Err(ExtractError::Truncated) => Outcome::NoAnswer(0x100 | fault::TRUNCATED),
-            Err(e) => Outcome::Unanswered(u32::from(e.code())),
+        // Truncation is the response's, not a query's: every extractor reads the same message.
+        let mut first: Option<(u32, u8)> = None;
+        for (k, (e, q)) in x.ext.iter_mut().zip(x.queries).enumerate() {
+            match e.finish(q) {
+                Ok(out) => put(k, QueryResult { code: 0, kind: out.kind, value: out.value() }),
+                Err(ExtractError::Truncated) => return Outcome::NoAnswer(0x100 | fault::TRUNCATED),
+                Err(err) => {
+                    let code = u32::from(err.code());
+                    put(k, QueryResult { code, kind: 0, value: &[] });
+                    first.get_or_insert((code, k as u8));
+                }
+            }
+        }
+        // The `Date` is a header of the one response: query 0's extractor read it as every other did.
+        let (date_unix, status) = x.ext.first().map_or((0, 0), |e| (e.date_unix, e.status));
+        match first {
+            None => Outcome::Fulfilled { date_unix },
+            Some((code, query)) => Outcome::Unanswered { code, query, date_unix, status },
         }
     }
 }

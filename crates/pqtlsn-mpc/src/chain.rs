@@ -148,6 +148,12 @@ pub struct Registration {
     pub released_seats: u32,
     pub deadline_slot: u64,
     pub commit_slot: u64,
+    /// How the request may be sent ([`request::REQUEST_SHAPE`]), what of the response is disclosed
+    /// ([`request::DISCLOSURE`]) and how many queries it asks ([`request::N_QUERIES`]): the
+    /// requester's policy, which [`Registration::allows`] applies to a configuration.
+    pub shape: u8,
+    pub disclosure: u8,
+    pub n_queries: u8,
 }
 
 fn at<const N: usize>(b: &[u8], i: usize) -> Option<[u8; N]> {
@@ -173,7 +179,23 @@ impl Registration {
             released_seats: u32::from_le_bytes(at(b, request::RELEASED_SEATS)?),
             deadline_slot: u64::from_le_bytes(at(b, request::DEADLINE_SLOT)?),
             commit_slot: u64::from_le_bytes(at(b, request::COMMIT_SLOT)?),
+            shape: *b.get(request::REQUEST_SHAPE)?,
+            disclosure: *b.get(request::DISCLOSURE)?,
+            n_queries: *b.get(request::N_QUERIES)?,
         })
+    }
+
+    /// Whether the request's policy allows a session under `cfg`: its request split is the
+    /// request's shape (a joint request, a proved tail or a prover-held tail, each only where it is
+    /// implemented), by the rule the program applies at `Commit`
+    /// ([`request::shape_allows`], [`request::policy_allows`]). Nothing is forced on the
+    /// requester: a seat refuses a split the request did not ask for, before any work.
+    #[must_use]
+    pub fn allows(&self, cfg: &crate::session::Config) -> bool {
+        let engine = cfg.key_exchange.engine_byte(cfg.engine);
+        let seats = u8::try_from(cfg.mode.seats()).unwrap_or(u8::MAX);
+        request::shape_allows(self.shape, cfg.request_split.id())
+            && request::policy_allows(self.shape, self.disclosure, engine, seats, self.n_queries)
     }
 }
 
@@ -347,13 +369,21 @@ pub struct FakeChain {
 }
 
 impl FakeChain {
+    /// Set the request's [`request::REQUEST_SHAPE`] ([`FakeChain::register`] makes a joint one).
+    pub fn set_shape(&self, address: [u8; 32], shape: u8) {
+        if let Some(b) = self.accounts.lock().unwrap().get_mut(&address) {
+            b[request::REQUEST_SHAPE] = shape;
+        }
+    }
+
     /// A claimed request account at `address` for the request template of digest `template`
-    /// (claimed at slot 0, its claim window up to the deadline).
+    /// (claimed at slot 0, its claim window up to the deadline): one query, joint, fully disclosed.
     pub fn register(&self, address: [u8; 32], submitter: [u8; 32], deadline_slot: u64, template: [u8; 32]) {
         let mut b = vec![0u8; request::HEAD_LEN];
         b[..8].copy_from_slice(&request::MAGIC);
         b[request::STATE] = request::CLAIMED;
         b[request::TEMPLATE..request::TEMPLATE + 32].copy_from_slice(&template);
+        b[request::N_QUERIES] = 1;
         b[request::SEAT_SET..request::SEAT_SET + 32].copy_from_slice(&*self.seat_set.lock().unwrap());
         b[request::SUBMITTER..request::SUBMITTER + 32].copy_from_slice(&submitter);
         b[request::DEADLINE_SLOT..request::DEADLINE_SLOT + 8].copy_from_slice(&deadline_slot.to_le_bytes());

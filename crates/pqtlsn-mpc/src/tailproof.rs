@@ -427,6 +427,48 @@ mod tests {
         println!("traffic keys {} AND, one block {} AND", c.keys.ands, c.block.ands);
     }
 
+    /// The open question this module's READY carries, made concrete: a garbler that skewed the
+    /// notary's labels of `k` `CATS_1` wires (`W^0 xor z Delta'` in place of `W^0 xor z Delta_0`,
+    /// which no decoded value and so no forward proof shows) and knows `E = Delta' xor Delta_0`
+    /// recovers those `k` bits from one honest reverse proof by testing `2^k` hypotheses against
+    /// its own check: exactly the true one passes. The leak is about `log2(work)` bits of `CATS_1`
+    /// per session, undetected (`PQTLSN_OPUS_PROVED_TAIL.md`, "For the independent reader").
+    #[test]
+    fn skewed_labels_leak_the_skewed_bits_to_the_garbler() {
+        let mut prg = Prg::new(&[5; 32], 0);
+        let delta = prg.next_u128() | 1;
+        let e = prg.next_u128() & !1;
+        let cats1: Vec<u8> = (0..32).map(|i| (i as u8).wrapping_mul(29) ^ 0x3c).collect();
+        let (mut sbits, keys) = commit(&mut prg, delta, &cats1);
+        const K: usize = 8;
+        for p in &mut sbits[..K] {
+            p.mac ^= e & mask128(p.bit == 1);
+        }
+        let tail = b"{\"q\":\"a body\"}".to_vec();
+        let records = crate::keyupdate::seal_tail(CipherSuite::ChaCha20Poly1305Sha256, &cats1, &tail).unwrap();
+        let mut seat = Seat::new(sbits);
+        let need = rows_for(true, tail.len());
+        let (p, k) = vole(&mut prg, delta, need);
+        let bits: Vec<u8> = p.iter().map(|x| x.bit).collect();
+        let d = seat.commit(0, tail.len(), &bits);
+        let chi = prg.next_u128();
+        let (u, v, o) = seat.answer(0, tail.len(), &p, chi);
+        let mut inner = tail.clone();
+        inner.push(CONTENT_APPLICATION_DATA);
+        let ct = &records[0][5..5 + inner.len()];
+        let passing: Vec<u32> = (0..1u32 << K)
+            .filter(|h| {
+                let mut guess = keys.clone();
+                for (j, g) in guess[..K].iter_mut().enumerate() {
+                    *g ^= e & mask128((h >> j) & 1 == 1);
+                }
+                Checker::new(delta, guess).check(0, &inner, ct, &k, &d, chi, u, v, &o)
+            })
+            .collect();
+        let truth: u32 = (0..K).map(|j| u32::from(bytes_to_bits(&cats1)[j]) << j).sum();
+        assert_eq!(passing, vec![truth], "the garbler learns the skewed bits");
+    }
+
     #[test]
     fn an_honest_seat_passes_and_each_lie_is_refused() {
         let tail: Vec<u8> = (0..crate::keyupdate::MAX_RECORD_CONTENT + 300).map(|i| b'a' + (i % 26) as u8).collect();

@@ -24,10 +24,11 @@ pub const CREATE_SEAT_SET: u8 = 27;
 /// signed no release, over [`Rotation::digest`].
 pub const ROTATE_SEAT_ROOT: u8 = 4;
 /// `[payer s w, requester s, request w, escrow w, seat_set w, requester_token w, mint,
-/// token_program, system]` with [`CreateRequest`] data. The payer pays the rent of the request and
+/// token_program, system]` with [`CreateRequest`] data: the fields in order, the server name, template
+/// bytes and url each after its length, then the queries (1 to `MAX_QUERIES` of `QUERY_SIZE` bytes). The payer pays the rent of the request and
 /// its escrow and gets it back at [`CLOSE_REQUEST`]; the requester escrows the prover fee and a
-/// seat fee for every seat of the set.
-pub const CREATE_REQUEST: u8 = 6;
+/// seat fee for every seat of the set. (Tag 6, a request without its policy fields, is retired.)
+pub const CREATE_REQUEST: u8 = 30;
 /// `[prover s, request w, prover_token w, escrow w, mint, token_program]`: posts the bond, becomes
 /// the submitter. Only an open request ([`crate::account::request::MODE_POOL`]).
 pub const CLAIM: u8 = 7;
@@ -148,6 +149,12 @@ pub struct CreateRequest<'a> {
     pub deadline_slot: u64,
     pub claim_window: u64,
     pub mode: u8,
+    /// The request's policy (`crate::account::request::{REQUEST_SHAPE, DISCLOSURE,
+    /// FACT_POLICY}`): how it is sent, what is disclosed, and under a fact the predicate
+    /// (`crate::fact::FactPolicy` bytes, zero otherwise).
+    pub shape: u8,
+    pub disclosure: u8,
+    pub fact_policy: [u8; crate::account::request::FACT_POLICY_LEN],
     /// The server: its DNS name and the SHA-256 of the key its certificate must certify; the
     /// program pins [`crate::digest::server_id`] of the two.
     pub spki_sha256: [u8; 32],
@@ -162,7 +169,19 @@ impl<'a> CreateRequest<'a> {
     /// Bytes [`Self::encode`] writes, the tag included.
     #[must_use]
     pub const fn len(&self) -> usize {
-        1 + 6 * 8 + 1 + 32 + 1 + self.server_name.len() + 32 + 2 + self.template_bytes.len() + 2 + self.url.len() + self.query.len()
+        1 + 6 * 8
+            + 1
+            + 2
+            + crate::account::request::FACT_POLICY_LEN
+            + 32
+            + 1
+            + self.server_name.len()
+            + 32
+            + 2
+            + self.template_bytes.len()
+            + 2
+            + self.url.len()
+            + self.query.len()
     }
 
     /// Never empty: the tag at least.
@@ -180,7 +199,8 @@ impl<'a> CreateRequest<'a> {
         for v in [self.nonce, self.prover_fee, self.seat_fee, self.bond, self.deadline_slot, self.claim_window] {
             put(out, &mut at, &v.to_le_bytes())?;
         }
-        put(out, &mut at, &[self.mode])?;
+        put(out, &mut at, &[self.mode, self.shape, self.disclosure])?;
+        put(out, &mut at, &self.fact_policy)?;
         put(out, &mut at, &self.spki_sha256)?;
         put(out, &mut at, &[u8::try_from(self.server_name.len()).ok()?])?;
         put(out, &mut at, self.server_name)?;
@@ -207,6 +227,9 @@ impl<'a> CreateRequest<'a> {
             *v = u64::from_le_bytes(take(8)?.try_into().ok()?);
         }
         let mode = take(1)?[0];
+        let shape = take(1)?[0];
+        let disclosure = take(1)?[0];
+        let fact_policy = take(crate::account::request::FACT_POLICY_LEN)?.try_into().ok()?;
         let spki_sha256 = take(32)?.try_into().ok()?;
         let n = usize::from(take(1)?[0]);
         let server_name = take(n)?;
@@ -225,6 +248,9 @@ impl<'a> CreateRequest<'a> {
             deadline_slot,
             claim_window,
             mode,
+            shape,
+            disclosure,
+            fact_policy,
             spki_sha256,
             server_name,
             template,
@@ -295,6 +321,9 @@ mod tests {
             deadline_slot: 5,
             claim_window: 6,
             mode: crate::account::request::MODE_POOL,
+            shape: crate::account::request::SHAPE_JOINT,
+            disclosure: crate::account::request::DISCLOSE_FULL,
+            fact_policy: [3; 34],
             spki_sha256: [8; 32],
             server_name: b"api.example.com",
             template: [9; 32],
@@ -308,7 +337,7 @@ mod tests {
         assert_eq!(out[0], CREATE_REQUEST);
         assert_eq!(CreateRequest::parse(&out[1..n]), Some(c));
         // Cut inside the url: its length no longer fits.
-        let cut = 1 + 6 * 8 + 1 + 32 + 1 + 15 + 32 + 2 + 18 + 2 + 3;
+        let cut = 1 + 6 * 8 + 1 + 2 + 34 + 32 + 1 + 15 + 32 + 2 + 18 + 2 + 3;
         assert_eq!(CreateRequest::parse(&out[1..cut]), None);
         assert_eq!(c.encode(&mut out[..n - 1]), None);
     }

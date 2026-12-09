@@ -13,8 +13,9 @@
 //!                            --url URL --pointer /a/b (--template-file FILE | --self --template HEX)
 //!                            [--self] [--nonce N] [--prover-fee N] [--seat-fee N] [--bond N] [--deadline-slots N]
 //!                            [--claim-window N] [--type number|string|bool|raw] [--content-type T] [--max-body N]
-//!                            [--require-date]
+//!                            [--require-date] [--shape joint|proved-tail|prover-tail]
 //!                            (`--self`: the keypair is its own prover, so no claim, bond or claim window;
+//!                            `--shape`: how the request may be sent, `rq::REQUEST_SHAPE`; default joint;
 //!                            `--template-file`: the encoded template, `pqtlsn_tls::request::encode_template`)
 //! pqtlsn-sol claim           --rpc URL --program ID --keypair FILE --request ADDR --token ADDR
 //! pqtlsn-sol commit          --rpc URL --program ID --keypair FILE --request ADDR --session DIR [--finalized]
@@ -57,7 +58,7 @@
 
 use pqtlsn_crypto::{jorts::JortsKey, keccak::Keccak256};
 use pqtlsn_sol_client::rpc::{Res, Rpc};
-use pqtlsn_sol_client::{canned, dregg_mint, token, token_2022, v1_transaction, Ix, LEGACY_MAX, OPEN_BUDGET, WRITE_BYTES, WRITE_BYTES_V1};
+use pqtlsn_sol_client::{canned, dregg_mint, token, token_2022, v1_transaction, Ix, LEGACY_MAX, WRITE_BYTES, WRITE_BYTES_V1};
 use pqtlsn_sol_extract::{Query, Seg, TYPE_BOOL, TYPE_NUMBER, TYPE_RAW, TYPE_STRING};
 use pqtlsn_sol_wire::account::request as rq;
 use pqtlsn_sol_wire::records::split;
@@ -248,7 +249,8 @@ fn open_with(c: &Ctx, req: Address) -> Res<(usize, u64, usize)> {
             return Ok((n, cu, max_b));
         }
         let buffer = Address::new_from_array(d[rq::BUFFER..rq::BUFFER + 32].try_into().unwrap());
-        let (u, bytes) = c.send("open", &[c.ix.open(c.payer.pubkey(), req, buffer, OPEN_BUDGET)], "confirmed")?;
+        let budget = pqtlsn_sol_client::open_budget(usize::from(d[rq::N_QUERIES]));
+        let (u, bytes) = c.send("open", &[c.ix.open(c.payer.pubkey(), req, buffer, budget)], "confirmed")?;
         n += 1;
         cu += u;
         max_b = max_b.max(bytes);
@@ -460,6 +462,14 @@ fn create_request(a: &Args) -> Res<()> {
         deadline_slot: slot + a.num("deadline-slots", DEADLINE_SLOTS)?,
         claim_window: if own { 0 } else { a.num("claim-window", CLAIM_WINDOW)? },
         mode: if own { rq::MODE_SELF } else { rq::MODE_POOL },
+        shape: match if a.has("shape") { a.get("shape")? } else { "joint" } {
+            "joint" => rq::SHAPE_JOINT,
+            "proved-tail" => rq::SHAPE_PROVED_TAIL,
+            "prover-tail" => rq::SHAPE_PROVER_TAIL,
+            _ => return Err("--shape: joint, proved-tail or prover-tail".into()),
+        },
+        disclosure: pqtlsn_sol_wire::account::request::DISCLOSE_FULL,
+        fact_policy: [0; pqtlsn_sol_wire::account::request::FACT_POLICY_LEN],
         spki_sha256: a.hex32("spki")?,
         server_name: a.get("name")?.as_bytes(),
         template,
@@ -604,6 +614,9 @@ fn demo(a: &Args) -> Res<()> {
         deadline_slot: slot + 3_000,
         claim_window: 0,
         mode: rq::MODE_SELF,
+        shape: pqtlsn_sol_wire::account::request::SHAPE_JOINT,
+        disclosure: pqtlsn_sol_wire::account::request::DISCLOSE_FULL,
+        fact_policy: [0; pqtlsn_sol_wire::account::request::FACT_POLICY_LEN],
         spki_sha256: spki,
         server_name: name,
         template,

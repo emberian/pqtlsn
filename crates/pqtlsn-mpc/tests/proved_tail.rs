@@ -283,6 +283,27 @@ fn status(n: &pqtlsn_mpc::Notarized) -> String {
     String::from_utf8_lossy(&p[..p.iter().position(|b| *b == b'\r').unwrap_or(p.len().min(60))]).into_owned()
 }
 
+/// Whether the server sent its own `KeyUpdate` before any application data (after any
+/// `NewSessionTicket`s, possibly in the same record): the acknowledgement that it read every record
+/// before the client's.
+fn server_updated_first(n: &pqtlsn_mpc::Notarized) -> bool {
+    let keys = pqtlsn_tls::record::RecordKeys::new(CipherSuite::ChaCha20Poly1305Sha256, &n.release.server_application_traffic_secret);
+    for (seq, raw) in n.response_records.iter().enumerate() {
+        let Some((content, ty)) = pqtlsn_tls::record::parse_record(raw).ok().and_then(|r| keys.open(seq as u64, &r).ok()) else { return false };
+        if ty != pqtlsn_tls::wire::CONTENT_HANDSHAKE {
+            return false;
+        }
+        let mut at = 0;
+        while at + 4 <= content.len() {
+            if content[at] == 24 {
+                return true;
+            }
+            at += 4 + ((usize::from(content[at + 1]) << 16) | (usize::from(content[at + 2]) << 8) | usize::from(content[at + 3]));
+        }
+    }
+    false
+}
+
 fn live_run(engine: &mut dyn pqtlsn_mpc::session::HandshakeEngine, t: &Live, len: usize) -> pqtlsn_mpc::error::Result<pqtlsn_mpc::Notarized> {
     let (req, cred) = live_request(t, len);
     let mut tcp = std::net::TcpStream::connect((t.host, 443)).map_err(|_| MpcError::Protocol("connect"))?;
@@ -301,11 +322,12 @@ fn live_key_update_inside_a_request_probe() {
             e.request_split = RequestSplit::KeyUpdate { ask_server: true };
             match live_run(&mut e, t, len) {
                 Ok(n) => println!(
-                    "{} {len} B: {} ({} request records, {} response records)",
+                    "{} {len} B: {} ({} request records, {} response records), server KeyUpdate first: {}",
                     t.host,
                     status(&n),
                     n.request_records.len(),
-                    n.response_records.len()
+                    n.response_records.len(),
+                    server_updated_first(&n)
                 ),
                 Err(err) => println!("{} {len} B: refused or failed: {err:?}", t.host),
             }
@@ -328,10 +350,11 @@ fn live_proved_tail() {
                 Ok(n) => {
                     let v = Receipt::new(&n, s.seat_keys(), true).verify().unwrap();
                     println!(
-                        "{} {len} B proved tail: {} ({} request records), split {:?}, {:.2} s\n{}",
+                        "{} {len} B proved tail: {} ({} request records), server KeyUpdate first: {}, split {:?}, {:.2} s\n{}",
                         t.host,
                         status(&n),
                         n.request_records.len(),
+                        server_updated_first(&n),
                         v.request_split,
                         start.elapsed().as_secs_f64(),
                         s.report()

@@ -2,7 +2,7 @@
 //! `account::request::HEAD_LEN` is [`tail`].
 
 use crate::chain::{self, SolKeccak, SolSha};
-use crate::open::{OpenError, OpenState, Outcome, Progress};
+use crate::open::{OpenError, OpenState, Outcome, Progress, QueryResult, Readers};
 use crate::tail;
 use pinocchio::sysvars::{rent::Rent, Sysvar};
 use pinocchio::Resize;
@@ -13,11 +13,14 @@ use pinocchio::{
 };
 use pinocchio_system::instructions::{Allocate, Assign, CreateAccount, Transfer};
 use pqtlsn_sbf_crypto::hkdf::Sha256 as _;
-use pqtlsn_sol_extract::Query;
+use pqtlsn_sol_extract::{Extractor, Query};
 use pqtlsn_sol_wire::account::{request as rq, seats as st, *};
 use pqtlsn_sol_wire::release::{self, SeatRelease, SHARE_LEN};
 use pqtlsn_sol_wire::statement::{Release, Statement, ENGINE_ASYMMETRIC_SHARED, ENGINE_AUTHENTICATED_SHARED, STATEMENT_LEN};
 use pqtlsn_sol_wire::{digest, ix, jorts, Keccak};
+
+/// `PostFact` and `FactRelease`: a request whose disclosure is a fact.
+mod fact;
 
 const BAD: ProgramError = ProgramError::InvalidInstructionData;
 const STATE: ProgramError = ProgramError::InvalidAccountData;
@@ -59,6 +62,11 @@ pub mod err {
     /// The response buffer: a write past its end or after `Seal`, or a buffer that is not whole
     /// records with application-data headers at `Seal`.
     pub const BUFFER: u32 = 25;
+    /// The request's policy (`account::request::REQUEST_SHAPE`, `DISCLOSURE`, `FACT_POLICY`): one
+    /// this program does not know at creation, or at `Commit` a statement whose split, engine,
+    /// seats or queries the policy does not allow (`account::request::policy_allows`); or a share
+    /// released for a request that discloses only a fact.
+    pub const POLICY: u32 = 26;
 }
 
 fn e(code: u32) -> ProgramError {
@@ -97,6 +105,23 @@ fn pod_mut<T>(d: &mut [u8]) -> Result<&mut T, ProgramError> {
     }
     // SAFETY: length and alignment checked; `T` is plain old data (integers and integer arrays).
     Ok(unsafe { &mut *d.as_mut_ptr().cast::<T>() })
+}
+
+/// `n` values of `T` in place at the start of `d`, as for [`pod_ref`].
+fn pod_slice<T>(d: &[u8], n: usize) -> Result<&[T], ProgramError> {
+    if d.len() < n * core::mem::size_of::<T>() || d.as_ptr() as usize % core::mem::align_of::<T>() != 0 {
+        return Err(STATE);
+    }
+    // SAFETY: as for `pod_ref`, for `n` consecutive values.
+    Ok(unsafe { core::slice::from_raw_parts(d.as_ptr().cast::<T>(), n) })
+}
+
+fn pod_slice_mut<T>(d: &mut [u8], n: usize) -> Result<&mut [T], ProgramError> {
+    if d.len() < n * core::mem::size_of::<T>() || d.as_ptr() as usize % core::mem::align_of::<T>() != 0 {
+        return Err(STATE);
+    }
+    // SAFETY: as for `pod_mut`, for `n` consecutive values.
+    Ok(unsafe { core::slice::from_raw_parts_mut(d.as_mut_ptr().cast::<T>(), n) })
 }
 
 fn pod_ref<T>(d: &[u8]) -> Result<&T, ProgramError> {
@@ -178,6 +203,8 @@ pub fn process(id: &Address, accounts: &mut [AccountView], data: &[u8]) -> Progr
         ix::WITHDRAW_EARNED => withdraw_earned(id, accounts, d),
         ix::EXPIRE_SEAT => expire_seat(id, accounts, d),
         ix::CLOSE_SEAT_SET => close_seat_set(id, accounts, d),
+        pqtlsn_sol_wire::fact::POST_FACT => fact::post_fact(id, accounts, d),
+        pqtlsn_sol_wire::fact::FACT_RELEASE => fact::fact_release(id, accounts, d),
         _ => Err(BAD),
     }
 }
@@ -402,8 +429,10 @@ fn create_request(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResul
     signer(requester)?;
     check(set, id, st::LEN, &st::MAGIC)?;
     let c = ix::CreateRequest::parse(d).ok_or(BAD)?;
+    let n_queries = c.query.len() / rq::QUERY_SIZE;
     if c.url.len() > rq::MAX_URL
-        || c.query.len() != core::mem::size_of::<Query>()
+        || c.query.len() % rq::QUERY_SIZE != 0
+        || !(1..=rq::MAX_QUERIES).contains(&n_queries)
         || c.template_bytes.len() > rq::MAX_TEMPLATE
         || c.server_name.is_empty()
     {
@@ -416,18 +445,31 @@ fn create_request(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResul
         rq::MODE_POOL if c.claim_window > 0 && !c.template_bytes.is_empty() => {}
         _ => return Err(e(err::MODE)),
     }
+    // The policy: a shape and a disclosure this program knows, and under a fact a well-formed
+    // predicate (nothing otherwise). Which engines and seat counts each combination runs with is
+    // checked at `Commit` (`rq::policy_allows`).
+    let fact_ok = match c.disclosure {
+        rq::DISCLOSE_FULL => c.fact_policy == [0; rq::FACT_POLICY_LEN],
+        rq::DISCLOSE_FACT => pqtlsn_sol_wire::fact::FactPolicy::from_bytes(&c.fact_policy).is_some(),
+        _ => false,
+    };
+    if c.shape > rq::SHAPE_PROVER_TAIL || !fact_ok {
+        return Err(e(err::POLICY));
+    }
     if !c.template_bytes.is_empty() && digest::template_digest(&SolKeccak, c.template_bytes) != c.template {
         return Err(e(err::TEMPLATE));
     }
     let server_id = digest::server_id(&SolKeccak, c.server_name, &c.spki_sha256).ok_or(BAD)?;
-    // The query is copied into an aligned buffer and checked before anything is created.
-    let mut qbuf = [0u64; tail::QUERY_SPACE / 8];
-    // SAFETY: `qbuf` is `QUERY_SPACE >= size_of::<Query>()` bytes.
-    let qbytes = unsafe { core::slice::from_raw_parts_mut(qbuf.as_mut_ptr().cast::<u8>(), tail::QUERY_SPACE) };
-    qbytes[..c.query.len()].copy_from_slice(c.query);
-    let query: &Query = pod_ref(qbytes)?;
-    if query.validate().is_err() {
-        return Err(e(err::QUERY));
+    // Each query is copied into an aligned buffer and checked before anything is created.
+    for q in c.query.chunks(rq::QUERY_SIZE) {
+        let mut qbuf = [0u64; rq::QUERY_SIZE.div_ceil(8)];
+        // SAFETY: `qbuf` is at least `QUERY_SIZE` bytes.
+        let qbytes = unsafe { core::slice::from_raw_parts_mut(qbuf.as_mut_ptr().cast::<u8>(), rq::QUERY_SIZE) };
+        qbytes.copy_from_slice(q);
+        let query: &Query = pod_ref(qbytes)?;
+        if query.validate().is_err() {
+            return Err(e(err::QUERY));
+        }
     }
     let (slot, _) = chain::clock()?;
     if c.deadline_slot <= slot {
@@ -441,7 +483,7 @@ fn create_request(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResul
     let escrowed = c.seat_fee.checked_mul(u64::from(n)).and_then(|x| x.checked_add(c.prover_fee)).ok_or(ProgramError::ArithmeticOverflow)?;
     let dec = chain::dregg_decimals(mint)?;
     let nonce = c.nonce.to_le_bytes();
-    let len = tail::LEN + c.template_bytes.len();
+    let len = tail::len(n_queries) + c.template_bytes.len();
     let bump = create_pda(id, payer, req, &[REQUEST_SEED, requester.address().as_ref(), &nonce], len, id)?;
     let escrow_bump = create_pda(id, payer, escrow, &[ESCROW_SEED, req.address().as_ref()], chain::TOKEN_ACCOUNT_LEN, &chain::TOKEN_2022)?;
     chain::init_token_account(token, escrow, mint, req.address())?;
@@ -451,6 +493,9 @@ fn create_request(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResul
     r[rq::BUMP] = bump;
     r[rq::ESCROW_BUMP] = escrow_bump;
     r[rq::MODE] = c.mode;
+    r[rq::REQUEST_SHAPE] = c.shape;
+    r[rq::DISCLOSURE] = c.disclosure;
+    wr(&mut r, rq::FACT_POLICY, &c.fact_policy)?;
     wr(&mut r, rq::NONCE, &nonce)?;
     wr(&mut r, rq::REQUESTER, requester.address().as_ref())?;
     wr(&mut r, rq::SEAT_SET, set.address().as_ref())?;
@@ -477,22 +522,30 @@ fn create_request(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResul
     wr(&mut r, rq::URL_LEN, &(c.url.len() as u16).to_le_bytes())?;
     wr(&mut r, rq::URL, c.url)?;
     wr(&mut r, rq::TEMPLATE_LEN, &(c.template_bytes.len() as u16).to_le_bytes())?;
-    wr(&mut r, tail::LEN, c.template_bytes)?;
-    wr(&mut r, tail::QUERY, &qbytes[..tail::QUERY_SPACE])
+    wr(&mut r, tail::len(n_queries), c.template_bytes)?;
+    r[rq::N_QUERIES] = n_queries as u8;
+    wr(&mut r, rq::RESULTS, &(tail::results(n_queries) as u32).to_le_bytes())?;
+    wr(&mut r, tail::QUERY, c.query)
 }
 
 /// A request account of this program: its length is the program's layout plus the template's
 /// bytes it stores.
 fn load_request(id: &Address, req: &AccountView) -> ProgramResult {
-    if !req.owned_by(id) || req.data_len() < tail::LEN {
+    if !req.owned_by(id) || req.data_len() < tail::len(1) {
         return Err(STATE);
     }
     let r = req.try_borrow()?;
     let n = usize::from(u16::from_le_bytes(arr(&r, rq::TEMPLATE_LEN)?));
-    if r[..8] != rq::MAGIC || r.len() != tail::LEN + n {
+    let q = tail::n_queries(&r).ok_or(STATE)?;
+    if r[..8] != rq::MAGIC || r.len() != tail::len(q) + n {
         return Err(STATE);
     }
     Ok(())
+}
+
+/// Where a request's released shares are.
+fn shares_at(r: &[u8]) -> Result<usize, ProgramError> {
+    Ok(tail::shares(tail::n_queries(r).ok_or(STATE)?))
 }
 
 fn before_deadline(r: &[u8], slot: u64) -> ProgramResult {
@@ -547,7 +600,6 @@ fn check_statement(id: &Address, req: &AccountView, r: &[u8], set: &[u8], s: &St
         || s.release != Release::ChainOrdered
         || s.resp_commit != [0; 32]
         || s.binding != 0
-        || s.split != 0
         || s.suite != SUITE_CHACHA20_POLY1305_SHA256
         || s.seats != set[st::N]
         || s.threshold != set[st::T]
@@ -558,6 +610,12 @@ fn check_statement(id: &Address, req: &AccountView, r: &[u8], set: &[u8], s: &St
     // open only under the secret the seats release after the commitment).
     if s.engine != ENGINE_AUTHENTICATED_SHARED && s.engine != ENGINE_ASYMMETRIC_SHARED {
         return Err(e(err::ENGINE));
+    }
+    // The request's policy: the statement's split is one its shape allows, and the combination of
+    // shape, disclosure, engine, seats and queries is one that is implemented.
+    let (shape, disclosure, n_queries) = (r[rq::REQUEST_SHAPE], r[rq::DISCLOSURE], r[rq::N_QUERIES]);
+    if !rq::shape_allows(shape, s.split) || !rq::policy_allows(shape, disclosure, s.engine, s.seats, n_queries) {
+        return Err(e(err::POLICY));
     }
     let t = i64::try_from(s.time_unix).map_err(|_| bad())?;
     // The session ran recently. When it ran relative to the claim is not bound (design D7): a
@@ -586,7 +644,14 @@ fn commit(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     // statement's commitment is the prover's fault and lands nothing (sol-review-3 H1).
     let pad: [u8; 32] = ix_arr(d, STATEMENT_LEN + 4)?;
     let salt: [u8; 32] = ix_arr(d, STATEMENT_LEN + 36)?;
-    if digest::pad_commitment(&SolKeccak, &pad, &salt) != s.pad_commit {
+    // Under a fact no pad is ever posted: with it, the seat's share of `SATS_0 xor pad` would be
+    // the secret, and the seat would read the response the fact keeps from it. Both fields zero.
+    let fact = req.try_borrow()?.get(rq::DISCLOSURE).copied().ok_or(STATE)? == rq::DISCLOSE_FACT;
+    if fact {
+        if pad != [0; 32] || salt != [0; 32] {
+            return Err(e(err::PAD));
+        }
+    } else if digest::pad_commitment(&SolKeccak, &pad, &salt) != s.pad_commit {
         return Err(e(err::PAD));
     }
     let (slot, unix) = chain::clock()?;
@@ -748,6 +813,10 @@ fn release(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
         if r[rq::SEAT_SET..rq::SEAT_SET + 32] != *set.address().as_array() {
             return Err(STATE);
         }
+        // A request that discloses only a fact never has its secret released.
+        if r[rq::DISCLOSURE] != rq::DISCLOSE_FULL {
+            return Err(e(err::POLICY));
+        }
         before_release_end(&r, slot)?;
         if rd_u32(&r, rq::RELEASED_SEATS)? & (1 << k) != 0 {
             return Err(e(err::ALREADY_RELEASED));
@@ -778,7 +847,8 @@ fn release(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
         s[at] |= 1 << (leaf % 8);
     }
     let mut r = req.try_borrow_mut()?;
-    wr(&mut r, tail::SHARES + k * SHARE_LEN, &share)?;
+    let at = shares_at(&r)?;
+    wr(&mut r, at + k * SHARE_LEN, &share)?;
     let m = rd_u32(&r, rq::RELEASED_SEATS)? | 1 << k;
     wr(&mut r, rq::RELEASED_SEATS, &m.to_le_bytes())?;
     if state != rq::COMMITTED {
@@ -811,9 +881,10 @@ fn release(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
 fn points(r: &[u8], seats: u32) -> Result<([(u8, [u8; SHARE_LEN]); st::MAX], usize), ProgramError> {
     let mut pts = [(0u8, [0u8; SHARE_LEN]); st::MAX];
     let mut n = 0;
+    let at = shares_at(r)?;
     for k in 0..st::MAX {
         if seats & (1 << k) != 0 {
-            pts[n] = (k as u8, arr(r, tail::SHARES + k * SHARE_LEN)?);
+            pts[n] = (k as u8, arr(r, at + k * SHARE_LEN)?);
             n += 1;
         }
     }
@@ -837,8 +908,9 @@ fn try_release(r: &mut [u8], seats: u32, slot: u64) -> Result<bool, ProgramError
         return Ok(false);
     }
     let mut wrong = 0u32;
+    let at = shares_at(r)?;
     for k in 0..st::MAX {
-        if released & !seats & (1 << k) != 0 && release::interpolate_at(&pts[..n], k as u8 + 1) != Some(arr(r, tail::SHARES + k * SHARE_LEN)?) {
+        if released & !seats & (1 << k) != 0 && release::interpolate_at(&pts[..n], k as u8 + 1) != Some(arr(r, at + k * SHARE_LEN)?) {
             wrong |= 1 << k;
         }
     }
@@ -846,8 +918,9 @@ fn try_release(r: &mut [u8], seats: u32, slot: u64) -> Result<bool, ProgramError
     wr(r, rq::RECONSTRUCTED, &seats.to_le_bytes())?;
     r[rq::STATE] = rq::RELEASED;
     let _ = slot;
-    let (q, o) = tail_mut(r)?;
-    o.reveal(&SolSha, q, &secret);
+    let t = tail_mut(r)?;
+    let mut x = t.readers;
+    t.open.reveal(&SolSha, &mut x, &secret);
     Ok(true)
 }
 
@@ -874,11 +947,50 @@ fn reconstruct(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     }
 }
 
-/// The request's query and open state, split from one borrow of its data.
-fn tail_mut(r: &mut [u8]) -> Result<(&Query, &mut OpenState), ProgramError> {
-    let (head, open) = r.split_at_mut(tail::OPEN);
-    let q: &Query = pod_ref(&head[tail::QUERY..tail::QUERY + tail::QUERY_SPACE])?;
-    Ok((q, pod_mut(open)?))
+/// A request account split from one borrow of its data: the head (where query 0's result goes),
+/// the queries with their extractors, the open state, and the result rows of queries `1..`.
+struct Tail<'a> {
+    head: &'a mut [u8],
+    readers: Readers<'a>,
+    open: &'a mut OpenState,
+    rows: &'a mut [u8],
+}
+
+fn tail_mut(r: &mut [u8]) -> Result<Tail<'_>, ProgramError> {
+    let n = tail::n_queries(r).ok_or(STATE)?;
+    let (head, rest) = r.split_at_mut(rq::HEAD_LEN);
+    let (queries, rest) = rest.split_at_mut(tail::open(n) - rq::HEAD_LEN);
+    let (open, rest) = rest.split_at_mut(core::mem::size_of::<OpenState>());
+    let (ext, rest) = rest.split_at_mut(n * tail::EXT);
+    let (spec, rest) = rest.split_at_mut(n * tail::EXT);
+    let rows = rest.get_mut(..(n - 1) * rq::RESULT_ROW_LEN).ok_or(STATE)?;
+    let queries: &[u8] = queries;
+    Ok(Tail {
+        head,
+        readers: Readers {
+            queries: pod_slice::<Query>(queries, n)?,
+            ext: pod_slice_mut::<Extractor>(ext, n)?,
+            spec: pod_slice_mut::<Extractor>(spec, n)?,
+        },
+        open: pod_mut(open)?,
+        rows,
+    })
+}
+
+/// Query `k`'s result: query 0's in the head, the others' in the rows.
+fn put_result(head: &mut [u8], rows: &mut [u8], k: usize, res: &QueryResult<'_>) {
+    let v = &res.value[..res.value.len().min(128)];
+    if k == 0 {
+        head[rq::RESULT_KIND] = res.kind;
+        head[rq::RESULT_LEN] = v.len() as u8;
+        head[rq::RESULT_VALUE..rq::RESULT_VALUE + v.len()].copy_from_slice(v);
+    } else {
+        let row = &mut rows[(k - 1) * rq::RESULT_ROW_LEN..k * rq::RESULT_ROW_LEN];
+        row[..4].copy_from_slice(&res.code.to_le_bytes());
+        row[4] = res.kind;
+        row[5] = v.len() as u8;
+        row[8..8 + v.len()].copy_from_slice(v);
+    }
 }
 
 /// Anyone, once the secret is out: open the next `budget` bytes of the sealed buffer. Every call
@@ -902,8 +1014,8 @@ fn open(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     let n_records = rd_u32(&r, rq::N_RECORDS)?;
     let progress = {
         let b = buffer.try_borrow()?;
-        let (q, o) = tail_mut(&mut r)?;
-        o.open(&SolSha, q, &b[rq::BUFFER_HEAD..], n_records, budget).map_err(open_err)?
+        let Tail { head, mut readers, open, rows } = tail_mut(&mut r)?;
+        open.open(&SolSha, &mut readers, &b[rq::BUFFER_HEAD..], n_records, budget, |k, res| put_result(head, rows, k, &res)).map_err(open_err)?
     };
     match progress {
         Progress::More => Ok(()),
@@ -919,17 +1031,23 @@ fn open_err(x: OpenError) -> ProgramError {
 fn conclude(r: &mut [u8], outcome: Outcome, slot: u64) -> ProgramResult {
     wr(r, rq::RESULT_SLOT, &slot.to_le_bytes())?;
     match outcome {
-        Outcome::Fulfilled(out) => {
+        // Each query's result is already in place (`put_result`).
+        Outcome::Fulfilled { date_unix } => {
             r[rq::STATE] = rq::FULFILLED;
             wr(r, rq::RESULT_CODE, &0u32.to_le_bytes())?;
-            r[rq::RESULT_KIND] = out.kind;
-            let v = out.value();
-            r[rq::RESULT_LEN] = v.len() as u8;
-            wr(r, rq::RESULT_DATE, &out.date_unix.to_le_bytes())?;
-            wr(r, rq::RESULT_VALUE, v)
+            wr(r, rq::RESULT_DATE, &date_unix.to_le_bytes())
         }
-        Outcome::Unanswered(code) => {
+        // Under a tail the prover sends the request's last records itself, so it can withhold
+        // them and have the server time out: a 408 is then nobody's answer.
+        Outcome::Unanswered { status: 408, .. } if r[rq::REQUEST_SHAPE] != rq::SHAPE_JOINT => {
+            r[rq::STATE] = rq::NO_ANSWER;
+            wr(r, rq::RESULT_CODE, &(crate::open::no_answer::STATUS | 408).to_le_bytes())
+        }
+        // The server's `Date` too (I3): an authenticated "as of then, no such value".
+        Outcome::Unanswered { code, query, date_unix, status: _ } => {
             r[rq::STATE] = rq::UNANSWERED;
+            r[rq::RESULT_QUERY] = query;
+            wr(r, rq::RESULT_DATE, &date_unix.to_le_bytes())?;
             wr(r, rq::RESULT_CODE, &code.to_le_bytes())
         }
         Outcome::NoAnswer(code) => {
@@ -1008,7 +1126,10 @@ fn settle(id: &Address, a: &mut [AccountView], _d: &[u8]) -> ProgramResult {
                 if slot <= rq::release_end(deadline, commit) {
                     return Err(e(err::TOO_EARLY));
                 }
-                wr(&mut r, rq::SILENT, &(all & !released).to_le_bytes())?;
+                // Under a fact the seats sign only what the submitter posted: with nothing posted,
+                // no seat was silent.
+                let silent = if r[rq::DISCLOSURE] == rq::DISCLOSE_FACT && r[rq::FACT_POSTED] == 0 { 0 } else { all & !released };
+                wr(&mut r, rq::SILENT, &silent.to_le_bytes())?;
                 expired = rq::EXPIRED_SEATS_SILENT;
             }
             // Released: anyone opens the sealed buffer to its conclusion first.
@@ -1098,10 +1219,7 @@ fn silent_event(req: &Address, set: &Address, r: &[u8]) {
 /// Tag of the event [`silent_event`] logs.
 pub const SILENT_EVENT: &[u8] = b"pqtlsn/silent";
 
-/// After settlement, by the requester (a consumer program signs by CPI): whatever the escrow still
-/// holds (anyone may send it tokens) goes to the requester's token account (sol-review F8d), then
-/// the escrow and the request close, their rent to whoever paid it at creation.
-/// Anyone, once the request settled: the buffer's rent back to the submitter that paid it.
+/// Anyone: a buffer's rent back to the key that made it (see `ix::CLOSE_BUFFER`).
 fn close_buffer(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     let [req, buffer, submitter] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
     if !d.is_empty() {
@@ -1135,6 +1253,9 @@ fn close_buffer(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult 
     close_into(buffer, submitter)
 }
 
+/// After settlement, by the requester (a consumer program signs by CPI): whatever the escrow still
+/// holds (anyone may send it tokens) goes to the requester's token account (sol-review F8d), then
+/// the escrow and the request close, their rent to whoever paid it at creation.
 fn close_request(id: &Address, a: &mut [AccountView], _d: &[u8]) -> ProgramResult {
     let [requester, req, escrow, requester_token, mint, token, payer] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
     signer(requester)?;

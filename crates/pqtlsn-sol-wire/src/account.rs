@@ -121,7 +121,7 @@ pub mod seats {
 /// outcome can be reached only by that party deviating; every other outcome returns each amount to
 /// whoever posted it (see the states below).
 pub mod request {
-    pub const MAGIC: [u8; 8] = *b"PQSLREQ6";
+    pub const MAGIC: [u8; 8] = *b"PQSLREQ7";
 
     /// Mode B: any prover may claim the request by posting the bond.
     pub const MODE_POOL: u8 = 0;
@@ -237,13 +237,19 @@ pub mod request {
     pub const URL_LEN: usize = 400; // u16
     pub const URL: usize = 402; // up to MAX_URL
     pub const MAX_URL: usize = 238;
-    /// The result (valid in [`FULFILLED`]); its error code in [`UNANSWERED`] / [`NO_ANSWER`] /
-    /// [`EXPIRED`].
-    pub const RESULT_CODE: usize = 640; // u32, 0 on success
-    /// JSON type or 0 for a byte range.
+    /// The outcome's code: 0 in [`FULFILLED`]; in [`UNANSWERED`] the code of the first query that
+    /// did not match ([`RESULT_QUERY`] says which); in [`NO_ANSWER`] / [`EXPIRED`] why.
+    pub const RESULT_CODE: usize = 640; // u32
+    /// Query 0's result (queries 1.. are in the rows at [`RESULTS`]): its JSON type, or 0 for a
+    /// byte range, its length and its bytes; set when it matched, in [`FULFILLED`] and
+    /// [`UNANSWERED`] alike.
     pub const RESULT_KIND: usize = 644; // u8
     pub const RESULT_LEN: usize = 645; // u8
-    /// The server's `Date` header as unix seconds (0 if the query did not ask for it).
+    /// In [`UNANSWERED`], the first query that did not match.
+    pub const RESULT_QUERY: usize = 646; // u8
+    /// The server's `Date` header as unix seconds (0 without one), in [`FULFILLED`] and in
+    /// [`UNANSWERED`]: there, an authenticated "as of this date the server returned no such
+    /// value".
     pub const RESULT_DATE: usize = 648; // u64
     pub const RESULT_VALUE: usize = 656; // 128
     pub const RESULT_SLOT: usize = 784; // u64
@@ -260,7 +266,19 @@ pub mod request {
     /// Length of the template's bytes, stored at the account's end ([`template_bytes`]); 0 when
     /// only the digest is stored ([`MODE_SELF`] may keep its template to itself).
     pub const TEMPLATE_LEN: usize = 816; // u16
-                                         // 818..824 unused.
+    /// How many queries the request asks of the one response, 1 to [`MAX_QUERIES`]; their bytes
+    /// are at [`QUERY`], [`QUERY_STRIDE`] apart.
+    pub const N_QUERIES: usize = 818; // u8
+    /// The request's POLICY, fixed at creation, returned by [`super::answer`], and the rule
+    /// [`policy_allows`] that the program applies at `Commit` and a seat at its hello: how the
+    /// request is sent ([`REQUEST_SHAPE`]) and what of the response is disclosed ([`DISCLOSURE`],
+    /// with [`FACT_POLICY`] for a fact). The statement names the request account, so it is bound to
+    /// this policy too; its `split` byte must be one the shape allows.
+    pub const REQUEST_SHAPE: usize = 819; // u8
+    pub const DISCLOSURE: usize = 820; // u8
+    /// Under [`DISCLOSE_FACT`]: 0 until the submitter posts its fact, then 1 + the output.
+    pub const FACT_POSTED: usize = 821; // u8
+                                        // 822..824 unused.
     /// The slot at which the secret was reconstructed.
     /// The response buffer's declared length ([`BUFFER`]), set at `Commit`; zero before it and
     /// once `CloseBuffer` returned its rent to the submitter.
@@ -270,7 +288,11 @@ pub mod request {
     /// The `t` seats whose shares reconstructed the secret: a release after [`RELEASED`] is
     /// checked against the polynomial they define.
     pub const RECONSTRUCTED: usize = 832; // u32
-                                          // 836..864 unused.
+    /// Where the result rows of queries 1.. begin ([`result`]): `N_QUERIES - 1` rows of
+    /// [`RESULT_ROW_LEN`] bytes, a row's code at 0 (u32), its kind at 4, its length at 5, its
+    /// value at 8.
+    pub const RESULTS: usize = 836; // u32
+                                    // 840..864 unused.
     /// Who paid the rent of the request and its escrow: `CloseRequest` returns it there.
     pub const PAYER: usize = 864; // 32
     /// The prover's pad on the released secret, set at commit once it opens the statement's pad
@@ -281,7 +303,65 @@ pub mod request {
     /// `create_with_seed(submitter, buffer_seed(request), program)`, whose head `Commit` sets to
     /// this request's address; the records follow it.
     pub const BUFFER: usize = 928; // 32
-    pub const HEAD_LEN: usize = 960;
+    /// Under [`DISCLOSE_FACT`], the predicate and its constant
+    /// (`crate::fact::FactPolicy::to_bytes`); zero otherwise.
+    pub const FACT_POLICY: usize = 960; // 34
+    /// Under [`DISCLOSE_FACT`], the digest of the fact the submitter posted
+    /// (`crate::fact::FactBody::digest`), which a seat's fact release must sign.
+    pub const FACT_DIGEST: usize = 994; // 32
+    pub const HEAD_LEN: usize = 1032;
+    pub const FACT_POLICY_LEN: usize = 34;
+
+    /// [`REQUEST_SHAPE`]: one request record made inside the computation (statement `split` 0).
+    pub const SHAPE_JOINT: u8 = 0;
+    /// A proved tail: after a client `KeyUpdate` the notary seals the rest of the request and
+    /// proves its keystream to the prover before it is sent (`split` 3, or 4 with the server asked
+    /// to update too; `crate::statement::SPLIT_PROVED_TAIL`).
+    pub const SHAPE_PROVED_TAIL: u8 = 1;
+    /// A prover-held tail: after the `KeyUpdate`, a private body the prover seals alone, attested
+    /// only by its length (`split` 5 or 6; `crate::statement::SPLIT_PROVER_TAIL`).
+    pub const SHAPE_PROVER_TAIL: u8 = 2;
+    /// [`DISCLOSURE`]: the response is decrypted on-chain and the queries' values extracted.
+    pub const DISCLOSE_FULL: u8 = 0;
+    /// A fact: a predicate of one field, proved to the seats; no share is released and nothing is
+    /// decrypted (`crate::fact`).
+    pub const DISCLOSE_FACT: u8 = 1;
+
+    /// Whether statement `split` is one a request of `shape` allows.
+    #[must_use]
+    pub const fn shape_allows(shape: u8, split: u8) -> bool {
+        match shape {
+            SHAPE_JOINT => split == 0,
+            SHAPE_PROVED_TAIL => split == crate::statement::SPLIT_PROVED_TAIL || split == crate::statement::SPLIT_PROVED_TAIL_ASK,
+            SHAPE_PROVER_TAIL => split == crate::statement::SPLIT_PROVER_TAIL || split == crate::statement::SPLIT_PROVER_TAIL_ASK,
+            _ => false,
+        }
+    }
+
+    /// The combinations that are implemented: a request's `shape` and `disclosure` with the
+    /// statement's `engine` (`crate::statement::ENGINE_*`), its number of seats and its number of
+    /// queries. The program refuses at `Commit`, and a seat at its hello, any other:
+    /// * joint, full disclosure: either engine, up to four seats;
+    /// * a proved tail: two parties under the asymmetric engine (the keystream is proved from the
+    ///   notary's garbled labels; an authenticated-engine version is designed, not built);
+    /// * a prover-held tail: either engine, up to four seats;
+    /// * a fact: joint, two parties under the asymmetric engine, one query.
+    #[must_use]
+    pub const fn policy_allows(shape: u8, disclosure: u8, engine: u8, seats: u8, n_queries: u8) -> bool {
+        use crate::statement::{ENGINE_ASYMMETRIC_SHARED, ENGINE_AUTHENTICATED_SHARED, MAX_SEATS};
+        let engine_ok = engine == ENGINE_AUTHENTICATED_SHARED || engine == ENGINE_ASYMMETRIC_SHARED;
+        let seats_ok = seats >= 1 && seats as u32 <= MAX_SEATS;
+        let queries_ok = n_queries >= 1 && n_queries as usize <= MAX_QUERIES;
+        if !engine_ok || !seats_ok || !queries_ok {
+            return false;
+        }
+        match (shape, disclosure) {
+            (SHAPE_JOINT | SHAPE_PROVER_TAIL, DISCLOSE_FULL) => true,
+            (SHAPE_PROVED_TAIL, DISCLOSE_FULL) => seats == 1 && engine == ENGINE_ASYMMETRIC_SHARED,
+            (SHAPE_JOINT, DISCLOSE_FACT) => seats == 1 && engine == ENGINE_ASYMMETRIC_SHARED && n_queries == 1,
+            _ => false,
+        }
+    }
     /// The buffer's head: the request it belongs to.
     pub const BUFFER_HEAD: usize = 32;
 
@@ -297,10 +377,14 @@ pub mod request {
         }
         s
     }
-    /// The query the request was created with (`pqtlsn_sol_extract::Query` bytes), right after
-    /// the head: a consumer compares it with the query it asked, so an answer to another question
-    /// is not taken for its own.
+    /// The queries the request was created with (`pqtlsn_sol_extract::Query` bytes, [`QUERY_SIZE`]
+    /// each, [`QUERY_STRIDE`] apart), right after the head: a consumer compares them with the
+    /// queries it asked, so an answer to another question is not taken for its own.
     pub const QUERY: usize = HEAD_LEN;
+    pub const QUERY_SIZE: usize = 196;
+    pub const QUERY_STRIDE: usize = 196;
+    pub const MAX_QUERIES: usize = 8;
+    pub const RESULT_ROW_LEN: usize = 136;
 
     /// The template's bytes ([`TEMPLATE_LEN`] of them, the account's last bytes; empty when only
     /// the digest is stored); `None` for a malformed account.
@@ -331,8 +415,17 @@ pub struct Answer<'a> {
     pub engine: u8,
     /// Who created (and paid for) the request.
     pub requester: [u8; 32],
-    /// The account from [`request::QUERY`] on: the query's bytes first.
+    /// The request's policy ([`request::REQUEST_SHAPE`], [`request::DISCLOSURE`],
+    /// [`request::FACT_POLICY`]): under [`request::DISCLOSE_FACT`] the value is the fact's one
+    /// output byte, about the predicate in `fact_policy`.
+    pub shape: u8,
+    pub disclosure: u8,
+    pub fact_policy: [u8; request::FACT_POLICY_LEN],
+    /// The account from [`request::QUERY`] on: query 0's bytes first, then the others'
+    /// ([`request::QUERY_STRIDE`] apart).
     pub query: &'a [u8],
+    /// How many queries the request asked; every one matched. [`result`] reads each.
+    pub n_queries: u8,
     pub date_unix: u64,
     pub kind: u8,
     pub value: &'a [u8],
@@ -358,12 +451,50 @@ pub fn answer(data: &[u8]) -> Option<Answer<'_>> {
         threshold: *data.get(THRESHOLD)?,
         engine: *data.get(ENGINE)?,
         requester: arr(data, REQUESTER)?,
+        shape: *data.get(REQUEST_SHAPE)?,
+        disclosure: *data.get(DISCLOSURE)?,
+        fact_policy: arr(data, FACT_POLICY)?,
         query: data.get(QUERY..)?,
+        n_queries: *data.get(N_QUERIES)?,
         date_unix: u64_at(data, RESULT_DATE)?,
         kind: *data.get(RESULT_KIND)?,
         value: data.get(RESULT_VALUE..RESULT_VALUE + len.min(128))?,
         slot: u64_at(data, RESULT_SLOT)?,
     })
+}
+
+/// One query's result in a [`request::FULFILLED`] or [`request::UNANSWERED`] request: its code
+/// (0 when it matched), the value's kind and bytes (empty unless it matched).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QueryResult<'a> {
+    pub code: u32,
+    pub kind: u8,
+    pub value: &'a [u8],
+}
+
+/// Query `k`'s result; `None` for a request in any other state, `k` past its queries, or a
+/// malformed account. In [`request::UNANSWERED`], [`request::RESULT_DATE`] and
+/// [`request::RESULT_QUERY`] say when the server answered and which query it did not.
+#[must_use]
+pub fn result(data: &[u8], k: usize) -> Option<QueryResult<'_>> {
+    use request::*;
+    if data.get(..8)? != MAGIC || !matches!(*data.get(STATE)?, FULFILLED | UNANSWERED) || k >= usize::from(*data.get(N_QUERIES)?) {
+        return None;
+    }
+    let (code, kind, len, value) = if k == 0 {
+        let code = if *data.get(STATE)? == UNANSWERED && *data.get(RESULT_QUERY)? == 0 { u32_at(data, RESULT_CODE)? } else { 0 };
+        (code, *data.get(RESULT_KIND)?, *data.get(RESULT_LEN)?, RESULT_VALUE)
+    } else {
+        let at = usize::try_from(u32_at(data, RESULTS)?).ok()?.checked_add((k - 1) * RESULT_ROW_LEN)?;
+        (u32_at(data, at)?, *data.get(at + 4)?, *data.get(at + 5)?, at + 8)
+    };
+    let len = usize::from(len).min(128);
+    Some(QueryResult { code, kind, value: data.get(value..value + len)? })
+}
+
+#[inline]
+fn u32_at(b: &[u8], at: usize) -> Option<u32> {
+    arr::<4>(b, at).map(u32::from_le_bytes)
 }
 
 #[cfg(test)]

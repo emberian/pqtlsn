@@ -11,20 +11,59 @@
 pub mod open;
 
 /// The request account past its head (`pqtlsn_sol_wire::account::request::HEAD_LEN`): the
-/// program's own state, laid out here for clients that resume a stream.
+/// program's own state, laid out here for clients that resume an opening. Its length depends on
+/// the number of queries `n` (`request::N_QUERIES`, 1 to `request::MAX_QUERIES`).
 pub mod tail {
     use crate::open::OpenState;
-    use pqtlsn_sol_extract::Query;
+    use pqtlsn_sol_extract::{Extractor, Query};
     use pqtlsn_sol_wire::account::{request as rq, seats as st};
     use pqtlsn_sol_wire::release::SHARE_LEN;
 
     pub const QUERY: usize = rq::QUERY;
-    pub const QUERY_SPACE: usize = (core::mem::size_of::<Query>() + 7) & !7;
-    /// Seat `k`'s released share at `SHARES + 32 k` (valid where bit `k` of `RELEASED_SEATS` is set).
-    pub const SHARES: usize = QUERY + QUERY_SPACE; // st::MAX x 32
-    pub const OPEN: usize = SHARES + st::MAX * SHARE_LEN;
-    pub const LEN: usize = OPEN + core::mem::size_of::<OpenState>();
-    const _: () = assert!(QUERY.is_multiple_of(8) && OPEN.is_multiple_of(8) && core::mem::align_of::<OpenState>() <= 8);
+    pub const EXT: usize = core::mem::size_of::<Extractor>();
+    const _: () = assert!(
+        core::mem::size_of::<Query>() == rq::QUERY_STRIDE
+            && core::mem::size_of::<Query>() == rq::QUERY_SIZE
+            && core::mem::align_of::<Query>() <= 4
+            && EXT.is_multiple_of(8)
+            && core::mem::align_of::<Extractor>() <= 8
+            && crate::open::MAX_QUERIES == rq::MAX_QUERIES
+    );
+
+    /// Seat `k`'s released share at `shares(n) + 32 k` (valid where bit `k` of `RELEASED_SEATS`
+    /// is set).
+    #[must_use]
+    pub const fn shares(n: usize) -> usize {
+        QUERY + ((n * rq::QUERY_SIZE + 7) & !7)
+    }
+    /// The [`OpenState`].
+    #[must_use]
+    pub const fn open(n: usize) -> usize {
+        shares(n) + st::MAX * SHARE_LEN
+    }
+    /// The queries' committed extractors, then their speculative ones (`crate::open::Readers`).
+    #[must_use]
+    pub const fn readers(n: usize) -> usize {
+        open(n) + core::mem::size_of::<OpenState>()
+    }
+    /// Result rows of queries `1..n` (`request::RESULTS` holds this offset).
+    #[must_use]
+    pub const fn results(n: usize) -> usize {
+        readers(n) + 2 * n * EXT
+    }
+    /// Where the template's bytes begin: the tail's length.
+    #[must_use]
+    pub const fn len(n: usize) -> usize {
+        results(n) + (n - 1) * rq::RESULT_ROW_LEN
+    }
+    const _: () = assert!(QUERY.is_multiple_of(8) && open(1).is_multiple_of(8) && core::mem::align_of::<OpenState>() <= 8);
+
+    /// The number of queries of a request account; `None` outside 1 to `MAX_QUERIES`.
+    #[must_use]
+    pub fn n_queries(r: &[u8]) -> Option<usize> {
+        let n = usize::from(*r.get(rq::N_QUERIES)?);
+        (1..=rq::MAX_QUERIES).contains(&n).then_some(n)
+    }
 }
 
 // Host builds compile it for its tests (the syscalls are not called off-chain).

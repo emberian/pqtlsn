@@ -163,6 +163,7 @@ const REFUSALS: &[(&[u8], &str)] = &[
     (b"engine not served", "the notary does not serve this engine"),
     (b"key exchange not served", "the notary does not serve the split-hybrid key exchange"),
     (b"tail not served", "the notary does not serve this request policy (a proved tail or a prover-held tail)"),
+    (b"request shape refused", "the request account's shape does not allow this request split, engine or number of seats"),
     (b"request too long", "the notary preprocesses fewer request bytes than the prover asked for"),
     (b"rho out of range", "the notary does not run this statistical parameter"),
     (b"links must be sealed", "the notary does not run unsealed links"),
@@ -707,6 +708,11 @@ pub(crate) fn check_hello(
         let chain = notary.limits.chain.as_ref().ok_or(&b"chain order not served"[..])?;
         crate::chain::reads_suffice(cfg.mode.seats(), cfg.mode.threshold(), chain.view.reads()).map_err(|_| &b"chain view too weak"[..])?;
         let reg = crate::chain::check_registered(&*chain.view, &cfg.context).map_err(|_| &b"request not open"[..])?;
+        // The requester's policy: how the request may be sent (joint, a proved tail, a prover-held
+        // tail), by the rule the program applies at Commit.
+        if !reg.allows(cfg) {
+            return Err(b"request shape refused");
+        }
         // The request's seat set lists this seat's key and owner at its index, checked before any
         // work rather than at release (sol-review-3 L7; F7).
         let pk = notary.identity.jorts_public_key().ok_or(&b"seat not in the request's set"[..])?;

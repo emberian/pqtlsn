@@ -242,6 +242,19 @@ impl Ix {
         self.ix(vec![rs(payer), w(req), w(set)], d)
     }
 
+    /// The submitter's `PostFact` (`pqtlsn_sol_wire::fact::POST_FACT`): the output it claims.
+    pub fn post_fact(&self, submitter: Address, req: Address, output: u8) -> Instruction {
+        self.ix(vec![rs(submitter), w(req)], vec![pqtlsn_sol_wire::fact::POST_FACT, output])
+    }
+
+    /// Seat `seat`'s `FactRelease`: its Everyday80 signature over
+    /// `pqtlsn_sol_wire::fact::FactRelease::digest` with the posted fact's digest.
+    pub fn fact_release(&self, payer: Address, req: Address, set: Address, seat: u8, sig: &[u8; 868]) -> Instruction {
+        let mut d = vec![pqtlsn_sol_wire::fact::FACT_RELEASE, seat];
+        d.extend_from_slice(sig);
+        self.ix(vec![rs(payer), w(req), w(set)], d)
+    }
+
     pub fn reconstruct(&self, payer: Address, req: Address, seats: u32) -> Instruction {
         let mut d = vec![0u8; 5];
         let n = ix::reconstruct(&mut d, seats).expect("5 bytes");
@@ -283,7 +296,8 @@ impl Ix {
 pub fn reconstructing_subset(data: &[u8]) -> Option<u32> {
     use pqtlsn_sol_wire::release::{reconstruct, SHARE_LEN};
     use request as rq;
-    if data.len() < pqtlsn_sol_program::tail::SHARES + seats::MAX * SHARE_LEN || data[rq::STATE] != rq::COMMITTED {
+    let shares = pqtlsn_sol_program::tail::shares(pqtlsn_sol_program::tail::n_queries(data)?);
+    if data.len() < shares + seats::MAX * SHARE_LEN || data[rq::STATE] != rq::COMMITTED {
         return None;
     }
     let u32_at = |i: usize| u32::from_le_bytes(data[i..i + 4].try_into().unwrap());
@@ -291,7 +305,7 @@ pub fn reconstructing_subset(data: &[u8]) -> Option<u32> {
     let t = u32::from(data[rq::THRESHOLD]);
     let pad: [u8; 32] = data[rq::PAD..rq::PAD + 32].try_into().unwrap();
     let committed: [u8; 32] = data[rq::SATS_COMMIT..rq::SATS_COMMIT + 32].try_into().unwrap();
-    let share = |k: usize| -> [u8; SHARE_LEN] { data[pqtlsn_sol_program::tail::SHARES + k * SHARE_LEN..][..SHARE_LEN].try_into().unwrap() };
+    let share = |k: usize| -> [u8; SHARE_LEN] { data[shares + k * SHARE_LEN..][..SHARE_LEN].try_into().unwrap() };
     let mut sub = released;
     while sub != 0 {
         if sub.count_ones() == t {
@@ -321,6 +335,15 @@ pub const WRITE_BYTES_V1: usize = V1_MAX - 254;
 
 /// Ciphertext bytes one `Open` transaction asks for: about 91 CU a byte, within [`CU_LIMIT`].
 pub const OPEN_BUDGET: u32 = 14_336;
+
+/// [`OPEN_BUDGET`] for a request of `n_queries` queries, each fed every byte: opening costs about
+/// 72 CU a byte plus 17 a byte for each query (measured, LiteSVM, 16.5 kB fixture), so the bytes
+/// one transaction opens scale by `89 / (72 + 17 n)`, in whole 64-byte chunks.
+#[must_use]
+pub fn open_budget(n_queries: usize) -> u32 {
+    let n = n_queries.clamp(1, request::MAX_QUERIES) as u32;
+    (OPEN_BUDGET * 89 / (72 + 17 * n)) & !63
+}
 
 /// The writes that upload `buf` (the records as the wire carried them), at most `max` bytes each:
 /// `(offset, bytes)`, in any order.

@@ -7,8 +7,8 @@
 use pqtlsn_crypto::{kdf::HashAlg, sha2};
 use pqtlsn_sbf_crypto::hkdf;
 use pqtlsn_sol_client::canned;
-use pqtlsn_sol_extract::{Query, Seg, TYPE_NUMBER};
-use pqtlsn_sol_program::open::{OpenState, Progress};
+use pqtlsn_sol_extract::{Extractor, Query, Seg, TYPE_NUMBER};
+use pqtlsn_sol_program::open::{OpenState, Outcome, Progress, Readers};
 use pqtlsn_sol_wire::records::{tile, MAX_PAYLOAD};
 
 struct HostSha;
@@ -132,7 +132,18 @@ fn opening_any_sealable_buffer_concludes() {
         // time) another: opening concludes either way.
         let secret = if rng.below(3) == 0 { core::array::from_fn(|_| rng.next() as u8) } else { sats };
         let mut st = OpenState::read(&vec![0u8; core::mem::size_of::<OpenState>()]).unwrap();
-        st.reveal(&HostSha, &q, &secret);
+        // One to eight queries, the first the price, the rest random among a few.
+        let others = [
+            q,
+            Query::json(b"application/json", &[Seg::Key(b"data")], pqtlsn_sol_extract::TYPE_STRING, 1 << 20, false).unwrap(),
+            Query::json(b"application/json", &[Seg::Key(b"nope")], TYPE_NUMBER, 1 << 20, true).unwrap(),
+            Query::json(b"text/plain", &[Seg::Key(b"data")], TYPE_NUMBER, 1 << 20, false).unwrap(),
+        ];
+        let n_q = 1 + rng.below(8) as usize;
+        let queries: Vec<Query> = (0..n_q).map(|k| if k == 0 || rng.below(2) == 0 { q } else { others[rng.below(4) as usize] }).collect();
+        let (mut ext, mut spec) = (vec![Extractor::new(); n_q], vec![Extractor::new(); n_q]);
+        let mut x = Readers { queries: &queries, ext: &mut ext, spec: &mut spec };
+        st.reveal(&HostSha, &mut x, &secret);
         let budgets = [1u32, 17, 63, 64, 65, 255, 256, 257, 1000, 14_336, 1 << 20];
         let mut calls = 0usize;
         let mut pos = st.position();
@@ -140,7 +151,11 @@ fn opening_any_sealable_buffer_concludes() {
             let budget = if rng.below(2) == 0 { budgets[rng.below(budgets.len() as u64) as usize] } else { 1 + rng.below(5000) as u32 };
             calls += 1;
             assert!(calls <= buf.len() + recs.len() + 1, "case {case}: no conclusion after {calls} calls");
-            match st.open(&HostSha, &q, &buf, n, budget) {
+            let mut seen = 0usize;
+            match st.open(&HostSha, &mut x, &buf, n, budget, |k, _| {
+                assert_eq!(k, seen, "results in query order");
+                seen += 1;
+            }) {
                 Ok(Progress::Done(o)) => break o,
                 Ok(Progress::More) => {
                     let now = st.position();
@@ -150,7 +165,7 @@ fn opening_any_sealable_buffer_concludes() {
                 Err(e) => panic!("case {case}: open failed with {e:?} at {:?}, budget {budget}", st.position()),
             }
         };
-        if matches!(outcome, pqtlsn_sol_program::open::Outcome::Fulfilled(_)) {
+        if matches!(outcome, Outcome::Fulfilled { .. }) {
             fulfilled += 1;
         } else {
             other += 1;
