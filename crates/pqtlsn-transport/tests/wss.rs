@@ -6,9 +6,9 @@ mod wsscommon;
 
 use pqtlsn_mpc::net::Link;
 use pqtlsn_transport::admission::{Admission, Bounds};
-use pqtlsn_transport::wss::{WssConfig, WssListener, ACME_TLS_ALPN};
+use pqtlsn_transport::wss::{Origins, WssConfig, WssListener, ACME_TLS_ALPN};
 use std::time::{Duration, Instant};
-use wsscommon::{client_config, dial, pki, tls};
+use wsscommon::{client_config, dial, dial_from, pki, tls};
 
 fn listener(p: &wsscommon::Pki, bounds: Bounds) -> WssListener {
     WssListener::bind(WssConfig {
@@ -16,6 +16,7 @@ fn listener(p: &wsscommon::Pki, bounds: Bounds) -> WssListener {
         chain: p.leaf.0.clone(),
         key: p.leaf.1.clone(),
         admission: Admission::new(bounds),
+        origins: Origins::Only(vec!["https://seat.example".into()]),
     })
     .unwrap()
 }
@@ -49,6 +50,9 @@ fn wss_link_carries_megabytes_both_ways_and_closes() {
     let (d2, u2) = (down.clone(), up.clone());
     let prover = std::thread::spawn(move || {
         let mut a = l.accept(Duration::from_secs(10)).expect("a link");
+        // A session would complete its hello first; this link carries raw bytes for longer
+        // than the hello timeout allows an unproved link.
+        a.permit.proved();
         for c in d2.chunks(100_003) {
             a.link.send(c).unwrap();
         }
@@ -129,5 +133,39 @@ fn a_source_gets_one_unclaimed_wss_link() {
     assert!(dial(addr, &p.root).is_err());
     a.permit.claimed(Instant::now()).unwrap();
     let _c2 = dial(addr, &p.root).unwrap();
+    assert!(l.accept(Duration::from_secs(5)).is_some());
+}
+
+/// A page that is not in the listener's origins cannot make its visitors dial the prover; the
+/// allowed page can, and so can a client that sends no `Origin` (not a browser).
+#[test]
+fn only_allowed_origins_open_a_link() {
+    let p = pki("127.0.0.1");
+    let l = listener(&p, Bounds { max_per_source: 8, new_per_source: (100, Duration::from_secs(60)), ..Bounds::default() });
+    let addr = l.local_addr();
+    assert!(dial_from(addr, &p.root, Some("https://elsewhere.example")).is_err(), "another page is refused");
+    assert!(l.accept(Duration::from_millis(500)).is_none());
+    let _c = dial_from(addr, &p.root, Some("https://SEAT.example")).unwrap();
+    assert!(l.accept(Duration::from_secs(5)).is_some(), "the seat's page opens a link");
+    let _d = dial(addr, &p.root).unwrap();
+    assert!(l.accept(Duration::from_secs(5)).is_some(), "no Origin: not a page");
+}
+
+/// An opened link whose session hello never completes gives its unclaimed slot back at the hello
+/// timeout; the next dialer from anywhere then gets it.
+#[test]
+fn a_silent_link_gives_its_slot_back_at_the_hello_timeout() {
+    let p = pki("127.0.0.1");
+    let l = listener(&p, Bounds { max_unclaimed: 1, max_per_source: 8, hello_timeout: Duration::from_millis(600), ..Bounds::default() });
+    let addr = l.local_addr();
+    let _c1 = dial(addr, &p.root).unwrap();
+    let a = l.accept(Duration::from_secs(5)).expect("first link");
+    // The pool is full while the first link is young.
+    let _c2 = dial(addr, &p.root);
+    assert!(l.accept(Duration::from_millis(200)).is_none());
+    std::thread::sleep(Duration::from_millis(700));
+    assert!(a.permit.expired(Instant::now()), "no hello: expired at the hello timeout");
+    drop(a);
+    let _c3 = dial(addr, &p.root).unwrap();
     assert!(l.accept(Duration::from_secs(5)).is_some());
 }

@@ -1,5 +1,5 @@
 //! A pqtlsn notary seat in a browser tab: the two-party notary of `pqtlsn-mpc`
-//! ([`pqtlsn_mpc::remote::serve_notary_link`]) compiled to `wasm32-unknown-unknown`, driven by a
+//! ([`pqtlsn_mpc::remote::serve_notary_link_under`]) compiled to `wasm32-unknown-unknown`, driven by a
 //! Web Worker (`seat/web/worker.js`) that supplies the imports of `pqtlsn-host`: the clocks,
 //! randomness, and one link to the prover carried by whatever transport the page has.
 //!
@@ -27,9 +27,10 @@ use pqtlsn_crypto::keccak::sha3_256;
 use pqtlsn_crypto::mldsa;
 use pqtlsn_crypto::platform::{Duration, Instant};
 use pqtlsn_crypto::rng::Prg;
+use pqtlsn_mpc::daemon::Deadlines;
 use pqtlsn_mpc::identity::{jorts_key_from_seed, Identity, JortsSeat, SeatIdentity};
 use pqtlsn_mpc::net::Link;
-use pqtlsn_mpc::remote::{serve_notary_link, NotaryConfig, NotaryLimits};
+use pqtlsn_mpc::remote::{serve_notary_link_under, NotaryConfig, NotaryLimits};
 use pqtlsn_mpc::session::Engine;
 use pqtlsn_tls::flight::FlightPolicy;
 use std::fmt::Write as _;
@@ -142,7 +143,8 @@ fn serve(link: u32, args: &str) -> String {
         limits: NotaryLimits::default(),
     };
     let started = Instant::now();
-    let served = serve_notary_link(Box::new(HostLink(link)), &notary, |p| {
+    // A prover that stops talking frees the tab at a deadline, as it frees a daemon's thread.
+    let served = serve_notary_link_under(Box::new(HostLink(link)), &notary, Deadlines::default(), |p| {
         pqtlsn_host::log_line(&format!(
             "{{\"event\":\"phase\",\"name\":\"{}\",\"wall_ms\":{:.1},\"sent_bytes\":{},\"messages\":{},\"rounds\":{},\"wait_ms\":{:.1}}}",
             p.name,

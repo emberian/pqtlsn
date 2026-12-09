@@ -27,7 +27,7 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use zeroize::Zeroize;
 
 /// Shared traffic counters of a mesh.
@@ -125,8 +125,10 @@ enum Tx {
 
 /// The receiving half of a link.
 enum Rx {
-    /// Frames a peer thread in this process, or this link's TCP reader thread, delivers.
+    /// Frames a peer thread in this process delivers.
     Chan(Receiver<Frame>),
+    /// Frames this link's TCP reader thread delivers, within the link's [`Backlog`].
+    Tcp(Receiver<Frame>, Arc<Backlog>),
     /// Frames this party decodes from the link inside `recv`, from the bytes buffered so far.
     Link(SharedLink, Vec<u8>),
 }
@@ -364,6 +366,14 @@ impl Net {
                     Err(RecvTimeoutError::Timeout) => None,
                     Err(RecvTimeoutError::Disconnected) => return Err(MpcError::PeerAborted),
                 },
+                Rx::Tcp(rx, backlog) => match rx.recv_timeout(POLL) {
+                    Ok(f) => {
+                        backlog.taken(f.data.len());
+                        Some(f)
+                    }
+                    Err(RecvTimeoutError::Timeout) => None,
+                    Err(RecvTimeoutError::Disconnected) => return Err(MpcError::PeerAborted),
+                },
                 Rx::Link(link, pending) => next_frame(link, pending, POLL).map_err(|()| MpcError::PeerAborted)?,
             };
             if let Some(f) = polled {
@@ -556,8 +566,71 @@ pub fn local_mesh(n: usize) -> (Vec<Net>, Arc<Stats>) {
 /// Largest frame a TCP link accepts (a garbled-table chunk is 512 kB).
 pub const MAX_TCP_FRAME: usize = 1 << 28;
 
+/// Bytes of received frames a TCP link holds for its party before its reader thread stops reading
+/// the socket: then the peer's sends wait in its own kernel buffer (TCP flow control) until this
+/// party receives, so an admitted peer cannot park more than this much of this party's memory per
+/// link ahead of the protocol. A frame is always taken into an empty backlog, and no frame is
+/// longer than [`MAX_TCP_FRAME`], so the bound holds for every frame and every frame arrives.
+/// [`crate::daemon::session_memory`] counts it per link. (A two-party session's own backlog peaked
+/// at 40 MB, both engines, 2026-12-09: the bound leaves room for honest bursts, which must never
+/// wait on it in both directions at once.)
+pub const LINK_BACKLOG: usize = MAX_TCP_FRAME;
+
+/// What a TCP link's reader thread has delivered and its party not yet received.
+pub(crate) struct Backlog {
+    cap: usize,
+    queued: Mutex<usize>,
+    room: Condvar,
+}
+
+impl Backlog {
+    fn new(cap: usize) -> Arc<Self> {
+        Arc::new(Self { cap, queued: Mutex::new(0), room: Condvar::new() })
+    }
+
+    /// Wait until `len` more bytes fit (or the backlog is empty), then count them. `false` when
+    /// the party's end is gone (nothing will ever make room).
+    fn reserve(self: &Arc<Self>, len: usize) -> bool {
+        let Ok(mut q) = self.queued.lock() else { return false };
+        while *q > 0 && *q + len > self.cap {
+            if Arc::strong_count(self) == 1 {
+                return false;
+            }
+            q = match self.room.wait_timeout(q, std::time::Duration::from_millis(200)) {
+                Ok((g, _)) => g,
+                Err(_) => return false,
+            };
+        }
+        *q += len;
+        true
+    }
+
+    fn taken(&self, len: usize) {
+        if let Ok(mut q) = self.queued.lock() {
+            *q = q.saturating_sub(len);
+        }
+        self.room.notify_all();
+    }
+}
+
 /// How long one TCP write may make no progress before the link counts as dead.
 pub const TCP_WRITE_STALL: Duration = Duration::from_secs(120);
+
+/// A TCP link's reader: whole frames, each taken only once the link's backlog has room for it.
+fn read_frames(mut reader: impl Read, send: &Sender<Frame>, backlog: &Arc<Backlog>) {
+    let mut head = [0u8; 12];
+    while reader.read_exact(&mut head).is_ok() {
+        let depth = u64::from_le_bytes(head[..8].try_into().unwrap());
+        let len = u32::from_le_bytes(head[8..].try_into().unwrap()) as usize;
+        if len > MAX_TCP_FRAME || !backlog.reserve(len) {
+            break;
+        }
+        let mut data = vec![0u8; len];
+        if reader.read_exact(&mut data).is_err() || send.send(Frame { depth, data }).is_err() {
+            break;
+        }
+    }
+}
 
 /// Party `me`'s endpoint of an `n`-party mesh whose links are TCP connections: `links[p]` is the
 /// connected stream to party `p` (`None` for `me`). Each process has its own counters, so they
@@ -579,24 +652,13 @@ pub fn tcp_net(me: usize, links: Vec<Option<TcpStream>>) -> std::io::Result<(Net
         stream.set_nodelay(true)?;
         // A peer that stops reading cannot hold a send, and with it the session, forever.
         stream.set_write_timeout(Some(TCP_WRITE_STALL))?;
-        let mut reader = stream.try_clone()?;
+        let reader = stream.try_clone()?;
         let (send, recv) = channel();
-        std::thread::Builder::new().name(format!("pqtlsn-link-{p}")).spawn(move || {
-            let mut head = [0u8; 12];
-            while reader.read_exact(&mut head).is_ok() {
-                let depth = u64::from_le_bytes(head[..8].try_into().unwrap());
-                let len = u32::from_le_bytes(head[8..].try_into().unwrap()) as usize;
-                if len > MAX_TCP_FRAME {
-                    break;
-                }
-                let mut data = vec![0u8; len];
-                if reader.read_exact(&mut data).is_err() || send.send(Frame { depth, data }).is_err() {
-                    break;
-                }
-            }
-        })?;
+        let backlog = Backlog::new(LINK_BACKLOG);
+        let held = backlog.clone();
+        std::thread::Builder::new().name(format!("pqtlsn-link-{p}")).spawn(move || read_frames(reader, &send, &held))?;
         tx.push(Some(Tx::Tcp(stream)));
-        rx.push(Some(Rx::Chan(recv)));
+        rx.push(Some(Rx::Tcp(recv, backlog)));
     }
     let net = Net {
         me,
@@ -674,6 +736,41 @@ impl Drop for Net {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A peer that sends faster than its party receives fills the link's backlog to its bound and
+    /// no further: the reader stops reading, the rest waits on the peer's side of the socket, and
+    /// everything still arrives, in order, as the party receives.
+    #[test]
+    fn a_links_backlog_is_bounded_and_drains_in_order() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut peer = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (mine, _) = l.accept().unwrap();
+        let backlog = Backlog::new(1_000);
+        let (send, recv) = channel();
+        let held = backlog.clone();
+        let reader = std::thread::spawn(move || read_frames(mine, &send, &held));
+        // Ten frames of 400 bytes: all of them fit in the sockets' buffers, so only the backlog
+        // can hold the reader back.
+        for i in 0..10u8 {
+            let mut f = 0u64.to_le_bytes().to_vec();
+            f.extend(400u32.to_le_bytes());
+            f.extend([i; 400]);
+            peer.write_all(&f).unwrap();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let parked: Vec<Frame> = recv.try_iter().collect();
+        assert_eq!(parked.len(), 2, "two frames (800 B) within the 1,000 B bound, the third waits");
+        backlog.taken(800);
+        let mut got: Vec<u8> = parked.iter().map(|f| f.data[0]).collect();
+        while got.len() < 10 {
+            let f = recv.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            backlog.taken(f.data.len());
+            got.push(f.data[0]);
+        }
+        assert_eq!(got, (0..10).collect::<Vec<u8>>());
+        drop(peer);
+        reader.join().unwrap();
+    }
 
     #[test]
     fn depth_counts_flights_not_messages() {

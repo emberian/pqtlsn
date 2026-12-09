@@ -81,6 +81,7 @@ fn session_on(t: Transport) -> (Vec<(&'static str, u64, u64)>, Duration) {
                 chain: pki.leaf.0.clone(),
                 key: pki.leaf.1.clone(),
                 admission: Admission::new(Bounds::default()),
+                origins: pqtlsn_transport::wss::Origins::Only(Vec::new()),
             })
             .unwrap();
             let addr = l.local_addr();

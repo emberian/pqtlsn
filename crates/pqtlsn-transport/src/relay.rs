@@ -198,6 +198,13 @@ impl Relay {
             Claim::Claimed { relay } if relay != Some(self.cfg.identity) => return Self::refuse(link.as_mut(), Refusal::OtherRelay),
             _ => {}
         }
+        // The link has made the relay protocol's progress (a well-formed hello naming a request
+        // that is open or claimed through this relay): it keeps its slot past the admission's
+        // hello timeout while it waits for its counterpart. The session's own hello runs end to
+        // end through the splice, where the relay cannot see it.
+        if let Some(p) = &permit {
+            p.proved();
+        }
         if role == ROLE_PROVER {
             let mut challenge = [0u8; 32];
             pqtlsn_crypto::rng::os_random(&mut challenge);

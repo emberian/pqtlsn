@@ -273,6 +273,8 @@ fn wss_echo(bind: SocketAddr) {
         chain: vec![cert.der().to_vec()],
         key: key.serialize_der(),
         admission: Admission::new(Bounds { max_per_source: 64, new_per_source: (1000, Duration::from_secs(60)), ..Bounds::default() }),
+        // The benchmark page is served from a loopback port chosen at run time.
+        origins: pqtlsn_transport::wss::Origins::Any,
     })
     .unwrap();
     println!("WSS wss://{}/ {}", l.local_addr(), base64(&spki));

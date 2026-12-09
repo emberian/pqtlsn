@@ -231,6 +231,68 @@ impl Conn for TcpStream {
     }
 }
 
+/// A connection during its hello, under one deadline for the whole hello rather than for each
+/// read: every read and write first sets the connection's timeout to what is left, and fails
+/// once nothing is. A peer that trickles a byte at a time is cut off at the deadline as surely
+/// as a silent one. `until` `None` waits as long as the peer is connected.
+pub(crate) struct Hello<C: Conn> {
+    pub(crate) conn: C,
+    until: Option<Instant>,
+}
+
+impl<C: Conn> Hello<C> {
+    pub(crate) fn new(conn: C, within: Option<Duration>) -> Self {
+        Self { conn, until: within.map(|d| Instant::now() + d) }
+    }
+
+    /// The hello is over: no deadline, no timeout, the connection itself.
+    pub(crate) fn done(mut self) -> std::io::Result<C> {
+        self.conn.set_timeouts(None)?;
+        Ok(self.conn)
+    }
+
+    fn pace(&mut self) -> std::io::Result<()> {
+        if let Some(u) = self.until {
+            let left = u.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()).ok_or(std::io::ErrorKind::TimedOut)?;
+            self.conn.set_timeouts(Some(left))?;
+        }
+        Ok(())
+    }
+}
+
+impl<C: Conn> Read for Hello<C> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.pace()?;
+        self.conn.read(buf)
+    }
+}
+
+impl<C: Conn> Write for Hello<C> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.pace()?;
+        self.conn.write(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.pace()?;
+        self.conn.flush()
+    }
+}
+
+impl<C: Conn> Conn for Hello<C> {
+    fn set_timeouts(&mut self, t: Option<Duration>) -> std::io::Result<()> {
+        self.conn.set_timeouts(t)
+    }
+    fn shutdown_write(&mut self) {
+        self.conn.shutdown_write();
+    }
+    fn addresses(&self) -> Option<(IpAddr, IpAddr)> {
+        self.conn.addresses()
+    }
+    fn into_net(self, me: usize) -> std::io::Result<(Net, Arc<Stats>)> {
+        self.done()?.into_net(me)
+    }
+}
+
 /// A [`Link`] as a blocking byte stream for the hello, with a read timeout as a socket has.
 pub struct LinkStream {
     /// Until the stream becomes a mesh ([`Conn::into_net`]); a stream dropped before closes it.
@@ -671,7 +733,7 @@ pub fn serve_notary_admitted(
     daemon: Option<&crate::daemon::DaemonConfig>,
     hook: impl FnMut(&Phase),
 ) -> Result<NotaryReport> {
-    serve_notary_on(stream, notary, daemon, hook)
+    serve_notary_on(stream, notary, daemon.map(|d| d.deadlines), daemon.map(|d| &d.admission), hook)
 }
 
 /// [`serve_notary`] on a [`Link`] some host carries (a browser tab's WebSocket to the prover,
@@ -679,18 +741,30 @@ pub fn serve_notary_admitted(
 /// byte for byte, with frames decoded inside each receive instead of on a reader thread. Such a
 /// notary cannot hold the server connection.
 pub fn serve_notary_link(link: Box<dyn Link>, notary: &NotaryConfig, hook: impl FnMut(&Phase)) -> Result<NotaryReport> {
-    serve_notary_on(LinkStream::new(link), notary, None, hook)
+    serve_notary_on(LinkStream::new(link), notary, None, None, hook)
+}
+
+/// [`serve_notary_link`] under `deadlines`: the whole hello within [`crate::daemon::Deadlines::hello`],
+/// each phase and each wait between phases within theirs. A seat that serves one session on a
+/// link (a browser tab) has no admission to share, but a prover that stops talking must not hold
+/// it for longer than these.
+pub fn serve_notary_link_under(
+    link: Box<dyn Link>,
+    notary: &NotaryConfig,
+    deadlines: crate::daemon::Deadlines,
+    hook: impl FnMut(&Phase),
+) -> Result<NotaryReport> {
+    serve_notary_on(LinkStream::new(link), notary, Some(deadlines), None, hook)
 }
 
 fn serve_notary_on(
-    mut stream: impl Conn,
+    stream: impl Conn,
     notary: &NotaryConfig,
-    daemon: Option<&crate::daemon::DaemonConfig>,
+    deadlines: Option<crate::daemon::Deadlines>,
+    admission: Option<&Arc<crate::daemon::Admission>>,
     mut hook: impl FnMut(&Phase),
 ) -> Result<NotaryReport> {
-    if let Some(d) = daemon {
-        stream.set_timeouts(Some(d.deadlines.hello)).map_err(|_| MpcError::PeerAborted)?;
-    }
+    let mut stream = Hello::new(stream, deadlines.map(|d| d.hello));
     if read_block(&mut stream, 64).ok().as_deref() != Some(&MAGIC[..]) {
         refuse(&mut stream, b"unknown hello");
         return Err(MpcError::Refused(refusal_reason(b"unknown hello")));
@@ -732,9 +806,9 @@ fn serve_notary_on(
         refuse(&mut stream, b"puzzle unsolved");
         return Err(MpcError::Refused(refusal_reason(b"puzzle unsolved")));
     }
-    let _admitted = match daemon {
+    let _admitted = match admission {
         None => None,
-        Some(d) => match d.admission.admit(crate::daemon::session_memory(&cfg)) {
+        Some(a) => match a.admit(crate::daemon::session_memory(&cfg)) {
             Ok(a) => Some(a),
             Err(why) => {
                 refuse(&mut stream, b"busy");
@@ -744,8 +818,6 @@ fn serve_notary_on(
     };
     let addresses = stream.addresses();
     write_block(&mut stream, b"go")?;
-    stream.set_timeouts(None).map_err(|_| MpcError::PeerAborted)?;
-    let deadlines = daemon.map(|d| d.deadlines);
     let (net, stats) = stream.into_net(1).map_err(|_| MpcError::PeerAborted)?;
     let roster = vec![prover_key, identity.public_key()];
     let mut sp = SessionParty::new(Party::new(net, sid), cfg, identity, roster, policy);

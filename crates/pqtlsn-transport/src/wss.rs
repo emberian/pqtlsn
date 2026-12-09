@@ -108,6 +108,33 @@ pub struct WssConfig {
     /// The leaf's private key, PKCS#8 DER.
     pub key: Vec<u8>,
     pub admission: Admission,
+    /// The pages whose scripts may dial this listener.
+    pub origins: Origins,
+}
+
+/// Which web pages may open a link: the `Origin` a browser sends with the upgrade request.
+///
+/// A WebSocket is not held by the same-origin policy, so without this check any page could make
+/// its visitors' browsers dial the prover, each visitor a fresh source for the admission bounds.
+/// A browser always sends `Origin`; a request without one is not a page's script (a native or
+/// Node seat) and is let through to the admission bounds like any other connection.
+#[derive(Clone, Debug)]
+pub enum Origins {
+    /// Exactly these origins (`scheme://host[:port]`, compared as ASCII without case).
+    Only(Vec<String>),
+    /// Any page. For a listener that only loopback can reach, or a benchmark.
+    Any,
+}
+
+impl Origins {
+    /// Whether an upgrade request carrying `origin` (if any) may proceed.
+    #[must_use]
+    pub fn allow(&self, origin: Option<&[u8]>) -> bool {
+        match (self, origin) {
+            (_, None) | (Self::Any, _) => true,
+            (Self::Only(list), Some(o)) => list.iter().any(|a| a.as_bytes().eq_ignore_ascii_case(o)),
+        }
+    }
 }
 
 /// A listening `wss://` endpoint.
@@ -139,14 +166,17 @@ impl WssListener {
         let stop = Arc::new(AtomicBool::new(false));
         let stop2 = stop.clone();
         let admission = cfg.admission;
+        let origins = Arc::new(cfg.origins);
         let thread = std::thread::Builder::new().name("pqtlsn-wss".into()).spawn(move || {
             while !stop2.load(Ordering::Acquire) {
                 match listener.accept() {
                     Ok((sock, peer)) => {
                         // Admission before any TLS work; a refused connection is just closed.
                         let Ok(permit) = admission.begin(peer.ip(), Instant::now()) else { continue };
-                        let (tls, tx) = (tls.clone(), tx.clone());
-                        let _ = std::thread::Builder::new().name("pqtlsn-wss-hs".into()).spawn(move || handshake(sock, peer, &tls, permit, &tx));
+                        let (tls, tx, origins) = (tls.clone(), tx.clone(), origins.clone());
+                        let _ = std::thread::Builder::new()
+                            .name("pqtlsn-wss-hs".into())
+                            .spawn(move || handshake(sock, peer, &tls, &origins, permit, &tx));
                     }
                     Err(e) if e.kind() == ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(20)),
                     Err(_) => std::thread::sleep(Duration::from_millis(20)),
@@ -191,8 +221,8 @@ impl Drop for WssListener {
     }
 }
 
-/// TLS, then the WebSocket upgrade, within the permit's handshake time.
-fn handshake(sock: TcpStream, peer: SocketAddr, tls: &Arc<ServerConfig>, permit: Permit, tx: &SyncSender<Accepted>) {
+/// TLS, then the WebSocket upgrade from an allowed origin, within the permit's handshake time.
+fn handshake(sock: TcpStream, peer: SocketAddr, tls: &Arc<ServerConfig>, origins: &Origins, permit: Permit, tx: &SyncSender<Accepted>) {
     let deadline = Instant::now() + HANDSHAKE;
     let _ = sock.set_nonblocking(false);
     let _ = sock.set_nodelay(true);
@@ -216,7 +246,16 @@ fn handshake(sock: TcpStream, peer: SocketAddr, tls: &Arc<ServerConfig>, permit:
         return;
     }
     let config = WebSocketConfig::default().max_message_size(Some(MESSAGE)).max_frame_size(Some(MESSAGE));
-    let Ok(ws) = tungstenite::accept_with_config(s, Some(config)) else { return };
+    let check = |req: &tungstenite::handshake::server::Request, resp: tungstenite::handshake::server::Response| {
+        if origins.allow(req.headers().get("origin").map(tungstenite::http::HeaderValue::as_bytes)) {
+            Ok(resp)
+        } else {
+            let mut refused = tungstenite::handshake::server::ErrorResponse::new(Some("origin not allowed".into()));
+            *refused.status_mut() = tungstenite::http::StatusCode::FORBIDDEN;
+            Err(refused)
+        }
+    };
+    let Ok(ws) = tungstenite::accept_hdr_with_config(s, check, Some(config)) else { return };
     if permit.opened(Instant::now()).is_err() {
         return;
     }

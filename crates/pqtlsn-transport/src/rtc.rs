@@ -608,6 +608,8 @@ pub fn dial_direct(reg: &Registration, bind: SocketAddr, timeout: Duration) -> i
             let w = waker.clone();
             let admission = Admission::new(crate::admission::Bounds::default());
             let permit = admission.begin(target.ip(), now).expect("a fresh admission admits one");
+            // The dialer's own link: no stranger's hello to wait for, so it keeps its slot as a proved one.
+            permit.proved();
             Peer::new(rtc, channel, Pipe::new(Box::new(move || w())), permit, target, None)
         },
         timeout,

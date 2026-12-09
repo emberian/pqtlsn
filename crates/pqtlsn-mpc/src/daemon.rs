@@ -28,8 +28,16 @@
 //! to money instead of CPU; it needs that system, which this crate does not have.
 
 use crate::session::{Config, Engine};
-use std::sync::{Arc, Mutex};
+use pqtlsn_crypto::platform::Instant;
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// Connections a notary holds at once by default, admitted or not: each is a thread.
+pub const DEFAULT_MAX_CONNECTIONS: usize = 512;
+/// Connections one source may hold within their hello deadline by default.
+pub const DEFAULT_PER_SOURCE: usize = 8;
 
 /// Peak memory a session is admitted for.
 ///
@@ -49,14 +57,65 @@ pub fn session_memory(cfg: &Config) -> usize {
     // A seat's state grows with the number of peers its authenticated bits are MAC'd to: the
     // other computing parties (a committee's, not the quorum's).
     let peers = cfg.computing() - 1;
-    (base + per_byte * cfg.max_request_len) * peers.max(1)
+    // And every link it holds (to the prover and to each other seat) may hold its bounded backlog
+    // of frames received ahead of the protocol.
+    let links = cfg.mode.seats().max(1);
+    (base + per_byte * cfg.max_request_len) * peers.max(1) + crate::net::LINK_BACKLOG * links
 }
 
-/// The sessions running and the memory they are admitted for.
+/// What a notary admits: connections before their peer has proved anything, and sessions
+/// after, with the memory they are admitted for.
+///
+/// A connection is a thread and a descriptor from the moment it is accepted, before the hello
+/// has said anything, so connections are counted apart from sessions: at most
+/// [`Admission::with_connections`]'s `max_connections` at once, and at most `per_source` from one
+/// source (an IPv4 address, or an IPv6 `/64`) that are still within their hello deadline. Every
+/// connection must be admitted within that deadline or is closed, so a source's young
+/// connections are exactly those it has not yet paid for.
 pub struct Admission {
     max_sessions: usize,
     budget: usize,
     used: Mutex<(usize, usize)>,
+    max_connections: usize,
+    per_source: usize,
+    conns: Mutex<Conns>,
+}
+
+#[derive(Default)]
+struct Conns {
+    open: usize,
+    /// Per source: when each live connection was accepted, and a handle that dies with it.
+    young: HashMap<[u8; 16], Vec<(Instant, Weak<()>)>>,
+}
+
+/// One accepted connection; dropping it (when its thread ends) frees its place.
+pub struct Connection {
+    admission: Arc<Admission>,
+    _live: Arc<()>,
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        if let Ok(mut c) = self.admission.conns.lock() {
+            c.open -= 1;
+        }
+    }
+}
+
+/// The source a connection is counted under: an IPv4 address, or the `/64` of an IPv6 one
+/// (one subscriber commonly holds a whole `/64`).
+fn source(ip: IpAddr) -> [u8; 16] {
+    match ip {
+        IpAddr::V4(a) => a.to_ipv6_mapped().octets(),
+        IpAddr::V6(a) => match a.to_ipv4_mapped() {
+            Some(v4) => v4.to_ipv6_mapped().octets(),
+            None => {
+                let mut o = a.octets();
+                o[8..].fill(0);
+                o
+            }
+        },
+    }
 }
 
 /// One admitted session; dropping it returns its share of the budget.
@@ -75,9 +134,38 @@ impl Drop for Admitted {
 }
 
 impl Admission {
+    /// At most `max_sessions` sessions within `budget` bytes, and the default connection bounds
+    /// ([`DEFAULT_MAX_CONNECTIONS`], [`DEFAULT_PER_SOURCE`]).
     #[must_use]
     pub fn new(max_sessions: usize, budget: usize) -> Arc<Self> {
-        Arc::new(Self { max_sessions, budget, used: Mutex::new((0, 0)) })
+        Self::with_connections(max_sessions, budget, DEFAULT_MAX_CONNECTIONS, DEFAULT_PER_SOURCE)
+    }
+
+    /// [`Admission::new`] with explicit connection bounds.
+    #[must_use]
+    pub fn with_connections(max_sessions: usize, budget: usize, max_connections: usize, per_source: usize) -> Arc<Self> {
+        Arc::new(Self { max_sessions, budget, used: Mutex::new((0, 0)), max_connections, per_source, conns: Mutex::default() })
+    }
+
+    /// Take a place for a connection just accepted from `peer`, whose hello must complete within
+    /// `hello`, or say why not.
+    pub fn connect(self: &Arc<Self>, peer: IpAddr, hello: Duration) -> Result<Connection, &'static str> {
+        let mut c = self.conns.lock().map_err(|_| "admission state")?;
+        if c.open >= self.max_connections {
+            return Err("the notary is at its connection cap");
+        }
+        c.young.retain(|_, v| {
+            v.retain(|(at, live)| live.strong_count() > 0 && at.elapsed() < hello);
+            !v.is_empty()
+        });
+        let mine = c.young.entry(source(peer)).or_default();
+        if mine.len() >= self.per_source {
+            return Err("this source has too many connections in their hello");
+        }
+        let live = Arc::new(());
+        mine.push((Instant::now(), Arc::downgrade(&live)));
+        c.open += 1;
+        Ok(Connection { admission: self.clone(), _live: live })
     }
 
     /// Admit a session needing `bytes`, or say why not.
@@ -128,65 +216,98 @@ pub struct DaemonConfig {
     pub quorum: Option<Arc<crate::mesh::QuorumSeat>>,
 }
 
-/// Serve notarization sessions on `listener` until it fails: one thread per connection, each
-/// under [`crate::remote::serve_notary_admitted`] with `daemon`'s admission and deadlines. Every
-/// event is one [`log_line`] passed to `log`: `accept`, `phase` (per phase: wall ms, bytes and
-/// rounds this notary sent, admitted sessions and bytes), `end` (with `signed` or the error).
+/// Serve notarization sessions on `listener`: one thread per connection, each under
+/// [`crate::remote::serve_notary_admitted`] with `daemon`'s admission and deadlines. A connection
+/// takes a place ([`Admission::connect`]) before its thread is made, and is closed at once when
+/// there is none; a failed accept (a descriptor limit, say) waits before the next, and a thread
+/// the system refuses closes its connection. Every event is one [`log_line`] passed to `log`:
+/// `accept`, `refused` (with why), `accept_error`, `phase` (per phase: wall ms, bytes and rounds
+/// this notary sent, admitted sessions and bytes), `end` (with `signed` or the error).
 pub fn run(
     listener: std::net::TcpListener,
     notary: Arc<crate::remote::NotaryConfig>,
     daemon: DaemonConfig,
     log: Arc<dyn Fn(&str) + Send + Sync>,
 ) -> std::io::Result<()> {
-    for (conn, stream) in (1u64..).zip(listener.incoming()) {
-        let Ok(stream) = stream else { continue };
-        let peer = stream.peer_addr().map_or_else(|_| "?".to_string(), |a| a.to_string());
+    const BACKOFF: (Duration, Duration) = (Duration::from_millis(10), Duration::from_secs(1));
+    let mut backoff = BACKOFF.0;
+    for conn in 1u64..=u64::MAX {
+        let (stream, peer) = match listener.accept() {
+            Ok(a) => {
+                backoff = BACKOFF.0;
+                a
+            }
+            Err(e) => {
+                log(&log_line("accept_error", &[("error", e.to_string().into()), ("wait_ms", (backoff.as_millis() as u64).into())]));
+                std::thread::sleep(backoff);
+                backoff = (backoff * 2).min(BACKOFF.1);
+                continue;
+            }
+        };
+        let place = match daemon.admission.connect(peer.ip(), daemon.deadlines.hello) {
+            Ok(p) => p,
+            Err(why) => {
+                log(&log_line("refused", &[("conn", conn.into()), ("peer", peer.to_string().into()), ("why", why.into())]));
+                continue;
+            }
+        };
+        let peer = peer.to_string();
         log(&log_line("accept", &[("conn", conn.into()), ("peer", peer.clone().into())]));
-        let (notary, daemon, log) = (notary.clone(), daemon.clone(), log.clone());
-        std::thread::spawn(move || {
-            let started = std::time::Instant::now();
-            let admission = daemon.admission.clone();
-            let hook = |p: &crate::session::Phase| {
-                let (sessions, bytes) = admission.in_use();
-                log(&log_line(
-                    "phase",
-                    &[
-                        ("conn", conn.into()),
-                        ("phase", p.name.into()),
-                        ("ms", (p.wall.as_millis() as u64).into()),
-                        ("sent", p.traffic.bytes.into()),
-                        ("rounds", p.traffic.rounds.into()),
-                        ("sessions", sessions.into()),
-                        ("admitted_mb", (bytes >> 20).into()),
-                    ],
-                ));
-            };
-            let r = match crate::mesh::peek_hello(&stream) {
-                Ok(crate::mesh::Hello::Join) => {
-                    let r = daemon
-                        .quorum
-                        .as_ref()
-                        .ok_or(crate::error::MpcError::Refused("not a quorum seat"))
-                        .and_then(|q| crate::mesh::serve_join(stream, q));
-                    if let Err(e) = r {
-                        log(&log_line("join", &[("conn", conn.into()), ("error", format!("{e:?}").into())]));
+        let spawned = {
+            let (notary, daemon, log) = (notary.clone(), daemon.clone(), log.clone());
+            std::thread::Builder::new().spawn(move || {
+                let _place = place;
+                let started = Instant::now();
+                let admission = daemon.admission.clone();
+                let hook = |p: &crate::session::Phase| {
+                    let (sessions, bytes) = admission.in_use();
+                    log(&log_line(
+                        "phase",
+                        &[
+                            ("conn", conn.into()),
+                            ("phase", p.name.into()),
+                            ("ms", (p.wall.as_millis() as u64).into()),
+                            ("sent", p.traffic.bytes.into()),
+                            ("rounds", p.traffic.rounds.into()),
+                            ("sessions", sessions.into()),
+                            ("admitted_mb", (bytes >> 20).into()),
+                        ],
+                    ));
+                };
+                // The hello deadline runs from the accept: what the peek took, the hello has not.
+                let peeked = crate::mesh::peek_hello_within(&stream, daemon.deadlines.hello);
+                let mut daemon = daemon;
+                daemon.deadlines.hello = daemon.deadlines.hello.saturating_sub(started.elapsed());
+                let r = match peeked {
+                    Ok(crate::mesh::Hello::Join) => {
+                        let r = daemon
+                            .quorum
+                            .as_ref()
+                            .ok_or(crate::error::MpcError::Refused("not a quorum seat"))
+                            .and_then(|q| crate::mesh::serve_join(stream, q));
+                        if let Err(e) = r {
+                            log(&log_line("join", &[("conn", conn.into()), ("error", format!("{e:?}").into())]));
+                        }
+                        return;
                     }
-                    return;
-                }
-                Ok(crate::mesh::Hello::Quorum) => crate::mesh::serve_seat(stream, &notary, &daemon, hook),
-                Ok(crate::mesh::Hello::Pair) => crate::remote::serve_notary_admitted(stream, &notary, Some(&daemon), hook),
-                Err(e) => Err(e),
-            };
-            let ms = (started.elapsed().as_millis() as u64).into();
-            let line = match r {
-                Ok(report) => log_line(
-                    "end",
-                    &[("conn", conn.into()), ("peer", peer.into()), ("ms", ms), ("signed", u64::from(report.signed.is_some()).into())],
-                ),
-                Err(e) => log_line("end", &[("conn", conn.into()), ("peer", peer.into()), ("ms", ms), ("error", format!("{e:?}").into())]),
-            };
-            log(&line);
-        });
+                    Ok(crate::mesh::Hello::Quorum) => crate::mesh::serve_seat(stream, &notary, &daemon, hook),
+                    Ok(crate::mesh::Hello::Pair) => crate::remote::serve_notary_admitted(stream, &notary, Some(&daemon), hook),
+                    Err(e) => Err(e),
+                };
+                let ms = (started.elapsed().as_millis() as u64).into();
+                let line = match r {
+                    Ok(report) => log_line(
+                        "end",
+                        &[("conn", conn.into()), ("peer", peer.into()), ("ms", ms), ("signed", u64::from(report.signed.is_some()).into())],
+                    ),
+                    Err(e) => log_line("end", &[("conn", conn.into()), ("peer", peer.into()), ("ms", ms), ("error", format!("{e:?}").into())]),
+                };
+                log(&line);
+            })
+        };
+        if let Err(e) = spawned {
+            log(&log_line("refused", &[("conn", conn.into()), ("why", format!("no thread: {e}").into())]));
+        }
     }
     Ok(())
 }
@@ -294,6 +415,95 @@ mod tests {
         let asym = session_memory(&cfg);
         cfg.engine = Engine::Authenticated;
         assert!(session_memory(&cfg) > asym && asym > 442 << 20);
+    }
+
+    /// Connections are capped in all and per source; a source's bound counts only connections
+    /// still within their hello deadline, and an IPv6 `/64` is one source.
+    #[test]
+    fn connections_are_capped_in_all_and_per_source() {
+        let a = Admission::with_connections(1, 0, 3, 2);
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let long = Duration::from_secs(60);
+        let x = a.connect(ip("10.0.0.1"), long).unwrap();
+        let _y = a.connect(ip("10.0.0.1"), long).unwrap();
+        assert_eq!(a.connect(ip("10.0.0.1"), long).err(), Some("this source has too many connections in their hello"));
+        let _z = a.connect(ip("2001:db8::1"), long).unwrap();
+        assert_eq!(a.connect(ip("10.0.0.2"), long).err(), Some("the notary is at its connection cap"));
+        drop(x);
+        let _w = a.connect(ip("2001:db8::2"), long).unwrap();
+        assert_eq!(a.connect(ip("10.0.0.2"), long).err(), Some("the notary is at its connection cap"));
+        let b = Admission::with_connections(1, 0, 8, 1);
+        let _p = b.connect(ip("2001:db8:0:1::1"), long).unwrap();
+        assert!(b.connect(ip("2001:db8:0:1::ffff"), long).is_err(), "one /64 is one source");
+        assert!(b.connect(ip("2001:db8:0:2::1"), long).is_ok(), "another /64 is another");
+        // Past its hello deadline a connection no longer counts against its source (it has been
+        // admitted, or it has been closed).
+        let _q = b.connect(ip("10.0.0.3"), Duration::ZERO).unwrap();
+        assert!(b.connect(ip("10.0.0.3"), Duration::ZERO).is_ok());
+    }
+
+    /// Before the peer has proved anything, a silent connection and one that sends a byte at a
+    /// time are both closed at the hello deadline, counted from the accept; a source past its
+    /// bound is closed at once; the daemon serves on after all of them.
+    #[test]
+    fn silent_and_trickling_connections_are_cut_at_the_hello_deadline() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        let notary = Arc::new(crate::remote::NotaryConfig {
+            policy: Box::new(|name| Some(pqtlsn_tls::flight::FlightPolicy::web(name.to_string(), 0))),
+            engines: vec![Engine::Asymmetric],
+            identity: Arc::new(pqtlsn_crypto::mldsa::SigningKey::from_seed(&[1; 32])),
+            limits: crate::remote::NotaryLimits::default(),
+        });
+        let hello = Duration::from_millis(500);
+        let daemon = DaemonConfig {
+            admission: Admission::with_connections(4, usize::MAX, 16, 2),
+            deadlines: Deadlines { hello, ..Deadlines::default() },
+            quorum: None,
+        };
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        std::thread::spawn(move || run(l, notary, daemon, Arc::new(|_| {})));
+        // Whether the daemon closes `s` within `within`; what it writes first is read and dropped.
+        let closed_within = |s: &mut TcpStream, within: Duration| {
+            let until = std::time::Instant::now() + within;
+            let mut b = [0u8; 256];
+            loop {
+                let Some(left) = until.checked_duration_since(std::time::Instant::now()).filter(|d| !d.is_zero()) else { return false };
+                s.set_read_timeout(Some(left)).unwrap();
+                match s.read(&mut b) {
+                    Ok(0) => return true,
+                    Ok(_) => {}
+                    Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => return false,
+                    Err(_) => return true,
+                }
+            }
+        };
+        let t = std::time::Instant::now();
+        let mut a = TcpStream::connect(addr).unwrap();
+        let mut b = TcpStream::connect(addr).unwrap();
+        let mut c = TcpStream::connect(addr).unwrap();
+        assert!(closed_within(&mut c, Duration::from_millis(300)), "a third silent connection from one source is closed at once");
+        assert!(closed_within(&mut a, Duration::from_secs(3)) && closed_within(&mut b, Duration::from_secs(3)), "silent connections are closed");
+        assert!(t.elapsed() < hello + Duration::from_millis(1500), "at the hello deadline: {:?}", t.elapsed());
+        // A trickle: the frame header and 16 bytes at once (past the peek), then one byte every
+        // 50 ms of a 64-byte block, each byte well inside any per-read timeout.
+        let mut d = TcpStream::connect(addr).unwrap();
+        let t = std::time::Instant::now();
+        d.write_all(&[0, 0, 0, 64]).unwrap();
+        d.write_all(&[0u8; 16]).unwrap();
+        let mut cut = false;
+        while t.elapsed() < Duration::from_secs(3) {
+            if d.write_all(&[0]).is_err() || closed_within(&mut d, Duration::from_millis(50)) {
+                cut = true;
+                break;
+            }
+        }
+        assert!(cut && t.elapsed() < hello + Duration::from_millis(1000), "a trickle is cut at the hello deadline: {:?}", t.elapsed());
+        // The loop still serves: a fresh connection gets the daemon's refusal of a bad hello.
+        let mut e = TcpStream::connect(addr).unwrap();
+        crate::remote::write_block(&mut e, b"not a hello at all, twenty bytes or so").unwrap();
+        assert_eq!(crate::remote::read_block(&mut e, 64).unwrap(), b"unknown hello");
     }
 
     #[test]

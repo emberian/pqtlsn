@@ -65,8 +65,18 @@ pub struct WssClient {
 }
 
 pub fn dial(addr: SocketAddr, root: &[u8]) -> io::Result<WssClient> {
+    dial_from(addr, root, None)
+}
+
+/// [`dial`] as a page at `origin` would, sending that `Origin` header.
+pub fn dial_from(addr: SocketAddr, root: &[u8], origin: Option<&str>) -> io::Result<WssClient> {
+    use tungstenite::client::IntoClientRequest;
     let (s, _) = tls(addr, client_config(root, &[b"http/1.1"]))?;
-    let (ws, _) = tungstenite::client(format!("wss://{addr}/"), s).map_err(|e| io::Error::other(e.to_string()))?;
+    let mut req = format!("wss://{addr}/").into_client_request().map_err(|e| io::Error::other(e.to_string()))?;
+    if let Some(o) = origin {
+        req.headers_mut().insert("origin", o.parse().map_err(|_| io::Error::other("origin header"))?);
+    }
+    let (ws, _) = tungstenite::client(req, s).map_err(|e| io::Error::other(e.to_string()))?;
     Ok(WssClient { ws, pending: Vec::new(), at: 0 })
 }
 

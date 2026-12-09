@@ -308,6 +308,8 @@ impl IceOfferer {
                 let target = answer.candidates.first().map_or(SocketAddr::from(([0, 0, 0, 0], 0)), |c| c.1);
                 let admission = Admission::new(crate::admission::Bounds::default());
                 let permit = admission.begin(target.ip(), now).expect("a fresh admission admits one");
+                // The dialer's own link: no stranger's hello to wait for, so it keeps its slot as a proved one.
+                permit.proved();
                 Peer::new(r, channel, Pipe::new(Box::new(move || w())), permit, target, None)
             },
             timeout,

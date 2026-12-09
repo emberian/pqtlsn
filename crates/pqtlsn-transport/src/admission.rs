@@ -12,11 +12,18 @@
 //! | [`Bounds::max_handshaking`] | a flood of half-open handshakes (STUN, DTLS, TLS) | 32 |
 //! | [`Bounds::handshake_timeout`] | a peer that starts a handshake and stalls | 10 s |
 //! | [`Bounds::max_unclaimed`] | prepared sessions nobody claims: memory and CPU | 4 |
+//! | [`Bounds::hello_timeout`] | an open link whose peer never completes the session hello | 10 s |
 //! | [`Bounds::unclaimed_ttl`] | holding an unclaimed slot forever | 300 s |
 //! | [`Bounds::max_per_source`] | one source taking every slot | 1 |
 //! | [`Bounds::new_per_source`] | connect, prepare, drop, repeat from one source | 4 per 60 s |
 //! | [`Bounds::max_claimed`] | sessions after their claim (the prover's own capacity) | 16 |
 //! | [`Bounds::max_sources`] | the per-source table itself (many IPv6 prefixes) | 4096 |
+//!
+//! An unclaimed slot must be earned by protocol progress: a link is opened by its transport
+//! handshake alone, which anyone can complete, so it keeps its slot past
+//! [`Bounds::hello_timeout`] only once the session's hello on it has completed (the peer answered
+//! with its key and signed the session id; the caller then calls [`Permit::proved`]). A dialer that
+//! opens a link and says nothing frees the slot within the hello timeout, not the unclaimed TTL.
 //!
 //! A *source* is an IPv4 address or an IPv6 /64 (one subscriber's usual allocation); an
 //! IPv4-mapped IPv6 address counts as its IPv4 address. A slot is released when the last clone of
@@ -36,6 +43,9 @@ pub struct Bounds {
     pub handshake_timeout: Duration,
     /// Open links whose request has no claim yet, over all sources.
     pub max_unclaimed: usize,
+    /// How long an open, unclaimed link may go before its session hello completes
+    /// ([`Permit::proved`]).
+    pub hello_timeout: Duration,
     /// How long a link may stay unclaimed before it is closed.
     pub unclaimed_ttl: Duration,
     /// Handshaking plus unclaimed links per source.
@@ -54,6 +64,7 @@ impl Default for Bounds {
             max_handshaking: 32,
             handshake_timeout: Duration::from_secs(10),
             max_unclaimed: 4,
+            hello_timeout: Duration::from_secs(10),
             unclaimed_ttl: Duration::from_secs(300),
             max_per_source: 1,
             new_per_source: (4, Duration::from_secs(60)),
@@ -184,7 +195,7 @@ impl Admission {
         Ok(Permit(Arc::new(PermitInner {
             admission: self.0.clone(),
             source,
-            state: Mutex::new(PermitState { stage: Stage::Handshaking, since: now, revoked: None }),
+            state: Mutex::new(PermitState { stage: Stage::Handshaking, since: now, proved: false, revoked: None }),
         })))
     }
 
@@ -199,6 +210,8 @@ impl Admission {
 struct PermitState {
     stage: Stage,
     since: Instant,
+    /// The session hello on this link has completed.
+    proved: bool,
     revoked: Option<Refusal>,
 }
 
@@ -264,6 +277,13 @@ impl Permit {
         self.advance(Stage::Handshaking, Stage::Unclaimed, now)
     }
 
+    /// The session's hello on this link has completed (the peer presented its key and signed the
+    /// session id): the link keeps its unclaimed slot until [`Bounds::unclaimed_ttl`] rather than
+    /// [`Bounds::hello_timeout`].
+    pub fn proved(&self) {
+        self.state().proved = true;
+    }
+
     /// The request this link serves has been claimed (the caller checked the chain): the link
     /// leaves the unclaimed pool and its source's count, and no longer expires.
     pub fn claimed(&self, now: Instant) -> Result<(), Refusal> {
@@ -279,7 +299,7 @@ impl Permit {
         s.revoked.is_some()
             || match s.stage {
                 Stage::Handshaking => now.saturating_duration_since(s.since) >= g.bounds.handshake_timeout,
-                Stage::Unclaimed => now.saturating_duration_since(s.since) >= g.bounds.unclaimed_ttl,
+                Stage::Unclaimed => now.saturating_duration_since(s.since) >= if s.proved { g.bounds.unclaimed_ttl } else { g.bounds.hello_timeout },
                 Stage::Claimed => false,
             }
     }
@@ -337,6 +357,12 @@ mod tests {
         assert!(!p.expired(t + Duration::from_secs(9)));
         assert!(p.expired(t + Duration::from_secs(10)));
         p.opened(t).unwrap();
+        // Opened, with no session hello: the slot goes at the hello timeout.
+        assert!(!p.expired(t + Duration::from_secs(9)));
+        assert!(p.expired(t + Duration::from_secs(10)));
+        // Proved: it stays until the unclaimed TTL.
+        p.proved();
+        assert!(!p.expired(t + Duration::from_secs(299)));
         assert!(p.expired(t + Duration::from_secs(300)));
         p.claimed(t).unwrap();
         assert!(!p.expired(t + Duration::from_secs(100_000)));

@@ -35,7 +35,8 @@ use std::net::SocketAddr;
 pub struct Accepted {
     /// The connection as a byte stream; it holds `permit` while it lives.
     pub link: Box<dyn Link>,
-    /// The connection's admission slot: call [`Permit::claimed`] once the request is claimed.
+    /// The connection's admission slot: call [`Permit::proved`] once the session hello on `link`
+    /// completes, and [`Permit::claimed`] once the request is claimed.
     pub permit: Permit,
     /// The browser's address as this host saw it.
     pub peer: SocketAddr,

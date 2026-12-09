@@ -230,6 +230,9 @@ impl QuorumSeat {
     }
 }
 
+/// How long a connection may take to send its first 20 bytes.
+pub const PEEK_DEADLINE: Duration = Duration::from_secs(10);
+
 /// Which protocol a connection's first frame names (without consuming it).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Hello {
@@ -238,12 +241,23 @@ pub enum Hello {
     Join,
 }
 
-/// Peek at a connection's first frame.
+/// Peek at a connection's first frame, waiting at most [`PEEK_DEADLINE`] for it, silent or not.
 pub fn peek_hello(s: &TcpStream) -> Result<Hello> {
+    peek_hello_within(s, PEEK_DEADLINE)
+}
+
+/// [`peek_hello`] waiting at most `within` (and never more than [`PEEK_DEADLINE`]). The socket's
+/// read timeout is left set; the hello that follows sets its own.
+pub fn peek_hello_within(s: &TcpStream, within: Duration) -> Result<Hello> {
     let mut b = [0u8; 20];
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + within.min(PEEK_DEADLINE);
     loop {
-        let got = s.peek(&mut b).map_err(|_| MpcError::PeerAborted)?;
+        let left = deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()).ok_or(MpcError::Malformed("hello"))?;
+        s.set_read_timeout(Some(left)).map_err(|_| MpcError::PeerAborted)?;
+        let got = s.peek(&mut b).map_err(|e| match e.kind() {
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => MpcError::Malformed("hello"),
+            _ => MpcError::PeerAborted,
+        })?;
         if got == 0 {
             return Err(MpcError::PeerAborted);
         }
@@ -263,14 +277,14 @@ pub fn peek_hello(s: &TcpStream) -> Result<Hello> {
 }
 
 /// A seat joining a session of this seat: hand the connection to it.
-pub fn serve_join(mut stream: TcpStream, quorum: &QuorumSeat) -> Result<()> {
-    stream.set_read_timeout(Some(Duration::from_secs(10))).map_err(|_| MpcError::PeerAborted)?;
-    if read_block(&mut stream, 64)? != MAGIC_JOIN {
+pub fn serve_join(stream: TcpStream, quorum: &QuorumSeat) -> Result<()> {
+    let mut hello = crate::remote::Hello::new(stream, Some(Duration::from_secs(10)));
+    if read_block(&mut hello, 64)? != MAGIC_JOIN {
         return Err(MpcError::Malformed("join"));
     }
-    let sid: [u8; 32] = read_block(&mut stream, 32)?.try_into().map_err(|_| MpcError::Malformed("join"))?;
-    let from = usize::from(*read_block(&mut stream, 1)?.first().ok_or(MpcError::Malformed("join"))?);
-    stream.set_read_timeout(None).map_err(|_| MpcError::PeerAborted)?;
+    let sid: [u8; 32] = read_block(&mut hello, 32)?.try_into().map_err(|_| MpcError::Malformed("join"))?;
+    let from = usize::from(*read_block(&mut hello, 1)?.first().ok_or(MpcError::Malformed("join"))?);
+    let stream = hello.done().map_err(|_| MpcError::PeerAborted)?;
     let mut j = quorum.joins.lock().map_err(|_| MpcError::Protocol("join registry"))?;
     if let Some(tx) = j.waiting.get(&sid) {
         return tx.send((from, stream)).map_err(|_| MpcError::PeerAborted);
@@ -284,11 +298,11 @@ pub fn serve_join(mut stream: TcpStream, quorum: &QuorumSeat) -> Result<()> {
 }
 
 /// Seat `j`'s side of a quorum session on `stream` (the prover's hello), under `daemon`.
-pub fn serve_seat(mut stream: TcpStream, notary: &NotaryConfig, daemon: &DaemonConfig, mut hook: impl FnMut(&Phase)) -> Result<NotaryReport> {
+pub fn serve_seat(stream: TcpStream, notary: &NotaryConfig, daemon: &DaemonConfig, mut hook: impl FnMut(&Phase)) -> Result<NotaryReport> {
     let quorum = daemon.quorum.clone().ok_or(MpcError::Refused("this notary is not a quorum seat"))?;
     let roster = &quorum.roster;
-    let t = Some(daemon.deadlines.hello);
-    stream.set_read_timeout(t).and_then(|()| stream.set_write_timeout(t)).map_err(|_| MpcError::PeerAborted)?;
+    // The prover's whole hello within the hello deadline, not each read within it.
+    let mut stream = crate::remote::Hello::new(stream, Some(daemon.deadlines.hello));
     if read_block(&mut stream, 64).ok().as_deref() != Some(&MAGIC_QUORUM[..]) {
         refuse(&mut stream, b"unknown hello");
         return Err(MpcError::Refused(refusal_reason(b"unknown hello")));
@@ -347,7 +361,8 @@ pub fn serve_seat(mut stream: TcpStream, notary: &NotaryConfig, daemon: &DaemonC
             return Err(MpcError::Refused(why));
         }
     };
-    let (local, prover) = (stream.local_addr().map_err(|_| MpcError::PeerAborted)?.ip(), stream.peer_addr().map_err(|_| MpcError::PeerAborted)?.ip());
+    let (local, prover) =
+        (stream.conn.local_addr().map_err(|_| MpcError::PeerAborted)?.ip(), stream.conn.peer_addr().map_err(|_| MpcError::PeerAborted)?.ip());
     // Register for the joins of the lower seats before anyone can dial.
     let (tx, rx): (Sender<(usize, TcpStream)>, Receiver<(usize, TcpStream)>) = channel();
     quorum.register(sid, tx)?;
@@ -370,8 +385,7 @@ pub fn serve_seat(mut stream: TcpStream, notary: &NotaryConfig, daemon: &DaemonC
             }
             links[from] = Some(s);
         }
-        stream.set_read_timeout(None).and_then(|()| stream.set_write_timeout(None)).map_err(|_| MpcError::PeerAborted)?;
-        links[0] = Some(stream);
+        links[0] = Some(stream.done().map_err(|_| MpcError::PeerAborted)?);
         Ok(links)
     })();
     quorum.unregister(&sid);

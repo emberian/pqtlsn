@@ -44,6 +44,9 @@ fn direct_link_carries_megabytes_both_ways_in_order() {
     let (d2, u2) = (down.clone(), up.clone());
     let prover = std::thread::spawn(move || {
         let mut a = ep.accept(Duration::from_secs(10)).expect("a browser link");
+        // A session would complete its hello first; this link carries raw bytes for longer than
+        // the hello timeout may allow an unproved link on a slow machine.
+        a.permit.proved();
         assert!(a.remote_certhash.as_ref().is_some_and(|h| h.len() == 32));
         // Odd write sizes: message boundaries mean nothing.
         for c in d2.chunks(100_003) {
@@ -80,4 +83,20 @@ fn a_source_gets_one_unclaimed_link_and_a_dropped_link_frees_it() {
     let _second = dial_direct(&reg, "127.0.0.1:0".parse().unwrap(), Duration::from_secs(10)).unwrap();
     let _b = ep.accept(Duration::from_secs(5)).expect("second link after the claim");
     drop(first);
+}
+
+/// A claimed link stays open past the admission's hello timeout at both ends: the endpoint's
+/// (claimed) and the dialer's own, which no stranger's admission governs.
+#[test]
+fn a_claimed_link_outlives_the_hello_timeout_at_both_ends() {
+    let ep = endpoint(Bounds::default());
+    let reg = ep.registration();
+    let mut b = dial_direct(&reg, "127.0.0.1:0".parse().unwrap(), Duration::from_secs(10)).unwrap();
+    let mut a = ep.accept(Duration::from_secs(5)).expect("a link");
+    a.permit.claimed(std::time::Instant::now()).unwrap();
+    std::thread::sleep(Bounds::default().hello_timeout + Duration::from_secs(1));
+    a.link.send(b"after").unwrap();
+    assert_eq!(read_exact(b.as_mut(), 5), b"after");
+    b.send(b"back").unwrap();
+    assert_eq!(read_exact(a.link.as_mut(), 4), b"back");
 }
