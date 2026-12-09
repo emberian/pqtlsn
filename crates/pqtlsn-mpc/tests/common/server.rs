@@ -450,7 +450,15 @@ fn issue_ticket(
 }
 
 /// The resumed connection.
-fn resume(s: &mut TcpStream, group: NamedGroup, suite: CipherSuite, fault: ResumeFault, t: &(Vec<u8>, Vec<u8>), prg: &mut Prg, r: &mut Resumed) -> std::io::Result<()> {
+fn resume(
+    s: &mut TcpStream,
+    group: NamedGroup,
+    suite: CipherSuite,
+    fault: ResumeFault,
+    t: &(Vec<u8>, Vec<u8>),
+    prg: &mut Prg,
+    r: &mut Resumed,
+) -> std::io::Result<()> {
     let alg = suite.hash();
     let (ticket, psk) = t;
     let (_, ch) = read_record(s)?;

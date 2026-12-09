@@ -723,7 +723,8 @@ mod tests {
         let offer = PskOffer { identity: vec![0xab; 100], obfuscated_age: 0x1234_5678 };
         let bk = [7u8; 32];
         let build = |random: &[u8; 32]| {
-            build_resumption_client_hello("host.test", NamedGroup::MlKem1024, &SHARE, random, &[2; 32], &[b"http/1.1".to_vec()], suite, &offer, &bk).unwrap()
+            build_resumption_client_hello("host.test", NamedGroup::MlKem1024, &SHARE, random, &[2; 32], &[b"http/1.1".to_vec()], suite, &offer, &bk)
+                .unwrap()
         };
         let ch = build(&[1; 32]);
         let (n, binders) = binder_prefix(&ch).unwrap();

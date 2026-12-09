@@ -17,8 +17,7 @@ use pqtlsn_mpc::resumption::Cheat;
 use pqtlsn_mpc::session::{Config, Engine, Mode};
 use pqtlsn_mpc::{ClearEngine, Receipt, Session};
 
-const REQUEST: &[u8] =
-    b"GET /balance HTTP/1.1\r\nHost: notary.test\r\nAuthorization: Bearer s3cr3t-t0k3n-xyz\r\nConnection: close\r\n\r\n";
+const REQUEST: &[u8] = b"GET /balance HTTP/1.1\r\nHost: notary.test\r\nAuthorization: Bearer s3cr3t-t0k3n-xyz\r\nConnection: close\r\n\r\n";
 
 fn bearer_range() -> std::ops::Range<usize> {
     let start = REQUEST.windows(7).position(|w| w == b"Bearer ").unwrap() + 7;

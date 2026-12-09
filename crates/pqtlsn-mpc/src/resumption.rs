@@ -620,34 +620,17 @@ pub fn fetch_ticket(wire: &mut dyn RecordWire, group: NamedGroup, suite: CipherS
     let mut transcript = verified.transcript;
     transcript.extend_from_slice(&fin);
     let rms = Zeroizing::new(tls13::resumption_master_secret(alg, &ms, &alg.hash(&transcript)));
-    // Post-handshake messages under SATS_0 until a NewSessionTicket.
+    // Post-handshake messages under SATS_0, up to TICKET_RECORDS records, until a NewSessionTicket.
     let keys = RecordKeys::new(suite, &sats);
     let mut post = HandshakeReassembler::default();
     post.push(&verified.trailing_handshake);
     let mut seq = 0u64;
-    for _ in 0..=TICKET_RECORDS {
-        while let Some(m) = post.pop() {
-            if m[0] == HS_NEW_SESSION_TICKET {
-                let t = parse_new_session_ticket_body(parse_handshake_message(&m, HS_NEW_SESSION_TICKET).map_err(tls)?).map_err(tls)?;
-                let received = Instant::now();
-                let psk = Zeroizing::new(tls13::resumption_psk(alg, &rms, &t.nonce));
-                let close = RecordKeys::new(suite, &cats).seal(0, CONTENT_ALERT, &[1, 0]).map_err(tls)?;
-                wire.send(&close.encode())?;
-                let digest = cert_chain_digest(&verified.certificate_chain);
-                return Ok(Ticket {
-                    server_name: policy.server_name.clone(),
-                    group,
-                    suite,
-                    identity: t.ticket,
-                    age_add: t.age_add,
-                    lifetime: t.lifetime,
-                    received,
-                    psk,
-                    certificate_chain: verified.certificate_chain,
-                    cert_digest: digest,
-                });
-            }
-            return Err(MpcError::Refused("a post-handshake message other than NewSessionTicket came first"));
+    let message = loop {
+        if let Some(m) = post.pop() {
+            break m;
+        }
+        if seq as usize >= TICKET_RECORDS {
+            return Err(MpcError::Refused("the server sent no ticket"));
         }
         let r = wire.record()?;
         if r.header.content_type != CONTENT_APPLICATION_DATA {
@@ -659,8 +642,28 @@ pub fn fetch_ticket(wire: &mut dyn RecordWire, group: NamedGroup, suite: CipherS
             return Err(MpcError::Refused("the server sent no ticket"));
         }
         post.push(&content);
+    };
+    if message[0] != HS_NEW_SESSION_TICKET {
+        return Err(MpcError::Refused("a post-handshake message other than NewSessionTicket came first"));
     }
-    Err(MpcError::Refused("the server sent no ticket"))
+    let t = parse_new_session_ticket_body(parse_handshake_message(&message, HS_NEW_SESSION_TICKET).map_err(tls)?).map_err(tls)?;
+    let received = Instant::now();
+    let psk = Zeroizing::new(tls13::resumption_psk(alg, &rms, &t.nonce));
+    let close = RecordKeys::new(suite, &cats).seal(0, CONTENT_ALERT, &[1, 0]).map_err(tls)?;
+    wire.send(&close.encode())?;
+    let digest = cert_chain_digest(&verified.certificate_chain);
+    Ok(Ticket {
+        server_name: policy.server_name.clone(),
+        group,
+        suite,
+        identity: t.ticket,
+        age_add: t.age_add,
+        lifetime: t.lifetime,
+        received,
+        psk,
+        certificate_chain: verified.certificate_chain,
+        cert_digest: digest,
+    })
 }
 
 /// Authenticated bits one session of this engine consumes (no AND triples: garble-then-prove),
@@ -823,7 +826,12 @@ pub(crate) fn garble_ahead(p: &mut crate::session::SessionParty) -> Result<()> {
     Ok(())
 }
 
-fn run(p: &mut crate::session::SessionParty, id: Option<[u8; 32]>, build: impl FnOnce(&Config) -> Stage, inputs: &[u8]) -> Result<crate::garble::StageResult> {
+fn run(
+    p: &mut crate::session::SessionParty,
+    id: Option<[u8; 32]>,
+    build: impl FnOnce(&Config) -> Stage,
+    inputs: &[u8],
+) -> Result<crate::garble::StageResult> {
     let cfg = p.cfg;
     let g = p.gtp.as_mut().ok_or(MpcError::Protocol("the resumption engine runs on garble-then-prove"))?;
     match id {
@@ -1109,7 +1117,13 @@ mod tests {
             Ok(out.outputs[0].clone().map(|b| bytes_of(&b)).unwrap_or_default())
         }))
         .unwrap();
-        let proof = run_all(&mut ps, |p| if p.party.me() == PROVER { p.gtp.prover_prove(&mut p.party) } else { p.gtp.notary_reveal_and_verify(&mut p.party, true) });
+        let proof = run_all(&mut ps, |p| {
+            if p.party.me() == PROVER {
+                p.gtp.prover_prove(&mut p.party)
+            } else {
+                p.gtp.notary_reveal_and_verify(&mut p.party, true)
+            }
+        });
         (got[PROVER].clone(), proof)
     }
 
