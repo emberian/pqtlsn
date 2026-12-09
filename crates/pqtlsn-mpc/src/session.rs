@@ -86,11 +86,25 @@ impl Mode {
     }
 }
 
+/// How the garbled stages are computed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Engine {
+    /// Multi-party authenticated garbling ([`crate::garble`]): actively secure with abort for any
+    /// number of seats; no party can read anything before the release. Peek resistant.
+    Authenticated,
+    /// Garble-then-prove ([`crate::gtp`]), two parties only: the prover garbles, the notary
+    /// evaluates, and the notary signs only after a zero-knowledge proof of everything it decoded.
+    /// No forged receipt, but a cheating prover can learn the keys before the response commitment
+    /// (it then gets no receipt): not peek resistant.
+    Asymmetric,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
     pub group: NamedGroup,
     pub suite: CipherSuite,
     pub mode: Mode,
+    pub engine: Engine,
     /// Run every link inside an ML-KEM-1024 / ML-DSA-87 authenticated encrypted channel.
     pub seal_links: bool,
     /// Size the offline preprocessing for request records up to this many plaintext bytes.
@@ -100,7 +114,7 @@ pub struct Config {
 impl Config {
     #[must_use]
     pub const fn new(group: NamedGroup, suite: CipherSuite, mode: Mode) -> Self {
-        Self { group, suite, mode, seal_links: true, max_request_len: 256 }
+        Self { group, suite, mode, engine: Engine::Authenticated, seal_links: true, max_request_len: 256 }
     }
 
     fn params(&self) -> Params {
@@ -475,6 +489,8 @@ pub struct SessionParty {
     pub(crate) share_commitments: Option<Vec<[u8; 32]>>,
     pub(crate) signed_statement: Option<Vec<u8>>,
     pub(crate) released: bool,
+    /// The asymmetric engine's state; `None` under [`Engine::Authenticated`].
+    pub gtp: Option<crate::gtp::Gtp>,
 }
 
 impl AsParty for SessionParty {
@@ -507,13 +523,21 @@ pub fn preprocessing_budget(cfg: &Config) -> (usize, usize) {
         tag_stage(cfg, &[0; 128], 0, &[]),
     ];
     let request_supported = cfg.suite == CipherSuite::ChaCha20Poly1305Sha256;
+    let asymmetric = cfg.engine == Engine::Asymmetric;
     let (mut abits, mut triples) = (0usize, 0usize);
     for (i, s) in stages.iter().enumerate() {
         if i >= 2 && !request_supported {
             continue;
         }
-        triples += s.circuit.ands;
-        abits += s.circuit.ands + s.circuit.inputs.len() - s.circuit.carried();
+        if asymmetric {
+            abits += crate::gtp::abits_for(s);
+        } else {
+            triples += s.circuit.ands;
+            abits += s.circuit.ands + s.circuit.inputs.len() - s.circuit.carried();
+        }
+    }
+    if asymmetric {
+        abits += crate::quicksilver::MASK_BITS;
     }
     if cfg.group.has_x25519() {
         abits += 255 * (4 * (n - 1) - 1);
@@ -522,7 +546,8 @@ pub fn preprocessing_budget(cfg: &Config) -> (usize, usize) {
         let poly_blocks = 2 + (cfg.max_request_len + 1).div_ceil(16);
         abits += 130 * (poly_blocks - 1);
     }
-    (abits + abits / 50 + 1024, triples + triples / 50 + 512)
+    let triples = if asymmetric { 0 } else { triples + triples / 50 + 512 };
+    (abits + abits / 50 + 1024, triples)
 }
 
 impl SessionParty {
@@ -540,6 +565,20 @@ impl SessionParty {
         let batch = self.party.triple_batch;
         self.party.ensure_triples(triples, batch)?;
         self.party.ensure_abits(abits)
+    }
+
+    /// The statement this seat signed, if any.
+    #[must_use]
+    pub fn signed_statement(&self) -> Option<&[u8]> {
+        self.signed_statement.as_deref()
+    }
+
+    /// One garbled stage under the configured [`Engine`].
+    fn run_stage(&mut self, stage: &Stage, inputs: &[u8]) -> Result<crate::garble::StageResult> {
+        match self.gtp.as_mut() {
+            Some(g) => g.run_stage(&mut self.party, stage, inputs),
+            None => self.party.run_stage(stage, inputs),
+        }
     }
 
     /// Distributed key generation; returns the client `key_share`. Four rounds.
@@ -695,7 +734,7 @@ impl SessionParty {
             inputs.extend((0..255).map(|i| u8::from(share.bit(i))));
         }
         let stage = handshake_stage(&cfg, &self.ek_hash, &server_share, &hello_hash);
-        let out = self.party.run_stage(&stage, &inputs)?;
+        let out = self.run_stage(&stage, &inputs)?;
         inputs.zeroize();
         let hl = cfg.suite.hash().out_len();
         let (secrets, master) = out.kept.split_at(16 * hl);
@@ -735,7 +774,7 @@ impl SessionParty {
             rest = &rest[4 + len..];
         }
         let flight_digest = sha3_256(&flight);
-        let opened = self.party.run_stage(&open_stage(&cfg, "handshake-secrets", &hs, &flight_digest), &[])?;
+        let opened = self.run_stage(&open_stage(&cfg, "handshake-secrets", &hs, &flight_digest), &[])?;
         let secrets = from_bits(opened.outputs[0].as_ref().expect("public output"));
         let hl = cfg.suite.hash().out_len();
         let (chts, shts) = secrets.split_at(hl);
@@ -783,7 +822,7 @@ impl SessionParty {
         let stage = application_stage(&cfg, &master, &handshake_hash);
         let (me, seats, t) = (self.party.me(), cfg.mode.seats(), cfg.mode.threshold());
         let mut mine = self.party.prg.bytes(if me == 0 { hl } else { (t - 1) * hl });
-        let out = self.party.run_stage(&stage, &to_bits(&mine))?;
+        let out = self.run_stage(&stage, &to_bits(&mine))?;
         self.client_keys = Some(out.kept);
         let sid = self.party.sid;
         if me == 0 {
@@ -838,7 +877,7 @@ impl SessionParty {
             None => inner.iter().zip(&flags).filter(|(_, f)| **f).flat_map(|(b, _)| to_bits(&[*b])).collect(),
             Some(a) => fe1305_bits(a),
         };
-        let out = self.party.run_stage(&stage, &inputs)?;
+        let out = self.run_stage(&stage, &inputs)?;
         let ct = from_bits(out.outputs[0].as_ref().expect("public ciphertext"));
         let r_share = match my_r {
             Some(a) => a,
@@ -864,7 +903,7 @@ impl SessionParty {
         for (i, c) in blocks.iter().enumerate() {
             acc = acc.add(&c.mul(&powers[k - 1 - i]));
         }
-        let tag_out = self.party.run_stage(&tag_stage(&cfg, &out.kept, self.seq, &ct), &fe1305_bits(&acc))?;
+        let tag_out = self.run_stage(&tag_stage(&cfg, &out.kept, self.seq, &ct), &fe1305_bits(&acc))?;
         let tag = from_bits(tag_out.outputs[0].as_ref().expect("public tag"));
         let mut record = aad.to_vec();
         record.extend_from_slice(&ct);
@@ -925,6 +964,9 @@ impl Session {
         if 2 * t <= seats {
             return Err(MpcError::Protocol("threshold must satisfy 2t > N so that any two quorums share a seat"));
         }
+        if cfg.engine == Engine::Asymmetric && cfg.mode != Mode::TwoParty {
+            return Err(MpcError::Protocol("the asymmetric engine serves the two-party mode only"));
+        }
         let (parties, stats) = local_parties(n);
         let identities: Vec<mldsa::SigningKey> = (0..n).map(|_| mldsa::SigningKey::generate(&mut Prg::from_os())).collect();
         let roster: Vec<Vec<u8>> = identities.iter().map(mldsa::SigningKey::public_key).collect();
@@ -932,6 +974,10 @@ impl Session {
             .into_iter()
             .zip(identities)
             .map(|(mut party, identity)| {
+                if cfg.engine == Engine::Asymmetric && party.me() == 0 {
+                    // The prover garbles with half-gates: point and permute needs lsb(Delta) = 1.
+                    party.pre.delta |= 1;
+                }
                 party.triple_batch = match n {
                     2 => 1 << 20,
                     3 => 1 << 18,
@@ -961,6 +1007,7 @@ impl Session {
                     share_commitments: None,
                     signed_statement: None,
                     released: false,
+                    gtp: (cfg.engine == Engine::Asymmetric).then(crate::gtp::Gtp::new),
                 }
             })
             .collect();
@@ -1012,12 +1059,13 @@ impl Session {
     #[must_use]
     pub fn report(&self) -> String {
         let mut s = format!(
-            "group 0x{:04x} suite 0x{:04x} parties {} (seats {}, threshold {}) sealed links: {}\n",
+            "group 0x{:04x} suite 0x{:04x} parties {} (seats {}, threshold {}) engine {:?} sealed links: {}\n",
             self.cfg.group.id(),
             self.cfg.suite.id(),
             self.cfg.mode.parties(),
             self.cfg.mode.seats(),
             self.cfg.mode.threshold(),
+            self.cfg.engine,
             self.cfg.seal_links
         );
         s.push_str("  phase               wall ms        bytes   rounds\n");

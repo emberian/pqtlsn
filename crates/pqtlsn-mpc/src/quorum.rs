@@ -204,6 +204,11 @@ impl SessionParty {
         if self.party.me() == 0 {
             let message = signed_message(&sid, seats, t, &commitments, statement);
             self.party.net.send_all(&statement.to_bytes())?;
+            // Asymmetric engine: the seat opens its inputs only for a statement it accepts, and
+            // signs only after the proof of every garbled stage verifies.
+            if let Some(g) = self.gtp.as_mut() {
+                g.prover_prove(&mut self.party)?;
+            }
             let replies = self.party.net.recv_all()?;
             let mut receipts = Vec::new();
             for seat in 0..seats {
@@ -277,6 +282,11 @@ impl SessionParty {
                         && self.party.fault != Fault::RefuseToSign
                 }
                 Err(_) => false,
+            };
+            // The statement fixes the response commitment, so the inputs can be opened now.
+            let acceptable = match self.gtp.as_mut() {
+                Some(g) => g.notary_reveal_and_verify(&mut self.party, acceptable)?,
+                None => acceptable,
             };
             let message = acceptable
                 .then(|| Statement::from_bytes(&stmt_bytes).map(|s| signed_message(&sid, seats, t, &commitments, &s)))

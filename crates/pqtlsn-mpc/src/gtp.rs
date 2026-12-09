@@ -308,6 +308,9 @@ impl Gtp {
         if self.phase != Phase::Session {
             return Err(MpcError::Protocol("the notary's inputs were already revealed"));
         }
+        if me == PROVER && party.pre.delta & 1 == 0 {
+            return Err(MpcError::Protocol("the garbler's Delta needs lsb 1; set it before setup_ot"));
+        }
         let c = &stage.circuit;
         let nw = c.wires as usize;
         if my_inputs.len() != c.inputs_of(me) || stage.carried.len() != c.carried() {
@@ -819,7 +822,13 @@ mod tests {
 
     fn pair() -> Vec<Two> {
         let (parties, _) = local_parties(2);
-        let mut ps: Vec<Two> = parties.into_iter().map(|party| Two { party, gtp: Gtp::new() }).collect();
+        let mut ps: Vec<Two> = parties
+            .into_iter()
+            .map(|mut party| {
+                party.pre.delta |= u128::from(party.me() == PROVER);
+                Two { party, gtp: Gtp::new() }
+            })
+            .collect();
         all_ok(run_all(&mut ps, |p| p.party.setup_ot())).unwrap();
         ps
     }

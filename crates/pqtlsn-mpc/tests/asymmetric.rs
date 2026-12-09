@@ -113,6 +113,9 @@ fn run(f: &Fixture, asymmetric: bool) -> (Vec<Seat>, Outcome) {
         .into_iter()
         .map(|mut party| {
             party.triple_batch = 1 << 20;
+            if asymmetric && party.me() == PROVER {
+                party.pre.delta |= 1;
+            }
             Seat { party, engine: if asymmetric { Engine::Asymmetric(Gtp::new()) } else { Engine::Authenticated } }
         })
         .collect();
@@ -201,4 +204,93 @@ fn same_inputs_same_outputs_across_engines_and_native() {
     assert_eq!(asym.chts_shts, auth.chts_shts);
     assert_eq!(asym.sats_share, auth.sats_share);
     assert_eq!(asym.ciphertext, auth.ciphertext);
+}
+
+// ---------------------------------------------------------------------------------------------
+// End to end: a TLS 1.3 server over a real socket, driven by `notarize`.
+// ---------------------------------------------------------------------------------------------
+
+use common::server::{ServerFault, RESPONSE};
+use common::{run_against_test_server, serial, test_pki};
+use pqtlsn_mpc::error::{Check, MpcError};
+use pqtlsn_mpc::gtp::GtpFault;
+use pqtlsn_mpc::quorum::verify_release;
+use pqtlsn_mpc::session::{Engine as SessionEngine, Session};
+
+fn asymmetric(group: NamedGroup) -> Config {
+    let mut cfg = Config::new(group, CipherSuite::ChaCha20Poly1305Sha256, Mode::TwoParty);
+    cfg.engine = SessionEngine::Asymmetric;
+    cfg
+}
+
+fn asymmetric_session(group: NamedGroup) {
+    let _g = serial();
+    let (pki, policy) = test_pki();
+    let mut session = Session::new(asymmetric(group), policy).unwrap();
+    let (r, seen) = run_against_test_server(&mut session, pki, ServerFault::None, REQUEST, &[bearer_range()]);
+    let n = r.unwrap();
+    assert!(seen.client_finished_ok);
+    assert_eq!(seen.request, REQUEST, "the server decrypted the request the garbled stage encrypted");
+    assert_eq!(n.release.server_application_traffic_secret, seen.sats);
+    assert_eq!(n.response_plaintext, RESPONSE);
+    verify_release(&session.seat_keys(), 1, &n.release).unwrap();
+    assert!(session.parties[NOTARY].gtp.as_ref().unwrap().proven(), "the notary signed after the proof");
+    assert!(session.key_consumed_everywhere());
+    assert_eq!(session.pool().1, 0, "no AND triples");
+    println!("{}", session.report());
+}
+
+#[test]
+fn asymmetric_mlkem1024_session() {
+    asymmetric_session(NamedGroup::MlKem1024);
+}
+
+#[test]
+fn asymmetric_x25519mlkem768_session() {
+    asymmetric_session(NamedGroup::X25519MlKem768);
+}
+
+/// Stage indices of a session with one request: handshake, open, application keys, request, tag.
+const REQUEST_STAGE: usize = 3;
+
+/// A session that completes on the wire (the server accepts the request and answers) but whose
+/// prover cheated in a way only the proof sees: the notary refuses to sign and nothing is released.
+fn refused_after_the_session(fault: GtpFault, stage: usize) {
+    let _g = serial();
+    let (pki, policy) = test_pki();
+    let mut session = Session::new(asymmetric(NamedGroup::MlKem1024), policy).unwrap();
+    let g = session.parties[PROVER].gtp.as_mut().unwrap();
+    g.fault = fault;
+    g.fault_stage = stage;
+    let (r, seen) = run_against_test_server(&mut session, pki, ServerFault::None, REQUEST, &[bearer_range()]);
+    assert_eq!(seen.request, REQUEST, "{fault:?}: the TLS session itself succeeded");
+    assert!(r.is_err(), "{fault:?}: no receipt");
+    assert_eq!(session.last_errors[NOTARY], Some(MpcError::Cheat { check: Check::Proof, peer: Some(PROVER) }), "{fault:?}");
+    assert!(!session.parties[NOTARY].gtp.as_ref().unwrap().proven());
+    assert!(session.parties[NOTARY].signed_statement().is_none(), "{fault:?}: nothing signed");
+}
+
+/// The prover commits to a pad other than the decoding bit of its private Poly1305 share: the
+/// channel through which a cheating garbler could read a secret.
+#[test]
+fn asymmetric_prover_with_a_wrong_pad_gets_no_receipt() {
+    refused_after_the_session(GtpFault::WrongPad, REQUEST_STAGE);
+}
+
+#[test]
+fn asymmetric_prover_with_a_false_proof_gets_no_receipt() {
+    refused_after_the_session(GtpFault::ProofD, 0);
+}
+
+/// A notary that opens inputs other than the ones it evaluated with is caught by the prover,
+/// which then refuses to prove; nothing is signed.
+#[test]
+fn asymmetric_notary_opening_a_wrong_share_is_refused() {
+    let _g = serial();
+    let (pki, policy) = test_pki();
+    let mut session = Session::new(asymmetric(NamedGroup::MlKem1024), policy).unwrap();
+    session.parties[NOTARY].gtp.as_mut().unwrap().fault = GtpFault::NotaryWrongReveal;
+    let (r, _) = run_against_test_server(&mut session, pki, ServerFault::None, REQUEST, &[bearer_range()]);
+    assert!(r.is_err());
+    assert_eq!(session.last_errors[PROVER], Some(MpcError::Cheat { check: Check::Label, peer: Some(NOTARY) }));
 }
