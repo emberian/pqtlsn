@@ -13,9 +13,15 @@
 //!   u8, fee u64, bond u64, deadline_slots u64, claim_window u64, admin (32), url_len u16, url,
 //!   query}` `[authority s w, consumer w, system, program_data]`, `authority` the consumer program's
 //!   upgrade authority (named by its ProgramData account);
-//! * 1 `Ask {nonce u64}` `[admin s w, consumer, request w, escrow w, server, seat_set,
-//!   consumer_token w, mint, token_program, system, sol_program, sol_config]`;
-//! * 2 `Use {nonce u64}` `[consumer w, request]`.
+//! * 1 `Ask {nonce u64}` `[admin s w, consumer, request w, escrow w, server, seat_set w,
+//!   consumer_token w, mint, token_program, system, sol_program, sol_config]`: the admin pays the
+//!   request's rent;
+//! * 2 `Use {nonce u64}` `[consumer w, request]`;
+//! * 3 `Close {}` `[admin s, consumer, request w, escrow w, consumer_token w, mint,
+//!   token_program, payer w, sol_program]`: once the request settled (and its answer was used, if
+//!   it had one), the admin closes it by CPI with the consumer's PDA as the requester; what the
+//!   escrow still holds goes to the consumer's token account, the rent to `payer`, the account that
+//!   paid it when the request was asked.
 #![cfg_attr(target_os = "solana", no_std)]
 
 /// Consumer account layout.
@@ -110,6 +116,7 @@ mod program {
             0 => init(id, a, d),
             1 => ask(id, a, d),
             2 => use_answer(id, a, d),
+            3 => close(id, a, d),
             _ => Err(BAD),
         }
     }
@@ -224,7 +231,7 @@ mod program {
             InstructionAccount::writable(request.address()),
             InstructionAccount::writable(escrow.address()),
             InstructionAccount::readonly(server.address()),
-            InstructionAccount::readonly(seat_set.address()),
+            InstructionAccount::writable(seat_set.address()),
             InstructionAccount::writable(token_acc.address()),
             InstructionAccount::readonly(mint.address()),
             InstructionAccount::readonly(token.address()),
@@ -239,6 +246,43 @@ mod program {
             &[&*admin, &*consumer, &*request, &*escrow, &*server, &*seat_set, &*token_acc, &*mint, &*token, &*system, &*sol_config],
             &[Signer::from(&seeds)],
         )
+    }
+
+    /// The admin closes a settled request of this consumer: the sol-pqtlsn program checks that it
+    /// settled, that `payer` is the account that paid its rent, and that the token account is the
+    /// consumer's.
+    fn close(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
+        let [admin, consumer, request, escrow, token_acc, mint, token, payer, sol] = a else {
+            return Err(ProgramError::NotEnoughAccountKeys);
+        };
+        consumer_ok(id, consumer)?;
+        if !d.is_empty() {
+            return Err(BAD);
+        }
+        let bump = {
+            let c = consumer.try_borrow()?;
+            if !admin.is_signer() || c[L::ADMIN..L::ADMIN + 32] != *admin.address().as_array() {
+                return Err(ProgramError::MissingRequiredSignature);
+            }
+            if sol.address().as_array() != &arr::<32>(&c, L::SOL_PROGRAM)? {
+                return Err(ProgramError::IncorrectProgramId);
+            }
+            c[L::BUMP]
+        };
+        let metas = [
+            InstructionAccount::readonly_signer(consumer.address()),
+            InstructionAccount::writable(request.address()),
+            InstructionAccount::writable(escrow.address()),
+            InstructionAccount::writable(token_acc.address()),
+            InstructionAccount::readonly(mint.address()),
+            InstructionAccount::readonly(token.address()),
+            InstructionAccount::writable(payer.address()),
+        ];
+        let data = [ix::CLOSE_REQUEST];
+        let view = InstructionView { program_id: sol.address(), data: &data, accounts: &metas };
+        let b = [bump];
+        let seeds = [Seed::from(L::SEED), Seed::from(&b)];
+        invoke_signed(&view, &[&*consumer, &*request, &*escrow, &*token_acc, &*mint, &*token, &*payer], &[Signer::from(&seeds)])
     }
 
     fn use_answer(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {

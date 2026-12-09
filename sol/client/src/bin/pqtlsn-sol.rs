@@ -7,9 +7,8 @@
 //! stored commitment (`pqtlsn_sol_wire::release::SeatRelease`); the seat posts it itself.
 //!
 //! ```text
-//! pqtlsn-sol init-config     --rpc URL --program ID --keypair FILE --treasury ADDR [--seats-bps N --burn-bps N
-//!                            --treasury-bps N --opener-reward N --server-fee N]
-//! pqtlsn-sol register-server --rpc URL --program ID --keypair FILE --token ADDR --treasury ADDR --name HOST --spki HEX
+//! pqtlsn-sol init-config     --rpc URL --program ID --keypair FILE [--seats-bps N --burn-bps N --opener-reward N]
+//! pqtlsn-sol register-server --rpc URL --program ID --keypair FILE --name HOST --spki HEX
 //! pqtlsn-sol create-seat-set --rpc URL --program ID --keypair FILE --set-id N --threshold T --seats OWNER:PKHEX,..
 //!                            [--expiry-slots N] [--genesis HEX]
 //! pqtlsn-sol create-request  --rpc URL --program ID --keypair FILE --token ADDR --server-id HEX --seat-set ADDR
@@ -22,6 +21,12 @@
 //! pqtlsn-sol open            --rpc URL --program ID --keypair FILE --request ADDR --session DIR [--wait-s N]
 //! pqtlsn-sol settle          --rpc URL --program ID --keypair FILE --request ADDR --prover-token ADDR
 //!                            --requester-token ADDR
+//! pqtlsn-sol close-request   --rpc URL --program ID --keypair FILE --request ADDR --token ADDR
+//!                            (the requester; the rent goes back to whoever paid it, as the request records)
+//! pqtlsn-sol close-seat-set  --rpc URL --program ID --keypair FILE --seat-set ADDR --token ADDR   (its creator)
+//! pqtlsn-sol close-key-log   --rpc URL --program ID --keypair FILE --seat-set ADDR --seat K --epoch E   (the seat's owner)
+//! pqtlsn-sol close-server    --rpc URL --program ID --keypair FILE --server-id HEX   (whoever registered it)
+//! pqtlsn-sol cancel-slash    --rpc URL --program ID --keypair FILE --seat-set ADDR   (the challenger)
 //! pqtlsn-sol rotate          --rpc URL --program ID --keypair FILE --seat-set ADDR --seat K --epoch E
 //!                            --new-pk HEX --expiry SLOT --sig HEX          (from `pqtlsn jorts-rotate`)
 //! pqtlsn-sol show            --rpc URL --request ADDR
@@ -32,8 +37,17 @@
 //! pqtlsn-sol consumer-ask    --rpc URL --program ID --keypair FILE --consumer PROG --nonce N --server-id HEX
 //!                            --seat-set ADDR --token ADDR
 //! pqtlsn-sol consumer-use    --rpc URL --program ID --keypair FILE --consumer PROG --nonce N
-//! pqtlsn-sol demo            --rpc URL --program ID --keypair FILE --token ADDR --treasury ADDR [--size N]
+//! pqtlsn-sol consumer-close  --rpc URL --program ID --keypair FILE --consumer PROG --nonce N --token ADDR
+//!                            (its admin, once the request settled and the answer is used)
+//! pqtlsn-sol demo            --rpc URL --program ID --keypair FILE --token ADDR [--size N]
 //! ```
+//!
+//! Fees are in DREGG base units (6 decimals). The defaults (`create-request`: fee 5,000 DREGG,
+//! bond 2,500; `init-config`: seats 10 %, opener reward 50 DREGG) are about $3.70 a request at
+//! DREGG $0.00074 (2026-12-09), so that every role covers its SOL costs: the prover's stream of a
+//! 64 KiB response (about 0.0004 SOL), each seat's release and withdrawal. Nothing goes to a
+//! treasury or to the program's builders. Every account's rent goes back to whoever paid it when
+//! the account is closed.
 //!
 //! Every command prints the compute units and bytes of each transaction it lands, and the wall
 //! time from send to the commitment level it waited for.
@@ -260,11 +274,9 @@ fn init_config(a: &Args) -> Res<()> {
     let p = ConfigParams {
         seats_bps: a.num("seats-bps", 1_000)? as u16,
         burn_bps: a.num("burn-bps", 0)? as u16,
-        treasury_bps: a.num("treasury-bps", 500)? as u16,
-        opener_reward: a.num("opener-reward", 10_000)?,
-        server_fee: a.num("server-fee", 0)?,
+        opener_reward: a.num("opener-reward", 50_000_000)?,
     };
-    c.send("init_config", &[c.ix.init_config(c.payer.pubkey(), a.addr("treasury")?, &p)], "confirmed")?;
+    c.send("init_config", &[c.ix.init_config(c.payer.pubkey(), &p)], "confirmed")?;
     Ok(())
 }
 
@@ -273,7 +285,7 @@ fn register_server(a: &Args) -> Res<()> {
     let name = a.get("name")?.as_bytes();
     let spki = a.hex32("spki")?;
     let id = digest::server_id(&Keccak256, name, &spki).ok_or("name too long")?;
-    c.send("register_server", &[c.ix.register_server(c.payer.pubkey(), a.addr("token")?, a.addr("treasury")?, name, &spki, &id)], "confirmed")?;
+    c.send("register_server", &[c.ix.register_server(c.payer.pubkey(), name, &spki, &id)], "confirmed")?;
     println!("server {} id {}", c.ix.pdas.server(&id), hex(&id));
     Ok(())
 }
@@ -363,7 +375,7 @@ fn consumer_ask(a: &Args) -> Res<()> {
         M::new(req, false),
         M::new(c.ix.pdas.escrow(&req), false),
         M::new_readonly(c.ix.pdas.server(&a.hex32("server-id")?), false),
-        M::new_readonly(a.addr("seat-set")?, false),
+        M::new(a.addr("seat-set")?, false),
         M::new(a.addr("token")?, false),
         M::new_readonly(dregg_mint(), false),
         M::new_readonly(token_2022(), false),
@@ -407,8 +419,8 @@ fn create_request(a: &Args) -> Res<()> {
         c.ix.pdas.server(&server_id),
         a.addr("seat-set")?,
         nonce,
-        a.num("fee", 1_000_000)?,
-        a.num("bond", 500_000)?,
+        a.num("fee", 5_000_000_000)?,
+        a.num("bond", 2_500_000_000)?,
         slot + a.num("deadline-slots", 3_000)?,
         !a.has("allow-asymmetric"),
         &a.hex32("template")?,
@@ -444,10 +456,79 @@ fn settle(a: &Args) -> Res<()> {
     let req = a.addr("request")?;
     let (_, d) = c.rpc.account(&req)?.ok_or("no such request")?;
     let set = Address::new_from_array(d[rq::SEAT_SET..rq::SEAT_SET + 32].try_into().unwrap());
-    let treasury = Address::new_from_array(d[rq::TREASURY..rq::TREASURY + 32].try_into().unwrap());
-    let ix = c.ix.settle(req, set, a.addr("prover-token")?, a.addr("requester-token")?, treasury);
+    let ix = c.ix.settle(req, set, a.addr("prover-token")?, a.addr("requester-token")?);
     c.send("settle", &[ix], "confirmed")?;
     show_request(&c.rpc, &req)
+}
+
+/// The account a request recorded as the payer of its rent.
+fn rent_payer(c: &Ctx, req: &Address) -> Res<Address> {
+    let (_, d) = c.rpc.account(req)?.ok_or("no such request")?;
+    Ok(Address::new_from_array(d[rq::PAYER..rq::PAYER + 32].try_into().map_err(|_| "not a request")?))
+}
+
+/// The requester closes a settled request: escrow residue to `--token`, rent to its payer.
+fn close_request(a: &Args) -> Res<()> {
+    let c = Ctx::new(a)?;
+    let req = a.addr("request")?;
+    let payer = rent_payer(&c, &req)?;
+    c.send("close_request", &[c.ix.close_request(c.payer.pubkey(), req, a.addr("token")?, payer)], "confirmed")?;
+    Ok(())
+}
+
+fn close_seat_set(a: &Args) -> Res<()> {
+    let c = Ctx::new(a)?;
+    c.send("close_seat_set", &[c.ix.close_seat_set(c.payer.pubkey(), a.addr("seat-set")?, a.addr("token")?)], "confirmed")?;
+    Ok(())
+}
+
+fn close_key_log(a: &Args) -> Res<()> {
+    use pqtlsn_sol_wire::account::seat_key;
+    let c = Ctx::new(a)?;
+    let set = a.addr("seat-set")?;
+    let k: u8 = a.get("seat")?.parse().map_err(|_| "--seat")?;
+    let epoch = u32::try_from(a.num("epoch", 0)?).map_err(|_| "--epoch")?;
+    let log = c.ix.pdas.seat_key(&set, k, epoch);
+    let (_, d) = c.rpc.account(&log)?.ok_or("no key log for that seat and epoch")?;
+    let payer = Address::new_from_array(d[seat_key::PAYER..seat_key::PAYER + 32].try_into().map_err(|_| "not a key log")?);
+    c.send("close_key_log", &[c.ix.close_key_log(c.payer.pubkey(), set, k, epoch, payer)], "confirmed")?;
+    Ok(())
+}
+
+fn close_server(a: &Args) -> Res<()> {
+    let c = Ctx::new(a)?;
+    c.send("close_server", &[c.ix.close_server(c.payer.pubkey(), &a.hex32("server-id")?)], "confirmed")?;
+    Ok(())
+}
+
+fn cancel_slash(a: &Args) -> Res<()> {
+    let c = Ctx::new(a)?;
+    c.send("cancel_slash", &[c.ix.cancel_slash(c.payer.pubkey(), a.addr("seat-set")?)], "confirmed")?;
+    Ok(())
+}
+
+/// `consumer-close`, by its admin: the consumer closes request `(consumer, --nonce)` by CPI once it
+/// settled; escrow residue to `--token` (the consumer's), rent to the request's payer.
+fn consumer_close(a: &Args) -> Res<()> {
+    use solana_instruction::AccountMeta as M;
+    let c = Ctx::new(a)?;
+    let (prog, consumer) = consumer_account(a)?;
+    let nonce = a.num("nonce", 0)?;
+    let req = c.ix.pdas.request(&consumer, nonce);
+    let payer = rent_payer(&c, &req)?;
+    let accounts = vec![
+        M::new_readonly(c.payer.pubkey(), true),
+        M::new_readonly(consumer, false),
+        M::new(req, false),
+        M::new(c.ix.pdas.escrow(&req), false),
+        M::new(a.addr("token")?, false),
+        M::new_readonly(dregg_mint(), false),
+        M::new_readonly(token_2022(), false),
+        M::new(payer, false),
+        M::new_readonly(c.ix.pdas.program, false),
+    ];
+    c.send("consumer_close", &[Instruction { program_id: prog, accounts, data: vec![3u8] }], "confirmed")?;
+    Ok(())
 }
 
 /// Account files for `solana-test-validator --account ADDR FILE`: a DREGG-shaped mint at the mainnet
@@ -478,8 +559,6 @@ fn local_accounts(a: &Args) -> Res<()> {
     // Fixed addresses (the validator only loads them locally).
     let tok = Keypair::new_from_array([0x71; 32]).pubkey();
     write("token.json", &tok, token::account(&mint, &owner, 500_000_000_000))?;
-    let tre = Keypair::new_from_array([0x72; 32]).pubkey();
-    write("treasury.json", &tre, token::account(&mint, &Keypair::new_from_array([0x73; 32]).pubkey(), 0))?;
     Ok(())
 }
 
@@ -489,17 +568,16 @@ fn demo(a: &Args) -> Res<()> {
     let c = Ctx::new(a)?;
     let me = c.payer.pubkey();
     let tok = a.addr("token")?;
-    let treasury = a.addr("treasury")?;
     let size: usize = a.0.get("size").map(|s| s.parse().unwrap_or(1024)).unwrap_or(1024);
     let genesis = c.rpc.genesis_hash()?;
-    let cfg = ConfigParams { seats_bps: 1_000, burn_bps: 500, treasury_bps: 500, opener_reward: 10_000, server_fee: 50_000 };
+    let cfg = ConfigParams { seats_bps: 1_000, burn_bps: 500, opener_reward: 10_000 };
     if c.rpc.account(&c.ix.pdas.config())?.is_none() {
-        c.send("init_config", &[c.ix.init_config(me, treasury, &cfg)], "confirmed")?;
+        c.send("init_config", &[c.ix.init_config(me, &cfg)], "confirmed")?;
     }
     let (name, spki) = (b"api.example.com".as_slice(), [0x5a; 32]);
     let server_id = digest::server_id(&Keccak256, name, &spki).unwrap();
     if c.rpc.account(&c.ix.pdas.server(&server_id))?.is_none() {
-        c.send("register_server", &[c.ix.register_server(me, tok, treasury, name, &spki, &server_id)], "confirmed")?;
+        c.send("register_server", &[c.ix.register_server(me, name, &spki, &server_id)], "confirmed")?;
     }
     eprintln!("generating three Jorts Everyday80 seat keys (about a million Keccak calls each)...");
     let keys: Vec<JortsKey> = (0..3u8).map(|i| JortsKey::generate([i + 1; 32], [0x40 + i; 20])).collect();
@@ -586,7 +664,8 @@ fn demo(a: &Args) -> Res<()> {
     let (n, cu, max_b) = open_with(&c, req, &s.records)?;
     println!("response {} B in {} records: {n} stream transactions, {cu} CU, at most {max_b} B each", resp.len(), s.records.len());
     show_request(&c.rpc, &req)?;
-    c.send("settle", &[c.ix.settle(req, set, tok, tok, treasury)], "confirmed")?;
+    c.send("settle", &[c.ix.settle(req, set, tok, tok)], "confirmed")?;
+    c.send("close_request", &[c.ix.close_request(me, req, tok, me)], "confirmed")?;
     Ok(())
 }
 
@@ -609,6 +688,12 @@ fn main() {
         Some("release") => release(&a),
         Some("open") => open(&a),
         Some("settle") => settle(&a),
+        Some("close-request") => close_request(&a),
+        Some("close-seat-set") => close_seat_set(&a),
+        Some("close-key-log") => close_key_log(&a),
+        Some("close-server") => close_server(&a),
+        Some("cancel-slash") => cancel_slash(&a),
+        Some("consumer-close") => consumer_close(&a),
         Some("rotate") => rotate(&a),
         Some("show") => a.addr("request").and_then(|r| show_request(&Rpc::new(a.get("rpc")?), &r)),
         Some("local-accounts") => local_accounts(&a),

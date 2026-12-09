@@ -24,14 +24,18 @@ pub const SLASH_SEED: &[u8] = b"slash";
 /// written when the key is rotated away, so a double signature under it stays slashable.
 pub const SEAT_KEY_SEED: &[u8] = b"seatkey";
 
-/// A seat's former key ([`SEAT_KEY_SEED`]).
+/// A seat's former key ([`SEAT_KEY_SEED`]). The seat's owner closes it once the seat's stake can
+/// no longer be slashed (its key expired and [`seats::STAKE_CHALLENGE_SLOTS`] passed); the rent
+/// goes back to [`seat_key::PAYER`], who posted the rotation.
 pub mod seat_key {
-    pub const MAGIC: [u8; 8] = *b"PQSLKEY1";
+    pub const MAGIC: [u8; 8] = *b"PQSLKEY2";
     pub const SEAT_SET: usize = 8; // 32
     pub const SEAT: usize = 40; // u8
     pub const EPOCH: usize = 44; // u32
     pub const PK: usize = 48; // 40: pk_seed || pk_root
-    pub const LEN: usize = 88;
+    /// Who paid the rent.
+    pub const PAYER: usize = 88; // 32
+    pub const LEN: usize = 120;
 }
 
 /// Events the program logs (`sol_log_data`), each `[EVENT_TAG, kind, seat_set (32), seat u8,
@@ -53,51 +57,57 @@ fn u64_at(b: &[u8], at: usize) -> Option<u64> {
     arr::<8>(b, at).map(u64::from_le_bytes)
 }
 
-/// The configuration: who may change it, the fee split and the protocol's own fees.
+/// The configuration: who may change it and the fee split. The fee goes to the parties that do
+/// the work; nothing goes to the program's builders or to any treasury.
 ///
-/// A fulfilled or unanswered request's fee pays, in order: the opener's fixed reward
-/// ([`config::OPENER_REWARD`], at most [`config::MAX_OPENER_REWARD_BPS`] of the fee), then of the
-/// rest [`config::SEATS_BPS`] to the releasing seats, [`config::BURN_BPS`] burned,
-/// [`config::TREASURY_BPS`] to the treasury, and the remainder to the prover. Burn plus treasury
-/// never exceeds [`config::MAX_BURN_PLUS_TREASURY_BPS`], a constant of the program, so the
-/// protocol's cut cannot be raised by configuration. Every one of these is copied into the request
-/// when it is created ([`request::SEATS_BPS`] and on), so a change of configuration never reaches
-/// a request already funded.
+/// A fulfilled or unanswered request's fee pays, in order: the prover's fixed reward for
+/// streaming ([`config::OPENER_REWARD`], at most [`config::MAX_OPENER_REWARD_BPS`] of the fee),
+/// then of the rest [`config::SEATS_BPS`] to the releasing seats, [`config::BURN_BPS`] burned
+/// (at most [`config::MAX_BURN_BPS`], a constant of the program), and the remainder to the
+/// prover. Every one of these is copied into the request when it is created
+/// ([`request::SEATS_BPS`] and on), so a change of configuration never reaches a request already
+/// funded.
 pub mod config {
-    pub const MAGIC: [u8; 8] = *b"PQSLCFG2";
+    pub const MAGIC: [u8; 8] = *b"PQSLCFG3";
     pub const ADMIN: usize = 8; // 32
     pub const SEATS_BPS: usize = 40; // u16
     pub const BURN_BPS: usize = 42; // u16
-    pub const TREASURY_BPS: usize = 44; // u16
-    pub const BUMP: usize = 46; // u8
-    /// The DREGG token account protocol fees go to.
-    pub const TREASURY: usize = 48; // 32
-    /// DREGG base units paid to whoever lands the transaction that concludes an opening.
-    pub const OPENER_REWARD: usize = 80; // u64
-    /// DREGG base units `RegisterServer` pays the treasury.
-    pub const SERVER_FEE: usize = 88; // u64
-    pub const LEN: usize = 96;
-    /// Cap on burn plus treasury, in basis points.
-    pub const MAX_BURN_PLUS_TREASURY_BPS: u16 = 2_000;
+    pub const BUMP: usize = 44; // u8
+    /// DREGG base units paid to the prover for the transaction that concludes an opening.
+    pub const OPENER_REWARD: usize = 48; // u64
+    pub const LEN: usize = 56;
+    /// Cap on the burn, in basis points.
+    pub const MAX_BURN_BPS: u16 = 2_000;
     /// Cap on the opener's reward, in basis points of the request's fee.
     pub const MAX_OPENER_REWARD_BPS: u16 = 1_000;
 }
 
 /// A pinned server: the DNS name together with the SHA-256 of the key its certificate certifies.
+/// Registration costs only the account's rent; whoever paid it ([`server::PAYER`]) may close the
+/// pin and take the rent back. A pin is read only when a request is created (the request copies
+/// its id), so closing one changes no request; anyone may register the same pin again.
 pub mod server {
-    pub const MAGIC: [u8; 8] = *b"PQSLSRV1";
+    pub const MAGIC: [u8; 8] = *b"PQSLSRV2";
     /// [`crate::digest::server_id`] of the name and key below.
     pub const SERVER_ID: usize = 8; // 32
     pub const SPKI_SHA256: usize = 40; // 32
-    pub const NAME_LEN: usize = 72; // u8
-    pub const NAME: usize = 73; // up to 255
-    pub const LEN: usize = 73 + 255 + 1;
+    /// Who registered the pin and paid its rent.
+    pub const PAYER: usize = 72; // 32
+    pub const NAME_LEN: usize = 104; // u8
+    pub const NAME: usize = 105; // up to 255
+    pub const LEN: usize = 105 + 255 + 1;
     pub const BUMP: usize = LEN - 1;
 }
 
 /// A seat set: up to [`seats::MAX`] seats, each with its own Jorts Everyday80 key.
+///
+/// Its creator closes it (`CloseSeatSet`; the set's and the vault's rent back to the creator) once
+/// nothing refers to it: no request names it that has not settled ([`seats::OPEN_REQUESTS`]), no
+/// key log of a rotated-away key is open ([`seats::KEY_LOGS`]), no double-signing challenge is
+/// staged against it ([`seats::SLASHES`]), and no seat holds stake or unwithdrawn fees. A set made
+/// again at the same address then starts with none of the old one's history.
 pub mod seats {
-    pub const MAGIC: [u8; 8] = *b"PQSLSTS1";
+    pub const MAGIC: [u8; 8] = *b"PQSLSTS2";
     pub const MAX: usize = 16;
     pub const CREATOR: usize = 8; // 32
     pub const SET_ID: usize = 40; // u64
@@ -107,7 +117,13 @@ pub mod seats {
     pub const T: usize = 81; // u8
     pub const BUMP: usize = 82; // u8
     pub const VAULT_BUMP: usize = 83; // u8
-    pub const SEAT0: usize = 88;
+    /// Requests created naming this set and not yet settled.
+    pub const OPEN_REQUESTS: usize = 84; // u32
+    /// Key logs ([`super::seat_key`]) of this set not yet closed.
+    pub const KEY_LOGS: usize = 88; // u32
+    /// Double-signing challenges staged against this set and not yet finished or withdrawn.
+    pub const SLASHES: usize = 92; // u32
+    pub const SEAT0: usize = 96;
 
     /// One seat's record, at `SEAT0 + k * SEAT_LEN`.
     pub const OWNER: usize = 0; // 32: the Solana key that withdraws the seat's stake and fees
@@ -140,7 +156,7 @@ pub mod seats {
 /// [`request::COMMIT_SLOT`] before it releases; a consumer reads [`request::STATE`] and the
 /// result.
 pub mod request {
-    pub const MAGIC: [u8; 8] = *b"PQSLREQ1";
+    pub const MAGIC: [u8; 8] = *b"PQSLREQ2";
 
     /// Created, waiting for a prover's bond.
     pub const OPEN: u8 = 0;
@@ -261,7 +277,7 @@ pub mod request {
     /// The fee split and the opener's reward as configured when the request was created.
     pub const SEATS_BPS: usize = 804; // u16
     pub const BURN_BPS: usize = 806; // u16
-    pub const TREASURY_BPS: usize = 808; // u16
+                                     // 808..812 unused (formerly a treasury's share).
     /// Bit `k`: seat `k`'s released share is not on the polynomial the reconstruction found (set
     /// when the request is released); such a seat is not paid.
     pub const WRONG: usize = 812; // u32
@@ -269,8 +285,8 @@ pub mod request {
     /// The slot at which the secret was reconstructed.
     pub const RELEASE_SLOT: usize = 824; // u64
                                          // 832..864 unused (formerly the finisher, whose reward now goes to the prover).
-    /// The treasury token account as configured when the request was created.
-    pub const TREASURY: usize = 864; // 32
+    /// Who paid the rent of the request and its escrow: `CloseRequest` returns it there.
+    pub const PAYER: usize = 864; // 32
     /// The prover's pad on the released secret, set at commit once it opens the statement's pad
     /// commitment: the secret is the seats' shares combined, xor this.
     pub const PAD: usize = 896; // 32

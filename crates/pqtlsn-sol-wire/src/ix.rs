@@ -8,14 +8,12 @@
 use crate::jorts::SIG_LEN as EV80_SIG_LEN;
 use crate::statement::STATEMENT_LEN;
 
-/// `[admin s w, config w, treasury, mint, system]`
-/// `seats_bps u16, burn_bps u16, treasury_bps u16, opener_reward u64, server_fee u64`; `treasury`
-/// is a DREGG token account.
+/// `[admin s w, config w, system, program_data]` `seats_bps u16, burn_bps u16, opener_reward u64`.
 pub const INIT_CONFIG: u8 = 0;
-/// `[admin s, config w, treasury, mint]` with the same data.
+/// `[admin s, config w]` with the same data.
 pub const SET_CONFIG: u8 = 1;
-/// `[payer s w, server w, system, payer_token w, treasury w, mint, token_program, config]`
-/// `spki_sha256 (32), name_len u8, name`; pays the configured server fee to the treasury.
+/// `[payer s w, server w, system]` `spki_sha256 (32), name_len u8, name`; the payer pays the
+/// pin's rent and nothing else, and may take it back with [`CLOSE_SERVER`].
 pub const REGISTER_SERVER: u8 = 2;
 /// `[creator s w, seat_set w, vault w, mint, token_program, system]`
 /// `set_id u64, genesis (32), t u8, n u8, n x (owner (32), pk_seed (20), pk_root (20), expiry_slot u64)`.
@@ -28,9 +26,11 @@ pub const CREATE_SEAT_SET: u8 = 3;
 pub const ROTATE_SEAT_ROOT: u8 = 4;
 /// `[owner s, seat_set w, owner_token w, vault w, mint, token_program]` `seat u8, amount u64`.
 pub const DEPOSIT_STAKE: u8 = 5;
-/// `[requester s w, request w, escrow w, server, seat_set, requester_token w, mint, token_program, system]`
-/// `nonce u64, fee u64, bond u64, deadline_slot u64, require_authenticated u8, template (32),
-/// url_len u16, url, claim_window u64, query (pqtlsn_sol_extract::Query bytes)`.
+/// `[payer s w, requester s, request w, escrow w, server, seat_set w, requester_token w, mint,
+/// token_program, system, config]` `nonce u64, fee u64, bond u64, deadline_slot u64,
+/// require_authenticated u8, template (32), url_len u16, url, claim_window u64, query
+/// (pqtlsn_sol_extract::Query bytes)`. The payer pays the rent of the request and its escrow and
+/// gets it back at [`CLOSE_REQUEST`]; the requester pays the fee.
 pub const CREATE_REQUEST: u8 = 6;
 /// `[prover s, request w, prover_token w, escrow w, mint, token_program]`: posts the bond, becomes
 /// the submitter.
@@ -52,13 +52,14 @@ pub const RECONSTRUCT: u8 = 10;
 /// `proof` ([`crate::records::RecordStream::commitment_with`]) must give the stored commitment, or
 /// the transaction fails.
 pub const STREAM: u8 = 11;
-/// `[request w, escrow w, seat_set w, vault w, prover_token w, requester_token w, treasury w,
-/// mint w, token_program]`.
+/// `[request w, escrow w, seat_set w, vault w, prover_token w, requester_token w, mint w,
+/// token_program]`.
 pub const SETTLE: u8 = 12;
-/// `[requester s w, request w, escrow w, requester_token w, mint, token_program]`: after
-/// settlement; whatever the escrow still holds goes to `requester_token`.
+/// `[requester s, request w, escrow w, requester_token w, mint, token_program, payer w]`: after
+/// settlement, by the requester (a consumer program by CPI); whatever the escrow still holds goes
+/// to `requester_token`, the rent of both accounts to `payer`, the account that paid it.
 pub const CLOSE_REQUEST: u8 = 13;
-/// `[challenger s w, slash w, seat_set, system, seat_key?]` `seat u8, digest (32), sig (868)`: a
+/// `[challenger s w, slash w, seat_set w, system, seat_key?]` `seat u8, digest (32), sig (868)`: a
 /// signature by the seat's current key, or, with its [`crate::account::SEAT_KEY_SEED`] account,
 /// by a key it held in an earlier epoch.
 pub const SLASH_STAGE: u8 = 14;
@@ -75,6 +76,19 @@ pub const EXPIRE_SEAT: u8 = 17;
 /// whole stake, once its key has expired and [`crate::account::seats::STAKE_CHALLENGE_SLOTS`]
 /// have passed since.
 pub const WITHDRAW_STAKE: u8 = 18;
+/// `[creator s w, seat_set w, vault w, creator_token w, mint, token_program]`: the creator closes
+/// a seat set nothing refers to (see [`crate::account::seats`]); what the vault still holds goes
+/// to `creator_token`, the rent of the set and the vault to the creator.
+pub const CLOSE_SEAT_SET: u8 = 19;
+/// `[owner s, seat_set w, seat_key w, payer w]`: the seat's owner closes a key log once the seat's
+/// key has expired and [`crate::account::seats::STAKE_CHALLENGE_SLOTS`] have passed; the rent to
+/// `payer`, who posted the rotation.
+pub const CLOSE_KEY_LOG: u8 = 20;
+/// `[payer s w, server w]`: whoever registered a server pin closes it and takes its rent back.
+pub const CLOSE_SERVER: u8 = 21;
+/// `[challenger s w, slash w, seat_set w]`: a challenger withdraws a challenge it staged and
+/// takes its rent back.
+pub const CANCEL_SLASH: u8 = 22;
 
 /// [`STREAM`] flag: this transaction begins the next record with its header and tag.
 pub const STREAM_BEGIN: u8 = 1;

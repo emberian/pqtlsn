@@ -45,6 +45,9 @@ pub mod err {
     pub const SLOT: u32 = 20;
     /// The pad and salt posted at `Commit` do not open the statement's pad commitment.
     pub const PAD: u32 = 21;
+    /// The account to close is still referred to (a seat set with unsettled requests, open key
+    /// logs, staged challenges, or stake or fees in its vault).
+    pub const IN_USE: u32 = 22;
 }
 
 fn e(code: u32) -> ProgramError {
@@ -167,6 +170,10 @@ pub fn process(id: &Address, accounts: &mut [AccountView], data: &[u8]) -> Progr
         ix::WITHDRAW_EARNED => withdraw_earned(id, accounts, d),
         ix::EXPIRE_SEAT => expire_seat(id, accounts, d),
         ix::WITHDRAW_STAKE => withdraw_stake(id, accounts, d),
+        ix::CLOSE_SEAT_SET => close_seat_set(id, accounts, d),
+        ix::CLOSE_KEY_LOG => close_key_log(id, accounts, d),
+        ix::CLOSE_SERVER => close_server(id, accounts, d),
+        ix::CANCEL_SLASH => cancel_slash(id, accounts, d),
         _ => Err(BAD),
     }
 }
@@ -174,55 +181,29 @@ pub fn process(id: &Address, accounts: &mut [AccountView], data: &[u8]) -> Progr
 // ---------------------------------------------------------------------------------------------
 // Configuration, servers, seat sets.
 
-/// The configuration data: `seats_bps u16, burn_bps u16, treasury_bps u16, opener_reward u64,
-/// server_fee u64`.
+/// The configuration data: `seats_bps u16, burn_bps u16, opener_reward u64`.
 struct Cfg {
     seats: u16,
     burn: u16,
-    treasury: u16,
     opener_reward: u64,
-    server_fee: u64,
 }
 
 fn parse_cfg(d: &[u8]) -> Result<Cfg, ProgramError> {
-    if d.len() != 22 {
+    if d.len() != 12 {
         return Err(BAD);
     }
     let u16_at = |i: usize| u16::from_le_bytes([d[i], d[i + 1]]);
-    let c = Cfg {
-        seats: u16_at(0),
-        burn: u16_at(2),
-        treasury: u16_at(4),
-        opener_reward: u64::from_le_bytes(ix_arr(d, 6)?),
-        server_fee: u64::from_le_bytes(ix_arr(d, 14)?),
-    };
-    if u32::from(c.burn) + u32::from(c.treasury) > u32::from(config::MAX_BURN_PLUS_TREASURY_BPS)
-        || u32::from(c.seats) + u32::from(c.burn) + u32::from(c.treasury) > 10_000
-    {
+    let c = Cfg { seats: u16_at(0), burn: u16_at(2), opener_reward: u64::from_le_bytes(ix_arr(d, 4)?) };
+    if c.burn > config::MAX_BURN_BPS || u32::from(c.seats) + u32::from(c.burn) > 10_000 {
         return Err(e(err::CONFIG));
     }
     Ok(c)
 }
 
-fn write_cfg(c: &mut [u8], cfg: &Cfg, treasury: &AccountView) -> ProgramResult {
+fn write_cfg(c: &mut [u8], cfg: &Cfg) -> ProgramResult {
     wr(c, config::SEATS_BPS, &cfg.seats.to_le_bytes())?;
     wr(c, config::BURN_BPS, &cfg.burn.to_le_bytes())?;
-    wr(c, config::TREASURY_BPS, &cfg.treasury.to_le_bytes())?;
-    wr(c, config::TREASURY, treasury.address().as_ref())?;
-    wr(c, config::OPENER_REWARD, &cfg.opener_reward.to_le_bytes())?;
-    wr(c, config::SERVER_FEE, &cfg.server_fee.to_le_bytes())
-}
-
-/// The treasury must be a DREGG token account (of any owner).
-fn check_treasury(treasury: &AccountView, mint: &AccountView) -> ProgramResult {
-    chain::dregg_decimals(mint)?;
-    if !treasury.owned_by(&chain::TOKEN_2022)
-        || treasury.data_len() < chain::TOKEN_ACCOUNT_LEN
-        || treasury.try_borrow()?[..32] != *chain::DREGG_MINT.as_array()
-    {
-        return Err(STATE);
-    }
-    Ok(())
+    wr(c, config::OPENER_REWARD, &cfg.opener_reward.to_le_bytes())
 }
 
 /// `BPFLoaderUpgradeab1e11111111111111111111111`, the loader that deploys this program.
@@ -250,59 +231,61 @@ fn check_upgrade_authority(id: &Address, admin: &AccountView, program_data: &Acc
 }
 
 fn init_config(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
-    let [admin, cfg, treasury, mint, _system, program_data] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
+    let [admin, cfg, _system, program_data] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
     check_upgrade_authority(id, admin, program_data)?;
     let c = parse_cfg(d)?;
-    check_treasury(treasury, mint)?;
     let bump = create_pda(id, admin, cfg, &[CONFIG_SEED], config::LEN, id)?;
     let mut b = cfg.try_borrow_mut()?;
     b[..8].copy_from_slice(&config::MAGIC);
     b[config::ADMIN..config::ADMIN + 32].copy_from_slice(admin.address().as_ref());
     b[config::BUMP] = bump;
-    write_cfg(&mut b, &c, treasury)
+    write_cfg(&mut b, &c)
 }
 
 fn set_config(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
-    let [admin, cfg, treasury, mint] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
+    let [admin, cfg] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
     signer(admin)?;
     check(cfg, id, config::LEN, &config::MAGIC)?;
     let c = parse_cfg(d)?;
-    check_treasury(treasury, mint)?;
     let mut b = cfg.try_borrow_mut()?;
     if b[config::ADMIN..config::ADMIN + 32] != *admin.address().as_array() {
         return Err(SIGNER);
     }
-    write_cfg(&mut b, &c, treasury)
+    write_cfg(&mut b, &c)
 }
 
-fn check_config_treasury(id: &Address, cfg: &AccountView, treasury: &AccountView) -> ProgramResult {
-    check(cfg, id, config::LEN, &config::MAGIC)?;
-    if cfg.try_borrow()?[config::TREASURY..config::TREASURY + 32] != *treasury.address().as_array() {
-        return Err(STATE);
-    }
-    Ok(())
+/// Move all of `from`'s lamports to `to` and close `from` (an account this program owns).
+fn close_into(from: &mut AccountView, to: &mut AccountView) -> ProgramResult {
+    let lamports = from.lamports();
+    to.set_lamports(to.lamports().checked_add(lamports).ok_or(ProgramError::ArithmeticOverflow)?);
+    from.set_lamports(0);
+    from.close()
+}
+
+/// Add `by` (`1` or `-1`) to the `u32` counter at `at`.
+fn count(d: &mut [u8], at: usize, up: bool) -> ProgramResult {
+    let v = rd_u32(d, at)?;
+    let v = if up { v.checked_add(1) } else { v.checked_sub(1) }.ok_or(STATE)?;
+    wr(d, at, &v.to_le_bytes())
 }
 
 fn register_server(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
-    let [payer, server, _system, payer_token, treasury, mint, token, cfg] = a else {
+    let [payer, server, _system] = a else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
-    check_config_treasury(id, cfg, treasury)?;
     let spki: [u8; 32] = ix_arr(d, 0)?;
     let n = usize::from(*d.get(32).ok_or(BAD)?);
     let name = d.get(33..33 + n).ok_or(BAD)?;
     if d.len() != 33 + n || n == 0 {
         return Err(BAD);
     }
-    let fee = rd_u64(&cfg.try_borrow()?, config::SERVER_FEE)?;
-    let dec = chain::dregg_decimals(mint)?;
-    chain::transfer(token, payer_token, mint, treasury, payer, fee, dec, &[])?;
     let sid = digest::server_id(&SolKeccak, name, &spki).ok_or(BAD)?;
     let bump = create_pda(id, payer, server, &[SERVER_SEED, &sid], sv::LEN, id)?;
     let mut s = server.try_borrow_mut()?;
     s[..8].copy_from_slice(&sv::MAGIC);
     s[sv::SERVER_ID..sv::SERVER_ID + 32].copy_from_slice(&sid);
     s[sv::SPKI_SHA256..sv::SPKI_SHA256 + 32].copy_from_slice(&spki);
+    s[sv::PAYER..sv::PAYER + 32].copy_from_slice(payer.address().as_ref());
     s[sv::NAME_LEN] = n as u8;
     s[sv::NAME..sv::NAME + n].copy_from_slice(name);
     s[sv::BUMP] = bump;
@@ -476,7 +459,9 @@ fn rotate_seat_root(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramRes
         x[seat_key::SEAT] = k as u8;
         wr(&mut x, seat_key::EPOCH, &eb)?;
         wr(&mut x, seat_key::PK, &old)?;
+        wr(&mut x, seat_key::PAYER, payer.address().as_ref())?;
     }
+    count(&mut s, st::KEY_LOGS, true)?;
     wr(&mut s, at + st::PK_SEED, &seed)?;
     wr(&mut s, at + st::PK_ROOT, &root)?;
     wr(&mut s, at + st::EPOCH, &epoch.wrapping_add(1).to_le_bytes())?;
@@ -606,8 +591,9 @@ fn create_request(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResul
     chain::transfer(token, requester_token, mint, escrow, requester, fee, dec, &[])?;
     let (server_id, t) = {
         let s = server.try_borrow()?;
-        let t = set.try_borrow()?[st::T];
-        (arr::<32>(&s, sv::SERVER_ID)?, t)
+        let mut st_ = set.try_borrow_mut()?;
+        count(&mut st_, st::OPEN_REQUESTS, true)?;
+        (arr::<32>(&s, sv::SERVER_ID)?, st_[st::T])
     };
     let mut r = req.try_borrow_mut()?;
     r[..8].copy_from_slice(&rq::MAGIC);
@@ -630,14 +616,14 @@ fn create_request(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResul
     // The fee split as configured now: no later configuration reaches a funded request.
     {
         let c = cfg.try_borrow()?;
-        for (at, from) in [(rq::SEATS_BPS, config::SEATS_BPS), (rq::BURN_BPS, config::BURN_BPS), (rq::TREASURY_BPS, config::TREASURY_BPS)] {
+        for (at, from) in [(rq::SEATS_BPS, config::SEATS_BPS), (rq::BURN_BPS, config::BURN_BPS)] {
             wr(&mut r, at, &c[from..from + 2])?;
         }
         let cap = (u128::from(fee) * u128::from(config::MAX_OPENER_REWARD_BPS) / 10_000) as u64;
         let reward = rd_u64(&c, config::OPENER_REWARD)?.min(cap);
         wr(&mut r, rq::OPENER_REWARD, &reward.to_le_bytes())?;
-        wr(&mut r, rq::TREASURY, &c[config::TREASURY..config::TREASURY + 32])?;
     }
+    wr(&mut r, rq::PAYER, payer.address().as_ref())?;
     wr(&mut r, rq::URL_LEN, &(url_len as u16).to_le_bytes())?;
     wr(&mut r, rq::URL, url)?;
     wr(&mut r, tail::QUERY, &qbytes[..tail::QUERY_SPACE])
@@ -1031,10 +1017,10 @@ fn conclude(r: &mut [u8], outcome: Outcome, slot: u64) -> ProgramResult {
 /// * concluded: a fulfilled or unanswered request pays the prover the opener's reward (it alone
 ///   holds the committed ciphertext, so it is the one who streams; a front-runner copying the last
 ///   transaction gains nothing: sol-review-3 L4) and its share, the seats whose share was right,
-///   the burn and the treasury (shares as at creation), and returns the bond; a faulted one gives
+///   and the burn (shares as at creation), and returns the bond; a faulted one gives
 ///   the requester the fee and the bond.
 fn settle(id: &Address, a: &mut [AccountView], _d: &[u8]) -> ProgramResult {
-    let [req, escrow, set, vault, prover_token, requester_token, treasury, mint, token] = a else {
+    let [req, escrow, set, vault, prover_token, requester_token, mint, token] = a else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
     load_request(id, req)?;
@@ -1049,7 +1035,7 @@ fn settle(id: &Address, a: &mut [AccountView], _d: &[u8]) -> ProgramResult {
         if r[rq::SETTLED] != 0 {
             return Err(e(err::WRONG_STATE));
         }
-        if r[rq::SEAT_SET..rq::SEAT_SET + 32] != *set.address().as_array() || r[rq::TREASURY..rq::TREASURY + 32] != *treasury.address().as_array() {
+        if r[rq::SEAT_SET..rq::SEAT_SET + 32] != *set.address().as_array() {
             return Err(STATE);
         }
         check_escrow_at(id, &req_addr, &r, escrow)?;
@@ -1086,7 +1072,7 @@ fn settle(id: &Address, a: &mut [AccountView], _d: &[u8]) -> ProgramResult {
         let claimed = r[rq::SUBMITTER..rq::SUBMITTER + 32] != [0; 32];
         let (requester, nonce, bump) = request_signer_parts(&r)?;
         let b = |i: usize| u128::from(u16::from_le_bytes([r[i], r[i + 1]]));
-        let shares = (b(rq::SEATS_BPS), b(rq::BURN_BPS), b(rq::TREASURY_BPS));
+        let shares = (b(rq::SEATS_BPS), b(rq::BURN_BPS));
         (
             state,
             expired,
@@ -1104,7 +1090,9 @@ fn settle(id: &Address, a: &mut [AccountView], _d: &[u8]) -> ProgramResult {
     if expired == rq::EXPIRED_SEATS_SILENT {
         silent_event(&req_addr, set.address(), &req.try_borrow()?);
     }
-    let (seats_bps, burn_bps, treasury_bps) = shares;
+    // Settled: the request no longer needs its seat set.
+    count(&mut set.try_borrow_mut()?, st::OPEN_REQUESTS, false)?;
+    let (seats_bps, burn_bps) = shares;
     chain::check_token_account(requester_token, &requester)?;
     let seeds = [Seed::from(REQUEST_SEED), Seed::from(&requester), Seed::from(&nonce), Seed::from(&bump)];
     let sg = [Signer::from(&seeds)];
@@ -1121,11 +1109,10 @@ fn settle(id: &Address, a: &mut [AccountView], _d: &[u8]) -> ProgramResult {
         rq::FULFILLED | rq::UNANSWERED => {
             chain::check_token_account(prover_token, &submitter)?;
             let part = |bps: u128| (u128::from(fee) * bps / 10_000) as u64;
-            let (seats_amt, burn_amt, treasury_amt) = (part(seats_bps), part(burn_bps), part(treasury_bps));
-            let prover_amt = fee - seats_amt - burn_amt - treasury_amt;
+            let (seats_amt, burn_amt) = (part(seats_bps), part(burn_bps));
+            let prover_amt = fee - seats_amt - burn_amt;
             pay(prover_token, prover_amt.checked_add(bond).ok_or(ProgramError::ArithmeticOverflow)?)?;
             pay(vault, seats_amt)?;
-            pay(treasury, treasury_amt)?;
             chain::burn(token, escrow, mint, req, burn_amt, dec, &sg)?;
             // The seats' share is owed to the seats that released a right share, equally; the
             // remainder to the first.
@@ -1166,16 +1153,20 @@ fn silent_event(req: &Address, set: &Address, r: &[u8]) {
 /// Tag of the event [`silent_event`] logs.
 pub const SILENT_EVENT: &[u8] = b"pqtlsn/silent";
 
-/// After settlement: whatever the escrow still holds (anyone may send it tokens) goes to the
-/// requester's token account (sol-review F8d), then the escrow and the request close.
+/// After settlement, by the requester (a consumer program signs by CPI): whatever the escrow still
+/// holds (anyone may send it tokens) goes to the requester's token account (sol-review F8d), then
+/// the escrow and the request close, their rent to whoever paid it at creation.
 fn close_request(id: &Address, a: &mut [AccountView], _d: &[u8]) -> ProgramResult {
-    let [requester, req, escrow, requester_token, mint, token] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
+    let [requester, req, escrow, requester_token, mint, token, payer] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
     signer(requester)?;
     load_request(id, req)?;
     let (r_req, nonce, bump) = {
         let r = req.try_borrow()?;
         if r[rq::SETTLED] == 0 {
             return Err(e(err::WRONG_STATE));
+        }
+        if r[rq::PAYER..rq::PAYER + 32] != *payer.address().as_array() {
+            return Err(STATE);
         }
         check_escrow(id, req, &r, escrow)?;
         request_signer_parts(&r)?
@@ -1190,11 +1181,8 @@ fn close_request(id: &Address, a: &mut [AccountView], _d: &[u8]) -> ProgramResul
         let dec = chain::dregg_decimals(mint)?;
         chain::transfer(token, escrow, mint, requester_token, req, residue, dec, &[Signer::from(&seeds)])?;
     }
-    chain::close_token_account(token, escrow, requester, req, &[Signer::from(&seeds)])?;
-    let lamports = req.lamports();
-    requester.set_lamports(requester.lamports().checked_add(lamports).ok_or(ProgramError::ArithmeticOverflow)?);
-    req.set_lamports(0);
-    req.close()
+    chain::close_token_account(token, escrow, payer, req, &[Signer::from(&seeds)])?;
+    close_into(req, payer)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1236,6 +1224,7 @@ fn slash_stage(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     };
     let leaf = verify_pk(&pk, &digest, sig)?;
     create_pda(id, challenger, slash, &[SLASH_SEED, challenger.address().as_ref(), set.address().as_ref()], SLASH_LEN, id)?;
+    count(&mut set.try_borrow_mut()?, st::SLASHES, true)?;
     let mut x = slash.try_borrow_mut()?;
     x[..8].copy_from_slice(&SLASH_MAGIC);
     x[8] = k as u8;
@@ -1277,11 +1266,113 @@ fn slash_finish(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult 
         // A seat that signed twice with one leaf attests no more, from this slot on (sol-review F8b).
         let expiry = rd_u64(&s, at + st::EXPIRY)?.min(slot.saturating_sub(1));
         wr(&mut s, at + st::EXPIRY, &expiry.to_le_bytes())?;
+        count(&mut s, st::SLASHES, false)?;
         stake
     };
     pay_from_vault(set, vault, mint, challenger_token, token, stake, dec)?;
-    let lamports = slash.lamports();
-    challenger.set_lamports(challenger.lamports().checked_add(lamports).ok_or(ProgramError::ArithmeticOverflow)?);
-    slash.set_lamports(0);
-    slash.close()
+    close_into(slash, challenger)
+}
+
+/// The challenger withdraws a challenge it staged (its second signature never came): rent back.
+fn cancel_slash(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
+    let [challenger, slash, set] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
+    signer(challenger)?;
+    if !d.is_empty() {
+        return Err(BAD);
+    }
+    check(slash, id, SLASH_LEN, &SLASH_MAGIC)?;
+    check(set, id, st::LEN, &st::MAGIC)?;
+    if slash.address() != &Address::find_program_address(&[SLASH_SEED, challenger.address().as_ref(), set.address().as_ref()], id).0 {
+        return Err(STATE);
+    }
+    count(&mut set.try_borrow_mut()?, st::SLASHES, false)?;
+    close_into(slash, challenger)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Closing what is no longer used: rent back to whoever paid it.
+
+/// The creator closes a seat set nothing refers to: no unsettled request, no open key log, no
+/// staged challenge, no seat with stake or fees left in the vault. What the vault still holds
+/// (tokens anyone sent it) goes to the creator's token account.
+fn close_seat_set(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
+    let [creator, set, vault, creator_token, mint, token] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
+    signer(creator)?;
+    if !d.is_empty() {
+        return Err(BAD);
+    }
+    check(set, id, st::LEN, &st::MAGIC)?;
+    check_vault(id, set, vault)?;
+    let dec = chain::dregg_decimals(mint)?;
+    let (set_id, bump) = {
+        let s = set.try_borrow()?;
+        if s[st::CREATOR..st::CREATOR + 32] != *creator.address().as_array() {
+            return Err(SIGNER);
+        }
+        if rd_u32(&s, st::OPEN_REQUESTS)? != 0 || rd_u32(&s, st::KEY_LOGS)? != 0 || rd_u32(&s, st::SLASHES)? != 0 {
+            return Err(e(err::IN_USE));
+        }
+        for k in 0..usize::from(s[st::N]) {
+            if rd_u64(&s, st::seat(k) + st::STAKE)? != 0 || rd_u64(&s, st::seat(k) + st::EARNED)? != 0 {
+                return Err(e(err::IN_USE));
+            }
+        }
+        (arr::<8>(&s, st::SET_ID)?, [s[st::BUMP]])
+    };
+    let creator_key = *creator.address().as_array();
+    let seeds = seat_set_signer(&[], &bump, &creator_key, &set_id);
+    let residue = rd_u64(&vault.try_borrow()?, 64)?;
+    if residue > 0 {
+        chain::check_token_account(creator_token, &creator_key)?;
+        chain::transfer(token, vault, mint, creator_token, set, residue, dec, &[Signer::from(&seeds)])?;
+    }
+    chain::close_token_account(token, vault, creator, set, &[Signer::from(&seeds)])?;
+    close_into(set, creator)
+}
+
+/// The seat's owner closes the log of a key it rotated away, once the seat's stake can no longer
+/// be slashed (as for `WithdrawStake`); the rent to whoever posted the rotation.
+fn close_key_log(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
+    let [owner, set, key_log, payer] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
+    signer(owner)?;
+    if !d.is_empty() {
+        return Err(BAD);
+    }
+    check(set, id, st::LEN, &st::MAGIC)?;
+    check(key_log, id, seat_key::LEN, &seat_key::MAGIC)?;
+    let (slot, _) = chain::clock()?;
+    {
+        let x = key_log.try_borrow()?;
+        if x[seat_key::SEAT_SET..seat_key::SEAT_SET + 32] != *set.address().as_array()
+            || x[seat_key::PAYER..seat_key::PAYER + 32] != *payer.address().as_array()
+        {
+            return Err(STATE);
+        }
+        let k = usize::from(x[seat_key::SEAT]);
+        let mut s = set.try_borrow_mut()?;
+        let at = st::seat(k);
+        if k >= usize::from(s[st::N]) || s[at + st::OWNER..at + st::OWNER + 32] != *owner.address().as_array() {
+            return Err(SIGNER);
+        }
+        if slot <= rd_u64(&s, at + st::EXPIRY)?.saturating_add(st::STAKE_CHALLENGE_SLOTS) {
+            return Err(e(err::TOO_EARLY));
+        }
+        count(&mut s, st::KEY_LOGS, false)?;
+    }
+    close_into(key_log, payer)
+}
+
+/// Whoever registered a server pin closes it. A pin is read only when a request is created, so
+/// no request depends on it afterwards; anyone may register it again.
+fn close_server(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
+    let [payer, server] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
+    signer(payer)?;
+    if !d.is_empty() {
+        return Err(BAD);
+    }
+    check(server, id, sv::LEN, &sv::MAGIC)?;
+    if server.try_borrow()?[sv::PAYER..sv::PAYER + 32] != *payer.address().as_array() {
+        return Err(SIGNER);
+    }
+    close_into(server, payer)
 }

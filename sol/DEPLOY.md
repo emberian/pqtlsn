@@ -67,14 +67,18 @@ solana program deploy --url devnet --program-id ~/keys/sol-pqtlsn-program.json \
 
 Rent quoted by devnet `solana rent` on 2026-12-09:
 - program data of about 150.6 KB: 0.388 SOL, refundable on close;
-- a request account (the head and opening state, about 2.8 KB): about 0.01 SOL, refunded to the
-  requester by `CloseRequest` after settlement;
-- a seat set: 3.7 KB.
+- a request account (the head and opening state, about 2.8 KB) and its 165-byte escrow: refunded to
+  whoever paid them (`CreateRequest`'s payer, recorded in the request) by `CloseRequest` after
+  settlement, which the requester signs (`pqtlsn-sol close-request`; the example consumer's
+  `Close`);
+- a seat set (3.8 KB) and its vault: refunded to the creator by `CloseSeatSet` once nothing refers
+  to the set; a key log to whoever posted the rotation, a server pin to its registrant.
 
 Then, once, from the program's upgrade authority (the deploying key, unless you passed
 `--upgrade-authority`):
-- `InitConfig`, with the treasury token account and the shares. Burn plus treasury may not exceed
-  2,000 bps; this is a program constant.
+- `InitConfig`, with the seats' share, the burn share and the opener's reward. The burn may not
+  exceed 2,000 bps; this is a program constant. There is no treasury: the fee goes to the prover and
+  the seats.
 - `RegisterServer` for each pinned server.
 - `CreateSeatSet` with each seat's Jorts Everyday80 public key, and `DepositStake` from each seat owner.
 
@@ -95,6 +99,6 @@ nohup solana-test-validator --ledger ledger --reset --quiet --rpc-port 18899 --f
   $(tr '\n' ' ' < accounts.flags) > validator.out 2>&1 & echo $! > validator.pid
 solana -u http://127.0.0.1:18899 airdrop 100 $(solana-keygen pubkey payer.json)
 pqtlsn-sol demo --rpc http://127.0.0.1:18899 --program $(solana-keygen pubkey program.json) \
-  --keypair payer.json --token <token account from accounts.flags> --treasury <treasury account> --size 1024
+  --keypair payer.json --token <token account from accounts.flags> --size 1024
 kill $(cat validator.pid)
 ```

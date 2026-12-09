@@ -53,9 +53,7 @@ fn rs(a: Address) -> AccountMeta {
 pub struct ConfigParams {
     pub seats_bps: u16,
     pub burn_bps: u16,
-    pub treasury_bps: u16,
     pub opener_reward: u64,
-    pub server_fee: u64,
 }
 
 /// The program's PDAs.
@@ -111,48 +109,45 @@ impl Ix {
         let mut d = vec![tag];
         d.extend(c.seats_bps.to_le_bytes());
         d.extend(c.burn_bps.to_le_bytes());
-        d.extend(c.treasury_bps.to_le_bytes());
         d.extend(c.opener_reward.to_le_bytes());
-        d.extend(c.server_fee.to_le_bytes());
         d
     }
 
     /// By the program's upgrade authority (the program checks its ProgramData account).
-    pub fn init_config(&self, admin: Address, treasury: Address, c: &ConfigParams) -> Instruction {
-        let accounts = vec![ws(admin), w(self.pdas.config()), r(treasury), r(dregg_mint()), r(SYSTEM), r(program_data(&self.pdas.program))];
+    pub fn init_config(&self, admin: Address, c: &ConfigParams) -> Instruction {
+        let accounts = vec![ws(admin), w(self.pdas.config()), r(SYSTEM), r(program_data(&self.pdas.program))];
         self.ix(accounts, Self::config_data(ix::INIT_CONFIG, c))
     }
 
-    pub fn set_config(&self, admin: Address, treasury: Address, c: &ConfigParams) -> Instruction {
-        self.ix(vec![rs(admin), w(self.pdas.config()), r(treasury), r(dregg_mint())], Self::config_data(ix::SET_CONFIG, c))
+    pub fn set_config(&self, admin: Address, c: &ConfigParams) -> Instruction {
+        self.ix(vec![rs(admin), w(self.pdas.config())], Self::config_data(ix::SET_CONFIG, c))
     }
 
-    pub fn register_server(
-        &self,
-        payer: Address,
-        payer_token: Address,
-        treasury: Address,
-        name: &[u8],
-        spki_sha256: &[u8; 32],
-        server_id: &[u8; 32],
-    ) -> Instruction {
+    /// `payer` pays the pin's rent, and only that; [`Ix::close_server`] returns it.
+    pub fn register_server(&self, payer: Address, name: &[u8], spki_sha256: &[u8; 32], server_id: &[u8; 32]) -> Instruction {
         let mut d = vec![ix::REGISTER_SERVER];
         d.extend(spki_sha256);
         d.push(name.len() as u8);
         d.extend(name);
-        self.ix(
-            vec![
-                ws(payer),
-                w(self.pdas.server(server_id)),
-                r(SYSTEM),
-                w(payer_token),
-                w(treasury),
-                r(dregg_mint()),
-                r(token_2022()),
-                r(self.pdas.config()),
-            ],
-            d,
-        )
+        self.ix(vec![ws(payer), w(self.pdas.server(server_id)), r(SYSTEM)], d)
+    }
+
+    pub fn close_server(&self, payer: Address, server_id: &[u8; 32]) -> Instruction {
+        self.ix(vec![ws(payer), w(self.pdas.server(server_id))], vec![ix::CLOSE_SERVER])
+    }
+
+    /// What the vault still holds goes to `creator_token`; the rent to the creator.
+    pub fn close_seat_set(&self, creator: Address, set: Address, creator_token: Address) -> Instruction {
+        self.ix(vec![ws(creator), w(set), w(self.pdas.vault(&set)), w(creator_token), r(dregg_mint()), r(token_2022())], vec![ix::CLOSE_SEAT_SET])
+    }
+
+    /// The log of seat `seat`'s key in `epoch`; `payer` posted that rotation and gets the rent.
+    pub fn close_key_log(&self, owner: Address, set: Address, seat: u8, epoch: u32, payer: Address) -> Instruction {
+        self.ix(vec![rs(owner), w(set), w(self.pdas.seat_key(&set, seat, epoch)), w(payer)], vec![ix::CLOSE_KEY_LOG])
+    }
+
+    pub fn cancel_slash(&self, challenger: Address, set: Address) -> Instruction {
+        self.ix(vec![ws(challenger), w(self.pdas.slash(&challenger, &set)), w(set)], vec![ix::CANCEL_SLASH])
     }
 
     /// `seats`: `(owner, pk_seed || pk_root, expiry_slot)`.
@@ -248,7 +243,7 @@ impl Ix {
                 w(req),
                 w(self.pdas.escrow(&req)),
                 r(server),
-                r(set),
+                w(set),
                 w(requester_token),
                 r(dregg_mint()),
                 r(token_2022()),
@@ -263,6 +258,7 @@ impl Ix {
         self.ix(vec![rs(prover), w(req), w(prover_token), w(self.pdas.escrow(&req)), r(dregg_mint()), r(token_2022())], vec![ix::CLAIM])
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn commit(
         &self,
         submitter: Address,
@@ -305,8 +301,7 @@ impl Ix {
         self.ix(vec![rs(payer), w(req)], d)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn settle(&self, req: Address, set: Address, prover_token: Address, requester_token: Address, treasury: Address) -> Instruction {
+    pub fn settle(&self, req: Address, set: Address, prover_token: Address, requester_token: Address) -> Instruction {
         self.ix(
             vec![
                 w(req),
@@ -315,7 +310,6 @@ impl Ix {
                 w(self.pdas.vault(&set)),
                 w(prover_token),
                 w(requester_token),
-                w(treasury),
                 w(dregg_mint()),
                 r(token_2022()),
             ],
@@ -323,8 +317,13 @@ impl Ix {
         )
     }
 
-    pub fn close_request(&self, requester: Address, req: Address, requester_token: Address) -> Instruction {
-        self.ix(vec![ws(requester), w(req), w(self.pdas.escrow(&req)), w(requester_token), r(dregg_mint()), r(token_2022())], vec![ix::CLOSE_REQUEST])
+    /// `payer` is the account that paid the request's rent at creation (the request records it,
+    /// [`request::PAYER`]); the rent goes back there.
+    pub fn close_request(&self, requester: Address, req: Address, requester_token: Address, payer: Address) -> Instruction {
+        self.ix(
+            vec![rs(requester), w(req), w(self.pdas.escrow(&req)), w(requester_token), r(dregg_mint()), r(token_2022()), w(payer)],
+            vec![ix::CLOSE_REQUEST],
+        )
     }
 
     /// With `epoch`, the signature is by the key seat `seat` held in that earlier epoch.
@@ -332,7 +331,7 @@ impl Ix {
         let mut d = vec![ix::SLASH_STAGE, seat];
         d.extend(digest);
         d.extend(sig);
-        let mut accounts = vec![ws(challenger), w(self.pdas.slash(&challenger, &set)), r(set), r(SYSTEM)];
+        let mut accounts = vec![ws(challenger), w(self.pdas.slash(&challenger, &set)), w(set), r(SYSTEM)];
         accounts.extend(epoch.map(|e| r(self.pdas.seat_key(&set, seat, e))));
         self.ix(accounts, d)
     }

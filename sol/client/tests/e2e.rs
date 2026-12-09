@@ -30,7 +30,7 @@ const TEMPLATE: [u8; 32] = [0x7e; 32];
 const FEE: u64 = 1_000_000;
 const BOND: u64 = 500_000;
 const START_UNIX: i64 = 1_796_800_000;
-const CONFIG: ConfigParams = ConfigParams { seats_bps: 1_000, burn_bps: 500, treasury_bps: 500, opener_reward: 10_000, server_fee: 50_000 };
+const CONFIG: ConfigParams = ConfigParams { seats_bps: 1_000, burn_bps: 500, opener_reward: 10_000 };
 const CLAIM_WINDOW: u64 = 300;
 const SEAT_EXPIRY: u64 = 1_000_000;
 
@@ -38,7 +38,12 @@ const SEAT_EXPIRY: u64 = 1_000_000;
 /// reward and its share of the rest.
 fn prover_share(fee: u64) -> u64 {
     let rest = fee - CONFIG.opener_reward;
-    CONFIG.opener_reward + rest - rest / 10 - rest / 20 - rest / 20
+    CONFIG.opener_reward + rest - rest / 10 - rest / 20
+}
+
+/// Lamports a transaction of `signatures` signatures costs its fee payer.
+const fn tx_fee(signatures: u64) -> u64 {
+    5_000 * signatures
 }
 
 fn seat_keys() -> &'static [JortsKey; 3] {
@@ -72,7 +77,6 @@ struct World {
     requester_token: Address,
     prover_token: Address,
     opener_token: Address,
-    treasury: Address,
     meter: Meter,
     last_logs: Vec<String>,
 }
@@ -120,7 +124,6 @@ impl World {
         let requester_token = token_acct(&mut svm, &requester.pubkey(), 100_000_000);
         let prover_token = token_acct(&mut svm, &prover.pubkey(), 100_000_000);
         let opener_token = token_acct(&mut svm, &payer.pubkey(), 100_000_000);
-        let treasury = token_acct(&mut svm, &Address::new_unique(), 0);
         let ix = Ix::new(program);
         let server_id = digest::server_id(&Keccak256, SERVER_NAME, &SPKI).unwrap();
         let set = ix.pdas.seat_set(&payer.pubkey(), 1);
@@ -139,7 +142,6 @@ impl World {
             requester_token,
             prover_token,
             opener_token,
-            treasury,
             meter: Meter::default(),
             last_logs: Vec::new(),
         }
@@ -156,11 +158,12 @@ impl World {
 
     fn new() -> Self {
         let mut w = Self::unconfigured();
-        let (p, treasury, opener_token, server_id) = (w.payer.pubkey(), w.treasury, w.opener_token, w.server_id);
+        let (p, opener_token, server_id) = (w.payer.pubkey(), w.opener_token, w.server_id);
         w.set_upgrade_authority(Some(p));
-        w.send("init_config", &[w.ix.init_config(p, treasury, &CONFIG)], &[]).unwrap();
-        w.send("register_server", &[w.ix.register_server(p, opener_token, treasury, SERVER_NAME, &SPKI, &server_id)], &[]).unwrap();
-        assert_eq!(w.balance(&treasury), CONFIG.server_fee);
+        w.send("init_config", &[w.ix.init_config(p, &CONFIG)], &[]).unwrap();
+        let tokens = w.balance(&opener_token);
+        w.send("register_server", &[w.ix.register_server(p, SERVER_NAME, &SPKI, &server_id)], &[]).unwrap();
+        assert_eq!(w.balance(&opener_token), tokens, "registration costs rent, no fee");
         let seats: Vec<(Address, [u8; 40], u64)> = (0..3).map(|k| (w.seat_owners[k].pubkey(), seat_keys()[k].public_key(), SEAT_EXPIRY)).collect();
         w.send("create_seat_set", &[w.ix.create_seat_set(p, 1, &GENESIS, 2, &seats)], &[]).unwrap();
         for k in 0..3 {
@@ -357,7 +360,7 @@ impl World {
     }
 
     fn settle(&mut self, req: Address) -> Result<u64, String> {
-        let ix = self.ix.settle(req, self.set, self.prover_token, self.requester_token, self.treasury);
+        let ix = self.ix.settle(req, self.set, self.prover_token, self.requester_token);
         self.send("settle", &[ix], &[])
     }
 
@@ -371,6 +374,14 @@ impl World {
 
     fn balance(&self, a: &Address) -> u64 {
         token::amount(&self.data(a))
+    }
+
+    fn lamports(&self, a: &Address) -> u64 {
+        self.svm.get_account(a).map_or(0, |a| a.lamports)
+    }
+
+    fn u32_at(&self, a: &Address, at: usize) -> u32 {
+        u32::from_le_bytes(self.data(a)[at..at + 4].try_into().unwrap())
     }
 }
 
@@ -455,9 +466,13 @@ fn end_to_end_fulfils_settles_and_measures() {
         e.data[64..72].copy_from_slice(&dust.to_le_bytes());
         w.svm.set_account(escrow, e).unwrap();
         let before_r = w.balance(&w.requester_token);
-        w.send("close", &[w.ix.close_request(r.pubkey(), req, w.requester_token)], &[&r]).unwrap();
+        let rent = w.lamports(&req) + w.lamports(&escrow);
+        let (before_payer, before_requester) = (w.lamports(&w.payer.pubkey()), w.lamports(&r.pubkey()));
+        w.send("close", &[w.ix.close_request(r.pubkey(), req, w.requester_token, w.payer.pubkey())], &[&r]).unwrap();
         assert_eq!(w.balance(&w.requester_token) - before_r, dust, "the escrow's residue swept to the requester");
         assert!(w.svm.get_account(&req).is_none_or(|a| a.lamports == 0));
+        assert_eq!(w.lamports(&w.payer.pubkey()) + tx_fee(2), before_payer + rent, "the rent back to whoever paid it");
+        assert_eq!(w.lamports(&r.pubkey()), before_requester);
     }
     // Seats 0 and 2 released for each of the three requests; each is owed half the seats' share.
     let set = w.data(&w.set);
@@ -649,26 +664,23 @@ fn the_claim_window_forfeits_an_uncommitted_claim() {
 #[test]
 fn only_the_upgrade_authority_initialises_the_config() {
     let mut w = World::unconfigured();
-    let (p, treasury) = (w.payer.pubkey(), w.treasury);
+    let p = w.payer.pubkey();
     let stranger = Keypair::new();
     w.svm.airdrop(&stranger.pubkey(), 1_000_000_000).unwrap();
-    assert!(w.send("init_config", &[w.ix.init_config(p, treasury, &CONFIG)], &[]).is_err(), "an immutable program: nobody");
+    assert!(w.send("init_config", &[w.ix.init_config(p, &CONFIG)], &[]).is_err(), "an immutable program: nobody");
     w.set_upgrade_authority(Some(p));
-    assert!(
-        w.send("init_config", &[w.ix.init_config(stranger.pubkey(), treasury, &CONFIG)], &[&stranger]).is_err(),
-        "first caller, not the authority"
-    );
+    assert!(w.send("init_config", &[w.ix.init_config(stranger.pubkey(), &CONFIG)], &[&stranger]).is_err(), "first caller, not the authority");
     // A ProgramData look-alike at another address naming the stranger.
     let mut fake = w.svm.get_account(&program_data(&w.program)).unwrap();
     fake.data[13..45].copy_from_slice(&stranger.pubkey().to_bytes());
     let fake_at = Address::new_unique();
     w.svm.set_account(fake_at, fake).unwrap();
-    let mut ix = w.ix.init_config(stranger.pubkey(), treasury, &CONFIG);
+    let mut ix = w.ix.init_config(stranger.pubkey(), &CONFIG);
     ix.accounts.last_mut().unwrap().pubkey = fake_at;
     assert!(w.send("init_config", &[ix], &[&stranger]).is_err(), "a forged ProgramData account");
     // sol-review F5: lamports sent to the config's address beforehand do not block it.
     w.svm.airdrop(&w.ix.pdas.config(), 1_000_000).unwrap();
-    w.send("init_config", &[w.ix.init_config(p, treasury, &CONFIG)], &[]).unwrap();
+    w.send("init_config", &[w.ix.init_config(p, &CONFIG)], &[]).unwrap();
 }
 
 /// sol-review F6: the fee split and the finisher's reward are fixed when the request is created;
@@ -679,7 +691,7 @@ fn a_funded_request_keeps_the_terms_it_was_created_with() {
     let p = w.payer.pubkey();
     let req = w.create_request(15, &price_query(), true);
     let greedy = ConfigParams { seats_bps: 8_000, opener_reward: FEE, ..CONFIG };
-    w.send("set_config", &[w.ix.set_config(p, w.treasury, &greedy)], &[]).unwrap();
+    w.send("set_config", &[w.ix.set_config(p, &greedy)], &[]).unwrap();
     let sats = [0x15; 32];
     let s = canned::session(&w.context(req), sats, [15; 32], canned::records(&canned::Spec::new(&http("{\"data\":{\"price\":3}}")), &sats));
     w.commit(req, &s).unwrap();
@@ -696,16 +708,16 @@ fn a_funded_request_keeps_the_terms_it_was_created_with() {
 }
 
 #[test]
-fn burn_plus_treasury_over_the_cap_is_refused() {
+fn a_burn_over_the_cap_is_refused() {
     let mut w = World::new();
     let p = w.payer.pubkey();
-    let over = ConfigParams { burn_bps: 1_500, treasury_bps: 501, ..CONFIG };
-    assert!(w.send("set_config", &[w.ix.set_config(p, w.treasury, &over)], &[]).is_err());
-    let at = ConfigParams { burn_bps: 1_500, treasury_bps: 500, ..CONFIG };
-    w.send("set_config", &[w.ix.set_config(p, w.treasury, &at)], &[]).unwrap();
+    let over = ConfigParams { burn_bps: 2_001, ..CONFIG };
+    assert!(w.send("set_config", &[w.ix.set_config(p, &over)], &[]).is_err());
+    let at = ConfigParams { burn_bps: 2_000, ..CONFIG };
+    w.send("set_config", &[w.ix.set_config(p, &at)], &[]).unwrap();
     let stranger = Keypair::new();
     w.svm.airdrop(&stranger.pubkey(), 1_000_000_000).unwrap();
-    assert!(w.send("set_config", &[w.ix.set_config(stranger.pubkey(), w.treasury, &at)], &[&stranger]).is_err(), "not the admin");
+    assert!(w.send("set_config", &[w.ix.set_config(stranger.pubkey(), &at)], &[&stranger]).is_err(), "not the admin");
 }
 
 #[test]
@@ -1255,7 +1267,7 @@ fn consumer_program_asks_by_cpi_and_reads_the_answer_without_cpi() {
                 m(req, true),
                 m(w.ix.pdas.escrow(&req), true),
                 m(w.server, false),
-                m(w.set, false),
+                m(w.set, true),
                 m(consumer_token, true),
                 m(dregg_mint(), false),
                 m(token_2022(), false),
@@ -1326,4 +1338,155 @@ fn consumer_program_asks_by_cpi_and_reads_the_answer_without_cpi() {
     w.svm.set_account(w.ix.pdas.request(&consumer, 78), forged.clone()).unwrap();
     w.send("consumer_use", &[use_ix(78)], &[]).unwrap();
     assert!(w.send("consumer_use", &[use_ix(nonce)], &[]).is_err(), "the older answer cannot roll the price back");
+
+    // Close: by the admin only, once the request settled; the residue to the consumer's token
+    // account, the rent to the admin who paid it when asking (not stranded in the consumer).
+    let close_ix = |caller: Address, payer: Address| Instruction {
+        program_id: consumer_prog,
+        accounts: vec![
+            AccountMeta::new_readonly(caller, true),
+            m(consumer, false),
+            m(req, true),
+            m(pdas.escrow(&req), true),
+            m(consumer_token, true),
+            m(dregg_mint(), false),
+            m(token_2022(), false),
+            m(payer, true),
+            m(sol_program, false),
+        ],
+        data: vec![3u8],
+    };
+    assert!(w.send("consumer_close", &[close_ix(p, p)], &[]).is_err(), "not settled yet");
+    w.send("settle", &[w.ix.settle(req, set, w.prover_token, consumer_token)], &[]).unwrap();
+    assert!(w.send_signed_v0("consumer_close", &[close_ix(stranger.pubkey(), p)], &stranger).is_err(), "only the admin closes");
+    assert!(w.send("consumer_close", &[close_ix(p, stranger.pubkey())], &[]).is_err(), "the rent goes to whoever paid it");
+    let rent = w.lamports(&req) + w.lamports(&pdas.escrow(&req));
+    let before = w.lamports(&p);
+    w.send("consumer_close", &[close_ix(p, p)], &[]).unwrap();
+    assert_eq!(w.lamports(&req), 0);
+    assert_eq!(w.lamports(&p) + tx_fee(1), before + rent, "the admin's rent is back");
+}
+
+/// A request is closed by its requester only, after settlement, and its rent goes to the account
+/// that paid it at creation, not to the requester (who may be a program that cannot spend it).
+#[test]
+fn a_request_closes_after_settlement_and_its_rent_goes_to_its_payer() {
+    let mut w = World::new();
+    let req = w.create_request(90, &price_query(), true);
+    let r = w.requester.insecure_clone();
+    let (payer, rt) = (w.payer.pubkey(), w.requester_token);
+    let close = |w: &mut World, to: Address| w.send("close", &[w.ix.close_request(r.pubkey(), req, rt, to)], &[&r]);
+    assert!(close(&mut w, payer).is_err(), "not settled");
+    // Expire it uncommitted (the claim window) and settle.
+    w.svm.warp_to_slot(w.now().0 + CLAIM_WINDOW + 1);
+    w.settle(req).unwrap();
+    assert!(close(&mut w, r.pubkey()).is_err(), "the rent is not the requester's");
+    let stranger = Keypair::new();
+    w.svm.airdrop(&stranger.pubkey(), 1_000_000_000).unwrap();
+    assert!(w.send("close", &[w.ix.close_request(stranger.pubkey(), req, rt, payer)], &[&stranger]).is_err(), "only the requester closes");
+    let rent = w.lamports(&req) + w.lamports(&w.ix.pdas.escrow(&req));
+    let before = w.lamports(&payer);
+    close(&mut w, payer).unwrap();
+    assert_eq!(w.lamports(&payer) + tx_fee(2), before + rent);
+}
+
+/// A seat set is closed by its creator once nothing refers to it: no unsettled request, no open
+/// key log, no staged challenge, no stake or fees in its vault. Key logs close by the seat's
+/// owner after the challenge period (rent to whoever posted the rotation); a staged challenge is
+/// withdrawn by its challenger; a server pin by whoever registered it. Every rent goes back.
+#[test]
+fn seat_sets_key_logs_challenges_and_pins_close_when_unused_and_return_their_rent() {
+    use pqtlsn_sol_wire::account::seats as st;
+    let mut w = World::new();
+    let creator = w.payer.pubkey();
+    let creator_token = token_acct(&mut w.svm, &creator, 0);
+    let close_set = |w: &mut World| w.send("close_seat_set", &[w.ix.close_seat_set(creator, w.set, creator_token)], &[]);
+    // A request names the set until it settles.
+    let req = w.create_request(91, &price_query(), true);
+    assert_eq!(w.u32_at(&w.set, st::OPEN_REQUESTS), 1);
+    assert!(close_set(&mut w).is_err(), "an unsettled request");
+    w.svm.warp_to_slot(w.now().0 + CLAIM_WINDOW + 1);
+    w.settle(req).unwrap();
+    assert_eq!(w.u32_at(&w.set, st::OPEN_REQUESTS), 0);
+    assert!(close_set(&mut w).is_err(), "stake in the vault");
+
+    // Seat 1 rotates (a key log, paid by a third party) and a challenge is staged and withdrawn.
+    let rotator = Keypair::new();
+    w.svm.airdrop(&rotator.pubkey(), 1_000_000_000).unwrap();
+    let new = JortsKey::generate([0x91; 32], [0x92; 20]);
+    let new_pk = new.public_key();
+    let exp = w.now().0 + 10;
+    let d = pqtlsn_sol_wire::ix::Rotation {
+        program_id: w.program.to_bytes(),
+        seat_set: w.set.to_bytes(),
+        seat: 1,
+        epoch: 0,
+        new_pk_seed: new_pk[..20].try_into().unwrap(),
+        new_pk_root: new_pk[20..].try_into().unwrap(),
+        new_expiry: exp,
+    }
+    .digest(&Keccak256);
+    let sig = seat_keys()[1].sign(40, &d, &[1; 20]).unwrap();
+    let rot = w.ix.rotate_seat_root(rotator.pubkey(), w.set, 1, 0, &new_pk, exp, &sig);
+    w.send_signed_v0("rotate", &[rot], &rotator).unwrap();
+    assert_eq!(w.u32_at(&w.set, st::KEY_LOGS), 1);
+    let ch = Keypair::new();
+    w.svm.airdrop(&ch.pubkey(), 1_000_000_000).unwrap();
+    let dg = [0xd9; 32];
+    let sig0 = seat_keys()[0].sign(41, &dg, &[0; 20]).unwrap();
+    let ch_before = w.lamports(&ch.pubkey());
+    w.send_signed_v0("slash_stage", &[w.ix.slash_stage(ch.pubkey(), w.set, 0, None, &dg, &sig0)], &ch).unwrap();
+    assert_eq!(w.u32_at(&w.set, st::SLASHES), 1);
+    assert!(w.send("cancel_slash", &[w.ix.cancel_slash(creator, w.set)], &[]).is_err(), "not this challenger's");
+    w.send_signed_v0("cancel_slash", &[w.ix.cancel_slash(ch.pubkey(), w.set)], &ch).unwrap();
+    assert_eq!(w.u32_at(&w.set, st::SLASHES), 0);
+    assert_eq!(w.lamports(&ch.pubkey()) + 2 * tx_fee(1), ch_before, "the challenge's rent back");
+
+    // Every seat ends and its stake is withdrawn after the challenge period.
+    let mut owner_tokens = Vec::new();
+    for k in 0..3 {
+        let o = w.seat_owners[k].insecure_clone();
+        owner_tokens.push(token_acct(&mut w.svm, &o.pubkey(), 0));
+        w.send("expire_seat", &[w.ix.expire_seat(o.pubkey(), w.set, k as u8)], &[&o]).unwrap();
+    }
+    let owner1 = w.seat_owners[1].insecure_clone();
+    let close_log = |w: &mut World, payer: Address| w.send("close_key_log", &[w.ix.close_key_log(owner1.pubkey(), w.set, 1, 0, payer)], &[&owner1]);
+    assert!(close_log(&mut w, rotator.pubkey()).is_err(), "inside the challenge period");
+    w.svm.warp_to_slot(w.now().0 + st::STAKE_CHALLENGE_SLOTS + 1);
+    for (k, t) in owner_tokens.iter().enumerate() {
+        let o = w.seat_owners[k].insecure_clone();
+        w.send("withdraw_stake", &[w.ix.withdraw_stake(o.pubkey(), w.set, *t, k as u8)], &[&o]).unwrap();
+    }
+    assert!(close_set(&mut w).is_err(), "a key log is open");
+    assert!(close_log(&mut w, creator).is_err(), "the rent goes to whoever posted the rotation");
+    let log = w.ix.pdas.seat_key(&w.set, 1, 0);
+    let (log_rent, rot_before) = (w.lamports(&log), w.lamports(&rotator.pubkey()));
+    close_log(&mut w, rotator.pubkey()).unwrap();
+    assert_eq!(w.lamports(&rotator.pubkey()), rot_before + log_rent);
+    assert_eq!(w.u32_at(&w.set, st::KEY_LOGS), 0);
+
+    // Unused now: closed, and tokens anyone sent the vault go to the creator.
+    let vault = w.ix.pdas.vault(&w.set);
+    let mut v = w.svm.get_account(&vault).unwrap();
+    v.data[64..72].copy_from_slice(&5u64.to_le_bytes());
+    w.svm.set_account(vault, v).unwrap();
+    let stranger = Keypair::new();
+    w.svm.airdrop(&stranger.pubkey(), 1_000_000_000).unwrap();
+    let st_tok = token_acct(&mut w.svm, &stranger.pubkey(), 0);
+    assert!(w.send("close_seat_set", &[w.ix.close_seat_set(stranger.pubkey(), w.set, st_tok)], &[&stranger]).is_err(), "only the creator");
+    let rent = w.lamports(&w.set) + w.lamports(&vault);
+    let before = w.lamports(&creator);
+    close_set(&mut w).unwrap();
+    assert_eq!(w.balance(&creator_token), 5);
+    assert_eq!(w.lamports(&w.set), 0);
+    assert_eq!(w.lamports(&creator) + tx_fee(1), before + rent);
+
+    // The server pin: only its registrant closes it, and anyone may register it again.
+    let sid = w.server_id;
+    assert!(w.send("close_server", &[w.ix.close_server(stranger.pubkey(), &sid)], &[&stranger]).is_err(), "not the registrant");
+    let rent = w.lamports(&w.server);
+    let before = w.lamports(&creator);
+    w.send("close_server", &[w.ix.close_server(creator, &sid)], &[]).unwrap();
+    assert_eq!(w.lamports(&creator) + tx_fee(1), before + rent);
+    w.send("register_server", &[w.ix.register_server(stranger.pubkey(), SERVER_NAME, &SPKI, &sid)], &[&stranger]).unwrap();
 }

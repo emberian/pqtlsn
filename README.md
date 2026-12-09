@@ -270,9 +270,12 @@ ciphertext and nothing else can stop a stream.
 **Fees.** Fees, prover bonds and seat stake are in the DREGG token (Token-2022) only; SOL pays transaction
 fees and rent. The requester escrows the fee; on opening it is split between the prover (with the opener's reward, at most
 a tenth of the fee: only the prover holds the ciphertext, so a front-runner copying the concluding stream
-transaction gains nothing), the seats whose released share was on the reconstructed polynomial, a burn share and
-a treasury share (burn plus treasury capped at 2,000 bps by a program constant); the split is fixed when the
-request is created. Every server outcome pays the prover and returns its bond: a value, an HTTP error status,
+transaction gains nothing), the seats whose released share was on the reconstructed polynomial, and a burn share (capped at 2,000 bps by
+a program constant); nothing goes to a treasury or to the builders, and registering a server costs only its
+rent. The split is fixed when the request is created. Every account's rent goes back to whoever paid it when
+the account is closed: a settled request by its requester (a consumer program by CPI), a seat set nothing refers
+to by its creator, a rotated-away key's log by the seat's owner after the challenge period, a server pin by its
+registrant, a staged challenge by its challenger. Every server outcome pays the prover and returns its bond: a value, an HTTP error status,
 a body too long, or no match. The bond goes to the requester for a record failing its tag, committed records
 that stop before the HTTP message ends, no commitment within the claim window, or a released request not
 streamed to its end by the deadline plus the grace period. If the commitment landed and fewer than `t` seats
