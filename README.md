@@ -34,6 +34,34 @@ numbers change daily. Do not rely on it for anything of value.**
 
 Every receipt names its engine inside the signed bytes; `pqtlsn verify` reports it.
 
+## The split hybrid (`--split-hybrid`)
+
+For `X25519MLKEM768` with two parties, either engine can also run with nothing of the key exchange shared
+(`KeyExchange::SplitHybrid`, `pqtlsn_mpc::split_hybrid`): the prover alone generates the ML-KEM-768 key and
+decapsulates with unmodified FIPS 203 (full Fujisaki-Okamoto check), the notary alone holds the X25519 scalar,
+and the only joint computation is the key schedule from `HKDF-Extract` of `K_mlkem || ss_x25519`, each party
+inputting its half. Privacy against the notary then rests on ML-KEM-768 alone; integrity against the prover
+rests on X25519 not being broken during the session (and, as always, on the server's certificate signature),
+not on ML-KEM. The receipt says which (engine bytes 3 and 4), and a notary serves it only if configured to
+(`notary-serve --serve-split-hybrid`). Two parties and the hybrid group only.
+
+It removes key generation in the computation, the ML-KEM decode and `G`, and the X25519 share conversion; the
+key schedule, which dominates, stays (handshake stage 309,894 AND gates against 350,336). Live, prover and notary
+in one process on one workstation (persvati), single runs, `pqtlsn notarize-2pc --group hybrid`:
+
+| server | engine | key exchange | preprocessing | online | online rounds | peak RSS |
+|---|---|---|---|---|---|---|
+| pq.cloudflareresearch.com | authenticated | shared | 2.83 s, 75.6 MB | 1.37 s, 25.0 MB | 54 | 1.46 GB |
+| pq.cloudflareresearch.com | authenticated | split | 3.64 s, 65.4 MB | 1.67 s, 21.1 MB | 41 | 1.29 GB |
+| pq.cloudflareresearch.com | asymmetric | shared | 1.01 s, 0.4 MB | 1.16 s, 24.1 MB | 45 | 0.76 GB |
+| pq.cloudflareresearch.com | asymmetric | split | 0.98 s, 0.4 MB | 1.03 s, 20.7 MB | 34 | 0.71 GB |
+| api.anthropic.com | authenticated | shared | 3.09 s, 75.6 MB | 1.35 s, 25.0 MB | 54 | 1.46 GB |
+| api.anthropic.com | authenticated | split | 2.34 s, 65.4 MB | 1.12 s, 21.1 MB | 41 | 1.28 GB |
+| api.anthropic.com | asymmetric | shared | 0.76 s, 0.4 MB | 0.88 s, 24.1 MB | 45 | 0.76 GB |
+| api.anthropic.com | asymmetric | split | 0.75 s, 0.4 MB | 0.72 s, 20.7 MB | 34 | 0.69 GB |
+
+Wall-clock times vary by tens of percent between runs; bytes and rounds do not.
+
 ## What is borrowed and what is ours
 
 Almost every idea here is published by others. Ours is the composition, the implementation and the
@@ -92,8 +120,8 @@ one it computes itself. `pqtlsn verify receipt.pqtlsn --pin <seat key digest>` c
 
 - The server is authenticated by its WebPKI certificate, which today is almost always a classical
   signature. A post-quantum key exchange does not change that.
-- The X25519 half of the hybrid group and the Poly1305 key shares use passively secure multiplication; an
-  active cheater can learn one selective-failure bit per session about a single-use value.
+- The X25519 half of the hybrid group (when it is shared) and the Poly1305 key shares use passively secure
+  multiplication; an active cheater can learn one selective-failure bit per session about a single-use value.
 - Silent OT adds a learning-parity-with-noise assumption.
 - In the quorum mode every party runs in one process; only the two-party mode can put the notary in
   another process (`pqtlsn notary-serve`, `pqtlsn notarize-2pc --notary host:port`).
