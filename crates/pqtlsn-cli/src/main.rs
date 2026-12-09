@@ -6,7 +6,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use pqtlsn_crypto::tls13::CipherSuite as MpcSuite;
 use pqtlsn_mpc::notarize::{decrypt_response, notarize as mpc_notarize, Timing};
 use pqtlsn_mpc::quorum::{cert_chain_digest, count_valid_receipts, request_commitment, response_commitment, Receipt, Statement};
-use pqtlsn_mpc::session::{Config, Mode, Session};
+use pqtlsn_mpc::session::{Config, Engine, Mode, Session};
 use pqtlsn_tls::flight::FlightPolicy;
 use pqtlsn_tls::receipt::{verify_receipt, PqNotarizedReceipt};
 use pqtlsn_tls::{connect_tcp, ClientConfig, NamedGroup};
@@ -28,6 +28,25 @@ enum GroupChoice {
     Hybrid,
 }
 
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum EngineChoice {
+    /// Authenticated garbling: actively secure, peek resistant (the prover cannot read the
+    /// response before the notary signs).
+    Authenticated,
+    /// Garble-then-prove: an order of magnitude less traffic; no forged receipt, but a cheating
+    /// prover can read the response before committing to it (it then gets no receipt).
+    Asymmetric,
+}
+
+impl EngineChoice {
+    fn engine(self) -> Engine {
+        match self {
+            Self::Authenticated => Engine::Authenticated,
+            Self::Asymmetric => Engine::Asymmetric,
+        }
+    }
+}
+
 #[derive(Subcommand)]
 enum Commands {
     /// Probe live TLS servers for pure MLKEM1024 and hybrid X25519MLKEM768 support.
@@ -47,6 +66,8 @@ enum Commands {
         /// Put the released server traffic secret in the receipt, so anyone can read the response.
         #[arg(long)]
         disclose_response: bool,
+        #[arg(long, default_value = "authenticated")]
+        engine: EngineChoice,
     },
     /// Notarize one HTTPS GET with the prover and `n` notary seats, `t` of which release.
     NotarizeQuorum {
@@ -237,6 +258,7 @@ fn notarize(
     raw_headers: &[String],
     choice: GroupChoice,
     disclose_response: bool,
+    engine: Engine,
 ) -> Result<(), String> {
     let url = parse_https_url(url_text)?;
     let headers = parse_headers(raw_headers)?;
@@ -250,6 +272,7 @@ fn notarize(
     let mode = if seats == 1 { Mode::TwoParty } else { Mode::Quorum { seats, threshold } };
     let mut cfg = Config::new(mpc_group, MpcSuite::ChaCha20Poly1305Sha256, mode);
     cfg.max_request_len = request.len();
+    cfg.engine = engine;
     let started = std::time::Instant::now();
     let mut session = Session::new(cfg, FlightPolicy::web(url.host.clone(), now_unix())).map_err(|e| e.to_string())?;
     let mut stream = std::net::TcpStream::connect((url.host.as_str(), url.port)).map_err(|e| e.to_string())?;
@@ -268,6 +291,7 @@ fn notarize(
         "cipher_suite": format!("{:#06x}", MpcSuite::ChaCha20Poly1305Sha256.id()),
         "seats": seats,
         "threshold": threshold,
+        "engine": format!("{engine:?}"),
         "redacted_headers": redact_headers,
         "statement": hex::encode(n.statement.to_bytes()),
         "signed_message": hex::encode(&n.release.signed_message),
@@ -366,11 +390,11 @@ fn main() {
     let cli = Cli::parse();
     let result = match cli.command {
         Commands::Probe { host_port } => probe(&host_port),
-        Commands::Notarize2pc { url, redact_header, headers, group, disclose_response } => {
-            notarize(&url, 1, 1, &redact_header, &headers, group, disclose_response)
+        Commands::Notarize2pc { url, redact_header, headers, group, disclose_response, engine } => {
+            notarize(&url, 1, 1, &redact_header, &headers, group, disclose_response, engine.engine())
         }
         Commands::NotarizeQuorum { t, n, url, redact_header, headers, group, disclose_response } => {
-            notarize(&url, usize::from(n), usize::from(t), &redact_header, &headers, group, disclose_response)
+            notarize(&url, usize::from(n), usize::from(t), &redact_header, &headers, group, disclose_response, Engine::Authenticated)
         }
         Commands::Verify { receipt_json } => verify(&receipt_json),
     };
