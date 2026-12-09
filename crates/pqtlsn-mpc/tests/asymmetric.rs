@@ -273,10 +273,10 @@ fn asymmetric_x25519mlkem768_session() {
     asymmetric_session(NamedGroup::X25519MlKem768);
 }
 
-/// Stage indices of a session with one request (MLKEM1024, SHA-256: the opened-inner-state key
-/// schedule, `pqtlsn_mpc::kschedule`): key-generation noise, H1, H2, Ms, A1, A2 (garbled ahead in
-/// that order), request, tag.
-const REQUEST_STAGE: usize = 6;
+/// Stage indices of a session with one request: key-generation noise, handshake, open,
+/// application keys, request, tag. (The opened-inner-state schedule, `pqtlsn_mpc::kschedule`, is
+/// off: review F1.)
+const REQUEST_STAGE: usize = 4;
 
 /// A session that completes on the wire (the server accepts the request and answers) but whose
 /// prover cheated in a way only the proof sees: the notary refuses to sign and nothing is released.

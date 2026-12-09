@@ -12,6 +12,13 @@ ML-DSA-87, that a third party can check: this server sent this response to this 
 **Status: research code under active development. It has not been audited. Interfaces, wire formats and
 numbers change daily. Do not rely on it for anything of value.**
 
+**Known defect at this commit (core review F2, high).** In a two-party session with the key-update split
+(`--key-update-split`), the notary alone seals the request's tail and the prover cannot check what it sealed,
+so a dishonest notary can change the request body the server executes under the prover's credential. Do not
+use the two-party engines with a credential in the request and the key-update split at this commit. (Core
+review F1, the opened-inner-state key schedule through which a two-party notary could read the request, is
+switched off as of this commit.)
+
 What it does today, against live servers: notarize an HTTPS exchange with `api.anthropic.com`,
 `api.openai.com`, `generativelanguage.googleapis.com`, `www.google.com` and `pq.cloudflareresearch.com`, with a
 credential header hidden from the notary and a prompt of kilobytes (so far with placeholder credentials, so the
@@ -48,7 +55,7 @@ mode inside the signed bytes, and `pqtlsn verify` reports them, because they do 
 | Parties | prover + seats, at most four of which compute (a larger quorum names a committee) | prover + one notary |
 | A forged receipt | prevented | prevented |
 | The prover reading the response before committing to it | prevented | **not prevented** (a cheating prover gets no receipt, but can look and retry) |
-| Cost of one session against a live server (single runs, subject to change) | about 85 MB; about 2.4 s and 1.45 GB per party | about 21 MB; about 1.3 s and 0.45 GB per party |
+| Cost of one session against a live server (single runs, subject to change) | about 105 MB; about 2.4 s and 1.45 GB per party | about 24 MB; about 1.3 s and 0.45 GB per party |
 
 The asymmetric core uses the fact that every secret the notary holds is single-use: the notary opens them to
 the prover after the response is committed, and signs only after a proof that everything it decoded was correct.
@@ -187,6 +194,12 @@ removed when its fix lands:
 - Seat keys are not bound into the signed statement; off-chain verifiers rely on `verify` refusing a repeated
   key and on `--pin` listing each seat's key in order (G2, part 3).
 - The Shamir sharing of the traffic secret at release is computed outside the Lean-emitted programs.
+- With the prover's pad gone, one seat holds the server traffic key during a two-party session; with a
+  network attacker it can get forged records committed (review-3 H1).
+- A prover is paid in full for a server alert it provoked, without fetching anything (H2).
+- Idle seats, and seats that post a wrong share, are paid (H3).
+
+Medium and low findings of the third review (M1 to M3, L1 to L7) are also open.
 
 A Solana program asks for a value from an HTTPS API, a prover fetches it in a pqtlsn session, and the
 program decrypts the server's response and extracts the value itself. The seats attest as little as
@@ -330,9 +343,14 @@ and the Lean.
   withholding the server application key until the ciphertext is committed, follow DECO, TLSNotary,
   DiStefano and Garble-then-Prove. Garble-then-prove itself, three-halves garbling, QuickSilver, Ferret and
   authenticated garbling are used as published.
-- The key schedule opens each secret HMAC key's inner state to every party and keeps the outer one, as
-  Garble-then-Prove §5 does for TLS 1.2: every inner hash is computed locally, and the SHA-256 suites take 18
-  compressions inside the computation instead of 26 (`pqtlsn_mpc::kschedule`).
+- A key schedule that opens each secret HMAC key's inner state to every party and keeps the outer one, as
+  Garble-then-Prove §5 does for TLS 1.2, took 18 SHA-256 compressions inside the computation instead of 26. It
+  is withdrawn, for a soundness defect: each inner digest came from one seat and nothing tied it to its label,
+  so a two-party notary could put the digest of `derived` in the slot of `c hs traffic`, be shown `D`, and
+  derive the client write key, that is, read the prover's request (`pqtlsn_mpc::kschedule`, whose test shows
+  it). Every session runs the stages that fix each label inside the circuit. Removing it costs, for two-party
+  `MLKEM1024`, 152,543 AND gates (621,002 in the key schedule against 468,459), and a live session about
+  20 MB (authenticated, 105 MB against 85) or 4 MB (asymmetric, 24 MB against 21).
 - The resumption engine is *Ticket to Hide* (Little, Roche, Varia, ePrint 2026/540): the verifier alone holds
   the key exchange and a resumption secret, the prover alone holds the transcript hash, and no key exchange
   happens inside the computation (263K AND gates in their measurements). Ours are the post-quantum groups, the
@@ -346,7 +364,11 @@ offline test server of the end-to-end tests (a 2-byte JSON request, one response
 commit `a2e5726` (the integrator's table `integrator/measurements/meas2.md` in the swarm notes; each
 `Session::report` prints the same per-phase table). Offline is base OT and preprocessing; online is everything
 from the `ClientHello` to the release. Wall-clock times vary by tens of percent between runs; bytes, rounds
-and gate counts do not. Numbers from different machines are not comparable.
+and gate counts do not. Numbers from different machines are not comparable. The rows with
+`TLS_CHACHA20_POLY1305_SHA256` and the shared key exchange were measured with the opened-inner-state key
+schedule, since withdrawn (above): those sessions now evaluate about 152,000 more AND gates and send about a
+quarter more bytes (authenticated) or a fifth more (asymmetric) than these rows show, until they are measured
+again.
 
 ### Two parties, `TLS_CHACHA20_POLY1305_SHA256`
 

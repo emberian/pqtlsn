@@ -2,6 +2,13 @@
 //! 18 SHA-256 compressions in the computation instead of 26 (19 instead of 27 for
 //! `X25519MLKEM768`), after Xie, Yang, Wang, Yu, *Garble-then-Prove*, ePrint 2023/964, §5.
 //!
+//! **No session runs these stages** ([`applies`]). Each digest below is seat 1's input alone and
+//! the circuit does not tie it to its label, so the argument under "Why each engine's promise
+//! survives" holds only for honest digests: a notary that inputs the `derived` digest in the
+//! `c hs traffic` slot is shown `D` by Ms, and from it derives `MS`, `CATS_0` and the client write
+//! key (`tests::a_notary_digest_of_another_label_opens_the_client_key`). The statements below about
+//! what the notary learns are false against such a notary.
+//!
 //! # What is opened, and to whom
 //!
 //! For each secret HMAC key `k` in {`HS`, `D` = Derive-Secret(HS, "derived"), `MS`, `CATS_0`}
@@ -62,10 +69,23 @@ use crate::xorand::Program;
 use pqtlsn_crypto::hmac_states::inner;
 use pqtlsn_crypto::kdf::{hkdf_label, HashAlg};
 
-/// Whether this configuration runs the opened-inner-state schedule: SHA-256 with a 32-byte client
-/// key, the shared key exchange, and a party count with an emitted H1 program.
+/// Whether a session runs the opened-inner-state schedule. None does: the stages take each inner
+/// digest from seat 1 alone, so the label is chosen by whoever supplies it, and a two-party notary
+/// that puts the `derived` digest in the `c hs traffic` slot is shown `D`, then the client key
+/// (`tests::a_notary_digest_of_another_label_opens_the_client_key`). Sessions run the handshake and
+/// application stages, which fix every label inside the circuit.
 #[must_use]
 pub fn applies(cfg: &Config) -> bool {
+    ENABLED && shape_fits(cfg)
+}
+
+/// Off until every party's digest enters each stage and gates what it opens (review F1).
+const ENABLED: bool = false;
+
+/// Whether the stages here can be built for this configuration: SHA-256 with a 32-byte client
+/// key, the shared key exchange, and a party count with an emitted H1 program.
+#[must_use]
+pub fn shape_fits(cfg: &Config) -> bool {
     cfg.key_exchange == KeyExchange::Shared && cfg.suite.hash() == HashAlg::Sha256 && cfg.suite.aead().key_len() == 32 && h1_program(cfg).is_some()
 }
 
@@ -94,7 +114,7 @@ fn id(tag: &str, cfg: &Config, extra: &[u8]) -> [u8; 32] {
 #[must_use]
 pub fn h1_stage(cfg: &Config, ek_hash: &[u8; 32]) -> Stage {
     let n = cfg.computing();
-    let program = h1_program(cfg).expect("kschedule::applies");
+    let program = h1_program(cfg).expect("kschedule::shape_fits");
     let mut b = Builder::new();
     let width = crate::gadgets::decode_rounding_bits(n).expect("rounded decode");
     let w_in: Vec<Bits> = (0..n).map(|p| b.inputs(p, 256 * width)).collect();
@@ -279,7 +299,7 @@ mod tests {
         for group in [NamedGroup::MlKem1024, NamedGroup::X25519MlKem768] {
             for mode in [Mode::TwoParty, Mode::Quorum { seats: 2, threshold: 2 }, Mode::Quorum { seats: 3, threshold: 2 }] {
                 let cfg = Config::new(group, CipherSuite::ChaCha20Poly1305Sha256, mode);
-                assert!(applies(&cfg));
+                assert!(shape_fits(&cfg));
                 let n = mode.parties();
                 let k = crate::gadgets::decode_rounding_bits(n).unwrap();
                 let (ekh, hh1, hh2) = (prg.seed(), alg.hash(&prg.seed()), alg.hash(&prg.seed()));
@@ -383,6 +403,50 @@ mod tests {
                     a2_stage(&cfg, &[0; 256]).circuit.ands
                 );
             }
+        }
+    }
+
+    /// Review F1: in a two-party session the notary is the only supplier of the H2 digests, so it
+    /// may put the inner digest of `derived` in the `c hs traffic` slot. Ms then opens `D` where
+    /// `CHTS` belongs, and from `D` and the handshake hash (which it holds) the notary derives the
+    /// client write key: the prover's request. The stages as written cannot refuse this, which is
+    /// why no session runs them ([`applies`]).
+    #[test]
+    fn a_notary_digest_of_another_label_opens_the_client_key() {
+        let alg = HashAlg::Sha256;
+        let mut prg = Prg::new(&[0x7d; 32], 0);
+        for group in [NamedGroup::MlKem1024, NamedGroup::X25519MlKem768] {
+            let cfg = Config::new(group, CipherSuite::ChaCha20Poly1305Sha256, Mode::TwoParty);
+            assert!(shape_fits(&cfg));
+            assert!(!applies(&cfg), "{group:?}: a session runs the opened schedule");
+            let (hs, hh1, hh2) = (prg.seed().to_vec(), alg.hash(&prg.seed()), alg.hash(&prg.seed()));
+            let d = kdf::derive_secret(alg, &hs, "derived", &alg.hash(b""));
+            let cats = kdf::derive_secret(alg, &hkdf_extract(alg, &d, &[0u8; 32]), "c ap traffic", &hh2);
+            let key = hkdf_expand_label(alg, &cats, "key", b"", 32);
+            let (iv1_hs, iv2_hs) = key_states(&hs);
+
+            // H2, the notary (seat 1) supplying the `derived` digest in the CHTS slot.
+            let mut dg = h2_digests(&iv1_hs, &hh1);
+            dg[..32].copy_from_slice(&expand_inner(&iv1_hs, 32, "derived", &alg.hash(b"")));
+            let st = h2_stage(&cfg, &[0; 256]);
+            let mut x = state_bits(&iv2_hs);
+            x.extend(seats(2, &dg));
+            let w = st.circuit.eval(&x);
+            let kept: Vec<bool> = st.keep.iter().map(|b| Circuit::read(&w, *b)).collect();
+            let iv1_d = state_from_bits(&read(&w, &st.outputs[0].bits));
+
+            // Ms opens "CHTS" to every party.
+            let st = ms_stage(&cfg, &[0; 768]);
+            let mut x = kept;
+            x.extend(seats(2, &ms_digest(&iv1_d)));
+            let w = st.circuit.eval(&x);
+            let opened = from(&read(&w, &st.outputs[0].bits));
+            assert_eq!(opened[..32], d[..], "{group:?}: Ms opened D in the CHTS slot");
+
+            // The notary's view alone: the opened slot and the handshake hash give the client key.
+            let ms = hkdf_extract(alg, &opened[..32], &[0u8; 32]);
+            let stolen = hkdf_expand_label(alg, &kdf::derive_secret(alg, &ms, "c ap traffic", &hh2), "key", b"", 32);
+            assert_eq!(stolen, key, "{group:?}: the notary derived the client write key");
         }
     }
 
