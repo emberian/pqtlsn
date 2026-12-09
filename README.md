@@ -1,15 +1,25 @@
 # pqtlsn
 
-A TLS 1.3 notary whose client key exchange is post-quantum and is never held by one party.
+A notary for TLS 1.3 connections whose key exchange is post-quantum, where no single party ever holds the
+client's keys.
 
-The TLS client is split between a **prover** and one **notary**, or between a prover and a **quorum of
-notary seats**. Together they complete a handshake with an ordinary server using `X25519MLKEM768`
-(0x11EC), `MLKEM1024` (0x0202) or `MLKEM768` (0x0201). The notary signs what crossed the wire, and
-the key that decrypts the server's response is released only after the response ciphertext is committed.
-The result is a receipt (ML-DSA-87) that a third party can check.
+A **prover** and one **notary**, or a prover and a **quorum of notary seats**, together act as the TLS client
+towards an ordinary server (`X25519MLKEM768` 0x11EC, `MLKEM1024` 0x0202, `MLKEM768` 0x0201). Every seat checks
+the server's certificate itself, the seats sign what crossed the wire, and the key that decrypts the server's
+response is released only after the response ciphertext is committed. The result is a receipt, signed with
+ML-DSA-87, that a third party can check: this server sent this response to this request.
 
 **Status: research code under active development. It has not been audited. Interfaces, wire formats and
 numbers change daily. Do not rely on it for anything of value.**
+
+What it does today, against live servers: notarize an HTTPS exchange with `api.anthropic.com`,
+`api.openai.com`, `generativelanguage.googleapis.com`, `www.google.com` and `pq.cloudflareresearch.com`, with a
+credential header hidden from the notary and a prompt of kilobytes (so far with placeholder credentials, so the
+notarized responses are the servers' authentication errors).
+
+Our claim, stated narrowly: ML-KEM decapsulation with a secret-shared key, against a stock TLS 1.3 server,
+implemented and measured, for two parties and for a `(t, N)` quorum, with the circuits it evaluates emitted
+from Lean together with proofs that they compute what the standards specify.
 
 ## What is here
 
@@ -22,19 +32,30 @@ numbers change daily. Do not rely on it for anything of value.**
 | `lean/` | Lean 4: circuits as XOR-AND rows with theorems that the emitted circuit computes its specification: SHA-256 and SHA-512 compression, Keccak-f[1600], the ChaCha20 block, the rounded ML-KEM decode, and the handshake and application-key stages as whole programs that output what RFC 8446 specifies. The Rust side loads the emitted, pinned artifacts; no hand-written version of those circuits remains |
 | `lean-games/` | Lean 4 with Mathlib, separate from `lean/`: a game-based proof in the random-oracle model that the KEM without the Fujisaki-Okamoto re-encryption is IND-1CCA once the ciphertext is in the key derivation (`PqTlsnGames.ind1cca_le`: advantage at most `2 (q_H + 1) · Adv^{IND-CPA}` of an explicit reduction `+ q_H (q_H + 1) / 2^256` at K-PKE's interface), and the one-query attack on the unbound KEM as an adversary in the same game |
 
-## Two engines
+
+## Choices a session makes
+
+A session is configured along independent axes. Every receipt names its evaluation core and key-exchange
+mode inside the signed bytes, and `pqtlsn verify` reports them, because they do not give the same guarantees.
+
+### Evaluation core
 
 | | Authenticated | Asymmetric |
 |---|---|---|
-| Construction | authenticated garbling (Wang, Ranellucci, Katz 2017; two-party form after Katz, Ranellucci, Rosulek, Wang 2018) | garble-then-prove (Xie, Yang, Wang, Yu 2024) with three-halves garbling (Rosulek, Roy 2021: 24.6 bytes per AND gate against 32) and a QuickSilver proof |
+| Construction | authenticated garbling (Wang, Ranellucci, Katz 2017; two-party form after Katz, Ranellucci, Rosulek, Wang 2018) over silent OT (Ferret) | garble-then-prove (Xie, Yang, Wang, Yu 2024) with three-halves garbling (Rosulek, Roy 2021) and a QuickSilver proof |
 | Parties | prover + any number of seats | prover + one notary |
 | A forged receipt | prevented | prevented |
 | The prover reading the response before committing to it | prevented | **not prevented** (a cheating prover gets no receipt, but can look and retry) |
 | Cost of one session against a live server (single runs, subject to change) | about 95 MB; about 4 s and 1.65 GB per party | about 24 MB; about 2 s and 0.55 GB per party |
 
-Every receipt names its engine inside the signed bytes; `pqtlsn verify` reports it.
+The asymmetric core uses the fact that every secret the notary holds is single-use: the notary opens them to
+the prover after the response is committed, and signs only after a proof that everything it decoded was correct.
 
-## The split hybrid (`--split-hybrid`)
+### Key exchange: shared, or split (`--split-hybrid`)
+
+By default the ML-KEM key is secret-shared: generated inside the computation with the exact FIPS 203 noise
+distribution, and decapsulated on shares.
+
 
 For `X25519MLKEM768` with two parties, either engine can also run with nothing of the key exchange shared
 (`KeyExchange::SplitHybrid`, `pqtlsn_mpc::split_hybrid`): the prover alone generates the ML-KEM-768 key and
@@ -44,6 +65,120 @@ inputting its half. Privacy against the notary then rests on ML-KEM-768 alone; i
 rests on X25519 not being broken during the session (and, as always, on the server's certificate signature),
 not on ML-KEM. The receipt says which (engine bytes 3 and 4), and a notary serves it only if configured to
 (`notary-serve --serve-split-hybrid`). Two parties and the hybrid group only.
+
+### How the request is encrypted
+
+- **Inside the computation** (default). Bytes marked private are known to the prover only. Every seat checks a
+  strict HTTP/1.1 request shape on the public part (request line, header names, `Host` equal to the attested
+  name, exact `Content-Length`, one request), and the hidden bytes are constrained inside the computation to
+  printable ASCII, so nothing can be smuggled past the seats in a "hidden" header value. This costs megabytes
+  per kilobyte of request.
+- **Key-update split** (`pqtlsn_mpc::keyupdate`), for large requests. The request line and the credential
+  header are encrypted inside the computation; the client then sends a TLS 1.3 `KeyUpdate`; the next client
+  key is derived inside the computation and goes to the notary, which encrypts the rest of the request (public
+  anyway) in the clear. The cost no longer grows with the request: about 4 MB for a 10 kB prompt against 44 to
+  58 MB. It is sound for two parties. In a quorum the session currently allows it when the seats relay the
+  connection, but the one seat that holds the connection to the server could then replace the body by itself:
+  that mode trusts that seat, and is being restricted.
+
+### Where the notary sits
+
+By default the prover holds the connection to the server and the seats see only what it relays; everything
+they accept is authenticated cryptographically. A notary can instead sit on the TCP path
+(`pqtlsn_mpc::relay`) and compare what the prover relays with its own log of the wire. That adds a physical
+binding under one assumption, that the prover does not control the notary's own connection to the server. A
+connection has one far end, so this describes one notary, not a quorum.
+
+## What a receipt says
+
+A receipt (`pqtlsn_mpc::receipt::Receipt`, byte format `pqtlsn-receipt/1`) carries the bytes the seats
+signed: the session, the quorum shape, the evaluation core and key-exchange mode, an optional application
+context fixed before key generation, and a statement with the server name, a time each seat checked against
+its own clock, the hello and handshake transcript hashes, the server handshake traffic secret, the
+certificate digest, a digest of the request as the seats saw it (public bytes, and where the hidden bytes are
+and of what class), hash chains over the request and response records by sequence number, and a commitment to
+the server application traffic secret. A seat signs only a statement equal to the one it computes itself.
+`pqtlsn verify receipt.pqtlsn --pin <seat key digest>` checks it, and can re-validate the certificate chain
+under the verifier's own roots.
+
+It attests that a server holding the certified key for that name completed this handshake; that the request
+records are the only ones that can exist under the client key (or, with the key-update split, that the notary
+produced the rest); and that the response ciphertext was fixed before anyone on the prover's side could hold
+the server's key. It attests ciphertext: what the response said is known only if the prover discloses the
+released secret, which the commitment then binds. The verifier reports whether the stream ended with the
+server's encrypted `close_notify` and whether the response is one whole HTTP message; it does not assume
+either. A receipt does not say the prover ran no other session; the context field and the values fixed
+before the server speaks (the session id, the joint key share in the `ClientHello`) are there so that a layer
+above can require a session to be registered in advance.
+
+## Machine-checked
+
+- `lean/` (no dependencies): each circuit the engines evaluate for SHA-256 and SHA-512 compression,
+  Keccak-f[1600], the ChaCha20 block, the rounded ML-KEM decode, the modular adders and the byte-class check is
+  a Lean term with a theorem that evaluating its emitted rows in order gives the specification, and each
+  specification is checked against a published vector. The handshake and application-key stages are whole
+  programs with theorems that they output what RFC 8446 specifies. The emitted artifacts are pinned, and CI
+  fails if re-emission is not byte-identical. What is trusted: the emitter that prints the rows and the Rust
+  loader that reads them (covered by differential tests, not by proof).
+- `lean-games/` (Mathlib): the random-oracle bound of Jiang, Ma and Zhang (Theorem 4.1) for the KEM without
+  the Fujisaki-Okamoto re-encryption, once the ciphertext is in the key derivation, with an explicit
+  reduction; and the one-query attack on the unbound KEM as an adversary in the same game. It is proved for a
+  PKE with independent encryption coins and a single random oracle on the message and transcript. Not yet
+  proved: ML-KEM's derivation of the coins from the message, the two-stage TLS key derivation, the hybrid
+  group, the quantum random-oracle bound, and anything about ML-KEM's own IND-CPA security, which is assumed.
+- Not machine-checked at all: the security of the garbling, OT and proof layers, which rest on the cited
+  papers and on tests that remove each check and watch a test fail.
+
+## What is borrowed and what is ours
+
+Almost every idea here is published by others. Ours is the composition, the implementation, the measurements
+and the Lean.
+
+- Skipping the Fujisaki-Okamoto re-encryption for a single-use key rests on the line of work showing that
+  TLS 1.3 needs only security against one decapsulation query (Huguenin-Dumittan and Vaudenay 2022; Jiang,
+  Ma, Zhang 2023; Zhou, Jiang, Zhao 2024; Chen et al. 2026). It is sound only because the ciphertext is
+  hashed into the key schedule, so every party here hashes the raw `ClientHello` and `ServerHello`
+  itself, and only once per key: an aborted attempt consumes the key share at every party. We apply it
+  inside a multi-party computation, where it removes the re-encryption, comparison and fallback hash
+  that dominate threshold ML-KEM decapsulation.
+- Decoding ML-KEM message bits from locally rounded shares is Algorithm 13 of Coron, Gérard, Montoya,
+  Zeitoun (ePrint 2021/1314).
+- Opening the handshake traffic secrets so that certificates are verified outside the computation, and
+  withholding the server application key until the ciphertext is committed, follow DECO, TLSNotary,
+  DiStefano and Garble-then-Prove. Garble-then-prove itself, three-halves garbling, QuickSilver, Ferret and
+  authenticated garbling are used as published.
+- *Ticket to Hide* (Little, Roche, Varia, ePrint 2026/540) takes a different and, where it applies, cheaper
+  route to a post-quantum-compatible TLS oracle: the verifier alone holds the key exchange and a resumption
+  secret, the prover alone holds the transcript hash, and no key exchange happens inside the computation
+  (263K AND gates in their measurements, against about 680K here). It needs the server to issue session
+  tickets, and Encrypted Client Hello if the verifier can see the wire; ECH has no post-quantum mode, so
+  privacy against a recording verifier is classical. This repository shares the ML-KEM key instead, which
+  needs nothing of the server beyond stock TLS 1.3 and extends to a quorum. An engine implementing their
+  handshake with post-quantum groups is in progress here.
+
+## Measured
+
+Single runs against live servers, all parties as threads of one process unless stated; wall-clock times vary
+by tens of percent between runs, bytes and rounds do not. Numbers from different machines are not comparable.
+
+### Authenticated core, shared key, including the quorum
+
+The authenticated engine, all parties as threads of one process on one laptop, sealed links, live
+servers, single runs (`pqtlsn notarize-2pc` / `notarize-quorum`, ChaCha20-Poly1305; each command prints
+its per-phase table):
+
+| run | offline (preprocessing) | online | online rounds | total wall |
+|---|---|---|---|---|
+| 2PC, www.google.com, `MLKEM1024` (0x0202) | 3.6 s, 69 MB | 1.13 s, 23.0 MB | 50 | 5.8 s |
+| 2PC, pq.cloudflareresearch.com, `X25519MLKEM768` (0x11EC), redacted `Authorization` | 3.9 s, 70 MB | 1.56 s, 23.1 MB | 58 | 6.6 s |
+| 2-of-3 quorum, www.google.com, `MLKEM1024` | 31.0 s, 697 MB | 5.85 s, 648 MB | 52 | 38.9 s |
+
+These include key generation with the exact FIPS 203 noise (a garbled stage: 0.14 s and 3.4 MB for two
+parties, 1.5 s and 183 MB for four) and the rounded Decode (1,280 AND gates for two parties). Peak
+memory with every party in one process: 3.0 GB (2PC), 6.5 GB (2-of-3).
+
+
+### Split hybrid against shared
 
 It removes key generation in the computation, the ML-KEM decode and `G`, and the X25519 share conversion; the
 key schedule, which dominates, stays (handshake stage 309,894 AND gates against 350,336). Live, prover and notary
@@ -62,73 +197,21 @@ in one process on one workstation (persvati), single runs, `pqtlsn notarize-2pc 
 
 Wall-clock times vary by tens of percent between runs; bytes and rounds do not.
 
-## What is borrowed and what is ours
-
-Almost every idea here is published by others. Ours is the composition, the implementation and the
-measurements.
-
-- Skipping the Fujisaki-Okamoto re-encryption for a single-use key rests on the line of work showing that
-  TLS 1.3 needs only security against one decapsulation query (Huguenin-Dumittan and Vaudenay 2022; Jiang,
-  Ma, Zhang 2023; Zhou, Jiang, Zhao 2024; Chen et al. 2026). It is sound only because the ciphertext is
-  hashed into the key schedule, so every party here hashes the raw `ClientHello` and `ServerHello`
-  itself, and only once per key: an aborted attempt consumes the key share at every party. We apply it
-  inside a multi-party computation, where it removes the re-encryption, comparison and fallback hash
-  that dominate threshold ML-KEM decapsulation. The random-oracle bound of Jiang, Ma and Zhang
-  (Theorem 4.1) is machine-checked in `lean-games/` for a PKE with independent encryption coins and a
-  single random oracle on the message and transcript; ML-KEM's derivation of the coins from the
-  message, and the quantum random-oracle bound, are not.
-- The key is generated with the exact FIPS 203 noise distribution: the centered-binomial bits are
-  sampled inside the sharing and converted in one garbled stage.
-- Decoding ML-KEM message bits from locally rounded shares is Algorithm 13 of Coron, Gérard, Montoya,
-  Zeitoun (ePrint 2021/1314).
-- Opening the handshake traffic secrets so that certificates are verified outside the computation, and
-  withholding the server application key until the ciphertext is committed, follow DECO, TLSNotary,
-  DiStefano and Garble-then-Prove.
-- *Ticket to Hide* (ePrint 2026/540) is a TLS oracle compatible with post-quantum key agreement that keeps
-  key exchange out of the two-party computation; it needs session tickets and Encrypted Client Hello.
-  This repository instead shares the ML-KEM decapsulation key and talks to a stock server.
-
-## Measured
-
-The authenticated engine, all parties as threads of one process on one laptop, sealed links, live
-servers, single runs (`pqtlsn notarize-2pc` / `notarize-quorum`, ChaCha20-Poly1305; each command prints
-its per-phase table):
-
-| run | offline (preprocessing) | online | online rounds | total wall |
-|---|---|---|---|---|
-| 2PC, www.google.com, `MLKEM1024` (0x0202) | 3.6 s, 69 MB | 1.13 s, 23.0 MB | 50 | 5.8 s |
-| 2PC, pq.cloudflareresearch.com, `X25519MLKEM768` (0x11EC), redacted `Authorization` | 3.9 s, 70 MB | 1.56 s, 23.1 MB | 58 | 6.6 s |
-| 2-of-3 quorum, www.google.com, `MLKEM1024` | 31.0 s, 697 MB | 5.85 s, 648 MB | 52 | 38.9 s |
-
-These include key generation with the exact FIPS 203 noise (a garbled stage: 0.14 s and 3.4 MB for two
-parties, 1.5 s and 183 MB for four) and the rounded Decode (1,280 AND gates for two parties). Peak
-memory with every party in one process: 3.0 GB (2PC), 6.5 GB (2-of-3).
-
-Our claim, stated narrowly: ML-KEM decapsulation with a secret-shared key, against a stock TLS 1.3
-server, implemented and measured, for two parties and for a `(t, N)` quorum.
-
-## Receipts
-
-A receipt (`pqtlsn_mpc::receipt::Receipt`, byte format `pqtlsn-receipt/1`) carries the bytes the seats
-signed: the session, the quorum shape, the engine, and a statement with the server name, a time each seat
-checked against its own clock, the hello and handshake transcript hashes, the server handshake traffic
-secret, the certificate digest, hash chains over the request and response records by sequence number,
-and a commitment to the server application traffic secret. A seat signs only a statement equal to the
-one it computes itself. `pqtlsn verify receipt.pqtlsn --pin <seat key digest>` checks it.
 
 ## Known limits
 
 - The server is authenticated by its WebPKI certificate, which today is almost always a classical
   signature. A post-quantum key exchange does not change that.
 - The X25519 half of the hybrid group (when it is shared) and the Poly1305 key shares use passively secure
-  multiplication; an active cheater can learn one selective-failure bit per session about a single-use value.
-- Silent OT adds a learning-parity-with-noise assumption.
-- In the quorum mode every party runs in one process; only the two-party mode can put the notary in
-  another process (`pqtlsn notary-serve`, `pqtlsn notarize-2pc --notary host:port`).
-- A receipt attests ciphertext. It says what the response was only if the prover discloses the
-  released secret, and that the response is complete only if its last record is the server's
-  encrypted `close_notify` (see `pqtlsn_mpc::receipt` for exactly what is and is not attested).
+  multiplication; an active cheater can learn one yes-or-no fact per session about a single-use value.
+- Silent OT adds a learning-parity-with-noise assumption. The statistical parameter of the authenticated
+  core's triple check is 40 bits by default and configurable.
+- The quorum is heavy (see the table), any single seat can stop a session, and its parties run in one
+  process; only the two-party mode can put the notary on another machine (`pqtlsn notary-serve`,
+  `pqtlsn notarize-2pc --notary host:port`).
 - Request encryption inside the computation exists only for `TLS_CHACHA20_POLY1305_SHA256`.
+- A notarized exchange with a valid credential, and so a notarized successful API response, has not been
+  run yet.
 
 ## Build
 
@@ -138,6 +221,7 @@ cargo run --release -p pqtlsn-cli -- probe www.google.com:443
 cd lean && lake build
 cd ../lean-games && lake exe cache get && lake build   # Mathlib; several GB
 ```
+
 
 ## License
 
