@@ -3,25 +3,41 @@
 //! Party 0 is the prover; parties `1..=N` are the notary seats. `Mode::TwoParty` is `N = 1`.
 //!
 //! ```text
-//! key generation   rho by joint coin; t_hat = sum_i (A_hat s_hat_i + e_hat_i) under commitments
+//! key generation   rho by joint coin; s, e from CBD_2 inside the sharing (one garbled stage,
+//!                  `keygen_stage`); t_hat_i = A_hat s_hat_i + e_hat_i committed, then revealed
 //!                  (and X = sum_i x_i B on Wei25519 for the hybrid group)
-//! decapsulation    DecLin: each party's share of w = v - s^T u, locally (0 rounds)
-//!                  [hybrid: ECtF to additive shares of the X25519 output]
-//!   one garbled    Decode: shares of w -> message bits m
+//! hellos           the prover relays ClientHello and ServerHello; every party checks that they
+//!                  carry the joint share, takes the ciphertext from the ServerHello bytes and
+//!                  hashes the same bytes; the key share is consumed before any check
+//! decapsulation    DecLin: each party's share of w = v - s^T u, locally, then rounded locally
+//!                  to k bits (`gadgets::round_share`)
+//!   one garbled    Decode: the k-bit sum's top two bits -> message bits m
 //!   stage          G: K = SHA3-512(m || H(ek))[0..32], one Keccak-f[1600]
-//!                  HKDF-Extract, Derive-Secret: handshake secret, CHTS and SHTS (opened),
-//!                  master secret (kept)
+//!                  HKDF-Extract, Derive-Secret: handshake secret, CHTS and SHTS and the master
+//!                  secret, all kept shared
+//! server flight    relayed to every party; only then CHTS and SHTS open; every party verifies
+//!                  the chain, CertificateVerify and the server Finished itself
 //! application keys CATS_0 -> client write key and IV (kept); SATS_0 xor pad, Shamir (t, N)
 //!                  shares to the seats, who commit to them
 //! request          ChaCha20 keystream xor plaintext, private bytes as the prover's inputs;
 //!                  Poly1305 on additive shares of the powers of r
-//! release          quorum of ML-DSA-87 receipts, then the seats' shares (see `quorum`)
+//! response         relayed ciphertext; every party commits to the records it holds
+//! release          a seat signs only a statement whose certificate digest and response
+//!                  commitment it computed; quorum of ML-DSA-87 receipts, then the shares
 //! ```
 //!
-//! The decapsulation skips the Fujisaki-Okamoto re-encryption. That is sound only because the
-//! key decapsulates one ciphertext, chosen by the TLS server, which knows the shared secret
-//! anyway; a malformed ciphertext yields keys under which the server's `Finished` does not
-//! verify. [`EphemeralKeyShare`] makes "one ciphertext" a property of the types.
+//! The decapsulation skips the Fujisaki-Okamoto re-encryption. The bare KEM
+//! `K = G(m || H(ek))` is not IND-1CCA (Huguenin-Dumittan and Vaudenay, Eurocrypt 2022: one
+//! query on a mauled ciphertext returns the challenge key). What makes the skip sound is that
+//! TLS 1.3 derives every secret from `K` and the transcript hash, which contains the ciphertext:
+//! the `T_H` transform, IND-1CCA from IND-CPA of K-PKE in the ROM and QROM (HDV22; Jiang, Ma,
+//! Zhang, Asiacrypt 2023; Zhou, Jiang, Zhao, Asiacrypt 2024; Chen et al., Eurocrypt 2026), with a
+//! loss that is provably unavoidable without a confirmation tag. In the MPC this needs two things
+//! of every party: it hashes the ciphertext it decapsulates itself (the hello checks above), and
+//! it decapsulates at most once per key ([`EphemeralKeyShare`] is consumed by the attempt,
+//! whatever its outcome), because a prover that chose the ciphertext and later sees the opened
+//! secrets has a multi-bit plaintext-checking oracle. The formal skeleton is
+//! `lean/PqTlsn/EphemeralFoElimination.lean`.
 
 use crate::circuit::{const_bytes, Bit, Builder};
 use crate::error::{MpcError, Result};
