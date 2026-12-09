@@ -163,9 +163,8 @@ template, query, seat set, threshold, requester, type, freshness by the server's
 the last one used is refused). An escrow replaces `Use` with "check the answer, then move the funds".
 **Missing:** the consumer asks in pool mode, so someone must run a prover for it, and there is no prover service
 that watches for requests and claims them (a prover today is `pqtlsn-sol claim` followed by `pqtlsn
-notarize-quorum --sol-request`); no CLI writes the encoded template file that `consumer-init --template-file` and a
-pool `create-request` take (`pqtlsn template` prints only its digest; the bytes are
-`pqtlsn_tls::request::encode_template`). **First step:** copy `sol/consumer`, change `Use` into your release
+notarize-quorum --sol-request`). `pqtlsn template --url URL --out FILE` writes the encoded template that
+`consumer-init --template-file` and a pool `create-request --template-file` take, and prints its digest. **First step:** copy `sol/consumer`, change `Use` into your release
 condition, and test it in LiteSVM the way `sol/client/tests/e2e.rs` tests the consumer, with a canned session from
 `sol/client/src/canned.rs`; no MPC is needed until the live run. Decide what your escrow does on NO_ANSWER and on
 expiry: the request returns every amount, and your program should too.

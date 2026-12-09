@@ -203,6 +203,11 @@ enum Commands {
         /// Extra HTTP header as `Name: value`; may be repeated.
         #[arg(long = "header")]
         headers: Vec<String>,
+        /// Also write the encoded template (`pqtlsn_tls::request::encode_template`), the bytes
+        /// whose digest is printed: what `pqtlsn-sol create-request --template-file` and
+        /// `consumer-init --template-file` read.
+        #[arg(long)]
+        out: Option<std::path::PathBuf>,
     },
     /// Notarize one HTTPS GET (or a POST with `--data`) with the prover and one notary running
     /// the TLS client in MPC.
@@ -466,11 +471,9 @@ fn connect(host: &str, port: u16) -> Result<std::net::TcpStream, String> {
     Ok(stream)
 }
 
-/// The template digest of the GET `notarize` builds for `url` with `headers`, the values of
-/// `redact` hidden: the request a seat checks against the grammar, digested as the statement
-/// carries it.
-fn template(url_text: &str, raw_headers: &[String], redact: &[String]) -> Result<(), String> {
-    let url = parse_https_url(url_text)?;
+/// The encoded template of the GET `notarize` builds for `url` with `headers`, the values of
+/// `redact` hidden (the request a seat checks against the grammar), with the request's length.
+fn template_encoded(url: &HttpsUrl, raw_headers: &[String], redact: &[String]) -> Result<(Vec<u8>, usize), String> {
     let request = pqtlsn_tls::http::build_get_request(&url.host, &url.path, &parse_headers(raw_headers)?).map_err(|e| e.to_string())?;
     let private = header_value_ranges(&request, redact);
     if private.len() != redact.len() {
@@ -478,9 +481,22 @@ fn template(url_text: &str, raw_headers: &[String], redact: &[String]) -> Result
     }
     let t = pqtlsn_tls::request::redact(&request, &private);
     pqtlsn_tls::request::check_request(&t, &private, &url.host).map_err(|e| format!("the request is outside the grammar the seats check: {e:?}"))?;
-    let digest = pqtlsn_tls::request::template_digest(&pqtlsn_tls::request::encode_template(&t, &private));
-    let out = serde_json::json!({ "host": url.host, "path": url.path, "request_len": request.len(), "template_digest": hex::encode(digest) });
-    println!("{}", serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?);
+    Ok((pqtlsn_tls::request::encode_template(&t, &private), request.len()))
+}
+
+/// Print the template digest, as the statement carries it; with `out`, write the encoded
+/// template there too.
+fn template(url_text: &str, raw_headers: &[String], redact: &[String], out: Option<&std::path::Path>) -> Result<(), String> {
+    let url = parse_https_url(url_text)?;
+    let (encoded, request_len) = template_encoded(&url, raw_headers, redact)?;
+    let digest = pqtlsn_tls::request::template_digest(&encoded);
+    if let Some(path) = out {
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&tmp, &encoded).and_then(|()| std::fs::rename(&tmp, path)).map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    let json = serde_json::json!({ "host": url.host, "path": url.path, "request_len": request_len, "template_digest": hex::encode(digest),
+        "template_len": encoded.len() });
+    println!("{}", serde_json::to_string_pretty(&json).map_err(|e| e.to_string())?);
     Ok(())
 }
 
@@ -1129,7 +1145,7 @@ fn main() {
     let cli = Cli::parse();
     let result = match cli.command {
         Commands::Probe { host_port } => probe(&host_port),
-        Commands::Template { url, redact_header, headers } => template(&url, &headers, &redact_header),
+        Commands::Template { url, redact_header, headers, out } => template(&url, &headers, &redact_header, out.as_deref()),
         Commands::NotaryServe { listen, engine, serve_split_hybrid, sessions, hold_connection } => {
             notary_serve(&listen, &engine, serve_split_hybrid, hold_connection, sessions)
         }
@@ -1251,5 +1267,29 @@ fn main() {
     if let Err(e) = result {
         eprintln!("error: {e}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// `template --out` writes the encoded template whose digest it prints: the bytes a pool
+    /// request carries and the program hashes (`pqtlsn-sol create-request --template-file`).
+    #[test]
+    fn template_out_writes_the_bytes_whose_digest_it_prints() {
+        let dir = std::env::temp_dir().join(format!("pqtlsn-template-out-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.bin");
+        let (url, headers, redact) =
+            ("https://api.example.com/v1/price?symbol=DREGG", ["Authorization: Bearer x".to_string()], ["Authorization".to_string()]);
+        super::template(url, &headers, &redact, Some(&path)).unwrap();
+        let written = std::fs::read(&path).unwrap();
+        let (encoded, _) = super::template_encoded(&super::parse_https_url(url).unwrap(), &headers, &redact).unwrap();
+        assert_eq!(written, encoded);
+        let (_, digest) = pqtlsn_tls::request::check_template(&written, "api.example.com").unwrap();
+        assert_eq!(digest, pqtlsn_tls::request::template_digest(&encoded));
+        let (text, private) = pqtlsn_tls::request::decode_template(&written).unwrap();
+        assert_eq!(private.len(), 1);
+        assert!(text[private[0].clone()].iter().all(|&b| b == 0), "the redacted value is not in the file");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
