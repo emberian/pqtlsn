@@ -72,6 +72,8 @@ fn sha384_key_schedule_for_the_cnsa_suite() {
         req_commit: session.request_commitment(),
         resp_ciphertext_commit: resp,
         sats_commitment,
+        request_template: [0; 32],
+        context: [0; 32],
     };
     assert_eq!(st.hello_hash.len(), 48);
     let release = session.commit_and_release(&st).unwrap();

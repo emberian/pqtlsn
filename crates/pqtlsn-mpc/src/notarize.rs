@@ -99,6 +99,10 @@ pub struct Notarized {
     /// The encrypted flight records as received and relayed.
     pub flight_records: Vec<Vec<u8>>,
     pub request_records: Vec<Vec<u8>>,
+    /// The request as every party checked it ([`pqtlsn_tls::request::encode_template`]: the
+    /// plaintext with the private bytes zeroed, and the private ranges); its digest is the
+    /// statement's `request_template`.
+    pub request_template: Vec<u8>,
     pub response_records: Vec<Vec<u8>>,
     pub statement: Statement,
     pub release: Release,
@@ -212,6 +216,8 @@ pub fn notarize(
         req_commit: engine.request_commitment(),
         resp_ciphertext_commit: resp_commit,
         sats_commitment,
+        request_template: engine.request_template(),
+        context: engine.context(),
     };
     let release = engine.commit_and_release(&statement)?;
     let opened = decrypt_response(suite, &release.server_application_traffic_secret, &response_records)?;
@@ -222,6 +228,7 @@ pub fn notarize(
         flight,
         flight_records,
         request_records: vec![request_record],
+        request_template: pqtlsn_tls::request::encode_template(&pqtlsn_tls::request::redact(request, private), private),
         response_records,
         statement,
         release,

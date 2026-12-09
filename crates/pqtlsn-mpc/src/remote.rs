@@ -67,12 +67,13 @@ fn encode_config(cfg: &Config) -> Vec<u8> {
     v.push(cfg.engine.id());
     v.extend_from_slice(&(cfg.max_request_len as u32).to_be_bytes());
     v.push(u8::from(cfg.seal_links));
+    v.extend_from_slice(&cfg.context);
     v
 }
 
 fn decode_config(b: &[u8]) -> Result<Config> {
     let bad = MpcError::Malformed("remote configuration");
-    if b.len() != 10 {
+    if b.len() != 42 {
         return Err(bad);
     }
     let group = NamedGroup::from_id(u16::from_be_bytes([b[0], b[1]])).ok_or(bad.clone())?;
@@ -82,6 +83,7 @@ fn decode_config(b: &[u8]) -> Result<Config> {
     cfg.engine = engine;
     cfg.max_request_len = u32::from_be_bytes(b[5..9].try_into().unwrap()) as usize;
     cfg.seal_links = b[9] == 1;
+    cfg.context = b[10..42].try_into().unwrap();
     Ok(cfg)
 }
 
@@ -305,7 +307,9 @@ mod tests {
         let mut cfg = Config::new(NamedGroup::X25519MlKem768, CipherSuite::ChaCha20Poly1305Sha256, Mode::TwoParty);
         cfg.engine = Engine::Asymmetric;
         cfg.max_request_len = 77;
+        cfg.context = [0xc7; 32];
         let back = decode_config(&encode_config(&cfg)).unwrap();
         assert_eq!((back.group, back.suite, back.engine, back.max_request_len, back.seal_links), (cfg.group, cfg.suite, cfg.engine, 77, true));
+        assert_eq!(back.context, [0xc7; 32]);
     }
 }

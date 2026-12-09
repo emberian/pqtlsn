@@ -38,6 +38,9 @@ pub struct ClearEngine {
     sats: Option<Vec<u8>>,
     seq: u64,
     request_commit: [u8; 32],
+    request_template: [u8; 32],
+    /// The application context ([`crate::session::Config::context`]).
+    pub context: [u8; 32],
 }
 
 impl ClearEngine {
@@ -62,6 +65,8 @@ impl ClearEngine {
             sats: None,
             seq: 0,
             request_commit: [0; 32],
+            request_template: [0; 32],
+            context: [0; 32],
         }
     }
 }
@@ -181,9 +186,14 @@ impl HandshakeEngine for ClearEngine {
 
     fn encrypt_request(&mut self, plaintext: &[u8], private: &[Range<usize>]) -> Result<Vec<u8>> {
         let keys = self.client_keys.as_ref().ok_or(MpcError::Protocol("application keys first"))?;
-        if private.iter().any(|r| r.end > plaintext.len() || r.start > r.end) {
-            return Err(MpcError::Protocol("private range outside the plaintext"));
+        // The same grammar as every MPC party checks, so the clear engine signs the same statement.
+        if self.seq != 0 {
+            return Err(MpcError::Refused("one request per session"));
         }
+        let template = pqtlsn_tls::request::redact(plaintext, private);
+        pqtlsn_tls::request::check_request(&template, private, &self.policy.server_name)
+            .map_err(|_| MpcError::Refused("the request template is outside the request grammar"))?;
+        self.request_template = pqtlsn_tls::request::template_digest(&pqtlsn_tls::request::encode_template(&template, private));
         let record =
             keys.seal(self.seq, CONTENT_APPLICATION_DATA, plaintext).map_err(|_| MpcError::Protocol("request too long for one record"))?.encode();
         self.seq += 1;
@@ -193,6 +203,14 @@ impl HandshakeEngine for ClearEngine {
 
     fn request_commitment(&self) -> [u8; 32] {
         self.request_commit
+    }
+
+    fn request_template(&self) -> [u8; 32] {
+        self.request_template
+    }
+
+    fn context(&self) -> [u8; 32] {
+        self.context
     }
 
     fn commit_and_release(&mut self, statement: &Statement) -> Result<Release> {
@@ -208,6 +226,8 @@ impl HandshakeEngine for ClearEngine {
             req_commit: self.request_commit,
             resp_ciphertext_commit: self.resp_commit.unwrap_or_default(),
             sats_commitment: self.sats.as_deref().map(sats_commitment).unwrap_or_default(),
+            request_template: self.request_template,
+            context: self.context,
         };
         if self.resp_commit.is_none() || *statement != own || unix_now().abs_diff(statement.time_unix) > STATEMENT_TIME_SKEW {
             return Err(MpcError::Refused("the statement does not match this session"));

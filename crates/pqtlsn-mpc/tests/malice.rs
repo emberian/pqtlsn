@@ -65,3 +65,29 @@ fn crlf_in_a_private_value_is_refused_authenticated() {
 fn crlf_in_a_private_value_is_refused_asymmetric() {
     crlf_in_a_private_value(Engine::Asymmetric);
 }
+
+/// Hypotheses 2 and 3. Before, the statement named the request only by a chain over its
+/// ciphertext (no one without the client key could tell what was asked) and carried nothing a
+/// layer above could have fixed before the session. Now it carries the digest of the template
+/// every party checked, the template travels with the result, and the application context set
+/// before key generation is signed.
+#[test]
+fn the_statement_names_the_request_template_and_the_context() {
+    use pqtlsn_mpc::quorum::SignedMessage;
+    use pqtlsn_tls::request::{check_template, ByteClass};
+    let _g = serial();
+    let (pki, policy) = test_pki();
+    let mut c = cfg(Engine::Asymmetric);
+    c.context = [0x3c; 32];
+    let mut session = Session::new(c, policy).unwrap();
+    let (r, _) = run_against_test_server(&mut session, pki, ServerFault::None, TEMPLATE, &[private_range()]);
+    let n = r.unwrap();
+    let signed = SignedMessage::parse(&n.release.signed_message).unwrap().statement;
+    assert_eq!(signed.context, [0x3c; 32]);
+    let (checked, digest) = check_template(&n.request_template, "notary.test").unwrap();
+    assert_eq!(signed.request_template, digest);
+    // The template shows the request with the token's bytes as a printable-ASCII hole.
+    assert_eq!(checked.target, "/v1/models");
+    assert!(checked.classes[private_range()].iter().all(|k| *k == ByteClass::Printable));
+    assert!(!n.request_template.windows(10).any(|w| w == &TEMPLATE[private_range()][..10]));
+}

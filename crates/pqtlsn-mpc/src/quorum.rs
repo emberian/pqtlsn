@@ -27,7 +27,7 @@ use pqtlsn_crypto::tls13::{CipherSuite, NamedGroup};
 use zeroize::Zeroize;
 
 /// ML-DSA context string of statement signatures.
-pub const STATEMENT_CONTEXT: &[u8] = b"pqtlsn/statement/v3";
+pub const STATEMENT_CONTEXT: &[u8] = b"pqtlsn/statement/v4";
 
 /// How far the statement's time may be from a seat's clock, in seconds, for the seat to sign.
 pub const STATEMENT_TIME_SKEW: u64 = 120;
@@ -80,12 +80,21 @@ pub struct Statement {
     pub resp_ciphertext_commit: [u8; 32],
     /// [`sats_commitment`] of the secret the seats release.
     pub sats_commitment: [u8; 32],
+    /// [`pqtlsn_tls::request::template_digest`] of the request as every seat checked it: the
+    /// public bytes, and where the private bytes are with their class. All zero if the session
+    /// sent no request. A verifier given the template sees exactly what was asked.
+    pub request_template: [u8; 32],
+    /// The application context ([`crate::session::Config::context`]): opaque bytes every party
+    /// held before key generation. The hook for a layer above that registers a session before it
+    /// runs and accepts only the receipt of that session; this crate attaches no rule to it.
+    pub context: [u8; 32],
 }
 
 impl Statement {
     /// Canonical encoding: `group (2) || suite (2) || time_unix (8) || len (1) || server_name ||
     /// hello_hash || handshake_hash || SHTS || server_cert_digest (32) || req_commit (32) ||
-    /// resp_ciphertext_commit (32) || sats_commitment (32)`, integers big-endian, the three
+    /// resp_ciphertext_commit (32) || sats_commitment (32) || request_template (32) || context (32)`,
+    /// integers big-endian, the three
     /// transcript values each the suite's hash length.
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
@@ -102,6 +111,8 @@ impl Statement {
         v.extend_from_slice(&self.req_commit);
         v.extend_from_slice(&self.resp_ciphertext_commit);
         v.extend_from_slice(&self.sats_commitment);
+        v.extend_from_slice(&self.request_template);
+        v.extend_from_slice(&self.context);
         v
     }
 
@@ -116,7 +127,7 @@ impl Statement {
         let time_unix = u64::from_be_bytes(b[4..12].try_into().unwrap());
         let n = usize::from(b[12]);
         let hl = suite.hash().out_len();
-        if b.len() != 13 + n + 3 * hl + 128 {
+        if b.len() != 13 + n + 3 * hl + 192 {
             return Err(bad);
         }
         let server_name = String::from_utf8(b[13..13 + n].to_vec()).map_err(|_| MpcError::Malformed("statement server name"))?;
@@ -135,6 +146,8 @@ impl Statement {
             req_commit: b[d + 32..d + 64].try_into().unwrap(),
             resp_ciphertext_commit: b[d + 64..d + 96].try_into().unwrap(),
             sats_commitment: b[d + 96..d + 128].try_into().unwrap(),
+            request_template: b[d + 128..d + 160].try_into().unwrap(),
+            context: b[d + 160..d + 192].try_into().unwrap(),
         })
     }
 }
@@ -362,6 +375,8 @@ impl SessionParty {
             req_commit: self.request_commit,
             resp_ciphertext_commit: self.resp_commit?,
             sats_commitment: self.sats_commitment?,
+            request_template: self.request_template.unwrap_or_default(),
+            context: self.cfg.context,
         })
     }
 
@@ -575,6 +590,7 @@ mod tests {
     }
 
     const REQ: [u8; 32] = [5; 32];
+    const TPL: [u8; 32] = [6; 32];
     const RESP: u8 = 1;
 
     /// A session whose parties hold a Shamir sharing of a known padded secret, as the application
@@ -600,6 +616,7 @@ mod tests {
         for p in &mut s.parties {
             p.share_commitments = Some(coms.clone());
             p.request_commit = REQ;
+            p.request_template = Some(TPL);
             p.hello_hash = Some(vec![2; 32]);
             p.handshake_hash = Some(vec![3; 32]);
             p.handshake_secrets = Some(crate::session::HandshakeSecrets { client: vec![4; 32], server: vec![5; 32] });
@@ -628,6 +645,8 @@ mod tests {
             server_cert_digest: [1; 32],
             req_commit: REQ,
             resp_ciphertext_commit: [resp; 32],
+            request_template: TPL,
+            context: [0; 32],
         }
     }
 
@@ -709,6 +728,9 @@ mod tests {
             Statement { server_cert_digest: [9; 32], ..base.clone() },
             Statement { resp_ciphertext_commit: [9; 32], ..base.clone() },
             Statement { sats_commitment: [9; 32], ..base.clone() },
+            // Another request template (H2) or another application context (H3).
+            Statement { request_template: [9; 32], ..base.clone() },
+            Statement { context: [9; 32], ..base.clone() },
             // A time outside the seats' clock skew.
             Statement { time_unix: base.time_unix - STATEMENT_TIME_SKEW - 5, ..base.clone() },
             Statement { time_unix: base.time_unix + STATEMENT_TIME_SKEW + 5, ..base.clone() },

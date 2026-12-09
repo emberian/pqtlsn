@@ -149,6 +149,12 @@ pub struct Config {
     /// Size the offline preprocessing for request records up to this many plaintext bytes.
     pub max_request_len: usize,
     pub keygen: Keygen,
+    /// The application context: opaque bytes every party holds before key generation (in the
+    /// two-process mode, in the hello, before any protocol message), signed in the
+    /// [`crate::quorum::Statement`]. A layer above may require a session to be registered under
+    /// a context before it runs and accept only that session's receipt (anti-reroll across
+    /// sessions); this crate attaches no rule to it. Default: all zero.
+    pub context: [u8; 32],
 }
 
 /// How the ML-KEM secret and error vectors are sampled.
@@ -170,7 +176,7 @@ pub enum Keygen {
 impl Config {
     #[must_use]
     pub const fn new(group: NamedGroup, suite: CipherSuite, mode: Mode) -> Self {
-        Self { group, suite, mode, engine: Engine::Authenticated, seal_links: true, max_request_len: 256, keygen: Keygen::Exact }
+        Self { group, suite, mode, engine: Engine::Authenticated, seal_links: true, max_request_len: 256, keygen: Keygen::Exact, context: [0; 32] }
     }
 
     fn params(&self) -> Params {
@@ -302,6 +308,11 @@ pub trait HandshakeEngine {
     fn encrypt_request(&mut self, plaintext: &[u8], private: &[Range<usize>]) -> Result<Vec<u8>>;
     /// The commitment to all request records so far, as the seats compute it.
     fn request_commitment(&self) -> [u8; 32];
+    /// [`pqtlsn_tls::request::template_digest`] of the request every party checked; all zero
+    /// before a request.
+    fn request_template(&self) -> [u8; 32];
+    /// The application context fixed before key generation ([`Config::context`]).
+    fn context(&self) -> [u8; 32];
     /// The server's encrypted application records, as received and before anyone can read them;
     /// returns their commitment as every party computed it.
     fn response(&mut self, records: &[Vec<u8>]) -> Result<[u8; 32]>;
@@ -1395,6 +1406,14 @@ impl HandshakeEngine for Session {
 
     fn request_commitment(&self) -> [u8; 32] {
         self.parties[0].request_commit
+    }
+
+    fn request_template(&self) -> [u8; 32] {
+        self.parties[0].request_template.unwrap_or_default()
+    }
+
+    fn context(&self) -> [u8; 32] {
+        self.cfg.context
     }
 
     fn commit_and_release(&mut self, statement: &Statement) -> Result<Release> {
