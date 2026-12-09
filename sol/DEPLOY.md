@@ -67,11 +67,11 @@ Rent quoted by devnet `solana rent` on 2026-12-09:
   settlement, which the requester signs (`pqtlsn-sol close-request`; the example consumer's
   `Close`);
 - a seat set (1 KB: at most four seats, every one computing) and its vault: refunded to the creator by `CloseSeatSet` once nothing refers
-  to the set; a key log to whoever posted the rotation;
+  to the set and no seat has fees left in it;
 - a pool request's template bytes (at most 4,096) add their rent to the request's.
 
 Then, from any key:
-- `CreateSeatSet` with each seat's Jorts Everyday80 public key, and `DepositStake` from each seat owner.
+- `CreateSeatSet` with each seat's Jorts Everyday80 public key (seats hold no stake).
 
 There is nothing else to configure: no admin, no configuration account and no server registry. Each
 request names its server (name and key; the program computes the pin), its fees as absolute amounts,

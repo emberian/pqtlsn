@@ -25,9 +25,7 @@
 //! pqtlsn-sol close-request   --rpc URL --program ID --keypair FILE --request ADDR --token ADDR
 //!                            (the requester; the rent goes back to whoever paid it, as the request records)
 //! pqtlsn-sol close-seat-set  --rpc URL --program ID --keypair FILE --seat-set ADDR --token ADDR   (its creator)
-//! pqtlsn-sol close-key-log   --rpc URL --program ID --keypair FILE --seat-set ADDR --seat K --epoch E   (the seat's owner)
-//! pqtlsn-sol cancel-slash    --rpc URL --program ID --keypair FILE --seat-set ADDR   (the challenger)
-//! pqtlsn-sol rotate          --rpc URL --program ID --keypair FILE --seat-set ADDR --seat K --epoch E
+//! pqtlsn-sol rotate          --rpc URL --program ID --keypair FILE --seat-set ADDR --seat K
 //!                            --new-pk HEX --expiry SLOT --sig HEX          (from `pqtlsn jorts-rotate`)
 //! pqtlsn-sol show            --rpc URL --request ADDR
 //! pqtlsn-sol local-accounts  --out DIR --owner PUBKEY          (account files for solana-test-validator)
@@ -484,8 +482,7 @@ fn rotate(a: &Args) -> Res<()> {
     let pk: [u8; 40] = unhex(a.get("new-pk")?).and_then(|v| v.try_into().ok()).ok_or("--new-pk: 40 bytes of hex")?;
     let sig = unhex(a.get("sig")?).filter(|s| s.len() == 868).ok_or("--sig: 868 bytes of hex")?;
     let k: u8 = a.get("seat")?.parse().map_err(|_| "--seat")?;
-    let epoch = u32::try_from(a.num("epoch", 0)?).map_err(|_| "--epoch")?;
-    c.send("rotate", &[c.ix.rotate_seat_root(c.payer.pubkey(), a.addr("seat-set")?, k, epoch, &pk, a.num("expiry", 0)?, &sig)], "confirmed")?;
+    c.send("rotate", &[c.ix.rotate_seat_root(a.addr("seat-set")?, k, &pk, a.num("expiry", 0)?, &sig)], "confirmed")?;
     Ok(())
 }
 
@@ -517,25 +514,6 @@ fn close_request(a: &Args) -> Res<()> {
 fn close_seat_set(a: &Args) -> Res<()> {
     let c = Ctx::new(a)?;
     c.send("close_seat_set", &[c.ix.close_seat_set(c.payer.pubkey(), a.addr("seat-set")?, a.addr("token")?)], "confirmed")?;
-    Ok(())
-}
-
-fn close_key_log(a: &Args) -> Res<()> {
-    use pqtlsn_sol_wire::account::seat_key;
-    let c = Ctx::new(a)?;
-    let set = a.addr("seat-set")?;
-    let k: u8 = a.get("seat")?.parse().map_err(|_| "--seat")?;
-    let epoch = u32::try_from(a.num("epoch", 0)?).map_err(|_| "--epoch")?;
-    let log = c.ix.pdas.seat_key(&set, k, epoch);
-    let (_, d) = c.rpc.account(&log)?.ok_or("no key log for that seat and epoch")?;
-    let payer = Address::new_from_array(d[seat_key::PAYER..seat_key::PAYER + 32].try_into().map_err(|_| "not a key log")?);
-    c.send("close_key_log", &[c.ix.close_key_log(c.payer.pubkey(), set, k, epoch, payer)], "confirmed")?;
-    Ok(())
-}
-
-fn cancel_slash(a: &Args) -> Res<()> {
-    let c = Ctx::new(a)?;
-    c.send("cancel_slash", &[c.ix.cancel_slash(c.payer.pubkey(), a.addr("seat-set")?)], "confirmed")?;
     Ok(())
 }
 
@@ -720,8 +698,6 @@ fn main() {
         Some("settle") => settle(&a),
         Some("close-request") => close_request(&a),
         Some("close-seat-set") => close_seat_set(&a),
-        Some("close-key-log") => close_key_log(&a),
-        Some("cancel-slash") => cancel_slash(&a),
         Some("consumer-close") => consumer_close(&a),
         Some("rotate") => rotate(&a),
         Some("show") => a.addr("request").and_then(|r| show_request(&Rpc::new(a.get("rpc")?), &r)),

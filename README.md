@@ -249,9 +249,10 @@ seat set lists its own key with its own owner; it releases once per request acco
 signature. The last leaf of a key is kept to sign its rotation. The keys live
 in the seat's signer process (`pqtlsn notary-signer --jorts-seed-file`) or its daemon (`"jorts_seed_file"`),
 and the daemon's `"chain"` block names its RPC endpoints (at least two). A seat key is rotated by a signature of
-its current key, and expires at a slot it was registered with; the replaced key stays on-chain, so a seat that
-double-signed is slashed after a rotation too. A seat's owner withdraws its stake once the seat has expired and
-432,000 slots (the challenge period) have passed.
+its current key (with a leaf that signed no release), and expires at a slot it was registered with. A seat
+holds no stake and nothing is slashed: leaf safety is the seat's journal (named by its public key, locked,
+refusing to start on a journal it cannot read) and the program's bitmap, and a second signature with one leaf
+is never produced by an honest seat and never accepted twice on-chain.
 
 **Two engines.** Under the authenticated engine nobody on the prover's side can read the response before it
 is committed, so a prover cannot look and then decide whether to commit. Under the two-party asymmetric
@@ -267,14 +268,13 @@ answer under either engine: the seats release on-chain themselves, and a release
 by the deadline plus a grace period costs the prover its bond, since only the prover holds the committed
 ciphertext and nothing else can stop a stream.
 
-**Fees.** Fees, prover bonds and seat stake are in the DREGG token (Token-2022) only; SOL pays transaction
+**Fees.** Fees and prover bonds are in the DREGG token (Token-2022) only; SOL pays transaction
 fees and rent. The requester sets two absolute amounts and escrows them: a prover fee (zero when it is its own
 prover) and a seat fee for every seat of the set. There is no configuration account, no server account, no
 burn and no treasury: fees go to the parties that do the work. No escrowed amount moves from one party to
 another unless only that party's deviation reaches the outcome. Every account's rent goes back to whoever paid it when
 the account is closed: a settled request by its requester (a consumer program by CPI), a seat set nothing refers
-to by its creator, a rotated-away key's log by the seat's owner after the challenge period, a staged challenge by its
-challenger. Every whole HTTP response pays the prover and returns its bond: an HTTP error status,
+to by its creator. Every whole HTTP response pays the prover and returns its bond: an HTTP error status,
 a body too long, or no match (`UNANSWERED`), or the value (`FULFILLED`). Committed records that carry no HTTP
 response (a record failing its tag, records that stop before the message ends, a fatal server alert, a
 malformed TLS layer: `NO_ANSWER`) cannot be told on-chain from an on-path party's doing: the prover fee goes
@@ -284,8 +284,7 @@ when that window ends, or at once when every seat has released. No commitment by
 `t` correct releases in the window: every amount goes back to whoever posted it, and the seats that did not
 release are recorded in the account and logged. Only a released request not streamed to its end by the
 deadline plus the grace period costs the prover its bond and fee, since only the prover holds the committed
-ciphertext. A seat that
-signs two different digests with one leaf loses its stake to whoever posts both. A consumer reading an answer
+ciphertext. A consumer reading an answer
 checks what `account::answer` returns besides the value (the seat set, the threshold and the requester; the
 engine is reported too), since whoever creates a request chooses its seats; the example consumer pins a seat set and a
 minimum threshold and refuses an answer no newer than the last one it used.

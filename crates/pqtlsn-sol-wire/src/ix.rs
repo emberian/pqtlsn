@@ -9,19 +9,18 @@ use crate::jorts::SIG_LEN as EV80_SIG_LEN;
 use crate::statement::STATEMENT_LEN;
 
 // Tags 0, 1, 2 and 21 (a configuration and server pins) are retired: fees are amounts each request
-// sets, and the program computes the server's id from the name and key the request names.
+// sets, and the program computes the server's id from the name and key the request names. Tags 5,
+// 14, 15, 18, 20 and 22 (stake, slashing, the logs of rotated-out keys) are retired: a seat holds
+// no stake, and a Jorts leaf is kept from a second signature by the seat's journal and the seat
+// set's leaf bitmap.
 
 /// `[creator s w, seat_set w, vault w, mint, token_program, system]`
 /// `set_id u64, genesis (32), t u8, n u8, n x (owner (32), pk_seed (20), pk_root (20), expiry_slot u64)`.
 pub const CREATE_SEAT_SET: u8 = 3;
-/// `[payer s w, seat_set w, system, seat_key w]` `seat u8, new_pk_seed (20), new_pk_root (20),
-/// new_expiry_slot u64, sig (868)`; the signature is by the seat's current (unexpired) key over
-/// [`Rotation::digest`]. The key it replaces is kept in `seat_key`
-/// ([`crate::account::SEAT_KEY_SEED`] at the current epoch), so its double signatures stay
-/// slashable.
+/// `[seat_set w]` `seat u8, new_pk_seed (20), new_pk_root (20), new_expiry_slot u64, sig (868)`;
+/// anyone posts it, the signature is by the seat's current (unexpired) key, with a leaf that
+/// signed no release, over [`Rotation::digest`].
 pub const ROTATE_SEAT_ROOT: u8 = 4;
-/// `[owner s, seat_set w, owner_token w, vault w, mint, token_program]` `seat u8, amount u64`.
-pub const DEPOSIT_STAKE: u8 = 5;
 /// `[payer s w, requester s, request w, escrow w, seat_set w, requester_token w, mint,
 /// token_program, system]` with [`CreateRequest`] data. The payer pays the rent of the request and
 /// its escrow and gets it back at [`CLOSE_REQUEST`]; the requester escrows the prover fee and a
@@ -59,34 +58,15 @@ pub const SETTLE: u8 = 12;
 /// settlement, by the requester (a consumer program by CPI); whatever the escrow still holds goes
 /// to `requester_token`, the rent of both accounts to `payer`, the account that paid it.
 pub const CLOSE_REQUEST: u8 = 13;
-/// `[challenger s w, slash w, seat_set w, system, seat_key?]` `seat u8, digest (32), sig (868)`: a
-/// signature by the seat's current key, or, with its [`crate::account::SEAT_KEY_SEED`] account,
-/// by a key it held in an earlier epoch.
-pub const SLASH_STAGE: u8 = 14;
-/// `[challenger s w, slash w, seat_set w, vault w, challenger_token w, mint, token_program]`
-/// `digest (32), sig (868)`: a second valid signature by the staged key and leaf over another
-/// digest; the stake goes to the challenger and the seat's key expires now.
-pub const SLASH_FINISH: u8 = 15;
 /// `[owner s, seat_set w, owner_token w, vault w, mint, token_program]` `seat u8, amount u64`: from
-/// earned fees only (stake stays while the seat set exists).
+/// the seat's earned fees.
 pub const WITHDRAW_EARNED: u8 = 16;
 /// `[owner s, seat_set w]` `seat u8`: the seat's owner ends the seat's key now.
 pub const EXPIRE_SEAT: u8 = 17;
-/// `[owner s, seat_set w, owner_token w, vault w, mint, token_program]` `seat u8`: the seat's
-/// whole stake, once its key has expired and [`crate::account::seats::STAKE_CHALLENGE_SLOTS`]
-/// have passed since.
-pub const WITHDRAW_STAKE: u8 = 18;
 /// `[creator s w, seat_set w, vault w, creator_token w, mint, token_program]`: the creator closes
 /// a seat set nothing refers to (see [`crate::account::seats`]); what the vault still holds goes
 /// to `creator_token`, the rent of the set and the vault to the creator.
 pub const CLOSE_SEAT_SET: u8 = 19;
-/// `[owner s, seat_set w, seat_key w, payer w]`: the seat's owner closes a key log once the seat's
-/// key has expired and [`crate::account::seats::STAKE_CHALLENGE_SLOTS`] have passed; the rent to
-/// `payer`, who posted the rotation.
-pub const CLOSE_KEY_LOG: u8 = 20;
-/// `[challenger s w, slash w, seat_set w]`: a challenger withdraws a challenge it staged and
-/// takes its rent back.
-pub const CANCEL_SLASH: u8 = 22;
 
 /// [`STREAM`] flag: this transaction begins the next record with its header and tag.
 pub const STREAM_BEGIN: u8 = 1;

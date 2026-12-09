@@ -9,32 +9,12 @@
 
 /// Seeds `["seats", creator, set_id (8, LE)]` of a seat set.
 pub const SEATS_SEED: &[u8] = b"seats";
-/// Seeds `["vault", seat_set]` of a seat set's DREGG token account (stake and earned fees).
+/// Seeds `["vault", seat_set]` of a seat set's DREGG token account (the seats' earned fees).
 pub const VAULT_SEED: &[u8] = b"vault";
 /// Seeds `["request", requester, nonce (8, LE)]` of a request.
 pub const REQUEST_SEED: &[u8] = b"request";
 /// Seeds `["escrow", request]` of a request's DREGG token account (fee and bond).
 pub const ESCROW_SEED: &[u8] = b"escrow";
-/// Seeds `["slash", challenger, seat_set]` of a double-signing challenge in progress.
-pub const SLASH_SEED: &[u8] = b"slash";
-/// Seeds `["seatkey", seat_set, seat u8, epoch (4, LE)]` of a seat's key as it was in `epoch`,
-/// written when the key is rotated away, so a double signature under it stays slashable.
-pub const SEAT_KEY_SEED: &[u8] = b"seatkey";
-
-/// A seat's former key ([`SEAT_KEY_SEED`]). The seat's owner closes it once the seat's stake can
-/// no longer be slashed (its key expired and [`seats::STAKE_CHALLENGE_SLOTS`] passed); the rent
-/// goes back to [`seat_key::PAYER`], who posted the rotation.
-pub mod seat_key {
-    pub const MAGIC: [u8; 8] = *b"PQSLKEY2";
-    pub const SEAT_SET: usize = 8; // 32
-    pub const SEAT: usize = 40; // u8
-    pub const EPOCH: usize = 44; // u32
-    pub const PK: usize = 48; // 40: pk_seed || pk_root
-    /// Who paid the rent.
-    pub const PAYER: usize = 88; // 32
-    pub const LEN: usize = 120;
-}
-
 /// Events the program logs (`sol_log_data`), each `[EVENT_TAG, kind, seat_set (32), seat u8,
 /// epoch (4, LE), pk_seed || pk_root (40), expiry (8, LE)]`: the seat set's audit trail.
 pub mod event {
@@ -57,12 +37,12 @@ fn u64_at(b: &[u8], at: usize) -> Option<u64> {
 /// A seat set: up to [`seats::MAX`] seats, each with its own Jorts Everyday80 key.
 ///
 /// Its creator closes it (`CloseSeatSet`; the set's and the vault's rent back to the creator) once
-/// nothing refers to it: no request names it that has not settled ([`seats::OPEN_REQUESTS`]), no
-/// key log of a rotated-away key is open ([`seats::KEY_LOGS`]), no double-signing challenge is
-/// staged against it ([`seats::SLASHES`]), and no seat holds stake or unwithdrawn fees. A set made
-/// again at the same address then starts with none of the old one's history.
+/// nothing refers to it: no request names it that has not settled ([`seats::OPEN_REQUESTS`]) and no
+/// seat has unwithdrawn fees. A set made again at the same address then starts with none of the
+/// old one's history. A seat holds no stake: a Jorts leaf is kept from a second signature by the
+/// seat's journal and by [`seats::LEAVES`], which the program checks on every release.
 pub mod seats {
-    pub const MAGIC: [u8; 8] = *b"PQSLSTS3";
+    pub const MAGIC: [u8; 8] = *b"PQSLSTS4";
     /// Every seat computes with the prover and at most five parties compute, so a set has at most
     /// four seats ([`crate::statement::MAX_SEATS`]).
     pub const MAX: usize = crate::statement::MAX_SEATS as usize;
@@ -76,29 +56,21 @@ pub mod seats {
     pub const VAULT_BUMP: usize = 83; // u8
     /// Requests created naming this set and not yet settled.
     pub const OPEN_REQUESTS: usize = 84; // u32
-    /// Key logs ([`super::seat_key`]) of this set not yet closed.
-    pub const KEY_LOGS: usize = 88; // u32
-    /// Double-signing challenges staged against this set and not yet finished or withdrawn.
-    pub const SLASHES: usize = 92; // u32
-    pub const SEAT0: usize = 96;
+    pub const SEAT0: usize = 88;
 
     /// One seat's record, at `SEAT0 + k * SEAT_LEN`.
-    pub const OWNER: usize = 0; // 32: the Solana key that withdraws the seat's stake and fees
+    pub const OWNER: usize = 0; // 32: the Solana key that withdraws the seat's fees
     pub const PK_SEED: usize = 32; // 20
     pub const PK_ROOT: usize = 52; // 20
     /// Bumped by every root rotation; part of the rotation message.
     pub const EPOCH: usize = 72; // u32
-    pub const STAKE: usize = 80; // u64, DREGG base units held for the seat in the vault
-    pub const EARNED: usize = 88; // u64, fees owed to the seat, held in the vault
+    pub const EARNED: usize = 76; // u64, fees owed to the seat, held in the vault
     /// One bit per leaf of the current root: set when the leaf signed on-chain.
-    pub const LEAVES: usize = 96; // 128
+    pub const LEAVES: usize = 84; // 128
     /// Last slot at which the seat's key may attest; set at registration and rotation, lowered by
     /// `ExpireSeat`.
-    pub const EXPIRY: usize = 224; // u64
-    pub const SEAT_LEN: usize = 232;
-    /// Slots after a seat's expiry before its owner may withdraw its stake: evidence of a double
-    /// signature by any of its keys can still be brought until then (about two days).
-    pub const STAKE_CHALLENGE_SLOTS: u64 = 432_000;
+    pub const EXPIRY: usize = 212; // u64
+    pub const SEAT_LEN: usize = 220;
 
     pub const LEN: usize = SEAT0 + MAX * SEAT_LEN;
 

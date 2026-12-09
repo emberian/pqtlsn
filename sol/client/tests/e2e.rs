@@ -16,7 +16,7 @@ use pqtlsn_sol_wire::statement::{Statement, ENGINE_ASYMMETRIC_SHARED};
 use solana_account::Account;
 use solana_address::Address;
 use solana_compute_budget_interface::ComputeBudgetInstruction;
-use solana_instruction::Instruction;
+use solana_instruction::{AccountMeta, Instruction};
 use solana_keypair::Keypair;
 use solana_signer::Signer;
 use solana_transaction::Transaction;
@@ -159,11 +159,6 @@ impl World {
         let p = w.payer.pubkey();
         let seats: Vec<(Address, [u8; 40], u64)> = (0..3).map(|k| (w.seat_owners[k].pubkey(), seat_keys()[k].public_key(), SEAT_EXPIRY)).collect();
         w.send("create_seat_set", &[w.ix.create_seat_set(p, 1, &GENESIS, 2, &seats)], &[]).unwrap();
-        for k in 0..3 {
-            let owner = w.seat_owners[k].insecure_clone();
-            let t = token_acct(&mut w.svm, &owner.pubkey(), 1_000_000);
-            w.send("deposit_stake", &[w.ix.deposit_stake(owner.pubkey(), w.set, t, k as u8, 1_000_000)], &[&owner]).unwrap();
-        }
         w
     }
 
@@ -1172,33 +1167,41 @@ fn the_asymmetric_engine_is_accepted_and_forges_nothing() {
     assert_eq!(w.state(&req), rq::FULFILLED);
 }
 
+/// Design D9: no stake and no slashing. A leaf is safe because the seat's journal never signs
+/// twice with it and the seat set's bitmap refuses a second release under it; the instructions that
+/// staked, slashed and logged rotated-out keys (tags 5, 14, 15, 18, 20, 22) are refused as unknown.
 #[test]
-fn a_reused_leaf_is_refused_and_double_signing_is_slashed() {
+fn a_reused_leaf_is_refused_and_stake_and_slashing_are_gone() {
     let mut w = World::new();
     let spec = canned::Spec::new(&http("{\"data\":{\"price\":3}}"));
-    let (_, s1) = up_to_release(&mut w, 8, &spec);
+    let (_, _s1) = up_to_release(&mut w, 8, &spec);
     // Seat 0 used leaf 108 for request 8; using it again for request 9 is refused on-chain.
     let req2 = w.create_request(9, &price_query());
     let sats = [0x50; 32];
     let s2 = canned::session(&w.context(req2), sats, [9; 32], canned::records(&spec, &sats));
     w.commit(req2, &s2).unwrap();
     assert!(w.release(req2, &s2, 0, 108).is_err(), "leaf reuse");
-    // Anyone holding both signatures slashes the seat's stake.
-    let req1 = w.ix.pdas.request(&w.requester.pubkey(), 8);
-    let d1 = w.seat_release(req1, &s1, 0).digest(&Keccak256);
-    let d2 = w.seat_release(req2, &s2, 0).digest(&Keccak256);
-    let sig1 = seat_keys()[0].sign(108, &d1, &[108; 20]).unwrap();
-    let sig2 = seat_keys()[0].sign(108, &d2, &[9; 20]).unwrap();
-    // The challenger pays its own transactions (one signature each).
-    let ch = w.payer.pubkey();
-    let ch_token = token_acct(&mut w.svm, &ch, 0);
-    w.send("slash_stage", &[w.ix.slash_stage(ch, w.set, 0, None, &d1, &sig1)], &[]).unwrap();
-    // Seven accounts and an 868-byte signature need the lookup table to fit.
-    assert!(w.send_v0("slash_finish", &[w.ix.slash_finish(ch, w.set, ch_token, &d1, &sig1)]).is_err(), "same digest");
-    w.send_v0("slash_finish", &[w.ix.slash_finish(ch, w.set, ch_token, &d2, &sig2)]).unwrap();
-    assert_eq!(w.balance(&ch_token), 1_000_000);
-    // sol-review F8b: the slashed seat attests no more.
-    assert!(w.release(req2, &s2, 0, 109).is_err(), "a slashed seat's release");
+    w.release(req2, &s2, 0, 109).unwrap();
+    // The retired tags, with the accounts and data they took, are unknown instructions now.
+    let p = w.payer.pubkey();
+    let tok = token_acct(&mut w.svm, &p, 1_000_000);
+    let vault = w.ix.pdas.vault(&w.set);
+    let accounts = vec![
+        AccountMeta::new(p, true),
+        AccountMeta::new(w.set, false),
+        AccountMeta::new(tok, false),
+        AccountMeta::new(vault, false),
+        AccountMeta::new_readonly(dregg_mint(), false),
+        AccountMeta::new_readonly(token_2022(), false),
+    ];
+    for tag in [5u8, 14, 15, 18, 20, 22] {
+        let mut data = vec![tag, 0];
+        data.extend(1_000u64.to_le_bytes());
+        let ix = Instruction { program_id: w.program, accounts: accounts.clone(), data };
+        let e = w.send("retired", &[ix], &[]).unwrap_err();
+        assert!(e.contains("InvalidInstructionData"), "tag {tag}: {e}");
+    }
+    assert_eq!(w.balance(&tok), 1_000_000, "nothing moved into the vault");
 }
 
 #[test]
@@ -1224,21 +1227,18 @@ fn rotation_replaces_a_seats_root_and_logs_it() {
     w.commit(req, &s).unwrap();
     w.release(req, &s, 1, 4).unwrap();
     let reused = seat_keys()[1].sign(4, &d, &[1; 20]).unwrap();
-    assert!(
-        w.send("rotate", &[w.ix.rotate_seat_root(w.payer.pubkey(), w.set, 1, 0, &new_pk, exp, &reused)], &[]).is_err(),
-        "a leaf spent on a release"
-    );
+    assert!(w.send("rotate", &[w.ix.rotate_seat_root(w.set, 1, &new_pk, exp, &reused)], &[]).is_err(), "a leaf spent on a release");
     let bad = seat_keys()[0].sign(5, &d, &[1; 20]).unwrap();
-    assert!(w.send("rotate", &[w.ix.rotate_seat_root(w.payer.pubkey(), w.set, 1, 0, &new_pk, exp, &bad)], &[]).is_err(), "signed by another seat");
+    assert!(w.send("rotate", &[w.ix.rotate_seat_root(w.set, 1, &new_pk, exp, &bad)], &[]).is_err(), "signed by another seat");
     let sig = seat_keys()[1].sign(5, &d, &[1; 20]).unwrap();
-    assert!(
-        w.send("rotate", &[w.ix.rotate_seat_root(w.payer.pubkey(), w.set, 1, 0, &new_pk, exp + 1, &sig)], &[]).is_err(),
-        "expiry not the signed one"
-    );
-    w.send("rotate", &[w.ix.rotate_seat_root(w.payer.pubkey(), w.set, 1, 0, &new_pk, exp, &sig)], &[]).unwrap();
+    assert!(w.send("rotate", &[w.ix.rotate_seat_root(w.set, 1, &new_pk, exp + 1, &sig)], &[]).is_err(), "expiry not the signed one");
+    // One account, the seat set: the rotation writes no other (no key log).
+    let rot = w.ix.rotate_seat_root(w.set, 1, &new_pk, exp, &sig);
+    assert_eq!(rot.accounts.len(), 1);
+    w.send("rotate", &[rot], &[]).unwrap();
     assert!(w.last_logs.iter().any(|l| l.starts_with("Program data: ")), "rotation event logged: {:?}", w.last_logs);
     // The replayed rotation is refused (the epoch moved).
-    assert!(w.send("rotate", &[w.ix.rotate_seat_root(w.payer.pubkey(), w.set, 1, 0, &new_pk, exp, &sig)], &[]).is_err());
+    assert!(w.send("rotate", &[w.ix.rotate_seat_root(w.set, 1, &new_pk, exp, &sig)], &[]).is_err());
     // The rotated-out key no longer counts; the new one does.
     let req = w.create_request(80, &price_query());
     let sats = [0x80; 32];
@@ -1247,43 +1247,6 @@ fn rotation_replaces_a_seats_root_and_logs_it() {
     assert!(w.release(req, &s, 1, 30).is_err(), "rotated-out root");
     let rel = w.seat_release(req, &s, 1);
     w.release_signed(req, &new, &rel, 30).unwrap();
-    // sol-review F8b: a double signature by the rotated-out key (epoch 0) is still slashable,
-    // through the key the rotation kept.
-    let (d1, d2) = ([0xd1; 32], [0xd2; 32]);
-    let (sig1, sig2) = (seat_keys()[1].sign(9, &d1, &[1; 20]).unwrap(), seat_keys()[1].sign(9, &d2, &[2; 20]).unwrap());
-    let ch = w.payer.pubkey();
-    let ch_token = token_acct(&mut w.svm, &ch, 0);
-    assert!(w.send("slash_stage", &[w.ix.slash_stage(ch, w.set, 1, None, &d1, &sig1)], &[]).is_err(), "not the current key");
-    // Five accounts and an 868-byte signature need the lookup table to fit.
-    w.send_v0("slash_stage", &[w.ix.slash_stage(ch, w.set, 1, Some(0), &d1, &sig1)]).unwrap();
-    w.send_v0("slash_finish", &[w.ix.slash_finish(ch, w.set, ch_token, &d2, &sig2)]).unwrap();
-    assert_eq!(w.balance(&ch_token), 1_000_000, "the stake, slashed after the rotation");
-}
-
-/// sol-review F8a: a seat's owner takes its stake back once its key has expired and the challenge
-/// period after it has passed, not before.
-#[test]
-fn a_seats_stake_is_withdrawn_after_expiry_and_the_challenge_period() {
-    let mut w = World::new();
-    let owner = w.seat_owners[2].insecure_clone();
-    let t = token_acct(&mut w.svm, &owner.pubkey(), 0);
-    let withdraw = |w: &mut World| w.send("withdraw_stake", &[w.ix.withdraw_stake(owner.pubkey(), w.set, t, 2)], &[&owner]);
-    assert!(withdraw(&mut w).is_err(), "a live seat");
-    w.send("expire_seat", &[w.ix.expire_seat(owner.pubkey(), w.set, 2)], &[&owner]).unwrap();
-    let (slot, _) = w.now();
-    assert!(withdraw(&mut w).is_err(), "inside the challenge period");
-    w.svm.warp_to_slot(slot + pqtlsn_sol_wire::account::seats::STAKE_CHALLENGE_SLOTS);
-    assert!(withdraw(&mut w).is_err(), "at its last slot");
-    w.svm.warp_to_slot(slot + pqtlsn_sol_wire::account::seats::STAKE_CHALLENGE_SLOTS + 1);
-    let stranger = Keypair::new();
-    w.svm.airdrop(&stranger.pubkey(), 1_000_000_000).unwrap();
-    let st = token_acct(&mut w.svm, &stranger.pubkey(), 0);
-    assert!(w.send("withdraw_stake", &[w.ix.withdraw_stake(stranger.pubkey(), w.set, st, 2)], &[&stranger]).is_err(), "not the owner");
-    withdraw(&mut w).unwrap();
-    assert_eq!(w.balance(&t), 1_000_000);
-    let set = w.data(&w.set);
-    let at = pqtlsn_sol_wire::account::seats::seat(2) + pqtlsn_sol_wire::account::seats::STAKE;
-    assert_eq!(u64::from_le_bytes(set[at..at + 8].try_into().unwrap()), 0);
 }
 
 #[test]
@@ -1586,80 +1549,31 @@ fn a_request_closes_after_settlement_and_its_rent_goes_to_its_payer() {
     assert_eq!(w.lamports(&payer) + tx_fee(2), before + rent);
 }
 
-/// A seat set is closed by its creator once nothing refers to it: no unsettled request, no open
-/// key log, no staged challenge, no stake or fees in its vault. Key logs close by the seat's
-/// owner after the challenge period (rent to whoever posted the rotation); a staged challenge is
-/// withdrawn by its challenger. Every rent goes back.
+/// A seat set is closed by its creator once nothing refers to it: no unsettled request and no fees
+/// owed to a seat in its vault (no stake, key logs or challenges exist). Every rent goes back.
 #[test]
-fn seat_sets_key_logs_and_challenges_close_when_unused_and_return_their_rent() {
+fn seat_sets_close_when_unused_and_return_their_rent() {
     use pqtlsn_sol_wire::account::seats as st;
     let mut w = World::new();
     let creator = w.payer.pubkey();
     let creator_token = token_acct(&mut w.svm, &creator, 0);
     let close_set = |w: &mut World| w.send("close_seat_set", &[w.ix.close_seat_set(creator, w.set, creator_token)], &[]);
     // A request names the set until it settles.
-    let req = w.create_request(91, &price_query());
+    let req = happy(&mut w, 91, &canned::Spec::new(&http("{\"data\":{\"price\":9}}")));
     assert_eq!(w.u32_at(&w.set, st::OPEN_REQUESTS), 1);
     assert!(close_set(&mut w).is_err(), "an unsettled request");
-    w.svm.warp_to_slot(w.now().0 + DEADLINE_IN + 1);
-    w.settle(req).unwrap();
+    w.settle_late(req).unwrap();
     assert_eq!(w.u32_at(&w.set, st::OPEN_REQUESTS), 0);
-    assert!(close_set(&mut w).is_err(), "stake in the vault");
-
-    // Seat 1 rotates (a key log, paid by a third party) and a challenge is staged and withdrawn.
-    let rotator = Keypair::new();
-    w.svm.airdrop(&rotator.pubkey(), 1_000_000_000).unwrap();
-    let new = JortsKey::generate([0x91; 32], [0x92; 20]);
-    let new_pk = new.public_key();
-    let exp = w.now().0 + 10;
-    let d = pqtlsn_sol_wire::ix::Rotation {
-        program_id: w.program.to_bytes(),
-        seat_set: w.set.to_bytes(),
-        seat: 1,
-        epoch: 0,
-        new_pk_seed: new_pk[..20].try_into().unwrap(),
-        new_pk_root: new_pk[20..].try_into().unwrap(),
-        new_expiry: exp,
-    }
-    .digest(&Keccak256);
-    let sig = seat_keys()[1].sign(40, &d, &[1; 20]).unwrap();
-    let rot = w.ix.rotate_seat_root(rotator.pubkey(), w.set, 1, 0, &new_pk, exp, &sig);
-    w.send_signed_v0("rotate", &[rot], &rotator).unwrap();
-    assert_eq!(w.u32_at(&w.set, st::KEY_LOGS), 1);
-    let ch = Keypair::new();
-    w.svm.airdrop(&ch.pubkey(), 1_000_000_000).unwrap();
-    let dg = [0xd9; 32];
-    let sig0 = seat_keys()[0].sign(41, &dg, &[0; 20]).unwrap();
-    let ch_before = w.lamports(&ch.pubkey());
-    w.send_signed_v0("slash_stage", &[w.ix.slash_stage(ch.pubkey(), w.set, 0, None, &dg, &sig0)], &ch).unwrap();
-    assert_eq!(w.u32_at(&w.set, st::SLASHES), 1);
-    assert!(w.send("cancel_slash", &[w.ix.cancel_slash(creator, w.set)], &[]).is_err(), "not this challenger's");
-    w.send_signed_v0("cancel_slash", &[w.ix.cancel_slash(ch.pubkey(), w.set)], &ch).unwrap();
-    assert_eq!(w.u32_at(&w.set, st::SLASHES), 0);
-    assert_eq!(w.lamports(&ch.pubkey()) + 2 * tx_fee(1), ch_before, "the challenge's rent back");
-
-    // Every seat ends and its stake is withdrawn after the challenge period.
-    let mut owner_tokens = Vec::new();
-    for k in 0..3 {
+    // Seats 0 and 2 released and were paid into the vault; until they withdraw, the set stays.
+    assert!(w.earned(0) > 0 && w.earned(2) > 0 && w.earned(1) == 0);
+    assert!(close_set(&mut w).is_err(), "fees owed to seats");
+    for k in [0usize, 2] {
         let o = w.seat_owners[k].insecure_clone();
-        owner_tokens.push(token_acct(&mut w.svm, &o.pubkey(), 0));
-        w.send("expire_seat", &[w.ix.expire_seat(o.pubkey(), w.set, k as u8)], &[&o]).unwrap();
+        let t = token_acct(&mut w.svm, &o.pubkey(), 0);
+        let fee = w.earned(k);
+        w.send("withdraw_earned", &[w.ix.withdraw_earned(o.pubkey(), w.set, t, k as u8, fee)], &[&o]).unwrap();
+        assert_eq!(w.balance(&t), fee);
     }
-    let owner1 = w.seat_owners[1].insecure_clone();
-    let close_log = |w: &mut World, payer: Address| w.send("close_key_log", &[w.ix.close_key_log(owner1.pubkey(), w.set, 1, 0, payer)], &[&owner1]);
-    assert!(close_log(&mut w, rotator.pubkey()).is_err(), "inside the challenge period");
-    w.svm.warp_to_slot(w.now().0 + st::STAKE_CHALLENGE_SLOTS + 1);
-    for (k, t) in owner_tokens.iter().enumerate() {
-        let o = w.seat_owners[k].insecure_clone();
-        w.send("withdraw_stake", &[w.ix.withdraw_stake(o.pubkey(), w.set, *t, k as u8)], &[&o]).unwrap();
-    }
-    assert!(close_set(&mut w).is_err(), "a key log is open");
-    assert!(close_log(&mut w, creator).is_err(), "the rent goes to whoever posted the rotation");
-    let log = w.ix.pdas.seat_key(&w.set, 1, 0);
-    let (log_rent, rot_before) = (w.lamports(&log), w.lamports(&rotator.pubkey()));
-    close_log(&mut w, rotator.pubkey()).unwrap();
-    assert_eq!(w.lamports(&rotator.pubkey()), rot_before + log_rent);
-    assert_eq!(w.u32_at(&w.set, st::KEY_LOGS), 0);
 
     // Unused now: closed, and tokens anyone sent the vault go to the creator.
     let vault = w.ix.pdas.vault(&w.set);

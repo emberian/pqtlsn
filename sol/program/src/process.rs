@@ -36,7 +36,7 @@ pub mod err {
     pub const QUERY: u32 = 12;
     pub const TOO_EARLY: u32 = 13;
     pub const STALE: u32 = 14;
-    pub const SLASH: u32 = 15;
+    // 15 retired (slashing).
     pub const FUNDS: u32 = 16;
     // 17 retired (a configuration).
     pub const WINDOW: u32 = 18;
@@ -45,8 +45,8 @@ pub mod err {
     pub const SLOT: u32 = 20;
     /// The pad and salt posted at `Commit` do not open the statement's pad commitment.
     pub const PAD: u32 = 21;
-    /// The account to close is still referred to (a seat set with unsettled requests, open key
-    /// logs, staged challenges, or stake or fees in its vault).
+    /// The account to close is still referred to (a seat set with unsettled requests, or fees
+    /// owed to a seat in its vault).
     pub const IN_USE: u32 = 22;
     /// The template's bytes do not hash to the template digest the request names.
     pub const TEMPLATE: u32 = 23;
@@ -158,7 +158,6 @@ pub fn process(id: &Address, accounts: &mut [AccountView], data: &[u8]) -> Progr
     match op {
         ix::CREATE_SEAT_SET => create_seat_set(id, accounts, d),
         ix::ROTATE_SEAT_ROOT => rotate_seat_root(id, accounts, d),
-        ix::DEPOSIT_STAKE => deposit_stake(id, accounts, d),
         ix::CREATE_REQUEST => create_request(id, accounts, d),
         ix::CLAIM => claim(id, accounts, d),
         ix::COMMIT => commit(id, accounts, d),
@@ -167,14 +166,9 @@ pub fn process(id: &Address, accounts: &mut [AccountView], data: &[u8]) -> Progr
         ix::STREAM => stream(id, accounts, d),
         ix::SETTLE => settle(id, accounts, d),
         ix::CLOSE_REQUEST => close_request(id, accounts, d),
-        ix::SLASH_STAGE => slash_stage(id, accounts, d),
-        ix::SLASH_FINISH => slash_finish(id, accounts, d),
         ix::WITHDRAW_EARNED => withdraw_earned(id, accounts, d),
         ix::EXPIRE_SEAT => expire_seat(id, accounts, d),
-        ix::WITHDRAW_STAKE => withdraw_stake(id, accounts, d),
         ix::CLOSE_SEAT_SET => close_seat_set(id, accounts, d),
-        ix::CLOSE_KEY_LOG => close_key_log(id, accounts, d),
-        ix::CANCEL_SLASH => cancel_slash(id, accounts, d),
         _ => Err(BAD),
     }
 }
@@ -294,39 +288,8 @@ fn verify_pk(pk: &[u8; jorts::PK_LEN], msg: &[u8; 32], sig: &[u8]) -> Result<u32
     jorts::verify(&SolKeccak, pk, msg, sig).ok_or(e(err::SIGNATURE))
 }
 
-/// The owner takes the seat's whole stake once its key has expired and the challenge period after
-/// it has passed (sol-review F8a): until then a double signature by any key it held can still
-/// take the stake.
-fn withdraw_stake(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
-    let [owner, set, owner_token, vault, mint, token] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
-    signer(owner)?;
-    check(set, id, st::LEN, &st::MAGIC)?;
-    check_vault(id, set, vault)?;
-    let k = usize::from(*d.first().ok_or(BAD)?);
-    if d.len() != 1 {
-        return Err(BAD);
-    }
-    let dec = chain::dregg_decimals(mint)?;
-    let (slot, _) = chain::clock()?;
-    let stake = {
-        let mut s = set.try_borrow_mut()?;
-        let at = st::seat(k);
-        if k >= usize::from(s[st::N]) || s[at + st::OWNER..at + st::OWNER + 32] != *owner.address().as_array() {
-            return Err(SIGNER);
-        }
-        if slot <= rd_u64(&s, at + st::EXPIRY)?.saturating_add(st::STAKE_CHALLENGE_SLOTS) {
-            return Err(e(err::TOO_EARLY));
-        }
-        let stake = rd_u64(&s, at + st::STAKE)?;
-        wr(&mut s, at + st::STAKE, &0u64.to_le_bytes())?;
-        stake
-    };
-    pay_from_vault(set, vault, mint, owner_token, token, stake, dec)
-}
-
 fn rotate_seat_root(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
-    let [payer, set, _system, key_log] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
-    signer(payer)?;
+    let [set] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
     check(set, id, st::LEN, &st::MAGIC)?;
     let k = usize::from(*d.first().ok_or(BAD)?);
     let seed: [u8; 20] = ix_arr(d, 1)?;
@@ -353,20 +316,6 @@ fn rotate_seat_root(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramRes
     if s[at + st::LEAVES + leaf / 8] & (1 << (leaf % 8)) != 0 {
         return Err(e(err::LEAF_USED));
     }
-    // The key it replaces, kept for slashing (sol-review F8b).
-    let old = seat_pk(&s, k)?;
-    let (kb, eb) = ([k as u8], epoch.to_le_bytes());
-    create_pda(id, payer, key_log, &[SEAT_KEY_SEED, &set_addr, &kb, &eb], seat_key::LEN, id)?;
-    {
-        let mut x = key_log.try_borrow_mut()?;
-        x[..8].copy_from_slice(&seat_key::MAGIC);
-        wr(&mut x, seat_key::SEAT_SET, &set_addr)?;
-        x[seat_key::SEAT] = k as u8;
-        wr(&mut x, seat_key::EPOCH, &eb)?;
-        wr(&mut x, seat_key::PK, &old)?;
-        wr(&mut x, seat_key::PAYER, payer.address().as_ref())?;
-    }
-    count(&mut s, st::KEY_LOGS, true)?;
     wr(&mut s, at + st::PK_SEED, &seed)?;
     wr(&mut s, at + st::PK_ROOT, &root)?;
     wr(&mut s, at + st::EPOCH, &epoch.wrapping_add(1).to_le_bytes())?;
@@ -378,27 +327,6 @@ fn rotate_seat_root(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramRes
 fn seat_set_signer<'a>(s: &[u8], bump: &'a [u8; 1], creator: &'a [u8; 32], set_id: &'a [u8; 8]) -> [Seed<'a>; 4] {
     let _ = s;
     [Seed::from(SEATS_SEED), Seed::from(creator), Seed::from(set_id), Seed::from(bump)]
-}
-
-fn deposit_stake(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
-    let [owner, set, owner_token, vault, mint, token] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
-    signer(owner)?;
-    check(set, id, st::LEN, &st::MAGIC)?;
-    let k = usize::from(*d.first().ok_or(BAD)?);
-    let amount = u64::from_le_bytes(ix_arr(d, 1)?);
-    let dec = chain::dregg_decimals(mint)?;
-    check_vault(id, set, vault)?;
-    {
-        let s = set.try_borrow()?;
-        if k >= usize::from(s[st::N]) || s[st::seat(k) + st::OWNER..st::seat(k) + st::OWNER + 32] != *owner.address().as_array() {
-            return Err(SIGNER);
-        }
-    }
-    chain::transfer(token, owner_token, mint, vault, owner, amount, dec, &[])?;
-    let mut s = set.try_borrow_mut()?;
-    let at = st::seat(k) + st::STAKE;
-    let stake = rd_u64(&s, at)?.checked_add(amount).ok_or(ProgramError::ArithmeticOverflow)?;
-    wr(&mut s, at, &stake.to_le_bytes())
 }
 
 fn check_vault(id: &Address, set: &AccountView, vault: &AccountView) -> ProgramResult {
@@ -1134,114 +1062,10 @@ fn close_request(id: &Address, a: &mut [AccountView], _d: &[u8]) -> ProgramResul
 }
 
 // ---------------------------------------------------------------------------------------------
-// Slashing a seat that signed two digests with one leaf.
-
-const SLASH_MAGIC: [u8; 8] = *b"PQSLSLS2";
-/// `magic, seat u8 (at 8), leaf u32 (12), epoch u32 (16), first digest (20), the key (52, 40)`.
-const SLASH_LEN: usize = 8 + 1 + 3 + 4 + 4 + 32 + jorts::PK_LEN;
-
-/// Stage a double-signing challenge: a signature by seat `k`'s current key, or, with the seat's
-/// key log for an earlier epoch (written at its rotation), by the key it held then (sol-review
-/// F8b: rotating does not escape slashing).
-fn slash_stage(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
-    let (challenger, slash, set, key_log) = match a {
-        [challenger, slash, set, _system] => (challenger, slash, set, None),
-        [challenger, slash, set, _system, key_log] => (challenger, slash, set, Some(key_log)),
-        _ => return Err(ProgramError::NotEnoughAccountKeys),
-    };
-    check(set, id, st::LEN, &st::MAGIC)?;
-    let k = usize::from(*d.first().ok_or(BAD)?);
-    let digest: [u8; 32] = ix_arr(d, 1)?;
-    let sig = d.get(33..).ok_or(BAD)?;
-    let (pk, epoch) = {
-        let s = set.try_borrow()?;
-        if k >= usize::from(s[st::N]) {
-            return Err(BAD);
-        }
-        match key_log {
-            None => (seat_pk(&s, k)?, rd_u32(&s, st::seat(k) + st::EPOCH)?),
-            Some(log) => {
-                check(log, id, seat_key::LEN, &seat_key::MAGIC)?;
-                let x = log.try_borrow()?;
-                if x[seat_key::SEAT_SET..seat_key::SEAT_SET + 32] != *set.address().as_array() || usize::from(x[seat_key::SEAT]) != k {
-                    return Err(STATE);
-                }
-                (arr(&x, seat_key::PK)?, rd_u32(&x, seat_key::EPOCH)?)
-            }
-        }
-    };
-    let leaf = verify_pk(&pk, &digest, sig)?;
-    create_pda(id, challenger, slash, &[SLASH_SEED, challenger.address().as_ref(), set.address().as_ref()], SLASH_LEN, id)?;
-    count(&mut set.try_borrow_mut()?, st::SLASHES, true)?;
-    let mut x = slash.try_borrow_mut()?;
-    x[..8].copy_from_slice(&SLASH_MAGIC);
-    x[8] = k as u8;
-    wr(&mut x, 12, &leaf.to_le_bytes())?;
-    wr(&mut x, 16, &epoch.to_le_bytes())?;
-    wr(&mut x, 20, &digest)?;
-    wr(&mut x, 52, &pk)
-}
-
-fn slash_finish(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
-    let [challenger, slash, set, vault, challenger_token, mint, token] = a else {
-        return Err(ProgramError::NotEnoughAccountKeys);
-    };
-    signer(challenger)?;
-    check(slash, id, SLASH_LEN, &SLASH_MAGIC)?;
-    check(set, id, st::LEN, &st::MAGIC)?;
-    check_vault(id, set, vault)?;
-    let dec = chain::dregg_decimals(mint)?;
-    let addr = Address::find_program_address(&[SLASH_SEED, challenger.address().as_ref(), set.address().as_ref()], id).0;
-    if slash.address() != &addr {
-        return Err(STATE);
-    }
-    let digest: [u8; 32] = ix_arr(d, 0)?;
-    let sig = d.get(32..).ok_or(BAD)?;
-    let (k, leaf, first, pk) = {
-        let x = slash.try_borrow()?;
-        (usize::from(x[8]), rd_u32(&x, 12)?, arr::<32>(&x, 20)?, arr::<{ jorts::PK_LEN }>(&x, 52)?)
-    };
-    let (slot, _) = chain::clock()?;
-    let stake = {
-        let mut s = set.try_borrow_mut()?;
-        let at = st::seat(k);
-        // The same key (its epoch's, as staged) signed another digest with the same leaf.
-        if digest == first || verify_pk(&pk, &digest, sig)? != leaf {
-            return Err(e(err::SLASH));
-        }
-        let stake = rd_u64(&s, at + st::STAKE)?;
-        wr(&mut s, at + st::STAKE, &0u64.to_le_bytes())?;
-        // A seat that signed twice with one leaf attests no more, from this slot on (sol-review F8b).
-        let expiry = rd_u64(&s, at + st::EXPIRY)?.min(slot.saturating_sub(1));
-        wr(&mut s, at + st::EXPIRY, &expiry.to_le_bytes())?;
-        count(&mut s, st::SLASHES, false)?;
-        stake
-    };
-    pay_from_vault(set, vault, mint, challenger_token, token, stake, dec)?;
-    close_into(slash, challenger)
-}
-
-/// The challenger withdraws a challenge it staged (its second signature never came): rent back.
-fn cancel_slash(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
-    let [challenger, slash, set] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
-    signer(challenger)?;
-    if !d.is_empty() {
-        return Err(BAD);
-    }
-    check(slash, id, SLASH_LEN, &SLASH_MAGIC)?;
-    check(set, id, st::LEN, &st::MAGIC)?;
-    if slash.address() != &Address::find_program_address(&[SLASH_SEED, challenger.address().as_ref(), set.address().as_ref()], id).0 {
-        return Err(STATE);
-    }
-    count(&mut set.try_borrow_mut()?, st::SLASHES, false)?;
-    close_into(slash, challenger)
-}
-
-// ---------------------------------------------------------------------------------------------
 // Closing what is no longer used: rent back to whoever paid it.
 
-/// The creator closes a seat set nothing refers to: no unsettled request, no open key log, no
-/// staged challenge, no seat with stake or fees left in the vault. What the vault still holds
+/// The creator closes a seat set nothing refers to: no unsettled request and no seat with fees
+/// left in the vault. What the vault still holds
 /// (tokens anyone sent it) goes to the creator's token account.
 fn close_seat_set(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     let [creator, set, vault, creator_token, mint, token] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
@@ -1257,11 +1081,11 @@ fn close_seat_set(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResul
         if s[st::CREATOR..st::CREATOR + 32] != *creator.address().as_array() {
             return Err(SIGNER);
         }
-        if rd_u32(&s, st::OPEN_REQUESTS)? != 0 || rd_u32(&s, st::KEY_LOGS)? != 0 || rd_u32(&s, st::SLASHES)? != 0 {
+        if rd_u32(&s, st::OPEN_REQUESTS)? != 0 {
             return Err(e(err::IN_USE));
         }
         for k in 0..usize::from(s[st::N]) {
-            if rd_u64(&s, st::seat(k) + st::STAKE)? != 0 || rd_u64(&s, st::seat(k) + st::EARNED)? != 0 {
+            if rd_u64(&s, st::seat(k) + st::EARNED)? != 0 {
                 return Err(e(err::IN_USE));
             }
         }
@@ -1276,36 +1100,4 @@ fn close_seat_set(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResul
     }
     chain::close_token_account(token, vault, creator, set, &[Signer::from(&seeds)])?;
     close_into(set, creator)
-}
-
-/// The seat's owner closes the log of a key it rotated away, once the seat's stake can no longer
-/// be slashed (as for `WithdrawStake`); the rent to whoever posted the rotation.
-fn close_key_log(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
-    let [owner, set, key_log, payer] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
-    signer(owner)?;
-    if !d.is_empty() {
-        return Err(BAD);
-    }
-    check(set, id, st::LEN, &st::MAGIC)?;
-    check(key_log, id, seat_key::LEN, &seat_key::MAGIC)?;
-    let (slot, _) = chain::clock()?;
-    {
-        let x = key_log.try_borrow()?;
-        if x[seat_key::SEAT_SET..seat_key::SEAT_SET + 32] != *set.address().as_array()
-            || x[seat_key::PAYER..seat_key::PAYER + 32] != *payer.address().as_array()
-        {
-            return Err(STATE);
-        }
-        let k = usize::from(x[seat_key::SEAT]);
-        let mut s = set.try_borrow_mut()?;
-        let at = st::seat(k);
-        if k >= usize::from(s[st::N]) || s[at + st::OWNER..at + st::OWNER + 32] != *owner.address().as_array() {
-            return Err(SIGNER);
-        }
-        if slot <= rd_u64(&s, at + st::EXPIRY)?.saturating_add(st::STAKE_CHALLENGE_SLOTS) {
-            return Err(e(err::TOO_EARLY));
-        }
-        count(&mut s, st::KEY_LOGS, false)?;
-    }
-    close_into(key_log, payer)
 }
