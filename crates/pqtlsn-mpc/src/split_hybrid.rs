@@ -133,16 +133,15 @@
 //!   prover and every seat coalition short of all; release keeps the `(t, N)` rule. Not built.
 //! * Suites other than SHA-256 ones: the proved key-schedule program is SHA-256.
 
-use crate::circuit::{const_bytes, Builder};
+use crate::circuit::Builder;
 use crate::error::{Check, MpcError, Result};
-use crate::gadgets;
 use crate::garble::Stage;
 use crate::party::Fault;
 use crate::session::{Config, Engine, EphemeralKeyShare, SessionParty};
 use pqtlsn_crypto::field::Fe25519;
 use pqtlsn_crypto::keccak::sha3_256;
 use pqtlsn_crypto::mlkem::{self, DecapsKey, ML_KEM_768};
-use pqtlsn_crypto::tls13::{self, NamedGroup};
+use pqtlsn_crypto::tls13::NamedGroup;
 use pqtlsn_crypto::wei25519::WeiPoint;
 use pqtlsn_crypto::x25519;
 use zeroize::Zeroize;
@@ -207,27 +206,19 @@ fn valid_x25519_public(u: &[u8]) -> bool {
 /// every party holds the server flight) and the master secret (kept), in the layout of the shared
 /// handshake stage.
 ///
-/// The input layout is that of the Lean program `PqTlsn.Circuit.HandshakeSplit.splitProg`, whose
-/// theorem `handshake_split_eval` states that it outputs exactly this. Until its artifact is
-/// emitted and pinned, the stage composes the same SHA-256 gadgets as the shared hybrid stage;
-/// `tests::split_stage_matches_the_native_key_schedule` checks it against `pqtlsn_crypto`.
+/// The circuit is the Lean-emitted program `handshake_split_sha256.prog`
+/// ([`crate::xorand::Program::HandshakeSplitSha256`]), whose theorem
+/// `PqTlsn.Circuit.HandshakeSplit.handshake_split_eval` states that on the input bits of
+/// `K ++ ss ++ hh` it outputs `CHTS || SHTS || MS` of `hkdfExtract earlyDerived (K ++ ss)` and `hh`
+/// (RFC 8446 section 7.1). The input wires above are declared in exactly that order.
 #[must_use]
 pub fn handshake_stage(cfg: &Config) -> Stage {
-    let alg = cfg.suite.hash();
-    let hl = alg.out_len();
     let mut b = Builder::new();
-    let mut ikm = b.inputs(0, 256);
-    ikm.extend(b.inputs(1, 256));
-    let hello_hash = b.inputs(1, 8 * hl);
+    let mut x = b.inputs(0, 256);
+    x.extend(b.inputs(1, 256));
+    x.extend(b.inputs(1, 8 * cfg.suite.hash().out_len()));
     let id = crate::session::stage_id("handshake-split-hybrid", &[&cfg.group.id().to_be_bytes(), &cfg.suite.id().to_be_bytes()]);
-    let salt = gadgets::hmac_key(&mut b, alg, &const_bytes(&tls13::early_derived(alg)));
-    let hs = gadgets::hmac(&mut b, &salt, &ikm);
-    let hs_key = gadgets::hmac_key(&mut b, alg, &hs);
-    let mut keep = gadgets::hkdf_expand_label_bits(&mut b, &hs_key, "c hs traffic", &hello_hash, hl);
-    keep.extend(gadgets::hkdf_expand_label_bits(&mut b, &hs_key, "s hs traffic", &hello_hash, hl));
-    let derived = gadgets::hkdf_expand_label(&mut b, &hs_key, "derived", &alg.hash(b""), hl);
-    let d_key = gadgets::hmac_key(&mut b, alg, &derived);
-    keep.extend(gadgets::hmac(&mut b, &d_key, &const_bytes(&vec![0u8; hl])));
+    let keep = crate::xorand::Program::HandshakeSplitSha256.prog().instantiate(&mut b, &x);
     Stage { id, circuit: b.finish(), carried: vec![], outputs: vec![], keep }
 }
 
@@ -342,7 +333,7 @@ mod tests {
     use crate::session::Mode;
     use pqtlsn_crypto::kdf::{self, hkdf_extract};
     use pqtlsn_crypto::rng::Prg;
-    use pqtlsn_crypto::tls13::CipherSuite;
+    use pqtlsn_crypto::tls13::{self, CipherSuite};
 
     /// The split stage against the native RFC 8446 schedule on `K || ss`, for random halves:
     /// what the server computes from the same 64 bytes.
