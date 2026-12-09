@@ -774,8 +774,13 @@ pub(crate) mod tests {
             let mine = shares[p.me()].clone();
             p.open(&mine)
         });
-        assert_eq!(r[0], Err(MpcError::Cheat { check: Check::Mac, peer: Some(2) }));
-        assert_eq!(r[1], Err(MpcError::Cheat { check: Check::Mac, peer: Some(2) }));
+        // Some honest party names the cheater; every honest party fails (one that reaches its next
+        // receive after the other has already aborted sees `PeerAborted`).
+        let cheat = MpcError::Cheat { check: Check::Mac, peer: Some(2) };
+        assert!(r[..2].iter().any(|x| x.as_ref().err() == Some(&cheat)), "{r:?}");
+        for honest in &r[..2] {
+            assert!(matches!(honest, Err(e) if *e == cheat || *e == MpcError::PeerAborted), "{r:?}");
+        }
 
         // A bad IKNP matrix in the bootstrap, a corrupted Ferret tree in the setup iteration or in
         // a main iteration, and (with three parties) a party that fixes different bits towards
