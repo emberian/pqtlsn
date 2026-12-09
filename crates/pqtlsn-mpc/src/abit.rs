@@ -301,7 +301,7 @@ pub(crate) fn u128s_to_bytes(v: &[u128]) -> Vec<u8> {
 }
 
 pub(crate) fn bytes_to_u128s(b: &[u8]) -> Result<Vec<u128>> {
-    if b.len() % 16 != 0 {
+    if !b.len().is_multiple_of(16) {
         return Err(MpcError::Malformed("block vector length"));
     }
     Ok(b.chunks_exact(16).map(|c| u128::from_le_bytes(c.try_into().unwrap())).collect())
@@ -720,7 +720,7 @@ pub(crate) mod tests {
             let shares = all_ok(run_all(&mut parties, |p| p.gen_abits(1000))).unwrap();
             let deltas: Vec<u128> = parties.iter().map(|p| p.pre.delta).collect();
             let value = check_shares(&shares, &deltas);
-            assert!(value.iter().any(|b| *b == 1) && value.iter().any(|b| *b == 0));
+            assert!(value.contains(&1) && value.contains(&0));
             let opened = all_ok(run_all(&mut parties, |p| {
                 let mine = shares[p.me()].clone();
                 p.open(&mine)

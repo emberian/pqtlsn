@@ -457,7 +457,7 @@ mod tests {
             for t in 0..300 {
                 assert_eq!(vals[0][t] & vals[1][t], vals[2][t], "n = {n} triple {t}");
             }
-            assert!(vals[2].iter().any(|b| *b == 1));
+            assert!(vals[2].contains(&1));
         }
     }
 

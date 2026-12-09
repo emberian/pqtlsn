@@ -393,7 +393,7 @@ pub fn const_bytes(bytes: &[u8]) -> Vec<Bit> {
 /// Pack bit values (least significant bit of each byte first) into bytes.
 #[must_use]
 pub fn bits_to_bytes(bits: &[bool]) -> Vec<u8> {
-    assert!(bits.len() % 8 == 0);
+    assert!(bits.len().is_multiple_of(8));
     bits.chunks(8).map(|c| c.iter().enumerate().fold(0u8, |acc, (i, b)| acc | (u8::from(*b) << i))).collect()
 }
 

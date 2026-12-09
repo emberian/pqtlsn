@@ -85,7 +85,7 @@ impl Params {
     }
 
     fn valid(&self) -> bool {
-        self.t * self.block() == self.n && self.k % 8 == 0 && self.n % 8 == 0 && self.k >= D && self.n > self.base()
+        self.t * self.block() == self.n && self.k.is_multiple_of(8) && self.n.is_multiple_of(8) && self.k >= D && self.n > self.base()
     }
 
     /// Bytes of the sender's first flight.
