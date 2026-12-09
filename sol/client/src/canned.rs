@@ -6,7 +6,7 @@
 
 use pqtlsn_crypto::{aead, kdf::HashAlg, keccak::Keccak256, tls13};
 use pqtlsn_sol_wire::digest;
-use pqtlsn_sol_wire::records::{commitment, RESPONSE_DOMAIN};
+use pqtlsn_sol_wire::records::buffer_commitment;
 use pqtlsn_sol_wire::statement::{Release, Statement, ENGINE_AUTHENTICATED_SHARED};
 
 /// What the server sends after the handshake.
@@ -90,7 +90,16 @@ pub struct Session {
     pub salt: [u8; 32],
     pub statement: Statement,
     pub records: Vec<Vec<u8>>,
+    /// `Keccak-256` of the records concatenated: what `Seal` fixes over the uploaded buffer.
     pub resp_commit: [u8; 32],
+}
+
+impl Session {
+    /// The records as the wire carried them, concatenated: the buffer the prover uploads.
+    #[must_use]
+    pub fn buffer(&self) -> Vec<u8> {
+        self.records.concat()
+    }
 }
 
 /// Fields of the chain profile a statement must carry.
@@ -109,7 +118,8 @@ pub struct Context {
 
 pub fn session(ctx: &Context, sats: [u8; 32], sid: [u8; 32], records: Vec<Vec<u8>>) -> Session {
     use pqtlsn_sol_wire::Keccak;
-    let resp_commit = commitment(&Keccak256, RESPONSE_DOMAIN, &sid, records.iter().map(Vec::as_slice)).expect("well-formed records");
+    let resp_commit = buffer_commitment(&Keccak256, &records.iter().map(Vec::as_slice).collect::<Vec<_>>());
+    let _ = sid;
     let pad = Keccak256.hashv(&[b"canned/pad", &sats]);
     let salt = Keccak256.hashv(&[b"canned/salt", &sats]);
     let statement = Statement {

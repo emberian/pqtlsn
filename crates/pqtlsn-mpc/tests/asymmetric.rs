@@ -559,8 +559,7 @@ impl Committer for Posting {
             let last = records.last_mut().unwrap();
             let at = last.len() - 17;
             last[at] ^= 1;
-            let sid = pqtlsn_sol_wire::statement::Statement::from_bytes(statement).unwrap().sid;
-            resp = pqtlsn_mpc::quorum::response_commitment(&sid, &records).unwrap();
+            resp = pqtlsn_mpc::quorum::chain_response_commitment(&records).unwrap();
         }
         let r = self.chain.commit(statement, &resp, &records, pad, salt);
         *self.posted.lock().unwrap() = Some(records);
@@ -607,11 +606,6 @@ fn a_seat_refuses_a_request_one_byte_off_the_request_accounts_template() {
     assert!(format!("{e:?}").contains("template the request account names"), "{e:?}");
     assert!(chain.pending.lock().unwrap().is_empty(), "nothing committed");
     assert_eq!(leaves_spent(&journal), 0, "nothing signed");
-}
-
-/// The session id inside a signed statement message.
-fn pqtlsn_wire_sid(message: &[u8]) -> [u8; 32] {
-    pqtlsn_mpc::quorum::SignedMessage::parse(message).unwrap().sid
 }
 
 /// The notary's one release on `chain`: signed with `pk` over the commitment the prover posted
@@ -666,7 +660,7 @@ fn asymmetric_chain_ordered_session_signs_after_the_finalized_commitment() {
     assert_eq!(*chain.pending.lock().unwrap(), vec![(ACCT, digest, true)], "one finalized commitment, of the signed statement");
     assert_eq!(posting.posted.lock().unwrap().as_deref(), Some(&n.response_records[..]));
     let pk = pqtlsn_crypto::jorts::JortsKey::generate([4; 32], [5; 20]).public_key();
-    let resp = pqtlsn_mpc::quorum::response_commitment(&pqtlsn_wire_sid(&n.release.signed_message), &n.response_records).unwrap();
+    let resp = pqtlsn_mpc::quorum::chain_response_commitment(&n.response_records).unwrap();
     check_release(&chain, &pk, &digest, &resp, n.response_records.len() as u32, &seen.sats);
     assert!(session.parties[NOTARY].gtp.as_ref().unwrap().proven(), "the notary signed after the proof");
     // sol-review-3 H1: nothing the seat holds in the clear opens a request record (the client
@@ -816,7 +810,7 @@ fn a_lying_view_makes_the_two_party_notary_release_early_and_nothing_releases_th
     assert_eq!(share.iter().zip(&pad).map(|(a, b)| a ^ b).collect::<Vec<u8>>(), seen.sats, "the early share and the pad give SATS_0");
     // The prover seals a response of its choosing under SATS_0 and commits it on the real chain.
     let forged = seal_record(&seen.sats, b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
-    let resp = pqtlsn_mpc::quorum::response_commitment(&pqtlsn_wire_sid(&n.release.signed_message), std::slice::from_ref(&forged)).unwrap();
+    let resp = pqtlsn_mpc::quorum::chain_response_commitment(std::slice::from_ref(&forged)).unwrap();
     assert!(real.post_commitment(&ACCT, &SUBMITTER, &d, &resp, 1, &pad));
     // No release under it: the journal holds the one for (ACCT, D), over R*.
     let shown = Registration::read(&lying.account(&ACCT).unwrap().unwrap()).unwrap();
@@ -939,7 +933,7 @@ fn remote_notary_serves_chain_order_only_for_an_open_request_it_can_watch() {
     assert_eq!(n.release.server_application_traffic_secret, seen.sats);
     let digest = pqtlsn_mpc::quorum::statement_digest(&n.release.signed_message).unwrap();
     assert_eq!(*chain.pending.lock().unwrap(), vec![(ACCT, digest, true)]);
-    let resp = pqtlsn_mpc::quorum::response_commitment(&pqtlsn_wire_sid(&n.release.signed_message), &n.response_records).unwrap();
+    let resp = pqtlsn_mpc::quorum::chain_response_commitment(&n.response_records).unwrap();
     check_release(&chain, &key().public_key(), &digest, &resp, n.response_records.len() as u32, &seen.sats);
     drop(session);
     let report = t.join().unwrap().remove(0).unwrap();

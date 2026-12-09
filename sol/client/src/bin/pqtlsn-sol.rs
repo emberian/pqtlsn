@@ -57,14 +57,10 @@
 
 use pqtlsn_crypto::{jorts::JortsKey, keccak::Keccak256};
 use pqtlsn_sol_client::rpc::{Res, Rpc};
-use pqtlsn_sol_client::{
-    canned, dregg_mint, stream_tx_groups, stream_txs_from, token, token_2022, v1_transaction, Ix, LEGACY_MAX, STREAM_DATA, STREAM_DATA_V1,
-};
+use pqtlsn_sol_client::{canned, dregg_mint, token, token_2022, v1_transaction, Ix, LEGACY_MAX, OPEN_BUDGET, WRITE_BYTES, WRITE_BYTES_V1};
 use pqtlsn_sol_extract::{Query, Seg, TYPE_BOOL, TYPE_NUMBER, TYPE_RAW, TYPE_STRING};
-use pqtlsn_sol_program::open::OpenState;
-use pqtlsn_sol_program::tail;
 use pqtlsn_sol_wire::account::request as rq;
-use pqtlsn_sol_wire::records::{commitment, split, RESPONSE_DOMAIN};
+use pqtlsn_sol_wire::records::split;
 use pqtlsn_sol_wire::release::SeatRelease;
 use pqtlsn_sol_wire::{digest, statement::Statement};
 use solana_address::Address;
@@ -195,9 +191,9 @@ fn commit(a: &Args) -> Res<()> {
     let dir = PathBuf::from(a.get("session")?);
     let st: [u8; pqtlsn_sol_wire::statement::STATEMENT_LEN] =
         read(&dir, "statement.bin")?.try_into().map_err(|_| format!("statement.bin is not {} bytes", pqtlsn_sol_wire::statement::STATEMENT_LEN))?;
-    let s = Statement::from_bytes(&st).map_err(|e| format!("statement.bin: {e:?}"))?;
-    let recs = records(&read(&dir, "resp_records.bin")?)?;
-    let r = commitment(&Keccak256, RESPONSE_DOMAIN, &s.sid, recs.iter().map(Vec::as_slice)).map_err(|e| format!("{e:?}"))?;
+    Statement::from_bytes(&st).map_err(|e| format!("statement.bin: {e:?}"))?;
+    let buf = read(&dir, "resp_records.bin")?;
+    records(&buf)?;
     let req = a.addr("request")?;
     let set = seat_set_of(&c, &req)?;
     let pad_salt = read(&dir, "pad.bin")?;
@@ -206,7 +202,19 @@ fn commit(a: &Args) -> Res<()> {
     }
     let (pad, salt): ([u8; 32], [u8; 32]) = (pad_salt[..32].try_into().unwrap(), pad_salt[32..].try_into().unwrap());
     let level = if a.has("finalized") { "finalized" } else { "confirmed" };
-    c.send("commit", &[c.ix.commit(c.payer.pubkey(), req, set, &st, &r, recs.len() as u32, &pad, &salt)], level)?;
+    let me = c.payer.pubkey();
+    let create = c.ix.create_buffer(me, req, buf.len() as u32, c.rpc.rent_exempt(rq::BUFFER_HEAD + buf.len())?);
+    c.send("commit", &[create, c.ix.commit(me, req, set, &st, buf.len() as u32, &pad, &salt)], "confirmed")?;
+    upload_and_seal(&c, req, &buf, level)
+}
+
+/// Write the response into the request's buffer (the writes are independent; sent one after the
+/// other here) and seal it at `level`: the seats release on the sealed buffer.
+fn upload_and_seal(c: &Ctx, req: Address, buf: &[u8], level: &str) -> Res<()> {
+    for (offset, bytes) in pqtlsn_sol_client::writes(buf, if c.v1 { WRITE_BYTES_V1 } else { WRITE_BYTES }) {
+        c.send_large("write", &[c.ix.write(c.payer.pubkey(), req, offset, bytes)], "confirmed")?;
+    }
+    c.send("seal", &[c.ix.seal(c.payer.pubkey(), req)], level)?;
     Ok(())
 }
 
@@ -230,31 +238,26 @@ fn release(a: &Args) -> Res<()> {
     Ok(())
 }
 
-/// Stream `recs` from wherever the request's stream stands (anyone may have streamed some).
-fn open_with(c: &Ctx, req: Address, recs: &[Vec<u8>]) -> Res<(usize, u64, usize)> {
+/// Open the request's sealed buffer from wherever opening stands (anyone may have opened some) to
+/// its conclusion.
+fn open_with(c: &Ctx, req: Address) -> Res<(usize, u64, usize)> {
     let (mut n, mut cu, mut max_b) = (0, 0, 0);
-    let (_, d) = c.rpc.account(&req)?.ok_or("no such request")?;
-    let pos = OpenState::read(d.get(tail::OPEN..).ok_or("not a request account")?).ok_or("not a request account")?.position();
-    let groups = if c.v1 {
-        stream_tx_groups(recs, STREAM_DATA_V1, pos)
-    } else {
-        stream_txs_from(recs, STREAM_DATA, pos).into_iter().map(|t| vec![t]).collect()
-    };
-    for group in groups {
-        let ixs: Vec<Instruction> = group.iter().map(|tx| c.ix.stream(c.payer.pubkey(), req, tx)).collect();
-        let (u, bytes) = c.send_large("stream", &ixs, "confirmed")?;
+    loop {
+        let (_, d) = c.rpc.account(&req)?.ok_or("no such request")?;
+        if d[rq::STATE] != rq::RELEASED {
+            return Ok((n, cu, max_b));
+        }
+        let buffer = Address::new_from_array(d[rq::BUFFER..rq::BUFFER + 32].try_into().unwrap());
+        let (u, bytes) = c.send("open", &[c.ix.open(c.payer.pubkey(), req, buffer, OPEN_BUDGET)], "confirmed")?;
         n += 1;
         cu += u;
         max_b = max_b.max(bytes);
     }
-    Ok((n, cu, max_b))
 }
 
-/// Wait (up to `--wait-s`, default 120) for the request to be released, then stream it.
+/// Wait (up to `--wait-s`, default 120) for the request to be released, then open it.
 fn open(a: &Args) -> Res<()> {
     let c = Ctx::new(a)?;
-    let dir = PathBuf::from(a.get("session")?);
-    let recs = records(&read(&dir, "resp_records.bin")?)?;
     let req = a.addr("request")?;
     let t = Instant::now();
     let wait = Duration::from_secs(a.num("wait-s", 120)?);
@@ -277,8 +280,8 @@ fn open(a: &Args) -> Res<()> {
         }
     }
     println!("released after {:.2} s of waiting", t.elapsed().as_secs_f64());
-    let (n, cu, _) = open_with(&c, req, &recs)?;
-    println!("opened in {n} stream transactions, {cu} CU, {:.2} s", t.elapsed().as_secs_f64());
+    let (n, cu, _) = open_with(&c, req)?;
+    println!("opened in {n} transactions, {cu} CU, {:.2} s", t.elapsed().as_secs_f64());
     show_request(&c.rpc, &req)
 }
 
@@ -638,7 +641,9 @@ fn demo(a: &Args) -> Res<()> {
     };
     let s = canned::session(&ctx, sats, [nonce as u8; 32], canned::records(&spec, &sats));
     // The seats release only at finalized commitment: wait for it as they would.
-    c.send("commit", &[c.ix.commit(me, req, set, &s.statement.to_bytes(), &s.resp_commit, s.records.len() as u32, &s.pad, &s.salt)], "finalized")?;
+    let create = c.ix.create_buffer(me, req, s.buffer().len() as u32, c.rpc.rent_exempt(rq::BUFFER_HEAD + s.buffer().len())?);
+    c.send("commit", &[create, c.ix.commit(me, req, set, &s.statement.to_bytes(), s.buffer().len() as u32, &s.pad, &s.salt)], "confirmed")?;
+    upload_and_seal(&c, req, &s.buffer(), "finalized")?;
     let shares = s.shares(3, 2);
     let post = |k: usize| -> Res<()> {
         let rel = SeatRelease {
@@ -657,7 +662,7 @@ fn demo(a: &Args) -> Res<()> {
     };
     post(0)?;
     post(2)?;
-    let (n, cu, max_b) = open_with(&c, req, &s.records)?;
+    let (n, cu, max_b) = open_with(&c, req)?;
     println!("response {} B in {} records: {n} stream transactions, {cu} CU, at most {max_b} B each", resp.len(), s.records.len());
     show_request(&c.rpc, &req)?;
     // The slowest seat releases after the answer and is paid as the others; with every seat in,

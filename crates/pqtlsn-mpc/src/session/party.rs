@@ -721,7 +721,7 @@ impl SessionParty {
         if self.cfg.release == ReleaseOrder::ChainOrdered {
             if self.party.me() == 0 {
                 let recs = records.ok_or(MpcError::Protocol("the prover holds the response"))?;
-                let c = response_commitment(&self.party.sid, recs).ok_or(MpcError::Malformed("a response record is not a protected record"))?;
+                let c = crate::quorum::chain_response_commitment(recs).ok_or(MpcError::Malformed("a response the program would not seal"))?;
                 self.chain_response = Some((c, recs.to_vec()));
             }
             self.resp_commit = Some([0; 32]);

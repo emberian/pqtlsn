@@ -1,9 +1,12 @@
 //! Opening a committed response on-chain, one transaction at a time: the state machine between the
-//! revealed server application traffic secret and the extracted value. Pure logic over the two
-//! hash oracles, so it runs (and is tested) on the host exactly as on SBF.
+//! revealed server application traffic secret and the extracted value, reading the sealed response
+//! buffer (design D11: the upload is the commitment, `R = Keccak-256(buffer)` fixed at `Seal`, and
+//! the buffer cannot change after it). Pure logic over the hash oracle, so it runs (and is tested)
+//! on the host exactly as on SBF.
 //!
 //! Per record, from record 0, in order:
-//! 1. the record joins the response commitment's tree (`RecordStream`), header and tag first;
+//! 1. its header (checked at `Seal`: `17 03 03` and a length a record can have) and tag are read
+//!    from the buffer;
 //! 2. its ciphertext is decrypted and authenticated (`RecordOpen`);
 //! 3. the plaintext, whose content type is its last non-zero byte (RFC 8446 section 5.4), is fed
 //!    *speculatively* to the HTTP/JSON extractor, the handshake framer and the alert reader, holding
@@ -11,11 +14,8 @@
 //! 4. at the record's end the tag decides whether anything counts, and the content type decides
 //!    which of the three speculative states is kept.
 //!
-//! Every transaction's stream, completed by the Merkle proof it carries
-//! ([`OpenState::matches`]), must give the commitment the submitter posted before the key was
-//! released, so a wrong chunk fails its transaction and nothing a streamer sends can undo
-//! progress: anyone may stream, with no lock. The stream concludes after the last committed
-//! record, and then:
+//! Anyone may open, with no lock: an `Open` carries no data but how far to go, so nothing an opener
+//! sends can change what is opened. Opening concludes after the last sealed record, and then:
 //! * the records carry a whole HTTP response that answers the query: the value stands
 //!   ([`Outcome::Fulfilled`]);
 //! * they carry a whole HTTP response that does not (status, framing, content type, size,
@@ -29,8 +29,6 @@
 use pqtlsn_sbf_crypto::hkdf::{self, Sha256};
 use pqtlsn_sbf_crypto::record::RecordOpen;
 use pqtlsn_sol_extract::{Error as ExtractError, Extractor, Output, Query};
-use pqtlsn_sol_wire::records::{RecordStream, RESPONSE_DOMAIN};
-use pqtlsn_sol_wire::Keccak;
 
 /// TLS inner content types (RFC 8446 section 5.1).
 const ALERT: u8 = 21;
@@ -59,14 +57,12 @@ pub mod no_answer {
 /// Errors of the instruction itself (the transaction fails; nothing changes).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StreamError {
-    /// A record began while one was open, or ciphertext came with none open, or past the last.
+    /// Opening was asked for past the last record.
     OutOfOrder,
     /// The header is not a TLS 1.3 application-data record header of a valid length.
     BadHeader,
-    /// Ciphertext not in whole 64-byte chunks (except at a record's end) or past its end.
+    /// A record's bytes run past the buffer.
     ChunkLength,
-    /// The stream with its proof does not give the committed records.
-    Commitment,
 }
 
 /// Handshake messages across records: header bytes seen and body bytes still owed.
@@ -154,24 +150,21 @@ pub struct OpenState {
     /// Server alert (0 none): `ALERT | level << 8 | description`.
     pub alert_code: u32,
     pub record: RecordOpen,
-    pub stream: [u8; STREAM_BYTES],
+    /// The buffer offset of the next byte to open.
+    pub offset: u32,
+    /// The end of the open record's ciphertext in the buffer (its tag follows); 0 with none open.
+    pub record_end: u32,
+    /// Records opened to their end.
+    pub records: u32,
+    pub _pad: u32,
     pub framer: Framer,
     pub framer_spec: Framer,
     pub ext: Extractor,
     pub ext_spec: Extractor,
 }
 
-/// [`RecordStream::BYTES`] rounded up to 8.
-pub const STREAM_BYTES: usize = (RecordStream::BYTES + 7) & !7;
-
-/// The commitment a stream is checked against, as the submitter posted it: the session, the
-/// number of records and their commitment.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Committed {
-    pub sid: [u8; 32],
-    pub n_records: u32,
-    pub resp_commit: [u8; 32],
-}
+/// What a record costs in [`OpenState::open`]'s budget besides its ciphertext bytes.
+pub const RECORD_COST: usize = 256;
 
 /// What a concluded stream says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -210,8 +203,7 @@ impl OpenState {
         self.alert = [0; 4];
         self.alert_code = 0;
         self.record = RecordOpen::begin(&key, &iv, 0, &[0; 5]);
-        self.stream = [0; STREAM_BYTES];
-        RecordStream::new().write(&mut self.stream[..RecordStream::BYTES]);
+        (self.offset, self.record_end, self.records, self._pad) = (0, 0, 0, 0);
         self.framer = Framer::default();
         self.framer_spec = Framer::default();
         let _ = query;
@@ -231,29 +223,10 @@ impl OpenState {
         Some(unsafe { core::ptr::read_unaligned(b.as_ptr().cast::<Self>()) })
     }
 
-    /// Where the stream stands: records completed, and the next chunk of the open record if one
-    /// is open.
+    /// Where opening stands: records opened to their end, and the buffer offset of the next byte.
     #[must_use]
-    pub fn position(&self) -> (u32, Option<u32>) {
-        let rs = self.stream();
-        (rs.records(), rs.open().then(|| rs.next_chunk()))
-    }
-
-    /// Whether the records streamed so far, completed by `proof` (the roots right of them,
-    /// [`RecordStream::proof`]), are the committed ones: [`RecordStream::commitment_with`] equal to
-    /// `resp_commit`, with the whole proof used.
-    #[must_use]
-    pub fn matches<K: Keccak>(&self, h: &K, c: &Committed, mut proof: &[[u8; 32]]) -> bool {
-        self.stream().commitment_with(h, RESPONSE_DOMAIN, &c.sid, c.n_records, &mut proof) == Some(c.resp_commit) && proof.is_empty()
-    }
-
-    fn stream(&self) -> RecordStream {
-        // Always written by `reveal` or `save_stream`: the read cannot fail on our own bytes.
-        RecordStream::read(&self.stream[..RecordStream::BYTES]).unwrap_or_default()
-    }
-
-    fn save_stream(&mut self, rs: &RecordStream) {
-        rs.write(&mut self.stream[..RecordStream::BYTES]);
+    pub fn position(&self) -> (u32, u32) {
+        (self.records, self.offset)
     }
 
     /// Pass plaintext bytes known to be record content to the three speculative readers.
@@ -358,75 +331,71 @@ impl OpenState {
         self.seq = self.seq.wrapping_add(1);
     }
 
-    /// Begin the next record. Errors leave the state unchanged.
-    pub fn begin<K: Keccak>(&mut self, h: &K, n_records: u32, header: &[u8; 5], tag: &[u8; 16]) -> Result<(), StreamError> {
-        let mut rs = self.stream();
-        if rs.records() >= n_records {
-            return Err(StreamError::OutOfOrder);
-        }
-        rs.begin(h, header, tag).map_err(|e| match e {
-            pqtlsn_sol_wire::records::StreamError::OutOfOrder => StreamError::OutOfOrder,
-            _ => StreamError::BadHeader,
-        })?;
-        self.save_stream(&rs);
-        self.tag = *tag;
-        self.record = RecordOpen::begin(&self.key, &self.iv, self.seq, header);
-        self.pending_zeros = 0;
-        self.have_last = 0;
-        self.pending_last = 0;
-        self.alert_len = 0;
-        self.ext_spec = self.ext;
-        self.framer_spec = self.framer;
-        Ok(())
-    }
-
-    /// Ciphertext of the open record: whole 64-byte chunks, the last of a record possibly
-    /// shorter. Concludes when the last committed record ends.
-    pub fn ciphertext<K: Keccak, S: Sha256>(&mut self, h: &K, sha: &S, query: &Query, c: &Committed, ct: &[u8]) -> Result<Progress, StreamError> {
-        let Committed { sid, n_records, resp_commit } = c;
-        let (sid, n_records, resp_commit) = (sid, *n_records, resp_commit);
-        let mut rs = self.stream();
-        // Validate the chunking before touching anything.
-        {
-            if !rs.open() && !ct.is_empty() {
+    /// Open the next `budget` ciphertext bytes of `buf`, the sealed buffer of `n_records` records
+    /// (`pqtlsn_sol_wire::records::tile` held at `Seal`), from where the last call stopped: whole
+    /// 64-byte chunks of the open record, at least one, each record's tag taken at its end;
+    /// concludes after the last record. An error leaves nothing changed that the caller keeps (the
+    /// transaction fails).
+    pub fn open<S: Sha256>(&mut self, sha: &S, query: &Query, buf: &[u8], n_records: u32, budget: u32) -> Result<Progress, StreamError> {
+        let mut left = budget.max(1) as usize;
+        let mut chunk = [0u8; 64];
+        let mut progressed = false;
+        loop {
+            if self.records >= n_records {
                 return Err(StreamError::OutOfOrder);
             }
-            let remaining = rs.remaining() as usize;
-            if ct.len() > remaining || (ct.len() < remaining && !ct.len().is_multiple_of(64)) {
-                return Err(StreamError::ChunkLength);
+            let at = self.offset as usize;
+            if self.record_end == 0 {
+                // A record's fixed cost (its key block, its tag, the content-type decision), in
+                // ciphertext bytes of the budget: many small records stop sooner than few large.
+                if progressed && left < RECORD_COST {
+                    return Ok(Progress::More);
+                }
+                left = left.saturating_sub(RECORD_COST);
+                let header: [u8; 5] = buf.get(at..at + 5).and_then(|h| h.try_into().ok()).ok_or(StreamError::BadHeader)?;
+                let len = usize::from(u16::from_be_bytes([header[3], header[4]]));
+                if header[..3] != [0x17, 0x03, 0x03] || len <= 16 {
+                    return Err(StreamError::BadHeader);
+                }
+                let end = at + 5 + len;
+                self.tag = buf.get(end - 16..end).and_then(|t| t.try_into().ok()).ok_or(StreamError::ChunkLength)?;
+                self.record = RecordOpen::begin(&self.key, &self.iv, self.seq, &header);
+                self.pending_zeros = 0;
+                self.have_last = 0;
+                self.pending_last = 0;
+                self.alert_len = 0;
+                self.ext_spec = self.ext;
+                self.framer_spec = self.framer;
+                self.offset = (at + 5) as u32;
+                self.record_end = (end - 16) as u32;
+                continue;
             }
-        }
-        let mut buf = [0u8; 64];
-        for c in ct.chunks(64) {
-            if rs.chunk(h, c).is_err() {
-                return Err(StreamError::ChunkLength);
+            if left == 0 {
+                return Ok(Progress::More);
             }
+            let n = ((self.record_end - self.offset) as usize).min(64);
+            let c = buf.get(at..at + n).ok_or(StreamError::ChunkLength)?;
             if self.fault == 0 {
-                let out = &mut buf[..c.len()];
+                let out = &mut chunk[..n];
                 if !self.record.update(c, out) {
                     return Err(StreamError::ChunkLength);
                 }
-                let pt = buf;
-                self.plaintext(query, &pt[..c.len()]);
+                let pt = chunk;
+                self.plaintext(query, &pt[..n]);
+            }
+            self.offset += n as u32;
+            left = left.saturating_sub(n);
+            progressed = true;
+            if self.offset == self.record_end {
+                self.end_record(sha);
+                self.offset += 16;
+                self.record_end = 0;
+                self.records += 1;
+                if self.records == n_records {
+                    return Ok(Progress::Done(self.conclude(query)));
+                }
             }
         }
-        self.save_stream(&rs);
-        if rs.open() {
-            return Ok(Progress::More);
-        }
-        // `rs.chunk` completed the record (or it had no ciphertext left; a record always has at
-        // least the content-type byte, so `remaining` was positive at its beginning).
-        if !ct.is_empty() {
-            self.end_record(sha);
-        }
-        if rs.records() < n_records {
-            return Ok(Progress::More);
-        }
-        match rs.finish(h, RESPONSE_DOMAIN, sid) {
-            Some(r) if r == *resp_commit => {}
-            _ => return Err(StreamError::Commitment),
-        }
-        Ok(Progress::Done(self.conclude(query)))
     }
 
     fn conclude(&mut self, query: &Query) -> Outcome {

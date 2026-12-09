@@ -2,7 +2,7 @@
 //! `account::request::HEAD_LEN` is [`tail`].
 
 use crate::chain::{self, SolKeccak, SolSha};
-use crate::open::{Committed, OpenState, Outcome, Progress, StreamError};
+use crate::open::{OpenState, Outcome, Progress, StreamError};
 use crate::tail;
 use pinocchio::sysvars::{rent::Rent, Sysvar};
 use pinocchio::{
@@ -15,7 +15,7 @@ use pqtlsn_sol_extract::Query;
 use pqtlsn_sol_wire::account::{request as rq, seats as st, *};
 use pqtlsn_sol_wire::release::{self, SeatRelease, SHARE_LEN};
 use pqtlsn_sol_wire::statement::{Release, Statement, ENGINE_ASYMMETRIC_SHARED, ENGINE_AUTHENTICATED_SHARED, STATEMENT_LEN};
-use pqtlsn_sol_wire::{digest, ix, jorts};
+use pqtlsn_sol_wire::{digest, ix, jorts, Keccak};
 
 const BAD: ProgramError = ProgramError::InvalidInstructionData;
 const STATE: ProgramError = ProgramError::InvalidAccountData;
@@ -52,6 +52,9 @@ pub mod err {
     /// The request's terms do not fit its mode (a self-proving request with a prover fee, a bond or
     /// a claim window; a pool request with no claim window or no template bytes).
     pub const MODE: u32 = 24;
+    /// The response buffer: a write past its end or after `Seal`, or a buffer that is not whole
+    /// records with application-data headers at `Seal`.
+    pub const BUFFER: u32 = 25;
 }
 
 fn e(code: u32) -> ProgramError {
@@ -162,7 +165,10 @@ pub fn process(id: &Address, accounts: &mut [AccountView], data: &[u8]) -> Progr
         ix::COMMIT => commit(id, accounts, d),
         ix::RELEASE => release(id, accounts, d),
         ix::RECONSTRUCT => reconstruct(id, accounts, d),
-        ix::STREAM => stream(id, accounts, d),
+        ix::WRITE => write(id, accounts, d),
+        ix::SEAL => seal(id, accounts, d),
+        ix::OPEN => open(id, accounts, d),
+        ix::CLOSE_BUFFER => close_buffer(id, accounts, d),
         ix::SETTLE => settle(id, accounts, d),
         ix::CLOSE_REQUEST => close_request(id, accounts, d),
         ix::WITHDRAW_EARNED => withdraw_earned(id, accounts, d),
@@ -556,24 +562,23 @@ fn check_statement(id: &Address, req: &AccountView, r: &[u8], set: &[u8], s: &St
 }
 
 fn commit(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
-    let [submitter, req, set] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
+    let [submitter, req, set, buffer] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
     signer(submitter)?;
     load_request(id, req)?;
     check(set, id, st::LEN, &st::MAGIC)?;
-    if d.len() != STATEMENT_LEN + 36 + 64 {
+    if d.len() != STATEMENT_LEN + 4 + 64 {
         return Err(BAD);
     }
     let s = Statement::from_bytes(&d[..STATEMENT_LEN]).map_err(|_| e(err::STATEMENT))?;
-    let resp: [u8; 32] = ix_arr(d, STATEMENT_LEN)?;
-    let n_records = u32::from_le_bytes(ix_arr(d, STATEMENT_LEN + 32)?);
-    if n_records == 0 {
-        return Err(BAD);
+    let buffer_len = u32::from_le_bytes(ix_arr(d, STATEMENT_LEN)?);
+    if buffer_len < 22 || buffer_len > rq::MAX_BUFFER {
+        return Err(e(err::BUFFER));
     }
     // The prover's pad on the released secret: the seats hold shares of `SATS_0 xor pad`, so
     // none of them held the secret before this commitment; a pad that does not open the
     // statement's commitment is the prover's fault and lands nothing (sol-review-3 H1).
-    let pad: [u8; 32] = ix_arr(d, STATEMENT_LEN + 36)?;
-    let salt: [u8; 32] = ix_arr(d, STATEMENT_LEN + 68)?;
+    let pad: [u8; 32] = ix_arr(d, STATEMENT_LEN + 4)?;
+    let salt: [u8; 32] = ix_arr(d, STATEMENT_LEN + 36)?;
     if digest::pad_commitment(&SolKeccak, &pad, &salt) != s.pad_commit {
         return Err(e(err::PAD));
     }
@@ -581,9 +586,10 @@ fn commit(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     {
         let r = req.try_borrow()?;
         // One commitment per request, under either engine: the seats' signatures name the
-        // statement, which under chain order names no response, so the records committed here are
-        // the only ones a signature can ever open (see `ix::COMMIT`).
-        if r[rq::STATE] != rq::CLAIMED || r[rq::SUBMITTER..rq::SUBMITTER + 32] != *submitter.address().as_array() {
+        // statement, which under chain order names no response, so the records sealed into this
+        // buffer are the only ones a signature can ever open (see `ix::COMMIT`).
+        if r[rq::STATE] != rq::CLAIMED || r[rq::SUBMITTER..rq::SUBMITTER + 32] != *submitter.address().as_array() || rd_u32(&r, rq::BUFFER_LEN)? != 0
+        {
             return Err(e(err::WRONG_STATE));
         }
         if slot > rd_u64(&r, rq::CLAIM_SLOT)?.saturating_add(rd_u64(&r, rq::CLAIM_WINDOW)?) {
@@ -596,17 +602,100 @@ fn commit(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
         check_statement(id, req, &r, &set.try_borrow()?, &s, unix)?;
     }
     let digest = s.digest(&SolKeccak);
+    // The buffer the response is uploaded into: a fresh account of the program (the submitter
+    // created it in this transaction, its rent the submitter's, back at `CloseBuffer`), which this
+    // request claims by writing its address at its head.
+    if !buffer.owned_by(id) || buffer.data_len() != rq::BUFFER_HEAD + buffer_len as usize {
+        return Err(e(err::BUFFER));
+    }
+    {
+        let mut b = buffer.try_borrow_mut()?;
+        if b.iter().any(|x| *x != 0) {
+            return Err(e(err::BUFFER));
+        }
+        b[..32].copy_from_slice(req.address().as_ref());
+    }
     let mut r = req.try_borrow_mut()?;
-    r[rq::STATE] = rq::COMMITTED;
     r[rq::ENGINE] = s.engine;
+    wr(&mut r, rq::BUFFER, buffer.address().as_ref())?;
     wr(&mut r, rq::RELEASED_SEATS, &0u32.to_le_bytes())?;
     wr(&mut r, rq::STATEMENT_DIGEST, &digest)?;
-    wr(&mut r, rq::RESP_COMMIT, &resp)?;
     wr(&mut r, rq::SATS_COMMIT, &s.sats_commit)?;
     wr(&mut r, rq::SID, &s.sid)?;
-    wr(&mut r, rq::N_RECORDS, &n_records.to_le_bytes())?;
     wr(&mut r, rq::PAD, &pad)?;
-    wr(&mut r, rq::COMMIT_SLOT, &slot.to_le_bytes())
+    wr(&mut r, rq::BUFFER_LEN, &buffer_len.to_le_bytes())
+}
+
+/// The request's buffer account: the one `Commit` recorded, still the program's, its head this
+/// request.
+fn check_buffer(id: &Address, req: &Address, r: &[u8], buffer: &AccountView) -> ProgramResult {
+    if r[rq::BUFFER..rq::BUFFER + 32] != *buffer.address().as_array()
+        || !buffer.owned_by(id)
+        || buffer.data_len() != rq::BUFFER_HEAD + rd_u32(r, rq::BUFFER_LEN)? as usize
+        || buffer.try_borrow()?[..32] != *req.as_array()
+    {
+        return Err(STATE);
+    }
+    Ok(())
+}
+
+/// The submitter writes `bytes` at `offset` into the buffer, before `Seal`.
+fn write(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
+    let [submitter, req, buffer] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
+    signer(submitter)?;
+    load_request(id, req)?;
+    let req_addr = Address::new_from_array(*req.address().as_array());
+    let offset = u32::from_le_bytes(ix_arr(d, 0)?) as usize;
+    let bytes = &d[4..];
+    {
+        let r = req.try_borrow()?;
+        if r[rq::STATE] != rq::CLAIMED || r[rq::SEALED] != 0 || r[rq::SUBMITTER..rq::SUBMITTER + 32] != *submitter.address().as_array() {
+            return Err(e(err::WRONG_STATE));
+        }
+        check_buffer(id, &req_addr, &r, buffer)?;
+    }
+    let mut b = buffer.try_borrow_mut()?;
+    let records = &mut b[rq::BUFFER_HEAD..];
+    let end = offset.checked_add(bytes.len()).filter(|e| *e <= records.len()).ok_or(e(err::BUFFER))?;
+    records[offset..end].copy_from_slice(bytes);
+    Ok(())
+}
+
+/// The submitter seals the buffer: whole records with application-data headers, then
+/// `R = Keccak-256(buffer)` and the record count are the commitment the seats release on.
+fn seal(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
+    let [submitter, req, buffer] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
+    signer(submitter)?;
+    load_request(id, req)?;
+    let req_addr = Address::new_from_array(*req.address().as_array());
+    if !d.is_empty() {
+        return Err(BAD);
+    }
+    let (slot, _) = chain::clock()?;
+    let mut r = req.try_borrow_mut()?;
+    if r[rq::STATE] != rq::CLAIMED
+        || r[rq::SEALED] != 0
+        || rd_u32(&r, rq::BUFFER_LEN)? == 0
+        || r[rq::SUBMITTER..rq::SUBMITTER + 32] != *submitter.address().as_array()
+    {
+        return Err(e(err::WRONG_STATE));
+    }
+    if slot > rd_u64(&r, rq::CLAIM_SLOT)?.saturating_add(rd_u64(&r, rq::CLAIM_WINDOW)?) {
+        return Err(e(err::WINDOW));
+    }
+    before_deadline(&r, slot)?;
+    check_buffer(id, &req_addr, &r, buffer)?;
+    let (n_records, resp) = {
+        let b = buffer.try_borrow()?;
+        let records = &b[rq::BUFFER_HEAD..];
+        (pqtlsn_sol_wire::records::tile(records).ok_or(e(err::BUFFER))?, SolKeccak.hashv(&[records]))
+    };
+    wr(&mut r, rq::RESP_COMMIT, &resp)?;
+    wr(&mut r, rq::N_RECORDS, &n_records.to_le_bytes())?;
+    wr(&mut r, rq::COMMIT_SLOT, &slot.to_le_bytes())?;
+    r[rq::SEALED] = 1;
+    r[rq::STATE] = rq::COMMITTED;
+    Ok(())
 }
 
 /// The last slot a release or `Reconstruct` can land: the deadline, or the end of the release
@@ -745,7 +834,7 @@ fn try_release(r: &mut [u8], seats: u32, slot: u64) -> Result<bool, ProgramError
     wr(r, rq::WRONG, &wrong.to_le_bytes())?;
     wr(r, rq::RECONSTRUCTED, &seats.to_le_bytes())?;
     r[rq::STATE] = rq::RELEASED;
-    wr(r, rq::RELEASE_SLOT, &slot.to_le_bytes())?;
+    let _ = slot;
     let (q, o) = tail_mut(r)?;
     o.reveal(&SolSha, q, &secret);
     Ok(true)
@@ -783,47 +872,27 @@ fn tail_mut(r: &mut [u8]) -> Result<(&Query, &mut OpenState), ProgramError> {
 
 /// Anyone streams the next records' bytes with the proof that they are the committed ones; a
 /// transaction whose stream does not check fails, so progress is never undone.
-fn stream(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
-    let [payer, req] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
+/// Anyone, once the secret is out: open the next `budget` bytes of the sealed buffer.
+fn open(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
+    let [payer, req, buffer] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
     signer(payer)?;
     load_request(id, req)?;
-    let (&flags, rest) = d.split_first().ok_or(BAD)?;
-    let (begin, rest) = match flags {
-        ix::STREAM_BEGIN => {
-            let header: [u8; 5] = ix_arr(rest, 0)?;
-            let tag: [u8; 16] = ix_arr(rest, 5)?;
-            (Some((header, tag)), &rest[21..])
-        }
-        0 => (None, rest),
-        _ => return Err(BAD),
-    };
-    let (&n_proof, rest) = rest.split_first().ok_or(BAD)?;
-    let proof_bytes = rest.get(..32 * usize::from(n_proof)).ok_or(BAD)?;
-    // SAFETY: `[u8; 32]` has alignment 1 and `proof_bytes` is exactly `n_proof * 32` bytes.
-    let proof: &[[u8; 32]] = unsafe { core::slice::from_raw_parts(proof_bytes.as_ptr().cast::<[u8; 32]>(), usize::from(n_proof)) };
-    let ct = &rest[proof_bytes.len()..];
+    let req_addr = Address::new_from_array(*req.address().as_array());
+    if d.len() != 4 {
+        return Err(BAD);
+    }
+    let budget = u32::from_le_bytes(ix_arr(d, 0)?);
     let (slot, _) = chain::clock()?;
     let mut r = req.try_borrow_mut()?;
     if r[rq::STATE] != rq::RELEASED {
         return Err(e(err::WRONG_STATE));
     }
-    if slot > rq::open_end(rd_u64(&r, rq::DEADLINE_SLOT)?, rd_u64(&r, rq::RELEASE_SLOT)?, rd_u32(&r, rq::N_RECORDS)?) {
-        return Err(e(err::DEADLINE));
-    }
-    let sid = arr::<32>(&r, rq::SID)?;
-    let resp = arr::<32>(&r, rq::RESP_COMMIT)?;
+    check_buffer(id, &req_addr, &r, buffer)?;
     let n_records = rd_u32(&r, rq::N_RECORDS)?;
     let progress = {
+        let b = buffer.try_borrow()?;
         let (q, o) = tail_mut(&mut r)?;
-        if let Some((header, tag)) = begin {
-            o.begin(&SolKeccak, n_records, &header, &tag).map_err(stream_err)?;
-        }
-        let c = Committed { sid, n_records, resp_commit: resp };
-        let progress = o.ciphertext(&SolKeccak, &SolSha, q, &c, ct).map_err(stream_err)?;
-        if !o.matches(&SolKeccak, &c, proof) {
-            return Err(e(err::STREAM));
-        }
-        progress
+        o.open(&SolSha, q, &b[rq::BUFFER_HEAD..], n_records, budget).map_err(stream_err)?
     };
     match progress {
         Progress::More => Ok(()),
@@ -912,7 +981,10 @@ fn settle(id: &Address, a: &mut [AccountView], _d: &[u8]) -> ProgramResult {
         match state {
             rq::OPEN | rq::CLAIMED => {
                 let window_over = slot > rd_u64(&r, rq::CLAIM_SLOT)?.saturating_add(rd_u64(&r, rq::CLAIM_WINDOW)?);
-                if state == rq::CLAIMED && r[rq::MODE] == rq::MODE_POOL && window_over && slot <= deadline {
+                // A claim that lapsed before an upload began reopens; a started, unsealed upload
+                // waits for the deadline and expires (its buffer then closes to the submitter).
+                let unstarted = rd_u32(&r, rq::BUFFER_LEN)? == 0;
+                if state == rq::CLAIMED && r[rq::MODE] == rq::MODE_POOL && window_over && unstarted && slot <= deadline {
                     reopen = true;
                 } else if slot <= deadline {
                     return Err(e(err::TOO_EARLY));
@@ -927,12 +999,8 @@ fn settle(id: &Address, a: &mut [AccountView], _d: &[u8]) -> ProgramResult {
                 wr(&mut r, rq::SILENT, &(all & !released).to_le_bytes())?;
                 expired = rq::EXPIRED_SEATS_SILENT;
             }
-            rq::RELEASED => {
-                if slot <= rq::open_end(deadline, rd_u64(&r, rq::RELEASE_SLOT)?, rd_u32(&r, rq::N_RECORDS)?) {
-                    return Err(e(err::TOO_EARLY));
-                }
-                expired = rq::EXPIRED_UNOPENED;
-            }
+            // Released: anyone opens the sealed buffer to its conclusion first.
+            rq::RELEASED => return Err(e(err::TOO_EARLY)),
             // Concluded: later seats may still release (and be paid) until the window ends.
             _ => {
                 if slot <= rq::release_end(deadline, commit) && released & all != all {
@@ -971,7 +1039,6 @@ fn settle(id: &Address, a: &mut [AccountView], _d: &[u8]) -> ProgramResult {
     count(&mut set.try_borrow_mut()?, st::OPEN_REQUESTS, false)?;
     let to_prover = match state {
         rq::FULFILLED | rq::UNANSWERED => prover_fee.checked_add(bond).ok_or(ProgramError::ArithmeticOverflow)?,
-        rq::EXPIRED if expired == rq::EXPIRED_UNOPENED => 0,
         _ => bond,
     };
     let to_seats = seat_fee.checked_mul(u64::from(paid.count_ones())).ok_or(ProgramError::ArithmeticOverflow)?;
@@ -1016,6 +1083,28 @@ pub const SILENT_EVENT: &[u8] = b"pqtlsn/silent";
 /// After settlement, by the requester (a consumer program signs by CPI): whatever the escrow still
 /// holds (anyone may send it tokens) goes to the requester's token account (sol-review F8d), then
 /// the escrow and the request close, their rent to whoever paid it at creation.
+/// Anyone, once the request settled: the buffer's rent back to the submitter that paid it.
+fn close_buffer(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
+    let [req, buffer, submitter] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
+    load_request(id, req)?;
+    let req_addr = Address::new_from_array(*req.address().as_array());
+    if !d.is_empty() {
+        return Err(BAD);
+    }
+    {
+        let mut r = req.try_borrow_mut()?;
+        if r[rq::SETTLED] == 0 || rd_u32(&r, rq::BUFFER_LEN)? == 0 {
+            return Err(e(err::WRONG_STATE));
+        }
+        if r[rq::SUBMITTER..rq::SUBMITTER + 32] != *submitter.address().as_array() {
+            return Err(STATE);
+        }
+        check_buffer(id, &req_addr, &r, buffer)?;
+        wr(&mut r, rq::BUFFER_LEN, &0u32.to_le_bytes())?;
+    }
+    close_into(buffer, submitter)
+}
+
 fn close_request(id: &Address, a: &mut [AccountView], _d: &[u8]) -> ProgramResult {
     let [requester, req, escrow, requester_token, mint, token, payer] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
     signer(requester)?;
@@ -1027,6 +1116,10 @@ fn close_request(id: &Address, a: &mut [AccountView], _d: &[u8]) -> ProgramResul
         }
         if r[rq::PAYER..rq::PAYER + 32] != *payer.address().as_array() {
             return Err(STATE);
+        }
+        // The response buffer first (`CloseBuffer`: its rent is the submitter's).
+        if rd_u32(&r, rq::BUFFER_LEN)? != 0 {
+            return Err(e(err::IN_USE));
         }
         check_escrow(id, req, &r, escrow)?;
         request_signer_parts(&r)?

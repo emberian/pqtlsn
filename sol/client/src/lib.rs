@@ -67,6 +67,18 @@ impl Pdas {
     pub fn escrow(&self, request: &Address) -> Address {
         Address::find_program_address(&[ESCROW_SEED, request.as_ref()], &self.program).0
     }
+    /// The response buffer `submitter` creates for `request` (design D11): an account of the
+    /// program at `create_with_seed(submitter, buffer_seed(request), program)`, so anyone finds it
+    /// and no key but the submitter's signs its creation.
+    pub fn buffer(&self, submitter: &Address, request: &Address) -> Address {
+        Address::create_with_seed(submitter, &buffer_seed(request), &self.program).expect("a 32-character seed")
+    }
+}
+
+/// The seed of a request's buffer under its submitter: the request address's first 16 bytes, hex.
+#[must_use]
+pub fn buffer_seed(request: &Address) -> String {
+    request.as_ref()[..16].iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Instruction builders, one per program instruction (account lists as in `pqtlsn_sol_wire::ix`).
@@ -151,6 +163,8 @@ impl Ix {
         self.ix(vec![rs(prover), w(req), w(prover_token), w(self.pdas.escrow(&req)), r(dregg_mint()), r(token_2022())], vec![ix::CLAIM])
     }
 
+    /// The statement and pad, and a response buffer of `buffer_len` bytes, its rent paid by the
+    /// submitter (design D11: the upload that follows is the commitment, fixed by [`Ix::seal`]).
     #[allow(clippy::too_many_arguments)]
     pub fn commit(
         &self,
@@ -158,15 +172,55 @@ impl Ix {
         req: Address,
         set: Address,
         statement: &[u8; pqtlsn_sol_wire::statement::STATEMENT_LEN],
-        resp_commit: &[u8; 32],
-        n_records: u32,
+        buffer_len: u32,
         pad: &[u8; 32],
         salt: &[u8; 32],
     ) -> Instruction {
         let mut d = vec![0u8; ix::COMMIT_LEN];
-        let n = ix::commit(&mut d, statement, resp_commit, n_records, pad, salt).expect("buffer is COMMIT_LEN");
+        let n = ix::commit(&mut d, statement, buffer_len, pad, salt).expect("buffer is COMMIT_LEN");
         d.truncate(n);
-        self.ix(vec![rs(submitter), w(req), r(set)], d)
+        self.ix(vec![rs(submitter), w(req), r(set), w(self.pdas.buffer(&submitter, &req))], d)
+    }
+
+    /// The system program's `CreateAccountWithSeed` of `req`'s buffer by `submitter` (base and
+    /// funder): `BUFFER_HEAD + buffer_len` bytes owned by the program, `lamports` its rent-exempt
+    /// minimum. Sent with [`Ix::commit`], in one transaction.
+    pub fn create_buffer(&self, submitter: Address, req: Address, buffer_len: u32, lamports: u64) -> Instruction {
+        let seed = buffer_seed(&req);
+        let mut d = 3u32.to_le_bytes().to_vec();
+        d.extend(submitter.as_ref());
+        d.extend((seed.len() as u64).to_le_bytes());
+        d.extend(seed.as_bytes());
+        d.extend(lamports.to_le_bytes());
+        d.extend(((request::BUFFER_HEAD + buffer_len as usize) as u64).to_le_bytes());
+        d.extend(self.pdas.program.as_ref());
+        Instruction { program_id: SYSTEM, accounts: vec![ws(submitter), w(self.pdas.buffer(&submitter, &req))], data: d }
+    }
+
+    /// The submitter writes `bytes` at `offset` of the request's buffer.
+    pub fn write(&self, submitter: Address, req: Address, offset: u32, bytes: &[u8]) -> Instruction {
+        let mut d = vec![0u8; 5 + bytes.len()];
+        let n = ix::write(&mut d, offset, bytes).expect("sized");
+        d.truncate(n);
+        self.ix(vec![rs(submitter), r(req), w(self.pdas.buffer(&submitter, &req))], d)
+    }
+
+    /// The submitter seals the buffer: `R = Keccak-256(buffer)`, the request committed.
+    pub fn seal(&self, submitter: Address, req: Address) -> Instruction {
+        self.ix(vec![rs(submitter), w(req), r(self.pdas.buffer(&submitter, &req))], vec![ix::SEAL])
+    }
+
+    /// Anyone opens the next `budget` ciphertext bytes of the sealed buffer (`buffer`, as the
+    /// request records it at [`request::BUFFER`]).
+    pub fn open(&self, payer: Address, req: Address, buffer: Address, budget: u32) -> Instruction {
+        let mut d = vec![ix::OPEN];
+        d.extend(budget.to_le_bytes());
+        self.ix(vec![rs(payer), w(req), r(buffer)], d)
+    }
+
+    /// Anyone, once the request settled: the buffer's rent to `submitter`, who paid it.
+    pub fn close_buffer(&self, req: Address, submitter: Address) -> Instruction {
+        self.ix(vec![w(req), w(self.pdas.buffer(&submitter, &req)), w(submitter)], vec![ix::CLOSE_BUFFER])
     }
 
     /// Seat `seat` releases `share` with its Jorts signature over the request's stored commitment
@@ -181,14 +235,6 @@ impl Ix {
     pub fn reconstruct(&self, payer: Address, req: Address, seats: u32) -> Instruction {
         let mut d = vec![0u8; 5];
         let n = ix::reconstruct(&mut d, seats).expect("5 bytes");
-        d.truncate(n);
-        self.ix(vec![rs(payer), w(req)], d)
-    }
-
-    pub fn stream(&self, payer: Address, req: Address, tx: &StreamTx) -> Instruction {
-        let mut d = vec![0u8; 3 + 21 + 32 * tx.proof.len() + tx.ct.len()];
-        let begin = tx.begin.as_ref().map(|(h, t)| (h, t));
-        let n = ix::stream(&mut d, begin, &tx.proof, &tx.ct).expect("sized");
         d.truncate(n);
         self.ix(vec![rs(payer), w(req)], d)
     }
@@ -252,17 +298,26 @@ pub fn reconstructing_subset(data: &[u8]) -> Option<u32> {
     None
 }
 
-/// Instruction data per stream transaction: a legacy transaction of 1,232 B less the 239 B the
-/// payer's signature, the four keys (payer, request, program, compute-budget program), the
-/// blockhash and the compute-budget instruction take (measured in LiteSVM).
-pub const STREAM_DATA: usize = 993;
+/// Buffer bytes per legacy write transaction: 1,232 B less the payer's signature, the five keys
+/// (submitter, request, buffer, program, compute-budget program), the blockhash, the
+/// compute-budget instruction and the write's own tag and offset.
+pub const WRITE_BYTES: usize = 950;
 
-/// Instruction data per v1 stream transaction (SIMD-0385): 4,096 B less 216 B, which are the
-/// payer's signature (64), the version byte (1), the header (3), the configuration mask (4) with a
-/// compute-unit limit and a loaded-data limit (8), the blockhash (32), the two counts (2), three
-/// keys (payer, request, program: 96), the instruction's header (4) and its two account indices.
-/// A v1 transaction sets its budget in the header, so it carries no compute-budget instruction.
-pub const STREAM_DATA_V1: usize = V1_MAX - 216;
+/// Buffer bytes per v1 write transaction (SIMD-0385): 4,096 B less the payer's signature (64), the
+/// version byte (1), the header (3), the configuration mask with its two limits (12), the blockhash
+/// (32), the two counts (2), four keys (submitter, request, buffer, program: 128), the
+/// instruction's header (4), its three account indices, and the write's tag and offset (5).
+pub const WRITE_BYTES_V1: usize = V1_MAX - 254;
+
+/// Ciphertext bytes one `Open` transaction asks for: about 91 CU a byte, within [`CU_LIMIT`].
+pub const OPEN_BUDGET: u32 = 14_336;
+
+/// The writes that upload `buf` (the records as the wire carried them), at most `max` bytes each:
+/// `(offset, bytes)`, in any order.
+#[must_use]
+pub fn writes(buf: &[u8], max: usize) -> Vec<(u32, &[u8])> {
+    buf.chunks(max).enumerate().map(|(i, c)| ((i * max) as u32, c)).collect()
+}
 
 /// The largest v1 transaction, serialized.
 pub const V1_MAX: usize = solana_message::v1::MAX_TRANSACTION_SIZE;
@@ -295,101 +350,4 @@ pub fn v1_transaction(
         return Err(format!("v1 transaction of {len} B exceeds {V1_MAX} B"));
     }
     Ok(tx)
-}
-
-/// One [`Ix::stream`] transaction's payload: the record it begins (header and tag), the
-/// ciphertext, and the proof that checks the stream after it against the commitment.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct StreamTx {
-    pub begin: Option<([u8; 5], [u8; 16])>,
-    pub proof: Vec<[u8; 32]>,
-    pub ct: Vec<u8>,
-}
-
-/// The stream transactions that open `records` (whole protected records, in order) from record 0,
-/// each with at most `max_data` bytes of instruction data: as many 64-byte chunks per transaction
-/// as fit next to the proof the position after them needs.
-pub fn stream_txs(records: &[Vec<u8>], max_data: usize) -> Vec<StreamTx> {
-    stream_txs_from(records, max_data, (0, None))
-}
-
-/// [`stream_txs`] from where a stream stands (`pqtlsn_sol_program::open::OpenState::position`:
-/// records completed, and the next chunk of the open record if one is open), whoever streamed so
-/// far.
-pub fn stream_txs_from(records: &[Vec<u8>], max_data: usize, from: (u32, Option<u32>)) -> Vec<StreamTx> {
-    stream_groups(records, max_data, from, false).into_iter().flatten().collect()
-}
-
-/// Stream instructions grouped by transaction, from where the stream stands: each group is one
-/// transaction of [`Ix::stream`] instructions, in order, over the same accounts, whose
-/// instruction data together with 6 bytes per instruction after the first (its header and two
-/// account indices) fits `max_data`. A transaction then carries the end of one record and the
-/// beginning of the next, and several small records (tickets, `close_notify`) together, which a
-/// v1 transaction ([`STREAM_DATA_V1`]) has room for. The program runs the instructions in turn,
-/// each against the stream the one before left. A group holds at most 64 instructions (the v1
-/// limit), which also bounds its compute: measured in LiteSVM, a stream instruction costs about
-/// 14k CU and its ciphertext about 91 CU a byte at most, so 64 x 14k + 3,880 x 91 is about 1.25M,
-/// under the 1.4M a transaction may use.
-pub fn stream_tx_groups(records: &[Vec<u8>], max_data: usize, from: (u32, Option<u32>)) -> Vec<Vec<StreamTx>> {
-    stream_groups(records, max_data, from, true)
-}
-
-/// Bytes of instruction data each instruction after the first in a transaction also costs.
-const NEXT_IX: usize = 6;
-
-fn stream_groups(records: &[Vec<u8>], max_data: usize, from: (u32, Option<u32>), pack: bool) -> Vec<Vec<StreamTx>> {
-    use pqtlsn_sol_wire::records::{split, RecordStream, CHUNK};
-    let h = pqtlsn_crypto::keccak::Keccak256;
-    let recs: Vec<&[u8]> = records.iter().map(Vec::as_slice).collect();
-    let proof_at = |i: u32, leaf: u32| {
-        let mut p = Vec::new();
-        RecordStream::proof(&h, &recs, i, leaf, |x| p.push(x)).expect("well-formed records");
-        p
-    };
-    let mut out = Vec::new();
-    let mut group: Vec<StreamTx> = Vec::new();
-    let mut room = max_data;
-    for (i, rec) in records.iter().enumerate().skip(from.0 as usize) {
-        let (header, ct, tag) = split(rec).expect("a protected record");
-        let chunks = ct.len().div_ceil(CHUNK);
-        let resume = if i == from.0 as usize { from.1 } else { None };
-        let mut c = resume.unwrap_or(0) as usize;
-        let mut first = resume.is_none();
-        while first || c < chunks {
-            let fixed = 2 + if first { 21 } else { 0 } + 1;
-            let most = chunks - c;
-            // Alone in a transaction a record may begin with no ciphertext; joining a group, a
-            // piece carries at least one chunk, or the group is sent and the piece starts the next.
-            let least = if first && group.is_empty() { 0 } else { 1 };
-            let mut taken = None;
-            for k in (least..=most).rev() {
-                let end = c + k;
-                let proof = if end == chunks { proof_at(i as u32 + 1, 0) } else { proof_at(i as u32, 1 + end as u32) };
-                let bytes = ct.len().min(end * CHUNK) - c * CHUNK;
-                let size = fixed + 32 * proof.len() + bytes;
-                if size <= room {
-                    taken = Some((k, proof, bytes, size));
-                    break;
-                }
-            }
-            let Some((k, proof, bytes, size)) = taken else {
-                assert!(!group.is_empty(), "one chunk and its proof fit a stream transaction");
-                out.push(std::mem::take(&mut group));
-                room = max_data;
-                continue;
-            };
-            group.push(StreamTx { begin: first.then_some((header, tag)), proof, ct: ct[c * CHUNK..c * CHUNK + bytes].to_vec() });
-            room = room.saturating_sub(size + NEXT_IX);
-            if !pack || group.len() == usize::from(solana_message::v1::MAX_INSTRUCTIONS) {
-                out.push(std::mem::take(&mut group));
-                room = max_data;
-            }
-            c += k;
-            first = false;
-        }
-    }
-    if !group.is_empty() {
-        out.push(group);
-    }
-    out
 }

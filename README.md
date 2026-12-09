@@ -203,8 +203,11 @@ by it at creation: no bond, no claim window), or a pool prover claims it with a 
 (a claim that lapses uncommitted reopens the request, the bond returned). The prover runs a session whose
 context is the request account (`pqtlsn notarize-2pc` or `notarize-quorum` with `--sol-request`, `--sol-rpc`, `--sol-program`,
 `--sol-session`). When the response has arrived, the prover posts `Commit`: the statement the seats are about
-to sign and a commitment to the response ciphertext (a Keccak Merkle tree over each record's header and tag
-and its 64-byte chunks). Each seat waits until it reads that commitment from the RPC endpoints its own operator
+to sign, with a buffer account of the response's length that it creates and pays the rent of. It writes the
+records into the buffer as the wire carried them (writes at offsets, in any order, so they can go in parallel)
+and posts `Seal`: the program checks that the buffer is whole records with application-data headers
+(`17 03 03` and a length a record can have) and fixes the response commitment `R = Keccak-256(buffer)`; nothing
+can write to the buffer after that. The upload is the commitment. Each seat waits until it reads that sealed commitment from the RPC endpoints its own operator
 chose (a validator on its host, or HTTPS through pqtlsn's own TLS client), which must agree (and, under the
 asymmetric engine, until the proof of the whole computation verifies), and only then posts its own `Release`:
 its Shamir share of the server traffic secret and its signature over the share and the commitment it read. It
@@ -232,16 +235,16 @@ with its commitment and the program refuses them unless they open it; once `t` r
 program reconstructs, xors the pad and checks the result against the secret's commitment, so a failed
 reconstruction is never the pad's doing. A share off the polynomial the reconstruction found is marked and
 not paid; a release after the secret is out is still taken, checked against that polynomial, and paid
-like the others. A seat releases until the deadline or, for a late commitment, 150 slots after it, and the stream may run 1,500 slots (plus 40 per record) past the later of
-the deadline and the release. Chain-ordered release is for responses that will be public anyway (the chain
-publishes them). The seats never hold the client traffic secret, so a credential in the request stays hidden. Then anyone streams the ciphertext (`Stream`): every
-transaction carries the Merkle roots that complete the commitment from the bytes streamed so far, so a wrong
-chunk fails its transaction and progress can never be undone, and there is no lock to hold. The program opens
-every record from record 0 under ChaCha20-Poly1305, parses the HTTP response and extracts the value.
+like the others. A seat releases until the deadline or, for a late seal, 150 slots after it. Chain-ordered
+release is for responses that will be public anyway (the chain publishes them, ciphertext first and the key
+after). The seats never hold the client traffic secret, so a credential in the request stays hidden. Then anyone
+opens the sealed buffer (`Open`, whenever: an opener sends only how far to go, so it can change nothing and holds
+no lock), and the program opens every record from record 0 under ChaCha20-Poly1305, parses the HTTP response and
+extracts the value. Once the request settled, `CloseBuffer` returns the buffer's rent to the prover.
 
 **What the chain checks itself.** Every record's Poly1305 tag under keys it derives from the revealed secret,
-whose Keccak commitment the seats signed; that the streamed records are the committed ones, in order, at every
-transaction; that each release is signed by its seat over the stored commitment and its share; a whole
+whose Keccak commitment the seats signed; that the opened records are the sealed buffer's, which no
+instruction can change after `Seal`; that each release is signed by its seat over the stored commitment and its share; a whole
 HTTP/1.1 message (status, `Content-Length` or chunked, no `Content-Encoding`), and the extraction, with a full
 JSON tokenizer. The statement's program id, cluster, request account, submitter, server, template, engine and
 quorum shape; that the statement's time is within 300 s of the chain's clock. When the session ran relative to
@@ -279,18 +282,16 @@ What it can do is look and walk away before committing (its claim lapses and the
 commit anything: the proof then fails, the notary does not release, and the request expires with the seats
 marked silent and every amount returned, since the chain cannot tell a failed proof from a silent seat.
 Resistance to rerolling is not a property of this protocol, so the program accepts either engine on any
-request. After the commitment a prover cannot withhold an
-answer under either engine: the seats release on-chain themselves, and a released request that is not opened
-by the deadline plus a grace period costs the prover its bond, since only the prover holds the committed
-ciphertext and nothing else can stop a stream.
+request. After the seal a prover cannot withhold an answer under either engine: the seats release on-chain
+themselves and the ciphertext is already on-chain, so anyone opens it.
 
 **Fees.** Fees and prover bonds are in the DREGG token (Token-2022) only; SOL pays transaction
 fees and rent. The requester sets two absolute amounts and escrows them: a prover fee (zero when it is its own
 prover) and a seat fee for every seat of the set. There is no configuration account, no server account, no
 burn and no treasury: fees go to the parties that do the work. No escrowed amount moves from one party to
 another unless only that party's deviation reaches the outcome. Every account's rent goes back to whoever paid it when
-the account is closed: a settled request by its requester (a consumer program by CPI), a seat set nothing refers
-to by its creator. Every whole HTTP response pays the prover and returns its bond: an HTTP error status,
+the account is closed: a settled request by its requester (a consumer program by CPI) once its response buffer
+went back to the prover (`CloseBuffer`, anyone), a seat set nothing refers to by its creator. Every whole HTTP response pays the prover and returns its bond: an HTTP error status,
 a body too long, or no match (`UNANSWERED`), or the value (`FULFILLED`). Committed records that carry no HTTP
 response (a record failing its tag, records that stop before the message ends, a fatal server alert, a
 malformed TLS layer: `NO_ANSWER`) cannot be told on-chain from an on-path party's doing: the prover fee goes
@@ -298,22 +299,31 @@ back to the requester and the bond back to the prover. Each seat whose release i
 of the release window is paid its seat fee, before or after the secret is out; a concluded request settles
 when that window ends, or at once when every seat has released. No commitment by the deadline, or fewer than
 `t` correct releases in the window: every amount goes back to whoever posted it, and the seats that did not
-release are recorded in the account and logged. Only a released request not streamed to its end by the
-deadline plus the grace period costs the prover its bond and fee, since only the prover holds the committed
-ciphertext. A consumer reading an answer
+release are recorded in the account and logged. A released request settles once anyone opened it; no outcome
+costs the prover its bond, since nothing the chain sees can be only the prover's doing. A consumer reading an answer
 checks what `account::answer` returns besides the value (the seat set, the threshold and the requester; the
 engine is reported too), since whoever creates a request chooses its seats; the example consumer pins a seat set and a
 minimum threshold and refuses an answer no newer than the last one it used.
 
-**Measured** (LiteSVM, SBF v3): ChaCha20-Poly1305 4,395 CU per 64 bytes; with every stream transaction
-carrying its proof, a 330-byte response opens in 4 stream transactions and 108k CU, 1.2 kB in 5 and 189k CU,
-16.5 kB in 27 and 1.74M CU; two releases (the second reconstructing the secret) are 147k CU, at most 1,179
-bytes each.
+**Measured** (LiteSVM, SBF v3, `the_upload_is_the_commitment_measured_for_the_three_fixtures`; rent at 5,080
+lamports a byte including the 128-byte overhead):
+
+| response | buffer | rent the prover fronts | legacy: commit + writes + seal | v1: commit + writes + seal | open | open CU |
+|---|---|---|---|---|---|---|
+| 330 B | 689 B | 4,150,360 lamports | 1 + 1 + 1 tx | 1 + 1 + 1 tx | 1 tx | 95k |
+| 1.2 kB | 1,516 B | 8,351,520 | 1 + 2 + 1 | 1 + 1 + 1 | 1 | 168k |
+| 16.5 kB | 16,897 B | 86,487,000 (0.0865 SOL) | 1 + 18 + 1 | 1 + 5 + 1 | 2 (max 1.23M CU each) | 1.53M |
+
+The buffer is the records with their headers and tags (the fixtures carry two tickets and a `close_notify`) and
+a 32-byte head naming the request. `Commit` is 6k to 104k CU (it checks the buffer is fresh), a write 0.4k to
+0.5k, `Seal` 1.2k to 9.5k (one Keccak over the buffer). Opening costs about 93 CU a byte and 23k a record; a
+response cut into one-byte records opens in 6 transactions. Two releases (the second reconstructing the secret)
+are 147k CU, at most 1,179 bytes each.
 
 **Not built.** Mode T (the seats release the single-use ML-KEM decapsulation key and the chain re-derives the
 whole handshake, so the seats attest only ordering and key generation); threshold signing (one Jorts signature
-per seat today); suites other than `TLS_CHACHA20_POLY1305_SHA256` on-chain; a fraud-proof or succinct path for
-responses beyond what streaming carries (about 0.9 kB per transaction).
+per seat today); suites other than `TLS_CHACHA20_POLY1305_SHA256` on-chain; responses above the buffer's cap
+(`MAX_BUFFER`, four 16 KiB records).
 
 **Run end to end** (2026-12-09, Mac, local `solana-test-validator` 4.0.2, not a public cluster): api.kraken.com
 `GET /0/public/Time`, three `pqtlsn notary-daemon` seats in their own processes (`t = 2`, authenticated engine),
@@ -322,8 +332,9 @@ asked and read by the example consumer. With the seats' and the prover's chain v
 the validator, through pqtlsn's own TLS client), the session took 39 s wall: 4.4 s preprocessing, 20.8 s in the release phase
 (17 s of it the commitment's finality), and about 13 s outside the MPC phases (the chain reads over HTTPS and
 the wait for a finalized slot at or after the claim, not timed apart); 843k AND triples, prover peak
-2.8 GB; releases 64k and 81k CU, the open 5 stream transactions and 201k CU. In each run the third seat's release
-came after the secret was out and was refused.
+2.8 GB; releases 64k and 81k CU, the open 5 stream transactions and 201k CU (the Merkle-streamed opening since
+replaced by the sealed buffer, not run live again). In each run the third seat's release came after the secret
+was out and was refused.
 
 ## Machine-checked
 

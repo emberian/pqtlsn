@@ -29,9 +29,13 @@ pub const CREATE_REQUEST: u8 = 6;
 /// `[prover s, request w, prover_token w, escrow w, mint, token_program]`: posts the bond, becomes
 /// the submitter. Only an open request ([`crate::account::request::MODE_POOL`]).
 pub const CLAIM: u8 = 7;
-/// `[submitter s, request w, seat_set]` `statement (STATEMENT_LEN), resp_commit (32),
-/// n_records u32, pad (32), salt (32)`. Within the claim window, once per request under either engine. A seat's release
-/// signs the stored commitment besides the statement ([`crate::release::SeatRelease`]).
+/// `[submitter s, request w, seat_set, buffer w]` `statement (STATEMENT_LEN), buffer_len u32, pad
+/// (32), salt (32)`: the statement and the pad, and the response buffer
+/// ([`crate::account::request::BUFFER`]): an account of the program, created by the submitter in
+/// the same transaction (`buffer_len` (at most [`crate::account::request::MAX_BUFFER`]) plus
+/// [`crate::account::request::BUFFER_HEAD`] bytes, all zero), whose head this request claims.
+/// Within the claim window, once per request under either engine. The commitment is fixed by
+/// [`SEAL`].
 pub const COMMIT: u8 = 8;
 /// `[payer s, request w, seat_set w]` `seat u8, share (32), sig (868)`: seat `seat` releases its
 /// share, signed over [`crate::release::SeatRelease::digest`] of the stored commitment. Until
@@ -43,11 +47,7 @@ pub const RELEASE: u8 = 9;
 /// `[payer s, request w]` `seats u32`: reconstruct the secret from exactly `t` released shares,
 /// bit `k` naming seat `k`; anyone, for when a released share is wrong.
 pub const RECONSTRUCT: u8 = 10;
-/// `[payer s, request w]` `flags u8, (header (5), tag (16) if flags & STREAM_BEGIN), n_proof u8,
-/// proof (n_proof x 32), ciphertext`. Anyone, in order from record 0; the stream so far with
-/// `proof` ([`crate::records::RecordStream::commitment_with`]) must give the stored commitment, or
-/// the transaction fails.
-pub const STREAM: u8 = 11;
+// Tag 11 (the Merkle-proved stream) is retired: the response is opened from the sealed buffer.
 /// `[request w, escrow w, seat_set w, vault w, prover_token w, requester_token w, mint,
 /// token_program]`: pays out the outcome (see [`crate::account::request`]) once nothing can change
 /// it, or reopens a pool request whose claim lapsed uncommitted before the deadline (the bond back
@@ -68,8 +68,21 @@ pub const EXPIRE_SEAT: u8 = 17;
 /// to `creator_token`, the rent of the set and the vault to the creator.
 pub const CLOSE_SEAT_SET: u8 = 19;
 
-/// [`STREAM`] flag: this transaction begins the next record with its header and tag.
-pub const STREAM_BEGIN: u8 = 1;
+/// `[submitter s, request, buffer w]` `offset u32, bytes`: the submitter writes `bytes` into the
+/// buffer at `offset`, in any order and in parallel, until [`SEAL`].
+pub const WRITE: u8 = 23;
+/// `[submitter s, request w, buffer]`: every record header in the buffer is `17 03 03` with a
+/// length the program opens, the records tiling it ([`crate::records::tile`]); fixes
+/// `R = Keccak-256(buffer)` and the record count, and the request is committed. Within the claim
+/// window and before the deadline. Seats release only on a sealed buffer.
+pub const SEAL: u8 = 24;
+/// `[payer s, request w, buffer]` `budget u32`: anyone, after the secret is reconstructed, opens
+/// the next `budget` ciphertext bytes of the sealed buffer (rounded to whole 64-byte chunks, at
+/// least one), from record 0 in order, concluding at the last record.
+pub const OPEN: u8 = 25;
+/// `[request w, buffer w, submitter w]`: anyone, once the request settled, closes the
+/// buffer; its rent goes to the submitter that paid it. `CloseRequest` waits for it.
+pub const CLOSE_BUFFER: u8 = 26;
 
 /// Domain of [`Rotation::digest`].
 pub const ROTATION_DOMAIN: &[u8] = b"sol-pqtlsn/rotate/v2";
@@ -217,26 +230,28 @@ impl<'a> CreateRequest<'a> {
     }
 }
 
-/// [`COMMIT`] data: `1 + STATEMENT_LEN + 32 + 4 + 32 + 32` bytes: the statement, the response commitment,
-/// the record count, and the prover's pad with the salt that open the statement's pad commitment.
-pub const COMMIT_LEN: usize = 1 + STATEMENT_LEN + 32 + 4 + 64;
+/// [`COMMIT`] data: `1 + STATEMENT_LEN + 4 + 32 + 32` bytes: the statement, the buffer's length,
+/// and the prover's pad with the salt that open the statement's pad commitment.
+pub const COMMIT_LEN: usize = 1 + STATEMENT_LEN + 4 + 64;
 
 #[must_use]
-pub fn commit(
-    out: &mut [u8],
-    statement: &[u8; STATEMENT_LEN],
-    resp_commit: &[u8; 32],
-    n_records: u32,
-    pad: &[u8; 32],
-    salt: &[u8; 32],
-) -> Option<usize> {
+pub fn commit(out: &mut [u8], statement: &[u8; STATEMENT_LEN], buffer_len: u32, pad: &[u8; 32], salt: &[u8; 32]) -> Option<usize> {
     let mut at = 0;
     put(out, &mut at, &[COMMIT])?;
     put(out, &mut at, statement)?;
-    put(out, &mut at, resp_commit)?;
-    put(out, &mut at, &n_records.to_le_bytes())?;
+    put(out, &mut at, &buffer_len.to_le_bytes())?;
     put(out, &mut at, pad)?;
     put(out, &mut at, salt)?;
+    Some(at)
+}
+
+/// [`WRITE`] data: the offset and the bytes.
+#[must_use]
+pub fn write(out: &mut [u8], offset: u32, bytes: &[u8]) -> Option<usize> {
+    let mut at = 0;
+    put(out, &mut at, &[WRITE])?;
+    put(out, &mut at, &offset.to_le_bytes())?;
+    put(out, &mut at, bytes)?;
     Some(at)
 }
 
@@ -257,28 +272,6 @@ pub fn reconstruct(out: &mut [u8], seats: u32) -> Option<usize> {
     let mut at = 0;
     put(out, &mut at, &[RECONSTRUCT])?;
     put(out, &mut at, &seats.to_le_bytes())?;
-    Some(at)
-}
-
-/// [`STREAM`] data carrying `ciphertext` with the `proof` that checks the stream after it,
-/// beginning a record when `begin` is given. The program requires `ciphertext` to be whole 64-byte
-/// chunks except at the end of a record, and at most 255 proof elements.
-#[must_use]
-pub fn stream(out: &mut [u8], begin: Option<(&[u8; 5], &[u8; 16])>, proof: &[[u8; 32]], ciphertext: &[u8]) -> Option<usize> {
-    let mut at = 0;
-    match begin {
-        Some((header, tag)) => {
-            put(out, &mut at, &[STREAM, STREAM_BEGIN])?;
-            put(out, &mut at, header)?;
-            put(out, &mut at, tag)?;
-        }
-        None => put(out, &mut at, &[STREAM, 0])?,
-    }
-    put(out, &mut at, &[u8::try_from(proof.len()).ok()?])?;
-    for p in proof {
-        put(out, &mut at, p)?;
-    }
-    put(out, &mut at, ciphertext)?;
     Some(at)
 }
 

@@ -168,6 +168,16 @@ pub fn response_commitment(sid: &[u8; 32], records: &[Vec<u8>]) -> Option<[u8; 3
     records_commitment(pqtlsn_sol_wire::records::RESPONSE_DOMAIN, sid, records)
 }
 
+/// Under chain-ordered release, the commitment the program fixes when the prover seals the
+/// uploaded response (design D11): `Keccak-256` of the records as the wire carried them,
+/// concatenated (`pqtlsn_sol_wire::records::buffer_commitment`). `None` unless the records are what
+/// `Seal` accepts: application-data headers of record lengths, tiling the buffer.
+#[must_use]
+pub fn chain_response_commitment(records: &[Vec<u8>]) -> Option<[u8; 32]> {
+    pqtlsn_sol_wire::records::tile(&records.concat())?;
+    Some(pqtlsn_sol_wire::records::buffer_commitment(&Keccak256, &records.iter().map(Vec::as_slice).collect::<Vec<_>>()))
+}
+
 /// The root of record `i`'s own tree (its header-and-tag leaf and its chunk leaves): what a proof
 /// about one record's contents starts from. `None` if it is not a protected record.
 #[must_use]
@@ -1209,8 +1219,7 @@ mod tests {
                 let padded = reconstruct(&[(0, early), (2, self.colluder)]).unwrap();
                 let secret: Vec<u8> = padded.iter().zip(pad).map(|(a, b)| a ^ b).collect();
                 let forged = (self.seal)(&secret, FORGED);
-                let sid = WireStatement::from_bytes(statement).unwrap().sid;
-                let resp = response_commitment(&sid, std::slice::from_ref(&forged)).unwrap();
+                let resp = chain_response_commitment(std::slice::from_ref(&forged)).unwrap();
                 *self.learned.lock().unwrap() = Some((secret, forged));
                 assert!(self.real.post_commitment(&ACCT, &SUBMITTER, &d, &resp, 1, pad));
                 Ok(())

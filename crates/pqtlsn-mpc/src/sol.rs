@@ -158,12 +158,11 @@ mod tests {
         r
     }
 
-    /// The records file reads back as the records, and the program's commitment over them (the
-    /// client recomputes it from this file) is the prover's.
+    /// The records file reads back as the records, and the commitment the program fixes when they
+    /// are uploaded and sealed (`Keccak-256` of the file's bytes) is the prover's.
     #[test]
     fn the_records_file_reads_back_and_commits_alike() {
         use pqtlsn_crypto::keccak::Keccak256;
-        use pqtlsn_sol_wire::records::{commitment, RESPONSE_DOMAIN};
         let records = vec![rec(10), rec(2000), rec(64 * 14)];
         let dir = std::env::temp_dir().join(format!("pqtlsn-sol-session-{}", std::process::id()));
         let st = [0u8; STATEMENT_LEN];
@@ -172,9 +171,9 @@ mod tests {
         let back = read_records(&std::fs::read(dir.join(RECORDS_FILE)).unwrap()).unwrap();
         assert_eq!(back, records);
         assert_eq!(std::fs::read(dir.join(STATEMENT_FILE)).unwrap(), st);
-        let sid = [3; 32];
-        let on_chain = commitment(&Keccak256, RESPONSE_DOMAIN, &sid, back.iter().map(Vec::as_slice)).unwrap();
-        assert_eq!(Some(on_chain), crate::quorum::response_commitment(&sid, &records));
+        let file = std::fs::read(dir.join(RECORDS_FILE)).unwrap();
+        let on_chain = pqtlsn_sol_wire::Keccak::hash(&Keccak256, &file);
+        assert_eq!(Some(on_chain), crate::quorum::chain_response_commitment(&records));
         // A cut-short file is refused, not read as fewer records.
         let mut cut = records.concat();
         cut.pop();

@@ -91,7 +91,7 @@ pub mod seats {
 /// outcome can be reached only by that party deviating; every other outcome returns each amount to
 /// whoever posted it (see the states below).
 pub mod request {
-    pub const MAGIC: [u8; 8] = *b"PQSLREQ5";
+    pub const MAGIC: [u8; 8] = *b"PQSLREQ6";
 
     /// Mode B: any prover may claim the request by posting the bond.
     pub const MODE_POOL: u8 = 0;
@@ -103,13 +103,16 @@ pub mod request {
     /// lapsed with no commitment (`Settle` reopens it and returns the bond).
     pub const OPEN: u8 = 0;
     /// The submitter is fixed: a prover that posted its bond, or the requester itself in
-    /// [`MODE_SELF`]. Only it may commit.
+    /// [`MODE_SELF`]. Only it may commit. After `Commit` (the statement, the pad, a buffer of the
+    /// declared [`BUFFER_LEN`]) it is still claimed while the submitter writes the response into
+    /// the buffer, until `Seal`.
     pub const CLAIMED: u8 = 1;
-    /// The statement and the response commitment are on-chain; each seat posts its release (its
-    /// share and its signature over both).
+    /// Sealed: the statement and the response commitment `R = Keccak-256(buffer)` are on-chain
+    /// and the buffer can no longer change; each seat posts its release (its share and its
+    /// signature over both).
     pub const COMMITTED: u8 = 2;
-    /// `t` released shares reconstructed the traffic secret the statement commits to; anyone may
-    /// stream the committed records, each transaction checked against the commitment.
+    /// `t` released shares reconstructed the traffic secret the statement commits to; anyone
+    /// opens the sealed buffer (`Open`), from record 0.
     pub const RELEASED: u8 = 3;
     /// The response opened, framed and matched the query: the result is set. Prover fee to the
     /// prover, bond back.
@@ -130,19 +133,14 @@ pub mod request {
     /// * [`EXPIRED_SEATS_SILENT`]: committed, but fewer than `t` correct shares by
     ///   [`release_end`]: fees to the requester, bond to the prover, and the seats that did not
     ///   release in [`SILENT`].
-    /// * [`EXPIRED_UNOPENED`]: released, but the stream did not conclude by [`open_end`]; only the
-    ///   prover holds the committed ciphertext: prover fee and bond to the requester.
     pub const EXPIRED: u8 = 7;
 
     pub const EXPIRED_UNCOMMITTED: u32 = 1;
     pub const EXPIRED_SEATS_SILENT: u32 = 2;
-    pub const EXPIRED_UNOPENED: u32 = 3;
+    // 3 retired (a released request not streamed in time: anyone opens the sealed buffer).
 
-    /// Slots after the later of the deadline and the release in which a released request may
-    /// still be streamed to its end, plus [`OPEN_SLOTS_PER_RECORD`] per committed record.
-    pub const OPEN_GRACE_SLOTS: u64 = 1_500;
-    /// Streaming time per committed record (a record is at most about 17 transactions).
-    pub const OPEN_SLOTS_PER_RECORD: u64 = 40;
+    /// Largest response buffer a `Commit` declares: a 16 KiB record and its overhead, four times.
+    pub const MAX_BUFFER: u32 = 4 * (5 + (1 << 14) + 256);
     /// Slots after the commitment in which the seats may still release, if that is later than
     /// the deadline: a seat releases only after the commitment is finalized (about 32 slots) and,
     /// under the two-party engine, after the proof verifies, so a commitment just before the
@@ -163,13 +161,6 @@ pub mod request {
         } else {
             deadline
         }
-    }
-
-    /// The last slot a stream of `n_records` released at `release_slot` can advance or conclude.
-    #[must_use]
-    pub const fn open_end(deadline: u64, release_slot: u64, n_records: u32) -> u64 {
-        let from = if release_slot > deadline { release_slot } else { deadline };
-        from.saturating_add(OPEN_GRACE_SLOTS).saturating_add(OPEN_SLOTS_PER_RECORD.saturating_mul(n_records as u64))
     }
 
     pub const STATE: usize = 8; // u8
@@ -241,7 +232,11 @@ pub mod request {
     pub const TEMPLATE_LEN: usize = 816; // u16
                                          // 818..824 unused.
     /// The slot at which the secret was reconstructed.
-    pub const RELEASE_SLOT: usize = 824; // u64
+    /// The response buffer's declared length ([`BUFFER`]), set at `Commit`; zero before it and
+    /// once `CloseBuffer` returned its rent to the submitter.
+    pub const BUFFER_LEN: usize = 824; // u32
+    /// 1 once the buffer is sealed (`Seal`: the request is then [`COMMITTED`]).
+    pub const SEALED: usize = 828; // u8
     /// The `t` seats whose shares reconstructed the secret: a release after [`RELEASED`] is
     /// checked against the polynomial they define.
     pub const RECONSTRUCTED: usize = 832; // u32
@@ -251,7 +246,13 @@ pub mod request {
     /// The prover's pad on the released secret, set at commit once it opens the statement's pad
     /// commitment: the secret is the seats' shares combined, xor this.
     pub const PAD: usize = 896; // 32
-    pub const HEAD_LEN: usize = 928;
+    /// The response buffer: an account the submitter created for the program (in the transaction
+    /// of `Commit`, its rent the submitter's) of [`BUFFER_HEAD`] + [`BUFFER_LEN`] bytes, whose
+    /// head `Commit` sets to this request's address; the records follow it.
+    pub const BUFFER: usize = 928; // 32
+    pub const HEAD_LEN: usize = 960;
+    /// The buffer's head: the request it belongs to.
+    pub const BUFFER_HEAD: usize = 32;
     /// The query the request was created with (`pqtlsn_sol_extract::Query` bytes), right after
     /// the head: a consumer compares it with the query it asked, so an answer to another question
     /// is not taken for its own.

@@ -44,6 +44,32 @@ pub const RECORDS_DEPTH: usize = 16;
 /// A protected record split into header, ciphertext and tag; `None` unless the header's length is
 /// the rest of the record, within RFC 8446's limit, with at least one ciphertext byte (the inner
 /// content type is always encrypted).
+/// The records a sealed response buffer holds (design D11): every header `17 03 03` with a length
+/// [`split`] accepts, the records tiling the buffer exactly. `None` otherwise, or for an empty
+/// buffer: a record the program would refuse to open cannot be sealed.
+#[must_use]
+pub fn tile(buf: &[u8]) -> Option<u32> {
+    let (mut at, mut n) = (0usize, 0u32);
+    while at < buf.len() {
+        let h = buf.get(at..at + 5)?;
+        if h[..3] != [0x17, 0x03, 0x03] {
+            return None;
+        }
+        let len = usize::from(u16::from_be_bytes([h[3], h[4]]));
+        split(buf.get(at..at + 5 + len)?)?;
+        at += 5 + len;
+        n = n.checked_add(1)?;
+    }
+    (n > 0).then_some(n)
+}
+
+/// `Keccak-256` of the records as the wire carried them, concatenated: the response commitment `R`
+/// the program fixes at `Seal` over the uploaded buffer.
+#[must_use]
+pub fn buffer_commitment<H: Keccak>(h: &H, records: &[&[u8]]) -> [u8; 32] {
+    h.hashv(records)
+}
+
 #[must_use]
 pub fn split(record: &[u8]) -> Option<([u8; 5], &[u8], [u8; TAG])> {
     let header: [u8; 5] = record.get(..5)?.try_into().ok()?;
@@ -313,6 +339,27 @@ mod tests {
         r[..3].copy_from_slice(&[0x17, 0x03, 0x03]);
         r[3..5].copy_from_slice(&(len as u16).to_be_bytes());
         r
+    }
+
+    /// Design D11: a buffer seals only as whole records, each header `17 03 03` with a length a
+    /// record can have; its commitment is the Keccak of the bytes as uploaded.
+    #[test]
+    fn a_buffer_tiles_into_records_with_application_data_headers_or_not_at_all() {
+        let (a, b) = (rec(16 + 200, 1), rec(16 + 64, 2));
+        let (a, b) = (&a[..5 + 216], &b[..5 + 80]);
+        let buf = [a, b].concat();
+        assert_eq!(tile(&buf), Some(2));
+        let mut v = buf.clone();
+        v[a.len() + 2] = 0x01; // the second header 17 03 01
+        assert_eq!(tile(&v), None);
+        let mut v = buf.clone();
+        v[a.len()] = 0x15; // an alert's outer type
+        assert_eq!(tile(&v), None);
+        assert_eq!(tile(&buf[..buf.len() - 1]), None, "a record cut short");
+        assert_eq!(tile(&[buf.clone(), [0x17u8].to_vec()].concat()), None, "trailing bytes");
+        assert_eq!(tile(&[]), None, "no record");
+        assert_eq!(tile(&rec(16, 0)[..5 + 16]), None, "no content-type byte");
+        assert_eq!(buffer_commitment(&H, &[a, b]), H.hash(&buf));
     }
 
     #[test]

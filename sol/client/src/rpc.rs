@@ -47,6 +47,11 @@ impl Rpc {
         Ok((u64::from_le_bytes(d[0..8].try_into().unwrap()), i64::from_le_bytes(d[32..40].try_into().unwrap())))
     }
 
+    /// The rent-exempt minimum of an account of `len` bytes.
+    pub fn rent_exempt(&self, len: usize) -> Res<u64> {
+        self.call("getMinimumBalanceForRentExemption", json!([len]))?.as_u64().ok_or_else(|| "rent".into())
+    }
+
     /// `(owner, data)`.
     pub fn account(&self, a: &Address) -> Res<Option<(Address, Vec<u8>)>> {
         let r = self.call("getAccountInfo", json!([b58(a), {"encoding": "base64", "commitment": "confirmed"}]))?;
