@@ -340,46 +340,54 @@ theorem Denotes.input (w : Nat → Bool) (base : Nat) :
   rw [BitVec.getLsbD_setWidth, BitVec.getLsbD_ofBoolListLE]
   simp [hi]
 
-/-! ## Addition modulo `2^32`
+/-! ## Addition modulo `2^m`
 
-`z = x + y` is committed as its 32 bits and nothing else. The carry into bit `i` is the form
-`cin_i = x_i + y_i + z_i`, and `cin_0 = 0` is the row `z_0 = 0 · 0 + x_0 + y_0`. Bit `1` is the
-row `z_1 = x_0 · y_0 + x_1 + y_1` (so a constant `y_0` folds its AND away). For `i = 1 .. 30`
-the row of `z_{i+1}` is `cout_i = maj(x_i, y_i, cin_i)` written with the identity
+`z = x + y` (`m ≥ 2` bits) is committed as its `m` bits and nothing else. The carry into bit `i` is
+the form `cin_i = x_i + y_i + z_i`, and `cin_0 = 0` is the row `z_0 = 0 · 0 + x_0 + y_0`. Bit `1`
+is the row `z_1 = x_0 · y_0 + x_1 + y_1` (so a constant `y_0` folds its AND away). For
+`i = 1 .. m - 2` the row of `z_{i+1}` is `cout_i = maj(x_i, y_i, cin_i)` written with the identity
 `maj(x, y, c) = c + (x + c)(y + c)`:
 
     z_{i+1} = (y_i + z_i)(x_i + z_i) + x_{i+1} + y_{i+1} + x_i + y_i + z_i
 
 since `x_i + cin_i = y_i + z_i`, `y_i + cin_i = x_i + z_i` and `cout_i = cin_{i+1}`. The carry
-out of bit 31 is discarded. -/
+out of bit `m - 1` is discarded. `addW` is the 32-bit instance. -/
 
-/-- The rows of bits `i + 1 .. 31` of `x + y`, given the form `zi` of bit `i`; the result lists
-bits `i .. 31`. -/
-def addL (x y : Word) (i : Nat) (zi : Lin) : B (List Lin) :=
-  if h : i + 1 < 32 then do
+/-- The forms of `x` evaluate to the bits of `v`. -/
+def DenN {m : Nat} (w : Nat → Bool) (x : Vector Lin m) (v : BitVec m) : Prop :=
+  ∀ (i : Nat) (h : i < m), x[i].val w = v.getLsbD i
+
+/-- The rows of bits `i + 1 .. m - 1` of `x + y`, given the form `zi` of bit `i`; the result
+lists bits `i .. m - 1`. -/
+def addL {m : Nat} (x y : Vector Lin m) (i : Nat) (zi : Lin) : B (List Lin) :=
+  if h : i + 1 < m then do
     let z ← emit (y[i].add zi) (x[i].add zi) (x[i + 1].add (y[i + 1].add (x[i].add (y[i].add zi))))
     let rest ← addL x y (i + 1) z
     pure (zi :: rest)
   else pure [zi]
-termination_by 32 - i
+termination_by m - i
 
-def addW (x y : Word) : B Word := do
+/-- `x + y` modulo `2^(n + 2)`: `n + 1` AND rows. -/
+def addN {n : Nat} (x y : Vector Lin (n + 2)) : B (Vector Lin (n + 2)) := do
   let z0 ← emit (Lin.const false) (Lin.const false) (x[0].add y[0])
   let z1 ← emit x[0] y[0] (x[1].add y[1])
   let l ← addL x y 1 z1
-  pure (ofList (z0 :: l))
+  pure (Vector.ofFn fun i => (z0 :: l).getD i.val (Lin.const false))
+
+/-- Addition modulo `2^32`: 31 AND rows. -/
+def addW (x y : Word) : B Word := addN (n := 30) x y
 
 theorem maj_step (a b c a' b' : Bool) :
     (((b ^^ (a ^^ (b ^^ c))) && (a ^^ (a ^^ (b ^^ c)))) ^^ (a' ^^ (b' ^^ (a ^^ (b ^^ (a ^^ (b ^^ c))))))) =
       (a' ^^ (b' ^^ Bool.atLeastTwo a b c)) := by
   cases a <;> cases b <;> cases c <;> cases a' <;> cases b' <;> rfl
 
-theorem addL_sound (x y : Word) (X Y : BitVec 32) (i : Nat) (hi : i < 32) (zi : Lin) :
+theorem addL_sound {m : Nat} (x y : Vector Lin m) (X Y : BitVec m) (i : Nat) (hi : i < m) (zi : Lin) :
     Sound (addL x y i zi) fun w l =>
-      (∀ (k : Nat) (hk : k < 32), x[k].val w = X.getLsbD k) →
-      (∀ (k : Nat) (hk : k < 32), y[k].val w = Y.getLsbD k) →
+      (∀ (k : Nat) (hk : k < m), x[k].val w = X.getLsbD k) →
+      (∀ (k : Nat) (hk : k < m), y[k].val w = Y.getLsbD k) →
       zi.val w = (X.getLsbD i ^^ (Y.getLsbD i ^^ BitVec.carry i X Y false)) →
-      ∀ k, i ≤ k → k < 32 → (l.getD (k - i) (Lin.const false)).val w = (X + Y).getLsbD k := by
+      ∀ k, i ≤ k → k < m → (l.getD (k - i) (Lin.const false)).val w = (X + Y).getLsbD k := by
   unfold addL
   split
   · rename_i h
@@ -401,27 +409,32 @@ theorem addL_sound (x y : Word) (X Y : BitVec 32) (i : Nat) (hi : i < 32) (zi : 
     have : k = i := by omega
     subst this
     simpa [BitVec.getLsbD_add hk] using hzi
-termination_by 32 - i
+termination_by m - i
 
-theorem Denotes.add {x y : Word} {u v : UInt32} :
-    Sound (addW x y) fun w z => Denotes w x u → Denotes w y v → Denotes w z (u + v) := by
+theorem addN_sound {n : Nat} {x y : Vector Lin (n + 2)} {X Y : BitVec (n + 2)} :
+    Sound (addN x y) fun w z => DenN w x X → DenN w y Y → DenN w z (X + Y) := by
   refine Sound.bind (Sound.emit _ _ _) fun z0 => Sound.bind (Sound.emit _ _ _) fun z1 =>
-    Sound.bind (addL_sound x y u.toBitVec v.toBitVec 1 (by decide) z1) fun l => Sound.pure _ ?_
+    Sound.bind (addL_sound x y X Y 1 (by omega) z1) fun l => Sound.pure _ ?_
   intro w hl hz1 hz0 hx hy i hi
-  rw [ofList_get _ _ hi, UInt32.toBitVec_add]
+  rw [Vector.getElem_ofFn]
   cases i with
   | zero =>
     simp only [List.getD_cons_zero, hz0, Lin.val_const, Bool.false_and, Bool.false_xor, Lin.val_add,
-      hx 0 (by decide), hy 0 (by decide), BitVec.getLsbD_add (show 0 < 32 by decide), BitVec.carry_zero,
+      hx 0 (by omega), hy 0 (by omega), BitVec.getLsbD_add (show 0 < n + 2 by omega), BitVec.carry_zero,
       Bool.xor_false]
   | succ i =>
     rw [List.getD_cons_succ]
     have := hl hx hy (by
       rw [hz1, BitVec.carry_succ, BitVec.carry_zero]
-      simp only [Lin.val_add, hx 0 (by decide), hy 0 (by decide), hx 1 (by decide), hy 1 (by decide)]
-      cases u.toBitVec.getLsbD 0 <;> cases v.toBitVec.getLsbD 0 <;> cases u.toBitVec.getLsbD 1 <;>
-        cases v.toBitVec.getLsbD 1 <;> rfl) (i + 1) (by omega) hi
+      simp only [Lin.val_add, hx 0 (by omega), hy 0 (by omega), hx 1 (by omega), hy 1 (by omega)]
+      cases X.getLsbD 0 <;> cases Y.getLsbD 0 <;> cases X.getLsbD 1 <;>
+        cases Y.getLsbD 1 <;> rfl) (i + 1) (by omega) hi
     simpa using this
+
+theorem Denotes.add {x y : Word} {u v : UInt32} :
+    Sound (addW x y) fun w z => Denotes w x u → Denotes w y v → Denotes w z (u + v) :=
+  (addN_sound (n := 30) (X := u.toBitVec) (Y := v.toBitVec)).mono fun w z h hx hy i hi => by
+    rw [UInt32.toBitVec_add]; exact h hx hy i hi
 
 /-! ## Well-formedness through the builder
 
@@ -530,8 +543,15 @@ theorem fresh_andW {x y : Word} {k : Nat} (hx : WordBelow k x) (hy : WordBelow k
   Fresh.bind (fresh_andL x y k hx hy _) fun _ _ _ hl =>
     Fresh.pure _ fun _ hn => WordBelow.ofList fun o ho => Lin.below_mono (hl o ho) hn
 
-theorem fresh_addL (x y : Word) (i : Nat) (zi : Lin) (k : Nat) (hx : WordBelow k x) (hy : WordBelow k y)
-    (hz : zi.below k = true) : Fresh (addL x y i zi) k fun n l => ∀ o ∈ l, o.below n = true := by
+/-- Every form of `x` reads wires below `k`. -/
+def VBelow {m : Nat} (k : Nat) (x : Vector Lin m) : Prop := ∀ (i : Nat) (h : i < m), x[i].below k = true
+
+theorem VBelow.mono {m k k' : Nat} {x : Vector Lin m} (h : VBelow k x) (hk : k ≤ k') : VBelow k' x :=
+  fun i hi => Lin.below_mono (h i hi) hk
+
+theorem fresh_addL {m : Nat} (x y : Vector Lin m) (i : Nat) (zi : Lin) (k : Nat) (hx : VBelow k x)
+    (hy : VBelow k y) (hz : zi.below k = true) :
+    Fresh (addL x y i zi) k fun n l => ∀ o ∈ l, o.below n = true := by
   unfold addL
   split
   · rename_i h
@@ -547,20 +567,28 @@ theorem fresh_addL (x y : Word) (i : Nat) (zi : Lin) (k : Nat) (hx : WordBelow k
     · exact Lin.below_mono (hrest o hm) hn''
   · exact Fresh.pure _ fun n hn o ho => by
       rcases List.mem_singleton.mp ho with rfl; exact Lin.below_mono hz hn
-termination_by 32 - i
+termination_by m - i
+
+theorem fresh_addN {n : Nat} {x y : Vector Lin (n + 2)} {k : Nat} (hx : VBelow k x) (hy : VBelow k y) :
+    Fresh (addN x y) k fun m z => VBelow m z :=
+  Fresh.bind (fresh_emit rfl rfl (Lin.below_add (hx 0 (by omega)) (hy 0 (by omega)))) fun z0 n hkn hz0 =>
+  Fresh.bind (fresh_emit (Lin.below_mono (hx 0 (by omega)) hkn) (Lin.below_mono (hy 0 (by omega)) hkn)
+    (Lin.below_add (Lin.below_mono (hx 1 (by omega)) hkn) (Lin.below_mono (hy 1 (by omega)) hkn)))
+    fun z1 n' hnn' hz1 =>
+    Fresh.bind (fresh_addL x y 1 z1 n' ((hx.mono hkn).mono hnn') ((hy.mono hkn).mono hnn') hz1)
+      fun l n'' hn'' hl =>
+      Fresh.pure _ fun m hm i hi => by
+        simp only [Vector.getElem_ofFn, List.getD_eq_getElem?_getD]
+        cases hg : (z0 :: l)[i]? with
+        | none => rfl
+        | some o =>
+          rcases List.mem_cons.mp (List.mem_of_getElem? hg) with rfl | ho
+          · exact Lin.below_mono hz0 (by omega)
+          · exact Lin.below_mono (hl o ho) hm
 
 theorem fresh_addW {x y : Word} {k : Nat} (hx : WordBelow k x) (hy : WordBelow k y) :
     Fresh (addW x y) k fun n z => WordBelow n z :=
-  Fresh.bind (fresh_emit rfl rfl (Lin.below_add (hx 0 (by decide)) (hy 0 (by decide)))) fun z0 n hkn hz0 =>
-  Fresh.bind (fresh_emit (Lin.below_mono (hx 0 (by decide)) hkn) (Lin.below_mono (hy 0 (by decide)) hkn)
-    (Lin.below_add (Lin.below_mono (hx 1 (by decide)) hkn) (Lin.below_mono (hy 1 (by decide)) hkn)))
-    fun z1 n' hnn' hz1 =>
-    Fresh.bind (fresh_addL x y 1 z1 n' ((hx.mono hkn).mono hnn') ((hy.mono hkn).mono hnn') hz1)
-      fun _ n'' hn'' hl =>
-      Fresh.pure _ fun _ hn => WordBelow.ofList fun o ho => by
-        rcases List.mem_cons.mp ho with rfl | ho
-        · exact Lin.below_mono hz0 (by omega)
-        · exact Lin.below_mono (hl o ho) hn
+  fresh_addN (n := 30) hx hy
 
 theorem WordBelow.input {k base : Nat} (h : base + 32 ≤ k) : WordBelow k (inputW base) := fun i hi => by
   simp [inputW, Lin.below, Lin.wire]; omega

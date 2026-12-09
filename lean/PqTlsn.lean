@@ -4,3 +4,4 @@ import PqTlsn.DualModeSecurity
 import PqTlsn.LocalRounding
 import PqTlsn.Circuit.Sha256
 import PqTlsn.Circuit.Keccak
+import PqTlsn.Circuit.Decode

@@ -242,10 +242,43 @@ pub enum Artifact {
     /// so is output `64 i + j` of the permuted state. Theorem
     /// `PqTlsn.Circuit.Keccak.keccak_circuit_eval`.
     KeccakF1600,
+    /// The rounded ML-KEM decode of one coefficient from 2 shares of 6 bits: input `6 p + j` is
+    /// bit `j` of party `p`'s rounded share, the output the message bit. Theorem
+    /// `PqTlsn.Circuit.Decode.decode_n2_k6` (FIPS 203 decode under `Clear 208`).
+    DecodeN2K6,
+    /// As [`Artifact::DecodeN2K6`] for 2 shares of 7 bits (`decode_n2_k7`, `Clear 104`).
+    DecodeN2K7,
+    /// 3 shares of 6 bits (`decode_n3_k6`, `Clear 313`).
+    DecodeN3K6,
+    /// 4 shares of 7 bits (`decode_n4_k7`, `Clear 209`).
+    DecodeN4K7,
+    /// 5 shares of 7 bits (`decode_n5_k7`, `Clear 261`).
+    DecodeN5K7,
 }
 
 impl Artifact {
-    pub const ALL: [Self; 2] = [Self::Sha256Compress, Self::KeccakF1600];
+    pub const ALL: [Self; 7] = [
+        Self::Sha256Compress,
+        Self::KeccakF1600,
+        Self::DecodeN2K6,
+        Self::DecodeN2K7,
+        Self::DecodeN3K6,
+        Self::DecodeN4K7,
+        Self::DecodeN5K7,
+    ];
+
+    /// The decode circuit for `parties` shares rounded to `bits` bits, if one is emitted.
+    #[must_use]
+    pub fn decode(parties: usize, bits: usize) -> Option<Self> {
+        match (parties, bits) {
+            (2, 6) => Some(Self::DecodeN2K6),
+            (2, 7) => Some(Self::DecodeN2K7),
+            (3, 6) => Some(Self::DecodeN3K6),
+            (4, 7) => Some(Self::DecodeN4K7),
+            (5, 7) => Some(Self::DecodeN5K7),
+            _ => None,
+        }
+    }
 
     /// The file stem under `crates/pqtlsn-mpc/artifacts/`.
     #[must_use]
@@ -253,6 +286,11 @@ impl Artifact {
         match self {
             Self::Sha256Compress => "sha256_compress",
             Self::KeccakF1600 => "keccak_f1600",
+            Self::DecodeN2K6 => "decode_rounded_n2_k6",
+            Self::DecodeN2K7 => "decode_rounded_n2_k7",
+            Self::DecodeN3K6 => "decode_rounded_n3_k6",
+            Self::DecodeN4K7 => "decode_rounded_n4_k7",
+            Self::DecodeN5K7 => "decode_rounded_n5_k7",
         }
     }
 
@@ -262,19 +300,19 @@ impl Artifact {
         match self {
             Self::Sha256Compress => include_str!("../artifacts/sha256_compress.xorand"),
             Self::KeccakF1600 => include_str!("../artifacts/keccak_f1600.xorand"),
+            Self::DecodeN2K6 => include_str!("../artifacts/decode_rounded_n2_k6.xorand"),
+            Self::DecodeN2K7 => include_str!("../artifacts/decode_rounded_n2_k7.xorand"),
+            Self::DecodeN3K6 => include_str!("../artifacts/decode_rounded_n3_k6.xorand"),
+            Self::DecodeN4K7 => include_str!("../artifacts/decode_rounded_n4_k7.xorand"),
+            Self::DecodeN5K7 => include_str!("../artifacts/decode_rounded_n5_k7.xorand"),
         }
     }
 
     /// The parsed circuit (parsed once per process).
     #[must_use]
     pub fn circuit(self) -> &'static XorAnd {
-        static SHA256: OnceLock<XorAnd> = OnceLock::new();
-        static KECCAK: OnceLock<XorAnd> = OnceLock::new();
-        let cell = match self {
-            Self::Sha256Compress => &SHA256,
-            Self::KeccakF1600 => &KECCAK,
-        };
-        cell.get_or_init(|| XorAnd::parse(self.text()).unwrap_or_else(|e| panic!("{}: {e}", self.name())))
+        static CELLS: [OnceLock<XorAnd>; 7] = [const { OnceLock::new() }; 7];
+        CELLS[self as usize].get_or_init(|| XorAnd::parse(self.text()).unwrap_or_else(|e| panic!("{}: {e}", self.name())))
     }
 }
 
@@ -460,6 +498,36 @@ mod tests {
         let mut want = zero;
         f1600(&mut want);
         assert_ne!(lanes(&bad.eval(&bits(&zero))), want.to_vec());
+    }
+
+    /// Every decode artifact against the sum of its rounded shares: exhaustive for two shares,
+    /// random otherwise; the AND count is `(n - 1)(k - 1)`; a flipped row is caught.
+    #[test]
+    fn decode_artifacts_compute_the_top_two_bits() {
+        use pqtlsn_crypto::rng::Prg;
+        let mut prg = Prg::new(&[0x77; 32], 0);
+        for (n, k) in [(2usize, 6usize), (2, 7), (3, 6), (4, 7), (5, 7)] {
+            let c = Artifact::decode(n, k).unwrap().circuit();
+            assert_eq!(c.inputs as usize, n * k);
+            assert_eq!(c.and_rows(), (n - 1) * (k - 1));
+            let want = |rs: &[u64]| {
+                let s = rs.iter().sum::<u64>() % (1 << k);
+                ((s >> (k - 1)) ^ (s >> (k - 2))) & 1 == 1
+            };
+            let bits = |rs: &[u64]| -> Vec<bool> { rs.iter().flat_map(|r| (0..k).map(move |j| (r >> j) & 1 == 1)).collect() };
+            let cases: Vec<Vec<u64>> = if n == 2 {
+                (0..1u64 << k).flat_map(|a| (0..1u64 << k).map(move |b| vec![a, b])).collect()
+            } else {
+                (0..4096).map(|_| (0..n).map(|_| prg.below(1 << k)).collect()).collect()
+            };
+            for rs in &cases {
+                assert_eq!(c.eval(&bits(rs)), vec![want(rs)], "n {n} k {k} {rs:?}");
+            }
+            let mut bad = c.clone();
+            bad.rows[1].c.c ^= true;
+            assert!(cases.iter().any(|rs| bad.eval(&bits(rs)) != vec![want(rs)]));
+        }
+        assert!(Artifact::decode(6, 7).is_none());
     }
 
     #[test]

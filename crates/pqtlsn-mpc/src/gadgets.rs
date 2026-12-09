@@ -413,16 +413,21 @@ pub const fn round_share(k: usize, w: u16) -> u16 {
 /// the circuit adds them modulo `2^k` and reads the message bit as the XOR of the top two bits.
 /// `(n - 1)(k - 1)` AND gates per coefficient. Equal to the FIPS 203 decode whenever the
 /// coefficient lies farther than `n q / 2^(k+1)` from both decision boundaries.
+///
+/// Each coefficient is the Lean-emitted circuit [`Artifact::decode`]`(n, k)`, whose theorem
+/// (`PqTlsn.Circuit.Decode.decode_n2_k6` .. `decode_n5_k7`) states exactly that: on rounded
+/// shares of `w_1 .. w_n < q` with `(Σ w_p) mod q` clear of the proved margin, its output is the
+/// FIPS 203 bit. Only the `(n, k)` pairs with a proved margin exist; others panic.
 pub fn mlkem_decode_rounded(b: &mut Builder, shares: &[Vec<Bits>], k: usize) -> Bits {
-    assert!(!shares.is_empty() && k >= 2);
     assert!(shares.iter().all(|s| s.len() == 256 && s.iter().all(|c| c.len() == k)));
+    let n = shares.len();
+    let c = Artifact::decode(n, k)
+        .unwrap_or_else(|| panic!("no proved rounded decode for {n} shares of {k} bits"))
+        .circuit();
     (0..256)
         .map(|i| {
-            let mut acc = shares[0][i].clone();
-            for s in &shares[1..] {
-                acc = add(b, &acc, &s[i]);
-            }
-            b.xor(acc[k - 1], acc[k - 2])
+            let x: Bits = shares.iter().flat_map(|s| s[i].iter().copied()).collect();
+            c.instantiate(b, &x)[0]
         })
         .collect()
 }

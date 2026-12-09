@@ -1,5 +1,6 @@
 import PqTlsn.Circuit.Sha256
 import PqTlsn.Circuit.Keccak
+import PqTlsn.Circuit.Decode
 
 open PqTlsn.Circuit.XorAnd
 
@@ -18,7 +19,12 @@ well-formed (`Circuit.Wf`) is refused rather than written. -/
 /-- The artifacts: file stem, circuit, and the theorem that states what it computes. -/
 def artifacts : List (String × Circuit × String) :=
   [("sha256_compress", PqTlsn.Circuit.Sha256.shaCircuit, "PqTlsn.Circuit.Sha256.sha256_circuit_eval"),
-   ("keccak_f1600", PqTlsn.Circuit.Keccak.keccakCircuit, "PqTlsn.Circuit.Keccak.keccak_circuit_eval")]
+   ("keccak_f1600", PqTlsn.Circuit.Keccak.keccakCircuit, "PqTlsn.Circuit.Keccak.keccak_circuit_eval"),
+   ("decode_rounded_n2_k6", PqTlsn.Circuit.Decode.decodeCircuit 4 1, "PqTlsn.Circuit.Decode.decode_n2_k6"),
+   ("decode_rounded_n2_k7", PqTlsn.Circuit.Decode.decodeCircuit 5 1, "PqTlsn.Circuit.Decode.decode_n2_k7"),
+   ("decode_rounded_n3_k6", PqTlsn.Circuit.Decode.decodeCircuit 4 2, "PqTlsn.Circuit.Decode.decode_n3_k6"),
+   ("decode_rounded_n4_k7", PqTlsn.Circuit.Decode.decodeCircuit 5 3, "PqTlsn.Circuit.Decode.decode_n4_k7"),
+   ("decode_rounded_n5_k7", PqTlsn.Circuit.Decode.decodeCircuit 5 4, "PqTlsn.Circuit.Decode.decode_n5_k7")]
 
 def main (args : List String) : IO UInt32 := do
   match args with
