@@ -1,0 +1,966 @@
+//! The asymmetric two-party engine: garble-then-prove (Xie, Yang, Wang, Yu, *Lightweight
+//! Authentication of Web Data via Garble-Then-Prove*, USENIX Security 2024; full version ePrint
+//! 2023/964, §4: functionality `F_GP2PC` in Fig. 3, protocol `Pi_GP2PC` in Fig. 4).
+//!
+//! # Why this construction
+//!
+//! Every secret the notary holds in a session is single-use: its share of the ephemeral ML-KEM
+//! (and X25519) key, its Poly1305 and Shamir randomness. Once the prover has committed to the
+//! response ciphertext, the notary can open all of them to the prover. Garble-then-prove spends
+//! that fact on one semi-honest garbling plus a VOLE zero-knowledge proof of everything the notary
+//! saw. The alternative, dual execution with asymmetric privacy (TLSNotary DEAP,
+//! `pb:2026-tlsnotary-docs-dual-execution-asymmetric-privacy-deap.txt`), garbles every circuit
+//! twice (once per direction) and defers an equality check; its stated leak is the same ("Alice,
+//! if malicious, has potentially learned Bob's entire input") and its second garbling costs as
+//! much as the whole proof here. With the abit layer's COTs the proof costs one random
+//! authenticated bit and one bit of communication per AND gate (QuickSilver), against 256 bits of
+//! garbled table per AND gate; with silent OT under the abit layer it costs almost only the bit.
+//!
+//! # Roles
+//!
+//! * The **prover** (party 0) garbles every stage with half-gates and free XOR
+//!   ([`crate::halfgates`]) under its offset `Delta_0` (`lsb = 1`), and is the QuickSilver prover.
+//! * The **notary** (party 1) evaluates, and is the QuickSilver verifier with key `Delta_1`.
+//!
+//! Both roles draw on the same pool of two-party authenticated bits ([`crate::abit`], relation
+//! `M = K xor x Delta`). A notary row (bit `r`, MAC under `Delta_0`) is an input-wire OT: the
+//! notary sends `e = y xor r`, the prover sets the wire's zero-label to its key `xor e Delta_0`,
+//! and the notary's MAC is the active label of `y`. A prover row (bit `r`, MAC under `Delta_1`)
+//! is a commitment: the prover sends `e = x xor r` and the notary's key becomes `K xor e Delta_1`.
+//!
+//! # One stage (`Pi_GP2PC` steps 3-7)
+//!
+//! 1. notary -> prover: `e` for the notary's inputs (omitted when it has none).
+//! 2. prover -> notary: the stage id; commitments to the prover's inputs **and to the decoding
+//!    bits ("pads") of every output wire that only the prover receives**; the prover's input
+//!    labels; the half-gates tables; the decoding bits of every wire the notary receives.
+//! 3. notary -> prover: for every output wire the prover receives, the value (outputs to both) or
+//!    `lsb` of the active label (prover-only outputs, i.e. the value masked by the committed pad),
+//!    with a digest of the active labels. The prover checks the digest against
+//!    `W^0 xor z Delta_0`; a notary cannot produce a label it did not evaluate to, so it cannot
+//!    alter a value the prover receives (the `F^noerr_GP2PC` variant of §4.2).
+//!
+//! Kept wires stay as labels (zero-labels at the prover, active labels at the notary), so a stage
+//! can consume the secrets of an earlier one after a pause for public data.
+//!
+//! The pad commitments are the one departure from Fig. 4, which has no prover-only outputs: there
+//! every value the prover obtains is first decoded by the notary ("Any value that needs to be
+//! revealed to both parties is revealed to V first", §3.2.2). The request stage gives the prover a
+//! private output (its additive share of the Poly1305 `r`). Committing to that wire's decoding bit
+//! before the notary sends `lsb` of the active label makes the notary hold the value under a pad
+//! the proof binds, so it is covered exactly like an opened value. Without it a cheating garbler
+//! could route any secret into a prover-only output and pass the proof.
+//!
+//! # Reveal and prove (`Pi_GP2PC` steps 8-10), only after the response commitment
+//!
+//! 4. notary -> prover: all of its stage inputs `y`, and `tau = SHA3-256` of its input labels. The
+//!    prover recomputes the labels `W^0 xor y Delta_0` and aborts unless they hash to `tau`, so the
+//!    notary cannot open inputs other than the ones it evaluated with. (Fig. 4 step 9, the prover
+//!    re-checking its outputs, is not needed: the label digests of step 3 already fix them.)
+//! 5. prover -> notary: QuickSilver `d_i` for every AND gate of every stage, the circuit being
+//!    each stage's circuit with `y` as public constants and the carried wires as IT-MACs.
+//! 6. notary -> prover: challenge `chi`. 7. prover -> notary: `(U, V)` and the digest of the MACs
+//!    of every wire the notary decoded (value, or value xor committed pad).
+//!
+//! # Security statement
+//!
+//! Assumptions: the abit layer's (ML-KEM-1024 endemic base OT, IKNP with the KOS check, as stated
+//! in [`crate::abit`]; a party does not learn the other's `Delta`); half-gates privacy and
+//! authenticity (ZRE15 Thm. 1) for the circular correlation-robust hash `pqtlsn_crypto::ot::hash`
+//! in the ideal-permutation model; SHA3-256 collision resistance for the batched digests;
+//! QuickSilver soundness `(t + 3) / 2^128` for `t` proved AND gates (ePrint 2021/076 Thm. 2).
+//!
+//! **Prover's privacy against a malicious notary.** The notary sees: `e` bits masked by the
+//! prover's uniform abit bits; one label per wire of an honest garbling (privacy, ZRE15); the
+//! decoded outputs it is meant to receive (handshake traffic secrets, request ciphertext and tag,
+//! its Shamir share of `SATS_0 xor pad`, the prover's `r` share masked by a uniform pad); a
+//! perfectly zero-knowledge proof. The private request bytes enter only as the prover's garbled
+//! inputs and as the proof's witness, so the notary learns nothing about them beyond the
+//! ciphertext, under a key derived from the prover's ML-KEM share (MLWE). It may still choose its
+//! own inputs freely (making the handshake fail) and, in the Gilboa sub-protocols this engine
+//! shares with the authenticated one ([`crate::arith`]), learn one selective-failure bit of the
+//! prover's share of the Poly1305 `r` or of the X25519 output.
+//!
+//! **What a malicious prover can do.** It can garble any function `f'` of the notary's inputs
+//! (and feed any input labels), so during the session every bit it receives may be an arbitrary
+//! function of the notary's key share: it *can* learn the handshake secret, and hence every
+//! session key including `SATS_0`, **before the response is committed** (`F_GP2PC` gives a
+//! corrupted `P` the outputs of `f'`). It can then forge server records. That gains no receipt:
+//! each bit it received is one the notary also holds (in the clear, or under a committed pad), and
+//! the notary signs only after the proof shows every such bit equals the stage circuits' value on
+//! the prover's committed inputs, the notary's own inputs and the carried state; a substituted
+//! function fails that with probability `1 - (t + 3) / 2^128`. Its other deviations (wrong input
+//! labels, a wrong pad, a false `d_i`, `U`, `V` or opening digest) fail the same check, and the
+//! tests in this module and in `tests/asymmetric.rs` show each one refused.
+//!
+//! So this engine gives **no forged receipt** but **not peek resistance**: a prover that learns
+//! the keys early can read the response and walk away, indistinguishable from a dropped
+//! connection, and retry with a new session. The authenticated engine ([`crate::garble`]) gives
+//! both. Receipts carry the engine identity so a verifier can refuse asymmetric receipts where it
+//! needs the anti-reroll property.
+//!
+//! **When the notary signs.** Only if, in this order: (a) the hellos bind the joint key share and
+//! the server flight verifies under the notary's own policy with the opened `SHTS` (shared session
+//! code); (b) the statement matches the notary's own view (group, suite, certificate digest, its
+//! request commitment over the records it decoded, its response commitment, fixed before it
+//! revealed anything); (c) after it revealed its inputs, the QuickSilver proof of every stage
+//! verifies. No statement is signed twice and nothing is revealed twice.
+
+use crate::abit::{pack_bits, unpack_bits, AuthBits};
+use crate::circuit::{Bit, Circuit, Gate, Source};
+use crate::error::{cheat, Check, MpcError, Result};
+use crate::garble::{Handle, Output, Stage, StageResult};
+use crate::halfgates;
+use crate::party::Party;
+use crate::quicksilver::{PBit, Prover, Verifier, MASK_BITS};
+use pqtlsn_crypto::ct::{ct_eq, mask128};
+use pqtlsn_crypto::keccak::Sponge;
+use zeroize::Zeroize;
+
+/// The garbler and prover.
+pub const PROVER: usize = 0;
+/// The evaluator and verifier.
+pub const NOTARY: usize = 1;
+
+/// A deliberate deviation, for tests that show the honest side refusing.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum GtpFault {
+    #[default]
+    None,
+    /// (Prover) garble the first AND gate as `a & !b`: a different function.
+    WrongFunction,
+    /// (Prover) send the label of the flipped value for its first input wire, while committing
+    /// to the true value.
+    WrongInput,
+    /// (Prover) commit to the flipped pad of its first prover-only output wire.
+    WrongPad,
+    /// (Prover) send a stage id for other public data.
+    StageId,
+    /// (Prover) flip the first QuickSilver `d_i`.
+    ProofD,
+    /// (Prover) flip a bit of `U`.
+    ProofU,
+    /// (Prover) flip a bit of the opening digest.
+    ProofOpening,
+    /// (Notary) return a flipped first output bit to the prover.
+    NotaryWrongOutput,
+    /// (Notary) reveal its first input bit flipped.
+    NotaryWrongReveal,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Phase {
+    /// Stages may run.
+    Session,
+    /// The notary's inputs were opened; no stage may run.
+    Revealed,
+    /// The proof verified.
+    Proven,
+}
+
+/// Who receives an output.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Vis {
+    Both,
+    Notary,
+    Prover,
+    Nobody,
+}
+
+fn vis(o: &Output) -> Vis {
+    match (o.to.contains(&PROVER), o.to.contains(&NOTARY)) {
+        (true, true) => Vis::Both,
+        (false, true) => Vis::Notary,
+        (true, false) => Vis::Prover,
+        (false, false) => Vis::Nobody,
+    }
+}
+
+fn wires(o: &Output) -> impl Iterator<Item = usize> + '_ {
+    o.bits.iter().filter_map(|b| if let Bit::Wire(w) = b { Some(*w as usize) } else { None })
+}
+
+/// Wires the prover alone receives, in output order: each gets a committed pad.
+fn prover_only(outputs: &[Output]) -> Vec<usize> {
+    outputs.iter().filter(|o| vis(o) == Vis::Prover).flat_map(wires).collect()
+}
+
+/// Random authenticated bits one stage draws from the pool: the notary's inputs, the prover's
+/// commitments (inputs and pads), and one per AND gate for the proof.
+#[must_use]
+pub fn abits_for(stage: &Stage) -> usize {
+    let c = &stage.circuit;
+    c.inputs_of(PROVER) + c.inputs_of(NOTARY) + prover_only(&stage.outputs).len() + c.ands
+}
+
+/// What a stage leaves for the proof.
+struct Record {
+    circuit: Circuit,
+    carried: Vec<Handle>,
+    outputs: Vec<Output>,
+    keep: Vec<Bit>,
+    /// Notary: its private inputs (revealed later). Prover: unused.
+    inputs: Vec<u8>,
+    /// Prover: the committed bits (its inputs, then the pads).
+    commit_bits: Vec<u8>,
+    /// Prover: their MACs under `Delta_1`. Notary: its keys.
+    commit_macs: Vec<u128>,
+    /// Notary: the value it holds for each wire it decoded, in output order (the masked value for
+    /// prover-only wires).
+    seen: Vec<u8>,
+    /// Prover: zero-labels of the notary's input wires. Notary: its active labels for them.
+    notary_labels: Vec<u128>,
+}
+
+impl Drop for Record {
+    fn drop(&mut self) {
+        self.inputs.zeroize();
+        self.commit_bits.zeroize();
+        self.commit_macs.zeroize();
+        self.notary_labels.zeroize();
+    }
+}
+
+/// One party's state of the asymmetric engine.
+pub struct Gtp {
+    /// Session wires: zero-labels at the prover, active labels at the notary.
+    labels: Vec<u128>,
+    /// Next unused half-gates index.
+    counter: u64,
+    records: Vec<Record>,
+    phase: Phase,
+    pub fault: GtpFault,
+    /// The stage (counted from zero) at which a stage-level fault applies.
+    pub fault_stage: usize,
+}
+
+impl Default for Gtp {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for Gtp {
+    fn drop(&mut self) {
+        self.labels.zeroize();
+    }
+}
+
+/// `c` with its first AND gate computing `a & !b` (an inserted NOT on a fresh last wire).
+fn with_first_and_negated(c: &Circuit) -> Circuit {
+    let mut c2 = c.clone();
+    let fresh = c2.wires;
+    c2.wires += 1;
+    if let Some(i) = c2.gates.iter().position(|g| matches!(g, Gate::And { .. })) {
+        let Gate::And { a, b, out } = c2.gates[i] else { unreachable!() };
+        c2.gates[i] = Gate::And { a, b: fresh, out };
+        c2.gates.insert(i, Gate::Inv { a: b, out: fresh });
+    }
+    c2
+}
+
+fn label_digest(labels: impl Iterator<Item = u128>) -> [u8; 32] {
+    let mut h = Sponge::new(136, 0x06);
+    h.absorb(b"pqtlsn/gtp/labels");
+    for l in labels {
+        h.absorb(&l.to_le_bytes());
+    }
+    let mut d = [0u8; 32];
+    h.squeeze(&mut d);
+    d
+}
+
+impl Gtp {
+    #[must_use]
+    pub fn new() -> Self {
+        Self { labels: Vec::new(), counter: 0, records: Vec::new(), phase: Phase::Session, fault: GtpFault::None, fault_stage: 0 }
+    }
+
+    /// Whether the reveal-and-prove phase completed with an accepted proof.
+    #[must_use]
+    pub fn proven(&self) -> bool {
+        self.phase == Phase::Proven
+    }
+
+    /// Whether the notary's inputs have been opened.
+    #[must_use]
+    pub fn revealed(&self) -> bool {
+        self.phase != Phase::Session
+    }
+
+    /// AND gates the proof will cover so far.
+    #[must_use]
+    pub fn proof_ands(&self) -> usize {
+        self.records.iter().map(|r| r.circuit.ands).sum()
+    }
+
+    fn fault_here(&self, f: GtpFault) -> bool {
+        self.fault == f && self.fault_stage == self.records.len()
+    }
+
+    /// Evaluate `stage`: the prover garbles, the notary evaluates. `my_inputs` are this party's
+    /// private input bits (one per byte) in the circuit's declaration order.
+    pub fn run_stage(&mut self, party: &mut Party, stage: &Stage, my_inputs: &[u8]) -> Result<StageResult> {
+        let me = party.me();
+        if party.n() != 2 {
+            return Err(MpcError::Protocol("the asymmetric engine runs between a prover and one notary"));
+        }
+        if self.phase != Phase::Session {
+            return Err(MpcError::Protocol("the notary's inputs were already revealed"));
+        }
+        let c = &stage.circuit;
+        let nw = c.wires as usize;
+        if my_inputs.len() != c.inputs_of(me) || stage.carried.len() != c.carried() {
+            return Err(MpcError::Protocol("stage inputs do not match the circuit"));
+        }
+        if stage.carried.iter().any(|h| *h as usize >= self.labels.len()) {
+            return Err(MpcError::Protocol("unknown session wire"));
+        }
+        let (np, nv) = (c.inputs_of(PROVER), c.inputs_of(NOTARY));
+        let p_only = prover_only(&stage.outputs);
+        let n_commit = np + p_only.len();
+        party.ensure_abits(nv + n_commit)?;
+        let vrows = party.pre.pool.take(nv);
+        let crows = party.pre.pool.take(n_commit);
+        let delta = party.pre.delta;
+        let base = self.counter;
+        self.counter += c.ands as u64;
+        let notary_wires: Vec<usize> =
+            stage.outputs.iter().filter(|o| matches!(vis(o), Vis::Both | Vis::Notary)).flat_map(wires).collect();
+        let to_prover: Vec<(usize, bool)> = stage
+            .outputs
+            .iter()
+            .filter(|o| matches!(vis(o), Vis::Both | Vis::Prover))
+            .flat_map(|o| {
+                let both = vis(o) == Vis::Both;
+                wires(o).map(move |w| (w, both))
+            })
+            .collect();
+
+        // ---- Round 1: the notary derandomises its input OTs. ----
+        let e_v: Vec<u8> = if nv == 0 {
+            Vec::new()
+        } else if me == NOTARY {
+            let e: Vec<u8> = my_inputs.iter().zip(&vrows.bits).map(|(y, r)| (y & 1) ^ r).collect();
+            party.net.send(PROVER, pack_bits(&e))?;
+            e
+        } else {
+            unpack_bits(&party.net.recv(NOTARY)?, nv)?
+        };
+
+        let mut record = Record {
+            circuit: c.clone(),
+            carried: stage.carried.clone(),
+            outputs: stage.outputs.clone(),
+            keep: stage.keep.clone(),
+            inputs: Vec::new(),
+            commit_bits: Vec::new(),
+            commit_macs: Vec::new(),
+            seen: Vec::new(),
+            notary_labels: Vec::with_capacity(nv),
+        };
+        let mut results: Vec<Option<Vec<u8>>> = Vec::with_capacity(stage.outputs.len());
+        let mut kept = Vec::with_capacity(stage.keep.len());
+
+        if me == PROVER {
+            // ---- Round 2: garble. ----
+            let mut label0 = vec![0u128; nw];
+            let (mut kv, mut kc) = (0usize, 0usize);
+            for (w, src) in halfgates::input_wires(c) {
+                match src {
+                    Source::Party(PROVER) => label0[w] = party.prg.next_u128(),
+                    Source::Party(_) => {
+                        label0[w] = vrows.key(kv, NOTARY) ^ (delta & mask128(e_v[kv] == 1));
+                        record.notary_labels.push(label0[w]);
+                        kv += 1;
+                    }
+                    Source::Carried => {
+                        label0[w] = self.labels[stage.carried[kc] as usize];
+                        kc += 1;
+                    }
+                }
+            }
+            let tables = if self.fault_here(GtpFault::WrongFunction) {
+                let c2 = with_first_and_negated(c);
+                label0.push(0);
+                let t = halfgates::garble(&c2, delta, &mut label0, base);
+                label0.truncate(nw);
+                t
+            } else {
+                halfgates::garble(c, delta, &mut label0, base)
+            };
+            let mut committed: Vec<u8> = my_inputs.iter().map(|x| x & 1).collect();
+            committed.extend(p_only.iter().map(|w| (label0[*w] & 1) as u8));
+            if self.fault_here(GtpFault::WrongPad) && np < committed.len() {
+                committed[np] ^= 1;
+            }
+            let e_c: Vec<u8> = committed.iter().zip(&crows.bits).map(|(x, r)| x ^ r).collect();
+            let mut msg = Vec::with_capacity(32 + n_commit.div_ceil(8) + 16 * (np + tables.len()) + notary_wires.len().div_ceil(8));
+            msg.extend_from_slice(&stage.id);
+            if self.fault_here(GtpFault::StageId) {
+                msg[0] ^= 1;
+            }
+            msg.extend_from_slice(&pack_bits(&e_c));
+            let mut kp = 0usize;
+            for (w, src) in halfgates::input_wires(c) {
+                if src == Source::Party(PROVER) {
+                    let mut x = my_inputs[kp] & 1;
+                    if kp == 0 && self.fault_here(GtpFault::WrongInput) {
+                        x ^= 1;
+                    }
+                    msg.extend_from_slice(&(label0[w] ^ (delta & mask128(x == 1))).to_le_bytes());
+                    kp += 1;
+                }
+            }
+            for t in &tables {
+                msg.extend_from_slice(&t.to_le_bytes());
+            }
+            let decode: Vec<u8> = notary_wires.iter().map(|w| (label0[*w] & 1) as u8).collect();
+            msg.extend_from_slice(&pack_bits(&decode));
+            party.net.send(NOTARY, msg)?;
+            record.commit_macs = (0..n_commit).map(|i| crows.mac(i, NOTARY)).collect();
+            record.commit_bits = committed;
+
+            // ---- Round 3: values the notary returns, proved by its labels. ----
+            let mut got: Vec<u8> = Vec::new();
+            if !to_prover.is_empty() {
+                let msg = party.net.recv(NOTARY)?;
+                if msg.len() != to_prover.len().div_ceil(8) + 32 {
+                    return Err(MpcError::Malformed("outputs to the prover"));
+                }
+                let vals = unpack_bits(&msg[..msg.len() - 32], to_prover.len())?;
+                got = to_prover.iter().zip(&vals).map(|((w, both), v)| if *both { *v } else { v ^ (label0[*w] & 1) as u8 }).collect();
+                let expect = label_digest(to_prover.iter().zip(&got).map(|((w, _), z)| label0[*w] ^ (delta & mask128(*z == 1))));
+                if !ct_eq(&expect, &msg[msg.len() - 32..]) {
+                    return cheat(Check::Label, NOTARY);
+                }
+            }
+            let mut k = 0usize;
+            for o in &stage.outputs {
+                if !matches!(vis(o), Vis::Both | Vis::Prover) {
+                    results.push(None);
+                    continue;
+                }
+                let bits: Vec<u8> = o
+                    .bits
+                    .iter()
+                    .map(|b| match b {
+                        Bit::Const(v) => u8::from(*v),
+                        Bit::Wire(_) => {
+                            k += 1;
+                            got[k - 1]
+                        }
+                    })
+                    .collect();
+                results.push(Some(bits));
+            }
+            for b in &stage.keep {
+                kept.push(self.labels.len() as Handle);
+                self.labels.push(match *b {
+                    Bit::Wire(w) => label0[w as usize],
+                    Bit::Const(v) => delta & mask128(v),
+                });
+            }
+            label0.zeroize();
+        } else {
+            // ---- Round 2: evaluate. ----
+            let msg = party.net.recv(PROVER)?;
+            let want = 32 + n_commit.div_ceil(8) + 16 * (np + halfgates::BLOCKS_PER_AND * c.ands) + notary_wires.len().div_ceil(8);
+            if msg.len() != want {
+                return Err(MpcError::Malformed("garbled stage"));
+            }
+            if !ct_eq(&msg[..32], &stage.id) {
+                return cheat(Check::PublicInput, PROVER);
+            }
+            let mut at = 32;
+            let e_c = unpack_bits(&msg[at..at + n_commit.div_ceil(8)], n_commit)?;
+            at += n_commit.div_ceil(8);
+            record.commit_macs = (0..n_commit).map(|i| crows.key(i, PROVER) ^ (delta & mask128(e_c[i] == 1))).collect();
+            let block = |i: usize| u128::from_le_bytes(msg[i..i + 16].try_into().unwrap());
+            let mut act = vec![0u128; nw];
+            let (mut kv, mut kc) = (0usize, 0usize);
+            for (w, src) in halfgates::input_wires(c) {
+                match src {
+                    Source::Party(PROVER) => {
+                        act[w] = block(at);
+                        at += 16;
+                    }
+                    Source::Party(_) => {
+                        act[w] = vrows.mac(kv, PROVER);
+                        record.notary_labels.push(act[w]);
+                        kv += 1;
+                    }
+                    Source::Carried => {
+                        act[w] = self.labels[stage.carried[kc] as usize];
+                        kc += 1;
+                    }
+                }
+            }
+            let tables: Vec<u128> = (0..halfgates::BLOCKS_PER_AND * c.ands).map(|i| block(at + 16 * i)).collect();
+            at += 16 * tables.len();
+            let decode = unpack_bits(&msg[at..], notary_wires.len())?;
+            halfgates::evaluate(c, &mut act, &tables, base);
+            let mut value = vec![0u8; nw];
+            for (w, d) in notary_wires.iter().zip(&decode) {
+                value[*w] = (act[*w] & 1) as u8 ^ d;
+            }
+            for o in &stage.outputs {
+                match vis(o) {
+                    Vis::Both | Vis::Notary => record.seen.extend(wires(o).map(|w| value[w])),
+                    Vis::Prover => record.seen.extend(wires(o).map(|w| (act[w] & 1) as u8)),
+                    Vis::Nobody => {}
+                }
+            }
+            // ---- Round 3: return the prover's values with the labels' digest. ----
+            if !to_prover.is_empty() {
+                let mut vals: Vec<u8> =
+                    to_prover.iter().map(|(w, both)| if *both { value[*w] } else { (act[*w] & 1) as u8 }).collect();
+                if self.fault_here(GtpFault::NotaryWrongOutput) {
+                    vals[0] ^= 1;
+                }
+                let mut out = pack_bits(&vals);
+                out.extend_from_slice(&label_digest(to_prover.iter().map(|(w, _)| act[*w])));
+                party.net.send(PROVER, out)?;
+            }
+            for o in &stage.outputs {
+                if !matches!(vis(o), Vis::Both | Vis::Notary) {
+                    results.push(None);
+                    continue;
+                }
+                results.push(Some(
+                    o.bits.iter().map(|b| match b {
+                        Bit::Const(v) => u8::from(*v),
+                        Bit::Wire(w) => value[*w as usize],
+                    }).collect(),
+                ));
+            }
+            record.inputs = my_inputs.iter().map(|y| y & 1).collect();
+            for b in &stage.keep {
+                kept.push(self.labels.len() as Handle);
+                self.labels.push(match *b {
+                    Bit::Wire(w) => act[w as usize],
+                    Bit::Const(_) => 0,
+                });
+            }
+            act.zeroize();
+            value.zeroize();
+        }
+        self.records.push(record);
+        Ok(StageResult { outputs: results, kept })
+    }
+
+    /// The pool rows the proof consumes: one per AND gate of every stage, then the VOPE mask.
+    fn proof_rows(&self, party: &mut Party) -> Result<AuthBits> {
+        let need = self.proof_ands() + MASK_BITS;
+        party.ensure_abits(need)?;
+        Ok(party.pre.pool.take(need))
+    }
+
+    /// Notary: if `accept`, open every stage input to the prover and verify its proof. Returns
+    /// whether a proof was run (and verified); an invalid proof is an error. Call only once the
+    /// response commitment is fixed.
+    pub fn notary_reveal_and_verify(&mut self, party: &mut Party, accept: bool) -> Result<bool> {
+        if !accept || self.phase != Phase::Session {
+            party.net.send(PROVER, Vec::new())?;
+            return Ok(self.proven() && accept);
+        }
+        self.phase = Phase::Revealed;
+        let mut y: Vec<u8> = self.records.iter().flat_map(|r| r.inputs.iter().copied()).collect();
+        let tau = label_digest(self.records.iter().flat_map(|r| r.notary_labels.iter().copied()));
+        if self.fault == GtpFault::NotaryWrongReveal && !y.is_empty() {
+            y[0] ^= 1;
+        }
+        let mut msg = pack_bits(&y);
+        msg.extend_from_slice(&tau);
+        party.net.send(PROVER, msg)?;
+        y.zeroize();
+
+        let rows = self.proof_rows(party)?;
+        let total = self.proof_ands();
+        let dmsg = party.net.recv(PROVER)?;
+        let d = unpack_bits(&dmsg, total)?;
+        let delta = party.pre.delta;
+        let mut verifier = Verifier::new(delta);
+        let mut state: Vec<u128> = Vec::new();
+        let mut at = 0usize;
+        for r in &self.records {
+            let c = &r.circuit;
+            let (mut kp, mut kv, mut kc) = (0usize, 0usize, 0usize);
+            let inputs: Vec<u128> = c
+                .inputs
+                .iter()
+                .map(|(_, s)| match s {
+                    Source::Party(PROVER) => {
+                        kp += 1;
+                        r.commit_macs[kp - 1]
+                    }
+                    Source::Party(_) => {
+                        kv += 1;
+                        verifier.constant(r.inputs[kv - 1] == 1)
+                    }
+                    Source::Carried => {
+                        kc += 1;
+                        state[r.carried[kc - 1] as usize]
+                    }
+                })
+                .collect();
+            let vole: Vec<u128> = (at..at + c.ands).map(|i| rows.key(i, PROVER)).collect();
+            let keys = verifier.circuit(c, &inputs, &vole, &d[at..at + c.ands]);
+            at += c.ands;
+            let (mut s, mut pad) = (0usize, kp);
+            for o in &r.outputs {
+                let v = vis(o);
+                for w in wires(o) {
+                    match v {
+                        Vis::Both | Vis::Notary => verifier.open(keys[w], r.seen[s] == 1),
+                        Vis::Prover => {
+                            verifier.open(keys[w] ^ r.commit_macs[pad], r.seen[s] == 1);
+                            pad += 1;
+                        }
+                        Vis::Nobody => continue,
+                    }
+                    s += 1;
+                }
+            }
+            for b in &r.keep {
+                state.push(match *b {
+                    Bit::Wire(w) => keys[w as usize],
+                    Bit::Const(v) => verifier.constant(v),
+                });
+            }
+        }
+        let chi = party.prg.next_u128();
+        party.net.send(PROVER, chi.to_le_bytes().to_vec())?;
+        let ans = party.net.recv(PROVER)?;
+        if ans.len() != 64 {
+            return Err(MpcError::Malformed("proof answer"));
+        }
+        let u = u128::from_le_bytes(ans[..16].try_into().unwrap());
+        let v = u128::from_le_bytes(ans[16..32].try_into().unwrap());
+        let opened: [u8; 32] = ans[32..].try_into().unwrap();
+        let mask: Vec<u128> = (total..total + MASK_BITS).map(|i| rows.key(i, PROVER)).collect();
+        if !verifier.check(chi, &mask, u, v, &opened) {
+            return cheat(Check::Proof, PROVER);
+        }
+        self.phase = Phase::Proven;
+        Ok(true)
+    }
+
+    /// Prover: receive the notary's inputs, check them against its labels, and prove every value
+    /// the notary decoded. Returns `false` if the notary declined the statement.
+    pub fn prover_prove(&mut self, party: &mut Party) -> Result<bool> {
+        let msg = party.net.recv(NOTARY)?;
+        if msg.is_empty() {
+            return Ok(false);
+        }
+        if self.phase != Phase::Session {
+            return Err(MpcError::Protocol("the notary's inputs were already revealed"));
+        }
+        let nv: usize = self.records.iter().map(|r| r.notary_labels.len()).sum();
+        if msg.len() != nv.div_ceil(8) + 32 {
+            return Err(MpcError::Malformed("revealed notary inputs"));
+        }
+        let y = unpack_bits(&msg[..msg.len() - 32], nv)?;
+        let delta = party.pre.delta;
+        let tau = label_digest(
+            self.records.iter().flat_map(|r| r.notary_labels.iter().copied()).zip(&y).map(|(l, b)| l ^ (delta & mask128(*b == 1))),
+        );
+        if !ct_eq(&tau, &msg[msg.len() - 32..]) {
+            return cheat(Check::Label, NOTARY);
+        }
+        self.phase = Phase::Revealed;
+
+        let rows = self.proof_rows(party)?;
+        let total = self.proof_ands();
+        let mut prover = Prover::new();
+        let mut d: Vec<u8> = Vec::with_capacity(total);
+        let mut state: Vec<PBit> = Vec::new();
+        let (mut at, mut yk) = (0usize, 0usize);
+        for r in &self.records {
+            let c = &r.circuit;
+            let (mut kp, mut kc) = (0usize, 0usize);
+            let inputs: Vec<PBit> = c
+                .inputs
+                .iter()
+                .map(|(_, s)| match s {
+                    Source::Party(PROVER) => {
+                        kp += 1;
+                        PBit { bit: r.commit_bits[kp - 1], mac: r.commit_macs[kp - 1] }
+                    }
+                    Source::Party(_) => {
+                        yk += 1;
+                        PBit::constant(y[yk - 1] == 1)
+                    }
+                    Source::Carried => {
+                        kc += 1;
+                        state[r.carried[kc - 1] as usize]
+                    }
+                })
+                .collect();
+            let vole: Vec<PBit> = (at..at + c.ands).map(|i| PBit { bit: rows.bits[i], mac: rows.mac(i, NOTARY) }).collect();
+            let w = prover.circuit(c, &inputs, &vole, &mut d);
+            at += c.ands;
+            let mut pad = kp;
+            for o in &r.outputs {
+                let v = vis(o);
+                for x in wires(o) {
+                    match v {
+                        Vis::Both | Vis::Notary => prover.open(w[x]),
+                        Vis::Prover => {
+                            let p = PBit { bit: r.commit_bits[pad], mac: r.commit_macs[pad] };
+                            prover.open(PBit { bit: w[x].bit ^ p.bit, mac: w[x].mac ^ p.mac });
+                            pad += 1;
+                        }
+                        Vis::Nobody => {}
+                    }
+                }
+            }
+            for b in &r.keep {
+                state.push(match *b {
+                    Bit::Wire(x) => w[x as usize],
+                    Bit::Const(v) => PBit::constant(v),
+                });
+            }
+        }
+        if self.fault == GtpFault::ProofD && !d.is_empty() {
+            d[0] ^= 1;
+        }
+        party.net.send(NOTARY, pack_bits(&d))?;
+        let chi_msg = party.net.recv(NOTARY)?;
+        let chi = u128::from_le_bytes(chi_msg.as_slice().try_into().map_err(|_| MpcError::Malformed("challenge"))?);
+        let mask: Vec<PBit> = (total..total + MASK_BITS).map(|i| PBit { bit: rows.bits[i], mac: rows.mac(i, NOTARY) }).collect();
+        let (mut u, v, mut opened) = prover.finish(chi, &mask);
+        if self.fault == GtpFault::ProofU {
+            u ^= 1;
+        }
+        if self.fault == GtpFault::ProofOpening {
+            opened[0] ^= 1;
+        }
+        let mut ans = u.to_le_bytes().to_vec();
+        ans.extend_from_slice(&v.to_le_bytes());
+        ans.extend_from_slice(&opened);
+        party.net.send(NOTARY, ans)?;
+        self.phase = Phase::Proven;
+        Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::circuit::{bits_to_bytes, bytes_to_bits, Builder};
+    use crate::party::{all_ok, local_parties, run_all, AsParty};
+
+    struct Two {
+        party: Party,
+        gtp: Gtp,
+    }
+
+    impl AsParty for Two {
+        fn party(&mut self) -> &mut Party {
+            &mut self.party
+        }
+    }
+
+    const A: u8 = 0b1011_0110;
+    const B: u8 = 0b0110_0101; // s = A ^ B = 0b1101_0011: s_0 = 1
+
+    /// Stage 0: prover input `a`, notary input `b`, `s = a ^ b` kept with a constant; the notary
+    /// alone gets `a & b`; both get `!(s_0 & s_1)` and a constant.
+    /// Stage 1: carried `s` and the constant; prover input `z` (honestly zero); the prover alone
+    /// gets `s & z` (its first AND gate); both get `(s_0 ^ 1) & s_1`; the notary alone `s_2 & s_3`.
+    fn stages() -> [Stage; 2] {
+        let mut b = Builder::new();
+        let a = b.inputs(PROVER, 8);
+        let y = b.inputs(NOTARY, 8);
+        let s = b.xor_many(&a, &y);
+        let ab: Vec<Bit> = a.iter().zip(&y).map(|(x, z)| b.and(*x, *z)).collect();
+        let t = b.and(s[0], s[1]);
+        let nt = b.not(t);
+        let mut keep = s.clone();
+        keep.push(Bit::ONE);
+        let s0 = Stage {
+            id: [10; 32],
+            circuit: b.finish(),
+            carried: vec![],
+            outputs: vec![Output { bits: ab, to: vec![NOTARY] }, Output { bits: vec![nt, Bit::ONE], to: vec![PROVER, NOTARY] }],
+            keep,
+        };
+        let mut b = Builder::new();
+        let s = b.carried(8);
+        let one = b.carried(1)[0];
+        let z = b.inputs(PROVER, 8);
+        let mut o: Vec<Bit> = s.iter().zip(&z).map(|(x, y)| b.and(*x, *y)).collect();
+        o.push(Bit::ZERO);
+        let f = b.xor(s[0], one);
+        let both = b.and(f, s[1]);
+        let nota = b.and(s[2], s[3]);
+        let s1 = Stage {
+            id: [11; 32],
+            circuit: b.finish(),
+            carried: (0..9).collect(),
+            outputs: vec![
+                Output { bits: o, to: vec![PROVER] },
+                Output { bits: vec![both], to: vec![PROVER, NOTARY] },
+                Output { bits: vec![nota], to: vec![NOTARY] },
+            ],
+            keep: vec![],
+        };
+        [s0, s1]
+    }
+
+    fn bits(x: u8) -> Vec<u8> {
+        bytes_to_bits(&[x]).into_iter().map(u8::from).collect()
+    }
+
+    fn byte(v: &[u8]) -> u8 {
+        bits_to_bytes(&v[..8].iter().map(|b| *b == 1).collect::<Vec<_>>())[0]
+    }
+
+    fn pair() -> Vec<Two> {
+        let (parties, _) = local_parties(2);
+        let mut ps: Vec<Two> = parties.into_iter().map(|party| Two { party, gtp: Gtp::new() }).collect();
+        all_ok(run_all(&mut ps, |p| p.party.setup_ot())).unwrap();
+        ps
+    }
+
+    /// Run both stages; returns each party's stage results.
+    fn session(ps: &mut [Two], stages: &[Stage; 2]) -> Result<Vec<[StageResult; 2]>> {
+        all_ok(run_all(ps, |p| {
+            let me = p.party.me();
+            let r0 = p.gtp.run_stage(&mut p.party, &stages[0], &bits(if me == PROVER { A } else { B }))?;
+            let r1 = p.gtp.run_stage(&mut p.party, &stages[1], &if me == PROVER { bits(0) } else { vec![] })?;
+            Ok([r0, r1])
+        }))
+    }
+
+    fn prove(ps: &mut [Two]) -> Vec<Result<bool>> {
+        run_all(ps, |p| {
+            if p.party.me() == PROVER {
+                p.gtp.prover_prove(&mut p.party)
+            } else {
+                p.gtp.notary_reveal_and_verify(&mut p.party, true)
+            }
+        })
+    }
+
+    #[test]
+    fn honest_stages_match_the_authenticated_engine_and_the_proof_verifies() {
+        let st = stages();
+        let mut ps = pair();
+        let r = session(&mut ps, &st).unwrap();
+        let s = A ^ B;
+        let bit = |i: u8| (s >> i) & 1;
+        // Stage 0: the notary gets a & b, both get !(s0 & s1) and the constant.
+        assert_eq!(r[NOTARY][0].outputs[0].as_deref().map(byte), Some(A & B));
+        assert!(r[PROVER][0].outputs[0].is_none());
+        for p in [PROVER, NOTARY] {
+            assert_eq!(r[p][0].outputs[1], Some(vec![1 ^ (bit(0) & bit(1)), 1]));
+            assert_eq!(r[p][1].outputs[1], Some(vec![(bit(0) ^ 1) & bit(1)]));
+        }
+        // Stage 1: z = 0 hides s from the prover; the notary alone gets s2 & s3.
+        assert_eq!(r[PROVER][1].outputs[0], Some(vec![0; 9]));
+        assert!(r[NOTARY][1].outputs[0].is_none());
+        assert_eq!(r[NOTARY][1].outputs[2], Some(vec![bit(2) & bit(3)]));
+        assert!(r[PROVER][1].outputs[2].is_none());
+
+        // The authenticated engine on the same stages and inputs gives the same outputs.
+        let (mut auth, _) = local_parties(2);
+        all_ok(run_all(&mut auth, Party::setup_ot)).unwrap();
+        // Its party 0 evaluates and party 1 garbles; outputs follow the same `to` lists.
+        let ra = all_ok(run_all(&mut auth, |p| {
+            let me = p.me();
+            let r0 = p.run_stage(&st[0], &bits(if me == PROVER { A } else { B }))?;
+            let r1 = p.run_stage(&st[1], &if me == PROVER { bits(0) } else { vec![] })?;
+            Ok([r0, r1])
+        }))
+        .unwrap();
+        for p in [PROVER, NOTARY] {
+            for j in 0..2 {
+                assert_eq!(r[p][j].outputs, ra[p][j].outputs, "party {p} stage {j}");
+            }
+        }
+
+        let v = prove(&mut ps);
+        assert_eq!(v, vec![Ok(true), Ok(true)]);
+        assert!(ps[NOTARY].gtp.proven());
+        // Nothing runs, and nothing is revealed, a second time.
+        let again = run_all(&mut ps, |p| p.gtp.run_stage(&mut p.party, &st[1], &[]));
+        assert!(again.iter().all(Result::is_err));
+    }
+
+    /// A prover deviation in stage 1 that lets it read the secret `s_0` (honestly hidden by
+    /// `z = 0`): it learns it during the session, and the proof is then refused.
+    fn prover_cheat_leaks_then_fails(fault: GtpFault) {
+        let st = stages();
+        let mut ps = pair();
+        ps[PROVER].gtp.fault = fault;
+        ps[PROVER].gtp.fault_stage = 1;
+        let r = session(&mut ps, &st).unwrap();
+        let s0 = (A ^ B) & 1;
+        assert_eq!(s0, 1);
+        if fault != GtpFault::WrongPad {
+            assert_eq!(r[PROVER][1].outputs[0].as_ref().unwrap()[0], s0, "{fault:?}: the cheat reads s_0");
+        }
+        let v = prove(&mut ps);
+        assert_eq!(v[NOTARY], Err(MpcError::Cheat { check: Check::Proof, peer: Some(PROVER) }), "{fault:?}");
+        assert!(!ps[NOTARY].gtp.proven());
+    }
+
+    #[test]
+    fn a_prover_that_garbles_another_function_is_refused() {
+        prover_cheat_leaks_then_fails(GtpFault::WrongFunction);
+    }
+
+    #[test]
+    fn a_prover_that_feeds_other_inputs_than_it_committed_is_refused() {
+        prover_cheat_leaks_then_fails(GtpFault::WrongInput);
+    }
+
+    #[test]
+    fn a_prover_that_commits_a_wrong_pad_is_refused() {
+        prover_cheat_leaks_then_fails(GtpFault::WrongPad);
+    }
+
+    #[test]
+    fn a_prover_that_lies_in_the_proof_is_refused() {
+        for fault in [GtpFault::ProofD, GtpFault::ProofU, GtpFault::ProofOpening] {
+            let st = stages();
+            let mut ps = pair();
+            ps[PROVER].gtp.fault = fault;
+            session(&mut ps, &st).unwrap();
+            let v = prove(&mut ps);
+            assert_eq!(v[NOTARY], Err(MpcError::Cheat { check: Check::Proof, peer: Some(PROVER) }), "{fault:?}");
+        }
+    }
+
+    #[test]
+    fn a_prover_with_other_public_data_is_refused_at_the_stage() {
+        let st = stages();
+        let mut ps = pair();
+        ps[PROVER].gtp.fault = GtpFault::StageId;
+        let r = run_all(&mut ps, |p| {
+            let me = p.party.me();
+            p.gtp.run_stage(&mut p.party, &st[0], &bits(if me == PROVER { A } else { B }))
+        });
+        assert_eq!(r[NOTARY].as_ref().err(), Some(&MpcError::Cheat { check: Check::PublicInput, peer: Some(PROVER) }));
+    }
+
+    #[test]
+    fn a_notary_that_alters_an_output_or_opens_a_wrong_share_is_refused() {
+        let st = stages();
+        let mut ps = pair();
+        ps[NOTARY].gtp.fault = GtpFault::NotaryWrongOutput;
+        let r = run_all(&mut ps, |p| {
+            let me = p.party.me();
+            p.gtp.run_stage(&mut p.party, &st[0], &bits(if me == PROVER { A } else { B }))
+        });
+        assert_eq!(r[PROVER].as_ref().err(), Some(&MpcError::Cheat { check: Check::Label, peer: Some(NOTARY) }));
+
+        let mut ps = pair();
+        ps[NOTARY].gtp.fault = GtpFault::NotaryWrongReveal;
+        session(&mut ps, &st).unwrap();
+        let v = prove(&mut ps);
+        assert_eq!(v[PROVER], Err(MpcError::Cheat { check: Check::Label, peer: Some(NOTARY) }));
+    }
+}

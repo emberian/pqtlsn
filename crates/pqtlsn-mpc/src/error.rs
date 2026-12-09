@@ -25,6 +25,8 @@ pub enum Check {
     ShareCommitment,
     /// The hellos the prover relayed are not a TLS 1.3 exchange of the joint key share.
     Transcript,
+    /// The prover's zero-knowledge proof of the asymmetric engine's garbled stages.
+    Proof,
 }
 
 /// Why a protocol step failed.
