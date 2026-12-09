@@ -6,7 +6,7 @@ use pqtlsn_crypto::rng::Prg;
 use pqtlsn_crypto::tls13::{CipherSuite, NamedGroup};
 use pqtlsn_mpc::circuit::{Circuit, Gate};
 use pqtlsn_mpc::halfgates;
-use pqtlsn_mpc::quicksilver::{PBit, Prover, Verifier, MASK_BITS};
+use pqtlsn_mpc::quicksilver::{commit_ands, PBit, Prover, Verifier, MASK_BITS};
 use pqtlsn_mpc::session::{handshake_stage, Config, Mode};
 use std::time::Instant;
 
@@ -17,6 +17,19 @@ static HEAP: PeakAlloc = PeakAlloc;
 
 fn ms(t: Instant) -> f64 {
     t.elapsed().as_secs_f64() * 1e3
+}
+
+/// Best of `n` timings in ms (the machine is shared; the minimum is the uncontended cost).
+fn best<T>(n: usize, mut f: impl FnMut() -> T) -> (f64, T) {
+    let mut out = None;
+    let mut m = f64::MAX;
+    for _ in 0..n {
+        let t = Instant::now();
+        let r = f();
+        m = m.min(ms(t));
+        out = Some(r);
+    }
+    (m, out.unwrap())
 }
 
 /// The largest number of wires whose value is still needed at some point of the gate order.
@@ -120,69 +133,72 @@ fn components() {
             ar4 / 1e6,
             pqtlsn_crypto::ot::aes_hash::hardware_accelerated()
         );
-        let delta = prg.next_u128() | 1;
-        let mut l0 = vec![0u128; c.wires as usize];
-        for (w, _) in &c.inputs {
-            l0[*w as usize] = prg.next_u128();
+        let t = Instant::now();
+        let (cc, _) = c.compile_slots(&kept);
+        println!("  compile_slots {:.0} ms: {} slots", ms(t), cc.wires);
+        for (name, c) in [("wire-indexed", c), ("slot-compiled", &cc)] {
+            let delta = prg.next_u128() | 1;
+            let h = pqtlsn_crypto::ot::aes_hash::GarbleHash::new(prg.next_u128());
+            let mut l0 = vec![0u128; c.wires as usize];
+            for (w, _) in &c.inputs {
+                l0[*w as usize] = prg.next_u128();
+            }
+            let (g_ms, tables) = best(7, || halfgates::garble(c, &h, delta, &mut l0.clone(), 0));
+            let _ = halfgates::garble(c, &h, delta, &mut l0, 0);
+            let mut act: Vec<u128> = vec![0; c.wires as usize];
+            let inputs: Vec<u8> = (0..c.inputs.len()).map(|_| u8::from(prg.next_bool())).collect();
+            for ((w, _), x) in c.inputs.iter().zip(&inputs) {
+                act[*w as usize] = l0[*w as usize] ^ if *x == 1 { delta } else { 0 };
+            }
+            let (e_ms, ()) = best(7, || halfgates::evaluate(c, &h, &mut act.clone(), &tables, 0));
+            println!(
+                "  {name}: garble {:.0} ms ({:.0} ns/AND), evaluate {:.0} ms ({:.0} ns/AND), tables {:.1} MB",
+                g_ms,
+                g_ms * 1e6 / c.ands as f64,
+                e_ms,
+                e_ms * 1e6 / c.ands as f64,
+                tables.len() as f64 * 16.0 / 1e6
+            );
+            let dz = prg.next_u128();
+            let mk = |prg: &mut Prg, k: usize| -> (Vec<PBit>, Vec<u128>) {
+                (0..k)
+                    .map(|_| {
+                        let b = u8::from(prg.next_bool());
+                        let key = prg.next_u128();
+                        (PBit { bit: b, mac: key ^ if b == 1 { dz } else { 0 } }, key)
+                    })
+                    .unzip()
+            };
+            let (pin, vin) = mk(&mut prg, c.inputs.len());
+            let (pv, vv) = mk(&mut prg, c.ands);
+            let (pm, vm) = mk(&mut prg, MASK_BITS);
+            let bits: Vec<u8> = pin.iter().map(|p| p.bit).collect();
+            let vb: Vec<u8> = pv.iter().map(|p| p.bit).collect();
+            let (p1, d) = best(5, || {
+                let mut d = Vec::new();
+                let _ = commit_ands(c, &bits, &vb, &mut d);
+                d
+            });
+            let chi = prg.next_u128();
+            let (p2, (u, vv2, o)) = best(5, || {
+                let mut p = Prover::new(chi);
+                let _w = p.circuit(c, &pin, &pv);
+                p.finish(&pm)
+            });
+            let (vt, ok) = best(5, || {
+                let mut v = Verifier::new(dz, chi);
+                let _k = v.circuit(c, &vin, &vv, &d);
+                v.check(&vm, u, vv2, &o)
+            });
+            println!(
+                "  {name}: prove pass 1 {:.0} ms, pass 2 {:.0} ms ({:.0} ns/AND); verify {:.0} ms ({:.0} ns/AND); ok {ok}",
+                p1,
+                p2,
+                (p1 + p2) * 1e6 / c.ands as f64,
+                vt,
+                vt * 1e6 / c.ands as f64
+            );
         }
-        let t = Instant::now();
-        let tables = halfgates::garble(c, delta, &mut l0, 0);
-        let g_ms = ms(t);
-        let mut act: Vec<u128> = vec![0; c.wires as usize];
-        let inputs: Vec<bool> = (0..c.inputs.len()).map(|_| prg.next_bool()).collect();
-        for ((w, _), x) in c.inputs.iter().zip(&inputs) {
-            act[*w as usize] = l0[*w as usize] ^ if *x { delta } else { 0 };
-        }
-        let t = Instant::now();
-        halfgates::evaluate(c, &mut act, &tables, 0);
-        let e_ms = ms(t);
-        println!(
-            "  garble {:.0} ms ({:.0} ns/AND), evaluate {:.0} ms ({:.0} ns/AND), tables {:.1} MB",
-            g_ms,
-            g_ms * 1e6 / c.ands as f64,
-            e_ms,
-            e_ms * 1e6 / c.ands as f64,
-            tables.len() as f64 * 16.0 / 1e6
-        );
-        // Proof.
-        let dz = prg.next_u128();
-        let mk = |prg: &mut Prg, k: usize| -> (Vec<PBit>, Vec<u128>) {
-            (0..k)
-                .map(|_| {
-                    let b = u8::from(prg.next_bool());
-                    let key = prg.next_u128();
-                    (PBit { bit: b, mac: key ^ if b == 1 { dz } else { 0 } }, key)
-                })
-                .unzip()
-        };
-        let (pin, vin) = mk(&mut prg, c.inputs.len());
-        let (pv, vv) = mk(&mut prg, c.ands);
-        let (pm, vm) = mk(&mut prg, MASK_BITS);
-        let t = Instant::now();
-        let mut p = Prover::new();
-        let mut d = Vec::new();
-        let _w = p.circuit(c, &pin, &pv, &mut d);
-        let p_ms = ms(t);
-        let t = Instant::now();
-        let mut v = Verifier::new(dz);
-        let _k = v.circuit(c, &vin, &vv, &d);
-        let v_ms = ms(t);
-        let chi = prg.next_u128();
-        let t = Instant::now();
-        let (u, vv2, o) = p.finish(chi, &pm);
-        let pf = ms(t);
-        let t = Instant::now();
-        let ok = v.check(chi, &vm, u, vv2, &o);
-        let vf = ms(t);
-        println!(
-            "  prove pass {:.0} ms ({:.0} ns/AND), verify pass {:.0} ms ({:.0} ns/AND), combine P {:.0} ms V {:.0} ms, ok {ok}",
-            p_ms,
-            p_ms * 1e6 / c.ands as f64,
-            v_ms,
-            v_ms * 1e6 / c.ands as f64,
-            pf,
-            vf
-        );
     }
 }
 
