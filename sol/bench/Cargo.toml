@@ -1,0 +1,20 @@
+[package]
+name = "pqtlsn-sol-bench"
+description = "Not deployed: measures the compute units of sol-pqtlsn's on-chain primitives one at a time under LiteSVM"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib", "lib"]
+
+[dependencies]
+pinocchio = { version = "0.12", default-features = false }
+pqtlsn-sol-wire = { path = "../../crates/pqtlsn-sol-wire" }
+pqtlsn-sbf-crypto = { path = "../../crates/pqtlsn-sbf-crypto" }
+pqtlsn-sol-extract = { path = "../../crates/pqtlsn-sol-extract" }
+pqtlsn-sol-program = { path = "../program", features = ["no-entrypoint"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("solana"))'] }

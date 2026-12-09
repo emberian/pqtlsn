@@ -1,0 +1,23 @@
+# The Solana side of sol-pqtlsn, a workspace of its own (as qsag's SBF crate is): the Solana SDK
+# crates its tests and client need stay out of the main workspace. The program links the main
+# workspace's no_std crates by path.
+[workspace]
+resolver = "2"
+members = ["program", "consumer", "client", "bench"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/emberian/pqtlsn"
+
+[profile.release]
+codegen-units = 1
+lto = "fat"
+overflow-checks = true
+
+# The host side signs Jorts keys (a million Keccak calls per key) and seals records in tests.
+[profile.dev.package.pqtlsn-crypto]
+opt-level = 3
+[profile.test.package.pqtlsn-crypto]
+opt-level = 3

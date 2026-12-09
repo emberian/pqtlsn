@@ -1,0 +1,96 @@
+//! A small blocking JSON-RPC client of a Solana validator: what the CLI needs and nothing more.
+
+use base64::Engine;
+use serde_json::{json, Value};
+use solana_address::Address;
+use std::time::{Duration, Instant};
+
+pub struct Rpc {
+    pub url: String,
+}
+
+pub type Res<T> = Result<T, String>;
+
+fn b58(a: &Address) -> String {
+    a.to_string()
+}
+
+impl Rpc {
+    pub fn new(url: &str) -> Self {
+        Self { url: url.to_string() }
+    }
+
+    pub fn call(&self, method: &str, params: Value) -> Res<Value> {
+        let body = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+        let resp: Value =
+            ureq::post(&self.url).send_json(body).map_err(|e| format!("{method}: {e}"))?.into_json().map_err(|e| format!("{method}: {e}"))?;
+        if let Some(err) = resp.get("error") {
+            return Err(format!("{method}: {err}"));
+        }
+        Ok(resp["result"].clone())
+    }
+
+    pub fn genesis_hash(&self) -> Res<[u8; 32]> {
+        let s = self.call("getGenesisHash", json!([]))?;
+        let a: Address = s.as_str().ok_or("genesis")?.parse().map_err(|_| "genesis base58")?;
+        Ok(a.to_bytes())
+    }
+
+    pub fn latest_blockhash(&self) -> Res<solana_message::Hash> {
+        let r = self.call("getLatestBlockhash", json!([{"commitment": "confirmed"}]))?;
+        r["value"]["blockhash"].as_str().ok_or("blockhash")?.parse().map_err(|_| "blockhash base58".to_string())
+    }
+
+    /// `(slot, unix_timestamp)` from the clock sysvar at confirmed commitment.
+    pub fn clock(&self) -> Res<(u64, i64)> {
+        let d = self.account(&Address::from_str_const("SysvarC1ock11111111111111111111111111111111"))?.ok_or("clock")?.1;
+        Ok((u64::from_le_bytes(d[0..8].try_into().unwrap()), i64::from_le_bytes(d[32..40].try_into().unwrap())))
+    }
+
+    /// `(owner, data)`.
+    pub fn account(&self, a: &Address) -> Res<Option<(Address, Vec<u8>)>> {
+        let r = self.call("getAccountInfo", json!([b58(a), {"encoding": "base64", "commitment": "confirmed"}]))?;
+        if r["value"].is_null() {
+            return Ok(None);
+        }
+        let owner: Address = r["value"]["owner"].as_str().ok_or("owner")?.parse().map_err(|_| "owner")?;
+        let data = base64::engine::general_purpose::STANDARD.decode(r["value"]["data"][0].as_str().ok_or("data")?).map_err(|e| e.to_string())?;
+        Ok(Some((owner, data)))
+    }
+
+    pub fn airdrop(&self, to: &Address, lamports: u64) -> Res<()> {
+        let sig = self.call("requestAirdrop", json!([b58(to), lamports]))?;
+        self.confirm(sig.as_str().ok_or("airdrop sig")?, "confirmed").map(|_| ())
+    }
+
+    /// Send a serialized transaction and wait for `commitment`; returns compute units consumed.
+    pub fn send(&self, tx: &[u8], commitment: &str) -> Res<u64> {
+        let b64 = base64::engine::general_purpose::STANDARD.encode(tx);
+        let sig = self.call("sendTransaction", json!([b64, {"encoding": "base64", "preflightCommitment": "confirmed"}]))?;
+        let sig = sig.as_str().ok_or("signature")?.to_string();
+        self.confirm(&sig, commitment)?;
+        let t = self.call("getTransaction", json!([sig, {"commitment": "confirmed", "maxSupportedTransactionVersion": 0, "encoding": "json"}]))?;
+        Ok(t["meta"]["computeUnitsConsumed"].as_u64().unwrap_or(0))
+    }
+
+    fn confirm(&self, sig: &str, commitment: &str) -> Res<()> {
+        let start = Instant::now();
+        loop {
+            let r = self.call("getSignatureStatuses", json!([[sig], {"searchTransactionHistory": true}]))?;
+            let st = &r["value"][0];
+            if !st.is_null() {
+                if !st["err"].is_null() {
+                    return Err(format!("transaction {sig} failed: {}", st["err"]));
+                }
+                let level = st["confirmationStatus"].as_str().unwrap_or("");
+                if level == "finalized" || (commitment == "confirmed" && level == "confirmed") {
+                    return Ok(());
+                }
+            }
+            if start.elapsed() > Duration::from_secs(90) {
+                return Err(format!("transaction {sig} not {commitment} after 90 s"));
+            }
+            std::thread::sleep(Duration::from_millis(400));
+        }
+    }
+}

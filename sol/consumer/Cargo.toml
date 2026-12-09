@@ -1,0 +1,21 @@
+[package]
+name = "pqtlsn-sol-consumer"
+description = "Example consumer of sol-pqtlsn: asks for a price over HTTPS by CPI and reads the answer from the request account without CPI"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib", "lib"]
+
+[features]
+no-entrypoint = []
+
+[dependencies]
+pinocchio = { version = "0.12", default-features = false, features = ["cpi"] }
+pinocchio-system = { version = "0.7.1", default-features = false }
+pqtlsn-sol-wire = { path = "../../crates/pqtlsn-sol-wire" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("solana"))'] }
