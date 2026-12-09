@@ -106,12 +106,21 @@ fn two_party_key_update_split_end_to_end() {
         assert_eq!(r.hidden, vec![(cred.clone(), pqtlsn_tls::request::ByteClass::Printable)]);
         assert!(r.render().starts_with("POST /v1/messages HTTP/1.1\r\nx-api-key: [hidden: 108 bytes, Printable]\r\nHost: notary.test"));
         assert!(!r.render().contains("QQQQ"));
-        // Disclosed SATS_0 with close_notify, a template, CATS_1: only the credential's value stays
-        // unchecked, and under the asymmetric engine that the prover could have peeked.
-        let hidden_line = "the hidden bytes' values (only their positions, lengths and classes are attested)";
-        assert_eq!(rp.unchecked.last(), Some(&hidden_line));
-        assert!(rp.unchecked[0].starts_with("that the server received every request record"), "{:?}", rp.unchecked);
-        assert_eq!(rp.unchecked.len(), if engine == Engine::Asymmetric { 3 } else { 2 }, "{:?}", rp.unchecked);
+        // Disclosed SATS_0 with close_notify, a template, CATS_1: what stays unchecked is that the
+        // prover, holding the connection, sent every record; the credential's value; and under the
+        // asymmetric engine that the prover could have peeked. In that order, and nothing else.
+        assert_eq!(v.request_binding, RequestBinding::Prover);
+        let mut expected = vec![];
+        if engine == Engine::Asymmetric {
+            expected.push(
+                "the engine does not prevent the prover from reading the response before committing to it (it got a receipt only by not deviating, but could have retried)",
+            );
+        }
+        expected.push(
+            "that the server received every request record: the prover held the connection and could have withheld the last ones (no proper prefix of the request is a complete HTTP request, so the server then answered an incomplete one, if at all)",
+        );
+        expected.push("the hidden bytes' values (only their positions, lengths and classes are attested)");
+        assert_eq!(rp.unchecked, expected);
         // Another CATS_1, another template, or none: refused, or listed as unchecked.
         let mut wrong = cats1.clone();
         wrong[0] ^= 1;
