@@ -51,6 +51,7 @@ use crate::party::{all_ok, commitment, local_parties, run_all, AsParty, Fault, P
 use crate::error::Check;
 use crate::quorum::{cert_chain_digest, extend_request_commitment, frame_records, response_commitment, unframe_records, Release, ReleaseOutcome, Statement};
 use pqtlsn_tls::flight::{check_hellos, verify_flight, FlightPolicy};
+use pqtlsn_tls::request::ByteClass;
 use pqtlsn_crypto::aead::chacha20_poly1305_mac_data;
 use pqtlsn_crypto::field::{Fe1305, Fe25519};
 use pqtlsn_crypto::keccak::{sha3_256, sha3_256_parts};
@@ -493,7 +494,7 @@ pub fn application_stage(cfg: &Config, master: &[Handle], handshake_hash: &[u8])
 /// (content and content type); bytes flagged in `private` are the prover's inputs, the rest are
 /// public constants.
 #[must_use]
-pub fn request_stage(cfg: &Config, key_iv: &[Handle], seq: u64, inner: &[u8], private: &[bool]) -> Stage {
+pub fn request_stage(cfg: &Config, key_iv: &[Handle], seq: u64, inner: &[u8], classes: &[ByteClass]) -> Stage {
     let n = cfg.mode.parties();
     let mut b = Builder::new();
     let key = b.carried(256);
@@ -511,9 +512,20 @@ pub fn request_stage(cfg: &Config, key_iv: &[Handle], seq: u64, inner: &[u8], pr
         ks.extend(gadgets::chacha20_block(&mut b, &key, 1 + j as u32, &nonce));
     }
     let mut pt = Vec::with_capacity(8 * inner.len());
-    for (byte, private) in inner.iter().zip(private) {
-        if *private {
-            pt.extend(b.inputs(0, 8));
+    // The conjunction of every private byte's class check (`pqtlsn_tls::request`): opened to
+    // every party, so a seat refuses a hole the prover filled with a line break.
+    let mut valid: Option<Bit> = None;
+    for (byte, class) in inner.iter().zip(classes) {
+        if class.is_private() {
+            let x = b.inputs(0, 8);
+            if *class == ByteClass::Printable {
+                let ok = gadgets::printable_ascii(&mut b, &x);
+                valid = Some(match valid {
+                    None => ok,
+                    Some(v) => b.and(v, ok),
+                });
+            }
+            pt.extend(x);
         } else {
             pt.extend(const_bytes(&[*byte]));
         }
@@ -526,13 +538,17 @@ pub fn request_stage(cfg: &Config, key_iv: &[Handle], seq: u64, inner: &[u8], pr
         others = gadgets::add_mod(&mut b, &others, &more, &p);
     }
     let r0 = gadgets::sub_mod(&mut b, &r, &others, &p);
-    let public: Vec<u8> = inner.iter().zip(private).map(|(v, p)| if *p { 0 } else { *v }).collect();
-    let flags: Vec<u8> = private.iter().map(|p| u8::from(*p)).collect();
+    let public: Vec<u8> = inner.iter().zip(classes).map(|(v, c)| if c.is_private() { 0 } else { *v }).collect();
+    let flags: Vec<u8> = classes.iter().map(|c| c.code()).collect();
+    let mut outputs = vec![Output { bits: ct, to: everyone(n) }, Output { bits: r0, to: vec![0] }];
+    if let Some(v) = valid {
+        outputs.push(Output { bits: vec![v], to: everyone(n) });
+    }
     Stage {
         id: stage_id("request", &[&[n as u8], &seq.to_be_bytes(), &public, &flags]),
         circuit: b.finish(),
         carried: key_iv.to_vec(),
-        outputs: vec![Output { bits: ct, to: everyone(n) }, Output { bits: r0, to: vec![0] }],
+        outputs,
         keep: s,
     }
 }
@@ -599,6 +615,8 @@ pub struct SessionParty {
     client_keys: Option<Vec<Handle>>,
     seq: u64,
     pub(crate) request_commit: [u8; 32],
+    /// [`pqtlsn_tls::request::template_digest`] of the request this party checked.
+    pub(crate) request_template: Option<[u8; 32]>,
     /// Prover: the pad on `SATS_0`.
     pub(crate) sats_pad: Option<Vec<u8>>,
     /// Seat: its Shamir share and the salt of its commitment.
@@ -638,7 +656,7 @@ pub fn preprocessing_budget(cfg: &Config) -> (usize, usize) {
         keygen_stage(cfg, &[0x5a; 32]),
         handshake_stage(cfg, &[0x5a; 32], &vec![0x5a; cfg.group.server_share_len()], &vec![0x5a; hl]),
         application_stage(cfg, &vec![0; 8 * hl], &vec![0x5a; hl]),
-        request_stage(cfg, &[0; 352], 0, &vec![0x5a; cfg.max_request_len + 1], &vec![true; cfg.max_request_len + 1]),
+        request_stage(cfg, &[0; 352], 0, &vec![0x5a; cfg.max_request_len + 1], &vec![ByteClass::Printable; cfg.max_request_len + 1]),
         tag_stage(cfg, &[0; 128], 0, &[]),
     ];
     let request_supported = cfg.suite == CipherSuite::ChaCha20Poly1305Sha256;
@@ -709,6 +727,7 @@ impl SessionParty {
             client_keys: None,
             seq: 0,
             request_commit: [0; 32],
+            request_template: None,
             sats_pad: None,
             sats_share: None,
             share_commitments: None,
@@ -1064,24 +1083,32 @@ impl SessionParty {
         }
         let keys = self.client_keys.clone().ok_or(MpcError::Protocol("application keys first"))?;
         let me = self.party.me();
+        // One request per session: a second record would be a second, pipelined request.
+        if self.seq != 0 || self.request_template.is_some() {
+            return Err(MpcError::Refused("one request per session"));
+        }
+        // Every party checks the template it holds (zeros in the private bytes) against the
+        // request grammar, which fixes each private byte's class; the circuit enforces the class.
+        let template = pqtlsn_tls::request::redact(plaintext, private);
+        let checked = pqtlsn_tls::request::check_request(&template, private, &self.policy.server_name)
+            .map_err(|_| MpcError::Refused("the request template is outside the request grammar"))?;
         let mut inner = plaintext.to_vec();
         inner.push(0x17); // TLSInnerPlaintext.type = application_data
-        let mut flags = vec![false; inner.len()];
-        for r in private {
-            if r.end > plaintext.len() || r.start > r.end {
-                return Err(MpcError::Protocol("private range outside the plaintext"));
-            }
-            flags[r.clone()].fill(true);
-        }
+        let mut classes = checked.classes;
+        classes.push(ByteClass::Public);
         // Seats never see the private bytes: their copy of the plaintext has them zeroed, and
         // the circuit takes them from the prover's inputs.
-        let stage = request_stage(&cfg, &keys, self.seq, &inner, &flags);
+        let stage = request_stage(&cfg, &keys, self.seq, &inner, &classes);
         let my_r = if me == 0 { None } else { Some(Fe1305::random(&mut self.party.prg)) };
         let inputs: Vec<u8> = match &my_r {
-            None => inner.iter().zip(&flags).filter(|(_, f)| **f).flat_map(|(b, _)| to_bits(&[*b])).collect(),
+            None => inner.iter().zip(&classes).filter(|(_, c)| c.is_private()).flat_map(|(b, _)| to_bits(&[*b])).collect(),
             Some(a) => fe1305_bits(a),
         };
         let out = self.run_stage(&stage, &inputs)?;
+        if classes.contains(&ByteClass::Printable) && out.outputs[2].as_deref() != Some(&[1]) {
+            return Err(MpcError::Refused("a private request byte is outside its byte class"));
+        }
+        self.request_template = Some(pqtlsn_tls::request::template_digest(&pqtlsn_tls::request::encode_template(&template, private)));
         let ct = from_bits(out.outputs[0].as_ref().expect("public ciphertext"));
         let r_share = match my_r {
             Some(a) => a,
@@ -1361,13 +1388,8 @@ impl HandshakeEngine for Session {
             return Err(MpcError::Protocol("private range outside the plaintext"));
         }
         // The seats' copies of the plaintext carry zeros in the private ranges.
-        let mut redacted = plaintext.to_vec();
-        for r in private {
-            if r.end <= redacted.len() && r.start <= r.end {
-                redacted[r.clone()].fill(0);
-            }
-        }
-        let args = crate::remote::encode_request(&redacted, private);
+        let redacted = pqtlsn_tls::request::redact(plaintext, private);
+        let args = pqtlsn_tls::request::encode_template(&redacted, private);
         Self::agree(self.phase_with("request", &args, |p| p.encrypt_request(if p.party.me() == 0 { plaintext } else { &redacted }, private))?)
     }
 
@@ -1471,7 +1493,7 @@ mod tests {
             let hl = suite.hash().out_len();
             let hs = handshake_stage(&cfg, &[1; 32], &vec![2; group.server_share_len()], &vec![3; hl]);
             let ap = application_stage(&cfg, &vec![0; 8 * hl], &vec![3; hl]);
-            let rq = request_stage(&cfg, &[0; 352], 0, &[0x41; 135], &[true; 135]);
+            let rq = request_stage(&cfg, &[0; 352], 0, &[0x41; 135], &[ByteClass::Printable; 135]);
             let tg = tag_stage(&cfg, &[0; 128], 0, &[]);
             println!(
                 "0x{:04x} / 0x{:04x}: handshake {} AND, application keys {} AND, request(134 B) {} AND, tag {} AND; budget {:?}",

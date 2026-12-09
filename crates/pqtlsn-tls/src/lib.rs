@@ -10,6 +10,7 @@
 //! * [`record`]: records on a stream and record protection.
 //! * [`wire`]: handshake message and extension parsing.
 //! * [`http`]: the HTTP/1.1 request.
+//! * [`request`]: the request grammar every seat checks, and the byte class of each private byte.
 //!
 //! Key material is not this crate's: the groups, suites and the RFC 8446 key schedule are
 //! [`pqtlsn_crypto::tls13`], and the client that holds key material is a
@@ -59,6 +60,7 @@ pub mod error;
 pub mod flight;
 pub mod http;
 pub mod record;
+pub mod request;
 pub mod webpki;
 pub mod wire;
 

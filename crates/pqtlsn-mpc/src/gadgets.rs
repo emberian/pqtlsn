@@ -776,3 +776,37 @@ mod tests {
         assert_eq!(out, want.concat());
     }
 }
+
+/// Whether one byte (eight bits, least significant first) is printable ASCII, `0x20..=0x7E`:
+/// `!b7 & (b6 | b5) & !(b0 & .. & b6)`. Nine AND gates (one in the OR, six in the run of ones,
+/// two to combine). The class of private header-value bytes (`pqtlsn_tls::request::ByteClass`):
+/// such a byte cannot be CR, LF, NUL or DEL, so it cannot end a header line.
+pub fn printable_ascii(b: &mut Builder, byte: &[Bit]) -> Bit {
+    assert_eq!(byte.len(), 8);
+    let low_ones = byte[1..7].iter().fold(byte[0], |acc, x| b.and(acc, *x));
+    let not_del = b.not(low_ones);
+    let at_least_space = b.or(byte[6], byte[5]);
+    let not_high = b.not(byte[7]);
+    let ok = b.and(not_high, at_least_space);
+    b.and(ok, not_del)
+}
+
+#[cfg(test)]
+mod printable_tests {
+    use super::*;
+
+    /// Exhaustive against the clear class, all 256 bytes.
+    #[test]
+    fn printable_ascii_matches_the_byte_class() {
+        let mut b = Builder::new();
+        let x = b.inputs(0, 8);
+        let ok = printable_ascii(&mut b, &x);
+        let c = b.finish();
+        assert!(c.ands <= 9);
+        for v in 0..=255u8 {
+            let bits: Vec<bool> = (0..8).map(|i| (v >> i) & 1 == 1).collect();
+            let w = c.eval(&bits);
+            assert_eq!(crate::circuit::Circuit::read(&w, ok), pqtlsn_tls::request::ByteClass::Printable.admits(v), "{v:#04x}");
+        }
+    }
+}

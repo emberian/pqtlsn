@@ -275,7 +275,7 @@ fn heap_by_step() {
     step("application stage", t);
     let t = Instant::now();
     let inner = vec![0x41u8; 135];
-    let rq = request_stage(&cfg, &a[0].kept, 0, &inner, &[true; 135]);
+    let rq = request_stage(&cfg, &a[0].kept, 0, &inner, &[pqtlsn_tls::request::ByteClass::Printable; 135]);
     let rq_in = [rq.circuit.inputs_of(0), rq.circuit.inputs_of(1)];
     run(&mut ps, &rq, &|me| vec![0; rq_in[me]]);
     drop(rq);
@@ -368,7 +368,7 @@ fn and_depths() {
     let cfg = Config::new(NamedGroup::MlKem1024, CipherSuite::ChaCha20Poly1305Sha256, Mode::TwoParty);
     let hs = handshake_stage(&cfg, &[1; 32], &vec![2; 1568], &[3; 32]);
     let ap = application_stage(&cfg, &vec![0; 256], &[4; 32]);
-    let rq = request_stage(&cfg, &[0; 352], 0, &[0x41; 135], &[true; 135]);
+    let rq = request_stage(&cfg, &[0; 352], 0, &[0x41; 135], &[pqtlsn_tls::request::ByteClass::Printable; 135]);
     for (name, c) in [("handshake", &hs.circuit), ("application", &ap.circuit), ("request 134 B", &rq.circuit)] {
         println!("{name}: {} AND, AND depth {}", c.ands, c.and_depth());
     }

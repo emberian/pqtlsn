@@ -14,6 +14,7 @@ use pqtlsn_crypto::{chacha20, poly1305};
 use pqtlsn_mpc::garble::{Stage, StageResult};
 use pqtlsn_mpc::gtp::{Gtp, NOTARY, PROVER};
 use pqtlsn_mpc::party::{all_ok, local_parties, run_all, AsParty, Party};
+use pqtlsn_tls::request::ByteClass;
 use pqtlsn_mpc::session::{application_stage, handshake_stage, open_stage, request_stage, Config, Mode};
 
 const REQUEST: &[u8] = b"GET /v1/models HTTP/1.1\r\nHost: notary.test\r\nAuthorization: Bearer sk-live-0123456789abcdefghijklmnop\r\nConnection: close\r\n\r\n";
@@ -140,7 +141,8 @@ fn run(f: &Fixture, asymmetric: bool) -> (Vec<Seat>, Outcome) {
         let opened = s.run(&open_stage(&cfg, "handshake-secrets", secrets, b"flight"), &[])?;
         let ap = application_stage(&cfg, master, &f.handshake_hash);
         let a = s.run(&ap, &if me == PROVER { to_bits(&f.pad) } else { vec![] })?;
-        let rq = request_stage(&cfg, &a.kept, 0, &inner, &flags);
+        let classes: Vec<ByteClass> = flags.iter().map(|p| if *p { ByteClass::Printable } else { ByteClass::Public }).collect();
+        let rq = request_stage(&cfg, &a.kept, 0, &inner, &classes);
         let mine = if me == PROVER { private.clone() } else { (0..130).map(|i| u8::from(f.r_notary.bit(i))).collect() };
         let q = s.run(&rq, &mine)?;
         Ok((opened, a, q))

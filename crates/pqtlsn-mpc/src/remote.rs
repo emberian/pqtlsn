@@ -55,39 +55,10 @@ fn parse_opcode(msg: &[u8]) -> Result<(&str, &[u8])> {
     Ok((name, &msg[1 + n..]))
 }
 
-/// The notary's copy of a request: the plaintext with the private ranges zeroed, and the ranges.
-#[must_use]
-pub fn encode_request(redacted: &[u8], private: &[Range<usize>]) -> Vec<u8> {
-    let mut v = (redacted.len() as u32).to_be_bytes().to_vec();
-    v.extend_from_slice(redacted);
-    v.extend_from_slice(&(private.len() as u32).to_be_bytes());
-    for r in private {
-        v.extend_from_slice(&(r.start as u32).to_be_bytes());
-        v.extend_from_slice(&(r.end as u32).to_be_bytes());
-    }
-    v
-}
-
+/// The notary's copy of a request is [`pqtlsn_tls::request::encode_template`]: the plaintext with
+/// the private ranges zeroed, and the ranges.
 fn decode_request(b: &[u8]) -> Result<(Vec<u8>, Vec<Range<usize>>)> {
-    let bad = MpcError::Malformed("request arguments");
-    let u32_at = |i: usize| -> Result<usize> { Ok(u32::from_be_bytes(b.get(i..i + 4).ok_or(bad.clone())?.try_into().unwrap()) as usize) };
-    let len = u32_at(0)?;
-    let text = b.get(4..4 + len).ok_or(bad.clone())?.to_vec();
-    let count = u32_at(4 + len)?;
-    let mut at = 8 + len;
-    let mut ranges = Vec::with_capacity(count.min(1024));
-    for _ in 0..count {
-        let (s, e) = (u32_at(at)?, u32_at(at + 4)?);
-        if s > e || e > text.len() || text[s..e].iter().any(|x| *x != 0) {
-            return Err(bad);
-        }
-        ranges.push(s..e);
-        at += 8;
-    }
-    if at != b.len() {
-        return Err(bad);
-    }
-    Ok((text, ranges))
+    pqtlsn_tls::request::decode_template(b).map_err(|_| MpcError::Malformed("request arguments"))
 }
 
 fn encode_config(cfg: &Config) -> Vec<u8> {
@@ -323,11 +294,11 @@ mod tests {
         assert!(parse_opcode(&[9, b'a']).is_err());
         let text = b"GET / HTTP/1.1\r\nAuthorization: \0\0\0\0\r\n\r\n".to_vec();
         let r = 31..35;
-        let enc = encode_request(&text, std::slice::from_ref(&r));
+        let enc = pqtlsn_tls::request::encode_template(&text, std::slice::from_ref(&r));
         assert_eq!(decode_request(&enc).unwrap(), (text.clone(), vec![r]));
         // A private range over bytes the notary can read, or out of bounds, is refused.
-        assert!(decode_request(&encode_request(&text, &[0..3])).is_err());
-        assert!(decode_request(&encode_request(&text, &[30..99])).is_err());
+        assert!(decode_request(&pqtlsn_tls::request::encode_template(&text, &[0..3])).is_err());
+        assert!(decode_request(&pqtlsn_tls::request::encode_template(&text, &[30..99])).is_err());
         let mut long = enc.clone();
         long.push(0);
         assert!(decode_request(&long).is_err());
