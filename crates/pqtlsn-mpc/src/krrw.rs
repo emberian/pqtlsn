@@ -42,15 +42,19 @@ use crate::garble::{wire_rows, Handle, Output, Stage, StageResult};
 use crate::party::{Fault, Party};
 use pqtlsn_crypto::ct::{ct_eq, mask128};
 use pqtlsn_crypto::keccak::{sha3_256_parts, Sponge};
-use pqtlsn_crypto::ot::hash::{hash, tweak};
+use pqtlsn_crypto::ot::aes_hash::GarbleHash;
 
-const DOMAIN_KRRW: u32 = 0x4b52_5257; // "KRRW"
 const GARBLER: usize = 1;
 const EVALUATOR: usize = 0;
 
-#[inline(always)]
-fn h(label: u128, index: u64) -> u128 {
-    hash(label, tweak(DOMAIN_KRRW, 0, index))
+/// The garbling hash of one stage: `H_S` of Guo, Katz, Wang, Yu (S&P 2020) over fixed-key
+/// AES-128 ([`pqtlsn_crypto::ot::aes_hash`]), circular correlation robust for naturally derived
+/// keys in the ideal-permutation model, which is what half-gates garbling needs; KRRW18 state
+/// their theorem with `H` a random oracle, which no concrete hash is. `S` is public, fixed by the
+/// session identifier and the stage's first gate index.
+fn stage_hash(sid: &[u8; 32], gate_base: u64) -> GarbleHash {
+    let k = sha3_256_parts(&[b"pqtlsn/krrw/stage-hash", sid, &gate_base.to_le_bytes()]);
+    GarbleHash::new(u128::from_le_bytes(k[..16].try_into().unwrap()))
 }
 
 /// This party's authenticated share of `c_g` for every AND gate, from public masked values.
@@ -127,6 +131,7 @@ impl Party {
         let gate_base = self.pre.counter;
         self.pre.counter += c.ands as u64;
         self.pre.evaluated_ands += c.ands as u64;
+        let hs = stage_hash(&self.sid, gate_base);
 
         // ---- Masks for every wire; masked values of carried wires (both parties know them).
         let mut masks = AuthBits::zeros(n, me, nw);
@@ -234,9 +239,9 @@ impl Party {
                     Gate::Inv { a, out } => label0[out as usize] = label0[a as usize] ^ delta,
                     Gate::And { a, b, out } => {
                         let (a, b, out) = (a as usize, b as usize, out as usize);
-                        let j = 2 * (gate_base + g as u64);
-                        let (ha0, ha1) = (h(label0[a], j), h(label0[a] ^ delta, j));
-                        let (hb0, hb1) = (h(label0[b], j + 1), h(label0[b] ^ delta, j + 1));
+                        let j = 2 * g as u64;
+                        let [ha0, ha1, hb0, hb1] =
+                            hs.hash_n([label0[a], label0[a] ^ delta, label0[b], label0[b] ^ delta], [j, j, j + 1, j + 1]);
                         let share = |w: usize| masks.key(w, EVALUATOR) ^ (delta & mask128(masks.bits[w] == 1));
                         let mut g0 = ha0 ^ ha1 ^ share(b);
                         let mut g1 = hb0 ^ hb1 ^ share(a) ^ label0[a];
@@ -331,12 +336,13 @@ impl Party {
                     }
                     Gate::And { a, b, out } => {
                         let (a, b, out) = (a as usize, b as usize, out as usize);
-                        let j = 2 * (gate_base + g as u64);
+                        let j = 2 * g as u64;
                         let g0 = u128::from_le_bytes(table[32 * g..32 * g + 16].try_into().unwrap()) ^ masks.mac(b, GARBLER);
                         let g1 = u128::from_le_bytes(table[32 * g + 16..32 * g + 32].try_into().unwrap()) ^ masks.mac(a, GARBLER);
                         let (u, v) = (mask128(masked[a] == 1), mask128(masked[b] == 1));
-                        let l = h(labels[a], j)
-                            ^ h(labels[b], j + 1)
+                        let [la, lb] = hs.hash_n([labels[a], labels[b]], [j, j + 1]);
+                        let l = la
+                            ^ lb
                             ^ masks.mac(out, GARBLER)
                             ^ sigma.mac(g, GARBLER)
                             ^ (u & g0)

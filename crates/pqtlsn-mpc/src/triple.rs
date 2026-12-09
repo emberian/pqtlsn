@@ -46,13 +46,13 @@ use crate::party::{Fault, Party};
 use pqtlsn_crypto::ct::mask128;
 use pqtlsn_crypto::gf128;
 use pqtlsn_crypto::keccak::Sponge;
-use pqtlsn_crypto::ot::hash::{hash, hash4, tweak};
+use pqtlsn_crypto::ot::aes_hash::GarbleHash;
+use pqtlsn_crypto::ot::hash::{hash4, tweak};
 use pqtlsn_crypto::rng::Prg;
 
 /// Statistical security parameter of the bucketing.
 pub const RHO: u32 = 40;
 const DOMAIN_LEAKY_AND: u32 = 0x4c41_4e44; // "LAND"
-const DOMAIN_KRRW_LAND: u32 = 0x4b4c_4e44; // "KLND"
 
 /// `log2` of the probability that a cheater who leaked `k` of the `n * b` leaky triples (each leak
 /// costing a factor 1/2) owns a whole bucket after the random partition into `n` buckets of `b`:
@@ -204,15 +204,21 @@ impl Party {
         self.pre.counter += l as u64;
 
         // G_P = H(K_P[x_Q] xor Delta_P) xor H(K_P[x_Q]) xor C_P,  C_P = y_P Delta_P xor K_P[y_Q] xor M_P[y_P].
+        // H is the fixed-key-AES hash of GKWY20 (tweakable circular correlation robust in the
+        // ideal-permutation model), keyed per direction and batch.
+        let hs = |dir: usize| {
+            let k = sha3_256_parts(&[b"pqtlsn/krrw-land/hash", &self.sid, &[dir as u8], &base.to_le_bytes()]);
+            GarbleHash::new(u128::from_le_bytes(k[..16].try_into().unwrap()))
+        };
+        let (h_me, h_peer) = (hs(me), hs(o));
         let mut c_mine = vec![0u128; l];
         let mut h_key = vec![0u128; l];
         let mut msg = Vec::with_capacity(16 * l);
         for t in 0..l {
             let c = (delta & mask128(y.bits[t] == 1)) ^ y.key(t, o) ^ y.mac(t, o);
             let k = x.key(t, o);
-            let tw = tweak(DOMAIN_KRRW_LAND, me as u32, base + t as u64);
-            let h0 = hash(k, tw);
-            let mut g = h0 ^ hash(k ^ delta, tw) ^ c;
+            let [h0, h1] = h_me.hash_n([k, k ^ delta], [t as u64, t as u64]);
+            let mut g = h0 ^ h1 ^ c;
             if self.fault == Fault::LeakyAndG && t == 0 {
                 g ^= 1 << 64;
             }
@@ -230,7 +236,7 @@ impl Party {
         let mut low = vec![0u8; l];
         for t in 0..l {
             let xm = mask128(x.bits[t] == 1);
-            let e = (xm & (theirs[t] ^ c_mine[t])) ^ hash(x.mac(t, o), tweak(DOMAIN_KRRW_LAND, o as u32, base + t as u64));
+            let e = (xm & (theirs[t] ^ c_mine[t])) ^ h_peer.hash(x.mac(t, o), t as u64);
             s_val[t] = h_key[t] ^ e ^ (delta & mask128(z.bits[t] == 1)) ^ z.key(t, o) ^ z.mac(t, o);
             low[t] = (s_val[t] & 1) as u8;
         }
