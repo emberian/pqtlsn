@@ -11,6 +11,8 @@ import PqTlsn.Circuit.Text
 import PqTlsn.Circuit.AppStage
 import PqTlsn.Circuit.KeySchedule
 import PqTlsn.Circuit.HandshakeSplit
+import PqTlsn.Circuit.Resumption
+import PqTlsn.Circuit.Hybrid
 import PqTlsn.Circuit.Aes
 import PqTlsn.Circuit.Gf128
 
@@ -62,6 +64,9 @@ def programs : List (String × Prog × String) :=
   [("app_stage_sha256", PqTlsn.Circuit.AppStage.appStageProg, "PqTlsn.Circuit.AppStage.appStage_eval"),
    ("key_update_sha256", PqTlsn.Circuit.KeyUpdate.keyUpdateProg, "PqTlsn.Circuit.KeyUpdate.keyUpdate_eval"),
    ("handshake_split_sha256", PqTlsn.Circuit.HandshakeSplit.splitProg, "PqTlsn.Circuit.HandshakeSplit.handshake_split_eval"),
+   ("tth_outer_sha256", PqTlsn.Circuit.Resumption.outerProg, "PqTlsn.Circuit.Resumption.outer_eval"),
+   ("tth_inner_hs_sha256", PqTlsn.Circuit.Resumption.innerHsProg, "PqTlsn.Circuit.Resumption.inner_eval"),
+   ("tth_inner_ap_sha256", PqTlsn.Circuit.Resumption.innerApProg, "PqTlsn.Circuit.Resumption.inner_eval"),
    ("ks_h2_sha256", PqTlsn.Circuit.KeySchedule.h2Prog, "PqTlsn.Circuit.KeySchedule.h2_eval"),
    ("ks_ms_sha256", PqTlsn.Circuit.KeySchedule.msProg, "PqTlsn.Circuit.KeySchedule.ms_eval"),
    ("ks_a1_sha256", PqTlsn.Circuit.KeySchedule.a1Prog, "PqTlsn.Circuit.KeySchedule.a1_eval"),
@@ -69,6 +74,9 @@ def programs : List (String × Prog × String) :=
   ([(4, 1), (5, 1), (4, 2), (5, 3), (5, 4)].map fun (k, n) =>
     (s!"ks_h1_mlkem_sha256_n{n + 1}_k{k + 2}", PqTlsn.Circuit.KeySchedule.h1Prog k n,
       "PqTlsn.Circuit.KeySchedule.h1_eval")) ++
+  ([(4, 1), (4, 2), (5, 3), (5, 4)].map fun (k, n) =>
+    (s!"handshake_x25519mlkem_sha256_n{n + 1}_k{k + 2}", PqTlsn.Circuit.Hybrid.hybridProg k n,
+      "PqTlsn.Circuit.Hybrid.hybrid_eval")) ++
   ([(4, 1), (5, 1), (4, 2), (5, 3), (5, 4)].map fun (k, n) =>
     (s!"handshake_mlkem_sha256_n{n + 1}_k{k + 2}", PqTlsn.Circuit.Handshake.hsProg k n,
       "PqTlsn.Circuit.Handshake.handshake_eval"))

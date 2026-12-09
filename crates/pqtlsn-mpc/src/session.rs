@@ -433,14 +433,30 @@ pub fn handshake_stage(cfg: &Config, ek_hash: &[u8; 32]) -> Stage {
     // m is the decode of the rounded shares (`PqTlsn.Circuit.Handshake.handshake_eval`, composed
     // with `PqTlsn.Circuit.Decode.decode_n*_k*` for the FIPS 203 bit). Its input layout is party
     // `p`'s bit `j` of coefficient `i` at `(256 p + i) width + j`, as `w_in` above.
-    let program = (!cfg.group.has_x25519() && alg == pqtlsn_crypto::kdf::HashAlg::Sha256)
-        .then(|| gadgets::decode_rounding_bits(n).and_then(|k| crate::xorand::Program::handshake(n, k)))
+    //
+    // X25519MLKEM768 with SHA-256: `handshake_x25519mlkem_sha256_n*_k*.prog`, the same schedule
+    // on `K ‖ le32(Σ u_p mod 2^255 - 19)` with the X25519 shares summed by the proved
+    // `add_mod_p25519` (`PqTlsn.Circuit.Hybrid.hybrid_eval`); its X25519 inputs follow the
+    // transcript hash, party `p`'s 255 bits at `255 p + j`.
+    let hybrid = cfg.group.has_x25519();
+    let program = (alg == pqtlsn_crypto::kdf::HashAlg::Sha256)
+        .then(|| {
+            gadgets::decode_rounding_bits(n).and_then(|k| {
+                if hybrid {
+                    crate::xorand::Program::hybrid(n, k)
+                } else {
+                    crate::xorand::Program::handshake(n, k)
+                }
+            })
+        })
         .flatten();
     if let Some(program) = program {
+        let u_in: Vec<Bits> = if hybrid { (0..n).map(|p| b.inputs(p, 255)).collect() } else { Vec::new() };
         let (hello_hash, agree) = transcript_input(&mut b, n, hl);
         let mut x: Bits = w_in.into_iter().flatten().flatten().collect();
         x.extend(const_bytes(ek_hash));
         x.extend(hello_hash);
+        x.extend(u_in.into_iter().flatten());
         let keep = program.prog().instantiate(&mut b, &x);
         return Stage { id, circuit: b.finish(), carried: vec![], outputs: agree_output(agree, n), keep };
     }
@@ -1949,6 +1965,7 @@ mod tests {
         for (group, suite) in [
             (NamedGroup::MlKem1024, CipherSuite::ChaCha20Poly1305Sha256),
             (NamedGroup::MlKem768, CipherSuite::ChaCha20Poly1305Sha256),
+            (NamedGroup::X25519MlKem768, CipherSuite::ChaCha20Poly1305Sha256),
             (NamedGroup::MlKem1024, CipherSuite::Aes256GcmSha384),
         ] {
             for mode in modes {
@@ -1965,13 +1982,20 @@ mod tests {
                         m[i / 8] |= 1 << (i % 8);
                     }
                 }
-                let ss = &pqtlsn_crypto::keccak::sha3_512(&[&m[..], &ekh[..]].concat())[..32];
-                let hs = hkdf_extract(alg, &tls13::early_derived(alg), ss);
+                let us: Vec<Fe25519> = if group.has_x25519() { (0..n).map(|_| Fe25519::random(&mut prg)).collect() } else { Vec::new() };
+                let mut ss = pqtlsn_crypto::keccak::sha3_512(&[&m[..], &ekh[..]].concat())[..32].to_vec();
+                if let Some((u0, rest)) = us.split_first() {
+                    ss.extend_from_slice(&rest.iter().fold(*u0, |a, u| a.add(u)).to_bytes_le());
+                }
+                let hs = hkdf_extract(alg, &tls13::early_derived(alg), &ss);
                 let mut want = kdf::derive_secret(alg, &hs, "c hs traffic", &hh);
                 want.extend(kdf::derive_secret(alg, &hs, "s hs traffic", &hh));
                 let derived = kdf::derive_secret(alg, &hs, "derived", &alg.hash(b""));
                 want.extend(hkdf_extract(alg, &derived, &vec![0u8; alg.out_len()]));
                 let mut x: Vec<bool> = rs.iter().flat_map(|r| r.iter().flat_map(move |v| (0..k).map(move |j| (v >> j) & 1 == 1))).collect();
+                for u in &us {
+                    x.extend(u.to_bytes_le().iter().flat_map(|b| (0..8).map(move |j| (b >> j) & 1 == 1)).take(255));
+                }
                 // Every seat inputs the transcript hash, after all the shares.
                 for seat in 1..n {
                     x.extend(transcript_bits(seat, &hh).into_iter().map(|b| b == 1));

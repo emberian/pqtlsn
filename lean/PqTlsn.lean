@@ -17,6 +17,7 @@ import PqTlsn.Circuit.AppStage
 import PqTlsn.Circuit.KeySchedule
 import PqTlsn.Circuit.HandshakeSplit
 import PqTlsn.Circuit.Resumption
+import PqTlsn.Circuit.Hybrid
 import PqTlsn.Spec.Aes
 import PqTlsn.Circuit.Aes
 import PqTlsn.Spec.Gf128

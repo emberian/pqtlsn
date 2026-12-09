@@ -547,10 +547,22 @@ pub enum Program {
     /// Stage A2: inputs `IV2(CATS_0)` and the inner digests for `key` (length 32) and `iv`
     /// (length 12); outputs `key ‖ iv`. Theorem `PqTlsn.Circuit.KeySchedule.a2_eval`.
     KsA2Sha256,
+    /// The X25519MLKEM768 handshake stage, SHA-256, 2 parties with 6-bit rounded shares: inputs the
+    /// shares (as [`Program::HandshakeN2K6`]), `H(ek)`, the transcript hash, then party `p`'s 255
+    /// bits of its X25519 share `u_p < 2^255 - 19` at `uBase + 255 p + j`; outputs
+    /// `CHTS ‖ SHTS ‖ MS` on `IKM = K ‖ le32(Σ u_p mod p)`. Theorem
+    /// `PqTlsn.Circuit.Hybrid.hybrid_eval`.
+    HybridN2K6,
+    /// As [`Program::HybridN2K6`], 3 parties, 6-bit shares.
+    HybridN3K6,
+    /// 4 parties, 7-bit shares.
+    HybridN4K7,
+    /// 5 parties, 7-bit shares.
+    HybridN5K7,
 }
 
 impl Program {
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 21] = [
         Self::HandshakeN2K6,
         Self::HandshakeN2K7,
         Self::HandshakeN3K6,
@@ -568,6 +580,10 @@ impl Program {
         Self::KsMsSha256,
         Self::KsA1Sha256,
         Self::KsA2Sha256,
+        Self::HybridN2K6,
+        Self::HybridN3K6,
+        Self::HybridN4K7,
+        Self::HybridN5K7,
     ];
 
     /// Stage H1 of the key schedule with opened inner states for `parties` shares rounded to
@@ -580,6 +596,18 @@ impl Program {
             (3, 6) => Some(Self::KsH1N3K6),
             (4, 7) => Some(Self::KsH1N4K7),
             (5, 7) => Some(Self::KsH1N5K7),
+            _ => None,
+        }
+    }
+
+    /// The X25519MLKEM768 handshake program for `parties` shares rounded to `bits` bits.
+    #[must_use]
+    pub fn hybrid(parties: usize, bits: usize) -> Option<Self> {
+        match (parties, bits) {
+            (2, 6) => Some(Self::HybridN2K6),
+            (3, 6) => Some(Self::HybridN3K6),
+            (4, 7) => Some(Self::HybridN4K7),
+            (5, 7) => Some(Self::HybridN5K7),
             _ => None,
         }
     }
@@ -607,6 +635,10 @@ impl Program {
             Self::HandshakeN5K7 => "handshake_mlkem_sha256_n5_k7",
             Self::AppStageSha256 => "app_stage_sha256",
             Self::KeyUpdateSha256 => "key_update_sha256",
+            Self::HybridN2K6 => "handshake_x25519mlkem_sha256_n2_k6",
+            Self::HybridN3K6 => "handshake_x25519mlkem_sha256_n3_k6",
+            Self::HybridN4K7 => "handshake_x25519mlkem_sha256_n4_k7",
+            Self::HybridN5K7 => "handshake_x25519mlkem_sha256_n5_k7",
             Self::HandshakeSplitSha256 => "handshake_split_sha256",
             Self::KsH1N2K6 => "ks_h1_mlkem_sha256_n2_k6",
             Self::KsH1N2K7 => "ks_h1_mlkem_sha256_n2_k7",
@@ -630,6 +662,10 @@ impl Program {
             Self::HandshakeN5K7 => include_str!("../artifacts/handshake_mlkem_sha256_n5_k7.prog"),
             Self::AppStageSha256 => include_str!("../artifacts/app_stage_sha256.prog"),
             Self::KeyUpdateSha256 => include_str!("../artifacts/key_update_sha256.prog"),
+            Self::HybridN2K6 => include_str!("../artifacts/handshake_x25519mlkem_sha256_n2_k6.prog"),
+            Self::HybridN3K6 => include_str!("../artifacts/handshake_x25519mlkem_sha256_n3_k6.prog"),
+            Self::HybridN4K7 => include_str!("../artifacts/handshake_x25519mlkem_sha256_n4_k7.prog"),
+            Self::HybridN5K7 => include_str!("../artifacts/handshake_x25519mlkem_sha256_n5_k7.prog"),
             Self::HandshakeSplitSha256 => include_str!("../artifacts/handshake_split_sha256.prog"),
             Self::KsH1N2K6 => include_str!("../artifacts/ks_h1_mlkem_sha256_n2_k6.prog"),
             Self::KsH1N2K7 => include_str!("../artifacts/ks_h1_mlkem_sha256_n2_k7.prog"),
@@ -646,7 +682,7 @@ impl Program {
     /// The parsed program (parsed once per process).
     #[must_use]
     pub fn prog(self) -> &'static Prog {
-        static CELLS: [OnceLock<Prog>; 17] = [const { OnceLock::new() }; 17];
+        static CELLS: [OnceLock<Prog>; 21] = [const { OnceLock::new() }; 21];
         CELLS[self as usize].get_or_init(|| Prog::parse(self.text()).unwrap_or_else(|e| panic!("{}: {e}", self.name())))
     }
 }
@@ -1129,6 +1165,44 @@ mod tests {
         let bad = Program::AppStageSha256.text().replacen("| 0 24 |", "| 0 600 |", 1);
         assert_ne!(bad, Program::AppStageSha256.text());
         assert!(Prog::parse(&bad).is_err());
+    }
+
+    /// Every X25519MLKEM768 handshake program against the native schedule on
+    /// `K ‖ le32(Σ u_p mod p)`, `K` from the message the rounded shares decode to.
+    #[test]
+    fn hybrid_programs_match_the_key_schedule() {
+        use crate::circuit::{bits_to_bytes, bytes_to_bits};
+        use pqtlsn_crypto::field::Fe25519;
+        use pqtlsn_crypto::kdf::{derive_secret, hkdf_extract, HashAlg};
+        use pqtlsn_crypto::rng::Prg;
+        let alg = HashAlg::Sha256;
+        let mut prg = Prg::new(&[0x77; 32], 0);
+        for (n, k) in [(2usize, 6usize), (3, 6), (4, 7), (5, 7)] {
+            let p = Program::hybrid(n, k).unwrap().prog();
+            let rs: Vec<Vec<u64>> = (0..n).map(|_| (0..256).map(|_| prg.below(1 << k)).collect()).collect();
+            let us: Vec<Fe25519> = (0..n).map(|_| Fe25519::random(&mut prg)).collect();
+            let (ekh, hh) = (prg.seed(), prg.seed());
+            let mut m = [0u8; 32];
+            for i in 0..256 {
+                let s = rs.iter().map(|r| r[i]).sum::<u64>() % (1 << k);
+                if ((s >> (k - 1)) ^ (s >> (k - 2))) & 1 == 1 {
+                    m[i / 8] |= 1 << (i % 8);
+                }
+            }
+            let kk = pqtlsn_crypto::keccak::sha3_512(&[&m[..], &ekh[..]].concat());
+            let ss = us[1..].iter().fold(us[0], |a, u| a.add(u)).to_bytes_le();
+            let hs = hkdf_extract(alg, &pqtlsn_crypto::tls13::early_derived(alg), &[&kk[..32], &ss[..]].concat());
+            let mut want = derive_secret(alg, &hs, "c hs traffic", &hh);
+            want.extend(derive_secret(alg, &hs, "s hs traffic", &hh));
+            want.extend(hkdf_extract(alg, &derive_secret(alg, &hs, "derived", &alg.hash(b"")), &[0u8; 32]));
+            let mut x: Vec<bool> = rs.iter().flat_map(|r| r.iter().flat_map(move |v| (0..k).map(move |j| (v >> j) & 1 == 1))).collect();
+            x.extend(bytes_to_bits(&ekh));
+            x.extend(bytes_to_bits(&hh));
+            for u in &us {
+                x.extend_from_slice(&bytes_to_bits(&u.to_bytes_le())[..255]);
+            }
+            assert_eq!(bits_to_bytes(&p.eval(&x)), want, "n {n}");
+        }
     }
 
     /// The split-hybrid handshake program against the native schedule on IKM `K ‖ ss`.
