@@ -22,6 +22,8 @@ const [mode = "echo", traceDir, ...rtts] = process.argv.slice(2);
 const files = {
   "/": [join(here, "page.html"), "text/html"],
   "/seat/rtc-direct.js": [join(repo, "seat/web/rtc-direct.js"), "text/javascript"],
+  "/seat/wss.js": [join(repo, "seat/web/wss.js"), "text/javascript"],
+  "/seat/rtc-ice.js": [join(repo, "seat/web/rtc-ice.js"), "text/javascript"],
 };
 const http = createServer((req, res) => {
   const f = files[req.url];
@@ -37,16 +39,22 @@ function server(args) {
   const lines = createInterface({ input: p.stdout });
   const results = [];
   let reg, onResult;
+  const extra = {};
   const regP = new Promise((resolve, reject) => {
     lines.on("line", (l) => {
+      if (l.startsWith("STUN ")) extra.stun = l.slice(5);
+      if (l.startsWith("ANSWER")) { extra.answer = l; if (extra.onAnswer) extra.onAnswer(l); }
+      if (l.startsWith("WSS ")) { const [, url, spki] = l.split(" "); extra.wss = url; extra.spki = spki; }
       if (l.startsWith("REG ")) { reg = l.slice(4); resolve(reg); }
       if (l.startsWith("RESULT ")) { results.push(JSON.parse(l.slice(7))); if (onResult) onResult(); }
     });
     p.on("exit", (c) => reject(new Error(`transport_bench exited ${c}`)));
   });
   return {
+    extra,
     reg: regP,
     nextResult: () => results.length ? Promise.resolve(results.shift()) : new Promise((r) => { onResult = () => { onResult = null; r(results.shift()); }; }),
+    write: (l) => p.stdin.write(l + "\n"),
     stop: () => new Promise((r) => { p.on("exit", r); p.stdin.end(); }),
   };
 }
@@ -54,11 +62,21 @@ function server(args) {
 const launchers = { chromium, firefox, webkit };
 const wanted = (process.env.BROWSERS || "chromium,firefox,webkit").split(",");
 const out = [];
+// wss mode: the server's certificate is generated per run; its SPKI hash is the only thing the
+// browser is told to trust (Chromium); Firefox and WebKit take the context's ignoreHTTPSErrors.
+let wssServer = null;
+if (mode === "wss") {
+  wssServer = server(["wss", ...(process.env.BIND ? ["--bind", process.env.BIND] : [])]);
+  await wssServer.reg;
+}
 for (const name of wanted) {
   let browser;
   try {
     // Chromium gathers no loopback candidates without this switch; the endpoint is on 127.0.0.1.
     const args = name === "chromium" ? ["--allow-loopback-in-peer-connection"] : [];
+    // Tier 2's test sends IP-literal host candidates, which Chromium otherwise hides behind mDNS.
+    if (mode === "ice" && name === "chromium") args.push("--disable-features=WebRtcHideLocalIpsWithMdns");
+    if (wssServer && name === "chromium") args.push(`--ignore-certificate-errors-spki-list=${wssServer.extra.spki}`);
     // Firefox likewise gathers loopback candidates only with this pref.
     const firefoxUserPrefs = {
       "media.peerconnection.ice.loopback": true,
@@ -69,12 +87,27 @@ for (const name of wanted) {
     out.push({ browser: name, error: `launch: ${String(e.message).split("\n")[0]}` });
     continue;
   }
-  const page = await browser.newPage();
+  const page = await (await browser.newContext({ ignoreHTTPSErrors: !!wssServer && name !== "chromium" })).newPage();
   page.on("console", (m) => console.error(`[${name}] ${m.text()}`));
   await page.goto(origin);
   await page.waitForFunction(() => window.ready === true);
   try {
-    if (mode === "echo") {
+    if (mode === "ice") {
+      const s = server(["ice"]);
+      await s.reg;
+      const off = await page.evaluate(([u]) => window.bench.iceOffer(u), [`stun:${s.extra.stun}`]);
+      const ans = new Promise((r) => { s.extra.onAnswer = r; });
+      s.write(`OFFER ${off.hex}`);
+      const line = await ans;
+      if (!line.startsWith("ANSWER ")) throw new Error(line);
+      const answerHex = line.slice(7);
+      const r = await page.evaluate(([a]) => window.bench.iceAnswer(a, 1 << 20), [answerHex]);
+      out.push({ browser: name, mode, offer_bytes: off.bytes, answer_bytes: answerHex.length / 2, ...r });
+      await s.stop();
+    } else if (mode === "wss") {
+      const r = await page.evaluate(([url]) => window.bench.echo(null, 1 << 20, url), [wssServer.extra.wss]);
+      out.push({ browser: name, mode, url: wssServer.extra.wss, ...r });
+    } else if (mode === "echo") {
       const s = server(["echo", ...(process.env.BIND ? ["--bind", process.env.BIND] : [])]);
       const reg = await s.reg;
       const r = await page.evaluate(([reg]) => window.bench.echo(reg, 1 << 20), [reg]);
@@ -101,5 +134,6 @@ for (const name of wanted) {
   }
   await browser.close();
 }
+if (wssServer) await wssServer.stop();
 http.close();
 console.log(JSON.stringify(out, null, 1));

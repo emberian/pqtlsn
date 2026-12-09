@@ -1,9 +1,10 @@
 //! The report's test 3, natively: a whole asymmetric notarized session with the notary dialing the
-//! prover over WebRTC Direct (as the browser seat does) sends, phase by phase, exactly the bytes
-//! and rounds of the same session over TCP.
+//! prover over WebRTC Direct, and over `wss://` (as the browser seat does), sends, phase by phase,
+//! exactly the bytes and rounds of the same session over TCP.
 
 #[path = "../../pqtlsn-mpc/tests/common/mod.rs"]
 mod common;
+mod wsscommon;
 
 use common::server::ServerFault;
 use common::{run_against_test_server, serial, test_pki};
@@ -29,6 +30,7 @@ fn bearer_range() -> std::ops::Range<usize> {
 enum Transport {
     Tcp,
     Direct,
+    Wss,
 }
 
 /// The notary's per-phase (name, bytes, rounds), and the session's wall time.
@@ -70,7 +72,22 @@ fn session_on(t: Transport) -> (Vec<(&'static str, u64, u64)>, Duration) {
             let a = ep.accept(Duration::from_secs(10)).expect("the notary's link");
             // In the solo flow the claim lands after preprocessing; here nothing checks a chain.
             a.permit.claimed(Instant::now()).unwrap();
-            (connect_prover_link(cfg, policy, a.link).unwrap(), server, Some(ep))
+            (connect_prover_link(cfg, policy, a.link).unwrap(), server, Some(Box::new(ep) as Box<dyn std::any::Any>))
+        }
+        Transport::Wss => {
+            let pki = wsscommon::pki("127.0.0.1");
+            let l = pqtlsn_transport::wss::WssListener::bind(pqtlsn_transport::wss::WssConfig {
+                bind: "127.0.0.1:0".parse().unwrap(),
+                chain: pki.leaf.0.clone(),
+                key: pki.leaf.1.clone(),
+                admission: Admission::new(Bounds::default()),
+            })
+            .unwrap();
+            let addr = l.local_addr();
+            let server = std::thread::spawn(move || serve_notary_link(Box::new(wsscommon::dial(addr, &pki.root).unwrap()), &notary, |_| {}));
+            let a = l.accept(Duration::from_secs(10)).expect("the notary's link");
+            a.permit.claimed(Instant::now()).unwrap();
+            (connect_prover_link(cfg, policy, a.link).unwrap(), server, Some(Box::new(l) as Box<dyn std::any::Any>))
         }
     };
     session.prepare().unwrap();
@@ -91,8 +108,10 @@ fn session_on(t: Transport) -> (Vec<(&'static str, u64, u64)>, Duration) {
 }
 
 #[test]
-fn asymmetric_session_over_webrtc_direct_matches_tcp() {
+fn asymmetric_session_over_webrtc_direct_and_wss_matches_tcp() {
     let (tcp, _) = session_on(Transport::Tcp);
     let (direct, _) = session_on(Transport::Direct);
-    assert_eq!(direct, tcp);
+    assert_eq!(direct, tcp, "WebRTC Direct");
+    let (wss, _) = session_on(Transport::Wss);
+    assert_eq!(wss, tcp, "wss");
 }

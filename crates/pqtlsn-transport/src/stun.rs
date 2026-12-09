@@ -50,6 +50,46 @@ pub fn binding_request(txid: [u8; 12]) -> Vec<u8> {
     m
 }
 
+/// The transaction id of a binding request with no USERNAME (a STUN server's query, not an ICE
+/// connectivity check).
+#[must_use]
+pub fn plain_binding_request(b: &[u8]) -> Option<[u8; 12]> {
+    let mut attrs = attributes(b, BINDING_REQUEST)?;
+    if attrs.any(|(t, _)| t == ATTR_USERNAME) {
+        return None;
+    }
+    b.get(8..20)?.try_into().ok()
+}
+
+/// A binding success response to `txid` reporting `mapped` (what a STUN server sends).
+#[must_use]
+pub fn binding_response(txid: [u8; 12], mapped: SocketAddr) -> Vec<u8> {
+    let mut key = [0u8; 16];
+    key[..4].copy_from_slice(&MAGIC.to_be_bytes());
+    key[4..].copy_from_slice(&txid);
+    let mut v = vec![0u8, 0];
+    v.extend_from_slice(&(mapped.port() ^ (MAGIC >> 16) as u16).to_be_bytes());
+    match mapped.ip() {
+        IpAddr::V4(a) => {
+            v[1] = 1;
+            v.extend(a.octets().iter().zip(key).map(|(x, k)| x ^ k));
+        }
+        IpAddr::V6(a) => {
+            v[1] = 2;
+            v.extend(a.octets().iter().zip(key).map(|(x, k)| x ^ k));
+        }
+    }
+    let mut m = Vec::with_capacity(24 + v.len());
+    m.extend_from_slice(&BINDING_SUCCESS.to_be_bytes());
+    m.extend_from_slice(&((4 + v.len()) as u16).to_be_bytes());
+    m.extend_from_slice(&MAGIC.to_be_bytes());
+    m.extend_from_slice(&txid);
+    m.extend_from_slice(&ATTR_XOR_MAPPED_ADDRESS.to_be_bytes());
+    m.extend_from_slice(&(v.len() as u16).to_be_bytes());
+    m.extend_from_slice(&v);
+    m
+}
+
 /// The XOR-MAPPED-ADDRESS of a binding success response to transaction `txid`.
 #[must_use]
 pub fn mapped_address(b: &[u8], txid: [u8; 12]) -> Option<SocketAddr> {
@@ -99,5 +139,11 @@ mod tests {
         r.extend_from_slice(&[0x00, 0x20, 0x00, 0x08, 0x00, 0x01, 0xa1, 0x47, 0xe1, 0x12, 0xa6, 0x43]);
         assert_eq!(mapped_address(&r, txid), Some("192.0.2.1:32853".parse().unwrap()));
         assert_eq!(mapped_address(&r, [0; 12]), None);
+        // Our own response encodes the same bytes, and IPv6 round-trips.
+        assert_eq!(binding_response(txid, "192.0.2.1:32853".parse().unwrap()), r);
+        let a6: SocketAddr = "[2001:db8::7]:9".parse().unwrap();
+        assert_eq!(mapped_address(&binding_response(txid, a6), txid), Some(a6));
+        assert_eq!(plain_binding_request(&binding_request(txid)), Some(txid));
+        assert_eq!(plain_binding_request(&m), None, "a connectivity check carries USERNAME");
     }
 }

@@ -53,6 +53,12 @@ fn main() {
     let delay = Duration::from_micros((arg("--delay-ms").map_or(0.0, |s| s.parse::<f64>().unwrap()) * 1e3) as u64);
     let rate = arg("--rate-mbit").map(|s| s.parse::<f64>().unwrap() * 1e6 / 8.0);
     let queue = arg("--queue-kb").map_or(1 << 20, |s| s.parse::<usize>().unwrap() * 1024);
+    if mode == "ice" {
+        return ice_answerer();
+    }
+    if mode == "wss" {
+        return wss_echo(arg("--bind").unwrap_or_else(|| "127.0.0.1:0".into()).parse().unwrap());
+    }
     let bind: SocketAddr = arg("--bind").unwrap_or_else(|| "127.0.0.1:0".into()).parse().unwrap();
     let shimmed = !delay.is_zero() || rate.is_some();
     let bounds = Bounds { max_per_source: 64, new_per_source: (1000, Duration::from_secs(60)), ..Bounds::default() };
@@ -252,4 +258,106 @@ fn wide(s: UdpSocket) -> UdpSocket {
         let _ = rustix::net::sockopt::set_socket_send_buffer_size(&s, 8 << 20);
     }
     s
+}
+
+/// `wss` mode: a WebSocket-over-TLS echo listener with a fresh self-signed IP-address certificate.
+/// Prints `WSS <url> <base64 sha256 of the SPKI>` (Chromium's `--ignore-certificate-errors-spki-list`
+/// trusts exactly that key) and a placeholder `REG` line.
+fn wss_echo(bind: SocketAddr) {
+    use pqtlsn_transport::wss::{WssConfig, WssListener};
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let cert = rcgen::CertificateParams::new(vec![bind.ip().to_string()]).unwrap().self_signed(&key).unwrap();
+    let spki = pqtlsn_crypto::sha2::sha256(&rcgen::PublicKeyData::subject_public_key_info(&key));
+    let l = WssListener::bind(WssConfig {
+        bind,
+        chain: vec![cert.der().to_vec()],
+        key: key.serialize_der(),
+        admission: Admission::new(Bounds { max_per_source: 64, new_per_source: (1000, Duration::from_secs(60)), ..Bounds::default() }),
+    })
+    .unwrap();
+    println!("WSS wss://{}/ {}", l.local_addr(), base64(&spki));
+    println!("REG -");
+    std::thread::spawn(|| {
+        let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
+        std::process::exit(0);
+    });
+    loop {
+        let Some(a) = l.accept(Duration::from_secs(3600)) else { continue };
+        let _ = a.permit.claimed(Instant::now());
+        std::thread::spawn(move || {
+            let mut link = a.link;
+            let mut b = vec![0u8; 1 << 16];
+            while let Ok(n) = link.recv(&mut b, Duration::from_secs(600)) {
+                if n == 0 || link.send(&b[..n]).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+}
+
+fn base64(b: &[u8]) -> String {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut s = String::new();
+    for c in b.chunks(3) {
+        let n = (u32::from(c[0]) << 16) | (u32::from(*c.get(1).unwrap_or(&0)) << 8) | u32::from(*c.get(2).unwrap_or(&0));
+        for i in 0..4 {
+            s.push(if i <= c.len() { A[((n >> (18 - 6 * i)) & 63) as usize] as char } else { '=' });
+        }
+    }
+    s
+}
+
+/// `ice` mode: a tier 2 prover (full ICE) on loopback with a STUN responder beside it. Prints
+/// `STUN <addr>`; for each `OFFER <hex>` line on stdin prints `ANSWER <hex>`, then echoes on the
+/// link that opens. Exits when stdin closes.
+fn ice_answerer() {
+    use pqtlsn_transport::ice::{Contact, IceEndpoint};
+    use std::io::BufRead;
+    let stun = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let stun_addr = stun.local_addr().unwrap();
+    std::thread::spawn(move || {
+        let mut b = [0u8; 1500];
+        while let Ok((n, src)) = stun.recv_from(&mut b) {
+            if let Some(txid) = pqtlsn_transport::stun::plain_binding_request(&b[..n]) {
+                let _ = stun.send_to(&pqtlsn_transport::stun::binding_response(txid, src), src);
+            }
+        }
+    });
+    let bounds = Bounds { max_per_source: 64, new_per_source: (1000, Duration::from_secs(60)), ..Bounds::default() };
+    let ep = Arc::new(
+        IceEndpoint::new(
+            Box::new(pqtlsn_transport::datagram::Udp::bind("127.0.0.1:0".parse().unwrap()).unwrap()),
+            generate_certificate(),
+            Admission::new(bounds),
+            vec![stun_addr],
+        )
+        .unwrap(),
+    );
+    println!("STUN {stun_addr}");
+    println!("REG -");
+    let ep2 = ep.clone();
+    std::thread::spawn(move || loop {
+        let Some(a) = ep2.accept(Duration::from_secs(3600)) else { continue };
+        let _ = a.permit.claimed(Instant::now());
+        std::thread::spawn(move || {
+            let mut link = a.link;
+            let mut b = vec![0u8; 1 << 16];
+            while let Ok(n) = link.recv(&mut b, Duration::from_secs(600)) {
+                if n == 0 || link.send(&b[..n]).is_err() {
+                    break;
+                }
+            }
+        });
+    });
+    for line in std::io::stdin().lock().lines() {
+        let Ok(line) = line else { break };
+        let Some(hex) = line.strip_prefix("OFFER ") else { continue };
+        let bytes: Vec<u8> = (0..hex.len()).step_by(2).filter_map(|i| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok()).collect();
+        match Contact::decode(&bytes).map(|o| ep.answer(&o)) {
+            Some(Ok(a)) => println!("ANSWER {}", a.encode().unwrap().iter().map(|b| format!("{b:02x}")).collect::<String>()),
+            other => println!("ANSWER-ERROR {other:?}"),
+        }
+    }
+    std::process::exit(0);
 }

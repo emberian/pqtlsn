@@ -21,10 +21,10 @@ str0m = { version = "0.26", default-features = false, features = ["rust-crypto"]
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 
-# Socket buffer sizes (a 4 MiB SCTP window overflows the default UDP receive buffer, and each drop
+# Socket buffer sizes, and `poll` for the wss I/O thread (a 4 MiB SCTP window overflows the default UDP receive buffer, and each drop
 # costs SCTP a retransmission timeout of at least a second), without unsafe code here.
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1.1", default-features = false, features = ["std", "net"] }
+rustix = { version = "1.1", default-features = false, features = ["std", "net", "event"] }
 
 [dev-dependencies]
 # tests/session.rs runs a whole notarized session over each transport with pqtlsn-mpc's own test

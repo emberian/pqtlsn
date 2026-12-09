@@ -13,22 +13,41 @@
 //!   challenge certificate and the connection is closed after the handshake (RFC 8737). Renewal
 //!   therefore works while the listener holds port 443.
 //!
+//! **Obtaining the certificate** (ember's to do on a host with a public address; Let's Encrypt
+//! issues IP-address certificates only under the `shortlived` profile, valid 6 days, by http-01):
+//!
+//! 1. Open TCP 80 (the challenge) and the listener's port (443, so UDP-blocked networks that pass
+//!    only web traffic reach it) to the prover's public IPv4 address `A.B.C.D`.
+//! 2. Certbot 5.4 or later (`--ip-address` arrived in 5.3; webroot for IP addresses in 5.4), with
+//!    nothing else on port 80: `certbot certonly --standalone --preferred-profile shortlived
+//!    --ip-address A.B.C.D`. The files land in `/etc/letsencrypt/live/A.B.C.D/`. Try `--staging`
+//!    first.
+//! 3. Renewal runs at half the lifetime (3 days) from certbot's timer. Its `--deploy-hook` (set
+//!    with `certbot reconfigure`) tells the prover to call [`load_pem`] and
+//!    [`WssListener::set_certificate`]; open connections keep their session.
+//! 4. Without port 80, an ACME client that speaks tls-alpn-01 can validate on the listener's own
+//!    port: install its challenge certificate with [`WssListener::set_acme_challenge`]. Certbot
+//!    does not speak tls-alpn-01.
+//!
 //! The certificate authenticates nothing pqtlsn relies on: the link layer above authenticates
 //! the prover by its ML-DSA key and seals every byte. It only gets the browser to open the socket.
 //!
 //! Messages are binary, at most [`MESSAGE`] bytes each way (the listener refuses larger ones, so
 //! a peer cannot make it buffer more), and carry the link's bytes with no meaning to their
-//! boundaries. Pings are answered by tungstenite.
+//! boundaries. Pings are answered by tungstenite. Each connection has one I/O thread that owns
+//! the socket; the protocol talks to it through the same [`Pipe`] the WebRTC links use.
 
 use crate::admission::{Admission, Permit};
+use crate::pipe::{Pipe, PipeLink};
 use crate::Accepted;
-use pqtlsn_mpc::net::Link;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::server::{ClientHello, ResolvesServerCert, ServerConfig, ServerConnection};
 use rustls::sign::CertifiedKey;
 use rustls::StreamOwned;
-use std::io::{self, ErrorKind};
+use std::io::{self, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::os::fd::{AsFd, BorrowedFd};
+use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, RwLock};
@@ -48,6 +67,20 @@ fn certified(chain: Vec<Vec<u8>>, pkcs8_key: Vec<u8>) -> io::Result<Arc<Certifie
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(pkcs8_key));
     let signer = rustls::crypto::aws_lc_rs::sign::any_supported_type(&key).map_err(|e| io::Error::new(ErrorKind::InvalidInput, e))?;
     Ok(Arc::new(CertifiedKey::new(chain.into_iter().map(CertificateDer::from).collect(), signer)))
+}
+
+/// A certificate chain and PKCS#8 key from the PEM files an ACME client writes (certbot:
+/// `/etc/letsencrypt/live/<ip>/fullchain.pem` and `privkey.pem`), for [`WssConfig`] and
+/// [`WssListener::set_certificate`].
+pub fn load_pem(fullchain: &std::path::Path, privkey: &std::path::Path) -> io::Result<(Vec<Vec<u8>>, Vec<u8>)> {
+    use rustls::pki_types::pem::PemObject;
+    let bad = |e: rustls::pki_types::pem::Error| io::Error::new(ErrorKind::InvalidData, e.to_string());
+    let chain = CertificateDer::pem_file_iter(fullchain).map_err(bad)?.map(|c| c.map(|c| c.to_vec())).collect::<Result<Vec<_>, _>>().map_err(bad)?;
+    let key = PrivatePkcs8KeyDer::from_pem_file(privkey).map_err(bad)?;
+    if chain.is_empty() {
+        return Err(io::Error::new(ErrorKind::InvalidData, "no certificate in the chain file"));
+    }
+    Ok((chain, key.secret_pkcs8_der().to_vec()))
 }
 
 /// The current certificate, and the ACME challenge certificate while a validation runs.
@@ -165,7 +198,11 @@ fn handshake(sock: TcpStream, peer: SocketAddr, tls: &Arc<ServerConfig>, permit:
     let _ = sock.set_nodelay(true);
     let _ = sock.set_read_timeout(Some(HANDSHAKE));
     let _ = sock.set_write_timeout(Some(HANDSHAKE));
-    let Ok(conn) = ServerConnection::new(tls.clone()) else { return };
+    let Ok(mut conn) = ServerConnection::new(tls.clone()) else { return };
+    // rustls's writer returns Ok(0) when its plaintext limit is reached, which tungstenite takes
+    // for a reset connection. The I/O thread bounds what is buffered instead: it takes no more
+    // link bytes while rustls still holds records the socket has not taken.
+    conn.set_buffer_limit(None);
     let mut s: Tls = StreamOwned::new(conn, sock);
     while s.conn.is_handshaking() {
         if Instant::now() >= deadline || s.conn.complete_io(&mut s.sock).is_err() {
@@ -183,130 +220,126 @@ fn handshake(sock: TcpStream, peer: SocketAddr, tls: &Arc<ServerConfig>, permit:
     if permit.opened(Instant::now()).is_err() {
         return;
     }
-    let link = WssLink { ws, permit: permit.clone(), pending: Vec::new(), at: 0, closed: false };
-    let _ = tx.try_send(Accepted { link: Box::new(link), permit, peer, remote_certhash: None });
+    if ws.get_ref().sock.set_nonblocking(true).is_err() {
+        return;
+    }
+    let Ok((wake_rx, wake)) = waker() else { return };
+    let pipe = Pipe::new(wake);
+    let link = PipeLink::new(pipe.clone(), Some(permit.clone()));
+    if tx.try_send(Accepted { link: Box::new(link), permit: permit.clone(), peer, remote_certhash: None }).is_ok() {
+        io_loop(ws, pipe, permit, wake_rx);
+    }
 }
 
 /// How long TLS plus the upgrade may take (the admission's handshake bound also applies).
 const HANDSHAKE: Duration = Duration::from_secs(10);
-/// How long one send may stay blocked on a peer that does not read.
-const SEND_STALL: Duration = Duration::from_secs(120);
+/// How long the I/O thread sleeps in `poll` at most (the permit's expiry is checked this often).
+const POLL: Duration = Duration::from_millis(500);
+/// Bytes tungstenite may hold unsent before the I/O thread stops taking more from the link.
+const WRITE_BACKLOG: usize = 1 << 20;
 
-/// A WebSocket as a [`Link`]: used from the protocol's thread only, no driver thread.
-pub struct WssLink {
-    ws: WebSocket<Tls>,
-    permit: Permit,
-    /// The unread rest of the last message.
-    pending: Vec<u8>,
-    at: usize,
-    closed: bool,
+/// Wakes the I/O thread: one byte into a socketpair (dropped if one is already waiting).
+fn waker() -> io::Result<(UnixStream, Box<dyn Fn() + Send + Sync>)> {
+    let (tx, rx) = UnixStream::pair()?;
+    tx.set_nonblocking(true)?;
+    rx.set_nonblocking(true)?;
+    Ok((
+        rx,
+        Box::new(move || {
+            let _ = (&tx).write(&[0]);
+        }),
+    ))
 }
 
-impl WssLink {
-    fn check(&mut self) -> io::Result<()> {
-        if self.closed {
-            return Err(ErrorKind::BrokenPipe.into());
+/// The connection's I/O thread: moves link bytes into WebSocket messages and received messages
+/// into the link, never blocking on one direction while the other has work (the TCP mesh's
+/// reader thread gives the same guarantee: two peers sending large flights at once cannot
+/// deadlock).
+fn io_loop(mut ws: WebSocket<Tls>, pipe: Arc<Pipe>, permit: Permit, wake_rx: UnixStream) {
+    let mut backlog = 0usize;
+    let mut want_write;
+    loop {
+        // Out: link bytes become messages while tungstenite's backlog is small.
+        while backlog < WRITE_BACKLOG && !ws.get_ref().conn.wants_write() && pipe.has_out() {
+            let chunk = pipe.peek_out(MESSAGE);
+            match ws.write(Message::Binary(chunk.clone().into())) {
+                Ok(()) => {
+                    pipe.consume_out(chunk.len());
+                    backlog += chunk.len();
+                }
+                Err(e) if would_block(&e) => {
+                    // Queued: the frame is in tungstenite's buffer.
+                    pipe.consume_out(chunk.len());
+                    backlog += chunk.len();
+                    break;
+                }
+                Err(_) => return pipe.set_remote_closed(),
+            }
         }
-        if self.permit.expired(Instant::now()) {
-            self.close();
-            return Err(io::Error::new(ErrorKind::TimedOut, "unclaimed for too long"));
+        match ws.flush() {
+            Ok(()) => {
+                backlog = 0;
+                want_write = false;
+            }
+            Err(e) if would_block(&e) => want_write = true,
+            Err(_) => return pipe.set_remote_closed(),
         }
-        Ok(())
+        // In: everything readable now, including what rustls has already decrypted.
+        loop {
+            match ws.read() {
+                Ok(Message::Binary(b)) => {
+                    if !pipe.push_in(&b) {
+                        return;
+                    }
+                }
+                // Text is not ours; pings were answered inside `read`.
+                Ok(Message::Text(_)) => return pipe.set_remote_closed(),
+                Ok(Message::Close(_)) => {
+                    pipe.set_remote_closed();
+                    let _ = ws.flush();
+                    return;
+                }
+                Ok(_) => {}
+                Err(e) if would_block(&e) => break,
+                Err(_) => return pipe.set_remote_closed(),
+            }
+        }
+        if permit.expired(Instant::now()) {
+            return pipe.set_remote_closed();
+        }
+        if pipe.local_done() && !want_write {
+            let _ = ws.close(None);
+            let _ = ws.flush();
+            // Wait (bounded) for the peer's close frame, then end.
+            let until = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < until {
+                match ws.read() {
+                    Ok(Message::Close(_)) | Err(tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed) => break,
+                    Err(e) if would_block(&e) => wait(ws.get_ref().sock.as_fd(), wake_rx.as_fd(), false, Duration::from_millis(50)),
+                    Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+            return pipe.set_remote_closed();
+        }
+        wait(ws.get_ref().sock.as_fd(), wake_rx.as_fd(), want_write, POLL);
+        let mut sink = [0u8; 64];
+        while matches!((&wake_rx).read(&mut sink), Ok(n) if n > 0) {}
     }
+}
 
-    fn set_timeouts(&mut self, read: Duration, write: Duration) {
-        let s = &self.ws.get_ref().sock;
-        let _ = s.set_read_timeout(Some(read.max(Duration::from_millis(1))));
-        let _ = s.set_write_timeout(Some(write));
+/// Block until the socket is readable (or writable, if `write`), the waker fires, or `timeout`.
+fn wait(sock: BorrowedFd<'_>, wake: BorrowedFd<'_>, write: bool, timeout: Duration) {
+    use rustix::event::{poll, PollFd, PollFlags, Timespec};
+    let mut flags = PollFlags::IN;
+    if write {
+        flags |= PollFlags::OUT;
     }
+    let mut fds = [PollFd::from_borrowed_fd(sock, flags), PollFd::from_borrowed_fd(wake, PollFlags::IN)];
+    let t = Timespec { tv_sec: timeout.as_secs() as _, tv_nsec: timeout.subsec_nanos() as _ };
+    let _ = poll(&mut fds, Some(&t));
 }
 
 fn would_block(e: &tungstenite::Error) -> bool {
-    matches!(e, tungstenite::Error::Io(io) if matches!(io.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut))
-}
-
-fn io_err(e: tungstenite::Error) -> io::Error {
-    match e {
-        tungstenite::Error::Io(e) => e,
-        e => io::Error::other(e),
-    }
-}
-
-impl Link for WssLink {
-    fn send(&mut self, bytes: &[u8]) -> io::Result<()> {
-        self.check()?;
-        self.set_timeouts(SEND_STALL, SEND_STALL);
-        for c in bytes.chunks(MESSAGE) {
-            match self.ws.write(Message::Binary(c.to_vec().into())) {
-                Ok(()) => {}
-                Err(e) if would_block(&e) => return Err(io::Error::new(ErrorKind::TimedOut, "peer stopped reading")),
-                Err(e) => return Err(io_err(e)),
-            }
-        }
-        self.ws.flush().map_err(io_err)
-    }
-
-    fn recv(&mut self, buf: &mut [u8], timeout: Duration) -> io::Result<usize> {
-        let until = Instant::now() + timeout;
-        loop {
-            if self.at < self.pending.len() {
-                let n = buf.len().min(self.pending.len() - self.at);
-                buf[..n].copy_from_slice(&self.pending[self.at..self.at + n]);
-                self.at += n;
-                return Ok(n);
-            }
-            if self.closed {
-                return Ok(0);
-            }
-            self.check()?;
-            let left = until.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return Err(ErrorKind::TimedOut.into());
-            }
-            self.set_timeouts(left, SEND_STALL);
-            match self.ws.read() {
-                Ok(Message::Binary(b)) => {
-                    self.pending = b.to_vec();
-                    self.at = 0;
-                }
-                Ok(Message::Close(_)) => {
-                    self.closed = true;
-                    return Ok(0);
-                }
-                // Text is not ours; pings were answered inside `read`.
-                Ok(Message::Text(_)) => {
-                    self.close();
-                    return Err(io::Error::new(ErrorKind::InvalidData, "text message"));
-                }
-                Ok(_) => {}
-                Err(e) if would_block(&e) => {
-                    // A pong queued by `read` goes out with the next flush.
-                    let _ = self.ws.flush();
-                }
-                Err(tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed) => {
-                    self.closed = true;
-                    return Ok(0);
-                }
-                Err(e) => {
-                    self.closed = true;
-                    return Err(io_err(e));
-                }
-            }
-        }
-    }
-
-    fn close(&mut self) {
-        if !self.closed {
-            self.closed = true;
-            self.set_timeouts(Duration::from_secs(2), Duration::from_secs(2));
-            let _ = self.ws.close(None);
-            let _ = self.ws.flush();
-        }
-    }
-}
-
-impl Drop for WssLink {
-    fn drop(&mut self) {
-        self.close();
-    }
+    matches!(e, tungstenite::Error::Io(io) if matches!(io.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted))
 }

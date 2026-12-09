@@ -15,11 +15,15 @@
 //! bounds connections that arrive before their request is claimed.
 
 pub mod admission;
+pub mod datagram;
+pub mod ice;
 pub mod pipe;
 pub mod registration;
 pub mod rtc;
+pub mod sim;
 pub mod stun;
 pub mod trace;
+#[cfg(unix)]
 pub mod wss;
 
 use admission::Permit;

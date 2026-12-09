@@ -27,6 +27,7 @@
 //! handshake (ICE, DTLS, SCTP) must finish within the handshake timeout.
 
 use crate::admission::{Admission, Permit};
+use crate::datagram::{Datagrams, Udp, Wake};
 use crate::pipe::{Pipe, PipeLink};
 use crate::registration::Registration;
 use crate::stun;
@@ -34,7 +35,7 @@ pub use crate::Accepted;
 use pqtlsn_mpc::net::Link;
 use std::collections::HashMap;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TrySendError};
 use std::sync::Arc;
@@ -92,44 +93,13 @@ pub struct DirectConfig {
     pub admission: Admission,
 }
 
-/// Wakes the driver thread out of its socket wait: a one-byte datagram from a loopback socket the
-/// driver recognises by its address. Sent only when the driver is not already due to wake.
-#[derive(Clone)]
-pub(crate) struct Waker {
-    sock: Arc<UdpSocket>,
-    target: SocketAddr,
-    pending: Arc<AtomicBool>,
-}
-
-impl Waker {
-    fn new(endpoint: SocketAddr) -> io::Result<Self> {
-        let (any, target_ip) = match endpoint.ip() {
-            IpAddr::V4(a) => {
-                (SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), if a.is_unspecified() { Ipv4Addr::LOCALHOST.into() } else { endpoint.ip() })
-            }
-            IpAddr::V6(a) => {
-                (SocketAddr::from((Ipv6Addr::LOCALHOST, 0)), if a.is_unspecified() { Ipv6Addr::LOCALHOST.into() } else { endpoint.ip() })
-            }
-        };
-        let sock = UdpSocket::bind(any)?;
-        Ok(Self { sock: Arc::new(sock), target: SocketAddr::new(target_ip, endpoint.port()), pending: Arc::new(AtomicBool::new(false)) })
-    }
-
-    pub(crate) fn wake(&self) {
-        if !self.pending.swap(true, Ordering::AcqRel) {
-            let _ = self.sock.send_to(&[0], self.target);
-        }
-    }
-
-    fn addr(&self) -> Option<SocketAddr> {
-        self.sock.local_addr().ok()
-    }
-}
-
 /// Something for the driver thread to do besides the socket.
 pub(crate) enum Cmd {
     /// Run this prepared peer (tier 2: credentials, candidates and fingerprint already set).
     Add(Box<Peer>),
+    /// Send a STUN binding request to `server` and report the mapped address (the
+    /// server-reflexive candidate of this socket).
+    Stun { server: SocketAddr, txid: [u8; 12], reply: Sender<SocketAddr> },
 }
 
 /// One remote browser.
@@ -150,6 +120,19 @@ pub(crate) struct Peer {
     pub(crate) closing: Option<Instant>,
     /// When the stream reset was sent.
     pub(crate) reset_at: Option<Instant>,
+}
+
+impl Peer {
+    pub(crate) fn new(
+        rtc: Rtc,
+        channel: ChannelId,
+        pipe: Arc<Pipe>,
+        permit: Permit,
+        remote: SocketAddr,
+        accept: Option<SyncSender<Accepted>>,
+    ) -> Self {
+        Self { rtc, channel, pipe, permit, remote, handed: false, accept, open: false, dead: false, closing: None, reset_at: None }
+    }
 }
 
 /// How long the connection outlives the stream reset that closes its channel.
@@ -212,22 +195,23 @@ impl PeerSetup {
 
 /// The socket's driver thread.
 pub(crate) struct Driver {
-    sock: UdpSocket,
+    net: Box<dyn Datagrams>,
     setup: PeerSetup,
     /// Tier 1: accept new browsers by their first binding request, into this queue.
     lite: Option<(Admission, SyncSender<Accepted>)>,
     cmds: Receiver<Cmd>,
-    waker: Waker,
+    wake: Wake,
     stop: Arc<AtomicBool>,
     peers: Vec<Peer>,
     by_addr: HashMap<SocketAddr, usize>,
+    stun: Vec<([u8; 12], SocketAddr, Sender<SocketAddr>, Instant)>,
 }
 
 /// A driver thread and the way to reach it.
 pub(crate) struct Running {
     pub(crate) local: SocketAddr,
     pub(crate) cmds: Sender<Cmd>,
-    pub(crate) waker: Waker,
+    pub(crate) wake: Wake,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -235,77 +219,53 @@ pub(crate) struct Running {
 impl Running {
     pub(crate) fn send(&self, c: Cmd) {
         let _ = self.cmds.send(c);
-        self.waker.wake();
+        (self.wake)();
     }
 }
 
 impl Drop for Running {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
-        self.waker.wake();
+        (self.wake)();
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
     }
 }
 
-/// Start a driver on `sock`. `public`: the local candidate's address if not the socket's.
+/// Start a driver on `net`. `public`: the local candidate's address if not the socket's.
 pub(crate) fn spawn(
-    sock: UdpSocket,
+    net: Box<dyn Datagrams>,
     public: Option<SocketAddr>,
     cert: DtlsCert,
     lite: Option<(Admission, SyncSender<Accepted>)>,
 ) -> io::Result<Running> {
-    widen_buffers(&sock);
-    let bound = sock.local_addr()?;
-    let local = public.unwrap_or(bound);
-    let waker = Waker::new(bound)?;
+    let local = public.unwrap_or_else(|| net.local_addr());
+    let wake = net.waker();
     let stop = Arc::new(AtomicBool::new(false));
     let (tx, rx) = mpsc::channel();
     let mut d = Driver {
-        sock,
+        net,
         setup: PeerSetup { cert, local },
         lite,
         cmds: rx,
-        waker: waker.clone(),
+        wake: wake.clone(),
         stop: stop.clone(),
         peers: Vec::new(),
         by_addr: HashMap::new(),
+        stun: Vec::new(),
     };
     let thread = std::thread::Builder::new().name("pqtlsn-rtc".into()).spawn(move || d.run())?;
-    Ok(Running { local, cmds: tx, waker, stop, thread: Some(thread) })
-}
-
-/// Socket buffers for a full SCTP window in each direction (the OS may cap them lower; that only
-/// costs throughput).
-pub(crate) const SOCKET_BUFFER: usize = 8 << 20;
-
-fn widen_buffers(sock: &UdpSocket) {
-    #[cfg(unix)]
-    {
-        for size in [SOCKET_BUFFER, SOCKET_BUFFER / 2, SOCKET_BUFFER / 4] {
-            if rustix::net::sockopt::set_socket_recv_buffer_size(sock, size).is_ok() {
-                break;
-            }
-        }
-        for size in [SOCKET_BUFFER, SOCKET_BUFFER / 2, SOCKET_BUFFER / 4] {
-            if rustix::net::sockopt::set_socket_send_buffer_size(sock, size).is_ok() {
-                break;
-            }
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = sock;
+    Ok(Running { local, cmds: tx, wake, stop, thread: Some(thread) })
 }
 
 impl Driver {
     fn run(&mut self) {
         let mut buf = vec![0u8; 2048];
-        let wake_from = self.waker.addr();
         while !self.stop.load(Ordering::Acquire) {
             let now = Instant::now();
             while let Ok(c) = self.cmds.try_recv() {
-                self.command(c);
+                self.command(c, now);
             }
             let mut next = now + Duration::from_millis(100);
             for i in 0..self.peers.len() {
@@ -314,21 +274,11 @@ impl Driver {
                 }
             }
             self.reap();
+            self.stun.retain(|s| now.saturating_duration_since(s.3) < Duration::from_secs(5));
             let wait = next.saturating_duration_since(Instant::now()).max(Duration::from_millis(1));
-            if self.sock.set_read_timeout(Some(wait)).is_err() {
-                break;
-            }
-            match self.sock.recv_from(&mut buf) {
-                Ok((n, src)) => {
-                    if Some(src) == wake_from {
-                        self.waker.pending.store(false, Ordering::Release);
-                        continue;
-                    }
-                    self.datagram(src, &buf[..n], Instant::now());
-                }
-                Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted) => {}
-                // An ICMP unreachable surfaces as a reset on some systems: not fatal for the socket.
-                Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {}
+            match self.net.recv(&mut buf, wait) {
+                Ok(Some((n, src))) => self.datagram(src, &buf[..n], Instant::now()),
+                Ok(None) => {}
                 Err(_) => break,
             }
         }
@@ -338,21 +288,36 @@ impl Driver {
         }
     }
 
-    fn command(&mut self, c: Cmd) {
+    fn command(&mut self, c: Cmd, now: Instant) {
         match c {
-            Cmd::Add(p) => {
-                self.by_addr.insert(p.remote, self.peers.len());
-                self.peers.push(*p);
+            // Routed by `accepts` (its ICE credentials) until a packet from it is seen.
+            Cmd::Add(p) => self.peers.push(*p),
+            Cmd::Stun { server, txid, reply } => {
+                self.net.send_to(&stun::binding_request(txid), server);
+                self.stun.push((txid, server, reply, now));
             }
         }
     }
 
     fn datagram(&mut self, src: SocketAddr, b: &[u8], now: Instant) {
+        if let Some(k) = self.stun.iter().position(|s| s.1 == src && stun::mapped_address(b, s.0).is_some()) {
+            let (txid, _, reply, _) = self.stun.swap_remove(k);
+            if let Some(a) = stun::mapped_address(b, txid) {
+                let _ = reply.send(a);
+            }
+            return;
+        }
         let Ok(recv) = Receive::new(Protocol::Udp, src, self.setup.local, b) else { return };
         let input = Input::Receive(now, recv);
         let i = match self.by_addr.get(&src) {
             Some(&i) => Some(i),
-            None => self.peers.iter().position(|p| !p.dead && p.rtc.accepts(&input)),
+            None => {
+                let i = self.peers.iter().position(|p| !p.dead && p.rtc.accepts(&input));
+                if let Some(i) = i {
+                    self.by_addr.insert(src, i);
+                }
+                i
+            }
         };
         let i = match i {
             Some(i) => i,
@@ -387,29 +352,17 @@ impl Driver {
         let creds = IceCreds { ufrag: local.into(), pass: local.into() };
         let remote_creds = IceCreds { ufrag: remote.into(), pass: remote.into() };
         let (rtc, channel) = self.setup.rtc(creds, remote_creds, None, Role::Answer { lite: true }, now);
-        let w = self.waker.clone();
-        let pipe = Pipe::new(Box::new(move || w.wake()));
+        let w = self.wake.clone();
+        let pipe = Pipe::new(Box::new(move || w()));
         self.by_addr.insert(src, self.peers.len());
-        self.peers.push(Peer {
-            rtc,
-            channel,
-            pipe,
-            permit,
-            remote: src,
-            handed: false,
-            accept: Some(accept.clone()),
-            open: false,
-            dead: false,
-            closing: None,
-            reset_at: None,
-        });
+        self.peers.push(Peer::new(rtc, channel, pipe, permit, src, Some(accept.clone())));
         Some(self.peers.len() - 1)
     }
 
     /// Advance peer `i` to `now`: deadlines, queued bytes, and everything `str0m` has to say.
     /// The time it next wants attention.
     fn service(&mut self, i: usize, now: Instant) -> Option<Instant> {
-        let sock = &self.sock;
+        let net = &self.net;
         let p = &mut self.peers[i];
         if p.dead {
             return None;
@@ -459,7 +412,7 @@ impl Driver {
                     return Some(t);
                 }
                 Ok(Output::Transmit(t)) => {
-                    let _ = sock.send_to(&t.contents, t.destination);
+                    net.send_to(&t.contents, t.destination);
                 }
                 Ok(Output::Event(e)) => match e {
                     Event::ChannelOpen(id, _) if id == p.channel => opened(p, now),
@@ -553,10 +506,9 @@ const ACCEPT_QUEUE: usize = 16;
 
 impl DirectEndpoint {
     pub fn bind(cfg: DirectConfig) -> io::Result<Self> {
-        let sock = UdpSocket::bind(cfg.bind)?;
         let hash = certhash(&cfg.cert);
         let (tx, rx) = mpsc::sync_channel(ACCEPT_QUEUE);
-        let running = spawn(sock, cfg.public, cfg.cert, Some((cfg.admission, tx)))?;
+        let running = spawn(Box::new(Udp::bind(cfg.bind)?), cfg.public, cfg.cert, Some((cfg.admission, tx)))?;
         let registration = Registration { addr: running.local, certhash: hash };
         Ok(Self { _running: running, registration, accepted: rx })
     }
@@ -607,15 +559,25 @@ impl Drop for OwnedLink {
 /// Run the peer `build` makes (an offerer whose candidates are set) on its own driver over `sock`,
 /// and wait for its channel to open.
 pub(crate) fn run_dialer(
-    sock: UdpSocket,
+    net: Box<dyn Datagrams>,
     cert: DtlsCert,
-    build: impl FnOnce(&PeerSetup, &Waker, Instant) -> Peer,
+    build: impl FnOnce(&PeerSetup, &Wake, Instant) -> Peer,
     timeout: Duration,
 ) -> io::Result<Box<dyn Link>> {
-    let running = spawn(sock, None, cert.clone(), None)?;
+    let running = spawn(net, None, cert.clone(), None)?;
+    dial_on(running, cert, build, timeout)
+}
+
+/// [`run_dialer`] on a driver that is already running (one that gathered its candidates first).
+pub(crate) fn dial_on(
+    running: Running,
+    cert: DtlsCert,
+    build: impl FnOnce(&PeerSetup, &Wake, Instant) -> Peer,
+    timeout: Duration,
+) -> io::Result<Box<dyn Link>> {
     let setup = PeerSetup { cert, local: running.local };
     let (tx, rx) = mpsc::sync_channel(1);
-    let mut peer = build(&setup, &running.waker, Instant::now());
+    let mut peer = build(&setup, &running.wake, Instant::now());
     peer.accept = Some(tx);
     let pipe = peer.pipe.clone();
     running.send(Cmd::Add(Box::new(peer)));
@@ -626,7 +588,7 @@ pub(crate) fn run_dialer(
 /// Dial a tier 1 prover from its registration, as a browser does (the native counterpart of
 /// `seat/web/rtc-direct.js`), from a UDP socket bound to `bind`.
 pub fn dial_direct(reg: &Registration, bind: SocketAddr, timeout: Duration) -> io::Result<Box<dyn Link>> {
-    let sock = UdpSocket::bind(bind)?;
+    let net = Box::new(Udp::bind(bind)?);
     let mut r = [0u8; 48];
     pqtlsn_crypto::rng::os_random(&mut r);
     const CHARS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -636,7 +598,7 @@ pub fn dial_direct(reg: &Registration, bind: SocketAddr, timeout: Duration) -> i
     let target = reg.addr;
     let fp = reg.certhash;
     run_dialer(
-        sock,
+        net,
         generate_certificate(),
         move |setup, waker, now| {
             let (mut rtc, channel) =
@@ -645,19 +607,7 @@ pub fn dial_direct(reg: &Registration, bind: SocketAddr, timeout: Duration) -> i
             let w = waker.clone();
             let admission = Admission::new(crate::admission::Bounds::default());
             let permit = admission.begin(target.ip(), now).expect("a fresh admission admits one");
-            Peer {
-                rtc,
-                channel,
-                pipe: Pipe::new(Box::new(move || w.wake())),
-                permit,
-                remote: target,
-                handed: false,
-                accept: None,
-                open: false,
-                dead: false,
-                closing: None,
-                reset_at: None,
-            }
+            Peer::new(rtc, channel, Pipe::new(Box::new(move || w())), permit, target, None)
         },
         timeout,
     )
