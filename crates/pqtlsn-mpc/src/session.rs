@@ -442,12 +442,24 @@ pub fn application_stage(cfg: &Config, master: &[Handle], handshake_hash: &[u8])
     let (seats, t) = (cfg.mode.seats(), cfg.mode.threshold());
     let mut b = Builder::new();
     let ms = b.carried(8 * hl);
-    let ms_key = gadgets::hmac_key(&mut b, alg, &ms);
-    let cats = gadgets::hkdf_expand_label(&mut b, &ms_key, "c ap traffic", handshake_hash, hl);
-    let sats = gadgets::hkdf_expand_label(&mut b, &ms_key, "s ap traffic", handshake_hash, hl);
-    let c_key = gadgets::hmac_key(&mut b, alg, &cats);
-    let mut keep = gadgets::hkdf_expand_label(&mut b, &c_key, "key", b"", 32);
-    keep.extend(gadgets::hkdf_expand_label(&mut b, &c_key, "iv", b"", 12));
+    // RFC 8446 §7.1/§7.3: SATS_0 and the client write key and IV. For SHA-256 this is the
+    // Lean-emitted program `app_keys_sha256.prog`, proved to output
+    // CATS_0 ‖ SATS_0 ‖ key ‖ iv (`PqTlsn.Circuit.Kdf.appKeys_eval`); SHA-384 composes the
+    // HMAC gadgets.
+    let (sats, keep) = if alg == pqtlsn_crypto::kdf::HashAlg::Sha256 {
+        let mut x = ms.clone();
+        x.extend(const_bytes(handshake_hash));
+        let out = crate::xorand::Program::AppKeysSha256.prog().instantiate(&mut b, &x);
+        (out[256..512].to_vec(), out[512..].to_vec())
+    } else {
+        let ms_key = gadgets::hmac_key(&mut b, alg, &ms);
+        let cats = gadgets::hkdf_expand_label(&mut b, &ms_key, "c ap traffic", handshake_hash, hl);
+        let sats = gadgets::hkdf_expand_label(&mut b, &ms_key, "s ap traffic", handshake_hash, hl);
+        let c_key = gadgets::hmac_key(&mut b, alg, &cats);
+        let mut keep = gadgets::hkdf_expand_label(&mut b, &c_key, "key", b"", 32);
+        keep.extend(gadgets::hkdf_expand_label(&mut b, &c_key, "iv", b"", 12));
+        (sats, keep)
+    };
     let pad = b.inputs(0, 8 * hl);
     let q = b.xor_many(&sats, &pad);
     // Every seat contributes to every coefficient: unknown unless all seats collude.
