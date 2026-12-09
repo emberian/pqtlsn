@@ -13,6 +13,7 @@ use pqtlsn_crypto::tls13::{self, CipherSuite, NamedGroup};
 use pqtlsn_crypto::{chacha20, poly1305};
 use pqtlsn_mpc::garble::{Stage, StageResult};
 use pqtlsn_mpc::gtp::{Gtp, NOTARY, PROVER};
+use pqtlsn_mpc::keyupdate::{key_update_stage, next_traffic_secret};
 use pqtlsn_mpc::party::{all_ok, local_parties, run_all, AsParty, Party};
 use pqtlsn_mpc::session::{application_stage, handshake_stage, open_stage, request_stage, transcript_bits, Config, Mode};
 use pqtlsn_tls::request::ByteClass;
@@ -65,7 +66,6 @@ impl Seat {
 struct Fixture {
     cfg: Config,
     ek_hash: [u8; 32],
-    ct: Vec<u8>,
     shared_secret: [u8; 32],
     w_bits: [Vec<u8>; 2],
     hello_hash: Vec<u8>,
@@ -97,7 +97,6 @@ fn fixture() -> Fixture {
     Fixture {
         cfg,
         ek_hash: sha3_256(&ek),
-        ct,
         shared_secret,
         w_bits,
         hello_hash: prg.bytes(32),
@@ -115,6 +114,8 @@ struct Outcome {
     sats_share: Vec<u8>,
     ciphertext: Vec<u8>,
     r_prover: Vec<u8>,
+    /// The notary's `CATS_1` from the key-update stage on the kept `CATS_0`.
+    cats1: Vec<u8>,
 }
 
 fn run(f: &Fixture, asymmetric: bool) -> (Vec<Seat>, Outcome) {
@@ -151,7 +152,8 @@ fn run(f: &Fixture, asymmetric: bool) -> (Vec<Seat>, Outcome) {
         let rq = request_stage(&cfg, &a.kept[8 * 32..], 0, &inner, &classes);
         let mine = if me == PROVER { private.clone() } else { (0..130).map(|i| u8::from(f.r_notary.bit(i))).collect() };
         let q = s.run(&rq, &mine)?;
-        Ok((opened, a, q))
+        let ku = s.run(&key_update_stage(&cfg, &a.kept[..8 * 32]), &[])?;
+        Ok((opened, a, q, ku))
     }))
     .unwrap();
     let (p, n) = (&outs[PROVER], &outs[NOTARY]);
@@ -159,11 +161,13 @@ fn run(f: &Fixture, asymmetric: bool) -> (Vec<Seat>, Outcome) {
     assert_eq!(p.2.outputs[0], n.2.outputs[0], "both parties see the same ciphertext");
     assert!(p.1.outputs[0].is_none() && p.2.outputs[1].as_ref().is_some() && n.2.outputs[1].is_none());
     assert_eq!(p.1.outputs[1], n.1.outputs[1], "both parties see the same SATS_0 commitment");
+    assert!(p.3.outputs[0].is_none(), "CATS_1 goes to the notary only");
     let outcome = Outcome {
         sats_commitment: from_bits(p.1.outputs[1].as_ref().unwrap()),
         chts_shts: from_bits(p.0.outputs[0].as_ref().unwrap()),
         sats_share: from_bits(n.1.outputs[0].as_ref().unwrap()),
         ciphertext: from_bits(p.2.outputs[0].as_ref().unwrap()),
+        cats1: from_bits(n.3.outputs[0].as_ref().unwrap()),
         r_prover: from_bits(&{
             let mut b = p.2.outputs[1].clone().unwrap();
             b.resize(136, 0);
@@ -184,6 +188,7 @@ fn check_against_native(f: &Fixture, o: &Outcome, engine: &str) {
     let padded: Vec<u8> = sats.iter().zip(&f.pad).map(|(s, p)| s ^ p).collect();
     assert_eq!(o.sats_share, padded, "{engine}: the notary's (t = 1) share of SATS_0 xor pad");
     assert_eq!(o.sats_commitment, pqtlsn_mpc::quorum::sats_commitment(&sats), "{engine}: the public commitment to SATS_0");
+    assert_eq!(o.cats1, next_traffic_secret(alg, &cats), "{engine}: CATS_1 from the kept CATS_0");
     let (key, iv) = tls13::traffic_keys(alg, &cats, 32);
     let key: [u8; 32] = key.try_into().unwrap();
     let nonce = tls13::record_nonce(&iv, 0);
@@ -326,7 +331,7 @@ fn remote_session(engine: SessionEngine) {
     let notary = NotaryConfig {
         policy: Box::new(move |name| (name == common::HOST).then(|| notary_policy.clone())),
         engines: vec![SessionEngine::Asymmetric, SessionEngine::Authenticated],
-        identity_seed: [7; 32],
+        identity: std::sync::Arc::new(pqtlsn_crypto::mldsa::SigningKey::from_seed(&[7; 32])),
         limits: pqtlsn_mpc::remote::NotaryLimits::default(),
     };
     let notary_key = notary.public_key();
@@ -383,7 +388,7 @@ fn remote_pair_serves_two_sessions_on_one_setup() {
     let notary = NotaryConfig {
         policy: Box::new(move |name| (name == common::HOST).then(|| notary_policy.clone())),
         engines: vec![SessionEngine::Asymmetric],
-        identity_seed: [8; 32],
+        identity: std::sync::Arc::new(pqtlsn_crypto::mldsa::SigningKey::from_seed(&[8; 32])),
         limits: pqtlsn_mpc::remote::NotaryLimits::default(),
     };
     let key = notary.public_key();
@@ -415,4 +420,42 @@ fn remote_pair_serves_two_sessions_on_one_setup() {
     assert_ne!(sids[0], sids[1], "each session signs under its own session id");
     drop(session);
     server.join().unwrap().unwrap();
+}
+
+/// GLM audit B2: a persistent pair whose second server's certificate expires between the two
+/// sessions. The notary's policy was made when the pair was set up, while the certificate was
+/// still valid; a renewed session validates at the notary's clock now and refuses.
+#[test]
+fn a_certificate_that_expires_between_sessions_is_refused_in_the_second() {
+    use pqtlsn_mpc::remote::{connect_prover, serve_notary, NotaryConfig};
+    let _g = serial();
+    let set_up = pqtlsn_mpc::quorum::unix_now();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut pkis = vec![common::server::pki(), common::server::pki_until(Some(set_up + 1))];
+    let mut policy = common::policy(&pkis[0].root_der);
+    policy.now_unix = set_up;
+    policy.roots = pqtlsn_tls::webpki::Roots::Custom(pkis.iter().map(|p| p.root_der.clone()).collect());
+    let notary_policy = policy.clone();
+    let notary = NotaryConfig {
+        policy: Box::new(move |name| (name == common::HOST).then(|| notary_policy.clone())),
+        engines: vec![SessionEngine::Asymmetric],
+        identity: std::sync::Arc::new(pqtlsn_crypto::mldsa::SigningKey::from_seed(&[8; 32])),
+        limits: pqtlsn_mpc::remote::NotaryLimits::default(),
+    };
+    let server = std::thread::spawn(move || serve_notary(listener.accept().unwrap().0, &notary, |_| {}));
+    let mut session = connect_prover(asymmetric(NamedGroup::MlKem1024), policy, std::net::TcpStream::connect(addr).unwrap()).unwrap();
+    session.prepare().unwrap();
+    let (r, _) = run_against_test_server(&mut session, pkis.remove(0), ServerFault::None, REQUEST, &[bearer_range()]);
+    r.expect("the first session, with a valid certificate");
+    // The second certificate was valid at set-up and is expired now.
+    while pqtlsn_mpc::quorum::unix_now() <= set_up + 1 {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    session.renew().unwrap();
+    let (r, _) = run_against_test_server(&mut session, pkis.remove(0), ServerFault::None, REQUEST, &[bearer_range()]);
+    assert!(r.is_err(), "a session with an expired certificate was notarized");
+    drop(session);
+    let notary = server.join().unwrap();
+    assert!(matches!(notary, Err(MpcError::Refused("the server flight does not verify"))), "notary: {:?}", notary.err());
 }

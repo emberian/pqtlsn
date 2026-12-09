@@ -159,6 +159,21 @@ pub fn notarize(
     drive(engine, &mut || stream.try_clone().map_err(io), server_name, request, private, timing, None)
 }
 
+/// [`notarize`], opening the connection to the server with `connect` only once the key share
+/// exists (and, under the asymmetric engine, the stages are garbled): a server closes a
+/// connection that stays silent before its `ClientHello` (measured: www.google.com dropped one
+/// after the 12 s a four-party quorum spent on key generation across data centers).
+pub fn notarize_connecting(
+    engine: &mut dyn HandshakeEngine,
+    connect: &mut dyn FnMut() -> std::io::Result<TcpStream>,
+    server_name: &str,
+    request: &[u8],
+    private: &[Range<usize>],
+    timing: Timing,
+) -> Result<Notarized> {
+    drive(engine, &mut || connect().map_err(io), server_name, request, private, timing, None)
+}
+
 /// Run one notarized request as a TLS 1.3 session resumption: the resumption engine
 /// ([`crate::session::Engine::Resumption`], Ticket to Hide) or the clear reference running it
 /// ([`crate::ClearEngine::resuming`]). `ticket_stream` is a fresh connection to the server: the

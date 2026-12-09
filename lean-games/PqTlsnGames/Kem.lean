@@ -175,6 +175,19 @@ theorem decap_binding (htr : Function.Injective tr) (H : M × T → K) (rk : Rk)
     intro h
     exact hc (htr (Prod.mk.inj h).2)
 
+/-- The binding hop at one ciphertext, without injectivity: the reprogrammed point is never
+evaluated unless `c` is a different ciphertext with the same transcript. -/
+theorem decap_binding_at (H : M × T → K) (sk : SK) (m : M) (cstar c : C) (v : K)
+    (hc : ¬(c ≠ cstar ∧ tr c = tr cstar)) :
+    decapOracle P tr (Function.update H (m, tr cstar) v) sk cstar c = decapOracle P tr H sk cstar c := by
+  unfold decapOracle
+  split
+  · rfl
+  · next hne =>
+    rw [Function.update_of_ne]
+    intro h
+    exact hc ⟨hne, (Prod.mk.inj h).2⟩
+
 variable {qH}
 
 /-- The run of the adversary with the real oracles, given the key it is handed. -/
@@ -200,9 +213,19 @@ noncomputable def advCca1 [Fintype Rk] [Fintype Re] [Fintype M] [Fintype T] [Fin
 def g1Run (A : CcaAdv PK C M T K Ω) (s : Sample Rk M Re T K Ω) : Out (M × T) C Bool :=
   realRun P tr (qH := qH) A s.k s
 
-/-- The adversary queries the random oracle at the challenge point in `G1`. -/
+/-- The adversary queries the random oracle at some point `(m*, ·)` in `G1` (this contains the
+query at the challenge point `(m*, tr c*)`). -/
 def Q1 (A : CcaAdv PK C M T K Ω) (s : Sample Rk M Re T K Ω) : Prop :=
-  s.pstar P tr ∈ (g1Run P tr qH A s).hist
+  s.m ∈ (g1Run P tr qH A s).hist.map Prod.fst
+
+/-- The decapsulation query of `G1` is a different ciphertext with the challenge transcript: a
+collision of `tr`, found by running the adversary. Impossible when `tr` is injective. -/
+def Col (A : CcaAdv PK C M T K Ω) (s : Sample Rk M Re T K Ω) : Prop :=
+  ∃ c, (g1Run P tr qH A s).dec = some c ∧ c ≠ s.ct P ∧ tr c = tr (s.ct P)
+
+theorem pstar_mem_Q1 (A : CcaAdv PK C M T K Ω) (s : Sample Rk M Re T K Ω)
+    (h : s.pstar P tr ∈ (g1Run P tr qH A s).hist) : Q1 P tr qH A s :=
+  List.mem_map.2 ⟨_, h, rfl⟩
 
 /-- The reprogramming involution of hop 1: when `b = false`, swap `H(m*, tr c*)` and the uniform
 key. -/
@@ -221,9 +244,10 @@ theorem swap1_involutive :
 
 /-- Reprogramming the random oracle at the challenge point does not change a run that never
 queries it (the decapsulation oracle never does, by `decap_binding`). -/
-theorem realRun_reprogram (htr : Function.Injective tr) (A : CcaAdv PK C M T K Ω)
+theorem realRun_reprogram (A : CcaAdv PK C M T K Ω)
     (s : Sample Rk M Re T K Ω) (v kch k' : K)
-    (hq : s.pstar P tr ∉ (realRun P tr (qH := qH) A kch s).hist) :
+    (hq : s.pstar P tr ∉ (realRun P tr (qH := qH) A kch s).hist)
+    (hcol : ∀ c, (realRun P tr (qH := qH) A kch s).dec = some c → ¬(c ≠ s.ct P ∧ tr c = tr (s.ct P))) :
     realRun P tr (qH := qH) A kch { s with H := Function.update s.H (s.pstar P tr) v, k := k' } =
       realRun P tr (qH := qH) A kch s := by
   show run qH (fun _ x => Function.update s.H (s.pstar P tr) v x)
@@ -235,8 +259,8 @@ theorem realRun_reprogram (htr : Function.Injective tr) (A : CcaAdv PK C M T K �
       hx.subset (List.mem_append_right _ (List.mem_singleton_self x))
     have hne : x ≠ s.pstar P tr := fun he => hq (he ▸ hxm)
     simp only [Function.update_of_ne hne]
-  · intro c _ _
-    exact (decap_binding P tr htr s.H s.rk s.m s.re v c).symm
+  · intro c _ hc
+    exact (decap_binding_at P tr s.H (s.sk P) s.m (s.ct P) c v (hcol c hc)).symm
 
 section Probabilities
 variable [Fintype Rk] [Fintype Re] [Fintype M] [Fintype T] [Fintype K] [Fintype Ω]
@@ -257,8 +281,9 @@ theorem g1_half (A : CcaAdv PK C M T K Ω) :
 omit [Nonempty Rk] [Nonempty Re] [Nonempty M] [Nonempty Ω] in
 /-- **Hop 1** (`G0` to `G1`): the games differ only when the adversary queries the challenge
 point. -/
-theorem g0_g1 (htr : Function.Injective tr) (A : CcaAdv PK C M T K Ω) :
-    |Pr (cca1Win P tr qH A) - Pr (fun s => (g1Run P tr qH A s).val = s.b)| ≤ Pr (Q1 P tr qH A) := by
+theorem g0_g1 (A : CcaAdv PK C M T K Ω) :
+    |Pr (cca1Win P tr qH A) - Pr (fun s => (g1Run P tr qH A s).val = s.b)| ≤
+      Pr (fun s => Q1 P tr qH A s ∨ Col P tr qH A s) := by
   rw [← Pr_equiv (swap1_involutive P tr).toPerm (cca1Win P tr qH A)]
   apply abs_Pr_sub_le
   intro s hq
@@ -269,16 +294,43 @@ theorem g0_g1 (htr : Function.Injective tr) (A : CcaAdv PK C M T K Ω) :
     show (realRun P tr (qH := qH) A (Function.update H (s.pstar P tr) k (s.pstar P tr))
         { s with H := Function.update s.H (s.pstar P tr) k, k := H (s.pstar P tr) }).val = false ↔
       (realRun P tr (qH := qH) A k s).val = false
-    rw [Function.update_self, realRun_reprogram P tr qH htr A s k k _ hq]
+    rw [Function.update_self, realRun_reprogram P tr qH A s k k _
+      (fun h => hq (Or.inl (pstar_mem_Q1 P tr qH A s h)))
+      (fun c hc hcc => hq (Or.inr ⟨c, hc, hcc⟩))]
   · exact Iff.rfl
+
+omit [Nonempty Rk] [Nonempty Re] [Nonempty M] [Nonempty Ω] in
+/-- The coupling of hop 1 as an equality of runs: unless the adversary queries `(m*, ·)` or
+finds a transcript collision, `G0` on the swapped sample runs exactly as `G1`. -/
+theorem g0_run_eq (A : CcaAdv PK C M T K Ω) (s : Sample Rk M Re T K Ω)
+    (h : ¬(Q1 P tr qH A s ∨ Col P tr qH A s)) :
+    realRun P tr (qH := qH) A
+      (if (swap1 P tr s).b then (swap1 P tr s).k else (swap1 P tr s).H ((swap1 P tr s).pstar P tr))
+      (swap1 P tr s) = g1Run P tr qH A s := by
+  obtain ⟨rk, m, re, H, k, b, ω⟩ := s
+  cases b
+  · let s : Sample Rk M Re T K Ω := ⟨rk, m, re, H, k, false, ω⟩
+    show realRun P tr (qH := qH) A (Function.update H (s.pstar P tr) k (s.pstar P tr))
+        { s with H := Function.update s.H (s.pstar P tr) k, k := H (s.pstar P tr) } =
+      realRun P tr (qH := qH) A k s
+    rw [Function.update_self, realRun_reprogram P tr qH A s k k _
+      (fun h' => h (Or.inl (pstar_mem_Q1 P tr qH A s h')))
+      (fun c hc hcc => h (Or.inr ⟨c, hc, hcc⟩))]
+  · rfl
 
 /-- Hops 0 and 1 together: the IND-1CCA advantage is at most the probability that the adversary
 queries the challenge point in `G1`. -/
-theorem adv_le_Q1 (htr : Function.Injective tr) (A : CcaAdv PK C M T K Ω) :
-    advCca1 P tr qH A ≤ Pr (Q1 P tr qH A) := by
-  have h := g0_g1 P tr qH htr A
+theorem adv_le_Q1 (A : CcaAdv PK C M T K Ω) :
+    advCca1 P tr qH A ≤ Pr (Q1 P tr qH A) + Pr (Col P tr qH A) := by
+  have h := g0_g1 P tr qH A
   rw [g1_half] at h
-  exact h
+  exact h.trans (Pr_or_le _ _)
+
+theorem Col_zero (htr : Function.Injective tr) (A : CcaAdv PK C M T K Ω) :
+    Pr (Col P tr qH A) = 0 := by
+  rw [Pr_congr (E := Col P tr qH A) (F := fun _ => False) (fun s => by
+    simp only [iff_false]; rintro ⟨c, _, hne, heq⟩; exact hne (htr heq))]
+  simp [Pr]
 
 end Probabilities
 
@@ -297,7 +349,7 @@ def simRun (A : CcaAdv PK C M T K Ω) (pk : PK) (c : C) (k : K) (ω : Ω) (H : M
 
 /-- The adversary queries the challenge point in `G2`. -/
 def Q2 (A : CcaAdv PK C M T K Ω) (x : (Sample Rk M Re T K Ω × K) × Fin (qH + 1)) : Prop :=
-  x.1.1.pstar P tr ∈
+  x.1.1.m ∈ List.map Prod.fst
     (simRun qH A (x.1.1.pk P) (x.1.1.ct P) x.1.1.k x.1.1.ω x.1.1.H x.1.2 x.2).hist
 
 /-- The point the decapsulation query evaluates the random oracle at in `G1`, if any. -/
@@ -499,34 +551,31 @@ variable [Fintype Rk] [Fintype Re] [Fintype M] [Fintype T] [Fintype K] [Fintype 
 /-- **Hop 2** (`G1` to `G2`): guessing the index of the first hash query at the decapsulated
 point costs a factor `qH + 1`. -/
 theorem g1_g2 (A : CcaAdv PK C M T K Ω) :
-    Pr (Q1 P tr qH A) ≤ (qH + 1) * Pr (Q2 P tr qH A) := by
+    Pr (Q1 P tr qH A) ≤ (qH + 1) * Pr (Q2 P qH A) := by
   rw [← Pr_fst (T := K) (Q1 P tr qH A)]
   calc Pr (fun x : Sample Rk M Re T K Ω × K => Q1 P tr qH A x.1)
       ≤ ∑ i, Pr (fun x : Sample Rk M Re T K Ω × K => Q1 P tr qH A x.1 ∧ Good P tr qH A i x.1) :=
         Pr_le_sum_cover _ _ (fun x _ => good_cover P tr qH A x.1)
-    _ ≤ ∑ i, Pr (fun x : Sample Rk M Re T K Ω × K => Q2 P tr qH A (x, i)) := by
+    _ ≤ ∑ i, Pr (fun x : Sample Rk M Re T K Ω × K => Q2 P qH A (x, i)) := by
         refine Finset.sum_le_sum fun i _ => ?_
         refine Pr_le_of_injective
           (fun x => ⟨phi P tr qH A x.1, ?_⟩) ?_
         · obtain ⟨hq, hg⟩ := x.2
           have hfields := phi_fst_fields P tr qH A x.1
-          have hpst : (phi P tr qH A x.1).1.pstar P tr = x.1.1.pstar P tr := by
-            unfold Sample.pstar Sample.ct Sample.pk
-            rw [hfields.1, hfields.2.1, hfields.2.2.1]
           have hpk : (phi P tr qH A x.1).1.pk P = x.1.1.pk P := by
             unfold Sample.pk; rw [hfields.1]
           have hct : (phi P tr qH A x.1).1.ct P = x.1.1.ct P := by
             unfold Sample.ct; rw [hpk, hfields.2.1, hfields.2.2.1]
           unfold Q2
           dsimp only
-          rw [hpst, hpk, hct, hfields.2.2.2.1, hfields.2.2.2.2.2, sim_eq_g1 P tr qH A i x.1 hg]
+          rw [hfields.2.1, hpk, hct, hfields.2.2.2.1, hfields.2.2.2.2.2, sim_eq_g1 P tr qH A i x.1 hg]
           exact hq
         · intro x y hxy
           have := phi_injOn P tr qH A i x.1 y.1 x.2.2 y.2.2 (congrArg Subtype.val hxy)
           exact Subtype.ext this
-    _ = (qH + 1) * Pr (Q2 P tr qH A) := by
+    _ = (qH + 1) * Pr (Q2 P qH A) := by
         rw [Pr_index (n := qH + 1) (fun (x : Sample Rk M Re T K Ω × K) (i : Fin (qH + 1)) =>
-          Q2 P tr qH A (x, i))]
+          Q2 P qH A (x, i))]
         push_cast
         have : ((qH : ℝ) + 1) ≠ 0 := by positivity
         field_simp
@@ -542,8 +591,8 @@ def reduction (A : CcaAdv PK C M T K Ω) : CpaAdv PK M C (RedCoins M T K Ω qH) 
   choose _ ρ := (ρ.m0, ρ.m1)
   guess pk c ρ :=
     let hist := (simRun qH A pk c ρ.k ρ.ω ρ.H ρ.kbar ρ.i).hist
-    if (ρ.m0, tr c) ∈ hist ∧ (ρ.m1, tr c) ∉ hist then false
-    else if (ρ.m1, tr c) ∈ hist ∧ (ρ.m0, tr c) ∉ hist then true
+    if ρ.m0 ∈ hist.map Prod.fst ∧ ρ.m1 ∉ hist.map Prod.fst then false
+    else if ρ.m1 ∈ hist.map Prod.fst ∧ ρ.m0 ∉ hist.map Prod.fst then true
     else ρ.coin
 
 /-- The reduction's sample space is `G2`'s sample space times the unused message and the coin. -/
@@ -561,6 +610,16 @@ def cpaEquiv : CpaSample Rk Re (RedCoins M T K Ω qH) ≃
     obtain ⟨⟨⟨⟨rk, m, re, H, k, b, ω⟩, kbar⟩, i⟩, m', coin⟩ := y
     cases b <;> rfl
 
+theorem decision_false (q0 q1 : Prop) [Decidable q0] [Decidable q1] (coin : Bool) :
+    ((if q0 ∧ ¬q1 then false else if q1 ∧ ¬q0 then true else coin) = false) ↔
+      (q0 ∧ ¬q1) ∨ ((q0 ↔ q1) ∧ coin = false) := by
+  by_cases h0 : q0 <;> by_cases h1 : q1 <;> simp [h0, h1]
+
+theorem decision_true (q0 q1 : Prop) [Decidable q0] [Decidable q1] (coin : Bool) :
+    ((if q0 ∧ ¬q1 then false else if q1 ∧ ¬q0 then true else coin) = true) ↔
+      (q1 ∧ ¬q0) ∨ ((q1 ↔ q0) ∧ coin = true) := by
+  by_cases h0 : q0 <;> by_cases h1 : q1 <;> simp [h0, h1]
+
 section Probabilities3
 variable [Fintype Rk] [Fintype Re] [Fintype M] [Fintype T] [Fintype K] [Fintype Ω]
   [Nonempty Rk] [Nonempty Re] [Nonempty M] [Nonempty Ω]
@@ -573,16 +632,16 @@ def cpaHist (A : CcaAdv PK C M T K Ω) (x : CpaSample Rk Re (RedCoins M T K Ω q
 
 /-- **Hop 3** (`G2` to IND-CPA). -/
 theorem g2_cpa (A : CcaAdv PK C M T K Ω) :
-    Pr (Q2 P tr qH A) ≤ 2 * advCpa P (reduction tr qH A) + qH / Fintype.card M := by
+    Pr (Q2 P qH A) ≤ 2 * advCpa P (reduction qH A) + qH / Fintype.card M := by
   -- the challenge-message and other-message events of the reduction
   let cOf : CpaSample Rk Re (RedCoins M T K Ω qH) → C := fun x =>
     P.enc (P.keygen x.rk).1 (if x.b then x.ω.m1 else x.ω.m0) x.re
   let Q : CpaSample Rk Re (RedCoins M T K Ω qH) → Prop := fun x =>
-    ((if x.b then x.ω.m1 else x.ω.m0), tr (cOf x)) ∈ cpaHist P qH A x
+    (if x.b then x.ω.m1 else x.ω.m0) ∈ (cpaHist P qH A x).map Prod.fst
   let B : CpaSample Rk Re (RedCoins M T K Ω qH) → Prop := fun x =>
-    ((if x.b then x.ω.m0 else x.ω.m1), tr (cOf x)) ∈ cpaHist P qH A x
-  have hQ : Pr Q = Pr (Q2 P tr qH A) := by
-    rw [← Pr_fst (T := M × Bool) (Q2 P tr qH A), ← Pr_equiv (cpaEquiv qH)]
+    (if x.b then x.ω.m0 else x.ω.m1) ∈ (cpaHist P qH A x).map Prod.fst
+  have hQ : Pr Q = Pr (Q2 P qH A) := by
+    rw [← Pr_fst (T := M × Bool) (Q2 P qH A), ← Pr_equiv (cpaEquiv qH)]
     rfl
   have hB : Pr B ≤ qH / Fintype.card M := by
     let L : (Sample Rk M Re T K Ω × K) × Fin (qH + 1) → Finset M := fun y =>
@@ -595,8 +654,8 @@ theorem g2_cpa (A : CcaAdv PK C M T K Ω) :
         z.2.1 ∈ L z.1) := by
       rw [← Pr_equiv (cpaEquiv qH)]
       refine Pr_mono fun x hx => ?_
-      simp only [L, List.mem_toFinset, List.mem_map]
-      exact ⟨_, hx, rfl⟩
+      simp only [L, List.mem_toFinset]
+      exact hx
     have h2 : Pr (fun z : ((Sample Rk M Re T K Ω × K) × Fin (qH + 1)) × (M × Bool) =>
         z.2.1 ∈ L z.1) = Pr (fun z : ((Sample Rk M Re T K Ω × K) × Fin (qH + 1)) × M =>
         z.2 ∈ L z.1) := by
@@ -607,13 +666,14 @@ theorem g2_cpa (A : CcaAdv PK C M T K Ω) :
     rw [h2] at h1
     exact h1.trans (Pr_mem_le L qH hL)
   -- the reduction wins exactly when the queried message decides, or the coin is right
-  have hwin : ∀ x, cpaWin P (reduction tr qH A) x ↔
+  have hwin : ∀ x, cpaWin P (reduction qH A) x ↔
       (Q x ∧ ¬B x) ∨ ((Q x ↔ B x) ∧ x.ω.coin = x.b) := by
     intro x
     unfold cpaWin reduction
-    simp only [Q, B, cOf, cpaHist]
-    cases x.b <;> simp only [Bool.false_eq_true, ↓reduceIte] <;>
-      split_ifs <;> simp_all <;> tauto
+    dsimp only [Q, B, cOf, cpaHist]
+    cases x.b <;> simp only [Bool.false_eq_true, ↓reduceIte]
+    · exact decision_false _ _ _
+    · exact decision_true _ _ _
   -- the coin is independent of everything else
   let σ : CpaSample Rk Re (RedCoins M T K Ω qH) → CpaSample Rk Re (RedCoins M T K Ω qH) :=
     fun x => { x with ω := { x.ω with coin := !x.ω.coin } }
@@ -622,9 +682,9 @@ theorem g2_cpa (A : CcaAdv PK C M T K Ω) :
     (fun _ => Iff.rfl) (fun x => by
       change (!x.ω.coin) = x.b ↔ ¬x.ω.coin = x.b
       cases x.ω.coin <;> cases x.b <;> simp)
-  have hsplit : Pr (cpaWin P (reduction tr qH A)) =
+  have hsplit : Pr (cpaWin P (reduction qH A)) =
       Pr (fun x => Q x ∧ ¬B x) + Pr (fun x => (Q x ↔ B x) ∧ x.ω.coin = x.b) := by
-    rw [← Pr_split (cpaWin P (reduction tr qH A)) (fun x => ¬(Q x ↔ B x))]
+    rw [← Pr_split (cpaWin P (reduction qH A)) (fun x => ¬(Q x ↔ B x))]
     congr 1
     · apply Pr_congr; intro x; rw [hwin]; tauto
     · apply Pr_congr; intro x; rw [hwin]; tauto
@@ -641,31 +701,43 @@ theorem g2_cpa (A : CcaAdv PK C M T K Ω) :
   have e8 := Pr_split (fun x => ¬B x) Q
   have e9 : Pr (fun x => ¬B x ∧ Q x) = Pr (fun x => Q x ∧ ¬B x) := Pr_congr fun x => by tauto
   have e10 : Pr (fun x => ¬B x ∧ ¬Q x) = Pr (fun x => ¬Q x ∧ ¬B x) := Pr_congr fun x => by tauto
-  have hadv : Pr (cpaWin P (reduction tr qH A)) - 1 / 2 ≤ advCpa P (reduction tr qH A) :=
+  have hadv : Pr (cpaWin P (reduction qH A)) - 1 / 2 ≤ advCpa P (reduction qH A) :=
     le_abs_self _
   have hnn := Pr_nonneg (fun x => B x ∧ ¬Q x)
   rw [← hQ]
+  linarith
+
+/-- **IND-1CCA of the transcript-bound KEM in the ROM, any transcript map**: the bound plus the
+probability that the adversary's decapsulation query is a collision of `tr` with the challenge
+(`Col`, the success of the collision finder that runs the adversary in `G1`). -/
+theorem ind1cca_le_col (A : CcaAdv PK C M T K Ω) :
+    advCca1 P tr qH A ≤ Pr (Col P tr qH A) +
+      (2 * (qH + 1) * advCpa P (reduction qH A) + qH * (qH + 1) / Fintype.card M) := by
+  have h1 := adv_le_Q1 P tr qH A
+  have h2 := g1_g2 P tr qH A
+  have h3 := g2_cpa P qH A
+  have hq : (0 : ℝ) ≤ qH + 1 := by positivity
+  have h4 : (qH + 1) * Pr (Q2 P qH A) ≤
+      (qH + 1) * (2 * advCpa P (reduction qH A) + qH / Fintype.card M) :=
+    mul_le_mul_of_nonneg_left h3 hq
+  have h5 : ((qH : ℝ) + 1) * (2 * advCpa P (reduction qH A) + qH / Fintype.card M) =
+      2 * (qH + 1) * advCpa P (reduction qH A) + qH * (qH + 1) / Fintype.card M := by ring
   linarith
 
 /-- **IND-1CCA of the transcript-bound KEM in the ROM** (JMZ23 Theorem 4.1, IND-CPA form, with
 the second term halved). For every adversary program, `tr` injective. -/
 theorem ind1cca_le (htr : Function.Injective tr) (A : CcaAdv PK C M T K Ω) :
     advCca1 P tr qH A ≤
-      2 * (qH + 1) * advCpa P (reduction tr qH A) + qH * (qH + 1) / Fintype.card M := by
-  have h1 := adv_le_Q1 P tr qH htr A
-  have h2 := g1_g2 P tr qH A
-  have h3 := g2_cpa P tr qH A
-  have hq : (0 : ℝ) ≤ qH + 1 := by positivity
-  calc advCca1 P tr qH A ≤ (qH + 1) * Pr (Q2 P tr qH A) := h1.trans h2
-    _ ≤ (qH + 1) * (2 * advCpa P (reduction tr qH A) + qH / Fintype.card M) :=
-        mul_le_mul_of_nonneg_left h3 hq
-    _ = _ := by ring
+      2 * (qH + 1) * advCpa P (reduction qH A) + qH * (qH + 1) / Fintype.card M := by
+  have := ind1cca_le_col P tr qH A
+  rw [Col_zero P tr qH htr A, zero_add] at this
+  exact this
 
 /-- The bound as published (JMZ23 Theorem 4.1, second inequality):
 `Adv^{IND-1CCA} ≤ 2 (qH + 1) Adv^{IND-CPA} + 2 qH (qH + 1) / |M|`. -/
 theorem ind1cca_le_jmz23 (htr : Function.Injective tr) (A : CcaAdv PK C M T K Ω) :
     advCca1 P tr qH A ≤
-      2 * (qH + 1) * advCpa P (reduction tr qH A) + 2 * qH * (qH + 1) / Fintype.card M := by
+      2 * (qH + 1) * advCpa P (reduction qH A) + 2 * qH * (qH + 1) / Fintype.card M := by
   refine (ind1cca_le P tr qH htr A).trans ?_
   have : (0 : ℝ) ≤ qH * (qH + 1) / Fintype.card M := by positivity
   have h2 : 2 * (qH : ℝ) * (qH + 1) / Fintype.card M = 2 * (qH * (qH + 1) / Fintype.card M) := by

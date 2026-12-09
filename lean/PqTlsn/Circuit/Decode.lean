@@ -151,26 +151,26 @@ theorem decode_n2_k7 (w₁ w₂ : Nat) (h₁ : w₁ < q) (h₂ : w₂ < q) (hcle
 
 /-- **Three shares, `k = 6`** (`decode_rounded_n3_k6.xorand`). -/
 theorem decode_n3_k6 (a b c : Nat) (ha : a < q) (hb : b < q) (hc : c < q)
-    (hclear : Clear 313 ((a + b + c) % q)) :
+    (hclear : Clear 312 ((a + b + c) % q)) :
     decodeBit 4 2 [a, b, c] = decide (SpecOne ((a + b + c) % q)) := by
   exact (decode_rounded 4 2 top2_six _ rfl).trans <| decide_eq_decide.mpr <| (rounded3_k6 a b c ha hb hc hclear)
 
 /-- **Four shares, `k = 7`** (`decode_rounded_n4_k7.xorand`). -/
 theorem decode_n4_k7 (a b c d : Nat) (ha : a < q) (hb : b < q) (hc : c < q) (hd : d < q)
-    (hclear : Clear 209 ((a + b + c + d) % q)) :
+    (hclear : Clear 208 ((a + b + c + d) % q)) :
     decodeBit 5 3 [a, b, c, d] = decide (SpecOne ((a + b + c + d) % q)) := by
   exact (decode_rounded 5 3 top2_seven _ rfl).trans <| decide_eq_decide.mpr <| (rounded4_k7 a b c d ha hb hc hd hclear)
 
 /-- **Five shares, `k = 7`** (`decode_rounded_n5_k7.xorand`). -/
 theorem decode_n5_k7 (a b c d e : Nat) (ha : a < q) (hb : b < q) (hc : c < q) (hd : d < q) (he : e < q)
-    (hclear : Clear 261 ((a + b + c + d + e) % q)) :
+    (hclear : Clear 260 ((a + b + c + d + e) % q)) :
     decodeBit 5 4 [a, b, c, d, e] = decide (SpecOne ((a + b + c + d + e) % q)) := by
   exact (decode_rounded 5 4 top2_seven _ rfl).trans <| decide_eq_decide.mpr <| (rounded5_k7 a b c d e ha hb hc hd he hclear)
 
 /-- The hypotheses are satisfiable on both sides of the decision: shares of a coefficient `0`
 (bit zero) and of `1665` (bit one), clear of both boundaries for every margin above. -/
 theorem decode_instances :
-    Clear 313 ((3000 + 329) % q) ∧ ¬ SpecOne ((3000 + 329) % q) ∧
-    Clear 313 ((3000 + 1994) % q) ∧ SpecOne ((3000 + 1994) % q) := by decide
+    Clear 312 ((3000 + 329) % q) ∧ ¬ SpecOne ((3000 + 329) % q) ∧
+    Clear 312 ((3000 + 1994) % q) ∧ SpecOne ((3000 + 1994) % q) := by decide
 
 end PqTlsn.Circuit.Decode

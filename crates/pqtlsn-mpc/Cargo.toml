@@ -15,6 +15,11 @@ pqtlsn-crypto = { path = "../pqtlsn-crypto" }
 pqtlsn-tls = { path = "../pqtlsn-tls" }
 zeroize = { workspace = true }
 
+# The signer daemon (src/signer.rs): the connecting process's uid from the kernel (SO_PEERCRED)
+# and this process's uid, without unsafe code in this crate.
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", default-features = false, features = ["std", "net", "process"] }
+
 [dev-dependencies]
 # The unit tests inject faults into the silent OT sender too.
 pqtlsn-crypto = { path = "../pqtlsn-crypto", features = ["fault-injection"] }

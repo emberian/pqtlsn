@@ -35,7 +35,10 @@ use std::net::TcpStream;
 use std::ops::Range;
 use std::time::Instant;
 
-const MAGIC: &[u8; 16] = b"pqtlsn-remote-v1";
+const MAGIC: &[u8; 16] = b"pqtlsn-remote-v2";
+
+/// ML-DSA-87 context of the prover's signature on the session id in the hello.
+pub(crate) const HELLO_CONTEXT: &[u8] = b"pqtlsn/remote-hello/v1";
 
 /// The frame that names the next phase, with its arguments.
 #[must_use]
@@ -61,7 +64,7 @@ fn decode_request(b: &[u8]) -> Result<(Vec<u8>, Vec<Range<usize>>)> {
     pqtlsn_tls::request::decode_template(b).map_err(|_| MpcError::Malformed("request arguments"))
 }
 
-fn encode_config(cfg: &Config) -> Vec<u8> {
+pub(crate) fn encode_config(cfg: &Config) -> Vec<u8> {
     let mut v = cfg.group.id().to_be_bytes().to_vec();
     v.extend_from_slice(&cfg.suite.id().to_be_bytes());
     v.push(cfg.key_exchange.engine_byte(cfg.engine));
@@ -72,7 +75,7 @@ fn encode_config(cfg: &Config) -> Vec<u8> {
     v
 }
 
-fn decode_config(b: &[u8]) -> Result<Config> {
+pub(crate) fn decode_config(b: &[u8]) -> Result<Config> {
     let bad = MpcError::Malformed("remote configuration");
     if b.len() != 43 {
         return Err(bad);
@@ -90,11 +93,11 @@ fn decode_config(b: &[u8]) -> Result<Config> {
     Ok(cfg)
 }
 
-fn write_block(s: &mut TcpStream, b: &[u8]) -> Result<()> {
+pub(crate) fn write_block(s: &mut TcpStream, b: &[u8]) -> Result<()> {
     s.write_all(&(b.len() as u32).to_be_bytes()).and_then(|()| s.write_all(b)).map_err(|_| MpcError::PeerAborted)
 }
 
-fn read_block(s: &mut TcpStream, max: usize) -> Result<Vec<u8>> {
+pub(crate) fn read_block(s: &mut TcpStream, max: usize) -> Result<Vec<u8>> {
     let mut l = [0u8; 4];
     s.read_exact(&mut l).map_err(|_| MpcError::PeerAborted)?;
     let n = u32::from_be_bytes(l) as usize;
@@ -126,13 +129,19 @@ fn session_id(cfg: &[u8], prover_key: &[u8], prover_nonce: &[u8], notary_key: &[
 }
 
 /// The prover's side: hello over `stream`, then a [`Session`] driving the notary at the other end.
-pub fn connect_prover(cfg: Config, policy: FlightPolicy, mut stream: TcpStream) -> Result<Session> {
+/// The prover's identity is a fresh ML-DSA-87 key ([`connect_prover_as`] takes a long-term one).
+pub fn connect_prover(cfg: Config, policy: FlightPolicy, stream: TcpStream) -> Result<Session> {
+    connect_prover_as(cfg, policy, stream, mldsa::SigningKey::generate(&mut Prg::from_os()))
+}
+
+/// [`connect_prover`] under the prover's long-term `identity` (for a notary that serves listed
+/// provers only, [`NotaryLimits::provers`]).
+pub fn connect_prover_as(cfg: Config, policy: FlightPolicy, mut stream: TcpStream, identity: mldsa::SigningKey) -> Result<Session> {
     let server_name = policy.server_name.clone();
     if cfg.mode != Mode::TwoParty {
         return Err(MpcError::Protocol("a remote notary serves the two-party mode"));
     }
     let mut prg = Prg::from_os();
-    let identity = mldsa::SigningKey::generate(&mut prg);
     let nonce = prg.seed();
     let cfg_bytes = encode_config(&cfg);
     write_block(&mut stream, MAGIC)?;
@@ -146,10 +155,21 @@ pub fn connect_prover(cfg: Config, policy: FlightPolicy, mut stream: TcpStream) 
     }
     let notary_key = read_block(&mut stream, 4096)?;
     let notary_nonce = read_block(&mut stream, 32)?;
+    let bits = read_block(&mut stream, 1)?;
     let sid = session_id(&cfg_bytes, &identity.public_key(), &nonce, &notary_key, &notary_nonce, &server_name);
+    // Prove the key presented above and pay the notary's puzzle, both bound to the session id.
+    let bits = *bits.first().ok_or(MpcError::Malformed("remote hello"))?;
+    if bits > MAX_PUZZLE_BITS {
+        return Err(MpcError::Refused("the notary asks for a puzzle beyond the prover's limit"));
+    }
+    write_block(&mut stream, &identity.sign(&sid, HELLO_CONTEXT, &mut prg))?;
+    write_block(&mut stream, &crate::daemon::solve_puzzle(&sid, bits).to_le_bytes())?;
+    if read_block(&mut stream, 256)? != b"go" {
+        return Err(MpcError::Refused("the notary did not admit the session"));
+    }
     let (net, stats) = tcp_net(0, vec![None, Some(stream)]).map_err(|_| MpcError::PeerAborted)?;
     let roster = vec![identity.public_key(), notary_key];
-    Ok(Session::remote_prover(cfg, policy, Party::new(net, sid), stats, identity, roster))
+    Ok(Session::remote_prover(cfg, policy, Party::new(net, sid), stats, std::sync::Arc::new(identity), roster))
 }
 
 /// Start the next session of the same party: keep its links, OT state, pool and tweak counter;
@@ -161,8 +181,10 @@ fn renew_party(sp: &mut SessionParty) {
     let mut party = std::mem::replace(&mut sp.party, placeholder);
     party.sid = sha3_256_parts(&[b"pqtlsn/renew", &party.sid]);
     party.wires = Wires::new(n, party.me());
-    let identity = std::mem::replace(&mut sp.identity, mldsa::SigningKey::from_seed(&[0; 32]));
-    let (cfg, roster, policy) = (sp.cfg, sp.roster.clone(), sp.policy.clone());
+    let (cfg, identity, roster, mut policy) = (sp.cfg, sp.identity.clone(), sp.roster.clone(), sp.policy.clone());
+    // The new session validates the server at this party's clock now, not at the time the pair
+    // was set up (and signs only at a time the chain is valid: `SessionParty::own_statement`).
+    policy.now_unix = crate::quorum::unix_now();
     // The old session state (key shares, pads, records) is dropped, and wiped, here.
     *sp = SessionParty::new(party, cfg, identity, roster, policy);
 }
@@ -173,7 +195,9 @@ impl Session {
     /// remote notary, tells it to do the same.
     pub fn renew(&mut self) -> Result<()> {
         if self.remote {
-            self.parties[0].party.net.send(1, opcode("renew", &[]))?;
+            for seat in 1..self.config().mode.parties() {
+                self.parties[0].party.net.send(seat, opcode("renew", &[]))?;
+            }
         }
         for sp in &mut self.parties {
             renew_party(sp);
@@ -188,8 +212,9 @@ pub struct NotaryConfig {
     /// The notary's own policy for the server name the prover asks it to attest (`None`: refuse).
     pub policy: Box<dyn Fn(&str) -> Option<FlightPolicy> + Send + Sync>,
     pub engines: Vec<Engine>,
-    /// Seed of the notary's long-term ML-DSA-87 identity.
-    pub identity_seed: [u8; 32],
+    /// The notary's long-term ML-DSA-87 identity: in this process, or a signer process
+    /// ([`crate::signer::RemoteSigner`]) so that the serving process holds no key.
+    pub identity: std::sync::Arc<dyn crate::identity::Identity>,
     /// What a peer may ask for before it has proved anything.
     pub limits: NotaryLimits,
 }
@@ -219,11 +244,24 @@ pub struct NotaryLimits {
     /// ML-KEM half of the shared secret, and what this notary signs rests on X25519 not being
     /// broken by the prover during the session. Default: no.
     pub split_hybrid: bool,
+    /// Leading zero bits of the hello puzzle the prover solves before the notary allocates
+    /// anything ([`crate::daemon`] says why). Default 0: none.
+    pub puzzle_bits: u8,
 }
+
+/// The most puzzle bits a prover agrees to solve (about 2^24 SHA3-256 evaluations, a few seconds).
+pub const MAX_PUZZLE_BITS: u8 = 24;
 
 impl Default for NotaryLimits {
     fn default() -> Self {
-        Self { max_request_len: (1 << 14) - 1, allow_unsealed: false, provers: None, min_rho: crate::triple::RHO, split_hybrid: false }
+        Self {
+            max_request_len: (1 << 14) - 1,
+            allow_unsealed: false,
+            provers: None,
+            min_rho: crate::triple::RHO,
+            split_hybrid: false,
+            puzzle_bits: 0,
+        }
     }
 }
 
@@ -231,8 +269,38 @@ impl NotaryConfig {
     /// The notary's ML-DSA-87 verification key.
     #[must_use]
     pub fn public_key(&self) -> Vec<u8> {
-        mldsa::SigningKey::from_seed(&self.identity_seed).public_key()
+        self.identity.public_key()
     }
+}
+
+/// The checks a seat applies to a hello before anything else: engine, key exchange, request
+/// length, `rho`, sealed links, the prover's key, and the seat's own policy for the server. On
+/// refusal, the verdict to send and the reason.
+pub(crate) fn check_hello(
+    notary: &NotaryConfig,
+    cfg: &Config,
+    prover_key: &[u8],
+    server_name: &str,
+) -> std::result::Result<FlightPolicy, (&'static [u8], &'static str)> {
+    if !notary.engines.contains(&cfg.engine) {
+        return Err((b"engine not served", "the prover asked for an engine this notary does not serve"));
+    }
+    if cfg.key_exchange == KeyExchange::SplitHybrid && !notary.limits.split_hybrid {
+        return Err((b"key exchange not served", "the prover asked for the split-hybrid key exchange, which this notary does not serve"));
+    }
+    if cfg.max_request_len > notary.limits.max_request_len {
+        return Err((b"request too long", "the prover asked for more request bytes than this notary preprocesses"));
+    }
+    if cfg.rho < notary.limits.min_rho || cfg.rho > 128 {
+        return Err((b"rho out of range", "the prover asked for a statistical parameter this notary does not run"));
+    }
+    if !cfg.seal_links && !notary.limits.allow_unsealed {
+        return Err((b"links must be sealed", "the prover asked for unsealed links"));
+    }
+    if notary.limits.provers.as_ref().is_some_and(|p| !p.contains(&pqtlsn_crypto::keccak::sha3_256(prover_key))) {
+        return Err((b"prover not served", "the prover's key is not one this notary serves"));
+    }
+    (notary.policy)(server_name).ok_or((b"server not served", "the prover asked for a server this notary does not attest"))
 }
 
 /// What one notarized session did at the notary.
@@ -246,7 +314,24 @@ pub struct NotaryReport {
 
 /// The notary's side of one session on `stream`, until the prover closes the connection.
 /// `hook` sees every phase as it completes.
-pub fn serve_notary(mut stream: TcpStream, notary: &NotaryConfig, mut hook: impl FnMut(&Phase)) -> Result<NotaryReport> {
+pub fn serve_notary(stream: TcpStream, notary: &NotaryConfig, hook: impl FnMut(&Phase)) -> Result<NotaryReport> {
+    serve_notary_admitted(stream, notary, None, hook)
+}
+
+/// [`serve_notary`] under a daemon's admission and deadlines ([`crate::daemon`]): the hello, the
+/// prover's signature on the session id and its puzzle complete within the hello deadline, the
+/// session is admitted only after them, and every phase and every wait between phases has a
+/// deadline.
+pub fn serve_notary_admitted(
+    mut stream: TcpStream,
+    notary: &NotaryConfig,
+    daemon: Option<&crate::daemon::DaemonConfig>,
+    mut hook: impl FnMut(&Phase),
+) -> Result<NotaryReport> {
+    if let Some(d) = daemon {
+        let t = Some(d.deadlines.hello);
+        stream.set_read_timeout(t).and_then(|()| stream.set_write_timeout(t)).map_err(|_| MpcError::PeerAborted)?;
+    }
     if read_block(&mut stream, 64)? != MAGIC {
         return Err(MpcError::Malformed("remote hello"));
     }
@@ -255,49 +340,71 @@ pub fn serve_notary(mut stream: TcpStream, notary: &NotaryConfig, mut hook: impl
     let prover_nonce = read_block(&mut stream, 32)?;
     let server_name = String::from_utf8(read_block(&mut stream, 255)?).map_err(|_| MpcError::Malformed("server name"))?;
     let cfg = decode_config(&cfg_bytes)?;
-    if !notary.engines.contains(&cfg.engine) {
-        write_block(&mut stream, b"engine not served")?;
-        return Err(MpcError::Refused("the prover asked for an engine this notary does not serve"));
-    }
-    if cfg.key_exchange == KeyExchange::SplitHybrid && !notary.limits.split_hybrid {
-        write_block(&mut stream, b"key exchange not served")?;
-        return Err(MpcError::Refused("the prover asked for the split-hybrid key exchange, which this notary does not serve"));
-    }
-    let refusal = if cfg.max_request_len > notary.limits.max_request_len {
-        Some((&b"request too long"[..], "the prover asked for more request bytes than this notary preprocesses"))
-    } else if cfg.rho < notary.limits.min_rho || cfg.rho > 128 {
-        Some((&b"rho out of range"[..], "the prover asked for a statistical parameter this notary does not run"))
-    } else if !cfg.seal_links && !notary.limits.allow_unsealed {
-        Some((&b"links must be sealed"[..], "the prover asked for unsealed links"))
-    } else if notary.limits.provers.as_ref().is_some_and(|p| !p.contains(&pqtlsn_crypto::keccak::sha3_256(&prover_key))) {
-        Some((&b"prover not served"[..], "the prover's key is not one this notary serves"))
-    } else {
-        None
-    };
-    if let Some((verdict, why)) = refusal {
-        write_block(&mut stream, verdict)?;
-        return Err(MpcError::Refused(why));
-    }
-    let Some(policy) = (notary.policy)(&server_name) else {
-        write_block(&mut stream, b"server not served")?;
-        return Err(MpcError::Refused("the prover asked for a server this notary does not attest"));
+    let policy = match check_hello(notary, &cfg, &prover_key, &server_name) {
+        Ok(p) => p,
+        Err((verdict, why)) => {
+            write_block(&mut stream, verdict)?;
+            return Err(MpcError::Refused(why));
+        }
     };
     write_block(&mut stream, b"ok")?;
     let mut prg = Prg::from_os();
     let nonce = prg.seed();
-    let identity = mldsa::SigningKey::from_seed(&notary.identity_seed);
+    let identity = notary.identity.clone();
     write_block(&mut stream, &identity.public_key())?;
     write_block(&mut stream, &nonce)?;
+    write_block(&mut stream, &[notary.limits.puzzle_bits])?;
     let sid = session_id(&cfg_bytes, &prover_key, &prover_nonce, &identity.public_key(), &nonce, &server_name);
+    // The prover proves its key and pays, before anything is allocated for it.
+    let sig = read_block(&mut stream, 8192)?;
+    let solution = read_block(&mut stream, 8)?;
+    if !mldsa::verify(&prover_key, &sid, HELLO_CONTEXT, &sig) {
+        write_block(&mut stream, b"bad signature")?;
+        return Err(MpcError::Cheat { check: crate::error::Check::Signature, peer: Some(0) });
+    }
+    let solution = u64::from_le_bytes(solution.as_slice().try_into().map_err(|_| MpcError::Malformed("puzzle solution"))?);
+    if !crate::daemon::puzzle_ok(&sid, notary.limits.puzzle_bits, solution) {
+        write_block(&mut stream, b"puzzle unsolved")?;
+        return Err(MpcError::Refused("the prover did not solve the hello puzzle"));
+    }
+    let _admitted = match daemon {
+        None => None,
+        Some(d) => match d.admission.admit(crate::daemon::session_memory(&cfg)) {
+            Ok(a) => Some(a),
+            Err(why) => {
+                write_block(&mut stream, b"busy")?;
+                return Err(MpcError::Refused(why));
+            }
+        },
+    };
+    write_block(&mut stream, b"go")?;
+    stream.set_read_timeout(None).and_then(|()| stream.set_write_timeout(None)).map_err(|_| MpcError::PeerAborted)?;
+    let deadlines = daemon.map(|d| d.deadlines);
     let (net, stats) = tcp_net(1, vec![Some(stream), None]).map_err(|_| MpcError::PeerAborted)?;
     let roster = vec![prover_key, identity.public_key()];
     let mut sp = SessionParty::new(Party::new(net, sid), cfg, identity, roster, policy);
+    let phases = seat_loop(&mut sp, &stats, deadlines, &mut hook)?;
+    Ok(NotaryReport { cfg, phases, signed: sp.signed_statement().map(<[u8]>::to_vec) })
+}
+
+/// A seat's side of a session after its hello: run each phase the prover names, under
+/// `deadlines`, until the prover hangs up between sessions.
+pub(crate) fn seat_loop(
+    sp: &mut SessionParty,
+    stats: &crate::net::Stats,
+    deadlines: Option<crate::daemon::Deadlines>,
+    hook: &mut impl FnMut(&Phase),
+) -> Result<Vec<Phase>> {
+    let cfg = sp.cfg;
     let mut phases = Vec::new();
     let (mut linked, mut setup, mut released) = (false, false, false);
     // Between sessions (before the first phase, after a release, right after a renew) a hang-up
     // is the normal end of the connection.
     let mut idle = true;
     loop {
+        if let Some(d) = deadlines {
+            sp.party.net.set_deadline(Some(Instant::now() + d.idle));
+        }
         let msg = match sp.party.net.recv(0) {
             Ok(m) => m,
             // The prover hangs up after the release: the session is over.
@@ -319,7 +426,7 @@ pub fn serve_notary(mut stream: TcpStream, notary: &NotaryConfig, mut hook: impl
             "response" => "response",
             "release" => "release",
             "renew" => {
-                renew_party(&mut sp);
+                renew_party(sp);
                 released = false;
                 idle = true;
                 continue;
@@ -331,6 +438,9 @@ pub fn serve_notary(mut stream: TcpStream, notary: &NotaryConfig, mut hook: impl
             return Err(MpcError::Protocol("phase out of order"));
         }
         idle = false;
+        if let Some(d) = deadlines {
+            sp.party.net.set_deadline(Some(Instant::now() + d.phase));
+        }
         let before = stats.snapshot();
         let start = Instant::now();
         let r = match name {
@@ -359,7 +469,7 @@ pub fn serve_notary(mut stream: TcpStream, notary: &NotaryConfig, mut hook: impl
         hook(&phase);
         phases.push(phase);
     }
-    Ok(NotaryReport { cfg, phases, signed: sp.signed_statement().map(<[u8]>::to_vec) })
+    Ok(phases)
 }
 
 #[cfg(test)]
@@ -391,5 +501,79 @@ mod tests {
         cfg.key_exchange = KeyExchange::SplitHybrid;
         assert_eq!(decode_config(&encode_config(&cfg)).unwrap().key_exchange, KeyExchange::SplitHybrid);
         assert_eq!(back.context, [0xc7; 32]);
+    }
+
+    /// A prover's side of the hello written by hand: `tamper` 1 signs another message, 2 sends a
+    /// wrong puzzle solution. Returns the notary's last verdict.
+    fn raw_hello(stream: &mut TcpStream, cfg: &Config, tamper: u8) -> Vec<u8> {
+        let mut prg = Prg::from_os();
+        let id = mldsa::SigningKey::generate(&mut prg);
+        let nonce = prg.seed();
+        let cfg_bytes = encode_config(cfg);
+        for b in [&MAGIC[..], &cfg_bytes, &id.public_key(), &nonce, b"a.test"] {
+            write_block(stream, b).unwrap();
+        }
+        assert_eq!(read_block(stream, 256).unwrap(), b"ok");
+        let nkey = read_block(stream, 4096).unwrap();
+        let nnonce = read_block(stream, 32).unwrap();
+        let bits = read_block(stream, 1).unwrap()[0];
+        let sid = session_id(&cfg_bytes, &id.public_key(), &nonce, &nkey, &nnonce, "a.test");
+        let signed = if tamper == 1 { [0u8; 32] } else { sid };
+        write_block(stream, &id.sign(&signed, HELLO_CONTEXT, &mut prg)).unwrap();
+        let mut x = crate::daemon::solve_puzzle(&sid, bits);
+        if tamper == 2 {
+            x = (x..).find(|y| !crate::daemon::puzzle_ok(&sid, bits, *y)).unwrap();
+        }
+        write_block(stream, &x.to_le_bytes()).unwrap();
+        read_block(stream, 256).unwrap_or_default()
+    }
+
+    /// The notary admits a session only after the prover signed the session id with the key it
+    /// presented and solved the puzzle, and only within the cap and the memory budget; a refused
+    /// or finished session leaves nothing admitted.
+    #[test]
+    fn the_hello_admits_only_a_signed_paid_session_within_the_cap() {
+        use crate::daemon::{Admission, DaemonConfig, Deadlines};
+        let mut cfg = Config::new(NamedGroup::MlKem1024, CipherSuite::ChaCha20Poly1305Sha256, Mode::TwoParty);
+        cfg.engine = Engine::Asymmetric;
+        let notary = std::sync::Arc::new(NotaryConfig {
+            policy: Box::new(|name| Some(FlightPolicy::web(name.to_string(), 0))),
+            engines: vec![Engine::Asymmetric],
+            identity: std::sync::Arc::new(mldsa::SigningKey::from_seed(&[1; 32])),
+            limits: NotaryLimits { puzzle_bits: 10, ..NotaryLimits::default() },
+        });
+        let run = |tamper: u8, admission: std::sync::Arc<Admission>| {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = l.local_addr().unwrap();
+            let (n, a) = (notary.clone(), admission.clone());
+            let server = std::thread::spawn(move || {
+                let d = DaemonConfig {
+                    admission: a,
+                    deadlines: Deadlines { hello: std::time::Duration::from_secs(5), ..Deadlines::default() },
+                    quorum: None,
+                };
+                let (s, _) = l.accept().unwrap();
+                serve_notary_admitted(s, &n, Some(&d), |_| {}).map(|_| ())
+            });
+            let mut c = TcpStream::connect(addr).unwrap();
+            let verdict = raw_hello(&mut c, &cfg, tamper);
+            drop(c);
+            (verdict, server.join().unwrap())
+        };
+        let room = || Admission::new(4, usize::MAX);
+        let (v, r) = run(1, room());
+        assert_eq!((v.as_slice(), r), (&b"bad signature"[..], Err(MpcError::Cheat { check: crate::error::Check::Signature, peer: Some(0) })));
+        let (v, r) = run(2, room());
+        assert_eq!((v.as_slice(), r), (&b"puzzle unsolved"[..], Err(MpcError::Refused("the prover did not solve the hello puzzle"))));
+        let (v, r) = run(0, Admission::new(0, usize::MAX));
+        assert_eq!((v.as_slice(), r), (&b"busy"[..], Err(MpcError::Refused("the notary is at its session cap"))));
+        let (v, r) = run(0, Admission::new(4, 1 << 20));
+        assert_eq!((v.as_slice(), r), (&b"busy"[..], Err(MpcError::Refused("the notary's memory budget is spent"))));
+        // Admitted, then the prover hangs up before any phase: the session ends and its
+        // admission is returned.
+        let a = room();
+        let (v, r) = run(0, a.clone());
+        assert_eq!((v.as_slice(), r), (&b"go"[..], Ok(())));
+        assert_eq!(a.in_use(), (0, 0));
     }
 }

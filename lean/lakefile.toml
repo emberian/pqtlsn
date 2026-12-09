@@ -7,3 +7,7 @@ name = "PqTlsn"
 [[lean_exe]]
 name = "pqtlsn-circuit-emit"
 root = "EmitCircuits"
+
+[[lean_exe]]
+name = "pqtlsn-mlkem-kat"
+root = "MlKemKat"

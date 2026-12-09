@@ -30,7 +30,7 @@ from Lean together with proofs that they compute what the standards specify.
 | `pqtlsn-tls` | What every party checks about a TLS 1.3 handshake it helps complete: the hello binding, the encrypted server flight, WebPKI; records and handshake messages; the HTTP/1.1 request. It holds no key material |
 | `pqtlsn-cli` | `pqtlsn probe`, `notarize-2pc` (in-process or `--notary host:port`), `notary-serve`, `notarize-quorum`, `verify` |
 | `lean/` | Lean 4: circuits as XOR-AND rows with theorems that the emitted circuit computes its specification: SHA-256 and SHA-512 compression, Keccak-f[1600], the ChaCha20 block, the rounded ML-KEM decode, and the handshake and application-key stages as whole programs that output what RFC 8446 specifies. The Rust side loads the emitted, pinned artifacts; no hand-written version of those circuits remains |
-| `lean-games/` | Lean 4 with Mathlib, separate from `lean/`: a game-based proof in the random-oracle model that the KEM without the Fujisaki-Okamoto re-encryption is IND-1CCA once the ciphertext is in the key derivation (`PqTlsnGames.ind1cca_le`: advantage at most `2 (q_H + 1) · Adv^{IND-CPA}` of an explicit reduction `+ q_H (q_H + 1) / 2^256` at K-PKE's interface), and the one-query attack on the unbound KEM as an adversary in the same game |
+| `lean-games/` | Lean 4 with Mathlib, separate from `lean/`: a game-based proof in the random-oracle model that the KEM without the Fujisaki-Okamoto re-encryption is IND-1CCA once the ciphertext is in the key derivation (`PqTlsnGames.ind1cca_le`: advantage at most `2 (q_H + 1) · Adv^{IND-CPA}` of an explicit reduction `+ q_H (q_H + 1) / 2^256` at the real K-PKE), the NTT of FIPS 203 proved a ring isomorphism, and what is assumed (`lean-games/README.md`), and the one-query attack on the unbound KEM as an adversary in the same game |
 
 
 ## Choices a session makes
@@ -152,7 +152,8 @@ above can require a session to be registered in advance.
 ## Machine-checked
 
 - `lean/` (no dependencies): each circuit the engines evaluate for SHA-256 and SHA-512 compression,
-  Keccak-f[1600], the ChaCha20 block, the rounded ML-KEM decode, the modular adders and the byte-class check is
+  Keccak-f[1600], the ChaCha20 block, AES-128 and AES-256 (key schedule and cipher, FIPS 197), multiplication in
+  GF(2^128) (SP 800-38D), the rounded ML-KEM decode, the modular adders and the byte-class check is
   a Lean term with a theorem that evaluating its emitted rows in order gives the specification, and each
   specification is checked against a published vector. The handshake and application-key stages are whole
   programs with theorems that they output what RFC 8446 specifies. The emitted artifacts are pinned, and CI
@@ -160,10 +161,14 @@ above can require a session to be registered in advance.
   loader that reads them (covered by differential tests, not by proof).
 - `lean-games/` (Mathlib): the random-oracle bound of Jiang, Ma and Zhang (Theorem 4.1) for the KEM without
   the Fujisaki-Okamoto re-encryption, once the ciphertext is in the key derivation, with an explicit
-  reduction; and the one-query attack on the unbound KEM as an adversary in the same game. It is proved for a
-  PKE with independent encryption coins and a single random oracle on the message and transcript. Not yet
-  proved: ML-KEM's derivation of the coins from the message, the two-stage TLS key derivation, the hybrid
-  group, the quantum random-oracle bound, and anything about ML-KEM's own IND-CPA security, which is assumed.
+  reduction; and the one-query attack on the unbound KEM as an adversary in the same game. It is stated at the
+  real K-PKE: `lean/PqTlsn/Spec/MlKem.lean` is FIPS 203 ML-KEM-768/1024, run against the 66 NIST ACVP lines
+  the Rust tests use (all pass), and its NTT is proved a ring isomorphism `R_q ≅ T_q` (`toRq_mul`). Coins
+  derived from the message (`r = G(m ‖ H(ek))`) are covered, assuming `G` and the key schedule over
+  `(m, transcript)` are one random-oracle family; a transcript-hash collision is an explicit term. Not yet
+  proved: the two-stage TLS key derivation as two random oracles, the hybrid group, the quantum random-oracle
+  bound, that the MPC's shares compute ML-KEM, and ML-KEM's own IND-CPA security, which is assumed
+  (`lean-games/README.md`).
 - Not machine-checked at all: the security of the garbling, OT and proof layers, which rest on the cited
   papers and on tests that remove each check and watch a test fail.
 
@@ -244,7 +249,11 @@ Wall-clock times vary by tens of percent between runs; bytes and rounds do not.
 - The quorum is heavy (see the table), any single seat can stop a session, and its parties run in one
   process; only the two-party mode can put the notary on another machine (`pqtlsn notary-serve`,
   `pqtlsn notarize-2pc --notary host:port`).
-- Request encryption inside the computation exists only for `TLS_CHACHA20_POLY1305_SHA256`.
+- The request is encrypted inside the computation under `TLS_CHACHA20_POLY1305_SHA256`,
+  `TLS_AES_128_GCM_SHA256` and `TLS_AES_256_GCM_SHA384`. AES-GCM costs more gates per byte (about 330
+  and 460 AND per byte for a 10 kB request, ChaCha20 about 165) but its GHASH is in the garbled circuit, so
+  it adds no passively secure leg. The composition of the AES and GF(2^128) circuits into a record (counter
+  blocks, the order of the GHASH products) is tested against NIST vectors, not proved.
 - A notarized exchange with a valid credential, and so a notarized successful API response, has not been
   run yet.
 

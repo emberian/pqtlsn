@@ -367,9 +367,17 @@ pub enum ReleaseOutcome {
 
 impl SessionParty {
     /// The statement this party would sign at `time_unix`: every other field from its own view of
-    /// the session. `None` before it verified a server flight and committed to a response.
+    /// the session. `None` before it verified a server flight and committed to a response, and
+    /// `None` unless the chain it verified is valid under its policy at `time_unix` itself: the
+    /// time a seat signs is a time it validated the certificate at, whenever the handshake ran.
     #[must_use]
     pub fn own_statement(&self, time_unix: u64) -> Option<Statement> {
+        let chain = self.server_chain.as_deref()?;
+        if cert_chain_digest(chain) != self.server_cert_digest?
+            || pqtlsn_tls::webpki::verify_chain(&self.policy.server_name, chain, time_unix, self.policy.p256_ca_policy, &self.policy.roots).is_err()
+        {
+            return None;
+        }
         // Under the resumption engine a seat never holds the transcript (`crate::resumption`,
         // item 3): it signs zeros there, and the certificate digest is of its own ticket connection.
         let (hello_hash, handshake_hash, shts) = if self.cfg.engine == Engine::Resumption {
@@ -498,7 +506,7 @@ impl SessionParty {
             let sig = match &message {
                 Some(m) => {
                     self.signed_statement = Some(stmt_bytes.clone());
-                    self.identity.sign(m, STATEMENT_CONTEXT, &mut self.party.prg)
+                    self.identity.sign(m, STATEMENT_CONTEXT)?
                 }
                 None => Vec::new(),
             };
@@ -619,12 +627,36 @@ mod tests {
     const TPL: [u8; 32] = [6; 32];
     const RESP: u8 = 1;
 
+    /// A root and a one-certificate chain for `notary.test`, valid until `not_after` (Unix
+    /// seconds) or far into the future.
+    fn test_chain(not_after: Option<u64>) -> (Vec<u8>, Vec<Vec<u8>>) {
+        use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair, PKCS_ED25519};
+        let root_key = KeyPair::generate_for(&PKCS_ED25519).unwrap();
+        let mut root_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        root_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let root = root_params.self_signed(&root_key).unwrap();
+        let issuer = Issuer::new(root_params, root_key);
+        let mut leaf = CertificateParams::new(vec!["notary.test".to_string()]).unwrap();
+        if let Some(t) = not_after {
+            leaf.not_after = rcgen::date_time_ymd(1970, 1, 1) + std::time::Duration::from_secs(t);
+        }
+        let leaf = leaf.signed_by(&KeyPair::generate_for(&PKCS_ED25519).unwrap(), &issuer).unwrap();
+        (root.der().to_vec(), vec![leaf.der().to_vec()])
+    }
+
     /// A session whose parties hold a Shamir sharing of a known padded secret, as the application
     /// stage would leave them, without running the MPC. Seats in `bad` commit to a wrong share.
     fn synthetic(seats: usize, t: usize, bad: &[usize]) -> (Session, Vec<u8>) {
+        synthetic_until(seats, t, bad, None)
+    }
+
+    /// [`synthetic`], the parties holding a verified chain that expires at `not_after`.
+    fn synthetic_until(seats: usize, t: usize, bad: &[usize], not_after: Option<u64>) -> (Session, Vec<u8>) {
         let mut cfg = Config::new(NamedGroup::MlKem1024, CipherSuite::ChaCha20Poly1305Sha256, Mode::Quorum { seats, threshold: t });
         cfg.seal_links = false;
-        let mut s = Session::unprepared(cfg, FlightPolicy::web("notary.test", 0)).unwrap();
+        let (root, chain) = test_chain(not_after);
+        let policy = FlightPolicy { roots: pqtlsn_tls::webpki::Roots::Custom(vec![root]), ..FlightPolicy::web("notary.test", 0) };
+        let mut s = Session::unprepared(cfg, policy).unwrap();
         let mut prg = Prg::from_os();
         let (sats, pad) = (prg.bytes(32), prg.bytes(32));
         let q: Vec<u8> = sats.iter().zip(&pad).map(|(a, b)| a ^ b).collect();
@@ -646,7 +678,8 @@ mod tests {
             p.hello_hash = Some(vec![2; 32]);
             p.handshake_hash = Some(vec![3; 32]);
             p.handshake_secrets = Some(crate::session::HandshakeSecrets { client: vec![4; 32], server: vec![5; 32] });
-            p.server_cert_digest = Some([1; 32]);
+            p.server_cert_digest = Some(cert_chain_digest(&chain));
+            p.server_chain = Some(chain.clone());
             p.resp_commit = Some([RESP; 32]);
             p.sats_commitment = Some(sats_commitment(&sats));
         }
@@ -655,7 +688,7 @@ mod tests {
     }
 
     fn statement(s: &Session, resp: u8) -> Statement {
-        statement_with(s.parties[0].sats_commitment.unwrap(), resp)
+        Statement { server_cert_digest: s.parties[0].server_cert_digest.unwrap(), ..statement_with(s.parties[0].sats_commitment.unwrap(), resp) }
     }
 
     fn statement_with(sats_commitment: [u8; 32], resp: u8) -> Statement {
@@ -766,11 +799,26 @@ mod tests {
         }
         assert!(s.parties[1..].iter().all(|p| p.signed_statement.is_none()));
         // A seat that never verified a flight signs nothing at all.
+        let honest = statement(&s, RESP);
         s.parties[1].server_cert_digest = None;
         s.parties[2].server_cert_digest = None;
-        assert!(s.commit_and_release(&statement(&s, RESP)).is_err());
-        s.parties[1].server_cert_digest = Some([1; 32]);
-        s.parties[2].server_cert_digest = Some([1; 32]);
+        assert!(s.commit_and_release(&honest).is_err());
+        s.parties[1].server_cert_digest = s.parties[0].server_cert_digest;
+        s.parties[2].server_cert_digest = s.parties[0].server_cert_digest;
+        assert_eq!(s.commit_and_release(&statement(&s, RESP)).unwrap().server_application_traffic_secret, sats);
+    }
+
+    /// GLM audit B2: a seat signs a time only if the chain it verified is valid at that time,
+    /// whenever the handshake ran. Here the chain expired before the statement: the handshake (of
+    /// a renewed session, say) may have checked it at an earlier time, but no seat signs.
+    #[test]
+    fn a_seat_signs_only_at_a_time_its_certificate_is_valid() {
+        let expired = unix_now() - 2 * STATEMENT_TIME_SKEW;
+        let (mut s, _) = synthetic_until(3, 2, &[], Some(expired));
+        assert_eq!(s.commit_and_release(&statement(&s, RESP)).unwrap_err(), MpcError::Refused("fewer than t seats signed the statement"));
+        assert!(s.parties[1..].iter().all(|p| p.signed_statement.is_none() && !p.released));
+        // The same chain, valid at the signed time: the statement is signed and the secret released.
+        let (mut s, sats) = synthetic_until(3, 2, &[], Some(unix_now() + 3600));
         assert_eq!(s.commit_and_release(&statement(&s, RESP)).unwrap().server_application_traffic_secret, sats);
     }
 

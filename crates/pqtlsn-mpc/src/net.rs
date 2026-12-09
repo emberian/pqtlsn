@@ -111,6 +111,8 @@ pub struct Net {
     abort: Arc<AtomicBool>,
     /// Running digest of every broadcast of each party, as this party saw it.
     echo: Vec<[u8; 32]>,
+    /// A receive still waiting at this instant fails and aborts the session ([`Net::set_deadline`]).
+    deadline: Option<Instant>,
 }
 
 fn nonce(ctr: u64) -> [u8; 12] {
@@ -134,6 +136,13 @@ impl Net {
     pub fn peers(&self) -> impl Iterator<Item = usize> {
         let me = self.me;
         (0..self.n).filter(move |p| *p != me)
+    }
+
+    /// Fail, and abort the session, if a receive is still waiting at `deadline` (`None`: wait
+    /// as long as the peer is connected). A notary sets one per phase, so that a stalled peer, or a
+    /// prover waiting on a stalled server, frees the session's memory and its admission slot.
+    pub fn set_deadline(&mut self, deadline: Option<Instant>) {
+        self.deadline = deadline;
     }
 
     /// Mark the session dead so that every blocked party returns.
@@ -185,6 +194,10 @@ impl Net {
                 Err(RecvTimeoutError::Timeout) => {
                     if self.abort.load(Ordering::SeqCst) {
                         return Err(MpcError::PeerAborted);
+                    }
+                    if self.deadline.is_some_and(|d| Instant::now() >= d) {
+                        self.abort();
+                        return Err(MpcError::Protocol("a peer missed the phase deadline"));
                     }
                 }
                 Err(RecvTimeoutError::Disconnected) => return Err(MpcError::PeerAborted),
@@ -259,8 +272,8 @@ impl Net {
 
     /// Key every link with ML-KEM-1024 under ML-DSA-87 identities and seal all later traffic with
     /// ChaCha20-Poly1305. `roster[p]` is party `p`'s verification key. Two rounds.
-    pub fn secure_links(&mut self, identity: &mldsa::SigningKey, roster: &[Vec<u8>], sid: &[u8], prg: &mut Prg) -> Result<()> {
-        const CTX: &[u8] = b"pqtlsn/link/v1";
+    pub fn secure_links(&mut self, identity: &dyn crate::identity::Identity, roster: &[Vec<u8>], sid: &[u8], prg: &mut Prg) -> Result<()> {
+        const CTX: &[u8] = crate::identity::LINK_CONTEXT;
         let peers: Vec<usize> = self.peers().collect();
         let me = self.me;
         // The lower index initiates.
@@ -271,7 +284,7 @@ impl Net {
             let ek = dk.encapsulation_key().to_vec();
             let to_sign = sha3_256_parts(&[sid, &[self.me as u8, p as u8], &ek]);
             let mut msg = ek.clone();
-            msg.extend_from_slice(&identity.sign(&to_sign, CTX, prg));
+            msg.extend_from_slice(&identity.sign(&to_sign, CTX)?);
             self.send(p, msg)?;
             eks[p] = ek;
             dks[p] = Some(dk);
@@ -292,7 +305,7 @@ impl Net {
             let (ct, k) = mlkem::encapsulate(&ML_KEM_1024, ek, prg).map_err(|_| MpcError::Malformed("link ek"))?;
             let th = sha3_256_parts(&[sid, &[p as u8, self.me as u8], ek, &ct]);
             let mut reply = ct;
-            reply.extend_from_slice(&identity.sign(&th, CTX, prg));
+            reply.extend_from_slice(&identity.sign(&th, CTX)?);
             self.send(p, reply)?;
             keys[p] = Some(k);
             transcripts[p] = th;
@@ -357,6 +370,7 @@ pub fn local_mesh(n: usize) -> (Vec<Net>, Arc<Stats>) {
             stats: stats.clone(),
             abort: abort.clone(),
             echo: vec![[0u8; 32]; n],
+            deadline: None,
         })
         .collect();
     (nets, stats)
@@ -364,6 +378,9 @@ pub fn local_mesh(n: usize) -> (Vec<Net>, Arc<Stats>) {
 
 /// Largest frame a TCP link accepts (a garbled-table chunk is 512 kB).
 pub const MAX_TCP_FRAME: usize = 1 << 28;
+
+/// How long one TCP write may make no progress before the link counts as dead.
+pub const TCP_WRITE_STALL: Duration = Duration::from_secs(120);
 
 /// Party `me`'s endpoint of an `n`-party mesh whose links are TCP connections: `links[p]` is the
 /// connected stream to party `p` (`None` for `me`). Each process has its own counters, so they
@@ -383,6 +400,8 @@ pub fn tcp_net(me: usize, links: Vec<Option<TcpStream>>) -> std::io::Result<(Net
             continue;
         };
         stream.set_nodelay(true)?;
+        // A peer that stops reading cannot hold a send, and with it the session, forever.
+        stream.set_write_timeout(Some(TCP_WRITE_STALL))?;
         let mut reader = stream.try_clone()?;
         let (send, recv) = channel();
         std::thread::Builder::new().name(format!("pqtlsn-link-{p}")).spawn(move || {
@@ -412,6 +431,7 @@ pub fn tcp_net(me: usize, links: Vec<Option<TcpStream>>) -> std::io::Result<(Net
         stats: stats.clone(),
         abort: Arc::new(AtomicBool::new(false)),
         echo: vec![[0u8; 32]; n],
+        deadline: None,
     };
     Ok((net, stats))
 }
@@ -536,5 +556,20 @@ mod tests {
         });
         assert_eq!(results[1], Err(MpcError::Cheat { check: Check::Channel, peer: Some(0) }));
         assert!(results[0].is_err());
+    }
+
+    /// A receive past its deadline fails and aborts the session, so the silent peer is not waited
+    /// on forever; without a deadline the same receive would block.
+    #[test]
+    fn a_stalled_peer_misses_the_deadline() {
+        let (mut nets, _) = local_mesh(2);
+        let mut b = nets.pop().unwrap();
+        let mut a = nets.pop().unwrap();
+        a.set_deadline(Some(Instant::now() + Duration::from_millis(150)));
+        let t = Instant::now();
+        assert_eq!(a.recv(1), Err(MpcError::Protocol("a peer missed the phase deadline")));
+        assert!(t.elapsed() < Duration::from_secs(2));
+        // The session is aborted for the other side too.
+        assert_eq!(b.send(0, vec![1]), Err(MpcError::PeerAborted));
     }
 }

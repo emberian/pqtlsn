@@ -8,7 +8,6 @@ use common::{run_against_test_server, serial, test_pki, HOST};
 use pqtlsn_crypto::rng::Prg;
 use pqtlsn_crypto::tls13::{CipherSuite, NamedGroup};
 use pqtlsn_mpc::clear::ClearEngine;
-use pqtlsn_mpc::error::MpcError;
 use pqtlsn_mpc::notarize::decrypt_response;
 use pqtlsn_mpc::quorum::Statement;
 use pqtlsn_mpc::session::{Config, HandshakeEngine, Mode, Session};
@@ -31,8 +30,8 @@ fn mlkem768_pure_post_quantum_session() {
     println!("{}", session.report());
 }
 
-/// SHA-384 handshake and release against the test server. Record encryption under AES-256-GCM
-/// is not available inside the MPC, so no request is sent.
+/// SHA-384 handshake and release against the test server, driven step by step with no request
+/// (requests under the AES suites are `tests/aes_gcm.rs`).
 #[test]
 fn sha384_key_schedule_for_the_cnsa_suite() {
     let _g = serial();
@@ -58,7 +57,6 @@ fn sha384_key_schedule_for_the_cnsa_suite() {
     }
     let outcome = session.server_flight(&flight).unwrap();
     let sats_commitment = session.application_keys().unwrap();
-    assert!(matches!(session.encrypt_request(REQUEST, &[]), Err(MpcError::Protocol(_))));
     let resp = session.response(&[]).unwrap();
     let st = Statement {
         group,
@@ -88,7 +86,7 @@ fn sha384_key_schedule_for_the_cnsa_suite() {
 #[test]
 fn clear_engine_matches_the_server_for_all_groups_and_suites() {
     for group in [NamedGroup::MlKem768, NamedGroup::MlKem1024, NamedGroup::X25519MlKem768] {
-        for suite in [CipherSuite::ChaCha20Poly1305Sha256, CipherSuite::Aes256GcmSha384] {
+        for suite in [CipherSuite::ChaCha20Poly1305Sha256, CipherSuite::Aes128GcmSha256, CipherSuite::Aes256GcmSha384] {
             let (pki, policy) = test_pki();
             let mut engine = ClearEngine::new(group, suite, policy);
             let (r, seen) = run_against_test_server(&mut engine, pki, ServerFault::None, REQUEST, &[]);

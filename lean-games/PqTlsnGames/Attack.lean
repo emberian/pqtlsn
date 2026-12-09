@@ -29,12 +29,12 @@ variable {Rk Re PK SK M C T K Ω : Type} [DecidableEq M] [DecidableEq C] [Decida
   [Nonempty Rk] [Nonempty Re] [Nonempty M] [Nonempty Ω]
 
 /-- With `qH = 0` the reduction sees no hash query and answers with its coin. -/
-theorem advCpa_reduction_zero (P : Pke Rk Re PK SK M C) (tr : C → T) (A : CcaAdv PK C M T K Ω) :
-    advCpa P (reduction tr 0 A) = 0 := by
+theorem advCpa_reduction_zero (P : Pke Rk Re PK SK M C) (A : CcaAdv PK C M T K Ω) :
+    advCpa P (reduction 0 A) = 0 := by
   have hnil : ∀ pk c k ω H kbar (i : ℕ), (simRun 0 A pk c k ω H kbar i).hist = [] :=
     fun _ _ _ _ _ _ _ =>
       List.eq_nil_of_length_eq_zero (Nat.le_zero.1 (run_hist_length 0 _ _ _ [] none le_rfl))
-  have hwin : ∀ x, cpaWin P (reduction tr 0 A) x ↔ x.ω.coin = x.b := by
+  have hwin : ∀ x, cpaWin P (reduction 0 A) x ↔ x.ω.coin = x.b := by
     intro x
     unfold cpaWin reduction
     simp [hnil]

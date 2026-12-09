@@ -70,3 +70,42 @@ fn live_resumed_google_pure_mlkem1024() {
 fn live_resumed_cloudflare_hybrid_x25519mlkem768() {
     live_resumed_get("pq.cloudflareresearch.com", NamedGroup::X25519MlKem768);
 }
+
+/// A server that will not negotiate ChaCha20 (an AWS FIPS endpoint: `X25519MLKEM768` with AES-GCM
+/// only, as `pqtlsn probe` showed on 2026-12-09), notarized with the request encrypted inside the
+/// computation under each AES suite and each two-party engine. The response is the service's
+/// 404 for `GET /`, which exercises every phase.
+fn live_aes_only_mpc(suite: CipherSuite, engine: pqtlsn_mpc::session::Engine) {
+    use pqtlsn_mpc::session::{Config, Mode, Session};
+    let host = "kms-fips.us-east-1.amazonaws.com";
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let request = build_get_request(host, "/", &[("Authorization".into(), "Bearer not-a-real-credential".into())]).unwrap();
+    let start = request.windows(7).position(|w| w == b"Bearer ").unwrap() + 7;
+    let private = start..start + "not-a-real-credential".len();
+    let mut cfg = Config::new(NamedGroup::X25519MlKem768, suite, Mode::TwoParty);
+    cfg.engine = engine;
+    cfg.max_request_len = request.len();
+    let mut session = Session::new(cfg, FlightPolicy::web(host, now)).unwrap();
+    let mut tcp = std::net::TcpStream::connect((host, 443)).unwrap();
+    tcp.set_read_timeout(Some(std::time::Duration::from_secs(30))).unwrap();
+    let n = notarize(&mut session, &mut tcp, host, &request, std::slice::from_ref(&private), Timing::default()).unwrap();
+    assert_eq!(n.statement.suite, suite);
+    assert!(n.response_plaintext.starts_with(b"HTTP/1.1 "));
+    println!(
+        "{host} {suite:?} {engine:?}: {}\n{}",
+        String::from_utf8_lossy(n.response_plaintext.split(|b| *b == b'\r').next().unwrap()),
+        session.report()
+    );
+}
+
+#[test]
+#[ignore = "live Internet test"]
+fn live_aes128_only_server_authenticated() {
+    live_aes_only_mpc(CipherSuite::Aes128GcmSha256, pqtlsn_mpc::session::Engine::Authenticated);
+}
+
+#[test]
+#[ignore = "live Internet test"]
+fn live_aes256_only_server_asymmetric() {
+    live_aes_only_mpc(CipherSuite::Aes256GcmSha384, pqtlsn_mpc::session::Engine::Asymmetric);
+}

@@ -48,10 +48,12 @@ fn hybrid_group_with_two_seats() {
     let _g = serial();
     let (pki, policy) = test_pki();
     let mut cfg = Config::new(NamedGroup::X25519MlKem768, CipherSuite::ChaCha20Poly1305Sha256, Mode::Quorum { seats: 2, threshold: 2 });
-    cfg.max_request_len = 64;
+    // Inside the request grammar every seat checks (`pqtlsn_tls::request`): a public request line,
+    // `Connection: close`, the hidden bytes in a header value.
+    let request = b"GET / HTTP/1.1\r\nHost: notary.test\r\nX-Token: secret\r\nConnection: close\r\n\r\n";
+    cfg.max_request_len = request.len();
     let mut session = Session::new(cfg, policy).unwrap();
-    let request = b"GET /secret HTTP/1.1\r\nHost: notary.test\r\n\r\n";
-    let (r, seen) = run_against_test_server(&mut session, pki, ServerFault::None, request, &[4..11]);
+    let (r, seen) = run_against_test_server(&mut session, pki, ServerFault::None, request, &[44..50]);
     let n = r.unwrap();
     assert_eq!(seen.request, request);
     assert_eq!(n.release.server_application_traffic_secret, seen.sats);

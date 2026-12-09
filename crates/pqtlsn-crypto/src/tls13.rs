@@ -94,6 +94,8 @@ impl NamedGroup {
 /// Cipher suites the notary speaks.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum CipherSuite {
+    /// `TLS_AES_128_GCM_SHA256` (0x1301), the suite RFC 8446 §9.1 makes mandatory.
+    Aes128GcmSha256,
     /// `TLS_AES_256_GCM_SHA384` (0x1302), the CNSA 2.0 suite.
     Aes256GcmSha384,
     /// `TLS_CHACHA20_POLY1305_SHA256` (0x1303).
@@ -104,6 +106,7 @@ impl CipherSuite {
     #[must_use]
     pub const fn id(self) -> u16 {
         match self {
+            Self::Aes128GcmSha256 => 0x1301,
             Self::Aes256GcmSha384 => 0x1302,
             Self::ChaCha20Poly1305Sha256 => 0x1303,
         }
@@ -113,6 +116,7 @@ impl CipherSuite {
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
+            Self::Aes128GcmSha256 => "TLS_AES_128_GCM_SHA256",
             Self::Aes256GcmSha384 => "TLS_AES_256_GCM_SHA384",
             Self::ChaCha20Poly1305Sha256 => "TLS_CHACHA20_POLY1305_SHA256",
         }
@@ -121,6 +125,7 @@ impl CipherSuite {
     #[must_use]
     pub const fn from_id(id: u16) -> Option<Self> {
         match id {
+            0x1301 => Some(Self::Aes128GcmSha256),
             0x1302 => Some(Self::Aes256GcmSha384),
             0x1303 => Some(Self::ChaCha20Poly1305Sha256),
             _ => None,
@@ -131,13 +136,14 @@ impl CipherSuite {
     pub const fn hash(self) -> HashAlg {
         match self {
             Self::Aes256GcmSha384 => HashAlg::Sha384,
-            Self::ChaCha20Poly1305Sha256 => HashAlg::Sha256,
+            Self::Aes128GcmSha256 | Self::ChaCha20Poly1305Sha256 => HashAlg::Sha256,
         }
     }
 
     #[must_use]
     pub const fn aead(self) -> AeadAlg {
         match self {
+            Self::Aes128GcmSha256 => AeadAlg::Aes128Gcm,
             Self::Aes256GcmSha384 => AeadAlg::Aes256Gcm,
             Self::ChaCha20Poly1305Sha256 => AeadAlg::ChaCha20Poly1305,
         }
@@ -235,13 +241,11 @@ pub fn traffic_keys(alg: HashAlg, traffic_secret: &[u8], key_len: usize) -> (Vec
     (key, iv)
 }
 
-/// `(write_key, write_iv)` of a traffic secret for `suite` (both suites have 32-byte keys).
+/// `(write_key, write_iv)` of a traffic secret for `suite`; the key is `suite.aead().key_len()`
+/// bytes (RFC 8446 §7.3).
 #[must_use]
-pub fn record_keys(suite: CipherSuite, traffic_secret: &[u8]) -> ([u8; 32], [u8; 12]) {
-    let (mut key, iv) = traffic_keys(suite.hash(), traffic_secret, crate::aead::KEY_LEN);
-    let out: [u8; 32] = key[..].try_into().expect("32-byte key");
-    zeroize::Zeroize::zeroize(&mut key);
-    (out, iv)
+pub fn record_keys(suite: CipherSuite, traffic_secret: &[u8]) -> (Vec<u8>, [u8; 12]) {
+    traffic_keys(suite.hash(), traffic_secret, suite.aead().key_len())
 }
 
 /// `finished_key` of a handshake traffic secret.

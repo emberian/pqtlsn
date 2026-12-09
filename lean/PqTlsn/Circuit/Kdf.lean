@@ -422,42 +422,6 @@ theorem expandLabelP_sound (k : HKey) (label : String) (ctx : List Byte) (len : 
 def inBytes (base n : Nat) : List Byte :=
   (List.range n).map fun i => Vector.ofFn fun b : Fin 8 => Lin.wire (8 * (base + i) + b.val)
 
-/-- From the master secret (input bytes `0 .. 31`) and the transcript hash through the server
-`Finished` (bytes `32 .. 63`): `CATS_0 ‖ SATS_0 ‖ key ‖ iv`. -/
-def appKeysP : PB (List Byte) := do
-  let mk ← hmacKeyP (inBytes 0 32)
-  let cats ← expandLabelP mk "c ap traffic" (inBytes 32 32) 32
-  let sats ← expandLabelP mk "s ap traffic" (inBytes 32 32) 32
-  let ck ← hmacKeyP cats
-  let key ← expandLabelP ck "key" [] 32
-  let iv ← expandLabelP ck "iv" [] 12
-  pure (cats ++ sats ++ key ++ iv)
-
-/-- RFC 8446 §7.1 and §7.3: `client_application_traffic_secret_0`,
-`server_application_traffic_secret_0`, and the client write key and IV (32 and 12 bytes). -/
-def appKeysSpec (ms hh : List UInt8) : List UInt8 :=
-  let cats := deriveSecret ms "c ap traffic" hh
-  cats ++ deriveSecret ms "s ap traffic" hh ++ expandLabel cats "key" [] 32 ++ expandLabel cats "iv" [] 12
-
-theorem appKeysP_sound (ms hh : List UInt8) (hms : ms.length = 32) :
-    PSound appKeysP fun w d => BsDen w (inBytes 0 32) ms → BsDen w (inBytes 32 32) hh →
-      BsDen w d (appKeysSpec ms hh) := by
-  unfold appKeysP
-  have hcats : (deriveSecret ms "c ap traffic" hh).length ≤ 64 := by
-    simp [deriveSecret, expandLabel, hkdfExpand1, hmac, sha256_length]
-  refine PSound.bind (hmacKeyP_sound _ ms) fun mk => ?_
-  refine PSound.bind (expandLabelP_sound mk "c ap traffic" _ 32 ms hh (by omega)) fun cats => ?_
-  refine PSound.bind (expandLabelP_sound mk "s ap traffic" _ 32 ms hh (by omega)) fun sats => ?_
-  refine PSound.bind (hmacKeyP_sound cats (deriveSecret ms "c ap traffic" hh)) fun ck => ?_
-  refine PSound.bind (expandLabelP_sound ck "key" [] 32 _ [] hcats) fun key => ?_
-  refine PSound.bind (expandLabelP_sound ck "iv" [] 12 _ [] hcats) fun iv => PSound.pure _ ?_
-  intro w hiv hkey hck hsats hcats' hmk hm hh'
-  have k := hmk hm
-  have c := hcats' k hh'
-  have ck := hck c
-  have e : BsDen w ([] : List Byte) ([] : List UInt8) := ⟨rfl, fun i hi => absurd hi (Nat.not_lt_zero _)⟩
-  exact ((c.append (hsats k hh')).append (hkey ck e)).append (hiv ck e)
-
 /-! ## Well-formedness -/
 
 section Wf
@@ -579,28 +543,9 @@ theorem inBytes_below (base n k : Nat) (h : 8 * (base + n) ≤ k) : BytesBelow k
   obtain ⟨j, hj, rfl⟩ := hx
   simp [Lin.below, Lin.wire]; omega
 
-theorem pfresh_appKeysP : PFresh appKeysP 512 fun n d => BytesBelow n d := by
-  unfold appKeysP
-  have hms := inBytes_below 0 32 512 (by decide)
-  have hhh := inBytes_below 32 32 512 (by decide)
-  refine PFresh.bind (pfresh_hmacKeyP hms) fun mk n1 h1 hmk => ?_
-  refine PFresh.bind (pfresh_expandLabelP hmk (hhh.mono h1) _ _) fun cats n2 h2 hcats => ?_
-  refine PFresh.bind (pfresh_expandLabelP (hmk.mono h2) ((hhh.mono h1).mono h2) _ _) fun sats n3 h3 hsats => ?_
-  refine PFresh.bind (pfresh_hmacKeyP (hcats.mono h3)) fun ck n4 h4 hck => ?_
-  refine PFresh.bind (pfresh_expandLabelP hck (BytesBelow.nil _) _ _) fun key n5 h5 hkey => ?_
-  refine PFresh.bind (pfresh_expandLabelP (hck.mono h5) (BytesBelow.nil _) _ _) fun iv n6 h6 hiv => ?_
-  exact PFresh.pure _ fun n7 h7 =>
-    ((((hcats.mono (by omega)).append (hsats.mono (by omega))).append (hkey.mono (by omega))).append (hiv.mono h7))
-
 end Wf
 
-/-! ## The emitted application-key program -/
-
-/-- 512 inputs (master secret, then the transcript hash, byte `i` bit `b` at `8 i + b`), the 108
-output bytes `CATS_0 ‖ SATS_0 ‖ key ‖ iv` (byte `i` bit `b` at output `8 i + b`). -/
-def appKeysProg : Prog := program 512 appKeysP fun d => d.flatMap fun x => x.toList
-
-theorem appKeysProg_wf : appKeysProg.Wf = true := PFresh.wf pfresh_appKeysP _
+/-! ## Inputs -/
 
 /-- The input bits for byte string `bs`: wire `8 i + b` is bit `b` of byte `i`. -/
 def bytesInput (bs : List UInt8) (t : Nat) : Bool := (bs.getD (t / 8) 0).toBitVec.getLsbD (t % 8)
@@ -615,32 +560,5 @@ theorem inBytes_den (w : Nat → Bool) (base : Nat) (bs : List UInt8)
     Option.getD_some, Vector.getElem_ofFn, Lin.val_wire]
   have := hw i hi' b hb
   simpa [List.getD_eq_getElem?_getD] using this
-
-/-- **The emitted application-key program computes RFC 8446's application secrets and keys.**
-Evaluating `appKeysProg` (each call replaying `sha256_compress`) from the bits of the master
-secret `ms` and the transcript hash `hh`, output `8 i + b` is bit `b` of byte `i` of
-`appKeysSpec ms hh = CATS_0 ‖ SATS_0 ‖ key ‖ iv`. -/
-theorem appKeys_eval (ms hh : List UInt8) (hms : ms.length = 32) (hhh : hh.length = 32) :
-    ∀ (i : Nat) (_ : i < 108) (b : Nat) (_ : b < 8),
-      (appKeysProg.outputs.getD (8 * i + b) (Lin.const false)).val (appKeysProg.eval (bytesInput (ms ++ hh))) =
-        ((appKeysSpec ms hh).getD i 0).toBitVec.getLsbD b := by
-  intro i hi b hb
-  let w := appKeysProg.eval (bytesInput (ms ++ hh))
-  have hin : ∀ t, t < 512 → w t = bytesInput (ms ++ hh) t := fun t ht => appKeysProg.eval_input appKeysProg_wf _ t ht
-  have hm := inBytes_den w 0 ms fun j hj c hc => by
-    rw [hin _ (by omega)]
-    simp only [bytesInput, show (8 * (0 + j) + c) / 8 = j by omega, show (8 * (0 + j) + c) % 8 = c by omega,
-      List.getD_eq_getElem?_getD, List.getElem?_append_left hj]
-  have hh' := inBytes_den w 32 hh fun j hj c hc => by
-    rw [hin _ (by omega)]
-    simp only [bytesInput, show (8 * (32 + j) + c) / 8 = 32 + j by omega, show (8 * (32 + j) + c) % 8 = c by omega,
-      List.getD_eq_getElem?_getD, List.getElem?_append_right (show ms.length ≤ 32 + j by omega), hms,
-      Nat.add_sub_cancel_left]
-  rw [hms] at hm
-  rw [hhh] at hh'
-  have h := (appKeysP_sound ms hh hms).program 512 _ w (appKeysProg.eval_sat appKeysProg_wf _) hm hh'
-  show ((((appKeysP.run 512).val.flatMap fun x => x.toList).getD (8 * i + b) (Lin.const false))).val w = _
-  rw [flatMap_getD_vec _ zeroB (fun j hj => by simp [zeroB]) i b hb]
-  exact h.2 i (by rw [h.1]; simpa [appKeysSpec, deriveSecret, expandLabel, hkdfExpand1, hmac, sha256_length] using hi) b hb
 
 end PqTlsn.Circuit.Kdf

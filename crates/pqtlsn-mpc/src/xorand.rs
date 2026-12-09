@@ -292,11 +292,11 @@ pub enum Artifact {
     DecodeN2K6,
     /// As [`Artifact::DecodeN2K6`] for 2 shares of 7 bits (`decode_n2_k7`, `Clear 104`).
     DecodeN2K7,
-    /// 3 shares of 6 bits (`decode_n3_k6`, `Clear 313`).
+    /// 3 shares of 6 bits (`decode_n3_k6`, `Clear 312`, tight).
     DecodeN3K6,
-    /// 4 shares of 7 bits (`decode_n4_k7`, `Clear 209`).
+    /// 4 shares of 7 bits (`decode_n4_k7`, `Clear 208`, tight).
     DecodeN4K7,
-    /// 5 shares of 7 bits (`decode_n5_k7`, `Clear 261`).
+    /// 5 shares of 7 bits (`decode_n5_k7`, `Clear 260`, tight).
     DecodeN5K7,
     /// `(x + y) mod (2^130 - 5)` for `x + y < 2 p` (in particular `x, y < p`): `x` at `0 .. 129`,
     /// `y` at `130 .. 259`, the result at `0 .. 129`. Theorem
@@ -320,10 +320,31 @@ pub enum Artifact {
     /// `PqTlsn.Circuit.Arith.cbdCount_circuit_eval` (all 16 inputs); `cbd_shares` is the
     /// key-generation consequence.
     Cbd2Count,
+    /// FIPS 197 Algorithm 2 (`KeyExpansion`) for AES-128: input `8 q + b` is bit `b` of key byte
+    /// `q`; output `32 i + 8 r + b` is bit `b` of byte `r` of word `w[i]`, `i < 44`. Theorem
+    /// `PqTlsn.Circuit.Aes.expand_circuit_eval` (`nk = 4`, `nr = 10`). 1,280 AND.
+    Aes128Expand,
+    /// As [`Artifact::Aes128Expand`] for AES-256 (`nk = 8`, `nr = 14`, 60 words). 1,664 AND.
+    Aes256Expand,
+    /// FIPS 197 Algorithm 1 (`Cipher`) with `Nr = 10` and the round keys as inputs: input
+    /// `128 j + 8 i + b` is bit `b` of byte `i` of round key `j` (the expansion's outputs in their
+    /// order), input `1408 + 8 i + b` bit `b` of input byte `i`; output `8 i + b` is bit `b` of
+    /// output byte `i`. Theorem `PqTlsn.Circuit.Aes.cipher_circuit_eval`; the S-box is the 32-AND
+    /// circuit of Boyar and Peralta (ePrint 2009/191). 5,120 AND.
+    Aes128Cipher,
+    /// As [`Artifact::Aes128Cipher`] with `Nr = 14` (round keys on inputs `0 .. 1919`, the block
+    /// at `1920`). 7,168 AND.
+    Aes256Cipher,
+    /// Multiplication in `GF(2^128)` with the GCM field polynomial (NIST SP 800-38D §6.3):
+    /// input `i` is the coefficient of `x^i` of `a`, input `128 + i` that of `b`; output `i` that
+    /// of `a • b`. In a GCM block the coefficient of `x^i` is bit `7 - i % 8` of byte `i / 8`.
+    /// Theorem `PqTlsn.Circuit.Gf128.gf128_circuit_eval` (Karatsuba to single bits). 2,187 AND,
+    /// none when one operand is public.
+    Gf128Mul,
 }
 
 impl Artifact {
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 22] = [
         Self::Sha256Compress,
         Self::Sha512Compress,
         Self::KeccakF1600,
@@ -341,6 +362,11 @@ impl Artifact {
         Self::Add2e128,
         Self::PrintableAscii,
         Self::Cbd2Count,
+        Self::Aes128Expand,
+        Self::Aes256Expand,
+        Self::Aes128Cipher,
+        Self::Aes256Cipher,
+        Self::Gf128Mul,
     ];
 
     /// The decode circuit for `parties` shares rounded to `bits` bits, if one is emitted.
@@ -377,6 +403,11 @@ impl Artifact {
             Self::Add2e128 => "add_2e128",
             Self::PrintableAscii => "printable_ascii",
             Self::Cbd2Count => "cbd2_count",
+            Self::Aes128Expand => "aes128_expand",
+            Self::Aes256Expand => "aes256_expand",
+            Self::Aes128Cipher => "aes128_cipher",
+            Self::Aes256Cipher => "aes256_cipher",
+            Self::Gf128Mul => "gf128_mul",
         }
     }
 
@@ -401,13 +432,18 @@ impl Artifact {
             Self::Add2e128 => include_str!("../artifacts/add_2e128.xorand"),
             Self::PrintableAscii => include_str!("../artifacts/printable_ascii.xorand"),
             Self::Cbd2Count => include_str!("../artifacts/cbd2_count.xorand"),
+            Self::Aes128Expand => include_str!("../artifacts/aes128_expand.xorand"),
+            Self::Aes256Expand => include_str!("../artifacts/aes256_expand.xorand"),
+            Self::Aes128Cipher => include_str!("../artifacts/aes128_cipher.xorand"),
+            Self::Aes256Cipher => include_str!("../artifacts/aes256_cipher.xorand"),
+            Self::Gf128Mul => include_str!("../artifacts/gf128_mul.xorand"),
         }
     }
 
     /// The parsed circuit (parsed once per process).
     #[must_use]
     pub fn circuit(self) -> &'static XorAnd {
-        static CELLS: [OnceLock<XorAnd>; 17] = [const { OnceLock::new() }; 17];
+        static CELLS: [OnceLock<XorAnd>; 22] = [const { OnceLock::new() }; 22];
         CELLS[self as usize].get_or_init(|| XorAnd::parse(self.text()).unwrap_or_else(|e| panic!("{}: {e}", self.name())))
     }
 }
@@ -586,10 +622,18 @@ pub enum Program {
     TthInnerHsSha256,
     /// As [`Program::TthInnerHsSha256`] for `CATS`, `SATS` (`"c ap traffic"`, `"s ap traffic"`).
     TthInnerApSha256,
+    /// As [`Program::AppStageSha256`] with a 16-byte client write key (`TLS_AES_128_GCM_SHA256`):
+    /// `CATS_0 ‖ SATS_0 ‖ key(16) ‖ iv(12) ‖ commitment`. Theorem
+    /// `PqTlsn.Circuit.AppStage.appStage_eval` at `kl = 16`.
+    AppStageSha256K16,
+    /// From a traffic secret (32 bytes): `HKDF-Expand-Label(s, "key", "", 32) ‖
+    /// HKDF-Expand-Label(s, "iv", "", 12)` (RFC 8446 section 7.3), the resumption engine's client write
+    /// key and IV from `CATS`. Theorem `PqTlsn.Circuit.Resumption.trafficKeys_eval`.
+    TrafficKeysSha256,
 }
 
 impl Program {
-    pub const ALL: [Self; 29] = [
+    pub const ALL: [Self; 31] = [
         Self::HandshakeN2K6,
         Self::HandshakeN2K7,
         Self::HandshakeN3K6,
@@ -619,6 +663,8 @@ impl Program {
         Self::TthOuterSha256,
         Self::TthInnerHsSha256,
         Self::TthInnerApSha256,
+        Self::AppStageSha256K16,
+        Self::TrafficKeysSha256,
     ];
 
     /// Stage H1 of the key schedule with opened inner states for `parties` shares rounded to
@@ -682,6 +728,7 @@ impl Program {
             Self::HandshakeN5K7 => "handshake_mlkem_sha256_n5_k7",
             Self::AppStageSha256 => "app_stage_sha256",
             Self::KeyUpdateSha256 => "key_update_sha256",
+            Self::AppStageSha256K16 => "app_stage_sha256_k16",
             Self::AppStageSha384 => "app_stage_sha384",
             Self::Sha384N2K6 => "handshake_mlkem_sha384_n2_k6",
             Self::Sha384N3K6 => "handshake_mlkem_sha384_n3_k6",
@@ -704,6 +751,7 @@ impl Program {
             Self::TthOuterSha256 => "tth_outer_sha256",
             Self::TthInnerHsSha256 => "tth_inner_hs_sha256",
             Self::TthInnerApSha256 => "tth_inner_ap_sha256",
+            Self::TrafficKeysSha256 => "traffic_keys_sha256",
         }
     }
 
@@ -717,6 +765,7 @@ impl Program {
             Self::HandshakeN5K7 => include_str!("../artifacts/handshake_mlkem_sha256_n5_k7.prog"),
             Self::AppStageSha256 => include_str!("../artifacts/app_stage_sha256.prog"),
             Self::KeyUpdateSha256 => include_str!("../artifacts/key_update_sha256.prog"),
+            Self::AppStageSha256K16 => include_str!("../artifacts/app_stage_sha256_k16.prog"),
             Self::AppStageSha384 => include_str!("../artifacts/app_stage_sha384.prog"),
             Self::Sha384N2K6 => include_str!("../artifacts/handshake_mlkem_sha384_n2_k6.prog"),
             Self::Sha384N3K6 => include_str!("../artifacts/handshake_mlkem_sha384_n3_k6.prog"),
@@ -739,6 +788,7 @@ impl Program {
             Self::TthOuterSha256 => include_str!("../artifacts/tth_outer_sha256.prog"),
             Self::TthInnerHsSha256 => include_str!("../artifacts/tth_inner_hs_sha256.prog"),
             Self::TthInnerApSha256 => include_str!("../artifacts/tth_inner_ap_sha256.prog"),
+            Self::TrafficKeysSha256 => include_str!("../artifacts/traffic_keys_sha256.prog"),
         }
     }
 
@@ -1223,6 +1273,21 @@ mod tests {
             let w = built.eval(&bytes_to_bits(&ms));
             let got: Vec<bool> = outs.iter().map(|o| crate::circuit::Circuit::read(&w, *o)).collect();
             assert_eq!(bits_to_bytes(&got), want);
+        }
+        // The 16-byte-key variant (TLS_AES_128_GCM_SHA256).
+        let p16 = Program::AppStageSha256K16.prog();
+        for _ in 0..2 {
+            let (ms, hh) = (prg.seed(), prg.seed());
+            let cats = derive_secret(alg, &ms, "c ap traffic", &hh);
+            let sats = derive_secret(alg, &ms, "s ap traffic", &hh);
+            let mut want = cats.clone();
+            want.extend_from_slice(&sats);
+            want.extend(hkdf_expand_label(alg, &cats, "key", b"", 16));
+            want.extend(hkdf_expand_label(alg, &cats, "iv", b"", 12));
+            want.extend_from_slice(&crate::quorum::sats_commitment(&sats));
+            let mut x = bytes_to_bits(&ms);
+            x.extend(bytes_to_bits(&hh));
+            assert_eq!(bits_to_bytes(&p16.eval(&x)), want);
         }
         // A program reading a wire it has not defined is refused.
         let bad = Program::AppStageSha256.text().replacen("| 0 24 |", "| 0 600 |", 1);

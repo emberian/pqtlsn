@@ -168,7 +168,7 @@ use crate::quorum::{cert_chain_digest, SATS_COMMITMENT_DOMAIN};
 use crate::session::{stage_id, Config};
 use crate::xorand::Program;
 use pqtlsn_crypto::hmac_states;
-use pqtlsn_crypto::kdf::{hkdf_label, HashAlg};
+use pqtlsn_crypto::kdf::hkdf_label;
 use pqtlsn_crypto::mlkem::{DecapsKey, ML_KEM_1024, ML_KEM_768};
 use pqtlsn_crypto::rng::Prg;
 use pqtlsn_crypto::tls13::{self, CipherSuite, NamedGroup};
@@ -248,10 +248,9 @@ pub fn application_stage(cfg: &Config) -> Stage {
     x.extend_from_slice(&d);
     let secrets = Program::TthOuterSha256.prog().instantiate(&mut b, &x);
     let (cats, sats) = (secrets[..256].to_vec(), secrets[256..].to_vec());
-    let ck = gadgets::hmac_key(&mut b, HashAlg::Sha256, &cats);
+    // `PqTlsn.Circuit.Resumption.trafficKeys_eval`: the client write key and IV from CATS.
     let mut keep = cats.clone();
-    keep.extend(gadgets::hkdf_expand_label(&mut b, &ck, "key", b"", 32));
-    keep.extend(gadgets::hkdf_expand_label(&mut b, &ck, "iv", b"", 12));
+    keep.extend(Program::TrafficKeysSha256.prog().instantiate(&mut b, &cats));
     keep.extend_from_slice(&d);
     let q = b.xor_many(&sats, &pad);
     let mut committed = const_bytes(SATS_COMMITMENT_DOMAIN);
@@ -760,6 +759,7 @@ pub(crate) fn ticket(p: &mut crate::session::SessionParty, stream: Option<&mut T
         serve_relay(&mut p.party, stream)?;
         let offer = Resumption::decode(&p.party.net.recv(NOTARY)?)?;
         p.server_cert_digest = Some(cert_chain_digest(&offer.certificate_chain));
+        p.server_chain = Some(offer.certificate_chain.clone());
         let st = state(p)?;
         st.chain = offer.certificate_chain.clone();
         st.resumption = Some(offer.clone());
@@ -773,6 +773,7 @@ pub(crate) fn ticket(p: &mut crate::session::SessionParty, stream: Option<&mut T
     let t = fetched?;
     p.party.net.send(PROVER, t.resumption().encode())?;
     p.server_cert_digest = Some(t.cert_digest);
+    p.server_chain = Some(t.certificate_chain.clone());
     let st = state(p)?;
     st.chain = t.certificate_chain.clone();
     st.ticket = Some(t);
@@ -983,6 +984,7 @@ mod tests {
     use crate::error::Check;
     use crate::party::{all_ok, local_parties, run_all, AsParty};
     use crate::session::{Engine, Mode};
+    use pqtlsn_crypto::kdf::HashAlg;
     use pqtlsn_crypto::unhex;
 
     // RFC 8448 section 4 ("Resumed 0-RTT Handshake", psk_dhe_ke): the handshake secret, the

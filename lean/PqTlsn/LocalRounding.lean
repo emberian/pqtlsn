@@ -166,10 +166,10 @@ theorem sum_error (k : Nat) (ws : List Nat) :
 theorem roundedOneN_two (k a b : Nat) : RoundedOneN k [a, b] ↔ RoundedOne k a b := by
   simp [RoundedOneN, RoundedOne, roundedSumN, roundedSum, Nat.add_mod]
 
-/-- 3 shares rounded to `k = 6` bits: exact outside distance `313/4` of a boundary
-(the bound is `3 q / 2^7`, about 78.02). -/
+/-- 3 shares rounded to `k = 6` bits: exact outside distance `312/4` of a boundary (the error bound
+`3 q / 2^7` is about 78.02). Tight: `rounded3_k6_tight` disagrees at distance `311/4`. -/
 theorem rounded3_k6 (a b c : Nat) (ha : a < q) (hb : b < q) (hc : c < q)
-    (hclear : Clear 313 ((a + b + c) % q)) :
+    (hclear : Clear 312 ((a + b + c) % q)) :
     RoundedOneN 6 [a, b, c] ↔ SpecOne ((a + b + c) % q) := by
   have he := sum_error 6 [a, b, c]
   rw [RoundedOneN, roundedSumN_unreduced]
@@ -186,10 +186,10 @@ theorem rounded3_k6 (a b c : Nat) (ha : a < q) (hb : b < q) (hc : c < q)
   have hg : G / 64 = 0 ∨ G / 64 = 1 ∨ G / 64 = 2 ∨ G / 64 = 3 := by omega
   rcases hw with hw | hw | hw <;> rcases hg with hg | hg | hg | hg <;> omega
 
-/-- 4 shares rounded to `k = 7` bits: exact outside distance `209/4` of a boundary
-(the bound is `4 q / 2^8`, about 52.02). -/
+/-- 4 shares rounded to `k = 7` bits: exact outside distance `208/4` of a boundary (the error bound
+`4 q / 2^8` is about 52.02). Tight: `rounded4_k7_tight` disagrees at distance `207/4`. -/
 theorem rounded4_k7 (a b c d : Nat) (ha : a < q) (hb : b < q) (hc : c < q) (hd : d < q)
-    (hclear : Clear 209 ((a + b + c + d) % q)) :
+    (hclear : Clear 208 ((a + b + c + d) % q)) :
     RoundedOneN 7 [a, b, c, d] ↔ SpecOne ((a + b + c + d) % q) := by
   have he := sum_error 7 [a, b, c, d]
   rw [RoundedOneN, roundedSumN_unreduced]
@@ -206,10 +206,10 @@ theorem rounded4_k7 (a b c d : Nat) (ha : a < q) (hb : b < q) (hc : c < q) (hd :
   have hg : G / 128 = 0 ∨ G / 128 = 1 ∨ G / 128 = 2 ∨ G / 128 = 3 ∨ G / 128 = 4 := by omega
   rcases hw with hw | hw | hw | hw <;> rcases hg with hg | hg | hg | hg | hg <;> omega
 
-/-- 5 shares rounded to `k = 7` bits: exact outside distance `261/4` of a boundary
-(the bound is `5 q / 2^8`, about 65.02). -/
+/-- 5 shares rounded to `k = 7` bits: exact outside distance `260/4` of a boundary (the error bound
+`5 q / 2^8` is about 65.02). Tight: `rounded5_k7_tight` disagrees at distance `259/4`. -/
 theorem rounded5_k7 (a b c d e : Nat) (ha : a < q) (hb : b < q) (hc : c < q) (hd : d < q) (he : e < q)
-    (hclear : Clear 261 ((a + b + c + d + e) % q)) :
+    (hclear : Clear 260 ((a + b + c + d + e) % q)) :
     RoundedOneN 7 [a, b, c, d, e] ↔ SpecOne ((a + b + c + d + e) % q) := by
   have he := sum_error 7 [a, b, c, d, e]
   rw [RoundedOneN, roundedSumN_unreduced]
@@ -232,23 +232,25 @@ theorem rounded_six_tight :
     (2679 + 3095) % q = 2445 ∧ Clear 207 2445 ∧ SpecOne 2445 ∧ ¬ RoundedOne 6 2679 3095 := by
   decide
 
-/-- Three shares, `k = 6`: a disagreement at distance `60.75` (margin 243). The proved margin
-313 is an upper bound; the true worst case lies between 244 and 313. -/
-theorem rounded3_k6_witness :
-    (2679 + 2679 + 407) % q = 2436 ∧ Clear 243 2436 ∧ SpecOne 2436 ∧ ¬ RoundedOneN 6 [2679, 2679, 407] := by
+/-- Three shares, `k = 6`: these sum to `w = 2419`, at distance `77.75` from `3q/4` (margin 311),
+where FIPS 203 decodes a one and the rounded sum does not; with `rounded3_k6` the margin 312 is
+exact. -/
+theorem rounded3_k6_tight :
+    (2471 + 3303 + 3303) % q = 2419 ∧ Clear 311 2419 ∧ SpecOne 2419 ∧ ¬ RoundedOneN 6 [2471, 3303, 3303] := by
   decide
 
-/-- Four shares, `k = 7`: a disagreement at distance `51.75` (margin 207), so the proved margin
-209 is within two quarter-units of tight. -/
+/-- Four shares, `k = 7`: a disagreement at distance `51.75` (margin 207); with `rounded4_k7` the
+margin 208 is exact. -/
 theorem rounded4_k7_tight :
     (3004 + 3004 + 3108 + 3316) % q = 2445 ∧ Clear 207 2445 ∧ SpecOne 2445 ∧
       ¬ RoundedOneN 7 [3004, 3004, 3108, 3316] := by
   decide
 
-/-- Five shares, `k = 7`: a disagreement at distance `60.75` (margin 243); proved margin 261. -/
-theorem rounded5_k7_witness :
-    (3004 + 3004 + 3004 + 3004 + 407) % q = 2436 ∧ Clear 243 2436 ∧ SpecOne 2436 ∧
-      ¬ RoundedOneN 7 [3004, 3004, 3004, 3004, 407] := by
+/-- Five shares, `k = 7`: these sum to `w = 2432`, at distance `64.75` from `3q/4` (margin 259); with
+`rounded5_k7` the margin 260 is exact. -/
+theorem rounded5_k7_tight :
+    (3316 + 3316 + 3316 + 2484 + 3316) % q = 2432 ∧ Clear 259 2432 ∧ SpecOne 2432 ∧
+      ¬ RoundedOneN 7 [3316, 3316, 3316, 2484, 3316] := by
   decide
 
 end PqTlsn.LocalRounding

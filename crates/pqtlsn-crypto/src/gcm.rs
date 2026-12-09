@@ -1,7 +1,7 @@
-//! AES-256-GCM (NIST SP 800-38D) with 96-bit nonces, and the counter-block and GHASH-input
+//! AES-GCM (NIST SP 800-38D) with 128- and 256-bit keys and 96-bit nonces, and the counter-block and GHASH-input
 //! helpers the MPC engine evaluates on shares.
 
-use crate::aes::Aes256;
+use crate::aes::Aes;
 use crate::ct::ct_eq;
 use crate::gf128::mul_gcm;
 use zeroize::Zeroize;
@@ -49,7 +49,7 @@ pub fn ghash(h: &[u8; 16], aad: &[u8], ciphertext: &[u8]) -> [u8; 16] {
 }
 
 /// XOR the CTR keystream (counter blocks 2..) into `data`.
-fn ctr_xor(aes: &Aes256, nonce: &[u8; 12], data: &mut [u8]) {
+fn ctr_xor(aes: &Aes, nonce: &[u8; 12], data: &mut [u8]) {
     let mut counter = 2u32;
     for chunk in data.chunks_mut(16) {
         let mut ks = aes.encrypt_block(&counter_block(nonce, counter));
@@ -62,7 +62,7 @@ fn ctr_xor(aes: &Aes256, nonce: &[u8; 12], data: &mut [u8]) {
 }
 
 /// `GHASH_H(aad, ciphertext) ^ AES_K(nonce || 1)` with `H = AES_K(0)`.
-fn tag(aes: &Aes256, nonce: &[u8; 12], aad: &[u8], ciphertext: &[u8]) -> [u8; 16] {
+fn tag(aes: &Aes, nonce: &[u8; 12], aad: &[u8], ciphertext: &[u8]) -> [u8; 16] {
     let mut h = aes.encrypt_block(&[0u8; 16]);
     let mut t = ghash(&h, aad, ciphertext);
     h.zeroize();
@@ -74,10 +74,14 @@ fn tag(aes: &Aes256, nonce: &[u8; 12], aad: &[u8], ciphertext: &[u8]) -> [u8; 16
     t
 }
 
-/// Returns `ciphertext || 16-byte tag`.
+/// Returns `ciphertext || 16-byte tag` under a 16- or 32-byte key.
+///
+/// # Panics
+///
+/// On any other key length.
 #[must_use]
-pub fn aes256_gcm_seal(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], plaintext: &[u8]) -> Vec<u8> {
-    let aes = Aes256::new(key);
+pub fn aes_gcm_seal(key: &[u8], nonce: &[u8; 12], aad: &[u8], plaintext: &[u8]) -> Vec<u8> {
+    let aes = Aes::new(key);
     let mut out = Vec::with_capacity(plaintext.len() + TAG_LEN);
     out.extend_from_slice(plaintext);
     ctr_xor(&aes, nonce, &mut out);
@@ -87,11 +91,15 @@ pub fn aes256_gcm_seal(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], plaintext: 
 }
 
 /// `None` on a bad tag (constant-time compare) or input shorter than a tag.
+///
+/// # Panics
+///
+/// On a key that is not 16 or 32 bytes.
 #[must_use]
-pub fn aes256_gcm_open(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], ciphertext_and_tag: &[u8]) -> Option<Vec<u8>> {
+pub fn aes_gcm_open(key: &[u8], nonce: &[u8; 12], aad: &[u8], ciphertext_and_tag: &[u8]) -> Option<Vec<u8>> {
     let ct_len = ciphertext_and_tag.len().checked_sub(TAG_LEN)?;
     let (ct, received) = ciphertext_and_tag.split_at(ct_len);
-    let aes = Aes256::new(key);
+    let aes = Aes::new(key);
     if !ct_eq(&tag(&aes, nonce, aad, ct), received) {
         return None;
     }
@@ -115,12 +123,23 @@ mod tests {
 
     /// Seal against the expected `ciphertext || tag`, then open it back.
     fn check(key: &str, iv: &str, aad: &str, pt: &str, ct: &str, tag: &str) {
-        let key: [u8; 32] = unhex(key).try_into().unwrap();
+        let key = unhex(key);
         let iv: [u8; 12] = unhex(iv).try_into().unwrap();
         let (aad, pt) = (unhex(aad), unhex(pt));
-        let sealed = aes256_gcm_seal(&key, &iv, &aad, &pt);
+        let sealed = aes_gcm_seal(&key, &iv, &aad, &pt);
         assert_eq!(hex(&sealed), format!("{}{}", hex(&unhex(ct)), tag));
-        assert_eq!(aes256_gcm_open(&key, &iv, &aad, &sealed), Some(pt));
+        assert_eq!(aes_gcm_open(&key, &iv, &aad, &sealed), Some(pt));
+    }
+
+    #[test]
+    fn gcm_nist_test_cases_1_to_4() {
+        const K: &str = "feffe9928665731c6d6a8f9467308308";
+        const CT: &str = "42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e\
+                          21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e091473f5985";
+        check(&"00".repeat(16), &"00".repeat(12), "", "", "", "58e2fccefa7e3061367f1d57a4e7455a");
+        check(&"00".repeat(16), &"00".repeat(12), "", &"00".repeat(16), "0388dace60b6a392f328c2b971b2fe78", "ab6e47d42cec13bdf53a67b21257bddf");
+        check(K, IV, "", P, CT, "4d5c2af327cd64a62cf35abd2ba6fab4");
+        check(K, IV, AAD, &P[..120], &CT[..120], "5bc94fbc3221a5db94fae95ae7121a47");
     }
 
     #[test]
@@ -158,26 +177,26 @@ mod tests {
 
     #[test]
     fn gcm_tamper() {
-        let key: [u8; 32] = unhex(K).try_into().unwrap();
+        let key = unhex(K);
         let iv: [u8; 12] = unhex(IV).try_into().unwrap();
         let aad = unhex(AAD);
         let pt = unhex(&P[..120]);
-        let sealed = aes256_gcm_seal(&key, &iv, &aad, &pt);
+        let sealed = aes_gcm_seal(&key, &iv, &aad, &pt);
         let n = sealed.len();
         for flip in [0, 17, n - TAG_LEN - 1, n - TAG_LEN, n - 1] {
             let mut bad = sealed.clone();
             bad[flip] ^= 0x04;
-            assert_eq!(aes256_gcm_open(&key, &iv, &aad, &bad), None, "byte {flip}");
+            assert_eq!(aes_gcm_open(&key, &iv, &aad, &bad), None, "byte {flip}");
         }
         let mut bad_aad = aad.clone();
         bad_aad[3] ^= 0x80;
-        assert_eq!(aes256_gcm_open(&key, &iv, &bad_aad, &sealed), None);
-        assert_eq!(aes256_gcm_open(&key, &iv, &aad[..19], &sealed), None);
+        assert_eq!(aes_gcm_open(&key, &iv, &bad_aad, &sealed), None);
+        assert_eq!(aes_gcm_open(&key, &iv, &aad[..19], &sealed), None);
         let mut bad_iv = iv;
         bad_iv[11] ^= 1;
-        assert_eq!(aes256_gcm_open(&key, &bad_iv, &aad, &sealed), None);
-        assert_eq!(aes256_gcm_open(&key, &iv, &aad, &sealed[..n - 1]), None);
-        assert_eq!(aes256_gcm_open(&key, &iv, &aad, &sealed[..TAG_LEN - 1]), None);
-        assert_eq!(aes256_gcm_open(&key, &iv, &aad, &sealed), Some(pt));
+        assert_eq!(aes_gcm_open(&key, &bad_iv, &aad, &sealed), None);
+        assert_eq!(aes_gcm_open(&key, &iv, &aad, &sealed[..n - 1]), None);
+        assert_eq!(aes_gcm_open(&key, &iv, &aad, &sealed[..TAG_LEN - 1]), None);
+        assert_eq!(aes_gcm_open(&key, &iv, &aad, &sealed), Some(pt));
     }
 }

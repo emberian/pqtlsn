@@ -42,7 +42,7 @@ fn main() {
             let notary = NotaryConfig {
                 policy: Box::new(|name| Some(FlightPolicy::web(name.to_string(), now()))),
                 engines: vec![Engine::Asymmetric, Engine::Authenticated],
-                identity_seed: [5; 32],
+                identity: std::sync::Arc::new(pqtlsn_crypto::mldsa::SigningKey::from_seed(&[5; 32])),
                 limits: pqtlsn_mpc::remote::NotaryLimits::default(),
             };
             let (stream, _) = listener.accept().unwrap();

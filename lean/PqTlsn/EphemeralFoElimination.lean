@@ -15,8 +15,10 @@ Lake package `lean-games/` (kept out of this package so that `lean/` has no depe
 `PqTlsnGames.ind1cca_le` bounds the IND-1CCA advantage of the transcript-bound KEM against every
 adversary with one decapsulation query and `q_H` random-oracle queries by
 `2 (q_H + 1) · Adv^{IND-CPA}(reduction) + q_H (q_H + 1) / |M|` (JMZ23 Theorem 4.1, second term
-halved), with the reduction constructed; `PqTlsnGames.MlKem.transcript_bound` instantiates it at
-K-PKE's byte interface (`|M| = 2^256`); `PqTlsnGames.Toy.unbound_attack_advantage` is the attack
+halved), with the reduction constructed; `PqTlsnGames.MlKem.real_bound` and
+`PqTlsnGames.MlKem.real_derand_bound` instantiate it at the real K-PKE of `PqTlsn.Spec.MlKem`
+(`|M| = 2^256`, the second with ML-KEM's coins `r = G(m ‖ H(ek))`; `lean-games/README.md` lists
+exactly what is assumed); `PqTlsnGames.Toy.unbound_attack_advantage` is the attack
 below as an adversary in that game, with advantage `1/2 − 1/(2|K|)`, and
 `PqTlsnGames.Toy.bound_attack_fails` shows the same program has advantage `0` against the bound
 KEM. The QROM bound (JMZ23 Theorem 4.2) is not proved anywhere in this repository.

@@ -14,6 +14,8 @@ import PqTlsn.Circuit.HandshakeSplit
 import PqTlsn.Circuit.Resumption
 import PqTlsn.Circuit.Hybrid
 import PqTlsn.Circuit.Stages384
+import PqTlsn.Circuit.Aes
+import PqTlsn.Circuit.Gf128
 
 open PqTlsn.Circuit.XorAnd PqTlsn.Circuit.Prog PqTlsn.Circuit.Text
 
@@ -51,16 +53,23 @@ def artifacts : List (String × Circuit × String) :=
    ("add_mod_q", PqTlsn.Circuit.Arith.addModCircuit 10 PqTlsn.Circuit.Arith.q, "PqTlsn.Circuit.Arith.addMod_circuit_eval"),
    ("add_2e128", PqTlsn.Circuit.Arith.addCircuit 126, "PqTlsn.Circuit.Arith.add_circuit_eval"),
    ("printable_ascii", PqTlsn.Circuit.Arith.printableCircuit, "PqTlsn.Circuit.Arith.printable_circuit_eval"),
-   ("cbd2_count", PqTlsn.Circuit.Arith.cbdCountCircuit, "PqTlsn.Circuit.Arith.cbdCount_circuit_eval")]
+   ("cbd2_count", PqTlsn.Circuit.Arith.cbdCountCircuit, "PqTlsn.Circuit.Arith.cbdCount_circuit_eval"),
+   ("aes128_expand", PqTlsn.Circuit.Aes.expandCircuit 4 10, "PqTlsn.Circuit.Aes.expand_circuit_eval"),
+   ("aes256_expand", PqTlsn.Circuit.Aes.expandCircuit 8 14, "PqTlsn.Circuit.Aes.expand_circuit_eval"),
+   ("aes128_cipher", PqTlsn.Circuit.Aes.cipherCircuit 10, "PqTlsn.Circuit.Aes.cipher_circuit_eval"),
+   ("aes256_cipher", PqTlsn.Circuit.Aes.cipherCircuit 14, "PqTlsn.Circuit.Aes.cipher_circuit_eval"),
+   ("gf128_mul", PqTlsn.Circuit.Gf128.mulCircuit, "PqTlsn.Circuit.Gf128.gf128_circuit_eval")]
 
 /-- Programs of calls to the circuits above (`DIR/<name>.prog`, `PqTlsn.Circuit.Text.renderProg`). -/
 def programs : List (String × Prog × String) :=
-  [("app_stage_sha256", PqTlsn.Circuit.AppStage.appStageProg, "PqTlsn.Circuit.AppStage.appStage_eval"),
+  [("app_stage_sha256", PqTlsn.Circuit.AppStage.appStageProg 32, "PqTlsn.Circuit.AppStage.appStage_eval"),
+   ("app_stage_sha256_k16", PqTlsn.Circuit.AppStage.appStageProg 16, "PqTlsn.Circuit.AppStage.appStage_eval"),
    ("key_update_sha256", PqTlsn.Circuit.KeyUpdate.keyUpdateProg, "PqTlsn.Circuit.KeyUpdate.keyUpdate_eval"),
    ("handshake_split_sha256", PqTlsn.Circuit.HandshakeSplit.splitProg, "PqTlsn.Circuit.HandshakeSplit.handshake_split_eval"),
    ("tth_outer_sha256", PqTlsn.Circuit.Resumption.outerProg, "PqTlsn.Circuit.Resumption.outer_eval"),
    ("tth_inner_hs_sha256", PqTlsn.Circuit.Resumption.innerHsProg, "PqTlsn.Circuit.Resumption.inner_eval"),
    ("tth_inner_ap_sha256", PqTlsn.Circuit.Resumption.innerApProg, "PqTlsn.Circuit.Resumption.inner_eval"),
+   ("traffic_keys_sha256", PqTlsn.Circuit.Resumption.trafficKeysProg, "PqTlsn.Circuit.Resumption.trafficKeys_eval"),
    ("ks_h2_sha256", PqTlsn.Circuit.KeySchedule.h2Prog, "PqTlsn.Circuit.KeySchedule.h2_eval"),
    ("ks_ms_sha256", PqTlsn.Circuit.KeySchedule.msProg, "PqTlsn.Circuit.KeySchedule.ms_eval"),
    ("ks_a1_sha256", PqTlsn.Circuit.KeySchedule.a1Prog, "PqTlsn.Circuit.KeySchedule.a1_eval"),

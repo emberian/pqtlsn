@@ -1,7 +1,7 @@
-//! AES-256 (FIPS 197), encryption direction, constant time and table free.
+//! AES-128 and AES-256 (FIPS 197), encryption direction, constant time and table free.
 //!
 //! The S-box is computed as inversion in `GF(2^8)` followed by the affine map, with every field
-//! multiplication done by masked shift-and-add. [`Aes256::round_keys`] exposes the key schedule so
+//! multiplication done by masked shift-and-add. [`Aes::round_keys`] exposes the key schedule so
 //! the MPC engine can evaluate the cipher on shared state.
 
 use zeroize::Zeroize;
@@ -49,48 +49,60 @@ pub fn sbox(x: u8) -> u8 {
     b ^ b.rotate_left(1) ^ b.rotate_left(2) ^ b.rotate_left(3) ^ b.rotate_left(4) ^ 0x63
 }
 
-/// AES-256 (FIPS 197), encryption direction only. Constant time: no secret-indexed table lookups
-/// and no secret-dependent branches.
-pub struct Aes256 {
+/// AES-128 or AES-256 (FIPS 197), encryption direction only. Constant time: no secret-indexed
+/// table lookups and no secret-dependent branches.
+pub struct Aes {
     rk: [[u8; 16]; 15],
+    /// `Nr`: 10 for a 16-byte key, 14 for a 32-byte key.
+    nr: usize,
 }
 
-impl Drop for Aes256 {
+impl Drop for Aes {
     fn drop(&mut self) {
         self.rk.zeroize();
     }
 }
 
-impl Aes256 {
-    /// Expand `key` into the fifteen round keys.
+impl Aes {
+    /// Expand a 16- or 32-byte `key` into its round keys (FIPS 197 Algorithm 2).
+    ///
+    /// # Panics
+    ///
+    /// On any other key length.
     #[must_use]
-    pub fn new(key: &[u8; 32]) -> Self {
+    pub fn new(key: &[u8]) -> Self {
+        let nk = key.len() / 4;
+        let nr = match key.len() {
+            16 => 10,
+            32 => 14,
+            n => panic!("an AES key is 16 or 32 bytes, not {n}"),
+        };
         let mut w = [[0u8; 4]; 60];
-        for (i, word) in w.iter_mut().take(8).enumerate() {
+        for (i, word) in w.iter_mut().take(nk).enumerate() {
             word.copy_from_slice(&key[4 * i..4 * i + 4]);
         }
         let mut rcon = 1u8;
-        for i in 8..60 {
+        for i in nk..4 * (nr + 1) {
             let mut t = w[i - 1];
-            if i % 8 == 0 {
+            if i % nk == 0 {
                 t = [sbox(t[1]) ^ rcon, sbox(t[2]), sbox(t[3]), sbox(t[0])];
                 rcon = xtime(rcon);
-            } else if i % 8 == 4 {
+            } else if nk > 6 && i % nk == 4 {
                 t = [sbox(t[0]), sbox(t[1]), sbox(t[2]), sbox(t[3])];
             }
             for j in 0..4 {
-                w[i][j] = w[i - 8][j] ^ t[j];
+                w[i][j] = w[i - nk][j] ^ t[j];
             }
             t.zeroize();
         }
         let mut rk = [[0u8; 16]; 15];
-        for (r, k) in rk.iter_mut().enumerate() {
+        for (r, k) in rk.iter_mut().enumerate().take(nr + 1) {
             for c in 0..4 {
                 k[4 * c..4 * c + 4].copy_from_slice(&w[4 * r + c]);
             }
         }
         w.zeroize();
-        Self { rk }
+        Self { rk, nr }
     }
 
     /// Encrypt one block.
@@ -98,20 +110,20 @@ impl Aes256 {
     pub fn encrypt_block(&self, block: &[u8; 16]) -> [u8; 16] {
         let mut s = *block;
         add_round_key(&mut s, &self.rk[0]);
-        for r in 1..14 {
+        for r in 1..self.nr {
             s = sub_shift(&s);
             mix_columns(&mut s);
             add_round_key(&mut s, &self.rk[r]);
         }
         s = sub_shift(&s);
-        add_round_key(&mut s, &self.rk[14]);
+        add_round_key(&mut s, &self.rk[self.nr]);
         s
     }
 
-    /// The round keys, `round_keys()[r]` being the one added in round `r`.
+    /// The round keys, `round_keys()[r]` being the one added in round `r` (`r <= Nr`).
     #[must_use]
-    pub fn round_keys(&self) -> &[[u8; 16]; 15] {
-        &self.rk
+    pub fn round_keys(&self) -> &[[u8; 16]] {
+        &self.rk[..=self.nr]
     }
 }
 
@@ -180,15 +192,30 @@ mod tests {
     fn aes256_fips197_c3() {
         let key: [u8; 32] = core::array::from_fn(|i| i as u8);
         let pt: [u8; 16] = unhex("00112233445566778899aabbccddeeff").try_into().unwrap();
-        let aes = Aes256::new(&key);
+        let aes = Aes::new(&key);
         assert_eq!(hex(&aes.encrypt_block(&pt)), "8ea2b7ca516745bfeafc49904b496089");
+    }
+
+    /// FIPS 197 (2001) Appendix C.1 and (2023) Appendix B.
+    #[test]
+    fn aes128_fips197_c1_and_b() {
+        let key: [u8; 16] = core::array::from_fn(|i| i as u8);
+        let pt: [u8; 16] = unhex("00112233445566778899aabbccddeeff").try_into().unwrap();
+        assert_eq!(hex(&Aes::new(&key).encrypt_block(&pt)), "69c4e0d86a7b0430d8cdb78070b4c55a");
+        let key = unhex("2b7e151628aed2a6abf7158809cf4f3c");
+        let pt: [u8; 16] = unhex("3243f6a8885a308d313198a2e0370734").try_into().unwrap();
+        let aes = Aes::new(&key);
+        assert_eq!(hex(&aes.encrypt_block(&pt)), "3925841d02dc09fbdc118597196a0b32");
+        // Appendix A.1: the last round key, w[40..44].
+        assert_eq!(aes.round_keys().len(), 11);
+        assert_eq!(hex(&aes.round_keys()[10]), "d014f9a8c9ee2589e13f0cc8b6630ca6");
     }
 
     #[test]
     fn aes256_key_schedule() {
         // FIPS 197 appendix C.3: round[0], round[1], round[2] and round[14] k_sch.
         let key: [u8; 32] = core::array::from_fn(|i| i as u8);
-        let aes = Aes256::new(&key);
+        let aes = Aes::new(&key);
         let rk = aes.round_keys();
         assert_eq!(rk[0][..], key[..16]);
         assert_eq!(rk[1][..], key[16..]);

@@ -27,14 +27,15 @@ set_option maxRecDepth 8000
 /-- The first X25519 input wire. -/
 def uBase (k n : Nat) : Nat := shareBits k n + 512
 
-def uIn (k n p : Nat) : List Lin := (List.range 255).map fun j => Lin.wire (uBase k n + 255 * p + j)
+/-- Party `p`'s 255 X25519 input wires from `base`. -/
+def uIn (base p : Nat) : List Lin := (List.range 255).map fun j => Lin.wire (base + 255 * p + j)
 
 /-- `u_0 + .. + u_p` modulo `p25519`, one call of `add_mod_p25519` per party after the first. -/
-def usumP (k n : Nat) : Nat → PB (List Lin)
-  | 0 => pure (uIn k n 0)
+def usumP (base : Nat) : Nat → PB (List Lin)
+  | 0 => pure (uIn base 0)
   | p + 1 => do
-    let acc ← usumP k n p
-    callP "add_mod_p25519" (addModCircuit 253 p25519) (acc ++ uIn k n (p + 1))
+    let acc ← usumP base p
+    callP "add_mod_p25519" (addModCircuit 253 p25519) (acc ++ uIn base (p + 1))
 
 /-- The 32 bytes of a 255-bit value, little-endian (bit 255 zero). -/
 def le32 (U : Nat) : List UInt8 := (List.range 32).map fun t => UInt8.ofNat (U / 2 ^ (8 * t))
@@ -46,7 +47,7 @@ def hybridP (k n : Nat) : PB (List Byte) := do
   let ms ← forP (decodeP k n) (List.range 256)
   let m : List Byte := (List.range 32).map fun t => Vector.ofFn fun b : Fin 8 => ms.getD (8 * t + b.val) (Lin.const false)
   let K ← gP (m ++ inBytes (ekBase k n) 32 ++ constBytes ([0x06] ++ List.replicate 6 0 ++ [0x80]))
-  let acc ← usumP k n n
+  let acc ← usumP (uBase k n) n
   let salt ← hmacKeyP (constBytes earlyDerived)
   let hs ← hmacP salt (K ++ ssBytes acc)
   let hk ← hmacKeyP hs
@@ -67,8 +68,8 @@ def hybridSpec (m ekh hh : List UInt8) (U : Nat) : List UInt8 :=
 def UDen (w : Nat → Bool) (l : List Lin) (U : Nat) : Prop :=
   ∀ j, j < 255 → (l.getD j (Lin.const false)).val w = U.testBit j
 
-theorem uIn_den (k n p : Nat) (w : Nat → Bool) (u : Nat)
-    (h : ∀ j, j < 255 → w (uBase k n + 255 * p + j) = u.testBit j) : UDen w (uIn k n p) u := by
+theorem uIn_den (base p : Nat) (w : Nat → Bool) (u : Nat)
+    (h : ∀ j, j < 255 → w (base + 255 * p + j) = u.testBit j) : UDen w (uIn base p) u := by
   intro j hj
   simp only [uIn, List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem?_range hj, Option.map_some,
     Option.getD_some, Lin.val_wire]
@@ -98,20 +99,20 @@ theorem addModCircuit_outputs : (addModCircuit 253 p25519).outputs.length = 255 
 theorem callP_length (name : String) (C : Circuit) (ins : List Lin) :
     PSound (callP name C ins) fun _ outs => outs.length = C.outputs.length := fun n w _ => by simp [callP]
 
-theorem usumP_sound (k n : Nat) (us : Nat → Nat) (hus : ∀ p, p ≤ n → us p < p25519) :
-    ∀ p, p ≤ n → PSound (usumP k n p) fun w acc => acc.length = 255 ∧
-      ((∀ q, q ≤ n → ∀ j, j < 255 → w (uBase k n + 255 * q + j) = (us q).testBit j) →
+theorem usumP_sound (base n : Nat) (us : Nat → Nat) (hus : ∀ p, p ≤ n → us p < p25519) :
+    ∀ p, p ≤ n → PSound (usumP base p) fun w acc => acc.length = 255 ∧
+      ((∀ q, q ≤ n → ∀ j, j < 255 → w (base + 255 * q + j) = (us q).testBit j) →
         UDen w acc ((Decode.psum us (p + 1)) % p25519))
   | 0, _ => PSound.pure _ fun w => ⟨by simp [uIn], fun h => by
-      have := uIn_den k n 0 w (us 0) (h 0 (Nat.zero_le _))
+      have := uIn_den base 0 w (us 0) (h 0 (Nat.zero_le _))
       simpa [Decode.psum, Nat.mod_eq_of_lt (hus 0 (Nat.zero_le _))] using this⟩
   | p + 1, hp => by
-    refine PSound.bind (usumP_sound k n us hus p (by omega)) fun acc =>
+    refine PSound.bind (usumP_sound base n us hus p (by omega)) fun acc =>
       (PSound.and (PSound.call _ _ _) (callP_length _ _ _)).mono ?_
     intro w outs ⟨hout, hlen⟩ ⟨hal, hacc⟩
     refine ⟨by rw [hlen, addModCircuit_outputs], fun h j hj => ?_⟩
     have ha := hacc h
-    have hi := uIn_den k n (p + 1) w (us (p + 1)) (h (p + 1) hp)
+    have hi := uIn_den base (p + 1) w (us (p + 1)) (h (p + 1) hp)
     have hX : Decode.psum us (p + 1) % p25519 < p25519 := Nat.mod_lt _ (by decide)
     rw [hout j, addMod_call acc _ _ _ w hX (hus _ hp) hal ha hi j hj]
     congr 1
@@ -152,7 +153,7 @@ theorem hybridP_sound (k n : Nat) (rs : Nat → Nat → Nat) (us : Nat → Nat) 
   refine PSound.bind (PSound.forP _ (fun i w o => (∀ p, p ≤ n → ∀ j, j < k + 2 →
     w (shareWire k p i j) = (rs p i).testBit j) → o.val w = mbit k n rs i) (decodeP_sound k n · rs) _) fun ms => ?_
   refine PSound.bind (gP_sound _ (msgOf k n rs ++ ekh) hmsg) fun Kf => ?_
-  refine PSound.bind (usumP_sound k n us hus n (Nat.le_refl _)) fun acc => ?_
+  refine PSound.bind (usumP_sound (uBase k n) n us hus n (Nat.le_refl _)) fun acc => ?_
   refine PSound.bind (hmacKeyP_sound _ earlyDerived) fun salt => ?_
   refine PSound.bind (hmacP_sound salt (Kf ++ ssBytes acc) earlyDerived (K ++ le32 U) (by rw [earlyDerived_length]; omega))
     fun hs => ?_
@@ -190,14 +191,14 @@ theorem hybridP_sound (k n : Nat) (rs : Nat → Nat → Nat) (us : Nat → Nat) 
   have kD := hderived kHK (BsDen.const w (sha256 []))
   exact ((hchts kHK hhw).append (hshts kHK hhw)).append (hmaster (hdk kD) (BsDen.const w _))
 
-theorem pfresh_usumP (k n : Nat) : ∀ p, p ≤ n → PFresh (usumP k n p) (uBase k n + 255 * (n + 1))
+theorem pfresh_usumP (base n : Nat) : ∀ p, p ≤ n → PFresh (usumP base p) (base + 255 * (n + 1))
     fun m acc => ∀ l ∈ acc, l.below m = true
   | 0, _ => PFresh.pure _ fun m hm l hl => by
       simp only [uIn, List.mem_map, List.mem_range] at hl
       obtain ⟨j, hj, rfl⟩ := hl
       simp [Lin.below, Lin.wire]; omega
   | p + 1, hp => by
-    refine PFresh.bind (pfresh_usumP k n p (by omega)) fun acc m hm hacc => PFresh.call _ _ fun l hl => ?_
+    refine PFresh.bind (pfresh_usumP base n p (by omega)) fun acc m hm hacc => PFresh.call _ _ fun l hl => ?_
     rcases List.mem_append.mp hl with hl | hl
     · exact hacc l hl
     · simp only [uIn, List.mem_map, List.mem_range] at hl
@@ -225,7 +226,7 @@ theorem pfresh_hybridP (k n : Nat) : PFresh (hybridP k n) (hybridInputs k n) fun
   have hek := inBytes_below (ekBase k n) 32 n1 (by unfold uBase at h1; omega)
   have hhh := inBytes_below (ekBase k n + 32) 32 n1 (by unfold uBase at h1; omega)
   refine PFresh.bind (pfresh_gP ((hm.append hek).append (BytesBelow.const _ _))) fun K n2 h2 hK => ?_
-  refine PFresh.bind ((pfresh_usumP k n n (Nat.le_refl _)).weaken (show uBase k n + 255 * (n + 1) ≤ n2 by omega))
+  refine PFresh.bind ((pfresh_usumP (uBase k n) n n (Nat.le_refl _)).weaken (show uBase k n + 255 * (n + 1) ≤ n2 by omega))
     fun acc n3 h3 hacc => ?_
   have hss : BytesBelow n3 (ssBytes acc) := fun x hx c hc => by
     simp only [ssBytes, List.mem_map, List.mem_range] at hx

@@ -112,7 +112,7 @@ fn a_notary_refuses_an_unsealed_or_oversized_hello() {
             let notary = NotaryConfig {
                 policy: Box::new(|_| Some(pqtlsn_tls::flight::FlightPolicy::web("notary.test", 0))),
                 engines: vec![Engine::Asymmetric, Engine::Authenticated],
-                identity_seed: [3; 32],
+                identity: std::sync::Arc::new(pqtlsn_crypto::mldsa::SigningKey::from_seed(&[3; 32])),
                 limits: NotaryLimits::default(),
             };
             let (stream, _) = listener.accept().unwrap();

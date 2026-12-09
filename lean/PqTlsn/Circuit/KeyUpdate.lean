@@ -5,7 +5,7 @@ import PqTlsn.Circuit.Kdf
 RFC 8446 §7.2: after a `KeyUpdate`, `application_traffic_secret_{N+1} =
 HKDF-Expand-Label(application_traffic_secret_N, "traffic upd", "", Hash.length)`. For SHA-256 this
 is one HMAC key (two compressions) and one Expand-Label block (two more). `keyUpdate_eval` states
-what the emitted program computes, as `appKeys_eval` does for the application keys. -/
+what the emitted program computes, as `appStage_eval` does for the application stage. -/
 
 namespace PqTlsn.Circuit.KeyUpdate
 

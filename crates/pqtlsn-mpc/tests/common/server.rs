@@ -1,4 +1,4 @@
-//! A minimal TLS 1.3 server for offline end-to-end tests: one connection, either suite, the
+//! A minimal TLS 1.3 server for offline end-to-end tests: one connection, any of the three suites, the
 //! client's single ML-KEM or hybrid key share, an Ed25519 certificate from a test root, and
 //! a fixed HTTP response. Built from the stock (non-MPC) primitives only.
 
@@ -40,13 +40,22 @@ pub struct TestPki {
 }
 
 pub fn pki() -> TestPki {
+    pki_until(None)
+}
+
+/// [`pki`] with a leaf certificate valid until `not_after` (Unix seconds), or far into the future.
+pub fn pki_until(not_after: Option<u64>) -> TestPki {
     let root_key = KeyPair::generate_for(&PKCS_ED25519).unwrap();
     let mut root_params = CertificateParams::new(Vec::<String>::new()).unwrap();
     root_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     let root = root_params.self_signed(&root_key).unwrap();
     let issuer = Issuer::new(root_params, root_key);
     let leaf_key = KeyPair::generate_for(&PKCS_ED25519).unwrap();
-    let leaf = CertificateParams::new(vec!["notary.test".to_string()]).unwrap().signed_by(&leaf_key, &issuer).unwrap();
+    let mut leaf = CertificateParams::new(vec!["notary.test".to_string()]).unwrap();
+    if let Some(t) = not_after {
+        leaf.not_after = rcgen::date_time_ymd(1970, 1, 1) + std::time::Duration::from_secs(t);
+    }
+    let leaf = leaf.signed_by(&leaf_key, &issuer).unwrap();
     let other = CertificateParams::new(vec!["elsewhere.test".to_string()]).unwrap().signed_by(&leaf_key, &issuer).unwrap();
     TestPki { root_der: root.der().to_vec(), chain: vec![leaf.der().to_vec()], other_chain: vec![other.der().to_vec()], leaf_key }
 }
@@ -115,15 +124,15 @@ fn record(ty: u8, payload: &[u8]) -> Vec<u8> {
 
 struct Dir {
     suite: CipherSuite,
-    key: [u8; 32],
+    key: Vec<u8>,
     iv: [u8; 12],
     seq: u64,
 }
 
 impl Dir {
     fn new(suite: CipherSuite, secret: &[u8]) -> Self {
-        let (k, iv) = tls13::traffic_keys(suite.hash(), secret, 32);
-        Self { suite, key: k.try_into().unwrap(), iv, seq: 0 }
+        let (key, iv) = tls13::record_keys(suite, secret);
+        Self { suite, key, iv, seq: 0 }
     }
 
     fn seal(&mut self, ty: u8, content: &[u8]) -> Vec<u8> {
@@ -147,6 +156,24 @@ impl Dir {
 /// Serve one connection on a fresh local port. Returns the port and the server thread.
 pub fn serve(pki: TestPki, group: NamedGroup, suite: CipherSuite, fault: ServerFault) -> (u16, JoinHandle<Seen>) {
     serve_shaped(pki, group, suite, fault, Shape::Fixed)
+}
+
+/// Serve every connection on a fresh local port with one PKI, a thread per connection (soak runs).
+pub fn serve_forever(pki: TestPki, group: NamedGroup, suite: CipherSuite) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let pki = std::sync::Arc::new(pki);
+    std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            let Ok(mut s) = conn else { continue };
+            let pki = pki.clone();
+            std::thread::spawn(move || {
+                let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(120)));
+                let _ = run(&mut s, &pki, group, suite, ServerFault::None, Shape::Fixed, &mut Seen::default());
+            });
+        }
+    });
+    port
 }
 
 /// [`serve`] with a chosen response [`Shape`].

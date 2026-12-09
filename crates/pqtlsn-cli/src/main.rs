@@ -28,6 +28,32 @@ enum GroupChoice {
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
+enum SuiteChoice {
+    /// The first suite the server completes a probe handshake with, in the order below
+    /// (ChaCha20 costs the fewest gates per request byte).
+    Auto,
+    /// TLS_CHACHA20_POLY1305_SHA256 (0x1303).
+    Chacha20,
+    /// TLS_AES_128_GCM_SHA256 (0x1301).
+    Aes128,
+    /// TLS_AES_256_GCM_SHA384 (0x1302).
+    Aes256,
+}
+
+const SUITES: [CipherSuite; 3] = [CipherSuite::ChaCha20Poly1305Sha256, CipherSuite::Aes128GcmSha256, CipherSuite::Aes256GcmSha384];
+
+impl SuiteChoice {
+    fn candidates(self) -> &'static [CipherSuite] {
+        match self {
+            Self::Auto => &SUITES,
+            Self::Chacha20 => &SUITES[0..1],
+            Self::Aes128 => &SUITES[1..2],
+            Self::Aes256 => &SUITES[2..3],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
 enum EngineChoice {
     /// Authenticated garbling: actively secure, peek resistant (the prover cannot read the
     /// response before the notary signs).
@@ -54,7 +80,8 @@ impl EngineChoice {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Probe live TLS servers for pure MLKEM1024 and hybrid X25519MLKEM768 support.
+    /// Probe live TLS servers for pure MLKEM1024 and hybrid X25519MLKEM768 support, under each
+    /// cipher suite.
     Probe { host_port: String },
     /// Notarize one HTTPS GET with the prover and one notary running the TLS client in MPC.
     #[command(name = "notarize-2pc")]
@@ -68,6 +95,9 @@ enum Commands {
         headers: Vec<String>,
         #[arg(long, default_value = "auto")]
         group: GroupChoice,
+        /// The cipher suite; the request is encrypted inside the computation under any of them.
+        #[arg(long, default_value = "auto")]
+        suite: SuiteChoice,
         /// Put the released server traffic secret in the receipt, so anyone can read the response.
         #[arg(long)]
         disclose_response: bool,
@@ -103,6 +133,33 @@ enum Commands {
         #[arg(long)]
         sessions: Option<usize>,
     },
+    /// Run a notary that can be left running, from a JSON configuration file the prover cannot
+    /// influence: session cap and memory budget, deadlines, hello puzzle, served servers and
+    /// trust roots, the identity key in a signer process. Logs one JSON line per event.
+    NotaryDaemon {
+        #[arg(long)]
+        config: String,
+    },
+    /// Hold a notary's ML-DSA-87 key in its own process, serving `notary-daemon` over a Unix
+    /// socket: it signs link transcripts and statements only, one statement per session id.
+    #[cfg(unix)]
+    NotarySigner {
+        /// Socket path; its directory must be yours and not group- or world-writable.
+        #[arg(long)]
+        socket: String,
+        /// File holding the 32-byte key seed as 64 hex digits.
+        #[arg(long)]
+        seed_file: String,
+        /// Append-only journal of signed statements (read back at start).
+        #[arg(long)]
+        journal: Option<String>,
+        /// Server names whose statements are signed (repeatable); default any.
+        #[arg(long)]
+        server: Vec<String>,
+        /// Further uids allowed to connect (Linux checks the peer's uid; this user always may).
+        #[arg(long)]
+        allow_uid: Vec<u32>,
+    },
     /// Notarize one HTTPS GET with the prover and `n` notary seats, `t` of which release.
     NotarizeQuorum {
         #[arg(short)]
@@ -117,10 +174,22 @@ enum Commands {
         headers: Vec<String>,
         #[arg(long, default_value = "auto")]
         group: GroupChoice,
+        #[arg(long, default_value = "auto")]
+        suite: SuiteChoice,
         #[arg(long)]
         disclose_response: bool,
         #[arg(long, default_value = "receipt.pqtlsn")]
         out: String,
+        /// Run the seats as separate `notary-daemon` processes listed in this roster file (JSON:
+        /// `{"threshold": t, "seats": [{"address": "host:port", "key": "<hex ML-DSA-87 key>"}]}`);
+        /// `-n` and `-t` must match it. Without it the seats run in this process.
+        #[arg(long)]
+        roster: Option<String>,
+    },
+    /// Print the ML-DSA-87 verification key (hex) of a key seed file, for a roster.
+    NotaryKey {
+        #[arg(long)]
+        seed_file: String,
     },
     /// Verify a receipt file and print what it attests.
     Verify {
@@ -186,10 +255,11 @@ fn parse_headers(raw: &[String]) -> Result<Vec<(String, String)>, String> {
         .collect()
 }
 
-/// One plain TLS client (the clear engine) through the notarization driver: `GET /` in `group`.
-fn clear_get(host: &str, port: u16, group: NamedGroup) -> Result<Notarized, String> {
+/// One plain TLS client (the clear engine) through the notarization driver: `GET /` in `group`
+/// under `suite`.
+fn clear_get(host: &str, port: u16, group: NamedGroup, suite: CipherSuite) -> Result<Notarized, String> {
     let request = pqtlsn_tls::http::build_get_request(host, "/", &[]).map_err(|e| e.to_string())?;
-    let mut engine = ClearEngine::new(group, CipherSuite::ChaCha20Poly1305Sha256, FlightPolicy::web(host, now_unix()));
+    let mut engine = ClearEngine::new(group, suite, FlightPolicy::web(host, now_unix()));
     let mut stream = connect(host, port)?;
     mpc_notarize(&mut engine, &mut stream, host, &request, &[], Timing::default()).map_err(|e| e.to_string())
 }
@@ -204,13 +274,15 @@ fn connect(host: &str, port: u16) -> Result<std::net::TcpStream, String> {
 fn probe(host_port: &str) -> Result<(), String> {
     let (host, port) = split_host_port(host_port)?;
     let mut rows = Vec::new();
-    for group in [NamedGroup::MlKem1024, NamedGroup::X25519MlKem768, NamedGroup::MlKem768] {
+    for (group, suite) in
+        [NamedGroup::MlKem1024, NamedGroup::X25519MlKem768, NamedGroup::MlKem768].into_iter().flat_map(|g| SUITES.into_iter().map(move |s| (g, s)))
+    {
         let start = std::time::Instant::now();
-        let mut row = serde_json::json!({ "group": group.name(), "group_code": format!("{:#06x}", group.id()) });
-        match clear_get(&host, port, group) {
+        let mut row = serde_json::json!({ "group": group.name(), "group_code": format!("{:#06x}", group.id()),
+            "cipher_suite": suite.name() });
+        match clear_get(&host, port, group, suite) {
             Ok(n) => {
                 row["supported"] = true.into();
-                row["cipher_suite"] = CipherSuite::ChaCha20Poly1305Sha256.name().into();
                 row["certificate_chain_len"] = n.flight.certificate_chain.len().into();
                 row["status_line"] = String::from_utf8_lossy(n.response_plaintext.split(|b| *b == b'\r').next().unwrap_or_default()).into();
             }
@@ -227,22 +299,28 @@ fn probe(host_port: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// The group to run the MPC handshake in: `auto` asks the server with a plain client first (the
-/// prover's own connection, no secrets involved).
-fn choose_group(url: &HttpsUrl, choice: GroupChoice) -> Result<NamedGroup, String> {
-    let candidates: &[NamedGroup] = match choice {
+/// The group and suite to run the MPC handshake in: where either is `auto`, the server is asked
+/// with a plain client first (the prover's own connection, no secrets involved).
+fn choose_group(url: &HttpsUrl, choice: GroupChoice, suite: SuiteChoice) -> Result<(NamedGroup, CipherSuite), String> {
+    let groups: &[NamedGroup] = match choice {
         GroupChoice::Auto => &[NamedGroup::MlKem1024, NamedGroup::X25519MlKem768],
-        GroupChoice::Pure => return Ok(NamedGroup::MlKem1024),
-        GroupChoice::Hybrid => return Ok(NamedGroup::X25519MlKem768),
+        GroupChoice::Pure => &[NamedGroup::MlKem1024],
+        GroupChoice::Hybrid => &[NamedGroup::X25519MlKem768],
     };
+    let suites = suite.candidates();
+    if let ([g], [s]) = (groups, suites) {
+        return Ok((*g, *s));
+    }
     let mut errors = Vec::new();
-    for group in candidates {
-        match clear_get(&url.host, url.port, *group) {
-            Ok(_) => return Ok(*group),
-            Err(e) => errors.push(format!("{}: {e}", group.name())),
+    for group in groups {
+        for suite in suites {
+            match clear_get(&url.host, url.port, *group, *suite) {
+                Ok(_) => return Ok((*group, *suite)),
+                Err(e) => errors.push(format!("{} {}: {e}", group.name(), suite.name())),
+            }
         }
     }
-    Err(format!("no post-quantum group completed a probe handshake ({})", errors.join("; ")))
+    Err(format!("no post-quantum group and suite completed a probe handshake ({})", errors.join("; ")))
 }
 
 /// Byte ranges of the values of the named headers in `request`.
@@ -267,6 +345,33 @@ fn header_value_ranges(request: &[u8], names: &[String]) -> Vec<std::ops::Range<
     out
 }
 
+/// Where the notary seats run.
+enum Remote<'a> {
+    InProcess,
+    Pair(&'a str),
+    Quorum(&'a pqtlsn_mpc::mesh::Roster),
+}
+
+/// A roster file: `{"threshold": t, "seats": [{"address": "host:port", "key": "<hex>"}, ...]}`.
+fn read_roster(path: &str) -> Result<pqtlsn_mpc::mesh::Roster, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+    let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("{path}: {e}"))?;
+    let bad = || format!("{path}: expected {{\"threshold\": t, \"seats\": [{{\"address\", \"key\"}}]}}");
+    let threshold = v.get("threshold").and_then(serde_json::Value::as_u64).ok_or_else(bad)? as usize;
+    let seats = v
+        .get("seats")
+        .and_then(|s| s.as_array())
+        .ok_or_else(bad)?
+        .iter()
+        .map(|s| {
+            let address = s.get("address").and_then(|a| a.as_str()).ok_or_else(bad)?.to_string();
+            let key = hex::decode(s.get("key").and_then(|k| k.as_str()).ok_or_else(bad)?).map_err(|e| format!("{path}: {e}"))?;
+            Ok(pqtlsn_mpc::mesh::RosterSeat { address, key })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    Ok(pqtlsn_mpc::mesh::Roster { seats, threshold })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn notarize(
     url_text: &str,
@@ -275,20 +380,21 @@ fn notarize(
     redact_headers: &[String],
     raw_headers: &[String],
     choice: GroupChoice,
+    suite_choice: SuiteChoice,
     disclose_response: bool,
     engine: Engine,
     key_exchange: KeyExchange,
-    notary: Option<&str>,
+    remote: Remote<'_>,
     out: &str,
 ) -> Result<(), String> {
     let url = parse_https_url(url_text)?;
     let headers = parse_headers(raw_headers)?;
-    let group = match key_exchange {
-        KeyExchange::Shared => choose_group(&url, choice)?,
+    let (group, suite) = match key_exchange {
+        KeyExchange::Shared => choose_group(&url, choice, suite_choice)?,
         KeyExchange::SplitHybrid if matches!(choice, GroupChoice::Pure) => {
             return Err("--split-hybrid needs the hybrid group X25519MLKEM768".into());
         }
-        KeyExchange::SplitHybrid => NamedGroup::X25519MlKem768,
+        KeyExchange::SplitHybrid => choose_group(&url, GroupChoice::Hybrid, suite_choice)?,
     };
     let request = pqtlsn_tls::http::build_get_request(&url.host, &url.path, &headers).map_err(|e| e.to_string())?;
     let private = header_value_ranges(&request, redact_headers);
@@ -296,17 +402,22 @@ fn notarize(
         return Err("every --redact-header must name a header given with --header".into());
     }
     let mode = if seats == 1 { Mode::TwoParty } else { Mode::Quorum { seats, threshold } };
-    let mut cfg = Config::new(group, CipherSuite::ChaCha20Poly1305Sha256, mode);
+    let mut cfg = Config::new(group, suite, mode);
     cfg.max_request_len = request.len();
     cfg.engine = engine;
     cfg.key_exchange = key_exchange;
     let started = std::time::Instant::now();
     let policy = FlightPolicy::web(url.host.clone(), now_unix());
-    let mut session = match notary {
-        None => Session::new(cfg, policy).map_err(|e| e.to_string())?,
-        Some(addr) => {
+    let mut session = match remote {
+        Remote::InProcess => Session::new(cfg, policy).map_err(|e| e.to_string())?,
+        Remote::Pair(addr) => {
             let link = std::net::TcpStream::connect(addr).map_err(|e| format!("notary {addr}: {e}"))?;
             let mut s = pqtlsn_mpc::remote::connect_prover(cfg, policy, link).map_err(|e| e.to_string())?;
+            s.prepare().map_err(|e| e.to_string())?;
+            s
+        }
+        Remote::Quorum(roster) => {
+            let mut s = pqtlsn_mpc::mesh::connect_quorum(cfg, policy, roster).map_err(|e| e.to_string())?;
             s.prepare().map_err(|e| e.to_string())?;
             s
         }
@@ -317,8 +428,10 @@ fn notarize(
         let mut open = || connect(&url.host, url.port).map_err(std::io::Error::other);
         pqtlsn_mpc::notarize_resumed(&mut session, &mut ticket, &mut open, &url.host, &request, &private, Timing::default())
     } else {
-        let mut stream = connect(&url.host, url.port)?;
-        mpc_notarize(&mut session, &mut stream, &url.host, &request, &private, Timing::default())
+        // The server connection opens once the key share exists: a server drops a connection
+        // that stays silent through the MPC's key generation.
+        let mut open = || connect(&url.host, url.port).map_err(std::io::Error::other);
+        pqtlsn_mpc::notarize::notarize_connecting(&mut session, &mut open, &url.host, &request, &private, Timing::default())
     }
     .map_err(|e| format!("{e}\n{}", session.report()))?;
     eprintln!("{}", session.report());
@@ -365,6 +478,164 @@ fn render(v: &Verified) -> serde_json::Value {
     out
 }
 
+fn read_seed(path: &str) -> Result<[u8; 32], String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+    let bytes = hex::decode(text.trim()).map_err(|e| format!("{path}: {e}"))?;
+    bytes.try_into().map_err(|_| format!("{path}: a seed is 32 bytes"))
+}
+
+/// The daemon's configuration file (JSON):
+///
+/// ```json
+/// { "listen": "0.0.0.0:47900",
+///   "identity": { "signer_socket": "/run/pqtlsn/signer.sock", "signer_uid": 1000 },
+///   "engines": ["asymmetric", "authenticated"],
+///   "servers": ["www.google.com"],
+///   "roots": "mozilla",
+///   "max_sessions": 8, "memory_budget_mb": 6000,
+///   "deadlines_s": { "hello": 20, "phase": 60, "idle": 60 },
+///   "limits": { "max_request_len": 16383, "puzzle_bits": 18, "provers": null, "split_hybrid": false },
+///   "log": "-" }
+/// ```
+///
+/// `identity` is `{ "seed_file": PATH }` instead to keep the key in this process. `servers` null
+/// serves any name; `roots` is `"mozilla"` or a list of DER certificate files; `provers` is null or
+/// a list of hex SHA3-256 digests of prover ML-DSA-87 keys; `log` is `"-"` (stderr) or a file.
+fn notary_daemon(path: &str) -> Result<(), String> {
+    use pqtlsn_mpc::daemon::{run, Admission, DaemonConfig, Deadlines};
+    use pqtlsn_mpc::remote::{NotaryConfig, NotaryLimits};
+    use std::sync::Arc;
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+    let c: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("{path}: {e}"))?;
+    let bad = |what: &str| format!("{path}: {what}");
+    let str_of = |v: &serde_json::Value, k: &str| v.get(k).and_then(|x| x.as_str()).map(str::to_string);
+    let num = |v: &serde_json::Value, k: &str, d: u64| v.get(k).map_or(Ok(d), |x| x.as_u64().ok_or_else(|| bad(k)));
+    let listen = str_of(&c, "listen").ok_or_else(|| bad("listen"))?;
+    let id = c.get("identity").ok_or_else(|| bad("identity"))?;
+    let identity: Arc<dyn pqtlsn_mpc::identity::Identity> = if let Some(seed) = str_of(id, "seed_file") {
+        Arc::new(pqtlsn_crypto::mldsa::SigningKey::from_seed(&read_seed(&seed)?))
+    } else {
+        #[cfg(unix)]
+        {
+            let sock = str_of(id, "signer_socket").ok_or_else(|| bad("identity.signer_socket or identity.seed_file"))?;
+            let uid = match id.get("signer_uid") {
+                Some(u) => u32::try_from(u.as_u64().ok_or_else(|| bad("identity.signer_uid"))?).map_err(|_| bad("identity.signer_uid"))?,
+                None => pqtlsn_mpc::signer::my_uid(),
+            };
+            Arc::new(pqtlsn_mpc::signer::RemoteSigner::connect(std::path::Path::new(&sock), uid).map_err(|e| format!("signer: {e:?}"))?)
+        }
+        #[cfg(not(unix))]
+        return Err(bad("a signer socket needs a Unix system; use identity.seed_file"));
+    };
+    let engines: Vec<Engine> = match c.get("engines").and_then(|e| e.as_array()) {
+        None => vec![Engine::Asymmetric, Engine::Authenticated],
+        Some(a) => a
+            .iter()
+            .map(|e| match e.as_str() {
+                Some("asymmetric") => Ok(Engine::Asymmetric),
+                Some("authenticated") => Ok(Engine::Authenticated),
+                _ => Err(bad("engines")),
+            })
+            .collect::<Result<_, _>>()?,
+    };
+    let servers: Option<Vec<String>> = match c.get("servers") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(v) => Some(
+            v.as_array()
+                .ok_or_else(|| bad("servers"))?
+                .iter()
+                .map(|x| x.as_str().map(str::to_string).ok_or_else(|| bad("servers")))
+                .collect::<Result<_, _>>()?,
+        ),
+    };
+    let roots = match c.get("roots") {
+        None => pqtlsn_tls::webpki::Roots::Mozilla,
+        Some(v) if v.as_str() == Some("mozilla") => pqtlsn_tls::webpki::Roots::Mozilla,
+        Some(v) => pqtlsn_tls::webpki::Roots::Custom(
+            v.as_array()
+                .ok_or_else(|| bad("roots"))?
+                .iter()
+                .map(|f| f.as_str().ok_or_else(|| bad("roots")).and_then(|f| std::fs::read(f).map_err(|e| format!("{f}: {e}"))))
+                .collect::<Result<_, _>>()?,
+        ),
+    };
+    let l = c.get("limits").cloned().unwrap_or_default();
+    let provers = match l.get("provers") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(v) => Some(
+            v.as_array()
+                .ok_or_else(|| bad("limits.provers"))?
+                .iter()
+                .map(|x| x.as_str().and_then(|h| hex::decode(h).ok()).and_then(|b| <[u8; 32]>::try_from(b).ok()).ok_or_else(|| bad("limits.provers")))
+                .collect::<Result<_, _>>()?,
+        ),
+    };
+    let limits = NotaryLimits {
+        max_request_len: num(&l, "max_request_len", NotaryLimits::default().max_request_len as u64)? as usize,
+        puzzle_bits: u8::try_from(num(&l, "puzzle_bits", 0)?).map_err(|_| bad("limits.puzzle_bits"))?,
+        split_hybrid: l.get("split_hybrid").and_then(serde_json::Value::as_bool).unwrap_or(false),
+        provers,
+        ..NotaryLimits::default()
+    };
+    let d = c.get("deadlines_s").cloned().unwrap_or_default();
+    let deadlines = Deadlines {
+        hello: Duration::from_secs(num(&d, "hello", 20)?),
+        phase: Duration::from_secs(num(&d, "phase", 60)?),
+        idle: Duration::from_secs(num(&d, "idle", 60)?),
+    };
+    let admission = Admission::new(num(&c, "max_sessions", 4)? as usize, (num(&c, "memory_budget_mb", 4096)? as usize) << 20);
+    let policy_roots = roots.clone();
+    let notary = Arc::new(NotaryConfig {
+        policy: Box::new(move |name| {
+            if servers.as_ref().is_some_and(|s| !s.iter().any(|x| x == name)) {
+                return None;
+            }
+            let mut p = FlightPolicy::web(name.to_string(), now_unix());
+            p.roots = policy_roots.clone();
+            Some(p)
+        }),
+        engines,
+        identity,
+        limits,
+    });
+    let log: Arc<dyn Fn(&str) + Send + Sync> = match str_of(&c, "log").as_deref() {
+        None | Some("-") => Arc::new(|l: &str| eprintln!("{l}")),
+        Some(f) => {
+            let file = std::sync::Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(f).map_err(|e| format!("{f}: {e}"))?);
+            Arc::new(move |l: &str| {
+                use std::io::Write;
+                if let Ok(mut w) = file.lock() {
+                    let _ = writeln!(w, "{l}");
+                }
+            })
+        }
+    };
+    let listener = std::net::TcpListener::bind(&listen).map_err(|e| format!("{listen}: {e}"))?;
+    log(&pqtlsn_mpc::daemon::log_line(
+        "start",
+        &[
+            ("listen", listener.local_addr().map_err(|e| e.to_string())?.to_string().into()),
+            ("key_sha3", hex::encode(pqtlsn_crypto::keccak::sha3_256(&notary.public_key())).into()),
+        ],
+    ));
+    let quorum = str_of(&c, "roster_file").map(|f| read_roster(&f)).transpose()?.map(pqtlsn_mpc::mesh::QuorumSeat::new);
+    run(listener, notary, DaemonConfig { admission, deadlines, quorum }, log).map_err(|e| e.to_string())
+}
+
+#[cfg(unix)]
+fn notary_signer(socket: &str, seed_file: &str, journal: Option<&str>, servers: Vec<String>, allow: &[u32]) -> Result<(), String> {
+    use pqtlsn_mpc::signer::{bind_socket, my_uid, serve_signer, Signer, SignerPolicy};
+    let key = pqtlsn_crypto::mldsa::SigningKey::from_seed(&read_seed(seed_file)?);
+    let policy = SignerPolicy { servers: (!servers.is_empty()).then_some(servers), ..SignerPolicy::default() };
+    let signer = std::sync::Arc::new(Signer::new(key, policy, journal.map(std::path::Path::new)).map_err(|e| e.to_string())?);
+    let listener = bind_socket(std::path::Path::new(socket)).map_err(|e| format!("{socket}: {e}"))?;
+    let mut uids = vec![my_uid()];
+    uids.extend_from_slice(allow);
+    eprintln!("signer key (ML-DSA-87) sha3-256: {}", hex::encode(pqtlsn_crypto::keccak::sha3_256(&signer.public_key())));
+    eprintln!("serving {socket} for uids {uids:?}");
+    serve_signer(&listener, &signer, &uids, 64).map_err(|e| e.to_string())
+}
+
 fn notary_serve(listen: &str, engines: &[EngineChoice], split_hybrid: bool, sessions: Option<usize>) -> Result<(), String> {
     use pqtlsn_mpc::remote::{serve_notary, NotaryConfig};
     let engines: Vec<Engine> =
@@ -374,7 +645,7 @@ fn notary_serve(listen: &str, engines: &[EngineChoice], split_hybrid: bool, sess
     let notary = NotaryConfig {
         policy: Box::new(|name| Some(FlightPolicy::web(name.to_string(), now_unix()))),
         engines,
-        identity_seed: seed,
+        identity: std::sync::Arc::new(pqtlsn_crypto::mldsa::SigningKey::from_seed(&seed)),
         limits: pqtlsn_mpc::remote::NotaryLimits { split_hybrid, ..Default::default() },
     };
     eprintln!("notary key (ML-DSA-87) sha3-256: {}", hex::encode(pqtlsn_crypto::keccak::sha3_256(&notary.public_key())));
@@ -455,23 +726,53 @@ fn main() {
     let result = match cli.command {
         Commands::Probe { host_port } => probe(&host_port),
         Commands::NotaryServe { listen, engine, serve_split_hybrid, sessions } => notary_serve(&listen, &engine, serve_split_hybrid, sessions),
-        Commands::Notarize2pc { url, redact_header, headers, group, disclose_response, engine, split_hybrid, notary, out } => {
-            let kx = if split_hybrid { KeyExchange::SplitHybrid } else { KeyExchange::Shared };
-            notarize(&url, 1, 1, &redact_header, &headers, group, disclose_response, engine.engine(), kx, notary.as_deref(), &out)
+        Commands::NotaryDaemon { config } => notary_daemon(&config),
+        #[cfg(unix)]
+        Commands::NotarySigner { socket, seed_file, journal, server, allow_uid } => {
+            notary_signer(&socket, &seed_file, journal.as_deref(), server, &allow_uid)
         }
-        Commands::NotarizeQuorum { t, n, url, redact_header, headers, group, disclose_response, out } => notarize(
-            &url,
-            usize::from(n),
-            usize::from(t),
-            &redact_header,
-            &headers,
-            group,
-            disclose_response,
-            Engine::Authenticated,
-            KeyExchange::Shared,
-            None,
-            &out,
-        ),
+        Commands::Notarize2pc { url, redact_header, headers, group, suite, disclose_response, engine, split_hybrid, notary, out } => {
+            let kx = if split_hybrid { KeyExchange::SplitHybrid } else { KeyExchange::Shared };
+            notarize(
+                &url,
+                1,
+                1,
+                &redact_header,
+                &headers,
+                group,
+                suite,
+                disclose_response,
+                engine.engine(),
+                kx,
+                notary.as_deref().map_or(Remote::InProcess, Remote::Pair),
+                &out,
+            )
+        }
+        Commands::NotarizeQuorum { t, n, url, redact_header, headers, group, suite, disclose_response, out, roster } => {
+            match roster.as_deref().map(read_roster).transpose() {
+                Err(e) => Err(e),
+                Ok(Some(r)) if r.seats.len() != usize::from(n) || r.threshold != usize::from(t) => Err("-n and -t must match the roster".into()),
+                Ok(r) => notarize(
+                    &url,
+                    usize::from(n),
+                    usize::from(t),
+                    &redact_header,
+                    &headers,
+                    group,
+                    suite,
+                    disclose_response,
+                    Engine::Authenticated,
+                    KeyExchange::Shared,
+                    r.as_ref().map_or(Remote::InProcess, Remote::Quorum),
+                    &out,
+                ),
+            }
+        }
+        Commands::NotaryKey { seed_file } => read_seed(&seed_file).map(|seed| {
+            let pk = pqtlsn_crypto::mldsa::SigningKey::from_seed(&seed).public_key();
+            println!("{}", hex::encode(&pk));
+            eprintln!("sha3-256: {}", hex::encode(pqtlsn_crypto::keccak::sha3_256(&pk)));
+        }),
         Commands::Verify { receipt, pins } => verify(&receipt, &pins),
     };
     if let Err(e) = result {

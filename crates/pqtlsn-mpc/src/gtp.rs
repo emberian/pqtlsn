@@ -113,9 +113,9 @@ use crate::abit::{pack_bits, unpack_bits, AuthBits};
 use crate::circuit::{Bit, Circuit, Gate, Gates, Packed, Source};
 use crate::error::{cheat, Check, MpcError, Result};
 use crate::garble::{Handle, Output, Stage, StageResult};
-use crate::threehalves::{self, GarbledAnd, Tables};
 use crate::party::Party;
 use crate::quicksilver::{commit_ands, PBit, Prover, Verifier, MASK_BITS};
+use crate::threehalves::{self, GarbledAnd, Tables};
 use pqtlsn_crypto::ct::{ct_eq, mask128};
 use pqtlsn_crypto::keccak::Sponge;
 use pqtlsn_crypto::ot::rtccr::SlicedHash;
@@ -387,7 +387,7 @@ impl Gtp {
             let mut head = self.header(&g);
             head.extend(self.prover_inputs(&mut g, my_inputs, None));
             party.net.send(NOTARY, head)?;
-            self.prover_garble(party, &mut g, &compiled)?;
+            self.prover_garble(party, &mut g, compiled.as_ref())?;
         } else {
             drop(compiled);
             let head = party.net.recv(PROVER)?;
@@ -427,7 +427,7 @@ impl Gtp {
         if me == PROVER {
             self.prover_input_labels(party, &mut g, stage, None);
             party.net.send(NOTARY, self.header(&g))?;
-            self.prover_garble(party, &mut g, &compiled)?;
+            self.prover_garble(party, &mut g, compiled.as_ref())?;
             drop(compiled);
             g.kept = g
                 .keep
@@ -564,7 +564,10 @@ impl Gtp {
     }
 
     /// Checks, slot compilation, the pool rows and the garbling's gate-number base of one stage.
-    fn setup(&mut self, party: &mut Party, stage: &Stage) -> Result<(Garbled, Circuit)> {
+    /// The full compiled circuit is returned only when a test garbles a wrong function from it;
+    /// otherwise it is dropped here and the prover garbles from the packed form (8 bytes per gate
+    /// instead of 16: the 16-byte copy of the handshake stage, about 48 MB, is not held while it is garbled).
+    fn setup(&mut self, party: &mut Party, stage: &Stage) -> Result<(Garbled, Option<Circuit>)> {
         if party.n() != 2 {
             return Err(MpcError::Protocol("the asymmetric engine runs between a prover and one notary"));
         }
@@ -617,7 +620,8 @@ impl Gtp {
             decode: Vec::new(),
             notary_labels: Vec::new(),
         };
-        Ok((g, compiled))
+        let keep_full = self.fault == GtpFault::WrongFunction && party.me() == PROVER;
+        Ok((g, keep_full.then_some(compiled)))
     }
 
     fn fault_at(&self, g: &Garbled, f: GtpFault) -> bool {
@@ -764,22 +768,15 @@ impl Gtp {
 
     /// Prover: garble chunk by chunk, sending each; then the trailer (the committed pads of the
     /// prover-only outputs and the decoding bits of the notary's outputs).
-    fn prover_garble(&self, party: &mut Party, g: &mut Garbled, c: &Circuit) -> Result<()> {
-        let delta = g.delta;
-        let wrong = self.fault_at(g, GtpFault::WrongFunction).then(|| with_first_and_negated(c));
-        let gc = wrong.as_ref().unwrap_or(c);
-        let nw = c.wires as usize;
-        if wrong.is_some() {
-            g.label0.push(0);
+    fn prover_garble(&self, party: &mut Party, g: &mut Garbled, full: Option<&Circuit>) -> Result<()> {
+        let nw = g.circuit.wires() as usize;
+        match full.filter(|_| self.fault_at(g, GtpFault::WrongFunction)) {
+            Some(c) => {
+                g.label0.push(0);
+                stream_tables(party, &with_first_and_negated(c), g.delta, g.base, &g.hash, &mut g.label0)?;
+            }
+            None => stream_tables(party, &g.circuit, g.delta, g.base, &g.hash, &mut g.label0)?,
         }
-        let chunks = c.ands.div_ceil(CHUNK_ANDS).max(1);
-        let mut pos = threehalves::Position::start(g.base);
-        for _ in 0..chunks {
-            let mut t = Tables::with_capacity(CHUNK_ANDS);
-            threehalves::garble_chunk(gc, &g.hash, delta, &mut g.label0, &mut pos, CHUNK_ANDS, &mut party.prg, &mut t);
-            party.net.send(NOTARY, t.to_bytes())?;
-        }
-        debug_assert!(pos.done(gc));
         g.label0.truncate(nw);
         let p_only = prover_only(&g.outputs);
         g.pads = p_only.iter().map(|w| (g.label0[*w] & 1) as u8).collect();
@@ -1170,6 +1167,19 @@ impl Gtp {
         self.phase = Phase::Proven;
         Ok(true)
     }
+}
+
+/// Garble `c` chunk by chunk, sending each chunk to the notary as it is produced.
+fn stream_tables(party: &mut Party, c: &impl Gates, delta: u128, base: u64, hash: &SlicedHash, label0: &mut [u128]) -> Result<()> {
+    let chunks = c.ands().div_ceil(CHUNK_ANDS).max(1);
+    let mut pos = threehalves::Position::start(base);
+    for _ in 0..chunks {
+        let mut t = Tables::with_capacity(CHUNK_ANDS);
+        threehalves::garble_chunk(c, hash, delta, label0, &mut pos, CHUNK_ANDS, &mut party.prg, &mut t);
+        party.net.send(NOTARY, t.to_bytes())?;
+    }
+    debug_assert!(pos.done(c));
+    Ok(())
 }
 
 /// AND gates per streamed chunk of garbled tables (394 kB).

@@ -1,71 +1,69 @@
-import PqTlsnGames.Kem
+import PqTlsnGames.Derand
+import PqTlsn.Spec.MlKem
 
 /-!
-# Instantiation at FIPS 203 K-PKE's byte interface
+# The game theorems at the real K-PKE
 
-`KPke k du dv` is K-PKE (FIPS 203 Algorithms 13–15) as functions on byte strings: key generation
-from the 32-byte seed `d`, encryption of a 32-byte message with the 32-byte coins `r`, total
-decryption. The message space is `Bytes 32`, so `|M| = 2^256` (`card_msg`). The theorem holds for
-every such triple of functions; its IND-CPA term is the advantage of the explicit reduction
-against K-PKE with uniform `d` and `r`, which is the Module-LWE assumption's business and is not
-proved here.
+`realPke p` is K-PKE of `lean/PqTlsn/Spec/MlKem.lean` (Algorithms 13–15, the definitions checked
+against the NIST ACVP vectors, with SHA-3 inside key generation and encryption as FIPS 203
+specifies), for `p = mlkem768` or `mlkem1024`, with the 32-byte seed `d`, message `m` and coins
+`r` drawn uniformly. Ciphertexts and keys are the byte strings the spec produces.
 
-What this instantiation does not model, stated so nothing downstream overclaims:
+The IND-CPA term `advCpa (realPke p) (reduction qH A)` is the IND-CPA game over this real scheme
+played by the explicit reduction; that K-PKE is IND-CPA (Module-LWE, and SHAKE as a PRF/XOF) is
+assumed, not proved.
 
-* In ML-KEM the server derives the encryption coins from the message, `(K, r) = G(m ‖ H(ek))`.
-  The game here draws `r` uniformly and independently (JMZ23's `T_RH[PKE0, H]` over a
-  probabilistic PKE0). Folding the derandomisation in is a further random-oracle hop: the
-  adversary learns `r*` only by querying `G` at `m*`, an event of the same shape as `Q1`.
-* The TLS key schedule `HKDF(K, Hash(ClientHello ‖ ServerHello(c)))` is modelled as one random
-  oracle on `(m, tr c)`. `tr` is injective when the `ClientHello` is fixed and the ciphertext sits
-  at a fixed position of a fixed-length `ServerHello` (`PqTlsn.EphemeralFo.serverHello_injective`
-  in `lean/`).
-* For `X25519MLKEM768` the X25519 secret enters the same key derivation; treating it as known to
-  the adversary, the bound applies to the ML-KEM component alone.
+* `real_bound`: independent encryption coins (JMZ23's `T_RH[K-PKE, H]`), any transcript map, the
+  transcript-collision term `Pr[Col]` explicit (zero when `tr` is injective).
+* `real_derand_bound`: coins `r = G(m ‖ H(ek))` as in ML-KEM (Algorithm 17).
 -/
 
 namespace PqTlsnGames.MlKem
 
-/-- Byte strings of length `n`. -/
-abbrev Bytes (n : ℕ) := Fin n → Fin 256
+open PqTlsn.Spec.MlKem
 
-/-- FIPS 203 K-PKE with parameters `k`, `d_u`, `d_v`: `ek` is `384k + 32` bytes, `dk` is
-`384k` bytes, the ciphertext `32 (d_u k + d_v)` bytes. -/
-structure KPke (k du dv : ℕ) where
-  keyGen : Bytes 32 → Bytes (384 * k + 32) × Bytes (384 * k)
-  encrypt : Bytes (384 * k + 32) → Bytes 32 → Bytes 32 → Bytes (32 * (du * k + dv))
-  decrypt : Bytes (384 * k) → Bytes (32 * (du * k + dv)) → Bytes 32
+/-- 32 bytes as a finite type. -/
+abbrev B32 := Fin 32 → Fin 256
 
-/-- ML-KEM-768's K-PKE: 1088-byte ciphertexts. -/
-abbrev MlKem768 := KPke 3 10 4
-/-- ML-KEM-1024's K-PKE: 1568-byte ciphertexts. -/
-abbrev MlKem1024 := KPke 4 11 5
+def toBytes (x : B32) : Bytes := List.ofFn fun i => UInt8.ofNat (x i)
+def fromBytes (l : Bytes) : B32 := fun i => ⟨(l.getD i.val 0).toNat % 256, Nat.mod_lt _ (by norm_num)⟩
 
-example : 32 * (10 * 3 + 4) = 1088 := rfl
-example : 32 * (11 * 4 + 5) = 1568 := rfl
+/-- The real K-PKE as a `Pke`. -/
+def realPke (p : Params) : Pke B32 B32 Bytes Bytes B32 Bytes where
+  keygen d := kpkeKeyGen p sha3 (toBytes d)
+  enc ek m r := kpkeEncrypt p sha3 ek (toBytes m) (toBytes r)
+  dec dk c := fromBytes (kpkeDecrypt p dk c)
 
-/-- K-PKE as a `Pke` with uniform 32-byte seeds. -/
-def KPke.toPke {k du dv : ℕ} (P : KPke k du dv) :
-    Pke (Bytes 32) (Bytes 32) (Bytes (384 * k + 32)) (Bytes (384 * k)) (Bytes 32)
-      (Bytes (32 * (du * k + dv))) :=
-  ⟨P.keyGen, P.encrypt, P.decrypt⟩
-
-theorem card_msg : Fintype.card (Bytes 32) = 2 ^ 256 := by
+theorem card_B32 : Fintype.card B32 = 2 ^ 256 := by
   simp only [Fintype.card_fun, Fintype.card_fin]
   norm_num
 
-/-- **The transcript-bound ML-KEM handshake key is IND-1CCA in the ROM**: for any K-PKE functions,
-any injective transcript map, any key space and any adversary making one decapsulation query
-and at most `qH` random-oracle queries,
-`Adv^{IND-1CCA} ≤ 2 (qH + 1) · Adv^{IND-CPA}_{K-PKE}(reduction) + qH (qH + 1) / 2^256`. -/
-theorem transcript_bound {k du dv : ℕ} (P : KPke k du dv) {T K Ω : Type} [Fintype T]
-    [DecidableEq T] [Fintype K] [Inhabited K] [Fintype Ω] [Nonempty Ω]
-    (tr : Bytes (32 * (du * k + dv)) → T) (htr : Function.Injective tr) (qH : ℕ)
-    (A : CcaAdv (Bytes (384 * k + 32)) (Bytes (32 * (du * k + dv))) (Bytes 32) T K Ω) :
-    advCca1 P.toPke tr qH A ≤
-      2 * (qH + 1) * advCpa P.toPke (reduction tr qH A) + qH * (qH + 1) / 2 ^ 256 := by
-  have h := ind1cca_le P.toPke tr qH htr A
-  rw [card_msg] at h
+/-- **The transcript-bound FO-less key over the real K-PKE** (independent coins). -/
+theorem real_bound (p : Params) {T K Ω : Type} [Fintype T] [DecidableEq T] [Fintype K] [Inhabited K]
+    [Fintype Ω] [Nonempty Ω] (tr : Bytes → T) (qH : ℕ) (A : CcaAdv Bytes Bytes B32 T K Ω) :
+    advCca1 (realPke p) tr qH A ≤ Pr (Col (realPke p) tr qH A) +
+      (2 * (qH + 1) * advCpa (realPke p) (reduction qH A) + qH * (qH + 1) / 2 ^ 256) := by
+  have h := ind1cca_le_col (realPke p) tr qH A
+  rw [card_B32] at h
   exact_mod_cast h
+
+/-- **ML-KEM's derandomised coins over the real K-PKE.** -/
+theorem real_derand_bound (p : Params) {T K Ω : Type} [Fintype T] [DecidableEq T] [Fintype K]
+    [Inhabited K] [Fintype Ω] [Nonempty Ω] (tr : Bytes → T) (qH : ℕ)
+    (A : CcaAdv Bytes Bytes B32 (Option T) (K × B32) Ω) :
+    advDerand (realPke p) tr qH A ≤ 2 * Pr (Col (realPke p) (trS tr) qH A) +
+      2 * (2 * (qH + 1) * advCpa (realPke p) (reduction qH A) + qH * (qH + 1) / 2 ^ 256) := by
+  have h := derand_le (realPke p) tr qH A
+  rw [card_B32] at h
+  exact_mod_cast h
+
+/-- The correctness error of the real K-PKE: the probability, over uniform `d`, `m`, `r`, that
+decryption of an honest encryption is not the message. The security theorems above do not use
+it (they hold for any decryption function); it bounds only completeness, the probability that
+an honest client and server derive different keys. -/
+noncomputable def delta (p : Params) : ℝ :=
+  Pr fun x : B32 × B32 × B32 =>
+    (realPke p).dec ((realPke p).keygen x.1).2 ((realPke p).enc ((realPke p).keygen x.1).1 x.2.1 x.2.2)
+      ≠ x.2.1
 
 end PqTlsnGames.MlKem

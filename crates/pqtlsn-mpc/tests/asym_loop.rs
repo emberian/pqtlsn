@@ -26,7 +26,7 @@ fn remote_session_loop() {
         let notary = NotaryConfig {
             policy: Box::new(move |_| Some(np.clone())),
             engines: vec![Engine::Asymmetric],
-            identity_seed: [9; 32],
+            identity: std::sync::Arc::new(pqtlsn_crypto::mldsa::SigningKey::from_seed(&[9; 32])),
             limits: pqtlsn_mpc::remote::NotaryLimits::default(),
         };
         let h = std::thread::Builder::new().name("notary".into()).spawn(move || serve_notary(listener.accept().unwrap().0, &notary, |_| {})).unwrap();

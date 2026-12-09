@@ -608,18 +608,23 @@ pub fn application_stage(cfg: &Config, master: &[Handle]) -> Stage {
     // CATS_0 ‖ SATS_0 ‖ key ‖ iv ‖ commitment (`PqTlsn.Circuit.AppStage.appStage_eval`,
     // `PqTlsn.Circuit.Stages384.app384_eval`). Kept: CATS_0 ‖ key ‖ iv (CATS_0 for a client
     // KeyUpdate, [`keyupdate::key_update_stage`]; keeping costs no gate).
-    let program = match alg {
-        pqtlsn_crypto::kdf::HashAlg::Sha256 => crate::xorand::Program::AppStageSha256,
-        pqtlsn_crypto::kdf::HashAlg::Sha384 => crate::xorand::Program::AppStageSha384,
+    // `app_stage_sha256_k16.prog` is the same program with the 16-byte key of
+    // `TLS_AES_128_GCM_SHA256` (the length is inside the HkdfLabel).
+    let key_len = cfg.suite.aead().key_len();
+    let program = match (alg, key_len) {
+        (pqtlsn_crypto::kdf::HashAlg::Sha256, 32) => crate::xorand::Program::AppStageSha256,
+        (pqtlsn_crypto::kdf::HashAlg::Sha256, 16) => crate::xorand::Program::AppStageSha256K16,
+        (pqtlsn_crypto::kdf::HashAlg::Sha384, 32) => crate::xorand::Program::AppStageSha384,
+        (alg, key_len) => unreachable!("no TLS 1.3 suite with {alg:?} and a {key_len}-byte key"),
     };
     let (sats, keep, commitment) = {
-        let s = 8 * hl;
+        let (s, kv) = (8 * hl, 8 * (key_len + 12));
         let mut x = ms.clone();
         x.extend_from_slice(&handshake_hash);
         let out = program.prog().instantiate(&mut b, &x);
         let mut keep = out[..s].to_vec();
-        keep.extend_from_slice(&out[2 * s..2 * s + 352]);
-        (out[s..2 * s].to_vec(), keep, out[2 * s + 352..].to_vec())
+        keep.extend_from_slice(&out[2 * s..2 * s + kv]);
+        (out[s..2 * s].to_vec(), keep, out[2 * s + kv..].to_vec())
     };
     let pad = b.inputs(0, 8 * hl);
     let q = b.xor_many(&sats, &pad);
@@ -647,6 +652,31 @@ pub fn application_stage(cfg: &Config, master: &[Handle]) -> Stage {
     }
 }
 
+/// The plaintext bits of a request record: public bytes as constants, private bytes as the
+/// prover's inputs, and the conjunction of every `Printable` private byte's class check
+/// (`pqtlsn_tls::request`), which the record stages open to every party so that a seat refuses
+/// a hole the prover filled with a line break.
+pub(crate) fn request_plaintext(b: &mut Builder, inner: &[u8], classes: &[ByteClass]) -> (Bits, Option<Bit>) {
+    let mut pt = Vec::with_capacity(8 * inner.len());
+    let mut valid: Option<Bit> = None;
+    for (byte, class) in inner.iter().zip(classes) {
+        if class.is_private() {
+            let x = b.inputs(0, 8);
+            if *class == ByteClass::Printable {
+                let ok = gadgets::printable_ascii(b, &x);
+                valid = Some(match valid {
+                    None => ok,
+                    Some(v) => b.and(v, ok),
+                });
+            }
+            pt.extend(x);
+        } else {
+            pt.extend(const_bytes(&[*byte]));
+        }
+    }
+    (pt, valid)
+}
+
 /// ChaCha20 for one record: opens the ciphertext to everyone, gives the prover its additive
 /// share of the Poly1305 `r`, keeps the Poly1305 `s`. `inner` is the TLS inner plaintext
 /// (content and content type); bytes flagged in `private` are the prover's inputs, the rest are
@@ -669,25 +699,7 @@ pub fn request_stage(cfg: &Config, key_iv: &[Handle], seq: u64, inner: &[u8], cl
     for j in 0..inner.len().div_ceil(64) {
         ks.extend(gadgets::chacha20_block(&mut b, &key, 1 + j as u32, &nonce));
     }
-    let mut pt = Vec::with_capacity(8 * inner.len());
-    // The conjunction of every private byte's class check (`pqtlsn_tls::request`): opened to
-    // every party, so a seat refuses a hole the prover filled with a line break.
-    let mut valid: Option<Bit> = None;
-    for (byte, class) in inner.iter().zip(classes) {
-        if class.is_private() {
-            let x = b.inputs(0, 8);
-            if *class == ByteClass::Printable {
-                let ok = gadgets::printable_ascii(&mut b, &x);
-                valid = Some(match valid {
-                    None => ok,
-                    Some(v) => b.and(v, ok),
-                });
-            }
-            pt.extend(x);
-        } else {
-            pt.extend(const_bytes(&[*byte]));
-        }
-    }
+    let (pt, valid) = request_plaintext(&mut b, inner, classes);
     let ct = b.xor_many(&ks[..pt.len()], &pt);
     let p = Fe1305::modulus();
     let mut others = b.inputs(1, 130);
@@ -745,7 +757,7 @@ fn fe1305_bits(v: &Fe1305) -> Vec<u8> {
 pub struct SessionParty {
     pub party: Party,
     pub(crate) cfg: Config,
-    pub(crate) identity: mldsa::SigningKey,
+    pub(crate) identity: Arc<dyn crate::identity::Identity>,
     /// ML-DSA-87 verification keys of all parties, by party index.
     pub(crate) roster: Vec<Vec<u8>>,
     /// What this party requires of the server's certificate and flight.
@@ -766,6 +778,9 @@ pub struct SessionParty {
     pub(crate) handshake_hash: Option<Vec<u8>>,
     /// [`crate::quorum::cert_chain_digest`] of the chain this party verified.
     pub(crate) server_cert_digest: Option<[u8; 32]>,
+    /// That chain. A seat validates it again at the time it signs
+    /// ([`SessionParty::own_statement`]), so the signed time is a time it was valid.
+    pub(crate) server_chain: Option<Vec<Vec<u8>>>,
     /// This party's commitment to the response records it holds.
     pub(crate) resp_commit: Option<[u8; 32]>,
     /// [`crate::quorum::sats_commitment`], output by the application stage.
@@ -828,6 +843,18 @@ impl Drop for SessionParty {
     }
 }
 
+/// The two gate-bearing stages of one request record of the inner plaintext `inner` under
+/// `cfg.suite`, with placeholder handles: for sizing the preprocessing.
+fn record_stages(cfg: &Config, seq: u64, inner: &[u8], classes: &[ByteClass]) -> Vec<Stage> {
+    match crate::aesgcm::key_bits(cfg.suite) {
+        None => vec![request_stage(cfg, &[0; 352], seq, inner, classes), tag_stage(cfg, &[0; 128], seq, &[])],
+        Some(k) => vec![
+            crate::aesgcm::request_stage(cfg, &vec![0; k + 96], seq, inner, classes),
+            crate::aesgcm::tag_stage(cfg, &[0; 256], seq, &tls13::record_aad(inner.len() + 16), &vec![0; inner.len()]),
+        ],
+    }
+}
+
 /// Authenticated bits and AND triples a whole session consumes, with a margin: the exact gate
 /// count depends slightly on the public constants folded into the circuits.
 #[must_use]
@@ -837,21 +864,12 @@ pub fn preprocessing_budget(cfg: &Config) -> (usize, usize) {
     }
     let n = cfg.mode.parties();
     let hl = cfg.suite.hash().out_len();
-    let stages = [
-        keygen_stage(cfg, &[0x5a; 32]),
-        handshake_stage(cfg, &[0x5a; 32]),
-        application_stage(cfg, &vec![0; 8 * hl]),
-        request_stage(cfg, &[0; 352], 0, &vec![0x5a; cfg.max_request_len + 1], &vec![ByteClass::Printable; cfg.max_request_len + 1]),
-        tag_stage(cfg, &[0; 128], 0, &[]),
-    ];
-    let request_supported = cfg.suite == CipherSuite::ChaCha20Poly1305Sha256;
+    let mut stages = vec![keygen_stage(cfg, &[0x5a; 32]), handshake_stage(cfg, &[0x5a; 32]), application_stage(cfg, &vec![0; 8 * hl])];
+    stages.extend(record_stages(cfg, 0, &vec![0x5a; cfg.max_request_len + 1], &vec![ByteClass::Printable; cfg.max_request_len + 1]));
     let asymmetric = cfg.engine == Engine::Asymmetric;
     let (mut abits, mut triples) = (0usize, 0usize);
     for (i, s) in stages.iter().enumerate() {
         if i == 0 && (cfg.keygen != Keygen::Exact || cfg.key_exchange == KeyExchange::SplitHybrid) {
-            continue;
-        }
-        if i >= 3 && !request_supported {
             continue;
         }
         if asymmetric {
@@ -862,13 +880,10 @@ pub fn preprocessing_budget(cfg: &Config) -> (usize, usize) {
         }
     }
     // A key update: the KeyUpdate record (one keystream block), its tag, and the derivation.
-    if request_supported && cfg.request_split != RequestSplit::Joint {
+    if cfg.request_split != RequestSplit::Joint {
         let ku = keyupdate::key_update_inner(false);
-        let more = [
-            request_stage(cfg, &[0; 352], 1, &ku, &vec![ByteClass::Public; ku.len()]),
-            tag_stage(cfg, &[0; 128], 1, &[]),
-            keyupdate::key_update_stage(cfg, &vec![0; 8 * hl]),
-        ];
+        let mut more = record_stages(cfg, 1, &ku, &vec![ByteClass::Public; ku.len()]);
+        more.push(keyupdate::key_update_stage(cfg, &vec![0; 8 * hl]));
         for s in &more {
             if asymmetric {
                 abits += crate::gtp::abits_for(s);
@@ -877,7 +892,9 @@ pub fn preprocessing_budget(cfg: &Config) -> (usize, usize) {
                 abits += s.circuit.ands + s.circuit.inputs.len() - s.circuit.carried();
             }
         }
-        abits += 130 * 3;
+        if cfg.suite == CipherSuite::ChaCha20Poly1305Sha256 {
+            abits += 130 * 3;
+        }
     }
     if asymmetric {
         abits += crate::quicksilver::MASK_BITS;
@@ -885,7 +902,7 @@ pub fn preprocessing_budget(cfg: &Config) -> (usize, usize) {
     if cfg.group.has_x25519() && cfg.key_exchange == KeyExchange::Shared {
         abits += 255 * (4 * (n - 1) - 1);
     }
-    if request_supported {
+    if cfg.suite == CipherSuite::ChaCha20Poly1305Sha256 {
         let poly_blocks = 2 + (cfg.max_request_len + 1).div_ceil(16);
         abits += 130 * (poly_blocks - 1);
     }
@@ -896,7 +913,7 @@ pub fn preprocessing_budget(cfg: &Config) -> (usize, usize) {
 impl SessionParty {
     /// A session party around `party`, which may be on an in-process or a TCP mesh.
     #[must_use]
-    pub fn new(mut party: Party, cfg: Config, identity: mldsa::SigningKey, roster: Vec<Vec<u8>>, policy: FlightPolicy) -> Self {
+    pub fn new(mut party: Party, cfg: Config, identity: Arc<dyn crate::identity::Identity>, roster: Vec<Vec<u8>>, policy: FlightPolicy) -> Self {
         if matches!(cfg.engine, Engine::Asymmetric | Engine::Resumption) && party.me() == 0 {
             // The prover garbles with half-gates: point and permute needs lsb(Delta) = 1.
             party.pre.delta |= 1;
@@ -926,6 +943,7 @@ impl SessionParty {
             master: None,
             handshake_hash: None,
             server_cert_digest: None,
+            server_chain: None,
             resp_commit: None,
             sats_commitment: None,
             client_keys: None,
@@ -951,7 +969,7 @@ impl SessionParty {
     pub fn link(&mut self) -> Result<()> {
         if self.cfg.seal_links {
             let sid = self.party.sid;
-            self.party.net.secure_links(&self.identity, &self.roster, &sid, &mut self.party.prg)?;
+            self.party.net.secure_links(&*self.identity, &self.roster, &sid, &mut self.party.prg)?;
         }
         Ok(())
     }
@@ -1309,6 +1327,7 @@ impl SessionParty {
         let handshake_hash = cfg.suite.hash().hash(&verified.transcript);
         self.handshake_hash = Some(handshake_hash.clone());
         self.server_cert_digest = Some(digest);
+        self.server_chain = Some(verified.certificate_chain.clone());
         Ok(FlightOutcome {
             hello_hash: self.hello_hash.clone().expect("set with the secrets"),
             handshake_hash,
@@ -1419,9 +1438,6 @@ impl SessionParty {
     /// Nothing follows: a second call is refused.
     pub fn encrypt_request(&mut self, plaintext: &[u8], private: &[Range<usize>]) -> Result<Vec<Vec<u8>>> {
         let cfg = self.cfg;
-        if cfg.suite != CipherSuite::ChaCha20Poly1305Sha256 {
-            return Err(MpcError::Protocol("in-MPC record encryption is implemented for TLS_CHACHA20_POLY1305_SHA256 only"));
-        }
         let keys = self.client_keys.clone().ok_or(MpcError::Protocol("application keys first"))?;
         // One request per session: a second record would be a second, pipelined request.
         if self.seq != 0 || self.request_template.is_some() {
@@ -1502,6 +1518,9 @@ impl SessionParty {
     /// `inner` is the TLS inner plaintext as this party holds it (zeros in private bytes at a
     /// seat).
     fn mpc_record(&mut self, key_iv: &[Handle], inner: &[u8], classes: &[ByteClass]) -> Result<Vec<u8>> {
+        if crate::aesgcm::key_bits(self.cfg.suite).is_some() {
+            return self.mpc_record_aes_gcm(key_iv, inner, classes);
+        }
         let cfg = self.cfg;
         let me = self.party.me();
         let stage = request_stage(&cfg, key_iv, self.seq, inner, classes);
@@ -1540,6 +1559,33 @@ impl SessionParty {
             acc = acc.add(&c.mul(&powers[k - 1 - i]));
         }
         let tag_out = self.run_stage(&tag_stage(&cfg, &out.kept, self.seq, &ct), &fe1305_bits(&acc))?;
+        let tag = from_bits(tag_out.outputs[0].as_ref().expect("public tag"));
+        let mut record = aad.to_vec();
+        record.extend_from_slice(&ct);
+        record.extend_from_slice(&tag);
+        self.seq += 1;
+        self.request_commit = extend_request_commitment(&self.request_commit, &record);
+        Ok(record)
+    }
+
+    /// One AES-GCM record ([`crate::aesgcm`]): the CTR stage opens the ciphertext and keeps
+    /// `H || E_K(J0)`; the tag stage computes GHASH over the now public blocks. No input but the
+    /// prover's private bytes, and no multiplication outside a garbled stage.
+    fn mpc_record_aes_gcm(&mut self, key_iv: &[Handle], inner: &[u8], classes: &[ByteClass]) -> Result<Vec<u8>> {
+        let cfg = self.cfg;
+        let stage = crate::aesgcm::request_stage(&cfg, key_iv, self.seq, inner, classes);
+        let inputs: Vec<u8> = if self.party.me() == 0 {
+            inner.iter().zip(classes).filter(|(_, c)| c.is_private()).flat_map(|(b, _)| to_bits(&[*b])).collect()
+        } else {
+            Vec::new()
+        };
+        let out = self.run_stage(&stage, &inputs)?;
+        if classes.contains(&ByteClass::Printable) && out.outputs[1].as_deref() != Some(&[1]) {
+            return Err(MpcError::Refused("a private request byte is outside its byte class"));
+        }
+        let ct = from_bits(out.outputs[0].as_ref().expect("public ciphertext"));
+        let aad = tls13::record_aad(ct.len() + 16);
+        let tag_out = self.run_stage(&crate::aesgcm::tag_stage(&cfg, &out.kept, self.seq, &aad, &ct), &[])?;
         let tag = from_bits(tag_out.outputs[0].as_ref().expect("public tag"));
         let mut record = aad.to_vec();
         record.extend_from_slice(&ct);
@@ -1665,7 +1711,7 @@ impl Session {
         let parties = parties
             .into_iter()
             .zip(identities)
-            .map(|(party, identity)| SessionParty::new(party, cfg, identity, roster.clone(), policy.clone()))
+            .map(|(party, identity)| SessionParty::new(party, cfg, Arc::new(identity), roster.clone(), policy.clone()))
             .collect();
         Ok(Self { parties, cfg, stats, phases: Vec::new(), last_errors: Vec::new(), remote: false, phase_hook: None })
     }
@@ -1701,7 +1747,10 @@ impl Session {
         let before = self.stats.snapshot();
         let start = Instant::now();
         if self.remote {
-            self.parties[0].party.net.send(1, crate::remote::opcode(name, args))?;
+            // Every seat runs the phase the prover names (one remote seat, or a quorum's mesh).
+            for seat in 1..self.cfg.mode.parties() {
+                self.parties[0].party.net.send(seat, crate::remote::opcode(name, args))?;
+            }
         }
         let results = run_all(&mut self.parties, f);
         self.last_errors = results.iter().map(|r| r.as_ref().err().cloned()).collect();
@@ -1721,7 +1770,7 @@ impl Session {
         policy: FlightPolicy,
         party: Party,
         stats: Arc<Stats>,
-        identity: mldsa::SigningKey,
+        identity: Arc<dyn crate::identity::Identity>,
         roster: Vec<Vec<u8>>,
     ) -> Self {
         let parties = vec![SessionParty::new(party, cfg, identity, roster, policy)];
@@ -1882,9 +1931,6 @@ impl HandshakeEngine for Session {
     }
 
     fn encrypt_request(&mut self, plaintext: &[u8], private: &[Range<usize>]) -> Result<Vec<Vec<u8>>> {
-        if self.cfg.suite != CipherSuite::ChaCha20Poly1305Sha256 {
-            return Err(MpcError::Protocol("in-MPC record encryption is implemented for TLS_CHACHA20_POLY1305_SHA256 only"));
-        }
         if self.parties[0].client_keys.is_none() {
             return Err(MpcError::Protocol("application keys first"));
         }

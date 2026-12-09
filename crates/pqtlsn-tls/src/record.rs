@@ -50,7 +50,7 @@ pub fn parse_record(raw: &[u8]) -> Result<Record> {
 /// The write key and IV of one traffic secret, for one direction and epoch.
 pub struct RecordKeys {
     suite: CipherSuite,
-    key: [u8; 32],
+    key: Vec<u8>,
     iv: [u8; 12],
 }
 
@@ -108,8 +108,8 @@ mod tests {
     /// of RFC 8446 section 5.3; opening refuses another sequence number, a flipped bit and another
     /// header.
     #[test]
-    fn records_round_trip_and_refuse_tampering_for_both_suites() {
-        for suite in [CipherSuite::ChaCha20Poly1305Sha256, CipherSuite::Aes256GcmSha384] {
+    fn records_round_trip_and_refuse_tampering_for_every_suite() {
+        for suite in [CipherSuite::ChaCha20Poly1305Sha256, CipherSuite::Aes128GcmSha256, CipherSuite::Aes256GcmSha384] {
             let secret = vec![0x42u8; suite.hash().out_len()];
             let k = RecordKeys::new(suite, &secret);
             for seq in [0u64, 1, 1 << 40] {

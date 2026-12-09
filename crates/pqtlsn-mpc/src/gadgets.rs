@@ -91,8 +91,20 @@ fn modular(width: usize, p: &[u64], sub: bool) -> Artifact {
     };
     let p = trim(p);
     match width {
-        130 if p == trim(&Fe1305::modulus()) => if sub { Artifact::SubModP1305 } else { Artifact::AddModP1305 },
-        255 if p == trim(&Fe25519::modulus()) => if sub { Artifact::SubModP25519 } else { Artifact::AddModP25519 },
+        130 if p == trim(&Fe1305::modulus()) => {
+            if sub {
+                Artifact::SubModP1305
+            } else {
+                Artifact::AddModP1305
+            }
+        }
+        255 if p == trim(&Fe25519::modulus()) => {
+            if sub {
+                Artifact::SubModP25519
+            } else {
+                Artifact::AddModP25519
+            }
+        }
         12 if !sub && p == [u64::from(Q)] => Artifact::AddModQ,
         w => panic!("no Lean-emitted modular {} on {w} bits for {p:?}", if sub { "subtractor" } else { "adder" }),
     }
@@ -709,7 +721,7 @@ mod tests {
         };
         // Tightness witnesses from LocalRounding.lean: FIPS 203 says one, the rounded decode zero.
         let witnesses: [(usize, &[u16]); 5] =
-            [(7, &[2484, 3316]), (6, &[2679, 3095]), (6, &[2679, 2679, 407]), (7, &[3004, 3004, 3108, 3316]), (7, &[3004, 3004, 3004, 3004, 407])];
+            [(7, &[2484, 3316]), (6, &[2679, 3095]), (6, &[2471, 3303, 3303]), (7, &[3004, 3004, 3108, 3316]), (7, &[3316, 3316, 3316, 2484, 3316])];
         for (k, ws) in witnesses {
             let shares: Vec<Vec<u16>> = ws.iter().map(|w| vec![*w; 256]).collect();
             let w = ws.iter().map(|x| u32::from(*x)).sum::<u32>() % q;
@@ -719,7 +731,7 @@ mod tests {
         // At the proved margins (n, k, margin): every coefficient whose distance from a boundary
         // is at least margin/4, split into n shares in 256 different ways, decodes as FIPS 203.
         let mut prg = Prg::new(&[11u8; 32], 0);
-        for (n, k, margin) in [(2usize, 6usize, 208u32), (2, 7, 104), (3, 6, 313), (4, 7, 209), (5, 7, 261)] {
+        for (n, k, margin) in [(2usize, 6usize, 208u32), (2, 7, 104), (3, 6, 312), (4, 7, 208), (5, 7, 260)] {
             let clear = |w: u32| 4 * w + margin <= q || (q + margin <= 4 * w && 4 * w + margin <= 3 * q) || 3 * q + margin <= 4 * w;
             // The extreme coefficients that are still clear, on both sides of both boundaries.
             let edge: Vec<u32> = (0..q).filter(|w| clear(*w) && (!clear(w + 1) || *w == 0 || !clear(w - 1))).collect();
