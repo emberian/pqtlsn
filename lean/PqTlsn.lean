@@ -2,3 +2,5 @@ import PqTlsn.Tooth
 import PqTlsn.EphemeralFoElimination
 import PqTlsn.DualModeSecurity
 import PqTlsn.LocalRounding
+import PqTlsn.Circuit.Sha256
+import PqTlsn.Spec.Keccak

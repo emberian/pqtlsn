@@ -1,0 +1,39 @@
+import PqTlsn.Circuit.Sha256
+
+open PqTlsn.Circuit.XorAnd
+
+/-! `pqtlsn-circuit-emit emit DIR` | `pqtlsn-circuit-emit check DIR`
+
+Writes (or compares byte for byte) every circuit `pqtlsn-mpc` loads, as `DIR/<name>.xorand`:
+
+    xorand inputs I rows R outputs O
+    OUT | C W... | C W... | C W...        (R lines: the row  w(OUT) = A(w) B(w) + C(w))
+    C W...                                (O lines: the output forms)
+
+Each form is its constant bit `C` (`0` or `1`) followed by its wires; inputs are wires
+`0 .. I - 1`. What each file means is the theorem named beside it below. A circuit that is not
+well-formed (`Circuit.Wf`) is refused rather than written. -/
+
+/-- The artifacts: file stem, circuit, and the theorem that states what it computes. -/
+def artifacts : List (String × Circuit × String) :=
+  [("sha256_compress", PqTlsn.Circuit.Sha256.shaCircuit, "PqTlsn.Circuit.Sha256.sha256_circuit_eval")]
+
+def main (args : List String) : IO UInt32 := do
+  match args with
+  | ["emit", dir] =>
+    IO.FS.createDirAll dir
+    for (name, C, thm) in artifacts do
+      unless C.Wf do
+        IO.eprintln s!"{name}: not well-formed"; return 1
+      IO.FS.writeFile s!"{dir}/{name}.xorand" (renderCircuit C)
+      IO.println s!"{dir}/{name}.xorand  ({C.rows.length} rows; {thm})"
+    return 0
+  | ["check", dir] =>
+    let mut ok := true
+    for (name, C, _) in artifacts do
+      let path := s!"{dir}/{name}.xorand"
+      let same ← try pure ((← IO.FS.readFile path) == renderCircuit C) catch _ => pure false
+      if same && C.Wf then IO.println s!"{path}: matches" else
+        IO.eprintln s!"{path}: does not match the Lean circuit"; ok := false
+    return if ok then 0 else 1
+  | _ => IO.eprintln "usage: pqtlsn-circuit-emit (emit | check) DIR"; return 2

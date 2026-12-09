@@ -3,3 +3,7 @@ defaultTargets = ["PqTlsn"]
 
 [[lean_lib]]
 name = "PqTlsn"
+
+[[lean_exe]]
+name = "pqtlsn-circuit-emit"
+root = "EmitCircuits"

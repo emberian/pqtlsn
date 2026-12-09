@@ -19,3 +19,4 @@ pub mod quorum;
 pub mod session;
 pub mod shamir;
 pub mod triple;
+pub mod xorand;
