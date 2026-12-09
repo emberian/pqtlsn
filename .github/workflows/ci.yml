@@ -40,7 +40,9 @@ jobs:
       - name: pqtlsn-crypto
         run: cargo test --locked -p pqtlsn-crypto --lib --test mlkem_kat
       - name: pqtlsn-tls
-        run: cargo test --locked -p pqtlsn-tls --lib --test wire --doc
+        run: |
+          cargo test --locked -p pqtlsn-tls --lib --test wire
+          cargo test --locked -p pqtlsn-tls --doc
       - name: pqtlsn-mpc
         # The unit tests peak at about 2.4 GB single-threaded.
         run: cargo test --locked -p pqtlsn-mpc --lib --test receipt -- --test-threads=2
