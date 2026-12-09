@@ -136,7 +136,9 @@ impl Engine {
         match self {
             Self::Authenticated => 1,
             Self::Asymmetric => 2,
-            Self::Resumption => 3,
+            // 3 and 4 are the split-hybrid key exchange under the first two
+            // (`crate::split_hybrid::KeyExchange::engine_byte`).
+            Self::Resumption => 5,
         }
     }
 
@@ -145,7 +147,7 @@ impl Engine {
         match id {
             1 => Some(Self::Authenticated),
             2 => Some(Self::Asymmetric),
-            3 => Some(Self::Resumption),
+            5 => Some(Self::Resumption),
             _ => None,
         }
     }

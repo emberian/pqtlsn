@@ -161,7 +161,8 @@ pub enum KeyExchange {
 
 impl KeyExchange {
     /// The engine byte of a signed message ([`crate::quorum::signed_message`]): the evaluation
-    /// core's [`Engine::id`] (1, 2) under the shared key exchange, 3 and 4 under the split one.
+    /// core's [`Engine::id`] (1, 2) under the shared key exchange, 3 and 4 under the split one; 5 is the
+    /// resumption engine ([`Engine::Resumption`]), which has no key exchange to split.
     /// A relying party reads the two different guarantees from it (see the module documentation).
     #[must_use]
     pub const fn engine_byte(self, engine: Engine) -> u8 {
@@ -179,6 +180,7 @@ impl KeyExchange {
             2 => Some((Engine::Asymmetric, Self::Shared)),
             3 => Some((Engine::Authenticated, Self::SplitHybrid)),
             4 => Some((Engine::Asymmetric, Self::SplitHybrid)),
+            5 => Some((Engine::Resumption, Self::Shared)),
             _ => None,
         }
     }
@@ -226,6 +228,9 @@ pub fn handshake_stage(cfg: &Config) -> Stage {
 pub(crate) fn check_config(cfg: &Config) -> Result<()> {
     if cfg.key_exchange != KeyExchange::SplitHybrid {
         return Ok(());
+    }
+    if cfg.engine == Engine::Resumption {
+        return Err(MpcError::Protocol("the resumption engine has no shared key exchange to split"));
     }
     if cfg.mode.parties() != 2 {
         return Err(MpcError::Protocol("the split-hybrid key exchange is for two parties"));

@@ -1085,6 +1085,40 @@ mod tests {
         );
     }
 
+    /// A resumption receipt names its engine and nothing else: its engine byte (5) is distinct from
+    /// the split-hybrid bytes (3, 4), and parses back to [`Engine::Resumption`], which is not peek
+    /// resistant.
+    #[test]
+    fn the_signed_engine_byte_names_the_resumption_engine() {
+        use crate::quorum::{signed_message, SignedMessage, Statement};
+        use crate::session::KeyExchange;
+        let st = Statement {
+            group: NamedGroup::MlKem1024,
+            suite: CipherSuite::ChaCha20Poly1305Sha256,
+            time_unix: 1,
+            server_name: "notary.test".into(),
+            hello_hash: vec![0; 32],
+            handshake_hash: vec![0; 32],
+            server_handshake_traffic_secret: vec![0; 32],
+            server_cert_digest: [1; 32],
+            req_commit: [2; 32],
+            resp_ciphertext_commit: [3; 32],
+            sats_commitment: [4; 32],
+            request_template: [5; 32],
+            context: [6; 32],
+        };
+        let m = signed_message(&[7; 32], 1, 1, Engine::Resumption, KeyExchange::Shared, &[[8; 32]], &st);
+        assert_eq!(m[36], 5);
+        let p = SignedMessage::parse(&m).unwrap();
+        assert_eq!((p.engine, p.key_exchange), (Engine::Resumption, KeyExchange::Shared));
+        for (b, e) in [(1, Engine::Authenticated), (2, Engine::Asymmetric), (3, Engine::Authenticated), (4, Engine::Asymmetric)] {
+            assert_eq!(KeyExchange::from_engine_byte(b).map(|x| x.0), Some(e));
+        }
+        let mut split = cfg();
+        split.key_exchange = KeyExchange::SplitHybrid;
+        assert!(crate::split_hybrid::check_config(&split).is_err());
+    }
+
     struct Two {
         party: Party,
         gtp: Gtp,
