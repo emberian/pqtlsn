@@ -224,11 +224,68 @@ impl Drop for Record {
     }
 }
 
+/// A stage between its garbling and its online part.
+struct Garbled {
+    id: [u8; 32],
+    /// The stage's position among this party's stages (for stage-level faults).
+    stage_index: usize,
+    /// The slot-compiled circuit, packed.
+    circuit: Packed,
+    delta: u128,
+    carried: Vec<Handle>,
+    outputs: Vec<Output>,
+    keep: Vec<Bit>,
+    /// Handles of the kept wires, if assigned when garbling ahead.
+    kept: Vec<Handle>,
+    hash: GarbleHash,
+    /// Half-gates tweak base.
+    base: u64,
+    /// Pool rows: the notary's input OTs, and the prover's commitments (inputs, then pads).
+    vrows: AuthBits,
+    crows: AuthBits,
+    np: usize,
+    nv: usize,
+    /// Notary input labels are independent of `e` and translated online.
+    translate: bool,
+    /// Prover: zero-labels of the input wires (`input_wires` order) and the slot array after
+    /// garbling; its committed pads.
+    in_label0: Vec<u128>,
+    label0: Vec<u128>,
+    pads: Vec<u8>,
+    /// Notary: its active labels, and the stored tables of a stage garbled ahead.
+    act: Vec<u128>,
+    tables: Vec<Vec<u128>>,
+    /// The prover's committed input bits (prover) or their `e` (notary); the pads' `e` (notary);
+    /// the decoding bits of the notary's outputs (notary).
+    e_in: Vec<u8>,
+    e_pad: Vec<u8>,
+    decode: Vec<u8>,
+    /// Prover: zero-labels of the notary's input wires. Notary: its active labels for them.
+    notary_labels: Vec<u128>,
+}
+
+impl Drop for Garbled {
+    fn drop(&mut self) {
+        self.in_label0.zeroize();
+        self.label0.zeroize();
+        self.act.zeroize();
+        self.e_in.zeroize();
+        self.notary_labels.zeroize();
+    }
+}
+
+/// Wires the notary decodes (outputs to it, alone or with the prover), in output order.
+fn notary_wires(outputs: &[Output]) -> Vec<usize> {
+    outputs.iter().filter(|o| matches!(vis(o), Vis::Both | Vis::Notary)).flat_map(wires).collect()
+}
+
 /// One party's state of the asymmetric engine.
 pub struct Gtp {
     /// Session wires: zero-labels at the prover, active labels at the notary.
     labels: Vec<u128>,
     records: Vec<Record>,
+    /// Stages garbled ahead of their inputs ([`Gtp::pregarble`]).
+    pending: Vec<Garbled>,
     phase: Phase,
     pub(crate) fault: GtpFault,
     /// The stage (counted from zero) at which a stage-level fault applies.
@@ -281,7 +338,7 @@ impl Gtp {
 
     #[must_use]
     pub fn new() -> Self {
-        Self { labels: Vec::new(), records: Vec::new(), phase: Phase::Session, fault: GtpFault::None, fault_stage: 0 }
+        Self { labels: Vec::new(), records: Vec::new(), pending: Vec::new(), phase: Phase::Session, fault: GtpFault::None, fault_stage: 0 }
     }
 
     /// Whether the reveal-and-prove phase completed with an accepted proof.
@@ -302,50 +359,405 @@ impl Gtp {
         self.records.iter().map(|r| r.circuit.ands()).sum()
     }
 
-    fn fault_here(&self, f: GtpFault) -> bool {
-        self.fault == f && self.fault_stage == self.records.len()
-    }
-
     /// Evaluate `stage`: the prover garbles, the notary evaluates. `my_inputs` are this party's
-    /// private input bits (one per byte) in the circuit's declaration order.
+    /// private input bits (one per byte) in the circuit's declaration order. If `stage` was
+    /// garbled ahead ([`Gtp::pregarble`]), only its online part runs.
     ///
     /// The circuit is first compiled to reused storage slots ([`Circuit::compile_slots`]), so
     /// every label array has one entry per *live* value; tables go over the wire in chunks of
-    /// [`CHUNK_ANDS`] AND gates as they are produced.
+    /// [`CHUNK_ANDS`] AND gates as they are produced, and the notary evaluates each chunk as it
+    /// arrives.
     pub fn run_stage(&mut self, party: &mut Party, stage: &Stage, my_inputs: &[u8]) -> Result<StageResult> {
+        if self.pending.iter().any(|g| g.id == stage.id) {
+            return self.run_pregarbled(party, &stage.id, my_inputs);
+        }
         let me = party.me();
+        let (mut g, compiled) = self.setup(party, stage)?;
+        if my_inputs.len() != if me == PROVER { g.np } else { g.nv } {
+            return Err(MpcError::Protocol("stage inputs do not match the circuit"));
+        }
+        // ---- Round 1: the notary derandomises its input OTs. ----
+        let e_v = Self::notary_e(party, &g, my_inputs)?;
+        if me == PROVER {
+            // ---- Round 2: header with the input labels, table chunks as garbled, trailer. ----
+            self.prover_input_labels(party, &mut g, stage, Some(&e_v));
+            let mut head = self.header(&g);
+            head.extend(self.prover_inputs(&mut g, my_inputs, None));
+            party.net.send(NOTARY, head)?;
+            self.prover_garble(party, &mut g, &compiled)?;
+        } else {
+            drop(compiled);
+            let head = party.net.recv(PROVER)?;
+            let rest = self.check_header(&mut g, &head)?;
+            g.act = vec![0u128; g.circuit.wires() as usize];
+            self.notary_inputs(&mut g, stage.carried.as_slice(), rest, my_inputs, &e_v)?;
+            let chunks = g.circuit.ands().div_ceil(CHUNK_ANDS).max(1);
+            let mut pos = halfgates::Position::start(g.base);
+            for i in 0..chunks {
+                let t = Self::recv_chunk(party, &g, i, chunks)?;
+                halfgates::evaluate_chunk(&g.circuit, &g.hash, &mut g.act, &mut pos, &t);
+            }
+            if !pos.done(&g.circuit) {
+                return Err(MpcError::Malformed("garbled tables"));
+            }
+            self.notary_trailer(party, &mut g)?;
+        }
+        self.finish(party, g, my_inputs, &e_v)
+    }
+
+    /// Garble `stage` before its inputs exist: the prover sends the whole garbled circuit now, and
+    /// [`Gtp::run_pregarbled`] later costs one input flight each way and the outputs. Returns the
+    /// handles of the kept wires, which later stages may carry before this one has run online.
+    ///
+    /// The notary's input wires get independent zero-labels `L`; once the notary sends
+    /// `e = y xor r` for its abit row `(r, M = K xor r Delta_0)`, the prover sends the translation
+    /// `T = L xor K xor e Delta_0` and the notary's active label is `M xor T = L xor y Delta_0`.
+    /// `T` is uniform to the notary (it is masked by `L`), and the notary still cannot compute the
+    /// other label without `Delta_0`: the input-wire OT keeps the properties it has when the
+    /// prover garbles with `K xor e Delta_0` directly (the "offline garbling with online input
+    /// translation" of Xie, Yang, Wang, Yu, ePrint 2023/964 §4: their garbling is
+    /// input-independent and preprocessed).
+    pub fn pregarble(&mut self, party: &mut Party, stage: &Stage) -> Result<Vec<Handle>> {
+        let me = party.me();
+        let (mut g, compiled) = self.setup(party, stage)?;
+        g.translate = true;
+        if me == PROVER {
+            self.prover_input_labels(party, &mut g, stage, None);
+            party.net.send(NOTARY, self.header(&g))?;
+            self.prover_garble(party, &mut g, &compiled)?;
+            drop(compiled);
+            g.kept = g
+                .keep
+                .iter()
+                .map(|b| {
+                    self.push_label(match *b {
+                        Bit::Wire(w) => g.label0[w as usize],
+                        Bit::Const(v) => party.pre.delta & mask128(v),
+                    })
+                })
+                .collect();
+        } else {
+            drop(compiled);
+            let head = party.net.recv(PROVER)?;
+            if !self.check_header(&mut g, &head)?.is_empty() {
+                return Err(MpcError::Malformed("garbled stage header"));
+            }
+            let chunks = g.circuit.ands().div_ceil(CHUNK_ANDS).max(1);
+            for i in 0..chunks {
+                let t = Self::recv_chunk(party, &g, i, chunks)?;
+                g.tables.push(t);
+            }
+            self.notary_trailer(party, &mut g)?;
+            g.kept = g.keep.iter().map(|_| self.push_label(0)).collect();
+        }
+        let kept = g.kept.clone();
+        self.pending.push(g);
+        Ok(kept)
+    }
+
+    /// The online part of a stage garbled by [`Gtp::pregarble`] with id `id`: one flight of input
+    /// bits from the notary, one of input labels and translations from the prover, evaluation of
+    /// the stored tables, and the outputs.
+    pub fn run_pregarbled(&mut self, party: &mut Party, id: &[u8; 32], my_inputs: &[u8]) -> Result<StageResult> {
+        let me = party.me();
+        if self.phase != Phase::Session {
+            return Err(MpcError::Protocol("the notary's inputs were already revealed"));
+        }
+        let at = self.pending.iter().position(|g| &g.id == id).ok_or(MpcError::Protocol("no stage was garbled under this id"))?;
+        let mut g = self.pending.remove(at);
+        if my_inputs.len() != if me == PROVER { g.np } else { g.nv } {
+            return Err(MpcError::Protocol("stage inputs do not match the circuit"));
+        }
+        let e_v = Self::notary_e(party, &g, my_inputs)?;
+        let carried = g.carried.clone();
+        if me == PROVER {
+            let msg = self.prover_inputs(&mut g, my_inputs, Some(&e_v));
+            party.net.send(NOTARY, msg)?;
+        } else {
+            let msg = party.net.recv(PROVER)?;
+            g.act = vec![0u128; g.circuit.wires() as usize];
+            self.notary_inputs(&mut g, &carried, &msg, my_inputs, &e_v)?;
+            let mut pos = halfgates::Position::start(g.base);
+            for t in core::mem::take(&mut g.tables) {
+                halfgates::evaluate_chunk(&g.circuit, &g.hash, &mut g.act, &mut pos, &t);
+            }
+            if !pos.done(&g.circuit) {
+                return Err(MpcError::Malformed("garbled tables"));
+            }
+        }
+        self.finish(party, g, my_inputs, &e_v)
+    }
+
+    /// Stages garbled ahead and not yet run.
+    #[must_use]
+    pub fn pregarbled(&self) -> usize {
+        self.pending.len()
+    }
+
+    fn push_label(&mut self, l: u128) -> Handle {
+        self.labels.push(l);
+        (self.labels.len() - 1) as Handle
+    }
+
+    /// Checks, slot compilation, the pool rows and the half-gates tweak base of one stage.
+    fn setup(&mut self, party: &mut Party, stage: &Stage) -> Result<(Garbled, Circuit)> {
         if party.n() != 2 {
             return Err(MpcError::Protocol("the asymmetric engine runs between a prover and one notary"));
         }
         if self.phase != Phase::Session {
             return Err(MpcError::Protocol("the notary's inputs were already revealed"));
         }
-        if me == PROVER && party.pre.delta & 1 == 0 {
+        if party.me() == PROVER && party.pre.delta & 1 == 0 {
             return Err(MpcError::Protocol("the garbler's Delta needs lsb 1; set it before setup_ot"));
         }
-        if my_inputs.len() != stage.circuit.inputs_of(me) || stage.carried.len() != stage.circuit.carried() {
-            return Err(MpcError::Protocol("stage inputs do not match the circuit"));
-        }
-        if stage.carried.iter().any(|h| *h as usize >= self.labels.len()) {
+        if stage.carried.len() != stage.circuit.carried() || stage.carried.iter().any(|h| *h as usize >= self.labels.len()) {
             return Err(MpcError::Protocol("unknown session wire"));
         }
+        if self.pending.iter().any(|g| g.id == stage.id) {
+            return Err(MpcError::Protocol("a stage with this id is already garbled"));
+        }
         let (compiled, outputs, keep) = compile(stage);
-        let c = &compiled;
-        let nw = c.wires as usize;
-        let (np, nv) = (c.inputs_of(PROVER), c.inputs_of(NOTARY));
-        let p_only = prover_only(&outputs);
-        let n_commit = np + p_only.len();
+        let (np, nv) = (compiled.inputs_of(PROVER), compiled.inputs_of(NOTARY));
+        let n_commit = np + prover_only(&outputs).len();
         party.ensure_abits(nv + n_commit)?;
         let vrows = party.pre.pool.take(nv);
         let crows = party.pre.pool.take(n_commit);
-        let delta = party.pre.delta;
         // Half-gates indices come from the party's tweak counter, which persists across the
         // sessions of a pair (same Delta_0), so no index is ever used twice.
         let base = party.pre.counter;
-        party.pre.counter += c.ands as u64;
+        party.pre.counter += compiled.ands as u64;
+        let hash = GarbleHash::new(if party.me() == PROVER { party.prg.next_u128() } else { 0 });
+        let g = Garbled {
+            id: stage.id,
+            stage_index: self.records.len() + self.pending.len(),
+            circuit: Packed::new(&compiled).ok_or(MpcError::Protocol("a stage needs more than 2^20 live values"))?,
+            delta: party.pre.delta,
+            carried: stage.carried.clone(),
+            outputs,
+            keep,
+            kept: Vec::new(),
+            hash,
+            base,
+            vrows,
+            crows,
+            np,
+            nv,
+            translate: false,
+            in_label0: Vec::new(),
+            label0: Vec::new(),
+            pads: Vec::new(),
+            act: Vec::new(),
+            tables: Vec::new(),
+            e_in: Vec::new(),
+            e_pad: Vec::new(),
+            decode: Vec::new(),
+            notary_labels: Vec::new(),
+        };
+        Ok((g, compiled))
+    }
+
+    fn fault_at(&self, g: &Garbled, f: GtpFault) -> bool {
+        self.fault == f && self.fault_stage == g.stage_index
+    }
+
+    /// Round 1: the notary's `e = y xor r` for its input wires (nothing if it has none).
+    fn notary_e(party: &mut Party, g: &Garbled, my_inputs: &[u8]) -> Result<Vec<u8>> {
+        if g.nv == 0 {
+            Ok(Vec::new())
+        } else if party.me() == NOTARY {
+            let e: Vec<u8> = my_inputs.iter().zip(&g.vrows.bits).map(|(y, r)| (y & 1) ^ r).collect();
+            party.net.send(PROVER, pack_bits(&e))?;
+            Ok(e)
+        } else {
+            unpack_bits(&party.net.recv(NOTARY)?, g.nv)
+        }
+    }
+
+    /// Prover: the zero-labels of every input wire, in `input_wires` order. A notary input wire
+    /// gets `K xor e Delta_0` when `e` is known, an independent label (translated online) if not.
+    fn prover_input_labels(&self, party: &mut Party, g: &mut Garbled, stage: &Stage, e_v: Option<&[u8]>) {
+        let delta = party.pre.delta;
+        g.translate = e_v.is_none();
+        g.label0 = vec![0u128; g.circuit.wires() as usize];
+        let wires: Vec<(usize, Source)> = halfgates::input_wires(&g.circuit).collect();
+        let (mut kv, mut kc) = (0usize, 0usize);
+        for (w, src) in wires {
+            let l = match src {
+                Source::Party(PROVER) => party.prg.next_u128(),
+                Source::Party(_) => {
+                    let l = match e_v {
+                        Some(e) => g.vrows.key(kv, NOTARY) ^ (delta & mask128(e[kv] == 1)),
+                        None => party.prg.next_u128(),
+                    };
+                    g.notary_labels.push(l);
+                    kv += 1;
+                    l
+                }
+                Source::Carried => {
+                    kc += 1;
+                    self.labels[stage.carried[kc - 1] as usize]
+                }
+            };
+            g.label0[w] = l;
+            g.in_label0.push(l);
+        }
+    }
+
+    fn header(&self, g: &Garbled) -> Vec<u8> {
+        let mut head = Vec::with_capacity(48);
+        head.extend_from_slice(&g.id);
+        if self.fault_at(g, GtpFault::StageId) {
+            head[0] ^= 1;
+        }
+        head.extend_from_slice(&g.hash.key().to_le_bytes());
+        head
+    }
+
+    /// Notary: check the stage id and take the hash key; returns the rest of the message.
+    fn check_header<'m>(&self, g: &mut Garbled, head: &'m [u8]) -> Result<&'m [u8]> {
+        if head.len() < 48 {
+            return Err(MpcError::Malformed("garbled stage header"));
+        }
+        if !ct_eq(&head[..32], &g.id) {
+            return cheat(Check::PublicInput, PROVER);
+        }
+        g.hash = GarbleHash::new(u128::from_le_bytes(head[32..48].try_into().unwrap()));
+        Ok(&head[48..])
+    }
+
+    /// Prover: commitments to its inputs (`e = x xor r` on its commitment rows), the active
+    /// labels of its input wires, and with `e_v` the translations of the notary's input labels.
+    fn prover_inputs(&self, g: &mut Garbled, my_inputs: &[u8], e_v: Option<&[u8]>) -> Vec<u8> {
+        let delta_of = |x: bool, d: u128| d & mask128(x);
+        let delta = g.delta;
+        let x: Vec<u8> = my_inputs.iter().map(|x| x & 1).collect();
+        let e_in: Vec<u8> = x.iter().zip(&g.crows.bits).map(|(x, r)| x ^ r).collect();
+        let mut msg = pack_bits(&e_in);
+        msg.reserve(16 * g.np + if g.translate { 16 * g.nv } else { 0 });
+        let wires: Vec<Source> = halfgates::input_wires(&g.circuit).map(|(_, s)| s).collect();
+        let (mut kp, mut kv) = (0usize, 0usize);
+        for (src, l) in wires.iter().zip(&g.in_label0) {
+            match src {
+                Source::Party(PROVER) => {
+                    let mut b = x[kp] == 1;
+                    if kp == 0 && self.fault_at(g, GtpFault::WrongInput) {
+                        b = !b;
+                    }
+                    msg.extend_from_slice(&(l ^ delta_of(b, delta)).to_le_bytes());
+                    kp += 1;
+                }
+                Source::Party(_) => {
+                    if let (true, Some(e)) = (g.translate, e_v) {
+                        let t = l ^ g.vrows.key(kv, NOTARY) ^ delta_of(e[kv] == 1, delta);
+                        msg.extend_from_slice(&t.to_le_bytes());
+                    }
+                    kv += 1;
+                }
+                Source::Carried => {}
+            }
+        }
+        g.e_in = x;
+        msg
+    }
+
+    /// Notary: its active labels of every input wire from the prover's input message.
+    fn notary_inputs(&self, g: &mut Garbled, carried: &[Handle], msg: &[u8], my_inputs: &[u8], e_v: &[u8]) -> Result<()> {
+        let pb = g.np.div_ceil(8);
+        let want = pb + 16 * g.np + if g.translate { 16 * g.nv } else { 0 };
+        if msg.len() != want {
+            return Err(MpcError::Malformed("garbled stage inputs"));
+        }
+        g.e_in = unpack_bits(&msg[..pb], g.np)?;
+        let mut at = pb;
+        let mut next = || {
+            at += 16;
+            u128::from_le_bytes(msg[at - 16..at].try_into().unwrap())
+        };
+        let wires: Vec<(usize, Source)> = halfgates::input_wires(&g.circuit).collect();
+        let (mut kv, mut kc) = (0usize, 0usize);
+        for (w, src) in wires {
+            g.act[w] = match src {
+                Source::Party(PROVER) => next(),
+                Source::Party(_) => {
+                    let m = g.vrows.mac(kv, PROVER) ^ if g.translate { next() } else { 0 };
+                    g.notary_labels.push(m);
+                    kv += 1;
+                    m
+                }
+                Source::Carried => {
+                    kc += 1;
+                    self.labels[carried[kc - 1] as usize]
+                }
+            };
+        }
+        let _ = (my_inputs, e_v);
+        Ok(())
+    }
+
+    /// Prover: garble chunk by chunk, sending each; then the trailer (the committed pads of the
+    /// prover-only outputs and the decoding bits of the notary's outputs).
+    fn prover_garble(&self, party: &mut Party, g: &mut Garbled, c: &Circuit) -> Result<()> {
+        let delta = g.delta;
+        let wrong = self.fault_at(g, GtpFault::WrongFunction).then(|| with_first_and_negated(c));
+        let gc = wrong.as_ref().unwrap_or(c);
+        let nw = c.wires as usize;
+        if wrong.is_some() {
+            g.label0.push(0);
+        }
         let chunks = c.ands.div_ceil(CHUNK_ANDS).max(1);
-        let notary_wires: Vec<usize> = outputs.iter().filter(|o| matches!(vis(o), Vis::Both | Vis::Notary)).flat_map(wires).collect();
-        let to_prover: Vec<(usize, bool)> = outputs
+        let mut pos = halfgates::Position::start(g.base);
+        for _ in 0..chunks {
+            let mut t = Vec::with_capacity(halfgates::BLOCKS_PER_AND * CHUNK_ANDS);
+            halfgates::garble_chunk(gc, &g.hash, delta, &mut g.label0, &mut pos, CHUNK_ANDS, &mut t);
+            let mut msg = Vec::with_capacity(16 * t.len());
+            for x in &t {
+                msg.extend_from_slice(&x.to_le_bytes());
+            }
+            party.net.send(NOTARY, msg)?;
+        }
+        debug_assert!(pos.done(gc));
+        g.label0.truncate(nw);
+        let p_only = prover_only(&g.outputs);
+        g.pads = p_only.iter().map(|w| (g.label0[*w] & 1) as u8).collect();
+        if self.fault_at(g, GtpFault::WrongPad) && !g.pads.is_empty() {
+            g.pads[0] ^= 1;
+        }
+        let e_pad: Vec<u8> = g.pads.iter().zip(&g.crows.bits[g.np..]).map(|(x, r)| x ^ r).collect();
+        let mut tail = pack_bits(&e_pad);
+        let decode: Vec<u8> = notary_wires(&g.outputs).iter().map(|w| (g.label0[*w] & 1) as u8).collect();
+        tail.extend_from_slice(&pack_bits(&decode));
+        party.net.send(NOTARY, tail)
+    }
+
+    fn recv_chunk(party: &mut Party, g: &Garbled, i: usize, chunks: usize) -> Result<Vec<u128>> {
+        let msg = party.net.recv(PROVER)?;
+        let ands = g.circuit.ands();
+        let want = halfgates::BLOCKS_PER_AND * if i + 1 < chunks { CHUNK_ANDS } else { ands - (chunks - 1) * CHUNK_ANDS };
+        if msg.len() != 16 * want {
+            return Err(MpcError::Malformed("garbled tables"));
+        }
+        Ok(msg.chunks_exact(16).map(|b| u128::from_le_bytes(b.try_into().unwrap())).collect())
+    }
+
+    fn notary_trailer(&self, party: &mut Party, g: &mut Garbled) -> Result<()> {
+        let tail = party.net.recv(PROVER)?;
+        let n_pad = prover_only(&g.outputs).len();
+        let nd = notary_wires(&g.outputs).len();
+        if tail.len() != n_pad.div_ceil(8) + nd.div_ceil(8) {
+            return Err(MpcError::Malformed("garbled stage trailer"));
+        }
+        g.e_pad = unpack_bits(&tail[..n_pad.div_ceil(8)], n_pad)?;
+        g.decode = unpack_bits(&tail[n_pad.div_ceil(8)..], nd)?;
+        Ok(())
+    }
+
+    /// Decoding, round 3 (the prover's values with the labels' digest), the kept wires and the
+    /// stage's record for the proof.
+    fn finish(&mut self, party: &mut Party, mut g: Garbled, my_inputs: &[u8], _e_v: &[u8]) -> Result<StageResult> {
+        let delta = party.pre.delta;
+        let n_commit = g.np + g.pads.len().max(g.e_pad.len());
+        let to_prover: Vec<(usize, bool)> = g
+            .outputs
             .iter()
             .filter(|o| matches!(vis(o), Vis::Both | Vis::Prover))
             .flat_map(|o| {
@@ -353,103 +765,25 @@ impl Gtp {
                 wires(o).map(move |w| (w, both))
             })
             .collect();
-
-        // ---- Round 1: the notary derandomises its input OTs. ----
-        let e_v: Vec<u8> = if nv == 0 {
-            Vec::new()
-        } else if me == NOTARY {
-            let e: Vec<u8> = my_inputs.iter().zip(&vrows.bits).map(|(y, r)| (y & 1) ^ r).collect();
-            party.net.send(PROVER, pack_bits(&e))?;
-            e
-        } else {
-            unpack_bits(&party.net.recv(NOTARY)?, nv)?
-        };
-
         let mut record = Record {
-            circuit: Packed::new(&Circuit { wires: 0, gates: Vec::new(), inputs: Vec::new(), ands: 0 }).expect("empty"),
-            carried: stage.carried.clone(),
-            outputs: outputs.clone(),
-            keep: keep.clone(),
+            circuit: core::mem::replace(
+                &mut g.circuit,
+                Packed::new(&Circuit { wires: 0, gates: Vec::new(), inputs: Vec::new(), ands: 0 }).expect("empty"),
+            ),
+            carried: g.carried.clone(),
+            outputs: g.outputs.clone(),
+            keep: g.keep.clone(),
             inputs: Vec::new(),
             commit_bits: Vec::new(),
             commit_macs: Vec::new(),
             seen: Vec::new(),
-            notary_labels: Vec::with_capacity(nv),
+            notary_labels: core::mem::take(&mut g.notary_labels),
         };
-        let mut results: Vec<Option<Vec<u8>>> = Vec::with_capacity(outputs.len());
-        let mut kept = Vec::with_capacity(keep.len());
-
-        if me == PROVER {
-            // ---- Round 2: header, table chunks as they are garbled, trailer. ----
-            let hash = GarbleHash::new(party.prg.next_u128());
-            let mut label0 = vec![0u128; nw];
-            let (mut kv, mut kc) = (0usize, 0usize);
-            for (w, src) in halfgates::input_wires(c) {
-                match src {
-                    Source::Party(PROVER) => label0[w] = party.prg.next_u128(),
-                    Source::Party(_) => {
-                        label0[w] = vrows.key(kv, NOTARY) ^ (delta & mask128(e_v[kv] == 1));
-                        record.notary_labels.push(label0[w]);
-                        kv += 1;
-                    }
-                    Source::Carried => {
-                        label0[w] = self.labels[stage.carried[kc] as usize];
-                        kc += 1;
-                    }
-                }
-            }
-            let mut committed: Vec<u8> = my_inputs.iter().map(|x| x & 1).collect();
-            let mut head = Vec::with_capacity(48 + np.div_ceil(8) + 16 * np);
-            head.extend_from_slice(&stage.id);
-            if self.fault_here(GtpFault::StageId) {
-                head[0] ^= 1;
-            }
-            head.extend_from_slice(&hash.key().to_le_bytes());
-            let e_in: Vec<u8> = committed.iter().zip(&crows.bits).map(|(x, r)| x ^ r).collect();
-            head.extend_from_slice(&pack_bits(&e_in));
-            let mut kp = 0usize;
-            for (w, src) in halfgates::input_wires(c) {
-                if src == Source::Party(PROVER) {
-                    let mut x = my_inputs[kp] & 1;
-                    if kp == 0 && self.fault_here(GtpFault::WrongInput) {
-                        x ^= 1;
-                    }
-                    head.extend_from_slice(&(label0[w] ^ (delta & mask128(x == 1))).to_le_bytes());
-                    kp += 1;
-                }
-            }
-            party.net.send(NOTARY, head)?;
-            let wrong = self.fault_here(GtpFault::WrongFunction).then(|| with_first_and_negated(c));
-            let gc = wrong.as_ref().unwrap_or(c);
-            if wrong.is_some() {
-                label0.push(0);
-            }
-            let mut pos = halfgates::Position::start(base);
-            for _ in 0..chunks {
-                let mut t = Vec::with_capacity(halfgates::BLOCKS_PER_AND * CHUNK_ANDS);
-                halfgates::garble_chunk(gc, &hash, delta, &mut label0, &mut pos, CHUNK_ANDS, &mut t);
-                let mut msg = Vec::with_capacity(16 * t.len());
-                for x in &t {
-                    msg.extend_from_slice(&x.to_le_bytes());
-                }
-                party.net.send(NOTARY, msg)?;
-            }
-            debug_assert!(pos.done(gc));
-            label0.truncate(nw);
-            drop(wrong);
-            committed.extend(p_only.iter().map(|w| (label0[*w] & 1) as u8));
-            if self.fault_here(GtpFault::WrongPad) && np < committed.len() {
-                committed[np] ^= 1;
-            }
-            let e_pad: Vec<u8> = committed[np..].iter().zip(&crows.bits[np..]).map(|(x, r)| x ^ r).collect();
-            let mut tail = pack_bits(&e_pad);
-            let decode: Vec<u8> = notary_wires.iter().map(|w| (label0[*w] & 1) as u8).collect();
-            tail.extend_from_slice(&pack_bits(&decode));
-            party.net.send(NOTARY, tail)?;
-            record.commit_macs = (0..n_commit).map(|i| crows.mac(i, NOTARY)).collect();
-            record.commit_bits = committed;
-
-            // ---- Round 3: values the notary returns, proved by its labels. ----
+        let mut results: Vec<Option<Vec<u8>>> = Vec::with_capacity(g.outputs.len());
+        let fill = g.kept.is_empty();
+        let mut kept = core::mem::take(&mut g.kept);
+        if party.me() == PROVER {
+            let label0 = &g.label0;
             let mut got: Vec<u8> = Vec::new();
             if !to_prover.is_empty() {
                 let msg = party.net.recv(NOTARY)?;
@@ -464,7 +798,7 @@ impl Gtp {
                 }
             }
             let mut k = 0usize;
-            for o in &outputs {
+            for o in &g.outputs {
                 if !matches!(vis(o), Vis::Both | Vis::Prover) {
                     results.push(None);
                     continue;
@@ -482,75 +816,27 @@ impl Gtp {
                         .collect(),
                 ));
             }
-            for b in &keep {
-                kept.push(self.labels.len() as Handle);
-                self.labels.push(match *b {
-                    Bit::Wire(w) => label0[w as usize],
-                    Bit::Const(v) => delta & mask128(v),
-                });
+            if fill {
+                for b in &g.keep {
+                    kept.push(self.push_label(match *b {
+                        Bit::Wire(w) => label0[w as usize],
+                        Bit::Const(v) => delta & mask128(v),
+                    }));
+                }
             }
-            label0.zeroize();
+            record.commit_bits = core::mem::take(&mut g.e_in);
+            record.commit_bits.extend_from_slice(&g.pads);
+            record.commit_macs = (0..n_commit).map(|i| g.crows.mac(i, NOTARY)).collect();
         } else {
-            // ---- Round 2: evaluate chunk by chunk. ----
-            let head = party.net.recv(PROVER)?;
-            if head.len() != 48 + np.div_ceil(8) + 16 * np {
-                return Err(MpcError::Malformed("garbled stage header"));
-            }
-            if !ct_eq(&head[..32], &stage.id) {
-                return cheat(Check::PublicInput, PROVER);
-            }
-            let hash = GarbleHash::new(u128::from_le_bytes(head[32..48].try_into().unwrap()));
-            let e_in = unpack_bits(&head[48..48 + np.div_ceil(8)], np)?;
-            let mut at = 48 + np.div_ceil(8);
-            let mut act = vec![0u128; nw];
-            let (mut kv, mut kc) = (0usize, 0usize);
-            for (w, src) in halfgates::input_wires(c) {
-                match src {
-                    Source::Party(PROVER) => {
-                        act[w] = u128::from_le_bytes(head[at..at + 16].try_into().unwrap());
-                        at += 16;
-                    }
-                    Source::Party(_) => {
-                        act[w] = vrows.mac(kv, PROVER);
-                        record.notary_labels.push(act[w]);
-                        kv += 1;
-                    }
-                    Source::Carried => {
-                        act[w] = self.labels[stage.carried[kc] as usize];
-                        kc += 1;
-                    }
-                }
-            }
-            drop(head);
-            let mut pos = halfgates::Position::start(base);
-            let mut tables: Vec<u128> = Vec::with_capacity(halfgates::BLOCKS_PER_AND * CHUNK_ANDS);
-            for i in 0..chunks {
-                let msg = party.net.recv(PROVER)?;
-                let want = halfgates::BLOCKS_PER_AND * if i + 1 < chunks { CHUNK_ANDS } else { c.ands - (chunks - 1) * CHUNK_ANDS };
-                if msg.len() != 16 * want {
-                    return Err(MpcError::Malformed("garbled tables"));
-                }
-                tables.clear();
-                tables.extend(msg.chunks_exact(16).map(|b| u128::from_le_bytes(b.try_into().unwrap())));
-                halfgates::evaluate_chunk(c, &hash, &mut act, &mut pos, &tables);
-            }
-            if !pos.done(c) {
-                return Err(MpcError::Malformed("garbled tables"));
-            }
-            let tail = party.net.recv(PROVER)?;
-            let n_pad = n_commit - np;
-            if tail.len() != n_pad.div_ceil(8) + notary_wires.len().div_ceil(8) {
-                return Err(MpcError::Malformed("garbled stage trailer"));
-            }
-            let e_pad = unpack_bits(&tail[..n_pad.div_ceil(8)], n_pad)?;
-            let decode = unpack_bits(&tail[n_pad.div_ceil(8)..], notary_wires.len())?;
-            record.commit_macs =
-                (0..n_commit).map(|i| crows.key(i, PROVER) ^ (delta & mask128((if i < np { e_in[i] } else { e_pad[i - np] }) == 1))).collect();
-            let mut value = vec![0u8; nw];
-            for (w, d) in notary_wires.iter().zip(&decode) {
+            let act = &g.act;
+            record.commit_macs = (0..n_commit)
+                .map(|i| g.crows.key(i, PROVER) ^ (delta & mask128((if i < g.np { g.e_in[i] } else { g.e_pad[i - g.np] }) == 1)))
+                .collect();
+            let mut value = vec![0u8; act.len()];
+            for (w, d) in notary_wires(&g.outputs).iter().zip(&g.decode) {
                 value[*w] = (act[*w] & 1) as u8 ^ d;
             }
-            for o in &outputs {
+            for o in &g.outputs {
                 match vis(o) {
                     Vis::Both | Vis::Notary => record.seen.extend(wires(o).map(|w| value[w])),
                     Vis::Prover => record.seen.extend(wires(o).map(|w| (act[w] & 1) as u8)),
@@ -560,14 +846,14 @@ impl Gtp {
             // ---- Round 3: return the prover's values with the labels' digest. ----
             if !to_prover.is_empty() {
                 let mut vals: Vec<u8> = to_prover.iter().map(|(w, both)| if *both { value[*w] } else { (act[*w] & 1) as u8 }).collect();
-                if self.fault_here(GtpFault::NotaryWrongOutput) {
+                if self.fault_at(&g, GtpFault::NotaryWrongOutput) {
                     vals[0] ^= 1;
                 }
                 let mut out = pack_bits(&vals);
                 out.extend_from_slice(&label_digest(to_prover.iter().map(|(w, _)| act[*w])));
                 party.net.send(PROVER, out)?;
             }
-            for o in &outputs {
+            for o in &g.outputs {
                 if !matches!(vis(o), Vis::Both | Vis::Notary) {
                     results.push(None);
                     continue;
@@ -583,18 +869,19 @@ impl Gtp {
                 ));
             }
             record.inputs = my_inputs.iter().map(|y| y & 1).collect();
-            for b in &keep {
-                kept.push(self.labels.len() as Handle);
-                self.labels.push(match *b {
+            for (i, b) in g.keep.iter().enumerate() {
+                let l = match *b {
                     Bit::Wire(w) => act[w as usize],
                     Bit::Const(_) => 0,
-                });
+                };
+                if fill {
+                    kept.push(self.push_label(l));
+                } else {
+                    self.labels[kept[i] as usize] = l;
+                }
             }
-            act.zeroize();
             value.zeroize();
         }
-        record.circuit = Packed::new(&compiled).ok_or(MpcError::Protocol("a stage needs more than 2^20 live values"))?;
-        drop(compiled);
         self.records.push(record);
         Ok(StageResult { outputs: results, kept })
     }
@@ -862,6 +1149,19 @@ mod tests {
         }
     }
 
+    thread_local! {
+        static AHEAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// Run `f` with stages run directly, then with both stages garbled ahead.
+    fn both_ways(f: impl Fn()) {
+        for ahead in [false, true] {
+            AHEAD.with(|a| a.set(ahead));
+            f();
+        }
+        AHEAD.with(|a| a.set(false));
+    }
+
     const A: u8 = 0b1011_0110;
     const B: u8 = 0b0110_0101; // s = A ^ B = 0b1101_0011: s_0 = 1
 
@@ -930,10 +1230,19 @@ mod tests {
         ps
     }
 
-    /// Run both stages; returns each party's stage results.
+    /// Run both stages; returns each party's stage results. With `AHEAD`, both stages are
+    /// garbled before either has inputs (stage 1 carrying stage 0's kept wires by the handles
+    /// `pregarble` returned), then run online.
     fn session(ps: &mut [Two], stages: &[Stage; 2]) -> Result<Vec<[StageResult; 2]>> {
+        let ahead = AHEAD.with(std::cell::Cell::get);
         all_ok(run_all(ps, |p| {
             let me = p.party.me();
+            if ahead {
+                let kept = p.gtp.pregarble(&mut p.party, &stages[0])?;
+                assert_eq!(kept, (0..9).collect::<Vec<Handle>>());
+                p.gtp.pregarble(&mut p.party, &stages[1])?;
+                assert_eq!(p.gtp.pregarbled(), 2);
+            }
             let r0 = p.gtp.run_stage(&mut p.party, &stages[0], &bits(if me == PROVER { A } else { B }))?;
             let r1 = p.gtp.run_stage(&mut p.party, &stages[1], &if me == PROVER { bits(0) } else { vec![] })?;
             Ok([r0, r1])
@@ -946,47 +1255,49 @@ mod tests {
 
     #[test]
     fn honest_stages_match_the_authenticated_engine_and_the_proof_verifies() {
-        let st = stages();
-        let mut ps = pair();
-        let r = session(&mut ps, &st).unwrap();
-        let s = A ^ B;
-        let bit = |i: u8| (s >> i) & 1;
-        // Stage 0: the notary gets a & b, both get !(s0 & s1) and the constant.
-        assert_eq!(r[NOTARY][0].outputs[0].as_deref().map(byte), Some(A & B));
-        assert!(r[PROVER][0].outputs[0].is_none());
-        for p in [PROVER, NOTARY] {
-            assert_eq!(r[p][0].outputs[1], Some(vec![1 ^ (bit(0) & bit(1)), 1]));
-            assert_eq!(r[p][1].outputs[1], Some(vec![(bit(0) ^ 1) & bit(1)]));
-        }
-        // Stage 1: z = 0 hides s from the prover; the notary alone gets s2 & s3.
-        assert_eq!(r[PROVER][1].outputs[0], Some(vec![0; 9]));
-        assert!(r[NOTARY][1].outputs[0].is_none());
-        assert_eq!(r[NOTARY][1].outputs[2], Some(vec![bit(2) & bit(3)]));
-        assert!(r[PROVER][1].outputs[2].is_none());
-
-        // The authenticated engine on the same stages and inputs gives the same outputs.
-        let (mut auth, _) = local_parties(2);
-        all_ok(run_all(&mut auth, Party::setup_ot)).unwrap();
-        // Its party 0 evaluates and party 1 garbles; outputs follow the same `to` lists.
-        let ra = all_ok(run_all(&mut auth, |p| {
-            let me = p.me();
-            let r0 = p.run_stage(&st[0], &bits(if me == PROVER { A } else { B }))?;
-            let r1 = p.run_stage(&st[1], &if me == PROVER { bits(0) } else { vec![] })?;
-            Ok([r0, r1])
-        }))
-        .unwrap();
-        for p in [PROVER, NOTARY] {
-            for j in 0..2 {
-                assert_eq!(r[p][j].outputs, ra[p][j].outputs, "party {p} stage {j}");
+        both_ways(|| {
+            let st = stages();
+            let mut ps = pair();
+            let r = session(&mut ps, &st).unwrap();
+            let s = A ^ B;
+            let bit = |i: u8| (s >> i) & 1;
+            // Stage 0: the notary gets a & b, both get !(s0 & s1) and the constant.
+            assert_eq!(r[NOTARY][0].outputs[0].as_deref().map(byte), Some(A & B));
+            assert!(r[PROVER][0].outputs[0].is_none());
+            for p in [PROVER, NOTARY] {
+                assert_eq!(r[p][0].outputs[1], Some(vec![1 ^ (bit(0) & bit(1)), 1]));
+                assert_eq!(r[p][1].outputs[1], Some(vec![(bit(0) ^ 1) & bit(1)]));
             }
-        }
+            // Stage 1: z = 0 hides s from the prover; the notary alone gets s2 & s3.
+            assert_eq!(r[PROVER][1].outputs[0], Some(vec![0; 9]));
+            assert!(r[NOTARY][1].outputs[0].is_none());
+            assert_eq!(r[NOTARY][1].outputs[2], Some(vec![bit(2) & bit(3)]));
+            assert!(r[PROVER][1].outputs[2].is_none());
 
-        let v = prove(&mut ps);
-        assert_eq!(v, vec![Ok(true), Ok(true)]);
-        assert!(ps[NOTARY].gtp.proven());
-        // Nothing runs, and nothing is revealed, a second time.
-        let again = run_all(&mut ps, |p| p.gtp.run_stage(&mut p.party, &st[1], &[]));
-        assert!(again.iter().all(Result::is_err));
+            // The authenticated engine on the same stages and inputs gives the same outputs.
+            let (mut auth, _) = local_parties(2);
+            all_ok(run_all(&mut auth, Party::setup_ot)).unwrap();
+            // Its party 0 evaluates and party 1 garbles; outputs follow the same `to` lists.
+            let ra = all_ok(run_all(&mut auth, |p| {
+                let me = p.me();
+                let r0 = p.run_stage(&st[0], &bits(if me == PROVER { A } else { B }))?;
+                let r1 = p.run_stage(&st[1], &if me == PROVER { bits(0) } else { vec![] })?;
+                Ok([r0, r1])
+            }))
+            .unwrap();
+            for p in [PROVER, NOTARY] {
+                for j in 0..2 {
+                    assert_eq!(r[p][j].outputs, ra[p][j].outputs, "party {p} stage {j}");
+                }
+            }
+
+            let v = prove(&mut ps);
+            assert_eq!(v, vec![Ok(true), Ok(true)]);
+            assert!(ps[NOTARY].gtp.proven());
+            // Nothing runs, and nothing is revealed, a second time.
+            let again = run_all(&mut ps, |p| p.gtp.run_stage(&mut p.party, &st[1], &[]));
+            assert!(again.iter().all(Result::is_err));
+        });
     }
 
     /// A prover deviation in stage 1 that lets it read the secret `s_0` (honestly hidden by
@@ -1009,29 +1320,37 @@ mod tests {
 
     #[test]
     fn a_prover_that_garbles_another_function_is_refused() {
-        prover_cheat_leaks_then_fails(GtpFault::WrongFunction);
+        both_ways(|| {
+            prover_cheat_leaks_then_fails(GtpFault::WrongFunction);
+        });
     }
 
     #[test]
     fn a_prover_that_feeds_other_inputs_than_it_committed_is_refused() {
-        prover_cheat_leaks_then_fails(GtpFault::WrongInput);
+        both_ways(|| {
+            prover_cheat_leaks_then_fails(GtpFault::WrongInput);
+        });
     }
 
     #[test]
     fn a_prover_that_commits_a_wrong_pad_is_refused() {
-        prover_cheat_leaks_then_fails(GtpFault::WrongPad);
+        both_ways(|| {
+            prover_cheat_leaks_then_fails(GtpFault::WrongPad);
+        });
     }
 
     #[test]
     fn a_prover_that_lies_in_the_proof_is_refused() {
-        for fault in [GtpFault::ProofD, GtpFault::ProofU, GtpFault::ProofOpening] {
-            let st = stages();
-            let mut ps = pair();
-            ps[PROVER].gtp.fault = fault;
-            session(&mut ps, &st).unwrap();
-            let v = prove(&mut ps);
-            assert_eq!(v[NOTARY], Err(MpcError::Cheat { check: Check::Proof, peer: Some(PROVER) }), "{fault:?}");
-        }
+        both_ways(|| {
+            for fault in [GtpFault::ProofD, GtpFault::ProofU, GtpFault::ProofOpening] {
+                let st = stages();
+                let mut ps = pair();
+                ps[PROVER].gtp.fault = fault;
+                session(&mut ps, &st).unwrap();
+                let v = prove(&mut ps);
+                assert_eq!(v[NOTARY], Err(MpcError::Cheat { check: Check::Proof, peer: Some(PROVER) }), "{fault:?}");
+            }
+        });
     }
 
     #[test]
@@ -1048,19 +1367,46 @@ mod tests {
 
     #[test]
     fn a_notary_that_alters_an_output_or_opens_a_wrong_share_is_refused() {
-        let st = stages();
-        let mut ps = pair();
-        ps[NOTARY].gtp.fault = GtpFault::NotaryWrongOutput;
-        let r = run_all(&mut ps, |p| {
-            let me = p.party.me();
-            p.gtp.run_stage(&mut p.party, &st[0], &bits(if me == PROVER { A } else { B }))
-        });
-        assert_eq!(r[PROVER].as_ref().err(), Some(&MpcError::Cheat { check: Check::Label, peer: Some(NOTARY) }));
+        both_ways(|| {
+            let st = stages();
+            let mut ps = pair();
+            ps[NOTARY].gtp.fault = GtpFault::NotaryWrongOutput;
+            let r = run_all(&mut ps, |p| {
+                let me = p.party.me();
+                p.gtp.run_stage(&mut p.party, &st[0], &bits(if me == PROVER { A } else { B }))
+            });
+            assert_eq!(r[PROVER].as_ref().err(), Some(&MpcError::Cheat { check: Check::Label, peer: Some(NOTARY) }));
 
+            let mut ps = pair();
+            ps[NOTARY].gtp.fault = GtpFault::NotaryWrongReveal;
+            session(&mut ps, &st).unwrap();
+            let v = prove(&mut ps);
+            assert_eq!(v[PROVER], Err(MpcError::Cheat { check: Check::Label, peer: Some(NOTARY) }));
+        });
+    }
+
+    /// A stage garbled ahead runs online once; an id nobody garbled, or garbling the same id
+    /// twice, is refused before any message.
+    #[test]
+    fn a_stage_garbled_ahead_runs_once() {
+        let st = stages();
+        // A refused call aborts the mesh, so each refusal ends its own pair.
         let mut ps = pair();
-        ps[NOTARY].gtp.fault = GtpFault::NotaryWrongReveal;
-        session(&mut ps, &st).unwrap();
-        let v = prove(&mut ps);
-        assert_eq!(v[PROVER], Err(MpcError::Cheat { check: Check::Label, peer: Some(NOTARY) }));
+        all_ok(run_all(&mut ps, |p| p.gtp.pregarble(&mut p.party, &st[0]).map(|_| ()))).unwrap();
+        let twice = run_all(&mut ps, |p| p.gtp.pregarble(&mut p.party, &st[0]));
+        assert!(twice.iter().all(|r| matches!(r, Err(MpcError::Protocol(_)))));
+        let mut ps = pair();
+        let other = run_all(&mut ps, |p| p.gtp.run_pregarbled(&mut p.party, &[99; 32], &[]));
+        assert!(other.iter().all(|r| matches!(r, Err(MpcError::Protocol(_)))));
+        let mut ps = pair();
+        all_ok(run_all(&mut ps, |p| p.gtp.pregarble(&mut p.party, &st[0]).map(|_| ()))).unwrap();
+        all_ok(run_all(&mut ps, |p| {
+            let me = p.party.me();
+            p.gtp.run_pregarbled(&mut p.party, &st[0].id, &bits(if me == PROVER { A } else { B }))
+        }))
+        .unwrap();
+        assert_eq!(ps[PROVER].gtp.pregarbled(), 0);
+        let again = run_all(&mut ps, |p| p.gtp.run_pregarbled(&mut p.party, &st[0].id, &bits(0)));
+        assert!(again.iter().all(|r| matches!(r, Err(MpcError::Protocol(_)))));
     }
 }
