@@ -52,7 +52,7 @@ use crate::error::{Check, MpcError, Result};
 use crate::quorum::unframe_records;
 use pqtlsn_tls::wire::{CONTENT_APPLICATION_DATA, CONTENT_HANDSHAKE};
 use std::io::{Read, Write};
-use std::net::{Shutdown, TcpListener, TcpStream};
+use std::net::{IpAddr, Shutdown, TcpListener, TcpStream};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -320,10 +320,34 @@ fn pump(mut from: TcpStream, mut to: TcpStream, log: &WireLog, dir: Dir) {
 /// own connection to the server), and forward both ways, logging. Returns the log and the
 /// relay thread (it ends when both directions have closed).
 pub fn spawn(listener: TcpListener, upstream: String) -> std::io::Result<(Arc<WireLog>, JoinHandle<()>)> {
+    spawn_from(listener, upstream, None)
+}
+
+/// [`spawn`], accepting the prover's connection only from address `from` (a connection from any
+/// other address is closed unread). The relay waits for that connection only while someone other
+/// than the relay holds the log: a session that ends without connecting frees the thread.
+pub fn spawn_from(listener: TcpListener, upstream: String, from: Option<IpAddr>) -> std::io::Result<(Arc<WireLog>, JoinHandle<()>)> {
+    listener.set_nonblocking(true)?;
     let log = WireLog::new();
     let l = Arc::clone(&log);
     let h = std::thread::spawn(move || {
-        let Ok((prover, _)) = listener.accept() else { return };
+        let prover = loop {
+            match listener.accept() {
+                Ok((s, peer)) if from.is_none_or(|ip| ip == peer.ip()) => break s,
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if Arc::strong_count(&l) == 1 {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => return,
+            }
+        };
+        // An accepted socket inherits the listener's non-blocking mode on some systems.
+        if prover.set_nonblocking(false).is_err() {
+            return;
+        }
         let Ok(server) = TcpStream::connect(&upstream) else { return };
         let (Ok(p2), Ok(s2)) = (prover.try_clone(), server.try_clone()) else { return };
         let up_log = Arc::clone(&l);

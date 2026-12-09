@@ -23,6 +23,9 @@ pub struct Session {
     /// Only the prover is in this process; the notary runs [`crate::remote::serve_notary`] and is
     /// told each phase before it starts.
     pub(crate) remote: bool,
+    /// With a remote seat holding the server connection ([`Config::wire_seat`]): the address of
+    /// that seat's relay for this session, where the prover opens its connection to the server.
+    pub(crate) relay: Option<std::net::SocketAddr>,
     /// Called after every phase (measurement: e.g. heap readings per phase).
     pub phase_hook: Option<Box<dyn FnMut(&Phase) + Send>>,
 }
@@ -54,7 +57,7 @@ impl Session {
             .zip(identities)
             .map(|(party, identity)| SessionParty::new(party, cfg, Arc::new(identity), roster.clone(), policy.clone()))
             .collect();
-        Ok(Self { parties, cfg, stats, phases: Vec::new(), last_errors: Vec::new(), remote: false, phase_hook: None })
+        Ok(Self { parties, cfg, stats, phases: Vec::new(), last_errors: Vec::new(), remote: false, relay: None, phase_hook: None })
     }
 
     /// Links, base OTs and preprocessing.
@@ -134,7 +137,15 @@ impl Session {
         roster: Vec<Vec<u8>>,
     ) -> Self {
         let parties = vec![SessionParty::new(party, cfg, identity, roster, policy)];
-        Self { parties, cfg, stats, phases: Vec::new(), last_errors: Vec::new(), remote: true, phase_hook: None }
+        Self { parties, cfg, stats, phases: Vec::new(), last_errors: Vec::new(), remote: true, relay: None, phase_hook: None }
+    }
+
+    /// Where the prover connects to reach the server: the relay of the remote seat that holds the
+    /// connection ([`Config::wire_seat`], [`crate::relay`]), or `None` to connect to the server
+    /// itself. A relay accepts one connection, from the prover's address, per session.
+    #[must_use]
+    pub fn server_address(&self) -> Option<std::net::SocketAddr> {
+        self.relay
     }
 
     #[must_use]

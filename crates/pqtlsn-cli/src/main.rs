@@ -83,7 +83,8 @@ enum Commands {
     /// Probe live TLS servers for pure MLKEM1024 and hybrid X25519MLKEM768 support, under each
     /// cipher suite.
     Probe { host_port: String },
-    /// Notarize one HTTPS GET with the prover and one notary running the TLS client in MPC.
+    /// Notarize one HTTPS GET (or a POST with `--data`) with the prover and one notary running
+    /// the TLS client in MPC.
     #[command(name = "notarize-2pc")]
     Notarize2pc {
         #[arg(long)]
@@ -116,6 +117,21 @@ enum Commands {
         /// this one.
         #[arg(long)]
         notary: Option<String>,
+        /// Send a POST whose body is this file (the request grammar fixes it with an exact
+        /// `Content-Length`). The `--header`s come first, so put the redacted one first.
+        #[arg(long)]
+        data: Option<String>,
+        /// Split the request at a client KeyUpdate (`pqtlsn_mpc::keyupdate`): the request line and
+        /// the header lines through the last redacted value are encrypted inside the
+        /// computation, the rest by the notary in the clear. The cost no longer grows with the body.
+        #[arg(long)]
+        key_update_split: bool,
+        /// The notary holds the TCP connection to the server (`pqtlsn_mpc::relay`): this prover
+        /// connects through the notary's relay, and the receipt says the notary saw exactly the
+        /// request records reach the server. With `--notary`, the notary must serve it
+        /// (`notary-serve --hold-connection`).
+        #[arg(long)]
+        notary_holds_connection: bool,
     },
     /// Serve as the notary of `notarize-2pc --notary`: one session per connection, in this
     /// process; verifies each server for the name the prover asks for against the web roots.
@@ -132,6 +148,11 @@ enum Commands {
         /// Stop after this many sessions.
         #[arg(long)]
         sessions: Option<usize>,
+        /// Hold the server connection for provers that ask (`notarize-2pc
+        /// --notary-holds-connection`): connect to the attested name at port 443 from this host and
+        /// relay the prover's connection through it. The server then sees this notary's address.
+        #[arg(long)]
+        hold_connection: bool,
     },
     /// Run a notary that can be left running, from a JSON configuration file the prover cannot
     /// influence: session cap and memory budget, deadlines, hello puzzle, served servers and
@@ -354,6 +375,15 @@ fn header_value_ranges(request: &[u8], names: &[String]) -> Vec<std::ops::Range<
     out
 }
 
+/// What is asked of the server and how the request is carried.
+#[derive(Default)]
+struct RequestOptions {
+    /// A POST body (else a GET).
+    data: Option<Vec<u8>>,
+    key_update_split: bool,
+    notary_holds_connection: bool,
+}
+
 /// Where the notary seats run.
 enum Remote<'a> {
     InProcess,
@@ -395,6 +425,7 @@ fn notarize(
     key_exchange: KeyExchange,
     committee: Option<&[usize]>,
     remote: Remote<'_>,
+    options: &RequestOptions,
     out: &str,
 ) -> Result<(), String> {
     let url = parse_https_url(url_text)?;
@@ -406,21 +437,48 @@ fn notarize(
         }
         KeyExchange::SplitHybrid => choose_group(&url, GroupChoice::Hybrid, suite_choice)?,
     };
-    let request = pqtlsn_tls::http::build_get_request(&url.host, &url.path, &headers).map_err(|e| e.to_string())?;
+    let request = match &options.data {
+        None => pqtlsn_tls::http::build_get_request(&url.host, &url.path, &headers),
+        Some(body) => pqtlsn_tls::http::build_post_request(&url.host, &url.path, &headers, body),
+    }
+    .map_err(|e| e.to_string())?;
     let private = header_value_ranges(&request, redact_headers);
     if private.len() != redact_headers.len() {
         return Err("every --redact-header must name a header given with --header".into());
     }
     let mode = if seats == 1 { Mode::TwoParty } else { Mode::Quorum { seats, threshold } };
     let mut cfg = Config::new(group, suite, mode);
+    // With a split, the computation encrypts only the part through the last private byte.
     cfg.max_request_len = request.len();
+    if options.key_update_split {
+        cfg.request_split = pqtlsn_mpc::keyupdate::RequestSplit::KeyUpdate { ask_server: false };
+        cfg.max_request_len = pqtlsn_mpc::keyupdate::split_point(&request, &private);
+    }
+    if options.notary_holds_connection {
+        if seats != 1 {
+            return Err("--notary-holds-connection is for the two-party mode".into());
+        }
+        cfg.wire_seat = Some(1);
+    }
     cfg.engine = engine;
     cfg.key_exchange = key_exchange;
     cfg.committee = committee.map(pqtlsn_mpc::session::Committee::new).transpose().map_err(|e| e.to_string())?;
     let started = std::time::Instant::now();
     let policy = FlightPolicy::web(url.host.clone(), now_unix());
+    let mut in_process_relay = None;
     let mut session = match remote {
-        Remote::InProcess => Session::new(cfg, policy).map_err(|e| e.to_string())?,
+        Remote::InProcess => {
+            let mut s = Session::new(cfg, policy).map_err(|e| e.to_string())?;
+            // The in-process notary's relay, on loopback, to its own connection to the server.
+            if cfg.wire_seat == Some(1) {
+                let front = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+                let at = front.local_addr().map_err(|e| e.to_string())?;
+                let (log, _relay) = pqtlsn_mpc::relay::spawn(front, format!("{}:{}", url.host, url.port)).map_err(|e| e.to_string())?;
+                s.parties[1].wire_log = Some(log);
+                in_process_relay = Some(at);
+            }
+            s
+        }
         Remote::Pair(addr) => {
             let link = std::net::TcpStream::connect(addr).map_err(|e| format!("notary {addr}: {e}"))?;
             let mut s = pqtlsn_mpc::remote::connect_prover(cfg, policy, link).map_err(|e| e.to_string())?;
@@ -440,8 +498,13 @@ fn notarize(
         pqtlsn_mpc::notarize_resumed(&mut session, &mut ticket, &mut open, &url.host, &request, &private, Timing::default())
     } else {
         // The server connection opens once the key share exists: a server drops a connection
-        // that stays silent through the MPC's key generation.
-        let mut open = || connect(&url.host, url.port).map_err(std::io::Error::other);
+        // that stays silent through the MPC's key generation. Through the notary's relay if it
+        // holds the connection.
+        let relay = session.server_address().or(in_process_relay);
+        let mut open = || match relay {
+            Some(at) => std::net::TcpStream::connect(at).and_then(|s| s.set_read_timeout(Some(Duration::from_secs(30))).map(|()| s)),
+            None => connect(&url.host, url.port).map_err(std::io::Error::other),
+        };
         pqtlsn_mpc::notarize::notarize_connecting(&mut session, &mut open, &url.host, &request, &private, Timing::default())
     }
     .map_err(|e| format!("{e}\n{}", session.report()))?;
@@ -509,7 +572,8 @@ fn read_seed(path: &str) -> Result<[u8; 32], String> {
 ///   "roots": "mozilla",
 ///   "max_sessions": 8, "memory_budget_mb": 6000,
 ///   "deadlines_s": { "hello": 20, "phase": 60, "idle": 60 },
-///   "limits": { "max_request_len": 16383, "puzzle_bits": 18, "provers": null, "split_hybrid": false },
+///   "limits": { "max_request_len": 16383, "puzzle_bits": 18, "provers": null, "split_hybrid": false,
+///               "hold_connection_port": null },
 ///   "log": "-" }
 /// ```
 ///
@@ -590,6 +654,12 @@ fn notary_daemon(path: &str) -> Result<(), String> {
         puzzle_bits: u8::try_from(num(&l, "puzzle_bits", 0)?).map_err(|_| bad("limits.puzzle_bits"))?,
         split_hybrid: l.get("split_hybrid").and_then(serde_json::Value::as_bool).unwrap_or(false),
         provers,
+        hold_connection: match l.get("hold_connection_port") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(v) => Some(pqtlsn_mpc::remote::Upstream::Port(
+                v.as_u64().and_then(|p| u16::try_from(p).ok()).ok_or_else(|| bad("limits.hold_connection_port"))?,
+            )),
+        },
         ..NotaryLimits::default()
     };
     let d = c.get("deadlines_s").cloned().unwrap_or_default();
@@ -651,7 +721,7 @@ fn notary_signer(socket: &str, seed_file: &str, journal: Option<&str>, servers: 
     serve_signer(&listener, &signer, &uids, 64).map_err(|e| e.to_string())
 }
 
-fn notary_serve(listen: &str, engines: &[EngineChoice], split_hybrid: bool, sessions: Option<usize>) -> Result<(), String> {
+fn notary_serve(listen: &str, engines: &[EngineChoice], split_hybrid: bool, hold_connection: bool, sessions: Option<usize>) -> Result<(), String> {
     use pqtlsn_mpc::remote::{serve_notary, NotaryConfig};
     let engines: Vec<Engine> =
         if engines.is_empty() { vec![Engine::Authenticated, Engine::Asymmetric] } else { engines.iter().map(|e| e.engine()).collect() };
@@ -661,7 +731,11 @@ fn notary_serve(listen: &str, engines: &[EngineChoice], split_hybrid: bool, sess
         policy: Box::new(|name| Some(FlightPolicy::web(name.to_string(), now_unix()))),
         engines,
         identity: std::sync::Arc::new(pqtlsn_crypto::mldsa::SigningKey::from_seed(&seed)),
-        limits: pqtlsn_mpc::remote::NotaryLimits { split_hybrid, ..Default::default() },
+        limits: pqtlsn_mpc::remote::NotaryLimits {
+            split_hybrid,
+            hold_connection: hold_connection.then_some(pqtlsn_mpc::remote::Upstream::Port(443)),
+            ..Default::default()
+        },
     };
     eprintln!("notary key (ML-DSA-87) sha3-256: {}", hex::encode(pqtlsn_crypto::keccak::sha3_256(&notary.public_key())));
     let listener = std::net::TcpListener::bind(listen).map_err(|e| e.to_string())?;
@@ -740,14 +814,37 @@ fn main() {
     let cli = Cli::parse();
     let result = match cli.command {
         Commands::Probe { host_port } => probe(&host_port),
-        Commands::NotaryServe { listen, engine, serve_split_hybrid, sessions } => notary_serve(&listen, &engine, serve_split_hybrid, sessions),
+        Commands::NotaryServe { listen, engine, serve_split_hybrid, sessions, hold_connection } => {
+            notary_serve(&listen, &engine, serve_split_hybrid, hold_connection, sessions)
+        }
         Commands::NotaryDaemon { config } => notary_daemon(&config),
         #[cfg(unix)]
         Commands::NotarySigner { socket, seed_file, journal, server, allow_uid } => {
             notary_signer(&socket, &seed_file, journal.as_deref(), server, &allow_uid)
         }
-        Commands::Notarize2pc { url, redact_header, headers, group, suite, disclose_response, engine, split_hybrid, notary, out } => {
+        Commands::Notarize2pc {
+            url,
+            redact_header,
+            headers,
+            group,
+            suite,
+            disclose_response,
+            engine,
+            split_hybrid,
+            notary,
+            out,
+            data,
+            key_update_split,
+            notary_holds_connection,
+        } => {
             let kx = if split_hybrid { KeyExchange::SplitHybrid } else { KeyExchange::Shared };
+            let data = match data.as_deref().map(std::fs::read).transpose() {
+                Ok(d) => d,
+                Err(e) => {
+                    eprintln!("error: --data: {e}");
+                    std::process::exit(1);
+                }
+            };
             notarize(
                 &url,
                 1,
@@ -761,6 +858,7 @@ fn main() {
                 kx,
                 None,
                 notary.as_deref().map_or(Remote::InProcess, Remote::Pair),
+                &RequestOptions { data, key_update_split, notary_holds_connection },
                 &out,
             )
         }
@@ -799,6 +897,7 @@ fn main() {
                     KeyExchange::Shared,
                     committee.as_deref(),
                     r.as_ref().map_or(Remote::InProcess, Remote::Quorum),
+                    &RequestOptions::default(),
                     &out,
                 ),
             }

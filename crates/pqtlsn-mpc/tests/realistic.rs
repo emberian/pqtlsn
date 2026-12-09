@@ -135,6 +135,52 @@ fn two_party_key_update_split_end_to_end() {
     }
 }
 
+/// The realistic case with the notary as another process would run it (sharing only sockets with
+/// the prover): the notary holds the server connection through its own relay
+/// (`NotaryLimits::hold_connection`, `Config::wire_seat`), the prover's configuration (split,
+/// wire seat) crosses the hello, and the request is split at a key update. The notary checks its
+/// log against everything the prover relays; the receipt says it saw exactly the request
+/// records reach the server.
+#[test]
+fn a_remote_notary_holding_the_connection_splits_the_request() {
+    use pqtlsn_mpc::remote::{connect_prover, serve_notary, NotaryConfig, NotaryLimits, Upstream};
+    let _g = serial();
+    let (req, cred) = request(10_000);
+    for engine in [Engine::Asymmetric, Engine::Authenticated] {
+        let (pki, policy) = test_pki();
+        let mut cfg = config(engine, RequestSplit::KeyUpdate { ask_server: true }, 200);
+        cfg.wire_seat = Some(1);
+        let (port, server) = common::server::serve_shaped(pki, cfg.group, cfg.suite, ServerFault::None, SHAPE);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let notary_policy = policy.clone();
+        let notary = NotaryConfig {
+            policy: Box::new(move |name| (name == common::HOST).then(|| notary_policy.clone())),
+            engines: vec![engine],
+            identity: std::sync::Arc::new(pqtlsn_crypto::mldsa::SigningKey::from_seed(&[9; 32])),
+            limits: NotaryLimits { hold_connection: Some(Upstream::Address(format!("127.0.0.1:{port}"))), ..NotaryLimits::default() },
+        };
+        let notary = std::thread::spawn(move || serve_notary(listener.accept().unwrap().0, &notary, |_| {}));
+        let mut s = connect_prover(cfg, policy, std::net::TcpStream::connect(addr).unwrap()).unwrap();
+        s.prepare().unwrap();
+        let relay = s.server_address().expect("the notary holding the connection names its relay");
+        let mut tcp = std::net::TcpStream::connect(relay).unwrap();
+        tcp.set_read_timeout(Some(std::time::Duration::from_secs(60))).unwrap();
+        let r = pqtlsn_mpc::notarize(&mut s, &mut tcp, common::HOST, &req, std::slice::from_ref(&cred), pqtlsn_mpc::Timing::default());
+        drop(tcp);
+        let seen = server.join().unwrap();
+        let n = r.unwrap();
+        check_exchange(&n, &seen, &req, &cred, &s.client_update_secret().unwrap());
+        let v = Receipt::new(&n, s.seat_keys(), true).verify().unwrap();
+        assert_eq!(v.request_binding, RequestBinding::Seat(1));
+        println!("{engine:?}, remote notary holding the connection, key-update split:\n{}", s.report());
+        drop(s);
+        let report = notary.join().unwrap().unwrap();
+        assert_eq!((report.cfg.wire_seat, report.cfg.request_split), (Some(1), RequestSplit::KeyUpdate { ask_server: true }));
+        assert!(report.signed.is_some());
+    }
+}
+
 /// In the quorum every seat would hold `CATS_1`: the seat holding the server connection could put
 /// another tail on the wire by itself (`the_wire_seat_of_a_quorum_can_replace_the_tail`). Refused
 /// at configuration unless that seat is named, and so trusted, for request binding.

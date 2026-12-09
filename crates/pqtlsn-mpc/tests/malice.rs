@@ -92,16 +92,16 @@ fn the_statement_names_the_request_template_and_the_context() {
 /// that has proved nothing (identities are trust-on-first-use) could ask for unsealed links, so
 /// that every MPC message and the notary's released share cross the network in the clear, or for
 /// a `max_request_len` of `u32::MAX`, which the notary would size its preprocessing (and build a
-/// request circuit) for. Each must be refused at the hello, before any work.
+/// request circuit) for. Each must be refused at the hello, before any work, with a verdict the
+/// prover reads and reports (not a reset).
 #[test]
 fn a_notary_refuses_an_unsealed_or_oversized_hello() {
-    use pqtlsn_mpc::remote::{serve_notary, NotaryConfig, NotaryLimits};
-    use std::io::{Read, Write};
-    fn block(s: &mut std::net::TcpStream, b: &[u8]) {
-        s.write_all(&(b.len() as u32).to_be_bytes()).unwrap();
-        s.write_all(b).unwrap();
-    }
-    for (seal, max_len) in [(false, 256u32), (true, u32::MAX)] {
+    use pqtlsn_mpc::remote::{connect_prover, serve_notary, NotaryConfig, NotaryLimits};
+    let (_, policy) = test_pki();
+    for (seal, max_len, why) in [
+        (false, 256, "the notary does not run unsealed links"),
+        (true, u32::MAX as usize, "the notary preprocesses fewer request bytes than the prover asked for"),
+    ] {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let notary = std::thread::spawn(move || {
@@ -112,29 +112,14 @@ fn a_notary_refuses_an_unsealed_or_oversized_hello() {
                 limits: NotaryLimits::default(),
             };
             let (stream, _) = listener.accept().unwrap();
-            serve_notary(stream, &notary, |_| {})
+            serve_notary(stream, &notary, |_| {}).err()
         });
-        let mut s = std::net::TcpStream::connect(addr).unwrap();
-        let mut cfg = vec![];
-        cfg.extend_from_slice(&NamedGroup::MlKem768.id().to_be_bytes());
-        cfg.extend_from_slice(&CipherSuite::ChaCha20Poly1305Sha256.id().to_be_bytes());
-        cfg.push(Engine::Asymmetric.id());
-        cfg.extend_from_slice(&max_len.to_be_bytes());
-        cfg.push(u8::from(seal));
-        cfg.extend_from_slice(&[0; 32]);
-        cfg.push(40);
-        block(&mut s, b"pqtlsn-remote-v1");
-        block(&mut s, &cfg);
-        block(&mut s, &pqtlsn_crypto::mldsa::SigningKey::from_seed(&[4; 32]).public_key());
-        block(&mut s, &[1; 32]);
-        block(&mut s, b"notary.test");
-        let mut len = [0u8; 4];
-        s.read_exact(&mut len).unwrap();
-        let mut verdict = vec![0; u32::from_be_bytes(len) as usize];
-        s.read_exact(&mut verdict).unwrap();
-        assert_ne!(verdict, b"ok", "seal {seal}, max_request_len {max_len}");
-        drop(s);
-        assert!(matches!(notary.join().unwrap(), Err(MpcError::Refused(_))));
+        let mut c = cfg(Engine::Asymmetric);
+        c.seal_links = seal;
+        c.max_request_len = max_len;
+        let prover = connect_prover(c, policy.clone(), std::net::TcpStream::connect(addr).unwrap()).err();
+        assert_eq!(prover, Some(MpcError::Refused(why)), "seal {seal}, max_request_len {max_len}");
+        assert_eq!(notary.join().unwrap(), Some(MpcError::Refused(why)));
     }
 }
 

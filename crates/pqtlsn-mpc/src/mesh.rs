@@ -31,7 +31,8 @@ use crate::error::{MpcError, Result};
 use crate::net::tcp_net;
 use crate::party::Party;
 use crate::remote::{
-    check_hello, decode_config, encode_config, read_block, seat_loop, write_block, NotaryConfig, NotaryReport, HELLO_CONTEXT, MAX_PUZZLE_BITS,
+    check_hello, decode_config, encode_config, open_relay, read_block, refusal_reason, refuse, relay_address, seat_loop, write_block, NotaryConfig,
+    NotaryReport, HELLO_CONTEXT, MAX_PUZZLE_BITS,
 };
 use crate::session::{Config, Mode, Phase, Session, SessionParty};
 use pqtlsn_crypto::keccak::sha3_256_parts;
@@ -136,8 +137,9 @@ pub fn connect_quorum(cfg: Config, policy: FlightPolicy, roster: &Roster) -> Res
         write_block(&mut s, &identity.public_key())?;
         write_block(&mut s, &nonce)?;
         write_block(&mut s, server_name.as_bytes())?;
-        if read_block(&mut s, 256)? != b"ok" {
-            return Err(MpcError::Refused("a seat does not serve this configuration"));
+        let verdict = read_block(&mut s, 256)?;
+        if verdict != b"ok" {
+            return Err(MpcError::Refused(refusal_reason(&verdict)));
         }
         nonces.extend(read_block(&mut s, 32)?);
         let b = *read_block(&mut s, 1)?.first().ok_or(MpcError::Malformed("quorum hello"))?;
@@ -158,10 +160,15 @@ pub fn connect_quorum(cfg: Config, policy: FlightPolicy, roster: &Roster) -> Res
         write_block(s, &solve_puzzle(&seat_puzzle(&sid, j + 1), bits[j]).to_le_bytes())?;
     }
     for s in &mut streams {
-        if read_block(s, 256)? != b"go" {
-            return Err(MpcError::Refused("a seat did not admit the session"));
+        let verdict = read_block(s, 256)?;
+        if verdict != b"go" {
+            return Err(MpcError::Refused(refusal_reason(&verdict)));
         }
     }
+    let wire_ip = match cfg.wire_seat {
+        Some(k) => Some(streams[k - 1].peer_addr().map_err(|_| MpcError::PeerAborted)?.ip()),
+        None => None,
+    };
     let mut links: Vec<Option<TcpStream>> = vec![None];
     links.extend(streams.into_iter().map(Some));
     let (mut net, stats) = tcp_net(0, links).map_err(|_| MpcError::PeerAborted)?;
@@ -170,7 +177,11 @@ pub fn connect_quorum(cfg: Config, policy: FlightPolicy, roster: &Roster) -> Res
     }
     let mut keys = vec![identity.public_key()];
     keys.extend(roster.seats.iter().map(|s| s.key.clone()));
-    Ok(Session::remote_prover(cfg, policy, Party::new(net, sid), stats, Arc::new(identity), keys))
+    let mut session = Session::remote_prover(cfg, policy, Party::new(net, sid), stats, Arc::new(identity), keys);
+    if let Some(ip) = wire_ip {
+        session.relay = relay_address(&mut session, ip)?;
+    }
+    Ok(session)
 }
 
 /// A seat's quorum configuration in a daemon: its roster and the sessions waiting for joins.
@@ -278,31 +289,34 @@ pub fn serve_seat(mut stream: TcpStream, notary: &NotaryConfig, daemon: &DaemonC
     let roster = &quorum.roster;
     let t = Some(daemon.deadlines.hello);
     stream.set_read_timeout(t).and_then(|()| stream.set_write_timeout(t)).map_err(|_| MpcError::PeerAborted)?;
-    if read_block(&mut stream, 64)? != MAGIC_QUORUM {
-        return Err(MpcError::Malformed("quorum hello"));
+    if read_block(&mut stream, 64).ok().as_deref() != Some(&MAGIC_QUORUM[..]) {
+        refuse(&mut stream, b"unknown hello");
+        return Err(MpcError::Refused(refusal_reason(b"unknown hello")));
     }
-    let cfg_bytes = read_block(&mut stream, 64)?;
+    let cfg_bytes = read_block(&mut stream, 128)?;
     let digest = read_block(&mut stream, 32)?;
     let j = usize::from(*read_block(&mut stream, 1)?.first().ok_or(MpcError::Malformed("quorum hello"))?);
     let prover_key = read_block(&mut stream, 4096)?;
     let prover_nonce = read_block(&mut stream, 32)?;
     let server_name = String::from_utf8(read_block(&mut stream, 255)?).map_err(|_| MpcError::Malformed("server name"))?;
     let n = roster.seats.len();
-    let mut cfg = decode_config(&cfg_bytes)?;
-    cfg.mode = roster.mode();
     let identity = notary.identity.clone();
-    let refusal: Option<(&[u8], &str)> = if digest != roster.digest() {
-        Some((b"other roster", "the prover named another roster"))
-    } else if j == 0 || j > n || roster.seats[j - 1].key != identity.public_key() {
-        Some((b"not this seat", "the prover named this seat at an index that is not its own"))
-    } else {
-        None
-    };
-    let policy = match refusal.map_or_else(|| check_hello(notary, &cfg, &prover_key, &server_name), Err) {
-        Ok(p) => p,
-        Err((verdict, why)) => {
-            write_block(&mut stream, verdict)?;
-            return Err(MpcError::Refused(why));
+    let checked = decode_config(&cfg_bytes).and_then(|cfg| {
+        if digest != roster.digest() {
+            Err(&b"other roster"[..])
+        } else if j == 0 || j > n || roster.seats[j - 1].key != identity.public_key() {
+            Err(&b"not this seat"[..])
+        } else if cfg.mode != roster.mode() {
+            Err(&b"other quorum"[..])
+        } else {
+            check_hello(notary, &cfg, j, &prover_key, &server_name).map(|p| (cfg, p))
+        }
+    });
+    let (cfg, policy) = match checked {
+        Ok(c) => c,
+        Err(verdict) => {
+            refuse(&mut stream, verdict);
+            return Err(MpcError::Refused(refusal_reason(verdict)));
         }
     };
     let nonce = Prg::from_os().seed();
@@ -313,26 +327,27 @@ pub fn serve_seat(mut stream: TcpStream, notary: &NotaryConfig, daemon: &DaemonC
     let sig = read_block(&mut stream, 8192)?;
     let solution = read_block(&mut stream, 8)?;
     if nonces.len() != 32 * n || nonces[32 * (j - 1)..32 * j] != nonce {
-        write_block(&mut stream, b"nonce missing")?;
+        refuse(&mut stream, b"nonce missing");
         return Err(MpcError::Cheat { check: crate::error::Check::Transcript, peer: Some(0) });
     }
     let sid = quorum_sid(&cfg_bytes, &roster.digest(), &prover_key, &prover_nonce, &nonces, &server_name);
     if !mldsa::verify(&prover_key, &sid, HELLO_CONTEXT, &sig) {
-        write_block(&mut stream, b"bad signature")?;
+        refuse(&mut stream, b"bad signature");
         return Err(MpcError::Cheat { check: crate::error::Check::Signature, peer: Some(0) });
     }
     let solution = u64::from_le_bytes(solution.as_slice().try_into().map_err(|_| MpcError::Malformed("puzzle solution"))?);
     if !puzzle_ok(&seat_puzzle(&sid, j), notary.limits.puzzle_bits, solution) {
-        write_block(&mut stream, b"puzzle unsolved")?;
-        return Err(MpcError::Refused("the prover did not solve the hello puzzle"));
+        refuse(&mut stream, b"puzzle unsolved");
+        return Err(MpcError::Refused(refusal_reason(b"puzzle unsolved")));
     }
     let _admitted = match daemon.admission.admit(crate::daemon::session_memory(&cfg)) {
         Ok(a) => a,
         Err(why) => {
-            write_block(&mut stream, b"busy")?;
+            refuse(&mut stream, b"busy");
             return Err(MpcError::Refused(why));
         }
     };
+    let (local, prover) = (stream.local_addr().map_err(|_| MpcError::PeerAborted)?.ip(), stream.peer_addr().map_err(|_| MpcError::PeerAborted)?.ip());
     // Register for the joins of the lower seats before anyone can dial.
     let (tx, rx): (Sender<(usize, TcpStream)>, Receiver<(usize, TcpStream)>) = channel();
     quorum.register(sid, tx)?;
@@ -369,7 +384,9 @@ pub fn serve_seat(mut stream: TcpStream, notary: &NotaryConfig, daemon: &DaemonC
     let mut keys = vec![prover_key];
     keys.extend(roster.seats.iter().map(|s| s.key.clone()));
     let mut sp = SessionParty::new(Party::new(net, sid), cfg, identity, keys, policy);
-    let phases = seat_loop(&mut sp, &stats, Some(daemon.deadlines), &mut hook)?;
+    let upstream = notary.limits.hold_connection.as_ref().map(|u| u.address(&server_name));
+    let mut relay = |sp: &mut SessionParty| open_relay(sp, upstream.as_deref(), local, prover);
+    let phases = seat_loop(&mut sp, &stats, Some(daemon.deadlines), &mut hook, &mut relay)?;
     Ok(NotaryReport { cfg, phases, signed: sp.signed_statement().map(<[u8]>::to_vec) })
 }
 
@@ -438,10 +455,7 @@ mod tests {
         let mut other = roster.clone();
         other.threshold = 3;
         let cfg = Config::new(NamedGroup::MlKem768, CipherSuite::ChaCha20Poly1305Sha256, other.mode());
-        assert_eq!(
-            connect_quorum(cfg, FlightPolicy::web("a.test", 0), &other).err(),
-            Some(MpcError::Refused("a seat does not serve this configuration"))
-        );
+        assert_eq!(connect_quorum(cfg, FlightPolicy::web("a.test", 0), &other).err(), Some(MpcError::Refused("the seat has another roster")));
     }
 
     /// A join that arrives before its session is admitted at this seat is held, and handed to

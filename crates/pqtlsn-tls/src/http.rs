@@ -17,27 +17,50 @@ fn reject_ctl(label: &str, value: &str) -> Result<()> {
 /// Build a strict HTTP/1.1 GET request. `headers` are `(name, value)`; the caller owns any cookie
 /// or authorization secrets they contain.
 pub fn build_get_request(host: &str, path: &str, headers: &[(String, String)]) -> Result<Vec<u8>> {
+    let mut out = request_line("GET", host, path)?;
+    out.extend_from_slice(format!("Host: {host}\r\nUser-Agent: pqtlsn/0.1\r\nAccept: */*\r\n").as_bytes());
+    push_headers(&mut out, headers)?;
+    out.extend_from_slice(b"Connection: close\r\n\r\n");
+    Ok(out)
+}
+
+/// Build a strict HTTP/1.1 POST request with `body` and its exact `Content-Length`. The caller's
+/// `headers` come right after the request line, so that with a key-update split
+/// (`pqtlsn_mpc::keyupdate`) only the request line and those lines are encrypted inside the
+/// computation when they hold the hidden values.
+pub fn build_post_request(host: &str, path: &str, headers: &[(String, String)], body: &[u8]) -> Result<Vec<u8>> {
+    let mut out = request_line("POST", host, path)?;
+    push_headers(&mut out, headers)?;
+    out.extend_from_slice(format!("Host: {host}\r\nUser-Agent: pqtlsn/0.1\r\nAccept: */*\r\nContent-Length: {}\r\n", body.len()).as_bytes());
+    out.extend_from_slice(b"Connection: close\r\n\r\n");
+    out.extend_from_slice(body);
+    Ok(out)
+}
+
+fn request_line(method: &str, host: &str, path: &str) -> Result<Vec<u8>> {
     reject_ctl("host", host)?;
     if path.is_empty() || !path.starts_with('/') {
         return http("HTTPS URL path must be absolute");
     }
     reject_ctl("path", path)?;
-    let mut out = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: pqtlsn/0.1\r\nAccept: */*\r\n").into_bytes();
+    Ok(format!("{method} {path} HTTP/1.1\r\n").into_bytes())
+}
+
+fn push_headers(out: &mut Vec<u8>, headers: &[(String, String)]) -> Result<()> {
     for (name, value) in headers {
         if name.is_empty() || !name.bytes().all(|b| matches!(b, b'!'..=b'~') && b != b':' && b != b' ') {
             return http("invalid HTTP header field name");
         }
         reject_ctl("HTTP header value", value)?;
-        if name.eq_ignore_ascii_case("host") {
-            return http("the Host header is set from the URL");
+        if ["host", "content-length", "connection", "transfer-encoding"].iter().any(|h| name.eq_ignore_ascii_case(h)) {
+            return http(format!("the {name} header is set by the request builder"));
         }
         out.extend_from_slice(name.as_bytes());
         out.extend_from_slice(b": ");
         out.extend_from_slice(value.as_bytes());
         out.extend_from_slice(b"\r\n");
     }
-    out.extend_from_slice(b"Connection: close\r\n\r\n");
-    Ok(out)
+    Ok(())
 }
 
 fn parse_content_length(headers: &[(String, Vec<u8>)]) -> Result<Option<usize>> {
@@ -184,6 +207,13 @@ mod tests {
         assert!(build_get_request("example.com", "/", &[("X".into(), "a\r\nY: b".into())]).is_err());
         assert!(build_get_request("example.com", "/", &[("Bad Name".into(), "v".into())]).is_err());
         assert!(build_get_request("example.com", "/", &[("host".into(), "evil.test".into())]).is_err());
+        let p = build_post_request("example.com", "/v1", &[("x-api-key".into(), "k".into())], b"{}").unwrap();
+        assert_eq!(
+            p,
+            b"POST /v1 HTTP/1.1\r\nx-api-key: k\r\nHost: example.com\r\nUser-Agent: pqtlsn/0.1\r\nAccept: */*\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+        );
+        assert!(crate::request::check_template(&crate::request::encode_template(&p, &[]), "example.com").is_ok());
+        assert!(build_post_request("example.com", "/", &[("Content-Length".into(), "9".into())], b"{}").is_err());
     }
     #[test]
     fn completeness_is_decided_by_the_framing() {
