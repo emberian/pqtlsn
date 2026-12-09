@@ -7,7 +7,8 @@
 //! Every account is a PDA of the program (`seeds` below plus a trailing bump byte), so a reader
 //! that checks the owner and the address knows the bytes came from the program.
 
-/// Seeds `["seats", creator, set_id (8, LE)]` of a seat set.
+/// Seeds `["seats", seats::digest]` of a seat set: its address is a function of its creator and
+/// what it was created with, so one address only ever means one set.
 pub const SEATS_SEED: &[u8] = b"seats";
 /// Seeds `["vault", seat_set]` of a seat set's DREGG token account (the seats' earned fees).
 pub const VAULT_SEED: &[u8] = b"vault";
@@ -36,27 +37,38 @@ fn u64_at(b: &[u8], at: usize) -> Option<u64> {
 
 /// A seat set: up to [`seats::MAX`] seats, each with its own Jorts Everyday80 key.
 ///
-/// Its creator closes it (`CloseSeatSet`; the set's and the vault's rent back to the creator) once
-/// nothing refers to it: no request names it that has not settled ([`seats::OPEN_REQUESTS`]) and no
-/// seat has unwithdrawn fees. A set made again at the same address then starts with none of the
-/// old one's history. A seat holds no stake: a Jorts leaf is kept from a second signature by the
-/// seat's journal and by [`seats::LEAVES`], which the program checks on every release.
+/// Its address is the PDA of [`seats::digest`]: its creator, the cluster's genesis, the threshold
+/// and every seat's owner, first key and first expiry. A consumer that pins a set's address pins
+/// those. Later keys come only from the seats themselves (`RotateSeatRoot`, signed by the seat's
+/// current key).
+///
+/// Its creator closes it (`CloseSeatSet`; the vault's rent and the set's, less a tombstone's, back
+/// to the creator) once nothing refers to it: no request names it that has not settled
+/// ([`seats::OPEN_REQUESTS`]) and no seat has unwithdrawn fees. What stays at the address is
+/// [`seats::CLOSED_MAGIC`] alone, so the address cannot be created again, not even with the same
+/// contents (which would bring back keys its seats had rotated away from). A seat holds no stake:
+/// a Jorts leaf is kept from a second signature by the seat's journal and by [`seats::LEAVES`],
+/// which the program checks on every release.
 pub mod seats {
-    pub const MAGIC: [u8; 8] = *b"PQSLSTS4";
+    pub const MAGIC: [u8; 8] = *b"PQSLSTS5";
+    /// All a closed set's account holds, for good: its address is never a set again.
+    pub const CLOSED_MAGIC: [u8; 8] = *b"PQSLSTSX";
+    pub const CLOSED_LEN: usize = 8;
     /// Every seat computes with the prover and at most five parties compute, so a set has at most
     /// four seats ([`crate::statement::MAX_SEATS`]).
     pub const MAX: usize = crate::statement::MAX_SEATS as usize;
     pub const CREATOR: usize = 8; // 32
-    pub const SET_ID: usize = 40; // u64
+    /// [`digest`] of what the set was created with: the seed of its address.
+    pub const DIGEST: usize = 40; // 32
     /// The cluster's genesis hash, which every statement must carry.
-    pub const GENESIS: usize = 48; // 32
-    pub const N: usize = 80; // u8
-    pub const T: usize = 81; // u8
-    pub const BUMP: usize = 82; // u8
-    pub const VAULT_BUMP: usize = 83; // u8
+    pub const GENESIS: usize = 72; // 32
+    pub const N: usize = 104; // u8
+    pub const T: usize = 105; // u8
+    pub const BUMP: usize = 106; // u8
+    pub const VAULT_BUMP: usize = 107; // u8
     /// Requests created naming this set and not yet settled.
-    pub const OPEN_REQUESTS: usize = 84; // u32
-    pub const SEAT0: usize = 88;
+    pub const OPEN_REQUESTS: usize = 108; // u32
+    pub const SEAT0: usize = 112;
 
     /// One seat's record, at `SEAT0 + k * SEAT_LEN`.
     pub const OWNER: usize = 0; // 32: the Solana key that withdraws the seat's fees
@@ -77,6 +89,24 @@ pub mod seats {
     #[must_use]
     pub const fn seat(k: usize) -> usize {
         SEAT0 + k * SEAT_LEN
+    }
+
+    /// Domain of [`digest`].
+    pub const DIGEST_DOMAIN: &[u8] = b"sol-pqtlsn/seats/v1";
+    /// One seat as `CreateSeatSet` carries it and [`digest`] hashes it: owner (32), pk_seed (20),
+    /// pk_root (20), expiry slot (8, LE).
+    pub const ROW_LEN: usize = 80;
+
+    /// `Keccak-256(domain || creator || genesis || t || n || rows)`, `rows` being the `n` seats
+    /// of [`ROW_LEN`] bytes each, in seat order: the seed of the set's address. `None` unless
+    /// `rows` is whole rows.
+    #[must_use]
+    pub fn digest<H: crate::Keccak>(h: &H, creator: &[u8; 32], genesis: &[u8; 32], t: u8, rows: &[u8]) -> Option<[u8; 32]> {
+        if !rows.len().is_multiple_of(ROW_LEN) || rows.len() / ROW_LEN > MAX {
+            return None;
+        }
+        let n = (rows.len() / ROW_LEN) as u8;
+        Some(h.hashv(&[DIGEST_DOMAIN, creator, genesis, &[t, n], rows]))
     }
 }
 

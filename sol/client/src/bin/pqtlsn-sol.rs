@@ -7,7 +7,7 @@
 //! stored commitment (`pqtlsn_sol_wire::release::SeatRelease`); the seat posts it itself.
 //!
 //! ```text
-//! pqtlsn-sol create-seat-set --rpc URL --program ID --keypair FILE --set-id N --threshold T --seats OWNER:PKHEX,..
+//! pqtlsn-sol create-seat-set --rpc URL --program ID --keypair FILE --threshold T --seats OWNER:PKHEX,..
 //!                            [--expiry-slots N] [--genesis HEX]
 //! pqtlsn-sol create-request  --rpc URL --program ID --keypair FILE --token ADDR --seat-set ADDR --name HOST --spki HEX
 //!                            --url URL --pointer /a/b (--template-file FILE | --self --template HEX)
@@ -314,10 +314,10 @@ fn create_seat_set(a: &Args) -> Res<()> {
         let pk: [u8; 40] = unhex(pk).and_then(|v| v.try_into().ok()).ok_or("a Jorts public key is 40 bytes of hex")?;
         seats.push((owner.parse().map_err(|_| "seat owner: not an address")?, pk, expiry));
     }
-    let id = a.num("set-id", 1)?;
     let t = u8::try_from(a.num("threshold", 0)?).ok().filter(|t| *t > 0).ok_or("--threshold: the seats a release needs, 1 or more")?;
-    c.send("create_seat_set", &[c.ix.create_seat_set(c.payer.pubkey(), id, &genesis, t, &seats)], "confirmed")?;
-    println!("seat set {} ({} seats, threshold {t}, genesis {})", c.ix.pdas.seat_set(&c.payer.pubkey(), id), seats.len(), hex(&genesis));
+    c.send("create_seat_set", &[c.ix.create_seat_set(c.payer.pubkey(), &genesis, t, &seats)], "confirmed")?;
+    let set = c.ix.pdas.seat_set(&c.payer.pubkey(), &genesis, t, &seats);
+    println!("seat set {set} ({} seats, threshold {t}, genesis {})", seats.len(), hex(&genesis));
     Ok(())
 }
 
@@ -589,10 +589,9 @@ fn demo(a: &Args) -> Res<()> {
     eprintln!("generating three Jorts Everyday80 seat keys (about a million Keccak calls each)...");
     let keys: Vec<JortsKey> = (0..3u8).map(|i| JortsKey::generate([i + 1; 32], [0x40 + i; 20])).collect();
     let (slot, unix) = c.rpc.clock()?;
-    let set_id = slot;
     let seats: Vec<(Address, [u8; 40], u64)> = keys.iter().map(|k| (me, k.public_key(), slot + 1_000_000)).collect();
-    c.send("create_seat_set", &[c.ix.create_seat_set(me, set_id, &genesis, 2, &seats)], "confirmed")?;
-    let set = c.ix.pdas.seat_set(&me, set_id);
+    c.send("create_seat_set", &[c.ix.create_seat_set(me, &genesis, 2, &seats)], "confirmed")?;
+    let set = c.ix.pdas.seat_set(&me, &genesis, 2, &seats);
     let q = Query::json(b"application/json", &[Seg::Key(b"data"), Seg::Key(b"price")], TYPE_NUMBER, 1 << 20, true).unwrap();
     let nonce = slot;
     let template = [0x7e; 32];

@@ -14,7 +14,7 @@ The seat set and the request are PDAs of the program and open with an 8-byte mag
 
 | account | magic | seeds |
 |---|---|---|
-| seat set | `PQSLSTS4` | `["seats", creator, set_id (u64)]` |
+| seat set | `PQSLSTS5` (closed: `PQSLSTSX`, 8 bytes, for good) | `["seats", seats::digest(creator, genesis, t, rows)]` |
 | seat set vault (Token-2022 account) | — | `["vault", seat_set]` |
 | request | `PQSLREQ6` | `["request", requester, nonce (u64)]` |
 | request escrow (Token-2022 account) | — | `["escrow", request]` |
@@ -28,16 +28,16 @@ The seat set and the request are PDAs of the program and open with an 8-byte mag
 |---:|---:|---|---|
 | 0 | 8 | `MAGIC` | 8 |
 | 8 | 32 | `CREATOR` | 32 |
-| 40 | 8 | `SET_ID` | u64 |
-| 48 | 32 | `GENESIS` | 32 |
-| 80 | 1 | `N` | u8 |
-| 81 | 1 | `T` | u8 |
-| 82 | 1 | `BUMP` | u8 |
-| 83 | 1 | `VAULT_BUMP` | u8 |
-| 84 | 4 | `OPEN_REQUESTS` | u32 |
-| 88 | 880 | `SEAT0 (seat records)` | MAX x SEAT_LEN |
+| 40 | 32 | `DIGEST` | 32 |
+| 72 | 32 | `GENESIS` | 32 |
+| 104 | 1 | `N` | u8 |
+| 105 | 1 | `T` | u8 |
+| 106 | 1 | `BUMP` | u8 |
+| 107 | 1 | `VAULT_BUMP` | u8 |
+| 108 | 4 | `OPEN_REQUESTS` | u32 |
+| 112 | 880 | `SEAT0 (seat records)` | MAX x SEAT_LEN |
 
-Length: 968 bytes.
+Length: 992 bytes.
 
 ### Seat record (at `SEAT0 + k * SEAT_LEN`)
 
@@ -196,7 +196,6 @@ The first data byte is the tag. Account lists are in the doc comment of each tag
 
 | instruction | tag |
 |---|---:|
-| `CREATE_SEAT_SET` | 3 |
 | `ROTATE_SEAT_ROOT` | 4 |
 | `CREATE_REQUEST` | 6 |
 | `CLAIM` | 7 |
@@ -212,6 +211,7 @@ The first data byte is the tag. Account lists are in the doc comment of each tag
 | `SEAL` | 24 |
 | `OPEN` | 25 |
 | `CLOSE_BUFFER` | 26 |
+| `CREATE_SEAT_SET` | 27 |
 
 ### `COMMIT` data
 

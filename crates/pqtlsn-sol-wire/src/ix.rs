@@ -12,11 +12,13 @@ use crate::statement::STATEMENT_LEN;
 // sets, and the program computes the server's id from the name and key the request names. Tags 5,
 // 14, 15, 18, 20 and 22 (stake, slashing, the logs of rotated-out keys) are retired: a seat holds
 // no stake, and a Jorts leaf is kept from a second signature by the seat's journal and the seat
-// set's leaf bitmap.
+// set's leaf bitmap. Tag 3 (a seat set at an address of the creator's choosing) is retired: a set's
+// address is now its contents' digest.
 
 /// `[creator s w, seat_set w, vault w, mint, token_program, system]`
-/// `set_id u64, genesis (32), t u8, n u8, n x (owner (32), pk_seed (20), pk_root (20), expiry_slot u64)`.
-pub const CREATE_SEAT_SET: u8 = 3;
+/// `genesis (32), t u8, n u8, n x (owner (32), pk_seed (20), pk_root (20), expiry_slot u64)`: the
+/// set at the PDA of [`crate::account::seats::digest`] of the creator and these bytes.
+pub const CREATE_SEAT_SET: u8 = 27;
 /// `[seat_set w]` `seat u8, new_pk_seed (20), new_pk_root (20), new_expiry_slot u64, sig (868)`;
 /// anyone posts it, the signature is by the seat's current (unexpired) key, with a leaf that
 /// signed no release, over [`Rotation::digest`].
@@ -65,7 +67,8 @@ pub const WITHDRAW_EARNED: u8 = 16;
 pub const EXPIRE_SEAT: u8 = 17;
 /// `[creator s w, seat_set w, vault w, creator_token w, mint, token_program]`: the creator closes
 /// a seat set nothing refers to (see [`crate::account::seats`]); what the vault still holds goes
-/// to `creator_token`, the rent of the set and the vault to the creator.
+/// to `creator_token`, the vault's rent and the set's (less [`crate::account::seats::CLOSED_LEN`]
+/// bytes' worth, the tombstone left at the address) to the creator.
 pub const CLOSE_SEAT_SET: u8 = 19;
 
 /// `[submitter s, request, buffer w]` `offset u32, bytes`: the submitter writes `bytes` into the

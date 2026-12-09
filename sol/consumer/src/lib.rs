@@ -47,7 +47,10 @@ pub mod layout {
     pub const PRICE_MICRO: usize = 184; // u64
     pub const PRICE_DATE: usize = 192; // u64, the server's Date
     pub const PRICE_SLOT: usize = 200; // u64
-    /// The seat set this consumer trusts.
+    /// The seat set this consumer trusts. Its address is the digest of its creator, genesis,
+    /// threshold and seats' owners, first keys and expiries
+    /// (`pqtlsn_sol_wire::account::seats::digest`), and a closed set leaves a tombstone: this
+    /// address never names another set.
     pub const SEAT_SET: usize = 208; // 32
     pub const SPKI: usize = 240; // 32
     pub const NAME_LEN: usize = 272; // u8

@@ -189,12 +189,14 @@ fn accounts(out: &mut String) {
         "## Accounts\n\nThe seat set and the request are PDAs of the program and open with an 8-byte magic whose last character is the \
          layout's version: a reader compares all eight bytes and refuses anything else. Integers are little-endian.\n\n\
          | account | magic | seeds |\n|---|---|---|\n\
-         | seat set | `{}` | `[\"{}\", creator, set_id (u64)]` |\n\
+         | seat set | `{}` (closed: `{}`, {} bytes, for good) | `[\"{}\", seats::digest(creator, genesis, t, rows)]` |\n\
          | seat set vault (Token-2022 account) | — | `[\"{}\", seat_set]` |\n\
          | request | `{}` | `[\"{}\", requester, nonce (u64)]` |\n\
          | request escrow (Token-2022 account) | — | `[\"{}\", request]` |\n\
          | response buffer: a {}-byte head (the request's address), then the response records as the wire carried them | — | an account the submitter creates at `Commit`, named in `request::BUFFER` |\n",
         String::from_utf8_lossy(&st::MAGIC),
+        String::from_utf8_lossy(&st::CLOSED_MAGIC),
+        st::CLOSED_LEN,
         String::from_utf8_lossy(pqtlsn_sol_wire::account::SEATS_SEED),
         String::from_utf8_lossy(pqtlsn_sol_wire::account::VAULT_SEED),
         String::from_utf8_lossy(&rq::MAGIC),
@@ -210,7 +212,7 @@ fn accounts(out: &mut String) {
         vec![
             f("MAGIC", 0, 8, "8"),
             f("CREATOR", st::CREATOR, 32, "32"),
-            f("SET_ID", st::SET_ID, 8, "u64"),
+            f("DIGEST", st::DIGEST, 32, "32"),
             f("GENESIS", st::GENESIS, 32, "32"),
             f("N", st::N, 1, "u8"),
             f("T", st::T, 1, "u8"),

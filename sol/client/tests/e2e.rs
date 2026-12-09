@@ -53,6 +53,11 @@ const fn tx_fee(signatures: u64) -> u64 {
     5_000 * signatures
 }
 
+/// The three seats of [`World::new`]'s set, threshold 2.
+fn default_seats(owners: &[Keypair; 3]) -> Vec<(Address, [u8; 40], u64)> {
+    (0..3).map(|k| (owners[k].pubkey(), seat_keys()[k].public_key(), SEAT_EXPIRY)).collect()
+}
+
 fn seat_keys() -> &'static [JortsKey; 3] {
     static K: OnceLock<[JortsKey; 3]> = OnceLock::new();
     K.get_or_init(|| core::array::from_fn(|i| JortsKey::generate([i as u8 + 1; 32], [0x40 + i as u8; 20])))
@@ -133,7 +138,7 @@ impl World {
         let opener_token = token_acct(&mut svm, &payer.pubkey(), 100_000_000);
         let ix = Ix::new(program);
         let server_id = digest::server_id(&Keccak256, SERVER_NAME, &SPKI).unwrap();
-        let set = ix.pdas.seat_set(&payer.pubkey(), 1);
+        let set = ix.pdas.seat_set(&payer.pubkey(), &GENESIS, 2, &default_seats(&seat_owners));
         World {
             svm,
             program,
@@ -156,8 +161,8 @@ impl World {
     fn new() -> Self {
         let mut w = Self::bare();
         let p = w.payer.pubkey();
-        let seats: Vec<(Address, [u8; 40], u64)> = (0..3).map(|k| (w.seat_owners[k].pubkey(), seat_keys()[k].public_key(), SEAT_EXPIRY)).collect();
-        w.send("create_seat_set", &[w.ix.create_seat_set(p, 1, &GENESIS, 2, &seats)], &[]).unwrap();
+        let seats = default_seats(&w.seat_owners);
+        w.send("create_seat_set", &[w.ix.create_seat_set(p, &GENESIS, 2, &seats)], &[]).unwrap();
         w
     }
 
@@ -1028,8 +1033,8 @@ fn records_sealed_under_what_a_seat_holds_do_not_fulfil() {
     let mut w = World::new();
     let p = w.payer.pubkey();
     let one = [(w.seat_owners[0].pubkey(), seat_keys()[0].public_key(), SEAT_EXPIRY)];
-    w.send("create_seat_set", &[w.ix.create_seat_set(p, 3, &GENESIS, 1, &one)], &[]).unwrap();
-    w.set = w.ix.pdas.seat_set(&p, 3);
+    w.send("create_seat_set", &[w.ix.create_seat_set(p, &GENESIS, 1, &one)], &[]).unwrap();
+    w.set = w.ix.pdas.seat_set(&p, &GENESIS, 1, &one);
     let sats = [0x4a; 32];
     let honest = canned::records(&canned::Spec::new(&http("{\"data\":{\"price\":2}}")), &sats);
     let session = |w: &World, req: Address, records: Vec<Vec<u8>>| {
@@ -1168,8 +1173,8 @@ fn the_asymmetric_engine_is_accepted_and_forges_nothing() {
     // The asymmetric engine is a prover and one notary: a one-seat set, threshold 1.
     let p = w.payer.pubkey();
     let one = [(w.seat_owners[0].pubkey(), seat_keys()[0].public_key(), SEAT_EXPIRY)];
-    w.send("create_seat_set", &[w.ix.create_seat_set(p, 2, &GENESIS, 1, &one)], &[]).unwrap();
-    w.set = w.ix.pdas.seat_set(&p, 2);
+    w.send("create_seat_set", &[w.ix.create_seat_set(p, &GENESIS, 1, &one)], &[]).unwrap();
+    w.set = w.ix.pdas.seat_set(&p, &GENESIS, 1, &one);
     let spec = canned::Spec::new(&http("{\"data\":{\"price\":2}}"));
     let sats = [0x49; 32];
     let session = |w: &World, req: Address| {
@@ -1620,8 +1625,11 @@ fn seat_sets_close_when_unused_and_return_their_rent() {
     let before = w.lamports(&creator);
     close_set(&mut w).unwrap();
     assert_eq!(w.balance(&creator_token), 5);
-    assert_eq!(w.lamports(&w.set), 0);
-    assert_eq!(w.lamports(&creator) + tx_fee(1), before + rent);
+    // The set leaves a tombstone (its address is never a set again); the rest comes back.
+    let tomb = w.lamports(&w.set);
+    assert_eq!(w.data(&w.set), pqtlsn_sol_wire::account::seats::CLOSED_MAGIC);
+    assert_eq!(w.lamports(&vault), 0);
+    assert_eq!(w.lamports(&creator) + tx_fee(1), before + rent - tomb);
 }
 
 /// Design row 5 (mode A, D4): a requester that is its own prover creates its request claimed by
@@ -1707,4 +1715,44 @@ fn template_bytes_are_stored_under_the_digest_the_program_recomputes() {
     assert_eq!(rq::template_bytes(&d), Some(&tpl[..]));
     assert_eq!(d[rq::TEMPLATE..rq::TEMPLATE + 32], digest::template_digest(&Keccak256, &tpl));
     assert_eq!(d.len(), pqtlsn_sol_program::tail::LEN + tpl.len(), "the account carries the bytes at its end");
+}
+
+/// A seat set's address names its contents (public-data incentives study, 4.4): a creator that
+/// closes an idle set cannot put other keys behind the address a consumer pinned, nor bring the
+/// same contents back (which would undo its seats' rotations).
+#[test]
+fn a_closed_seat_set_cannot_come_back_at_its_address_with_other_keys() {
+    use pqtlsn_sol_wire::account::seats as st;
+    let mut w = World::new();
+    let creator = w.payer.pubkey();
+    let creator_token = token_acct(&mut w.svm, &creator, 0);
+    let pinned = w.set;
+    let seats = default_seats(&w.seat_owners);
+    let vault = w.ix.pdas.vault(&pinned);
+    let rent = w.lamports(&pinned) + w.lamports(&vault);
+    let before = w.lamports(&creator);
+    w.send("close_seat_set", &[w.ix.close_seat_set(creator, pinned, creator_token)], &[]).unwrap();
+    // A tombstone stays: the magic alone, its rent kept, the rest back to the creator.
+    assert_eq!(w.data(&pinned), st::CLOSED_MAGIC);
+    let tomb = w.lamports(&pinned);
+    assert!(tomb > 0 && w.lamports(&vault) == 0);
+    assert_eq!(w.lamports(&creator) + tx_fee(1), before + rent - tomb);
+    // The creator's own key, one seat, threshold 1: another address, never the pinned one.
+    let own = JortsKey::generate([0xee; 32], [0xef; 20]);
+    let one = [(creator, own.public_key(), SEAT_EXPIRY)];
+    assert_ne!(w.ix.pdas.seat_set(&creator, &GENESIS, 1, &one), pinned);
+    w.send("create_seat_set", &[w.ix.create_seat_set(creator, &GENESIS, 1, &one)], &[]).unwrap();
+    // The creator's key under the pinned address, through the new tag or the retired one: refused.
+    let mut forged = w.ix.create_seat_set(creator, &GENESIS, 1, &one);
+    forged.accounts[1].pubkey = pinned;
+    forged.accounts[2].pubkey = vault;
+    assert!(w.send("forged_address", &[forged.clone()], &[]).is_err());
+    let mut old = forged;
+    old.data = [&[3u8][..], &1u64.to_le_bytes(), &old.data[1..]].concat();
+    assert!(w.send("retired_tag", &[old], &[]).is_err());
+    // The same contents again: the address is taken by the tombstone.
+    assert!(w.send("same_contents", &[w.ix.create_seat_set(creator, &GENESIS, 2, &seats)], &[]).is_err());
+    assert_eq!(w.data(&pinned), st::CLOSED_MAGIC);
+    // A request naming the closed set is refused.
+    assert!(w.create_self(92, &price_query()).is_err());
 }

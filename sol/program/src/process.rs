@@ -5,6 +5,7 @@ use crate::chain::{self, SolKeccak, SolSha};
 use crate::open::{OpenState, Outcome, Progress, StreamError};
 use crate::tail;
 use pinocchio::sysvars::{rent::Rent, Sysvar};
+use pinocchio::Resize;
 use pinocchio::{
     cpi::{Seed, Signer},
     error::ProgramError,
@@ -198,22 +199,26 @@ fn count(d: &mut [u8], at: usize, up: bool) -> ProgramResult {
 
 fn create_seat_set(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     let [creator, set, vault, mint, token, _system] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
-    let set_id = ix_arr::<8>(d, 0)?;
-    let genesis: [u8; 32] = ix_arr(d, 8)?;
-    let t = *d.get(40).ok_or(BAD)?;
-    let n = *d.get(41).ok_or(BAD)?;
-    if n == 0 || usize::from(n) > st::MAX || t == 0 || t > n || d.len() != 42 + 80 * usize::from(n) {
+    let genesis: [u8; 32] = ix_arr(d, 0)?;
+    let t = *d.get(32).ok_or(BAD)?;
+    let n = *d.get(33).ok_or(BAD)?;
+    if n == 0 || usize::from(n) > st::MAX || t == 0 || t > n || d.len() != 34 + st::ROW_LEN * usize::from(n) {
         return Err(BAD);
     }
+    let rows = &d[34..];
     chain::dregg_decimals(mint)?;
-    let bump = create_pda(id, creator, set, &[SEATS_SEED, creator.address().as_ref(), &set_id], st::LEN, id)?;
+    // The address is the digest of everything the set is created with: a set closed and made
+    // again with other keys or owners lands elsewhere, and a closed set's tombstone keeps even
+    // the same contents from coming back.
+    let digest = st::digest(&SolKeccak, creator.address().as_array(), &genesis, t, rows).ok_or(BAD)?;
+    let bump = create_pda(id, creator, set, &[SEATS_SEED, &digest], st::LEN, id)?;
     let vault_bump = create_pda(id, creator, vault, &[VAULT_SEED, set.address().as_ref()], chain::TOKEN_ACCOUNT_LEN, &chain::TOKEN_2022)?;
     chain::init_token_account(token, vault, mint, set.address())?;
     let set_addr = Address::new_from_array(*set.address().as_array());
     let mut s = set.try_borrow_mut()?;
     s[..8].copy_from_slice(&st::MAGIC);
     s[st::CREATOR..st::CREATOR + 32].copy_from_slice(creator.address().as_ref());
-    s[st::SET_ID..st::SET_ID + 8].copy_from_slice(&set_id);
+    s[st::DIGEST..st::DIGEST + 32].copy_from_slice(&digest);
     s[st::GENESIS..st::GENESIS + 32].copy_from_slice(&genesis);
     s[st::N] = n;
     s[st::T] = t;
@@ -221,7 +226,7 @@ fn create_seat_set(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResu
     s[st::VAULT_BUMP] = vault_bump;
     let (slot, _) = chain::clock()?;
     for k in 0..usize::from(n) {
-        let src = &d[42 + 80 * k..42 + 80 * (k + 1)];
+        let src = &rows[st::ROW_LEN * k..st::ROW_LEN * (k + 1)];
         let at = st::seat(k);
         let expiry = u64::from_le_bytes(ix_arr(src, 72)?);
         if expiry <= slot {
@@ -329,9 +334,8 @@ fn rotate_seat_root(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramRes
     seat_event(event::ROTATE, &Address::new_from_array(set_addr), &s, k)
 }
 
-fn seat_set_signer<'a>(s: &[u8], bump: &'a [u8; 1], creator: &'a [u8; 32], set_id: &'a [u8; 8]) -> [Seed<'a>; 4] {
-    let _ = s;
-    [Seed::from(SEATS_SEED), Seed::from(creator), Seed::from(set_id), Seed::from(bump)]
+fn seat_set_signer<'a>(bump: &'a [u8; 1], digest: &'a [u8; 32]) -> [Seed<'a>; 3] {
+    [Seed::from(SEATS_SEED), Seed::from(digest), Seed::from(bump)]
 }
 
 fn check_vault(id: &Address, set: &AccountView, vault: &AccountView) -> ProgramResult {
@@ -353,11 +357,11 @@ fn pay_from_vault(
     amount: u64,
     dec: u8,
 ) -> ProgramResult {
-    let (creator, set_id, bump) = {
+    let (digest, bump) = {
         let s = set.try_borrow()?;
-        (arr::<32>(&s, st::CREATOR)?, arr::<8>(&s, st::SET_ID)?, [s[st::BUMP]])
+        (arr::<32>(&s, st::DIGEST)?, [s[st::BUMP]])
     };
-    let seeds = seat_set_signer(&[], &bump, &creator, &set_id);
+    let seeds = seat_set_signer(&bump, &digest);
     chain::transfer(token, vault, mint, to, set, amount, dec, &[Signer::from(&seeds)])
 }
 
@@ -1142,8 +1146,9 @@ fn close_request(id: &Address, a: &mut [AccountView], _d: &[u8]) -> ProgramResul
 // Closing what is no longer used: rent back to whoever paid it.
 
 /// The creator closes a seat set nothing refers to: no unsettled request and no seat with fees
-/// left in the vault. What the vault still holds
-/// (tokens anyone sent it) goes to the creator's token account.
+/// left in the vault. What the vault still holds (tokens anyone sent it) goes to the creator's
+/// token account; the set's account shrinks to the [`st::CLOSED_MAGIC`] tombstone, the rest of its
+/// rent and the vault's back to the creator.
 fn close_seat_set(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     let [creator, set, vault, creator_token, mint, token] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
     signer(creator)?;
@@ -1153,7 +1158,7 @@ fn close_seat_set(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResul
     check(set, id, st::LEN, &st::MAGIC)?;
     check_vault(id, set, vault)?;
     let dec = chain::dregg_decimals(mint)?;
-    let (set_id, bump) = {
+    let (digest, bump) = {
         let s = set.try_borrow()?;
         if s[st::CREATOR..st::CREATOR + 32] != *creator.address().as_array() {
             return Err(SIGNER);
@@ -1166,15 +1171,22 @@ fn close_seat_set(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResul
                 return Err(e(err::IN_USE));
             }
         }
-        (arr::<8>(&s, st::SET_ID)?, [s[st::BUMP]])
+        (arr::<32>(&s, st::DIGEST)?, [s[st::BUMP]])
     };
     let creator_key = *creator.address().as_array();
-    let seeds = seat_set_signer(&[], &bump, &creator_key, &set_id);
+    let seeds = seat_set_signer(&bump, &digest);
     let residue = rd_u64(&vault.try_borrow()?, 64)?;
     if residue > 0 {
         chain::check_token_account(creator_token, &creator_key)?;
         chain::transfer(token, vault, mint, creator_token, set, residue, dec, &[Signer::from(&seeds)])?;
     }
     chain::close_token_account(token, vault, creator, set, &[Signer::from(&seeds)])?;
-    close_into(set, creator)
+    // A tombstone, not a close: the address stays taken, so no set is ever made at it again.
+    set.resize(st::CLOSED_LEN)?;
+    set.try_borrow_mut()?.copy_from_slice(&st::CLOSED_MAGIC);
+    let keep = Rent::get()?.try_minimum_balance(st::CLOSED_LEN)?;
+    let back = set.lamports().checked_sub(keep).ok_or(STATE)?;
+    set.set_lamports(keep);
+    creator.set_lamports(creator.lamports().checked_add(back).ok_or(ProgramError::ArithmeticOverflow)?);
+    Ok(())
 }

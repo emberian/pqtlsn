@@ -288,7 +288,7 @@ prover) and a seat fee for every seat of the set. There is no configuration acco
 burn and no treasury: fees go to the parties that do the work. No escrowed amount moves from one party to
 another unless only that party's deviation reaches the outcome. Every account's rent goes back to whoever paid it when
 the account is closed: a settled request by its requester (a consumer program by CPI) once its response buffer
-went back to the prover (`CloseBuffer`, anyone), a seat set nothing refers to by its creator. Every whole HTTP response pays the prover and returns its bond: an HTTP error status,
+went back to the prover (`CloseBuffer`, anyone), a seat set nothing refers to by its creator (less an 8-byte tombstone that keeps its address from ever naming another set: a set's address is the digest of its creator, genesis, threshold and seats). Every whole HTTP response pays the prover and returns its bond: an HTTP error status,
 a body too long, or no match (`UNANSWERED`), or the value (`FULFILLED`). Committed records that carry no HTTP
 response (a record failing its tag, records that stop before the message ends, a fatal server alert, a
 malformed TLS layer: `NO_ANSWER`) cannot be told on-chain from an on-path party's doing: the prover fee goes

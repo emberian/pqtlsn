@@ -18,7 +18,7 @@ Nothing is deployed to a public cluster yet. Everything below runs against a loc
 ### How you will know a layout changed
 
 - Every program account opens with an 8-byte magic whose last character is its layout version (`PQSLREQ6`,
-  `PQSLSTS4`, and the example consumer's `PQSLCON4`). The wire crate compares all eight bytes, so an old reader
+  `PQSLSTS5`, and the example consumer's `PQSLCON4`). The wire crate compares all eight bytes, so an old reader
   refuses a new account instead of misreading it. Check the magic in your own code the same way (or use the
   crate's readers, which do).
 - The statement carries its version in its tag (`sol-pqtlsn/C/v6`), and each hash has a versioned domain.
@@ -81,7 +81,7 @@ done
 printf '{"threshold": 2, "seats": [{"address": "127.0.0.1:47910", "key": "%s"}, {"address": "127.0.0.1:47911", "key": "%s"}]}\n' \
   "$($P notary-key --seed-file seat0/mldsa.seed)" "$($P notary-key --seed-file seat1/mldsa.seed)" > roster.json
 SEATS=$(for k in 0 1; do printf '%s:%s,' "$(solana-keygen pubkey seat$k/owner.json)" "$($P notary-key --seed-file seat$k/jorts.seed --jorts)"; done)
-$S create-seat-set "${C[@]}" --set-id 1 --threshold 2 --seats "${SEATS%,}" | tee set.log
+$S create-seat-set "${C[@]}" --threshold 2 --seats "${SEATS%,}" | tee set.log
 SET=$(awk '/^seat set /{print $3}' set.log)
 for k in 0 1; do cat > seat$k/daemon.json <<EOF
 { "listen": "127.0.0.1:4791$k",
@@ -185,7 +185,7 @@ the cost model a payout scheme has to beat.
 ### An explorer for requests, seats and fees
 
 **Exists:** all state is in program accounts with fixed layouts. Find them with `getProgramAccounts` filtered by
-the magic at offset 0 (`PQSLREQ6` requests, `PQSLSTS4` seat sets), decode with the wire crate's offsets (or a port
+the magic at offset 0 (`PQSLREQ6` requests, `PQSLSTS5` seat sets), decode with the wire crate's offsets (or a port
 of [`LAYOUTS.md`](LAYOUTS.md)), and read the result with `account::answer`. Seat registration, rotation and expiry
 are logged as `pqtlsn/seat` events, expiries with silent seats as `pqtlsn/silent`. Per seat: `EARNED`, the leaf
 bitmap (how many releases a key has left), expiry. Per request: state, fees, bond, who released, who was wrong or

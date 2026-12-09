@@ -7,6 +7,7 @@ pub mod canned;
 pub mod rpc;
 pub mod token;
 
+use pqtlsn_crypto::keccak::Keccak256;
 use pqtlsn_sol_wire::account::*;
 use pqtlsn_sol_wire::ix;
 use solana_address::Address;
@@ -48,6 +49,11 @@ fn rs(a: Address) -> AccountMeta {
     AccountMeta::new_readonly(a, true)
 }
 
+/// The seats as `CreateSeatSet` carries them, [`seats::ROW_LEN`] bytes each.
+pub fn seat_rows(set: &[(Address, [u8; 40], u64)]) -> Vec<u8> {
+    set.iter().flat_map(|(owner, pk, expiry)| [owner.as_ref(), pk, &expiry.to_le_bytes()].concat()).collect()
+}
+
 /// The program's PDAs.
 #[derive(Clone, Copy, Debug)]
 pub struct Pdas {
@@ -55,8 +61,10 @@ pub struct Pdas {
 }
 
 impl Pdas {
-    pub fn seat_set(&self, creator: &Address, set_id: u64) -> Address {
-        Address::find_program_address(&[SEATS_SEED, creator.as_ref(), &set_id.to_le_bytes()], &self.program).0
+    /// The set `create_seat_set` with these arguments makes: its address is the digest of them.
+    pub fn seat_set(&self, creator: &Address, genesis: &[u8; 32], t: u8, seats: &[(Address, [u8; 40], u64)]) -> Address {
+        let digest = seats::digest(&Keccak256, creator.as_array(), genesis, t, &seat_rows(seats)).expect("at most four seats");
+        Address::find_program_address(&[SEATS_SEED, &digest], &self.program).0
     }
     pub fn vault(&self, seat_set: &Address) -> Address {
         Address::find_program_address(&[VAULT_SEED, seat_set.as_ref()], &self.program).0
@@ -100,19 +108,15 @@ impl Ix {
         self.ix(vec![ws(creator), w(set), w(self.pdas.vault(&set)), w(creator_token), r(dregg_mint()), r(token_2022())], vec![ix::CLOSE_SEAT_SET])
     }
 
-    /// `seats`: `(owner, pk_seed || pk_root, expiry_slot)`.
-    pub fn create_seat_set(&self, creator: Address, set_id: u64, genesis: &[u8; 32], t: u8, seats: &[(Address, [u8; 40], u64)]) -> Instruction {
-        let set = self.pdas.seat_set(&creator, set_id);
+    /// `seats`: `(owner, pk_seed || pk_root, expiry_slot)`. The set is at
+    /// [`Pdas::seat_set`] of the same arguments.
+    pub fn create_seat_set(&self, creator: Address, genesis: &[u8; 32], t: u8, seats: &[(Address, [u8; 40], u64)]) -> Instruction {
+        let set = self.pdas.seat_set(&creator, genesis, t, seats);
         let mut d = vec![ix::CREATE_SEAT_SET];
-        d.extend(set_id.to_le_bytes());
         d.extend(genesis);
         d.push(t);
         d.push(seats.len() as u8);
-        for (owner, pk, expiry) in seats {
-            d.extend(owner.as_ref());
-            d.extend(pk);
-            d.extend(expiry.to_le_bytes());
-        }
+        d.extend(seat_rows(seats));
         self.ix(vec![ws(creator), w(set), w(self.pdas.vault(&set)), r(dregg_mint()), r(token_2022()), r(SYSTEM)], d)
     }
 

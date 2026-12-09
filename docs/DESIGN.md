@@ -21,7 +21,7 @@ the code disagree, the code is right, and the document is the bug.
 |---|---|
 | **Requester** | a Solana key; the fee escrow. In mode A it is also the prover. |
 | **Prover** | its share of the joint ML-KEM key; the TLS socket to the server; the request's private bytes (mode A only); the pad on the released secret; the response ciphertext until it is uploaded. |
-| **Seat** (1 to 4 per set) | an ML-DSA-87 link key (authenticates its MPC links and signs receipts); a Jorts Everyday80 key with a leaf journal (signs on-chain releases); its share of the joint key; after the session, a Shamir share of `SATS_0 ⊕ pad`. Every seat of a set computes in every session. |
+| **Seat** (1 to 4 per set; a set's address is the digest of its creator, genesis, threshold and every seat's owner, first key and expiry, and a closed set leaves a tombstone, so an address a consumer pins never names another set) | an ML-DSA-87 link key (authenticates its MPC links and signs receipts); a Jorts Everyday80 key with a leaf journal (signs on-chain releases); its share of the joint key; after the session, a Shamir share of `SATS_0 ⊕ pad`. Every seat of a set computes in every session. |
 | **Program** | the request: server pin, template digest (and in pool mode the template's bytes), query, fees, deadline, seat set; then the statement, the response ciphertext, the releases, the result. |
 | **Server** | an ordinary TLS 1.3 server. It is not modified and does not know pqtlsn exists. |
 

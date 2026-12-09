@@ -67,7 +67,8 @@ Rent quoted by devnet `solana rent` on 2026-12-09:
   settlement, which the requester signs (`pqtlsn-sol close-request`; the example consumer's
   `Close`);
 - a seat set (1 KB: at most four seats, every one computing) and its vault: refunded to the creator by `CloseSeatSet` once nothing refers
-  to the set and no seat has fees left in it;
+  to the set and no seat has fees left in it, less an 8-byte tombstone's rent (946,560 lamports) kept at the set's address for good,
+  so that the address never names another set;
 - a pool request's template bytes (at most 4,096) add their rent to the request's;
 - a response buffer (the response's records plus 32 bytes; 16,897 B, 0.0865 SOL, for a 16.5 kB response):
   fronted by the prover at `Commit`, returned to it by `CloseBuffer` (anyone, after settlement).
