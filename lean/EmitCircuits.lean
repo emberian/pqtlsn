@@ -1,4 +1,5 @@
 import PqTlsn.Circuit.Sha256
+import PqTlsn.Circuit.Sha512
 import PqTlsn.Circuit.Keccak
 import PqTlsn.Circuit.Decode
 
@@ -19,6 +20,7 @@ well-formed (`Circuit.Wf`) is refused rather than written. -/
 /-- The artifacts: file stem, circuit, and the theorem that states what it computes. -/
 def artifacts : List (String × Circuit × String) :=
   [("sha256_compress", PqTlsn.Circuit.Sha256.shaCircuit, "PqTlsn.Circuit.Sha256.sha256_circuit_eval"),
+   ("sha512_compress", PqTlsn.Circuit.Sha512.shaCircuit, "PqTlsn.Circuit.Sha512.sha512_circuit_eval"),
    ("keccak_f1600", PqTlsn.Circuit.Keccak.keccakCircuit, "PqTlsn.Circuit.Keccak.keccak_circuit_eval"),
    ("decode_rounded_n2_k6", PqTlsn.Circuit.Decode.decodeCircuit 4 1, "PqTlsn.Circuit.Decode.decode_n2_k6"),
    ("decode_rounded_n2_k7", PqTlsn.Circuit.Decode.decodeCircuit 5 1, "PqTlsn.Circuit.Decode.decode_n2_k7"),

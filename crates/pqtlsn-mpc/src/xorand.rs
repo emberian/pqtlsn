@@ -238,6 +238,11 @@ pub enum Artifact {
     /// first) at `32 i + j`, message word `i` bit `j` at `256 + 32 i + j`; output `32 i + j` is
     /// bit `j` of `H_out` word `i`. Theorem `PqTlsn.Circuit.Sha256.sha256_circuit_eval`.
     Sha256Compress,
+    /// FIPS 180-4 §6.4.2 SHA-512 compression (SHA-384 is it from another IV). Inputs: `H_in`
+    /// word `i` bit `j` at `64 i + j`, message word `i` bit `j` at `512 + 64 i + j`; output
+    /// `64 i + j` is bit `j` of `H_out` word `i`. Theorem
+    /// `PqTlsn.Circuit.Sha512.sha512_circuit_eval`.
+    Sha512Compress,
     /// FIPS 202 `Keccak-f[1600]`. Input `64 i + j` is bit `j` of lane `i` (lane `x + 5 y`), and
     /// so is output `64 i + j` of the permuted state. Theorem
     /// `PqTlsn.Circuit.Keccak.keccak_circuit_eval`.
@@ -257,8 +262,9 @@ pub enum Artifact {
 }
 
 impl Artifact {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Sha256Compress,
+        Self::Sha512Compress,
         Self::KeccakF1600,
         Self::DecodeN2K6,
         Self::DecodeN2K7,
@@ -285,6 +291,7 @@ impl Artifact {
     pub fn name(self) -> &'static str {
         match self {
             Self::Sha256Compress => "sha256_compress",
+            Self::Sha512Compress => "sha512_compress",
             Self::KeccakF1600 => "keccak_f1600",
             Self::DecodeN2K6 => "decode_rounded_n2_k6",
             Self::DecodeN2K7 => "decode_rounded_n2_k7",
@@ -299,6 +306,7 @@ impl Artifact {
     pub fn text(self) -> &'static str {
         match self {
             Self::Sha256Compress => include_str!("../artifacts/sha256_compress.xorand"),
+            Self::Sha512Compress => include_str!("../artifacts/sha512_compress.xorand"),
             Self::KeccakF1600 => include_str!("../artifacts/keccak_f1600.xorand"),
             Self::DecodeN2K6 => include_str!("../artifacts/decode_rounded_n2_k6.xorand"),
             Self::DecodeN2K7 => include_str!("../artifacts/decode_rounded_n2_k7.xorand"),
@@ -311,7 +319,7 @@ impl Artifact {
     /// The parsed circuit (parsed once per process).
     #[must_use]
     pub fn circuit(self) -> &'static XorAnd {
-        static CELLS: [OnceLock<XorAnd>; 7] = [const { OnceLock::new() }; 7];
+        static CELLS: [OnceLock<XorAnd>; 8] = [const { OnceLock::new() }; 8];
         CELLS[self as usize].get_or_init(|| XorAnd::parse(self.text()).unwrap_or_else(|e| panic!("{}: {e}", self.name())))
     }
 }
@@ -528,6 +536,59 @@ mod tests {
             assert!(cases.iter().any(|rs| bad.eval(&bits(rs)) != vec![want(rs)]));
         }
         assert!(Artifact::decode(6, 7).is_none());
+    }
+
+    /// FIPS 180-4 Appendix C.1 ("abc") and random `(state, block)` pairs, bit for bit against
+    /// `pqtlsn_crypto::sha2::compress512`, by evaluation and through the builder.
+    #[test]
+    fn sha512_artifact_matches_compress512() {
+        use crate::circuit::Circuit;
+        use pqtlsn_crypto::rng::Prg;
+        use pqtlsn_crypto::sha2::{compress512, IV512};
+        let c = Artifact::Sha512Compress.circuit();
+        let input = |st: &[u64; 8], block: &[u8; 128]| -> Vec<bool> {
+            let mut x: Vec<bool> = st.iter().flat_map(|v| (0..64).map(move |j| (v >> j) & 1 == 1)).collect();
+            for i in 0..16 {
+                let v = u64::from_be_bytes(block[8 * i..8 * i + 8].try_into().unwrap());
+                x.extend((0..64).map(|j| (v >> j) & 1 == 1));
+            }
+            x
+        };
+        let words = |b: &[bool]| -> Vec<u64> {
+            b.chunks(64).map(|l| l.iter().enumerate().fold(0u64, |a, (j, x)| a | (u64::from(*x) << j))).collect()
+        };
+        let mut abc = [0u8; 128];
+        abc[..4].copy_from_slice(b"abc\x80");
+        abc[127] = 0x18;
+        let mut cases = vec![(IV512, abc)];
+        let mut prg = Prg::new(&[0x51; 32], 0);
+        for _ in 0..24 {
+            let st: [u64; 8] = core::array::from_fn(|_| prg.next_u64());
+            cases.push((st, prg.bytes(128).try_into().unwrap()));
+        }
+        let mut builder = Builder::new();
+        let ins = builder.inputs(0, 1536);
+        let outs = c.instantiate(&mut builder, &ins);
+        let built = builder.finish();
+        for (k, (st, block)) in cases.iter().enumerate() {
+            let mut want = *st;
+            compress512(&mut want, block);
+            if k == 0 {
+                assert_eq!(want[0], 0xddaf_35a1_9361_7aba);
+            }
+            let x = input(st, block);
+            assert_eq!(words(&c.eval(&x)), want.to_vec());
+            let w = built.eval(&x);
+            let got: Vec<bool> = outs.iter().map(|o| Circuit::read(&w, *o)).collect();
+            assert_eq!(words(&got), want.to_vec());
+        }
+        // The hand-written SHA-512 compression this replaced also paid 57,947 with every input secret.
+        assert_eq!((c.and_rows(), built.ands), (58_040, 57_947));
+        let mut bad = c.clone();
+        bad.rows[9000].c.c ^= true;
+        let mut want = IV512;
+        compress512(&mut want, &abc);
+        assert_ne!(words(&bad.eval(&input(&IV512, &abc))), want.to_vec());
     }
 
     #[test]

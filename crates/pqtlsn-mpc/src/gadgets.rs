@@ -11,7 +11,7 @@ use pqtlsn_crypto::kdf::{hkdf_label, HashAlg};
 use pqtlsn_crypto::keccak;
 use pqtlsn_crypto::mlkem::{DECODE_ONE_RANGE, Q};
 use crate::xorand::Artifact;
-use pqtlsn_crypto::sha2::{IV256, IV384, K512};
+use pqtlsn_crypto::sha2::{IV256, IV384};
 
 pub type Bits = Vec<Bit>;
 
@@ -113,25 +113,6 @@ fn word_bits(alg: HashAlg) -> usize {
     }
 }
 
-fn rotr(x: &[Bit], r: usize) -> Bits {
-    let w = x.len();
-    (0..w).map(|i| x[(i + r) % w]).collect()
-}
-
-fn shr(x: &[Bit], r: usize) -> Bits {
-    let w = x.len();
-    (0..w).map(|i| if i + r < w { x[i + r] } else { Bit::ZERO }).collect()
-}
-
-fn xor3(b: &mut Builder, x: &[Bit], y: &[Bit], z: &[Bit]) -> Bits {
-    (0..x.len())
-        .map(|i| {
-            let t = b.xor(x[i], y[i]);
-            b.xor(t, z[i])
-        })
-        .collect()
-}
-
 /// The initial chaining value.
 #[must_use]
 pub fn sha2_iv(alg: HashAlg) -> Vec<Bits> {
@@ -144,66 +125,26 @@ pub fn sha2_iv(alg: HashAlg) -> Vec<Bits> {
 /// One compression: `state` is eight words (least significant bit first), `block` one block of
 /// message bytes.
 ///
-/// SHA-256 is the Lean-emitted circuit [`Artifact::Sha256Compress`], whose rows are proved to
-/// compute FIPS 180-4 §6.2.2 (`PqTlsn.Circuit.Sha256.sha256_circuit_eval`). SHA-384 is still
-/// the hand-written circuit below.
+/// Both are Lean-emitted circuits whose rows are proved to compute FIPS 180-4: SHA-256
+/// [`Artifact::Sha256Compress`] (`PqTlsn.Circuit.Sha256.sha256_circuit_eval`, §6.2.2) and,
+/// for SHA-384, the SHA-512 compression [`Artifact::Sha512Compress`]
+/// (`PqTlsn.Circuit.Sha512.sha512_circuit_eval`, §6.4.2).
 pub fn sha2_compress(b: &mut Builder, alg: HashAlg, state: &[Bits], block: &[Bit]) -> Vec<Bits> {
     let w = word_bits(alg);
     let wb = w / 8;
     assert_eq!(block.len(), 16 * w);
-    assert_eq!(state.len(), 8);
-    // Big-endian words from the block's bytes.
-    let words: Vec<Bits> = (0..16)
-        .map(|i| (0..w).map(|j| block[8 * (wb * i + (wb - 1 - j / 8)) + j % 8]).collect())
-        .collect();
-    if alg == HashAlg::Sha256 {
-        let mut x: Bits = state.concat();
-        x.extend(words.concat());
-        let out = Artifact::Sha256Compress.circuit().instantiate(b, &x);
-        return out.chunks(32).map(<[Bit]>::to_vec).collect();
+    assert!(state.len() == 8 && state.iter().all(|s| s.len() == w));
+    let artifact = match alg {
+        HashAlg::Sha256 => Artifact::Sha256Compress,
+        HashAlg::Sha384 => Artifact::Sha512Compress,
+    };
+    // `H_in`, then the block's big-endian words, least significant bit first.
+    let mut x: Bits = state.concat();
+    for i in 0..16 {
+        x.extend((0..w).map(|j| block[8 * (wb * i + (wb - 1 - j / 8)) + j % 8]));
     }
-    let (rounds, big0, big1, small0, small1) = (80, [28, 34, 39], [14, 18, 41], [1, 8, 7], [19, 61, 6]);
-    let k = |i: usize| u128::from(K512[i]);
-    let mut ws = words;
-    for i in 16..rounds {
-        let s0 = xor3(b, &rotr(&ws[i - 15], small0[0]), &rotr(&ws[i - 15], small0[1]), &shr(&ws[i - 15], small0[2]));
-        let s1 = xor3(b, &rotr(&ws[i - 2], small1[0]), &rotr(&ws[i - 2], small1[1]), &shr(&ws[i - 2], small1[2]));
-        let t = add(b, &ws[i - 16], &s0);
-        let t = add(b, &t, &ws[i - 7]);
-        ws.push(add(b, &t, &s1));
-    }
-    let mut v: Vec<Bits> = state.to_vec();
-    for i in 0..rounds {
-        let (a, bb, c, d, e, f, g, h) = (&v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7]);
-        let s1 = xor3(b, &rotr(e, big1[0]), &rotr(e, big1[1]), &rotr(e, big1[2]));
-        // Ch(e, f, g) = g ^ (e & (f ^ g))
-        let ch: Bits = (0..w)
-            .map(|j| {
-                let fg = b.xor(f[j], g[j]);
-                let m = b.and(e[j], fg);
-                b.xor(g[j], m)
-            })
-            .collect();
-        let kw = add(b, &ws[i], &const_word(k(i), w));
-        let t = add(b, h, &s1);
-        let t = add(b, &t, &ch);
-        let t1 = add(b, &t, &kw);
-        let s0 = xor3(b, &rotr(a, big0[0]), &rotr(a, big0[1]), &rotr(a, big0[2]));
-        // Maj(a, b, c) = a ^ ((a ^ b) & (a ^ c))
-        let maj: Bits = (0..w)
-            .map(|j| {
-                let ab = b.xor(a[j], bb[j]);
-                let ac = b.xor(a[j], c[j]);
-                let m = b.and(ab, ac);
-                b.xor(a[j], m)
-            })
-            .collect();
-        let t2 = add(b, &s0, &maj);
-        let new_e = add(b, d, &t1);
-        let new_a = add(b, &t1, &t2);
-        v = vec![new_a, v[0].clone(), v[1].clone(), v[2].clone(), new_e, v[4].clone(), v[5].clone(), v[6].clone()];
-    }
-    (0..8).map(|i| add(b, &state[i], &v[i])).collect()
+    let out = artifact.circuit().instantiate(b, &x);
+    out.chunks(w).map(<[Bit]>::to_vec).collect()
 }
 
 /// Finish a hash whose first `absorbed` bytes (a multiple of the block length) are already in

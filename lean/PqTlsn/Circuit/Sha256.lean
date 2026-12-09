@@ -12,8 +12,7 @@ are `H_in` (word `i`, bit `j` at wire `32 i + j`) and the block (word `i`, bit `
 and every addition modulo `2^32` is `addW` (32 rows, no committed carry).
 
 `sha256_xorand_sound`: if an assignment satisfies `shaCircuit` and its input wires hold `hin`
-and `m`, its output forms hold `PqTlsn.Spec.Sha256.sha256Compress hin m`, the specification
-that `PqTlsn.Spec.Sha256.Sound.sha256Compress_sound` proves the `F_p` descriptor against. Any
+and `m`, its output forms hold `PqTlsn.Spec.Sha256.sha256Compress hin m`. Any
 assignment of the input wires holds some `hin` and `m` (`Denotes.input`), so a satisfying
 assignment certifies a block that compresses its `H_in` to its outputs. -/
 
