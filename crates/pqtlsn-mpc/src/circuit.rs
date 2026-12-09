@@ -99,6 +99,82 @@ impl Circuit {
     pub fn carried(&self) -> usize {
         self.inputs.iter().filter(|(_, s)| *s == Source::Carried).count()
     }
+
+    /// The same circuit over reused storage slots: a wire's slot is freed after the last gate
+    /// that reads it, unless the wire is in `live_out` (read after the circuit, e.g. outputs and
+    /// kept secrets). Every evaluation in gate order (clear, garbled, IT-MAC) gives the same values
+    /// on `live_out`, with arrays of `wires` = the circuit's maximum number of simultaneously live
+    /// values instead of one entry per wire. Inputs are live from the start, in declaration
+    /// order. Returns the compiled circuit and the slot of each `live_out` wire.
+    #[must_use]
+    pub fn compile_slots(&self, live_out: &[u32]) -> (Self, Vec<u32>) {
+        const NONE: u32 = u32::MAX;
+        const PINNED: u32 = u32::MAX - 1;
+        let n = self.wires as usize;
+        // The index of the last gate reading each wire; PINNED for wires read after the circuit.
+        let mut last = vec![NONE; n];
+        for (i, g) in self.gates.iter().enumerate() {
+            match *g {
+                Gate::Xor { a, b, .. } | Gate::And { a, b, .. } => {
+                    last[a as usize] = i as u32;
+                    last[b as usize] = i as u32;
+                }
+                Gate::Inv { a, .. } => last[a as usize] = i as u32,
+            }
+        }
+        for w in live_out {
+            last[*w as usize] = PINNED;
+        }
+        let mut slot = vec![NONE; n];
+        let mut free: Vec<u32> = Vec::new();
+        let mut next = 0u32;
+        let mut alloc = |free: &mut Vec<u32>| free.pop().unwrap_or_else(|| {
+            next += 1;
+            next - 1
+        });
+        let mut inputs = Vec::with_capacity(self.inputs.len());
+        for (w, src) in &self.inputs {
+            let s = alloc(&mut free);
+            slot[*w as usize] = s;
+            inputs.push((s, *src));
+        }
+        // Inputs nobody reads give their slot back at once.
+        for (w, _) in &self.inputs {
+            if last[*w as usize] == NONE {
+                free.push(slot[*w as usize]);
+            }
+        }
+        let mut gates = Vec::with_capacity(self.gates.len());
+        for (i, g) in self.gates.iter().enumerate() {
+            let i = i as u32;
+            let (ins, out): ([u32; 2], u32) = match *g {
+                Gate::Xor { a, b, out } | Gate::And { a, b, out } => ([a, b], out),
+                Gate::Inv { a, out } => ([a, a], out),
+            };
+            let sa = slot[ins[0] as usize];
+            let sb = slot[ins[1] as usize];
+            // Free inputs read for the last time here (once each), then place the output: it may
+            // take an input's slot, since every evaluation reads the inputs before writing.
+            if last[ins[0] as usize] == i {
+                free.push(sa);
+            }
+            if ins[1] != ins[0] && last[ins[1] as usize] == i {
+                free.push(sb);
+            }
+            let so = alloc(&mut free);
+            slot[out as usize] = so;
+            gates.push(match *g {
+                Gate::Xor { .. } => Gate::Xor { a: sa, b: sb, out: so },
+                Gate::And { .. } => Gate::And { a: sa, b: sb, out: so },
+                Gate::Inv { .. } => Gate::Inv { a: sa, out: so },
+            });
+            if last[out as usize] == NONE {
+                free.push(so);
+            }
+        }
+        let out_slots = live_out.iter().map(|w| slot[*w as usize]).collect();
+        (Self { wires: next, gates, inputs, ands: self.ands }, out_slots)
+    }
 }
 
 /// Builds a [`Circuit`].
@@ -267,5 +343,33 @@ mod tests {
         }
         assert_eq!(bits_to_bytes(&bytes_to_bits(&[0xa5, 0x01])), vec![0xa5, 0x01]);
         assert_eq!(const_bytes(&[1])[0], Bit::ONE);
+    }
+
+    /// Slot compilation preserves every live-out value and shrinks storage to the live set.
+    #[test]
+    fn slot_compilation_preserves_outputs() {
+        let mut b = Builder::new();
+        let x = b.inputs(0, 64);
+        let y = b.inputs(1, 64);
+        let _unused = b.input(0);
+        let m = b.xor_many(&x, &y);
+        let d = crate::gadgets::sha2(&mut b, pqtlsn_crypto::kdf::HashAlg::Sha256, &m);
+        let mut outs: Vec<u32> = d.iter().filter_map(|w| if let Bit::Wire(w) = w { Some(*w) } else { None }).collect();
+        // An input and an intermediate value also read after the circuit.
+        outs.push(match x[3] { Bit::Wire(w) => w, Bit::Const(_) => unreachable!() });
+        outs.push(match m[9] { Bit::Wire(w) => w, Bit::Const(_) => unreachable!() });
+        let c = b.finish();
+        let (cc, slots) = c.compile_slots(&outs);
+        assert_eq!((cc.gates.len(), cc.ands, cc.inputs.len()), (c.gates.len(), c.ands, c.inputs.len()));
+        assert!(cc.wires * 20 < c.wires, "{} slots for {} wires", cc.wires, c.wires);
+        let mut prg = pqtlsn_crypto::rng::Prg::from_os();
+        for _ in 0..4 {
+            let inputs: Vec<bool> = (0..c.inputs.len()).map(|_| prg.next_bool()).collect();
+            let full = c.eval(&inputs);
+            let small = cc.eval(&inputs);
+            for (w, s) in outs.iter().zip(&slots) {
+                assert_eq!(full[*w as usize], small[*s as usize]);
+            }
+        }
     }
 }
