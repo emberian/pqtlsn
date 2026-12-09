@@ -10,7 +10,7 @@ lake build pqtlsn-circuit-emit >/dev/null
 case "${1:-}" in
   emit)
     .lake/build/bin/pqtlsn-circuit-emit emit "$ART"
-    (cd "$ART" && shasum -a 256 *.xorand > SHA256SUMS && cat SHA256SUMS) ;;
+    (cd "$ART" && shasum -a 256 *.xorand *.prog > SHA256SUMS && cat SHA256SUMS) ;;
   check)
     .lake/build/bin/pqtlsn-circuit-emit check "$ART"
     (cd "$ART" && shasum -a 256 -c SHA256SUMS) ;;

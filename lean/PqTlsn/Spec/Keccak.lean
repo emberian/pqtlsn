@@ -68,3 +68,30 @@ theorem keccakF_zero :
   decide +kernel
 
 end PqTlsn.Spec.Keccak
+
+namespace PqTlsn.Spec.Keccak
+
+/-! ## SHA3-512 of a message shorter than one block (FIPS 202 §6.1, B.2) -/
+
+/-- Lane `i` of a byte string: bit `j` of the lane is bit `j mod 8` of byte `8 i + j / 8`
+(FIPS 202 §B.1, little-endian lanes). -/
+def leLane (b : List UInt8) (i : Nat) : UInt64 :=
+  UInt64.ofBitVec ((BitVec.ofBoolListLE ((List.range 64).map fun j =>
+    (b.getD (8 * i + j / 8) 0).toBitVec.getLsbD (j % 8))).setWidth 64)
+
+/-- The SHA3-512 block of a message of at most 70 bytes: `M ‖ 0x06 ‖ 0* ‖ 0x80`, 72 bytes. -/
+def sha3_512Block (msg : List UInt8) : List UInt8 :=
+  msg ++ [0x06] ++ List.replicate (70 - msg.length) 0 ++ [0x80]
+
+/-- SHA3-512 of a message of at most 70 bytes: one permutation of the block in the rate (nine
+lanes), the digest the first 64 bytes of the state, lane by lane little-endian. -/
+def sha3_512 (msg : List UInt8) : List UInt8 :=
+  let s : State := Vector.ofFn fun i => if i.val < 9 then leLane (sha3_512Block msg) i.val else 0
+  let o := keccakF s
+  (List.range 64).map fun j => UInt8.ofNat (o[j / 8]!.toNat / 2 ^ (8 * (j % 8)))
+
+/-- FIPS 202 SHA3-512 of the empty string, checked by the kernel. -/
+theorem sha3_512_empty : (sha3_512 []).take 8 = [0xa6, 0x9f, 0x73, 0xcc, 0xa2, 0x3a, 0x9a, 0xc5] := by
+  decide +kernel
+
+end PqTlsn.Spec.Keccak

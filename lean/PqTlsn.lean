@@ -6,3 +6,5 @@ import PqTlsn.Circuit.Sha256
 import PqTlsn.Circuit.Sha512
 import PqTlsn.Circuit.Keccak
 import PqTlsn.Circuit.Decode
+import PqTlsn.Circuit.ChaCha20
+import PqTlsn.Circuit.Kdf

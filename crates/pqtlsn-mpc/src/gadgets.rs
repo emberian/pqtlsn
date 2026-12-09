@@ -253,43 +253,15 @@ pub fn sha3_512_short(b: &mut Builder, msg: &[Bit]) -> Bits {
 // ---------------------------------------------------------------------------------------------
 
 /// The ChaCha20 block function: 64 keystream bytes for `(key, counter, nonce)`.
+///
+/// The Lean-emitted circuit [`Artifact::ChaCha20Block`], proved to compute RFC 8439 §2.3
+/// (`PqTlsn.Circuit.ChaCha20.chacha_circuit_eval`); the public counter is folded in the replay.
 pub fn chacha20_block(b: &mut Builder, key: &[Bit], counter: u32, nonce: &[Bit]) -> Bits {
     assert_eq!((key.len(), nonce.len()), (256, 96));
-    let rotl = |x: &[Bit], r: usize| -> Bits { (0..32).map(|i| x[(i + 32 - r) % 32]).collect() };
-    let mut init: Vec<Bits> = pqtlsn_crypto::chacha20::SIGMA.iter().map(|c| const_word(u128::from(*c), 32)).collect();
-    init.extend(key.chunks(32).map(<[Bit]>::to_vec));
-    init.push(const_word(u128::from(counter), 32));
-    init.extend(nonce.chunks(32).map(<[Bit]>::to_vec));
-    let mut s = init.clone();
-    let qr = |b: &mut Builder, s: &mut Vec<Bits>, a: usize, bi: usize, c: usize, d: usize| {
-        s[a] = add(b, &s[a], &s[bi]);
-        let t = b.xor_many(&s[d], &s[a]);
-        s[d] = rotl(&t, 16);
-        s[c] = add(b, &s[c], &s[d]);
-        let t = b.xor_many(&s[bi], &s[c]);
-        s[bi] = rotl(&t, 12);
-        s[a] = add(b, &s[a], &s[bi]);
-        let t = b.xor_many(&s[d], &s[a]);
-        s[d] = rotl(&t, 8);
-        s[c] = add(b, &s[c], &s[d]);
-        let t = b.xor_many(&s[bi], &s[c]);
-        s[bi] = rotl(&t, 7);
-    };
-    for _ in 0..10 {
-        qr(b, &mut s, 0, 4, 8, 12);
-        qr(b, &mut s, 1, 5, 9, 13);
-        qr(b, &mut s, 2, 6, 10, 14);
-        qr(b, &mut s, 3, 7, 11, 15);
-        qr(b, &mut s, 0, 5, 10, 15);
-        qr(b, &mut s, 1, 6, 11, 12);
-        qr(b, &mut s, 2, 7, 8, 13);
-        qr(b, &mut s, 3, 4, 9, 14);
-    }
-    let mut out = Vec::with_capacity(512);
-    for i in 0..16 {
-        out.extend(add(b, &s[i], &init[i]));
-    }
-    out
+    let mut x: Bits = key.to_vec();
+    x.extend(const_word(u128::from(counter), 32));
+    x.extend_from_slice(nonce);
+    Artifact::ChaCha20Block.circuit().instantiate(b, &x)
 }
 
 // ---------------------------------------------------------------------------------------------

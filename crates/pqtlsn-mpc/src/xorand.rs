@@ -131,103 +131,138 @@ impl XorAnd {
 
     /// Replay the rows in `b` on the input bits `x` (wires or constants) and return the outputs.
     ///
-    /// Each loaded wire is held as a builder bit plus a constant to XOR onto it, and every form is
-    /// evaluated by cancelling builder wires that occur twice. So a form that is constant for the
-    /// given public inputs (for example a carry below the lowest set bit of a public addend) is
-    /// a constant here and its row's AND folds away, which a gate-by-gate replay would miss.
+    /// Each loaded wire is held as a constant plus a small set of builder wires (its value is
+    /// their XOR), and every form is evaluated by cancelling builder wires that occur twice. So a
+    /// form that is constant for the given public inputs (for example a carry below the lowest
+    /// set bit of a public addend) is a constant here and its row's AND folds away, which a
+    /// gate-by-gate replay would miss. A set is turned into one XOR wire only when an AND needs
+    /// it or it grows past [`MAX_SET`], and each set is turned into a wire once.
     pub fn instantiate(&self, b: &mut Builder, x: &[Bit]) -> Vec<Bit> {
         assert_eq!(x.len(), self.inputs as usize);
-        let mut w: Vec<Val> = x.iter().map(|bit| Val { bit: *bit, neg: false }).collect();
-        w.reserve(self.rows.len());
-        let mut scratch = Vec::new();
-        for r in &self.rows {
-            let av = form(b, &w, &r.a, &mut scratch);
-            let bv = form(b, &w, &r.b, &mut scratch);
-            let t = and(b, av, bv);
+        let mut r = Replay::new(x);
+        for row in &self.rows {
+            let av = r.form(b, &row.a, None);
+            let bv = r.form(b, &row.b, None);
+            let t = r.and(b, &av, &bv);
             // `t ⊕ C` in one pass, so wires of `t` and `C` cancel against each other.
-            let mut vals: Vec<Val> = r.c.ws.iter().map(|i| w[*i as usize]).collect();
-            vals.push(t);
-            let o = xor_vals(b, &vals, r.c.c, &mut scratch);
-            w.push(o);
+            let o = r.form(b, &row.c, Some(&t));
+            r.push(b, o);
         }
-        self.outputs.iter().map(|l| form(b, &w, l, &mut scratch).materialize(b)).collect()
+        self.outputs.iter().map(|l| r.output(b, l)).collect()
     }
 }
 
-/// A loaded wire during [`XorAnd::instantiate`]: the value `bit ⊕ neg`.
-#[derive(Clone, Copy, Debug)]
+/// Wires of a loaded value are held as at most this many builder wires before they are XORed
+/// into one.
+pub const MAX_SET: usize = 4;
+
+/// A loaded wire during a replay: the XOR of `c` and the builder wires `ws` (sorted, distinct).
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Val {
-    bit: Bit,
-    neg: bool,
+    c: bool,
+    ws: Vec<u32>,
 }
 
 impl Val {
-    fn constant(c: bool) -> Self {
-        Self { bit: Bit::Const(c), neg: false }
-    }
-
-    fn as_const(self) -> Option<bool> {
-        match self.bit {
-            Bit::Const(c) => Some(c ^ self.neg),
-            Bit::Wire(_) => None,
+    fn of_bit(bit: Bit) -> Self {
+        match bit {
+            Bit::Const(c) => Self { c, ws: Vec::new() },
+            Bit::Wire(w) => Self { c: false, ws: vec![w] },
         }
-    }
-
-    fn materialize(self, b: &mut Builder) -> Bit {
-        if self.neg { b.not(self.bit) } else { self.bit }
     }
 }
 
-/// `c ⊕ vals[0] ⊕ vals[1] ⊕ ..`, cancelling builder wires that occur an even number of times.
-fn xor_vals(b: &mut Builder, vals: &[Val], c: bool, scratch: &mut Vec<u32>) -> Val {
-    let mut c = c;
-    scratch.clear();
-    for v in vals {
-        c ^= v.neg;
-        match v.bit {
-            Bit::Const(k) => c ^= k,
-            Bit::Wire(id) => scratch.push(id),
-        }
-    }
-    scratch.sort_unstable();
-    let mut acc: Option<Bit> = None;
-    let mut i = 0;
-    while i < scratch.len() {
-        if i + 1 < scratch.len() && scratch[i] == scratch[i + 1] {
-            i += 2;
-            continue;
-        }
-        let wire = Bit::Wire(scratch[i]);
-        acc = Some(match acc {
-            None => wire,
-            Some(a) => b.xor(a, wire),
-        });
-        i += 1;
-    }
-    match acc {
-        None => Val::constant(c),
-        Some(bit) => Val { bit, neg: c },
-    }
+/// The state of one replay: the loaded wires and the builder wires already made for XOR sets.
+struct Replay {
+    w: Vec<Val>,
+    made: std::collections::HashMap<Vec<u32>, u32>,
+    scratch: Vec<u32>,
 }
 
-fn form(b: &mut Builder, w: &[Val], l: &Lin, scratch: &mut Vec<u32>) -> Val {
-    let vals: Vec<Val> = l.ws.iter().map(|i| w[*i as usize]).collect();
-    xor_vals(b, &vals, l.c, scratch)
-}
+impl Replay {
+    fn new(x: &[Bit]) -> Self {
+        Self { w: x.iter().map(|b| Val::of_bit(*b)).collect(), made: std::collections::HashMap::new(), scratch: Vec::new() }
+    }
 
-fn and(b: &mut Builder, x: Val, y: Val) -> Val {
-    match (x.as_const(), y.as_const()) {
-        (Some(false), _) | (_, Some(false)) => Val::constant(false),
-        (Some(true), _) => y,
-        (_, Some(true)) => x,
-        (None, None) => {
-            if x.bit == y.bit {
-                // v & v = v, v & !v = 0.
-                return if x.neg == y.neg { x } else { Val::constant(false) };
+    /// `l` evaluated on the loaded wires, XORed with `extra`.
+    fn form(&mut self, b: &mut Builder, l: &Lin, extra: Option<&Val>) -> Val {
+        let mut c = l.c;
+        self.scratch.clear();
+        for i in &l.ws {
+            let v = &self.w[*i as usize];
+            c ^= v.c;
+            self.scratch.extend_from_slice(&v.ws);
+        }
+        if let Some(e) = extra {
+            c ^= e.c;
+            self.scratch.extend_from_slice(&e.ws);
+        }
+        self.scratch.sort_unstable();
+        let mut ws = Vec::new();
+        let mut i = 0;
+        while i < self.scratch.len() {
+            if i + 1 < self.scratch.len() && self.scratch[i] == self.scratch[i + 1] {
+                i += 2;
+            } else {
+                ws.push(self.scratch[i]);
+                i += 1;
             }
-            let (xb, yb) = (x.materialize(b), y.materialize(b));
-            Val { bit: b.and(xb, yb), neg: false }
         }
+        let v = Val { c, ws };
+        if v.ws.len() > MAX_SET {
+            let bit = self.wire_of(b, &v.ws);
+            Val { c: v.c, ws: vec![bit] }
+        } else {
+            v
+        }
+    }
+
+    /// One builder wire for the XOR of `ws` (at least one wire), made once per set.
+    fn wire_of(&mut self, b: &mut Builder, ws: &[u32]) -> u32 {
+        if ws.len() == 1 {
+            return ws[0];
+        }
+        if let Some(w) = self.made.get(ws) {
+            return *w;
+        }
+        let mut acc = Bit::Wire(ws[0]);
+        for w in &ws[1..] {
+            acc = b.xor(acc, Bit::Wire(*w));
+        }
+        let Bit::Wire(out) = acc else { unreachable!("distinct wires XOR to a wire") };
+        self.made.insert(ws.to_vec(), out);
+        out
+    }
+
+    fn bit(&mut self, b: &mut Builder, v: &Val) -> Bit {
+        if v.ws.is_empty() {
+            return Bit::Const(v.c);
+        }
+        let w = Bit::Wire(self.wire_of(b, &v.ws));
+        if v.c { b.not(w) } else { w }
+    }
+
+    fn and(&mut self, b: &mut Builder, x: &Val, y: &Val) -> Val {
+        match (x.ws.is_empty(), y.ws.is_empty()) {
+            (true, _) => return if x.c { y.clone() } else { Val::of_bit(Bit::ZERO) },
+            (_, true) => return if y.c { x.clone() } else { Val::of_bit(Bit::ZERO) },
+            _ => {}
+        }
+        if x.ws == y.ws {
+            // v & v = v, v & !v = 0.
+            return if x.c == y.c { x.clone() } else { Val::of_bit(Bit::ZERO) };
+        }
+        let (xb, yb) = (self.bit(b, x), self.bit(b, y));
+        Val::of_bit(b.and(xb, yb))
+    }
+
+    fn push(&mut self, _b: &mut Builder, v: Val) {
+        self.w.push(v);
+    }
+
+    fn output(&mut self, b: &mut Builder, l: &Lin) -> Bit {
+        let v = self.form(b, l, None);
+        self.bit(b, &v)
     }
 }
 
@@ -247,6 +282,11 @@ pub enum Artifact {
     /// so is output `64 i + j` of the permuted state. Theorem
     /// `PqTlsn.Circuit.Keccak.keccak_circuit_eval`.
     KeccakF1600,
+    /// RFC 8439 §2.3 ChaCha20 block function. Inputs: key word `i` (little-endian) bit `j` at
+    /// `32 i + j`, the block counter at `256 + j`, nonce word `i` at `288 + 32 i + j`; output
+    /// `32 i + j` is bit `j` of keystream word `i`. Theorem
+    /// `PqTlsn.Circuit.ChaCha20.chacha_circuit_eval`.
+    ChaCha20Block,
     /// The rounded ML-KEM decode of one coefficient from 2 shares of 6 bits: input `6 p + j` is
     /// bit `j` of party `p`'s rounded share, the output the message bit. Theorem
     /// `PqTlsn.Circuit.Decode.decode_n2_k6` (FIPS 203 decode under `Clear 208`).
@@ -262,10 +302,11 @@ pub enum Artifact {
 }
 
 impl Artifact {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Sha256Compress,
         Self::Sha512Compress,
         Self::KeccakF1600,
+        Self::ChaCha20Block,
         Self::DecodeN2K6,
         Self::DecodeN2K7,
         Self::DecodeN3K6,
@@ -293,6 +334,7 @@ impl Artifact {
             Self::Sha256Compress => "sha256_compress",
             Self::Sha512Compress => "sha512_compress",
             Self::KeccakF1600 => "keccak_f1600",
+            Self::ChaCha20Block => "chacha20_block",
             Self::DecodeN2K6 => "decode_rounded_n2_k6",
             Self::DecodeN2K7 => "decode_rounded_n2_k7",
             Self::DecodeN3K6 => "decode_rounded_n3_k6",
@@ -308,6 +350,7 @@ impl Artifact {
             Self::Sha256Compress => include_str!("../artifacts/sha256_compress.xorand"),
             Self::Sha512Compress => include_str!("../artifacts/sha512_compress.xorand"),
             Self::KeccakF1600 => include_str!("../artifacts/keccak_f1600.xorand"),
+            Self::ChaCha20Block => include_str!("../artifacts/chacha20_block.xorand"),
             Self::DecodeN2K6 => include_str!("../artifacts/decode_rounded_n2_k6.xorand"),
             Self::DecodeN2K7 => include_str!("../artifacts/decode_rounded_n2_k7.xorand"),
             Self::DecodeN3K6 => include_str!("../artifacts/decode_rounded_n3_k6.xorand"),
@@ -319,8 +362,123 @@ impl Artifact {
     /// The parsed circuit (parsed once per process).
     #[must_use]
     pub fn circuit(self) -> &'static XorAnd {
-        static CELLS: [OnceLock<XorAnd>; 8] = [const { OnceLock::new() }; 8];
+        static CELLS: [OnceLock<XorAnd>; 9] = [const { OnceLock::new() }; 9];
         CELLS[self as usize].get_or_init(|| XorAnd::parse(self.text()).unwrap_or_else(|e| panic!("{}: {e}", self.name())))
+    }
+}
+
+/// A program of calls to emitted circuits (`PqTlsn.Circuit.Prog`): call `k` applies an
+/// [`Artifact`] to XOR forms of earlier wires and defines its outputs as the next wires. Parsing
+/// checks that every call reads only earlier wires (`Prog.Wf`), so replaying the calls in order
+/// is the evaluation `PqTlsn.Circuit.Prog.Prog.eval` that the Lean theorems are about.
+#[derive(Clone, Debug)]
+pub struct Prog {
+    pub inputs: u32,
+    pub calls: Vec<(Artifact, Vec<Lin>)>,
+    pub outputs: Vec<Lin>,
+}
+
+impl Prog {
+    /// Parse `prog inputs I calls K outputs O`, the call lines `NAME | form | form ..`, and the
+    /// output forms.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let mut lines = text.lines();
+        let header: Vec<&str> = lines.next().ok_or("empty")?.split_ascii_whitespace().collect();
+        let (inputs, ncalls, nout) = match header.as_slice() {
+            ["prog", "inputs", i, "calls", k, "outputs", o] => (
+                i.parse::<u32>().map_err(|e| e.to_string())?,
+                k.parse::<usize>().map_err(|e| e.to_string())?,
+                o.parse::<usize>().map_err(|e| e.to_string())?,
+            ),
+            _ => return Err(format!("bad header {header:?}")),
+        };
+        let mut next = inputs;
+        let mut calls = Vec::with_capacity(ncalls);
+        for k in 0..ncalls {
+            let line = lines.next().ok_or_else(|| format!("call {k} missing"))?;
+            let mut parts = line.split(" | ");
+            let name = parts.next().ok_or_else(|| format!("call {k}: empty"))?;
+            let a = Artifact::ALL
+                .into_iter()
+                .find(|a| a.name() == name)
+                .ok_or_else(|| format!("call {k}: unknown circuit {name:?}"))?;
+            let ins = parts.map(|f| parse_lin(f, next, &format!("call {k}"))).collect::<Result<Vec<Lin>, String>>()?;
+            let c = a.circuit();
+            if ins.len() != c.inputs as usize {
+                return Err(format!("call {k}: {} inputs for {name}, which takes {}", ins.len(), c.inputs));
+            }
+            next = next.checked_add(c.outputs.len() as u32).ok_or("too many wires")?;
+            calls.push((a, ins));
+        }
+        let outputs = (0..nout)
+            .map(|k| parse_lin(lines.next().ok_or_else(|| format!("output {k} missing"))?, next, "output"))
+            .collect::<Result<Vec<Lin>, String>>()?;
+        if lines.next().is_some() {
+            return Err("trailing lines".into());
+        }
+        Ok(Self { inputs, calls, outputs })
+    }
+
+    /// Evaluate in the clear.
+    #[must_use]
+    pub fn eval(&self, x: &[bool]) -> Vec<bool> {
+        assert_eq!(x.len(), self.inputs as usize);
+        let mut w = x.to_vec();
+        let val = |w: &[bool], l: &Lin| l.ws.iter().fold(l.c, |acc, i| acc ^ w[*i as usize]);
+        for (a, ins) in &self.calls {
+            let xin: Vec<bool> = ins.iter().map(|l| val(&w, l)).collect();
+            let out = a.circuit().eval(&xin);
+            w.extend(out);
+        }
+        self.outputs.iter().map(|l| val(&w, l)).collect()
+    }
+
+    /// Replay the calls in `b` on the input bits `x` and return the outputs.
+    pub fn instantiate(&self, b: &mut Builder, x: &[Bit]) -> Vec<Bit> {
+        assert_eq!(x.len(), self.inputs as usize);
+        let mut r = Replay::new(x);
+        for (a, ins) in &self.calls {
+            let xin: Vec<Bit> = ins.iter().map(|l| r.output(b, l)).collect();
+            let out = a.circuit().instantiate(b, &xin);
+            for bit in out {
+                r.push(b, Val::of_bit(bit));
+            }
+        }
+        self.outputs.iter().map(|l| r.output(b, l)).collect()
+    }
+}
+
+/// The emitted programs, their pinned files and the Lean theorem each one carries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Program {
+    /// RFC 8446 §7.1/§7.3 from the master secret (input bytes 0..32) and the transcript hash
+    /// through the server `Finished` (bytes 32..64), SHA-256: `CATS_0 ‖ SATS_0 ‖ key(32) ‖
+    /// iv(12)`, byte `i` bit `b` at `8 i + b`. Theorem `PqTlsn.Circuit.Kdf.appKeys_eval`.
+    AppKeysSha256,
+}
+
+impl Program {
+    pub const ALL: [Self; 1] = [Self::AppKeysSha256];
+
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::AppKeysSha256 => "app_keys_sha256",
+        }
+    }
+
+    #[must_use]
+    pub fn text(self) -> &'static str {
+        match self {
+            Self::AppKeysSha256 => include_str!("../artifacts/app_keys_sha256.prog"),
+        }
+    }
+
+    /// The parsed program (parsed once per process).
+    #[must_use]
+    pub fn prog(self) -> &'static Prog {
+        static CELLS: [OnceLock<Prog>; 1] = [const { OnceLock::new() }; 1];
+        CELLS[self as usize].get_or_init(|| Prog::parse(self.text()).unwrap_or_else(|e| panic!("{}: {e}", self.name())))
     }
 }
 
@@ -338,13 +496,16 @@ mod tests {
 
     #[test]
     fn every_artifact_matches_its_pin() {
-        for a in Artifact::ALL {
-            let file = format!("{}.xorand", a.name());
+        let files = Artifact::ALL
+            .iter()
+            .map(|a| (format!("{}.xorand", a.name()), a.text()))
+            .chain(Program::ALL.iter().map(|p| (format!("{}.prog", p.name()), p.text())));
+        for (file, text) in files {
             let pin = PINS
                 .lines()
                 .find_map(|l| l.strip_suffix(&file).map(|h| h.trim().to_string()))
                 .unwrap_or_else(|| panic!("{file} is not pinned"));
-            assert_eq!(hex(&sha256(a.text().as_bytes())), pin, "{file}");
+            assert_eq!(hex(&sha256(text.as_bytes())), pin, "{file}");
         }
         // A changed byte is caught.
         let mut t = Artifact::Sha256Compress.text().as_bytes().to_vec();
@@ -589,6 +750,85 @@ mod tests {
         let mut want = IV512;
         compress512(&mut want, &abc);
         assert_ne!(words(&bad.eval(&input(&IV512, &abc))), want.to_vec());
+    }
+
+    /// RFC 8439 §2.3.2 and random `(key, counter, nonce)`, word for word against
+    /// `pqtlsn_crypto::chacha20::block`, by evaluation and through the builder with the counter
+    /// public; then a flipped row is caught.
+    #[test]
+    fn chacha20_artifact_matches_native() {
+        use crate::circuit::{bits_to_bytes, bytes_to_bits, Circuit};
+        use pqtlsn_crypto::chacha20::block;
+        use pqtlsn_crypto::rng::Prg;
+        let c = Artifact::ChaCha20Block.circuit();
+        let input = |key: &[u8; 32], ctr: u32, nonce: &[u8; 12]| -> Vec<bool> {
+            let mut x = bytes_to_bits(key);
+            x.extend(bytes_to_bits(&ctr.to_le_bytes()));
+            x.extend(bytes_to_bits(nonce));
+            x
+        };
+        let key: [u8; 32] = core::array::from_fn(|i| i as u8);
+        let nonce = [0, 0, 0, 9, 0, 0, 0, 0x4a, 0, 0, 0, 0];
+        let out = bits_to_bytes(&c.eval(&input(&key, 1, &nonce)));
+        assert_eq!(out, block(&key, 1, &nonce).to_vec());
+        assert_eq!(out[..4], [0x10, 0xf1, 0xe7, 0xe4]);
+        let mut prg = Prg::new(&[0xcc; 32], 0);
+        for _ in 0..16 {
+            let key: [u8; 32] = prg.seed();
+            let nonce: [u8; 12] = prg.bytes(12).try_into().unwrap();
+            let ctr = prg.next_u64() as u32;
+            assert_eq!(bits_to_bytes(&c.eval(&input(&key, ctr, &nonce))), block(&key, ctr, &nonce).to_vec());
+            let mut b = Builder::new();
+            let mut ins = b.inputs(0, 256);
+            ins.extend((0..32).map(|j| Bit::Const((ctr >> j) & 1 == 1)));
+            ins.extend(b.inputs(0, 96));
+            let outs = c.instantiate(&mut b, &ins);
+            let built = b.finish();
+            let mut secret = bytes_to_bits(&key);
+            secret.extend(bytes_to_bits(&nonce));
+            let w = built.eval(&secret);
+            let got: Vec<bool> = outs.iter().map(|o| Circuit::read(&w, *o)).collect();
+            assert_eq!(bits_to_bytes(&got), block(&key, ctr, &nonce).to_vec());
+        }
+        let mut bad = c.clone();
+        bad.rows[3000].c.c ^= true;
+        assert_ne!(bits_to_bytes(&bad.eval(&input(&key, 1, &nonce))), block(&key, 1, &nonce).to_vec());
+    }
+
+    /// The application-key program against `pqtlsn_crypto::kdf` (RFC 8446 §7.1/§7.3) on random
+    /// master secrets and transcript hashes, by evaluation and through the builder with the
+    /// transcript hash public; its cost is the twelve compressions of the composition it replaces.
+    #[test]
+    fn app_keys_program_matches_the_key_schedule() {
+        use crate::circuit::{bits_to_bytes, bytes_to_bits, const_bytes, Circuit};
+        use pqtlsn_crypto::kdf::{hkdf_expand_label, HashAlg};
+        use pqtlsn_crypto::rng::Prg;
+        let p = Program::AppKeysSha256.prog();
+        assert_eq!(p.calls.len(), 12);
+        let mut prg = Prg::new(&[0xa9; 32], 0);
+        for _ in 0..4 {
+            let (ms, hh) = (prg.seed(), prg.seed());
+            let alg = HashAlg::Sha256;
+            let cats = hkdf_expand_label(alg, &ms, "c ap traffic", &hh, 32);
+            let mut want = cats.clone();
+            want.extend(hkdf_expand_label(alg, &ms, "s ap traffic", &hh, 32));
+            want.extend(hkdf_expand_label(alg, &cats, "key", b"", 32));
+            want.extend(hkdf_expand_label(alg, &cats, "iv", b"", 12));
+            let mut x = bytes_to_bits(&ms);
+            x.extend(bytes_to_bits(&hh));
+            assert_eq!(bits_to_bytes(&p.eval(&x)), want);
+            let mut b = Builder::new();
+            let mut ins = b.inputs(0, 256);
+            ins.extend(const_bytes(&hh));
+            let outs = p.instantiate(&mut b, &ins);
+            let built = b.finish();
+            let w = built.eval(&bytes_to_bits(&ms));
+            let got: Vec<bool> = outs.iter().map(|o| Circuit::read(&w, *o)).collect();
+            assert_eq!(bits_to_bytes(&got), want);
+        }
+        // A program reading a wire it has not defined is refused.
+        let bad = Program::AppKeysSha256.text().replacen("| 0 24 |", "| 0 600 |", 1);
+        assert!(Prog::parse(&bad).is_err());
     }
 
     #[test]
