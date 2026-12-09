@@ -1067,8 +1067,9 @@ impl SessionParty {
     }
 
     /// The prover hands `data` to every seat; returns this party's copy. Then every party
-    /// broadcasts a digest of its copy and compares: a prover that showed two parties different
-    /// bytes is caught here, before anything depends on them. Two rounds.
+    /// sends every seat a digest of its copy, and each seat compares them all: a prover that
+    /// showed two parties different bytes is caught here, before anything depends on them. One
+    /// flight for the prover, two rounds for the seats.
     pub(crate) fn relay(&mut self, tag: &'static [u8], data: Option<&[u8]>) -> Result<Vec<u8>> {
         let mine = if self.party.me() == 0 {
             let data = data.ok_or(MpcError::Protocol("the prover relays data it holds"))?.to_vec();
@@ -1090,11 +1091,22 @@ impl SessionParty {
             log.check_relayed(tag, &mine, self.flight_len)?;
         }
         let digest = sha3_256_parts(&[b"pqtlsn/relay/", tag, &self.party.sid, &(mine.len() as u64).to_le_bytes(), &mine]);
-        self.party.net.send_all(&digest)?;
-        let got = self.party.net.recv_all()?;
-        for p in self.party.net.peers() {
-            if got[p] != digest {
-                return Err(MpcError::Cheat { check: Check::Broadcast, peer: Some(p) });
+        // Only the seats act on what they were shown, so only the seats compare: every party sends
+        // its digest to every seat, and the prover waits for none. A prover that equivocates is
+        // still caught by every seat before anything depends on the bytes, and the prover saves a
+        // round trip per relay (between the server Finished and the client Finished in
+        // particular).
+        let peers: Vec<usize> = self.party.net.peers().collect();
+        for &p in &peers {
+            if p != 0 {
+                self.party.net.send(p, digest.to_vec())?;
+            }
+        }
+        if self.party.me() != 0 {
+            for &p in &peers {
+                if self.party.net.recv(p)? != digest {
+                    return Err(MpcError::Cheat { check: Check::Broadcast, peer: Some(p) });
+                }
             }
         }
         Ok(mine)
