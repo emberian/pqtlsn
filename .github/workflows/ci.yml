@@ -46,11 +46,54 @@ jobs:
           cargo test --locked -p pqtlsn-tls --doc
       - name: pqtlsn-mpc
         # The unit tests peak at about 2.4 GB single-threaded.
-        run: cargo test --locked -p pqtlsn-mpc --lib --test receipt -- --test-threads=2
+        run: |
+          cargo test --locked -p pqtlsn-mpc --lib --test receipt -- --test-threads=2
+          cargo test --locked -p pqtlsn-mpc --test release_shares
+      - name: sol crates of this workspace (wire formats, on-chain crypto, extractor)
+        run: cargo test --locked -p pqtlsn-sol-wire -p pqtlsn-sbf-crypto -p pqtlsn-sol-extract --lib --test differential --test rules --test split
       - name: pqtlsn-cli
         run: cargo build --locked -p pqtlsn-cli
       - name: two-party notarization against the offline server (the crate-level example)
         run: cargo run --locked -p pqtlsn-mpc --example notarize_offline
+
+  # The Solana workspace (`sol/`): the program and the example consumer built for SBF v3 as
+  # deployed (sol/DEPLOY.md), then their tests in LiteSVM against those builds.
+  sol:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      # Agave's release, which carries cargo-build-sbf (it fetches platform-tools v1.53 itself).
+      AGAVE_VERSION: v4.0.2
+      AGAVE_SHA256: ec92ded45536d82c737b4df70404bbc052ec1711773ecb56a240c11d0d71937a
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: toolchain
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy,rustfmt
+          rustup default "$RUST_TOOLCHAIN"
+      - name: agave
+        run: |
+          curl -sSfL -o agave.tar.bz2 "https://github.com/anza-xyz/agave/releases/download/$AGAVE_VERSION/solana-release-x86_64-unknown-linux-gnu.tar.bz2"
+          echo "$AGAVE_SHA256  agave.tar.bz2" | sha256sum -c -
+          tar -xjf agave.tar.bz2 -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/solana-release/bin" >> "$GITHUB_PATH"
+      - name: fmt
+        working-directory: sol
+        run: cargo fmt --all -- --check
+      - name: clippy
+        working-directory: sol
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: SBF builds (program, consumer, compute-unit probes)
+        working-directory: sol
+        run: |
+          for c in program consumer bench; do
+            (cd "$c" && cargo-build-sbf --arch v3 -- --locked --ignore-rust-version)
+          done
+      - name: LiteSVM and host tests
+        working-directory: sol
+        run: cargo test --locked -p pqtlsn-sol-program -p pqtlsn-sol-consumer -p pqtlsn-sol-client --lib --test e2e --test probes
 
   lean:
     runs-on: ubuntu-24.04
