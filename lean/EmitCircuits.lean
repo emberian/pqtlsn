@@ -1,4 +1,5 @@
 import PqTlsn.Circuit.Sha256
+import PqTlsn.Circuit.Keccak
 
 open PqTlsn.Circuit.XorAnd
 
@@ -16,7 +17,8 @@ well-formed (`Circuit.Wf`) is refused rather than written. -/
 
 /-- The artifacts: file stem, circuit, and the theorem that states what it computes. -/
 def artifacts : List (String × Circuit × String) :=
-  [("sha256_compress", PqTlsn.Circuit.Sha256.shaCircuit, "PqTlsn.Circuit.Sha256.sha256_circuit_eval")]
+  [("sha256_compress", PqTlsn.Circuit.Sha256.shaCircuit, "PqTlsn.Circuit.Sha256.sha256_circuit_eval"),
+   ("keccak_f1600", PqTlsn.Circuit.Keccak.keccakCircuit, "PqTlsn.Circuit.Keccak.keccak_circuit_eval")]
 
 def main (args : List String) : IO UInt32 := do
   match args with

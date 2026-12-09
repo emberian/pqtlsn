@@ -283,44 +283,13 @@ pub fn hkdf_expand_label(b: &mut Builder, key: &HmacKey, label: &str, context: &
 // ---------------------------------------------------------------------------------------------
 
 /// `Keccak-f[1600]` on 25 lanes of 64 bits (lane `x + 5y`, least significant bit first).
-/// 1,600 AND gates per round, all in the `chi` step.
+/// The Lean-emitted circuit [`Artifact::KeccakF1600`], proved to compute FIPS 202 `Keccak-f`
+/// (`PqTlsn.Circuit.Keccak.keccak_circuit_eval`): 1,600 AND gates per round, all in `chi`.
 pub fn keccak_f(b: &mut Builder, a: &mut [Bits]) {
-    assert_eq!(a.len(), 25);
-    let rotl = |x: &[Bit], r: usize| -> Bits { (0..64).map(|i| x[(i + 64 - r % 64) % 64]).collect() };
-    for rc in keccak::RC {
-        let mut c: Vec<Bits> = Vec::with_capacity(5);
-        for x in 0..5 {
-            let mut acc = a[x].clone();
-            for y in 1..5 {
-                acc = b.xor_many(&acc, &a[x + 5 * y]);
-            }
-            c.push(acc);
-        }
-        for x in 0..5 {
-            let d = b.xor_many(&c[(x + 4) % 5], &rotl(&c[(x + 1) % 5], 1));
-            for y in 0..5 {
-                a[x + 5 * y] = b.xor_many(&a[x + 5 * y], &d);
-            }
-        }
-        let mut bb: Vec<Bits> = vec![Vec::new(); 25];
-        for x in 0..5 {
-            for y in 0..5 {
-                bb[y + 5 * ((2 * x + 3 * y) % 5)] = rotl(&a[x + 5 * y], keccak::RHO[x + 5 * y] as usize);
-            }
-        }
-        for y in 0..5 {
-            for x in 0..5 {
-                let lane: Bits = (0..64)
-                    .map(|i| {
-                        let n = b.not(bb[(x + 1) % 5 + 5 * y][i]);
-                        let m = b.and(n, bb[(x + 2) % 5 + 5 * y][i]);
-                        b.xor(bb[x + 5 * y][i], m)
-                    })
-                    .collect();
-                a[x + 5 * y] = lane;
-            }
-        }
-        a[0] = b.xor_many(&a[0], &const_word(u128::from(rc), 64));
+    assert!(a.len() == 25 && a.iter().all(|l| l.len() == 64));
+    let out = Artifact::KeccakF1600.circuit().instantiate(b, &a.concat());
+    for (lane, bits) in a.iter_mut().zip(out.chunks(64)) {
+        *lane = bits.to_vec();
     }
 }
 

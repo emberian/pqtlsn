@@ -624,6 +624,35 @@ theorem flatMap_getD_vec {n : Nat} (l : List (Vector Lin n)) (d : Vector Lin n)
       rw [show n * (i + 1) + j - x.toList.length = n * i + j by simp; rw [Nat.mul_succ]; omega, this]
       simp
 
+/-! ## Committing forms
+
+`commitV x` gives each form of `x` its own wire by a linear row `0 · 0 + x_j`: no AND, and later
+forms read one wire instead of repeating `x_j`. -/
+
+def commitV {n : Nat} (x : Vector Lin n) : B (Vector Lin n) := do
+  let l ← forB (fun j : Fin n => emit (Lin.const false) (Lin.const false) x[j]) (List.finRange n)
+  pure (Vector.ofFn fun j => l.getD j.val (Lin.const false))
+
+theorem commitV_sound {n : Nat} (x : Vector Lin n) :
+    Sound (commitV x) fun w y => ∀ (j : Nat) (h : j < n), y[j].val w = x[j].val w := by
+  unfold commitV
+  refine Sound.bind (Sound.forB _ (fun (j : Fin n) w o => o.val w = x[j].val w)
+    (fun j => (Sound.emit _ _ _).mono fun w o h => by simpa using h) _) fun l => Sound.pure _ ?_
+  intro w hl j hj
+  simp only [Vector.getElem_ofFn]
+  have := hl.2 j (by simpa using hj) (Lin.const false)
+  simpa using this
+
+theorem fresh_commitV {n k : Nat} {x : Vector Lin n} (hx : ∀ (j : Nat) (h : j < n), x[j].below k = true) :
+    Fresh (commitV x) k fun m y => ∀ (j : Nat) (h : j < n), y[j].below m = true := by
+  unfold commitV
+  refine Fresh.bind (fresh_forB _ (fun m o => o.below m = true) (fun _ _ _ h hb => Lin.below_mono hb h)
+    (fun (j : Fin n) => fresh_emit rfl rfl (hx j j.2)) _) fun l m _ hl => Fresh.pure _ fun m' hm' j hj => ?_
+  simp only [Vector.getElem_ofFn, List.getD_eq_getElem?_getD]
+  cases hg : l[j]? with
+  | none => rfl
+  | some o => exact Lin.below_mono (hl o (List.mem_of_getElem? hg)) hm'
+
 /-! ## Normal forms
 
 `Lin.norm` cancels wires listed twice, so an evaluator that XORs the listed wires one by one

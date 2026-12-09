@@ -238,16 +238,21 @@ pub enum Artifact {
     /// first) at `32 i + j`, message word `i` bit `j` at `256 + 32 i + j`; output `32 i + j` is
     /// bit `j` of `H_out` word `i`. Theorem `PqTlsn.Circuit.Sha256.sha256_circuit_eval`.
     Sha256Compress,
+    /// FIPS 202 `Keccak-f[1600]`. Input `64 i + j` is bit `j` of lane `i` (lane `x + 5 y`), and
+    /// so is output `64 i + j` of the permuted state. Theorem
+    /// `PqTlsn.Circuit.Keccak.keccak_circuit_eval`.
+    KeccakF1600,
 }
 
 impl Artifact {
-    pub const ALL: [Self; 1] = [Self::Sha256Compress];
+    pub const ALL: [Self; 2] = [Self::Sha256Compress, Self::KeccakF1600];
 
     /// The file stem under `crates/pqtlsn-mpc/artifacts/`.
     #[must_use]
     pub fn name(self) -> &'static str {
         match self {
             Self::Sha256Compress => "sha256_compress",
+            Self::KeccakF1600 => "keccak_f1600",
         }
     }
 
@@ -256,6 +261,7 @@ impl Artifact {
     pub fn text(self) -> &'static str {
         match self {
             Self::Sha256Compress => include_str!("../artifacts/sha256_compress.xorand"),
+            Self::KeccakF1600 => include_str!("../artifacts/keccak_f1600.xorand"),
         }
     }
 
@@ -263,8 +269,10 @@ impl Artifact {
     #[must_use]
     pub fn circuit(self) -> &'static XorAnd {
         static SHA256: OnceLock<XorAnd> = OnceLock::new();
+        static KECCAK: OnceLock<XorAnd> = OnceLock::new();
         let cell = match self {
             Self::Sha256Compress => &SHA256,
+            Self::KeccakF1600 => &KECCAK,
         };
         cell.get_or_init(|| XorAnd::parse(self.text()).unwrap_or_else(|e| panic!("{}: {e}", self.name())))
     }
@@ -409,6 +417,49 @@ mod tests {
                 assert_eq!(got, c.eval(&x), "density {density}/64");
             }
         }
+    }
+
+    /// `Keccak-f[1600]` on the zero state (the Keccak team's intermediate values) and on random
+    /// states, lane for lane against `pqtlsn_crypto::keccak::f1600`, by evaluation and through the
+    /// builder; then one flipped row constant is caught.
+    #[test]
+    fn keccak_artifact_matches_native() {
+        use crate::circuit::Circuit;
+        use pqtlsn_crypto::keccak::keccak_f1600 as f1600;
+        use pqtlsn_crypto::rng::Prg;
+        let c = Artifact::KeccakF1600.circuit();
+        let bits = |s: &[u64; 25]| -> Vec<bool> { s.iter().flat_map(|v| (0..64).map(move |j| (v >> j) & 1 == 1)).collect() };
+        let lanes = |b: &[bool]| -> Vec<u64> {
+            b.chunks(64).map(|l| l.iter().enumerate().fold(0u64, |a, (j, x)| a | (u64::from(*x) << j))).collect()
+        };
+        let zero = [0u64; 25];
+        let out = lanes(&c.eval(&bits(&zero)));
+        assert_eq!((out[0], out[1], out[24]), (0xF125_8F79_40E1_DDE7, 0x84D5_CCF9_33C0_478A, 0xEAF1_FF7B_5CEC_A249));
+        let mut builder = Builder::new();
+        let ins = builder.inputs(0, 1600);
+        let outs = c.instantiate(&mut builder, &ins);
+        let built = builder.finish();
+        assert_eq!((c.and_rows(), built.ands), (38_400, 38_400));
+        let mut prg = Prg::new(&[0x3c; 32], 0);
+        for _ in 0..16 {
+            let mut st = [0u64; 25];
+            for l in &mut st {
+                *l = prg.next_u64();
+            }
+            let x = bits(&st);
+            let mut want = st;
+            f1600(&mut want);
+            assert_eq!(lanes(&c.eval(&x)), want.to_vec());
+            let w = built.eval(&x);
+            let got: Vec<bool> = outs.iter().map(|o| Circuit::read(&w, *o)).collect();
+            assert_eq!(lanes(&got), want.to_vec());
+        }
+        let mut bad = c.clone();
+        let k = bad.rows.iter().position(|r| !r.a.ws.is_empty()).unwrap() + 100;
+        bad.rows[k].c.c ^= true;
+        let mut want = zero;
+        f1600(&mut want);
+        assert_ne!(lanes(&bad.eval(&bits(&zero))), want.to_vec());
     }
 
     #[test]
