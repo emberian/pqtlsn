@@ -1,9 +1,12 @@
-//! Constant-round, actively secure evaluation of a boolean circuit by any number of parties:
-//! multi-party authenticated garbling (Wang, Ranellucci, Katz, CCS 2017).
+//! The stage every authenticated engine evaluates ([`Stage`], [`Output`], [`Handle`]) and
+//! [`Party::run_stage`], which picks the engine by the number of computing parties: two run
+//! KRRW18 ([`crate::krrw`]), three to five Yang-Wang-Zhang ([`crate::ywz`]); more are refused
+//! ([`crate::session::Config::check`]). Secrets persist between stages as [`Handle`]s, so a
+//! computation can pause for public data (a transcript hash) that only exists later.
 //!
-//! Party 0 is the evaluator; every other party is a garbler. With two parties this is the
-//! two-party authenticated-garbling protocol; with more it is its multi-party form. The same code
-//! serves both modes of the notary.
+//! In tests only, the multi-party authenticated garbling of Wang, Ranellucci, Katz (CCS 2017)
+//! (`run_stage_multiparty`, below) is an independent engine both are checked against, deviation
+//! paths included. Party 0 is the evaluator; every other party is a garbler.
 //!
 //! Every wire `w` carries a secret mask `lambda_w`, held as authenticated bits ([`crate::abit`]),
 //! and each garbler `i` holds labels `L^i_{w,0}` and `L^i_{w,1} = L^i_{w,0} xor Delta_i`, with the
@@ -25,17 +28,20 @@
 //! masks to their owners, (B) garbled tables and masked inputs, (C) input labels and output
 //! masks, (D) masked outputs for garbler recipients. With more than two parties a fifth round
 //! compares everyone's record of the broadcast messages.
-//!
-//! Secrets persist between stages as [`Handle`]s, so a computation can pause for public data
-//! (a transcript hash) that only exists later.
 
 use crate::abit::{pack_bits, unpack_bits, AuthBits};
-use crate::circuit::{Bit, Circuit, Gate, Source};
+use crate::circuit::{Bit, Circuit};
 use crate::error::{cheat, Check, MpcError, Result};
-use crate::party::{Fault, Party};
+use crate::party::Party;
 use pqtlsn_crypto::ct::{ct_eq, mask128};
-use pqtlsn_crypto::keccak::{sha3_256_parts, Sponge};
-use pqtlsn_crypto::ot::aes_hash::GarbleHash;
+use pqtlsn_crypto::keccak::Sponge;
+#[cfg(test)]
+use {
+    crate::circuit::{Gate, Source},
+    crate::party::Fault,
+    pqtlsn_crypto::keccak::sha3_256_parts,
+    pqtlsn_crypto::ot::aes_hash::GarbleHash,
+};
 
 /// A secret bit held by the session between stages.
 pub type Handle = u32;
@@ -109,6 +115,7 @@ pub struct StageResult {
 /// Katz, Wang, Yu (S&P 2020) over fixed-key AES ([`pqtlsn_crypto::ot::aes_hash`]), circular
 /// correlation robust for naturally derived keys (their Thm. 3 with Thm. 5) with AES an ideal
 /// permutation. `S` is public, fixed by the session, the garbler and the stage.
+#[cfg(test)]
 fn row_hash(sid: &[u8; 32], garbler: usize, gate_base: u64) -> GarbleHash {
     let k = sha3_256_parts(&[b"pqtlsn/wrk-garble/hash", sid, &(garbler as u32).to_le_bytes(), &gate_base.to_le_bytes()]);
     GarbleHash::new(u128::from_le_bytes(k[..16].try_into().unwrap()))
@@ -119,6 +126,7 @@ fn row_hash(sid: &[u8; 32], garbler: usize, gate_base: u64) -> GarbleHash {
 /// is used with one key, `L_a` or `L_a xor Delta` (likewise `L_b`), which is the
 /// naturally-derived-keys setting of the hash; on every row but the one the evaluator opens, one of
 /// the two keys is offset by the garbler's `Delta`.
+#[cfg(test)]
 #[inline]
 fn row_pad(h: &GarbleHash, la: u128, lb: u128, gate: u64, row: usize, out: &mut [u128]) {
     debug_assert!(out.len() <= 256);
@@ -179,18 +187,18 @@ impl Party {
     /// circuit's declaration order.
     /// With two parties this is KRRW18's half-gates authenticated garbling ([`crate::krrw`]);
     /// with three to five, Yang-Wang-Zhang's multi-party garbling with partial half-gates and
-    /// batched circuit authentication ([`crate::ywz`]). The WRK17 multi-party protocol below is
-    /// the reference both are tested against.
+    /// batched circuit authentication ([`crate::ywz`]); more are refused.
     pub fn run_stage(&mut self, stage: &Stage, my_inputs: &[u8]) -> Result<StageResult> {
         match self.n() {
             2 => self.run_stage_2pc(stage, my_inputs),
             3..=5 => self.run_stage_ywz(stage, my_inputs),
-            _ => self.run_stage_multiparty(stage, my_inputs),
+            _ => Err(MpcError::Protocol("at most five parties compute")),
         }
     }
 
-    /// WRK17 multi-party authenticated garbling. It also runs with two parties, which the
-    /// differential test of [`crate::krrw`] uses as its reference.
+    /// WRK17 multi-party authenticated garbling, the test oracle of [`crate::krrw`] and
+    /// [`crate::ywz`]. It also runs with two parties.
+    #[cfg(test)]
     pub(crate) fn run_stage_multiparty(&mut self, stage: &Stage, my_inputs: &[u8]) -> Result<StageResult> {
         let (me, n) = (self.me(), self.n());
         let w = n - 1;
