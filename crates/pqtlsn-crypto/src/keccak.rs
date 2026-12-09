@@ -1,4 +1,5 @@
-//! `Keccak-f[1600]`, SHA3-256, SHA3-512, SHAKE128 and SHAKE256 (FIPS 202).
+//! `Keccak-f[1600]`, SHA3-256, SHA3-512, SHAKE128 and SHAKE256 (FIPS 202), and Keccak-256 with the
+//! original `0x01` padding as Solana's `sol_keccak256` and Ethereum compute it.
 
 /// Round constants of the iota step.
 pub const RC: [u64; 24] = [
@@ -168,6 +169,32 @@ pub fn sha3_256(data: &[u8]) -> [u8; 32] {
     sha3_256_parts(&[data])
 }
 
+/// Padding suffix of the original Keccak submission (`0x01`), which `sol_keccak256` uses.
+pub const KECCAK_SUFFIX: u8 = 0x01;
+
+/// Keccak-256 of the concatenation of `parts`: rate 136, suffix `0x01`. Not SHA3-256 (suffix
+/// `0x06`): this is the hash a Solana program computes with `sol_keccak256`.
+#[must_use]
+pub fn keccak256_parts(parts: &[&[u8]]) -> [u8; 32] {
+    let mut s = Sponge::new(SHA3_256_RATE, KECCAK_SUFFIX);
+    for p in parts {
+        s.absorb(p);
+    }
+    let mut out = [0u8; 32];
+    s.squeeze(&mut out);
+    out
+}
+
+/// [`keccak256_parts`] behind the hash trait of the bytes shared with the Solana program.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Keccak256;
+
+impl pqtlsn_sol_wire::Keccak for Keccak256 {
+    fn hashv(&self, parts: &[&[u8]]) -> [u8; 32] {
+        keccak256_parts(parts)
+    }
+}
+
 /// SHA3-512 of the concatenation of `parts`.
 #[must_use]
 pub fn sha3_512_parts(parts: &[&[u8]]) -> [u8; 64] {
@@ -215,6 +242,14 @@ mod tests {
         s.absorb(b"");
         s.squeeze(&mut out);
         assert_eq!(hex(&out), "7f9c2ba4e88f827d616045507605853ed73b8093f6efbc88eb1a6eacfa66ef26");
+    }
+
+    #[test]
+    fn keccak256_is_the_legacy_padded_hash() {
+        // Keccak-256 as `sol_keccak256` and Ethereum compute it; SHA3-256 of the same input differs.
+        assert_eq!(hex(&keccak256_parts(&[b""])), "c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470");
+        assert_eq!(hex(&keccak256_parts(&[b"a", b"bc"])), "4e03657aea45a94fc7d47ba826c8d667c0d1e6e33a64a036ec44f58fa12d6c45");
+        assert_ne!(keccak256_parts(&[b"abc"]), sha3_256(b"abc"));
     }
 
     #[test]

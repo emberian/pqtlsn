@@ -384,6 +384,9 @@ pub fn serve_seat(mut stream: TcpStream, notary: &NotaryConfig, daemon: &DaemonC
     let mut keys = vec![prover_key];
     keys.extend(roster.seats.iter().map(|s| s.key.clone()));
     let mut sp = SessionParty::new(Party::new(net, sid), cfg, identity, keys, policy);
+    if let Some(chain) = notary.limits.chain.as_ref().filter(|_| cfg.release == crate::quorum::ReleaseOrder::ChainOrdered) {
+        chain.attach(&mut sp);
+    }
     let upstream = notary.limits.hold_connection.as_ref().map(|u| u.address(&server_name));
     let mut relay = |sp: &mut SessionParty| open_relay(sp, upstream.as_deref(), local, prover);
     let phases = seat_loop(&mut sp, &stats, Some(daemon.deadlines), &mut hook, &mut relay)?;

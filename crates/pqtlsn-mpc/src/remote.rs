@@ -67,10 +67,10 @@ fn decode_request(b: &[u8]) -> Result<(Vec<u8>, Vec<Range<usize>>)> {
 }
 
 /// Version of the configuration bytes in a hello ([`encode_config`]).
-pub const CONFIG_VERSION: u8 = 3;
+pub const CONFIG_VERSION: u8 = 5;
 
 /// Length of [`encode_config`]'s output.
-pub const CONFIG_LEN: usize = 65;
+pub const CONFIG_LEN: usize = 106;
 
 /// The configuration as the prover sends it in a hello: every field of [`Config`], each of which
 /// the two sides must agree on. The session id hashes these bytes, so a byte changed on the way
@@ -87,6 +87,8 @@ pub const CONFIG_LEN: usize = 65;
 /// 61      request split (RequestSplit::id)
 /// 62      wire seat (0: the prover holds the connection)
 /// 63, 64  seats, threshold (1, 1: Mode::TwoParty)
+/// 65      release (ReleaseOrder: 0 relayed, 1 chain-ordered)
+/// 66..74  chain slot (u64 LE)   74..106 its hash (zero unless chain-ordered)
 /// ```
 #[must_use]
 pub fn encode_config(cfg: &Config) -> Vec<u8> {
@@ -108,6 +110,9 @@ pub fn encode_config(cfg: &Config) -> Vec<u8> {
     v.push(small(cfg.wire_seat.unwrap_or(0)));
     v.push(small(cfg.mode.seats()));
     v.push(small(cfg.mode.threshold()));
+    v.push(cfg.release as u8);
+    v.extend_from_slice(&cfg.chain_slot.to_le_bytes());
+    v.extend_from_slice(&cfg.chain_slot_hash);
     v
 }
 
@@ -147,6 +152,9 @@ pub(crate) fn decode_config(b: &[u8]) -> std::result::Result<Config, &'static [u
     };
     cfg.request_split = RequestSplit::from_id(b[61]).ok_or(bad)?;
     cfg.wire_seat = (b[62] != 0).then_some(usize::from(b[62]));
+    cfg.release = crate::quorum::ReleaseOrder::from_byte(b[65]).ok_or(bad)?;
+    cfg.chain_slot = u64::from_le_bytes(b[66..74].try_into().unwrap());
+    cfg.chain_slot_hash = b[74..106].try_into().unwrap();
     Ok(cfg)
 }
 
@@ -173,6 +181,15 @@ const REFUSALS: &[(&[u8], &str)] = &[
     (b"bad signature", "the notary refused the prover's signature on the session id"),
     (b"puzzle unsolved", "the prover did not solve the hello puzzle"),
     (b"busy", "the notary is at its session cap or memory budget"),
+    (b"chain order not served", "the notary does not watch a chain, so it cannot release in chain order"),
+    (
+        b"slot not after the claim",
+        "the session's slot is not a finalized slot inside the request's claim window, with its hash, on the chain the notary watches",
+    ),
+    (
+        b"request not open",
+        "the request account is not claimed by a bonded submitter before its deadline for this engine, on the chain the notary watches",
+    ),
 ];
 
 /// The reason for a refusal `verdict` ([`REFUSALS`]).
@@ -399,6 +416,10 @@ pub struct NotaryLimits {
     /// check against its log that exactly the agreed request records went up ([`crate::relay`]).
     /// The server then sees this notary's address. Default: no.
     pub hold_connection: Option<Upstream>,
+    /// Serve chain-ordered release ([`crate::chain`]): the chain this notary reads, at finalized
+    /// commitment, from a validator its operator chose. Default: none, and chain-ordered
+    /// sessions are refused.
+    pub chain: Option<crate::chain::ChainSeat>,
 }
 
 /// Where a notary that holds the server connection connects ([`NotaryLimits::hold_connection`]).
@@ -434,6 +455,7 @@ impl Default for NotaryLimits {
             split_hybrid: false,
             puzzle_bits: 0,
             hold_connection: None,
+            chain: None,
         }
     }
 }
@@ -478,6 +500,13 @@ pub(crate) fn check_hello(
     }
     if notary.limits.provers.as_ref().is_some_and(|p| !p.contains(&pqtlsn_crypto::keccak::sha3_256(prover_key))) {
         return Err(b"prover not served");
+    }
+    // Chain-ordered release: the session's request account is claimed, before its deadline, and
+    // accepts this engine, on the chain this seat watches, before anything is allocated (A5).
+    if cfg.release == crate::quorum::ReleaseOrder::ChainOrdered {
+        let chain = notary.limits.chain.as_ref().ok_or(&b"chain order not served"[..])?;
+        let reg = crate::chain::check_registered(&*chain.view, &cfg.context, cfg.engine).map_err(|_| &b"request not open"[..])?;
+        crate::chain::check_slot(&*chain.view, &reg, cfg.chain_slot, &cfg.chain_slot_hash).map_err(|_| &b"slot not after the claim"[..])?;
     }
     (notary.policy)(server_name).ok_or(b"server not served")
 }
@@ -569,6 +598,9 @@ pub fn serve_notary_admitted(
     let (net, stats) = tcp_net(1, vec![Some(stream), None]).map_err(|_| MpcError::PeerAborted)?;
     let roster = vec![prover_key, identity.public_key()];
     let mut sp = SessionParty::new(Party::new(net, sid), cfg, identity, roster, policy);
+    if let Some(chain) = notary.limits.chain.as_ref().filter(|_| cfg.release == crate::quorum::ReleaseOrder::ChainOrdered) {
+        chain.attach(&mut sp);
+    }
     let upstream = notary.limits.hold_connection.as_ref().map(|u| u.address(&server_name));
     let mut relay = |sp: &mut SessionParty| open_relay(sp, upstream.as_deref(), local, prover);
     let phases = seat_loop(&mut sp, &stats, deadlines, &mut hook, &mut relay)?;
@@ -615,6 +647,10 @@ pub(crate) fn seat_loop(
             "request" => "request",
             "response" => "response",
             "release" => "release",
+            // A chain-ordered session is for one request account, named in its configuration.
+            "renew" if cfg.release == crate::quorum::ReleaseOrder::ChainOrdered => {
+                return Err(MpcError::Refused("a chain-ordered session is not renewed: a new request is a new session"));
+            }
             "renew" => {
                 renew_party(sp);
                 start_session(sp)?;
@@ -630,7 +666,9 @@ pub(crate) fn seat_loop(
         }
         idle = false;
         if let Some(d) = deadlines {
-            sp.party.net.set_deadline(Some(Instant::now() + d.phase));
+            // Under chain order the release also waits for the finalized commitment.
+            let wait = if name == "release" && cfg.release == crate::quorum::ReleaseOrder::ChainOrdered { sp.chain_poll.1 } else { Duration::ZERO };
+            sp.party.net.set_deadline(Some(Instant::now() + d.phase + wait));
         }
         let before = stats.snapshot();
         let start = Instant::now();
@@ -700,8 +738,13 @@ mod tests {
             request_split,
             wire_seat,
             committee,
+            release,
+            chain_slot,
+            chain_slot_hash,
         } = c;
-        format!("{group:?} {suite:?} {mode:?} {engine:?} {seal_links} {max_request_len} {keygen:?} {context:?} {rho} {key_exchange:?} {request_split:?} {wire_seat:?} {committee:?}")
+        format!(
+            "{group:?} {suite:?} {mode:?} {engine:?} {seal_links} {max_request_len} {keygen:?} {context:?} {rho} {key_exchange:?} {request_split:?} {wire_seat:?} {committee:?} {release:?} {chain_slot} {chain_slot_hash:?}"
+        )
     }
 
     /// Configurations that differ from a base in every field, one at a time, among them each
@@ -729,6 +772,9 @@ mod tests {
             with(&|c| c.request_split = RequestSplit::KeyUpdate { ask_server: false }),
             with(&|c| c.request_split = RequestSplit::KeyUpdate { ask_server: true }),
             with(&|c| c.wire_seat = Some(1)),
+            with(&|c| c.release = crate::quorum::ReleaseOrder::ChainOrdered),
+            with(&|c| c.chain_slot = 1 << 40),
+            with(&|c| c.chain_slot_hash = [0x5a; 32]),
             with(&|c| {
                 c.mode = Mode::Quorum { seats: 4, threshold: 3 };
                 c.committee = Some(crate::session::Committee::new(&[1, 3, 4]).unwrap());

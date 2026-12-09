@@ -57,6 +57,8 @@ def sha3_256 (msg : List UInt8) : List UInt8 := sponge 136 0x06 msg 32
 def sha3_512 (msg : List UInt8) : List UInt8 := sponge 72 0x06 msg 64
 def shake128 (msg : List UInt8) (outLen : Nat) : List UInt8 := sponge 168 0x1F msg outLen
 def shake256 (msg : List UInt8) (outLen : Nat) : List UInt8 := sponge 136 0x1F msg outLen
+/-- Keccak-256 with the original submission's `0x01` padding, as `sol_keccak256` computes it. -/
+def keccak256 (msg : List UInt8) : List UInt8 := sponge 136 0x01 msg 32
 
 /-- The sponge agrees with the existing one-block SHA3-512 on the empty string. -/
 theorem sha3_512_short_eq : sha3_512 [] = PqTlsn.Spec.Keccak.sha3_512 [] := by
@@ -73,6 +75,19 @@ theorem shake128_empty :
 
 theorem shake256_empty :
     (shake256 [] 8) = [0x46, 0xb9, 0xdd, 0x2b, 0x0b, 0xa8, 0x8d, 0x13] := by
+  decide +kernel
+
+/-- The one-block `PqTlsn.Spec.Keccak.keccak256` the circuits are proved against agrees with the
+sponge on the shapes it is used at: the empty string, and the SATS commitment inputs of 43 and 59
+bytes (`"pqtlsn/sats"` and a 32- or 48-byte secret). -/
+theorem keccak256_short_eq :
+    keccak256 [] = PqTlsn.Spec.Keccak.keccak256 [] ∧
+    keccak256 (List.replicate 43 0xa5) = PqTlsn.Spec.Keccak.keccak256 (List.replicate 43 0xa5) ∧
+    keccak256 (List.replicate 59 0x5a) = PqTlsn.Spec.Keccak.keccak256 (List.replicate 59 0x5a) := by
+  decide +kernel
+
+/-- Keccak-256 is not SHA3-256: the padding differs (the negative control for the `0x01` pad). -/
+theorem keccak256_ne_sha3_256 : keccak256 [] ≠ sha3_256 [] := by
   decide +kernel
 
 end PqTlsn.Spec.Sha3

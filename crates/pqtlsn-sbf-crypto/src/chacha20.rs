@@ -28,28 +28,40 @@ impl Key {
     }
 }
 
+/// SBF has 64-bit registers and the build emits no 32-bit ALU instructions, so a `u32` add or
+/// rotate costs an extra mask each. The quarter round therefore runs on `u64` lanes whose high 32
+/// bits are don't-care: additions and XORs never look at them, and a rotation masks only the input
+/// of its right shift (the left shift's spill above bit 31 is again don't-care). Low 32 bits are
+/// exactly ChaCha's at every step; the result is masked once at the end.
 macro_rules! qr {
     ($a:ident, $b:ident, $c:ident, $d:ident) => {
         $a = $a.wrapping_add($b);
-        $d = ($d ^ $a).rotate_left(16);
+        $d ^= $a;
+        $d = ($d << 16) | (($d & M) >> 16);
         $c = $c.wrapping_add($d);
-        $b = ($b ^ $c).rotate_left(12);
+        $b ^= $c;
+        $b = ($b << 12) | (($b & M) >> 20);
         $a = $a.wrapping_add($b);
-        $d = ($d ^ $a).rotate_left(8);
+        $d ^= $a;
+        $d = ($d << 8) | (($d & M) >> 24);
         $c = $c.wrapping_add($d);
-        $b = ($b ^ $c).rotate_left(7);
+        $b ^= $c;
+        $b = ($b << 7) | (($b & M) >> 25);
     };
 }
+
+const M: u64 = 0xffff_ffff;
 
 /// Keystream block `counter` under `k` as sixteen words (before serialisation).
 #[inline(always)]
 pub fn block_words(k: &Key, counter: u32) -> [u32; 16] {
     let [k0, k1, k2, k3, k4, k5, k6, k7] = k.key;
     let [n0, n1, n2] = k.nonce;
-    let (mut x0, mut x1, mut x2, mut x3) = (SIGMA[0], SIGMA[1], SIGMA[2], SIGMA[3]);
-    let (mut x4, mut x5, mut x6, mut x7) = (k0, k1, k2, k3);
-    let (mut x8, mut x9, mut x10, mut x11) = (k4, k5, k6, k7);
-    let (mut x12, mut x13, mut x14, mut x15) = (counter, n0, n1, n2);
+    let w = |x: u32| x as u64;
+    let (mut x0, mut x1, mut x2, mut x3) = (w(SIGMA[0]), w(SIGMA[1]), w(SIGMA[2]), w(SIGMA[3]));
+    let (mut x4, mut x5, mut x6, mut x7) = (w(k0), w(k1), w(k2), w(k3));
+    let (mut x8, mut x9, mut x10, mut x11) = (w(k4), w(k5), w(k6), w(k7));
+    let (mut x12, mut x13, mut x14, mut x15) = (w(counter), w(n0), w(n1), w(n2));
     let mut r = 0;
     while r < 10 {
         qr!(x0, x4, x8, x12);
@@ -62,23 +74,24 @@ pub fn block_words(k: &Key, counter: u32) -> [u32; 16] {
         qr!(x3, x4, x9, x14);
         r += 1;
     }
+    let f = |x: u64, i: u32| (x as u32).wrapping_add(i);
     [
-        x0.wrapping_add(SIGMA[0]),
-        x1.wrapping_add(SIGMA[1]),
-        x2.wrapping_add(SIGMA[2]),
-        x3.wrapping_add(SIGMA[3]),
-        x4.wrapping_add(k0),
-        x5.wrapping_add(k1),
-        x6.wrapping_add(k2),
-        x7.wrapping_add(k3),
-        x8.wrapping_add(k4),
-        x9.wrapping_add(k5),
-        x10.wrapping_add(k6),
-        x11.wrapping_add(k7),
-        x12.wrapping_add(counter),
-        x13.wrapping_add(n0),
-        x14.wrapping_add(n1),
-        x15.wrapping_add(n2),
+        f(x0, SIGMA[0]),
+        f(x1, SIGMA[1]),
+        f(x2, SIGMA[2]),
+        f(x3, SIGMA[3]),
+        f(x4, k0),
+        f(x5, k1),
+        f(x6, k2),
+        f(x7, k3),
+        f(x8, k4),
+        f(x9, k5),
+        f(x10, k6),
+        f(x11, k7),
+        f(x12, counter),
+        f(x13, n0),
+        f(x14, n1),
+        f(x15, n2),
     ]
 }
 

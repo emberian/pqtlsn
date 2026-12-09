@@ -26,8 +26,8 @@ pub struct SessionParty {
     pub(crate) master: Option<Vec<Handle>>,
     /// The transcript hash through the server `Finished`, from this party's own verification.
     pub(crate) handshake_hash: Option<Vec<u8>>,
-    /// [`crate::quorum::cert_chain_digest`] of the chain this party verified.
-    pub(crate) server_cert_digest: Option<[u8; 32]>,
+    /// [`crate::quorum::server_key_digest`] of the chain this party verified.
+    pub(crate) server_key: Option<[u8; 32]>,
     /// That chain. A seat validates it again at the time it signs
     /// ([`SessionParty::own_statement`]), so the signed time is a time it was valid.
     pub(crate) server_chain: Option<Vec<Vec<u8>>>,
@@ -44,11 +44,10 @@ pub struct SessionParty {
     /// against when the seats hand it over.
     pub(super) tail: Option<(Vec<Vec<u8>>, Vec<u8>)>,
     /// The request records this party made or agreed to, in wire order.
-    pub(super) request_records: Vec<Vec<u8>>,
+    pub(crate) request_records: Vec<Vec<u8>>,
     /// This seat's log of the relayed connection ([`crate::relay`]), when it is on the path.
     pub wire_log: Option<Arc<crate::relay::WireLog>>,
     pub(super) seq: u64,
-    pub(crate) request_commit: [u8; 32],
     /// [`pqtlsn_tls::request::template_digest`] of the request this party checked.
     pub(crate) request_template: Option<[u8; 32]>,
     /// Prover: the pad on `SATS_0`.
@@ -69,6 +68,17 @@ pub struct SessionParty {
     pub(super) ks_ms: Option<([u32; 8], Vec<Handle>)>,
     /// Prover under [`Fault::ForgeResponse`]: the commitment to the forged copy it relayed.
     pub(crate) forged_response: Option<[u8; 32]>,
+    /// The chain this party reads under chain-ordered release ([`crate::chain`]).
+    pub(crate) chain: Option<Arc<dyn crate::chain::ChainView>>,
+    /// Prover, chain-ordered release: how it posts the response commitment.
+    pub(crate) committer: Option<Arc<dyn crate::chain::Committer>>,
+    /// Prover, chain-ordered release: the response records' commitment and the records.
+    pub(crate) chain_response: Option<([u8; 32], Vec<Vec<u8>>)>,
+    /// Seat, chain-ordered release: how often to read the chain, and how long to wait for the
+    /// commitment.
+    pub(crate) chain_poll: (Duration, Duration),
+    /// Prover: the seats' Jorts public keys, by seat index, where known.
+    pub(crate) jorts_keys: Vec<Option<[u8; pqtlsn_sol_wire::jorts::PK_LEN]>>,
 }
 
 /// Stages prepared before the `ClientHello`: the handshake stage built (authenticated engine), or
@@ -139,7 +149,7 @@ impl SessionParty {
             handshake_secrets: None,
             master: None,
             handshake_hash: None,
-            server_cert_digest: None,
+            server_key: None,
             server_chain: None,
             resp_commit: None,
             sats_commitment: None,
@@ -149,7 +159,6 @@ impl SessionParty {
             request_records: Vec::new(),
             wire_log: None,
             seq: 0,
-            request_commit: [0; 32],
             request_template: None,
             sats_pad: None,
             sats_share: None,
@@ -161,6 +170,11 @@ impl SessionParty {
             ahead: Ahead::default(),
             ks_ms: None,
             forged_response: None,
+            chain: None,
+            committer: None,
+            chain_response: None,
+            chain_poll: (Duration::from_millis(500), Duration::from_secs(300)),
+            jorts_keys: Vec::new(),
         }
     }
 
@@ -195,6 +209,24 @@ impl SessionParty {
     #[must_use]
     pub fn signed_statement(&self) -> Option<&[u8]> {
         self.signed_statement.as_deref()
+    }
+
+    /// Chain-ordered release ([`crate::chain`]): the chain this party reads and, for the prover,
+    /// how it posts the response commitment and the seats' Jorts keys it checks signatures under.
+    pub fn set_chain(
+        &mut self,
+        view: Arc<dyn crate::chain::ChainView>,
+        committer: Option<Arc<dyn crate::chain::Committer>>,
+        jorts_keys: Vec<Option<[u8; pqtlsn_sol_wire::jorts::PK_LEN]>>,
+    ) {
+        self.chain = Some(view);
+        self.committer = committer;
+        self.jorts_keys = jorts_keys;
+    }
+
+    /// Seat: how often it reads the chain and how long it waits for the commitment.
+    pub fn set_chain_poll(&mut self, every: Duration, timeout: Duration) {
+        self.chain_poll = (every, timeout);
     }
 
     /// Whether this party is a seat outside the committee ([`Committee`]): it computes nothing.
@@ -520,7 +552,7 @@ impl SessionParty {
                 }
                 if self.party.fault == Fault::ForgeResponse && tag == b"response" && p == last {
                     copy = forged(&copy);
-                    self.forged_response = unframe_records(&copy).map(|r| response_commitment(&r));
+                    self.forged_response = unframe_records(&copy).and_then(|r| response_commitment(&self.party.sid, &r));
                 }
                 if cfg.outer(p) {
                     self.party.net.offer_physical(p, copy);
@@ -722,16 +754,16 @@ impl SessionParty {
         let recs = unframe_records(&flight).ok_or(MpcError::Malformed("relayed flight"))?;
         let verified =
             verify_flight(&self.policy, cfg.suite, &shts, transcript, &recs).map_err(|_| MpcError::Refused("the server flight does not verify"))?;
-        let digest = cert_chain_digest(&verified.certificate_chain);
+        let digest = server_key_digest(&verified.certificate_chain).ok_or(MpcError::Refused("the leaf certificate does not parse"))?;
         let handshake_hash = cfg.suite.hash().hash(&verified.transcript);
         self.handshake_hash = Some(handshake_hash.clone());
-        self.server_cert_digest = Some(digest);
+        self.server_key = Some(digest);
         self.server_chain = Some(verified.certificate_chain.clone());
         Ok(FlightOutcome {
             hello_hash: self.hello_hash.clone().expect("set with the secrets"),
             handshake_hash,
             transcript: verified.transcript,
-            server_cert_digest: digest,
+            server_key: digest,
             certificate_chain: verified.certificate_chain,
         })
     }
@@ -744,6 +776,17 @@ impl SessionParty {
         if self.resp_commit.is_some() {
             return Err(MpcError::Protocol("the response is already committed"));
         }
+        // Chain-ordered release: the response goes to the chain, not to the seats. The prover
+        // commits to it there; every party's statement names none.
+        if self.cfg.release == ReleaseOrder::ChainOrdered {
+            if self.party.me() == 0 {
+                let recs = records.ok_or(MpcError::Protocol("the prover holds the response"))?;
+                let c = response_commitment(&self.party.sid, recs).ok_or(MpcError::Malformed("a response record is not a protected record"))?;
+                self.chain_response = Some((c, recs.to_vec()));
+            }
+            self.resp_commit = Some([0; 32]);
+            return Ok([0; 32]);
+        }
         let got = self.relay(b"response", records.map(frame_records).as_deref())?;
         // Each record is a protected record, so its position is its sequence number under SATS_0.
         let recs = unframe_records(&got).ok_or(MpcError::Malformed("relayed response"))?;
@@ -754,7 +797,7 @@ impl SessionParty {
         if let Some(log) = self.wire_log()? {
             log.check_request(&self.request_records)?;
         }
-        let c = response_commitment(&recs);
+        let c = response_commitment(&self.party.sid, &recs).ok_or(MpcError::Malformed("a response record is not a protected record"))?;
         self.resp_commit = Some(c);
         // The response is fixed: CATS_1 can no longer change what the server answered.
         self.hand_over_client_update()?;
@@ -912,9 +955,6 @@ impl SessionParty {
         if self.is_outer() {
             // The records as every committee seat made them, against the template checked above.
             let records = unframe_records(&self.hear_committee(b"request")?).ok_or(MpcError::Malformed("request records"))?;
-            for r in &records {
-                self.request_commit = extend_request_commitment(&self.request_commit, r);
-            }
             self.seq = records.len() as u64;
             self.request_template = Some(template_digest);
             self.request_records = records.clone();
@@ -981,9 +1021,6 @@ impl SessionParty {
                     return Err(MpcError::Cheat { check: Check::Broadcast, peer: Some(p) });
                 }
             }
-            for r in &tail_records {
-                self.request_commit = extend_request_commitment(&self.request_commit, r);
-            }
             if me == 0 {
                 self.tail = Some((tail_records.clone(), tail.to_vec()));
             }
@@ -1046,7 +1083,6 @@ impl SessionParty {
         record.extend_from_slice(&ct);
         record.extend_from_slice(&tag);
         self.seq += 1;
-        self.request_commit = extend_request_commitment(&self.request_commit, &record);
         Ok(record)
     }
 
@@ -1073,7 +1109,6 @@ impl SessionParty {
         record.extend_from_slice(&ct);
         record.extend_from_slice(&tag);
         self.seq += 1;
-        self.request_commit = extend_request_commitment(&self.request_commit, &record);
         Ok(record)
     }
 

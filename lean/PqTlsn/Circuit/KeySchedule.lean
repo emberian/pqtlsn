@@ -13,7 +13,7 @@ theorem says what the program outputs on the bits of the stated inputs:
   (transcript hash `hh`) and `derived` (`sha256 []`): `CHTS ‖ SHTS ‖ IV1(D) ‖ IV2(D)`.
 * `msProg`: from `IV2(D)` and `inner D 0^32`: `IV1(MS) ‖ IV2(MS)`, `MS = HKDF-Extract(D, 0^32)`.
 * `a1Prog`: from `IV2(MS)` and the inner digests for `c ap traffic`, `s ap traffic` (`hh`):
-  `CATS ‖ SATS ‖ IV1(CATS) ‖ IV2(CATS) ‖ SHA3-512("pqtlsn/sats" ‖ SATS)[..32]`.
+  `CATS ‖ SATS ‖ IV1(CATS) ‖ IV2(CATS) ‖ Keccak-256("pqtlsn/sats" ‖ SATS)`.
 * `a2Prog`: from `IV2(CATS)` and the inner digests for `key`, `iv`: `key ‖ iv`.
 
 Whether opening `IV1` is sound is a property of the protocol, not of these circuits; it is
@@ -342,14 +342,15 @@ theorem ms_eval (D : List UInt8) (hD : D.length = 32) :
 
 /-! ## A1: the application traffic secrets, the client key states and the SATS commitment -/
 
-def satsPad : List UInt8 := [0x06] ++ List.replicate 27 0 ++ [0x80]
+/-- The Keccak-256 padding of `"pqtlsn/sats" ‖ SATS_0` (43 bytes). -/
+def satsPad : List UInt8 := PqTlsn.Circuit.AppStage.satsPad32
 
 def a1P : PB (List Lin) := do
   let s := inState 0
   let cats ← finishP s (inBytes 32 32)
   let sats ← finishP s (inBytes 64 32)
   let ck ← hmacKeyP cats
-  let c ← gP (constBytes satsDomain ++ sats ++ constBytes satsPad)
+  let c ← PqTlsn.Circuit.AppStage.kP (constBytes satsDomain ++ sats ++ constBytes satsPad)
   pure (bytesLins cats ++ bytesLins sats ++ keyLins ck ++ bytesLins c)
 
 def a1Input (MS hh : List UInt8) : List Bool :=
@@ -359,7 +360,7 @@ def a1Input (MS hh : List UInt8) : List Bool :=
 def a1Spec (MS hh : List UInt8) : List Bool :=
   let cats := deriveSecret MS "c ap traffic" hh
   let sats := deriveSecret MS "s ap traffic" hh
-  bytesBits cats ++ bytesBits sats ++ keyBits cats ++ bytesBits ((sha3_512 (satsDomain ++ sats)).take 32)
+  bytesBits cats ++ bytesBits sats ++ keyBits cats ++ bytesBits (keccak256 (satsDomain ++ sats))
 
 theorem a1Input_length (MS hh : List UInt8) : (a1Input MS hh).length = 768 := by
   simp [a1Input, stateBits_length, inner_bits]
@@ -373,7 +374,7 @@ theorem a1P_sound (MS hh : List UInt8) (hMS : MS.length = 32) :
   refine PSound.bind (outer_sound _ _ MS (labelInfo 32 "c ap traffic" hh) (by omega)) fun cats => ?_
   refine PSound.bind (outer_sound _ _ MS (labelInfo 32 "s ap traffic" hh) (by omega)) fun sats => ?_
   refine PSound.bind (hmacKeyP_sound cats (deriveSecret MS "c ap traffic" hh)) fun ck => ?_
-  refine PSound.bind (gP_sound _ (satsDomain ++ S) (by omega)) fun c => PSound.pure _ ?_
+  refine PSound.bind (PqTlsn.Circuit.AppStage.kP_sound _ (satsDomain ++ S) (by omega)) fun c => PSound.pure _ ?_
   intro w hc hck hsats hcats hw
   let IC := inner MS (labelInfo 32 "c ap traffic" hh)
   let IS := inner MS (labelInfo 32 "s ap traffic" hh)
@@ -387,8 +388,8 @@ theorem a1P_sound (MS hh : List UInt8) (hMS : MS.length = 32) :
   have ks := hsats hs his
   rw [← deriveSecret_hmac] at kc ks
   have hblk := ((BsDen.const w satsDomain).append ks).append (BsDen.const w satsPad)
-  have e : sha3_512Block (satsDomain ++ S) = satsDomain ++ S ++ satsPad := by
-    simp [sha3_512Block, hlen, satsPad, List.append_assoc]
+  have e : keccak256Block (satsDomain ++ S) = satsDomain ++ S ++ satsPad := by
+    simp [keccak256Block, hlen, satsPad, PqTlsn.Circuit.AppStage.satsPad32, List.append_assoc]
   rw [← e] at hblk
   exact (((BitsDen.bytes kc).append (BitsDen.bytes ks)).append (BitsDen.key (hck kc))).append (BitsDen.bytes (hc hblk))
 
@@ -398,7 +399,7 @@ theorem pfresh_a1P : PFresh a1P 768 fun n o => ∀ l ∈ o, l.below n = true := 
   refine PFresh.bind (pfresh_finishP hs (inBytes_below 32 32 768 (by decide))) fun cats n1 h1 hcats => ?_
   refine PFresh.bind (pfresh_finishP (hs.mono h1) (inBytes_below 64 32 n1 (by omega))) fun sats n2 h2 hsats => ?_
   refine PFresh.bind (pfresh_hmacKeyP (hcats.mono h2)) fun ck n3 h3 hck => ?_
-  refine PFresh.bind (pfresh_gP (((BytesBelow.const _ _).append (hsats.mono h3)).append (BytesBelow.const _ _)))
+  refine PFresh.bind (PqTlsn.Circuit.AppStage.pfresh_kP (((BytesBelow.const _ _).append (hsats.mono h3)).append (BytesBelow.const _ _)))
     fun c n4 h4 hc => PFresh.pure _ fun n5 h5 l hl => ?_
   simp only [keyLins, List.mem_append] at hl
   rcases hl with ((hl | hl) | hl | hl) | hl
@@ -412,7 +413,7 @@ def a1Prog : Prog := program 768 a1P id
 
 /-- **A1.** On `IV2(MS)` and the inner digests of `MS` for `c ap traffic` and `s ap traffic`
 (transcript hash `hh`), the emitted program outputs
-`CATS_0 ‖ SATS_0 ‖ IV1(CATS_0) ‖ IV2(CATS_0) ‖ SHA3-512("pqtlsn/sats" ‖ SATS_0)[..32]`. -/
+`CATS_0 ‖ SATS_0 ‖ IV1(CATS_0) ‖ IV2(CATS_0) ‖ Keccak-256("pqtlsn/sats" ‖ SATS_0)`. -/
 theorem a1_eval (MS hh : List UInt8) (hMS : MS.length = 32) :
     ∀ t, t < (a1Spec MS hh).length →
       (a1Prog.outputs.getD t (Lin.const false)).val (a1Prog.eval (listInput (a1Input MS hh))) = (a1Spec MS hh).getD t false := by

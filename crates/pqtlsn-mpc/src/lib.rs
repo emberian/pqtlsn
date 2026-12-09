@@ -47,6 +47,7 @@ pub use session::{Config, Engine, HandshakeEngine, KeyExchange, Mode, Session};
 pub mod abit;
 pub mod aesgcm;
 pub mod arith;
+pub mod chain;
 pub mod circuit;
 pub mod clear;
 pub mod daemon;
@@ -72,6 +73,7 @@ pub mod session;
 pub mod shamir;
 #[cfg(unix)]
 pub mod signer;
+pub mod sol;
 pub mod split_hybrid;
 pub mod threehalves;
 pub mod triple;

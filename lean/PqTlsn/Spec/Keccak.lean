@@ -94,3 +94,35 @@ theorem sha3_512_empty : (sha3_512 []).take 8 = [0xa6, 0x9f, 0x73, 0xcc, 0xa2, 0
   decide +kernel
 
 end PqTlsn.Spec.Keccak
+
+namespace PqTlsn.Spec.Keccak
+
+/-! ## Keccak-256 of a message shorter than one block (`0x01` padding)
+
+The hash Solana's `sol_keccak256` computes: the Keccak submission's padding, `M ‖ 0x01 ‖ 0* ‖ 0x80`
+in a rate of 136 bytes, not FIPS 202's `0x06`. -/
+
+/-- The Keccak-256 block of a message of at most 134 bytes: `M ‖ 0x01 ‖ 0* ‖ 0x80`, 136 bytes. -/
+def keccak256Block (msg : List UInt8) : List UInt8 :=
+  msg ++ [0x01] ++ List.replicate (134 - msg.length) 0 ++ [0x80]
+
+/-- Keccak-256 of a message of at most 134 bytes: one permutation of the block in the rate
+(seventeen lanes), the digest the first 32 bytes of the state, lane by lane little-endian. -/
+def keccak256 (msg : List UInt8) : List UInt8 :=
+  let s : State := Vector.ofFn fun i => if i.val < 17 then leLane (keccak256Block msg) i.val else 0
+  let o := keccakF s
+  (List.range 32).map fun j => UInt8.ofNat (o[j / 8]!.toNat / 2 ^ (8 * (j % 8)))
+
+/-- Keccak-256 of the empty string and of `"abc"` as Ethereum and `sol_keccak256` give them,
+checked by the kernel. -/
+theorem keccak256_empty : keccak256 [] =
+    [0xc5, 0xd2, 0x46, 0x01, 0x86, 0xf7, 0x23, 0x3c, 0x92, 0x7e, 0x7d, 0xb2, 0xdc, 0xc7, 0x03, 0xc0,
+     0xe5, 0x00, 0xb6, 0x53, 0xca, 0x82, 0x27, 0x3b, 0x7b, 0xfa, 0xd8, 0x04, 0x5d, 0x85, 0xa4, 0x70] := by
+  decide +kernel
+
+theorem keccak256_abc : keccak256 [0x61, 0x62, 0x63] =
+    [0x4e, 0x03, 0x65, 0x7a, 0xea, 0x45, 0xa9, 0x4f, 0xc7, 0xd4, 0x7b, 0xa8, 0x26, 0xc8, 0xd6, 0x67,
+     0xc0, 0xd1, 0xe6, 0xe3, 0x3a, 0x64, 0xa0, 0x36, 0xec, 0x44, 0xf5, 0x8f, 0xa1, 0x2d, 0x6c, 0x45] := by
+  decide +kernel
+
+end PqTlsn.Spec.Keccak

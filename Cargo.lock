@@ -503,6 +503,7 @@ dependencies = [
  "hex",
  "pqtlsn-crypto",
  "pqtlsn-mpc",
+ "pqtlsn-sol-wire",
  "pqtlsn-tls",
  "serde_json",
 ]
@@ -514,6 +515,7 @@ dependencies = [
  "aes",
  "fips204",
  "getrandom",
+ "pqtlsn-sol-wire",
  "zeroize",
 ]
 
@@ -523,6 +525,7 @@ version = "0.1.0"
 dependencies = [
  "peak_alloc",
  "pqtlsn-crypto",
+ "pqtlsn-sol-wire",
  "pqtlsn-tls",
  "rcgen",
  "rustix",
@@ -542,6 +545,13 @@ version = "0.1.0"
 dependencies = [
  "pqtlsn-tls",
  "serde_json",
+]
+
+[[package]]
+name = "pqtlsn-sol-wire"
+version = "0.1.0"
+dependencies = [
+ "pqtlsn-crypto",
 ]
 
 [[package]]

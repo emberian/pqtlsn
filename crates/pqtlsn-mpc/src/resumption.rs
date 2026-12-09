@@ -130,7 +130,7 @@
 //!
 //! # (3) What a receipt from this engine attests
 //!
-//! The statement's `server_cert_digest` is the chain the notary verified in **its own** full
+//! The statement's `server_key` is the chain the notary verified in **its own** full
 //! handshake with `server_name`, inside the same session, moments before; `hello_hash`,
 //! `handshake_hash` and the server handshake traffic secret are all zero (the notary never knows
 //! them, and must not); the engine byte names [`crate::session::Engine::Resumption`]. With the
@@ -159,12 +159,11 @@
 
 use crate::circuit::{const_bytes, Builder};
 use crate::error::{MpcError, Result};
-use crate::gadgets;
 use crate::garble::{Handle, Output, Stage};
 #[allow(unused_imports)]
 use crate::gtp::Gtp;
 use crate::party::Party;
-use crate::quorum::{cert_chain_digest, SATS_COMMITMENT_DOMAIN};
+use crate::quorum::server_key_digest;
 use crate::session::{stage_id, Config};
 use crate::xorand::Program;
 use pqtlsn_crypto::hmac_states;
@@ -253,9 +252,8 @@ pub fn application_stage(cfg: &Config) -> Stage {
     keep.extend(Program::TrafficKeysSha256.prog().instantiate(&mut b, &cats));
     keep.extend_from_slice(&d);
     let q = b.xor_many(&sats, &pad);
-    let mut committed = const_bytes(SATS_COMMITMENT_DOMAIN);
-    committed.extend_from_slice(&sats);
-    let commitment = gadgets::sha3_512_short(&mut b, &committed)[..256].to_vec();
+    // `PqTlsn.Circuit.AppStage.satsCommit_eval`: Keccak-256("pqtlsn/sats" || SATS).
+    let commitment = Program::SatsCommitKeccak256.prog().instantiate(&mut b, &sats);
     Stage {
         id: stage_id("resumption/application", &[&cfg.suite.id().to_be_bytes()]),
         circuit: b.finish(),
@@ -401,7 +399,7 @@ pub struct Ticket {
     psk: Zeroizing<Vec<u8>>,
     /// The chain the notary verified under its [`FlightPolicy`], as sent.
     pub certificate_chain: Vec<Vec<u8>>,
-    /// [`crate::quorum::cert_chain_digest`] of it.
+    /// [`crate::quorum::server_key_digest`] of it.
     pub cert_digest: [u8; 32],
 }
 
@@ -642,7 +640,7 @@ pub fn fetch_ticket(wire: &mut dyn RecordWire, group: NamedGroup, suite: CipherS
     let psk = Zeroizing::new(tls13::resumption_psk(alg, &rms, &t.nonce));
     let close = client.seal(1, CONTENT_ALERT, &[1, 0]).map_err(tls)?;
     wire.send(&close.encode())?;
-    let digest = cert_chain_digest(&verified.certificate_chain);
+    let digest = server_key_digest(&verified.certificate_chain).ok_or(MpcError::Refused("the leaf certificate does not parse"))?;
     Ok(Ticket {
         server_name: policy.server_name.clone(),
         group,
@@ -758,7 +756,7 @@ pub(crate) fn ticket(p: &mut crate::session::SessionParty, stream: Option<&mut T
         let stream = stream.ok_or(MpcError::Protocol("the prover relays the ticket connection"))?;
         serve_relay(&mut p.party, stream)?;
         let offer = Resumption::decode(&p.party.net.recv(NOTARY)?)?;
-        p.server_cert_digest = Some(cert_chain_digest(&offer.certificate_chain));
+        p.server_key = Some(server_key_digest(&offer.certificate_chain).ok_or(MpcError::Refused("the leaf certificate does not parse"))?);
         p.server_chain = Some(offer.certificate_chain.clone());
         let st = state(p)?;
         st.chain = offer.certificate_chain.clone();
@@ -772,7 +770,7 @@ pub(crate) fn ticket(p: &mut crate::session::SessionParty, stream: Option<&mut T
     wire.close()?;
     let t = fetched?;
     p.party.net.send(PROVER, t.resumption().encode())?;
-    p.server_cert_digest = Some(t.cert_digest);
+    p.server_key = Some(t.cert_digest);
     p.server_chain = Some(t.certificate_chain.clone());
     let st = state(p)?;
     st.chain = t.certificate_chain.clone();
@@ -914,14 +912,14 @@ pub(crate) fn handshake(p: &mut crate::session::SessionParty, hellos: Option<(&[
 pub(crate) fn server_flight(p: &mut crate::session::SessionParty, records: Option<&[Vec<u8>]>) -> Result<crate::session::FlightOutcome> {
     let cfg = p.cfg;
     let alg = cfg.suite.hash();
-    let digest = p.server_cert_digest.ok_or(MpcError::Protocol("fetch the ticket first"))?;
+    let digest = p.server_key.ok_or(MpcError::Protocol("fetch the ticket first"))?;
     if p.party.me() == NOTARY {
         let chain = state(p)?.chain.clone();
         return Ok(crate::session::FlightOutcome {
             hello_hash: Vec::new(),
             handshake_hash: Vec::new(),
             transcript: Vec::new(),
-            server_cert_digest: digest,
+            server_key: digest,
             certificate_chain: chain,
         });
     }
@@ -939,7 +937,7 @@ pub(crate) fn server_flight(p: &mut crate::session::SessionParty, records: Optio
         hello_hash: st.h1.clone().expect("set by the handshake"),
         handshake_hash: h2,
         transcript: flight.transcript,
-        server_cert_digest: digest,
+        server_key: digest,
         certificate_chain: st.chain.clone(),
     })
 }
@@ -1085,15 +1083,28 @@ mod tests {
             hello_hash: vec![0; 32],
             handshake_hash: vec![0; 32],
             server_handshake_traffic_secret: vec![0; 32],
-            server_cert_digest: [1; 32],
+            server_key: [1; 32],
             req_commit: [2; 32],
             resp_ciphertext_commit: [3; 32],
             sats_commitment: [4; 32],
             request_template: [5; 32],
             context: [6; 32],
+            release: crate::quorum::ReleaseOrder::Relayed,
+            chain: crate::quorum::ChainBinding::default(),
         };
-        let m = signed_message(&[7; 32], 1, 1, Engine::Resumption, KeyExchange::Shared, crate::relay::RequestBinding::Prover, &[1], &[[8; 32]], &st);
-        assert_eq!(m[36], 5);
+        let m = signed_message(
+            &[7; 32],
+            1,
+            1,
+            Engine::Resumption,
+            KeyExchange::Shared,
+            crate::relay::RequestBinding::Prover,
+            crate::keyupdate::RequestSplit::Joint,
+            &[1],
+            &[[8; 32]],
+            &st,
+        );
+        assert_eq!(m[148], 5);
         let p = SignedMessage::parse(&m).unwrap();
         assert_eq!((p.engine, p.key_exchange), (Engine::Resumption, KeyExchange::Shared));
         for (b, e) in [(1, Engine::Authenticated), (2, Engine::Asymmetric), (3, Engine::Authenticated), (4, Engine::Asymmetric)] {

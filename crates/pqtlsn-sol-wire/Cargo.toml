@@ -1,0 +1,15 @@
+[package]
+name = "pqtlsn-sol-wire"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "The byte layouts sol-pqtlsn's notary seats, prover and Solana program share: the statement, the record commitments, the seat signature (Jorts Everyday80). no_std, no allocation, no dependencies."
+
+[dependencies]
+
+[dev-dependencies]
+pqtlsn-crypto = { path = "../pqtlsn-crypto" }
+
+[lints]
+workspace = true

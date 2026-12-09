@@ -8,15 +8,17 @@
 //! response records as ciphertext. If the prover chose to disclose it, it also carries
 //! `server_application_traffic_secret_0`, and then anyone can read the response.
 //!
-//! # Byte format (`pqtlsn-receipt/1`)
+//! # Byte format (`pqtlsn-receipt/2`)
 //!
 //! Integers are big-endian; `vec32(x)` is a four-byte length then `x`, `vec16`, `vec8` likewise.
 //!
 //! ```text
-//! magic              16 bytes  "pqtlsn-receipt/1"
-//! signed_message     vec32     exactly the bytes every seat signed
+//! magic              16 bytes  "pqtlsn-receipt/2"
+//! signed_message     vec32     the statement message: the 434-byte statement H_C every seat
+//!                              signed, then its preimage (`crate::quorum::signed_message`)
 //! seat_keys          u16 count, then count x vec16(ML-DSA-87 verification key), by seat index
-//! signatures         u16 count, then count x (u16 seat, vec16(ML-DSA-87 signature))
+//! signatures         u16 count, then count x (u16 seat, vec16(ML-DSA-87 signature on H_C),
+//!                    vec16(Jorts Everyday80 signature on Keccak-256(H_C), or empty))
 //! certificate_chain  u16 count, then count x vec32(DER), as transmitted
 //! client_hello       vec32     the handshake message as sent
 //! server_hello       vec32     the handshake message as received
@@ -32,7 +34,8 @@
 //!
 //! # What a receipt attests
 //!
-//! [`Receipt::verify`] checks that the signed message parses with the statement as its exact tail;
+//! [`Receipt::verify`] checks that the signed message parses (its preimage hashing to the digests
+//! in the signed statement);
 //! that at least `t` distinct seats signed it under the keys carried (or under pinned keys,
 //! [`Receipt::verify_pinned`]); that the certificate chain, the hellos and both record lists hash
 //! to the statement's values; that the hellos are a TLS 1.3 exchange for the statement's server
@@ -56,7 +59,10 @@
 //!   a server that frames by RFC 9112 answered either the whole request or an incomplete one;
 //! * the response records were fixed before anyone on the prover's side could hold
 //!   `server_application_traffic_secret_0`, so once that secret is known they open to what the
-//!   server sent at sequence numbers `0..k`;
+//!   server sent at sequence numbers `0..k`. Under [`ReleaseOrder::Relayed`] the statement names
+//!   their commitment; under [`ReleaseOrder::ChainOrdered`] it names none, and the order is the
+//!   chain's: the receipt verifies the records' commitment ([`Verified::response_commitment`]) only
+//!   against what a verifier reads from the request account, which this function does not do;
 //! * the seats signed within [`crate::quorum::STATEMENT_TIME_SKEW`] of `time_unix` by their clocks.
 //!
 //! It does **not** attest:
@@ -92,8 +98,8 @@
 use crate::error::{MpcError, Result};
 use crate::notarize::{decrypt_response, Notarized};
 use crate::quorum::{
-    cert_chain_digest, count_valid_signatures, record_digest, request_commitment, response_commitment, sats_commitment, SeatSignature, SignedMessage,
-    Statement,
+    count_valid_signatures, record_root, request_commitment, response_commitment, sats_commitment, server_key_digest, statement_digest, ReleaseOrder,
+    SeatSignature, SignedMessage, Statement,
 };
 pub use crate::relay::RequestBinding;
 use crate::session::Engine;
@@ -104,7 +110,7 @@ use pqtlsn_tls::http::{completeness, Completeness};
 use pqtlsn_tls::webpki::{verify_chain, CertificateChainReport, P256CaPolicy, Roots};
 use pqtlsn_tls::wire::{parse_client_hello_body, parse_handshake_message, HS_CLIENT_HELLO};
 
-const MAGIC: &[u8; 16] = b"pqtlsn-receipt/1";
+const MAGIC: &[u8; 16] = b"pqtlsn-receipt/2";
 
 /// A notarization receipt (see the module documentation for its byte format).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -142,9 +148,18 @@ pub struct Verified {
     pub signers: Vec<usize>,
     /// SHA3-256 of each seat's verification key, by seat index: what a verifier pins.
     pub seat_key_digests: Vec<[u8; 32]>,
-    /// `(sequence number, H(aad, ciphertext, tag))` of every response record: what a proof about
-    /// a record's contents starts from.
+    /// `(sequence number, record root)` of every response record ([`crate::quorum::record_root`]):
+    /// what a proof about a record's contents starts from.
     pub response_record_digests: Vec<(u64, [u8; 32])>,
+    /// [`crate::quorum::response_commitment`] of the carried response records. Under
+    /// [`ReleaseOrder::Relayed`] it is the signed one; under [`ReleaseOrder::ChainOrdered`] it must be
+    /// compared with the request account's.
+    pub response_commitment: [u8; 32],
+    /// `Keccak-256(H_C)`: what each seat's Jorts key signed and the program stores.
+    pub statement_digest: [u8; 32],
+    /// Seats that carried a Jorts signature (not verified here: the program verifies it under the
+    /// key it pins).
+    pub jorts_signers: Vec<usize>,
     /// The response, if the secret was disclosed.
     pub response_plaintext: Option<Vec<u8>>,
     /// Whether the committed records end with the server's `close_notify` (known only if the
@@ -202,6 +217,7 @@ impl Receipt {
         for s in &self.signatures {
             v.extend_from_slice(&count16(s.seat));
             vec16(&mut v, &s.signature);
+            vec16(&mut v, &s.jorts);
         }
         v.extend_from_slice(&count16(self.certificate_chain.len()));
         for c in &self.certificate_chain {
@@ -229,7 +245,8 @@ impl Receipt {
         }
         let signed_message = r.vec(4)?;
         let seat_keys = (0..r.int(2)?).map(|_| r.vec(2)).collect::<Result<_>>()?;
-        let signatures = (0..r.int(2)?).map(|_| Ok(SeatSignature { seat: r.int(2)?, signature: r.vec(2)? })).collect::<Result<_>>()?;
+        let signatures =
+            (0..r.int(2)?).map(|_| Ok(SeatSignature { seat: r.int(2)?, signature: r.vec(2)?, jorts: r.vec(2)? })).collect::<Result<_>>()?;
         let certificate_chain = (0..r.int(2)?).map(|_| r.vec(4)).collect::<Result<_>>()?;
         let client_hello = r.vec(4)?;
         let server_hello = r.vec(4)?;
@@ -270,8 +287,8 @@ impl Receipt {
         if signers.len() < m.threshold {
             return Err(refused("fewer than t seats signed"));
         }
-        if cert_chain_digest(&self.certificate_chain) != st.server_cert_digest {
-            return Err(refused("the certificate chain is not the one the seats verified"));
+        if server_key_digest(&self.certificate_chain) != Some(st.server_key) {
+            return Err(refused("the certificate chain's leaf key is not the one the seats verified"));
         }
         if m.engine == Engine::Resumption {
             // The seats held no transcript and signed zeros for it; the chain is the one the seat
@@ -296,10 +313,11 @@ impl Receipt {
             check_hellos(&self.client_hello, &self.server_hello, st.group, &share, &st.server_name, &[st.suite])
                 .map_err(|_| refused("the hellos are not an exchange for the statement's server, group and suite"))?;
         }
-        if request_commitment(&self.request_records) != st.req_commit {
+        if request_commitment(&m.sid, &self.request_records) != Some(st.req_commit) {
             return Err(refused("the request records are not the ones the seats committed to"));
         }
-        if response_commitment(&self.response_records) != st.resp_ciphertext_commit {
+        let response = response_commitment(&m.sid, &self.response_records).ok_or(refused("a response record is not a protected record"))?;
+        if st.release == ReleaseOrder::Relayed && response != st.resp_ciphertext_commit {
             return Err(refused("the response records are not the ones the seats committed to"));
         }
         let opened = match &self.disclosed_sats {
@@ -312,6 +330,7 @@ impl Receipt {
             }
             None => None,
         };
+        let jorts_signers = self.signatures.iter().filter(|s| !s.jorts.is_empty() && signers.contains(&s.seat)).map(|s| s.seat).collect();
         Ok(Verified {
             statement: st.clone(),
             engine: m.engine,
@@ -322,7 +341,16 @@ impl Receipt {
             threshold: m.threshold,
             signers,
             seat_key_digests: self.seat_keys.iter().map(|k| sha3_256(k)).collect(),
-            response_record_digests: self.response_records.iter().enumerate().map(|(i, r)| (i as u64, record_digest(r))).collect(),
+            response_record_digests: self
+                .response_records
+                .iter()
+                .enumerate()
+                .map(|(i, r)| record_root(i as u32, r).map(|d| (i as u64, d)))
+                .collect::<Option<_>>()
+                .ok_or(refused("a response record is not a protected record"))?,
+            response_commitment: response,
+            statement_digest: statement_digest(&self.signed_message).expect("parsed"),
+            jorts_signers,
             http: opened.as_ref().and_then(|o| completeness(&o.plaintext).ok()),
             close_notify: opened.as_ref().map(|o| o.close_notify),
             response_plaintext: opened.map(|o| o.plaintext),

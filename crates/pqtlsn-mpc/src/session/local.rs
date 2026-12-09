@@ -60,6 +60,17 @@ impl Session {
         Ok(Self { parties, cfg, stats, phases: Vec::new(), last_errors: Vec::new(), remote: false, relay: None, phase_hook: None })
     }
 
+    /// Give party `i` the long-term identity `id` (a seat with a Jorts key,
+    /// [`crate::identity::SeatIdentity`]), and every party's roster its key. Before
+    /// [`Session::prepare`], whose links it authenticates.
+    pub fn set_identity(&mut self, i: usize, id: Arc<dyn crate::identity::Identity>) {
+        let pk = id.public_key();
+        for p in &mut self.parties {
+            p.roster[i] = pk.clone();
+        }
+        self.parties[i].identity = id;
+    }
+
     /// Links, base OTs and preprocessing.
     pub fn prepare(&mut self) -> Result<()> {
         self.setup()?;
@@ -315,8 +326,12 @@ impl HandshakeEngine for Session {
         Self::agree(self.phase_with("request", &args, |p| p.encrypt_request(if p.party.me() == 0 { plaintext } else { &redacted }, private))?)
     }
 
+    fn chain_binding(&self) -> Result<(ReleaseOrder, crate::quorum::ChainBinding)> {
+        Ok((self.parties[0].cfg.release, self.parties[0].chain_binding()?))
+    }
+
     fn request_commitment(&self) -> [u8; 32] {
-        self.parties[0].request_commit
+        self.parties[0].request_commit().unwrap_or_default()
     }
 
     fn request_template(&self) -> [u8; 32] {

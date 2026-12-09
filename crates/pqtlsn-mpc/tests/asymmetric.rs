@@ -354,7 +354,7 @@ fn remote_session(engine: SessionEngine) {
     println!("prover\n{}", session.report());
     drop(session);
     let report = server.join().unwrap().unwrap();
-    assert_eq!(report.signed.as_deref(), Some(&n.statement.to_bytes()[..]));
+    assert_eq!(report.signed.as_deref(), Some(&n.release.signed_message[..]), "the notary signed the message the prover holds");
     println!("notary");
     for p in &report.phases {
         println!(
@@ -407,7 +407,7 @@ fn remote_pair_serves_two_sessions_on_one_setup() {
         assert_eq!(seen.request, REQUEST, "session {round}");
         assert_eq!(n.release.server_application_traffic_secret, seen.sats, "session {round}");
         verify_release(std::slice::from_ref(&key), 1, &n.release).unwrap();
-        sids.push(n.release.signed_message[..32].to_vec());
+        sids.push(SignedMessage::parse(&n.release.signed_message).unwrap().sid);
         let names: Vec<&str> = session.phases.iter().map(|p| p.name).collect();
         assert_eq!(names.contains(&"base-ot"), round == 0, "{names:?}");
         if let Err(e) = session.renew() {
@@ -459,4 +459,206 @@ fn a_certificate_that_expires_between_sessions_is_refused_in_the_second() {
     drop(session);
     let notary = server.join().unwrap();
     assert!(matches!(notary, Err(MpcError::Refused("the server flight does not verify"))), "notary: {:?}", notary.err());
+}
+
+// ---------------------------------------------------------------------------------------------
+// Chain-ordered release (`pqtlsn_mpc::chain`) under the asymmetric engine: the order is
+// commitment finalized on-chain -> the notary opens its inputs -> the proof verifies -> it signs.
+// ---------------------------------------------------------------------------------------------
+
+use pqtlsn_mpc::chain::{ChainView, Committer, FakeChain};
+use pqtlsn_mpc::identity::{JortsSeat, SeatIdentity};
+use std::sync::{Arc, Mutex};
+
+const ACCT: [u8; 32] = [0xac; 32];
+const SUBMITTER: [u8; 32] = [0x5b; 32];
+
+/// The prover's committer: posts to the chain the records it is given, or, forging, those
+/// records with the last byte of the last one's ciphertext flipped (a record it would make up
+/// after reading the response under keys it peeked). Keeps what it posted.
+struct Posting {
+    chain: Arc<FakeChain>,
+    forge: bool,
+    posted: Mutex<Option<Vec<Vec<u8>>>>,
+}
+
+impl Committer for Posting {
+    fn commit(
+        &self,
+        statement: &[u8; pqtlsn_sol_wire::statement::STATEMENT_LEN],
+        resp: &[u8; 32],
+        records: &[Vec<u8>],
+    ) -> pqtlsn_mpc::error::Result<()> {
+        let mut records = records.to_vec();
+        if self.forge {
+            let last = records.last_mut().unwrap();
+            let at = last.len() - 17;
+            last[at] ^= 1;
+        }
+        *self.posted.lock().unwrap() = Some(records);
+        self.chain.commit(statement, resp, &[])
+    }
+}
+
+/// An asymmetric two-party session under chain-ordered release for request account [`ACCT`] on
+/// `chain`; the notary holds a Jorts key journaled at `journal`.
+fn chain_ordered_asymmetric(chain: &Arc<FakeChain>, posting: Arc<Posting>, journal: &std::path::Path) -> (Session, common::server::TestPki) {
+    let mut cfg = asymmetric(NamedGroup::MlKem1024);
+    cfg.release = pqtlsn_mpc::quorum::ReleaseOrder::ChainOrdered;
+    cfg.context = ACCT;
+    (cfg.chain_slot, cfg.chain_slot_hash) = pqtlsn_mpc::chain::newest_slot(&**chain).unwrap();
+    let (pki, policy) = test_pki();
+    let mut s = Session::unprepared(cfg, policy).unwrap();
+    let jorts = JortsSeat::new(pqtlsn_crypto::jorts::JortsKey::generate([4; 32], [5; 20]), Some(journal)).unwrap();
+    let mldsa = pqtlsn_crypto::mldsa::SigningKey::generate(&mut Prg::from_os());
+    s.set_identity(NOTARY, Arc::new(SeatIdentity { mldsa, jorts: Some(jorts) }));
+    let pk = pqtlsn_crypto::jorts::JortsKey::generate([4; 32], [5; 20]).public_key();
+    s.parties[PROVER].set_chain(chain.clone(), Some(posting), vec![Some(pk)]);
+    s.parties[NOTARY].set_chain(chain.clone(), None, Vec::new());
+    for p in &mut s.parties {
+        p.set_chain_poll(std::time::Duration::from_millis(5), std::time::Duration::from_secs(20));
+    }
+    s.prepare().unwrap();
+    (s, pki)
+}
+
+fn fresh_journal(tag: &str) -> std::path::PathBuf {
+    let p = std::env::temp_dir().join(format!("pqtlsn-asym-chain-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_file(&p);
+    p
+}
+
+/// The honest control: the commitment lands finalized before anything is opened, the proof
+/// verifies, the notary signs (ML-DSA and Jorts over the committed statement's digest) and
+/// releases; the records the prover posted are the server's, and the response opens.
+#[test]
+fn asymmetric_chain_ordered_session_signs_after_the_finalized_commitment() {
+    let _g = serial();
+    let chain = Arc::new(FakeChain::default());
+    chain.register(ACCT, SUBMITTER, 1_000, false);
+    chain.add_slot(5);
+    let posting = Arc::new(Posting { chain: chain.clone(), forge: false, posted: Mutex::new(None) });
+    let journal = fresh_journal("honest");
+    let (mut session, pki) = chain_ordered_asymmetric(&chain, posting.clone(), &journal);
+    let (r, seen) = run_against_test_server(&mut session, pki, ServerFault::None, REQUEST, &[bearer_range()]);
+    let n = r.unwrap();
+    assert_eq!(n.release.server_application_traffic_secret, seen.sats);
+    assert_eq!(n.response_plaintext, RESPONSE);
+    let digest = pqtlsn_mpc::quorum::statement_digest(&n.release.signed_message).unwrap();
+    assert_eq!(*chain.pending.lock().unwrap(), vec![(ACCT, digest, true)], "one finalized commitment, of the signed statement");
+    assert_eq!(posting.posted.lock().unwrap().as_deref(), Some(&n.response_records[..]));
+    let sig = &n.release.signatures[0];
+    let pk = pqtlsn_crypto::jorts::JortsKey::generate([4; 32], [5; 20]).public_key();
+    assert_eq!(pqtlsn_sol_wire::jorts::verify(&pqtlsn_crypto::keccak::Keccak256, &pk, &digest, sig.jorts.as_slice().try_into().unwrap()), Some(0));
+    assert!(session.parties[NOTARY].gtp.as_ref().unwrap().proven(), "the notary signed after the proof");
+    let _ = std::fs::remove_file(&journal);
+}
+
+/// The coordinator's test: a prover that used the asymmetric engine's peek channel (a wrong pad
+/// on its private output, the way a cheating garbler reads a secret) and commits fabricated
+/// records gets the commitment on-chain, finalized, and nothing else: the notary opens its inputs
+/// only after it, the proof fails, and it neither signs (ML-DSA or Jorts: no leaf is spent) nor
+/// releases. The program opens nothing without the seat's signature.
+#[test]
+fn asymmetric_prover_fabricating_records_gets_no_signature_under_chain_ordering() {
+    let _g = serial();
+    let chain = Arc::new(FakeChain::default());
+    chain.register(ACCT, SUBMITTER, 1_000, false);
+    chain.add_slot(5);
+    let posting = Arc::new(Posting { chain: chain.clone(), forge: true, posted: Mutex::new(None) });
+    let journal = fresh_journal("forge");
+    let (mut session, pki) = chain_ordered_asymmetric(&chain, posting.clone(), &journal);
+    session.parties[PROVER].gtp.as_mut().unwrap().inject_fault(GtpFault::WrongPad, REQUEST_STAGE);
+    let (r, seen) = run_against_test_server(&mut session, pki, ServerFault::None, REQUEST, &[bearer_range()]);
+    assert_eq!(seen.request, REQUEST, "the TLS session itself succeeded");
+    assert!(r.is_err(), "no receipt");
+    // The fabricated records were committed, finalized, before the notary opened anything.
+    assert!(posting.posted.lock().unwrap().is_some());
+    assert_eq!(chain.pending.lock().unwrap().len(), 1);
+    assert!(chain.pending.lock().unwrap()[0].2, "finalized");
+    let reg = pqtlsn_mpc::chain::Registration::read(&chain.account(&ACCT).unwrap().unwrap()).unwrap();
+    assert_eq!(reg.state, pqtlsn_sol_wire::account::request::COMMITTED);
+    assert_eq!(session.last_errors[NOTARY], Some(MpcError::Cheat { check: Check::Proof, peer: Some(PROVER) }));
+    assert!(session.parties[NOTARY].signed_statement().is_none(), "nothing signed");
+    assert!(std::fs::read_to_string(&journal).unwrap_or_default().is_empty(), "no Jorts leaf spent");
+    let _ = std::fs::remove_file(&journal);
+}
+
+/// A notary in another process (here a thread behind a TCP socket) serves chain-ordered release
+/// only with a chain to watch, and only for a request account that is claimed and open on it,
+/// refusing at the hello before anything is allocated; for an open one it waits for the
+/// finalized commitment and signs with its Jorts key, which the prover checks.
+#[test]
+fn remote_notary_serves_chain_order_only_for_an_open_request_it_can_watch() {
+    use pqtlsn_mpc::chain::ChainSeat;
+    use pqtlsn_mpc::remote::{connect_prover, serve_notary, NotaryConfig, NotaryLimits};
+    let _g = serial();
+    let (pki, policy) = test_pki();
+    let chain = Arc::new(FakeChain::default());
+    chain.register(ACCT, SUBMITTER, 1_000, false);
+    let slot_hash = chain.add_slot(3);
+    let watch = ChainSeat { view: chain.clone(), poll: std::time::Duration::from_millis(5), timeout: std::time::Duration::from_secs(20) };
+    let key = || pqtlsn_crypto::jorts::JortsKey::generate([6; 32], [7; 20]);
+    let journal = fresh_journal("remote");
+    let serve = |chain: Option<ChainSeat>, sessions: usize| {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let notary_policy = policy.clone();
+        let jorts = JortsSeat::new(key(), Some(&journal)).unwrap();
+        let notary = NotaryConfig {
+            policy: Box::new(move |name| (name == common::HOST).then(|| notary_policy.clone())),
+            engines: vec![SessionEngine::Asymmetric],
+            identity: Arc::new(SeatIdentity { mldsa: pqtlsn_crypto::mldsa::SigningKey::from_seed(&[7; 32]), jorts: Some(jorts) }),
+            limits: NotaryLimits { chain, ..NotaryLimits::default() },
+        };
+        let t = std::thread::spawn(move || (0..sessions).map(|_| serve_notary(listener.accept().unwrap().0, &notary, |_| {})).collect::<Vec<_>>());
+        (addr, t)
+    };
+    let cfg = |context| {
+        let mut c = asymmetric(NamedGroup::MlKem1024);
+        c.release = pqtlsn_mpc::quorum::ReleaseOrder::ChainOrdered;
+        c.context = context;
+        (c.chain_slot, c.chain_slot_hash) = (3, slot_hash);
+        c
+    };
+    let refused = |r: pqtlsn_mpc::error::Result<Session>| match r {
+        Err(MpcError::Refused(why)) => why,
+        Err(e) => panic!("{e:?}"),
+        Ok(_) => panic!("served"),
+    };
+
+    // No chain to watch: refused.
+    let (addr, t) = serve(None, 1);
+    let why = refused(pqtlsn_mpc::remote::connect_prover(cfg(ACCT), policy.clone(), std::net::TcpStream::connect(addr).unwrap()));
+    assert_eq!(why, "the notary does not watch a chain, so it cannot release in chain order");
+    assert!(t.join().unwrap()[0].is_err());
+    // A request account the chain does not hold: refused.
+    let (addr, t) = serve(Some(watch.clone()), 1);
+    let why = refused(connect_prover(cfg([0x01; 32]), policy.clone(), std::net::TcpStream::connect(addr).unwrap()));
+    assert!(why.starts_with("the request account is not claimed"), "{why}");
+    assert!(t.join().unwrap()[0].is_err());
+    // A slot the chain does not hold (a session dated before the claim, or made up): refused.
+    let (addr, t) = serve(Some(watch.clone()), 1);
+    let mut stale = cfg(ACCT);
+    stale.chain_slot_hash = [0x99; 32];
+    let why = refused(connect_prover(stale, policy.clone(), std::net::TcpStream::connect(addr).unwrap()));
+    assert!(why.starts_with("the session's slot is not a finalized slot"), "{why}");
+    assert!(t.join().unwrap()[0].is_err());
+
+    // Open: served, signed after the finalized commitment, Jorts signature checked by the prover.
+    let (addr, t) = serve(Some(watch), 1);
+    let mut session = connect_prover(cfg(ACCT), policy.clone(), std::net::TcpStream::connect(addr).unwrap()).unwrap();
+    session.prepare().unwrap();
+    let posting = Arc::new(Posting { chain: chain.clone(), forge: false, posted: Mutex::new(None) });
+    session.parties[0].set_chain(chain.clone(), Some(posting), vec![Some(key().public_key())]);
+    let (r, seen) = run_against_test_server(&mut session, pki, ServerFault::None, REQUEST, &[bearer_range()]);
+    let n = r.unwrap();
+    assert_eq!(n.release.server_application_traffic_secret, seen.sats);
+    let digest = pqtlsn_mpc::quorum::statement_digest(&n.release.signed_message).unwrap();
+    assert_eq!(*chain.pending.lock().unwrap(), vec![(ACCT, digest, true)]);
+    assert_eq!(n.release.signatures[0].jorts.len(), pqtlsn_sol_wire::jorts::SIG_LEN, "kept: it verified under the seat's key");
+    drop(session);
+    let report = t.join().unwrap().remove(0).unwrap();
+    assert_eq!(report.signed.as_deref(), Some(&n.release.signed_message[..]));
+    let _ = std::fs::remove_file(&journal);
 }

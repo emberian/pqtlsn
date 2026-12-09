@@ -1,0 +1,286 @@
+//! The commitment to one direction's TLS 1.3 records.
+//!
+//! A protected record is `header (5) || ciphertext || tag (16)`; the header is the AEAD's
+//! additional data and its length field covers ciphertext and tag. Record `i` (its sequence
+//! number) contributes a tree over
+//!
+//! * the header-and-tag leaf `Keccak-256("pqtlsn/rhdr" || i || header || tag)`, then
+//! * one leaf per 64-byte ciphertext chunk `j` (the last may be shorter),
+//!   `Keccak-256("pqtlsn/chunk" || i || j || chunk)`,
+//!
+//! (`i`, `j` 4 bytes LE). Chunk `j` is exactly ChaCha20 keystream block `j + 1` (block 0 keys
+//! Poly1305), or AES-GCM counter blocks `4j + 2 ..= 4j + 5`, so one chunk opens on its own with a
+//! Merkle path. The direction's root is the [`crate::merkle`] tree over the record roots in sequence
+//! order, and the commitment is
+//! `Keccak-256(domain || sid || n_records (4, LE) || root)` with domain [`RESPONSE_DOMAIN`] or
+//! [`REQUEST_DOMAIN`]. `n_records` fixes which record is last, so a stream cut short does not match.
+//!
+//! [`RecordStream`] builds it leaf by leaf from record 0, as the program does across transactions;
+//! [`commitment`] is the same over whole records, as the seats and the prover compute it.
+
+use crate::merkle::Frontier;
+use crate::Keccak;
+
+/// Domain of the response records' commitment.
+pub const RESPONSE_DOMAIN: &[u8] = b"pqtlsn/resp/v1";
+/// Domain of the request records' commitment.
+pub const REQUEST_DOMAIN: &[u8] = b"pqtlsn/req/v1";
+/// Domain of a record's header-and-tag leaf.
+pub const HEADER_DOMAIN: &[u8] = b"pqtlsn/rhdr";
+/// Domain of a ciphertext chunk leaf.
+pub const CHUNK_DOMAIN: &[u8] = b"pqtlsn/chunk";
+/// Bytes of ciphertext per chunk leaf.
+pub const CHUNK: usize = 64;
+/// AEAD tag length of every TLS 1.3 suite.
+pub const TAG: usize = 16;
+/// Largest protected record payload (ciphertext and tag), RFC 8446 §5.2.
+pub const MAX_PAYLOAD: usize = (1 << 14) + 256;
+
+/// Frontier depth of one record's tree: at most `1 + ceil(16,640 / 64) = 261` leaves.
+pub const RECORD_DEPTH: usize = 10;
+/// Frontier depth of the tree over records: fewer than `2^16` records per direction.
+pub const RECORDS_DEPTH: usize = 16;
+
+/// A protected record split into header, ciphertext and tag; `None` unless the header's length is
+/// the rest of the record, within RFC 8446's limit, with at least one ciphertext byte (the inner
+/// content type is always encrypted).
+#[must_use]
+pub fn split(record: &[u8]) -> Option<([u8; 5], &[u8], [u8; TAG])> {
+    let header: [u8; 5] = record.get(..5)?.try_into().ok()?;
+    let len = usize::from(u16::from_be_bytes([header[3], header[4]]));
+    if len != record.len() - 5 || len > MAX_PAYLOAD || len <= TAG {
+        return None;
+    }
+    let tag = record[record.len() - TAG..].try_into().ok()?;
+    Some((header, &record[5..record.len() - TAG], tag))
+}
+
+#[must_use]
+pub fn header_leaf<H: Keccak>(h: &H, i: u32, header: &[u8; 5], tag: &[u8; TAG]) -> [u8; 32] {
+    h.hashv(&[HEADER_DOMAIN, &i.to_le_bytes(), header, tag])
+}
+
+#[must_use]
+pub fn chunk_leaf<H: Keccak>(h: &H, i: u32, j: u32, chunk: &[u8]) -> [u8; 32] {
+    h.hashv(&[CHUNK_DOMAIN, &i.to_le_bytes(), &j.to_le_bytes(), chunk])
+}
+
+/// Why a stream was refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamError {
+    /// A record header with a wrong content type, version or length.
+    BadHeader,
+    /// A record began while another was still open, or a chunk came with none open.
+    OutOfOrder,
+    /// A chunk of the wrong length: every chunk is 64 bytes but a record's last.
+    ChunkLength,
+    /// More records than the tree holds.
+    TooMany,
+}
+
+/// The commitment built from record 0 onwards, one leaf at a time. Its state is fixed-size, so an
+/// account can hold it between transactions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[repr(C)]
+pub struct RecordStream {
+    records: Frontier<RECORDS_DEPTH>,
+    record: Frontier<RECORD_DEPTH>,
+    /// Ciphertext bytes of the open record still to come (0: no record open).
+    remaining: u32,
+    /// Index of the next chunk of the open record.
+    next_chunk: u32,
+}
+
+impl RecordStream {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { records: Frontier::new(), record: Frontier::new(), remaining: 0, next_chunk: 0 }
+    }
+
+    /// Records completed so far; the open record, if any, has this index.
+    #[must_use]
+    pub const fn records(&self) -> u32 {
+        self.records.count()
+    }
+
+    /// Whether a record is open (its header was given and chunks remain).
+    #[must_use]
+    pub const fn open(&self) -> bool {
+        self.remaining != 0
+    }
+
+    /// Ciphertext bytes still to come in the open record.
+    #[must_use]
+    pub const fn remaining(&self) -> u32 {
+        self.remaining
+    }
+
+    /// Index of the next chunk of the open record.
+    #[must_use]
+    pub const fn next_chunk(&self) -> u32 {
+        self.next_chunk
+    }
+
+    /// Begin the next record with its header and tag. Only application-data records of TLS 1.3
+    /// (`0x17 0x03 0x03`) are accepted.
+    pub fn begin<H: Keccak>(&mut self, h: &H, header: &[u8; 5], tag: &[u8; TAG]) -> Result<(), StreamError> {
+        if self.open() {
+            return Err(StreamError::OutOfOrder);
+        }
+        let len = usize::from(u16::from_be_bytes([header[3], header[4]]));
+        if header[..3] != [0x17, 0x03, 0x03] || len > MAX_PAYLOAD || len <= TAG {
+            return Err(StreamError::BadHeader);
+        }
+        if u64::from(self.records.count()) + 1 >= 1 << RECORDS_DEPTH {
+            return Err(StreamError::TooMany);
+        }
+        self.record = Frontier::new();
+        let ok = self.record.push(h, header_leaf(h, self.records.count(), header, tag));
+        debug_assert!(ok);
+        self.remaining = (len - TAG) as u32;
+        self.next_chunk = 0;
+        Ok(())
+    }
+
+    /// The next 64-byte chunk of the open record (shorter only as the record's last). Completes
+    /// the record after its last chunk.
+    pub fn chunk<H: Keccak>(&mut self, h: &H, chunk: &[u8]) -> Result<(), StreamError> {
+        if !self.open() {
+            return Err(StreamError::OutOfOrder);
+        }
+        if chunk.len() != (self.remaining as usize).min(CHUNK) {
+            return Err(StreamError::ChunkLength);
+        }
+        let ok = self.record.push(h, chunk_leaf(h, self.records.count(), self.next_chunk, chunk));
+        debug_assert!(ok, "a record has at most 261 chunks");
+        self.next_chunk += 1;
+        self.remaining -= chunk.len() as u32;
+        if self.remaining == 0 {
+            let root = self.record.root(h);
+            if !self.records.push(h, root) {
+                return Err(StreamError::TooMany);
+            }
+        }
+        Ok(())
+    }
+
+    /// The commitment over the records completed so far; `None` while a record is open.
+    #[must_use]
+    pub fn finish<H: Keccak>(&self, h: &H, domain: &[u8], sid: &[u8; 32]) -> Option<[u8; 32]> {
+        (!self.open()).then(|| h.hashv(&[domain, sid, &self.records.count().to_le_bytes(), &self.records.root(h)]))
+    }
+
+    /// Length of [`RecordStream::write`].
+    pub const BYTES: usize = Frontier::<RECORDS_DEPTH>::BYTES + Frontier::<RECORD_DEPTH>::BYTES + 8;
+
+    pub fn write(&self, out: &mut [u8]) {
+        let a = Frontier::<RECORDS_DEPTH>::BYTES;
+        let b = a + Frontier::<RECORD_DEPTH>::BYTES;
+        self.records.write(&mut out[..a]);
+        self.record.write(&mut out[a..b]);
+        out[b..b + 4].copy_from_slice(&self.remaining.to_le_bytes());
+        out[b + 4..b + 8].copy_from_slice(&self.next_chunk.to_le_bytes());
+    }
+
+    #[must_use]
+    pub fn read(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != Self::BYTES {
+            return None;
+        }
+        let a = Frontier::<RECORDS_DEPTH>::BYTES;
+        let b = a + Frontier::<RECORD_DEPTH>::BYTES;
+        Some(Self {
+            records: Frontier::read(&bytes[..a])?,
+            record: Frontier::read(&bytes[a..b])?,
+            remaining: u32::from_le_bytes(bytes[b..b + 4].try_into().ok()?),
+            next_chunk: u32::from_le_bytes(bytes[b + 4..b + 8].try_into().ok()?),
+        })
+    }
+
+    /// Feed one whole protected record.
+    pub fn record<H: Keccak>(&mut self, h: &H, record: &[u8]) -> Result<(), StreamError> {
+        let (header, ct, tag) = split(record).ok_or(StreamError::BadHeader)?;
+        self.begin(h, &header, &tag)?;
+        for c in ct.chunks(CHUNK) {
+            self.chunk(h, c)?;
+        }
+        Ok(())
+    }
+}
+
+/// The commitment over whole records (each `header || ciphertext || tag`), in sequence order.
+pub fn commitment<'a, H: Keccak>(h: &H, domain: &[u8], sid: &[u8; 32], records: impl IntoIterator<Item = &'a [u8]>) -> Result<[u8; 32], StreamError> {
+    let mut s = RecordStream::new();
+    for r in records {
+        s.record(h, r)?;
+    }
+    Ok(s.finish(h, domain, sid).expect("whole records leave none open"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::merkle::node;
+    use crate::test_hash::H;
+
+    fn rec(len: usize, fill: u8) -> [u8; 400] {
+        let mut r = [fill; 400];
+        r[..3].copy_from_slice(&[0x17, 0x03, 0x03]);
+        r[3..5].copy_from_slice(&(len as u16).to_be_bytes());
+        r
+    }
+
+    #[test]
+    fn one_short_record_by_hand() {
+        let r = rec(16 + 10, 3);
+        let r = &r[..5 + 26];
+        let (hd, ct, tag) = split(r).unwrap();
+        let root = node(&H, &header_leaf(&H, 0, &hd, &tag), &chunk_leaf(&H, 0, 0, ct));
+        let want = H.hashv(&[RESPONSE_DOMAIN, &[5; 32], &1u32.to_le_bytes(), &root]);
+        assert_eq!(commitment(&H, RESPONSE_DOMAIN, &[5; 32], [r]).unwrap(), want);
+    }
+
+    #[test]
+    fn binds_order_count_direction_session_and_chunk_position() {
+        let (a, b) = (rec(16 + 200, 1), rec(16 + 64, 2));
+        let (a, b) = (&a[..5 + 216], &b[..5 + 80]);
+        let c = commitment(&H, RESPONSE_DOMAIN, &[0; 32], [a, b]).unwrap();
+        assert_ne!(c, commitment(&H, RESPONSE_DOMAIN, &[0; 32], [b, a]).unwrap());
+        assert_ne!(c, commitment(&H, RESPONSE_DOMAIN, &[0; 32], [a]).unwrap());
+        assert_ne!(c, commitment(&H, REQUEST_DOMAIN, &[0; 32], [a, b]).unwrap());
+        assert_ne!(c, commitment(&H, RESPONSE_DOMAIN, &[1; 32], [a, b]).unwrap());
+        // A chunk moved to another (i, j) is another leaf.
+        assert_ne!(chunk_leaf(&H, 0, 1, &[1; 64]), chunk_leaf(&H, 0, 0, &[1; 64]));
+        assert_ne!(chunk_leaf(&H, 1, 0, &[1; 64]), chunk_leaf(&H, 0, 0, &[1; 64]));
+        // One flipped ciphertext bit.
+        let mut a2 = [0u8; 221];
+        a2.copy_from_slice(a);
+        a2[100] ^= 1;
+        assert_ne!(c, commitment(&H, RESPONSE_DOMAIN, &[0; 32], [&a2[..], b]).unwrap());
+    }
+
+    #[test]
+    fn streaming_matches_and_refuses_misuse() {
+        let a = rec(16 + 200, 1);
+        let a = &a[..5 + 216];
+        let (hd, ct, tag) = split(a).unwrap();
+        let mut s = RecordStream::new();
+        assert_eq!(s.chunk(&H, &ct[..64]), Err(StreamError::OutOfOrder));
+        s.begin(&H, &hd, &tag).unwrap();
+        assert_eq!(s.begin(&H, &hd, &tag), Err(StreamError::OutOfOrder));
+        assert_eq!(s.chunk(&H, &ct[..63]), Err(StreamError::ChunkLength));
+        assert!(s.finish(&H, RESPONSE_DOMAIN, &[0; 32]).is_none());
+        for c in ct.chunks(64) {
+            // Round-trip the state through its bytes between "transactions".
+            let mut buf = [0u8; RecordStream::BYTES];
+            s.write(&mut buf);
+            s = RecordStream::read(&buf).unwrap();
+            s.chunk(&H, c).unwrap();
+        }
+        assert_eq!(s.finish(&H, RESPONSE_DOMAIN, &[0; 32]), commitment(&H, RESPONSE_DOMAIN, &[0; 32], [a]).ok());
+        let mut bad = hd;
+        bad[0] = 0x16;
+        assert_eq!(s.begin(&H, &bad, &tag), Err(StreamError::BadHeader));
+        assert!(split(&a[..a.len() - 1]).is_none());
+    }
+}

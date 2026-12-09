@@ -12,7 +12,7 @@ use common::{run_resumption, serial, test_pki};
 use pqtlsn_crypto::tls13::{CipherSuite, NamedGroup};
 use pqtlsn_mpc::error::{Check, MpcError};
 use pqtlsn_mpc::gtp::{NOTARY, PROVER};
-use pqtlsn_mpc::quorum::{cert_chain_digest, verify_release, SignedMessage};
+use pqtlsn_mpc::quorum::{server_key_digest, verify_release, SignedMessage};
 use pqtlsn_mpc::resumption::Cheat;
 use pqtlsn_mpc::session::{Config, Engine, Mode};
 use pqtlsn_mpc::{ClearEngine, Receipt, Session};
@@ -52,7 +52,7 @@ fn resumption_session(group: NamedGroup) {
     let m = SignedMessage::parse(&n.release.signed_message).unwrap();
     assert_eq!(m.engine, Engine::Resumption);
     assert!(m.statement.hello_hash.iter().chain(&m.statement.handshake_hash).chain(&m.statement.server_handshake_traffic_secret).all(|b| *b == 0));
-    assert_eq!(m.statement.server_cert_digest, cert_chain_digest(&n.flight.certificate_chain));
+    assert_eq!(Some(m.statement.server_key), server_key_digest(&n.flight.certificate_chain));
     let receipt = Receipt::new(&n, session.seat_keys(), true);
     assert!(receipt.client_hello.is_empty() && receipt.server_hello.is_empty(), "no hellos leave the prover");
     let v = Receipt::from_bytes(&receipt.to_bytes()).unwrap().verify().unwrap();

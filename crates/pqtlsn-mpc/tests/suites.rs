@@ -66,12 +66,14 @@ fn sha384_key_schedule_for_the_cnsa_suite() {
         hello_hash: outcome.hello_hash.clone(),
         handshake_hash: outcome.handshake_hash.clone(),
         server_handshake_traffic_secret: secrets.server.clone(),
-        server_cert_digest: outcome.server_cert_digest,
+        server_key: outcome.server_key,
         req_commit: session.request_commitment(),
         resp_ciphertext_commit: resp,
         sats_commitment,
         request_template: [0; 32],
         context: [0; 32],
+        release: pqtlsn_mpc::quorum::ReleaseOrder::Relayed,
+        chain: pqtlsn_mpc::quorum::ChainBinding::default(),
     };
     assert_eq!(st.hello_hash.len(), 48);
     let release = session.commit_and_release(&st).unwrap();

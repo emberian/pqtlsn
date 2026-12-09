@@ -50,9 +50,7 @@ use crate::garble::{Handle, Output, Stage};
 use crate::keyupdate::{self, RequestSplit};
 use crate::net::{Stats, Traffic};
 use crate::party::{all_ok, commitment, local_parties_viewed, run_all, AsParty, Fault, Party};
-use crate::quorum::{
-    cert_chain_digest, extend_request_commitment, frame_records, response_commitment, unframe_records, Release, ReleaseOutcome, Statement,
-};
+use crate::quorum::{frame_records, response_commitment, server_key_digest, unframe_records, Release, ReleaseOrder, ReleaseOutcome, Statement};
 pub use crate::split_hybrid::KeyExchange;
 use pqtlsn_crypto::aead::chacha20_poly1305_mac_data;
 use pqtlsn_crypto::field::{Fe1305, Fe25519};
@@ -167,8 +165,9 @@ pub struct FlightOutcome {
     pub handshake_hash: Vec<u8>,
     /// `ClientHello .. server Finished`, the transcript the client `Finished` is computed over.
     pub transcript: Vec<u8>,
-    /// [`crate::quorum::cert_chain_digest`] of the verified chain.
-    pub server_cert_digest: [u8; 32],
+    /// [`crate::quorum::server_key_digest`] of the verified chain: SHA-256 of the leaf's
+    /// SubjectPublicKeyInfo.
+    pub server_key: [u8; 32],
     pub certificate_chain: Vec<Vec<u8>>,
 }
 
@@ -214,6 +213,11 @@ pub trait HandshakeEngine {
     fn request_template(&self) -> [u8; 32];
     /// The application context fixed before key generation ([`Config::context`]).
     fn context(&self) -> [u8; 32];
+    /// When the seats release, and under chain-ordered release the program, cluster and
+    /// submitter this party reads from the chain ([`crate::chain`]).
+    fn chain_binding(&self) -> Result<(ReleaseOrder, crate::quorum::ChainBinding)> {
+        Ok((ReleaseOrder::Relayed, crate::quorum::ChainBinding::default()))
+    }
     /// The server's encrypted application records, as received and before anyone can read them;
     /// returns their commitment as every party computed it.
     fn response(&mut self, records: &[Vec<u8>]) -> Result<[u8; 32]>;

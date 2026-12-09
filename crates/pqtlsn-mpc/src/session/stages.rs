@@ -215,7 +215,7 @@ pub fn application_stage(cfg: &Config, master: &[Handle]) -> Stage {
     // The transcript hash through the server Finished: the seats' first inputs.
     let (handshake_hash, agree) = transcript_input(&mut b, n, hl);
     // RFC 8446 §7.1/§7.3: SATS_0, the client write key and IV, and the commitment
-    // SHA3-512("pqtlsn/sats" ‖ SATS_0)[..32] ([`crate::quorum::sats_commitment`]): the Lean-emitted
+    // Keccak-256("pqtlsn/sats" ‖ SATS_0) ([`crate::quorum::sats_commitment`]): the Lean-emitted
     // program `app_stage_sha256.prog` / `app_stage_sha384.prog`, proved to output
     // CATS_0 ‖ SATS_0 ‖ key ‖ iv ‖ commitment (`PqTlsn.Circuit.AppStage.appStage_eval`,
     // `PqTlsn.Circuit.Stages384.app384_eval`). Kept: CATS_0 ‖ key ‖ iv (CATS_0 for a client

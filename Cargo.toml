@@ -6,6 +6,7 @@ members = [
     "crates/pqtlsn-tls",
     "crates/pqtlsn-cli",
     "crates/pqtlsn-sbf-crypto",
+    "crates/pqtlsn-sol-wire",
     "crates/pqtlsn-sol-extract",
 ]
 

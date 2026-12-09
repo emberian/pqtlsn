@@ -65,6 +65,7 @@ def artifacts : List (String × Circuit × String) :=
 def programs : List (String × Prog × String) :=
   [("app_stage_sha256", PqTlsn.Circuit.AppStage.appStageProg 32, "PqTlsn.Circuit.AppStage.appStage_eval"),
    ("app_stage_sha256_k16", PqTlsn.Circuit.AppStage.appStageProg 16, "PqTlsn.Circuit.AppStage.appStage_eval"),
+   ("sats_commit_keccak256", PqTlsn.Circuit.AppStage.satsCommitProg, "PqTlsn.Circuit.AppStage.satsCommit_eval"),
    ("key_update_sha256", PqTlsn.Circuit.KeyUpdate.keyUpdateProg, "PqTlsn.Circuit.KeyUpdate.keyUpdate_eval"),
    ("handshake_split_sha256", PqTlsn.Circuit.HandshakeSplit.splitProg, "PqTlsn.Circuit.HandshakeSplit.handshake_split_eval"),
    ("tth_outer_sha256", PqTlsn.Circuit.Resumption.outerProg, "PqTlsn.Circuit.Resumption.outer_eval"),

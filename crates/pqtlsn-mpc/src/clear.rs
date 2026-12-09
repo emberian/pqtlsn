@@ -8,10 +8,9 @@
 
 use crate::error::{MpcError, Result};
 use crate::keyupdate::{self, RequestSplit};
-use crate::quorum::{
-    cert_chain_digest, extend_request_commitment, response_commitment, sats_commitment, unix_now, Release, Statement, STATEMENT_TIME_SKEW,
-};
+use crate::quorum::{request_commitment, response_commitment, sats_commitment, server_key_digest, unix_now, Release, Statement, STATEMENT_TIME_SKEW};
 use crate::session::{FlightOutcome, HandshakeEngine, HandshakeSecrets};
+
 use pqtlsn_crypto::mlkem::{DecapsKey, ML_KEM_1024, ML_KEM_768};
 use pqtlsn_crypto::rng::Prg;
 use pqtlsn_crypto::tls13::{self, CipherSuite, NamedGroup};
@@ -21,6 +20,9 @@ use pqtlsn_tls::record::RecordKeys;
 use pqtlsn_tls::wire::{CONTENT_APPLICATION_DATA, CONTENT_HANDSHAKE};
 use std::ops::Range;
 use zeroize::Zeroize;
+
+/// The clear engine has no seats and so no session id: its record commitments are under zero.
+pub const CLEAR_SID: [u8; 32] = [0; 32];
 
 pub struct ClearEngine {
     group: NamedGroup,
@@ -44,7 +46,8 @@ pub struct ClearEngine {
     client_update: Option<Vec<u8>>,
     sats: Option<Vec<u8>>,
     seq: u64,
-    request_commit: [u8; 32],
+    /// The request records sent, in order.
+    request_records: Vec<Vec<u8>>,
     request_template: [u8; 32],
     /// The application context ([`crate::session::Config::context`]).
     pub context: [u8; 32],
@@ -78,7 +81,7 @@ impl ClearEngine {
             client_update: None,
             sats: None,
             seq: 0,
-            request_commit: [0; 32],
+            request_records: Vec::new(),
             request_template: [0; 32],
             context: [0; 32],
             request_split: RequestSplit::Joint,
@@ -202,13 +205,13 @@ impl HandshakeEngine for ClearEngine {
                 hello_hash: self.hello_hash.clone().expect("set with the secrets"),
                 handshake_hash,
                 transcript: flight.transcript,
-                server_cert_digest: t.cert_digest,
+                server_key: t.cert_digest,
                 certificate_chain: t.certificate_chain.clone(),
             });
         }
         let verified = verify_flight(&self.policy, self.suite, &shts, transcript, records)
             .map_err(|_| MpcError::Refused("the server flight does not verify"))?;
-        let digest = cert_chain_digest(&verified.certificate_chain);
+        let digest = server_key_digest(&verified.certificate_chain).ok_or(MpcError::Refused("the leaf certificate does not parse"))?;
         let handshake_hash = self.suite.hash().hash(&verified.transcript);
         self.handshake_hash = Some(handshake_hash.clone());
         self.cert_digest = Some(digest);
@@ -216,7 +219,7 @@ impl HandshakeEngine for ClearEngine {
             hello_hash: self.hello_hash.clone().expect("set with the secrets"),
             handshake_hash,
             transcript: verified.transcript,
-            server_cert_digest: digest,
+            server_key: digest,
             certificate_chain: verified.certificate_chain,
         })
     }
@@ -238,7 +241,7 @@ impl HandshakeEngine for ClearEngine {
         if self.client_keys.is_none() || self.resp_commit.is_some() {
             return Err(MpcError::Protocol("response after application keys, once"));
         }
-        let c = response_commitment(records);
+        let c = response_commitment(&CLEAR_SID, records).ok_or(MpcError::Malformed("a response record is not a protected record"))?;
         self.resp_commit = Some(c);
         Ok(c)
     }
@@ -276,9 +279,7 @@ impl HandshakeEngine for ClearEngine {
             records.extend(keyupdate::seal_tail(self.suite, &cats1, &plaintext[split..])?);
             self.client_update = Some(cats1);
         }
-        for r in &records {
-            self.request_commit = extend_request_commitment(&self.request_commit, r);
-        }
+        self.request_records.extend(records.iter().cloned());
         Ok(records)
     }
 
@@ -287,7 +288,7 @@ impl HandshakeEngine for ClearEngine {
     }
 
     fn request_commitment(&self) -> [u8; 32] {
-        self.request_commit
+        request_commitment(&CLEAR_SID, &self.request_records).unwrap_or_default()
     }
 
     fn request_template(&self) -> [u8; 32] {
@@ -309,12 +310,14 @@ impl HandshakeEngine for ClearEngine {
             hello_hash: unseen.clone().or_else(|| self.hello_hash.clone()).unwrap_or_default(),
             handshake_hash: unseen.clone().or_else(|| self.handshake_hash.clone()).unwrap_or_default(),
             server_handshake_traffic_secret: unseen.or_else(|| self.hs.as_ref().map(|s| s.server.clone())).unwrap_or_default(),
-            server_cert_digest: self.cert_digest.unwrap_or_default(),
-            req_commit: self.request_commit,
+            server_key: self.cert_digest.unwrap_or_default(),
+            req_commit: self.request_commitment(),
             resp_ciphertext_commit: self.resp_commit.unwrap_or_default(),
             sats_commitment: self.sats.as_deref().map(sats_commitment).unwrap_or_default(),
             request_template: self.request_template,
             context: self.context,
+            release: crate::quorum::ReleaseOrder::Relayed,
+            chain: crate::quorum::ChainBinding::default(),
         };
         if self.resp_commit.is_none() || *statement != own || unix_now().abs_diff(statement.time_unix) > STATEMENT_TIME_SKEW {
             return Err(MpcError::Refused("the statement does not match this session"));

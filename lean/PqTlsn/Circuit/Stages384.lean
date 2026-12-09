@@ -9,7 +9,7 @@ As `PqTlsn.Circuit.Handshake` and `PqTlsn.Circuit.AppStage`, with the key schedu
 * `hs384_eval`: from the rounded ML-KEM shares, `H(ek)` and the 48-byte transcript hash, the
   program outputs `CHTS ‖ SHTS ‖ MS` of RFC 8446 §7.1 on `K = SHA3-512(m ‖ H(ek))[..32]`.
 * `app384_eval`: from the master secret and the transcript hash, `CATS_0 ‖ SATS_0 ‖ key(32) ‖
-  iv(12) ‖ SHA3-512("pqtlsn/sats" ‖ SATS_0)[..32]`. -/
+  iv(12) ‖ Keccak-256("pqtlsn/sats" ‖ SATS_0)`. -/
 
 namespace PqTlsn.Circuit.Stages384
 
@@ -17,7 +17,7 @@ open PqTlsn.Circuit.XorAnd PqTlsn.Circuit.Prog PqTlsn.Circuit.Handshake
 open PqTlsn.Circuit.Kdf (Byte BsDen constBytes BsDen.const BsDen.append BsDen.take BytesBelow BytesBelow.mono
   BytesBelow.append BytesBelow.const BytesBelow.nil BytesBelow.take inBytes inBytes_below inBytes_den bytesInput zeroB)
 open PqTlsn.Circuit.Kdf384
-open PqTlsn.Circuit.AppStage (satsDomain BsDen.drop BytesBelow.drop)
+open PqTlsn.Circuit.AppStage (satsDomain BsDen.drop BytesBelow.drop kP kP_sound pfresh_kP)
 open PqTlsn.Spec.Kdf384 PqTlsn.Spec.Keccak
 
 set_option autoImplicit false
@@ -170,6 +170,9 @@ theorem hs384_eval (k n : Nat) (rs : Nat → Nat → Nat) (ekh hh : List UInt8) 
 
 /-! ## The application stage -/
 
+/-- The Keccak-256 padding of a 59-byte message (`"pqtlsn/sats"` and a 48-byte secret). -/
+def satsPad48 : List UInt8 := [0x01] ++ List.replicate 75 0 ++ [0x80]
+
 def app384P : PB (List Byte) := do
   let mk ← hmacKeyP (inBytes 0 48)
   let cats ← expandLabelP mk "c ap traffic" (inBytes 48 48) 48
@@ -177,14 +180,14 @@ def app384P : PB (List Byte) := do
   let ck ← hmacKeyP cats
   let key ← expandLabelP ck "key" [] 32
   let iv ← expandLabelP ck "iv" [] 12
-  let c ← gP (constBytes satsDomain ++ sats ++ constBytes ([0x06] ++ List.replicate 11 0 ++ [0x80]))
+  let c ← kP (constBytes satsDomain ++ sats ++ constBytes satsPad48)
   pure (cats ++ sats ++ key ++ iv ++ c)
 
-/-- `CATS_0 ‖ SATS_0 ‖ key(32) ‖ iv(12) ‖ SHA3-512("pqtlsn/sats" ‖ SATS_0)[..32]` for SHA-384. -/
+/-- `CATS_0 ‖ SATS_0 ‖ key(32) ‖ iv(12) ‖ Keccak-256("pqtlsn/sats" ‖ SATS_0)` for SHA-384. -/
 def app384Spec (ms hh : List UInt8) : List UInt8 :=
   let cats := deriveSecret ms "c ap traffic" hh
   let sats := deriveSecret ms "s ap traffic" hh
-  cats ++ sats ++ expandLabel cats "key" [] 32 ++ expandLabel cats "iv" [] 12 ++ (sha3_512 (satsDomain ++ sats)).take 32
+  cats ++ sats ++ expandLabel cats "key" [] 32 ++ expandLabel cats "iv" [] 12 ++ keccak256 (satsDomain ++ sats)
 
 theorem app384P_sound (ms hh : List UInt8) (hms : ms.length = 48) :
     PSound app384P fun w d => BsDen w (inBytes 0 48) ms → BsDen w (inBytes 48 48) hh → BsDen w d (app384Spec ms hh) := by
@@ -199,16 +202,16 @@ theorem app384P_sound (ms hh : List UInt8) (hms : ms.length = 48) :
   refine PSound.bind (hmacKeyP_sound cats C) fun ck => ?_
   refine PSound.bind (expandLabelP_sound ck "key" [] 32 C [] hC) fun key => ?_
   refine PSound.bind (expandLabelP_sound ck "iv" [] 12 C [] hC) fun iv => ?_
-  refine PSound.bind (gP_sound _ (satsDomain ++ S) (by omega)) fun c => PSound.pure _ ?_
+  refine PSound.bind (kP_sound _ (satsDomain ++ S) (by omega)) fun c => PSound.pure _ ?_
   intro w hc hiv hkey hck hsats hcats hmk hm hh'
   have k := hmk hm
   have kc : BsDen w cats C := hcats k hh'
   have ks : BsDen w sats S := hsats k hh'
   have kck := hck kc
   have e0 : BsDen w ([] : List Byte) ([] : List UInt8) := ⟨rfl, fun i hi => absurd hi (Nat.not_lt_zero _)⟩
-  have hblk := ((BsDen.const w satsDomain).append ks).append (BsDen.const w ([0x06] ++ List.replicate 11 0 ++ [0x80]))
-  have e : sha3_512Block (satsDomain ++ S) = satsDomain ++ S ++ ([0x06] ++ List.replicate 11 0 ++ [0x80]) := by
-    simp [sha3_512Block, hlen, List.append_assoc]
+  have hblk := ((BsDen.const w satsDomain).append ks).append (BsDen.const w satsPad48)
+  have e : keccak256Block (satsDomain ++ S) = satsDomain ++ S ++ satsPad48 := by
+    simp [keccak256Block, hlen, satsPad48, List.append_assoc]
   rw [← e] at hblk
   exact (((kc.append ks).append (hkey kck e0)).append (hiv kck e0)).append (hc hblk)
 
@@ -222,7 +225,7 @@ theorem pfresh_app384P : PFresh app384P 768 fun n d => BytesBelow n d := by
   refine PFresh.bind (pfresh_hmacKeyP (hcats.mono h3)) fun ck n4 h4 hck => ?_
   refine PFresh.bind (pfresh_expandLabelP hck (BytesBelow.nil _) _ _) fun key n5 h5 hkey => ?_
   refine PFresh.bind (pfresh_expandLabelP (hck.mono h5) (BytesBelow.nil _) _ _) fun iv n6 h6 hiv => ?_
-  refine PFresh.bind (pfresh_gP (((BytesBelow.const _ _).append (hsats.mono (by omega))).append (BytesBelow.const _ _)))
+  refine PFresh.bind (pfresh_kP (((BytesBelow.const _ _).append (hsats.mono (by omega))).append (BytesBelow.const _ _)))
     fun c n7 h7 hc => ?_
   exact PFresh.pure _ fun n8 h8 =>
     (((((hcats.mono (by omega)).append (hsats.mono (by omega))).append (hkey.mono (by omega))).append
@@ -234,7 +237,7 @@ theorem app384Prog_wf : app384Prog.Wf = true := PFresh.wf pfresh_app384P _
 
 /-- **The emitted SHA-384 application-stage program.** Evaluating `app384Prog` from the bits of the
 master secret `ms` and the transcript hash `hh` (48 bytes each), output `8 i + b` is bit `b` of
-byte `i` of `CATS_0 ‖ SATS_0 ‖ key ‖ iv ‖ SHA3-512("pqtlsn/sats" ‖ SATS_0)[..32]`. -/
+byte `i` of `CATS_0 ‖ SATS_0 ‖ key ‖ iv ‖ Keccak-256("pqtlsn/sats" ‖ SATS_0)`. -/
 theorem app384_eval (ms hh : List UInt8) (hms : ms.length = 48) (hhh : hh.length = 48) :
     ∀ (i : Nat) (_ : i < 172) (b : Nat) (_ : b < 8),
       (app384Prog.outputs.getD (8 * i + b) (Lin.const false)).val (app384Prog.eval (bytesInput (ms ++ hh))) =
@@ -257,7 +260,7 @@ theorem app384_eval (ms hh : List UInt8) (hms : ms.length = 48) (hhh : hh.length
   show ((((app384P.run 768).val.flatMap fun x => x.toList).getD (8 * i + b) (Lin.const false))).val w = _
   rw [flatMap_getD_vec _ zeroB (fun j hj => by simp [zeroB]) i b hb]
   have hl : (app384Spec ms hh).length = 172 := by
-    simp [app384Spec, Kdf384.deriveSecret_length, expandLabel, hkdfExpand1, Kdf384.hmac_length, sha3_512]
+    simp [app384Spec, Kdf384.deriveSecret_length, expandLabel, hkdfExpand1, Kdf384.hmac_length, keccak256]
   exact h.2 i (by rw [h.1, hl]; exact hi) b hb
 
 /-! ## KeyUpdate -/

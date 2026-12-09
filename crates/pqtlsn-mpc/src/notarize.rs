@@ -291,6 +291,7 @@ fn drive(
     let resp_commit = engine.response(&response_records)?;
     // A resumption's seats never hold the transcript; they sign zeros there.
     let unseen = resumption.as_ref().map(|_| vec![0u8; suite.hash().out_len()]);
+    let (release, chain) = engine.chain_binding()?;
     let statement = Statement {
         group,
         suite,
@@ -299,12 +300,14 @@ fn drive(
         hello_hash: unseen.clone().unwrap_or_else(|| flight.hello_hash.clone()),
         handshake_hash: unseen.clone().unwrap_or_else(|| flight.handshake_hash.clone()),
         server_handshake_traffic_secret: unseen.unwrap_or_else(|| secrets.server.clone()),
-        server_cert_digest: flight.server_cert_digest,
+        server_key: flight.server_key,
         req_commit: engine.request_commitment(),
         resp_ciphertext_commit: resp_commit,
         sats_commitment,
         request_template: engine.request_template(),
         context: engine.context(),
+        release,
+        chain,
     };
     let release = engine.commit_and_release(&statement)?;
     let opened = decrypt_response(suite, &release.server_application_traffic_secret, &response_records)?;

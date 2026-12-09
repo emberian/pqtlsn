@@ -544,7 +544,7 @@ pub enum Program {
     HandshakeN5K7,
     /// RFC 8446 §7.1/§7.3 from the master secret (input bytes 0..32) and the transcript hash
     /// through the server `Finished` (bytes 32..64), SHA-256: `CATS_0 ‖ SATS_0 ‖ key(32) ‖
-    /// iv(12)` (byte `i` bit `b` at `8 i + b`), then `SHA3-512("pqtlsn/sats" ‖ SATS_0)[..32]` ([`crate::quorum::sats_commitment`]).
+    /// iv(12)` (byte `i` bit `b` at `8 i + b`), then `Keccak-256("pqtlsn/sats" ‖ SATS_0)` ([`crate::quorum::sats_commitment`]).
     /// Theorem `PqTlsn.Circuit.AppStage.appStage_eval`.
     AppStageSha256,
     /// RFC 8446 §7.2 for SHA-256: input a traffic secret (32 bytes), output
@@ -577,7 +577,7 @@ pub enum Program {
     /// `PqTlsn.Circuit.KeySchedule.ms_eval`.
     KsMsSha256,
     /// Stage A1: inputs `IV2(MS)` and the inner digests for `c ap traffic`, `s ap traffic`;
-    /// outputs `CATS_0 ‖ SATS_0 ‖ IV1(CATS_0) ‖ IV2(CATS_0) ‖ SHA3-512("pqtlsn/sats" ‖ SATS_0)[..32]`.
+    /// outputs `CATS_0 ‖ SATS_0 ‖ IV1(CATS_0) ‖ IV2(CATS_0) ‖ Keccak-256("pqtlsn/sats" ‖ SATS_0)`.
     /// Theorem `PqTlsn.Circuit.KeySchedule.a1_eval`.
     KsA1Sha256,
     /// Stage A2: inputs `IV2(CATS_0)` and the inner digests for `key` (length 32) and `iv`
@@ -597,7 +597,7 @@ pub enum Program {
     HybridN5K7,
     /// The SHA-384 application stage's computed outputs: from the master secret and the transcript
     /// hash (48 bytes each), `CATS_0 ‖ SATS_0 (48 each) ‖ key(32) ‖ iv(12) ‖
-    /// SHA3-512("pqtlsn/sats" ‖ SATS_0)[..32]`. Theorem `PqTlsn.Circuit.Stages384.app384_eval`.
+    /// Keccak-256("pqtlsn/sats" ‖ SATS_0)`. Theorem `PqTlsn.Circuit.Stages384.app384_eval`.
     AppStageSha384,
     /// The ML-KEM handshake stage for SHA-384 suites, 2 parties with 6-bit shares: inputs as
     /// [`Program::HandshakeN2K6`] with a 48-byte transcript hash; outputs `CHTS ‖ SHTS ‖ MS`
@@ -626,6 +626,11 @@ pub enum Program {
     /// `CATS_0 ‖ SATS_0 ‖ key(16) ‖ iv(12) ‖ commitment`. Theorem
     /// `PqTlsn.Circuit.AppStage.appStage_eval` at `kl = 16`.
     AppStageSha256K16,
+    /// From `SATS_0` (32 bytes): `Keccak-256("pqtlsn/sats" ‖ SATS_0)` (`0x01` padding, as
+    /// `sol_keccak256` computes it; [`crate::quorum::sats_commitment`]), for the resumption engine,
+    /// whose application stage is composed in [`crate::resumption`]. Theorem
+    /// `PqTlsn.Circuit.AppStage.satsCommit_eval`.
+    SatsCommitKeccak256,
     /// From a traffic secret (32 bytes): `HKDF-Expand-Label(s, "key", "", 32) ‖
     /// HKDF-Expand-Label(s, "iv", "", 12)` (RFC 8446 section 7.3), the resumption engine's client write
     /// key and IV from `CATS`. Theorem `PqTlsn.Circuit.Resumption.trafficKeys_eval`.
@@ -648,7 +653,7 @@ pub enum Program {
 }
 
 impl Program {
-    pub const ALL: [Self; 36] = [
+    pub const ALL: [Self; 37] = [
         Self::HandshakeN2K6,
         Self::HandshakeN2K7,
         Self::HandshakeN3K6,
@@ -679,6 +684,7 @@ impl Program {
         Self::TthInnerHsSha256,
         Self::TthInnerApSha256,
         Self::AppStageSha256K16,
+        Self::SatsCommitKeccak256,
         Self::TrafficKeysSha256,
         Self::KsH1HybN2K6,
         Self::KsH1HybN3K6,
@@ -766,6 +772,7 @@ impl Program {
             Self::KsH1HybN4K7 => "ks_h1_x25519mlkem_sha256_n4_k7",
             Self::KsH1HybN5K7 => "ks_h1_x25519mlkem_sha256_n5_k7",
             Self::AppStageSha256K16 => "app_stage_sha256_k16",
+            Self::SatsCommitKeccak256 => "sats_commit_keccak256",
             Self::AppStageSha384 => "app_stage_sha384",
             Self::Sha384N2K6 => "handshake_mlkem_sha384_n2_k6",
             Self::Sha384N3K6 => "handshake_mlkem_sha384_n3_k6",
@@ -808,6 +815,7 @@ impl Program {
             Self::KsH1HybN4K7 => include_str!("../artifacts/ks_h1_x25519mlkem_sha256_n4_k7.prog"),
             Self::KsH1HybN5K7 => include_str!("../artifacts/ks_h1_x25519mlkem_sha256_n5_k7.prog"),
             Self::AppStageSha256K16 => include_str!("../artifacts/app_stage_sha256_k16.prog"),
+            Self::SatsCommitKeccak256 => include_str!("../artifacts/sats_commit_keccak256.prog"),
             Self::AppStageSha384 => include_str!("../artifacts/app_stage_sha384.prog"),
             Self::Sha384N2K6 => include_str!("../artifacts/handshake_mlkem_sha384_n2_k6.prog"),
             Self::Sha384N3K6 => include_str!("../artifacts/handshake_mlkem_sha384_n3_k6.prog"),
@@ -1329,6 +1337,17 @@ mod tests {
             let mut x = bytes_to_bits(&ms);
             x.extend(bytes_to_bits(&hh));
             assert_eq!(bits_to_bytes(&p16.eval(&x)), want);
+        }
+        // The commitment alone (the resumption engine's), and the negative control: it is not the
+        // SHA3 of the same bytes.
+        let pc = Program::SatsCommitKeccak256.prog();
+        for _ in 0..3 {
+            let sats = prg.seed();
+            let got = bits_to_bytes(&pc.eval(&bytes_to_bits(&sats)));
+            assert_eq!(got, crate::quorum::sats_commitment(&sats));
+            assert_eq!(got, pqtlsn_crypto::keccak::keccak256_parts(&[b"pqtlsn/sats", &sats]));
+            assert_ne!(got[..], pqtlsn_crypto::keccak::sha3_512_parts(&[b"pqtlsn/sats", &sats])[..32]);
+            assert_ne!(got, pqtlsn_crypto::keccak::sha3_256_parts(&[b"pqtlsn/sats", &sats]));
         }
         // A program reading a wire it has not defined is refused.
         let bad = Program::AppStageSha256.text().replacen("| 0 24 |", "| 0 600 |", 1);

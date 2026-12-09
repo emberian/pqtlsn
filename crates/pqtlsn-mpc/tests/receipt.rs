@@ -36,20 +36,28 @@ fn receipt(n: &Notarized, engine: Engine, disclose: bool) -> (Receipt, Vec<mldsa
 fn receipt_kx(n: &Notarized, engine: Engine, kx: KeyExchange, disclose: bool) -> (Receipt, Vec<mldsa::SigningKey>) {
     let mut prg = Prg::from_os();
     let keys: Vec<mldsa::SigningKey> = (0..3).map(|_| mldsa::SigningKey::generate(&mut prg)).collect();
+    // The session's own id, to which the record commitments are bound: the clear engine that
+    // produced `n` has no seats and commits under its fixed one.
+    let sid = pqtlsn_mpc::clear::CLEAR_SID;
     let msg = signed_message(
-        &prg.seed(),
+        &sid,
         3,
         2,
         engine,
         kx,
         pqtlsn_mpc::relay::RequestBinding::Prover,
+        pqtlsn_mpc::keyupdate::RequestSplit::Joint,
         &[1, 2, 3],
         &[[1; 32], [2; 32], [3; 32]],
         &n.statement,
     );
     let mut n = n.clone();
     n.release.signed_message = msg.clone();
-    n.release.signatures = [0, 2].iter().map(|&seat| SeatSignature { seat, signature: keys[seat].sign(&msg, STATEMENT_CONTEXT, &mut prg) }).collect();
+    let signed = pqtlsn_mpc::quorum::signed_part(&msg).unwrap();
+    n.release.signatures = [0, 2]
+        .iter()
+        .map(|&seat| SeatSignature { seat, signature: keys[seat].sign(signed, STATEMENT_CONTEXT, &mut prg), jorts: Vec::new() })
+        .collect();
     (Receipt::new(&n, keys.iter().map(mldsa::SigningKey::public_key).collect(), disclose), keys)
 }
 
@@ -71,7 +79,7 @@ fn a_receipt_round_trips_and_verifies() {
     let n = session(ServerFault::None);
     let (r, _) = receipt(&n, Engine::Authenticated, true);
     let bytes = r.to_bytes();
-    assert_eq!(&bytes[..16], b"pqtlsn-receipt/1");
+    assert_eq!(&bytes[..16], b"pqtlsn-receipt/2");
     assert_eq!(Receipt::from_bytes(&bytes).unwrap(), r);
     assert!(Receipt::from_bytes(&bytes[..bytes.len() - 1]).is_err());
     assert!(Receipt::from_bytes(&[bytes.clone(), vec![0]].concat()).is_err());

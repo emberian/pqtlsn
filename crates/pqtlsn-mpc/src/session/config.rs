@@ -198,6 +198,18 @@ pub struct Config {
     /// of them; the others check, hold a share and sign). `None` (default): every seat computes.
     /// Named in every signed message ([`crate::quorum::signed_message`]).
     pub committee: Option<Committee>,
+    /// When the seats release `SATS_0`: after a certificate on a statement naming the response
+    /// they saw relayed ([`ReleaseOrder::Relayed`], default), or after each sees the response
+    /// commitment finalized on a Solana cluster for the request account [`Config::context`]
+    /// ([`ReleaseOrder::ChainOrdered`], [`crate::chain`]). Named in the signed statement.
+    pub release: ReleaseOrder,
+    /// Chain-ordered release: a slot of the cluster, finalized, at or after the request's claim,
+    /// and its hash as `SlotHashes` holds it. The prover proposes the newest when it starts; being
+    /// in the configuration, it is in the session id before any key exists, and every seat checks
+    /// it against its own chain ([`crate::chain::check_slot`]) and signs it in the statement, so
+    /// a session cannot have been run before the claim. Zero otherwise.
+    pub chain_slot: u64,
+    pub chain_slot_hash: [u8; 32],
 }
 
 /// How the ML-KEM secret and error vectors are sampled.
@@ -233,6 +245,9 @@ impl Config {
             request_split: RequestSplit::Joint,
             wire_seat: None,
             committee: None,
+            release: ReleaseOrder::Relayed,
+            chain_slot: 0,
+            chain_slot_hash: [0; 32],
         }
     }
 
@@ -310,6 +325,25 @@ impl Config {
         // committee.
         if self.computing() > 5 {
             return Err("at most five parties compute (the prover and four seats): name a committee");
+        }
+        // Chain-ordered release: the seats sign and release after a finalized commitment, never
+        // having seen the response. Only engines under which records fabricated after a peek get
+        // no signature (the authenticated engine; the two-party garble-then-prove engine, whose
+        // notary signs only after its proof verifies, which it checks only after the commitment),
+        // the key exchange shared, and one joint request the prover sent (`crate::chain`).
+        if self.release == ReleaseOrder::ChainOrdered {
+            if !matches!(self.engine, Engine::Authenticated | Engine::Asymmetric) {
+                return Err("chain-ordered release needs the authenticated or the asymmetric engine");
+            }
+            if self.key_exchange != KeyExchange::Shared {
+                return Err("chain-ordered release needs the key exchange shared");
+            }
+            if self.request_split != RequestSplit::Joint || self.wire_seat.is_some() {
+                return Err("chain-ordered release needs the request encrypted jointly and sent by the prover");
+            }
+            if self.chain_slot_hash == [0; 32] {
+                return Err("chain-ordered release needs the slot the session begins after");
+            }
         }
         // A committee: a quorum's seats under the authenticated engine, at least `threshold` of
         // them, with the seat holding the server connection among them.

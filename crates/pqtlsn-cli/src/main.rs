@@ -78,6 +78,99 @@ impl EngineChoice {
     }
 }
 
+/// Chain-ordered release for a sol-pqtlsn request account (`pqtlsn_mpc::chain`): the seats
+/// sign and release only after the request's submitter has committed to the response on the chain,
+/// finalized; a Solana program then opens the response itself.
+#[derive(clap::Args, Clone, Default)]
+struct SolArgs {
+    /// The request account (base58) this session answers. Its claimant must be the key that
+    /// submits the commitment.
+    #[arg(long = "sol-request", requires_all = ["sol_rpc", "sol_program", "sol_session"])]
+    sol_request: Option<String>,
+    /// The validator's JSON-RPC, `host:port` (plain HTTP), read at finalized commitment.
+    #[arg(long = "sol-rpc")]
+    sol_rpc: Option<String>,
+    /// The sol-pqtlsn program id (base58).
+    #[arg(long = "sol-program")]
+    sol_program: Option<String>,
+    /// The cluster's genesis hash (base58); default: what the validator reports.
+    #[arg(long = "sol-genesis")]
+    sol_genesis: Option<String>,
+    /// The session directory the sol-pqtlsn client reads: `statement.bin` and `resp_records.bin`
+    /// at the commitment, `seat-<k>.sig` and `sats.bin` after the release.
+    #[arg(long = "sol-session")]
+    sol_session: Option<String>,
+    /// A shell command that submits the commitment once its files are written, with
+    /// `PQTLSN_SOL_SESSION` set to the session directory (for example `pqtlsn-sol commit ...
+    /// --session "$PQTLSN_SOL_SESSION" --finalized`). Without it, submit them yourself meanwhile.
+    #[arg(long = "sol-commit-cmd")]
+    sol_commit_cmd: Option<String>,
+    /// Seconds every party waits for the finalized commitment.
+    #[arg(long = "sol-timeout", default_value_t = 300)]
+    sol_timeout: u64,
+    /// Seats run in this process: each seat's Jorts seed file (64 hex digits), in seat order; the
+    /// leaf journal is `<file>.journal`. Their public keys (`notary-key --jorts`) are the seat set's.
+    #[arg(long = "sol-seat-jorts-seed")]
+    sol_seat_jorts_seed: Vec<String>,
+    /// Remote seats: their Jorts public keys (hex, in seat order, comma-separated), to keep only
+    /// signatures that verify. Without them the program is the first to check.
+    #[arg(long = "sol-seat-jorts", value_delimiter = ',')]
+    sol_seat_jorts: Vec<String>,
+}
+
+/// [`SolArgs`] resolved: the chain the prover (and in-process seats) read.
+struct Sol {
+    request: [u8; 32],
+    view: std::sync::Arc<pqtlsn_mpc::chain::RpcChain>,
+    dir: std::path::PathBuf,
+    commit_cmd: Option<String>,
+    timeout: Duration,
+    seat_seeds: Vec<(String, [u8; 32])>,
+    seat_jorts: Vec<[u8; pqtlsn_sol_wire::jorts::PK_LEN]>,
+}
+
+fn b58_32(what: &str, s: &str) -> Result<[u8; 32], String> {
+    pqtlsn_mpc::chain::base58_decode(s).and_then(|v| v.try_into().ok()).ok_or_else(|| format!("{what}: expected a base58 32-byte address"))
+}
+
+/// The cluster a chain-ordered party watches: the program and the genesis hash, given or asked of
+/// the validator at `rpc`.
+fn chain_view(rpc: &str, program: &str, genesis: Option<&str>) -> Result<pqtlsn_mpc::chain::RpcChain, String> {
+    let genesis = match genesis {
+        Some(g) => b58_32("genesis", g)?,
+        None => pqtlsn_mpc::chain::RpcChain::genesis_hash(rpc).map_err(|e| format!("{rpc}: {e}"))?,
+    };
+    let cluster = pqtlsn_mpc::chain::Cluster { program_id: b58_32("program", program)?, genesis };
+    Ok(pqtlsn_mpc::chain::RpcChain { cluster, endpoint: rpc.to_string() })
+}
+
+impl SolArgs {
+    fn resolve(&self) -> Result<Option<Sol>, String> {
+        let Some(request) = &self.sol_request else { return Ok(None) };
+        let need = |v: &Option<String>, f: &str| v.clone().ok_or_else(|| format!("--sol-request needs --{f}"));
+        let rpc = need(&self.sol_rpc, "sol-rpc")?;
+        let view = chain_view(&rpc, &need(&self.sol_program, "sol-program")?, self.sol_genesis.as_deref())?;
+        let seat_seeds = self.sol_seat_jorts_seed.iter().map(|f| read_seed(f).map(|s| (f.clone(), s))).collect::<Result<Vec<_>, _>>()?;
+        let mut seat_jorts = self
+            .sol_seat_jorts
+            .iter()
+            .map(|h| hex::decode(h).ok().and_then(|b| b.try_into().ok()).ok_or_else(|| format!("--sol-seat-jorts {h}: expected 80 hex digits")))
+            .collect::<Result<Vec<_>, _>>()?;
+        if seat_jorts.is_empty() {
+            seat_jorts = seat_seeds.iter().map(|(_, s)| pqtlsn_mpc::identity::jorts_key_from_seed(s).public_key()).collect();
+        }
+        Ok(Some(Sol {
+            request: b58_32("--sol-request", request)?,
+            view: std::sync::Arc::new(view),
+            dir: need(&self.sol_session, "sol-session")?.into(),
+            commit_cmd: self.sol_commit_cmd.clone(),
+            timeout: Duration::from_secs(self.sol_timeout),
+            seat_seeds,
+            seat_jorts,
+        }))
+    }
+}
+
 #[derive(Subcommand)]
 enum Commands {
     /// Probe live TLS servers for pure MLKEM1024 and hybrid X25519MLKEM768 support, under each
@@ -132,6 +225,8 @@ enum Commands {
         /// (`notary-serve --hold-connection`).
         #[arg(long)]
         notary_holds_connection: bool,
+        #[command(flatten)]
+        sol: SolArgs,
     },
     /// Serve as the notary of `notarize-2pc --notary`: one session per connection, in this
     /// process; verifies each server for the name the prover asks for against the web roots.
@@ -180,6 +275,13 @@ enum Commands {
         /// Further uids allowed to connect (Linux checks the peer's uid; this user always may).
         #[arg(long)]
         allow_uid: Vec<u32>,
+        /// Also hold the seat's Jorts Everyday80 key (for a Solana program, `pqtlsn_mpc::chain`):
+        /// its 32-byte seed as 64 hex digits. Needs `--jorts-journal`.
+        #[arg(long, requires = "jorts_journal")]
+        jorts_seed_file: Option<String>,
+        /// The Jorts key's leaf journal (read back at start, so no leaf is used twice).
+        #[arg(long)]
+        jorts_journal: Option<String>,
     },
     /// Notarize one HTTPS GET with the prover and `n` notary seats, `t` of which release.
     NotarizeQuorum {
@@ -215,11 +317,17 @@ enum Commands {
         /// Every seat computes (no committee): costlier, and any one seat can stop the session.
         #[arg(long, conflicts_with = "committee")]
         all_seats_compute: bool,
+        #[command(flatten)]
+        sol: SolArgs,
     },
     /// Print the ML-DSA-87 verification key (hex) of a key seed file, for a roster.
     NotaryKey {
         #[arg(long)]
         seed_file: String,
+        /// Print the Jorts Everyday80 public key (hex, 40 bytes) of the seed instead, the key a
+        /// sol-pqtlsn seat set pins.
+        #[arg(long)]
+        jorts: bool,
     },
     /// Verify a receipt file and print what it attests.
     Verify {
@@ -228,6 +336,14 @@ enum Commands {
         /// any, the keys the receipt carries are used and printed for you to compare.
         #[arg(long = "pin")]
         pins: Vec<String>,
+    },
+    /// Write the sol-pqtlsn session directory of a chain-ordered receipt that discloses the
+    /// secret (`statement.bin`, `resp_records.bin`, `seat-<k>.sig`, `sats.bin`), for the client
+    /// (`pqtlsn-sol commit`, `attest`, `open`).
+    SolSession {
+        receipt: String,
+        #[arg(long)]
+        out: String,
     },
 }
 
@@ -427,6 +543,7 @@ fn notarize(
     remote: Remote<'_>,
     options: &RequestOptions,
     out: &str,
+    sol: Option<&Sol>,
 ) -> Result<(), String> {
     let url = parse_https_url(url_text)?;
     let headers = parse_headers(raw_headers)?;
@@ -463,12 +580,25 @@ fn notarize(
     cfg.engine = engine;
     cfg.key_exchange = key_exchange;
     cfg.committee = committee.map(pqtlsn_mpc::session::Committee::new).transpose().map_err(|e| e.to_string())?;
+    if let Some(sol) = sol {
+        cfg.release = pqtlsn_mpc::quorum::ReleaseOrder::ChainOrdered;
+        cfg.context = sol.request;
+        // The newest finalized slot dates the session after the claim (every seat checks it).
+        (cfg.chain_slot, cfg.chain_slot_hash) = pqtlsn_mpc::chain::newest_slot(&*sol.view).map_err(|e| e.to_string())?;
+        cfg.check().map_err(|e| format!("chain-ordered release: {e}"))?;
+        // The request is claimed, open and accepts this engine before anything runs.
+        pqtlsn_mpc::chain::check_registered(&*sol.view, &sol.request, engine).map_err(|e| e.to_string())?;
+    }
     let started = std::time::Instant::now();
     let policy = FlightPolicy::web(url.host.clone(), now_unix());
     let mut in_process_relay = None;
     let mut session = match remote {
         Remote::InProcess => {
-            let mut s = Session::new(cfg, policy).map_err(|e| e.to_string())?;
+            let mut s = Session::unprepared(cfg, policy).map_err(|e| e.to_string())?;
+            if let Some(sol) = sol {
+                in_process_seats_watch(&mut s, sol, seats)?;
+            }
+            s.prepare().map_err(|e| e.to_string())?;
             // The in-process notary's relay, on loopback, to its own connection to the server.
             if cfg.wire_seat == Some(1) {
                 let front = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
@@ -491,6 +621,17 @@ fn notarize(
             s
         }
     };
+    if let Some(sol) = sol {
+        let committer = pqtlsn_mpc::sol::FileCommitter {
+            dir: sol.dir.clone(),
+            view: sol.view.clone(),
+            submit: sol.commit_cmd.clone(),
+            poll: Duration::from_millis(500),
+            timeout: sol.timeout,
+        };
+        let keys = (0..seats).map(|k| sol.seat_jorts.get(k).copied()).collect();
+        session.parties[0].set_chain(sol.view.clone(), Some(std::sync::Arc::new(committer)), keys);
+    }
     let n = if engine == Engine::Resumption {
         // The notary's ticket connection, relayed from this address, then the resumed one.
         let mut ticket = connect(&url.host, url.port)?;
@@ -510,11 +651,37 @@ fn notarize(
     .map_err(|e| format!("{e}\n{}", session.report()))?;
     eprintln!("{}", session.report());
     eprintln!("total wall time including preprocessing: {:.2} s", started.elapsed().as_secs_f64());
+    if let Some(sol) = sol {
+        let r = &n.release;
+        for p in pqtlsn_mpc::sol::write_release(&sol.dir, &r.signatures, &r.server_application_traffic_secret).map_err(|e| e.to_string())? {
+            eprintln!("wrote {}", p.display());
+        }
+    }
     let receipt = Receipt::new(&n, session.seat_keys(), disclose_response);
     let verified = receipt.verify().map_err(|e| format!("the receipt just produced does not verify: {e}"))?;
     std::fs::write(out, receipt.to_bytes()).map_err(|e| format!("writing {out}: {e}"))?;
     eprintln!("receipt written to {out} ({} bytes)", receipt.to_bytes().len());
     println!("{}", serde_json::to_string_pretty(&render(&verified)).map_err(|e| e.to_string())?);
+    Ok(())
+}
+
+/// Seats in this process under chain order: each reads the chain, and seat `k` signs with the
+/// Jorts key of the `k`-th `--sol-seat-jorts-seed`, journaled beside its seed file.
+fn in_process_seats_watch(s: &mut Session, sol: &Sol, seats: usize) -> Result<(), String> {
+    use pqtlsn_mpc::identity::{JortsSeat, SeatIdentity};
+    if !sol.seat_seeds.is_empty() && sol.seat_seeds.len() != seats {
+        return Err(format!("--sol-seat-jorts-seed: one per seat ({seats})"));
+    }
+    for (k, (file, seed)) in sol.seat_seeds.iter().enumerate() {
+        let journal = std::path::PathBuf::from(format!("{file}.journal"));
+        let jorts = JortsSeat::from_seed(seed, Some(&journal)).map_err(|e| format!("{}: {e}", journal.display()))?;
+        let mldsa = pqtlsn_crypto::mldsa::SigningKey::generate(&mut pqtlsn_crypto::rng::Prg::from_os());
+        s.set_identity(k + 1, std::sync::Arc::new(SeatIdentity { mldsa, jorts: Some(jorts) }));
+    }
+    let watch = pqtlsn_mpc::chain::ChainSeat { view: sol.view.clone(), poll: Duration::from_millis(500), timeout: sol.timeout };
+    for p in &mut s.parties[1..] {
+        watch.attach(p);
+    }
     Ok(())
 }
 
@@ -541,7 +708,7 @@ fn render(v: &Verified) -> serde_json::Value {
         "hello_hash": hex::encode(&st.hello_hash),
         "handshake_hash": hex::encode(&st.handshake_hash),
         "server_handshake_traffic_secret": hex::encode(&st.server_handshake_traffic_secret),
-        "server_cert_digest": hex::encode(st.server_cert_digest),
+        "server_key": hex::encode(st.server_key),
         "request_commitment": hex::encode(st.req_commit),
         "response_commitment": hex::encode(st.resp_ciphertext_commit),
         "sats_commitment": hex::encode(st.sats_commitment),
@@ -574,8 +741,17 @@ fn read_seed(path: &str) -> Result<[u8; 32], String> {
 ///   "deadlines_s": { "hello": 20, "phase": 60, "idle": 60 },
 ///   "limits": { "max_request_len": 16383, "puzzle_bits": 18, "provers": null, "split_hybrid": false,
 ///               "hold_connection_port": null },
+///   "chain": { "rpc": "127.0.0.1:8899", "program": "<base58>", "genesis": "<base58>",
+///              "poll_ms": 500, "timeout_s": 300 },
 ///   "log": "-" }
 /// ```
+///
+/// `chain` (optional) serves chain-ordered release for sol-pqtlsn (`pqtlsn_mpc::chain`): the
+/// validator this seat trusts for finality, the program whose request accounts it reads, and the
+/// cluster's genesis hash (default: the validator's answer). Without it chain-ordered sessions are
+/// refused. A seat that signs for the program holds a Jorts key: in the signer
+/// (`notary-signer --jorts-seed-file`), or here with `"jorts_seed_file"` and `"jorts_journal"`
+/// beside `"seed_file"`.
 ///
 /// `identity` is `{ "seed_file": PATH }` instead to keep the key in this process. `servers` null
 /// serves any name; `roots` is `"mozilla"` or a list of DER certificate files; `provers` is null or
@@ -592,7 +768,16 @@ fn notary_daemon(path: &str) -> Result<(), String> {
     let listen = str_of(&c, "listen").ok_or_else(|| bad("listen"))?;
     let id = c.get("identity").ok_or_else(|| bad("identity"))?;
     let identity: Arc<dyn pqtlsn_mpc::identity::Identity> = if let Some(seed) = str_of(id, "seed_file") {
-        Arc::new(pqtlsn_crypto::mldsa::SigningKey::from_seed(&read_seed(&seed)?))
+        let mldsa = pqtlsn_crypto::mldsa::SigningKey::from_seed(&read_seed(&seed)?);
+        match str_of(id, "jorts_seed_file") {
+            None => Arc::new(mldsa),
+            Some(j) => {
+                let journal = str_of(id, "jorts_journal").ok_or_else(|| bad("identity.jorts_journal (a Jorts key needs its leaf journal)"))?;
+                let jorts = pqtlsn_mpc::identity::JortsSeat::from_seed(&read_seed(&j)?, Some(std::path::Path::new(&journal)))
+                    .map_err(|e| format!("{journal}: {e}"))?;
+                Arc::new(pqtlsn_mpc::identity::SeatIdentity { mldsa, jorts: Some(jorts) })
+            }
+        }
     } else {
         #[cfg(unix)]
         {
@@ -660,6 +845,18 @@ fn notary_daemon(path: &str) -> Result<(), String> {
                 v.as_u64().and_then(|p| u16::try_from(p).ok()).ok_or_else(|| bad("limits.hold_connection_port"))?,
             )),
         },
+        chain: match c.get("chain") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(ch) => {
+                let rpc = str_of(ch, "rpc").ok_or_else(|| bad("chain.rpc"))?;
+                let view = chain_view(&rpc, &str_of(ch, "program").ok_or_else(|| bad("chain.program"))?, str_of(ch, "genesis").as_deref())?;
+                Some(pqtlsn_mpc::chain::ChainSeat {
+                    view: Arc::new(view),
+                    poll: Duration::from_millis(num(ch, "poll_ms", 500)?),
+                    timeout: Duration::from_secs(num(ch, "timeout_s", 300)?),
+                })
+            }
+        },
         ..NotaryLimits::default()
     };
     let d = c.get("deadlines_s").cloned().unwrap_or_default();
@@ -708,11 +905,25 @@ fn notary_daemon(path: &str) -> Result<(), String> {
 }
 
 #[cfg(unix)]
-fn notary_signer(socket: &str, seed_file: &str, journal: Option<&str>, servers: Vec<String>, allow: &[u32]) -> Result<(), String> {
+fn notary_signer(
+    socket: &str,
+    seed_file: &str,
+    journal: Option<&str>,
+    servers: Vec<String>,
+    allow: &[u32],
+    jorts: Option<(&str, &str)>,
+) -> Result<(), String> {
     use pqtlsn_mpc::signer::{bind_socket, my_uid, serve_signer, Signer, SignerPolicy};
     let key = pqtlsn_crypto::mldsa::SigningKey::from_seed(&read_seed(seed_file)?);
     let policy = SignerPolicy { servers: (!servers.is_empty()).then_some(servers), ..SignerPolicy::default() };
-    let signer = std::sync::Arc::new(Signer::new(key, policy, journal.map(std::path::Path::new)).map_err(|e| e.to_string())?);
+    let mut signer = Signer::new(key, policy, journal.map(std::path::Path::new)).map_err(|e| e.to_string())?;
+    if let Some((seed, journal)) = jorts {
+        let j = pqtlsn_mpc::identity::JortsSeat::from_seed(&read_seed(seed)?, Some(std::path::Path::new(journal)))
+            .map_err(|e| format!("{journal}: {e}"))?;
+        eprintln!("signer Jorts key: {} ({} leaves left)", hex::encode(j.public_key()), j.remaining());
+        signer = signer.with_jorts(j);
+    }
+    let signer = std::sync::Arc::new(signer);
     let listener = bind_socket(std::path::Path::new(socket)).map_err(|e| format!("{socket}: {e}"))?;
     let mut uids = vec![my_uid()];
     uids.extend_from_slice(allow);
@@ -810,6 +1021,16 @@ fn verify(path: &str, pinned: &[String]) -> Result<(), String> {
     }
 }
 
+fn sol_session(path: &str, out: &str) -> Result<(), String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    let receipt = Receipt::from_bytes(&bytes).map_err(|e| e.to_string())?;
+    receipt.verify().map_err(|e| e.to_string())?;
+    for p in pqtlsn_mpc::sol::write_session(std::path::Path::new(out), &receipt).map_err(|e| e.to_string())? {
+        println!("{}", p.display());
+    }
+    Ok(())
+}
+
 fn main() {
     let cli = Cli::parse();
     let result = match cli.command {
@@ -819,8 +1040,8 @@ fn main() {
         }
         Commands::NotaryDaemon { config } => notary_daemon(&config),
         #[cfg(unix)]
-        Commands::NotarySigner { socket, seed_file, journal, server, allow_uid } => {
-            notary_signer(&socket, &seed_file, journal.as_deref(), server, &allow_uid)
+        Commands::NotarySigner { socket, seed_file, journal, server, allow_uid, jorts_seed_file, jorts_journal } => {
+            notary_signer(&socket, &seed_file, journal.as_deref(), server, &allow_uid, jorts_seed_file.as_deref().zip(jorts_journal.as_deref()))
         }
         Commands::Notarize2pc {
             url,
@@ -836,7 +1057,15 @@ fn main() {
             data,
             key_update_split,
             notary_holds_connection,
+            sol,
         } => {
+            let sol = match sol.resolve() {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    std::process::exit(1);
+                }
+            };
             let kx = if split_hybrid { KeyExchange::SplitHybrid } else { KeyExchange::Shared };
             let data = match data.as_deref().map(std::fs::read).transpose() {
                 Ok(d) => d,
@@ -860,6 +1089,7 @@ fn main() {
                 notary.as_deref().map_or(Remote::InProcess, Remote::Pair),
                 &RequestOptions { data, key_update_split, notary_holds_connection },
                 &out,
+                sol.as_ref(),
             )
         }
         Commands::NotarizeQuorum {
@@ -875,7 +1105,15 @@ fn main() {
             roster,
             committee,
             all_seats_compute,
+            sol,
         } => {
+            let sol = match sol.resolve() {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    std::process::exit(1);
+                }
+            };
             let committee = match (all_seats_compute, committee.is_empty()) {
                 (true, _) => None,
                 (false, true) => Some((1..=usize::from(t)).collect::<Vec<_>>()),
@@ -899,15 +1137,20 @@ fn main() {
                     r.as_ref().map_or(Remote::InProcess, Remote::Quorum),
                     &RequestOptions::default(),
                     &out,
+                    sol.as_ref(),
                 ),
             }
         }
-        Commands::NotaryKey { seed_file } => read_seed(&seed_file).map(|seed| {
+        Commands::NotaryKey { seed_file, jorts: true } => {
+            read_seed(&seed_file).map(|seed| println!("{}", hex::encode(pqtlsn_mpc::identity::jorts_key_from_seed(&seed).public_key())))
+        }
+        Commands::NotaryKey { seed_file, jorts: false } => read_seed(&seed_file).map(|seed| {
             let pk = pqtlsn_crypto::mldsa::SigningKey::from_seed(&seed).public_key();
             println!("{}", hex::encode(&pk));
             eprintln!("sha3-256: {}", hex::encode(pqtlsn_crypto::keccak::sha3_256(&pk)));
         }),
         Commands::Verify { receipt, pins } => verify(&receipt, &pins),
+        Commands::SolSession { receipt, out } => sol_session(&receipt, &out),
     };
     if let Err(e) = result {
         eprintln!("error: {e}");

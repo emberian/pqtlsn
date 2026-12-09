@@ -22,6 +22,11 @@
 //!   The link context is signed for any 32 to 64 byte transcript hash, so a compromised process can
 //!   also authenticate links as this seat while it is compromised.
 //!
+//! * A seat that signs for a Solana program ([`crate::chain`]) also keeps its Jorts Everyday80
+//!   key here ([`Signer::with_jorts`]): it signs the same statements, under the same policy, with
+//!   a one-time leaf journaled (and synced) before the signature leaves
+//!   ([`crate::identity::JortsSeat`]), so a crash never reuses a leaf.
+//!
 //! Access to the socket: it is created `0600` inside a directory that must belong to the signer's
 //! user and must not be group- or world-writable. On Linux the signer also reads the connecting
 //! process's uid from the kernel (`SO_PEERCRED`, through `rustix`) and serves only the uids it was
@@ -61,11 +66,12 @@ impl Default for SignerPolicy {
     }
 }
 
-/// The signing key with its policy and journal.
+/// The signing key with its policy and journal, and the seat's Jorts key if it has one.
 pub struct Signer {
     key: mldsa::SigningKey,
     policy: SignerPolicy,
     state: Mutex<SignerState>,
+    jorts: Option<crate::identity::JortsSeat>,
 }
 
 struct SignerState {
@@ -116,7 +122,14 @@ impl Signer {
                 Some(std::fs::OpenOptions::new().create(true).append(true).open(p)?)
             }
         };
-        Ok(Self { key, policy, state: Mutex::new(SignerState { signed, recent: Vec::new(), journal: file }) })
+        Ok(Self { key, policy, state: Mutex::new(SignerState { signed, recent: Vec::new(), journal: file }), jorts: None })
+    }
+
+    /// This signer with the seat's Jorts key, which signs the statements the policy admits.
+    #[must_use]
+    pub fn with_jorts(mut self, jorts: crate::identity::JortsSeat) -> Self {
+        self.jorts = Some(jorts);
+        self
     }
 
     #[must_use]
@@ -135,6 +148,21 @@ impl Signer {
         if ctx != STATEMENT_CONTEXT {
             return Err(MpcError::Refused("the signer signs links and statements only"));
         }
+        self.admit(message)?;
+        Ok(self.key.sign(crate::identity::to_sign(message, ctx)?, ctx, &mut Prg::from_os()))
+    }
+
+    /// A Jorts signature on the statement digest of `message`, if the policy admits the statement
+    /// as for [`Signer::decide`] and this signer holds a Jorts key.
+    pub fn decide_jorts(&self, message: &[u8]) -> Result<Vec<u8>> {
+        let jorts = self.jorts.as_ref().ok_or(MpcError::Refused("this signer holds no Jorts key"))?;
+        self.admit(message)?;
+        jorts.sign(message)
+    }
+
+    /// The policy on a statement message: it parses, names a server the policy lists, carries a
+    /// time within the skew, and is the first statement for its session (journaled) or that one.
+    fn admit(&self, message: &[u8]) -> Result<()> {
         let m = SignedMessage::parse(message).map_err(|_| MpcError::Refused("not a statement"))?;
         if let Some(servers) = &self.policy.servers {
             if !servers.contains(&m.statement.server_name) {
@@ -164,7 +192,7 @@ impl Signer {
                 st.signed.insert(m.sid, digest);
             }
         }
-        Ok(self.key.sign(message, ctx, &mut Prg::from_os()))
+        Ok(())
     }
 }
 
@@ -176,6 +204,8 @@ impl Signer {
 pub const MAX_FRAME: usize = 1 << 20;
 const OP_PUBLIC_KEY: u8 = 1;
 const OP_SIGN: u8 = 2;
+const OP_JORTS_PUBLIC_KEY: u8 = 3;
+const OP_SIGN_JORTS: u8 = 4;
 
 fn write_frame(s: &mut UnixStream, body: &[u8]) -> std::io::Result<()> {
     s.write_all(&(body.len() as u32).to_le_bytes())?;
@@ -280,6 +310,10 @@ fn handle(signer: &Signer, req: &[u8]) -> Vec<u8> {
             let (ctx, msg) = req[2..].split_at(usize::from(req[1]));
             signer.decide(msg, ctx)
         }
+        Some(&OP_JORTS_PUBLIC_KEY) if req.len() == 1 => {
+            signer.jorts.as_ref().map(|j| j.public_key().to_vec()).ok_or(MpcError::Refused("this signer holds no Jorts key"))
+        }
+        Some(&OP_SIGN_JORTS) => signer.decide_jorts(&req[1..]),
         _ => Err(MpcError::Malformed("signer request")),
     };
     match r {
@@ -292,6 +326,7 @@ fn handle(signer: &Signer, req: &[u8]) -> Vec<u8> {
 pub struct RemoteSigner {
     path: PathBuf,
     public_key: Vec<u8>,
+    jorts_key: Option<[u8; pqtlsn_sol_wire::jorts::PK_LEN]>,
     signer_uid: u32,
 }
 
@@ -299,11 +334,16 @@ impl RemoteSigner {
     /// Connect to the signer at `path`, which must run as `signer_uid` (checked where the kernel
     /// reports it), and learn its public key.
     pub fn connect(path: &Path, signer_uid: u32) -> Result<Self> {
-        let mut r = Self { path: path.to_path_buf(), public_key: Vec::new(), signer_uid };
+        let mut r = Self { path: path.to_path_buf(), public_key: Vec::new(), jorts_key: None, signer_uid };
         r.public_key = r.request(&[OP_PUBLIC_KEY])?;
         if r.public_key.len() != mldsa::SigningKey::from_seed(&[0; 32]).public_key().len() {
             return Err(MpcError::Malformed("signer public key"));
         }
+        r.jorts_key = match r.request(&[OP_JORTS_PUBLIC_KEY]) {
+            Ok(pk) => Some(pk.try_into().map_err(|_| MpcError::Malformed("signer Jorts public key"))?),
+            Err(MpcError::Refused(_)) => None,
+            Err(e) => return Err(e),
+        };
         Ok(r)
     }
 
@@ -333,8 +373,24 @@ impl Identity for RemoteSigner {
         let ctx_len = u8::try_from(ctx.len()).map_err(|_| MpcError::Protocol("context too long"))?;
         let sig = self.request(&[&[OP_SIGN, ctx_len][..], ctx, message].concat())?;
         // A signer that returns anything but a valid signature is not trusted further.
-        if !mldsa::verify(&self.public_key, message, ctx, &sig) {
+        if !mldsa::verify(&self.public_key, crate::identity::to_sign(message, ctx)?, ctx, &sig) {
             return Err(MpcError::Malformed("signature from the signer"));
+        }
+        Ok(sig)
+    }
+
+    fn jorts_public_key(&self) -> Option<[u8; pqtlsn_sol_wire::jorts::PK_LEN]> {
+        self.jorts_key
+    }
+
+    fn sign_jorts(&self, message: &[u8]) -> Result<Vec<u8>> {
+        let Some(pk) = self.jorts_key else { return Ok(Vec::new()) };
+        let sig = self.request(&[&[OP_SIGN_JORTS][..], message].concat())?;
+        let digest = crate::quorum::statement_digest(message).ok_or(MpcError::Malformed("statement"))?;
+        let ok = <&[u8; pqtlsn_sol_wire::jorts::SIG_LEN]>::try_from(sig.as_slice())
+            .is_ok_and(|s| pqtlsn_sol_wire::jorts::verify(&pqtlsn_crypto::keccak::Keccak256, &pk, &digest, s).is_some());
+        if !ok {
+            return Err(MpcError::Malformed("Jorts signature from the signer"));
         }
         Ok(sig)
     }
@@ -356,12 +412,14 @@ mod tests {
             hello_hash: vec![1; 32],
             handshake_hash: vec![2; 32],
             server_handshake_traffic_secret: vec![3; 32],
-            server_cert_digest: [4; 32],
+            server_key: [4; 32],
             req_commit: [5; 32],
             resp_ciphertext_commit: [resp; 32],
             sats_commitment: [7; 32],
             request_template: [8; 32],
             context: [0; 32],
+            release: crate::quorum::ReleaseOrder::Relayed,
+            chain: crate::quorum::ChainBinding::default(),
         }
     }
 
@@ -373,6 +431,7 @@ mod tests {
             Engine::Asymmetric,
             crate::split_hybrid::KeyExchange::Shared,
             crate::relay::RequestBinding::Prover,
+            crate::keyupdate::RequestSplit::Joint,
             &[1],
             &[[9; 32]],
             st,
@@ -417,7 +476,7 @@ mod tests {
         let now = unix_now();
         let m1 = message(1, &statement("a.test", now, 6));
         let sig = remote.sign(&m1, STATEMENT_CONTEXT).unwrap();
-        assert!(mldsa::verify(&remote.public_key(), &m1, STATEMENT_CONTEXT, &sig));
+        assert!(mldsa::verify(&remote.public_key(), crate::quorum::signed_part(&m1).unwrap(), STATEMENT_CONTEXT, &sig));
         remote.sign(&m1, STATEMENT_CONTEXT).unwrap();
         let m1b = message(1, &statement("a.test", now, 99));
         assert_eq!(remote.sign(&m1b, STATEMENT_CONTEXT).unwrap_err(), MpcError::Refused("the signer refused"));
@@ -430,6 +489,50 @@ mod tests {
         let again = Signer::new(mldsa::SigningKey::from_seed(&[3; 32]), policy, Some(&journal)).unwrap();
         assert!(again.decide(&m1b, STATEMENT_CONTEXT).is_err());
         assert!(again.decide(&m1, STATEMENT_CONTEXT).is_ok());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The seat's Jorts key in the signer: its public key and signatures reach the serving
+    /// process over the socket and verify; a statement the policy refuses spends no leaf; a second
+    /// statement for the same request account is refused (A5); a restarted signer continues after
+    /// the journaled leaves (A14).
+    #[test]
+    fn the_signer_holds_the_jorts_key_under_the_same_policy() {
+        use crate::identity::JortsSeat;
+        use pqtlsn_crypto::jorts::JortsKey;
+        let d = dir("jorts");
+        let sock = d.join("signer.sock");
+        let jj = d.join("jorts-journal");
+        let policy = SignerPolicy { servers: Some(vec!["a.test".into()]), ..SignerPolicy::default() };
+        let seat = || JortsSeat::new(JortsKey::generate([8; 32], [9; pqtlsn_sol_wire::jorts::N]), Some(&jj)).unwrap();
+        let signer = Arc::new(Signer::new(mldsa::SigningKey::from_seed(&[3; 32]), policy.clone(), None).unwrap().with_jorts(seat()));
+        let listener = bind_socket(&sock).unwrap();
+        let me = my_uid();
+        let s2 = signer.clone();
+        std::thread::spawn(move || serve_signer(&listener, &s2, &[me], 8));
+        let remote = RemoteSigner::connect(&sock, me).unwrap();
+        let pk = remote.jorts_public_key().expect("the signer holds a Jorts key");
+        assert_eq!(pk, seat().public_key());
+
+        let now = unix_now();
+        let m1 = message(1, &statement("a.test", now, 6));
+        let sig = remote.sign_jorts(&m1).unwrap();
+        let digest = crate::quorum::statement_digest(&m1).unwrap();
+        assert_eq!(pqtlsn_sol_wire::jorts::verify(&pqtlsn_crypto::keccak::Keccak256, &pk, &digest, sig.as_slice().try_into().unwrap()), Some(0));
+        let left = signer.jorts.as_ref().unwrap().remaining();
+        assert!(remote.sign_jorts(&message(2, &statement("b.test", now, 6))).is_err(), "server outside the policy");
+        assert!(remote.sign_jorts(&message(3, &statement("a.test", now - 3600, 6))).is_err(), "stale");
+        assert!(remote.sign_jorts(b"not a statement").is_err());
+        assert_eq!(signer.jorts.as_ref().unwrap().remaining(), left, "a refused statement spends no leaf");
+        // Another session's statement for the same request account (the context): refused.
+        assert!(remote.sign_jorts(&message(4, &statement("a.test", now, 6))).is_err());
+        drop(signer);
+        let again = Signer::new(mldsa::SigningKey::from_seed(&[3; 32]), policy, None).unwrap().with_jorts(seat());
+        let s = again.decide_jorts(&m1).unwrap();
+        assert_eq!(pqtlsn_sol_wire::jorts::verify(&pqtlsn_crypto::keccak::Keccak256, &pk, &digest, s.as_slice().try_into().unwrap()), Some(1));
+        // A signer without a Jorts key: the serving process sees none and signs none.
+        let plain = Signer::new(mldsa::SigningKey::from_seed(&[3; 32]), SignerPolicy::default(), None).unwrap();
+        assert!(plain.decide_jorts(&m1).is_err());
         let _ = std::fs::remove_dir_all(&d);
     }
 
