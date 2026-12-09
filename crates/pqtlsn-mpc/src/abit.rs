@@ -469,6 +469,8 @@ impl Party {
         }
         let (p_main, keep) = (ferret::MAIN, ferret::MAIN.base());
         let iterations = (need - ready).div_ceil(p_main.output());
+        // The public code stays in memory for this run of iterations and is freed after it.
+        let _code = ferret::main_code(ferret_threads(self.n()));
         // As sender: the first trees.
         for &p in &peers {
             let sender = self.pre.cot_send[p].as_mut().ok_or(MpcError::Protocol("setup_ot first"))?;

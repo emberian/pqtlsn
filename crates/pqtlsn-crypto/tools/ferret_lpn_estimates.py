@@ -12,9 +12,10 @@ Yang, Yu, "The Hardness of LPN over Any Integer Ring and Field for PCG Applicati
   parameter sets, so it errs on the attacker's side.
 * Grover-accelerated Prange: square root of the iteration count, same per-iteration cost.
 
-The algebraic attacks on regular syndrome decoding are not modelled here; run the estimator of
-Kim, Kim, Lee, Lee, "Regular Syndrome Decoding Is Easier Than Previously Estimated" (ePrint
-2026/2563, https://github.com/ho-chang/RSD_ReEstimate):
+The algebraic attacks on regular syndrome decoding are not modelled here: `rsd_algebraic.py`
+beside this file gives the refined hybrid attack, classical and with Grover over its guesses, or
+run the estimator of Kim, Kim, Lee, Lee, "Regular Syndrome Decoding Is Easier Than Previously
+Estimated" (ePrint 2026/2563, https://github.com/ho-chang/RSD_ReEstimate):
 
     gcc -O3 -fopenmp -std=c11 findPar.c -lm -o rsd
     OMP_NUM_THREADS=8 ./rsd 1048576 65536 2048 1 0.5     # SETUP

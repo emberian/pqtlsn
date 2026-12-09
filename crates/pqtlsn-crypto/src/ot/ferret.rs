@@ -38,11 +38,13 @@
 //!
 //! Besides the hashes (the GGM PRG is MMO over fixed-key AES-128, [`super::aes_hash`], a PRG in
 //! the ideal-permutation model; the OT masks are AES keyed by the tweak, S-mTCCRL in the
-//! ideal-cipher model, see [`TweakHash`]) this adds **binary LPN with
+//! ideal-cipher model, see `TweakHash`) this adds **binary LPN with
 //! regular noise** (equivalently regular syndrome decoding) for a `D`-local code, with the
-//! selective-failure leakage above. It is a code-based assumption; no quantum algorithm beats it
-//! beyond generic (Grover-type) speedups of the information-set-decoding search. Parameters and
-//! their estimates are in [`SETUP`] and [`MAIN`].
+//! selective-failure leakage above. It is a code-based assumption; no quantum algorithm is known
+//! to beat it beyond Grover-type speedups of the guessing in information-set decoding and in the
+//! algebraic attacks: about `2^105` (setup) and `2^143` (main iterations) under those speedups.
+//! The estimates under each cost model and the commands that reproduce them are in [`SETUP`] and
+//! [`MAIN`].
 
 use super::aes_hash::GarbleHash;
 use super::hash::tweak;
@@ -99,33 +101,69 @@ impl Params {
     }
 }
 
-/// The one-time setup iteration, fed by a KOS extension of `SETUP.base()` = 84,096 COTs.
+/// The one-time setup iteration, fed by an IKNP extension ([`super::ext`]) of `SETUP.base()` =
+/// 84,096 COTs.
 ///
 /// Binary LPN with regular noise, `n = 2^20`, `k = 2^16` (rate 1/16), `t = 2048` (blocks of 512).
-/// Concrete attack costs in `log2` operations, all for the binary field:
+/// It hands out `2^20 - 530,560 - 84,096 = 433,920` COTs, and its retained outputs are all of
+/// [`MAIN`]'s base. Attack costs in `log2` operations, binary field, under three cost models
+/// (defined, with the row these parameters rely on, under [`MAIN`]):
 ///
-/// | attack | cost | source |
-/// |---|---|---|
-/// | refined hybrid algebraic attack on regular syndrome decoding | **163.5** | Kim, Kim, Lee, Lee, ePrint 2026/2563, their `findPar` (`./rsd 1048576 65536 2048 1 0.5`) |
-/// | Stern ISD on the exact instance `(n - t, k - t, t)` | 204.8 | `tools/ferret_lpn_estimates.py` |
-/// | Pooled Gauss (Prange) | 229.8 | same, the formula of Liu, Wang, Yang, Yu, ePrint 2022/712 |
-/// | Grover-accelerated Prange | 137.2 | same |
+/// | attack | (i) classical | (ii) Grover on the guessing | (iii) square root of (i) |
+/// |---|---|---|---|
+/// | refined hybrid algebraic attack on regular syndrome decoding (Kim, Kim, Lee, Lee, ePrint 2026/2563) | 163.5 | **105.5** | 81.7 |
+/// | Pooled Gauss (Prange) on `(n - t, k - t, t)` | 229.8 | 137.2 | 114.9 |
+/// | Stern ISD on `(n - t, k - t, t)` | 204.8 | | 102.4 |
 ///
-/// The regular-to-exact reduction is LWYY Sec. 5.1. The same `findPar` reproduces the 2026
-/// paper's 98.4 bits for Ferret's own setup set `(609,728, 36,288, 1,269)`, which is why the
-/// rate here is higher: those attacks gain from a small `R * t`, and a larger `k` costs only
-/// base COTs.
+/// Reproduce (`tools/` is `crates/pqtlsn-crypto/tools/`; the Python needs `numpy`):
+/// `python3 tools/rsd_algebraic.py 1048576 65536 2048` for the first row ((i) also by the paper's
+/// own `./rsd 1048576 65536 2048 1 0.5`, 163.45), `python3 tools/ferret_lpn_estimates.py` for the
+/// others (Gauss is the formula of Liu, Wang, Yang, Yu, ePrint 2022/712, whose Sec. 5.1 is the
+/// regular-to-exact reduction); (iii) is (i) halved. The same tools give Ferret's own setup set
+/// `(609,728, 36,288, 1,269)` 98.4 in (i), as the 2026 paper reports, and 78.1 in (ii).
 pub const SETUP: Params = Params { n: 1 << 20, k: 1 << 16, t: 2048, log_block: 9 };
 
 /// The main iteration: `n = 2^21`, `k = 2^19` (rate 1/4), `t = 512` (blocks of 4096); 1,566,592
 /// fresh COTs per iteration for 512 * (12 * 32 + 16) = 204,800 bytes from the sender, 48 bytes
 /// from the receiver and a 32-byte check answer.
 ///
-/// | attack | cost | source |
-/// |---|---|---|
-/// | Stern ISD on `(n - t, k - t, t)` | 237.0 | `tools/ferret_lpn_estimates.py` |
-/// | Pooled Gauss (Prange) | 265.5 | same |
-/// | Grover-accelerated Prange | 159.4 | same |
+/// | attack | (i) classical | (ii) Grover on the guessing | (iii) square root of (i) |
+/// |---|---|---|---|
+/// | refined hybrid algebraic attack (ePrint 2026/2563) | 230.5 | **142.8** | 115.3 |
+/// | Pooled Gauss (Prange) | 265.5 | 159.4 | 132.8 |
+/// | Stern ISD | 237.0 | | 118.5 |
+///
+/// Reproduce: `python3 tools/rsd_algebraic.py 2097152 524288 512`, `python3 tools/ferret_lpn_estimates.py`.
+/// MAIN has no slack to give back under (ii): halving `k` gives 92.7 (`2097152 262144 512`) and
+/// halving `t` 98.4 (`2097152 524288 256`), with Grover-Prange 99.6 and 106.3.
+///
+/// # Quantum cost models
+///
+/// The algebraic attack guesses noise-free positions (two nested guesses, success probabilities
+/// `p1` and `p`), then solves the remaining quadratic system by linearisation and Gaussian
+/// elimination: classically `(T1 + T2) / p1 + (T31 + T32) / p`.
+///
+/// * **(ii), which these parameters rely on**: Grover search over each guessing loop, with the
+///   per-guess linear algebra run as the oracle at its classical cost: `(T1 + T2) / sqrt(p1) +
+///   (T31 + T32) / sqrt(p)` (nested search, `sqrt(N1) C1 + sqrt(N1 N2) C2`). This is how
+///   guess-then-linearise algebraic attacks are costed quantumly (Bernstein, Yang, "Asymptotically
+///   faster quantum algorithms to solve multivariate quadratic equations", PQCrypto 2018, ePrint
+///   2017/1201: GroverXL, Grover over the guessed variables, linear algebra per guess) and how
+///   Prange is (Bernstein, "Grover vs. McEliece", PQCrypto 2010: square root of the iteration
+///   count, a Gaussian elimination per iteration). Only the guessing is an unstructured search;
+///   Gaussian elimination over `F_2` has no known quadratic quantum speed-up (quantum
+///   linear-system algorithms neither work over `F_2` nor output the solution vector). It is
+///   still generous to the attacker: it charges nothing for running an elimination on a system of
+///   about `2^28` equations as a reversible circuit (qubits and depth), nor for a depth limit on
+///   Grover iterations, so the true quantum cost is above (ii). Quantum-walk ISD (Kachigar,
+///   Tillich, PQCrypto 2017; Kirshanova, PQCrypto 2018) improves on Grover-Prange only in the
+///   lower-order terms of the exponent; it is not computed here.
+/// * **(iii)**: the square root of the whole classical cost. No algorithm achieves it (it would
+///   need a quadratic speed-up of the linear algebra too); it is listed as the floor no reading
+///   of Grover goes below.
+///
+/// So the setup set stands at about `2^105` against a quantum adversary and the main set at
+/// about `2^143`, by the minimum over attacks under (ii), and at `2^163` and `2^230` classically.
 pub const MAIN: Params = Params { n: 1 << 21, k: 1 << 19, t: 512, log_block: 12 };
 
 /// Columns of the public code per independent generator stream (so that threads can expand
@@ -201,11 +239,27 @@ fn generate_rows(p: &Params, threads: usize) -> Vec<u32> {
     rows
 }
 
-/// The code of `p`: shared for [`MAIN`] (84 MB, generated once per process), fresh otherwise.
+/// The code of [`MAIN`] (84 MB), shared while anyone holds it and freed when nobody does: a
+/// caller that runs several iterations keeps the handle for their duration ([`main_code`]).
+static MAIN_ROWS: std::sync::Mutex<std::sync::Weak<Vec<u32>>> = std::sync::Mutex::new(std::sync::Weak::new());
+
+/// A handle on [`MAIN`]'s code, generated if nobody holds it. Holding it across a run of
+/// iterations avoids regenerating the code for each; dropping it after the last frees it.
+#[must_use]
+pub fn main_code(threads: usize) -> std::sync::Arc<Vec<u32>> {
+    let mut cache = MAIN_ROWS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(rows) = cache.upgrade() {
+        return rows;
+    }
+    let rows = std::sync::Arc::new(generate_rows(&MAIN, threads));
+    *cache = std::sync::Arc::downgrade(&rows);
+    rows
+}
+
+/// The code of `p`: [`main_code`] for [`MAIN`], fresh otherwise.
 fn code_rows(p: &Params, threads: usize) -> std::sync::Arc<Vec<u32>> {
-    static MAIN_ROWS: std::sync::OnceLock<std::sync::Arc<Vec<u32>>> = std::sync::OnceLock::new();
     if *p == MAIN {
-        MAIN_ROWS.get_or_init(|| std::sync::Arc::new(generate_rows(p, threads))).clone()
+        main_code(threads)
     } else {
         std::sync::Arc::new(generate_rows(p, threads))
     }
