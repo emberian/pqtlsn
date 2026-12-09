@@ -28,7 +28,9 @@ from Lean together with proofs that they compute what the standards specify.
 | `pqtlsn-crypto` | ML-KEM-768/1024 (FIPS 203) with additive key-share helpers, ML-DSA-87 (via `fips204`), SHA-2, SHA-3, HKDF, the RFC 8446 key schedule, ChaCha20-Poly1305, AES-GCM, X25519 and Wei25519, Masny-Rindal base OT over ML-KEM-1024's K-PKE, OT extension |
 | `pqtlsn-mpc` | The shared TLS client: key generation, decapsulation and key schedule on shares, request encryption with prover-private bytes, deferred release. The evaluation engines behind one trait, `HandshakeEngine` (below), including the Ticket to Hide resumption engine (`resumption`), and a one-party `ClearEngine` behind the same trait; the driver that runs any of them against a server over TCP (`notarize`); the prover and notary in separate processes (`remote`); receipts and their verifier (`receipt`) |
 | `pqtlsn-tls` | What every party checks about a TLS 1.3 handshake it helps complete: the hello binding, the encrypted server flight, WebPKI; records and handshake messages; the HTTP/1.1 request. It holds no key material |
-| `pqtlsn-cli` | `pqtlsn probe`, `notarize-2pc` (in-process or `--notary host:port`), `notary-serve`, `notarize-quorum`, `verify` |
+| `pqtlsn-cli` | `pqtlsn probe`, `notarize-2pc` (in-process or `--notary host:port`), `notary-serve`, `notarize-quorum`, `notary-daemon`, `notary-signer`, `verify`, `sol-session` |
+| `pqtlsn-sol-wire` | `no_std`, no dependencies: the bytes the seats, the prover and the Solana program share (the statement, the record commitment, Jorts Everyday80 verification, account and instruction layouts) |
+| `pqtlsn-sbf-crypto`, `pqtlsn-sol-extract`, `sol/` | sol-pqtlsn (below): ChaCha20-Poly1305 and HKDF without a heap for SBF, the streaming HTTP/JSON extractor, the program, its client (`pqtlsn-sol`) and LiteSVM tests (`sol/` is its own cargo workspace) |
 | `lean/` | Lean 4: circuits as XOR-AND rows with theorems that the emitted circuit computes its specification: SHA-256 and SHA-512 compression, Keccak-f[1600], the ChaCha20 block, the rounded ML-KEM decode, and the handshake and application-key stages as whole programs that output what RFC 8446 specifies. The Rust side loads the emitted, pinned artifacts and evaluates no other circuit; one stage, the `X25519MLKEM768` handshake under SHA-384, is still composed in Rust from them |
 | `lean-games/` | Lean 4 with Mathlib, separate from `lean/`: proofs about the FIPS 203 definitions in `lean/`. Computing on shares is ML-KEM; the decryption-failure probability on shares is bounded; the KEM without the Fujisaki-Okamoto re-encryption, with keys derived as TLS 1.3 derives them, is IND-1CCA in the random-oracle model for `G` and HMAC (`MlKem.tls_real_bound_sha256`: advantage at most `4 (q + 1) · Adv^{IND-CPA}` of an explicit reduction `+ 6 q (q + 1) / 2^256 +` twice a transcript-hash collision); HKDF-Extract of `K ‖ ss` is split-key pseudorandom (`sk_le`); the one-query attack on the unbound KEM is an adversary in the same game (`lean-games/README.md`) |
 
@@ -148,13 +150,15 @@ with a reason the prover prints (`pqtlsn_mpc::remote::encode_config`).
 
 ## What a receipt says
 
-A receipt (`pqtlsn_mpc::receipt::Receipt`, byte format `pqtlsn-receipt/1`) carries the bytes the seats
-signed: the session, the quorum shape, the evaluation core and key-exchange mode, the seat holding the server
-connection (or none), an optional application context fixed before key generation, and a statement with
-the server name, a time each seat checked against its own clock, the hello and handshake transcript hashes, the server handshake traffic secret, the
-certificate digest, a digest of the request as the seats saw it (public bytes, and where the hidden bytes are
-and of what class), hash chains over the request and response records by sequence number, and a commitment to
-the server application traffic secret. A seat signs only a statement equal to the one it computes itself.
+A receipt (`pqtlsn_mpc::receipt::Receipt`, byte format `pqtlsn-receipt/2`) carries the bytes the seats
+signed, a fixed-width statement (the same one a Solana program checks, below) followed by the values it
+digests: the session, the quorum shape, the evaluation core and key-exchange mode, the seat holding the server
+connection (or none), an optional application context fixed before key generation, the server name, a time
+each seat checked against its own clock, the hello and handshake transcript hashes, the server handshake
+traffic secret, the SHA-256 of the server certificate's public key, a digest of the request as the seats saw
+it (public bytes, and where the hidden bytes are and of what class), Keccak Merkle commitments to the request
+and response records (each record's header and tag and its 64-byte chunks), and a Keccak commitment to the
+server application traffic secret. A seat signs only a statement equal to the one it computes itself.
 `pqtlsn verify receipt.pqtlsn --pin <seat key digest>` checks it, and can re-validate the certificate chain
 under the verifier's own roots.
 
@@ -170,6 +174,72 @@ server's encrypted `close_notify` and whether the response is one whole HTTP mes
 either. A receipt does not say the prover ran no other session; the context field and the values fixed
 before the server speaks (the session id, the joint key share in the `ClientHello`) are there so that a layer
 above can require a session to be registered in advance.
+
+## sol-pqtlsn: answers for Solana programs
+
+A Solana program asks for a value from an HTTPS API, a prover fetches it in a pqtlsn session, and the
+program decrypts the server's response and extracts the value itself. The seats attest as little as
+possible: they never see, relay or vouch for the response, and they sign nothing about its content.
+
+**The flow.** A requester creates a request account (`sol/program`): the server, pinned by name and the
+SHA-256 of its key, a template digest of the exact request, a JSON pointer or byte range to extract, a fee,
+a deadline and a claim window. A prover claims it with a bond and runs a session whose context is the request
+account (`pqtlsn notarize-2pc` or `notarize-quorum` with `--sol-request`, `--sol-rpc`, `--sol-program`,
+`--sol-session`). When the response has arrived, the prover posts `Commit`: the statement the seats are about
+to sign and a commitment to the response ciphertext (a Keccak Merkle tree over each record's header and tag
+and its 64-byte chunks). Each seat waits until it reads that commitment, at **finalized** commitment, from a
+validator its own operator chose, and only then signs and releases its share of the server traffic secret.
+The prover posts each seat's signature (`Attest`) and the secret (`Reveal`); anyone can then stream the
+ciphertext (`Stream`), and the program opens every record from record 0 under ChaCha20-Poly1305, parses the
+HTTP response and extracts the value.
+
+**What the chain checks itself.** Every record's Poly1305 tag under keys it derives from the revealed secret,
+whose Keccak commitment the seats signed; that the streamed records are the committed ones, in order; a whole
+HTTP/1.1 message (status, `Content-Length` or chunked, no `Content-Encoding`), and the extraction, with a full
+JSON tokenizer. The statement's program id, cluster, request account, submitter, server, template, engine and
+quorum shape; that the statement's time is near the chain's clock and after the claim; that its slot hash is
+one the chain's `SlotHashes` holds for a slot inside the claim window (so the session began after the claim).
+One commitment per request, from the submitter only, before the deadline.
+
+**What the seats sign.** A fixed 474-byte statement `H_C` (`pqtlsn_sol_wire::statement`): the session, the
+server's name and key, the transcript, the request template and request record commitment, the commitment to
+the traffic secret, the engine, the program, cluster, request account and submitter, and the slot. It names no
+response. Each seat signs its Keccak-256 with its own Jorts Everyday80 key (868 bytes, verified on-chain), and
+the whole statement with ML-DSA-87 for verifiers off-chain; the program counts `t` distinct pinned seat keys
+and keeps a used-leaf bitmap per key. A seat checks, before anything is allocated, that the request is claimed,
+open and accepts the engine, and that the slot is the chain's; it signs one statement per request account and
+journals every one-time leaf (synced) before a signature leaves it, so a crash cannot reuse one. The keys live
+in the seat's signer process (`pqtlsn notary-signer --jorts-seed-file`) or its daemon (`"jorts_seed_file"`),
+and the daemon's `"chain"` block names its validator. A seat key is rotated by a signature of its current
+key, and expires at a slot it was registered with.
+
+**Two engines.** Under the authenticated engine nobody on the prover's side can read the response before it
+is committed, so a prover cannot look and then decide whether to commit. Under the two-party asymmetric
+engine a cheating prover can learn the keys early; it still cannot fabricate a response, because the notary
+opens its inputs only after the finalized commitment and signs only if the proof of the whole computation
+verifies (`tests/asymmetric.rs`, `asymmetric_prover_fabricating_records_gets_no_signature_under_chain_ordering`).
+What it can do is look and walk away, and only its bond deters that; a request that needs no reroll by
+construction demands the authenticated engine.
+
+**Fees.** Fees, prover bonds and seat stake are in the DREGG token (Token-2022) only; SOL pays transaction
+fees and rent. The requester escrows the fee; on opening it is split between the prover, the seats, the
+opener (reimbursed), a burn share and a treasury share (burn plus treasury capped at 2,000 bps by a program
+constant). Every server outcome pays the prover and returns its bond: a value, an HTTP error status, a body
+too long, or no match. The bond goes to the requester only for a record failing its tag, committed records
+that stop before the HTTP message ends, no commitment within the claim window, or a released secret nobody
+opened by the deadline. If the commitment landed and the seats never released, both are refunded. A seat that
+signs two different digests with one leaf loses its stake to whoever posts both.
+
+**Measured** (LiteSVM, SBF v3): ChaCha20-Poly1305 4,395 CU per 64 bytes; a 330-byte response opens in 4
+stream transactions and 105k CU, 16.5 kB in 22 transactions and 1.65M CU; a request from creation to
+settlement is 11 to 29 transactions; one `Attest` is 63k CU.
+
+**Not built.** Mode T (the seats release the single-use ML-KEM decapsulation key and the chain re-derives the
+whole handshake, so the seats attest only ordering and key generation); threshold signing (one Jorts signature
+per seat today); suites other than `TLS_CHACHA20_POLY1305_SHA256` on-chain; a fraud-proof or succinct path for
+responses beyond what streaming carries (about 0.9 kB per transaction). Not yet run end to end with a live
+pqtlsn session and seats in separate processes on a validator; the program has been run on a local
+`solana-test-validator` with canned sessions.
 
 ## Machine-checked
 
