@@ -8,6 +8,11 @@ import PqTlsn.Circuit.Handshake
 import PqTlsn.Circuit.Arith
 import PqTlsn.Circuit.KeyUpdate
 import PqTlsn.Circuit.Text
+import PqTlsn.Circuit.AppStage
+import PqTlsn.Circuit.KeySchedule
+import PqTlsn.Circuit.HandshakeSplit
+import PqTlsn.Circuit.Aes
+import PqTlsn.Circuit.Gf128
 
 open PqTlsn.Circuit.XorAnd PqTlsn.Circuit.Prog PqTlsn.Circuit.Text
 
@@ -45,12 +50,26 @@ def artifacts : List (String × Circuit × String) :=
    ("add_mod_q", PqTlsn.Circuit.Arith.addModCircuit 10 PqTlsn.Circuit.Arith.q, "PqTlsn.Circuit.Arith.addMod_circuit_eval"),
    ("add_2e128", PqTlsn.Circuit.Arith.addCircuit 126, "PqTlsn.Circuit.Arith.add_circuit_eval"),
    ("printable_ascii", PqTlsn.Circuit.Arith.printableCircuit, "PqTlsn.Circuit.Arith.printable_circuit_eval"),
-   ("cbd2_count", PqTlsn.Circuit.Arith.cbdCountCircuit, "PqTlsn.Circuit.Arith.cbdCount_circuit_eval")]
+   ("cbd2_count", PqTlsn.Circuit.Arith.cbdCountCircuit, "PqTlsn.Circuit.Arith.cbdCount_circuit_eval"),
+   ("aes128_expand", PqTlsn.Circuit.Aes.expandCircuit 4 10, "PqTlsn.Circuit.Aes.expand_circuit_eval"),
+   ("aes256_expand", PqTlsn.Circuit.Aes.expandCircuit 8 14, "PqTlsn.Circuit.Aes.expand_circuit_eval"),
+   ("aes128_cipher", PqTlsn.Circuit.Aes.cipherCircuit 10, "PqTlsn.Circuit.Aes.cipher_circuit_eval"),
+   ("aes256_cipher", PqTlsn.Circuit.Aes.cipherCircuit 14, "PqTlsn.Circuit.Aes.cipher_circuit_eval"),
+   ("gf128_mul", PqTlsn.Circuit.Gf128.mulCircuit, "PqTlsn.Circuit.Gf128.gf128_circuit_eval")]
 
 /-- Programs of calls to the circuits above (`DIR/<name>.prog`, `PqTlsn.Circuit.Text.renderProg`). -/
 def programs : List (String × Prog × String) :=
   [("app_keys_sha256", PqTlsn.Circuit.Kdf.appKeysProg, "PqTlsn.Circuit.Kdf.appKeys_eval"),
-   ("key_update_sha256", PqTlsn.Circuit.KeyUpdate.keyUpdateProg, "PqTlsn.Circuit.KeyUpdate.keyUpdate_eval")] ++
+   ("app_stage_sha256", PqTlsn.Circuit.AppStage.appStageProg, "PqTlsn.Circuit.AppStage.appStage_eval"),
+   ("key_update_sha256", PqTlsn.Circuit.KeyUpdate.keyUpdateProg, "PqTlsn.Circuit.KeyUpdate.keyUpdate_eval"),
+   ("handshake_split_sha256", PqTlsn.Circuit.HandshakeSplit.splitProg, "PqTlsn.Circuit.HandshakeSplit.handshake_split_eval"),
+   ("ks_h2_sha256", PqTlsn.Circuit.KeySchedule.h2Prog, "PqTlsn.Circuit.KeySchedule.h2_eval"),
+   ("ks_ms_sha256", PqTlsn.Circuit.KeySchedule.msProg, "PqTlsn.Circuit.KeySchedule.ms_eval"),
+   ("ks_a1_sha256", PqTlsn.Circuit.KeySchedule.a1Prog, "PqTlsn.Circuit.KeySchedule.a1_eval"),
+   ("ks_a2_sha256", PqTlsn.Circuit.KeySchedule.a2Prog, "PqTlsn.Circuit.KeySchedule.a2_eval")] ++
+  ([(4, 1), (5, 1), (4, 2), (5, 3), (5, 4)].map fun (k, n) =>
+    (s!"ks_h1_mlkem_sha256_n{n + 1}_k{k + 2}", PqTlsn.Circuit.KeySchedule.h1Prog k n,
+      "PqTlsn.Circuit.KeySchedule.h1_eval")) ++
   ([(4, 1), (5, 1), (4, 2), (5, 3), (5, 4)].map fun (k, n) =>
     (s!"handshake_mlkem_sha256_n{n + 1}_k{k + 2}", PqTlsn.Circuit.Handshake.hsProg k n,
       "PqTlsn.Circuit.Handshake.handshake_eval"))

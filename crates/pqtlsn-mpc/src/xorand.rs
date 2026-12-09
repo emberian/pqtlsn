@@ -320,10 +320,31 @@ pub enum Artifact {
     /// `PqTlsn.Circuit.Arith.cbdCount_circuit_eval` (all 16 inputs); `cbd_shares` is the
     /// key-generation consequence.
     Cbd2Count,
+    /// FIPS 197 Algorithm 2 (`KeyExpansion`) for AES-128: input `8 q + b` is bit `b` of key byte
+    /// `q`; output `32 i + 8 r + b` is bit `b` of byte `r` of word `w[i]`, `i < 44`. Theorem
+    /// `PqTlsn.Circuit.Aes.expand_circuit_eval` (`nk = 4`, `nr = 10`). 1,280 AND.
+    Aes128Expand,
+    /// As [`Artifact::Aes128Expand`] for AES-256 (`nk = 8`, `nr = 14`, 60 words). 1,664 AND.
+    Aes256Expand,
+    /// FIPS 197 Algorithm 1 (`Cipher`) with `Nr = 10` and the round keys as inputs: input
+    /// `128 j + 8 i + b` is bit `b` of byte `i` of round key `j` (the expansion's outputs in their
+    /// order), input `1408 + 8 i + b` bit `b` of input byte `i`; output `8 i + b` is bit `b` of
+    /// output byte `i`. Theorem `PqTlsn.Circuit.Aes.cipher_circuit_eval`; the S-box is the 32-AND
+    /// circuit of Boyar and Peralta (ePrint 2009/191). 5,120 AND.
+    Aes128Cipher,
+    /// As [`Artifact::Aes128Cipher`] with `Nr = 14` (round keys on inputs `0 .. 1919`, the block
+    /// at `1920`). 7,168 AND.
+    Aes256Cipher,
+    /// Multiplication in `GF(2^128)` with the GCM field polynomial (NIST SP 800-38D §6.3):
+    /// input `i` is the coefficient of `x^i` of `a`, input `128 + i` that of `b`; output `i` that
+    /// of `a • b`. In a GCM block the coefficient of `x^i` is bit `7 - i % 8` of byte `i / 8`.
+    /// Theorem `PqTlsn.Circuit.Gf128.gf128_circuit_eval` (Karatsuba to single bits). 2,187 AND,
+    /// none when one operand is public.
+    Gf128Mul,
 }
 
 impl Artifact {
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 22] = [
         Self::Sha256Compress,
         Self::Sha512Compress,
         Self::KeccakF1600,
@@ -341,6 +362,11 @@ impl Artifact {
         Self::Add2e128,
         Self::PrintableAscii,
         Self::Cbd2Count,
+        Self::Aes128Expand,
+        Self::Aes256Expand,
+        Self::Aes128Cipher,
+        Self::Aes256Cipher,
+        Self::Gf128Mul,
     ];
 
     /// The decode circuit for `parties` shares rounded to `bits` bits, if one is emitted.
@@ -377,6 +403,11 @@ impl Artifact {
             Self::Add2e128 => "add_2e128",
             Self::PrintableAscii => "printable_ascii",
             Self::Cbd2Count => "cbd2_count",
+            Self::Aes128Expand => "aes128_expand",
+            Self::Aes256Expand => "aes256_expand",
+            Self::Aes128Cipher => "aes128_cipher",
+            Self::Aes256Cipher => "aes256_cipher",
+            Self::Gf128Mul => "gf128_mul",
         }
     }
 
@@ -401,13 +432,18 @@ impl Artifact {
             Self::Add2e128 => include_str!("../artifacts/add_2e128.xorand"),
             Self::PrintableAscii => include_str!("../artifacts/printable_ascii.xorand"),
             Self::Cbd2Count => include_str!("../artifacts/cbd2_count.xorand"),
+            Self::Aes128Expand => include_str!("../artifacts/aes128_expand.xorand"),
+            Self::Aes256Expand => include_str!("../artifacts/aes256_expand.xorand"),
+            Self::Aes128Cipher => include_str!("../artifacts/aes128_cipher.xorand"),
+            Self::Aes256Cipher => include_str!("../artifacts/aes256_cipher.xorand"),
+            Self::Gf128Mul => include_str!("../artifacts/gf128_mul.xorand"),
         }
     }
 
     /// The parsed circuit (parsed once per process).
     #[must_use]
     pub fn circuit(self) -> &'static XorAnd {
-        static CELLS: [OnceLock<XorAnd>; 17] = [const { OnceLock::new() }; 17];
+        static CELLS: [OnceLock<XorAnd>; 22] = [const { OnceLock::new() }; 22];
         CELLS[self as usize].get_or_init(|| XorAnd::parse(self.text()).unwrap_or_else(|e| panic!("{}: {e}", self.name())))
     }
 }
@@ -510,22 +546,83 @@ pub enum Program {
     HandshakeN4K7,
     /// 5 parties, 7-bit shares.
     HandshakeN5K7,
+    /// The SHA-256 application stage's computed outputs: [`Program::AppKeysSha256`]'s 108 bytes,
+    /// then `SHA3-512("pqtlsn/sats" ‖ SATS_0)[..32]` ([`crate::quorum::sats_commitment`]).
+    /// Theorem `PqTlsn.Circuit.AppStage.appStage_eval`.
+    AppStageSha256,
     /// RFC 8446 §7.2 for SHA-256: input a traffic secret (32 bytes), output
     /// `HKDF-Expand-Label(secret, "traffic upd", "", 32)`. Theorem
     /// `PqTlsn.Circuit.KeyUpdate.keyUpdate_eval`.
     KeyUpdateSha256,
+    /// The split-hybrid handshake for SHA-256: inputs `K` (32 bytes), `ss` (32 bytes) and the
+    /// transcript hash through `ServerHello`; outputs `CHTS ‖ SHTS ‖ MS` with
+    /// `HS = HKDF-Extract(Derive-Secret(Early, "derived", ""), K ‖ ss)`. Theorem
+    /// `PqTlsn.Circuit.HandshakeSplit.handshake_split_eval`.
+    HandshakeSplitSha256,
+    /// Key schedule with opened inner states, stage H1 (2 parties, 6-bit shares): inputs as
+    /// [`Program::HandshakeN2K6`] without the transcript hash; outputs `IV1(HS) ‖ IV2(HS)`, the
+    /// SHA-256 chaining values after `kpad(HS) ^ 0x36` and `^ 0x5c` (word `i` bit `j` at
+    /// `32 i + j`). Theorem `PqTlsn.Circuit.KeySchedule.h1_eval`.
+    KsH1N2K6,
+    /// Stage H1, 2 parties, 7-bit shares.
+    KsH1N2K7,
+    /// Stage H1, 3 parties, 6-bit shares.
+    KsH1N3K6,
+    /// Stage H1, 4 parties, 7-bit shares.
+    KsH1N4K7,
+    /// Stage H1, 5 parties, 7-bit shares.
+    KsH1N5K7,
+    /// Stage H2: inputs `IV2(HS)` (256 bits) and the inner digests of `HS` for `c hs traffic`,
+    /// `s hs traffic` (transcript hash) and `derived` (32 bytes each); outputs
+    /// `CHTS ‖ SHTS ‖ IV1(D) ‖ IV2(D)`. Theorem `PqTlsn.Circuit.KeySchedule.h2_eval`.
+    KsH2Sha256,
+    /// Stage Open: inputs `IV2(D)` and `inner(D, 0^32)`; outputs `IV1(MS) ‖ IV2(MS)`. Theorem
+    /// `PqTlsn.Circuit.KeySchedule.ms_eval`.
+    KsMsSha256,
+    /// Stage A1: inputs `IV2(MS)` and the inner digests for `c ap traffic`, `s ap traffic`;
+    /// outputs `CATS_0 ‖ SATS_0 ‖ IV1(CATS_0) ‖ IV2(CATS_0) ‖ SHA3-512("pqtlsn/sats" ‖ SATS_0)[..32]`.
+    /// Theorem `PqTlsn.Circuit.KeySchedule.a1_eval`.
+    KsA1Sha256,
+    /// Stage A2: inputs `IV2(CATS_0)` and the inner digests for `key` (length 32) and `iv`
+    /// (length 12); outputs `key ‖ iv`. Theorem `PqTlsn.Circuit.KeySchedule.a2_eval`.
+    KsA2Sha256,
 }
 
 impl Program {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 18] = [
         Self::AppKeysSha256,
         Self::HandshakeN2K6,
         Self::HandshakeN2K7,
         Self::HandshakeN3K6,
         Self::HandshakeN4K7,
         Self::HandshakeN5K7,
+        Self::AppStageSha256,
         Self::KeyUpdateSha256,
+        Self::HandshakeSplitSha256,
+        Self::KsH1N2K6,
+        Self::KsH1N2K7,
+        Self::KsH1N3K6,
+        Self::KsH1N4K7,
+        Self::KsH1N5K7,
+        Self::KsH2Sha256,
+        Self::KsMsSha256,
+        Self::KsA1Sha256,
+        Self::KsA2Sha256,
     ];
+
+    /// Stage H1 of the key schedule with opened inner states for `parties` shares rounded to
+    /// `bits` bits, if one is emitted.
+    #[must_use]
+    pub fn ks_h1(parties: usize, bits: usize) -> Option<Self> {
+        match (parties, bits) {
+            (2, 6) => Some(Self::KsH1N2K6),
+            (2, 7) => Some(Self::KsH1N2K7),
+            (3, 6) => Some(Self::KsH1N3K6),
+            (4, 7) => Some(Self::KsH1N4K7),
+            (5, 7) => Some(Self::KsH1N5K7),
+            _ => None,
+        }
+    }
 
     /// The handshake program for `parties` shares rounded to `bits` bits, if one is emitted.
     #[must_use]
@@ -549,7 +646,18 @@ impl Program {
             Self::HandshakeN3K6 => "handshake_mlkem_sha256_n3_k6",
             Self::HandshakeN4K7 => "handshake_mlkem_sha256_n4_k7",
             Self::HandshakeN5K7 => "handshake_mlkem_sha256_n5_k7",
+            Self::AppStageSha256 => "app_stage_sha256",
             Self::KeyUpdateSha256 => "key_update_sha256",
+            Self::HandshakeSplitSha256 => "handshake_split_sha256",
+            Self::KsH1N2K6 => "ks_h1_mlkem_sha256_n2_k6",
+            Self::KsH1N2K7 => "ks_h1_mlkem_sha256_n2_k7",
+            Self::KsH1N3K6 => "ks_h1_mlkem_sha256_n3_k6",
+            Self::KsH1N4K7 => "ks_h1_mlkem_sha256_n4_k7",
+            Self::KsH1N5K7 => "ks_h1_mlkem_sha256_n5_k7",
+            Self::KsH2Sha256 => "ks_h2_sha256",
+            Self::KsMsSha256 => "ks_ms_sha256",
+            Self::KsA1Sha256 => "ks_a1_sha256",
+            Self::KsA2Sha256 => "ks_a2_sha256",
         }
     }
 
@@ -562,14 +670,25 @@ impl Program {
             Self::HandshakeN3K6 => include_str!("../artifacts/handshake_mlkem_sha256_n3_k6.prog"),
             Self::HandshakeN4K7 => include_str!("../artifacts/handshake_mlkem_sha256_n4_k7.prog"),
             Self::HandshakeN5K7 => include_str!("../artifacts/handshake_mlkem_sha256_n5_k7.prog"),
+            Self::AppStageSha256 => include_str!("../artifacts/app_stage_sha256.prog"),
             Self::KeyUpdateSha256 => include_str!("../artifacts/key_update_sha256.prog"),
+            Self::HandshakeSplitSha256 => include_str!("../artifacts/handshake_split_sha256.prog"),
+            Self::KsH1N2K6 => include_str!("../artifacts/ks_h1_mlkem_sha256_n2_k6.prog"),
+            Self::KsH1N2K7 => include_str!("../artifacts/ks_h1_mlkem_sha256_n2_k7.prog"),
+            Self::KsH1N3K6 => include_str!("../artifacts/ks_h1_mlkem_sha256_n3_k6.prog"),
+            Self::KsH1N4K7 => include_str!("../artifacts/ks_h1_mlkem_sha256_n4_k7.prog"),
+            Self::KsH1N5K7 => include_str!("../artifacts/ks_h1_mlkem_sha256_n5_k7.prog"),
+            Self::KsH2Sha256 => include_str!("../artifacts/ks_h2_sha256.prog"),
+            Self::KsMsSha256 => include_str!("../artifacts/ks_ms_sha256.prog"),
+            Self::KsA1Sha256 => include_str!("../artifacts/ks_a1_sha256.prog"),
+            Self::KsA2Sha256 => include_str!("../artifacts/ks_a2_sha256.prog"),
         }
     }
 
     /// The parsed program (parsed once per process).
     #[must_use]
     pub fn prog(self) -> &'static Prog {
-        static CELLS: [OnceLock<Prog>; 7] = [const { OnceLock::new() }; 7];
+        static CELLS: [OnceLock<Prog>; 18] = [const { OnceLock::new() }; 18];
         CELLS[self as usize].get_or_init(|| Prog::parse(self.text()).unwrap_or_else(|e| panic!("{}: {e}", self.name())))
     }
 }
@@ -1048,6 +1167,143 @@ mod tests {
             let i: Vec<bool> = (0..4).map(|j| (v >> j) & 1 == 1).collect();
             let c = (v & 1) + ((v >> 1) & 1) + (1 - ((v >> 2) & 1)) + (1 - ((v >> 3) & 1));
             assert_eq!(Artifact::Cbd2Count.circuit().eval(&i), (0..3).map(|j| (c >> j) & 1 == 1).collect::<Vec<_>>());
+        }
+    }
+
+    /// The application-stage program against `pqtlsn_crypto::kdf` and
+    /// [`crate::quorum::sats_commitment`] on random master secrets and transcript hashes.
+    #[test]
+    fn app_stage_program_matches_the_key_schedule_and_commitment() {
+        use crate::circuit::{bits_to_bytes, bytes_to_bits};
+        use pqtlsn_crypto::kdf::{derive_secret, hkdf_expand_label, HashAlg};
+        use pqtlsn_crypto::rng::Prg;
+        let alg = HashAlg::Sha256;
+        let p = Program::AppStageSha256.prog();
+        assert_eq!(p.calls.len(), 13);
+        let mut prg = Prg::new(&[0x6a; 32], 0);
+        for _ in 0..3 {
+            let (ms, hh) = (prg.seed(), prg.seed());
+            let cats = derive_secret(alg, &ms, "c ap traffic", &hh);
+            let sats = derive_secret(alg, &ms, "s ap traffic", &hh);
+            let mut want = cats.clone();
+            want.extend_from_slice(&sats);
+            want.extend(hkdf_expand_label(alg, &cats, "key", b"", 32));
+            want.extend(hkdf_expand_label(alg, &cats, "iv", b"", 12));
+            want.extend_from_slice(&crate::quorum::sats_commitment(&sats));
+            let mut x = bytes_to_bits(&ms);
+            x.extend(bytes_to_bits(&hh));
+            assert_eq!(bits_to_bytes(&p.eval(&x)), want);
+        }
+    }
+
+    /// The split-hybrid handshake program against the native schedule on IKM `K ‖ ss`.
+    #[test]
+    fn handshake_split_program_matches_the_key_schedule() {
+        use crate::circuit::{bits_to_bytes, bytes_to_bits};
+        use pqtlsn_crypto::kdf::{derive_secret, hkdf_extract, HashAlg};
+        use pqtlsn_crypto::rng::Prg;
+        let alg = HashAlg::Sha256;
+        let mut prg = Prg::new(&[0x51; 32], 0);
+        let p = Program::HandshakeSplitSha256.prog();
+        for _ in 0..2 {
+            let (k, ss, hh) = (prg.seed(), prg.seed(), prg.seed());
+            let hs = hkdf_extract(alg, &pqtlsn_crypto::tls13::early_derived(alg), &[&k[..], &ss[..]].concat());
+            let mut want = derive_secret(alg, &hs, "c hs traffic", &hh);
+            want.extend(derive_secret(alg, &hs, "s hs traffic", &hh));
+            want.extend(hkdf_extract(alg, &derive_secret(alg, &hs, "derived", &alg.hash(b"")), &[0u8; 32]));
+            let x: Vec<bool> = [&k[..], &ss[..], &hh[..]].concat().iter().flat_map(|b| bytes_to_bits(&[*b])).collect();
+            assert_eq!(bits_to_bytes(&p.eval(&x)), want);
+        }
+    }
+
+    /// The key schedule with opened inner states, stage by stage, chained as the session runs it:
+    /// each stage's opened `IV1` is used to compute the next inner digests natively, and every
+    /// output equals `pqtlsn_crypto`'s RFC 8446 schedule (2 and 3 parties).
+    #[test]
+    fn key_schedule_stages_match_the_native_schedule() {
+        use crate::circuit::{bits_to_bytes, bytes_to_bits};
+        use pqtlsn_crypto::kdf::{derive_secret, hkdf_expand_label, hkdf_extract, hkdf_label, HashAlg};
+        use pqtlsn_crypto::rng::Prg;
+        use pqtlsn_crypto::sha2::{compress256, sha256, IV256};
+        let alg = HashAlg::Sha256;
+        fn state_bits(h: &[u32; 8]) -> Vec<bool> {
+            h.iter().flat_map(|v| (0..32).map(move |j| (v >> j) & 1 == 1)).collect()
+        }
+        fn state_of(bits: &[bool]) -> [u32; 8] {
+            std::array::from_fn(|i| (0..32).fold(0u32, |a, j| a | (u32::from(bits[32 * i + j]) << j)))
+        }
+        fn pad(key: &[u8], c: u8) -> [u8; 64] {
+            let mut b = [0u8; 64];
+            b[..key.len()].copy_from_slice(key);
+            b.map(|x| x ^ c)
+        }
+        fn iv(key: &[u8], c: u8) -> [u32; 8] {
+            let mut h = IV256;
+            compress256(&mut h, &pad(key, c));
+            h
+        }
+        fn inner(key: &[u8], m: &[u8]) -> [u8; 32] {
+            sha256(&[&pad(key, 0x36)[..], m].concat())
+        }
+        fn info(len: usize, label: &str, ctx: &[u8]) -> Vec<u8> {
+            let mut v = hkdf_label(len, label, ctx);
+            v.push(1);
+            v
+        }
+        let mut prg = Prg::new(&[0x9b; 32], 0);
+        for (n, k) in [(2usize, 6usize), (3, 6)] {
+            let (ekh, hh, hh2) = (prg.seed(), prg.seed(), prg.seed());
+            let rs: Vec<Vec<u64>> = (0..n).map(|_| (0..256).map(|_| prg.below(1 << k)).collect()).collect();
+            let mut m = [0u8; 32];
+            for i in 0..256 {
+                let s = rs.iter().map(|r| r[i]).sum::<u64>() % (1 << k);
+                if ((s >> (k - 1)) ^ (s >> (k - 2))) & 1 == 1 {
+                    m[i / 8] |= 1 << (i % 8);
+                }
+            }
+            let kk = &pqtlsn_crypto::keccak::sha3_512(&[&m[..], &ekh[..]].concat())[..32];
+            let hs = hkdf_extract(alg, &pqtlsn_crypto::tls13::early_derived(alg), kk);
+            // H1.
+            let mut x: Vec<bool> = rs.iter().flat_map(|r| r.iter().flat_map(move |v| (0..k).map(move |j| (v >> j) & 1 == 1))).collect();
+            x.extend(bytes_to_bits(&ekh));
+            let o = Program::ks_h1(n, k).unwrap().prog().eval(&x);
+            assert_eq!(state_of(&o[..256]), iv(&hs, 0x36), "H1 IV1(HS) n {n}");
+            assert_eq!(state_of(&o[256..]), iv(&hs, 0x5c), "H1 IV2(HS) n {n}");
+            // H2, from the opened IV1(HS): the inner digests.
+            let mut x = state_bits(&state_of(&o[256..]));
+            for (l, c) in [("c hs traffic", &hh[..]), ("s hs traffic", &hh[..]), ("derived", &alg.hash(b"")[..])] {
+                x.extend(bytes_to_bits(&inner(&hs, &info(32, l, c))));
+            }
+            let o = Program::KsH2Sha256.prog().eval(&x);
+            let d = derive_secret(alg, &hs, "derived", &alg.hash(b""));
+            assert_eq!(bits_to_bytes(&o[..256]), derive_secret(alg, &hs, "c hs traffic", &hh));
+            assert_eq!(bits_to_bytes(&o[256..512]), derive_secret(alg, &hs, "s hs traffic", &hh));
+            assert_eq!((state_of(&o[512..768]), state_of(&o[768..])), (iv(&d, 0x36), iv(&d, 0x5c)));
+            // Open.
+            let mut x = state_bits(&state_of(&o[768..]));
+            x.extend(bytes_to_bits(&inner(&d, &[0u8; 32])));
+            let o = Program::KsMsSha256.prog().eval(&x);
+            let ms = hkdf_extract(alg, &d, &[0u8; 32]);
+            assert_eq!((state_of(&o[..256]), state_of(&o[256..])), (iv(&ms, 0x36), iv(&ms, 0x5c)));
+            // A1.
+            let mut x = state_bits(&state_of(&o[256..]));
+            x.extend(bytes_to_bits(&inner(&ms, &info(32, "c ap traffic", &hh2))));
+            x.extend(bytes_to_bits(&inner(&ms, &info(32, "s ap traffic", &hh2))));
+            let o = Program::KsA1Sha256.prog().eval(&x);
+            let cats = derive_secret(alg, &ms, "c ap traffic", &hh2);
+            let sats = derive_secret(alg, &ms, "s ap traffic", &hh2);
+            assert_eq!(bits_to_bytes(&o[..256]), cats);
+            assert_eq!(bits_to_bytes(&o[256..512]), sats);
+            assert_eq!((state_of(&o[512..768]), state_of(&o[768..1024])), (iv(&cats, 0x36), iv(&cats, 0x5c)));
+            assert_eq!(bits_to_bytes(&o[1024..]), crate::quorum::sats_commitment(&sats));
+            // A2.
+            let mut x = state_bits(&state_of(&o[768..1024]));
+            x.extend(bytes_to_bits(&inner(&cats, &info(32, "key", b""))));
+            x.extend(bytes_to_bits(&inner(&cats, &info(12, "iv", b""))));
+            let o = Program::KsA2Sha256.prog().eval(&x);
+            let mut want = hkdf_expand_label(alg, &cats, "key", b"", 32);
+            want.extend(hkdf_expand_label(alg, &cats, "iv", b"", 12));
+            assert_eq!(bits_to_bytes(&o), want);
         }
     }
 
