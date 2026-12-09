@@ -227,57 +227,6 @@ pub fn resumption_psk(alg: HashAlg, resumption_master_secret: &[u8], ticket_nonc
     hkdf_expand_label(alg, resumption_master_secret, "resumption", ticket_nonce, alg.out_len())
 }
 
-/// The HMAC-SHA-256 chaining values of a key of at most one block: `(f(IV, K xor ipad),
-/// f(IV, K xor opad))`, each as the 32 big-endian bytes of the SHA-256 state after one
-/// compression (FIPS 180-4 section 6.2.2; RFC 2104). `HMAC(K, m)` is the hash of `K xor opad`
-/// continued from the second value over the hash of `K xor ipad` continued from the first over
-/// `m`; the resumption engine opens the first to the party that knows `m` (Little, Roche, Varia,
-/// ePrint 2026/540, section 5.5).
-#[must_use]
-pub fn hmac_sha256_chaining_values(key: &[u8]) -> ([u8; 32], [u8; 32]) {
-    assert!(key.len() <= 64, "an HMAC key of at most one block");
-    let state = |pad: u8| {
-        let mut block = [pad; 64];
-        for (b, k) in block.iter_mut().zip(key) {
-            *b ^= k;
-        }
-        let mut s = crate::sha2::IV256;
-        crate::sha2::compress256(&mut s, &block);
-        block.fill(0);
-        sha256_state_bytes(&s)
-    };
-    (state(0x36), state(0x5c))
-}
-
-/// The 32 big-endian bytes of a SHA-256 state.
-#[must_use]
-pub fn sha256_state_bytes(s: &[u32; 8]) -> [u8; 32] {
-    let mut out = [0u8; 32];
-    for (o, w) in out.chunks_exact_mut(4).zip(s) {
-        o.copy_from_slice(&w.to_be_bytes());
-    }
-    out
-}
-
-/// Continue SHA-256 from the chaining value `state` (as [`hmac_sha256_chaining_values`] returns
-/// it, after one 64-byte block) over the one-block tail `msg` (at most 55 bytes), with the padding
-/// of a message of `64 + msg.len()` bytes: the digest of `block0 || msg` when `state` is the state
-/// after `block0`.
-#[must_use]
-pub fn sha256_finish_after_block(state: &[u8; 32], msg: &[u8]) -> [u8; 32] {
-    assert!(msg.len() <= 55, "a one-block tail");
-    let mut s = [0u32; 8];
-    for (w, c) in s.iter_mut().zip(state.chunks_exact(4)) {
-        *w = u32::from_be_bytes(c.try_into().unwrap());
-    }
-    let mut block = [0u8; 64];
-    block[..msg.len()].copy_from_slice(msg);
-    block[msg.len()] = 0x80;
-    block[56..].copy_from_slice(&(8 * (64 + msg.len()) as u64).to_be_bytes());
-    crate::sha2::compress256(&mut s, &block);
-    sha256_state_bytes(&s)
-}
-
 /// `(write_key, write_iv)` of a traffic secret.
 #[must_use]
 pub fn traffic_keys(alg: HashAlg, traffic_secret: &[u8], key_len: usize) -> (Vec<u8>, [u8; 12]) {
@@ -397,26 +346,24 @@ mod tests {
         assert_eq!(hex(&sats), "cc21f1bf8feb7dd5fa505bd9c4b468a9984d554a993dc49e6d285598fb672691");
     }
 
-    /// The HMAC split of Ticket to Hide section 5.5: finishing the outer hash from `f(IV, K xor
-    /// opad)` over the inner digest, itself finished from `f(IV, K xor ipad)` over the label, gives
-    /// `Derive-Secret` (on the RFC 8448 section 4 values), and a different inner message gives a
-    /// different value.
+    /// The HMAC split of Ticket to Hide section 5.5 ([`crate::hmac_states`]): finishing the outer
+    /// hash from `IV2(hs)` over the inner digest finished from `IV1(hs)` over the label gives
+    /// `CHTS` on the RFC 8448 section 4 values, and the same outer step over the `"derived"`
+    /// inner digest is the master secret's salt: what a prover that chooses the inner digest
+    /// freely obtains (the gap the resumption engine closes).
     #[test]
-    fn hmac_chaining_values_rebuild_derive_secret() {
+    fn split_hmac_rebuilds_derive_secret_and_shows_the_derived_gap() {
+        use crate::hmac_states::{inner, key_states, outer};
         let alg = HashAlg::Sha256;
         let hs = unhex("005cb112fd8eb4ccc623bb88a07c64b3ede1605363fc7d0df8c7ce4ff0fb4ae6");
         let h1 = unhex("f736cb34fe25e701551bee6fd24c1cc7102a7daf9405cb15d97aafe16f757d03");
-        let (sa, sb) = hmac_sha256_chaining_values(&hs);
+        let (iv1, iv2) = key_states(&hs);
         let mut info = crate::kdf::hkdf_label(32, "c hs traffic", &h1);
         info.push(1);
-        let d = sha256_finish_after_block(&sa, &info);
-        assert_eq!(hex(&sha256_finish_after_block(&sb, &d)), "2faac08f851d35fea3604fcb4de82dc62c9b164a70974d0462e27f1ab278700f");
-        // The gap of section 5.5: the same outer step over the "derived" inner digest is the salt
-        // of the master secret.
+        assert_eq!(hex(&outer(&iv2, &inner(&iv1, &info))), "2faac08f851d35fea3604fcb4de82dc62c9b164a70974d0462e27f1ab278700f");
         let mut derived = crate::kdf::hkdf_label(32, "derived", &alg.hash(b""));
         derived.push(1);
-        let d_star = sha256_finish_after_block(&sa, &derived);
-        assert_eq!(sha256_finish_after_block(&sb, &d_star).to_vec(), handshake_derived(alg, &hs));
+        assert_eq!(outer(&iv2, &inner(&iv1, &derived)).to_vec(), handshake_derived(alg, &hs));
     }
 
     #[test]
