@@ -223,6 +223,8 @@ pub struct Pre {
     pub made_triples: u64,
     /// Ferret main iterations run so far (per ordered pair).
     pub ferret_iterations: u64,
+    /// AND gates evaluated in garbled stages so far.
+    pub evaluated_ands: u64,
 }
 
 impl Pre {
@@ -241,6 +243,7 @@ impl Pre {
             made_abits: 0,
             made_triples: 0,
             ferret_iterations: 0,
+            evaluated_ands: 0,
         }
     }
 
@@ -313,6 +316,12 @@ fn ferret_sid(sid: &[u8; 32], sender: usize, receiver: usize) -> [u8; 32] {
     sha3_256_parts(&[b"pqtlsn/ferret/pair", &pair_sid(sid, sender, receiver)])
 }
 
+/// Worker threads per Ferret instance: the machine's cores shared among the parties of this
+/// process (each party runs one instance at a time).
+fn ferret_threads(n: usize) -> usize {
+    std::thread::available_parallelism().map_or(1, |c| (c.get() / n).max(1))
+}
+
 /// Bits (one per byte) of a byte-packed vector.
 fn unpack_all(bytes: &[u8]) -> Vec<u8> {
     (0..8 * bytes.len()).map(|i| (bytes[i / 8] >> (i % 8)) & 1).collect()
@@ -379,6 +388,7 @@ impl Party {
                 .map_err(|_| MpcError::Malformed("OT extension matrix"))?;
             chi_seeds[p] = self.prg.seed();
             let mut sender = FerretSender::new(delta, ferret_sid(&self.sid, me, p), keys[..m].to_vec());
+            sender.threads = ferret_threads(self.n());
             if self.fault == Fault::SilentOtTree {
                 sender.fault = SenderFault::BothLevelMessages { level: 0 };
             }
@@ -399,6 +409,7 @@ impl Party {
             let t = ext::receiver_check_t(&kos_macs[p], &chi);
             let bits = unpack_all(&kos_bits[p])[..m].to_vec();
             let mut receiver = FerretReceiver::new(ferret_sid(&self.sid, p, me), bits, kos_macs[p][..m].to_vec());
+            receiver.threads = ferret_threads(self.n());
             let challenge =
                 receiver.round2(&ferret::SETUP, keep, &msg[32..], &mut self.prg).map_err(|_| MpcError::Malformed("Ferret trees"))?;
             let mut out = x.to_le_bytes().to_vec();
@@ -439,48 +450,71 @@ impl Party {
     }
 
     /// Run Ferret main iterations with every peer, in both directions at once, until at least
-    /// `need` unused COTs are available towards each. Three rounds per iteration.
+    /// `need` unused COTs are available towards each. The iterations are pipelined: a sender's
+    /// answer to iteration `i` travels with its trees for `i + 1` (its new base is known as soon
+    /// as it answers), and a receiver verifies `i` before it expands `i + 1`. `c` iterations take
+    /// `2c + 1` rounds.
     pub fn refill_cots(&mut self, need: usize) -> Result<()> {
-        let me = self.me();
         let peers: Vec<usize> = self.net.peers().collect();
+        let ready = self.pre.cots_ready(&peers);
+        if ready >= need {
+            return Ok(());
+        }
         let (p_main, keep) = (ferret::MAIN, ferret::MAIN.base());
-        while self.pre.cots_ready(&peers) < need {
-            for &p in &peers {
-                let sender = self.pre.cot_send[p].as_mut().ok_or(MpcError::Protocol("setup_ot first"))?;
-                if self.fault == Fault::SilentOtTree {
-                    sender.fault = SenderFault::BothLevelMessages { level: 3 };
-                }
-                let msg = sender.round1(&p_main, keep, &mut self.prg);
-                self.net.send(p, msg)?;
+        let iterations = (need - ready).div_ceil(p_main.output());
+        // As sender: the first trees.
+        for &p in &peers {
+            let sender = self.pre.cot_send[p].as_mut().ok_or(MpcError::Protocol("setup_ot first"))?;
+            if self.fault == Fault::SilentOtTree {
+                sender.fault = SenderFault::BothLevelMessages { level: 3 };
             }
+            let msg = sender.round1(&p_main, keep, &mut self.prg);
+            self.net.send(p, msg)?;
+        }
+        for i in 0..iterations {
+            // As receiver: verify the previous answer (if any), expand, challenge.
             for &p in &peers {
                 let msg = self.net.recv(p)?;
+                let (answer, trees) = if i == 0 { (&msg[..0], &msg[..]) } else { msg.split_at(32.min(msg.len())) };
+                if i > 0 {
+                    self.finish_iteration(p, answer)?;
+                }
                 let receiver = self.pre.cot_recv[p].as_mut().ok_or(MpcError::Protocol("setup_ot first"))?;
-                let challenge = receiver.round2(&p_main, keep, &msg, &mut self.prg).map_err(|_| MpcError::Malformed("Ferret trees"))?;
+                let challenge =
+                    receiver.round2(&p_main, keep, trees, &mut self.prg).map_err(|_| MpcError::Malformed("Ferret trees"))?;
                 self.net.send(p, challenge)?;
             }
+            // As sender: answer, and send the next trees with it.
             for &p in &peers {
                 let msg = self.net.recv(p)?;
                 let sender = self.pre.cot_send[p].as_mut().expect("checked above");
-                let (answer, mut keys) = sender.round3(&msg).map_err(|_| MpcError::Malformed("Ferret challenge"))?;
+                let (mut out, mut keys) = sender.round3(&msg).map_err(|_| MpcError::Malformed("Ferret challenge"))?;
                 keys.append(&mut self.pre.cot_keys[p]);
                 self.pre.cot_keys[p] = keys;
-                self.net.send(p, answer)?;
-            }
-            for &p in &peers {
-                let msg = self.net.recv(p)?;
-                let receiver = self.pre.cot_recv[p].as_mut().expect("checked above");
-                let Ok((mut bits, mut macs)) = receiver.finish(&msg) else {
-                    return cheat(Check::OtConsistency, p);
-                };
-                bits.append(&mut self.pre.cot_bits[p]);
-                macs.append(&mut self.pre.cot_macs[p]);
-                self.pre.cot_bits[p] = bits;
-                self.pre.cot_macs[p] = macs;
+                if i + 1 < iterations {
+                    out.extend_from_slice(&sender.round1(&p_main, keep, &mut self.prg));
+                }
+                self.net.send(p, out)?;
             }
             self.pre.ferret_iterations += 1;
-            let _ = me;
         }
+        for &p in &peers {
+            let msg = self.net.recv(p)?;
+            self.finish_iteration(p, &msg)?;
+        }
+        Ok(())
+    }
+
+    /// Verify the sender's answer for the receiver towards `p` and pool the fresh COTs.
+    fn finish_iteration(&mut self, p: usize, answer: &[u8]) -> Result<()> {
+        let receiver = self.pre.cot_recv[p].as_mut().expect("set up");
+        let Ok((mut bits, mut macs)) = receiver.finish(answer) else {
+            return cheat(Check::OtConsistency, p);
+        };
+        bits.append(&mut self.pre.cot_bits[p]);
+        macs.append(&mut self.pre.cot_macs[p]);
+        self.pre.cot_bits[p] = bits;
+        self.pre.cot_macs[p] = macs;
         Ok(())
     }
 
@@ -493,8 +527,18 @@ impl Party {
         let peers: Vec<usize> = self.net.peers().collect();
         let total = if n == 2 { m } else { m + CHECK_BITS };
         self.refill_cots(total)?;
-        let take = |v: &mut Vec<u8>| v.split_off(v.len() - total);
-        let take_u = |v: &mut Vec<u128>| v.split_off(v.len() - total);
+        // Take from the end and give the pool's memory back: with several peers the pools are
+        // the largest preprocessing buffers.
+        let take = |v: &mut Vec<u8>| {
+            let t = v.split_off(v.len() - total);
+            v.shrink_to_fit();
+            t
+        };
+        let take_u = |v: &mut Vec<u128>| {
+            let t = v.split_off(v.len() - total);
+            v.shrink_to_fit();
+            t
+        };
         let mut macs: Vec<Vec<u128>> = vec![Vec::new(); n];
         let mut keys: Vec<Vec<u128>> = vec![Vec::new(); n];
         let mut raw: Vec<Vec<u8>> = vec![Vec::new(); n];
@@ -552,6 +596,25 @@ impl Party {
         zeroize::Zeroize::zeroize(&mut keys);
         self.pre.made_abits += m as u64;
         Ok(out)
+    }
+
+    /// COTs per peer that [`Self::gen_abits`]`(count)` consumes.
+    #[must_use]
+    pub fn cots_for_abits(&self, count: usize) -> usize {
+        count.div_ceil(8) * 8 + if self.n() == 2 { 0 } else { CHECK_BITS }
+    }
+
+    /// COTs per peer that [`Self::ensure_abits`]`(count)` would consume.
+    #[must_use]
+    pub fn cots_for_pool(&self, count: usize) -> usize {
+        const BATCH: usize = 1 << 20;
+        let (mut have, mut need) = (self.pre.pool.len(), 0);
+        while have < count {
+            let m = (count - have).min(BATCH);
+            need += self.cots_for_abits(m);
+            have += m.div_ceil(8) * 8;
+        }
+        need
     }
 
     /// Top the pool of random authenticated bits up to at least `count`.
@@ -665,6 +728,30 @@ pub(crate) mod tests {
             }
             let v = check_shares(&combo, &deltas);
             assert_eq!(v, vec![value[0] ^ 1, value[1], value[0] ^ value[1]]);
+        }
+    }
+
+    /// Pipelined Ferret iterations: `c` iterations in `2c + 1` rounds, and every pooled COT
+    /// satisfies the MAC relation in both directions.
+    #[test]
+    fn pipelined_iterations_keep_the_relation() {
+        let (mut parties, stats) = local_parties(2);
+        all_ok(run_all(&mut parties, Party::setup_ot)).unwrap();
+        let ready = parties[0].pre.cot_bits[1].len();
+        let before = stats.snapshot();
+        let need = ready + 2 * ferret::MAIN.output() + 1;
+        all_ok(run_all(&mut parties, |p| p.refill_cots(need))).unwrap();
+        assert_eq!(stats.snapshot().since(&before).rounds, 7);
+        assert_eq!(parties[0].pre.ferret_iterations, 3);
+        for (me, peer) in [(0usize, 1usize), (1, 0)] {
+            let (bits, macs) = (&parties[me].pre.cot_bits[peer], &parties[me].pre.cot_macs[peer]);
+            let keys = &parties[peer].pre.cot_keys[me];
+            assert_eq!(bits.len(), ready + 3 * ferret::MAIN.output());
+            assert_eq!(keys.len(), bits.len());
+            let delta = parties[peer].pre.delta;
+            for i in (0..bits.len()).step_by(997) {
+                assert_eq!(macs[i], keys[i] ^ (delta & mask128(bits[i] == 1)), "{me} -> {peer} at {i}");
+            }
         }
     }
 

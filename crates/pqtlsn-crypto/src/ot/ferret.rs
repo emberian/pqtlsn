@@ -121,17 +121,22 @@ pub const SETUP: Params = Params { n: 1 << 20, k: 1 << 16, t: 2048, log_block: 9
 /// `(n - t, k - t, t)` is 212 bits; the algebraic exponent `t log2(1 / (1 - R + rho))` 212 bits.
 pub const MAIN: Params = Params { n: 1 << 21, k: 1 << 19, t: 512, log_block: 12 };
 
-/// The `D` row indices of column `j` of the public code, for every column in order.
+/// Columns of the public code per independent generator stream (so that threads can expand
+/// disjoint ranges; the code does not depend on the thread count).
+const CODE_CHUNK: usize = 1 << 14;
+
+/// The `D` distinct row indices of each column of the public code, chunk by chunk: column
+/// `j` is the `(j mod CODE_CHUNK)`-th draw of the stream `j / CODE_CHUNK` keyed by
+/// [`Params::code_seed`].
 struct Code {
     prg: Prg,
     mask: u32,
-    k: u32,
 }
 
 impl Code {
-    fn new(p: &Params) -> Self {
+    fn chunk(p: &Params, seed: &[u8; 32], index: usize) -> Self {
         assert!(p.k.is_power_of_two() && p.k <= 1 << 31);
-        Self { prg: Prg::new(&p.code_seed(), 0), mask: (p.k - 1) as u32, k: p.k as u32 }
+        Self { prg: Prg::new(seed, index as u64), mask: (p.k - 1) as u32 }
     }
 
     #[inline]
@@ -156,8 +161,59 @@ impl Code {
                 have += 1;
             }
         }
-        debug_assert!(out.iter().all(|r| *r < self.k));
     }
+}
+
+/// Length of each thread's share of `len` items in whole `unit`s.
+fn per_thread(len: usize, unit: usize, threads: usize) -> usize {
+    (len.div_ceil(unit)).div_ceil(threads.max(1)).max(1) * unit
+}
+
+/// `out[j] ^= sum_{r in column j} base[r]` for every column (the sender's `v A`).
+fn encode_keys(p: &Params, base: &[u128], out: &mut [u128], threads: usize) {
+    let seed = p.code_seed();
+    let span = per_thread(out.len(), CODE_CHUNK, threads);
+    std::thread::scope(|sc| {
+        for (ti, part) in out.chunks_mut(span).enumerate() {
+            let seed = &seed;
+            sc.spawn(move || {
+                let mut col = [0u32; D];
+                for (ci, chunk) in part.chunks_mut(CODE_CHUNK).enumerate() {
+                    let mut code = Code::chunk(p, seed, ti * span / CODE_CHUNK + ci);
+                    for o in chunk {
+                        code.column(&mut col);
+                        for r in col {
+                            *o ^= base[r as usize];
+                        }
+                    }
+                }
+            });
+        }
+    });
+}
+
+/// The receiver's `u A` and `w A`, added into `bits` and `macs`.
+fn encode_bits(p: &Params, base_bits: &[u8], base_macs: &[u128], bits: &mut [u8], macs: &mut [u128], threads: usize) {
+    let seed = p.code_seed();
+    let span = per_thread(bits.len(), CODE_CHUNK, threads);
+    std::thread::scope(|sc| {
+        for (ti, (pb, pm)) in bits.chunks_mut(span).zip(macs.chunks_mut(span)).enumerate() {
+            let seed = &seed;
+            sc.spawn(move || {
+                let mut col = [0u32; D];
+                for (ci, (cb, cm)) in pb.chunks_mut(CODE_CHUNK).zip(pm.chunks_mut(CODE_CHUNK)).enumerate() {
+                    let mut code = Code::chunk(p, seed, ti * span / CODE_CHUNK + ci);
+                    for (x, z) in cb.iter_mut().zip(cm.iter_mut()) {
+                        code.column(&mut col);
+                        for r in col {
+                            *x ^= base_bits[r as usize];
+                            *z ^= base_macs[r as usize];
+                        }
+                    }
+                }
+            });
+        }
+    });
 }
 
 /// `G(s)`: the two children of a GGM node.
@@ -187,6 +243,19 @@ fn poly_hash(v: &[u128], chi: u128) -> u128 {
         acc = gf128::mul(acc ^ x, chi);
     }
     acc
+}
+
+/// [`poly_hash`] split over threads: chunk `[s, e)` contributes `chi^s * poly_hash(v[s..e])`.
+fn poly_hash_par(v: &[u128], chi: u128, threads: usize) -> u128 {
+    let span = per_thread(v.len(), 1 << 12, threads);
+    std::thread::scope(|sc| {
+        let parts: Vec<_> = v
+            .chunks(span)
+            .enumerate()
+            .map(|(i, c)| sc.spawn(move || gf128::mul(pow(chi, (i * span) as u64), poly_hash(c, chi))))
+            .collect();
+        parts.into_iter().fold(0u128, |a, h| a ^ h.join().expect("poly hash worker"))
+    })
 }
 
 /// `sum_i v[i] * X^i` for the 128 check COTs.
@@ -229,6 +298,87 @@ pub enum SenderFault {
     CheckValue,
 }
 
+/// One GGM tree of the sender: expands `seed` into the leaves `nodes` and writes the level
+/// messages and the correction into `msg`.
+#[allow(clippy::too_many_arguments)]
+fn garble_tree(nodes: &mut [u128], msg: &mut [u8], seed: u128, lvl: &[u128], delta: u128, iter: u64, t: u64, tree: usize, fault: SenderFault) {
+    let h = lvl.len();
+    nodes[0] = seed;
+    for level in 1..=h {
+        let tw = tweak(DOMAIN_GGM, level as u32, iter);
+        let (mut k0, mut k1) = (0u128, 0u128);
+        for j in (0..1usize << (level - 1)).rev() {
+            let (l, r) = ggm(nodes[j], tw);
+            nodes[2 * j] = l;
+            nodes[2 * j + 1] = r;
+            k0 ^= l;
+            k1 ^= r;
+        }
+        let i = level - 1;
+        let q = lvl[i];
+        let tw = tweak(DOMAIN_SPCOT, i as u32, iter * t + tree as u64);
+        let mut m0 = k0 ^ hash(q, tw);
+        let mut m1 = k1 ^ hash(q ^ delta, tw);
+        if tree == 0 {
+            match fault {
+                SenderFault::BothLevelMessages { level } if level as usize == i => {
+                    m0 ^= 1;
+                    m1 ^= 1;
+                }
+                SenderFault::OneLevelMessage { level, side } if level as usize == i => {
+                    if side == 0 {
+                        m0 ^= 1;
+                    } else {
+                        m1 ^= 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        msg[32 * i..32 * i + 16].copy_from_slice(&m0.to_le_bytes());
+        msg[32 * i + 16..32 * i + 32].copy_from_slice(&m1.to_le_bytes());
+    }
+    let mut c = nodes.iter().fold(delta, |a, x| a ^ x);
+    if fault == SenderFault::OtherDelta {
+        c ^= 2;
+    }
+    if fault == SenderFault::Correction && tree == 0 {
+        c ^= 1;
+    }
+    msg[32 * h..].copy_from_slice(&c.to_le_bytes());
+}
+
+/// One GGM tree of the receiver: rebuilds every leaf but the punctured one from the level
+/// messages it can unmask, completes that leaf from the correction, and returns its index.
+fn eval_tree(nodes: &mut [u128], m: &[u8], bits: &[u8], macs: &[u128], iter: u64, t: u64, tree: usize) -> u32 {
+    let h = bits.len();
+    let mut path = 0usize; // index of the punctured node at the current level
+    for level in 1..=h {
+        let i = level - 1;
+        let r = bits[i] & 1;
+        let tw = tweak(DOMAIN_SPCOT, i as u32, iter * t + tree as u64);
+        let k_r = get_u128(&m[32 * i + 16 * usize::from(r)..]) ^ hash(macs[i], tw);
+        let gtw = tweak(DOMAIN_GGM, level as u32, iter);
+        let mut sum = 0u128; // XOR of the known children on side r
+        for j in (0..1usize << (level - 1)).rev() {
+            if j == path {
+                continue;
+            }
+            let (l, rr) = ggm(nodes[j], gtw);
+            nodes[2 * j] = l;
+            nodes[2 * j + 1] = rr;
+            sum ^= if r == 1 { rr } else { l };
+        }
+        let a = 1 - usize::from(r);
+        nodes[2 * path + usize::from(r)] = k_r ^ sum;
+        nodes[2 * path + a] = 0;
+        path = 2 * path + a;
+    }
+    let c = get_u128(&m[32 * h..]);
+    nodes[path] = nodes.iter().fold(c, |acc, x| acc ^ x); // nodes[path] is 0 here
+    path as u32
+}
+
 struct SenderPending {
     params: Params,
     keep: usize,
@@ -242,6 +392,8 @@ pub struct FerretSender {
     base: Vec<u128>,
     iter: u64,
     pending: Option<SenderPending>,
+    /// Worker threads for the trees, the check and the expansion.
+    pub threads: usize,
     /// Test hook: a deviation to commit in the next iteration.
     pub fault: SenderFault,
 }
@@ -260,7 +412,7 @@ impl FerretSender {
     /// From `base` keys of COTs under `delta` (the receiver holds the matching bits and MACs).
     #[must_use]
     pub fn new(delta: u128, sid: [u8; 32], base: Vec<u128>) -> Self {
-        Self { delta, sid, base, iter: 0, pending: None, fault: SenderFault::None }
+        Self { delta, sid, base, iter: 0, pending: None, threads: 1, fault: SenderFault::None }
     }
 
     #[must_use]
@@ -280,58 +432,24 @@ impl FerretSender {
     pub fn round1(&mut self, p: &Params, keep: usize, prg: &mut Prg) -> Vec<u8> {
         assert!(p.valid() && keep <= p.n && self.base.len() >= p.base() && self.pending.is_none(), "ferret sender state");
         let (h, b) = (p.log_block as usize, p.block());
-        let lvl_base = p.k;
+        let tree_bytes = 32 * h + 16;
+        let seeds: Vec<u128> = (0..p.t).map(|_| prg.next_u128()).collect();
         let mut leaves = vec![0u128; p.n];
-        let mut msg = Vec::with_capacity(p.msg1_len());
-        for tree in 0..p.t {
-            let nodes = &mut leaves[tree * b..(tree + 1) * b];
-            nodes[0] = prg.next_u128();
-            let mut sums = Vec::with_capacity(h);
-            for level in 1..=h {
-                let tw = tweak(DOMAIN_GGM, level as u32, self.iter);
-                let (mut k0, mut k1) = (0u128, 0u128);
-                for j in (0..1usize << (level - 1)).rev() {
-                    let (l, r) = ggm(nodes[j], tw);
-                    nodes[2 * j] = l;
-                    nodes[2 * j + 1] = r;
-                    k0 ^= l;
-                    k1 ^= r;
-                }
-                sums.push((k0, k1));
-            }
-            for (i, (k0, k1)) in sums.into_iter().enumerate() {
-                let q = self.base[lvl_base + tree * h + i];
-                let tw = tweak(DOMAIN_SPCOT, i as u32, self.iter * p.t as u64 + tree as u64);
-                let mut m0 = k0 ^ hash(q, tw);
-                let mut m1 = k1 ^ hash(q ^ self.delta, tw);
-                if tree == 0 {
-                    match self.fault {
-                        SenderFault::BothLevelMessages { level } if level as usize == i => {
-                            m0 ^= 1;
-                            m1 ^= 1;
-                        }
-                        SenderFault::OneLevelMessage { level, side } if level as usize == i => {
-                            if side == 0 {
-                                m0 ^= 1;
-                            } else {
-                                m1 ^= 1;
-                            }
-                        }
-                        _ => {}
+        let mut msg = vec![0u8; p.msg1_len()];
+        let trees_per = p.t.div_ceil(self.threads.max(1));
+        let (delta, iter, fault) = (self.delta, self.iter, self.fault);
+        let lvl = &self.base[p.k..p.k + p.t * h];
+        std::thread::scope(|sc| {
+            for (ti, (lv, mg)) in leaves.chunks_mut(trees_per * b).zip(msg.chunks_mut(trees_per * tree_bytes)).enumerate() {
+                let seeds = &seeds;
+                sc.spawn(move || {
+                    for (k, (nodes, m)) in lv.chunks_mut(b).zip(mg.chunks_mut(tree_bytes)).enumerate() {
+                        let tree = ti * trees_per + k;
+                        garble_tree(nodes, m, seeds[tree], &lvl[tree * h..(tree + 1) * h], delta, iter, p.t as u64, tree, fault);
                     }
-                }
-                msg.extend_from_slice(&m0.to_le_bytes());
-                msg.extend_from_slice(&m1.to_le_bytes());
+                });
             }
-            let mut c = nodes.iter().fold(self.delta, |a, x| a ^ x);
-            if self.fault == SenderFault::OtherDelta {
-                c ^= 2;
-            }
-            if self.fault == SenderFault::Correction && tree == 0 {
-                c ^= 1;
-            }
-            msg.extend_from_slice(&c.to_le_bytes());
-        }
+        });
         self.pending = Some(SenderPending { params: *p, keep, leaves });
         msg
     }
@@ -348,20 +466,13 @@ impl FerretSender {
         let x_prime = get_u128(&msg2[32..]);
         let chk = &self.base[p.k + p.t * p.log_block as usize..p.base()];
         let y: Vec<u128> = (0..CHECK).map(|i| chk[i] ^ (self.delta & crate::ct::mask128((x_prime >> i) & 1 == 1))).collect();
-        let mut v = poly_hash(&leaves, chi) ^ b2f(&y);
+        let mut v = poly_hash_par(&leaves, chi, self.threads) ^ b2f(&y);
         if self.fault == SenderFault::CheckValue {
             v ^= 1;
         }
         let answer = check_digest(&self.sid, self.iter, v).to_vec();
         // y = v_base * A + s
-        let mut code = Code::new(&p);
-        let mut col = [0u32; D];
-        for out in &mut leaves {
-            code.column(&mut col);
-            for r in col {
-                *out ^= self.base[r as usize];
-            }
-        }
+        encode_keys(&p, &self.base, &mut leaves, self.threads);
         let fresh = leaves.split_off(keep);
         zeroize::Zeroize::zeroize(&mut self.base);
         self.base = leaves;
@@ -388,6 +499,8 @@ pub struct FerretReceiver {
     macs: Vec<u128>,
     iter: u64,
     pending: Option<ReceiverPending>,
+    /// Worker threads for the trees, the check and the expansion.
+    pub threads: usize,
 }
 
 impl Drop for FerretReceiver {
@@ -405,7 +518,7 @@ impl FerretReceiver {
     #[must_use]
     pub fn new(sid: [u8; 32], bits: Vec<u8>, macs: Vec<u128>) -> Self {
         assert_eq!(bits.len(), macs.len());
-        Self { sid, bits, macs, iter: 0, pending: None }
+        Self { sid, bits, macs, iter: 0, pending: None, threads: 1 }
     }
 
     #[must_use]
@@ -421,40 +534,24 @@ impl FerretReceiver {
             return Err(OtError::Malformed);
         }
         let (h, b) = (p.log_block as usize, p.block());
-        let lvl_base = p.k;
         let tree_bytes = 32 * h + 16;
         let mut macs = vec![0u128; p.n];
-        let mut alpha = Vec::with_capacity(p.t);
-        for tree in 0..p.t {
-            let m = &msg1[tree * tree_bytes..(tree + 1) * tree_bytes];
-            let nodes = &mut macs[tree * b..(tree + 1) * b];
-            let mut path = 0usize; // index of the punctured node at the current level
-            for level in 1..=h {
-                let i = level - 1;
-                let r = self.bits[lvl_base + tree * h + i] & 1;
-                let t_mac = self.macs[lvl_base + tree * h + i];
-                let tw = tweak(DOMAIN_SPCOT, i as u32, self.iter * p.t as u64 + tree as u64);
-                let k_r = get_u128(&m[32 * i + 16 * usize::from(r)..]) ^ hash(t_mac, tw);
-                let gtw = tweak(DOMAIN_GGM, level as u32, self.iter);
-                let mut sum = 0u128; // XOR of the known children on side r
-                for j in (0..1usize << (level - 1)).rev() {
-                    if j == path {
-                        continue;
+        let mut alpha = vec![0u32; p.t];
+        let trees_per = p.t.div_ceil(self.threads.max(1));
+        let iter = self.iter;
+        let (lbits, lmacs) = (&self.bits[p.k..p.k + p.t * h], &self.macs[p.k..p.k + p.t * h]);
+        std::thread::scope(|sc| {
+            for (ti, ((mv, al), mg)) in
+                macs.chunks_mut(trees_per * b).zip(alpha.chunks_mut(trees_per)).zip(msg1.chunks(trees_per * tree_bytes)).enumerate()
+            {
+                sc.spawn(move || {
+                    for (k, ((nodes, a), m)) in mv.chunks_mut(b).zip(al.iter_mut()).zip(mg.chunks(tree_bytes)).enumerate() {
+                        let tree = ti * trees_per + k;
+                        *a = eval_tree(nodes, m, &lbits[tree * h..(tree + 1) * h], &lmacs[tree * h..(tree + 1) * h], iter, p.t as u64, tree);
                     }
-                    let (l, rr) = ggm(nodes[j], gtw);
-                    nodes[2 * j] = l;
-                    nodes[2 * j + 1] = rr;
-                    sum ^= if r == 1 { rr } else { l };
-                }
-                let a = 1 - usize::from(r);
-                nodes[2 * path + usize::from(r)] = k_r ^ sum;
-                nodes[2 * path + a] = 0;
-                path = 2 * path + a;
+                });
             }
-            let c = get_u128(&m[32 * h..]);
-            nodes[path] = nodes.iter().fold(c, |acc, x| acc ^ x); // nodes[path] is 0 here
-            alpha.push(path as u32);
-        }
+        });
         let chi_seed = prg.seed();
         let chi = challenge(&chi_seed);
         let phi = alpha.iter().enumerate().fold(0u128, |acc, (tree, a)| acc ^ pow(chi, (tree * b) as u64 + u64::from(*a) + 1));
@@ -472,7 +569,7 @@ impl FerretReceiver {
         let ReceiverPending { params: p, keep, mut macs, alpha, chi_seed } = self.pending.take().ok_or(OtError::Malformed)?;
         let chi = challenge(&chi_seed);
         let chk = p.k + p.t * p.log_block as usize;
-        let w = poly_hash(&macs, chi) ^ b2f(&self.macs[chk..chk + CHECK]);
+        let w = poly_hash_par(&macs, chi, self.threads) ^ b2f(&self.macs[chk..chk + CHECK]);
         if msg3.len() != 32 || !crate::ct::ct_eq(&check_digest(&self.sid, self.iter, w), msg3) {
             zeroize::Zeroize::zeroize(&mut macs);
             return Err(OtError::ConsistencyCheck);
@@ -482,15 +579,7 @@ impl FerretReceiver {
         for (tree, a) in alpha.iter().enumerate() {
             bits[tree * p.block() + *a as usize] = 1;
         }
-        let mut code = Code::new(&p);
-        let mut col = [0u32; D];
-        for (x, z) in bits.iter_mut().zip(macs.iter_mut()) {
-            code.column(&mut col);
-            for r in col {
-                *x ^= self.bits[r as usize];
-                *z ^= self.macs[r as usize];
-            }
-        }
+        encode_bits(&p, &self.bits, &self.macs, &mut bits, &mut macs, self.threads);
         let fresh_bits = bits.split_off(keep);
         let fresh_macs = macs.split_off(keep);
         zeroize::Zeroize::zeroize(&mut self.bits);
@@ -568,10 +657,14 @@ mod tests {
             }
             // Recompute u A from a dense copy of the code and recover e.
             let all_bits: Vec<u8> = r.bits.iter().chain(&bits).copied().collect();
-            let mut code = Code::new(p);
+            let seed = p.code_seed();
             let mut col = [0u32; D];
             let mut e = vec![0u8; p.n];
+            let mut code = Code::chunk(p, &seed, 0);
             for j in 0..p.n {
+                if j % CODE_CHUNK == 0 {
+                    code = Code::chunk(p, &seed, j / CODE_CHUNK);
+                }
                 code.column(&mut col);
                 let mut distinct = col.to_vec();
                 distinct.sort_unstable();
@@ -657,6 +750,29 @@ mod tests {
         assert!(aborted > 0 && passed > 0);
     }
 
+    /// Thread count changes nothing: the same randomness gives the same transcript and output
+    /// with one worker and with several (trees, check and code split differently).
+    #[test]
+    fn output_does_not_depend_on_the_thread_count() {
+        let p = Params { n: 1 << 16, k: 1 << 12, t: 64, log_block: 10 };
+        let run = |threads: usize| {
+            let mut prg = Prg::new(&[42u8; 32], 0);
+            let (mut s, mut r) = pair(&p, &mut prg);
+            s.threads = threads;
+            r.threads = threads;
+            let m1 = s.round1(&p, p.base(), &mut prg);
+            let m2 = r.round2(&p, p.base(), &m1, &mut prg).unwrap();
+            let (m3, keys) = s.round3(&m2).unwrap();
+            let (bits, macs) = r.finish(&m3).unwrap();
+            (m1, m2, m3, keys, bits, macs)
+        };
+        let one = run(1);
+        assert_eq!(one, run(3));
+        assert_eq!(one, run(8));
+        let v: Vec<u128> = one.3.iter().take(10_000).copied().collect();
+        assert_eq!(poly_hash(&v, 12345), poly_hash_par(&v, 12345, 5));
+    }
+
     #[test]
     fn malformed_flights_are_refused() {
         let mut prg = Prg::new(&[3u8; 32], 0);
@@ -687,6 +803,9 @@ mod tests {
     fn ferret_throughput() {
         let mut prg = Prg::from_os();
         let (mut s, mut r) = pair(&SETUP, &mut prg);
+        let threads = std::env::var("FERRET_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(4);
+        s.threads = threads;
+        r.threads = threads;
         for (p, keep) in [(SETUP, MAIN.base()), (MAIN, MAIN.base()), (MAIN, MAIN.base())] {
             let t = std::time::Instant::now();
             let m1 = s.round1(&p, keep, &mut prg);

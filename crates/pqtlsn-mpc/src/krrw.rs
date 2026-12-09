@@ -126,6 +126,7 @@ impl Party {
         let [ta, tb, tc] = self.take_triples(c.ands);
         let gate_base = self.pre.counter;
         self.pre.counter += c.ands as u64;
+        self.pre.evaluated_ands += c.ands as u64;
 
         // ---- Masks for every wire; masked values of carried wires (both parties know them).
         let mut masks = AuthBits::zeros(n, me, nw);
@@ -447,5 +448,96 @@ impl Party {
         zeroize::Zeroize::zeroize(&mut label0);
         zeroize::Zeroize::zeroize(&mut labels);
         Ok(StageResult { outputs: results, kept })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::circuit::{Bit, Circuit};
+    use crate::garble::{Stage, StageResult};
+    use crate::party::{all_ok, local_parties, run_all, Party};
+    use crate::session::{application_stage, handshake_stage, open_stage, Config, Mode};
+    use pqtlsn_crypto::rng::Prg;
+    use pqtlsn_crypto::tls13::{CipherSuite, NamedGroup};
+
+    /// Expected outputs and kept bits of `stage` evaluated in the clear on `inputs` (per party,
+    /// in declaration order) and `carried` values.
+    fn plain(stage: &Stage, inputs: &[Vec<u8>], carried: &[bool]) -> (Vec<Vec<u8>>, Vec<bool>) {
+        let c: &Circuit = &stage.circuit;
+        let mut next = vec![0usize; inputs.len()];
+        let mut nc = 0;
+        let vals: Vec<bool> = c
+            .inputs
+            .iter()
+            .map(|(_, s)| match s {
+                crate::circuit::Source::Party(p) => {
+                    next[*p] += 1;
+                    inputs[*p][next[*p] - 1] == 1
+                }
+                crate::circuit::Source::Carried => {
+                    nc += 1;
+                    carried[nc - 1]
+                }
+            })
+            .collect();
+        let w = c.eval(&vals);
+        let outs = stage.outputs.iter().map(|o| o.bits.iter().map(|b| u8::from(Circuit::read(&w, *b))).collect()).collect();
+        let kept = stage.keep.iter().map(|b: &Bit| Circuit::read(&w, *b)).collect();
+        (outs, kept)
+    }
+
+    /// Differential test on the real circuits: the handshake stage (ML-KEM-1024 decode, G,
+    /// HKDF to CHTS/SHTS, master secret kept) and the application-key stage that consumes the
+    /// kept master secret, run with identical random inputs through KRRW18 (`run_stage`, two
+    /// parties) and through the WRK17 engine it replaced (`run_stage_multiparty`, also two
+    /// parties), and evaluated in the clear. All three agree on every output, and the opened
+    /// master secret agrees with the clear value.
+    #[test]
+    fn krrw_matches_wrk17_and_the_clear_circuit_on_the_handshake_stages() {
+        let cfg = Config::new(NamedGroup::MlKem1024, CipherSuite::ChaCha20Poly1305Sha256, Mode::TwoParty);
+        let mut prg = Prg::from_os();
+        let server_share = prg.bytes(cfg.group.server_share_len());
+        let (ek_hash, hello, hs_hash) = (prg.seed(), prg.bytes(32), prg.bytes(32));
+        let hs = handshake_stage(&cfg, &ek_hash, &server_share, &hello);
+        let inputs: Vec<Vec<u8>> = (0..2).map(|p| (0..hs.circuit.inputs_of(p)).map(|_| u8::from(prg.next_bool())).collect()).collect();
+        let (want_hs, want_kept) = plain(&hs, &inputs, &[]);
+        let want_master = &want_kept[16 * 32..];
+        let mut engines: Vec<(Vec<Option<Vec<u8>>>, Vec<Option<Vec<u8>>>)> = Vec::new();
+        for wrk in [false, true] {
+            let (mut parties, _) = local_parties(2);
+            all_ok(run_all(&mut parties, Party::setup_ot)).unwrap();
+            let run = |p: &mut Party, st: &Stage, inp: &[u8]| -> crate::error::Result<StageResult> {
+                if wrk {
+                    p.run_stage_multiparty(st, inp)
+                } else {
+                    p.run_stage(st, inp)
+                }
+            };
+            let r1 = all_ok(run_all(&mut parties, |p| run(p, &hs, &inputs[p.me()]))).unwrap();
+            assert!(r1.iter().all(|r| r.outputs.iter().zip(&want_hs).all(|(g, w)| g.as_ref().is_none_or(|g| g == w))));
+            // The handshake stage keeps CHTS || SHTS (16 hl bits) and the master secret.
+            let (secrets, master) = r1[0].kept.split_at(16 * 32);
+            let (secrets, master) = (secrets.to_vec(), master.to_vec());
+            let op = open_stage(&cfg, "handshake-secrets", &secrets, &hello);
+            let r_open = all_ok(run_all(&mut parties, |p| run(p, &op, &[]))).unwrap();
+            let want_secrets: Vec<u8> = want_kept[..16 * 32].iter().map(|b| u8::from(*b)).collect();
+            for r in &r_open {
+                assert_eq!(r.outputs[0].as_ref().unwrap(), &want_secrets, "CHTS || SHTS, wrk17 = {wrk}");
+            }
+            let ap = application_stage(&cfg, &master, &hs_hash);
+            let mut ap_prg = Prg::new(&[7u8; 32], 0);
+            let ap_in: Vec<Vec<u8>> = (0..2).map(|p| (0..ap.circuit.inputs_of(p)).map(|_| u8::from(ap_prg.next_bool())).collect()).collect();
+            let (want_ap, _) = plain(&ap, &ap_in, want_master);
+            let r2 = all_ok(run_all(&mut parties, |p| run(p, &ap, &ap_in[p.me()]))).unwrap();
+            for r in &r2 {
+                for (got, want) in r.outputs.iter().zip(&want_ap) {
+                    if let Some(g) = got {
+                        assert_eq!(g, want, "application output, wrk17 = {wrk}");
+                    }
+                }
+            }
+            engines.push((r_open[0].outputs.clone(), r2[0].outputs.clone()));
+        }
+        assert_eq!(engines[0], engines[1]);
     }
 }

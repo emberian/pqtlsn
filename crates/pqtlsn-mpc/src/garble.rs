@@ -169,6 +169,12 @@ impl Party {
         if self.n() == 2 {
             return self.run_stage_2pc(stage, my_inputs);
         }
+        self.run_stage_multiparty(stage, my_inputs)
+    }
+
+    /// WRK17 multi-party authenticated garbling. It also runs with two parties, which the
+    /// differential test of [`crate::krrw`] uses as its reference.
+    pub(crate) fn run_stage_multiparty(&mut self, stage: &Stage, my_inputs: &[u8]) -> Result<StageResult> {
         let (me, n) = (self.me(), self.n());
         let w = n - 1;
         let c = &stage.circuit;
@@ -193,6 +199,7 @@ impl Party {
         let [ta, tb, tc] = self.take_triples(c.ands);
         let gate_base = self.pre.counter;
         self.pre.counter += c.ands as u64;
+        self.pre.evaluated_ands += c.ands as u64;
 
         // ---- Masks (everyone) and zero-labels (garblers) for every wire. ----
         let mut masks = AuthBits::zeros(n, me, nw);

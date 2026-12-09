@@ -54,11 +54,25 @@ pub const RHO: u32 = 40;
 const DOMAIN_LEAKY_AND: u32 = 0x4c41_4e44; // "LAND"
 const DOMAIN_KRRW_LAND: u32 = 0x4b4c_4e44; // "KLND"
 
-/// Bucket size for a batch of `triples` output triples.
+/// `log2` of the probability that a cheater who leaked `k` of the `n * b` leaky triples (each leak
+/// costing a factor 1/2) owns a whole bucket after the random partition into `n` buckets of `b`:
+/// `2^-k * n * C(k, b) / C(n b, b)` (union bound over the buckets).
+fn bucket_failure_log2(n: usize, b: usize, k: usize) -> f64 {
+    let log2_binom = |top: f64, r: usize| -> f64 { (0..r).map(|i| ((top - i as f64) / (i as f64 + 1.0)).log2()).sum() };
+    -(k as f64) + (n as f64).log2() + log2_binom(k as f64, b) - log2_binom((n * b) as f64, b)
+}
+
+/// Bucket size for a batch of `triples` output triples: the least `B` for which no number of
+/// leaks gives the cheater a fully leaked bucket with probability above `2^-RHO`. This is the
+/// "exact formula" behind Table 4 of Wang, Ranellucci, Katz, ePrint 2017/030 (`RHO = 40`: `B = 3`
+/// from about 280K triples, `B = 4` from 3.1K, `B = 5` from 320), which the bound reproduces
+/// (276,325, 3,044, 320); it replaces the coarser `ceil(RHO / log2 N) + 1`.
 #[must_use]
 pub fn bucket_size(triples: usize) -> usize {
-    let log_n = (usize::BITS - 1 - triples.max(2).leading_zeros()) as usize; // floor(log2 N)
-    (RHO as usize).div_ceil(log_n) + 1
+    let n = triples.max(2);
+    (2usize..)
+        .find(|&b| (b..b + 256).all(|k| bucket_failure_log2(n, b, k) <= -f64::from(RHO)))
+        .expect("some bucket size suffices")
 }
 
 impl Party {
@@ -331,6 +345,32 @@ impl Party {
         Ok(())
     }
 
+    /// COTs per peer that [`Self::ensure_triples`]`(count, batch)` would consume.
+    #[must_use]
+    pub fn cots_for_triples(&self, count: usize, batch: usize) -> usize {
+        let batch = batch.max(64);
+        let (mut have, mut need) = (self.pre.triples[0].len(), 0);
+        while have < count {
+            let b = (count - have).clamp(64, batch);
+            need += self.cots_for_abits(3 * b * bucket_size(b));
+            have += b;
+        }
+        need
+    }
+
+    /// All preprocessing of a session. With two parties the Ferret iterations for every triple
+    /// batch and for the pool of authenticated bits run first, pipelined in `2c + 1` rounds (the
+    /// unused COTs cost 33 bytes each per peer). With more parties the pools would grow with the
+    /// number of peers, so iterations run as each batch needs them.
+    pub fn preprocess(&mut self, triples: usize, abits: usize, batch: usize) -> Result<()> {
+        if self.n() == 2 {
+            let need = self.cots_for_triples(triples, batch) + self.cots_for_pool(abits);
+            self.refill_cots(need)?;
+        }
+        self.ensure_triples(triples, batch)?;
+        self.ensure_abits(abits)
+    }
+
     /// Top the triple pool up to at least `count`, in batches of at most `batch` triples.
     pub fn ensure_triples(&mut self, count: usize, batch: usize) -> Result<()> {
         let batch = batch.max(64);
@@ -354,13 +394,18 @@ mod tests {
     use crate::abit::tests::check_shares;
     use crate::party::{all_ok, local_parties, run_all};
 
+    /// The thresholds of WRK17a Table 4 (rho = 40): 320 triples for B = 5, 3.1K for 4, 280K for 3.
     #[test]
     fn bucket_sizes() {
-        assert_eq!(bucket_size(1 << 10), 5);
-        assert_eq!(bucket_size(1 << 14), 4);
+        assert_eq!(bucket_size(319), 6);
+        assert_eq!(bucket_size(320), 5);
+        assert_eq!(bucket_size(3_043), 5);
+        assert_eq!(bucket_size(3_044), 4);
+        assert_eq!(bucket_size(276_324), 4);
+        assert_eq!(bucket_size(276_325), 3);
         assert_eq!(bucket_size(1 << 16), 4);
         assert_eq!(bucket_size(1 << 20), 3);
-        assert_eq!(bucket_size(100), 8);
+        assert!(bucket_size(64) >= 7);
     }
 
     #[test]
