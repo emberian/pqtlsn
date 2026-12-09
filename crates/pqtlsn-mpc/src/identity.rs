@@ -34,8 +34,9 @@ pub trait Identity: Send + Sync {
     }
 
     /// A Jorts Everyday80 signature releasing this seat's share ([`SeatRelease::digest`]) for the
-    /// statement `message`, whose digest `rel` names; refused by a seat without such a key.
-    fn release_jorts(&self, _message: &[u8], _rel: &SeatRelease) -> Result<Vec<u8>> {
+    /// statement `message`, whose digest `rel` names, for the request as claimed at `claim_slot`
+    /// (an out-of-process signer reads the claim itself); refused by a seat without such a key.
+    fn release_jorts(&self, _message: &[u8], _rel: &SeatRelease, _claim_slot: u64) -> Result<Vec<u8>> {
         Err(MpcError::Refused("this seat holds no Jorts key"))
     }
 }
@@ -83,14 +84,17 @@ impl Identity for SeatIdentity {
         self.jorts.as_ref().map(JortsSeat::public_key)
     }
 
-    fn release_jorts(&self, _message: &[u8], rel: &SeatRelease) -> Result<Vec<u8>> {
-        self.jorts.as_ref().ok_or(MpcError::Refused("this seat holds no Jorts key"))?.release(rel)
+    fn release_jorts(&self, _message: &[u8], rel: &SeatRelease, claim_slot: u64) -> Result<Vec<u8>> {
+        self.jorts.as_ref().ok_or(MpcError::Refused("this seat holds no Jorts key"))?.release(rel, claim_slot)
     }
 }
 
 /// A Jorts Everyday80 key ([`pqtlsn_crypto::jorts`]) with the journal that keeps it sound. The key
-/// signs releases ([`SeatRelease`]): one per request account, ever, and each of its `2^10` leaves
-/// once, in order. Before a signature leaves this process the journal holds it, synced (plan
+/// signs releases ([`SeatRelease`]): one per request account and claim (a request address closed
+/// and created again is claimed at another slot, and is another request: sol-review-3 L5), and
+/// each of its `2^10` leaves once, in order. The journal is named by the public key, beside the
+/// seed ([`JortsSeat::beside`]), and its first line names the key, so every process that holds the
+/// seed finds the one journal (sol-review-3 L2). Before a signature leaves this process the journal holds it, synced (plan
 /// attacks A5 and A14; coordinator #9752): a second release for an account is refused, and the same
 /// release asked again (a seat retrying a post that did not land) gets the very signature
 /// journaled, so a retry never spends a leaf. The journal is read back at start, and a journal it
@@ -103,9 +107,11 @@ pub struct JortsSeat {
 
 struct JortsState {
     next_leaf: u32,
-    /// Per request account: the release digest signed and its signature (none for an account a
-    /// former version of this journal bound by a statement signature).
-    by_account: HashMap<[u8; 32], ([u8; 32], Option<Vec<u8>>)>,
+    /// Per request account and claim slot: the release digest signed and its signature.
+    by_claim: HashMap<([u8; 32], u64), ([u8; 32], Vec<u8>)>,
+    /// Accounts a former version of the journal bound for every claim (lines without a claim
+    /// slot): the release digest and its signature (none for a statement signature's leaf).
+    legacy: HashMap<[u8; 32], ([u8; 32], Option<Vec<u8>>)>,
     journal: Option<std::fs::File>,
 }
 
@@ -135,33 +141,69 @@ fn hex(b: &[u8]) -> String {
 }
 
 impl JortsSeat {
-    /// `key` with the journal at `journal`: lines `release <leaf> <request account> <digest>
-    /// <signature>` (hex), and `leaf <n> <account> <digest>` from journals of the former
-    /// statement-signing key, whose leaves stay spent and whose accounts stay bound. The file is
-    /// locked exclusively until this value is dropped.
+    /// `key` with the journal at `journal`: a first line `key <public key>`, then lines
+    /// `release <leaf> <request account> <claim slot> <digest> <signature>` (hex, the slot
+    /// decimal); `release <leaf> <account> <digest> <signature>` and `leaf <n> <account> <digest>`
+    /// from former versions, whose leaves stay spent and whose accounts stay bound for every
+    /// claim. A journal that names another key, or none, is refused. The file is locked
+    /// exclusively until this value is dropped.
     pub fn new(key: JortsKey, journal: Option<&Path>) -> std::io::Result<Self> {
         let bad = |what: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("Jorts journal: {what}"));
-        let mut st = JortsState { next_leaf: 0, by_account: HashMap::new(), journal: None };
+        let mut st = JortsState { next_leaf: 0, by_claim: HashMap::new(), legacy: HashMap::new(), journal: None };
         if let Some(p) = journal {
-            let f = std::fs::OpenOptions::new().create(true).read(true).append(true).open(p)?;
+            let mut f = std::fs::OpenOptions::new().create(true).read(true).append(true).open(p)?;
             f.try_lock().map_err(|_| std::io::Error::new(std::io::ErrorKind::WouldBlock, "Jorts journal: held by another process"))?;
             let text = std::fs::read_to_string(p)?;
-            for line in text.lines().filter(|l| !l.is_empty()) {
+            let header = format!("key {}", hex(&key.public_key()));
+            let mut lines = text.lines().filter(|l| !l.is_empty());
+            match lines.next() {
+                None => writeln!(f, "{header}").and_then(|()| f.sync_data())?,
+                Some(first) if first == header => {}
+                Some(first) if first.starts_with("key ") => return Err(bad("the journal of another key")),
+                Some(_) => return Err(bad("no key line")),
+            }
+            for line in lines {
                 let f: Vec<&str> = line.split(' ').collect();
-                let (n, acct, digest, sig) = match f[..] {
-                    ["release", n, acct, digest, sig] => {
-                        (n, acct, digest, Some(unhex(sig).filter(|s| s.len() == jorts::SIG_LEN).ok_or_else(|| bad("signature"))?))
+                let sig_of = |s: &str| unhex(s).filter(|s| s.len() == jorts::SIG_LEN).ok_or_else(|| bad("signature"));
+                let (n, acct, claim, digest, sig) = match f[..] {
+                    ["release", n, acct, claim, digest, sig] => {
+                        (n, acct, Some(claim.parse::<u64>().map_err(|_| bad("claim slot"))?), digest, Some(sig_of(sig)?))
                     }
-                    ["leaf", n, acct, digest] => (n, acct, digest, None),
+                    ["release", n, acct, digest, sig] => (n, acct, None, digest, Some(sig_of(sig)?)),
+                    ["leaf", n, acct, digest] => (n, acct, None, digest, None),
                     _ => return Err(bad("unreadable line")),
                 };
                 let n: u32 = n.parse().map_err(|_| bad("leaf"))?;
                 st.next_leaf = st.next_leaf.max(n + 1);
-                st.by_account.insert(unhex32(acct).ok_or_else(|| bad("account"))?, (unhex32(digest).ok_or_else(|| bad("digest"))?, sig));
+                let (acct, digest) = (unhex32(acct).ok_or_else(|| bad("account"))?, unhex32(digest).ok_or_else(|| bad("digest"))?);
+                match (claim, sig) {
+                    (Some(c), Some(s)) => {
+                        st.by_claim.insert((acct, c), (digest, s));
+                    }
+                    (_, sig) => {
+                        st.legacy.insert(acct, (digest, sig));
+                    }
+                }
             }
             st.journal = Some(f);
         }
         Ok(Self { key, state: Mutex::new(st) })
+    }
+
+    /// The journal of the key `pk` held with its seed at `seed_file`: `jorts-<first 16 bytes of
+    /// the public key, hex>.journal` in the seed's directory, the one file for every process that
+    /// holds the seed.
+    #[must_use]
+    pub fn journal_path(seed_file: &Path, pk: &[u8; jorts::PK_LEN]) -> std::path::PathBuf {
+        seed_file.parent().unwrap_or_else(|| Path::new(".")).join(format!("jorts-{}.journal", hex(&pk[..16])))
+    }
+
+    /// The key of `seed` ([`jorts_key_from_seed`]), read from `seed_file`, with its journal at
+    /// [`JortsSeat::journal_path`].
+    pub fn beside(seed: &[u8; 32], seed_file: &Path) -> std::io::Result<Self> {
+        let key = jorts_key_from_seed(seed);
+        let path = Self::journal_path(seed_file, &key.public_key());
+        Self::new(key, Some(&path))
     }
 
     /// The key of a 32-byte seed ([`jorts_key_from_seed`]) with its journal: how a seat's
@@ -181,15 +223,21 @@ impl JortsSeat {
         self.state.lock().map_or(0, |s| jorts::LEAVES as u32 - s.next_leaf.min(jorts::LEAVES as u32))
     }
 
-    /// Sign `rel` with the next leaf, journaled first; the journaled signature again for the same
-    /// release; refused for any other release for the same request account, and when every leaf
-    /// but the last, which [`JortsSeat::rotate`] keeps for the rotation, is spent.
-    pub fn release(&self, rel: &SeatRelease) -> Result<Vec<u8>> {
+    /// Sign `rel` for the request as claimed at `claim_slot` with the next leaf, journaled first;
+    /// the journaled signature again for the same release; refused for any other release for the
+    /// same request and claim, and when every leaf but the last, which [`JortsSeat::rotate`] keeps
+    /// for the rotation, is spent.
+    pub fn release(&self, rel: &SeatRelease, claim_slot: u64) -> Result<Vec<u8>> {
         let digest = rel.digest(&pqtlsn_crypto::keccak::Keccak256);
         let mut st = self.state.lock().map_err(|_| MpcError::Protocol("Jorts state"))?;
-        match st.by_account.get(&rel.request) {
+        match st.legacy.get(&rel.request) {
             Some((d, Some(sig))) if *d == digest => return Ok(sig.clone()),
             Some(_) => return Err(MpcError::Refused("this seat already released for this request account")),
+            None => {}
+        }
+        match st.by_claim.get(&(rel.request, claim_slot)) {
+            Some((d, sig)) if *d == digest => return Ok(sig.clone()),
+            Some(_) => return Err(MpcError::Refused("this seat already released for this request")),
             None => {}
         }
         let leaf = st.next_leaf;
@@ -201,12 +249,12 @@ impl JortsSeat {
         Prg::from_os().fill(&mut salt);
         let sig = self.key.sign(leaf, &digest, &salt).map(|s| s.to_vec()).ok_or(MpcError::Protocol("Jorts signing"))?;
         if let Some(f) = st.journal.as_mut() {
-            writeln!(f, "release {leaf} {} {} {}", hex(&rel.request), hex(&digest), hex(&sig))
+            writeln!(f, "release {leaf} {} {claim_slot} {} {}", hex(&rel.request), hex(&digest), hex(&sig))
                 .and_then(|()| f.sync_data())
                 .map_err(|_| MpcError::Protocol("Jorts journal"))?;
         }
         st.next_leaf = leaf + 1;
-        st.by_account.insert(rel.request, (digest, Some(sig.clone())));
+        st.by_claim.insert((rel.request, claim_slot), (digest, sig.clone()));
         Ok(sig)
     }
 
@@ -269,23 +317,56 @@ mod tests {
         let seat = JortsSeat::new(key(), Some(&path)).unwrap();
         let pk = seat.public_key();
         let (a, b, c) = (rel(1, 1), rel(1, 2), rel(2, 1));
-        let sa = seat.release(&a).unwrap();
+        let sa = seat.release(&a, 7).unwrap();
         assert_eq!(verify(&pk, &a, &sa), Some(0));
         // Another commitment for the same request account: refused.
-        assert!(seat.release(&b).is_err());
+        assert!(seat.release(&b, 7).is_err());
         // The same release again: the very signature, no leaf spent; another account: the next leaf.
-        assert_eq!(seat.release(&a).unwrap(), sa);
-        assert_eq!(verify(&pk, &c, &seat.release(&c).unwrap()), Some(1));
+        assert_eq!(seat.release(&a, 7).unwrap(), sa);
+        assert_eq!(verify(&pk, &c, &seat.release(&c, 7).unwrap()), Some(1));
         // Two processes never hold one journal.
         assert!(JortsSeat::new(key(), Some(&path)).is_err(), "the journal is locked");
         drop(seat);
         // Restarted from the journal: leaves 0 and 1 spent, both accounts bound, the signature kept.
         let seat = JortsSeat::new(key(), Some(&path)).unwrap();
         assert_eq!(seat.remaining(), 1024 - 2);
-        assert!(seat.release(&b).is_err());
-        assert_eq!(seat.release(&a).unwrap(), sa);
-        assert_eq!(verify(&pk, &rel(3, 1), &seat.release(&rel(3, 1)).unwrap()), Some(2));
+        assert!(seat.release(&b, 7).is_err());
+        assert_eq!(seat.release(&a, 7).unwrap(), sa);
+        assert_eq!(verify(&pk, &rel(3, 1), &seat.release(&rel(3, 1), 7).unwrap()), Some(2));
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// sol-review-3 L5 and L2: a request address closed and created again (another claim) gets a
+    /// release of its own, the same claim does not; the journal is named by the key beside its
+    /// seed, and a journal of another key, or of no key, is refused.
+    #[test]
+    fn the_journal_is_the_keys_and_binds_a_request_per_claim() {
+        let dir = std::env::temp_dir().join(format!("pqtlsn-jorts-beside-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let seed_file = dir.join("seat.seed");
+        let seat = JortsSeat::beside(&[7; 32], &seed_file).unwrap();
+        let path = JortsSeat::journal_path(&seed_file, &seat.public_key());
+        assert!(path.exists() && path.starts_with(&dir));
+        let (a, b) = (rel(1, 1), rel(1, 2));
+        let sa = seat.release(&a, 7).unwrap();
+        assert!(seat.release(&b, 7).is_err(), "the same request and claim, another commitment");
+        assert!(seat.release(&b, 8).is_ok(), "the address created and claimed again");
+        assert_eq!(seat.release(&a, 7).unwrap(), sa);
+        // Every process that holds the seed finds this journal, locked.
+        assert!(JortsSeat::beside(&[7; 32], &seed_file).is_err(), "held by this process");
+        drop(seat);
+        let seat = JortsSeat::beside(&[7; 32], &seed_file).unwrap();
+        assert_eq!(seat.release(&a, 7).unwrap(), sa);
+        assert!(seat.release(&b, 7).is_err());
+        drop(seat);
+        // Another key's journal, or one without a key line, is refused.
+        let other = JortsKey::generate([5; 32], [6; jorts::N]);
+        assert!(JortsSeat::new(other, Some(&path)).is_err(), "the journal of another key");
+        let bare = dir.join("bare.journal");
+        std::fs::write(&bare, format!("leaf 5 {} {}\n", hex(&[1; 32]), hex(&[9; 32]))).unwrap();
+        assert!(JortsSeat::new(JortsKey::generate([5; 32], [6; jorts::N]), Some(&bare)).is_err(), "no key line");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// sol-review-2 G3(a): a journal that cannot be read entirely is an error, never a fresh key.
@@ -294,19 +375,44 @@ mod tests {
         let key = || JortsKey::generate([5; 32], [6; jorts::N]);
         let path = journal("bad");
         let seat = JortsSeat::new(key(), Some(&path)).unwrap();
-        seat.release(&rel(1, 1)).unwrap();
+        seat.release(&rel(1, 1), 7).unwrap();
         drop(seat);
         let mut bytes = std::fs::read(&path).unwrap();
         bytes.extend_from_slice(b"\xff\n");
         std::fs::write(&path, &bytes).unwrap();
         assert!(JortsSeat::new(key(), Some(&path)).is_err(), "a non-UTF-8 byte");
-        std::fs::write(&path, b"leaf 5 zz zz\n").unwrap();
+        let head = format!("key {}\n", hex(&key().public_key()));
+        std::fs::write(&path, format!("{head}leaf 5 zz zz\n")).unwrap();
         assert!(JortsSeat::new(key(), Some(&path)).is_err(), "a malformed line");
         // A journal of the former statement-signing key: its leaves stay spent, its accounts bound.
-        std::fs::write(&path, format!("leaf 5 {} {}\n", hex(&[1; 32]), hex(&[9; 32]))).unwrap();
+        std::fs::write(&path, format!("{head}leaf 5 {} {}\n", hex(&[1; 32]), hex(&[9; 32]))).unwrap();
         let seat = JortsSeat::new(key(), Some(&path)).unwrap();
         assert_eq!(seat.remaining(), 1024 - 6);
-        assert!(seat.release(&rel(1, 1)).is_err());
+        assert!(seat.release(&rel(1, 1), 7).is_err());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// The last leaf is the rotation's: releases stop one short of it, the rotation signs with it
+    /// (over `ix::Rotation::digest`, as the program checks), and nothing signs after it.
+    #[test]
+    fn the_last_leaf_is_kept_for_the_rotation() {
+        let key = || JortsKey::generate([5; 32], [6; jorts::N]);
+        let path = journal("rotate");
+        std::fs::write(&path, format!("key {}\nleaf 1022 {} {}\n", hex(&key().public_key()), hex(&[9; 32]), hex(&[9; 32]))).unwrap();
+        let seat = JortsSeat::new(key(), Some(&path)).unwrap();
+        assert!(seat.release(&rel(1, 1), 7).is_err(), "leaf 1023 is not a release's");
+        let rotation = pqtlsn_sol_wire::ix::Rotation {
+            program_id: [1; 32],
+            seat_set: [2; 32],
+            seat: 0,
+            epoch: 0,
+            new_pk_seed: [3; 20],
+            new_pk_root: [4; 20],
+            new_expiry: 99,
+        };
+        let sig = seat.rotate(&rotation).unwrap();
+        assert_eq!(jorts::verify(&Keccak256, &seat.public_key(), &rotation.digest(&Keccak256), sig.as_slice().try_into().unwrap()), Some(1023));
+        assert!(seat.rotate(&rotation).is_err(), "every leaf spent");
         let _ = std::fs::remove_file(&path);
     }
 }

@@ -109,16 +109,26 @@ fn put(out: &mut [u8], at: &mut usize, b: &[u8]) -> Option<()> {
     Some(())
 }
 
-/// [`COMMIT`] data: `1 + 474 + 32 + 4` bytes.
-pub const COMMIT_LEN: usize = 1 + STATEMENT_LEN + 32 + 4;
+/// [`COMMIT`] data: `1 + 506 + 32 + 4 + 32 + 32` bytes: the statement, the response commitment,
+/// the record count, and the prover's pad with the salt that open the statement's pad commitment.
+pub const COMMIT_LEN: usize = 1 + STATEMENT_LEN + 32 + 4 + 64;
 
 #[must_use]
-pub fn commit(out: &mut [u8], statement: &[u8; STATEMENT_LEN], resp_commit: &[u8; 32], n_records: u32) -> Option<usize> {
+pub fn commit(
+    out: &mut [u8],
+    statement: &[u8; STATEMENT_LEN],
+    resp_commit: &[u8; 32],
+    n_records: u32,
+    pad: &[u8; 32],
+    salt: &[u8; 32],
+) -> Option<usize> {
     let mut at = 0;
     put(out, &mut at, &[COMMIT])?;
     put(out, &mut at, statement)?;
     put(out, &mut at, resp_commit)?;
     put(out, &mut at, &n_records.to_le_bytes())?;
+    put(out, &mut at, pad)?;
+    put(out, &mut at, salt)?;
     Some(at)
 }
 

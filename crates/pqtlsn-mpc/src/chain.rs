@@ -5,8 +5,9 @@
 //! program opens it itself from the revealed secret.
 //!
 //! A seat reads the chain through [`ChainView`]: tests use [`FakeChain`]; a daemon uses
-//! [`RpcChain`], a JSON-RPC client of a validator the seat's operator chooses. A seat trusts only
-//! that validator's answer for "finalized" (plan attack A9), so a fault needs `t` seats deceived.
+//! [`RpcChain`], a JSON-RPC client of at least two endpoints the seat's operator chooses (each a
+//! validator on its own host or HTTPS), which must agree on every finalized read (plan attack A9,
+//! sol-review-3 L1), so a fault needs `t` seats deceived by every source they read.
 //!
 //! What a seat requires, and which attack of the plan each check answers:
 //!
@@ -62,10 +63,18 @@ pub trait ChainView: Send + Sync {
 }
 
 /// How the prover gets its commitment on-chain: post `Commit { statement, resp_commit,
-/// n_records }` as the submitter (`resp_commit` is [`crate::quorum::response_commitment`] of
-/// `records`, the response as received), and return once it is finalized.
+/// n_records, pad, salt }` as the submitter (`resp_commit` is
+/// [`crate::quorum::response_commitment`] of `records`, the response as received; `pad` and
+/// `salt` open the statement's [`crate::quorum::pad_commitment`]), and return once it is finalized.
 pub trait Committer: Send + Sync {
-    fn commit(&self, statement: &[u8; pqtlsn_sol_wire::statement::STATEMENT_LEN], resp_commit: &[u8; 32], records: &[Vec<u8>]) -> Result<()>;
+    fn commit(
+        &self,
+        statement: &[u8; pqtlsn_sol_wire::statement::STATEMENT_LEN],
+        resp_commit: &[u8; 32],
+        records: &[Vec<u8>],
+        pad: &[u8; 32],
+        salt: &[u8; 32],
+    ) -> Result<()>;
 }
 
 /// How a seat posts its release: `Release { seat, share, sig }` for request account `request`,
@@ -298,11 +307,18 @@ impl FakeChain {
     /// Write a commitment for `address` as the program's `Commit` would, if `poster` is its
     /// submitter, it is still claimed and its deadline has not passed; finalized unless [`FakeChain::never_finalize`].
     pub fn post(&self, address: &[u8; 32], poster: &[u8; 32], digest: &[u8; 32]) -> bool {
-        self.post_commitment(address, poster, digest, &[0; 32], 1)
+        self.post_commitment(address, poster, digest, &[0; 32], 1, &[0; 32])
+    }
+
+    /// The pad a commitment for `address` carried.
+    pub fn pad(&self, address: &[u8; 32]) -> Option<[u8; 32]> {
+        let accounts = self.accounts.lock().unwrap();
+        let b = accounts.get(address)?;
+        (b[request::STATE] != request::CLAIMED).then(|| b[request::PAD..request::PAD + 32].try_into().unwrap())
     }
 
     /// [`FakeChain::post`] with the response commitment and record count.
-    pub fn post_commitment(&self, address: &[u8; 32], poster: &[u8; 32], digest: &[u8; 32], resp: &[u8; 32], n_records: u32) -> bool {
+    pub fn post_commitment(&self, address: &[u8; 32], poster: &[u8; 32], digest: &[u8; 32], resp: &[u8; 32], n_records: u32, pad: &[u8; 32]) -> bool {
         let mut accounts = self.accounts.lock().unwrap();
         let Some(b) = accounts.get_mut(address) else { return false };
         let slot = *self.slot.lock().unwrap();
@@ -318,6 +334,7 @@ impl FakeChain {
             b[request::RESP_COMMIT..request::RESP_COMMIT + 32].copy_from_slice(resp);
             b[request::N_RECORDS..request::N_RECORDS + 4].copy_from_slice(&n_records.to_le_bytes());
             b[request::COMMIT_SLOT..request::COMMIT_SLOT + 8].copy_from_slice(&slot.to_le_bytes());
+            b[request::PAD..request::PAD + 32].copy_from_slice(pad);
         }
         true
     }
@@ -348,11 +365,22 @@ impl ChainView for FakeChain {
 }
 
 impl Committer for FakeChain {
-    fn commit(&self, statement: &[u8; pqtlsn_sol_wire::statement::STATEMENT_LEN], resp: &[u8; 32], records: &[Vec<u8>]) -> Result<()> {
+    fn commit(
+        &self,
+        statement: &[u8; pqtlsn_sol_wire::statement::STATEMENT_LEN],
+        resp: &[u8; 32],
+        records: &[Vec<u8>],
+        pad: &[u8; 32],
+        salt: &[u8; 32],
+    ) -> Result<()> {
         use pqtlsn_sol_wire::Keccak;
         let w = pqtlsn_sol_wire::statement::Statement::from_bytes(statement).map_err(|_| MpcError::Malformed("statement"))?;
+        // As the program: a pad that does not open the statement's commitment is refused.
+        if crate::quorum::pad_commitment(pad, salt) != w.pad_commit {
+            return Err(MpcError::Refused("the program refused the pad"));
+        }
         let poster = *self.poster.lock().unwrap();
-        if self.post_commitment(&w.request_account, &poster, &pqtlsn_crypto::keccak::Keccak256.hash(statement), resp, records.len() as u32) {
+        if self.post_commitment(&w.request_account, &poster, &pqtlsn_crypto::keccak::Keccak256.hash(statement), resp, records.len() as u32, pad) {
             Ok(())
         } else {
             Err(MpcError::Refused("the program refused the commitment"))
@@ -396,31 +424,75 @@ impl Releaser for FakeChain {
     }
 }
 
-/// A [`ChainView`] over a validator's JSON-RPC (`getAccountInfo` and `getSlot` at `finalized`),
-/// plain HTTP to an address the seat's operator chooses (its own validator, typically on the same
-/// host). Account addresses are base58, account data base64, both decoded here.
-pub struct RpcChain {
-    pub cluster: Cluster,
-    /// `host:port` of the validator's RPC.
-    pub endpoint: String,
+/// One JSON-RPC endpoint a seat reads: plain HTTP to a loopback address (a validator on the seat's
+/// own host), or HTTPS (`https://host[:port][/path]`) through pqtlsn's own TLS 1.3 client
+/// ([`crate::clear::ClearEngine`]: `X25519MLKEM768`, `TLS_CHACHA20_POLY1305_SHA256`, the
+/// certificate checked under the Mozilla roots). Plain HTTP to anything else is refused: any
+/// party on the path would be a lying RPC (sol-review-3 L1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Endpoint {
+    /// `host:port` with `host` one of `127.0.0.1`, `[::1]`, `localhost`.
+    Loopback(String),
+    Https {
+        host: String,
+        port: u16,
+        path: String,
+    },
 }
 
-impl RpcChain {
+impl Endpoint {
+    /// `https://host[:port][/path]`, or a loopback `host:port` (optionally `http://`).
+    pub fn parse(s: &str) -> Result<Self> {
+        let bad = MpcError::Refused("an RPC endpoint is https://host[:port][/path] or a loopback host:port");
+        if let Some(rest) = s.strip_prefix("https://") {
+            let (authority, path) = rest.split_once('/').map_or((rest, "/".to_string()), |(a, p)| (a, format!("/{p}")));
+            let (host, port) = match authority.rsplit_once(':') {
+                Some((h, p)) => (h, p.parse().map_err(|_| bad)?),
+                None => (authority, 443),
+            };
+            if host.is_empty() {
+                return Err(MpcError::Refused("an RPC endpoint names no host"));
+            }
+            return Ok(Self::Https { host: host.to_string(), port, path });
+        }
+        let rest = s.strip_prefix("http://").unwrap_or(s).trim_end_matches('/');
+        let host = rest.rsplit_once(':').map(|(h, _)| h).ok_or(bad)?;
+        if !matches!(host, "127.0.0.1" | "[::1]" | "localhost") {
+            return Err(MpcError::Refused("plain HTTP is for a validator on this host only; use https:// for any other RPC"));
+        }
+        Ok(Self::Loopback(rest.to_string()))
+    }
+
     fn call(&self, body: &str) -> Result<String> {
-        use std::io::{Read, Write};
-        let io = |_| MpcError::Protocol("validator RPC");
-        let mut s = std::net::TcpStream::connect(&self.endpoint).map_err(io)?;
-        s.set_read_timeout(Some(Duration::from_secs(20))).map_err(io)?;
-        let req = format!(
-            "POST / HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            self.endpoint,
-            body.len(),
-            body
-        );
-        s.write_all(req.as_bytes()).map_err(io)?;
-        let mut out = Vec::new();
-        s.read_to_end(&mut out).map_err(io)?;
-        let text = String::from_utf8(out).map_err(|_| MpcError::Malformed("validator RPC response"))?;
+        let text = match self {
+            Self::Loopback(addr) => {
+                use std::io::{Read, Write};
+                let io = |_| MpcError::Protocol("validator RPC");
+                let mut s = std::net::TcpStream::connect(addr).map_err(io)?;
+                s.set_read_timeout(Some(Duration::from_secs(20))).map_err(io)?;
+                let req = format!(
+                    "POST / HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                s.write_all(req.as_bytes()).map_err(io)?;
+                let mut out = Vec::new();
+                s.read_to_end(&mut out).map_err(io)?;
+                out
+            }
+            Self::Https { host, port, path } => {
+                use pqtlsn_crypto::tls13::{CipherSuite, NamedGroup};
+                let io = |_| MpcError::Protocol("validator RPC");
+                let headers = [("Content-Type".to_string(), "application/json".to_string())];
+                let request = pqtlsn_tls::http::build_post_request(host, path, &headers, body.as_bytes())
+                    .map_err(|_| MpcError::Refused("the RPC request is outside the HTTP grammar"))?;
+                let policy = pqtlsn_tls::flight::FlightPolicy::web(host.as_str(), crate::quorum::unix_now());
+                let mut engine = crate::clear::ClearEngine::new(NamedGroup::X25519MlKem768, CipherSuite::ChaCha20Poly1305Sha256, policy);
+                let mut stream = std::net::TcpStream::connect((host.as_str(), *port)).map_err(io)?;
+                stream.set_read_timeout(Some(Duration::from_secs(20))).map_err(io)?;
+                crate::notarize::notarize(&mut engine, &mut stream, host, &request, &[], crate::notarize::Timing::default())?.response_plaintext
+            }
+        };
+        let text = String::from_utf8(text).map_err(|_| MpcError::Malformed("validator RPC response"))?;
         let (head, body) = text.split_once("\r\n\r\n").ok_or(MpcError::Malformed("validator RPC response"))?;
         if !head.starts_with("HTTP/1.1 200") {
             return Err(MpcError::Protocol("validator RPC status"));
@@ -430,6 +502,80 @@ impl RpcChain {
         }
         Ok(body.to_string())
     }
+}
+
+/// A [`ChainView`] over validators' JSON-RPC (`getAccountInfo` and `getSlot` at `finalized`): at
+/// least two distinct [`Endpoint`]s the seat's operator chooses, every account read the same from
+/// all of them, so one lying or intercepted RPC cannot make a seat sign and journal a release for
+/// a commitment that is not the chain's (sol-review-3 L1; plan attack A9). Account addresses are
+/// base58, account data base64, both decoded here.
+pub struct RpcChain {
+    pub cluster: Cluster,
+    endpoints: Vec<Endpoint>,
+}
+
+/// Rounds an [`RpcChain`] read is retried while its endpoints disagree (they may be a slot or two
+/// apart at finalized commitment), 400 ms apart.
+pub const AGREE_TRIES: usize = 6;
+
+impl RpcChain {
+    /// At least two distinct endpoints ([`Endpoint::parse`]).
+    pub fn new(cluster: Cluster, endpoints: &[&str]) -> Result<Self> {
+        let endpoints = endpoints.iter().map(|e| Endpoint::parse(e.trim())).collect::<Result<Vec<_>>>()?;
+        if endpoints.len() < 2 || (1..endpoints.len()).any(|i| endpoints[..i].contains(&endpoints[i])) {
+            return Err(MpcError::Refused("a seat reads the chain from at least two distinct RPC endpoints"));
+        }
+        Ok(Self { cluster, endpoints })
+    }
+
+    #[must_use]
+    pub fn endpoints(&self) -> &[Endpoint] {
+        &self.endpoints
+    }
+
+    /// `read` from every endpoint until all give the same value.
+    fn agree<T: PartialEq>(&self, read: impl Fn(&Endpoint) -> Result<T>) -> Result<T> {
+        for round in 0..AGREE_TRIES {
+            let mut got = self.endpoints.iter().map(&read).collect::<Result<Vec<T>>>()?;
+            if got.windows(2).all(|w| w[0] == w[1]) {
+                return Ok(got.swap_remove(0));
+            }
+            if round + 1 < AGREE_TRIES {
+                std::thread::sleep(Duration::from_millis(400));
+            }
+        }
+        Err(MpcError::Refused("the RPC endpoints disagree about the finalized chain"))
+    }
+}
+
+/// `SlotHashes` data with the entries every one of `all` holds, newest first; `None` if one is
+/// malformed, they share no slot, or two give one slot different hashes.
+fn common_slot_hashes(all: &[Vec<u8>]) -> Option<Vec<u8>> {
+    use pqtlsn_sol_wire::slots::entries;
+    let first: Vec<(u64, [u8; 32])> = entries(all.first()?)?.collect();
+    let mut keep = Vec::new();
+    for (slot, hash) in first {
+        let mut everywhere = true;
+        for other in &all[1..] {
+            match entries(other)?.find(|(s, _)| *s == slot) {
+                Some((_, h)) if h != hash => return None,
+                Some(_) => {}
+                None => everywhere = false,
+            }
+        }
+        if everywhere {
+            keep.push((slot, hash));
+        }
+    }
+    if keep.is_empty() {
+        return None;
+    }
+    let mut out = (keep.len() as u64).to_le_bytes().to_vec();
+    for (slot, hash) in keep {
+        out.extend_from_slice(&slot.to_le_bytes());
+        out.extend_from_slice(&hash);
+    }
+    Some(out)
 }
 
 fn dechunk(mut b: &str) -> Option<String> {
@@ -461,7 +607,7 @@ fn json_field<'a>(json: &'a str, key: &str) -> Option<&'a str> {
 const SYSVAR_OWNER: [u8; 32] =
     [6, 167, 213, 23, 24, 117, 247, 41, 199, 61, 147, 64, 143, 33, 97, 32, 6, 126, 216, 140, 118, 224, 140, 40, 127, 193, 148, 96, 0, 0, 0, 0];
 
-impl RpcChain {
+impl Endpoint {
     /// The data of `address` at finalized commitment if it exists and `owner` owns it.
     fn owned_by(&self, address: &[u8; 32], owner: &[u8; 32]) -> Result<Option<Vec<u8>>> {
         let body = format!(
@@ -482,12 +628,22 @@ impl RpcChain {
         base64_decode(&resp[i..i + end]).map(Some).ok_or(MpcError::Malformed("validator RPC base64"))
     }
 
-    /// The genesis hash the validator reports (`getGenesisHash`), for an operator that names
-    /// only the validator. A seat that must not trust its RPC for the cluster pins it instead.
-    pub fn genesis_hash(endpoint: &str) -> Result<[u8; 32]> {
-        let probe = Self { cluster: Cluster::default(), endpoint: endpoint.to_string() };
-        let resp = probe.call(r#"{"jsonrpc":"2.0","id":1,"method":"getGenesisHash"}"#)?;
+    fn finalized_slot(&self) -> Result<u64> {
+        let resp = self.call(r#"{"jsonrpc":"2.0","id":1,"method":"getSlot","params":[{"commitment":"finalized"}]}"#)?;
+        json_field(&resp, "result").and_then(|s| s.parse().ok()).ok_or(MpcError::Malformed("validator RPC slot"))
+    }
+
+    fn genesis_hash(&self) -> Result<[u8; 32]> {
+        let resp = self.call(r#"{"jsonrpc":"2.0","id":1,"method":"getGenesisHash"}"#)?;
         json_field(&resp, "result").and_then(base58_decode).and_then(|v| v.try_into().ok()).ok_or(MpcError::Malformed("validator RPC genesis hash"))
+    }
+}
+
+impl RpcChain {
+    /// The genesis hash every endpoint reports (`getGenesisHash`), for an operator that names only
+    /// the endpoints. A seat that must not trust its RPCs for the cluster pins it instead.
+    pub fn genesis_hash(endpoints: &[&str]) -> Result<[u8; 32]> {
+        Self::new(Cluster::default(), endpoints)?.agree(Endpoint::genesis_hash)
     }
 }
 
@@ -497,16 +653,26 @@ impl ChainView for RpcChain {
     }
 
     fn account(&self, address: &[u8; 32]) -> Result<Option<Vec<u8>>> {
-        self.owned_by(address, &self.cluster.program_id)
+        self.agree(|e| e.owned_by(address, &self.cluster.program_id))
     }
 
     fn slot_hashes(&self) -> Result<Vec<u8>> {
-        self.owned_by(&pqtlsn_sol_wire::slots::ID, &SYSVAR_OWNER)?.ok_or(MpcError::Malformed("validator RPC: no SlotHashes"))
+        // The newest entries move with each slot; what is read from them (one slot's hash) must
+        // be the same everywhere, so the endpoints agree on the hashes of the slots they share.
+        let all = self.endpoints.iter().map(|e| e.owned_by(&pqtlsn_sol_wire::slots::ID, &SYSVAR_OWNER)).collect::<Result<Vec<_>>>()?;
+        let all: Vec<Vec<u8>> = all.into_iter().map(|d| d.ok_or(MpcError::Malformed("validator RPC: no SlotHashes"))).collect::<Result<_>>()?;
+        common_slot_hashes(&all).ok_or(MpcError::Refused("the RPC endpoints disagree about a slot's hash"))
     }
 
+    /// The lowest finalized slot the endpoints report.
     fn finalized_slot(&self) -> Result<u64> {
-        let resp = self.call(r#"{"jsonrpc":"2.0","id":1,"method":"getSlot","params":[{"commitment":"finalized"}]}"#)?;
-        json_field(&resp, "result").and_then(|s| s.parse().ok()).ok_or(MpcError::Malformed("validator RPC slot"))
+        self.endpoints
+            .iter()
+            .map(Endpoint::finalized_slot)
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .min()
+            .ok_or(MpcError::Protocol("no RPC endpoint"))
     }
 }
 
@@ -579,6 +745,36 @@ fn base64_decode(s: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// sol-review-3 L1: plain HTTP only to this host, at least two distinct endpoints, and the
+    /// slot hashes the endpoints share must agree.
+    #[test]
+    fn rpc_endpoints_are_loopback_or_https_and_at_least_two() {
+        assert_eq!(Endpoint::parse("127.0.0.1:8899").unwrap(), Endpoint::Loopback("127.0.0.1:8899".into()));
+        assert_eq!(Endpoint::parse("http://localhost:8899/").unwrap(), Endpoint::Loopback("localhost:8899".into()));
+        assert_eq!(
+            Endpoint::parse("https://rpc.example.com/v1").unwrap(),
+            Endpoint::Https { host: "rpc.example.com".into(), port: 443, path: "/v1".into() }
+        );
+        assert!(Endpoint::parse("10.0.0.5:8899").is_err(), "plain HTTP off this host");
+        assert!(Endpoint::parse("http://rpc.example.com:8899").is_err());
+        let c = Cluster::default();
+        assert!(RpcChain::new(c, &["127.0.0.1:8899"]).is_err(), "one source");
+        assert!(RpcChain::new(c, &["127.0.0.1:8899", "127.0.0.1:8899"]).is_err(), "the same source twice");
+        assert!(RpcChain::new(c, &["127.0.0.1:8899", "https://rpc.example.com"]).is_ok());
+        let sh = |e: &[(u64, u8)]| {
+            let mut d = (e.len() as u64).to_le_bytes().to_vec();
+            for (s, h) in e {
+                d.extend_from_slice(&s.to_le_bytes());
+                d.extend_from_slice(&[*h; 32]);
+            }
+            d
+        };
+        let common = common_slot_hashes(&[sh(&[(12, 3), (11, 2), (10, 1)]), sh(&[(11, 2), (10, 1), (9, 0)])]).unwrap();
+        assert_eq!(common, sh(&[(11, 2), (10, 1)]));
+        assert_eq!(common_slot_hashes(&[sh(&[(11, 2), (10, 1)]), sh(&[(11, 7), (10, 1)])]), None, "a slot with two hashes");
+        assert_eq!(common_slot_hashes(&[sh(&[(11, 2)]), sh(&[(10, 1)])]), None, "nothing shared");
+    }
 
     #[test]
     fn base58_and_base64() {

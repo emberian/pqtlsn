@@ -87,7 +87,8 @@ struct SolArgs {
     /// submits the commitment.
     #[arg(long = "sol-request", requires_all = ["sol_rpc", "sol_program", "sol_session"])]
     sol_request: Option<String>,
-    /// The validator's JSON-RPC, `host:port` (plain HTTP), read at finalized commitment.
+    /// The JSON-RPC endpoints, comma-separated, at least two (`https://host[/path]`, or a validator
+    /// on this host as `127.0.0.1:port`), read at finalized commitment and required to agree.
     #[arg(long = "sol-rpc")]
     sol_rpc: Option<String>,
     /// The sol-pqtlsn program id (base58).
@@ -109,7 +110,8 @@ struct SolArgs {
     #[arg(long = "sol-timeout", default_value_t = 300)]
     sol_timeout: u64,
     /// Seats run in this process: each seat's Jorts seed file (64 hex digits), in seat order; the
-    /// leaf journal is `<file>.journal`. Their public keys (`notary-key --jorts`) are the seat set's.
+    /// leaf journal is the key's, beside its seed (`jorts-<key>.journal`). Their public keys
+    /// (`notary-key --jorts`) are the seat set's.
     #[arg(long = "sol-seat-jorts-seed")]
     sol_seat_jorts_seed: Vec<String>,
     /// Seats run in this process: the Solana key (base58) owning each one's seat in the request's
@@ -141,14 +143,16 @@ fn b58_32(what: &str, s: &str) -> Result<[u8; 32], String> {
 }
 
 /// The cluster a chain-ordered party watches: the program and the genesis hash, given or asked of
-/// the validator at `rpc`.
+/// the endpoints in `rpc` (comma-separated, at least two: `https://host[/path]` or a validator on
+/// this host as `127.0.0.1:port`; every read must agree across them).
 fn chain_view(rpc: &str, program: &str, genesis: Option<&str>) -> Result<pqtlsn_mpc::chain::RpcChain, String> {
+    let endpoints: Vec<&str> = rpc.split(',').map(str::trim).filter(|e| !e.is_empty()).collect();
     let genesis = match genesis {
         Some(g) => b58_32("genesis", g)?,
-        None => pqtlsn_mpc::chain::RpcChain::genesis_hash(rpc).map_err(|e| format!("{rpc}: {e}"))?,
+        None => pqtlsn_mpc::chain::RpcChain::genesis_hash(&endpoints).map_err(|e| format!("{rpc}: {e}"))?,
     };
     let cluster = pqtlsn_mpc::chain::Cluster { program_id: b58_32("program", program)?, genesis };
-    Ok(pqtlsn_mpc::chain::RpcChain { cluster, endpoint: rpc.to_string() })
+    pqtlsn_mpc::chain::RpcChain::new(cluster, &endpoints).map_err(|e| format!("{rpc}: {e}"))
 }
 
 impl SolArgs {
@@ -177,6 +181,17 @@ enum Commands {
     /// Probe live TLS servers for pure MLKEM1024 and hybrid X25519MLKEM768 support, under each
     /// cipher suite.
     Probe { host_port: String },
+    /// Print the request template digest `notarize` will put in the statement for this GET: what
+    /// a sol-pqtlsn request account must carry (`pqtlsn-sol create-request --template`).
+    Template {
+        #[arg(long)]
+        url: String,
+        #[arg(long)]
+        redact_header: Vec<String>,
+        /// Extra HTTP header as `Name: value`; may be repeated.
+        #[arg(long = "header")]
+        headers: Vec<String>,
+    },
     /// Notarize one HTTPS GET (or a POST with `--data`) with the prover and one notary running
     /// the TLS client in MPC.
     #[command(name = "notarize-2pc")]
@@ -272,14 +287,13 @@ enum Commands {
         #[arg(long)]
         allow_uid: Vec<u32>,
         /// Also hold the seat's Jorts Everyday80 key (for a Solana program, `pqtlsn_mpc::chain`):
-        /// its 32-byte seed as 64 hex digits. Needs `--jorts-journal`.
-        #[arg(long, requires = "jorts_journal")]
-        jorts_seed_file: Option<String>,
-        /// The Jorts key's leaf journal (read back at start, so no leaf is used twice).
+        /// its 32-byte seed as 64 hex digits. Its leaf journal is the key's, beside the seed
+        /// (`jorts-<key>.journal`, read back at start, so no leaf is used twice).
         #[arg(long)]
-        jorts_journal: Option<String>,
-        /// The validator (`host:port`) the signer reads each release's commitment from itself, at
-        /// finalized commitment, before it signs. Needed with `--jorts-seed-file`.
+        jorts_seed_file: Option<String>,
+        /// The JSON-RPC endpoints (as `--sol-rpc` of `notarize-quorum`) the signer reads each
+        /// release's commitment from itself, at finalized commitment, before it signs. Needed with
+        /// `--jorts-seed-file`.
         #[arg(long, requires = "sol_program")]
         sol_rpc: Option<String>,
         /// The sol-pqtlsn program (base58) whose request accounts it reads.
@@ -331,6 +345,28 @@ enum Commands {
         /// sol-pqtlsn seat set pins.
         #[arg(long)]
         jorts: bool,
+    },
+    /// Sign a sol-pqtlsn seat's root rotation with its current Jorts key (journaled, the key's
+    /// last leaf is kept for this), to the key of `--new-seed-file`: prints the new public key and
+    /// the signature for `pqtlsn-sol rotate`.
+    JortsRotate {
+        /// The current key's seed; its journal is the key's, beside it.
+        #[arg(long)]
+        seed_file: String,
+        #[arg(long)]
+        new_seed_file: String,
+        /// The sol-pqtlsn program and the seat set (base58), the seat's index and the key's current
+        /// epoch (as the seat set holds it), and the new key's expiry slot.
+        #[arg(long)]
+        program: String,
+        #[arg(long)]
+        seat_set: String,
+        #[arg(long)]
+        seat: u8,
+        #[arg(long)]
+        epoch: u32,
+        #[arg(long)]
+        expiry: u64,
     },
     /// Verify a receipt file and print what it attests.
     Verify {
@@ -426,6 +462,24 @@ fn connect(host: &str, port: u16) -> Result<std::net::TcpStream, String> {
     Ok(stream)
 }
 
+/// The template digest of the GET `notarize` builds for `url` with `headers`, the values of
+/// `redact` hidden: the request a seat checks against the grammar, digested as the statement
+/// carries it.
+fn template(url_text: &str, raw_headers: &[String], redact: &[String]) -> Result<(), String> {
+    let url = parse_https_url(url_text)?;
+    let request = pqtlsn_tls::http::build_get_request(&url.host, &url.path, &parse_headers(raw_headers)?).map_err(|e| e.to_string())?;
+    let private = header_value_ranges(&request, redact);
+    if private.len() != redact.len() {
+        return Err("every --redact-header must name a header given with --header".into());
+    }
+    let t = pqtlsn_tls::request::redact(&request, &private);
+    pqtlsn_tls::request::check_request(&t, &private, &url.host).map_err(|e| format!("the request is outside the grammar the seats check: {e:?}"))?;
+    let digest = pqtlsn_tls::request::template_digest(&pqtlsn_tls::request::encode_template(&t, &private));
+    let out = serde_json::json!({ "host": url.host, "path": url.path, "request_len": request.len(), "template_digest": hex::encode(digest) });
+    println!("{}", serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?);
+    Ok(())
+}
+
 fn probe(host_port: &str) -> Result<(), String> {
     let (host, port) = split_host_port(host_port)?;
     let mut rows = Vec::new();
@@ -439,6 +493,9 @@ fn probe(host_port: &str) -> Result<(), String> {
             Ok(n) => {
                 row["supported"] = true.into();
                 row["certificate_chain_len"] = n.flight.certificate_chain.len().into();
+                // What a sol-pqtlsn server account pins with the name (`pqtlsn-sol register-server --spki`).
+                row["server_key_spki_sha256"] =
+                    n.flight.certificate_chain.first().and_then(|c| pqtlsn_tls::webpki::leaf_spki_sha256(c)).map(hex::encode).into();
                 row["status_line"] = String::from_utf8_lossy(n.response_plaintext.split(|b| *b == b'\r').next().unwrap_or_default()).into();
             }
             Err(e) => {
@@ -671,8 +728,7 @@ fn in_process_seats_watch(s: &mut Session, sol: &Sol, seats: usize) -> Result<()
     }
     let cmd = sol.release_cmd.clone().ok_or("chain-ordered seats in this process post their releases: --sol-release-cmd")?;
     for (k, (file, seed)) in sol.seat_seeds.iter().enumerate() {
-        let journal = std::path::PathBuf::from(format!("{file}.journal"));
-        let jorts = JortsSeat::from_seed(seed, Some(&journal)).map_err(|e| format!("{}: {e}", journal.display()))?;
+        let jorts = JortsSeat::beside(seed, std::path::Path::new(file)).map_err(|e| format!("{file}: {e}"))?;
         let mldsa = pqtlsn_crypto::mldsa::SigningKey::generate(&mut pqtlsn_crypto::rng::Prg::from_os());
         s.set_identity(k + 1, std::sync::Arc::new(SeatIdentity { mldsa, jorts: Some(jorts) }));
     }
@@ -761,8 +817,8 @@ fn read_seed(path: &str) -> Result<[u8; 32], String> {
 /// this owner), and `release_cmd`, the shell command that posts its release (`PQTLSN_SOL_RELEASE`
 /// the file, `PQTLSN_SOL_REQUEST` the account; e.g. `pqtlsn-sol release ...`), its files under
 /// `release_dir`. Without it chain-ordered sessions are refused. A seat that signs for the program holds a Jorts key: in the signer
-/// (`notary-signer --jorts-seed-file`), or here with `"jorts_seed_file"` and `"jorts_journal"`
-/// beside `"seed_file"`.
+/// (`notary-signer --jorts-seed-file`), or here with `"jorts_seed_file"` beside `"seed_file"` (the
+/// key's leaf journal is beside its seed, `jorts-<key>.journal`).
 ///
 /// `identity` is `{ "seed_file": PATH }` instead to keep the key in this process. `servers` null
 /// serves any name; `roots` is `"mozilla"` or a list of DER certificate files; `provers` is null or
@@ -783,9 +839,10 @@ fn notary_daemon(path: &str) -> Result<(), String> {
         match str_of(id, "jorts_seed_file") {
             None => Arc::new(mldsa),
             Some(j) => {
-                let journal = str_of(id, "jorts_journal").ok_or_else(|| bad("identity.jorts_journal (a Jorts key needs its leaf journal)"))?;
-                let jorts = pqtlsn_mpc::identity::JortsSeat::from_seed(&read_seed(&j)?, Some(std::path::Path::new(&journal)))
-                    .map_err(|e| format!("{journal}: {e}"))?;
+                if id.get("jorts_journal").is_some() {
+                    return Err(bad("identity.jorts_journal: the journal is the key's, beside its seed"));
+                }
+                let jorts = pqtlsn_mpc::identity::JortsSeat::beside(&read_seed(&j)?, std::path::Path::new(&j)).map_err(|e| format!("{j}: {e}"))?;
                 Arc::new(pqtlsn_mpc::identity::SeatIdentity { mldsa, jorts: Some(jorts) })
             }
         }
@@ -859,7 +916,14 @@ fn notary_daemon(path: &str) -> Result<(), String> {
         chain: match c.get("chain") {
             None | Some(serde_json::Value::Null) => None,
             Some(ch) => {
-                let rpc = str_of(ch, "rpc").ok_or_else(|| bad("chain.rpc"))?;
+                // A comma-separated string or an array of endpoints.
+                let rpc = match ch.get("rpc") {
+                    Some(serde_json::Value::Array(a)) => {
+                        a.iter().map(|v| v.as_str().map(str::to_string)).collect::<Option<Vec<_>>>().map(|v| v.join(","))
+                    }
+                    _ => str_of(ch, "rpc"),
+                }
+                .ok_or_else(|| bad("chain.rpc"))?;
                 let view = chain_view(&rpc, &str_of(ch, "program").ok_or_else(|| bad("chain.program"))?, str_of(ch, "genesis").as_deref())?;
                 let dir = str_of(ch, "release_dir").unwrap_or_else(|| std::env::temp_dir().join("pqtlsn-releases").display().to_string());
                 Some(pqtlsn_mpc::chain::ChainSeat {
@@ -928,16 +992,15 @@ fn notary_signer(
     journal: Option<&str>,
     servers: Vec<String>,
     allow: &[u32],
-    jorts: Option<(&str, &str)>,
+    jorts: Option<&str>,
     chain: Option<(&str, &str)>,
 ) -> Result<(), String> {
     use pqtlsn_mpc::signer::{bind_socket, my_uid, serve_signer, Signer, SignerPolicy};
     let key = pqtlsn_crypto::mldsa::SigningKey::from_seed(&read_seed(seed_file)?);
     let policy = SignerPolicy { servers: (!servers.is_empty()).then_some(servers), ..SignerPolicy::default() };
     let mut signer = Signer::new(key, policy, journal.map(std::path::Path::new)).map_err(|e| e.to_string())?;
-    if let Some((seed, journal)) = jorts {
-        let j = pqtlsn_mpc::identity::JortsSeat::from_seed(&read_seed(seed)?, Some(std::path::Path::new(journal)))
-            .map_err(|e| format!("{journal}: {e}"))?;
+    if let Some(seed) = jorts {
+        let j = pqtlsn_mpc::identity::JortsSeat::beside(&read_seed(seed)?, std::path::Path::new(seed)).map_err(|e| format!("{seed}: {e}"))?;
         eprintln!("signer Jorts key: {} ({} leaves left)", hex::encode(j.public_key()), j.remaining());
         let (rpc, program) = chain.ok_or("a Jorts key in the signer needs --sol-rpc and --sol-program: it reads each commitment itself")?;
         signer = signer.with_jorts(j, std::sync::Arc::new(chain_view(rpc, program, None)?));
@@ -1057,22 +1120,21 @@ fn main() {
     let cli = Cli::parse();
     let result = match cli.command {
         Commands::Probe { host_port } => probe(&host_port),
+        Commands::Template { url, redact_header, headers } => template(&url, &headers, &redact_header),
         Commands::NotaryServe { listen, engine, serve_split_hybrid, sessions, hold_connection } => {
             notary_serve(&listen, &engine, serve_split_hybrid, hold_connection, sessions)
         }
         Commands::NotaryDaemon { config } => notary_daemon(&config),
         #[cfg(unix)]
-        Commands::NotarySigner { socket, seed_file, journal, server, allow_uid, jorts_seed_file, jorts_journal, sol_rpc, sol_program } => {
-            notary_signer(
-                &socket,
-                &seed_file,
-                journal.as_deref(),
-                server,
-                &allow_uid,
-                jorts_seed_file.as_deref().zip(jorts_journal.as_deref()),
-                sol_rpc.as_deref().zip(sol_program.as_deref()),
-            )
-        }
+        Commands::NotarySigner { socket, seed_file, journal, server, allow_uid, jorts_seed_file, sol_rpc, sol_program } => notary_signer(
+            &socket,
+            &seed_file,
+            journal.as_deref(),
+            server,
+            &allow_uid,
+            jorts_seed_file.as_deref(),
+            sol_rpc.as_deref().zip(sol_program.as_deref()),
+        ),
         Commands::Notarize2pc {
             url,
             redact_header,
@@ -1170,6 +1232,23 @@ fn main() {
                 ),
             }
         }
+        Commands::JortsRotate { seed_file, new_seed_file, program, seat_set, seat, epoch, expiry } => (|| {
+            let cur = pqtlsn_mpc::identity::JortsSeat::beside(&read_seed(&seed_file)?, std::path::Path::new(&seed_file))
+                .map_err(|e| format!("{seed_file}: {e}"))?;
+            let new_pk = pqtlsn_mpc::identity::jorts_key_from_seed(&read_seed(&new_seed_file)?).public_key();
+            let rotation = pqtlsn_sol_wire::ix::Rotation {
+                program_id: b58_32("--program", &program)?,
+                seat_set: b58_32("--seat-set", &seat_set)?,
+                seat,
+                epoch,
+                new_pk_seed: new_pk[..20].try_into().expect("20 bytes"),
+                new_pk_root: new_pk[20..].try_into().expect("20 bytes"),
+                new_expiry: expiry,
+            };
+            let sig = cur.rotate(&rotation).map_err(|e| e.to_string())?;
+            println!("{}", serde_json::json!({ "new_pk": hex::encode(new_pk), "expiry": expiry, "sig": hex::encode(sig) }));
+            Ok(())
+        })(),
         Commands::NotaryKey { seed_file, jorts: true } => {
             read_seed(&seed_file).map(|seed| println!("{}", hex::encode(pqtlsn_mpc::identity::jorts_key_from_seed(&seed).public_key())))
         }

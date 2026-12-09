@@ -314,6 +314,7 @@ impl HandshakeEngine for ClearEngine {
             req_commit: self.request_commitment(),
             resp_ciphertext_commit: self.resp_commit.unwrap_or_default(),
             sats_commitment: self.sats.as_deref().map(sats_commitment).unwrap_or_default(),
+            pad_commitment: [0; 32],
             request_template: self.request_template,
             context: self.context,
             release: crate::quorum::ReleaseOrder::Relayed,

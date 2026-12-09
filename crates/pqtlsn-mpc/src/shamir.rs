@@ -35,13 +35,6 @@ pub fn eval_point(seat: usize) -> u8 {
     (seat + 1) as u8
 }
 
-/// Multiplication by the constant `c` as a GF(2)-linear map: `result[i]` is the byte `c * x^i`, so
-/// `c * v` is the XOR of `result[i]` over the set bits `i` of `v`.
-#[must_use]
-pub fn mul_const_columns(c: u8) -> [u8; 8] {
-    core::array::from_fn(|i| gf256_mul(c, 1 << i))
-}
-
 /// Shares of `secret` for seats `0..n` with threshold `t` (polynomial degree `t - 1`, any `t`
 /// shares reconstruct): `share_j[b] = secret[b] + sum_{k=1}^{t-1} coeffs[k-1][b] * x_j^k`.
 /// `coeffs` has `t - 1` rows of `secret.len()` bytes.
@@ -336,17 +329,6 @@ mod tests {
                     assert_eq!(gf256_mul(gf256_mul(a, b), c), gf256_mul(a, gf256_mul(b, c)));
                     assert_eq!(gf256_mul(a, b ^ c), gf256_mul(a, b) ^ gf256_mul(a, c));
                 }
-            }
-        }
-    }
-
-    #[test]
-    fn const_columns_agree_with_mul() {
-        for c in 0..=255u8 {
-            let cols = mul_const_columns(c);
-            for v in 0..=255u8 {
-                let lin = (0..8).filter(|i| (v >> i) & 1 == 1).fold(0u8, |acc, i| acc ^ cols[i]);
-                assert_eq!(lin, gf256_mul(c, v));
             }
         }
     }

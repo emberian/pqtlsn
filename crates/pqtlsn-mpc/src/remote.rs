@@ -23,18 +23,19 @@
 use crate::error::{MpcError, Result};
 use crate::garble::Wires;
 use crate::keyupdate::RequestSplit;
-use crate::net::{local_mesh, tcp_net};
+use crate::net::{link_net, local_mesh, tcp_net, Link, Net, Stats};
 use crate::party::Party;
 use crate::session::{Config, Engine, KeyExchange, Keygen, Mode, Phase, Session, SessionParty};
 use pqtlsn_crypto::keccak::sha3_256_parts;
 use pqtlsn_crypto::mldsa;
+use pqtlsn_crypto::platform::{Duration, Instant};
 use pqtlsn_crypto::rng::Prg;
 use pqtlsn_crypto::tls13::{CipherSuite, NamedGroup};
 use pqtlsn_tls::flight::FlightPolicy;
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::ops::Range;
-use std::time::{Duration, Instant};
+use std::sync::Arc;
 
 /// The first block of a two-party hello.
 pub const MAGIC: &[u8; 16] = b"pqtlsn-remote-v2";
@@ -190,6 +191,10 @@ const REFUSALS: &[(&[u8], &str)] = &[
         b"request not open",
         "the request account is not claimed by a bonded submitter before its deadline for this engine, on the chain the notary watches",
     ),
+    (
+        b"seat not in the request's set",
+        "the request's seat set does not list this notary's Jorts key and owner at its seat index, or the notary holds no Jorts key",
+    ),
 ];
 
 /// The reason for a refusal `verdict` ([`REFUSALS`]).
@@ -197,18 +202,122 @@ pub(crate) fn refusal_reason(verdict: &[u8]) -> &'static str {
     REFUSALS.iter().find(|(v, _)| *v == verdict).map_or("the notary refused with a verdict this prover does not know", |(_, why)| why)
 }
 
+/// The connection a notary's hello runs on before it becomes a [`Net`]: a TCP socket, or a
+/// [`Link`] a host carries ([`LinkStream`]). The hello's bytes are the same on both.
+pub(crate) trait Conn: Read + Write + Sized {
+    /// Bound every later read and write (`None`: wait as long as the peer is connected).
+    fn set_timeouts(&mut self, t: Option<Duration>) -> std::io::Result<()>;
+    /// Stop sending; reads continue.
+    fn shutdown_write(&mut self);
+    /// This end's and the peer's addresses, where the transport has them (a seat holding the
+    /// server connection opens its relay there, [`open_relay`]).
+    fn addresses(&self) -> Option<(IpAddr, IpAddr)>;
+    /// The two-party mesh on this connection, this side party `me`.
+    fn into_net(self, me: usize) -> std::io::Result<(Net, Arc<Stats>)>;
+}
+
+impl Conn for TcpStream {
+    fn set_timeouts(&mut self, t: Option<Duration>) -> std::io::Result<()> {
+        self.set_read_timeout(t).and_then(|()| self.set_write_timeout(t))
+    }
+    fn shutdown_write(&mut self) {
+        let _ = self.shutdown(std::net::Shutdown::Write);
+    }
+    fn addresses(&self) -> Option<(IpAddr, IpAddr)> {
+        Some((self.local_addr().ok()?.ip(), self.peer_addr().ok()?.ip()))
+    }
+    fn into_net(self, me: usize) -> std::io::Result<(Net, Arc<Stats>)> {
+        tcp_net(me, if me == 0 { vec![None, Some(self)] } else { vec![Some(self), None] })
+    }
+}
+
+/// A [`Link`] as a blocking byte stream for the hello, with a read timeout as a socket has.
+pub struct LinkStream {
+    /// Until the stream becomes a mesh ([`Conn::into_net`]); a stream dropped before closes it.
+    link: Option<Box<dyn Link>>,
+    timeout: Option<Duration>,
+    /// Set once the write side is shut: sends then fail, as on a socket.
+    shut: bool,
+}
+
+impl LinkStream {
+    #[must_use]
+    pub fn new(link: Box<dyn Link>) -> Self {
+        Self { link: Some(link), timeout: None, shut: false }
+    }
+}
+
+impl Read for LinkStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let until = self.timeout.map(|t| Instant::now() + t);
+        loop {
+            let wait = match until {
+                None => Duration::from_millis(200),
+                Some(u) => match u.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) {
+                    Some(d) => d.min(Duration::from_millis(200)),
+                    None => return Err(std::io::ErrorKind::TimedOut.into()),
+                },
+            };
+            let link = self.link.as_mut().ok_or(std::io::ErrorKind::NotConnected)?;
+            match link.recv(buf, wait) {
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) => {}
+                r => return r,
+            }
+        }
+    }
+}
+
+impl Write for LinkStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.shut {
+            return Err(std::io::ErrorKind::BrokenPipe.into());
+        }
+        self.link.as_mut().ok_or(std::io::ErrorKind::NotConnected)?.send(buf).map(|()| buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Conn for LinkStream {
+    fn set_timeouts(&mut self, t: Option<Duration>) -> std::io::Result<()> {
+        self.timeout = t;
+        Ok(())
+    }
+    /// A host transport has no half-close (a WebSocket closes both ways): stop sending, and close
+    /// the link when the stream is dropped, after the peer's remaining bytes are read.
+    fn shutdown_write(&mut self) {
+        self.shut = true;
+    }
+    fn addresses(&self) -> Option<(IpAddr, IpAddr)> {
+        None
+    }
+    fn into_net(mut self, me: usize) -> std::io::Result<(Net, Arc<Stats>)> {
+        let link = self.link.take().ok_or(std::io::ErrorKind::NotConnected)?;
+        Ok(link_net(me, if me == 0 { vec![None, Some(link)] } else { vec![Some(link), None] }))
+    }
+}
+
+impl Drop for LinkStream {
+    fn drop(&mut self) {
+        if let Some(l) = self.link.as_mut() {
+            l.close();
+        }
+    }
+}
+
 /// Send a refusal `verdict` and close without racing it: shut the write side, then read what the
 /// peer still sends (for at most two seconds and 1 MiB). Closing a socket with unread bytes in it
 /// sends a reset, which can discard the verdict before the peer reads it.
-pub(crate) fn refuse(stream: &mut TcpStream, verdict: &'static [u8]) {
+pub(crate) fn refuse(stream: &mut impl Conn, verdict: &'static [u8]) {
     let _ = write_block(stream, verdict);
-    let _ = stream.shutdown(std::net::Shutdown::Write);
+    stream.shutdown_write();
     let until = Instant::now() + Duration::from_secs(2);
     let mut sink = [0u8; 4096];
     let mut left = 1usize << 20;
     while left > 0 {
         let Some(wait) = until.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) else { break };
-        if stream.set_read_timeout(Some(wait)).is_err() {
+        if stream.set_timeouts(Some(wait)).is_err() {
             break;
         }
         match stream.read(&mut sink) {
@@ -218,11 +327,11 @@ pub(crate) fn refuse(stream: &mut TcpStream, verdict: &'static [u8]) {
     }
 }
 
-pub(crate) fn write_block(s: &mut TcpStream, b: &[u8]) -> Result<()> {
+pub(crate) fn write_block(s: &mut impl Write, b: &[u8]) -> Result<()> {
     s.write_all(&(b.len() as u32).to_be_bytes()).and_then(|()| s.write_all(b)).map_err(|_| MpcError::PeerAborted)
 }
 
-pub(crate) fn read_block(s: &mut TcpStream, max: usize) -> Result<Vec<u8>> {
+pub(crate) fn read_block(s: &mut impl Read, max: usize) -> Result<Vec<u8>> {
     let mut l = [0u8; 4];
     s.read_exact(&mut l).map_err(|_| MpcError::PeerAborted)?;
     let n = u32::from_be_bytes(l) as usize;
@@ -261,13 +370,32 @@ pub fn connect_prover(cfg: Config, policy: FlightPolicy, stream: TcpStream) -> R
 
 /// [`connect_prover`] under the prover's long-term `identity` (for a notary that serves listed
 /// provers only, [`NotaryLimits::provers`]).
-pub fn connect_prover_as(cfg: Config, policy: FlightPolicy, mut stream: TcpStream, identity: mldsa::SigningKey) -> Result<Session> {
+pub fn connect_prover_as(cfg: Config, policy: FlightPolicy, stream: TcpStream, identity: mldsa::SigningKey) -> Result<Session> {
+    connect_prover_on(cfg, policy, stream, identity)
+}
+
+/// [`connect_prover`] on a [`Link`] (a WebRTC data channel or WebSocket to a seat in a browser
+/// tab, which dialed this prover): the same hello and session, byte for byte. A notary on a link
+/// cannot hold the server connection.
+pub fn connect_prover_link(cfg: Config, policy: FlightPolicy, link: Box<dyn Link>) -> Result<Session> {
+    connect_prover_link_as(cfg, policy, link, mldsa::SigningKey::generate(&mut Prg::from_os()))
+}
+
+/// [`connect_prover_link`] under the prover's long-term `identity`.
+pub fn connect_prover_link_as(cfg: Config, policy: FlightPolicy, link: Box<dyn Link>, identity: mldsa::SigningKey) -> Result<Session> {
+    connect_prover_on(cfg, policy, LinkStream::new(link), identity)
+}
+
+fn connect_prover_on(cfg: Config, policy: FlightPolicy, mut stream: impl Conn, identity: mldsa::SigningKey) -> Result<Session> {
     let server_name = policy.server_name.clone();
     if cfg.mode != Mode::TwoParty {
         return Err(MpcError::Protocol("a remote notary serves the two-party mode"));
     }
     cfg.check().map_err(MpcError::Protocol)?;
-    let notary_ip = stream.peer_addr().map_err(|_| MpcError::PeerAborted)?.ip();
+    let notary_ip = stream.addresses().map(|(_, peer)| peer);
+    if cfg.wire_seat.is_some() && notary_ip.is_none() {
+        return Err(MpcError::Refused("a seat on a host link cannot hold the server connection"));
+    }
     let mut prg = Prg::from_os();
     let nonce = prg.seed();
     let cfg_bytes = encode_config(&cfg);
@@ -295,10 +423,12 @@ pub fn connect_prover_as(cfg: Config, policy: FlightPolicy, mut stream: TcpStrea
     if verdict != b"go" {
         return Err(MpcError::Refused(refusal_reason(&verdict)));
     }
-    let (net, stats) = tcp_net(0, vec![None, Some(stream)]).map_err(|_| MpcError::PeerAborted)?;
+    let (net, stats) = stream.into_net(0).map_err(|_| MpcError::PeerAborted)?;
     let roster = vec![identity.public_key(), notary_key];
     let mut session = Session::remote_prover(cfg, policy, Party::new(net, sid), stats, std::sync::Arc::new(identity), roster);
-    session.relay = relay_address(&mut session, notary_ip)?;
+    if let Some(ip) = notary_ip {
+        session.relay = relay_address(&mut session, ip)?;
+    }
     Ok(session)
 }
 
@@ -315,11 +445,12 @@ pub(crate) fn relay_address(session: &mut Session, seat_ip: IpAddr) -> Result<Op
 /// session: open a relay on `local` (the address the prover reached this seat at) to the notary's
 /// own connection to the server, accepting the prover only from `prover`; keep its log in `sp`,
 /// where every check of [`crate::relay`] reads it; and tell the prover the relay's port.
-pub(crate) fn open_relay(sp: &mut SessionParty, upstream: Option<&str>, local: IpAddr, prover: IpAddr) -> Result<()> {
+pub(crate) fn open_relay(sp: &mut SessionParty, upstream: Option<&str>, addresses: Option<(IpAddr, IpAddr)>) -> Result<()> {
     if sp.cfg.wire_seat != Some(sp.party.me()) {
         return Ok(());
     }
     let upstream = upstream.ok_or(MpcError::Refused(refusal_reason(b"connection not held")))?.to_string();
+    let (local, prover) = addresses.ok_or(MpcError::Refused("a seat on a host link cannot hold the server connection"))?;
     let listener = TcpListener::bind((local, 0)).map_err(|_| MpcError::PeerAborted)?;
     let port = listener.local_addr().map_err(|_| MpcError::PeerAborted)?.port();
     let (log, _relay) = crate::relay::spawn_from(listener, upstream, Some(prover)).map_err(|_| MpcError::PeerAborted)?;
@@ -507,6 +638,10 @@ pub(crate) fn check_hello(
         let chain = notary.limits.chain.as_ref().ok_or(&b"chain order not served"[..])?;
         let reg = crate::chain::check_registered(&*chain.view, &cfg.context, cfg.engine).map_err(|_| &b"request not open"[..])?;
         crate::chain::check_slot(&*chain.view, &reg, cfg.chain_slot, &cfg.chain_slot_hash).map_err(|_| &b"slot not after the claim"[..])?;
+        // The request's seat set lists this seat's key and owner at its index, checked before any
+        // work rather than at release (sol-review-3 L7; F7).
+        let pk = notary.identity.jorts_public_key().ok_or(&b"seat not in the request's set"[..])?;
+        crate::chain::check_seat(&*chain.view, &reg, seat - 1, &pk, &chain.owner).map_err(|_| &b"seat not in the request's set"[..])?;
     }
     (notary.policy)(server_name).ok_or(b"server not served")
 }
@@ -531,14 +666,30 @@ pub fn serve_notary(stream: TcpStream, notary: &NotaryConfig, hook: impl FnMut(&
 /// session is admitted only after them, and every phase and every wait between phases has a
 /// deadline.
 pub fn serve_notary_admitted(
-    mut stream: TcpStream,
+    stream: TcpStream,
+    notary: &NotaryConfig,
+    daemon: Option<&crate::daemon::DaemonConfig>,
+    hook: impl FnMut(&Phase),
+) -> Result<NotaryReport> {
+    serve_notary_on(stream, notary, daemon, hook)
+}
+
+/// [`serve_notary`] on a [`Link`] some host carries (a browser tab's WebSocket to the prover,
+/// through a byte-for-byte bridge to the prover's TCP connection): the same hello and session,
+/// byte for byte, with frames decoded inside each receive instead of on a reader thread. Such a
+/// notary cannot hold the server connection.
+pub fn serve_notary_link(link: Box<dyn Link>, notary: &NotaryConfig, hook: impl FnMut(&Phase)) -> Result<NotaryReport> {
+    serve_notary_on(LinkStream::new(link), notary, None, hook)
+}
+
+fn serve_notary_on(
+    mut stream: impl Conn,
     notary: &NotaryConfig,
     daemon: Option<&crate::daemon::DaemonConfig>,
     mut hook: impl FnMut(&Phase),
 ) -> Result<NotaryReport> {
     if let Some(d) = daemon {
-        let t = Some(d.deadlines.hello);
-        stream.set_read_timeout(t).and_then(|()| stream.set_write_timeout(t)).map_err(|_| MpcError::PeerAborted)?;
+        stream.set_timeouts(Some(d.deadlines.hello)).map_err(|_| MpcError::PeerAborted)?;
     }
     if read_block(&mut stream, 64).ok().as_deref() != Some(&MAGIC[..]) {
         refuse(&mut stream, b"unknown hello");
@@ -591,18 +742,18 @@ pub fn serve_notary_admitted(
             }
         },
     };
-    let (local, prover) = (stream.local_addr().map_err(|_| MpcError::PeerAborted)?.ip(), stream.peer_addr().map_err(|_| MpcError::PeerAborted)?.ip());
+    let addresses = stream.addresses();
     write_block(&mut stream, b"go")?;
-    stream.set_read_timeout(None).and_then(|()| stream.set_write_timeout(None)).map_err(|_| MpcError::PeerAborted)?;
+    stream.set_timeouts(None).map_err(|_| MpcError::PeerAborted)?;
     let deadlines = daemon.map(|d| d.deadlines);
-    let (net, stats) = tcp_net(1, vec![Some(stream), None]).map_err(|_| MpcError::PeerAborted)?;
+    let (net, stats) = stream.into_net(1).map_err(|_| MpcError::PeerAborted)?;
     let roster = vec![prover_key, identity.public_key()];
     let mut sp = SessionParty::new(Party::new(net, sid), cfg, identity, roster, policy);
     if let Some(chain) = notary.limits.chain.as_ref().filter(|_| cfg.release == crate::quorum::ReleaseOrder::ChainOrdered) {
         chain.attach(&mut sp);
     }
     let upstream = notary.limits.hold_connection.as_ref().map(|u| u.address(&server_name));
-    let mut relay = |sp: &mut SessionParty| open_relay(sp, upstream.as_deref(), local, prover);
+    let mut relay = |sp: &mut SessionParty| open_relay(sp, upstream.as_deref(), addresses);
     let phases = seat_loop(&mut sp, &stats, deadlines, &mut hook, &mut relay)?;
     Ok(NotaryReport { cfg, phases, signed: sp.signed_statement().map(<[u8]>::to_vec) })
 }

@@ -70,6 +70,7 @@ fn sha384_key_schedule_for_the_cnsa_suite() {
         req_commit: session.request_commitment(),
         resp_ciphertext_commit: resp,
         sats_commitment,
+        pad_commitment: [0; 32],
         request_template: [0; 32],
         context: [0; 32],
         release: pqtlsn_mpc::quorum::ReleaseOrder::Relayed,

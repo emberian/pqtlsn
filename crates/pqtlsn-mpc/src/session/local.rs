@@ -334,6 +334,10 @@ impl HandshakeEngine for Session {
         self.parties[0].request_commit().unwrap_or_default()
     }
 
+    fn pad_commitment(&self) -> [u8; 32] {
+        self.parties[0].pad_commitment.unwrap_or_default()
+    }
+
     fn request_template(&self) -> [u8; 32] {
         self.parties[0].request_template.unwrap_or_default()
     }

@@ -35,6 +35,11 @@ pub struct SessionParty {
     pub(crate) resp_commit: Option<[u8; 32]>,
     /// [`crate::quorum::sats_commitment`], output by the application stage.
     pub(crate) sats_commitment: Option<[u8; 32]>,
+    /// Under chain-ordered release: [`crate::quorum::pad_commitment`] of the prover's pad and
+    /// salt, output by the application stage with the SATS commitment.
+    pub(crate) pad_commitment: Option<[u8; 32]>,
+    /// Prover, under chain-ordered release: the salt of [`Self::pad_commitment`].
+    pub(crate) pad_salt: Option<[u8; 32]>,
     /// `CATS_0 || key || iv` (application stage), kept shared.
     pub(crate) client_keys: Option<Vec<Handle>>,
     /// `CATS_1` after a client key update: at a seat from the key-update stage, at the prover
@@ -154,6 +159,8 @@ impl SessionParty {
             server_chain: None,
             resp_commit: None,
             sats_commitment: None,
+            pad_commitment: None,
+            pad_salt: None,
             client_keys: None,
             client_update: None,
             tail: None,
@@ -492,8 +499,7 @@ impl SessionParty {
     /// none: the hash enters H2 through the digests).
     pub(super) fn ks_handshake(&mut self, mut inputs: Vec<u8>, hello_hash: Vec<u8>, transcript: Vec<u8>) -> Result<HandshakeSecrets> {
         use crate::kschedule as ks;
-        let (cfg, me) = (self.cfg, self.party.me());
-        let n = cfg.computing();
+        let me = self.party.me();
         if me != 0 {
             inputs.truncate(inputs.len() - 8 * hello_hash.len());
         }
@@ -502,13 +508,13 @@ impl SessionParty {
         inputs.zeroize();
         let o1 = o1?;
         let iv1_hs = ks::state_from_bits(o1.outputs[0].as_ref().expect("public output"));
-        let o2 = self.ks_run(1, |c| ks::h2_stage(c, &o1.kept), &transcript_bits(me, &ks::h2_digests(&iv1_hs, &hello_hash)))?;
-        check_agree(&o2, 1, n)?;
+        let o2 = self.ks_run(1, |c| ks::h2_stage(c, &o1.kept), &ks::digest_bits(&ks::h2_digests(&iv1_hs, &hello_hash)))?;
+        ks::check_flag(&o2, 1)?;
         let iv1_d = ks::state_from_bits(o2.outputs[0].as_ref().expect("public output"));
         // CHTS and SHTS open before the server flight is held: every party verifies the flight's
         // CertificateVerify itself (`crate::notarize` states the argument).
-        let o3 = self.ks_run(2, |c| ks::ms_stage(c, &o2.kept), &transcript_bits(me, &ks::ms_digest(&iv1_d)))?;
-        check_agree(&o3, 2, n)?;
+        let o3 = self.ks_run(2, |c| ks::ms_stage(c, &o2.kept), &ks::digest_bits(&ks::ms_digest(&iv1_d)))?;
+        ks::check_flag(&o3, 2)?;
         self.ks_ms = Some((ks::state_from_bits(o3.outputs[1].as_ref().expect("public output")), o3.kept.clone()));
         let bytes = from_bits(o3.outputs[0].as_ref().expect("public output"));
         self.tell_outer(b"handshake-secrets", &bytes);
@@ -525,18 +531,18 @@ impl SessionParty {
     pub(super) fn ks_application_keys(&mut self, handshake_hash: &[u8]) -> Result<[u8; 32]> {
         use crate::kschedule as ks;
         let cfg = self.cfg;
-        let (me, n, seats, t) = (self.party.me(), cfg.computing(), cfg.mode.seats(), cfg.mode.threshold());
+        let (me, seats, t) = (self.party.me(), cfg.mode.seats(), cfg.mode.threshold());
         let (iv1_ms, iv2_ms) = self.ks_ms.take().ok_or(MpcError::Protocol("handshake secrets first"))?;
-        let mine = self.party.prg.bytes(if me == 0 { super::prover_pad_len(&cfg) } else { (t - 1 + cfg.outer_seats().len()) * 32 });
-        let mut inputs = transcript_bits(me, &ks::a1_digests(&iv1_ms, handshake_hash));
+        let mine = self.party.prg.bytes(if me == 0 { super::prover_release_len(&cfg) } else { (t - 1 + cfg.outer_seats().len()) * 32 });
+        let mut inputs = ks::digest_bits(&ks::a1_digests(&iv1_ms, handshake_hash));
         inputs.extend(to_bits(&mine));
         let o4 = self.ks_run(3, |c| ks::a1_stage(c, &iv2_ms), &inputs);
         inputs.zeroize();
         let o4 = o4?;
-        check_agree(&o4, seats + 2, n)?;
+        ks::check_flag(&o4, seats + 2)?;
         let iv1_c = ks::state_from_bits(o4.outputs[seats + 1].as_ref().expect("public output"));
-        let o5 = self.ks_run(4, |c| ks::a2_stage(c, &o4.kept[256..]), &transcript_bits(me, &ks::a2_digests(&iv1_c)))?;
-        check_agree(&o5, 0, n)?;
+        let o5 = self.ks_run(4, |c| ks::a2_stage(c, &o4.kept[256..]), &ks::digest_bits(&ks::a2_digests(&iv1_c)))?;
+        ks::check_flag(&o5, 0)?;
         let mut keys = o4.kept[..256].to_vec();
         keys.extend_from_slice(&o5.kept);
         self.finish_application(&o4, mine, keys)
@@ -839,7 +845,7 @@ impl SessionParty {
         let master = self.master.take().ok_or(MpcError::Protocol("handshake secrets first"))?;
         let (me, seats, t) = (self.party.me(), cfg.mode.seats(), cfg.mode.threshold());
         // A seat: its Shamir coefficients, then one pad piece per seat outside the committee.
-        let mine = self.party.prg.bytes(if me == 0 { super::prover_pad_len(&cfg) } else { (t - 1 + cfg.outer_seats().len()) * hl });
+        let mine = self.party.prg.bytes(if me == 0 { super::prover_release_len(&cfg) } else { (t - 1 + cfg.outer_seats().len()) * hl });
         let mut inputs = transcript_bits(me, &handshake_hash);
         inputs.extend(to_bits(&mine));
         let out = match (self.ahead.application_id.take(), self.gtp.as_mut()) {
@@ -863,14 +869,26 @@ impl SessionParty {
         // Seats are named by their seat index (`1..=N`) in commitments, whatever their index in the
         // computation.
         let my_seat = self.party.net.physical_id();
-        let sats_commitment: [u8; 32] = from_bits(out.outputs[seats].as_ref().expect("public output")).try_into().expect("256 bits");
+        // Output `seats`: the SATS commitment, then under chain-ordered release the pad commitment.
+        let public_out = from_bits(out.outputs[seats].as_ref().expect("public output"));
+        let chain = cfg.release == crate::quorum::ReleaseOrder::ChainOrdered;
+        if public_out.len() != if chain { 64 } else { 32 } {
+            return Err(MpcError::Malformed("application stage commitments"));
+        }
+        let sats_commitment: [u8; 32] = public_out[..32].try_into().expect("32 bytes");
         self.sats_commitment = Some(sats_commitment);
+        self.pad_commitment = chain.then(|| public_out[32..].try_into().expect("32 bytes"));
         self.client_keys = Some(client_keys);
         let sid = self.party.sid;
         let mut pieces = if me == 0 { Vec::new() } else { mine.split_off(mine.len().min((cfg.mode.threshold() - 1) * hl)) };
         if me == 0 {
-            // Under chain-ordered release the pad is the constant zero (`sats_release`).
-            self.sats_pad = Some(if mine.is_empty() { vec![0; hl] } else { core::mem::take(&mut mine) });
+            // The pad, then under chain-ordered release the salt of its commitment (`sats_release`).
+            if mine.len() != super::prover_release_len(&cfg) {
+                return Err(MpcError::Protocol("the prover's release inputs"));
+            }
+            let salt = mine.split_off(hl);
+            self.pad_salt = chain.then(|| salt.as_slice().try_into().expect("32 bytes"));
+            self.sats_pad = Some(core::mem::take(&mut mine));
             self.party.net.broadcast(&[])?;
         } else {
             mine.zeroize();
@@ -901,7 +919,7 @@ impl SessionParty {
         // Every seat outside the committee gets the values it will sign over (it takes them only if
         // every committee seat sent the same) and, from this seat alone, its piece of the mask.
         if me != 0 && !masked.is_empty() {
-            let mut public = sats_commitment.to_vec();
+            let mut public = public_out.clone();
             coms.iter().for_each(|c| public.extend_from_slice(c));
             public.extend_from_slice(&masked);
             self.tell_outer(b"application", &public);
@@ -924,13 +942,17 @@ impl SessionParty {
         let (seats, hl, my_seat) = (cfg.mode.seats(), cfg.suite.hash().out_len(), self.party.net.physical_id());
         let outer = cfg.outer_seats();
         let public = self.hear_committee(b"application")?;
-        if public.len() != 32 + 32 * seats + hl * outer.len() {
+        // The SATS commitment, under chain-ordered release the pad commitment, the share
+        // commitments, the masked shares.
+        let head = if cfg.release == crate::quorum::ReleaseOrder::ChainOrdered { 64 } else { 32 };
+        if public.len() != head + 32 * seats + hl * outer.len() {
             return Err(MpcError::Malformed("application values"));
         }
         let sats_commitment: [u8; 32] = public[..32].try_into().expect("32 bytes");
-        let coms: Vec<[u8; 32]> = public[32..32 + 32 * seats].chunks_exact(32).map(|c| c.try_into().expect("32 bytes")).collect();
+        self.pad_commitment = (head == 64).then(|| public[32..64].try_into().expect("32 bytes"));
+        let coms: Vec<[u8; 32]> = public[head..head + 32 * seats].chunks_exact(32).map(|c| c.try_into().expect("32 bytes")).collect();
         let k = outer.iter().position(|j| *j == my_seat).ok_or(MpcError::Protocol("not a seat outside the committee"))?;
-        let v = &public[32 + 32 * seats + k * hl..][..hl];
+        let v = &public[head + 32 * seats + k * hl..][..hl];
         if coms[my_seat - 1] != crate::quorum::outer_share_commitment(&self.party.sid, my_seat, v) {
             return Err(MpcError::Cheat { check: Check::PublicInput, peer: None });
         }

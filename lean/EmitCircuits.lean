@@ -9,7 +9,9 @@ import PqTlsn.Circuit.Arith
 import PqTlsn.Circuit.KeyUpdate
 import PqTlsn.Circuit.Text
 import PqTlsn.Circuit.AppStage
+import PqTlsn.Circuit.Release
 import PqTlsn.Circuit.KeySchedule
+import PqTlsn.Circuit.KeyScheduleGated
 import PqTlsn.Circuit.HandshakeSplit
 import PqTlsn.Circuit.Resumption
 import PqTlsn.Circuit.Hybrid
@@ -59,13 +61,22 @@ def artifacts : List (String × Circuit × String) :=
    ("aes256_expand", PqTlsn.Circuit.Aes.expandCircuit 8 14, "PqTlsn.Circuit.Aes.expand_circuit_eval"),
    ("aes128_cipher", PqTlsn.Circuit.Aes.cipherCircuit 10, "PqTlsn.Circuit.Aes.cipher_circuit_eval"),
    ("aes256_cipher", PqTlsn.Circuit.Aes.cipherCircuit 14, "PqTlsn.Circuit.Aes.cipher_circuit_eval"),
-   ("gf128_mul", PqTlsn.Circuit.Gf128.mulCircuit, "PqTlsn.Circuit.Gf128.gf128_circuit_eval")]
+   ("gf128_mul", PqTlsn.Circuit.Gf128.mulCircuit, "PqTlsn.Circuit.Gf128.gf128_circuit_eval")] ++
+  -- The gates of the key-schedule stages gated on agreement, for one to four seats (one name
+  -- per distinct size: Ms with three seats and H2 with one share a gate).
+  ((([1, 2, 3, 4].flatMap fun c => [(c * 768, 1024), (c * 256, 1024), (c * 512, 1280), (c * 512, 352)]).eraseDups).map
+    fun (l, m) => (PqTlsn.Circuit.KeyScheduleGated.gateName l m, PqTlsn.Circuit.KeyScheduleGated.gateCircuit l m,
+      "PqTlsn.Circuit.KeyScheduleGated.gate_circuit_eval"))
 
 /-- Programs of calls to the circuits above (`DIR/<name>.prog`, `PqTlsn.Circuit.Text.renderProg`). -/
 def programs : List (String × Prog × String) :=
   [("app_stage_sha256", PqTlsn.Circuit.AppStage.appStageProg 32, "PqTlsn.Circuit.AppStage.appStage_eval"),
    ("app_stage_sha256_k16", PqTlsn.Circuit.AppStage.appStageProg 16, "PqTlsn.Circuit.AppStage.appStage_eval"),
    ("sats_commit_keccak256", PqTlsn.Circuit.AppStage.satsCommitProg, "PqTlsn.Circuit.AppStage.satsCommit_eval"),
+   ("release_shares_h32", PqTlsn.Circuit.Release.releaseProg 32, "PqTlsn.Circuit.Release.release_eval"),
+   ("release_shares_h48", PqTlsn.Circuit.Release.releaseProg 48, "PqTlsn.Circuit.Release.release_eval"),
+   ("pad_commit_h32", PqTlsn.Circuit.Release.padCommitProg 32, "PqTlsn.Circuit.Release.padCommit_eval"),
+   ("pad_commit_h48", PqTlsn.Circuit.Release.padCommitProg 48, "PqTlsn.Circuit.Release.padCommit_eval"),
    ("key_update_sha256", PqTlsn.Circuit.KeyUpdate.keyUpdateProg, "PqTlsn.Circuit.KeyUpdate.keyUpdate_eval"),
    ("handshake_split_sha256", PqTlsn.Circuit.HandshakeSplit.splitProg, "PqTlsn.Circuit.HandshakeSplit.handshake_split_eval"),
    ("tth_outer_sha256", PqTlsn.Circuit.Resumption.outerProg, "PqTlsn.Circuit.Resumption.outer_eval"),
@@ -76,6 +87,15 @@ def programs : List (String × Prog × String) :=
    ("ks_ms_sha256", PqTlsn.Circuit.KeySchedule.msProg, "PqTlsn.Circuit.KeySchedule.ms_eval"),
    ("ks_a1_sha256", PqTlsn.Circuit.KeySchedule.a1Prog, "PqTlsn.Circuit.KeySchedule.a1_eval"),
    ("ks_a2_sha256", PqTlsn.Circuit.KeySchedule.a2Prog, "PqTlsn.Circuit.KeySchedule.a2_eval")] ++
+  ([1, 2, 3, 4].flatMap fun c =>
+    [(s!"ks_h2_gated_sha256_n{c + 1}", PqTlsn.Circuit.KeyScheduleGated.h2G c,
+       "PqTlsn.Circuit.KeyScheduleGated.h2G_refuses, h2G_eval, schedule_rfc8446"),
+     (s!"ks_ms_gated_sha256_n{c + 1}", PqTlsn.Circuit.KeyScheduleGated.msG c,
+       "PqTlsn.Circuit.KeyScheduleGated.msG_refuses, msG_eval, schedule_rfc8446"),
+     (s!"ks_a1_gated_sha256_n{c + 1}", PqTlsn.Circuit.KeyScheduleGated.a1G c,
+       "PqTlsn.Circuit.KeyScheduleGated.a1G_refuses, a1G_eval, schedule_rfc8446"),
+     (s!"ks_a2_gated_sha256_n{c + 1}", PqTlsn.Circuit.KeyScheduleGated.a2G c,
+       "PqTlsn.Circuit.KeyScheduleGated.a2G_refuses, a2G_eval, schedule_rfc8446")]) ++
   ([(4, 1), (5, 1), (4, 2), (5, 3), (5, 4)].map fun (k, n) =>
     (s!"ks_h1_mlkem_sha256_n{n + 1}_k{k + 2}", PqTlsn.Circuit.KeySchedule.h1Prog k n,
       "PqTlsn.Circuit.KeySchedule.h1_eval")) ++

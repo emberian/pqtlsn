@@ -388,7 +388,7 @@ pub fn serve_seat(mut stream: TcpStream, notary: &NotaryConfig, daemon: &DaemonC
         chain.attach(&mut sp);
     }
     let upstream = notary.limits.hold_connection.as_ref().map(|u| u.address(&server_name));
-    let mut relay = |sp: &mut SessionParty| open_relay(sp, upstream.as_deref(), local, prover);
+    let mut relay = |sp: &mut SessionParty| open_relay(sp, upstream.as_deref(), Some((local, prover)));
     let phases = seat_loop(&mut sp, &stats, Some(daemon.deadlines), &mut hook, &mut relay)?;
     Ok(NotaryReport { cfg, phases, signed: sp.signed_statement().map(<[u8]>::to_vec) })
 }

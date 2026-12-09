@@ -56,7 +56,7 @@ fn is_p256_spki(spki_der: &[u8]) -> bool {
 }
 
 fn map_cert_verify_scheme(scheme: u16) -> Result<&'static dyn rustls_pki_types::SignatureVerificationAlgorithm> {
-    use webpki::ring::*;
+    use crate::sigalgs::*;
     match scheme {
         0x0403 => Ok(ECDSA_P256_SHA256),
         0x0503 => Ok(ECDSA_P384_SHA384),
@@ -137,7 +137,7 @@ fn verify(
         Roots::Custom(_) => &custom,
     };
     let path = leaf
-        .verify_for_usage(webpki::ALL_VERIFICATION_ALGS, anchors, &intermediates, time, KeyUsage::server_auth(), None, None)
+        .verify_for_usage(crate::sigalgs::ALL, anchors, &intermediates, time, KeyUsage::server_auth(), None, None)
         .map_err(|e| Error::Certificate(format!("WebPKI path validation failed: {e:?}")))?;
     leaf.verify_is_valid_for_subject_name(&server_name)
         .map_err(|e| Error::Certificate(format!("certificate SAN does not match {hostname}: {e:?}")))?;

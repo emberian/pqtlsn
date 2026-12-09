@@ -322,8 +322,33 @@ fn asymmetric_notary_opening_a_wrong_share_is_refused() {
 /// Prover and notary connected only by a TCP socket (each would be its own process; here two
 /// threads that share nothing but the socket): the notary verifies the flight itself, signs after
 /// the proof, and each side reports its own traffic.
-fn remote_session(engine: SessionEngine) {
-    use pqtlsn_mpc::remote::{connect_prover, serve_notary, NotaryConfig};
+fn remote_session(engine: SessionEngine) -> Vec<(&'static str, u64, u64)> {
+    remote_session_on(engine, false)
+}
+
+/// A [`pqtlsn_mpc::net::Link`] over a loopback socket, writing in `chunk`-byte pieces: a stand-in
+/// for a browser tab's WebSocket or data channel.
+struct SocketLink(std::net::TcpStream, usize);
+
+impl pqtlsn_mpc::net::Link for SocketLink {
+    fn send(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        use std::io::Write;
+        bytes.chunks(self.1).try_for_each(|c| self.0.write_all(c))
+    }
+    fn recv(&mut self, buf: &mut [u8], timeout: std::time::Duration) -> std::io::Result<usize> {
+        use std::io::Read;
+        self.0.set_read_timeout(Some(timeout.max(std::time::Duration::from_millis(1))))?;
+        self.0.read(buf)
+    }
+    fn close(&mut self) {
+        let _ = self.0.shutdown(std::net::Shutdown::Both);
+    }
+}
+
+/// [`remote_session`], over TCP or with both ends on host links; the notary's (phase, bytes sent,
+/// rounds).
+fn remote_session_on(engine: SessionEngine, links: bool) -> Vec<(&'static str, u64, u64)> {
+    use pqtlsn_mpc::remote::{connect_prover, connect_prover_link, serve_notary, serve_notary_link, NotaryConfig};
     let _g = serial();
     let (pki, policy) = test_pki();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -338,11 +363,20 @@ fn remote_session(engine: SessionEngine) {
     let notary_key = notary.public_key();
     let server = std::thread::spawn(move || {
         let (stream, _) = listener.accept().unwrap();
-        serve_notary(stream, &notary, |_| {})
+        if links {
+            serve_notary_link(Box::new(SocketLink(stream, 16 << 10)), &notary, |_| {})
+        } else {
+            serve_notary(stream, &notary, |_| {})
+        }
     });
     let mut cfg = Config::new(NamedGroup::MlKem1024, CipherSuite::ChaCha20Poly1305Sha256, Mode::TwoParty);
     cfg.engine = engine;
-    let mut session = connect_prover(cfg, policy, std::net::TcpStream::connect(addr).unwrap()).unwrap();
+    let stream = std::net::TcpStream::connect(addr).unwrap();
+    let mut session = if links {
+        connect_prover_link(cfg, policy, Box::new(SocketLink(stream, 1000))).unwrap()
+    } else {
+        connect_prover(cfg, policy, stream).unwrap()
+    };
     session.prepare().unwrap();
     let (r, seen) = run_against_test_server(&mut session, pki, ServerFault::None, REQUEST, &[bearer_range()]);
     let n = r.unwrap();
@@ -366,11 +400,22 @@ fn remote_session(engine: SessionEngine) {
             p.traffic.wait_ns as f64 / 1e6
         );
     }
+    report.phases.iter().map(|p| (p.name, p.traffic.bytes, p.traffic.rounds)).collect()
 }
 
 #[test]
 fn remote_asymmetric_notary_over_tcp() {
     remote_session(SessionEngine::Asymmetric);
+}
+
+/// The same session with prover and notary each on a host link (frames decoded inside `recv`,
+/// written in 1000- and 16384-byte pieces), as a seat in a browser tab runs it: every phase
+/// sends the same bytes in the same rounds as over TCP.
+#[test]
+fn remote_asymmetric_notary_over_host_links_matches_tcp() {
+    let tcp = remote_session_on(SessionEngine::Asymmetric, false);
+    let links = remote_session_on(SessionEngine::Asymmetric, true);
+    assert_eq!(links, tcp);
 }
 
 /// A persistent pair: two sessions on one TCP connection. The second pays no link or OT setup;
@@ -498,6 +543,8 @@ impl Committer for Posting {
         statement: &[u8; pqtlsn_sol_wire::statement::STATEMENT_LEN],
         resp: &[u8; 32],
         records: &[Vec<u8>],
+        pad: &[u8; 32],
+        salt: &[u8; 32],
     ) -> pqtlsn_mpc::error::Result<()> {
         let mut records = records.to_vec();
         let mut resp = *resp;
@@ -508,7 +555,7 @@ impl Committer for Posting {
             let sid = pqtlsn_sol_wire::statement::Statement::from_bytes(statement).unwrap().sid;
             resp = pqtlsn_mpc::quorum::response_commitment(&sid, &records).unwrap();
         }
-        let r = self.chain.commit(statement, &resp, &records);
+        let r = self.chain.commit(statement, &resp, &records, pad, salt);
         *self.posted.lock().unwrap() = Some(records);
         r
     }
@@ -553,7 +600,18 @@ fn check_release(chain: &FakeChain, pk: &[u8; 40], digest: &[u8; 32], resp: &[u8
         SeatRelease { program_id: [0; 32], request: *req, statement_digest: *digest, resp_commit: *resp, n_records, seat: *seat, share: *share };
     let h = pqtlsn_crypto::keccak::Keccak256;
     assert_eq!(pqtlsn_sol_wire::jorts::verify(&h, pk, &rel.digest(&h), sig.as_slice().try_into().unwrap()), Some(0));
-    assert_eq!(&share[..], sats, "under chain order there is no pad: a one-seat share is SATS_0");
+    // The one seat's share is SATS_0 xor the prover's pad, which went on-chain with the commitment.
+    assert_ne!(&share[..], sats, "the seat never held SATS_0");
+    let pad = chain.pad(req).expect("the commitment carried the pad");
+    assert_eq!(share.iter().zip(&pad).map(|(a, b)| a ^ b).collect::<Vec<u8>>(), sats, "share xor pad is SATS_0");
+}
+
+/// Leaves the seat's Jorts journal at `journal` records as spent; the journal must be the one the
+/// seat opened (its first line names the key).
+fn leaves_spent(journal: &std::path::Path) -> usize {
+    let text = std::fs::read_to_string(journal).expect("the seat's journal");
+    assert!(text.starts_with("key "), "a journal the seat opened");
+    text.lines().filter(|l| l.starts_with("release ") || l.starts_with("leaf ")).count()
 }
 
 fn fresh_journal(tag: &str) -> std::path::PathBuf {
@@ -586,9 +644,10 @@ fn asymmetric_chain_ordered_session_signs_after_the_finalized_commitment() {
     let resp = pqtlsn_mpc::quorum::response_commitment(&pqtlsn_wire_sid(&n.release.signed_message), &n.response_records).unwrap();
     check_release(&chain, &pk, &digest, &resp, n.response_records.len() as u32, &seen.sats);
     assert!(session.parties[NOTARY].gtp.as_ref().unwrap().proven(), "the notary signed after the proof");
-    // Coordinator #9842: nothing the seat holds in the clear opens the request (the client traffic
-    // secret is never the seat's), while under chain order its share opens the response: the mode
-    // is for public responses, never for hiding the answer from the seats.
+    // sol-review-3 H1: nothing the seat holds in the clear opens a request record (the client
+    // traffic secret is never the seat's) or a response record: its share is of SATS_0 xor the
+    // prover's pad, so it cannot seal records an on-path party could inject in the server's place.
+    // The control: its share xor the pad the prover posted at commit opens the response.
     let held = session.parties[NOTARY].clear_secrets();
     assert!(!held.is_empty());
     let opens = |secret: &[u8], record: &[u8], seq: u64| {
@@ -606,7 +665,12 @@ fn asymmetric_chain_ordered_session_signs_after_the_finalized_commitment() {
     for (seq, rec) in n.request_records.iter().enumerate() {
         assert!(held.iter().all(|s| !opens(s, rec, seq as u64)), "a seat's secret opens request record {seq}");
     }
-    assert!(held.iter().any(|s| opens(s, &n.response_records[0], 0)), "the control: the seat's share opens the response");
+    for (seq, rec) in n.response_records.iter().enumerate() {
+        assert!(held.iter().all(|s| !opens(s, rec, seq as u64)), "a seat's secret opens response record {seq}");
+    }
+    let pad = chain.pad(&ACCT).unwrap();
+    let unpad = |h: &Vec<u8>| -> Vec<u8> { h.iter().zip(&pad).map(|(a, b)| a ^ b).collect() };
+    assert!(held.iter().any(|h| opens(&unpad(h), &n.response_records[0], 0)), "the control: share xor the posted pad opens the response");
     let _ = std::fs::remove_file(&journal);
 }
 
@@ -638,7 +702,7 @@ fn asymmetric_prover_fabricating_records_gets_no_signature_under_chain_ordering(
     assert!(session.parties[NOTARY].gtp.as_ref().unwrap().revealed(), "the notary opened its inputs, after the finalization");
     assert!(session.parties[NOTARY].signed_statement().is_none(), "nothing signed");
     assert!(chain.releases.lock().unwrap().is_empty(), "nothing released on-chain");
-    assert!(std::fs::read_to_string(&journal).unwrap_or_default().is_empty(), "no Jorts leaf spent");
+    assert_eq!(leaves_spent(&journal), 0, "no Jorts leaf spent");
     let _ = std::fs::remove_file(&journal);
 }
 
@@ -670,7 +734,7 @@ fn asymmetric_notary_opens_nothing_before_the_commitment_is_finalized() {
     assert!(!session.parties[NOTARY].gtp.as_ref().unwrap().revealed(), "the notary opened its inputs before finalization");
     assert!(session.parties[NOTARY].signed_statement().is_none(), "nothing signed");
     assert!(chain.releases.lock().unwrap().is_empty(), "nothing released on-chain");
-    assert!(std::fs::read_to_string(&journal).unwrap_or_default().is_empty(), "no Jorts leaf spent");
+    assert_eq!(leaves_spent(&journal), 0, "no Jorts leaf spent");
     let _ = std::fs::remove_file(&journal);
 }
 
@@ -740,6 +804,14 @@ fn remote_notary_serves_chain_order_only_for_an_open_request_it_can_watch() {
     let why = refused(connect_prover(stale, policy.clone(), std::net::TcpStream::connect(addr).unwrap()));
     assert!(why.starts_with("the session's slot is not a finalized slot"), "{why}");
     assert!(t.join().unwrap()[0].is_err());
+    // sol-review-3 L7: a request whose seat set lists another owner at this seat's index is
+    // refused at the hello, before any work.
+    chain.add_seat_set(SEAT_SET, &[([0xee; 32], key().public_key())]);
+    let (addr, t) = serve(Some(watch.clone()), 1);
+    let why = refused(connect_prover(cfg(ACCT), policy.clone(), std::net::TcpStream::connect(addr).unwrap()));
+    assert!(why.starts_with("the request's seat set does not list"), "{why}");
+    assert!(t.join().unwrap()[0].is_err());
+    chain.add_seat_set(SEAT_SET, &[(OWNER, key().public_key())]);
 
     // Open: served, signed after the finalized commitment, Jorts signature checked by the prover.
     let (addr, t) = serve(Some(watch), 1);

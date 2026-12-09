@@ -6,7 +6,6 @@
 //! is tested against the native implementation in `pqtlsn-crypto`.
 
 use crate::circuit::{const_bytes, Bit, Builder};
-use crate::shamir;
 use crate::xorand::Artifact;
 use pqtlsn_crypto::field::{Fe1305, Fe25519};
 use pqtlsn_crypto::kdf::{hkdf_label, HashAlg};
@@ -336,50 +335,6 @@ pub fn cbd2_to_additive(b: &mut Builder, bits: &[[Bit; 4]], masks: &[Bits]) -> B
     acc
 }
 
-// ---------------------------------------------------------------------------------------------
-// Shamir sharing over GF(2^8): XOR gates only.
-// ---------------------------------------------------------------------------------------------
-
-/// Multiply the byte `v` by the public constant `c` in `GF(2^8)`.
-pub fn gf256_mul_const(b: &mut Builder, v: &[Bit], c: u8) -> Bits {
-    assert_eq!(v.len(), 8);
-    let cols = shamir::mul_const_columns(c);
-    (0..8)
-        .map(|r| {
-            let mut acc = Bit::ZERO;
-            for (i, col) in cols.iter().enumerate() {
-                if (col >> r) & 1 == 1 {
-                    acc = b.xor(acc, v[i]);
-                }
-            }
-            acc
-        })
-        .collect()
-}
-
-/// Shamir shares of the byte string `secret` for `seats` seats: `coeffs` are the `t - 1` random
-/// coefficient strings. Share `j` is `secret + sum_k coeffs[k-1] * x_j^k` bytewise. No AND gates.
-pub fn shamir_shares(b: &mut Builder, secret: &[Bit], coeffs: &[Bits], seats: usize) -> Vec<Bits> {
-    assert!(secret.len().is_multiple_of(8) && coeffs.iter().all(|c| c.len() == secret.len()));
-    (0..seats)
-        .map(|j| {
-            let x = shamir::eval_point(j);
-            let mut share = secret.to_vec();
-            let mut xp = 1u8;
-            for c in coeffs {
-                xp = shamir::gf256_mul(xp, x);
-                for (byte, cb) in c.chunks(8).enumerate() {
-                    let prod = gf256_mul_const(b, cb, xp);
-                    for r in 0..8 {
-                        share[8 * byte + r] = b.xor(share[8 * byte + r], prod[r]);
-                    }
-                }
-            }
-            share
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -634,22 +589,6 @@ mod tests {
         let masks = vec![b.inputs(1, 12)];
         let _ = cbd2_to_additive(&mut b, &bits, &masks);
         assert!(b.and_count() <= 40, "{}", b.and_count());
-    }
-
-    #[test]
-    fn shamir_gadget_matches_native_and_is_linear() {
-        let mut prg = Prg::new(&[8u8; 32], 0);
-        let secret = prg.bytes(32);
-        let coeffs = vec![prg.bytes(32), prg.bytes(32)];
-        let mut inp = secret.clone();
-        inp.extend(coeffs.concat());
-        let (out, c) = run(&inp, |b, i| {
-            let cs: Vec<Bits> = vec![i[256..512].to_vec(), i[512..768].to_vec()];
-            shamir_shares(b, &i[..256], &cs, 5).concat()
-        });
-        assert_eq!(c.ands, 0);
-        let want = shamir::share_with_coeffs(&secret, &coeffs, 5);
-        assert_eq!(out, want.concat());
     }
 }
 

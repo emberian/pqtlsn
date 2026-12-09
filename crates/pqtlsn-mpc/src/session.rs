@@ -218,6 +218,11 @@ pub trait HandshakeEngine {
     fn chain_binding(&self) -> Result<(ReleaseOrder, crate::quorum::ChainBinding)> {
         Ok((ReleaseOrder::Relayed, crate::quorum::ChainBinding::default()))
     }
+    /// Under chain-ordered release, [`crate::quorum::pad_commitment`] as the application stage
+    /// output it; zero otherwise.
+    fn pad_commitment(&self) -> [u8; 32] {
+        [0; 32]
+    }
     /// The server's encrypted application records, as received and before anyone can read them;
     /// returns their commitment as every party computed it.
     fn response(&mut self, records: &[Vec<u8>]) -> Result<[u8; 32]>;

@@ -78,6 +78,16 @@ pub fn sats_commitment(sats: &[u8]) -> [u8; 32] {
     pqtlsn_sol_wire::digest::sats_commitment(&pqtlsn_crypto::keccak::Keccak256, sats)
 }
 
+/// `Keccak-256("pqtlsn/pad" || pad || salt)` ([`pqtlsn_sol_wire::digest::pad_commitment`]): under
+/// chain-ordered release, the commitment to the prover's pad on `SATS_0`, which the application
+/// stage outputs to every party (`PqTlsn.Circuit.Release.padCommit_eval`) and the statement
+/// carries. The prover posts the pad and the salt with its response commitment and the program
+/// refuses them unless they open it.
+#[must_use]
+pub fn pad_commitment(pad: &[u8], salt: &[u8; 32]) -> [u8; 32] {
+    pqtlsn_sol_wire::digest::pad_commitment(&pqtlsn_crypto::keccak::Keccak256, pad, salt)
+}
+
 /// The share commitment of a seat outside the committee ([`crate::session::Committee`]):
 /// `SHA3-256("pqtlsn/outer-share" || sid || seat || v)` of the masked share `v` the computation
 /// output publicly. That seat never holds its share inside the computation, so it cannot commit
@@ -124,6 +134,9 @@ pub struct Statement {
     pub resp_ciphertext_commit: [u8; 32],
     /// [`sats_commitment`] of the secret the seats release.
     pub sats_commitment: [u8; 32],
+    /// Under [`ReleaseOrder::ChainOrdered`], [`pad_commitment`] of the prover's pad on that secret
+    /// and its salt, output by the application stage; zero otherwise.
+    pub pad_commitment: [u8; 32],
     /// [`pqtlsn_tls::request::template_digest`] of the request as every seat checked it: the
     /// public bytes, and where the private bytes are with their class. All zero if the session
     /// sent no request. A verifier given the template sees exactly what was asked.
@@ -297,6 +310,7 @@ pub fn signed_message(
         submitter: st.chain.submitter,
         slot: st.chain.slot,
         slot_hash: st.chain.slot_hash,
+        pad_commit: st.pad_commitment,
     };
     let mut v = wire.to_bytes().to_vec();
     v.push(u8::try_from(st.server_name.len()).expect("a DNS name is at most 253 bytes"));
@@ -383,6 +397,7 @@ impl SignedMessage {
             req_commit: w.req_commit,
             resp_ciphertext_commit: w.resp_commit,
             sats_commitment: w.sats_commit,
+            pad_commitment: w.pad_commit,
             request_template: w.template,
             context: w.request_account,
             release: w.release,
@@ -528,6 +543,7 @@ impl SessionParty {
             req_commit: self.request_commit()?,
             resp_ciphertext_commit: self.resp_commit?,
             sats_commitment: self.sats_commitment?,
+            pad_commitment: if self.cfg.release == ReleaseOrder::ChainOrdered { self.pad_commitment? } else { [0; 32] },
             request_template: self.request_template.unwrap_or_default(),
             context: self.cfg.context,
             release: self.cfg.release,
@@ -601,7 +617,7 @@ impl SessionParty {
             seat: u8::try_from(seat).map_err(|_| MpcError::Refused("seat index"))?,
             share,
         };
-        let sig = self.identity.release_jorts(message, &rel)?;
+        let sig = self.identity.release_jorts(message, &rel, reg.claim_slot)?;
         if let Err(e) = releaser.release(&self.cfg.context, rel.seat, &share, &sig) {
             let landed = view
                 .account(&self.cfg.context)?
@@ -665,7 +681,10 @@ impl SessionParty {
             if cfg.release == ReleaseOrder::ChainOrdered {
                 let (resp, records) = self.chain_response.as_ref().ok_or(MpcError::Protocol("the response is not committed"))?;
                 let committer = self.committer.clone().ok_or(MpcError::Refused("chain-ordered release without a way to commit"))?;
-                committer.commit(signed_part(&message).expect("a whole message"), resp, records)?;
+                let pad: [u8; 32] =
+                    self.sats_pad.as_deref().and_then(|p| p.try_into().ok()).ok_or(MpcError::Refused("the program opens SHA-256 suites only"))?;
+                let salt = self.pad_salt.ok_or(MpcError::Protocol("no pad commitment"))?;
+                committer.commit(signed_part(&message).expect("a whole message"), resp, records, &pad, &salt)?;
             }
             // Asymmetric engine: the seat opens its inputs only for a statement it accepts, and
             // signs only after the proof of every garbled stage verifies.
@@ -866,7 +885,7 @@ fn subsets(n: usize, k: usize) -> Vec<Vec<usize>> {
 /// Seconds since the Unix epoch by this machine's clock.
 #[must_use]
 pub fn unix_now() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+    pqtlsn_crypto::platform::unix_time().as_secs()
 }
 
 /// Convenience for verifiers: does `release` carry a quorum of valid receipts under `seat_keys`?
@@ -1047,6 +1066,7 @@ mod tests {
             context: p.cfg.context,
             release: p.cfg.release,
             chain: p.chain_binding().unwrap(),
+            pad_commitment: p.pad_commitment.unwrap_or_default(),
             ..statement_with(p.sats_commitment.unwrap(), resp, p.request_commit().unwrap())
         }
     }
@@ -1054,6 +1074,7 @@ mod tests {
     fn statement_with(sats_commitment: [u8; 32], resp: u8, req_commit: [u8; 32]) -> Statement {
         Statement {
             sats_commitment,
+            pad_commitment: [0; 32],
             group: NamedGroup::MlKem1024,
             suite: CipherSuite::ChaCha20Poly1305Sha256,
             time_unix: unix_now(),
@@ -1097,8 +1118,8 @@ mod tests {
     }
 
     /// A 2-of-3 session under chain-ordered release for request account `ACCT`, whose seat set
-    /// lists `ids`: the seats share `SATS_0` itself (no pad, as the application stage deals it under
-    /// chain order) and post their releases to `chain`.
+    /// lists `ids`: the seats share `SATS_0 xor pad`, the statement carries the pad's commitment,
+    /// and the seats post their releases to `chain`.
     fn synthetic_chain_with(chain: &Arc<crate::chain::FakeChain>, ids: &[Arc<crate::identity::SeatIdentity>]) -> (Session, Vec<u8>, Vec<[u8; 40]>) {
         let (mut s, sats) = synthetic(3, 2, &[]);
         let jorts_pks: Vec<[u8; 40]> = ids.iter().map(|id| crate::identity::Identity::jorts_public_key(&**id).unwrap()).collect();
@@ -1106,7 +1127,9 @@ mod tests {
         chain.register(ACCT, SUBMITTER, 1_000, true);
         let slot_hash = chain.add_slot(7);
         let mut prg = Prg::new(&[0x44; 32], 0);
-        let shares = shamir::share(&sats, 2, 3, &mut prg);
+        let (pad, pad_salt) = (prg.bytes(32), prg.seed());
+        let padded: Vec<u8> = sats.iter().zip(&pad).map(|(a, b)| a ^ b).collect();
+        let shares = shamir::share(&padded, 2, 3, &mut prg);
         let sid = s.parties[0].party.sid;
         let mut coms = Vec::new();
         for (j, share) in shares.into_iter().enumerate() {
@@ -1114,7 +1137,11 @@ mod tests {
             coms.push(commitment(b"sats-share", &sid, j + 1, &share, &salt));
             s.parties[j + 1].sats_share = Some((share, salt));
         }
-        s.parties[0].sats_pad = Some(vec![0; 32]);
+        s.parties[0].sats_pad = Some(pad.clone());
+        s.parties[0].pad_salt = Some(pad_salt);
+        for p in &mut s.parties {
+            p.pad_commitment = Some(pad_commitment(&pad, &pad_salt));
+        }
         for (j, id) in ids.iter().enumerate() {
             let pk = crate::identity::Identity::public_key(&**id);
             for p in &mut s.parties {
@@ -1175,7 +1202,11 @@ mod tests {
             assert!(pqtlsn_sol_wire::jorts::verify(&Keccak256, &jorts_pks[usize::from(*seat)], &rel.digest(&Keccak256), j).is_some());
         }
         let pts: Vec<(u8, [u8; 32])> = posted.iter().take(2).map(|(_, k, sh, _)| (*k, *sh)).collect();
-        assert_eq!(reconstruct(&pts).map(|x| x.to_vec()), Some(sats), "two posted shares are the secret");
+        // Two posted shares are the secret xor the pad, which the commitment carried.
+        let pad = chain.pad(&ACCT).expect("the commitment carried the pad");
+        let padded = reconstruct(&pts).unwrap();
+        assert_ne!(padded.to_vec(), sats, "the seats' shares alone are not the secret");
+        assert_eq!(padded.iter().zip(&pad).map(|(a, b)| a ^ b).collect::<Vec<u8>>(), sats, "the posted shares xor the posted pad");
         // Nothing Jorts went to the prover: the chain holds the releases.
         assert!(r.signatures.iter().all(|x| x.jorts.is_empty()));
         // The statement passes the program's profile check for its program and cluster.

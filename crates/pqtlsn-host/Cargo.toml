@@ -1,0 +1,15 @@
+[package]
+name = "pqtlsn-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "The functions a host page supplies to a pqtlsn seat compiled to wasm32-unknown-unknown"
+
+# Empty on every other target. On wasm32-unknown-unknown the operating system's randomness for
+# every crate in the build (getrandom's `custom` hook) comes from here too.
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+getrandom = { workspace = true, features = ["custom"] }
+
+[lints]
+workspace = true

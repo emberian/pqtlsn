@@ -7,13 +7,12 @@ removed when its fix lands:
 - A seat that double-signed escapes slashing by rotating its key first (F8b).
 - Seat keys are not bound into the signed statement; off-chain verifiers rely on `verify` refusing a repeated
   key and on `--pin` listing each seat's key in order (G2, part 3).
-- The Shamir sharing of the traffic secret at release is computed outside the Lean-emitted programs.
-- With the prover's pad gone, one seat holds the server traffic key during a two-party session; with a
-  network attacker it can get forged records committed (review-3 H1).
-- A prover is paid in full for a server alert it provoked, without fetching anything (H2).
-- Idle seats, and seats that post a wrong share, are paid (H3).
+- A prover is paid in full for a server alert it provoked, without fetching anything (review-3 H2; the
+  payout rule awaits a design decision).
+- With `t = n`, a seat that posts a wrong share cannot be told apart and the request ends with the seats
+  silent (H3, the `t = n` part).
 
-Medium and low findings of the third review (M1 to M3, L1 to L7) are also open.
+Low findings of the third review (L1 to L5, L7) are also open.
 
 Deployment to devnet or mainnet is ember's decision. Nothing below has been run against devnet; it
 has been run end to end against a local `solana-test-validator` (Agave 4.0.2).

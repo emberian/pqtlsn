@@ -25,6 +25,8 @@ use std::time::Duration;
 
 pub const STATEMENT_FILE: &str = "statement.bin";
 pub const RECORDS_FILE: &str = "resp_records.bin";
+/// The prover's pad on the released secret, then the salt of its commitment (32 + 32 bytes).
+pub const PAD_FILE: &str = "pad.bin";
 
 /// The file of seat `k`'s release.
 #[must_use]
@@ -46,9 +48,9 @@ fn put(dir: &Path, name: &str, bytes: &[u8]) -> Result<PathBuf> {
     Ok(path)
 }
 
-/// The commitment's files: the statement and the response records.
-pub fn write_commit(dir: &Path, statement: &[u8; STATEMENT_LEN], records: &[Vec<u8>]) -> Result<Vec<PathBuf>> {
-    Ok(vec![put(dir, STATEMENT_FILE, statement)?, put(dir, RECORDS_FILE, &records.concat())?])
+/// The commitment's files: the statement, the response records, and the pad with its salt.
+pub fn write_commit(dir: &Path, statement: &[u8; STATEMENT_LEN], records: &[Vec<u8>], pad: &[u8; 32], salt: &[u8; 32]) -> Result<Vec<PathBuf>> {
+    Ok(vec![put(dir, STATEMENT_FILE, statement)?, put(dir, RECORDS_FILE, &records.concat())?, put(dir, PAD_FILE, &[&pad[..], salt].concat())?])
 }
 
 /// The prover's session directory from a chain-ordered receipt.
@@ -57,7 +59,11 @@ pub fn write_session(dir: &Path, receipt: &Receipt) -> Result<Vec<PathBuf>> {
     if m.statement.release != ReleaseOrder::ChainOrdered {
         return Err(MpcError::Refused("the receipt is not for chain-ordered release"));
     }
-    write_commit(dir, signed_part(&receipt.signed_message).expect("parsed"), &receipt.response_records)
+    // What `pqtlsn-sol open` streams: the pad went on-chain with the commitment.
+    Ok(vec![
+        put(dir, STATEMENT_FILE, signed_part(&receipt.signed_message).expect("parsed"))?,
+        put(dir, RECORDS_FILE, &receipt.response_records.concat())?,
+    ])
 }
 
 /// A seat's [`Releaser`] for a client in another process: it writes the release into
@@ -106,9 +112,9 @@ pub struct FileCommitter {
 }
 
 impl Committer for FileCommitter {
-    fn commit(&self, statement: &[u8; STATEMENT_LEN], _resp_commit: &[u8; 32], records: &[Vec<u8>]) -> Result<()> {
+    fn commit(&self, statement: &[u8; STATEMENT_LEN], _resp_commit: &[u8; 32], records: &[Vec<u8>], pad: &[u8; 32], salt: &[u8; 32]) -> Result<()> {
         let w = pqtlsn_sol_wire::statement::Statement::from_bytes(statement).map_err(|_| MpcError::Malformed("statement"))?;
-        write_commit(&self.dir, statement, records)?;
+        write_commit(&self.dir, statement, records, pad, salt)?;
         if let Some(cmd) = &self.submit {
             let ok = std::process::Command::new("sh")
                 .arg("-c")
@@ -161,7 +167,8 @@ mod tests {
         let records = vec![rec(10), rec(2000), rec(64 * 14)];
         let dir = std::env::temp_dir().join(format!("pqtlsn-sol-session-{}", std::process::id()));
         let st = [0u8; STATEMENT_LEN];
-        write_commit(&dir, &st, &records).unwrap();
+        write_commit(&dir, &st, &records, &[5; 32], &[6; 32]).unwrap();
+        assert_eq!(std::fs::read(dir.join(PAD_FILE)).unwrap(), [[5u8; 32], [6; 32]].concat());
         let back = read_records(&std::fs::read(dir.join(RECORDS_FILE)).unwrap()).unwrap();
         assert_eq!(back, records);
         assert_eq!(std::fs::read(dir.join(STATEMENT_FILE)).unwrap(), st);

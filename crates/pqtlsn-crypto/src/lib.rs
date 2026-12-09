@@ -31,6 +31,7 @@ pub mod keccak;
 pub mod mldsa;
 pub mod mlkem;
 pub mod ot;
+pub mod platform;
 pub mod poly1305;
 pub mod rng;
 pub mod sha2;

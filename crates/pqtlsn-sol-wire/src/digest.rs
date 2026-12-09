@@ -5,6 +5,8 @@ use crate::Keccak;
 
 /// Domain of [`sats_commitment`].
 pub const SATS_DOMAIN: &[u8] = b"pqtlsn/sats";
+/// Domain of [`pad_commitment`].
+pub const PAD_DOMAIN: &[u8] = b"pqtlsn/pad";
 /// Domain of [`server_id`].
 pub const SERVER_DOMAIN: &[u8] = b"pqtlsn/server";
 /// Domain of [`transcript_id`].
@@ -21,6 +23,16 @@ pub const SHARES_DOMAIN: &[u8] = b"pqtlsn/shares";
 #[must_use]
 pub fn sats_commitment<H: Keccak>(h: &H, sats: &[u8]) -> [u8; 32] {
     h.hashv(&[SATS_DOMAIN, sats])
+}
+
+/// `Keccak-256("pqtlsn/pad" || pad || salt)`: under chain-ordered release, the commitment to the
+/// prover's pad on `SATS_0` (the hash length) and a 32-byte salt it chose, computed in the MPC
+/// (`PqTlsn.Circuit.Release.padCommit_eval`) and carried in the statement. The prover posts both
+/// with its response commitment; the program refuses them unless they open it, and recovers
+/// `SATS_0` as the seats' shares combined, xor the pad.
+#[must_use]
+pub fn pad_commitment<H: Keccak>(h: &H, pad: &[u8], salt: &[u8; 32]) -> [u8; 32] {
+    h.hashv(&[PAD_DOMAIN, pad, salt])
 }
 
 /// `Keccak-256("pqtlsn/server" || len (1) || server_name || SHA-256(SubjectPublicKeyInfo))`: the

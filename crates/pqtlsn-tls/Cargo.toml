@@ -8,10 +8,22 @@ repository.workspace = true
 [dependencies]
 pqtlsn-crypto = { path = "../pqtlsn-crypto" }
 rustls-pki-types = "1.15.1"
-rustls-webpki = { version = "0.103.8", features = ["ring"] }
+rustls-webpki = { version = "0.103.8", default-features = false, features = ["alloc"] }
+# The signature algorithms of chain validation and CertificateVerify (src/sigalgs.rs): pure Rust,
+# so every target builds the same verifier and a wasm32 seat builds without a C compiler.
+p256 = { version = "0.13", default-features = false, features = ["ecdsa"] }
+p384 = { version = "0.13", default-features = false, features = ["ecdsa"] }
+rsa = { version = "0.9", default-features = false, features = ["u64_digit"] }
+ed25519-dalek = { version = "2", default-features = false, features = ["fast"] }
+sha2 = { version = "0.10", default-features = false, features = ["oid"] }
 webpki-roots = "1.0.12"
 x509-parser = "0.18.1"
 zeroize = { workspace = true }
+
+[dev-dependencies]
+# tests/sigalgs.rs: the ring algorithms src/sigalgs.rs replaces, and ring to make signatures.
+rustls-webpki = { version = "0.103.8", features = ["ring"] }
+ring = "0.17"
 
 [lints]
 workspace = true

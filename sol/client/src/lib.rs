@@ -251,9 +251,11 @@ impl Ix {
         statement: &[u8; pqtlsn_sol_wire::statement::STATEMENT_LEN],
         resp_commit: &[u8; 32],
         n_records: u32,
+        pad: &[u8; 32],
+        salt: &[u8; 32],
     ) -> Instruction {
         let mut d = vec![0u8; ix::COMMIT_LEN];
-        let n = ix::commit(&mut d, statement, resp_commit, n_records).expect("buffer is COMMIT_LEN");
+        let n = ix::commit(&mut d, statement, resp_commit, n_records, pad, salt).expect("buffer is COMMIT_LEN");
         d.truncate(n);
         let slot_hashes = Address::new_from_array(pqtlsn_sol_wire::slots::ID);
         self.ix(vec![rs(submitter), w(req), r(set), r(slot_hashes)], d)
@@ -343,6 +345,39 @@ impl Ix {
 /// Instruction data per stream transaction: a legacy transaction of 1,232 B less the 239 B the
 /// payer's signature, the four keys (payer, request, program, compute-budget program), the
 /// blockhash and the compute-budget instruction take (measured in LiteSVM).
+/// For a request still committed with at least `t` shares released (a wrong one among the lowest
+/// `t` the program tried): a set of exactly `t` released seats whose shares, xor the pad posted at
+/// commit, give the committed secret, for `Reconstruct` (sol-review-3 M3). `None` if no set does or
+/// the account is not a committed request.
+#[must_use]
+pub fn reconstructing_subset(data: &[u8]) -> Option<u32> {
+    use pqtlsn_sol_wire::release::{reconstruct, SHARE_LEN};
+    use request as rq;
+    if data.len() < pqtlsn_sol_program::tail::SHARES + seats::MAX * SHARE_LEN || data[rq::STATE] != rq::COMMITTED {
+        return None;
+    }
+    let u32_at = |i: usize| u32::from_le_bytes(data[i..i + 4].try_into().unwrap());
+    let released = u32_at(rq::RELEASED_SEATS) & ((1u32 << seats::MAX) - 1);
+    let t = u32::from(data[rq::THRESHOLD]);
+    let pad: [u8; 32] = data[rq::PAD..rq::PAD + 32].try_into().unwrap();
+    let committed: [u8; 32] = data[rq::SATS_COMMIT..rq::SATS_COMMIT + 32].try_into().unwrap();
+    let share = |k: usize| -> [u8; SHARE_LEN] { data[pqtlsn_sol_program::tail::SHARES + k * SHARE_LEN..][..SHARE_LEN].try_into().unwrap() };
+    let mut sub = released;
+    while sub != 0 {
+        if sub.count_ones() == t {
+            let pts: Vec<(u8, [u8; SHARE_LEN])> = (0..seats::MAX).filter(|k| sub & (1 << k) != 0).map(|k| (k as u8, share(k))).collect();
+            if let Some(mut s) = reconstruct(&pts) {
+                s.iter_mut().zip(&pad).for_each(|(a, p)| *a ^= p);
+                if pqtlsn_sol_wire::digest::sats_commitment(&pqtlsn_crypto::keccak::Keccak256, &s) == committed {
+                    return Some(sub);
+                }
+            }
+        }
+        sub = (sub - 1) & released;
+    }
+    None
+}
+
 pub const STREAM_DATA: usize = 993;
 
 /// One [`Ix::stream`] transaction's payload: the record it begins (header and tag), the

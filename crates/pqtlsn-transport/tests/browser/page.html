@@ -1,0 +1,61 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>pqtlsn transport bench</title>
+<script type="module">
+import { dialDirect } from "/seat/rtc-direct.js";
+
+function hex(s) { return new Uint8Array(s.match(/../g).map((h) => parseInt(h, 16))); }
+
+// Echo `n` bytes of a pattern and check they come back intact and in order.
+async function echo(regHex, n) {
+  const t0 = performance.now();
+  const t = await dialDirect(hex(regHex));
+  const opened = performance.now() - t0;
+  const sent = new Uint8Array(n);
+  for (let i = 0; i < n; i++) sent[i] = (i * 2654435761) >>> 24;
+  let got = 0, bad = -1;
+  const done = new Promise((resolve) => {
+    t.onbytes = (b) => {
+      for (let i = 0; i < b.length; i++) if (bad < 0 && b[i] !== sent[got + i]) bad = got + i;
+      got += b.length;
+      if (got >= n) resolve();
+    };
+  });
+  // Odd write sizes: boundaries mean nothing.
+  for (let i = 0; i < n; i += 100003) t.send(sent.subarray(i, Math.min(n, i + 100003)));
+  await done;
+  const ms = performance.now() - t0;
+  t.close();
+  return { opened_ms: opened, total_ms: ms, bytes: n, first_bad: bad };
+}
+
+// Play the notary's side of a recorded session: send what it sent; before each later send, wait
+// for everything it had received by then.
+async function replay(regHex, traceText) {
+  const events = traceText.trim().split("\n").map((l) => { const [k, n] = l.split(" "); return [k, +n]; });
+  const t0 = performance.now();
+  const t = await dialDirect(hex(regHex));
+  const opened = performance.now() - t0;
+  let have = 0;
+  let want = 0, wake = null;
+  t.onbytes = (b) => { have += b.length; if (wake && have >= want) { const w = wake; wake = null; w(); } };
+  const start = performance.now();
+  let slowest = [0, 0, 0];
+  let need = 0;
+  for (let i = 0; i < events.length; i++) {
+    const [k, n] = events[i];
+    if (k === "S") { t.send(new Uint8Array(n)); continue; }
+    need += n;
+    const w0 = performance.now();
+    if (have < need) { want = need; await new Promise((r) => { wake = r; }); }
+    const d = performance.now() - w0;
+    if (d > slowest[2]) slowest = [i, n, d];
+  }
+  const wall = performance.now() - start;
+  t.close();
+  return { opened_ms: opened, wall_ms: wall, slowest_event: slowest[0], slowest_bytes: slowest[1], slowest_ms: slowest[2], received: have };
+}
+
+window.bench = { echo, replay };
+window.ready = true;
+</script>

@@ -118,6 +118,13 @@ pub fn gf_inv(a: u8) -> u8 {
 /// secret's commitment.
 #[must_use]
 pub fn reconstruct(shares: &[(u8, [u8; SHARE_LEN])]) -> Option<[u8; SHARE_LEN]> {
+    interpolate_at(shares, 0)
+}
+
+/// The polynomial through `shares` (seat `k` at the point `k + 1`) evaluated at `x`: at `0` the
+/// secret, at `k + 1` the share seat `k` should hold. `None` for a repeated or out-of-range point.
+#[must_use]
+pub fn interpolate_at(shares: &[(u8, [u8; SHARE_LEN])], x: u8) -> Option<[u8; SHARE_LEN]> {
     let mut out = [0u8; SHARE_LEN];
     for (j, (sj, yj)) in shares.iter().enumerate() {
         let xj = sj.checked_add(1)?;
@@ -130,7 +137,7 @@ pub fn reconstruct(shares: &[(u8, [u8; SHARE_LEN])]) -> Option<[u8; SHARE_LEN]> 
             if xm == xj {
                 return None;
             }
-            num = gf_mul(num, xm);
+            num = gf_mul(num, x ^ xm);
             den = gf_mul(den, xm ^ xj);
         }
         let l = gf_mul(num, gf_inv(den));
@@ -160,6 +167,24 @@ pub fn share(secret: &[u8; SHARE_LEN], coeffs: &[[u8; SHARE_LEN]], out: &mut [[u
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The polynomial through any `t` shares gives every other share, and the secret at 0.
+    #[test]
+    fn interpolation_gives_every_share() {
+        let secret = [0x5a; SHARE_LEN];
+        let coeffs = [[0x11; SHARE_LEN], [0xc3; SHARE_LEN]];
+        let mut shares = [[0u8; SHARE_LEN]; 6];
+        share(&secret, &coeffs, &mut shares);
+        let pts = [(1u8, shares[1]), (3, shares[3]), (4, shares[4])];
+        assert_eq!(reconstruct(&pts), Some(secret));
+        for (k, sh) in shares.iter().enumerate() {
+            assert_eq!(interpolate_at(&pts, k as u8 + 1).as_ref(), Some(sh), "seat {k}");
+        }
+        let mut wrong = shares[2];
+        wrong[0] ^= 1;
+        assert_ne!(interpolate_at(&pts, 3), Some(wrong));
+        assert_eq!(interpolate_at(&[(1, shares[1]), (1, shares[1])], 0), None);
+    }
     use crate::test_hash::H;
 
     #[test]

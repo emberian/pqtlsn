@@ -12,7 +12,9 @@ import PqTlsn.Circuit.Arith
 import PqTlsn.Circuit.KeyUpdate
 import PqTlsn.Circuit.Text
 import PqTlsn.Circuit.AppStage
+import PqTlsn.Circuit.Release
 import PqTlsn.Circuit.KeySchedule
+import PqTlsn.Circuit.KeyScheduleGated
 import PqTlsn.Circuit.HandshakeSplit
 import PqTlsn.Circuit.Resumption
 import PqTlsn.Circuit.Hybrid

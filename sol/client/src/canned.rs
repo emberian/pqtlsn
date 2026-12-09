@@ -84,6 +84,10 @@ pub fn records(spec: &Spec, sats: &[u8; 32]) -> Vec<Vec<u8>> {
 #[derive(Clone)]
 pub struct Session {
     pub sats: [u8; 32],
+    /// The prover's pad on the secret and the salt of its commitment (a function of the secret,
+    /// so a test's values are stable).
+    pub pad: [u8; 32],
+    pub salt: [u8; 32],
     pub statement: Statement,
     pub records: Vec<Vec<u8>>,
     pub resp_commit: [u8; 32],
@@ -107,7 +111,10 @@ pub struct Context {
 }
 
 pub fn session(ctx: &Context, sats: [u8; 32], sid: [u8; 32], records: Vec<Vec<u8>>) -> Session {
+    use pqtlsn_sol_wire::Keccak;
     let resp_commit = commitment(&Keccak256, RESPONSE_DOMAIN, &sid, records.iter().map(Vec::as_slice)).expect("well-formed records");
+    let pad = Keccak256.hashv(&[b"canned/pad", &sats]);
+    let salt = Keccak256.hashv(&[b"canned/salt", &sats]);
     let statement = Statement {
         program_id: ctx.program_id,
         genesis: ctx.genesis,
@@ -133,19 +140,22 @@ pub fn session(ctx: &Context, sats: [u8; 32], sid: [u8; 32], records: Vec<Vec<u8
         submitter: ctx.submitter,
         slot: ctx.slot,
         slot_hash: ctx.slot_hash,
+        pad_commit: digest::pad_commitment(&Keccak256, &pad, &salt),
     };
-    Session { sats, statement, records, resp_commit }
+    Session { sats, pad, salt, statement, records, resp_commit }
 }
 
 impl Session {
-    /// The seats' Shamir shares of the secret for `n` seats, any `t` reconstructing (GF(2^8),
-    /// bytewise, seat `k` at `k + 1`, as the application stage deals them under chain-ordered
-    /// release); the coefficients are a function of the secret, so a test's shares are stable.
+    /// The seats' Shamir shares of `secret xor pad` for `n` seats, any `t` reconstructing
+    /// (GF(2^8), bytewise, seat `k` at `k + 1`, as the application stage deals them); the
+    /// coefficients are a function of the secret, so a test's shares are stable.
     pub fn shares(&self, n: usize, t: usize) -> Vec<[u8; 32]> {
         use pqtlsn_sol_wire::Keccak;
         let coeffs: Vec<[u8; 32]> = (1..t).map(|j| Keccak256.hashv(&[b"canned/coeff", &self.sats, &[j as u8]])).collect();
+        let mut padded = self.sats;
+        padded.iter_mut().zip(&self.pad).for_each(|(s, p)| *s ^= p);
         let mut out = vec![[0u8; 32]; n];
-        pqtlsn_sol_wire::release::share(&self.sats, &coeffs, &mut out);
+        pqtlsn_sol_wire::release::share(&padded, &coeffs, &mut out);
         out
     }
 }

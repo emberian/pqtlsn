@@ -188,13 +188,12 @@ removed when its fix lands:
 - A seat that double-signed escapes slashing by rotating its key first (F8b).
 - Seat keys are not bound into the signed statement; off-chain verifiers rely on `verify` refusing a repeated
   key and on `--pin` listing each seat's key in order (G2, part 3).
-- The Shamir sharing of the traffic secret at release is computed outside the Lean-emitted programs.
-- With the prover's pad gone, one seat holds the server traffic key during a two-party session; with a
-  network attacker it can get forged records committed (review-3 H1).
-- A prover is paid in full for a server alert it provoked, without fetching anything (H2).
-- Idle seats, and seats that post a wrong share, are paid (H3).
+- A prover is paid in full for a server alert it provoked, without fetching anything (review-3 H2; the
+  payout rule awaits a design decision).
+- With `t = n`, a seat that posts a wrong share cannot be told apart and the request ends with the seats
+  silent (H3, the `t = n` part).
 
-Medium and low findings of the third review (M1 to M3, L1 to L7) are also open.
+Low findings of the third review (L1 to L5, L7) are also open.
 
 A Solana program asks for a value from an HTTPS API, a prover fetches it in a pqtlsn session, and the
 program decrypts the server's response and extracts the value itself. The seats attest as little as
@@ -210,11 +209,15 @@ and its 64-byte chunks). Each seat waits until it reads that commitment, at **fi
 validator its own operator chose (and, under the asymmetric engine, until the proof of the whole computation
 verifies), and only then posts its own `Release`: its Shamir share of the server traffic secret and its
 signature over the share and the commitment it read. The prover never holds a release the chain has not seen.
-Under chain order the application stage shares the secret itself (the prover's pad is the constant zero), so
-once `t` releases are on-chain the program reconstructs the secret and checks it against the commitment the
-seats signed, needing nothing from the prover. The consequence: in this mode a quorum of seats can decrypt the
-response once it has the ciphertext, and in a two-party session the single seat holds the server traffic
-secret during the session. Chain-ordered release is for responses that will be public anyway (the chain
+The seats hold Shamir shares of the secret xor the prover's pad, never the secret: the application stage
+(the Lean-emitted `release_shares` and `pad_commit` programs, theorems `release_eval` and `padCommit_eval`)
+also outputs `Keccak-256("pqtlsn/pad" ‖ pad ‖ salt)`, which the seats sign. The prover posts the pad and salt
+with its commitment and the program refuses them unless they open it; once `t` releases are on-chain the
+program reconstructs, xors the pad and checks the result against the secret's commitment, so a failed
+reconstruction is never the pad's doing. A share off the polynomial the reconstruction found is marked and
+not paid; a release after the secret is out is refused. A seat releases until the deadline or, for a late
+commitment, 150 slots after it, and the stream may run 1,500 slots (plus 40 per record) past the later of
+the deadline and the release. Chain-ordered release is for responses that will be public anyway (the chain
 publishes them). The seats never hold the client traffic secret, so a credential in the request stays hidden. Then anyone streams the ciphertext (`Stream`): every
 transaction carries the Merkle roots that complete the commitment from the bytes streamed so far, so a wrong
 chunk fails its transaction and progress can never be undone, and there is no lock to hold. The program opens

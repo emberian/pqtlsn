@@ -1,0 +1,83 @@
+//! Tier 1 against the native dialer (str0m in the browser's role, built exactly as
+//! `seat/web/rtc-direct.js` builds its side): the link carries bytes intact and in order both
+//! ways under backpressure, and the endpoint's admission bounds hold.
+
+use pqtlsn_mpc::net::Link;
+use pqtlsn_transport::admission::{Admission, Bounds};
+use pqtlsn_transport::rtc::{dial_direct, generate_certificate, DirectConfig, DirectEndpoint};
+use std::time::Duration;
+
+fn endpoint(bounds: Bounds) -> DirectEndpoint {
+    DirectEndpoint::bind(DirectConfig {
+        bind: "127.0.0.1:0".parse().unwrap(),
+        public: None,
+        cert: generate_certificate(),
+        admission: Admission::new(bounds),
+    })
+    .unwrap()
+}
+
+fn read_exact(l: &mut dyn Link, n: usize) -> Vec<u8> {
+    let mut out = vec![0u8; n];
+    let mut got = 0;
+    while got < n {
+        match l.recv(&mut out[got..], Duration::from_secs(90)) {
+            Ok(0) => panic!("closed after {got} of {n} bytes"),
+            Ok(k) => got += k,
+            Err(e) => panic!("recv after {got} of {n}: {e}"),
+        }
+    }
+    out
+}
+
+fn pattern(n: usize, seed: u8) -> Vec<u8> {
+    (0..n).map(|i| (i as u32).wrapping_mul(2_654_435_761).rotate_left(seed as u32) as u8).collect()
+}
+
+#[test]
+fn direct_link_carries_megabytes_both_ways_in_order() {
+    let ep = endpoint(Bounds::default());
+    let reg = ep.registration();
+    assert_eq!(reg.encode().len(), 38);
+    let down = pattern(6 << 20, 3);
+    let up = pattern(1 << 20, 11);
+    let (d2, u2) = (down.clone(), up.clone());
+    let prover = std::thread::spawn(move || {
+        let mut a = ep.accept(Duration::from_secs(10)).expect("a browser link");
+        assert!(a.remote_certhash.as_ref().is_some_and(|h| h.len() == 32));
+        // Odd write sizes: message boundaries mean nothing.
+        for c in d2.chunks(100_003) {
+            a.link.send(c).unwrap();
+        }
+        assert_eq!(read_exact(a.link.as_mut(), u2.len()), u2);
+        a.link.send(b"bye").unwrap();
+        // Hold the endpoint until the dialer has read everything.
+        std::thread::sleep(Duration::from_millis(300));
+        drop(a);
+        ep
+    });
+    let mut l = dial_direct(&reg, "127.0.0.1:0".parse().unwrap(), Duration::from_secs(10)).unwrap();
+    for c in up.chunks(7_777) {
+        l.send(c).unwrap();
+    }
+    assert_eq!(read_exact(l.as_mut(), down.len()), down);
+    assert_eq!(read_exact(l.as_mut(), 3), b"bye");
+    let ep = prover.join().unwrap();
+    drop(l);
+    drop(ep);
+}
+
+#[test]
+fn a_source_gets_one_unclaimed_link_and_a_dropped_link_frees_it() {
+    let ep = endpoint(Bounds { max_per_source: 1, ..Bounds::default() });
+    let reg = ep.registration();
+    let first = dial_direct(&reg, "127.0.0.1:0".parse().unwrap(), Duration::from_secs(10)).unwrap();
+    let a = ep.accept(Duration::from_secs(5)).expect("first link");
+    // Same source (127.0.0.1), still unclaimed: the endpoint never answers the second.
+    assert!(dial_direct(&reg, "127.0.0.1:0".parse().unwrap(), Duration::from_secs(3)).is_err());
+    // Claiming moves the first out of the source's count.
+    a.permit.claimed(std::time::Instant::now()).unwrap();
+    let _second = dial_direct(&reg, "127.0.0.1:0".parse().unwrap(), Duration::from_secs(10)).unwrap();
+    let _b = ep.accept(Duration::from_secs(5)).expect("second link after the claim");
+    drop(first);
+}

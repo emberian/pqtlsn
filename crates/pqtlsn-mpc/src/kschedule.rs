@@ -2,12 +2,50 @@
 //! 18 SHA-256 compressions in the computation instead of 26 (19 instead of 27 for
 //! `X25519MLKEM768`), after Xie, Yang, Wang, Yu, *Garble-then-Prove*, ePrint 2023/964, §5.
 //!
-//! **No session runs these stages** ([`applies`]). Each digest below is seat 1's input alone and
-//! the circuit does not tie it to its label, so the argument under "Why each engine's promise
-//! survives" holds only for honest digests: a notary that inputs the `derived` digest in the
-//! `c hs traffic` slot is shown `D` by Ms, and from it derives `MS`, `CATS_0` and the client write
-//! key (`tests::a_notary_digest_of_another_label_opens_the_client_key`). The statements below about
-//! what the notary learns are false against such a notary.
+//! **Off** ([`applies`]): the stages are repaired (below) but no session runs them until the repair
+//! has been reviewed independently.
+//!
+//! # The defect, and the repair (review F1)
+//!
+//! The first version took each inner digest from seat 1 alone, and the circuit did not tie a
+//! digest to its label, so whoever supplied it chose the label: a two-party notary that input the
+//! `derived` digest in the `c hs traffic` slot was shown `D` by Ms, derived `MS`, `CATS_0` and the
+//! client write key, and read the prover's request (`tests::a_digest_of_another_label_is_refused`
+//! keeps that attack against the ungated program `ks_h2_sha256`).
+//!
+//! Now every party, the prover included, inputs its own copy of each digest, and each stage is a
+//! Lean program gated on agreement (`PqTlsn.Circuit.KeyScheduleGated`, `ks_*_gated_sha256_nN`): it
+//! ORs every bit of every seat's copy XOR the prover's into a flag, ANDs each output of the stage,
+//! opened or kept, with "flag clear", and opens the flag. The prover's copy is the one the stage
+//! computes on. Theorems: `h2G_refuses` .. `a2G_refuses` (on **any** input in which some party's
+//! copy differs from the prover's in any bit, every output is `0` and the flag `1`),
+//! `h2G_eval` .. `a2G_eval` and `schedule_rfc8446` (on the digests every party computes from the
+//! opened `IV1`, `inner_from_iv`, the five stages chained are RFC 8446 §7.1 and §7.3, flags clear).
+//! Every party refuses a stage whose flag is set ([`check_flag`]) before it runs the next.
+//!
+//! What a single malicious party obtains by inputting another digest (another label, another
+//! transcript hash, anything): the flag and zeros. Zeros carry into the next stage as the kept
+//! values, so nothing derived from a secret leaves any later stage either; the honest parties stop
+//! at the flag. It cannot choose the label, because the stage computes on the prover's copy and
+//! opens nothing unless every copy equals it. Revealing the flag reveals only whether the copies
+//! agree, and every digest is a function of values every party already holds (the opened `IV1`
+//! and the transcript hashes), so it says nothing a party could not compute.
+//!
+//! * Authenticated engine (two to five parties): every party's inputs are authenticated and every
+//!   gate, the comparison and the gating included, is evaluated by the maliciously secure
+//!   computation. A malicious seat, or all seats together, or the prover, gets the above. Against
+//!   a prover the stages promise what they did before (it holds no digest it could use to change
+//!   the computation: its copy must equal every seat's).
+//! * Asymmetric engine (prover garbles, notary evaluates): the comparison and gating are gates of
+//!   the garbled stage, so they are among the gates the QuickSilver proof covers. A notary that
+//!   inputs another digest (by its choice of OT labels) evaluates an honestly garbled gate and
+//!   decodes zeros and a set flag. A prover that garbles the stage without the gate is the cheating
+//!   garbler the engine already admits (it could read `SATS_0` that way before): the proof refuses
+//!   it after the response commitment, and it never gains the notary-side view this defect gave.
+//!
+//! The random-oracle argument under "Why each engine's promise survives" below is about honest
+//! digests; the gate is what makes every digest a stage computes on an honest one (equal to the
+//! prover's, which an honest prover computes from the opened `IV1`).
 //!
 //! # What is opened, and to whom
 //!
@@ -53,7 +91,7 @@
 //! None takes a value that exists only after the `ClientHello` other than seat inputs, so under
 //! the asymmetric engine all five are garbled ahead.
 //!
-//! | stage | carried | seats input | opened to every party | kept | compressions |
+//! | stage | carried | every party inputs | opened to every party (gated) | kept (gated) | compressions |
 //! |---|---|---|---|---|---|
 //! | H1 | | (shares) | `IV1(HS)` | `IV2(HS)` | 4 (5 hybrid) |
 //! | H2 | `IV2(HS)` | inner digests of `c hs traffic`, `s hs traffic` (transcript hash through the `ServerHello`), `derived` | `IV1(D)` | `CHTS ‖ SHTS ‖ IV2(D)` | 5 |
@@ -69,17 +107,16 @@ use crate::xorand::Program;
 use pqtlsn_crypto::hmac_states::inner;
 use pqtlsn_crypto::kdf::{hkdf_label, HashAlg};
 
-/// Whether a session runs the opened-inner-state schedule. None does: the stages take each inner
-/// digest from seat 1 alone, so the label is chosen by whoever supplies it, and a two-party notary
-/// that puts the `derived` digest in the `c hs traffic` slot is shown `D`, then the client key
-/// (`tests::a_notary_digest_of_another_label_opens_the_client_key`). Sessions run the handshake and
-/// application stages, which fix every label inside the circuit.
+/// Whether a session runs the opened-inner-state schedule. None does yet: the stages are gated on
+/// every party's digest (module documentation) and stay off until that repair of review F1 has
+/// been reviewed independently. Sessions run the handshake and application stages, which fix every
+/// label inside the circuit.
 #[must_use]
 pub fn applies(cfg: &Config) -> bool {
     ENABLED && shape_fits(cfg)
 }
 
-/// Off until every party's digest enters each stage and gates what it opens (review F1).
+/// Off until the gated stages are reviewed independently.
 const ENABLED: bool = false;
 
 /// Whether the stages here can be built for this configuration: SHA-256 with a 32-byte client
@@ -132,74 +169,122 @@ pub fn h1_stage(cfg: &Config, ek_hash: &[u8; 32]) -> Stage {
     }
 }
 
-/// A stage whose program takes `carried` session bits and `digests` seat-input bytes, returning
-/// the program's outputs and the seats-disagree output (if any).
-fn with_digests(cfg: &Config, program: Program, carried: usize, digests: usize) -> (Builder, Bits, Vec<Output>) {
-    let n = cfg.computing();
-    let mut b = Builder::new();
-    let mut x = b.carried(carried);
-    let (d, agree) = crate::session::transcript_input(&mut b, n, digests);
-    x.extend(d);
-    let out = program.prog().instantiate(&mut b, &x);
-    (b, out, crate::session::agree_output(agree, n))
+/// The emitted gated program of stage `idx` (H2, Ms, A1, A2) for this party count.
+fn gated(cfg: &Config, idx: usize) -> Program {
+    Program::ks_gated(cfg.computing()).expect("kschedule::shape_fits")[idx]
 }
 
-/// Stage H2: from `IV2(HS)` and the inner digests [`h2_digests`]: keeps `CHTS ‖ SHTS ‖ IV2(D)`,
-/// opens `IV1(D)` (output 0); the seats-disagree flag is output 1.
+/// Every party's copy of a `bytes`-byte digest: the prover's first, then one per seat.
+fn digest_inputs(b: &mut Builder, n: usize, bytes: usize) -> (Bits, Bits) {
+    let mine = b.inputs(0, 8 * bytes);
+    let seats = (1..n).flat_map(|p| b.inputs(p, 8 * bytes)).collect();
+    (mine, seats)
+}
+
+/// The agreement flag (the gated program's last output), opened to every party.
+fn flag_output(out: &[crate::circuit::Bit], n: usize) -> Output {
+    Output { bits: vec![*out.last().expect("gated program")], to: (0..n).collect() }
+}
+
+/// Stage H2 (`ks_h2_gated_sha256_nN`): from `IV2(HS)` and every party's [`h2_digests`]: keeps
+/// `CHTS ‖ SHTS ‖ IV2(D)`, opens `IV1(D)` (output 0); the flag is output 1. With any party's digest
+/// differing from the prover's, every value is zero and the flag one (`h2G_refuses`).
 #[must_use]
 pub fn h2_stage(cfg: &Config, iv2_hs: &[Handle]) -> Stage {
     let n = cfg.computing();
-    let (b, out, agree) = with_digests(cfg, Program::KsH2Sha256, 256, 96);
+    let mut b = Builder::new();
+    let mut x = b.carried(256);
+    let (mine, seats) = digest_inputs(&mut b, n, 96);
+    x.extend(mine);
+    x.extend(seats);
+    let out = gated(cfg, 0).prog().instantiate(&mut b, &x);
     let mut keep = out[..512].to_vec();
     keep.extend_from_slice(&out[768..1024]);
-    let mut outputs = vec![Output { bits: out[512..768].to_vec(), to: (0..n).collect() }];
-    outputs.extend(agree);
-    Stage { id: id("ks-h2", cfg, &[]), circuit: b.finish(), carried: iv2_hs.to_vec(), outputs, keep }
+    let outputs = vec![Output { bits: out[512..768].to_vec(), to: (0..n).collect() }, flag_output(&out, n)];
+    Stage { id: id("ks-h2-gated", cfg, &[]), circuit: b.finish(), carried: iv2_hs.to_vec(), outputs, keep }
 }
 
-/// Stage Ms, run when the handshake secrets may open: from `CHTS ‖ SHTS ‖ IV2(D)` and
-/// [`ms_digest`]: opens `CHTS ‖ SHTS` (output 0) and `IV1(MS)` (output 1), keeps `IV2(MS)`; the
-/// seats-disagree flag is output 2.
+/// Stage Ms (`ks_ms_gated_sha256_nN`), run when the handshake secrets may open: from
+/// `CHTS ‖ SHTS ‖ IV2(D)` and every party's [`ms_digest`]: opens `CHTS ‖ SHTS` (output 0) and
+/// `IV1(MS)` (output 1), keeps `IV2(MS)`; the flag is output 2. The opened `CHTS ‖ SHTS` are gated
+/// too (`msG_refuses`).
 #[must_use]
 pub fn ms_stage(cfg: &Config, secrets_and_iv2_d: &[Handle]) -> Stage {
     let n = cfg.computing();
     let mut b = Builder::new();
     let secrets = b.carried(512);
     let mut x = b.carried(256);
-    let (d, agree) = crate::session::transcript_input(&mut b, n, 32);
-    x.extend(d);
-    let out = Program::KsMsSha256.prog().instantiate(&mut b, &x);
-    let mut outputs = vec![Output { bits: secrets, to: (0..n).collect() }, Output { bits: out[..256].to_vec(), to: (0..n).collect() }];
-    outputs.extend(crate::session::agree_output(agree, n));
-    Stage { id: id("ks-ms", cfg, &[]), circuit: b.finish(), carried: secrets_and_iv2_d.to_vec(), outputs, keep: out[256..512].to_vec() }
+    let (mine, seats) = digest_inputs(&mut b, n, 32);
+    x.extend(mine);
+    x.extend(secrets);
+    x.extend(seats);
+    let out = gated(cfg, 1).prog().instantiate(&mut b, &x);
+    let outputs = vec![
+        Output { bits: out[512..1024].to_vec(), to: (0..n).collect() },
+        Output { bits: out[..256].to_vec(), to: (0..n).collect() },
+        flag_output(&out, n),
+    ];
+    Stage { id: id("ks-ms-gated", cfg, &[]), circuit: b.finish(), carried: secrets_and_iv2_d.to_vec(), outputs, keep: out[256..512].to_vec() }
 }
 
-/// Stage A1: from `IV2(MS)` and [`a1_digests`]: `SATS_0 xor pad` as Shamir shares (outputs
-/// `0 .. seats`), the `SATS_0` commitment (output `seats`), `IV1(CATS_0)` (output `seats + 1`), the
-/// seats-disagree flag (output `seats + 2`); keeps `CATS_0 ‖ IV2(CATS_0)`. Inputs after the
-/// digests: the prover's pad (none under chain-ordered release), then the seats' Shamir
-/// coefficients, as the application stage.
+/// Stage A1 (`ks_a1_gated_sha256_nN`): from `IV2(MS)` and every party's [`a1_digests`]:
+/// `SATS_0 xor pad` as Shamir shares (outputs `0 .. seats`), the `SATS_0` commitment (output
+/// `seats`), `IV1(CATS_0)` (output `seats + 1`), the flag (output `seats + 2`); keeps
+/// `CATS_0 ‖ IV2(CATS_0)`. Inputs after the digests: the prover's pad (and its salt under chain-ordered
+/// release), then the seats' Shamir coefficients, as the application stage. The release is
+/// computed from the gated `SATS_0` and commitment (`a1G_refuses`).
 #[must_use]
 pub fn a1_stage(cfg: &Config, iv2_ms: &[Handle]) -> Stage {
     let n = cfg.computing();
-    let (mut b, out, agree) = with_digests(cfg, Program::KsA1Sha256, 256, 64);
+    let mut b = Builder::new();
+    let mut x = b.carried(256);
+    let (mine, seats) = digest_inputs(&mut b, n, 64);
+    x.extend(mine);
+    x.extend(seats);
+    let out = gated(cfg, 2).prog().instantiate(&mut b, &x);
     let (cats, sats, iv1, iv2, commitment) = (&out[..256], &out[256..512], &out[512..768], &out[768..1024], &out[1024..1280]);
     let mut outputs = crate::session::sats_release(&mut b, cfg, sats, commitment);
     outputs.push(Output { bits: iv1.to_vec(), to: (0..n).collect() });
-    outputs.extend(agree);
+    outputs.push(flag_output(&out, n));
     let mut keep = cats.to_vec();
     keep.extend_from_slice(iv2);
-    // No pad under chain-ordered release (`sats_release`): another circuit, another id.
-    let extra: &[u8] = if crate::session::prover_pad_len(cfg) == 0 { b"chain-ordered" } else { &[] };
-    Stage { id: id("ks-a1", cfg, extra), circuit: b.finish(), carried: iv2_ms.to_vec(), outputs, keep }
+    // The pad commitment under chain-ordered release (`sats_release`): another circuit, another id.
+    let extra: &[u8] = if cfg.release == crate::quorum::ReleaseOrder::ChainOrdered { b"chain-ordered/pad-commit" } else { &[] };
+    Stage { id: id("ks-a1-gated", cfg, extra), circuit: b.finish(), carried: iv2_ms.to_vec(), outputs, keep }
 }
 
-/// Stage A2: from `IV2(CATS_0)` and [`a2_digests`]: keeps the client write `key ‖ iv`; the
-/// seats-disagree flag is output 0.
+/// Stage A2 (`ks_a2_gated_sha256_nN`): from `IV2(CATS_0)` and every party's [`a2_digests`]: keeps
+/// the client write `key ‖ iv`; the flag is output 0 (`a2G_refuses`).
 #[must_use]
 pub fn a2_stage(cfg: &Config, iv2_cats: &[Handle]) -> Stage {
-    let (b, out, agree) = with_digests(cfg, Program::KsA2Sha256, 256, 64);
-    Stage { id: id("ks-a2", cfg, &[]), circuit: b.finish(), carried: iv2_cats.to_vec(), outputs: agree, keep: out[..352].to_vec() }
+    let n = cfg.computing();
+    let mut b = Builder::new();
+    let mut x = b.carried(256);
+    let (mine, seats) = digest_inputs(&mut b, n, 64);
+    x.extend(mine);
+    x.extend(seats);
+    let out = gated(cfg, 3).prog().instantiate(&mut b, &x);
+    let outputs = vec![flag_output(&out, n)];
+    Stage { id: id("ks-a2-gated", cfg, &[]), circuit: b.finish(), carried: iv2_cats.to_vec(), outputs, keep: out[..352].to_vec() }
+}
+
+/// This party's input bits for a gated stage's digests: every party inputs its own copy.
+#[must_use]
+pub fn digest_bits(digests: &[u8]) -> Vec<u8> {
+    crate::session::to_bits(digests)
+}
+
+/// Refuse a gated stage whose flag (output `at`) is set: some party's digest differs from the
+/// prover's, and every value the stage computed is zero.
+///
+/// # Errors
+///
+/// [`crate::error::MpcError::Cheat`] when the flag is set or missing.
+pub fn check_flag(out: &crate::garble::StageResult, at: usize) -> crate::error::Result<()> {
+    if out.outputs.get(at).and_then(|o| o.as_deref()) != Some(&[0]) {
+        return Err(crate::error::MpcError::Cheat { check: crate::error::Check::PublicInput, peer: None });
+    }
+    Ok(())
 }
 
 /// A SHA-256 chaining value from its 256 output bits (word `i` bit `j` at `32 i + j`).
@@ -264,7 +349,7 @@ pub const fn compressions(hybrid: bool) -> (usize, usize) {
 mod tests {
     use super::*;
     use crate::circuit::{bits_to_bytes, Circuit};
-    use crate::session::{transcript_bits, Mode};
+    use crate::session::Mode;
     use pqtlsn_crypto::field::Fe25519;
     use pqtlsn_crypto::hmac_states::key_states;
     use pqtlsn_crypto::kdf::{self, hkdf_expand_label, hkdf_extract};
@@ -285,7 +370,7 @@ mod tests {
 
     /// Seat inputs for a digest input: every seat inputs the same bytes, in seat order.
     fn seats(n: usize, d: &[u8]) -> Vec<bool> {
-        (1..n).flat_map(|s| transcript_bits(s, d).into_iter().map(|b| b == 1)).collect()
+        (0..n).flat_map(|_| digest_bits(d).into_iter().map(|b| b == 1)).collect()
     }
 
     /// All five stages in the clear, chained through what each opens and keeps and through the
@@ -351,13 +436,14 @@ mod tests {
                 let (iv1_d, iv2_d) = key_states(&d);
                 assert_eq!(kept2[512..], state_bits(&iv2_d)[..], "H2 keeps IV2(D)");
                 assert_eq!(state_from_bits(&read(&w, &st.outputs[0].bits)), iv1_d, "H2 opens IV1(D)");
-                if n > 2 {
-                    assert!(!Circuit::read(&w, st.outputs[1].bits[0]));
-                    let mut y = x.clone();
-                    let last = y.len() - 1;
-                    y[last] = !y[last];
-                    assert!(Circuit::read(&st.circuit.eval(&y), st.outputs[1].bits[0]), "a seat with another digest raises the flag");
-                }
+                assert!(!Circuit::read(&w, st.outputs[1].bits[0]));
+                // The last seat's copy with one bit flipped: the flag, and nothing else.
+                let mut y = x.clone();
+                let last = y.len() - 1;
+                y[last] = !y[last];
+                let wy = st.circuit.eval(&y);
+                assert!(Circuit::read(&wy, st.outputs[1].bits[0]), "a seat with another digest raises the flag");
+                assert!(st.keep.iter().chain(&st.outputs[0].bits).all(|b| !Circuit::read(&wy, *b)), "and every value is zero");
 
                 // Ms.
                 let st = ms_stage(&cfg, &[0; 768]);
@@ -406,47 +492,56 @@ mod tests {
         }
     }
 
-    /// Review F1: in a two-party session the notary is the only supplier of the H2 digests, so it
-    /// may put the inner digest of `derived` in the `c hs traffic` slot. Ms then opens `D` where
-    /// `CHTS` belongs, and from `D` and the handshake hash (which it holds) the notary derives the
-    /// client write key: the prover's request. The stages as written cannot refuse this, which is
-    /// why no session runs them ([`applies`]).
+    /// Review F1. Without the gate (the ungated program `ks_h2_sha256`, which took the digests
+    /// from seat 1 alone), a two-party notary that puts the inner digest of `derived` in the
+    /// `c hs traffic` slot gets `D` where `CHTS` belongs and derives the client write key. The
+    /// gated stages take the prover's copy too: the same notary input raises the flag and every
+    /// value of H2 is zero, so Ms opens zeros; and a prover with the wrong digest is refused the
+    /// same way.
     #[test]
-    fn a_notary_digest_of_another_label_opens_the_client_key() {
+    fn a_digest_of_another_label_is_refused() {
         let alg = HashAlg::Sha256;
         let mut prg = Prg::new(&[0x7d; 32], 0);
         for group in [NamedGroup::MlKem1024, NamedGroup::X25519MlKem768] {
             let cfg = Config::new(group, CipherSuite::ChaCha20Poly1305Sha256, Mode::TwoParty);
             assert!(shape_fits(&cfg));
-            assert!(!applies(&cfg), "{group:?}: a session runs the opened schedule");
             let (hs, hh1, hh2) = (prg.seed().to_vec(), alg.hash(&prg.seed()), alg.hash(&prg.seed()));
             let d = kdf::derive_secret(alg, &hs, "derived", &alg.hash(b""));
             let cats = kdf::derive_secret(alg, &hkdf_extract(alg, &d, &[0u8; 32]), "c ap traffic", &hh2);
             let key = hkdf_expand_label(alg, &cats, "key", b"", 32);
             let (iv1_hs, iv2_hs) = key_states(&hs);
+            let honest = h2_digests(&iv1_hs, &hh1);
+            let mut evil = honest.clone();
+            evil[..32].copy_from_slice(&expand_inner(&iv1_hs, 32, "derived", &alg.hash(b"")));
+            let bits = |d: &[u8]| -> Vec<bool> { digest_bits(d).into_iter().map(|b| b == 1).collect() };
 
-            // H2, the notary (seat 1) supplying the `derived` digest in the CHTS slot.
-            let mut dg = h2_digests(&iv1_hs, &hh1);
-            dg[..32].copy_from_slice(&expand_inner(&iv1_hs, 32, "derived", &alg.hash(b"")));
-            let st = h2_stage(&cfg, &[0; 256]);
+            // The ungated program: D in the CHTS slot, then the client key from the notary's view.
             let mut x = state_bits(&iv2_hs);
-            x.extend(seats(2, &dg));
-            let w = st.circuit.eval(&x);
-            let kept: Vec<bool> = st.keep.iter().map(|b| Circuit::read(&w, *b)).collect();
-            let iv1_d = state_from_bits(&read(&w, &st.outputs[0].bits));
-
-            // Ms opens "CHTS" to every party.
-            let st = ms_stage(&cfg, &[0; 768]);
-            let mut x = kept;
-            x.extend(seats(2, &ms_digest(&iv1_d)));
-            let w = st.circuit.eval(&x);
-            let opened = from(&read(&w, &st.outputs[0].bits));
-            assert_eq!(opened[..32], d[..], "{group:?}: Ms opened D in the CHTS slot");
-
-            // The notary's view alone: the opened slot and the handshake hash give the client key.
-            let ms = hkdf_extract(alg, &opened[..32], &[0u8; 32]);
+            x.extend(bits(&evil));
+            let out = Program::KsH2Sha256.prog().eval(&x);
+            let opened = from(&out[..256].iter().map(|b| u8::from(*b)).collect::<Vec<u8>>());
+            assert_eq!(opened, d, "{group:?}: ungated, D where CHTS belongs");
+            let ms = hkdf_extract(alg, &opened, &[0u8; 32]);
             let stolen = hkdf_expand_label(alg, &kdf::derive_secret(alg, &ms, "c ap traffic", &hh2), "key", b"", 32);
-            assert_eq!(stolen, key, "{group:?}: the notary derived the client write key");
+            assert_eq!(stolen, key, "{group:?}: ungated, the notary derives the client write key");
+
+            // The gated stage: the notary's copy, then the prover's with the evil digest.
+            let st = h2_stage(&cfg, &[0; 256]);
+            for (prover, notary) in [(&honest, &evil), (&evil, &honest)] {
+                let mut x = state_bits(&iv2_hs);
+                x.extend(bits(prover));
+                x.extend(bits(notary));
+                let w = st.circuit.eval(&x);
+                assert!(Circuit::read(&w, st.outputs[1].bits[0]), "{group:?}: the flag");
+                assert!(st.keep.iter().chain(&st.outputs[0].bits).all(|b| !Circuit::read(&w, *b)), "{group:?}: every value zero");
+                // Ms on the zero kept values opens zeros, not D.
+                let kept: Vec<bool> = st.keep.iter().map(|b| Circuit::read(&w, *b)).collect();
+                let ms_st = ms_stage(&cfg, &[0; 768]);
+                let mut y = kept;
+                y.extend(seats(2, &ms_digest(&state_from_bits(&read(&w, &st.outputs[0].bits)))));
+                let wm = ms_st.circuit.eval(&y);
+                assert!(from(&read(&wm, &ms_st.outputs[0].bits)).iter().all(|b| *b == 0), "{group:?}: Ms opens zeros");
+            }
         }
     }
 

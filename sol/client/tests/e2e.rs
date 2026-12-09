@@ -249,6 +249,11 @@ impl World {
     }
 
     fn create_request(&mut self, nonce: u64, query: &Query, require_auth: bool) -> Address {
+        self.create_request_with(nonce, query, require_auth, 2_000, CLAIM_WINDOW)
+    }
+
+    /// A claimed request with its deadline `deadline_in` slots from now and the given claim window.
+    fn create_request_with(&mut self, nonce: u64, query: &Query, require_auth: bool, deadline_in: u64, claim_window: u64) -> Address {
         let (slot, _) = self.now();
         let r = self.requester.insecure_clone();
         let ix = self.ix.create_request(
@@ -260,11 +265,11 @@ impl World {
             nonce,
             FEE,
             BOND,
-            slot + 2_000,
+            slot + deadline_in,
             require_auth,
             &TEMPLATE,
             b"https://api.example.com/v1/price?symbol=DREGG",
-            CLAIM_WINDOW,
+            claim_window,
             query,
         );
         self.send("create_request", &[ix], &[&r]).unwrap();
@@ -306,7 +311,7 @@ impl World {
 
     fn commit(&mut self, req: Address, s: &canned::Session) -> Result<u64, String> {
         let p = self.prover.insecure_clone();
-        let ix = self.ix.commit(p.pubkey(), req, self.set, &s.statement.to_bytes(), &s.resp_commit, s.records.len() as u32);
+        let ix = self.ix.commit(p.pubkey(), req, self.set, &s.statement.to_bytes(), &s.resp_commit, s.records.len() as u32, &s.pad, &s.salt);
         self.send("commit", &[ix], &[&p])
     }
 
@@ -743,8 +748,14 @@ fn commit_refusals() {
     // Junk commitment from a key other than the submitter.
     let other = Keypair::new();
     w.svm.airdrop(&other.pubkey(), 1_000_000_000).unwrap();
-    let ix = w.ix.commit(other.pubkey(), req, w.set, &good.statement.to_bytes(), &good.resp_commit, 1);
+    let ix = w.ix.commit(other.pubkey(), req, w.set, &good.statement.to_bytes(), &good.resp_commit, 1, &good.pad, &good.salt);
     assert!(w.send("commit", &[ix], &[&other]).is_err(), "non-submitter");
+    // sol-review-3 H1: the pad and salt must open the statement's pad commitment.
+    for (what, pad, salt) in [("another pad", [1; 32], good.salt), ("another salt", good.pad, [2; 32])] {
+        let s = canned::Session { pad, salt, ..good.clone() };
+        let e = w.commit(req, &s).unwrap_err();
+        assert!(e.contains("Custom(21)"), "{what}: {e}");
+    }
     w.commit(req, &good).unwrap();
     assert!(w.commit(req, &good).is_err(), "a second commitment under the authenticated engine is a reroll");
     // Releases: one seat counts once; a wrong share among the lowest t leaves the request
@@ -760,11 +771,126 @@ fn commit_refusals() {
     assert!(w.send("reconstruct", &[w.ix.reconstruct(w.payer.pubkey(), req, 0b110)], &[]).is_err(), "seat 2 has not released");
     w.release(req, &good, 2, 11).unwrap();
     assert_eq!(w.state(&req), rq::COMMITTED, "the lowest two are still seats 0 and 1");
-    w.send("reconstruct", &[w.ix.reconstruct(w.payer.pubkey(), req, 0b110)], &[]).unwrap();
+    // sol-review-3 M3: the client finds the two that open the committed secret.
+    let seats = pqtlsn_sol_client::reconstructing_subset(&w.data(&req)).expect("seats 1 and 2 reconstruct");
+    assert_eq!(seats, 0b110);
+    w.send("reconstruct", &[w.ix.reconstruct(w.payer.pubkey(), req, seats)], &[]).unwrap();
+    assert_eq!(pqtlsn_sol_client::reconstructing_subset(&w.data(&req)), None, "released: nothing left to name");
     assert_eq!(w.state(&req), rq::RELEASED);
     let d = w.data(&req);
     assert_eq!(d[rq::RELEASED_SEATS..rq::RELEASED_SEATS + 4], 0b111u32.to_le_bytes());
+    // sol-review-3 H3: seat 0's share is off the polynomial of the secret: marked, and not paid.
+    assert_eq!(d[rq::WRONG..rq::WRONG + 4], 0b001u32.to_le_bytes());
+    w.stream(req, &good.records).unwrap();
+    w.settle(req).unwrap();
+    let set = w.data(&w.set);
+    let earned = |k: usize| {
+        let at = pqtlsn_sol_wire::account::seats::seat(k) + pqtlsn_sol_wire::account::seats::EARNED;
+        u64::from_le_bytes(set[at..at + 8].try_into().unwrap())
+    };
+    let seats = (FEE - CONFIG.opener_reward) / 10;
+    assert_eq!((earned(0), earned(1), earned(2)), (0, seats / 2, seats / 2), "the wrong share is not paid");
     let _ = sats;
+}
+
+/// sol-review-3 H1: a seat that hands what it holds to a party on the prover's network path
+/// (two-party: its one share) lets that party seal records only under `SATS_0 xor pad`, never under
+/// `SATS_0`: records it injects in the server's place, committed by an honest prover, do not
+/// fulfil. The control: the server's records under `SATS_0` do.
+#[test]
+fn records_sealed_under_what_a_seat_holds_do_not_fulfil() {
+    let mut w = World::new();
+    let p = w.payer.pubkey();
+    let one = [(w.seat_owners[0].pubkey(), seat_keys()[0].public_key(), SEAT_EXPIRY)];
+    w.send("create_seat_set", &[w.ix.create_seat_set(p, 3, &GENESIS, 1, &one)], &[]).unwrap();
+    w.set = w.ix.pdas.seat_set(&p, 3);
+    let sats = [0x4a; 32];
+    let honest = canned::records(&canned::Spec::new(&http("{\"data\":{\"price\":2}}")), &sats);
+    let session = |w: &World, req: Address, records: Vec<Vec<u8>>| {
+        let mut ctx = w.context(req);
+        ctx.seats = 1;
+        ctx.threshold = 1;
+        let mut s = canned::session(&ctx, sats, [8; 32], records);
+        s.statement.engine = ENGINE_ASYMMETRIC_SHARED;
+        s
+    };
+    let req = w.create_request(80, &price_query(), false);
+    // What the seat holds: its share, SATS_0 xor pad.
+    let held = session(&w, req, honest.clone()).shares(1, 1)[0];
+    assert_ne!(held, sats);
+    let injected = canned::records(&canned::Spec::new(&http("{\"data\":{\"price\":999}}")), &held);
+    let s = session(&w, req, injected);
+    w.commit(req, &s).unwrap();
+    w.release(req, &s, 0, 800).unwrap();
+    assert_eq!(w.state(&req), rq::RELEASED, "the program recovers SATS_0 from the share and the posted pad");
+    assert!(w.stream(req, &s.records).is_err() || w.state(&req) != rq::FULFILLED, "injected records do not fulfil");
+    assert_ne!(w.state(&req), rq::FULFILLED);
+    // The control: the server's records, sealed under SATS_0.
+    let req = w.create_request(81, &price_query(), false);
+    let s = session(&w, req, honest);
+    w.commit(req, &s).unwrap();
+    w.release(req, &s, 0, 801).unwrap();
+    w.stream(req, &s.records).unwrap();
+    assert_eq!(w.state(&req), rq::FULFILLED);
+}
+
+/// sol-review-3 H3: once the secret is out every seat's share follows from the posted ones, so a
+/// release then is refused (it would be a claim on the seats' fee for no work), and only the seats
+/// that released before it are paid.
+#[test]
+fn a_release_after_the_secret_is_out_is_refused_and_unpaid() {
+    let mut w = World::new();
+    let (req, s) = up_to_release(&mut w, 31, &canned::Spec::new(&http("{\"data\":{\"price\":3}}")));
+    // Seat 2 never ran the session; it interpolates its share from seats 0 and 1 and signs it.
+    let posted = w.data(&req);
+    let at = |k: usize| pqtlsn_sol_program::tail::SHARES + k * 32;
+    let pts = [(0u8, posted[at(0)..at(0) + 32].try_into().unwrap()), (1u8, posted[at(1)..at(1) + 32].try_into().unwrap())];
+    let interpolated = pqtlsn_sol_wire::release::interpolate_at(&pts, 3).unwrap();
+    assert_eq!(interpolated, s.shares(3, 2)[2], "the polynomial is public once released");
+    let e = w.release(req, &s, 2, 131).unwrap_err();
+    assert!(e.contains("Custom(1)"), "a release after the secret is out: {e}");
+    w.stream(req, &s.records).unwrap();
+    w.settle(req).unwrap();
+    let set = w.data(&w.set);
+    let earned = |k: usize| {
+        let at = pqtlsn_sol_wire::account::seats::seat(k) + pqtlsn_sol_wire::account::seats::EARNED;
+        u64::from_le_bytes(set[at..at + 8].try_into().unwrap())
+    };
+    let seats = (FEE - CONFIG.opener_reward) / 10;
+    assert_eq!((earned(0), earned(1), earned(2)), (seats / 2, seats / 2, 0));
+}
+
+/// sol-review-3 M1: a commitment just before the deadline leaves the seats the release window
+/// after it (a seat releases only on the finalized commitment); the seats are silent only after it.
+#[test]
+fn a_commitment_at_the_deadline_leaves_the_seats_their_release_window() {
+    let mut w = World::new();
+    let req = w.create_request_with(32, &price_query(), true, 400, 400);
+    let sats = [0x32; 32];
+    let s = canned::session(&w.context(req), sats, [32; 32], canned::records(&canned::Spec::new(&http("{\"data\":{\"price\":4}}")), &sats));
+    let deadline = u64::from_le_bytes(w.data(&req)[rq::DEADLINE_SLOT..rq::DEADLINE_SLOT + 8].try_into().unwrap());
+    w.svm.warp_to_slot(deadline - 5);
+    w.commit(req, &s).unwrap();
+    w.svm.warp_to_slot(deadline + 1);
+    assert!(w.settle(req).is_err(), "the seats' release window is still open");
+    w.release(req, &s, 0, 132).unwrap();
+    w.svm.warp_to_slot(deadline - 5 + rq::RELEASE_WINDOW_SLOTS);
+    w.release(req, &s, 2, 132).unwrap();
+    assert_eq!(w.state(&req), rq::RELEASED);
+    // sol-review-3 L6: the grace period runs from the release, here after the deadline.
+    w.svm.warp_to_slot(deadline + rq::OPEN_GRACE_SLOTS + 100);
+    w.stream(req, &s.records).unwrap();
+    assert_eq!(w.state(&req), rq::FULFILLED);
+    // The control: past the window a release is refused and the silent seats are the seats'.
+    let req2 = w.create_request_with(33, &price_query(), true, 400, 400);
+    let s2 = canned::session(&w.context(req2), sats, [33; 32], s.records.clone());
+    let deadline2 = u64::from_le_bytes(w.data(&req2)[rq::DEADLINE_SLOT..rq::DEADLINE_SLOT + 8].try_into().unwrap());
+    w.svm.warp_to_slot(deadline2 - 5);
+    w.commit(req2, &s2).unwrap();
+    w.svm.warp_to_slot(deadline2 - 5 + rq::RELEASE_WINDOW_SLOTS + 1);
+    assert!(w.release(req2, &s2, 0, 133).is_err(), "past the release window");
+    w.settle(req2).unwrap();
+    assert_eq!(w.data(&req2)[rq::RESULT_CODE..rq::RESULT_CODE + 4], rq::EXPIRED_SEATS_SILENT.to_le_bytes());
 }
 
 /// sol-review F1 (coordinator #9752): a seat's signature names the commitment it read. A release
@@ -984,7 +1110,8 @@ fn a_released_answer_withheld_by_the_prover_forfeits_its_bond() {
     let deadline = u64::from_le_bytes(w.data(&req)[rq::DEADLINE_SLOT..rq::DEADLINE_SLOT + 8].try_into().unwrap());
     w.svm.warp_to_slot(deadline + 1);
     assert!(w.settle(req).is_err(), "inside the grace period");
-    w.svm.warp_to_slot(deadline + rq::OPEN_GRACE_SLOTS + 1);
+    let release_slot = u64::from_le_bytes(w.data(&req)[rq::RELEASE_SLOT..rq::RELEASE_SLOT + 8].try_into().unwrap());
+    w.svm.warp_to_slot(rq::open_end(deadline, release_slot, s.records.len() as u32) + 1);
     assert!(w.stream_tx(req, &txs[1]).is_err(), "past the grace period");
     let (br, bp) = (w.balance(&w.requester_token), w.balance(&w.prover_token));
     w.settle(req).unwrap();

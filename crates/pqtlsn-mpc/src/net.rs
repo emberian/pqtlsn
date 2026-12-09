@@ -1,11 +1,14 @@
-//! Party-to-party transport: an in-process mesh or TCP links between processes, with byte,
-//! message, round and wait-time accounting, and an ML-KEM-1024 / ML-DSA-87 authenticated
-//! encryption layer for every link.
+//! Party-to-party transport: an in-process mesh, TCP links between processes, or [`Link`]s (a
+//! byte channel some host supplies: a browser tab's WebSocket), with byte, message, round and
+//! wait-time accounting, and an ML-KEM-1024 / ML-DSA-87 authenticated encryption layer for every
+//! link.
 //!
-//! Both transports deliver [`Frame`]s into the same per-peer channel: in process the peer's
-//! thread sends them directly, over TCP a reader thread per link decodes
-//! `depth (u64 LE) || length (u32 LE) || payload` from the socket. Everything above `recv`
-//! (sealing, depth accounting, aborts, broadcast echo) is the same code for both.
+//! In process the peer's thread sends [`Frame`]s into a per-peer channel; over TCP a reader thread
+//! per link decodes `depth (u64 LE) || length (u32 LE) || payload` from the socket into the same
+//! channel; over a [`Link`] the receiving party decodes the same bytes itself, inside `recv`, so a
+//! host without threads can run it. A link carries exactly the bytes a TCP link does, so the far
+//! end may be a TCP peer behind a byte-for-byte bridge. Everything above `recv` (sealing, depth
+//! accounting, aborts, broadcast echo) is the same code for all three.
 //!
 //! *Rounds* are counted as message-dependency depth: a message sent after its sender has received
 //! messages of depth at most `d` has depth `d + 1`, and several messages sent back to back share a
@@ -18,13 +21,13 @@ use pqtlsn_crypto::kdf::{hkdf_expand_label, hkdf_extract, HashAlg};
 use pqtlsn_crypto::keccak::sha3_256_parts;
 use pqtlsn_crypto::mldsa;
 use pqtlsn_crypto::mlkem::{self, DecapsKey, ML_KEM_1024};
+use pqtlsn_crypto::platform::{Duration, Instant};
 use pqtlsn_crypto::rng::Prg;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex};
 use zeroize::Zeroize;
 
 /// Shared traffic counters of a mesh.
@@ -93,10 +96,78 @@ impl Drop for Sealed {
     }
 }
 
+/// A reliable, ordered byte stream to one peer that some host carries for this process: a
+/// browser tab's WebSocket or WebRTC data channel, or a test's pipe. It carries exactly the bytes a
+/// TCP link would (a remote hello's blocks, then frames), however the transport chunks them.
+pub trait Link: Send {
+    /// Send all of `bytes`.
+    fn send(&mut self, bytes: &[u8]) -> std::io::Result<()>;
+    /// Wait at most `timeout` for bytes and read some into `buf`: their count, 0 once the peer
+    /// has closed, or an error of kind `TimedOut` or `WouldBlock` if nothing arrived.
+    fn recv(&mut self, buf: &mut [u8], timeout: Duration) -> std::io::Result<usize>;
+    /// Close both directions.
+    fn close(&mut self);
+}
+
+/// A [`Link`] shared by its sending and receiving halves (one party uses both, from one thread).
+type SharedLink = Arc<Mutex<Box<dyn Link>>>;
+
+fn lock_link(l: &SharedLink) -> std::sync::MutexGuard<'_, Box<dyn Link>> {
+    l.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// The sending half of a link.
 enum Tx {
     Local(Sender<Frame>),
     Tcp(TcpStream),
+    Link(SharedLink),
+}
+
+/// The receiving half of a link.
+enum Rx {
+    /// Frames a peer thread in this process, or this link's TCP reader thread, delivers.
+    Chan(Receiver<Frame>),
+    /// Frames this party decodes from the link inside `recv`, from the bytes buffered so far.
+    Link(SharedLink, Vec<u8>),
+}
+
+/// How long one wait for a frame lasts before the abort flag and the deadline are checked.
+const POLL: Duration = Duration::from_millis(20);
+
+/// The next whole frame in `pending`, reading more from `link` for at most `wait` if there is
+/// none yet. `Err`: the link is closed, failed or sent a frame over [`MAX_TCP_FRAME`], which ends
+/// it as a TCP reader thread ends.
+fn next_frame(link: &SharedLink, pending: &mut Vec<u8>, wait: Duration) -> std::result::Result<Option<Frame>, ()> {
+    let whole = |p: &[u8]| -> std::result::Result<Option<usize>, ()> {
+        if p.len() < 12 {
+            return Ok(None);
+        }
+        let len = u32::from_le_bytes(p[8..12].try_into().unwrap()) as usize;
+        if len > MAX_TCP_FRAME {
+            return Err(());
+        }
+        Ok((p.len() >= 12 + len).then_some(12 + len))
+    };
+    if whole(pending)?.is_none() {
+        // Read straight into the buffer's tail: at most the rest of the frame in hand, or a
+        // header's worth plus a chunk when its length is not known yet.
+        let have = pending.len();
+        let want = if have >= 12 { 12 + u32::from_le_bytes(pending[8..12].try_into().unwrap()) as usize - have } else { 1 << 16 };
+        pending.resize(have + want.min(1 << 20), 0);
+        let got = lock_link(link).recv(&mut pending[have..], wait);
+        pending.truncate(have + *got.as_ref().unwrap_or(&0));
+        match got {
+            Ok(0) => return Err(()),
+            Ok(_) => {}
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) => return Ok(None),
+            Err(_) => return Err(()),
+        }
+    }
+    let Some(end) = whole(pending)? else { return Ok(None) };
+    let depth = u64::from_le_bytes(pending[..8].try_into().unwrap());
+    let data = pending[12..end].to_vec();
+    pending.drain(..end);
+    Ok(Some(Frame { depth, data }))
 }
 
 /// One party's endpoint of the mesh.
@@ -109,7 +180,7 @@ pub struct Net {
     me: usize,
     n: usize,
     tx: Vec<Option<Tx>>,
-    rx: Vec<Option<Receiver<Frame>>>,
+    rx: Vec<Option<Rx>>,
     sealed: Vec<Option<Sealed>>,
     clock: u64,
     stats: Arc<Stats>,
@@ -203,8 +274,12 @@ impl Net {
     /// abort flag is left alone, so parties that do not wait on this one continue.
     pub fn disconnect(&mut self) {
         for t in self.tx.iter_mut() {
-            if let Some(Tx::Tcp(s)) = t {
-                let _ = s.shutdown(std::net::Shutdown::Both);
+            match t {
+                Some(Tx::Tcp(s)) => {
+                    let _ = s.shutdown(std::net::Shutdown::Both);
+                }
+                Some(Tx::Link(l)) => lock_link(l).close(),
+                _ => {}
             }
             *t = None;
         }
@@ -268,26 +343,38 @@ impl Net {
                 head[8..].copy_from_slice(&len.to_le_bytes());
                 s.write_all(&head).and_then(|()| s.write_all(&data)).map_err(|_| MpcError::PeerAborted)
             }
+            Tx::Link(l) => {
+                let len = u32::try_from(data.len()).map_err(|_| MpcError::Malformed("frame too long"))?;
+                let mut frame = Vec::with_capacity(12 + data.len());
+                frame.extend_from_slice(&depth.to_le_bytes());
+                frame.extend_from_slice(&len.to_le_bytes());
+                frame.extend_from_slice(&data);
+                lock_link(l).send(&frame).map_err(|_| MpcError::PeerAborted)
+            }
         }
     }
 
     fn recv_from(&mut self, from: usize) -> Result<Vec<u8>> {
         debug_assert!(from != self.me && from < self.n);
-        let rx = self.rx[from].as_ref().ok_or(MpcError::PeerAborted)?;
         let started = Instant::now();
         let frame = loop {
-            match rx.recv_timeout(Duration::from_millis(20)) {
-                Ok(f) => break f,
-                Err(RecvTimeoutError::Timeout) => {
-                    if self.abort.load(Ordering::SeqCst) {
-                        return Err(MpcError::PeerAborted);
-                    }
-                    if self.deadline.is_some_and(|d| Instant::now() >= d) {
-                        self.abort();
-                        return Err(MpcError::Protocol("a peer missed the phase deadline"));
-                    }
-                }
-                Err(RecvTimeoutError::Disconnected) => return Err(MpcError::PeerAborted),
+            let polled = match self.rx[from].as_mut().ok_or(MpcError::PeerAborted)? {
+                Rx::Chan(rx) => match rx.recv_timeout(POLL) {
+                    Ok(f) => Some(f),
+                    Err(RecvTimeoutError::Timeout) => None,
+                    Err(RecvTimeoutError::Disconnected) => return Err(MpcError::PeerAborted),
+                },
+                Rx::Link(link, pending) => next_frame(link, pending, POLL).map_err(|()| MpcError::PeerAborted)?,
+            };
+            if let Some(f) = polled {
+                break f;
+            }
+            if self.abort.load(Ordering::SeqCst) {
+                return Err(MpcError::PeerAborted);
+            }
+            if self.deadline.is_some_and(|d| Instant::now() >= d) {
+                self.abort();
+                return Err(MpcError::Protocol("a peer missed the phase deadline"));
             }
         };
         self.stats.wait_ns.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -434,13 +521,13 @@ pub fn local_mesh(n: usize) -> (Vec<Net>, Arc<Stats>) {
     let stats = Arc::new(Stats::default());
     let abort = Arc::new(AtomicBool::new(false));
     let mut txs: Vec<Vec<Option<Tx>>> = (0..n).map(|_| (0..n).map(|_| None).collect()).collect();
-    let mut rxs: Vec<Vec<Option<Receiver<Frame>>>> = (0..n).map(|_| (0..n).map(|_| None).collect()).collect();
+    let mut rxs: Vec<Vec<Option<Rx>>> = (0..n).map(|_| (0..n).map(|_| None).collect()).collect();
     for i in 0..n {
         for j in 0..n {
             if i != j {
                 let (tx, rx) = channel();
                 txs[i][j] = Some(Tx::Local(tx));
-                rxs[j][i] = Some(rx);
+                rxs[j][i] = Some(Rx::Chan(rx));
             }
         }
     }
@@ -509,7 +596,7 @@ pub fn tcp_net(me: usize, links: Vec<Option<TcpStream>>) -> std::io::Result<(Net
             }
         })?;
         tx.push(Some(Tx::Tcp(stream)));
-        rx.push(Some(recv));
+        rx.push(Some(Rx::Chan(recv)));
     }
     let net = Net {
         me,
@@ -528,12 +615,57 @@ pub fn tcp_net(me: usize, links: Vec<Option<TcpStream>>) -> std::io::Result<(Net
     Ok((net, stats))
 }
 
+/// Party `me`'s endpoint of an `n`-party mesh whose links are [`Link`]s: `links[p]` is the link to
+/// party `p` (`None` for `me`). No thread is started: each `recv` decodes frames from its link
+/// itself. Counters as in [`tcp_net`].
+#[must_use]
+pub fn link_net(me: usize, links: Vec<Option<Box<dyn Link>>>) -> (Net, Arc<Stats>) {
+    let n = links.len();
+    assert!((2..=255).contains(&n) && me < n && links[me].is_none());
+    let stats = Arc::new(Stats::default());
+    let (mut tx, mut rx) = (Vec::with_capacity(n), Vec::with_capacity(n));
+    for (p, link) in links.into_iter().enumerate() {
+        match link {
+            None => {
+                assert_eq!(p, me, "a link to every peer");
+                tx.push(None);
+                rx.push(None);
+            }
+            Some(l) => {
+                let l: SharedLink = Arc::new(Mutex::new(l));
+                tx.push(Some(Tx::Link(l.clone())));
+                rx.push(Some(Rx::Link(l, Vec::new())));
+            }
+        }
+    }
+    let net = Net {
+        me,
+        n,
+        tx,
+        rx,
+        sealed: (0..n).map(|_| None).collect(),
+        clock: 0,
+        stats: stats.clone(),
+        abort: Arc::new(AtomicBool::new(false)),
+        view: (0..n).collect(),
+        vme: me,
+        echo: vec![[0u8; 32]; n],
+        deadline: None,
+    };
+    (net, stats)
+}
+
 impl Drop for Net {
     fn drop(&mut self) {
-        // Close TCP links so the peer's reader thread (and this one's) end.
+        // Close TCP links so the peer's reader thread (and this one's) end, and host links so the
+        // host's transport closes.
         for t in self.tx.iter_mut().flatten() {
-            if let Tx::Tcp(s) = t {
-                let _ = s.shutdown(std::net::Shutdown::Both);
+            match t {
+                Tx::Tcp(s) => {
+                    let _ = s.shutdown(std::net::Shutdown::Both);
+                }
+                Tx::Link(l) => lock_link(l).close(),
+                Tx::Local(_) => {}
             }
         }
     }
@@ -621,6 +753,60 @@ mod tests {
         assert_eq!(a.recv(1).unwrap(), b"ok");
         let (da, db) = (sa.snapshot().since(&a0), sb.snapshot().since(&b0));
         assert_eq!((da.bytes, db.bytes), (600_000 + 16, 2 + 16));
+        assert_eq!(db.rounds, 2);
+        drop(a);
+        assert_eq!(b.recv(0), Err(MpcError::PeerAborted), "a closed peer is an abort");
+    }
+
+    /// A [`Link`] over a TCP socket, chunking what it sends into `chunk`-byte writes, as a test
+    /// stands in for a host's transport.
+    pub(crate) struct SocketLink(pub TcpStream, pub usize);
+
+    impl Link for SocketLink {
+        fn send(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+            bytes.chunks(self.1).try_for_each(|c| self.0.write_all(c))
+        }
+        fn recv(&mut self, buf: &mut [u8], timeout: Duration) -> std::io::Result<usize> {
+            self.0.set_read_timeout(Some(timeout.max(Duration::from_millis(1))))?;
+            self.0.read(buf)
+        }
+        fn close(&mut self) {
+            let _ = self.0.shutdown(std::net::Shutdown::Both);
+        }
+    }
+
+    /// One endpoint on a [`Link`] (decoding frames inside `recv`, in 7-byte pieces), the other on a
+    /// TCP socket with its reader thread: the bytes between them are a TCP link's, so sealing,
+    /// depth, counts and a close behave exactly as in [`tcp_links_carry_frames_depth_and_sealing`].
+    #[test]
+    fn a_host_link_speaks_the_tcp_link_bytes() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = std::thread::spawn(move || TcpStream::connect(addr).unwrap());
+        let (server, _) = listener.accept().unwrap();
+        let client = client.join().unwrap();
+        let (mut a, sa) = tcp_net(0, vec![None, Some(client)]).unwrap();
+        let (mut b, sb) = link_net(1, vec![Some(Box::new(SocketLink(server, 7))), None]);
+        let mut prg = Prg::new(&[3u8; 32], 0);
+        let ids: Vec<mldsa::SigningKey> = (0..2).map(|_| mldsa::SigningKey::generate(&mut prg)).collect();
+        let roster: Vec<Vec<u8>> = ids.iter().map(mldsa::SigningKey::public_key).collect();
+        std::thread::scope(|s| {
+            let r = &roster;
+            let (ia, ib) = (&ids[0], &ids[1]);
+            let ha = s.spawn(|| a.secure_links(ia, r, b"sid", &mut Prg::from_os()));
+            let hb = s.spawn(|| b.secure_links(ib, r, b"sid", &mut Prg::from_os()));
+            ha.join().unwrap().unwrap();
+            hb.join().unwrap().unwrap();
+        });
+        let (a0, b0) = (sa.snapshot(), sb.snapshot());
+        a.send(1, vec![7; 600_000]).unwrap();
+        a.send(1, vec![]).unwrap();
+        assert_eq!(b.recv(0).unwrap(), vec![7; 600_000]);
+        assert_eq!(b.recv(0).unwrap(), Vec::<u8>::new());
+        b.send(0, vec![9; 70_000]).unwrap();
+        assert_eq!(a.recv(1).unwrap(), vec![9; 70_000]);
+        let (da, db) = (sa.snapshot().since(&a0), sb.snapshot().since(&b0));
+        assert_eq!((da.bytes, db.bytes), (600_000 + 16 + 16, 70_000 + 16));
         assert_eq!(db.rounds, 2);
         drop(a);
         assert_eq!(b.recv(0), Err(MpcError::PeerAborted), "a closed peer is an abort");

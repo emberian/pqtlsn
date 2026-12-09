@@ -8,6 +8,10 @@ members = [
     "crates/pqtlsn-sbf-crypto",
     "crates/pqtlsn-sol-wire",
     "crates/pqtlsn-sol-extract",
+    "crates/pqtlsn-transport",
+    "crates/pqtlsn-host",
+    # The notary seat for a browser tab: empty except on wasm32-unknown-unknown (seat/build.sh).
+    "seat/wasm",
 ]
 
 [workspace.package]
@@ -41,6 +45,26 @@ opt-level = 3
 opt-level = 3
 [profile.test.package.pqtlsn-mpc]
 opt-level = 3
+# The WebRTC stack of pqtlsn-transport moves a session's 30 MB through SCTP and DTLS in software;
+# unoptimised it, not the network, would set the pace of every transport test.
+[profile.dev.package.str0m]
+opt-level = 3
+[profile.dev.package.sctp-proto]
+opt-level = 3
+[profile.dev.package.dimpl]
+opt-level = 3
+[profile.dev.package.str0m-rust-crypto]
+opt-level = 3
 
 [profile.release]
 overflow-checks = true
+
+# The browser seat's published bytes (seat/build.sh): one codegen unit, whole-program LTO, no
+# unwinding tables (wasm32-unknown-unknown cannot unwind), nothing but code and data.
+[profile.seat]
+inherits = "release"
+codegen-units = 1
+lto = "fat"
+panic = "abort"
+debug = false
+strip = true

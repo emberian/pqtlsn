@@ -43,6 +43,8 @@ pub mod err {
     pub const SEAT_EXPIRED: u32 = 19;
     /// The statement's slot is not in `SlotHashes` with its hash, or is outside the claim window.
     pub const SLOT: u32 = 20;
+    /// The pad and salt posted at `Commit` do not open the statement's pad commitment.
+    pub const PAD: u32 = 21;
 }
 
 fn e(code: u32) -> ProgramError {
@@ -679,7 +681,7 @@ fn commit(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     if *slot_hashes.address().as_array() != pqtlsn_sol_wire::slots::ID {
         return Err(e(err::SLOT));
     }
-    if d.len() != STATEMENT_LEN + 36 {
+    if d.len() != STATEMENT_LEN + 36 + 64 {
         return Err(BAD);
     }
     let s = Statement::from_bytes(&d[..STATEMENT_LEN]).map_err(|_| e(err::STATEMENT))?;
@@ -687,6 +689,14 @@ fn commit(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     let n_records = u32::from_le_bytes(ix_arr(d, STATEMENT_LEN + 32)?);
     if n_records == 0 {
         return Err(BAD);
+    }
+    // The prover's pad on the released secret: the seats hold shares of `SATS_0 xor pad`, so
+    // none of them held the secret before this commitment; a pad that does not open the
+    // statement's commitment is the prover's fault and lands nothing (sol-review-3 H1).
+    let pad: [u8; 32] = ix_arr(d, STATEMENT_LEN + 36)?;
+    let salt: [u8; 32] = ix_arr(d, STATEMENT_LEN + 68)?;
+    if digest::pad_commitment(&SolKeccak, &pad, &salt) != s.pad_commit {
+        return Err(e(err::PAD));
     }
     let (slot, unix) = chain::clock()?;
     {
@@ -726,7 +736,17 @@ fn commit(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     wr(&mut r, rq::SATS_COMMIT, &s.sats_commit)?;
     wr(&mut r, rq::SID, &s.sid)?;
     wr(&mut r, rq::N_RECORDS, &n_records.to_le_bytes())?;
+    wr(&mut r, rq::PAD, &pad)?;
     wr(&mut r, rq::COMMIT_SLOT, &slot.to_le_bytes())
+}
+
+/// The last slot a release or `Reconstruct` can land: the deadline, or the end of the release
+/// window after the commitment if that is later ([`rq::release_end`]).
+fn before_release_end(r: &[u8], slot: u64) -> ProgramResult {
+    if slot > rq::release_end(rd_u64(r, rq::DEADLINE_SLOT)?, rd_u64(r, rq::COMMIT_SLOT)?) {
+        return Err(e(err::DEADLINE));
+    }
+    Ok(())
 }
 
 /// Seat `k` releases its share. The signature is over the commitment stored now (statement
@@ -749,13 +769,15 @@ fn release(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     let (slot, _) = chain::clock()?;
     let msg = {
         let r = req.try_borrow()?;
-        if !(r[rq::STATE] == rq::COMMITTED || r[rq::STATE] == rq::RELEASED) {
+        // Only before the secret is out: after it every seat's share follows from the posted
+        // ones, and a release then would be a claim on the fee for nothing (sol-review-3 H3).
+        if r[rq::STATE] != rq::COMMITTED {
             return Err(e(err::WRONG_STATE));
         }
         if r[rq::SEAT_SET..rq::SEAT_SET + 32] != *set.address().as_array() {
             return Err(STATE);
         }
-        before_deadline(&r, slot)?;
+        before_release_end(&r, slot)?;
         if rd_u32(&r, rq::RELEASED_SEATS)? & (1 << k) != 0 {
             return Err(e(err::ALREADY_RELEASED));
         }
@@ -788,7 +810,7 @@ fn release(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     let m = rd_u32(&r, rq::RELEASED_SEATS)? | 1 << k;
     wr(&mut r, rq::RELEASED_SEATS, &m.to_le_bytes())?;
     let t = u32::from(r[rq::THRESHOLD]);
-    if r[rq::STATE] == rq::COMMITTED && m.count_ones() >= t {
+    if m.count_ones() >= t {
         // The lowest `t` released shares; a wrong one among them leaves the request committed, and
         // `Reconstruct` names other `t`.
         let mut lowest = 0u32;
@@ -804,8 +826,10 @@ fn release(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     Ok(())
 }
 
-/// Reconstruct the secret from the released shares in `seats` (exactly `t` of them); if it is the
-/// committed one, the request is released and its open state keyed. `Ok(false)` if it is not.
+/// Reconstruct the secret from the released shares in `seats` (exactly `t` of them), xor the pad
+/// posted at commit; if it is the committed one, the request is released and its open state
+/// keyed, and every other released share is checked against the polynomial those `t` define: one
+/// off it is marked in [`rq::WRONG`] and not paid. `Ok(false)` if it is not the committed secret.
 fn try_release(r: &mut [u8], seats: u32, slot: u64) -> Result<bool, ProgramError> {
     let released = rd_u32(r, rq::RELEASED_SEATS)?;
     if seats & !released != 0 || seats.count_ones() != u32::from(r[rq::THRESHOLD]) {
@@ -819,10 +843,19 @@ fn try_release(r: &mut [u8], seats: u32, slot: u64) -> Result<bool, ProgramError
             n += 1;
         }
     }
-    let secret = release::reconstruct(&pts[..n]).ok_or(BAD)?;
+    let mut secret = release::reconstruct(&pts[..n]).ok_or(BAD)?;
+    let pad = arr::<32>(r, rq::PAD)?;
+    secret.iter_mut().zip(&pad).for_each(|(s, p)| *s ^= p);
     if digest::sats_commitment(&SolKeccak, &secret) != arr::<32>(r, rq::SATS_COMMIT)? {
         return Ok(false);
     }
+    let mut wrong = 0u32;
+    for k in 0..st::MAX {
+        if released & !seats & (1 << k) != 0 && release::interpolate_at(&pts[..n], k as u8 + 1) != Some(arr(r, tail::SHARES + k * SHARE_LEN)?) {
+            wrong |= 1 << k;
+        }
+    }
+    wr(r, rq::WRONG, &wrong.to_le_bytes())?;
     r[rq::STATE] = rq::RELEASED;
     wr(r, rq::RELEASE_SLOT, &slot.to_le_bytes())?;
     let (q, o) = tail_mut(r)?;
@@ -845,7 +878,7 @@ fn reconstruct(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     if r[rq::STATE] != rq::COMMITTED {
         return Err(e(err::WRONG_STATE));
     }
-    before_deadline(&r, slot)?;
+    before_release_end(&r, slot)?;
     if try_release(&mut r, seats, slot)? {
         Ok(())
     } else {
@@ -886,7 +919,7 @@ fn stream(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     if r[rq::STATE] != rq::RELEASED {
         return Err(e(err::WRONG_STATE));
     }
-    if slot > rd_u64(&r, rq::DEADLINE_SLOT)?.saturating_add(rq::OPEN_GRACE_SLOTS) {
+    if slot > rq::open_end(rd_u64(&r, rq::DEADLINE_SLOT)?, rd_u64(&r, rq::RELEASE_SLOT)?, rd_u32(&r, rq::N_RECORDS)?) {
         return Err(e(err::DEADLINE));
     }
     let sid = arr::<32>(&r, rq::SID)?;
@@ -976,12 +1009,15 @@ fn settle(id: &Address, a: &mut [AccountView], _d: &[u8]) -> ProgramResult {
         check_escrow_at(id, &req_addr, &r, escrow)?;
         let deadline = rd_u64(&r, rq::DEADLINE_SLOT)?;
         let released = rd_u32(&r, rq::RELEASED_SEATS)?;
+        // Paid: the seats whose share was on the polynomial of the secret.
+        let paid = released & !rd_u32(&r, rq::WRONG)?;
         let mut state = r[rq::STATE];
         let mut expired = 0;
         if state < rq::FULFILLED {
             let window_over = state == rq::CLAIMED && slot > rd_u64(&r, rq::CLAIM_SLOT)?.saturating_add(rd_u64(&r, rq::CLAIM_WINDOW)?);
             let over = match state {
-                rq::RELEASED => slot > deadline.saturating_add(rq::OPEN_GRACE_SLOTS),
+                rq::RELEASED => slot > rq::open_end(deadline, rd_u64(&r, rq::RELEASE_SLOT)?, rd_u32(&r, rq::N_RECORDS)?),
+                rq::COMMITTED => slot > rq::release_end(deadline, rd_u64(&r, rq::COMMIT_SLOT)?),
                 _ => slot > deadline || window_over,
             };
             if !over {
@@ -1014,7 +1050,7 @@ fn settle(id: &Address, a: &mut [AccountView], _d: &[u8]) -> ProgramResult {
             requester,
             nonce,
             bump,
-            released,
+            paid,
             arr::<32>(&r, rq::FINISHER)?,
             shares,
             rd_u64(&r, rq::OPENER_REWARD)?,
@@ -1047,7 +1083,8 @@ fn settle(id: &Address, a: &mut [AccountView], _d: &[u8]) -> ProgramResult {
             pay(vault, seats_amt)?;
             pay(treasury, treasury_amt)?;
             chain::burn(token, escrow, mint, req, burn_amt, dec, &sg)?;
-            // The seats' share is owed to the releasing seats, equally; the remainder to the first.
+            // The seats' share is owed to the seats that released a right share, equally; the
+            // remainder to the first.
             let k = u64::from(released.count_ones().max(1));
             let mut s = set.try_borrow_mut()?;
             let mut first = true;

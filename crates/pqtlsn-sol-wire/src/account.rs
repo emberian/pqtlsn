@@ -160,8 +160,34 @@ pub mod request {
     pub const EXPIRED_SEATS_SILENT: u32 = 2;
     pub const EXPIRED_UNOPENED: u32 = 3;
 
-    /// Slots after the deadline in which a released request may still be streamed to its end.
+    /// Slots after the later of the deadline and the release in which a released request may
+    /// still be streamed to its end, plus [`OPEN_SLOTS_PER_RECORD`] per committed record.
     pub const OPEN_GRACE_SLOTS: u64 = 1_500;
+    /// Streaming time per committed record (a record is at most about 17 transactions).
+    pub const OPEN_SLOTS_PER_RECORD: u64 = 40;
+    /// Slots after the commitment in which the seats may still release, if that is later than
+    /// the deadline: a seat releases only after the commitment is finalized (about 32 slots) and,
+    /// under the two-party engine, after the proof verifies, so a commitment just before the
+    /// deadline must not make honest seats silent (sol-review-3 M1).
+    pub const RELEASE_WINDOW_SLOTS: u64 = 150;
+
+    /// The last slot a release (or a `Reconstruct`) can land for a commitment at `commit_slot`.
+    #[must_use]
+    pub const fn release_end(deadline: u64, commit_slot: u64) -> u64 {
+        let w = commit_slot.saturating_add(RELEASE_WINDOW_SLOTS);
+        if w > deadline {
+            w
+        } else {
+            deadline
+        }
+    }
+
+    /// The last slot a stream of `n_records` released at `release_slot` can advance or conclude.
+    #[must_use]
+    pub const fn open_end(deadline: u64, release_slot: u64, n_records: u32) -> u64 {
+        let from = if release_slot > deadline { release_slot } else { deadline };
+        from.saturating_add(OPEN_GRACE_SLOTS).saturating_add(OPEN_SLOTS_PER_RECORD.saturating_mul(n_records as u64))
+    }
 
     pub const STATE: usize = 8; // u8
     pub const BUMP: usize = 9; // u8
@@ -220,6 +246,9 @@ pub mod request {
     pub const SEATS_BPS: usize = 804; // u16
     pub const BURN_BPS: usize = 806; // u16
     pub const TREASURY_BPS: usize = 808; // u16
+    /// Bit `k`: seat `k`'s released share is not on the polynomial the reconstruction found (set
+    /// when the request is released); such a seat is not paid.
+    pub const WRONG: usize = 812; // u32
     pub const OPENER_REWARD: usize = 816; // u64
     /// The slot at which the secret was reconstructed.
     pub const RELEASE_SLOT: usize = 824; // u64
@@ -227,7 +256,10 @@ pub mod request {
     pub const FINISHER: usize = 832; // 32
     /// The treasury token account as configured when the request was created.
     pub const TREASURY: usize = 864; // 32
-    pub const HEAD_LEN: usize = 896;
+    /// The prover's pad on the released secret, set at commit once it opens the statement's pad
+    /// commitment: the secret is the seats' shares combined, xor this.
+    pub const PAD: usize = 896; // 32
+    pub const HEAD_LEN: usize = 928;
     /// The query the request was created with (`pqtlsn_sol_extract::Query` bytes), right after
     /// the head: a consumer compares it with the query it asked, so an answer to another question
     /// is not taken for its own.

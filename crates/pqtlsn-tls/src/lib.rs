@@ -61,6 +61,7 @@ pub mod flight;
 pub mod http;
 pub mod record;
 pub mod request;
+pub mod sigalgs;
 pub mod webpki;
 pub mod wire;
 

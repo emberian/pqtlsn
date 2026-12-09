@@ -50,6 +50,7 @@ use super::aes_hash::GarbleHash;
 use super::OtError;
 use crate::gf128;
 use crate::keccak::sha3_256_parts;
+use crate::platform;
 use crate::rng::Prg;
 
 /// Nonzero entries per column of the public LPN matrix (Ferret Sec. 7.1, after BCGI18).
@@ -220,19 +221,15 @@ fn generate_rows(p: &Params, threads: usize) -> Vec<u32> {
     let seed = p.code_seed();
     let mut rows = vec![0u32; p.n * D];
     let span = per_thread(p.n, CODE_CHUNK, threads) * D;
-    std::thread::scope(|sc| {
-        for (ti, part) in rows.chunks_mut(span).enumerate() {
-            let seed = &seed;
-            sc.spawn(move || {
-                let mut col = [0u32; D];
-                for (ci, chunk) in part.chunks_mut(CODE_CHUNK * D).enumerate() {
-                    let mut code = Code::chunk(p, seed, ti * span / (CODE_CHUNK * D) + ci);
-                    for c in chunk.chunks_mut(D) {
-                        code.column(&mut col);
-                        c.copy_from_slice(&col);
-                    }
-                }
-            });
+    let seed = &seed;
+    platform::each(rows.chunks_mut(span).enumerate(), |(ti, part)| {
+        let mut col = [0u32; D];
+        for (ci, chunk) in part.chunks_mut(CODE_CHUNK * D).enumerate() {
+            let mut code = Code::chunk(p, seed, ti * span / (CODE_CHUNK * D) + ci);
+            for c in chunk.chunks_mut(D) {
+                code.column(&mut col);
+                c.copy_from_slice(&col);
+            }
         }
     });
     rows
@@ -268,15 +265,11 @@ fn code_rows(p: &Params, threads: usize) -> std::sync::Arc<Vec<u32>> {
 fn encode_keys(p: &Params, base: &[u128], out: &mut [u128], threads: usize) {
     let rows = code_rows(p, threads);
     let span = per_thread(out.len(), CODE_CHUNK, threads);
-    std::thread::scope(|sc| {
-        for (part, rws) in out.chunks_mut(span).zip(rows.chunks(span * D)) {
-            sc.spawn(move || {
-                for (o, col) in part.iter_mut().zip(rws.chunks_exact(D)) {
-                    for r in col {
-                        *o ^= base[*r as usize];
-                    }
-                }
-            });
+    platform::each(out.chunks_mut(span).zip(rows.chunks(span * D)), |(part, rws)| {
+        for (o, col) in part.iter_mut().zip(rws.chunks_exact(D)) {
+            for r in col {
+                *o ^= base[*r as usize];
+            }
         }
     });
 }
@@ -285,16 +278,12 @@ fn encode_keys(p: &Params, base: &[u128], out: &mut [u128], threads: usize) {
 fn encode_bits(p: &Params, base_bits: &[u8], base_macs: &[u128], bits: &mut [u8], macs: &mut [u128], threads: usize) {
     let rows = code_rows(p, threads);
     let span = per_thread(bits.len(), CODE_CHUNK, threads);
-    std::thread::scope(|sc| {
-        for ((pb, pm), rws) in bits.chunks_mut(span).zip(macs.chunks_mut(span)).zip(rows.chunks(span * D)) {
-            sc.spawn(move || {
-                for ((x, z), col) in pb.iter_mut().zip(pm.iter_mut()).zip(rws.chunks_exact(D)) {
-                    for r in col {
-                        *x ^= base_bits[*r as usize];
-                        *z ^= base_macs[*r as usize];
-                    }
-                }
-            });
+    platform::each(bits.chunks_mut(span).zip(macs.chunks_mut(span)).zip(rows.chunks(span * D)), |((pb, pm), rws)| {
+        for ((x, z), col) in pb.iter_mut().zip(pm.iter_mut()).zip(rws.chunks_exact(D)) {
+            for r in col {
+                *x ^= base_bits[*r as usize];
+                *z ^= base_macs[*r as usize];
+            }
         }
     });
 }
@@ -307,6 +296,30 @@ fn encode_bits(p: &Params, base_bits: &[u8], base_macs: &[u128], bits: &mut [u8]
 fn ggm(h: &GarbleHash, seed: u128, level: u64) -> (u128, u128) {
     let [l, r] = h.hash_n([seed, seed], [2 * level, 2 * level + 1]);
     (l, r)
+}
+
+/// Nodes per batch of [`expand_level`]: their `2 * GGM_BATCH` children are one call of the hash,
+/// which a bitsliced AES (the software fallback, and a browser seat's only AES) computes four
+/// blocks per pass and hardware AES pipelines.
+const GGM_BATCH: usize = 4;
+
+/// The children of every node of a GGM level at once: `children[2j], children[2j + 1] =
+/// ggm(parents[j])`, the same values as one [`ggm`] call per node, computed `GGM_BATCH` nodes per
+/// hash call.
+fn expand_level(h: &GarbleHash, parents: &[u128], level: u64, children: &mut [u128]) {
+    debug_assert_eq!(children.len(), 2 * parents.len());
+    let mut ps = parents.chunks_exact(GGM_BATCH);
+    let mut cs = children.chunks_exact_mut(2 * GGM_BATCH);
+    for (p, c) in (&mut ps).zip(&mut cs) {
+        let x: [u128; 2 * GGM_BATCH] = core::array::from_fn(|k| p[k / 2]);
+        let i: [u64; 2 * GGM_BATCH] = core::array::from_fn(|k| 2 * level + (k as u64 & 1));
+        c.copy_from_slice(&h.hash_n(x, i));
+    }
+    for (p, c) in ps.remainder().iter().zip(cs.into_remainder().chunks_exact_mut(2)) {
+        let (l, r) = ggm(h, *p, level);
+        c[0] = l;
+        c[1] = r;
+    }
 }
 
 /// A 128-bit tweak from a 32-bit domain tag, a 32-bit sub-index and a 64-bit counter.
@@ -372,11 +385,9 @@ fn poly_hash(v: &[u128], chi: u128) -> u128 {
 /// [`poly_hash`] split over threads: chunk `[s, e)` contributes `chi^s * poly_hash(v[s..e])`.
 fn poly_hash_par(v: &[u128], chi: u128, threads: usize) -> u128 {
     let span = per_thread(v.len(), 1 << 12, threads);
-    std::thread::scope(|sc| {
-        let parts: Vec<_> =
-            v.chunks(span).enumerate().map(|(i, c)| sc.spawn(move || gf128::mul(pow(chi, (i * span) as u64), poly_hash(c, chi)))).collect();
-        parts.into_iter().fold(0u128, |a, h| a ^ h.join().expect("poly hash worker"))
-    })
+    platform::each(v.chunks(span).enumerate(), |(i, c)| gf128::mul(pow(chi, (i * span) as u64), poly_hash(c, chi)))
+        .into_iter()
+        .fold(0u128, |a, h| a ^ h)
 }
 
 /// `sum_i v[i] * X^i` for the 128 check COTs.
@@ -427,15 +438,13 @@ fn garble_tree(nodes: &mut [u128], msg: &mut [u8], seed: u128, lvl: &[u128], del
     let h = lvl.len();
     let g = ggm_hash(iter);
     nodes[0] = seed;
+    let mut parents = Vec::with_capacity(nodes.len() / 2);
     for level in 1..=h {
-        let (mut k0, mut k1) = (0u128, 0u128);
-        for j in (0..1usize << (level - 1)).rev() {
-            let (l, r) = ggm(&g, nodes[j], level as u64);
-            nodes[2 * j] = l;
-            nodes[2 * j + 1] = r;
-            k0 ^= l;
-            k1 ^= r;
-        }
+        let width = 1usize << (level - 1);
+        parents.clear();
+        parents.extend_from_slice(&nodes[..width]);
+        expand_level(&g, &parents, level as u64, &mut nodes[..2 * width]);
+        let (k0, k1) = nodes[..2 * width].chunks_exact(2).fold((0u128, 0u128), |(a, b), c| (a ^ c[0], b ^ c[1]));
         let i = level - 1;
         let q = lvl[i];
         let [h0, h1] = TweakHash::new(tweak(DOMAIN_SPCOT, i as u32, iter * t + tree as u64)).hash2([q, q ^ delta]);
@@ -476,21 +485,20 @@ fn eval_tree(nodes: &mut [u128], m: &[u8], bits: &[u8], macs: &[u128], iter: u64
     let h = bits.len();
     let g = ggm_hash(iter);
     let mut path = 0usize; // index of the punctured node at the current level
+    let mut parents = Vec::with_capacity(nodes.len() / 2);
     for level in 1..=h {
         let i = level - 1;
         let r = bits[i] & 1;
         let [h, _] = TweakHash::new(tweak(DOMAIN_SPCOT, i as u32, iter * t + tree as u64)).hash2([macs[i], 0]);
         let k_r = get_u128(&m[32 * i + 16 * usize::from(r)..]) ^ h;
-        let mut sum = 0u128; // XOR of the known children on side r
-        for j in (0..1usize << (level - 1)).rev() {
-            if j == path {
-                continue;
-            }
-            let (l, rr) = ggm(&g, nodes[j], level as u64);
-            nodes[2 * j] = l;
-            nodes[2 * j + 1] = rr;
-            sum ^= if r == 1 { rr } else { l };
-        }
+        let width = 1usize << (level - 1);
+        parents.clear();
+        parents.extend_from_slice(&nodes[..width]);
+        // The punctured node's children come out of the batch too, from its placeholder value, and
+        // are overwritten below; the sum leaves them out.
+        expand_level(&g, &parents, level as u64, &mut nodes[..2 * width]);
+        let side = usize::from(r);
+        let sum = (0..width).filter(|j| *j != path).fold(0u128, |acc, j| acc ^ nodes[2 * j + side]); // the known children on side r
         let a = 1 - usize::from(r);
         nodes[2 * path + usize::from(r)] = k_r ^ sum;
         nodes[2 * path + a] = 0;
@@ -567,15 +575,11 @@ impl FerretSender {
         let trees_per = p.t.div_ceil(self.threads.max(1));
         let (delta, iter, fault) = (self.delta, self.iter, self.fault);
         let lvl = &self.base[p.k..p.k + p.t * h];
-        std::thread::scope(|sc| {
-            for (ti, (lv, mg)) in leaves.chunks_mut(trees_per * b).zip(msg.chunks_mut(trees_per * tree_bytes)).enumerate() {
-                let seeds = &seeds;
-                sc.spawn(move || {
-                    for (k, (nodes, m)) in lv.chunks_mut(b).zip(mg.chunks_mut(tree_bytes)).enumerate() {
-                        let tree = ti * trees_per + k;
-                        garble_tree(nodes, m, seeds[tree], &lvl[tree * h..(tree + 1) * h], delta, iter, p.t as u64, tree, fault);
-                    }
-                });
+        let seeds = &seeds;
+        platform::each(leaves.chunks_mut(trees_per * b).zip(msg.chunks_mut(trees_per * tree_bytes)).enumerate(), |(ti, (lv, mg))| {
+            for (k, (nodes, m)) in lv.chunks_mut(b).zip(mg.chunks_mut(tree_bytes)).enumerate() {
+                let tree = ti * trees_per + k;
+                garble_tree(nodes, m, seeds[tree], &lvl[tree * h..(tree + 1) * h], delta, iter, p.t as u64, tree, fault);
             }
         });
         self.pending = Some(SenderPending { params: *p, keep, leaves });
@@ -668,18 +672,15 @@ impl FerretReceiver {
         let trees_per = p.t.div_ceil(self.threads.max(1));
         let iter = self.iter;
         let (lbits, lmacs) = (&self.bits[p.k..p.k + p.t * h], &self.macs[p.k..p.k + p.t * h]);
-        std::thread::scope(|sc| {
-            for (ti, ((mv, al), mg)) in
-                macs.chunks_mut(trees_per * b).zip(alpha.chunks_mut(trees_per)).zip(msg1.chunks(trees_per * tree_bytes)).enumerate()
-            {
-                sc.spawn(move || {
-                    for (k, ((nodes, a), m)) in mv.chunks_mut(b).zip(al.iter_mut()).zip(mg.chunks(tree_bytes)).enumerate() {
-                        let tree = ti * trees_per + k;
-                        *a = eval_tree(nodes, m, &lbits[tree * h..(tree + 1) * h], &lmacs[tree * h..(tree + 1) * h], iter, p.t as u64, tree);
-                    }
-                });
-            }
-        });
+        platform::each(
+            macs.chunks_mut(trees_per * b).zip(alpha.chunks_mut(trees_per)).zip(msg1.chunks(trees_per * tree_bytes)).enumerate(),
+            |(ti, ((mv, al), mg))| {
+                for (k, ((nodes, a), m)) in mv.chunks_mut(b).zip(al.iter_mut()).zip(mg.chunks(tree_bytes)).enumerate() {
+                    let tree = ti * trees_per + k;
+                    *a = eval_tree(nodes, m, &lbits[tree * h..(tree + 1) * h], &lmacs[tree * h..(tree + 1) * h], iter, p.t as u64, tree);
+                }
+            },
+        );
         let chi_seed = prg.seed();
         let chi = challenge(&chi_seed);
         let phi = alpha.iter().enumerate().fold(0u128, |acc, (tree, a)| acc ^ pow(chi, (tree * b) as u64 + u64::from(*a) + 1));
@@ -722,6 +723,21 @@ impl FerretReceiver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A level expanded in batches is the level expanded one [`ggm`] call per node, for every
+    /// width around the batch size.
+    #[test]
+    fn a_batched_level_is_the_per_node_level() {
+        let g = ggm_hash(3);
+        let mut prg = Prg::new(&[9u8; 32], 1);
+        for width in [1usize, 2, 3, 4, 5, 7, 8, 9, 16, 33] {
+            let parents: Vec<u128> = (0..width).map(|_| prg.next_u128()).collect();
+            let mut batched = vec![0u128; 2 * width];
+            expand_level(&g, &parents, 5, &mut batched);
+            let single: Vec<u128> = parents.iter().flat_map(|p| <[u128; 2]>::from(ggm(&g, *p, 5))).collect();
+            assert_eq!(batched, single, "width {width}");
+        }
+    }
 
     /// Small, insecure parameters for fast tests.
     const TINY: Params = Params { n: 1 << 12, k: 1 << 9, t: 16, log_block: 8 };

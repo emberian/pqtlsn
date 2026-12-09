@@ -154,7 +154,7 @@ impl Signer {
         if ctx != STATEMENT_CONTEXT {
             return Err(MpcError::Refused("the signer signs links and statements only"));
         }
-        self.admit(message)?;
+        self.admit(message, true)?;
         Ok(self.key.sign(crate::identity::to_sign(message, ctx)?, ctx, &mut Prg::from_os()))
     }
 
@@ -168,7 +168,10 @@ impl Signer {
         let (jorts, chain) = self.jorts.as_ref().ok_or(MpcError::Refused("this signer holds no Jorts key"))?;
         let rel = req.get(..RELEASE_BYTES).and_then(SeatRelease::from_bytes).ok_or(MpcError::Malformed("release"))?;
         let message = &req[RELEASE_BYTES..];
-        self.admit(message)?;
+        // The statement's time was checked against the chain's clock when the commitment landed
+        // (the program's `STATEMENT_SKEW`); a release comes after finality and, under the
+        // two-party engine, a proof, so the signer's clock now is not the test (sol-review-3 M2).
+        self.admit(message, false)?;
         let m = SignedMessage::parse(message).map_err(|_| MpcError::Refused("not a statement"))?;
         if crate::quorum::statement_digest(message) != Some(rel.statement_digest)
             || m.statement.context != rel.request
@@ -178,28 +181,29 @@ impl Signer {
         }
         let reg =
             chain.account(&rel.request)?.as_deref().and_then(crate::chain::Registration::read).ok_or(MpcError::Refused("no such request account"))?;
-        if !(reg.state == pqtlsn_sol_wire::account::request::COMMITTED || reg.state == pqtlsn_sol_wire::account::request::RELEASED)
+        if reg.state != pqtlsn_sol_wire::account::request::COMMITTED
             || reg.statement_digest != rel.statement_digest
             || reg.resp_commit != rel.resp_commit
             || reg.n_records != rel.n_records
             || reg.commit_slot >= reg.deadline_slot
-            || chain.finalized_slot()? >= reg.deadline_slot
+            || chain.finalized_slot()? >= pqtlsn_sol_wire::account::request::release_end(reg.deadline_slot, reg.commit_slot)
         {
-            return Err(MpcError::Refused("the finalized request account does not hold this commitment before its deadline"));
+            return Err(MpcError::Refused("the finalized request account does not hold this commitment inside its release window"));
         }
-        jorts.release(&rel)
+        jorts.release(&rel, reg.claim_slot)
     }
 
     /// The policy on a statement message: it parses, names a server the policy lists, carries a
-    /// time within the skew, and is the first statement for its session (journaled) or that one.
-    fn admit(&self, message: &[u8]) -> Result<()> {
+    /// time within the skew of this signer's clock (`clock`; a release checks the commitment
+    /// instead), and is the first statement for its session (journaled) or that one.
+    fn admit(&self, message: &[u8], clock: bool) -> Result<()> {
         let m = SignedMessage::parse(message).map_err(|_| MpcError::Refused("not a statement"))?;
         if let Some(servers) = &self.policy.servers {
             if !servers.contains(&m.statement.server_name) {
                 return Err(MpcError::Refused("the signer does not attest this server"));
             }
         }
-        if unix_now().abs_diff(m.statement.time_unix) > self.policy.max_skew.as_secs() {
+        if clock && unix_now().abs_diff(m.statement.time_unix) > self.policy.max_skew.as_secs() {
             return Err(MpcError::Refused("the statement's time is outside the allowed skew"));
         }
         let digest = sha3_256(message);
@@ -413,7 +417,7 @@ impl Identity for RemoteSigner {
         self.jorts_key
     }
 
-    fn release_jorts(&self, message: &[u8], rel: &pqtlsn_sol_wire::release::SeatRelease) -> Result<Vec<u8>> {
+    fn release_jorts(&self, message: &[u8], rel: &pqtlsn_sol_wire::release::SeatRelease, _claim_slot: u64) -> Result<Vec<u8>> {
         let pk = self.jorts_key.ok_or(MpcError::Refused("the signer holds no Jorts key"))?;
         let sig = self.request(&[&[OP_SIGN_JORTS][..], &rel.to_bytes(), message].concat())?;
         let digest = rel.digest(&pqtlsn_crypto::keccak::Keccak256);
@@ -446,6 +450,7 @@ mod tests {
             req_commit: [5; 32],
             resp_ciphertext_commit: [resp; 32],
             sats_commitment: [7; 32],
+            pad_commitment: [0; 32],
             request_template: [8; 32],
             context: [0; 32],
             release: crate::quorum::ReleaseOrder::Relayed,
@@ -563,24 +568,66 @@ mod tests {
             share: [0x33; 32],
         };
         let left = signer.jorts.as_ref().unwrap().0.remaining();
-        assert!(remote.release_jorts(&m1, &rel).is_err(), "nothing committed on-chain yet (sol-review F8f)");
-        assert!(chain.post_commitment(&[0; 32], &[2; 32], &d1, &[0x77; 32], 3));
-        assert!(remote.release_jorts(&m1, &SeatRelease { resp_commit: [0x78; 32], ..rel }).is_err(), "another response commitment than the chain's");
-        assert!(remote.release_jorts(&m1, &SeatRelease { n_records: 4, ..rel }).is_err(), "another record count");
-        assert!(remote.release_jorts(&m1, &SeatRelease { program_id: [0x51; 32], ..rel }).is_err(), "another program");
-        assert!(remote.release_jorts(&message(2, &statement("b.test", now, 6)), &rel).is_err(), "server outside the policy");
-        assert!(remote.release_jorts(&message(3, &statement("a.test", now - 3600, 6)), &rel).is_err(), "stale");
-        assert!(remote.release_jorts(b"not a statement", &rel).is_err());
+        assert!(remote.release_jorts(&m1, &rel, 0).is_err(), "nothing committed on-chain yet (sol-review F8f)");
+        assert!(chain.post_commitment(&[0; 32], &[2; 32], &d1, &[0x77; 32], 3, &[0; 32]));
+        assert!(
+            remote.release_jorts(&m1, &SeatRelease { resp_commit: [0x78; 32], ..rel }, 0).is_err(),
+            "another response commitment than the chain's"
+        );
+        assert!(remote.release_jorts(&m1, &SeatRelease { n_records: 4, ..rel }, 0).is_err(), "another record count");
+        assert!(remote.release_jorts(&m1, &SeatRelease { program_id: [0x51; 32], ..rel }, 0).is_err(), "another program");
+        assert!(remote.release_jorts(&message(2, &statement("b.test", now, 6)), &rel, 0).is_err(), "server outside the policy");
+        assert!(remote.release_jorts(&message(3, &statement("a.test", now - 3600, 6)), &rel, 0).is_err(), "stale");
+        assert!(remote.release_jorts(b"not a statement", &rel, 0).is_err());
         assert_eq!(signer.jorts.as_ref().unwrap().0.remaining(), left, "a refused release spends no leaf");
-        let sig = remote.release_jorts(&m1, &rel).unwrap();
+        let sig = remote.release_jorts(&m1, &rel, 0).unwrap();
         let digest = rel.digest(&pqtlsn_crypto::keccak::Keccak256);
         assert_eq!(pqtlsn_sol_wire::jorts::verify(&pqtlsn_crypto::keccak::Keccak256, &pk, &digest, sig.as_slice().try_into().unwrap()), Some(0));
         // The same release again (a retry): the journaled signature; another share: refused.
-        assert_eq!(remote.release_jorts(&m1, &rel).unwrap(), sig);
-        assert!(remote.release_jorts(&m1, &SeatRelease { share: [0x34; 32], ..rel }).is_err(), "a second release for one request account");
+        assert_eq!(remote.release_jorts(&m1, &rel, 0).unwrap(), sig);
+        assert!(remote.release_jorts(&m1, &SeatRelease { share: [0x34; 32], ..rel }, 0).is_err(), "a second release for one request account");
         // A signer without a Jorts key: the serving process sees none and signs none.
         let plain = Signer::new(mldsa::SigningKey::from_seed(&[3; 32]), SignerPolicy::default(), None).unwrap();
         assert!(plain.decide_jorts(&[&rel.to_bytes()[..], &m1].concat()).is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// sol-review-3 M2: a commitment that landed inside the program's skew and finalized after
+    /// the signer's own skew has passed still gets the release (the chain checked the time when it
+    /// landed); the same statement is still refused for an ML-DSA signature, which the clock
+    /// governs. Past the release window after the commitment it is refused.
+    #[test]
+    fn a_release_is_checked_against_the_commitment_not_the_signers_clock() {
+        use crate::identity::JortsSeat;
+        use pqtlsn_crypto::jorts::JortsKey;
+        use pqtlsn_sol_wire::release::SeatRelease;
+        let d = dir("jorts-late");
+        let mut c = crate::chain::FakeChain::default();
+        c.cluster.program_id = [0x50; 32];
+        let chain = Arc::new(c);
+        *chain.slot.lock().unwrap() = 10;
+        chain.register([0; 32], [2; 32], 1_000, false);
+        let seat = JortsSeat::new(JortsKey::generate([8; 32], [9; pqtlsn_sol_wire::jorts::N]), Some(&d.join("j"))).unwrap();
+        let signer = Signer::new(mldsa::SigningKey::from_seed(&[3; 32]), SignerPolicy::default(), None).unwrap().with_jorts(seat, chain.clone());
+        let late = message(1, &statement("a.test", unix_now() - 310, 6));
+        let dl = crate::quorum::statement_digest(&late).unwrap();
+        let rel = SeatRelease {
+            program_id: [0x50; 32],
+            request: [0; 32],
+            statement_digest: dl,
+            resp_commit: [0x77; 32],
+            n_records: 3,
+            seat: 0,
+            share: [0x33; 32],
+        };
+        assert!(chain.post_commitment(&[0; 32], &[2; 32], &dl, &[0x77; 32], 3, &[0; 32]));
+        assert!(signer.decide(&late, STATEMENT_CONTEXT).is_err(), "the clock still governs a statement signature");
+        let req = [&rel.to_bytes()[..], &late].concat();
+        // Past the release window after the commitment (committed at slot 10, deadline 1,000).
+        *chain.slot.lock().unwrap() = pqtlsn_sol_wire::account::request::release_end(1_000, 10);
+        assert!(signer.decide_jorts(&req).is_err(), "past the release window");
+        *chain.slot.lock().unwrap() = 999;
+        assert!(signer.decide_jorts(&req).is_ok(), "310 s after the statement, inside the release window");
         let _ = std::fs::remove_dir_all(&d);
     }
 

@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>pqtlsn notary seat</title>
+<style>
+  body { font: 14px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; margin: 2em; max-width: 72em; }
+  h1 { font-size: 1.2em; }
+  .hash { word-break: break-all; background: #f4f4f4; padding: .4em; }
+  table { border-collapse: collapse; margin-top: 1em; }
+  td, th { padding: .15em .8em; text-align: right; border-bottom: 1px solid #ddd; }
+  td:first-child, th:first-child { text-align: left; }
+  #status { margin-top: 1em; font-weight: bold; }
+</style>
+</head>
+<body>
+<h1>pqtlsn notary seat</h1>
+<p>This tab is the notary of a two-party pqtlsn session: it holds the only notary key share, checks the
+server's certificate itself, and signs the statement only if the prover's proof checks. Its keys are made
+here, used once and never stored.</p>
+<p>The code this tab runs, <code>pqtlsn_seat.wasm</code>, has SHA-256</p>
+<div class="hash" id="wasm-hash">computing...</div>
+<p>Compare it with the hash <code>seat/build.sh</code> prints for the commit you trust.</p>
+<div id="config"></div>
+<div id="status">starting</div>
+<table id="phases"><thead><tr><th>phase</th><th>wall ms</th><th>sent B</th><th>link recv B</th><th>rounds</th><th>WASM memory MB</th></tr></thead><tbody></tbody></table>
+<pre id="report"></pre>
+<script src="page.js"></script>
+</body>
+</html>

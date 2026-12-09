@@ -2,7 +2,7 @@
 //!
 //! | offset | bytes | field |
 //! |---|---|---|
-//! | 0 | 16 | [`TAG`] `"sol-pqtlsn/C/v2\0"` |
+//! | 0 | 16 | [`TAG`] `"sol-pqtlsn/C/v3\0"` |
 //! | 16 | 32 | `program_id`: the Solana program that may consume it (zero off-chain) |
 //! | 48 | 32 | `genesis`: the cluster's genesis hash (zero off-chain) |
 //! | 80 | 32 | `sid`: the session id |
@@ -27,21 +27,27 @@
 //! | 402 | 32 | `submitter`: the Solana key allowed to post the response commitment (zero off-chain) |
 //! | 434 | 8 | `slot`: a slot of the cluster at or after the claim, finalized when the session began (zero off-chain) |
 //! | 442 | 32 | `slot_hash`: that slot's bank hash, as the `SlotHashes` sysvar holds it ([`crate::slots`]) |
+//! | 474 | 32 | `pad_commit`: under [`Release::ChainOrdered`] `Keccak-256("pqtlsn/pad" ‖ pad ‖ salt)` of the prover's pad on the released secret ([`crate::digest::pad_commitment`]), computed in the MPC; zero under [`Release::Relayed`] |
 //!
 //! The prover proposes `(slot, slot_hash)` in the session's configuration, so it is fixed in the
 //! session id before any key exists; each seat checks it against the chain it watches and the
 //! request's claim window, and the program checks it against `SlotHashes` at `Commit`. A session
 //! run before the request was claimed cannot name a slot after the claim.
 //!
-//! [`STATEMENT_LEN`] = 474 bytes. The seats sign the bytes with ML-DSA-87 for verifiers
+//! The seats share `SATS_0 ⊕ pad`. Under chain-ordered release the prover posts the pad and salt
+//! with its response commitment and the program refuses them unless they open `pad_commit`, so no
+//! coalition of seats holds `SATS_0` before the response is fixed on-chain, and a reconstruction
+//! that fails `sats_commit` is never the pad's doing.
+//!
+//! [`STATEMENT_LEN`] = 506 bytes. The seats sign the bytes with ML-DSA-87 for verifiers
 //! off-chain and their Keccak-256, [`Statement::digest`], with Jorts Everyday80 for the program.
 
 use crate::Keccak;
 
 /// The statement's first 16 bytes.
-pub const TAG: [u8; 16] = *b"sol-pqtlsn/C/v2\0";
+pub const TAG: [u8; 16] = *b"sol-pqtlsn/C/v3\0";
 /// Length of an encoded statement.
-pub const STATEMENT_LEN: usize = 474;
+pub const STATEMENT_LEN: usize = 506;
 /// The engine byte of the authenticated engine with the key exchange shared: nobody on the
 /// prover's side can read the response before it is committed.
 pub const ENGINE_AUTHENTICATED_SHARED: u8 = 1;
@@ -103,6 +109,7 @@ pub struct Statement {
     pub submitter: [u8; 32],
     pub slot: u64,
     pub slot_hash: [u8; 32],
+    pub pad_commit: [u8; 32],
 }
 
 /// Why an encoding is refused.
@@ -113,7 +120,8 @@ pub enum StatementError {
     Release,
     /// `0 < t <= N` and `2t > N` fail, or the committee names a seat beyond `N` or fewer than `t`.
     Quorum,
-    /// A chain-ordered statement that names a response commitment.
+    /// A chain-ordered statement that names a response commitment, or a relayed one that names a
+    /// pad commitment.
     ResponseUnderChainOrder,
 }
 
@@ -152,6 +160,7 @@ impl Statement {
         b[402..434].copy_from_slice(&self.submitter);
         b[434..442].copy_from_slice(&self.slot.to_le_bytes());
         b[442..474].copy_from_slice(&self.slot_hash);
+        b[474..506].copy_from_slice(&self.pad_commit);
         b
     }
 
@@ -191,6 +200,7 @@ impl Statement {
             submitter: arr(b, 402),
             slot: u64::from_le_bytes(arr(b, 434)),
             slot_hash: arr(b, 442),
+            pad_commit: arr(b, 474),
         };
         let (n, t) = (u32::from(s.seats), u32::from(s.threshold));
         let within = n >= 128 || s.committee >> n == 0;
@@ -198,7 +208,7 @@ impl Statement {
         if t == 0 || t > n || 2 * t <= n || !committee_ok {
             return Err(StatementError::Quorum);
         }
-        if release == Release::ChainOrdered && s.resp_commit != [0; 32] {
+        if (release == Release::ChainOrdered && s.resp_commit != [0; 32]) || (release == Release::Relayed && s.pad_commit != [0; 32]) {
             return Err(StatementError::ResponseUnderChainOrder);
         }
         Ok(s)
@@ -240,6 +250,9 @@ impl Statement {
         if self.slot_hash == [0; 32] {
             return Err("a chain-ordered statement names the slot its session began after");
         }
+        if self.pad_commit == [0; 32] {
+            return Err("a chain-ordered statement commits to the prover's pad");
+        }
         Ok(())
     }
 }
@@ -275,6 +288,7 @@ mod tests {
             submitter: [11; 32],
             slot: 77,
             slot_hash: [12; 32],
+            pad_commit: [13; 32],
         }
     }
 
@@ -317,6 +331,7 @@ mod tests {
         assert!(bad(&|t| {
             t.release = Release::Relayed;
             t.resp_commit = [1; 32];
+            t.pad_commit = [0; 32];
         })
         .is_ok());
         // Two parties: one seat, threshold one.
@@ -343,5 +358,10 @@ mod tests {
         assert!(Statement { split: 1, ..s }.check_chain_profile(&[1; 32], &[2; 32]).is_err());
         assert!(Statement { release: Release::Relayed, ..s }.check_chain_profile(&[1; 32], &[2; 32]).is_err());
         assert!(Statement { slot_hash: [0; 32], ..s }.check_chain_profile(&[1; 32], &[2; 32]).is_err(), "no slot hash");
+        assert!(Statement { pad_commit: [0; 32], ..s }.check_chain_profile(&[1; 32], &[2; 32]).is_err(), "no pad commitment");
+        // A relayed statement names no pad commitment.
+        let r = Statement { release: Release::Relayed, pad_commit: [0; 32], ..s };
+        assert_eq!(Statement::from_bytes(&r.to_bytes()), Ok(r));
+        assert_eq!(Statement::from_bytes(&Statement { pad_commit: [1; 32], ..r }.to_bytes()), Err(StatementError::ResponseUnderChainOrder));
     }
 }

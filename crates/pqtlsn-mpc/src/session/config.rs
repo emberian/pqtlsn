@@ -269,8 +269,10 @@ impl Config {
         if matches!(self.mode, Mode::Quorum { seats: 0 | 1, .. }) {
             return Err("a quorum has at least two seats; one notary is Mode::TwoParty");
         }
-        if self.mode.parties() > 200 {
-            return Err("at most 199 seats");
+        // The release is the Lean-emitted program for the points 1 ..= 16 (`stages::sats_release`),
+        // as many seats as a sol-pqtlsn seat set holds.
+        if seats > super::stages::SHARE_POINTS {
+            return Err("at most 16 seats");
         }
         if t == 0 || t > seats {
             return Err("threshold must satisfy 1 <= t <= N");

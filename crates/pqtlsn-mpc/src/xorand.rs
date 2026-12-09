@@ -341,10 +341,28 @@ pub enum Artifact {
     /// Theorem `PqTlsn.Circuit.Gf128.gf128_circuit_eval` (Karatsuba to single bits). 2,187 AND,
     /// none when one operand is public.
     Gf128Mul,
+    /// The gate of a key-schedule stage gated on agreement (`gate_lL_mM`): inputs `L` difference
+    /// bits, then `M` values; outputs each value AND "no difference bit set", then the flag "some
+    /// difference bit set". Theorem `PqTlsn.Circuit.KeyScheduleGated.gate_circuit_eval`. `L + M` AND.
+    GateL768M1024,
+    GateL256M1024,
+    GateL512M1280,
+    GateL512M352,
+    GateL1536M1024,
+    GateL512M1024,
+    GateL1024M1280,
+    GateL1024M352,
+    GateL2304M1024,
+    GateL1536M1280,
+    GateL1536M352,
+    GateL3072M1024,
+    GateL1024M1024,
+    GateL2048M1280,
+    GateL2048M352,
 }
 
 impl Artifact {
-    pub const ALL: [Self; 22] = [
+    pub const ALL: [Self; 37] = [
         Self::Sha256Compress,
         Self::Sha512Compress,
         Self::KeccakF1600,
@@ -367,6 +385,21 @@ impl Artifact {
         Self::Aes128Cipher,
         Self::Aes256Cipher,
         Self::Gf128Mul,
+        Self::GateL768M1024,
+        Self::GateL256M1024,
+        Self::GateL512M1280,
+        Self::GateL512M352,
+        Self::GateL1536M1024,
+        Self::GateL512M1024,
+        Self::GateL1024M1280,
+        Self::GateL1024M352,
+        Self::GateL2304M1024,
+        Self::GateL1536M1280,
+        Self::GateL1536M352,
+        Self::GateL3072M1024,
+        Self::GateL1024M1024,
+        Self::GateL2048M1280,
+        Self::GateL2048M352,
     ];
 
     /// The decode circuit for `parties` shares rounded to `bits` bits, if one is emitted.
@@ -408,6 +441,21 @@ impl Artifact {
             Self::Aes128Cipher => "aes128_cipher",
             Self::Aes256Cipher => "aes256_cipher",
             Self::Gf128Mul => "gf128_mul",
+            Self::GateL768M1024 => "gate_l768_m1024",
+            Self::GateL256M1024 => "gate_l256_m1024",
+            Self::GateL512M1280 => "gate_l512_m1280",
+            Self::GateL512M352 => "gate_l512_m352",
+            Self::GateL1536M1024 => "gate_l1536_m1024",
+            Self::GateL512M1024 => "gate_l512_m1024",
+            Self::GateL1024M1280 => "gate_l1024_m1280",
+            Self::GateL1024M352 => "gate_l1024_m352",
+            Self::GateL2304M1024 => "gate_l2304_m1024",
+            Self::GateL1536M1280 => "gate_l1536_m1280",
+            Self::GateL1536M352 => "gate_l1536_m352",
+            Self::GateL3072M1024 => "gate_l3072_m1024",
+            Self::GateL1024M1024 => "gate_l1024_m1024",
+            Self::GateL2048M1280 => "gate_l2048_m1280",
+            Self::GateL2048M352 => "gate_l2048_m352",
         }
     }
 
@@ -437,13 +485,28 @@ impl Artifact {
             Self::Aes128Cipher => include_str!("../artifacts/aes128_cipher.xorand"),
             Self::Aes256Cipher => include_str!("../artifacts/aes256_cipher.xorand"),
             Self::Gf128Mul => include_str!("../artifacts/gf128_mul.xorand"),
+            Self::GateL768M1024 => include_str!("../artifacts/gate_l768_m1024.xorand"),
+            Self::GateL256M1024 => include_str!("../artifacts/gate_l256_m1024.xorand"),
+            Self::GateL512M1280 => include_str!("../artifacts/gate_l512_m1280.xorand"),
+            Self::GateL512M352 => include_str!("../artifacts/gate_l512_m352.xorand"),
+            Self::GateL1536M1024 => include_str!("../artifacts/gate_l1536_m1024.xorand"),
+            Self::GateL512M1024 => include_str!("../artifacts/gate_l512_m1024.xorand"),
+            Self::GateL1024M1280 => include_str!("../artifacts/gate_l1024_m1280.xorand"),
+            Self::GateL1024M352 => include_str!("../artifacts/gate_l1024_m352.xorand"),
+            Self::GateL2304M1024 => include_str!("../artifacts/gate_l2304_m1024.xorand"),
+            Self::GateL1536M1280 => include_str!("../artifacts/gate_l1536_m1280.xorand"),
+            Self::GateL1536M352 => include_str!("../artifacts/gate_l1536_m352.xorand"),
+            Self::GateL3072M1024 => include_str!("../artifacts/gate_l3072_m1024.xorand"),
+            Self::GateL1024M1024 => include_str!("../artifacts/gate_l1024_m1024.xorand"),
+            Self::GateL2048M1280 => include_str!("../artifacts/gate_l2048_m1280.xorand"),
+            Self::GateL2048M352 => include_str!("../artifacts/gate_l2048_m352.xorand"),
         }
     }
 
     /// The parsed circuit (parsed once per process).
     #[must_use]
     pub fn circuit(self) -> &'static XorAnd {
-        static CELLS: [OnceLock<XorAnd>; 22] = [const { OnceLock::new() }; 22];
+        static CELLS: [OnceLock<XorAnd>; Artifact::ALL.len()] = [const { OnceLock::new() }; Artifact::ALL.len()];
         CELLS[self as usize].get_or_init(|| XorAnd::parse(self.text()).unwrap_or_else(|e| panic!("{}: {e}", self.name())))
     }
 }
@@ -650,10 +713,46 @@ pub enum Program {
     /// `HKDF-Expand-Label(secret, "traffic upd", "", 48)`. Theorem
     /// `PqTlsn.Circuit.Stages384.keyUpdate384_eval`.
     KeyUpdateSha384,
+    /// The release of a SHA-256 suite's server traffic secret: inputs `S = SATS_0`, the prover's
+    /// pad `P` (32 bytes each), then fifteen 32-byte coefficient strings `C_1 .. C_15`; outputs
+    /// sixteen 32-byte shares, share `j` (byte `m`) the polynomial
+    /// `(S_m ⊕ P_m) + Σ_k C_{k,m} x^k` at `x = j + 1` in `GF(2^8)` ([`crate::shamir`]). A threshold
+    /// `t` feeds zero for `C_t .. C_15`. Theorem `PqTlsn.Circuit.Release.release_eval`.
+    ReleaseSharesH32,
+    /// As [`Program::ReleaseSharesH32`] for SHA-384 suites (48-byte strings).
+    ReleaseSharesH48,
+    /// The pad commitment: inputs the pad `P` (32 bytes) and the prover's salt (32 bytes); outputs
+    /// `Keccak-256("pqtlsn/pad" ‖ P ‖ salt)` ([`crate::quorum::pad_commitment`]). Theorem
+    /// `PqTlsn.Circuit.Release.padCommit_eval`.
+    PadCommitH32,
+    /// As [`Program::PadCommitH32`] with a 48-byte pad.
+    PadCommitH48,
+    /// The key-schedule stages gated on agreement (`ks_S_gated_sha256_nN`, `N` parties): stage
+    /// `S` of [`Program::KsH2Sha256`] .. [`Program::KsA2Sha256`] with every party's copy of the
+    /// digests as an input, and every output (opened or kept) ANDed with "every seat's copy equals
+    /// the prover's"; the flag is the last output. Theorems
+    /// `PqTlsn.Circuit.KeyScheduleGated.{h2G,msG,a1G,a2G}_refuses` (any disagreeing bit: every
+    /// output 0, flag 1), `..._eval` and `schedule_rfc8446` (the five stages chained are RFC 8446).
+    KsH2GatedN2,
+    KsMsGatedN2,
+    KsA1GatedN2,
+    KsA2GatedN2,
+    KsH2GatedN3,
+    KsMsGatedN3,
+    KsA1GatedN3,
+    KsA2GatedN3,
+    KsH2GatedN4,
+    KsMsGatedN4,
+    KsA1GatedN4,
+    KsA2GatedN4,
+    KsH2GatedN5,
+    KsMsGatedN5,
+    KsA1GatedN5,
+    KsA2GatedN5,
 }
 
 impl Program {
-    pub const ALL: [Self; 37] = [
+    pub const ALL: [Self; 57] = [
         Self::HandshakeN2K6,
         Self::HandshakeN2K7,
         Self::HandshakeN3K6,
@@ -691,6 +790,26 @@ impl Program {
         Self::KsH1HybN4K7,
         Self::KsH1HybN5K7,
         Self::KeyUpdateSha384,
+        Self::ReleaseSharesH32,
+        Self::ReleaseSharesH48,
+        Self::PadCommitH32,
+        Self::PadCommitH48,
+        Self::KsH2GatedN2,
+        Self::KsMsGatedN2,
+        Self::KsA1GatedN2,
+        Self::KsA2GatedN2,
+        Self::KsH2GatedN3,
+        Self::KsMsGatedN3,
+        Self::KsA1GatedN3,
+        Self::KsA2GatedN3,
+        Self::KsH2GatedN4,
+        Self::KsMsGatedN4,
+        Self::KsA1GatedN4,
+        Self::KsA2GatedN4,
+        Self::KsH2GatedN5,
+        Self::KsMsGatedN5,
+        Self::KsA1GatedN5,
+        Self::KsA2GatedN5,
     ];
 
     /// Stage H1 of the key schedule with opened inner states for `parties` shares rounded to
@@ -703,6 +822,18 @@ impl Program {
             (3, 6) => Some(Self::KsH1N3K6),
             (4, 7) => Some(Self::KsH1N4K7),
             (5, 7) => Some(Self::KsH1N5K7),
+            _ => None,
+        }
+    }
+
+    /// The gated key-schedule stages H2, Ms, A1, A2 for `parties` parties (two to five).
+    #[must_use]
+    pub fn ks_gated(parties: usize) -> Option<[Self; 4]> {
+        match parties {
+            2 => Some([Self::KsH2GatedN2, Self::KsMsGatedN2, Self::KsA1GatedN2, Self::KsA2GatedN2]),
+            3 => Some([Self::KsH2GatedN3, Self::KsMsGatedN3, Self::KsA1GatedN3, Self::KsA2GatedN3]),
+            4 => Some([Self::KsH2GatedN4, Self::KsMsGatedN4, Self::KsA1GatedN4, Self::KsA2GatedN4]),
+            5 => Some([Self::KsH2GatedN5, Self::KsMsGatedN5, Self::KsA1GatedN5, Self::KsA2GatedN5]),
             _ => None,
         }
     }
@@ -796,6 +927,26 @@ impl Program {
             Self::TthInnerHsSha256 => "tth_inner_hs_sha256",
             Self::TthInnerApSha256 => "tth_inner_ap_sha256",
             Self::TrafficKeysSha256 => "traffic_keys_sha256",
+            Self::ReleaseSharesH32 => "release_shares_h32",
+            Self::ReleaseSharesH48 => "release_shares_h48",
+            Self::PadCommitH32 => "pad_commit_h32",
+            Self::PadCommitH48 => "pad_commit_h48",
+            Self::KsH2GatedN2 => "ks_h2_gated_sha256_n2",
+            Self::KsMsGatedN2 => "ks_ms_gated_sha256_n2",
+            Self::KsA1GatedN2 => "ks_a1_gated_sha256_n2",
+            Self::KsA2GatedN2 => "ks_a2_gated_sha256_n2",
+            Self::KsH2GatedN3 => "ks_h2_gated_sha256_n3",
+            Self::KsMsGatedN3 => "ks_ms_gated_sha256_n3",
+            Self::KsA1GatedN3 => "ks_a1_gated_sha256_n3",
+            Self::KsA2GatedN3 => "ks_a2_gated_sha256_n3",
+            Self::KsH2GatedN4 => "ks_h2_gated_sha256_n4",
+            Self::KsMsGatedN4 => "ks_ms_gated_sha256_n4",
+            Self::KsA1GatedN4 => "ks_a1_gated_sha256_n4",
+            Self::KsA2GatedN4 => "ks_a2_gated_sha256_n4",
+            Self::KsH2GatedN5 => "ks_h2_gated_sha256_n5",
+            Self::KsMsGatedN5 => "ks_ms_gated_sha256_n5",
+            Self::KsA1GatedN5 => "ks_a1_gated_sha256_n5",
+            Self::KsA2GatedN5 => "ks_a2_gated_sha256_n5",
         }
     }
 
@@ -839,6 +990,26 @@ impl Program {
             Self::TthInnerHsSha256 => include_str!("../artifacts/tth_inner_hs_sha256.prog"),
             Self::TthInnerApSha256 => include_str!("../artifacts/tth_inner_ap_sha256.prog"),
             Self::TrafficKeysSha256 => include_str!("../artifacts/traffic_keys_sha256.prog"),
+            Self::ReleaseSharesH32 => include_str!("../artifacts/release_shares_h32.prog"),
+            Self::ReleaseSharesH48 => include_str!("../artifacts/release_shares_h48.prog"),
+            Self::PadCommitH32 => include_str!("../artifacts/pad_commit_h32.prog"),
+            Self::PadCommitH48 => include_str!("../artifacts/pad_commit_h48.prog"),
+            Self::KsH2GatedN2 => include_str!("../artifacts/ks_h2_gated_sha256_n2.prog"),
+            Self::KsMsGatedN2 => include_str!("../artifacts/ks_ms_gated_sha256_n2.prog"),
+            Self::KsA1GatedN2 => include_str!("../artifacts/ks_a1_gated_sha256_n2.prog"),
+            Self::KsA2GatedN2 => include_str!("../artifacts/ks_a2_gated_sha256_n2.prog"),
+            Self::KsH2GatedN3 => include_str!("../artifacts/ks_h2_gated_sha256_n3.prog"),
+            Self::KsMsGatedN3 => include_str!("../artifacts/ks_ms_gated_sha256_n3.prog"),
+            Self::KsA1GatedN3 => include_str!("../artifacts/ks_a1_gated_sha256_n3.prog"),
+            Self::KsA2GatedN3 => include_str!("../artifacts/ks_a2_gated_sha256_n3.prog"),
+            Self::KsH2GatedN4 => include_str!("../artifacts/ks_h2_gated_sha256_n4.prog"),
+            Self::KsMsGatedN4 => include_str!("../artifacts/ks_ms_gated_sha256_n4.prog"),
+            Self::KsA1GatedN4 => include_str!("../artifacts/ks_a1_gated_sha256_n4.prog"),
+            Self::KsA2GatedN4 => include_str!("../artifacts/ks_a2_gated_sha256_n4.prog"),
+            Self::KsH2GatedN5 => include_str!("../artifacts/ks_h2_gated_sha256_n5.prog"),
+            Self::KsMsGatedN5 => include_str!("../artifacts/ks_ms_gated_sha256_n5.prog"),
+            Self::KsA1GatedN5 => include_str!("../artifacts/ks_a1_gated_sha256_n5.prog"),
+            Self::KsA2GatedN5 => include_str!("../artifacts/ks_a2_gated_sha256_n5.prog"),
         }
     }
 
@@ -1353,6 +1524,42 @@ mod tests {
         let bad = Program::AppStageSha256.text().replacen("| 0 24 |", "| 0 600 |", 1);
         assert_ne!(bad, Program::AppStageSha256.text());
         assert!(Prog::parse(&bad).is_err());
+    }
+
+    /// The release programs against [`crate::shamir::share_with_coeffs`] (zero coefficients above
+    /// the threshold) and the pad commitment against Keccak-256, with a negative control each.
+    #[test]
+    fn release_programs_match_shamir_and_keccak() {
+        use crate::circuit::bytes_to_bits;
+        use pqtlsn_crypto::rng::Prg;
+        let bits_to_bytes =
+            |b: &[bool]| -> Vec<u8> { b.chunks(8).map(|c| c.iter().enumerate().fold(0u8, |a, (i, x)| a | (u8::from(*x) << i))).collect() };
+        let mut prg = Prg::new(&[0x52; 32], 0);
+        for (prog, pc, hl) in [(Program::ReleaseSharesH32, Program::PadCommitH32, 32), (Program::ReleaseSharesH48, Program::PadCommitH48, 48)] {
+            for t in [1usize, 2, 3, 16] {
+                let (s, p) = (prg.bytes(hl), prg.bytes(hl));
+                let coeffs: Vec<Vec<u8>> = (1..t).map(|_| prg.bytes(hl)).collect();
+                let mut x = bytes_to_bits(&s);
+                x.extend(bytes_to_bits(&p));
+                for k in 0..15 {
+                    x.extend(bytes_to_bits(&coeffs.get(k).cloned().unwrap_or_else(|| vec![0; hl])));
+                }
+                let got = bits_to_bytes(&prog.prog().eval(&x));
+                let q: Vec<u8> = s.iter().zip(&p).map(|(a, b)| a ^ b).collect();
+                let want = crate::shamir::share_with_coeffs(&q, &coeffs, 16).concat();
+                assert_eq!(got, want, "{} t = {t}", prog.name());
+                // The last t of them give S xor P back; not S.
+                let pts: Vec<(u8, Vec<u8>)> = (16 - t..16).map(|k| (crate::shamir::eval_point(k), got[k * hl..(k + 1) * hl].to_vec())).collect();
+                assert_eq!(crate::shamir::reconstruct(&pts, t).unwrap(), q);
+                assert_ne!(q, s);
+            }
+            let (p, salt) = (prg.bytes(hl), prg.bytes(32));
+            let mut x = bytes_to_bits(&p);
+            x.extend(bytes_to_bits(&salt));
+            let got = bits_to_bytes(&pc.prog().eval(&x));
+            assert_eq!(got, pqtlsn_crypto::keccak::keccak256_parts(&[b"pqtlsn/pad", &p, &salt]).to_vec());
+            assert_ne!(got, pqtlsn_crypto::keccak::sha3_256_parts(&[b"pqtlsn/pad", &p, &salt]).to_vec());
+        }
     }
 
     /// Hybrid H1 against the native IV1/IV2 of `HS = HKDF-Extract(early, K ‖ le32(Σ u mod p))`.

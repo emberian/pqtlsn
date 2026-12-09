@@ -21,6 +21,8 @@
 //! pqtlsn-sol open            --rpc URL --program ID --keypair FILE --request ADDR --session DIR [--wait-s N]
 //! pqtlsn-sol settle          --rpc URL --program ID --keypair FILE --request ADDR --prover-token ADDR
 //!                            --requester-token ADDR --finisher-token ADDR
+//! pqtlsn-sol rotate          --rpc URL --program ID --keypair FILE --seat-set ADDR --seat K --new-pk HEX
+//!                            --expiry SLOT --sig HEX          (from `pqtlsn jorts-rotate`)
 //! pqtlsn-sol show            --rpc URL --request ADDR
 //! pqtlsn-sol local-accounts  --out DIR --owner PUBKEY          (account files for solana-test-validator)
 //! pqtlsn-sol demo            --rpc URL --program ID --keypair FILE --token ADDR --treasury ADDR [--size N]
@@ -147,14 +149,19 @@ fn commit(a: &Args) -> Res<()> {
     let c = Ctx::new(a)?;
     let dir = PathBuf::from(a.get("session")?);
     let st: [u8; pqtlsn_sol_wire::statement::STATEMENT_LEN] =
-        read(&dir, "statement.bin")?.try_into().map_err(|_| "statement.bin is not 474 bytes")?;
+        read(&dir, "statement.bin")?.try_into().map_err(|_| format!("statement.bin is not {} bytes", pqtlsn_sol_wire::statement::STATEMENT_LEN))?;
     let s = Statement::from_bytes(&st).map_err(|e| format!("statement.bin: {e:?}"))?;
     let recs = records(&read(&dir, "resp_records.bin")?)?;
     let r = commitment(&Keccak256, RESPONSE_DOMAIN, &s.sid, recs.iter().map(Vec::as_slice)).map_err(|e| format!("{e:?}"))?;
     let req = a.addr("request")?;
     let set = seat_set_of(&c, &req)?;
+    let pad_salt = read(&dir, "pad.bin")?;
+    if pad_salt.len() != 64 {
+        return Err("pad.bin is the pad (32) and its salt (32)".into());
+    }
+    let (pad, salt): ([u8; 32], [u8; 32]) = (pad_salt[..32].try_into().unwrap(), pad_salt[32..].try_into().unwrap());
     let level = if a.has("finalized") { "finalized" } else { "confirmed" };
-    c.send("commit", &[c.ix.commit(c.payer.pubkey(), req, set, &st, &r, recs.len() as u32)], level)?;
+    c.send("commit", &[c.ix.commit(c.payer.pubkey(), req, set, &st, &r, recs.len() as u32, &pad, &salt)], level)?;
     Ok(())
 }
 
@@ -204,7 +211,17 @@ fn open(a: &Args) -> Res<()> {
         let (_, d) = c.rpc.account(&req)?.ok_or("no such request")?;
         match d[rq::STATE] {
             rq::RELEASED => break,
-            rq::COMMITTED if t.elapsed() < wait => std::thread::sleep(Duration::from_millis(400)),
+            rq::COMMITTED if t.elapsed() < wait => {
+                // A wrong share among the lowest t: name t that open the committed secret.
+                let released = u32::from_le_bytes(d[rq::RELEASED_SEATS..rq::RELEASED_SEATS + 4].try_into().unwrap());
+                if released.count_ones() >= u32::from(d[rq::THRESHOLD]) {
+                    if let Some(seats) = pqtlsn_sol_client::reconstructing_subset(&d) {
+                        c.send("reconstruct", &[c.ix.reconstruct(c.payer.pubkey(), req, seats)], "confirmed")?;
+                        continue;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(400));
+            }
             s => return Err(format!("request is {} , not released", state_name(s))),
         }
     }
@@ -315,6 +332,16 @@ fn claim(a: &Args) -> Res<()> {
     let c = Ctx::new(a)?;
     // Seats read the claim at finalized commitment before they run a session.
     c.send("claim", &[c.ix.claim(c.payer.pubkey(), a.addr("request")?, a.addr("token")?)], "finalized")?;
+    Ok(())
+}
+
+/// Post a seat's root rotation signed by its current key (`pqtlsn jorts-rotate`).
+fn rotate(a: &Args) -> Res<()> {
+    let c = Ctx::new(a)?;
+    let pk: [u8; 40] = unhex(a.get("new-pk")?).and_then(|v| v.try_into().ok()).ok_or("--new-pk: 40 bytes of hex")?;
+    let sig = unhex(a.get("sig")?).filter(|s| s.len() == 868).ok_or("--sig: 868 bytes of hex")?;
+    let k: u8 = a.get("seat")?.parse().map_err(|_| "--seat")?;
+    c.send("rotate", &[c.ix.rotate_seat_root(c.payer.pubkey(), a.addr("seat-set")?, k, &pk, a.num("expiry", 0)?, &sig)], "confirmed")?;
     Ok(())
 }
 
@@ -446,7 +473,7 @@ fn demo(a: &Args) -> Res<()> {
     };
     let s = canned::session(&ctx, sats, [nonce as u8; 32], canned::records(&spec, &sats));
     // The seats release only at finalized commitment: wait for it as they would.
-    c.send("commit", &[c.ix.commit(me, req, set, &s.statement.to_bytes(), &s.resp_commit, s.records.len() as u32)], "finalized")?;
+    c.send("commit", &[c.ix.commit(me, req, set, &s.statement.to_bytes(), &s.resp_commit, s.records.len() as u32, &s.pad, &s.salt)], "finalized")?;
     let shares = s.shares(3, 2);
     for k in [0usize, 2] {
         let rel = SeatRelease {
@@ -482,6 +509,7 @@ fn main() {
         Some("release") => release(&a),
         Some("open") => open(&a),
         Some("settle") => settle(&a),
+        Some("rotate") => rotate(&a),
         Some("show") => a.addr("request").and_then(|r| show_request(&Rpc::new(a.get("rpc")?), &r)),
         Some("local-accounts") => local_accounts(&a),
         Some("demo") => demo(&a),

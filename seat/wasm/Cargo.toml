@@ -1,0 +1,17 @@
+[package]
+name = "pqtlsn-seat"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "A pqtlsn notary seat for a browser tab (wasm32-unknown-unknown); empty on other targets"
+
+[lib]
+crate-type = ["cdylib"]
+
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+pqtlsn-crypto = { path = "../../crates/pqtlsn-crypto" }
+pqtlsn-mpc = { path = "../../crates/pqtlsn-mpc" }
+pqtlsn-tls = { path = "../../crates/pqtlsn-tls" }
+pqtlsn-host = { path = "../../crates/pqtlsn-host" }
+zeroize = { workspace = true }

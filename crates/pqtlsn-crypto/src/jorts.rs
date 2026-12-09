@@ -118,6 +118,22 @@ mod tests {
         K.get_or_init(|| JortsKey::generate([7; 32], [9; N]))
     }
 
+    /// Cross-implementation known answer, against the workshop's `qsag-core` at f76ab722 (the
+    /// code this was copied from): `jorts_keccak_reference_keygen(Ev80_1TX, [0x11; 32], [0x22; 20],
+    /// 1024)` gives this public key, and `verify_jorts_ev80_wire` there accepts this signature at
+    /// leaf 7 and refuses it with one bit flipped (checked 2026-12-09 by a scratch program depending
+    /// on qsag-core; pqtlsn keeps no path dependency on it). Pinned here: the key and the SHA3-256
+    /// of the signature, which is deterministic in key, leaf, digest and salt.
+    #[test]
+    fn matches_the_workshop_reference_implementation() {
+        let k = JortsKey::generate([0x11; 32], [0x22; N]);
+        let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+        assert_eq!(hex(&k.public_key()), "222222222222222222222222222222222222222249906a82f430c653f65e01ab80f180a66090479e");
+        let sig = k.sign(7, &[0x33; 32], &[0x44; N]).unwrap();
+        assert_eq!(hex(&crate::keccak::sha3_256(&sig)), "69838cebaf09b0eb355a8ccb7ecd7c773ce2fcb720e4f86bda5ddcf65d70c976");
+        assert_eq!(pqtlsn_sol_wire::jorts::verify(&Keccak256, &k.public_key(), &[0x33; 32], &sig), Some(7));
+    }
+
     #[test]
     fn sign_verify_and_tamper() {
         let (k, h) = (key(), Keccak256);

@@ -321,7 +321,7 @@ fn ferret_sid(sid: &[u8; 32], sender: usize, receiver: usize) -> [u8; 32] {
 /// Worker threads per Ferret instance: the machine's cores shared among the parties of this
 /// process (each party runs one instance at a time).
 fn ferret_threads(n: usize) -> usize {
-    std::thread::available_parallelism().map_or(1, |c| (c.get() / n).max(1))
+    (pqtlsn_crypto::platform::parallelism() / n).max(1)
 }
 
 /// Bits (one per byte) of a byte-packed vector.

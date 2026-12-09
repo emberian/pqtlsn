@@ -20,5 +20,9 @@ aes = "0.9"
 # The byte layouts shared with the Solana program; this crate supplies their host Keccak-256.
 pqtlsn-sol-wire = { path = "../pqtlsn-sol-wire" }
 
+# A seat in a browser tab: the clocks and randomness the host page supplies (src/platform.rs).
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+pqtlsn-host = { path = "../pqtlsn-host" }
+
 [lints]
 workspace = true

@@ -201,7 +201,8 @@ pub fn open_stage(cfg: &Config, tag: &str, handles: &[Handle], binding: &[u8]) -
 
 /// From the master secret: the client write key and IV (kept), `SATS_0 xor pad` as Shamir
 /// shares, one private output per seat, and [`crate::quorum::sats_commitment`] of `SATS_0` to
-/// every party (output index `seats`). The transcript hash through the server `Finished` is the
+/// every party (output index `seats`; under chain-ordered release followed there by
+/// [`crate::quorum::pad_commitment`]). The transcript hash through the server `Finished` is the
 /// seats' input ([`transcript_input`]; with several seats their disagreement flag is output
 /// `seats + 1`), so the stage can be built before the hash exists.
 #[must_use]
@@ -246,9 +247,9 @@ pub fn application_stage(cfg: &Config, master: &[Handle]) -> Stage {
     let shape = [n as u8, seats as u8, t as u8];
     id_parts.push(&suite_id);
     id_parts.push(&shape);
-    // No pad under chain-ordered release: another circuit, another id.
-    if prover_pad_len(cfg) == 0 {
-        id_parts.push(b"chain-ordered");
+    // The pad commitment under chain-ordered release: another circuit, another id.
+    if cfg.release == crate::quorum::ReleaseOrder::ChainOrdered {
+        id_parts.push(b"chain-ordered/pad-commit");
     }
     if let Some(c) = committee.as_ref() {
         id_parts.push(c);
@@ -256,63 +257,74 @@ pub fn application_stage(cfg: &Config, master: &[Handle]) -> Stage {
     Stage { id: stage_id("application", &id_parts), circuit: b.finish(), carried: master.to_vec(), outputs, keep }
 }
 
-/// Bytes of the prover's pad input to the application stage ([`sats_release`]): the hash length,
-/// or none under chain-ordered release, where the pad is the constant zero.
+/// Bytes of the prover's inputs to the release ([`sats_release`]): its pad (the hash length),
+/// and under chain-ordered release a 32-byte salt for the pad commitment.
 #[must_use]
-pub(crate) fn prover_pad_len(cfg: &Config) -> usize {
-    if cfg.release == crate::quorum::ReleaseOrder::ChainOrdered {
-        0
-    } else {
-        cfg.suite.hash().out_len()
-    }
+pub(crate) fn prover_release_len(cfg: &Config) -> usize {
+    let salt = if cfg.release == crate::quorum::ReleaseOrder::ChainOrdered { 32 } else { 0 };
+    cfg.suite.hash().out_len() + salt
 }
 
 /// The release outputs of an application stage: `SATS_0 xor pad` as Shamir shares (outputs
 /// `0 .. seats`: a computing seat's share privately, an outer seat's under its pad), and the
-/// commitment to `SATS_0` to every party (output `seats`). Declares, in order, the prover's pad,
-/// the seats' coefficient inputs, and the outer seats' pad pieces.
+/// commitment to `SATS_0` to every party (output `seats`). Declares, in order, the prover's pad
+/// (and salt, under chain-ordered release), the seats' coefficient inputs, and the outer seats'
+/// pad pieces.
 ///
-/// Under chain-ordered release there is no pad (the prover's is the constant zero): the seats
-/// share `SATS_0` itself, so `t` shares posted on-chain give the secret to the program with nothing
-/// from the prover, and a reconstruction that fails the commitment is only ever the seats' doing.
-/// A pad the prover had to post would let it post a wrong one, read the answer from the public
-/// shares with its true pad, and leave the chain unable to tell whose fault the failure was. After
-/// the commitment the pad would be public anyway; before it only `t` colluding seats could peek,
-/// and `t` colluding seats can forge.
+/// The shares are the Lean-emitted `release_shares_h32` / `release_shares_h48`
+/// (`PqTlsn.Circuit.Release.release_eval`): the polynomial with constant term `SATS_0 xor pad`
+/// and the seats' coefficients, zero above degree `t - 1`, at the points `1 ..= 16`.
+///
+/// Under chain-ordered release output `seats` is followed by
+/// `Keccak-256("pqtlsn/pad" || pad || salt)` (`pad_commit_h32` / `pad_commit_h48`,
+/// `PqTlsn.Circuit.Release.padCommit_eval`), which the seats sign. The prover posts the pad and the
+/// salt with its response commitment, the Solana program refuses them unless they open this
+/// commitment, and only then can a seat's release land; the secret is the seats' shares combined,
+/// xor the pad. So no coalition of seats holds `SATS_0` before the response is fixed on-chain (a
+/// seat that did could seal records for an on-path party to inject), and a reconstruction that
+/// fails the SATS commitment is the seats' doing, never a wrong pad.
 pub(crate) fn sats_release(b: &mut Builder, cfg: &Config, sats: &[Bit], commitment: &[Bit]) -> Vec<Output> {
+    use crate::xorand::Program;
     let n = cfg.computing();
     let hl = cfg.suite.hash().out_len();
     let (seats, t) = (cfg.mode.seats(), cfg.mode.threshold());
-    let q = match prover_pad_len(cfg) {
-        0 => sats.to_vec(),
-        len => {
-            let pad = b.inputs(0, 8 * len);
-            b.xor_many(sats, &pad)
-        }
-    };
+    assert!(seats <= SHARE_POINTS, "Config::check refuses more than {SHARE_POINTS} seats");
+    let pad = b.inputs(0, 8 * hl);
+    let chain = cfg.release == crate::quorum::ReleaseOrder::ChainOrdered;
+    let pad_commit = chain.then(|| {
+        let mut x = pad.clone();
+        x.extend(b.inputs(0, 256));
+        let program = if hl == 32 { Program::PadCommitH32 } else { Program::PadCommitH48 };
+        program.prog().instantiate(b, &x)
+    });
     // Every seat contributes to every coefficient: unknown unless all seats collude.
-    let coeffs: Vec<Bits> = (1..t)
-        .map(|_| {
+    let mut x = sats.to_vec();
+    x.extend_from_slice(&pad);
+    for k in 1..SHARE_POINTS {
+        if k < t {
             let mut c = b.inputs(1, 8 * hl);
             for s in 2..n {
                 let more = b.inputs(s, 8 * hl);
                 c = b.xor_many(&c, &more);
             }
-            c
-        })
-        .collect();
-    let shares = gadgets::shamir_shares(b, &q, &coeffs, seats);
+            x.extend(c);
+        } else {
+            x.extend(core::iter::repeat_n(Bit::ZERO, 8 * hl));
+        }
+    }
+    let program = if hl == 32 { Program::ReleaseSharesH32 } else { Program::ReleaseSharesH48 };
+    let all = program.prog().instantiate(b, &x);
     // Output `j - 1` is seat `j`'s share: private to a computing seat; for a seat outside the
     // committee, `share xor R_j`, public in the computation, where `R_j` is the XOR of one input of
     // every committee seat, each sent to seat `j` alone afterwards
     // ([`SessionParty::finish_application`]). `R_j` is uniform to anyone missing one honest
     // committee seat's piece.
     let mut outputs: Vec<Output> = Vec::with_capacity(seats + 2);
-    for (j, bits) in shares.into_iter().enumerate() {
+    for (j, bits) in all.chunks(8 * hl).take(seats).enumerate() {
         match cfg.view_index(j + 1) {
-            Some(i) => outputs.push(Output { bits, to: vec![i] }),
+            Some(i) => outputs.push(Output { bits: bits.to_vec(), to: vec![i] }),
             None => {
-                let mut v = bits;
+                let mut v = bits.to_vec();
                 for i in 1..n {
                     let r = b.inputs(i, 8 * hl);
                     v = b.xor_many(&v, &r);
@@ -321,9 +333,14 @@ pub(crate) fn sats_release(b: &mut Builder, cfg: &Config, sats: &[Bit], commitme
             }
         }
     }
-    outputs.push(Output { bits: commitment.to_vec(), to: everyone(n) });
+    let mut public = commitment.to_vec();
+    public.extend(pad_commit.into_iter().flatten());
+    outputs.push(Output { bits: public, to: everyone(n) });
     outputs
 }
+
+/// The points the release program shares at (`PqTlsn.Circuit.Release.points`): seats `1 ..= 16`.
+pub const SHARE_POINTS: usize = 16;
 
 /// The plaintext bits of a request record: public bytes as constants, private bytes as the
 /// prover's inputs, and the conjunction of every `Printable` private byte's class check
