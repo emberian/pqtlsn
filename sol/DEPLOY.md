@@ -1,5 +1,20 @@
 # Deploying sol-pqtlsn (prepared; not done)
 
+**Status: not deployed, under independent review; do not deploy this commit.** Known open defects, each
+line removed when its fix lands:
+- A prover holding the seats' signatures and the secret can read the answer, never reveal it, and still
+  get its bond back at the deadline (review F2).
+- Anyone can hold the opener lock until the deadline with a garbage or slow stream, which sends the fee and
+  the bond to the requester (F3).
+- The example consumer (`sol/consumer`) does not pin its query, and anyone can spend its treasury on requests
+  of their choosing (F4).
+- Off-chain, `pqtlsn verify` of a chain-ordered receipt does not bind the response: a forged response
+  verifies and is printed (G1).
+- Off-chain, `pqtlsn verify` (with or without `--pin`) counts one seat's signature as `t` seats when a
+  receipt repeats that seat's key; this affects every receipt, not only chain-ordered ones (G2).
+
+Medium and low findings (F5 to F8, G3) are also open.
+
 Deployment to devnet or mainnet is ember's decision. Nothing below has been run against devnet; it
 has been run end to end against a local `solana-test-validator` (Agave 4.0.2).
 
