@@ -13,8 +13,6 @@ import PqTlsn.Circuit.KeySchedule
 import PqTlsn.Circuit.HandshakeSplit
 import PqTlsn.Circuit.Resumption
 import PqTlsn.Circuit.Hybrid
-import PqTlsn.Circuit.Aes
-import PqTlsn.Circuit.Gf128
 
 open PqTlsn.Circuit.XorAnd PqTlsn.Circuit.Prog PqTlsn.Circuit.Text
 
@@ -52,12 +50,7 @@ def artifacts : List (String × Circuit × String) :=
    ("add_mod_q", PqTlsn.Circuit.Arith.addModCircuit 10 PqTlsn.Circuit.Arith.q, "PqTlsn.Circuit.Arith.addMod_circuit_eval"),
    ("add_2e128", PqTlsn.Circuit.Arith.addCircuit 126, "PqTlsn.Circuit.Arith.add_circuit_eval"),
    ("printable_ascii", PqTlsn.Circuit.Arith.printableCircuit, "PqTlsn.Circuit.Arith.printable_circuit_eval"),
-   ("cbd2_count", PqTlsn.Circuit.Arith.cbdCountCircuit, "PqTlsn.Circuit.Arith.cbdCount_circuit_eval"),
-   ("aes128_expand", PqTlsn.Circuit.Aes.expandCircuit 4 10, "PqTlsn.Circuit.Aes.expand_circuit_eval"),
-   ("aes256_expand", PqTlsn.Circuit.Aes.expandCircuit 8 14, "PqTlsn.Circuit.Aes.expand_circuit_eval"),
-   ("aes128_cipher", PqTlsn.Circuit.Aes.cipherCircuit 10, "PqTlsn.Circuit.Aes.cipher_circuit_eval"),
-   ("aes256_cipher", PqTlsn.Circuit.Aes.cipherCircuit 14, "PqTlsn.Circuit.Aes.cipher_circuit_eval"),
-   ("gf128_mul", PqTlsn.Circuit.Gf128.mulCircuit, "PqTlsn.Circuit.Gf128.gf128_circuit_eval")]
+   ("cbd2_count", PqTlsn.Circuit.Arith.cbdCountCircuit, "PqTlsn.Circuit.Arith.cbdCount_circuit_eval")]
 
 /-- Programs of calls to the circuits above (`DIR/<name>.prog`, `PqTlsn.Circuit.Text.renderProg`). -/
 def programs : List (String × Prog × String) :=
