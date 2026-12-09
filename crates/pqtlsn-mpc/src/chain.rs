@@ -39,7 +39,7 @@ use crate::error::{MpcError, Result};
 use crate::session::Engine;
 use pqtlsn_sol_wire::account::request;
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// The program and cluster a party watches.
@@ -268,6 +268,56 @@ pub fn wait_committed(view: &dyn ChainView, account: &[u8; 32], digest: &[u8; 32
     }
 }
 
+/// How long a seat waits for a release it posted to show at finalized commitment before it posts
+/// the same signed release again (finality is about 32 slots, some 13 s).
+pub const REPOST_AFTER: Duration = Duration::from_secs(20);
+
+/// Post seat `seat`'s release and post the same signed release again until the request account
+/// shows it at finalized commitment. A post that was confirmed on a fork the cluster then dropped
+/// never reaches the canonical chain; a post the RPC lost never lands at all; either way the seat
+/// has spent the leaf and journaled the signature, and only the finalized account says the release
+/// is there. A failed post is not final either (the first may have landed meanwhile, and the
+/// program refuses a second): what decides is the finalized account. Refused when the account
+/// shows the request released without this seat (the program takes no release after that), when
+/// the finalized slot is past `release_end` (the last slot a release can land), or after
+/// `timeout`; the last post's error, if any, is returned then.
+#[allow(clippy::too_many_arguments)]
+pub fn post_until_finalized(
+    view: &dyn ChainView,
+    releaser: &dyn Releaser,
+    request: &[u8; 32],
+    seat: u8,
+    share: &[u8; 32],
+    sig: &[u8],
+    release_end: u64,
+    poll: Duration,
+    repost: Duration,
+    timeout: Duration,
+) -> Result<()> {
+    let start = Instant::now();
+    let mut last = None;
+    loop {
+        let posted = Instant::now();
+        last = releaser.release(request, seat, share, sig).err().or(last);
+        loop {
+            let r = view.account(request)?.as_deref().and_then(Registration::read).ok_or(MpcError::Refused("the request account is gone"))?;
+            if r.released_seats & (1 << seat) != 0 {
+                return Ok(());
+            }
+            if r.state != request::COMMITTED {
+                return Err(MpcError::Refused("the request left the committed state without this seat's release"));
+            }
+            if view.finalized_slot()? > release_end || start.elapsed() >= timeout {
+                return Err(last.unwrap_or(MpcError::Refused("the release did not finalize in its window")));
+            }
+            if posted.elapsed() >= repost {
+                break;
+            }
+            std::thread::sleep(poll);
+        }
+    }
+}
+
 /// An in-memory chain for tests: accounts by address, a finalized slot, and a [`Committer`] that
 /// writes the commitment into the request account as the program would (only from the account's
 /// submitter, only once, only while claimed).
@@ -467,6 +517,15 @@ pub enum Endpoint {
 }
 
 impl Endpoint {
+    /// The host this endpoint reaches: every loopback endpoint is this machine.
+    #[must_use]
+    pub fn host(&self) -> String {
+        match self {
+            Self::Loopback(_) => "this host".to_string(),
+            Self::Https { host, .. } => host.to_ascii_lowercase(),
+        }
+    }
+
     /// `https://host[:port][/path]`, or a loopback `host:port` (optionally `http://`).
     pub fn parse(s: &str) -> Result<Self> {
         let bad = MpcError::Refused("an RPC endpoint is https://host[:port][/path] or a loopback host:port");
@@ -538,6 +597,8 @@ impl Endpoint {
 pub struct RpcChain {
     pub cluster: Cluster,
     endpoints: Vec<Endpoint>,
+    /// Set once the endpoints agreed that their cluster's genesis hash is [`Cluster::genesis`].
+    genesis_checked: OnceLock<()>,
 }
 
 /// Rounds an [`RpcChain`] read is retried while its endpoints disagree (they may be a slot or two
@@ -545,13 +606,29 @@ pub struct RpcChain {
 pub const AGREE_TRIES: usize = 6;
 
 impl RpcChain {
-    /// At least two distinct endpoints ([`Endpoint::parse`]).
+    /// At least two endpoints ([`Endpoint::parse`]) on distinct hosts: two paths or ports of one
+    /// host, or `127.0.0.1` and `localhost`, are one source, and one source is what the second
+    /// endpoint is there to check. (Two names of one machine are not detected; the operator names
+    /// independent providers.) Before the first read, the endpoints must agree that their cluster
+    /// is the one `cluster.genesis` names.
     pub fn new(cluster: Cluster, endpoints: &[&str]) -> Result<Self> {
         let endpoints = endpoints.iter().map(|e| Endpoint::parse(e.trim())).collect::<Result<Vec<_>>>()?;
-        if endpoints.len() < 2 || (1..endpoints.len()).any(|i| endpoints[..i].contains(&endpoints[i])) {
-            return Err(MpcError::Refused("a seat reads the chain from at least two distinct RPC endpoints"));
+        if endpoints.len() < 2 || (1..endpoints.len()).any(|i| endpoints[..i].iter().any(|e| e.host() == endpoints[i].host())) {
+            return Err(MpcError::Refused("a seat reads the chain from at least two RPC endpoints on distinct hosts"));
         }
-        Ok(Self { cluster, endpoints })
+        Ok(Self { cluster, endpoints, genesis_checked: OnceLock::new() })
+    }
+
+    /// The endpoints serve the cluster this view was made for: checked once, before any read.
+    fn on_cluster(&self) -> Result<()> {
+        if self.genesis_checked.get().is_some() {
+            return Ok(());
+        }
+        if self.agree(Endpoint::genesis_hash)? != self.cluster.genesis {
+            return Err(MpcError::Refused("the RPC endpoints serve another cluster (its genesis hash is not the one configured)"));
+        }
+        let _ = self.genesis_checked.set(());
+        Ok(())
     }
 
     #[must_use]
@@ -679,10 +756,12 @@ impl ChainView for RpcChain {
     }
 
     fn account(&self, address: &[u8; 32]) -> Result<Option<Vec<u8>>> {
+        self.on_cluster()?;
         self.agree(|e| e.owned_by(address, &self.cluster.program_id))
     }
 
     fn slot_hashes(&self) -> Result<Vec<u8>> {
+        self.on_cluster()?;
         // The newest entries move with each slot; what is read from them (one slot's hash) must
         // be the same everywhere, so the endpoints agree on the hashes of the slots they share.
         let all = self.endpoints.iter().map(|e| e.owned_by(&pqtlsn_sol_wire::slots::ID, &SYSVAR_OWNER)).collect::<Result<Vec<_>>>()?;
@@ -692,6 +771,7 @@ impl ChainView for RpcChain {
 
     /// The lowest finalized slot the endpoints report.
     fn finalized_slot(&self) -> Result<u64> {
+        self.on_cluster()?;
         self.endpoints
             .iter()
             .map(Endpoint::finalized_slot)
@@ -787,7 +867,10 @@ mod tests {
         let c = Cluster::default();
         assert!(RpcChain::new(c, &["127.0.0.1:8899"]).is_err(), "one source");
         assert!(RpcChain::new(c, &["127.0.0.1:8899", "127.0.0.1:8899"]).is_err(), "the same source twice");
+        assert!(RpcChain::new(c, &["127.0.0.1:8899", "localhost:8900"]).is_err(), "two loopback validators: one host");
+        assert!(RpcChain::new(c, &["https://rpc.example.com/a", "https://RPC.example.com:8443/b"]).is_err(), "one host, two paths");
         assert!(RpcChain::new(c, &["127.0.0.1:8899", "https://rpc.example.com"]).is_ok());
+        assert!(RpcChain::new(c, &["https://rpc.example.com", "https://rpc.example.org"]).is_ok());
         let sh = |e: &[(u64, u8)]| {
             let mut d = (e.len() as u64).to_le_bytes().to_vec();
             for (s, h) in e {
@@ -800,6 +883,110 @@ mod tests {
         assert_eq!(common, sh(&[(11, 2), (10, 1)]));
         assert_eq!(common_slot_hashes(&[sh(&[(11, 2), (10, 1)]), sh(&[(11, 7), (10, 1)])]), None, "a slot with two hashes");
         assert_eq!(common_slot_hashes(&[sh(&[(11, 2)]), sh(&[(10, 1)])]), None, "nothing shared");
+    }
+
+    /// Validators on loopback answering `getGenesisHash` with `genesis`, `getSlot` with 100 and
+    /// every account as absent; their two addresses.
+    fn fake_validators(genesis: [u8; 32]) -> [String; 2] {
+        use std::io::{Read, Write};
+        core::array::from_fn(|_| {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = l.local_addr().unwrap().to_string();
+            std::thread::spawn(move || {
+                for mut s in l.incoming().flatten() {
+                    let mut req = Vec::new();
+                    let mut b = [0u8; 4096];
+                    while !String::from_utf8_lossy(&req).contains("\"jsonrpc\"") || !req.ends_with(b"}") {
+                        match s.read(&mut b) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => req.extend_from_slice(&b[..n]),
+                        }
+                    }
+                    let req = String::from_utf8_lossy(&req);
+                    let body = if req.contains("getGenesisHash") {
+                        format!(r#"{{"jsonrpc":"2.0","result":"{}","id":1}}"#, base58(&genesis))
+                    } else if req.contains("getSlot") {
+                        r#"{"jsonrpc":"2.0","result":100,"id":1}"#.to_string()
+                    } else {
+                        r#"{"jsonrpc":"2.0","result":{"context":{"slot":100},"value":null},"id":1}"#.to_string()
+                    };
+                    let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                }
+            });
+            addr
+        })
+    }
+
+    /// A view pinned to one cluster reads nothing from endpoints that serve another, however
+    /// well they agree with each other.
+    #[test]
+    fn rpc_endpoints_of_another_cluster_are_refused() {
+        let [a, b] = fake_validators([3; 32]);
+        // Two loopback validators are one host, which `new` refuses; built directly here to reach
+        // the genesis check over real HTTP.
+        let view = |genesis: [u8; 32]| RpcChain {
+            cluster: Cluster { program_id: [1; 32], genesis },
+            endpoints: vec![Endpoint::Loopback(a.clone()), Endpoint::Loopback(b.clone())],
+            genesis_checked: OnceLock::new(),
+        };
+        let ours = view([3; 32]);
+        assert_eq!(ours.finalized_slot().unwrap(), 100);
+        assert_eq!(ours.account(&[2; 32]).unwrap(), None);
+        let other = view([4; 32]);
+        assert!(other.finalized_slot().is_err() && other.account(&[2; 32]).is_err() && other.slot_hashes().is_err());
+    }
+
+    /// A seat's release that the chain does not show at finalized commitment (confirmed on a
+    /// dropped fork, or lost) is posted again, the same signature, until it does; a release that
+    /// never finalizes is not taken for posted once its window closes.
+    #[test]
+    fn a_release_is_posted_again_until_it_is_finalized() {
+        struct Lossy<'a> {
+            chain: &'a FakeChain,
+            drop_first: usize,
+            posts: Mutex<Vec<Vec<u8>>>,
+        }
+        impl Releaser for Lossy<'_> {
+            fn release(&self, request: &[u8; 32], seat: u8, share: &[u8; 32], sig: &[u8]) -> Result<()> {
+                let mut p = self.posts.lock().unwrap();
+                p.push(sig.to_vec());
+                if p.len() > self.drop_first {
+                    self.chain.release(request, seat, share, sig)
+                } else {
+                    Ok(())
+                }
+            }
+        }
+        let key = pqtlsn_crypto::jorts::JortsKey::generate([5; 32], [6; 20]);
+        let chain = FakeChain::default();
+        chain.add_seat_set([9; 32], &[([8; 32], key.public_key())]);
+        let (acct, sub) = ([1; 32], [2; 32]);
+        chain.register(acct, sub, 1_000, true);
+        assert!(chain.post_commitment(&acct, &sub, &[7; 32], &[4; 32], 1, &[0; 32]));
+        let rel = pqtlsn_sol_wire::release::SeatRelease {
+            program_id: chain.cluster.program_id,
+            request: acct,
+            statement_digest: [7; 32],
+            resp_commit: [4; 32],
+            n_records: 1,
+            seat: 0,
+            share: [5; 32],
+        };
+        let sig = key.sign(3, &rel.digest(&pqtlsn_crypto::keccak::Keccak256), &[3; 20]).unwrap();
+        let fast = Duration::from_millis(1);
+        let lossy = Lossy { chain: &chain, drop_first: 2, posts: Mutex::new(Vec::new()) };
+        post_until_finalized(&chain, &lossy, &acct, 0, &[5; 32], &sig, 1_000, fast, Duration::from_millis(5), Duration::from_secs(10)).unwrap();
+        let posts = lossy.posts.lock().unwrap();
+        assert_eq!(posts.len(), 3, "posted until the finalized account showed it");
+        assert!(posts.iter().all(|p| *p == sig), "the same journaled signature each time");
+        // Never lands: refused once the finalized slot is past the release window.
+        let chain = FakeChain::default();
+        chain.add_seat_set([9; 32], &[([8; 32], key.public_key())]);
+        chain.register(acct, sub, 1_000, true);
+        assert!(chain.post_commitment(&acct, &sub, &[7; 32], &[4; 32], 1, &[0; 32]));
+        *chain.slot.lock().unwrap() = 1_001;
+        let never = Lossy { chain: &chain, drop_first: usize::MAX, posts: Mutex::new(Vec::new()) };
+        assert!(post_until_finalized(&chain, &never, &acct, 0, &[5; 32], &sig, 1_000, fast, fast, Duration::from_secs(10)).is_err());
     }
 
     #[test]

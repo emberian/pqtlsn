@@ -609,8 +609,8 @@ impl SessionParty {
     /// over the commitment `reg` it read at finalized commitment. The request's seat set must list
     /// this seat's key and owner at its index ([`crate::chain::check_seat`]); the signature is
     /// journaled before it leaves ([`crate::identity::JortsSeat::release`]), once per request
-    /// account; a post that does not land is taken as landed only if the account shows this seat's
-    /// release.
+    /// account, and posted again until the account at finalized commitment shows it
+    /// ([`crate::chain::post_until_finalized`]).
     fn post_release(&mut self, message: &[u8], reg: &crate::chain::Registration) -> Result<()> {
         use pqtlsn_sol_wire::release::{SeatRelease, SHARE_LEN};
         let view = self.chain.clone().ok_or(MpcError::Refused("chain-ordered release without a chain to watch"))?;
@@ -633,16 +633,21 @@ impl SessionParty {
             share,
         };
         let sig = self.identity.release_jorts(message, &rel, reg.claim_slot)?;
-        if let Err(e) = releaser.release(&self.cfg.context, rel.seat, &share, &sig) {
-            let landed = view
-                .account(&self.cfg.context)?
-                .as_deref()
-                .and_then(crate::chain::Registration::read)
-                .is_some_and(|r| r.released_seats & (1 << seat) != 0);
-            if !landed {
-                return Err(e);
-            }
-        }
+        // Posted is what the finalized account shows, not what one RPC confirmed.
+        let end = pqtlsn_sol_wire::account::request::release_end(reg.deadline_slot, reg.commit_slot);
+        let (poll, timeout) = self.chain_poll;
+        crate::chain::post_until_finalized(
+            &*view,
+            &*releaser,
+            &self.cfg.context,
+            rel.seat,
+            &share,
+            &sig,
+            end,
+            poll,
+            crate::chain::REPOST_AFTER,
+            timeout,
+        )?;
         self.released = true;
         Ok(())
     }
