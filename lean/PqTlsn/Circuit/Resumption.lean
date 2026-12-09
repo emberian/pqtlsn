@@ -28,7 +28,7 @@ namespace PqTlsn.Circuit.Resumption
 
 open PqTlsn.Circuit.XorAnd PqTlsn.Circuit.Prog PqTlsn.Circuit.Kdf PqTlsn.Circuit.Sha256
 open PqTlsn.Spec.Sha256 (sha256Compress shaH0)
-open PqTlsn.Spec.Kdf (beWord blockOf digestBytes sha256 hmac hkdfLabel expandLabel deriveSecret hex)
+open PqTlsn.Spec.Kdf (beWord blockOf digestBytes sha256 hmac hkdfLabel hkdfExpand1 expandLabel deriveSecret hex)
 
 set_option autoImplicit false
 
@@ -243,5 +243,69 @@ theorem inner_eval (k h : List UInt8) (l₁ l₂ : String) (hk : k.length ≤ 64
   show (((((innerP l₁ l₂).run 512).val.flatMap fun x => x.toList).getD (8 * i + b) (Lin.const false))).val w = _
   rw [flatMap_getD_vec _ zeroB (fun j hj => by simp [zeroB]) i b hb]
   exact hs.2 i (by rw [hs.1]; simpa [sha256_length] using hi) b hb
+
+/-! ## The client write key and IV from a traffic secret -/
+
+/-- From a traffic secret (input bytes `0 .. 31`): `HKDF-Expand-Label(s, "key", "", 32) ‖
+HKDF-Expand-Label(s, "iv", "", 12)` (RFC 8446 §7.3, the 32-byte key of
+`TLS_CHACHA20_POLY1305_SHA256`). The resumption engine keeps `CATS` inside the computation and
+derives the request's key and IV from it with this program. -/
+def trafficKeysP : PB (List Byte) := do
+  let k ← hmacKeyP (inBytes 0 32)
+  let key ← expandLabelP k "key" [] 32
+  let iv ← expandLabelP k "iv" [] 12
+  pure (key ++ iv)
+
+def trafficKeysSpec (s : List UInt8) : List UInt8 := expandLabel s "key" [] 32 ++ expandLabel s "iv" [] 12
+
+theorem trafficKeysP_sound (s : List UInt8) (hs : s.length = 32) :
+    PSound trafficKeysP fun w d => BsDen w (inBytes 0 32) s → BsDen w d (trafficKeysSpec s) := by
+  unfold trafficKeysP
+  refine PSound.bind (hmacKeyP_sound _ s) fun k => ?_
+  refine PSound.bind (expandLabelP_sound k "key" [] 32 s [] (by omega)) fun key => ?_
+  refine PSound.bind (expandLabelP_sound k "iv" [] 12 s [] (by omega)) fun iv => PSound.pure _ ?_
+  intro w hiv hkey hk hs'
+  have kk := hk hs'
+  exact (hkey kk ⟨rfl, fun i hi => absurd hi (Nat.not_lt_zero _)⟩).append (hiv kk ⟨rfl, fun i hi => absurd hi (Nat.not_lt_zero _)⟩)
+
+theorem pfresh_trafficKeysP : PFresh trafficKeysP 256 fun n d => BytesBelow n d := by
+  unfold trafficKeysP
+  refine PFresh.bind (pfresh_hmacKeyP (inBytes_below 0 32 256 (by decide))) fun k n₁ _ hk => ?_
+  refine PFresh.bind (pfresh_expandLabelP hk (BytesBelow.nil _) _ _) fun key n₂ h₂ hkey => ?_
+  refine PFresh.bind (pfresh_expandLabelP (hk.mono h₂) (BytesBelow.nil _) _ _) fun iv n₃ h₃ hiv => ?_
+  exact PFresh.pure _ fun n₄ h₄ => (hkey.mono (by omega)).append (hiv.mono h₄)
+
+/-- 256 inputs (the secret), 44 output bytes. -/
+def trafficKeysProg : Prog := program 256 trafficKeysP fun d => d.flatMap fun x => x.toList
+
+theorem trafficKeysProg_wf : trafficKeysProg.Wf = true := PFresh.wf pfresh_trafficKeysP _
+
+/-- **The emitted program computes the write key and IV.** Evaluating `trafficKeysProg` from the
+bits of a 32-byte traffic secret `s`, output `8 i + b` is bit `b` of byte `i` of
+`HKDF-Expand-Label(s, "key", "", 32) ‖ HKDF-Expand-Label(s, "iv", "", 12)`. -/
+theorem trafficKeys_eval (s : List UInt8) (hs : s.length = 32) :
+    ∀ (i : Nat) (_ : i < 44) (b : Nat) (_ : b < 8),
+      (trafficKeysProg.outputs.getD (8 * i + b) (Lin.const false)).val (trafficKeysProg.eval (bytesInput s)) =
+        ((trafficKeysSpec s).getD i 0).toBitVec.getLsbD b := by
+  intro i hi b hb
+  let w := trafficKeysProg.eval (bytesInput s)
+  have hin : ∀ t, t < 256 → w t = bytesInput s t := fun t ht => trafficKeysProg.eval_input trafficKeysProg_wf _ t ht
+  have hm := inBytes_den w 0 s fun j hj c hc => by
+    rw [hin _ (by omega)]
+    simp only [bytesInput, show (8 * (0 + j) + c) / 8 = j by omega, show (8 * (0 + j) + c) % 8 = c by omega]
+  rw [hs] at hm
+  have h := (trafficKeysP_sound s hs).program 256 _ w (trafficKeysProg.eval_sat trafficKeysProg_wf _) hm
+  show ((((trafficKeysP.run 256).val.flatMap fun x => x.toList).getD (8 * i + b) (Lin.const false))).val w = _
+  rw [flatMap_getD_vec _ zeroB (fun j hj => by simp [zeroB]) i b hb]
+  exact h.2 i (by rw [h.1]; simpa [trafficKeysSpec, expandLabel, hkdfExpand1, hmac, sha256_length] using hi) b hb
+
+/-- RFC 8448 §4's resumed `CATS` gives the published client write IV and, at 16 bytes (the
+trace's `TLS_AES_128_GCM_SHA256`), the published key: the Expand-Labels `trafficKeysSpec` uses,
+the key there at length 32. -/
+theorem rfc8448_resumed_client_keys :
+    let cats := hex "2abbf2b8e381d23dbebe1dd2a7d16a8bf484cb4950d23fb7fb7fa8547062d9a1"
+    expandLabel cats "iv" [] 12 = hex "ab1aec26aa78b8fc1176b9ac" ∧
+    expandLabel cats "key" [] 16 = hex "3cf122f301c6358ca7989553250efd72" := by
+  decide +kernel
 
 end PqTlsn.Circuit.Resumption
