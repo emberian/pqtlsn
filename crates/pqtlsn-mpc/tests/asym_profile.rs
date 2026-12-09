@@ -5,9 +5,9 @@ use pqtlsn_crypto::ot::hash::{hash, tweak};
 use pqtlsn_crypto::rng::Prg;
 use pqtlsn_crypto::tls13::{CipherSuite, NamedGroup};
 use pqtlsn_mpc::circuit::{Circuit, Gate};
-use pqtlsn_mpc::threehalves;
 use pqtlsn_mpc::quicksilver::{commit_ands, PBit, Prover, Verifier, MASK_BITS};
 use pqtlsn_mpc::session::{handshake_stage, Config, Mode};
+use pqtlsn_mpc::threehalves;
 use std::time::Instant;
 
 use peak_alloc::PeakAlloc;
@@ -93,7 +93,7 @@ fn components() {
         });
         let kept: Vec<u32> = st.keep.iter().filter_map(|b| if let pqtlsn_mpc::circuit::Bit::Wire(w) = b { Some(*w) } else { None }).collect();
         println!(
-            "0x{:04x} handshake: wires {} gates {} (AND {} XOR {} INV {}) inputs {}; build {:.0} ms; circuit {:.1} MB; max live wires {}",
+            "0x{:04x} handshake: wires {} gates {} (AND {} XOR {} INV {}) inputs {}; build {:.0} ms; circuit {:.1} MB; max live wires {}; AND depth {}",
             group.id(),
             c.wires,
             c.gates.len(),
@@ -103,7 +103,8 @@ fn components() {
             c.inputs.len(),
             build,
             (c.gates.len() * std::mem::size_of::<Gate>()) as f64 / 1e6,
-            max_live(c, &kept)
+            max_live(c, &kept),
+            c.and_depth()
         );
         let mut prg = Prg::from_os();
         // Hash rate.

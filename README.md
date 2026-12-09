@@ -30,7 +30,7 @@ numbers change daily. Do not rely on it for anything of value.**
 | Parties | prover + any number of seats | prover + one notary |
 | A forged receipt | prevented | prevented |
 | The prover reading the response before committing to it | prevented | **not prevented** (a cheating prover gets no receipt, but can look and retry) |
-| Cost of one session against a live server (single runs, subject to change) | about 95 MB; about 4 s and 1.65 GB per party | about 26 MB; about 1.6 s and 0.6 GB per party |
+| Cost of one session against a live server (single runs, subject to change) | about 95 MB; about 4 s and 1.65 GB per party | about 24 MB; about 2 s and 0.55 GB per party |
 
 Every receipt names its engine inside the signed bytes; `pqtlsn verify` reports it.
 
