@@ -209,10 +209,19 @@ pub fn hmac(b: &mut Builder, key: &HmacKey, msg: &[Bit]) -> Bits {
 /// `HKDF-Expand-Label(secret, label, context, len)` for `len` up to one digest, where `key` is
 /// [`hmac_key`] of the secret.
 pub fn hkdf_expand_label(b: &mut Builder, key: &HmacKey, label: &str, context: &[u8], len: usize) -> Bits {
-    assert!(len <= key.alg.out_len());
-    let mut info = hkdf_label(len, label, context);
-    info.push(1);
-    let mut out = hmac(b, key, &const_bytes(&info));
+    hkdf_expand_label_bits(b, key, label, &const_bytes(context), len)
+}
+
+/// [`hkdf_expand_label`] with the context as bits (byte `i` bit `j` at `8 i + j`), so that a
+/// transcript hash can be a circuit input instead of a constant folded into the gates.
+pub fn hkdf_expand_label_bits(b: &mut Builder, key: &HmacKey, label: &str, context: &[Bit], len: usize) -> Bits {
+    assert!(len <= key.alg.out_len() && context.len().is_multiple_of(8));
+    let ctx_len = context.len() / 8;
+    let mut info = const_bytes(&hkdf_label(len, label, &vec![0; ctx_len]));
+    let at = info.len() - context.len();
+    info[at..].copy_from_slice(context);
+    info.extend(const_bytes(&[1]));
+    let mut out = hmac(b, key, &info);
     out.truncate(8 * len);
     out
 }
@@ -572,6 +581,13 @@ mod tests {
                 hmac(b, &k, i)
             });
             assert_eq!(out, kdf::hmac(alg, &key, &[&msg]));
+            // The context (a transcript hash) as input wires instead of constants.
+            let ctx = &msg[..hl];
+            let (out, _) = run(&[key.as_slice(), ctx].concat(), |b, i| {
+                let k = hmac_key(b, alg, &i[..8 * hl]);
+                hkdf_expand_label_bits(b, &k, "s hs traffic", &i[8 * hl..], hl)
+            });
+            assert_eq!(out, kdf::hkdf_expand_label(alg, &key, "s hs traffic", ctx, hl));
         }
     }
 
