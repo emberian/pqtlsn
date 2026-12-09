@@ -358,3 +358,18 @@ fn offline_handshake_cost() {
         );
     }
 }
+
+/// AND counts and AND depths of the session's stages: the inputs to the rounds-versus-bytes trade
+/// (a GMW evaluation takes one round per AND level).
+#[test]
+#[ignore = "measurement"]
+fn and_depths() {
+    use pqtlsn_mpc::session::{application_stage, request_stage};
+    let cfg = Config::new(NamedGroup::MlKem1024, CipherSuite::ChaCha20Poly1305Sha256, Mode::TwoParty);
+    let hs = handshake_stage(&cfg, &[1; 32], &vec![2; 1568], &[3; 32]);
+    let ap = application_stage(&cfg, &vec![0; 256], &[4; 32]);
+    let rq = request_stage(&cfg, &[0; 352], 0, &[0x41; 135], &[true; 135]);
+    for (name, c) in [("handshake", &hs.circuit), ("application", &ap.circuit), ("request 134 B", &rq.circuit)] {
+        println!("{name}: {} AND, AND depth {}", c.ands, c.and_depth());
+    }
+}
