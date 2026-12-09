@@ -301,3 +301,44 @@ fn asymmetric_notary_opening_a_wrong_share_is_refused() {
     assert!(r.is_err());
     assert_eq!(session.last_errors[PROVER], Some(MpcError::Cheat { check: Check::Label, peer: Some(NOTARY) }));
 }
+
+/// Prover and notary connected only by a TCP socket (each would be its own process; here two
+/// threads that share nothing but the socket): the notary verifies the flight itself, signs after
+/// the proof, and each side reports its own traffic.
+fn remote_session(engine: SessionEngine) {
+    use pqtlsn_mpc::remote::{connect_prover, serve_notary, NotaryConfig};
+    let _g = serial();
+    let (pki, policy) = test_pki();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let notary = NotaryConfig { policy: policy.clone(), engines: vec![SessionEngine::Asymmetric, SessionEngine::Authenticated], identity_seed: [7; 32] };
+    let notary_key = notary.public_key();
+    let server = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        serve_notary(stream, &notary, |_| {})
+    });
+    let mut cfg = Config::new(NamedGroup::MlKem1024, CipherSuite::ChaCha20Poly1305Sha256, Mode::TwoParty);
+    cfg.engine = engine;
+    let mut session = connect_prover(cfg, policy, std::net::TcpStream::connect(addr).unwrap()).unwrap();
+    session.prepare().unwrap();
+    let (r, seen) = run_against_test_server(&mut session, pki, ServerFault::None, REQUEST, &[bearer_range()]);
+    let n = r.unwrap();
+    assert_eq!(seen.request, REQUEST);
+    assert_eq!(n.release.server_application_traffic_secret, seen.sats);
+    assert_eq!(session.seat_keys(), vec![notary_key.clone()]);
+    verify_release(&[notary_key], 1, &n.release).unwrap();
+    assert_eq!(signed_engine(&n.release.signed_message), Ok(engine));
+    println!("prover\n{}", session.report());
+    drop(session);
+    let report = server.join().unwrap().unwrap();
+    assert_eq!(report.signed.as_deref(), Some(&n.statement.to_bytes()[..]));
+    println!("notary");
+    for p in &report.phases {
+        println!("  {:<18} {:>8.1} ms {:>10} B {:>4} rounds, waiting {:.1} ms", p.name, p.wall.as_secs_f64() * 1e3, p.traffic.bytes, p.traffic.rounds, p.traffic.wait_ns as f64 / 1e6);
+    }
+}
+
+#[test]
+fn remote_asymmetric_notary_over_tcp() {
+    remote_session(SessionEngine::Asymmetric);
+}

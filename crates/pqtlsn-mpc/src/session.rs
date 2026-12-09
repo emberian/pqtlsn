@@ -642,6 +642,49 @@ pub fn preprocessing_budget(cfg: &Config) -> (usize, usize) {
 }
 
 impl SessionParty {
+    /// A session party around `party`, which may be on an in-process or a TCP mesh.
+    #[must_use]
+    pub fn new(mut party: Party, cfg: Config, identity: mldsa::SigningKey, roster: Vec<Vec<u8>>, policy: FlightPolicy) -> Self {
+        if cfg.engine == Engine::Asymmetric && party.me() == 0 {
+            // The prover garbles with half-gates: point and permute needs lsb(Delta) = 1.
+            party.pre.delta |= 1;
+        }
+        // Triples per preprocessing batch: one batch is one set of flights, and a larger batch
+        // also needs smaller buckets (B = 3 from 276,325 triples). The bound is memory, which grows
+        // with the number of peers per authenticated bit.
+        party.triple_batch = match party.n() {
+            2 => 1 << 20,
+            3 => 1 << 19,
+            _ => 1 << 18,
+        };
+        SessionParty {
+            party,
+            cfg,
+            identity,
+            roster,
+            policy,
+            key: None,
+            key_generated: false,
+            ek_hash: [0; 32],
+            client_share: Vec::new(),
+            hellos: None,
+            hs_secrets: None,
+            master: None,
+            handshake_hash: None,
+            server_cert_digest: None,
+            resp_commit: None,
+            client_keys: None,
+            seq: 0,
+            request_commit: [0; 32],
+            sats_pad: None,
+            sats_share: None,
+            share_commitments: None,
+            signed_statement: None,
+            released: false,
+            gtp: (cfg.engine == Engine::Asymmetric).then(crate::gtp::Gtp::new),
+        }
+    }
+
     /// Channels, base OTs, and all preprocessing. Nothing here depends on the TLS session.
     pub fn link(&mut self) -> Result<()> {
         if self.cfg.seal_links {
@@ -1077,6 +1120,11 @@ pub struct Session {
     pub phases: Vec<Phase>,
     /// Each party's error in the last phase, if it failed there.
     pub last_errors: Vec<Option<MpcError>>,
+    /// Only the prover is in this process; the notary runs [`crate::remote::serve_notary`] and is
+    /// told each phase before it starts.
+    pub(crate) remote: bool,
+    /// Called after every phase (measurement: e.g. heap readings per phase).
+    pub phase_hook: Option<Box<dyn FnMut(&Phase) + Send>>,
 }
 
 impl Session {
@@ -1112,51 +1160,8 @@ impl Session {
         let (parties, stats) = local_parties(n);
         let identities: Vec<mldsa::SigningKey> = (0..n).map(|_| mldsa::SigningKey::generate(&mut Prg::from_os())).collect();
         let roster: Vec<Vec<u8>> = identities.iter().map(mldsa::SigningKey::public_key).collect();
-        let parties = parties
-            .into_iter()
-            .zip(identities)
-            .map(|(mut party, identity)| {
-                if cfg.engine == Engine::Asymmetric && party.me() == 0 {
-                    // The prover garbles with half-gates: point and permute needs lsb(Delta) = 1.
-                    party.pre.delta |= 1;
-                }
-                // Triples per preprocessing batch: one batch is one set of flights, and a larger
-                // batch also needs smaller buckets (B = 3 from 276,325 triples). The bound is
-                // memory, which grows with the number of peers per authenticated bit.
-                party.triple_batch = match n {
-                    2 => 1 << 20,
-                    3 => 1 << 19,
-                    _ => 1 << 18,
-                };
-                SessionParty {
-                    party,
-                    cfg,
-                    identity,
-                    roster: roster.clone(),
-                    policy: policy.clone(),
-                    key: None,
-                    key_generated: false,
-                    ek_hash: [0; 32],
-                    client_share: Vec::new(),
-                    hellos: None,
-                    hs_secrets: None,
-                    master: None,
-                    handshake_hash: None,
-                    server_cert_digest: None,
-                    resp_commit: None,
-                    client_keys: None,
-                    seq: 0,
-                    request_commit: [0; 32],
-                    sats_pad: None,
-                    sats_share: None,
-                    share_commitments: None,
-                    signed_statement: None,
-                    released: false,
-                    gtp: (cfg.engine == Engine::Asymmetric).then(crate::gtp::Gtp::new),
-                }
-            })
-            .collect();
-        Ok(Self { parties, cfg, stats, phases: Vec::new(), last_errors: Vec::new() })
+        let parties = parties.into_iter().zip(identities).map(|(party, identity)| SessionParty::new(party, cfg, identity, roster.clone(), policy.clone())).collect();
+        Ok(Self { parties, cfg, stats, phases: Vec::new(), last_errors: Vec::new(), remote: false, phase_hook: None })
     }
 
     /// Links, base OTs and preprocessing.
@@ -1174,13 +1179,33 @@ impl Session {
     }
 
     fn phase<T: Send>(&mut self, name: &'static str, f: impl Fn(&mut SessionParty) -> Result<T> + Sync) -> Result<Vec<T>> {
+        self.phase_with(name, &[], f)
+    }
+
+    /// A phase; with a remote notary, first tell it which phase (and `args`, the public data the
+    /// notary needs that is not relayed inside the phase).
+    fn phase_with<T: Send>(&mut self, name: &'static str, args: &[u8], f: impl Fn(&mut SessionParty) -> Result<T> + Sync) -> Result<Vec<T>> {
         let before = self.stats.snapshot();
         let start = Instant::now();
+        if self.remote {
+            self.parties[0].party.net.send(1, crate::remote::opcode(name, args))?;
+        }
         let results = run_all(&mut self.parties, f);
         self.last_errors = results.iter().map(|r| r.as_ref().err().cloned()).collect();
         let r = all_ok(results);
-        self.phases.push(Phase { name, wall: start.elapsed(), traffic: self.stats.snapshot().since(&before) });
+        let phase = Phase { name, wall: start.elapsed(), traffic: self.stats.snapshot().since(&before) };
+        if let Some(h) = self.phase_hook.as_mut() {
+            h(&phase);
+        }
+        self.phases.push(phase);
         r
+    }
+
+    /// A session whose only local party is the prover `party`, the notary being reached over
+    /// `party.net` (see [`crate::remote`]).
+    pub(crate) fn remote_prover(cfg: Config, policy: FlightPolicy, party: Party, stats: Arc<Stats>, identity: mldsa::SigningKey, roster: Vec<Vec<u8>>) -> Self {
+        let parties = vec![SessionParty::new(party, cfg, identity, roster, policy)];
+        Self { parties, cfg, stats, phases: Vec::new(), last_errors: Vec::new(), remote: true, phase_hook: None }
     }
 
     #[must_use]
@@ -1323,7 +1348,8 @@ impl HandshakeEngine for Session {
                 redacted[r.clone()].fill(0);
             }
         }
-        Self::agree(self.phase("request", |p| p.encrypt_request(if p.party.me() == 0 { plaintext } else { &redacted }, private))?)
+        let args = crate::remote::encode_request(&redacted, private);
+        Self::agree(self.phase_with("request", &args, |p| p.encrypt_request(if p.party.me() == 0 { plaintext } else { &redacted }, private))?)
     }
 
     fn request_commitment(&self) -> [u8; 32] {

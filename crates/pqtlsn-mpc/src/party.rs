@@ -157,19 +157,25 @@ pub fn local_parties(n: usize) -> (Vec<Party>, Arc<Stats>) {
     let sid = Prg::from_os().seed();
     let parties = nets
         .into_iter()
-        .map(|net| {
-            let me = net.id();
-            let mut prg = Prg::from_os();
-            let mut pre = Pre::new(n, me, &mut prg);
-            if n == 2 && me == 0 {
-                // Two-party authenticated garbling (KRRW18): the evaluator's key has lsb 0, the
-                // garbler's lsb 1. An engine that swaps roles resets it before `setup_ot`.
-                pre.set_delta_lsb(false);
-            }
-            Party { net, prg, sid, pre, wires: Wires::new(n, me), triple_batch: 1 << 16, fault: Fault::None }
-        })
+        .map(|net| Party::new(net, sid))
         .collect();
     (parties, stats)
+}
+
+impl Party {
+    /// A party on `net` (in process or TCP) with fresh randomness and the agreed session id.
+    #[must_use]
+    pub fn new(net: Net, sid: [u8; 32]) -> Self {
+        let (me, n) = (net.id(), net.parties());
+        let mut prg = Prg::from_os();
+        let mut pre = Pre::new(n, me, &mut prg);
+        if n == 2 && me == 0 {
+            // Two-party authenticated garbling (KRRW18): the evaluator's key has lsb 0, the
+            // garbler's lsb 1. An engine that swaps roles resets it before `setup_ot`.
+            pre.set_delta_lsb(false);
+        }
+        Party { net, prg, sid, pre, wires: Wires::new(n, me), triple_batch: 1 << 16, fault: Fault::None }
+    }
 }
 
 /// Anything that contains a [`Party`] and can be driven on its own thread.

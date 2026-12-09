@@ -16,6 +16,7 @@ pub mod notarize;
 pub mod party;
 pub mod quicksilver;
 pub mod quorum;
+pub mod remote;
 pub mod session;
 pub mod shamir;
 pub mod triple;
