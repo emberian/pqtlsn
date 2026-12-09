@@ -292,8 +292,6 @@ impl World {
         let req = self.create(&self.pool_terms(nonce, &q, &tpl, deadline_in, claim_window)).unwrap();
         let p = self.prover.insecure_clone();
         self.send("claim", &[self.ix.claim(p.pubkey(), req, self.prover_token)], &[&p]).unwrap();
-        // The next slot: `SlotHashes` now holds the claim's slot, which dates the session.
-        self.svm.warp_to_slot(self.now().0 + 1);
         req
     }
 
@@ -309,21 +307,7 @@ impl World {
             template_bytes: &[],
             ..self.pool_terms(nonce, &q, &[], DEADLINE_IN, 0)
         };
-        let req = self.create(&terms)?;
-        self.svm.warp_to_slot(self.now().0 + 1);
-        Ok(req)
-    }
-
-    /// The slot before the current one and its hash, as `SlotHashes` holds it (a validator's
-    /// newest entry; this world set its clock directly, so the sysvar also holds a genesis entry
-    /// at a higher slot).
-    fn dating_slot(&self) -> (u64, [u8; 32]) {
-        let slot = self.now().0 - 1;
-        (
-            slot,
-            pqtlsn_sol_wire::slots::hash_of(&self.data(&Address::new_from_array(pqtlsn_sol_wire::slots::ID)), slot)
-                .expect("the previous slot is hashed"),
-        )
+        self.create(&terms)
     }
 
     fn context(&self, req: Address) -> canned::Context {
@@ -337,8 +321,6 @@ impl World {
             seats: 3,
             threshold: 2,
             time_unix: self.now().1 as u64,
-            slot: self.dating_slot().0,
-            slot_hash: self.dating_slot().1,
         }
     }
 
@@ -877,7 +859,6 @@ fn fees_are_the_requests_amounts_and_the_server_id_is_computed() {
         dregg_mint(),
         token_2022(),
         pqtlsn_sol_client::SYSTEM,
-        Address::new_from_array(pqtlsn_sol_wire::slots::ID),
     ];
     for ix in &ixs {
         for m in &ix.accounts {
@@ -898,8 +879,6 @@ fn fees_are_the_requests_amounts_and_the_server_id_is_computed() {
 #[test]
 fn commit_refusals() {
     let mut w = World::new();
-    // Slots before the claim, so `SlotHashes` holds one to date a session wrongly with.
-    w.svm.warp_to_slot(w.now().0 + 3);
     let req = w.create_request(6, &price_query());
     let sats = [0x47; 32];
     let records = canned::records(&canned::Spec::new(&http("{\"data\":{\"price\":1}}")), &sats);
@@ -921,20 +900,6 @@ fn commit_refusals() {
     assert!(try_with(&mut w, &|s| s.release = pqtlsn_sol_wire::statement::Release::Relayed).is_err(), "relayed release");
     assert!(try_with(&mut w, &|s| s.suite = 0x1301).is_err(), "AES suite");
     assert!(try_with(&mut w, &|s| s.time_unix -= 1_000).is_err(), "stale statement");
-    // The slot that dates the session: the chain's hash for it, at or after the claim.
-    let (slot, _) = (good.statement.slot, good.statement.slot_hash);
-    assert!(try_with(&mut w, &|s| s.slot_hash = [9; 32]).is_err(), "a slot hash that is not the chain's");
-    assert!(try_with(&mut w, &|s| s.slot = slot + 1).is_err(), "a slot the chain has not hashed");
-    let sh = w.data(&Address::new_from_array(pqtlsn_sol_wire::slots::ID));
-    let (before, before_hash) = pqtlsn_sol_wire::slots::entries(&sh).unwrap().find(|(s, _)| *s < slot).expect("an earlier slot in SlotHashes");
-    assert!(
-        try_with(&mut w, &|s| {
-            s.slot = before;
-            s.slot_hash = before_hash;
-        })
-        .is_err(),
-        "a real slot from before the claim (a session run earlier)"
-    );
     // Junk commitment from a key other than the submitter.
     let other = Keypair::new();
     w.svm.airdrop(&other.pubkey(), 1_000_000_000).unwrap();

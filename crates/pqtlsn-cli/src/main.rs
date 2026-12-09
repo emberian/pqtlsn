@@ -87,10 +87,16 @@ struct SolArgs {
     /// submits the commitment.
     #[arg(long = "sol-request", requires_all = ["sol_rpc", "sol_program", "sol_session"])]
     sol_request: Option<String>,
-    /// The JSON-RPC endpoints, comma-separated, at least two (`https://host[/path]`, or a validator
-    /// on this host as `127.0.0.1:port`), read at finalized commitment and required to agree.
+    /// The JSON-RPC endpoints, comma-separated, on distinct hosts (`https://host[/path]`, or a
+    /// validator on this host as `127.0.0.1:port`), every read required to agree. A seat of a set
+    /// with `t < n` needs at least two and finalized reads; one endpoint and `--sol-confirmed`
+    /// serve two parties and `t = n`.
     #[arg(long = "sol-rpc")]
     sol_rpc: Option<String>,
+    /// Read the chain at confirmed rather than finalized commitment (two-party sessions and seat
+    /// sets with `t = n` only: there the chain view is a liveness input, not a safety one).
+    #[arg(long = "sol-confirmed")]
+    sol_confirmed: bool,
     /// The sol-pqtlsn program id (base58).
     #[arg(long = "sol-program")]
     sol_program: Option<String>,
@@ -143,16 +149,21 @@ fn b58_32(what: &str, s: &str) -> Result<[u8; 32], String> {
 }
 
 /// The cluster a chain-ordered party watches: the program and the genesis hash, given or asked of
-/// the endpoints in `rpc` (comma-separated, at least two: `https://host[/path]` or a validator on
-/// this host as `127.0.0.1:port`; every read must agree across them).
-fn chain_view(rpc: &str, program: &str, genesis: Option<&str>) -> Result<pqtlsn_mpc::chain::RpcChain, String> {
+/// the endpoints in `rpc` (comma-separated, on distinct hosts: `https://host[/path]` or a validator
+/// on this host as `127.0.0.1:port`; every read must agree across them), read at `commitment`.
+fn chain_view(
+    rpc: &str,
+    program: &str,
+    genesis: Option<&str>,
+    commitment: pqtlsn_mpc::chain::Commitment,
+) -> Result<pqtlsn_mpc::chain::RpcChain, String> {
     let endpoints: Vec<&str> = rpc.split(',').map(str::trim).filter(|e| !e.is_empty()).collect();
     let genesis = match genesis {
         Some(g) => b58_32("genesis", g)?,
         None => pqtlsn_mpc::chain::RpcChain::genesis_hash(&endpoints).map_err(|e| format!("{rpc}: {e}"))?,
     };
     let cluster = pqtlsn_mpc::chain::Cluster { program_id: b58_32("program", program)?, genesis };
-    pqtlsn_mpc::chain::RpcChain::new(cluster, &endpoints).map_err(|e| format!("{rpc}: {e}"))
+    pqtlsn_mpc::chain::RpcChain::new(cluster, &endpoints, commitment).map_err(|e| format!("{rpc}: {e}"))
 }
 
 impl SolArgs {
@@ -160,7 +171,8 @@ impl SolArgs {
         let Some(request) = &self.sol_request else { return Ok(None) };
         let need = |v: &Option<String>, f: &str| v.clone().ok_or_else(|| format!("--sol-request needs --{f}"));
         let rpc = need(&self.sol_rpc, "sol-rpc")?;
-        let view = chain_view(&rpc, &need(&self.sol_program, "sol-program")?, self.sol_genesis.as_deref())?;
+        let commitment = if self.sol_confirmed { pqtlsn_mpc::chain::Commitment::Confirmed } else { pqtlsn_mpc::chain::Commitment::Finalized };
+        let view = chain_view(&rpc, &need(&self.sol_program, "sol-program")?, self.sol_genesis.as_deref(), commitment)?;
         let seat_seeds = self.sol_seat_jorts_seed.iter().map(|f| read_seed(f).map(|s| (f.clone(), s))).collect::<Result<Vec<_>, _>>()?;
         let seat_owners = self.sol_seat_owner.iter().map(|o| b58_32("--sol-seat-owner", o)).collect::<Result<Vec<_>, _>>()?;
         Ok(Some(Sol {
@@ -633,10 +645,6 @@ fn notarize(
     if let Some(sol) = sol {
         cfg.release = pqtlsn_mpc::quorum::ReleaseOrder::ChainOrdered;
         cfg.context = sol.request;
-        // A finalized slot at or after the claim dates the session (every seat checks it); right
-        // after the claim finalizes the chain may not report one yet, so this waits for it.
-        (cfg.chain_slot, cfg.chain_slot_hash) =
-            pqtlsn_mpc::chain::session_slot(&*sol.view, &sol.request, Duration::from_millis(500), sol.timeout).map_err(|e| e.to_string())?;
         cfg.check().map_err(|e| format!("chain-ordered release: {e}"))?;
         // The request is claimed and open before anything runs.
         pqtlsn_mpc::chain::check_registered(&*sol.view, &sol.request).map_err(|e| e.to_string())?;
@@ -917,7 +925,15 @@ fn notary_daemon(path: &str) -> Result<(), String> {
                     _ => str_of(ch, "rpc"),
                 }
                 .ok_or_else(|| bad("chain.rpc"))?;
-                let view = chain_view(&rpc, &str_of(ch, "program").ok_or_else(|| bad("chain.program"))?, str_of(ch, "genesis").as_deref())?;
+                // "commitment": "confirmed" serves two-party sessions and t = n sets only; a seat
+                // refuses a session of a t < n set unless it reads finalized from two endpoints.
+                let commitment = match str_of(ch, "commitment").as_deref() {
+                    None | Some("finalized") => pqtlsn_mpc::chain::Commitment::Finalized,
+                    Some("confirmed") => pqtlsn_mpc::chain::Commitment::Confirmed,
+                    Some(_) => return Err(bad("chain.commitment (finalized or confirmed)")),
+                };
+                let view =
+                    chain_view(&rpc, &str_of(ch, "program").ok_or_else(|| bad("chain.program"))?, str_of(ch, "genesis").as_deref(), commitment)?;
                 let dir = str_of(ch, "release_dir").unwrap_or_else(|| std::env::temp_dir().join("pqtlsn-releases").display().to_string());
                 Some(pqtlsn_mpc::chain::ChainSeat {
                     view: Arc::new(view),
@@ -996,7 +1012,7 @@ fn notary_signer(
         let j = pqtlsn_mpc::identity::JortsSeat::beside(&read_seed(seed)?, std::path::Path::new(seed)).map_err(|e| format!("{seed}: {e}"))?;
         eprintln!("signer Jorts key: {} ({} leaves left)", hex::encode(j.public_key()), j.remaining());
         let (rpc, program) = chain.ok_or("a Jorts key in the signer needs --sol-rpc and --sol-program: it reads each commitment itself")?;
-        signer = signer.with_jorts(j, std::sync::Arc::new(chain_view(rpc, program, None)?));
+        signer = signer.with_jorts(j, std::sync::Arc::new(chain_view(rpc, program, None, pqtlsn_mpc::chain::Commitment::Finalized)?));
     }
     let signer = std::sync::Arc::new(signer);
     let listener = bind_socket(std::path::Path::new(socket)).map_err(|e| format!("{socket}: {e}"))?;

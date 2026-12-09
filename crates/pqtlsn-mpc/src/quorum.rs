@@ -140,15 +140,12 @@ pub struct Statement {
 pub use pqtlsn_sol_wire::statement::Release as ReleaseOrder;
 
 /// The chain a chain-ordered statement is for: the program that may consume it, the cluster's
-/// genesis hash, the Solana key allowed to post the response commitment, and the slot (with its
-/// hash) the session began after ([`crate::session::Config::chain_slot`]). All zero off-chain.
+/// genesis hash, and the Solana key allowed to post the response commitment. All zero off-chain.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ChainBinding {
     pub program_id: [u8; 32],
     pub genesis: [u8; 32],
     pub submitter: [u8; 32],
-    pub slot: u64,
-    pub slot_hash: [u8; 32],
 }
 
 /// The commitment over one direction's records ([`pqtlsn_sol_wire::records`]): a Merkle tree of
@@ -290,8 +287,6 @@ pub fn signed_message(
         resp_commit: st.resp_ciphertext_commit,
         share_root: pqtlsn_sol_wire::digest::share_root(&h, share_commitments),
         submitter: st.chain.submitter,
-        slot: st.chain.slot,
-        slot_hash: st.chain.slot_hash,
         pad_commit: st.pad_commitment,
         seat_keys: st.seat_keys,
     };
@@ -378,7 +373,7 @@ impl SignedMessage {
             request_template: w.template,
             context: w.request_account,
             release: w.release,
-            chain: ChainBinding { program_id: w.program_id, genesis: w.genesis, submitter: w.submitter, slot: w.slot, slot_hash: w.slot_hash },
+            chain: ChainBinding { program_id: w.program_id, genesis: w.genesis, submitter: w.submitter },
         };
         let parsed = Self { sid: w.sid, seats, threshold, engine, key_exchange, request_binding, request_split, share_commitments, statement };
         debug_assert_eq!(parsed.to_bytes(), m);
@@ -533,9 +528,8 @@ impl SessionParty {
     }
 
     /// Under chain-ordered release, the program, cluster and submitter this party reads from the
-    /// chain it watches (the request account [`crate::session::Config::context`] must be claimed),
-    /// and the configuration's slot, which must still be in the cluster's `SlotHashes` with that
-    /// hash, inside the request's claim window ([`crate::chain::check_slot`]); all zero otherwise.
+    /// chain it watches (the request account [`crate::session::Config::context`]); all zero
+    /// otherwise.
     pub(crate) fn chain_binding(&self) -> Result<ChainBinding> {
         if self.cfg.release != ReleaseOrder::ChainOrdered {
             return Ok(ChainBinding::default());
@@ -546,32 +540,26 @@ impl SessionParty {
             .as_deref()
             .and_then(crate::chain::Registration::read)
             .ok_or(MpcError::Refused("the context is not a request account of the program"))?;
-        crate::chain::check_slot(view, &reg, self.cfg.chain_slot, &self.cfg.chain_slot_hash)?;
         let c = view.cluster();
-        Ok(ChainBinding {
-            program_id: c.program_id,
-            genesis: c.genesis,
-            submitter: reg.submitter,
-            slot: self.cfg.chain_slot,
-            slot_hash: self.cfg.chain_slot_hash,
-        })
+        Ok(ChainBinding { program_id: c.program_id, genesis: c.genesis, submitter: reg.submitter })
     }
 
-    /// Seat, chain-ordered release: the request account holds the digest of `message`, at
-    /// finalized commitment, before the deadline ([`crate::chain::wait_committed`]); the account as
-    /// read then.
+    /// Seat, chain-ordered release: the request account holds the digest of `message`, as a view
+    /// that suffices for this session's quorum reads it ([`crate::chain::reads_suffice`]: for
+    /// `t < n`, finalized and from two agreeing sources), before the deadline
+    /// ([`crate::chain::wait_committed`]); the account as read then.
     fn chain_committed(&self, message: &[u8]) -> Result<crate::chain::Registration> {
         let view = self.chain.as_deref().ok_or(MpcError::Refused("chain-ordered release without a chain to watch"))?;
+        crate::chain::reads_suffice(self.cfg.mode.seats(), self.cfg.mode.threshold(), view.reads())?;
         let digest = statement_digest(message).ok_or(MpcError::Malformed("statement"))?;
         crate::chain::wait_committed(view, &self.cfg.context, &digest, self.chain_poll.0, self.chain_poll.1)
     }
 
     /// Seat, chain-ordered release: post this seat's own release for the statement `message`,
-    /// over the commitment `reg` it read at finalized commitment. The request's seat set must list
-    /// this seat's key and owner at its index ([`crate::chain::check_seat`]); the signature is
-    /// journaled before it leaves ([`crate::identity::JortsSeat::release`]), once per request
-    /// account, and posted again until the account at finalized commitment shows it
-    /// ([`crate::chain::post_until_finalized`]).
+    /// over the commitment `reg` it read. The request's seat set must list this seat's key and
+    /// owner at its index ([`crate::chain::check_seat`]); the signature is journaled before it
+    /// leaves ([`crate::identity::JortsSeat::release`]), once per request account and statement,
+    /// and posted again until the account shows it ([`crate::chain::post_until_seen`]).
     fn post_release(&mut self, message: &[u8], reg: &crate::chain::Registration) -> Result<()> {
         use pqtlsn_sol_wire::release::{SeatRelease, SHARE_LEN};
         let view = self.chain.clone().ok_or(MpcError::Refused("chain-ordered release without a chain to watch"))?;
@@ -593,22 +581,11 @@ impl SessionParty {
             seat: u8::try_from(seat).map_err(|_| MpcError::Refused("seat index"))?,
             share,
         };
-        let sig = self.identity.release_jorts(message, &rel, reg.claim_slot)?;
-        // Posted is what the finalized account shows, not what one RPC confirmed.
+        let sig = self.identity.release_jorts(message, &rel)?;
+        // Posted is what the account shows, not what one post returned.
         let end = pqtlsn_sol_wire::account::request::release_end(reg.deadline_slot, reg.commit_slot);
         let (poll, timeout) = self.chain_poll;
-        crate::chain::post_until_finalized(
-            &*view,
-            &*releaser,
-            &self.cfg.context,
-            rel.seat,
-            &share,
-            &sig,
-            end,
-            poll,
-            crate::chain::REPOST_AFTER,
-            timeout,
-        )?;
+        crate::chain::post_until_seen(&*view, &*releaser, &self.cfg.context, rel.seat, &share, &sig, end, poll, crate::chain::REPOST_AFTER, timeout)?;
         self.released = true;
         Ok(())
     }
@@ -1076,7 +1053,6 @@ mod tests {
         let jorts_pks: Vec<[u8; 40]> = ids.iter().map(|id| crate::identity::Identity::jorts_public_key(&**id).unwrap()).collect();
         chain.add_seat_set(SEAT_SET, &(0..3).map(|k| (owner(k), jorts_pks[k])).collect::<Vec<_>>());
         chain.register(ACCT, SUBMITTER, 1_000, TPL);
-        let slot_hash = chain.add_slot(7);
         let mut prg = Prg::new(&[0x44; 32], 0);
         let (pad, pad_salt) = (prg.bytes(32), prg.seed());
         let padded: Vec<u8> = sats.iter().zip(&pad).map(|(a, b)| a ^ b).collect();
@@ -1105,7 +1081,6 @@ mod tests {
             p.share_commitments = Some(coms.clone());
             p.cfg.release = ReleaseOrder::ChainOrdered;
             p.cfg.context = ACCT;
-            (p.cfg.chain_slot, p.cfg.chain_slot_hash) = (7, slot_hash);
             p.resp_commit = Some([0; 32]);
             let committer: Option<Arc<dyn crate::chain::Committer>> = (i == 0).then(|| chain.clone() as Arc<dyn crate::chain::Committer>);
             p.set_chain(chain.clone(), committer);
@@ -1165,20 +1140,162 @@ mod tests {
         assert!(w.check_chain_profile(&[0; 32], &[0; 32]).is_ok());
     }
 
-    /// Coordinator #9752: a seat releases at most once per request account. Asked again for the same
-    /// request (another session, another commitment), every seat refuses.
+    /// Coordinator #10307 (design D7 as approved): in a 2-of-3 set, seat 3 colludes with the
+    /// prover (it hands over its share) and the prover's RPC lies to honest seat 1: before
+    /// anything is committed it shows the request committed with the session's statement digest
+    /// `D` and a response commitment `R*` of the prover's choosing. If seat 1 rests its release on
+    /// that view, the prover holds two shares, `SATS_0` with its pad, before it fixes anything; it
+    /// seals a response of its choosing under `SATS_0`, commits its `R'` on the real chain, and
+    /// honest seat 2 with seat 3 release over `R'`: two releases, the secret, and the forged
+    /// record opens, which is the program's FULFILLED (`n - t + f >= t` with `f = 1 >= 2t - n`).
+    /// The control (`rule` false) is that view reported as one the rule accepts. Under the rule a
+    /// seat of a `t < n` set refuses a view that is not finalized from two agreeing sources, so
+    /// seat 1 refuses the lying single confirmed endpoint, the prover learns nothing before its
+    /// commitment, and no release exists under a commitment it chose knowing the secret.
     #[test]
-    fn a_seat_asked_twice_for_one_request_refuses() {
+    fn a_view_lying_to_one_seat_of_two_of_three_with_one_colluder_forges_only_without_the_read_rule() {
+        use crate::chain::{Committer, FakeChain, Reads};
+        use pqtlsn_sol_wire::release::reconstruct;
+        let seal = |secret: &[u8], plaintext: &[u8]| {
+            let (key, iv) = pqtlsn_crypto::tls13::traffic_keys(pqtlsn_crypto::kdf::HashAlg::Sha256, secret, 32);
+            let mut inner = plaintext.to_vec();
+            inner.push(0x17);
+            let header = [0x17, 0x03, 0x03, ((inner.len() + 16) >> 8) as u8, (inner.len() + 16) as u8];
+            let mut rec = header.to_vec();
+            rec.extend(pqtlsn_crypto::aead::chacha20_poly1305_seal(
+                &key.try_into().unwrap(),
+                &pqtlsn_crypto::tls13::record_nonce(&iv, 0),
+                &header,
+                &inner,
+            ));
+            rec
+        };
+        let open = |secret: &[u8], rec: &[u8]| {
+            let (key, iv) = pqtlsn_crypto::tls13::traffic_keys(pqtlsn_crypto::kdf::HashAlg::Sha256, secret, 32);
+            pqtlsn_crypto::aead::chacha20_poly1305_open(&key.try_into().unwrap(), &pqtlsn_crypto::tls13::record_nonce(&iv, 0), &rec[..5], &rec[5..])
+        };
+        const FORGED: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\n{\"price\":1000000.0}";
+        /// The prover: shows the lying view `(D, R*)`, waits for seat 1's release there, adds the
+        /// colluder's share, and only then commits on the real chain, a response sealed under the
+        /// secret it learned; with no early release it commits nothing.
+        struct Attack {
+            real: Arc<FakeChain>,
+            lying: Arc<FakeChain>,
+            colluder: [u8; 32],
+            seal: Box<dyn Fn(&[u8], &[u8]) -> Vec<u8> + Send + Sync>,
+            learned: std::sync::Mutex<Option<(Vec<u8>, Vec<u8>)>>,
+        }
+        impl Committer for Attack {
+            fn commit(
+                &self,
+                statement: &[u8; STATEMENT_LEN],
+                _resp: &[u8; 32],
+                _records: &[Vec<u8>],
+                pad: &[u8; 32],
+                _salt: &[u8; 32],
+            ) -> Result<()> {
+                let d = Keccak256.hash(statement);
+                assert!(self.lying.post_commitment(&ACCT, &SUBMITTER, &d, &[0xbb; 32], 1, pad));
+                let start = std::time::Instant::now();
+                let early = loop {
+                    if let Some(r) = self.lying.releases.lock().unwrap().iter().find(|r| r.1 == 0) {
+                        break r.2;
+                    }
+                    if start.elapsed() > std::time::Duration::from_secs(2) {
+                        return Err(MpcError::Refused("no early release"));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                };
+                let padded = reconstruct(&[(0, early), (2, self.colluder)]).unwrap();
+                let secret: Vec<u8> = padded.iter().zip(pad).map(|(a, b)| a ^ b).collect();
+                let forged = (self.seal)(&secret, FORGED);
+                let sid = WireStatement::from_bytes(statement).unwrap().sid;
+                let resp = response_commitment(&sid, std::slice::from_ref(&forged)).unwrap();
+                *self.learned.lock().unwrap() = Some((secret, forged));
+                assert!(self.real.post_commitment(&ACCT, &SUBMITTER, &d, &resp, 1, pad));
+                Ok(())
+            }
+        }
+        for rule in [false, true] {
+            let ids = chain_seats();
+            let real = Arc::new(FakeChain::default());
+            let (mut s, sats, pks) = synthetic_chain_with(&real, &ids);
+            let lying = Arc::new(FakeChain::default());
+            lying.add_seat_set(SEAT_SET, &(0..3).map(|k| (owner(k), pks[k])).collect::<Vec<_>>());
+            lying.register(ACCT, SUBMITTER, 1_000, TPL);
+            // One endpoint at confirmed: what the relaxation would allow; the control reports it
+            // as a view the rule accepts.
+            *lying.reads.lock().unwrap() = Some(if rule { Reads { finalized: false, sources: 1 } } else { Reads { finalized: true, sources: 2 } });
+            s.parties[1].set_chain(lying.clone(), None);
+            s.parties[1].set_releaser(lying.clone(), owner(0));
+            let colluder: [u8; 32] = s.parties[3].sats_share.as_ref().unwrap().0.as_slice().try_into().unwrap();
+            let attack =
+                Arc::new(Attack { real: real.clone(), lying: lying.clone(), colluder, seal: Box::new(seal), learned: std::sync::Mutex::new(None) });
+            s.parties[0].set_chain(real.clone(), Some(attack.clone()));
+            for p in &mut s.parties {
+                p.set_chain_poll(std::time::Duration::from_millis(1), std::time::Duration::from_secs(3));
+            }
+            let _ = s.commit_and_release(&statement(&s, RESP));
+            // What the program would do on the real chain: reconstruct from t released shares,
+            // xor the posted pad, and open the committed records with it.
+            let released = real.releases.lock().unwrap().clone();
+            let fulfils_forgery = released.len() >= 2 && {
+                let pts: Vec<(u8, [u8; 32])> = released.iter().take(2).map(|r| (r.1, r.2)).collect();
+                let secret: Vec<u8> = reconstruct(&pts).unwrap().iter().zip(&real.pad(&ACCT).unwrap()).map(|(a, b)| a ^ b).collect();
+                attack.learned.lock().unwrap().as_ref().is_some_and(|(_, forged)| open(&secret, forged).is_some_and(|pt| pt.starts_with(FORGED)))
+            };
+            if rule {
+                assert!(lying.releases.lock().unwrap().is_empty(), "seat 1 released on a view the rule refuses");
+                assert!(attack.learned.lock().unwrap().is_none(), "the prover learned the secret before committing");
+                assert!(!fulfils_forgery, "the forged response opens under the reconstructed secret");
+                assert!(s.parties[1].signed_statement.is_none());
+            } else {
+                assert_eq!(
+                    attack.learned.lock().unwrap().as_ref().map(|(k, _)| k.clone()),
+                    Some(sats.clone()),
+                    "the control: SATS_0 before the commitment"
+                );
+                assert!(fulfils_forgery, "the control: honest seat 2 and the colluder release over the forged commitment, which opens");
+                let mut seats: Vec<u8> = released.iter().map(|r| r.1).collect();
+                seats.sort_unstable();
+                assert_eq!(seats, vec![1, 2], "seat 2 (honest) and seat 3 (the colluder)");
+            }
+        }
+    }
+
+    /// Coordinator #9752 and design D7: a seat releases at most once per request account and
+    /// statement. Asked for the same statement over another commitment, every seat refuses and
+    /// spends no leaf; another session (another statement) for the address, as after the account
+    /// was closed and created again, gets a release of its own.
+    #[test]
+    fn a_seat_releases_once_per_request_and_statement() {
+        use crate::identity::Identity;
+        use pqtlsn_sol_wire::release::SeatRelease;
         let ids = chain_seats();
         let chain = Arc::new(crate::chain::FakeChain::default());
         let (mut s, _, _) = synthetic_chain_with(&chain, &ids);
-        s.commit_and_release(&statement(&s, RESP)).unwrap();
+        let r = s.commit_and_release(&statement(&s, RESP)).unwrap();
+        let d = statement_digest(&r.signed_message).unwrap();
+        for (k, (_, seat, share, sig)) in chain.releases.lock().unwrap().iter().enumerate() {
+            let rel = SeatRelease {
+                program_id: [0; 32],
+                request: ACCT,
+                statement_digest: d,
+                resp_commit: [0x77; 32],
+                n_records: 1,
+                seat: *seat,
+                share: *share,
+            };
+            let id = &ids[usize::from(*seat)];
+            assert_eq!(id.release_jorts(&r.signed_message, &rel).unwrap(), *sig, "seat {k}: the journaled release");
+            assert!(id.release_jorts(&r.signed_message, &SeatRelease { resp_commit: [0x78; 32], ..rel }).is_err(), "seat {k}: another commitment");
+            assert_eq!(id.jorts.as_ref().unwrap().remaining(), 1024 - 1, "seat {k}: one leaf");
+        }
         let chain = Arc::new(crate::chain::FakeChain::default());
         let (mut s, _, _) = synthetic_chain_with(&chain, &ids);
         s.parties[0].chain_response = Some(([0x78; 32], vec![rec(0, 40)]));
-        assert!(s.commit_and_release(&statement(&s, RESP)).is_err());
-        assert!(chain.releases.lock().unwrap().is_empty());
-        assert!(s.parties[1..].iter().all(|p| !p.released && p.signed_statement.is_none()));
+        s.commit_and_release(&statement(&s, RESP)).unwrap();
+        assert_eq!(chain.releases.lock().unwrap().len(), 3, "another statement for the address");
     }
 
     /// sol-review F7: a seat works only for a request whose seat set lists its own key and owner
@@ -1230,7 +1347,6 @@ mod tests {
         let base = |mode| {
             let mut c = Config::new(NamedGroup::X25519MlKem768, CipherSuite::ChaCha20Poly1305Sha256, mode);
             c.release = ReleaseOrder::ChainOrdered;
-            c.chain_slot_hash = [1; 32];
             c
         };
         let quorum = Mode::Quorum { seats: 3, threshold: 2 };
@@ -1240,7 +1356,6 @@ mod tests {
         assert!(Config { key_exchange: KeyExchange::SplitHybrid, ..base(Mode::TwoParty) }.check().is_err());
         assert!(Config { request_split: RequestSplit::KeyUpdate { ask_server: false }, ..base(Mode::TwoParty) }.check().is_err());
         assert!(Config { wire_seat: Some(1), ..base(quorum) }.check().is_err());
-        assert!(Config { chain_slot_hash: [0; 32], ..base(quorum) }.check().is_err(), "no slot to date the session");
     }
 
     #[test]

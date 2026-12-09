@@ -1,36 +1,49 @@
 //! Chain-ordered release ([`crate::quorum::ReleaseOrder::ChainOrdered`]): the seats release their
-//! shares of `SATS_0` only after they see, on a Solana cluster at finalized commitment, the
-//! response commitment the session's submitter posted for the session's request account. The chain
-//! witnesses the order, so the seats never see, relay or vouch for the response, and a Solana
-//! program opens it itself from the revealed secret.
+//! shares of `SATS_0` only after they see, on a Solana cluster, the response commitment the
+//! session's submitter posted for the session's request account. The chain witnesses the order, so
+//! the seats never see, relay or vouch for the response, and a Solana program opens it itself from
+//! the revealed secret.
 //!
 //! A seat reads the chain through [`ChainView`]: tests use [`FakeChain`]; a daemon uses
-//! [`RpcChain`], a JSON-RPC client of at least two endpoints the seat's operator chooses (each a
-//! validator on its own host or HTTPS), which must agree on every finalized read (plan attack A9,
-//! sol-review-3 L1), so a fault needs `t` seats deceived by every source they read.
+//! [`RpcChain`], a JSON-RPC client of the endpoints the seat's operator chooses (each a validator
+//! on its own host, or HTTPS), every read the same from all of them, at the commitment the operator
+//! chooses ([`Commitment`]).
+//!
+//! **What the chain view is to a seat** ([`reads_suffice`], design D7 as approved). A seat fixes
+//! nothing on the prover's side by releasing: it reads `(D, R, n)` and only then reveals, and it
+//! releases at most once per `(request account, D)` ([`crate::identity::JortsSeat::release`]). In a
+//! two-party session or a seat set with `t = n` that makes the view a liveness input: a view that
+//! lies makes the seat release early over an `R` that never lands, and the prover, which then
+//! learns the secret, finds no seat that will release over another `R` (the only seat, or every
+//! seat, is needed). There a seat may read at `confirmed`, from one endpoint. For `t < n` it is a
+//! safety input: with `f` corrupt seats colluding with the prover, a view that lies to `t - f`
+//! honest seats makes them release over a made-up `R*`; the prover then holds `t` shares, seals
+//! records of its choosing, commits their `R'`, and collects releases over `R'` from the `n - t`
+//! honest seats that had not released and the `f` corrupt ones: `n - t + f >= t` whenever
+//! `f >= 2t - n` (one corrupt seat suffices in 2-of-3 and 3-of-4). So with `t < n` a seat reads at
+//! finalized commitment from at least two endpoints on distinct hosts that must agree, on the
+//! cluster whose genesis hash it is configured with, and the forgery needs the prover, at least
+//! `2t - n` corrupt seats, and views that lie consistently to `t - f` honest seats.
 //!
 //! What a seat requires, and which attack of the plan each check answers:
 //!
 //! * before it runs a session for request account `A` ([`check_registered`]): `A` is a request
-//!   account of the program the seat watches, claimed by a submitter (who posted a bond), before
-//!   its deadline, accepting this engine (A5: every session is registered and bonded before it
-//!   runs, so a prover cannot run many and reveal the one it likes without forfeiting);
+//!   account of the program the seat watches, claimed by its submitter, before its deadline;
 //! * the configuration (`Config::check`): the authenticated engine, or the two-party
 //!   garble-then-prove engine, with the key exchange shared; the request joint, sent by the prover
 //!   (A1, A3);
+//! * a view that suffices for the session's quorum ([`reads_suffice`]);
 //! * at signing: exactly one request record (A3), the statement names the program, cluster and
-//!   submitter the seat read itself, and one statement per request account
-//!   ([`crate::identity::JortsSeat`], A5);
-//! * before signing and releasing ([`wait_committed`]): the account at **finalized** commitment
-//!   (A8) holds the digest of the very statement this seat accepted, which only the submitter
-//!   could have posted (A10; the program checks the signer), before the deadline;
+//!   submitter the seat read itself;
+//! * before signing and releasing ([`wait_committed`]): the account holds the digest of the very
+//!   statement this seat accepted, which only the submitter could have posted (A10; the program
+//!   checks the signer), before the deadline;
 //! * the request's seat set lists this seat's own Jorts key at its seat index with its own owner
 //!   ([`check_seat`]), so a requester cannot name a set that pays the seats' share to itself;
 //! * the release ([`pqtlsn_sol_wire::release::SeatRelease`]) is signed over the response
-//!   commitment and record count the seat read itself from that finalized account, and posted by
-//!   the seat ([`Releaser`]), once per request account ([`crate::identity::JortsSeat`]): a signature
-//!   for one commitment opens no other, and the prover never holds a release the chain has not
-//!   seen.
+//!   commitment and record count the seat read itself, and posted by the seat ([`Releaser`]), once
+//!   per request account and statement ([`crate::identity::JortsSeat`]): a signature for one
+//!   commitment opens no other.
 //!
 //! Under the garble-then-prove engine the notary opens its inputs and checks the proof only after
 //! that, and signs only if the proof verifies: records fabricated after a peek get no signature.
@@ -48,23 +61,60 @@ pub struct Cluster {
     pub genesis: [u8; 32],
 }
 
-/// What a seat reads from the chain, every answer at finalized commitment.
+/// At which commitment an [`RpcChain`] reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Commitment {
+    Finalized,
+    /// Allowed only where the view is not a safety input ([`reads_suffice`]).
+    Confirmed,
+}
+
+impl Commitment {
+    const fn rpc(self) -> &'static str {
+        match self {
+            Self::Finalized => "finalized",
+            Self::Confirmed => "confirmed",
+        }
+    }
+}
+
+/// How a [`ChainView`] reads: at finalized commitment or not, and from how many sources on
+/// distinct hosts, every one of which must give the same answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Reads {
+    pub finalized: bool,
+    pub sources: usize,
+}
+
+/// Whether a seat of a quorum of `seats` with threshold `threshold` may rest its release on a view
+/// that reads as `reads` (module documentation): any view for two parties (`seats = 1`) and for
+/// `t = n`; for `t < n`, finalized reads from at least two agreeing sources. Holds against fewer
+/// than `2t - n` corrupt seats however the views lie, and beyond that against views that do not
+/// lie consistently from every source a deceived seat reads.
+pub fn reads_suffice(seats: usize, threshold: usize, reads: Reads) -> Result<()> {
+    if threshold < seats && !(reads.finalized && reads.sources >= 2) {
+        return Err(MpcError::Refused("a seat of a set with t < n reads the chain at finalized commitment from at least two agreeing endpoints"));
+    }
+    Ok(())
+}
+
+/// What a seat reads from the chain, every answer at the view's commitment ([`ChainView::reads`]).
 pub trait ChainView: Send + Sync {
     /// The program whose request accounts this party reads, and the cluster's genesis hash (the
     /// operator's configuration, not the chain's answer).
     fn cluster(&self) -> Cluster;
     /// The data of `address` if it exists and the program owns it.
     fn account(&self, address: &[u8; 32]) -> Result<Option<Vec<u8>>>;
-    /// The last finalized slot.
-    fn finalized_slot(&self) -> Result<u64>;
-    /// The data of the `SlotHashes` sysvar at finalized commitment ([`pqtlsn_sol_wire::slots`]).
-    fn slot_hashes(&self) -> Result<Vec<u8>>;
+    /// The last slot at the view's commitment.
+    fn slot(&self) -> Result<u64>;
+    /// How it reads, for [`reads_suffice`].
+    fn reads(&self) -> Reads;
 }
 
 /// How the prover gets its commitment on-chain: post `Commit { statement, resp_commit,
 /// n_records, pad, salt }` as the submitter (`resp_commit` is
 /// [`crate::quorum::response_commitment`] of `records`, the response as received; `pad` and
-/// `salt` open the statement's [`crate::quorum::pad_commitment`]), and return once it is finalized.
+/// `salt` open the statement's [`crate::quorum::pad_commitment`]), and return once it is seen.
 pub trait Committer: Send + Sync {
     fn commit(
         &self,
@@ -98,8 +148,6 @@ pub struct Registration {
     pub released_seats: u32,
     pub deadline_slot: u64,
     pub commit_slot: u64,
-    pub claim_slot: u64,
-    pub claim_window: u64,
 }
 
 fn at<const N: usize>(b: &[u8], i: usize) -> Option<[u8; N]> {
@@ -125,8 +173,6 @@ impl Registration {
             released_seats: u32::from_le_bytes(at(b, request::RELEASED_SEATS)?),
             deadline_slot: u64::from_le_bytes(at(b, request::DEADLINE_SLOT)?),
             commit_slot: u64::from_le_bytes(at(b, request::COMMIT_SLOT)?),
-            claim_slot: u64::from_le_bytes(at(b, request::CLAIM_SLOT)?),
-            claim_window: u64::from_le_bytes(at(b, request::CLAIM_WINDOW)?),
         })
     }
 }
@@ -172,7 +218,7 @@ pub fn check_registered(view: &dyn ChainView, account: &[u8; 32]) -> Result<Regi
     if r.state != request::CLAIMED || r.submitter == [0; 32] {
         return Err(MpcError::Refused("the request account is not claimed by a bonded submitter"));
     }
-    if view.finalized_slot()? >= r.deadline_slot {
+    if view.slot()? >= r.deadline_slot {
         return Err(MpcError::Refused("the request's deadline has passed"));
     }
     Ok(r)
@@ -194,52 +240,7 @@ pub fn check_seat(view: &dyn ChainView, reg: &Registration, seat: usize, pk: &[u
     Ok(())
 }
 
-/// The session's slot ([`crate::session::Config::chain_slot`]) is one the request allows and the
-/// chain knows: at or after the claim, inside the claim window, and in the cluster's `SlotHashes`
-/// at finalized commitment with exactly `hash`. A session whose configuration names it was set up
-/// after that slot was finalized, so after the claim.
-pub fn check_slot(view: &dyn ChainView, reg: &Registration, slot: u64, hash: &[u8; 32]) -> Result<()> {
-    if slot < reg.claim_slot || slot > reg.claim_slot.saturating_add(reg.claim_window) {
-        return Err(MpcError::Refused("the session's slot is outside the request's claim window"));
-    }
-    if pqtlsn_sol_wire::slots::hash_of(&view.slot_hashes()?, slot) != Some(*hash) || *hash == [0; 32] {
-        return Err(MpcError::Refused("the session's slot hash is not the chain's"));
-    }
-    Ok(())
-}
-
-/// The slot a prover names for a session on request `account`: the newest `SlotHashes` entry at
-/// finalized commitment inside the claim window ([`check_slot`]). Right after the claim finalizes
-/// the newest entry can still be older than the claim, and every seat would refuse it; this waits,
-/// polling every `poll`, until the sysvar holds a slot at or after the claim. Refused when the
-/// account is not a claimed request, when the claim window is past before any entry falls in it,
-/// and when `timeout` elapses first.
-pub fn session_slot(view: &dyn ChainView, account: &[u8; 32], poll: Duration, timeout: Duration) -> Result<(u64, [u8; 32])> {
-    let start = Instant::now();
-    loop {
-        let reg = view
-            .account(account)?
-            .as_deref()
-            .and_then(Registration::read)
-            .filter(|r| r.state == request::CLAIMED)
-            .ok_or(MpcError::Refused("the context is not a claimed request account of the program"))?;
-        let window_end = reg.claim_slot.saturating_add(reg.claim_window);
-        let data = view.slot_hashes()?;
-        let mut entries = pqtlsn_sol_wire::slots::entries(&data).ok_or(MpcError::Malformed("SlotHashes"))?;
-        if let Some(e) = entries.find(|(s, _)| *s >= reg.claim_slot && *s <= window_end) {
-            return Ok(e);
-        }
-        if pqtlsn_sol_wire::slots::newest(&data).is_some_and(|(s, _)| s > window_end) {
-            return Err(MpcError::Refused("the request's claim window passed before the session could name a slot in it"));
-        }
-        if start.elapsed() >= timeout {
-            return Err(MpcError::Refused("no finalized slot at or after the claim within the timeout"));
-        }
-        std::thread::sleep(poll);
-    }
-}
-
-/// Wait until `account`, at finalized commitment, holds `digest` as its committed statement
+/// Wait until `account`, as the view reads it, holds `digest` as its committed statement
 /// digest (the state is then committed or later). Refused at once if another statement was
 /// committed, and when the deadline passes or `timeout` elapses first.
 pub fn wait_committed(view: &dyn ChainView, account: &[u8; 32], digest: &[u8; 32], poll: Duration, timeout: Duration) -> Result<Registration> {
@@ -256,11 +257,11 @@ pub fn wait_committed(view: &dyn ChainView, account: &[u8; 32], digest: &[u8; 32
             }
             return Ok(r);
         }
-        if r.state == request::EXPIRED || view.finalized_slot()? >= r.deadline_slot {
+        if r.state == request::EXPIRED || view.slot()? >= r.deadline_slot {
             return Err(MpcError::Refused("the request's deadline passed before the commitment"));
         }
         if start.elapsed() >= timeout {
-            return Err(MpcError::Refused("no finalized commitment within the timeout"));
+            return Err(MpcError::Refused("no commitment within the timeout"));
         }
         std::thread::sleep(poll);
     }
@@ -274,21 +275,20 @@ pub fn takes_releases(r: &Registration) -> bool {
     (request::COMMITTED..=request::NO_ANSWER).contains(&r.state) && !r.settled
 }
 
-/// How long a seat waits for a release it posted to show at finalized commitment before it posts
-/// the same signed release again (finality is about 32 slots, some 13 s).
+/// How long a seat waits for a release it posted to show in its view before it posts the same
+/// signed release again (finality is about 32 slots, some 13 s).
 pub const REPOST_AFTER: Duration = Duration::from_secs(20);
 
 /// Post seat `seat`'s release and post the same signed release again until the request account
-/// shows it at finalized commitment. A post that was confirmed on a fork the cluster then dropped
-/// never reaches the canonical chain; a post the RPC lost never lands at all; either way the seat
-/// has spent the leaf and journaled the signature, and only the finalized account says the release
-/// is there. A failed post is not final either (the first may have landed meanwhile, and the
-/// program refuses a second): what decides is the finalized account. Refused when the account
-/// shows the request released without this seat (the program takes no release after that), when
-/// the finalized slot is past `release_end` (the last slot a release can land), or after
-/// `timeout`; the last post's error, if any, is returned then.
+/// shows it in the view. A post that was confirmed on a fork the cluster then dropped never
+/// reaches the canonical chain; a post the RPC lost never lands at all; either way the seat has
+/// spent the leaf and journaled the signature, and only the account says the release is there. A
+/// failed post is not final either (the first may have landed meanwhile, and the program refuses a
+/// second): what decides is the account. Refused when the account shows the request settled or
+/// expired without this seat, when the view's slot is past `release_end` (the last slot a release
+/// can land), or after `timeout`; the last post's error, if any, is returned then.
 #[allow(clippy::too_many_arguments)]
-pub fn post_until_finalized(
+pub fn post_until_seen(
     view: &dyn ChainView,
     releaser: &dyn Releaser,
     request: &[u8; 32],
@@ -313,8 +313,8 @@ pub fn post_until_finalized(
             if !takes_releases(&r) {
                 return Err(MpcError::Refused("the request settled or expired without this seat's release"));
             }
-            if view.finalized_slot()? > release_end || start.elapsed() >= timeout {
-                return Err(last.unwrap_or(MpcError::Refused("the release did not finalize in its window")));
+            if view.slot()? > release_end || start.elapsed() >= timeout {
+                return Err(last.unwrap_or(MpcError::Refused("the release did not land in its window")));
             }
             if posted.elapsed() >= repost {
                 break;
@@ -340,21 +340,13 @@ pub struct FakeChain {
     pub poster: Mutex<[u8; 32]>,
     /// Post commitments without ever finalizing them (a confirmed-but-unfinalized commitment).
     pub never_finalize: Mutex<bool>,
-    /// `SlotHashes`, newest first.
-    pub slot_hashes: Mutex<Vec<(u64, [u8; 32])>>,
+    /// What [`ChainView::reads`] reports; `None`: finalized, from two agreeing sources.
+    pub reads: Mutex<Option<Reads>>,
     /// The releases posted: `(request, seat, share, signature)`.
     pub releases: Mutex<Vec<([u8; 32], u8, [u8; 32], Vec<u8>)>>,
 }
 
 impl FakeChain {
-    /// The hash of `slot` (a function of it, for tests), entered in `SlotHashes` as its newest.
-    pub fn add_slot(&self, slot: u64) -> [u8; 32] {
-        use pqtlsn_sol_wire::Keccak;
-        let h = pqtlsn_crypto::keccak::Keccak256.hashv(&[b"fake slot", &slot.to_le_bytes()]);
-        self.slot_hashes.lock().unwrap().insert(0, (slot, h));
-        h
-    }
-
     /// A claimed request account at `address` for the request template of digest `template`
     /// (claimed at slot 0, its claim window up to the deadline).
     pub fn register(&self, address: [u8; 32], submitter: [u8; 32], deadline_slot: u64, template: [u8; 32]) {
@@ -431,18 +423,12 @@ impl ChainView for FakeChain {
         Ok(self.accounts.lock().unwrap().get(address).cloned())
     }
 
-    fn finalized_slot(&self) -> Result<u64> {
+    fn slot(&self) -> Result<u64> {
         Ok(*self.slot.lock().unwrap())
     }
 
-    fn slot_hashes(&self) -> Result<Vec<u8>> {
-        let e = self.slot_hashes.lock().unwrap();
-        let mut d = (e.len() as u64).to_le_bytes().to_vec();
-        for (s, h) in e.iter() {
-            d.extend_from_slice(&s.to_le_bytes());
-            d.extend_from_slice(h);
-        }
-        Ok(d)
+    fn reads(&self) -> Reads {
+        self.reads.lock().unwrap().unwrap_or(Reads { finalized: true, sources: 2 })
     }
 }
 
@@ -595,14 +581,16 @@ impl Endpoint {
     }
 }
 
-/// A [`ChainView`] over validators' JSON-RPC (`getAccountInfo` and `getSlot` at `finalized`): at
-/// least two distinct [`Endpoint`]s the seat's operator chooses, every account read the same from
-/// all of them, so one lying or intercepted RPC cannot make a seat sign and journal a release for
-/// a commitment that is not the chain's (sol-review-3 L1; plan attack A9). Account addresses are
-/// base58, account data base64, both decoded here.
+/// A [`ChainView`] over validators' JSON-RPC (`getAccountInfo` and `getSlot` at the view's
+/// [`Commitment`]): the distinct [`Endpoint`]s the seat's operator chooses, every account read the
+/// same from all of them, so with two or more one lying or intercepted RPC cannot make a seat sign
+/// and journal a release for a commitment that is not the chain's (sol-review-3 L1; plan attack
+/// A9). Whether one endpoint, or `confirmed`, suffices is the session's quorum's question
+/// ([`reads_suffice`]). Account addresses are base58, account data base64, both decoded here.
 pub struct RpcChain {
     pub cluster: Cluster,
     endpoints: Vec<Endpoint>,
+    commitment: Commitment,
     /// Set once the endpoints agreed that their cluster's genesis hash is [`Cluster::genesis`].
     genesis_checked: OnceLock<()>,
 }
@@ -612,17 +600,17 @@ pub struct RpcChain {
 pub const AGREE_TRIES: usize = 6;
 
 impl RpcChain {
-    /// At least two endpoints ([`Endpoint::parse`]) on distinct hosts: two paths or ports of one
-    /// host, or `127.0.0.1` and `localhost`, are one source, and one source is what the second
+    /// Endpoints ([`Endpoint::parse`]) on distinct hosts, at least one: two paths or ports of one
+    /// host, or `127.0.0.1` and `localhost`, are one source, and one source is what a second
     /// endpoint is there to check. (Two names of one machine are not detected; the operator names
     /// independent providers.) Before the first read, the endpoints must agree that their cluster
     /// is the one `cluster.genesis` names.
-    pub fn new(cluster: Cluster, endpoints: &[&str]) -> Result<Self> {
+    pub fn new(cluster: Cluster, endpoints: &[&str], commitment: Commitment) -> Result<Self> {
         let endpoints = endpoints.iter().map(|e| Endpoint::parse(e.trim())).collect::<Result<Vec<_>>>()?;
-        if endpoints.len() < 2 || (1..endpoints.len()).any(|i| endpoints[..i].iter().any(|e| e.host() == endpoints[i].host())) {
-            return Err(MpcError::Refused("a seat reads the chain from at least two RPC endpoints on distinct hosts"));
+        if endpoints.is_empty() || (1..endpoints.len()).any(|i| endpoints[..i].iter().any(|e| e.host() == endpoints[i].host())) {
+            return Err(MpcError::Refused("a seat reads the chain from RPC endpoints on distinct hosts"));
         }
-        Ok(Self { cluster, endpoints, genesis_checked: OnceLock::new() })
+        Ok(Self { cluster, endpoints, commitment, genesis_checked: OnceLock::new() })
     }
 
     /// The endpoints serve the cluster this view was made for: checked once, before any read.
@@ -653,38 +641,8 @@ impl RpcChain {
                 std::thread::sleep(Duration::from_millis(400));
             }
         }
-        Err(MpcError::Refused("the RPC endpoints disagree about the finalized chain"))
+        Err(MpcError::Refused("the RPC endpoints disagree about the chain"))
     }
-}
-
-/// `SlotHashes` data with the entries every one of `all` holds, newest first; `None` if one is
-/// malformed, they share no slot, or two give one slot different hashes.
-fn common_slot_hashes(all: &[Vec<u8>]) -> Option<Vec<u8>> {
-    use pqtlsn_sol_wire::slots::entries;
-    let first: Vec<(u64, [u8; 32])> = entries(all.first()?)?.collect();
-    let mut keep = Vec::new();
-    for (slot, hash) in first {
-        let mut everywhere = true;
-        for other in &all[1..] {
-            match entries(other)?.find(|(s, _)| *s == slot) {
-                Some((_, h)) if h != hash => return None,
-                Some(_) => {}
-                None => everywhere = false,
-            }
-        }
-        if everywhere {
-            keep.push((slot, hash));
-        }
-    }
-    if keep.is_empty() {
-        return None;
-    }
-    let mut out = (keep.len() as u64).to_le_bytes().to_vec();
-    for (slot, hash) in keep {
-        out.extend_from_slice(&slot.to_le_bytes());
-        out.extend_from_slice(&hash);
-    }
-    Some(out)
 }
 
 fn dechunk(mut b: &str) -> Option<String> {
@@ -712,16 +670,13 @@ fn json_field<'a>(json: &'a str, key: &str) -> Option<&'a str> {
     Some(&rest[..end])
 }
 
-/// `Sysvar1111111111111111111111111111111111111`, the owner of every sysvar account.
-const SYSVAR_OWNER: [u8; 32] =
-    [6, 167, 213, 23, 24, 117, 247, 41, 199, 61, 147, 64, 143, 33, 97, 32, 6, 126, 216, 140, 118, 224, 140, 40, 127, 193, 148, 96, 0, 0, 0, 0];
-
 impl Endpoint {
-    /// The data of `address` at finalized commitment if it exists and `owner` owns it.
-    fn owned_by(&self, address: &[u8; 32], owner: &[u8; 32]) -> Result<Option<Vec<u8>>> {
+    /// The data of `address` at `commitment` if it exists and `owner` owns it.
+    fn owned_by(&self, address: &[u8; 32], owner: &[u8; 32], commitment: Commitment) -> Result<Option<Vec<u8>>> {
         let body = format!(
-            r#"{{"jsonrpc":"2.0","id":1,"method":"getAccountInfo","params":["{}",{{"encoding":"base64","commitment":"finalized"}}]}}"#,
-            base58(address)
+            r#"{{"jsonrpc":"2.0","id":1,"method":"getAccountInfo","params":["{}",{{"encoding":"base64","commitment":"{}"}}]}}"#,
+            base58(address),
+            commitment.rpc()
         );
         let resp = self.call(&body)?;
         if resp.contains(r#""value":null"#) {
@@ -737,8 +692,8 @@ impl Endpoint {
         base64_decode(&resp[i..i + end]).map(Some).ok_or(MpcError::Malformed("validator RPC base64"))
     }
 
-    fn finalized_slot(&self) -> Result<u64> {
-        let resp = self.call(r#"{"jsonrpc":"2.0","id":1,"method":"getSlot","params":[{"commitment":"finalized"}]}"#)?;
+    fn slot(&self, commitment: Commitment) -> Result<u64> {
+        let resp = self.call(&format!(r#"{{"jsonrpc":"2.0","id":1,"method":"getSlot","params":[{{"commitment":"{}"}}]}}"#, commitment.rpc()))?;
         json_field(&resp, "result").and_then(|s| s.parse().ok()).ok_or(MpcError::Malformed("validator RPC slot"))
     }
 
@@ -752,7 +707,7 @@ impl RpcChain {
     /// The genesis hash every endpoint reports (`getGenesisHash`), for an operator that names only
     /// the endpoints. A seat that must not trust its RPCs for the cluster pins it instead.
     pub fn genesis_hash(endpoints: &[&str]) -> Result<[u8; 32]> {
-        Self::new(Cluster::default(), endpoints)?.agree(Endpoint::genesis_hash)
+        Self::new(Cluster::default(), endpoints, Commitment::Finalized)?.agree(Endpoint::genesis_hash)
     }
 }
 
@@ -763,28 +718,23 @@ impl ChainView for RpcChain {
 
     fn account(&self, address: &[u8; 32]) -> Result<Option<Vec<u8>>> {
         self.on_cluster()?;
-        self.agree(|e| e.owned_by(address, &self.cluster.program_id))
+        self.agree(|e| e.owned_by(address, &self.cluster.program_id, self.commitment))
     }
 
-    fn slot_hashes(&self) -> Result<Vec<u8>> {
-        self.on_cluster()?;
-        // The newest entries move with each slot; what is read from them (one slot's hash) must
-        // be the same everywhere, so the endpoints agree on the hashes of the slots they share.
-        let all = self.endpoints.iter().map(|e| e.owned_by(&pqtlsn_sol_wire::slots::ID, &SYSVAR_OWNER)).collect::<Result<Vec<_>>>()?;
-        let all: Vec<Vec<u8>> = all.into_iter().map(|d| d.ok_or(MpcError::Malformed("validator RPC: no SlotHashes"))).collect::<Result<_>>()?;
-        common_slot_hashes(&all).ok_or(MpcError::Refused("the RPC endpoints disagree about a slot's hash"))
-    }
-
-    /// The lowest finalized slot the endpoints report.
-    fn finalized_slot(&self) -> Result<u64> {
+    /// The lowest slot the endpoints report at the view's commitment.
+    fn slot(&self) -> Result<u64> {
         self.on_cluster()?;
         self.endpoints
             .iter()
-            .map(Endpoint::finalized_slot)
+            .map(|e| e.slot(self.commitment))
             .collect::<Result<Vec<_>>>()?
             .into_iter()
             .min()
             .ok_or(MpcError::Protocol("no RPC endpoint"))
+    }
+
+    fn reads(&self) -> Reads {
+        Reads { finalized: self.commitment == Commitment::Finalized, sources: self.endpoints.len() }
     }
 }
 
@@ -858,10 +808,9 @@ fn base64_decode(s: &str) -> Option<Vec<u8>> {
 mod tests {
     use super::*;
 
-    /// sol-review-3 L1: plain HTTP only to this host, at least two distinct endpoints, and the
-    /// slot hashes the endpoints share must agree.
+    /// sol-review-3 L1: plain HTTP only to this host, and endpoints on distinct hosts.
     #[test]
-    fn rpc_endpoints_are_loopback_or_https_and_at_least_two() {
+    fn rpc_endpoints_are_loopback_or_https_on_distinct_hosts() {
         assert_eq!(Endpoint::parse("127.0.0.1:8899").unwrap(), Endpoint::Loopback("127.0.0.1:8899".into()));
         assert_eq!(Endpoint::parse("http://localhost:8899/").unwrap(), Endpoint::Loopback("localhost:8899".into()));
         assert_eq!(
@@ -870,25 +819,34 @@ mod tests {
         );
         assert!(Endpoint::parse("10.0.0.5:8899").is_err(), "plain HTTP off this host");
         assert!(Endpoint::parse("http://rpc.example.com:8899").is_err());
-        let c = Cluster::default();
-        assert!(RpcChain::new(c, &["127.0.0.1:8899"]).is_err(), "one source");
-        assert!(RpcChain::new(c, &["127.0.0.1:8899", "127.0.0.1:8899"]).is_err(), "the same source twice");
-        assert!(RpcChain::new(c, &["127.0.0.1:8899", "localhost:8900"]).is_err(), "two loopback validators: one host");
-        assert!(RpcChain::new(c, &["https://rpc.example.com/a", "https://RPC.example.com:8443/b"]).is_err(), "one host, two paths");
-        assert!(RpcChain::new(c, &["127.0.0.1:8899", "https://rpc.example.com"]).is_ok());
-        assert!(RpcChain::new(c, &["https://rpc.example.com", "https://rpc.example.org"]).is_ok());
-        let sh = |e: &[(u64, u8)]| {
-            let mut d = (e.len() as u64).to_le_bytes().to_vec();
-            for (s, h) in e {
-                d.extend_from_slice(&s.to_le_bytes());
-                d.extend_from_slice(&[*h; 32]);
-            }
-            d
-        };
-        let common = common_slot_hashes(&[sh(&[(12, 3), (11, 2), (10, 1)]), sh(&[(11, 2), (10, 1), (9, 0)])]).unwrap();
-        assert_eq!(common, sh(&[(11, 2), (10, 1)]));
-        assert_eq!(common_slot_hashes(&[sh(&[(11, 2), (10, 1)]), sh(&[(11, 7), (10, 1)])]), None, "a slot with two hashes");
-        assert_eq!(common_slot_hashes(&[sh(&[(11, 2)]), sh(&[(10, 1)])]), None, "nothing shared");
+        let (c, f) = (Cluster::default(), Commitment::Finalized);
+        assert!(RpcChain::new(c, &[], f).is_err(), "no source");
+        assert_eq!(RpcChain::new(c, &["127.0.0.1:8899"], Commitment::Confirmed).unwrap().reads(), Reads { finalized: false, sources: 1 });
+        assert!(RpcChain::new(c, &["127.0.0.1:8899", "127.0.0.1:8899"], f).is_err(), "the same source twice");
+        assert!(RpcChain::new(c, &["127.0.0.1:8899", "localhost:8900"], f).is_err(), "two loopback validators: one host");
+        assert!(RpcChain::new(c, &["https://rpc.example.com/a", "https://RPC.example.com:8443/b"], f).is_err(), "one host, two paths");
+        assert_eq!(RpcChain::new(c, &["127.0.0.1:8899", "https://rpc.example.com"], f).unwrap().reads(), Reads { finalized: true, sources: 2 });
+        assert!(RpcChain::new(c, &["https://rpc.example.com", "https://rpc.example.org"], f).is_ok());
+    }
+
+    /// Design D7 as approved: a two-party seat and a seat of a `t = n` set may read at confirmed
+    /// from one endpoint; a seat of a `t < n` set needs finalized reads from two agreeing sources.
+    #[test]
+    fn a_view_suffices_for_two_parties_and_t_equal_n_and_t_below_n_needs_finality_and_two_sources() {
+        let weak = Reads { finalized: false, sources: 1 };
+        let one = Reads { finalized: true, sources: 1 };
+        let unfinalized = Reads { finalized: false, sources: 3 };
+        let strong = Reads { finalized: true, sources: 2 };
+        for (n, t) in [(1, 1), (2, 2), (3, 3), (4, 4)] {
+            assert!(reads_suffice(n, t, weak).is_ok(), "{t}-of-{n}");
+        }
+        for (n, t) in [(3, 2), (4, 3)] {
+            assert!(
+                reads_suffice(n, t, weak).is_err() && reads_suffice(n, t, one).is_err() && reads_suffice(n, t, unfinalized).is_err(),
+                "{t}-of-{n}"
+            );
+            assert!(reads_suffice(n, t, strong).is_ok(), "{t}-of-{n}");
+        }
     }
 
     /// Validators on loopback answering `getGenesisHash` with `genesis`, `getSlot` with 100 and
@@ -933,20 +891,21 @@ mod tests {
         let view = |genesis: [u8; 32]| RpcChain {
             cluster: Cluster { program_id: [1; 32], genesis },
             endpoints: vec![Endpoint::Loopback(a.clone()), Endpoint::Loopback(b.clone())],
+            commitment: Commitment::Finalized,
             genesis_checked: OnceLock::new(),
         };
         let ours = view([3; 32]);
-        assert_eq!(ours.finalized_slot().unwrap(), 100);
+        assert_eq!(ours.slot().unwrap(), 100);
         assert_eq!(ours.account(&[2; 32]).unwrap(), None);
         let other = view([4; 32]);
-        assert!(other.finalized_slot().is_err() && other.account(&[2; 32]).is_err() && other.slot_hashes().is_err());
+        assert!(other.slot().is_err() && other.account(&[2; 32]).is_err());
     }
 
-    /// A seat's release that the chain does not show at finalized commitment (confirmed on a
-    /// dropped fork, or lost) is posted again, the same signature, until it does; a release that
-    /// never finalizes is not taken for posted once its window closes.
+    /// A seat's release that the view does not show (confirmed on a dropped fork, or lost) is
+    /// posted again, the same signature, until it does; a release that never lands is not taken
+    /// for posted once its window closes.
     #[test]
-    fn a_release_is_posted_again_until_it_is_finalized() {
+    fn a_release_is_posted_again_until_it_is_seen() {
         struct Lossy<'a> {
             chain: &'a FakeChain,
             drop_first: usize,
@@ -981,18 +940,18 @@ mod tests {
         let sig = key.sign(3, &rel.digest(&pqtlsn_crypto::keccak::Keccak256), &[3; 20]).unwrap();
         let fast = Duration::from_millis(1);
         let lossy = Lossy { chain: &chain, drop_first: 2, posts: Mutex::new(Vec::new()) };
-        post_until_finalized(&chain, &lossy, &acct, 0, &[5; 32], &sig, 1_000, fast, Duration::from_millis(5), Duration::from_secs(10)).unwrap();
+        post_until_seen(&chain, &lossy, &acct, 0, &[5; 32], &sig, 1_000, fast, Duration::from_millis(5), Duration::from_secs(10)).unwrap();
         let posts = lossy.posts.lock().unwrap();
-        assert_eq!(posts.len(), 3, "posted until the finalized account showed it");
+        assert_eq!(posts.len(), 3, "posted until the account showed it");
         assert!(posts.iter().all(|p| *p == sig), "the same journaled signature each time");
-        // Never lands: refused once the finalized slot is past the release window.
+        // Never lands: refused once the view's slot is past the release window.
         let chain = FakeChain::default();
         chain.add_seat_set([9; 32], &[([8; 32], key.public_key())]);
         chain.register(acct, sub, 1_000, [0; 32]);
         assert!(chain.post_commitment(&acct, &sub, &[7; 32], &[4; 32], 1, &[0; 32]));
         *chain.slot.lock().unwrap() = 1_001;
         let never = Lossy { chain: &chain, drop_first: usize::MAX, posts: Mutex::new(Vec::new()) };
-        assert!(post_until_finalized(&chain, &never, &acct, 0, &[5; 32], &sig, 1_000, fast, fast, Duration::from_secs(10)).is_err());
+        assert!(post_until_seen(&chain, &never, &acct, 0, &[5; 32], &sig, 1_000, fast, fast, Duration::from_secs(10)).is_err());
     }
 
     #[test]
@@ -1002,70 +961,10 @@ mod tests {
         let token22 = base58_decode("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb").unwrap();
         assert_eq!(token22.len(), 32);
         assert_eq!(base58(&token22), "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb");
-        assert_eq!(base58(&SYSVAR_OWNER), "Sysvar1111111111111111111111111111111111111");
-        assert_eq!(base58(&pqtlsn_sol_wire::slots::ID), "SysvarS1otHashes111111111111111111111111111");
         assert_eq!(base64_decode("aGVsbG8gd29ybGQ=").unwrap(), b"hello world");
         assert_eq!(base64_decode("YWI=").unwrap(), b"ab");
         assert_eq!(json_field(r#"{"result":12345,"id":1}"#, "result"), Some("12345"));
         assert_eq!(dechunk("5\r\nhello\r\n0\r\n\r\n").as_deref(), Some("hello"));
-    }
-
-    /// The session's slot: in the claim window and in `SlotHashes` with its hash, or refused.
-    #[test]
-    fn the_session_slot_is_after_the_claim_and_the_chains() {
-        let chain = FakeChain::default();
-        chain.register([1; 32], [2; 32], 200, [0; 32]);
-        let mut b = chain.accounts.lock().unwrap().get(&[1; 32]).unwrap().clone();
-        b[request::CLAIM_SLOT..request::CLAIM_SLOT + 8].copy_from_slice(&50u64.to_le_bytes());
-        b[request::CLAIM_WINDOW..request::CLAIM_WINDOW + 8].copy_from_slice(&100u64.to_le_bytes());
-        let reg = Registration::read(&b).unwrap();
-        let (h49, h60, h151) = (chain.add_slot(49), chain.add_slot(60), chain.add_slot(151));
-        assert!(check_slot(&chain, &reg, 60, &h60).is_ok());
-        assert!(check_slot(&chain, &reg, 49, &h49).is_err(), "before the claim (a session run earlier)");
-        assert!(check_slot(&chain, &reg, 151, &h151).is_err(), "after the claim window");
-        assert!(check_slot(&chain, &reg, 60, &h49).is_err(), "another slot's hash");
-        assert!(check_slot(&chain, &reg, 61, &[0; 32]).is_err(), "a slot the chain does not hold");
-    }
-
-    /// The live run's race: a prover started the moment the claim finalized found only slots older
-    /// than the claim in `SlotHashes`. It waits for one in the claim window, names the newest
-    /// there, and is refused once the window is past or the timeout elapses.
-    #[test]
-    fn the_prover_names_a_slot_only_once_the_chain_holds_one_after_the_claim() {
-        let chain = std::sync::Arc::new(FakeChain::default());
-        chain.register([1; 32], [2; 32], 400, [0; 32]);
-        {
-            let mut accounts = chain.accounts.lock().unwrap();
-            let b = accounts.get_mut(&[1; 32]).unwrap();
-            b[request::CLAIM_SLOT..request::CLAIM_SLOT + 8].copy_from_slice(&50u64.to_le_bytes());
-            b[request::CLAIM_WINDOW..request::CLAIM_WINDOW + 8].copy_from_slice(&100u64.to_le_bytes());
-        }
-        let reg = Registration::read(&chain.account(&[1; 32]).unwrap().unwrap()).unwrap();
-        chain.add_slot(48);
-        let h49 = chain.add_slot(49);
-        let (poll, short) = (Duration::from_millis(1), Duration::from_millis(30));
-        // What the prover named before: the newest entry, older than the claim; every seat refuses it.
-        assert!(check_slot(&*chain, &reg, 49, &h49).is_err());
-        assert!(session_slot(&*chain, &[1; 32], poll, short).is_err(), "nothing after the claim yet");
-        let feeder = {
-            let chain = chain.clone();
-            std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(50));
-                chain.add_slot(50)
-            })
-        };
-        let (slot, hash) = session_slot(&*chain, &[1; 32], poll, Duration::from_secs(10)).unwrap();
-        assert_eq!((slot, hash), (50, feeder.join().unwrap()), "the claim's own slot, once the sysvar holds it");
-        assert!(check_slot(&*chain, &reg, slot, &hash).is_ok(), "a slot every seat accepts");
-        let h120 = chain.add_slot(120);
-        assert_eq!(session_slot(&*chain, &[1; 32], poll, short).unwrap(), (120, h120), "the newest in the window");
-        chain.add_slot(151);
-        assert_eq!(session_slot(&*chain, &[1; 32], poll, short).unwrap(), (120, h120), "not one past the window");
-        chain.slot_hashes.lock().unwrap().retain(|(s, _)| *s > 150);
-        assert!(session_slot(&*chain, &[1; 32], poll, short).is_err(), "the window is past");
-        chain.accounts.lock().unwrap().get_mut(&[1; 32]).unwrap()[request::STATE] = request::COMMITTED;
-        chain.add_slot(60);
-        assert!(session_slot(&*chain, &[1; 32], poll, short).is_err(), "not a claimed request");
     }
 
     /// The digest a seat computes of the request it checked is the one the program recomputes from

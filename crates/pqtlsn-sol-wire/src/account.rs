@@ -91,7 +91,7 @@ pub mod seats {
 /// outcome can be reached only by that party deviating; every other outcome returns each amount to
 /// whoever posted it (see the states below).
 pub mod request {
-    pub const MAGIC: [u8; 8] = *b"PQSLREQ4";
+    pub const MAGIC: [u8; 8] = *b"PQSLREQ5";
 
     /// Mode B: any prover may claim the request by posting the bond.
     pub const MODE_POOL: u8 = 0;

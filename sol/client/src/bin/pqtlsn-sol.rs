@@ -611,16 +611,7 @@ fn demo(a: &Args) -> Res<()> {
     };
     // The requester is its own prover: the request is claimed by it at creation.
     c.send("create_request", &[c.ix.create_request(me, me, tok, set, &terms)], "finalized")?;
-    let claim_slot = c.rpc.clock()?.0;
     let req = c.ix.pdas.request(&me, nonce);
-    // The session is dated by a slot at or after the claim, as `SlotHashes` holds it.
-    let (dated, dated_hash) = loop {
-        let sh = c.rpc.account(&Address::new_from_array(pqtlsn_sol_wire::slots::ID))?.ok_or("SlotHashes")?.1;
-        match pqtlsn_sol_wire::slots::newest(&sh) {
-            Some((s, h)) if s >= claim_slot => break (s, h),
-            _ => std::thread::sleep(std::time::Duration::from_millis(400)),
-        }
-    };
     let mut body = String::from("{\"meta\":{\"note\":\"");
     while body.len() + 60 < size {
         body.push_str("filler ");
@@ -644,8 +635,6 @@ fn demo(a: &Args) -> Res<()> {
         seats: 3,
         threshold: 2,
         time_unix: unix as u64,
-        slot: dated,
-        slot_hash: dated_hash,
     };
     let s = canned::session(&ctx, sats, [nonce as u8; 32], canned::records(&spec, &sats));
     // The seats release only at finalized commitment: wait for it as they would.

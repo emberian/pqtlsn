@@ -41,8 +41,7 @@ pub mod err {
     // 17 retired (a configuration).
     pub const WINDOW: u32 = 18;
     pub const SEAT_EXPIRED: u32 = 19;
-    /// The statement's slot is not in `SlotHashes` with its hash, or is outside the claim window.
-    pub const SLOT: u32 = 20;
+    // 20 retired (the statement's slot, design D7).
     /// The pad and salt posted at `Commit` do not open the statement's pad commitment.
     pub const PAD: u32 = 21;
     /// The account to close is still referred to (a seat set with unsettled requests, or fees
@@ -417,7 +416,7 @@ fn create_request(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResul
     if query.validate().is_err() {
         return Err(e(err::QUERY));
     }
-    let (slot, unix) = chain::clock()?;
+    let (slot, _) = chain::clock()?;
     if c.deadline_slot <= slot {
         return Err(e(err::DEADLINE));
     }
@@ -457,7 +456,6 @@ fn create_request(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResul
         wr(&mut r, rq::SUBMITTER, requester.address().as_ref())?;
         wr(&mut r, rq::CLAIM_SLOT, &slot.to_le_bytes())?;
         wr(&mut r, rq::CLAIM_WINDOW, &(c.deadline_slot - slot).to_le_bytes())?;
-        wr(&mut r, tail::CLAIM_UNIX, &unix.to_le_bytes())?;
     } else {
         r[rq::STATE] = rq::OPEN;
         wr(&mut r, rq::CLAIM_WINDOW, &c.claim_window.to_le_bytes())?;
@@ -496,7 +494,7 @@ fn claim(id: &Address, a: &mut [AccountView], _d: &[u8]) -> ProgramResult {
     signer(prover)?;
     load_request(id, req)?;
     let dec = chain::dregg_decimals(mint)?;
-    let (slot, unix) = chain::clock()?;
+    let (slot, _) = chain::clock()?;
     let bond = {
         let r = req.try_borrow()?;
         if r[rq::STATE] != rq::OPEN {
@@ -510,8 +508,7 @@ fn claim(id: &Address, a: &mut [AccountView], _d: &[u8]) -> ProgramResult {
     let mut r = req.try_borrow_mut()?;
     r[rq::STATE] = rq::CLAIMED;
     wr(&mut r, rq::SUBMITTER, prover.address().as_ref())?;
-    wr(&mut r, rq::CLAIM_SLOT, &slot.to_le_bytes())?;
-    wr(&mut r, tail::CLAIM_UNIX, &unix.to_le_bytes())
+    wr(&mut r, rq::CLAIM_SLOT, &slot.to_le_bytes())
 }
 
 fn check_escrow(id: &Address, req: &AccountView, r: &[u8], escrow: &AccountView) -> ProgramResult {
@@ -527,7 +524,7 @@ fn check_escrow_at(id: &Address, req: &Address, r: &[u8], escrow: &AccountView) 
 }
 
 /// The statement as the request demands it (Mode C, chain-ordered release).
-fn check_statement(id: &Address, req: &AccountView, r: &[u8], set: &[u8], s: &Statement, unix: i64, claim_unix: i64) -> ProgramResult {
+fn check_statement(id: &Address, req: &AccountView, r: &[u8], set: &[u8], s: &Statement, unix: i64) -> ProgramResult {
     let bad = || e(err::STATEMENT);
     s.check_chain_profile(id.as_array(), &arr(set, st::GENESIS)?).map_err(|_| bad())?;
     if s.request_account != *req.address().as_array()
@@ -550,21 +547,19 @@ fn check_statement(id: &Address, req: &AccountView, r: &[u8], set: &[u8], s: &St
         return Err(e(err::ENGINE));
     }
     let t = i64::try_from(s.time_unix).map_err(|_| bad())?;
-    // The session ran after the claim (allowing clock skew) and recently.
-    if t + STATEMENT_SKEW < claim_unix || (unix - t).abs() > STATEMENT_SKEW {
+    // The session ran recently. When it ran relative to the claim is not bound (design D7): a
+    // prover choosing its moment, or running again, forges nothing.
+    if (unix - t).abs() > STATEMENT_SKEW {
         return Err(e(err::STALE));
     }
     Ok(())
 }
 
 fn commit(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
-    let [submitter, req, set, slot_hashes] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
+    let [submitter, req, set] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
     signer(submitter)?;
     load_request(id, req)?;
     check(set, id, st::LEN, &st::MAGIC)?;
-    if *slot_hashes.address().as_array() != pqtlsn_sol_wire::slots::ID {
-        return Err(e(err::SLOT));
-    }
     if d.len() != STATEMENT_LEN + 36 + 64 {
         return Err(BAD);
     }
@@ -598,17 +593,7 @@ fn commit(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
             return Err(STATE);
         }
         before_deadline(&r, slot)?;
-        let claim_unix = i64::from_le_bytes(arr(&r, tail::CLAIM_UNIX)?);
-        check_statement(id, req, &r, &set.try_borrow()?, &s, unix, claim_unix)?;
-        // The session began after a slot at or after the claim, inside the claim window: the
-        // statement's slot hash is the chain's (seats checked the same on their own validators).
-        let claim = rd_u64(&r, rq::CLAIM_SLOT)?;
-        if s.slot < claim
-            || s.slot > claim.saturating_add(rd_u64(&r, rq::CLAIM_WINDOW)?)
-            || pqtlsn_sol_wire::slots::hash_of(&slot_hashes.try_borrow()?, s.slot) != Some(s.slot_hash)
-        {
-            return Err(e(err::SLOT));
-        }
+        check_statement(id, req, &r, &set.try_borrow()?, &s, unix)?;
     }
     let digest = s.digest(&SolKeccak);
     let mut r = req.try_borrow_mut()?;
@@ -959,7 +944,6 @@ fn settle(id: &Address, a: &mut [AccountView], _d: &[u8]) -> ProgramResult {
             r[rq::STATE] = rq::OPEN;
             wr(&mut r, rq::SUBMITTER, &[0; 32])?;
             wr(&mut r, rq::CLAIM_SLOT, &0u64.to_le_bytes())?;
-            wr(&mut r, tail::CLAIM_UNIX, &0i64.to_le_bytes())?;
         } else {
             if expired != 0 {
                 state = rq::EXPIRED;

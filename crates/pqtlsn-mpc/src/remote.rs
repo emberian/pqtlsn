@@ -68,10 +68,10 @@ fn decode_request(b: &[u8]) -> Result<(Vec<u8>, Vec<Range<usize>>)> {
 }
 
 /// Version of the configuration bytes in a hello ([`encode_config`]).
-pub const CONFIG_VERSION: u8 = 6;
+pub const CONFIG_VERSION: u8 = 7;
 
 /// Length of [`encode_config`]'s output.
-pub const CONFIG_LEN: usize = 90;
+pub const CONFIG_LEN: usize = 50;
 
 /// The configuration as the prover sends it in a hello: every field of [`Config`], each of which
 /// the two sides must agree on. The session id hashes these bytes, so a byte changed on the way
@@ -88,7 +88,6 @@ pub const CONFIG_LEN: usize = 90;
 /// 46      wire seat (0: the prover holds the connection)
 /// 47, 48  seats, threshold (1, 1: Mode::TwoParty)
 /// 49      release (ReleaseOrder: 0 relayed, 1 chain-ordered)
-/// 50..58  chain slot (u64 LE)   58..90 its hash (zero unless chain-ordered)
 /// ```
 #[must_use]
 pub fn encode_config(cfg: &Config) -> Vec<u8> {
@@ -110,8 +109,6 @@ pub fn encode_config(cfg: &Config) -> Vec<u8> {
     v.push(small(cfg.mode.seats()));
     v.push(small(cfg.mode.threshold()));
     v.push(cfg.release as u8);
-    v.extend_from_slice(&cfg.chain_slot.to_le_bytes());
-    v.extend_from_slice(&cfg.chain_slot_hash);
     v
 }
 
@@ -151,8 +148,6 @@ pub(crate) fn decode_config(b: &[u8]) -> std::result::Result<Config, &'static [u
     cfg.request_split = RequestSplit::from_id(b[45]).ok_or(bad)?;
     cfg.wire_seat = (b[46] != 0).then_some(usize::from(b[46]));
     cfg.release = crate::quorum::ReleaseOrder::from_byte(b[49]).ok_or(bad)?;
-    cfg.chain_slot = u64::from_le_bytes(b[50..58].try_into().unwrap());
-    cfg.chain_slot_hash = b[58..90].try_into().unwrap();
     Ok(cfg)
 }
 
@@ -181,8 +176,8 @@ const REFUSALS: &[(&[u8], &str)] = &[
     (b"busy", "the notary is at its session cap or memory budget"),
     (b"chain order not served", "the notary does not watch a chain, so it cannot release in chain order"),
     (
-        b"slot not after the claim",
-        "the session's slot is not a finalized slot inside the request's claim window, with its hash, on the chain the notary watches",
+        b"chain view too weak",
+        "the notary reads the chain from one endpoint or at confirmed commitment, which a seat of a set with t < n may not rest a release on",
     ),
     (
         b"request not open",
@@ -688,11 +683,12 @@ pub(crate) fn check_hello(
         return Err(b"prover not served");
     }
     // Chain-ordered release: the session's request account is claimed and before its deadline,
-    // on the chain this seat watches, before anything is allocated (A5).
+    // on the chain this seat watches, and the seat's view suffices for this quorum (for t < n:
+    // finalized, two agreeing endpoints), before anything is allocated (A5, design D7).
     if cfg.release == crate::quorum::ReleaseOrder::ChainOrdered {
         let chain = notary.limits.chain.as_ref().ok_or(&b"chain order not served"[..])?;
+        crate::chain::reads_suffice(cfg.mode.seats(), cfg.mode.threshold(), chain.view.reads()).map_err(|_| &b"chain view too weak"[..])?;
         let reg = crate::chain::check_registered(&*chain.view, &cfg.context).map_err(|_| &b"request not open"[..])?;
-        crate::chain::check_slot(&*chain.view, &reg, cfg.chain_slot, &cfg.chain_slot_hash).map_err(|_| &b"slot not after the claim"[..])?;
         // The request's seat set lists this seat's key and owner at its index, checked before any
         // work rather than at release (sol-review-3 L7; F7).
         let pk = notary.identity.jorts_public_key().ok_or(&b"seat not in the request's set"[..])?;
@@ -940,25 +936,10 @@ mod tests {
 
     /// Every field of the configuration, as one value of the comparable tuple.
     fn fields(c: &Config) -> String {
-        let Config {
-            group,
-            suite,
-            mode,
-            engine,
-            seal_links,
-            max_request_len,
-            keygen,
-            context,
-            rho,
-            key_exchange,
-            request_split,
-            wire_seat,
-            release,
-            chain_slot,
-            chain_slot_hash,
-        } = c;
+        let Config { group, suite, mode, engine, seal_links, max_request_len, keygen, context, rho, key_exchange, request_split, wire_seat, release } =
+            c;
         format!(
-            "{group:?} {suite:?} {mode:?} {engine:?} {seal_links} {max_request_len} {keygen:?} {context:?} {rho} {key_exchange:?} {request_split:?} {wire_seat:?} {release:?} {chain_slot} {chain_slot_hash:?}"
+            "{group:?} {suite:?} {mode:?} {engine:?} {seal_links} {max_request_len} {keygen:?} {context:?} {rho} {key_exchange:?} {request_split:?} {wire_seat:?} {release:?}"
         )
     }
 
@@ -988,8 +969,6 @@ mod tests {
             with(&|c| c.request_split = RequestSplit::KeyUpdate { ask_server: true }),
             with(&|c| c.wire_seat = Some(1)),
             with(&|c| c.release = crate::quorum::ReleaseOrder::ChainOrdered),
-            with(&|c| c.chain_slot = 1 << 40),
-            with(&|c| c.chain_slot_hash = [0x5a; 32]),
             with(&|c| {
                 c.mode = Mode::Quorum { seats: 4, threshold: 3 };
                 c.wire_seat = Some(3);

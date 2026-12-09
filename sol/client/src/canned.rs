@@ -105,9 +105,6 @@ pub struct Context {
     pub seats: u8,
     pub threshold: u8,
     pub time_unix: u64,
-    /// A slot at or after the claim and its hash, from `SlotHashes`.
-    pub slot: u64,
-    pub slot_hash: [u8; 32],
 }
 
 pub fn session(ctx: &Context, sats: [u8; 32], sid: [u8; 32], records: Vec<Vec<u8>>) -> Session {
@@ -137,8 +134,6 @@ pub fn session(ctx: &Context, sats: [u8; 32], sid: [u8; 32], records: Vec<Vec<u8
         resp_commit: [0; 32],
         share_root: [0x33; 32],
         submitter: ctx.submitter,
-        slot: ctx.slot,
-        slot_hash: ctx.slot_hash,
         pad_commit: digest::pad_commitment(&Keccak256, &pad, &salt),
         seat_keys: [0x44; 32],
     };

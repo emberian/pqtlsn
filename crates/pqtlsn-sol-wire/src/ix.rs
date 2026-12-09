@@ -29,7 +29,7 @@ pub const CREATE_REQUEST: u8 = 6;
 /// `[prover s, request w, prover_token w, escrow w, mint, token_program]`: posts the bond, becomes
 /// the submitter. Only an open request ([`crate::account::request::MODE_POOL`]).
 pub const CLAIM: u8 = 7;
-/// `[submitter s, request w, seat_set, slot_hashes sysvar]` `statement (STATEMENT_LEN), resp_commit (32),
+/// `[submitter s, request w, seat_set]` `statement (STATEMENT_LEN), resp_commit (32),
 /// n_records u32, pad (32), salt (32)`. Within the claim window, once per request under either engine. A seat's release
 /// signs the stored commitment besides the statement ([`crate::release::SeatRelease`]).
 pub const COMMIT: u8 = 8;

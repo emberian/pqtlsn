@@ -574,8 +574,6 @@ fn chain_ordered_asymmetric(chain: &Arc<FakeChain>, posting: Arc<Posting>, journ
     let mut cfg = asymmetric(NamedGroup::MlKem1024);
     cfg.release = pqtlsn_mpc::quorum::ReleaseOrder::ChainOrdered;
     cfg.context = ACCT;
-    (cfg.chain_slot, cfg.chain_slot_hash) =
-        pqtlsn_mpc::chain::session_slot(&**chain, &ACCT, std::time::Duration::from_millis(5), std::time::Duration::from_secs(20)).unwrap();
     let (pki, policy) = test_pki();
     let mut s = Session::unprepared(cfg, policy).unwrap();
     let jorts = JortsSeat::new(pqtlsn_crypto::jorts::JortsKey::generate([4; 32], [5; 20]), Some(journal)).unwrap();
@@ -601,7 +599,6 @@ fn a_seat_refuses_a_request_one_byte_off_the_request_accounts_template() {
     let mut other = REQUEST.to_vec();
     other[1] ^= 0x20; // "GET" -> "GeT"
     register_for(&chain, pqtlsn_crypto::jorts::JortsKey::generate([4; 32], [5; 20]).public_key(), &other);
-    chain.add_slot(5);
     let posting = Arc::new(Posting { chain: chain.clone(), forge: false, posted: Mutex::new(None) });
     let journal = fresh_journal("template");
     let (mut session, pki) = chain_ordered_asymmetric(&chain, posting.clone(), &journal);
@@ -640,7 +637,7 @@ fn check_release(chain: &FakeChain, pk: &[u8; 40], digest: &[u8; 32], resp: &[u8
 fn leaves_spent(journal: &std::path::Path) -> usize {
     let text = std::fs::read_to_string(journal).expect("the seat's journal");
     assert!(text.starts_with("key "), "a journal the seat opened");
-    text.lines().filter(|l| l.starts_with("release ") || l.starts_with("leaf ")).count()
+    text.lines().filter(|l| l.starts_with("release ") || l.starts_with("release-d ") || l.starts_with("leaf ")).count()
 }
 
 fn fresh_journal(tag: &str) -> std::path::PathBuf {
@@ -658,7 +655,6 @@ fn asymmetric_chain_ordered_session_signs_after_the_finalized_commitment() {
     let _g = serial();
     let chain = Arc::new(FakeChain::default());
     register(&chain, pqtlsn_crypto::jorts::JortsKey::generate([4; 32], [5; 20]).public_key());
-    chain.add_slot(5);
     let posting = Arc::new(Posting { chain: chain.clone(), forge: false, posted: Mutex::new(None) });
     let journal = fresh_journal("honest");
     let (mut session, pki) = chain_ordered_asymmetric(&chain, posting.clone(), &journal);
@@ -713,7 +709,6 @@ fn asymmetric_prover_fabricating_records_gets_no_signature_under_chain_ordering(
     let _g = serial();
     let chain = Arc::new(FakeChain::default());
     register(&chain, pqtlsn_crypto::jorts::JortsKey::generate([4; 32], [5; 20]).public_key());
-    chain.add_slot(5);
     let posting = Arc::new(Posting { chain: chain.clone(), forge: true, posted: Mutex::new(None) });
     let journal = fresh_journal("forge");
     let (mut session, pki) = chain_ordered_asymmetric(&chain, posting.clone(), &journal);
@@ -735,6 +730,107 @@ fn asymmetric_prover_fabricating_records_gets_no_signature_under_chain_ordering(
     let _ = std::fs::remove_file(&journal);
 }
 
+/// One TLS 1.3 application-data record, sequence 0, sealed under `secret` (SHA-256,
+/// ChaCha20-Poly1305), and the same opened: how anyone holding the secret seals and the program
+/// opens.
+fn seal_record(secret: &[u8], plaintext: &[u8]) -> Vec<u8> {
+    let (key, iv) = tls13::traffic_keys(pqtlsn_crypto::kdf::HashAlg::Sha256, secret, 32);
+    let mut inner = plaintext.to_vec();
+    inner.push(0x17);
+    let header = [0x17, 0x03, 0x03, ((inner.len() + 16) >> 8) as u8, (inner.len() + 16) as u8];
+    let mut rec = header.to_vec();
+    rec.extend(pqtlsn_crypto::aead::chacha20_poly1305_seal(&key.try_into().unwrap(), &tls13::record_nonce(&iv, 0), &header, &inner));
+    rec
+}
+
+/// Design row 7 and D7, two parties: the notary reads one endpoint at confirmed commitment (what
+/// the relaxation allows a two-party seat), and that view lies: before anything is committed it
+/// shows the request committed with the session's statement digest `D` and a response commitment
+/// `R*` the prover chose. The notary opens its inputs, the proof verifies, and it releases over
+/// `R*`; the prover learns `SATS_0`, seals records of its choosing under it and commits their
+/// `R'` on the real chain. No release under `R'` exists or can be had: the notary's journal holds
+/// one release for `(request account, D)`, over `R*`, and refuses any other, so the request is
+/// never released, and never fulfilled. Asked again over `R*`, the journal gives the very
+/// signature, spending no leaf.
+#[test]
+fn a_lying_view_makes_the_two_party_notary_release_early_and_nothing_releases_the_landed_commitment() {
+    use pqtlsn_mpc::chain::{Reads, Registration};
+    use pqtlsn_mpc::identity::Identity;
+    use pqtlsn_sol_wire::release::SeatRelease;
+    use pqtlsn_sol_wire::Keccak;
+    let _g = serial();
+    let key = || pqtlsn_crypto::jorts::JortsKey::generate([4; 32], [5; 20]);
+    let (real, lying) = (Arc::new(FakeChain::default()), Arc::new(FakeChain::default()));
+    register(&real, key().public_key());
+    register(&lying, key().public_key());
+    *lying.reads.lock().unwrap() = Some(Reads { finalized: false, sources: 1 });
+    /// The prover's side: shows the lying view a commitment of the session's statement over `R*`
+    /// and commits nothing on the real chain.
+    struct Lie {
+        lying: Arc<FakeChain>,
+        posted: Mutex<Option<([u8; 32], [u8; 32])>>,
+    }
+    impl Committer for Lie {
+        fn commit(
+            &self,
+            statement: &[u8; pqtlsn_sol_wire::statement::STATEMENT_LEN],
+            _resp: &[u8; 32],
+            records: &[Vec<u8>],
+            pad: &[u8; 32],
+            _salt: &[u8; 32],
+        ) -> pqtlsn_mpc::error::Result<()> {
+            let d = pqtlsn_crypto::keccak::Keccak256.hash(statement);
+            assert!(self.lying.post_commitment(&ACCT, &SUBMITTER, &d, &[0xbb; 32], records.len() as u32, pad));
+            *self.posted.lock().unwrap() = Some((d, *pad));
+            Ok(())
+        }
+    }
+    let lie = Arc::new(Lie { lying: lying.clone(), posted: Mutex::new(None) });
+    let journal = fresh_journal("lying");
+    let mut cfg = asymmetric(NamedGroup::MlKem1024);
+    cfg.release = pqtlsn_mpc::quorum::ReleaseOrder::ChainOrdered;
+    cfg.context = ACCT;
+    let (pki, policy) = test_pki();
+    let mut session = Session::unprepared(cfg, policy).unwrap();
+    let id = Arc::new(SeatIdentity {
+        mldsa: pqtlsn_crypto::mldsa::SigningKey::generate(&mut Prg::from_os()),
+        jorts: Some(JortsSeat::new(key(), Some(&journal)).unwrap()),
+    });
+    session.set_identity(NOTARY, id.clone());
+    session.parties[PROVER].set_chain(real.clone(), Some(lie.clone()));
+    session.parties[NOTARY].set_chain(lying.clone(), None);
+    session.parties[NOTARY].set_releaser(lying.clone(), OWNER);
+    for p in &mut session.parties {
+        p.set_chain_poll(std::time::Duration::from_millis(5), std::time::Duration::from_secs(20));
+    }
+    session.prepare().unwrap();
+    let (r, seen) = run_against_test_server(&mut session, pki, ServerFault::None, REQUEST, &[bearer_range()]);
+    let n = r.unwrap();
+    // The prover holds SATS_0, from the early release, and nothing is committed on the real chain.
+    assert_eq!(n.release.server_application_traffic_secret, seen.sats);
+    assert!(real.pending.lock().unwrap().is_empty());
+    let (d, pad) = lie.posted.lock().unwrap().unwrap();
+    let early = lying.releases.lock().unwrap().clone();
+    assert_eq!(early.len(), 1, "the notary released into the lying view");
+    let (_, _, share, early_sig) = early[0].clone();
+    assert_eq!(share.iter().zip(&pad).map(|(a, b)| a ^ b).collect::<Vec<u8>>(), seen.sats, "the early share and the pad give SATS_0");
+    // The prover seals a response of its choosing under SATS_0 and commits it on the real chain.
+    let forged = seal_record(&seen.sats, b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
+    let resp = pqtlsn_mpc::quorum::response_commitment(&pqtlsn_wire_sid(&n.release.signed_message), std::slice::from_ref(&forged)).unwrap();
+    assert!(real.post_commitment(&ACCT, &SUBMITTER, &d, &resp, 1, &pad));
+    // No release under it: the journal holds the one for (ACCT, D), over R*.
+    let shown = Registration::read(&lying.account(&ACCT).unwrap().unwrap()).unwrap();
+    let rel =
+        |resp_commit, n_records| SeatRelease { program_id: [0; 32], request: ACCT, statement_digest: d, resp_commit, n_records, seat: 0, share };
+    assert!(id.release_jorts(&n.release.signed_message, &rel(resp, 1)).is_err(), "a release over the landed commitment");
+    assert_eq!(id.release_jorts(&n.release.signed_message, &rel(shown.resp_commit, shown.n_records)).unwrap(), early_sig, "the journaled one");
+    assert_eq!(leaves_spent(&journal), 1);
+    assert!(real.releases.lock().unwrap().is_empty(), "nothing released on the real chain");
+    let reg = Registration::read(&real.account(&ACCT).unwrap().unwrap()).unwrap();
+    assert_eq!((reg.state, reg.released_seats), (pqtlsn_sol_wire::account::request::COMMITTED, 0), "committed, never released");
+    let _ = std::fs::remove_file(&journal);
+}
+
 /// The order behind the test above: the same fabricating prover, with a chain on which the
 /// commitment lands but never finalizes. The notary must open nothing (its inputs stay
 /// unrevealed, so the prover cannot complete the proof or read anything from the openings), sign
@@ -745,7 +841,6 @@ fn asymmetric_notary_opens_nothing_before_the_commitment_is_finalized() {
     let _g = serial();
     let chain = Arc::new(FakeChain::default());
     register(&chain, pqtlsn_crypto::jorts::JortsKey::generate([4; 32], [5; 20]).public_key());
-    chain.add_slot(5);
     *chain.never_finalize.lock().unwrap() = true;
     let posting = Arc::new(Posting { chain: chain.clone(), forge: true, posted: Mutex::new(None) });
     let journal = fresh_journal("unfinalized");
@@ -780,7 +875,6 @@ fn remote_notary_serves_chain_order_only_for_an_open_request_it_can_watch() {
     let chain = Arc::new(FakeChain::default());
     let key = || pqtlsn_crypto::jorts::JortsKey::generate([6; 32], [7; 20]);
     register(&chain, key().public_key());
-    let slot_hash = chain.add_slot(3);
     let watch = ChainSeat {
         view: chain.clone(),
         poll: std::time::Duration::from_millis(5),
@@ -807,7 +901,6 @@ fn remote_notary_serves_chain_order_only_for_an_open_request_it_can_watch() {
         let mut c = asymmetric(NamedGroup::MlKem1024);
         c.release = pqtlsn_mpc::quorum::ReleaseOrder::ChainOrdered;
         c.context = context;
-        (c.chain_slot, c.chain_slot_hash) = (3, slot_hash);
         c
     };
     let refused = |r: pqtlsn_mpc::error::Result<Session>| match r {
@@ -825,13 +918,6 @@ fn remote_notary_serves_chain_order_only_for_an_open_request_it_can_watch() {
     let (addr, t) = serve(Some(watch.clone()), 1);
     let why = refused(connect_prover(cfg([0x01; 32]), policy.clone(), std::net::TcpStream::connect(addr).unwrap()));
     assert!(why.starts_with("the request account is not claimed"), "{why}");
-    assert!(t.join().unwrap()[0].is_err());
-    // A slot the chain does not hold (a session dated before the claim, or made up): refused.
-    let (addr, t) = serve(Some(watch.clone()), 1);
-    let mut stale = cfg(ACCT);
-    stale.chain_slot_hash = [0x99; 32];
-    let why = refused(connect_prover(stale, policy.clone(), std::net::TcpStream::connect(addr).unwrap()));
-    assert!(why.starts_with("the session's slot is not a finalized slot"), "{why}");
     assert!(t.join().unwrap()[0].is_err());
     // sol-review-3 L7: a request whose seat set lists another owner at this seat's index is
     // refused at the hello, before any work.

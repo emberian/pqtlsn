@@ -204,11 +204,27 @@ by it at creation: no bond, no claim window), or a pool prover claims it with a 
 context is the request account (`pqtlsn notarize-2pc` or `notarize-quorum` with `--sol-request`, `--sol-rpc`, `--sol-program`,
 `--sol-session`). When the response has arrived, the prover posts `Commit`: the statement the seats are about
 to sign and a commitment to the response ciphertext (a Keccak Merkle tree over each record's header and tag
-and its 64-byte chunks). Each seat waits until it reads that commitment, at **finalized** commitment, from at
-least two RPC endpoints its own operator chose (a validator on its host, or HTTPS through pqtlsn's own TLS
-client), which must agree (and, under the asymmetric engine, until the proof of the whole computation
-verifies), and only then posts its own `Release`: its Shamir share of the server traffic secret and its
-signature over the share and the commitment it read. The prover never holds a release the chain has not seen.
+and its 64-byte chunks). Each seat waits until it reads that commitment from the RPC endpoints its own operator
+chose (a validator on its host, or HTTPS through pqtlsn's own TLS client), which must agree (and, under the
+asymmetric engine, until the proof of the whole computation verifies), and only then posts its own `Release`:
+its Shamir share of the server traffic secret and its signature over the share and the commitment it read. It
+releases once per request account and statement, so a view that lies to it (shows a commitment that never
+lands) makes it release early over nothing that will land, and never again for that session.
+
+**How a seat reads the chain** (`pqtlsn_mpc::chain::reads_suffice`). In a two-party session, and in a seat set
+with `t = n`, the chain view is a liveness input only: a seat shown a false commitment releases over a response
+commitment that never lands, and the prover, which then learns the secret, finds no seat that will release over
+the records it commits afterwards. There a seat may read at `confirmed` commitment from one endpoint
+(`--sol-confirmed`, the daemon's `"commitment": "confirmed"`). For `t < n` the view is a safety input: with `f`
+corrupt seats on the prover's side, views that lie to `t - f` honest seats give the prover `t` shares before it
+commits, and the `n - t` honest seats that were not deceived plus the `f` corrupt ones then release over records
+it sealed itself, which is `t` releases whenever `f >= 2t - n` (one corrupt seat suffices in 2-of-3 and 3-of-4).
+So a seat of a `t < n` set reads at **finalized** commitment from at least two endpoints on distinct hosts that
+must agree, on the cluster whose genesis hash it is configured with, and refuses a session otherwise. Without
+that, the chain order is sound only against **fewer than `2t - n` corrupt seats**; with it, a forgery also needs
+every endpoint a deceived seat reads to lie the same way (`quorum::tests::a_view_lying_to_one_seat_of_two_of_three_with_one_colluder_forges_only_without_the_read_rule`,
+and for two parties `tests/asymmetric.rs` `a_lying_view_makes_the_two_party_notary_release_early_and_nothing_releases_the_landed_commitment`).
+The prover never holds a release the chain has not seen, under an honest view.
 The seats hold Shamir shares of the secret xor the prover's pad, never the secret: the application stage
 (the Lean-emitted `release_shares` and `pad_commit` programs, theorems `release_eval` and `padCommit_eval`)
 also outputs `Keccak-256("pqtlsn/pad" ‖ pad ‖ salt)`, which the seats sign. The prover posts the pad and salt
@@ -228,27 +244,27 @@ whose Keccak commitment the seats signed; that the streamed records are the comm
 transaction; that each release is signed by its seat over the stored commitment and its share; a whole
 HTTP/1.1 message (status, `Content-Length` or chunked, no `Content-Encoding`), and the extraction, with a full
 JSON tokenizer. The statement's program id, cluster, request account, submitter, server, template, engine and
-quorum shape; that the statement's time is near the chain's clock and after the claim; that its slot hash is
-one the chain's `SlotHashes` holds for a slot inside the claim window (so the session began after the claim).
-One commitment per request, from the submitter only, before the deadline.
+quorum shape; that the statement's time is within 300 s of the chain's clock. When the session ran relative to
+the claim is not bound: a prover choosing its moment, or running again, forges nothing. One commitment per
+request, from the submitter only, inside the claim window and before the deadline.
 
-**What the seats sign.** A fixed 522-byte statement `H_C` (`pqtlsn_sol_wire::statement`, tag
-`sol-pqtlsn/C/v5`): the session, the server's name and key, the transcript, the request template and request
+**What the seats sign.** A fixed 482-byte statement `H_C` (`pqtlsn_sol_wire::statement`, tag
+`sol-pqtlsn/C/v6`): the session, the server's name and key, the transcript, the request template and request
 record commitment, the commitment to the traffic secret, the engine, the program, cluster, request account and
-submitter, the slot, the prover's pad commitment, and a digest of every seat's ML-DSA-87 key (`pqtlsn verify`
+submitter, the prover's pad commitment, and a digest of every seat's ML-DSA-87 key (`pqtlsn verify`
 refuses a receipt whose carried keys do not hash to it). It names no
 response, and is signed with ML-DSA-87 for verifiers off-chain. On-chain, each seat's release is signed with its
 own Jorts Everyday80 key (868 bytes) over `Keccak-256` of the program, the request account, the statement's
-digest, the response commitment and record count the seat read from the finalized account, its seat index and
+digest, the response commitment and record count the seat read from the account, its seat index and
 its share (`pqtlsn_sol_wire::release::SeatRelease`), so a signature made for one commitment opens no other.
 The program keeps a used-leaf bitmap per key. A seat checks, before anything is allocated, that the request is
-claimed and open and that the slot is the chain's; before the request record, that the request is the
+claimed and open and that its chain view suffices for the session's quorum; before the request record, that the request is the
 template the account names; before releasing, that the request's
-seat set lists its own key with its own owner; it releases once per request account and journals the signature
+seat set lists its own key with its own owner; it releases once per request account and statement and journals the signature
 (synced) before it leaves, so a crash neither reuses a leaf nor signs twice, and a retry posts the same
 signature. The last leaf of a key is kept to sign its rotation. The keys live
 in the seat's signer process (`pqtlsn notary-signer --jorts-seed-file`) or its daemon (`"jorts_seed_file"`),
-and the daemon's `"chain"` block names its RPC endpoints (at least two). A seat key is rotated by a signature of
+and the daemon's `"chain"` block names its RPC endpoints (at least two for a seat of a `t < n` set). A seat key is rotated by a signature of
 its current key (with a leaf that signed no release), and expires at a slot it was registered with. A seat
 holds no stake and nothing is slashed: leaf safety is the seat's journal (named by its public key, locked,
 refusing to start on a journal it cannot read) and the program's bitmap, and a second signature with one leaf

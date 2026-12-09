@@ -133,16 +133,9 @@ pub struct Config {
     pub wire_seat: Option<usize>,
     /// When the seats release `SATS_0`: after a certificate on a statement naming the response
     /// they saw relayed ([`ReleaseOrder::Relayed`], default), or after each sees the response
-    /// commitment finalized on a Solana cluster for the request account [`Config::context`]
+    /// commitment on a Solana cluster for the request account [`Config::context`]
     /// ([`ReleaseOrder::ChainOrdered`], [`crate::chain`]). Named in the signed statement.
     pub release: ReleaseOrder,
-    /// Chain-ordered release: a slot of the cluster, finalized, at or after the request's claim,
-    /// and its hash as `SlotHashes` holds it. The prover proposes the newest when it starts; being
-    /// in the configuration, it is in the session id before any key exists, and every seat checks
-    /// it against its own chain ([`crate::chain::check_slot`]) and signs it in the statement, so
-    /// a session cannot have been run before the claim. Zero otherwise.
-    pub chain_slot: u64,
-    pub chain_slot_hash: [u8; 32],
 }
 
 /// How the ML-KEM secret and error vectors are sampled.
@@ -178,8 +171,6 @@ impl Config {
             request_split: RequestSplit::Joint,
             wire_seat: None,
             release: ReleaseOrder::Relayed,
-            chain_slot: 0,
-            chain_slot_hash: [0; 32],
         }
     }
 
@@ -271,9 +262,6 @@ impl Config {
             }
             if self.request_split != RequestSplit::Joint || self.wire_seat.is_some() {
                 return Err("chain-ordered release needs the request encrypted jointly and sent by the prover");
-            }
-            if self.chain_slot_hash == [0; 32] {
-                return Err("chain-ordered release needs the slot the session begins after");
             }
         }
         Ok(())

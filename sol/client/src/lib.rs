@@ -166,8 +166,7 @@ impl Ix {
         let mut d = vec![0u8; ix::COMMIT_LEN];
         let n = ix::commit(&mut d, statement, resp_commit, n_records, pad, salt).expect("buffer is COMMIT_LEN");
         d.truncate(n);
-        let slot_hashes = Address::new_from_array(pqtlsn_sol_wire::slots::ID);
-        self.ix(vec![rs(submitter), w(req), r(set), r(slot_hashes)], d)
+        self.ix(vec![rs(submitter), w(req), r(set)], d)
     }
 
     /// Seat `seat` releases `share` with its Jorts signature over the request's stored commitment

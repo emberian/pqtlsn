@@ -2,7 +2,7 @@
 //!
 //! | offset | bytes | field |
 //! |---|---|---|
-//! | 0 | 16 | [`TAG`] `"sol-pqtlsn/C/v5\0"` |
+//! | 0 | 16 | [`TAG`] `"sol-pqtlsn/C/v6\0"` |
 //! | 16 | 32 | `program_id`: the Solana program that may consume it (zero off-chain) |
 //! | 48 | 32 | `genesis`: the cluster's genesis hash (zero off-chain) |
 //! | 80 | 32 | `sid`: the session id |
@@ -24,33 +24,31 @@
 //! | 322 | 32 | `resp_commit`: the response records' commitment under [`Release::Relayed`], zero under [`Release::ChainOrdered`] |
 //! | 354 | 32 | `share_root` ([`crate::digest::share_root`]) |
 //! | 386 | 32 | `submitter`: the Solana key allowed to post the response commitment (zero off-chain) |
-//! | 418 | 8 | `slot`: a slot of the cluster at or after the claim, finalized when the session began (zero off-chain) |
-//! | 426 | 32 | `slot_hash`: that slot's bank hash, as the `SlotHashes` sysvar holds it ([`crate::slots`]) |
-//! | 458 | 32 | `pad_commit`: under [`Release::ChainOrdered`] `Keccak-256("pqtlsn/pad" ‖ pad ‖ salt)` of the prover's pad on the released secret ([`crate::digest::pad_commitment`]), computed in the MPC; zero under [`Release::Relayed`] |
-//! | 490 | 32 | `seat_keys` ([`crate::digest::seat_keys`]): the seats' ML-DSA-87 keys, by seat index, as each signing seat holds them |
+//! | 418 | 32 | `pad_commit`: under [`Release::ChainOrdered`] `Keccak-256("pqtlsn/pad" ‖ pad ‖ salt)` of the prover's pad on the released secret ([`crate::digest::pad_commitment`]), computed in the MPC; zero under [`Release::Relayed`] |
+//! | 450 | 32 | `seat_keys` ([`crate::digest::seat_keys`]): the seats' ML-DSA-87 keys, by seat index, as each signing seat holds them |
 //!
-//! The prover proposes `(slot, slot_hash)` in the session's configuration, so it is fixed in the
-//! session id before any key exists; each seat checks it against the chain it watches and the
-//! request's claim window, and the program checks it against `SlotHashes` at `Commit`. A session
-//! run before the request was claimed cannot name a slot after the claim.
+//! The statement names no slot: when a session ran is not bound beyond `time_unix` (within 300 s
+//! of the chain's clock at `Commit`). Choosing the moment, or running again, is not something this
+//! protocol resists; what it keeps is that no record opens under a secret the seats released before
+//! the commitment that names it was fixed.
 //!
 //! The seats share `SATS_0 ⊕ pad`. Under chain-ordered release the prover posts the pad and salt
 //! with its response commitment and the program refuses them unless they open `pad_commit`, so no
 //! coalition of seats holds `SATS_0` before the response is fixed on-chain, and a reconstruction
 //! that fails `sats_commit` is never the pad's doing.
 //!
-//! [`STATEMENT_LEN`] = 522 bytes. The seats sign the bytes with ML-DSA-87 for verifiers
+//! [`STATEMENT_LEN`] = 482 bytes. The seats sign the bytes with ML-DSA-87 for verifiers
 //! off-chain and their Keccak-256, [`Statement::digest`], with Jorts Everyday80 for the program.
 
 use crate::Keccak;
 
 /// The statement's first 16 bytes.
-pub const TAG: [u8; 16] = *b"sol-pqtlsn/C/v5\0";
+pub const TAG: [u8; 16] = *b"sol-pqtlsn/C/v6\0";
 /// The most seats a statement names: every seat computes with the prover, and at most five
 /// parties compute (`pqtlsn_mpc::session::MAX_SEATS`).
 pub const MAX_SEATS: u32 = 4;
 /// Length of an encoded statement.
-pub const STATEMENT_LEN: usize = 522;
+pub const STATEMENT_LEN: usize = 482;
 /// The engine byte of the authenticated engine with the key exchange shared: nobody on the
 /// prover's side can read the response before it is committed.
 pub const ENGINE_AUTHENTICATED_SHARED: u8 = 1;
@@ -109,8 +107,6 @@ pub struct Statement {
     pub resp_commit: [u8; 32],
     pub share_root: [u8; 32],
     pub submitter: [u8; 32],
-    pub slot: u64,
-    pub slot_hash: [u8; 32],
     pub pad_commit: [u8; 32],
     pub seat_keys: [u8; 32],
 }
@@ -160,10 +156,8 @@ impl Statement {
         b[322..354].copy_from_slice(&self.resp_commit);
         b[354..386].copy_from_slice(&self.share_root);
         b[386..418].copy_from_slice(&self.submitter);
-        b[418..426].copy_from_slice(&self.slot.to_le_bytes());
-        b[426..458].copy_from_slice(&self.slot_hash);
-        b[458..490].copy_from_slice(&self.pad_commit);
-        b[490..522].copy_from_slice(&self.seat_keys);
+        b[418..450].copy_from_slice(&self.pad_commit);
+        b[450..482].copy_from_slice(&self.seat_keys);
         b
     }
 
@@ -200,10 +194,8 @@ impl Statement {
             resp_commit: arr(b, 322),
             share_root: arr(b, 354),
             submitter: arr(b, 386),
-            slot: u64::from_le_bytes(arr(b, 418)),
-            slot_hash: arr(b, 426),
-            pad_commit: arr(b, 458),
-            seat_keys: arr(b, 490),
+            pad_commit: arr(b, 418),
+            seat_keys: arr(b, 450),
         };
         let (n, t) = (u32::from(s.seats), u32::from(s.threshold));
         if t == 0 || t > n || 2 * t <= n || n > MAX_SEATS {
@@ -229,9 +221,8 @@ impl Statement {
     /// never signed); not the resumption engine, whose seat signs a transcript it never held, nor
     /// the split key exchange, whose integrity rests on X25519; the prover holding the connection
     /// with the request encrypted jointly (no seat alone vouches for what the server received);
-    /// the named program and cluster; and a slot hash (whose slot the program and the seats check
-    /// against the chain and the claim). Which of the two engines a request accepts is the
-    /// request's rule, not this one.
+    /// the named program and cluster; and the prover's pad committed. Which of the two engines a
+    /// request accepts is the request's rule, not this one.
     pub fn check_chain_profile(&self, program_id: &[u8; 32], genesis: &[u8; 32]) -> Result<(), &'static str> {
         if self.release != Release::ChainOrdered {
             return Err("the statement is not for chain-ordered release");
@@ -247,9 +238,6 @@ impl Statement {
         }
         if self.program_id != *program_id || self.genesis != *genesis {
             return Err("the statement names another program or cluster");
-        }
-        if self.slot_hash == [0; 32] {
-            return Err("a chain-ordered statement names the slot its session began after");
         }
         if self.pad_commit == [0; 32] {
             return Err("a chain-ordered statement commits to the prover's pad");
@@ -286,8 +274,6 @@ mod tests {
             resp_commit: [0; 32],
             share_root: [10; 32],
             submitter: [11; 32],
-            slot: 77,
-            slot_hash: [12; 32],
             pad_commit: [13; 32],
             seat_keys: [14; 32],
         }
@@ -368,7 +354,6 @@ mod tests {
         assert!(Statement { binding: 1, ..s }.check_chain_profile(&[1; 32], &[2; 32]).is_err());
         assert!(Statement { split: 1, ..s }.check_chain_profile(&[1; 32], &[2; 32]).is_err());
         assert!(Statement { release: Release::Relayed, ..s }.check_chain_profile(&[1; 32], &[2; 32]).is_err());
-        assert!(Statement { slot_hash: [0; 32], ..s }.check_chain_profile(&[1; 32], &[2; 32]).is_err(), "no slot hash");
         assert!(Statement { pad_commit: [0; 32], ..s }.check_chain_profile(&[1; 32], &[2; 32]).is_err(), "no pad commitment");
         // A relayed statement names no pad commitment.
         let r = Statement { release: Release::Relayed, pad_commit: [0; 32], ..s };
