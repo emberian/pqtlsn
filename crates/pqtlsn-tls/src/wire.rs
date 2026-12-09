@@ -239,6 +239,9 @@ pub struct ServerHello {
     pub selected_group: u16,
     pub key_exchange: Vec<u8>,
     pub alpn_protocol: Option<Vec<u8>>,
+    /// The `pre_shared_key` extension's `selected_identity`: present only when the server resumes
+    /// (RFC 8446 section 4.2.11). Callers that offered no PSK refuse it.
+    pub pre_shared_key: Option<u16>,
 }
 
 pub fn parse_server_hello_body(body: &[u8]) -> Result<ServerHello> {
@@ -264,6 +267,7 @@ pub fn parse_server_hello_body(body: &[u8]) -> Result<ServerHello> {
     let mut selected_group = None;
     let mut key_exchange = None;
     let mut alpn_protocol = None;
+    let mut pre_shared_key = None;
     let mut ec = Cursor::new(extensions);
     while !ec.is_empty() {
         let ty = ec.u16()?;
@@ -295,7 +299,12 @@ pub fn parse_server_hello_body(body: &[u8]) -> Result<ServerHello> {
                 alpn_protocol = Some(proto.to_vec());
             }
             EXT_PRE_SHARED_KEY => {
-                return handshake("server selected a pre-shared key although none was offered");
+                let mut pc = Cursor::new(data);
+                let selected = pc.u16()?;
+                pc.finish()?;
+                if pre_shared_key.replace(selected).is_some() {
+                    return handshake("ServerHello repeats pre_shared_key");
+                }
             }
             _ => {
                 return handshake(format!("unexpected ServerHello extension {ty}"));
@@ -307,7 +316,56 @@ pub fn parse_server_hello_body(body: &[u8]) -> Result<ServerHello> {
     }
     let selected_group = selected_group.ok_or_else(|| crate::error::Error::Handshake("ServerHello carries no key_share".into()))?;
     let key_exchange = key_exchange.ok_or_else(|| crate::error::Error::Handshake("ServerHello carries no key_exchange bytes".into()))?;
-    Ok(ServerHello { random, session_id_echo, cipher_suite, selected_group, key_exchange, alpn_protocol })
+    Ok(ServerHello { random, session_id_echo, cipher_suite, selected_group, key_exchange, alpn_protocol, pre_shared_key })
+}
+
+/// A parsed `NewSessionTicket` (RFC 8446 section 4.6.1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewSessionTicket {
+    /// Seconds the ticket may be used for (at most seven days).
+    pub lifetime: u32,
+    /// Added (mod 2^32) to the ticket age in milliseconds to obfuscate it on the wire.
+    pub age_add: u32,
+    pub nonce: Vec<u8>,
+    /// The PSK identity to offer.
+    pub ticket: Vec<u8>,
+    /// `early_data`'s `max_early_data_size`, if the server allows 0-RTT with this ticket.
+    pub max_early_data: Option<u32>,
+}
+
+/// Parse a `NewSessionTicket` body strictly: a non-empty ticket, a lifetime of at most seven days,
+/// no repeated extension.
+pub fn parse_new_session_ticket_body(body: &[u8]) -> Result<NewSessionTicket> {
+    let mut c = Cursor::new(body);
+    let lifetime = c.u32()?;
+    let age_add = c.u32()?;
+    let nonce = c.vec8()?.to_vec();
+    let ticket = c.vec16()?.to_vec();
+    let exts = c.vec16()?;
+    c.finish()?;
+    if ticket.is_empty() {
+        return handshake("NewSessionTicket carries an empty ticket");
+    }
+    if lifetime > 604_800 {
+        return handshake("NewSessionTicket lifetime exceeds seven days");
+    }
+    let mut max_early_data = None;
+    let mut seen: Vec<u16> = Vec::new();
+    let mut ec = Cursor::new(exts);
+    while !ec.is_empty() {
+        let ty = ec.u16()?;
+        let data = ec.vec16()?;
+        if seen.contains(&ty) {
+            return handshake(format!("NewSessionTicket repeats extension {ty}"));
+        }
+        seen.push(ty);
+        if ty == EXT_EARLY_DATA {
+            let mut d = Cursor::new(data);
+            max_early_data = Some(d.u32()?);
+            d.finish()?;
+        }
+    }
+    Ok(NewSessionTicket { lifetime, age_add, nonce, ticket, max_early_data })
 }
 
 /// Parse a TLS 1.3 Certificate body into `(request_context, DER certificates)`.

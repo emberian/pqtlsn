@@ -121,6 +121,140 @@ pub fn build_client_hello(
     Ok(handshake_message(HS_CLIENT_HELLO, &body))
 }
 
+/// The PSK a resumption `ClientHello` offers (RFC 8446 section 4.2.11): one ticket.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PskOffer {
+    /// The ticket from the `NewSessionTicket`, offered as the one identity.
+    pub identity: Vec<u8>,
+    /// `obfuscated_ticket_age`: the ticket's age in milliseconds plus `ticket_age_add`, mod 2^32.
+    pub obfuscated_age: u32,
+}
+
+/// [`build_client_hello`] resuming with `offer` under `psk_dhe_ke` (the key share is still the
+/// only one, in `group`): the `pre_shared_key` extension last, its one binder the `Finished`
+/// construction under `binder_key` over the hash of the message truncated before the binders
+/// (RFC 8446 section 4.2.11.2). `suite` must use the hash the ticket was issued under.
+#[allow(clippy::too_many_arguments)]
+pub fn build_resumption_client_hello(
+    server_name: &str,
+    group: NamedGroup,
+    key_share: &[u8],
+    random: &[u8; 32],
+    legacy_session_id: &[u8],
+    alpn_protocols: &[Vec<u8>],
+    suite: CipherSuite,
+    offer: &PskOffer,
+    binder_key: &[u8],
+) -> Result<Vec<u8>> {
+    let alg = suite.hash();
+    if offer.identity.is_empty() || offer.identity.len() > 0xffff - 6 {
+        return hs_err("invalid PSK identity length");
+    }
+    if binder_key.len() != alg.out_len() {
+        return hs_err("binder key length does not match the suite's hash");
+    }
+    let mut m = build_client_hello(server_name, group, key_share, random, legacy_session_id, alpn_protocols, &[suite])?;
+    // OfferedPsks: identities<7..2^16-1> (one PskIdentity: identity<1..2^16-1>, u32 age), then
+    // binders<33..2^16-1> (one PskBinderEntry<32..255>).
+    let mut identity = Vec::new();
+    encode_vec16(&mut identity, &offer.identity);
+    identity.extend_from_slice(&offer.obfuscated_age.to_be_bytes());
+    let mut ext_body = Vec::new();
+    encode_vec16(&mut ext_body, &identity);
+    let binders_len = 1 + alg.out_len();
+    let ext_len = ext_body.len() + 2 + binders_len;
+    // Append the extension and fix the extensions length and the handshake length.
+    let sid_len = usize::from(m[4 + 34]);
+    let suites_len = usize::from(u16::from_be_bytes([m[4 + 35 + sid_len], m[4 + 36 + sid_len]]));
+    let exts_at = 4 + 35 + sid_len + 2 + suites_len + 2;
+    let old = usize::from(u16::from_be_bytes([m[exts_at], m[exts_at + 1]]));
+    let new_exts = old + 4 + ext_len;
+    let new_exts = u16::try_from(new_exts).map_err(|_| Error::Handshake("ClientHello extensions too long".into()))?;
+    m[exts_at..exts_at + 2].copy_from_slice(&new_exts.to_be_bytes());
+    m.extend_from_slice(&EXT_PRE_SHARED_KEY.to_be_bytes());
+    m.extend_from_slice(&(ext_len as u16).to_be_bytes());
+    m.extend_from_slice(&ext_body);
+    let body_len = m.len() - 4 + 2 + binders_len;
+    if body_len >= 1 << 24 {
+        return hs_err("ClientHello too long");
+    }
+    m[1..4].copy_from_slice(&[(body_len >> 16) as u8, (body_len >> 8) as u8, body_len as u8]);
+    // The truncated message ends here; the binder covers its hash.
+    let binder = tls13::psk_binder(alg, binder_key, &alg.hash(&m));
+    m.extend_from_slice(&(binders_len as u16).to_be_bytes());
+    m.push(alg.out_len() as u8);
+    m.extend_from_slice(&binder);
+    debug_assert_eq!(m.len() - 4, body_len);
+    Ok(m)
+}
+
+/// The length of the part of a resumption `ClientHello` handshake message the PSK binders are
+/// computed over: everything before the binders list (RFC 8446 section 4.2.11.2), which ends the
+/// message because `pre_shared_key` is the last extension. Also returns the binders.
+pub fn binder_prefix(client_hello: &[u8]) -> Result<(usize, Vec<Vec<u8>>)> {
+    let ch = parse_client_hello_body(parse_handshake_message(client_hello, HS_CLIENT_HELLO)?)?;
+    let (ty, body) = ch.extensions.last().ok_or_else(|| Error::Handshake("ClientHello has no extensions".into()))?;
+    if *ty != EXT_PRE_SHARED_KEY {
+        return hs_err("pre_shared_key is not the last ClientHello extension");
+    }
+    let mut c = Cursor::new(body);
+    let identities = c.vec16()?;
+    let binders_list = c.vec16()?;
+    c.finish()?;
+    if identities.is_empty() {
+        return hs_err("pre_shared_key offers no identity");
+    }
+    let mut b = Cursor::new(binders_list);
+    let mut binders = Vec::new();
+    while !b.is_empty() {
+        binders.push(b.vec8()?.to_vec());
+    }
+    Ok((client_hello.len() - 2 - binders_list.len(), binders))
+}
+
+/// The prover's own check of a resumption: `client_hello` offered exactly one PSK and the one
+/// key share in `group`, and `server_hello` resumed it (`selected_identity` 0) under `psk_dhe_ke`
+/// in `group` and `suite`. A server that falls back to a full handshake is refused here: the
+/// resumption engine has no certificate check for that connection. Returns the server's share and
+/// the transcript.
+pub fn check_resumed_hellos(client_hello: &[u8], server_hello: &[u8], group: NamedGroup, suite: CipherSuite) -> Result<HelloBinding> {
+    let ch = parse_client_hello_body(parse_handshake_message(client_hello, HS_CLIENT_HELLO)?)?;
+    let shares = ch.key_shares()?;
+    if shares.len() != 1 || shares[0].0 != group.id() {
+        return hs_err("ClientHello must carry exactly one key_share, in the configured group");
+    }
+    if ch.extensions.last().map(|(t, _)| *t) != Some(EXT_PRE_SHARED_KEY) {
+        return hs_err("a resumption ClientHello ends with pre_shared_key");
+    }
+    if ch.extension(EXT_PSK_KEY_EXCHANGE_MODES) != Some(&[1, 1][..]) {
+        return hs_err("a resumption ClientHello offers exactly psk_dhe_ke");
+    }
+    if ch.extension(EXT_EARLY_DATA).is_some() {
+        return hs_err("no early data");
+    }
+    let sh = parse_server_hello_body(parse_handshake_message(server_hello, HS_SERVER_HELLO)?)?;
+    match sh.pre_shared_key {
+        Some(0) => {}
+        Some(_) => return hs_err("server selected a PSK identity that was not offered"),
+        None => return hs_err("server did not resume: a full handshake is not this session"),
+    }
+    if sh.session_id_echo != ch.legacy_session_id {
+        return hs_err("ServerHello legacy_session_id_echo does not match ClientHello");
+    }
+    if sh.selected_group != group.id() {
+        return hs_err("ServerHello selected another group");
+    }
+    if sh.cipher_suite != suite.id() {
+        return hs_err(format!("ServerHello selected suite {:#06x}", sh.cipher_suite));
+    }
+    if sh.key_exchange.len() != group.server_share_len() {
+        return hs_err("ServerHello key_share has the wrong length for the group");
+    }
+    let mut transcript = client_hello.to_vec();
+    transcript.extend_from_slice(server_hello);
+    Ok(HelloBinding { suite, server_share: sh.key_exchange, transcript })
+}
+
 /// The result of [`check_hellos`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HelloBinding {
@@ -181,6 +315,9 @@ pub fn check_hellos(
     }
 
     let sh = parse_server_hello_body(parse_handshake_message(server_hello, HS_SERVER_HELLO)?)?;
+    if sh.pre_shared_key.is_some() {
+        return hs_err("server selected a pre-shared key although none was offered");
+    }
     if sh.session_id_echo != ch.legacy_session_id {
         return hs_err("ServerHello legacy_session_id_echo does not match ClientHello");
     }
@@ -442,6 +579,63 @@ pub fn verify_flight(
     f.finish()
 }
 
+/// A resumed server flight that verified: `EncryptedExtensions` then `Finished`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResumedFlight {
+    /// `ClientHello .. server Finished`.
+    pub transcript: Vec<u8>,
+    pub alpn: Option<Vec<u8>>,
+    /// Handshake bytes that followed `Finished` in its record.
+    pub trailing_handshake: Vec<u8>,
+}
+
+/// Verify the encrypted flight of a resumption (RFC 8446 section 2.2): `EncryptedExtensions`
+/// (no key-schedule extension, an offered ALPN at most), then the server `Finished` under the
+/// server handshake traffic secret, which is the server's proof of the PSK. There is no
+/// certificate: the server was authenticated in the connection that issued the ticket. Only a
+/// holder of `SHTS` can run this; in the resumption engine that is the prover alone.
+pub fn verify_resumed_flight(
+    suite: CipherSuite,
+    server_handshake_traffic_secret: &[u8],
+    mut transcript: Vec<u8>,
+    alpn_protocols: &[Vec<u8>],
+    records: &[Vec<u8>],
+) -> Result<ResumedFlight> {
+    let alg = suite.hash();
+    if server_handshake_traffic_secret.len() != alg.out_len() {
+        return hs_err("server handshake traffic secret has the wrong length for the suite");
+    }
+    let mut reader = FlightReader::new(suite, server_handshake_traffic_secret);
+    let mut messages = Vec::new();
+    for raw in records {
+        if reader.finished() {
+            return hs_err("record after the server Finished in the handshake flight");
+        }
+        messages.extend(reader.push_record(&parse_record(raw)?)?);
+    }
+    if !reader.finished() || messages.len() != 2 {
+        return hs_err("a resumed flight is EncryptedExtensions then Finished");
+    }
+    let exts = parse_extension_list(parse_handshake_message(&messages[0], HS_ENCRYPTED_EXTENSIONS)?)?;
+    for (t, _) in &exts {
+        if matches!(*t, EXT_SUPPORTED_GROUPS | EXT_KEY_SHARE | EXT_PRE_SHARED_KEY | EXT_EARLY_DATA) {
+            return hs_err(format!("forbidden EncryptedExtensions extension {t}"));
+        }
+    }
+    let alpn = alpn_from_encrypted_extensions(&exts)?;
+    if alpn.as_ref().is_some_and(|a| !alpn_protocols.contains(a)) {
+        return hs_err("server selected an unoffered ALPN protocol");
+    }
+    transcript.extend_from_slice(&messages[0]);
+    let body = parse_handshake_message(&messages[1], HS_FINISHED)?;
+    let expected = tls13::finished_verify_data(alg, server_handshake_traffic_secret, &alg.hash(&transcript));
+    if !pqtlsn_crypto::ct::ct_eq(body, &expected) {
+        return hs_err("server Finished verify_data mismatch");
+    }
+    transcript.extend_from_slice(&messages[1]);
+    Ok(ResumedFlight { transcript, alpn, trailing_handshake: reader.trailing() })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -498,6 +692,93 @@ mod tests {
         m[ext_len_at..ext_len_at + 2].copy_from_slice(&((old + ext.len()) as u16).to_be_bytes());
         let body_len = m.len() - 4;
         m[1..4].copy_from_slice(&[(body_len >> 16) as u8, (body_len >> 8) as u8, body_len as u8]);
+    }
+
+    fn unhex(s: &str) -> Vec<u8> {
+        let s: String = s.split_whitespace().collect();
+        (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+    }
+
+    /// RFC 8448 section 4: the published resumption `ClientHello` (512 octets), its 477-octet binder
+    /// prefix, and the binder under the published binder key.
+    #[test]
+    fn rfc8448_binder_prefix_and_binder() {
+        let ch = unhex(include_str!("../tests/rfc8448_resumption_client_hello.hex"));
+        assert_eq!(ch.len(), 512);
+        let (n, binders) = binder_prefix(&ch).unwrap();
+        assert_eq!(n, 477);
+        assert_eq!(binders.len(), 1);
+        let alg = pqtlsn_crypto::kdf::HashAlg::Sha256;
+        let bk = unhex("69fe131a3bbad5d63c64eebcc30e395b9d8107726a13d074e389dbc8a4e47256");
+        assert_eq!(alg.hash(&ch[..n]), unhex("63224b2e4573f2d3454ca84b9d009a04f6be9e05711a8396473aefa01e924a14"));
+        assert_eq!(tls13::psk_binder(alg, &bk, &alg.hash(&ch[..n])), binders[0]);
+    }
+
+    /// Our resumption `ClientHello`: the binder verifies over our own prefix, and changing any byte
+    /// of the prefix (the client random here) changes the binder; a full-handshake check refuses it.
+    #[test]
+    fn our_resumption_hello_carries_a_valid_binder() {
+        let suite = CipherSuite::ChaCha20Poly1305Sha256;
+        let alg = suite.hash();
+        let offer = PskOffer { identity: vec![0xab; 100], obfuscated_age: 0x1234_5678 };
+        let bk = [7u8; 32];
+        let build = |random: &[u8; 32]| {
+            build_resumption_client_hello("host.test", NamedGroup::MlKem1024, &SHARE, random, &[2; 32], &[b"http/1.1".to_vec()], suite, &offer, &bk).unwrap()
+        };
+        let ch = build(&[1; 32]);
+        let (n, binders) = binder_prefix(&ch).unwrap();
+        assert_eq!(binders, vec![tls13::psk_binder(alg, &bk, &alg.hash(&ch[..n]))]);
+        let other = build(&[3; 32]);
+        assert_ne!(binder_prefix(&other).unwrap().1, binders);
+        let parsed = parse_client_hello_body(parse_handshake_message(&ch, HS_CLIENT_HELLO).unwrap()).unwrap();
+        assert_eq!(parsed.extensions.last().unwrap().0, EXT_PRE_SHARED_KEY);
+        assert!(check(&ch, &sh(0x0202, 0x1303, &[2; 32], 1568), "host.test").is_err());
+    }
+
+    fn sh_psk(selected: Option<u16>) -> Vec<u8> {
+        let mut m = sh(0x0202, 0x1303, &[2; 32], 1568);
+        if let Some(i) = selected {
+            let mut ext = EXT_PRE_SHARED_KEY.to_be_bytes().to_vec();
+            ext.extend_from_slice(&[0, 2]);
+            ext.extend_from_slice(&i.to_be_bytes());
+            // Extensions length is at body offset 2 + 32 + 1 + 32 + 2 + 1.
+            let at = 4 + 2 + 32 + 1 + 32 + 2 + 1;
+            let old = u16::from_be_bytes([m[at], m[at + 1]]) as usize;
+            m[at..at + 2].copy_from_slice(&((old + ext.len()) as u16).to_be_bytes());
+            m.extend_from_slice(&ext);
+            let body_len = m.len() - 4;
+            m[1..4].copy_from_slice(&[(body_len >> 16) as u8, (body_len >> 8) as u8, body_len as u8]);
+        }
+        m
+    }
+
+    /// The prover's resumed-hello check accepts identity 0 and refuses a full-handshake fallback,
+    /// another identity, and a full-handshake `ClientHello`; the full-handshake check refuses a
+    /// `ServerHello` that resumed.
+    #[test]
+    fn resumed_hellos_must_resume_the_offered_ticket() {
+        let suite = CipherSuite::ChaCha20Poly1305Sha256;
+        let offer = PskOffer { identity: vec![1; 40], obfuscated_age: 9 };
+        let ch = build_resumption_client_hello("host.test", NamedGroup::MlKem1024, &SHARE, &[1; 32], &[2; 32], &[], suite, &offer, &[3; 32]).unwrap();
+        let ok = check_resumed_hellos(&ch, &sh_psk(Some(0)), NamedGroup::MlKem1024, suite).unwrap();
+        assert_eq!(ok.server_share, vec![5; 1568]);
+        assert!(check_resumed_hellos(&ch, &sh_psk(None), NamedGroup::MlKem1024, suite).is_err());
+        assert!(check_resumed_hellos(&ch, &sh_psk(Some(1)), NamedGroup::MlKem1024, suite).is_err());
+        assert!(check_resumed_hellos(&ch_with(|_| {}), &sh_psk(Some(0)), NamedGroup::MlKem1024, suite).is_err());
+        assert!(check(&ch_with(|_| {}), &sh_psk(Some(0)), "host.test").is_err());
+    }
+
+    /// RFC 8448 section 3's `NewSessionTicket`.
+    #[test]
+    fn rfc8448_new_session_ticket() {
+        let m = unhex(include_str!("../tests/rfc8448_new_session_ticket.hex"));
+        let t = parse_new_session_ticket_body(parse_handshake_message(&m, HS_NEW_SESSION_TICKET).unwrap()).unwrap();
+        assert_eq!(t.lifetime, 30);
+        assert_eq!(t.age_add, 0xfad6_aac5);
+        assert_eq!(t.nonce, vec![0, 0]);
+        assert_eq!(t.ticket.len(), 178);
+        assert_eq!(&t.ticket[..4], &[0x2c, 0x03, 0x5d, 0x82]);
+        assert_eq!(t.max_early_data, Some(1024));
     }
 
     #[test]
