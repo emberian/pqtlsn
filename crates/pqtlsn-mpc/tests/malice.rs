@@ -140,3 +140,38 @@ fn a_notary_refuses_an_unsealed_or_oversized_hello() {
         assert!(matches!(notary.join().unwrap(), Err(MpcError::Refused(_))));
     }
 }
+
+/// Hypothesis 8. A server may send `KeyUpdate` at any time after its `Finished` (RFC 8446 section
+/// 4.6.3); its later records are under `SATS_1 = HKDF-Expand-Label(SATS_0, "traffic upd", "", Hl)`.
+/// Anyone holding the released `SATS_0` derives `SATS_1`, so the committed records still open to
+/// what the server sent. Before, every record after the update failed to open and an honest
+/// session's receipt did not verify. A `KeyUpdate` that shares its record with other bytes, and
+/// any post-handshake message other than `NewSessionTicket` and `KeyUpdate`, is refused.
+#[test]
+fn a_server_key_update_is_followed_and_nothing_else_is_skipped() {
+    use pqtlsn_crypto::kdf::hkdf_expand_label;
+    use pqtlsn_mpc::notarize::decrypt_response;
+    use pqtlsn_tls::record::RecordKeys;
+    use pqtlsn_tls::wire::{CONTENT_ALERT, CONTENT_APPLICATION_DATA, CONTENT_HANDSHAKE};
+    let suite = CipherSuite::ChaCha20Poly1305Sha256;
+    let s0 = vec![0x11; 32];
+    let s1 = hkdf_expand_label(suite.hash(), &s0, "traffic upd", b"", 32);
+    let (k0, k1) = (RecordKeys::new(suite, &s0), RecordKeys::new(suite, &s1));
+    let rec = |k: &RecordKeys, seq, ty, c: &[u8]| k.seal(seq, ty, c).unwrap().encode();
+    let ticket = [4u8, 0, 0, 2, 0xaa, 0xbb];
+    let update = [24u8, 0, 0, 1, 0];
+    let records = vec![
+        rec(&k0, 0, CONTENT_APPLICATION_DATA, b"HTTP/1.1 200 OK\r\n"),
+        rec(&k0, 1, CONTENT_HANDSHAKE, &ticket),
+        rec(&k0, 2, CONTENT_HANDSHAKE, &update),
+        rec(&k1, 0, CONTENT_APPLICATION_DATA, b"\r\n"),
+        rec(&k1, 1, CONTENT_ALERT, &[1, 0]),
+    ];
+    let opened = decrypt_response(suite, &s0, &records).unwrap();
+    assert_eq!(opened.plaintext, b"HTTP/1.1 200 OK\r\n\r\n");
+    assert!(opened.close_notify);
+    // Other post-handshake messages, and a KeyUpdate sharing its record, are refused.
+    let cert_request = [13u8, 0, 0, 0];
+    assert!(decrypt_response(suite, &s0, &[rec(&k0, 0, CONTENT_HANDSHAKE, &cert_request)]).is_err());
+    assert!(decrypt_response(suite, &s0, &[rec(&k0, 0, CONTENT_HANDSHAKE, &[&update[..], &ticket[..]].concat())]).is_err());
+}

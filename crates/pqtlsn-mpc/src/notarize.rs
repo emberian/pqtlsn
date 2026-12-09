@@ -248,26 +248,56 @@ pub struct OpenedResponse {
     pub close_notify: bool,
 }
 
-/// Decrypt committed server application records with the released secret. Record `i` has
-/// sequence number `i`; every record must open. Application data is concatenated, post-handshake
-/// `NewSessionTicket`s are skipped, and an alert must be the last record.
+/// Decrypt committed server application records with the released secret. Records are numbered
+/// from 0 under `SATS_0`; every record must open. Application data is concatenated. Post-handshake
+/// messages: `NewSessionTicket` is skipped (resumption needs the resumption secret, which is never
+/// derived); `KeyUpdate` moves to `SATS_(i+1) = HKDF-Expand-Label(SATS_i, "traffic upd", "", Hl)`
+/// with numbering from 0 (RFC 8446 sections 4.6.3, 7.2), and must end its record (section 5.1);
+/// anything else is refused. An alert must be the last record.
 pub fn decrypt_response(suite: CipherSuite, sats: &[u8], records: &[Vec<u8>]) -> Result<OpenedResponse> {
-    if sats.len() != suite.hash().out_len() {
+    let hl = suite.hash().out_len();
+    if sats.len() != hl {
         return Err(MpcError::Malformed("server application traffic secret"));
     }
-    let keys = RecordKeys::new(suite, sats);
+    let mut secret = zeroize::Zeroizing::new(sats.to_vec());
+    let mut keys = RecordKeys::new(suite, &secret);
+    let mut seq = 0u64;
+    let mut handshake = HandshakeReassembler::default();
     let mut plaintext = Vec::new();
     let mut close_notify = false;
-    for (seq, raw) in records.iter().enumerate() {
+    for (i, raw) in records.iter().enumerate() {
         let record = parse_record(raw).map_err(tls)?;
-        let (content, ty) = keys.open(seq as u64, &record).map_err(|_| MpcError::Refused("a committed response record does not decrypt"))?;
+        let (content, ty) = keys.open(seq, &record).map_err(|_| MpcError::Refused("a committed response record does not decrypt"))?;
+        seq += 1;
+        if ty != CONTENT_HANDSHAKE && handshake.buffered_bytes() != 0 {
+            return Err(MpcError::Malformed("a record inside a split post-handshake message"));
+        }
         match ty {
             CONTENT_APPLICATION_DATA => plaintext.extend_from_slice(&content),
-            CONTENT_HANDSHAKE => {}
-            CONTENT_ALERT if seq + 1 == records.len() => close_notify = content == [1, 0],
+            CONTENT_HANDSHAKE => {
+                handshake.push(&content);
+                while let Some(m) = handshake.pop() {
+                    match m[0] {
+                        HS_NEW_SESSION_TICKET => {}
+                        HS_KEY_UPDATE => {
+                            if m.len() != 5 || m[4] > 1 || handshake.buffered_bytes() != 0 {
+                                return Err(MpcError::Malformed("KeyUpdate"));
+                            }
+                            secret = zeroize::Zeroizing::new(pqtlsn_crypto::kdf::hkdf_expand_label(suite.hash(), &secret, "traffic upd", b"", hl));
+                            keys = RecordKeys::new(suite, &secret);
+                            seq = 0;
+                        }
+                        _ => return Err(MpcError::Malformed("a post-handshake message other than NewSessionTicket or KeyUpdate")),
+                    }
+                }
+            }
+            CONTENT_ALERT if i + 1 == records.len() => close_notify = content == [1, 0],
             CONTENT_ALERT => return Err(MpcError::Malformed("records after an alert")),
             _ => return Err(MpcError::Malformed("response record type")),
         }
+    }
+    if handshake.buffered_bytes() != 0 {
+        return Err(MpcError::Malformed("a post-handshake message cut short"));
     }
     Ok(OpenedResponse { plaintext, close_notify })
 }
