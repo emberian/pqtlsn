@@ -1,5 +1,6 @@
-//! Component timings of the asymmetric engine on the real handshake circuit (measurement only).
-//! `cargo test --release -p pqtlsn-mpc --test asym_profile -- --ignored --nocapture`
+//! Component timings of the asymmetric engine on the real handshake circuit, and the AND counts
+//! and depths of the session's stages (measurement):
+//! `cargo run --release -p pqtlsn-mpc --example asym_profile`
 
 use pqtlsn_crypto::ot::hash::{hash, tweak};
 use pqtlsn_crypto::rng::Prg;
@@ -9,11 +10,6 @@ use pqtlsn_mpc::quicksilver::{commit_ands, PBit, Prover, Verifier, MASK_BITS};
 use pqtlsn_mpc::session::{handshake_stage, Config, Mode};
 use pqtlsn_mpc::threehalves;
 use std::time::Instant;
-
-use peak_alloc::PeakAlloc;
-
-#[global_allocator]
-static HEAP: PeakAlloc = PeakAlloc;
 
 fn ms(t: Instant) -> f64 {
     t.elapsed().as_secs_f64() * 1e3
@@ -77,8 +73,7 @@ fn max_live(c: &Circuit, outputs: &[u32]) -> usize {
     best as usize
 }
 
-#[test]
-#[ignore = "measurement"]
+/// Circuit shape, hash rates, three-halves garbling and QuickSilver proving on the handshake stage.
 fn components() {
     for group in [NamedGroup::MlKem1024, NamedGroup::X25519MlKem768] {
         let cfg = Config::new(group, CipherSuite::ChaCha20Poly1305Sha256, Mode::TwoParty);
@@ -203,103 +198,8 @@ fn components() {
     }
 }
 
-fn mb(x: f32) -> f64 {
-    f64::from(x) / 1e6
-}
-
-/// Heap (current at the end, peak during) of each step of a two-party asymmetric run on the real
-/// stages, both parties in this process: the sum over parties.
-#[test]
-#[ignore = "measurement"]
-fn heap_by_step() {
-    use pqtlsn_mpc::garble::Stage;
-    use pqtlsn_mpc::gtp::{Gtp, PROVER};
-    use pqtlsn_mpc::party::{all_ok, local_parties, run_all, AsParty, Party};
-    use pqtlsn_mpc::session::{application_stage, open_stage, preprocessing_budget, request_stage, Engine};
-    struct Two {
-        party: Party,
-        gtp: Gtp,
-    }
-    impl AsParty for Two {
-        fn party(&mut self) -> &mut Party {
-            &mut self.party
-        }
-    }
-    let mut cfg = Config::new(NamedGroup::MlKem1024, CipherSuite::ChaCha20Poly1305Sha256, Mode::TwoParty);
-    cfg.engine = Engine::Asymmetric;
-    let step = |name: &str, t: Instant| {
-        println!(
-            "  {:<22} {:>8.0} ms  heap now {:>8.1} MB  peak {:>8.1} MB",
-            name,
-            ms(t),
-            mb(HEAP.current_usage() as f32),
-            mb(HEAP.peak_usage() as f32)
-        );
-        HEAP.reset_peak_usage();
-    };
-    HEAP.reset_peak_usage();
-    let t = Instant::now();
-    let (parties, _) = local_parties(2);
-    let mut ps: Vec<Two> = parties
-        .into_iter()
-        .map(|mut party| {
-            party.pre.delta |= u128::from(party.me() == PROVER);
-            Two { party, gtp: Gtp::new() }
-        })
-        .collect();
-    step("parties", t);
-    let t = Instant::now();
-    all_ok(run_all(&mut ps, |p| p.party.setup_ot())).unwrap();
-    step("base OT + Ferret setup", t);
-    let (abits, _) = preprocessing_budget(&cfg);
-    let t = Instant::now();
-    all_ok(run_all(&mut ps, |p| p.party.ensure_abits(abits))).unwrap();
-    step(&format!("abits ({abits})"), t);
-    let t = Instant::now();
-    let hs = handshake_stage(&cfg, &[1; 32]);
-    step("build handshake", t);
-    let run = |ps: &mut Vec<Two>, st: &Stage, inputs: &(dyn Fn(usize) -> Vec<u8> + Sync)| {
-        all_ok(run_all(ps, |p| {
-            let me = p.party.me();
-            p.gtp.run_stage(&mut p.party, st, &inputs(me))
-        }))
-        .unwrap()
-    };
-    let t = Instant::now();
-    let hs_in = [hs.circuit.inputs_of(0), hs.circuit.inputs_of(1)];
-    let r = run(&mut ps, &hs, &|me| vec![1; hs_in[me]]);
-    step("handshake stage", t);
-    drop(hs);
-    let (sec, master) = r[0].kept.split_at(512);
-    let t = Instant::now();
-    run(&mut ps, &open_stage(&cfg, "o", sec, b""), &|_| vec![]);
-    step("open stage", t);
-    let t = Instant::now();
-    let ap = application_stage(&cfg, master);
-    let ap_in = [ap.circuit.inputs_of(0), ap.circuit.inputs_of(1)];
-    let a = run(&mut ps, &ap, &|me| vec![0; ap_in[me]]);
-    drop(ap);
-    step("application stage", t);
-    let t = Instant::now();
-    let inner = vec![0x41u8; 135];
-    let rq = request_stage(&cfg, &a[0].kept, 0, &inner, &[pqtlsn_tls::request::ByteClass::Printable; 135]);
-    let rq_in = [rq.circuit.inputs_of(0), rq.circuit.inputs_of(1)];
-    run(&mut ps, &rq, &|me| vec![0; rq_in[me]]);
-    drop(rq);
-    step("request stage", t);
-    let t = Instant::now();
-    let v =
-        run_all(&mut ps, |p| if p.party.me() == 0 { p.gtp.prover_prove(&mut p.party) } else { p.gtp.notary_reveal_and_verify(&mut p.party, true) });
-    assert!(v.iter().all(|x| *x == Ok(true)));
-    step("reveal and prove", t);
-    drop(ps);
-    step("dropped", Instant::now());
-}
-
 /// AND counts and AND depths of the session's stages: the inputs to the rounds-versus-bytes trade
 /// (a GMW evaluation takes one round per AND level).
-#[test]
-#[ignore = "measurement"]
 fn and_depths() {
     use pqtlsn_mpc::session::{application_stage, request_stage};
     let cfg = Config::new(NamedGroup::MlKem1024, CipherSuite::ChaCha20Poly1305Sha256, Mode::TwoParty);
@@ -309,4 +209,9 @@ fn and_depths() {
     for (name, c) in [("handshake", &hs.circuit), ("application", &ap.circuit), ("request 134 B", &rq.circuit)] {
         println!("{name}: {} AND, AND depth {}", c.ands, c.and_depth());
     }
+}
+
+fn main() {
+    components();
+    and_depths();
 }

@@ -23,7 +23,7 @@ rustix = { version = "1.1", default-features = false, features = ["std", "net", 
 [dev-dependencies]
 # The unit tests inject faults into the silent OT sender too.
 pqtlsn-crypto = { path = "../pqtlsn-crypto", features = ["fault-injection"] }
-# Measurement only (tests/asym_profile.rs): a global allocator that tracks current and peak heap.
+# Measurement only (examples/party_heap.rs): a global allocator that tracks current and peak heap.
 peak_alloc = "0.3"
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
 

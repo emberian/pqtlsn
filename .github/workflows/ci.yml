@@ -35,7 +35,7 @@ jobs:
       - name: clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       # The fast tests, by name. Not run here: the end-to-end binaries (two_party, quorum,
-      # asymmetric, suites, security, malice, asym_profile, asym_loop; 1-7 GB each, minutes),
+      # asymmetric, suites, security, malice; 1-7 GB each, minutes),
       # and the live-network tests (live, ignored by default). Those that inject faults need
       # `--features fault-injection`.
       - name: pqtlsn-crypto
