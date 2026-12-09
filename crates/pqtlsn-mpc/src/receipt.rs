@@ -49,7 +49,13 @@
 //!   signed `CertificateVerify` over a transcript containing a key share fresh to the session.
 //!   That signature is the certificate's scheme, today classical (RSA, ECDSA, Ed25519);
 //! * the request records are the only records that can exist under the client application key
-//!   (made inside the computation, or, after a key-update split, by the seats), in order;
+//!   (made inside the computation, or, after a key-update split, by the seats), in order; what
+//!   holds after a split is what [`Verified::request_split`] names: the seats sealed the tail
+//!   ([`RequestSplit::KeyUpdate`]); the notary sealed it and proved it to the prover before it was
+//!   sent ([`RequestSplit::ProvedTail`]: exact, unless the notary was also on the network path,
+//!   where it could replace the tail once); or the prover sealed a private body alone
+//!   ([`RequestSplit::ProverTail`]: of the tail only its length, which the head fixes, is
+//!   attested, and the tail records are the prover's report);
 //! * of what the server received, only what [`Verified::request_binding`] says: with
 //!   [`RequestBinding::Prover`] (the default: the prover held the connection) a **prefix** of
 //!   those records, since the prover could withhold the rest; with [`RequestBinding::Seat`]
@@ -98,6 +104,7 @@
 //! alone.
 
 use crate::error::{MpcError, Result};
+use crate::keyupdate::RequestSplit;
 use crate::notarize::{decrypt_response, Notarized};
 use crate::quorum::{
     count_valid_signatures, record_root, request_commitment, response_commitment, sats_commitment, server_key_digest, statement_digest, ReleaseOrder,
@@ -144,6 +151,9 @@ pub struct Verified {
     /// What the server is attested to have received of the request records: a prefix
     /// ([`RequestBinding::Prover`]), or exactly them on one seat's word ([`RequestBinding::Seat`]).
     pub request_binding: RequestBinding,
+    /// Where the request was split at a client `KeyUpdate`, and who sealed what followed
+    /// ([`crate::keyupdate::RequestSplit`]), as the seats signed it.
+    pub request_split: RequestSplit,
     pub seats: usize,
     pub threshold: usize,
     /// Seats whose signature verified.
@@ -366,6 +376,7 @@ impl Receipt {
             key_exchange: m.key_exchange,
             peek_resistant: m.engine == Engine::Authenticated,
             request_binding: m.request_binding,
+            request_split: m.request_split,
             seats: m.seats,
             threshold: m.threshold,
             signers,

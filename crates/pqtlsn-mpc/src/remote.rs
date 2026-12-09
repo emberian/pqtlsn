@@ -162,6 +162,7 @@ const REFUSALS: &[(&[u8], &str)] = &[
     (b"other quorum", "the configuration names another quorum than the seat's roster"),
     (b"engine not served", "the notary does not serve this engine"),
     (b"key exchange not served", "the notary does not serve the split-hybrid key exchange"),
+    (b"tail not served", "the notary does not serve this request policy (a proved tail or a prover-held tail)"),
     (b"request too long", "the notary preprocesses fewer request bytes than the prover asked for"),
     (b"rho out of range", "the notary does not run this statistical parameter"),
     (b"links must be sealed", "the notary does not run unsealed links"),
@@ -601,6 +602,13 @@ pub struct NotaryLimits {
     /// commitment, from a validator its operator chose. Default: none, and chain-ordered
     /// sessions are refused.
     pub chain: Option<crate::chain::ChainSeat>,
+    /// Serve [`RequestSplit::ProvedTail`]: this notary holds `CATS_1`, seals the request after the
+    /// split and proves its keystream to the prover ([`crate::tailproof`], about 42 bytes and
+    /// 10,400 proved AND gates per 64 request bytes). Default: no.
+    pub proved_tail: bool,
+    /// Serve [`RequestSplit::ProverTail`]: the request ends in a private body the prover seals
+    /// alone, which this notary attests only by length. Default: no.
+    pub prover_tail: bool,
 }
 
 /// Where a notary that holds the server connection connects ([`NotaryLimits::hold_connection`]).
@@ -637,6 +645,8 @@ impl Default for NotaryLimits {
             puzzle_bits: 0,
             hold_connection: None,
             chain: None,
+            proved_tail: false,
+            prover_tail: false,
         }
     }
 }
@@ -666,6 +676,14 @@ pub(crate) fn check_hello(
     }
     if cfg.key_exchange == KeyExchange::SplitHybrid && !notary.limits.split_hybrid {
         return Err(b"key exchange not served");
+    }
+    let tail_served = match cfg.request_split {
+        RequestSplit::ProvedTail { .. } => notary.limits.proved_tail,
+        RequestSplit::ProverTail { .. } => notary.limits.prover_tail,
+        RequestSplit::Joint | RequestSplit::KeyUpdate { .. } => true,
+    };
+    if !tail_served {
+        return Err(b"tail not served");
     }
     if cfg.max_request_len > notary.limits.max_request_len {
         return Err(b"request too long");
@@ -967,6 +985,10 @@ mod tests {
             with(&|c| c.key_exchange = KeyExchange::SplitHybrid),
             with(&|c| c.request_split = RequestSplit::KeyUpdate { ask_server: false }),
             with(&|c| c.request_split = RequestSplit::KeyUpdate { ask_server: true }),
+            with(&|c| c.request_split = RequestSplit::ProvedTail { ask_server: false }),
+            with(&|c| c.request_split = RequestSplit::ProvedTail { ask_server: true }),
+            with(&|c| c.request_split = RequestSplit::ProverTail { ask_server: false }),
+            with(&|c| c.request_split = RequestSplit::ProverTail { ask_server: true }),
             with(&|c| c.wire_seat = Some(1)),
             with(&|c| c.release = crate::quorum::ReleaseOrder::ChainOrdered),
             with(&|c| {
@@ -997,7 +1019,7 @@ mod tests {
         };
         assert_eq!(with(0, 2), Some(&b"configuration version"[..]));
         assert_eq!(decode_config(&b[..CONFIG_LEN - 1]).err(), Some(&b"malformed configuration"[..]));
-        for (at, x) in [(5, 0), (10, 2), (44, 2), (45, 3), (48, 2)] {
+        for (at, x) in [(5, 0), (10, 2), (44, 2), (45, 7), (48, 2)] {
             assert_eq!(with(at, x), Some(&b"malformed configuration"[..]), "byte {at} = {x}");
         }
     }
@@ -1024,6 +1046,12 @@ mod tests {
         };
         assert_eq!(with(&|_| {}), None);
         assert_eq!(with(&|c| c.request_split = RequestSplit::KeyUpdate { ask_server: true }), Some(&b"invalid configuration"[..]));
+        let proved = |c: &mut Config| {
+            c.engine = Engine::Asymmetric;
+            c.request_split = RequestSplit::ProvedTail { ask_server: true };
+        };
+        assert_eq!(with(&proved), Some(&b"tail not served"[..]));
+        assert_eq!(with(&|c| c.request_split = RequestSplit::ProverTail { ask_server: true }), Some(&b"tail not served"[..]));
         assert_eq!(with(&|c| c.engine = Engine::Resumption), Some(&b"engine not served"[..]));
         assert_eq!(with(&|c| c.key_exchange = KeyExchange::SplitHybrid), Some(&b"key exchange not served"[..]));
         assert_eq!(with(&|c| c.max_request_len = 1 << 20), Some(&b"request too long"[..]));

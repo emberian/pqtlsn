@@ -114,7 +114,7 @@ What it needs and what it gives:
   name, exact `Content-Length`, one request), and the hidden bytes are constrained inside the computation to
   printable ASCII, so nothing can be smuggled past the seats in a "hidden" header value. This costs megabytes
   per kilobyte of request.
-- **Key-update split** (`pqtlsn_mpc::keyupdate`), for large requests, in a quorum only. The request line and
+- **Key-update split, seats seal** (`RequestSplit::KeyUpdate`), for large requests, in a quorum only. The request line and
   the credential header are encrypted inside the computation; the client then sends a TLS 1.3 `KeyUpdate`;
   the next client key is derived inside the computation and goes to the seats, which encrypt the rest of the
   request (public anyway) in the clear. The cost does not grow with the request: about 4 MB for a 10 kB
@@ -125,6 +125,26 @@ What it needs and what it gives:
   against the prover as against a verifier: a quorum runs the split only if its configuration names that seat
   (`Config::wire_seat`), and the receipt carries the name, so a verifier can refuse to trust one seat for the
   request. A prover that runs the split trusts that seat with its credential for that request.
+- **Proved tail** (`RequestSplit::ProvedTail`, `pqtlsn_mpc::tailproof`), two parties, asymmetric engine,
+  `TLS_CHACHA20_POLY1305_SHA256`, opt-in per request and signed in the statement's split byte (3 or 4). The same
+  split, with the one check the split lacked: the notary seals the rest of the request under the next client key
+  and, before the prover sends a byte of it, proves to the prover in zero knowledge that the keystream of every
+  record is the one that key gives (QuickSilver with the notary as prover, over its garbled labels of the key,
+  which are already IT-MACs under the prover's garbling offset; the circuits are the Lean programs
+  `traffic_keys_sha256` and `chacha20_block`). A notary that seals another body is refused before anything is
+  sent (`tests/proved_tail.rs`). Measured: 3.9 MB request phase at 10 kB, 10 MB at 100 kB (two parties, in
+  process), against 44 MB for 10 kB joint; live, `pq.cloudflareresearch.com` answered `200` to both sizes.
+  **What it weakens:** a notary that is also on the network path between the prover and the server can drop
+  the proved records and put another body of the same length in their place (the head, with the request line
+  and every header, stays the computation's), once, under the prover's credential, and the prover does not
+  learn of it. With the request encrypted jointly a seat on the path can only deny service. As with any request
+  in several records, the prover can withhold the last ones, so the server may answer an incomplete request.
+- **Prover-held tail** (`RequestSplit::ProverTail`, split byte 5 or 6), any mode and the two main engines: for a
+  request that ends in one private body of class `Any`, the head is made by the computation and the body is
+  sealed by the prover alone under the next client key, which no seat ever holds. The seats attest the head
+  exactly and of the body only its length, which is what they attest of a private body encrypted jointly; the
+  tail records in the receipt are the prover's report. The cost is the split's, at any length.
+- A notary serves either policy only if its operator enables it (`NotaryLimits::{proved_tail, prover_tail}`).
 
 ### Where the notary sits
 
@@ -167,8 +187,9 @@ receipt's statement names no response: `--resp-commit` with the request account'
 it, and without it the response is reported unbound and not opened.
 
 It attests that a server holding the certified key for that name completed this handshake; that the request
-records are the only ones that can exist under the client key (or, with the key-update split, that the seats
-produced the rest); of what the server received, a prefix of those records when the prover held the
+records are the only ones that can exist under the client key (or, with a key-update split, what the signed
+split byte says of the rest: the seats sealed it, the notary sealed it and proved it to the prover, or the
+prover sealed a private body that is attested only by length); of what the server received, a prefix of those records when the prover held the
 connection, or exactly those records on the word of the one seat that held it (the receipt says which); and
 that the response ciphertext was fixed before anyone on the prover's side could hold the server's key. No
 proper prefix of a request in the grammar is a complete HTTP request, so a server that received only a prefix

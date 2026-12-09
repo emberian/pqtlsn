@@ -76,6 +76,7 @@ pub mod shamir;
 pub mod signer;
 pub mod sol;
 pub mod split_hybrid;
+pub mod tailproof;
 pub mod threehalves;
 pub mod triple;
 pub mod view;

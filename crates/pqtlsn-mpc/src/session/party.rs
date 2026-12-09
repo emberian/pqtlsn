@@ -869,15 +869,9 @@ impl SessionParty {
         }
         let hl = cfg.suite.hash().out_len();
         let (cats, key_iv) = keys.split_at(8 * hl);
-        let split = match cfg.request_split {
-            RequestSplit::Joint => plaintext.len(),
-            RequestSplit::KeyUpdate { .. } => keyupdate::split_point(&template, private),
-        };
+        let split = cfg.request_split.split(&template, private, &checked.classes)?;
         // A split with nothing after it is the joint encryption.
-        let ask = match cfg.request_split {
-            RequestSplit::KeyUpdate { ask_server } if split < plaintext.len() => Some(ask_server),
-            _ => None,
-        };
+        let ask = cfg.request_split.ask_server().filter(|_| split < plaintext.len());
         let mut records = Vec::new();
         if split > 0 {
             // Seats never see the private bytes: their copy of the plaintext has them zeroed, and
@@ -893,10 +887,24 @@ impl SessionParty {
             records.push(self.mpc_record(key_iv, &inner, &vec![ByteClass::Public; inner.len()])?);
             let out = self.run_stage(&keyupdate::key_update_stage(&cfg, cats), &[])?;
             let me = self.party.me();
-            // After the split every byte is public, so the template is the plaintext there.
+            // After the split every byte is public (the template is the plaintext there), except
+            // under a prover-held tail, where it is one private body the seats hold as zeros.
             let tail = &template[split..];
-            let tail_records = if me == 0 {
-                unframe_records(&self.party.net.recv(1)?).ok_or(MpcError::Malformed("tail records"))?
+            let tail_records = if cfg.request_split.prover_holds_tail_key() {
+                self.prover_tail(&out, &plaintext[split..])?
+            } else if me == 0 {
+                let recs = unframe_records(&self.party.net.recv(1)?).ok_or(MpcError::Malformed("tail records"))?;
+                if matches!(cfg.request_split, RequestSplit::ProvedTail { .. }) {
+                    // Before one byte of it is sent: the notary proves that every record carries the
+                    // keystream `CATS_1` gives over the template's tail (`crate::tailproof`).
+                    let g = self.gtp.as_ref().ok_or(MpcError::Protocol("a proved tail runs under the asymmetric engine"))?;
+                    let mut checker = crate::tailproof::Checker::new(self.party.pre.delta, out.kept.iter().map(|h| g.label(*h)).collect());
+                    match crate::tailproof::check(&mut self.party, &mut checker, &recs, tail) {
+                        Err(MpcError::Cheat { check: Check::Proof, .. }) if self.party.fault == Fault::SkipTailProof => {}
+                        r => r?,
+                    }
+                }
+                recs
             } else {
                 let cats1 = from_bits(out.outputs[me - 1].as_ref().ok_or(MpcError::Protocol("CATS_1 output"))?);
                 let mut recs = keyupdate::seal_tail(cfg.suite, &cats1, tail)?;
@@ -912,6 +920,14 @@ impl SessionParty {
                         sent[0][7] ^= 1;
                     }
                     self.party.net.send(0, frame_records(&sent))?;
+                }
+                if matches!(cfg.request_split, RequestSplit::ProvedTail { .. }) {
+                    // The commitment to CATS_1: this notary's active labels of the kept wires.
+                    let bits = out.outputs[0].as_ref().ok_or(MpcError::Protocol("CATS_1 output"))?;
+                    let g = self.gtp.as_ref().ok_or(MpcError::Protocol("a proved tail runs under the asymmetric engine"))?;
+                    let committed = bits.iter().zip(&out.kept).map(|(b, h)| crate::quicksilver::PBit { bit: *b, mac: g.label(*h) }).collect();
+                    let contents: Vec<usize> = tail.chunks(keyupdate::MAX_RECORD_CONTENT).map(<[u8]>::len).collect();
+                    crate::tailproof::prove(&mut self.party, &mut crate::tailproof::Seat::new(committed), &contents)?;
                 }
                 if self.party.fault == Fault::ForgeTail {
                     // Another tail of the same length: the last byte before the body's end changed.
@@ -934,7 +950,7 @@ impl SessionParty {
                     return Err(MpcError::Cheat { check: Check::Broadcast, peer: Some(p) });
                 }
             }
-            if me == 0 {
+            if me == 0 && !cfg.request_split.prover_holds_tail_key() {
                 self.tail = Some((tail_records.clone(), tail.to_vec()));
             }
             records.extend(tail_records);
@@ -1022,6 +1038,29 @@ impl SessionParty {
         record.extend_from_slice(&tag);
         self.seq += 1;
         Ok(record)
+    }
+
+    /// A prover-held tail ([`RequestSplit::ProverTail`]): the prover, the only party the key-update
+    /// stage gave `CATS_1`, seals `body` and tells the seats the records it sends. They cannot open
+    /// them and attest nothing of them but their sizes, which the head's `Content-Length` fixes;
+    /// the request commitment covers them as the prover's report.
+    fn prover_tail(&mut self, out: &crate::garble::StageResult, body: &[u8]) -> Result<Vec<Vec<u8>>> {
+        let sizes: Vec<usize> = body.chunks(keyupdate::MAX_RECORD_CONTENT).map(|c| 5 + c.len() + 1 + 16).collect();
+        if self.party.me() == 0 {
+            let cats1 = from_bits(out.outputs[0].as_ref().ok_or(MpcError::Protocol("CATS_1 output"))?);
+            let recs = keyupdate::seal_tail(self.cfg.suite, &cats1, body)?;
+            self.client_update = Some(cats1);
+            let framed = frame_records(&recs);
+            for p in self.party.net.peers().collect::<Vec<_>>() {
+                self.party.net.send(p, framed.clone())?;
+            }
+            return Ok(recs);
+        }
+        let recs = unframe_records(&self.party.net.recv(0)?).ok_or(MpcError::Malformed("tail records"))?;
+        if recs.iter().map(Vec::len).ne(sizes.iter().copied()) || recs.iter().any(|r| r[0] != pqtlsn_tls::wire::CONTENT_APPLICATION_DATA) {
+            return Err(MpcError::Cheat { check: Check::PublicInput, peer: Some(0) });
+        }
+        Ok(recs)
     }
 
     /// The seats hand `CATS_1` to the prover once the response is committed; the prover checks

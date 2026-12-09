@@ -940,3 +940,63 @@ fn remote_notary_serves_chain_order_only_for_an_open_request_it_can_watch() {
     assert_eq!(report.signed.as_deref(), Some(&n.release.signed_message[..]));
     let _ = std::fs::remove_file(&journal);
 }
+
+/// The proved tail under chain-ordered release (`pqtlsn_mpc::tailproof`): a 20 kB body after the
+/// credential line, split at a client `KeyUpdate` with `update_requested`; the notary seals the
+/// two tail records and proves their keystream to the prover before they are sent. The server
+/// receives exactly the request, the commitment lands finalized, the notary signs after its
+/// forward proof and releases, and the signed statement names the policy (split byte 4).
+#[test]
+fn a_proved_tail_is_accepted_under_chain_order() {
+    use pqtlsn_mpc::keyupdate::RequestSplit;
+    use pqtlsn_tls::request::{encode_template, redact, template_digest};
+    let _g = serial();
+    let body = common::server::large_body(20_000);
+    let mut req = format!(
+        "POST /v1/messages HTTP/1.1\r\nAuthorization: Bearer sk-live-0123456789abcdefghijklmnop\r\nHost: notary.test\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    req.extend_from_slice(&body);
+    let start = req.windows(7).position(|w| w == b"Bearer ").unwrap() + 7;
+    let bearer = start..start + req[start..].iter().position(|b| *b == b'\r').unwrap();
+    let chain = Arc::new(FakeChain::default());
+    let pk = pqtlsn_crypto::jorts::JortsKey::generate([4; 32], [5; 20]).public_key();
+    chain.add_seat_set(SEAT_SET, &[(OWNER, pk)]);
+    let private = [bearer.clone()];
+    chain.register(ACCT, SUBMITTER, 1_000, template_digest(&encode_template(&redact(&req, &private), &private)));
+    let posting = Arc::new(Posting { chain: chain.clone(), forge: false, posted: Mutex::new(None) });
+    let journal = fresh_journal("proved-tail");
+    let mut cfg = asymmetric(NamedGroup::X25519MlKem768);
+    cfg.release = pqtlsn_mpc::quorum::ReleaseOrder::ChainOrdered;
+    cfg.context = ACCT;
+    cfg.request_split = RequestSplit::ProvedTail { ask_server: true };
+    cfg.max_request_len = 200;
+    let (pki, policy) = test_pki();
+    let mut session = Session::unprepared(cfg, policy).unwrap();
+    let jorts = JortsSeat::new(pqtlsn_crypto::jorts::JortsKey::generate([4; 32], [5; 20]), Some(&journal)).unwrap();
+    let mldsa = pqtlsn_crypto::mldsa::SigningKey::generate(&mut Prg::from_os());
+    session.set_identity(NOTARY, Arc::new(SeatIdentity { mldsa, jorts: Some(jorts) }));
+    session.parties[PROVER].set_chain(chain.clone(), Some(posting.clone()));
+    session.parties[NOTARY].set_chain(chain.clone(), None);
+    session.parties[NOTARY].set_releaser(chain.clone(), OWNER);
+    for p in &mut session.parties {
+        p.set_chain_poll(std::time::Duration::from_millis(5), std::time::Duration::from_secs(20));
+    }
+    session.prepare().unwrap();
+    let (r, seen) = run_against_test_server(&mut session, pki, ServerFault::None, &req, &private);
+    let n = r.unwrap();
+    assert_eq!(seen.request, req, "the server received exactly the request");
+    assert_eq!(seen.client_updates, 1);
+    assert_eq!(n.request_records.len(), 4, "head, KeyUpdate, two proved tail records");
+    assert_eq!(n.response_plaintext, RESPONSE);
+    let parsed = SignedMessage::parse(&n.release.signed_message).unwrap();
+    assert_eq!(parsed.request_split, RequestSplit::ProvedTail { ask_server: true }, "the statement names the policy");
+    let digest = pqtlsn_mpc::quorum::statement_digest(&n.release.signed_message).unwrap();
+    assert_eq!(*chain.pending.lock().unwrap(), vec![(ACCT, digest, true)]);
+    let resp = pqtlsn_mpc::quorum::chain_response_commitment(&n.response_records).unwrap();
+    check_release(&chain, &pk, &digest, &resp, n.response_records.len() as u32, &seen.sats);
+    assert!(session.parties[NOTARY].gtp.as_ref().unwrap().proven(), "the notary signed after the forward proof");
+    let _ = std::fs::remove_file(&journal);
+}

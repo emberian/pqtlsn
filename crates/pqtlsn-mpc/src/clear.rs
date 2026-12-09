@@ -254,17 +254,11 @@ impl HandshakeEngine for ClearEngine {
             return Err(MpcError::Refused("one request per session"));
         }
         let template = pqtlsn_tls::request::redact(plaintext, private);
-        pqtlsn_tls::request::check_request(&template, private, &self.policy.server_name)
+        let checked = pqtlsn_tls::request::check_request(&template, private, &self.policy.server_name)
             .map_err(|_| MpcError::Refused("the request template is outside the request grammar"))?;
         self.request_template = pqtlsn_tls::request::template_digest(&pqtlsn_tls::request::encode_template(&template, private));
-        let split = match self.request_split {
-            RequestSplit::Joint => plaintext.len(),
-            RequestSplit::KeyUpdate { .. } => keyupdate::split_point(&template, private),
-        };
-        let ask = match self.request_split {
-            RequestSplit::KeyUpdate { ask_server } if split < plaintext.len() => Some(ask_server),
-            _ => None,
-        };
+        let split = self.request_split.split(&template, private, &checked.classes)?;
+        let ask = self.request_split.ask_server().filter(|_| split < plaintext.len());
         let too_long = |_| MpcError::Protocol("request too long for one record");
         let mut records = Vec::new();
         if split > 0 {

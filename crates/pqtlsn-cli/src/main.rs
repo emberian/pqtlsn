@@ -253,6 +253,14 @@ enum Commands {
         /// (`notary-serve --hold-connection`).
         #[arg(long)]
         notary_holds_connection: bool,
+        /// Split the request at a client `KeyUpdate` after the last redacted header line; the
+        /// notary seals the rest and proves its keystream to this prover before it is sent
+        /// (`pqtlsn_mpc::tailproof`). The cost no longer grows with the body. Asymmetric engine,
+        /// ChaCha20-Poly1305. What it weakens: a notary that is also on the network path to the
+        /// server could replace the body (same length, same headers) once under your credential.
+        /// With `--notary`, the notary must serve it (`notary-serve --serve-proved-tail`).
+        #[arg(long)]
+        proved_tail: bool,
         #[command(flatten)]
         sol: SolArgs,
     },
@@ -268,6 +276,10 @@ enum Commands {
         /// notary signs for it rests on X25519 not being broken by the prover during the session.
         #[arg(long)]
         serve_split_hybrid: bool,
+        /// Also serve the proved tail (`notarize-2pc --proved-tail`): seal the request after the
+        /// prover's `KeyUpdate` and prove its keystream to the prover.
+        #[arg(long)]
+        serve_proved_tail: bool,
         /// Stop after this many sessions.
         #[arg(long)]
         sessions: Option<usize>,
@@ -583,6 +595,8 @@ struct RequestOptions {
     /// A POST body (else a GET).
     data: Option<Vec<u8>>,
     notary_holds_connection: bool,
+    /// [`RequestSplit::ProvedTail`] with `update_requested`.
+    proved_tail: bool,
 }
 
 /// Where the notary seats run.
@@ -650,6 +664,12 @@ fn notarize(
     let mode = if seats == 1 { Mode::TwoParty } else { Mode::Quorum { seats, threshold } };
     let mut cfg = Config::new(group, suite, mode);
     cfg.max_request_len = request.len();
+    if options.proved_tail {
+        cfg.request_split = pqtlsn_mpc::keyupdate::RequestSplit::ProvedTail { ask_server: true };
+        // The computation encrypts only through the last redacted line.
+        let split = pqtlsn_mpc::keyupdate::split_point(&pqtlsn_tls::request::redact(&request, &private), &private);
+        cfg.max_request_len = (split + 1).max(16);
+    }
     if options.notary_holds_connection {
         if seats != 1 {
             return Err("--notary-holds-connection is for the two-party mode".into());
@@ -778,6 +798,13 @@ fn render(v: &Verified) -> serde_json::Value {
             pqtlsn_mpc::receipt::RequestBinding::Prover => "a prefix of the request records (the prover held the connection)".to_string(),
             pqtlsn_mpc::receipt::RequestBinding::Seat(k) => format!("exactly the request records, on the word of seat {k}, which held the connection"),
         },
+        "request_split": match v.request_split {
+            pqtlsn_mpc::keyupdate::RequestSplit::Joint => "none: every request record made by the computation",
+            pqtlsn_mpc::keyupdate::RequestSplit::KeyUpdate { .. } => "at a client KeyUpdate; the seats sealed the rest",
+            pqtlsn_mpc::keyupdate::RequestSplit::ProvedTail { .. } =>
+                "at a client KeyUpdate; the notary sealed the rest and proved it to the prover before it was sent (a notary also on the network path could have replaced it once)",
+            pqtlsn_mpc::keyupdate::RequestSplit::ProverTail { .. } => "at a client KeyUpdate; the prover sealed a private body alone, attested only by its length",
+        },
         "seats": v.seats,
         "threshold": v.threshold,
         "signers": v.signers,
@@ -820,7 +847,7 @@ fn read_seed(path: &str) -> Result<[u8; 32], String> {
 ///   "max_sessions": 8, "memory_budget_mb": 6000,
 ///   "deadlines_s": { "hello": 20, "phase": 60, "idle": 60 },
 ///   "limits": { "max_request_len": 16383, "puzzle_bits": 18, "provers": null, "split_hybrid": false,
-///               "hold_connection_port": null },
+///               "proved_tail": false, "prover_tail": false, "hold_connection_port": null },
 ///   "chain": { "rpc": ["127.0.0.1:8899", "https://rpc.example.org"], "program": "<base58>",
 ///              "genesis": "<base58>", "poll_ms": 500, "timeout_s": 300 },
 ///   "log": "-" }
@@ -923,6 +950,8 @@ fn notary_daemon(path: &str) -> Result<(), String> {
         max_request_len: num(&l, "max_request_len", NotaryLimits::default().max_request_len as u64)? as usize,
         puzzle_bits: u8::try_from(num(&l, "puzzle_bits", 0)?).map_err(|_| bad("limits.puzzle_bits"))?,
         split_hybrid: l.get("split_hybrid").and_then(serde_json::Value::as_bool).unwrap_or(false),
+        proved_tail: l.get("proved_tail").and_then(serde_json::Value::as_bool).unwrap_or(false),
+        prover_tail: l.get("prover_tail").and_then(serde_json::Value::as_bool).unwrap_or(false),
         provers,
         hold_connection: match l.get("hold_connection_port") {
             None | Some(serde_json::Value::Null) => None,
@@ -1039,7 +1068,14 @@ fn notary_signer(
     serve_signer(&listener, &signer, &uids, 64).map_err(|e| e.to_string())
 }
 
-fn notary_serve(listen: &str, engines: &[EngineChoice], split_hybrid: bool, hold_connection: bool, sessions: Option<usize>) -> Result<(), String> {
+fn notary_serve(
+    listen: &str,
+    engines: &[EngineChoice],
+    split_hybrid: bool,
+    proved_tail: bool,
+    hold_connection: bool,
+    sessions: Option<usize>,
+) -> Result<(), String> {
     use pqtlsn_mpc::remote::{serve_notary, NotaryConfig};
     let engines: Vec<Engine> =
         if engines.is_empty() { vec![Engine::Authenticated, Engine::Asymmetric] } else { engines.iter().map(|e| e.engine()).collect() };
@@ -1051,6 +1087,7 @@ fn notary_serve(listen: &str, engines: &[EngineChoice], split_hybrid: bool, hold
         identity: std::sync::Arc::new(pqtlsn_crypto::mldsa::SigningKey::from_seed(&seed)),
         limits: pqtlsn_mpc::remote::NotaryLimits {
             split_hybrid,
+            proved_tail,
             hold_connection: hold_connection.then_some(pqtlsn_mpc::remote::Upstream::Port(443)),
             ..Default::default()
         },
@@ -1146,8 +1183,8 @@ fn main() {
     let result = match cli.command {
         Commands::Probe { host_port } => probe(&host_port),
         Commands::Template { url, redact_header, headers, out } => template(&url, &headers, &redact_header, out.as_deref()),
-        Commands::NotaryServe { listen, engine, serve_split_hybrid, sessions, hold_connection } => {
-            notary_serve(&listen, &engine, serve_split_hybrid, hold_connection, sessions)
+        Commands::NotaryServe { listen, engine, serve_split_hybrid, serve_proved_tail, sessions, hold_connection } => {
+            notary_serve(&listen, &engine, serve_split_hybrid, serve_proved_tail, hold_connection, sessions)
         }
         Commands::NotaryDaemon { config } => notary_daemon(&config),
         #[cfg(unix)]
@@ -1173,6 +1210,7 @@ fn main() {
             out,
             data,
             notary_holds_connection,
+            proved_tail,
             sol,
         } => {
             let sol = match sol.resolve() {
@@ -1202,7 +1240,7 @@ fn main() {
                 engine.engine(),
                 kx,
                 notary.as_deref().map_or(Remote::InProcess, Remote::Pair),
-                &RequestOptions { data, notary_holds_connection },
+                &RequestOptions { data, notary_holds_connection, proved_tail },
                 &out,
                 sol.as_ref(),
             )

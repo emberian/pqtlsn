@@ -754,13 +754,20 @@ impl SessionParty {
                 && self.sats_share.is_some()
                 && self.party.fault != Fault::RefuseToSign
                 || self.party.fault == Fault::Collude && self.sats_share.is_some();
-            // Chain-ordered release: exactly one request record (nothing for the prover to
-            // withhold), and the statement's digest committed for the request account, finalized,
-            // before anything is opened or signed (`crate::chain`).
+            // Chain-ordered release: the request is one joint record (nothing for the prover to
+            // withhold), or a split whose tail is proved to the prover or held by it, which
+            // `Config::check` admits and the signed split byte names (the prover can then withhold
+            // a suffix of the records, as with any split); and the statement's digest committed
+            // for the request account, finalized, before anything is opened or signed
+            // (`crate::chain`).
+            let request_shape = match cfg.request_split {
+                RequestSplit::Joint => self.request_records.len() == 1,
+                RequestSplit::ProvedTail { .. } | RequestSplit::ProverTail { .. } => !self.request_records.is_empty(),
+                RequestSplit::KeyUpdate { .. } => false,
+            };
             let mut reg = None;
             let acceptable = acceptable
-                && (cfg.release != ReleaseOrder::ChainOrdered
-                    || self.request_records.len() == 1 && self.chain_committed(&stmt_bytes).map(|r| reg = Some(r)).is_ok());
+                && (cfg.release != ReleaseOrder::ChainOrdered || request_shape && self.chain_committed(&stmt_bytes).map(|r| reg = Some(r)).is_ok());
             // The statement (or, under chain order, the finalized commitment) fixes the response,
             // so the inputs can be opened now.
             let acceptable = match self.gtp.as_mut() {

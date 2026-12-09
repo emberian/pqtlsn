@@ -119,9 +119,11 @@ pub struct Config {
     /// ([`crate::split_hybrid`]). Named in the signed engine byte.
     pub key_exchange: KeyExchange,
     /// Where request bytes are encrypted ([`crate::keyupdate`]). With a split, `max_request_len`
-    /// sizes only the part through the last private byte. Refused in the two-party mode, and in a
-    /// quorum unless [`Config::wire_seat`] names the seat it trusts for request binding
-    /// ([`split_allowed`]).
+    /// sizes only the part through the last private byte. The seats sealing the tail unchecked
+    /// ([`RequestSplit::KeyUpdate`]) are refused in the two-party mode, and in a quorum unless
+    /// [`Config::wire_seat`] names the seat it trusts for request binding ([`split_allowed`]); the
+    /// proved tail is two-party and asymmetric; the prover-held tail runs anywhere but the
+    /// resumption engine.
     pub request_split: RequestSplit,
     /// The seat (party index, `1..=N`) that holds the TCP connection to the server: it forwards the
     /// prover's connection, logs it, and checks that exactly the agreed request records went up
@@ -207,11 +209,21 @@ impl Config {
         if self.wire_seat.is_some_and(|k| k == 0 || k > seats) {
             return Err("the seat holding the server connection is not a seat");
         }
-        if self.request_split != RequestSplit::Joint && self.mode == Mode::TwoParty {
+        if matches!(self.request_split, RequestSplit::KeyUpdate { .. }) && self.mode == Mode::TwoParty {
             return Err("a key-update split needs a quorum: with one notary, the notary alone seals the request after the split");
         }
         if !split_allowed(self) {
             return Err("a key-update split in a quorum needs the seat holding the server connection named");
+        }
+        // The proved tail: the notary's garbled labels of the kept `CATS_1` are the commitment its
+        // proof starts from (`crate::tailproof`), and its circuits are for SHA-256 and ChaCha20.
+        if matches!(self.request_split, RequestSplit::ProvedTail { .. })
+            && (self.mode != Mode::TwoParty
+                || self.engine != Engine::Asymmetric
+                || self.suite != CipherSuite::ChaCha20Poly1305Sha256
+                || self.wire_seat.is_some())
+        {
+            return Err("a proved tail is two-party, under the asymmetric engine, TLS_CHACHA20_POLY1305_SHA256, the prover holding the connection");
         }
         if matches!(self.engine, Engine::Asymmetric | Engine::Resumption) && self.mode != Mode::TwoParty {
             return Err("the garble-then-prove engines serve the two-party mode only");
@@ -260,8 +272,14 @@ impl Config {
             if self.key_exchange != KeyExchange::Shared {
                 return Err("chain-ordered release needs the key exchange shared");
             }
-            if self.request_split != RequestSplit::Joint || self.wire_seat.is_some() {
-                return Err("chain-ordered release needs the request encrypted jointly and sent by the prover");
+            // Every request byte is either made by the computation, sealed by the notary and proved
+            // to the prover before it is sent, or (a prover-held tail) a private body the statement
+            // leaves unattested; never sealed by a seat the prover cannot check, never on a seat's
+            // socket.
+            if matches!(self.request_split, RequestSplit::KeyUpdate { .. }) || self.wire_seat.is_some() {
+                return Err(
+                    "chain-ordered release needs the request made by the computation, a proved tail, or a prover-held tail, sent by the prover",
+                );
             }
         }
         Ok(())
@@ -282,7 +300,11 @@ impl Config {
     }
 }
 
-/// Whether the configuration may split a request at a key update: only in a quorum whose
+/// Whether the configuration may split a request at a key update. A proved tail
+/// ([`RequestSplit::ProvedTail`]: the notary proves the tail to the prover before it is sent) and a
+/// prover-held tail ([`RequestSplit::ProverTail`]: no seat holds `CATS_1`) may, subject to
+/// [`Config::check`]'s other rules. The seats sealing the tail unchecked
+/// ([`RequestSplit::KeyUpdate`]) only in a quorum whose
 /// configuration names the seat holding the server connection ([`Config::wire_seat`]) and so
 /// trusts that one seat for the request after the split. Every seat of a quorum holds `CATS_1`;
 /// the seat at the server's end of the connection could send another tail by itself while the
@@ -295,5 +317,8 @@ impl Config {
 /// credential (review F2; `tests/realistic.rs`, `a_two_party_split_is_refused`).
 #[must_use]
 pub fn split_allowed(cfg: &Config) -> bool {
-    cfg.request_split == RequestSplit::Joint || (cfg.mode != Mode::TwoParty && cfg.wire_seat.is_some())
+    match cfg.request_split {
+        RequestSplit::Joint | RequestSplit::ProvedTail { .. } | RequestSplit::ProverTail { .. } => true,
+        RequestSplit::KeyUpdate { .. } => cfg.mode != Mode::TwoParty && cfg.wire_seat.is_some(),
+    }
 }

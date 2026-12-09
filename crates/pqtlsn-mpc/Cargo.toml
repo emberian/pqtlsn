@@ -57,3 +57,7 @@ required-features = ["fault-injection"]
 [[test]]
 name = "resumption"
 required-features = ["fault-injection"]
+
+[[test]]
+name = "proved_tail"
+required-features = ["fault-injection"]

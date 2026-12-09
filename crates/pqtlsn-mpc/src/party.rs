@@ -77,6 +77,9 @@ pub enum Fault {
     /// tail of its own under `CATS_1` in place of the agreed one, through its relay
     /// ([`crate::relay`]), and sign the agreed one.
     ForgeTail,
+    /// (Prover, proved tail) send the notary's tail records without checking its proof: the
+    /// key-update split as built, which review F2 found open to [`Fault::SubstituteTail`].
+    SkipTailProof,
 }
 
 pub struct Party {

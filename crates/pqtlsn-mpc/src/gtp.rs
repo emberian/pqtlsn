@@ -576,6 +576,13 @@ impl Gtp {
         Ok(())
     }
 
+    /// The label of session wire `h`: the zero-label at the prover, the active label at the notary.
+    /// For a wire with value `z` the notary's is `W^0 xor z Delta_0`, an IT-MAC on `z` under the
+    /// prover's `Delta_0` whose key the prover holds ([`crate::tailproof`] proves from these).
+    pub(crate) fn label(&self, h: Handle) -> u128 {
+        self.labels[h as usize]
+    }
+
     fn push_label(&mut self, l: u128) -> Handle {
         self.labels.push(l);
         (self.labels.len() - 1) as Handle
