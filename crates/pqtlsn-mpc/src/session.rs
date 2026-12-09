@@ -363,6 +363,22 @@ pub fn handshake_stage(cfg: &Config, ek_hash: &[u8; 32], server_share: &[u8], he
     let mut b = Builder::new();
     let width = gadgets::decode_rounding_bits(n).unwrap_or(12);
     let w_in: Vec<Vec<Bits>> = (0..n).map(|p| (0..256).map(|_| b.inputs(p, width)).collect()).collect();
+    let id = stage_id("handshake", &[&cfg.group.id().to_be_bytes(), &cfg.suite.id().to_be_bytes(), &[n as u8], ek_hash, server_share, hello_hash]);
+    // ML-KEM groups with SHA-256: the Lean-emitted program `handshake_mlkem_sha256_n*_k*.prog`,
+    // proved to output CHTS ‖ SHTS ‖ MS of RFC 8446 §7.1 on K = SHA3-512(m ‖ H(ek))[..32], where
+    // m is the decode of the rounded shares (`PqTlsn.Circuit.Handshake.handshake_eval`, composed
+    // with `PqTlsn.Circuit.Decode.decode_n*_k*` for the FIPS 203 bit). Its input layout is party
+    // `p`'s bit `j` of coefficient `i` at `(256 p + i) width + j`, as `w_in` above.
+    let program = (!cfg.group.has_x25519() && alg == pqtlsn_crypto::kdf::HashAlg::Sha256)
+        .then(|| gadgets::decode_rounding_bits(n).and_then(|k| crate::xorand::Program::handshake(n, k)))
+        .flatten();
+    if let Some(program) = program {
+        let mut x: Bits = w_in.into_iter().flatten().flatten().collect();
+        x.extend(const_bytes(ek_hash));
+        x.extend(const_bytes(hello_hash));
+        let keep = program.prog().instantiate(&mut b, &x);
+        return Stage { id, circuit: b.finish(), carried: vec![], outputs: vec![], keep };
+    }
     let u_in: Option<Vec<Bits>> = cfg.group.has_x25519().then(|| (0..n).map(|p| b.inputs(p, 255)).collect());
     let m = match gadgets::decode_rounding_bits(n) {
         Some(k) => gadgets::mlkem_decode_rounded(&mut b, &w_in, k),
@@ -388,13 +404,7 @@ pub fn handshake_stage(cfg: &Config, ek_hash: &[u8; 32], server_share: &[u8], he
     let derived = gadgets::hkdf_expand_label(&mut b, &hs_key, "derived", &alg.hash(b""), hl);
     let d_key = gadgets::hmac_key(&mut b, alg, &derived);
     let ms = gadgets::hmac(&mut b, &d_key, &const_bytes(&vec![0u8; hl]));
-    Stage {
-        id: stage_id("handshake", &[&cfg.group.id().to_be_bytes(), &cfg.suite.id().to_be_bytes(), &[n as u8], ek_hash, server_share, hello_hash]),
-        circuit: b.finish(),
-        carried: vec![],
-        outputs: vec![],
-        keep: secrets.into_iter().chain(ms).collect(),
-    }
+    Stage { id, circuit: b.finish(), carried: vec![], outputs: vec![], keep: secrets.into_iter().chain(ms).collect() }
 }
 
 /// The noise of key generation: for each of the `2 k 256` coefficients of `s || e`, every party's
@@ -1448,6 +1458,53 @@ mod tests {
         m.extend(const_bytes(&[0x5a; 32]));
         let _ = gadgets::sha3_512_short(&mut b, &m);
         (decode, b.finish())
+    }
+
+    /// The handshake stage for ML-KEM groups and SHA-256 (the Lean-emitted program) against the
+    /// native RFC 8446 schedule on the message the rounded shares decode to, for every party count
+    /// with an emitted program; the hybrid group and SHA-384 (gadget compositions) likewise.
+    #[test]
+    fn handshake_stage_matches_the_native_key_schedule() {
+        use pqtlsn_crypto::kdf::{self, hkdf_extract};
+        let mut prg = Prg::new(&[0x7c; 32], 0);
+        let modes = [
+            Mode::TwoParty,
+            Mode::Quorum { seats: 2, threshold: 2 },
+            Mode::Quorum { seats: 3, threshold: 2 },
+            Mode::Quorum { seats: 4, threshold: 3 },
+        ];
+        for (group, suite) in [
+            (NamedGroup::MlKem1024, CipherSuite::ChaCha20Poly1305Sha256),
+            (NamedGroup::MlKem768, CipherSuite::ChaCha20Poly1305Sha256),
+            (NamedGroup::MlKem1024, CipherSuite::Aes256GcmSha384),
+        ] {
+            for mode in modes {
+                let cfg = Config::new(group, suite, mode);
+                let (n, alg) = (mode.parties(), suite.hash());
+                let k = gadgets::decode_rounding_bits(n).expect("rounded decode");
+                let (ekh, hh) = (prg.seed(), alg.hash(&prg.seed()));
+                let st = handshake_stage(&cfg, &ekh, &vec![2; group.server_share_len()], &hh);
+                let rs: Vec<Vec<u64>> = (0..n).map(|_| (0..256).map(|_| prg.below(1 << k)).collect()).collect();
+                let mut m = [0u8; 32];
+                for i in 0..256 {
+                    let s = rs.iter().map(|r| r[i]).sum::<u64>() % (1 << k);
+                    if ((s >> (k - 1)) ^ (s >> (k - 2))) & 1 == 1 {
+                        m[i / 8] |= 1 << (i % 8);
+                    }
+                }
+                let ss = &pqtlsn_crypto::keccak::sha3_512(&[&m[..], &ekh[..]].concat())[..32];
+                let hs = hkdf_extract(alg, &tls13::early_derived(alg), ss);
+                let mut want = kdf::derive_secret(alg, &hs, "c hs traffic", &hh);
+                want.extend(kdf::derive_secret(alg, &hs, "s hs traffic", &hh));
+                let derived = kdf::derive_secret(alg, &hs, "derived", &alg.hash(b""));
+                want.extend(hkdf_extract(alg, &derived, &vec![0u8; alg.out_len()]));
+                let x: Vec<bool> = rs.iter().flat_map(|r| r.iter().flat_map(move |v| (0..k).map(move |j| (v >> j) & 1 == 1))).collect();
+                let w = st.circuit.eval(&x);
+                let got: Vec<bool> = st.keep.iter().map(|o| Circuit::read(&w, *o)).collect();
+                assert_eq!(crate::circuit::bits_to_bytes(&got), want, "{group:?} {suite:?} n {n}");
+                println!("handshake {group:?} {suite:?} n {n}: {} AND", st.circuit.ands);
+            }
+        }
     }
 
     /// The joint noise of exact key generation is `CBD_2`: every recombined coefficient lies in
