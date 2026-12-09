@@ -91,3 +91,9 @@ pqtlsn-sol demo --rpc http://127.0.0.1:18899 --program $(solana-keygen pubkey pr
   --keypair payer.json --token <token account from accounts.flags> --size 1024
 kill $(cat validator.pid)
 ```
+
+v1 transactions (SIMD-0385, up to 4,096 bytes), which `pqtlsn-sol open` and `release` use when the
+cluster's `enable_tx_v1` feature is active, need Agave 4.5 or later. `solana-test-validator` 4.0.2 does
+not know the feature, so the CLI sends legacy transactions there. Agave 4.5.0-rc.1 is installed beside
+the active 4.0.2 at `/Users/ember/tools/agave-4.5/solana-release/bin/`; for a local run with v1
+transactions, start that `solana-test-validator` by absolute path in the recipe above.
