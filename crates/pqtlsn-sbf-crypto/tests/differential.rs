@@ -125,6 +125,23 @@ fn poly1305_edge_values_near_p() {
 }
 
 #[test]
+fn hmac_matches_reference_up_to_six_parts() {
+    let key = [7u8; 32];
+    let msg: [&[u8]; 6] = [b"a", b"", b"bc", b"def", b"g", b"hijk"];
+    for n in 0..=6 {
+        let want = kdf::hmac(kdf::HashAlg::Sha256, &key, &msg[..n]);
+        assert_eq!(hkdf::hmac(&HostSha, &key, &msg[..n]).to_vec(), want, "{n} parts");
+    }
+}
+
+#[test]
+#[should_panic(expected = "at most 6 message parts")]
+fn hmac_refuses_a_seventh_part() {
+    let msg: [&[u8]; 7] = [b"a"; 7];
+    let _ = hkdf::hmac(&HostSha, &[7u8; 32], &msg);
+}
+
+#[test]
 fn hkdf_expand_label_matches_reference() {
     let mut rng = Rng(3);
     for _ in 0..100 {

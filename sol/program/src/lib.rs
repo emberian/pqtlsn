@@ -28,7 +28,8 @@ pub mod tail {
     const _: () = assert!(QUERY.is_multiple_of(8) && OPEN.is_multiple_of(8) && core::mem::align_of::<OpenState>() <= 8);
 }
 
-#[cfg(target_os = "solana")]
+// Host builds compile it for its tests (the syscalls are not called off-chain).
+#[cfg(any(target_os = "solana", test))]
 pub mod chain;
 #[cfg(target_os = "solana")]
 mod process;

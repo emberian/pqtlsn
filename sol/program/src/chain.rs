@@ -59,19 +59,29 @@ struct Slice {
     len: u64,
 }
 
+/// The most parts one hash or log syscall here takes (the descriptors live on the stack).
+pub const MAX_PARTS: usize = 8;
+
+/// The syscall's slice descriptors for `parts`, and their count. More than [`MAX_PARTS`] parts abort
+/// the transaction: hashing or logging only a prefix would give a value of other bytes than the
+/// caller named.
+#[inline(always)]
+fn slices(parts: &[&[u8]]) -> ([Slice; MAX_PARTS], usize) {
+    assert!(parts.len() <= MAX_PARTS, "more than MAX_PARTS parts for one syscall");
+    let mut s: [Slice; MAX_PARTS] = core::array::from_fn(|_| Slice { ptr: core::ptr::null(), len: 0 });
+    for (d, p) in s.iter_mut().zip(parts) {
+        *d = Slice { ptr: p.as_ptr(), len: p.len() as u64 };
+    }
+    (s, parts.len())
+}
+
 /// Keccak-256 (`sol_keccak256`).
 pub struct SolKeccak;
 
 impl pqtlsn_sol_wire::Keccak for SolKeccak {
     #[inline(always)]
     fn hashv(&self, parts: &[&[u8]]) -> [u8; 32] {
-        let mut s: [Slice; 8] = core::array::from_fn(|_| Slice { ptr: core::ptr::null(), len: 0 });
-        let n = parts.len().min(8);
-        let mut i = 0;
-        while i < n {
-            s[i] = Slice { ptr: parts[i].as_ptr(), len: parts[i].len() as u64 };
-            i += 1;
-        }
+        let (s, n) = slices(parts);
         let mut out = [0u8; 32];
         #[cfg(target_os = "solana")]
         // SAFETY: `s[..n]` are valid slice descriptors for the duration of the call; `out` is 32 bytes.
@@ -79,7 +89,7 @@ impl pqtlsn_sol_wire::Keccak for SolKeccak {
             pinocchio::syscalls::sol_keccak256(s.as_ptr().cast(), n as u64, out.as_mut_ptr());
         }
         #[cfg(not(target_os = "solana"))]
-        let _ = (&s, &mut out);
+        let _ = (&s, n, &mut out);
         out
     }
 }
@@ -90,13 +100,7 @@ pub struct SolSha;
 impl pqtlsn_sbf_crypto::hkdf::Sha256 for SolSha {
     #[inline(always)]
     fn hashv(&self, parts: &[&[u8]]) -> [u8; 32] {
-        let mut s: [Slice; 8] = core::array::from_fn(|_| Slice { ptr: core::ptr::null(), len: 0 });
-        let n = parts.len().min(8);
-        let mut i = 0;
-        while i < n {
-            s[i] = Slice { ptr: parts[i].as_ptr(), len: parts[i].len() as u64 };
-            i += 1;
-        }
+        let (s, n) = slices(parts);
         let mut out = [0u8; 32];
         #[cfg(target_os = "solana")]
         // SAFETY: as for `SolKeccak`.
@@ -104,27 +108,22 @@ impl pqtlsn_sbf_crypto::hkdf::Sha256 for SolSha {
             pinocchio::syscalls::sol_sha256(s.as_ptr().cast(), n as u64, out.as_mut_ptr());
         }
         #[cfg(not(target_os = "solana"))]
-        let _ = (&s, &mut out);
+        let _ = (&s, n, &mut out);
         out
     }
 }
 
-/// `sol_log_data` of the concatenation of up to 8 parts (an event; base64 in the transaction logs).
+/// `sol_log_data` of the concatenation of up to [`MAX_PARTS`] parts (an event; base64 in the transaction
+/// logs).
 pub fn log_data(parts: &[&[u8]]) {
-    let mut s: [Slice; 8] = core::array::from_fn(|_| Slice { ptr: core::ptr::null(), len: 0 });
-    let n = parts.len().min(8);
-    let mut i = 0;
-    while i < n {
-        s[i] = Slice { ptr: parts[i].as_ptr(), len: parts[i].len() as u64 };
-        i += 1;
-    }
+    let (s, n) = slices(parts);
     #[cfg(target_os = "solana")]
     // SAFETY: `s[..n]` are valid slice descriptors for the duration of the call.
     unsafe {
         pinocchio::syscalls::sol_log_data(s.as_ptr().cast(), n as u64);
     }
     #[cfg(not(target_os = "solana"))]
-    let _ = &s;
+    let _ = (&s, n);
 }
 
 /// `(slot, unix_timestamp)`.
@@ -162,6 +161,7 @@ fn check_token_program(p: &AccountView) -> ProgramResult {
 }
 
 /// Token-2022 `TransferChecked` (12).
+#[allow(clippy::too_many_arguments)]
 pub fn transfer(
     token_program: &AccountView,
     from: &AccountView,
@@ -245,4 +245,41 @@ pub fn close_token_account(
     ];
     let ix = InstructionView { program_id: &TOKEN_2022, data: &data, accounts: &metas };
     invoke_signed(&ix, &[account, dest, authority], signers)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pqtlsn_sbf_crypto::hkdf::Sha256;
+    use pqtlsn_sol_wire::Keccak;
+
+    #[test]
+    fn as_many_parts_as_supported_are_taken() {
+        let parts: [&[u8]; MAX_PARTS] = [b"x"; MAX_PARTS];
+        let _ = SolKeccak.hashv(&parts);
+        let _ = SolSha.hashv(&parts);
+        log_data(&parts);
+        assert_eq!(slices(&parts).1, MAX_PARTS);
+    }
+
+    #[test]
+    #[should_panic(expected = "more than MAX_PARTS parts")]
+    fn keccak_refuses_more_parts_than_supported() {
+        let parts: [&[u8]; MAX_PARTS + 1] = [b"x"; MAX_PARTS + 1];
+        let _ = SolKeccak.hashv(&parts);
+    }
+
+    #[test]
+    #[should_panic(expected = "more than MAX_PARTS parts")]
+    fn sha256_refuses_more_parts_than_supported() {
+        let parts: [&[u8]; MAX_PARTS + 1] = [b"x"; MAX_PARTS + 1];
+        let _ = SolSha.hashv(&parts);
+    }
+
+    #[test]
+    #[should_panic(expected = "more than MAX_PARTS parts")]
+    fn log_data_refuses_more_parts_than_supported() {
+        let parts: [&[u8]; MAX_PARTS + 1] = [b"x"; MAX_PARTS + 1];
+        log_data(&parts);
+    }
 }

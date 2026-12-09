@@ -18,9 +18,11 @@ pub fn hmac<H: Sha256>(h: &H, key: &[u8; 32], msg: &[&[u8]]) -> [u8; 32] {
         opad[i] ^= key[i];
         i += 1;
     }
+    // More parts would MAC only a prefix of the message the caller named.
+    assert!(msg.len() <= 6, "hmac takes at most 6 message parts");
     let mut parts: [&[u8]; 7] = [&ipad, &[], &[], &[], &[], &[], &[]];
-    let n = core::cmp::min(msg.len(), 6);
-    parts[1..1 + n].copy_from_slice(&msg[..n]);
+    let n = msg.len();
+    parts[1..1 + n].copy_from_slice(msg);
     let inner = h.hashv(&parts[..1 + n]);
     h.hashv(&[&opad, &inner])
 }
