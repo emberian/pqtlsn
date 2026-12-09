@@ -69,4 +69,5 @@ pub mod shamir;
 pub mod split_hybrid;
 pub mod threehalves;
 pub mod triple;
+pub mod view;
 pub mod xorand;

@@ -770,8 +770,6 @@ pub struct SessionParty {
     tail: Option<(Vec<Vec<u8>>, Vec<u8>)>,
     /// The request records this party made or agreed to, in wire order.
     request_records: Vec<Vec<u8>>,
-    /// Number of server flight records, where the response begins in a relay's log.
-    flight_len: usize,
     /// This seat's log of the relayed connection ([`crate::relay`]), when it is on the path.
     pub wire_log: Option<Arc<crate::relay::WireLog>>,
     seq: u64,
@@ -924,7 +922,6 @@ impl SessionParty {
             client_update: None,
             tail: None,
             request_records: Vec::new(),
-            flight_len: 0,
             wire_log: None,
             seq: 0,
             request_commit: [0; 32],
@@ -1141,7 +1138,7 @@ impl SessionParty {
         };
         if self.party.me() != 0 && self.cfg.relay {
             let log = self.wire_log.as_ref().ok_or(MpcError::Protocol("a relaying seat without its wire log"))?;
-            log.check_relayed(tag, &mine, self.flight_len)?;
+            log.check_relayed(tag, &mine)?;
         }
         let digest = sha3_256_parts(&[b"pqtlsn/relay/", tag, &self.party.sid, &(mine.len() as u64).to_le_bytes(), &mine]);
         // Only the seats act on what they were shown, so only the seats compare: every party sends
@@ -1296,7 +1293,6 @@ impl SessionParty {
         let transcript = self.hellos.clone().ok_or(MpcError::Protocol("handshake first"))?;
         let flight = self.relay(b"server-flight", records.map(frame_records).as_deref())?;
         let recs = unframe_records(&flight).ok_or(MpcError::Malformed("relayed flight"))?;
-        self.flight_len = recs.len();
         let verified =
             verify_flight(&self.policy, cfg.suite, &shts, transcript, &recs).map_err(|_| MpcError::Refused("the server flight does not verify"))?;
         let digest = cert_chain_digest(&verified.certificate_chain);

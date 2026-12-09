@@ -17,6 +17,7 @@ use pqtlsn_mpc::error::{Check, MpcError};
 use pqtlsn_mpc::keyupdate::{self, RequestSplit};
 use pqtlsn_mpc::party::Fault;
 use pqtlsn_mpc::session::{Config, Engine, HandshakeEngine, Mode, Session};
+use pqtlsn_mpc::view::view;
 use pqtlsn_mpc::{ClearEngine, Receipt};
 use pqtlsn_tls::http::Completeness;
 use std::ops::Range;
@@ -97,6 +98,28 @@ fn two_party_key_update_split_end_to_end() {
         let v = receipt.verify().unwrap();
         assert_eq!(v.close_notify, Some(true));
         assert_eq!(v.http, Some(Completeness::Complete));
+        // The relying party: the request as attested, the credential hidden, the tail opened.
+        let rp = view(&receipt, Some(&n.request_template), Some(&cats1)).unwrap();
+        let r = rp.request.as_ref().unwrap();
+        assert_eq!((r.method.as_str(), r.target.as_str(), r.tail_opened), ("POST", "/v1/messages", true));
+        assert_eq!(r.hidden, vec![(cred.clone(), pqtlsn_tls::request::ByteClass::Printable)]);
+        assert!(r.render().starts_with("POST /v1/messages HTTP/1.1\r\nx-api-key: [hidden: 108 bytes, Printable]\r\nHost: notary.test"));
+        assert!(!r.render().contains("QQQQ"));
+        // Disclosed SATS_0 with close_notify, a template, CATS_1: only the credential's value stays
+        // unchecked, and under the asymmetric engine that the prover could have peeked.
+        let hidden_line = "the hidden bytes' values (only their positions, lengths and classes are attested)";
+        assert_eq!(rp.unchecked.last(), Some(&hidden_line));
+        assert_eq!(rp.unchecked.len(), if engine == Engine::Asymmetric { 2 } else { 1 }, "{:?}", rp.unchecked);
+        // Another CATS_1, another template, or none: refused, or listed as unchecked.
+        let mut wrong = cats1.clone();
+        wrong[0] ^= 1;
+        assert!(view(&receipt, Some(&n.request_template), Some(&wrong)).is_err());
+        let mut other = n.request_template.clone();
+        let at = other.len() - 20;
+        other[at] ^= 1;
+        assert!(view(&receipt, Some(&other), None).is_err());
+        let bare = view(&receipt, None, None).unwrap();
+        assert!(bare.request.is_none() && bare.unchecked.iter().any(|u| u.starts_with("what was asked")));
         println!("{engine:?}, key-update split, 10 kB prompt, 50 kB response:\n{}", s.report());
     }
 }
@@ -160,6 +183,45 @@ fn measure_request_modes() {
             assert_eq!(seen.request, req);
             assert_eq!(n.response_plaintext, seen.response);
             println!("== {engine:?} {split:?}: total wall {:.2} s\n{}", start.elapsed().as_secs_f64(), s.report());
+        }
+    }
+}
+
+/// Every seat on the path ([`pqtlsn_mpc::relay`]): a quorum may then split the request, because each
+/// honest seat sees every record that goes up. The seats check the hellos, flight, response and the
+/// request records against their log; a relaying seat without a log refuses.
+#[test]
+fn a_relayed_quorum_splits_the_request() {
+    let _g = serial();
+    let (req, cred) = request(10_000);
+    for with_log in [true, false] {
+        let (pki, policy) = test_pki();
+        let mut cfg = config(Engine::Authenticated, RequestSplit::KeyUpdate { ask_server: true }, 200);
+        cfg.mode = Mode::Quorum { seats: 2, threshold: 2 };
+        cfg.relay = true;
+        let (port, server) = common::server::serve_shaped(pki, cfg.group, cfg.suite, ServerFault::None, SHAPE);
+        let front = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = front.local_addr().unwrap();
+        let (log, relay) = pqtlsn_mpc::relay::spawn(front, format!("127.0.0.1:{port}")).unwrap();
+        let mut s = Session::new(cfg, policy).unwrap();
+        if with_log {
+            for p in &mut s.parties[1..] {
+                p.wire_log = Some(log.clone());
+            }
+        }
+        let mut tcp = std::net::TcpStream::connect(addr).unwrap();
+        tcp.set_read_timeout(Some(std::time::Duration::from_secs(60))).unwrap();
+        let r = pqtlsn_mpc::notarize(&mut s, &mut tcp, common::HOST, &req, std::slice::from_ref(&cred), pqtlsn_mpc::Timing::default());
+        drop(tcp);
+        let seen = server.join().unwrap();
+        let _ = relay.join();
+        if with_log {
+            let n = r.unwrap();
+            check_exchange(&n, &seen, &req, &cred, &s.client_update_secret().unwrap());
+            println!("relayed 2-of-2 quorum, key-update split:\n{}", s.report());
+        } else {
+            assert!(r.is_err());
+            assert!(matches!(s.last_errors[1], Some(MpcError::Protocol(_))), "{:?}", s.last_errors);
         }
     }
 }

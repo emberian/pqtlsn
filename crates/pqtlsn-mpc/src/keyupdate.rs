@@ -206,7 +206,7 @@ pub fn tail_digest(sid: &[u8; 32], records: &[Vec<u8>]) -> [u8; 32] {
 }
 
 /// From the kept `CATS_0`: `CATS_1`, one private output per seat. One HMAC: four compressions
-/// for SHA-256 (two of them keying the HMAC).
+/// (two of them keying the HMAC).
 #[must_use]
 pub fn key_update_stage(cfg: &Config, cats: &[Handle]) -> Stage {
     let n = cfg.mode.parties();
@@ -214,8 +214,15 @@ pub fn key_update_stage(cfg: &Config, cats: &[Handle]) -> Stage {
     let hl = alg.out_len();
     let mut b = Builder::new();
     let secret = b.carried(8 * hl);
-    let key = gadgets::hmac_key(&mut b, alg, &secret);
-    let next = gadgets::hkdf_expand_label(&mut b, &key, "traffic upd", b"", hl);
+    // SHA-256: the Lean-emitted program `key_update_sha256.prog`, proved to output
+    // HKDF-Expand-Label(input, "traffic upd", "", 32) (`PqTlsn.Circuit.KeyUpdate.keyUpdate_eval`);
+    // SHA-384 composes the HMAC gadgets.
+    let next = if alg == HashAlg::Sha256 {
+        crate::xorand::Program::KeyUpdateSha256.prog().instantiate(&mut b, &secret)
+    } else {
+        let key = gadgets::hmac_key(&mut b, alg, &secret);
+        gadgets::hkdf_expand_label(&mut b, &key, "traffic upd", b"", hl)
+    };
     let outputs = (1..n).map(|seat| Output { bits: next.clone(), to: vec![seat] }).collect();
     Stage {
         id: sha3_256_parts(&[b"pqtlsn/stage/key-update", &cfg.suite.id().to_be_bytes(), &[n as u8]]),

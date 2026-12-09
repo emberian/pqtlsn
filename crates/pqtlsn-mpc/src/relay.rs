@@ -70,6 +70,8 @@ struct State {
 pub struct WireLog {
     state: Mutex<State>,
     changed: Condvar,
+    /// Protected records the server flight took, once checked: where the response begins.
+    flight: Mutex<usize>,
 }
 
 /// How long a seat waits for its log to catch up with what the prover relays: the proxy logs a
@@ -168,8 +170,9 @@ impl WireLog {
     /// Compare what the prover relayed under `tag` (the framing of [`crate::session`]'s `relay`)
     /// with this log. `"hellos"`: the first `ClientHello` up and the first `ServerHello` down.
     /// `"server-flight"`: the first protected records down. `"response"`: the protected records
-    /// down that follow the flight of `flight_len` records. Other tags are not on the wire.
-    pub fn check_relayed(&self, tag: &[u8], relayed: &[u8], flight_len: usize) -> Result<()> {
+    /// down that follow the flight. A compatibility `change_cipher_spec` record is not compared.
+    /// Other tags are not on the wire.
+    pub fn check_relayed(&self, tag: &[u8], relayed: &[u8]) -> Result<()> {
         match tag {
             b"hellos" => {
                 if relayed.len() < 4 {
@@ -184,12 +187,16 @@ impl WireLog {
                 }
             }
             b"server-flight" | b"response" => {
-                let want = unframe_records(relayed).ok_or(MpcError::Malformed("relayed records"))?;
-                let skip = if tag == b"response" { flight_len } else { 0 };
+                let want = protected(&unframe_records(relayed).ok_or(MpcError::Malformed("relayed records"))?);
+                let mut flight = self.flight.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let skip = if tag == b"response" { *flight } else { 0 };
                 let need = skip + want.len();
                 let down = protected(&self.records_when(Dir::Down, LOG_WAIT, |r| protected(r).len() >= need));
                 if down.len() < need || down[skip..need] != want[..] {
                     return Err(mismatch());
+                }
+                if tag == b"server-flight" {
+                    *flight = want.len();
                 }
             }
             _ => {}
@@ -292,17 +299,19 @@ mod tests {
         let mut hellos = (ch.len() as u32).to_be_bytes().to_vec();
         hellos.extend_from_slice(&ch);
         hellos.extend_from_slice(&sh);
-        log.check_relayed(b"hellos", &hellos, 0).unwrap();
-        log.check_relayed(b"server-flight", &frame_records(&flight), 0).unwrap();
-        log.check_relayed(b"response", &frame_records(&response), 2).unwrap();
+        log.check_relayed(b"hellos", &hellos).unwrap();
+        // The prover's flight includes the server's change_cipher_spec, as notarize reads it.
+        let mut with_ccs = vec![rec(CONTENT_CHANGE_CIPHER_SPEC, &[1])];
+        with_ccs.extend(flight.iter().cloned());
+        log.check_relayed(b"server-flight", &frame_records(&with_ccs)).unwrap();
+        log.check_relayed(b"response", &frame_records(&response)).unwrap();
         log.check_request(&request).unwrap();
         // A changed byte anywhere, a missing or an extra record: refused.
         let mut bad = hellos.clone();
         *bad.last_mut().unwrap() ^= 1;
-        assert!(log.check_relayed(b"hellos", &bad, 0).is_err());
-        assert!(log.check_relayed(b"server-flight", &frame_records(&flight[..1]), 0).is_ok(), "a prefix is the flight reader's call");
-        assert!(log.check_relayed(b"server-flight", &frame_records(&response), 0).is_err());
-        assert!(log.check_relayed(b"response", &frame_records(&[response[1].clone()]), 2).is_err());
+        assert!(log.check_relayed(b"hellos", &bad).is_err());
+        assert!(log.check_relayed(b"response", &frame_records(&[response[1].clone()])).is_err());
+        assert!(log.check_relayed(b"server-flight", &frame_records(&response)).is_err());
         assert!(log.check_request(&request[..2]).is_err());
         assert!(log.check_request(&[request.clone(), vec![rec(23, b"more")]].concat()).is_err());
         let mut other = request.clone();
