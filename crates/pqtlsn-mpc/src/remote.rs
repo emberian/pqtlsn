@@ -830,7 +830,7 @@ mod tests {
             check_hello(&notary, &c, 1, b"k", "a.test").err()
         };
         assert_eq!(with(&|_| {}), None);
-        assert_eq!(with(&|c| c.request_split = RequestSplit::KeyUpdate { ask_server: true }), None);
+        assert_eq!(with(&|c| c.request_split = RequestSplit::KeyUpdate { ask_server: true }), Some(&b"invalid configuration"[..]));
         assert_eq!(with(&|c| c.engine = Engine::Resumption), Some(&b"engine not served"[..]));
         assert_eq!(with(&|c| c.key_exchange = KeyExchange::SplitHybrid), Some(&b"key exchange not served"[..]));
         assert_eq!(with(&|c| c.max_request_len = 1 << 20), Some(&b"request too long"[..]));
@@ -879,9 +879,6 @@ mod tests {
         let mut changed = vec![];
         let mut c = cfg;
         c.context[5] = 1;
-        changed.push(c);
-        c = cfg;
-        c.request_split = RequestSplit::KeyUpdate { ask_server: true };
         changed.push(c);
         c = cfg;
         c.wire_seat = Some(1);

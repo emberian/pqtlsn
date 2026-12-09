@@ -1,6 +1,8 @@
 //! A notarized call to each LLM API this notary is for, live: `POST` with a 10 kB JSON prompt and a
-//! private credential header, the request split at a client `KeyUpdate` with `update_requested`
-//! (so the server's response comes after its own `KeyUpdate`). The credential is
+//! private credential header; two parties encrypt the whole request in the computation, and the
+//! clear engine and a relayed 2-of-2 quorum split it at a client `KeyUpdate` with
+//! `update_requested` (so the server's response comes after its own `KeyUpdate`). With one notary
+//! the split is refused (`tests/realistic.rs`, `a_two_party_split_is_refused`). The credential is
 //! `PQTLSN_DEMO_API_KEY` for api.anthropic.com if that is set, else a syntactically valid dummy
 //! key, and the session notarizes the server's 401: every step runs either way. The key is never
 //! printed, logged or written. Ignored by default (network, and the MPC runs take seconds and
@@ -101,9 +103,10 @@ fn status_line(n: &Notarized) -> String {
     String::from_utf8_lossy(&p[..p.iter().position(|b| *b == b'\r').unwrap_or(p.len().min(60))]).into_owned()
 }
 
-fn run(engine: &mut dyn HandshakeEngine, api: &Api) -> Notarized {
+/// One notarized call over `tcp`; `records` request records: one joint, or head, `KeyUpdate` and
+/// one tail record with the split.
+fn run(engine: &mut dyn HandshakeEngine, api: &Api, mut tcp: std::net::TcpStream, records: usize) -> Notarized {
     let (req, cred) = request(api, 10_000);
-    let mut tcp = std::net::TcpStream::connect((api.host, 443)).unwrap();
     let start = Instant::now();
     let n = notarize(engine, &mut tcp, api.host, &req, std::slice::from_ref(&cred), Timing::default()).unwrap();
     println!(
@@ -123,9 +126,12 @@ fn run(engine: &mut dyn HandshakeEngine, api: &Api) -> Notarized {
         "  body: {}",
         String::from_utf8_lossy(&n.response_plaintext[body_at..(body_at + 240).min(n.response_plaintext.len())]).replace('\n', " ")
     );
-    // Head, KeyUpdate, one tail record.
-    assert_eq!(n.request_records.len(), 3);
+    assert_eq!(n.request_records.len(), records);
     n
+}
+
+fn direct(api: &Api) -> std::net::TcpStream {
+    std::net::TcpStream::connect((api.host, 443)).unwrap()
 }
 
 #[test]
@@ -134,7 +140,7 @@ fn live_llm_apis_clear_engine_key_update_split() {
     for api in &APIS {
         let mut e = ClearEngine::new(NamedGroup::X25519MlKem768, CipherSuite::ChaCha20Poly1305Sha256, policy(api.host));
         e.request_split = RequestSplit::KeyUpdate { ask_server: true };
-        run(&mut e, api);
+        run(&mut e, api, direct(api), 3);
     }
 }
 
@@ -142,10 +148,9 @@ fn mpc(engine: Engine) {
     for api in &APIS {
         let mut cfg = Config::new(NamedGroup::X25519MlKem768, CipherSuite::ChaCha20Poly1305Sha256, Mode::TwoParty);
         cfg.engine = engine;
-        cfg.request_split = RequestSplit::KeyUpdate { ask_server: true };
-        cfg.max_request_len = 200;
+        cfg.max_request_len = request(api, 10_000).0.len();
         let mut s = Session::new(cfg, policy(api.host)).unwrap();
-        let n = run(&mut s, api);
+        let n = run(&mut s, api, direct(api), 1);
         let v = Receipt::from_bytes(&Receipt::new(&n, s.seat_keys(), true).to_bytes()).unwrap().verify().unwrap();
         println!("  receipt verifies: engine {:?}, http {:?}, close_notify {:?}\n{}", v.engine, v.http, v.close_notify, s.report());
     }
@@ -153,12 +158,33 @@ fn mpc(engine: Engine) {
 
 #[test]
 #[ignore = "live Internet test"]
-fn live_llm_apis_two_party_asymmetric_key_update_split() {
+fn live_llm_apis_two_party_asymmetric_joint() {
     mpc(Engine::Asymmetric);
 }
 
 #[test]
 #[ignore = "live Internet test"]
-fn live_llm_apis_two_party_authenticated_key_update_split() {
+fn live_llm_apis_two_party_authenticated_joint() {
     mpc(Engine::Authenticated);
+}
+
+/// The split in a 2-of-2 quorum, seat 2 holding the connection to the API through its relay.
+#[test]
+#[ignore = "live Internet test"]
+fn live_llm_apis_relayed_quorum_key_update_split() {
+    for api in &APIS {
+        let mut cfg = Config::new(NamedGroup::X25519MlKem768, CipherSuite::ChaCha20Poly1305Sha256, Mode::Quorum { seats: 2, threshold: 2 });
+        cfg.request_split = RequestSplit::KeyUpdate { ask_server: true };
+        cfg.max_request_len = 200;
+        cfg.wire_seat = Some(2);
+        let mut s = Session::new(cfg, policy(api.host)).unwrap();
+        let front = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = front.local_addr().unwrap();
+        let (log, relay) = pqtlsn_mpc::relay::spawn(front, format!("{}:443", api.host)).unwrap();
+        s.parties[2].wire_log = Some(log);
+        let n = run(&mut s, api, std::net::TcpStream::connect(addr).unwrap(), 3);
+        let _ = relay.join();
+        let v = Receipt::from_bytes(&Receipt::new(&n, s.seat_keys(), true).to_bytes()).unwrap().verify().unwrap();
+        println!("  receipt verifies: binding {:?}, http {:?}, close_notify {:?}\n{}", v.request_binding, v.http, v.close_notify, s.report());
+    }
 }

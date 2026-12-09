@@ -95,20 +95,22 @@ fn aes256_gcm_request_two_of_two_quorum() {
     run(NamedGroup::MlKem768, CipherSuite::Aes256GcmSha384, Mode::Quorum { seats: 2, threshold: 2 }, Engine::Authenticated);
 }
 
-/// The key-update split under AES-128-GCM: the header block through the bearer line and the
-/// `KeyUpdate` are AES-GCM records made inside the computation under `CATS_0`'s key; the rest is
-/// sealed by the seat under the opened `CATS_1` (`pqtlsn_mpc::keyupdate`). The server follows the
-/// update and reads the whole request.
+/// The key-update split under AES-128-GCM, in a 2-of-2 quorum with seat 2 holding the server
+/// connection (the split is refused with one notary): the header block through the bearer line
+/// and the `KeyUpdate` are AES-GCM records made inside the computation under `CATS_0`'s key; the
+/// rest is sealed by the seats under the opened `CATS_1` (`pqtlsn_mpc::keyupdate`). The server
+/// follows the update and reads the whole request.
 #[test]
 fn aes128_gcm_key_update_split() {
     use pqtlsn_mpc::keyupdate::RequestSplit;
     let _g = serial();
     let (pki, policy) = test_pki();
-    let mut cfg = Config::new(NamedGroup::MlKem768, CipherSuite::Aes128GcmSha256, Mode::TwoParty);
+    let mut cfg = Config::new(NamedGroup::MlKem768, CipherSuite::Aes128GcmSha256, Mode::Quorum { seats: 2, threshold: 2 });
     cfg.max_request_len = REQUEST.len();
     cfg.request_split = RequestSplit::KeyUpdate { ask_server: false };
+    cfg.wire_seat = Some(2);
     let mut session = Session::new(cfg, policy).unwrap();
-    let (r, seen) = run_against_test_server(&mut session, pki, ServerFault::None, REQUEST, &[bearer()]);
+    let (r, seen) = common::run_relayed(&mut session, 2, pki, ServerFault::None, common::server::Shape::Fixed, REQUEST, &[bearer()]);
     let n = r.unwrap();
     assert_eq!(seen.client_updates, 1);
     assert_eq!(seen.request, REQUEST);

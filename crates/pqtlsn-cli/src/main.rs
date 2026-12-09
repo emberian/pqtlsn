@@ -215,11 +215,6 @@ enum Commands {
         /// `Content-Length`). The `--header`s come first, so put the redacted one first.
         #[arg(long)]
         data: Option<String>,
-        /// Split the request at a client KeyUpdate (`pqtlsn_mpc::keyupdate`): the request line and
-        /// the header lines through the last redacted value are encrypted inside the
-        /// computation, the rest by the notary in the clear. The cost no longer grows with the body.
-        #[arg(long)]
-        key_update_split: bool,
         /// The notary holds the TCP connection to the server (`pqtlsn_mpc::relay`): this prover
         /// connects through the notary's relay, and the receipt says the notary saw exactly the
         /// request records reach the server. With `--notary`, the notary must serve it
@@ -510,7 +505,6 @@ fn header_value_ranges(request: &[u8], names: &[String]) -> Vec<std::ops::Range<
 struct RequestOptions {
     /// A POST body (else a GET).
     data: Option<Vec<u8>>,
-    key_update_split: bool,
     notary_holds_connection: bool,
 }
 
@@ -579,12 +573,7 @@ fn notarize(
     }
     let mode = if seats == 1 { Mode::TwoParty } else { Mode::Quorum { seats, threshold } };
     let mut cfg = Config::new(group, suite, mode);
-    // With a split, the computation encrypts only the part through the last private byte.
     cfg.max_request_len = request.len();
-    if options.key_update_split {
-        cfg.request_split = pqtlsn_mpc::keyupdate::RequestSplit::KeyUpdate { ask_server: false };
-        cfg.max_request_len = pqtlsn_mpc::keyupdate::split_point(&request, &private);
-    }
     if options.notary_holds_connection {
         if seats != 1 {
             return Err("--notary-holds-connection is for the two-party mode".into());
@@ -1096,7 +1085,6 @@ fn main() {
             notary,
             out,
             data,
-            key_update_split,
             notary_holds_connection,
             sol,
         } => {
@@ -1128,7 +1116,7 @@ fn main() {
                 kx,
                 None,
                 notary.as_deref().map_or(Remote::InProcess, Remote::Pair),
-                &RequestOptions { data, key_update_split, notary_holds_connection },
+                &RequestOptions { data, notary_holds_connection },
                 &out,
                 sol.as_ref(),
             )

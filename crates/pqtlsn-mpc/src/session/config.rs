@@ -183,8 +183,9 @@ pub struct Config {
     /// ([`crate::split_hybrid`]). Named in the signed engine byte.
     pub key_exchange: KeyExchange,
     /// Where request bytes are encrypted ([`crate::keyupdate`]). With a split, `max_request_len`
-    /// sizes only the part through the last private byte. A quorum refuses a split unless
-    /// [`Config::wire_seat`] names the seat it trusts for request binding ([`split_allowed`]).
+    /// sizes only the part through the last private byte. Refused in the two-party mode, and in a
+    /// quorum unless [`Config::wire_seat`] names the seat it trusts for request binding
+    /// ([`split_allowed`]).
     pub request_split: RequestSplit,
     /// The seat (party index, `1..=N`) that holds the TCP connection to the server: it forwards the
     /// prover's connection, logs it, and checks that exactly the agreed request records went up
@@ -281,6 +282,9 @@ impl Config {
         }
         if self.wire_seat.is_some_and(|k| k == 0 || k > seats) {
             return Err("the seat holding the server connection is not a seat");
+        }
+        if self.request_split != RequestSplit::Joint && self.mode == Mode::TwoParty {
+            return Err("a key-update split needs a quorum: with one notary, the notary alone seals the request after the split");
         }
         if !split_allowed(self) {
             return Err("a key-update split in a quorum needs the seat holding the server connection named");
@@ -411,15 +415,18 @@ impl Config {
     }
 }
 
-/// Whether the configuration may split a request at a key update: in the two-party mode, where
-/// the one notary is the only holder of `CATS_1` before the response is committed, or in a
-/// quorum whose configuration names the seat holding the server connection
-/// ([`Config::wire_seat`]) and so trusts that one seat for the request after the split. Every
-/// seat of a quorum holds `CATS_1`; the seat at the server's end of the connection could send
-/// another tail by itself while the seats upstream sign what they forwarded
-/// ([`crate::keyupdate`]). The signed request-binding byte names that seat, so a verifier can
-/// refuse such a receipt.
+/// Whether the configuration may split a request at a key update: only in a quorum whose
+/// configuration names the seat holding the server connection ([`Config::wire_seat`]) and so
+/// trusts that one seat for the request after the split. Every seat of a quorum holds `CATS_1`;
+/// the seat at the server's end of the connection could send another tail by itself while the
+/// seats upstream sign what they forwarded ([`crate::keyupdate`]). The signed request-binding
+/// byte names that seat, so a verifier can refuse such a receipt.
+///
+/// Never in the two-party mode: the notary is the only holder of `CATS_1` before the response is
+/// committed, seals the tail, and its digest is compared only with the prover's digest of what
+/// the notary itself handed over, so it can send the server another tail under the prover's
+/// credential (review F2; `tests/realistic.rs`, `a_two_party_split_is_refused`).
 #[must_use]
 pub fn split_allowed(cfg: &Config) -> bool {
-    cfg.request_split == RequestSplit::Joint || cfg.mode == Mode::TwoParty || cfg.wire_seat.is_some()
+    cfg.request_split == RequestSplit::Joint || (cfg.mode != Mode::TwoParty && cfg.wire_seat.is_some())
 }

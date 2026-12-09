@@ -39,8 +39,9 @@
 //! What a relaying seat can now do that it could not: drop, delay, reorder or inject TCP bytes on
 //! the prover's connection, and see its timing. It holds no traffic key it did not hold before,
 //! so injection is rejected by the server's AEAD (or, for the generation-one request records the
-//! seats hold in a split, it is a seat writing records it could also have signed for: the
-//! two-party notary is trusted for that already). Every one of these is a denial of service. The
+//! seats hold in a split, it is the seat writing the tail, which the split already trusts it with:
+//! a quorum names it, and the two-party mode refuses the split). Every one of these is a denial of
+//! service. The
 //! server sees the seat's address instead of the prover's.
 //!
 //! The response's integrity does not rest on the relay: `SATS_0` is withheld until the response
@@ -252,6 +253,15 @@ impl WireLog {
                 if down.len() < need || down[skip..need] != want[..] {
                     return Err(mismatch());
                 }
+                // The response is every record logged after the flight, not a prefix of them: a
+                // prover may not drop records that had reached the relay. (The flight is followed
+                // by the response, so it can only be a prefix.) A record that reaches the relay
+                // after the prover committed and before this check also refuses: the prover
+                // commits at `close_notify`, after which there is none, or after the server was
+                // idle for `Timing::response_idle`.
+                if tag == b"response" && down.len() != need {
+                    return Err(mismatch());
+                }
                 if tag == b"server-flight" {
                     *flight = want.len();
                 }
@@ -411,6 +421,8 @@ mod tests {
         *bad.last_mut().unwrap() ^= 1;
         assert!(log.check_relayed(b"hellos", &bad).is_err());
         assert!(log.check_relayed(b"response", &frame_records(&[response[1].clone()])).is_err());
+        // A prefix of the logged response (its last record dropped): refused.
+        assert!(log.check_relayed(b"response", &frame_records(&response[..1])).is_err());
         assert!(log.check_relayed(b"server-flight", &frame_records(&response)).is_err());
         assert!(log.check_request(&request[..2]).is_err());
         assert!(log.check_request(&[request.clone(), vec![rec(23, b"more")]].concat()).is_err());

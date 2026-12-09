@@ -113,6 +113,31 @@ pub fn run_shaped(
     (r, server.join().unwrap())
 }
 
+/// [`run_shaped`] with seat `wire` holding the server connection through its own relay
+/// ([`pqtlsn_mpc::relay`]): the prover connects to that relay, and the seat checks its log.
+pub fn run_relayed(
+    session: &mut pqtlsn_mpc::session::Session,
+    wire: usize,
+    pki: server::TestPki,
+    fault: ServerFault,
+    shape: server::Shape,
+    request: &[u8],
+    private: &[std::ops::Range<usize>],
+) -> (MpcResult<Notarized>, Seen) {
+    let (port, server) = server::serve_shaped(pki, session.group(), session.suite(), fault, shape);
+    let front = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = front.local_addr().unwrap();
+    let (log, relay) = pqtlsn_mpc::relay::spawn(front, format!("127.0.0.1:{port}")).unwrap();
+    session.parties[wire].wire_log = Some(log);
+    let mut stream = std::net::TcpStream::connect(addr).unwrap();
+    stream.set_read_timeout(Some(std::time::Duration::from_secs(60))).unwrap();
+    let r = notarize(session, &mut stream, HOST, request, private, Timing::default());
+    drop(stream);
+    let seen = server.join().unwrap();
+    let _ = relay.join();
+    (r, seen)
+}
+
 /// One notarized request as a resumption against a fresh resumption server
 /// ([`server::serve_resumption`]): the ticket connection first, then the resumed one.
 pub fn run_resumption(

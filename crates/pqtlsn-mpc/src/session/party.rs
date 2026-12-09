@@ -1011,7 +1011,13 @@ impl SessionParty {
                 unframe_records(&self.party.net.recv(1)?).ok_or(MpcError::Malformed("tail records"))?
             } else {
                 let cats1 = from_bits(out.outputs[me - 1].as_ref().ok_or(MpcError::Protocol("CATS_1 output"))?);
-                let recs = keyupdate::seal_tail(cfg.suite, &cats1, tail)?;
+                let mut recs = keyupdate::seal_tail(cfg.suite, &cats1, tail)?;
+                if me == 1 && self.party.fault == Fault::SubstituteTail {
+                    let mut other = tail.to_vec();
+                    let i = other.len().saturating_sub(3);
+                    other[i] ^= 1;
+                    recs = keyupdate::seal_tail(cfg.suite, &cats1, &other)?;
+                }
                 if me == 1 {
                     let mut sent = recs.clone();
                     if self.party.fault == Fault::TailTamper {

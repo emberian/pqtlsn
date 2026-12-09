@@ -635,6 +635,39 @@ fn asymmetric_prover_fabricating_records_gets_no_signature_under_chain_ordering(
     let reg = pqtlsn_mpc::chain::Registration::read(&chain.account(&ACCT).unwrap().unwrap()).unwrap();
     assert_eq!(reg.state, pqtlsn_sol_wire::account::request::COMMITTED);
     assert_eq!(session.last_errors[NOTARY], Some(MpcError::Cheat { check: Check::Proof, peer: Some(PROVER) }));
+    assert!(session.parties[NOTARY].gtp.as_ref().unwrap().revealed(), "the notary opened its inputs, after the finalization");
+    assert!(session.parties[NOTARY].signed_statement().is_none(), "nothing signed");
+    assert!(chain.releases.lock().unwrap().is_empty(), "nothing released on-chain");
+    assert!(std::fs::read_to_string(&journal).unwrap_or_default().is_empty(), "no Jorts leaf spent");
+    let _ = std::fs::remove_file(&journal);
+}
+
+/// The order behind the test above: the same fabricating prover, with a chain on which the
+/// commitment lands but never finalizes. The notary must open nothing (its inputs stay
+/// unrevealed, so the prover cannot complete the proof or read anything from the openings), sign
+/// nothing and release nothing. A notary that opened its inputs before the finalized commitment
+/// fails here.
+#[test]
+fn asymmetric_notary_opens_nothing_before_the_commitment_is_finalized() {
+    let _g = serial();
+    let chain = Arc::new(FakeChain::default());
+    register(&chain, pqtlsn_crypto::jorts::JortsKey::generate([4; 32], [5; 20]).public_key());
+    chain.add_slot(5);
+    *chain.never_finalize.lock().unwrap() = true;
+    let posting = Arc::new(Posting { chain: chain.clone(), forge: true, posted: Mutex::new(None) });
+    let journal = fresh_journal("unfinalized");
+    let (mut session, pki) = chain_ordered_asymmetric(&chain, posting.clone(), &journal);
+    for p in &mut session.parties {
+        p.set_chain_poll(std::time::Duration::from_millis(5), std::time::Duration::from_secs(1));
+    }
+    session.parties[PROVER].gtp.as_mut().unwrap().inject_fault(GtpFault::WrongPad, REQUEST_STAGE);
+    let (r, seen) = run_against_test_server(&mut session, pki, ServerFault::None, REQUEST, &[bearer_range()]);
+    assert_eq!(seen.request, REQUEST, "the TLS session itself succeeded");
+    assert!(r.is_err(), "no receipt");
+    assert!(posting.posted.lock().unwrap().is_some(), "the prover posted");
+    let pending = chain.pending.lock().unwrap().clone();
+    assert!(pending.len() == 1 && pending[0].0 == ACCT && !pending[0].2, "posted, never finalized: {pending:?}");
+    assert!(!session.parties[NOTARY].gtp.as_ref().unwrap().revealed(), "the notary opened its inputs before finalization");
     assert!(session.parties[NOTARY].signed_statement().is_none(), "nothing signed");
     assert!(chain.releases.lock().unwrap().is_empty(), "nothing released on-chain");
     assert!(std::fs::read_to_string(&journal).unwrap_or_default().is_empty(), "no Jorts leaf spent");

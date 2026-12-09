@@ -68,6 +68,9 @@ pub enum Fault {
     WrongKeyHalf,
     /// (Seat 1, key-update split) hand the prover a tail record with one bit flipped.
     TailTamper,
+    /// (Seat 1, key-update split) seal another tail of the same length under `CATS_1`, hand the
+    /// prover that, and report the digest of what it handed over.
+    SubstituteTail,
     /// (Seat, key-update split) hand the prover a wrong `CATS_1` after the response commitment.
     WrongClientUpdate,
     /// (The seat holding the server connection, key-update split in a quorum) send the server a

@@ -12,13 +12,6 @@ ML-DSA-87, that a third party can check: this server sent this response to this 
 **Status: research code under active development. It has not been audited. Interfaces, wire formats and
 numbers change daily. Do not rely on it for anything of value.**
 
-**Known defect at this commit (core review F2, high).** In a two-party session with the key-update split
-(`--key-update-split`), the notary alone seals the request's tail and the prover cannot check what it sealed,
-so a dishonest notary can change the request body the server executes under the prover's credential. Do not
-use the two-party engines with a credential in the request and the key-update split at this commit. (Core
-review F1, the opened-inner-state key schedule through which a two-party notary could read the request, is
-switched off as of this commit.)
-
 What it does today, against live servers: notarize an HTTPS exchange with `api.anthropic.com`,
 `api.openai.com`, `generativelanguage.googleapis.com`, `www.google.com` and `pq.cloudflareresearch.com`, with a
 credential header hidden from the notary and a prompt of kilobytes (so far with placeholder credentials, so the
@@ -121,14 +114,17 @@ What it needs and what it gives:
   name, exact `Content-Length`, one request), and the hidden bytes are constrained inside the computation to
   printable ASCII, so nothing can be smuggled past the seats in a "hidden" header value. This costs megabytes
   per kilobyte of request.
-- **Key-update split** (`pqtlsn_mpc::keyupdate`), for large requests. The request line and the credential
-  header are encrypted inside the computation; the client then sends a TLS 1.3 `KeyUpdate`; the next client
-  key is derived inside the computation and goes to the notary, which encrypts the rest of the request (public
-  anyway) in the clear. The cost does not grow with the request: about 4 MB for a 10 kB prompt against 44 to
-  58 MB. It is sound for two parties. In a quorum every seat holds the next key, so the one seat at the
-  server's end of the connection could replace the body by itself: a quorum runs the split only if its
-  configuration names that seat (`Config::wire_seat`), and the receipt carries the name, so a verifier can
-  refuse to trust one seat for the request.
+- **Key-update split** (`pqtlsn_mpc::keyupdate`), for large requests, in a quorum only. The request line and
+  the credential header are encrypted inside the computation; the client then sends a TLS 1.3 `KeyUpdate`;
+  the next client key is derived inside the computation and goes to the seats, which encrypt the rest of the
+  request (public anyway) in the clear. The cost does not grow with the request: about 4 MB for a 10 kB
+  prompt against 44 to 58 MB (measured with two parties). With one notary it is refused: the notary alone
+  would hold the next key and seal the rest, so it could send the server another body under the prover's
+  credential, and the prover could tell only after the server had answered. In a quorum every seat holds the
+  next key, so the one seat at the server's end of the connection could likewise replace the body by itself,
+  against the prover as against a verifier: a quorum runs the split only if its configuration names that seat
+  (`Config::wire_seat`), and the receipt carries the name, so a verifier can refuse to trust one seat for the
+  request. A prover that runs the split trusts that seat with its credential for that request.
 
 ### Where the notary sits
 
@@ -139,15 +135,14 @@ server received a prefix of them. One seat can instead hold the connection to th
 binding under one assumption, that the prover does not control that seat's own connection to the server. A
 connection has one far end, so it rests on that one seat, whatever the quorum; the receipt names the seat.
 
-The realistic case, a large request through a notary in another process that holds the server connection,
-with the request split at a key update:
+The realistic case, a large request through a notary in another process that holds the server connection:
 
 ```
 pqtlsn notary-serve --listen 0.0.0.0:47900 --hold-connection        # on the notary's host
 pqtlsn notarize-2pc --url https://api.anthropic.com/v1/messages \
   --header "x-api-key: $KEY" --redact-header x-api-key \
   --header "anthropic-version: 2023-06-01" --header "content-type: application/json" \
-  --data prompt.json --key-update-split \
+  --data prompt.json \
   --notary notary-host:47900 --notary-holds-connection
 ```
 

@@ -44,13 +44,21 @@
 //!
 //! A record under `CATS_1` needs the key derived from it: forging one is breaking the AEAD's
 //! integrity (ChaCha20-Poly1305: INT-CTXT, Procter, ePrint 2014/613; the Poly1305 bound of
-//! RFC 8439). Until the response is committed only the seats hold `CATS_1`, so in the two-party
-//! mode the prover can, at the server, only drop a suffix of the seats' records (the record
-//! numbers in the nonces fix the order): the server then waits for the rest of a body whose
-//! length the public `Content-Length` fixes. That is a denial of service, which a prover can
-//! always cause. Records before the split and the `KeyUpdate` itself are made by the
-//! computation, so the prover cannot move the switch either. A seat signs a request commitment
-//! over records it made or computed itself.
+//! RFC 8439). Until the response is committed only the seats hold `CATS_1`, so the prover can, at
+//! the server, only drop a suffix of the seats' records (the record numbers in the nonces fix the
+//! order): the server then waits for the rest of a body whose length the public `Content-Length`
+//! fixes. That is a denial of service, which a prover can always cause. Records before the split
+//! and the `KeyUpdate` itself are made by the computation, so the prover cannot move the switch
+//! either. A seat signs a request commitment over records it made or computed itself.
+//!
+//! Whoever holds `CATS_1` can write the tail, and the tail goes out under the prover's
+//! credential (in the records before the split). Seat 1 hands the prover the tail records and
+//! every party compares a digest of the records it holds ([`tail_digest`]); a seat that sealed the
+//! agreed tail itself refuses another. With one notary there is no such seat: the notary's digest
+//! is compared only with the prover's digest of what the notary handed over, so the notary could
+//! send the server a body of its choice, and the prover would see it only when `CATS_1` is handed
+//! over, after the server answered. So the two-party mode refuses the split
+//! ([`crate::session::split_allowed`]).
 //!
 //! In the quorum every seat holds `CATS_1`, so one corrupt seat could seal another tail. With the
 //! prover holding the connection, a prover colluding with that seat sends it; with seats relaying
@@ -67,7 +75,7 @@
 //! # What the seats and a relying party learn
 //!
 //! The seats see what they saw before: the template (public bytes, holes, classes). They now also
-//! hold `CATS_1`, which opens nothing they have not seen. The seats hand `CATS_1` to the prover
+//! hold `CATS_1`, which opens nothing they have not seen, and lets them write the tail (above). The seats hand `CATS_1` to the prover
 //! once the response is committed (then it can no longer change what the server answered); a
 //! relying party given it can open the records after the split and compare them with the template.
 //! [`client_update_commitment`] binds it, so no key-commitment property of the AEAD is needed for

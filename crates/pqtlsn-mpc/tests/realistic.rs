@@ -3,7 +3,9 @@
 //! `NewSessionTicket` first, a server `KeyUpdate` halfway, and `close_notify` at the end.
 //!
 //! The request is split at a client `KeyUpdate` (`pqtlsn_mpc::keyupdate`): the request line and
-//! the credential line inside the computation, the rest sealed by the notary under `CATS_1`.
+//! the credential line inside the computation, the rest sealed by the seats under `CATS_1`. Only a
+//! quorum that names the seat holding the server connection runs the split; with one notary it is
+//! refused (`a_two_party_split_is_refused`).
 //! Run: `cargo test --release -p pqtlsn-mpc --features fault-injection --test realistic`
 //! (each MPC test peaks at 1-3 GB; they run one at a time). `--ignored measure_` prints the
 //! per-mode cost tables.
@@ -50,6 +52,15 @@ fn config(engine: Engine, split: RequestSplit, max_request_len: usize) -> Config
     cfg
 }
 
+/// A 2-of-2 quorum splitting the request, seat 2 holding the server connection
+/// ([`common::run_relayed`]).
+fn quorum_split(ask_server: bool) -> Config {
+    let mut cfg = config(Engine::Authenticated, RequestSplit::KeyUpdate { ask_server }, 200);
+    cfg.mode = Mode::Quorum { seats: 2, threshold: 2 };
+    cfg.wire_seat = Some(2);
+    cfg
+}
+
 /// What the server saw is exactly the request, across one client key update; the response opens
 /// across the server's; the receipt verifies with the response disclosed; the tail records open
 /// under the `CATS_1` handed over after the commitment, to the template's public tail.
@@ -80,75 +91,40 @@ fn the_clear_engine_splits_the_request_at_a_key_update() {
     assert_eq!(pqtlsn_tls::http::completeness(&n.response_plaintext).unwrap(), Completeness::Complete);
 }
 
-/// Both engines, two parties, the split request against the realistic response; the receipt goes
-/// through its byte format and verifies with the response disclosed.
+/// Review F2. With one notary, the notary alone holds `CATS_1` until the response is committed and
+/// seals the tail, and the tail digests compare the notary's digest only with the prover's digest
+/// of what the notary handed it. A notary that seals another tail ([`Fault::SubstituteTail`])
+/// passes, and the server executes the notary's body under the prover's credential; the prover
+/// finds out when `CATS_1` is handed over, after the server has answered. Refused at
+/// configuration, for both engines, with or without the notary holding the connection.
 #[test]
-fn two_party_key_update_split_end_to_end() {
-    let _g = serial();
-    let (req, cred) = request(10_000);
+fn a_two_party_split_is_refused() {
+    let (_, policy) = test_pki();
     for engine in [Engine::Asymmetric, Engine::Authenticated] {
-        let (pki, policy) = test_pki();
-        let mut s = Session::new(config(engine, RequestSplit::KeyUpdate { ask_server: true }, 200), policy).unwrap();
-        let (r, seen) = run_shaped(&mut s, pki, ServerFault::None, SHAPE, &req, std::slice::from_ref(&cred));
-        let n = r.unwrap();
-        let cats1 = s.client_update_secret().expect("handed over after the response commitment");
-        check_exchange(&n, &seen, &req, &cred, &cats1);
-        // The notary's CATS_1 is the prover's.
-        assert_eq!(s.parties[1].client_update_commitment(), keyupdate::client_update_commitment(&cats1));
-        let receipt = Receipt::from_bytes(&Receipt::new(&n, s.seat_keys(), true).to_bytes()).unwrap();
-        let v = receipt.verify().unwrap();
-        assert_eq!(v.close_notify, Some(true));
-        assert_eq!(v.http, Some(Completeness::Complete));
-        // The relying party: the request as attested, the credential hidden, the tail opened.
-        let rp = view(&receipt, Some(&n.request_template), Some(&cats1)).unwrap();
-        let r = rp.request.as_ref().unwrap();
-        assert_eq!((r.method.as_str(), r.target.as_str(), r.tail_opened), ("POST", "/v1/messages", true));
-        assert_eq!(r.hidden, vec![(cred.clone(), pqtlsn_tls::request::ByteClass::Printable)]);
-        assert!(r.render().starts_with("POST /v1/messages HTTP/1.1\r\nx-api-key: [hidden: 108 bytes, Printable]\r\nHost: notary.test"));
-        assert!(!r.render().contains("QQQQ"));
-        // Disclosed SATS_0 with close_notify, a template, CATS_1: what stays unchecked is that the
-        // prover, holding the connection, sent every record; the credential's value; and under the
-        // asymmetric engine that the prover could have peeked. In that order, and nothing else.
-        assert_eq!(v.request_binding, RequestBinding::Prover);
-        let mut expected = vec![];
-        if engine == Engine::Asymmetric {
-            expected.push(
-                "the engine does not prevent the prover from reading the response before committing to it (it got a receipt only by not deviating, but could have retried)",
-            );
+        for ask_server in [false, true] {
+            for wire_seat in [None, Some(1)] {
+                let mut cfg = config(engine, RequestSplit::KeyUpdate { ask_server }, 200);
+                cfg.wire_seat = wire_seat;
+                assert!(cfg.check().is_err(), "{cfg:?}");
+                assert!(matches!(Session::unprepared(cfg, policy.clone()), Err(MpcError::Protocol(_))), "{cfg:?}");
+            }
         }
-        expected.push(
-            "that the server received every request record: the prover held the connection and could have withheld the last ones (no proper prefix of the request is a complete HTTP request, so the server then answered an incomplete one, if at all)",
-        );
-        expected.push("the hidden bytes' values (only their positions, lengths and classes are attested)");
-        assert_eq!(rp.unchecked, expected);
-        // Another CATS_1, another template, or none: refused, or listed as unchecked.
-        let mut wrong = cats1.clone();
-        wrong[0] ^= 1;
-        assert!(view(&receipt, Some(&n.request_template), Some(&wrong)).is_err());
-        let mut other = n.request_template.clone();
-        let at = other.len() - 20;
-        other[at] ^= 1;
-        assert!(view(&receipt, Some(&other), None).is_err());
-        let bare = view(&receipt, None, None).unwrap();
-        assert!(bare.request.is_none() && bare.unchecked.iter().any(|u| u.starts_with("what was asked")));
-        println!("{engine:?}, key-update split, 10 kB prompt, 50 kB response:\n{}", s.report());
     }
 }
 
-/// The realistic case with the notary as another process would run it (sharing only sockets with
-/// the prover): the notary holds the server connection through its own relay
-/// (`NotaryLimits::hold_connection`, `Config::wire_seat`), the prover's configuration (split,
-/// wire seat) crosses the hello, and the request is split at a key update. The notary checks its
-/// log against everything the prover relays; the receipt says it saw exactly the request
-/// records reach the server.
+/// The notary as another process would run it (sharing only sockets with the prover): the notary
+/// holds the server connection through its own relay (`NotaryLimits::hold_connection`,
+/// `Config::wire_seat`), and the prover's configuration crosses the hello. The notary checks its
+/// log against everything the prover relays; the receipt says it saw exactly the request records
+/// reach the server.
 #[test]
-fn a_remote_notary_holding_the_connection_splits_the_request() {
+fn a_remote_notary_holding_the_connection_notarizes_the_request() {
     use pqtlsn_mpc::remote::{connect_prover, serve_notary, NotaryConfig, NotaryLimits, Upstream};
     let _g = serial();
-    let (req, cred) = request(10_000);
+    let (req, cred) = request(300);
     for engine in [Engine::Asymmetric, Engine::Authenticated] {
         let (pki, policy) = test_pki();
-        let mut cfg = config(engine, RequestSplit::KeyUpdate { ask_server: true }, 200);
+        let mut cfg = config(engine, RequestSplit::Joint, req.len());
         cfg.wire_seat = Some(1);
         let (port, server) = common::server::serve_shaped(pki, cfg.group, cfg.suite, ServerFault::None, SHAPE);
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -170,13 +146,14 @@ fn a_remote_notary_holding_the_connection_splits_the_request() {
         drop(tcp);
         let seen = server.join().unwrap();
         let n = r.unwrap();
-        check_exchange(&n, &seen, &req, &cred, &s.client_update_secret().unwrap());
+        assert_eq!(seen.request, req);
+        assert_eq!(n.response_plaintext, seen.response);
         let v = Receipt::new(&n, s.seat_keys(), true).verify().unwrap();
         assert_eq!(v.request_binding, RequestBinding::Seat(1));
-        println!("{engine:?}, remote notary holding the connection, key-update split:\n{}", s.report());
+        println!("{engine:?}, remote notary holding the connection:\n{}", s.report());
         drop(s);
         let report = notary.join().unwrap().unwrap();
-        assert_eq!((report.cfg.wire_seat, report.cfg.request_split), (Some(1), RequestSplit::KeyUpdate { ask_server: true }));
+        assert_eq!((report.cfg.wire_seat, report.cfg.request_split), (Some(1), RequestSplit::Joint));
         assert!(report.signed.is_some());
     }
 }
@@ -209,11 +186,28 @@ fn a_tampered_tail_record_is_refused_before_the_request_is_sent() {
     let _g = serial();
     let (req, cred) = request(2_000);
     let (pki, policy) = test_pki();
-    let mut s = Session::new(config(Engine::Asymmetric, RequestSplit::KeyUpdate { ask_server: false }, 200), policy).unwrap();
+    let mut s = Session::new(quorum_split(false), policy).unwrap();
     s.parties[1].party.inject_fault(Fault::TailTamper);
-    let (r, seen) = run_shaped(&mut s, pki, ServerFault::None, Shape::Fixed, &req, std::slice::from_ref(&cred));
+    let (r, seen) = common::run_relayed(&mut s, 2, pki, ServerFault::None, Shape::Fixed, &req, std::slice::from_ref(&cred));
     assert!(r.is_err());
     assert!(matches!(s.last_errors[0], Some(MpcError::Cheat { check: Check::Broadcast, peer: Some(1) })), "{:?}", s.last_errors);
+    assert!(seen.request.is_empty(), "request bytes reached the server");
+}
+
+/// Review F2, the quorum: seat 1 seals another tail and reports that tail's digest, so its digest
+/// and the prover's agree. Seat 2 sealed the agreed tail itself, its digest differs, and every
+/// party stops before any request byte is written to the server. (Who is named is not reliable
+/// here: the prover sees seat 2 disagree with two matching digests.)
+#[test]
+fn a_substituted_tail_is_refused_by_an_honest_seat() {
+    let _g = serial();
+    let (req, cred) = request(2_000);
+    let (pki, policy) = test_pki();
+    let mut s = Session::new(quorum_split(false), policy).unwrap();
+    s.parties[1].party.inject_fault(Fault::SubstituteTail);
+    let (r, seen) = common::run_relayed(&mut s, 2, pki, ServerFault::None, Shape::Fixed, &req, std::slice::from_ref(&cred));
+    assert!(r.is_err());
+    assert!(matches!(s.last_errors[2], Some(MpcError::Cheat { check: Check::Broadcast, .. })), "{:?}", s.last_errors);
     assert!(seen.request.is_empty(), "request bytes reached the server");
 }
 
@@ -224,38 +218,46 @@ fn a_wrong_cats1_is_refused_by_the_prover() {
     let _g = serial();
     let (req, cred) = request(2_000);
     let (pki, policy) = test_pki();
-    let mut s = Session::new(config(Engine::Asymmetric, RequestSplit::KeyUpdate { ask_server: false }, 200), policy).unwrap();
+    let mut s = Session::new(quorum_split(false), policy).unwrap();
     s.parties[1].party.inject_fault(Fault::WrongClientUpdate);
-    let (r, seen) = run_shaped(&mut s, pki, ServerFault::None, Shape::Fixed, &req, std::slice::from_ref(&cred));
+    let (r, seen) = common::run_relayed(&mut s, 2, pki, ServerFault::None, Shape::Fixed, &req, std::slice::from_ref(&cred));
     assert!(r.is_err());
     assert_eq!(seen.request, req, "the request itself went through");
     assert!(matches!(s.last_errors[0], Some(MpcError::Cheat { check: Check::PublicInput, peer: Some(1) })), "{:?}", s.last_errors);
 }
 
-/// The cost of the same exchange (10 kB prompt, 50 kB response) under each request mode and
-/// engine, two parties in one process: the per-phase table of each session.
+/// The cost of the same exchange (10 kB prompt, 50 kB response): the joint request under each
+/// engine with two parties, and the split in a relayed 2-of-2 quorum; the per-phase table of each
+/// session.
 #[test]
 #[ignore = "measurement"]
 fn measure_request_modes() {
     let _g = serial();
     let (req, cred) = request(10_000);
     for engine in [Engine::Asymmetric, Engine::Authenticated] {
-        for (split, max) in [(RequestSplit::KeyUpdate { ask_server: false }, 200), (RequestSplit::Joint, req.len())] {
-            let (pki, policy) = test_pki();
-            let start = std::time::Instant::now();
-            let mut s = Session::new(config(engine, split, max), policy).unwrap();
-            let (r, seen) = run_shaped(&mut s, pki, ServerFault::None, SHAPE, &req, std::slice::from_ref(&cred));
-            let n = r.unwrap();
-            assert_eq!(seen.request, req);
-            assert_eq!(n.response_plaintext, seen.response);
-            println!("== {engine:?} {split:?}: total wall {:.2} s\n{}", start.elapsed().as_secs_f64(), s.report());
-        }
+        let (pki, policy) = test_pki();
+        let start = std::time::Instant::now();
+        let mut s = Session::new(config(engine, RequestSplit::Joint, req.len()), policy).unwrap();
+        let (r, seen) = run_shaped(&mut s, pki, ServerFault::None, SHAPE, &req, std::slice::from_ref(&cred));
+        let n = r.unwrap();
+        assert_eq!(seen.request, req);
+        assert_eq!(n.response_plaintext, seen.response);
+        println!("== {engine:?} joint: total wall {:.2} s\n{}", start.elapsed().as_secs_f64(), s.report());
     }
+    let (pki, policy) = test_pki();
+    let start = std::time::Instant::now();
+    let mut s = Session::new(quorum_split(false), policy).unwrap();
+    let (r, seen) = common::run_relayed(&mut s, 2, pki, ServerFault::None, SHAPE, &req, std::slice::from_ref(&cred));
+    let n = r.unwrap();
+    assert_eq!(seen.request, req);
+    assert_eq!(n.response_plaintext, seen.response);
+    println!("== 2-of-2 quorum, key-update split: total wall {:.2} s\n{}", start.elapsed().as_secs_f64(), s.report());
 }
 
 /// The seat holding the server connection ([`pqtlsn_mpc::relay`]) named: a quorum may then split
 /// the request, trusting that seat for it. It checks the hellos, flight, response and the request
-/// records against its log; without a log it refuses.
+/// records against its log; without a log it refuses. The receipt goes through its byte format and
+/// verifies with the response disclosed, and a relying party opens the tail under `CATS_1`.
 #[test]
 fn a_relayed_quorum_splits_the_request() {
     let _g = serial();
@@ -281,8 +283,43 @@ fn a_relayed_quorum_splits_the_request() {
         let _ = relay.join();
         if with_log {
             let n = r.unwrap();
-            check_exchange(&n, &seen, &req, &cred, &s.client_update_secret().unwrap());
-            assert_eq!(Receipt::new(&n, s.seat_keys(), true).verify().unwrap().request_binding, RequestBinding::Seat(2));
+            let cats1 = s.client_update_secret().expect("handed over after the response commitment");
+            check_exchange(&n, &seen, &req, &cred, &cats1);
+            // Every seat's CATS_1 is the prover's.
+            for seat in 1..=2 {
+                assert_eq!(s.parties[seat].client_update_commitment(), keyupdate::client_update_commitment(&cats1));
+            }
+            let receipt = Receipt::from_bytes(&Receipt::new(&n, s.seat_keys(), true).to_bytes()).unwrap();
+            let v = receipt.verify().unwrap();
+            assert_eq!(v.request_binding, RequestBinding::Seat(2));
+            assert_eq!(v.close_notify, Some(true));
+            assert_eq!(v.http, Some(Completeness::Complete));
+            // The relying party: the request as attested, the credential hidden, the tail opened.
+            let rp = view(&receipt, Some(&n.request_template), Some(&cats1)).unwrap();
+            let r = rp.request.as_ref().unwrap();
+            assert_eq!((r.method.as_str(), r.target.as_str(), r.tail_opened), ("POST", "/v1/messages", true));
+            assert_eq!(r.hidden, vec![(cred.clone(), pqtlsn_tls::request::ByteClass::Printable)]);
+            assert!(r.render().starts_with("POST /v1/messages HTTP/1.1\r\nx-api-key: [hidden: 108 bytes, Printable]\r\nHost: notary.test"));
+            assert!(!r.render().contains("QQQQ"));
+            // What stays unchecked: the seat holding the connection's word (it also held `CATS_1`,
+            // so the tail rests on it), and the credential's value. In that order, and nothing else.
+            assert_eq!(
+                rp.unchecked,
+                [
+                    "that the server received exactly the request records, beyond the word of the one seat that held the connection to the server",
+                    "the hidden bytes' values (only their positions, lengths and classes are attested)",
+                ]
+            );
+            // Another CATS_1, another template, or none: refused, or listed as unchecked.
+            let mut wrong = cats1.clone();
+            wrong[0] ^= 1;
+            assert!(view(&receipt, Some(&n.request_template), Some(&wrong)).is_err());
+            let mut other = n.request_template.clone();
+            let at = other.len() - 20;
+            other[at] ^= 1;
+            assert!(view(&receipt, Some(&other), None).is_err());
+            let bare = view(&receipt, None, None).unwrap();
+            assert!(bare.request.is_none() && bare.unchecked.iter().any(|u| u.starts_with("what was asked")));
             println!("relayed 2-of-2 quorum, key-update split:\n{}", s.report());
         } else {
             assert!(r.is_err());
@@ -328,22 +365,21 @@ fn withholding_proxy(front: std::net::TcpListener, port: u16, keep: usize) {
 }
 
 /// GLM audit B1. Without a seat on the wire the prover holds the connection and can send the
-/// server a prefix of the request records: here the client `Finished`, the head and the
-/// `KeyUpdate`, not the tail. The seats cannot tell and sign; the receipt says the server received
+/// server a prefix of the request records: here the client `Finished` and not the request record. The seats cannot tell and sign; the receipt says the server received
 /// a prefix ([`RequestBinding::Prover`]), and, the request being inside the grammar (exact
 /// `Content-Length`, one request), the server never took the prefix for a request: there is no
 /// response that the receipt could present as the answer.
 #[test]
 fn a_prover_holding_the_connection_can_send_only_a_prefix() {
     let _g = serial();
-    let (req, cred) = request(2_000);
+    let (req, cred) = request(100);
     let (pki, policy) = test_pki();
-    let cfg = config(Engine::Asymmetric, RequestSplit::KeyUpdate { ask_server: false }, 200);
+    let cfg = config(Engine::Asymmetric, RequestSplit::Joint, req.len());
     let mut s = Session::new(cfg, policy).unwrap();
     let (port, server) = common::server::serve_shaped(pki, cfg.group, cfg.suite, ServerFault::None, Shape::Fixed);
     let front = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = front.local_addr().unwrap();
-    let proxy = std::thread::spawn(move || withholding_proxy(front, port, 3));
+    let proxy = std::thread::spawn(move || withholding_proxy(front, port, 1));
     let mut tcp = std::net::TcpStream::connect(addr).unwrap();
     let timing = pqtlsn_mpc::Timing { first_byte: std::time::Duration::from_secs(3), response_idle: std::time::Duration::from_secs(1) };
     let r = pqtlsn_mpc::notarize(&mut s, &mut tcp, common::HOST, &req, std::slice::from_ref(&cred), timing);
@@ -351,9 +387,9 @@ fn a_prover_holding_the_connection_can_send_only_a_prefix() {
     let seen = server.join().unwrap();
     proxy.join().unwrap();
     let n = r.unwrap();
-    // Head, KeyUpdate, tail: the server got the first two and so a proper prefix of the request.
-    assert_eq!(n.request_records.len(), 3);
-    assert!(seen.request.len() < req.len() && req.starts_with(&seen.request), "the server got {} bytes", seen.request.len());
+    // One request record, withheld: the server got the empty prefix of the request.
+    assert_eq!(n.request_records.len(), 1);
+    assert!(seen.request.is_empty(), "the server got {} bytes", seen.request.len());
     assert!(seen.response.is_empty() && n.response_records.is_empty());
     let v = Receipt::new(&n, s.seat_keys(), true).verify().unwrap();
     assert_eq!(v.request_binding, RequestBinding::Prover);
@@ -371,8 +407,8 @@ fn a_prover_holding_the_connection_can_send_only_a_prefix() {
 
 /// The key-update split in a quorum trusts one seat. Every seat holds `CATS_1`, and a connection
 /// has one far end: with the seats in a chain (prover, seat 1, seat 2, server), seat 2 seals a
-/// tail of its own and sends it to the server in place of the agreed one, while seat 1, which saw
-/// the agreed tail go by, signs. So the configuration must name seat 2 as the seat holding the
+/// tail of its own and sends it to the server in place of the agreed one, under the prover's
+/// credential, while seat 1, which saw the agreed tail go by, signs. So the configuration must name seat 2 as the seat holding the
 /// server connection (without it the split is refused), and the receipt says so.
 #[test]
 fn the_wire_seat_of_a_quorum_can_replace_the_tail() {
