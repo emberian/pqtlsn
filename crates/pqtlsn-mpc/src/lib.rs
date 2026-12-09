@@ -54,7 +54,6 @@ pub mod error;
 pub mod gadgets;
 pub mod garble;
 pub mod gtp;
-pub mod halfgates;
 pub mod identity;
 pub mod keyupdate;
 pub mod krrw;
