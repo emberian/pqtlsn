@@ -29,7 +29,10 @@
 //!    shares of `y * Delta` and `z * Delta` locally, obtain shares of `x * (y * Delta)` by one
 //!    string OT per ordered pair (again keyed by the authenticated `x`), and verify that
 //!    `(x & y xor z) * Delta` is zero by opening a random linear combination over all triples
-//!    behind commitments. An incorrect triple passes only by guessing `Delta`.
+//!    behind commitments. An incorrect triple passes only by guessing `Delta`. The shares of
+//!    `y * Delta` and the opened check values carry a fresh zero sharing, the countermeasure of
+//!    Cui, Guo, Guo, Wang, Yang, Yu (ePrint 2025/1818, Sect. 6.2) for a gap they found in the
+//!    simulation proofs of WRK17-style leaky ANDs (sums and costs unchanged).
 //!
 //! **Bucketing.** Leaky triples are randomly permuted and combined in buckets of
 //! `B = ceil(40 / log2 N) + 1` so that the result's `x` is the XOR of `B` independent ones;
@@ -90,6 +93,21 @@ impl Party {
             .collect()
     }
 
+    /// This party's share of a fresh zero sharing (`F_Zero`): `count` blocks and one more, from
+    /// the PRG streams it shares with each peer, keyed by the batch's tweak counter.
+    fn zero_sharing(&self, stream: u64, count: usize) -> (Vec<u128>, u128) {
+        let mut z = vec![0u128; count];
+        let mut pad = 0u128;
+        for p in self.net.peers() {
+            let mut prg = Prg::new(&self.pre.zero_seeds[p], stream);
+            for v in &mut z {
+                *v ^= prg.next_u128();
+            }
+            pad ^= prg.next_u128();
+        }
+        (z, pad)
+    }
+
     /// `count` leaky triples (steps 1 and 2, and step 3 up to the opening). Returns the triples,
     /// the coin opened after all leak-carrying messages were fixed, and this party's share of the
     /// check value, which must XOR to zero across parties.
@@ -108,7 +126,12 @@ impl Party {
         let base = self.pre.counter;
         self.pre.counter += l as u64;
 
-        let phi = self.global_mac_shares(&y);
+        // A fresh zero sharing on the shares of y * Delta and on the opened check value (Cui, Guo,
+        // Guo, Wang, Yang, Yu, ePrint 2025/1818, Fig. 5 steps 3-4 and 9): the sums are unchanged,
+        // and each honest party's messages no longer carry its share of y * Delta in the clear,
+        // which is what their corrected UC proof of the multi-party leaky AND needs.
+        let (zero, check_pad) = self.zero_sharing(base, l);
+        let phi: Vec<u128> = self.global_mac_shares(&y).iter().zip(&zero).map(|(a, b)| a ^ b).collect();
         let mut bit_acc = vec![0u8; l];
         let mut str_acc = vec![0u128; l];
         // As sender towards each peer: keyed by this party's key on the peer's x.
@@ -174,7 +197,7 @@ impl Party {
         let seed = self.coin_open(coin)?;
         let mut chi_prg = Prg::new(&seed, 0x7472_6970_6c65_6368); // "triplech"
         let chi: Vec<u128> = (0..l).map(|_| chi_prg.next_u128()).collect();
-        let mut v = gf128::inner_product(&wv, &chi);
+        let mut v = gf128::inner_product(&wv, &chi) ^ check_pad;
         if self.fault == Fault::TripleCheckValue {
             v ^= 1;
         }

@@ -224,6 +224,9 @@ pub struct Pre {
     pub made_triples: u64,
     /// Ferret main iterations run so far (per ordered pair).
     pub ferret_iterations: u64,
+    /// Seeds shared with each peer for zero sharings (`F_Zero`): the PRG streams of a pair cancel
+    /// in the XOR over all parties.
+    pub(crate) zero_seeds: Vec<[u8; 32]>,
     /// AND gates evaluated in garbled stages so far.
     pub evaluated_ands: u64,
 }
@@ -244,6 +247,7 @@ impl Pre {
             made_abits: 0,
             made_triples: 0,
             ferret_iterations: 0,
+            zero_seeds: vec![[0; 32]; n],
             evaluated_ands: 0,
         }
     }
@@ -264,6 +268,7 @@ impl Pre {
 impl Drop for Pre {
     fn drop(&mut self) {
         zeroize::Zeroize::zeroize(&mut self.delta);
+        zeroize::Zeroize::zeroize(&mut self.zero_seeds);
         for v in &mut self.cot_keys {
             zeroize::Zeroize::zeroize(v);
         }
@@ -335,6 +340,13 @@ impl Party {
     pub fn setup_ot(&mut self) -> Result<()> {
         let (me, delta) = (self.me(), self.pre.delta);
         let peers: Vec<usize> = self.net.peers().collect();
+        // ---- Zero-sharing seeds: the lower index of each pair picks it (one 32-byte message in
+        // the first flight, confidential under the sealed links).
+        for &p in peers.iter().filter(|p| **p > me) {
+            let seed = self.prg.seed();
+            self.pre.zero_seeds[p] = seed;
+            self.net.send(p, seed.to_vec())?;
+        }
         // ---- Base OTs: as the future COT sender (key holder) this party is the base-OT receiver.
         let mut states = Vec::new();
         for &p in &peers {
@@ -343,6 +355,10 @@ impl Party {
             states.push(st);
         }
         let mut iknp_recv: Vec<Option<CotReceiver>> = (0..self.n()).map(|_| None).collect();
+        for &p in peers.iter().filter(|p| **p < me) {
+            let seed = self.net.recv(p)?;
+            self.pre.zero_seeds[p] = seed.try_into().map_err(|_| MpcError::Malformed("zero-sharing seed"))?;
+        }
         for &p in &peers {
             let msg = self.net.recv(p)?;
             let (pairs, reply) = sender_respond(&msg, KAPPA, &pair_sid(&self.sid, p, me), &mut self.prg)
