@@ -51,6 +51,8 @@ jobs:
           cargo test --locked -p pqtlsn-mpc --test release_shares
       - name: sol crates of this workspace (wire formats, on-chain crypto, extractor)
         run: cargo test --locked -p pqtlsn-sol-wire -p pqtlsn-sbf-crypto -p pqtlsn-sol-extract --lib --test differential --test rules --test split
+      - name: docs/LAYOUTS.md is what the wire crate prints
+        run: cargo run --locked -q -p pqtlsn-sol-wire --example layouts | diff -u docs/LAYOUTS.md -
       - name: pqtlsn-cli
         run: cargo build --locked -p pqtlsn-cli
       - name: two-party notarization against the offline server (the crate-level example)

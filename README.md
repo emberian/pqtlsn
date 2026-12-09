@@ -181,15 +181,12 @@ above can require a session to be registered in advance.
 
 ## sol-pqtlsn: answers for Solana programs
 
-**Status: not deployed, under independent review; do not deploy this commit.** The reviews' findings
-(F1 to F8, G1 to G3, and the third review's H1, H3 for `t < n`, M1 to M3, L1 to L7) have fixes in this
-commit that the reviewers have not yet re-read. Known open, each line removed when its fix lands:
-- With `t = n`, a seat that posts a wrong share cannot be told apart and the request ends with the seats
-  silent (H3, the `t = n` part).
-
-Open design questions the code does not settle: a chain-ordered request is one record, at most 16 KB; once
-the secret is out every seat's share follows from the posted ones, so a seat that skipped the session can
-still sign its interpolated share inside the release window and is paid as the others.
+**Status:** built and run end to end on a local validator; not deployed to a public cluster; the review
+fixes have not yet been re-read by the reviewers. [`docs/DESIGN.md`](docs/DESIGN.md) says what is built, what
+is in flight and what is decided; [`docs/BUILDING.md`](docs/BUILDING.md) is for building on it (what to depend
+on, a local run, where each kind of project starts); [`docs/LAYOUTS.md`](docs/LAYOUTS.md) is every byte layout,
+generated from `pqtlsn-sol-wire`. With `t = n`, a seat that posts a wrong share cannot be told apart, and the
+request ends with the seats silent.
 
 A Solana program asks for a value from an HTTPS API, a prover fetches it in a pqtlsn session, and the
 program decrypts the server's response and extracts the value itself. The seats attest as little as

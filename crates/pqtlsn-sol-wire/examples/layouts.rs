@@ -1,0 +1,578 @@
+//! Prints `docs/LAYOUTS.md`: every account, statement, signed message and instruction layout of
+//! sol-pqtlsn with its offsets, read from this crate's constants and encoders.
+//!
+//! ```text
+//! cargo run -q -p pqtlsn-sol-wire --example layouts > docs/LAYOUTS.md
+//! ```
+//!
+//! CI regenerates it and fails on any difference, so a layout change shows up as a diff of that
+//! file. Account offsets are the crate's constants; widths are given here and checked: fields
+//! sorted by offset may not overlap, every gap is printed as unused, and the last field must end
+//! where the crate says the layout ends. Statement, release and instruction offsets are not
+//! listed by hand at all: each field is found by encoding once with that field set and every
+//! other field zero, through the crate's own encoder.
+
+use pqtlsn_sol_wire::account::{event, request as rq, seats as st};
+use pqtlsn_sol_wire::release::{SeatRelease, RELEASE_BYTES, RELEASE_DOMAIN, SHARE_LEN};
+use pqtlsn_sol_wire::statement::{Release, Statement, MAX_SEATS, STATEMENT_LEN, TAG};
+use pqtlsn_sol_wire::{digest, ix, jorts, records};
+use std::fmt::Write;
+
+struct Field {
+    name: &'static str,
+    at: usize,
+    len: usize,
+    ty: &'static str,
+}
+
+const fn f(name: &'static str, at: usize, len: usize, ty: &'static str) -> Field {
+    Field { name, at, len, ty }
+}
+
+/// A fixed-offset table: checks overlap and the end, prints gaps as unused.
+fn fixed(out: &mut String, title: &str, intro: &str, mut fields: Vec<Field>, end: usize) {
+    fields.sort_by_key(|x| x.at);
+    let _ = writeln!(out, "### {title}\n\n{intro}\n\n| offset | bytes | field | type |\n|---:|---:|---|---|");
+    let mut at = 0;
+    for x in &fields {
+        assert!(x.at >= at, "{title}: {} at {} overlaps the field before it (ends at {at})", x.name, x.at);
+        if x.at > at {
+            let _ = writeln!(out, "| {at} | {} | *unused* | |", x.at - at);
+        }
+        let _ = writeln!(out, "| {} | {} | `{}` | {} |", x.at, x.len, x.name, x.ty);
+        at = x.at + x.len;
+    }
+    assert!(at <= end, "{title}: fields run to {at}, past the end {end}");
+    if at < end {
+        let _ = writeln!(out, "| {at} | {} | *unused* | |", end - at);
+    }
+    let _ = writeln!(out, "\nLength: {end} bytes.\n");
+}
+
+/// The byte range where `with` differs from `base`.
+fn span(base: &[u8], with: &[u8]) -> (usize, usize) {
+    assert_eq!(base.len(), with.len());
+    let first = base.iter().zip(with).position(|(a, b)| a != b).expect("the field changed no byte");
+    let last = base.iter().zip(with).rposition(|(a, b)| a != b).expect("the field changed no byte");
+    (first, last + 1 - first)
+}
+
+/// A table of fields found by encoding: `fields` are `(name, type, encoding with that field set)`.
+/// `known` are fields at offsets given here (the tag, and bytes no single-field change isolates);
+/// the coverage check still requires every byte to belong to exactly one field.
+fn derived(out: &mut String, title: &str, intro: &str, base: &[u8], fields: &[(&str, &str, Vec<u8>)], known: &[(&str, usize, usize, &str)]) {
+    let _ = writeln!(out, "### {title}\n\n{intro}\n\n| offset | bytes | field | type |\n|---:|---:|---|---|");
+    let mut rows: Vec<(usize, usize, &str, &str)> = known.iter().map(|&(n, o, l, t)| (o, l, n, t)).collect();
+    for (name, ty, enc) in fields {
+        let (o, l) = span(base, enc);
+        rows.push((o, l, name, ty));
+    }
+    rows.sort_by_key(|r| r.0);
+    let mut end = 0;
+    for (o, l, name, ty) in &rows {
+        assert!(*o >= end, "{title}: {name} at {o} overlaps the field before it");
+        assert!(*o == end, "{title}: bytes {end}..{o} are not any listed field");
+        let _ = writeln!(out, "| {o} | {l} | `{name}` | {ty} |");
+        end = o + l;
+    }
+    assert_eq!(end, base.len(), "{title}: the listed fields do not cover the encoding");
+    let _ = writeln!(out, "\nLength: {} bytes.\n", base.len());
+}
+
+fn zero_statement() -> Statement {
+    Statement {
+        program_id: [0; 32],
+        genesis: [0; 32],
+        sid: [0; 32],
+        request_account: [0; 32],
+        group: 0,
+        suite: 0,
+        engine: 0,
+        binding: 0,
+        split: 0,
+        seats: 0,
+        threshold: 0,
+        release: Release::Relayed,
+        time_unix: 0,
+        server_id: [0; 32],
+        transcript_id: [0; 32],
+        sats_commit: [0; 32],
+        template: [0; 32],
+        req_commit: [0; 32],
+        resp_commit: [0; 32],
+        share_root: [0; 32],
+        submitter: [0; 32],
+        pad_commit: [0; 32],
+        seat_keys: [0; 32],
+    }
+}
+
+fn statement(out: &mut String) {
+    let base = zero_statement().to_bytes();
+    let one = |g: &dyn Fn(&mut Statement)| {
+        let mut s = zero_statement();
+        g(&mut s);
+        s.to_bytes().to_vec()
+    };
+    let x = [0xff; 32];
+    let fields: Vec<(&str, &str, Vec<u8>)> = vec![
+        ("program_id", "32", one(&|s| s.program_id = x)),
+        ("genesis", "32", one(&|s| s.genesis = x)),
+        ("sid", "32", one(&|s| s.sid = x)),
+        ("request_account", "32", one(&|s| s.request_account = x)),
+        ("group", "u16 (TLS NamedGroup)", one(&|s| s.group = u16::MAX)),
+        ("suite", "u16 (TLS CipherSuite)", one(&|s| s.suite = u16::MAX)),
+        ("engine", "u8", one(&|s| s.engine = u8::MAX)),
+        ("binding", "u8 (0 prover held the connection, k seat k)", one(&|s| s.binding = u8::MAX)),
+        ("split", "u8 (0 joint)", one(&|s| s.split = u8::MAX)),
+        ("seats", "u8 (N)", one(&|s| s.seats = u8::MAX)),
+        ("threshold", "u8 (t)", one(&|s| s.threshold = u8::MAX)),
+        ("release", "u8 (0 relayed, 1 chain-ordered)", one(&|s| s.release = Release::ChainOrdered)),
+        ("time_unix", "u64", one(&|s| s.time_unix = u64::MAX)),
+        ("server_id", "32", one(&|s| s.server_id = x)),
+        ("transcript_id", "32", one(&|s| s.transcript_id = x)),
+        ("sats_commit", "32", one(&|s| s.sats_commit = x)),
+        ("template", "32", one(&|s| s.template = x)),
+        ("req_commit", "32", one(&|s| s.req_commit = x)),
+        ("resp_commit", "32 (zero under chain order)", one(&|s| s.resp_commit = x)),
+        ("share_root", "32", one(&|s| s.share_root = x)),
+        ("submitter", "32", one(&|s| s.submitter = x)),
+        ("pad_commit", "32", one(&|s| s.pad_commit = x)),
+        ("seat_keys", "32", one(&|s| s.seat_keys = x)),
+    ];
+    let tag = String::from_utf8_lossy(&TAG[..15]).into_owned();
+    let intro = format!(
+        "`pqtlsn_sol_wire::statement::Statement`, tag `{tag}`. The seats sign these bytes with ML-DSA-87 (receipts) and \
+         their Keccak-256 (`Statement::digest`) inside each Jorts release. At most {MAX_SEATS} seats."
+    );
+    derived(out, "Statement `H_C`", &intro, &base, &fields, &[("tag", 0, 16, "16")]);
+    assert_eq!(base.len(), STATEMENT_LEN);
+}
+
+fn seat_release(out: &mut String) {
+    let z = SeatRelease {
+        program_id: [0; 32],
+        request: [0; 32],
+        statement_digest: [0; 32],
+        resp_commit: [0; 32],
+        n_records: 0,
+        seat: 0,
+        share: [0; SHARE_LEN],
+    };
+    let one = |g: &dyn Fn(&mut SeatRelease)| {
+        let mut s = z;
+        g(&mut s);
+        s.to_bytes().to_vec()
+    };
+    let x = [0xff; 32];
+    let fields: Vec<(&str, &str, Vec<u8>)> = vec![
+        ("program_id", "32", one(&|s| s.program_id = x)),
+        ("request", "32", one(&|s| s.request = x)),
+        ("statement_digest", "32", one(&|s| s.statement_digest = x)),
+        ("resp_commit", "32", one(&|s| s.resp_commit = x)),
+        ("n_records", "u32", one(&|s| s.n_records = u32::MAX)),
+        ("seat", "u8", one(&|s| s.seat = u8::MAX)),
+        ("share", "32", one(&|s| s.share = x)),
+    ];
+    let intro = format!(
+        "`pqtlsn_sol_wire::release::SeatRelease`: the fields a seat signs to release its share, as it read them from the \
+         request account. The Jorts Everyday80 signature is over `Keccak-256(\"{}\" || these bytes)`.",
+        String::from_utf8_lossy(RELEASE_DOMAIN)
+    );
+    derived(out, "Seat release message", &intro, &z.to_bytes(), &fields, &[]);
+    assert_eq!(z.to_bytes().len(), RELEASE_BYTES);
+}
+
+fn accounts(out: &mut String) {
+    let _ = writeln!(
+        out,
+        "## Accounts\n\nThe seat set and the request are PDAs of the program and open with an 8-byte magic whose last character is the \
+         layout's version: a reader compares all eight bytes and refuses anything else. Integers are little-endian.\n\n\
+         | account | magic | seeds |\n|---|---|---|\n\
+         | seat set | `{}` | `[\"{}\", creator, set_id (u64)]` |\n\
+         | seat set vault (Token-2022 account) | — | `[\"{}\", seat_set]` |\n\
+         | request | `{}` | `[\"{}\", requester, nonce (u64)]` |\n\
+         | request escrow (Token-2022 account) | — | `[\"{}\", request]` |\n\
+         | response buffer: a {}-byte head (the request's address), then the response records as the wire carried them | — | an account the submitter creates at `Commit`, named in `request::BUFFER` |\n",
+        String::from_utf8_lossy(&st::MAGIC),
+        String::from_utf8_lossy(pqtlsn_sol_wire::account::SEATS_SEED),
+        String::from_utf8_lossy(pqtlsn_sol_wire::account::VAULT_SEED),
+        String::from_utf8_lossy(&rq::MAGIC),
+        String::from_utf8_lossy(pqtlsn_sol_wire::account::REQUEST_SEED),
+        String::from_utf8_lossy(pqtlsn_sol_wire::account::ESCROW_SEED),
+        rq::BUFFER_HEAD,
+    );
+
+    fixed(
+        out,
+        "Seat set",
+        &format!("`pqtlsn_sol_wire::account::seats`: a header, then {} seat records of `SEAT_LEN` bytes.", st::MAX),
+        vec![
+            f("MAGIC", 0, 8, "8"),
+            f("CREATOR", st::CREATOR, 32, "32"),
+            f("SET_ID", st::SET_ID, 8, "u64"),
+            f("GENESIS", st::GENESIS, 32, "32"),
+            f("N", st::N, 1, "u8"),
+            f("T", st::T, 1, "u8"),
+            f("BUMP", st::BUMP, 1, "u8"),
+            f("VAULT_BUMP", st::VAULT_BUMP, 1, "u8"),
+            f("OPEN_REQUESTS", st::OPEN_REQUESTS, 4, "u32"),
+            f("SEAT0 (seat records)", st::SEAT0, st::MAX * st::SEAT_LEN, "MAX x SEAT_LEN"),
+        ],
+        st::LEN,
+    );
+    fixed(
+        out,
+        "Seat record (at `SEAT0 + k * SEAT_LEN`)",
+        "One seat of a set: who withdraws its fees, its Jorts Everyday80 key, and which leaves of that key signed on-chain.",
+        vec![
+            f("OWNER", st::OWNER, 32, "32"),
+            f("PK_SEED", st::PK_SEED, jorts::N, "20"),
+            f("PK_ROOT", st::PK_ROOT, jorts::N, "20"),
+            f("EPOCH", st::EPOCH, 4, "u32"),
+            f("EARNED", st::EARNED, 8, "u64"),
+            f("LEAVES", st::LEAVES, jorts::LEAVES / 8, "bitmap"),
+            f("EXPIRY", st::EXPIRY, 8, "u64 (slot)"),
+        ],
+        st::SEAT_LEN,
+    );
+    fixed(
+        out,
+        "Request head",
+        &format!(
+            "`pqtlsn_sol_wire::account::request`, up to `HEAD_LEN`. After it: the query (`pqtlsn_sol_extract::Query`) at \
+             `QUERY` = {}, then the program's own state (released shares and the open's progress, \
+             `pqtlsn_sol_program::tail`), then the template's `TEMPLATE_LEN` bytes as the account's last bytes \
+             (`request::template_bytes`; at most {}).",
+            rq::QUERY,
+            rq::MAX_TEMPLATE
+        ),
+        vec![
+            f("MAGIC", 0, 8, "8"),
+            f("STATE", rq::STATE, 1, "u8"),
+            f("BUMP", rq::BUMP, 1, "u8"),
+            f("ESCROW_BUMP", rq::ESCROW_BUMP, 1, "u8"),
+            f("MODE", rq::MODE, 1, "u8"),
+            f("RELEASED_SEATS", rq::RELEASED_SEATS, 4, "u32 bitmap"),
+            f("NONCE", rq::NONCE, 8, "u64"),
+            f("REQUESTER", rq::REQUESTER, 32, "32"),
+            f("SEAT_SET", rq::SEAT_SET, 32, "32"),
+            f("SPKI_SHA256", rq::SPKI_SHA256, 32, "32"),
+            f("SERVER_ID", rq::SERVER_ID, 32, "32"),
+            f("TEMPLATE", rq::TEMPLATE, 32, "32"),
+            f("SUBMITTER", rq::SUBMITTER, 32, "32"),
+            f("STATEMENT_DIGEST", rq::STATEMENT_DIGEST, 32, "32"),
+            f("RESP_COMMIT", rq::RESP_COMMIT, 32, "32"),
+            f("SATS_COMMIT", rq::SATS_COMMIT, 32, "32"),
+            f("SID", rq::SID, 32, "32"),
+            f("N_RECORDS", rq::N_RECORDS, 4, "u32"),
+            f("THRESHOLD", rq::THRESHOLD, 1, "u8"),
+            f("ENGINE", rq::ENGINE, 1, "u8"),
+            f("SETTLED", rq::SETTLED, 1, "u8"),
+            f("CREATED_SLOT", rq::CREATED_SLOT, 8, "u64"),
+            f("DEADLINE_SLOT", rq::DEADLINE_SLOT, 8, "u64"),
+            f("CLAIM_SLOT", rq::CLAIM_SLOT, 8, "u64"),
+            f("COMMIT_SLOT", rq::COMMIT_SLOT, 8, "u64"),
+            f("PROVER_FEE", rq::PROVER_FEE, 8, "u64"),
+            f("BOND", rq::BOND, 8, "u64"),
+            f("URL_LEN", rq::URL_LEN, 2, "u16"),
+            f("URL", rq::URL, rq::MAX_URL, "bytes"),
+            f("RESULT_CODE", rq::RESULT_CODE, 4, "u32"),
+            f("RESULT_KIND", rq::RESULT_KIND, 1, "u8"),
+            f("RESULT_LEN", rq::RESULT_LEN, 1, "u8"),
+            f("RESULT_DATE", rq::RESULT_DATE, 8, "u64 (unix s)"),
+            f("RESULT_VALUE", rq::RESULT_VALUE, 128, "bytes"),
+            f("RESULT_SLOT", rq::RESULT_SLOT, 8, "u64"),
+            f("CLAIM_WINDOW", rq::CLAIM_WINDOW, 8, "u64 (slots)"),
+            f("SILENT", rq::SILENT, 4, "u32 bitmap"),
+            f("SEAT_FEE", rq::SEAT_FEE, 8, "u64"),
+            f("WRONG", rq::WRONG, 4, "u32 bitmap"),
+            f("TEMPLATE_LEN", rq::TEMPLATE_LEN, 2, "u16"),
+            f("BUFFER_LEN", rq::BUFFER_LEN, 4, "u32"),
+            f("SEALED", rq::SEALED, 1, "u8"),
+            f("RECONSTRUCTED", rq::RECONSTRUCTED, 4, "u32 bitmap"),
+            f("PAYER", rq::PAYER, 32, "32"),
+            f("PAD", rq::PAD, 32, "32"),
+            f("BUFFER", rq::BUFFER, 32, "32 (address)"),
+        ],
+        rq::HEAD_LEN,
+    );
+
+    let _ = writeln!(
+        out,
+        "### Request states and modes\n\n| `STATE` | value |\n|---|---:|\n| OPEN | {} |\n| CLAIMED | {} |\n| COMMITTED | {} |\n\
+         | RELEASED | {} |\n| FULFILLED | {} |\n| UNANSWERED | {} |\n| NO_ANSWER | {} |\n| EXPIRED | {} |\n\n\
+         `RESULT_CODE` of an EXPIRED request: uncommitted {}, seats silent {}.\n\n\
+         | `MODE` | value |\n|---|---:|\n| pool (a prover claims with a bond) | {} |\n| self (the requester is its own prover) | {} |\n",
+        rq::OPEN,
+        rq::CLAIMED,
+        rq::COMMITTED,
+        rq::RELEASED,
+        rq::FULFILLED,
+        rq::UNANSWERED,
+        rq::NO_ANSWER,
+        rq::EXPIRED,
+        rq::EXPIRED_UNCOMMITTED,
+        rq::EXPIRED_SEATS_SILENT,
+        rq::MODE_POOL,
+        rq::MODE_SELF,
+    );
+    let _ = writeln!(
+        out,
+        "### Seat set events\n\n`sol_log_data` with `[\"{}\", kind, seat_set (32), seat u8, epoch (u32), pk_seed || pk_root (40), \
+         expiry (u64)]`; kind register {}, rotate {}, expire {}.\n",
+        String::from_utf8_lossy(event::TAG),
+        event::REGISTER,
+        event::ROTATE,
+        event::EXPIRE
+    );
+}
+
+fn instructions(out: &mut String) {
+    let _ = writeln!(
+        out,
+        "## Instructions\n\nThe first data byte is the tag. Account lists are in the doc comment of each tag in \
+         `crates/pqtlsn-sol-wire/src/ix.rs`; build instructions with the encoders there (and the client's `Ix`), never by hand. \
+         A retired tag is never reused.\n\n| instruction | tag |\n|---|---:|"
+    );
+    let mut tags = vec![
+        ("CREATE_SEAT_SET", ix::CREATE_SEAT_SET),
+        ("ROTATE_SEAT_ROOT", ix::ROTATE_SEAT_ROOT),
+        ("CREATE_REQUEST", ix::CREATE_REQUEST),
+        ("CLAIM", ix::CLAIM),
+        ("COMMIT", ix::COMMIT),
+        ("RELEASE", ix::RELEASE),
+        ("RECONSTRUCT", ix::RECONSTRUCT),
+        ("WRITE", ix::WRITE),
+        ("SEAL", ix::SEAL),
+        ("OPEN", ix::OPEN),
+        ("CLOSE_BUFFER", ix::CLOSE_BUFFER),
+        ("SETTLE", ix::SETTLE),
+        ("CLOSE_REQUEST", ix::CLOSE_REQUEST),
+        ("WITHDRAW_EARNED", ix::WITHDRAW_EARNED),
+        ("EXPIRE_SEAT", ix::EXPIRE_SEAT),
+        ("CLOSE_SEAT_SET", ix::CLOSE_SEAT_SET),
+    ];
+    tags.sort_by_key(|t| t.1);
+    for w in tags.windows(2) {
+        assert_ne!(w[0].1, w[1].1, "two instructions share a tag");
+    }
+    for (n, t) in &tags {
+        let _ = writeln!(out, "| `{n}` | {t} |");
+    }
+    let _ = writeln!(out);
+
+    // COMMIT
+    let st = [0u8; STATEMENT_LEN];
+    let z32 = [0u8; 32];
+    let x32 = [0xffu8; 32];
+    let enc = |g: &dyn Fn(&mut [u8]) -> Option<usize>| {
+        let mut b = vec![0u8; 8192];
+        let n = g(&mut b).expect("encodes");
+        b.truncate(n);
+        b
+    };
+    let base = enc(&|o| ix::commit(o, &st, 0, &z32, &z32));
+    assert_eq!(base.len(), ix::COMMIT_LEN);
+    derived(
+        out,
+        "`COMMIT` data",
+        "`ix::commit`.",
+        &base,
+        &[
+            ("statement", "STATEMENT_LEN", enc(&|o| ix::commit(o, &[0xff; STATEMENT_LEN], 0, &z32, &z32))),
+            ("buffer_len", "u32", enc(&|o| ix::commit(o, &st, u32::MAX, &z32, &z32))),
+            ("pad", "32", enc(&|o| ix::commit(o, &st, 0, &x32, &z32))),
+            ("salt", "32", enc(&|o| ix::commit(o, &st, 0, &z32, &x32))),
+        ],
+        &[("tag", 0, 1, "u8")],
+    );
+
+    // WRITE, with eight bytes.
+    let base = enc(&|o| ix::write(o, 0, &[0; 8]));
+    derived(
+        out,
+        "`WRITE` data",
+        "`ix::write`, shown with eight bytes; the bytes are the rest of the data.",
+        &base,
+        &[("offset", "u32", enc(&|o| ix::write(o, u32::MAX, &[0; 8]))), ("bytes", "rest", enc(&|o| ix::write(o, 0, &[0xff; 8])))],
+        &[("tag", 0, 1, "u8")],
+    );
+
+    // RELEASE
+    let zs = [0u8; jorts::SIG_LEN];
+    let base = enc(&|o| ix::release(o, 0, &z32, &zs));
+    assert_eq!(base.len(), ix::RELEASE_LEN);
+    derived(
+        out,
+        "`RELEASE` data",
+        "`ix::release`. The signature is Jorts Everyday80 over the seat release message's digest.",
+        &base,
+        &[
+            ("seat", "u8", enc(&|o| ix::release(o, u8::MAX, &z32, &zs))),
+            ("share", "32", enc(&|o| ix::release(o, 0, &x32, &zs))),
+            ("sig", "jorts::SIG_LEN", enc(&|o| ix::release(o, 0, &z32, &[0xff; jorts::SIG_LEN]))),
+        ],
+        &[("tag", 0, 1, "u8")],
+    );
+
+    // RECONSTRUCT
+    let base = enc(&|o| ix::reconstruct(o, 0));
+    derived(
+        out,
+        "`RECONSTRUCT` data",
+        "`ix::reconstruct`.",
+        &base,
+        &[("seats", "u32 bitmap", enc(&|o| ix::reconstruct(o, u32::MAX)))],
+        &[("tag", 0, 1, "u8")],
+    );
+
+    let _ = writeln!(
+        out,
+        "### Data with no encoder in the crate\n\n| instruction | data after the tag |\n|---|---|\n\
+         | `OPEN` | `budget u32` |\n| `SEAL`, `SETTLE`, `CLOSE_REQUEST`, `CLOSE_BUFFER`, `CLOSE_SEAT_SET` | none |\n\
+         | `CREATE_SEAT_SET`, `ROTATE_SEAT_ROOT`, `WITHDRAW_EARNED`, `EXPIRE_SEAT` | in the doc comment of the tag (`ix.rs`) |\n"
+    );
+
+    create_request(out);
+}
+
+/// `CREATE_REQUEST` has four variable-length fields: offsets past the first are printed as a base
+/// plus the lengths before them.
+fn create_request(out: &mut String) {
+    let (name, tb, url, q) = (b"abc".as_slice(), [0u8; 4], [0u8; 5], [0u8; 6]);
+    let c = ix::CreateRequest {
+        nonce: 0,
+        prover_fee: 0,
+        seat_fee: 0,
+        bond: 0,
+        deadline_slot: 0,
+        claim_window: 0,
+        mode: 0,
+        spki_sha256: [0; 32],
+        server_name: name,
+        template: [0; 32],
+        template_bytes: &tb,
+        url: &url,
+        query: &q,
+    };
+    let enc = |c: &ix::CreateRequest| {
+        let mut b = vec![0u8; 1024];
+        let n = c.encode(&mut b).expect("encodes");
+        b.truncate(n);
+        b
+    };
+    let base = enc(&c);
+    assert_eq!(base.len(), c.len());
+    let (n2, tb2, url2, q2) = ([0xffu8; 3], [0xffu8; 4], [0xffu8; 5], [0xffu8; 6]);
+    // (name, type, encoding, which variable fields precede it)
+    let rows: Vec<(&str, &str, Vec<u8>, &[&str])> = vec![
+        ("nonce", "u64", enc(&ix::CreateRequest { nonce: u64::MAX, ..c }), &[]),
+        ("prover_fee", "u64", enc(&ix::CreateRequest { prover_fee: u64::MAX, ..c }), &[]),
+        ("seat_fee", "u64", enc(&ix::CreateRequest { seat_fee: u64::MAX, ..c }), &[]),
+        ("bond", "u64", enc(&ix::CreateRequest { bond: u64::MAX, ..c }), &[]),
+        ("deadline_slot", "u64", enc(&ix::CreateRequest { deadline_slot: u64::MAX, ..c }), &[]),
+        ("claim_window", "u64", enc(&ix::CreateRequest { claim_window: u64::MAX, ..c }), &[]),
+        ("mode", "u8", enc(&ix::CreateRequest { mode: u8::MAX, ..c }), &[]),
+        ("spki_sha256", "32", enc(&ix::CreateRequest { spki_sha256: [0xff; 32], ..c }), &[]),
+        ("name_len", "u8", enc(&ix::CreateRequest { server_name: b"abcd", ..c }), &[]),
+        ("name", "name_len", enc(&ix::CreateRequest { server_name: &n2, ..c }), &[]),
+        ("template", "32", enc(&ix::CreateRequest { template: [0xff; 32], ..c }), &["name_len"]),
+        ("template_len", "u16", enc(&ix::CreateRequest { template_bytes: &[0u8; 5], ..c }), &["name_len"]),
+        ("template bytes", "template_len", enc(&ix::CreateRequest { template_bytes: &tb2, ..c }), &["name_len"]),
+        ("url_len", "u16", enc(&ix::CreateRequest { url: &[0u8; 6], ..c }), &["name_len", "template_len"]),
+        ("url", "url_len", enc(&ix::CreateRequest { url: &url2, ..c }), &["name_len", "template_len"]),
+        ("query", "rest (`pqtlsn_sol_extract::Query` bytes)", enc(&ix::CreateRequest { query: &q2, ..c }), &["name_len", "template_len", "url_len"]),
+    ];
+    let sample = |v: &str| match v {
+        "name_len" => name.len(),
+        "template_len" => tb.len(),
+        "url_len" => url.len(),
+        _ => unreachable!(),
+    };
+    let _ = writeln!(
+        out,
+        "### `CREATE_REQUEST` data\n\n`ix::CreateRequest::encode` / `parse`. Offsets after `name` move with the lengths \
+         before them.\n\n| offset | bytes | field | type |\n|---:|---|---|---|\n| 0 | 1 | `tag` | u8 |"
+    );
+    for (n, ty, e, before) in rows {
+        // A length change shifts what follows; the field's own bytes are where the encodings first differ.
+        let o = base.iter().zip(&e).position(|(a, b)| a != b).expect("the field changed no byte");
+        let fixed = o - before.iter().map(|v| sample(v)).sum::<usize>();
+        let at = if before.is_empty() { fixed.to_string() } else { format!("{fixed} + {}", before.join(" + ")) };
+        let w = match ty {
+            "u64" => "8".to_string(),
+            "u16" => "2".to_string(),
+            "u8" => "1".to_string(),
+            "32" => "32".to_string(),
+            t => t.split(' ').next().unwrap_or(t).to_string(),
+        };
+        let _ = writeln!(out, "| {at} | {w} | `{n}` | {ty} |");
+    }
+    let _ = writeln!(out);
+}
+
+fn constants(out: &mut String) {
+    let _ = writeln!(
+        out,
+        "## Sizes, limits and hash domains\n\n| constant | value |\n|---|---:|\n\
+         | `statement::STATEMENT_LEN` | {STATEMENT_LEN} |\n| `statement::MAX_SEATS` | {MAX_SEATS} |\n\
+         | `jorts::PK_LEN` | {} |\n| `jorts::SIG_LEN` | {} |\n| `jorts::LEAVES` (per key) | {} |\n\
+         | `release::SHARE_LEN` | {SHARE_LEN} |\n| `ix::COMMIT_LEN` | {} |\n| `ix::RELEASE_LEN` | {} |\n\
+         | `request::MAX_TEMPLATE` | {} |\n| `request::MAX_URL` | {} |\n| `request::MAX_SERVER_NAME` | {} |\n\
+         | `request::RELEASE_WINDOW_SLOTS` | {} |\n| `request::MAX_BUFFER` | {} |\n\
+         | `records::CHUNK` | {} |\n| `records::MAX_PAYLOAD` | {} |\n",
+        jorts::PK_LEN,
+        jorts::SIG_LEN,
+        jorts::LEAVES,
+        ix::COMMIT_LEN,
+        ix::RELEASE_LEN,
+        rq::MAX_TEMPLATE,
+        rq::MAX_URL,
+        rq::MAX_SERVER_NAME,
+        rq::RELEASE_WINDOW_SLOTS,
+        rq::MAX_BUFFER,
+        records::CHUNK,
+        records::MAX_PAYLOAD,
+    );
+    let _ = writeln!(
+        out,
+        "Every hash is Keccak-256 with the legacy padding (`sol_keccak256`), the domain string first.\n\n| domain | used for |\n|---|---|"
+    );
+    for (d, what) in [
+        (digest::SERVER_DOMAIN, "`digest::server_id`: the server's name and key"),
+        (digest::TEMPLATE_DOMAIN, "`digest::template_digest`: the request template"),
+        (digest::TRANSCRIPT_DOMAIN, "`digest::transcript_id`"),
+        (digest::SATS_DOMAIN, "`digest::sats_commitment`: the server traffic secret"),
+        (digest::PAD_DOMAIN, "`digest::pad_commitment`: the prover's pad"),
+        (digest::SEAT_KEYS_DOMAIN, "`digest::seat_keys`: the seats' ML-DSA-87 keys"),
+        (digest::SHARES_DOMAIN, "`digest::share_root`"),
+        (records::RESPONSE_DOMAIN, "response records commitment"),
+        (records::REQUEST_DOMAIN, "request records commitment"),
+        (records::HEADER_DOMAIN, "a record's header-and-tag leaf"),
+        (records::CHUNK_DOMAIN, "a 64-byte ciphertext chunk leaf"),
+        (pqtlsn_sol_wire::merkle::NODE_DOMAIN, "a Merkle node"),
+        (RELEASE_DOMAIN, "a seat's release"),
+        (ix::ROTATION_DOMAIN, "a seat's key rotation"),
+    ] {
+        let _ = writeln!(out, "| `{}` | {what} |", String::from_utf8_lossy(d));
+    }
+    let _ = writeln!(out);
+}
+
+fn main() {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "# sol-pqtlsn layouts\n\nGenerated from `crates/pqtlsn-sol-wire` by\n\n```sh\ncargo run -q -p pqtlsn-sol-wire --example layouts > docs/LAYOUTS.md\n```\n\n\
+         Do not edit by hand: CI regenerates this file and fails if it differs. Every offset is in bytes; integers are little-endian.\n"
+    );
+    accounts(&mut out);
+    let _ = writeln!(out, "## Signed bytes\n");
+    statement(&mut out);
+    seat_release(&mut out);
+    instructions(&mut out);
+    constants(&mut out);
+    print!("{}", out.trim_end());
+    println!();
+}
