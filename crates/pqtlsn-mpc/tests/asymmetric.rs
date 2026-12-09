@@ -14,10 +14,11 @@ use pqtlsn_crypto::{chacha20, poly1305};
 use pqtlsn_mpc::garble::{Stage, StageResult};
 use pqtlsn_mpc::gtp::{Gtp, NOTARY, PROVER};
 use pqtlsn_mpc::party::{all_ok, local_parties, run_all, AsParty, Party};
-use pqtlsn_tls::request::ByteClass;
 use pqtlsn_mpc::session::{application_stage, handshake_stage, open_stage, request_stage, Config, Mode};
+use pqtlsn_tls::request::ByteClass;
 
-const REQUEST: &[u8] = b"GET /v1/models HTTP/1.1\r\nHost: notary.test\r\nAuthorization: Bearer sk-live-0123456789abcdefghijklmnop\r\nConnection: close\r\n\r\n";
+const REQUEST: &[u8] =
+    b"GET /v1/models HTTP/1.1\r\nHost: notary.test\r\nAuthorization: Bearer sk-live-0123456789abcdefghijklmnop\r\nConnection: close\r\n\r\n";
 
 fn bearer_range() -> std::ops::Range<usize> {
     let start = REQUEST.windows(7).position(|w| w == b"Bearer ").unwrap() + 7;
@@ -85,10 +86,12 @@ fn fixture() -> Fixture {
         let p = mlkem::decaps_share(s, &ct, holds_v).unwrap();
         // Each party rounds its own share locally (session.rs does the same).
         let k = pqtlsn_mpc::gadgets::decode_rounding_bits(2).unwrap();
-        p.iter().flat_map(|c| {
-            let r = pqtlsn_mpc::gadgets::round_share(k, *c);
-            (0..k).map(move |j| ((r >> j) & 1) as u8)
-        }).collect()
+        p.iter()
+            .flat_map(|c| {
+                let r = pqtlsn_mpc::gadgets::round_share(k, *c);
+                (0..k).map(move |j| ((r >> j) & 1) as u8)
+            })
+            .collect()
     };
     let w_bits = [w(s0, true), w(s1, false)];
     Fixture {
@@ -317,7 +320,11 @@ fn remote_session(engine: SessionEngine) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let notary_policy = policy.clone();
-    let notary = NotaryConfig { policy: Box::new(move |name| (name == common::HOST).then(|| notary_policy.clone())), engines: vec![SessionEngine::Asymmetric, SessionEngine::Authenticated], identity_seed: [7; 32] };
+    let notary = NotaryConfig {
+        policy: Box::new(move |name| (name == common::HOST).then(|| notary_policy.clone())),
+        engines: vec![SessionEngine::Asymmetric, SessionEngine::Authenticated],
+        identity_seed: [7; 32],
+    };
     let notary_key = notary.public_key();
     let server = std::thread::spawn(move || {
         let (stream, _) = listener.accept().unwrap();
@@ -340,7 +347,14 @@ fn remote_session(engine: SessionEngine) {
     assert_eq!(report.signed.as_deref(), Some(&n.statement.to_bytes()[..]));
     println!("notary");
     for p in &report.phases {
-        println!("  {:<18} {:>8.1} ms {:>10} B {:>4} rounds, waiting {:.1} ms", p.name, p.wall.as_secs_f64() * 1e3, p.traffic.bytes, p.traffic.rounds, p.traffic.wait_ns as f64 / 1e6);
+        println!(
+            "  {:<18} {:>8.1} ms {:>10} B {:>4} rounds, waiting {:.1} ms",
+            p.name,
+            p.wall.as_secs_f64() * 1e3,
+            p.traffic.bytes,
+            p.traffic.rounds,
+            p.traffic.wait_ns as f64 / 1e6
+        );
     }
 }
 
@@ -387,7 +401,10 @@ fn remote_pair_serves_two_sessions_on_one_setup() {
         assert_eq!(names.contains(&"base-ot"), round == 0, "{names:?}");
         if let Err(e) = session.renew() {
             drop(session);
-            panic!("renew after session {round}: {e:?}; notary {:?}", server.join().unwrap().map(|r| r.phases.iter().map(|p| p.name).collect::<Vec<_>>()));
+            panic!(
+                "renew after session {round}: {e:?}; notary {:?}",
+                server.join().unwrap().map(|r| r.phases.iter().map(|p| p.name).collect::<Vec<_>>())
+            );
         }
     }
     assert_ne!(sids[0], sids[1], "each session signs under its own session id");

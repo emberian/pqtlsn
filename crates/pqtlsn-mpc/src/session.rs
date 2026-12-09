@@ -43,15 +43,15 @@
 //! `lean/PqTlsn/EphemeralFoElimination.lean`.
 
 use crate::circuit::{const_bytes, Bit, Builder};
+use crate::error::Check;
 use crate::error::{MpcError, Result};
 use crate::gadgets::{self, Bits};
 use crate::garble::{Handle, Output, Stage};
 use crate::net::{Stats, Traffic};
 use crate::party::{all_ok, commitment, local_parties, run_all, AsParty, Fault, Party};
-use crate::error::Check;
-use crate::quorum::{cert_chain_digest, extend_request_commitment, frame_records, response_commitment, unframe_records, Release, ReleaseOutcome, Statement};
-use pqtlsn_tls::flight::{check_hellos, verify_flight, FlightPolicy};
-use pqtlsn_tls::request::ByteClass;
+use crate::quorum::{
+    cert_chain_digest, extend_request_commitment, frame_records, response_commitment, unframe_records, Release, ReleaseOutcome, Statement,
+};
 use pqtlsn_crypto::aead::chacha20_poly1305_mac_data;
 use pqtlsn_crypto::field::{Fe1305, Fe25519};
 use pqtlsn_crypto::keccak::{sha3_256, sha3_256_parts};
@@ -61,6 +61,8 @@ use pqtlsn_crypto::poly1305;
 use pqtlsn_crypto::rng::Prg;
 use pqtlsn_crypto::tls13::{self, CipherSuite, NamedGroup};
 use pqtlsn_crypto::wei25519::{self, WeiPoint};
+use pqtlsn_tls::flight::{check_hellos, verify_flight, FlightPolicy};
+use pqtlsn_tls::request::ByteClass;
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -387,10 +389,7 @@ pub fn handshake_stage(cfg: &Config, ek_hash: &[u8; 32], server_share: &[u8], he
     let d_key = gadgets::hmac_key(&mut b, alg, &derived);
     let ms = gadgets::hmac(&mut b, &d_key, &const_bytes(&vec![0u8; hl]));
     Stage {
-        id: stage_id(
-            "handshake",
-            &[&cfg.group.id().to_be_bytes(), &cfg.suite.id().to_be_bytes(), &[n as u8], ek_hash, server_share, hello_hash],
-        ),
+        id: stage_id("handshake", &[&cfg.group.id().to_be_bytes(), &cfg.suite.id().to_be_bytes(), &[n as u8], ek_hash, server_share, hello_hash]),
         circuit: b.finish(),
         carried: vec![],
         outputs: vec![],
@@ -1010,8 +1009,8 @@ impl SessionParty {
         let transcript = self.hellos.clone().ok_or(MpcError::Protocol("handshake first"))?;
         let flight = self.relay(b"server-flight", records.map(frame_records).as_deref())?;
         let recs = unframe_records(&flight).ok_or(MpcError::Malformed("relayed flight"))?;
-        let verified = verify_flight(&self.policy, cfg.suite, &shts, transcript, &recs)
-            .map_err(|_| MpcError::Refused("the server flight does not verify"))?;
+        let verified =
+            verify_flight(&self.policy, cfg.suite, &shts, transcript, &recs).map_err(|_| MpcError::Refused("the server flight does not verify"))?;
         let digest = cert_chain_digest(&verified.certificate_chain);
         let handshake_hash = cfg.suite.hash().hash(&verified.transcript);
         self.handshake_hash = Some(handshake_hash.clone());
@@ -1217,7 +1216,11 @@ impl Session {
         let (parties, stats) = local_parties(n);
         let identities: Vec<mldsa::SigningKey> = (0..n).map(|_| mldsa::SigningKey::generate(&mut Prg::from_os())).collect();
         let roster: Vec<Vec<u8>> = identities.iter().map(mldsa::SigningKey::public_key).collect();
-        let parties = parties.into_iter().zip(identities).map(|(party, identity)| SessionParty::new(party, cfg, identity, roster.clone(), policy.clone())).collect();
+        let parties = parties
+            .into_iter()
+            .zip(identities)
+            .map(|(party, identity)| SessionParty::new(party, cfg, identity, roster.clone(), policy.clone()))
+            .collect();
         Ok(Self { parties, cfg, stats, phases: Vec::new(), last_errors: Vec::new(), remote: false, phase_hook: None })
     }
 
@@ -1260,7 +1263,14 @@ impl Session {
 
     /// A session whose only local party is the prover `party`, the notary being reached over
     /// `party.net` (see [`crate::remote`]).
-    pub(crate) fn remote_prover(cfg: Config, policy: FlightPolicy, party: Party, stats: Arc<Stats>, identity: mldsa::SigningKey, roster: Vec<Vec<u8>>) -> Self {
+    pub(crate) fn remote_prover(
+        cfg: Config,
+        policy: FlightPolicy,
+        party: Party,
+        stats: Arc<Stats>,
+        identity: mldsa::SigningKey,
+        roster: Vec<Vec<u8>>,
+    ) -> Self {
         let parties = vec![SessionParty::new(party, cfg, identity, roster, policy)];
         Self { parties, cfg, stats, phases: Vec::new(), last_errors: Vec::new(), remote: true, phase_hook: None }
     }
@@ -1297,13 +1307,7 @@ impl Session {
         );
         s.push_str("  phase               wall ms        bytes   rounds\n");
         for p in &self.phases {
-            s.push_str(&format!(
-                "  {:<16} {:>10.1} {:>12} {:>8}\n",
-                p.name,
-                p.wall.as_secs_f64() * 1e3,
-                p.traffic.bytes,
-                p.traffic.rounds
-            ));
+            s.push_str(&format!("  {:<16} {:>10.1} {:>12} {:>8}\n", p.name, p.wall.as_secs_f64() * 1e3, p.traffic.bytes, p.traffic.rounds));
         }
         let online: Vec<&Phase> = self.phases.iter().filter(|p| !matches!(p.name, "links" | "base-ot" | "preprocessing")).collect();
         s.push_str(&format!(
@@ -1461,11 +1465,7 @@ mod tests {
             let mut hist = [0u32; 5];
             for poly in 0..6 {
                 for i in 0..256 {
-                    let v: u32 = shares
-                        .iter()
-                        .map(|(sv, ev)| u32::from(if poly < 3 { sv[poly][i] } else { ev[poly - 3][i] }))
-                        .sum::<u32>()
-                        % q;
+                    let v: u32 = shares.iter().map(|(sv, ev)| u32::from(if poly < 3 { sv[poly][i] } else { ev[poly - 3][i] })).sum::<u32>() % q;
                     let centered = if v > q / 2 { v as i64 - i64::from(q) } else { i64::from(v) };
                     assert!((-2..=2).contains(&centered), "{mode:?}: coefficient {centered}");
                     hist[(centered + 2) as usize] += 1;

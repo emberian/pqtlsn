@@ -227,7 +227,13 @@ fn heap_by_step() {
     let mut cfg = Config::new(NamedGroup::MlKem1024, CipherSuite::ChaCha20Poly1305Sha256, Mode::TwoParty);
     cfg.engine = Engine::Asymmetric;
     let step = |name: &str, t: Instant| {
-        println!("  {:<22} {:>8.0} ms  heap now {:>8.1} MB  peak {:>8.1} MB", name, ms(t), mb(HEAP.current_usage() as f32), mb(HEAP.peak_usage() as f32));
+        println!(
+            "  {:<22} {:>8.0} ms  heap now {:>8.1} MB  peak {:>8.1} MB",
+            name,
+            ms(t),
+            mb(HEAP.current_usage() as f32),
+            mb(HEAP.peak_usage() as f32)
+        );
         HEAP.reset_peak_usage();
     };
     HEAP.reset_peak_usage();
@@ -281,13 +287,13 @@ fn heap_by_step() {
     drop(rq);
     step("request stage", t);
     let t = Instant::now();
-    let v = run_all(&mut ps, |p| if p.party.me() == 0 { p.gtp.prover_prove(&mut p.party) } else { p.gtp.notary_reveal_and_verify(&mut p.party, true) });
+    let v =
+        run_all(&mut ps, |p| if p.party.me() == 0 { p.gtp.prover_prove(&mut p.party) } else { p.gtp.notary_reveal_and_verify(&mut p.party, true) });
     assert!(v.iter().all(|x| *x == Ok(true)));
     step("reveal and prove", t);
     drop(ps);
     step("dropped", Instant::now());
 }
-
 
 /// What garbling before the ClientHello would cost: the handshake stage with the transcript
 /// hash as 256 input wires (it only exists after the ServerHello) instead of folded constants.

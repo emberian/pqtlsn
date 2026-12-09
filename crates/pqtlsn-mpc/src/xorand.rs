@@ -92,12 +92,7 @@ impl XorAnd {
                 return Err(format!("row {k} defines wire {out}, not {expect}"));
             }
             let what = format!("row {k}");
-            rows.push(Row {
-                out,
-                a: parse_lin(a, out, &what)?,
-                b: parse_lin(b, out, &what)?,
-                c: parse_lin(c, out, &what)?,
-            });
+            rows.push(Row { out, a: parse_lin(a, out, &what)?, b: parse_lin(b, out, &what)?, c: parse_lin(c, out, &what)? });
         }
         let outputs = (0..nout)
             .map(|k| parse_lin(lines.next().ok_or_else(|| format!("output {k} missing"))?, total, "output"))
@@ -239,7 +234,11 @@ impl Replay {
             return Bit::Const(v.c);
         }
         let w = Bit::Wire(self.wire_of(b, &v.ws));
-        if v.c { b.not(w) } else { w }
+        if v.c {
+            b.not(w)
+        } else {
+            w
+        }
     }
 
     fn and(&mut self, b: &mut Builder, x: &Val, y: &Val) -> Val {
@@ -398,10 +397,7 @@ impl Prog {
             let line = lines.next().ok_or_else(|| format!("call {k} missing"))?;
             let mut parts = line.split(" | ");
             let name = parts.next().ok_or_else(|| format!("call {k}: empty"))?;
-            let a = Artifact::ALL
-                .into_iter()
-                .find(|a| a.name() == name)
-                .ok_or_else(|| format!("call {k}: unknown circuit {name:?}"))?;
+            let a = Artifact::ALL.into_iter().find(|a| a.name() == name).ok_or_else(|| format!("call {k}: unknown circuit {name:?}"))?;
             let ins = parts.map(|f| parse_lin(f, next, &format!("call {k}"))).collect::<Result<Vec<Lin>, String>>()?;
             let c = a.circuit();
             if ins.len() != c.inputs as usize {
@@ -538,10 +534,8 @@ mod tests {
             .map(|a| (format!("{}.xorand", a.name()), a.text()))
             .chain(Program::ALL.iter().map(|p| (format!("{}.prog", p.name()), p.text())));
         for (file, text) in files {
-            let pin = PINS
-                .lines()
-                .find_map(|l| l.strip_suffix(&file).map(|h| h.trim().to_string()))
-                .unwrap_or_else(|| panic!("{file} is not pinned"));
+            let pin =
+                PINS.lines().find_map(|l| l.strip_suffix(&file).map(|h| h.trim().to_string())).unwrap_or_else(|| panic!("{file} is not pinned"));
             assert_eq!(hex(&sha256(text.as_bytes())), pin, "{file}");
         }
         // A changed byte is caught.
@@ -673,9 +667,8 @@ mod tests {
         use pqtlsn_crypto::rng::Prg;
         let c = Artifact::KeccakF1600.circuit();
         let bits = |s: &[u64; 25]| -> Vec<bool> { s.iter().flat_map(|v| (0..64).map(move |j| (v >> j) & 1 == 1)).collect() };
-        let lanes = |b: &[bool]| -> Vec<u64> {
-            b.chunks(64).map(|l| l.iter().enumerate().fold(0u64, |a, (j, x)| a | (u64::from(*x) << j))).collect()
-        };
+        let lanes =
+            |b: &[bool]| -> Vec<u64> { b.chunks(64).map(|l| l.iter().enumerate().fold(0u64, |a, (j, x)| a | (u64::from(*x) << j))).collect() };
         let zero = [0u64; 25];
         let out = lanes(&c.eval(&bits(&zero)));
         assert_eq!((out[0], out[1], out[24]), (0xF125_8F79_40E1_DDE7, 0x84D5_CCF9_33C0_478A, 0xEAF1_FF7B_5CEC_A249));
@@ -752,9 +745,8 @@ mod tests {
             }
             x
         };
-        let words = |b: &[bool]| -> Vec<u64> {
-            b.chunks(64).map(|l| l.iter().enumerate().fold(0u64, |a, (j, x)| a | (u64::from(*x) << j))).collect()
-        };
+        let words =
+            |b: &[bool]| -> Vec<u64> { b.chunks(64).map(|l| l.iter().enumerate().fold(0u64, |a, (j, x)| a | (u64::from(*x) << j))).collect() };
         let mut abc = [0u8; 128];
         abc[..4].copy_from_slice(b"abc\x80");
         abc[127] = 0x18;
@@ -875,8 +867,8 @@ mod tests {
     fn handshake_programs_match_the_key_schedule() {
         use crate::circuit::{bits_to_bytes, bytes_to_bits, const_bytes, Circuit};
         use pqtlsn_crypto::kdf::{hkdf_expand_label, hkdf_extract, HashAlg};
-        use pqtlsn_crypto::tls13::early_derived;
         use pqtlsn_crypto::rng::Prg;
+        use pqtlsn_crypto::tls13::early_derived;
         let alg = HashAlg::Sha256;
         let mut prg = Prg::new(&[0x4b; 32], 0);
         for (n, k) in [(2usize, 6usize), (2, 7), (3, 6), (4, 7), (5, 7)] {

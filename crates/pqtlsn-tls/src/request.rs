@@ -305,12 +305,12 @@ mod tests {
     #[test]
     fn an_honest_request_with_a_private_header_value_passes() {
         let r = range(GET, b"0123456789");
-        let c = check_request(&redact(GET, &[r.clone()]), &[r.clone()], "notary.test").unwrap();
+        let c = check_request(&redact(GET, std::slice::from_ref(&r)), std::slice::from_ref(&r), "notary.test").unwrap();
         assert!(c.classes[r].iter().all(|k| *k == ByteClass::Printable));
         assert_eq!(c.classes.iter().filter(|k| k.is_private()).count(), 10);
         let post = b"POST /x HTTP/1.1\r\nHost: notary.test\r\nContent-Length: 4\r\nConnection: close\r\n\r\nabcd";
         let b = range(post, b"abcd");
-        let c = check_request(&redact(post, &[b.clone()]), &[b.clone()], "notary.test").unwrap();
+        let c = check_request(&redact(post, std::slice::from_ref(&b)), std::slice::from_ref(&b), "notary.test").unwrap();
         assert!(c.classes[b].iter().all(|k| *k == ByteClass::Any));
     }
 
@@ -348,9 +348,9 @@ mod tests {
     #[test]
     fn the_digest_names_the_holes() {
         let r = range(GET, b"0123456789");
-        let c = check_request(&redact(GET, &[r.clone()]), &[r.clone()], "notary.test").unwrap();
+        let c = check_request(&redact(GET, std::slice::from_ref(&r)), std::slice::from_ref(&r), "notary.test").unwrap();
         assert_eq!(c.classes.iter().filter(|k| k.is_private()).count(), r.len());
-        let hidden = encode_template(&redact(GET, &[r.clone()]), &[r.clone()]);
+        let hidden = encode_template(&redact(GET, std::slice::from_ref(&r)), std::slice::from_ref(&r));
         let (back, digest) = check_template(&hidden, "notary.test").unwrap();
         assert_eq!(back, c);
         assert_ne!(digest, template_digest(&encode_template(GET, &[])));

@@ -7,10 +7,10 @@
 
 use crate::circuit::{const_bytes, Bit, Builder};
 use crate::shamir;
+use crate::xorand::Artifact;
 use pqtlsn_crypto::kdf::{hkdf_label, HashAlg};
 use pqtlsn_crypto::keccak;
 use pqtlsn_crypto::mlkem::{DECODE_ONE_RANGE, Q};
-use crate::xorand::Artifact;
 use pqtlsn_crypto::sha2::{IV256, IV384};
 
 pub type Bits = Vec<Bit>;
@@ -67,9 +67,7 @@ pub fn add(b: &mut Builder, x: &[Bit], y: &[Bit]) -> Bits {
 /// `x >= c` for the unsigned value `x` and a public constant given as little-endian limbs.
 pub fn ge_const(b: &mut Builder, x: &[Bit], c: &[u64]) -> Bit {
     // Carry out of x + !c + 1.
-    let not_c: Bits = (0..x.len())
-        .map(|i| Bit::Const(!(i / 64 < c.len() && (c[i / 64] >> (i % 64)) & 1 == 1)))
-        .collect();
+    let not_c: Bits = (0..x.len()).map(|i| Bit::Const(!(i / 64 < c.len() && (c[i / 64] >> (i % 64)) & 1 == 1))).collect();
     for (i, limb) in c.iter().enumerate() {
         for bit in 0..64 {
             if 64 * i + bit >= x.len() && (limb >> bit) & 1 == 1 {
@@ -151,12 +149,12 @@ pub fn sha2_compress(b: &mut Builder, alg: HashAlg, state: &[Bits], block: &[Bit
 /// `state`: pad `tail`, compress, and return the digest bytes.
 pub fn sha2_finish(b: &mut Builder, alg: HashAlg, state: &[Bits], absorbed: usize, tail: &[Bit]) -> Bits {
     let (bl, w) = (alg.block_len(), word_bits(alg));
-    assert!(absorbed % bl == 0 && tail.len() % 8 == 0);
+    assert!(absorbed.is_multiple_of(bl) && tail.len().is_multiple_of(8));
     let total_bits = ((absorbed + tail.len() / 8) as u128) * 8;
     let len_bytes = bl / 8;
     let mut msg: Bits = tail.to_vec();
     msg.extend(const_bytes(&[0x80]));
-    while (msg.len() / 8 + len_bytes) % bl != 0 {
+    while !(msg.len() / 8 + len_bytes).is_multiple_of(bl) {
         msg.extend(const_bytes(&[0]));
     }
     msg.extend(const_bytes(&total_bits.to_be_bytes()[16 - len_bytes..]));
@@ -192,7 +190,7 @@ pub struct HmacKey {
 /// Key an HMAC with `key` (at most one block long).
 pub fn hmac_key(b: &mut Builder, alg: HashAlg, key: &[Bit]) -> HmacKey {
     let bl = alg.block_len();
-    assert!(key.len() <= 8 * bl && key.len() % 8 == 0);
+    assert!(key.len() <= 8 * bl && key.len().is_multiple_of(8));
     let mut padded = key.to_vec();
     padded.resize(8 * bl, Bit::ZERO);
     let ipad = b.xor_many(&padded, &const_bytes(&vec![0x36; bl]));
@@ -236,7 +234,7 @@ pub fn keccak_f(b: &mut Builder, a: &mut [Bits]) {
 
 /// SHA3-512 of a message of at most 71 bytes: one permutation.
 pub fn sha3_512_short(b: &mut Builder, msg: &[Bit]) -> Bits {
-    assert!(msg.len() % 8 == 0 && msg.len() / 8 < keccak::SHA3_512_RATE);
+    assert!(msg.len().is_multiple_of(8) && msg.len() / 8 < keccak::SHA3_512_RATE);
     let mut bits = msg.to_vec();
     bits.extend(const_bytes(&[keccak::SHA3_SUFFIX]));
     bits.resize(8 * keccak::SHA3_512_RATE, Bit::ZERO);
@@ -334,9 +332,7 @@ pub const fn round_share(k: usize, w: u16) -> u16 {
 pub fn mlkem_decode_rounded(b: &mut Builder, shares: &[Vec<Bits>], k: usize) -> Bits {
     assert!(shares.iter().all(|s| s.len() == 256 && s.iter().all(|c| c.len() == k)));
     let n = shares.len();
-    let c = Artifact::decode(n, k)
-        .unwrap_or_else(|| panic!("no proved rounded decode for {n} shares of {k} bits"))
-        .circuit();
+    let c = Artifact::decode(n, k).unwrap_or_else(|| panic!("no proved rounded decode for {n} shares of {k} bits")).circuit();
     (0..256)
         .map(|i| {
             let x: Bits = shares.iter().flat_map(|s| s[i].iter().copied()).collect();
@@ -409,7 +405,7 @@ pub fn gf256_mul_const(b: &mut Builder, v: &[Bit], c: u8) -> Bits {
 /// Shamir shares of the byte string `secret` for `seats` seats: `coeffs` are the `t - 1` random
 /// coefficient strings. Share `j` is `secret + sum_k coeffs[k-1] * x_j^k` bytewise. No AND gates.
 pub fn shamir_shares(b: &mut Builder, secret: &[Bit], coeffs: &[Bits], seats: usize) -> Vec<Bits> {
-    assert!(secret.len() % 8 == 0 && coeffs.iter().all(|c| c.len() == secret.len()));
+    assert!(secret.len().is_multiple_of(8) && coeffs.iter().all(|c| c.len() == secret.len()));
     (0..seats)
         .map(|j| {
             let x = shamir::eval_point(j);
@@ -583,7 +579,7 @@ mod tests {
     fn keccak_matches_native() {
         let mut prg = Prg::new(&[5u8; 32], 0);
         let msg = prg.bytes(64);
-        let (out, c) = run(&msg, |b, i| sha3_512_short(b, i));
+        let (out, c) = run(&msg, sha3_512_short);
         assert_eq!(out, pqtlsn_crypto::keccak::sha3_512(&msg));
         assert!(c.ands <= 38_400 && c.ands > 36_000, "{}", c.ands);
         assert_eq!(c.and_depth(), 24);
@@ -679,13 +675,8 @@ mod tests {
             out.iter().map(|o| Circuit::read(&w, *o)).collect()
         };
         // Tightness witnesses from LocalRounding.lean: FIPS 203 says one, the rounded decode zero.
-        let witnesses: [(usize, &[u16]); 5] = [
-            (7, &[2484, 3316]),
-            (6, &[2679, 3095]),
-            (6, &[2679, 2679, 407]),
-            (7, &[3004, 3004, 3108, 3316]),
-            (7, &[3004, 3004, 3004, 3004, 407]),
-        ];
+        let witnesses: [(usize, &[u16]); 5] =
+            [(7, &[2484, 3316]), (6, &[2679, 3095]), (6, &[2679, 2679, 407]), (7, &[3004, 3004, 3108, 3316]), (7, &[3004, 3004, 3004, 3004, 407])];
         for (k, ws) in witnesses {
             let shares: Vec<Vec<u16>> = ws.iter().map(|w| vec![*w; 256]).collect();
             let w = ws.iter().map(|x| u32::from(*x)).sum::<u32>() % q;
