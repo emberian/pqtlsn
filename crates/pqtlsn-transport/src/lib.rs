@@ -19,6 +19,7 @@ pub mod datagram;
 pub mod ice;
 pub mod pipe;
 pub mod registration;
+pub mod relay;
 pub mod rtc;
 pub mod sim;
 pub mod stun;

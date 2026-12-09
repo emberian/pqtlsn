@@ -498,7 +498,8 @@ fn flush(p: &mut Peer) {
 pub struct DirectEndpoint {
     _running: Running,
     registration: Registration,
-    accepted: Receiver<Accepted>,
+    /// Shared so the endpoint can be accepted on from any thread.
+    accepted: std::sync::Mutex<Receiver<Accepted>>,
 }
 
 /// Opened links waiting for the prover to take them.
@@ -510,7 +511,7 @@ impl DirectEndpoint {
         let (tx, rx) = mpsc::sync_channel(ACCEPT_QUEUE);
         let running = spawn(Box::new(Udp::bind(cfg.bind)?), cfg.public, cfg.cert, Some((cfg.admission, tx)))?;
         let registration = Registration { addr: running.local, certhash: hash };
-        Ok(Self { _running: running, registration, accepted: rx })
+        Ok(Self { _running: running, registration, accepted: std::sync::Mutex::new(rx) })
     }
 
     /// What the prover publishes: its address and certificate hash.
@@ -521,7 +522,7 @@ impl DirectEndpoint {
 
     /// The next opened link, waiting at most `timeout`.
     pub fn accept(&self, timeout: Duration) -> Option<Accepted> {
-        self.accepted.recv_timeout(timeout).ok()
+        self.accepted.lock().unwrap_or_else(std::sync::PoisonError::into_inner).recv_timeout(timeout).ok()
     }
 }
 
