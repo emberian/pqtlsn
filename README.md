@@ -20,6 +20,7 @@ numbers change daily. Do not rely on it for anything of value.**
 | `pqtlsn-tls` | What every party checks about a TLS 1.3 handshake it helps complete: the hello binding, the encrypted server flight, WebPKI; records and handshake messages; the HTTP/1.1 request. It holds no key material |
 | `pqtlsn-cli` | `pqtlsn probe`, `notarize-2pc` (in-process or `--notary host:port`), `notary-serve`, `notarize-quorum`, `verify` |
 | `lean/` | Lean 4: circuits as XOR-AND rows with theorems that the emitted circuit computes its specification: SHA-256 and SHA-512 compression, Keccak-f[1600], the ChaCha20 block, the rounded ML-KEM decode, and the handshake and application-key stages as whole programs that output what RFC 8446 specifies. The Rust side loads the emitted, pinned artifacts; no hand-written version of those circuits remains |
+| `lean-games/` | Lean 4 with Mathlib, separate from `lean/`: a game-based proof in the random-oracle model that the KEM without the Fujisaki-Okamoto re-encryption is IND-1CCA once the ciphertext is in the key derivation (`PqTlsnGames.ind1cca_le`: advantage at most `2 (q_H + 1) · Adv^{IND-CPA}` of an explicit reduction `+ q_H (q_H + 1) / 2^256` at K-PKE's interface), and the one-query attack on the unbound KEM as an adversary in the same game |
 
 ## Two engines
 
@@ -44,7 +45,10 @@ measurements.
   hashed into the key schedule, so every party here hashes the raw `ClientHello` and `ServerHello`
   itself, and only once per key: an aborted attempt consumes the key share at every party. We apply it
   inside a multi-party computation, where it removes the re-encryption, comparison and fallback hash
-  that dominate threshold ML-KEM decapsulation.
+  that dominate threshold ML-KEM decapsulation. The random-oracle bound of Jiang, Ma and Zhang
+  (Theorem 4.1) is machine-checked in `lean-games/` for a PKE with independent encryption coins and a
+  single random oracle on the message and transcript; ML-KEM's derivation of the coins from the
+  message, and the quantum random-oracle bound, are not.
 - The key is generated with the exact FIPS 203 noise distribution: the centered-binomial bits are
   sampled inside the sharing and converted in one garbled stage.
 - Decoding ML-KEM message bits from locally rounded shares is Algorithm 13 of Coron, Gérard, Montoya,
@@ -104,6 +108,7 @@ one it computes itself. `pqtlsn verify receipt.pqtlsn --pin <seat key digest>` c
 cargo build --release
 cargo run --release -p pqtlsn-cli -- probe www.google.com:443
 cd lean && lake build
+cd ../lean-games && lake exe cache get && lake build   # Mathlib; several GB
 ```
 
 ## License

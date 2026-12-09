@@ -10,8 +10,18 @@ ServerHello(ct)))`, the `T_H` transform of HDV22 and of Jiang, Ma and Zhang (Asi
 ePrint 2023/007), and the MPC adds the requirement that every notary party computes that hash
 itself over the ciphertext it decapsulates and answers at most one query per key.
 
-This file contains what an eventual game-based proof is built from, and nothing that restates
-its own hypothesis:
+The security bound itself is proved, as a game-based statement over Mathlib, in the separate
+Lake package `lean-games/` (kept out of this package so that `lean/` has no dependencies):
+`PqTlsnGames.ind1cca_le` bounds the IND-1CCA advantage of the transcript-bound KEM against every
+adversary with one decapsulation query and `q_H` random-oracle queries by
+`2 (q_H + 1) · Adv^{IND-CPA}(reduction) + q_H (q_H + 1) / |M|` (JMZ23 Theorem 4.1, second term
+halved), with the reduction constructed; `PqTlsnGames.MlKem.transcript_bound` instantiates it at
+K-PKE's byte interface (`|M| = 2^256`); `PqTlsnGames.Toy.unbound_attack_advantage` is the attack
+below as an adversary in that game, with advantage `1/2 − 1/(2|K|)`, and
+`PqTlsnGames.Toy.bound_attack_fails` shows the same program has advantage `0` against the bound
+KEM. The QROM bound (JMZ23 Theorem 4.2) is not proved anywhere in this repository.
+
+This file keeps the concrete facts the protocol relies on:
 
 * `KPke`: one coefficient of ML-KEM's K-PKE over the real `ℤ_3329`, with noise, message encoding
   `m · ⌈q/2⌋` and the FIPS 203 decode `Compress_1`.
@@ -25,10 +35,8 @@ its own hypothesis:
   challenge key a fresh uniform value). `unbound_answer_depends` shows the same statement is
   false without the binding.
 * `OneShot`: the notary's key-share state; `at_most_one_answer` proves that any sequence of
-  queries, failed or not, gets at most one decapsulation.
-* `Jmz23`: the assumptions as named hypotheses, with the bounds of JMZ23 Theorems 4.1 and 4.2
-  written out, and `session_bound`, which applies the ROM bound to a query sequence the
-  notary admitted.
+  queries, failed or not, gets at most one decapsulation, which is the one-query decapsulation
+  oracle of the game in `lean-games/` (`PqTlsnGames.run` answers only the first `decap`).
 -/
 
 namespace PqTlsn.EphemeralFo
@@ -216,49 +224,5 @@ theorem at_most_one_answer {Key A : Type} (answer : Key → A) (st : OneShot Key
     cases hk : st.key <;> cases ok <;>
       simp only [OneShot.run, OneShot.attempt, hk, answered, List.filter_cons, Option.isSome_some,
         Option.isSome_none, Bool.false_eq_true, ↓reduceIte, List.length_cons] <;> omega
-
-/-! ## The assumptions, as named hypotheses -/
-
-/-- Advantages are stated as numerators over the common denominator `2^256 = |M|` (the ML-KEM
-message space), so the bounds stay in natural numbers. -/
-abbrev unit : Nat := 2 ^ 256
-
-/-- JMZ23 Theorem 4.1 (ROM): `Adv^{IND-1CCA}_{T_H} ≤ 2(q_H + 1) · Adv^{IND-CPA}_{PKE} +
-2 q_H (q_H + 1) / |M|`, with every advantage multiplied by `|M|`. -/
-def jmz23Rom (qH advCpa : Nat) : Nat := 2 * (qH + 1) * advCpa + 2 * qH * (qH + 1)
-
-/-- JMZ23 Theorem 4.2 (QROM), squared to stay in natural numbers:
-`(Adv^{IND-1CCA} - 1/|K|)^2 ≤ 36 (q_H + 1)^2 (4 Adv^{IND-CPA} + 2 (q_H + 1)^2 / |M|)`, every
-advantage again multiplied by `|M|` (so the right side carries one more factor `|M|`). -/
-def Jmz23QromHolds (qH adv1cca advCpa invK : Nat) : Prop :=
-  (adv1cca - invK) ^ 2 ≤ 36 * (qH + 1) ^ 2 * (4 * advCpa + 2 * (qH + 1) ^ 2) * unit
-
-/-- The hypotheses the eventual proof rests on, by name: IND-CPA of K-PKE (an advantage bound),
-the random-oracle model for the key derivation (stated as the JMZ23 bound for every adversary
-that makes at most one decapsulation query), and the tightness lower bound of JMZ23 Theorem 5.1
-(an IND-1CCA attack with advantage about `q / (e |M|)` exists for malleable PKEs such as
-Kyber's), recorded so that nothing downstream claims a tight reduction. -/
-structure Jmz23 (Adversary : Type) where
-  /-- Random-oracle queries of an adversary. -/
-  qH : Adversary → Nat
-  /-- Decapsulation queries of an adversary. -/
-  queries : Adversary → Nat
-  /-- IND-1CCA advantage against `T_H[K-PKE, KDF]`, times `|M|`. -/
-  adv1cca : Adversary → Nat
-  /-- IND-CPA advantage of K-PKE against the reduction built from an adversary, times `|M|`. -/
-  advCpa : Adversary → Nat
-  /-- JMZ23 Theorem 4.1 for adversaries with at most one decapsulation query. -/
-  rom : ∀ A, queries A ≤ 1 → adv1cca A ≤ jmz23Rom (qH A) (advCpa A)
-  /-- JMZ23 Theorem 5.1: some adversary has advantage at least `q_H / 3` (times `|M|`, using
-  `1/e > 1/3`); the reduction cannot be tight. -/
-  not_tight : ∃ A, queries A ≤ 1 ∧ qH A / 3 ≤ adv1cca A
-
-/-- The session bound: an adversary whose decapsulation queries reach a notary party only
-through `OneShot.run` makes at most one, so the ROM bound applies to it. -/
-theorem session_bound {Adversary Key Ans : Type} (H : Jmz23 Adversary) (A : Adversary)
-    (answer : Key → Ans) (st : OneShot Key) (oks : List Bool)
-    (hq : H.queries A = answered (OneShot.run answer st oks)) :
-    H.adv1cca A ≤ jmz23Rom (H.qH A) (H.advCpa A) :=
-  H.rom A (hq ▸ at_most_one_answer answer st oks)
 
 end PqTlsn.EphemeralFo

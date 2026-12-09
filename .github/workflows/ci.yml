@@ -71,3 +71,27 @@ jobs:
       - name: circuits are the committed artifacts
         working-directory: lean
         run: ./circuits.sh check
+
+  lean-games:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: elan
+        # elan-init.sh at the commit of the v4.2.1 tag; the Lean version comes from lean-games/lean-toolchain.
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/3d5138e1526a569a23901b8ee559032793cf445e/elan-init.sh -o elan-init.sh
+          sh elan-init.sh -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Mathlib oleans
+        working-directory: lean-games
+        run: lake exe cache get
+      - name: lake build, and only the standard axioms
+        working-directory: lean-games
+        run: |
+          set -o pipefail
+          lake build 2>&1 | tee build.log
+          test "$(grep -c 'depends on axioms: \[propext, Classical.choice, Quot.sound\]' build.log)" -ge 6
+          ! grep -E "sorryAx|declaration uses 'sorry'" build.log
