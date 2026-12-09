@@ -241,9 +241,9 @@ impl JortsSeat {
     /// release; refused for any other release for the same request account and statement digest
     /// (another response commitment, record count or share), and when every leaf but the last,
     /// which [`JortsSeat::rotate`] keeps for the rotation, is spent. This is what makes a lying
-    /// chain view harmless where it is only a liveness input (`crate::chain::reads_suffice`): a
-    /// seat shown a commitment that never lands has released for that statement, and releases for
-    /// it over nothing else.
+    /// chain view only a liveness input to a session's one seat (`crate::chain`): a seat shown a
+    /// commitment that never lands has released for that statement, and releases for it over
+    /// nothing else.
     pub fn release(&self, rel: &SeatRelease) -> Result<Vec<u8>> {
         self.release_digest(&rel.request, &rel.statement_digest, rel.digest(&pqtlsn_crypto::keccak::Keccak256))
     }

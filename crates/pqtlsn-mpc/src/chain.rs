@@ -9,21 +9,13 @@
 //! on its own host, or HTTPS), every read the same from all of them, at the commitment the operator
 //! chooses ([`Commitment`]).
 //!
-//! **What the chain view is to a seat** ([`reads_suffice`], design D7 as approved). A seat fixes
-//! nothing on the prover's side by releasing: it reads `(D, R, n)` and only then reveals, and it
-//! releases at most once per `(request account, D)` ([`crate::identity::JortsSeat::release`]). In a
-//! two-party session or a seat set with `t = n` that makes the view a liveness input: a view that
-//! lies makes the seat release early over an `R` that never lands, and the prover, which then
-//! learns the secret, finds no seat that will release over another `R` (the only seat, or every
-//! seat, is needed). There a seat may read at `confirmed`, from one endpoint. For `t < n` it is a
-//! safety input: with `f` corrupt seats colluding with the prover, a view that lies to `t - f`
-//! honest seats makes them release over a made-up `R*`; the prover then holds `t` shares, seals
-//! records of its choosing, commits their `R'`, and collects releases over `R'` from the `n - t`
-//! honest seats that had not released and the `f` corrupt ones: `n - t + f >= t` whenever
-//! `f >= 2t - n` (one corrupt seat suffices in 2-of-3 and 3-of-4). So with `t < n` a seat reads at
-//! finalized commitment from at least two endpoints on distinct hosts that must agree, on the
-//! cluster whose genesis hash it is configured with, and the forgery needs the prover, at least
-//! `2t - n` corrupt seats, and views that lie consistently to `t - f` honest seats.
+//! **What the chain view is to a seat.** A chain-ordered session has one seat
+//! (`Config::check`). The seat fixes nothing on the prover's side by releasing: it reads
+//! `(D, R, n)` and only then reveals, and it releases at most once per `(request account, D)`
+//! ([`crate::identity::JortsSeat::release`]). So the view is a liveness input: a view that lies
+//! makes the seat release early over an `R` that never lands, and the prover, which then learns
+//! the secret, finds no seat that will release over another `R`. Which commitment the seat reads
+//! at, and from how many endpoints, is its operator's choice ([`Commitment`], [`RpcChain`]).
 //!
 //! What a seat requires, and which attack of the plan each check answers:
 //!
@@ -32,7 +24,6 @@
 //! * the configuration (`Config::check`): the authenticated engine, or the two-party
 //!   garble-then-prove engine, with the key exchange shared; the request joint, sent by the prover
 //!   (A1, A3);
-//! * a view that suffices for the session's quorum ([`reads_suffice`]);
 //! * at signing: exactly one request record (A3), the statement names the program, cluster and
 //!   submitter the seat read itself;
 //! * before signing and releasing ([`wait_committed`]): the account holds the digest of the very
@@ -65,7 +56,7 @@ pub struct Cluster {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Commitment {
     Finalized,
-    /// Allowed only where the view is not a safety input ([`reads_suffice`]).
+    /// Earlier and enough: the view is a liveness input to the session's one seat.
     Confirmed,
 }
 
@@ -78,27 +69,7 @@ impl Commitment {
     }
 }
 
-/// How a [`ChainView`] reads: at finalized commitment or not, and from how many sources on
-/// distinct hosts, every one of which must give the same answer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Reads {
-    pub finalized: bool,
-    pub sources: usize,
-}
-
-/// Whether a seat of a quorum of `seats` with threshold `threshold` may rest its release on a view
-/// that reads as `reads` (module documentation): any view for two parties (`seats = 1`) and for
-/// `t = n`; for `t < n`, finalized reads from at least two agreeing sources. Holds against fewer
-/// than `2t - n` corrupt seats however the views lie, and beyond that against views that do not
-/// lie consistently from every source a deceived seat reads.
-pub fn reads_suffice(seats: usize, threshold: usize, reads: Reads) -> Result<()> {
-    if threshold < seats && !(reads.finalized && reads.sources >= 2) {
-        return Err(MpcError::Refused("a seat of a set with t < n reads the chain at finalized commitment from at least two agreeing endpoints"));
-    }
-    Ok(())
-}
-
-/// What a seat reads from the chain, every answer at the view's commitment ([`ChainView::reads`]).
+/// What a seat reads from the chain, every answer at the view's commitment.
 pub trait ChainView: Send + Sync {
     /// The program whose request accounts this party reads, and the cluster's genesis hash (the
     /// operator's configuration, not the chain's answer).
@@ -107,8 +78,6 @@ pub trait ChainView: Send + Sync {
     fn account(&self, address: &[u8; 32]) -> Result<Option<Vec<u8>>>;
     /// The last slot at the view's commitment.
     fn slot(&self) -> Result<u64>;
-    /// How it reads, for [`reads_suffice`].
-    fn reads(&self) -> Reads;
 }
 
 /// How the prover gets its commitment on-chain: post `Commit { statement, resp_commit,
@@ -362,8 +331,6 @@ pub struct FakeChain {
     pub poster: Mutex<[u8; 32]>,
     /// Post commitments without ever finalizing them (a confirmed-but-unfinalized commitment).
     pub never_finalize: Mutex<bool>,
-    /// What [`ChainView::reads`] reports; `None`: finalized, from two agreeing sources.
-    pub reads: Mutex<Option<Reads>>,
     /// The releases posted: `(request, seat, share, signature)`.
     pub releases: Mutex<Vec<([u8; 32], u8, [u8; 32], Vec<u8>)>>,
 }
@@ -455,10 +422,6 @@ impl ChainView for FakeChain {
 
     fn slot(&self) -> Result<u64> {
         Ok(*self.slot.lock().unwrap())
-    }
-
-    fn reads(&self) -> Reads {
-        self.reads.lock().unwrap().unwrap_or(Reads { finalized: true, sources: 2 })
     }
 }
 
@@ -615,8 +578,8 @@ impl Endpoint {
 /// [`Commitment`]): the distinct [`Endpoint`]s the seat's operator chooses, every account read the
 /// same from all of them, so with two or more one lying or intercepted RPC cannot make a seat sign
 /// and journal a release for a commitment that is not the chain's (sol-review-3 L1; plan attack
-/// A9). Whether one endpoint, or `confirmed`, suffices is the session's quorum's question
-/// ([`reads_suffice`]). Account addresses are base58, account data base64, both decoded here.
+/// A9). One endpoint, and `confirmed`, are the operator's choice: the view is a liveness input to
+/// the session's one seat. Account addresses are base58, account data base64, both decoded here.
 pub struct RpcChain {
     pub cluster: Cluster,
     endpoints: Vec<Endpoint>,
@@ -762,10 +725,6 @@ impl ChainView for RpcChain {
             .min()
             .ok_or(MpcError::Protocol("no RPC endpoint"))
     }
-
-    fn reads(&self) -> Reads {
-        Reads { finalized: self.commitment == Commitment::Finalized, sources: self.endpoints.len() }
-    }
 }
 
 const B58: &[u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
@@ -851,32 +810,12 @@ mod tests {
         assert!(Endpoint::parse("http://rpc.example.com:8899").is_err());
         let (c, f) = (Cluster::default(), Commitment::Finalized);
         assert!(RpcChain::new(c, &[], f).is_err(), "no source");
-        assert_eq!(RpcChain::new(c, &["127.0.0.1:8899"], Commitment::Confirmed).unwrap().reads(), Reads { finalized: false, sources: 1 });
+        assert_eq!(RpcChain::new(c, &["127.0.0.1:8899"], Commitment::Confirmed).unwrap().endpoints().len(), 1);
         assert!(RpcChain::new(c, &["127.0.0.1:8899", "127.0.0.1:8899"], f).is_err(), "the same source twice");
         assert!(RpcChain::new(c, &["127.0.0.1:8899", "localhost:8900"], f).is_err(), "two loopback validators: one host");
         assert!(RpcChain::new(c, &["https://rpc.example.com/a", "https://RPC.example.com:8443/b"], f).is_err(), "one host, two paths");
-        assert_eq!(RpcChain::new(c, &["127.0.0.1:8899", "https://rpc.example.com"], f).unwrap().reads(), Reads { finalized: true, sources: 2 });
+        assert_eq!(RpcChain::new(c, &["127.0.0.1:8899", "https://rpc.example.com"], f).unwrap().endpoints().len(), 2);
         assert!(RpcChain::new(c, &["https://rpc.example.com", "https://rpc.example.org"], f).is_ok());
-    }
-
-    /// Design D7 as approved: a two-party seat and a seat of a `t = n` set may read at confirmed
-    /// from one endpoint; a seat of a `t < n` set needs finalized reads from two agreeing sources.
-    #[test]
-    fn a_view_suffices_for_two_parties_and_t_equal_n_and_t_below_n_needs_finality_and_two_sources() {
-        let weak = Reads { finalized: false, sources: 1 };
-        let one = Reads { finalized: true, sources: 1 };
-        let unfinalized = Reads { finalized: false, sources: 3 };
-        let strong = Reads { finalized: true, sources: 2 };
-        for (n, t) in [(1, 1), (2, 2), (3, 3), (4, 4)] {
-            assert!(reads_suffice(n, t, weak).is_ok(), "{t}-of-{n}");
-        }
-        for (n, t) in [(3, 2), (4, 3)] {
-            assert!(
-                reads_suffice(n, t, weak).is_err() && reads_suffice(n, t, one).is_err() && reads_suffice(n, t, unfinalized).is_err(),
-                "{t}-of-{n}"
-            );
-            assert!(reads_suffice(n, t, strong).is_ok(), "{t}-of-{n}");
-        }
     }
 
     /// Validators on loopback answering `getGenesisHash` with `genesis`, `getSlot` with 100 and

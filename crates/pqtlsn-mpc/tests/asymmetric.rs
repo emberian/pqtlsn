@@ -737,8 +737,8 @@ fn seal_record(secret: &[u8], plaintext: &[u8]) -> Vec<u8> {
     rec
 }
 
-/// Design row 7 and D7, two parties: the notary reads one endpoint at confirmed commitment (what
-/// the relaxation allows a two-party seat), and that view lies: before anything is committed it
+/// Design row 7 and D7, two parties: the notary's view of the chain lies (one endpoint at
+/// confirmed commitment is its operator's choice to make): before anything is committed it
 /// shows the request committed with the session's statement digest `D` and a response commitment
 /// `R*` the prover chose. The notary opens its inputs, the proof verifies, and it releases over
 /// `R*`; the prover learns `SATS_0`, seals records of its choosing under it and commits their
@@ -748,7 +748,7 @@ fn seal_record(secret: &[u8], plaintext: &[u8]) -> Vec<u8> {
 /// signature, spending no leaf.
 #[test]
 fn a_lying_view_makes_the_two_party_notary_release_early_and_nothing_releases_the_landed_commitment() {
-    use pqtlsn_mpc::chain::{Reads, Registration};
+    use pqtlsn_mpc::chain::Registration;
     use pqtlsn_mpc::identity::Identity;
     use pqtlsn_sol_wire::release::SeatRelease;
     use pqtlsn_sol_wire::Keccak;
@@ -757,7 +757,6 @@ fn a_lying_view_makes_the_two_party_notary_release_early_and_nothing_releases_th
     let (real, lying) = (Arc::new(FakeChain::default()), Arc::new(FakeChain::default()));
     register(&real, key().public_key());
     register(&lying, key().public_key());
-    *lying.reads.lock().unwrap() = Some(Reads { finalized: false, sources: 1 });
     /// The prover's side: shows the lying view a commitment of the session's statement over `R*`
     /// and commits nothing on the real chain.
     struct Lie {

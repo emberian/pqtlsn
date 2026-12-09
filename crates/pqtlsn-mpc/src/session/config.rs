@@ -260,12 +260,17 @@ impl Config {
         if self.engine != Engine::Authenticated && self.rho != crate::triple::RHO {
             return Err("rho is the authenticated engine's parameter: the garble-then-prove engines make no triples");
         }
-        // Chain-ordered release: the seats sign and release after a finalized commitment, never
-        // having seen the response. Only engines under which records fabricated after a peek get
-        // no signature (the authenticated engine; the two-party garble-then-prove engine, whose
-        // notary signs only after its proof verifies, which it checks only after the commitment),
-        // the key exchange shared, and one joint request the prover sent (`crate::chain`).
+        // Chain-ordered release: the seat signs and releases after the commitment, never having
+        // seen the response. One seat: a session on the chain path is two-party (several seats
+        // are read as independent sessions; the t-of-n construction is parked). Only engines
+        // under which records fabricated after a peek get no signature (the authenticated engine;
+        // the garble-then-prove engine, whose notary signs only after its proof verifies, which it
+        // checks only after the commitment), the key exchange shared, and one joint request the
+        // prover sent (`crate::chain`).
         if self.release == ReleaseOrder::ChainOrdered {
+            if self.mode != Mode::TwoParty {
+                return Err("chain-ordered release has one seat: Mode::TwoParty");
+            }
             if !matches!(self.engine, Engine::Authenticated | Engine::Asymmetric) {
                 return Err("chain-ordered release needs the authenticated or the asymmetric engine");
             }
@@ -274,9 +279,9 @@ impl Config {
             }
             // Every request byte is either made by the computation, sealed by the notary and proved
             // to the prover before it is sent, or (a prover-held tail) a private body the statement
-            // leaves unattested; never sealed by a seat the prover cannot check, never on a seat's
-            // socket.
-            if matches!(self.request_split, RequestSplit::KeyUpdate { .. }) || self.wire_seat.is_some() {
+            // leaves unattested; never on the notary's socket. (The seat-sealed key-update split
+            // needs a quorum and is refused above.)
+            if self.wire_seat.is_some() {
                 return Err(
                     "chain-ordered release needs the request made by the computation, a proved tail, or a prover-held tail, sent by the prover",
                 );

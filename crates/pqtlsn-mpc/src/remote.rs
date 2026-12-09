@@ -178,10 +178,6 @@ const REFUSALS: &[(&[u8], &str)] = &[
     (b"busy", "the notary is at its session cap or memory budget"),
     (b"chain order not served", "the notary does not watch a chain, so it cannot release in chain order"),
     (
-        b"chain view too weak",
-        "the notary reads the chain from one endpoint or at confirmed commitment, which a seat of a set with t < n may not rest a release on",
-    ),
-    (
         b"request not open",
         "the request account is not claimed by a bonded submitter before its deadline for this engine, on the chain the notary watches",
     ),
@@ -599,8 +595,8 @@ pub struct NotaryLimits {
     /// check against its log that exactly the agreed request records went up ([`crate::relay`]).
     /// The server then sees this notary's address. Default: no.
     pub hold_connection: Option<Upstream>,
-    /// Serve chain-ordered release ([`crate::chain`]): the chain this notary reads, at finalized
-    /// commitment, from a validator its operator chose. Default: none, and chain-ordered
+    /// Serve chain-ordered release ([`crate::chain`]): the chain this notary reads, at the
+    /// commitment and from the endpoints its operator chose. Default: none, and chain-ordered
     /// sessions are refused.
     pub chain: Option<crate::chain::ChainSeat>,
     /// Serve [`RequestSplit::ProvedTail`]: this notary holds `CATS_1`, seals the request after the
@@ -702,11 +698,9 @@ pub(crate) fn check_hello(
         return Err(b"prover not served");
     }
     // Chain-ordered release: the session's request account is claimed and before its deadline,
-    // on the chain this seat watches, and the seat's view suffices for this quorum (for t < n:
-    // finalized, two agreeing endpoints), before anything is allocated (A5, design D7).
+    // on the chain this seat watches, before anything is allocated (A5).
     if cfg.release == crate::quorum::ReleaseOrder::ChainOrdered {
         let chain = notary.limits.chain.as_ref().ok_or(&b"chain order not served"[..])?;
-        crate::chain::reads_suffice(cfg.mode.seats(), cfg.mode.threshold(), chain.view.reads()).map_err(|_| &b"chain view too weak"[..])?;
         let reg = crate::chain::check_registered(&*chain.view, &cfg.context).map_err(|_| &b"request not open"[..])?;
         // The requester's policy: how the request may be sent (joint, a proved tail, a prover-held
         // tail), by the rule the program applies at Commit.

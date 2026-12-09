@@ -161,8 +161,7 @@ impl Signer {
     /// A Jorts signature on `req` = a [`SeatRelease`](pqtlsn_sol_wire::release::SeatRelease)'s
     /// bytes followed by the statement message it releases for, if the policy admits the statement
     /// as for [`Signer::decide`], the release names that statement's digest, request account and
-    /// this signer's program, this signer's chain view suffices for the statement's quorum
-    /// ([`crate::chain::reads_suffice`]), and it reads, itself, that the request account holds
+    /// this signer's program, and it reads, itself, that the request account holds
     /// exactly that statement and response commitment before its deadline.
     pub fn decide_jorts(&self, req: &[u8]) -> Result<Vec<u8>> {
         use pqtlsn_sol_wire::release::{SeatRelease, RELEASE_BYTES};
@@ -180,7 +179,6 @@ impl Signer {
         {
             return Err(MpcError::Refused("the release names another statement, request or program"));
         }
-        crate::chain::reads_suffice(m.seats, m.threshold, chain.reads())?;
         let reg =
             chain.account(&rel.request)?.as_deref().and_then(crate::chain::Registration::read).ok_or(MpcError::Refused("no such request account"))?;
         if !crate::chain::takes_releases(&reg)

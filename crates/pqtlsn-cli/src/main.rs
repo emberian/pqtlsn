@@ -78,9 +78,9 @@ impl EngineChoice {
     }
 }
 
-/// Chain-ordered release for a sol-pqtlsn request account (`pqtlsn_mpc::chain`): the seats
-/// sign and release only after the request's submitter has committed to the response on the chain,
-/// finalized; a Solana program then opens the response itself.
+/// Chain-ordered release for a sol-pqtlsn request account (`pqtlsn_mpc::chain`), two parties: the
+/// seat signs and releases only after the request's submitter has committed to the response on the
+/// chain; a Solana program then opens the response itself.
 #[derive(clap::Args, Clone, Default)]
 struct SolArgs {
     /// The request account (base58) this session answers. Its claimant must be the key that
@@ -88,13 +88,11 @@ struct SolArgs {
     #[arg(long = "sol-request", requires_all = ["sol_rpc", "sol_program", "sol_session"])]
     sol_request: Option<String>,
     /// The JSON-RPC endpoints, comma-separated, on distinct hosts (`https://host[/path]`, or a
-    /// validator on this host as `127.0.0.1:port`), every read required to agree. A seat of a set
-    /// with `t < n` needs at least two and finalized reads; one endpoint and `--sol-confirmed`
-    /// serve two parties and `t = n`.
+    /// validator on this host as `127.0.0.1:port`), every read required to agree.
     #[arg(long = "sol-rpc")]
     sol_rpc: Option<String>,
-    /// Read the chain at confirmed rather than finalized commitment (two-party sessions and seat
-    /// sets with `t = n` only: there the chain view is a liveness input, not a safety one).
+    /// Read the chain at confirmed rather than finalized commitment (the view is a liveness input
+    /// to the session's one seat: a view that lies only makes it release early, once).
     #[arg(long = "sol-confirmed")]
     sol_confirmed: bool,
     /// The sol-pqtlsn program id (base58).
@@ -115,16 +113,16 @@ struct SolArgs {
     /// Seconds every party waits for the finalized commitment.
     #[arg(long = "sol-timeout", default_value_t = 300)]
     sol_timeout: u64,
-    /// Seats run in this process: each seat's Jorts seed file (64 hex digits), in seat order; the
-    /// leaf journal is the key's, beside its seed (`jorts-<key>.journal`). Their public keys
-    /// (`notary-key --jorts`) are the seat set's.
+    /// The notary run in this process: its Jorts seed file (64 hex digits); the leaf journal is
+    /// the key's, beside its seed (`jorts-<key>.journal`). Its public key (`notary-key --jorts`)
+    /// is the request's seat's.
     #[arg(long = "sol-seat-jorts-seed")]
-    sol_seat_jorts_seed: Vec<String>,
-    /// Seats run in this process: the Solana key (base58) owning each one's seat in the request's
-    /// seat set, in seat order; a seat works only for a set that lists its key with its owner.
-    #[arg(long = "sol-seat-owner", value_delimiter = ',')]
-    sol_seat_owner: Vec<String>,
-    /// Seats run in this process: the shell command each runs to post its own release, with
+    sol_seat_jorts_seed: Option<String>,
+    /// The notary run in this process: the Solana key (base58) owning its seat; it works only for
+    /// a request whose seat lists its key with this owner.
+    #[arg(long = "sol-seat-owner")]
+    sol_seat_owner: Option<String>,
+    /// The notary run in this process: the shell command it runs to post its own release, with
     /// `PQTLSN_SOL_RELEASE` set to its release file and `PQTLSN_SOL_REQUEST` to the request
     /// account (for example `pqtlsn-sol release ... --request "$PQTLSN_SOL_REQUEST" --file
     /// "$PQTLSN_SOL_RELEASE"`).
@@ -132,15 +130,15 @@ struct SolArgs {
     sol_release_cmd: Option<String>,
 }
 
-/// [`SolArgs`] resolved: the chain the prover (and in-process seats) read.
+/// [`SolArgs`] resolved: the chain the prover (and an in-process notary) read.
 struct Sol {
     request: [u8; 32],
     view: std::sync::Arc<pqtlsn_mpc::chain::RpcChain>,
     dir: std::path::PathBuf,
     commit_cmd: Option<String>,
     timeout: Duration,
-    seat_seeds: Vec<(String, [u8; 32])>,
-    seat_owners: Vec<[u8; 32]>,
+    seat_seed: Option<(String, [u8; 32])>,
+    seat_owner: Option<[u8; 32]>,
     release_cmd: Option<String>,
 }
 
@@ -173,16 +171,16 @@ impl SolArgs {
         let rpc = need(&self.sol_rpc, "sol-rpc")?;
         let commitment = if self.sol_confirmed { pqtlsn_mpc::chain::Commitment::Confirmed } else { pqtlsn_mpc::chain::Commitment::Finalized };
         let view = chain_view(&rpc, &need(&self.sol_program, "sol-program")?, self.sol_genesis.as_deref(), commitment)?;
-        let seat_seeds = self.sol_seat_jorts_seed.iter().map(|f| read_seed(f).map(|s| (f.clone(), s))).collect::<Result<Vec<_>, _>>()?;
-        let seat_owners = self.sol_seat_owner.iter().map(|o| b58_32("--sol-seat-owner", o)).collect::<Result<Vec<_>, _>>()?;
+        let seat_seed = self.sol_seat_jorts_seed.as_ref().map(|f| read_seed(f).map(|s| (f.clone(), s))).transpose()?;
+        let seat_owner = self.sol_seat_owner.as_deref().map(|o| b58_32("--sol-seat-owner", o)).transpose()?;
         Ok(Some(Sol {
             request: b58_32("--sol-request", request)?,
             view: std::sync::Arc::new(view),
             dir: need(&self.sol_session, "sol-session")?.into(),
             commit_cmd: self.sol_commit_cmd.clone(),
             timeout: Duration::from_secs(self.sol_timeout),
-            seat_seeds,
-            seat_owners,
+            seat_seed,
+            seat_owner,
             release_cmd: self.sol_release_cmd.clone(),
         }))
     }
@@ -355,8 +353,6 @@ enum Commands {
         /// `-n` and `-t` must match it. Without it the seats run in this process.
         #[arg(long)]
         roster: Option<String>,
-        #[command(flatten)]
-        sol: SolArgs,
     },
     /// Print the ML-DSA-87 verification key (hex) of a key seed file, for a roster.
     NotaryKey {
@@ -692,7 +688,7 @@ fn notarize(
         Remote::InProcess => {
             let mut s = Session::unprepared(cfg, policy).map_err(|e| e.to_string())?;
             if let Some(sol) = sol {
-                in_process_seats_watch(&mut s, sol, seats)?;
+                in_process_seat_watch(&mut s, sol)?;
             }
             s.prepare().map_err(|e| e.to_string())?;
             // The in-process notary's relay, on loopback, to its own connection to the server.
@@ -754,31 +750,26 @@ fn notarize(
     Ok(())
 }
 
-/// Seats in this process under chain order: each reads the chain, seat `k` signs its release with
-/// the Jorts key of the `k`-th `--sol-seat-jorts-seed` (journaled beside its seed file) and posts it
-/// with `--sol-release-cmd`, for a seat set that lists it with the `k`-th `--sol-seat-owner`.
-fn in_process_seats_watch(s: &mut Session, sol: &Sol, seats: usize) -> Result<(), String> {
+/// The notary in this process under chain order: it reads the chain, signs its release with the
+/// Jorts key of `--sol-seat-jorts-seed` (journaled beside its seed file) and posts it with
+/// `--sol-release-cmd`, for a request whose seat lists it with `--sol-seat-owner`.
+fn in_process_seat_watch(s: &mut Session, sol: &Sol) -> Result<(), String> {
     use pqtlsn_mpc::identity::{JortsSeat, SeatIdentity};
-    if sol.seat_seeds.len() != seats || sol.seat_owners.len() != seats {
-        return Err(format!("chain-ordered seats in this process: one --sol-seat-jorts-seed and one --sol-seat-owner per seat ({seats})"));
-    }
-    let cmd = sol.release_cmd.clone().ok_or("chain-ordered seats in this process post their releases: --sol-release-cmd")?;
-    for (k, (file, seed)) in sol.seat_seeds.iter().enumerate() {
-        let jorts = JortsSeat::beside(seed, std::path::Path::new(file)).map_err(|e| format!("{file}: {e}"))?;
-        let mldsa = pqtlsn_crypto::mldsa::SigningKey::generate(&mut pqtlsn_crypto::rng::Prg::from_os());
-        s.set_identity(k + 1, std::sync::Arc::new(SeatIdentity { mldsa, jorts: Some(jorts) }));
-    }
+    let ((file, seed), owner) =
+        sol.seat_seed.as_ref().zip(sol.seat_owner).ok_or("a chain-ordered notary in this process: --sol-seat-jorts-seed and --sol-seat-owner")?;
+    let cmd = sol.release_cmd.clone().ok_or("a chain-ordered notary in this process posts its release: --sol-release-cmd")?;
+    let jorts = JortsSeat::beside(seed, std::path::Path::new(file)).map_err(|e| format!("{file}: {e}"))?;
+    let mldsa = pqtlsn_crypto::mldsa::SigningKey::generate(&mut pqtlsn_crypto::rng::Prg::from_os());
+    s.set_identity(1, std::sync::Arc::new(SeatIdentity { mldsa, jorts: Some(jorts) }));
     let releaser: std::sync::Arc<dyn pqtlsn_mpc::chain::Releaser> = std::sync::Arc::new(pqtlsn_mpc::sol::FileReleaser { dir: sol.dir.clone(), cmd });
-    for (k, p) in s.parties[1..].iter_mut().enumerate() {
-        let watch = pqtlsn_mpc::chain::ChainSeat {
-            view: sol.view.clone(),
-            poll: Duration::from_millis(500),
-            timeout: sol.timeout,
-            releaser: Some(releaser.clone()),
-            owner: sol.seat_owners[k],
-        };
-        watch.attach(p);
-    }
+    let watch = pqtlsn_mpc::chain::ChainSeat {
+        view: sol.view.clone(),
+        poll: Duration::from_millis(500),
+        timeout: sol.timeout,
+        releaser: Some(releaser),
+        owner,
+    };
+    watch.attach(&mut s.parties[1]);
     Ok(())
 }
 
@@ -970,8 +961,8 @@ fn notary_daemon(path: &str) -> Result<(), String> {
                     _ => str_of(ch, "rpc"),
                 }
                 .ok_or_else(|| bad("chain.rpc"))?;
-                // "commitment": "confirmed" serves two-party sessions and t = n sets only; a seat
-                // refuses a session of a t < n set unless it reads finalized from two endpoints.
+                // "commitment": the operator's choice; the view is a liveness input to the
+                // session's one seat.
                 let commitment = match str_of(ch, "commitment").as_deref() {
                     None | Some("finalized") => pqtlsn_mpc::chain::Commitment::Finalized,
                     Some("confirmed") => pqtlsn_mpc::chain::Commitment::Confirmed,
@@ -1245,14 +1236,7 @@ fn main() {
                 sol.as_ref(),
             )
         }
-        Commands::NotarizeQuorum { t, n, url, redact_header, headers, group, suite, disclose_response, out, roster, sol } => {
-            let sol = match sol.resolve() {
-                Ok(s) => s,
-                Err(e) => {
-                    eprintln!("error: {e}");
-                    std::process::exit(1);
-                }
-            };
+        Commands::NotarizeQuorum { t, n, url, redact_header, headers, group, suite, disclose_response, out, roster } => {
             match roster.as_deref().map(read_roster).transpose() {
                 Err(e) => Err(e),
                 Ok(Some(r)) if r.seats.len() != usize::from(n) || r.threshold != usize::from(t) => Err("-n and -t must match the roster".into()),
@@ -1270,7 +1254,7 @@ fn main() {
                     r.as_ref().map_or(Remote::InProcess, Remote::Quorum),
                     &RequestOptions::default(),
                     &out,
-                    sol.as_ref(),
+                    None,
                 ),
             }
         }
