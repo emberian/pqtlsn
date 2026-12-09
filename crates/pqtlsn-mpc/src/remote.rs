@@ -103,8 +103,23 @@ fn read_block(s: &mut TcpStream, max: usize) -> Result<Vec<u8>> {
     Ok(v)
 }
 
-fn session_id(cfg: &[u8], prover_nonce: &[u8], notary_nonce: &[u8]) -> [u8; 32] {
-    sha3_256_parts(&[b"pqtlsn/remote-sid", cfg, prover_nonce, notary_nonce])
+/// The session id: both nonces (each side's is fresh to it), the configuration, the server name,
+/// and both ML-DSA-87 identity keys, so a signed message names the pair that ran it even when
+/// read without the link transcripts.
+fn session_id(cfg: &[u8], prover_key: &[u8], prover_nonce: &[u8], notary_key: &[u8], notary_nonce: &[u8], server_name: &str) -> [u8; 32] {
+    let lens = [(prover_key.len() as u32).to_be_bytes(), (notary_key.len() as u32).to_be_bytes(), (server_name.len() as u32).to_be_bytes()];
+    sha3_256_parts(&[
+        b"pqtlsn/remote-sid/v2",
+        cfg,
+        &lens[0],
+        prover_key,
+        prover_nonce,
+        &lens[1],
+        notary_key,
+        notary_nonce,
+        &lens[2],
+        server_name.as_bytes(),
+    ])
 }
 
 /// The prover's side: hello over `stream`, then a [`Session`] driving the notary at the other end.
@@ -128,7 +143,7 @@ pub fn connect_prover(cfg: Config, policy: FlightPolicy, mut stream: TcpStream) 
     }
     let notary_key = read_block(&mut stream, 4096)?;
     let notary_nonce = read_block(&mut stream, 32)?;
-    let sid = sha3_256_parts(&[&session_id(&cfg_bytes, &nonce, &notary_nonce), server_name.as_bytes()]);
+    let sid = session_id(&cfg_bytes, &identity.public_key(), &nonce, &notary_key, &notary_nonce, &server_name);
     let (net, stats) = tcp_net(0, vec![None, Some(stream)]).map_err(|_| MpcError::PeerAborted)?;
     let roster = vec![identity.public_key(), notary_key];
     Ok(Session::remote_prover(cfg, policy, Party::new(net, sid), stats, identity, roster))
@@ -172,6 +187,35 @@ pub struct NotaryConfig {
     pub engines: Vec<Engine>,
     /// Seed of the notary's long-term ML-DSA-87 identity.
     pub identity_seed: [u8; 32],
+    /// What a peer may ask for before it has proved anything.
+    pub limits: NotaryLimits,
+}
+
+/// Bounds the notary applies to the hello, before any protocol work.
+///
+/// A connection costs the notary, before the peer has proved anything: two ML-DSA-87 signatures
+/// and an ML-KEM-1024 exchange for the sealed link, then the base OTs and the whole session's
+/// preprocessing, sized by the peer's `max_request_len` (about 3 s of CPU and 1.6 GB for the
+/// authenticated engine, 0.4 s and 0.6 GB for the asymmetric one, per the floor lane's
+/// measurements). These bounds keep that cost fixed and attributable; how many connections run
+/// at once is the caller's accept loop.
+#[derive(Clone, Debug)]
+pub struct NotaryLimits {
+    /// Largest request the notary preprocesses for. Default: one TLS record of plaintext
+    /// (`2^14 - 1` bytes, leaving the content-type byte).
+    pub max_request_len: usize,
+    /// Serve unsealed links (every MPC message and the released share in the clear on the
+    /// network; for measurement on a trusted network only). Default: no.
+    pub allow_unsealed: bool,
+    /// If set, serve only provers whose ML-DSA-87 key has one of these SHA3-256 digests. The
+    /// sealed link then proves possession of the key before any OT or preprocessing.
+    pub provers: Option<Vec<[u8; 32]>>,
+}
+
+impl Default for NotaryLimits {
+    fn default() -> Self {
+        Self { max_request_len: (1 << 14) - 1, allow_unsealed: false, provers: None }
+    }
 }
 
 impl NotaryConfig {
@@ -206,6 +250,19 @@ pub fn serve_notary(mut stream: TcpStream, notary: &NotaryConfig, mut hook: impl
         write_block(&mut stream, b"engine not served")?;
         return Err(MpcError::Refused("the prover asked for an engine this notary does not serve"));
     }
+    let refusal = if cfg.max_request_len > notary.limits.max_request_len {
+        Some((&b"request too long"[..], "the prover asked for more request bytes than this notary preprocesses"))
+    } else if !cfg.seal_links && !notary.limits.allow_unsealed {
+        Some((&b"links must be sealed"[..], "the prover asked for unsealed links"))
+    } else if notary.limits.provers.as_ref().is_some_and(|p| !p.contains(&pqtlsn_crypto::keccak::sha3_256(&prover_key))) {
+        Some((&b"prover not served"[..], "the prover's key is not one this notary serves"))
+    } else {
+        None
+    };
+    if let Some((verdict, why)) = refusal {
+        write_block(&mut stream, verdict)?;
+        return Err(MpcError::Refused(why));
+    }
     let Some(policy) = (notary.policy)(&server_name) else {
         write_block(&mut stream, b"server not served")?;
         return Err(MpcError::Refused("the prover asked for a server this notary does not attest"));
@@ -216,7 +273,7 @@ pub fn serve_notary(mut stream: TcpStream, notary: &NotaryConfig, mut hook: impl
     let identity = mldsa::SigningKey::from_seed(&notary.identity_seed);
     write_block(&mut stream, &identity.public_key())?;
     write_block(&mut stream, &nonce)?;
-    let sid = sha3_256_parts(&[&session_id(&cfg_bytes, &prover_nonce, &nonce), server_name.as_bytes()]);
+    let sid = session_id(&cfg_bytes, &prover_key, &prover_nonce, &identity.public_key(), &nonce, &server_name);
     let (net, stats) = tcp_net(1, vec![Some(stream), None]).map_err(|_| MpcError::PeerAborted)?;
     let roster = vec![prover_key, identity.public_key()];
     let mut sp = SessionParty::new(Party::new(net, sid), cfg, identity, roster, policy);

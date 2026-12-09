@@ -339,7 +339,12 @@ fn notary_serve(listen: &str, engines: &[EngineChoice], sessions: Option<usize>)
         if engines.is_empty() { vec![Engine::Authenticated, Engine::Asymmetric] } else { engines.iter().map(|e| e.engine()).collect() };
     let mut seed = [0u8; 32];
     pqtlsn_crypto::rng::os_random(&mut seed);
-    let notary = NotaryConfig { policy: Box::new(|name| Some(FlightPolicy::web(name.to_string(), now_unix()))), engines, identity_seed: seed };
+    let notary = NotaryConfig {
+        policy: Box::new(|name| Some(FlightPolicy::web(name.to_string(), now_unix()))),
+        engines,
+        identity_seed: seed,
+        limits: pqtlsn_mpc::remote::NotaryLimits::default(),
+    };
     eprintln!("notary key (ML-DSA-87) sha3-256: {}", hex::encode(pqtlsn_crypto::keccak::sha3_256(&notary.public_key())));
     let listener = std::net::TcpListener::bind(listen).map_err(|e| e.to_string())?;
     eprintln!("listening on {}", listener.local_addr().map_err(|e| e.to_string())?);

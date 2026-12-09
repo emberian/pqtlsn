@@ -43,6 +43,7 @@ fn main() {
                 policy: Box::new(|name| Some(FlightPolicy::web(name.to_string(), now()))),
                 engines: vec![Engine::Asymmetric, Engine::Authenticated],
                 identity_seed: [5; 32],
+                limits: pqtlsn_mpc::remote::NotaryLimits::default(),
             };
             let (stream, _) = listener.accept().unwrap();
             HEAP.reset_peak_usage();

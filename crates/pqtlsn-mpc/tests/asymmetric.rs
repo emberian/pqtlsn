@@ -324,6 +324,7 @@ fn remote_session(engine: SessionEngine) {
         policy: Box::new(move |name| (name == common::HOST).then(|| notary_policy.clone())),
         engines: vec![SessionEngine::Asymmetric, SessionEngine::Authenticated],
         identity_seed: [7; 32],
+        limits: pqtlsn_mpc::remote::NotaryLimits::default(),
     };
     let notary_key = notary.public_key();
     let server = std::thread::spawn(move || {
@@ -380,6 +381,7 @@ fn remote_pair_serves_two_sessions_on_one_setup() {
         policy: Box::new(move |name| (name == common::HOST).then(|| notary_policy.clone())),
         engines: vec![SessionEngine::Asymmetric],
         identity_seed: [8; 32],
+        limits: pqtlsn_mpc::remote::NotaryLimits::default(),
     };
     let key = notary.public_key();
     let server = std::thread::spawn(move || serve_notary(listener.accept().unwrap().0, &notary, |_| {}));
