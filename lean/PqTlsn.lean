@@ -1,4 +1,4 @@
-import PqTlsn.EphemeralFoElimination
+import PqTlsn.OneShotKeyShare
 import PqTlsn.LocalRounding
 import PqTlsn.Circuit.Sha256
 import PqTlsn.Circuit.Sha512

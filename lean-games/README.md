@@ -49,7 +49,7 @@ headline theorem (`propext`, `Classical.choice`, `Quot.sound`; no `sorry`, no `n
 - `tr` is the transcript hash of `ClientHello ‖ ServerHello(c)`; collision resistance enters only as
   `Pr[Col]`, an explicit probability in the game, not as an abstract advantage.
 - The decapsulation oracle answers only its first query (the one-shot key share of
-  `../lean/PqTlsn/EphemeralFoElimination.lean`) and refuses the challenge ciphertext.
+  `../lean/PqTlsn/OneShotKeyShare.lean`) and refuses the challenge ciphertext.
 
 ## Not proved
 

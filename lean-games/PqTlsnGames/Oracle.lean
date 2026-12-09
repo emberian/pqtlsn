@@ -10,7 +10,7 @@ an argument of the program, drawn uniformly by the game.
 `run` executes a program against an implementation of both oracles. The hash implementation may
 read the history of earlier hash queries (the reduction's reprogrammed oracle does); the
 decapsulation oracle answers only the first query, and later ones get `default`, which is the
-notary's one-shot key share (`PqTlsn.EphemeralFo.at_most_one_answer` in `lean/`). Hash queries
+notary's one-shot key share (`PqTlsn.OneShotKeyShare.at_most_one_answer` in `lean/`). Hash queries
 beyond the budget `qH` are answered `default` and not recorded, so every program is an adversary
 making at most `qH` random-oracle queries.
 -/
