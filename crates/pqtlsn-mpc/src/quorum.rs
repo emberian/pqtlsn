@@ -566,11 +566,54 @@ impl SessionParty {
     }
 
     /// Seat, chain-ordered release: the request account holds the digest of `message`, at
-    /// finalized commitment, before the deadline ([`crate::chain::wait_committed`]).
-    fn chain_committed(&self, message: &[u8]) -> Result<()> {
+    /// finalized commitment, before the deadline ([`crate::chain::wait_committed`]); the account as
+    /// read then.
+    fn chain_committed(&self, message: &[u8]) -> Result<crate::chain::Registration> {
         let view = self.chain.as_deref().ok_or(MpcError::Refused("chain-ordered release without a chain to watch"))?;
         let digest = statement_digest(message).ok_or(MpcError::Malformed("statement"))?;
-        crate::chain::wait_committed(view, &self.cfg.context, &digest, self.chain_poll.0, self.chain_poll.1).map(|_| ())
+        crate::chain::wait_committed(view, &self.cfg.context, &digest, self.chain_poll.0, self.chain_poll.1)
+    }
+
+    /// Seat, chain-ordered release: post this seat's own release for the statement `message`,
+    /// over the commitment `reg` it read at finalized commitment. The request's seat set must list
+    /// this seat's key and owner at its index ([`crate::chain::check_seat`]); the signature is
+    /// journaled before it leaves ([`crate::identity::JortsSeat::release`]), once per request
+    /// account; a post that does not land is taken as landed only if the account shows this seat's
+    /// release.
+    fn post_release(&mut self, message: &[u8], reg: &crate::chain::Registration) -> Result<()> {
+        use pqtlsn_sol_wire::release::{SeatRelease, SHARE_LEN};
+        let view = self.chain.clone().ok_or(MpcError::Refused("chain-ordered release without a chain to watch"))?;
+        let (releaser, owner) = self.releaser.clone().ok_or(MpcError::Refused("chain-ordered release without a way to post it"))?;
+        let seat = self.party.net.physical_id() - 1;
+        let pk = self.identity.jorts_public_key().ok_or(MpcError::Refused("this seat holds no Jorts key"))?;
+        crate::chain::check_seat(&*view, reg, seat, &pk, &owner)?;
+        let (share, _) = self.sats_share.as_ref().ok_or(MpcError::Protocol("no share to release"))?;
+        let mut share: [u8; SHARE_LEN] = share.as_slice().try_into().map_err(|_| MpcError::Refused("the program opens SHA-256 suites only"))?;
+        if self.party.fault == Fault::WrongShareRelease {
+            share[0] ^= 1;
+        }
+        let rel = SeatRelease {
+            program_id: view.cluster().program_id,
+            request: self.cfg.context,
+            statement_digest: statement_digest(message).ok_or(MpcError::Malformed("statement"))?,
+            resp_commit: reg.resp_commit,
+            n_records: reg.n_records,
+            seat: u8::try_from(seat).map_err(|_| MpcError::Refused("seat index"))?,
+            share,
+        };
+        let sig = self.identity.release_jorts(message, &rel)?;
+        if let Err(e) = releaser.release(&self.cfg.context, rel.seat, &share, &sig) {
+            let landed = view
+                .account(&self.cfg.context)?
+                .as_deref()
+                .and_then(crate::chain::Registration::read)
+                .is_some_and(|r| r.released_seats & (1 << seat) != 0);
+            if !landed {
+                return Err(e);
+            }
+        }
+        self.released = true;
+        Ok(())
     }
 
     /// The commit-then-release protocol. Four rounds between the prover and each seat. The prover
@@ -630,20 +673,13 @@ impl SessionParty {
                 g.prover_prove(&mut self.party)?;
             }
             let mut receipts = Vec::new();
-            let digest = statement_digest(&message).expect("a whole message");
             for seat in 0..seats {
                 let got = recv_seat(&mut self.party, seat + 1)?;
                 let Some((sig, jorts)) = decode_seat_signature(&got) else { continue };
                 if mldsa::verify(&seat_keys[seat], signed_part(&message).expect("a whole message"), STATEMENT_CONTEXT, &sig) {
-                    // A Jorts signature is kept only if it verifies under the seat's key, where the
-                    // prover was given it ([`SessionParty::set_chain`]); the program checks it
-                    // again under the key it pins.
-                    let jorts_ok = match self.jorts_keys.get(seat).copied().flatten() {
-                        Some(pk) => <&[u8; pqtlsn_sol_wire::jorts::SIG_LEN]>::try_from(jorts.as_slice())
-                            .is_ok_and(|j| pqtlsn_sol_wire::jorts::verify(&Keccak256, &pk, &digest, j).is_some()),
-                        None => true,
-                    };
-                    receipts.push(SeatSignature { seat, signature: sig, jorts: if jorts_ok { jorts } else { Vec::new() } });
+                    // Under chain order a seat's Jorts signature is its release, which it posts
+                    // itself; nothing Jorts comes here.
+                    receipts.push(SeatSignature { seat, signature: sig, jorts });
                 }
             }
             let quorum = receipts.len() >= t;
@@ -761,20 +797,28 @@ impl SessionParty {
             // Chain-ordered release: exactly one request record (nothing for the prover to
             // withhold), and the statement's digest committed for the request account, finalized,
             // before anything is opened or signed (`crate::chain`).
+            let mut reg = None;
             let acceptable = acceptable
-                && (cfg.release != ReleaseOrder::ChainOrdered || self.request_records.len() == 1 && self.chain_committed(&stmt_bytes).is_ok());
+                && (cfg.release != ReleaseOrder::ChainOrdered
+                    || self.request_records.len() == 1 && self.chain_committed(&stmt_bytes).map(|r| reg = Some(r)).is_ok());
             // The statement (or, under chain order, the finalized commitment) fixes the response,
             // so the inputs can be opened now.
             let acceptable = match self.gtp.as_mut() {
                 Some(g) => g.notary_reveal_and_verify(&mut self.party, acceptable)?,
                 None => acceptable,
             };
+            // Chain order: this seat posts its own release (its share and its signature over the
+            // commitment it read) before anything goes to the prover.
+            let acceptable = acceptable
+                && match reg {
+                    Some(r) => self.post_release(&stmt_bytes, &r).is_ok(),
+                    None => true,
+                };
             let message = acceptable.then(|| stmt_bytes.clone());
             let sig = match &message {
                 Some(m) => {
                     self.signed_statement = Some(stmt_bytes.clone());
-                    let jorts = if cfg.release == ReleaseOrder::ChainOrdered { self.identity.sign_jorts(m)? } else { Vec::new() };
-                    encode_seat_signature(&self.identity.sign(m, STATEMENT_CONTEXT)?, &jorts)
+                    encode_seat_signature(&self.identity.sign(m, STATEMENT_CONTEXT)?, &[])
                 }
                 None => Vec::new(),
             };
@@ -1034,38 +1078,76 @@ mod tests {
 
     /// A 3-seat, threshold-2 [`synthetic`] session under chain-ordered release for request account
     /// [`ACCT`], every party reading `chain`; each seat holds a Jorts key, the prover knows them.
-    fn synthetic_chain(chain: &Arc<crate::chain::FakeChain>) -> (Session, Vec<u8>, Vec<[u8; 40]>) {
+    /// The seats' identities of [`synthetic_chain`]: ML-DSA and Jorts keys, and the Solana owner
+    /// of each seat in the request's seat set.
+    fn chain_seats() -> Vec<Arc<crate::identity::SeatIdentity>> {
         use crate::identity::{JortsSeat, SeatIdentity};
+        let mut prg = Prg::new(&[0x33; 32], 0);
+        (1..=3u8)
+            .map(|j| {
+                let key = pqtlsn_crypto::jorts::JortsKey::generate(prg.seed(), [j; 20]);
+                Arc::new(SeatIdentity { mldsa: mldsa::SigningKey::generate(&mut prg), jorts: Some(JortsSeat::new(key, None).unwrap()) })
+            })
+            .collect()
+    }
+
+    const SEAT_SET: [u8; 32] = [0x5e; 32];
+    fn owner(j: usize) -> [u8; 32] {
+        [0xa0 + j as u8; 32]
+    }
+
+    /// A 2-of-3 session under chain-ordered release for request account `ACCT`, whose seat set
+    /// lists `ids`: the seats share `SATS_0` itself (no pad, as the application stage deals it under
+    /// chain order) and post their releases to `chain`.
+    fn synthetic_chain_with(chain: &Arc<crate::chain::FakeChain>, ids: &[Arc<crate::identity::SeatIdentity>]) -> (Session, Vec<u8>, Vec<[u8; 40]>) {
         let (mut s, sats) = synthetic(3, 2, &[]);
+        let jorts_pks: Vec<[u8; 40]> = ids.iter().map(|id| crate::identity::Identity::jorts_public_key(&**id).unwrap()).collect();
+        chain.add_seat_set(SEAT_SET, &(0..3).map(|k| (owner(k), jorts_pks[k])).collect::<Vec<_>>());
         chain.register(ACCT, SUBMITTER, 1_000, true);
         let slot_hash = chain.add_slot(7);
-        let mut prg = Prg::new(&[0x33; 32], 0);
-        let mut jorts_pks = Vec::new();
-        for j in 1..=3 {
-            let key = pqtlsn_crypto::jorts::JortsKey::generate(prg.seed(), [j as u8; 20]);
-            let id = SeatIdentity { mldsa: mldsa::SigningKey::generate(&mut prg), jorts: Some(JortsSeat::new(key, None).unwrap()) };
-            jorts_pks.push(crate::identity::Identity::jorts_public_key(&id).unwrap());
-            let pk = crate::identity::Identity::public_key(&id);
+        let mut prg = Prg::new(&[0x44; 32], 0);
+        let shares = shamir::share(&sats, 2, 3, &mut prg);
+        let sid = s.parties[0].party.sid;
+        let mut coms = Vec::new();
+        for (j, share) in shares.into_iter().enumerate() {
+            let salt = prg.seed();
+            coms.push(commitment(b"sats-share", &sid, j + 1, &share, &salt));
+            s.parties[j + 1].sats_share = Some((share, salt));
+        }
+        s.parties[0].sats_pad = Some(vec![0; 32]);
+        for (j, id) in ids.iter().enumerate() {
+            let pk = crate::identity::Identity::public_key(&**id);
             for p in &mut s.parties {
-                p.roster[j] = pk.clone();
+                p.roster[j + 1] = pk.clone();
             }
-            s.parties[j].identity = Arc::new(id);
+            s.parties[j + 1].identity = id.clone();
+            s.parties[j + 1].set_releaser(chain.clone(), owner(j));
         }
         for (i, p) in s.parties.iter_mut().enumerate() {
+            p.share_commitments = Some(coms.clone());
             p.cfg.release = ReleaseOrder::ChainOrdered;
             p.cfg.context = ACCT;
             (p.cfg.chain_slot, p.cfg.chain_slot_hash) = (7, slot_hash);
             p.resp_commit = Some([0; 32]);
             let committer: Option<Arc<dyn crate::chain::Committer>> = (i == 0).then(|| chain.clone() as Arc<dyn crate::chain::Committer>);
-            p.set_chain(chain.clone(), committer, jorts_pks.iter().copied().map(Some).collect());
+            p.set_chain(chain.clone(), committer);
             p.set_chain_poll(std::time::Duration::from_millis(1), std::time::Duration::from_millis(300));
         }
         s.parties[0].chain_response = Some(([0x77; 32], vec![rec(0, 40)]));
         (s, sats, jorts_pks)
     }
 
+    fn synthetic_chain(chain: &Arc<crate::chain::FakeChain>) -> (Session, Vec<u8>, Vec<[u8; 40]>) {
+        synthetic_chain_with(chain, &chain_seats())
+    }
+
+    /// Coordinator #9752 and sol-review F1/F2: after the finalized commitment every seat posts
+    /// its own release, its Jorts signature over the commitment it read (statement digest,
+    /// response commitment, record count) and its share; any two of the posted shares give the
+    /// committed secret with nothing from the prover.
     #[test]
     fn chain_ordered_release_after_the_finalized_commitment() {
+        use pqtlsn_sol_wire::release::{reconstruct, SeatRelease};
         let chain = Arc::new(crate::chain::FakeChain::default());
         let (mut s, sats, jorts_pks) = synthetic_chain(&chain);
         let st = statement(&s, RESP);
@@ -1076,15 +1158,58 @@ mod tests {
         // The commitment landed, finalized, carrying this statement's digest, before the release.
         let digest = statement_digest(&r.signed_message).unwrap();
         assert_eq!(*chain.pending.lock().unwrap(), vec![(ACCT, digest, true)]);
-        // Every seat's Jorts signature verifies on-chain-style under its key, over that digest.
-        assert_eq!(r.signatures.len(), 3);
-        for sig in &r.signatures {
-            let j: &[u8; pqtlsn_sol_wire::jorts::SIG_LEN] = sig.jorts.as_slice().try_into().unwrap();
-            assert!(pqtlsn_sol_wire::jorts::verify(&Keccak256, &jorts_pks[sig.seat], &digest, j).is_some());
+        // Each seat posted its own release over the commitment on-chain.
+        let posted = chain.releases.lock().unwrap().clone();
+        assert_eq!(posted.len(), 3);
+        for (req, seat, share, sig) in &posted {
+            let rel = SeatRelease {
+                program_id: [0; 32],
+                request: *req,
+                statement_digest: digest,
+                resp_commit: [0x77; 32],
+                n_records: 1,
+                seat: *seat,
+                share: *share,
+            };
+            let j: &[u8; pqtlsn_sol_wire::jorts::SIG_LEN] = sig.as_slice().try_into().unwrap();
+            assert!(pqtlsn_sol_wire::jorts::verify(&Keccak256, &jorts_pks[usize::from(*seat)], &rel.digest(&Keccak256), j).is_some());
         }
+        let pts: Vec<(u8, [u8; 32])> = posted.iter().take(2).map(|(_, k, sh, _)| (*k, *sh)).collect();
+        assert_eq!(reconstruct(&pts).map(|x| x.to_vec()), Some(sats), "two posted shares are the secret");
+        // Nothing Jorts went to the prover: the chain holds the releases.
+        assert!(r.signatures.iter().all(|x| x.jorts.is_empty()));
         // The statement passes the program's profile check for its program and cluster.
         let w = WireStatement::from_bytes(signed_part(&r.signed_message).unwrap()).unwrap();
         assert!(w.check_chain_profile(&[0; 32], &[0; 32]).is_ok());
+    }
+
+    /// Coordinator #9752: a seat releases at most once per request account. Asked again for the same
+    /// request (another session, another commitment), every seat refuses.
+    #[test]
+    fn a_seat_asked_twice_for_one_request_refuses() {
+        let ids = chain_seats();
+        let chain = Arc::new(crate::chain::FakeChain::default());
+        let (mut s, _, _) = synthetic_chain_with(&chain, &ids);
+        s.commit_and_release(&statement(&s, RESP)).unwrap();
+        let chain = Arc::new(crate::chain::FakeChain::default());
+        let (mut s, _, _) = synthetic_chain_with(&chain, &ids);
+        s.parties[0].chain_response = Some(([0x78; 32], vec![rec(0, 40)]));
+        assert!(s.commit_and_release(&statement(&s, RESP)).is_err());
+        assert!(chain.releases.lock().unwrap().is_empty());
+        assert!(s.parties[1..].iter().all(|p| !p.released && p.signed_statement.is_none()));
+    }
+
+    /// sol-review F7: a seat works only for a request whose seat set lists its own key and owner
+    /// at its index.
+    #[test]
+    fn a_seat_refuses_a_seat_set_that_does_not_list_it_with_its_owner() {
+        let ids = chain_seats();
+        let chain = Arc::new(crate::chain::FakeChain::default());
+        let (mut s, _, pks) = synthetic_chain_with(&chain, &ids);
+        // The same keys, the owners replaced by the requester's own key.
+        chain.add_seat_set(SEAT_SET, &(0..3).map(|k| ([0xee; 32], pks[k])).collect::<Vec<_>>());
+        assert!(s.commit_and_release(&statement(&s, RESP)).is_err());
+        assert!(chain.releases.lock().unwrap().is_empty());
     }
 
     /// A8: a commitment that is posted but never finalized releases nothing; neither does a

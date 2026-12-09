@@ -32,22 +32,28 @@ pub const CREATE_REQUEST: u8 = 6;
 /// `[prover s, request w, prover_token w, escrow w, mint, token_program]`: posts the bond, becomes
 /// the submitter.
 pub const CLAIM: u8 = 7;
-/// `[submitter s, request w, seat_set, slot_hashes sysvar]` `statement (474), resp_commit (32), n_records u32`. Within
-/// the claim window. Once per request, under either engine: the seats sign the statement, which
-/// under chain order names no response, so a second commitment (records a prover encrypted itself
-/// after the release) would open under the same signatures.
+/// `[submitter s, request w, seat_set, slot_hashes sysvar]` `statement (474), resp_commit (32),
+/// n_records u32`. Within the claim window, once per request under either engine. A seat's release
+/// signs the stored commitment besides the statement ([`crate::release::SeatRelease`]).
 pub const COMMIT: u8 = 8;
-/// `[payer s, request w, seat_set w]` `seat u8, sig (868)` over the stored statement digest.
-pub const ATTEST: u8 = 9;
-/// `[opener s, request w]` `sats (32)`. Anyone; the opener alone streams until it is silent for
-/// 64 slots, when anyone may reveal again and restart from record 0.
-pub const REVEAL: u8 = 10;
-/// `[opener s, request w]` `flags u8, (header (5), tag (16) if flags & STREAM_BEGIN), ciphertext`.
+/// `[payer s, request w, seat_set w]` `seat u8, share (32), sig (868)`: seat `seat` releases its
+/// share, signed over [`crate::release::SeatRelease::digest`] of the stored commitment. Before the
+/// deadline, by the seat (the payer is anyone; the signature is the seat's). When `t` releases are
+/// on-chain the lowest `t` are tried at once; [`RECONSTRUCT`] tries any other `t`.
+pub const RELEASE: u8 = 9;
+/// `[payer s, request w]` `seats u32`: reconstruct the secret from exactly `t` released shares,
+/// bit `k` naming seat `k`; anyone, for when a released share is wrong.
+pub const RECONSTRUCT: u8 = 10;
+/// `[payer s, request w]` `flags u8, (header (5), tag (16) if flags & STREAM_BEGIN), n_proof u8,
+/// proof (n_proof x 32), ciphertext`. Anyone, in order from record 0; the stream so far with
+/// `proof` ([`crate::records::RecordStream::commitment_with`]) must give the stored commitment, or
+/// the transaction fails. The payer of the transaction that concludes is the finisher.
 pub const STREAM: u8 = 11;
-/// `[request w, escrow w, seat_set w, vault w, prover_token w, requester_token w, opener_token w,
-/// treasury w, mint w, token_program, config]`.
+/// `[request w, escrow w, seat_set w, vault w, prover_token w, requester_token w, finisher_token w,
+/// treasury w, mint w, token_program]`.
 pub const SETTLE: u8 = 12;
-/// `[requester s w, request w, escrow w, requester_token w, token_program]`: after settlement.
+/// `[requester s w, request w, escrow w, requester_token w, mint, token_program]`: after
+/// settlement; whatever the escrow still holds goes to `requester_token`.
 pub const CLOSE_REQUEST: u8 = 13;
 /// `[challenger s w, slash w, seat_set, system]` `seat u8, digest (32), sig (868)`.
 pub const SLASH_STAGE: u8 = 14;
@@ -57,8 +63,7 @@ pub const SLASH_FINISH: u8 = 15;
 /// `[owner s, seat_set w, owner_token w, vault w, mint, token_program]` `seat u8, amount u64`: from
 /// earned fees only (stake stays while the seat set exists).
 pub const WITHDRAW_EARNED: u8 = 16;
-/// `[authority s, seat_set w]` `seat u8`: the seat's owner or the set's creator ends the seat's
-/// key now.
+/// `[owner s, seat_set w]` `seat u8`: the seat's owner ends the seat's key now.
 pub const EXPIRE_SEAT: u8 = 17;
 
 /// [`STREAM`] flag: this transaction begins the next record with its header and tag.
@@ -117,29 +122,31 @@ pub fn commit(out: &mut [u8], statement: &[u8; STATEMENT_LEN], resp_commit: &[u8
     Some(at)
 }
 
-/// [`ATTEST`] data: `1 + 1 + 868` bytes.
-pub const ATTEST_LEN: usize = 2 + EV80_SIG_LEN;
+/// [`RELEASE`] data: `1 + 1 + 32 + 868` bytes.
+pub const RELEASE_LEN: usize = 2 + crate::release::SHARE_LEN + EV80_SIG_LEN;
 
 #[must_use]
-pub fn attest(out: &mut [u8], seat: u8, sig: &[u8; EV80_SIG_LEN]) -> Option<usize> {
+pub fn release(out: &mut [u8], seat: u8, share: &[u8; crate::release::SHARE_LEN], sig: &[u8; EV80_SIG_LEN]) -> Option<usize> {
     let mut at = 0;
-    put(out, &mut at, &[ATTEST, seat])?;
+    put(out, &mut at, &[RELEASE, seat])?;
+    put(out, &mut at, share)?;
     put(out, &mut at, sig)?;
     Some(at)
 }
 
 #[must_use]
-pub fn reveal(out: &mut [u8], sats: &[u8; 32]) -> Option<usize> {
+pub fn reconstruct(out: &mut [u8], seats: u32) -> Option<usize> {
     let mut at = 0;
-    put(out, &mut at, &[REVEAL])?;
-    put(out, &mut at, sats)?;
+    put(out, &mut at, &[RECONSTRUCT])?;
+    put(out, &mut at, &seats.to_le_bytes())?;
     Some(at)
 }
 
-/// [`STREAM`] data carrying `ciphertext`, beginning a record when `begin` is given. The program
-/// requires `ciphertext` to be whole 64-byte chunks except at the end of a record.
+/// [`STREAM`] data carrying `ciphertext` with the `proof` that checks the stream after it,
+/// beginning a record when `begin` is given. The program requires `ciphertext` to be whole 64-byte
+/// chunks except at the end of a record, and at most 255 proof elements.
 #[must_use]
-pub fn stream(out: &mut [u8], begin: Option<(&[u8; 5], &[u8; 16])>, ciphertext: &[u8]) -> Option<usize> {
+pub fn stream(out: &mut [u8], begin: Option<(&[u8; 5], &[u8; 16])>, proof: &[[u8; 32]], ciphertext: &[u8]) -> Option<usize> {
     let mut at = 0;
     match begin {
         Some((header, tag)) => {
@@ -148,6 +155,10 @@ pub fn stream(out: &mut [u8], begin: Option<(&[u8; 5], &[u8; 16])>, ciphertext: 
             put(out, &mut at, tag)?;
         }
         None => put(out, &mut at, &[STREAM, 0])?,
+    }
+    put(out, &mut at, &[u8::try_from(proof.len()).ok()?])?;
+    for p in proof {
+        put(out, &mut at, p)?;
     }
     put(out, &mut at, ciphertext)?;
     Some(at)

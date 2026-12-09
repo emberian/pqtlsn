@@ -472,6 +472,16 @@ use std::sync::{Arc, Mutex};
 
 const ACCT: [u8; 32] = [0xac; 32];
 const SUBMITTER: [u8; 32] = [0x5b; 32];
+/// The notary's seat set, and the Solana key that owns the notary's seat in it.
+const SEAT_SET: [u8; 32] = [0x5e; 32];
+const OWNER: [u8; 32] = [0x0e; 32];
+
+/// Request account [`ACCT`], claimed by [`SUBMITTER`], naming a one-seat set that lists the
+/// notary's Jorts key `pk` with [`OWNER`].
+fn register(chain: &FakeChain, pk: [u8; pqtlsn_sol_wire::jorts::PK_LEN]) {
+    chain.add_seat_set(SEAT_SET, &[(OWNER, pk)]);
+    chain.register(ACCT, SUBMITTER, 1_000, false);
+}
 
 /// The prover's committer: posts to the chain the records it is given, or, forging, those
 /// records with the last byte of the last one's ciphertext flipped (a record it would make up
@@ -490,13 +500,17 @@ impl Committer for Posting {
         records: &[Vec<u8>],
     ) -> pqtlsn_mpc::error::Result<()> {
         let mut records = records.to_vec();
+        let mut resp = *resp;
         if self.forge {
             let last = records.last_mut().unwrap();
             let at = last.len() - 17;
             last[at] ^= 1;
+            let sid = pqtlsn_sol_wire::statement::Statement::from_bytes(statement).unwrap().sid;
+            resp = pqtlsn_mpc::quorum::response_commitment(&sid, &records).unwrap();
         }
+        let r = self.chain.commit(statement, &resp, &records);
         *self.posted.lock().unwrap() = Some(records);
-        self.chain.commit(statement, resp, &[])
+        r
     }
 }
 
@@ -512,14 +526,34 @@ fn chain_ordered_asymmetric(chain: &Arc<FakeChain>, posting: Arc<Posting>, journ
     let jorts = JortsSeat::new(pqtlsn_crypto::jorts::JortsKey::generate([4; 32], [5; 20]), Some(journal)).unwrap();
     let mldsa = pqtlsn_crypto::mldsa::SigningKey::generate(&mut Prg::from_os());
     s.set_identity(NOTARY, Arc::new(SeatIdentity { mldsa, jorts: Some(jorts) }));
-    let pk = pqtlsn_crypto::jorts::JortsKey::generate([4; 32], [5; 20]).public_key();
-    s.parties[PROVER].set_chain(chain.clone(), Some(posting), vec![Some(pk)]);
-    s.parties[NOTARY].set_chain(chain.clone(), None, Vec::new());
+    s.parties[PROVER].set_chain(chain.clone(), Some(posting));
+    s.parties[NOTARY].set_chain(chain.clone(), None);
+    s.parties[NOTARY].set_releaser(chain.clone(), OWNER);
     for p in &mut s.parties {
         p.set_chain_poll(std::time::Duration::from_millis(5), std::time::Duration::from_secs(20));
     }
     s.prepare().unwrap();
     (s, pki)
+}
+
+/// The session id inside a signed statement message.
+fn pqtlsn_wire_sid(message: &[u8]) -> [u8; 32] {
+    pqtlsn_mpc::quorum::SignedMessage::parse(message).unwrap().sid
+}
+
+/// The notary's one release on `chain`: signed with `pk` over the commitment the prover posted
+/// (`digest`, `resp`, `n_records`), and, the set being one seat at threshold one, its share is the
+/// secret itself.
+fn check_release(chain: &FakeChain, pk: &[u8; 40], digest: &[u8; 32], resp: &[u8; 32], n_records: u32, sats: &[u8]) {
+    use pqtlsn_sol_wire::release::SeatRelease;
+    let posted = chain.releases.lock().unwrap().clone();
+    assert_eq!(posted.len(), 1, "one release, posted by the notary itself");
+    let (req, seat, share, sig) = &posted[0];
+    let rel =
+        SeatRelease { program_id: [0; 32], request: *req, statement_digest: *digest, resp_commit: *resp, n_records, seat: *seat, share: *share };
+    let h = pqtlsn_crypto::keccak::Keccak256;
+    assert_eq!(pqtlsn_sol_wire::jorts::verify(&h, pk, &rel.digest(&h), sig.as_slice().try_into().unwrap()), Some(0));
+    assert_eq!(&share[..], sats, "under chain order there is no pad: a one-seat share is SATS_0");
 }
 
 fn fresh_journal(tag: &str) -> std::path::PathBuf {
@@ -529,13 +563,14 @@ fn fresh_journal(tag: &str) -> std::path::PathBuf {
 }
 
 /// The honest control: the commitment lands finalized before anything is opened, the proof
-/// verifies, the notary signs (ML-DSA and Jorts over the committed statement's digest) and
-/// releases; the records the prover posted are the server's, and the response opens.
+/// verifies, the notary signs (ML-DSA over the statement) and posts its own release (its share,
+/// Jorts-signed over the commitment it read); the records the prover posted are the server's, and
+/// the response opens.
 #[test]
 fn asymmetric_chain_ordered_session_signs_after_the_finalized_commitment() {
     let _g = serial();
     let chain = Arc::new(FakeChain::default());
-    chain.register(ACCT, SUBMITTER, 1_000, false);
+    register(&chain, pqtlsn_crypto::jorts::JortsKey::generate([4; 32], [5; 20]).public_key());
     chain.add_slot(5);
     let posting = Arc::new(Posting { chain: chain.clone(), forge: false, posted: Mutex::new(None) });
     let journal = fresh_journal("honest");
@@ -547,10 +582,31 @@ fn asymmetric_chain_ordered_session_signs_after_the_finalized_commitment() {
     let digest = pqtlsn_mpc::quorum::statement_digest(&n.release.signed_message).unwrap();
     assert_eq!(*chain.pending.lock().unwrap(), vec![(ACCT, digest, true)], "one finalized commitment, of the signed statement");
     assert_eq!(posting.posted.lock().unwrap().as_deref(), Some(&n.response_records[..]));
-    let sig = &n.release.signatures[0];
     let pk = pqtlsn_crypto::jorts::JortsKey::generate([4; 32], [5; 20]).public_key();
-    assert_eq!(pqtlsn_sol_wire::jorts::verify(&pqtlsn_crypto::keccak::Keccak256, &pk, &digest, sig.jorts.as_slice().try_into().unwrap()), Some(0));
+    let resp = pqtlsn_mpc::quorum::response_commitment(&pqtlsn_wire_sid(&n.release.signed_message), &n.response_records).unwrap();
+    check_release(&chain, &pk, &digest, &resp, n.response_records.len() as u32, &seen.sats);
     assert!(session.parties[NOTARY].gtp.as_ref().unwrap().proven(), "the notary signed after the proof");
+    // Coordinator #9842: nothing the seat holds in the clear opens the request (the client traffic
+    // secret is never the seat's), while under chain order its share opens the response: the mode
+    // is for public responses, never for hiding the answer from the seats.
+    let held = session.parties[NOTARY].clear_secrets();
+    assert!(!held.is_empty());
+    let opens = |secret: &[u8], record: &[u8], seq: u64| {
+        secret.len() == 32 && {
+            let (key, iv) = pqtlsn_crypto::tls13::traffic_keys(pqtlsn_crypto::kdf::HashAlg::Sha256, secret, 32);
+            pqtlsn_crypto::aead::chacha20_poly1305_open(
+                &key.try_into().unwrap(),
+                &pqtlsn_crypto::tls13::record_nonce(&iv, seq),
+                &record[..5],
+                &record[5..],
+            )
+            .is_some()
+        }
+    };
+    for (seq, rec) in n.request_records.iter().enumerate() {
+        assert!(held.iter().all(|s| !opens(s, rec, seq as u64)), "a seat's secret opens request record {seq}");
+    }
+    assert!(held.iter().any(|s| opens(s, &n.response_records[0], 0)), "the control: the seat's share opens the response");
     let _ = std::fs::remove_file(&journal);
 }
 
@@ -563,7 +619,7 @@ fn asymmetric_chain_ordered_session_signs_after_the_finalized_commitment() {
 fn asymmetric_prover_fabricating_records_gets_no_signature_under_chain_ordering() {
     let _g = serial();
     let chain = Arc::new(FakeChain::default());
-    chain.register(ACCT, SUBMITTER, 1_000, false);
+    register(&chain, pqtlsn_crypto::jorts::JortsKey::generate([4; 32], [5; 20]).public_key());
     chain.add_slot(5);
     let posting = Arc::new(Posting { chain: chain.clone(), forge: true, posted: Mutex::new(None) });
     let journal = fresh_journal("forge");
@@ -580,6 +636,7 @@ fn asymmetric_prover_fabricating_records_gets_no_signature_under_chain_ordering(
     assert_eq!(reg.state, pqtlsn_sol_wire::account::request::COMMITTED);
     assert_eq!(session.last_errors[NOTARY], Some(MpcError::Cheat { check: Check::Proof, peer: Some(PROVER) }));
     assert!(session.parties[NOTARY].signed_statement().is_none(), "nothing signed");
+    assert!(chain.releases.lock().unwrap().is_empty(), "nothing released on-chain");
     assert!(std::fs::read_to_string(&journal).unwrap_or_default().is_empty(), "no Jorts leaf spent");
     let _ = std::fs::remove_file(&journal);
 }
@@ -595,10 +652,16 @@ fn remote_notary_serves_chain_order_only_for_an_open_request_it_can_watch() {
     let _g = serial();
     let (pki, policy) = test_pki();
     let chain = Arc::new(FakeChain::default());
-    chain.register(ACCT, SUBMITTER, 1_000, false);
-    let slot_hash = chain.add_slot(3);
-    let watch = ChainSeat { view: chain.clone(), poll: std::time::Duration::from_millis(5), timeout: std::time::Duration::from_secs(20) };
     let key = || pqtlsn_crypto::jorts::JortsKey::generate([6; 32], [7; 20]);
+    register(&chain, key().public_key());
+    let slot_hash = chain.add_slot(3);
+    let watch = ChainSeat {
+        view: chain.clone(),
+        poll: std::time::Duration::from_millis(5),
+        timeout: std::time::Duration::from_secs(20),
+        releaser: Some(chain.clone()),
+        owner: OWNER,
+    };
     let journal = fresh_journal("remote");
     let serve = |chain: Option<ChainSeat>, sessions: usize| {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -650,13 +713,14 @@ fn remote_notary_serves_chain_order_only_for_an_open_request_it_can_watch() {
     let mut session = connect_prover(cfg(ACCT), policy.clone(), std::net::TcpStream::connect(addr).unwrap()).unwrap();
     session.prepare().unwrap();
     let posting = Arc::new(Posting { chain: chain.clone(), forge: false, posted: Mutex::new(None) });
-    session.parties[0].set_chain(chain.clone(), Some(posting), vec![Some(key().public_key())]);
+    session.parties[0].set_chain(chain.clone(), Some(posting));
     let (r, seen) = run_against_test_server(&mut session, pki, ServerFault::None, REQUEST, &[bearer_range()]);
     let n = r.unwrap();
     assert_eq!(n.release.server_application_traffic_secret, seen.sats);
     let digest = pqtlsn_mpc::quorum::statement_digest(&n.release.signed_message).unwrap();
     assert_eq!(*chain.pending.lock().unwrap(), vec![(ACCT, digest, true)]);
-    assert_eq!(n.release.signatures[0].jorts.len(), pqtlsn_sol_wire::jorts::SIG_LEN, "kept: it verified under the seat's key");
+    let resp = pqtlsn_mpc::quorum::response_commitment(&pqtlsn_wire_sid(&n.release.signed_message), &n.response_records).unwrap();
+    check_release(&chain, &key().public_key(), &digest, &resp, n.response_records.len() as u32, &seen.sats);
     drop(session);
     let report = t.join().unwrap().remove(0).unwrap();
     assert_eq!(report.signed.as_deref(), Some(&n.release.signed_message[..]));

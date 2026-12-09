@@ -77,8 +77,9 @@ pub struct SessionParty {
     /// Seat, chain-ordered release: how often to read the chain, and how long to wait for the
     /// commitment.
     pub(crate) chain_poll: (Duration, Duration),
-    /// Prover: the seats' Jorts public keys, by seat index, where known.
-    pub(crate) jorts_keys: Vec<Option<[u8; pqtlsn_sol_wire::jorts::PK_LEN]>>,
+    /// Seat, chain-ordered release: how it posts its release, and the Solana key that owns its
+    /// seat in the request's seat set.
+    pub(crate) releaser: Option<(Arc<dyn crate::chain::Releaser>, [u8; 32])>,
 }
 
 /// Stages prepared before the `ClientHello`: the handshake stage built (authenticated engine), or
@@ -174,7 +175,7 @@ impl SessionParty {
             committer: None,
             chain_response: None,
             chain_poll: (Duration::from_millis(500), Duration::from_secs(300)),
-            jorts_keys: Vec::new(),
+            releaser: None,
         }
     }
 
@@ -212,16 +213,33 @@ impl SessionParty {
     }
 
     /// Chain-ordered release ([`crate::chain`]): the chain this party reads and, for the prover,
-    /// how it posts the response commitment and the seats' Jorts keys it checks signatures under.
-    pub fn set_chain(
-        &mut self,
-        view: Arc<dyn crate::chain::ChainView>,
-        committer: Option<Arc<dyn crate::chain::Committer>>,
-        jorts_keys: Vec<Option<[u8; pqtlsn_sol_wire::jorts::PK_LEN]>>,
-    ) {
+    /// how it posts the response commitment.
+    pub fn set_chain(&mut self, view: Arc<dyn crate::chain::ChainView>, committer: Option<Arc<dyn crate::chain::Committer>>) {
         self.chain = Some(view);
         self.committer = committer;
-        self.jorts_keys = jorts_keys;
+    }
+
+    /// Seat, chain-ordered release: how it posts its own release, and `owner`, the Solana key that
+    /// owns its seat in the request's seat set ([`crate::chain::check_seat`]).
+    pub fn set_releaser(&mut self, releaser: Arc<dyn crate::chain::Releaser>, owner: [u8; 32]) {
+        self.releaser = Some((releaser, owner));
+    }
+
+    /// Every secret byte string this party holds in the clear: its share of `SATS_0`, the prover's
+    /// pad, the handshake traffic secrets it opened. What a test of "what can this seat decrypt"
+    /// tries; the computation's own state (wire labels, MACs, keys kept as shares) opens nothing on
+    /// its own and is not listed.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn clear_secrets(&self) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        out.extend(self.sats_share.as_ref().map(|(s, _)| s.clone()));
+        out.extend(self.sats_pad.clone());
+        if let Some(h) = &self.handshake_secrets {
+            out.push(h.client.clone());
+            out.push(h.server.clone());
+        }
+        out
     }
 
     /// Seat: how often it reads the chain and how long it waits for the commitment.
@@ -509,7 +527,7 @@ impl SessionParty {
         let cfg = self.cfg;
         let (me, n, seats, t) = (self.party.me(), cfg.computing(), cfg.mode.seats(), cfg.mode.threshold());
         let (iv1_ms, iv2_ms) = self.ks_ms.take().ok_or(MpcError::Protocol("handshake secrets first"))?;
-        let mine = self.party.prg.bytes(if me == 0 { 32 } else { (t - 1 + cfg.outer_seats().len()) * 32 });
+        let mine = self.party.prg.bytes(if me == 0 { super::prover_pad_len(&cfg) } else { (t - 1 + cfg.outer_seats().len()) * 32 });
         let mut inputs = transcript_bits(me, &ks::a1_digests(&iv1_ms, handshake_hash));
         inputs.extend(to_bits(&mine));
         let o4 = self.ks_run(3, |c| ks::a1_stage(c, &iv2_ms), &inputs);
@@ -821,7 +839,7 @@ impl SessionParty {
         let master = self.master.take().ok_or(MpcError::Protocol("handshake secrets first"))?;
         let (me, seats, t) = (self.party.me(), cfg.mode.seats(), cfg.mode.threshold());
         // A seat: its Shamir coefficients, then one pad piece per seat outside the committee.
-        let mine = self.party.prg.bytes(if me == 0 { hl } else { (t - 1 + cfg.outer_seats().len()) * hl });
+        let mine = self.party.prg.bytes(if me == 0 { super::prover_pad_len(&cfg) } else { (t - 1 + cfg.outer_seats().len()) * hl });
         let mut inputs = transcript_bits(me, &handshake_hash);
         inputs.extend(to_bits(&mine));
         let out = match (self.ahead.application_id.take(), self.gtp.as_mut()) {
@@ -851,7 +869,8 @@ impl SessionParty {
         let sid = self.party.sid;
         let mut pieces = if me == 0 { Vec::new() } else { mine.split_off(mine.len().min((cfg.mode.threshold() - 1) * hl)) };
         if me == 0 {
-            self.sats_pad = Some(core::mem::take(&mut mine));
+            // Under chain-ordered release the pad is the constant zero (`sats_release`).
+            self.sats_pad = Some(if mine.is_empty() { vec![0; hl] } else { core::mem::take(&mut mine) });
             self.party.net.broadcast(&[])?;
         } else {
             mine.zeroize();

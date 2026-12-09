@@ -22,7 +22,14 @@
 //!   ([`crate::identity::JortsSeat`], A5);
 //! * before signing and releasing ([`wait_committed`]): the account at **finalized** commitment
 //!   (A8) holds the digest of the very statement this seat accepted, which only the submitter
-//!   could have posted (A10; the program checks the signer), before the deadline.
+//!   could have posted (A10; the program checks the signer), before the deadline;
+//! * the request's seat set lists this seat's own Jorts key at its seat index with its own owner
+//!   ([`check_seat`]), so a requester cannot name a set that pays the seats' share to itself;
+//! * the release ([`pqtlsn_sol_wire::release::SeatRelease`]) is signed over the response
+//!   commitment and record count the seat read itself from that finalized account, and posted by
+//!   the seat ([`Releaser`]), once per request account ([`crate::identity::JortsSeat`]): a signature
+//!   for one commitment opens no other, and the prover never holds a release the chain has not
+//!   seen.
 //!
 //! Under the garble-then-prove engine the notary opens its inputs and checks the proof only after
 //! that, and signs only if the proof verifies: records fabricated after a peek get no signature.
@@ -61,14 +68,25 @@ pub trait Committer: Send + Sync {
     fn commit(&self, statement: &[u8; pqtlsn_sol_wire::statement::STATEMENT_LEN], resp_commit: &[u8; 32], records: &[Vec<u8>]) -> Result<()>;
 }
 
+/// How a seat posts its release: `Release { seat, share, sig }` for request account `request`,
+/// returning once the transaction is confirmed (the program checks everything; a release that does
+/// not land is retried with the very same signature, [`crate::identity::JortsSeat::release`]).
+pub trait Releaser: Send + Sync {
+    fn release(&self, request: &[u8; 32], seat: u8, share: &[u8; 32], sig: &[u8]) -> Result<()>;
+}
+
 /// The fields of a request account a seat reads ([`pqtlsn_sol_wire::account::request`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Registration {
     pub state: u8,
     pub require_authenticated: bool,
+    pub seat_set: [u8; 32],
     pub submitter: [u8; 32],
     pub template: [u8; 32],
     pub statement_digest: [u8; 32],
+    pub resp_commit: [u8; 32],
+    pub n_records: u32,
+    pub released_seats: u32,
     pub deadline_slot: u64,
     pub commit_slot: u64,
     pub claim_slot: u64,
@@ -89,9 +107,13 @@ impl Registration {
         Some(Self {
             state: *b.get(request::STATE)?,
             require_authenticated: *b.get(request::REQUIRE_AUTHENTICATED)? != 0,
+            seat_set: at(b, request::SEAT_SET)?,
             submitter: at(b, request::SUBMITTER)?,
             template: at(b, request::TEMPLATE)?,
             statement_digest: at(b, request::STATEMENT_DIGEST)?,
+            resp_commit: at(b, request::RESP_COMMIT)?,
+            n_records: u32::from_le_bytes(at(b, request::N_RECORDS)?),
+            released_seats: u32::from_le_bytes(at(b, request::RELEASED_SEATS)?),
             deadline_slot: u64::from_le_bytes(at(b, request::DEADLINE_SLOT)?),
             commit_slot: u64::from_le_bytes(at(b, request::COMMIT_SLOT)?),
             claim_slot: u64::from_le_bytes(at(b, request::CLAIM_SLOT)?),
@@ -101,12 +123,15 @@ impl Registration {
 }
 
 /// What a seat in another process reads the chain with ([`crate::remote::NotaryLimits::chain`]):
-/// the view, how often it polls for the commitment and how long it waits for it.
+/// the view, how often it polls for the commitment and how long it waits for it, how it posts its
+/// release, and the Solana key that owns its seat in a seat set.
 #[derive(Clone)]
 pub struct ChainSeat {
     pub view: std::sync::Arc<dyn ChainView>,
     pub poll: Duration,
     pub timeout: Duration,
+    pub releaser: Option<std::sync::Arc<dyn Releaser>>,
+    pub owner: [u8; 32],
 }
 
 impl std::fmt::Debug for ChainSeat {
@@ -118,8 +143,11 @@ impl std::fmt::Debug for ChainSeat {
 impl ChainSeat {
     /// Give a seat's session this chain.
     pub fn attach(&self, sp: &mut crate::session::SessionParty) {
-        sp.set_chain(self.view.clone(), None, Vec::new());
+        sp.set_chain(self.view.clone(), None);
         sp.set_chain_poll(self.poll, self.timeout);
+        if let Some(r) = &self.releaser {
+            sp.set_releaser(r.clone(), self.owner);
+        }
     }
 }
 
@@ -141,6 +169,22 @@ pub fn check_registered(view: &dyn ChainView, account: &[u8; 32], engine: Engine
         return Err(MpcError::Refused("the request demands the authenticated engine"));
     }
     Ok(r)
+}
+
+/// The request's seat set (an account of the watched program) lists, at seat index `seat`, this
+/// seat's Jorts key `pk` and its owner `owner` (sol-review F7): a seat works only for a set that
+/// pays its share of the fee to its own operator.
+pub fn check_seat(view: &dyn ChainView, reg: &Registration, seat: usize, pk: &[u8; pqtlsn_sol_wire::jorts::PK_LEN], owner: &[u8; 32]) -> Result<()> {
+    use pqtlsn_sol_wire::account::seats as st;
+    let set = view.account(&reg.seat_set)?.ok_or(MpcError::Refused("the request's seat set is not an account of the program"))?;
+    if set.get(..8) != Some(&st::MAGIC[..]) || set.len() < st::LEN || seat >= usize::from(set[st::N]) {
+        return Err(MpcError::Refused("the request's seat set has no seat at this seat's index"));
+    }
+    let at = st::seat(seat);
+    if set[at + st::PK_SEED..at + st::PK_SEED + pqtlsn_sol_wire::jorts::PK_LEN] != pk[..] || set[at + st::OWNER..at + st::OWNER + 32] != owner[..] {
+        return Err(MpcError::Refused("the request's seat set does not list this seat's key and owner at its index"));
+    }
+    Ok(())
 }
 
 /// The session's slot ([`crate::session::Config::chain_slot`]) is one the request allows and the
@@ -199,12 +243,16 @@ pub struct FakeChain {
     pub slot: Mutex<u64>,
     /// The commitments posted, finalized or not: `(account, digest, finalized)`.
     pub pending: Mutex<Vec<([u8; 32], [u8; 32], bool)>>,
+    /// The seat set request accounts registered from now on name ([`FakeChain::add_seat_set`]).
+    pub seat_set: Mutex<[u8; 32]>,
     /// Whose key the fake committer posts with.
     pub poster: Mutex<[u8; 32]>,
     /// Post commitments without ever finalizing them (a confirmed-but-unfinalized commitment).
     pub never_finalize: Mutex<bool>,
     /// `SlotHashes`, newest first.
     pub slot_hashes: Mutex<Vec<(u64, [u8; 32])>>,
+    /// The releases posted: `(request, seat, share, signature)`.
+    pub releases: Mutex<Vec<([u8; 32], u8, [u8; 32], Vec<u8>)>>,
 }
 
 impl FakeChain {
@@ -223,6 +271,7 @@ impl FakeChain {
         b[..8].copy_from_slice(&request::MAGIC);
         b[request::STATE] = request::CLAIMED;
         b[request::REQUIRE_AUTHENTICATED] = u8::from(require_authenticated);
+        b[request::SEAT_SET..request::SEAT_SET + 32].copy_from_slice(&*self.seat_set.lock().unwrap());
         b[request::SUBMITTER..request::SUBMITTER + 32].copy_from_slice(&submitter);
         b[request::DEADLINE_SLOT..request::DEADLINE_SLOT + 8].copy_from_slice(&deadline_slot.to_le_bytes());
         b[request::CLAIM_WINDOW..request::CLAIM_WINDOW + 8].copy_from_slice(&deadline_slot.to_le_bytes());
@@ -230,9 +279,30 @@ impl FakeChain {
         *self.poster.lock().unwrap() = submitter;
     }
 
+    /// A seat set at `address` listing `seats` (`(owner, Jorts public key)`, in seat order); the
+    /// request accounts registered afterwards name it.
+    pub fn add_seat_set(&self, address: [u8; 32], seats: &[([u8; 32], [u8; pqtlsn_sol_wire::jorts::PK_LEN])]) {
+        use pqtlsn_sol_wire::account::seats as st;
+        let mut b = vec![0u8; st::LEN];
+        b[..8].copy_from_slice(&st::MAGIC);
+        b[st::N] = seats.len() as u8;
+        for (k, (owner, pk)) in seats.iter().enumerate() {
+            let at = st::seat(k);
+            b[at + st::OWNER..at + st::OWNER + 32].copy_from_slice(owner);
+            b[at + st::PK_SEED..at + st::PK_SEED + pk.len()].copy_from_slice(pk);
+        }
+        self.accounts.lock().unwrap().insert(address, b);
+        *self.seat_set.lock().unwrap() = address;
+    }
+
     /// Write a commitment for `address` as the program's `Commit` would, if `poster` is its
     /// submitter, it is still claimed and its deadline has not passed; finalized unless [`FakeChain::never_finalize`].
     pub fn post(&self, address: &[u8; 32], poster: &[u8; 32], digest: &[u8; 32]) -> bool {
+        self.post_commitment(address, poster, digest, &[0; 32], 1)
+    }
+
+    /// [`FakeChain::post`] with the response commitment and record count.
+    pub fn post_commitment(&self, address: &[u8; 32], poster: &[u8; 32], digest: &[u8; 32], resp: &[u8; 32], n_records: u32) -> bool {
         let mut accounts = self.accounts.lock().unwrap();
         let Some(b) = accounts.get_mut(address) else { return false };
         let slot = *self.slot.lock().unwrap();
@@ -245,6 +315,8 @@ impl FakeChain {
         if finalized {
             b[request::STATE] = request::COMMITTED;
             b[request::STATEMENT_DIGEST..request::STATEMENT_DIGEST + 32].copy_from_slice(digest);
+            b[request::RESP_COMMIT..request::RESP_COMMIT + 32].copy_from_slice(resp);
+            b[request::N_RECORDS..request::N_RECORDS + 4].copy_from_slice(&n_records.to_le_bytes());
             b[request::COMMIT_SLOT..request::COMMIT_SLOT + 8].copy_from_slice(&slot.to_le_bytes());
         }
         true
@@ -276,15 +348,51 @@ impl ChainView for FakeChain {
 }
 
 impl Committer for FakeChain {
-    fn commit(&self, statement: &[u8; pqtlsn_sol_wire::statement::STATEMENT_LEN], _resp: &[u8; 32], _records: &[Vec<u8>]) -> Result<()> {
+    fn commit(&self, statement: &[u8; pqtlsn_sol_wire::statement::STATEMENT_LEN], resp: &[u8; 32], records: &[Vec<u8>]) -> Result<()> {
         use pqtlsn_sol_wire::Keccak;
         let w = pqtlsn_sol_wire::statement::Statement::from_bytes(statement).map_err(|_| MpcError::Malformed("statement"))?;
         let poster = *self.poster.lock().unwrap();
-        if self.post(&w.request_account, &poster, &pqtlsn_crypto::keccak::Keccak256.hash(statement)) {
+        if self.post_commitment(&w.request_account, &poster, &pqtlsn_crypto::keccak::Keccak256.hash(statement), resp, records.len() as u32) {
             Ok(())
         } else {
             Err(MpcError::Refused("the program refused the commitment"))
         }
+    }
+}
+
+/// The fake chain takes a release as the program's `Release` would, once per seat, while the
+/// request is committed: the signature over the stored commitment, the seat's bit set.
+impl Releaser for FakeChain {
+    fn release(&self, request: &[u8; 32], seat: u8, share: &[u8; 32], sig: &[u8]) -> Result<()> {
+        use pqtlsn_sol_wire::account::seats as st;
+        let mut accounts = self.accounts.lock().unwrap();
+        let b = accounts.get(request).ok_or(MpcError::Refused("no such request"))?.clone();
+        let reg = Registration::read(&b).ok_or(MpcError::Refused("no such request"))?;
+        let set = accounts.get(&reg.seat_set).ok_or(MpcError::Refused("no seat set"))?;
+        let at = st::seat(usize::from(seat));
+        let pk: [u8; pqtlsn_sol_wire::jorts::PK_LEN] =
+            set[at + st::PK_SEED..at + st::PK_SEED + pqtlsn_sol_wire::jorts::PK_LEN].try_into().expect("40 bytes");
+        let rel = pqtlsn_sol_wire::release::SeatRelease {
+            program_id: self.cluster.program_id,
+            request: *request,
+            statement_digest: reg.statement_digest,
+            resp_commit: reg.resp_commit,
+            n_records: reg.n_records,
+            seat,
+            share: *share,
+        };
+        let sig: &[u8; pqtlsn_sol_wire::jorts::SIG_LEN] = sig.try_into().map_err(|_| MpcError::Malformed("release signature"))?;
+        if reg.state != request::COMMITTED
+            || reg.released_seats & (1 << seat) != 0
+            || pqtlsn_sol_wire::jorts::verify(&pqtlsn_crypto::keccak::Keccak256, &pk, &rel.digest(&pqtlsn_crypto::keccak::Keccak256), sig).is_none()
+        {
+            return Err(MpcError::Refused("the program refused the release"));
+        }
+        let b = accounts.get_mut(request).expect("read above");
+        let m = (reg.released_seats | 1 << seat).to_le_bytes();
+        b[request::RELEASED_SEATS..request::RELEASED_SEATS + 4].copy_from_slice(&m);
+        self.releases.lock().unwrap().push((*request, seat, *share, sig.to_vec()));
+        Ok(())
     }
 }
 

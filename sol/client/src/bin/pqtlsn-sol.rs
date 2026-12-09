@@ -1,24 +1,43 @@
 //! `pqtlsn-sol`: submit sol-pqtlsn transactions to a validator.
 //!
-//! A prover's session directory holds `statement.bin` (474 B), `resp_records.bin` (the response
-//! records as sent on the wire, `header || ciphertext || tag` each), `seat-<k>.sig` (868 B, Jorts
-//! Everyday80 over the statement digest) and, after release, `sats.bin` (32 B).
+//! A prover's session directory holds `statement.bin` (474 B) and `resp_records.bin` (the response
+//! records as sent on the wire, `header || ciphertext || tag` each). A seat's release file is
+//! `seat u8 || share (32) || Jorts Everyday80 signature (868)`, the signature over the request's
+//! stored commitment (`pqtlsn_sol_wire::release::SeatRelease`); the seat posts it itself.
 //!
 //! ```text
-//! pqtlsn-sol commit --rpc URL --program ID --keypair FILE --request ADDR --session DIR [--finalized]
-//! pqtlsn-sol attest --rpc URL --program ID --keypair FILE --request ADDR --session DIR --seat K
-//! pqtlsn-sol open   --rpc URL --program ID --keypair FILE --request ADDR --session DIR
-//! pqtlsn-sol show   --rpc URL --request ADDR
-//! pqtlsn-sol local-accounts --out DIR --owner PUBKEY          (account files for solana-test-validator)
-//! pqtlsn-sol demo   --rpc URL --program ID --keypair FILE --token ADDR --treasury ADDR [--size N]
+//! pqtlsn-sol init-config     --rpc URL --program ID --keypair FILE --treasury ADDR [--seats-bps N --burn-bps N
+//!                            --treasury-bps N --opener-reward N --server-fee N]
+//! pqtlsn-sol register-server --rpc URL --program ID --keypair FILE --token ADDR --treasury ADDR --name HOST --spki HEX
+//! pqtlsn-sol create-seat-set --rpc URL --program ID --keypair FILE --set-id N -t T --seats OWNER:PKHEX,..
+//!                            [--expiry-slots N] [--genesis HEX]
+//! pqtlsn-sol create-request  --rpc URL --program ID --keypair FILE --token ADDR --server-id HEX --seat-set ADDR
+//!                            --nonce N --fee N --bond N --deadline-slots N --claim-window N --template HEX --url URL
+//!                            --pointer /a/b [--type number|string|bool|raw] [--content-type T] [--max-body N]
+//!                            [--require-date] [--allow-asymmetric]
+//! pqtlsn-sol claim           --rpc URL --program ID --keypair FILE --request ADDR --token ADDR
+//! pqtlsn-sol commit          --rpc URL --program ID --keypair FILE --request ADDR --session DIR [--finalized]
+//! pqtlsn-sol release         --rpc URL --program ID --keypair FILE --request ADDR --file FILE
+//! pqtlsn-sol open            --rpc URL --program ID --keypair FILE --request ADDR --session DIR [--wait-s N]
+//! pqtlsn-sol settle          --rpc URL --program ID --keypair FILE --request ADDR --prover-token ADDR
+//!                            --requester-token ADDR --finisher-token ADDR
+//! pqtlsn-sol show            --rpc URL --request ADDR
+//! pqtlsn-sol local-accounts  --out DIR --owner PUBKEY          (account files for solana-test-validator)
+//! pqtlsn-sol demo            --rpc URL --program ID --keypair FILE --token ADDR --treasury ADDR [--size N]
 //! ```
+//!
+//! Every command prints the compute units and bytes of each transaction it lands, and the wall
+//! time from send to the commitment level it waited for.
 
 use pqtlsn_crypto::{jorts::JortsKey, keccak::Keccak256};
 use pqtlsn_sol_client::rpc::{Res, Rpc};
-use pqtlsn_sol_client::{canned, dregg_mint, stream_pieces, token, token_2022, ConfigParams, Ix};
-use pqtlsn_sol_extract::{Query, Seg, TYPE_NUMBER};
+use pqtlsn_sol_client::{canned, dregg_mint, stream_txs_from, token, token_2022, ConfigParams, Ix, STREAM_DATA};
+use pqtlsn_sol_extract::{Query, Seg, TYPE_BOOL, TYPE_NUMBER, TYPE_RAW, TYPE_STRING};
+use pqtlsn_sol_program::open::OpenState;
+use pqtlsn_sol_program::tail;
 use pqtlsn_sol_wire::account::request as rq;
 use pqtlsn_sol_wire::records::{commitment, split, RESPONSE_DOMAIN};
+use pqtlsn_sol_wire::release::SeatRelease;
 use pqtlsn_sol_wire::{digest, statement::Statement};
 use solana_address::Address;
 use solana_compute_budget_interface::ComputeBudgetInstruction;
@@ -28,10 +47,7 @@ use solana_signer::Signer;
 use solana_transaction::Transaction;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-
-/// Ciphertext bytes per stream transaction (whole 64-byte chunks; fits 1,232 B with the
-/// compute-budget instruction, as measured in LiteSVM).
-const MAX_CT: usize = 960;
+use std::time::{Duration, Instant};
 
 struct Args(HashMap<String, String>);
 
@@ -59,6 +75,20 @@ impl Args {
     fn has(&self, k: &str) -> bool {
         self.0.contains_key(k)
     }
+    fn num(&self, k: &str, default: u64) -> Res<u64> {
+        self.0.get(k).map_or(Ok(default), |v| v.parse().map_err(|_| format!("--{k}: not a number")))
+    }
+    fn hex32(&self, k: &str) -> Res<[u8; 32]> {
+        unhex(self.get(k)?).and_then(|v| v.try_into().ok()).ok_or(format!("--{k}: not 32 bytes of hex"))
+    }
+}
+
+fn unhex(s: &str) -> Option<Vec<u8>> {
+    (0..s.len()).step_by(2).map(|i| s.get(i..i + 2).and_then(|h| u8::from_str_radix(h, 16).ok())).collect()
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
 fn keypair(path: &str) -> Res<Keypair> {
@@ -88,8 +118,9 @@ impl Ctx {
         if bytes.len() > 1232 {
             return Err(format!("{label}: {} B exceeds 1,232 B", bytes.len()));
         }
+        let t = Instant::now();
         let cu = self.rpc.send(&bytes, commitment).map_err(|e| format!("{label}: {e}"))?;
-        println!("{label:<16} {cu:>8} CU {:>5} B", bytes.len());
+        println!("{label:<16} {cu:>8} CU {:>5} B {:>7.2} s to {commitment}", bytes.len(), t.elapsed().as_secs_f64());
         Ok((cu, bytes.len()))
     }
 }
@@ -132,48 +163,66 @@ fn seat_set_of(c: &Ctx, req: &Address) -> Res<Address> {
     Ok(Address::new_from_array(d[rq::SEAT_SET..rq::SEAT_SET + 32].try_into().unwrap()))
 }
 
-fn attest(a: &Args) -> Res<()> {
+/// A seat posts its release (written by the seat daemon's release command).
+fn release(a: &Args) -> Res<()> {
     let c = Ctx::new(a)?;
-    let dir = PathBuf::from(a.get("session")?);
-    let k: u8 = a.get("seat")?.parse().map_err(|_| "--seat")?;
-    let sig: [u8; 868] = read(&dir, &format!("seat-{k}.sig"))?.try_into().map_err(|_| "signature is not 868 bytes")?;
+    let f = std::fs::read(a.get("file")?).map_err(|e| format!("--file: {e}"))?;
+    if f.len() != 1 + 32 + 868 {
+        return Err("a release file is seat u8 || share (32) || signature (868)".into());
+    }
+    let share: [u8; 32] = f[1..33].try_into().unwrap();
+    let sig: [u8; 868] = f[33..].try_into().unwrap();
     let req = a.addr("request")?;
     let set = seat_set_of(&c, &req)?;
-    c.send("attest", &[c.ix.attest(c.payer.pubkey(), req, set, k, &sig)], "confirmed")?;
+    c.send("release", &[c.ix.release(c.payer.pubkey(), req, set, f[0], &share, &sig)], "confirmed")?;
     Ok(())
 }
 
-fn open_with(c: &Ctx, req: Address, sats: &[u8; 32], recs: &[Vec<u8>]) -> Res<(usize, u64, usize)> {
-    c.send("reveal", &[c.ix.reveal(c.payer.pubkey(), req, sats)], "confirmed")?;
+/// Stream `recs` from wherever the request's stream stands (anyone may have streamed some).
+fn open_with(c: &Ctx, req: Address, recs: &[Vec<u8>]) -> Res<(usize, u64, usize)> {
     let (mut n, mut cu, mut max_b) = (0, 0, 0);
-    for rec in recs {
-        for (begin, ct) in stream_pieces(rec, MAX_CT) {
-            let b = begin.as_ref().map(|(h, t)| (h, t));
-            let (u, bytes) = c.send("stream", &[c.ix.stream(c.payer.pubkey(), req, b, &ct)], "confirmed")?;
-            n += 1;
-            cu += u;
-            max_b = max_b.max(bytes);
-        }
+    let (_, d) = c.rpc.account(&req)?.ok_or("no such request")?;
+    let pos = OpenState::read(d.get(tail::OPEN..).ok_or("not a request account")?).ok_or("not a request account")?.position();
+    for tx in stream_txs_from(recs, STREAM_DATA, pos) {
+        let (u, bytes) = c.send("stream", &[c.ix.stream(c.payer.pubkey(), req, &tx)], "confirmed")?;
+        n += 1;
+        cu += u;
+        max_b = max_b.max(bytes);
     }
     Ok((n, cu, max_b))
 }
 
+/// Wait (up to `--wait-s`, default 120) for the request to be released, then stream it.
 fn open(a: &Args) -> Res<()> {
     let c = Ctx::new(a)?;
     let dir = PathBuf::from(a.get("session")?);
-    let sats: [u8; 32] = read(&dir, "sats.bin")?.try_into().map_err(|_| "sats.bin is not 32 bytes")?;
     let recs = records(&read(&dir, "resp_records.bin")?)?;
     let req = a.addr("request")?;
-    let (n, cu, _) = open_with(&c, req, &sats, &recs)?;
-    println!("opened in {n} stream transactions, {cu} CU");
+    let t = Instant::now();
+    let wait = Duration::from_secs(a.num("wait-s", 120)?);
+    loop {
+        let (_, d) = c.rpc.account(&req)?.ok_or("no such request")?;
+        match d[rq::STATE] {
+            rq::RELEASED => break,
+            rq::COMMITTED if t.elapsed() < wait => std::thread::sleep(Duration::from_millis(400)),
+            s => return Err(format!("request is {} , not released", state_name(s))),
+        }
+    }
+    println!("released after {:.2} s of waiting", t.elapsed().as_secs_f64());
+    let (n, cu, _) = open_with(&c, req, &recs)?;
+    println!("opened in {n} stream transactions, {cu} CU, {:.2} s", t.elapsed().as_secs_f64());
     show_request(&c.rpc, &req)
+}
+
+fn state_name(s: u8) -> &'static str {
+    ["OPEN", "CLAIMED", "COMMITTED", "RELEASED", "FULFILLED", "UNANSWERED", "FAULTED", "EXPIRED"].get(usize::from(s)).copied().unwrap_or("?")
 }
 
 fn show_request(rpc: &Rpc, req: &Address) -> Res<()> {
     let (_, d) = rpc.account(req)?.ok_or("no such request")?;
-    let names = ["OPEN", "CLAIMED", "COMMITTED", "OPENING", "FULFILLED", "UNANSWERED", "FAULTED", "EXPIRED"];
     let st = d[rq::STATE];
-    println!("request {req}: {}", names.get(usize::from(st)).copied().unwrap_or("?"));
+    let released = u32::from_le_bytes(d[rq::RELEASED_SEATS..rq::RELEASED_SEATS + 4].try_into().unwrap());
+    println!("request {req}: {} (seats released {released:#b})", state_name(st));
     let code = u32::from_le_bytes(d[rq::RESULT_CODE..rq::RESULT_CODE + 4].try_into().unwrap());
     if let Some(ans) = pqtlsn_sol_wire::account::answer(&d) {
         println!("  value {:?}  date {}  slot {}", String::from_utf8_lossy(ans.value), ans.date_unix, ans.slot);
@@ -181,6 +230,103 @@ fn show_request(rpc: &Rpc, req: &Address) -> Res<()> {
         println!("  result code {code:#x}");
     }
     Ok(())
+}
+
+fn init_config(a: &Args) -> Res<()> {
+    let c = Ctx::new(a)?;
+    let p = ConfigParams {
+        seats_bps: a.num("seats-bps", 1_000)? as u16,
+        burn_bps: a.num("burn-bps", 0)? as u16,
+        treasury_bps: a.num("treasury-bps", 500)? as u16,
+        opener_reward: a.num("opener-reward", 10_000)?,
+        server_fee: a.num("server-fee", 0)?,
+    };
+    c.send("init_config", &[c.ix.init_config(c.payer.pubkey(), a.addr("treasury")?, &p)], "confirmed")?;
+    Ok(())
+}
+
+fn register_server(a: &Args) -> Res<()> {
+    let c = Ctx::new(a)?;
+    let name = a.get("name")?.as_bytes();
+    let spki = a.hex32("spki")?;
+    let id = digest::server_id(&Keccak256, name, &spki).ok_or("name too long")?;
+    c.send("register_server", &[c.ix.register_server(c.payer.pubkey(), a.addr("token")?, a.addr("treasury")?, name, &spki, &id)], "confirmed")?;
+    println!("server {} id {}", c.ix.pdas.server(&id), hex(&id));
+    Ok(())
+}
+
+fn create_seat_set(a: &Args) -> Res<()> {
+    let c = Ctx::new(a)?;
+    let genesis = if a.has("genesis") { a.hex32("genesis")? } else { c.rpc.genesis_hash()? };
+    let (slot, _) = c.rpc.clock()?;
+    let expiry = slot + a.num("expiry-slots", 10_000_000)?;
+    let mut seats = Vec::new();
+    for s in a.get("seats")?.split(',') {
+        let (owner, pk) = s.split_once(':').ok_or("--seats OWNER:PKHEX,..")?;
+        let pk: [u8; 40] = unhex(pk).and_then(|v| v.try_into().ok()).ok_or("a Jorts public key is 40 bytes of hex")?;
+        seats.push((owner.parse().map_err(|_| "seat owner: not an address")?, pk, expiry));
+    }
+    let id = a.num("set-id", 1)?;
+    let t = a.num("t", 1)? as u8;
+    c.send("create_seat_set", &[c.ix.create_seat_set(c.payer.pubkey(), id, &genesis, t, &seats)], "confirmed")?;
+    println!("seat set {} ({} seats, threshold {t}, genesis {})", c.ix.pdas.seat_set(&c.payer.pubkey(), id), seats.len(), hex(&genesis));
+    Ok(())
+}
+
+fn create_request(a: &Args) -> Res<()> {
+    let c = Ctx::new(a)?;
+    let server_id = a.hex32("server-id")?;
+    let path: Vec<String> = a.get("pointer")?.split('/').skip(1).map(str::to_string).collect();
+    let segs: Vec<Seg> = path.iter().map(|p| p.parse::<u32>().map_or(Seg::Key(p.as_bytes()), Seg::Index)).collect();
+    let ty = match a.0.get("type").map_or("number", String::as_str) {
+        "number" => TYPE_NUMBER,
+        "string" => TYPE_STRING,
+        "bool" => TYPE_BOOL,
+        "raw" => TYPE_RAW,
+        t => return Err(format!("--type {t}")),
+    };
+    let ct = a.0.get("content-type").map_or("application/json", String::as_str);
+    let q = Query::json(ct.as_bytes(), &segs, ty, a.num("max-body", 1 << 16)? as u32, a.has("require-date")).map_err(|e| format!("query: {e:?}"))?;
+    let (slot, _) = c.rpc.clock()?;
+    let nonce = a.num("nonce", slot)?;
+    let me = c.payer.pubkey();
+    let ix = c.ix.create_request(
+        me,
+        me,
+        a.addr("token")?,
+        c.ix.pdas.server(&server_id),
+        a.addr("seat-set")?,
+        nonce,
+        a.num("fee", 1_000_000)?,
+        a.num("bond", 500_000)?,
+        slot + a.num("deadline-slots", 3_000)?,
+        !a.has("allow-asymmetric"),
+        &a.hex32("template")?,
+        a.get("url")?.as_bytes(),
+        a.num("claim-window", 1_000)?,
+        &q,
+    );
+    c.send("create_request", &[ix], "confirmed")?;
+    println!("request {}", c.ix.pdas.request(&me, nonce));
+    Ok(())
+}
+
+fn claim(a: &Args) -> Res<()> {
+    let c = Ctx::new(a)?;
+    // Seats read the claim at finalized commitment before they run a session.
+    c.send("claim", &[c.ix.claim(c.payer.pubkey(), a.addr("request")?, a.addr("token")?)], "finalized")?;
+    Ok(())
+}
+
+fn settle(a: &Args) -> Res<()> {
+    let c = Ctx::new(a)?;
+    let req = a.addr("request")?;
+    let (_, d) = c.rpc.account(&req)?.ok_or("no such request")?;
+    let set = Address::new_from_array(d[rq::SEAT_SET..rq::SEAT_SET + 32].try_into().unwrap());
+    let treasury = Address::new_from_array(d[rq::TREASURY..rq::TREASURY + 32].try_into().unwrap());
+    let ix = c.ix.settle(req, set, a.addr("prover-token")?, a.addr("requester-token")?, a.addr("finisher-token")?, treasury);
+    c.send("settle", &[ix], "confirmed")?;
+    show_request(&c.rpc, &req)
 }
 
 /// Account files for `solana-test-validator --account ADDR FILE`: a DREGG-shaped mint at the mainnet
@@ -217,7 +363,7 @@ fn local_accounts(a: &Args) -> Res<()> {
 }
 
 /// The whole flow against a validator with a canned session: config, server, three seats
-/// (threshold 2), a request, claim, commit, two attestations, reveal, stream, settle.
+/// (threshold 2), a request, claim, commit, two seat releases, stream, settle.
 fn demo(a: &Args) -> Res<()> {
     let c = Ctx::new(a)?;
     let me = c.payer.pubkey();
@@ -301,13 +447,22 @@ fn demo(a: &Args) -> Res<()> {
     let s = canned::session(&ctx, sats, [nonce as u8; 32], canned::records(&spec, &sats));
     // The seats release only at finalized commitment: wait for it as they would.
     c.send("commit", &[c.ix.commit(me, req, set, &s.statement.to_bytes(), &s.resp_commit, s.records.len() as u32)], "finalized")?;
-    let d = s.statement.digest(&Keccak256);
+    let shares = s.shares(3, 2);
     for k in [0usize, 2] {
+        let rel = SeatRelease {
+            program_id: c.ix.pdas.program.to_bytes(),
+            request: req.to_bytes(),
+            statement_digest: s.statement.digest(&Keccak256),
+            resp_commit: s.resp_commit,
+            n_records: s.records.len() as u32,
+            seat: k as u8,
+            share: shares[k],
+        };
         let leaf = (slot % 1000) as u32;
-        let sig = keys[k].sign(leaf, &d, &[k as u8; 20]).ok_or("sign")?;
-        c.send("attest", &[c.ix.attest(me, req, set, k as u8, &sig)], "confirmed")?;
+        let sig = keys[k].sign(leaf, &rel.digest(&Keccak256), &[k as u8; 20]).ok_or("sign")?;
+        c.send("release", &[c.ix.release(me, req, set, k as u8, &rel.share, &sig)], "confirmed")?;
     }
-    let (n, cu, max_b) = open_with(&c, req, &sats, &s.records)?;
+    let (n, cu, max_b) = open_with(&c, req, &s.records)?;
     println!("response {} B in {} records: {n} stream transactions, {cu} CU, at most {max_b} B each", resp.len(), s.records.len());
     show_request(&c.rpc, &req)?;
     c.send("settle", &[c.ix.settle(req, set, tok, tok, tok, treasury)], "confirmed")?;
@@ -318,9 +473,15 @@ fn main() {
     let v: Vec<String> = std::env::args().collect();
     let a = Args::parse(&v[2.min(v.len())..]);
     let r = match v.get(1).map(String::as_str) {
+        Some("init-config") => init_config(&a),
+        Some("register-server") => register_server(&a),
+        Some("create-seat-set") => create_seat_set(&a),
+        Some("create-request") => create_request(&a),
+        Some("claim") => claim(&a),
         Some("commit") => commit(&a),
-        Some("attest") => attest(&a),
+        Some("release") => release(&a),
         Some("open") => open(&a),
+        Some("settle") => settle(&a),
         Some("show") => a.addr("request").and_then(|r| show_request(&Rpc::new(a.get("rpc")?), &r)),
         Some("local-accounts") => local_accounts(&a),
         Some("demo") => demo(&a),

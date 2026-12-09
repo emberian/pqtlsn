@@ -233,6 +233,7 @@ impl Ix {
                 r(dregg_mint()),
                 r(token_2022()),
                 r(SYSTEM),
+                r(self.pdas.config()),
             ],
             d,
         )
@@ -258,25 +259,28 @@ impl Ix {
         self.ix(vec![rs(submitter), w(req), r(set), r(slot_hashes)], d)
     }
 
-    pub fn attest(&self, payer: Address, req: Address, set: Address, seat: u8, sig: &[u8; 868]) -> Instruction {
-        let mut d = vec![0u8; ix::ATTEST_LEN];
-        let n = ix::attest(&mut d, seat, sig).expect("buffer is ATTEST_LEN");
+    /// Seat `seat` releases `share` with its Jorts signature over the request's stored commitment
+    /// ([`pqtlsn_sol_wire::release::SeatRelease::digest`]); `payer` is anyone.
+    pub fn release(&self, payer: Address, req: Address, set: Address, seat: u8, share: &[u8; 32], sig: &[u8; 868]) -> Instruction {
+        let mut d = vec![0u8; ix::RELEASE_LEN];
+        let n = ix::release(&mut d, seat, share, sig).expect("buffer is RELEASE_LEN");
         d.truncate(n);
         self.ix(vec![rs(payer), w(req), w(set)], d)
     }
 
-    pub fn reveal(&self, opener: Address, req: Address, sats: &[u8; 32]) -> Instruction {
-        let mut d = vec![0u8; 33];
-        let n = ix::reveal(&mut d, sats).expect("33 bytes");
+    pub fn reconstruct(&self, payer: Address, req: Address, seats: u32) -> Instruction {
+        let mut d = vec![0u8; 5];
+        let n = ix::reconstruct(&mut d, seats).expect("5 bytes");
         d.truncate(n);
-        self.ix(vec![rs(opener), w(req)], d)
+        self.ix(vec![rs(payer), w(req)], d)
     }
 
-    pub fn stream(&self, opener: Address, req: Address, begin: Option<(&[u8; 5], &[u8; 16])>, ct: &[u8]) -> Instruction {
-        let mut d = vec![0u8; 2 + 21 + ct.len()];
-        let n = ix::stream(&mut d, begin, ct).expect("sized");
+    pub fn stream(&self, payer: Address, req: Address, tx: &StreamTx) -> Instruction {
+        let mut d = vec![0u8; 3 + 21 + 32 * tx.proof.len() + tx.ct.len()];
+        let begin = tx.begin.as_ref().map(|(h, t)| (h, t));
+        let n = ix::stream(&mut d, begin, &tx.proof, &tx.ct).expect("sized");
         d.truncate(n);
-        self.ix(vec![rs(opener), w(req)], d)
+        self.ix(vec![rs(payer), w(req)], d)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -286,7 +290,7 @@ impl Ix {
         set: Address,
         prover_token: Address,
         requester_token: Address,
-        opener_token: Address,
+        finisher_token: Address,
         treasury: Address,
     ) -> Instruction {
         self.ix(
@@ -297,18 +301,17 @@ impl Ix {
                 w(self.pdas.vault(&set)),
                 w(prover_token),
                 w(requester_token),
-                w(opener_token),
+                w(finisher_token),
                 w(treasury),
                 w(dregg_mint()),
                 r(token_2022()),
-                r(self.pdas.config()),
             ],
             vec![ix::SETTLE],
         )
     }
 
-    pub fn close_request(&self, requester: Address, req: Address) -> Instruction {
-        self.ix(vec![ws(requester), w(req), w(self.pdas.escrow(&req)), r(token_2022())], vec![ix::CLOSE_REQUEST])
+    pub fn close_request(&self, requester: Address, req: Address, requester_token: Address) -> Instruction {
+        self.ix(vec![ws(requester), w(req), w(self.pdas.escrow(&req)), w(requester_token), r(dregg_mint()), r(token_2022())], vec![ix::CLOSE_REQUEST])
     }
 
     pub fn slash_stage(&self, challenger: Address, set: Address, seat: u8, digest: &[u8; 32], sig: &[u8; 868]) -> Instruction {
@@ -337,20 +340,64 @@ impl Ix {
     }
 }
 
-/// Split one protected record (`header || ciphertext || tag`) into [`Ix::stream`] payloads of at
-/// most `max_ct` ciphertext bytes (rounded down to whole 64-byte chunks): `(begin, ciphertext)`.
-pub fn stream_pieces(record: &[u8], max_ct: usize) -> Vec<(Option<([u8; 5], [u8; 16])>, Vec<u8>)> {
-    let (header, ct, tag) = pqtlsn_sol_wire::records::split(record).expect("a protected record");
-    let first_max = (max_ct.saturating_sub(21) / 64).max(1) * 64;
-    let rest_max = (max_ct / 64).max(1) * 64;
+/// Instruction data per stream transaction: a legacy transaction of 1,232 B less the 239 B the
+/// payer's signature, the four keys (payer, request, program, compute-budget program), the
+/// blockhash and the compute-budget instruction take (measured in LiteSVM).
+pub const STREAM_DATA: usize = 993;
+
+/// One [`Ix::stream`] transaction's payload: the record it begins (header and tag), the
+/// ciphertext, and the proof that checks the stream after it against the commitment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StreamTx {
+    pub begin: Option<([u8; 5], [u8; 16])>,
+    pub proof: Vec<[u8; 32]>,
+    pub ct: Vec<u8>,
+}
+
+/// The stream transactions that open `records` (whole protected records, in order) from record 0,
+/// each with at most `max_data` bytes of instruction data: as many 64-byte chunks per transaction
+/// as fit next to the proof the position after them needs.
+pub fn stream_txs(records: &[Vec<u8>], max_data: usize) -> Vec<StreamTx> {
+    stream_txs_from(records, max_data, (0, None))
+}
+
+/// [`stream_txs`] from where a stream stands (`pqtlsn_sol_program::open::OpenState::position`:
+/// records completed, and the next chunk of the open record if one is open), whoever streamed so
+/// far.
+pub fn stream_txs_from(records: &[Vec<u8>], max_data: usize, from: (u32, Option<u32>)) -> Vec<StreamTx> {
+    use pqtlsn_sol_wire::records::{split, RecordStream, CHUNK};
+    let h = pqtlsn_crypto::keccak::Keccak256;
+    let recs: Vec<&[u8]> = records.iter().map(Vec::as_slice).collect();
+    let proof_at = |i: u32, leaf: u32| {
+        let mut p = Vec::new();
+        RecordStream::proof(&h, &recs, i, leaf, |x| p.push(x)).expect("well-formed records");
+        p
+    };
     let mut out = Vec::new();
-    let take = first_max.min(ct.len());
-    out.push((Some((header, tag)), ct[..take].to_vec()));
-    let mut at = take;
-    while at < ct.len() {
-        let take = rest_max.min(ct.len() - at);
-        out.push((None, ct[at..at + take].to_vec()));
-        at += take;
+    for (i, rec) in records.iter().enumerate().skip(from.0 as usize) {
+        let (header, ct, tag) = split(rec).expect("a protected record");
+        let chunks = ct.len().div_ceil(CHUNK);
+        let resume = if i == from.0 as usize { from.1 } else { None };
+        let mut c = resume.unwrap_or(0) as usize;
+        let mut first = resume.is_none();
+        while first || c < chunks {
+            let fixed = 2 + if first { 21 } else { 0 } + 1;
+            let most = chunks - c;
+            let mut taken = None;
+            for k in (if first { 0 } else { 1 }..=most).rev() {
+                let end = c + k;
+                let proof = if end == chunks { proof_at(i as u32 + 1, 0) } else { proof_at(i as u32, 1 + end as u32) };
+                let bytes = ct.len().min(end * CHUNK) - c * CHUNK;
+                if fixed + 32 * proof.len() + bytes <= max_data {
+                    taken = Some((k, proof, bytes));
+                    break;
+                }
+            }
+            let (k, proof, bytes) = taken.expect("one chunk and its proof fit a stream transaction");
+            out.push(StreamTx { begin: first.then_some((header, tag)), proof, ct: ct[c * CHUNK..c * CHUNK + bytes].to_vec() });
+            c += k;
+            first = false;
+        }
     }
     out
 }

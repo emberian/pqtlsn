@@ -43,10 +43,13 @@ fn u64_at(b: &[u8], at: usize) -> Option<u64> {
 /// The configuration: who may change it, the fee split and the protocol's own fees.
 ///
 /// A fulfilled or unanswered request's fee pays, in order: the opener's fixed reward
-/// ([`config::OPENER_REWARD`], at most the fee), then of the rest [`config::SEATS_BPS`] to the
-/// attesting seats, [`config::BURN_BPS`] burned, [`config::TREASURY_BPS`] to the treasury, and the
-/// remainder to the prover. Burn plus treasury never exceeds [`config::MAX_BURN_PLUS_TREASURY_BPS`],
-/// a constant of the program, so the protocol's cut cannot be raised by configuration.
+/// ([`config::OPENER_REWARD`], at most [`config::MAX_OPENER_REWARD_BPS`] of the fee), then of the
+/// rest [`config::SEATS_BPS`] to the releasing seats, [`config::BURN_BPS`] burned,
+/// [`config::TREASURY_BPS`] to the treasury, and the remainder to the prover. Burn plus treasury
+/// never exceeds [`config::MAX_BURN_PLUS_TREASURY_BPS`], a constant of the program, so the
+/// protocol's cut cannot be raised by configuration. Every one of these is copied into the request
+/// when it is created ([`request::SEATS_BPS`] and on), so a change of configuration never reaches
+/// a request already funded.
 pub mod config {
     pub const MAGIC: [u8; 8] = *b"PQSLCFG2";
     pub const ADMIN: usize = 8; // 32
@@ -63,6 +66,8 @@ pub mod config {
     pub const LEN: usize = 96;
     /// Cap on burn plus treasury, in basis points.
     pub const MAX_BURN_PLUS_TREASURY_BPS: u16 = 2_000;
+    /// Cap on the opener's reward, in basis points of the request's fee.
+    pub const MAX_OPENER_REWARD_BPS: u16 = 1_000;
 }
 
 /// A pinned server: the DNS name together with the SHA-256 of the key its certificate certifies.
@@ -114,9 +119,10 @@ pub mod seats {
     }
 }
 
-/// A request. A seat reads [`request::STATE`], [`request::SUBMITTER`],
-/// [`request::STATEMENT_DIGEST`], [`request::RESP_COMMIT`] and [`request::COMMIT_SLOT`] before
-/// it releases; a consumer reads [`request::STATE`] and the result.
+/// A request. A seat reads [`request::STATE`], [`request::SEAT_SET`], [`request::SUBMITTER`],
+/// [`request::STATEMENT_DIGEST`], [`request::RESP_COMMIT`], [`request::N_RECORDS`] and
+/// [`request::COMMIT_SLOT`] before it releases; a consumer reads [`request::STATE`] and the
+/// result.
 pub mod request {
     pub const MAGIC: [u8; 8] = *b"PQSLREQ1";
 
@@ -124,11 +130,12 @@ pub mod request {
     pub const OPEN: u8 = 0;
     /// A prover posted its bond and is the only key that may commit.
     pub const CLAIMED: u8 = 1;
-    /// The statement and the response commitment are on-chain; seats attest and, once this is
-    /// finalized, release.
+    /// The statement and the response commitment are on-chain; once this is finalized each seat
+    /// posts its release (its share and its signature over both).
     pub const COMMITTED: u8 = 2;
-    /// The traffic secret was revealed and checked; records are being streamed.
-    pub const OPENING: u8 = 3;
+    /// `t` released shares reconstructed the traffic secret the statement commits to; anyone may
+    /// stream the committed records, each transaction checked against the commitment.
+    pub const RELEASED: u8 = 3;
     /// The response opened, framed and matched the query: the result is set.
     pub const FULFILLED: u8 = 4;
     /// The committed records are the server's (every tag verifies), but they do not answer the
@@ -138,19 +145,31 @@ pub mod request {
     /// A committed record does not open under the revealed key, or the committed records stop
     /// before the HTTP message ends: the prover is at fault and forfeits its bond.
     pub const FAULTED: u8 = 6;
-    /// The deadline passed before an outcome, or the claim window passed without a commitment.
-    /// If the commitment had landed and the seats never released (the state was still
-    /// [`COMMITTED`]), the prover did its part: fee to the requester, bond back to the prover.
-    /// Otherwise (no commitment, or released but not opened) both go to the requester.
+    /// No outcome in time. Whose fault is in [`RESULT_CODE`]:
+    /// * [`EXPIRED_UNCOMMITTED`]: the claim window or the deadline passed with no commitment; the
+    ///   prover's: fee and bond to the requester.
+    /// * [`EXPIRED_SEATS_SILENT`]: committed in time, but fewer than `t` seats released by the
+    ///   deadline; the seats': fee to the requester, bond back to the prover, and the seats that
+    ///   did not release in [`SILENT`].
+    /// * [`EXPIRED_UNOPENED`]: released, but the stream did not conclude by the deadline plus
+    ///   [`OPEN_GRACE_SLOTS`]; the prover's, who alone holds the committed ciphertext: fee and
+    ///   bond to the requester.
     pub const EXPIRED: u8 = 7;
+
+    pub const EXPIRED_UNCOMMITTED: u32 = 1;
+    pub const EXPIRED_SEATS_SILENT: u32 = 2;
+    pub const EXPIRED_UNOPENED: u32 = 3;
+
+    /// Slots after the deadline in which a released request may still be streamed to its end.
+    pub const OPEN_GRACE_SLOTS: u64 = 1_500;
 
     pub const STATE: usize = 8; // u8
     pub const BUMP: usize = 9; // u8
     pub const ESCROW_BUMP: usize = 10; // u8
     /// 1: only `Engine::Authenticated` statements; 0: also the two-party asymmetric engine.
     pub const REQUIRE_AUTHENTICATED: usize = 11; // u8
-    /// Bit `k`: seat `k` attested the statement.
-    pub const ATTESTED: usize = 12; // u32
+    /// Bit `k`: seat `k`'s release is on-chain.
+    pub const RELEASED_SEATS: usize = 12; // u32
     pub const NONCE: usize = 16; // u64
     pub const REQUESTER: usize = 24; // 32
     pub const SEAT_SET: usize = 56; // 32
@@ -182,7 +201,8 @@ pub mod request {
     pub const URL_LEN: usize = 400; // u16
     pub const URL: usize = 402; // up to MAX_URL
     pub const MAX_URL: usize = 238;
-    /// The result (valid in [`FULFILLED`]); its error code in [`UNANSWERED`] / [`FAULTED`].
+    /// The result (valid in [`FULFILLED`]); its error code in [`UNANSWERED`] / [`FAULTED`] /
+    /// [`EXPIRED`].
     pub const RESULT_CODE: usize = 640; // u32, 0 on success
     /// JSON type or 0 for a byte range.
     pub const RESULT_KIND: usize = 644; // u8
@@ -194,7 +214,24 @@ pub mod request {
     /// Slots after the claim within which the commitment must land; past it with no commitment
     /// the request expires and the bond goes to the requester.
     pub const CLAIM_WINDOW: usize = 792; // u64
-    pub const HEAD_LEN: usize = 800;
+    /// Bit `k`: seat `k` had not released when the request expired as [`EXPIRED_SEATS_SILENT`].
+    pub const SILENT: usize = 800; // u32
+    /// The fee split and the opener's reward as configured when the request was created.
+    pub const SEATS_BPS: usize = 804; // u16
+    pub const BURN_BPS: usize = 806; // u16
+    pub const TREASURY_BPS: usize = 808; // u16
+    pub const OPENER_REWARD: usize = 816; // u64
+    /// The slot at which the secret was reconstructed.
+    pub const RELEASE_SLOT: usize = 824; // u64
+    /// Who landed the transaction that concluded the stream (paid the opener's reward).
+    pub const FINISHER: usize = 832; // 32
+    /// The treasury token account as configured when the request was created.
+    pub const TREASURY: usize = 864; // 32
+    pub const HEAD_LEN: usize = 896;
+    /// The query the request was created with (`pqtlsn_sol_extract::Query` bytes), right after
+    /// the head: a consumer compares it with the query it asked, so an answer to another question
+    /// is not taken for its own.
+    pub const QUERY: usize = HEAD_LEN;
 }
 
 /// What a consumer program reads from a request account it was handed, after checking the owner is
@@ -203,6 +240,8 @@ pub mod request {
 pub struct Answer<'a> {
     pub server_id: [u8; 32],
     pub template: [u8; 32],
+    /// The account from [`request::QUERY`] on: the query's bytes first.
+    pub query: &'a [u8],
     pub date_unix: u64,
     pub kind: u8,
     pub value: &'a [u8],
@@ -224,6 +263,7 @@ pub fn answer(data: &[u8]) -> Option<Answer<'_>> {
     Some(Answer {
         server_id: arr(data, SERVER_ID)?,
         template: arr(data, TEMPLATE)?,
+        query: data.get(QUERY..)?,
         date_unix: u64_at(data, RESULT_DATE)?,
         kind: *data.get(RESULT_KIND)?,
         value: data.get(RESULT_VALUE..RESULT_VALUE + len.min(128))?,

@@ -246,22 +246,50 @@ pub fn application_stage(cfg: &Config, master: &[Handle]) -> Stage {
     let shape = [n as u8, seats as u8, t as u8];
     id_parts.push(&suite_id);
     id_parts.push(&shape);
+    // No pad under chain-ordered release: another circuit, another id.
+    if prover_pad_len(cfg) == 0 {
+        id_parts.push(b"chain-ordered");
+    }
     if let Some(c) = committee.as_ref() {
         id_parts.push(c);
     }
     Stage { id: stage_id("application", &id_parts), circuit: b.finish(), carried: master.to_vec(), outputs, keep }
 }
 
+/// Bytes of the prover's pad input to the application stage ([`sats_release`]): the hash length,
+/// or none under chain-ordered release, where the pad is the constant zero.
+#[must_use]
+pub(crate) fn prover_pad_len(cfg: &Config) -> usize {
+    if cfg.release == crate::quorum::ReleaseOrder::ChainOrdered {
+        0
+    } else {
+        cfg.suite.hash().out_len()
+    }
+}
+
 /// The release outputs of an application stage: `SATS_0 xor pad` as Shamir shares (outputs
 /// `0 .. seats`: a computing seat's share privately, an outer seat's under its pad), and the
 /// commitment to `SATS_0` to every party (output `seats`). Declares, in order, the prover's pad,
 /// the seats' coefficient inputs, and the outer seats' pad pieces.
+///
+/// Under chain-ordered release there is no pad (the prover's is the constant zero): the seats
+/// share `SATS_0` itself, so `t` shares posted on-chain give the secret to the program with nothing
+/// from the prover, and a reconstruction that fails the commitment is only ever the seats' doing.
+/// A pad the prover had to post would let it post a wrong one, read the answer from the public
+/// shares with its true pad, and leave the chain unable to tell whose fault the failure was. After
+/// the commitment the pad would be public anyway; before it only `t` colluding seats could peek,
+/// and `t` colluding seats can forge.
 pub(crate) fn sats_release(b: &mut Builder, cfg: &Config, sats: &[Bit], commitment: &[Bit]) -> Vec<Output> {
     let n = cfg.computing();
     let hl = cfg.suite.hash().out_len();
     let (seats, t) = (cfg.mode.seats(), cfg.mode.threshold());
-    let pad = b.inputs(0, 8 * hl);
-    let q = b.xor_many(sats, &pad);
+    let q = match prover_pad_len(cfg) {
+        0 => sats.to_vec(),
+        len => {
+            let pad = b.inputs(0, 8 * len);
+            b.xor_many(sats, &pad)
+        }
+    };
     // Every seat contributes to every coefficient: unknown unless all seats collude.
     let coeffs: Vec<Bits> = (1..t)
         .map(|_| {

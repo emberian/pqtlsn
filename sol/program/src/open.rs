@@ -11,9 +11,11 @@
 //! 4. at the record's end the tag decides whether anything counts, and the content type decides
 //!    which of the three speculative states is kept.
 //!
-//! After the last committed record the stream's commitment must equal the one the submitter posted
-//! before the key was released; a stream that does not (a wrong or griefing opener) is reset to
-//! record 0, never concluded. Only a matching stream concludes, and then:
+//! Every transaction's stream, completed by the Merkle proof it carries
+//! ([`OpenState::matches`]), must give the commitment the submitter posted before the key was
+//! released, so a wrong chunk fails its transaction and nothing a streamer sends can undo
+//! progress: anyone may stream, with no lock. The stream concludes after the last committed
+//! record, and then:
 //! * a record that fails its tag, or committed records that stop before the HTTP message ends, are
 //!   the submitter's fault ([`Outcome::Faulted`]): the first is not the server's record, the
 //!   second is the submitter cutting the server's answer short;
@@ -61,6 +63,8 @@ pub enum StreamError {
     BadHeader,
     /// Ciphertext not in whole 64-byte chunks (except at a record's end) or past its end.
     ChunkLength,
+    /// The stream with its proof does not give the committed records.
+    Commitment,
 }
 
 /// Handshake messages across records: header bytes seen and body bytes still owed.
@@ -123,7 +127,7 @@ impl Framer {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct OpenState {
-    /// The secret as revealed (the stream restarts from it).
+    /// The secret as reconstructed from the seats' shares (`SATS_0`).
     pub secret0: [u8; 32],
     /// The current server application traffic secret (advanced by `KeyUpdate`).
     pub secret: [u8; 32],
@@ -158,6 +162,15 @@ pub struct OpenState {
 /// [`RecordStream::BYTES`] rounded up to 8.
 pub const STREAM_BYTES: usize = (RecordStream::BYTES + 7) & !7;
 
+/// The commitment a stream is checked against, as the submitter posted it: the session, the
+/// number of records and their commitment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Committed {
+    pub sid: [u8; 32],
+    pub n_records: u32,
+    pub resp_commit: [u8; 32],
+}
+
 /// What a concluded stream says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
@@ -171,13 +184,11 @@ pub enum Outcome {
 pub enum Progress {
     /// More records to come.
     More,
-    /// The stream did not match the commitment and was reset to record 0.
-    Reset,
     Done(Outcome),
 }
 
 impl OpenState {
-    /// The state right after the secret was revealed (and checked against the statement).
+    /// The state right after the secret was reconstructed (and checked against the statement).
     pub fn reveal<S: Sha256>(&mut self, sha: &S, query: &Query, secret: &[u8; 32]) {
         let (key, iv) = hkdf::traffic_key_iv(sha, secret);
         self.secret0 = *secret;
@@ -204,15 +215,37 @@ impl OpenState {
         self.ext_spec = self.ext;
     }
 
-    /// The secret the stream was revealed under.
+    /// A copy of the open state stored at the start of `b` (a request account from
+    /// [`crate::tail::OPEN`]), for a client.
     #[must_use]
-    pub fn secret_at_reveal(&self) -> [u8; 32] {
-        self.secret0
+    pub fn read(b: &[u8]) -> Option<Self> {
+        if b.len() < core::mem::size_of::<Self>() {
+            return None;
+        }
+        // SAFETY: the length is checked, the read is unaligned, and every field is an integer or an
+        // array of integers, so every bit pattern is a value.
+        Some(unsafe { core::ptr::read_unaligned(b.as_ptr().cast::<Self>()) })
+    }
+
+    /// Where the stream stands: records completed, and the next chunk of the open record if one
+    /// is open.
+    #[must_use]
+    pub fn position(&self) -> (u32, Option<u32>) {
+        let rs = self.stream();
+        (rs.records(), rs.open().then(|| rs.next_chunk()))
+    }
+
+    /// Whether the records streamed so far, completed by `proof` (the roots right of them,
+    /// [`RecordStream::proof`]), are the committed ones: [`RecordStream::commitment_with`] equal to
+    /// `resp_commit`, with the whole proof used.
+    #[must_use]
+    pub fn matches<K: Keccak>(&self, h: &K, c: &Committed, mut proof: &[[u8; 32]]) -> bool {
+        self.stream().commitment_with(h, RESPONSE_DOMAIN, &c.sid, c.n_records, &mut proof) == Some(c.resp_commit) && proof.is_empty()
     }
 
     fn stream(&self) -> RecordStream {
         // Always written by `reveal` or `save_stream`: the read cannot fail on our own bytes.
-        RecordStream::read(&self.stream[..RecordStream::BYTES]).unwrap_or(RecordStream::new())
+        RecordStream::read(&self.stream[..RecordStream::BYTES]).unwrap_or_default()
     }
 
     fn save_stream(&mut self, rs: &RecordStream) {
@@ -345,16 +378,9 @@ impl OpenState {
 
     /// Ciphertext of the open record: whole 64-byte chunks, the last of a record possibly
     /// shorter. Concludes when the last committed record ends.
-    pub fn ciphertext<K: Keccak, S: Sha256>(
-        &mut self,
-        h: &K,
-        sha: &S,
-        query: &Query,
-        sid: &[u8; 32],
-        n_records: u32,
-        resp_commit: &[u8; 32],
-        ct: &[u8],
-    ) -> Result<Progress, StreamError> {
+    pub fn ciphertext<K: Keccak, S: Sha256>(&mut self, h: &K, sha: &S, query: &Query, c: &Committed, ct: &[u8]) -> Result<Progress, StreamError> {
+        let Committed { sid, n_records, resp_commit } = c;
+        let (sid, n_records, resp_commit) = (sid, *n_records, resp_commit);
         let mut rs = self.stream();
         // Validate the chunking before touching anything.
         {
@@ -362,7 +388,7 @@ impl OpenState {
                 return Err(StreamError::OutOfOrder);
             }
             let remaining = rs.remaining() as usize;
-            if ct.len() > remaining || (ct.len() < remaining && ct.len() % 64 != 0) {
+            if ct.len() > remaining || (ct.len() < remaining && !ct.len().is_multiple_of(64)) {
                 return Err(StreamError::ChunkLength);
             }
         }
@@ -394,7 +420,7 @@ impl OpenState {
         }
         match rs.finish(h, RESPONSE_DOMAIN, sid) {
             Some(r) if r == *resp_commit => {}
-            _ => return Ok(Progress::Reset),
+            _ => return Err(StreamError::Commitment),
         }
         Ok(Progress::Done(self.conclude(query)))
     }

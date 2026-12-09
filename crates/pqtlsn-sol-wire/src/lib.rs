@@ -14,6 +14,7 @@
 //!   in one pass from record 0 with a fixed-size frontier.
 //! * [`statement`]: the fixed-width statement the seats sign (ML-DSA-87 over its bytes for
 //!   verifiers off-chain, Jorts Everyday80 over its Keccak-256 digest for the program).
+//! * [`release`]: what a seat signs to release its share, and the reconstruction from `t` shares.
 //! * [`slots`]: reading the `SlotHashes` sysvar, which dates a session after its request's claim.
 //! * [`jorts`]: the Everyday80 one-time-signature-under-a-Merkle-tree verifier.
 
@@ -25,6 +26,7 @@ pub mod ix;
 pub mod jorts;
 pub mod merkle;
 pub mod records;
+pub mod release;
 pub mod slots;
 pub mod statement;
 

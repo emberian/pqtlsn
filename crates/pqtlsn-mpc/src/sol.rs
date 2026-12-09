@@ -1,23 +1,21 @@
-//! The prover's side of sol-pqtlsn: the session directory the sol-pqtlsn client
-//! (`sol/client`, `pqtlsn-sol`) reads to build and submit the program's transactions.
+//! sol-pqtlsn's files for the client in another process (`sol/client`, `pqtlsn-sol`), which
+//! builds and submits the program's transactions.
 //!
-//! One directory per session, written in two steps:
+//! * The prover's session directory, written at the commitment, during the session
+//!   ([`FileCommitter`]): [`STATEMENT_FILE`], the statement `H_C` the seats will sign, and
+//!   [`RECORDS_FILE`], the response records as received (`header || ciphertext || tag` each,
+//!   concatenated). The client posts `Commit { H_C, R, n_records }` from them (`pqtlsn-sol commit
+//!   --session DIR --finalized`) and, once the seats have released, streams the records
+//!   (`pqtlsn-sol open --session DIR`).
+//! * A seat's release file ([`FileReleaser`]): `seat || share || signature`, which the seat posts
+//!   itself (`pqtlsn-sol release --file F`); the prover never holds a release the chain has not
+//!   seen.
 //!
-//! * at the commitment, during the session ([`FileCommitter`]): [`STATEMENT_FILE`], the 434-byte
-//!   statement `H_C` the seats will sign, and [`RECORDS_FILE`], the response records as received
-//!   (`header || ciphertext || tag` each, concatenated). The client posts `Commit { H_C, R,
-//!   n_records }` from them (`pqtlsn-sol commit --session DIR --finalized`); the seats sign and
-//!   release only once that is finalized;
-//! * after the release ([`write_release`]): `seat-<k>.sig`, the Jorts Everyday80 signature of seat
-//!   `k` (0-based, the program's seat index) over the statement digest, for `pqtlsn-sol attest`,
-//!   and [`SATS_FILE`], the released server traffic secret, for `pqtlsn-sol open` (`Reveal`, then
-//!   `Stream` from record 0).
-//!
-//! [`write_session`] writes all of it from a receipt that discloses the secret.
+//! [`write_session`] writes the prover's directory from a chain-ordered receipt.
 
-use crate::chain::{wait_committed, ChainView, Committer};
+use crate::chain::{wait_committed, ChainView, Committer, Releaser};
 use crate::error::{MpcError, Result};
-use crate::quorum::{signed_part, statement_digest, ReleaseOrder, SeatSignature, SignedMessage};
+use crate::quorum::{signed_part, statement_digest, ReleaseOrder, SignedMessage};
 use crate::receipt::Receipt;
 use pqtlsn_sol_wire::jorts::SIG_LEN;
 use pqtlsn_sol_wire::statement::STATEMENT_LEN;
@@ -27,12 +25,11 @@ use std::time::Duration;
 
 pub const STATEMENT_FILE: &str = "statement.bin";
 pub const RECORDS_FILE: &str = "resp_records.bin";
-pub const SATS_FILE: &str = "sats.bin";
 
-/// The file of seat `k`'s Jorts signature.
+/// The file of seat `k`'s release.
 #[must_use]
-pub fn seat_file(k: usize) -> String {
-    format!("seat-{k}.sig")
+pub fn release_file(k: usize) -> String {
+    format!("release-{k}.bin")
 }
 
 /// Write `bytes` to `dir/name` whole or not at all (a reader polling the directory never sees half
@@ -54,29 +51,45 @@ pub fn write_commit(dir: &Path, statement: &[u8; STATEMENT_LEN], records: &[Vec<
     Ok(vec![put(dir, STATEMENT_FILE, statement)?, put(dir, RECORDS_FILE, &records.concat())?])
 }
 
-/// The release's files: each seat's Jorts signature that the prover checked (a seat without a
-/// Jorts key, or whose signature failed, has none), and the secret if it is a 32-byte one (the
-/// program opens the SHA-256 suites).
-pub fn write_release(dir: &Path, signatures: &[SeatSignature], sats: &[u8]) -> Result<Vec<PathBuf>> {
-    let sats: &[u8; 32] = sats.try_into().map_err(|_| MpcError::Refused("the program opens 32-byte traffic secrets (SHA-256 suites) only"))?;
-    let mut out = Vec::new();
-    for s in signatures.iter().filter(|s| s.jorts.len() == SIG_LEN) {
-        out.push(put(dir, &seat_file(s.seat), &s.jorts)?);
-    }
-    out.push(put(dir, SATS_FILE, sats)?);
-    Ok(out)
-}
-
-/// The whole session directory from a chain-ordered receipt that discloses the secret.
+/// The prover's session directory from a chain-ordered receipt.
 pub fn write_session(dir: &Path, receipt: &Receipt) -> Result<Vec<PathBuf>> {
     let m = SignedMessage::parse(&receipt.signed_message)?;
     if m.statement.release != ReleaseOrder::ChainOrdered {
         return Err(MpcError::Refused("the receipt is not for chain-ordered release"));
     }
-    let sats = receipt.disclosed_sats.as_deref().ok_or(MpcError::Refused("the receipt does not disclose the traffic secret"))?;
-    let mut out = write_commit(dir, signed_part(&receipt.signed_message).expect("parsed"), &receipt.response_records)?;
-    out.extend(write_release(dir, &receipt.signatures, sats)?);
-    Ok(out)
+    write_commit(dir, signed_part(&receipt.signed_message).expect("parsed"), &receipt.response_records)
+}
+
+/// A seat's [`Releaser`] for a client in another process: it writes the release into
+/// `dir/release-<seat>.bin` (`seat || share (32) || signature (868)`) and runs `cmd` (`sh -c`,
+/// with `PQTLSN_SOL_RELEASE` set to that file and `PQTLSN_SOL_REQUEST` to the request account in
+/// base58; for example `pqtlsn-sol release --request "$PQTLSN_SOL_REQUEST" --file
+/// "$PQTLSN_SOL_RELEASE" ...`), which returns once the transaction is confirmed.
+pub struct FileReleaser {
+    pub dir: PathBuf,
+    pub cmd: String,
+}
+
+impl Releaser for FileReleaser {
+    fn release(&self, request: &[u8; 32], seat: u8, share: &[u8; 32], sig: &[u8]) -> Result<()> {
+        if sig.len() != SIG_LEN {
+            return Err(MpcError::Malformed("release signature"));
+        }
+        let file = put(&self.dir, &release_file(usize::from(seat)), &[&[seat][..], share, sig].concat())?;
+        let ok = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&self.cmd)
+            .env("PQTLSN_SOL_RELEASE", &file)
+            .env("PQTLSN_SOL_REQUEST", crate::chain::base58(request))
+            .status()
+            .map_err(|_| MpcError::Protocol("the release command did not start"))?
+            .success();
+        if ok {
+            Ok(())
+        } else {
+            Err(MpcError::Refused("the release command failed"))
+        }
+    }
 }
 
 /// The prover's [`Committer`] for a client in another process: it writes the commitment's files

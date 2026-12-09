@@ -157,7 +157,8 @@ pub fn ms_stage(cfg: &Config, secrets_and_iv2_d: &[Handle]) -> Stage {
 /// Stage A1: from `IV2(MS)` and [`a1_digests`]: `SATS_0 xor pad` as Shamir shares (outputs
 /// `0 .. seats`), the `SATS_0` commitment (output `seats`), `IV1(CATS_0)` (output `seats + 1`), the
 /// seats-disagree flag (output `seats + 2`); keeps `CATS_0 ‖ IV2(CATS_0)`. Inputs after the
-/// digests: the prover's pad, then the seats' Shamir coefficients, as the application stage.
+/// digests: the prover's pad (none under chain-ordered release), then the seats' Shamir
+/// coefficients, as the application stage.
 #[must_use]
 pub fn a1_stage(cfg: &Config, iv2_ms: &[Handle]) -> Stage {
     let n = cfg.computing();
@@ -168,7 +169,9 @@ pub fn a1_stage(cfg: &Config, iv2_ms: &[Handle]) -> Stage {
     outputs.extend(agree);
     let mut keep = cats.to_vec();
     keep.extend_from_slice(iv2);
-    Stage { id: id("ks-a1", cfg, &[]), circuit: b.finish(), carried: iv2_ms.to_vec(), outputs, keep }
+    // No pad under chain-ordered release (`sats_release`): another circuit, another id.
+    let extra: &[u8] = if crate::session::prover_pad_len(cfg) == 0 { b"chain-ordered" } else { &[] };
+    Stage { id: id("ks-a1", cfg, extra), circuit: b.finish(), carried: iv2_ms.to_vec(), outputs, keep }
 }
 
 /// Stage A2: from `IV2(CATS_0)` and [`a2_digests`]: keeps the client write `key ‖ iv`; the

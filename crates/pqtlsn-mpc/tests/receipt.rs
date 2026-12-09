@@ -99,6 +99,9 @@ fn a_receipt_round_trips_and_verifies() {
     // Pinning: all keys pinned verifies; one missing does not.
     r.verify_pinned(&v.seat_key_digests).unwrap();
     assert!(r.verify_pinned(&v.seat_key_digests[..2]).is_err());
+    let mut swapped = v.seat_key_digests.clone();
+    swapped.swap(0, 1);
+    assert!(r.verify_pinned(&swapped).is_err(), "pins are seat by seat");
     // Undisclosed: verifies, says nothing about the plaintext or the end.
     let (u, _) = receipt(&n, Engine::Asymmetric, false);
     let v = u.verify().unwrap();
@@ -131,6 +134,14 @@ fn every_check_refuses_a_receipt_that_violates_it() {
         r.seat_keys.pop();
     })));
     assert!(refused(&mutate(&|r| r.seat_keys[0] = r.seat_keys[1].clone())));
+    // review-2 G2: one seat's key under every index, its one signature under two of them.
+    let one_seat = mutate(&|r| {
+        r.seat_keys = vec![r.seat_keys[0].clone(); 3];
+        r.signatures = vec![r.signatures[0].clone(), SeatSignature { seat: 1, ..r.signatures[0].clone() }];
+    });
+    assert!(refused(&one_seat));
+    let digests = good.verify().unwrap().seat_key_digests;
+    assert!(one_seat.verify_pinned(&digests).is_err(), "with every real key pinned");
     // The signed message: any byte (here the engine and the statement's time) breaks it.
     assert!(refused(&mutate(&|r| r.signed_message[36] = Engine::Asymmetric.id())));
     // Relabelled to the split-hybrid key exchange (or from it): the signatures no longer verify.
@@ -182,4 +193,37 @@ fn a_slow_split_flight_is_read_to_its_finished() {
     assert_eq!(n.response_plaintext, RESPONSE);
     let (r, _) = receipt(&n, Engine::Authenticated, true);
     r.verify().unwrap();
+}
+
+/// review-2 G1: a chain-ordered statement names no response, so the carried records are bound only
+/// by the request account's commitment. Without it the receipt verifies but opens nothing; with it
+/// the honest records open and records sealed under the disclosed secret by anyone else are
+/// refused.
+#[test]
+fn a_chain_ordered_receipt_opens_only_records_bound_by_the_chains_commitment() {
+    use pqtlsn_mpc::quorum::{response_commitment, ReleaseOrder};
+    let mut n = session(ServerFault::None);
+    n.statement.release = ReleaseOrder::ChainOrdered;
+    n.statement.resp_ciphertext_commit = [0; 32];
+    let (r, _) = receipt(&n, Engine::Authenticated, true);
+    let honest = response_commitment(&pqtlsn_mpc::clear::CLEAR_SID, &r.response_records).unwrap();
+    let v = r.verify().unwrap();
+    assert!(!v.response_bound && v.response_plaintext.is_none(), "unbound: nothing opened");
+    let v = r.verify_with(Some(honest)).unwrap();
+    assert!(v.response_bound);
+    assert!(v.response_plaintext.unwrap().ends_with(RESPONSE.split(|b| *b == b'\n').next_back().unwrap()));
+    // Records anyone holding the secret seals: refused against the chain's commitment, opened by
+    // nothing without it.
+    let sats = r.disclosed_sats.clone().unwrap();
+    let (key, iv) = pqtlsn_crypto::tls13::traffic_keys(pqtlsn_crypto::kdf::HashAlg::Sha256, &sats, 32);
+    let mut inner = b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nforged".to_vec();
+    inner.push(23);
+    let header = pqtlsn_crypto::tls13::record_aad(inner.len() + 16);
+    let mut rec = header.to_vec();
+    rec.extend(pqtlsn_crypto::aead::chacha20_poly1305_seal(&key.try_into().unwrap(), &pqtlsn_crypto::tls13::record_nonce(&iv, 0), &header, &inner));
+    let mut forged = r.clone();
+    forged.response_records = vec![rec];
+    assert!(forged.verify_with(Some(honest)).is_err(), "not the committed records");
+    let v = forged.verify().unwrap();
+    assert!(!v.response_bound && v.response_plaintext.is_none(), "the forged plaintext is never returned");
 }

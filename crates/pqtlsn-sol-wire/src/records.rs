@@ -170,6 +170,91 @@ impl RecordStream {
         (!self.open()).then(|| h.hashv(&[domain, sid, &self.records.count().to_le_bytes(), &self.records.root(h)]))
     }
 
+    /// The commitment the whole stream would have, from what was streamed so far and `proof`
+    /// ([`RecordStream::proof`]): the open record's tree completed by the roots right of its pushed
+    /// leaves, then the tree over `n_records` records completed the same way. Equal to the
+    /// commitment posted before the key was released only if every leaf streamed so far is the
+    /// committed one, so a stream is checked at every transaction, not only at its end. `proof` is
+    /// left holding what was not needed; `None` for a short proof or more records than `n_records`.
+    #[must_use]
+    pub fn commitment_with<H: Keccak>(&self, h: &H, domain: &[u8], sid: &[u8; 32], n_records: u32, proof: &mut &[[u8; 32]]) -> Option<[u8; 32]> {
+        let mut records = self.records;
+        if self.open() {
+            let total = self.record.count() + self.remaining.div_ceil(CHUNK as u32);
+            let root = self.record.root_with(h, total, proof)?;
+            if !records.push(h, root) {
+                return None;
+            }
+        }
+        let root = records.root_with(h, n_records, proof)?;
+        Some(h.hashv(&[domain, sid, &n_records.to_le_bytes(), &root]))
+    }
+
+    /// The proof [`RecordStream::commitment_with`] takes after a stream of `records` (whole
+    /// protected records, in order) has reached record `record`, leaf `leaf` of it (`leaf` leaves of
+    /// that record pushed: the header-and-tag leaf and `leaf - 1` chunks; `0` when no record is
+    /// open, `record` then being the number of records completed). Host side: it hashes the
+    /// records right of the position again for every element, which is fine for a client.
+    pub fn proof<H: Keccak>(h: &H, records: &[&[u8]], record: u32, leaf: u32, mut emit: impl FnMut([u8; 32])) -> Result<(), StreamError> {
+        let leaves_of = |i: u32, lo: u32, hi: u32| -> Result<[u8; 32], StreamError> {
+            let (header, ct, tag) = split(records.get(i as usize).ok_or(StreamError::OutOfOrder)?).ok_or(StreamError::BadHeader)?;
+            let mut f = Frontier::<RECORD_DEPTH>::new();
+            for j in lo..hi {
+                let l = if j == 0 {
+                    header_leaf(h, i, &header, &tag)
+                } else {
+                    chunk_leaf(h, i, j - 1, ct.chunks(CHUNK).nth(j as usize - 1).ok_or(StreamError::ChunkLength)?)
+                };
+                if !f.push(h, l) {
+                    return Err(StreamError::TooMany);
+                }
+            }
+            Ok(f.root(h))
+        };
+        let record_leaves = |i: u32| -> Result<u32, StreamError> {
+            let (_, ct, _) = split(records.get(i as usize).ok_or(StreamError::OutOfOrder)?).ok_or(StreamError::BadHeader)?;
+            Ok(1 + ct.len().div_ceil(CHUNK) as u32)
+        };
+        let n = u32::try_from(records.len()).map_err(|_| StreamError::TooMany)?;
+        let mut err = Ok(());
+        let mut done = record;
+        if leaf > 0 {
+            let total = record_leaves(record)?;
+            crate::merkle::right_proof(
+                leaf,
+                total,
+                |lo, hi| {
+                    leaves_of(record, lo, hi).unwrap_or_else(|e| {
+                        err = Err(e);
+                        [0; 32]
+                    })
+                },
+                &mut emit,
+            );
+            done += 1;
+        }
+        err?;
+        let mut err = Ok(());
+        crate::merkle::right_proof(
+            done,
+            n,
+            |lo, hi| {
+                let mut f = Frontier::<RECORDS_DEPTH>::new();
+                for i in lo..hi {
+                    match record_leaves(i).and_then(|t| leaves_of(i, 0, t)) {
+                        Ok(r) => {
+                            let _ = f.push(h, r);
+                        }
+                        Err(e) => err = Err(e),
+                    }
+                }
+                f.root(h)
+            },
+            &mut emit,
+        );
+        err
+    }
+
     /// Length of [`RecordStream::write`].
     pub const BYTES: usize = Frontier::<RECORDS_DEPTH>::BYTES + Frontier::<RECORD_DEPTH>::BYTES + 8;
 
@@ -257,6 +342,49 @@ mod tests {
         a2.copy_from_slice(a);
         a2[100] ^= 1;
         assert_ne!(c, commitment(&H, RESPONSE_DOMAIN, &[0; 32], [&a2[..], b]).unwrap());
+    }
+
+    #[test]
+    fn every_prefix_of_a_stream_checks_against_the_commitment_with_its_proof() {
+        let (a, b, c) = (rec(16 + 200, 1), rec(16 + 64, 2), rec(16 + 130, 3));
+        let recs: [&[u8]; 3] = [&a[..5 + 216], &b[..5 + 80], &c[..5 + 146]];
+        let sid = [4; 32];
+        let want = commitment(&H, RESPONSE_DOMAIN, &sid, recs).unwrap();
+        let check = |s: &RecordStream, i: u32, leaf: u32| {
+            let mut proof = [[0u8; 32]; 32];
+            let mut len = 0;
+            RecordStream::proof(&H, &recs, i, leaf, |x| {
+                proof[len] = x;
+                len += 1;
+            })
+            .unwrap();
+            let mut p = &proof[..len];
+            assert_eq!(s.commitment_with(&H, RESPONSE_DOMAIN, &sid, 3, &mut p), Some(want), "record {i} leaf {leaf}");
+            assert!(p.is_empty());
+            (proof, len)
+        };
+        let mut s = RecordStream::new();
+        check(&s, 0, 0);
+        for (i, r) in recs.iter().enumerate() {
+            let (hd, ct, tag) = split(r).unwrap();
+            s.begin(&H, &hd, &tag).unwrap();
+            check(&s, i as u32, 1);
+            for (j, ch) in ct.chunks(64).enumerate() {
+                // A wrong chunk in place of the right one never checks, whatever proof comes with it.
+                let mut forged = s;
+                let mut bad = [0u8; 64];
+                bad[..ch.len()].copy_from_slice(ch);
+                bad[0] ^= 1;
+                forged.chunk(&H, &bad[..ch.len()]).unwrap();
+                s.chunk(&H, ch).unwrap();
+                let (proof, len) = check(&s, if s.open() { i as u32 } else { i as u32 + 1 }, if s.open() { j as u32 + 2 } else { 0 });
+                let mut p = &proof[..len];
+                assert_ne!(forged.commitment_with(&H, RESPONSE_DOMAIN, &sid, 3, &mut p), Some(want));
+            }
+        }
+        // Too few records committed for the stream.
+        let mut p: &[[u8; 32]] = &[];
+        assert_eq!(s.commitment_with(&H, RESPONSE_DOMAIN, &sid, 2, &mut p), None);
     }
 
     #[test]

@@ -106,6 +106,81 @@ impl<const D: usize> Frontier<D> {
     }
 }
 
+/// The largest power of two strictly below `n` (`n >= 2`): where `MTH` splits `n` leaves.
+#[must_use]
+const fn split(n: u32) -> u32 {
+    1 << (31 - (n - 1).leading_zeros())
+}
+
+impl<const D: usize> Frontier<D> {
+    /// `MTH` of `total` leaves of which the first [`Frontier::count`] are the ones pushed here and
+    /// the rest are given by `proof`: the roots of the subtrees right of the pushed leaves, left to
+    /// right, as [`right_proof`] lists them. Taken from the front of `proof`, which is left holding
+    /// what was not needed. `None` for more pushed leaves than `total`, an empty tree, or a short
+    /// proof.
+    ///
+    /// Streaming a tree leaf by leaf, this checks every leaf as it arrives against a root fixed
+    /// beforehand: whatever leaves are pushed, only the right ones give that root (the hash being
+    /// collision resistant), whatever right-hand roots come with them. The root does not bind
+    /// `total` (three leaves, and four whose last subtree is the third leaf, have one root): the
+    /// caller takes it from bytes the root commits to otherwise.
+    #[must_use]
+    pub fn root_with<H: Keccak>(&self, h: &H, total: u32, proof: &mut &[[u8; 32]]) -> Option<[u8; 32]> {
+        if total == 0 || self.count > total {
+            return None;
+        }
+        if self.count == total {
+            return Some(self.root(h));
+        }
+        self.sub(h, total, self.count, proof)
+    }
+
+    /// `MTH` of the `n` leaves from some aligned offset, of which the first `c < n` are pushed
+    /// here: the subtree split by `MTH` either has its left half wholly pushed (a frontier slot:
+    /// `c`'s highest bit is that half's size, since `c < n <= 2k`) or its right half wholly
+    /// unpushed (a proof element).
+    fn sub<H: Keccak>(&self, h: &H, n: u32, c: u32, proof: &mut &[[u8; 32]]) -> Option<[u8; 32]> {
+        if c == 0 {
+            let (first, rest) = proof.split_first()?;
+            *proof = rest;
+            return Some(*first);
+        }
+        let k = split(n);
+        let (left, right) = if c >= k {
+            let left = *self.slot.get(k.trailing_zeros() as usize)?;
+            (left, self.sub(h, n - k, c - k, proof)?)
+        } else {
+            let left = self.sub(h, k, c, proof)?;
+            let (first, rest) = proof.split_first()?;
+            *proof = rest;
+            (left, *first)
+        };
+        Some(node(h, &left, &right))
+    }
+}
+
+/// The proof [`Frontier::root_with`] takes for a tree of `total` leaves of which `count` were
+/// pushed: `emit` is called with `mth(lo, hi)`, the `MTH` of leaves `lo..hi`, for each subtree
+/// right of the pushed leaves, left to right. Nothing is emitted when `count >= total`.
+pub fn right_proof(count: u32, total: u32, mut mth: impl FnMut(u32, u32) -> [u8; 32], mut emit: impl FnMut([u8; 32])) {
+    fn go(lo: u32, n: u32, c: u32, mth: &mut impl FnMut(u32, u32) -> [u8; 32], emit: &mut impl FnMut([u8; 32])) {
+        if c == 0 {
+            emit(mth(lo, lo + n));
+            return;
+        }
+        let k = split(n);
+        if c >= k {
+            go(lo + k, n - k, c - k, mth, emit);
+        } else {
+            go(lo, k, c, mth, emit);
+            emit(mth(lo + k, lo + n));
+        }
+    }
+    if count < total {
+        go(0, total, count, &mut mth, &mut emit);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -141,6 +216,49 @@ mod tests {
             assert!(g.push(&H, l));
         }
         assert_ne!(g.root(&H), mth(&leaves[..2]));
+    }
+
+    #[test]
+    fn a_frontier_with_its_right_proof_is_mth_and_nothing_else_is() {
+        let leaves: [[u8; 32]; 21] = core::array::from_fn(|i| [i as u8 + 1; 32]);
+        for total in 1..=leaves.len() as u32 {
+            let want = mth(&leaves[..total as usize]);
+            let mut f = Frontier::<8>::new();
+            for count in 1..=total {
+                assert!(f.push(&H, leaves[count as usize - 1]));
+                let mut proof = [[0u8; 32]; 8];
+                let mut len = 0;
+                right_proof(
+                    count,
+                    total,
+                    |lo, hi| mth(&leaves[lo as usize..hi as usize]),
+                    |x| {
+                        proof[len] = x;
+                        len += 1;
+                    },
+                );
+                let mut p = &proof[..len];
+                assert_eq!(f.root_with(&H, total, &mut p), Some(want), "{count} of {total}");
+                assert!(p.is_empty(), "the whole proof is used");
+                // A short proof, a wrong element, a wrong pushed leaf: never `want`.
+                if len > 0 {
+                    let mut short = &proof[..len - 1];
+                    assert_ne!(f.root_with(&H, total, &mut short), Some(want));
+                    let mut bad = proof;
+                    bad[len - 1][0] ^= 1;
+                    let mut b = &bad[..len];
+                    assert_ne!(f.root_with(&H, total, &mut b), Some(want));
+                }
+                // (The root does not bind `total`: three leaves and four whose last subtree is the
+                // third leaf have one root. Callers fix the total by other committed bytes.)
+                let mut g = f;
+                g.slot[count.trailing_zeros() as usize][0] ^= 1;
+                let mut p = &proof[..len];
+                assert_ne!(g.root_with(&H, total, &mut p), Some(want));
+            }
+            let mut p: &[[u8; 32]] = &[];
+            assert_eq!(f.root_with(&H, total - 1, &mut p), None, "more pushed than the total");
+        }
     }
 
     #[test]

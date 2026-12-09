@@ -10,6 +10,24 @@
 
 pub mod open;
 
+/// The request account past its head (`pqtlsn_sol_wire::account::request::HEAD_LEN`): the
+/// program's own state, laid out here for clients that resume a stream.
+pub mod tail {
+    use crate::open::OpenState;
+    use pqtlsn_sol_extract::Query;
+    use pqtlsn_sol_wire::account::{request as rq, seats as st};
+    use pqtlsn_sol_wire::release::SHARE_LEN;
+
+    pub const QUERY: usize = rq::QUERY;
+    pub const QUERY_SPACE: usize = (core::mem::size_of::<Query>() + 7) & !7;
+    /// Seat `k`'s released share at `SHARES + 32 k` (valid where bit `k` of `RELEASED_SEATS` is set).
+    pub const SHARES: usize = QUERY + QUERY_SPACE; // 16 x 32
+    pub const CLAIM_UNIX: usize = SHARES + st::MAX * SHARE_LEN; // i64
+    pub const OPEN: usize = CLAIM_UNIX + 8;
+    pub const LEN: usize = OPEN + core::mem::size_of::<OpenState>();
+    const _: () = assert!(QUERY.is_multiple_of(8) && OPEN.is_multiple_of(8) && core::mem::align_of::<OpenState>() <= 8);
+}
+
 #[cfg(target_os = "solana")]
 pub mod chain;
 #[cfg(target_os = "solana")]

@@ -66,12 +66,13 @@ impl Default for SignerPolicy {
     }
 }
 
-/// The signing key with its policy and journal, and the seat's Jorts key if it has one.
+/// The signing key with its policy and journal, and the seat's Jorts key, with the chain it reads,
+/// if it has one.
 pub struct Signer {
     key: mldsa::SigningKey,
     policy: SignerPolicy,
     state: Mutex<SignerState>,
-    jorts: Option<crate::identity::JortsSeat>,
+    jorts: Option<(crate::identity::JortsSeat, std::sync::Arc<dyn crate::chain::ChainView>)>,
 }
 
 struct SignerState {
@@ -109,15 +110,18 @@ impl Signer {
         let file = match journal {
             None => None,
             Some(p) => {
-                if let Ok(text) = std::fs::read_to_string(p) {
-                    for line in text.lines() {
-                        let f: Vec<&str> = line.split(' ').collect();
-                        if let [_, "statement", sid, digest] = f[..] {
-                            if let (Some(s), Some(d)) = (unhex32(sid), unhex32(digest)) {
-                                signed.insert(s, d);
-                            }
-                        }
-                    }
+                // Only a missing journal is an empty one; one this signer cannot read entirely is an
+                // error, never a licence to sign a session again.
+                let bad = || std::io::Error::new(std::io::ErrorKind::InvalidData, "signer journal");
+                let text = match std::fs::read_to_string(p) {
+                    Ok(t) => t,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+                    Err(e) => return Err(e),
+                };
+                for line in text.lines().filter(|l| !l.is_empty()) {
+                    let f: Vec<&str> = line.split(' ').collect();
+                    let [_, "statement", sid, digest] = f[..] else { return Err(bad()) };
+                    signed.insert(unhex32(sid).ok_or_else(bad)?, unhex32(digest).ok_or_else(bad)?);
                 }
                 Some(std::fs::OpenOptions::new().create(true).append(true).open(p)?)
             }
@@ -125,10 +129,12 @@ impl Signer {
         Ok(Self { key, policy, state: Mutex::new(SignerState { signed, recent: Vec::new(), journal: file }), jorts: None })
     }
 
-    /// This signer with the seat's Jorts key, which signs the statements the policy admits.
+    /// This signer with the seat's Jorts key, which signs releases for statements the policy
+    /// admits, and the chain it reads their commitments from itself (sol-review F8f: the order of
+    /// release rests on this process, not only on the serving one).
     #[must_use]
-    pub fn with_jorts(mut self, jorts: crate::identity::JortsSeat) -> Self {
-        self.jorts = Some(jorts);
+    pub fn with_jorts(mut self, jorts: crate::identity::JortsSeat, chain: std::sync::Arc<dyn crate::chain::ChainView>) -> Self {
+        self.jorts = Some((jorts, chain));
         self
     }
 
@@ -152,12 +158,36 @@ impl Signer {
         Ok(self.key.sign(crate::identity::to_sign(message, ctx)?, ctx, &mut Prg::from_os()))
     }
 
-    /// A Jorts signature on the statement digest of `message`, if the policy admits the statement
-    /// as for [`Signer::decide`] and this signer holds a Jorts key.
-    pub fn decide_jorts(&self, message: &[u8]) -> Result<Vec<u8>> {
-        let jorts = self.jorts.as_ref().ok_or(MpcError::Refused("this signer holds no Jorts key"))?;
+    /// A Jorts signature on `req` = a [`SeatRelease`](pqtlsn_sol_wire::release::SeatRelease)'s
+    /// bytes followed by the statement message it releases for, if the policy admits the statement
+    /// as for [`Signer::decide`], the release names that statement's digest, request account and
+    /// this signer's program, and this signer reads, itself, at finalized commitment, that the
+    /// request account holds exactly that statement and response commitment before its deadline.
+    pub fn decide_jorts(&self, req: &[u8]) -> Result<Vec<u8>> {
+        use pqtlsn_sol_wire::release::{SeatRelease, RELEASE_BYTES};
+        let (jorts, chain) = self.jorts.as_ref().ok_or(MpcError::Refused("this signer holds no Jorts key"))?;
+        let rel = req.get(..RELEASE_BYTES).and_then(SeatRelease::from_bytes).ok_or(MpcError::Malformed("release"))?;
+        let message = &req[RELEASE_BYTES..];
         self.admit(message)?;
-        jorts.sign(message)
+        let m = SignedMessage::parse(message).map_err(|_| MpcError::Refused("not a statement"))?;
+        if crate::quorum::statement_digest(message) != Some(rel.statement_digest)
+            || m.statement.context != rel.request
+            || chain.cluster().program_id != rel.program_id
+        {
+            return Err(MpcError::Refused("the release names another statement, request or program"));
+        }
+        let reg =
+            chain.account(&rel.request)?.as_deref().and_then(crate::chain::Registration::read).ok_or(MpcError::Refused("no such request account"))?;
+        if !(reg.state == pqtlsn_sol_wire::account::request::COMMITTED || reg.state == pqtlsn_sol_wire::account::request::RELEASED)
+            || reg.statement_digest != rel.statement_digest
+            || reg.resp_commit != rel.resp_commit
+            || reg.n_records != rel.n_records
+            || reg.commit_slot >= reg.deadline_slot
+            || chain.finalized_slot()? >= reg.deadline_slot
+        {
+            return Err(MpcError::Refused("the finalized request account does not hold this commitment before its deadline"));
+        }
+        jorts.release(&rel)
     }
 
     /// The policy on a statement message: it parses, names a server the policy lists, carries a
@@ -311,7 +341,7 @@ fn handle(signer: &Signer, req: &[u8]) -> Vec<u8> {
             signer.decide(msg, ctx)
         }
         Some(&OP_JORTS_PUBLIC_KEY) if req.len() == 1 => {
-            signer.jorts.as_ref().map(|j| j.public_key().to_vec()).ok_or(MpcError::Refused("this signer holds no Jorts key"))
+            signer.jorts.as_ref().map(|(j, _)| j.public_key().to_vec()).ok_or(MpcError::Refused("this signer holds no Jorts key"))
         }
         Some(&OP_SIGN_JORTS) => signer.decide_jorts(&req[1..]),
         _ => Err(MpcError::Malformed("signer request")),
@@ -383,10 +413,10 @@ impl Identity for RemoteSigner {
         self.jorts_key
     }
 
-    fn sign_jorts(&self, message: &[u8]) -> Result<Vec<u8>> {
-        let Some(pk) = self.jorts_key else { return Ok(Vec::new()) };
-        let sig = self.request(&[&[OP_SIGN_JORTS][..], message].concat())?;
-        let digest = crate::quorum::statement_digest(message).ok_or(MpcError::Malformed("statement"))?;
+    fn release_jorts(&self, message: &[u8], rel: &pqtlsn_sol_wire::release::SeatRelease) -> Result<Vec<u8>> {
+        let pk = self.jorts_key.ok_or(MpcError::Refused("the signer holds no Jorts key"))?;
+        let sig = self.request(&[&[OP_SIGN_JORTS][..], &rel.to_bytes(), message].concat())?;
+        let digest = rel.digest(&pqtlsn_crypto::keccak::Keccak256);
         let ok = <&[u8; pqtlsn_sol_wire::jorts::SIG_LEN]>::try_from(sig.as_slice())
             .is_ok_and(|s| pqtlsn_sol_wire::jorts::verify(&pqtlsn_crypto::keccak::Keccak256, &pk, &digest, s).is_some());
         if !ok {
@@ -500,39 +530,57 @@ mod tests {
     fn the_signer_holds_the_jorts_key_under_the_same_policy() {
         use crate::identity::JortsSeat;
         use pqtlsn_crypto::jorts::JortsKey;
+        use pqtlsn_sol_wire::release::SeatRelease;
         let d = dir("jorts");
         let sock = d.join("signer.sock");
         let jj = d.join("jorts-journal");
         let policy = SignerPolicy { servers: Some(vec!["a.test".into()]), ..SignerPolicy::default() };
+        // The chain the signer reads itself: request account [0; 32] (every test statement's
+        // context), committed for the first statement only.
+        let mut c = crate::chain::FakeChain::default();
+        c.cluster.program_id = [0x50; 32];
+        let chain = Arc::new(c);
+        *chain.slot.lock().unwrap() = 10;
+        chain.register([0; 32], [2; 32], 1_000, false);
         let seat = || JortsSeat::new(JortsKey::generate([8; 32], [9; pqtlsn_sol_wire::jorts::N]), Some(&jj)).unwrap();
-        let signer = Arc::new(Signer::new(mldsa::SigningKey::from_seed(&[3; 32]), policy.clone(), None).unwrap().with_jorts(seat()));
+        let signer = Arc::new(Signer::new(mldsa::SigningKey::from_seed(&[3; 32]), policy.clone(), None).unwrap().with_jorts(seat(), chain.clone()));
         let listener = bind_socket(&sock).unwrap();
         let me = my_uid();
         let s2 = signer.clone();
         std::thread::spawn(move || serve_signer(&listener, &s2, &[me], 8));
         let remote = RemoteSigner::connect(&sock, me).unwrap();
         let pk = remote.jorts_public_key().expect("the signer holds a Jorts key");
-        assert_eq!(pk, seat().public_key());
-
         let now = unix_now();
         let m1 = message(1, &statement("a.test", now, 6));
-        let sig = remote.sign_jorts(&m1).unwrap();
-        let digest = crate::quorum::statement_digest(&m1).unwrap();
+        let d1 = crate::quorum::statement_digest(&m1).unwrap();
+        let rel = SeatRelease {
+            program_id: [0x50; 32],
+            request: [0; 32],
+            statement_digest: d1,
+            resp_commit: [0x77; 32],
+            n_records: 3,
+            seat: 0,
+            share: [0x33; 32],
+        };
+        let left = signer.jorts.as_ref().unwrap().0.remaining();
+        assert!(remote.release_jorts(&m1, &rel).is_err(), "nothing committed on-chain yet (sol-review F8f)");
+        assert!(chain.post_commitment(&[0; 32], &[2; 32], &d1, &[0x77; 32], 3));
+        assert!(remote.release_jorts(&m1, &SeatRelease { resp_commit: [0x78; 32], ..rel }).is_err(), "another response commitment than the chain's");
+        assert!(remote.release_jorts(&m1, &SeatRelease { n_records: 4, ..rel }).is_err(), "another record count");
+        assert!(remote.release_jorts(&m1, &SeatRelease { program_id: [0x51; 32], ..rel }).is_err(), "another program");
+        assert!(remote.release_jorts(&message(2, &statement("b.test", now, 6)), &rel).is_err(), "server outside the policy");
+        assert!(remote.release_jorts(&message(3, &statement("a.test", now - 3600, 6)), &rel).is_err(), "stale");
+        assert!(remote.release_jorts(b"not a statement", &rel).is_err());
+        assert_eq!(signer.jorts.as_ref().unwrap().0.remaining(), left, "a refused release spends no leaf");
+        let sig = remote.release_jorts(&m1, &rel).unwrap();
+        let digest = rel.digest(&pqtlsn_crypto::keccak::Keccak256);
         assert_eq!(pqtlsn_sol_wire::jorts::verify(&pqtlsn_crypto::keccak::Keccak256, &pk, &digest, sig.as_slice().try_into().unwrap()), Some(0));
-        let left = signer.jorts.as_ref().unwrap().remaining();
-        assert!(remote.sign_jorts(&message(2, &statement("b.test", now, 6))).is_err(), "server outside the policy");
-        assert!(remote.sign_jorts(&message(3, &statement("a.test", now - 3600, 6))).is_err(), "stale");
-        assert!(remote.sign_jorts(b"not a statement").is_err());
-        assert_eq!(signer.jorts.as_ref().unwrap().remaining(), left, "a refused statement spends no leaf");
-        // Another session's statement for the same request account (the context): refused.
-        assert!(remote.sign_jorts(&message(4, &statement("a.test", now, 6))).is_err());
-        drop(signer);
-        let again = Signer::new(mldsa::SigningKey::from_seed(&[3; 32]), policy, None).unwrap().with_jorts(seat());
-        let s = again.decide_jorts(&m1).unwrap();
-        assert_eq!(pqtlsn_sol_wire::jorts::verify(&pqtlsn_crypto::keccak::Keccak256, &pk, &digest, s.as_slice().try_into().unwrap()), Some(1));
+        // The same release again (a retry): the journaled signature; another share: refused.
+        assert_eq!(remote.release_jorts(&m1, &rel).unwrap(), sig);
+        assert!(remote.release_jorts(&m1, &SeatRelease { share: [0x34; 32], ..rel }).is_err(), "a second release for one request account");
         // A signer without a Jorts key: the serving process sees none and signs none.
         let plain = Signer::new(mldsa::SigningKey::from_seed(&[3; 32]), SignerPolicy::default(), None).unwrap();
-        assert!(plain.decide_jorts(&m1).is_err());
+        assert!(plain.decide_jorts(&[&rel.to_bytes()[..], &m1].concat()).is_err());
         let _ = std::fs::remove_dir_all(&d);
     }
 

@@ -61,8 +61,10 @@
 //!   `server_application_traffic_secret_0`, so once that secret is known they open to what the
 //!   server sent at sequence numbers `0..k`. Under [`ReleaseOrder::Relayed`] the statement names
 //!   their commitment; under [`ReleaseOrder::ChainOrdered`] it names none, and the order is the
-//!   chain's: the receipt verifies the records' commitment ([`Verified::response_commitment`]) only
-//!   against what a verifier reads from the request account, which this function does not do;
+//!   chain's: the records are bound only by the commitment a verifier reads from the request
+//!   account and hands to [`Receipt::verify_with`]. Without it a chain-ordered receipt opens no
+//!   plaintext ([`Verified::response_bound`] false): anyone holding the disclosed secret can seal
+//!   records of its own under it;
 //! * the seats signed within [`crate::quorum::STATEMENT_TIME_SKEW`] of `time_unix` by their clocks.
 //!
 //! It does **not** attest:
@@ -155,6 +157,10 @@ pub struct Verified {
     /// [`ReleaseOrder::Relayed`] it is the signed one; under [`ReleaseOrder::ChainOrdered`] it must be
     /// compared with the request account's.
     pub response_commitment: [u8; 32],
+    /// Whether the response records are bound to what the server sent: by the signed statement
+    /// ([`ReleaseOrder::Relayed`]) or by the request account's commitment the caller supplied
+    /// ([`ReleaseOrder::ChainOrdered`], [`Receipt::verify_with`]). Only a bound response is opened.
+    pub response_bound: bool,
     /// `Keccak-256(H_C)`: what each seat's Jorts key signed and the program stores.
     pub statement_digest: [u8; 32],
     /// Seats that carried a Jorts signature (not verified here: the program verifies it under the
@@ -273,10 +279,21 @@ impl Receipt {
     /// verifier knows them to be the seats': compare [`Verified::seat_key_digests`] with keys
     /// obtained out of band, or use [`Receipt::verify_pinned`].
     pub fn verify(&self) -> Result<Verified> {
+        self.verify_with(None)
+    }
+
+    /// [`Receipt::verify`] with, for a chain-ordered receipt, `chain_commit`: the response
+    /// commitment the request account holds (`RESP_COMMIT`), which the carried records must have.
+    /// Without it a chain-ordered receipt's response is unbound and not opened.
+    pub fn verify_with(&self, chain_commit: Option<[u8; 32]>) -> Result<Verified> {
         let m = SignedMessage::parse(&self.signed_message)?;
         let st = &m.statement;
         if self.seat_keys.len() != m.seats {
             return Err(refused("the receipt carries another number of seat keys than the signed quorum"));
+        }
+        // One key under two indices would let one seat's signature count twice (review-2 G2).
+        if self.seat_keys.iter().enumerate().any(|(i, k)| self.seat_keys[..i].contains(k)) {
+            return Err(refused("the receipt carries one seat key under two indices"));
         }
         let mut signers = Vec::new();
         for s in &self.signatures {
@@ -317,16 +334,24 @@ impl Receipt {
             return Err(refused("the request records are not the ones the seats committed to"));
         }
         let response = response_commitment(&m.sid, &self.response_records).ok_or(refused("a response record is not a protected record"))?;
-        if st.release == ReleaseOrder::Relayed && response != st.resp_ciphertext_commit {
-            return Err(refused("the response records are not the ones the seats committed to"));
-        }
+        let bound = match (st.release, chain_commit) {
+            (ReleaseOrder::Relayed, _) if response != st.resp_ciphertext_commit => {
+                return Err(refused("the response records are not the ones the seats committed to"));
+            }
+            (ReleaseOrder::Relayed, _) => true,
+            (ReleaseOrder::ChainOrdered, Some(c)) if c != response => {
+                return Err(refused("the response records are not the ones committed on-chain"));
+            }
+            (ReleaseOrder::ChainOrdered, c) => c.is_some(),
+        };
         let opened = match &self.disclosed_sats {
             Some(sats) => {
                 // The disclosed secret must be the committed one before it opens anything.
                 if sats_commitment(sats) != st.sats_commitment {
                     return Err(refused("the disclosed secret is not the one the seats committed to"));
                 }
-                Some(decrypt_response(st.suite, sats, &self.response_records)?)
+                // Records nothing binds open to whatever their maker sealed: none are opened.
+                bound.then(|| decrypt_response(st.suite, sats, &self.response_records)).transpose()?
             }
             None => None,
         };
@@ -349,6 +374,7 @@ impl Receipt {
                 .collect::<Option<_>>()
                 .ok_or(refused("a response record is not a protected record"))?,
             response_commitment: response,
+            response_bound: bound,
             statement_digest: statement_digest(&self.signed_message).expect("parsed"),
             jorts_signers,
             http: opened.as_ref().and_then(|o| completeness(&o.plaintext).ok()),
@@ -368,11 +394,13 @@ impl Receipt {
             .map_err(|_| refused("the certificate chain does not validate for the server name at the statement's time"))
     }
 
-    /// [`Receipt::verify`], and every seat key must be one of `pinned` (SHA3-256 digests).
+    /// [`Receipt::verify`], and the seat keys are exactly `pinned` (SHA3-256 digests), seat by
+    /// seat in order: a pin list is the seat set, index to key, not a set of keys any of which may
+    /// stand anywhere (review-2 G2).
     pub fn verify_pinned(&self, pinned: &[[u8; 32]]) -> Result<Verified> {
         let v = self.verify()?;
-        if v.seat_key_digests.iter().any(|d| !pinned.contains(d)) {
-            return Err(refused("a seat key is not pinned"));
+        if v.seat_key_digests != pinned {
+            return Err(refused("the seat keys are not the pinned ones, seat by seat"));
         }
         Ok(v)
     }

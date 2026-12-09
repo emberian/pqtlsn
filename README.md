@@ -159,8 +159,10 @@ traffic secret, the SHA-256 of the server certificate's public key, a digest of 
 it (public bytes, and where the hidden bytes are and of what class), Keccak Merkle commitments to the request
 and response records (each record's header and tag and its 64-byte chunks), and a Keccak commitment to the
 server application traffic secret. A seat signs only a statement equal to the one it computes itself.
-`pqtlsn verify receipt.pqtlsn --pin <seat key digest>` checks it, and can re-validate the certificate chain
-under the verifier's own roots.
+`pqtlsn verify receipt.pqtlsn --pin <seat 0 key digest> --pin <seat 1 key digest> ..` (every seat, in seat
+order) checks it, and can re-validate the certificate chain under the verifier's own roots. A chain-ordered
+receipt's statement names no response: `--resp-commit` with the request account's commitment binds and opens
+it, and without it the response is reported unbound and not opened.
 
 It attests that a server holding the certified key for that name completed this handshake; that the request
 records are the only ones that can exist under the client key (or, with the key-update split, that the seats
@@ -177,20 +179,14 @@ above can require a session to be registered in advance.
 
 ## sol-pqtlsn: answers for Solana programs
 
-**Status: not deployed, under independent review; do not deploy this commit.** Known open defects, each
-line removed when its fix lands:
-- A prover holding the seats' signatures and the secret can read the answer, never reveal it, and still
-  get its bond back at the deadline (review F2).
-- Anyone can hold the opener lock until the deadline with a garbage or slow stream, which sends the fee and
-  the bond to the requester (F3).
-- The example consumer (`sol/consumer`) does not pin its query, and anyone can spend its treasury on requests
-  of their choosing (F4).
-- Off-chain, `pqtlsn verify` of a chain-ordered receipt does not bind the response: a forged response
-  verifies and is printed (G1).
-- Off-chain, `pqtlsn verify` (with or without `--pin`) counts one seat's signature as `t` seats when a
-  receipt repeats that seat's key; this affects every receipt, not only chain-ordered ones (G2).
-
-Medium and low findings (F5 to F8, G3) are also open.
+**Status: not deployed, under independent review; do not deploy this commit.** The reviews' high findings
+(F1 to F4, G1, G2) have fixes in this commit that the reviewers have not yet re-read. Known open, each line
+removed when its fix lands:
+- No instruction returns a seat's stake; it is locked forever (review F8a).
+- A seat that double-signed escapes slashing by rotating its key first (F8b).
+- Seat keys are not bound into the signed statement; off-chain verifiers rely on `verify` refusing a repeated
+  key and on `--pin` listing each seat's key in order (G2, part 3).
+- The Shamir sharing of the traffic secret at release is computed outside the Lean-emitted programs.
 
 A Solana program asks for a value from an HTTPS API, a prover fetches it in a pqtlsn session, and the
 program decrypts the server's response and extracts the value itself. The seats attest as little as
@@ -203,13 +199,22 @@ account (`pqtlsn notarize-2pc` or `notarize-quorum` with `--sol-request`, `--sol
 `--sol-session`). When the response has arrived, the prover posts `Commit`: the statement the seats are about
 to sign and a commitment to the response ciphertext (a Keccak Merkle tree over each record's header and tag
 and its 64-byte chunks). Each seat waits until it reads that commitment, at **finalized** commitment, from a
-validator its own operator chose, and only then signs and releases its share of the server traffic secret.
-The prover posts each seat's signature (`Attest`) and the secret (`Reveal`); anyone can then stream the
-ciphertext (`Stream`), and the program opens every record from record 0 under ChaCha20-Poly1305, parses the
-HTTP response and extracts the value.
+validator its own operator chose (and, under the asymmetric engine, until the proof of the whole computation
+verifies), and only then posts its own `Release`: its Shamir share of the server traffic secret and its
+signature over the share and the commitment it read. The prover never holds a release the chain has not seen.
+Under chain order the application stage shares the secret itself (the prover's pad is the constant zero), so
+once `t` releases are on-chain the program reconstructs the secret and checks it against the commitment the
+seats signed, needing nothing from the prover. The consequence: in this mode a quorum of seats can decrypt the
+response once it has the ciphertext, and in a two-party session the single seat holds the server traffic
+secret during the session. Chain-ordered release is for responses that will be public anyway (the chain
+publishes them). The seats never hold the client traffic secret, so a credential in the request stays hidden. Then anyone streams the ciphertext (`Stream`): every
+transaction carries the Merkle roots that complete the commitment from the bytes streamed so far, so a wrong
+chunk fails its transaction and progress can never be undone, and there is no lock to hold. The program opens
+every record from record 0 under ChaCha20-Poly1305, parses the HTTP response and extracts the value.
 
 **What the chain checks itself.** Every record's Poly1305 tag under keys it derives from the revealed secret,
-whose Keccak commitment the seats signed; that the streamed records are the committed ones, in order; a whole
+whose Keccak commitment the seats signed; that the streamed records are the committed ones, in order, at every
+transaction; that each release is signed by its seat over the stored commitment and its share; a whole
 HTTP/1.1 message (status, `Content-Length` or chunked, no `Content-Encoding`), and the extraction, with a full
 JSON tokenizer. The statement's program id, cluster, request account, submitter, server, template, engine and
 quorum shape; that the statement's time is near the chain's clock and after the claim; that its slot hash is
@@ -219,11 +224,15 @@ One commitment per request, from the submitter only, before the deadline.
 **What the seats sign.** A fixed 474-byte statement `H_C` (`pqtlsn_sol_wire::statement`): the session, the
 server's name and key, the transcript, the request template and request record commitment, the commitment to
 the traffic secret, the engine, the program, cluster, request account and submitter, and the slot. It names no
-response. Each seat signs its Keccak-256 with its own Jorts Everyday80 key (868 bytes, verified on-chain), and
-the whole statement with ML-DSA-87 for verifiers off-chain; the program counts `t` distinct pinned seat keys
-and keeps a used-leaf bitmap per key. A seat checks, before anything is allocated, that the request is claimed,
-open and accepts the engine, and that the slot is the chain's; it signs one statement per request account and
-journals every one-time leaf (synced) before a signature leaves it, so a crash cannot reuse one. The keys live
+response, and is signed with ML-DSA-87 for verifiers off-chain. On-chain, each seat's release is signed with its
+own Jorts Everyday80 key (868 bytes) over `Keccak-256` of the program, the request account, the statement's
+digest, the response commitment and record count the seat read from the finalized account, its seat index and
+its share (`pqtlsn_sol_wire::release::SeatRelease`), so a signature made for one commitment opens no other.
+The program keeps a used-leaf bitmap per key. A seat checks, before anything is allocated, that the request is
+claimed, open and accepts the engine, and that the slot is the chain's; before releasing, that the request's
+seat set lists its own key with its own owner; it releases once per request account and journals the signature
+(synced) before it leaves, so a crash neither reuses a leaf nor signs twice, and a retry posts the same
+signature. The last leaf of a key is kept to sign its rotation. The keys live
 in the seat's signer process (`pqtlsn notary-signer --jorts-seed-file`) or its daemon (`"jorts_seed_file"`),
 and the daemon's `"chain"` block names its validator. A seat key is rotated by a signature of its current
 key, and expires at a slot it was registered with.
@@ -233,21 +242,28 @@ is committed, so a prover cannot look and then decide whether to commit. Under t
 engine a cheating prover can learn the keys early; it still cannot fabricate a response, because the notary
 opens its inputs only after the finalized commitment and signs only if the proof of the whole computation
 verifies (`tests/asymmetric.rs`, `asymmetric_prover_fabricating_records_gets_no_signature_under_chain_ordering`).
-What it can do is look and walk away, and only its bond deters that; a request that needs no reroll by
-construction demands the authenticated engine.
+What it can do is look and walk away before committing, and only its bond deters that; a request that needs no
+reroll by construction demands the authenticated engine. After the commitment a prover cannot withhold an
+answer under either engine: the seats release on-chain themselves, and a released request that is not opened
+by the deadline plus a grace period costs the prover its bond, since only the prover holds the committed
+ciphertext and nothing else can stop a stream.
 
 **Fees.** Fees, prover bonds and seat stake are in the DREGG token (Token-2022) only; SOL pays transaction
-fees and rent. The requester escrows the fee; on opening it is split between the prover, the seats, the
-opener (reimbursed), a burn share and a treasury share (burn plus treasury capped at 2,000 bps by a program
-constant). Every server outcome pays the prover and returns its bond: a value, an HTTP error status, a body
-too long, or no match. The bond goes to the requester only for a record failing its tag, committed records
-that stop before the HTTP message ends, no commitment within the claim window, or a released secret nobody
-opened by the deadline. If the commitment landed and the seats never released, both are refunded. A seat that
+fees and rent. The requester escrows the fee; on opening it is split between the prover, the releasing seats,
+whoever landed the concluding stream transaction (reimbursed, at most a tenth of the fee), a burn share and a
+treasury share (burn plus treasury capped at 2,000 bps by a program constant); the split is fixed when the
+request is created. Every server outcome pays the prover and returns its bond: a value, an HTTP error status,
+a body too long, or no match. The bond goes to the requester for a record failing its tag, committed records
+that stop before the HTTP message ends, no commitment within the claim window, or a released request not
+streamed to its end by the deadline plus the grace period. If the commitment landed and fewer than `t` seats
+released by the deadline, the seats are at fault: the requester gets the fee, the prover its bond, and the
+silent seats are recorded in the account and logged. A seat that
 signs two different digests with one leaf loses its stake to whoever posts both.
 
-**Measured** (LiteSVM, SBF v3): ChaCha20-Poly1305 4,395 CU per 64 bytes; a 330-byte response opens in 4
-stream transactions and 105k CU, 16.5 kB in 22 transactions and 1.65M CU; a request from creation to
-settlement is 11 to 29 transactions; one `Attest` is 63k CU.
+**Measured** (LiteSVM, SBF v3): ChaCha20-Poly1305 4,395 CU per 64 bytes; with every stream transaction
+carrying its proof, a 330-byte response opens in 4 stream transactions and 108k CU, 1.2 kB in 5 and 189k CU,
+16.5 kB in 27 and 1.74M CU; two releases (the second reconstructing the secret) are 147k CU, at most 1,179
+bytes each.
 
 **Not built.** Mode T (the seats release the single-use ML-KEM decapsulation key and the chain re-derives the
 whole handshake, so the seats attest only ordering and key generation); threshold signing (one Jorts signature

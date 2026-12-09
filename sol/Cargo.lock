@@ -1933,8 +1933,16 @@ dependencies = [
  "aes 0.9.4",
  "fips204",
  "getrandom 0.2.17",
+ "pqtlsn-host",
  "pqtlsn-sol-wire",
  "zeroize",
+]
+
+[[package]]
+name = "pqtlsn-host"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.2.17",
 ]
 
 [[package]]
@@ -1961,6 +1969,7 @@ dependencies = [
  "pqtlsn-crypto",
  "pqtlsn-sol-consumer",
  "pqtlsn-sol-extract",
+ "pqtlsn-sol-program",
  "pqtlsn-sol-wire",
  "serde_json",
  "solana-account",
@@ -1985,6 +1994,7 @@ version = "0.1.0"
 dependencies = [
  "pinocchio",
  "pinocchio-system",
+ "pqtlsn-sol-extract",
  "pqtlsn-sol-wire",
 ]
 

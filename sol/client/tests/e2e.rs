@@ -6,11 +6,12 @@
 
 use litesvm::LiteSVM;
 use pqtlsn_crypto::{jorts::JortsKey, keccak::Keccak256};
-use pqtlsn_sol_client::{canned, dregg_mint, program_data, stream_pieces, token, token_2022, ConfigParams, Ix};
+use pqtlsn_sol_client::{canned, dregg_mint, program_data, stream_txs, token, token_2022, ConfigParams, Ix, StreamTx, STREAM_DATA};
 use pqtlsn_sol_extract::{Query, Seg, TYPE_NUMBER};
 use pqtlsn_sol_wire::account::request as rq;
 use pqtlsn_sol_wire::digest;
 use pqtlsn_sol_wire::records::{commitment, RESPONSE_DOMAIN};
+use pqtlsn_sol_wire::release::SeatRelease;
 use pqtlsn_sol_wire::statement::{Statement, ENGINE_ASYMMETRIC_SHARED};
 use solana_account::Account;
 use solana_address::Address;
@@ -234,6 +235,14 @@ impl World {
         }
     }
 
+    /// [`World::send_v0`] with `payer` paying and signing instead of the world's payer.
+    fn send_signed_v0(&mut self, label: &str, ixs: &[Instruction], payer: &Keypair) -> Result<u64, String> {
+        let saved = std::mem::replace(&mut self.payer, payer.insecure_clone());
+        let r = self.send_v0(label, ixs);
+        self.payer = saved;
+        r
+    }
+
     fn now(&self) -> (u64, i64) {
         let c: solana_clock::Clock = self.svm.get_sysvar();
         (c.slot, c.unix_timestamp)
@@ -301,25 +310,42 @@ impl World {
         self.send("commit", &[ix], &[&p])
     }
 
-    fn attest(&mut self, req: Address, statement: &Statement, seat: usize, leaf: u32) -> Result<u64, String> {
-        let d = statement.digest(&Keccak256);
-        let sig = seat_keys()[seat].sign(leaf, &d, &[leaf as u8 ^ seat as u8; 20]).unwrap();
-        let ix = self.ix.attest(self.payer.pubkey(), req, self.set, seat as u8, &sig);
-        self.send("attest", &[ix], &[])
+    /// What seat `seat` signs to release its share of `s` for `req`, over the commitment `s`
+    /// posts.
+    fn seat_release(&self, req: Address, s: &canned::Session, seat: usize) -> SeatRelease {
+        let shares = s.shares(usize::from(s.statement.seats), usize::from(s.statement.threshold));
+        SeatRelease {
+            program_id: self.program.to_bytes(),
+            request: req.to_bytes(),
+            statement_digest: s.statement.digest(&Keccak256),
+            resp_commit: s.resp_commit,
+            n_records: s.records.len() as u32,
+            seat: seat as u8,
+            share: shares[seat],
+        }
     }
 
-    fn reveal(&mut self, req: Address, sats: &[u8; 32]) -> Result<u64, String> {
-        let ix = self.ix.reveal(self.payer.pubkey(), req, sats);
-        self.send("reveal", &[ix], &[])
+    /// Post `rel` signed by seat `rel.seat`'s key `key` with `leaf`.
+    fn release_signed(&mut self, req: Address, key: &JortsKey, rel: &SeatRelease, leaf: u32) -> Result<u64, String> {
+        let sig = key.sign(leaf, &rel.digest(&Keccak256), &[leaf as u8 ^ rel.seat; 20]).unwrap();
+        let ix = self.ix.release(self.payer.pubkey(), req, self.set, rel.seat, &rel.share, &sig);
+        self.send("release", &[ix], &[])
     }
 
-    fn stream(&mut self, req: Address, records: &[Vec<u8>], max_ct: usize) -> Result<(), String> {
-        for rec in records {
-            for (begin, ct) in stream_pieces(rec, max_ct) {
-                let b = begin.as_ref().map(|(h, t)| (h, t));
-                let ix = self.ix.stream(self.payer.pubkey(), req, b, &ct);
-                self.send("stream", &[ix], &[])?;
-            }
+    /// Seat `seat` releases its share of `s`, honestly, with `leaf`.
+    fn release(&mut self, req: Address, s: &canned::Session, seat: usize, leaf: u32) -> Result<u64, String> {
+        let rel = self.seat_release(req, s, seat);
+        self.release_signed(req, &seat_keys()[seat], &rel, leaf)
+    }
+
+    fn stream_tx(&mut self, req: Address, tx: &StreamTx) -> Result<u64, String> {
+        let ix = self.ix.stream(self.payer.pubkey(), req, tx);
+        self.send("stream", &[ix], &[])
+    }
+
+    fn stream(&mut self, req: Address, records: &[Vec<u8>]) -> Result<(), String> {
+        for tx in stream_txs(records, STREAM_DATA) {
+            self.stream_tx(req, &tx)?;
         }
         Ok(())
     }
@@ -364,20 +390,16 @@ fn body_of(n: usize) -> String {
     s
 }
 
-/// Largest ciphertext per stream transaction that fits 1,232 bytes with the compute-budget
-/// instruction (whole 64-byte chunks).
-const MAX_CT: usize = 960;
-
 fn happy(w: &mut World, nonce: u64, spec: &canned::Spec) -> Address {
     let q = price_query();
     let req = w.create_request(nonce, &q, true);
     let sats = [nonce as u8 ^ 0x5c; 32];
     let s = canned::session(&w.context(req), sats, [nonce as u8; 32], canned::records(spec, &sats));
     w.commit(req, &s).unwrap();
-    w.attest(req, &s.statement, 0, nonce as u32 * 2).unwrap();
-    w.attest(req, &s.statement, 2, nonce as u32 * 2).unwrap();
-    w.reveal(req, &sats).unwrap();
-    w.stream(req, &s.records, MAX_CT).unwrap();
+    w.release(req, &s, 0, nonce as u32 * 2).unwrap();
+    w.release(req, &s, 2, nonce as u32 * 2).unwrap();
+    assert_eq!(w.state(&req), rq::RELEASED);
+    w.stream(req, &s.records).unwrap();
     req
 }
 
@@ -409,22 +431,29 @@ fn end_to_end_fulfils_settles_and_measures() {
         assert_eq!(a.server_id, w.server_id);
         assert_eq!(a.date_unix, 1_796_799_600);
         let (n, cu, max_b) = w.meter.total("stream");
-        let (_, cu_att, b_att) = w.meter.total("attest");
+        let (_, cu_rel, b_rel) = w.meter.total("release");
         let (_, cu_c, b_c) = w.meter.total("commit");
-        let (_, cu_r, _) = w.meter.total("reveal");
         report.push(format!(
-            "response {:>6} B (body {:>5}, {} records): commit {} CU {} B | attest x2 {} CU {} B | reveal {} CU | stream {} tx {} CU (max {} B/tx), {:.1} CU/B",
-            resp.len(), body.len(), spec_records(&spec), cu_c, b_c, cu_att, b_att, cu_r, n, cu, max_b, cu as f64 / resp.len() as f64
+            "response {:>6} B (body {:>5}, {} records): commit {} CU {} B | release x2 {} CU (max {} B/tx; the second reconstructs) | stream {} tx {} CU (max {} B/tx), {:.1} CU/B",
+            resp.len(), body.len(), spec_records(&spec), cu_c, b_c, cu_rel, b_rel, n, cu, max_b, cu as f64 / resp.len() as f64
         ));
         // Settlement: prover gets fee less seats and burn shares plus its bond back.
         let before_p = w.balance(&w.prover_token);
         w.settle(req).unwrap();
         assert_eq!(w.balance(&w.prover_token) - before_p, prover_share(FEE) + BOND);
         let r = w.requester.insecure_clone();
-        w.send("close", &[w.ix.close_request(r.pubkey(), req)], &[&r]).unwrap();
+        // sol-review F8d: a token sent to the escrow after settlement does not strand the request.
+        let escrow = w.ix.pdas.escrow(&req);
+        let mut e = w.svm.get_account(&escrow).unwrap();
+        let dust = u64::from_le_bytes(e.data[64..72].try_into().unwrap()) + 7;
+        e.data[64..72].copy_from_slice(&dust.to_le_bytes());
+        w.svm.set_account(escrow, e).unwrap();
+        let before_r = w.balance(&w.requester_token);
+        w.send("close", &[w.ix.close_request(r.pubkey(), req, w.requester_token)], &[&r]).unwrap();
+        assert_eq!(w.balance(&w.requester_token) - before_r, dust, "the escrow's residue swept to the requester");
         assert!(w.svm.get_account(&req).is_none_or(|a| a.lamports == 0));
     }
-    // Seats 0 and 2 attested each of the three requests; each is owed half the seats' share.
+    // Seats 0 and 2 released for each of the three requests; each is owed half the seats' share.
     let set = w.data(&w.set);
     let earned = |k: usize| {
         let at = pqtlsn_sol_wire::account::seats::seat(k) + pqtlsn_sol_wire::account::seats::EARNED;
@@ -457,42 +486,67 @@ fn small_records_key_update_and_padding_fulfil() {
     assert_eq!(w.state(&req), rq::FULFILLED);
 }
 
-/// A full session up to (and including) reveal; returns the request and the session.
-fn up_to_reveal(w: &mut World, nonce: u64, spec: &canned::Spec) -> (Address, canned::Session) {
+/// A full session up to (and including) the release; returns the request and the session.
+fn up_to_release(w: &mut World, nonce: u64, spec: &canned::Spec) -> (Address, canned::Session) {
     let req = w.create_request(nonce, &price_query(), true);
     let sats = [0x33 ^ nonce as u8; 32];
     let s = canned::session(&w.context(req), sats, [nonce as u8; 32], canned::records(spec, &sats));
     w.commit(req, &s).unwrap();
-    w.attest(req, &s.statement, 0, 100 + nonce as u32).unwrap();
-    w.attest(req, &s.statement, 1, 100 + nonce as u32).unwrap();
-    w.reveal(req, &sats).unwrap();
+    w.release(req, &s, 0, 100 + nonce as u32).unwrap();
+    w.release(req, &s, 1, 100 + nonce as u32).unwrap();
+    assert_eq!(w.state(&req), rq::RELEASED);
     (req, s)
 }
 
+/// sol-review F3: no opener lock, every stream transaction checked against the commitment. A
+/// forged chunk, swapped records, or records re-encrypted under the now public key fail their
+/// transaction wherever they come, progress made before them stands, and anyone (here a stranger
+/// paying its own transactions) carries the stream on to the end.
 #[test]
-fn forged_chunk_or_reordered_records_never_conclude() {
+fn forged_chunk_or_reordered_records_fail_their_transaction_and_progress_stands() {
     let mut w = World::new();
     let mut spec = canned::Spec::new(&http(&body_of(400)));
     spec.record_size = 200;
-    let (req, s) = up_to_reveal(&mut w, 2, &spec);
-    // A flipped ciphertext byte: the stream ends, does not match R, and is reset to record 0.
+    let (req, s) = up_to_release(&mut w, 2, &spec);
+    let honest = stream_txs(&s.records, STREAM_DATA);
+    // The first record, honestly.
+    let first = (1..honest.len()).find(|&i| honest[i].begin.is_some()).expect("a second record");
+    for tx in &honest[..first] {
+        w.stream_tx(req, tx).unwrap();
+    }
+    let mark = w.data(&req);
+    // A flipped ciphertext byte in record 1, with the proof its forger computes: refused.
     let mut forged = s.records.clone();
     forged[1][40] ^= 1;
-    w.stream(req, &forged, MAX_CT).unwrap();
-    assert_eq!(w.state(&req), rq::OPENING);
-    // Records swapped: likewise.
+    let f = stream_txs(&forged, STREAM_DATA);
+    assert!(w.stream_tx(req, &f[first]).is_err(), "forged chunk");
+    // Records swapped: record 0 again where record 1 belongs.
     let mut swapped = s.records.clone();
     swapped.swap(0, 1);
-    w.stream(req, &swapped, MAX_CT).unwrap();
-    assert_eq!(w.state(&req), rq::OPENING);
-    // A record re-encrypted under the now public key with different content passes its tag but not R.
+    let g = stream_txs(&swapped, STREAM_DATA);
+    assert!(w.stream_tx(req, &g[first]).is_err(), "swapped records");
+    // A record re-encrypted under the public key: passes its tag, not the commitment.
     let mut reforged = s.records.clone();
-    reforged[0] = canned::seal(&s.sats, 0, &http("{\"data\":{\"price\":9}}")[..200.min(http("{\"data\":{\"price\":9}}").len())], 23, 0);
-    let _ = w.stream(req, &reforged, MAX_CT);
-    assert_eq!(w.state(&req), rq::OPENING);
-    // The genuine stream after the resets still fulfils.
-    w.stream(req, &s.records, MAX_CT).unwrap();
+    reforged[1] = canned::seal(&s.sats, 1, b"\"price\":9}}", 23, 0);
+    let r = stream_txs(&reforged, STREAM_DATA);
+    assert!(w.stream_tx(req, &r[first]).is_err(), "re-encrypted record");
+    // The honest proof with a wrong ciphertext.
+    let mut bad = honest[first].clone();
+    bad.ct[0] ^= 1;
+    assert!(w.stream_tx(req, &bad).is_err(), "right proof, wrong bytes");
+    // The first transaction again: out of order.
+    assert!(w.stream_tx(req, &honest[0]).is_err(), "replayed from record 0");
+    assert_eq!(w.data(&req), mark, "no failed transaction changed the account");
+    // A stranger, paying its own transactions, finishes and is the finisher.
+    let stranger = Keypair::new();
+    w.svm.airdrop(&stranger.pubkey(), 1_000_000_000).unwrap();
+    for tx in &honest[first..] {
+        let ix = w.ix.stream(stranger.pubkey(), req, tx);
+        w.send("stream", &[ix], &[&stranger]).unwrap();
+    }
     assert_eq!(w.state(&req), rq::FULFILLED);
+    let d = w.data(&req);
+    assert_eq!(d[rq::FINISHER..rq::FINISHER + 32], stranger.pubkey().to_bytes());
 }
 
 #[test]
@@ -506,10 +560,10 @@ fn truncated_response_is_the_provers_fault() {
     records.pop();
     let s = canned::session(&w.context(req), sats, [3; 32], records);
     w.commit(req, &s).unwrap();
-    w.attest(req, &s.statement, 0, 7).unwrap();
-    w.attest(req, &s.statement, 1, 7).unwrap();
-    w.reveal(req, &sats).unwrap();
-    w.stream(req, &s.records, MAX_CT).unwrap();
+    w.release(req, &s, 0, 7).unwrap();
+    w.release(req, &s, 1, 7).unwrap();
+    assert_eq!(w.state(&req), rq::RELEASED);
+    w.stream(req, &s.records).unwrap();
     assert_eq!(w.state(&req), rq::FAULTED);
     let before = w.balance(&w.requester_token);
     w.settle(req).unwrap();
@@ -528,10 +582,10 @@ fn a_records_bad_tag_is_the_provers_fault() {
     records[1][n - 1] ^= 0x80; // the tag, committed that way
     let s = canned::session(&w.context(req), sats, [4; 32], records);
     w.commit(req, &s).unwrap();
-    w.attest(req, &s.statement, 0, 8).unwrap();
-    w.attest(req, &s.statement, 1, 8).unwrap();
-    w.reveal(req, &sats).unwrap();
-    w.stream(req, &s.records, MAX_CT).unwrap();
+    w.release(req, &s, 0, 8).unwrap();
+    w.release(req, &s, 1, 8).unwrap();
+    assert_eq!(w.state(&req), rq::RELEASED);
+    w.stream(req, &s.records).unwrap();
     assert_eq!(w.state(&req), rq::FAULTED);
 }
 
@@ -552,10 +606,10 @@ fn every_server_outcome_pays_the_prover() {
         let sats = [0x46 ^ i as u8; 32];
         let s = canned::session(&w.context(req), sats, [nonce as u8; 32], canned::records(&canned::Spec::new(&resp), &sats));
         w.commit(req, &s).unwrap();
-        w.attest(req, &s.statement, 0, 9 + i as u32).unwrap();
-        w.attest(req, &s.statement, 1, 9 + i as u32).unwrap();
-        w.reveal(req, &sats).unwrap();
-        w.stream(req, &s.records, MAX_CT).unwrap();
+        w.release(req, &s, 0, 9 + i as u32).unwrap();
+        w.release(req, &s, 1, 9 + i as u32).unwrap();
+        assert_eq!(w.state(&req), rq::RELEASED);
+        w.stream(req, &s.records).unwrap();
         let d = w.data(&req);
         assert_eq!(d[rq::STATE], rq::UNANSWERED, "{name}");
         assert_eq!(u32::from_le_bytes(d[rq::RESULT_CODE..rq::RESULT_CODE + 4].try_into().unwrap()), code, "{name}");
@@ -603,7 +657,33 @@ fn only_the_upgrade_authority_initialises_the_config() {
     let mut ix = w.ix.init_config(stranger.pubkey(), treasury, &CONFIG);
     ix.accounts.last_mut().unwrap().pubkey = fake_at;
     assert!(w.send("init_config", &[ix], &[&stranger]).is_err(), "a forged ProgramData account");
+    // sol-review F5: lamports sent to the config's address beforehand do not block it.
+    w.svm.airdrop(&w.ix.pdas.config(), 1_000_000).unwrap();
     w.send("init_config", &[w.ix.init_config(p, treasury, &CONFIG)], &[]).unwrap();
+}
+
+/// sol-review F6: the fee split and the finisher's reward are fixed when the request is created;
+/// a configuration changed afterwards does not reach it, and the reward is capped.
+#[test]
+fn a_funded_request_keeps_the_terms_it_was_created_with() {
+    let mut w = World::new();
+    let p = w.payer.pubkey();
+    let req = w.create_request(15, &price_query(), true);
+    let greedy = ConfigParams { seats_bps: 8_000, opener_reward: FEE, ..CONFIG };
+    w.send("set_config", &[w.ix.set_config(p, w.treasury, &greedy)], &[]).unwrap();
+    let sats = [0x15; 32];
+    let s = canned::session(&w.context(req), sats, [15; 32], canned::records(&canned::Spec::new(&http("{\"data\":{\"price\":3}}")), &sats));
+    w.commit(req, &s).unwrap();
+    w.release(req, &s, 0, 80).unwrap();
+    w.release(req, &s, 1, 80).unwrap();
+    w.stream(req, &s.records).unwrap();
+    let bp = w.balance(&w.prover_token);
+    w.settle(req).unwrap();
+    assert_eq!(w.balance(&w.prover_token) - bp, prover_share(FEE) + BOND, "the split as at creation");
+    // Created under the greedy configuration: the reward is capped at a tenth of the fee.
+    let req = w.create_request(16, &price_query(), true);
+    let d = w.data(&req);
+    assert_eq!(u64::from_le_bytes(d[rq::OPENER_REWARD..rq::OPENER_REWARD + 8].try_into().unwrap()), FEE / 10);
 }
 
 #[test]
@@ -665,15 +745,54 @@ fn commit_refusals() {
     w.svm.airdrop(&other.pubkey(), 1_000_000_000).unwrap();
     let ix = w.ix.commit(other.pubkey(), req, w.set, &good.statement.to_bytes(), &good.resp_commit, 1);
     assert!(w.send("commit", &[ix], &[&other]).is_err(), "non-submitter");
-    // Reveal before a quorum, then with a wrong secret.
     w.commit(req, &good).unwrap();
     assert!(w.commit(req, &good).is_err(), "a second commitment under the authenticated engine is a reroll");
-    assert!(w.reveal(req, &sats).is_err(), "no quorum yet");
-    w.attest(req, &good.statement, 1, 11).unwrap();
-    assert!(w.attest(req, &good.statement, 1, 12).is_err(), "one seat counts once");
-    w.attest(req, &good.statement, 2, 11).unwrap();
-    assert!(w.reveal(req, &[0x48; 32]).is_err(), "wrong secret");
-    w.reveal(req, &sats).unwrap();
+    // Releases: one seat counts once; a wrong share among the lowest t leaves the request
+    // committed until Reconstruct names a right t.
+    w.release(req, &good, 1, 11).unwrap();
+    assert!(w.release(req, &good, 1, 12).is_err(), "one seat counts once");
+    assert!(w.send("reconstruct", &[w.ix.reconstruct(w.payer.pubkey(), req, 0b010)], &[]).is_err(), "fewer than t");
+    let mut wrong = w.seat_release(req, &good, 0);
+    wrong.share[3] ^= 0x40;
+    w.release_signed(req, &seat_keys()[0], &wrong, 11).unwrap();
+    assert_eq!(w.state(&req), rq::COMMITTED, "a wrong share does not reconstruct");
+    assert!(w.send("reconstruct", &[w.ix.reconstruct(w.payer.pubkey(), req, 0b011)], &[]).is_err(), "the wrong share again");
+    assert!(w.send("reconstruct", &[w.ix.reconstruct(w.payer.pubkey(), req, 0b110)], &[]).is_err(), "seat 2 has not released");
+    w.release(req, &good, 2, 11).unwrap();
+    assert_eq!(w.state(&req), rq::COMMITTED, "the lowest two are still seats 0 and 1");
+    w.send("reconstruct", &[w.ix.reconstruct(w.payer.pubkey(), req, 0b110)], &[]).unwrap();
+    assert_eq!(w.state(&req), rq::RELEASED);
+    let d = w.data(&req);
+    assert_eq!(d[rq::RELEASED_SEATS..rq::RELEASED_SEATS + 4], 0b111u32.to_le_bytes());
+    let _ = sats;
+}
+
+/// sol-review F1 (coordinator #9752): a seat's signature names the commitment it read. A release
+/// signed over another response commitment, another record count, another statement, another
+/// request or another program, or posted with another share than it signed, is refused.
+#[test]
+fn a_release_signed_for_another_commitment_is_refused() {
+    let mut w = World::new();
+    let req = w.create_request(12, &price_query(), true);
+    let sats = [0x12; 32];
+    let s = canned::session(&w.context(req), sats, [12; 32], canned::records(&canned::Spec::new(&http("{\"data\":{\"price\":1}}")), &sats));
+    w.commit(req, &s).unwrap();
+    let good = w.seat_release(req, &s, 0);
+    let forged_records = canned::records(&canned::Spec::new(&http("{\"data\":{\"price\":999}}")), &sats);
+    let r2 = commitment(&Keccak256, RESPONSE_DOMAIN, &s.statement.sid, forged_records.iter().map(Vec::as_slice)).unwrap();
+    for (what, rel, sent) in [
+        ("another response commitment", SeatRelease { resp_commit: r2, ..good }, good.share),
+        ("another record count", SeatRelease { n_records: good.n_records + 1, ..good }, good.share),
+        ("another statement", SeatRelease { statement_digest: [1; 32], ..good }, good.share),
+        ("another request", SeatRelease { request: [1; 32], ..good }, good.share),
+        ("another program", SeatRelease { program_id: [1; 32], ..good }, good.share),
+        ("another share than the one signed", good, [0x5e; 32]),
+    ] {
+        let sig = seat_keys()[0].sign(40, &rel.digest(&Keccak256), &[1; 20]).unwrap();
+        let ix = w.ix.release(w.payer.pubkey(), req, w.set, 0, &sent, &sig);
+        assert!(w.send("release", &[ix], &[]).is_err(), "{what}");
+    }
+    w.release(req, &s, 0, 41).unwrap();
 }
 
 #[test]
@@ -710,9 +829,16 @@ fn asymmetric_engine_accepted_when_the_request_allows_it() {
     s2.records = forged;
     assert!(w.commit(req, &s2).is_err(), "a second commitment with records the prover made");
     assert!(w.commit(req, &s).is_err(), "any second commitment");
-    w.attest(req, &s.statement, 0, 700).unwrap();
-    w.reveal(req, &sats).unwrap();
-    w.stream(req, &s.records, MAX_CT).unwrap();
+    // And a release the notary signed for another commitment does not carry over: the program
+    // checks it against the commitment it stores.
+    let mut rel = w.seat_release(req, &s, 0);
+    rel.resp_commit = s2.resp_commit;
+    assert!(w.release_signed(req, &seat_keys()[0], &rel, 699).is_err(), "signed over the forged commitment");
+    w.release(req, &s, 0, 700).unwrap();
+    assert_eq!(w.state(&req), rq::RELEASED);
+    // The forged records do not stream; the committed ones fulfil.
+    assert!(w.stream(req, &s2.records).is_err());
+    w.stream(req, &s.records).unwrap();
     assert_eq!(w.state(&req), rq::FULFILLED);
 }
 
@@ -720,16 +846,17 @@ fn asymmetric_engine_accepted_when_the_request_allows_it() {
 fn a_reused_leaf_is_refused_and_double_signing_is_slashed() {
     let mut w = World::new();
     let spec = canned::Spec::new(&http("{\"data\":{\"price\":3}}"));
-    let (_, s1) = up_to_reveal(&mut w, 8, &spec);
+    let (_, s1) = up_to_release(&mut w, 8, &spec);
     // Seat 0 used leaf 108 for request 8; using it again for request 9 is refused on-chain.
     let req2 = w.create_request(9, &price_query(), true);
     let sats = [0x50; 32];
     let s2 = canned::session(&w.context(req2), sats, [9; 32], canned::records(&spec, &sats));
     w.commit(req2, &s2).unwrap();
-    assert!(w.attest(req2, &s2.statement, 0, 108).is_err(), "leaf reuse");
+    assert!(w.release(req2, &s2, 0, 108).is_err(), "leaf reuse");
     // Anyone holding both signatures slashes the seat's stake.
-    let d1 = s1.statement.digest(&Keccak256);
-    let d2 = s2.statement.digest(&Keccak256);
+    let req1 = w.ix.pdas.request(&w.requester.pubkey(), 8);
+    let d1 = w.seat_release(req1, &s1, 0).digest(&Keccak256);
+    let d2 = w.seat_release(req2, &s2, 0).digest(&Keccak256);
     let sig1 = seat_keys()[0].sign(108, &d1, &[108; 20]).unwrap();
     let sig2 = seat_keys()[0].sign(108, &d2, &[9; 20]).unwrap();
     // The challenger pays its own transactions (one signature each).
@@ -758,6 +885,14 @@ fn rotation_replaces_a_seats_root_and_logs_it() {
         new_expiry: exp,
     }
     .digest(&Keccak256);
+    // sol-review F8c: a leaf that signed a release cannot sign the rotation as well.
+    let req = w.create_request(79, &price_query(), true);
+    let sats = [0x79; 32];
+    let s = canned::session(&w.context(req), sats, [79; 32], canned::records(&canned::Spec::new(&http("{\"data\":{\"price\":4}}")), &sats));
+    w.commit(req, &s).unwrap();
+    w.release(req, &s, 1, 4).unwrap();
+    let reused = seat_keys()[1].sign(4, &d, &[1; 20]).unwrap();
+    assert!(w.send("rotate", &[w.ix.rotate_seat_root(w.payer.pubkey(), w.set, 1, &new_pk, exp, &reused)], &[]).is_err(), "a leaf spent on a release");
     let bad = seat_keys()[0].sign(5, &d, &[1; 20]).unwrap();
     assert!(w.send("rotate", &[w.ix.rotate_seat_root(w.payer.pubkey(), w.set, 1, &new_pk, exp, &bad)], &[]).is_err(), "signed by another seat");
     let sig = seat_keys()[1].sign(5, &d, &[1; 20]).unwrap();
@@ -774,53 +909,113 @@ fn rotation_replaces_a_seats_root_and_logs_it() {
     let sats = [0x80; 32];
     let s = canned::session(&w.context(req), sats, [80; 32], canned::records(&canned::Spec::new(&http("{\"data\":{\"price\":4}}")), &sats));
     w.commit(req, &s).unwrap();
-    assert!(w.attest(req, &s.statement, 1, 30).is_err(), "rotated-out root");
-    let sig = new.sign(30, &s.statement.digest(&Keccak256), &[3; 20]).unwrap();
-    w.send("attest", &[w.ix.attest(w.payer.pubkey(), req, w.set, 1, &sig)], &[]).unwrap();
+    assert!(w.release(req, &s, 1, 30).is_err(), "rotated-out root");
+    let rel = w.seat_release(req, &s, 1);
+    w.release_signed(req, &new, &rel, 30).unwrap();
 }
 
 #[test]
-fn an_expired_seat_cannot_attest_and_the_count_is_exact() {
+fn an_expired_seat_cannot_release_and_the_count_is_exact() {
     let mut w = World::new();
     let owner = w.seat_owners[2].insecure_clone();
     w.send("expire_seat", &[w.ix.expire_seat(owner.pubkey(), w.set, 2)], &[&owner]).unwrap();
     assert!(w.last_logs.iter().any(|l| l.starts_with("Program data: ")), "expiry event logged");
     let stranger = Keypair::new();
     w.svm.airdrop(&stranger.pubkey(), 1_000_000_000).unwrap();
-    assert!(w.send("expire_seat", &[w.ix.expire_seat(stranger.pubkey(), w.set, 1)], &[&stranger]).is_err(), "neither owner nor creator");
+    assert!(w.send("expire_seat", &[w.ix.expire_seat(stranger.pubkey(), w.set, 1)], &[&stranger]).is_err(), "not the owner");
+    // sol-review F8e: the set's creator cannot silence another's seat either.
+    assert!(w.send("expire_seat", &[w.ix.expire_seat(w.payer.pubkey(), w.set, 1)], &[]).is_err(), "the creator");
     let (slot, _) = w.now();
     w.svm.warp_to_slot(slot + 1);
     let req = w.create_request(81, &price_query(), true);
     let sats = [0x81; 32];
     let s = canned::session(&w.context(req), sats, [81; 32], canned::records(&canned::Spec::new(&http("{\"data\":{\"price\":5}}")), &sats));
     w.commit(req, &s).unwrap();
-    assert!(w.reveal(req, &sats).is_err(), "no signature at all");
-    assert!(w.attest(req, &s.statement, 2, 31).is_err(), "expired seat");
-    w.attest(req, &s.statement, 0, 31).unwrap();
-    assert!(w.attest(req, &s.statement, 0, 32).is_err(), "the same seat twice");
-    assert!(w.reveal(req, &sats).is_err(), "one of two");
-    w.attest(req, &s.statement, 1, 31).unwrap();
-    w.reveal(req, &sats).unwrap();
+    assert!(w.send("reconstruct", &[w.ix.reconstruct(w.payer.pubkey(), req, 0)], &[]).is_err(), "no release at all");
+    assert!(w.release(req, &s, 2, 31).is_err(), "expired seat");
+    w.release(req, &s, 0, 31).unwrap();
+    assert!(w.release(req, &s, 0, 32).is_err(), "the same seat twice");
+    assert_eq!(w.state(&req), rq::COMMITTED, "one of two");
+    w.release(req, &s, 1, 31).unwrap();
+    assert_eq!(w.state(&req), rq::RELEASED);
 }
 
 #[test]
-fn committed_but_never_released_refunds_both_at_the_deadline() {
+fn committed_but_never_released_is_the_seats_fault_at_the_deadline() {
     let mut w = World::new();
     let req = w.create_request(10, &price_query(), true);
-    // Committed but never opened: expires only at the deadline.
     let sats = [0x10; 32];
     let s = canned::session(&w.context(req), sats, [10; 32], canned::records(&canned::Spec::new(&http("{\"data\":{\"price\":1}}")), &sats));
     w.commit(req, &s).unwrap();
+    // One seat of the two needed released; seats 0 and 2 stayed silent.
+    w.release(req, &s, 1, 50).unwrap();
     w.svm.warp_to_slot(w.now().0 + CLAIM_WINDOW + 1);
     assert!(w.settle(req).is_err(), "before the deadline");
     w.svm.warp_to_slot(w.now().0 + 3_000);
+    assert!(w.release(req, &s, 0, 51).is_err(), "a release after the deadline");
     let (br, bp) = (w.balance(&w.requester_token), w.balance(&w.prover_token));
     w.settle(req).unwrap();
-    assert_eq!(w.state(&req), rq::EXPIRED);
-    // Committed in time, never released: the requester gets the fee, the prover its bond.
+    let d = w.data(&req);
+    assert_eq!(d[rq::STATE], rq::EXPIRED);
+    assert_eq!(d[rq::RESULT_CODE..rq::RESULT_CODE + 4], rq::EXPIRED_SEATS_SILENT.to_le_bytes());
+    assert_eq!(d[rq::SILENT..rq::SILENT + 4], 0b101u32.to_le_bytes());
+    assert!(w.last_logs.iter().any(|l| l.starts_with("Program data: ")), "the silent seats are logged");
+    // Committed in time, not released: the requester gets the fee, the prover its bond.
     assert_eq!((w.balance(&w.requester_token) - br, w.balance(&w.prover_token) - bp), (FEE, BOND));
 }
 
+/// sol-review F2: a prover that has read the released answer and dislikes it cannot withhold it
+/// for free. The seats posted their releases themselves, so the request is released whether or not
+/// the prover wants it; not streaming to the end by the deadline plus the grace period forfeits the
+/// bond (the prover alone holds the committed ciphertext, and nothing else can stop a stream).
+#[test]
+fn a_released_answer_withheld_by_the_prover_forfeits_its_bond() {
+    let mut w = World::new();
+    let req = w.create_request(13, &price_query(), true);
+    let sats = [0x13; 32];
+    let s = canned::session(&w.context(req), sats, [13; 32], canned::records(&canned::Spec::new(&http(&body_of(1_500))), &sats));
+    w.commit(req, &s).unwrap();
+    w.release(req, &s, 0, 60).unwrap();
+    w.release(req, &s, 2, 60).unwrap();
+    assert_eq!(w.state(&req), rq::RELEASED);
+    // The prover streams a little, then stops.
+    let txs = stream_txs(&s.records, STREAM_DATA);
+    w.stream_tx(req, &txs[0]).unwrap();
+    let deadline = u64::from_le_bytes(w.data(&req)[rq::DEADLINE_SLOT..rq::DEADLINE_SLOT + 8].try_into().unwrap());
+    w.svm.warp_to_slot(deadline + 1);
+    assert!(w.settle(req).is_err(), "inside the grace period");
+    w.svm.warp_to_slot(deadline + rq::OPEN_GRACE_SLOTS + 1);
+    assert!(w.stream_tx(req, &txs[1]).is_err(), "past the grace period");
+    let (br, bp) = (w.balance(&w.requester_token), w.balance(&w.prover_token));
+    w.settle(req).unwrap();
+    let d = w.data(&req);
+    assert_eq!(d[rq::RESULT_CODE..rq::RESULT_CODE + 4], rq::EXPIRED_UNOPENED.to_le_bytes());
+    assert_eq!((w.balance(&w.requester_token) - br, w.balance(&w.prover_token) - bp), (FEE + BOND, 0));
+}
+
+/// A release that lands at the deadline leaves the grace period to stream in, and the prover is
+/// paid as usual.
+#[test]
+fn a_late_release_streams_in_the_grace_period_and_pays() {
+    let mut w = World::new();
+    let req = w.create_request(14, &price_query(), true);
+    let sats = [0x14; 32];
+    let s = canned::session(&w.context(req), sats, [14; 32], canned::records(&canned::Spec::new(&http("{\"data\":{\"price\":7}}")), &sats));
+    w.commit(req, &s).unwrap();
+    let deadline = u64::from_le_bytes(w.data(&req)[rq::DEADLINE_SLOT..rq::DEADLINE_SLOT + 8].try_into().unwrap());
+    w.svm.warp_to_slot(deadline);
+    w.release(req, &s, 0, 70).unwrap();
+    w.release(req, &s, 1, 70).unwrap();
+    w.svm.warp_to_slot(deadline + 10);
+    w.stream(req, &s.records).unwrap();
+    assert_eq!(w.state(&req), rq::FULFILLED);
+    let bp = w.balance(&w.prover_token);
+    w.settle(req).unwrap();
+    assert_eq!(w.balance(&w.prover_token) - bp, prover_share(FEE) + BOND);
+}
+
+/// The example consumer (sol-review F4): configured once by its upgrade authority, asked only by
+/// its admin with its own terms, and it takes an answer only to its own query.
 #[test]
 fn consumer_program_asks_by_cpi_and_reads_the_answer_without_cpi() {
     use pqtlsn_sol_consumer::layout as L;
@@ -831,61 +1026,86 @@ fn consumer_program_asks_by_cpi_and_reads_the_answer_without_cpi() {
     w.svm.add_program_from_file(consumer_prog, so).unwrap();
     let consumer = Address::find_program_address(&[L::SEED], &consumer_prog).0;
     let p = w.payer.pubkey();
-    let mut init = vec![0u8];
-    init.extend(w.program.as_ref());
-    init.extend(w.server_id);
-    init.extend(TEMPLATE);
-    init.extend(600u32.to_le_bytes());
-    let ix = Instruction {
-        program_id: consumer_prog,
-        accounts: vec![AccountMeta::new(p, true), AccountMeta::new(consumer, false), AccountMeta::new_readonly(pqtlsn_sol_client::SYSTEM, false)],
-        data: init,
-    };
-    w.send("consumer_init", &[ix], &[]).unwrap();
-    let consumer_token = token_acct(&mut w.svm, &consumer, 10 * FEE);
-
-    let nonce = 77u64;
-    let req = w.ix.pdas.request(&consumer, nonce);
-    let (slot, _) = w.now();
-    let q = price_query();
-    let mut ask = vec![1u8];
-    ask.extend(nonce.to_le_bytes());
-    ask.extend(FEE.to_le_bytes());
-    ask.extend(BOND.to_le_bytes());
-    ask.extend((slot + 2_000).to_le_bytes());
-    ask.push(1);
+    // Name the payer the consumer's upgrade authority.
+    let pd = program_data(&consumer_prog);
+    let mut a = w.svm.get_account(&pd).unwrap();
+    a.data[12] = 1;
+    a.data[13..45].copy_from_slice(&p.to_bytes());
+    w.svm.set_account(pd, a).unwrap();
     let url = b"https://api.example.com/v1/price?symbol=DREGG";
-    ask.extend((url.len() as u16).to_le_bytes());
-    ask.extend(url);
-    ask.extend(CLAIM_WINDOW.to_le_bytes());
-    ask.extend(q.encode());
-    let m = |a: Address, wr: bool| if wr { AccountMeta::new(a, false) } else { AccountMeta::new_readonly(a, false) };
-    let ix = Instruction {
+    let (sol_program, server_id, pdas) = (w.program, w.server_id, w.ix.pdas);
+    let init_data = |q: &Query| {
+        let mut d = vec![0u8];
+        d.extend(sol_program.as_ref());
+        d.extend(server_id);
+        d.extend(TEMPLATE);
+        d.extend(600u32.to_le_bytes());
+        d.push(1);
+        d.extend(FEE.to_le_bytes());
+        d.extend(BOND.to_le_bytes());
+        d.extend(2_000u64.to_le_bytes());
+        d.extend(CLAIM_WINDOW.to_le_bytes());
+        d.extend(p.to_bytes());
+        d.extend((url.len() as u16).to_le_bytes());
+        d.extend(url);
+        d.extend(q.encode());
+        d
+    };
+    let init = |who: Address, d: Vec<u8>| Instruction {
         program_id: consumer_prog,
         accounts: vec![
-            AccountMeta::new(p, true),
-            m(consumer, false),
-            m(req, true),
-            m(w.ix.pdas.escrow(&req), true),
-            m(w.server, false),
-            m(w.set, false),
-            m(consumer_token, true),
-            m(dregg_mint(), false),
-            m(token_2022(), false),
-            m(pqtlsn_sol_client::SYSTEM, false),
-            m(w.program, false),
+            AccountMeta::new(who, true),
+            AccountMeta::new(consumer, false),
+            AccountMeta::new_readonly(pqtlsn_sol_client::SYSTEM, false),
+            AccountMeta::new_readonly(pd, false),
         ],
-        data: ask,
+        data: d,
     };
-    w.send_v0("consumer_ask", &[ix]).unwrap();
-    assert_eq!(w.balance(&consumer_token), 9 * FEE);
+    let stranger = Keypair::new();
+    w.svm.airdrop(&stranger.pubkey(), 10_000_000_000).unwrap();
+    assert!(w.send("consumer_init", &[init(stranger.pubkey(), init_data(&price_query()))], &[&stranger]).is_err(), "not the upgrade authority");
+    // Lamports sent to the consumer's address beforehand do not block its creation (F5).
+    w.svm.airdrop(&consumer, 1_000_000).unwrap();
+    w.send("consumer_init", &[init(p, init_data(&price_query()))], &[]).unwrap();
+    let consumer_token = token_acct(&mut w.svm, &consumer, 10 * FEE);
 
-    let use_ix = Instruction {
+    let m = |a: Address, wr: bool| if wr { AccountMeta::new(a, false) } else { AccountMeta::new_readonly(a, false) };
+    let ask = |w: &World, asker: Address, nonce: u64| {
+        let req = w.ix.pdas.request(&consumer, nonce);
+        Instruction {
+            program_id: consumer_prog,
+            accounts: vec![
+                AccountMeta::new(asker, true),
+                m(consumer, false),
+                m(req, true),
+                m(w.ix.pdas.escrow(&req), true),
+                m(w.server, false),
+                m(w.set, false),
+                m(consumer_token, true),
+                m(dregg_mint(), false),
+                m(token_2022(), false),
+                m(pqtlsn_sol_client::SYSTEM, false),
+                m(w.program, false),
+                m(w.ix.pdas.config(), false),
+            ],
+            data: [vec![1u8], nonce.to_le_bytes().to_vec()].concat(),
+        }
+    };
+    assert!(w.send_signed_v0("consumer_ask", &[ask(&w, stranger.pubkey(), 76)], &stranger).is_err(), "only the admin asks");
+    assert_eq!(w.balance(&consumer_token), 10 * FEE);
+    let nonce = 77u64;
+    let req = w.ix.pdas.request(&consumer, nonce);
+    w.send_v0("consumer_ask", &[ask(&w, p, nonce)]).unwrap();
+    assert_eq!(w.balance(&consumer_token), 9 * FEE);
+    let d = w.data(&req);
+    assert_eq!(d[rq::QUERY..rq::QUERY + L::QUERY_LEN], price_query().encode()[..], "the consumer's own query");
+
+    let use_ix = |nonce: u64| Instruction {
         program_id: consumer_prog,
-        accounts: vec![m(consumer, true), m(req, false)],
+        accounts: vec![m(consumer, true), m(pdas.request(&consumer, nonce), false)],
         data: [vec![2u8], nonce.to_le_bytes().to_vec()].concat(),
     };
-    assert!(w.send("consumer_use", &[use_ix.clone()], &[]).is_err(), "not fulfilled yet");
+    assert!(w.send("consumer_use", &[use_ix(nonce)], &[]).is_err(), "not fulfilled yet");
 
     let pr = w.prover.insecure_clone();
     w.send("claim", &[w.ix.claim(pr.pubkey(), req, w.prover_token)], &[&pr]).unwrap();
@@ -895,13 +1115,23 @@ fn consumer_program_asks_by_cpi_and_reads_the_answer_without_cpi() {
     spec.tickets = 1;
     let s = canned::session(&w.context(req), sats, [0x77; 32], canned::records(&spec, &sats));
     w.commit(req, &s).unwrap();
-    w.attest(req, &s.statement, 0, 900).unwrap();
-    w.attest(req, &s.statement, 1, 900).unwrap();
-    w.reveal(req, &sats).unwrap();
-    w.stream(req, &s.records, MAX_CT).unwrap();
+    w.release(req, &s, 0, 900).unwrap();
+    w.release(req, &s, 1, 900).unwrap();
+    w.stream(req, &s.records).unwrap();
     assert_eq!(w.state(&req), rq::FULFILLED);
-    let cu = w.send("consumer_use", &[use_ix], &[]).unwrap();
+    let cu = w.send("consumer_use", &[use_ix(nonce)], &[]).unwrap();
     let c = w.data(&consumer);
     assert_eq!(u64::from_le_bytes(c[L::PRICE_MICRO..L::PRICE_MICRO + 8].try_into().unwrap()), 42_100);
     println!("consumer Use (read path, no CPI): {cu} CU");
+
+    // An answer to another query (another numeric field of the same server) at an address the
+    // consumer would read is refused; the same account with the consumer's own query is taken.
+    let other = Query::json(b"application/json", &[Seg::Key(b"data"), Seg::Key(b"volume")], TYPE_NUMBER, 1 << 20, true).unwrap();
+    let mut forged = w.svm.get_account(&req).unwrap();
+    forged.data[rq::QUERY..rq::QUERY + L::QUERY_LEN].copy_from_slice(&other.encode());
+    w.svm.set_account(w.ix.pdas.request(&consumer, 78), forged.clone()).unwrap();
+    assert!(w.send("consumer_use", &[use_ix(78)], &[]).is_err(), "an answer to another query");
+    forged.data[rq::QUERY..rq::QUERY + L::QUERY_LEN].copy_from_slice(&price_query().encode());
+    w.svm.set_account(w.ix.pdas.request(&consumer, 78), forged).unwrap();
+    w.send("consumer_use", &[use_ix(78)], &[]).unwrap();
 }

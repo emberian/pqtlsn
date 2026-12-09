@@ -136,3 +136,16 @@ pub fn session(ctx: &Context, sats: [u8; 32], sid: [u8; 32], records: Vec<Vec<u8
     };
     Session { sats, statement, records, resp_commit }
 }
+
+impl Session {
+    /// The seats' Shamir shares of the secret for `n` seats, any `t` reconstructing (GF(2^8),
+    /// bytewise, seat `k` at `k + 1`, as the application stage deals them under chain-ordered
+    /// release); the coefficients are a function of the secret, so a test's shares are stable.
+    pub fn shares(&self, n: usize, t: usize) -> Vec<[u8; 32]> {
+        use pqtlsn_sol_wire::Keccak;
+        let coeffs: Vec<[u8; 32]> = (1..t).map(|j| Keccak256.hashv(&[b"canned/coeff", &self.sats, &[j as u8]])).collect();
+        let mut out = vec![[0u8; 32]; n];
+        pqtlsn_sol_wire::release::share(&self.sats, &coeffs, &mut out);
+        out
+    }
+}
