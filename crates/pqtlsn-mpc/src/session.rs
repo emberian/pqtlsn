@@ -1850,9 +1850,6 @@ impl HandshakeEngine for Session {
         if self.cfg.engine != Engine::Resumption {
             return Ok(None);
         }
-        if self.remote {
-            return Err(MpcError::Protocol("the resumption engine runs with every party in this process"));
-        }
         let conn = std::sync::Mutex::new(conn);
         let all = self.phase("ticket", |p| {
             if p.party.me() == 0 {

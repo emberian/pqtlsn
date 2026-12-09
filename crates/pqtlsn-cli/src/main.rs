@@ -38,7 +38,7 @@ enum EngineChoice {
     /// Ticket to Hide (Little, Roche, Varia, ePrint 2026/540) on garble-then-prove: the notary
     /// fetches a resumption ticket over its own full handshake and holds the PSK and the key
     /// exchange; the notarized connection resumes it (psk_dhe_ke). Needs a server that resumes
-    /// from the prover's address; not peek resistant; in-process notary only for now.
+    /// from the prover's address; not peek resistant; two parties.
     Resumption,
 }
 
@@ -312,9 +312,6 @@ fn notarize(
         }
     };
     let n = if engine == Engine::Resumption {
-        if notary.is_some() {
-            return Err("--engine resumption runs the notary in this process for now".into());
-        }
         // The notary's ticket connection, relayed from this address, then the resumed one.
         let mut ticket = connect(&url.host, url.port)?;
         let mut open = || connect(&url.host, url.port).map_err(std::io::Error::other);

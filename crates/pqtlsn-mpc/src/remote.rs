@@ -313,6 +313,7 @@ pub fn serve_notary(mut stream: TcpStream, notary: &NotaryConfig, mut hook: impl
             "garble-ahead" => "garble-ahead",
             "handshake" => "handshake",
             "server-flight" => "server-flight",
+            "ticket" => "ticket",
             "application-keys" => "application-keys",
             "request" => "request",
             "response" => "response",
@@ -340,6 +341,8 @@ pub fn serve_notary(mut stream: TcpStream, notary: &NotaryConfig, mut hook: impl
             "garble-ahead" => sp.garble_ahead(),
             "handshake" => sp.handshake(None).map(drop),
             "server-flight" => sp.server_flight(None).map(drop),
+            // The resumption engine: the notary's ticket connection, relayed by the prover.
+            "ticket" => crate::resumption::ticket(sp, None).map(drop),
             "application-keys" => sp.application_keys().map(drop),
             "request" => decode_request(args).and_then(|(text, ranges)| sp.encrypt_request(&text, &ranges).map(drop)),
             "response" => sp.response(None).map(drop),
