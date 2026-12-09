@@ -530,6 +530,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "pqtlsn-sbf-crypto"
+version = "0.1.0"
+dependencies = [
+ "pqtlsn-crypto",
+]
+
+[[package]]
+name = "pqtlsn-sol-extract"
+version = "0.1.0"
+dependencies = [
+ "pqtlsn-tls",
+ "serde_json",
+]
+
+[[package]]
 name = "pqtlsn-tls"
 version = "0.1.0"
 dependencies = [

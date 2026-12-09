@@ -1,0 +1,25 @@
+# cargo-fuzz target for pqtlsn-sol-extract. Its own workspace: not built by the repository's.
+# Run: cargo +nightly fuzz run extract   (from this directory's parent)
+[package]
+name = "pqtlsn-sol-extract-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+pqtlsn-sol-extract = { path = ".." }
+pqtlsn-tls = { path = "../../pqtlsn-tls" }
+
+[[bin]]
+name = "extract"
+path = "fuzz_targets/extract.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]
+members = ["."]

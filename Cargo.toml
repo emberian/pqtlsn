@@ -5,6 +5,8 @@ members = [
     "crates/pqtlsn-mpc",
     "crates/pqtlsn-tls",
     "crates/pqtlsn-cli",
+    "crates/pqtlsn-sbf-crypto",
+    "crates/pqtlsn-sol-extract",
 ]
 
 [workspace.package]

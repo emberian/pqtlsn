@@ -1,0 +1,16 @@
+[package]
+name = "pqtlsn-sol-extract"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Streaming, strict HTTP/1.1 response and JSON extraction for sol-pqtlsn: a plain-old-data state machine the Solana program keeps in an account between transactions, and the same checker off-chain. no_std, no allocation, no dependencies."
+
+[dependencies]
+
+[dev-dependencies]
+serde_json = "1.0.145"
+pqtlsn-tls = { path = "../pqtlsn-tls" }
+
+[lints]
+workspace = true

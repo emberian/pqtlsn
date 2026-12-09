@@ -1,0 +1,15 @@
+[package]
+name = "pqtlsn-sbf-crypto"
+description = "ChaCha20, Poly1305, HMAC-SHA-256 and HKDF-Expand-Label without heap or panics, for the sol-pqtlsn Solana program and its off-chain checker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+
+[dev-dependencies]
+pqtlsn-crypto = { path = "../pqtlsn-crypto" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("solana"))'] }
