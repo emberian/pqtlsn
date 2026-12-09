@@ -7,4 +7,8 @@ repository.workspace = true
 
 [dependencies]
 pqtlsn-crypto = { path = "../pqtlsn-crypto" }
+pqtlsn-tls = { path = "../pqtlsn-tls" }
 zeroize = { workspace = true }
+
+[dev-dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }

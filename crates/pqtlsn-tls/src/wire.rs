@@ -439,3 +439,88 @@ pub fn build_inner_plaintext(content: &[u8], content_type: u8, padding: usize) -
     out.resize(out.len() + padding, 0);
     out
 }
+
+/// A parsed TLS 1.3 `ClientHello`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClientHello {
+    pub random: [u8; 32],
+    pub legacy_session_id: Vec<u8>,
+    pub cipher_suites: Vec<u16>,
+    /// Extensions in wire order; every type occurs at most once.
+    pub extensions: Vec<(u16, Vec<u8>)>,
+}
+
+impl ClientHello {
+    /// The body of extension `ty`, if present.
+    #[must_use]
+    pub fn extension(&self, ty: u16) -> Option<&[u8]> {
+        self.extensions.iter().find(|(t, _)| *t == ty).map(|(_, b)| b.as_slice())
+    }
+
+    /// The `(group, key_exchange)` entries of the `key_share` extension.
+    pub fn key_shares(&self) -> Result<Vec<(u16, Vec<u8>)>> {
+        let Some(body) = self.extension(EXT_KEY_SHARE) else {
+            return Ok(Vec::new());
+        };
+        let mut c = Cursor::new(body);
+        let list = c.vec16()?;
+        c.finish()?;
+        let mut lc = Cursor::new(list);
+        let mut out = Vec::new();
+        while !lc.is_empty() {
+            let group = lc.u16()?;
+            let share = lc.vec16()?;
+            out.push((group, share.to_vec()));
+        }
+        Ok(out)
+    }
+
+    /// The `supported_groups` list.
+    pub fn supported_groups(&self) -> Result<Vec<u16>> {
+        let Some(body) = self.extension(EXT_SUPPORTED_GROUPS) else {
+            return Ok(Vec::new());
+        };
+        let mut c = Cursor::new(body);
+        let list = c.vec16()?;
+        c.finish()?;
+        if list.len() % 2 != 0 {
+            return handshake("supported_groups list has odd length");
+        }
+        Ok(list.chunks(2).map(|g| u16::from_be_bytes([g[0], g[1]])).collect())
+    }
+}
+
+/// Parse a `ClientHello` body strictly: TLS 1.2 legacy version, null compression only, and no
+/// repeated extension type.
+pub fn parse_client_hello_body(body: &[u8]) -> Result<ClientHello> {
+    let mut c = Cursor::new(body);
+    if c.u16()? != TLS12_LEGACY_VERSION {
+        return handshake("ClientHello legacy_version is not 0x0303");
+    }
+    let random: [u8; 32] = c.take(32)?.try_into().unwrap();
+    let legacy_session_id = c.vec8()?.to_vec();
+    if legacy_session_id.len() > 32 {
+        return handshake("ClientHello legacy_session_id longer than 32 bytes");
+    }
+    let suites = c.vec16()?;
+    if suites.is_empty() || suites.len() % 2 != 0 {
+        return handshake("ClientHello cipher_suites list is empty or odd");
+    }
+    let cipher_suites = suites.chunks(2).map(|s| u16::from_be_bytes([s[0], s[1]])).collect();
+    if c.vec8()? != [0] {
+        return handshake("ClientHello offers a compression method other than null");
+    }
+    let ext_bytes = c.vec16()?;
+    c.finish()?;
+    let mut extensions: Vec<(u16, Vec<u8>)> = Vec::new();
+    let mut ec = Cursor::new(ext_bytes);
+    while !ec.is_empty() {
+        let ty = ec.u16()?;
+        let data = ec.vec16()?.to_vec();
+        if extensions.iter().any(|(t, _)| *t == ty) {
+            return handshake(format!("ClientHello repeats extension {ty}"));
+        }
+        extensions.push((ty, data));
+    }
+    Ok(ClientHello { random, legacy_session_id, cipher_suites, extensions })
+}

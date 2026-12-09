@@ -3,11 +3,12 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, Subcommand, ValueEnum};
-use pqtlsn_tls::commitment::Direction;
-use pqtlsn_tls::receipt::{
-    build_statement, disclose_byte, generate_reference_keys, sign_statement, verify_receipt,
-    PqNotarizedReceipt,
-};
+use pqtlsn_crypto::tls13::CipherSuite as MpcSuite;
+use pqtlsn_mpc::notarize::{decrypt_response, notarize as mpc_notarize, Timing};
+use pqtlsn_mpc::quorum::{cert_chain_digest, count_valid_receipts, request_commitment, response_commitment, Receipt, Statement};
+use pqtlsn_mpc::session::{Config, Mode, Session};
+use pqtlsn_tls::flight::FlightPolicy;
+use pqtlsn_tls::receipt::{verify_receipt, PqNotarizedReceipt};
 use pqtlsn_tls::{connect_tcp, ClientConfig, NamedGroup};
 
 #[derive(Parser)]
@@ -31,7 +32,7 @@ enum GroupChoice {
 enum Commands {
     /// Probe live TLS servers for pure MLKEM1024 and hybrid X25519MLKEM768 support.
     Probe { host_port: String },
-    /// Perform a notarized HTTPS exchange in the two-party profile.
+    /// Notarize one HTTPS GET with the prover and one notary running the TLS client in MPC.
     #[command(name = "notarize-2pc")]
     Notarize2pc {
         #[arg(long)]
@@ -43,8 +44,11 @@ enum Commands {
         headers: Vec<String>,
         #[arg(long, default_value = "auto")]
         group: GroupChoice,
+        /// Put the released server traffic secret in the receipt, so anyone can read the response.
+        #[arg(long)]
+        disclose_response: bool,
     },
-    /// Perform a threshold-quorum notarized HTTPS exchange.
+    /// Notarize one HTTPS GET with the prover and `n` notary seats, `t` of which release.
     NotarizeQuorum {
         #[arg(short)]
         t: u16,
@@ -58,6 +62,8 @@ enum Commands {
         headers: Vec<String>,
         #[arg(long, default_value = "auto")]
         group: GroupChoice,
+        #[arg(long)]
+        disclose_response: bool,
     },
     /// Verify a receipt JSON file.
     Verify { receipt_json: String },
@@ -177,103 +183,175 @@ fn probe(host_port: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn connect_for_choice(
-    url: &HttpsUrl,
-    choice: GroupChoice,
-) -> Result<(pqtlsn_tls::TlsConnection<std::net::TcpStream>, NamedGroup), String> {
+/// The group to run the MPC handshake in: `auto` asks the server with a plain software
+/// handshake first (the prover's own connection, no secrets involved).
+fn choose_group(url: &HttpsUrl, choice: GroupChoice) -> Result<NamedGroup, String> {
     let candidates: &[NamedGroup] = match choice {
         GroupChoice::Auto => &[NamedGroup::MlKem1024, NamedGroup::X25519MlKem768],
-        GroupChoice::Pure => &[NamedGroup::MlKem1024],
-        GroupChoice::Hybrid => &[NamedGroup::X25519MlKem768],
+        GroupChoice::Pure => return Ok(NamedGroup::MlKem1024),
+        GroupChoice::Hybrid => return Ok(NamedGroup::X25519MlKem768),
     };
     let mut errors = Vec::new();
     for group in candidates {
         let config = ClientConfig::new(url.host.clone(), *group, now_unix());
         match connect_tcp(&url.host, url.port, &config, Duration::from_secs(10)) {
-            Ok(conn) => return Ok((conn, *group)),
+            Ok(_) => return Ok(*group),
             Err(e) => errors.push(format!("{}: {e}", group.iana_name())),
         }
     }
-    Err(format!(
-        "no requested PQ TLS group completed the handshake ({})",
-        errors.join("; ")
-    ))
+    Err(format!("no post-quantum group completed a probe handshake ({})", errors.join("; ")))
 }
 
+/// Byte ranges of the values of the named headers in `request`.
+fn header_value_ranges(request: &[u8], names: &[String]) -> Vec<std::ops::Range<usize>> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    for line in request.split(|b| *b == b'\n') {
+        let len = line.len() + 1;
+        if let Some(colon) = line.iter().position(|b| *b == b':') {
+            let name = String::from_utf8_lossy(&line[..colon]);
+            if names.iter().any(|n| n.eq_ignore_ascii_case(name.trim())) {
+                let mut start = at + colon + 1;
+                while request.get(start) == Some(&b' ') {
+                    start += 1;
+                }
+                let end = at + line.len() - usize::from(line.ends_with(b"\r"));
+                out.push(start..end.max(start));
+            }
+        }
+        at += len;
+    }
+    out
+}
+
+fn hex_all(v: &[Vec<u8>]) -> Vec<String> {
+    v.iter().map(hex::encode).collect()
+}
+
+#[allow(clippy::too_many_arguments)]
 fn notarize(
     url_text: &str,
-    threshold: u16,
-    count: u16,
+    seats: usize,
+    threshold: usize,
     redact_headers: &[String],
     raw_headers: &[String],
     choice: GroupChoice,
+    disclose_response: bool,
 ) -> Result<(), String> {
-    if threshold == 0 || threshold > count || count > 64 {
-        return Err("threshold parameters must satisfy 0 < t <= n <= 64".into());
-    }
     let url = parse_https_url(url_text)?;
     let headers = parse_headers(raw_headers)?;
-    let (mut conn, _group) = connect_for_choice(&url, choice)?;
-    let exchange = pqtlsn_tls::http::get(&mut conn, &url.host, &url.path, &headers, 4_000_000)
-        .map_err(|e| e.to_string())?;
-    if !(200..600).contains(&exchange.status_code) {
-        return Err(format!("invalid HTTP status {}", exchange.status_code));
+    let group = choose_group(&url, choice)?;
+    let mpc_group = group.to_mpc().ok_or("the MPC client does not implement this group")?;
+    let request = pqtlsn_tls::http::build_get_request(&url.host, &url.path, &headers).map_err(|e| e.to_string())?;
+    let private = header_value_ranges(&request, redact_headers);
+    if private.len() != redact_headers.len() {
+        return Err("every --redact-header must name a header given with --header".into());
     }
-
-    let mut disclosures = Vec::new();
-    // Disclose the first leaf of the first ciphertext response record: enough to authenticate the
-    // status line/head start while leaving the remainder redacted. Request leaves stay hidden when
-    // any header is marked redacted; otherwise the first leaf authenticates the request line.
-    if let Some(record) = conn
-        .observations()
-        .iter()
-        .find(|r| r.direction == Direction::ServerToClient && r.inner_content_type == Some(23))
-    {
-        if let pqtlsn_tls::commitment::RecordEpoch::Application(epoch) = record.epoch {
-            disclosures.push(
-                disclose_byte(&conn, Direction::ServerToClient, epoch, record.sequence, 0)
-                    .map_err(|e| e.to_string())?,
-            );
-        }
-    }
-    if redact_headers.is_empty() {
-        if let Some(record) = conn
-            .observations()
-            .iter()
-            .find(|r| r.direction == Direction::ClientToServer && r.inner_content_type == Some(23))
-        {
-            if let pqtlsn_tls::commitment::RecordEpoch::Application(epoch) = record.epoch {
-                disclosures.push(
-                    disclose_byte(&conn, Direction::ClientToServer, epoch, record.sequence, 0)
-                        .map_err(|e| e.to_string())?,
-                );
-            }
-        }
-    }
-
-    let mut normalized_redactions = redact_headers.to_vec();
-    normalized_redactions.sort();
-    normalized_redactions.dedup();
-    let statement = build_statement(
-        &conn,
-        url_text,
-        url.port,
-        &exchange.request,
-        &normalized_redactions,
-        threshold,
-        count,
-        now_unix(),
-    )
-    .map_err(|e| e.to_string())?;
-    let keys = generate_reference_keys(count);
-    let receipt = sign_statement(statement, &keys, disclosures).map_err(|e| e.to_string())?;
-    let encoded = serde_json::to_string_pretty(&receipt).map_err(|e| e.to_string())?;
-    println!("{encoded}");
+    let mode = if seats == 1 { Mode::TwoParty } else { Mode::Quorum { seats, threshold } };
+    let mut cfg = Config::new(mpc_group, MpcSuite::ChaCha20Poly1305Sha256, mode);
+    cfg.max_request_len = request.len();
+    let started = std::time::Instant::now();
+    let mut session = Session::new(cfg, FlightPolicy::web(url.host.clone(), now_unix())).map_err(|e| e.to_string())?;
+    let mut stream = std::net::TcpStream::connect((url.host.as_str(), url.port)).map_err(|e| e.to_string())?;
+    stream.set_read_timeout(Some(Duration::from_secs(30))).map_err(|e| e.to_string())?;
+    stream.set_nodelay(true).ok();
+    let n = mpc_notarize(&mut session, &mut stream, &url.host, &request, &private, Timing::default()).map_err(|e| format!("{e}\n{}", session.report()))?;
+    eprintln!("{}", session.report());
+    eprintln!("total wall time including preprocessing: {:.2} s", started.elapsed().as_secs_f64());
+    let head = String::from_utf8_lossy(&n.response_plaintext[..n.response_plaintext.len().min(200)]).to_string();
+    let receipt = serde_json::json!({
+        "type": "pqtlsn-mpc-receipt-v1",
+        "url": url_text,
+        "host": url.host,
+        "port": url.port,
+        "group": format!("{:#06x}", mpc_group.id()),
+        "cipher_suite": format!("{:#06x}", MpcSuite::ChaCha20Poly1305Sha256.id()),
+        "seats": seats,
+        "threshold": threshold,
+        "redacted_headers": redact_headers,
+        "statement": hex::encode(n.statement.to_bytes()),
+        "signed_message": hex::encode(&n.release.signed_message),
+        "seat_public_keys": hex_all(&session.seat_keys()),
+        "receipts": n.release.receipts.iter().map(|r| serde_json::json!({"seat": r.seat, "signature": hex::encode(&r.signature)})).collect::<Vec<_>>(),
+        "certificate_chain": hex_all(&n.flight.certificate_chain),
+        "client_hello": hex::encode(&n.client_hello),
+        "server_hello": hex::encode(&n.server_hello),
+        "request_records": hex_all(&n.request_records),
+        "response_records": hex_all(&n.response_records),
+        "server_application_traffic_secret": if disclose_response { Some(hex::encode(&n.release.server_application_traffic_secret)) } else { None },
+        "response_head": if disclose_response { Some(head) } else { None },
+    });
+    println!("{}", serde_json::to_string_pretty(&receipt).map_err(|e| e.to_string())?);
     Ok(())
+}
+
+fn unhex(v: &serde_json::Value, what: &str) -> Result<Vec<u8>, String> {
+    hex::decode(v.as_str().ok_or(format!("{what} missing"))?).map_err(|e| format!("{what}: {e}"))
+}
+
+fn unhex_list(v: &serde_json::Value, what: &str) -> Result<Vec<Vec<u8>>, String> {
+    v.as_array().ok_or(format!("{what} missing"))?.iter().map(|x| unhex(x, what)).collect()
+}
+
+/// Check an MPC receipt: the statement is the tail of the signed message, at least `t` distinct
+/// seats signed it under ML-DSA-87, and its digests match the certificate chain and records the
+/// receipt carries. With a disclosed secret, decrypt the response.
+fn verify_mpc(v: &serde_json::Value) -> Result<(), String> {
+    let statement = Statement::from_bytes(&unhex(&v["statement"], "statement")?).map_err(|e| e.to_string())?;
+    let signed = unhex(&v["signed_message"], "signed_message")?;
+    let seats = v["seats"].as_u64().ok_or("seats")? as usize;
+    let threshold = v["threshold"].as_u64().ok_or("threshold")? as usize;
+    if !signed.ends_with(&statement.to_bytes()) || signed.len() != 36 + 32 * seats + 100 {
+        return Err("the statement is not what the seats signed".into());
+    }
+    if signed[32..36] != [(seats >> 8) as u8, seats as u8, (threshold >> 8) as u8, threshold as u8] {
+        return Err("the signed quorum shape differs from the receipt's".into());
+    }
+    let keys = unhex_list(&v["seat_public_keys"], "seat_public_keys")?;
+    let receipts: Vec<Receipt> = v["receipts"]
+        .as_array()
+        .ok_or("receipts")?
+        .iter()
+        .map(|r| Ok(Receipt { seat: r["seat"].as_u64().ok_or("seat")? as usize, signature: unhex(&r["signature"], "signature")? }))
+        .collect::<Result<_, String>>()?;
+    let valid = count_valid_receipts(&keys, &signed, &receipts);
+    let chain = unhex_list(&v["certificate_chain"], "certificate_chain")?;
+    let requests = unhex_list(&v["request_records"], "request_records")?;
+    let responses = unhex_list(&v["response_records"], "response_records")?;
+    let checks = [
+        ("signatures", valid >= threshold),
+        ("certificate chain digest", cert_chain_digest(&chain) == statement.server_cert_digest),
+        ("request commitment", request_commitment(&requests) == statement.req_commit),
+        ("response commitment", response_commitment(&responses) == statement.resp_ciphertext_commit),
+    ];
+    let mut report = serde_json::json!({
+        "valid": checks.iter().all(|c| c.1),
+        "valid_signatures": valid,
+        "threshold": threshold,
+        "checks": checks.iter().map(|(k, ok)| serde_json::json!({"check": k, "ok": ok})).collect::<Vec<_>>(),
+        "group": format!("{:#06x}", statement.group.id()),
+        "cipher_suite": format!("{:#06x}", statement.suite.id()),
+    });
+    if let Some(s) = v["server_application_traffic_secret"].as_str() {
+        let sats = hex::decode(s).map_err(|e| e.to_string())?;
+        let plain = decrypt_response(pqtlsn_tls::CipherSuite::from_mpc(statement.suite), &sats, &responses).map_err(|e| e.to_string())?;
+        report["response_bytes"] = serde_json::json!(plain.len());
+        report["response_head"] = serde_json::json!(String::from_utf8_lossy(&plain[..plain.len().min(200)]));
+    }
+    println!("{}", serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?);
+    if report["valid"] == serde_json::json!(true) {
+        Ok(())
+    } else {
+        Err("receipt does not verify".into())
+    }
 }
 
 fn verify(path: &str) -> Result<(), String> {
     let bytes = std::fs::read(path).map_err(|e| format!("reading {path}: {e}"))?;
+    let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| format!("parsing receipt: {e}"))?;
+    if value["type"] == serde_json::json!("pqtlsn-mpc-receipt-v1") {
+        return verify_mpc(&value);
+    }
     let receipt: PqNotarizedReceipt =
         serde_json::from_slice(&bytes).map_err(|e| format!("parsing receipt: {e}"))?;
     let report = verify_receipt(&receipt, now_unix()).map_err(|e| e.to_string())?;
@@ -288,20 +366,12 @@ fn main() {
     let cli = Cli::parse();
     let result = match cli.command {
         Commands::Probe { host_port } => probe(&host_port),
-        Commands::Notarize2pc {
-            url,
-            redact_header,
-            headers,
-            group,
-        } => notarize(&url, 2, 2, &redact_header, &headers, group),
-        Commands::NotarizeQuorum {
-            t,
-            n,
-            url,
-            redact_header,
-            headers,
-            group,
-        } => notarize(&url, t, n, &redact_header, &headers, group),
+        Commands::Notarize2pc { url, redact_header, headers, group, disclose_response } => {
+            notarize(&url, 1, 1, &redact_header, &headers, group, disclose_response)
+        }
+        Commands::NotarizeQuorum { t, n, url, redact_header, headers, group, disclose_response } => {
+            notarize(&url, usize::from(n), usize::from(t), &redact_header, &headers, group, disclose_response)
+        }
         Commands::Verify { receipt_json } => verify(&receipt_json),
     };
     if let Err(e) = result {

@@ -9,6 +9,7 @@ pub mod error;
 pub mod gadgets;
 pub mod garble;
 pub mod net;
+pub mod notarize;
 pub mod party;
 pub mod quorum;
 pub mod session;

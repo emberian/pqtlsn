@@ -39,6 +39,10 @@ pub enum Fault {
     WrongShareCommitted,
     /// (Prover) present a quorum certificate with fewer than `t` signatures.
     ShortCertificate,
+    /// (Prover) relay different bytes to the last seat than to the others.
+    RelayTamper,
+    /// (Prover) skip its own checks of the hellos, so only the seats' checks stand.
+    SkipChecks,
 }
 
 pub struct Party {
@@ -200,17 +204,17 @@ pub fn run_all<P: AsParty, T: Send>(parties: &mut [P], f: impl Fn(&mut P) -> Res
     })
 }
 
-/// All results, or the most informative error: a detected deviation wins over a mere abort.
+/// All results, or the most informative error: a detected deviation wins over a refusal, which
+/// wins over anything else; a mere abort comes last.
 pub fn all_ok<T>(results: Vec<Result<T>>) -> Result<Vec<T>> {
-    let mut first_abort = None;
-    for r in &results {
-        match r {
-            Err(e @ MpcError::PeerAborted) => first_abort = first_abort.or(Some(e.clone())),
-            Err(e) => return Err(e.clone()),
-            Ok(_) => {}
-        }
-    }
-    match first_abort {
+    let rank = |e: &MpcError| match e {
+        MpcError::Cheat { .. } => 0,
+        MpcError::Refused(_) | MpcError::KeyShareConsumed => 1,
+        MpcError::PeerAborted => 3,
+        _ => 2,
+    };
+    let worst = results.iter().filter_map(|r| r.as_ref().err()).min_by_key(|e| rank(e)).cloned();
+    match worst {
         Some(e) => Err(e),
         None => Ok(results.into_iter().map(|r| r.ok().expect("checked")).collect()),
     }

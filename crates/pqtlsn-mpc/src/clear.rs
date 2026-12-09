@@ -1,11 +1,14 @@
 //! A single-party [`HandshakeEngine`]: the same interface as the MPC session with one ordinary
 //! TLS client behind it. It exists so the TLS layer can be developed and tested against the seam
 //! without running a multi-party protocol, and as the plain reference for what the MPC computes.
-//! It decapsulates with the full FO transform and holds every secret in the clear.
+//! It decapsulates with the full FO transform, holds every secret in the clear, and runs the same
+//! hello and flight checks as each MPC party.
 
 use crate::error::{MpcError, Result};
-use crate::quorum::{extend_request_commitment, Release, Statement};
-use crate::session::{HandshakeEngine, HandshakeSecrets};
+use crate::quorum::{cert_chain_digest, extend_request_commitment, response_commitment, Release, Statement};
+use crate::session::{FlightOutcome, HandshakeEngine, HandshakeSecrets};
+use pqtlsn_tls::flight::{check_hellos, verify_flight, FlightPolicy};
+use pqtlsn_tls::{CipherSuite as TlsSuite, NamedGroup as TlsGroup};
 use pqtlsn_crypto::aead;
 use pqtlsn_crypto::mlkem::{DecapsKey, ML_KEM_1024, ML_KEM_768};
 use pqtlsn_crypto::rng::Prg;
@@ -17,7 +20,14 @@ use zeroize::Zeroize;
 pub struct ClearEngine {
     group: NamedGroup,
     suite: CipherSuite,
+    policy: FlightPolicy,
     prg: Prg,
+    client_share: Vec<u8>,
+    hellos: Option<Vec<u8>>,
+    hs: Option<(Vec<u8>, Vec<u8>)>,
+    handshake_hash: Option<Vec<u8>>,
+    cert_digest: Option<[u8; 32]>,
+    resp_commit: Option<[u8; 32]>,
     key: Option<(DecapsKey, Option<[u8; 32]>)>,
     generated: bool,
     master: Option<Vec<u8>>,
@@ -29,11 +39,18 @@ pub struct ClearEngine {
 
 impl ClearEngine {
     #[must_use]
-    pub fn new(group: NamedGroup, suite: CipherSuite) -> Self {
+    pub fn new(group: NamedGroup, suite: CipherSuite, policy: FlightPolicy) -> Self {
         Self {
             group,
             suite,
+            policy,
             prg: Prg::from_os(),
+            client_share: Vec::new(),
+            hellos: None,
+            hs: None,
+            handshake_hash: None,
+            cert_digest: None,
+            resp_commit: None,
             key: None,
             generated: false,
             master: None,
@@ -84,18 +101,26 @@ impl HandshakeEngine for ClearEngine {
         }
         self.key = Some((dk, x));
         self.generated = true;
+        self.client_share = share.clone();
         Ok(share)
     }
 
-    fn handshake_secrets(&mut self, server_key_share: &[u8], hello_hash: &[u8]) -> Result<HandshakeSecrets> {
-        let alg = self.suite.hash();
-        if server_key_share.len() != self.group.server_share_len() || hello_hash.len() != alg.out_len() {
-            return Err(MpcError::Malformed("server key share or transcript hash length"));
-        }
+    fn handshake(&mut self, client_hello: &[u8], server_hello: &[u8]) -> Result<()> {
         if !self.generated {
             return Err(MpcError::Protocol("generate the client key share first"));
         }
         let (dk, x) = self.key.take().ok_or(MpcError::KeyShareConsumed)?;
+        let binding = check_hellos(
+            client_hello,
+            server_hello,
+            TlsGroup::from_mpc(self.group),
+            &self.client_share,
+            &self.policy.server_name,
+            &[TlsSuite::from_mpc(self.suite)],
+        )
+        .map_err(|_| MpcError::Refused("the hellos do not bind the client key share"))?;
+        let alg = self.suite.hash();
+        let server_key_share = &binding.server_share;
         let ct_len = dk.params().ct_len();
         let mut ss = dk.decapsulate(&server_key_share[..ct_len]).map_err(|_| MpcError::Malformed("ML-KEM ciphertext"))?.to_vec();
         if let Some(mut x) = x {
@@ -109,25 +134,49 @@ impl HandshakeEngine for ClearEngine {
         }
         let mut hs = tls13::handshake_secret(alg, &ss);
         ss.zeroize();
-        let (client, server) = tls13::handshake_traffic_secrets(alg, &hs, hello_hash);
+        self.hs = Some(tls13::handshake_traffic_secrets(alg, &hs, &alg.hash(&binding.transcript)));
         self.master = Some(tls13::master_secret(alg, &hs));
         hs.zeroize();
-        Ok(HandshakeSecrets { client, server })
+        self.hellos = Some(binding.transcript);
+        Ok(())
     }
 
-    fn application_keys(&mut self, handshake_hash: &[u8]) -> Result<()> {
+    fn server_flight(&mut self, records: &[Vec<u8>]) -> Result<FlightOutcome> {
+        let (client, server) = self.hs.take().ok_or(MpcError::Protocol("handshake first"))?;
+        let transcript = self.hellos.take().ok_or(MpcError::Protocol("handshake first"))?;
+        let verified = verify_flight(&self.policy, TlsSuite::from_mpc(self.suite), &server, transcript, records)
+            .map_err(|_| MpcError::Refused("the server flight does not verify"))?;
+        let digest = cert_chain_digest(&verified.certificate_chain);
+        self.handshake_hash = Some(self.suite.hash().hash(&verified.transcript));
+        self.cert_digest = Some(digest);
+        Ok(FlightOutcome {
+            secrets: HandshakeSecrets { client, server },
+            transcript: verified.transcript,
+            server_cert_digest: digest,
+            certificate_chain: verified.certificate_chain,
+        })
+    }
+
+    fn application_keys(&mut self) -> Result<()> {
         let alg = self.suite.hash();
-        if handshake_hash.len() != alg.out_len() {
-            return Err(MpcError::Malformed("transcript hash length"));
-        }
+        let handshake_hash = self.handshake_hash.clone().ok_or(MpcError::Protocol("verify the server flight first"))?;
         let mut ms = self.master.take().ok_or(MpcError::Protocol("handshake secrets first"))?;
-        let (mut cats, sats) = tls13::application_traffic_secrets(alg, &ms, handshake_hash);
+        let (mut cats, sats) = tls13::application_traffic_secrets(alg, &ms, &handshake_hash);
         ms.zeroize();
         let (key, iv) = tls13::traffic_keys(alg, &cats, 32);
         cats.zeroize();
         self.client_keys = Some((key.try_into().expect("32-byte key"), iv));
         self.sats = Some(sats);
         Ok(())
+    }
+
+    fn response(&mut self, records: &[Vec<u8>]) -> Result<[u8; 32]> {
+        if self.client_keys.is_none() || self.resp_commit.is_some() {
+            return Err(MpcError::Protocol("response after application keys, once"));
+        }
+        let c = response_commitment(records);
+        self.resp_commit = Some(c);
+        Ok(c)
     }
 
     fn encrypt_request(&mut self, plaintext: &[u8], private: &[Range<usize>]) -> Result<Vec<u8>> {
@@ -151,7 +200,12 @@ impl HandshakeEngine for ClearEngine {
     }
 
     fn commit_and_release(&mut self, statement: &Statement) -> Result<Release> {
-        if statement.group != self.group || statement.suite != self.suite || statement.req_commit != self.request_commit {
+        if statement.group != self.group
+            || statement.suite != self.suite
+            || statement.req_commit != self.request_commit
+            || Some(statement.server_cert_digest) != self.cert_digest
+            || Some(statement.resp_ciphertext_commit) != self.resp_commit
+        {
             return Err(MpcError::Refused("the statement does not match this session"));
         }
         let sats = self.sats.take().ok_or(MpcError::Protocol("the server traffic secret was already released"))?;

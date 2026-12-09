@@ -23,6 +23,8 @@ pub enum Check {
     Channel,
     /// A released Shamir share does not match its commitment.
     ShareCommitment,
+    /// The hellos the prover relayed are not a TLS 1.3 exchange of the joint key share.
+    Transcript,
 }
 
 /// Why a protocol step failed.
@@ -42,6 +44,8 @@ pub enum MpcError {
     Refused(&'static str),
     /// Too few or too many wrong shares to reconstruct.
     Reconstruction(&'static str),
+    /// The TLS connection or its bytes failed.
+    Tls(String),
 }
 
 impl core::fmt::Display for MpcError {
@@ -55,6 +59,7 @@ impl core::fmt::Display for MpcError {
             Self::KeyShareConsumed => f.write_str("the ephemeral key share was already consumed"),
             Self::Refused(m) => write!(f, "refused: {m}"),
             Self::Reconstruction(m) => write!(f, "reconstruction failed: {m}"),
+            Self::Tls(m) => write!(f, "TLS: {m}"),
         }
     }
 }

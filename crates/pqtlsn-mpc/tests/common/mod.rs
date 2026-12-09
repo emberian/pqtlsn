@@ -2,6 +2,16 @@
 //! reference every MPC output is compared against.
 #![allow(dead_code)]
 
+pub mod server;
+
+use pqtlsn_mpc::error::Result as MpcResult;
+use pqtlsn_mpc::notarize::{notarize, Notarized, Timing};
+use pqtlsn_mpc::session::HandshakeEngine;
+use pqtlsn_tls::flight::FlightPolicy;
+use pqtlsn_tls::webpki::{P256CaPolicy, Roots};
+use server::{ServerFault, Seen};
+use std::sync::{Mutex, MutexGuard};
+
 use pqtlsn_crypto::kdf::HashAlg;
 use pqtlsn_crypto::mlkem::{self, ML_KEM_1024, ML_KEM_768};
 use pqtlsn_crypto::rng::Prg;
@@ -47,4 +57,46 @@ pub fn key_schedule(suite: CipherSuite, shared_secret: &[u8], hello_hash: &[u8],
     let (cats, sats) = tls13::application_traffic_secrets(alg, &ms, handshake_hash);
     let (key, iv) = tls13::traffic_keys(alg, &cats, 32);
     Expected { chts, shts, cats, sats, client_key: key.try_into().unwrap(), client_iv: iv }
+}
+
+/// Sessions hold gigabytes of preprocessing; tests in one binary run them one at a time.
+pub fn serial() -> MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+pub const HOST: &str = "notary.test";
+
+/// The policy every party applies to the test server.
+pub fn policy(root_der: &[u8]) -> FlightPolicy {
+    FlightPolicy {
+        server_name: HOST.into(),
+        alpn_protocols: vec![b"http/1.1".to_vec()],
+        now_unix: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
+        p256_ca_policy: P256CaPolicy::ReportOnly,
+        roots: Roots::Custom(vec![root_der.to_vec()]),
+    }
+}
+
+/// A fresh PKI and the policy that trusts it.
+pub fn test_pki() -> (server::TestPki, FlightPolicy) {
+    let pki = server::pki();
+    let p = policy(&pki.root_der);
+    (pki, p)
+}
+
+/// One notarized request against a fresh test server.
+pub fn run_against_test_server(
+    engine: &mut dyn HandshakeEngine,
+    pki: server::TestPki,
+    fault: ServerFault,
+    request: &[u8],
+    private: &[std::ops::Range<usize>],
+) -> (MpcResult<Notarized>, Seen) {
+    let (port, server) = server::serve(pki, engine.group(), engine.suite(), fault);
+    let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream.set_read_timeout(Some(std::time::Duration::from_secs(60))).unwrap();
+    let r = notarize(engine, &mut stream, HOST, request, private, Timing::default());
+    drop(stream);
+    (r, server.join().unwrap())
 }

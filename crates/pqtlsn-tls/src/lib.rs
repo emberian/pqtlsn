@@ -10,6 +10,7 @@ pub mod aead;
 pub mod client;
 pub mod commitment;
 pub mod error;
+pub mod flight;
 pub mod groups;
 pub mod http;
 pub mod key_schedule;

@@ -8,12 +8,14 @@ use rand_core::{OsRng, RngCore};
 
 use crate::aead::{RecordAead, AEAD_TAG_LEN};
 use crate::commitment::{Direction, RecordEpoch, RecordObservation};
+use crate::webpki::CertificateChainReport;
 use crate::error::{handshake as hs_err, wire, Error, Result};
 use crate::groups::{NamedGroup, SoftwareKeyExchange, TlsClientKeyExchange};
 use crate::key_schedule::{
     finished_verify_data, ApplicationSecrets, CipherSuite, HandshakeSecrets, TrafficKeys,
 };
-use crate::webpki::{verify_server_certificate, CertificateChainReport, P256CaPolicy};
+use crate::flight::{FlightPolicy, ServerFlight};
+use crate::webpki::{P256CaPolicy, Roots};
 use crate::wire::*;
 
 const MAX_TLS_RECORD_PAYLOAD: usize = 18_432;
@@ -30,6 +32,7 @@ pub struct ClientConfig {
     /// RFC 8446 middlebox compatibility mode: non-empty legacy session id plus one optional CCS
     /// before the client's encrypted Finished.
     pub compatibility_ccs: bool,
+    pub roots: Roots,
 }
 
 impl ClientConfig {
@@ -41,6 +44,19 @@ impl ClientConfig {
             p256_ca_policy: P256CaPolicy::ChromeSunset2027,
             now_unix,
             compatibility_ccs: true,
+            roots: Roots::Mozilla,
+        }
+    }
+
+    /// The flight-verification policy this configuration implies.
+    #[must_use]
+    pub fn flight_policy(&self) -> FlightPolicy {
+        FlightPolicy {
+            server_name: self.server_name.clone(),
+            alpn_protocols: self.alpn_protocols.clone(),
+            now_unix: self.now_unix,
+            p256_ca_policy: self.p256_ca_policy,
+            roots: self.roots.clone(),
         }
     }
 }
@@ -68,6 +84,22 @@ pub fn build_client_hello(
     legacy_session_id: &[u8],
     alpn_protocols: &[Vec<u8>],
 ) -> Result<Vec<u8>> {
+    build_client_hello_with_suites(server_name, group, key_exchange, random, legacy_session_id, alpn_protocols, &CipherSuite::offered_codes())
+}
+
+/// [`build_client_hello`] offering exactly `suites`.
+pub fn build_client_hello_with_suites(
+    server_name: &str,
+    group: NamedGroup,
+    key_exchange: &[u8],
+    random: &[u8; 32],
+    legacy_session_id: &[u8],
+    alpn_protocols: &[Vec<u8>],
+    suites: &[u16],
+) -> Result<Vec<u8>> {
+    if suites.is_empty() {
+        return hs_err("no cipher suite offered");
+    }
     if server_name.is_empty() || server_name.len() > 253 || server_name.bytes().any(|b| b == 0) {
         return hs_err("invalid DNS server name");
     }
@@ -84,11 +116,11 @@ pub fn build_client_hello(
     body.extend_from_slice(random);
     encode_vec8(&mut body, legacy_session_id);
 
-    let mut suites = Vec::new();
-    for suite in CipherSuite::offered_codes() {
-        suites.extend_from_slice(&suite.to_be_bytes());
+    let mut suite_bytes = Vec::new();
+    for suite in suites {
+        suite_bytes.extend_from_slice(&suite.to_be_bytes());
     }
-    encode_vec16(&mut body, &suites);
+    encode_vec16(&mut body, &suite_bytes);
     encode_vec8(&mut body, &[0]);
 
     let mut extensions = Vec::new();
@@ -147,7 +179,7 @@ pub fn build_client_hello(
     Ok(handshake_message(HS_CLIENT_HELLO, &body))
 }
 
-fn read_record(stream: &mut impl Read) -> Result<Record> {
+pub fn read_record(stream: &mut impl Read) -> Result<Record> {
     let mut header = [0u8; 5];
     stream.read_exact(&mut header)?;
     let header = RecordHeader::decode(&header)?;
@@ -162,7 +194,7 @@ fn read_record(stream: &mut impl Read) -> Result<Record> {
     Ok(Record { header, payload })
 }
 
-fn write_plain_record(stream: &mut impl Write, content_type: u8, payload: &[u8]) -> Result<Record> {
+pub fn write_plain_record(stream: &mut impl Write, content_type: u8, payload: &[u8]) -> Result<Record> {
     if payload.len() > u16::MAX as usize {
         return wire("outgoing TLS record is too large");
     }
@@ -179,7 +211,7 @@ fn write_plain_record(stream: &mut impl Write, content_type: u8, payload: &[u8])
     Ok(record)
 }
 
-fn seal_record(
+pub fn seal_record(
     aead: &RecordAead,
     iv: &[u8; 12],
     sequence: u64,
@@ -206,7 +238,7 @@ fn seal_record(
     })
 }
 
-fn open_record(
+pub fn open_record(
     aead: &RecordAead,
     iv: &[u8; 12],
     sequence: u64,
@@ -529,139 +561,27 @@ pub fn handshake_with_key_exchange<S: Read + Write>(
     let shared_secret = kex.complete(&sh.key_exchange)?;
     let secrets = HandshakeSecrets::new(suite, &shared_secret, &transcript)?;
     let client_hs_keys = TrafficKeys::new(suite, secrets.client_handshake_traffic.clone())?;
-    let server_hs_keys = TrafficKeys::new(suite, secrets.server_handshake_traffic.clone())?;
     let client_hs_aead = RecordAead::new(suite, &client_hs_keys.key)?;
-    let server_hs_aead = RecordAead::new(suite, &server_hs_keys.key)?;
     let client_hs_seq = 0u64;
-    let mut server_hs_seq = 0u64;
 
-    #[derive(PartialEq)]
-    enum Stage {
-        Ee,
-        Cert,
-        Cv,
-        Fin,
-        Done,
-    }
-    let mut stage = Stage::Ee;
-    let mut encrypted_hs = HandshakeReassembler::default();
-    let mut chain = Vec::new();
-    let mut cv_scheme = 0u16;
-    let mut cv_signature = Vec::new();
-    let mut cv_signed_content = Vec::new();
-    let mut cert_report: Option<CertificateChainReport> = None;
-
-    while stage != Stage::Done {
+    let mut flight = ServerFlight::new(&config.flight_policy(), suite, &secrets.server_handshake_traffic, transcript)?;
+    while !flight.done() {
         let record = read_record(&mut stream)?;
-        if record.header.content_type == CONTENT_CHANGE_CIPHER_SPEC {
-            if record.payload != [1] {
-                return wire("malformed compatibility change_cipher_spec record");
-            }
-            continue;
+        if record.header.content_type == CONTENT_ALERT {
+            let (level, description) = parse_alert(&record.payload)?;
+            return hs_err(format!("server sent alert level={level} description={description} during handshake"));
         }
-        if record.header.content_type != CONTENT_APPLICATION_DATA {
-            return wire(format!(
-                "unexpected plaintext record type {} in encrypted server flight",
-                record.header.content_type
-            ));
-        }
-        let (content, inner_type) =
-            open_record(&server_hs_aead, &server_hs_keys.iv, server_hs_seq, &record)?;
-        server_hs_seq += 1;
-        if inner_type != CONTENT_HANDSHAKE {
-            if inner_type == CONTENT_ALERT {
-                let (level, description) = parse_alert(&content)?;
-                return hs_err(format!("server sent encrypted alert level={level} description={description} during handshake"));
-            }
-            return hs_err(format!(
-                "unexpected inner content type {inner_type} in server handshake flight"
-            ));
-        }
-        encrypted_hs.push(&content);
-        while let Some(message) = encrypted_hs.pop() {
-            let ty = message[0];
-            match (stage, ty) {
-                (Stage::Ee, HS_ENCRYPTED_EXTENSIONS) => {
-                    let body = parse_handshake_message(&message, HS_ENCRYPTED_EXTENSIONS)?;
-                    let exts = parse_extension_list(body)?;
-                    for (ty, _) in &exts {
-                        if matches!(
-                            *ty,
-                            EXT_SUPPORTED_GROUPS
-                                | EXT_KEY_SHARE
-                                | EXT_PRE_SHARED_KEY
-                                | EXT_EARLY_DATA
-                        ) {
-                            return hs_err(format!("forbidden EncryptedExtensions extension {ty}"));
-                        }
-                    }
-                    let alpn = alpn_from_encrypted_extensions(&exts)?;
-                    if let Some(alpn) = alpn {
-                        if !config.alpn_protocols.contains(&alpn) {
-                            return hs_err("server selected an unoffered ALPN protocol");
-                        }
-                        if alpn != b"http/1.1" {
-                            return hs_err("server selected non-HTTP/1.1 ALPN; this client only implements HTTP/1.1");
-                        }
-                    }
-                    transcript.extend_from_slice(&message);
-                    stage = Stage::Cert;
-                }
-                (Stage::Cert, HS_CERTIFICATE) => {
-                    let body = parse_handshake_message(&message, HS_CERTIFICATE)?;
-                    let (context, certs) = parse_certificate_body(body)?;
-                    if !context.is_empty() {
-                        return hs_err(
-                            "server Certificate has a non-empty certificate_request_context",
-                        );
-                    }
-                    chain = certs;
-                    transcript.extend_from_slice(&message);
-                    stage = Stage::Cv;
-                }
-                (Stage::Cv, HS_CERTIFICATE_VERIFY) => {
-                    let body = parse_handshake_message(&message, HS_CERTIFICATE_VERIFY)?;
-                    let (scheme, sig) = parse_certificate_verify_body(body)?;
-                    let transcript_hash = suite.hash().hash(&transcript);
-                    let mut signed = vec![0x20; 64];
-                    signed.extend_from_slice(b"TLS 1.3, server CertificateVerify");
-                    signed.push(0);
-                    signed.extend_from_slice(&transcript_hash);
-                    cv_signed_content = signed.clone();
-                    cert_report = Some(verify_server_certificate(
-                        &config.server_name,
-                        &chain,
-                        scheme,
-                        &sig,
-                        &signed,
-                        config.now_unix,
-                        config.p256_ca_policy,
-                    )?);
-                    cv_scheme = scheme;
-                    cv_signature = sig;
-                    transcript.extend_from_slice(&message);
-                    stage = Stage::Fin;
-                }
-                (Stage::Fin, HS_FINISHED) => {
-                    let body = parse_handshake_message(&message, HS_FINISHED)?;
-                    let expected = finished_verify_data(
-                        suite,
-                        &secrets.server_handshake_traffic,
-                        &transcript,
-                    )?;
-                    if body != expected.as_slice() {
-                        return hs_err("server Finished verify_data mismatch");
-                    }
-                    transcript.extend_from_slice(&message);
-                    stage = Stage::Done;
-                }
-                (_, HS_CERTIFICATE_REQUEST) => {
-                    return hs_err("server requested client certificate authentication, which this notary client does not support");
-                }
-                _ => return hs_err(format!("server flight message type {ty} out of order")),
-            }
+        flight.push_record(&record)?;
+    }
+    let verified = flight.finish()?;
+    if let Some(alpn) = &verified.alpn {
+        if alpn != b"http/1.1" {
+            return hs_err("server selected non-HTTP/1.1 ALPN; this client only implements HTTP/1.1");
         }
     }
+    let transcript = verified.transcript.clone();
+    let mut encrypted_hs = HandshakeReassembler::default();
+    encrypted_hs.push(&verified.trailing_handshake);
 
     let mut hello_transcript = client_hello.clone();
     hello_transcript.extend_from_slice(&server_hello_message);
@@ -695,11 +615,11 @@ pub fn handshake_with_key_exchange<S: Read + Write>(
         cipher_suite: suite,
         client_hello,
         server_hello: server_hello_message,
-        certificate_chain: chain,
-        certificate_verify_scheme: cv_scheme,
-        certificate_verify_signature: cv_signature,
-        certificate_verify_signed_content: cv_signed_content,
-        certificate_report: cert_report.expect("CertificateVerify stage completed"),
+        certificate_chain: verified.certificate_chain,
+        certificate_verify_scheme: verified.certificate_verify_scheme,
+        certificate_verify_signature: verified.certificate_verify_signature,
+        certificate_verify_signed_content: verified.certificate_verify_signed_content,
+        certificate_report: verified.certificate_report,
         hello_hash,
         handshake_hash,
         server_handshake_traffic_secret: secrets.server_handshake_traffic.clone(),

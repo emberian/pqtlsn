@@ -43,6 +43,18 @@ impl CipherSuite {
         }
     }
 
+    /// The `pqtlsn-crypto` name of this suite, if the MPC client implements it.
+    #[must_use]
+    pub fn to_mpc(self) -> Option<pqtlsn_crypto::tls13::CipherSuite> {
+        pqtlsn_crypto::tls13::CipherSuite::from_id(self.code())
+    }
+
+    /// The suite of a `pqtlsn-crypto` name.
+    #[must_use]
+    pub fn from_mpc(s: pqtlsn_crypto::tls13::CipherSuite) -> Self {
+        Self::from_u16(s.id()).expect("every MPC suite is a TLS suite")
+    }
+
     pub fn hash(self) -> HashAlgorithm {
         match self {
             Self::Aes256GcmSha384 => HashAlgorithm::Sha384,

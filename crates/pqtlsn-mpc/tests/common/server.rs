@@ -1,0 +1,227 @@
+//! A minimal TLS 1.3 server for offline end-to-end tests: one connection, either suite, the
+//! client's single ML-KEM or hybrid key share, an Ed25519 certificate from a test root, and
+//! a fixed HTTP response. Built from the stock (non-MPC) primitives only.
+
+use pqtlsn_crypto::aead;
+use pqtlsn_crypto::rng::Prg;
+use pqtlsn_crypto::tls13::{self, CipherSuite, NamedGroup};
+use pqtlsn_tls::wire::*;
+use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair, SigningKey, PKCS_ED25519};
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::thread::JoinHandle;
+
+/// A deliberate server misbehaviour.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ServerFault {
+    None,
+    /// Sign `CertificateVerify` over a different transcript.
+    BadCertificateVerify,
+    /// Send a wrong `Finished`.
+    BadFinished,
+    /// Present a certificate for another name.
+    WrongName,
+    /// Send a ServerHello whose ciphertext differs from the one the keys come from.
+    CorruptCiphertext,
+}
+
+pub struct TestPki {
+    pub root_der: Vec<u8>,
+    chain: Vec<Vec<u8>>,
+    other_chain: Vec<Vec<u8>>,
+    leaf_key: KeyPair,
+}
+
+pub fn pki() -> TestPki {
+    let root_key = KeyPair::generate_for(&PKCS_ED25519).unwrap();
+    let mut root_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    root_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let root = root_params.self_signed(&root_key).unwrap();
+    let issuer = Issuer::new(root_params, root_key);
+    let leaf_key = KeyPair::generate_for(&PKCS_ED25519).unwrap();
+    let leaf = CertificateParams::new(vec!["notary.test".to_string()]).unwrap().signed_by(&leaf_key, &issuer).unwrap();
+    let other = CertificateParams::new(vec!["elsewhere.test".to_string()]).unwrap().signed_by(&leaf_key, &issuer).unwrap();
+    TestPki {
+        root_der: root.der().to_vec(),
+        chain: vec![leaf.der().to_vec()],
+        other_chain: vec![other.der().to_vec()],
+        leaf_key,
+    }
+}
+
+pub const RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 14\r\nConnection: close\r\n\r\n{\"balance\":42}";
+
+/// What the server saw.
+#[derive(Debug, Default)]
+pub struct Seen {
+    pub request: Vec<u8>,
+    pub client_finished_ok: bool,
+    /// `server_application_traffic_secret_0` as the server derived it.
+    pub sats: Vec<u8>,
+}
+
+fn read_record(s: &mut TcpStream) -> std::io::Result<(u8, Vec<u8>)> {
+    let mut h = [0u8; 5];
+    s.read_exact(&mut h)?;
+    let len = usize::from(u16::from_be_bytes([h[3], h[4]]));
+    let mut p = vec![0u8; len];
+    s.read_exact(&mut p)?;
+    Ok((h[0], p))
+}
+
+fn record(ty: u8, payload: &[u8]) -> Vec<u8> {
+    let mut v = vec![ty, 3, 3];
+    v.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    v.extend_from_slice(payload);
+    v
+}
+
+struct Dir {
+    suite: CipherSuite,
+    key: [u8; 32],
+    iv: [u8; 12],
+    seq: u64,
+}
+
+impl Dir {
+    fn new(suite: CipherSuite, secret: &[u8]) -> Self {
+        let (k, iv) = tls13::traffic_keys(suite.hash(), secret, 32);
+        Self { suite, key: k.try_into().unwrap(), iv, seq: 0 }
+    }
+
+    fn seal(&mut self, ty: u8, content: &[u8]) -> Vec<u8> {
+        let mut inner = content.to_vec();
+        inner.push(ty);
+        let aad = tls13::record_aad(inner.len() + 16);
+        let ct = aead::seal(self.suite.aead(), &self.key, &tls13::record_nonce(&self.iv, self.seq), &aad, &inner);
+        self.seq += 1;
+        record(CONTENT_APPLICATION_DATA, &ct)
+    }
+
+    fn open(&mut self, payload: &[u8]) -> Option<(u8, Vec<u8>)> {
+        let aad = tls13::record_aad(payload.len());
+        let mut inner = aead::open(self.suite.aead(), &self.key, &tls13::record_nonce(&self.iv, self.seq), &aad, payload)?;
+        self.seq += 1;
+        let ty = inner.pop()?;
+        Some((ty, inner))
+    }
+}
+
+/// Serve one connection on a fresh local port. Returns the port and the server thread.
+pub fn serve(pki: TestPki, group: NamedGroup, suite: CipherSuite, fault: ServerFault) -> (u16, JoinHandle<Seen>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let h = std::thread::spawn(move || {
+        let (mut s, _) = listener.accept().unwrap();
+        s.set_read_timeout(Some(std::time::Duration::from_secs(120))).unwrap();
+        let mut seen = Seen::default();
+        let _ = run(&mut s, &pki, group, suite, fault, &mut seen);
+        seen
+    });
+    (port, h)
+}
+
+fn run(s: &mut TcpStream, pki: &TestPki, group: NamedGroup, suite: CipherSuite, fault: ServerFault, seen: &mut Seen) -> std::io::Result<()> {
+    let mut prg = Prg::from_os();
+    let (_, ch) = read_record(s)?;
+    let body = parse_handshake_message(&ch, HS_CLIENT_HELLO).unwrap();
+    let hello = parse_client_hello_body(body).unwrap();
+    let share = hello.key_shares().unwrap()[0].1.clone();
+    let kx = super::server_key_exchange(group, &share, &mut prg);
+
+    let mut sh_body = vec![3, 3];
+    sh_body.extend_from_slice(&prg.seed());
+    encode_vec8(&mut sh_body, &hello.legacy_session_id);
+    sh_body.extend_from_slice(&suite.id().to_be_bytes());
+    sh_body.push(0);
+    let mut exts = Vec::new();
+    exts.extend_from_slice(&EXT_SUPPORTED_VERSIONS.to_be_bytes());
+    exts.extend_from_slice(&[0, 2, 3, 4]);
+    let mut ks = group.id().to_be_bytes().to_vec();
+    let mut sent_share = kx.share.clone();
+    if fault == ServerFault::CorruptCiphertext {
+        let n = sent_share.len();
+        for b in &mut sent_share[n / 2..n / 2 + 64] {
+            *b ^= 0x5a;
+        }
+    }
+    encode_vec16(&mut ks, &sent_share);
+    exts.extend_from_slice(&EXT_KEY_SHARE.to_be_bytes());
+    encode_vec16(&mut exts, &ks);
+    encode_vec16(&mut sh_body, &exts);
+    let sh = handshake_message(HS_SERVER_HELLO, &sh_body);
+    s.write_all(&record(CONTENT_HANDSHAKE, &sh))?;
+    s.write_all(&record(CONTENT_CHANGE_CIPHER_SPEC, &[1]))?;
+
+    let alg = suite.hash();
+    let mut transcript = ch.clone();
+    transcript.extend_from_slice(&sh);
+    let hs = tls13::handshake_secret(alg, &kx.shared_secret);
+    let (chts, shts) = tls13::handshake_traffic_secrets(alg, &hs, &alg.hash(&transcript));
+    let mut out = Dir::new(suite, &shts);
+
+    let mut flight = Vec::new();
+    let ee = handshake_message(HS_ENCRYPTED_EXTENSIONS, &[0, 0]);
+    transcript.extend_from_slice(&ee);
+    flight.extend_from_slice(&ee);
+    let chain = if fault == ServerFault::WrongName { &pki.other_chain } else { &pki.chain };
+    let mut cert_list = Vec::new();
+    for c in chain {
+        encode_vec24(&mut cert_list, c);
+        cert_list.extend_from_slice(&[0, 0]);
+    }
+    let mut cert_body = vec![0];
+    encode_vec24(&mut cert_body, &cert_list);
+    let cert = handshake_message(HS_CERTIFICATE, &cert_body);
+    transcript.extend_from_slice(&cert);
+    flight.extend_from_slice(&cert);
+    let mut signed = vec![0x20; 64];
+    signed.extend_from_slice(b"TLS 1.3, server CertificateVerify\0");
+    let mut th = alg.hash(&transcript);
+    if fault == ServerFault::BadCertificateVerify {
+        th[0] ^= 1;
+    }
+    signed.extend_from_slice(&th);
+    let sig = pki.leaf_key.sign(&signed).unwrap();
+    let mut cv_body = 0x0807u16.to_be_bytes().to_vec();
+    encode_vec16(&mut cv_body, &sig);
+    let cv = handshake_message(HS_CERTIFICATE_VERIFY, &cv_body);
+    transcript.extend_from_slice(&cv);
+    flight.extend_from_slice(&cv);
+    let mut fin_data = tls13::finished_verify_data(alg, &shts, &alg.hash(&transcript));
+    if fault == ServerFault::BadFinished {
+        fin_data[0] ^= 1;
+    }
+    let fin = handshake_message(HS_FINISHED, &fin_data);
+    transcript.extend_from_slice(&fin);
+    flight.extend_from_slice(&fin);
+    // EncryptedExtensions and Certificate in one record, CertificateVerify and Finished in another.
+    let split = ee.len() + cert.len();
+    s.write_all(&out.seal(CONTENT_HANDSHAKE, &flight[..split]))?;
+    s.write_all(&out.seal(CONTENT_HANDSHAKE, &flight[split..]))?;
+
+    let mut cin = Dir::new(suite, &chts);
+    let ms = tls13::master_secret(alg, &hs);
+    let (cats, sats) = tls13::application_traffic_secrets(alg, &ms, &alg.hash(&transcript));
+    seen.sats = sats.clone();
+    loop {
+        let (ty, payload) = read_record(s)?;
+        if ty == CONTENT_CHANGE_CIPHER_SPEC {
+            continue;
+        }
+        let Some((_, msg)) = cin.open(&payload) else { return Ok(()) };
+        let want = handshake_message(HS_FINISHED, &tls13::finished_verify_data(alg, &chts, &alg.hash(&transcript)));
+        seen.client_finished_ok = msg == want;
+        break;
+    }
+    let mut app_in = Dir::new(suite, &cats);
+    let (_, payload) = read_record(s)?;
+    let Some((_, req)) = app_in.open(&payload) else { return Ok(()) };
+    seen.request = req;
+    let mut app_out = Dir::new(suite, &sats);
+    s.write_all(&app_out.seal(CONTENT_HANDSHAKE, &handshake_message(HS_NEW_SESSION_TICKET, &[0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 0x42, 0, 0])))?;
+    s.write_all(&app_out.seal(CONTENT_APPLICATION_DATA, RESPONSE))?;
+    s.write_all(&app_out.seal(CONTENT_ALERT, &[1, 0]))?;
+    s.flush()?;
+    Ok(())
+}

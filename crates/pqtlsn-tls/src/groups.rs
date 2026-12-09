@@ -77,6 +77,18 @@ impl NamedGroup {
         }
     }
 
+    /// The `pqtlsn-crypto` name of this group, if the MPC client implements it.
+    #[must_use]
+    pub fn to_mpc(self) -> Option<pqtlsn_crypto::tls13::NamedGroup> {
+        pqtlsn_crypto::tls13::NamedGroup::from_id(self.code())
+    }
+
+    /// The group of a `pqtlsn-crypto` name.
+    #[must_use]
+    pub fn from_mpc(g: pqtlsn_crypto::tls13::NamedGroup) -> Self {
+        Self::from_u16(g.id()).expect("every MPC group is a TLS group")
+    }
+
     /// Whether the group has no elliptic-curve leg.
     pub fn is_pure_post_quantum(self) -> bool {
         matches!(self, Self::MlKem768 | Self::MlKem1024)

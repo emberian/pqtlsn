@@ -72,6 +72,16 @@ fn map_cert_verify_scheme(
     }
 }
 
+/// The trust anchors a chain must end in.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub enum Roots {
+    /// The Mozilla root program (`webpki-roots`).
+    #[default]
+    Mozilla,
+    /// Explicit DER root certificates (test PKIs and private deployments).
+    Custom(Vec<Vec<u8>>),
+}
+
 /// Verify the server's exact transmitted chain to Mozilla WebPKI roots, its SAN for `hostname`,
 /// and its TLS 1.3 `CertificateVerify` signature over `signed_content`.
 ///
@@ -86,6 +96,30 @@ pub fn verify_server_certificate(
     signed_content: &[u8],
     now_unix: u64,
     policy: P256CaPolicy,
+) -> Result<CertificateChainReport> {
+    verify_server_certificate_with_roots(
+        hostname,
+        chain,
+        signature_scheme,
+        signature,
+        signed_content,
+        now_unix,
+        policy,
+        &Roots::Mozilla,
+    )
+}
+
+/// [`verify_server_certificate`] against an explicit set of trust anchors.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_server_certificate_with_roots(
+    hostname: &str,
+    chain: &[Vec<u8>],
+    signature_scheme: u16,
+    signature: &[u8],
+    signed_content: &[u8],
+    now_unix: u64,
+    policy: P256CaPolicy,
+    roots: &Roots,
 ) -> Result<CertificateChainReport> {
     if chain.is_empty() {
         return certificate("empty certificate chain");
@@ -105,17 +139,32 @@ pub fn verify_server_certificate(
     let server_name = ServerName::try_from(hostname)
         .map_err(|e| Error::Certificate(format!("invalid server name for WebPKI: {e:?}")))?;
     let time = UnixTime::since_unix_epoch(Duration::from_secs(now_unix));
+    let custom_der: Vec<CertificateDer<'_>> = match roots {
+        Roots::Mozilla => Vec::new(),
+        Roots::Custom(ders) => ders.iter().map(|d| CertificateDer::from(d.as_slice())).collect(),
+    };
+    let custom: Vec<rustls_pki_types::TrustAnchor<'_>> = custom_der
+        .iter()
+        .map(|d| {
+            webpki::anchor_from_trusted_cert(d)
+                .map_err(|e| Error::Certificate(format!("unusable trust anchor: {e:?}")))
+        })
+        .collect::<Result<_>>()?;
+    let anchors: &[rustls_pki_types::TrustAnchor<'_>] = match roots {
+        Roots::Mozilla => webpki_roots::TLS_SERVER_ROOTS,
+        Roots::Custom(_) => &custom,
+    };
     let path = leaf
         .verify_for_usage(
             webpki::ALL_VERIFICATION_ALGS,
-            webpki_roots::TLS_SERVER_ROOTS,
+            anchors,
             &intermediates,
             time,
             KeyUsage::server_auth(),
             None,
             None,
         )
-        .map_err(|e| Error::Certificate(format!("Mozilla WebPKI path validation failed: {e:?}")))?;
+        .map_err(|e| Error::Certificate(format!("WebPKI path validation failed: {e:?}")))?;
     leaf.verify_is_valid_for_subject_name(&server_name)
         .map_err(|e| {
             Error::Certificate(format!("certificate SAN does not match {hostname}: {e:?}"))

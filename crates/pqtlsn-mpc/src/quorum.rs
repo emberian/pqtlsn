@@ -32,11 +32,12 @@ pub const STATEMENT_CONTEXT: &[u8] = b"pqtlsn/statement/v1";
 pub struct Statement {
     pub group: NamedGroup,
     pub suite: CipherSuite,
-    /// Digest of the server's certificate chain as validated by the TLS layer.
+    /// [`cert_chain_digest`] of the chain each seat verified itself.
     pub server_cert_digest: [u8; 32],
     /// [`request_commitment`] of the request records the session produced.
     pub req_commit: [u8; 32],
-    /// Digest of the response ciphertext records, fixed before anyone can decrypt them.
+    /// [`response_commitment`] of the response records each seat holds, fixed before anyone can
+    /// decrypt them.
     pub resp_ciphertext_commit: [u8; 32],
 }
 
@@ -74,6 +75,37 @@ impl Statement {
 #[must_use]
 pub fn extend_request_commitment(prev: &[u8; 32], record: &[u8]) -> [u8; 32] {
     sha3_256_parts(&[b"pqtlsn/request", prev, &(record.len() as u64).to_le_bytes(), record])
+}
+
+/// The digest a seat attests for a certificate chain: SHA3-256 over the length-prefixed DER
+/// certificates in transmitted order.
+#[must_use]
+pub fn cert_chain_digest(chain: &[Vec<u8>]) -> [u8; 32] {
+    let mut parts: Vec<Vec<u8>> = vec![b"pqtlsn/cert-chain".to_vec()];
+    for c in chain {
+        parts.push((c.len() as u64).to_le_bytes().to_vec());
+        parts.push(c.clone());
+    }
+    let refs: Vec<&[u8]> = parts.iter().map(Vec::as_slice).collect();
+    sha3_256_parts(&refs)
+}
+
+/// The commitment to the server's encrypted application records, each framed by a four-byte
+/// big-endian length.
+#[must_use]
+pub fn response_commitment_framed(framed: &[u8]) -> [u8; 32] {
+    sha3_256_parts(&[b"pqtlsn/response", &(framed.len() as u64).to_le_bytes(), framed])
+}
+
+/// [`response_commitment_framed`] of a list of records.
+#[must_use]
+pub fn response_commitment(records: &[Vec<u8>]) -> [u8; 32] {
+    let mut framed = Vec::new();
+    for r in records {
+        framed.extend_from_slice(&(r.len() as u32).to_be_bytes());
+        framed.extend_from_slice(r);
+    }
+    response_commitment_framed(&framed)
 }
 
 /// The commitment to a whole list of request records.
@@ -237,6 +269,8 @@ impl SessionParty {
                     s.group == cfg.group
                         && s.suite == cfg.suite
                         && s.req_commit == self.request_commit
+                        && Some(s.server_cert_digest) == self.server_cert_digest
+                        && Some(s.resp_ciphertext_commit) == self.resp_commit
                         && self.signed_statement.as_ref().map_or(true, |prev| *prev == stmt_bytes)
                         && !self.released
                         && self.sats_share.is_some()
@@ -291,6 +325,7 @@ pub fn verify_release(seat_keys: &[Vec<u8>], threshold: usize, release: &Release
 mod tests {
     use super::*;
     use crate::session::{Config, HandshakeEngine, Mode, Session};
+    use pqtlsn_tls::flight::FlightPolicy;
     use pqtlsn_crypto::rng::Prg;
 
     #[test]
@@ -324,13 +359,14 @@ mod tests {
     }
 
     const REQ: [u8; 32] = [5; 32];
+    const RESP: u8 = 1;
 
     /// A session whose parties hold a Shamir sharing of a known padded secret, as the application
     /// stage would leave them, without running the MPC. Seats in `bad` commit to a wrong share.
     fn synthetic(seats: usize, t: usize, bad: &[usize]) -> (Session, Vec<u8>) {
         let mut cfg = Config::new(NamedGroup::MlKem1024, CipherSuite::ChaCha20Poly1305Sha256, Mode::Quorum { seats, threshold: t });
         cfg.seal_links = false;
-        let mut s = Session::unprepared(cfg).unwrap();
+        let mut s = Session::unprepared(cfg, FlightPolicy::web("notary.test", 0)).unwrap();
         let mut prg = Prg::from_os();
         let (sats, pad) = (prg.bytes(32), prg.bytes(32));
         let q: Vec<u8> = sats.iter().zip(&pad).map(|(a, b)| a ^ b).collect();
@@ -348,6 +384,8 @@ mod tests {
         for p in &mut s.parties {
             p.share_commitments = Some(coms.clone());
             p.request_commit = REQ;
+            p.server_cert_digest = Some([1; 32]);
+            p.resp_commit = Some([RESP; 32]);
         }
         s.parties[0].sats_pad = Some(pad);
         (s, sats)
@@ -366,7 +404,7 @@ mod tests {
     #[test]
     fn a_quorum_releases_and_the_receipts_verify() {
         let (mut s, sats) = synthetic(5, 3, &[]);
-        let r = s.commit_and_release(&statement(1)).unwrap();
+        let r = s.commit_and_release(&statement(RESP)).unwrap();
         assert_eq!(r.server_application_traffic_secret, sats);
         assert_eq!(r.receipts.len(), 5);
         assert!(r.rejected_seats.is_empty() && r.corrected_seats.is_empty());
@@ -420,10 +458,36 @@ mod tests {
         for p in &mut s.parties {
             p.party.fault = Fault::None;
         }
+        // Seats 2, 3 and 4 hold a different response (and so would sign statement 2); seats 0
+        // and 1 are bound to statement 1.
+        for seat in [2, 3, 4] {
+            s.parties[seat + 1].resp_commit = Some([2; 32]);
+        }
         let r = s.commit_and_release(&statement(2)).unwrap();
         let signers: Vec<usize> = r.receipts.iter().map(|x| x.seat).collect();
         assert_eq!(signers, vec![2, 3, 4]);
         assert!(!s.parties[1].released && !s.parties[2].released);
+    }
+
+    /// A seat signs only values it computed: the certificate digest from the flight it verified
+    /// and the commitment to the response records it holds.
+    #[test]
+    fn a_statement_with_values_the_seat_did_not_compute_is_refused() {
+        let (mut s, sats) = synthetic(3, 2, &[]);
+        let mut st = statement(RESP);
+        st.server_cert_digest = [9; 32];
+        assert_eq!(s.commit_and_release(&st).unwrap_err(), MpcError::Refused("fewer than t seats signed the statement"));
+        let mut st = statement(RESP);
+        st.resp_ciphertext_commit = [9; 32];
+        assert_eq!(s.commit_and_release(&st).unwrap_err(), MpcError::Refused("fewer than t seats signed the statement"));
+        assert!(s.parties[1..].iter().all(|p| p.signed_statement.is_none()));
+        // A seat that never verified a flight signs nothing at all.
+        s.parties[1].server_cert_digest = None;
+        s.parties[2].server_cert_digest = None;
+        assert!(s.commit_and_release(&statement(RESP)).is_err());
+        s.parties[1].server_cert_digest = Some([1; 32]);
+        s.parties[2].server_cert_digest = Some([1; 32]);
+        assert_eq!(s.commit_and_release(&statement(RESP)).unwrap().server_application_traffic_secret, sats);
     }
 
     #[test]
@@ -477,9 +541,10 @@ mod tests {
 
     #[test]
     fn disjoint_quorums_are_not_configurable() {
+        let p = FlightPolicy::web("notary.test", 0);
         let cfg = Config::new(NamedGroup::MlKem1024, CipherSuite::ChaCha20Poly1305Sha256, Mode::Quorum { seats: 4, threshold: 2 });
-        assert!(Session::unprepared(cfg).is_err());
+        assert!(Session::unprepared(cfg, p.clone()).is_err());
         let cfg = Config::new(NamedGroup::MlKem1024, CipherSuite::ChaCha20Poly1305Sha256, Mode::Quorum { seats: 4, threshold: 3 });
-        assert!(Session::unprepared(cfg).is_ok());
+        assert!(Session::unprepared(cfg, p).is_ok());
     }
 }

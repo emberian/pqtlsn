@@ -29,7 +29,10 @@ use crate::gadgets::{self, Bits};
 use crate::garble::{Handle, Output, Stage};
 use crate::net::{Stats, Traffic};
 use crate::party::{all_ok, commitment, local_parties, run_all, AsParty, Fault, Party};
-use crate::quorum::{extend_request_commitment, Release, ReleaseOutcome, Statement};
+use crate::error::Check;
+use crate::quorum::{cert_chain_digest, extend_request_commitment, response_commitment_framed, Release, ReleaseOutcome, Statement};
+use pqtlsn_tls::flight::{check_hellos, verify_flight, FlightPolicy};
+use pqtlsn_tls::{CipherSuite as TlsSuite, NamedGroup as TlsGroup};
 use pqtlsn_crypto::aead::chacha20_poly1305_mac_data;
 use pqtlsn_crypto::field::{Fe1305, Fe25519};
 use pqtlsn_crypto::keccak::{sha3_256, sha3_256_parts};
@@ -183,23 +186,48 @@ pub struct HandshakeSecrets {
     pub server: Vec<u8>,
 }
 
+/// The server flight as every party verified it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FlightOutcome {
+    pub secrets: HandshakeSecrets,
+    /// `ClientHello .. server Finished`, the transcript the client `Finished` is computed over.
+    pub transcript: Vec<u8>,
+    /// [`crate::quorum::cert_chain_digest`] of the verified chain.
+    pub server_cert_digest: [u8; 32],
+    pub certificate_chain: Vec<Vec<u8>>,
+}
+
 /// The seam the TLS layer drives: everything a TLS 1.3 client does with key material.
+///
+/// Every argument is raw wire data. An implementation with several parties hands each byte string
+/// from the prover to every other party, and each party derives what it needs from the bytes
+/// itself: nothing a party relies on is a value the prover computed.
 pub trait HandshakeEngine {
     fn group(&self) -> NamedGroup;
     fn suite(&self) -> CipherSuite;
     /// The `key_share` entry for the ClientHello.
     fn client_key_share(&mut self) -> Result<Vec<u8>>;
-    /// Consume the server's `key_share` and the transcript hash of `ClientHello..ServerHello`;
-    /// returns `client_handshake_traffic_secret` and `server_handshake_traffic_secret`.
-    fn handshake_secrets(&mut self, server_key_share: &[u8], hello_hash: &[u8]) -> Result<HandshakeSecrets>;
-    /// Derive the application traffic keys from the transcript hash of
-    /// `ClientHello..server Finished`. Nothing is revealed.
-    fn application_keys(&mut self, handshake_hash: &[u8]) -> Result<()>;
+    /// The `ClientHello` and `ServerHello` handshake messages as sent and received. Every party
+    /// checks that the `ClientHello` carries the jointly generated share and that the
+    /// `ServerHello` answers it, takes the ciphertext from the `ServerHello`, hashes the same
+    /// bytes into the transcript, and runs the one decapsulation the key share allows. The key
+    /// share is consumed whether or not this succeeds. Nothing is opened.
+    fn handshake(&mut self, client_hello: &[u8], server_hello: &[u8]) -> Result<()>;
+    /// The encrypted records that followed the `ServerHello`, as received. Every party holds
+    /// them before the handshake traffic secrets open; then every party verifies the certificate
+    /// chain, `CertificateVerify` and the server `Finished` itself.
+    fn server_flight(&mut self, records: &[Vec<u8>]) -> Result<FlightOutcome>;
+    /// Derive the application traffic keys from each party's own transcript hash. Nothing is
+    /// revealed.
+    fn application_keys(&mut self) -> Result<()>;
     /// Encrypt one application-data record (header, ciphertext, tag). Bytes in `private` ranges
     /// are known to the prover only.
     fn encrypt_request(&mut self, plaintext: &[u8], private: &[Range<usize>]) -> Result<Vec<u8>>;
     /// The commitment to all request records so far, as the seats compute it.
     fn request_commitment(&self) -> [u8; 32];
+    /// The server's encrypted application records, as received and before anyone can read them;
+    /// returns their commitment as every party computed it.
+    fn response(&mut self, records: &[Vec<u8>]) -> Result<[u8; 32]>;
     /// Have the statement signed and obtain `server_application_traffic_secret_0`.
     fn commit_and_release(&mut self, statement: &Statement) -> Result<Release>;
 }
@@ -234,8 +262,9 @@ fn everyone(n: usize) -> Vec<usize> {
 // The four circuits.
 // ---------------------------------------------------------------------------------------------
 
-/// Decode, G, HKDF-Extract and the handshake-phase Derive-Secrets. Opens `CHTS || SHTS`, keeps
-/// the master secret.
+/// Decode, G, HKDF-Extract and the handshake-phase Derive-Secrets. Opens nothing: keeps
+/// `CHTS || SHTS` (opened by [`open_stage`] once every party holds the server flight) and the
+/// master secret.
 #[must_use]
 pub fn handshake_stage(cfg: &Config, ek_hash: &[u8; 32], server_share: &[u8], hello_hash: &[u8]) -> Stage {
     let n = cfg.mode.parties();
@@ -272,8 +301,23 @@ pub fn handshake_stage(cfg: &Config, ek_hash: &[u8; 32], server_share: &[u8], he
         ),
         circuit: b.finish(),
         carried: vec![],
-        outputs: vec![Output { bits: secrets, to: everyone(n) }],
-        keep: ms,
+        outputs: vec![],
+        keep: secrets.into_iter().chain(ms).collect(),
+    }
+}
+
+/// Open session secrets to every party: no gates.
+#[must_use]
+pub fn open_stage(cfg: &Config, tag: &str, handles: &[Handle], binding: &[u8]) -> Stage {
+    let n = cfg.mode.parties();
+    let mut b = Builder::new();
+    let bits = b.carried(handles.len());
+    Stage {
+        id: stage_id(tag, &[&[n as u8], binding]),
+        circuit: b.finish(),
+        carried: handles.to_vec(),
+        outputs: vec![Output { bits, to: everyone(n) }],
+        keep: vec![],
     }
 }
 
@@ -402,10 +446,24 @@ pub struct SessionParty {
     pub(crate) identity: mldsa::SigningKey,
     /// ML-DSA-87 verification keys of all parties, by party index.
     pub(crate) roster: Vec<Vec<u8>>,
-    key: Option<EphemeralKeyShare>,
-    key_generated: bool,
+    /// What this party requires of the server's certificate and flight.
+    pub(crate) policy: FlightPolicy,
+    pub(crate) key: Option<EphemeralKeyShare>,
+    pub(crate) key_generated: bool,
     ek_hash: [u8; 32],
-    master: Option<Vec<Handle>>,
+    /// The joint client `key_share`, as this party computed it at key generation.
+    client_share: Vec<u8>,
+    /// `ClientHello || ServerHello`, checked by this party.
+    hellos: Option<Vec<u8>>,
+    /// `CHTS || SHTS`, shared until the server flight is held by everyone.
+    hs_secrets: Option<Vec<Handle>>,
+    pub(crate) master: Option<Vec<Handle>>,
+    /// The transcript hash through the server `Finished`, from this party's own verification.
+    handshake_hash: Option<Vec<u8>>,
+    /// [`crate::quorum::cert_chain_digest`] of the chain this party verified.
+    pub(crate) server_cert_digest: Option<[u8; 32]>,
+    /// This party's commitment to the response records it holds.
+    pub(crate) resp_commit: Option<[u8; 32]>,
     client_keys: Option<Vec<Handle>>,
     seq: u64,
     pub(crate) request_commit: [u8; 32],
@@ -533,21 +591,85 @@ impl SessionParty {
         }
         self.key = Some(EphemeralKeyShare { mlkem: Some(secret), x25519: scalar });
         self.key_generated = true;
+        self.client_share = share.clone();
         Ok(share)
     }
 
-    /// Decapsulation and the handshake key schedule.
-    pub fn handshake(&mut self, server_share: &[u8], hello_hash: &[u8]) -> Result<HandshakeSecrets> {
-        let cfg = self.cfg;
-        let hl = cfg.suite.hash().out_len();
-        if server_share.len() != cfg.group.server_share_len() || hello_hash.len() != hl {
-            return Err(MpcError::Malformed("server key share or transcript hash length"));
+    /// The prover hands `data` to every seat; returns this party's copy. Then every party
+    /// broadcasts a digest of its copy and compares: a prover that showed two parties different
+    /// bytes is caught here, before anything depends on them. Two rounds.
+    pub(crate) fn relay(&mut self, tag: &'static [u8], data: Option<&[u8]>) -> Result<Vec<u8>> {
+        let mine = if self.party.me() == 0 {
+            let data = data.ok_or(MpcError::Protocol("the prover relays data it holds"))?.to_vec();
+            let last = self.party.n() - 1;
+            for p in self.party.net.peers().collect::<Vec<_>>() {
+                let mut copy = data.clone();
+                if self.party.fault == Fault::RelayTamper && p == last && !copy.is_empty() {
+                    let i = copy.len() / 2;
+                    copy[i] ^= 1;
+                }
+                self.party.net.send(p, copy)?;
+            }
+            data
+        } else {
+            self.party.net.recv(0)?
+        };
+        let digest = sha3_256_parts(&[b"pqtlsn/relay/", tag, &self.party.sid, &(mine.len() as u64).to_le_bytes(), &mine]);
+        self.party.net.send_all(&digest)?;
+        let got = self.party.net.recv_all()?;
+        for p in self.party.net.peers() {
+            if got[p] != digest {
+                return Err(MpcError::Cheat { check: Check::Broadcast, peer: Some(p) });
+            }
         }
+        Ok(mine)
+    }
+
+    /// Hello binding, decapsulation and the handshake key schedule. The key share is consumed
+    /// first, so any failure below leaves nothing that could decapsulate again.
+    pub fn handshake(&mut self, hellos: Option<(&[u8], &[u8])>) -> Result<()> {
         if !self.key_generated {
             return Err(MpcError::Protocol("generate the client key share first"));
         }
         // The one decapsulation this key share will ever perform.
         let key = self.key.take().ok_or(MpcError::KeyShareConsumed)?;
+        let cfg = self.cfg;
+        let joined = hellos.map(|(ch, sh)| {
+            let mut v = (ch.len() as u32).to_be_bytes().to_vec();
+            v.extend_from_slice(ch);
+            v.extend_from_slice(sh);
+            v
+        });
+        let got = self.relay(b"hellos", joined.as_deref())?;
+        if got.len() < 4 || got.len() - 4 < u32::from_be_bytes(got[..4].try_into().unwrap()) as usize {
+            return Err(MpcError::Malformed("relayed hellos"));
+        }
+        let ch_len = u32::from_be_bytes(got[..4].try_into().unwrap()) as usize;
+        let (ch, sh) = got[4..].split_at(ch_len);
+        let binding = if self.party.fault == Fault::SkipChecks {
+            None
+        } else {
+            Some(
+                check_hellos(ch, sh, TlsGroup::from_mpc(cfg.group), &self.client_share, &self.policy.server_name, &[TlsSuite::from_mpc(cfg.suite)])
+                    .map_err(|_| MpcError::Cheat { check: Check::Transcript, peer: Some(0) })?,
+            )
+        };
+        let (server_share, transcript) = match binding {
+            Some(b) => (b.server_share, b.transcript),
+            None => {
+                // A prover that skips its own checks still has to use the bytes' share.
+                let parsed = pqtlsn_tls::wire::parse_handshake_message(sh, pqtlsn_tls::wire::HS_SERVER_HELLO)
+                    .and_then(pqtlsn_tls::wire::parse_server_hello_body)
+                    .map_err(|_| MpcError::Malformed("ServerHello"))?;
+                let mut t = ch.to_vec();
+                t.extend_from_slice(sh);
+                (parsed.key_exchange, t)
+            }
+        };
+        if server_share.len() != cfg.group.server_share_len() {
+            return Err(MpcError::Malformed("server key share length"));
+        }
+        let hello_hash = cfg.suite.hash().hash(&transcript);
         let ct_len = cfg.params().ct_len();
         let me = self.party.me();
         let mut dec = key.decapsulate(&server_share[..ct_len], me == 0)?;
@@ -572,23 +694,93 @@ impl SessionParty {
             }
             inputs.extend((0..255).map(|i| u8::from(share.bit(i))));
         }
-        let stage = handshake_stage(&cfg, &self.ek_hash, server_share, hello_hash);
+        let stage = handshake_stage(&cfg, &self.ek_hash, &server_share, &hello_hash);
         let out = self.party.run_stage(&stage, &inputs)?;
         inputs.zeroize();
-        let secrets = from_bits(out.outputs[0].as_ref().expect("public output"));
-        self.master = Some(out.kept);
-        Ok(HandshakeSecrets { client: secrets[..hl].to_vec(), server: secrets[hl..].to_vec() })
+        let hl = cfg.suite.hash().out_len();
+        let (secrets, master) = out.kept.split_at(16 * hl);
+        self.hs_secrets = Some(secrets.to_vec());
+        self.master = Some(master.to_vec());
+        self.hellos = Some(transcript);
+        Ok(())
+    }
+
+    /// Hold the encrypted server flight, then open the handshake traffic secrets and verify the
+    /// flight with them.
+    pub fn server_flight(&mut self, records: Option<&[Vec<u8>]>) -> Result<FlightOutcome> {
+        let cfg = self.cfg;
+        let hs = self.hs_secrets.take().ok_or(MpcError::Protocol("handshake first"))?;
+        let transcript = self.hellos.clone().ok_or(MpcError::Protocol("handshake first"))?;
+        let framed = records.map(|r| {
+            let mut v = Vec::new();
+            for rec in r {
+                v.extend_from_slice(&(rec.len() as u32).to_be_bytes());
+                v.extend_from_slice(rec);
+            }
+            v
+        });
+        // Every party holds the flight (and has compared digests) before anything opens.
+        let flight = self.relay(b"server-flight", framed.as_deref())?;
+        let mut recs = Vec::new();
+        let mut rest = flight.as_slice();
+        while !rest.is_empty() {
+            if rest.len() < 4 {
+                return Err(MpcError::Malformed("relayed flight"));
+            }
+            let len = u32::from_be_bytes(rest[..4].try_into().unwrap()) as usize;
+            if rest.len() - 4 < len {
+                return Err(MpcError::Malformed("relayed flight"));
+            }
+            recs.push(rest[4..4 + len].to_vec());
+            rest = &rest[4 + len..];
+        }
+        let flight_digest = sha3_256(&flight);
+        let opened = self.party.run_stage(&open_stage(&cfg, "handshake-secrets", &hs, &flight_digest), &[])?;
+        let secrets = from_bits(opened.outputs[0].as_ref().expect("public output"));
+        let hl = cfg.suite.hash().out_len();
+        let (chts, shts) = secrets.split_at(hl);
+        let verified = verify_flight(&self.policy, TlsSuite::from_mpc(cfg.suite), shts, transcript, &recs)
+            .map_err(|_| MpcError::Refused("the server flight does not verify"))?;
+        let digest = cert_chain_digest(&verified.certificate_chain);
+        self.handshake_hash = Some(cfg.suite.hash().hash(&verified.transcript));
+        self.server_cert_digest = Some(digest);
+        Ok(FlightOutcome {
+            secrets: HandshakeSecrets { client: chts.to_vec(), server: shts.to_vec() },
+            transcript: verified.transcript,
+            server_cert_digest: digest,
+            certificate_chain: verified.certificate_chain,
+        })
+    }
+
+    /// Hold the server's encrypted application records and commit to them.
+    pub fn response(&mut self, records: Option<&[Vec<u8>]>) -> Result<[u8; 32]> {
+        if self.client_keys.is_none() {
+            return Err(MpcError::Protocol("application keys first"));
+        }
+        if self.resp_commit.is_some() {
+            return Err(MpcError::Protocol("the response is already committed"));
+        }
+        let framed = records.map(|r| {
+            let mut v = Vec::new();
+            for rec in r {
+                v.extend_from_slice(&(rec.len() as u32).to_be_bytes());
+                v.extend_from_slice(rec);
+            }
+            v
+        });
+        let got = self.relay(b"response", framed.as_deref())?;
+        let c = response_commitment_framed(&got);
+        self.resp_commit = Some(c);
+        Ok(c)
     }
 
     /// Application traffic keys, and the seats' commitments to their shares of `SATS_0 xor pad`.
-    pub fn application_keys(&mut self, handshake_hash: &[u8]) -> Result<()> {
+    pub fn application_keys(&mut self) -> Result<()> {
         let cfg = self.cfg;
         let hl = cfg.suite.hash().out_len();
-        if handshake_hash.len() != hl {
-            return Err(MpcError::Malformed("transcript hash length"));
-        }
+        let handshake_hash = self.handshake_hash.clone().ok_or(MpcError::Protocol("verify the server flight first"))?;
         let master = self.master.take().ok_or(MpcError::Protocol("handshake secrets first"))?;
-        let stage = application_stage(&cfg, &master, handshake_hash);
+        let stage = application_stage(&cfg, &master, &handshake_hash);
         let (me, seats, t) = (self.party.me(), cfg.mode.seats(), cfg.mode.threshold());
         let mut mine = self.party.prg.bytes(if me == 0 { hl } else { (t - 1) * hl });
         let out = self.party.run_stage(&stage, &to_bits(&mine))?;
@@ -702,18 +894,27 @@ pub struct Session {
     stats: Arc<Stats>,
     /// Phases in the order they ran.
     pub phases: Vec<Phase>,
+    /// Each party's error in the last phase, if it failed there.
+    pub last_errors: Vec<Option<MpcError>>,
 }
 
 impl Session {
-    /// Create the parties, key the links, run the base OTs and all preprocessing.
-    pub fn new(cfg: Config) -> Result<Self> {
-        let mut s = Self::unprepared(cfg)?;
+    /// Whether no party holds a key share that could still decapsulate.
+    #[must_use]
+    pub fn key_consumed_everywhere(&self) -> bool {
+        self.parties.iter().all(|p| p.key.is_none())
+    }
+
+    /// Create the parties, key the links, run the base OTs and all preprocessing. Every party
+    /// verifies the server against `policy` (in a deployment, each seat brings its own).
+    pub fn new(cfg: Config, policy: FlightPolicy) -> Result<Self> {
+        let mut s = Self::unprepared(cfg, policy)?;
         s.prepare()?;
         Ok(s)
     }
 
     /// The parties without any protocol run yet (tests that inject faults before setup).
-    pub fn unprepared(cfg: Config) -> Result<Self> {
+    pub fn unprepared(cfg: Config, policy: FlightPolicy) -> Result<Self> {
         let n = cfg.mode.parties();
         let (seats, t) = (cfg.mode.seats(), cfg.mode.threshold());
         if t == 0 || t > seats || n > 200 {
@@ -741,10 +942,17 @@ impl Session {
                     cfg,
                     identity,
                     roster: roster.clone(),
+                    policy: policy.clone(),
                     key: None,
                     key_generated: false,
                     ek_hash: [0; 32],
+                    client_share: Vec::new(),
+                    hellos: None,
+                    hs_secrets: None,
                     master: None,
+                    handshake_hash: None,
+                    server_cert_digest: None,
+                    resp_commit: None,
                     client_keys: None,
                     seq: 0,
                     request_commit: [0; 32],
@@ -756,21 +964,29 @@ impl Session {
                 }
             })
             .collect();
-        Ok(Self { parties, cfg, stats, phases: Vec::new() })
+        Ok(Self { parties, cfg, stats, phases: Vec::new(), last_errors: Vec::new() })
     }
 
     /// Links, base OTs and preprocessing.
     pub fn prepare(&mut self) -> Result<()> {
+        self.setup()?;
+        self.phase("preprocessing", SessionParty::preprocess)?;
+        Ok(())
+    }
+
+    /// Links and base OTs only; triples are then made when a stage first needs them.
+    pub fn setup(&mut self) -> Result<()> {
         self.phase("links", SessionParty::link)?;
         self.phase("base-ot", |p| p.party.setup_ot())?;
-        self.phase("preprocessing", SessionParty::preprocess)?;
         Ok(())
     }
 
     fn phase<T: Send>(&mut self, name: &'static str, f: impl Fn(&mut SessionParty) -> Result<T> + Sync) -> Result<Vec<T>> {
         let before = self.stats.snapshot();
         let start = Instant::now();
-        let r = all_ok(run_all(&mut self.parties, f));
+        let results = run_all(&mut self.parties, f);
+        self.last_errors = results.iter().map(|r| r.as_ref().err().cloned()).collect();
+        let r = all_ok(results);
         self.phases.push(Phase { name, wall: start.elapsed(), traffic: self.stats.snapshot().since(&before) });
         r
     }
@@ -853,27 +1069,31 @@ impl HandshakeEngine for Session {
         Self::agree(self.phase("keygen", SessionParty::keygen)?)
     }
 
-    fn handshake_secrets(&mut self, server_key_share: &[u8], hello_hash: &[u8]) -> Result<HandshakeSecrets> {
-        if server_key_share.len() != self.cfg.group.server_share_len() || hello_hash.len() != self.cfg.suite.hash().out_len() {
-            return Err(MpcError::Malformed("server key share or transcript hash length"));
-        }
-        if !self.parties[0].key_generated {
-            return Err(MpcError::Protocol("generate the client key share first"));
-        }
-        if self.parties.iter().any(|p| p.key.is_none()) {
-            return Err(MpcError::KeyShareConsumed);
-        }
-        Self::agree(self.phase("handshake", |p| p.handshake(server_key_share, hello_hash))?)
+    // `handshake` has no early return: every party consumes its key share before it checks
+    // anything, so a refused or failed attempt cannot be followed by another decapsulation.
+    fn handshake(&mut self, client_hello: &[u8], server_hello: &[u8]) -> Result<()> {
+        self.phase("handshake", |p| p.handshake((p.party.me() == 0).then_some((client_hello, server_hello)))).map(|_| ())
     }
 
-    fn application_keys(&mut self, handshake_hash: &[u8]) -> Result<()> {
-        if handshake_hash.len() != self.cfg.suite.hash().out_len() {
-            return Err(MpcError::Malformed("transcript hash length"));
+    fn server_flight(&mut self, records: &[Vec<u8>]) -> Result<FlightOutcome> {
+        if self.parties[0].hs_secrets.is_none() {
+            return Err(MpcError::Protocol("handshake first"));
         }
-        if self.parties[0].master.is_none() {
-            return Err(MpcError::Protocol("handshake secrets first"));
+        Self::agree(self.phase("server-flight", |p| p.server_flight((p.party.me() == 0).then_some(records)))?)
+    }
+
+    fn application_keys(&mut self) -> Result<()> {
+        if self.parties[0].handshake_hash.is_none() || self.parties[0].master.is_none() {
+            return Err(MpcError::Protocol("verify the server flight first"));
         }
-        self.phase("application-keys", |p| p.application_keys(handshake_hash)).map(|_| ())
+        self.phase("application-keys", SessionParty::application_keys).map(|_| ())
+    }
+
+    fn response(&mut self, records: &[Vec<u8>]) -> Result<[u8; 32]> {
+        if self.parties[0].client_keys.is_none() {
+            return Err(MpcError::Protocol("application keys first"));
+        }
+        Self::agree(self.phase("response", |p| p.response((p.party.me() == 0).then_some(records)))?)
     }
 
     fn encrypt_request(&mut self, plaintext: &[u8], private: &[Range<usize>]) -> Result<Vec<u8>> {
