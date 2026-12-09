@@ -320,31 +320,10 @@ pub enum Artifact {
     /// `PqTlsn.Circuit.Arith.cbdCount_circuit_eval` (all 16 inputs); `cbd_shares` is the
     /// key-generation consequence.
     Cbd2Count,
-    /// FIPS 197 Algorithm 2 (`KeyExpansion`) for AES-128: input `8 q + b` is bit `b` of key byte
-    /// `q`; output `32 i + 8 r + b` is bit `b` of byte `r` of word `w[i]`, `i < 44`. Theorem
-    /// `PqTlsn.Circuit.Aes.expand_circuit_eval` (`nk = 4`, `nr = 10`). 1,280 AND.
-    Aes128Expand,
-    /// As [`Artifact::Aes128Expand`] for AES-256 (`nk = 8`, `nr = 14`, 60 words). 1,664 AND.
-    Aes256Expand,
-    /// FIPS 197 Algorithm 1 (`Cipher`) with `Nr = 10` and the round keys as inputs: input
-    /// `128 j + 8 i + b` is bit `b` of byte `i` of round key `j` (the expansion's outputs in their
-    /// order), input `1408 + 8 i + b` bit `b` of input byte `i`; output `8 i + b` is bit `b` of
-    /// output byte `i`. Theorem `PqTlsn.Circuit.Aes.cipher_circuit_eval`; the S-box is the 32-AND
-    /// circuit of Boyar and Peralta (ePrint 2009/191). 5,120 AND.
-    Aes128Cipher,
-    /// As [`Artifact::Aes128Cipher`] with `Nr = 14` (round keys on inputs `0 .. 1919`, the block
-    /// at `1920`). 7,168 AND.
-    Aes256Cipher,
-    /// Multiplication in `GF(2^128)` with the GCM field polynomial (NIST SP 800-38D §6.3):
-    /// input `i` is the coefficient of `x^i` of `a`, input `128 + i` that of `b`; output `i` that
-    /// of `a • b`. In a GCM block the coefficient of `x^i` is bit `7 - i % 8` of byte `i / 8`.
-    /// Theorem `PqTlsn.Circuit.Gf128.gf128_circuit_eval` (Karatsuba to single bits). 2,187 AND,
-    /// none when one operand is public.
-    Gf128Mul,
 }
 
 impl Artifact {
-    pub const ALL: [Self; 22] = [
+    pub const ALL: [Self; 17] = [
         Self::Sha256Compress,
         Self::Sha512Compress,
         Self::KeccakF1600,
@@ -362,11 +341,6 @@ impl Artifact {
         Self::Add2e128,
         Self::PrintableAscii,
         Self::Cbd2Count,
-        Self::Aes128Expand,
-        Self::Aes256Expand,
-        Self::Aes128Cipher,
-        Self::Aes256Cipher,
-        Self::Gf128Mul,
     ];
 
     /// The decode circuit for `parties` shares rounded to `bits` bits, if one is emitted.
@@ -403,11 +377,6 @@ impl Artifact {
             Self::Add2e128 => "add_2e128",
             Self::PrintableAscii => "printable_ascii",
             Self::Cbd2Count => "cbd2_count",
-            Self::Aes128Expand => "aes128_expand",
-            Self::Aes256Expand => "aes256_expand",
-            Self::Aes128Cipher => "aes128_cipher",
-            Self::Aes256Cipher => "aes256_cipher",
-            Self::Gf128Mul => "gf128_mul",
         }
     }
 
@@ -432,18 +401,13 @@ impl Artifact {
             Self::Add2e128 => include_str!("../artifacts/add_2e128.xorand"),
             Self::PrintableAscii => include_str!("../artifacts/printable_ascii.xorand"),
             Self::Cbd2Count => include_str!("../artifacts/cbd2_count.xorand"),
-            Self::Aes128Expand => include_str!("../artifacts/aes128_expand.xorand"),
-            Self::Aes256Expand => include_str!("../artifacts/aes256_expand.xorand"),
-            Self::Aes128Cipher => include_str!("../artifacts/aes128_cipher.xorand"),
-            Self::Aes256Cipher => include_str!("../artifacts/aes256_cipher.xorand"),
-            Self::Gf128Mul => include_str!("../artifacts/gf128_mul.xorand"),
         }
     }
 
     /// The parsed circuit (parsed once per process).
     #[must_use]
     pub fn circuit(self) -> &'static XorAnd {
-        static CELLS: [OnceLock<XorAnd>; 22] = [const { OnceLock::new() }; 22];
+        static CELLS: [OnceLock<XorAnd>; 17] = [const { OnceLock::new() }; 17];
         CELLS[self as usize].get_or_init(|| XorAnd::parse(self.text()).unwrap_or_else(|e| panic!("{}: {e}", self.name())))
     }
 }
@@ -529,10 +493,6 @@ impl Prog {
 /// The emitted programs, their pinned files and the Lean theorem each one carries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Program {
-    /// RFC 8446 §7.1/§7.3 from the master secret (input bytes 0..32) and the transcript hash
-    /// through the server `Finished` (bytes 32..64), SHA-256: `CATS_0 ‖ SATS_0 ‖ key(32) ‖
-    /// iv(12)`, byte `i` bit `b` at `8 i + b`. Theorem `PqTlsn.Circuit.Kdf.appKeys_eval`.
-    AppKeysSha256,
     /// The handshake stage for ML-KEM groups and SHA-256 suites, 2 parties with 6-bit rounded
     /// shares: inputs party `p`'s bit `j` of coefficient `i` at `(256 p + i) k + j`, then `H(ek)`
     /// and the transcript hash through `ServerHello` (32 bytes each); outputs
@@ -546,8 +506,9 @@ pub enum Program {
     HandshakeN4K7,
     /// 5 parties, 7-bit shares.
     HandshakeN5K7,
-    /// The SHA-256 application stage's computed outputs: [`Program::AppKeysSha256`]'s 108 bytes,
-    /// then `SHA3-512("pqtlsn/sats" ‖ SATS_0)[..32]` ([`crate::quorum::sats_commitment`]).
+    /// RFC 8446 §7.1/§7.3 from the master secret (input bytes 0..32) and the transcript hash
+    /// through the server `Finished` (bytes 32..64), SHA-256: `CATS_0 ‖ SATS_0 ‖ key(32) ‖
+    /// iv(12)` (byte `i` bit `b` at `8 i + b`), then `SHA3-512("pqtlsn/sats" ‖ SATS_0)[..32]` ([`crate::quorum::sats_commitment`]).
     /// Theorem `PqTlsn.Circuit.AppStage.appStage_eval`.
     AppStageSha256,
     /// RFC 8446 §7.2 for SHA-256: input a traffic secret (32 bytes), output
@@ -589,8 +550,7 @@ pub enum Program {
 }
 
 impl Program {
-    pub const ALL: [Self; 18] = [
-        Self::AppKeysSha256,
+    pub const ALL: [Self; 17] = [
         Self::HandshakeN2K6,
         Self::HandshakeN2K7,
         Self::HandshakeN3K6,
@@ -640,7 +600,6 @@ impl Program {
     #[must_use]
     pub fn name(self) -> &'static str {
         match self {
-            Self::AppKeysSha256 => "app_keys_sha256",
             Self::HandshakeN2K6 => "handshake_mlkem_sha256_n2_k6",
             Self::HandshakeN2K7 => "handshake_mlkem_sha256_n2_k7",
             Self::HandshakeN3K6 => "handshake_mlkem_sha256_n3_k6",
@@ -664,7 +623,6 @@ impl Program {
     #[must_use]
     pub fn text(self) -> &'static str {
         match self {
-            Self::AppKeysSha256 => include_str!("../artifacts/app_keys_sha256.prog"),
             Self::HandshakeN2K6 => include_str!("../artifacts/handshake_mlkem_sha256_n2_k6.prog"),
             Self::HandshakeN2K7 => include_str!("../artifacts/handshake_mlkem_sha256_n2_k7.prog"),
             Self::HandshakeN3K6 => include_str!("../artifacts/handshake_mlkem_sha256_n3_k6.prog"),
@@ -688,7 +646,7 @@ impl Program {
     /// The parsed program (parsed once per process).
     #[must_use]
     pub fn prog(self) -> &'static Prog {
-        static CELLS: [OnceLock<Prog>; 18] = [const { OnceLock::new() }; 18];
+        static CELLS: [OnceLock<Prog>; 17] = [const { OnceLock::new() }; 17];
         CELLS[self as usize].get_or_init(|| Prog::parse(self.text()).unwrap_or_else(|e| panic!("{}: {e}", self.name())))
     }
 }
@@ -1002,42 +960,6 @@ mod tests {
         assert_ne!(bits_to_bytes(&bad.eval(&input(&key, 1, &nonce))), block(&key, 1, &nonce).to_vec());
     }
 
-    /// The application-key program against `pqtlsn_crypto::kdf` (RFC 8446 §7.1/§7.3) on random
-    /// master secrets and transcript hashes, by evaluation and through the builder with the
-    /// transcript hash public; its cost is the twelve compressions of the composition it replaces.
-    #[test]
-    fn app_keys_program_matches_the_key_schedule() {
-        use crate::circuit::{bits_to_bytes, bytes_to_bits, const_bytes, Circuit};
-        use pqtlsn_crypto::kdf::{hkdf_expand_label, HashAlg};
-        use pqtlsn_crypto::rng::Prg;
-        let p = Program::AppKeysSha256.prog();
-        assert_eq!(p.calls.len(), 12);
-        let mut prg = Prg::new(&[0xa9; 32], 0);
-        for _ in 0..4 {
-            let (ms, hh) = (prg.seed(), prg.seed());
-            let alg = HashAlg::Sha256;
-            let cats = hkdf_expand_label(alg, &ms, "c ap traffic", &hh, 32);
-            let mut want = cats.clone();
-            want.extend(hkdf_expand_label(alg, &ms, "s ap traffic", &hh, 32));
-            want.extend(hkdf_expand_label(alg, &cats, "key", b"", 32));
-            want.extend(hkdf_expand_label(alg, &cats, "iv", b"", 12));
-            let mut x = bytes_to_bits(&ms);
-            x.extend(bytes_to_bits(&hh));
-            assert_eq!(bits_to_bytes(&p.eval(&x)), want);
-            let mut b = Builder::new();
-            let mut ins = b.inputs(0, 256);
-            ins.extend(const_bytes(&hh));
-            let outs = p.instantiate(&mut b, &ins);
-            let built = b.finish();
-            let w = built.eval(&bytes_to_bits(&ms));
-            let got: Vec<bool> = outs.iter().map(|o| Circuit::read(&w, *o)).collect();
-            assert_eq!(bits_to_bytes(&got), want);
-        }
-        // A program reading a wire it has not defined is refused.
-        let bad = Program::AppKeysSha256.text().replacen("| 0 24 |", "| 0 600 |", 1);
-        assert!(Prog::parse(&bad).is_err());
-    }
-
     /// Every handshake program against the native RFC 8446 schedule on the message the rounded
     /// shares decode to (`K = SHA3-512(m ‖ H(ek))[..32]`), by evaluation; the 2-party one also
     /// through the builder with `H(ek)` and the transcript hash public.
@@ -1193,7 +1115,20 @@ mod tests {
             let mut x = bytes_to_bits(&ms);
             x.extend(bytes_to_bits(&hh));
             assert_eq!(bits_to_bytes(&p.eval(&x)), want);
+            // Through the builder, the transcript hash public.
+            let mut b = Builder::new();
+            let mut ins = b.inputs(0, 256);
+            ins.extend(crate::circuit::const_bytes(&hh));
+            let outs = p.instantiate(&mut b, &ins);
+            let built = b.finish();
+            let w = built.eval(&bytes_to_bits(&ms));
+            let got: Vec<bool> = outs.iter().map(|o| crate::circuit::Circuit::read(&w, *o)).collect();
+            assert_eq!(bits_to_bytes(&got), want);
         }
+        // A program reading a wire it has not defined is refused.
+        let bad = Program::AppStageSha256.text().replacen("| 0 24 |", "| 0 600 |", 1);
+        assert_ne!(bad, Program::AppStageSha256.text());
+        assert!(Prog::parse(&bad).is_err());
     }
 
     /// The split-hybrid handshake program against the native schedule on IKM `K ‖ ss`.

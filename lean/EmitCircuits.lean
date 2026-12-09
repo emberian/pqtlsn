@@ -59,8 +59,7 @@ def artifacts : List (String × Circuit × String) :=
 
 /-- Programs of calls to the circuits above (`DIR/<name>.prog`, `PqTlsn.Circuit.Text.renderProg`). -/
 def programs : List (String × Prog × String) :=
-  [("app_keys_sha256", PqTlsn.Circuit.Kdf.appKeysProg, "PqTlsn.Circuit.Kdf.appKeys_eval"),
-   ("app_stage_sha256", PqTlsn.Circuit.AppStage.appStageProg, "PqTlsn.Circuit.AppStage.appStage_eval"),
+  [("app_stage_sha256", PqTlsn.Circuit.AppStage.appStageProg, "PqTlsn.Circuit.AppStage.appStage_eval"),
    ("key_update_sha256", PqTlsn.Circuit.KeyUpdate.keyUpdateProg, "PqTlsn.Circuit.KeyUpdate.keyUpdate_eval"),
    ("handshake_split_sha256", PqTlsn.Circuit.HandshakeSplit.splitProg, "PqTlsn.Circuit.HandshakeSplit.handshake_split_eval"),
    ("ks_h2_sha256", PqTlsn.Circuit.KeySchedule.h2Prog, "PqTlsn.Circuit.KeySchedule.h2_eval"),

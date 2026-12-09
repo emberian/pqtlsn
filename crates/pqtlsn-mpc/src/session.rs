@@ -586,18 +586,19 @@ pub fn application_stage(cfg: &Config, master: &[Handle]) -> Stage {
     let ms = b.carried(8 * hl);
     // The transcript hash through the server Finished: the seats' first inputs.
     let (handshake_hash, agree) = transcript_input(&mut b, n, hl);
-    // RFC 8446 §7.1/§7.3: SATS_0 and the client write key and IV. For SHA-256 this is the
-    // Lean-emitted program `app_keys_sha256.prog`, proved to output
-    // CATS_0 ‖ SATS_0 ‖ key ‖ iv (`PqTlsn.Circuit.Kdf.appKeys_eval`); SHA-384 composes the
-    // HMAC gadgets. Kept: CATS_0 ‖ key ‖ iv (CATS_0 for a client KeyUpdate,
-    // [`keyupdate::key_update_stage`]; keeping costs no gate).
-    let (sats, keep) = if alg == pqtlsn_crypto::kdf::HashAlg::Sha256 {
+    // RFC 8446 §7.1/§7.3: SATS_0, the client write key and IV, and the commitment
+    // SHA3-512("pqtlsn/sats" ‖ SATS_0)[..32] ([`crate::quorum::sats_commitment`]). For SHA-256
+    // this is the Lean-emitted program `app_stage_sha256.prog`, proved to output
+    // CATS_0 ‖ SATS_0 ‖ key ‖ iv ‖ commitment (`PqTlsn.Circuit.AppStage.appStage_eval`);
+    // SHA-384 composes the HMAC and SHA3 gadgets. Kept: CATS_0 ‖ key ‖ iv (CATS_0 for a client
+    // KeyUpdate, [`keyupdate::key_update_stage`]; keeping costs no gate).
+    let (sats, keep, commitment) = if alg == pqtlsn_crypto::kdf::HashAlg::Sha256 {
         let mut x = ms.clone();
         x.extend_from_slice(&handshake_hash);
-        let out = crate::xorand::Program::AppKeysSha256.prog().instantiate(&mut b, &x);
+        let out = crate::xorand::Program::AppStageSha256.prog().instantiate(&mut b, &x);
         let mut keep = out[..256].to_vec();
-        keep.extend_from_slice(&out[512..]);
-        (out[256..512].to_vec(), keep)
+        keep.extend_from_slice(&out[512..864]);
+        (out[256..512].to_vec(), keep, out[864..].to_vec())
     } else {
         let ms_key = gadgets::hmac_key(&mut b, alg, &ms);
         let cats = gadgets::hkdf_expand_label_bits(&mut b, &ms_key, "c ap traffic", &handshake_hash, hl);
@@ -606,7 +607,10 @@ pub fn application_stage(cfg: &Config, master: &[Handle]) -> Stage {
         let mut keep = cats.clone();
         keep.extend(gadgets::hkdf_expand_label(&mut b, &c_key, "key", b"", 32));
         keep.extend(gadgets::hkdf_expand_label(&mut b, &c_key, "iv", b"", 12));
-        (sats, keep)
+        let mut committed = const_bytes(crate::quorum::SATS_COMMITMENT_DOMAIN);
+        committed.extend_from_slice(&sats);
+        let commitment = gadgets::sha3_512_short(&mut b, &committed)[..256].to_vec();
+        (sats, keep, commitment)
     };
     let pad = b.inputs(0, 8 * hl);
     let q = b.xor_many(&sats, &pad);
@@ -622,9 +626,6 @@ pub fn application_stage(cfg: &Config, master: &[Handle]) -> Stage {
         })
         .collect();
     let shares = gadgets::shamir_shares(&mut b, &q, &coeffs, seats);
-    let mut committed = const_bytes(crate::quorum::SATS_COMMITMENT_DOMAIN);
-    committed.extend_from_slice(&sats);
-    let commitment = gadgets::sha3_512_short(&mut b, &committed)[..256].to_vec();
     let mut outputs: Vec<Output> = shares.into_iter().enumerate().map(|(j, bits)| Output { bits, to: vec![j + 1] }).collect();
     outputs.push(Output { bits: commitment, to: everyone(n) });
     outputs.extend(agree_output(agree, n));
@@ -713,7 +714,7 @@ pub fn tag_stage(cfg: &Config, s: &[Handle], seq: u64, ciphertext: &[u8]) -> Sta
         let more = b.inputs(g, 130);
         acc = gadgets::add_mod(&mut b, &acc, &more, &p);
     }
-    let tag = gadgets::add(&mut b, &acc[..128], &s_bits);
+    let tag = gadgets::add_2e128(&mut b, &acc[..128], &s_bits);
     Stage {
         id: stage_id("tag", &[&[n as u8], &seq.to_be_bytes(), ciphertext]),
         circuit: b.finish(),
