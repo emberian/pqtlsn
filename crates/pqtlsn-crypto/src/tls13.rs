@@ -163,10 +163,7 @@ pub fn handshake_secret(alg: HashAlg, shared_secret: &[u8]) -> Vec<u8> {
 /// `transcript_hash = Hash(ClientHello..ServerHello)`.
 #[must_use]
 pub fn handshake_traffic_secrets(alg: HashAlg, handshake_secret: &[u8], transcript_hash: &[u8]) -> (Vec<u8>, Vec<u8>) {
-    (
-        derive_secret(alg, handshake_secret, "c hs traffic", transcript_hash),
-        derive_secret(alg, handshake_secret, "s hs traffic", transcript_hash),
-    )
+    (derive_secret(alg, handshake_secret, "c hs traffic", transcript_hash), derive_secret(alg, handshake_secret, "s hs traffic", transcript_hash))
 }
 
 /// `Derive-Secret(handshake_secret, "derived", "")`: the salt of the master secret.
@@ -185,10 +182,7 @@ pub fn master_secret(alg: HashAlg, handshake_secret: &[u8]) -> Vec<u8> {
 /// `transcript_hash = Hash(ClientHello..server Finished)`.
 #[must_use]
 pub fn application_traffic_secrets(alg: HashAlg, master_secret: &[u8], transcript_hash: &[u8]) -> (Vec<u8>, Vec<u8>) {
-    (
-        derive_secret(alg, master_secret, "c ap traffic", transcript_hash),
-        derive_secret(alg, master_secret, "s ap traffic", transcript_hash),
-    )
+    (derive_secret(alg, master_secret, "c ap traffic", transcript_hash), derive_secret(alg, master_secret, "s ap traffic", transcript_hash))
 }
 
 /// `(write_key, write_iv)` of a traffic secret.
@@ -260,10 +254,7 @@ mod tests {
         let (hk, hiv) = traffic_keys(alg, &shts, 16);
         assert_eq!(hex(&hk), "3fce516009c21727d0f2e4e86ee403bc");
         assert_eq!(hex(&hiv), "5d313eb2671276ee13000b30");
-        assert_eq!(
-            hex(&handshake_derived(alg, &hs)),
-            "43de77e0c77713859a944db9db2590b53190a65b3ee2e4f12dd7a0bb7ce254b4"
-        );
+        assert_eq!(hex(&handshake_derived(alg, &hs)), "43de77e0c77713859a944db9db2590b53190a65b3ee2e4f12dd7a0bb7ce254b4");
         let ms = master_secret(alg, &hs);
         assert_eq!(hex(&ms), "18df06843d13a08bf2a449844c5f8a478001bc4d4c627984d5a41da8d0402919");
         let (cats, sats) = application_traffic_secrets(alg, &ms, &finished_hash);

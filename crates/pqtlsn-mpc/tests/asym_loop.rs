@@ -24,10 +24,7 @@ fn remote_session_loop() {
         let addr = listener.local_addr().unwrap();
         let np = policy.clone();
         let notary = NotaryConfig { policy: Box::new(move |_| Some(np.clone())), engines: vec![Engine::Asymmetric], identity_seed: [9; 32] };
-        let h = std::thread::Builder::new()
-            .name("notary".into())
-            .spawn(move || serve_notary(listener.accept().unwrap().0, &notary, |_| {}))
-            .unwrap();
+        let h = std::thread::Builder::new().name("notary".into()).spawn(move || serve_notary(listener.accept().unwrap().0, &notary, |_| {})).unwrap();
         let mut cfg = Config::new(NamedGroup::MlKem1024, CipherSuite::ChaCha20Poly1305Sha256, Mode::TwoParty);
         cfg.engine = Engine::Asymmetric;
         let mut s: Session = connect_prover(cfg, policy, std::net::TcpStream::connect(addr).unwrap()).unwrap();

@@ -95,12 +95,7 @@ impl Params {
     }
 
     fn code_seed(&self) -> [u8; 32] {
-        sha3_256_parts(&[
-            b"pqtlsn/ferret/local-code/v1",
-            &(self.n as u64).to_le_bytes(),
-            &(self.k as u64).to_le_bytes(),
-            &(D as u64).to_le_bytes(),
-        ])
+        sha3_256_parts(&[b"pqtlsn/ferret/local-code/v1", &(self.n as u64).to_le_bytes(), &(self.k as u64).to_le_bytes(), &(D as u64).to_le_bytes()])
     }
 }
 
@@ -320,11 +315,8 @@ fn poly_hash(v: &[u128], chi: u128) -> u128 {
 fn poly_hash_par(v: &[u128], chi: u128, threads: usize) -> u128 {
     let span = per_thread(v.len(), 1 << 12, threads);
     std::thread::scope(|sc| {
-        let parts: Vec<_> = v
-            .chunks(span)
-            .enumerate()
-            .map(|(i, c)| sc.spawn(move || gf128::mul(pow(chi, (i * span) as u64), poly_hash(c, chi))))
-            .collect();
+        let parts: Vec<_> =
+            v.chunks(span).enumerate().map(|(i, c)| sc.spawn(move || gf128::mul(pow(chi, (i * span) as u64), poly_hash(c, chi)))).collect();
         parts.into_iter().fold(0u128, |a, h| a ^ h.join().expect("poly hash worker"))
     })
 }
@@ -692,7 +684,13 @@ mod tests {
         (FerretSender::new(delta, sid, keys), FerretReceiver::new(sid, bits, macs))
     }
 
-    fn iterate(s: &mut FerretSender, r: &mut FerretReceiver, p: &Params, keep: usize, prg: &mut Prg) -> Result<(Vec<u128>, Vec<u8>, Vec<u128>), OtError> {
+    fn iterate(
+        s: &mut FerretSender,
+        r: &mut FerretReceiver,
+        p: &Params,
+        keep: usize,
+        prg: &mut Prg,
+    ) -> Result<(Vec<u128>, Vec<u8>, Vec<u128>), OtError> {
         let m1 = s.round1(p, keep, prg);
         let m2 = r.round2(p, keep, &m1, prg)?;
         let (m3, keys) = s.round3(&m2)?;
@@ -910,7 +908,15 @@ mod tests {
             let (bits, _) = r.finish(&m3).unwrap();
             println!(
                 "n = {}: {} fresh COTs, {} + {} + {} bytes; sender trees {:?}, receiver trees {:?}, sender check+code {:?}, receiver check+code {:?}",
-                p.n, keys.len(), m1.len(), m2.len(), m3.len(), t1, t2 - t1, t3 - t2, t.elapsed() - t3
+                p.n,
+                keys.len(),
+                m1.len(),
+                m2.len(),
+                m3.len(),
+                t1,
+                t2 - t1,
+                t3 - t2,
+                t.elapsed() - t3
             );
             assert_eq!(bits.len(), keys.len());
         }

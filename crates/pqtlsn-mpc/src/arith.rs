@@ -22,10 +22,10 @@
 use crate::abit::{pack_bits, unpack_bits};
 use crate::error::{MpcError, Result};
 use crate::party::Party;
+use pqtlsn_crypto::field::Fe25519;
 use pqtlsn_crypto::field::Fp;
 use pqtlsn_crypto::ot::hash::{hash4, tweak};
 use pqtlsn_crypto::wei25519::WeiPoint;
-use pqtlsn_crypto::field::Fe25519;
 
 const DOMAIN_MTA: u32 = 0x4d54_4121; // "MTA!"
 

@@ -31,8 +31,8 @@
 use crate::error::{cheat, Check, MpcError, Result};
 use crate::party::{Fault, Party};
 use pqtlsn_crypto::ct::{ct_eq, mask128};
-use pqtlsn_crypto::keccak::Sponge;
 use pqtlsn_crypto::keccak::sha3_256_parts;
+use pqtlsn_crypto::keccak::Sponge;
 use pqtlsn_crypto::ot::base::{sender_respond, BaseOtReceiver};
 use pqtlsn_crypto::ot::ext::{self, CotReceiver, CotSender, CHECK_BITS, KAPPA};
 #[cfg(any(test, feature = "fault-injection"))]
@@ -172,13 +172,7 @@ impl AuthBits {
     pub fn take(&mut self, count: usize) -> Self {
         assert!(count <= self.len(), "authenticated-bit pool exhausted");
         let at = self.len() - count;
-        Self {
-            w: self.w,
-            me: self.me,
-            bits: self.bits.split_off(at),
-            macs: self.macs.split_off(at * self.w),
-            keys: self.keys.split_off(at * self.w),
-        }
+        Self { w: self.w, me: self.me, bits: self.bits.split_off(at), macs: self.macs.split_off(at * self.w), keys: self.keys.split_off(at * self.w) }
     }
 
     pub fn append(&mut self, mut other: Self) {
@@ -363,8 +357,8 @@ impl Party {
         }
         for &p in &peers {
             let msg = self.net.recv(p)?;
-            let (pairs, reply) = sender_respond(&msg, KAPPA, &pair_sid(&self.sid, p, me), &mut self.prg)
-                .map_err(|_| MpcError::Malformed("base OT"))?;
+            let (pairs, reply) =
+                sender_respond(&msg, KAPPA, &pair_sid(&self.sid, p, me), &mut self.prg).map_err(|_| MpcError::Malformed("base OT"))?;
             iknp_recv[p] = Some(CotReceiver::new(&pairs));
             self.net.send(p, reply)?;
         }
@@ -400,11 +394,8 @@ impl Party {
         let mut chi_seeds: Vec<[u8; 32]> = vec![[0; 32]; self.n()];
         for &p in &peers {
             let u = self.net.recv(p)?;
-            let keys = iknp_send[p]
-                .as_mut()
-                .expect("set above")
-                .extend((m + CHECK_BITS) / 8, &u)
-                .map_err(|_| MpcError::Malformed("OT extension matrix"))?;
+            let keys =
+                iknp_send[p].as_mut().expect("set above").extend((m + CHECK_BITS) / 8, &u).map_err(|_| MpcError::Malformed("OT extension matrix"))?;
             chi_seeds[p] = self.prg.seed();
             let mut sender = FerretSender::new(delta, ferret_sid(&self.sid, me, p), keys[..m].to_vec());
             sender.threads = ferret_threads(self.n());
@@ -428,8 +419,7 @@ impl Party {
             let bits = unpack_all(&iknp_bits[p])[..m].to_vec();
             let mut receiver = FerretReceiver::new(ferret_sid(&self.sid, p, me), bits, iknp_macs[p][..m].to_vec());
             receiver.threads = ferret_threads(self.n());
-            let challenge =
-                receiver.round2(&ferret::SETUP, keep, &msg[32..], &mut self.prg).map_err(|_| MpcError::Malformed("Ferret trees"))?;
+            let challenge = receiver.round2(&ferret::SETUP, keep, &msg[32..], &mut self.prg).map_err(|_| MpcError::Malformed("Ferret trees"))?;
             let mut out = x.to_le_bytes().to_vec();
             out.extend_from_slice(&digest);
             out.extend_from_slice(&challenge);
@@ -498,8 +488,7 @@ impl Party {
                     self.finish_iteration(p, answer)?;
                 }
                 let receiver = self.pre.cot_recv[p].as_mut().ok_or(MpcError::Protocol("setup_ot first"))?;
-                let challenge =
-                    receiver.round2(&p_main, keep, trees, &mut self.prg).map_err(|_| MpcError::Malformed("Ferret trees"))?;
+                let challenge = receiver.round2(&p_main, keep, trees, &mut self.prg).map_err(|_| MpcError::Malformed("Ferret trees"))?;
                 self.net.send(p, challenge)?;
             }
             // As sender: answer, and send the next trees with it.

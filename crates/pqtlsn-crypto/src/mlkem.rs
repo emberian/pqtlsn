@@ -915,21 +915,13 @@ mod tests {
             for parties in [2usize, 3, 5] {
                 let mut prg = Prg::new(&[parties as u8; 32], params.k as u64);
                 let rho = prg.seed();
-                let (secrets, publics): (Vec<_>, Vec<_>) =
-                    (0..parties).map(|_| keygen_share(&params, &rho, &mut prg)).unzip();
-                let publics: Vec<Vec<Poly>> = publics
-                    .iter()
-                    .map(|t| decode_public_share(&params, &encode_public_share(t)).unwrap())
-                    .collect();
+                let (secrets, publics): (Vec<_>, Vec<_>) = (0..parties).map(|_| keygen_share(&params, &rho, &mut prg)).unzip();
+                let publics: Vec<Vec<Poly>> = publics.iter().map(|t| decode_public_share(&params, &encode_public_share(t)).unwrap()).collect();
                 let ek = combine_public_shares(&params, &rho, &publics);
                 validate_ek(&params, &ek).unwrap();
                 // A stock encapsulator.
                 let (ct, key) = encapsulate(&params, &ek, &mut prg).unwrap();
-                let shares: Vec<Poly> = secrets
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, s)| decaps_share(s, &ct, i == 0).unwrap())
-                    .collect();
+                let shares: Vec<Poly> = secrets.into_iter().enumerate().map(|(i, s)| decaps_share(s, &ct, i == 0).unwrap()).collect();
                 let m = decode_message(&shares);
                 assert_eq!(shared_secret_from_message(&m, &sha3_256(&ek)), key, "{} n = {parties}", params.name);
             }

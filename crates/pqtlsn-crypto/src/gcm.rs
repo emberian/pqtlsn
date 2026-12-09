@@ -130,14 +130,7 @@ mod tests {
 
     #[test]
     fn gcm_nist_test_case_14() {
-        check(
-            &"00".repeat(32),
-            &"00".repeat(12),
-            "",
-            &"00".repeat(16),
-            "cea7403d4d606b6e074ec5d3baf39d18",
-            "d0d1c8a799996bf0265b98b5d48ab919",
-        );
+        check(&"00".repeat(32), &"00".repeat(12), "", &"00".repeat(16), "cea7403d4d606b6e074ec5d3baf39d18", "d0d1c8a799996bf0265b98b5d48ab919");
     }
 
     #[test]

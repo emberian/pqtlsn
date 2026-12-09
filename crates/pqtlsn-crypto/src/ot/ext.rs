@@ -87,10 +87,7 @@ impl CotReceiver {
     #[must_use]
     pub fn new(seed_pairs: &[(u128, u128)]) -> Self {
         assert_eq!(seed_pairs.len(), KAPPA);
-        Self {
-            g0: seed_pairs.iter().map(|p| Prg::from_block(p.0, 0)).collect(),
-            g1: seed_pairs.iter().map(|p| Prg::from_block(p.1, 0)).collect(),
-        }
+        Self { g0: seed_pairs.iter().map(|p| Prg::from_block(p.0, 0)).collect(), g1: seed_pairs.iter().map(|p| Prg::from_block(p.1, 0)).collect() }
     }
 
     /// Extend by `8 * bits.len()` correlated OTs with the packed choice bits `bits` (bit `i` is

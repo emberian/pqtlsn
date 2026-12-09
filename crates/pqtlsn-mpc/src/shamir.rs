@@ -497,11 +497,7 @@ mod tests {
                     }
                     bad.sort_unstable();
                     let expect: Vec<u8> = bad.iter().map(|i| eval_point(*i)).collect();
-                    assert_eq!(
-                        gao_decode(&shares, t),
-                        Ok(Decoded { secret, corrupt: expect }),
-                        "t = {t}, m = {m}, e = {e}"
-                    );
+                    assert_eq!(gao_decode(&shares, t), Ok(Decoded { secret, corrupt: expect }), "t = {t}, m = {m}, e = {e}");
                 }
             }
         }
@@ -547,8 +543,7 @@ mod tests {
                     Ok(d) => {
                         miscorrected += 1;
                         assert!(d.corrupt.len() <= e, "t = {t}, e = {e}");
-                        let blames_honest =
-                            d.corrupt.iter().any(|x| !bad.iter().any(|i| eval_point(*i) == *x));
+                        let blames_honest = d.corrupt.iter().any(|x| !bad.iter().any(|i| eval_point(*i) == *x));
                         assert!(blames_honest, "t = {t}, e = {e}");
                         // The decoded word is a codeword: correcting the named shares cannot give
                         // back the sent one.

@@ -92,12 +92,20 @@ fn acvp_key_checks() {
         for f in lines("dkcheck", set) {
             let r = DecapsKey::from_bytes(&p, &unhex(f[4]));
             assert_eq!(r.is_ok(), f[3] == "1", "dkcheck set {set} tcId {}", f[2]);
-            if r.is_ok() { pass += 1 } else { fail += 1 }
+            if r.is_ok() {
+                pass += 1
+            } else {
+                fail += 1
+            }
         }
         for f in lines("ekcheck", set) {
             let r = mlkem::validate_ek(&p, &unhex(f[4]));
             assert_eq!(r.is_ok(), f[3] == "1", "ekcheck set {set} tcId {}", f[2]);
-            if r.is_ok() { pass += 1 } else { fail += 1 }
+            if r.is_ok() {
+                pass += 1
+            } else {
+                fail += 1
+            }
         }
         assert!(pass > 0 && fail > 0);
     }

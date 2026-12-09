@@ -154,8 +154,8 @@ mod tests {
     use crate::circuit::{bits_to_bytes, bytes_to_bits, Bit, Builder, Circuit};
     use crate::gadgets;
     use pqtlsn_crypto::kdf::HashAlg;
-    use pqtlsn_crypto::rng::Prg;
     use pqtlsn_crypto::ot::aes_hash::GarbleHash;
+    use pqtlsn_crypto::rng::Prg;
 
     /// Garble, encode an input, evaluate, decode: equals clear evaluation on every wire.
     fn round_trip(c: &Circuit, inputs: &[bool], prg: &mut Prg, base: u64) -> Vec<bool> {

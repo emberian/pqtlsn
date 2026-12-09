@@ -221,7 +221,14 @@ pub const SIGNED_HEADER_LEN: usize = 37;
 /// engines do not give the same guarantee (see [`crate::session::Engine`]), and a verifier that
 /// needs peek resistance reads it with [`SignedMessage::parse`] and refuses [`Engine::Asymmetric`].
 #[must_use]
-pub fn signed_message(sid: &[u8; 32], seats: usize, threshold: usize, engine: Engine, share_commitments: &[[u8; 32]], statement: &Statement) -> Vec<u8> {
+pub fn signed_message(
+    sid: &[u8; 32],
+    seats: usize,
+    threshold: usize,
+    engine: Engine,
+    share_commitments: &[[u8; 32]],
+    statement: &Statement,
+) -> Vec<u8> {
     let mut v = Vec::with_capacity(SIGNED_HEADER_LEN + 32 * share_commitments.len() + 100);
     v.extend_from_slice(sid);
     v.extend_from_slice(&(seats as u16).to_be_bytes());
@@ -308,9 +315,7 @@ fn decode_signatures(b: &[u8]) -> Result<Vec<SeatSignature>> {
     if !b.len().is_multiple_of(item) {
         return Err(MpcError::Malformed("quorum certificate"));
     }
-    Ok(b.chunks_exact(item)
-        .map(|c| SeatSignature { seat: usize::from(u16::from_be_bytes([c[0], c[1]])), signature: c[2..].to_vec() })
-        .collect())
+    Ok(b.chunks_exact(item).map(|c| SeatSignature { seat: usize::from(u16::from_be_bytes([c[0], c[1]])), signature: c[2..].to_vec() }).collect())
 }
 
 /// The prover's result of a successful release.
@@ -334,7 +339,10 @@ pub enum ReleaseOutcome {
     Prover(Release),
     /// The prover did not obtain the secret; the session is intact and may try again.
     NotReleased(&'static str),
-    Seat { signed: bool, released: bool },
+    Seat {
+        signed: bool,
+        released: bool,
+    },
 }
 
 impl SessionParty {
@@ -507,19 +515,22 @@ pub fn verify_release(seat_keys: &[Vec<u8>], threshold: usize, release: &Release
 mod tests {
     use super::*;
     use crate::session::{Config, HandshakeEngine, Mode, Session};
-    use pqtlsn_tls::flight::FlightPolicy;
     use pqtlsn_crypto::rng::Prg;
+    use pqtlsn_tls::flight::FlightPolicy;
 
     #[test]
     fn statement_round_trip_and_receipt_counting() {
-        let s = Statement {
-            req_commit: request_commitment(&[b"a".to_vec(), b"bc".to_vec()]),
-            ..statement_with([8; 32], 3)
-        };
+        let s = Statement { req_commit: request_commitment(&[b"a".to_vec(), b"bc".to_vec()]), ..statement_with([8; 32], 3) };
         assert_eq!(Statement::from_bytes(&s.to_bytes()).unwrap(), s);
         assert!(Statement::from_bytes(&s.to_bytes()[1..]).is_err());
         assert!(Statement::from_bytes(&[s.to_bytes(), vec![0]].concat()).is_err());
-        let s384 = Statement { suite: CipherSuite::Aes256GcmSha384, hello_hash: vec![4; 48], handshake_hash: vec![5; 48], server_handshake_traffic_secret: vec![6; 48], ..s.clone() };
+        let s384 = Statement {
+            suite: CipherSuite::Aes256GcmSha384,
+            hello_hash: vec![4; 48],
+            handshake_hash: vec![5; 48],
+            server_handshake_traffic_secret: vec![6; 48],
+            ..s.clone()
+        };
         assert_eq!(Statement::from_bytes(&s384.to_bytes()).unwrap(), s384);
         assert_ne!(request_commitment(&[b"ab".to_vec(), b"c".to_vec()]), s.req_commit);
         // The chains fix order and direction.
@@ -637,10 +648,7 @@ mod tests {
         let (mut s, _) = synthetic(3, 2, &[]);
         s.commit_and_release(&statement(&s, 1)).unwrap();
         // The prover has read the response and would like a different one attested.
-        assert_eq!(
-            s.commit_and_release(&statement(&s, 2)).unwrap_err(),
-            MpcError::Refused("fewer than t seats signed the statement")
-        );
+        assert_eq!(s.commit_and_release(&statement(&s, 2)).unwrap_err(), MpcError::Refused("fewer than t seats signed the statement"));
         // Even the same statement is not signed twice once shares are out.
         assert!(s.commit_and_release(&statement(&s, 1)).is_err());
         assert!(s.parties[1..].iter().all(|p| p.released));
@@ -653,10 +661,7 @@ mod tests {
         for seat in [1, 3, 4] {
             s.parties[seat + 1].party.fault = Fault::RefuseToSign;
         }
-        assert_eq!(
-            s.commit_and_release(&statement(&s, 1)).unwrap_err(),
-            MpcError::Refused("fewer than t seats signed the statement")
-        );
+        assert_eq!(s.commit_and_release(&statement(&s, 1)).unwrap_err(), MpcError::Refused("fewer than t seats signed the statement"));
         assert!(s.parties[1..].iter().all(|p| !p.released));
         // The two seats that signed statement 1 will not sign statement 2 ...
         s.parties[2].party.fault = Fault::None;
@@ -725,10 +730,7 @@ mod tests {
     fn a_short_certificate_releases_nothing() {
         let (mut s, _) = synthetic(3, 2, &[]);
         s.parties[0].party.fault = Fault::ShortCertificate;
-        assert_eq!(
-            s.commit_and_release(&statement(&s, 1)).unwrap_err(),
-            MpcError::Refused("fewer than t seats released a share")
-        );
+        assert_eq!(s.commit_and_release(&statement(&s, 1)).unwrap_err(), MpcError::Refused("fewer than t seats released a share"));
         assert!(s.parties[1..].iter().all(|p| !p.released));
     }
 

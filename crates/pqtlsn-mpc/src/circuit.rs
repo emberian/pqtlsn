@@ -128,10 +128,12 @@ impl Circuit {
         let mut slot = vec![NONE; n];
         let mut free: Vec<u32> = Vec::new();
         let mut next = 0u32;
-        let mut alloc = |free: &mut Vec<u32>| free.pop().unwrap_or_else(|| {
-            next += 1;
-            next - 1
-        });
+        let mut alloc = |free: &mut Vec<u32>| {
+            free.pop().unwrap_or_else(|| {
+                next += 1;
+                next - 1
+            })
+        };
         let mut inputs = Vec::with_capacity(self.inputs.len());
         for (w, src) in &self.inputs {
             let s = alloc(&mut free);
@@ -444,8 +446,14 @@ mod tests {
         let d = crate::gadgets::sha2(&mut b, pqtlsn_crypto::kdf::HashAlg::Sha256, &m);
         let mut outs: Vec<u32> = d.iter().filter_map(|w| if let Bit::Wire(w) = w { Some(*w) } else { None }).collect();
         // An input and an intermediate value also read after the circuit.
-        outs.push(match x[3] { Bit::Wire(w) => w, Bit::Const(_) => unreachable!() });
-        outs.push(match m[9] { Bit::Wire(w) => w, Bit::Const(_) => unreachable!() });
+        outs.push(match x[3] {
+            Bit::Wire(w) => w,
+            Bit::Const(_) => unreachable!(),
+        });
+        outs.push(match m[9] {
+            Bit::Wire(w) => w,
+            Bit::Const(_) => unreachable!(),
+        });
         let c = b.finish();
         let (cc, slots) = c.compile_slots(&outs);
         assert_eq!((cc.gates.len(), cc.ands, cc.inputs.len()), (c.gates.len(), c.ands, c.inputs.len()));

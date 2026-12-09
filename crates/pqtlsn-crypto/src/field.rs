@@ -84,12 +84,7 @@ impl<const K: u32, const C: u64> Fp<K, C> {
             borrow = b;
         }
         let keep = mask64(borrow == 1); // borrowed: v < p, keep v
-        [
-            (v[0] & keep) | (r[0] & !keep),
-            (v[1] & keep) | (r[1] & !keep),
-            (v[2] & keep) | (r[2] & !keep),
-            (v[3] & keep) | (r[3] & !keep),
-        ]
+        [(v[0] & keep) | (r[0] & !keep), (v[1] & keep) | (r[1] & !keep), (v[2] & keep) | (r[2] & !keep), (v[3] & keep) | (r[3] & !keep)]
     }
 
     /// Reduce a value of up to 512 bits.
@@ -273,12 +268,7 @@ impl<const K: u32, const C: u64> Fp<K, C> {
     #[must_use]
     pub fn select(choice: bool, a: &Self, b: &Self) -> Self {
         let m = mask64(choice);
-        Self([
-            (a.0[0] & m) | (b.0[0] & !m),
-            (a.0[1] & m) | (b.0[1] & !m),
-            (a.0[2] & m) | (b.0[2] & !m),
-            (a.0[3] & m) | (b.0[3] & !m),
-        ])
+        Self([(a.0[0] & m) | (b.0[0] & !m), (a.0[1] & m) | (b.0[1] & !m), (a.0[2] & m) | (b.0[2] & !m), (a.0[3] & m) | (b.0[3] & !m)])
     }
 
     /// Bit `i` of the canonical representative.

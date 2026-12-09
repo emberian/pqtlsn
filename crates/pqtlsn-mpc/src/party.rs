@@ -157,10 +157,7 @@ impl Party {
 pub fn local_parties(n: usize) -> (Vec<Party>, Arc<Stats>) {
     let (nets, stats) = local_mesh(n);
     let sid = Prg::from_os().seed();
-    let parties = nets
-        .into_iter()
-        .map(|net| Party::new(net, sid))
-        .collect();
+    let parties = nets.into_iter().map(|net| Party::new(net, sid)).collect();
     (parties, stats)
 }
 

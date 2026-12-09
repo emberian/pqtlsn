@@ -240,8 +240,7 @@ impl Party {
                     Gate::And { a, b, out } => {
                         let (a, b, out) = (a as usize, b as usize, out as usize);
                         let j = 2 * g as u64;
-                        let [ha0, ha1, hb0, hb1] =
-                            hs.hash_n([label0[a], label0[a] ^ delta, label0[b], label0[b] ^ delta], [j, j, j + 1, j + 1]);
+                        let [ha0, ha1, hb0, hb1] = hs.hash_n([label0[a], label0[a] ^ delta, label0[b], label0[b] ^ delta], [j, j, j + 1, j + 1]);
                         let share = |w: usize| masks.key(w, EVALUATOR) ^ (delta & mask128(masks.bits[w] == 1));
                         let mut g0 = ha0 ^ ha1 ^ share(b);
                         let mut g1 = hb0 ^ hb1 ^ share(a) ^ label0[a];
@@ -269,9 +268,7 @@ impl Party {
         let input_wires: Vec<u32> = party_inputs.iter().map(|(w, _)| *w).collect();
 
         // ---- Round C: input labels (to the evaluator) and output mask shares (to recipients).
-        let out_wires = |o: &Output| -> Vec<u32> {
-            o.bits.iter().filter_map(|b| if let Bit::Wire(w) = b { Some(*w) } else { None }).collect()
-        };
+        let out_wires = |o: &Output| -> Vec<u32> { o.bits.iter().filter_map(|b| if let Bit::Wire(w) = b { Some(*w) } else { None }).collect() };
         if !evaluator {
             let mut msg = Vec::with_capacity(16 * input_wires.len());
             for w in &input_wires {
@@ -341,12 +338,7 @@ impl Party {
                         let g1 = u128::from_le_bytes(table[32 * g + 16..32 * g + 32].try_into().unwrap()) ^ masks.mac(a, GARBLER);
                         let (u, v) = (mask128(masked[a] == 1), mask128(masked[b] == 1));
                         let [la, lb] = hs.hash_n([labels[a], labels[b]], [j, j + 1]);
-                        let l = la
-                            ^ lb
-                            ^ masks.mac(out, GARBLER)
-                            ^ sigma.mac(g, GARBLER)
-                            ^ (u & g0)
-                            ^ (v & (g1 ^ labels[a]));
+                        let l = la ^ lb ^ masks.mac(out, GARBLER) ^ sigma.mac(g, GARBLER) ^ (u & g0) ^ (v & (g1 ^ labels[a]));
                         labels[out] = l;
                         masked[out] = tbits[g] ^ (l & 1) as u8;
                         g += 1;

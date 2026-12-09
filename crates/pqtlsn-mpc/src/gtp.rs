@@ -744,9 +744,8 @@ impl Gtp {
         }
         let y = unpack_bits(&msg[..msg.len() - 32], nv)?;
         let delta = party.pre.delta;
-        let tau = label_digest(
-            self.records.iter().flat_map(|r| r.notary_labels.iter().copied()).zip(&y).map(|(l, b)| l ^ (delta & mask128(*b == 1))),
-        );
+        let tau =
+            label_digest(self.records.iter().flat_map(|r| r.notary_labels.iter().copied()).zip(&y).map(|(l, b)| l ^ (delta & mask128(*b == 1))));
         if !ct_eq(&tau, &msg[msg.len() - 32..]) {
             return cheat(Check::Label, NOTARY);
         }
@@ -942,13 +941,7 @@ mod tests {
     }
 
     fn prove(ps: &mut [Two]) -> Vec<Result<bool>> {
-        run_all(ps, |p| {
-            if p.party.me() == PROVER {
-                p.gtp.prover_prove(&mut p.party)
-            } else {
-                p.gtp.notary_reveal_and_verify(&mut p.party, true)
-            }
-        })
+        run_all(ps, |p| if p.party.me() == PROVER { p.gtp.prover_prove(&mut p.party) } else { p.gtp.notary_reveal_and_verify(&mut p.party, true) })
     }
 
     #[test]

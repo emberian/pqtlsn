@@ -13,8 +13,8 @@ const MONTGOMERY_A: u64 = 486_662;
 
 /// The prime subgroup order `l = 2^252 + 27742317777372353535851937790883648493`, little endian.
 pub const GROUP_ORDER: [u8; 32] = [
-    0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58, 0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9, 0xde, 0x14,
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10,
+    0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58, 0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9, 0xde, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10,
 ];
 
 fn montgomery_a() -> Fe25519 {
@@ -181,15 +181,9 @@ impl WeiPoint {
         let mut v1 = n.mul(&d_inv);
 
         let wraps = z2.is_zero(); // (k + 1) P = O, so k P = -P
-        let out = Self {
-            x: Fe25519::select(wraps, &self.x, &u1.add(&delta())),
-            y: Fe25519::select(wraps, &v.neg(), &v1),
-        };
+        let out = Self { x: Fe25519::select(wraps, &self.x, &u1.add(&delta())), y: Fe25519::select(wraps, &v.neg(), &v1) };
         let infinity = z1.is_zero();
-        for t in [
-            &mut x1, &mut z1, &mut x2, &mut z2, &mut uz1, &mut t0, &mut t1, &mut t2, &mut t3, &mut n,
-            &mut w, &mut d_inv, &mut u1, &mut v1,
-        ] {
+        for t in [&mut x1, &mut z1, &mut x2, &mut z2, &mut uz1, &mut t0, &mut t1, &mut t2, &mut t3, &mut n, &mut w, &mut d_inv, &mut u1, &mut v1] {
             t.zeroize();
         }
         if infinity {
@@ -232,7 +226,7 @@ pub fn random_cofactor_scalar(prg: &mut Prg) -> [u8; 32] {
     loop {
         prg.fill(&mut k);
         k[31] &= 0x1f; // l < 2^253
-        // Rejection sampling: which candidates are rejected is independent of the accepted one.
+                       // Rejection sampling: which candidates are rejected is independent of the accepted one.
         let mut borrow = 0u16;
         let mut nonzero = 0u8;
         for i in 0..32 {
@@ -412,10 +406,7 @@ mod tests {
         clamped[0] &= 248;
         clamped[31] &= 127;
         clamped[31] |= 64;
-        assert_eq!(
-            WeiPoint::basepoint().mul(&clamped).unwrap().to_montgomery_u().to_bytes_le(),
-            x25519::x25519_base(&k)
-        );
+        assert_eq!(WeiPoint::basepoint().mul(&clamped).unwrap().to_montgomery_u().to_bytes_le(), x25519::x25519_base(&k));
     }
 
     #[test]

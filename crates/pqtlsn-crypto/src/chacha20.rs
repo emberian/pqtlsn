@@ -44,13 +44,7 @@ fn rounds(mut a: [u32; 4], mut b: [u32; 4], mut c: [u32; 4], mut d: [u32; 4], do
 /// The 20-round ChaCha permutation (no feed-forward).
 #[inline]
 pub fn permute(s: &mut [u32; 16]) {
-    let r = rounds(
-        [s[0], s[1], s[2], s[3]],
-        [s[4], s[5], s[6], s[7]],
-        [s[8], s[9], s[10], s[11]],
-        [s[12], s[13], s[14], s[15]],
-        10,
-    );
+    let r = rounds([s[0], s[1], s[2], s[3]], [s[4], s[5], s[6], s[7]], [s[8], s[9], s[10], s[11]], [s[12], s[13], s[14], s[15]], 10);
     for i in 0..4 {
         for j in 0..4 {
             s[4 * i + j] = r[i][j];

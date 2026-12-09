@@ -9,7 +9,8 @@ use pqtlsn_crypto::tls13::{CipherSuite, NamedGroup};
 use pqtlsn_mpc::quorum::verify_release;
 use pqtlsn_mpc::session::{Config, Mode, Session};
 
-pub const REQUEST: &[u8] = b"GET /v1/models HTTP/1.1\r\nHost: notary.test\r\nAuthorization: Bearer sk-live-0123456789abcdefghijklmnop\r\nConnection: close\r\n\r\n";
+pub const REQUEST: &[u8] =
+    b"GET /v1/models HTTP/1.1\r\nHost: notary.test\r\nAuthorization: Bearer sk-live-0123456789abcdefghijklmnop\r\nConnection: close\r\n\r\n";
 
 pub fn bearer_range() -> std::ops::Range<usize> {
     let start = REQUEST.windows(7).position(|w| w == b"Bearer ").unwrap() + 7;

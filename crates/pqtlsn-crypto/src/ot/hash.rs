@@ -10,12 +10,7 @@
 use crate::chacha20;
 
 /// `"pqtlsn ccr hash!"`.
-const DOMAIN: [u32; 4] = [
-    u32::from_le_bytes(*b"pqtl"),
-    u32::from_le_bytes(*b"sn c"),
-    u32::from_le_bytes(*b"cr h"),
-    u32::from_le_bytes(*b"ash!"),
-];
+const DOMAIN: [u32; 4] = [u32::from_le_bytes(*b"pqtl"), u32::from_le_bytes(*b"sn c"), u32::from_le_bytes(*b"cr h"), u32::from_le_bytes(*b"ash!")];
 
 #[inline(always)]
 fn put(s: &mut [u32; 16], at: usize, v: u128) {

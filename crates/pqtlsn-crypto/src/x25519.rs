@@ -4,9 +4,7 @@ use crate::field::Fe25519;
 use zeroize::Zeroize;
 
 /// The u-coordinate 9 of the base point.
-pub const BASEPOINT_U: [u8; 32] = [
-    9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-];
+pub const BASEPOINT_U: [u8; 32] = [9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 
 /// `(A - 2) / 4` for `A = 486662`.
 const A24: u64 = 121_665;
@@ -97,16 +95,10 @@ mod tests {
     fn rfc7748_single_shot_vectors() {
         let k = arr("a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4");
         let u = arr("e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c");
-        assert_eq!(
-            hex(&x25519(&k, &u)),
-            "c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552"
-        );
+        assert_eq!(hex(&x25519(&k, &u)), "c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552");
         let k = arr("4b66e9d4d1b4673c5ad22691957d6af5c11b6421e0ea01d42ca4169e7918ba0d");
         let u = arr("e5210f12786811d3f4b7959d0538ae2c31dbe7106fc03c3efc4cd549c715a493");
-        assert_eq!(
-            hex(&x25519(&k, &u)),
-            "95cbde9476e8907d7aade45cb4b873f88b595a68799fa152e6f8f7647aac7957"
-        );
+        assert_eq!(hex(&x25519(&k, &u)), "95cbde9476e8907d7aade45cb4b873f88b595a68799fa152e6f8f7647aac7957");
     }
 
     #[test]
@@ -151,9 +143,7 @@ mod tests {
         // u(2P) = (u^2 - 1)^2 / (4 u (u^2 + A u + 1))
         let dbl = |u: Fe25519| {
             let num = u.square().sub(&Fe25519::ONE).square();
-            let den = Fe25519::from_u64(4)
-                .mul(&u)
-                .mul(&u.square().add(&Fe25519::from_u64(486_662).mul(&u)).add(&Fe25519::ONE));
+            let den = Fe25519::from_u64(4).mul(&u).mul(&u.square().add(&Fe25519::from_u64(486_662).mul(&u)).add(&Fe25519::ONE));
             num.mul(&den.invert())
         };
         assert_eq!(affine(two), dbl(u));

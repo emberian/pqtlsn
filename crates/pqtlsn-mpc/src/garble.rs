@@ -340,14 +340,7 @@ impl Party {
                     if j {
                         bit ^= masks.bits[a];
                     }
-                    row_pad(
-                        label0[a] ^ (delta & mask128(i)),
-                        label0[b] ^ (delta & mask128(j)),
-                        me,
-                        gate_base + g_idx as u64,
-                        row,
-                        &mut pad,
-                    );
+                    row_pad(label0[a] ^ (delta & mask128(i)), label0[b] ^ (delta & mask128(j)), me, gate_base + g_idx as u64, row, &mut pad);
                     let mut key_sum = 0u128;
                     let cells = &mut entry[1 + row * row_bytes..1 + (row + 1) * row_bytes];
                     for (s, &p) in peers.iter().enumerate() {
@@ -394,9 +387,7 @@ impl Party {
         }
 
         // ---- Round C: input labels (to the evaluator) and output mask shares (to recipients). ----
-        let out_wires = |o: &Output| -> Vec<u32> {
-            o.bits.iter().filter_map(|b| if let Bit::Wire(w) = b { Some(*w) } else { None }).collect()
-        };
+        let out_wires = |o: &Output| -> Vec<u32> { o.bits.iter().filter_map(|b| if let Bit::Wire(w) = b { Some(*w) } else { None }).collect() };
         if !evaluator {
             let mut msg = Vec::with_capacity(16 * z_in.len());
             for (wire, z) in &z_in {
@@ -669,13 +660,7 @@ mod tests {
             let not_t: Vec<Bit> = t.iter().map(|x| b.not(*x)).collect();
             let mut keep = s.clone();
             keep.push(Bit::ONE);
-            let stage1 = Stage {
-                id: [1; 32],
-                circuit: b.finish(),
-                carried: vec![],
-                outputs: vec![Output { bits: not_t, to: everyone(n) }],
-                keep,
-            };
+            let stage1 = Stage { id: [1; 32], circuit: b.finish(), carried: vec![], outputs: vec![Output { bits: not_t, to: everyone(n) }], keep };
             let inputs: Vec<u8> = (0..n).map(|p| 0xf0 | (0x0b + 3 * p as u8)).collect();
             let before = stats.snapshot();
             let r1 = all_ok(run_all(&mut parties, |p| {
@@ -724,8 +709,7 @@ mod tests {
             let before = stats.snapshot();
             let v_val = 0x5au8;
             let r2 = all_ok(run_all(&mut parties, |p| {
-                let bits: Vec<u8> =
-                    if p.me() == n - 1 { bytes_to_bits(&[v_val]).into_iter().map(u8::from).collect() } else { vec![] };
+                let bits: Vec<u8> = if p.me() == n - 1 { bytes_to_bits(&[v_val]).into_iter().map(u8::from).collect() } else { vec![] };
                 p.run_stage(&stage2, &bits)
             }))
             .unwrap();
@@ -755,7 +739,8 @@ mod tests {
             msg = b.xor_many(&msg, i);
         }
         let digest = gadgets::sha2(&mut b, HashAlg::Sha256, &msg);
-        let stage = Stage { id: [3; 32], circuit: b.finish(), carried: vec![], outputs: vec![Output { bits: digest, to: everyone(n) }], keep: vec![] };
+        let stage =
+            Stage { id: [3; 32], circuit: b.finish(), carried: vec![], outputs: vec![Output { bits: digest, to: everyone(n) }], keep: vec![] };
         let secrets: Vec<[u8; 32]> = (0..n).map(|p| [0x11 * (p as u8 + 1); 32]).collect();
         let r = all_ok(run_all(&mut parties, |p| {
             let bits: Vec<u8> = bytes_to_bits(&secrets[p.me()]).into_iter().map(u8::from).collect();

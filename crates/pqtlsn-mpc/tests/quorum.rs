@@ -11,7 +11,8 @@ use pqtlsn_mpc::party::Fault;
 use pqtlsn_mpc::quorum::verify_release;
 use pqtlsn_mpc::session::{Config, HandshakeEngine, Mode, Session};
 
-const REQUEST: &[u8] = b"POST /v1/messages HTTP/1.1\r\nHost: notary.test\r\nx-api-key: sk-quorum-SECRETSECRETSECRET\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+const REQUEST: &[u8] =
+    b"POST /v1/messages HTTP/1.1\r\nHost: notary.test\r\nx-api-key: sk-quorum-SECRETSECRETSECRET\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
 
 fn key_range() -> std::ops::Range<usize> {
     let start = REQUEST.windows(11).position(|w| w == b"x-api-key: ").unwrap() + 11;

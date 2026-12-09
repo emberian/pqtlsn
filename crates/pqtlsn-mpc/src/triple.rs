@@ -43,11 +43,11 @@
 
 use crate::abit::{bytes_to_u128s, pack_bits, u128s_to_bytes, unpack_bits, AuthBits};
 use crate::error::{Check, MpcError, Result};
-use pqtlsn_crypto::ct::ct_eq;
-use pqtlsn_crypto::keccak::sha3_256_parts;
 use crate::party::{Fault, Party};
+use pqtlsn_crypto::ct::ct_eq;
 use pqtlsn_crypto::ct::mask128;
 use pqtlsn_crypto::gf128;
+use pqtlsn_crypto::keccak::sha3_256_parts;
 use pqtlsn_crypto::keccak::Sponge;
 use pqtlsn_crypto::ot::aes_hash::GarbleHash;
 use pqtlsn_crypto::ot::hash::{hash4, tweak};
@@ -73,9 +73,7 @@ fn bucket_failure_log2(n: usize, b: usize, k: usize) -> f64 {
 #[must_use]
 pub fn bucket_size(triples: usize) -> usize {
     let n = triples.max(2);
-    (2usize..)
-        .find(|&b| (b..b + 256).all(|k| bucket_failure_log2(n, b, k) <= -f64::from(RHO)))
-        .expect("some bucket size suffices")
+    (2usize..).find(|&b| (b..b + 256).all(|k| bucket_failure_log2(n, b, k) <= -f64::from(RHO))).expect("some bucket size suffices")
 }
 
 impl Party {
@@ -494,9 +492,8 @@ mod tests {
                 }
                 Ok(_) => {
                     let deltas: Vec<u128> = parties.iter().map(|p| p.pre.delta).collect();
-                    let v: Vec<Vec<u8>> = (0..3)
-                        .map(|c| check_shares(&parties.iter().map(|p| p.pre.triples[c].clone()).collect::<Vec<_>>(), &deltas))
-                        .collect();
+                    let v: Vec<Vec<u8>> =
+                        (0..3).map(|c| check_shares(&parties.iter().map(|p| p.pre.triples[c].clone()).collect::<Vec<_>>(), &deltas)).collect();
                     assert!((0..64).all(|t| v[0][t] & v[1][t] == v[2][t]));
                     passed += 1;
                 }

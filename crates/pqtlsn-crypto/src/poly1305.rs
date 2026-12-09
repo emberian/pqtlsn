@@ -22,9 +22,7 @@ pub fn clamp_r(r: &[u8; 16]) -> [u8; 16] {
 /// `tag = (sum_i c_i * r^(n + 1 - i) mod p + s) mod 2^128`.
 #[must_use]
 pub fn blocks(msg: &[u8]) -> Vec<Fe1305> {
-    msg.chunks(16)
-        .map(|chunk| Fe1305::from_bytes_le(chunk).add(&Fe1305::pow2(8 * chunk.len())))
-        .collect()
+    msg.chunks(16).map(|chunk| Fe1305::from_bytes_le(chunk).add(&Fe1305::pow2(8 * chunk.len()))).collect()
 }
 
 /// RFC 8439 Poly1305 one-time MAC; `key = r (16, clamped inside) || s (16)`.
@@ -164,15 +162,20 @@ mod tests {
             let msg = prg.bytes(len);
             assert_eq!(poly1305(&key, &msg), reference(&key, &msg), "len {len}");
         }
-        let extremes: [[u8; 32]; 4] = [[0xff; 32], [0; 32], {
-            let mut k = [0xff; 32];
-            k[16..].fill(0);
-            k
-        }, {
-            let mut k = [0u8; 32];
-            k[0] = 2;
-            k
-        }];
+        let extremes: [[u8; 32]; 4] = [
+            [0xff; 32],
+            [0; 32],
+            {
+                let mut k = [0xff; 32];
+                k[16..].fill(0);
+                k
+            },
+            {
+                let mut k = [0u8; 32];
+                k[0] = 2;
+                k
+            },
+        ];
         for key in extremes {
             for fill in [0xffu8, 0x00, 0xfb, 0x01] {
                 for len in [1usize, 15, 16, 17, 32, 48, 63, 64, 256] {
