@@ -13,8 +13,10 @@ whoever holds that authority can change it. A funded request pays the builders' 
 applies only to requests funded after an upgrade; the builders' wallet is not stored in the request, so a new
 `SOL_PQTLSN_BUILDER` receives the share of every request settled after the upgrade, old ones included (review F3).
 
-Deployment to devnet or mainnet is ember's decision. Nothing below has been run against devnet; it
-has been run end to end against a local `solana-test-validator` (Agave 4.0.2).
+Deployment to devnet or mainnet is ember's decision. Everything below has been run end to end against a
+local `solana-test-validator` (Agave 4.0.2), and the build, the test mint and the deploy against devnet on
+2026-12-10 ([`DEVNET.md`](DEVNET.md): the ids, the runs, and what devnet does differently, among it the
+10,240-byte minimum `ExtendProgram` an upgrade of a growing program meets there).
 
 ## Build
 
@@ -86,6 +88,11 @@ spl-token --url devnet create-account MINT && spl-token --url devnet mint MINT 1
 spl-token --url devnet authorize MINT mint --disable
 spl-token --url devnet authorize MINT metadata-pointer --disable   # optional
 ```
+
+These take the CLI's default keypair as payer and authority; with none configured, pass `--fee-payer`,
+`--mint-authority` and, to `mint`, the recipient token account. Stop at the first error: `authorize ...
+--disable` cannot be undone, and a mint whose `mint` step failed is useless once it has run (a first devnet
+mint was lost that way).
 
 Leave no freeze authority (the default above sets none), so the mint has the same shape as mainnet's:
 6 decimals, no mint or freeze authority, metadata-pointer and token-metadata extensions only. Run the

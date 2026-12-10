@@ -2,7 +2,8 @@
 
 You can build on this now. The design is in [`DESIGN.md`](DESIGN.md), with what is built, what is in flight and
 what is decided marked as such. Code generated this fast has bugs; when you find one, report it (last section).
-Nothing is deployed to a public cluster yet. Everything below runs against a local validator.
+Everything below runs against a local validator; the same programs are on devnet for a demo (last section before
+"The four ideas", and [`sol/DEVNET.md`](../sol/DEVNET.md)). Nothing is on mainnet.
 
 ## What to depend on, and how
 
@@ -236,6 +237,51 @@ output), the subject as result row 1, the response's `Date` as the answer's date
 | a post naming another subject | `pqtlsn prove --hold-fact`, then `pqtlsn-sol post-fact --output 1 --subject right-pad --date <the fact's>` | the post lands; the seat refuses ("the posted fact is not the one the seat checked"), spends no Jorts leaf and signs no receipt; after the deadline EXPIRED, code 2 (seat silent): every fee back to the requester |
 | the field is not of the predicate's class | `--pointer /start --type string --fact at-least:1` (a date string under a decimal comparison) | the prover refuses before attesting anything; nothing posted; after the deadline EXPIRED, code 4 (fact unposted) |
 | a consumer pinning another term | the consumer example with another subject, constant, requester, seat, server key, query or program, or `--max-age-s 1` | refused by the check for that term |
+
+## On devnet
+
+**A demo, with nothing stable.** The program ids below are redeployed and recycled whenever the code moves; read
+[`sol/DEVNET.md`](../sol/DEVNET.md) for the ids in force, the commit they were built from, every run made there
+with its transactions, and how devnet differs from the local validator. Do not pin an id, and keep nothing there.
+
+As of 2026-12-10, built from `ef21ac4`:
+
+| | address |
+|---|---|
+| sol-pqtlsn | `6XuB9BsdVnwpGC8d8RdfE9yJ5n3ersiJExCHZDhQd55u` |
+| example consumer | `3NENL8B1EwVevvpdJGESUwJYZEfZytBRSSVK2XEcxFjD` |
+| registry sentry | `6hQPZnJFR1kEtsKP57nxz5eFpiqvJ19TA1JNANKz4rit` |
+| DREGG (devnet test) mint, Token-2022 | `BZJ9BuNDntUS6Kg5pDkA9y2UDeuHyvMbw7YXsF9QMeBB` |
+| builders' wallet of these builds | `4zrxtw5c4oPLpuTQbLYjRCXFUudvFCNNjzR9LqVQvEwP` |
+| a demo seat you may use | `Gwsa2AeV6w6dp7HCH6MahKNZAFA9UeS36VXZWwMbg9S2` at `2.31.77.40:47910` (TCP) |
+
+The demo seat is a `notary-daemon` on one of our build machines. **There is no promise of uptime**: it may be
+stopped, moved or replaced by another seat at any time, and it serves only `api.kraken.com`, `api.npmjs.org`,
+`crates.io` and `pq.cloudflareresearch.com`, at most two sessions at once, for a seat fee of 0. Whatever it
+sees is what any seat sees (DESIGN.md); the response of a request you make becomes public on-chain.
+
+A self request against it, as a stranger to this project would make it (measured on 2026-12-10 from a fresh key
+holding 0.05 SOL and no DREGG: FULFILLED, settled and closed, 92 s, eight transactions of its own and 40,000
+lamports in fees, plus about 0.0008 SOL once for its token account):
+
+```sh
+# Binaries built from the commit the programs were built from (step 2 above, at `git checkout ef21ac4`).
+export SOL_PQTLSN_DREGG_MINT=BZJ9BuNDntUS6Kg5pDkA9y2UDeuHyvMbw7YXsF9QMeBB      # without these two the client
+export SOL_PQTLSN_BUILDER=4zrxtw5c4oPLpuTQbLYjRCXFUudvFCNNjzR9LqVQvEwP          # uses mainnet's and is refused
+RPC=https://api.devnet.solana.com; PROG=6XuB9BsdVnwpGC8d8RdfE9yJ5n3ersiJExCHZDhQd55u
+solana-keygen new --no-bip39-passphrase -o me.json; ME=$(solana-keygen pubkey me.json)
+# Devnet SOL from https://faucet.solana.com (this RPC answers requestAirdrop with HTTP 410).
+spl-token -ud --program-2022 --fee-payer me.json create-account BZJ9BuNDntUS6Kg5pDkA9y2UDeuHyvMbw7YXsF9QMeBB --owner $ME
+TOK=$(spl-token -ud --program-2022 address --token BZJ9BuNDntUS6Kg5pDkA9y2UDeuHyvMbw7YXsF9QMeBB --owner $ME --verbose | awk '/Associated token address/{print $NF}')
+$P prove --rpc $RPC --program $PROG --keypair me.json --url https://api.kraken.com/0/public/Time \
+  --pointer /result/unixtime --type number --seat Gwsa2AeV6w6dp7HCH6MahKNZAFA9UeS36VXZWwMbg9S2 \
+  --seat-tcp 2.31.77.40:47910 --token $TOK --seat-fee 0 --response-is-public
+```
+
+With `--seat-fee 0` the escrow is 0 and an empty token account is enough; the test mint has no mint authority, so
+test DREGG comes only from someone who holds it. To run your own seat or prover on devnet instead, follow
+[`RUNNING_A_SEAT.md`](RUNNING_A_SEAT.md) and [`RUNNING_A_PROVER.md`](RUNNING_A_PROVER.md) with the RPC and the two
+variables above; `sol/DEVNET.md` lists the configurations of the seats and the prover that ran there.
 
 ## The four ideas
 
