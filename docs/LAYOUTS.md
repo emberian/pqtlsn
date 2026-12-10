@@ -15,7 +15,7 @@ The seat and the request are PDAs of the program and open with an 8-byte magic w
 | account | magic | seeds |
 |---|---|---|
 | seat | `PQSLSEA1` (closed: `PQSLSEAX` and the owner, 40 bytes, for good) | `["seat", seat::digest(owner, genesis, pk_seed, pk_root, expiry)]` |
-| request | `PQSLREQB` | `["request", requester, nonce (u64)]` |
+| request | `PQSLREQC` | `["request", requester, nonce (u64)]` |
 | request escrow (Token-2022 account) | — | `["escrow", request]` |
 | Jorts key record: the magic alone, made when a seat is created with the key or rotates to it, never closed; a key with one is refused | `PQSLKEY1` | `["jorts-key", pk_seed, pk_root]` |
 | response buffer: a 32-byte head (the request's address), then the response records as the wire carried them | — | an account the submitter creates at `Commit`, named in `request::BUFFER` |
@@ -42,7 +42,7 @@ Length: 289 bytes.
 
 ### Request head
 
-`pqtlsn_sol_wire::account::request`, up to `HEAD_LEN`. After it: the `N_QUERIES` queries (`pqtlsn_sol_extract::Query`, 196 bytes each, at most 8) at `QUERY` = 1008, then the program's own state (the open's progress and the queries' extractors, `pqtlsn_sol_program::tail`), the result rows of queries 1.. at `RESULTS` (136 bytes each: code u32, kind u8, length u8, value at 8), then the template's `TEMPLATE_LEN` bytes as the account's last bytes (`request::template_bytes`; at most 4096).
+`pqtlsn_sol_wire::account::request`, up to `HEAD_LEN`. After it: the `N_QUERIES` queries (`pqtlsn_sol_extract::Query`, 196 bytes each, at most 8) at `QUERY` = 1040, then the program's own state (the open's progress and the queries' extractors, `pqtlsn_sol_program::tail`), the result rows of queries 1.. at `RESULTS` (136 bytes each: code u32, kind u8, length u8, value at 8), then the template's `TEMPLATE_LEN` bytes as the account's last bytes (`request::template_bytes`; at most 4096).
 
 | offset | bytes | field | type |
 |---:|---:|---|---|
@@ -101,8 +101,9 @@ Length: 289 bytes.
 | 992 | 8 | `BUILDER_ON_SEAT` | u64 (paid with SEAT_FEE) |
 | 1000 | 1 | `PROVER_PAY` | u8 (0 on any answer, 1 only when matched) |
 | 1001 | 7 | *unused* | |
+| 1008 | 32 | `BUILDER_WALLET` | 32 (the builders' wallet whose account the shares are paid to) |
 
-Length: 1008 bytes.
+Length: 1040 bytes.
 
 ### Request states and modes
 

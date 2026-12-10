@@ -535,7 +535,9 @@ fn a_reading_of_another_question_or_account_is_refused() {
         ),
         ("a string where the strike is a number", refuse::VALUE, Box::new(|d| d[rq::RESULT_KIND] = TYPE_STRING)),
         ("a number the rule cannot read", refuse::VALUE, Box::new(|d| d[rq::RESULT_VALUE..rq::RESULT_VALUE + 6].copy_from_slice(b"4.2e-2"))),
-        ("an old magic", refuse::NOT_REQUEST, Box::new(|d| d[7] ^= 1)),
+        ("a magic of no request layout", refuse::NOT_REQUEST, Box::new(|d| d[0] ^= 1)),
+        // `PQSLREQB` with the current head: read as v11, whose queries begin 32 bytes earlier.
+        ("the previous magic on today's head", refuse::QUERY, Box::new(|d| d[7] = b'B')),
     ];
     for (label, code, bend) in cases {
         let r = w.reading_with(&n0, b"0.0421", DATE, &*bend);
@@ -554,7 +556,15 @@ fn a_reading_of_another_question_or_account_is_refused() {
     w.svm.set_account(other, acct).unwrap();
     assert!(custom(&w.submit(bet, other).unwrap_err(), refuse::NOT_REQUEST), "another program's account");
     assert_eq!(w.data(&bet)[B::STATE], state::ACTIVE, "nothing recorded");
-    w.submit(bet, good).unwrap();
+    // The same reading in the previous layout (v11: the head 32 bytes shorter, the queries right
+    // after it), as a request answered before the base program's upgrade reads: evidence still.
+    let v11 = rq::RETIRED[0];
+    let old = w.reading_with(&n0, b"0.0421", DATE, &move |d| {
+        d.drain(v11.head_len..rq::HEAD_LEN);
+        d[..8].copy_from_slice(&v11.magic);
+    });
+    assert_eq!(w.data(&old).len(), w.data(&good).len() - v11.shift());
+    w.submit(bet, old).unwrap();
 }
 
 #[test]

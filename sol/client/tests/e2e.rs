@@ -120,11 +120,12 @@ fn token_acct(svm: &mut LiteSVM, owner: &Address, amount: u64) -> Address {
 }
 
 impl World {
-    /// The program loaded, accounts funded, no seat yet.
-    fn bare() -> Self {
+    /// The program built at `so` loaded (this tree's, or an earlier build upgraded in place later),
+    /// accounts funded, no seat yet.
+    fn bare_from(so: PathBuf) -> Self {
         let mut svm = LiteSVM::new();
         let program = Address::new_from_array([0x9d; 32]);
-        svm.add_program_from_file(program, so_path()).expect("load the SBF program");
+        svm.add_program_from_file(program, &so).unwrap_or_else(|e| panic!("load the SBF program {}: {e:?}", so.display()));
         let mut clock: solana_clock::Clock = svm.get_sysvar();
         clock.slot = 1_000;
         clock.unix_timestamp = START_UNIX;
@@ -174,7 +175,12 @@ impl World {
     }
 
     fn new() -> Self {
-        let mut w = Self::bare();
+        Self::new_from(so_path())
+    }
+
+    /// [`World::new`] with the program built at `so`.
+    fn new_from(so: PathBuf) -> Self {
+        let mut w = Self::bare_from(so);
         let o = w.seat_owner.insecure_clone();
         w.send("create_seat", &[w.ix.create_seat(o.pubkey(), &GENESIS, &seat_key().public_key(), SEAT_EXPIRY)], &[&o]).unwrap();
         w
@@ -3136,4 +3142,131 @@ fn every_unit_escrowed_is_paid_out_for_random_fees() {
         assert_eq!(got.iter().sum::<u64>(), total, "fees ({pf}, {sf}), {end:?}: all of it");
         assert_eq!(w.balance(&escrow), 0);
     }
+}
+
+/// An earlier build of the program, for the in-place upgrade tests: `var` if set, else
+/// `sol/target/deploy/upgrade/<file>`. `sol/DEPLOY.md` ("Upgrading") says how each is built.
+fn upgrade_so(var: &str, file: &str) -> PathBuf {
+    let p =
+        std::env::var_os(var).map_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../target/deploy/upgrade").join(file), PathBuf::from);
+    assert!(p.exists(), "{} missing: build it as sol/DEPLOY.md \"Upgrading\" says, or set {var}", p.display());
+    p
+}
+
+/// Review F2: requests funded under the previous request layout (v11 `PQSLREQB`, the program built
+/// from 72b940e: `SOL_PQTLSN_PREV_SO`) are settled and closed by the current program after an
+/// in-place upgrade at the same program id. Only settlement and the closes serve them: a concluded
+/// one pays by its outcome; one released and not opened pays the seat and returns the prover fee
+/// at once; one open, claimed or committed returns everything at once, the seat not logged. Every
+/// escrow ends empty and every rent goes back.
+#[test]
+fn requests_of_the_previous_layout_settle_and_close_after_an_in_place_upgrade() {
+    let mut w = World::new_from(upgrade_so("SOL_PQTLSN_PREV_SO", "pqtlsn_sol_program_v11.so"));
+    let spec = canned::Spec::new(&http(&body_of(300)));
+    let fulfilled = happy(&mut w, 1, &spec);
+    let (released, _) = up_to_release(&mut w, 2, &spec);
+    let committed = w.create_request(3, &price_query());
+    let sats = [0x33; 32];
+    let s3 = canned::session(&w.context(committed), sats, [3; 32], canned::records(&spec, &sats));
+    w.commit(committed, &s3).unwrap();
+    let claimed = w.create_request(4, &price_query());
+    let (q, tpl) = (price_query().encode(), template_bytes());
+    let open = w.create(&w.pool_terms(5, &q, &tpl, DEADLINE_IN, CLAIM_WINDOW)).unwrap();
+    let all = [fulfilled, released, committed, claimed, open];
+    for req in all {
+        assert_eq!(&w.data(&req)[..8], b"PQSLREQB", "funded under v11");
+        assert_eq!(w.balance(&w.ix.pdas.escrow(&req)), ESCROWED);
+    }
+
+    // The upgrade, in place.
+    w.svm.add_program_from_file(w.program, so_path()).unwrap();
+    assert_ne!(rq::MAGIC, *b"PQSLREQB");
+    let p = w.prover.insecure_clone();
+    assert!(w.send("claim", &[w.ix.claim(p.pubkey(), open)], &[&p]).is_err(), "nothing but settlement serves a retired request");
+    assert!(w.release(committed, &s3, 77).is_err(), "nor a release");
+    assert!(w.open(released).is_err(), "nor an opening");
+
+    let (b0, s0, p0, r0) = (w.built(), w.earned(), w.balance(&w.prover_token), w.balance(&w.requester_token));
+    w.settle(fulfilled).unwrap();
+    assert_eq!(w.state(&fulfilled), rq::FULFILLED);
+    assert_eq!(
+        (w.balance(&w.prover_token) - p0, w.earned() - s0, w.built() - b0, w.balance(&w.requester_token) - r0),
+        (PROVER_FEE, SEAT_FEE, BUILDER_ON_PROVER + BUILDER_ON_SEAT, 0),
+        "fulfilled: as v11 pays"
+    );
+    // Before any deadline: nothing that was waiting can come any more.
+    assert!(w.now().0 < u64::from_le_bytes(w.data(&released)[rq::DEADLINE_SLOT..rq::DEADLINE_SLOT + 8].try_into().unwrap()));
+    let (b0, s0, r0) = (w.built(), w.earned(), w.balance(&w.requester_token));
+    w.settle(released).unwrap();
+    assert_eq!(w.state(&released), rq::RELEASED);
+    assert_eq!(
+        (w.earned() - s0, w.built() - b0, w.balance(&w.requester_token) - r0),
+        (SEAT_FEE, BUILDER_ON_SEAT, PROVER_FEE + BUILDER_ON_PROVER),
+        "released, unopened: the seat paid, the prover fee back"
+    );
+    for req in [committed, claimed, open] {
+        let (b0, s0, p0, r0) = (w.built(), w.earned(), w.balance(&w.prover_token), w.balance(&w.requester_token));
+        w.settle(req).unwrap();
+        let d = w.data(&req);
+        assert_eq!((d[rq::STATE], &d[rq::RESULT_CODE..rq::RESULT_CODE + 4]), (rq::EXPIRED, &rq::EXPIRED_RETIRED_LAYOUT.to_le_bytes()[..]));
+        assert!(!w.last_logs.iter().any(|l| l.starts_with("Program data: ")), "no seat is logged silent");
+        assert_eq!((w.built() - b0, w.earned() - s0, w.balance(&w.prover_token) - p0, w.balance(&w.requester_token) - r0), (0, 0, 0, ESCROWED));
+        assert!(w.settle(req).is_err(), "settled once");
+    }
+
+    // The buffers back to the prover, then every request and escrow closed, rent to the payer.
+    for req in [fulfilled, released, committed] {
+        w.send("close_buffer", &[w.ix.close_buffer(req, w.prover.pubkey())], &[]).unwrap();
+    }
+    let r = w.requester.insecure_clone();
+    let (payer, rt) = (w.payer.pubkey(), w.requester_token);
+    for req in all {
+        let escrow = w.ix.pdas.escrow(&req);
+        assert_eq!(w.balance(&escrow), 0, "every unit paid out");
+        let rent = w.lamports(&req) + w.lamports(&escrow);
+        let before = w.lamports(&payer);
+        w.send("close", &[w.ix.close_request(r.pubkey(), req, rt, payer)], &[&r]).unwrap();
+        assert_eq!(w.lamports(&payer) + tx_fee(2), before + rent);
+        assert!(w.data(&req).is_empty() && w.data(&escrow).is_empty());
+    }
+}
+
+/// The builders' wallet of the build at `upgrade/pqtlsn_sol_program_other_builder.so`
+/// (`SOL_PQTLSN_BUILDER` at its build): `[0xb2; 32]`.
+const OTHER_BUILDER: &str = "D2ZcUbtpG5sKq7XLeB4YnpNnTGSptKCxTddoNeydzJQq";
+
+/// Review F3: a request stores the builders' account it was funded against, so an in-place upgrade
+/// to a build with another builders' wallet (`SOL_PQTLSN_OTHER_BUILDER_SO`) pays an already-funded
+/// request's shares where they were escrowed for, and only requests funded after it to the new
+/// wallet's account.
+#[test]
+fn an_upgrade_to_another_builders_wallet_does_not_redirect_funded_shares() {
+    let mut w = World::new();
+    let other_owner = Address::from_str_const(OTHER_BUILDER);
+    assert_eq!(other_owner.to_bytes(), [0xb2; 32]);
+    let other = pqtlsn_sol_client::associated_token(&other_owner, &dregg_mint());
+    let image = token::associated_account(&dregg_mint(), &other_owner, 0);
+    w.svm.set_account(other, Account { lamports: 10_000_000, data: image, owner: token_2022(), executable: false, rent_epoch: 0 }).unwrap();
+    let req = happy(&mut w, 1, &canned::Spec::new(&http(&body_of(300))));
+    assert_eq!(pqtlsn_sol_client::builder_token_of(&w.data(&req)), w.builder_token);
+    let before = w.data(&req);
+
+    w.svm.add_program_from_file(w.program, upgrade_so("SOL_PQTLSN_OTHER_BUILDER_SO", "pqtlsn_sol_program_other_builder.so")).unwrap();
+    let to = |w: &World, b: Address| w.ix.settle_to(req, w.seat, w.prover_token, w.requester_token, w.seat_token, b);
+    let e = w.send("settle", &[to(&w, other)], &[]).unwrap_err();
+    assert!(e.contains("Custom(29)"), "the new build's account is not where these shares were escrowed for: {e}");
+    let (b0, o0) = (w.built(), w.balance(&other));
+    w.send("settle", &[to(&w, pqtlsn_sol_client::builder_token_of(&before))], &[]).unwrap();
+    assert_eq!((w.built() - b0, w.balance(&other) - o0), (BUILDER_ON_PROVER + BUILDER_ON_SEAT, 0));
+
+    // A request funded after the upgrade: the new build's account, which it stores.
+    let (q, tpl) = (price_query().encode(), template_bytes());
+    let terms = w.pool_terms(2, &q, &tpl, DEADLINE_IN, CLAIM_WINDOW);
+    let r = w.requester.insecure_clone();
+    let mut ix = w.ix.create_request(w.payer.pubkey(), r.pubkey(), w.requester_token, w.seat, &terms);
+    assert!(w.send("create_request", &[ix.clone()], &[&r]).unwrap_err().contains("Custom(29)"), "the old wallet's account");
+    ix.accounts.last_mut().unwrap().pubkey = other;
+    w.send("create_request", &[ix], &[&r]).unwrap();
+    let req2 = w.ix.pdas.request(&r.pubkey(), 2);
+    assert_eq!(pqtlsn_sol_client::builder_token_of(&w.data(&req2)), other);
 }

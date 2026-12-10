@@ -59,6 +59,15 @@ pub fn builder_token() -> Address {
     associated_token(&builder_owner(), &dregg_mint())
 }
 
+/// The builders' token account `Settle` pays for the request whose bytes are `d`: the associated
+/// account of the wallet it stored at creation (`request::BUILDER_WALLET`); for a request of a
+/// layout without one, or bytes that are not a request, this client's [`builder_token`], which is
+/// what such a layout pays.
+#[must_use]
+pub fn builder_token_of(d: &[u8]) -> Address {
+    request::builder_wallet(d).flatten().map_or_else(builder_token, |w| associated_token(&Address::new_from_array(w), &dregg_mint()))
+}
+
 /// The associated token program's `CreateIdempotent` of the builders' account, `payer` paying its
 /// rent (170 bytes: 767,350 lamports at mainnet's rent of 2026-12-09, once for the cluster): a client prepends it to its
 /// `CreateRequest` when the account does not exist yet, since the program refuses to fund a
@@ -145,7 +154,8 @@ impl Pdas {
         if owner != &self.program {
             return Err("not owned by the program");
         }
-        if d.get(..8) != Some(&request::MAGIC[..]) || d.len() < request::HEAD_LEN {
+        // A request of a retired layout too: it still settles and closes (review F2).
+        if request::layout(d).is_none() {
             return Err("not a request");
         }
         let requester = Address::new_from_array(d[request::REQUESTER..request::REQUESTER + 32].try_into().unwrap());
@@ -352,8 +362,24 @@ impl Ix {
     }
 
     /// The seat fee, when paid, goes to `owner_token`, a token account of the seat's owner; the
-    /// builders' share of each fee paid to [`builder_token`].
+    /// builders' share of each fee paid to [`builder_token`]. For a request that stored another
+    /// builders' account (funded under another build's wallet), [`Ix::settle_to`] with
+    /// [`builder_token_of`].
     pub fn settle(&self, req: Address, seat: Address, prover_token: Address, requester_token: Address, owner_token: Address) -> Instruction {
+        self.settle_to(req, seat, prover_token, requester_token, owner_token, builder_token())
+    }
+
+    /// [`Ix::settle`] paying the builders' share to `builder`: the account the request stored
+    /// ([`builder_token_of`]); the program refuses any other.
+    pub fn settle_to(
+        &self,
+        req: Address,
+        seat: Address,
+        prover_token: Address,
+        requester_token: Address,
+        owner_token: Address,
+        builder: Address,
+    ) -> Instruction {
         self.ix(
             vec![
                 w(req),
@@ -364,7 +390,7 @@ impl Ix {
                 w(owner_token),
                 r(dregg_mint()),
                 r(token_2022()),
-                w(builder_token()),
+                w(builder),
             ],
             vec![ix::SETTLE],
         )

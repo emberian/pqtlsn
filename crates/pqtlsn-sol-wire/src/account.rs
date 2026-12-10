@@ -137,7 +137,7 @@ pub mod seat {
 /// that party deviating; every other outcome returns each amount to whoever posted it (see the
 /// states below).
 pub mod request {
-    pub const MAGIC: [u8; 8] = *b"PQSLREQB";
+    pub const MAGIC: [u8; 8] = *b"PQSLREQC";
 
     /// Mode B: any prover may claim the request ([`PROVER`] zero), or only the one it names.
     /// The request's shape is [`SHAPE_JOINT`]: a pool prover is a stranger, and a tail would let
@@ -187,12 +187,16 @@ pub mod request {
     /// * [`EXPIRED_FACT_UNPOSTED`]: under [`DISCLOSE_FACT`], committed, but the submitter posted no
     ///   fact by [`release_end`], so the seat had nothing to sign: the same payments, nobody
     ///   logged.
+    /// * [`EXPIRED_RETIRED_LAYOUT`]: a request of a [`RETIRED`] layout that had not concluded when
+    ///   the program was upgraded past its layout, settled at once (no instruction but `Settle`
+    ///   and the closes serves it any more): both fees to the requester, nobody logged.
     pub const EXPIRED: u8 = 7;
 
     pub const EXPIRED_UNCOMMITTED: u32 = 1;
     pub const EXPIRED_SEAT_SILENT: u32 = 2;
     // 3 retired (a released request not streamed in time: anyone opens the sealed buffer).
     pub const EXPIRED_FACT_UNPOSTED: u32 = 4;
+    pub const EXPIRED_RETIRED_LAYOUT: u32 = 5;
 
     /// Largest response buffer a `Commit` declares: a 16 KiB record and its overhead, four times.
     pub const MAX_BUFFER: u32 = 4 * (5 + (1 << 14) + 256);
@@ -357,9 +361,110 @@ pub mod request {
     /// [`PAY_ON_ANSWER`] or [`PAY_ON_MATCH`]. The requester chooses it at creation; it decides only
     /// [`UNANSWERED`] (a [`FULFILLED`] request always pays the prover, any other outcome never
     /// does). [`PAY_ON_ANSWER`] in [`MODE_SELF`], which has no prover fee. Bytes 1001 to 1007 are
-    /// zero: the head ends 8-aligned.
+    /// zero. Absent from [`RETIRED`] layouts before v11: [`prover_pay`] reads [`PAY_ON_ANSWER`],
+    /// which those layouts applied.
     pub const PROVER_PAY: usize = 1000; // u8
-    pub const HEAD_LEN: usize = 1008;
+    /// The builders' wallet whose associated DREGG account `CreateRequest` checked and escrowed
+    /// the builders' shares for (the build's wallet then); `Settle` pays those shares to that
+    /// wallet's associated account and nowhere else, so a later build with another wallet never
+    /// redirects them (review F3). Absent from [`RETIRED`] layouts before v12: [`builder_wallet`]
+    /// reads `None`, and `Settle` pays the running build's wallet, as those layouts did.
+    pub const BUILDER_WALLET: usize = 1008; // 32
+    pub const HEAD_LEN: usize = 1040;
+
+    /// A layout of the request account: its magic and the length of its head. The head is
+    /// append-only: a new layout keeps every field of the one before at its offset and only adds
+    /// fields after its head, and the tail (the queries at the head's end, the opening state, the
+    /// result rows, the template's bytes) follows the head as it always did. So a field `at` of
+    /// `width` bytes is in a layout iff `at + width <= head_len` ([`Layout::has`]), and an account
+    /// of a [`RETIRED`] layout reads with this module's offsets, each field it lacks at its
+    /// documented default. A layout change that moved a field could not be described this way:
+    /// make it append-only, or give [`Layout`] the moved offset.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Layout {
+        pub magic: [u8; 8],
+        pub head_len: usize,
+    }
+
+    impl Layout {
+        /// Whether `width` bytes at `at` are in this layout's head.
+        #[must_use]
+        pub const fn has(&self, at: usize, width: usize) -> bool {
+            at + width <= self.head_len
+        }
+        /// This program's own layout, the one every instruction serves.
+        #[must_use]
+        pub const fn is_current(&self) -> bool {
+            self.head_len == HEAD_LEN && u64::from_le_bytes(self.magic) == u64::from_le_bytes(MAGIC)
+        }
+        /// Where the queries begin (the head's end).
+        #[must_use]
+        pub const fn query(&self) -> usize {
+            self.head_len
+        }
+        /// How much longer the current layout's head is: a tail offset of the current layout less
+        /// this is the same tail offset in this layout.
+        #[must_use]
+        pub const fn shift(&self) -> usize {
+            HEAD_LEN - self.head_len
+        }
+    }
+
+    /// The layout `CreateRequest` writes.
+    pub const CURRENT: Layout = Layout { magic: MAGIC, head_len: HEAD_LEN };
+
+    /// The layouts of earlier builds whose requests this build still settles and closes, newest
+    /// first: a request funded before an in-place upgrade keeps a way out (review F2). `Settle`,
+    /// `CloseBuffer` and `CloseRequest` take them; every other instruction only [`CURRENT`], so a
+    /// retired request that had not concluded settles at once ([`EXPIRED_RETIRED_LAYOUT`]), and a
+    /// concluded one settles by its outcome as its own build would have. A layout leaves this list
+    /// only when no cluster the program runs on can hold a request of it (`sol/DEPLOY.md`,
+    /// "Upgrading").
+    /// * v11 `PQSLREQB` (head 1008): no [`BUILDER_WALLET`].
+    /// * v10 `PQSLREQA` (head 1000): no [`PROVER_PAY`] either.
+    /// * v9 `PQSLREQ9` (head 984): no builders' shares ([`BUILDER_ON_PROVER`], [`BUILDER_ON_SEAT`]
+    ///   read 0: none was escrowed).
+    pub const RETIRED: [Layout; 3] = [
+        Layout { magic: *b"PQSLREQB", head_len: 1008 },
+        Layout { magic: *b"PQSLREQA", head_len: 1000 },
+        Layout { magic: *b"PQSLREQ9", head_len: 984 },
+    ];
+
+    /// The layout of a request account, current or [`RETIRED`], by its magic; `None` for anything
+    /// else or an account shorter than its head.
+    #[must_use]
+    pub fn layout(data: &[u8]) -> Option<Layout> {
+        let magic = data.get(..8)?;
+        let l = core::iter::once(CURRENT).chain(RETIRED).find(|l| l.magic == magic)?;
+        (data.len() >= l.head_len).then_some(l)
+    }
+
+    /// [`PROVER_PAY`], or [`PAY_ON_ANSWER`] in a layout without it; `None` unless [`layout`] knows
+    /// the account.
+    #[must_use]
+    pub fn prover_pay(data: &[u8]) -> Option<u8> {
+        let l = layout(data)?;
+        Some(if l.has(PROVER_PAY, 1) { data[PROVER_PAY] } else { PAY_ON_ANSWER })
+    }
+
+    /// A little-endian `u64` field, or 0 in a layout without it (the builders' shares of v9).
+    #[must_use]
+    pub fn u64_or_zero(data: &[u8], at: usize) -> Option<u64> {
+        let l = layout(data)?;
+        if !l.has(at, 8) {
+            return Some(0);
+        }
+        Some(u64::from_le_bytes(data.get(at..at + 8)?.try_into().ok()?))
+    }
+
+    /// [`BUILDER_WALLET`]: `Some(wallet)` in a layout that stores it, `Some(None)` in one that
+    /// does not (`Settle` then pays the running build's wallet), `None` unless [`layout`] knows
+    /// the account.
+    #[must_use]
+    pub fn builder_wallet(data: &[u8]) -> Option<Option<[u8; 32]>> {
+        let l = layout(data)?;
+        Some(if l.has(BUILDER_WALLET, 32) { Some(data.get(BUILDER_WALLET..BUILDER_WALLET + 32)?.try_into().ok()?) } else { None })
+    }
 
     /// [`PROVER_PAY`]: the prover is paid for any authentic answer, [`UNANSWERED`] included (a
     /// whole HTTP response that does not match: a 404, a 403, a 429, a 5xx, a dated absence). For
@@ -480,14 +585,12 @@ pub mod request {
     pub const RESULT_ROW_LEN: usize = 136;
 
     /// The template's bytes ([`TEMPLATE_LEN`] of them, the account's last bytes; empty when only
-    /// the digest is stored); `None` for a malformed account.
+    /// the digest is stored), in any layout [`layout`] knows; `None` for a malformed account.
     #[must_use]
     pub fn template_bytes(data: &[u8]) -> Option<&[u8]> {
-        if data.get(..8)? != MAGIC {
-            return None;
-        }
+        let l = layout(data)?;
         let n = usize::from(u16::from_le_bytes(data.get(TEMPLATE_LEN..TEMPLATE_LEN + 2)?.try_into().ok()?));
-        if n > MAX_TEMPLATE || data.len() < HEAD_LEN + n {
+        if n > MAX_TEMPLATE || data.len() < l.head_len + n {
             return None;
         }
         data.get(data.len() - n..)
@@ -519,18 +622,17 @@ impl Fees {
     }
 }
 
-/// The fees of a request account in any state; `None` for a malformed account.
+/// The fees of a request account in any state and any layout [`request::layout`] knows; `None`
+/// for a malformed account.
 #[must_use]
 pub fn fees(data: &[u8]) -> Option<Fees> {
     use request::*;
-    if data.get(..8)? != MAGIC || data.len() < HEAD_LEN {
-        return None;
-    }
+    layout(data)?;
     Some(Fees {
         prover: u64_at(data, PROVER_FEE)?,
         seat: u64_at(data, SEAT_FEE)?,
-        builder_on_prover: u64_at(data, BUILDER_ON_PROVER)?,
-        builder_on_seat: u64_at(data, BUILDER_ON_SEAT)?,
+        builder_on_prover: u64_or_zero(data, BUILDER_ON_PROVER)?,
+        builder_on_seat: u64_or_zero(data, BUILDER_ON_SEAT)?,
     })
 }
 
@@ -558,7 +660,7 @@ pub struct Answer<'a> {
     /// unmatched answer ([`request::PAY_ON_ANSWER`]) or only for this, a matched one
     /// ([`request::PAY_ON_MATCH`]).
     pub prover_pay: u8,
-    /// The account from [`request::QUERY`] on: query 0's bytes first, then the others'
+    /// The account from its head's end ([`request::Layout::query`]) on: query 0's bytes first, then the others'
     /// ([`request::QUERY_STRIDE`] apart).
     pub query: &'a [u8],
     /// How many queries the request asked; every one matched. [`result`] reads each.
@@ -569,15 +671,14 @@ pub struct Answer<'a> {
     pub slot: u64,
 }
 
-/// The answer of a [`request::FULFILLED`] request (settled or not); `None` for any other state or a
-/// malformed account.
+/// The answer of a [`request::FULFILLED`] request (settled or not), in any layout
+/// [`request::layout`] knows (a request answered before an upgrade is still an answer); `None` for
+/// any other state or a malformed account.
 #[must_use]
 pub fn answer(data: &[u8]) -> Option<Answer<'_>> {
     use request::*;
-    if data.get(..8)? != MAGIC {
-        return None;
-    }
-    if *data.get(STATE)? != FULFILLED || data.len() < HEAD_LEN {
+    let l = layout(data)?;
+    if *data.get(STATE)? != FULFILLED {
         return None;
     }
     let len = usize::from(*data.get(RESULT_LEN)?);
@@ -591,8 +692,8 @@ pub fn answer(data: &[u8]) -> Option<Answer<'_>> {
         shape: *data.get(REQUEST_SHAPE)?,
         disclosure: *data.get(DISCLOSURE)?,
         fact_policy: arr(data, FACT_POLICY)?,
-        prover_pay: *data.get(PROVER_PAY)?,
-        query: data.get(QUERY..)?,
+        prover_pay: prover_pay(data)?,
+        query: data.get(l.query()..)?,
         n_queries: *data.get(N_QUERIES)?,
         date_unix: u64_at(data, RESULT_DATE)?,
         kind: *data.get(RESULT_KIND)?,
@@ -616,7 +717,7 @@ pub struct QueryResult<'a> {
 #[must_use]
 pub fn result(data: &[u8], k: usize) -> Option<QueryResult<'_>> {
     use request::*;
-    if data.get(..8)? != MAGIC || *data.get(STATE)? != FULFILLED || k >= usize::from(*data.get(N_QUERIES)?) {
+    if layout(data).is_none() || *data.get(STATE)? != FULFILLED || k >= usize::from(*data.get(N_QUERIES)?) {
         return None;
     }
     let (code, kind, len, value) = if k == 0 {
@@ -662,7 +763,7 @@ pub struct Negative {
 #[must_use]
 pub fn negative(data: &[u8]) -> Option<Negative> {
     use request::*;
-    if data.get(..8)? != MAGIC || *data.get(STATE)? != UNANSWERED {
+    if layout(data).is_none() || *data.get(STATE)? != UNANSWERED {
         return None;
     }
     let kind = match u32_at(data, RESULT_CODE)? {
@@ -764,6 +865,88 @@ mod tests {
         const { assert!(PROVER_PAY >= BUILDER_ON_SEAT + 8 && PROVER_PAY < HEAD_LEN && HEAD_LEN.is_multiple_of(8)) };
     }
 
+    /// The head is append-only: every field a retired layout has is at the offset that layout
+    /// wrote it, so these numbers, copied from each layout's commit (v9 251d806, v10 0582ec2, v11
+    /// 3542a9f), never change; a field past a layout's head reads its default there.
+    #[test]
+    fn retired_layouts_read_with_todays_offsets_and_defaults() {
+        use super::request::*;
+        let fixed = [
+            (STATE, 8),
+            (BUMP, 9),
+            (ESCROW_BUMP, 10),
+            (MODE, 11),
+            (SETTLED, 13),
+            (N_QUERIES, 15),
+            (NONCE, 16),
+            (REQUESTER, 24),
+            (SEAT, 56),
+            (SUBMITTER, 184),
+            (PAYER, 344),
+            (BUFFER, 408),
+            (DEADLINE_SLOT, 480),
+            (CLAIM_SLOT, 488),
+            (COMMIT_SLOT, 496),
+            (CLAIM_WINDOW, 504),
+            (PROVER_FEE, 512),
+            (SEAT_FEE, 520),
+            (SETTLE_SLOT, 528),
+            (RESULT_SLOT, 536),
+            (RESULT_DATE, 544),
+            (BUFFER_LEN, 556),
+            (RESULT_CODE, 560),
+            (RESULTS, 564),
+            (TEMPLATE_LEN, 568),
+            (DISCLOSURE, 573),
+            (FACT_POSTED, 574),
+            (RESULT_KIND, 575),
+            (RESULT_LEN, 576),
+            (RESULT_QUERY, 577),
+            (RESULT_VALUE, 612),
+            (BUILDER_ON_PROVER, 984),
+            (BUILDER_ON_SEAT, 992),
+            (PROVER_PAY, 1000),
+            (BUILDER_WALLET, 1008),
+        ];
+        for (now, then) in fixed {
+            assert_eq!(now, then);
+        }
+        let heads: [usize; 3] = RETIRED.map(|l| l.head_len);
+        assert_eq!(heads, [1008, 1000, 984]);
+        assert!(CURRENT.is_current() && RETIRED.iter().all(|l| !l.is_current() && l.head_len < HEAD_LEN && l.query() + l.shift() == QUERY));
+        assert_eq!(RETIRED.map(|l| l.magic), [*b"PQSLREQB", *b"PQSLREQA", *b"PQSLREQ9"]);
+        for l in core::iter::once(CURRENT).chain(RETIRED) {
+            let mut d = [0u8; HEAD_LEN + 2];
+            d[..8].copy_from_slice(&l.magic);
+            d[PROVER_PAY] = PAY_ON_MATCH;
+            d[BUILDER_WALLET..BUILDER_WALLET + 32].copy_from_slice(&[0xbb; 32]);
+            d[BUILDER_ON_SEAT..BUILDER_ON_SEAT + 8].copy_from_slice(&5u64.to_le_bytes());
+            let d = &d[..l.head_len];
+            assert_eq!(layout(d), Some(l));
+            assert_eq!(layout(&d[..l.head_len - 1]), None, "shorter than its head");
+            assert_eq!(prover_pay(d), Some(if l.head_len > PROVER_PAY { PAY_ON_MATCH } else { PAY_ON_ANSWER }));
+            assert_eq!(builder_wallet(d), Some((l.head_len > BUILDER_WALLET).then_some([0xbb; 32])));
+            assert_eq!(super::fees(d).map(|f| f.builder_on_seat), Some(if l.head_len > BUILDER_ON_SEAT { 5 } else { 0 }));
+        }
+        let mut other = [0u8; HEAD_LEN];
+        other[..8].copy_from_slice(b"PQSLREQ8");
+        assert_eq!((layout(&other), prover_pay(&other), builder_wallet(&other)), (None, None, None));
+    }
+
+    /// A consumer reads an answer of a retired layout: its queries at that head's end.
+    #[test]
+    fn an_answer_of_a_retired_layout_reads_its_queries_at_its_heads_end() {
+        use super::request::*;
+        let l = RETIRED[1];
+        let mut d = [0u8; HEAD_LEN + 4];
+        d[..8].copy_from_slice(&l.magic);
+        d[STATE] = FULFILLED;
+        d[l.query()..l.query() + 4].copy_from_slice(b"qry0");
+        let d = &d[..l.head_len + 4];
+        let a = super::answer(d).unwrap();
+        assert_eq!((a.query, a.prover_pay), (&b"qry0"[..], PAY_ON_ANSWER));
+    }
+
     #[test]
     fn a_seats_owner_reads_from_the_seat_and_from_its_tombstone() {
         use super::seat::*;
@@ -792,7 +975,8 @@ mod tests {
         let f = super::fees(&d).unwrap();
         assert_eq!((f.prover, f.seat, f.builder_on_prover, f.builder_on_seat, f.total(), f.builder()), (7, 8, 9, 10, 34, 19));
         assert_eq!(super::fees(&d[..HEAD_LEN - 1]), None);
-        d[7] ^= 1;
+        // Not another known layout's magic (`PQSLREQB` is v11's: it reads as that).
+        d[0] ^= 1;
         assert_eq!(super::fees(&d), None);
     }
 }

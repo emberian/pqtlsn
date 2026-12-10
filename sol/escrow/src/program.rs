@@ -240,7 +240,9 @@ fn submit(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
         }
         let r = request.try_borrow()?;
         use account::request as rq;
-        if r.get(..8) != Some(&rq::MAGIC[..]) || r.len() < rq::HEAD_LEN {
+        // Any layout the base program still settles: an answer of a request funded before its
+        // upgrade is still evidence (`rq::RETIRED`).
+        if rq::layout(&r).is_none() {
             return Err(no(refuse::NOT_REQUEST));
         }
         let at = Address::create_program_address(

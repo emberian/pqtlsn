@@ -206,8 +206,15 @@ pub fn account_takes(a: &AccountView, owner: &[u8; 32]) -> Result<bool, ProgramE
 /// transfer is [`builder_account_takes`].
 #[cfg(target_os = "solana")]
 pub fn is_builder_address(a: &AccountView) -> bool {
-    let (ata, _) = Address::find_program_address(&[BUILDER_OWNER.as_ref(), TOKEN_2022.as_ref(), DREGG_MINT.as_ref()], &ATA_PROGRAM);
-    a.address() == &ata
+    a.address() == &builder_address(BUILDER_OWNER.as_array())
+}
+
+/// The associated Token-2022 account of the builders' wallet `owner` for [`DREGG_MINT`]: where
+/// `Settle` pays a request's builders' shares, `owner` being the wallet the request stored
+/// (`account::request::BUILDER_WALLET`).
+#[cfg(target_os = "solana")]
+pub fn builder_address(owner: &[u8; 32]) -> Address {
+    Address::find_program_address(&[owner, TOKEN_2022.as_ref(), DREGG_MINT.as_ref()], &ATA_PROGRAM).0
 }
 
 /// The mint's decimals, after checking it is the DREGG mint.

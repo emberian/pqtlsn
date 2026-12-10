@@ -74,9 +74,10 @@ pub mod err {
     /// (`account::key`): its spent leaves would sign again.
     pub const KEY_USED: u32 = 28;
     /// The builders' account is not the associated token account of the build's builders
-    /// (`chain::BUILDER_OWNER`) for the pinned mint; or, at `CreateRequest`, it does not exist or
-    /// does not take a plain transfer (`chain::builder_account_takes`), so nothing is funded
-    /// against it.
+    /// (`chain::BUILDER_OWNER`) for the pinned mint (at `Settle`: of the wallet the request stored,
+    /// `account::request::BUILDER_WALLET`, when it stores one); or, at `CreateRequest`, it does
+    /// not exist or does not take a plain transfer (`chain::builder_account_takes`), so nothing is
+    /// funded against it.
     pub const BUILDER: u32 = 29;
 }
 
@@ -466,6 +467,8 @@ fn create_request(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResul
     wr(&mut r, rq::SEAT_FEE, &c.seat_fee.to_le_bytes())?;
     wr(&mut r, rq::BUILDER_ON_PROVER, &rq::builder_share(c.prover_fee).to_le_bytes())?;
     wr(&mut r, rq::BUILDER_ON_SEAT, &rq::builder_share(c.seat_fee).to_le_bytes())?;
+    // Whose those shares are, fixed now: a later build's wallet does not redirect them (F3).
+    wr(&mut r, rq::BUILDER_WALLET, chain::BUILDER_OWNER.as_ref())?;
     wr(&mut r, rq::PROVER, &c.prover)?;
     r[rq::PROVER_PAY] = c.prover_pay;
     if c.mode == rq::MODE_SELF {
@@ -488,16 +491,28 @@ fn create_request(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResul
     wr(&mut r, tail::QUERY, c.query)
 }
 
-/// A request account of this program: its length is the program's layout plus the template's
-/// bytes it stores.
-fn load_request(id: &Address, req: &AccountView) -> ProgramResult {
-    if !req.owned_by(id) || req.data_len() < tail::len(1) {
+/// A request account of this program in a layout it knows (`rq::layout`: its own or a retired
+/// one): its length is that layout's tail (the current tail less the heads' difference: the head
+/// is append-only) plus the template's bytes it stores. Only `Settle`, `CloseBuffer` and
+/// `CloseRequest` take a retired layout (review F2).
+fn load_any(id: &Address, req: &AccountView) -> Result<rq::Layout, ProgramError> {
+    if !req.owned_by(id) {
         return Err(STATE);
     }
     let r = req.try_borrow()?;
+    let l = rq::layout(&r).ok_or(STATE)?;
     let n = usize::from(u16::from_le_bytes(arr(&r, rq::TEMPLATE_LEN)?));
     let q = tail::n_queries(&r).ok_or(STATE)?;
-    if r[..8] != rq::MAGIC || r.len() != tail::len(q) + n {
+    if r.len() != tail::len(q) - l.shift() + n {
+        return Err(STATE);
+    }
+    Ok(l)
+}
+
+/// A request account of this program's own layout ([`rq::CURRENT`]): what every instruction but
+/// settlement and the closes serves.
+fn load_request(id: &Address, req: &AccountView) -> ProgramResult {
+    if !load_any(id, req)?.is_current() {
         return Err(STATE);
     }
     Ok(())
@@ -995,6 +1010,14 @@ fn conclude(r: &mut [u8], outcome: Outcome, slot: u64) -> ProgramResult {
 ///
 /// The seat may have closed since (`CloseSeat`): its tombstone keeps the owner, who is paid for a
 /// release that landed before the close.
+///
+/// A request of a retired layout ([`rq::RETIRED`], funded before an upgrade past it) settles too,
+/// with the fields its layout lacks at their defaults (`rq::prover_pay`, `rq::u64_or_zero`; with
+/// no stored builders' wallet, the build's). No other instruction serves it, so nothing it waits
+/// for can come: one still open, claimed or committed settles at once as
+/// [`rq::EXPIRED_RETIRED_LAYOUT`] (everything back to the requester, the seat not logged), one
+/// released settles at once unopened (the seat paid for its release), a concluded one by its
+/// outcome.
 fn settle(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     let [req, escrow, seat, prover_token, requester_token, owner_token, mint, token, builder_token] = a else {
         return Err(ProgramError::NotEnoughAccountKeys);
@@ -1002,9 +1025,13 @@ fn settle(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     if !d.is_empty() {
         return Err(BAD);
     }
-    load_request(id, req)?;
+    let layout = load_any(id, req)?;
+    let retired = !layout.is_current();
     let owner = seat_owner(id, seat)?;
-    if !chain::is_builder_address(builder_token) {
+    // The wallet the request escrowed the builders' shares for (F3); in a layout without one, the
+    // build's, as that layout paid.
+    let wallet = rq::builder_wallet(&req.try_borrow()?).ok_or(STATE)?.unwrap_or(*chain::BUILDER_OWNER.as_array());
+    if builder_token.address() != &chain::builder_address(&wallet) {
         return Err(e(err::BUILDER));
     }
     let dec = chain::dregg_decimals(mint)?;
@@ -1019,7 +1046,7 @@ fn settle(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
             return Err(STATE);
         }
         check_escrow_at(id, &req_addr, &r, escrow)?;
-        if claim_lapsed(&r, slot)? {
+        if !retired && claim_lapsed(&r, slot)? {
             // Nothing is paid: the request waits for another prover.
             return reopen(&mut r);
         }
@@ -1029,6 +1056,9 @@ fn settle(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
         let mut state = r[rq::STATE];
         let mut expired = 0;
         match state {
+            // Nothing serves it any more: no claim, commitment, release or opening can come.
+            rq::OPEN | rq::CLAIMED | rq::COMMITTED if retired => expired = rq::EXPIRED_RETIRED_LAYOUT,
+            rq::RELEASED if retired => {}
             rq::OPEN | rq::CLAIMED => {
                 if slot <= deadline {
                     return Err(e(err::TOO_EARLY));
@@ -1064,8 +1094,9 @@ fn settle(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
         r[rq::SETTLED] = 1;
         wr(&mut r, rq::SETTLE_SLOT, &slot.to_le_bytes())?;
         let (requester, nonce, bump) = request_signer_parts(&r)?;
-        let fees = [rd_u64(&r, rq::PROVER_FEE)?, rd_u64(&r, rq::SEAT_FEE)?, rd_u64(&r, rq::BUILDER_ON_PROVER)?, rd_u64(&r, rq::BUILDER_ON_SEAT)?];
-        (state, expired, fees, r[rq::PROVER_PAY], submitter, requester, nonce, bump)
+        let share = |at| rq::u64_or_zero(&r, at).ok_or(STATE);
+        let fees = [rd_u64(&r, rq::PROVER_FEE)?, rd_u64(&r, rq::SEAT_FEE)?, share(rq::BUILDER_ON_PROVER)?, share(rq::BUILDER_ON_SEAT)?];
+        (state, expired, fees, rq::prover_pay(&r).ok_or(STATE)?, submitter, requester, nonce, bump)
     };
     let seeds = [Seed::from(REQUEST_SEED), Seed::from(&requester), Seed::from(&nonce), Seed::from(&bump)];
     let sg = [Signer::from(&seeds)];
@@ -1084,7 +1115,7 @@ fn settle(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     let funded = funded.ok_or(ProgramError::ArithmeticOverflow)?;
     // At most `builder_on_prover + builder_on_seat`, which `funded` bounds.
     let builders_earned = (if prover_paid { builder_on_prover } else { 0 }) + (if seat_paid { builder_on_seat } else { 0 });
-    let to_builder = if builders_earned > 0 && chain::builder_account_takes(builder_token)? { builders_earned } else { 0 };
+    let to_builder = if builders_earned > 0 && chain::account_takes(builder_token, &wallet)? { builders_earned } else { 0 };
     // Each part is at most its own terms of `funded`.
     let to_requester = funded - to_prover - to_seat - to_builder;
     if to_builder > 0 {
@@ -1146,8 +1177,8 @@ fn close_buffer(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult 
     }
     // The request's own buffer waits for settlement. Any other is an orphan, closed at once: made
     // and never committed, or the upload of a claim that lapsed unsealed (`Settle` reopened the
-    // request), or one whose request is gone.
-    if load_request(id, req).is_ok() {
+    // request), or one whose request is gone. A request of a retired layout too (review F2).
+    if load_any(id, req).is_ok() {
         let mut r = req.try_borrow_mut()?;
         if r[rq::BUFFER..rq::BUFFER + 32] == *buffer.address().as_array() {
             if r[rq::SETTLED] == 0 || rd_u32(&r, rq::BUFFER_LEN)? == 0 {
@@ -1167,7 +1198,8 @@ fn close_buffer(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult 
 /// submission) before a stranger may take it away.
 fn close_request(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     let [closer, req, escrow, requester_token, mint, token, payer] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
-    load_request(id, req)?;
+    // Any layout this build knows, a retired one included (review F2).
+    load_any(id, req)?;
     if !d.is_empty() {
         return Err(BAD);
     }

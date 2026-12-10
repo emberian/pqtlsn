@@ -278,6 +278,7 @@ fn accounts(out: &mut String) {
             f("BUILDER_ON_PROVER", rq::BUILDER_ON_PROVER, 8, "u64 (paid with PROVER_FEE)"),
             f("BUILDER_ON_SEAT", rq::BUILDER_ON_SEAT, 8, "u64 (paid with SEAT_FEE)"),
             f("PROVER_PAY", rq::PROVER_PAY, 1, "u8 (0 on any answer, 1 only when matched)"),
+            f("BUILDER_WALLET", rq::BUILDER_WALLET, 32, "32 (the builders' wallet whose account the shares are paid to)"),
             f("TEMPLATE_LEN", rq::TEMPLATE_LEN, 2, "u16"),
             f("REQUEST_SHAPE", rq::REQUEST_SHAPE, 1, "u8"),
             f("DISCLOSURE", rq::DISCLOSURE, 1, "u8"),

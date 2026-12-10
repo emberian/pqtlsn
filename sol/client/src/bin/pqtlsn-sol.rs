@@ -701,12 +701,14 @@ fn settle(a: &Args) -> Res<()> {
     let (_, sd) = c.rpc.account(&seat)?.ok_or("no such seat")?;
     // A closed seat's tombstone keeps its owner, who is paid for a release made before the close.
     let owner = st::owner(&sd).map(Address::new_from_array).ok_or("not a seat, live or closed")?;
-    let ix = c.ix.settle(
+    // The builders' share goes where the request stored at creation (review F3).
+    let ix = c.ix.settle_to(
         req,
         seat,
         token_or_ata(a, "prover-token", &at(rq::SUBMITTER)?)?,
         token_or_ata(a, "requester-token", &at(rq::REQUESTER)?)?,
         token_or_ata(a, "seat-token", &owner)?,
+        pqtlsn_sol_client::builder_token_of(&d),
     );
     c.send("settle", &[ix], "confirmed")?;
     show_request(&c.rpc, &c.ix.pdas, &req)

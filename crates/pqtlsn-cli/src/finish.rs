@@ -47,7 +47,7 @@ fn u64_at(d: &[u8], at: usize) -> u64 {
 /// `slot`; `my_buffer` says whether a buffer this key made for the request still exists. The same
 /// windows the program applies (`sol/program`, `settle`), so a chore returned here lands.
 pub(crate) fn chore(role: Role, me: &[u8; 32], d: Option<&[u8]>, slot: u64, my_buffer: bool) -> Chore {
-    let Some(d) = d.filter(|d| d.get(..8) == Some(&rq::MAGIC[..]) && d.len() >= rq::HEAD_LEN) else {
+    let Some((d, layout)) = d.and_then(|d| rq::layout(d).map(|l| (d, l))) else {
         // The request is closed: a buffer left behind is an orphan, closed at once.
         return if role == Role::Prover && my_buffer { Chore::CloseBuffer } else { Chore::Done };
     };
@@ -59,6 +59,16 @@ pub(crate) fn chore(role: Role, me: &[u8; 32], d: Option<&[u8]>, slot: u64, my_b
         // Settled: only a buffer's rent is left for the prover (`CloseRequest` waits for it).
         let buffer_open = u32::from_le_bytes(d[rq::BUFFER_LEN..rq::BUFFER_LEN + 4].try_into().expect("4 bytes")) != 0;
         return if role == Role::Prover && my_buffer && (buffer_open || !mine) { Chore::CloseBuffer } else { Chore::Done };
+    }
+    if !layout.is_current() {
+        // Funded before an upgrade past its layout: nothing it waits for can come, and it settles
+        // at once (`sol/DEPLOY.md`, "Upgrading in place"). The seat is owed only for a release.
+        return match role {
+            Role::Seat if matches!(state, rq::RELEASED | rq::FULFILLED | rq::UNANSWERED | rq::NO_ANSWER) => Chore::Settle,
+            Role::Prover if mine => Chore::Settle,
+            Role::Prover if my_buffer => Chore::CloseBuffer,
+            _ => Chore::Done,
+        };
     }
     match role {
         Role::Seat => match state {
@@ -106,9 +116,9 @@ pub(crate) fn chore(role: Role, me: &[u8; 32], d: Option<&[u8]>, slot: u64, my_b
 /// The slot after which the request at `d` may settle, if it may not now: a released request after
 /// the open grace (an opened one concludes, and settles, at once), a committed one after its
 /// release window, a claimed one after its claim window (a pool claim that lapses reopens) or its
-/// deadline. `None` once it may settle, or has.
+/// deadline. `None` once it may settle (a request of a retired layout may at once), or has.
 pub(crate) fn settles_from(d: &[u8]) -> Option<u64> {
-    if d.get(..8) != Some(&rq::MAGIC[..]) || d.len() < rq::HEAD_LEN || d[rq::SETTLED] != 0 {
+    if !rq::layout(d)?.is_current() || d[rq::SETTLED] != 0 {
         return None;
     }
     let (deadline, commit) = (u64_at(d, rq::DEADLINE_SLOT), u64_at(d, rq::COMMIT_SLOT));
@@ -243,5 +253,33 @@ mod tests {
             assert_eq!(chore(Role::Prover, &ME, Some(&d), from + 1, true), Chore::Settle, "state {state} after {from}");
         }
         assert_eq!(settles_from(&request(rq::FULFILLED)), None);
+    }
+
+    /// A request of a retired layout settles at once, by whoever is owed something from it: the
+    /// program serves it nothing else (`sol/DEPLOY.md`, "Upgrading in place").
+    #[test]
+    fn a_request_of_a_retired_layout_settles_at_once() {
+        use Chore::*;
+        for l in rq::RETIRED {
+            let old = |state: u8| {
+                let mut d = request(state);
+                d[..8].copy_from_slice(&l.magic);
+                d.truncate(l.head_len);
+                d
+            };
+            for st in [rq::CLAIMED, rq::COMMITTED, rq::RELEASED, rq::FULFILLED] {
+                assert_eq!(chore(Role::Prover, &ME, Some(&old(st)), 101, true), Settle, "{:?} {st}", l.magic);
+                assert_eq!(settles_from(&old(st)), None);
+            }
+            assert_eq!(chore(Role::Seat, &ME, Some(&old(rq::RELEASED)), 101, false), Settle);
+            assert_eq!(chore(Role::Seat, &ME, Some(&old(rq::COMMITTED)), 101, false), Done, "nothing owed to a seat that did not release");
+            let mut other = old(rq::CLAIMED);
+            other[rq::SUBMITTER] = 9;
+            assert_eq!(chore(Role::Prover, &ME, Some(&other), 101, true), CloseBuffer);
+            let mut settled = old(rq::FULFILLED);
+            settled[rq::SETTLED] = 1;
+            settled[rq::BUFFER_LEN] = 1;
+            assert_eq!(chore(Role::Prover, &ME, Some(&settled), 101, true), CloseBuffer);
+        }
     }
 }
