@@ -49,6 +49,11 @@ answers.
   "log": "/var/log/pqtlsn-seat.log" }
 ```
 
+   `chain.release_dir` is required: the daemon makes it owner-only if missing, refuses to start if it is
+   another user's or writable by anyone, and writes each request's release there as its own file
+   (`release-<request>.bin`, created exclusively, then renamed), so a stranger cannot plant a link it
+   writes through and concurrent sessions never post each other's release.
+
 4. Run it under a service manager with its own user: `pqtlsn notary-daemon --config /etc/pqtlsn-seat.json`.
    Tell the provers you serve where it listens (`host:47910`): nothing on-chain carries a network address.
 

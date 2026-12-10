@@ -30,23 +30,62 @@ pub const RECORDS_FILE: &str = "resp_records.bin";
 /// The prover's pad on the released secret, then the salt of its commitment (32 + 32 bytes).
 pub const PAD_FILE: &str = "pad.bin";
 
-/// The seat's release ([`FileReleaser`]).
-pub const RELEASE_FILE: &str = "release.bin";
+/// The seat's release for one request ([`FileReleaser`]): `release-<request, base58>.bin`, so
+/// concurrent sessions of one seat never write or post each other's release (review K5).
+#[must_use]
+pub fn release_file(request: &[u8; 32]) -> String {
+    format!("release-{}.bin", crate::chain::base58(request))
+}
 /// Under a fact, the prover's `PostFact` data ([`pqtlsn_sol_wire::fact::FactBody::post_bytes`]).
 pub const FACT_FILE: &str = "fact.bin";
 
 /// Write `bytes` to `dir/name` whole or not at all (a reader polling the directory never sees half
-/// a file): a temporary file in `dir`, synced, then renamed.
+/// a file): a temporary file in `dir` that did not exist before (created exclusively, owner-only,
+/// so nothing planted in `dir`, a link included, is ever written through), synced, then renamed
+/// over `name` (which replaces a link there, never what it points at) (review K4).
 fn put(dir: &Path, name: &str, bytes: &[u8]) -> Result<PathBuf> {
     use std::io::Write;
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let io = |_| MpcError::Protocol("session directory");
     std::fs::create_dir_all(dir).map_err(io)?;
-    let tmp = dir.join(format!(".{name}.partial"));
-    let mut f = std::fs::File::create(&tmp).map_err(io)?;
-    f.write_all(bytes).and_then(|()| f.sync_all()).map_err(io)?;
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dir.join(format!(".{name}.{}.{n}.partial", std::process::id()));
+    let mut open = std::fs::OpenOptions::new();
+    open.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
+    let mut f = open.open(&tmp).map_err(io)?;
     let path = dir.join(name);
-    std::fs::rename(&tmp, &path).map_err(io)?;
+    let written = f.write_all(bytes).and_then(|()| f.sync_all()).and_then(|()| std::fs::rename(&tmp, &path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written.map_err(io)?;
     Ok(path)
+}
+
+/// `dir`, made owner-only if missing; refused unless it is a directory (not a link) of this
+/// process's user that no other user may write: what the seat's release files are kept in, read
+/// by its release command (review K4: a shared, stranger-made directory is refused).
+fn private_dir(dir: &Path) -> Result<()> {
+    let refuse = |_| MpcError::Refused("the release directory: not one only this user writes");
+    let mut make = std::fs::DirBuilder::new();
+    make.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut make, 0o700);
+    make.create(dir).map_err(refuse)?;
+    let m = std::fs::symlink_metadata(dir).map_err(refuse)?;
+    if !m.is_dir() {
+        return Err(MpcError::Refused("the release directory: not a directory"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if m.uid() != rustix::process::geteuid().as_raw() || m.mode() & 0o002 != 0 {
+            return Err(MpcError::Refused("the release directory: another user's, or writable by anyone"));
+        }
+    }
+    Ok(())
 }
 
 /// The commitment's files: the statement, the response records, and the pad with its salt.
@@ -68,7 +107,8 @@ pub fn write_session(dir: &Path, receipt: &Receipt) -> Result<Vec<PathBuf>> {
 }
 
 /// A seat's [`Releaser`] for a client in another process: it writes the release into
-/// `dir/release.bin` (`masked (32) || signature (868)`) and runs `cmd` (`sh -c`,
+/// `dir/`[`release_file`] (`masked (32) || signature (868)`; `dir` must be this user's and
+/// writable by no other, [`FileReleaser::new`]) and runs `cmd` (`sh -c`,
 /// with `PQTLSN_SOL_RELEASE` set to that file and `PQTLSN_SOL_REQUEST` to the request account in
 /// base58; for example `pqtlsn-sol release --request "$PQTLSN_SOL_REQUEST" --file
 /// "$PQTLSN_SOL_RELEASE" ...`), which returns once the transaction is confirmed.
@@ -77,12 +117,22 @@ pub struct FileReleaser {
     pub cmd: String,
 }
 
+impl FileReleaser {
+    /// A releaser into `dir`, made owner-only if missing, refused if another user's or writable
+    /// by anyone: checked when the seat starts, and again at each release.
+    pub fn new(dir: PathBuf, cmd: String) -> Result<Self> {
+        private_dir(&dir)?;
+        Ok(Self { dir, cmd })
+    }
+}
+
 impl Releaser for FileReleaser {
     fn release(&self, request: &[u8; 32], masked: &[u8; 32], sig: &[u8]) -> Result<()> {
         if sig.len() != SIG_LEN {
             return Err(MpcError::Malformed("release signature"));
         }
-        let file = put(&self.dir, RELEASE_FILE, &[&masked[..], sig].concat())?;
+        private_dir(&self.dir)?;
+        let file = put(&self.dir, &release_file(request), &[&masked[..], sig].concat())?;
         let ok = std::process::Command::new("sh")
             .arg("-c")
             .arg(&self.cmd)
@@ -103,7 +153,8 @@ impl Releaser for FileReleaser {
         if sig.len() != SIG_LEN {
             return Err(MpcError::Malformed("release signature"));
         }
-        let file = put(&self.dir, RELEASE_FILE, sig)?;
+        private_dir(&self.dir)?;
+        let file = put(&self.dir, &release_file(request), sig)?;
         let ok = std::process::Command::new("sh")
             .arg("-c")
             .arg(&self.cmd)
@@ -194,6 +245,60 @@ pub fn read_records(buf: &[u8]) -> Result<Vec<Vec<u8>>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("pqtlsn-sol-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
+    /// Review K4 (Kimi, product path): a file planted in the release directory, at the name the
+    /// seat writes through, is never followed: the file it points at is left as it was.
+    #[cfg(unix)]
+    #[test]
+    fn the_release_never_writes_through_a_planted_link() {
+        let d = scratch("planted");
+        std::fs::create_dir_all(&d).unwrap();
+        let victim = d.join("victim");
+        std::fs::write(&victim, b"precious").unwrap();
+        let rel = FileReleaser::new(d.join("rel"), "true".into()).unwrap();
+        let name = release_file(&[1; 32]);
+        // The final name, and every temporary name this process would try first.
+        std::os::unix::fs::symlink(&victim, rel.dir.join(&name)).unwrap();
+        for n in 0..64 {
+            std::os::unix::fs::symlink(&victim, rel.dir.join(format!(".{name}.{}.{n}.partial", std::process::id()))).unwrap();
+        }
+        let _ = rel.release(&[1; 32], &[2; 32], &[3; SIG_LEN]);
+        assert_eq!(std::fs::read(&victim).unwrap(), b"precious");
+        // A directory anyone may write is refused, at start and at a release.
+        let open = d.join("open");
+        std::fs::create_dir_all(&open).unwrap();
+        std::fs::set_permissions(&open, std::os::unix::fs::PermissionsExt::from_mode(0o777)).unwrap();
+        assert!(FileReleaser::new(open.clone(), "true".into()).is_err());
+        assert!(FileReleaser { dir: open, cmd: "true".into() }.release(&[1; 32], &[2; 32], &[3; SIG_LEN]).is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Review K5 (Kimi, product path): two requests' releases from one seat are two files, so a
+    /// later session's release never replaces one whose command is still reading it.
+    #[test]
+    fn each_request_has_its_own_release_file() {
+        let d = scratch("two");
+        let rel = FileReleaser::new(d.join("rel"), "cp \"$PQTLSN_SOL_RELEASE\" \"$PQTLSN_SOL_RELEASE.seen\"".into()).unwrap();
+        rel.release(&[1; 32], &[0xa1; 32], &[0xa2; SIG_LEN]).unwrap();
+        rel.release(&[2; 32], &[0xb1; 32], &[0xb2; SIG_LEN]).unwrap();
+        let mut seen: Vec<Vec<u8>> = std::fs::read_dir(&rel.dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|x| x == "seen"))
+            .map(|p| std::fs::read(p.with_extension("")).unwrap())
+            .collect();
+        seen.sort();
+        assert_eq!(seen.len(), 2, "one file per request");
+        assert_eq!(seen[0][..32], [0xa1; 32]);
+        assert_eq!(seen[1][..32], [0xb1; 32]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     fn rec(len: usize) -> Vec<u8> {
         let mut r = vec![0x17, 0x03, 0x03];

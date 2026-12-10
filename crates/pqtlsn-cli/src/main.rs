@@ -965,7 +965,8 @@ fn in_process_seat_watch(s: &mut Session, sol: &Sol) -> Result<(), String> {
     let jorts = JortsSeat::beside(seed, std::path::Path::new(file)).map_err(|e| format!("{file}: {e}"))?;
     let mldsa = pqtlsn_crypto::mldsa::SigningKey::generate(&mut pqtlsn_crypto::rng::Prg::from_os());
     s.set_identity(1, std::sync::Arc::new(SeatIdentity { mldsa, jorts: Some(jorts) }));
-    let releaser: std::sync::Arc<dyn pqtlsn_mpc::chain::Releaser> = std::sync::Arc::new(pqtlsn_mpc::sol::FileReleaser { dir: sol.dir.clone(), cmd });
+    let releaser: std::sync::Arc<dyn pqtlsn_mpc::chain::Releaser> =
+        std::sync::Arc::new(pqtlsn_mpc::sol::FileReleaser::new(sol.dir.clone(), cmd).map_err(|e| format!("{}: {e}", sol.dir.display()))?);
     let watch = pqtlsn_mpc::chain::ChainSeat {
         view: sol.view.clone(),
         poll: Duration::from_millis(500),
@@ -1057,7 +1058,8 @@ fn read_seed(path: &str) -> Result<[u8; 32], String> {
 /// owner), `min_seat_fee`, the least seat fee in DREGG base units it works for (default 0; a
 /// request paying less is refused at the hello), and `release_cmd`, the shell command that posts its release (`PQTLSN_SOL_RELEASE`
 /// the file, `PQTLSN_SOL_REQUEST` the account; e.g. `pqtlsn-sol release ...`), its files under
-/// `release_dir`. Without it chain-ordered sessions are refused. A seat that signs for the program holds a Jorts key: in the signer
+/// `release_dir` (required: a directory of this user that no other may write, made owner-only if
+/// missing). Without them chain-ordered sessions are refused. A seat that signs for the program holds a Jorts key: in the signer
 /// (`notary-signer --jorts-seed-file`), or here with `"jorts_seed_file"` beside `"seed_file"` (the
 /// key's leaf journal is beside its seed, `jorts-<key>.journal`).
 ///
@@ -1176,15 +1178,16 @@ fn notary_daemon(path: &str) -> Result<(), String> {
                 };
                 let view =
                     chain_view(&rpc, &str_of(ch, "program").ok_or_else(|| bad("chain.program"))?, str_of(ch, "genesis").as_deref(), commitment)?;
-                let dir = str_of(ch, "release_dir").unwrap_or_else(|| std::env::temp_dir().join("pqtlsn-releases").display().to_string());
+                // No default: a shared temporary directory is one a stranger can make first.
+                let dir = str_of(ch, "release_dir").ok_or_else(|| bad("chain.release_dir (a directory only this seat's user writes)"))?;
+                let release_cmd = str_of(ch, "release_cmd").ok_or_else(|| bad("chain.release_cmd (the seat posts its own release)"))?;
+                let releaser =
+                    pqtlsn_mpc::sol::FileReleaser::new(dir.clone().into(), release_cmd).map_err(|e| format!("chain.release_dir {dir}: {e}"))?;
                 Some(pqtlsn_mpc::chain::ChainSeat {
                     view: Arc::new(view),
                     poll: Duration::from_millis(num(ch, "poll_ms", 500)?),
                     timeout: Duration::from_secs(num(ch, "timeout_s", 300)?),
-                    releaser: Some(Arc::new(pqtlsn_mpc::sol::FileReleaser {
-                        dir: dir.into(),
-                        cmd: str_of(ch, "release_cmd").ok_or_else(|| bad("chain.release_cmd (the seat posts its own release)"))?,
-                    })),
+                    releaser: Some(Arc::new(releaser)),
                     owner: b58_32("chain.owner", &str_of(ch, "owner").ok_or_else(|| bad("chain.owner (the Solana key owning this seat)"))?)?,
                     min_seat_fee: num(ch, "min_seat_fee", 0)?,
                 })
