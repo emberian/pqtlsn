@@ -20,10 +20,26 @@ impl Rpc {
         Self { url: url.to_string() }
     }
 
+    /// One JSON-RPC call. A public endpoint that answers 429 (api.devnet.solana.com does, under
+    /// a confirmation poll) is asked again after its `Retry-After`, else after 0.5 s doubling to
+    /// 8 s, for up to about 40 s; every call here is safe to repeat (`sendTransaction` of the same
+    /// signed transaction lands at most once).
     pub fn call(&self, method: &str, params: Value) -> Res<Value> {
         let body = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
-        let resp: Value =
-            ureq::post(&self.url).send_json(body).map_err(|e| format!("{method}: {e}"))?.into_json().map_err(|e| format!("{method}: {e}"))?;
+        let mut backoff = Duration::from_millis(500);
+        let mut waited = Duration::ZERO;
+        let resp = loop {
+            match ureq::post(&self.url).send_json(&body) {
+                Err(ureq::Error::Status(429, r)) if waited < Duration::from_secs(40) => {
+                    let wait = r.header("retry-after").and_then(|s| s.trim().parse::<u64>().ok()).map_or(backoff, |s| Duration::from_secs(s.min(10)));
+                    std::thread::sleep(wait);
+                    waited += wait;
+                    backoff = (backoff * 2).min(Duration::from_secs(8));
+                }
+                r => break r.map_err(|e| format!("{method}: {e}"))?,
+            }
+        };
+        let resp: Value = resp.into_json().map_err(|e| format!("{method}: {e}"))?;
         if let Some(err) = resp.get("error") {
             return Err(format!("{method}: {err}"));
         }
@@ -106,5 +122,35 @@ impl Rpc {
             }
             std::thread::sleep(Duration::from_millis(400));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    /// A loopback endpoint that answers 429 (once with `Retry-After: 0`, once without) and then the
+    /// result: the call returns the result, having asked three times.
+    #[test]
+    fn a_429_is_asked_again() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", l.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let ok = r#"{"jsonrpc":"2.0","id":1,"result":7}"#;
+            let answers = [
+                "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+                "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+                format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ok}", ok.len()),
+            ];
+            for a in answers {
+                let (mut s, _) = l.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf).unwrap();
+                s.write_all(a.as_bytes()).unwrap();
+            }
+        });
+        assert_eq!(Rpc::new(&url).call("getSlot", json!([])).unwrap(), json!(7));
+        server.join().unwrap();
     }
 }

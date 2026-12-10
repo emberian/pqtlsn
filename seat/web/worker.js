@@ -146,6 +146,40 @@ let instance = null;
 let lastBody = null; // the body of the last http_post, until http_take
 const hostErrors = [];
 
+// A public RPC endpoint answers 429 to a polling seat (api.devnet.solana.com does: found on devnet,
+// 2026-12-10). Such an answer is asked again after its Retry-After, else after 0.5 s doubling to
+// 8 s, for up to about 40 s; every call the seat makes is a read.
+const tooManyWait = (retryAfter, backoff) => {
+  const s = Number.parseInt(retryAfter || "", 10);
+  return Number.isFinite(s) ? Math.min(s, 10) * 1000 : backoff;
+};
+function rpcPostSync(url, body) {
+  for (let backoff = 500, waited = 0; ; backoff = Math.min(backoff * 2, 8000)) {
+    const x = new XMLHttpRequest();
+    x.open("POST", url, false);
+    x.setRequestHeader("Content-Type", "application/json");
+    x.send(body);
+    if (x.status !== 429 || waited >= 40000) return { status: x.status, text: x.responseText };
+    const w = tooManyWait(x.getResponseHeader("retry-after"), backoff);
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, w);
+    waited += w;
+  }
+}
+async function rpcPostAsync(url, body) {
+  for (let backoff = 500, waited = 0; ; backoff = Math.min(backoff * 2, 8000)) {
+    const r = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body });
+    if (r.status !== 429 || waited >= 40000) return { status: r.status, text: await r.text() };
+    const w = tooManyWait(r.headers.get("retry-after"), backoff);
+    await new Promise((res) => setTimeout(res, w));
+    waited += w;
+  }
+}
+function tookRpc(url, r) {
+  if (r.status !== 200) { hostErrors.push(`${url}: HTTP ${r.status}`); return -1; }
+  lastBody = enc.encode(r.text);
+  return lastBody.length;
+}
+
 async function init(msg) {
   // Under JSPI an import that waits returns a promise and the engine suspends; under sab it blocks.
   const wait = (f) => (msg.mode === "sab" ? f : new WebAssembly.Suspending(f));
@@ -172,25 +206,22 @@ async function init(msg) {
       sleep_ms: msg.mode === "sab"
         ? (ms) => { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); }
         : new WebAssembly.Suspending((ms) => new Promise((res) => setTimeout(res, ms))),
-      // A JSON-RPC call to an endpoint the user chose: a synchronous XHR (allowed in workers), so
-      // it needs no suspension and works in both modes. The browser's own HTTP and TLS.
-      http_post: (urlPtr, urlLen, bodyPtr, bodyLen) => {
-        const url = dec.decode(view(urlPtr, urlLen).slice());
-        const body = dec.decode(view(bodyPtr, bodyLen).slice());
-        lastBody = null;
-        try {
-          const x = new XMLHttpRequest();
-          x.open("POST", url, false);
-          x.setRequestHeader("Content-Type", "application/json");
-          x.send(body);
-          if (x.status !== 200) { hostErrors.push(`${url}: HTTP ${x.status}`); return -1; }
-          lastBody = enc.encode(x.responseText);
-          return lastBody.length;
-        } catch (e) {
-          hostErrors.push(`${url}: ${e}`);
-          return -1;
+      // A JSON-RPC call to an endpoint the user chose, with the browser's own HTTP and TLS (see
+      // rpcPostSync / rpcPostAsync: a 429 is asked again). Under sab a synchronous XHR; under JSPI
+      // a fetch, the instance suspended while it waits.
+      http_post: msg.mode === "sab"
+        ? (urlPtr, urlLen, bodyPtr, bodyLen) => {
+          const url = dec.decode(view(urlPtr, urlLen).slice());
+          const body = dec.decode(view(bodyPtr, bodyLen).slice());
+          lastBody = null;
+          try { return tookRpc(url, rpcPostSync(url, body)); } catch (e) { hostErrors.push(`${url}: ${e}`); return -1; }
         }
-      },
+        : new WebAssembly.Suspending(async (urlPtr, urlLen, bodyPtr, bodyLen) => {
+          const url = dec.decode(view(urlPtr, urlLen).slice());
+          const body = dec.decode(view(bodyPtr, bodyLen).slice());
+          lastBody = null;
+          try { return tookRpc(url, await rpcPostAsync(url, body)); } catch (e) { hostErrors.push(`${url}: ${e}`); return -1; }
+        }),
       http_take: (ptr, len) => { view(ptr, len).set(lastBody.subarray(0, len)); lastBody = null; },
       // The seat's signed release: the page builds, signs and sends the transaction.
       chain_release: (reqPtr, dataPtr, dataLen) => {

@@ -21,6 +21,7 @@ proof checks. Its ML-DSA-87 and Jorts keys are made in the worker, used for one 
 | `run-chain.mjs` | a chain-ordered session with the seat in the tab on a local validator, end to end (`--other-seat`: the tab must refuse a request naming another seat) |
 | `node-seat.mjs` | the same wasm under Node, for profiling (`node --cpu-prof`) |
 | `wss-close.test.mjs` | Node, no dependencies: `web/wss.js` sends every queued byte before it closes the socket (`node seat/wss-close.test.mjs`) |
+| `solana-rpc-429.test.mjs` | Node, no dependencies: `web/solana.js`'s `rpc()` asks again after an HTTP 429, as api.devnet.solana.com sends under a confirmation poll (`node seat/solana-rpc-429.test.mjs`) |
 | `summarize.py` | per-phase medians of `run.mjs` results |
 
 ```

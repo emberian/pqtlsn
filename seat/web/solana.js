@@ -132,8 +132,20 @@ function messageOf(tx) {
 
 // --- JSON-RPC ----------------------------------------------------------------------------------------
 let rpcId = 0;
+// A public endpoint that answers 429 (api.devnet.solana.com does, under a confirmation poll) is
+// asked again after its Retry-After, else after 0.5 s doubling to 8 s, for up to about 40 s. Every
+// call here is safe to repeat (a sendTransaction of the same signed transaction lands at most once).
 export async function rpc(url, method, params = []) {
-  const res = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: ++rpcId, method, params }) });
+  const body = JSON.stringify({ jsonrpc: "2.0", id: ++rpcId, method, params });
+  let res;
+  for (let backoff = 500, waited = 0; ; backoff = Math.min(backoff * 2, 8000)) {
+    res = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body });
+    if (res.status !== 429 || waited >= 40000) break;
+    const after = Number.parseInt(res.headers.get("retry-after") || "", 10);
+    const wait = Number.isFinite(after) ? Math.min(after, 10) * 1000 : backoff;
+    await new Promise((r) => setTimeout(r, wait));
+    waited += wait;
+  }
   if (!res.ok) throw new Error(`${url} ${method}: HTTP ${res.status}`);
   const j = await res.json();
   if (j.error) throw new Error(`${url} ${method}: ${j.error.message}`);

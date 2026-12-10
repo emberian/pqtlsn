@@ -676,6 +676,10 @@ impl Endpoint {
     /// One JSON-RPC call: `body` posted, the response body returned (status 200 only). For reads
     /// that need no agreement, such as a prover's discovery of open requests (`pqtlsn
     /// prover-daemon`), which only decides what to look at through an [`RpcChain`].
+    ///
+    /// A public endpoint that answers 429 (api.devnet.solana.com does, under a seat's or a
+    /// prover's polling) is asked again after its `Retry-After`, else after 0.5 s doubling to 8 s,
+    /// for up to about 40 s: every call made here is a read.
     pub fn call(&self, body: &str) -> Result<String> {
         #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
         {
@@ -683,7 +687,20 @@ impl Endpoint {
         }
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         {
-            self.call_direct(body)
+            let mut backoff = Duration::from_millis(500);
+            let mut waited = Duration::ZERO;
+            loop {
+                match self.call_direct(body)? {
+                    Answer::Body(b) => return Ok(b),
+                    Answer::TooMany(_) if waited >= Duration::from_secs(40) => return Err(MpcError::Protocol("validator RPC status 429")),
+                    Answer::TooMany(after) => {
+                        let wait = after.map_or(backoff, |s| Duration::from_secs(s.min(10)));
+                        std::thread::sleep(wait);
+                        waited += wait;
+                        backoff = (backoff * 2).min(Duration::from_secs(8));
+                    }
+                }
+            }
         }
     }
 
@@ -702,7 +719,7 @@ impl Endpoint {
     }
 
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-    fn call_direct(&self, body: &str) -> Result<String> {
+    fn call_direct(&self, body: &str) -> Result<Answer> {
         let text = match self {
             Self::Loopback(addr) => {
                 use std::io::{Read, Write};
@@ -733,14 +750,29 @@ impl Endpoint {
         };
         let text = String::from_utf8(text).map_err(|_| MpcError::Malformed("validator RPC response"))?;
         let (head, body) = text.split_once("\r\n\r\n").ok_or(MpcError::Malformed("validator RPC response"))?;
+        if head.starts_with("HTTP/1.1 429") {
+            let after = head.lines().find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.trim().eq_ignore_ascii_case("retry-after").then(|| v.trim().parse().ok())?
+            });
+            return Ok(Answer::TooMany(after));
+        }
         if !head.starts_with("HTTP/1.1 200") {
             return Err(MpcError::Protocol("validator RPC status"));
         }
         if head.to_ascii_lowercase().contains("transfer-encoding: chunked") {
-            return dechunk(body).ok_or(MpcError::Malformed("validator RPC chunking"));
+            return dechunk(body).ok_or(MpcError::Malformed("validator RPC chunking")).map(Answer::Body);
         }
-        Ok(body.to_string())
+        Ok(Answer::Body(body.to_string()))
     }
+}
+
+/// What one HTTP exchange with an RPC endpoint gave: the body of a 200, or a 429 with its
+/// `Retry-After` in seconds.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+enum Answer {
+    Body(String),
+    TooMany(Option<u64>),
 }
 
 /// A [`ChainView`] over validators' JSON-RPC (`getAccountInfo` and `getSlot` at the view's
@@ -967,6 +999,33 @@ pub fn base64_decode(s: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Found on devnet (2026-12-10): api.devnet.solana.com answers 429 to a polling seat or
+    /// prover. An endpoint answering 429 (once with `Retry-After: 0`, once without) and then the
+    /// result is asked three times and the call returns the result.
+    #[test]
+    fn a_429_is_asked_again() {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        let server = std::thread::spawn(move || {
+            let ok = r#"{"jsonrpc":"2.0","id":1,"result":7}"#;
+            let answers = [
+                "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Length: 0\r\n\r\n".to_string(),
+                "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\n\r\n".to_string(),
+                format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{ok}", ok.len()),
+            ];
+            for a in answers {
+                let (mut s, _) = l.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf).unwrap();
+                s.write_all(a.as_bytes()).unwrap();
+            }
+        });
+        let body = Endpoint::parse(&addr).unwrap().call(r#"{"jsonrpc":"2.0","id":1,"method":"getSlot"}"#).unwrap();
+        assert_eq!(body, r#"{"jsonrpc":"2.0","id":1,"result":7}"#);
+        server.join().unwrap();
+    }
 
     /// sol-review-3 L1: plain HTTP only to this host, and endpoints on distinct hosts.
     #[test]
