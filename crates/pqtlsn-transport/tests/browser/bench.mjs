@@ -112,6 +112,15 @@ for (const name of wanted) {
     } else if (mode === "wss") {
       const r = await page.evaluate(([url]) => window.bench.echo(null, 1 << 20, url), [wssServer.extra.wss]);
       out.push({ browser: name, mode, url: wssServer.extra.wss, ...r });
+    } else if (mode === "speed") {
+      // Upload then download, one connection each.
+      for (const dir of [0, 1]) {
+        const s = server(["speed", ...(process.env.BIND ? ["--bind", process.env.BIND] : []), ...wtArgs]);
+        const reg = await s.reg;
+        const r = await page.evaluate(([reg, n, d, tr]) => window.bench.speed(reg, n, d, tr), [reg, Number(process.env.ECHO_BYTES || 16 << 20), dir, transport]);
+        out.push({ browser: name, mode, transport, ...r });
+        await s.stop();
+      }
     } else if (mode === "echo") {
       const s = server(["echo", ...(process.env.BIND ? ["--bind", process.env.BIND] : []), ...wtArgs]);
       const reg = await s.reg;

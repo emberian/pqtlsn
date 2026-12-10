@@ -47,6 +47,37 @@ server sends back does not.
   authenticates the seat. `--seat-direct-cert FILE` keeps the certificate, so the registration (ticket
   included) stays the same across runs; without it each run has a fresh one. If the prover is behind a NAT
   with a forwarded port, `--seat-direct-public` is the address the tab reaches.
+- `--seat-webtransport ip:port` (beside `--seat-direct`): a WebTransport (HTTP/3) endpoint on a second UDP
+  port, with the same ticket. The registration grows to 120 or 132 bytes: it also names that port and the
+  SHA-256 of the endpoint's current and next certificate. A browser with WebTransport and
+  `serverCertificateHashes` (Chromium 100+, Firefox 125+, Safari 26.4+) dials it, any other WebRTC Direct.
+  Use it for the authenticated engine: the seat uploads 30 to 50 MB, which a browser's WebRTC stack sends
+  far slower than its QUIC stack (Chromium tab to a prover in Falkenstein, authenticated session: TCP 29 s,
+  WebTransport 39 s, WebRTC Direct missed its phase deadline). The certificates are self-signed ECDSA P-256,
+  13 days each, one per six-day epoch, derived from `--seat-direct-cert`'s key, so nothing is stored and a
+  registration handed out at any moment stays good for at least six days; hand the seat a fresh one after
+  that. Behind a NAT, forward the same port number (`--seat-direct-public`'s address is used with this
+  port).
+- `--seat-wss ip:port` with `--seat-wss-cert fullchain.pem --seat-wss-key privkey.pem` (beside
+  `--seat-direct`): a `wss://` listener for a tab whose network blocks UDP; the tab opens the page with
+  `link=wss://<ip>:<port>/`. Browsers accept only a WebPKI certificate here: one for the prover's IP
+  address (Let's Encrypt's six-day `shortlived` profile, `crates/pqtlsn-transport/src/wss.rs` says how).
+  `--seat-wss-origin` (repeatable) limits which pages may dial it. It has no ticket: the admission bounds and
+  the session's own link layer are what stand between it and a stranger.
+
+The prover takes the first seat link to open on any of these, under one set of admission bounds.
+
+**Ports.**
+
+| transport | flag | the prover needs, reachable from the tab |
+|---|---|---|
+| TCP seat daemon | `--seat-tcp` | nothing inbound (it dials out) |
+| WebRTC Direct | `--seat-direct` | that UDP port |
+| WebTransport | `--seat-webtransport` | that UDP port too (a second one) |
+| `wss://` | `--seat-wss` | that TCP port (443 passes most filters), and TCP 80 or the same port for the certificate's ACME validation |
+| relay (another prover's) | see "The relay" | nothing inbound: an outbound TCP connection to the relay |
+
+Every prover also dials out: TCP 443 to the server it notarizes, the RPC endpoints.
 
 **Costs** (DESIGN.md §6): the seat fee you offer, about nine transactions, and a float of rent returned at
 close. The prover peaks near 3 GB of memory in a session.
@@ -112,7 +143,10 @@ seats that serve listed provers only (RUNNING_A_SEAT.md); by default each sessio
 
 **What it exposes.** With TCP seats only, nothing: it dials out to the RPC endpoints, the seats and the
 servers. With a seat reached `"direct"` (a browser tab), one UDP port while a session it has claimed runs,
-which answers only the holder of its registration's ticket (as for `prove --seat-direct` above). The
+which answers only the holder of its registration's ticket (as for `prove --seat-direct` above), and with
+`"direct": {"webtransport": "ip:port"}` a second UDP port for WebTransport (`prove --seat-webtransport`); its
+certificate hashes in the registration change every six days, and the daemon rewrites
+`<work>/registration.hex` when they do. The
 certificate is kept in `direct.cert` (made on first use), so the registration is the same for every
 session; the daemon writes it at start to `<work>/registration.hex` (mode 0600): give it to those seats
 only.

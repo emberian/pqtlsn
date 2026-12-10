@@ -81,6 +81,28 @@ async function iceAnswer(answerHex, n) {
   return { opened_ms: opened, total_ms: performance.now() - t0, bytes: got };
 }
 
-window.bench = { echo, replay, iceOffer, iceAnswer };
+// One direction at a time (transport_bench speed): `dir` 0 uploads `n` bytes, 1 downloads them.
+async function speed(regHex, n, dir, transport) {
+  const t0 = performance.now();
+  const t = await dial(regHex, transport);
+  const opened = performance.now() - t0;
+  const h = new Uint8Array(9);
+  h[0] = dir;
+  new DataView(h.buffer).setBigUint64(1, BigInt(n));
+  let got = 0;
+  const want = dir === 0 ? 1 : n;
+  const done = new Promise((resolve) => { t.onbytes = (b) => { got += b.length; if (got >= want) resolve(); }; });
+  const start = performance.now();
+  t.send(h);
+  if (dir === 0) for (let i = 0; i < n; i += 65536) t.send(new Uint8Array(Math.min(65536, n - i)));
+  await done;
+  const ms = performance.now() - start;
+  let stats = null;
+  try { if (t.wt && t.wt.getStats) stats = await t.wt.getStats(); } catch (_) {}
+  t.close();
+  return { opened_ms: opened, ms, mb_s: n / 1e3 / ms, bytes: n, dir: dir === 0 ? "up" : "down", stats };
+}
+
+window.bench = { echo, replay, iceOffer, iceAnswer, speed };
 window.ready = true;
 </script>

@@ -43,7 +43,7 @@ answers.
   "engines": ["authenticated", "asymmetric"],
   "servers": ["api.kraken.com"], "roots": "mozilla",
   "max_sessions": 4, "memory_budget_mb": 6000,
-  "deadlines_s": { "hello": 20, "phase": 60, "idle": 60 },
+  "deadlines_s": { "hello": 20, "phase": 60, "phase_rate": 250000, "idle": 60 },
   "limits": { "puzzle_bits": 18,
               "per_prover": { "sessions": 20, "failures": 3, "window_s": 3600 },
               "prover_accounts": null },
@@ -106,7 +106,10 @@ nothing beyond the connection. At most 512 connections are open at once, at most
 inside their hello deadline; the whole hello must finish within `deadlines_s.hello`, counted from the
 accept, however slowly the bytes arrive. Admitted sessions are capped by `max_sessions` and by
 `memory_budget_mb` (each session's memory is estimated from its configuration before it starts). Each
-phase runs under `deadlines_s.phase`; a stalled peer ends its session.
+phase runs under `deadlines_s.phase` plus a second for every `phase_rate` bytes it moves (bytes per second,
+default 250000, 2 Mbit/s): a large phase over a slow path (a browser seat's 37 MB authenticated preprocessing)
+is not cut while its bytes keep moving at that rate, and a stalled peer ends its session once the floor and
+the credit its bytes earned are spent.
 
 The daemon also connects out: to the RPC endpoints (reads, and `release_cmd` posts), and to each server
 whose certificate it checks only through the prover (the server connection is the prover's, unless you

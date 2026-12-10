@@ -40,6 +40,54 @@ fn arg(name: &str) -> Option<String> {
 
 fn main() {
     let mode = std::env::args().nth(1).unwrap_or_else(|| "echo".into());
+    if mode == "speed-dial" {
+        // `speed-dial <registration hex> <bytes> <up|down> [webtransport|webrtc-direct]`: the
+        // browser's side of `speed` natively (quinn or str0m as the browser), to tell a browser's
+        // own sender from the path.
+        let a: Vec<String> = std::env::args().collect();
+        let bytes: Vec<u8> = (0..a[2].len()).step_by(2).map(|i| u8::from_str_radix(&a[2][i..i + 2], 16).unwrap()).collect();
+        let reg = Registration::decode(&bytes).expect("a registration");
+        let n: u64 = a[3].parse().unwrap();
+        let up = a[4] == "up";
+        let bind: SocketAddr = arg("--bind").unwrap_or_else(|| "0.0.0.0:0".into()).parse().unwrap();
+        let t0 = Instant::now();
+        let mut link = if a.get(5).map(String::as_str) == Some("webrtc-direct") {
+            pqtlsn_transport::rtc::dial_direct(&reg, bind, Duration::from_secs(10)).unwrap()
+        } else {
+            pqtlsn_transport::wt::dial(&reg, bind, Duration::from_secs(10)).unwrap()
+        };
+        let opened = t0.elapsed();
+        let mut h = vec![u8::from(!up)];
+        h.extend_from_slice(&n.to_be_bytes());
+        let t = Instant::now();
+        link.send(&h).unwrap();
+        let mut b = vec![0u8; 1 << 16];
+        let mut want = if up { 1 } else { n };
+        if up {
+            let chunk = vec![0x33u8; 1 << 16];
+            let mut left = n as usize;
+            while left > 0 {
+                let k = left.min(chunk.len());
+                link.send(&chunk[..k]).unwrap();
+                left -= k;
+            }
+        }
+        while want > 0 {
+            match link.recv(&mut b, Duration::from_secs(600)) {
+                Ok(0) | Err(_) => panic!("ended with {want} bytes to go"),
+                Ok(k) => want = want.saturating_sub(k as u64),
+            }
+        }
+        let ms = t.elapsed().as_secs_f64() * 1e3;
+        println!(
+            "SPEEDDIAL dir={} bytes={n} opened_ms={:.0} ms={ms:.0} mb_s={:.2}",
+            if up { "up" } else { "down" },
+            opened.as_secs_f64() * 1e3,
+            n as f64 / 1e3 / ms
+        );
+        drop(link);
+        return;
+    }
     if mode == "dial" {
         // The browser's side natively (str0m as the offerer): dial a registration and replay a
         // trace (normally notary.trace).
@@ -156,6 +204,44 @@ fn main() {
                     // Wait for the browser to close once it has everything.
                     let mut b = [0u8; 64];
                     while matches!(link.recv(&mut b, Duration::from_secs(30)), Ok(n) if n > 0) {}
+                }
+                // `speed`: the browser sends `dir (1 byte) || n (u64 BE)`; dir 0: it uploads n
+                // bytes and this end answers one byte once all are in; dir 1: this end sends n.
+                "speed" => {
+                    let mut h = [0u8; 9];
+                    let mut got = 0;
+                    while got < 9 {
+                        match link.recv(&mut h[got..], Duration::from_secs(60)) {
+                            Ok(0) | Err(_) => return,
+                            Ok(k) => got += k,
+                        }
+                    }
+                    let n = u64::from_be_bytes(h[1..].try_into().unwrap());
+                    let t = Instant::now();
+                    if h[0] == 0 {
+                        let mut b = vec![0u8; 1 << 16];
+                        let mut left = n;
+                        while left > 0 {
+                            match link.recv(&mut b, Duration::from_secs(600)) {
+                                Ok(0) | Err(_) => return,
+                                Ok(k) => left = left.saturating_sub(k as u64),
+                            }
+                        }
+                        let _ = link.send(&[1]);
+                    } else {
+                        let b = vec![0x5a; 1 << 16];
+                        let mut left = n as usize;
+                        while left > 0 {
+                            let k = left.min(b.len());
+                            if link.send(&b[..k]).is_err() {
+                                return;
+                            }
+                            left -= k;
+                        }
+                    }
+                    println!("SPEED dir={} bytes={n} ms={:.0}", h[0], t.elapsed().as_secs_f64() * 1e3);
+                    let mut b = [0u8; 64];
+                    while matches!(link.recv(&mut b, Duration::from_secs(30)), Ok(k) if k > 0) {}
                 }
                 _ => {
                     let mut b = vec![0u8; 1 << 16];

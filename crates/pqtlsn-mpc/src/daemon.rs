@@ -194,8 +194,12 @@ impl Admission {
 pub struct Deadlines {
     /// From the connection to an admitted session (hello, signature and puzzle).
     pub hello: Duration,
-    /// Each phase, from its opcode to its end.
+    /// Each phase, from its opcode to its end: this floor, plus a second for every
+    /// [`Deadlines::phase_rate`] bytes the phase moves (`pqtlsn_mpc::net::Net::set_phase_deadline`).
     pub phase: Duration,
+    /// The slowest an honest peer may move a phase's bytes, in bytes per second (250 kB/s, 2 Mbit/s:
+    /// a browser seat's 37 MB authenticated preprocessing gets 60 s + 150 s). 0: the floor alone.
+    pub phase_rate: u64,
     /// Between phases: the prover is talking to the server (connecting, waiting for the
     /// ServerHello or the response).
     pub idle: Duration,
@@ -203,7 +207,7 @@ pub struct Deadlines {
 
 impl Default for Deadlines {
     fn default() -> Self {
-        Self { hello: Duration::from_secs(20), phase: Duration::from_secs(60), idle: Duration::from_secs(60) }
+        Self { hello: Duration::from_secs(20), phase: Duration::from_secs(60), phase_rate: 250_000, idle: Duration::from_secs(60) }
     }
 }
 

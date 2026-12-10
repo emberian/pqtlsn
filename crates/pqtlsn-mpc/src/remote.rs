@@ -1132,7 +1132,8 @@ pub(crate) fn seat_loop(
         if let Some(d) = deadlines {
             // Under chain order the release also waits for the finalized commitment.
             let wait = if name == "release" && cfg.release == crate::quorum::ReleaseOrder::ChainOrdered { sp.chain_poll.1 } else { Duration::ZERO };
-            sp.party.net.set_deadline(Some(Instant::now() + d.phase + wait));
+            // The floor, plus time for the phase's bytes at the slowest honest rate.
+            sp.party.net.set_phase_deadline(Instant::now() + d.phase + wait, d.phase_rate);
         }
         let before = stats.snapshot();
         let start = Instant::now();

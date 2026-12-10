@@ -185,10 +185,25 @@ pub struct Net {
     abort: Arc<AtomicBool>,
     /// Running digest of every broadcast of each party, as this party saw it.
     echo: Vec<[u8; 32]>,
-    /// A receive still waiting at this instant fails and aborts the session ([`Net::set_deadline`]).
-    deadline: Option<Instant>,
+    /// A receive still waiting past this fails and aborts the session ([`Net::set_deadline`],
+    /// [`Net::set_phase_deadline`]).
+    deadline: Option<Deadline>,
+    /// Bytes this party has sent and received (frame payloads), for [`Net::set_phase_deadline`].
+    moved: u64,
     /// A receive that has waited this long fails and aborts the session ([`Net::set_idle`]).
     idle: Option<Duration>,
+}
+
+/// When a waiting receive gives up.
+#[derive(Clone, Copy, Debug)]
+enum Deadline {
+    At(Instant),
+    /// `base` plus one second for every `rate` bytes moved since `moved` was read.
+    Moving {
+        base: Instant,
+        moved: u64,
+        rate: u64,
+    },
 }
 
 fn nonce(ctr: u64) -> [u8; 12] {
@@ -238,7 +253,29 @@ impl Net {
     /// as long as the peer is connected). A notary sets one per phase, so that a stalled peer, or a
     /// prover waiting on a stalled server, frees the session's memory and its admission slot.
     pub fn set_deadline(&mut self, deadline: Option<Instant>) {
-        self.deadline = deadline;
+        self.deadline = deadline.map(Deadline::At);
+    }
+
+    /// A phase's deadline by its size: `base` (the phase's start plus a floor) plus one second for
+    /// every `min_rate` bytes this party sends and receives from now on. A peer that keeps moving
+    /// the phase's bytes at `min_rate` or better is never cut, however large the phase (a browser
+    /// seat's 37 MB upload on a slow path); one that stalls is cut once the floor and the bytes it
+    /// did move are spent. A flat deadline had to choose between the two. `min_rate` 0: `base`.
+    pub fn set_phase_deadline(&mut self, base: Instant, min_rate: u64) {
+        self.deadline = Some(Deadline::Moving { base, moved: self.moved, rate: min_rate });
+    }
+
+    /// Whether the deadline has passed at `now`.
+    fn past_deadline(&self, now: Instant) -> bool {
+        match self.deadline {
+            None => false,
+            Some(Deadline::At(d)) => now >= d,
+            Some(Deadline::Moving { base, moved, rate }) => {
+                let bytes = self.moved.saturating_sub(moved);
+                let credit = if rate == 0 { Duration::ZERO } else { Duration::from_secs_f64(bytes as f64 / rate as f64) };
+                now >= base + credit
+            }
+        }
     }
 
     /// Fail, and abort the session, if any one receive waits `idle` (`None`: no limit): how a
@@ -282,6 +319,7 @@ impl Net {
             None => data,
         };
         let depth = self.clock + 1;
+        self.moved += data.len() as u64;
         self.stats.bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
         self.stats.messages.fetch_add(1, Ordering::Relaxed);
         self.stats.rounds.fetch_max(depth, Ordering::Relaxed);
@@ -331,7 +369,7 @@ impl Net {
             if self.abort.load(Ordering::SeqCst) {
                 return Err(MpcError::PeerAborted);
             }
-            if self.deadline.is_some_and(|d| Instant::now() >= d) {
+            if self.past_deadline(Instant::now()) {
                 self.abort();
                 return Err(MpcError::Protocol("a peer missed the phase deadline"));
             }
@@ -341,6 +379,7 @@ impl Net {
             }
         };
         self.stats.wait_ns.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        self.moved += frame.data.len() as u64;
         self.clock = self.clock.max(frame.depth);
         match &mut self.sealed[from] {
             Some(s) => {
@@ -508,6 +547,7 @@ pub fn local_mesh(n: usize) -> (Vec<Net>, Arc<Stats>) {
             abort: abort.clone(),
             echo: vec![[0u8; 32]; n],
             deadline: None,
+            moved: 0,
             idle: None,
         })
         .collect();
@@ -622,6 +662,7 @@ pub fn tcp_net(me: usize, links: Vec<Option<TcpStream>>) -> std::io::Result<(Net
         abort: Arc::new(AtomicBool::new(false)),
         echo: vec![[0u8; 32]; n],
         deadline: None,
+        moved: 0,
         idle: None,
     };
     Ok((net, stats))
@@ -661,6 +702,7 @@ pub fn link_net(me: usize, links: Vec<Option<Box<dyn Link>>>) -> (Net, Arc<Stats
         abort: Arc::new(AtomicBool::new(false)),
         echo: vec![[0u8; 32]; n],
         deadline: None,
+        moved: 0,
         idle: None,
     };
     (net, stats)
@@ -895,6 +937,54 @@ mod tests {
         assert!(t.elapsed() < Duration::from_secs(2));
         // The session is aborted for the other side too.
         assert_eq!(b.send(0, vec![1]), Err(MpcError::PeerAborted));
+    }
+
+    /// The size-based phase deadline: a peer that keeps sending is not cut at the floor (the
+    /// deadline moves one second per `min_rate` bytes), and once it stops the receive fails at
+    /// the floor plus the credit the moved bytes earned, and aborts the session.
+    #[test]
+    fn a_phase_deadline_moves_with_the_bytes_and_still_cuts_a_stall() {
+        let (mut nets, _) = local_mesh(2);
+        let mut b = nets.pop().unwrap();
+        let mut a = nets.pop().unwrap();
+        let floor = Duration::from_millis(300);
+        // 10 kB earn a second: each 2 kB message 200 ms.
+        let t = Instant::now();
+        a.set_phase_deadline(t + floor, 10_000);
+        let sender = std::thread::spawn(move || {
+            // Ten messages 100 ms apart: one second, more than three floors.
+            for _ in 0..10 {
+                std::thread::sleep(Duration::from_millis(100));
+                b.send(0, vec![7; 2000]).unwrap();
+            }
+            b
+        });
+        for _ in 0..10 {
+            assert_eq!(a.recv(1).unwrap().len(), 2000);
+        }
+        assert!(t.elapsed() > floor * 3, "the sends outlasted the floor: {:?}", t.elapsed());
+        let b = sender.join().unwrap();
+        // 20 kB moved: the deadline is the floor plus 2 s after the phase began; then it cuts.
+        assert_eq!(a.recv(1), Err(MpcError::Protocol("a peer missed the phase deadline")));
+        let cut = t.elapsed();
+        assert!(cut >= floor + Duration::from_secs(2) && cut < floor + Duration::from_secs(4), "cut at {cut:?}");
+        drop(b);
+        // A flat deadline at the same floor would have cut the same peer during its sends.
+        let (mut nets, _) = local_mesh(2);
+        let mut b = nets.pop().unwrap();
+        let mut a = nets.pop().unwrap();
+        a.set_deadline(Some(Instant::now() + floor));
+        let sender = std::thread::spawn(move || {
+            for _ in 0..10 {
+                std::thread::sleep(Duration::from_millis(100));
+                if b.send(0, vec![7; 2000]).is_err() {
+                    return;
+                }
+            }
+        });
+        let got = (0..10).take_while(|_| a.recv(1).is_ok()).count();
+        assert!(got < 10, "a flat deadline let all ten through");
+        sender.join().unwrap();
     }
 
     /// Review K8: under an idle limit a receive that waits that long fails and aborts, and one

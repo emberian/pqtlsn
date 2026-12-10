@@ -1215,7 +1215,7 @@ fn read_seed(path: &str) -> Result<[u8; 32], String> {
 ///   "servers": ["www.google.com"],
 ///   "roots": "mozilla",
 ///   "max_sessions": 8, "memory_budget_mb": 6000,
-///   "deadlines_s": { "hello": 20, "phase": 60, "idle": 60 },
+///   "deadlines_s": { "hello": 20, "phase": 60, "phase_rate": 250000, "idle": 60 },
 ///   "limits": { "max_request_len": 16383, "puzzle_bits": 18, "provers": null, "split_hybrid": false,
 ///               "proved_tail": false, "prover_tail": false, "hold_connection_port": null,
 ///               "prover_accounts": null, "per_prover": { "sessions": 20, "failures": 3, "window_s": 3600 } },
@@ -1417,6 +1417,7 @@ fn notary_daemon(path: &str) -> Result<(), String> {
     let deadlines = Deadlines {
         hello: Duration::from_secs(num(&d, "hello", 20)?),
         phase: Duration::from_secs(num(&d, "phase", 60)?),
+        phase_rate: num(&d, "phase_rate", 250_000)?,
         idle: Duration::from_secs(num(&d, "idle", 60)?),
     };
     let admission = Admission::new(num(&c, "max_sessions", 4)? as usize, (num(&c, "memory_budget_mb", 4096)? as usize) << 20);

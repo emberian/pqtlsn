@@ -610,10 +610,37 @@ impl Conn {
 
     fn close(&mut self, now: Instant, code: u32, why: &'static str) {
         if !self.closed {
+            self.log_stats(why);
+        }
+        if !self.closed {
             self.closed = true;
             self.q.close(now, VarInt::from_u32(code), bytes::Bytes::from_static(why.as_bytes()));
         }
         self.ended(why);
+    }
+
+    /// `PQTLSN_WT_STATS=1`: one line of the connection's QUIC statistics on stderr when it ends
+    /// (for measurements on a real path; nothing in it is secret).
+    fn log_stats(&self, why: &str) {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var_os("PQTLSN_WT_STATS").is_some_and(|v| v == "1")) {
+            return;
+        }
+        let s = self.q.stats();
+        eprintln!(
+            "WTSTATS server={} why={why} rtt_ms={:.1} cwnd={} lost_packets={} lost_bytes={} congestion_events={} sent_packets={} udp_tx={} udp_rx={} udp_tx_bytes={} udp_rx_bytes={}",
+            self.server,
+            s.path.rtt.as_secs_f64() * 1e3,
+            s.path.cwnd,
+            s.path.lost_packets,
+            s.path.lost_bytes,
+            s.path.congestion_events,
+            s.path.sent_packets,
+            s.udp_tx.datagrams,
+            s.udp_rx.datagrams,
+            s.udp_tx.bytes,
+            s.udp_rx.bytes,
+        );
     }
 
     /// The connection is over (closed here or by the peer): the link ends, and a closed
@@ -657,7 +684,10 @@ impl Conn {
         while let Some(ev) = self.q.poll() {
             match ev {
                 Event::Connected => self.connected(),
-                Event::ConnectionLost { .. } => {
+                Event::ConnectionLost { reason } => {
+                    if !self.closed {
+                        self.log_stats(&reason.to_string());
+                    }
                     self.closed = true;
                     self.ended("connection lost");
                 }
