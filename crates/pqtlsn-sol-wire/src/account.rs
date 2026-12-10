@@ -71,7 +71,10 @@ pub mod seat {
     pub const OWNER: usize = 8; // 32
     /// [`digest`] of what the seat was created with: the seed of its address.
     pub const DIGEST: usize = 40; // 32
-    /// The cluster's genesis hash, which every statement must carry.
+    /// The genesis hash the owner declared at `CreateSeat`, which every statement must carry. The
+    /// program has no other source for the cluster's: that it is the cluster's own is the seat
+    /// software's check (it refuses RPC endpoints that report another, `getGenesisHash`), and an
+    /// owner that declares another is a seat, already inside any coalition that forges (review Q1).
     pub const GENESIS: usize = 72; // 32
     /// The current Jorts Everyday80 public key.
     pub const PK_SEED: usize = 104; // 20
@@ -183,6 +186,11 @@ pub mod request {
     /// to [`PAYER`] all the same); its requester may close it at once. The grace leaves time for
     /// readers that need the account (a consumer's `Record`, an escrow's `Submit`).
     pub const CLOSE_GRACE: u64 = 216_000;
+    /// Latest deadline a `CreateRequest` sets, in slots after its creation (about a year): every
+    /// slot a request waits for ([`release_end`], the [`OPEN_GRACE`] after it, the
+    /// [`CLOSE_GRACE`] after `Settle`) is then a slot that comes, so every request settles and
+    /// closes (review K7: a deadline of `u64::MAX` never passed, its escrow and rent locked).
+    pub const MAX_DEADLINE_SLOTS: u64 = 365 * 216_000;
     /// Longest template ([`TEMPLATE_LEN`]) a request stores.
     pub const MAX_TEMPLATE: usize = 4096;
     /// Longest server name ([`crate::digest::server_id`]).
@@ -307,7 +315,9 @@ pub mod request {
     /// In [`MODE_POOL`], the only key that may claim, or zero for any; zero in [`MODE_SELF`].
     pub const PROVER: usize = 740; // 32
     /// The statement's pad commitment (`crate::digest::pad_commitment`), set at `Commit`; `Seal`
-    /// takes the pad and salt that open it ([`PAD`]).
+    /// takes the pad and salt that open it ([`PAD`]). Under [`DISCLOSE_FACT`] it is never opened:
+    /// the seat releases no secret, only its signature on the posted fact, so `Seal` takes a zero
+    /// pad and salt and the commitment stays the session's, read by nothing on-chain (review Q2).
     pub const PAD_COMMIT: usize = 772; // 32
     pub const URL: usize = 804; // up to MAX_URL
     pub const MAX_URL: usize = 180;

@@ -33,7 +33,7 @@
 //! pqtlsn-sol post-fact       --rpc URL --program ID --keypair FILE --request ADDR
 //!                            (--file FILE | --output 0|1 [--subject TEXT] [--subject-type T] [--date UNIX])
 //!                            (the submitter's `PostFact`: `--file` as `pqtlsn prove` writes it, fact.bin)
-//! pqtlsn-sol fact            --rpc URL --request ADDR     (a fact request: its policy, the posted fact, whom
+//! pqtlsn-sol fact            --rpc URL --program ID --request ADDR     (a fact request: its policy, the posted fact, whom
 //!                            it is about, and whether the seat's release concluded it)
 //! pqtlsn-sol open            --rpc URL --program ID --keypair FILE --request ADDR --session DIR [--wait-s N] [--legacy]
 //! pqtlsn-sol settle          --rpc URL --program ID --keypair FILE --request ADDR [--prover-token ADDR]
@@ -42,12 +42,16 @@
 //! pqtlsn-sol close-request   --rpc URL --program ID --keypair FILE --request ADDR [--token ADDR]
 //!                            (the requester at once, anyone after CLOSE_GRACE: --token is then the
 //!                            requester's token account; the rent goes back to whoever paid it)
-//! pqtlsn-sol close-buffer    --rpc URL --program ID --keypair FILE --request ADDR
-//!                            (anyone, once the request settled: the buffer's rent to its submitter)
+//! pqtlsn-sol close-buffer    --rpc URL --program ID --keypair FILE --request ADDR [--submitter ADDR]
+//!                            (anyone, once the request settled: the buffer's rent to its submitter;
+//!                            after a lapsed claim reopened the request, the orphaned upload of
+//!                            `--submitter`, by default the keypair, at once)
 //! pqtlsn-sol close-seat      --rpc URL --program ID --keypair FILE --seat ADDR   (its owner)
 //! pqtlsn-sol rotate          --rpc URL --program ID --keypair FILE --seat ADDR
 //!                            --new-pk HEX --expiry SLOT --sig HEX          (from `pqtlsn jorts-rotate`)
-//! pqtlsn-sol show            --rpc URL --request ADDR
+//! pqtlsn-sol show            --rpc URL --program ID --request ADDR
+//!                            (`show` and `fact` print only an account the program owns at the
+//!                            request address of the requester and nonce it records)
 //! pqtlsn-sol local-accounts  --out DIR --owner PUBKEY          (account files for solana-test-validator)
 //! pqtlsn-sol consumer-init   --rpc URL --program ID --keypair FILE --consumer PROG --name HOST --spki HEX
 //!                            --template-file FILE --seat ADDR [--prover-fee N] [--seat-fee N]
@@ -77,7 +81,7 @@
 
 use pqtlsn_crypto::{jorts::JortsKey, keccak::Keccak256};
 use pqtlsn_sol_client::rpc::{Res, Rpc};
-use pqtlsn_sol_client::{canned, dregg_mint, token, token_2022, v1_transaction, Ix, LEGACY_MAX, WRITE_BYTES, WRITE_BYTES_V1};
+use pqtlsn_sol_client::{canned, dregg_mint, token, token_2022, v1_transaction, Ix, Pdas, LEGACY_MAX, WRITE_BYTES, WRITE_BYTES_V1};
 use pqtlsn_sol_extract::{Query, Seg, TYPE_BOOL, TYPE_NUMBER, TYPE_RAW, TYPE_STRING};
 use pqtlsn_sol_wire::account::request as rq;
 use pqtlsn_sol_wire::account::seat as st;
@@ -255,7 +259,7 @@ fn release(a: &Args) -> Res<()> {
     // A fact's release is the signature alone, over the fact the submitter posted.
     if let Ok(sig) = <[u8; 868]>::try_from(f.as_slice()) {
         c.send_large("fact_release", &[c.ix.fact_release(c.payer.pubkey(), req, seat, &sig)], "confirmed")?;
-        return show_request(&c.rpc, &req);
+        return show_request(&c.rpc, &c.ix.pdas, &req);
     }
     if f.len() != 32 + 868 {
         return Err("a release file is masked (32) || signature (868), or a fact's signature (868)".into());
@@ -301,15 +305,17 @@ fn open(a: &Args) -> Res<()> {
     println!("released after {:.2} s of waiting", t.elapsed().as_secs_f64());
     let (n, cu, _) = open_with(&c, req)?;
     println!("opened in {n} transactions, {cu} CU, {:.2} s", t.elapsed().as_secs_f64());
-    show_request(&c.rpc, &req)
+    show_request(&c.rpc, &c.ix.pdas, &req)
 }
 
 fn state_name(s: u8) -> &'static str {
     ["OPEN", "CLAIMED", "COMMITTED", "RELEASED", "FULFILLED", "UNANSWERED", "NO_ANSWER", "EXPIRED"].get(usize::from(s)).copied().unwrap_or("?")
 }
 
-fn show_request(rpc: &Rpc, req: &Address) -> Res<()> {
-    let (_, d) = rpc.account(req)?.ok_or("no such request")?;
+/// Print the request at `req`, once it is one `pdas.program` made ([`Pdas::check_request`]).
+fn show_request(rpc: &Rpc, pdas: &Pdas, req: &Address) -> Res<()> {
+    let (owner, d) = rpc.account(req)?.ok_or("no such request")?;
+    pdas.check_request(req, &owner, &d)?;
     let st = d[rq::STATE];
     println!("request {req}: {}", state_name(st));
     let code = u32::from_le_bytes(d[rq::RESULT_CODE..rq::RESULT_CODE + 4].try_into().unwrap());
@@ -356,7 +362,8 @@ fn print_fact(d: &[u8]) -> Res<()> {
 fn show_fact(a: &Args) -> Res<()> {
     let rpc = Rpc::new(a.get("rpc")?);
     let req = a.addr("request")?;
-    let (_, d) = rpc.account(&req)?.ok_or("no such request")?;
+    let (owner, d) = rpc.account(&req)?.ok_or("no such request")?;
+    Pdas { program: a.addr("program")? }.check_request(&req, &owner, &d)?;
     if d.get(rq::DISCLOSURE) != Some(&rq::DISCLOSE_FACT) {
         return Err("the request discloses its response, not a fact: `show`".into());
     }
@@ -669,7 +676,7 @@ fn settle(a: &Args) -> Res<()> {
         token_or_ata(a, "seat-token", &owner)?,
     );
     c.send("settle", &[ix], "confirmed")?;
-    show_request(&c.rpc, &req)
+    show_request(&c.rpc, &c.ix.pdas, &req)
 }
 
 /// The account a request recorded as the payer of its rent.
@@ -678,29 +685,28 @@ fn rent_payer(c: &Ctx, req: &Address) -> Res<Address> {
     Ok(Address::new_from_array(d[rq::PAYER..rq::PAYER + 32].try_into().map_err(|_| "not a request")?))
 }
 
-/// Close a settled request: the requester at once, anyone after `CLOSE_GRACE`. Escrow residue to
-/// `--token` (a token account of the requester), rent to its payer.
+/// Close a settled request: the requester at once, anyone after `CLOSE_GRACE`; its buffer first,
+/// if still open (rent to the submitter). Escrow residue to `--token` (a token account of the
+/// requester), rent to its payer.
 fn close_request(a: &Args) -> Res<()> {
     let c = Ctx::new(a)?;
     let req = a.addr("request")?;
-    let payer = rent_payer(&c, &req)?;
     let (_, d) = c.rpc.account(&req)?.ok_or("no such request")?;
-    let me = c.payer.pubkey();
     let requester = d.get(rq::REQUESTER..rq::REQUESTER + 32).map(|b| Address::new_from_array(b.try_into().unwrap())).ok_or("not a request")?;
     let token = token_or_ata(a, "token", &requester)?;
-    let ix = if requester == me { c.ix.close_request(me, req, token, payer) } else { c.ix.close_request_by(me, req, token, payer) };
-    c.send("close_request", &[ix], "confirmed")?;
+    c.send("close_request", &c.ix.close_settled(c.payer.pubkey(), req, &d, token).ok_or("not a request")?, "confirmed")?;
     Ok(())
 }
 
 /// Anyone, once the request settled: its buffer's rent back to the submitter that made it
-/// (`CloseRequest` waits for this).
+/// (`CloseRequest` waits for this). The orphan of a claim that lapsed unsealed (the reopened
+/// request records no submitter) closes at once: `--submitter`, by default the keypair.
 fn close_buffer(a: &Args) -> Res<()> {
     let c = Ctx::new(a)?;
     let req = a.addr("request")?;
     let (_, d) = c.rpc.account(&req)?.ok_or("no such request")?;
-    let at = |o: usize| d.get(o..o + 32).map(|b| Address::new_from_array(b.try_into().unwrap())).ok_or("not a request");
-    c.send("close_buffer", &[c.ix.close_buffer_to(req, at(rq::BUFFER)?, at(rq::SUBMITTER)?)], "confirmed")?;
+    let submitter = if a.has("submitter") { Some(a.addr("submitter")?) } else { None };
+    c.send("close_buffer", &[c.ix.close_buffer_for(req, &d, submitter, c.payer.pubkey()).ok_or("not a request")?], "confirmed")?;
     Ok(())
 }
 
@@ -848,10 +854,12 @@ fn demo(a: &Args) -> Res<()> {
     c.send("release", &[c.ix.release(me, req, seat, &rel.masked, &sig)], "confirmed")?;
     let (n, cu, max_b) = open_with(&c, req)?;
     println!("response {} B in {} records: {n} open transactions, {cu} CU, at most {max_b} B each", resp.len(), s.records.len());
-    show_request(&c.rpc, &req)?;
+    show_request(&c.rpc, &c.ix.pdas, &req)?;
     // Concluded by the seat's release: it settles at once.
     c.send("settle", &[c.ix.settle(req, seat, tok, tok, tok)], "confirmed")?;
-    c.send("close_request", &[c.ix.close_request(me, req, tok, me)], "confirmed")?;
+    // The buffer, then the request (review K5: `CloseRequest` refuses while the buffer is open).
+    let (_, d) = c.rpc.account(&req)?.ok_or("no such request")?;
+    c.send("close_request", &c.ix.close_settled(me, req, &d, tok).ok_or("not a request")?, "confirmed")?;
     Ok(())
 }
 
@@ -879,7 +887,7 @@ fn main() {
         Some("close-seat") => close_seat(&a),
         Some("consumer-close") => consumer_close(&a),
         Some("rotate") => rotate(&a),
-        Some("show") => a.addr("request").and_then(|r| show_request(&Rpc::new(a.get("rpc")?), &r)),
+        Some("show") => a.addr("request").and_then(|r| show_request(&Rpc::new(a.get("rpc")?), &Pdas { program: a.addr("program")? }, &r)),
         Some("local-accounts") => local_accounts(&a),
         Some("demo") => demo(&a),
         Some("consumer-init") => consumer_init(&a),

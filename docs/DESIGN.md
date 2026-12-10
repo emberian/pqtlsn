@@ -116,7 +116,9 @@ A non-200 status, a challenge page or a wrong content type never qualifies: each
 fails before any `Date` is read.
 
 **The deadline slot.** `Seal` requires `slot < deadline`, and the seat refuses a commitment at `slot ≥ deadline`, so
-no seal lands that the seat will not release on.
+no seal lands that the seat will not release on. `CreateRequest` refuses a deadline more than `MAX_DEADLINE_SLOTS`
+(about a year) after its slot, so `release_end`, the open grace after it and the close grace after `Settle` are all
+slots that come: every request settles and closes.
 
 ## 4. What the seat signs
 
@@ -148,8 +150,9 @@ The seat:
 - every record's tag, under keys it derives;
 - that the opened bytes are the sealed buffer;
 - framing and extraction;
-- the statement's program, cluster, request, submitter, `server_id`, template, engine, policy and time (within 300 s of
-  the chain clock).
+- the statement's program, cluster (the genesis its seat's owner declared at `CreateSeat`; the program has no other
+  source, and the seat refuses RPC endpoints of another cluster), request, submitter, `server_id`, template, engine,
+  policy and time (within 300 s of the chain clock).
 
 **The chain view.** The seat reads `(D, R, n)`, then reveals, then releases over what it read, once per
 `(request account, D)`. A view that lies makes it release early over an `R`; the prover, which learns the secret only

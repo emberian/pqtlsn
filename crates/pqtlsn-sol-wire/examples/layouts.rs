@@ -519,7 +519,8 @@ fn constants(out: &mut String) {
          | `jorts::PK_LEN` | {} |\n| `jorts::SIG_LEN` | {} |\n| `jorts::LEAVES` (per key) | {} |\n\
          | `release::MASKED_LEN` | {MASKED_LEN} |\n| `ix::COMMIT_LEN` | {} |\n| `ix::RELEASE_LEN` | {} |\n\
          | `request::MAX_TEMPLATE` | {} |\n| `request::MAX_URL` | {} |\n| `request::MAX_SERVER_NAME` | {} |\n\
-         | `request::RELEASE_WINDOW_SLOTS` | {} |\n| `request::MAX_BUFFER` | {} |\n\
+         | `request::RELEASE_WINDOW_SLOTS` | {} |\n| `request::MAX_DEADLINE_SLOTS` | {} |\n\
+         | `request::MAX_BUFFER` | {} |\n\
          | `records::CHUNK` | {} |\n| `records::MAX_PAYLOAD` | {} |\n",
         jorts::PK_LEN,
         jorts::SIG_LEN,
@@ -530,6 +531,7 @@ fn constants(out: &mut String) {
         rq::MAX_URL,
         rq::MAX_SERVER_NAME,
         rq::RELEASE_WINDOW_SLOTS,
+        rq::MAX_DEADLINE_SLOTS,
         rq::MAX_BUFFER,
         records::CHUNK,
         records::MAX_PAYLOAD,

@@ -235,8 +235,11 @@ impl Statement {
     /// (no seat alone vouches for what the server received), with the request made by the
     /// computation, or split at a client `KeyUpdate` with the rest proved to the prover by the
     /// notary (two-party asymmetric) or a private body sealed by the prover (the split byte);
-    /// the named program and cluster; and the prover's pad committed. Which of the two engines a
-    /// request accepts is the request's rule, not this one.
+    /// the named program and cluster (`genesis` as the caller has it: on-chain, the one the seat's
+    /// owner declared, the program having no other); and the prover's pad committed (opened at
+    /// `Seal` before the seat releases its masked secret; under a fact, which releases no secret,
+    /// never opened). Which of the two engines a request accepts is the request's rule, not this
+    /// one.
     pub fn check_chain_profile(&self, program_id: &[u8; 32], genesis: &[u8; 32]) -> Result<(), &'static str> {
         if self.release != Release::ChainOrdered {
             return Err("the statement is not for chain-ordered release");

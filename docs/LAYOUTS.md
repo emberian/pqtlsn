@@ -298,6 +298,7 @@ Length: 901 bytes.
 | `request::MAX_URL` | 180 |
 | `request::MAX_SERVER_NAME` | 255 |
 | `request::RELEASE_WINDOW_SLOTS` | 150 |
+| `request::MAX_DEADLINE_SLOTS` | 78840000 |
 | `request::MAX_BUFFER` | 66580 |
 | `records::CHUNK` | 64 |
 | `records::MAX_PAYLOAD` | 16640 |

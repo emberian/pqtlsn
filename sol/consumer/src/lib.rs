@@ -397,8 +397,11 @@ mod program {
         if ans.date_unix <= u64::from_le_bytes(arr(&c, L::PRICE_DATE)?) {
             return Err(ProgramError::Custom(5));
         }
+        // Not after the chain's clock (review K6): a future Date passes any age limit and, held,
+        // would refuse every honest newer answer until the clock reached it.
         let now = Clock::get()?.unix_timestamp;
-        if now.saturating_sub(ans.date_unix as i64) > i64::from(u32::from_le_bytes(arr(&c, L::MAX_AGE)?)) {
+        let age = u64::try_from(now).ok().and_then(|n| n.checked_sub(ans.date_unix)).ok_or(ProgramError::Custom(3))?;
+        if age > u64::from(u32::from_le_bytes(arr(&c, L::MAX_AGE)?)) {
             return Err(ProgramError::Custom(3));
         }
         let micro = super::parse_micro(ans.value).ok_or(ProgramError::Custom(4))?;

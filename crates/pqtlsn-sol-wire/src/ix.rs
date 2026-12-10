@@ -67,7 +67,7 @@ pub const SETTLE: u8 = 12;
 pub const CLOSE_REQUEST: u8 = 13;
 /// `[owner s, seat w]`: the seat's owner ends the seat's key now: its expiry becomes the slot
 /// before this one (if earlier than it was), so the key releases and rotates in no later
-/// transaction, this slot's included.
+/// transaction, this slot's included. Refused at slot 0, which has no slot before it.
 pub const EXPIRE_SEAT: u8 = 34;
 /// `[owner s w, seat w]`: the owner closes a seat no unsettled request names (see
 /// [`crate::account::seat`]); its rent, less [`crate::account::seat::CLOSED_LEN`] bytes' worth
@@ -146,6 +146,7 @@ pub struct CreateRequest<'a> {
     pub nonce: u64,
     pub prover_fee: u64,
     pub seat_fee: u64,
+    /// After the creating slot, by at most [`crate::account::request::MAX_DEADLINE_SLOTS`].
     pub deadline_slot: u64,
     pub claim_window: u64,
     pub mode: u8,

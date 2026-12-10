@@ -217,7 +217,7 @@ try {
   if (otherSeat) {
     // Refused at the hello, before any OT: nothing sent beyond the refusal, nothing committed.
     const r = tabState.report || {};
-    const show = sh("show", S, ["show", "--rpc", RPC, "--request", REQ]);
+    const show = sh("show", S, ["show", "--rpc", RPC, "--program", PROG, "--request", REQ]);
     result.show = show;
     result.refused = !!(r.ok === false && /the request's seat does not hold this notary's Jorts key and owner/.test(r.error || "") && proverExit !== 0 && /: CLAIMED/.test(show));
     if (!result.refused) throw new Error(`the tab served a request naming another seat: ${JSON.stringify(r)}`);
@@ -229,7 +229,7 @@ try {
 
   // 5. open, settle, close; the tab closes its seat; verify.
   sh("open", S, ["open", "--rpc", RPC, "--program", PROG, "--keypair", "keys/payer.json", "--request", REQ, "--session", "sess", "--wait-s", "60"]);
-  result.show = sh("show", S, ["show", "--rpc", RPC, "--request", REQ]);
+  result.show = sh("show", S, ["show", "--rpc", RPC, "--program", PROG, "--request", REQ]);
   sh("settle", S, ["settle", "--rpc", RPC, "--program", PROG, "--keypair", "keys/payer.json", "--request", REQ, "--requester-token", TOK, "--prover-token", TOK, "--seat-token", STOK]);
   sh("close-buffer", S, ["close-buffer", "--rpc", RPC, "--program", PROG, "--keypair", "keys/payer.json", "--request", REQ]);
   sh("close-request", S, ["close-request", "--rpc", RPC, "--program", PROG, "--keypair", "keys/payer.json", "--request", REQ, "--token", TOK]);

@@ -192,13 +192,13 @@ impl SolClient {
         Ok(Self { exe, rpc_url: rpc_url(first), program: a.program.clone(), keypair: a.keypair.clone() })
     }
 
-    /// Run `pqtlsn-sol <cmd> --rpc .. --program .. --keypair .. <args>`; its standard output is
+    /// Run `pqtlsn-sol <cmd> --rpc .. --program .. --keypair .. <args>` (`show` without the keypair); its standard output is
     /// echoed to standard error and returned.
     fn run(&self, cmd: &str, args: &[OsString]) -> Result<String, String> {
         let mut c = std::process::Command::new(&self.exe);
-        c.arg(cmd).arg("--rpc").arg(&self.rpc_url);
+        c.arg(cmd).arg("--rpc").arg(&self.rpc_url).arg("--program").arg(&self.program);
         if cmd != "show" {
-            c.arg("--program").arg(&self.program).arg("--keypair").arg(&self.keypair);
+            c.arg("--keypair").arg(&self.keypair);
         }
         c.args(args).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::inherit());
         eprintln!("pqtlsn prove: pqtlsn-sol {cmd}");

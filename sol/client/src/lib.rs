@@ -76,6 +76,23 @@ impl Pdas {
     pub fn request(&self, requester: &Address, nonce: u64) -> Address {
         Address::find_program_address(&[REQUEST_SEED, requester.as_ref(), &nonce.to_le_bytes()], &self.program).0
     }
+    /// Whether the account at `address`, owned by `owner` with bytes `d`, is a request this
+    /// program made: owned by the program, a request's magic and head, at the request PDA of the
+    /// requester and nonce it records (review K8: bytes alone can be laid out by anyone).
+    pub fn check_request(&self, address: &Address, owner: &Address, d: &[u8]) -> Result<(), &'static str> {
+        if owner != &self.program {
+            return Err("not owned by the program");
+        }
+        if d.get(..8) != Some(&request::MAGIC[..]) || d.len() < request::HEAD_LEN {
+            return Err("not a request");
+        }
+        let requester = Address::new_from_array(d[request::REQUESTER..request::REQUESTER + 32].try_into().unwrap());
+        let nonce = u64::from_le_bytes(d[request::NONCE..request::NONCE + 8].try_into().unwrap());
+        if self.request(&requester, nonce) != *address {
+            return Err("not at the address of the requester and nonce it records");
+        }
+        Ok(())
+    }
     pub fn escrow(&self, request: &Address) -> Address {
         Address::find_program_address(&[ESCROW_SEED, request.as_ref()], &self.program).0
     }
@@ -227,6 +244,17 @@ impl Ix {
         self.close_buffer_to(req, self.pdas.buffer(&submitter, &req), submitter)
     }
 
+    /// [`Ix::close_buffer`] for the request `req` whose account bytes are `d`: the buffer of
+    /// `submitter` if given, else of the submitter the request records, else of `me` (a request a
+    /// lapsed claim reopened records none, and its orphan is its maker's: review K9). `None` if
+    /// `d` is not a request.
+    #[must_use]
+    pub fn close_buffer_for(&self, req: Address, d: &[u8], submitter: Option<Address>, me: Address) -> Option<Instruction> {
+        let recorded: [u8; 32] = d.get(request::SUBMITTER..request::SUBMITTER + 32)?.try_into().ok()?;
+        let submitter = submitter.unwrap_or(if recorded == [0; 32] { me } else { Address::new_from_array(recorded) });
+        Some(self.close_buffer(req, submitter))
+    }
+
     /// [`Ix::close_buffer`] of the buffer at `buffer`, its rent to `to` (the program pays only the
     /// key the buffer's address derives from).
     pub fn close_buffer_to(&self, req: Address, buffer: Address, to: Address) -> Instruction {
@@ -279,6 +307,27 @@ impl Ix {
     /// [`request::CLOSE_GRACE`] past the settlement: the rent and residue go where they would.
     pub fn close_request_by(&self, closer: Address, req: Address, requester_token: Address, payer: Address) -> Instruction {
         self.close_request_with(r(closer), req, requester_token, payer)
+    }
+
+    /// Close the settled request `req` whose account bytes are `d`, as `closer`: its buffer first
+    /// if `Commit` made one (`CloseRequest` refuses while it is open, `IN_USE`; its rent to the
+    /// submitter), then the request ([`Ix::close_request`] if `closer` is its requester, else
+    /// [`Ix::close_request_by`]), its rent to the payer it records. `None` if `d` is not a request.
+    #[must_use]
+    pub fn close_settled(&self, closer: Address, req: Address, d: &[u8], requester_token: Address) -> Option<Vec<Instruction>> {
+        let at = |o: usize| d.get(o..o + 32).map(|b| Address::new_from_array(b.try_into().unwrap()));
+        let buffer_len = u32::from_le_bytes(d.get(request::BUFFER_LEN..request::BUFFER_LEN + 4)?.try_into().ok()?);
+        let (requester, payer) = (at(request::REQUESTER)?, at(request::PAYER)?);
+        let mut ixs = Vec::with_capacity(2);
+        if buffer_len != 0 {
+            ixs.push(self.close_buffer_to(req, at(request::BUFFER)?, at(request::SUBMITTER)?));
+        }
+        ixs.push(if closer == requester {
+            self.close_request(closer, req, requester_token, payer)
+        } else {
+            self.close_request_by(closer, req, requester_token, payer)
+        });
+        Some(ixs)
     }
 
     fn close_request_with(&self, closer: AccountMeta, req: Address, requester_token: Address, payer: Address) -> Instruction {

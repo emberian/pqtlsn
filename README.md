@@ -274,7 +274,9 @@ returns the buffer's rent to the prover.
 whose Keccak commitment the seat signed; that the opened records are the sealed buffer's, which no
 instruction can change after `Seal`; that the release is signed by the request's seat over the stored commitment
 and its masked secret; a whole HTTP/1.1 message (status, `Content-Length` or chunked, no `Content-Encoding`), and
-the extraction, with a full JSON tokenizer. The statement's program id, cluster, request account, submitter,
+the extraction, with a full JSON tokenizer. The statement's program id, cluster (the genesis hash the seat's owner
+declared at `CreateSeat`: the program has no other source, and an honest seat refuses RPC endpoints of another
+cluster), request account, submitter,
 server, template, engine and its one seat; that the statement's time is within 300 s of the chain's clock. When
 the session ran relative to the claim is not bound: a prover choosing its moment, or running again, forges
 nothing. One commitment per request, from the submitter only, inside the claim window and before the deadline.

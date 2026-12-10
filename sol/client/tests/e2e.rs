@@ -1606,6 +1606,20 @@ fn consumer_program_asks_by_cpi_and_reads_the_answer_without_cpi() {
     w.svm.set_account(w.ix.pdas.request(&consumer, 78), forged.clone()).unwrap();
     w.send("consumer_use", &[use_ix(78)], &[]).unwrap();
     assert!(w.send("consumer_use", &[use_ix(nonce)], &[]).is_err(), "the older answer cannot roll the price back");
+    // Review K6: a Date after the chain's clock is refused (else it holds off every honest newer
+    // answer until then); one at the clock's own second is taken.
+    let now = w.now().1 as u64;
+    for (date, taken) in [(now + 86_400, false), (now + 1, false), (now, true)] {
+        let mut a = forged.clone();
+        a.data[rq::RESULT_DATE..rq::RESULT_DATE + 8].copy_from_slice(&date.to_le_bytes());
+        w.svm.set_account(w.ix.pdas.request(&consumer, 79), a).unwrap();
+        let r = w.send("consumer_use", &[use_ix(79)], &[]);
+        assert_eq!(r.is_ok(), taken, "a Date {}s after the clock: {r:?}", date - now);
+        if !taken {
+            assert!(r.unwrap_err().contains("Custom(3)"));
+        }
+    }
+    assert_eq!(u64::from_le_bytes(w.data(&consumer)[L::PRICE_DATE..L::PRICE_DATE + 8].try_into().unwrap()), now);
 
     // Close: by the admin only, once the request settled; the residue to the consumer's token
     // account, the rent to the admin who paid it when asking (not stranded in the consumer).
@@ -2442,4 +2456,184 @@ fn anyone_closes_a_settled_request_after_the_close_grace() {
     assert_eq!(w.lamports(&payer), before + rent, "the rent to its payer");
     assert_eq!(w.balance(&rt) - br, 9, "the residue to the requester");
     assert_eq!(w.lamports(&req), 0);
+}
+
+/// Review K7: a deadline more than `MAX_DEADLINE_SLOTS` ahead (`u64::MAX`, which no slot
+/// passes) is refused, in either mode; a request at the longest deadline, sealed at its last
+/// slot and never released, expires at its release end and closes with its buffer.
+#[test]
+fn a_deadline_past_the_longest_is_refused_so_every_request_settles_and_closes() {
+    let mut w = World::new();
+    let (q, tpl) = (price_query().encode(), template_bytes());
+    let longest = w.now().0 + rq::MAX_DEADLINE_SLOTS;
+    for (nonce, deadline_slot, mode) in [(220u64, u64::MAX, rq::MODE_POOL), (221, longest + 1, rq::MODE_POOL), (222, u64::MAX, rq::MODE_SELF)] {
+        let pool = w.pool_terms(nonce, &q, &tpl, 1, CLAIM_WINDOW);
+        let terms = if mode == rq::MODE_SELF {
+            pqtlsn_sol_wire::ix::CreateRequest { deadline_slot, mode, prover_fee: 0, claim_window: 0, template_bytes: &[], ..pool }
+        } else {
+            pqtlsn_sol_wire::ix::CreateRequest { deadline_slot, ..pool }
+        };
+        let e = w.create(&terms).unwrap_err();
+        assert!(e.contains("Custom(2)"), "deadline {deadline_slot} in mode {mode}: {e}");
+    }
+    let req = w.create_request_with(223, &price_query(), rq::MAX_DEADLINE_SLOTS, u64::MAX);
+    let deadline = u64::from_le_bytes(w.data(&req)[rq::DEADLINE_SLOT..rq::DEADLINE_SLOT + 8].try_into().unwrap());
+    assert_eq!(deadline, longest);
+    let sats = [0x23; 32];
+    let s = canned::session(&w.context(req), sats, [0x23; 32], canned::records(&canned::Spec::new(&http("{\"data\":{\"price\":5}}")), &sats));
+    w.svm.warp_to_slot(deadline - 1);
+    let p = w.prover.insecure_clone();
+    w.commit(req, &s).unwrap();
+    assert_eq!(w.state(&req), rq::COMMITTED);
+    let end = w.release_end(&req);
+    assert_eq!(end, deadline - 1 + rq::RELEASE_WINDOW_SLOTS);
+    w.svm.warp_to_slot(end);
+    let e = w.settle(req).unwrap_err();
+    assert!(e.contains("Custom(13)"), "inside the release window: {e}");
+    w.settle_late(req).unwrap();
+    let d = w.data(&req);
+    assert_eq!((d[rq::STATE], d[rq::SETTLED]), (rq::EXPIRED, 1));
+    w.send("close_buffer", &[w.ix.close_buffer(req, p.pubkey())], &[]).unwrap();
+    let r = w.requester.insecure_clone();
+    w.send("close", &[w.ix.close_request(r.pubkey(), req, w.requester_token, w.payer.pubkey())], &[&r]).unwrap();
+    assert_eq!(w.lamports(&req), 0);
+}
+
+/// Review K5: a request whose buffer is still open does not close (`IN_USE`), so the client's
+/// close (the CLI's `close-request`, the `demo`) closes the buffer first, in one transaction:
+/// the buffer's rent to its submitter, the request's to its payer.
+#[test]
+fn closing_a_settled_request_closes_its_buffer_first() {
+    let mut w = World::new();
+    let req = happy(&mut w, 224, &canned::Spec::new(&http("{\"data\":{\"price\":6}}")));
+    assert_eq!(w.state(&req), rq::FULFILLED);
+    // Devin Q3: `Settle` takes no data, as no instruction takes more than it reads.
+    let mut long = w.ix.settle(req, w.seat, w.prover_token, w.requester_token, w.seat_token);
+    long.data.push(0);
+    let e = w.send("settle", &[long], &[]).unwrap_err();
+    assert!(e.contains("InvalidInstructionData"), "trailing data: {e}");
+    w.settle(req).unwrap();
+    let r = w.requester.insecure_clone();
+    let e = w.send("close", &[w.ix.close_request(r.pubkey(), req, w.requester_token, w.payer.pubkey())], &[&r]).unwrap_err();
+    assert!(e.contains("Custom(22)"), "the buffer still open: {e}");
+    let (buffer, submitter) = (w.buffer_of(req), w.prover.pubkey());
+    let (buffer_rent, before) = (w.lamports(&buffer), w.lamports(&submitter));
+    let ixs = w.ix.close_settled(r.pubkey(), req, &w.data(&req), w.requester_token).unwrap();
+    assert_eq!(ixs.len(), 2);
+    w.send("close_settled", &ixs, &[&r]).unwrap();
+    assert_eq!((w.lamports(&req), w.lamports(&buffer)), (0, 0));
+    assert_eq!(w.lamports(&submitter), before + buffer_rent, "the buffer's rent to its submitter");
+}
+
+/// Devin F-D2: a record of the largest ciphertext a seal takes (`2^14 + 256` bytes: 16 KiB of
+/// response, its content type and 239 bytes of padding) opens within the compute cap with one,
+/// two and eight queries, at the client's budget and at the smallest (one 64-byte chunk a
+/// transaction): `Open` checkpoints inside a record, so no record is a unit of work.
+#[test]
+fn a_largest_record_opens_within_the_cap_whatever_the_queries() {
+    let symbol =
+        Query::json(b"application/json", &[Seg::Key(b"data"), Seg::Key(b"symbol")], pqtlsn_sol_extract::TYPE_STRING, 1 << 20, false).unwrap();
+    let mut rows = Vec::new();
+    for (n, budget) in [(1usize, None), (2, None), (8, None), (8, Some(64u32))] {
+        let mut w = World::new();
+        w.v1 = true;
+        let queries: Vec<Query> = (0..n).map(|k| if k % 2 == 0 { price_query() } else { symbol }).collect();
+        let req = create_multi(&mut w, 140 + n as u64, &queries).unwrap();
+        let sats = [0x14; 32];
+        let mut spec = canned::Spec::new(&http(&body_of(16_500)));
+        spec.padding = (1 << 14) + 256 - (1 << 14) - 1 - 16;
+        let s = canned::session(&w.context(req), sats, [0x14; 32], canned::records(&spec, &sats));
+        let largest = s.records.iter().map(|r| r.len() - 5).max().unwrap();
+        assert_eq!(largest, pqtlsn_sol_wire::records::MAX_PAYLOAD, "the largest record a seal takes");
+        w.commit(req, &s).unwrap();
+        w.release(req, &s, 400 + n as u32).unwrap();
+        let budget = budget.unwrap_or_else(|| pqtlsn_sol_client::open_budget(n));
+        let (mut txs, mut most) = (0, 0u64);
+        while w.state(&req) == rq::RELEASED {
+            let ix = w.ix.open(w.payer.pubkey(), req, w.buffer_of(req), budget);
+            let cu = w.send("open", &[ix], &[]).unwrap();
+            (txs, most) = (txs + 1, most.max(cu));
+            assert!(txs < 2_000);
+        }
+        assert_eq!(w.state(&req), rq::FULFILLED);
+        rows.push(format!("{n} queries, budget {budget}: {txs} open tx, max {most} CU/tx"));
+        assert!(most <= 1_400_000);
+    }
+    eprintln!("{}", rows.join("\n"));
+}
+
+/// Review K8: the client prints a request (`pqtlsn-sol show`, `fact`) only once it is the
+/// program's: owned by it, a request's head, at the request address of the requester and nonce it
+/// records. The same bytes owned by another program, or by the program at another address, or cut
+/// short, are not.
+#[test]
+fn the_client_shows_only_a_request_the_program_made() {
+    let mut w = World::new();
+    let req = happy(&mut w, 225, &canned::Spec::new(&http("{\"data\":{\"price\":7}}")));
+    let pdas = w.ix.pdas;
+    let a = w.svm.get_account(&req).unwrap();
+    assert_eq!(pdas.check_request(&req, &a.owner, &a.data), Ok(()));
+    assert!(pqtlsn_sol_wire::account::answer(&a.data).is_some());
+    let system = pqtlsn_sol_client::SYSTEM;
+    assert_eq!(pdas.check_request(&req, &system, &a.data), Err("not owned by the program"));
+    let elsewhere = Address::new_from_array([0x42; 32]);
+    assert_eq!(pdas.check_request(&elsewhere, &a.owner, &a.data), Err("not at the address of the requester and nonce it records"));
+    assert_eq!(pdas.check_request(&req, &a.owner, &a.data[..rq::HEAD_LEN - 1]), Err("not a request"));
+    let mut other = a.data.clone();
+    other[rq::NONCE] ^= 1;
+    assert_eq!(pdas.check_request(&req, &a.owner, &other), Err("not at the address of the requester and nonce it records"));
+}
+
+/// Review K9: after a lapsed claim reopened the request (it records no submitter or buffer), the
+/// client's close (`pqtlsn-sol close-buffer`, `Ix::close_buffer_for`) still names the orphan: the
+/// keypair's own upload by default, or `--submitter`'s; with a submitter recorded, that one's.
+#[test]
+fn the_client_closes_the_orphan_of_a_reopened_request() {
+    let mut w = World::new();
+    let req = w.create_request(226, &price_query());
+    let sats = [0x26; 32];
+    let s = canned::session(&w.context(req), sats, [0x26; 32], canned::records(&canned::Spec::new(&http("{\"data\":{\"price\":8}}")), &sats));
+    let p = w.prover.insecure_clone();
+    let buf = s.buffer();
+    let ix = w.ix.commit(p.pubkey(), req, w.seat, &s.statement.to_bytes(), buf.len() as u32);
+    let create = w.create_buffer(req, buf.len(), &p);
+    w.send("commit", &[create, ix], &[&p]).unwrap();
+    let orphan = w.buffer_of(req);
+    let recorded = w.ix.close_buffer_for(req, &w.data(&req), None, w.payer.pubkey()).unwrap();
+    assert_eq!(recorded.accounts[1].pubkey, orphan, "the recorded submitter's buffer");
+    w.svm.warp_to_slot(w.now().0 + CLAIM_WINDOW + 1);
+    w.settle(req).unwrap();
+    assert_eq!(w.state(&req), rq::OPEN);
+    let d = w.data(&req);
+    let by_flag = w.ix.close_buffer_for(req, &d, Some(p.pubkey()), w.payer.pubkey()).unwrap();
+    let by_default = w.ix.close_buffer_for(req, &d, None, p.pubkey()).unwrap();
+    assert_eq!(by_flag, by_default);
+    assert_eq!(by_default.accounts[1].pubkey, orphan);
+    let (rent, before) = (w.lamports(&orphan), w.lamports(&p.pubkey()));
+    w.send("close_orphan", &[by_default], &[]).unwrap();
+    assert_eq!((w.lamports(&orphan), w.lamports(&p.pubkey())), (0, before + rent));
+}
+
+/// Review K3's corner: at slot 0 there is no earlier slot to make the key's last, so `ExpireSeat`
+/// is refused there rather than leaving the key live in the slot it was expired; from slot 1 it
+/// ends the key in its own slot.
+#[test]
+fn a_key_is_not_expired_at_slot_zero_where_it_would_stay_live() {
+    use pqtlsn_sol_wire::account::seat as st;
+    let mut w = World::new();
+    let owner = w.seat_owner.insecure_clone();
+    let at = |w: &mut World, slot: u64| {
+        let mut clock: solana_clock::Clock = w.svm.get_sysvar();
+        clock.slot = slot;
+        w.svm.set_sysvar(&clock);
+    };
+    let expiry = |w: &World| u64::from_le_bytes(w.data(&w.seat)[st::EXPIRY..st::EXPIRY + 8].try_into().unwrap());
+    let before = expiry(&w);
+    at(&mut w, 0);
+    let e = w.send("expire_seat", &[w.ix.expire_seat(owner.pubkey(), w.seat)], &[&owner]).unwrap_err();
+    assert!(e.contains("Custom(13)"), "at slot 0: {e}");
+    assert_eq!(expiry(&w), before);
+    at(&mut w, 1);
+    w.send("expire_seat", &[w.ix.expire_seat(owner.pubkey(), w.seat)], &[&owner]).unwrap();
+    assert_eq!(expiry(&w), 0, "dead from slot 1, the slot it was expired");
 }

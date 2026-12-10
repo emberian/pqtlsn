@@ -295,7 +295,11 @@ fn expire_seat(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     }
     // The last live slot is the one before this: the key is dead in the rest of this slot too, so
     // it can neither release nor rotate itself a new expiry after the owner ended it (review K3).
-    let expiry = rd_u64(&s, st::EXPIRY)?.min(slot.saturating_sub(1));
+    // Slot 0 has none before it (a local cluster's first slot): the owner expires from slot 1.
+    if slot == 0 {
+        return Err(e(err::TOO_EARLY));
+    }
+    let expiry = rd_u64(&s, st::EXPIRY)?.min(slot - 1);
     wr(&mut s, st::EXPIRY, &expiry.to_le_bytes())?;
     seat_event(event::EXPIRE, &seat_addr, &s)
 }
@@ -423,7 +427,8 @@ fn create_request(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResul
         }
     }
     let (slot, _) = chain::clock()?;
-    if c.deadline_slot <= slot {
+    // At most `MAX_DEADLINE_SLOTS` ahead: every slot the request waits for then comes (K7).
+    if c.deadline_slot <= slot || c.deadline_slot - slot > rq::MAX_DEADLINE_SLOTS {
         return Err(e(err::DEADLINE));
     }
     count(&mut seat.try_borrow_mut()?, st::OPEN_REQUESTS, true)?;
@@ -535,7 +540,8 @@ fn check_escrow_at(id: &Address, req: &Address, r: &[u8], escrow: &AccountView) 
 /// The statement as the request demands it (Mode C, chain-ordered release).
 fn check_statement(id: &Address, req: &AccountView, r: &[u8], seat: &[u8], s: &Statement, unix: i64) -> ProgramResult {
     let bad = || e(err::STATEMENT);
-    // One seat, threshold one (a session on the chain path is two-party), under either engine.
+    // One seat, threshold one (a session on the chain path is two-party), under either engine. The
+    // cluster is the genesis the seat's owner declared at `CreateSeat`: the program has no other.
     s.check_chain_profile(id.as_array(), &arr(seat, st::GENESIS)?).map_err(|_| bad())?;
     if s.request_account != *req.address().as_array()
         || s.submitter != arr::<32>(r, rq::SUBMITTER)?
@@ -671,8 +677,13 @@ fn write(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
 ///
 /// The pad comes here and not at `Commit`: the seat holds `SATS_0 xor pad`, so with the pad
 /// public before `R` is fixed, the seat would hold the secret and could seal records of its own
-/// for a party on the prover's path. A pad that does not open the statement's commitment is the
-/// prover's fault and lands nothing (sol-review-3 H1). Under a fact no pad is ever posted (with it,
+/// for a party on the prover's path. A `Seal` that is included but fails (past the window or the
+/// deadline, a buffer that is not whole records) publishes its pad all the same (review K4): what
+/// keeps that harmless is that only the submitter writes the buffer, with the records it received
+/// before its pad left it (they are its session's, written at the commitment), so the records
+/// sealed later are the same; a submitter that seals records the seat made is a prover colluding
+/// with the seat, against which nothing here stands. A pad that does not open the statement's
+/// commitment is the prover's fault and lands nothing (sol-review-3 H1). Under a fact no pad is ever posted (with it,
 /// the seat's `SATS_0 xor pad` would give the secret, and the seat would read the response the
 /// fact keeps from it): both fields zero.
 ///
@@ -923,10 +934,13 @@ fn conclude(r: &mut [u8], outcome: Outcome, slot: u64) -> ProgramResult {
 /// A pool request still claimed when its claim window ends with nothing sealed, before its
 /// deadline, reopens: a buffer its claimant began is an orphan its creator gets back by
 /// `CloseBuffer`, and any prover (the named one, if any) may claim it again.
-fn settle(id: &Address, a: &mut [AccountView], _d: &[u8]) -> ProgramResult {
+fn settle(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     let [req, escrow, seat, prover_token, requester_token, owner_token, mint, token] = a else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
+    if !d.is_empty() {
+        return Err(BAD);
+    }
     load_request(id, req)?;
     check(seat, id, st::LEN, &st::MAGIC)?;
     let dec = chain::dregg_decimals(mint)?;
