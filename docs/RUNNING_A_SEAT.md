@@ -31,8 +31,9 @@ answers.
    user only.
 2. Create the seat account with the owner's key: `pqtlsn-sol create-seat ... --pk "$(pqtlsn notary-key
    --seed-file jorts.seed --jorts)" [--expiry-slots N]`. It prints the seat's address. The owner alone can
-   close it, and only once no unsettled request names it; a closed seat leaves a tombstone, so its address
-   never names another key.
+   close it, whenever it chooses (requests others created naming it hold nothing up); a closed seat leaves a
+   tombstone with its owner, so its address never names another key and releases made before the close are
+   still paid.
 3. Write the daemon's configuration (all of it is yours: the prover cannot influence any of it). The fields
    are documented on `notary_daemon` in `crates/pqtlsn-cli/src/main.rs`; for an on-chain seat:
 
@@ -43,11 +44,15 @@ answers.
   "servers": ["api.kraken.com"], "roots": "mozilla",
   "max_sessions": 4, "memory_budget_mb": 6000,
   "deadlines_s": { "hello": 20, "phase": 60, "idle": 60 },
-  "limits": { "puzzle_bits": 18 },
+  "limits": { "puzzle_bits": 18,
+              "per_prover": { "sessions": 20, "failures": 3, "window_s": 3600 },
+              "prover_accounts": null },
   "chain": { "rpc": ["https://rpc-a.example.org", "https://rpc-b.example.net"], "commitment": "finalized",
              "program": "<program id>", "owner": "<owner's address>", "min_seat_fee": 300000000,
              "release_dir": "/var/lib/pqtlsn-seat/releases",
-             "release_cmd": "pqtlsn-sol release --rpc https://rpc-a.example.org --program <id> --keypair /var/lib/pqtlsn-seat/payer.json --request \"$PQTLSN_SOL_REQUEST\" --file \"$PQTLSN_SOL_RELEASE\"" },
+             "release_cmd": "pqtlsn-sol release --rpc https://rpc-a.example.org --program <id> --keypair /var/lib/pqtlsn-seat/payer.json --request \"$PQTLSN_SOL_REQUEST\" --file \"$PQTLSN_SOL_RELEASE\"",
+             "settle_cmd": "pqtlsn-sol settle --rpc https://rpc-a.example.org --program <id> --keypair /var/lib/pqtlsn-seat/payer.json --request \"$PQTLSN_SOL_REQUEST\"",
+             "settle_poll_s": 60 },
   "log": "/var/log/pqtlsn-seat.log" }
 ```
 
@@ -70,7 +75,23 @@ The seat refuses, at the prover's hello and before any work, every request that 
   fixed in the request; set the minimum to what a session costs you (CPU, memory, the release's
   transaction fee) plus what you want for it;
 - a server in `servers` (`null` serves any name), whose certificate chains to `roots` and whose key matches
-  the request's pin.
+  the request's pin;
+- under `limits.provers` (hex SHA3-256 digests of prover ML-DSA-87 keys), a listed prover key;
+- under `limits.prover_accounts` (`{ "<hex digest of a prover's ML-DSA-87 key>": "<its Solana address>" }`), a
+  listed prover key, for a request its listed Solana key claimed. A request that names its prover can only be
+  claimed by that prover, so this is how a seat serves a named prover and nobody else: the hello proves the
+  ML-DSA key, the program proves the claim, and the binding between the two is yours, made when you agree to
+  serve a prover you know. The prover runs with a long-term key (`pqtlsn prove --prover-key FILE`, the prover
+  daemon's `"prover_key"`) and gives you its digest (`pqtlsn notary-key --seed-file FILE`);
+- under `limits.per_prover`, a prover key that has started fewer than `sessions` sessions here in the last
+  `window_s` seconds, and fewer than `failures` that ended without this seat's release.
+
+**What a seat fee buys.** The seat fee is paid for a release that lands, never for a session: a prover can run
+a session with you and never seal, and the request then expires with both fees back to its requester. The chain
+cannot say whose fault an unsealed session was, so the program attaches no fee to an attempt. Bound the cost of
+attempts yourself: the failure budget above, the puzzle, an allowlist (`provers`, `prover_accounts`) for a seat
+that serves known provers only. Without either list a prover key is free to make, and the budget bounds one key
+while the puzzle bounds many.
 
 ## What it exposes to the network
 
@@ -142,5 +163,10 @@ journals would each sign a different statement for one session id, and nothing c
 ## Fees and closing
 
 The seat fee is paid to the owner's DREGG token account at `Settle`, when the seat's release landed in its
-window (DESIGN.md §6). Anyone may settle. To retire a seat: stop accepting sessions, wait until no unsettled
-request names it, then `pqtlsn-sol close-seat` with the owner's key.
+window (DESIGN.md §6), whatever the outcome. Anyone may settle, and nobody is paid to, so with
+`chain.settle_cmd` the daemon settles what it is owed itself: every `settle_poll_s` it reads each request it
+released (the files in `release_dir`) and, once the request concluded or its open grace passed, runs the command
+with `PQTLSN_SOL_REQUEST` set; a settled request's file moves to `release_dir/settled/`. Without it, settle by
+hand (`pqtlsn-sol settle --request`) or leave it to the prover or requester. To retire a seat: stop accepting
+sessions and `pqtlsn-sol close-seat` with the owner's key, at any time; requests that name it are never released
+after that and expire, and the ones it released before still settle to the owner.

@@ -5,13 +5,18 @@
 //
 // In the fragment (never sent to any server; the registration is a secret: its ticket admits the
 // seat, crates/pqtlsn-transport/src/registration.rs):
-//   #direct=<hex>              the prover's WebRTC Direct registration (54 or 66 bytes)
+//   #direct=<hex>              the prover's registration: WebRTC Direct (54 or 66 bytes), and
+//                              WebTransport beside it (120 or 132 bytes). With the WebTransport
+//                              part the page dials that first where the browser has WebTransport
+//                              (wt.js; its upload runs at QUIC rates, WebRTC's SCTP far slower) and
+//                              falls back to WebRTC Direct if it does not open.
 // A direct= in the query is refused: the query goes to whoever serves the page.
 // Parameters in the query:
 //   chain=1                    a chain-ordered session (chain.js); this is also what the page
 //                              offers when neither #direct= nor link= names a relayed session
 //   link=ws://host:port/link   a relayed session through a WebSocket bridge to the prover
 //   mode=jspi|sab              how the worker blocks (default: jspi where available)
+//   transport=webtransport|webrtc-direct  only this transport for #direct= (no fallback)
 //   server=<name>              a server name this seat attests (repeatable; default any)
 //   engine=asymmetric|authenticated (repeatable; default both)
 //   report=1                   POST what was measured to this origin's /result (the local runner)
@@ -97,13 +102,29 @@ function registrationBytes(h) {
   return Uint8Array.from(h.match(/../g), (x) => parseInt(x, 16));
 }
 
-/** Open the stream to the prover: its WebRTC Direct registration (hex) if given, else the bridge. */
+/** Open the stream to the prover: from its registration (hex) if given, else the bridge.
+ * Resolves to the stream with `.transport` naming what carries it. */
 async function openStream(direct) {
   if (direct) {
-    const { dialDirect } = await load("rtc-direct.js");
-    return dialDirect(registrationBytes(direct.trim()));
+    const rtc = await load("rtc-direct.js");
+    const bytes = registrationBytes(direct.trim());
+    const reg = rtc.decodeRegistration(bytes);
+    const only = q.get("transport");
+    if (reg.webtransport && only !== "webrtc-direct") {
+      const wt = await load("wt.js");
+      if (wt.available() || only === "webtransport") {
+        try {
+          return Object.assign(await wt.dialWebTransport(reg), { transport: "webtransport" });
+        } catch (e) {
+          if (only === "webtransport") throw e;
+          window.seatEvents.push({ event: "webtransport-failed", error: String(e) });
+        }
+      }
+    }
+    if (only === "webtransport") throw new Error("transport=webtransport: the registration offers no WebTransport endpoint");
+    return Object.assign(await rtc.dialDirect(bytes), { transport: "webrtc-direct" });
   }
-  return wsStream(defaultLink());
+  return Object.assign(await wsStream(defaultLink()), { transport: "websocket" });
 }
 
 function defaultLink() {
@@ -199,14 +220,14 @@ async function makeSeat({ onEvent }) {
   async function serve({ args, onEvent: ev, onRelease, direct = directParam }) {
     handlers.onEvent = ev || onEvent;
     handlers.onRelease = onRelease || null;
-    $("config").textContent = `mode ${mode}, ${direct ? "WebRTC Direct" : "link " + defaultLink()}${args ? ", " + args.replace(/\n/g, ", ") : ""}`;
+    $("config").textContent = `mode ${mode}, ${direct ? "the prover's registration" : "link " + defaultLink()}${args ? ", " + args.replace(/\n/g, ", ") : ""}`;
     // The worker owns a WebSocket itself under JSPI; every other transport is the page's.
     const pageOwns = mode === "sab" || direct;
     const r = mode === "sab" ? ring() : null;
     if (pageOwns) {
       const t = performance.now();
       handlers.stream = await openStream(direct);
-      window.seatEvents.push({ event: "transport-open", transport: direct ? "webrtc-direct" : "websocket", ms: +(performance.now() - t).toFixed(1) });
+      window.seatEvents.push({ event: "transport-open", transport: handlers.stream.transport, ms: +(performance.now() - t).toFixed(1) });
     }
     const done = new Promise((resolve, reject) => { handlers.report = resolve; handlers.fail = reject; });
     worker.postMessage({ type: "serve", link: pageOwns ? null : defaultLink(), args, sab: r && r.sab });

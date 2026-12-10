@@ -540,7 +540,7 @@ impl DirectEndpoint {
         let ticket = crate::registration::ticket(&cfg.cert.private_key);
         let (tx, rx) = mpsc::sync_channel(ACCEPT_QUEUE);
         let running = spawn(net, cfg.public, cfg.cert, Some((cfg.admission, tx)))?;
-        let registration = Registration { addr: running.local, certhash: hash, ticket };
+        let registration = Registration { addr: running.local, certhash: hash, ticket, webtransport: None };
         Ok(Self { _running: running, registration, accepted: std::sync::Mutex::new(rx) })
     }
 

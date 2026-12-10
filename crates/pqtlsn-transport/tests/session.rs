@@ -1,6 +1,6 @@
 //! The report's test 3, natively: a whole asymmetric notarized session with the notary dialing the
-//! prover over WebRTC Direct, and over `wss://` (as the browser seat does), sends, phase by phase,
-//! exactly the bytes and rounds of the same session over TCP.
+//! prover over WebRTC Direct, over `wss://` and over WebTransport (as the browser seat does),
+//! sends, phase by phase, exactly the bytes and rounds of the same session over TCP.
 
 #[path = "../../pqtlsn-mpc/tests/common/mod.rs"]
 mod common;
@@ -31,22 +31,27 @@ enum Transport {
     Tcp,
     Direct,
     Wss,
+    Wt,
 }
 
 /// The notary's per-phase (name, bytes, rounds), and the session's wall time.
 fn session_on(t: Transport) -> (Vec<(&'static str, u64, u64)>, Duration) {
+    session_with(t, SessionEngine::Asymmetric)
+}
+
+fn session_with(t: Transport, engine: SessionEngine) -> (Vec<(&'static str, u64, u64)>, Duration) {
     let _g = serial();
     let (pki, policy) = test_pki();
     let notary_policy = policy.clone();
     let notary = NotaryConfig {
         policy: Box::new(move |name| (name == common::HOST).then(|| notary_policy.clone())),
-        engines: vec![SessionEngine::Asymmetric],
+        engines: vec![engine],
         identity: std::sync::Arc::new(pqtlsn_crypto::mldsa::SigningKey::from_seed(&[7; 32])),
         limits: NotaryLimits::default(),
     };
     let notary_key = notary.public_key();
     let mut cfg = Config::new(NamedGroup::MlKem1024, CipherSuite::ChaCha20Poly1305Sha256, Mode::TwoParty);
-    cfg.engine = SessionEngine::Asymmetric;
+    cfg.engine = engine;
     let t0 = Instant::now();
     let (mut session, server, endpoint) = match t {
         Transport::Tcp => {
@@ -90,6 +95,24 @@ fn session_on(t: Transport) -> (Vec<(&'static str, u64, u64)>, Duration) {
             a.permit.claimed(Instant::now()).unwrap();
             (connect_prover_link(cfg, policy, a.link).unwrap(), server, Some(Box::new(l) as Box<dyn std::any::Any>))
         }
+        Transport::Wt => {
+            use pqtlsn_transport::registration::Registration;
+            use pqtlsn_transport::wt::{dial, WtConfig, WtEndpoint};
+            let ep = WtEndpoint::bind(WtConfig {
+                bind: "127.0.0.1:0".parse().unwrap(),
+                public: None,
+                secret: b"session test".to_vec(),
+                admission: Admission::new(Bounds::default()),
+            })
+            .unwrap();
+            let reg = Registration { addr: ep.addr(), certhash: [0; 32], ticket: ep.ticket(), webtransport: Some(ep.offer().unwrap()) };
+            let server = std::thread::spawn(move || {
+                serve_notary_link(dial(&reg, "127.0.0.1:0".parse().unwrap(), Duration::from_secs(10)).unwrap(), &notary, |_| {})
+            });
+            let a = ep.accept(Duration::from_secs(10)).expect("the notary's link");
+            a.permit.claimed(Instant::now()).unwrap();
+            (connect_prover_link(cfg, policy, a.link).unwrap(), server, Some(Box::new(ep) as Box<dyn std::any::Any>))
+        }
     };
     session.prepare().unwrap();
     let (r, seen) = run_against_test_server(&mut session, pki, ServerFault::None, REQUEST, &[bearer_range()]);
@@ -101,7 +124,7 @@ fn session_on(t: Transport) -> (Vec<(&'static str, u64, u64)>, Duration) {
     let report = server.join().unwrap().unwrap();
     let wall = t0.elapsed();
     drop(endpoint);
-    println!("{t:?}: {:.2} s", wall.as_secs_f64());
+    println!("{t:?} {engine:?}: {:.2} s", wall.as_secs_f64());
     for p in &report.phases {
         println!("  {:<18} {:>8.1} ms {:>10} B {:>4} rounds", p.name, p.wall.as_secs_f64() * 1e3, p.traffic.bytes, p.traffic.rounds);
     }
@@ -115,4 +138,20 @@ fn asymmetric_session_over_webrtc_direct_and_wss_matches_tcp() {
     assert_eq!(direct, tcp, "WebRTC Direct");
     let (wss, _) = session_on(Transport::Wss);
     assert_eq!(wss, tcp, "wss");
+}
+
+#[test]
+fn asymmetric_session_over_webtransport_matches_tcp() {
+    let (tcp, _) = session_on(Transport::Tcp);
+    let (wt, _) = session_on(Transport::Wt);
+    assert_eq!(wt, tcp, "WebTransport");
+}
+
+/// The authenticated engine (the one whose 37 MB seat upload WebRTC Direct could not carry in a
+/// browser) over WebTransport: the same bytes and rounds as TCP.
+#[test]
+fn authenticated_session_over_webtransport_matches_tcp() {
+    let (tcp, _) = session_with(Transport::Tcp, SessionEngine::Authenticated);
+    let (wt, _) = session_with(Transport::Wt, SessionEngine::Authenticated);
+    assert_eq!(wt, tcp, "WebTransport");
 }

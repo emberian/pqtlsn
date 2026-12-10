@@ -5,7 +5,8 @@
 //   node seat/run.mjs [--browser chromium|firefox|webkit] [--mode jspi|sab]
 //                     [--engine asymmetric|authenticated] [--url https://www.google.com/]
 //                     [--group pure|hybrid|auto] [--out <dir>] [--pqtlsn <path to the CLI>]
-//                     [--direct local|bb2] [--tcp-via bb2] [--no-coi]
+//                     [--direct local|bb2] [--webtransport] [--transport webtransport|webrtc-direct]
+//                     [--tcp-via bb2] [--no-coi]
 //                     [--device "<Playwright device>"]
 //
 // --device emulates a phone's viewport, user agent and touch (not its CPU, memory or network).
@@ -19,6 +20,9 @@
 // bridge's WebSocket. The page is the built site (seat/site.mjs) either way. The receipt is
 // verified on this Mac, pinned to the tab's key. --tcp-via bb2: the TCP baseline over the same
 // path, the prover on bb2 reaching the bridge through an ssh reverse tunnel (TCP over ssh).
+// --webtransport (with --direct): the prover also offers WebTransport (`--notary-webtransport`, UDP
+// port --wt-port, default 47961) and the page dials that where the browser has it; --transport
+// makes the page use only the one named.
 //
 // Playwright is the persistent install at ~/tools/playwright (never installed here).
 import { spawn } from "node:child_process";
@@ -42,6 +46,9 @@ const httpPort = +opt("--http", "47951"), proverPort = +opt("--prover-port", "47
 await mkdir(out, { recursive: true });
 const direct = opt("--direct", null);
 const directPort = +opt("--direct-port", "47960");
+const wtPort = +opt("--wt-port", "47961");
+const webtransport = argv.includes("--webtransport");
+const onlyTransport = opt("--transport", null);
 // Where each prover host runs from: the binary, the address the tab reaches, the scratch dir.
 const PROVERS = {
   local: { bind: `127.0.0.1:${directPort}` },
@@ -76,6 +83,7 @@ await new Promise((r) => setTimeout(r, 500));
 // The seat page is the site's sol/; a relayed session through the bridge names its link (without
 // one, and without #direct=, the page offers a chain-ordered session).
 let pageUrl = `http://127.0.0.1:${httpPort}/sol/?mode=${mode}&engine=${engine}&report=1${direct ? "" : `&link=ws://127.0.0.1:${httpPort}/link`}`;
+if (onlyTransport) pageUrl += `&transport=${onlyTransport}`;
 // --ff-pref name=value (repeatable): a Firefox preference, for comparing its WASM compilers.
 const ffPrefs = Object.fromEntries(argv.flatMap((a, i) => (a === "--ff-pref" ? [argv[i + 1].split("=")] : [])).map(([k, v]) => [k, v === "true" ? true : v === "false" ? false : v]));
 // --stock firefox:<binary> | chrome:<binary>: a browser as installed, not Playwright's build,
@@ -152,6 +160,7 @@ async function directProver(receipt) {
   const h = PROVERS[direct];
   if (!h) throw new Error(`--direct ${direct}: one of ${Object.keys(PROVERS).join(", ")}`);
   const common = ["notarize-2pc", "--engine", engine, "--group", group, "--url", url, "--notary-direct", h.bind, ...(h.public ? ["--notary-direct-public", h.public] : [])];
+  if (webtransport) common.push("--notary-webtransport", h.bind.replace(/:\d+$/, `:${wtPort}`));
   let p;
   if (h.ssh) {
     const rdir = `${h.dir}/${out.split("/").pop()}`;
@@ -173,7 +182,7 @@ async function directProver(receipt) {
   throw new Error("the prover printed no registration");
 }
 
-let result = { browser: stock || browserName, mode, engine, url, group, firefox_prefs: ffPrefs, transport: direct ? `webrtc-direct:${direct}` : "websocket-bridge" };
+let result = { browser: stock || browserName, mode, engine, url, group, firefox_prefs: ffPrefs, transport: direct ? `${webtransport ? "webtransport-offered" : "webrtc-direct"}:${direct}` : "websocket-bridge" };
 let tab = null;
 try {
   const receipt = join(out, "receipt.pqtlsn");

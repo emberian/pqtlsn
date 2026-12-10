@@ -282,7 +282,10 @@ cluster), request account, submitter,
 server, template, engine and its one seat; that the statement's time is within 300 s of the chain's clock. When
 the session ran relative to the claim is not bound: a prover choosing its moment, or running again, forges
 nothing. One commitment per request, from the submitter only, inside the claim window and before the deadline.
-A forged answer needs both the submitter and the request's seat.
+A forged answer needs both the submitter and the request's seat, and those need not be two people: a seat's
+operator can run its own prover and claim the pool requests naming its seat. One seat is one trust root, so a
+pool answer is as good as its seat and no better; a consumer that needs more combines sessions on seats it
+believes have different operators (extra prover keys add nothing).
 
 **What the seat signs.** A fixed 482-byte statement `H_C` (`pqtlsn_sol_wire::statement`, tag
 `sol-pqtlsn/C/v6`): the session, the server's name and key, the transcript, the request template and request
@@ -330,29 +333,45 @@ at settlement to the builders' account only with a fee that is actually paid to 
 returned to the requester with that fee; an outcome where nobody is paid (expiry, no release) pays the builders
 nothing. The request stores the two amounts it was funded with, so a later version of the program cannot change
 what a funded request pays, and `pqtlsn-sol create-request` prints the exact total before it sends. This fee is
-the builders' (ember's): it is not a treasury, a protocol fund or a stake. The rate is a constant of the program,
+the builders' (ember's): it is not a treasury, a protocol fund or a stake. DREGG itself secures nothing: no
+stake, bond, vote or slashing rests on it; it is the unit fees and escrow are counted in, and a price move
+changes what a request is worth to its workers, never what is escrowed. The rate is a constant of the program,
 and the receiving account is the associated token account of a wallet fixed when the program is built
 (`sol/DEPLOY.md`); there is no configuration account and no instruction that changes either. The program is
 **upgradeable** on the clusters it is deployed to (devnet today), so whoever holds its upgrade authority can
-change the rate or the account for requests funded after an upgrade, never for one already funded. There is no
+change the rate for requests funded after an upgrade, never for one already funded (each stores its amounts);
+the receiving wallet is not stored, so a new one receives the share of every request settled after the upgrade,
+and an upgrade to a new request layout must wait until every old request is settled and closed (`sol/DEPLOY.md`).
+There is no
 server account and no burn: the fees go to the parties that do the work and the builders' share to the
 builders; settlement pays the seat fee straight to a token account of the seat's owner. If the builders' account
 was closed or changed so that it would refuse a transfer, its share goes back to the requester: the builders'
 account can never hold a settlement up, and `CreateRequest` refuses to fund a request while it does not exist.
-No escrowed amount moves from one party to another unless only that party's deviation reaches the outcome. Every whole HTTP response pays
-the prover: an HTTP error status, a body too long, or no match (`UNANSWERED`), or the value (`FULFILLED`).
+No escrowed amount moves from one party to another unless only that party's deviation reaches the outcome. The
+value (`FULFILLED`) pays the prover. A whole HTTP response that does not match (`UNANSWERED`: an HTTP error
+status, a body too long, no match) pays it only if the requester chose so at creation: the request's policy
+carries `PROVER_PAY`, returned by `account::answer`, either `PAY_ON_ANSWER` (the default, for requests whose
+negative is meaningful) or `PAY_ON_MATCH` (`--pay-on-match`; the prover is then paid only for the value, and the
+fee comes back to the requester on an unmatched answer). The seat is paid for its release either way.
 Committed records that carry no HTTP response (a record failing its tag, records that stop before the message
 ends, a fatal server alert, a malformed TLS layer: `NO_ANSWER`) cannot be told on-chain from an on-path party's
 doing: the prover fee goes back to the requester. A seat whose release is correct and lands by the end of the
-release window is paid its seat fee; a concluded request settles at once. No commitment by the deadline, or no
+release window is paid its seat fee, whatever the outcome; a concluded request settles at once. Settlement reads
+the requester's token account only for a refund, and a refund its account cannot take stays in the escrow for
+`CloseRequest`: the workers are never held up by the requester's account. No commitment by the deadline, or no
 correct release in the window: every amount goes back to the requester, and a silent seat is logged. A released
 request settles once anyone opened it, or, unopened, after `OPEN_GRACE` (216,000 slots, about a day) past its
 release end: the seat paid, the prover fee back to the requester. Every account's rent goes back to whoever paid
 it when the account is closed: a settled request by its requester at once (a consumer program by CPI), or by
 anyone after `CLOSE_GRACE` (216,000 slots) past its settlement, once its response buffer went back to the prover
-(`CloseBuffer`, anyone); a seat no unsettled request names by its owner (less an 8-byte tombstone that keeps its
-address from ever naming another seat: a seat's address is the digest of its owner, genesis, first key and first
-expiry). Only an `UNANSWERED` request whose server answered status 200, with a `Date`, and whose path was absent,
+(`CloseBuffer`, anyone); a seat by its owner whenever it chooses, whatever requests name it (less a 40-byte
+tombstone, its magic and owner, that keeps its address from ever naming another seat and still lets the owner be
+paid for releases made before the close: a seat's address is the digest of its owner, genesis, first key and first
+expiry; a request naming a closed seat is never released and expires). Every request becomes eligible to settle
+and close once its windows pass; nobody is paid to send those transactions, so each party's software sends what
+it is owed (`pqtlsn prove`, the prover daemon, the seat daemon's `settle_cmd`; `docs/DESIGN.md` §3 says who
+does what). A pool request whose claim lapsed with nothing sealed is taken by the next `Claim` directly. A pool
+request discloses the full response; a fact is self-proving only. Only an `UNANSWERED` request whose server answered status 200, with a `Date`, and whose path was absent,
 `null` or of another type is evidence that the value is not there (`account::negative`); every other code (403,
 429, 5xx, a challenge page, a framing fault) says something about the response a prover at a bad vantage point
 can produce, not about the value, and `account::result` reads values only from a `FULFILLED` request. A consumer

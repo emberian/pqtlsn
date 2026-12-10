@@ -22,7 +22,7 @@ const opt = (n, d) => { const i = argv.indexOf(n); return i >= 0 ? argv[i + 1] :
 const out = opt("--out", join(root, "site"));
 
 // What the page runs, besides index.html and page.js: page.js checks each against the manifest.
-const CHECKED = ["worker.js", "rtc-direct.js", "chain.js", "solana.js", "pqtlsn_seat.wasm"];
+const CHECKED = ["worker.js", "rtc-direct.js", "wt.js", "chain.js", "solana.js", "pqtlsn_seat.wasm"];
 
 if (!argv.includes("--no-build")) execFileSync(join(here, "build.sh"), { stdio: "inherit" });
 

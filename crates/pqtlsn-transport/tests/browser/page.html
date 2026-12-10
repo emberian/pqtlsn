@@ -5,13 +5,18 @@
 import { dialDirect } from "/seat/rtc-direct.js";
 import { dialWss } from "/seat/wss.js";
 import { makeOffer, applyAnswer } from "/seat/rtc-ice.js";
+import { decodeRegistration } from "/seat/rtc-direct.js";
+import { dialWebTransport } from "/seat/wt.js";
 
 function hex(s) { return new Uint8Array(s.match(/../g).map((h) => parseInt(h, 16))); }
 
+// Dial the registration over `transport` ("webrtc-direct" or "webtransport").
+const dial = (regHex, transport) => transport === "webtransport" ? dialWebTransport(decodeRegistration(hex(regHex))) : dialDirect(hex(regHex));
+
 // Echo `n` bytes of a pattern and check they come back intact and in order.
-async function echo(regHex, n, wssUrl) {
+async function echo(regHex, n, wssUrl, transport) {
   const t0 = performance.now();
-  const t = wssUrl ? await dialWss(wssUrl) : await dialDirect(hex(regHex));
+  const t = wssUrl ? await dialWss(wssUrl) : await dial(regHex, transport);
   const opened = performance.now() - t0;
   const sent = new Uint8Array(n);
   for (let i = 0; i < n; i++) sent[i] = (i * 2654435761) >>> 24;
@@ -33,10 +38,10 @@ async function echo(regHex, n, wssUrl) {
 
 // Play the notary's side of a recorded session: send what it sent; before each later send, wait
 // for everything it had received by then.
-async function replay(regHex, traceText) {
+async function replay(regHex, traceText, transport) {
   const events = traceText.trim().split("\n").map((l) => { const [k, n] = l.split(" "); return [k, +n]; });
   const t0 = performance.now();
-  const t = await dialDirect(hex(regHex));
+  const t = await dial(regHex, transport);
   const opened = performance.now() - t0;
   let have = 0;
   let want = 0, wake = null;

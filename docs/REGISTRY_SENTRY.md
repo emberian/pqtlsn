@@ -16,8 +16,10 @@ The source is a parameter of the sentry. The one built is crates.io's per-versio
 **A reading** means: "a seat the sentry's creator listed, together with whoever proved the request, says
 crates.io sent these bytes for this GET at this `Date`."
 - crates.io is identified by its name and one of the server keys the creator pinned.
-- One reading is only as good as that one seat and that prover; together they can forge it.
-- A consumer that wants k independent seats asks for readings from k listed seats.
+- One reading is only as good as that one seat: its operator can run the prover too, and then forges alone. One
+  seat is one trust root.
+- A consumer that wants k independent seats asks for readings from k listed seats whose operators it believes are
+  different; the chain cannot tell.
 
 **Alarms.** Each alarm comes from two readings that both passed every check:
 
@@ -29,6 +31,16 @@ crates.io sent these bytes for this GET at this `Date`."
 
 An alarm proves "one of these two readings is false, or crates.io's record of this version changed". It never
 says which. So no money moves on an alarm.
+
+**An alarm is fail-closed, and one listed seat can raise it.** A listed seat whose operator also proves can record
+one reading that contradicts the first (another checksum, or another `created_at`), and the alarm stays on the
+artifact for good: nothing clears it, since nothing can say which reading lied. CI that refuses on any alarm is
+then halted on that artifact by one seat. That is the price of failing closed. A consumer that needs availability
+as well should:
+- treat an alarm as blocking only when readings from k listed seats it believes have different operators agree on
+  the changed value (count the seats behind each side of the alarm, not the alarms);
+- review an alarm raised by one seat by hand, and delist a seat whose reading no other seat backs;
+- pin seats it trusts for the first reading too, since the first reading is what every later one is compared with.
 
 **What it cannot say:**
 - **That a version disappeared.** A deleted crate's version answers `404`. sol-pqtlsn counts only a `200` whose
@@ -235,5 +247,8 @@ index, a mirror or the registry can rewrite.
 **A program** can pay on "crate X version Y was published at T with checksum C and is not yanked" by reading
 the same account.
 
-**A bounty** can pay whoever lands the first alarm on an artifact. It cannot slash a seat, since the chain
-cannot say which reading was false.
+**No bounty for alarms.** A reward for landing an alarm pays for a state that one listed seat and its own prover
+can manufacture at the cost of a session (the seat fee is paid to itself), and rewards timing an old contradiction
+for the most disruption. A sponsor who wants coverage pays for readings (a defined set of artifacts read at a
+defined rate), not for alarms, and expects an alarm to be manufactured whenever that pays. Nothing here can slash a
+seat, since the chain cannot say which reading was false.

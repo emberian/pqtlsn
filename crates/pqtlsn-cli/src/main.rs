@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod bridge;
+mod finish;
 mod prove;
 mod prover_daemon;
 mod public;
@@ -281,6 +282,11 @@ enum Commands {
         /// `--notary-direct-wait` seconds for the seat's data channel.
         #[arg(long, conflicts_with = "notary")]
         notary_direct: Option<std::net::SocketAddr>,
+        /// Beside `--notary-direct`, a WebTransport endpoint on this UDP `ip:port` (same ticket;
+        /// the registration grows to 120 or 132 bytes and carries its certificate hashes). A tab
+        /// whose browser has `serverCertificateHashes` dials it, others WebRTC Direct.
+        #[arg(long, requires = "notary_direct")]
+        notary_webtransport: Option<std::net::SocketAddr>,
         /// The address the seat reaches, if not the bound one (a forwarded or 1:1-NATed address).
         #[arg(long, requires = "notary_direct")]
         notary_direct_public: Option<std::net::SocketAddr>,
@@ -721,6 +727,9 @@ struct RequestOptions {
     /// The server's addresses, checked by the caller: the session dials these and never resolves
     /// the URL's host (`HttpsUrl::pin`). Empty: resolve it.
     server_addrs: Vec<std::net::SocketAddr>,
+    /// The seed of this prover's long-term ML-DSA-87 key, for a seat that serves listed provers
+    /// only (`limits.provers`, `limits.prover_accounts`); `None`: a fresh key for each session.
+    prover_seed: Option<[u8; 32]>,
 }
 
 /// Where the notary seats run.
@@ -732,7 +741,9 @@ enum Remote<'a> {
     Quorum(&'a pqtlsn_mpc::mesh::Roster),
 }
 
-/// `notarize-2pc --notary-direct`.
+/// How a browser tab seat reaches this prover (`notarize-2pc --notary-direct`, `prove
+/// --seat-direct`): WebRTC Direct always, and WebTransport and `wss://` beside it when asked for.
+/// The tab takes the first it can (`seat/web/page.js`); this prover takes the first link to open.
 struct DirectArgs {
     bind: std::net::SocketAddr,
     public: Option<std::net::SocketAddr>,
@@ -741,6 +752,21 @@ struct DirectArgs {
     /// The DTLS certificate to keep across runs, so the registration stays the same (a pool prover
     /// whose registration its seats hold): created there on first use. Default: a fresh one.
     cert_file: Option<std::path::PathBuf>,
+    /// A WebTransport endpoint on this UDP address (`pqtlsn_transport::wt`), its secret the DTLS
+    /// key: one ticket, and the registration carries its certificate hashes. Reached at
+    /// `public`'s address (if given) on this port.
+    webtransport: Option<std::net::SocketAddr>,
+    /// A `wss://` listener (`pqtlsn_transport::wss`) for a tab whose network blocks UDP.
+    wss: Option<WssArgs>,
+}
+
+/// `--seat-wss`: where to listen, the certificate (an ACME client's PEM files for the prover's IP
+/// address) and the pages that may dial it.
+struct WssArgs {
+    bind: std::net::SocketAddr,
+    fullchain: std::path::PathBuf,
+    privkey: std::path::PathBuf,
+    origins: Vec<String>,
 }
 
 /// The DTLS certificate kept in `path` (`cert <hex DER>` and `key <hex PKCS#8 DER>` lines,
@@ -793,18 +819,28 @@ fn write_private(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
 /// The registration a WebRTC Direct endpoint with the certificate kept at `cert_file` will have at
 /// `addr` (`--seat-direct-public`, else the bound address), without binding it: what a pool prover
 /// gives its tab seats ahead of any session.
-fn direct_registration(cert_file: &std::path::Path, addr: std::net::SocketAddr) -> Result<pqtlsn_transport::registration::Registration, String> {
+/// With `webtransport_port`, the registration also offers the WebTransport endpoint `prove
+/// --seat-webtransport` binds there with the same certificate file (its hashes now).
+fn direct_registration(
+    cert_file: &std::path::Path,
+    addr: std::net::SocketAddr,
+    webtransport_port: Option<u16>,
+) -> Result<pqtlsn_transport::registration::Registration, String> {
     let (cert, key) = direct_certificate(cert_file)?;
     let ticket = pqtlsn_transport::registration::ticket(&key);
+    let webtransport = webtransport_port.map(|port| pqtlsn_transport::wt::offer(&key, port)).transpose().map_err(|e| e.to_string())?;
     let certhash = pqtlsn_transport::rtc::certhash(&pqtlsn_transport::rtc::certificate_from_der(cert, key));
-    Ok(pqtlsn_transport::registration::Registration { addr, certhash, ticket })
+    Ok(pqtlsn_transport::registration::Registration { addr, certhash, ticket, webtransport })
 }
 
 /// Bind a WebRTC Direct endpoint, hand out its registration (a secret: its ticket is what admits a
 /// browser, `pqtlsn_transport::registration`), and take the first seat that opens a data channel
 /// to it; a dialer without the ticket never gets one. Nothing here claims a chain request, so the link is marked claimed at once
 /// (a chain-ordered prover's request names its one seat; the seat admits only that request).
-fn accept_direct(d: &DirectArgs) -> Result<(pqtlsn_transport::rtc::DirectEndpoint, Box<dyn pqtlsn_mpc::net::Link>), String> {
+///
+/// Every endpoint shares one admission (the bounds are per prover, not per transport). Returns
+/// the endpoints, which carry the link and must live as long as the session, and the link.
+fn accept_direct(d: &DirectArgs) -> Result<(Box<dyn std::any::Any>, Box<dyn pqtlsn_mpc::net::Link>), String> {
     use pqtlsn_transport::admission::{Admission, Bounds};
     use pqtlsn_transport::rtc::{generate_certificate, DirectConfig, DirectEndpoint};
     let cert = match &d.cert_file {
@@ -814,17 +850,64 @@ fn accept_direct(d: &DirectArgs) -> Result<(pqtlsn_transport::rtc::DirectEndpoin
         }
         None => generate_certificate(),
     };
-    let ep = DirectEndpoint::bind(DirectConfig { bind: d.bind, public: d.public, cert, admission: Admission::new(Bounds::default()) })
-        .map_err(|e| format!("--notary-direct {}: {e}", d.bind))?;
-    let reg = hex::encode(ep.registration().encode());
-    eprintln!("registration {reg} (WebRTC Direct at {}); waiting for the seat", ep.registration().addr);
+    let admission = Admission::new(Bounds::default());
+    let secret = cert.private_key.clone();
+    let ep = DirectEndpoint::bind(DirectConfig { bind: d.bind, public: d.public, cert, admission: admission.clone() })
+        .map_err(|e| format!("WebRTC Direct {}: {e}", d.bind))?;
+    let mut reg = ep.registration();
+    let wt = match d.webtransport {
+        Some(bind) => {
+            let public = d.public.map(|p| std::net::SocketAddr::new(p.ip(), bind.port()));
+            let wt = pqtlsn_transport::wt::WtEndpoint::bind(pqtlsn_transport::wt::WtConfig { bind, public, secret, admission: admission.clone() })
+                .map_err(|e| format!("WebTransport {bind}: {e}"))?;
+            reg.webtransport = Some(wt.offer().map_err(|e| e.to_string())?);
+            eprintln!("WebTransport at {}", wt.addr());
+            Some(wt)
+        }
+        None => None,
+    };
+    let wss = match &d.wss {
+        Some(w) => {
+            let (chain, key) = pqtlsn_transport::wss::load_pem(&w.fullchain, &w.privkey).map_err(|e| format!("--seat-wss certificate: {e}"))?;
+            let origins =
+                if w.origins.is_empty() { pqtlsn_transport::wss::Origins::Any } else { pqtlsn_transport::wss::Origins::Only(w.origins.clone()) };
+            let l = pqtlsn_transport::wss::WssListener::bind(pqtlsn_transport::wss::WssConfig {
+                bind: w.bind,
+                chain,
+                key,
+                admission: admission.clone(),
+                origins,
+            })
+            .map_err(|e| format!("wss {}: {e}", w.bind))?;
+            eprintln!("wss listening at {}", l.local_addr());
+            Some(l)
+        }
+        None => None,
+    };
+    let text = hex::encode(reg.encode());
+    eprintln!("registration {text} (WebRTC Direct at {}); waiting for the seat", reg.addr);
     if let Some(path) = &d.registration_out {
-        write_private(path, format!("{reg}\n").as_bytes())?;
+        write_private(path, format!("{text}\n").as_bytes())?;
     }
-    let a = ep.accept(d.wait).ok_or_else(|| format!("no seat opened a data channel in {} s", d.wait.as_secs()))?;
-    eprintln!("seat connected from {}", a.peer);
+    let until = std::time::Instant::now() + d.wait;
+    let step = Duration::from_millis(50);
+    let (a, how) = loop {
+        if let Some(a) = ep.accept(step) {
+            break (a, "WebRTC Direct");
+        }
+        if let Some(a) = wt.as_ref().and_then(|w| w.accept(step)) {
+            break (a, "WebTransport");
+        }
+        if let Some(a) = wss.as_ref().and_then(|w| w.accept(step)) {
+            break (a, "wss");
+        }
+        if std::time::Instant::now() >= until {
+            return Err(format!("no seat connected in {} s", d.wait.as_secs()));
+        }
+    };
+    eprintln!("seat connected from {} over {how}", a.peer);
     a.permit.claimed(std::time::Instant::now()).map_err(|e| format!("admission: {e:?}"))?;
-    Ok((ep, a.link))
+    Ok((Box::new((ep, wt, wss)), a.link))
 }
 
 /// A TCP connection to a seat at `addr` (`host:port`), each address tried for at most 30 s.
@@ -952,7 +1035,11 @@ fn notarize(
         }
         Remote::Pair(addr) => {
             let link = connect_seat(addr)?;
-            let mut s = pqtlsn_mpc::remote::connect_prover(cfg, policy, link).map_err(|e| e.to_string())?;
+            let mut s = match options.prover_seed {
+                Some(seed) => pqtlsn_mpc::remote::connect_prover_as(cfg, policy, link, pqtlsn_crypto::mldsa::SigningKey::from_seed(&seed)),
+                None => pqtlsn_mpc::remote::connect_prover(cfg, policy, link),
+            }
+            .map_err(|e| e.to_string())?;
             s.parties[0].party.net.set_idle(Some(seat_idle(sol)));
             s.prepare().map_err(|e| e.to_string())?;
             s
@@ -961,7 +1048,11 @@ fn notarize(
             let (endpoint, link) = accept_direct(direct)?;
             // The endpoint's driver carries the link: it lives as long as the session.
             _direct_endpoint = Some(endpoint);
-            let mut s = pqtlsn_mpc::remote::connect_prover_link(cfg, policy, link).map_err(|e| e.to_string())?;
+            let mut s = match options.prover_seed {
+                Some(seed) => pqtlsn_mpc::remote::connect_prover_link_as(cfg, policy, link, pqtlsn_crypto::mldsa::SigningKey::from_seed(&seed)),
+                None => pqtlsn_mpc::remote::connect_prover_link(cfg, policy, link),
+            }
+            .map_err(|e| e.to_string())?;
             s.parties[0].party.net.set_idle(Some(seat_idle(sol)));
             s.prepare().map_err(|e| e.to_string())?;
             s
@@ -1103,7 +1194,8 @@ fn read_seed(path: &str) -> Result<[u8; 32], String> {
 ///   "max_sessions": 8, "memory_budget_mb": 6000,
 ///   "deadlines_s": { "hello": 20, "phase": 60, "idle": 60 },
 ///   "limits": { "max_request_len": 16383, "puzzle_bits": 18, "provers": null, "split_hybrid": false,
-///               "proved_tail": false, "prover_tail": false, "hold_connection_port": null },
+///               "proved_tail": false, "prover_tail": false, "hold_connection_port": null,
+///               "prover_accounts": null, "per_prover": { "sessions": 20, "failures": 3, "window_s": 3600 } },
 ///   "chain": { "rpc": ["127.0.0.1:8899", "https://rpc.example.org"], "program": "<base58>",
 ///              "genesis": "<base58>", "poll_ms": 500, "timeout_s": 300, "min_seat_fee": 0 },
 ///   "log": "-" }
@@ -1124,7 +1216,15 @@ fn read_seed(path: &str) -> Result<[u8; 32], String> {
 ///
 /// `identity` is `{ "seed_file": PATH }` instead to keep the key in this process. `servers` null
 /// serves any name; `roots` is `"mozilla"` or a list of DER certificate files; `provers` is null or
-/// a list of hex SHA3-256 digests of prover ML-DSA-87 keys; `log` is `"-"` (stderr) or a file.
+/// a list of hex SHA3-256 digests of prover ML-DSA-87 keys; `prover_accounts` is null or an object
+/// from such a digest to the Solana address (base58) that prover claims with, and then a
+/// chain-ordered session is served only to a listed key for a request its address claimed
+/// (`NotaryLimits::prover_accounts`); `per_prover` bounds each prover key's sessions and failed
+/// sessions per window (`ProverBudget`); `log` is `"-"` (stderr) or a file. `chain.settle_cmd`
+/// (optional) settles what this seat is owed: every `chain.settle_poll_s` (default 60) it runs for
+/// each request this seat released that may settle, with `PQTLSN_SOL_REQUEST` set (e.g.
+/// `pqtlsn-sol settle ...`), and moves a request's release file to `release_dir/settled/` once
+/// nothing more is owed (`crate::finish::seat_settler`).
 fn notary_daemon(path: &str) -> Result<(), String> {
     use pqtlsn_mpc::daemon::{run, Admission, DaemonConfig, Deadlines};
     use pqtlsn_mpc::remote::{NotaryConfig, NotaryLimits};
@@ -1204,8 +1304,39 @@ fn notary_daemon(path: &str) -> Result<(), String> {
                 .collect::<Result<_, _>>()?,
         ),
     };
+    let prover_accounts = match l.get("prover_accounts") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(v) => Some(
+            v.as_object()
+                .ok_or_else(|| bad("limits.prover_accounts (prover key digest -> Solana address)"))?
+                .iter()
+                .map(|(k, a)| {
+                    let digest = hex::decode(k)
+                        .ok()
+                        .and_then(|b| <[u8; 32]>::try_from(b).ok())
+                        .ok_or_else(|| bad("limits.prover_accounts: a key is a hex SHA3-256 digest"))?;
+                    Ok((digest, b58_32("limits.prover_accounts", a.as_str().ok_or_else(|| bad("limits.prover_accounts: an address"))?)?))
+                })
+                .collect::<Result<_, String>>()?,
+        ),
+    };
+    let per_prover = match l.get("per_prover") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(p) => {
+            let n = |k: &str, d: u64| num(p, k, d).and_then(|v| u32::try_from(v).map_err(|_| bad("limits.per_prover")));
+            let budget = pqtlsn_mpc::remote::ProverBudget {
+                sessions: n("sessions", u64::from(u32::MAX))?,
+                failures: n("failures", u64::from(u32::MAX))?,
+                window: Duration::from_secs(num(p, "window_s", 3600)?),
+            };
+            Some((budget, Arc::new(pqtlsn_mpc::remote::ProverLedger::default())))
+        }
+    };
+    let mut settler: Option<(Arc<dyn pqtlsn_mpc::chain::ChainView>, std::path::PathBuf, [u8; 32], String, Duration)> = None;
     let limits = NotaryLimits {
         max_request_len: num(&l, "max_request_len", NotaryLimits::default().max_request_len as u64)? as usize,
+        prover_accounts,
+        per_prover,
         puzzle_bits: u8::try_from(num(&l, "puzzle_bits", 0)?).map_err(|_| bad("limits.puzzle_bits"))?,
         split_hybrid: l.get("split_hybrid").and_then(serde_json::Value::as_bool).unwrap_or(false),
         proved_tail: l.get("proved_tail").and_then(serde_json::Value::as_bool).unwrap_or(false),
@@ -1242,12 +1373,17 @@ fn notary_daemon(path: &str) -> Result<(), String> {
                 let release_cmd = str_of(ch, "release_cmd").ok_or_else(|| bad("chain.release_cmd (the seat posts its own release)"))?;
                 let releaser =
                     pqtlsn_mpc::sol::FileReleaser::new(dir.clone().into(), release_cmd).map_err(|e| format!("chain.release_dir {dir}: {e}"))?;
+                let view: Arc<dyn pqtlsn_mpc::chain::ChainView> = Arc::new(view);
+                let owner = b58_32("chain.owner", &str_of(ch, "owner").ok_or_else(|| bad("chain.owner (the Solana key owning this seat)"))?)?;
+                if let Some(cmd) = str_of(ch, "settle_cmd") {
+                    settler = Some((view.clone(), dir.clone().into(), owner, cmd, Duration::from_secs(num(ch, "settle_poll_s", 60)?.max(1))));
+                }
                 Some(pqtlsn_mpc::chain::ChainSeat {
-                    view: Arc::new(view),
+                    view,
                     poll: Duration::from_millis(num(ch, "poll_ms", 500)?),
                     timeout: Duration::from_secs(num(ch, "timeout_s", 300)?),
                     releaser: Some(Arc::new(releaser)),
-                    owner: b58_32("chain.owner", &str_of(ch, "owner").ok_or_else(|| bad("chain.owner (the Solana key owning this seat)"))?)?,
+                    owner,
                     min_seat_fee: num(ch, "min_seat_fee", 0)?,
                 })
             }
@@ -1295,6 +1431,13 @@ fn notary_daemon(path: &str) -> Result<(), String> {
             ("key_sha3", hex::encode(pqtlsn_crypto::keccak::sha3_256(&notary.public_key())).into()),
         ],
     ));
+    if let Some((view, dir, owner, cmd, poll)) = settler {
+        let log = log.clone();
+        std::thread::Builder::new()
+            .name("settler".into())
+            .spawn(move || finish::seat_settler(&*view, &dir, &owner, &cmd, poll, &*log))
+            .map_err(|e| format!("the settler thread: {e}"))?;
+    }
     let quorum = str_of(&c, "roster_file").map(|f| read_roster(&f)).transpose()?.map(pqtlsn_mpc::mesh::QuorumSeat::new);
     run(listener, notary, DaemonConfig { admission, deadlines, quorum }, log).map_err(|e| e.to_string())
 }
@@ -1471,6 +1614,7 @@ fn main() {
             split_hybrid,
             notary,
             notary_direct,
+            notary_webtransport,
             notary_direct_public,
             registration_out,
             notary_direct_wait,
@@ -1496,6 +1640,8 @@ fn main() {
                 registration_out,
                 wait: Duration::from_secs(notary_direct_wait),
                 cert_file: None,
+                webtransport: notary_webtransport,
+                wss: None,
             });
             let data = match data.as_deref().map(std::fs::read).transpose() {
                 Ok(d) => d,
@@ -1520,7 +1666,16 @@ fn main() {
                     (None, Some(d)) => Remote::Direct(d),
                     (None, None) => Remote::InProcess,
                 },
-                &RequestOptions { data, notary_holds_connection, proved_tail, redact_body, prover_tail, roots: Vec::new(), server_addrs: Vec::new() },
+                &RequestOptions {
+                    data,
+                    notary_holds_connection,
+                    proved_tail,
+                    redact_body,
+                    prover_tail,
+                    roots: Vec::new(),
+                    server_addrs: Vec::new(),
+                    prover_seed: None,
+                },
                 &out,
                 sol.as_ref(),
             )

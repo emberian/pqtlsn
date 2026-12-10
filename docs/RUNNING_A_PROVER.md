@@ -25,8 +25,10 @@ pqtlsn prove --rpc https://rpc.example.org --program <program id> --keypair me.j
 It creates the request (`--request <address>` answers one already created), runs the session with the seat,
 writes the response's records to the chain and seals them, waits for the seat's release, opens the response
 on-chain, prints the answer as JSON on standard output, then settles (the seat is paid; with no `--seat-token`
-the seat owner's associated token account) and closes the buffer and the request, which returns their rent.
-`--no-settle` stops after the answer. Progress, and every transaction `pqtlsn-sol` lands, go to standard error.
+the seat owner's associated token account) and closes the buffer and, for a request it created, the request,
+which returns their rent. A request that may not settle yet (released but unopened, committed but unreleased)
+is reported with `settles_after_slot`: settle it then with `pqtlsn-sol settle --request`, or leave it to a
+prover daemon or the seat's daemon. Nobody else is paid to. `--no-settle` stops after the answer. Progress, and every transaction `pqtlsn-sol` lands, go to standard error.
 The session's files and the off-chain receipt are kept in `--work` (default `pqtlsn-prove-<request>`).
 
 **The response becomes public.** When the seat releases, the key and every ciphertext byte are on-chain:
@@ -78,27 +80,35 @@ make the bridge do is at the top of `crates/pqtlsn-cli/src/bridge.rs`. In short:
 ## `pqtlsn prover-daemon`: serving pool requests
 
 A pool request (mode B) is created by someone who cannot run a prover, such as a program asking by CPI. It
-offers a prover fee, paid when the server's answer is opened. The daemon lists the program's open pool
-requests, keeps those it is willing and able to serve, claims the one paying most with `pqtlsn-sol claim`,
-answers it with `pqtlsn prove --request`, and repeats. Configuration (all fields: the top of
+offers a prover fee, paid when the server's answer is opened (only when every query matched, if the requester
+chose `PAY_ON_MATCH`). The daemon first finishes the requests it claimed (opens a released response, settles
+once the program takes it, closes its buffers, the orphan of a lapsed claim included), then lists the program's
+pool requests that are open or whose claim lapsed with nothing sealed, keeps those it is willing and able to
+serve, claims the one paying most with `pqtlsn-sol claim` (a claim on a lapsed request reopens it in the same
+instruction), answers it with `pqtlsn prove --request`, and repeats. Configuration (all fields: the top of
 `crates/pqtlsn-cli/src/prover_daemon.rs`):
 
 ```json
 { "rpc": ["https://rpc-a.example.org", "https://rpc-b.example.net"], "program": "<program id>",
   "keypair": "/var/lib/pqtlsn-prover/prover.json",
-  "min_prover_fee": 1000000000, "servers": ["api.kraken.com"],
+  "min_prover_fee": 1000000000, "min_prover_fee_on_match": 1500000000, "servers": ["api.kraken.com"],
   "seats": { "<seat account>": "seat.example.org:47910", "<another seat>": "direct" },
   "direct": { "bind": "0.0.0.0:47920", "public": null, "cert": "/var/lib/pqtlsn-prover/direct.cert" },
-  "poll_s": 10, "timeout_s": 300, "work": "/var/lib/pqtlsn-prover", "log": "/var/log/pqtlsn-prover.log" }
+  "poll_s": 10, "timeout_s": 300, "retry_s": 60, "max_attempts": 3, "forget_s": 3600,
+  "prover_key": null, "work": "/var/lib/pqtlsn-prover", "log": "/var/log/pqtlsn-prover.log" }
 ```
 
-**What it serves.** An OPEN pool request before its deadline that names this prover or none, offers at
-least `min_prover_fee`, asks a server in `servers` (`null` for any) whose name resolves to public addresses
+**What it serves.** A pool request before its deadline, OPEN or with a claim that lapsed unsealed, that names
+this prover or none, offers at least `min_prover_fee` (or `min_prover_fee_on_match` if it pays its prover only
+when every query matched: the prover then carries the server's errors), asks a server in `servers` (`null` for any) whose name resolves to public addresses
 only (the requester chose it; `prove --public-server` then dials the addresses checked, never the name
 again), has a template that is exactly the
 plain GET of its URL, and names a seat in `seats`. The listing comes from the first RPC endpoint and only
 says where to look; every request is read back through all the endpoints, which must agree, before the
-daemon claims it. A request it has claimed or tried is never tried again.
+daemon claims it. A request it failed on (its `prove` failed, or another prover won the claim) is tried again
+after `retry_s`, at most `max_attempts` times for its own failures, and forgotten `forget_s` after the last
+try or once its deadline passed. `prover_key` (a 32-byte hex seed file) makes its ML-DSA-87 key long-term, for
+seats that serve listed provers only (RUNNING_A_SEAT.md); by default each session has a fresh one.
 
 **What it exposes.** With TCP seats only, nothing: it dials out to the RPC endpoints, the seats and the
 servers. With a seat reached `"direct"` (a browser tab), one UDP port while a session it has claimed runs,

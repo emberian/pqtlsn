@@ -4,6 +4,8 @@
 //   node tests/browser/bench.mjs replay <dir> [rtt_ms...]   # notary.trace in the browser,
 //                                                           # prover.trace natively, per RTT
 // Env: BROWSERS=chromium,firefox,webkit  RATE_MBIT=100  BIN=<transport_bench path>
+//      TRANSPORT=webtransport (echo, replay: the endpoint also offers WebTransport and the page
+//      dials it, seat/web/wt.js; no emulator)
 // Every server process this starts is a child that exits when its stdin closes; the static file
 // server and the browsers are closed before exit.
 import { chromium, firefox, webkit } from "/Users/ember/tools/playwright/node_modules/playwright/index.mjs";
@@ -24,6 +26,7 @@ const files = {
   "/seat/rtc-direct.js": [join(repo, "seat/web/rtc-direct.js"), "text/javascript"],
   "/seat/wss.js": [join(repo, "seat/web/wss.js"), "text/javascript"],
   "/seat/rtc-ice.js": [join(repo, "seat/web/rtc-ice.js"), "text/javascript"],
+  "/seat/wt.js": [join(repo, "seat/web/wt.js"), "text/javascript"],
 };
 const http = createServer((req, res) => {
   const f = files[req.url];
@@ -60,6 +63,8 @@ function server(args) {
 }
 
 const launchers = { chromium, firefox, webkit };
+const transport = process.env.TRANSPORT || "webrtc-direct";
+const wtArgs = transport === "webtransport" ? ["--webtransport", process.env.WT_PORT || "0"] : [];
 const wanted = (process.env.BROWSERS || "chromium,firefox,webkit").split(",");
 const out = [];
 // wss mode: the server's certificate is generated per run; its SPKI hash is the only thing the
@@ -108,9 +113,9 @@ for (const name of wanted) {
       const r = await page.evaluate(([url]) => window.bench.echo(null, 1 << 20, url), [wssServer.extra.wss]);
       out.push({ browser: name, mode, url: wssServer.extra.wss, ...r });
     } else if (mode === "echo") {
-      const s = server(["echo", ...(process.env.BIND ? ["--bind", process.env.BIND] : [])]);
+      const s = server(["echo", ...(process.env.BIND ? ["--bind", process.env.BIND] : []), ...wtArgs]);
       const reg = await s.reg;
-      const r = await page.evaluate(([reg]) => window.bench.echo(reg, 1 << 20), [reg]);
+      const r = await page.evaluate(([reg, n, tr]) => window.bench.echo(reg, n, null, tr), [reg, Number(process.env.ECHO_BYTES || 1 << 20), transport]);
       out.push({ browser: name, mode, reg_bytes: reg.length / 2, ...r });
       await s.stop();
     } else {
@@ -121,9 +126,10 @@ for (const name of wanted) {
         if (rtt > 0) args.push("--delay-ms", String(rtt / 2));
         if (process.env.RATE_MBIT) args.push("--rate-mbit", process.env.RATE_MBIT);
         if (process.env.QUEUE_KB) args.push("--queue-kb", process.env.QUEUE_KB);
+        args.push(...wtArgs);
         const s = server(args);
         const reg = await s.reg;
-        const r = await page.evaluate(([reg, tr]) => window.bench.replay(reg, tr), [reg, notary]);
+        const r = await page.evaluate(([reg, tr, how]) => window.bench.replay(reg, tr, how), [reg, notary, transport]);
         const prover = await s.nextResult();
         out.push({ browser: name, rtt_ms: rtt, rate_mbit: Number(process.env.RATE_MBIT || 0), browser_side: r, prover_side: prover });
         await s.stop();

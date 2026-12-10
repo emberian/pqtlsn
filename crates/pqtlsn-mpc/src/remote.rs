@@ -180,6 +180,15 @@ const REFUSALS: &[(&[u8], &str)] = &[
     (b"request not open", "the request account is not claimed by a submitter before its deadline for this engine, on the chain the notary watches"),
     (b"not the request's seat", "the request's seat does not hold this notary's Jorts key and owner, or the notary holds no Jorts key"),
     (b"seat fee too low", "the request's seat fee is below the least this notary works for"),
+    (
+        b"prover not the request's submitter",
+        "the notary serves this prover's key only for requests claimed by the Solana key its operator listed with it",
+    ),
+    (b"prover over its session rate", "the notary has run as many sessions for this prover's key as it allows in its window"),
+    (
+        b"prover over its failure budget",
+        "too many of this prover's sessions at the notary ended without a release; refused until they leave the window",
+    ),
 ];
 
 /// The reason for a refusal `verdict` ([`REFUSALS`]).
@@ -587,6 +596,17 @@ pub struct NotaryLimits {
     /// If set, serve only provers whose ML-DSA-87 key has one of these SHA3-256 digests. The
     /// sealed link then proves possession of the key before any OT or preprocessing.
     pub provers: Option<Vec<[u8; 32]>>,
+    /// If set, serve a chain-ordered session only to a prover listed here, and only for a request
+    /// whose submitter is the Solana key listed with it: pairs of the SHA3-256 digest of a prover's
+    /// ML-DSA-87 key (which the hello proves) and the Solana key it claims requests with (which
+    /// the request account names). A request that names its prover can only have been claimed by
+    /// that prover (the program refuses any other claim), so the seat then works for it only with
+    /// the ML-DSA key its operator knows to be that prover's. The hello does not prove the Solana
+    /// key: the binding is the operator's, made when it admits a prover it knows. Default: none.
+    pub prover_accounts: Option<Vec<([u8; 32], [u8; 32])>>,
+    /// Bound what one prover key may cost this seat ([`ProverBudget`]), with the ledger the
+    /// daemon's sessions share. Default: none.
+    pub per_prover: Option<(ProverBudget, Arc<ProverLedger>)>,
     /// Least bucketing parameter `rho` the notary runs the authenticated engine at. Default 40.
     pub min_rho: u32,
     /// Serve the split-hybrid key exchange ([`crate::split_hybrid`]): the prover then holds the
@@ -634,6 +654,74 @@ impl Upstream {
     }
 }
 
+/// What one prover key may cost a seat (review 2.2). A prover that runs a session and never seals
+/// leaves the seat's work unpaid, and the chain cannot say whose fault an unsealed session was (the
+/// prover's walk, the seat's silence, the network), so no fee is attached to an attempt; the
+/// operator bounds attempts per key instead. A key is free to make: without
+/// [`NotaryLimits::prover_accounts`] or [`NotaryLimits::provers`] these bound one key, and the hello
+/// puzzle ([`NotaryLimits::puzzle_bits`]) is what bounds many.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProverBudget {
+    /// Sessions one key may start per `window`.
+    pub sessions: u32,
+    /// Sessions of one key that ended without this seat's release, per `window`: past it the key's
+    /// hellos are refused until the oldest leaves the window.
+    pub failures: u32,
+    pub window: Duration,
+}
+
+/// The sessions each prover key started within its [`ProverBudget`]'s window, and how each ended
+/// (`None` while it runs, then whether this seat released).
+#[derive(Debug, Default)]
+pub struct ProverLedger {
+    seen: std::sync::Mutex<std::collections::HashMap<[u8; 32], Vec<(Instant, Option<bool>)>>>,
+}
+
+impl ProverLedger {
+    /// Start one more session of the prover key with digest `key` at `now` under `b`, or the
+    /// verdict refusing it. A session admitted here is recorded as failed unless
+    /// [`ProverLedger::finish`] says it released.
+    pub fn admit(&self, key: [u8; 32], b: &ProverBudget, now: Instant) -> std::result::Result<(), &'static [u8]> {
+        let mut seen = self.seen.lock().map_err(|_| &b"busy"[..])?;
+        seen.retain(|_, v| {
+            v.retain(|(t, _)| now.saturating_duration_since(*t) < b.window);
+            !v.is_empty()
+        });
+        let v = seen.entry(key).or_default();
+        if v.iter().filter(|(_, o)| *o == Some(false)).count() >= b.failures as usize {
+            return Err(b"prover over its failure budget");
+        }
+        if v.len() >= b.sessions as usize {
+            return Err(b"prover over its session rate");
+        }
+        v.push((now, None));
+        Ok(())
+    }
+
+    /// The session of `key` admitted at `started` ended: with this seat's release or not.
+    pub fn finish(&self, key: [u8; 32], started: Instant, released: bool) {
+        if let Ok(mut seen) = self.seen.lock() {
+            if let Some(e) = seen.get_mut(&key).and_then(|v| v.iter_mut().find(|(t, o)| *t == started && o.is_none())) {
+                e.1 = Some(released);
+            }
+        }
+    }
+}
+
+/// A session counted in a [`ProverLedger`]: failed unless marked released before it drops.
+struct LedgerEntry<'a> {
+    ledger: &'a ProverLedger,
+    key: [u8; 32],
+    started: Instant,
+    released: bool,
+}
+
+impl Drop for LedgerEntry<'_> {
+    fn drop(&mut self) {
+        self.ledger.finish(self.key, self.started, self.released);
+    }
+}
+
 /// The most puzzle bits a prover agrees to solve (about 2^24 SHA3-256 evaluations, a few seconds).
 pub const MAX_PUZZLE_BITS: u8 = 24;
 
@@ -643,6 +731,8 @@ impl Default for NotaryLimits {
             max_request_len: (1 << 14) - 1,
             allow_unsealed: false,
             provers: None,
+            prover_accounts: None,
+            per_prover: None,
             min_rho: crate::triple::RHO,
             split_hybrid: false,
             puzzle_bits: 0,
@@ -714,9 +804,22 @@ pub(crate) fn check_hello(
 /// RPC calls): under chain-ordered release the session's request account is claimed and before
 /// its deadline, on the chain this seat watches, before anything is allocated (A5).
 pub(crate) fn check_chain(notary: &NotaryConfig, cfg: &Config) -> std::result::Result<(), &'static [u8]> {
+    check_chain_for(notary, cfg, None)
+}
+
+/// [`check_chain`] for the prover whose ML-DSA-87 key has digest `prover`: under
+/// [`NotaryLimits::prover_accounts`] the request's submitter must be the Solana key listed with
+/// it.
+pub(crate) fn check_chain_for(notary: &NotaryConfig, cfg: &Config, prover: Option<&[u8; 32]>) -> std::result::Result<(), &'static [u8]> {
     if cfg.release == crate::quorum::ReleaseOrder::ChainOrdered {
         let chain = notary.limits.chain.as_ref().ok_or(&b"chain order not served"[..])?;
         let reg = crate::chain::check_registered(&*chain.view, &cfg.context).map_err(|_| &b"request not open"[..])?;
+        if let Some(accounts) = &notary.limits.prover_accounts {
+            let prover = prover.ok_or(&b"prover not served"[..])?;
+            if !accounts.iter().any(|(k, sol)| k == prover && *sol == reg.submitter) {
+                return Err(b"prover not the request's submitter");
+            }
+        }
         // The requester's policy: how the request may be sent (joint, a proved tail, a prover-held
         // tail), by the rule the program applies at Commit.
         if !reg.allows(cfg) {
@@ -830,10 +933,22 @@ fn serve_notary_on(
         refuse(&mut stream, b"puzzle unsolved");
         return Err(MpcError::Refused(refusal_reason(b"puzzle unsolved")));
     }
-    if let Err(verdict) = check_chain(notary, &cfg) {
+    let prover_digest = pqtlsn_crypto::keccak::sha3_256(&prover_key);
+    if let Err(verdict) = check_chain_for(notary, &cfg, Some(&prover_digest)) {
         refuse(&mut stream, verdict);
         return Err(MpcError::Refused(refusal_reason(verdict)));
     }
+    let mut counted = match &notary.limits.per_prover {
+        None => None,
+        Some((budget, ledger)) => {
+            let started = Instant::now();
+            if let Err(verdict) = ledger.admit(prover_digest, budget, started) {
+                refuse(&mut stream, verdict);
+                return Err(MpcError::Refused(refusal_reason(verdict)));
+            }
+            Some(LedgerEntry { ledger, key: prover_digest, started, released: false })
+        }
+    };
     let _admitted = match admission {
         None => None,
         Some(a) => match a.admit(crate::daemon::session_memory(&cfg)) {
@@ -855,6 +970,9 @@ fn serve_notary_on(
     let upstream = notary.limits.hold_connection.as_ref().map(|u| u.address(&server_name));
     let mut relay = |sp: &mut SessionParty| open_relay(sp, upstream.as_deref(), addresses);
     let phases = seat_loop(&mut sp, &stats, deadlines, &mut hook, &mut relay)?;
+    if let Some(c) = counted.as_mut() {
+        c.released = phases.iter().any(|p| p.name == "release");
+    }
     Ok(NotaryReport { cfg, phases, signed: sp.signed_statement().map(<[u8]>::to_vec) })
 }
 
@@ -955,6 +1073,72 @@ pub(crate) fn seat_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review 2.2: one prover key's sessions are bounded per window, and so are those that ended
+    /// without this seat's release; a failure leaves the window with time, and other keys are
+    /// counted apart.
+    #[test]
+    fn a_prover_key_is_held_to_its_session_rate_and_failure_budget() {
+        let b = ProverBudget { sessions: 3, failures: 2, window: Duration::from_secs(60) };
+        let l = ProverLedger::default();
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let (k, other) = ([1; 32], [2; 32]);
+        // Two sessions that never released, one that did.
+        l.admit(k, &b, at(0)).unwrap();
+        l.finish(k, at(0), false);
+        l.admit(k, &b, at(1)).unwrap();
+        l.finish(k, at(1), true);
+        assert_eq!(l.admit(k, &b, at(2)), Ok(()));
+        // Running counts toward the rate; three in the window.
+        assert_eq!(l.admit(k, &b, at(3)), Err(&b"prover over its session rate"[..]));
+        l.finish(k, at(2), false);
+        assert_eq!(l.admit(k, &b, at(4)), Err(&b"prover over its failure budget"[..]));
+        assert_eq!(l.admit(other, &b, at(4)), Ok(()), "another key is counted apart");
+        // The first failure leaves the window: one failure, two sessions in it.
+        assert_eq!(l.admit(k, &b, at(60)), Ok(()));
+        // An entry dropped without a release counts as a failure.
+        {
+            let _e = LedgerEntry { ledger: &l, key: other, started: at(4), released: false };
+        }
+        let one = ProverBudget { failures: 1, ..b };
+        assert_eq!(l.admit(other, &one, at(5)), Err(&b"prover over its failure budget"[..]));
+    }
+
+    /// Item 6: under `prover_accounts` a chain-ordered session is served only to a listed prover
+    /// key, and only for a request whose submitter (the named prover, when the request names one)
+    /// is the Solana key its operator listed with it.
+    #[test]
+    fn a_listed_prover_is_served_only_for_the_requests_it_claimed() {
+        let fake = Arc::new(crate::chain::FakeChain::default());
+        let (mine, theirs) = ([5u8; 32], [6u8; 32]);
+        fake.register([9; 32], mine, 1_000, [0; 32]);
+        fake.register([8; 32], theirs, 1_000, [0; 32]);
+        let seat = crate::chain::ChainSeat {
+            view: fake.clone(),
+            poll: Duration::from_millis(10),
+            timeout: Duration::from_millis(10),
+            releaser: None,
+            owner: [0; 32],
+            min_seat_fee: 0,
+        };
+        let key = [7u8; 32];
+        let notary = served(NotaryLimits { chain: Some(seat), prover_accounts: Some(vec![(key, mine)]), ..NotaryLimits::default() });
+        let mut cfg = Config::new(NamedGroup::X25519MlKem768, CipherSuite::ChaCha20Poly1305Sha256, Mode::TwoParty);
+        cfg.release = crate::quorum::ReleaseOrder::ChainOrdered;
+        let check = |context: [u8; 32], prover: Option<&[u8; 32]>| {
+            let mut c = cfg;
+            c.context = context;
+            check_chain_for(&notary, &c, prover)
+        };
+        let not_submitter: &[u8] = b"prover not the request's submitter";
+        assert_eq!(check([8; 32], Some(&key)), Err(not_submitter), "another key's claim");
+        assert_eq!(check([9; 32], Some(&[3; 32])), Err(not_submitter), "an unlisted prover key");
+        assert_eq!(check([9; 32], None), Err(&b"prover not served"[..]), "no prover key (the mesh path)");
+        // Its own claim passes this check (and meets the next: the seat holds no Jorts key here).
+        assert_ne!(check([9; 32], Some(&key)), Err(not_submitter));
+        assert!(REFUSALS.iter().any(|(v, _)| *v == not_submitter));
+    }
 
     /// Review K9 (Kimi, product path): the seat reads the chain for a hello only once the prover
     /// has signed the session id and solved the puzzle; a hello with a bad signature, past every

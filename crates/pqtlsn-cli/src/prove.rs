@@ -43,6 +43,12 @@ pub(crate) struct ProveArgs {
     /// The `pqtlsn-sol` binary; default: the one beside this binary, else `pqtlsn-sol` on `PATH`.
     #[arg(long)]
     sol_client: Option<PathBuf>,
+    /// A file holding the hex seed of this prover's long-term ML-DSA-87 key, which its hello to the
+    /// seat proves: for a seat that serves listed provers only (its `limits.provers` or
+    /// `limits.prover_accounts`; give its operator `pqtlsn notary-key --seed-file FILE`'s
+    /// `sha3-256`). Default: a fresh key for each session.
+    #[arg(long)]
+    prover_key: Option<PathBuf>,
 
     /// The URL the session fetches (`https://` only), with these headers.
     #[arg(long)]
@@ -135,6 +141,27 @@ pub(crate) struct ProveArgs {
     /// Where `--seat-direct` writes its registration (hex, one line).
     #[arg(long, requires = "seat_direct")]
     registration_out: Option<PathBuf>,
+    /// Beside `--seat-direct`, a WebTransport endpoint on this UDP `ip:port`: same ticket, its
+    /// certificate hashes in the registration (120 or 132 bytes). A tab whose browser has
+    /// `serverCertificateHashes` dials it (QUIC carries the seat's upload at TCP-like rates),
+    /// others WebRTC Direct.
+    #[arg(long, requires = "seat_direct")]
+    seat_webtransport: Option<std::net::SocketAddr>,
+    /// Beside `--seat-direct`, a `wss://` listener on this TCP `ip:port` for a tab whose network
+    /// blocks UDP (the tab opens the page with `link=wss://<ip>:<port>/`). Needs
+    /// `--seat-wss-cert` and `--seat-wss-key`: a WebPKI certificate for the IP address
+    /// (`pqtlsn_transport::wss`).
+    #[arg(long, requires_all = ["seat_direct", "seat_wss_cert", "seat_wss_key"])]
+    seat_wss: Option<std::net::SocketAddr>,
+    /// `--seat-wss`'s certificate chain (PEM, leaf first).
+    #[arg(long, requires = "seat_wss")]
+    seat_wss_cert: Option<PathBuf>,
+    /// `--seat-wss`'s private key (PEM, PKCS#8).
+    #[arg(long, requires = "seat_wss")]
+    seat_wss_key: Option<PathBuf>,
+    /// A page origin allowed to dial `--seat-wss` (repeatable; default any page).
+    #[arg(long, requires = "seat_wss")]
+    seat_wss_origin: Vec<String>,
     #[arg(long, default_value = "authenticated")]
     engine: EngineChoice,
     #[arg(long, default_value = "auto")]
@@ -465,6 +492,13 @@ pub(crate) fn prove(a: &ProveArgs) -> Result<(), String> {
         registration_out: a.registration_out.clone(),
         wait: timeout,
         cert_file: a.seat_direct_cert.clone(),
+        webtransport: a.seat_webtransport,
+        wss: a.seat_wss.map(|bind| super::WssArgs {
+            bind,
+            fullchain: a.seat_wss_cert.clone().expect("required by clap"),
+            privkey: a.seat_wss_key.clone().expect("required by clap"),
+            origins: a.seat_wss_origin.clone(),
+        }),
     });
     let remote = match (&seat_tcp, &direct) {
         (Some(addr), _) => Remote::Pair(addr),
@@ -492,6 +526,7 @@ pub(crate) fn prove(a: &ProveArgs) -> Result<(), String> {
             prover_tail: false,
             roots: a.roots.iter().map(|p| std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()))).collect::<Result<_, _>>()?,
             server_addrs: url.pin.clone(),
+            prover_seed: a.prover_key.as_deref().map(|f| super::read_seed(&f.to_string_lossy())).transpose()?,
         },
         &receipt_path.to_string_lossy(),
         Some(&sol),
@@ -519,12 +554,23 @@ pub(crate) fn prove(a: &ProveArgs) -> Result<(), String> {
     result["receipt"] = receipt;
     result["receipt_file"] = receipt_path.to_string_lossy().into_owned().into();
 
-    // 4. Settle and close: the seat is paid, the rent comes back.
-    let state = data[rq::STATE];
-    let concluded = matches!(state, rq::FULFILLED | rq::UNANSWERED | rq::NO_ANSWER);
+    // 4. Finish what this key has an interest in (`crate::finish`): settle once the program takes
+    // it (the seat is paid, and the prover in a pool request), its buffer's rent back, and if it is
+    // the requester (mode A) the request's rent too. A pool prover leaves the request to its
+    // requester, who alone may close it before `CLOSE_GRACE`.
+    let me = crate::prover_daemon::pubkey_of(&a.keypair)?;
+    let slot = view.slot().map_err(|e| e.to_string())?;
     let mut settled = false;
-    if a.no_settle || !concluded {
-        eprintln!("pqtlsn prove: not settling ({}).", if a.no_settle { "--no-settle" } else { "the request has not concluded" });
+    let next = crate::finish::chore(crate::finish::Role::Prover, &me, Some(data.as_slice()), slot, true);
+    if a.no_settle || next != crate::finish::Chore::Settle {
+        let why = if a.no_settle { "--no-settle".to_string() } else { format!("the request is not eligible to settle yet ({next:?})") };
+        let from = crate::finish::settles_from(&data);
+        eprintln!(
+            "pqtlsn prove: not settling ({why}). It is eligible to settle {}; `pqtlsn-sol settle --request {request}` then, or leave it to a \
+             `pqtlsn prover-daemon` or the seat, which finish what they are owed.",
+            from.map_or_else(|| "now".to_string(), |s| format!("after slot {s}"))
+        );
+        result["settles_after_slot"] = from.into();
     } else {
         // Each token account omitted is the Token-2022 DREGG associated account of its owner
         // (`pqtlsn-sol settle`); `--token` is the requester's, which in mode A is also the prover.
@@ -537,13 +583,15 @@ pub(crate) fn prove(a: &ProveArgs) -> Result<(), String> {
             args.extend(["--seat-token".into(), seat_tok.into()]);
         }
         client.run("settle", &args)?;
-        client.run("close-buffer", &["--request".into(), r()])?;
-        let mut args = vec!["--request".into(), r()];
-        if let Some(tok) = &a.token {
-            args.extend(["--token".into(), tok.into()]);
-        }
-        client.run("close-request", &args)?;
         settled = true;
+        client.run("close-buffer", &["--request".into(), r()])?;
+        if data[rq::REQUESTER..rq::REQUESTER + 32] == me[..] {
+            let mut args = vec!["--request".into(), r()];
+            if let Some(tok) = &a.token {
+                args.extend(["--token".into(), tok.into()]);
+            }
+            client.run("close-request", &args)?;
+        }
     }
     result["settled"] = settled.into();
     println!("{}", serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?);

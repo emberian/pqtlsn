@@ -2,7 +2,10 @@
 // no STUN, no TURN). Dependency-free; the prover's end is crates/pqtlsn-transport/src/rtc.rs.
 //
 // registration = ip (4 or 16 bytes) || port (u16 BE) || sha256(prover DTLS certificate DER)
-//                || ticket (16 bytes).
+//                || ticket (16 bytes)
+//                [|| WebTransport port (u16 BE) || sha256(current cert) || sha256(next cert)]
+// The optional tail (120 or 132 bytes in all) offers a WebTransport endpoint (wt.js) with the
+// same ticket.
 // The registration is a secret the prover gives its seats: the prover answers only a ufrag that
 // carries its ticket, so a stranger who finds its port gets no data channel
 // (crates/pqtlsn-transport/src/registration.rs).
@@ -30,6 +33,7 @@
 
 export const LEN_V4 = 54;
 export const LEN_V6 = 66;
+const WT_LEN = 2 + 32 + 32;
 export const MESSAGE = 16 * 1024; // every browser accepts 16 KiB data channel messages
 const HIGH_WATER = 1 << 20; // stop handing bytes to the channel above this bufferedAmount
 const LOW_WATER = 256 * 1024; // resume below this
@@ -37,11 +41,20 @@ const CLOSE_LINGER_MS = 30000; // a closing stream hangs up after this whatever 
 const UFRAG_PREFIX = "pqtlsn+";
 const ICE_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
-/** {ip, port, family: 4|6, certhash: Uint8Array(32), ticket: Uint8Array(16)} or throws. */
+/** {ip, port, family: 4|6, certhash: Uint8Array(32), ticket: Uint8Array(16), webtransport: null |
+ * {port, certhashes: [Uint8Array(32), Uint8Array(32)]}} or throws. */
 export function decodeRegistration(b) {
   b = b instanceof Uint8Array ? b : new Uint8Array(b);
+  let webtransport = null;
+  if (b.length === LEN_V4 + WT_LEN || b.length === LEN_V6 + WT_LEN) {
+    const w = b.subarray(b.length - WT_LEN);
+    const port = (w[0] << 8) | w[1];
+    if (port === 0) throw new Error("registration WebTransport port is 0");
+    webtransport = { port, certhashes: [w.slice(2, 34), w.slice(34, 66)] };
+    b = b.subarray(0, b.length - WT_LEN);
+  }
   const ipLen = b.length === LEN_V4 ? 4 : b.length === LEN_V6 ? 16 : 0;
-  if (!ipLen) throw new Error(`registration must be ${LEN_V4} or ${LEN_V6} bytes, got ${b.length}`);
+  if (!ipLen) throw new Error(`registration must be ${LEN_V4}, ${LEN_V6}, ${LEN_V4 + WT_LEN} or ${LEN_V6 + WT_LEN} bytes, got ${b.length}`);
   let ip;
   if (ipLen === 4) {
     ip = Array.from(b.subarray(0, 4)).join(".");
@@ -52,7 +65,7 @@ export function decodeRegistration(b) {
   }
   const port = (b[ipLen] << 8) | b[ipLen + 1];
   if (port === 0) throw new Error("registration port is 0");
-  return { ip, port, family: ipLen === 4 ? 4 : 6, certhash: b.slice(ipLen + 2, ipLen + 34), ticket: b.slice(ipLen + 34) };
+  return { ip, port, family: ipLen === 4 ? 4 : 6, certhash: b.slice(ipLen + 2, ipLen + 34), ticket: b.slice(ipLen + 34), webtransport };
 }
 
 /** A fresh ufrag (also the password) for the prover's side: the prefix, the registration's

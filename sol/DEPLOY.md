@@ -9,8 +9,9 @@ and the request expires with the seat silent.
 
 Open design questions the code does not settle: a chain-ordered request is one record, at most 16 KB; who
 holds the program's upgrade authority (design v4 §10 item 1). The program is deployed upgradeable (devnet today):
-whoever holds that authority can change it, the builders' fee rate and wallet included, for requests funded after
-an upgrade; a funded request pays the builders' amounts it stored.
+whoever holds that authority can change it. A funded request pays the builders' amounts it stored, so a new rate
+applies only to requests funded after an upgrade; the builders' wallet is not stored in the request, so a new
+`SOL_PQTLSN_BUILDER` receives the share of every request settled after the upgrade, old ones included (review F3).
 
 Deployment to devnet or mainnet is ember's decision. Nothing below has been run against devnet; it
 has been run end to end against a local `solana-test-validator` (Agave 4.0.2).
@@ -37,7 +38,19 @@ Clients must use the same wallet: `pqtlsn_sol_client` (so `pqtlsn-sol`, `pqtlsn 
 and the LiteSVM tests) reads `SOL_PQTLSN_BUILDER` at run time (default mainnet's), as it reads `SOL_PQTLSN_DREGG_MINT`. A client built for another wallet passes another
 account, and the program refuses it (`Custom(29)`). The rate is a constant of the program and there is no
 configuration account or instruction that changes the rate or the wallet; a request stores the amounts it was funded
-with, so only requests funded after an upgrade see a new build's settings.
+with, so only requests funded after an upgrade see a new rate, but every request settled after an upgrade pays the
+build's wallet then.
+
+### Upgrading across a layout change
+
+The program reads only its current request layout (`account::request::MAGIC`, `HEAD_LEN`; v11 is `PQSLREQB`, 1,008
+bytes). After an in-place upgrade to a new layout, every instruction refuses a request of the old one: `Settle` and
+`CloseRequest` of a request funded before the upgrade fail, and its escrow and rent stay locked until a build that reads
+it is deployed (review F2). So before such an upgrade: stop creating requests, then settle and close every request the
+program owns (each becomes eligible by its deadline, at most `MAX_DEADLINE_SLOTS` after its creation, then
+`CLOSE_GRACE` for a stranger's close), and check that `getProgramAccounts` with the old magic returns nothing. A layout
+change that cannot wait for that needs a build carrying a reader of the old layout for `Settle`, `CloseBuffer` and
+`CloseRequest`.
 
 `CreateRequest` refuses to fund a request until the account exists. `pqtlsn-sol create-request` creates it if missing
 (the associated token program's `CreateIdempotent`, the requester's payer paying its rent once for the cluster:

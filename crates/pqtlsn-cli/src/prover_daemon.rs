@@ -1,14 +1,26 @@
 //! `pqtlsn prover-daemon`: a pool prover (mode B) left running.
 //!
-//! Every `poll_s` it lists the program's OPEN requests, keeps those it is willing and able to serve,
-//! claims the best one with `pqtlsn-sol claim`, and answers it with a child `pqtlsn prove --request`
-//! (session with the request's seat, upload, seal, open, settle, close: see [`crate::prove`]).
+//! Every `poll_s` it first finishes the requests it claimed ([`crate::finish`]: opens a released
+//! response, settles once the program takes it, closes its buffers, the orphan of a lapsed claim
+//! included), then lists the program's pool requests that are open or whose claim lapsed unsealed,
+//! keeps those it is willing and able to serve, claims the best one with `pqtlsn-sol claim` (a
+//! claim on a lapsed request reopens it in the same instruction: this daemon is the reopener of
+//! every request it could serve, and no request it could serve waits on anyone else's `Settle`),
+//! and answers it with a child `pqtlsn prove --request` (session with the request's seat, upload,
+//! seal, open, settle, close: see [`crate::prove`]).
+//!
+//! **What it remembers.** A request it tried and failed (its claim lost a race, or its `prove`
+//! failed) is tried again after `retry_s`, at most `max_attempts` times for its own failures (lost
+//! races do not count), and forgotten `forget_s` after the last try or once its deadline passed:
+//! a request it failed on long ago is a request it may serve again.
 //!
 //! **What it serves** (each request is read back through the agreeing `RpcChain` before the
 //! claim; the listing itself is only discovery):
-//! - mode `MODE_POOL`, state OPEN, before its deadline;
+//! - mode `MODE_POOL`, before its deadline, state OPEN or a claim that lapsed with nothing sealed;
 //! - naming this prover or no prover;
-//! - a prover fee of at least `min_prover_fee`;
+//! - a prover fee of at least `min_prover_fee`, or of `min_prover_fee_on_match` if the request
+//!   pays its prover only when every query matched (`rq::PAY_ON_MATCH`: the prover then carries
+//!   the risk of the server's errors, which its operator prices here);
 //! - a server in `servers` (`null` serves any) whose name resolves to public addresses only (a
 //!   requester chose it: the daemon reaches no loopback, private, link-local or unique-local
 //!   address for a stranger, and its `prove` dials the addresses it checked, `--public-server`);
@@ -20,6 +32,10 @@
 //!   certificate is kept in `direct.cert` (made on first use), so its registration is the same for
 //!   every session: the daemon writes it at start to `<work>/registration.hex` (mode 0600), and
 //!   the operator gives it to those seats. It is a secret: its ticket is what admits a browser.
+//!   With `direct.webtransport` (a UDP `ip:port`), `prove` also binds a WebTransport endpoint
+//!   there and the registration carries its certificate hashes; those rotate every six days
+//!   (`pqtlsn_transport::wt::EPOCH_SECS`), so the daemon rewrites the file when they change, and a
+//!   seat's copy is good for at least six days after it was written.
 //!
 //! **What it exposes to the network.** Nothing at all with TCP seats only: it dials out (the RPC
 //! endpoints, the seats, the servers). With `direct`, one UDP port while a claimed session runs;
@@ -30,19 +46,22 @@
 //!
 //! ```json
 //! { "rpc": ["https://rpc.example.org", "https://rpc2.example.net"], "program": "<base58>",
-//!   "keypair": "/etc/pqtlsn-prover/prover.json", "confirmed": false, "sol_client": null,
-//!   "min_prover_fee": 1000000000, "servers": ["api.kraken.com"],
+//!   "keypair": "/etc/pqtlsn-prover/prover.json", "prover_key": null, "confirmed": false, "sol_client": null,
+//!   "min_prover_fee": 1000000000, "min_prover_fee_on_match": 1500000000, "servers": ["api.kraken.com"],
 //!   "seats": { "<seat base58>": "seat.example.org:47910", "<seat base58>": "direct" },
-//!   "direct": { "bind": "0.0.0.0:47920", "public": null, "cert": "/var/lib/pqtlsn-prover/direct.cert" },
-//!   "poll_s": 10, "timeout_s": 300, "work": "/var/lib/pqtlsn-prover", "log": "-" }
+//!   "direct": { "bind": "0.0.0.0:47920", "public": null, "cert": "/var/lib/pqtlsn-prover/direct.cert",
+//!               "webtransport": "0.0.0.0:47921" },
+//!   "poll_s": 10, "timeout_s": 300, "retry_s": 60, "max_attempts": 3, "forget_s": 3600,
+//!   "work": "/var/lib/pqtlsn-prover", "log": "-" }
 //! ```
 
+use crate::finish::{chore, Chore, Role};
 use pqtlsn_mpc::chain::{base58, base58_decode, base64_decode, ChainView, Endpoint};
 use pqtlsn_sol_wire::account::request as rq;
 use std::collections::HashMap;
 use std::io::Write;
-use std::path::PathBuf;
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 /// How a seat is reached.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -56,15 +75,21 @@ struct Config {
     rpc: Vec<String>,
     program: String,
     keypair: PathBuf,
+    /// The seed file of a long-term ML-DSA-87 key for the sessions (`prove --prover-key`).
+    prover_key: Option<PathBuf>,
     confirmed: bool,
     sol_client: Option<PathBuf>,
     min_prover_fee: u64,
+    min_prover_fee_on_match: u64,
     servers: Option<Vec<String>>,
     seats: HashMap<[u8; 32], Reach>,
-    /// `direct.bind`, `direct.public`, `direct.cert`.
-    direct: Option<(std::net::SocketAddr, Option<std::net::SocketAddr>, PathBuf)>,
+    /// `direct.bind`, `direct.public`, `direct.cert`, `direct.webtransport`.
+    direct: Option<(std::net::SocketAddr, Option<std::net::SocketAddr>, PathBuf, Option<std::net::SocketAddr>)>,
     poll: Duration,
     timeout_s: u64,
+    retry: Duration,
+    max_attempts: u32,
+    forget: Duration,
     work: PathBuf,
     log: Option<PathBuf>,
 }
@@ -98,20 +123,23 @@ fn parse_config(text: &str) -> Result<Config, String> {
                 .get("cert")
                 .and_then(|x| x.as_str())
                 .ok_or("config: direct.cert (the file that keeps the DTLS certificate, so the registration its seats hold stays the same)")?;
-            Some((addr("bind").ok_or("config: direct.bind")??, addr("public").transpose()?, PathBuf::from(cert)))
+            Some((addr("bind").ok_or("config: direct.bind")??, addr("public").transpose()?, PathBuf::from(cert), addr("webtransport").transpose()?))
         }
     };
     if direct.is_none() && seats.values().any(|r| *r == Reach::Direct) {
         return Err("config: a seat reached \"direct\" needs \"direct\": {\"bind\": ...}".into());
     }
     let num = |k: &str, d: u64| v.get(k).map_or(Ok(d), |x| x.as_u64().ok_or_else(|| format!("config: \"{k}\" is a number")));
+    let min_prover_fee = num("min_prover_fee", 0)?;
     Ok(Config {
         rpc,
         program: need("program")?,
         keypair: need("keypair")?.into(),
+        prover_key: s("prover_key").map(PathBuf::from),
         confirmed: v.get("confirmed").and_then(serde_json::Value::as_bool).unwrap_or(false),
         sol_client: s("sol_client").map(PathBuf::from),
-        min_prover_fee: num("min_prover_fee", 0)?,
+        min_prover_fee,
+        min_prover_fee_on_match: num("min_prover_fee_on_match", min_prover_fee)?,
         servers: match v.get("servers") {
             None | Some(serde_json::Value::Null) => None,
             Some(l) => Some(
@@ -122,6 +150,9 @@ fn parse_config(text: &str) -> Result<Config, String> {
         direct,
         poll: Duration::from_secs(num("poll_s", 10)?.max(1)),
         timeout_s: num("timeout_s", 300)?,
+        retry: Duration::from_secs(num("retry_s", 60)?),
+        max_attempts: u32::try_from(num("max_attempts", 3)?).map_err(|_| "config: \"max_attempts\"")?,
+        forget: Duration::from_secs(num("forget_s", 3600)?),
         work: s("work").unwrap_or_else(|| "pqtlsn-prover".into()).into(),
         log: s("log").filter(|l| l != "-").map(PathBuf::from),
     })
@@ -146,19 +177,26 @@ fn servable(c: &Config, me: &[u8; 32], d: &[u8], slot: u64) -> Result<(String, R
     if d.get(..8) != Some(&rq::MAGIC[..]) {
         return Err("not a request of this layout".into());
     }
-    if d[rq::STATE] != rq::OPEN || d[rq::MODE] != rq::MODE_POOL {
-        return Err("not an open pool request".into());
+    if d.len() < rq::HEAD_LEN || d[rq::MODE] != rq::MODE_POOL {
+        return Err("not a pool request".into());
     }
     if slot >= u64_at(d, rq::DEADLINE_SLOT) {
         return Err("past its deadline".into());
+    }
+    // A claim that lapsed with nothing sealed is open to the next claim, which reopens it.
+    let lapsed = d[rq::STATE] == rq::CLAIMED && slot > u64_at(d, rq::CLAIM_SLOT).saturating_add(u64_at(d, rq::CLAIM_WINDOW));
+    if d[rq::STATE] != rq::OPEN && !lapsed {
+        return Err("neither open nor a lapsed claim".into());
     }
     let named = key_at(d, rq::PROVER);
     if named != [0; 32] && named != *me {
         return Err("names another prover".into());
     }
     let fee = u64_at(d, rq::PROVER_FEE);
-    if fee < c.min_prover_fee {
-        return Err(format!("prover fee {fee} below {}", c.min_prover_fee));
+    let (least, terms) =
+        if d[rq::PROVER_PAY] == rq::PAY_ON_MATCH { (c.min_prover_fee_on_match, " (paid only on a match)") } else { (c.min_prover_fee, "") };
+    if fee < least {
+        return Err(format!("prover fee {fee}{terms} below {least}"));
     }
     let url_text = url_of(d).ok_or("no URL")?;
     let url = super::parse_https_url(&url_text)?;
@@ -173,12 +211,14 @@ fn servable(c: &Config, me: &[u8; 32], d: &[u8], slot: u64) -> Result<(String, R
     Ok((url_text, reach))
 }
 
-/// The program's OPEN requests (address, data) as one endpoint lists them: discovery only.
-fn list_open(endpoint: &Endpoint, program: &str) -> Result<Vec<([u8; 32], Vec<u8>)>, String> {
+/// The program's pool requests in `state` (address, data) as one endpoint lists them: discovery
+/// only.
+fn list_state(endpoint: &Endpoint, program: &str, state: u8) -> Result<Vec<([u8; 32], Vec<u8>)>, String> {
     let body = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "getProgramAccounts", "params": [program, {
         "encoding": "base64", "commitment": "confirmed",
         "filters": [ { "memcmp": { "offset": 0, "bytes": base58(&rq::MAGIC) } },
-                     { "memcmp": { "offset": rq::STATE, "bytes": base58(&[rq::OPEN]) } } ] }] });
+                     { "memcmp": { "offset": rq::STATE, "bytes": base58(&[state]) } },
+                     { "memcmp": { "offset": rq::MODE, "bytes": base58(&[rq::MODE_POOL]) } } ] }] });
     let text = endpoint.call(&body.to_string()).map_err(|e| e.to_string())?;
     let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
     let list = v.get("result").and_then(|r| r.as_array()).ok_or_else(|| format!("getProgramAccounts: {}", v.get("error").unwrap_or(&v)))?;
@@ -207,7 +247,7 @@ impl Log {
 }
 
 /// The base58 public key of a Solana keypair file.
-fn pubkey_of(path: &std::path::Path) -> Result<[u8; 32], String> {
+pub(crate) fn pubkey_of(path: &std::path::Path) -> Result<[u8; 32], String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let bytes: Vec<u8> = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
     bytes.get(32..64).and_then(|b| b.try_into().ok()).ok_or_else(|| format!("{}: a keypair is 64 bytes", path.display()))
@@ -227,69 +267,73 @@ pub(crate) fn prover_daemon(path: &str) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let sol_client = c.sol_client.clone().unwrap_or_else(|| exe.with_file_name(if cfg!(windows) { "pqtlsn-sol.exe" } else { "pqtlsn-sol" }));
     log.line(serde_json::json!({ "event": "start", "prover": base58(&me), "program": c.program, "seats": c.seats.len() }));
-    if let Some((bind, public, cert)) = &c.direct {
-        let reg = super::direct_registration(cert, public.unwrap_or(*bind))?;
-        let out = c.work.join("registration.hex");
-        super::write_private(&out, format!("{}\n", hex::encode(reg.encode())).as_bytes())?;
-        log.line(serde_json::json!({ "event": "direct_registration", "file": out, "addr": reg.addr.to_string() }));
-    }
+    let mut registration = String::new();
+    write_registration(&c, &mut registration, &mut log)?;
+    let program = base58_decode(&c.program).and_then(|b| <[u8; 32]>::try_from(b).ok()).ok_or("config: \"program\" is not a base58 address")?;
+    let sol = Sol { exe: &sol_client, rpc: super::prove::rpc_url(&c.rpc[0]), program: &c.program, keypair: &c.keypair };
     let mut refused: HashMap<[u8; 32], String> = HashMap::new();
-    // Requests this daemon has claimed or tried to claim: never tried twice.
-    let mut tried = std::collections::HashSet::new();
+    let mut tried: HashMap<[u8; 32], Tried> = HashMap::new();
+    // Requests this daemon claimed, until nothing of them is its to finish; the chores that failed.
+    let mut mine: HashMap<[u8; 32], u32> = HashMap::new();
     loop {
+        if let Err(e) = write_registration(&c, &mut registration, &mut log) {
+            log.line(serde_json::json!({ "event": "direct_registration_failed", "error": e }));
+        }
         let slot = view.slot().unwrap_or(0);
+        finish_mine(&mut mine, &view, &sol, &me, &program, slot, &mut log);
+        tried.retain(|_, t| slot <= t.deadline && t.last.elapsed() < c.forget);
         let mut best: Option<(u64, [u8; 32], String, Reach)> = None;
-        match list_open(&lister, &c.program) {
-            Err(e) => log.line(serde_json::json!({ "event": "list_failed", "error": e })),
-            Ok(open) => {
-                for (key, _) in open {
-                    if tried.contains(&key) {
-                        continue;
+        let mut listed = Vec::new();
+        for state in [rq::OPEN, rq::CLAIMED] {
+            match list_state(&lister, &c.program, state) {
+                Err(e) => log.line(serde_json::json!({ "event": "list_failed", "state": state, "error": e })),
+                Ok(l) => listed.extend(l),
+            }
+        }
+        for (key, _) in listed {
+            if tried.get(&key).is_some_and(|t| !t.again(c.max_attempts)) {
+                continue;
+            }
+            // Read back through the agreeing view: the listing only says where to look.
+            let d = match view.account(&key) {
+                Ok(Some(d)) => d,
+                _ => continue,
+            };
+            // The requester chose the URL: its host must resolve to public addresses only
+            // (checked again, and pinned, by the child's `--public-server`).
+            match servable(&c, &me, &d, slot).and_then(|(url, reach)| {
+                let u = super::parse_https_url(&url)?;
+                crate::public::resolve_public(&u.host, u.port).map(|_| (url, reach))
+            }) {
+                Ok((url, reach)) => {
+                    let fee = u64_at(&d, rq::PROVER_FEE);
+                    if best.as_ref().is_none_or(|b| fee > b.0) {
+                        best = Some((fee, key, url, reach));
                     }
-                    // Read back through the agreeing view: the listing only says where to look.
-                    let d = match view.account(&key) {
-                        Ok(Some(d)) => d,
-                        _ => continue,
-                    };
-                    // The requester chose the URL: its host must resolve to public addresses only
-                    // (checked again, and pinned, by the child's `--public-server`).
-                    match servable(&c, &me, &d, slot).and_then(|(url, reach)| {
-                        let u = super::parse_https_url(&url)?;
-                        crate::public::resolve_public(&u.host, u.port).map(|_| (url, reach))
-                    }) {
-                        Ok((url, reach)) => {
-                            let fee = u64_at(&d, rq::PROVER_FEE);
-                            if best.as_ref().is_none_or(|b| fee > b.0) {
-                                best = Some((fee, key, url, reach));
-                            }
-                        }
-                        Err(why) => {
-                            if refused.insert(key, why.clone()).as_deref() != Some(why.as_str()) {
-                                log.line(serde_json::json!({ "event": "skip", "request": base58(&key), "why": why }));
-                            }
-                        }
+                }
+                Err(why) => {
+                    if refused.insert(key, why.clone()).as_deref() != Some(why.as_str()) {
+                        log.line(serde_json::json!({ "event": "skip", "request": base58(&key), "why": why }));
                     }
                 }
             }
         }
         if let Some((fee, key, url, reach)) = best {
             let r = base58(&key);
+            let deadline = view.account(&key).ok().flatten().map_or(0, |d| u64_at(&d, rq::DEADLINE_SLOT));
+            let t = tried.entry(key).or_insert(Tried { failures: 0, next: Instant::now(), last: Instant::now(), deadline });
+            (t.last, t.next) = (Instant::now(), Instant::now() + c.retry);
             log.line(serde_json::json!({ "event": "claim", "request": r, "prover_fee": fee, "url": url }));
-            tried.insert(key);
-            let claimed = std::process::Command::new(&sol_client)
-                .args(["claim", "--rpc", &super::prove::rpc_url(&c.rpc[0]), "--program", &c.program, "--keypair"])
-                .arg(&c.keypair)
-                .args(["--request", &r])
-                .stdin(std::process::Stdio::null())
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false);
-            if claimed {
+            if sol.run("claim", &r, &[]) {
+                mine.insert(key, 0);
                 let work = c.work.join(&r);
                 let mut cmd = std::process::Command::new(&exe);
                 cmd.args(["prove", "--public-server", "--rpc", &c.rpc.join(","), "--program", &c.program, "--keypair"]).arg(&c.keypair);
                 cmd.args(["--request", &r, "--url", &url, "--timeout", &c.timeout_s.to_string(), "--work"]).arg(&work);
                 cmd.arg("--sol-client").arg(&sol_client);
+                if let Some(k) = &c.prover_key {
+                    cmd.arg("--prover-key").arg(k);
+                }
                 if c.confirmed {
                     cmd.arg("--confirmed");
                 }
@@ -298,12 +342,15 @@ pub(crate) fn prover_daemon(path: &str) -> Result<(), String> {
                         cmd.args(["--seat-tcp", addr]);
                     }
                     Reach::Direct => {
-                        let (bind, public, cert) = c.direct.clone().expect("checked at load");
+                        let (bind, public, cert, wt) = c.direct.clone().expect("checked at load");
                         cmd.args(["--seat-direct", &bind.to_string()]);
                         if let Some(p) = public {
                             cmd.args(["--seat-direct-public", &p.to_string()]);
                         }
                         cmd.arg("--seat-direct-cert").arg(cert);
+                        if let Some(w) = wt {
+                            cmd.args(["--seat-webtransport", &w.to_string()]);
+                        }
                     }
                 }
                 let out = cmd.stdin(std::process::Stdio::null()).output();
@@ -315,6 +362,11 @@ pub(crate) fn prover_daemon(path: &str) -> Result<(), String> {
                     let _ = std::fs::create_dir_all(&work);
                     let _ = std::fs::write(work.join("prove.log"), &o.stderr);
                 }
+                if let Some(t) = tried.get_mut(&key) {
+                    // Answered: never claimed again. Failed: again after `retry_s`, a bounded number
+                    // of times (the claim lapses and any prover, this one included, may take it).
+                    t.failures = if ok { u32::MAX } else { t.failures.saturating_add(1) };
+                }
                 log.line(serde_json::json!({ "event": if ok { "answered" } else { "failed" }, "request": r, "result": result }));
             } else {
                 log.line(serde_json::json!({ "event": "claim_failed", "request": r }));
@@ -323,6 +375,97 @@ pub(crate) fn prover_daemon(path: &str) -> Result<(), String> {
         }
         std::thread::sleep(c.poll);
     }
+}
+
+/// A request this daemon tried: its own failures, when it may try again, when it last did, and the
+/// request's deadline (after which it is forgotten).
+struct Tried {
+    failures: u32,
+    next: Instant,
+    last: Instant,
+    deadline: u64,
+}
+
+impl Tried {
+    fn again(&self, max_attempts: u32) -> bool {
+        self.failures < max_attempts && Instant::now() >= self.next
+    }
+}
+
+/// `pqtlsn-sol` as this daemon's key runs it.
+struct Sol<'a> {
+    exe: &'a Path,
+    rpc: String,
+    program: &'a str,
+    keypair: &'a Path,
+}
+
+impl Sol<'_> {
+    /// `pqtlsn-sol <cmd> --request <request> <extra>`; whether it succeeded.
+    fn run(&self, cmd: &str, request: &str, extra: &[&str]) -> bool {
+        std::process::Command::new(self.exe)
+            .args([cmd, "--rpc", &self.rpc, "--program", self.program, "--keypair"])
+            .arg(self.keypair)
+            .args(["--request", request])
+            .args(extra)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+}
+
+/// Chores that failed this many times in a row are given up (and logged): an account the daemon
+/// cannot settle against (a seat owner with no token account, say) is its operator's to look at.
+const MAX_CHORE_FAILURES: u32 = 20;
+
+/// The address of the buffer `submitter` makes for `request`:
+/// `create_with_seed(submitter, buffer_seed(request), program)`.
+fn buffer_address(submitter: &[u8; 32], request: &[u8; 32], program: &[u8; 32]) -> [u8; 32] {
+    pqtlsn_crypto::sha2::sha256(&[&submitter[..], &rq::buffer_seed(request), &program[..]].concat())
+}
+
+/// One pass of [`crate::finish::chore`] over the requests this daemon claimed.
+fn finish_mine(mine: &mut HashMap<[u8; 32], u32>, view: &dyn ChainView, sol: &Sol<'_>, me: &[u8; 32], program: &[u8; 32], slot: u64, log: &mut Log) {
+    let keys: Vec<[u8; 32]> = mine.keys().copied().collect();
+    for key in keys {
+        let (Ok(d), Ok(buf)) = (view.account(&key), view.account(&buffer_address(me, &key, program))) else { continue };
+        let r = base58(&key);
+        let ok = match chore(Role::Prover, me, d.as_deref(), slot, buf.is_some()) {
+            Chore::Wait => continue,
+            Chore::Done => {
+                mine.remove(&key);
+                continue;
+            }
+            Chore::Open => sol.run("open", &r, &["--wait-s", "0"]),
+            Chore::Settle => sol.run("settle", &r, &[]),
+            Chore::CloseBuffer => sol.run("close-buffer", &r, &[]),
+        };
+        let failures = mine.get_mut(&key).expect("listed above");
+        *failures = if ok { 0 } else { *failures + 1 };
+        log.line(serde_json::json!({ "event": if ok { "finished" } else { "finish_failed" }, "request": r, "slot": slot }));
+        if *failures >= MAX_CHORE_FAILURES {
+            log.line(serde_json::json!({ "event": "finish_given_up", "request": r }));
+            mine.remove(&key);
+        }
+    }
+}
+
+/// Write `<work>/registration.hex` when it changes (at start, and when the WebTransport
+/// certificates rotate). `last`: what was last written.
+fn write_registration(c: &Config, last: &mut String, log: &mut Log) -> Result<(), String> {
+    let Some((bind, public, cert, wt)) = &c.direct else { return Ok(()) };
+    let reg = super::direct_registration(cert, public.unwrap_or(*bind), wt.map(|w| w.port()))?;
+    let text = hex::encode(reg.encode());
+    if text != *last {
+        let out = c.work.join("registration.hex");
+        super::write_private(&out, format!("{text}\n").as_bytes())?;
+        log.line(
+            serde_json::json!({ "event": "direct_registration", "file": out, "addr": reg.addr.to_string(), "webtransport": wt.map(|w| w.port()) }),
+        );
+        *last = text;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -379,9 +522,49 @@ mod tests {
         seat[rq::SEAT] ^= 1;
         assert!(servable(&c, &me, &seat, 10).unwrap_err().contains("seat"));
         assert!(servable(&c, &me, &request("https://example.com/x"), 10).unwrap_err().contains("not served"));
-        let mut self_mode = ok;
+        let mut self_mode = ok.clone();
         self_mode[rq::MODE] = rq::MODE_SELF;
         assert!(servable(&c, &me, &self_mode, 10).is_err());
+        // Paid only on a match: its own least fee.
+        let strict = Config { min_prover_fee_on_match: 120, ..config() };
+        let mut on_match = ok.clone();
+        on_match[rq::PROVER_PAY] = rq::PAY_ON_MATCH;
+        assert!(servable(&strict, &me, &ok, 10).is_ok(), "paid on any answer: the plain least fee");
+        assert!(servable(&strict, &me, &on_match, 10).unwrap_err().contains("only on a match"));
+        on_match[rq::PROVER_FEE..rq::PROVER_FEE + 8].copy_from_slice(&150u64.to_le_bytes());
+        assert!(servable(&strict, &me, &on_match, 10).is_ok());
+        // Review 2.1: a claim that lapsed unsealed is servable (the claim reopens it); one still in
+        // its window, or past the deadline, is not.
+        let mut claimed = ok;
+        claimed[rq::STATE] = rq::CLAIMED;
+        claimed[rq::SUBMITTER..rq::SUBMITTER + 32].copy_from_slice(&[3; 32]);
+        claimed[rq::CLAIM_SLOT..rq::CLAIM_SLOT + 8].copy_from_slice(&100u64.to_le_bytes());
+        claimed[rq::CLAIM_WINDOW..rq::CLAIM_WINDOW + 8].copy_from_slice(&50u64.to_le_bytes());
+        assert!(servable(&c, &me, &claimed, 150).unwrap_err().contains("lapsed"));
+        assert!(servable(&c, &me, &claimed, 151).is_ok());
+        assert!(servable(&c, &me, &claimed, 1000).unwrap_err().contains("deadline"));
+        claimed[rq::STATE] = rq::COMMITTED;
+        assert!(servable(&c, &me, &claimed, 151).is_err());
+    }
+
+    /// Review 2.1: a request this daemon failed on is tried again after `retry_s`, at most
+    /// `max_attempts` times for its own failures, and the memory of it expires.
+    #[test]
+    fn a_failed_request_is_tried_again_a_bounded_number_of_times() {
+        let c = config();
+        assert_eq!((c.retry, c.max_attempts, c.forget, c.min_prover_fee_on_match), (Duration::from_secs(60), 3, Duration::from_secs(3600), 100));
+        let now = Instant::now();
+        let t = |failures: u32, next: Instant| Tried { failures, next, last: now, deadline: 0 };
+        assert!(t(0, now).again(3));
+        assert!(t(2, now).again(3));
+        assert!(!t(3, now).again(3), "bounded");
+        assert!(!t(0, now + Duration::from_secs(60)).again(3), "not before retry_s");
+        assert!(!t(u32::MAX, now).again(3), "answered: never again");
+        let mut tried: HashMap<[u8; 32], Tried> = HashMap::new();
+        tried.insert([1; 32], Tried { failures: 3, next: now, last: now, deadline: 100 });
+        tried.insert([2; 32], Tried { failures: 3, next: now, last: now, deadline: 1_000 });
+        tried.retain(|_, t| 101 <= t.deadline && t.last.elapsed() < c.forget);
+        assert_eq!(tried.keys().collect::<Vec<_>>(), vec![&[2; 32]], "forgotten past its deadline");
     }
 
     #[test]
@@ -409,8 +592,8 @@ mod tests {
         let _ = std::fs::remove_file(&cert_file);
         let bind: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
         let public: std::net::SocketAddr = "198.51.100.7:47920".parse().unwrap();
-        let reg = super::super::direct_registration(&cert_file, public).unwrap();
-        assert_eq!(super::super::direct_registration(&cert_file, public).unwrap(), reg, "the same file, the same registration");
+        let reg = super::super::direct_registration(&cert_file, public, None).unwrap();
+        assert_eq!(super::super::direct_registration(&cert_file, public, None).unwrap(), reg, "the same file, the same registration");
         let (cert, key) = super::super::direct_certificate(&cert_file).unwrap();
         let ep = DirectEndpoint::bind(DirectConfig {
             bind,
@@ -420,6 +603,21 @@ mod tests {
         })
         .unwrap();
         assert_eq!(ep.registration(), reg);
+        // With `direct.webtransport`: the endpoint `prove --seat-webtransport` binds with the same
+        // file offers the hashes and ticket the daemon wrote.
+        let (_, key) = super::super::direct_certificate(&cert_file).unwrap();
+        let wt_public: std::net::SocketAddr = "198.51.100.7:47921".parse().unwrap();
+        let with_wt = super::super::direct_registration(&cert_file, public, Some(wt_public.port())).unwrap();
+        let wt = pqtlsn_transport::wt::WtEndpoint::bind(pqtlsn_transport::wt::WtConfig {
+            bind,
+            public: Some(wt_public),
+            secret: key,
+            admission: Admission::new(Bounds::default()),
+        })
+        .unwrap();
+        assert_eq!(with_wt.webtransport, Some(wt.offer().unwrap()));
+        assert_eq!(with_wt.ticket, wt.ticket());
+        assert_eq!(pqtlsn_transport::registration::Registration { webtransport: None, ..with_wt }, reg);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

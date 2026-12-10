@@ -57,6 +57,9 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.str0m-rust-crypto]
 opt-level = 3
+# The same for the WebTransport tier's QUIC state machine.
+[profile.dev.package.quinn-proto]
+opt-level = 3
 
 [profile.release]
 overflow-checks = true

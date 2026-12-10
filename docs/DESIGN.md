@@ -36,19 +36,22 @@ Where this document and the code disagree, the code is right and the document is
 - The on-chain path takes one seat. Sets of several seats (t-of-n) were cut. What they were, what worked and what a
   return would need is in `pqtlsn-research/MULTI_SEAT_ON_CHAIN_PARKED_2026-12-09.md`.
 - The multi-party engines stay for off-chain receipts.
-- A forged answer needs the submitter and the one seat. Anything stronger is a reader combining independent one-seat
-  sessions (FEEDS.md).
+- A forged answer needs the submitter and the one seat, and those need not be two people (§5): one seat is one trust
+  root. Anything stronger is a reader combining one-seat sessions whose seats it believes have different operators
+  (FEEDS.md).
 - **In flight** (the one-seat lane, in the shared tree, not yet on `main`): the multi-seat paths are being removed,
   and the request names a **seat account** instead of a seat set (request magic `PQSLREQ8`, seat `PQSLSEA1`). `main`
   still has the seat set `PQSLSTS5`. LAYOUTS.md follows whichever is on `main`.
 
 **The seat account (in flight).**
-- Its owner creates it (`CreateSeat`, signed by the owner) and closes it once no unsettled request names it. So no
-  third party can list a seat in something it later closes.
+- Its owner creates it (`CreateSeat`, signed by the owner) and closes it whenever it chooses (`CloseSeat`). Requests
+  others create naming it hold nothing up (review 2.3): a request naming a closed seat is never released and expires as
+  any unreleased request does, its escrow back to its requester; one the seat released before the close settles as
+  usual. No third party can make a seat sign for something it did not choose, nor keep it from retiring.
 - It is paid its seat fees directly at settlement.
 - Its address is the PDA of the digest of the owner, the genesis, the first key and its first expiry.
-- A closed seat leaves an 8-byte tombstone, so a pinned address never names another key. Later keys come only from the
-  seat's own signed rotation.
+- A closed seat leaves a 40-byte tombstone, its magic and its owner: a pinned address never names another key, and the
+  owner is still paid for the releases the seat made. Later keys come only from the seat's own signed rotation.
 - An expired seat is dead: rotation requires a live key.
 - A Jorts key is accepted once in the program's life (a permanent record, `account::key`, made at creation or rotation):
   a seat cannot rotate back to a key it held, its current one included, nor a second seat take a held key, so no
@@ -66,11 +69,19 @@ requester's process: it is a private part of the one request record, which is en
 **Mode B (`MODE_POOL`): a pool prover serves a requester that cannot run one**, such as a program asking by CPI.
 - Public data only, since the prover sees every request byte. The request stores the template's bytes, and the program
   checks them against the digest.
-- Any prover may `Claim` the request, or only the one it names (`PROVER`): with no bond (no outcome ever forfeited
-  one), naming the prover is the defence against claim-and-sit. A claim posts nothing.
-- A claim that lapses with nothing sealed reopens it.
+- Any prover may `Claim` the request, or only the one it names (`PROVER`). A claim posts nothing and holds no bond (no
+  outcome could forfeit one the chain can attribute).
+- A claim that lapses with nothing sealed reopens it: the next `Claim` takes the request directly (it performs the
+  reopening), or `Settle` reopens it. A prover that wants a lapsed request needs nobody else's transaction, and
+  `pqtlsn prover-daemon` lists lapsed claims beside open requests and takes them.
+- Claim-and-sit is not prevented, only bounded: a key that claims and walks holds an unnamed request for one claim
+  window per claim, at the cost of a transaction each, and any prover may take it after. Free keys and no bond mean an
+  open pool's liveness is a race among provers; a named prover trades that race for a single point of liveness (only
+  it may claim, for the whole deadline). Keep claim windows short, and reissue a request whose prover sits.
 - The request is joint: a pool prover is a stranger, and a tail shape would let it, or the seat on the path, choose
   the question's body.
+- It discloses the response: a fact is about the credential that fetched it, which is the requester's own, so a fact
+  is self-proving only (`CreateRequest` refuses a pool fact, `MODE`).
 
 **Public data in the layer above** is read from independent one-seat sessions, which each reader combines under its own
 seat list, its own server-key pins and its own k (FEEDS.md).
@@ -79,15 +90,15 @@ seat list, its own server-key pins and its own k (FEEDS.md).
 
 | # | Who | What | State after |
 |---|---|---|---|
-| 1 | requester | `CreateRequest` (tag 30) carries: the server name and the SHA-256 of its key (the program computes `server_id`); the template digest (bytes required in pool mode); URL; one to eight queries; the policy (§7); prover fee; seat fee; deadline; claim window; the named prover (pool, optional); the seat. The requester escrows `prover_fee + seat_fee` and the builders' 5% of each (§6); the builders' associated token account must exist. | A: CLAIMED; B: OPEN |
-| 2 | prover (B) | `Claim` (tag 7) | CLAIMED |
+| 1 | requester | `CreateRequest` (tag 42) carries: the server name and the SHA-256 of its key (the program computes `server_id`); the template digest (bytes required in pool mode); URL; one to eight queries; the policy (§7), including when the prover is paid (`PROVER_PAY`); prover fee; seat fee; deadline; claim window; the named prover (pool, optional); the seat. The requester escrows `prover_fee + seat_fee` and the builders' 5% of each (§6); the builders' associated token account must exist. | A: CLAIMED; B: OPEN |
+| 2 | prover (B) | `Claim` (tag 7), on an OPEN request or one whose claim lapsed unsealed | CLAIMED |
 | 3 | prover ↔ seat | Links use ML-KEM-1024 and ML-DSA-87. The seat refuses unless the request is CLAIMED and before its deadline, its policy is one the seat implements, the request's seat holds this seat's key and owner, and the seat fee is at least the seat's own minimum. | |
 | 4 | prover + seat | Joint key generation and decapsulation, then the handshake. The seat checks the certificate chain against the pin, plus CertificateVerify and Finished. The application stage gives the seat `SATS_0 ⊕ pad`, and both parties `sats_commit` and `pad_commit`. One request record is encrypted inside the computation, after the seat checks the request against the account's template. | |
 | 5 | prover | `Commit` (tag 8): the statement and the buffer length; the program stores the statement's pad commitment. In the same transaction the prover creates the buffer with `CreateAccountWithSeed` (base = submitter, seed = `request::buffer_seed`). | CLAIMED |
 | 6 | prover | `Write` (tag 23) at offsets, in any order. Then `Seal` (tag 24) checks that every record header is `17 03 03` and that the records tile the buffer, and fixes `R = Keccak-256(records)` and the record count, and takes the pad and salt that open the pad commitment (zero under a fact), strictly before the deadline slot. The pad comes only once `R` is fixed: with it, the seat's `SATS_0 ⊕ pad` is the secret. | COMMITTED |
 | 7 | the seat | Reads its own statement digest and `R` in the account. Under the asymmetric engine it then reveals its inputs and checks the prover's proof. Then it journals, signs over the `(D, R, n)` it read, and posts `Release` until the account shows it. | RELEASED |
 | 8 | anyone | `Open` (tag 25): ChaCha20-Poly1305 per record, HTTP/1.1 framing, extraction for every query. 330 bytes take one transaction; 16.5 kB take two. It always concludes. | FULFILLED / UNANSWERED / NO_ANSWER |
-| 9 | anyone | `Settle` (tag 12). Then `CloseBuffer` (tag 26), which returns the buffer's rent to the submitter, and `CloseRequest` (tag 13), which returns the rent to the payer: the requester may close at once, anyone after `CLOSE_GRACE` (216,000 slots) past the settlement (`SETTLE_SLOT`). | settled |
+| 9 | anyone | `Settle` (tag 12). Then `CloseBuffer` (tag 26), which returns the buffer's rent to the submitter, and `CloseRequest` (tag 13), which returns the rent to the payer and delivers whatever the escrow still holds to the requester: the requester may close at once, anyone after `CLOSE_GRACE` (216,000 slots) past the settlement (`SETTLE_SLOT`). | settled |
 
 The seat may release until `release_end = max(deadline, commit_slot + 150)`.
 
@@ -118,7 +129,24 @@ fails before any `Date` is read.
 **The deadline slot.** `Seal` requires `slot < deadline`, and the seat refuses a commitment at `slot ≥ deadline`, so
 no seal lands that the seat will not release on. `CreateRequest` refuses a deadline more than `MAX_DEADLINE_SLOTS`
 (about a year) after its slot, so `release_end`, the open grace after it and the close grace after `Settle` are all
-slots that come: every request settles and closes.
+slots that come: every request becomes **eligible** to settle and close. Eligible, not settled: `Settle`,
+`CloseBuffer` and `CloseRequest` are transactions someone sends, and nobody is paid to send them (a reward for them
+would be farmed: anyone could create requests to collect it).
+
+**Who finishes a request.** Each party's own software sends what pays it or returns its rent (`crates/pqtlsn-cli/src/finish.rs`):
+
+| Party | Sends | Why it is in its interest | Software |
+|---|---|---|---|
+| prover (pool) | `Open` of a released response; `Settle` once eligible; `CloseBuffer` of its buffer, and of the orphan upload of a claim that lapsed | an opened FULFILLED (or UNANSWERED under `PAY_ON_ANSWER`) pays its fee; the buffer's rent is its own | `pqtlsn prove`, `pqtlsn prover-daemon` (every poll, for every request it claimed) |
+| seat | `Settle` of a request it released, once concluded or past the open grace | it is paid at settlement | `pqtlsn notary-daemon` with `chain.settle_cmd` |
+| requester (mode A) | everything above, then `CloseRequest` | its answer, its rent | `pqtlsn prove` |
+| requester (pool), payer | `CloseRequest` | its rent, and any refund the escrow holds | `pqtlsn-sol close-request`, a consumer program's own close |
+
+`pqtlsn prove` settles a request that concluded while it ran; one still waiting (released and unopened, committed and
+unreleased) it reports with the slot after which it may settle (`settles_after_slot`). Nothing guarantees that any of
+these parties acts: a request whose parties all walk away stays on-chain, its escrow and rent locked, until one of them
+(or a stranger, at its own cost) sends the transaction. Only `Settle` and the stranger's `CloseRequest` after its grace
+are open to anyone; neither pays its sender.
 
 ## 4. What the seat signs
 
@@ -136,6 +164,12 @@ The seat:
 - holds no stake, and nothing is slashed.
 
 ## 5. Trust
+
+**One seat is one trust root.** The submitter and the seat need not be two people. A seat's operator can run its own
+prover and claim the pool requests that name its seat (with a fresh key, which the chain cannot tell from a stranger's),
+collect both fees, and forge. Naming an independent prover separates them only if the seat serves that prover and that
+prover stays live. So a pool answer is as good as its seat and no better, and a consumer that needs more combines
+sessions on seats whose operators it believes are different (FEEDS.md): extra prover keys add nothing.
 
 **Forgery.** A forged answer needs the submitter together with the seat, or a broken assumption. The assumptions are:
 - ChaCha20-Poly1305 tags;
@@ -207,11 +241,42 @@ funded after an upgrade.
 The seat refuses a request whose seat fee is below its own minimum (`"min_seat_fee"` in the daemon's `"chain"` block,
 `--sol-seat-min-fee` in process; default 0), at its hello, before any work.
 
+**When the prover is paid.** UNANSWERED is a whole, authentic HTTP response that does not match: a dated absence (a
+usable negative), but also a 403, a 429, a 5xx or a challenge page, which say nothing about the value and which a
+prover at a bad vantage point can produce. The chain sees the response, not whose fault it was, so the requester
+chooses at creation, as part of its signed policy (`PROVER_PAY`, returned by `account::answer`): `PAY_ON_ANSWER` (0,
+the default, for requests whose negative is meaningful) pays the prover for any authentic answer; `PAY_ON_MATCH` (1,
+`pqtlsn-sol create-request --pay-on-match`; the consumer example uses it) pays it only for FULFILLED, so the prover
+carries the server's errors and prices them (`min_prover_fee_on_match` in the prover daemon). The seat is paid for its
+release either way: that is its work, and the chain sees it.
+
+**The seat fee buys a release, not an attempt.** A prover can run a session with a seat and never seal; the request
+then expires and both fees return to the requester. The chain cannot say whose fault an unsealed session was (the
+prover's walk, the seat's silence, the network), so there is no attempt fee. A seat's operator bounds attempts instead
+(`docs/RUNNING_A_SEAT.md`): an allowlist of prover keys (`limits.provers`), a binding of prover keys to the Solana keys
+they claim with (`limits.prover_accounts`, which also makes a request's named prover the only one it serves), a session
+rate and failure budget per prover key (`limits.per_prover`), and the hello puzzle (`limits.puzzle_bits`) against many
+keys.
+
+**Refunds never hold payments up.** `Settle` reads the requester's token account only when the requester is owed
+something, and pays it only if it is a plain DREGG account of the requester's that takes a transfer; otherwise the
+refund stays in the escrow and `CloseRequest` delivers it. A requester that closes or changes its token account delays
+its own refund, never the prover's or the seat's fee.
+
+**What the token does and does not do.** DREGG is what fees and escrow are denominated in, and nothing else: no stake,
+bond, collateral, vote or slashing rests on it, and holding it earns nothing. Security rests on the cryptography of §5
+and on the seats a consumer chooses; the token secures nothing. A fixed supply is not a stable price: fees are fixed
+amounts at creation, so a price move changes what a request is worth to its prover and seat (a seat may refuse at its
+hello, a prover may walk before sealing), never what is escrowed. Operators set their minimums from off-chain quotes; the
+program reads no price.
+
 The rule: no escrowed amount moves from one party to another unless only that party's deviation reaches the outcome.
 
 | Outcome | Prover fee | Seat fee | Builders' fee |
 |---|---|---|---|
-| FULFILLED, UNANSWERED | prover | the seat, if its release landed | 5% of each fee paid |
+| FULFILLED | prover | the seat, if its release landed | 5% of each fee paid |
+| UNANSWERED, `PROVER_PAY` = `PAY_ON_ANSWER` (the default) | prover | the seat, if its release landed | 5% of each fee paid |
+| UNANSWERED, `PROVER_PAY` = `PAY_ON_MATCH` | requester | the seat, if its release landed | 5% of the seat fee; the rest to the requester |
 | NO_ANSWER | requester | the seat, if its release landed | 5% of the seat fee; the rest to the requester |
 | RELEASED, never opened, after `OPEN_GRACE` | requester | the seat | 5% of the seat fee; the rest to the requester |
 | pool claim lapsed, nothing sealed | — (the request reopens) | — | — |
@@ -225,11 +290,12 @@ At 2026-12-09 prices (SOL $61.13, DREGG $0.0007032, mainnet rent 2,575 lamports 
 
 ## 7. Policy
 
-A request names its policy in `CreateRequest` (tag 30), signed by the requester as every field is. The program stores
+A request names its policy in `CreateRequest` (tag 42), signed by the requester as every field is. The program stores
 it, refuses at creation a value it does not know, and `account::answer` returns it:
 - the request shape (`REQUEST_SHAPE`): one joint record, a proved tail, or a prover-held tail;
 - disclosure (`DISCLOSURE`): the full response, or a fact proved to the seat, with its predicate (`FACT_POLICY`, in
-  clear).
+  clear);
+- when the prover is paid (`PROVER_PAY`): for any authentic answer, or only when every query matched (§6).
 
 The engine is the statement's, and `Answer` returns it with the request's `MODE`. One rule,
 `request::policy_allows(shape, disclosure, engine, queries)`, says which combinations are implemented. The
@@ -242,8 +308,9 @@ program applies it at `Commit` and the seat at its hello, and both refuse any ot
 The statement's `split` byte must be one the shape allows. A share release for a fact request is refused. Under a tail
 shape a 408 concludes NO_ANSWER (`0x300 | 408`), since the prover sends the last records itself and could provoke it.
 
-A pool request takes only the joint shape (`CreateRequest` refuses another): a pool prover is a stranger, and a tail
-shape would let it, or the seat on the path, choose the question's body.
+A pool request takes only the joint shape and full disclosure (`CreateRequest` refuses another): a pool prover is a
+stranger, and a tail shape would let it, or the seat on the path, choose the question's body; a fact is about the
+requester's own credential.
 
 No statement version is added for the policy: `H_C` names the request account, whose policy cannot change after
 creation. An off-chain receipt does not carry it.
@@ -268,7 +335,7 @@ creation. An off-chain receipt does not carry it.
 
 ## 9. Facts proved to the seat
 
-Mode A, two parties, the asymmetric engine, one joint record.
+Mode A only (`CreateRequest` refuses a pool fact), two parties, the asymmetric engine, one joint record.
 1. The requester commits and uploads the ciphertext as usual, with no pad.
 2. It posts the fact (`PostFact`, tag 28): the predicate's output, the subject under the subject flag, and the
    response's `Date`.

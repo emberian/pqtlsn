@@ -2,7 +2,7 @@
 //! emulator (one-way delay and a rate limit with a drop-tail queue, both directions).
 //!
 //! ```text
-//! transport_bench echo   [--delay-ms D] [--rate-mbit R] [--queue-kb Q]
+//! transport_bench echo   [--delay-ms D] [--rate-mbit R] [--queue-kb Q] [--webtransport PORT]
 //! transport_bench replay --trace prover.trace [--delay-ms D] [--rate-mbit R] [--queue-kb Q]
 //! transport_bench replay --trace prover.trace --bind 0.0.0.0:P --public A.B.C.D:P --probe out.txt
 //! transport_bench dial <registration hex> --trace notary.trace [--bind 0.0.0.0:0] [--probe out.txt]
@@ -18,6 +18,10 @@
 //! prover's side of a recorded session (`record_trace`) and prints `RESULT {json}`. `D` is the
 //! one-way delay, so the round trip is `2 D`. The process exits when its stdin closes, so no
 //! listener outlives the test that started it.
+//!
+//! `--webtransport PORT` (echo and replay, without the emulator): also a WebTransport endpoint on
+//! the same IP at UDP `PORT` (0: any), with the same ticket; `REG` is then the 120-byte form and a
+//! browser picks either. `PEER` lines say which carried each link.
 
 use pqtlsn_transport::admission::{Admission, Bounds};
 use pqtlsn_transport::datagram::{Datagrams, Udp, Wake};
@@ -87,8 +91,10 @@ fn main() {
     // address (Firefox runs no ICE to loopback, so its tests bind a LAN address).
     let sock = if shimmed { "127.0.0.1:0".parse().unwrap() } else { bind };
     let public = arg("--public").map(|s| s.parse::<SocketAddr>().unwrap());
+    let cert = generate_certificate();
+    let ep_secret = cert.private_key.clone();
     let ep = DirectEndpoint::bind_on(
-        DirectConfig { bind: sock, public, cert: generate_certificate(), admission: Admission::new(bounds) },
+        DirectConfig { bind: sock, public, cert, admission: Admission::new(bounds.clone()) },
         probed(Udp::bind(sock).unwrap()),
     )
     .unwrap();
@@ -96,6 +102,20 @@ fn main() {
     if shimmed {
         reg = Registration { addr: emulator(bind, reg.addr, delay, rate, queue), ..reg };
     }
+    let wt = arg("--webtransport").map(|port| {
+        assert!(!shimmed, "--webtransport runs without the emulator");
+        let port: u16 = port.parse().expect("--webtransport PORT");
+        let wt = pqtlsn_transport::wt::WtEndpoint::bind(pqtlsn_transport::wt::WtConfig {
+            bind: SocketAddr::new(bind.ip(), port),
+            public: public.map(|p| SocketAddr::new(p.ip(), port)),
+            secret: ep_secret.clone(),
+            admission: Admission::new(bounds.clone()),
+        })
+        .unwrap();
+        reg.webtransport = Some(wt.offer().unwrap());
+        assert_eq!(wt.ticket(), reg.ticket);
+        wt
+    });
     println!("REG {}", reg.encode().iter().map(|b| format!("{b:02x}")).collect::<String>());
     std::thread::spawn(|| {
         // Exit when the parent closes our stdin.
@@ -103,9 +123,15 @@ fn main() {
         std::process::exit(0);
     });
     loop {
-        let Some(a) = ep.accept(Duration::from_secs(3600)) else { continue };
+        let (a, how) = match ep.accept(Duration::from_millis(50)) {
+            Some(a) => (a, "webrtc-direct"),
+            None => match wt.as_ref().and_then(|w| w.accept(Duration::from_millis(50))) {
+                Some(a) => (a, "webtransport"),
+                None => continue,
+            },
+        };
         let _ = a.permit.claimed(Instant::now());
-        println!("PEER {}", a.peer);
+        println!("PEER {} {how}", a.peer);
         let mode = mode.clone();
         let trace = trace.clone();
         std::thread::spawn(move || {
