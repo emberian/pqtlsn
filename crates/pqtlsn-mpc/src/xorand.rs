@@ -313,6 +313,17 @@ pub enum Artifact {
     AddModQ,
     /// `(x + y) mod 2^128`. Theorem `PqTlsn.Circuit.Arith.add_circuit_eval`.
     Add2e128,
+    /// `(x * y) mod (2^130 - 5)` for any 130-bit `x`, `y` (unreduced operands allowed), layout as
+    /// [`Artifact::AddModP1305`]. Theorem `PqTlsn.Circuit.MulMod.mulMod_circuit_eval`.
+    /// 34,594 rows.
+    MulModP1305,
+    /// The verdict on one response record (`crate::respcheck`). Inputs, least significant bit first:
+    /// the shares `Ap` (0), `As` (130), `Bp` (260), `Bs` (390), `accp` (520), `accs` (650), `r` (780),
+    /// `s` (910, 128 bits), `T` (1038, 128), `λ1` (1166), `λ2` (1296), `Δ` (1426), `K` (1556),
+    /// `M` (1686), `last` (1816, 8), `alert` (1824, 16). Outputs `pass`, `pass · last`,
+    /// `pass · alert`, with `pass = (A = r B) ∧ ((acc + s) mod 2^128 = T) ∧ (Δ Zs + K = M)` mod
+    /// `2^130 - 5`. Theorem `PqTlsn.Circuit.RespCheck.respVerdict_eval`. 146,385 rows.
+    RespVerdict,
     /// One byte (bit `j` at input `j`) to `0x20 <= v <= 0x7e`. Theorem
     /// `PqTlsn.Circuit.Arith.printable_circuit_eval` (all 256 bytes).
     PrintableAscii,
@@ -373,7 +384,7 @@ pub enum Artifact {
 }
 
 impl Artifact {
-    pub const ALL: [Self; 40] = [
+    pub const ALL: [Self; 42] = [
         Self::Sha256Compress,
         Self::Sha512Compress,
         Self::KeccakF1600,
@@ -389,6 +400,8 @@ impl Artifact {
         Self::SubModP25519,
         Self::AddModQ,
         Self::Add2e128,
+        Self::MulModP1305,
+        Self::RespVerdict,
         Self::PrintableAscii,
         Self::Cbd2Count,
         Self::Aes128Expand,
@@ -448,6 +461,8 @@ impl Artifact {
             Self::SubModP25519 => "sub_mod_p25519",
             Self::AddModQ => "add_mod_q",
             Self::Add2e128 => "add_2e128",
+            Self::MulModP1305 => "mul_mod_p1305",
+            Self::RespVerdict => "resp_verdict",
             Self::PrintableAscii => "printable_ascii",
             Self::Cbd2Count => "cbd2_count",
             Self::Aes128Expand => "aes128_expand",
@@ -495,6 +510,8 @@ impl Artifact {
             Self::SubModP25519 => include_str!("../artifacts/sub_mod_p25519.xorand"),
             Self::AddModQ => include_str!("../artifacts/add_mod_q.xorand"),
             Self::Add2e128 => include_str!("../artifacts/add_2e128.xorand"),
+            Self::MulModP1305 => include_str!("../artifacts/mul_mod_p1305.xorand"),
+            Self::RespVerdict => include_str!("../artifacts/resp_verdict.xorand"),
             Self::PrintableAscii => include_str!("../artifacts/printable_ascii.xorand"),
             Self::Cbd2Count => include_str!("../artifacts/cbd2_count.xorand"),
             Self::Aes128Expand => include_str!("../artifacts/aes128_expand.xorand"),
@@ -1425,6 +1442,43 @@ mod tests {
                 assert_eq!(bits_to_bytes(&got), want);
                 eprintln!("handshake program n {n} k {k}: {} AND", built.ands);
             }
+        }
+    }
+
+    /// The Lean-emitted multiplier modulo `2^130 - 5` against `Fe1305`, on random operands and on
+    /// unreduced ones (`p .. 2^130 - 1`), which the theorem covers.
+    #[test]
+    fn mul_mod_p1305_matches_the_field() {
+        use crate::circuit::bytes_to_bits;
+        use pqtlsn_crypto::field::Fe1305;
+        use pqtlsn_crypto::rng::Prg;
+        let raw = |v: u128, top: u8| -> Vec<bool> {
+            let mut b = v.to_le_bytes().to_vec();
+            b.push(top);
+            bytes_to_bits(&b)[..130].to_vec()
+        };
+        let fe = |v: u128, top: u8| {
+            let mut b = v.to_le_bytes().to_vec();
+            b.push(top);
+            Fe1305::from_bytes_le(&b)
+        };
+        let mut prg = Prg::new(&[0x3b; 32], 0);
+        let mut cases: Vec<(u128, u8, u128, u8)> = (0..24)
+            .map(|_| {
+                let x = prg.bytes(17);
+                let y = prg.bytes(17);
+                (u128::from_le_bytes(x[..16].try_into().unwrap()), x[16] & 3, u128::from_le_bytes(y[..16].try_into().unwrap()), y[16] & 3)
+            })
+            .collect();
+        // 2^130 - 1 (unreduced), p - 1, p (unreduced, = 0), 0, 1.
+        cases.extend([(u128::MAX, 3, u128::MAX, 3), (u128::MAX - 5, 3, u128::MAX - 4, 3), (0, 0, u128::MAX, 3), (1, 0, u128::MAX - 6, 3)]);
+        for (x, xt, y, yt) in cases {
+            let mut i = raw(x, xt);
+            i.extend(raw(y, yt));
+            let mut got = Artifact::MulModP1305.circuit().eval(&i);
+            got.resize(136, false);
+            let want = fe(x, xt).mul(&fe(y, yt)).to_bytes_le();
+            assert_eq!(crate::circuit::bits_to_bytes(&got), want[..17], "{x:x}/{xt} * {y:x}/{yt}");
         }
     }
 

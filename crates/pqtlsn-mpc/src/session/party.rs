@@ -116,6 +116,15 @@ impl AsParty for SessionParty {
     }
 }
 
+impl crate::respcheck::Engine for SessionParty {
+    fn party(&mut self) -> &mut Party {
+        &mut self.party
+    }
+    fn run(&mut self, stage: &Stage, inputs: &[u8]) -> Result<crate::garble::StageResult> {
+        self.run_stage(stage, inputs)
+    }
+}
+
 impl Drop for SessionParty {
     fn drop(&mut self) {
         if let Some(p) = self.sats_pad.as_mut() {
@@ -794,6 +803,32 @@ impl SessionParty {
         // The response is fixed: CATS_1 can no longer change what the server answered.
         self.hand_over_client_update()?;
         Ok(c)
+    }
+
+    /// The in-MPC response check ([`crate::respcheck`]) of a two-party, chain-ordered
+    /// ChaCha20-Poly1305 session, before the prover commits: the prover shows the seat the server's
+    /// records (`records`, from sequence number 0 under `SATS_0`; the seat passes `None`), the
+    /// server key and IV are derived from the kept `SATS_0`, and both learn per record whether its
+    /// tag is correct and, if so, its last plaintext byte and, for a 3-byte inner plaintext, its
+    /// alert bytes. The prover then commits under [`crate::respcheck::commit_rule`].
+    pub fn check_response(&mut self, records: Option<&[Vec<u8>]>) -> Result<(Vec<Vec<u8>>, Vec<crate::respcheck::Verdict>)> {
+        if self.cfg.release != ReleaseOrder::ChainOrdered || self.party.n() != 2 {
+            return Err(MpcError::Protocol("the response check runs in a two-party chain-ordered session"));
+        }
+        if self.cfg.suite != CipherSuite::ChaCha20Poly1305Sha256 {
+            return Err(MpcError::Protocol("the response check is built for ChaCha20-Poly1305"));
+        }
+        let sats = self.sats_wires.clone().ok_or(MpcError::Protocol("application keys first"))?;
+        let recs = if self.party.me() == 0 {
+            let r = records.ok_or(MpcError::Protocol("the prover holds the response"))?;
+            self.party.net.send(1, frame_records(r))?;
+            r.to_vec()
+        } else {
+            unframe_records(&self.party.net.recv(0)?).ok_or(MpcError::Malformed("relayed response"))?
+        };
+        let kiv = self.run_stage(&crate::respcheck::server_keys_stage(&sats)?, &[])?.kept;
+        let verdicts = crate::respcheck::check(self, &kiv, &recs, 0)?;
+        Ok((recs, verdicts))
     }
 
     /// Application traffic keys, and the seats' commitments to their shares of `SATS_0 xor pad`.

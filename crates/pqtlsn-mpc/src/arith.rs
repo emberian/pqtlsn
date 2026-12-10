@@ -56,6 +56,13 @@ fn elem_len<const K: u32, const C: u64>() -> usize {
 impl Party {
     /// Shares of the products `x[i] * y[i]` of additively shared values. Two rounds.
     pub fn arith_mul<const K: u32, const C: u64>(&mut self, x: &[Fp<K, C>], y: &[Fp<K, C>]) -> Result<Vec<Fp<K, C>>> {
+        self.mul_skewed(x, y, &[])
+    }
+
+    /// [`Party::arith_mul`], with this party as OT sender adding `skew[i] * 2^j` to the message
+    /// for bit `j` of product `i` (an empty `skew` is the honest protocol). The receiver's output
+    /// then moves by `skew[i]` times its share of `y[i]`: a deviation no check here detects.
+    pub(crate) fn mul_skewed<const K: u32, const C: u64>(&mut self, x: &[Fp<K, C>], y: &[Fp<K, C>], skew: &[Fp<K, C>]) -> Result<Vec<Fp<K, C>>> {
         assert_eq!(x.len(), y.len());
         let (me, k) = (self.me(), K as usize);
         let m = x.len();
@@ -82,7 +89,10 @@ impl Party {
                 let key = ots.key(t, p);
                 let p0: Fp<K, C> = hash_to_field(&h, key, t);
                 let p1: Fp<K, C> = hash_to_field(&h, key ^ delta, t);
-                let c1 = p0.add(&p1).add(&x[t / k].mul(&Fp::pow2(t % k)));
+                let mut c1 = p0.add(&p1).add(&x[t / k].mul(&Fp::pow2(t % k)));
+                if let Some(d) = skew.get(t / k) {
+                    c1 = c1.add(&d.mul(&Fp::pow2(t % k)));
+                }
                 msg.extend_from_slice(&c1.to_bytes_le()[..el]);
                 let m0 = Fp::select(dp[t] == 1, &p1, &p0);
                 out[t / k] = out[t / k].sub(&m0);
@@ -187,6 +197,73 @@ mod tests {
             let opened = all_ok(run_all(&mut parties, |p| p.arith_open(&zs[p.me()]))).unwrap();
             assert!(opened.iter().all(|o| *o == opened[0]));
         }
+    }
+
+    /// A Gilboa sender that adds `d * 2^j` on every bit of one product moves the receiver's output
+    /// by `d` times the receiver's share, so the pair's product by `d * y`, less a value the sender
+    /// knows. On `mpc_record`'s ladder of Poly1305 powers that is an error `d * r^m` of the
+    /// sender's choosing: it absorbs a change `Delta` to the block that multiplies `r^m`, and the
+    /// tag of the altered ciphertext comes out equal to the tag on the wire. This is what an
+    /// in-MPC response check built on these multiplications would have to exclude.
+    #[test]
+    fn a_skewing_sender_turns_an_altered_ciphertext_into_the_honest_tag() {
+        let (mut parties, _) = local_parties(2);
+        all_ok(run_all(&mut parties, Party::setup_ot)).unwrap();
+        let mut prg = Prg::new(&[77; 32], 0);
+        let r = Fe1305::random(&mut prg);
+        let r1 = Fe1305::random(&mut prg);
+        let shares = [r.sub(&r1), r1];
+        // Seven Poly1305 blocks, each a 16-byte block with the 2^128 bit set; block `i` is
+        // multiplied by `r^(k - i)`, as `mpc_record` accumulates.
+        let k = 7;
+        let c: Vec<Fe1305> = (0..k)
+            .map(|_| {
+                let mut b = [0u8; 17];
+                b[..16].copy_from_slice(&prg.bytes(16));
+                b[16] = 1;
+                Fe1305::from_bytes_le(&b)
+            })
+            .collect();
+        let acc = |c: &[Fe1305], powers: &[Fe1305]| c.iter().enumerate().fold(Fe1305::ZERO, |a, (i, ci)| a.add(&ci.mul(&powers[k - 1 - i])));
+        let honest: Vec<Fe1305> = (1..=k)
+            .scan(Fe1305::ONE, |p, _| {
+                *p = p.mul(&r);
+                Some(*p)
+            })
+            .collect();
+        // The path flips a bit of block k - 4 (multiplied by r^4).
+        let mut altered = c.clone();
+        let delta = Fe1305::pow2(5);
+        altered[k - 4] = altered[k - 4].add(&delta);
+        // The seat's skew: on the last doubling, whose receiver factor is r^4 (m = 4), product 0
+        // makes r^5, the power of block k - 5 and an input to no later product;
+        // d * c'[k - 5] = -delta cancels the change.
+        let m_skew = 4;
+        let d = delta.neg().mul(&altered[k - 5].invert());
+        all_ok(run_all(&mut parties, |p| p.ensure_abits(64 * 130))).unwrap();
+        let powers = all_ok(run_all(&mut parties, |p| {
+            let me = p.me();
+            let mut powers = vec![shares[me]];
+            while powers.len() < k {
+                let m = powers.len();
+                let cnt = m.min(k - m);
+                let top = vec![powers[m - 1]; cnt];
+                let skew: Vec<Fe1305> = if me == 1 && m == m_skew { vec![d] } else { Vec::new() };
+                let mut more = p.mul_skewed(&powers[..cnt], &top, &skew)?;
+                if me == 1 && m == m_skew {
+                    // The sender knows its own share of the receiver factor and takes it back out.
+                    more[0] = more[0].add(&d.mul(&powers[m - 1]));
+                }
+                powers.extend(more);
+            }
+            Ok(powers)
+        }))
+        .unwrap();
+        let summed: Vec<Fe1305> = (0..k).map(|i| powers[0][i].add(&powers[1][i])).collect();
+        assert_ne!(acc(&altered, &honest), acc(&c, &honest), "the change is visible to an honest computation");
+        // The accumulator the tag stage would get for the altered blocks is the honest one for
+        // the original blocks: tag(c') = tag on the wire, a pass.
+        assert_eq!(acc(&altered, &summed), acc(&c, &honest));
     }
 
     #[test]

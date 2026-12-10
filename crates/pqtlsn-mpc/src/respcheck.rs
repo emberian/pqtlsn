@@ -1,0 +1,650 @@
+//! The in-MPC response check: before the prover commits a response, the prover (party 0) and the
+//! seat (party 1) jointly learn, for each server record under ChaCha20-Poly1305, one bit (its tag is
+//! correct) and, when it is, the record's last plaintext byte and, for a 3-byte inner plaintext, its
+//! two alert bytes. Nothing else: not `r`, not `s`, not the tag. The server write key and IV are
+//! carried wires (kept from the stage that derives them); the ciphertext and the received tag are
+//! public to both (the prover shows them; they are public on-chain anyway).
+//!
+//! Per record, with `p = 2^130 - 5` and `k` Poly1305 blocks:
+//! 1. **Key block** ([`key_block_stage`]): ChaCha20 block 0 gives the clamped `r` and `s`; the prover
+//!    receives `r - R_S` for the seat's random `R_S`; `r`, `s`, the last plaintext byte and the first
+//!    two are kept.
+//! 2. **Ladder**: the shares of `P_j = r^j`, `j = 1..k`, by Gilboa multiplication ([`Party::arith_mul`]),
+//!    as `mpc_record` makes the request's tag. A cheating OT sender can add an error of its choice
+//!    proportional to a power of `r` (`arith::tests::a_skewing_sender_turns_an_altered_ciphertext_into_the_honest_tag`):
+//!    nothing below trusts the ladder.
+//! 3. **Commitment**: the seat commits to its shares with IT-MACs over `F_p` under the prover's `Δ`
+//!    (`M = K + Δ x`, [`commit_seat_shares`]). Opening another value needs `Δ`.
+//! 4. **Challenge `ρ`** (a coin toss after the commitment). Each party forms its share of
+//!    `A = Σ_(j<k) ρ^j P_(j+1)`, `B = Σ_(j<k) ρ^j P_j` (`P_0 = 1`) and `acc = Σ_i c_i P_(k-i)`.
+//! 5. **Inputs fixed** (a stage with no gates keeps both parties' shares of `A`, `B`, `acc`), then
+//!    **challenge `λ1, λ2`** (a second coin toss).
+//! 6. **Verdict** (the Lean-emitted `resp_verdict`, theorem `PqTlsn.Circuit.RespCheck.respVerdict_eval`):
+//!    `pass = (A = r B) ∧ ((acc + s) mod 2^128 = T) ∧ (Δ Zs + K = M)` with
+//!    `Zs = As + λ1 Bs + λ2 accs`, and the gated bytes.
+//!
+//! Against a seat that deviates anywhere:
+//! - The MAC check binds its kept inputs `As, Bs, accs` (fixed before `λ`) to the committed shares,
+//!   except with probability about `2/p`.
+//! - The commitments fix the values `P̃_j` before `ρ`. Then `A = r B` gives
+//!   `Σ_j ρ^j (P̃_(j+1) − r P̃_j) = 0`, so `P̃_j = r^j` for every `j`, except with probability `k/p`.
+//! - So `acc` is the true Poly1305 accumulator and `pass` is the true tag check.
+//! - The seat can force "fail" (it can stop anyway), never "pass".
+//!
+//! The prover gains nothing by forcing "pass" (it could commit anyway), so its inputs are not checked.
+
+use crate::circuit::{const_bytes, Bit, Builder};
+use crate::error::{MpcError, Result};
+use crate::gadgets;
+use crate::garble::{Handle, Output, Stage, StageResult};
+use crate::party::Party;
+use crate::xorand::Artifact;
+use pqtlsn_crypto::aead::chacha20_poly1305_mac_data;
+use pqtlsn_crypto::field::Fe1305;
+use pqtlsn_crypto::keccak::sha3_256_parts;
+use pqtlsn_crypto::{poly1305, tls13};
+
+/// Runs a stage on whichever engine the session uses, and lends its party.
+pub trait Engine {
+    fn party(&mut self) -> &mut Party;
+    fn run(&mut self, stage: &Stage, inputs: &[u8]) -> Result<StageResult>;
+}
+
+/// What the check opened about one record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Verdict {
+    /// The record's tag is correct.
+    pub pass: bool,
+    /// Its last plaintext byte (the content type when unpadded); 0 unless `pass`.
+    pub last: u8,
+    /// Its first two plaintext bytes when the inner plaintext is 3 bytes (an alert's level and
+    /// description); 0 otherwise or unless `pass`.
+    pub alert: [u8; 2],
+}
+
+fn from_bits(bits: &[u8]) -> Vec<u8> {
+    bits.chunks(8).map(|c| c.iter().enumerate().fold(0u8, |a, (i, b)| a | ((b & 1) << i))).collect()
+}
+
+fn fe_bits(v: &Fe1305) -> Vec<u8> {
+    (0..130).map(|i| u8::from(v.bit(i))).collect()
+}
+
+fn fe_const(v: &Fe1305) -> Vec<Bit> {
+    (0..130).map(|i| if v.bit(i) { Bit::ONE } else { Bit::ZERO }).collect()
+}
+
+fn fe_from_bits(b: &[u8]) -> Fe1305 {
+    let mut b = b.to_vec();
+    b.resize(136, 0);
+    Fe1305::from_bytes_le(&from_bits(&b))
+}
+
+/// A record's ciphertext and tag: `header(5) ‖ ct ‖ tag(16)`.
+fn split(record: &[u8]) -> Result<(&[u8], &[u8])> {
+    if record.len() < 5 + 1 + 16 || record[..3] != [0x17, 0x03, 0x03] || usize::from(u16::from_be_bytes([record[3], record[4]])) != record.len() - 5 {
+        return Err(MpcError::Malformed("a response record"));
+    }
+    Ok((&record[5..record.len() - 16], &record[record.len() - 16..]))
+}
+
+/// The Poly1305 blocks of a record's MAC input, as field elements.
+fn mac_blocks(ct: &[u8]) -> Vec<Fe1305> {
+    poly1305::blocks(&chacha20_poly1305_mac_data(&tls13::record_aad(ct.len() + 16), ct))
+}
+
+/// Step 1 for the record `seq` with ciphertext `ct` (the inner plaintext's length), two parties.
+/// Carries `key ‖ iv` (352 handles). The seat inputs `R_S` (130 bits); output 0, to the prover, is
+/// `r − R_S mod p`. Keeps `r` (130), `s` (128), the last plaintext byte (8) and, when `ct` is 3
+/// bytes, the first two (16; constant zero otherwise).
+#[must_use]
+pub fn key_block_stage(key_iv: &[Handle], seq: u64, ct: &[u8]) -> Stage {
+    let mut b = Builder::new();
+    let key = b.carried(256);
+    let iv = b.carried(96);
+    let mut seq_pad = [0u8; 12];
+    seq_pad[4..].copy_from_slice(&seq.to_be_bytes());
+    let nonce = b.xor_many(&iv, &const_bytes(&seq_pad));
+    let block0 = gadgets::chacha20_block(&mut b, &key, 0, &nonce);
+    let clamp = const_bytes(&poly1305::clamp_r(&[0xff; 16]));
+    let mut r: Vec<Bit> = (0..128).map(|i| b.and(block0[i], clamp[i])).collect();
+    r.extend([Bit::ZERO, Bit::ZERO]);
+    let s = block0[128..256].to_vec();
+    let l = ct.len();
+    let blk = gadgets::chacha20_block(&mut b, &key, 1 + ((l - 1) / 64) as u32, &nonce);
+    let off = (l - 1) % 64;
+    let last = b.xor_many(&blk[8 * off..8 * off + 8], &const_bytes(&ct[l - 1..]));
+    let alert = if l == 3 { b.xor_many(&blk[..16], &const_bytes(&ct[..2])) } else { vec![Bit::ZERO; 16] };
+    let rs = b.inputs(1, 130);
+    let r0 = gadgets::sub_mod(&mut b, &r, &rs, &Fe1305::modulus());
+    let mut keep = r;
+    keep.extend(s);
+    keep.extend(last);
+    keep.extend(alert);
+    let id = sha3_256_parts(&[b"pqtlsn/respcheck/key-block", &seq.to_be_bytes(), &(l as u64).to_le_bytes(), ct]);
+    Stage { id, circuit: b.finish(), carried: key_iv.to_vec(), outputs: vec![Output { bits: r0, to: vec![0] }], keep }
+}
+
+/// The server write key and IV from the kept `SATS_0` of a SHA-256 suite (256 handles):
+/// `traffic_keys_sha256` (theorem `PqTlsn.Circuit.Resumption.trafficKeys_eval`), kept as
+/// `key ‖ iv` (352 handles) for [`check`]. Opens nothing.
+pub fn server_keys_stage(sats: &[Handle]) -> Result<Stage> {
+    if sats.len() != 256 {
+        return Err(MpcError::Protocol("the response check carries SATS_0 of a SHA-256 suite"));
+    }
+    let mut b = Builder::new();
+    let s = b.carried(256);
+    let keep = crate::xorand::Program::TrafficKeysSha256.prog().instantiate(&mut b, &s);
+    Ok(Stage { id: sha3_256_parts(&[b"pqtlsn/respcheck/server-keys"]), circuit: b.finish(), carried: sats.to_vec(), outputs: vec![], keep })
+}
+
+/// Step 2: this party's shares of `r^1 .. r^k` from its share of `r` (the ladder of `mpc_record`).
+fn ladder(p: &mut Party, r: Fe1305, k: usize, dev: &Deviation) -> Result<Vec<Fe1305>> {
+    let mut powers = vec![r];
+    while powers.len() < k {
+        let m = powers.len();
+        let cnt = m.min(k - m);
+        let top = vec![powers[m - 1]; cnt];
+        let skew = if p.me() == 1 { dev.skew.iter().filter(|(at, _)| *at == m).map(|(_, d)| *d).collect() } else { Vec::new() };
+        let mut more = p.mul_skewed(&powers[..cnt], &top, &skew)?;
+        if p.me() == 1 && dev.compensate {
+            for (i, d) in skew.iter().enumerate() {
+                more[i] = more[i].add(&d.mul(&powers[m - 1]));
+            }
+        }
+        powers.extend(more);
+    }
+    Ok(powers)
+}
+
+/// Step 3: the seat commits to `xs` (its values) under the prover's `delta`. Returns the prover's
+/// keys `K`, or the seat's MACs `M`, with `M = K + delta * x` for every committed `x`. One Gilboa
+/// product per value: `delta` on every OT of the prover, the bits of a random `u` as the seat's
+/// choices, then `x - u` in the clear.
+pub(crate) fn commit_seat_shares(p: &mut Party, delta: &Fe1305, xs: &[Fe1305]) -> Result<Vec<Fe1305>> {
+    let n = xs.len();
+    if p.me() == 0 {
+        let prod = p.arith_mul(&vec![*delta; n], &vec![Fe1305::ZERO; n])?;
+        let msg = p.net.recv(1)?;
+        if msg.len() != 17 * n {
+            return Err(MpcError::Malformed("commitment offsets"));
+        }
+        Ok((0..n)
+            .map(|j| {
+                let d = Fe1305::from_bytes_le(&msg[17 * j..17 * j + 17]);
+                prod[j].neg().sub(&delta.mul(&d))
+            })
+            .collect())
+    } else {
+        let u: Vec<Fe1305> = (0..n).map(|_| Fe1305::random(&mut p.prg)).collect();
+        let prod = p.arith_mul(&vec![Fe1305::ZERO; n], &u)?;
+        let mut msg = Vec::with_capacity(17 * n);
+        for (x, uj) in xs.iter().zip(&u) {
+            msg.extend_from_slice(&x.sub(uj).to_bytes_le()[..17]);
+        }
+        p.net.send(0, msg)?;
+        Ok(prod)
+    }
+}
+
+/// A public challenge neither party chose: each commits to a seed, then both open.
+fn coin_toss(p: &mut Party, tag: &[u8]) -> Result<[u8; 32]> {
+    let me = (p.me() as u32).to_le_bytes();
+    let seed = p.prg.seed();
+    p.net.broadcast(&sha3_256_parts(&[b"pqtlsn/respcheck/toss", tag, &p.sid, &me, &seed]))?;
+    let coms = p.net.recv_broadcasts()?;
+    p.net.check_broadcasts()?;
+    p.net.broadcast(&seed)?;
+    let seeds = p.net.recv_broadcasts()?;
+    p.net.check_broadcasts()?;
+    let mut all = vec![seed];
+    for q in p.net.peers() {
+        let s: [u8; 32] = seeds[q].as_slice().try_into().map_err(|_| MpcError::Malformed("coin toss seed"))?;
+        if sha3_256_parts(&[b"pqtlsn/respcheck/toss", tag, &p.sid, &(q as u32).to_le_bytes(), &s]).as_slice() != coms[q].as_slice() {
+            return Err(MpcError::Cheat { check: crate::error::Check::Broadcast, peer: Some(q) });
+        }
+        all.push(s);
+    }
+    all.sort_unstable();
+    let parts: Vec<&[u8]> = [b"pqtlsn/respcheck/coins".as_slice(), tag, &p.sid].into_iter().chain(all.iter().map(<[u8; 32]>::as_slice)).collect();
+    Ok(sha3_256_parts(&parts))
+}
+
+fn challenge(coins: &[u8; 32], i: u8) -> Fe1305 {
+    Fe1305::from_bytes_le(&sha3_256_parts(&[b"pqtlsn/respcheck/challenge", coins, &[i]])[..16])
+}
+
+/// A seat's deviations, for the tests that show they gain nothing. Empty in a session.
+#[derive(Clone, Default)]
+pub(crate) struct Deviation {
+    /// `(m, d)`: on the ladder's doubling `m`, skew product `i` (the `i`-th entry with that `m`) by `d`.
+    pub skew: Vec<(usize, Fe1305)>,
+    /// Take `d * (own share of r^m)` back out, so the skew is exactly `d * r^m`.
+    pub compensate: bool,
+    /// Added to the seat's kept share of `acc` of record `.0`.
+    pub acc_offset: Option<(usize, Fe1305)>,
+}
+
+/// Check `records` (each `17 03 03 ‖ len ‖ ct ‖ tag`, sequence numbers from `first_seq`) under the
+/// carried server `key ‖ iv`. Both parties pass the same records (the caller has the prover show
+/// them to the seat); a disagreement aborts at the first stage, whose id binds the ciphertext.
+pub fn check<E: Engine>(e: &mut E, key_iv: &[Handle], records: &[Vec<u8>], first_seq: u64) -> Result<Vec<Verdict>> {
+    check_with(e, key_iv, records, first_seq, &Deviation::default())
+}
+
+pub(crate) fn check_with<E: Engine>(e: &mut E, key_iv: &[Handle], records: &[Vec<u8>], first_seq: u64, dev: &Deviation) -> Result<Vec<Verdict>> {
+    if e.party().n() != 2 {
+        return Err(MpcError::Protocol("the response check is two-party"));
+    }
+    let me = e.party().me();
+    let parsed: Vec<(&[u8], &[u8])> = records.iter().map(|r| split(r)).collect::<Result<_>>()?;
+    // 1-2. Key blocks and ladders.
+    let mut kept = Vec::with_capacity(records.len());
+    let mut powers = Vec::with_capacity(records.len());
+    for (i, (ct, _)) in parsed.iter().enumerate() {
+        let rs = Fe1305::random(&mut e.party().prg);
+        let inputs = if me == 1 { fe_bits(&rs) } else { Vec::new() };
+        let out = e.run(&key_block_stage(key_iv, first_seq + i as u64, ct), &inputs)?;
+        let r = if me == 0 { fe_from_bits(out.outputs[0].as_ref().ok_or(MpcError::Protocol("the prover's share of r"))?) } else { rs };
+        let k = mac_blocks(ct).len();
+        let none = Deviation::default();
+        powers.push(ladder(e.party(), r, k, if i == 0 { dev } else { &none })?);
+        kept.push(out.kept);
+    }
+    // 3. The seat's commitments, under the prover's delta.
+    let delta = Fe1305::random(&mut e.party().prg);
+    let flat: Vec<Fe1305> = powers.iter().flatten().copied().collect();
+    let macs = commit_seat_shares(e.party(), &delta, &flat)?;
+    // 4. rho; every party's shares of A, B, acc, and the matching MAC combinations.
+    let rho = challenge(&coin_toss(e.party(), b"rho")?, 0);
+    let mut lin = Vec::with_capacity(records.len());
+    let mut at = 0;
+    for (i, (ct, _)) in parsed.iter().enumerate() {
+        let pw = &powers[i];
+        let k = pw.len();
+        let blocks = mac_blocks(ct);
+        // Coefficients on P_1 .. P_k (index q - 1): A has rho^(q-1), B has rho^q (q < k), acc c_(k-q).
+        let mut ca = Vec::with_capacity(k);
+        let mut cb = Vec::with_capacity(k);
+        let mut rp = Fe1305::ONE;
+        for q in 1..=k {
+            ca.push(rp);
+            rp = rp.mul(&rho);
+            cb.push(if q < k { rp } else { Fe1305::ZERO });
+        }
+        let cacc: Vec<Fe1305> = (1..=k).map(|q| blocks[k - q]).collect();
+        let dot = |c: &[Fe1305], v: &[Fe1305]| c.iter().zip(v).fold(Fe1305::ZERO, |a, (x, y)| a.add(&x.mul(y)));
+        let (a, mut b, mut acc) = (dot(&ca, pw), dot(&cb, pw), dot(&cacc, pw));
+        if me == 0 {
+            b = b.add(&Fe1305::ONE);
+        }
+        if me == 1 {
+            if let Some((r, d)) = dev.acc_offset {
+                if r == i {
+                    acc = acc.add(&d);
+                }
+            }
+        }
+        let tags = &macs[at..at + k];
+        at += k;
+        lin.push(([a, b, acc], [dot(&ca, tags), dot(&cb, tags), dot(&cacc, tags)]));
+    }
+    // 5. The shares of A, B, acc become input wires, fixed before lambda.
+    let mut b1 = Builder::new();
+    let mut keep1 = Vec::new();
+    for _ in &parsed {
+        for party in [0usize, 1, 0, 1, 0, 1] {
+            keep1.extend(b1.inputs(party, 130));
+        }
+    }
+    let ids: Vec<&[u8]> = parsed.iter().map(|(ct, _)| *ct).collect();
+    let fixed = Stage {
+        id: sha3_256_parts(&[&[b"pqtlsn/respcheck/fixed".as_slice()], ids.as_slice()].concat()),
+        circuit: b1.finish(),
+        carried: vec![],
+        outputs: vec![],
+        keep: keep1,
+    };
+    // In declaration order: per record A, B, acc, each party's own.
+    let mine: Vec<u8> = lin.iter().flat_map(|(v, _)| v.iter().flat_map(fe_bits)).collect();
+    let fixed = e.run(&fixed, &mine)?.kept;
+    let coins = coin_toss(e.party(), b"lambda")?;
+    let (l1, l2) = (challenge(&coins, 1), challenge(&coins, 2));
+    // 6. The verdicts, one Lean-emitted circuit per record in one stage.
+    let mut b2 = Builder::new();
+    let mut carried = Vec::new();
+    let delta_in = b2.inputs(0, 130);
+    let mut outs = Vec::new();
+    for (i, (_, tag)) in parsed.iter().enumerate() {
+        let shares = &fixed[780 * i..780 * (i + 1)];
+        // Ap As Bp Bs accp accs: B1 declared them A_p A_s B_p B_s acc_p acc_s.
+        let mut x = b2.carried(780);
+        carried.extend_from_slice(shares);
+        let rk = b2.carried(282);
+        carried.extend_from_slice(&kept[i]);
+        let (r, rest) = rk.split_at(130);
+        let (s, rest) = rest.split_at(128);
+        let (last, alert) = rest.split_at(8);
+        x.extend_from_slice(r);
+        x.extend_from_slice(s);
+        x.extend(const_bytes(tag));
+        x.extend(fe_const(&l1));
+        x.extend(fe_const(&l2));
+        x.extend_from_slice(&delta_in);
+        x.extend(b2.inputs(0, 130));
+        x.extend(b2.inputs(1, 130));
+        x.extend_from_slice(last);
+        x.extend_from_slice(alert);
+        outs.push(Output { bits: Artifact::RespVerdict.circuit().instantiate(&mut b2, &x), to: vec![0, 1] });
+    }
+    // Inputs in declaration order: the prover's delta, then per record its key K of
+    // Zs = As + l1 Bs + l2 accs; the seat's per record its MAC M of the same.
+    let mut my_inputs = if me == 0 { fe_bits(&delta) } else { Vec::new() };
+    for (_, [ta, tb, tacc]) in &lin {
+        my_inputs.extend(fe_bits(&ta.add(&l1.mul(tb)).add(&l2.mul(tacc))));
+    }
+    let verdict =
+        Stage { id: sha3_256_parts(&[b"pqtlsn/respcheck/verdict".as_slice(), &coins]), circuit: b2.finish(), carried, outputs: outs, keep: vec![] };
+    let out = e.run(&verdict, &my_inputs)?;
+    out.outputs
+        .iter()
+        .map(|o| {
+            let v = o.as_ref().ok_or(MpcError::Protocol("a verdict"))?;
+            if v.len() != 25 {
+                return Err(MpcError::Malformed("a verdict"));
+            }
+            let pass = v[0] == 1;
+            let last = from_bits(&v[1..9])[0];
+            let al = from_bits(&v[9..25]);
+            Ok(Verdict { pass, last, alert: [al[0], al[1]] })
+        })
+        .collect()
+}
+
+/// Why an honest prover does not commit a checked response ([`commit_rule`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// Record `.0` failed its tag: altered on the path (or by the seat's abort).
+    BadTag(usize),
+    /// Record `.0` ends in a zero byte: padded, so its content type is not what the check saw.
+    Padded(usize),
+    /// Record `.0` is an alert other than `close_notify` (level, description), or an alert record
+    /// that is not exactly two bytes.
+    Alert(usize, u8, u8),
+    /// Record `.0` has a content type the program refuses.
+    ContentType(usize, u8),
+    /// The policy requires `close_notify` and the stream did not end in one.
+    NoCloseNotify,
+}
+
+/// The prover's commit rule over the checked records: how many to commit (through the first
+/// `close_notify`), or why not to commit at all. It mirrors what the program's `Open` refuses at the
+/// TLS layer and the check could show: every committed record passes its tag; each is handshake
+/// (22) or application data (23), except that the last may be `close_notify` (21, a 3-byte inner
+/// plaintext with description 0); none is padded; under `require_close_notify` the last is
+/// `close_notify`. A committed record that breaks this is then the submitter's deviation.
+pub fn commit_rule(records: &[Vec<u8>], verdicts: &[Verdict], require_close_notify: bool) -> std::result::Result<usize, Refusal> {
+    if records.len() != verdicts.len() {
+        // A verdict per record, or nothing is known of the ones without.
+        return Err(Refusal::BadTag(records.len().min(verdicts.len())));
+    }
+    for (i, (rec, v)) in records.iter().zip(verdicts).enumerate() {
+        if !v.pass {
+            return Err(Refusal::BadTag(i));
+        }
+        match v.last {
+            22 | 23 => {}
+            21 => {
+                // The inner plaintext is the record less its header and tag.
+                if rec.len() != 5 + 3 + 16 || v.alert[1] != 0 {
+                    return Err(Refusal::Alert(i, v.alert[0], v.alert[1]));
+                }
+                return Ok(i + 1);
+            }
+            0 => return Err(Refusal::Padded(i)),
+            t => return Err(Refusal::ContentType(i, t)),
+        }
+    }
+    if require_close_notify {
+        return Err(Refusal::NoCloseNotify);
+    }
+    Ok(records.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::party::{all_ok, local_parties, run_all};
+    use pqtlsn_crypto::aead::chacha20_poly1305_seal;
+    use pqtlsn_crypto::rng::Prg;
+
+    fn bits(bytes: &[u8]) -> Vec<u8> {
+        bytes.iter().flat_map(|b| (0..8).map(move |i| (b >> i) & 1)).collect()
+    }
+
+    /// The authenticated engine on a bare party.
+    struct Auth<'a>(&'a mut Party);
+    impl Engine for Auth<'_> {
+        fn party(&mut self) -> &mut Party {
+            self.0
+        }
+        fn run(&mut self, stage: &Stage, inputs: &[u8]) -> Result<StageResult> {
+            self.0.run_stage(stage, inputs)
+        }
+    }
+
+    /// The asymmetric engine.
+    struct Asym<'a>(&'a mut Party, crate::gtp::Gtp);
+    impl Engine for Asym<'_> {
+        fn party(&mut self) -> &mut Party {
+            self.0
+        }
+        fn run(&mut self, stage: &Stage, inputs: &[u8]) -> Result<StageResult> {
+            self.1.run_stage(self.0, stage, inputs)
+        }
+    }
+
+    /// Seal `inner` (content ‖ type) as record `seq` under `key`, `iv`.
+    fn seal(key: &[u8; 32], iv: &[u8; 12], seq: u64, inner: &[u8]) -> Vec<u8> {
+        let aad = tls13::record_aad(inner.len() + 16);
+        let mut rec = aad.to_vec();
+        rec.extend(chacha20_poly1305_seal(key, &tls13::record_nonce(iv, seq), &aad, inner));
+        rec
+    }
+
+    /// A ticket-like handshake record, an HTTP response of 330 bytes, and `close_notify`.
+    fn stream(key: &[u8; 32], iv: &[u8; 12]) -> Vec<Vec<u8>> {
+        let mut nst = vec![0x04, 0, 0, 0xc4];
+        nst.resize(200, 0x41);
+        nst.push(22);
+        let mut http = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n".to_vec();
+        http.resize(330, b'7');
+        http.push(23);
+        vec![seal(key, iv, 0, &nst), seal(key, iv, 1, &http), seal(key, iv, 2, &[1, 0, 21])]
+    }
+
+    /// Two parties with the server key and IV as kept wires (the prover inputs them here; in a
+    /// session they come from `traffic_keys_sha256` on the kept `SATS_0`).
+    fn run_check(asym: bool, records: Vec<Vec<u8>>, key: [u8; 32], iv: [u8; 12], dev: Deviation) -> (Vec<Vec<Verdict>>, u64) {
+        let (mut parties, stats) = local_parties(2);
+        if asym {
+            // The garble-then-prove garbler (the prover) keeps the offset with lsb 1.
+            for p in &mut parties {
+                p.pre.delta |= u128::from(p.me() == 0);
+            }
+        }
+        all_ok(run_all(&mut parties, Party::setup_ot)).unwrap();
+        let before = stats.snapshot();
+        let res = run_all(&mut parties, |p| {
+            let mut b = Builder::new();
+            let k = b.inputs(0, 352);
+            let st = Stage { id: [9; 32], circuit: b.finish(), carried: vec![], outputs: vec![], keep: k };
+            let mut kiv = key.to_vec();
+            kiv.extend_from_slice(&iv);
+            let mine = if p.me() == 0 { bits(&kiv) } else { Vec::new() };
+            if asym {
+                let mut e = Asym(p, crate::gtp::Gtp::new());
+                let kept = e.run(&st, &mine)?.kept;
+                check_with(&mut e, &kept, &records, 0, &dev)
+            } else {
+                let mut e = Auth(p);
+                let kept = e.run(&st, &mine)?.kept;
+                check_with(&mut e, &kept, &records, 0, &dev)
+            }
+        });
+        let bytes = stats.snapshot().since(&before).bytes;
+        (all_ok(res).unwrap(), bytes)
+    }
+
+    fn key_iv(seed: u8) -> ([u8; 32], [u8; 12]) {
+        let mut prg = Prg::new(&[seed; 32], 0);
+        (prg.bytes(32).try_into().unwrap(), prg.bytes(12).try_into().unwrap())
+    }
+
+    #[test]
+    fn the_commit_rule_commits_through_close_notify_and_refuses_what_open_would_fault() {
+        let rec = |len: usize| vec![0u8; 5 + len + 16];
+        let ok = |last: u8| Verdict { pass: true, last, alert: [0, 0] };
+        let close = Verdict { pass: true, last: 21, alert: [1, 0] };
+        let recs = vec![rec(201), rec(331), rec(3), rec(40)];
+        // Through close_notify; what follows it is not committed.
+        assert_eq!(commit_rule(&recs, &[ok(22), ok(23), close, ok(23)], true), Ok(3));
+        assert_eq!(commit_rule(&recs[..2], &[ok(22), ok(23)], false), Ok(2));
+        assert_eq!(commit_rule(&recs[..2], &[ok(22), ok(23)], true), Err(Refusal::NoCloseNotify));
+        let bad = Verdict { pass: false, last: 0, alert: [0, 0] };
+        assert_eq!(commit_rule(&recs[..3], &[ok(22), bad, close], false), Err(Refusal::BadTag(1)));
+        assert_eq!(commit_rule(&recs[..3], &[ok(22), ok(0), close], false), Err(Refusal::Padded(1)));
+        assert_eq!(commit_rule(&recs[..3], &[ok(22), ok(24), close], false), Err(Refusal::ContentType(1, 24)));
+        let fatal = Verdict { pass: true, last: 21, alert: [2, 40] };
+        assert_eq!(commit_rule(&recs[..3], &[ok(22), ok(23), fatal], false), Err(Refusal::Alert(2, 2, 40)));
+        // An alert record of another length: Open's alert reader refuses it.
+        assert_eq!(commit_rule(&recs[..3], &[ok(22), close, close], false), Err(Refusal::Alert(1, 1, 0)));
+    }
+
+    #[test]
+    fn honest_records_pass_and_show_their_types_in_both_engines() {
+        for asym in [false, true] {
+            let (key, iv) = key_iv(1);
+            let (v, bytes) = run_check(asym, stream(&key, &iv), key, iv, Deviation::default());
+            eprintln!("asymmetric={asym}: three records (201, 331, 3 bytes), {bytes} bytes moved");
+            for party in &v {
+                assert_eq!(
+                    party,
+                    &vec![
+                        Verdict { pass: true, last: 22, alert: [0, 0] },
+                        Verdict { pass: true, last: 23, alert: [0, 0] },
+                        Verdict { pass: true, last: 21, alert: [1, 0] },
+                    ],
+                    "asymmetric={asym}"
+                );
+            }
+        }
+    }
+
+    /// From a kept traffic secret, as in a session (`SATS_0` kept by the application stage): the
+    /// server-key stage, then the check, on records sealed under the keys RFC 8446 derives.
+    #[test]
+    fn the_check_runs_from_the_kept_traffic_secret() {
+        let secret: [u8; 32] = Prg::new(&[5; 32], 0).bytes(32).try_into().unwrap();
+        let (key, iv) = tls13::record_keys(tls13::CipherSuite::ChaCha20Poly1305Sha256, &secret);
+        let key: [u8; 32] = key.try_into().unwrap();
+        let records = stream(&key, &iv);
+        let (mut parties, _) = local_parties(2);
+        all_ok(run_all(&mut parties, Party::setup_ot)).unwrap();
+        let v = all_ok(run_all(&mut parties, |p| {
+            let mut b = Builder::new();
+            let k = b.inputs(0, 256);
+            let st = Stage { id: [8; 32], circuit: b.finish(), carried: vec![], outputs: vec![], keep: k };
+            let mine = if p.me() == 0 { bits(&secret) } else { Vec::new() };
+            let mut e = Auth(p);
+            let sats = e.run(&st, &mine)?.kept;
+            let kiv = e.run(&server_keys_stage(&sats)?, &[])?.kept;
+            check(&mut e, &kiv, &records, 0)
+        }))
+        .unwrap();
+        for party in &v {
+            assert!(party.iter().all(|x| x.pass));
+            assert_eq!(party.iter().map(|x| x.last).collect::<Vec<_>>(), vec![22, 23, 21]);
+        }
+    }
+
+    #[test]
+    fn an_on_path_flip_of_one_bit_fails_that_record_and_opens_nothing_of_it() {
+        for asym in [false, true] {
+            let (key, iv) = key_iv(2);
+            let mut recs = stream(&key, &iv);
+            recs[1][5 + 40] ^= 0x08;
+            let (v, _) = run_check(asym, recs.clone(), key, iv, Deviation::default());
+            for party in &v {
+                assert!(party[0].pass && party[2].pass, "asymmetric={asym}");
+                assert_eq!(party[1], Verdict { pass: false, last: 0, alert: [0, 0] }, "asymmetric={asym}");
+            }
+            // The tag alone.
+            let mut recs = stream(&key, &iv);
+            let n = recs[2].len();
+            recs[2][n - 1] ^= 0x80;
+            let (v, _) = run_check(asym, recs, key, iv, Deviation::default());
+            assert!(!v[0][2].pass && v[0][0].pass && v[0][1].pass, "asymmetric={asym}");
+        }
+    }
+
+    /// The attack of `arith::tests::a_skewing_sender_turns_an_altered_ciphertext_into_the_honest_tag`
+    /// against the check: the path changes the block of record 0 multiplied by `r^4`, the seat skews
+    /// the ladder so the accumulator equals the honest one. The recurrence `A = r B` over the
+    /// committed shares catches it.
+    #[test]
+    fn a_seat_that_skews_the_ladder_cannot_turn_a_flipped_record_into_a_pass() {
+        for asym in [false, true] {
+            let (key, iv) = key_iv(3);
+            let honest = stream(&key, &iv);
+            let mut recs = honest.clone();
+            // Record 0: 201 bytes, so k = 2 + 13 = 15 blocks; block i is multiplied by r^(k - i).
+            let ct = &honest[0][5..honest[0].len() - 16];
+            let k = mac_blocks(ct).len();
+            let m = 8; // the last doubling's receiver factor r^8 (powers 9..15 come from it)
+            let a = k - m; // the block multiplied by r^m: the aad block is 0, so ct block a - 1
+            recs[0][5 + 16 * (a - 1)] ^= 0x01;
+            let altered = mac_blocks(&recs[0][5..recs[0].len() - 16]);
+            let delta = altered[a].sub(&mac_blocks(ct)[a]);
+            // Product 0 of doubling m makes r^(m+1), the power of block k - m - 1.
+            let d = delta.neg().mul(&altered[k - m - 1].invert());
+            // Control: with the skewed power r^(m+1) + d r^m, the altered blocks accumulate to the
+            // honest accumulator for every r, so a tag check alone would pass.
+            let mut prg = Prg::new(&[33; 32], 0);
+            let r = Fe1305::random(&mut prg);
+            let pw: Vec<Fe1305> = (1..=k)
+                .scan(Fe1305::ONE, |x, _| {
+                    *x = x.mul(&r);
+                    Some(*x)
+                })
+                .collect();
+            let mut skewed = pw.clone();
+            skewed[m] = skewed[m].add(&d.mul(&pw[m - 1]));
+            let acc = |c: &[Fe1305], p: &[Fe1305]| c.iter().enumerate().fold(Fe1305::ZERO, |a, (i, x)| a.add(&x.mul(&p[k - 1 - i])));
+            assert_eq!(acc(&altered, &skewed), acc(&mac_blocks(ct), &pw));
+            let dev = Deviation { skew: vec![(m, d)], compensate: true, acc_offset: None };
+            let (v, _) = run_check(asym, recs, key, iv, dev);
+            assert!(!v[0][0].pass && !v[1][0].pass, "asymmetric={asym}");
+            assert!(v[0][1].pass && v[0][2].pass, "asymmetric={asym}");
+        }
+    }
+
+    /// The path changes only a tag; the seat moves its share of the accumulator by the same amount
+    /// (`F-B`: without the MAC that is a pass). The MAC on the committed shares catches it.
+    #[test]
+    fn a_seat_that_shifts_its_accumulator_cannot_pass_a_changed_tag() {
+        for asym in [false, true] {
+            let (key, iv) = key_iv(4);
+            let mut recs = stream(&key, &iv);
+            let n = recs[1].len();
+            let t = u128::from_le_bytes(recs[1][n - 16..].try_into().unwrap()).wrapping_add(1);
+            recs[1][n - 16..].copy_from_slice(&t.to_le_bytes());
+            let dev = Deviation { skew: vec![], compensate: false, acc_offset: Some((1, Fe1305::ONE)) };
+            let (v, _) = run_check(asym, recs, key, iv, dev);
+            for party in &v {
+                assert!(!party[1].pass, "asymmetric={asym}");
+                assert!(party[0].pass && party[2].pass, "asymmetric={asym}");
+            }
+        }
+    }
+}

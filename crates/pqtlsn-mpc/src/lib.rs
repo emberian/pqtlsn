@@ -69,6 +69,7 @@ pub mod quorum;
 pub mod receipt;
 pub mod relay;
 pub mod remote;
+pub mod respcheck;
 pub mod resumption;
 pub mod session;
 pub mod shamir;

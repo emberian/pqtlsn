@@ -6,6 +6,8 @@ import PqTlsn.Circuit.ChaCha20
 import PqTlsn.Circuit.Kdf
 import PqTlsn.Circuit.Handshake
 import PqTlsn.Circuit.Arith
+import PqTlsn.Circuit.MulMod
+import PqTlsn.Circuit.RespCheck
 import PqTlsn.Circuit.KeyUpdate
 import PqTlsn.Circuit.Text
 import PqTlsn.Circuit.AppStage
@@ -56,6 +58,8 @@ def artifacts : List (String × Circuit × String) :=
      "PqTlsn.Circuit.Arith.subMod_circuit_eval"),
    ("add_mod_q", PqTlsn.Circuit.Arith.addModCircuit 10 PqTlsn.Circuit.Arith.q, "PqTlsn.Circuit.Arith.addMod_circuit_eval"),
    ("add_2e128", PqTlsn.Circuit.Arith.addCircuit 126, "PqTlsn.Circuit.Arith.add_circuit_eval"),
+   ("mul_mod_p1305", PqTlsn.Circuit.MulMod.mulModCircuit, "PqTlsn.Circuit.MulMod.mulMod_circuit_eval"),
+   ("resp_verdict", PqTlsn.Circuit.RespCheck.verdictCircuit, "PqTlsn.Circuit.RespCheck.respVerdict_eval"),
    ("printable_ascii", PqTlsn.Circuit.Arith.printableCircuit, "PqTlsn.Circuit.Arith.printable_circuit_eval"),
    ("cbd2_count", PqTlsn.Circuit.Arith.cbdCountCircuit, "PqTlsn.Circuit.Arith.cbdCount_circuit_eval"),
    ("aes128_expand", PqTlsn.Circuit.Aes.expandCircuit 4 10, "PqTlsn.Circuit.Aes.expand_circuit_eval"),
