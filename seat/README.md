@@ -20,6 +20,7 @@ proof checks. Its ML-DSA-87 and Jorts keys are made in the worker, used for one 
 | `run.mjs` | one session driven by Playwright (`~/tools/playwright`) or a stock browser (`--stock firefox:<bin>`): bridge, page, native prover against a live server, `pqtlsn verify --pin <the tab's key>`; `--direct local\|bb2` over WebRTC Direct, `--tcp-via bb2` the same path over TCP |
 | `run-chain.mjs` | a chain-ordered session with the seat in the tab on a local validator, end to end (`--other-seat`: the tab must refuse a request naming another seat) |
 | `node-seat.mjs` | the same wasm under Node, for profiling (`node --cpu-prof`) |
+| `wss-close.test.mjs` | Node, no dependencies: `web/wss.js` sends every queued byte before it closes the socket (`node seat/wss-close.test.mjs`) |
 | `summarize.py` | per-phase medians of `run.mjs` results |
 
 ```
