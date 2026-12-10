@@ -271,9 +271,11 @@ impl Driver {
                 // Links the protocol has closed finish closing first (SCTP delivers what it
                 // holds, the stream reset goes out), so the browser sees the end now rather than
                 // when ICE consent runs out: a prover process that exited at once left Chromium
-                // waiting 13-18 s (measured, Mac -> bb2).
+                // waiting 13-18 s (measured, Mac -> bb2). A link counts from the moment the
+                // protocol closed it, while its last bytes may still be in the pipe: a prover that
+                // sends, drops its link and its endpoint at once must not lose that tail.
                 let since = *stopping.get_or_insert_with(Instant::now);
-                let closing = self.peers.iter().any(|p| !p.dead && p.handed && p.pipe.local_done());
+                let closing = self.peers.iter().any(|p| !p.dead && p.handed && p.pipe.local_closed());
                 if !closing || since.elapsed() >= STOP_GRACE {
                     break;
                 }
