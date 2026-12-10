@@ -1,0 +1,183 @@
+// A chain-ordered session with the seat in this tab (page.js loads this for `?chain=1`):
+//
+// 1. The seat makes its keys here (a fresh Jorts Everyday80 key, in memory only).
+// 2. "Create seat": the user's Solana key (a Wallet Standard wallet, or a throwaway key made here
+//    for local testing) creates this tab's seat account with the program: owner = that key, the
+//    Jorts key, the cluster's genesis hash, an expiry slot. A requester then names that seat.
+// 3. "Serve": the page dials the prover (its WebRTC Direct registration) and the seat serves one
+//    session. It admits only a request account that is claimed and open and names this seat (key
+//    and owner), reads the chain itself from the RPC endpoints entered here (never from the
+//    prover), waits for the submitter's commitment, and hands the page its signed Release, which
+//    the page sends as a transaction signed by the same key.
+// 4. "Close seat": once no unsettled request names it, the owner closes it (rent back).
+//
+// Query parameters prefill the form: rpc= (repeatable), program=, direct=, commitment=,
+// min_seat_fee=, expiry_slots=, engine= (repeatable), server= (repeatable), signer=throwaway.
+// window.seatChain exposes the same steps to a test driver.
+
+export async function start({ makeSeat, showEvent, status, finish, load, q, $ }) {
+  const sol = await load("solana.js");
+  const box = $("chain");
+  box.classList.remove("hidden");
+  const el = (tag, props = {}, ...kids) => {
+    const e = document.createElement(tag);
+    Object.assign(e, props);
+    for (const k of kids) e.append(k);
+    return e;
+  };
+  const field = (label, id, value, hint) => {
+    const input = el("input", { id, value: value || "" });
+    box.append(el("label", { htmlFor: id }, label, hint ? el("small", {}, " " + hint) : "", input));
+    return input;
+  };
+  const line = (id) => { const p = el("p", { id }); box.append(p); return p; };
+
+  box.append(el("h2", {}, "Chain-ordered session"));
+  const rpcIn = field("RPC endpoints (yours, not the prover's; comma-separated, distinct hosts)", "rpc", q.getAll("rpc").join(", "), "https://… or a validator on this machine, http://127.0.0.1:8899");
+  const programIn = field("Program id", "program", q.get("program"));
+  const regIn = field("Prover's WebRTC Direct registration (hex)", "registration", q.get("direct"));
+  const feeIn = field("Least seat fee (DREGG base units)", "min-fee", q.get("min_seat_fee") || "0");
+  const expiryIn = field("Seat key lifetime (slots)", "expiry", q.get("expiry_slots") || "216000", "about a day at 400 ms slots");
+  const signerSel = el("select", { id: "signer" });
+  box.append(el("label", { htmlFor: "signer" }, "Signs the seat's transactions", signerSel));
+  const keysP = line("chain-keys");
+  const signerP = line("chain-signer");
+  const seatP = line("chain-seat");
+  const txP = line("chain-txs");
+  const buttons = el("p");
+  box.append(buttons);
+  const btn = (text, f) => { const b = el("button", { textContent: text }); b.onclick = () => run(text, f); buttons.append(b, " "); return b; };
+
+  const state = { seat: null, seatAddress: null, signer: null, genesis: null, txs: [], releases: new Map(), report: null };
+  window.seatChain = state;
+  const note = (s) => { txP.append(el("div", {}, s)); };
+  async function run(what, f) {
+    try { status(`${what}...`); await f(); } catch (e) { status(`${what} failed: ${e.message || e}`); state.error = String(e && e.message || e); }
+  }
+
+  const endpoints = () => rpcIn.value.split(",").map((s) => s.trim()).filter(Boolean);
+  // A loopback endpoint as the seat writes it (host:port) and as fetch needs it (http://host:port/).
+  const url = (e) => (e.startsWith("https://") ? e : `http://${e.replace(/^http:\/\//, "").replace(/\/$/, "")}/`);
+  const program = () => sol.key32(programIn.value.trim());
+
+  // The seat and its keys.
+  const seat = await makeSeat({ onEvent: showEvent });
+  state.seat = seat;
+  keysP.textContent = `This tab's seat keys: Jorts ${seat.keys.jorts_pk} (keygen ${seat.keys.jorts_keygen_ms} ms; memory only); ML-DSA-87 SHA3 ${seat.keys.mldsa87_sha3}`;
+
+  // Signers: wallets that announce themselves, and the throwaway key.
+  const wallets = await sol.walletStandardWallets();
+  for (const w of wallets) signerSel.append(el("option", { value: `wallet:${w.name}`, textContent: `${w.name} (wallet)` }));
+  signerSel.append(el("option", { value: "throwaway", textContent: "throwaway key made in this tab (TESTING ONLY)" }));
+  if (q.get("signer") === "throwaway" || !wallets.length) signerSel.value = "throwaway";
+
+  async function signer() {
+    if (state.signer && state.signerChoice === signerSel.value) return state.signer;
+    const v = signerSel.value;
+    state.signer = v === "throwaway" ? await sol.throwawaySigner() : await sol.walletSigner(wallets.find((w) => `wallet:${w.name}` === v), q.get("wallet_chain") || "solana:localnet");
+    state.signerChoice = v;
+    signerP.textContent = "";
+    signerP.append(state.signer.kind === "throwaway" ? el("span", { className: "warn" }, "THROWAWAY KEY (testing only): ") : "", `${state.signer.label}: ${sol.b58encode(state.signer.publicKey)}`);
+    return state.signer;
+  }
+
+  // The endpoints agree on the cluster: its genesis hash goes into the seat account and the session.
+  async function genesis() {
+    const hs = await Promise.all(endpoints().map((e) => sol.genesisHash(url(e))));
+    if (!hs.length) throw new Error("name at least one RPC endpoint");
+    if (hs.some((h) => sol.b58encode(h) !== sol.b58encode(hs[0]))) throw new Error("the RPC endpoints serve different clusters");
+    state.genesis = hs[0];
+    return hs[0];
+  }
+
+  async function sendTx(what, ixs) {
+    const s = await signer();
+    const r = await sol.send(url(endpoints()[0]), s, ixs);
+    state.txs.push({ what, ...r });
+    note(`${what}: ${r.signature} (slot ${r.slot}, ${r.bytes} B)`);
+    return r;
+  }
+
+  async function airdrop() {
+    const s = await signer();
+    const e = url(endpoints()[0]);
+    const sig = await sol.rpc(e, "requestAirdrop", [sol.b58encode(s.publicKey), 2e9]);
+    for (let i = 0; i < 60; i++) {
+      const st = (await sol.rpc(e, "getSignatureStatuses", [[sig]])).value[0];
+      if (st && st.confirmationStatus) break;
+      await new Promise((r) => setTimeout(r, 500));
+    }
+    note(`airdrop: ${await sol.balance(e, s.publicKey)} lamports`);
+  }
+
+  async function createSeat() {
+    const s = await signer();
+    const g = await genesis();
+    const now = await sol.slot(url(endpoints()[0]));
+    const expiry = now + Number(expiryIn.value);
+    const { data, digest } = await seat.createSeatData(s.publicKey, g, expiry);
+    const [address] = await sol.findProgramAddress([new TextEncoder().encode("seat"), sol.unhex(digest)], program());
+    await sendTx("CreateSeat", [{
+      program: program(),
+      keys: [{ key: s.publicKey, signer: true, writable: true }, { key: address, signer: false, writable: true }, { key: sol.SYSTEM_PROGRAM, signer: false, writable: false }],
+      data: sol.unhex(data),
+    }]);
+    state.seatAddress = address;
+    state.expiry = expiry;
+    seatP.textContent = `This tab's seat account: ${sol.b58encode(address)} (expires at slot ${expiry}). A requester names this seat; the seat serves only such a request.`;
+    status("seat created; waiting for you to serve");
+  }
+
+  // The seat's Release: sent once; the same signed release again only after the last one failed.
+  function onRelease(request, data) {
+    const k = sol.hex(request) + sol.hex(data.subarray(0, 33));
+    const prior = state.releases.get(k);
+    if (prior && prior.state !== "failed") return;
+    const rec = { state: "sending", request: sol.b58encode(request) };
+    state.releases.set(k, rec);
+    sendTx("Release", [{
+      program: program(),
+      keys: [{ key: state.signer.publicKey, signer: true, writable: true }, { key: request, signer: false, writable: true }, { key: state.seatAddress, signer: false, writable: true }],
+      data,
+    }]).then((r) => { rec.state = "confirmed"; rec.signature = r.signature; }, (e) => { rec.state = "failed"; rec.error = String(e.message || e); note(`Release failed: ${rec.error}`); });
+  }
+
+  async function serve() {
+    if (!state.seatAddress) throw new Error("create the seat first");
+    if (!regIn.value.trim()) throw new Error("the prover's registration is needed");
+    const args = [
+      ...endpoints().map((e) => `rpc=${e}`),
+      `program=${sol.b58encode(program())}`,
+      `genesis=${sol.b58encode(state.genesis)}`,
+      `owner=${sol.b58encode(state.signer.publicKey)}`,
+      `commitment=${q.get("commitment") || "confirmed"}`,
+      `min_seat_fee=${Number(feeIn.value) || 0}`,
+      ...q.getAll("engine").map((e) => `engine=${e}`),
+      ...q.getAll("server").map((s) => `server=${s}`),
+    ].join("\n");
+    status("serving: waiting for the prover's session");
+    const report = await seat.serve({ args, onRelease, direct: regIn.value.trim() });
+    state.report = report;
+    $("report").textContent = JSON.stringify(report, null, 2);
+    status(report.ok ? (report.signed ? `released for request ${report.request}` : "session ended, nothing released") : "failed: " + report.error);
+    finish(report);
+  }
+
+  async function closeSeat() {
+    const s = await signer();
+    await sendTx("CloseSeat", [{
+      program: program(),
+      keys: [{ key: s.publicKey, signer: true, writable: true }, { key: state.seatAddress, signer: false, writable: true }],
+      data: Uint8Array.of(35),
+    }]);
+    seatP.textContent += " Closed.";
+    status("seat closed");
+  }
+
+  btn("Airdrop 2 SOL (test validators only)", airdrop);
+  btn("Create seat", createSeat);
+  btn("Serve", serve);
+  btn("Close seat", closeSeat);
+  Object.assign(state, { airdrop, createSeat, serve, closeSeat, ready: true });
+  status("seat keys made: create the seat");
+}

@@ -8,6 +8,10 @@
 //   (ML-KEM-1024 / ML-DSA-87) by the two parties, so this bridge is not trusted.
 //
 //   node seat/bridge.mjs [--http 47951] [--prover-port 47950] [--host 127.0.0.1] [--pid-file f]
+//                        [--root <dir>] [--no-coi]
+//
+// --root: the directory served (default the built site, seat/../site; seat/site.mjs makes it).
+// --no-coi: serve without COOP/COEP, as GitHub Pages does (only the JSPI worker runs then).
 //
 // One session at a time: a WebSocket waits for the next prover connection and the other way round.
 // Prints a JSON line per event (listening, paired, closed with byte counts).
@@ -29,10 +33,11 @@ const pidFile = opt("--pid-file", null);
 const holdAt = +opt("--hold-at", "0"), holdMs = +opt("--hold-ms", "0");
 // Where the page's POST /result goes (one JSON object per line).
 const resultFile = opt("--result-file", null);
-const root = join(dirname(fileURLToPath(import.meta.url)), "web");
+const root = opt("--root", join(dirname(fileURLToPath(import.meta.url)), "..", "site"));
+const coi = !argv.includes("--no-coi");
 const log = (o) => console.log(JSON.stringify({ t: Date.now(), ...o }));
 
-const TYPES = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".wasm": "application/wasm" };
+const TYPES = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".wasm": "application/wasm", ".json": "application/json", ".txt": "text/plain; charset=utf-8" };
 
 // --- WebSocket (RFC 6455), server side, binary messages only ------------------------------------
 function wsAccept(req, socket) {
@@ -137,8 +142,7 @@ const http = createServer(async (req, res) => {
     const ext = path.slice(path.lastIndexOf("."));
     res.writeHead(200, {
       "content-type": TYPES[ext] || "application/octet-stream",
-      "cross-origin-opener-policy": "same-origin",
-      "cross-origin-embedder-policy": "require-corp",
+      ...(coi ? { "cross-origin-opener-policy": "same-origin", "cross-origin-embedder-policy": "require-corp" } : {}),
       "cache-control": "no-store",
     });
     res.end(body);

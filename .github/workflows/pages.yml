@@ -1,0 +1,62 @@
+name: pages
+
+# Builds the seat's static page (seat/site.mjs -> site/) and, only if publishing is turned on,
+# deploys it to GitHub Pages. Publishing is the repository owner's decision, so this is OFF:
+# - it runs only by hand (workflow_dispatch), never on push;
+# - its deploy job runs only when the repository variable PAGES_PUBLISH is "yes"
+#   (Settings > Secrets and variables > Actions > Variables), and Pages' source is
+#   "GitHub Actions" (Settings > Pages).
+# Without both, a run builds the page and prints its SHA256SUMS, nothing more. docs/PAGE.md says
+# how anyone checks that a published page is this repository's.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+env:
+  # seat/build.sh's pinned toolchain: the page's bytes depend on it.
+  RUST_TOOLCHAIN: nightly-2026-06-21
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: toolchain
+        run: rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target wasm32-unknown-unknown
+      - name: build the page
+        # A clean checkout: the manifest names the commit itself (no "-dirty").
+        run: node seat/site.mjs
+      - name: what was built
+        run: |
+          {
+            echo '```'
+            cat site/SHA256SUMS
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: site
+
+  deploy:
+    needs: build
+    if: vars.PAGES_PUBLISH == 'yes'
+    runs-on: ubuntu-24.04
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

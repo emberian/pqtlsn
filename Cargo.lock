@@ -1344,6 +1344,7 @@ version = "0.1.0"
 dependencies = [
  "peak_alloc",
  "pqtlsn-crypto",
+ "pqtlsn-host",
  "pqtlsn-sol-extract",
  "pqtlsn-sol-wire",
  "pqtlsn-tls",
@@ -1366,6 +1367,7 @@ dependencies = [
  "pqtlsn-crypto",
  "pqtlsn-host",
  "pqtlsn-mpc",
+ "pqtlsn-sol-wire",
  "pqtlsn-tls",
  "zeroize",
 ]

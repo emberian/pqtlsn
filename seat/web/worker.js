@@ -2,13 +2,19 @@
 // (crates/pqtlsn-host). The engine blocks in `link_recv`; two ways to block in a browser:
 //
 // * "jspi" (JavaScript Promise Integration: Chrome 137+, Firefox 153+): `link_recv` is a
-//   suspending import, the worker owns the WebSocket, and no isolation headers are needed.
+//   suspending import and no isolation headers are needed. The worker owns the WebSocket, or, for
+//   a transport only a page has (an RTCDataChannel: there is no RTCPeerConnection in workers),
+//   the page posts the bytes here ({type:"bytes"}, {type:"closed"}) and takes ours ({type:"send"}).
 // * "sab": the page owns the WebSocket and fills a SharedArrayBuffer ring; `link_recv` blocks in
 //   `Atomics.wait`. Needs a cross-origin-isolated page (COOP/COEP).
 //
-// Messages to the page: {type:"event", event} for every line the seat logs, annotated with the
-// link's byte counters, the WASM memory size and the time; {type:"report", report} at the end;
-// {type:"send", bytes} (sab mode) for bytes to put on the WebSocket; {type:"error", error}.
+// Messages from the page: {type:"init", mode, wasm}; {type:"serve", link, args, sab};
+// {type:"create-seat", owner, genesis, expiry}; {type:"bytes"} / {type:"closed"} (a page-owned link).
+// Messages to the page: {type:"keys", keys} after init; {type:"event", event} for every line the
+// seat logs, annotated with the link's byte counters, the WASM memory size and the time;
+// {type:"report", report} at the end; {type:"send", bytes} / {type:"close"} for a page-owned link;
+// {type:"release", request, data} (a chain-ordered seat's Release instruction to sign and send);
+// {type:"create-seat", result}; {type:"error", error}.
 "use strict";
 
 const dec = new TextDecoder();
@@ -30,18 +36,13 @@ function annotate(event) {
   });
 }
 
-// --- jspi: the worker's own WebSocket ---------------------------------------------------------
-function jspiLink(url) {
+// --- jspi: received bytes queue here; `link_recv` suspends until some arrive ----------------------
+function jspiQueue() {
   const queue = [];
   let head = 0; // offset into queue[0]
   let closed = false;
   let waiter = null;
   const wake = () => { if (waiter) { const w = waiter; waiter = null; w(); } };
-  const ws = new WebSocket(url);
-  ws.binaryType = "arraybuffer";
-  const opened = new Promise((res, rej) => { ws.onopen = res; ws.onerror = () => rej(new Error("websocket failed: " + url)); });
-  ws.onmessage = (e) => { queue.push(new Uint8Array(e.data)); wake(); };
-  ws.onclose = () => { closed = true; wake(); };
   function take(ptr, cap) {
     let n = 0;
     const dst = view(ptr, cap);
@@ -66,10 +67,38 @@ function jspiLink(url) {
     });
   };
   return {
+    recv,
+    feed(bytes) { if (bytes.length) { queue.push(bytes); wake(); } },
+    end() { closed = true; wake(); },
+    get closed() { return closed; },
+  };
+}
+
+// The worker's own WebSocket.
+function wsLink(url) {
+  const q = jspiQueue();
+  const ws = new WebSocket(url);
+  ws.binaryType = "arraybuffer";
+  const opened = new Promise((res, rej) => { ws.onopen = res; ws.onerror = () => rej(new Error("websocket failed: " + url)); });
+  ws.onmessage = (e) => q.feed(new Uint8Array(e.data));
+  ws.onclose = () => q.end();
+  return {
     opened,
-    recv: new WebAssembly.Suspending(recv),
-    send(bytes) { if (closed || ws.readyState !== 1) return false; ws.send(bytes); return true; },
-    close() { closed = true; try { ws.close(); } catch (_) {} },
+    recv: q.recv,
+    send(bytes) { if (q.closed || ws.readyState !== 1) return false; ws.send(bytes); return true; },
+    close() { q.end(); try { ws.close(); } catch (_) {} },
+  };
+}
+
+// A transport the page owns: bytes arrive as messages from the page.
+let pageQueue = null;
+function pageLink() {
+  const q = (pageQueue = jspiQueue());
+  return {
+    opened: Promise.resolve(),
+    recv: q.recv,
+    send(bytes) { if (q.closed) return false; postMessage({ type: "send", bytes }, [bytes.buffer]); return true; },
+    close() { if (!q.closed) { q.end(); postMessage({ type: "close" }); } },
   };
 }
 
@@ -109,8 +138,17 @@ function sabLink(sab) {
   };
 }
 
-async function run(msg) {
-  const link = msg.mode === "sab" ? sabLink(msg.sab) : jspiLink(msg.link);
+// --- the instance -------------------------------------------------------------------------------
+// "init" {mode, wasm}: instantiate and make the keys (posts {type:"keys"}); "serve" {link, args, sab}:
+// serve one session on the transport the message names (posts {type:"report"}).
+let link = null;
+let instance = null;
+let lastBody = null; // the body of the last http_post, until http_take
+const hostErrors = [];
+
+async function init(msg) {
+  // Under JSPI an import that waits returns a promise and the engine suspends; under sab it blocks.
+  const wait = (f) => (msg.mode === "sab" ? f : new WebAssembly.Suspending(f));
   const imports = {
     pqtlsn_host: {
       now_ms: () => performance.now(),
@@ -123,7 +161,7 @@ async function run(msg) {
         if (ok) counters.sent += len;
         return ok ? 0 : -1;
       },
-      link_recv: link.recv,
+      link_recv: wait((id, ptr, cap, timeout) => link.recv(id, ptr, cap, timeout)),
       link_close: () => link.close(),
       log: (ptr, len) => {
         const line = dec.decode(view(ptr, len));
@@ -131,28 +169,78 @@ async function run(msg) {
         try { event = JSON.parse(line); } catch (_) { event = { event: "log", line }; }
         postMessage({ type: "event", event: annotate(event) });
       },
+      sleep_ms: msg.mode === "sab"
+        ? (ms) => { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); }
+        : new WebAssembly.Suspending((ms) => new Promise((res) => setTimeout(res, ms))),
+      // A JSON-RPC call to an endpoint the user chose: a synchronous XHR (allowed in workers), so
+      // it needs no suspension and works in both modes. The browser's own HTTP and TLS.
+      http_post: (urlPtr, urlLen, bodyPtr, bodyLen) => {
+        const url = dec.decode(view(urlPtr, urlLen).slice());
+        const body = dec.decode(view(bodyPtr, bodyLen).slice());
+        lastBody = null;
+        try {
+          const x = new XMLHttpRequest();
+          x.open("POST", url, false);
+          x.setRequestHeader("Content-Type", "application/json");
+          x.send(body);
+          if (x.status !== 200) { hostErrors.push(`${url}: HTTP ${x.status}`); return -1; }
+          lastBody = enc.encode(x.responseText);
+          return lastBody.length;
+        } catch (e) {
+          hostErrors.push(`${url}: ${e}`);
+          return -1;
+        }
+      },
+      http_take: (ptr, len) => { view(ptr, len).set(lastBody.subarray(0, len)); lastBody = null; },
+      // The seat's signed release: the page builds, signs and sends the transaction.
+      chain_release: (reqPtr, dataPtr, dataLen) => {
+        postMessage({ type: "release", request: view(reqPtr, 32).slice(), data: view(dataPtr, dataLen).slice() });
+      },
     },
   };
   const module = await WebAssembly.compile(msg.wasm);
-  const instance = await WebAssembly.instantiate(module, imports);
+  instance = await WebAssembly.instantiate(module, imports);
   memory = instance.exports.memory;
+  const len = instance.exports.seat_keygen();
+  postMessage({ type: "keys", keys: JSON.parse(dec.decode(view(instance.exports.seat_report(), len))) });
+}
+
+async function serve(msg) {
+  link = msg.sab ? sabLink(msg.sab) : msg.link ? wsLink(msg.link) : pageLink();
   await link.opened;
-  postMessage({ type: "event", event: annotate({ event: "link-open", mode: msg.mode }) });
+  postMessage({ type: "event", event: annotate({ event: "link-open", mode: msg.sab ? "sab" : "jspi" }) });
   const args = enc.encode(msg.args || "");
   const ptr = instance.exports.seat_alloc(args.length);
   view(ptr, args.length).set(args);
-  const serve = msg.mode === "sab" ? instance.exports.seat_serve : WebAssembly.promising(instance.exports.seat_serve);
+  const run = msg.sab ? instance.exports.seat_serve : WebAssembly.promising(instance.exports.seat_serve);
   const t = performance.now();
-  const len = await serve(0, ptr, args.length);
+  const len = await run(0, ptr, args.length);
   const wall = performance.now() - t;
   const report = JSON.parse(dec.decode(view(instance.exports.seat_report(), len)));
   instance.exports.seat_free(ptr, args.length);
   link.close();
+  if (hostErrors.length) report.host_errors = hostErrors.slice(-8);
   postMessage({ type: "report", report: annotate(Object.assign(report, { serve_wall_ms: +wall.toFixed(1) })) });
 }
 
+// The program's CreateSeat data for this instance's Jorts key, and its address digest.
+function createSeat(m) {
+  const ptr = instance.exports.seat_alloc(64);
+  view(ptr, 32).set(m.owner);
+  view(ptr + 32, 32).set(m.genesis);
+  const len = instance.exports.seat_create_seat(ptr, ptr + 32, BigInt(m.expiry));
+  const out = JSON.parse(dec.decode(view(instance.exports.seat_report(), len)));
+  instance.exports.seat_free(ptr, 64);
+  return out;
+}
+
+const fail = (err) => postMessage({ type: "error", error: `${err}\n${(err && err.stack) || ""}` });
+let ready = null;
 onmessage = (e) => {
-  if (e.data && e.data.type === "start") {
-    run(e.data).catch((err) => postMessage({ type: "error", error: `${err}\n${(err && err.stack) || ""}` }));
-  }
+  const m = e.data || {};
+  if (m.type === "bytes") pageQueue && pageQueue.feed(new Uint8Array(m.bytes));
+  else if (m.type === "closed") pageQueue && pageQueue.end();
+  else if (m.type === "init") ready = init(m).catch(fail);
+  else if (m.type === "serve") ready.then(() => instance && serve(m)).catch(fail);
+  else if (m.type === "create-seat") ready.then(() => postMessage({ type: "create-seat", result: createSeat(m) })).catch(fail);
 };

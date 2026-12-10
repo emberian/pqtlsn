@@ -14,4 +14,5 @@ pqtlsn-crypto = { path = "../../crates/pqtlsn-crypto" }
 pqtlsn-mpc = { path = "../../crates/pqtlsn-mpc" }
 pqtlsn-tls = { path = "../../crates/pqtlsn-tls" }
 pqtlsn-host = { path = "../../crates/pqtlsn-host" }
+pqtlsn-sol-wire = { path = "../../crates/pqtlsn-sol-wire" }
 zeroize = { workspace = true }

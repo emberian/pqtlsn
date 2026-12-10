@@ -18,6 +18,10 @@ pqtlsn-sol-wire = { path = "../pqtlsn-sol-wire" }
 pqtlsn-sol-extract = { path = "../pqtlsn-sol-extract" }
 zeroize = { workspace = true }
 
+# A seat in a browser tab reads the chain through its host page (`chain::Endpoint::call`).
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+pqtlsn-host = { path = "../pqtlsn-host" }
+
 # The signer daemon (src/signer.rs): the connecting process's uid from the kernel (SO_PEERCRED)
 # and this process's uid, without unsafe code in this crate.
 [target.'cfg(unix)'.dependencies]

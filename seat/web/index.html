@@ -3,6 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' blob: 'wasm-unsafe-eval'; worker-src blob:; connect-src 'self' https: wss: ws://127.0.0.1:* ws://localhost:* http://127.0.0.1:* http://localhost:*; style-src '@STYLE_HASH@'; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
 <title>pqtlsn notary seat</title>
 <style>
   body { font: 14px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; margin: 2em; max-width: 72em; }
@@ -12,6 +14,10 @@
   td, th { padding: .15em .8em; text-align: right; border-bottom: 1px solid #ddd; }
   td:first-child, th:first-child { text-align: left; }
   #status { margin-top: 1em; font-weight: bold; }
+  #chain label { display: block; margin-top: .5em; }
+  #chain input { width: 100%; font: inherit; }
+  .warn { color: #a00; font-weight: bold; }
+  .hidden { display: none; }
 </style>
 </head>
 <body>
@@ -19,13 +25,18 @@
 <p>This tab is the notary of a two-party pqtlsn session: it holds the only notary key share, checks the
 server's certificate itself, and signs the statement only if the prover's proof checks. Its keys are made
 here, used once and never stored.</p>
+<p>Built from commit</p>
+<div class="hash" id="commit"></div>
 <p>The code this tab runs, <code>pqtlsn_seat.wasm</code>, has SHA-256</p>
-<div class="hash" id="wasm-hash">computing...</div>
-<p>Compare it with the hash <code>seat/build.sh</code> prints for the commit you trust.</p>
+<div class="hash" id="wasm-hash"></div>
+<p>The page refuses any file whose SHA-256 differs from the manifest below. To check that this page is
+the repository's, see <code>docs/PAGE.md</code>: rebuild the commit above and compare.</p>
+<div id="chain" class="hidden"></div>
 <div id="config"></div>
 <div id="status">starting</div>
 <table id="phases"><thead><tr><th>phase</th><th>wall ms</th><th>sent B</th><th>link recv B</th><th>rounds</th><th>WASM memory MB</th></tr></thead><tbody></tbody></table>
 <pre id="report"></pre>
-<script src="page.js"></script>
+<script type="application/json" id="seat-manifest">@MANIFEST@</script>
+<script src="page.js" integrity="@PAGE_SRI@" crossorigin="anonymous"></script>
 </body>
 </html>

@@ -1,5 +1,5 @@
 //! What this crate and the engine above it take from the platform: a monotonic clock, the wall
-//! clock, and worker threads. Every caller goes through here, on every target, so a seat
+//! clock, sleeping, and worker threads. Every caller goes through here, on every target, so a seat
 //! compiled to `wasm32-unknown-unknown` (a notary seat in a browser tab, whose `std` has no
 //! clock and no threads) runs the same protocol code as a native one.
 //!
@@ -24,6 +24,12 @@ pub use std::time::Instant;
 #[must_use]
 pub fn unix_time() -> Duration {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default()
+}
+
+/// Block the calling thread for `d`.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub fn sleep(d: Duration) {
+    std::thread::sleep(d);
 }
 
 /// Worker threads this process can run at once.
@@ -103,6 +109,12 @@ impl core::ops::Sub<Instant> for Instant {
 #[must_use]
 pub fn unix_time() -> Duration {
     Duration::from_secs_f64(pqtlsn_host::wall_ms().max(0.0) / 1000.0)
+}
+
+/// Return after `d` on the host's clock (the seat's one thread has nothing else to do).
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+pub fn sleep(d: Duration) {
+    pqtlsn_host::sleep(d.as_secs_f64() * 1000.0);
 }
 
 /// One: this target has no threads.

@@ -5,6 +5,20 @@
 //   node seat/run.mjs [--browser chromium|firefox|webkit] [--mode jspi|sab]
 //                     [--engine asymmetric|authenticated] [--url https://www.google.com/]
 //                     [--group pure|hybrid|auto] [--out <dir>] [--pqtlsn <path to the CLI>]
+//                     [--direct local|bb2] [--tcp-via bb2] [--no-coi]
+//                     [--device "<Playwright device>"]
+//
+// --device emulates a phone's viewport, user agent and touch (not its CPU, memory or network).
+// The page's visibilityState is recorded once a second. Headless Chromium never hides a page
+// (another tab in front, a minimized window, a CDP freeze: measured 2026-12-10, the page stayed
+// "visible" with its timers on time), so background tabs are not testable here.
+//
+// --direct: the prover listens for the tab over WebRTC Direct (`notarize-2pc --notary-direct`) on
+// this Mac or on bb2 (its binary built there beforehand, see BB2_PQTLSN below); the page dials it
+// from the registration the prover prints. Without it, the prover reaches the tab through the
+// bridge's WebSocket. The page is the built site (seat/site.mjs) either way. The receipt is
+// verified on this Mac, pinned to the tab's key. --tcp-via bb2: the TCP baseline over the same
+// path, the prover on bb2 reaching the bridge through an ssh reverse tunnel (TCP over ssh).
 //
 // Playwright is the persistent install at ~/tools/playwright (never installed here).
 import { spawn } from "node:child_process";
@@ -13,7 +27,7 @@ import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { homedir } from "node:os";
 
-const { chromium, firefox, webkit } = await import(join(homedir(), "tools/playwright/node_modules/playwright/index.mjs"));
+const { chromium, firefox, webkit, devices } = await import(join(homedir(), "tools/playwright/node_modules/playwright/index.mjs"));
 const here = dirname(fileURLToPath(import.meta.url));
 const argv = process.argv.slice(2);
 const opt = (n, d) => { const i = argv.indexOf(n); return i >= 0 ? argv[i + 1] : d; };
@@ -26,6 +40,20 @@ const out = opt("--out", join(here, "target", "runs", `${browserName}-${mode}-${
 const pqtlsn = opt("--pqtlsn", join(here, "..", "target", "release", "pqtlsn"));
 const httpPort = +opt("--http", "47951"), proverPort = +opt("--prover-port", "47950");
 await mkdir(out, { recursive: true });
+const direct = opt("--direct", null);
+const directPort = +opt("--direct-port", "47960");
+// Where each prover host runs from: the binary, the address the tab reaches, the scratch dir.
+const PROVERS = {
+  local: { bind: `127.0.0.1:${directPort}` },
+  bb2: {
+    ssh: "bb2",
+    // PQTLSN_BB2_BIN / PQTLSN_BB2_DIR: another lane's prover build on bb2.
+    bin: process.env.PQTLSN_BB2_BIN || "/home/build/pqtlsn-lanes/pqtlsn-opus-page-and-tab-seat-bin/pqtlsn",
+    bind: `0.0.0.0:${directPort}`,
+    public: `2.31.77.40:${directPort}`,
+    dir: process.env.PQTLSN_BB2_DIR || "/home/build/pqtlsn-lanes/pqtlsn-opus-page-and-tab-seat-bin/runs",
+  },
+};
 
 function start(cmd, args, logName) {
   const p = spawn(cmd, args, { stdio: ["ignore", "pipe", "pipe"] });
@@ -40,9 +68,12 @@ function start(cmd, args, logName) {
 const resultFile = join(out, "page-results.jsonl");
 // --hold-at <bytes> --hold-ms <ms>: passed to the bridge (a prepared seat waiting).
 const holdArgs = ["--hold-at", opt("--hold-at", "0"), "--hold-ms", opt("--hold-ms", "0")];
-const bridge = start("node", [join(here, "bridge.mjs"), "--http", String(httpPort), "--prover-port", String(proverPort), "--pid-file", join(out, "bridge.pid"), "--result-file", resultFile, ...holdArgs], "bridge");
+const coiArgs = argv.includes("--no-coi") ? ["--no-coi"] : [];
+// --site <dir>: serve this built site (seat/site.mjs --out) instead of the tree's site/.
+if (opt("--site", null)) coiArgs.push("--root", opt("--site", null));
+const bridge = start("node", [join(here, "bridge.mjs"), "--http", String(httpPort), "--prover-port", String(proverPort), "--pid-file", join(out, "bridge.pid"), "--result-file", resultFile, ...holdArgs, ...coiArgs], "bridge");
 await new Promise((r) => setTimeout(r, 500));
-const pageUrl = `http://127.0.0.1:${httpPort}/?mode=${mode}&engine=${engine}`;
+let pageUrl = `http://127.0.0.1:${httpPort}/?mode=${mode}&engine=${engine}&report=1`;
 // --ff-pref name=value (repeatable): a Firefox preference, for comparing its WASM compilers.
 const ffPrefs = Object.fromEntries(argv.flatMap((a, i) => (a === "--ff-pref" ? [argv[i + 1].split("=")] : [])).map(([k, v]) => [k, v === "true" ? true : v === "false" ? false : v]));
 // --stock firefox:<binary> | chrome:<binary>: a browser as installed, not Playwright's build,
@@ -51,22 +82,35 @@ const stock = opt("--stock", null);
 
 async function playwrightTab() {
   const launcher = { chromium, firefox, webkit }[browserName];
-  const browser = await launcher.launch(browserName === "firefox" ? { headless: true, firefoxUserPrefs: ffPrefs } : { headless: true });
-  const page = await browser.newPage();
+  // Chromium gathers no loopback candidates for WebRTC unless told to (a prover on this Mac).
+  const chromeArgs = direct === "local" ? ["--allow-loopback-in-peer-connection"] : [];
+  const browser = await launcher.launch(browserName === "firefox" ? { headless: true, firefoxUserPrefs: ffPrefs } : { headless: true, args: chromeArgs });
+  const device = opt("--device", null);
+  const context = await browser.newContext(device ? { ...devices[device] } : {});
+  const page = await context.newPage();
+  // The seat page's visibility, sampled every second (timers of a hidden page may run late).
+  await page.addInitScript(() => {
+    window.seatVisibility = [];
+    const t0 = performance.now();
+    const mark = () => window.seatVisibility.push([Math.round(performance.now() - t0), document.visibilityState]);
+    document.addEventListener("visibilitychange", mark);
+    setInterval(mark, 1000);
+  });
   page.on("console", (m) => process.stderr.write(`[page] ${m.text()}\n`));
   page.on("pageerror", (e) => process.stderr.write(`[page error] ${e}\n`));
   await page.goto(pageUrl);
   return {
     async keys() {
-      await page.waitForFunction(() => window.seatDone || window.seatEvents.some((e) => e.event === "keys"), null, { timeout: 120000 });
+      await page.waitForFunction(() => window.seatDone || window.seatEvents.some((e) => e.event === "keys"), null, { timeout: 120000, polling: 500 });
       const early = await page.evaluate(() => window.seatResult);
       if (early && !early.ok) throw new Error("seat failed before the session: " + early.error);
       return page.evaluate(() => window.seatEvents.find((e) => e.event === "keys"));
     },
     async done() {
-      await page.waitForFunction(() => window.seatDone, null, { timeout: 600000 });
+      await page.waitForFunction(() => window.seatDone, null, { timeout: 600000, polling: 500 });
       return page.evaluate(() => ({ result: window.seatResult, events: window.seatEvents, user_agent: navigator.userAgent }));
     },
+    visibility: () => page.evaluate(() => window.seatVisibility),
     close: () => browser.close(),
   };
 }
@@ -101,19 +145,68 @@ async function stockTab() {
   };
 }
 
-let result = { browser: stock || browserName, mode, engine, url, group, firefox_prefs: ffPrefs };
+/** The prover listening over WebRTC Direct; resolves once it has printed its registration. */
+async function directProver(receipt) {
+  const h = PROVERS[direct];
+  if (!h) throw new Error(`--direct ${direct}: one of ${Object.keys(PROVERS).join(", ")}`);
+  const common = ["notarize-2pc", "--engine", engine, "--group", group, "--url", url, "--notary-direct", h.bind, ...(h.public ? ["--notary-direct-public", h.public] : [])];
+  let p;
+  if (h.ssh) {
+    const rdir = `${h.dir}/${out.split("/").pop()}`;
+    // timeout(1) on the box: the prover ends there even if this ssh is cut.
+    const cmd = `mkdir -p ${rdir} && cd ${rdir} && exec timeout 900 /usr/bin/time -v ${h.bin} ${common.join(" ")} --out receipt.pqtlsn`;
+    p = start("ssh", ["-o", "BatchMode=yes", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", h.ssh, cmd], "prover");
+    p.fetch = async () => {
+      const c = start("scp", ["-q", "-o", "BatchMode=yes", `${h.ssh}:${rdir}/receipt.pqtlsn`, receipt], "scp");
+      if ((await c.done) !== 0) throw new Error("could not fetch the receipt");
+    };
+  } else {
+    p = start("/usr/bin/time", ["-l", pqtlsn, ...common, "--out", receipt], "prover");
+    p.fetch = async () => {};
+  }
+  for (const end = Date.now() + 120000; Date.now() < end; await new Promise((r) => setTimeout(r, 100))) {
+    const m = /registration ([0-9a-f]+)/.exec(p.lines.join(""));
+    if (m) { p.registration = m[1]; return p; }
+  }
+  throw new Error("the prover printed no registration");
+}
+
+let result = { browser: stock || browserName, mode, engine, url, group, firefox_prefs: ffPrefs, transport: direct ? `webrtc-direct:${direct}` : "websocket-bridge" };
 let tab = null;
 try {
+  const receipt = join(out, "receipt.pqtlsn");
+  let prover = null, t = 0;
+  if (direct) {
+    prover = await directProver(receipt);
+    pageUrl += `&direct=${prover.registration}`;
+    result.registration = prover.registration;
+    t = Date.now();
+  }
   tab = stock ? await stockTab() : await playwrightTab();
   const keys = await tab.keys();
-  const receipt = join(out, "receipt.pqtlsn");
-  const t = Date.now();
-  const prover = start("/usr/bin/time", ["-l", pqtlsn, "notarize-2pc", "--engine", engine, "--group", group, "--notary", `127.0.0.1:${proverPort}`, "--url", url, "--out", receipt], "prover");
+  const via = opt("--tcp-via", null);
+  if (!direct && via) {
+    const h = PROVERS[via];
+    const rdir = `${h.dir}/${out.split("/").pop()}`;
+    const cmd = `mkdir -p ${rdir} && cd ${rdir} && exec timeout 900 /usr/bin/time -v ${h.bin} notarize-2pc --engine ${engine} --group ${group} --notary 127.0.0.1:${proverPort} --url ${url} --out receipt.pqtlsn`;
+    t = Date.now();
+    prover = start("ssh", ["-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes", "-R", `${proverPort}:127.0.0.1:${proverPort}`, h.ssh, cmd], "prover");
+    prover.fetch = async () => {
+      const c = start("scp", ["-q", "-o", "BatchMode=yes", `${h.ssh}:${rdir}/receipt.pqtlsn`, receipt], "scp");
+      if ((await c.done) !== 0) throw new Error("could not fetch the receipt");
+    };
+    result.transport = `tcp-over-ssh:${via}`;
+  } else if (!direct) {
+    t = Date.now();
+    prover = start("/usr/bin/time", ["-l", pqtlsn, "notarize-2pc", "--engine", engine, "--group", group, "--notary", `127.0.0.1:${proverPort}`, "--url", url, "--out", receipt], "prover");
+  }
   const code = await prover.done;
+  if (code === 0 && prover.fetch) await prover.fetch();
   result.prover_exit = code;
   result.prover_wall_ms = Date.now() - t;
   const d = await tab.done();
   result.seat = d.result;
+  if (tab.visibility) result.visibility = await tab.visibility().catch(() => null);
   result.events = d.events;
   result.user_agent = d.user_agent;
   result.prover_log = prover.lines.join("");

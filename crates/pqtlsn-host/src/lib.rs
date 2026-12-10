@@ -12,6 +12,10 @@
 //! | `link_recv(link, ptr, cap, timeout_ms) -> i32` | block (`Atomics.wait`) up to `timeout_ms` for bytes from `link`; copy at most `cap`; the count, 0 at end of stream, -1 on timeout |
 //! | `link_close(link)` | close the link both ways |
 //! | `log(ptr, len)` | a UTF-8 line for the page |
+//! | `sleep_ms(ms)` | return after `ms` milliseconds (the engine has nothing to do meanwhile) |
+//! | `http_post(url_ptr, url_len, body_ptr, body_len) -> i32` | POST the UTF-8 `body` (JSON) to the UTF-8 `url`, wait for the answer; the length of a status-200 body, kept for `http_take`, or -1 |
+//! | `http_take(ptr, len)` | copy the body the last `http_post` kept (`len` bytes) to `ptr` |
+//! | `chain_release(request_ptr, data_ptr, data_len)` | sign and send a transaction with the program's `Release` instruction (`data`, `ix::release`) for request account `request` (32 bytes); returns at once, the page sends it |
 //!
 //! This is the only crate of a seat with `unsafe` code: the import calls, each passing a pointer
 //! and length of a live Rust slice, and getrandom's registration hook. On every other target it is
@@ -29,6 +33,10 @@ mod imp {
         fn link_recv(link: u32, ptr: *mut u8, cap: usize, timeout_ms: f64) -> i32;
         fn link_close(link: u32);
         fn log(ptr: *const u8, len: usize);
+        fn sleep_ms(ms: f64);
+        fn http_post(url_ptr: *const u8, url_len: usize, body_ptr: *const u8, body_len: usize) -> i32;
+        fn http_take(ptr: *mut u8, len: usize);
+        fn chain_release(request_ptr: *const u8, data_ptr: *const u8, data_len: usize);
     }
 
     /// Milliseconds on the host's monotonic clock.
@@ -97,6 +105,36 @@ mod imp {
     pub fn log_line(line: &str) {
         // SAFETY: the host reads `line.len()` bytes at `line`'s address during the call.
         unsafe { log(line.as_ptr(), line.len()) }
+    }
+
+    /// Return after `ms` milliseconds.
+    pub fn sleep(ms: f64) {
+        // SAFETY: no pointers.
+        unsafe { sleep_ms(ms) }
+    }
+
+    /// POST `body` to `url` and return the length of the status-200 response body, which
+    /// [`take_response`] then copies out; `None` on any failure or another status.
+    #[must_use]
+    pub fn post(url: &str, body: &str) -> Option<usize> {
+        // SAFETY: the host reads `url.len()` and `body.len()` bytes at their addresses during the
+        // call.
+        let n = unsafe { http_post(url.as_ptr(), url.len(), body.as_ptr(), body.len()) };
+        usize::try_from(n).ok()
+    }
+
+    /// Copy the body the last [`post`] returned the length of into `buf` (of exactly that length).
+    pub fn take_response(buf: &mut [u8]) {
+        // SAFETY: the host writes `buf.len()` bytes at `buf`'s address during the call, at most
+        // the length it reported.
+        unsafe { http_take(buf.as_mut_ptr(), buf.len()) }
+    }
+
+    /// Hand the page a `Release` instruction's data for request account `request`, to sign and
+    /// send.
+    pub fn release(request: &[u8; 32], data: &[u8]) {
+        // SAFETY: the host reads 32 bytes at `request` and `data.len()` at `data` during the call.
+        unsafe { chain_release(request.as_ptr(), data.as_ptr(), data.len()) }
     }
 }
 

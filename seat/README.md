@@ -7,18 +7,23 @@ proof checks. Its ML-DSA-87 and Jorts keys are made in the worker, used for one 
 
 | file | what |
 |---|---|
-| `wasm/` | crate `pqtlsn-seat` (a member of the main workspace, empty on other targets): exports `seat_alloc`, `seat_free`, `seat_serve`, `seat_report` |
-| `web/index.html`, `web/page.js` | the page: shows the SHA-256 of the wasm it runs, starts the worker with exactly those bytes |
+| `wasm/` | crate `pqtlsn-seat` (a member of the main workspace, empty on other targets): exports `seat_alloc`, `seat_free`, `seat_keygen`, `seat_create_seat`, `seat_serve`, `seat_report` |
+| `web/index.html` | the page's template: `site.mjs` fills in its manifest (commit, SHA-256 of every file) and `page.js`'s integrity |
+| `web/page.js` | checks every file against the manifest, starts the worker with exactly the checked wasm, owns the page-side transports |
 | `web/worker.js` | the protocol worker: supplies the `pqtlsn_host` imports (`crates/pqtlsn-host`); blocks with JSPI (Chrome 137+, Firefox 153+) or, without it, on a SharedArrayBuffer ring the page fills (needs COOP/COEP) |
-| `bridge.mjs` | Node, no dependencies: serves `web/` with COOP/COEP and copies bytes unchanged between the seat's WebSocket (`/link`) and the prover's TCP connection |
-| `build.sh` | the reproducible build; prints the hash the page shows |
+| `web/rtc-direct.js` | WebRTC Direct to a prover from its registration (`pqtlsn notarize-2pc --notary-direct`) |
+| `web/chain.js`, `web/solana.js` | a chain-ordered session (`?chain=1`): the tab's seat account, RPC reads, Release, a Wallet Standard wallet or a throwaway key |
+| `site.mjs` | the reproducible page: `seat/build.sh`, then `site/` with the filled `index.html` and `SHA256SUMS` (`docs/PAGE.md`) |
+| `bridge.mjs` | Node, no dependencies: serves `site/` (with COOP/COEP unless `--no-coi`) and copies bytes unchanged between the seat's WebSocket (`/link`) and the prover's TCP connection |
+| `build.sh` | the reproducible wasm build; prints the hash the page shows |
 | `rustc-canon.sh` | `build.sh`'s rustc wrapper: crate disambiguators that do not depend on the build host |
-| `run.mjs` | one session driven by Playwright (`~/tools/playwright`) or a stock browser (`--stock firefox:<bin>`): bridge, page, native prover against a live server, `pqtlsn verify --pin <the tab's key>` |
+| `run.mjs` | one session driven by Playwright (`~/tools/playwright`) or a stock browser (`--stock firefox:<bin>`): bridge, page, native prover against a live server, `pqtlsn verify --pin <the tab's key>`; `--direct local\|bb2` over WebRTC Direct, `--tcp-via bb2` the same path over TCP |
+| `run-chain.mjs` | a chain-ordered session with the seat in the tab on a local validator, end to end (`--other-seat`: the tab must refuse a request naming another seat) |
 | `node-seat.mjs` | the same wasm under Node, for profiling (`node --cpu-prof`) |
 | `summarize.py` | per-phase medians of `run.mjs` results |
 
 ```
-seat/build.sh                                  # -> seat/web/pqtlsn_seat.wasm and its SHA-256
+node seat/site.mjs                             # seat/build.sh, then site/ and its SHA256SUMS
 node seat/bridge.mjs                           # http://127.0.0.1:47951/ ; prover port 47950
 pqtlsn notarize-2pc --engine asymmetric --notary 127.0.0.1:47950 --url https://www.google.com/
 node seat/run.mjs --browser chromium --mode jspi --engine asymmetric     # all of the above, measured

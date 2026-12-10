@@ -40,10 +40,10 @@
 //! that, and signs only if the proof verifies: records fabricated after a peek get no signature.
 
 use crate::error::{MpcError, Result};
+use pqtlsn_crypto::platform::{sleep, Duration, Instant};
 use pqtlsn_sol_wire::account::request;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
 
 /// The program and cluster a party watches.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -306,7 +306,7 @@ pub fn wait_committed(view: &dyn ChainView, account: &[u8; 32], digest: &[u8; 32
         if start.elapsed() >= timeout {
             return Err(MpcError::Refused("no commitment within the timeout"));
         }
-        std::thread::sleep(poll);
+        sleep(poll);
     }
 }
 
@@ -360,7 +360,7 @@ pub fn post_until_seen(
             if posted.elapsed() >= repost {
                 break;
             }
-            std::thread::sleep(poll);
+            sleep(poll);
         }
     }
 }
@@ -585,6 +585,32 @@ impl Endpoint {
     /// that need no agreement, such as a prover's discovery of open requests (`pqtlsn
     /// prover-daemon`), which only decides what to look at through an [`RpcChain`].
     pub fn call(&self, body: &str) -> Result<String> {
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        {
+            self.call_host(body)
+        }
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        {
+            self.call_direct(body)
+        }
+    }
+
+    /// A seat in a browser tab: the page posts the call (with the browser's own HTTP and TLS) to
+    /// the URL this endpoint names and hands back the body of a status-200 answer.
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    fn call_host(&self, body: &str) -> Result<String> {
+        let url = match self {
+            Self::Loopback(addr) => format!("http://{addr}/"),
+            Self::Https { host, port, path } => format!("https://{host}:{port}{path}"),
+        };
+        let n = pqtlsn_host::post(&url, body).ok_or(MpcError::Protocol("validator RPC"))?;
+        let mut out = vec![0; n];
+        pqtlsn_host::take_response(&mut out);
+        String::from_utf8(out).map_err(|_| MpcError::Malformed("validator RPC response"))
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    fn call_direct(&self, body: &str) -> Result<String> {
         let text = match self {
             Self::Loopback(addr) => {
                 use std::io::{Read, Write};
@@ -682,13 +708,14 @@ impl RpcChain {
                 return Ok(got.swap_remove(0));
             }
             if round + 1 < AGREE_TRIES {
-                std::thread::sleep(Duration::from_millis(400));
+                sleep(Duration::from_millis(400));
             }
         }
         Err(MpcError::Refused("the RPC endpoints disagree about the chain"))
     }
 }
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 fn dechunk(mut b: &str) -> Option<String> {
     let mut out = String::new();
     loop {
