@@ -1315,6 +1315,7 @@ dependencies = [
  "pqtlsn-mpc",
  "pqtlsn-sol-wire",
  "pqtlsn-tls",
+ "pqtlsn-transport",
  "serde_json",
 ]
 

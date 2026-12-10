@@ -1,0 +1,442 @@
+//! `pqtlsn prove`: one command for a requester that is its own prover (mode A, `MODE_SELF`).
+//!
+//! It creates the request (or takes one already created), runs the session with the request's
+//! seat over whichever transport reaches it, commits and uploads the response's records and seals
+//! them, waits for the seat's release, opens the response on-chain, prints the answer, settles,
+//! and closes the buffer and the request. Every Solana transaction is sent by `pqtlsn-sol`, the
+//! client of the `sol/` workspace, which ships beside this binary: this command runs it with an
+//! argument vector (never through a shell) and reads the chain itself to check each step.
+//!
+//! Standard output carries one JSON object at the end (the answer); progress goes to standard
+//! error.
+
+use super::*;
+use pqtlsn_mpc::chain::{wait_committed, ChainView, Committer, RpcChain};
+use pqtlsn_sol_wire::account::request as rq;
+use std::ffi::OsString;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+/// `pqtlsn prove`.
+#[derive(clap::Args, Clone)]
+pub(crate) struct ProveArgs {
+    /// The Solana JSON-RPC endpoints, comma-separated, on distinct hosts (`https://host[/path]`, or a
+    /// validator on this host as `127.0.0.1:port`). This command reads the chain from all of them
+    /// (every read must agree) and sends transactions to the first.
+    #[arg(long)]
+    rpc: String,
+    /// The sol-pqtlsn program id (base58).
+    #[arg(long)]
+    program: String,
+    /// The Solana keypair file (JSON, as `solana-keygen` writes it) of the requester, which is also
+    /// the prover: it pays the escrow, the transaction fees and the rent, and gets the rent back.
+    #[arg(long)]
+    keypair: PathBuf,
+    /// Read the chain at confirmed rather than finalized commitment.
+    #[arg(long)]
+    confirmed: bool,
+    /// The `pqtlsn-sol` binary; default: the one beside this binary, else `pqtlsn-sol` on `PATH`.
+    #[arg(long)]
+    sol_client: Option<PathBuf>,
+
+    /// The URL the session fetches (`https://` only), with these headers.
+    #[arg(long)]
+    url: String,
+    /// Extra HTTP header as `Name: value`; may be repeated.
+    #[arg(long = "header")]
+    headers: Vec<String>,
+    /// A header whose value stays private: the seat never sees it, and the request template on-chain
+    /// has a hole in its place. Name it with `--header` too.
+    #[arg(long)]
+    redact_header: Vec<String>,
+
+    /// An existing request account (base58) to answer, created with `--self` by this keypair.
+    /// Without it, this command creates one from the fields below.
+    #[arg(long, conflicts_with_all = ["seat", "pointer"])]
+    request: Option<String>,
+    /// The seat account (base58) the new request names: the one seat that runs the session with
+    /// this prover and releases the key. Its operator must have told you where it listens.
+    #[arg(long, requires = "pointer")]
+    seat: Option<String>,
+    /// The JSON pointer of the value to extract (`/result/unixtime`).
+    #[arg(long, requires = "seat")]
+    pointer: Option<String>,
+    /// The value's type: number, string, bool or raw.
+    #[arg(long = "type", default_value = "number")]
+    value_type: String,
+    /// The requester's DREGG (Token-2022) token account: the seat fee is escrowed from it, and what
+    /// comes back is paid into it. Needed to create a request; at settlement the default is the
+    /// keypair's associated token account.
+    #[arg(long)]
+    token: Option<String>,
+    /// The seat fee (DREGG base units); default: the client's default.
+    #[arg(long)]
+    seat_fee: Option<u64>,
+    /// Slots from now until the request's deadline; default: the client's default.
+    #[arg(long)]
+    deadline_slots: Option<u64>,
+    /// SHA-256 (hex) of the server's key (its SPKI) to pin; default: what the server presents now.
+    #[arg(long)]
+    spki: Option<String>,
+    /// Acknowledge that the whole HTTP response becomes public on-chain when the seat releases
+    /// (`docs/DESIGN.md` §8): needed to create a request. Do not ask for a response that carries
+    /// anything you would not publish.
+    #[arg(long)]
+    response_is_public: bool,
+
+    /// The seat's daemon at `host:port` (TCP; `pqtlsn notary-daemon`).
+    #[arg(long, conflicts_with = "seat_direct")]
+    seat_tcp: Option<String>,
+    /// A seat in a browser tab dials this prover over WebRTC Direct: bind a UDP endpoint at
+    /// `ip:port` and print the registration to give the tab.
+    #[arg(long)]
+    seat_direct: Option<std::net::SocketAddr>,
+    /// The address the tab reaches, if not the bound one (a forwarded or 1:1-NATed address).
+    #[arg(long, requires = "seat_direct")]
+    seat_direct_public: Option<std::net::SocketAddr>,
+    /// Keep `--seat-direct`'s DTLS certificate in this file (made on first use), so the registration
+    /// is the same on every run: what a pool prover's seats hold. Default: a fresh certificate.
+    #[arg(long, requires = "seat_direct")]
+    seat_direct_cert: Option<PathBuf>,
+    /// Where `--seat-direct` writes its registration (hex, one line).
+    #[arg(long, requires = "seat_direct")]
+    registration_out: Option<PathBuf>,
+    #[arg(long, default_value = "authenticated")]
+    engine: EngineChoice,
+    #[arg(long, default_value = "auto")]
+    group: GroupChoice,
+
+    /// The working directory: the session's files, the receipt. Default `pqtlsn-prove-<request>`.
+    #[arg(long)]
+    work: Option<PathBuf>,
+    /// Seconds to wait for each chain step (the commitment, the release).
+    #[arg(long, default_value_t = 300)]
+    timeout: u64,
+    /// The seat owner's DREGG token account, which settlement pays the seat fee into; default its
+    /// associated token account.
+    #[arg(long)]
+    seat_token: Option<String>,
+    /// Stop once the answer is on-chain: do not settle or close.
+    #[arg(long)]
+    no_settle: bool,
+}
+
+/// The `pqtlsn-sol` client, run by argument vector.
+struct SolClient {
+    exe: PathBuf,
+    rpc_url: String,
+    program: String,
+    keypair: PathBuf,
+}
+
+/// The JSON-RPC URL `pqtlsn-sol` takes for an endpoint as `chain_view` takes it.
+pub(crate) fn rpc_url(endpoint: &str) -> String {
+    if endpoint.starts_with("http://") || endpoint.starts_with("https://") {
+        endpoint.to_string()
+    } else {
+        format!("http://{endpoint}")
+    }
+}
+
+impl SolClient {
+    fn new(a: &ProveArgs) -> Result<Self, String> {
+        let exe = match &a.sol_client {
+            Some(p) => p.clone(),
+            None => {
+                let name = if cfg!(windows) { "pqtlsn-sol.exe" } else { "pqtlsn-sol" };
+                let beside = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join(name)));
+                match beside {
+                    Some(p) if p.is_file() => p,
+                    _ => PathBuf::from(name),
+                }
+            }
+        };
+        let first = a.rpc.split(',').map(str::trim).find(|e| !e.is_empty()).ok_or("--rpc: no endpoint")?;
+        Ok(Self { exe, rpc_url: rpc_url(first), program: a.program.clone(), keypair: a.keypair.clone() })
+    }
+
+    /// Run `pqtlsn-sol <cmd> --rpc .. --program .. --keypair .. <args>`; its standard output is
+    /// echoed to standard error and returned.
+    fn run(&self, cmd: &str, args: &[OsString]) -> Result<String, String> {
+        let mut c = std::process::Command::new(&self.exe);
+        c.arg(cmd).arg("--rpc").arg(&self.rpc_url);
+        if cmd != "show" {
+            c.arg("--program").arg(&self.program).arg("--keypair").arg(&self.keypair);
+        }
+        c.args(args).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::inherit());
+        eprintln!("pqtlsn prove: pqtlsn-sol {cmd}");
+        let out = c.output().map_err(|e| format!("{}: {e} (install pqtlsn-sol beside pqtlsn, or pass --sol-client)", self.exe.display()))?;
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        for l in text.lines() {
+            eprintln!("  {l}");
+        }
+        if !out.status.success() {
+            return Err(format!("pqtlsn-sol {cmd} failed ({})", out.status));
+        }
+        Ok(text)
+    }
+}
+
+/// The prover's [`Committer`] through `pqtlsn-sol commit`: it writes the session's files, has the
+/// client post `Commit`, the records and `Seal`, and waits until this command's own view of the
+/// chain shows the commitment.
+struct ClientCommitter {
+    client: SolClient,
+    request: String,
+    dir: PathBuf,
+    view: Arc<RpcChain>,
+    timeout: Duration,
+}
+
+impl Committer for ClientCommitter {
+    fn commit(
+        &self,
+        statement: &[u8; pqtlsn_sol_wire::statement::STATEMENT_LEN],
+        _resp_commit: &[u8; 32],
+        records: &[Vec<u8>],
+        pad: &[u8; 32],
+        salt: &[u8; 32],
+    ) -> pqtlsn_mpc::error::Result<()> {
+        use pqtlsn_mpc::error::MpcError;
+        let w = pqtlsn_sol_wire::statement::Statement::from_bytes(statement).map_err(|_| MpcError::Malformed("statement"))?;
+        pqtlsn_mpc::sol::write_commit(&self.dir, statement, records, pad, salt)?;
+        let args = [OsString::from("--request"), self.request.clone().into(), "--session".into(), self.dir.clone().into_os_string()];
+        self.client.run("commit", &args).map_err(|e| {
+            eprintln!("pqtlsn prove: {e}");
+            MpcError::Refused("pqtlsn-sol commit failed")
+        })?;
+        let digest = pqtlsn_mpc::quorum::statement_digest(statement).ok_or(MpcError::Malformed("statement"))?;
+        wait_committed(&*self.view, &w.request_account, &digest, Duration::from_millis(500), self.timeout).map(|_| ())
+    }
+}
+
+/// The server key's SPKI digest as the server presents it now, through one plain TLS 1.3 GET.
+fn server_spki(url: &HttpsUrl) -> Result<[u8; 32], String> {
+    let n = clear_get(&url.host, url.port, NamedGroup::X25519MlKem768, CipherSuite::ChaCha20Poly1305Sha256)?;
+    n.flight
+        .certificate_chain
+        .first()
+        .and_then(|c| pqtlsn_tls::webpki::leaf_spki_sha256(c))
+        .ok_or_else(|| format!("{}: no server key in the certificate chain", url.host))
+}
+
+/// `CreateRequest` in mode A through the client; the new request's address.
+fn create_request(a: &ProveArgs, client: &SolClient, url: &HttpsUrl) -> Result<String, String> {
+    if !a.response_is_public {
+        return Err("creating a request publishes the server's whole response on-chain once the seat releases (docs/DESIGN.md §8): \
+             pass --response-is-public to acknowledge it"
+            .into());
+    }
+    let seat = a.seat.as_deref().ok_or("--seat (or --request)")?;
+    let pointer = a.pointer.as_deref().ok_or("--pointer (or --request)")?;
+    let token = a.token.as_deref().ok_or("--token: the requester's DREGG token account, which escrows the seat fee")?;
+    let spki = match &a.spki {
+        Some(s) => s.clone(),
+        None => {
+            let s = hex::encode(server_spki(url)?);
+            eprintln!("pqtlsn prove: pinning {}'s key as presented now: SPKI SHA-256 {s}", url.host);
+            s
+        }
+    };
+    let (encoded, _) = template_encoded(url, &a.headers, &a.redact_header, None, false)?;
+    let template = hex::encode(pqtlsn_tls::request::template_digest(&encoded));
+    let mut args: Vec<OsString> = [
+        "--token",
+        token,
+        "--seat",
+        seat,
+        "--name",
+        &url.host,
+        "--spki",
+        &spki,
+        "--url",
+        &a.url,
+        "--pointer",
+        pointer,
+        "--type",
+        &a.value_type,
+        "--self",
+        "--template",
+        &template,
+    ]
+    .iter()
+    .map(OsString::from)
+    .collect();
+    if let Some(f) = a.seat_fee {
+        args.extend(["--seat-fee".into(), f.to_string().into()]);
+    }
+    if let Some(d) = a.deadline_slots {
+        args.extend(["--deadline-slots".into(), d.to_string().into()]);
+    }
+    let out = client.run("create-request", &args)?;
+    out.lines()
+        .find_map(|l| l.strip_prefix("request ").and_then(|r| r.split_whitespace().next()))
+        .map(str::to_string)
+        .ok_or_else(|| "pqtlsn-sol create-request printed no `request <address>` line".into())
+}
+
+fn state_name(s: u8) -> &'static str {
+    match s {
+        rq::OPEN => "OPEN",
+        rq::CLAIMED => "CLAIMED",
+        rq::COMMITTED => "COMMITTED",
+        rq::RELEASED => "RELEASED",
+        rq::FULFILLED => "FULFILLED",
+        rq::UNANSWERED => "UNANSWERED",
+        rq::NO_ANSWER => "NO_ANSWER",
+        rq::EXPIRED => "EXPIRED",
+        _ => "unknown",
+    }
+}
+
+/// The request account's outcome as JSON: its state, and for a FULFILLED request every query's
+/// value (as text when it is UTF-8, else hex), the server's `Date` and the slot.
+pub(crate) fn outcome(data: &[u8]) -> serde_json::Value {
+    let state = data.get(rq::STATE).copied().unwrap_or(u8::MAX);
+    let mut out = serde_json::json!({ "state": state_name(state) });
+    let text = |v: &[u8]| match std::str::from_utf8(v) {
+        Ok(s) => serde_json::json!(s),
+        Err(_) => serde_json::json!({ "hex": hex::encode(v) }),
+    };
+    if let Some(ans) = pqtlsn_sol_wire::account::answer(data) {
+        out["value"] = text(ans.value);
+        out["date_unix"] = ans.date_unix.into();
+        out["slot"] = ans.slot.into();
+        out["values"] = (0..usize::from(ans.n_queries))
+            .filter_map(|k| pqtlsn_sol_wire::account::result(data, k))
+            .map(|r| text(r.value))
+            .collect::<Vec<_>>()
+            .into();
+    } else if let Some(code) = data.get(rq::RESULT_CODE..rq::RESULT_CODE + 4) {
+        out["result_code"] = u32::from_le_bytes(code.try_into().expect("4 bytes")).into();
+    }
+    out
+}
+
+pub(crate) fn prove(a: &ProveArgs) -> Result<(), String> {
+    let client = SolClient::new(a)?;
+    let commitment = if a.confirmed { pqtlsn_mpc::chain::Commitment::Confirmed } else { pqtlsn_mpc::chain::Commitment::Finalized };
+    let view = Arc::new(chain_view(&a.rpc, &a.program, None, commitment)?);
+    let url = parse_https_url(&a.url)?;
+    let timeout = Duration::from_secs(a.timeout);
+    if a.seat_tcp.is_none() && a.seat_direct.is_none() {
+        return Err("name how the seat is reached: --seat-tcp host:port (a daemon) or --seat-direct ip:port (a browser tab)".into());
+    }
+
+    // 1. The request.
+    let request = match &a.request {
+        Some(r) => r.clone(),
+        None => create_request(a, &client, &url)?,
+    };
+    let request_key = b58_32("--request", &request)?;
+    let work = a.work.clone().unwrap_or_else(|| PathBuf::from(format!("pqtlsn-prove-{request}")));
+    let session_dir = work.join("session");
+    std::fs::create_dir_all(&session_dir).map_err(|e| format!("{}: {e}", session_dir.display()))?;
+    eprintln!("pqtlsn prove: request {request}; working directory {}", work.display());
+
+    // 2. The session with the seat; the committer posts Commit, the records and Seal.
+    let committer = ClientCommitter { client: SolClient::new(a)?, request: request.clone(), dir: session_dir.clone(), view: view.clone(), timeout };
+    let sol = Sol {
+        request: request_key,
+        view: view.clone(),
+        dir: session_dir.clone(),
+        commit_cmd: None,
+        committer: Some(Arc::new(committer)),
+        timeout,
+        seat_seed: None,
+        seat_owner: None,
+        seat_min_fee: 0,
+        release_cmd: None,
+    };
+    let direct = a.seat_direct.map(|bind| DirectArgs {
+        bind,
+        public: a.seat_direct_public,
+        registration_out: a.registration_out.clone(),
+        wait: timeout,
+        cert_file: a.seat_direct_cert.clone(),
+    });
+    let remote = match (&a.seat_tcp, &direct) {
+        (Some(addr), _) => Remote::Pair(addr),
+        (None, Some(d)) => Remote::Direct(d),
+        (None, None) => unreachable!("checked above"),
+    };
+    let receipt_path = work.join("receipt.pqtlsn");
+    let receipt = notarize(
+        &a.url,
+        1,
+        1,
+        &a.redact_header,
+        &a.headers,
+        a.group,
+        SuiteChoice::Chacha20,
+        false,
+        a.engine.engine(),
+        KeyExchange::Shared,
+        remote,
+        &RequestOptions { data: None, notary_holds_connection: false, proved_tail: false, redact_body: false, prover_tail: false },
+        &receipt_path.to_string_lossy(),
+        Some(&sol),
+    )?;
+
+    // 3. The seat releases on its own; `open` waits for the release and opens the response.
+    let sd = session_dir.clone().into_os_string();
+    client.run("open", &["--request".into(), request.clone().into(), "--session".into(), sd, "--wait-s".into(), a.timeout.to_string().into()])?;
+    let data = view.account(&request_key).map_err(|e| e.to_string())?.ok_or("the request account is gone")?;
+    let mut result = outcome(&data);
+    result["request"] = request.clone().into();
+    result["receipt"] = receipt;
+    result["receipt_file"] = receipt_path.to_string_lossy().into_owned().into();
+
+    // 4. Settle and close: the seat is paid, the rent comes back.
+    let state = data[rq::STATE];
+    let concluded = matches!(state, rq::FULFILLED | rq::UNANSWERED | rq::NO_ANSWER);
+    let mut settled = false;
+    if a.no_settle || !concluded {
+        eprintln!("pqtlsn prove: not settling ({}).", if a.no_settle { "--no-settle" } else { "the request has not concluded" });
+    } else {
+        // Each token account omitted is the Token-2022 DREGG associated account of its owner
+        // (`pqtlsn-sol settle`); `--token` is the requester's, which in mode A is also the prover.
+        let r = || OsString::from(request.clone());
+        let mut args = vec!["--request".into(), r()];
+        if let Some(tok) = &a.token {
+            args.extend(["--prover-token".into(), tok.into(), "--requester-token".into(), tok.into()]);
+        }
+        if let Some(seat_tok) = &a.seat_token {
+            args.extend(["--seat-token".into(), seat_tok.into()]);
+        }
+        client.run("settle", &args)?;
+        client.run("close-buffer", &["--request".into(), r()])?;
+        let mut args = vec!["--request".into(), r()];
+        if let Some(tok) = &a.token {
+            args.extend(["--token".into(), tok.into()]);
+        }
+        client.run("close-request", &args)?;
+        settled = true;
+    }
+    result["settled"] = settled.into();
+    println!("{}", serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn endpoints_become_client_urls() {
+        assert_eq!(rpc_url("127.0.0.1:8899"), "http://127.0.0.1:8899");
+        assert_eq!(rpc_url("https://rpc.example.org/x"), "https://rpc.example.org/x");
+    }
+
+    #[test]
+    fn an_unconcluded_account_reports_its_state_and_no_value() {
+        let mut d = vec![0u8; rq::RESULT_CODE + 4];
+        d[..8].copy_from_slice(&rq::MAGIC);
+        d[rq::STATE] = rq::EXPIRED;
+        d[rq::RESULT_CODE..rq::RESULT_CODE + 4].copy_from_slice(&2u32.to_le_bytes());
+        let o = outcome(&d);
+        assert_eq!(o["state"], "EXPIRED");
+        assert_eq!(o["result_code"], 2);
+        assert!(o.get("value").is_none());
+    }
+}

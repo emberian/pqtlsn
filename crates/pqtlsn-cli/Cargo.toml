@@ -10,6 +10,8 @@ pqtlsn-crypto = { path = "../pqtlsn-crypto" }
 pqtlsn-tls = { path = "../pqtlsn-tls" }
 pqtlsn-mpc = { path = "../pqtlsn-mpc" }
 pqtlsn-sol-wire = { path = "../pqtlsn-sol-wire" }
+# `notarize-2pc --notary-direct`: a browser tab seat dials this prover over WebRTC Direct.
+pqtlsn-transport = { path = "../pqtlsn-transport" }
 clap = { version = "4.5.53", features = ["derive"] }
 hex = "0.4.3"
 serde_json = "1.0.145"

@@ -1,0 +1,134 @@
+# Running a seat
+
+A seat is the one party that runs a session with a prover and, once the prover has fixed the response's
+ciphertext on-chain, releases its key share. It never sees the response, and it signs nothing about its
+content. This page is for whoever operates one with `pqtlsn notary-daemon`. A seat in a browser tab is the
+page's (see the page's own notes); the rules on keys and the journal below hold for it too.
+
+What a seat is on-chain, the release message and the fee table are in [`DESIGN.md`](DESIGN.md).
+
+## What you hold
+
+| Key or file | What it does | Where |
+|---|---|---|
+| ML-DSA-87 link key (32-byte seed) | authenticates the seat's MPC links and signs off-chain receipts | `identity.seed_file`, or in a separate `pqtlsn notary-signer` process (`identity.signer_socket`) |
+| Jorts Everyday80 key (32-byte seed) | signs on-chain releases; 1,024 one-time leaves, the last kept for the key's rotation | `identity.jorts_seed_file`, or `notary-signer --jorts-seed-file` |
+| The Jorts leaf journal | which leaves are spent, and which release each request account and statement got | `jorts-<first 16 bytes of the key, hex>.journal`, beside the Jorts seed |
+| The signer's statement journal | the statements the signer signed (one per session id) | `notary-signer --journal` |
+| The owner's Solana keypair | created the seat account, receives its fees, closes it | wherever `pqtlsn-sol` reads it; not needed by the daemon itself |
+| A Solana keypair that pays for posting releases | pays the transaction fee of `Release` | in `chain.release_cmd` |
+
+Keep the seeds on the machine that runs the daemon (or its signer) and nowhere else online. The signer
+process is the way to keep both keys out of the process that talks to the network: it signs link
+transcripts, statements and releases only, one statement per session id, and journals each before it
+answers.
+
+## Setting it up
+
+1. Make the two seeds (`openssl rand -hex 32 > mldsa.seed`, likewise `jorts.seed`), readable by the daemon's
+   user only.
+2. Create the seat account with the owner's key: `pqtlsn-sol create-seat ... --pk "$(pqtlsn notary-key
+   --seed-file jorts.seed --jorts)" [--expiry-slots N]`. It prints the seat's address. The owner alone can
+   close it, and only once no unsettled request names it; a closed seat leaves a tombstone, so its address
+   never names another key.
+3. Write the daemon's configuration (all of it is yours: the prover cannot influence any of it). The fields
+   are documented on `notary_daemon` in `crates/pqtlsn-cli/src/main.rs`; for an on-chain seat:
+
+```json
+{ "listen": "0.0.0.0:47910",
+  "identity": { "seed_file": "/var/lib/pqtlsn-seat/mldsa.seed", "jorts_seed_file": "/var/lib/pqtlsn-seat/jorts.seed" },
+  "engines": ["authenticated", "asymmetric"],
+  "servers": ["api.kraken.com"], "roots": "mozilla",
+  "max_sessions": 4, "memory_budget_mb": 6000,
+  "deadlines_s": { "hello": 20, "phase": 60, "idle": 60 },
+  "limits": { "puzzle_bits": 18 },
+  "chain": { "rpc": ["https://rpc-a.example.org", "https://rpc-b.example.net"], "commitment": "finalized",
+             "program": "<program id>", "owner": "<owner's address>", "min_seat_fee": 300000000,
+             "release_dir": "/var/lib/pqtlsn-seat/releases",
+             "release_cmd": "pqtlsn-sol release --rpc https://rpc-a.example.org --program <id> --keypair /var/lib/pqtlsn-seat/payer.json --request \"$PQTLSN_SOL_REQUEST\" --file \"$PQTLSN_SOL_RELEASE\"" },
+  "log": "/var/log/pqtlsn-seat.log" }
+```
+
+4. Run it under a service manager with its own user: `pqtlsn notary-daemon --config /etc/pqtlsn-seat.json`.
+   Tell the provers you serve where it listens (`host:47910`): nothing on-chain carries a network address.
+
+## Which requests it serves
+
+The seat refuses, at the prover's hello and before any work, every request that is not all of these:
+- a request account of the configured program, CLAIMED, before its deadline;
+- naming this seat (the seat account holds this daemon's Jorts key and `chain.owner` as its owner): a seat
+  serves only seat accounts its owner created;
+- a policy (request shape, disclosure, engine, queries) this daemon implements;
+- a seat fee of at least `min_seat_fee` (DREGG base units; default 0). The fee is the requester's offer,
+  fixed in the request; set the minimum to what a session costs you (CPU, memory, the release's
+  transaction fee) plus what you want for it;
+- a server in `servers` (`null` serves any name), whose certificate chains to `roots` and whose key matches
+  the request's pin.
+
+## What it exposes to the network
+
+One TCP port (`listen`). Before the prover has signed the session id with its key and solved the puzzle
+(`limits.puzzle_bits`; 18 bits is about a quarter of a second of a prover's CPU), the daemon has allocated
+nothing beyond the connection. At most 512 connections are open at once, at most 8 per source while still
+inside their hello deadline; the whole hello must finish within `deadlines_s.hello`, counted from the
+accept, however slowly the bytes arrive. Admitted sessions are capped by `max_sessions` and by
+`memory_budget_mb` (each session's memory is estimated from its configuration before it starts). Each
+phase runs under `deadlines_s.phase`; a stalled peer ends its session.
+
+The daemon also connects out: to the RPC endpoints (reads, and `release_cmd` posts), and to each server
+whose certificate it checks only through the prover (the server connection is the prover's, unless you
+enable `hold_connection_port`).
+
+## The chain view
+
+The seat releases after it reads the request COMMITTED with its own statement digest. Reading at
+`finalized` from two endpoints on distinct hosts, which must agree, is the safe default; `confirmed`
+and a single endpoint are your choice, and a view that lies can only make the seat release early, once,
+over a commitment the prover cannot then match (DESIGN.md §5). The release is posted until it is seen at
+`finalized`.
+
+## The Jorts key: leaves, rotation, expiry
+
+- Each release spends one leaf; a key has 1,023 for releases. The daemon refuses to sign once only the last
+  leaf is left: that leaf signs the key's rotation.
+- Rotate before you run out, or before the key's expiry slot, whichever comes first: `pqtlsn jorts-rotate
+  --seed-file jorts.seed --new-seed-file jorts2.seed --program <id> --seat <seat> --epoch <current epoch>
+  --expiry <slot>` prints the new key and its signature; `pqtlsn-sol rotate ...` posts it. Then point the
+  daemon at the new seed. Rotation requires a live key: **an expired seat is dead**, and only closing it is
+  left.
+- The program keeps a bitmap of the leaves each key has used on-chain and refuses a used one.
+
+## Backups, and what must never be restored
+
+Back up, offline, encrypted:
+- both seeds (`mldsa.seed`, `jorts.seed`, and each new seed at rotation);
+- the owner's Solana keypair (it closes the seat and receives the fees).
+
+**Never restore a Jorts journal from a backup, and never run two daemons on one Jorts key.** The journal
+is the only record of which leaves have signed. A copy that is older than the live one has forgotten
+leaves the key already used, so the seat would sign a second message with a leaf that has signed one. A
+Jorts leaf is a one-time signature: two signatures under one leaf can let whoever holds both forge a third
+message for it. If the first of them never landed on-chain (a release signed but not posted, or posted to a
+request that then expired), the bitmap does not protect it, and the forged message can be posted under that
+leaf.
+
+The journal is append-only and synced before a signature leaves the process; the daemon takes an exclusive
+lock on it, so a second process on the same key and journal refuses to start. Copying the journal for
+inspection is harmless; putting a copy back is not.
+
+If the journal is lost or you cannot be sure it is the latest:
+1. stop the daemon;
+2. do not sign any release with that key again;
+3. rotate with the reserved last leaf to a fresh key (`jorts-rotate`, `pqtlsn-sol rotate`) and start the
+   daemon on the new seed with a new, empty journal. If the rotation leaf may already have signed (a
+   rotation you started and cannot account for), close the seat instead and create a new one.
+
+The ML-DSA seed has no journal on-chain; the signer's statement journal keeps it from signing two different
+statements for one session id. Restoring an old copy of that journal has the same shape of risk for
+off-chain receipts; treat it the same way.
+
+## Fees and closing
+
+The seat fee is paid to the owner's DREGG token account at `Settle`, when the seat's release landed in its
+window (DESIGN.md §6). Anyone may settle. To retire a seat: stop accepting sessions, wait until no unsettled
+request names it, then `pqtlsn-sol close-seat` with the owner's key.

@@ -12,7 +12,7 @@ Nothing is deployed to a public cluster yet. Everything below runs against a loc
 | [`LAYOUTS.md`](LAYOUTS.md) | as a reference and a change log | generated from the wire crate by `cargo run -q -p pqtlsn-sol-wire --example layouts`; CI fails if it is stale, so every layout change is a diff of that file. |
 | `sol/consumer` | as a template to copy | an example consumer program: pins a server, a template, a query and a seat, asks by CPI, reads the answer with no CPI. |
 | `sol/client` (`pqtlsn-sol`) | as a tool and a reference client | every instruction, with the PDAs, as `Ix` builders; the CLI below. |
-| `pqtlsn` (the `pqtlsn-cli` crate) | as a tool | the prover, the notary and seat daemons, receipts, `verify`. |
+| `pqtlsn` (the `pqtlsn-cli` crate) | as a tool | the prover, the notary and seat daemons, receipts, `verify`, `pqtlsn prove` (a requester's whole run in one command), `pqtlsn bridge` (the page drives it), `pqtlsn prover-daemon` (a pool prover); operators read [`RUNNING_A_PROVER.md`](RUNNING_A_PROVER.md) and [`RUNNING_A_SEAT.md`](RUNNING_A_SEAT.md). |
 | receipts (`pqtlsn-receipt/2`) | yes, through `pqtlsn verify` or `pqtlsn_mpc::receipt` | the format names its version; a verifier refuses one it does not know. |
 
 ### How you will know a layout changed
@@ -223,9 +223,10 @@ the template's bytes, the query, the seat, a maximum age and the fee terms; `Ask
 pool request by CPI; `Use` reads the answer straight from the request account (owner, address, state, server,
 template, query, policy (joint, fully disclosed), seat, requester, type, freshness by the server's `Date`, and an answer no newer than
 the last one used is refused). An escrow replaces `Use` with "check the answer, then move the funds".
-**Missing:** the consumer asks in pool mode, so someone must run a prover for it, and there is no prover service
-that watches for requests and claims them (a prover today is `pqtlsn-sol claim` followed by `pqtlsn
-notarize-2pc --sol-request`). `pqtlsn template --url URL --out FILE` writes the encoded template that
+**Missing:** the consumer asks in pool mode, so someone must run a prover for it: `pqtlsn
+prover-daemon` watches for open pool requests, claims what its configuration serves and answers it
+([`RUNNING_A_PROVER.md`](RUNNING_A_PROVER.md)); by hand a prover is `pqtlsn-sol claim` followed by `pqtlsn prove
+--request`. `pqtlsn template --url URL --out FILE` writes the encoded template that
 `consumer-init --template-file` and a pool `create-request --template-file` take, and prints its digest. **First step:** copy `sol/consumer`, change `Use` into your release
 condition, and test it in LiteSVM the way `sol/client/tests/e2e.rs` tests the consumer, with a canned session from
 `sol/client/src/canned.rs`; no MPC is needed until the live run. Decide what your escrow does on NO_ANSWER and on
@@ -237,8 +238,8 @@ expiry: the request returns every amount, and your program should too.
 prover it names (`create-request --prover ADDR`); the prover fee is paid when the server's answer is opened
 (FULFILLED or UNANSWERED), and a lapsed claim reopens the request. A pool request is joint. The template is on-chain,
 so a prover knows what to fetch. Only a dated status 200 whose value is absent, `null` or of another type is a
-usable negative (`account::negative`). **Missing:** prover automation (watching for OPEN requests, deciding which to
-take, claiming, running the session, uploading), a measured picture of what a prover spends per request against what it is offered, and anything
+usable negative (`account::negative`). Prover automation is `pqtlsn prover-daemon` (watching for OPEN requests,
+deciding which to take, claiming, running the session, uploading, settling). **Missing:** a measured picture of what a prover spends per request against what it is offered, and anything
 beyond one request per question: recurring feeds, aggregation over several servers or several provers. **First
 step:** run one pool request by hand end to end (the recipe above with `--template-file` instead of `--self`,
 `claim` before the session) and record each party's transactions and SOL; that is

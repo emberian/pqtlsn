@@ -1,5 +1,9 @@
 #![forbid(unsafe_code)]
 
+mod bridge;
+mod prove;
+mod prover_daemon;
+
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, Subcommand, ValueEnum};
@@ -10,8 +14,17 @@ use pqtlsn_mpc::receipt::{Receipt, Verified};
 use pqtlsn_mpc::session::{Config, Engine, KeyExchange, Mode, Session};
 use pqtlsn_tls::flight::FlightPolicy;
 
+/// The package version and the commit a release build was made from (`release/build.sh` sets
+/// `PQTLSN_BUILD_COMMIT`): what `pqtlsn --version` prints, to compare with `release.json`.
+fn version() -> &'static str {
+    match option_env!("PQTLSN_BUILD_COMMIT") {
+        Some(c) if !c.is_empty() => Box::leak(format!("{} (commit {c})", env!("CARGO_PKG_VERSION")).into_boxed_str()),
+        _ => concat!(env!("CARGO_PKG_VERSION"), " (not a release build)"),
+    }
+}
+
 #[derive(Parser)]
-#[command(name = "pqtlsn", version, about = "Post-quantum TLS 1.3 notary client")]
+#[command(name = "pqtlsn", version = version(), about = "Post-quantum TLS 1.3 notary client")]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -140,6 +153,8 @@ struct Sol {
     view: std::sync::Arc<pqtlsn_mpc::chain::RpcChain>,
     dir: std::path::PathBuf,
     commit_cmd: Option<String>,
+    /// Commits in place of a [`pqtlsn_mpc::sol::FileCommitter`] running `commit_cmd` (`pqtlsn prove`).
+    committer: Option<std::sync::Arc<dyn pqtlsn_mpc::chain::Committer>>,
     timeout: Duration,
     seat_seed: Option<(String, [u8; 32])>,
     seat_owner: Option<[u8; 32]>,
@@ -183,6 +198,7 @@ impl SolArgs {
             view: std::sync::Arc::new(view),
             dir: need(&self.sol_session, "sol-session")?.into(),
             commit_cmd: self.sol_commit_cmd.clone(),
+            committer: None,
             timeout: Duration::from_secs(self.sol_timeout),
             seat_seed,
             seat_owner,
@@ -257,6 +273,20 @@ enum Commands {
         /// this one.
         #[arg(long)]
         notary: Option<String>,
+        /// Let the notary dial this prover over WebRTC Direct (a browser tab seat,
+        /// `seat/web/rtc-direct.js`): bind a UDP endpoint at `ip:port`, write the 38- or 50-byte
+        /// registration (address and DTLS certificate hash) as hex to `--registration-out`, and
+        /// wait `--notary-direct-wait` seconds for the seat's data channel.
+        #[arg(long, conflicts_with = "notary")]
+        notary_direct: Option<std::net::SocketAddr>,
+        /// The address the seat reaches, if not the bound one (a forwarded or 1:1-NATed address).
+        #[arg(long, requires = "notary_direct")]
+        notary_direct_public: Option<std::net::SocketAddr>,
+        /// Where `--notary-direct` writes its registration (hex, one line); also printed on stderr.
+        #[arg(long, requires = "notary_direct")]
+        registration_out: Option<std::path::PathBuf>,
+        #[arg(long, default_value_t = 600, requires = "notary_direct")]
+        notary_direct_wait: u64,
         /// Send a POST whose body is this file (the request grammar fixes it with an exact
         /// `Content-Length`). The `--header`s come first, so put the redacted one first.
         #[arg(long)]
@@ -422,6 +452,19 @@ enum Commands {
         #[arg(long = "resp-commit")]
         resp_commit: Option<String>,
     },
+    /// Answer a sol-pqtlsn request as its own prover, end to end: create the request (or take
+    /// one), run the session with its seat, upload and seal the response, wait for the release,
+    /// open, print the answer, settle and close. Sends transactions through `pqtlsn-sol`.
+    Prove(prove::ProveArgs),
+    /// Let the web page drive `pqtlsn prove` on this machine: a loopback HTTP endpoint behind a
+    /// random token, an Origin allowlist and a Host check, with spending caps fixed here.
+    Bridge(bridge::BridgeArgs),
+    /// A pool prover left running: list open pool requests, claim the best one this prover can
+    /// serve, answer it with `prove`, repeat. Configured by a JSON file (`prover_daemon.rs`).
+    ProverDaemon {
+        #[arg(long)]
+        config: String,
+    },
     /// Write the sol-pqtlsn session directory of a chain-ordered receipt that discloses the
     /// secret (`statement.bin`, `resp_records.bin`, `seat-<k>.sig`, `sats.bin`), for the client
     /// (`pqtlsn-sol commit`, `attest`, `open`).
@@ -430,6 +473,11 @@ enum Commands {
         #[arg(long)]
         out: String,
     },
+}
+
+fn print_json(v: serde_json::Value) -> Result<(), String> {
+    println!("{}", serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?);
+    Ok(())
 }
 
 fn now_unix() -> u64 {
@@ -662,7 +710,77 @@ struct RequestOptions {
 enum Remote<'a> {
     InProcess,
     Pair(&'a str),
+    /// The notary dials this prover over WebRTC Direct.
+    Direct(&'a DirectArgs),
     Quorum(&'a pqtlsn_mpc::mesh::Roster),
+}
+
+/// `notarize-2pc --notary-direct`.
+struct DirectArgs {
+    bind: std::net::SocketAddr,
+    public: Option<std::net::SocketAddr>,
+    registration_out: Option<std::path::PathBuf>,
+    wait: Duration,
+    /// The DTLS certificate to keep across runs, so the registration stays the same (a pool prover
+    /// whose registration its seats hold): created there on first use. Default: a fresh one.
+    cert_file: Option<std::path::PathBuf>,
+}
+
+/// The DTLS certificate kept in `path` (`cert <hex DER>` and `key <hex PKCS#8 DER>` lines,
+/// written with mode 0600 where the platform has modes), made on first use.
+fn direct_certificate(path: &std::path::Path) -> Result<(Vec<u8>, Vec<u8>), String> {
+    let at = |e: std::io::Error| format!("{}: {e}", path.display());
+    match std::fs::read_to_string(path) {
+        Ok(text) => {
+            let field = |k: &str| {
+                text.lines()
+                    .find_map(|l| l.strip_prefix(k))
+                    .and_then(|h| hex::decode(h.trim()).ok())
+                    .ok_or_else(|| format!("{}: no `{k}` line", path.display()))
+            };
+            Ok((field("cert ")?, field("key ")?))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let c = pqtlsn_transport::rtc::generate_certificate();
+            let text = format!("cert {}\nkey {}\n", hex::encode(&c.certificate), hex::encode(&c.private_key));
+            let tmp = path.with_extension("tmp");
+            let mut o = std::fs::OpenOptions::new();
+            o.write(true).create_new(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+            let mut f = o.open(&tmp).map_err(at)?;
+            std::io::Write::write_all(&mut f, text.as_bytes()).and_then(|()| f.sync_all()).map_err(at)?;
+            std::fs::rename(&tmp, path).map_err(at)?;
+            Ok((c.certificate, c.private_key))
+        }
+        Err(e) => Err(at(e)),
+    }
+}
+
+/// Bind a WebRTC Direct endpoint, publish its registration, and take the first seat that opens a
+/// data channel to it. Nothing here claims a chain request, so the link is marked claimed at once
+/// (a chain-ordered prover's request names its one seat; the seat admits only that request).
+fn accept_direct(d: &DirectArgs) -> Result<(pqtlsn_transport::rtc::DirectEndpoint, Box<dyn pqtlsn_mpc::net::Link>), String> {
+    use pqtlsn_transport::admission::{Admission, Bounds};
+    use pqtlsn_transport::rtc::{generate_certificate, DirectConfig, DirectEndpoint};
+    let cert = match &d.cert_file {
+        Some(p) => {
+            let (cert, key) = direct_certificate(p)?;
+            pqtlsn_transport::rtc::certificate_from_der(cert, key)
+        }
+        None => generate_certificate(),
+    };
+    let ep = DirectEndpoint::bind(DirectConfig { bind: d.bind, public: d.public, cert, admission: Admission::new(Bounds::default()) })
+        .map_err(|e| format!("--notary-direct {}: {e}", d.bind))?;
+    let reg = hex::encode(ep.registration().encode());
+    eprintln!("registration {reg} (WebRTC Direct at {}); waiting for the seat", ep.registration().addr);
+    if let Some(path) = &d.registration_out {
+        std::fs::write(path, format!("{reg}\n")).map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    let a = ep.accept(d.wait).ok_or_else(|| format!("no seat opened a data channel in {} s", d.wait.as_secs()))?;
+    eprintln!("seat connected from {}", a.peer);
+    a.permit.claimed(std::time::Instant::now()).map_err(|e| format!("admission: {e:?}"))?;
+    Ok((ep, a.link))
 }
 
 /// A roster file: `{"threshold": t, "seats": [{"address": "host:port", "key": "<hex>"}, ...]}`.
@@ -701,7 +819,7 @@ fn notarize(
     options: &RequestOptions,
     out: &str,
     sol: Option<&Sol>,
-) -> Result<(), String> {
+) -> Result<serde_json::Value, String> {
     let url = parse_https_url(url_text)?;
     let (group, suite) = match key_exchange {
         KeyExchange::Shared => choose_group(&url, choice, suite_choice)?,
@@ -744,6 +862,7 @@ fn notarize(
     let started = std::time::Instant::now();
     let policy = FlightPolicy::web(url.host.clone(), now_unix());
     let mut in_process_relay = None;
+    let mut _direct_endpoint = None;
     let mut session = match remote {
         Remote::InProcess => {
             let mut s = Session::unprepared(cfg, policy).map_err(|e| e.to_string())?;
@@ -767,6 +886,14 @@ fn notarize(
             s.prepare().map_err(|e| e.to_string())?;
             s
         }
+        Remote::Direct(direct) => {
+            let (endpoint, link) = accept_direct(direct)?;
+            // The endpoint's driver carries the link: it lives as long as the session.
+            _direct_endpoint = Some(endpoint);
+            let mut s = pqtlsn_mpc::remote::connect_prover_link(cfg, policy, link).map_err(|e| e.to_string())?;
+            s.prepare().map_err(|e| e.to_string())?;
+            s
+        }
         Remote::Quorum(roster) => {
             let mut s = pqtlsn_mpc::mesh::connect_quorum(cfg, policy, roster).map_err(|e| e.to_string())?;
             s.prepare().map_err(|e| e.to_string())?;
@@ -774,14 +901,17 @@ fn notarize(
         }
     };
     if let Some(sol) = sol {
-        let committer = pqtlsn_mpc::sol::FileCommitter {
-            dir: sol.dir.clone(),
-            view: sol.view.clone(),
-            submit: sol.commit_cmd.clone(),
-            poll: Duration::from_millis(500),
-            timeout: sol.timeout,
+        let committer: std::sync::Arc<dyn pqtlsn_mpc::chain::Committer> = match &sol.committer {
+            Some(c) => c.clone(),
+            None => std::sync::Arc::new(pqtlsn_mpc::sol::FileCommitter {
+                dir: sol.dir.clone(),
+                view: sol.view.clone(),
+                submit: sol.commit_cmd.clone(),
+                poll: Duration::from_millis(500),
+                timeout: sol.timeout,
+            }),
         };
-        session.parties[0].set_chain(sol.view.clone(), Some(std::sync::Arc::new(committer)));
+        session.parties[0].set_chain(sol.view.clone(), Some(committer));
     }
     let n = if engine == Engine::Resumption {
         // The notary's ticket connection, relayed from this address, then the resumed one.
@@ -806,8 +936,7 @@ fn notarize(
     let verified = receipt.verify().map_err(|e| format!("the receipt just produced does not verify: {e}"))?;
     std::fs::write(out, receipt.to_bytes()).map_err(|e| format!("writing {out}: {e}"))?;
     eprintln!("receipt written to {out} ({} bytes)", receipt.to_bytes().len());
-    println!("{}", serde_json::to_string_pretty(&render(&verified)).map_err(|e| e.to_string())?);
-    Ok(())
+    Ok(render(&verified))
 }
 
 /// The notary in this process under chain order: it reads the chain, signs its release with the
@@ -1264,6 +1393,10 @@ fn main() {
             engine,
             split_hybrid,
             notary,
+            notary_direct,
+            notary_direct_public,
+            registration_out,
+            notary_direct_wait,
             out,
             data,
             notary_holds_connection,
@@ -1280,6 +1413,13 @@ fn main() {
                 }
             };
             let kx = if split_hybrid { KeyExchange::SplitHybrid } else { KeyExchange::Shared };
+            let direct = notary_direct.map(|bind| DirectArgs {
+                bind,
+                public: notary_direct_public,
+                registration_out,
+                wait: Duration::from_secs(notary_direct_wait),
+                cert_file: None,
+            });
             let data = match data.as_deref().map(std::fs::read).transpose() {
                 Ok(d) => d,
                 Err(e) => {
@@ -1298,11 +1438,16 @@ fn main() {
                 disclose_response,
                 engine.engine(),
                 kx,
-                notary.as_deref().map_or(Remote::InProcess, Remote::Pair),
+                match (&notary, &direct) {
+                    (Some(addr), _) => Remote::Pair(addr),
+                    (None, Some(d)) => Remote::Direct(d),
+                    (None, None) => Remote::InProcess,
+                },
                 &RequestOptions { data, notary_holds_connection, proved_tail, redact_body, prover_tail },
                 &out,
                 sol.as_ref(),
             )
+            .and_then(print_json)
         }
         Commands::NotarizeQuorum { t, n, url, redact_header, headers, group, suite, disclose_response, out, roster } => {
             match roster.as_deref().map(read_roster).transpose() {
@@ -1323,7 +1468,8 @@ fn main() {
                     &RequestOptions::default(),
                     &out,
                     None,
-                ),
+                )
+                .and_then(print_json),
             }
         }
         Commands::JortsRotate { seed_file, new_seed_file, program, seat, epoch, expiry } => (|| {
@@ -1352,6 +1498,9 @@ fn main() {
         }),
         Commands::Verify { receipt, pins, resp_commit } => verify(&receipt, &pins, resp_commit.as_deref()),
         Commands::SolSession { receipt, out } => sol_session(&receipt, &out),
+        Commands::Prove(a) => prove::prove(&a),
+        Commands::Bridge(a) => bridge::bridge(&a),
+        Commands::ProverDaemon { config } => prover_daemon::prover_daemon(&config),
     };
     if let Err(e) = result {
         eprintln!("error: {e}");

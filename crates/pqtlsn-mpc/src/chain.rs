@@ -581,7 +581,10 @@ impl Endpoint {
         Ok(Self::Loopback(rest.to_string()))
     }
 
-    fn call(&self, body: &str) -> Result<String> {
+    /// One JSON-RPC call: `body` posted, the response body returned (status 200 only). For reads
+    /// that need no agreement, such as a prover's discovery of open requests (`pqtlsn
+    /// prover-daemon`), which only decides what to look at through an [`RpcChain`].
+    pub fn call(&self, body: &str) -> Result<String> {
         let text = match self {
             Self::Loopback(addr) => {
                 use std::io::{Read, Write};
@@ -817,7 +820,8 @@ pub fn base58_decode(s: &str) -> Option<Vec<u8>> {
     Some(std::iter::repeat_n(0, zeros).chain(bytes.into_iter().rev()).collect())
 }
 
-fn base64_decode(s: &str) -> Option<Vec<u8>> {
+/// Standard base64 (with padding), as JSON-RPC returns account data.
+pub fn base64_decode(s: &str) -> Option<Vec<u8>> {
     let val = |c: u8| -> Option<u32> {
         Some(match c {
             b'A'..=b'Z' => c - b'A',

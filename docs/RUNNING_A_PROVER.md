@@ -1,0 +1,120 @@
+# Running a prover
+
+A browser cannot be the prover: the prover holds the TCP connection to the server and the private bytes of
+the request, and runs the heavy half of the computation. It ships as two programs, `pqtlsn` and `pqtlsn-sol`
+(the Solana client), from the release builds ([`RELEASES.md`](RELEASES.md)); keep them in one directory, as
+`pqtlsn` runs `pqtlsn-sol` from beside itself.
+
+There are three ways to run one:
+
+| Who | Command | Mode |
+|---|---|---|
+| a person asking their own question | `pqtlsn prove` | A (`MODE_SELF`): the requester is the prover |
+| the same person, from the web page | `pqtlsn bridge` | A, driven by the page |
+| an operator serving pool requests | `pqtlsn prover-daemon` | B (`MODE_POOL`): public data, for a fee |
+
+## `pqtlsn prove`
+
+```sh
+pqtlsn prove --rpc https://rpc.example.org --program <program id> --keypair me.json \
+  --url https://api.kraken.com/0/public/Time --pointer /result/unixtime --type number \
+  --seat <seat account> --token <my DREGG token account> --seat-tcp seat.example.org:47910 \
+  --response-is-public
+```
+
+It creates the request (`--request <address>` answers one already created), runs the session with the seat,
+writes the response's records to the chain and seals them, waits for the seat's release, opens the response
+on-chain, prints the answer as JSON on standard output, then settles (the seat is paid; with no `--seat-token`
+the seat owner's associated token account) and closes the buffer and the request, which returns their rent.
+`--no-settle` stops after the answer. Progress, and every transaction `pqtlsn-sol` lands, go to standard error.
+The session's files and the off-chain receipt are kept in `--work` (default `pqtlsn-prove-<request>`).
+
+**The response becomes public.** When the seat releases, the key and every ciphertext byte are on-chain:
+anyone can read the whole HTTP response. `--response-is-public` is required to create a request for that
+reason. Private request headers (`--header "Authorization: Bearer ..." --redact-header Authorization`) stay
+private: the seat never sees them and the request's template on-chain has a hole in their place. What the
+server sends back does not.
+
+**Reaching the seat.** Nothing on-chain carries a network address; the seat's operator tells you where it is.
+- `--seat-tcp host:port`: a seat daemon (`pqtlsn notary-daemon`).
+- `--seat-direct ip:port`: a seat in a browser tab dials this prover over WebRTC Direct. The prover binds a
+  UDP port there and prints a registration (its address and its DTLS certificate's hash, 38 or 50 bytes, as
+  hex); give it to the tab. If the prover is behind a NAT with a forwarded port, `--seat-direct-public` is
+  the address the tab reaches. The first data channel opened is taken as the seat's link. The session's own
+  ML-KEM-1024 / ML-DSA-87 link layer authenticates it, and a link that is not the request's seat cannot
+  produce the release, so the request then expires and its escrow returns to you; what you lose is that
+  attempt's transaction fees.
+
+**Costs** (DESIGN.md §6): the seat fee you offer, about nine transactions, and a float of rent returned at
+close. The prover peaks near 3 GB of memory in a session.
+
+## `pqtlsn bridge`: the page drives this machine's prover
+
+```sh
+pqtlsn bridge --rpc https://rpc.example.org --program <id> --keypair me.json --token <DREGG account> \
+  --max-seat-fee 300000000 --max-requests 5 [--direct-bind 0.0.0.0:47920]
+```
+
+It prints a link to the page with the bridge's address and a fresh token in its fragment
+(`#bridge=127.0.0.1:<port>&token=<hex>`; a fragment is never sent to any server). Open that link; the page
+then starts jobs on this machine and shows their progress. The full statement of what a page can and cannot
+make the bridge do is at the top of `crates/pqtlsn-cli/src/bridge.rs`. In short:
+
+- It binds loopback only. Every request needs the token, a `Host` of `127.0.0.1:<port>` (which defeats DNS
+  rebinding) and, from a browser, an `Origin` in the allowlist (default `https://emberian.github.io`;
+  `--origin` adds one). Without the token a page learns only that the port is open.
+- Fixed when you start it, out of any page's reach: the keypair that pays, the RPC endpoints, the program,
+  the most a request may offer its seat, how many requests it creates before it stops, the WebRTC bind
+  address and the working directory. The bridge adds no credential of its own to any request.
+- A page that holds the token (it was given the link, or it is not the page you meant) can create up to
+  `--max-requests` requests at up to `--max-seat-fee` each, for URLs on hosts that resolve to public
+  addresses only, with headers it supplies, and each response becomes public. It cannot read your files,
+  use a credential it does not have, reach loopback, private or link-local addresses, change the keypair,
+  program or RPC, or sign anything but the fixed steps of `pqtlsn prove`. Stopping the bridge ends the
+  token.
+
+## `pqtlsn prover-daemon`: serving pool requests
+
+A pool request (mode B) is created by someone who cannot run a prover, such as a program asking by CPI. It
+offers a prover fee, paid when the server's answer is opened. The daemon lists the program's open pool
+requests, keeps those it is willing and able to serve, claims the one paying most with `pqtlsn-sol claim`,
+answers it with `pqtlsn prove --request`, and repeats. Configuration (all fields: the top of
+`crates/pqtlsn-cli/src/prover_daemon.rs`):
+
+```json
+{ "rpc": ["https://rpc-a.example.org", "https://rpc-b.example.net"], "program": "<program id>",
+  "keypair": "/var/lib/pqtlsn-prover/prover.json",
+  "min_prover_fee": 1000000000, "servers": ["api.kraken.com"],
+  "seats": { "<seat account>": "seat.example.org:47910", "<another seat>": "direct" },
+  "direct": { "bind": "0.0.0.0:47920", "public": null },
+  "poll_s": 10, "timeout_s": 300, "work": "/var/lib/pqtlsn-prover", "log": "/var/log/pqtlsn-prover.log" }
+```
+
+**What it serves.** An OPEN pool request before its deadline that names this prover or none, offers at
+least `min_prover_fee`, asks a server in `servers` (`null` for any), has a template that is exactly the
+plain GET of its URL, and names a seat in `seats`. The listing comes from the first RPC endpoint and only
+says where to look; every request is read back through all the endpoints, which must agree, before the
+daemon claims it. A request it has claimed or tried is never tried again.
+
+**What it exposes.** With TCP seats only, nothing: it dials out to the RPC endpoints, the seats and the
+servers. With a seat reached `"direct"` (a browser tab), one UDP port while a session it has claimed runs,
+and the first data channel opened there is that session's seat link (as for `prove --seat-direct` above).
+Before a claim nothing listens, so strangers never see the pre-claim pool of `pqtlsn-transport`.
+
+**Pricing.** A session costs the prover CPU and memory (up to about 3 GB at its peak), about nine
+transactions, and the buffer's rent until it is closed (returned). Set `min_prover_fee` above that.
+Settlement pays the prover fee into the keypair's associated DREGG token account.
+
+**Keys and backups.** The prover holds one long-term key: its Solana keypair (it claims, pays fees and rent,
+and is paid). Back it up offline. Nothing in the prover is a one-time key and it keeps no journal whose
+rollback is dangerous: a session's pad, key share and records live in its working directory only until the
+request is closed, and a lost working directory costs that one request (it expires; its escrow returns to the
+requester). Keep the working directory on a disk that is not shared with other users: until `Seal` it holds
+the pad, and in mode A the request's private bytes are only ever in the process.
+
+## The relay
+
+`pqtlsn-transport`'s relay (`relay.rs`) lets a prover without a public address reach a browser seat
+through another prover that has one. The prover hands its seat a random 32-byte ticket with the relay's
+address; the relay pairs the seat's link with the prover's only when the ticket matches, so a stranger who
+knows the (public) request account cannot take the seat's place. No command runs a relay yet.
