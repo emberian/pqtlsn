@@ -18,7 +18,7 @@
 import { createServer } from "node:http";
 import { createServer as tcpServer } from "node:net";
 import { createHash } from "node:crypto";
-import { readFile, writeFile } from "node:fs/promises";
+import { readFile, stat, writeFile } from "node:fs/promises";
 import { join, normalize, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -135,9 +135,14 @@ const http = createServer(async (req, res) => {
     });
     return;
   }
-  const path = normalize(new URL(req.url, "http://x").pathname).replace(/^\/+/, "") || "index.html";
+  // As GitHub Pages serves it: a directory's index.html, and a directory named without its
+  // trailing slash redirected to it (the seat page is site/sol/ and loads relative paths).
+  const u = new URL(req.url, "http://x");
+  let path = normalize(u.pathname).replace(/^\/+/, "");
+  if (path === "" || path.endsWith("/")) path += "index.html";
   if (path.includes("..")) { res.writeHead(400); res.end(); return; }
   try {
+    if ((await stat(join(root, path))).isDirectory()) { res.writeHead(301, { location: `${u.pathname}/${u.search}` }); res.end(); return; }
     const body = await readFile(join(root, path));
     const ext = path.slice(path.lastIndexOf("."));
     res.writeHead(200, {

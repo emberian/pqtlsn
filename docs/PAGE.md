@@ -2,76 +2,100 @@
 
 The page runs a pqtlsn notary seat in a browser tab: the seat's key share, its certificate checks
 and (for a chain-ordered session) its on-chain release all happen in the tab, against a native
-prover on another machine, peer to peer over WebRTC. It is static files only, meant to be served
-from GitHub Pages (`https://emberian.github.io/sol-pqtlsn`); nothing on the path is operated by
-the project. **It is not published.** `.github/workflows/pages.yml` builds it and would deploy it,
-but runs only by hand and deploys only when the repository variable `PAGES_PUBLISH` is `yes`.
+prover on another machine, peer to peer over WebRTC. It is static files only, published by GitHub
+Pages at **<https://emberian.github.io/pqtlsn/sol/>** (a plain index at
+<https://emberian.github.io/pqtlsn/>); nothing on the path is operated by the project.
+`.github/workflows/pages.yml` builds the site from a commit and deploys it; it runs only when
+started by hand, and deploys only while the repository variable `PAGES_PUBLISH` is `yes`.
+
+The published page is a demo on Solana devnet: it opens on devnet's program id and token
+(`seat/web/chain.js`, `CLUSTERS`, the ids of `sol/DEVNET.md`), which change when the devnet
+deployment moves. The page is rebuilt and republished from the commit that devnet runs.
 
 ## What the page is made of
 
-`node seat/site.mjs` writes `site/`:
+`node seat/site.mjs` writes `site/`: a plain `index.html` at the root (`seat/home.html`: no script,
+the commit it was built from, links to the repository, the docs and `sol/`), and the seat page in `sol/`:
 
 | file | what | checked by |
 |---|---|---|
-| `index.html` | the page; its manifest (the commit, and the SHA-256 of every file below but `page.js`) and its Content-Security-Policy | you (below) |
+| `sol/index.html` | the page; its manifest (the commit, and the SHA-256 of every file below but `page.js`) and its Content-Security-Policy | you (below) |
 | `page.js` | loads and checks everything else | subresource integrity (`sha384`) in `index.html` |
 | `worker.js` | the seat's Web Worker: supplies the wasm's imports | `page.js`, against the manifest |
 | `pqtlsn_seat.wasm` | the seat (`seat/wasm`: the notary of `pqtlsn-mpc`) | `page.js`, against the manifest; its hash is shown on the page |
 | `rtc-direct.js` | WebRTC Direct to a prover from its 54- or 66-byte registration (address, certificate hash, ticket) | `page.js`, against the manifest |
 | `chain.js`, `solana.js` | the chain-ordered session: seat account, RPC reads, transactions, wallet | `page.js`, against the manifest |
-| `SHA256SUMS` | the SHA-256 of every file above | |
+| `SHA256SUMS` | the SHA-256 of every file served but itself, paths relative to the site's root (`index.html`, `sol/…`) | |
+
+The seat page loads only paths relative to `sol/`; files are as named above under `sol/`.
 
 `page.js` fetches each file from the page's own origin, compares its SHA-256 with the manifest,
 refuses on any difference, and runs exactly the bytes it checked (from `blob:` URLs). The
 Content-Security-Policy allows scripts only from the page's origin and those `blob:` URLs, no
 inline script, no style but the page's own (by hash), and network connections only to the page's
 origin, `https:`/`wss:` and loopback (a validator or bridge on your own machine). So everything the
-tab runs is pinned by `index.html`: check `index.html`, and you have checked the page.
+tab runs is pinned by `sol/index.html`: check it, and you have checked the page.
 
 ## Checking a page you loaded
 
 1. The page shows the commit it was built from and the wasm's SHA-256. Check out that commit.
+   (The workflow run that deployed it prints the same `SHA256SUMS` in its summary.)
 2. Build the page: `node seat/site.mjs` (needs `rustup` with `nightly-2026-06-21` and the
    `wasm32-unknown-unknown` target, and Node 20 or later; `seat/build.sh` says what makes the wasm
    reproducible). It prints `site/SHA256SUMS`.
 3. Fetch what is served and compare:
    ```sh
-   base=https://emberian.github.io/sol-pqtlsn
-   for f in index.html page.js worker.js rtc-direct.js chain.js solana.js pqtlsn_seat.wasm; do
+   base=https://emberian.github.io/pqtlsn
+   curl -fsS "$base/SHA256SUMS" | diff - site/SHA256SUMS
+   while read -r _ f; do
      printf '%s  %s\n' "$(curl -fsS "$base/$f" | shasum -a 256 | cut -d' ' -f1)" "$f"
-   done | sort -k2 | diff - <(grep -v -e SHA256SUMS -e .nojekyll site/SHA256SUMS | sort -k2)
+   done < site/SHA256SUMS | diff - site/SHA256SUMS
    ```
-   No output: the served page is the commit's. Since `index.html` pins every other file, the
-   `index.html` line is the one that matters; the rest are checked by your browser and `page.js`.
+   No output: the served site is the commit's. Since `sol/index.html` pins every other file of
+   the page, its line is the one that matters; the rest are checked by your browser and `page.js`.
 
 What this does not show: that the copy your browser loaded is the copy `curl` fetched. A host
 (GitHub, or whoever controls the domain or a TLS certificate for it) could serve one visitor a
 different `index.html`. If that matters to you, serve the page yourself from the commit you
-checked: `node seat/bridge.mjs --root site --no-coi` and open `http://127.0.0.1:47951/` (the same
+checked: `node seat/bridge.mjs --root site --no-coi` and open `http://127.0.0.1:47951/sol/` (the same
 files, on your machine, with GitHub Pages' headers). In the browser's developer tools the
 Network panel shows each file and the Console any refusal.
 
 The same commit gives the same bytes on any machine: measured 2026-12-10, `site/` built on an
 aarch64 Mac and on an x86_64 Linux box from one source tree, every file identical (SHA256SUMS
-`d765bc66…` for both, with the commit string fixed by `SEAT_COMMIT`). A build from a tree with
+`d765bc66…` for both, with the commit string fixed by `SEAT_COMMIT`; that was the layout before the
+seat page moved under `sol/`). A build from a tree with
 uncommitted changes names the commit with `-dirty`.
 
 ## Using it
 
-- **A relayed session** (`?engine=asymmetric#direct=<registration hex>`): the tab dials the prover
+The page opens a chain-ordered session on devnet unless the address names a relayed one.
+
+- **A relayed session** (`?engine=asymmetric#direct=<registration hex>`, or `?link=<ws url>` for a
+  bridge on your machine): the tab dials the prover
   (`pqtlsn notarize-2pc --notary-direct <ip:port>` prints the registration) and serves one
   session; the prover's receipt names the tab's ML-DSA-87 key, which the page shows
   (`pqtlsn verify <receipt> --pin <it>`).
-- **A chain-ordered session** (`?chain=1`): the form takes the RPC endpoints *you* choose (never
-  the prover's: the seat reads the chain itself), the program id and the prover's registration.
+- **A chain-ordered session** (the default, or `?chain=1`): a cluster (devnet by default, a
+  validator on this machine, or another), whose genesis hash the page asks the endpoints for and
+  shows (for devnet it must be devnet's); the RPC endpoints *you* choose (never the prover's: the
+  seat reads the chain itself; a public endpoint's HTTP 429 is waited out and asked again), the
+  program id and the prover's registration. Query parameters (`cluster=`, `rpc=`, `program=`,
+  ...) prefill the form; `chain.js` lists them.
   "Create seat" creates the tab's seat account, owned by your Solana key, with the tab's fresh
   Jorts key; a requester names that seat in its request; "Serve" serves only a request that names
   this seat (key and owner), waits for the submitter's commitment, and sends the seat's Release
   in a transaction your key signs. "Close seat" returns the rent once no unsettled request names
   it. The seat's keys live in the tab's memory and are gone when it closes.
 - **Signing**: a wallet in the browser that speaks the Wallet Standard (`standard:connect`,
-  `solana:signTransaction`), or a throwaway key the tab makes, labelled as for testing only (it
-  can be airdropped on a test validator). The page never asks for a seed phrase and stores no key.
+  `solana:signTransaction`; on devnet, set the wallet to devnet), or a throwaway key the tab makes,
+  labelled as for testing only. A test validator airdrops it SOL; devnet refuses the RPC airdrop,
+  so fund it from <https://faucet.solana.com> ("Use this signer" shows its address and balance).
+  The page never asks for a seed phrase and stores no key.
+- **What a browser alone can do**: hold a seat for someone else's request. Making a request and
+  proving it needs the native `pqtlsn` and `pqtlsn-sol` (`docs/BUILDING.md`,
+  `docs/RUNNING_A_PROVER.md`); `docs/RELEASES.md` builds release binaries, and none has been
+  cut yet.
 - **Browsers**: the seat blocks on its link with JavaScript Promise Integration (Chrome 137+,
   Firefox 153+), which needs no special headers, so it runs from GitHub Pages. Without JSPI
   (Safari) it needs a cross-origin-isolated page (`mode=sab`, COOP/COEP headers), which GitHub

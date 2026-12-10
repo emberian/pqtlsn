@@ -26,7 +26,8 @@ proof checks. Its ML-DSA-87 and Jorts keys are made in the worker, used for one 
 
 ```
 node seat/site.mjs                             # seat/build.sh, then site/ and its SHA256SUMS
-node seat/bridge.mjs                           # http://127.0.0.1:47951/ ; prover port 47950
+node seat/bridge.mjs                           # the site; the seat page at http://127.0.0.1:47951/sol/ ; prover port 47950
+# open http://127.0.0.1:47951/sol/?link=ws://127.0.0.1:47951/link   (a relayed session through the bridge)
 pqtlsn notarize-2pc --engine asymmetric --notary 127.0.0.1:47950 --url https://www.google.com/
 node seat/run.mjs --browser chromium --mode jspi --engine asymmetric     # all of the above, measured
 ```

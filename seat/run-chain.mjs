@@ -154,7 +154,7 @@ try {
   if (testWallet) await page.addInitScript(TEST_WALLET);
   page.on("console", (m) => process.stderr.write(`[page] ${m.text()}\n`));
   page.on("pageerror", (e) => process.stderr.write(`[page error] ${e}\n`));
-  const pageUrl = `http://127.0.0.1:${HTTP}/?chain=1${testWallet ? "" : "&signer=throwaway"}&report=1&rpc=127.0.0.1:${RPC_PORT}&program=${PROG}&engine=${engine}&server=${host}`;
+  const pageUrl = `http://127.0.0.1:${HTTP}/sol/?chain=1${testWallet ? "" : "&signer=throwaway"}&report=1&rpc=127.0.0.1:${RPC_PORT}&program=${PROG}&engine=${engine}&server=${host}`;
   await page.goto(pageUrl);
   await page.waitForFunction(() => window.seatChain && window.seatChain.ready, null, { timeout: 120000 });
   const tab = async (f) => {

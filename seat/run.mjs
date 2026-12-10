@@ -73,7 +73,9 @@ const coiArgs = argv.includes("--no-coi") ? ["--no-coi"] : [];
 if (opt("--site", null)) coiArgs.push("--root", opt("--site", null));
 const bridge = start("node", [join(here, "bridge.mjs"), "--http", String(httpPort), "--prover-port", String(proverPort), "--pid-file", join(out, "bridge.pid"), "--result-file", resultFile, ...holdArgs, ...coiArgs], "bridge");
 await new Promise((r) => setTimeout(r, 500));
-let pageUrl = `http://127.0.0.1:${httpPort}/?mode=${mode}&engine=${engine}&report=1`;
+// The seat page is the site's sol/; a relayed session through the bridge names its link (without
+// one, and without #direct=, the page offers a chain-ordered session).
+let pageUrl = `http://127.0.0.1:${httpPort}/sol/?mode=${mode}&engine=${engine}&report=1${direct ? "" : `&link=ws://127.0.0.1:${httpPort}/link`}`;
 // --ff-pref name=value (repeatable): a Firefox preference, for comparing its WASM compilers.
 const ffPrefs = Object.fromEntries(argv.flatMap((a, i) => (a === "--ff-pref" ? [argv[i + 1].split("=")] : [])).map(([k, v]) => [k, v === "true" ? true : v === "false" ? false : v]));
 // --stock firefox:<binary> | chrome:<binary>: a browser as installed, not Playwright's build,

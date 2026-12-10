@@ -2,7 +2,8 @@
 //
 //   node seat/site.mjs [--no-build] [--out <dir>]      -> site/ and its SHA256SUMS
 //
-// index.html is the root of trust: it carries the manifest (the SHA-256 of every other file the
+// site/index.html is a plain index (seat/home.html, no script); the seat page is site/sol/.
+// sol/index.html is the root of trust: it carries the manifest (the SHA-256 of every other file the
 // page runs and the commit it was built from) and loads page.js with subresource integrity;
 // page.js refuses any file whose hash is not the manifest's. Nothing is fetched from another
 // origin. The same commit gives the same bytes on any machine (the wasm by build.sh's recipe; the
@@ -37,17 +38,30 @@ const files = {};
 for (const name of ["page.js", ...CHECKED]) files[name] = await readFile(join(here, "web", name));
 const manifest = { commit: commit(), files: Object.fromEntries(CHECKED.map((n) => [n, sha("sha256", files[n]).digest("hex")])) };
 
-let html = await readFile(join(here, "web", "index.html"), "utf8");
-const style = /<style>([\s\S]*?)<\/style>/.exec(html)[1];
-html = html
-  .replace("@STYLE_HASH@", `sha256-${sha("sha256", style).digest("base64")}`)
-  .replace("@MANIFEST@", JSON.stringify(manifest))
-  .replace("@PAGE_SRI@", `sha384-${sha("sha384", files["page.js"]).digest("base64")}`);
-if (/@[A-Z_]+@/.test(html)) throw new Error("index.html has an unfilled placeholder");
+/** A template with its <style> pinned by hash in its CSP and the other placeholders filled. */
+async function fill(path, values) {
+  let html = await readFile(path, "utf8");
+  const style = /<style>([\s\S]*?)<\/style>/.exec(html)[1];
+  values = { STYLE_HASH: `sha256-${sha("sha256", style).digest("base64")}`, ...values };
+  for (const [k, v] of Object.entries(values)) html = html.replace(`@${k}@`, v);
+  if (/@[A-Z_]+@/.test(html)) throw new Error(`${path} has an unfilled placeholder`);
+  return Buffer.from(html);
+}
+const seatHtml = await fill(join(here, "web", "index.html"), {
+  MANIFEST: JSON.stringify(manifest),
+  PAGE_SRI: `sha384-${sha("sha384", files["page.js"]).digest("base64")}`,
+});
+// The site: a plain index at the root (no script) and the seat page under sol/ (the published
+// address is https://emberian.github.io/pqtlsn/sol/). The seat page loads only relative paths.
+// SHA256SUMS lists every file served but itself (Pages deployed by Actions runs no Jekyll).
+const all = {
+  "index.html": await fill(join(here, "home.html"), { COMMIT: manifest.commit }),
+  "sol/index.html": seatHtml,
+  ...Object.fromEntries(Object.entries(files).map(([n, b]) => [`sol/${n}`, b])),
+};
 
 await rm(out, { recursive: true, force: true });
-await mkdir(out, { recursive: true });
-const all = { "index.html": Buffer.from(html), ...files, ".nojekyll": Buffer.alloc(0) };
+await mkdir(join(out, "sol"), { recursive: true });
 for (const [name, bytes] of Object.entries(all)) await writeFile(join(out, name), bytes);
 const sums = Object.keys(all).sort().map((n) => `${sha("sha256", all[n]).digest("hex")}  ${n}\n`).join("");
 await writeFile(join(out, "SHA256SUMS"), sums);

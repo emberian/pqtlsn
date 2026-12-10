@@ -11,10 +11,27 @@
 //    the page sends as a transaction signed by the same key.
 // 4. "Close seat": once no unsettled request names it, the owner closes it (rent back).
 //
-// Query parameters prefill the form: rpc= (repeatable), program=, commitment=, min_seat_fee=,
-// expiry_slots=, engine= (repeatable), server= (repeatable), signer=throwaway; the registration
-// comes from the fragment's #direct= (page.js: it is a secret).
+// Query parameters prefill the form: cluster=devnet|localnet|custom, rpc= (repeatable), program=,
+// commitment=, min_seat_fee=, expiry_slots=, engine= (repeatable), server= (repeatable),
+// signer=throwaway, wallet_chain=; the registration comes from the fragment's #direct= (page.js:
+// it is a secret). Without cluster=, rpc= or program= the page is on devnet.
 // window.seatChain exposes the same steps to a test driver.
+
+// The clusters the form offers. Devnet's ids are sol/DEVNET.md's: a demo deployment that is
+// upgraded with main and may move to new ids; the page is republished when they change.
+export const CLUSTERS = {
+  devnet: {
+    label: "Solana devnet (the demo deployment)",
+    rpc: ["https://api.devnet.solana.com"],
+    program: "6XuB9BsdVnwpGC8d8RdfE9yJ5n3ersiJExCHZDhQd55u",
+    mint: "BZJ9BuNDntUS6Kg5pDkA9y2UDeuHyvMbw7YXsF9QMeBB",
+    genesis: "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG",
+    wallet: "solana:devnet",
+    faucet: "https://faucet.solana.com",
+  },
+  localnet: { label: "a validator on this machine", rpc: ["http://127.0.0.1:8899"], program: "", wallet: "solana:localnet", airdrop: true },
+  custom: { label: "another cluster (enter its RPC endpoints and program id)", rpc: [], program: "", wallet: "solana:localnet", airdrop: true },
+};
 
 export async function start({ makeSeat, showEvent, status, finish, load, q, direct, $ }) {
   const sol = await load("solana.js");
@@ -34,7 +51,13 @@ export async function start({ makeSeat, showEvent, status, finish, load, q, dire
   const line = (id) => { const p = el("p", { id }); box.append(p); return p; };
 
   box.append(el("h2", {}, "Chain-ordered session"));
-  const rpcIn = field("RPC endpoints (yours, not the prover's; comma-separated, distinct hosts)", "rpc", q.getAll("rpc").join(", "), "https://… or a validator on this machine, http://127.0.0.1:8899");
+  const clusterSel = el("select", { id: "cluster" });
+  for (const [k, c] of Object.entries(CLUSTERS)) clusterSel.append(el("option", { value: k, textContent: c.label }));
+  clusterSel.value = q.get("cluster") || (q.has("rpc") || q.has("program") ? "custom" : "devnet");
+  if (!CLUSTERS[clusterSel.value]) throw new Error(`cluster=${q.get("cluster")}: one of ${Object.keys(CLUSTERS).join(", ")}`);
+  box.append(el("label", { htmlFor: "cluster" }, "Cluster", clusterSel));
+  const clusterP = line("chain-cluster");
+  const rpcIn = field("RPC endpoints (yours, not the prover's; comma-separated, distinct hosts)", "rpc", q.getAll("rpc").join(", "), "https://… (a public endpoint may answer HTTP 429 when busy: the page waits and asks again), or a validator on this machine, http://127.0.0.1:8899");
   const programIn = field("Program id", "program", q.get("program"));
   const regIn = field("Prover's WebRTC Direct registration (hex, a secret)", "registration", direct);
   const feeIn = field("Least seat fee (DREGG base units)", "min-fee", q.get("min_seat_fee") || "0");
@@ -51,15 +74,45 @@ export async function start({ makeSeat, showEvent, status, finish, load, q, dire
 
   const state = { seat: null, seatAddress: null, signer: null, genesis: null, txs: [], releases: new Map(), report: null };
   window.seatChain = state;
+  let airdropBtn = null;
   const note = (s) => { txP.append(el("div", {}, s)); };
   async function run(what, f) {
     try { status(`${what}...`); await f(); } catch (e) { status(`${what} failed: ${e.message || e}`); state.error = String(e && e.message || e); }
   }
 
+  const cluster = () => CLUSTERS[clusterSel.value];
   const endpoints = () => rpcIn.value.split(",").map((s) => s.trim()).filter(Boolean);
   // A loopback endpoint as the seat writes it (host:port) and as fetch needs it (http://host:port/).
   const url = (e) => (e.startsWith("https://") ? e : `http://${e.replace(/^http:\/\//, "").replace(/\/$/, "")}/`);
   const program = () => sol.key32(programIn.value.trim());
+
+  // The cluster: its endpoints and program id fill the form (what the query named wins), and the
+  // genesis hash its endpoints serve is shown (and, for a known cluster, must be its own).
+  async function showCluster() {
+    const c = cluster();
+    clusterP.textContent = "";
+    if (c.mint) clusterP.append(`Fees and stakes are in one token, mint ${c.mint}. `);
+    if (c.faucet) clusterP.append("Devnet SOL for your key: ", el("a", { href: c.faucet, target: "_blank", rel: "noopener noreferrer", textContent: c.faucet }), " (devnet refuses the RPC airdrop). ");
+    const g = el("span", { textContent: "genesis: asking the endpoints..." });
+    clusterP.append(g);
+    try {
+      g.textContent = `genesis hash ${sol.b58encode(await genesis())}${c.genesis ? " (devnet's)" : ""}`;
+    } catch (e) {
+      g.textContent = `genesis: ${e.message || e}`;
+      g.className = "warn";
+    }
+  }
+  function fillCluster() {
+    const c = cluster();
+    rpcIn.value = q.has("rpc") && clusterSel.value === "custom" ? q.getAll("rpc").join(", ") : c.rpc.join(", ");
+    programIn.value = q.get("program") && clusterSel.value === "custom" ? q.get("program") : c.program;
+    if (airdropBtn) airdropBtn.hidden = !c.airdrop;
+    state.signer = null;
+    signerP.textContent = "";
+    return showCluster();
+  }
+  clusterSel.onchange = () => { fillCluster(); };
+  rpcIn.onchange = () => { showCluster(); };
 
   // The seat and its keys.
   const seat = await makeSeat({ onEvent: showEvent });
@@ -75,10 +128,11 @@ export async function start({ makeSeat, showEvent, status, finish, load, q, dire
   async function signer() {
     if (state.signer && state.signerChoice === signerSel.value) return state.signer;
     const v = signerSel.value;
-    state.signer = v === "throwaway" ? await sol.throwawaySigner() : await sol.walletSigner(wallets.find((w) => `wallet:${w.name}` === v), q.get("wallet_chain") || "solana:localnet");
+    state.signer = v === "throwaway" ? await sol.throwawaySigner() : await sol.walletSigner(wallets.find((w) => `wallet:${w.name}` === v), q.get("wallet_chain") || cluster().wallet);
     state.signerChoice = v;
     signerP.textContent = "";
     signerP.append(state.signer.kind === "throwaway" ? el("span", { className: "warn" }, "THROWAWAY KEY (testing only): ") : "", `${state.signer.label}: ${sol.b58encode(state.signer.publicKey)}`);
+    try { signerP.append(`, ${(await sol.balance(url(endpoints()[0]), state.signer.publicKey)) / 1e9} SOL`); } catch (_) {}
     return state.signer;
   }
 
@@ -87,6 +141,8 @@ export async function start({ makeSeat, showEvent, status, finish, load, q, dire
     const hs = await Promise.all(endpoints().map((e) => sol.genesisHash(url(e))));
     if (!hs.length) throw new Error("name at least one RPC endpoint");
     if (hs.some((h) => sol.b58encode(h) !== sol.b58encode(hs[0]))) throw new Error("the RPC endpoints serve different clusters");
+    const want = cluster().genesis;
+    if (want && sol.b58encode(hs[0]) !== want) throw new Error(`the RPC endpoints serve genesis ${sol.b58encode(hs[0])}, not ${clusterSel.value}'s ${want}`);
     state.genesis = hs[0];
     return hs[0];
   }
@@ -184,10 +240,12 @@ export async function start({ makeSeat, showEvent, status, finish, load, q, dire
     status("seat closed");
   }
 
-  btn("Airdrop 2 SOL (test validators only)", airdrop);
+  btn("Use this signer", signer);
+  airdropBtn = btn("Airdrop 2 SOL (test validators only)", airdrop);
   btn("Create seat", createSeat);
   btn("Serve", serve);
   btn("Close seat", closeSeat);
+  await fillCluster();
   Object.assign(state, { airdrop, createSeat, serve, closeSeat, ready: true });
   status("seat keys made: create the seat");
 }

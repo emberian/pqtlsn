@@ -1,13 +1,14 @@
 name: pages
 
-# Builds the seat's static page (seat/site.mjs -> site/) and, only if publishing is turned on,
-# deploys it to GitHub Pages. Publishing is the repository owner's decision, so this is OFF:
+# Builds the site (seat/site.mjs -> site/: a plain index, the seat page under sol/) and deploys it
+# to GitHub Pages, https://emberian.github.io/pqtlsn/ (the page: .../pqtlsn/sol/). The owner
+# decides when, so:
 # - it runs only by hand (workflow_dispatch), never on push;
-# - its deploy job runs only when the repository variable PAGES_PUBLISH is "yes"
+# - its deploy job runs only while the repository variable PAGES_PUBLISH is "yes"
 #   (Settings > Secrets and variables > Actions > Variables), and Pages' source is
 #   "GitHub Actions" (Settings > Pages).
-# Without both, a run builds the page and prints its SHA256SUMS, nothing more. docs/PAGE.md says
-# how anyone checks that a published page is this repository's.
+# Without both, a run builds the site and prints its SHA256SUMS, nothing more. docs/PAGE.md says
+# how anyone checks that the published site is this repository's.
 
 on:
   workflow_dispatch:

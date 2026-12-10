@@ -8,8 +8,9 @@
 //   #direct=<hex>              the prover's WebRTC Direct registration (54 or 66 bytes)
 // A direct= in the query is refused: the query goes to whoever serves the page.
 // Parameters in the query:
-//   link=ws://host:port/link   a WebSocket bridge to the prover instead (default without direct:
-//                              this host's /link)
+//   chain=1                    a chain-ordered session (chain.js); this is also what the page
+//                              offers when neither #direct= nor link= names a relayed session
+//   link=ws://host:port/link   a relayed session through a WebSocket bridge to the prover
 //   mode=jspi|sab              how the worker blocks (default: jspi where available)
 //   server=<name>              a server name this seat attests (repeatable; default any)
 //   engine=asymmetric|authenticated (repeatable; default both)
@@ -240,8 +241,9 @@ function showEvent(ev) {
 async function main() {
   $("wasm-hash").textContent = manifest.files["pqtlsn_seat.wasm"];
   $("commit").textContent = manifest.commit;
-  // A chain-ordered session is started from its form (chain.js); a relayed one at once.
-  if (q.get("chain") === "1") {
+  // A chain-ordered session is started from its form (chain.js); a relayed one, named by its
+  // prover's registration (#direct=) or a bridge (link=), at once.
+  if (q.get("chain") === "1" || (!directParam && !q.has("link"))) {
     const chain = await load("chain.js");
     return chain.start({ makeSeat, showEvent, status, finish, load, q, direct: directParam, $ });
   }

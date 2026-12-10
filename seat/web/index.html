@@ -25,6 +25,22 @@
 <p>This tab is the notary of a two-party pqtlsn session: it holds the only notary key share, checks the
 server's certificate itself, and signs the statement only if the prover's proof checks. Its keys are made
 here, used once and never stored.</p>
+<p class="warn">A demo on Solana devnet. Its program id, its token and every account on it will change
+without notice, and nothing on devnet is worth money. Research code, not audited.</p>
+<p>An answer is as trustworthy as the seat that signed it. This page proves that the code in this tab is
+the repository's, not that whoever runs a seat is honest: a consumer of answers trusts the seat keys it
+chose to pin, and nothing else.</p>
+<p><strong>With only this browser</strong> you can hold a seat for someone else's request: connect a wallet
+(set to devnet) or make a throwaway key here and fund it with devnet SOL, then "Create seat". Give the seat's
+account address to a requester; their request names it. When their prover is ready it gives you its
+registration: paste it and "Serve". The seat checks the server's certificate and the chain itself, and
+releases only for a request that names it, after the response is committed. "Close seat" returns its rent.</p>
+<p><strong>Making a request and proving it needs the native prover</strong>, <code>pqtlsn</code> and
+<code>pqtlsn-sol</code>: build them from source (<a href="https://github.com/emberian/pqtlsn/blob/main/docs/BUILDING.md">docs/BUILDING.md</a>,
+<a href="https://github.com/emberian/pqtlsn/blob/main/docs/RUNNING_A_PROVER.md">docs/RUNNING_A_PROVER.md</a>).
+Release binaries will be built by <a href="https://github.com/emberian/pqtlsn/blob/main/docs/RELEASES.md">docs/RELEASES.md</a>'s
+recipe; no release has been cut yet.</p>
+<p><a href="../">pqtlsn</a> · <a href="https://github.com/emberian/pqtlsn">the repository</a></p>
 <p>Built from commit</p>
 <div class="hash" id="commit"></div>
 <p>The code this tab runs, <code>pqtlsn_seat.wasm</code>, has SHA-256</p>
