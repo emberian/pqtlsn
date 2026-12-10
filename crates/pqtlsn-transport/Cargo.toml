@@ -31,6 +31,8 @@ rustix = { version = "1.1", default-features = false, features = ["std", "net", 
 # server and helpers (included by path), and compares it with the TCP run.
 pqtlsn-tls = { path = "../pqtlsn-tls" }
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
+# transport_bench --probe: sctp-proto's congestion log (it logs through `log`).
+log = "0.4"
 
 [lints]
 workspace = true

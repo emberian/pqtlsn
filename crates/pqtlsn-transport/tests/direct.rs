@@ -100,3 +100,37 @@ fn a_claimed_link_outlives_the_hello_timeout_at_both_ends() {
     b.send(b"back").unwrap();
     assert_eq!(read_exact(a.link.as_mut(), 4), b"back");
 }
+
+/// A prover that closes its link and drops its endpoint at once (a process exiting after its
+/// session) still delivers the last bytes and the end of stream: the stopping driver finishes the
+/// close instead of leaving the browser to notice when ICE consent runs out.
+#[test]
+fn an_endpoint_dropped_right_after_its_link_closes_still_ends_the_stream() {
+    let ep = endpoint(Bounds::default());
+    let reg = ep.registration();
+    let tail = pattern(256 << 10, 5);
+    let t2 = tail.clone();
+    let prover = std::thread::spawn(move || {
+        let mut a = ep.accept(Duration::from_secs(10)).expect("a browser link");
+        a.permit.proved();
+        a.link.send(&t2).unwrap();
+        drop(a);
+        drop(ep);
+    });
+    let mut l = dial_direct(&reg, "127.0.0.1:0".parse().unwrap(), Duration::from_secs(10)).unwrap();
+    assert_eq!(read_exact(l.as_mut(), tail.len()), tail);
+    let t0 = std::time::Instant::now();
+    let mut b = [0u8; 16];
+    loop {
+        match l.recv(&mut b, Duration::from_secs(20)) {
+            Ok(0) => break,
+            Ok(n) => panic!("{n} bytes past the end"),
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut || e.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(t0.elapsed() < Duration::from_secs(20), "no end of stream");
+            }
+            Err(e) => panic!("{e}"),
+        }
+    }
+    assert!(t0.elapsed() < Duration::from_secs(3), "end of stream after {:?}", t0.elapsed());
+    prover.join().unwrap();
+}

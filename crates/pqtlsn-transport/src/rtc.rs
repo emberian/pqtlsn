@@ -141,6 +141,9 @@ const RESET_GRACE: Duration = Duration::from_millis(500);
 /// How long a closed link waits for SCTP to deliver what it holds before the connection goes.
 pub const LINGER: Duration = Duration::from_secs(30);
 
+/// How long a stopping driver (its endpoint dropped) keeps closing links the protocol closed.
+const STOP_GRACE: Duration = Duration::from_secs(10);
+
 /// The configuration shared by every peer of one socket.
 #[derive(Clone)]
 pub(crate) struct PeerSetup {
@@ -262,7 +265,19 @@ pub(crate) fn spawn(
 impl Driver {
     fn run(&mut self) {
         let mut buf = vec![0u8; 2048];
-        while !self.stop.load(Ordering::Acquire) {
+        let mut stopping: Option<Instant> = None;
+        loop {
+            if self.stop.load(Ordering::Acquire) {
+                // Links the protocol has closed finish closing first (SCTP delivers what it
+                // holds, the stream reset goes out), so the browser sees the end now rather than
+                // when ICE consent runs out: a prover process that exited at once left Chromium
+                // waiting 13-18 s (measured, Mac -> bb2).
+                let since = *stopping.get_or_insert_with(Instant::now);
+                let closing = self.peers.iter().any(|p| !p.dead && p.handed && p.pipe.local_done());
+                if !closing || since.elapsed() >= STOP_GRACE {
+                    break;
+                }
+            }
             let now = Instant::now();
             while let Ok(c) = self.cmds.try_recv() {
                 self.command(c, now);
@@ -507,9 +522,16 @@ const ACCEPT_QUEUE: usize = 16;
 
 impl DirectEndpoint {
     pub fn bind(cfg: DirectConfig) -> io::Result<Self> {
+        let net = Box::new(Udp::bind(cfg.bind)?);
+        Self::bind_on(cfg, net)
+    }
+
+    /// [`DirectEndpoint::bind`] on a datagram endpoint the caller made (`cfg.bind` is unused): a
+    /// UDP socket wrapped to count or trace what crosses it.
+    pub fn bind_on(cfg: DirectConfig, net: Box<dyn Datagrams>) -> io::Result<Self> {
         let hash = certhash(&cfg.cert);
         let (tx, rx) = mpsc::sync_channel(ACCEPT_QUEUE);
-        let running = spawn(Box::new(Udp::bind(cfg.bind)?), cfg.public, cfg.cert, Some((cfg.admission, tx)))?;
+        let running = spawn(net, cfg.public, cfg.cert, Some((cfg.admission, tx)))?;
         let registration = Registration { addr: running.local, certhash: hash };
         Ok(Self { _running: running, registration, accepted: std::sync::Mutex::new(rx) })
     }
@@ -589,7 +611,11 @@ pub(crate) fn dial_on(
 /// Dial a tier 1 prover from its registration, as a browser does (the native counterpart of
 /// `seat/web/rtc-direct.js`), from a UDP socket bound to `bind`.
 pub fn dial_direct(reg: &Registration, bind: SocketAddr, timeout: Duration) -> io::Result<Box<dyn Link>> {
-    let net = Box::new(Udp::bind(bind)?);
+    dial_direct_on(reg, Box::new(Udp::bind(bind)?), timeout)
+}
+
+/// [`dial_direct`] from a datagram endpoint the caller made.
+pub fn dial_direct_on(reg: &Registration, net: Box<dyn Datagrams>, timeout: Duration) -> io::Result<Box<dyn Link>> {
     let mut r = [0u8; 48];
     pqtlsn_crypto::rng::os_random(&mut r);
     const CHARS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";

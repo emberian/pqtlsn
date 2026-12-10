@@ -1406,6 +1406,7 @@ dependencies = [
 name = "pqtlsn-transport"
 version = "0.1.0"
 dependencies = [
+ "log",
  "pqtlsn-crypto",
  "pqtlsn-mpc",
  "pqtlsn-tls",
@@ -1697,8 +1698,6 @@ dependencies = [
 [[package]]
 name = "sctp-proto"
 version = "0.10.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6f052184dccaad4d50eaf4f748a9c732da07a9adbdce584128747fe588009622"
 dependencies = [
  "bytes",
  "crc",

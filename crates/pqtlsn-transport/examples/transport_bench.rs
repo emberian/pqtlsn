@@ -4,7 +4,14 @@
 //! ```text
 //! transport_bench echo   [--delay-ms D] [--rate-mbit R] [--queue-kb Q]
 //! transport_bench replay --trace prover.trace [--delay-ms D] [--rate-mbit R] [--queue-kb Q]
+//! transport_bench replay --trace prover.trace --bind 0.0.0.0:P --public A.B.C.D:P --probe out.txt
+//! transport_bench dial <registration hex> --trace notary.trace [--bind 0.0.0.0:0] [--probe out.txt]
 //! ```
+//!
+//! `--probe` records, for a measurement on a real path: every datagram this end sent and received
+//! (time, size, direction), and sctp-proto's congestion log (cwnd changes, fast retransmits,
+//! retransmission timeouts) when this end sends with it. Counting both ends' datagrams gives the
+//! path's loss in each direction without a packet capture.
 //!
 //! Prints `REG <hex>` (the 38-byte registration; its address is the emulator's when one runs),
 //! then serves every browser that dials: `echo` sends back what it gets, `replay` plays the
@@ -13,6 +20,7 @@
 //! listener outlives the test that started it.
 
 use pqtlsn_transport::admission::{Admission, Bounds};
+use pqtlsn_transport::datagram::{Datagrams, Udp, Wake};
 use pqtlsn_transport::registration::Registration;
 use pqtlsn_transport::rtc::{generate_certificate, DirectConfig, DirectEndpoint};
 use pqtlsn_transport::trace::{replay, Trace};
@@ -35,8 +43,19 @@ fn main() {
         let bytes: Vec<u8> = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect();
         let reg = Registration::decode(&bytes).expect("a 38- or 50-byte registration");
         let t = Trace::from_text(&std::fs::read_to_string(arg("--trace").expect("--trace")).unwrap()).unwrap();
+        let bind: SocketAddr = arg("--bind").unwrap_or_else(|| "127.0.0.1:0".into()).parse().unwrap();
+        let sock = std::net::UdpSocket::bind(bind).unwrap();
+        let udp = Udp::new(sock.try_clone().unwrap()).unwrap();
+        // --rcvbuf N: a receive buffer as small as a browser's (Chromium's WebRTC socket), to
+        // tell its drops from the path's (set through a duplicate of the same socket, after
+        // `Udp::new` widened it).
+        if let Some(n) = arg("--rcvbuf") {
+            rustix::net::sockopt::set_socket_recv_buffer_size(&sock, n.parse().unwrap()).unwrap();
+            println!("RCVBUF {}", rustix::net::sockopt::socket_recv_buffer_size(&sock).unwrap_or(0));
+        }
+        let net = probed(udp);
         let t0 = Instant::now();
-        let mut link = pqtlsn_transport::rtc::dial_direct(&reg, "127.0.0.1:0".parse().unwrap(), Duration::from_secs(10)).unwrap();
+        let mut link = pqtlsn_transport::rtc::dial_direct_on(&reg, net, Duration::from_secs(10)).unwrap();
         let opened = t0.elapsed();
         let r = replay(link.as_mut(), &t, Duration::from_secs(120)).unwrap();
         println!(
@@ -47,6 +66,8 @@ fn main() {
             r.slowest.1,
             r.slowest.2.as_secs_f64() * 1e3
         );
+        drop(link);
+        probe_summary();
         return;
     }
     let trace = arg("--trace").map(|p| Trace::from_text(&std::fs::read_to_string(p).expect("trace file")).expect("trace text"));
@@ -62,14 +83,14 @@ fn main() {
     let bind: SocketAddr = arg("--bind").unwrap_or_else(|| "127.0.0.1:0".into()).parse().unwrap();
     let shimmed = !delay.is_zero() || rate.is_some();
     let bounds = Bounds { max_per_source: 64, new_per_source: (1000, Duration::from_secs(60)), ..Bounds::default() };
-    let ep = DirectEndpoint::bind(DirectConfig {
-        // With an emulator in front, the endpoint stays on loopback and `--bind` is the
-        // emulator's address (Firefox runs no ICE to loopback, so its tests bind a LAN address).
-        bind: if shimmed { "127.0.0.1:0".parse().unwrap() } else { bind },
-        public: None,
-        cert: generate_certificate(),
-        admission: Admission::new(bounds),
-    })
+    // With an emulator in front, the endpoint stays on loopback and `--bind` is the emulator's
+    // address (Firefox runs no ICE to loopback, so its tests bind a LAN address).
+    let sock = if shimmed { "127.0.0.1:0".parse().unwrap() } else { bind };
+    let public = arg("--public").map(|s| s.parse::<SocketAddr>().unwrap());
+    let ep = DirectEndpoint::bind_on(
+        DirectConfig { bind: sock, public, cert: generate_certificate(), admission: Admission::new(bounds) },
+        probed(Udp::bind(sock).unwrap()),
+    )
     .unwrap();
     let mut reg = ep.registration();
     if shimmed {
@@ -84,6 +105,7 @@ fn main() {
     loop {
         let Some(a) = ep.accept(Duration::from_secs(3600)) else { continue };
         let _ = a.permit.claimed(Instant::now());
+        println!("PEER {}", a.peer);
         let mode = mode.clone();
         let trace = trace.clone();
         std::thread::spawn(move || {
@@ -104,6 +126,7 @@ fn main() {
                         ),
                         Err(e) => println!("RESULT {{\"error\":\"{e}\"}}"),
                     }
+                    probe_summary();
                     // Wait for the browser to close once it has everything.
                     let mut b = [0u8; 64];
                     while matches!(link.recv(&mut b, Duration::from_secs(30)), Ok(n) if n > 0) {}
@@ -124,6 +147,105 @@ fn main() {
             }
         });
     }
+}
+
+/// `--probe <file>`: what crossed the socket, one line per datagram (`<t_us> S|R <bytes>`), and
+/// sctp-proto's congestion log (`<t_us> L <message>`).
+struct Probe {
+    t0: Instant,
+    out: Mutex<std::io::BufWriter<std::fs::File>>,
+    /// Datagrams and bytes sent, received.
+    counts: [std::sync::atomic::AtomicU64; 4],
+}
+
+static PROBE: std::sync::OnceLock<Probe> = std::sync::OnceLock::new();
+
+impl Probe {
+    fn line(&self, kind: &str, what: std::fmt::Arguments<'_>) {
+        use std::io::Write;
+        let t = self.t0.elapsed().as_micros();
+        let _ = writeln!(self.out.lock().unwrap(), "{t} {kind} {what}");
+    }
+    fn count(&self, i: usize, n: usize) {
+        self.counts[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.counts[i + 1].fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// The UDP endpoint, counted (and logged with `--probe`).
+struct Probed(Udp);
+
+impl Datagrams for Probed {
+    fn local_addr(&self) -> SocketAddr {
+        self.0.local_addr()
+    }
+    fn send_to(&self, b: &[u8], to: SocketAddr) {
+        if let Some(p) = PROBE.get() {
+            p.count(0, b.len());
+            p.line("S", format_args!("{}", b.len()));
+        }
+        self.0.send_to(b, to);
+    }
+    fn recv(&mut self, buf: &mut [u8], timeout: Duration) -> std::io::Result<Option<(usize, SocketAddr)>> {
+        let r = self.0.recv(buf, timeout)?;
+        if let (Some((n, _)), Some(p)) = (r, PROBE.get()) {
+            p.count(2, n);
+            // A DTLS 1.2 record header carries its epoch and sequence number in the clear: the
+            // order datagrams arrive in against the order they were sent.
+            let b = &buf[..n];
+            if n > 13 && b[1] == 0xfe && b[2] == 0xfd {
+                let seq = b[5..11].iter().fold(0u64, |a, &x| (a << 8) | u64::from(x));
+                p.line("R", format_args!("{n} {} {seq}", u16::from_be_bytes([b[3], b[4]])));
+            } else {
+                p.line("R", format_args!("{n} x{:02x}", b[0]));
+            }
+        }
+        Ok(r)
+    }
+    fn waker(&self) -> Wake {
+        self.0.waker()
+    }
+}
+
+/// sctp-proto's congestion and retransmission log, into the probe file.
+struct SctpLog;
+
+impl log::Log for SctpLog {
+    fn enabled(&self, m: &log::Metadata<'_>) -> bool {
+        m.target().starts_with("sctp_proto")
+    }
+    fn log(&self, r: &log::Record<'_>) {
+        if !self.enabled(r.metadata()) {
+            return;
+        }
+        let msg = r.args().to_string();
+        let keep = ["cwnd", "T3-rtx", "fast retransmit", "retransmit", "RTO", "srtt", "a_rwnd"];
+        if let Some(p) = PROBE.get().filter(|_| keep.iter().any(|k| msg.contains(k))) {
+            p.line("L", format_args!("{msg}"));
+        }
+    }
+    fn flush(&self) {}
+}
+
+fn probed(u: Udp) -> Box<dyn Datagrams> {
+    if let Some(path) = arg("--probe") {
+        let f = std::fs::File::create(path).expect("probe file");
+        let z = || std::sync::atomic::AtomicU64::new(0);
+        let _ = PROBE.set(Probe { t0: Instant::now(), out: Mutex::new(std::io::BufWriter::new(f)), counts: [z(), z(), z(), z()] });
+        if log::set_logger(&SctpLog).is_ok() {
+            log::set_max_level(log::LevelFilter::Trace);
+        }
+    }
+    Box::new(Probed(u))
+}
+
+/// `PROBE {...}`: datagrams and bytes this end sent and received.
+fn probe_summary() {
+    use std::io::Write;
+    let Some(p) = PROBE.get() else { return };
+    let _ = p.out.lock().unwrap().flush();
+    let c: Vec<u64> = p.counts.iter().map(|a| a.load(std::sync::atomic::Ordering::Relaxed)).collect();
+    println!("PROBE {{\"sent_datagrams\":{},\"sent_bytes\":{},\"received_datagrams\":{},\"received_bytes\":{}}}", c[0], c[1], c[2], c[3]);
 }
 
 /// Packets the emulator's queue dropped, up and down.
