@@ -304,6 +304,23 @@ impl Permit {
             }
     }
 
+    /// When [`Permit::expired`] turns true as the permit stands: the end of its handshake, or of
+    /// its hello while unproved, or of its unclaimed TTL; `None` once claimed (or revoked: it has
+    /// already expired). A transport reads its peer's first bytes until this instant at most.
+    #[must_use]
+    pub fn deadline(&self) -> Option<Instant> {
+        let s = self.state();
+        let g = lock(&self.0.admission);
+        if s.revoked.is_some() {
+            return Some(s.since);
+        }
+        match s.stage {
+            Stage::Handshaking => Some(s.since + g.bounds.handshake_timeout),
+            Stage::Unclaimed => Some(s.since + if s.proved { g.bounds.unclaimed_ttl } else { g.bounds.hello_timeout }),
+            Stage::Claimed => None,
+        }
+    }
+
     /// Whether the request has been claimed.
     #[must_use]
     pub fn is_claimed(&self) -> bool {

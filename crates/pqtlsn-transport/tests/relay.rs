@@ -71,7 +71,7 @@ fn setup(claim: Claim, cap: u64) -> Setup {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let prover_addr = listener.local_addr().unwrap();
     let stop = Arc::new(AtomicBool::new(false));
-    relay.listen_provers(listener, stop.clone());
+    relay.listen_provers(listener, Admission::new(Bounds::default()), stop.clone());
     let (ep2, stop2, r2) = (ep.clone(), stop.clone(), relay.clone());
     std::thread::spawn(move || {
         while !stop2.load(std::sync::atomic::Ordering::Acquire) {

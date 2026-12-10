@@ -33,7 +33,7 @@
 //! prover per (request, ticket) (a second is refused, not queued); the claim is re-read every
 //! [`RelayConfig::recheck`].
 
-use crate::admission::Permit;
+use crate::admission::{Admission, Permit};
 use pqtlsn_mpc::net::Link;
 use std::collections::HashMap;
 use std::io::{self, ErrorKind};
@@ -203,14 +203,21 @@ impl Relay {
         Err(io::Error::new(ErrorKind::PermissionDenied, format!("relay refused: {r:?}")))
     }
 
-    /// Serve one arriving link (blocking: run it on its own thread). `permit` is the browser
-    /// link's admission slot, if it came through an endpoint. The half that arrived first runs the
+    /// Serve one arriving link (blocking: run it on its own thread). `permit` is the link's
+    /// admission slot: the browser link's from its endpoint, a prover link's from
+    /// [`Relay::listen_provers`]. With one, the relay hello (and a prover's proof) must arrive
+    /// before the permit's hello deadline, not merely within the pairing timeout. The half that arrived first runs the
     /// splice and returns its outcome when the session ends; the second returns `None` at once,
     /// having handed its link over.
     pub fn serve(self: &Arc<Self>, mut link: Box<dyn Link>, permit: Option<Permit>) -> io::Result<Option<Spliced>> {
         let until = Instant::now() + self.cfg.pair_timeout;
+        let hello_until = permit.as_ref().and_then(Permit::deadline).map_or(until, |d| d.min(until));
         let mut h = [0u8; HELLO];
-        if read_exact(link.as_mut(), &mut h, until).is_err() || &h[..4] != MAGIC || h[4] != VERSION || !matches!(h[5], ROLE_BROWSER | ROLE_PROVER) {
+        if read_exact(link.as_mut(), &mut h, hello_until).is_err()
+            || &h[..4] != MAGIC
+            || h[4] != VERSION
+            || !matches!(h[5], ROLE_BROWSER | ROLE_PROVER)
+        {
             return Self::refuse(link.as_mut(), Refusal::BadHello);
         }
         let role = h[5];
@@ -227,14 +234,16 @@ impl Relay {
         // that is open or claimed through this relay): it keeps its slot past the admission's
         // hello timeout while it waits for its counterpart. The session's own hello runs end to
         // end through the splice, where the relay cannot see it.
-        if let Some(p) = &permit {
-            p.proved();
+        if role == ROLE_BROWSER {
+            if let Some(p) = &permit {
+                p.proved();
+            }
         }
         if role == ROLE_PROVER {
             let mut challenge = [0u8; 32];
             pqtlsn_crypto::rng::os_random(&mut challenge);
             let mut len = [0u8; 2];
-            if link.send(&challenge).is_err() || read_exact(link.as_mut(), &mut len, until).is_err() {
+            if link.send(&challenge).is_err() || read_exact(link.as_mut(), &mut len, hello_until).is_err() {
                 return Self::refuse(link.as_mut(), Refusal::BadHello);
             }
             let n = u16::from_be_bytes(len) as usize;
@@ -242,8 +251,15 @@ impl Relay {
                 return Self::refuse(link.as_mut(), Refusal::BadHello);
             }
             let mut proof = vec![0u8; n];
-            if read_exact(link.as_mut(), &mut proof, until).is_err() || !self.check.authenticate(&request, &challenge, &proof) {
+            if read_exact(link.as_mut(), &mut proof, hello_until).is_err() || !self.check.authenticate(&request, &challenge, &proof) {
                 return Self::refuse(link.as_mut(), Refusal::NotTheProver);
+            }
+            // The request's prover, proved: its link leaves the pool of strangers (and its
+            // source's count) for the bounded pool of vouched-for sessions.
+            if let Some(p) = &permit {
+                if p.claimed(Instant::now()).is_err() {
+                    return Self::refuse(link.as_mut(), Refusal::Busy);
+                }
             }
         }
         let other = if role == ROLE_BROWSER { ROLE_PROVER } else { ROLE_BROWSER };
@@ -469,18 +485,33 @@ impl Link for TcpLink {
 }
 
 impl Relay {
-    /// Accept provers on `listener` until `stop`, serving each on its own thread.
-    pub fn listen_provers(self: &Arc<Self>, listener: std::net::TcpListener, stop: Arc<AtomicBool>) -> std::thread::JoinHandle<()> {
+    /// Accept provers on `listener` until `stop`, serving each on its own thread. Anyone can open
+    /// a TCP connection, so each takes a permit from `admission` (the relay's bounds for its
+    /// prover side: global, per source, per-source rate) before a thread is spent on it, and is
+    /// closed at once without one; an admitted link must complete its relay hello and proof
+    /// within the permit's hello timeout (review R1), after which it holds a claimed slot.
+    pub fn listen_provers(
+        self: &Arc<Self>,
+        listener: std::net::TcpListener,
+        admission: Admission,
+        stop: Arc<AtomicBool>,
+    ) -> std::thread::JoinHandle<()> {
         let relay = self.clone();
         std::thread::spawn(move || {
             let _ = listener.set_nonblocking(true);
             while !stop.load(Ordering::Acquire) {
                 match listener.accept() {
-                    Ok((s, _)) => {
+                    Ok((s, peer)) => {
+                        let now = Instant::now();
+                        // TCP's own handshake is done: the link is open and unclaimed at once.
+                        let Some(permit) = admission.begin(peer.ip(), now).ok().filter(|p| p.opened(now).is_ok()) else {
+                            let _ = s.shutdown(std::net::Shutdown::Both);
+                            continue;
+                        };
                         let _ = s.set_nonblocking(false);
                         let _ = s.set_nodelay(true);
                         let r = relay.clone();
-                        std::thread::spawn(move || r.serve(Box::new(TcpLink(s)), None));
+                        std::thread::spawn(move || r.serve(Box::new(TcpLink(s)), Some(permit)));
                     }
                     Err(_) => std::thread::sleep(Duration::from_millis(10)),
                 }
@@ -537,6 +568,51 @@ mod tests {
             got += b.recv(&mut buf[got..], Duration::from_secs(5)).unwrap();
         }
         assert_eq!(&buf, b"ping");
+    }
+
+    /// Review R1 (Devin, transports): silent prover-side TCP connections. Each must be closed
+    /// within the hello deadline, not held for the pairing timeout, and only a bounded number may
+    /// be open at once.
+    #[test]
+    fn silent_prover_connections_are_bounded_and_dropped_at_the_hello_deadline() {
+        use crate::admission::Bounds;
+        use std::io::Read;
+        let r = relay(Duration::from_secs(30));
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = l.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let bounds = Bounds {
+            max_unclaimed: 2,
+            max_per_source: 8,
+            new_per_source: (64, Duration::from_secs(60)),
+            hello_timeout: Duration::from_millis(1500),
+            ..Bounds::default()
+        };
+        let admission = Admission::new(bounds);
+        r.listen_provers(l, admission.clone(), stop.clone());
+        let closed_within = |s: &mut TcpStream, d: Duration| {
+            s.set_read_timeout(Some(d)).unwrap();
+            // A refusal byte at most, then the end of the stream; a timeout means still open.
+            let mut b = Vec::new();
+            match s.read_to_end(&mut b) {
+                Ok(_) => true,
+                Err(e) => !matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut),
+            }
+        };
+        let mut held: Vec<TcpStream> = (0..2).map(|_| TcpStream::connect(at).unwrap()).collect();
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(admission.counts().1, 2, "two silent links hold the two unclaimed slots");
+        // A third, past the bound: closed at once, no thread spent waiting on it.
+        let mut third = TcpStream::connect(at).unwrap();
+        assert!(closed_within(&mut third, Duration::from_millis(500)), "a connection past the bound");
+        // The two held ones: closed at the hello deadline, long before the pairing timeout.
+        let t = Instant::now();
+        for s in &mut held {
+            assert!(closed_within(s, Duration::from_secs(5)), "a silent connection still open after {:?}", t.elapsed());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(admission.counts(), (0, 0, 0), "their slots are free again");
+        stop.store(true, Ordering::Release);
     }
 
     /// Critique 5.2: request accounts are public, so a stranger who dials first as the request's
