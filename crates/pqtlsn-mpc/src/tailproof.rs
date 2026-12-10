@@ -12,24 +12,41 @@
 //! keystream the records must carry; what the prover lacks is a way to know that keystream is
 //! ChaCha20 under the key `CATS_1` gives. This module proves exactly that.
 //!
-//! # The commitment already exists
+//! # The commitment
 //!
-//! The key-update stage keeps `CATS_1` as session wires. In the asymmetric engine
-//! ([`crate::gtp`]) the notary's active label of a kept wire with value `z` is
-//! `W^0 xor z Delta_0`, and the prover (the garbler) holds the zero-label `W^0` and `Delta_0`:
-//! an IT-MAC on `z` under the prover's global key, the relation [`crate::quicksilver`] proves
-//! over, with the roles of the session reversed. The notary is the QuickSilver prover, the
-//! session's prover the verifier; the random authenticated bits are rows of the same
-//! two-party pool (the notary's bit with its MAC under `Delta_0`, the prover's key).
+//! The key-update stage keeps `CATS_1` and decodes it to the notary. The notary then inputs the
+//! `CATS_1` it decoded into one more stage, [`crate::keyupdate::cats1_equality_stage`], which shows
+//! both parties `kept xor input`, all zero. In the asymmetric engine ([`crate::gtp`]) the notary's
+//! active label of an input wire with value `z` is its abit-layer MAC `W^0 xor z Delta_0`, and the
+//! prover (the garbler) holds the zero-label `W^0` and `Delta_0`: an IT-MAC on `z` under the
+//! prover's global key, the relation [`crate::quicksilver`] proves over, with the roles of the
+//! session reversed. The notary is the QuickSilver prover, the session's prover the verifier; the
+//! random authenticated bits are rows of the same two-party pool (the notary's bit with its MAC
+//! under `Delta_0`, the prover's key).
 //!
-//! * The notary cannot use another `CATS_1`: an input bit other than the one it evaluated to needs
-//!   the label `W^0 xor (1 - z) Delta_0`, which is the garbling's authenticity
-//!   (Rosulek-Roy, as stated in [`crate::gtp`]), and `Delta_0` is never sent.
+//! * The notary cannot use another `CATS_1`: its input is bound to the true one by the zero output
+//!   (garbling authenticity: it cannot produce the labels of a nonzero output as zero), and an input
+//!   bit other than the one it entered needs `W^0 xor (1 - z) Delta_0`; `Delta_0` is never sent
+//!   (`Fault::WrongTailKey` is refused).
 //! * It cannot lie about a gate: QuickSilver soundness, `(t + 3) / 2^127` for `t` AND gates
 //!   (`Delta_0` has its low bit fixed to 1 for point-and-permute, so it has 127 uniform bits).
-//! * The prover learns nothing about `CATS_1`: the input MACs are never sent, every `d_i` is masked
-//!   by a uniform pool bit the prover holds only a key for, `(U, V)` by the VOPE mask, and the opened
-//!   wires are the keystream, which the prover computes itself as `ct xor template`.
+//! * The prover learns nothing about `CATS_1` from the proof: the input MACs are never sent, every
+//!   `d_i` is masked by a uniform pool bit the prover holds only a key for, `(U, V)` by the VOPE
+//!   mask, and the opened wires are the keystream, which the prover computes itself as
+//!   `ct xor template`.
+//! * Why the input labels and not the kept output labels: a garbler can skew the labels on the
+//!   terminal rows of the key-update stage (an offset other than `Delta_0`) without changing any
+//!   decoded value, which the forward proof (over values) does not see; proving from skewed labels
+//!   leaks the skewed bits through `U xor V Delta_0` (review F2, `PQTLSN_OPUS_GTP_LABEL_REVIEW.md`;
+//!   `tests::skewed_labels_leak_the_skewed_bits_to_the_garbler` shows the algebra). Input labels
+//!   come from the malicious-secure abit layer. Garbled ahead, the garbler's translation can still
+//!   move each by a constant of its choosing (a function of its own view, in which `z` is padded),
+//!   and a skew independent of `z` moves the check by a value the garbler computes itself: nothing
+//!   about `z` (`tests::a_constant_skew_on_the_input_labels_tells_the_garbler_nothing`). A skewed
+//!   kept label can still show in the equality stage's output to the prover; with the engine
+//!   comparing output labels by commit-then-compare (review F1) that is one predicate the garbler
+//!   chose, answered by whether the session goes on (an abort ends it), as for every stage's test
+//!   (`gtp::tests::a_skewed_kept_label_shows_only_at_the_equality_stage_and_the_input_labels_stay_macs`).
 //!
 //! # The circuit
 //!
@@ -427,12 +444,12 @@ mod tests {
         println!("traffic keys {} AND, one block {} AND", c.keys.ands, c.block.ands);
     }
 
-    /// The open question this module's READY carries, made concrete: a garbler that skewed the
-    /// notary's labels of `k` `CATS_1` wires (`W^0 xor z Delta'` in place of `W^0 xor z Delta_0`,
-    /// which no decoded value and so no forward proof shows) and knows `E = Delta' xor Delta_0`
-    /// recovers those `k` bits from one honest reverse proof by testing `2^k` hypotheses against
-    /// its own check: exactly the true one passes. The leak is about `log2(work)` bits of `CATS_1`
-    /// per session, undetected (`PQTLSN_OPUS_PROVED_TAIL.md`, "For the independent reader").
+    /// Why the proof does not start from the kept output labels (module documentation): if the
+    /// notary's input MACs carried a skew `E` the garbler chose (`W^0 xor z Delta'` in place of
+    /// `W^0 xor z Delta_0`, which no decoded value shows), the garbler would recover the skewed bits
+    /// from one honest reverse proof by testing hypotheses against its own check: exactly the true
+    /// one passes. The session now proves from the abit-layer input labels of
+    /// `keyupdate::cats1_equality_stage`, which the garbler cannot skew.
     #[test]
     fn skewed_labels_leak_the_skewed_bits_to_the_garbler() {
         let mut prg = Prg::new(&[5; 32], 0);
@@ -467,6 +484,54 @@ mod tests {
             .collect();
         let truth: u32 = (0..K).map(|j| u32::from(bytes_to_bits(&cats1)[j]) << j).sum();
         assert_eq!(passing, vec![truth], "the garbler learns the skewed bits");
+    }
+
+    /// What the garbler can do to the input labels the proof starts from: garbled ahead, the
+    /// notary's label of an input wire is its abit MAC moved by the garbler's translation, so the
+    /// garbler can move it by a `D_j` of its choosing, a function of what it holds and of `e`
+    /// (which pads `z`), never of `z` itself. Such a skew is the same as the garbler holding the
+    /// keys `K_j xor D_j`: the check moves by a value it computes (`eps_a K_b xor eps_b K_a xor
+    /// eps_a eps_b` per AND gate, no `z` in it). Of the hypotheses "skew `D_j` reached wire `j`",
+    /// exactly "all of them" passes, for every `CATS_1`.
+    /// Contrast [`skewed_labels_leak_the_skewed_bits_to_the_garbler`], where the skew is `z E`.
+    #[test]
+    fn a_constant_skew_on_the_input_labels_tells_the_garbler_nothing() {
+        const K: usize = 8;
+        let tail = b"{\"q\":\"a body\"}".to_vec();
+        let mut inner = tail.clone();
+        inner.push(CONTENT_APPLICATION_DATA);
+        let passing = |cats1: &[u8]| -> Vec<u32> {
+            let mut prg = Prg::new(&[6; 32], 0);
+            let delta = prg.next_u128() | 1;
+            let d: Vec<u128> = (0..K).map(|_| prg.next_u128()).collect();
+            let (mut sbits, keys) = commit(&mut prg, delta, cats1);
+            for (p, dj) in sbits.iter_mut().zip(&d) {
+                p.mac ^= dj;
+            }
+            let records = crate::keyupdate::seal_tail(CipherSuite::ChaCha20Poly1305Sha256, cats1, &tail).unwrap();
+            let mut seat = Seat::new(sbits);
+            let need = rows_for(true, tail.len());
+            let (p, k) = vole(&mut prg, delta, need);
+            let bits: Vec<u8> = p.iter().map(|x| x.bit).collect();
+            let dd = seat.commit(0, tail.len(), &bits);
+            let chi = prg.next_u128();
+            let (u, v, o) = seat.answer(0, tail.len(), &p, chi);
+            let ct = &records[0][5..5 + inner.len()];
+            (0..1u32 << K)
+                .filter(|h| {
+                    let mut guess = keys.clone();
+                    for (j, g) in guess[..K].iter_mut().enumerate() {
+                        *g ^= d[j] & mask128((h >> j) & 1 == 1);
+                    }
+                    Checker::new(delta, guess).check(0, &inner, ct, &k, &dd, chi, u, v, &o)
+                })
+                .collect()
+        };
+        let one: Vec<u8> = (0..32).map(|i| (i as u8).wrapping_mul(29) ^ 0x3c).collect();
+        let mut other = one.clone();
+        other[0] ^= 0xff; // every skewed wire's bit flipped
+        assert_eq!(passing(&one), vec![(1 << K) - 1]);
+        assert_eq!(passing(&other), vec![(1 << K) - 1]);
     }
 
     #[test]

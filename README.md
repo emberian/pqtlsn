@@ -53,6 +53,22 @@ mode inside the signed bytes, and `pqtlsn verify` reports them, because they do 
 The asymmetric core uses the fact that every secret the notary holds is single-use: the notary opens them to
 the prover after the response is committed, and signs only after a proof that everything it decoded was correct.
 
+The proof is over values, not garbled labels. A prover that garbles dishonestly but keeps every decoded value
+right (it skews the ciphertexts of AND gates whose outputs no other AND gate reads) still passes it, and the
+notary's labels of the outputs it returns to the prover then depend on those gates' operands. After each stage
+that gives the prover outputs, the notary therefore commits to a digest of its labels, the prover sends the
+digest it expects, and the notary opens its commitment only if the two are equal (Garble-then-Prove's
+equality test, ePrint 2023/964 §4.2). Such a prover learns one bit per test and the first unequal one ends the
+session without a receipt: at most `log2(k + 1)` bits over a session's `k` tests (five in a two-party session
+with a joint ChaCha20 request), and only that every test passed if it keeps its receipt. Until 2026-12-09
+(commits up to `736b447`) the notary sent that digest in the clear, and such a prover could hash candidates
+against it: up to about `log2` of its work in bits per stage, with a receipt. That is at most about 40 to 48
+bits of a 128-bit AES request key, about 48 of the 256 bits of the resumption secret `Sb(hs)`, fewer of the
+ChaCha20 key and of the notary's ML-KEM share, nothing of the handshake secret, and nothing that carries over
+to another session; proved-tail sessions also leaked up to about 56 bits of intermediate values behind
+`CATS_1` per session through the notary's reverse proof (`pqtlsn_mpc::gtp`'s module documentation has the
+details). The equality test costs one round trip and 64 bytes per test.
+
 ### Key exchange: shared, or split (`--split-hybrid`)
 
 By default the ML-KEM key is secret-shared: generated inside the computation with the exact FIPS 203 noise
@@ -129,8 +145,9 @@ What it needs and what it gives:
   `TLS_CHACHA20_POLY1305_SHA256`, opt-in per request and signed in the statement's split byte (3 or 4). The same
   split, with the one check the split lacked: the notary seals the rest of the request under the next client key
   and, before the prover sends a byte of it, proves to the prover in zero knowledge that the keystream of every
-  record is the one that key gives (QuickSilver with the notary as prover, over its garbled labels of the key,
-  which are already IT-MACs under the prover's garbling offset; the circuits are the Lean programs
+  record is the one that key gives (QuickSilver with the notary as prover, from its re-input of the key, whose
+  labels are abit MACs under the prover's garbling offset and which a zero-output stage ties to the computed key;
+  the circuits are the Lean programs
   `traffic_keys_sha256` and `chacha20_block`). A notary that seals another body is refused before anything is
   sent (`tests/proved_tail.rs`). Measured: 3.9 MB request phase at 10 kB, 10 MB at 100 kB (two parties, in
   process), against 44 MB for 10 kB joint; live, `pq.cloudflareresearch.com` answered `200` to both sizes.

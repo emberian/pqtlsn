@@ -79,11 +79,13 @@ fn the_split_as_built_lets_the_notary_choose_the_body() {
 }
 
 /// The same notary under the proved tail: the prover checks the notary's proof and refuses before
-/// one request byte reaches the server.
+/// one request byte reaches the server; so does a notary that commits to another key.
 #[test]
 fn a_substituted_tail_is_refused_before_anything_is_sent() {
     let _g = serial();
-    for fault in [Fault::SubstituteTail, Fault::TailTamper] {
+    // WrongTailKey: the notary re-inputs another CATS_1 to prove from; the equality stage shows
+    // the prover a nonzero output and it stops there.
+    for fault in [Fault::SubstituteTail, Fault::TailTamper, Fault::WrongTailKey] {
         let (req, cred, _) = request(2_000);
         let (pki, policy) = test_pki();
         let mut s = Session::new(config(PROVED, Engine::Asymmetric), policy).unwrap();

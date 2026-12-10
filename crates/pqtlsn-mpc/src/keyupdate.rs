@@ -306,7 +306,7 @@ pub fn tail_digest(sid: &[u8; 32], records: &[Vec<u8>]) -> [u8; 32] {
 
 /// From the kept `CATS_0`: `CATS_1`, one private output per seat, or (a prover-held tail) one
 /// output to the prover alone. Under [`RequestSplit::ProvedTail`] the stage also keeps `CATS_1`,
-/// so the notary's labels of it are the commitment [`crate::tailproof`] proves from. One HMAC:
+/// for [`cats1_equality_stage`], whose notary-input labels are what [`crate::tailproof`] proves from. One HMAC:
 /// four compressions (two of them keying the HMAC).
 #[must_use]
 pub fn key_update_stage(cfg: &Config, cats: &[Handle]) -> Stage {
@@ -335,6 +335,31 @@ pub fn key_update_stage(cfg: &Config, cats: &[Handle]) -> Stage {
         carried: cats.to_vec(),
         outputs,
         keep,
+    }
+}
+
+/// The proved tail's commitment to `CATS_1` (review F2/F3 (b), `PQTLSN_OPUS_GTP_LABEL_REVIEW.md`):
+/// the notary inputs the `CATS_1` it decoded, and the stage outputs `kept xor input` to both
+/// parties, which must be all zero. The reverse proof ([`crate::tailproof`]) then starts from the
+/// labels of these INPUT wires, which are the abit layer's MACs (malicious-secure: a garbler cannot
+/// skew them), not from the kept output labels, which a garbler can skew on terminal rows without
+/// changing a decoded value. The zero output binds the input to the true `CATS_1` against a
+/// malicious notary (garbling authenticity); what a skewed kept label can still tell the garbler is
+/// the equality test of this output's labels (one bit, with the engine's commit-then-compare). No AND
+/// gate.
+#[must_use]
+pub fn cats1_equality_stage(cfg: &Config, kept: &[Handle]) -> Stage {
+    let bits = 8 * cfg.suite.hash().out_len();
+    let mut b = Builder::new();
+    let carried = b.carried(bits);
+    let input = b.inputs(1, bits);
+    let zero = b.xor_many(&carried, &input);
+    Stage {
+        id: sha3_256_parts(&[b"pqtlsn/stage/cats1-equality", &cfg.suite.id().to_be_bytes()]),
+        circuit: b.finish(),
+        carried: kept.to_vec(),
+        outputs: vec![Output { bits: zero, to: vec![0, 1] }],
+        keep: vec![],
     }
 }
 

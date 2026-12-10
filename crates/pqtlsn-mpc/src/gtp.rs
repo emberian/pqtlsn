@@ -37,9 +37,19 @@
 //!    labels; the garbled tables; the decoding bits of every wire the notary receives.
 //! 3. notary -> prover: for every output wire the prover receives, the value (outputs to both) or
 //!    `lsb` of the active label (prover-only outputs, i.e. the value masked by the committed pad),
-//!    with a digest of the active labels. The prover checks the digest against
-//!    `W^0 xor z Delta_0`; a notary cannot produce a label it did not evaluate to, so it cannot
-//!    alter a value the prover receives (the `F^noerr_GP2PC` variant of §4.2).
+//!    with a commitment `c = SHA3-256(mu ‖ rho)` to the digest `mu` of those active labels
+//!    (`rho` 32 uniform bytes).
+//! 4. prover -> notary: `mu'`, the digest of `W^0 xor z Delta_0` for the values `z` it obtained.
+//! 5. notary -> prover: `rho` if `mu' = mu`; otherwise an empty message, and the notary aborts.
+//!    The prover aborts unless `c` opens to its own `mu'`.
+//!
+//! Steps 3-5 are the equality test of §4.2's extension to `F^noerr_GP2PC` (there `[HKE12]`; here
+//! commit-then-compare in the random oracle model). A notary cannot produce a label it did not
+//! evaluate to, and `c` binds it to its labels before it sees `mu'`, so it cannot alter a value
+//! the prover receives. The prover learns whether the two digests are equal and nothing else
+//! about the notary's labels (`c` hides `mu` under `rho`). One test per stage that gives the
+//! prover outputs, so the prover holds checked outputs before it uses any of them (in a two-party
+//! session with a joint ChaCha20 request: five tests, one extra round trip and 64 bytes each).
 //!
 //! Kept wires stay as labels (zero-labels at the prover, active labels at the notary), so a stage
 //! can consume the secrets of an earlier one after a pause for public data.
@@ -54,13 +64,17 @@
 //!
 //! # Reveal and prove (`Pi_GP2PC` steps 8-10), only after the response commitment
 //!
-//! 4. notary -> prover: all of its stage inputs `y`, and `tau = SHA3-256` of its input labels. The
+//! 6. notary -> prover: all of its stage inputs `y`, and `tau = SHA3-256` of its input labels. The
 //!    prover recomputes the labels `W^0 xor y Delta_0` and aborts unless they hash to `tau`, so the
 //!    notary cannot open inputs other than the ones it evaluated with. (Fig. 4 step 9, the prover
-//!    re-checking its outputs, is not needed: the label digests of step 3 already fix them.)
-//! 5. prover -> notary: QuickSilver `d_i` for every AND gate of every stage, the circuit being
+//!    re-checking its outputs, is not needed: the equality tests of step 5 already fix them.)
+//!    `tau` is sent in the clear, as in Fig. 4 step 8: it comes after the response commitment,
+//!    together with `y`, and the labels it covers are abit MACs (translated by a constant the
+//!    garbler chose, when the stage was garbled ahead), which a garbler cannot skew by a function
+//!    of the notary's secrets.
+//! 7. prover -> notary: QuickSilver `d_i` for every AND gate of every stage, the circuit being
 //!    each stage's circuit with `y` as public constants and the carried wires as IT-MACs.
-//! 6. notary -> prover: challenge `chi`. 7. prover -> notary: `(U, V)` and the digest of the MACs
+//! 8. notary -> prover: challenge `chi`. 9. prover -> notary: `(U, V)` and the digest of the MACs
 //!    of every wire the notary decoded (value, or value xor committed pad).
 //!
 //! # Security statement
@@ -70,7 +84,8 @@
 //! authenticity (Rosulek-Roy, ePrint 2021/749, Thm. 3) for the randomized tweakable circular
 //! correlation robust hash [`pqtlsn_crypto::ot::rtccr`] (keyed AES as an ideal permutation, its
 //! Lemmas 5 and 6), drawn per stage by the prover and published in the stage header after it
-//! garbled; SHA3-256 collision resistance for the batched digests;
+//! garbled; SHA3-256 collision resistance for the batched digests, and SHA3-256 as a random oracle
+//! for the commitment of the equality test;
 //! QuickSilver soundness `(t + 3) / 2^128` for `t` proved AND gates (ePrint 2021/076 Thm. 2).
 //!
 //! **Prover's privacy against a malicious notary.** The notary sees: `e` bits masked by the
@@ -95,6 +110,33 @@
 //! function fails that with probability `1 - (t + 3) / 2^128`. Its other deviations (wrong input
 //! labels, a wrong pad, a false `d_i`, `U`, `V` or opening digest) fail the same check, and the
 //! tests in this module and in `tests/asymmetric.rs` show each one refused.
+//!
+//! **What a deviating garbler learns and still keeps its receipt.** The proof is over values, not
+//! labels. A garbler that XORs a value `D` (lsb clear) into a three-halves ciphertext of an AND
+//! gate moves the evaluator's output label by `D` or not according to the colours of the gate's
+//! operands, i.e. their values xor its own permute bits ([`GtpFault::SkewAnds`]). On a gate whose
+//! output no other AND gate reads, every decoded value stays right and the proof verifies; the
+//! notary's label of any output wire that gate reaches through XORs then depends on the operands.
+//! With the equality test the prover sees only whether the notary's digest equals the one it
+//! expects: one bit per test, and the first unequal test ends the session with no receipt. So over
+//! a session's `k` tests it learns at most `log2(k + 1)` bits (`k = 5` above), and a prover that
+//! ends with a receipt learns only that every test passed: the selective-failure bit
+//! (`a_skewing_garbler_learns_one_abort_bit_from_the_label_equality_test`).
+//!
+//! Until 2026-12-09 (commits up to `736b447`) the notary sent `mu` itself in the clear in step 3,
+//! where §4.2 runs an equality test. Against that, the garbler above hashed candidates for the
+//! skewed gates' operands and learned, undetected and with a receipt, up to `min(log2 W, 2 T)` bits
+//! per stage with outputs to the prover (`W` its work, `T` the skewed gates no other AND gate reads
+//! that reach those outputs): about 40 to 48 bits of a 128-bit AES request key (the operands of the
+//! last-round S-boxes give its last round key nearly byte by byte), at most about 48 of the 256 bits
+//! of the resumption engine's `Sb(hs)`, top-carry bits of the ChaCha20 request key, roughly 20
+//! coefficients of the notary's ML-KEM key-generation shares (MLWE intact), and nothing about the
+//! handshake secret or `SATS_0`. No secret whole, no forged receipt, and nothing carried across
+//! sessions (every input of the notary is single-use). The proved tail ([`crate::tailproof`],
+//! from `736b447`) additionally gave the garbler, through the reverse proof's `(U, V)`, up to
+//! about 56 operand bits of the last compression that derives `CATS_1` per session (plus about a
+//! third of `log2 W`), against at least 200 bits it never reaches (independent review
+//! `PQTLSN_OPUS_GTP_LABEL_REVIEW`, F1 and F2).
 //!
 //! So this engine gives **no forged receipt** but **not peek resistance**: a prover that learns
 //! the keys early can read the response and walk away, indistinguishable from a dropped
@@ -151,6 +193,13 @@ pub enum GtpFault {
     NotaryWrongOutput,
     /// (Notary) reveal its first input bit flipped.
     NotaryWrongReveal,
+    /// (Prover) after garbling stage `fault_stage`, XOR `D0_k` (bit 0 clear) into ciphertext
+    /// `g[0]` and `D1_k` into `g[1]` of its `k`-th AND gate ([`skew`]). Every decoded value stays
+    /// right; the evaluator's output label of gate `k` moves by `c_a D0_k ‖ c_b D1_k`, with
+    /// `(c_a, c_b)` the colours of its operands (each operand's value xor the garbler's permute
+    /// bit). On a stage whose AND outputs no other AND gate reads, the forward proof still
+    /// verifies: the label-skew deviation of review F1.
+    SkewAnds,
     /// (Prover) send output bit `i` of an opened attestation ([`Gtp::attest_open`]) flipped, for
     /// `i` the index given to [`Gtp::inject_fault`] (counted over the wires the notary decodes).
     OpenedOutput,
@@ -300,6 +349,21 @@ pub struct Gtp {
     /// kept wire (by handle), from which stages attested after the reveal are evaluated.
     revealed_y: Vec<u8>,
     clear: Vec<u8>,
+    /// Tests: the prover's view of output processing, for the label-skew tests.
+    #[cfg(test)]
+    probe: Probe,
+}
+
+/// Prover, tests only: what output processing showed it, stage by stage.
+#[cfg(test)]
+#[derive(Default)]
+struct Probe {
+    /// Per stage: the labels it expects for the wires it receives (`W^0 xor z Delta_0`).
+    expected: Vec<Vec<u128>>,
+    /// Per stage: every message it received from the notary in output processing.
+    received: Vec<Vec<Vec<u8>>>,
+    /// Per stage: the zero-labels of the notary's input wires.
+    notary_labels: Vec<Vec<u128>>,
 }
 
 impl Default for Gtp {
@@ -340,6 +404,17 @@ fn label_digest(labels: impl Iterator<Item = u128>) -> [u8; 32] {
     d
 }
 
+/// The notary's commitment to its label digest `mu` with opening `rho`.
+fn label_commit(mu: &[u8; 32], rho: &[u8]) -> [u8; 32] {
+    let mut h = Sponge::new(136, 0x06);
+    h.absorb(b"pqtlsn/gtp/label-commit");
+    h.absorb(mu);
+    h.absorb(rho);
+    let mut c = [0u8; 32];
+    h.squeeze(&mut c);
+    c
+}
+
 impl Gtp {
     /// Make this side deviate as `fault` says, at stage `stage` for stage-level faults. For tests.
     #[cfg(any(test, feature = "fault-injection"))]
@@ -359,6 +434,8 @@ impl Gtp {
             fault_stage: 0,
             revealed_y: Vec::new(),
             clear: Vec::new(),
+            #[cfg(test)]
+            probe: Probe::default(),
         }
     }
 
@@ -576,11 +653,11 @@ impl Gtp {
         Ok(())
     }
 
-    /// The label of session wire `h`: the zero-label at the prover, the active label at the notary.
-    /// For a wire with value `z` the notary's is `W^0 xor z Delta_0`, an IT-MAC on `z` under the
-    /// prover's `Delta_0` whose key the prover holds ([`crate::tailproof`] proves from these).
-    pub(crate) fn label(&self, h: Handle) -> u128 {
-        self.labels[h as usize]
+    /// Labels of the notary's input wires of the last stage run, in input order: zero-labels at
+    /// the prover, active labels at the notary (abit MACs under `Delta_0`, translated when the
+    /// stage was garbled ahead), so not skewable by the garbler beyond a known constant.
+    pub(crate) fn last_notary_input_labels(&self) -> &[u128] {
+        self.records.last().map_or(&[], |r| &r.notary_labels)
     }
 
     fn push_label(&mut self, l: u128) -> Handle {
@@ -795,12 +872,13 @@ impl Gtp {
     /// prover-only outputs and the decoding bits of the notary's outputs).
     fn prover_garble(&self, party: &mut Party, g: &mut Garbled, full: Option<&Circuit>) -> Result<()> {
         let nw = g.circuit.wires() as usize;
+        let skewed = self.fault_at(g, GtpFault::SkewAnds);
         match full.filter(|_| self.fault_at(g, GtpFault::WrongFunction)) {
             Some(c) => {
                 g.label0.push(0);
-                stream_tables(party, &with_first_and_negated(c), g.delta, g.base, &g.hash, &mut g.label0)?;
+                stream_tables(party, &with_first_and_negated(c), g.delta, g.base, &g.hash, &mut g.label0, false)?;
             }
-            None => stream_tables(party, &g.circuit, g.delta, g.base, &g.hash, &mut g.label0)?,
+            None => stream_tables(party, &g.circuit, g.delta, g.base, &g.hash, &mut g.label0, skewed)?,
         }
         g.label0.truncate(nw);
         let p_only = prover_only(&g.outputs);
@@ -869,14 +947,26 @@ impl Gtp {
             let label0 = &g.label0;
             let mut got: Vec<u8> = Vec::new();
             if !to_prover.is_empty() {
+                // ---- Round 3: the values, and the notary's commitment to its labels' digest. ----
                 let msg = party.net.recv(NOTARY)?;
                 if msg.len() != to_prover.len().div_ceil(8) + 32 {
                     return Err(MpcError::Malformed("outputs to the prover"));
                 }
                 let vals = unpack_bits(&msg[..msg.len() - 32], to_prover.len())?;
                 got = to_prover.iter().zip(&vals).map(|((w, both), v)| if *both { *v } else { v ^ (label0[*w] & 1) as u8 }).collect();
-                let expect = label_digest(to_prover.iter().zip(&got).map(|((w, _), z)| label0[*w] ^ (delta & mask128(*z == 1))));
-                if !ct_eq(&expect, &msg[msg.len() - 32..]) {
+                let labels: Vec<u128> = to_prover.iter().zip(&got).map(|((w, _), z)| label0[*w] ^ (delta & mask128(*z == 1))).collect();
+                let mu = label_digest(labels.iter().copied());
+                // ---- Round 4: the prover's digest; the notary opens its commitment only if the
+                // two are equal (the equality test of §4.2), and aborts otherwise. ----
+                party.net.send(NOTARY, mu.to_vec())?;
+                let open = party.net.recv(NOTARY)?;
+                #[cfg(test)]
+                {
+                    self.probe.expected.push(labels.clone());
+                    self.probe.received.push(vec![msg.clone(), open.clone()]);
+                    self.probe.notary_labels.push(record.notary_labels.clone());
+                }
+                if open.len() != 32 || !ct_eq(&label_commit(&mu, &open), &msg[msg.len() - 32..]) {
                     return cheat(Check::Label, NOTARY);
                 }
             }
@@ -926,15 +1016,25 @@ impl Gtp {
                     Vis::Nobody => {}
                 }
             }
-            // ---- Round 3: return the prover's values with the labels' digest. ----
+            // ---- Round 3: the prover's values, with a commitment to the labels' digest. ----
             if !to_prover.is_empty() {
                 let mut vals: Vec<u8> = to_prover.iter().map(|(w, both)| if *both { value[*w] } else { (act[*w] & 1) as u8 }).collect();
                 if self.fault_at(&g, GtpFault::NotaryWrongOutput) {
                     vals[0] ^= 1;
                 }
+                let mu = label_digest(to_prover.iter().map(|(w, _)| act[*w]));
+                let rho = party.prg.bytes(32);
                 let mut out = pack_bits(&vals);
-                out.extend_from_slice(&label_digest(to_prover.iter().map(|(w, _)| act[*w])));
+                out.extend_from_slice(&label_commit(&mu, &rho));
                 party.net.send(PROVER, out)?;
+                // ---- Round 4: open only to a prover whose digest is equal. ----
+                let theirs = party.net.recv(PROVER)?;
+                if theirs.len() != 32 || !ct_eq(&mu, &theirs) {
+                    value.zeroize();
+                    party.net.send(PROVER, Vec::new())?;
+                    return cheat(Check::Label, PROVER);
+                }
+                party.net.send(PROVER, rho)?;
             }
             for o in &g.outputs {
                 if !matches!(vis(o), Vis::Both | Vis::Notary) {
@@ -1381,13 +1481,36 @@ fn eval_clear(c: &impl Gates, inputs: &[u8]) -> Vec<u8> {
     w
 }
 
-/// Garble `c` chunk by chunk, sending each chunk to the notary as it is produced.
-fn stream_tables(party: &mut Party, c: &impl Gates, delta: u128, base: u64, hash: &SlicedHash, label0: &mut [u128]) -> Result<()> {
+/// The skew [`GtpFault::SkewAnds`] puts on the `k`-th AND gate of a stage: `(D0_k, D1_k)`, into
+/// ciphertexts `g[0]` and `g[1]`. `D0_k` has bit 0 clear, so the colour bit never moves.
+#[cfg_attr(not(any(test, feature = "fault-injection")), allow(dead_code))]
+pub(crate) fn skew(k: usize) -> (u64, u64) {
+    let mix = |x: u64| {
+        let mut z = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    };
+    (mix(2 * k as u64) & !1, mix(2 * k as u64 + 1))
+}
+
+/// Garble `c` chunk by chunk, sending each chunk to the notary as it is produced. With `skewed`
+/// (a test deviation, [`GtpFault::SkewAnds`]), every AND gate's tables are skewed by [`skew`].
+fn stream_tables(party: &mut Party, c: &impl Gates, delta: u128, base: u64, hash: &SlicedHash, label0: &mut [u128], skewed: bool) -> Result<()> {
     let chunks = c.ands().div_ceil(CHUNK_ANDS).max(1);
     let mut pos = threehalves::Position::start(base);
+    let mut k = 0usize;
     for _ in 0..chunks {
         let mut t = Tables::with_capacity(CHUNK_ANDS);
         threehalves::garble_chunk(c, hash, delta, label0, &mut pos, CHUNK_ANDS, &mut party.prg, &mut t);
+        if skewed {
+            for gate in &mut t.gates {
+                let (d0, d1) = skew(k);
+                gate.g[0] ^= d0;
+                gate.g[1] ^= d1;
+                k += 1;
+            }
+        }
         party.net.send(NOTARY, t.to_bytes())?;
     }
     debug_assert!(pos.done(c));
@@ -1504,10 +1627,23 @@ mod tests {
     }
 
     fn pair() -> Vec<Two> {
+        pair_with(None)
+    }
+
+    /// With `Some(seed)`, the session id and each party's randomness (its `Delta`, base OTs,
+    /// labels, permute bits, openings) come from `seed` and the party's index instead of the OS:
+    /// one seed is one garbling, whatever the inputs.
+    fn pair_with(seed: Option<[u8; 32]>) -> Vec<Two> {
         let (parties, _) = local_parties(2);
         let mut ps: Vec<Two> = parties
             .into_iter()
             .map(|mut party| {
+                if let Some(s) = seed {
+                    let me = party.me();
+                    party.sid = s;
+                    party.prg = pqtlsn_crypto::rng::Prg::new(&s, 1 + me as u64);
+                    party.pre = crate::abit::Pre::new(2, me, &mut party.prg);
+                }
                 party.pre.delta |= u128::from(party.me() == PROVER);
                 Two { party, gtp: Gtp::new() }
             })
@@ -1771,6 +1907,206 @@ mod tests {
             session(&mut ps, &st).unwrap();
             let v = prove(&mut ps);
             assert_eq!(v[PROVER], Err(MpcError::Cheat { check: Check::Label, peer: Some(NOTARY) }));
+        });
+    }
+
+    /// AND gates of [`terminal_stage`].
+    const G: usize = 3;
+
+    /// `G` AND gates on the notary's inputs, `c_k = y_{2k} & y_{2k+1}`, none read by another AND
+    /// gate; both parties receive `c_0 ^ ... ^ c_{G-1}`.
+    fn terminal_stage() -> Stage {
+        let mut b = Builder::new();
+        let y = b.inputs(NOTARY, 2 * G);
+        let c: Vec<Bit> = (0..G).map(|k| b.and(y[2 * k], y[2 * k + 1])).collect();
+        let o = c[1..].iter().fold(c[0], |acc, x| b.xor(acc, *x));
+        Stage { id: [30; 32], circuit: b.finish(), carried: vec![], outputs: vec![Output { bits: vec![o], to: vec![PROVER, NOTARY] }], keep: vec![] }
+    }
+
+    fn ybits(y: usize) -> Vec<u8> {
+        (0..2 * G).map(|i| (y >> i) as u8 & 1).collect()
+    }
+
+    /// The shift a [`GtpFault::SkewAnds`] garbler puts on the notary's label of
+    /// [`terminal_stage`]'s output wire when the notary's input is `y`, computed from the
+    /// zero-labels `l` of the notary's input wires (whose lsbs are the permute bits).
+    fn predicted_shift(l: &[u128], y: &[u8]) -> u128 {
+        (0..G).fold(0, |acc, k| {
+            let (d0, d1) = skew(k);
+            let ca = (l[2 * k] & 1) as u8 ^ y[2 * k];
+            let cb = (l[2 * k + 1] & 1) as u8 ^ y[2 * k + 1];
+            acc ^ (u128::from(d0) & mask128(ca == 1)) ^ ((u128::from(d1) << 64) & mask128(cb == 1))
+        })
+    }
+
+    /// Review F1: a garbler that skews the ciphertexts of AND gates no other AND gate reads keeps
+    /// every decoded value right, so the forward proof would verify; the notary's label of an
+    /// output to the prover then moves by [`predicted_shift`], a function of the gates' operand
+    /// colours. Before the equality test the notary sent the digest of its labels in the clear,
+    /// and this garbler recovered the notary's whole input by hashing the 64 candidates (unique
+    /// match, and a verified proof, for every input, both ways). Now the prover's view of output
+    /// processing is the honest output, a commitment the digest attack finds nothing in, and
+    /// whether the notary opened it; the notary opens exactly when `y` is the input whose operand
+    /// colours are all zero, a point the garbler reads off its own zero labels. That predicate is
+    /// the one bit (the selective-failure bit), and a failure ends the session.
+    ///
+    /// Each sweep is one pair of seeds over all 64 inputs. Garbled ahead, the garbler's labels
+    /// are fixed before any input and exactly one input opens. Directly, the notary's input
+    /// labels are `K xor e Delta` with `e = y xor r`, so the point moves with `y` by the fixed
+    /// `r xor lsb(K)`: a sweep opens on every input or on none, and the seeds from zero up to the
+    /// first that opens (`skewed_run` asserts each one's law) show the opened case too.
+    #[test]
+    fn a_skewing_garbler_learns_one_abort_bit_from_the_label_equality_test() {
+        both_ways(|| {
+            skewed_sweep([0x5e; 32]);
+        });
+        let seed = |s: u32| {
+            let mut k = [0u8; 32];
+            k[..4].copy_from_slice(&s.to_le_bytes());
+            k
+        };
+        // Seed 21 is the first (2026-12-09); any change in how the parties draw moves it.
+        assert!((0..4096).any(|s| skewed_run(seed(s), 0).0), "a seed whose pads match the garbler's colours");
+    }
+
+    fn skewed_point(l: &[u128]) -> usize {
+        (0..2 * G).fold(0, |a, i| a | ((l[i] & 1) as usize) << i)
+    }
+
+    /// One run of [`terminal_stage`] under [`GtpFault::SkewAnds`] on the notary's input `y`, both
+    /// parties' randomness from `seed`. Asserts the run's whole law; returns whether the notary
+    /// opened, and the garbler's zero labels of the notary's inputs.
+    fn skewed_run(seed: [u8; 32], y: usize) -> (bool, Vec<u128>) {
+        let st = terminal_stage();
+        let yb = ybits(y);
+        let mut ps = pair_with(Some(seed));
+        ps[PROVER].gtp.inject_fault(GtpFault::SkewAnds, 0);
+        // `AHEAD` is this thread's; the parties run on their own.
+        let ahead = AHEAD.with(std::cell::Cell::get);
+        let r = run_all(&mut ps, |p| {
+            let me = p.party.me();
+            if ahead {
+                p.gtp.pregarble(&mut p.party, &st)?;
+            }
+            p.gtp.run_stage(&mut p.party, &st, &if me == NOTARY { yb.clone() } else { vec![] })
+        });
+        let honest = (0..G).fold(0, |a, k| a ^ (yb[2 * k] & yb[2 * k + 1]));
+        let g = &ps[PROVER].gtp;
+        let (e, l) = (g.probe.expected[0][0], g.probe.notary_labels[0].clone());
+        let [msg, open] = &g.probe.received[0][..] else { panic!("three flights") };
+        let (vals, c) = msg.split_at(msg.len() - 32);
+        assert_eq!(vals, [honest], "the values are the honest ones");
+        // The clear-digest attack finds nothing in the commitment.
+        assert!((0..1usize << (2 * G)).all(|y| label_digest(core::iter::once(e ^ predicted_shift(&l, &ybits(y)))) != c));
+        let opened = !open.is_empty();
+        assert_eq!(opened, predicted_shift(&l, &yb) == 0, "the notary opens exactly when the labels agree");
+        assert_eq!(opened, y == skewed_point(&l), "the labels agree exactly at the garbler's point");
+        if opened {
+            assert!(r.iter().all(Result::is_ok), "{:?}", r.iter().map(|x| x.as_ref().err()).collect::<Vec<_>>());
+            assert_eq!(prove(&mut ps), vec![Ok(true), Ok(true)]);
+        } else {
+            assert_eq!(r[NOTARY].as_ref().err(), Some(&MpcError::Cheat { check: Check::Label, peer: Some(PROVER) }));
+            assert_eq!(r[PROVER].as_ref().err(), Some(&MpcError::Cheat { check: Check::Label, peer: Some(NOTARY) }));
+        }
+        (opened, l)
+    }
+
+    /// [`skewed_run`] on all 64 inputs under one `seed`; returns the inputs the notary opened on.
+    fn skewed_sweep(seed: [u8; 32]) -> Vec<usize> {
+        let runs: Vec<(usize, bool, Vec<u128>)> = (0..1usize << (2 * G)).map(|y| (y, skewed_run(seed, y))).map(|(y, (o, l))| (y, o, l)).collect();
+        let opened_on: Vec<usize> = runs.iter().filter(|r| r.1).map(|r| r.0).collect();
+        if AHEAD.with(std::cell::Cell::get) {
+            let l = &runs[0].2;
+            assert!(runs.iter().all(|r| &r.2 == l), "garbled ahead, one seed is one garbling");
+            assert_eq!(opened_on, vec![skewed_point(l)], "the notary opens on exactly one input");
+        } else {
+            let shift = skewed_point(&runs[0].2);
+            assert!(runs.iter().all(|(y, _, l)| skewed_point(l) ^ y == shift), "the point moves with y by r xor lsb(K)");
+            assert!(opened_on.is_empty() || opened_on.len() == runs.len(), "{opened_on:?}");
+        }
+        opened_on
+    }
+
+    /// The proved tail's commitment ([`crate::keyupdate::cats1_equality_stage`]) in miniature.
+    /// Stage A keeps `c_k = y_{2k} & y_{2k+1}` (AND gates no other AND gate reads) and decodes it
+    /// to the notary alone; stage B carries it, takes the notary's re-input `x = c` and gives
+    /// `kept xor x` to both. With [`GtpFault::SkewAnds`] on A, for one garbling per mode and every
+    /// notary input: the notary decodes A right; B's equality test opens exactly at the garbler's
+    /// point and both sides refuse at `Check::Label` elsewhere, so the skewed kept labels reach
+    /// the prover as that one bit; and wherever B completes (honestly, or skewed at the point) the
+    /// notary's labels of `x` are `W^0 xor x Delta_0` for the prover's zero-labels `W^0`, the
+    /// IT-MACs the reverse proof starts from ([`crate::tailproof::Checker`]), and the forward
+    /// proof verifies.
+    #[test]
+    fn a_skewed_kept_label_shows_only_at_the_equality_stage_and_the_input_labels_stay_macs() {
+        let a = {
+            let mut b = Builder::new();
+            let y = b.inputs(NOTARY, 2 * G);
+            let c: Vec<Bit> = (0..G).map(|k| b.and(y[2 * k], y[2 * k + 1])).collect();
+            Stage { id: [40; 32], circuit: b.finish(), carried: vec![], outputs: vec![Output { bits: c.clone(), to: vec![NOTARY] }], keep: c }
+        };
+        let eq = {
+            let mut b = Builder::new();
+            let kept = b.carried(G);
+            let x = b.inputs(NOTARY, G);
+            let zero = b.xor_many(&kept, &x);
+            Stage {
+                id: [41; 32],
+                circuit: b.finish(),
+                carried: (0..G as Handle).collect(),
+                outputs: vec![Output { bits: zero, to: vec![PROVER, NOTARY] }],
+                keep: vec![],
+            }
+        };
+        // Whether B opened, and the garbler's zero-labels of A's notary inputs.
+        let run = |y: usize, skew: bool| -> (bool, Vec<u128>) {
+            let yb = ybits(y);
+            let c: Vec<u8> = (0..G).map(|k| yb[2 * k] & yb[2 * k + 1]).collect();
+            let mut ps = pair_with(Some([0x3c; 32]));
+            if skew {
+                ps[PROVER].gtp.inject_fault(GtpFault::SkewAnds, 0);
+            }
+            let ahead = AHEAD.with(std::cell::Cell::get);
+            let r = run_all(&mut ps, |p| {
+                let notary = p.party.me() == NOTARY;
+                if ahead {
+                    assert_eq!(p.gtp.pregarble(&mut p.party, &a)?, (0..G as Handle).collect::<Vec<_>>());
+                    p.gtp.pregarble(&mut p.party, &eq)?;
+                }
+                let ra = p.gtp.run_stage(&mut p.party, &a, &if notary { yb.clone() } else { vec![] })?;
+                Ok((ra, p.gtp.run_stage(&mut p.party, &eq, &if notary { c.clone() } else { vec![] })))
+            });
+            let r: Vec<(StageResult, Result<StageResult>)> = r.into_iter().map(Result::unwrap).collect();
+            assert_eq!(r[NOTARY].0.outputs[0].as_deref(), Some(&c[..]), "A decodes right");
+            let l = ps[PROVER].gtp.records[0].notary_labels.clone();
+            let [_, open] = &ps[PROVER].gtp.probe.received[0][..] else { panic!("three flights") };
+            let opened = !open.is_empty();
+            assert_eq!(opened, !skew || y == skewed_point(&l), "B opens exactly at the garbler's point");
+            if opened {
+                for (_, rb) in &r {
+                    assert_eq!(rb.as_ref().unwrap().outputs[0].as_deref(), Some(&[0u8; G][..]));
+                }
+                let delta = ps[PROVER].party.pre.delta;
+                let (w0, act) = (ps[PROVER].gtp.last_notary_input_labels(), ps[NOTARY].gtp.last_notary_input_labels());
+                assert_eq!(w0.len(), G);
+                assert!(w0.iter().zip(act).zip(&c).all(|((w, m), x)| *m == w ^ (delta & mask128(*x == 1))), "IT-MACs under Delta_0");
+                assert_eq!(prove(&mut ps), vec![Ok(true), Ok(true)]);
+            } else {
+                assert_eq!(r[NOTARY].1.as_ref().err(), Some(&MpcError::Cheat { check: Check::Label, peer: Some(PROVER) }));
+                assert_eq!(r[PROVER].1.as_ref().err(), Some(&MpcError::Cheat { check: Check::Label, peer: Some(NOTARY) }));
+            }
+            (opened, l)
+        };
+        both_ways(|| {
+            assert!(run(0b10_1101, false).0);
+            let runs: Vec<(usize, bool, Vec<u128>)> = (0..1usize << (2 * G)).map(|y| (y, run(y, true))).map(|(y, (o, l))| (y, o, l)).collect();
+            let opened_on: Vec<usize> = runs.iter().filter(|r| r.1).map(|r| r.0).collect();
+            if AHEAD.with(std::cell::Cell::get) {
+                assert!(runs.iter().all(|r| r.2 == runs[0].2), "garbled ahead, one seed is one garbling");
+                assert_eq!(opened_on, vec![skewed_point(&runs[0].2)]);
+            } else {
+                assert!(opened_on.is_empty() || opened_on.len() == runs.len(), "{opened_on:?}");
+            }
         });
     }
 

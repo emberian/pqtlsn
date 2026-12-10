@@ -80,6 +80,9 @@ pub enum Fault {
     /// (Prover, proved tail) send the notary's tail records without checking its proof: the
     /// key-update split as built, which review F2 found open to [`Fault::SubstituteTail`].
     SkipTailProof,
+    /// (Notary, proved tail) re-input a `CATS_1` with one bit flipped into the equality stage, to
+    /// prove the tail's keystream from a key of its own choosing.
+    WrongTailKey,
 }
 
 pub struct Party {
