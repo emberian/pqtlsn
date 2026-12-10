@@ -428,12 +428,14 @@ fn keep_one(a: &Args, c: &Ctx, krate: &str, version: &str, work: &std::path::Pat
         .arg(req.to_string());
         x
     };
-    let seat_tok = a.opt("seat-token").unwrap_or(tok);
-    for (cmd, extra) in [
-        ("settle", vec!["--prover-token", tok, "--requester-token", tok, "--seat-token", seat_tok]),
-        ("close-buffer", vec![]),
-        ("close-request", vec!["--token", tok]),
-    ] {
+    // The seat fee is its owner's: without --seat-token, `pqtlsn-sol settle` pays the seat owner's
+    // associated token account. The keeper's own account is right only when the keeper owns the
+    // seat (found on devnet: a seat run by another key refused that settle, InvalidAccountData).
+    let mut settle = vec!["--prover-token", tok, "--requester-token", tok];
+    if let Some(s) = a.opt("seat-token") {
+        settle.extend(["--seat-token", s]);
+    }
+    for (cmd, extra) in [("settle", settle), ("close-buffer", vec![]), ("close-request", vec!["--token", tok])] {
         let (so, _) = run_logged(base(cmd).args(&extra), &dir.join(format!("{cmd}.log")))?;
         txs.extend(landed_lines(&so));
     }
