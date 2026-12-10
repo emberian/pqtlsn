@@ -2,8 +2,9 @@
 //! 18 SHA-256 compressions in the computation instead of 26 (19 instead of 27 for
 //! `X25519MLKEM768`), after Xie, Yang, Wang, Yu, *Garble-then-Prove*, ePrint 2023/964, §5.
 //!
-//! **Off** ([`applies`]): the stages are repaired (below) but no session runs them until the repair
-//! has been reviewed independently.
+//! **On** for every configuration [`shape_fits`] admits ([`applies`]). It was withdrawn for the
+//! defect below and is back with the repair, which an independent review accepted; the session
+//! tests `tests/kschedule.rs` run the attack through both engines and a quorum.
 //!
 //! # The defect, and the repair (review F1)
 //!
@@ -19,9 +20,21 @@
 //! opened or kept, with "flag clear", and opens the flag. The prover's copy is the one the stage
 //! computes on. Theorems: `h2G_refuses` .. `a2G_refuses` (on **any** input in which some party's
 //! copy differs from the prover's in any bit, every output is `0` and the flag `1`),
-//! `h2G_eval` .. `a2G_eval` and `schedule_rfc8446` (on the digests every party computes from the
-//! opened `IV1`, `inner_from_iv`, the five stages chained are RFC 8446 §7.1 and §7.3, flags clear).
-//! Every party refuses a stage whose flag is set ([`check_flag`]) before it runs the next.
+//! `h2G_eval` .. `a2G_eval`, and `schedule_rfc8446`: on the digests every party computes from the
+//! opened `IV1` (`inner_from_iv`), H2, Ms, A1 and A2 chained by value from H1's outputs are
+//! RFC 8446 §7.1 and §7.3, flags clear. H1 is `KeySchedule.h1_eval` (it opens `IV1(HS)` and keeps
+//! `IV2(HS)`); which output slice feeds which stage is the Rust here, checked by
+//! `tests::the_five_stages_compute_rfc_8446`.
+//!
+//! # The flag is load-bearing
+//!
+//! A refused stage outputs zeros, and zeros are public: after a refused H2, Ms would compute `MS`
+//! from `IV2(D) = 0`, and A1 and A2 would give a client key anyone can compute. No gate can fail
+//! closed, since any constant it output would be public too. So privacy rests on every honest
+//! party refusing a stage whose flag is set before it runs the next, above all before the request
+//! stage. That is not left to the caller: a stage's result is reachable only as [`Accepted`],
+//! which [`accept`] returns only with the flag clear, and the session's runner
+//! (`SessionParty::ks_run`) returns nothing else.
 //!
 //! What a single malicious party obtains by inputting another digest (another label, another
 //! transcript hash, anything): the flag and zeros. Zeros carry into the next stage as the kept
@@ -63,10 +76,11 @@
 //! # Why each engine's promise survives
 //!
 //! Random-oracle model for the SHA-256 compression function `f`, as Garble-then-Prove states its
-//! own variant (§5, App. E). Each key `k` here is uniform and unknown to the prover before the
-//! release: `HS` is an oracle output on the ML-KEM shared secret (unknown by the KEM's
-//! security and the sharing of its decapsulation key), the others are oracle outputs keyed by
-//! the previous `IV2`. `IV1(k)` and `IV2(k)` are the oracle's answers at the distinct points
+//! own variant (§5, App. E). Each key `k` here is uniform and unknown to every party, the prover
+//! and every seat: `HS` is an oracle output on the ML-KEM shared secret (unknown by the KEM's
+//! security and the sharing of its decapsulation key: it needs every party's share), the others
+//! are oracle outputs keyed by the previous `IV2`. (The seat-side claim, no client key, needs `k`
+//! hidden from the seats as much as the prover-side claim needs it hidden from the prover.) `IV1(k)` and `IV2(k)` are the oracle's answers at the distinct points
 //! `(H0, k xor ipad)` and `(H0, k xor opad)`; given `IV1(k)`, `IV2(k)` stays uniform unless `f` is
 //! queried at `(H0, k xor opad)`, which needs `k` (probability `q / 2^256` per key over `q`
 //! queries). With `IV2(k)` uniform and secret, `f(IV2(k), d)` on fresh `d` is uniform, so
@@ -96,7 +110,7 @@
 //! | H1 | | (shares) | `IV1(HS)` | `IV2(HS)` | 4 (5 hybrid) |
 //! | H2 | `IV2(HS)` | inner digests of `c hs traffic`, `s hs traffic` (transcript hash through the `ServerHello`), `derived` | `IV1(D)` | `CHTS ‖ SHTS ‖ IV2(D)` | 5 |
 //! | Ms | `CHTS ‖ SHTS ‖ IV2(D)` | `inner(D, 0^32)` | `CHTS ‖ SHTS`, `IV1(MS)` | `IV2(MS)` | 3 |
-//! | A1 | `IV2(MS)` | inner digests of `c ap traffic`, `s ap traffic` (transcript hash through the server `Finished`) | `IV1(CATS_0)`, `SATS_0` commitment; `SATS_0 xor pad` as Shamir shares to the seats | `CATS_0 ‖ IV2(CATS_0)` | 4 |
+//! | A1 | `IV2(MS)` | inner digests of `c ap traffic`, `s ap traffic` (transcript hash through the server `Finished`) | `IV1(CATS_0)`, `SATS_0` commitment; `SATS_0 xor pad` as Shamir shares to the seats | `CATS_0 ‖ IV2(CATS_0) ‖ SATS_0` | 4 |
 //! | A2 | `IV2(CATS_0)` | inner digests of `key`, `iv` | | `key ‖ iv` | 2 |
 
 use crate::circuit::Builder;
@@ -107,17 +121,13 @@ use crate::xorand::Program;
 use pqtlsn_crypto::hmac_states::inner;
 use pqtlsn_crypto::kdf::{hkdf_label, HashAlg};
 
-/// Whether a session runs the opened-inner-state schedule. None does yet: the stages are gated on
-/// every party's digest (module documentation) and stay off until that repair of review F1 has
-/// been reviewed independently. Sessions run the handshake and application stages, which fix every
-/// label inside the circuit.
+/// Whether a session runs the opened-inner-state schedule: every configuration it can be built
+/// for ([`shape_fits`]). Others run the handshake and application stages, which fix every label
+/// inside the circuit.
 #[must_use]
 pub fn applies(cfg: &Config) -> bool {
-    ENABLED && shape_fits(cfg)
+    shape_fits(cfg)
 }
-
-/// Off until the gated stages are reviewed independently.
-const ENABLED: bool = false;
 
 /// Whether the stages here can be built for this configuration: SHA-256 with a 32-byte client
 /// key, the shared key exchange, and a party count with an emitted H1 program.
@@ -230,9 +240,14 @@ pub fn ms_stage(cfg: &Config, secrets_and_iv2_d: &[Handle]) -> Stage {
 /// `SATS_0 xor pad` (`session::sats_release`: itself with one seat, Shamir shares with more;
 /// outputs `0 .. seats`), the `SATS_0` commitment (output
 /// `seats`), `IV1(CATS_0)` (output `seats + 1`), the flag (output `seats + 2`); keeps
-/// `CATS_0 ‖ IV2(CATS_0)`. Inputs after the digests: the prover's pad (and its salt under chain-ordered
-/// release), then the seats' Shamir coefficients, as the application stage. The release is
-/// computed from the gated `SATS_0` and commitment (`a1G_refuses`).
+/// `CATS_0 ‖ IV2(CATS_0) ‖ SATS_0` (`SATS_0` for a fact proved after the reveal, `crate::fact`, as
+/// the application stage keeps it). Inputs after the digests: the prover's pad (and its salt under
+/// chain-ordered release), then the seats' Shamir coefficients, as the application stage.
+///
+/// The release is computed outside the Lean program, from its gated `SATS_0` and commitment
+/// (`a1G_refuses`): on a mismatch the Lean outputs are zero but the release outputs are the
+/// release of zero, that is the prover's fresh pad (with one seat; Shamir shares of it with more)
+/// and the pad commitment. No secret is in them, and every party stops at the flag.
 #[must_use]
 pub fn a1_stage(cfg: &Config, iv2_ms: &[Handle]) -> Stage {
     let n = cfg.computing();
@@ -248,6 +263,7 @@ pub fn a1_stage(cfg: &Config, iv2_ms: &[Handle]) -> Stage {
     outputs.push(flag_output(&out, n));
     let mut keep = cats.to_vec();
     keep.extend_from_slice(iv2);
+    keep.extend_from_slice(sats);
     // The release circuit (`sats_release`): another circuit, another id.
     Stage { id: id("ks-a1-gated", cfg, crate::session::release_id_part(cfg)), circuit: b.finish(), carried: iv2_ms.to_vec(), outputs, keep }
 }
@@ -273,17 +289,48 @@ pub fn digest_bits(digests: &[u8]) -> Vec<u8> {
     crate::session::to_bits(digests)
 }
 
-/// Refuse a gated stage whose flag (output `at`) is set: some party's digest differs from the
-/// prover's, and every value the stage computed is zero.
+/// The result of key-schedule stage `idx` (0 H1, 1 H2, 2 Ms, 3 A1, 4 A2) after [`accept`]: the
+/// only form in which a session sees what a stage opened or kept, so no caller can carry a refused
+/// stage's zeros into the next (module documentation, "The flag is load-bearing").
+pub struct Accepted(crate::garble::StageResult);
+
+impl Accepted {
+    /// The handles of the wires the stage keeps.
+    #[must_use]
+    pub fn kept(&self) -> &[Handle] {
+        &self.0.kept
+    }
+
+    /// Public output `i` (one bit per byte), which every party receives.
+    ///
+    /// # Panics
+    ///
+    /// If output `i` does not exist or is not this party's.
+    #[must_use]
+    pub fn public(&self, i: usize) -> &[u8] {
+        self.0.outputs[i].as_deref().expect("a public output of the stage")
+    }
+
+    /// The whole result, read only.
+    #[must_use]
+    pub fn result(&self) -> &crate::garble::StageResult {
+        &self.0
+    }
+}
+
+/// Accept stage `idx`'s result: H1 has no flag; every gated stage (H2, Ms, A1, A2) has its flag as
+/// its last output ([`flag_output`]), and is refused if that is set (some party's digest differs
+/// from the prover's, and every value the stage computed is zero) or missing.
 ///
 /// # Errors
 ///
-/// [`crate::error::MpcError::Cheat`] when the flag is set or missing.
-pub fn check_flag(out: &crate::garble::StageResult, at: usize) -> crate::error::Result<()> {
-    if out.outputs.get(at).and_then(|o| o.as_deref()) != Some(&[0]) {
+/// [`crate::error::MpcError::Cheat`] (`PublicInput`, no peer: the flag does not say who) when the
+/// flag is set or missing.
+pub fn accept(idx: usize, out: crate::garble::StageResult) -> crate::error::Result<Accepted> {
+    if idx > 0 && out.outputs.last().and_then(|o| o.as_deref()) != Some(&[0]) {
         return Err(crate::error::MpcError::Cheat { check: crate::error::Check::PublicInput, peer: None });
     }
-    Ok(())
+    Ok(Accepted(out))
 }
 
 /// A SHA-256 chaining value from its 256 output bits (word `i` bit `j` at `32 i + j`).
@@ -297,6 +344,25 @@ fn expand_inner(iv1: &[u32; 8], len: usize, label: &str, ctx: &[u8]) -> [u8; 32]
     let mut info = hkdf_label(len, label, ctx);
     info.push(1);
     inner(iv1, &info)
+}
+
+/// Review F1's attack on H2: [`h2_digests`] with the inner digest of `derived` in the
+/// `c hs traffic` slot (without the gate, Ms would open `D` where `CHTS` belongs).
+#[must_use]
+pub fn mislabeled_h2_digests(iv1_hs: &[u32; 8], hello_hash: &[u8]) -> Vec<u8> {
+    let mut d = h2_digests(iv1_hs, hello_hash);
+    d[..32].copy_from_slice(&expand_inner(iv1_hs, 32, "derived", &pqtlsn_crypto::sha2::sha256(b"")));
+    d
+}
+
+/// The A1 route of the same attack: [`a1_digests`] with the `c ap traffic` digest in the
+/// `s ap traffic` slot (without the gate, the release would hand the seats `CATS_0` in place of
+/// `SATS_0`).
+#[must_use]
+pub fn mislabeled_a1_digests(iv1_ms: &[u32; 8], handshake_hash: &[u8]) -> Vec<u8> {
+    let mut d = a1_digests(iv1_ms, handshake_hash);
+    d.copy_within(..32, 32);
+    d
 }
 
 /// The seats' input to H2: the inner digests of `CHTS`, `SHTS` (on the transcript hash through
@@ -470,11 +536,12 @@ mod tests {
                 assert_eq!(state_from_bits(&read(&w, &st.outputs[s + 1].bits)), iv1_c, "A1 opens IV1(CATS_0)");
                 let kept4: Vec<bool> = st.keep.iter().map(|b| Circuit::read(&w, *b)).collect();
                 assert_eq!(bits_to_bytes(&kept4[..256]), cats, "A1 keeps CATS_0");
-                assert_eq!(kept4[256..], state_bits(&iv2_c)[..]);
+                assert_eq!(kept4[256..512], state_bits(&iv2_c)[..]);
+                assert_eq!(bits_to_bytes(&kept4[512..]), sats, "A1 keeps SATS_0 (for a fact)");
 
                 // A2.
                 let st = a2_stage(&cfg, &[0; 256]);
-                let mut x = kept4[256..].to_vec();
+                let mut x = kept4[256..512].to_vec();
                 x.extend(seats(n, &a2_digests(&iv1_c)));
                 let w = st.circuit.eval(&x);
                 let kv: Vec<bool> = st.keep.iter().map(|b| Circuit::read(&w, *b)).collect();
@@ -510,8 +577,8 @@ mod tests {
             let key = hkdf_expand_label(alg, &cats, "key", b"", 32);
             let (iv1_hs, iv2_hs) = key_states(&hs);
             let honest = h2_digests(&iv1_hs, &hh1);
-            let mut evil = honest.clone();
-            evil[..32].copy_from_slice(&expand_inner(&iv1_hs, 32, "derived", &alg.hash(b"")));
+            let evil = mislabeled_h2_digests(&iv1_hs, &hh1);
+            assert_eq!(evil[..32], expand_inner(&iv1_hs, 32, "derived", &alg.hash(b"")));
             let bits = |d: &[u8]| -> Vec<bool> { digest_bits(d).into_iter().map(|b| b == 1).collect() };
 
             // The ungated program: D in the CHTS slot, then the client key from the notary's view.

@@ -48,7 +48,7 @@ mode inside the signed bytes, and `pqtlsn verify` reports them, because they do 
 | Parties | prover + up to four seats, every one computing | prover + one notary |
 | A forged receipt | prevented | prevented |
 | The prover reading the response before committing to it | prevented | **not prevented** (a cheating prover gets no receipt, but can look and retry) |
-| Cost of one session against a live server (single runs, subject to change) | about 105 MB; about 2.4 s and 1.45 GB per party | about 24 MB; about 1.3 s and 0.45 GB per party |
+| Cost of one session against a live server (single runs, subject to change) | about 85 MB; about 2.4 s and 1.45 GB per party | about 21 MB; about 1.3 s and 0.45 GB per party |
 
 The asymmetric core uses the fact that every secret the notary holds is single-use: the notary opens them to
 the prover after the response is committed, and signs only after a proof that everything it decoded was correct.
@@ -427,14 +427,19 @@ and the Lean.
   withholding the server application key until the ciphertext is committed, follow DECO, TLSNotary,
   DiStefano and Garble-then-Prove. Garble-then-prove itself, three-halves garbling, QuickSilver, Ferret and
   authenticated garbling are used as published.
-- A key schedule that opens each secret HMAC key's inner state to every party and keeps the outer one, as
-  Garble-then-Prove §5 does for TLS 1.2, took 18 SHA-256 compressions inside the computation instead of 26. It
-  is withdrawn, for a soundness defect: each inner digest came from one seat and nothing tied it to its label,
-  so a two-party notary could put the digest of `derived` in the slot of `c hs traffic`, be shown `D`, and
-  derive the client write key, that is, read the prover's request (`pqtlsn_mpc::kschedule`, whose test shows
-  it). Every session runs the stages that fix each label inside the circuit. Removing it costs, for two-party
-  `MLKEM1024`, 152,543 AND gates (621,002 in the key schedule against 468,459), and a live session about
-  20 MB (authenticated, 105 MB against 85) or 4 MB (asymmetric, 24 MB against 21).
+- The key schedule opens each secret HMAC key's inner state to every party and keeps the outer one, as
+  Garble-then-Prove §5 does for TLS 1.2: 18 SHA-256 compressions inside the computation instead of 26 (19
+  instead of 27 for `X25519MLKEM768`), for 474,183 AND gates against 621,002 for two-party `MLKEM1024`
+  (`pqtlsn_mpc::kschedule`). Its first version was withdrawn for a soundness defect: each inner digest came
+  from one seat and nothing tied it to its label, so a two-party notary could put the digest of `derived` in
+  the slot of `c hs traffic`, be shown `D`, and derive the client write key, that is, read the prover's
+  request. Now every party, the prover included, inputs its own copy of each digest, and each stage (a Lean
+  program, `PqTlsn.Circuit.KeyScheduleGated`) zeroes every output and raises a flag unless all copies agree
+  with the prover's; every party stops at the flag. The gate costs 5,724 AND gates of the 152,543 saved. The
+  attack is shown against the ungated stage and refused through each engine and a quorum
+  (`kschedule::tests`, `tests/kschedule.rs`). It applies to the SHA-256 suites with a 32-byte key
+  (`TLS_CHACHA20_POLY1305_SHA256`) and the shared key exchange; the other rows run stages that fix each label
+  inside the circuit.
 - The resumption engine is *Ticket to Hide* (Little, Roche, Varia, ePrint 2026/540): the verifier alone holds
   the key exchange and a resumption secret, the prover alone holds the transcript hash, and no key exchange
   happens inside the computation (263K AND gates in their measurements). Ours are the post-quantum groups, the
@@ -445,38 +450,43 @@ and the Lean.
 
 One box, persvati (24 cores, shared with other work), all parties as threads of one process, against the
 offline test server of the end-to-end tests (a 2-byte JSON request, one response record), one run each, at
-commit `74c9167` (the integrator's table `integrator/measurements/meas4.md` in the swarm notes; each
-`Session::report` prints the same per-phase table). Offline is base OT and preprocessing; online is everything
+the commit that turned the opened-inner-state key schedule on; its parent `697cdc9` ran the same tests with
+the schedule off, and only the `TLS_CHACHA20_POLY1305_SHA256` rows with a shared key exchange changed (the
+integrator's logs `integrator/logs/i7meas-{5,6}.log` on persvati; each `Session::report` prints the same
+per-phase table). Offline is base OT and preprocessing; online is everything
 from the `ClientHello` to the release. Wall-clock times vary by tens of percent between runs; bytes, rounds
-and gate counts do not. Numbers from different machines are not comparable. Every row runs the key schedule
-whose stages fix each label inside the circuit (the opened-inner-state schedule is withdrawn, above).
+and gate counts do not. Numbers from different machines are not comparable. The `TLS_CHACHA20_POLY1305_SHA256`
+rows with a shared key exchange run the opened-inner-state key schedule (above): for two-party `MLKEM1024`,
+146,819 fewer AND gates online, 15.0 MB less offline and 4.8 MB less online than the stages that fix each label
+inside the circuit, for 8 more online rounds (asymmetric: 3.6 MB less online, 12 more rounds). Every other row
+runs those stages.
 
 ### Two parties, `TLS_CHACHA20_POLY1305_SHA256`
 
 | engine | group | key exchange | offline | online | online rounds | AND gates online |
 |---|---|---|---|---|---|---|
-| authenticated | `MLKEM768` | shared | 2.74 s, 77.2 MB | 1.32 s, 23.6 MB | 46 | 701,169 |
-| authenticated | `MLKEM1024` | shared | 2.90 s, 83.5 MB | 1.33 s, 24.8 MB | 48 | 731,362 |
-| authenticated | `X25519MLKEM768` | shared | 2.82 s, 83.3 MB | 1.32 s, 24.6 MB | 54 | 729,712 |
-| authenticated | `X25519MLKEM768` | split | 2.37 s, 69.9 MB | 1.17 s, 20.8 MB | 41 | 630,902 |
-| asymmetric | `MLKEM1024` | shared | 0.87 s, 5.9 MB | 0.88 s, 18.4 MB | 40 | |
-| asymmetric | `MLKEM1024`, notary over TCP | shared | 0.89 s, 3.0 MB | 0.91 s, 18.3 MB | 44 | |
-| asymmetric | `X25519MLKEM768` | shared | 0.85 s, 5.9 MB | 0.87 s, 18.4 MB | 46 | |
-| asymmetric | `X25519MLKEM768` | split | 0.77 s, 5.9 MB | 0.78 s, 15.7 MB | 35 | |
-| resumption | `MLKEM1024` | notary's | 0.43 s, 5.5 MB | 0.50 s, 6.9 MB | 45 | |
-| resumption | `X25519MLKEM768` | notary's | 0.42 s, 5.5 MB | 0.49 s, 6.9 MB | 45 | |
+| authenticated | `MLKEM768` | shared | 2.27 s, 62.3 MB | 1.11 s, 18.8 MB | 54 | 554,350 |
+| authenticated | `MLKEM1024` | shared | 2.41 s, 68.5 MB | 1.07 s, 20.0 MB | 56 | 584,543 |
+| authenticated | `X25519MLKEM768` | shared | 2.33 s, 68.4 MB | 0.99 s, 19.8 MB | 62 | 582,893 |
+| authenticated | `X25519MLKEM768` | split | 2.47 s, 69.9 MB | 1.18 s, 20.8 MB | 41 | 630,902 |
+| asymmetric | `MLKEM1024` | shared | 0.81 s, 5.9 MB | 0.75 s, 14.8 MB | 62 | |
+| asymmetric | `MLKEM1024`, notary over TCP | shared | 0.81 s, 3.0 MB | 0.74 s, 14.8 MB | 66 | |
+| asymmetric | `X25519MLKEM768` | shared | 0.76 s, 5.9 MB | 0.76 s, 14.8 MB | 68 | |
+| asymmetric | `X25519MLKEM768` | split | 0.85 s, 5.9 MB | 0.83 s, 15.7 MB | 43 | |
+| resumption | `MLKEM1024` | notary's | 0.46 s, 5.5 MB | 0.47 s, 6.9 MB | 53 | |
+| resumption | `X25519MLKEM768` | notary's | 0.45 s, 5.5 MB | 0.49 s, 6.9 MB | 53 | |
 
 ### Two parties, AES-GCM
 
 | engine | group | suite | offline | online | online rounds | AND gates online |
 |---|---|---|---|---|---|---|
-| authenticated | `MLKEM768` | `TLS_AES_128_GCM_SHA256` | 2.93 s, 81.5 MB | 1.35 s, 25.0 MB | 40 | 743,910 |
-| authenticated | `X25519MLKEM768` | `TLS_AES_128_GCM_SHA256` | 3.07 s, 83.3 MB | 1.33 s, 25.6 MB | 46 | 761,716 |
-| authenticated | `MLKEM1024` | `TLS_AES_256_GCM_SHA384` | 7.13 s, 172.4 MB | 3.20 s, 54.3 MB | 40 | 1,634,976 |
-| authenticated | `X25519MLKEM768` | `TLS_AES_256_GCM_SHA384` | 7.14 s, 170.6 MB | 3.34 s, 53.6 MB | 46 | 1,617,034 |
-| asymmetric | `MLKEM768` | `TLS_AES_128_GCM_SHA256` | 0.86 s, 5.9 MB | 0.95 s, 18.6 MB | 31 | |
-| asymmetric | `MLKEM1024` | `TLS_AES_256_GCM_SHA384` | 1.97 s, 5.9 MB | 2.47 s, 40.7 MB | 31 | |
-| asymmetric | `X25519MLKEM768` | `TLS_AES_256_GCM_SHA384` | 1.97 s, 5.9 MB | 2.42 s, 40.3 MB | 37 | |
+| authenticated | `MLKEM768` | `TLS_AES_128_GCM_SHA256` | 3.06 s, 81.5 MB | 1.42 s, 25.0 MB | 40 | 743,910 |
+| authenticated | `X25519MLKEM768` | `TLS_AES_128_GCM_SHA256` | 3.10 s, 83.3 MB | 1.45 s, 25.6 MB | 46 | 761,716 |
+| authenticated | `MLKEM1024` | `TLS_AES_256_GCM_SHA384` | 7.23 s, 172.4 MB | 3.32 s, 54.3 MB | 40 | 1,634,976 |
+| authenticated | `X25519MLKEM768` | `TLS_AES_256_GCM_SHA384` | 7.32 s, 170.6 MB | 3.33 s, 53.6 MB | 46 | 1,617,034 |
+| asymmetric | `MLKEM768` | `TLS_AES_128_GCM_SHA256` | 0.91 s, 5.9 MB | 1.00 s, 18.6 MB | 41 | |
+| asymmetric | `MLKEM1024` | `TLS_AES_256_GCM_SHA384` | 1.99 s, 5.9 MB | 2.60 s, 40.7 MB | 41 | |
+| asymmetric | `X25519MLKEM768` | `TLS_AES_256_GCM_SHA384` | 1.97 s, 5.9 MB | 2.48 s, 40.3 MB | 47 | |
 
 The asymmetric engine garbles once, offline, and proves online; its gate counts are not in the per-phase
 table. `TLS_AES_256_GCM_SHA384` costs about twice the SHA-256 suites, mostly in the key schedule: a SHA-512
@@ -486,14 +496,14 @@ compression is 57,947 AND gates against SHA-256's 22,573.
 
 | seats, threshold | group | suite | offline | online | online rounds | AND gates online |
 |---|---|---|---|---|---|---|
-| 2, 2 | `X25519MLKEM768` | `TLS_CHACHA20_POLY1305_SHA256` | 6.99 s, 265.1 MB | 2.43 s, 155.0 MB | 80 | 786,524 |
-| 2, 2 | `X25519MLKEM768` | `TLS_AES_256_GCM_SHA384` | 15.14 s, 559.0 MB | 5.68 s, 326.9 MB | 74 | 1,673,494 |
-| 3, 2 | `MLKEM1024` | `TLS_CHACHA20_POLY1305_SHA256` | 17.07 s, 803.1 MB | 4.44 s, 436.9 MB | 70 | 890,967 |
-| 3, 2, seat 1 holds the connection | `MLKEM1024` | `TLS_AES_128_GCM_SHA256` | 16.46 s, 801.4 MB | 4.58 s, 446.3 MB | 58 | 910,966 |
-| 4, 3 | `MLKEM768` | `TLS_CHACHA20_POLY1305_SHA256` | 24.24 s, 1,340 MB | 6.51 s, 812.9 MB | 66 | 892,257 |
+| 2, 2 | `X25519MLKEM768` | `TLS_CHACHA20_POLY1305_SHA256` | 6.58 s, 233.6 MB | 1.96 s, 127.0 MB | 93 | 641,243 |
+| 2, 2 | `X25519MLKEM768` | `TLS_AES_256_GCM_SHA384` | 16.02 s, 559.0 MB | 6.01 s, 326.9 MB | 74 | 1,673,494 |
+| 3, 2 | `MLKEM1024` | `TLS_CHACHA20_POLY1305_SHA256` | 15.09 s, 682.8 MB | 3.85 s, 367.7 MB | 83 | 747,222 |
+| 3, 2, seat 1 holds the connection | `MLKEM1024` | `TLS_AES_128_GCM_SHA256` | 17.57 s, 801.4 MB | 4.69 s, 446.3 MB | 58 | 910,966 |
+| 4, 3 | `MLKEM768` | `TLS_CHACHA20_POLY1305_SHA256` | 21.92 s, 1,143 MB | 5.33 s, 685.2 MB | 79 | 750,048 |
 
-Bytes per AND gate grow with the number of computing parties (about 34 for two, 195 for three, 490 for four,
-910 for five). Every seat computes, so a quorum has at most four seats: seats that only checked, held a share
+Bytes per AND gate grow with the number of computing parties (about 34 for two, 197 for three, 491 for four,
+914 for five). Every seat computes, so a quorum has at most four seats: seats that only checked, held a share
 and signed (a committee smaller than the quorum) were removed, since all computing seats together hold every
 share anyway and an outer seat added a signature and no security.
 
@@ -501,22 +511,23 @@ share anyway and an outer seat added a signature and no security.
 
 Two parties, prover and notary in one process on bb2 (32 cores), release build, `pqtlsn notarize-2pc` then
 `pqtlsn verify` (every receipt valid, chain valid under the Mozilla roots), `TLS_CHACHA20_POLY1305_SHA256`,
-commit `74c9167`. Offline here is the preprocessing phase alone; peak RSS is the whole process.
+at the commit that turned the opened-inner-state key schedule on. Offline here is the preprocessing phase
+alone; peak RSS is the whole process.
 
 | engine | server, group | offline | online | online rounds | wall | peak RSS |
 |---|---|---|---|---|---|---|
-| authenticated | www.google.com, `MLKEM1024` | 2.51 s, 74.7 MB | 1.34 s, 24.8 MB | 48 | 4.49 s | 1.38 GB |
-| authenticated | pq.cloudflareresearch.com, `X25519MLKEM768` | 2.49 s, 74.6 MB | 1.32 s, 24.6 MB | 54 | 4.42 s | 1.38 GB |
-| asymmetric | www.google.com, `MLKEM1024` | 0.76 s, 0.4 MB | 1.04 s, 18.5 MB | 40 | 2.54 s | 0.66 GB |
-| asymmetric | pq.cloudflareresearch.com, `X25519MLKEM768` | 0.80 s, 0.4 MB | 1.07 s, 18.3 MB | 46 | 2.42 s | 0.69 GB |
-| resumption | www.google.com, `MLKEM1024` | 0.32 s, 0 MB | 0.69 s, 7.0 MB | 43 | 1.74 s | 0.36 GB |
-| resumption | pq.cloudflareresearch.com, `X25519MLKEM768` | 0.33 s, 0 MB | 0.69 s, 6.9 MB | 43 | 1.55 s | 0.36 GB |
+| authenticated | www.google.com, `MLKEM1024` | 2.20 s, 59.7 MB | 1.06 s, 20.1 MB | 56 | 3.87 s | 1.15 GB |
+| authenticated | pq.cloudflareresearch.com, `X25519MLKEM768` | 2.04 s, 59.6 MB | 1.06 s, 19.8 MB | 62 | 3.62 s | 1.14 GB |
+| asymmetric | www.google.com, `MLKEM1024` | 0.72 s, 0.4 MB | 0.92 s, 14.9 MB | 62 | 2.35 s | 0.66 GB |
+| asymmetric | pq.cloudflareresearch.com, `X25519MLKEM768` | 0.67 s, 0.4 MB | 0.89 s, 14.8 MB | 68 | 2.04 s | 0.64 GB |
+| resumption | www.google.com, `MLKEM1024` | 0.31 s, 0 MB | 0.97 s, 7.0 MB | 51 | 2.20 s | 0.36 GB |
+| resumption | pq.cloudflareresearch.com, `X25519MLKEM768` | 0.33 s, 0 MB | 0.69 s, 6.9 MB | 51 | 1.55 s | 0.36 GB |
 
 A 2-of-3 quorum across machines, live against www.google.com (`MLKEM1024`, `TLS_CHACHA20_POLY1305_SHA256`):
 the prover and seat 1 on persvati, seats 2 and 3 as two `pqtlsn notary-daemon` processes on bb2 across the
 public internet, committee {1, 2} (seat 3 only checked and signed: a configuration since removed, every seat now
-computes), the prover holding the server connection, tree `40616fe`, with the opened-inner-state key schedule
-since withdrawn (not yet measured again). The receipt
+computes), the prover holding the server connection, tree `40616fe`, which ran the first, ungated version of the
+opened-inner-state key schedule (not measured again with the gated one). The receipt
 verified with three signatures against the threshold of two. Bytes are those of the prover's own links; peak RSS is the prover's process.
 
 | seats, threshold, committee | offline | online | online rounds | AND gates online | prover wall | peak RSS |
