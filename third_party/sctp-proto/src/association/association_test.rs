@@ -3436,6 +3436,48 @@ fn test_retransmission_does_not_send_buffered_reconfigs() {
 /// A chunk overtaken by later ones gets its third miss indication (and with it fast
 /// retransmit and the window reduction) only once srtt + srtt/4 has passed since it was sent;
 /// with the tolerance off, at once.
+/// Review S3 (Devin, transports): the minimum RTT that bounds pacing is a windowed minimum. A
+/// path whose round trip grows from 10 ms to 500 ms is paced at its new RTT once the window has
+/// passed, while a short-lived larger sample inside the window does not loosen the bound.
+#[test]
+fn test_pacing_min_rtt_ages_out_after_a_route_change() {
+    let now = Instant::now();
+    let mut a = create_association(TransportConfig::default().with_pacing(true));
+    a.rto_mgr.srtt = 500;
+    a.note_min_rtt(Duration::from_millis(10), now);
+    a.note_min_rtt(Duration::from_millis(500), now + Duration::from_secs(1));
+    let rate_at = |a: &Association| a.pacing_rate().unwrap() / f64::from(a.cwnd);
+    // Inside the window: twice the 10 ms minimum, not the 500 ms srtt.
+    let gain = if a.cwnd < a.ssthresh { 2.0 } else { 1.25 };
+    assert!((rate_at(&a) - gain / 0.020).abs() < 1e-6, "{}", rate_at(&a));
+    // Past the window, only 500 ms samples: the bound follows the path.
+    let later = now + MIN_RTT_WINDOW;
+    a.note_min_rtt(Duration::from_millis(500), later + Duration::from_secs(1));
+    a.note_min_rtt(Duration::from_millis(520), later + Duration::from_secs(2));
+    assert_eq!(a.min_rtt.map(|(m, _)| m), Some(Duration::from_millis(500)));
+    assert!((rate_at(&a) - gain / 0.500).abs() < 1e-6, "{}", rate_at(&a));
+}
+
+/// Review S2 (Devin, transports): while HyStart++ runs unpaced, one SACK grows cwnd by at most
+/// 8 * SMSS (RFC 9406 L = 8); paced, or once HyStart++ is over, by up to cwnd as before.
+#[test]
+fn test_hystart_caps_unpaced_slow_start_growth_per_sack() {
+    let config = |paced| {
+        TransportConfig::default()
+            .with_hystart(true)
+            .with_pacing(paced)
+    };
+    let mut unpaced = create_association(config(false));
+    unpaced.cwnd = 100 * unpaced.mtu;
+    let acked = 20 * unpaced.mtu;
+    assert_eq!(unpaced.slow_start_increase(acked), 8 * unpaced.mtu);
+    let mut paced = create_association(config(true));
+    paced.cwnd = 100 * paced.mtu;
+    assert_eq!(paced.slow_start_increase(acked), acked);
+    unpaced.hystart.done = true;
+    assert_eq!(unpaced.slow_start_increase(acked), acked);
+}
+
 #[test]
 fn test_fast_retransmit_waits_out_reordering() -> Result<()> {
     let now = Instant::now();
@@ -3489,6 +3531,54 @@ fn test_fast_retransmit_waits_out_reordering() -> Result<()> {
                 .unwrap();
             assert_eq!(c.miss_indicator, 3);
         }
+    }
+    Ok(())
+}
+
+/// Review S1 (Devin, transports): a third miss indication held back by the reordering window is
+/// counted by a timer when the window ends, not only by a later SACK: at the tail of a flight no
+/// later SACK comes, and the loss would otherwise wait for T3-rtx.
+#[test]
+fn test_held_back_third_miss_is_counted_when_its_window_ends() -> Result<()> {
+    let now = Instant::now();
+    let cumulative_tsn = 10;
+    let mut a = association_with_inflight_data(cumulative_tsn, now);
+    a.rto_mgr.srtt = 100;
+    let htna = cumulative_tsn.wrapping_add(3);
+    a.outbound_queue.mark_as_acked(htna);
+    for offset in [1, 2] {
+        a.outbound_queue
+            .get_mut(cumulative_tsn.wrapping_add(offset))
+            .unwrap()
+            .miss_indicator = 2;
+    }
+    let cwnd = a.cwnd;
+    // The third indication at 60 ms is held back; the timer is due at srtt + srtt/4 = 125 ms.
+    a.process_fast_retransmission(cumulative_tsn, htna, false, now + Duration::from_millis(60))?;
+    assert!(!a.in_fast_recovery);
+    assert_eq!(
+        a.reorder_wait.map(|(at, _)| at),
+        Some(now + Duration::from_millis(125))
+    );
+    assert!(
+        a.poll_timeout()
+            .is_some_and(|t| t <= now + Duration::from_millis(125))
+    );
+    // Before it is due: nothing.
+    a.handle_timeout(now + Duration::from_millis(100));
+    assert!(!a.in_fast_recovery);
+    assert_eq!(a.cwnd, cwnd);
+    // No further SACK; at 130 ms the timer counts both held-back chunks.
+    a.handle_timeout(now + Duration::from_millis(130));
+    assert!(a.in_fast_recovery);
+    assert!(a.will_retransmit_fast);
+    assert!(a.reorder_wait.is_none());
+    for offset in [1, 2] {
+        let c = a
+            .outbound_queue
+            .get(cumulative_tsn.wrapping_add(offset))
+            .unwrap();
+        assert_eq!(c.miss_indicator, 3);
     }
     Ok(())
 }

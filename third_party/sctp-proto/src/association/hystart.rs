@@ -120,8 +120,12 @@ mod tests {
         // 150 + clamp(150/8, 4, 16) = 166: a round at 170 ms enters CSS.
         assert!(!round(&mut h, 170));
         assert_eq!(h.growth_divisor(), CSS_GROWTH_DIVISOR);
-        let ended = (0..CSS_ROUNDS).map(|_| round(&mut h, 170)).any(|e| e);
-        assert!(ended);
+        // RFC 9406 4.3: the partial round CSS was entered in counts as one of CSS_ROUNDS, so
+        // slow start ends at the close of the (CSS_ROUNDS - 1)th full round after it.
+        for _ in 0..CSS_ROUNDS - 2 {
+            assert!(!round(&mut h, 170));
+        }
+        assert!(round(&mut h, 170));
         assert!(h.done);
         assert_eq!(h.growth_divisor(), 1);
     }

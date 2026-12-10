@@ -71,6 +71,10 @@ mod association_test;
 #[cfg(test)]
 mod timed_reliability_test;
 
+/// How long the smallest RTT sample bounds pacing before a later sample may replace it (BBR's
+/// min-RTT filter window).
+const MIN_RTT_WINDOW: Duration = Duration::from_secs(10);
+
 /// Reasons why an association might be lost
 #[non_exhaustive]
 #[derive(Debug, Error, Clone, PartialEq)]
@@ -315,8 +319,13 @@ pub struct Association {
     pacing_next: Option<Instant>,
     /// New DATA is waiting for `pacing_next` (cwnd and rwnd allow it).
     pacing_blocked: bool,
-    /// The smallest RTT sample: pacing never assumes a round trip longer than twice it.
-    min_rtt: Option<Duration>,
+    /// A third miss indication held back by the reordering window: when the earliest held-back
+    /// chunk leaves the window, and the highest TSN newly acknowledged by the SACKs that held
+    /// them back. See `Association::on_reorder_timeout`.
+    reorder_wait: Option<(Instant, u32)>,
+    /// The smallest RTT sample of the last [`MIN_RTT_WINDOW`] and when it was taken: pacing
+    /// never assumes a round trip longer than twice it.
+    min_rtt: Option<(Duration, Instant)>,
     /// See `TransportConfig::with_hystart`.
     hystart: hystart::HyStart,
 
@@ -424,6 +433,7 @@ impl Default for Association {
             pacing: false,
             pacing_next: None,
             pacing_blocked: false,
+            reorder_wait: None,
             min_rtt: None,
             hystart: hystart::HyStart::new(false),
 
@@ -496,6 +506,7 @@ impl Association {
             hystart: hystart::HyStart::new(config.hystart()),
             pacing_next: None,
             pacing_blocked: false,
+            reorder_wait: None,
             min_rtt: None,
             remote_addr,
             local_ip,
@@ -758,10 +769,41 @@ impl Association {
     #[must_use]
     pub fn poll_timeout(&self) -> Option<Instant> {
         let paced = self.pacing_next.filter(|_| self.pacing_blocked);
-        match (self.timers.next_timeout(), paced) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
+        [
+            self.timers.next_timeout(),
+            paced,
+            self.reorder_wait.map(|(at, _)| at),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+
+    /// An RTT sample for [`Association::min_rtt`]: the minimum over a window, not over the
+    /// association's life, so that a path whose round trip grows (a route change) is paced at its
+    /// new RTT once the window has passed, not at twice the old one for good (review S3). A
+    /// sample replaces the minimum when it is no larger, or when the minimum is older than the
+    /// window; one repair-length sample (a hole repaired after a timeout) loosens the bound for
+    /// at most one window, and only once no smaller sample came for a whole window.
+    fn note_min_rtt(&mut self, rtt: Duration, now: Instant) {
+        let keep = self
+            .min_rtt
+            .is_some_and(|(m, at)| m < rtt && now.saturating_duration_since(at) < MIN_RTT_WINDOW);
+        if !keep {
+            self.min_rtt = Some((rtt, now));
         }
+    }
+
+    /// What one SACK acknowledging `acked` bytes adds to cwnd in slow start: the TCP way (up to
+    /// cwnd), and while HyStart++ runs, RFC 9406 4.2-4.3: at most `L * SMSS` per SACK, `L`
+    /// unbounded when sending is paced and 8 when it is not, divided by `CSS_GROWTH_DIVISOR` in
+    /// conservative slow start (review S2: unpaced, the cap was missing).
+    fn slow_start_increase(&self, acked: u32) -> u32 {
+        let mut n = core::cmp::min(acked, self.cwnd);
+        if !self.hystart.done && !self.pacing {
+            n = core::cmp::min(n, 8 * self.mtu);
+        }
+        n / self.hystart.growth_divisor()
     }
 
     /// Bytes per second new DATA is paced at, once there is an RTT sample.
@@ -776,7 +818,7 @@ impl Association {
         let srtt = self.rto_mgr.srtt as f64 / 1000.0;
         let rtt = self
             .min_rtt
-            .map_or(srtt, |m| srtt.min(2.0 * m.as_secs_f64()))
+            .map_or(srtt, |(m, _)| srtt.min(2.0 * m.as_secs_f64()))
             .max(0.001);
         Some(gain * f64::from(self.cwnd) / rtt)
     }
@@ -819,6 +861,7 @@ impl Association {
     /// `Instant` that was output by `poll_timeout`; however spurious extra calls will simply
     /// no-op and therefore are safe.
     pub fn handle_timeout(&mut self, now: Instant) {
+        self.on_reorder_timeout(now);
         for &timer in &Timer::VALUES {
             let (expired, failure, n_rtos) = self.timers.is_expired(timer, now);
             if !expired {
@@ -3116,7 +3159,7 @@ impl Association {
                         if let Some(since) = &c.since {
                             let rtt = now.duration_since(*since);
                             let srtt = self.rto_mgr.set_new_rtt(rtt.as_millis() as u64);
-                            self.min_rtt = Some(self.min_rtt.map_or(rtt, |m| m.min(rtt)));
+                            self.note_min_rtt(rtt, now);
                             trace!(
                                 "[{}] SACK: measured-rtt={} srtt={} new-rto={}",
                                 self.side,
@@ -3185,7 +3228,7 @@ impl Association {
                             if let Some(since) = &c.since {
                                 let rtt = now.duration_since(*since);
                                 let srtt = self.rto_mgr.set_new_rtt(rtt.as_millis() as u64);
-                                self.min_rtt = Some(self.min_rtt.map_or(rtt, |m| m.min(rtt)));
+                                self.note_min_rtt(rtt, now);
                                 trace!(
                                     "[{}] SACK: measured-rtt={} srtt={} new-rto={}",
                                     self.side,
@@ -3266,8 +3309,7 @@ impl Association {
             //      outstanding DATA chunk(s) acknowledged, and 2) the destination's
             //      path MTU.
             if !self.in_fast_recovery && self.outbound_queue.pending_len() != 0 {
-                self.cwnd += core::cmp::min(total_bytes_acked as u32, self.cwnd)
-                    / self.hystart.growth_divisor(); // TCP way
+                self.cwnd += self.slow_start_increase(total_bytes_acked as u32); // TCP way
                 // self.cwnd += min32(uint32(total_bytes_acked), self.mtu) // SCTP way (slow)
                 trace!(
                     "[{}] updated cwnd={} ssthresh={} acked={} (SS)",
@@ -3306,6 +3348,70 @@ impl Association {
                     self.side, self.cwnd, self.ssthresh, total_bytes_acked
                 );
             }
+        }
+    }
+
+    /// RFC 9260 7.2.4 step 2: if not in Fast Recovery, adjust the ssthresh and cwnd of the
+    /// destination address(es) to which the missing DATA chunks were last sent, according to the
+    /// formula described in Section 7.2.3.
+    fn enter_fast_recovery(&mut self, htna: u32) {
+        self.in_fast_recovery = true;
+        self.hystart.done = true;
+        self.fast_recover_exit_point = htna;
+        self.ssthresh = core::cmp::max(self.cwnd / 2, 4 * self.mtu);
+        self.cwnd = self.ssthresh;
+        self.partial_bytes_acked = 0;
+        self.will_retransmit_fast = true;
+
+        trace!(
+            "[{}] updated cwnd={} ssthresh={} inflight={} (FR)",
+            self.side,
+            self.cwnd,
+            self.ssthresh,
+            self.outbound_queue.inflight_bytes()
+        );
+    }
+
+    /// The reordering window of a held-back third miss indication ran out with no SACK to count
+    /// it (the ACK clock stopped: a loss at the tail of a flight). A chunk below the held-back
+    /// SACKs' highest newly acknowledged TSN, reported missing twice and now older than
+    /// srtt + srtt/4, is lost: its third indication counts now, so it is fast-retransmitted
+    /// rather than left for T3-rtx (review S1). Chunks still inside their window re-arm the timer.
+    fn on_reorder_timeout(&mut self, now: Instant) {
+        let Some((at, htna)) = self.reorder_wait else {
+            return;
+        };
+        if now < at {
+            return;
+        }
+        self.reorder_wait = None;
+        let w = Duration::from_millis(self.rto_mgr.srtt + self.rto_mgr.srtt / 4);
+        let mut lost = false;
+        let mut next: Option<Instant> = None;
+        let mut tsn = self.cumulative_tsn_ack_point.wrapping_add(1);
+        while sna32lt(tsn, htna) {
+            let Some(c) = self.outbound_queue.get_mut(tsn) else {
+                break;
+            };
+            if !c.acked && !c.abandoned && c.miss_indicator == 2 {
+                match c.since.map(|s| s + w) {
+                    Some(due) if due > now => next = Some(next.map_or(due, |n| n.min(due))),
+                    _ => {
+                        c.miss_indicator = 3;
+                        lost = true;
+                    }
+                }
+            }
+            tsn = tsn.wrapping_add(1);
+        }
+        if let Some(due) = next {
+            self.reorder_wait = Some((due, htna));
+        }
+        if lost {
+            if !self.in_fast_recovery {
+                self.enter_fast_recovery(htna);
+            }
+            self.will_retransmit_fast = true;
         }
     }
 
@@ -3350,31 +3456,22 @@ impl Association {
                                 .is_some_and(|s| now.saturating_duration_since(s) < w)
                         })
                     };
-                    if !c.acked
-                        && !c.abandoned
-                        && c.miss_indicator < 3
-                        && !(c.miss_indicator == 2 && early(c))
-                    {
+                    if !c.acked && !c.abandoned && c.miss_indicator == 2 && early(c) {
+                        // Held back: if no SACK counts it before it leaves the window, the
+                        // reorder timer does (review S1), as RACK's timer would.
+                        if let (Some(since), Some(w)) = (c.since, settle) {
+                            let at = since + w;
+                            self.reorder_wait = Some(match self.reorder_wait {
+                                Some((a, h)) => {
+                                    (a.min(at), if sna32lt(h, htna) { htna } else { h })
+                                }
+                                None => (at, htna),
+                            });
+                        }
+                    } else if !c.acked && !c.abandoned && c.miss_indicator < 3 {
                         c.miss_indicator += 1;
                         if c.miss_indicator == 3 && !self.in_fast_recovery {
-                            // 2)  If not in Fast Recovery, adjust the ssthresh and cwnd of the
-                            //     destination address(es) to which the missing DATA chunks were
-                            //     last sent, according to the formula described in Section 7.2.3.
-                            self.in_fast_recovery = true;
-                            self.hystart.done = true;
-                            self.fast_recover_exit_point = htna;
-                            self.ssthresh = core::cmp::max(self.cwnd / 2, 4 * self.mtu);
-                            self.cwnd = self.ssthresh;
-                            self.partial_bytes_acked = 0;
-                            self.will_retransmit_fast = true;
-
-                            trace!(
-                                "[{}] updated cwnd={} ssthresh={} inflight={} (FR)",
-                                self.side,
-                                self.cwnd,
-                                self.ssthresh,
-                                self.outbound_queue.inflight_bytes()
-                            );
+                            self.enter_fast_recovery(htna);
                         }
                     }
                 } else {
