@@ -66,9 +66,9 @@ pub const ENGINE_AUTHENTICATED_SHARED: u8 = 1;
 /// The engine byte of the two-party garble-then-prove engine with the key exchange shared. A
 /// prover can read the response key before committing, but a seat signs only after the commitment
 /// is final and the proof of everything it decoded verifies, so records fabricated after a peek get
-/// no signature. What it does not stop is a prover that peeks and walks away (a reroll): only its
-/// bond deters that, and a request that needs no reroll by construction demands
-/// [`ENGINE_AUTHENTICATED_SHARED`].
+/// no signature. What it does not stop is a prover that peeks and walks away (a reroll): nothing
+/// in the security argument rests on the prover not reading first, and a consumer that cares
+/// reads the engine byte the request stores (`crate::account::Answer::engine`).
 pub const ENGINE_ASYMMETRIC_SHARED: u8 = 2;
 
 /// When the seats release their shares of the server application traffic secret.

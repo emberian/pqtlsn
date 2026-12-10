@@ -31,16 +31,17 @@ pub const ROTATE_SEAT_ROOT: u8 = 32;
 /// its escrow and gets it back at [`CLOSE_REQUEST`]; the requester escrows the prover fee and the
 /// seat fee. (Tag 6, a request without its policy fields, is retired.)
 pub const CREATE_REQUEST: u8 = 30;
-/// `[prover s, request w, prover_token w, escrow w, mint, token_program]`: posts the bond, becomes
-/// the submitter. Only an open request ([`crate::account::request::MODE_POOL`]).
+/// `[prover s, request w]`: becomes the submitter of an open request
+/// ([`crate::account::request::MODE_POOL`]), if the request names no prover or names it
+/// ([`crate::account::request::PROVER`]). A claim posts nothing: it holds the request for the
+/// claim window, after which, with nothing sealed, `Settle` reopens it.
 pub const CLAIM: u8 = 7;
-/// `[submitter s, request w, seat, buffer w]` `statement (STATEMENT_LEN), buffer_len u32, pad
-/// (32), salt (32)`: the statement and the pad, and the response buffer
-/// ([`crate::account::request::BUFFER`]): an account of the program, created by the submitter in
-/// the same transaction (`buffer_len` (at most [`crate::account::request::MAX_BUFFER`]) plus
-/// [`crate::account::request::BUFFER_HEAD`] bytes, all zero), whose head this request claims.
-/// Within the claim window, once per request under either engine. The commitment is fixed by
-/// [`SEAL`].
+/// `[submitter s, request w, seat, buffer w]` `statement (STATEMENT_LEN), buffer_len u32`: the
+/// statement, and the response buffer ([`crate::account::request::BUFFER`]): an account of the
+/// program, created by the submitter in the same transaction (`buffer_len` (at most
+/// [`crate::account::request::MAX_BUFFER`]) plus [`crate::account::request::BUFFER_HEAD`] bytes,
+/// all zero), whose head this request claims. Within the claim window, once per request under
+/// either engine. The commitment is fixed, and the pad posted, by [`SEAL`].
 pub const COMMIT: u8 = 8;
 /// `[payer s, request w, seat w]` `masked (32), sig (868)`: the seat releases its masked secret
 /// (`SATS_0 xor pad`), signed over [`crate::release::SeatRelease::digest`] of the stored
@@ -51,13 +52,16 @@ pub const RELEASE: u8 = 33;
 // Tag 11 (the Merkle-proved stream) is retired: the response is opened from the sealed buffer.
 /// `[request w, escrow w, seat w, prover_token w, requester_token w, seat_owner_token w, mint,
 /// token_program]`: pays out the outcome (see [`crate::account::request`]) once nothing can change
-/// it, or reopens a pool request whose claim lapsed unsealed before the deadline (the bond back to
-/// the prover; a buffer it began is an orphan, see [`CLOSE_BUFFER`]). The seat fee goes to a token
-/// account of the seat's owner. A concluded request settles at once.
+/// it, or reopens a pool request whose claim lapsed unsealed before the deadline (a buffer it
+/// began is an orphan, see [`CLOSE_BUFFER`]). The seat fee goes to a token account of the seat's
+/// owner. A concluded request settles at once; a released one unopened after
+/// [`crate::account::request::OPEN_GRACE`].
 pub const SETTLE: u8 = 12;
-/// `[requester s, request w, escrow w, requester_token w, mint, token_program, payer w]`: after
-/// settlement, by the requester (a consumer program by CPI); whatever the escrow still holds goes
-/// to `requester_token`, the rent of both accounts to `payer`, the account that paid it.
+/// `[closer, request w, escrow w, requester_token w, mint, token_program, payer w]`: after
+/// settlement, by the requester at once (`closer` is the requester and signs; a consumer program
+/// signs by CPI), or by anyone after [`crate::account::request::CLOSE_GRACE`] (`closer` any
+/// account); whatever the escrow still holds goes to `requester_token`, the rent of both accounts
+/// to `payer`, the account that paid it.
 pub const CLOSE_REQUEST: u8 = 13;
 /// `[owner s, seat w]`: the seat's owner ends the seat's key now.
 pub const EXPIRE_SEAT: u8 = 34;
@@ -69,10 +73,12 @@ pub const CLOSE_SEAT: u8 = 35;
 /// `[submitter s, request, buffer w]` `offset u32, bytes`: the submitter writes `bytes` into the
 /// buffer at `offset`, in any order and in parallel, until [`SEAL`].
 pub const WRITE: u8 = 23;
-/// `[submitter s, request w, buffer]`: every record header in the buffer is `17 03 03` with a
-/// length the program opens, the records tiling it ([`crate::records::tile`]); fixes
-/// `R = Keccak-256(buffer)` and the record count, and the request is committed. Within the claim
-/// window and before the deadline. Seats release only on a sealed buffer.
+/// `[submitter s, request w, buffer]` `pad (32), salt (32)`: every record header in the buffer is
+/// `17 03 03` with a length the program opens, the records tiling it
+/// ([`crate::records::tile`]); fixes `R = Keccak-256(buffer)` and the record count, takes the pad
+/// that opens the statement's pad commitment with the salt (both zero under a fact), and the
+/// request is committed. Within the claim window and strictly before the deadline slot (a seat
+/// refuses a commitment at the deadline). Seats release only on a sealed buffer.
 pub const SEAL: u8 = 24;
 /// `[payer s, request w, buffer]` `budget u32`: anyone, after the secret is reconstructed, opens
 /// the next `budget` ciphertext bytes of the sealed buffer (rounded to whole 64-byte chunks, at
@@ -121,22 +127,21 @@ fn put(out: &mut [u8], at: &mut usize, b: &[u8]) -> Option<()> {
     Some(())
 }
 
-/// [`CREATE_REQUEST`] data after the tag: `nonce u64, prover_fee u64, seat_fee u64, bond u64,
-/// deadline_slot u64, claim_window u64, mode u8, spki_sha256 (32), name_len u8, name, template
-/// (32), template_len u16, template bytes, url_len u16, url, query` (the query's bytes are the
-/// rest: `pqtlsn_sol_extract::Query`).
+/// [`CREATE_REQUEST`] data after the tag: `nonce u64, prover_fee u64, seat_fee u64,
+/// deadline_slot u64, claim_window u64, mode u8, shape u8, disclosure u8, fact_policy (34), prover
+/// (32), spki_sha256 (32), name_len u8, name, template (32), template_len u16, template bytes,
+/// url_len u16, url, query` (the query's bytes are the rest: `pqtlsn_sol_extract::Query`).
 ///
-/// In [`crate::account::request::MODE_SELF`] the prover fee, the bond and the claim window are
+/// In [`crate::account::request::MODE_SELF`] the prover fee, the prover and the claim window are
 /// zero (the requester is its own prover) and the template's bytes may be left out; in
-/// [`crate::account::request::MODE_POOL`] the claim window is positive and the template's bytes
-/// are given. When given, the program recomputes [`crate::digest::template_digest`] from them and
-/// refuses a `template` that differs.
+/// [`crate::account::request::MODE_POOL`] the claim window is positive, the template's bytes are
+/// given and the shape is [`crate::account::request::SHAPE_JOINT`]. When given, the program
+/// recomputes [`crate::digest::template_digest`] from them and refuses a `template` that differs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CreateRequest<'a> {
     pub nonce: u64,
     pub prover_fee: u64,
     pub seat_fee: u64,
-    pub bond: u64,
     pub deadline_slot: u64,
     pub claim_window: u64,
     pub mode: u8,
@@ -146,6 +151,9 @@ pub struct CreateRequest<'a> {
     pub shape: u8,
     pub disclosure: u8,
     pub fact_policy: [u8; crate::account::request::FACT_POLICY_LEN],
+    /// In a pool request the only key that may claim it, or zero for any
+    /// ([`crate::account::request::PROVER`]).
+    pub prover: [u8; 32],
     /// The server: its DNS name and the SHA-256 of the key its certificate must certify; the
     /// program pins [`crate::digest::server_id`] of the two.
     pub spki_sha256: [u8; 32],
@@ -160,10 +168,11 @@ impl<'a> CreateRequest<'a> {
     /// Bytes [`Self::encode`] writes, the tag included.
     #[must_use]
     pub const fn len(&self) -> usize {
-        1 + 6 * 8
+        1 + 5 * 8
             + 1
             + 2
             + crate::account::request::FACT_POLICY_LEN
+            + 32
             + 32
             + 1
             + self.server_name.len()
@@ -187,11 +196,12 @@ impl<'a> CreateRequest<'a> {
     pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
         let mut at = 0;
         put(out, &mut at, &[CREATE_REQUEST])?;
-        for v in [self.nonce, self.prover_fee, self.seat_fee, self.bond, self.deadline_slot, self.claim_window] {
+        for v in [self.nonce, self.prover_fee, self.seat_fee, self.deadline_slot, self.claim_window] {
             put(out, &mut at, &v.to_le_bytes())?;
         }
         put(out, &mut at, &[self.mode, self.shape, self.disclosure])?;
         put(out, &mut at, &self.fact_policy)?;
+        put(out, &mut at, &self.prover)?;
         put(out, &mut at, &self.spki_sha256)?;
         put(out, &mut at, &[u8::try_from(self.server_name.len()).ok()?])?;
         put(out, &mut at, self.server_name)?;
@@ -213,7 +223,7 @@ impl<'a> CreateRequest<'a> {
             at += n;
             Some(s)
         };
-        let mut u64s = [0u64; 6];
+        let mut u64s = [0u64; 5];
         for v in &mut u64s {
             *v = u64::from_le_bytes(take(8)?.try_into().ok()?);
         }
@@ -221,6 +231,7 @@ impl<'a> CreateRequest<'a> {
         let shape = take(1)?[0];
         let disclosure = take(1)?[0];
         let fact_policy = take(crate::account::request::FACT_POLICY_LEN)?.try_into().ok()?;
+        let prover = take(32)?.try_into().ok()?;
         let spki_sha256 = take(32)?.try_into().ok()?;
         let n = usize::from(take(1)?[0]);
         let server_name = take(n)?;
@@ -230,18 +241,18 @@ impl<'a> CreateRequest<'a> {
         let n = usize::from(u16::from_le_bytes(take(2)?.try_into().ok()?));
         let url = take(n)?;
         let query = d.get(at..)?;
-        let [nonce, prover_fee, seat_fee, bond, deadline_slot, claim_window] = u64s;
+        let [nonce, prover_fee, seat_fee, deadline_slot, claim_window] = u64s;
         Some(Self {
             nonce,
             prover_fee,
             seat_fee,
-            bond,
             deadline_slot,
             claim_window,
             mode,
             shape,
             disclosure,
             fact_policy,
+            prover,
             spki_sha256,
             server_name,
             template,
@@ -252,16 +263,26 @@ impl<'a> CreateRequest<'a> {
     }
 }
 
-/// [`COMMIT`] data: `1 + STATEMENT_LEN + 4 + 32 + 32` bytes: the statement, the buffer's length,
-/// and the prover's pad with the salt that open the statement's pad commitment.
-pub const COMMIT_LEN: usize = 1 + STATEMENT_LEN + 4 + 64;
+/// [`COMMIT`] data: `1 + STATEMENT_LEN + 4` bytes: the statement and the buffer's length.
+pub const COMMIT_LEN: usize = 1 + STATEMENT_LEN + 4;
 
 #[must_use]
-pub fn commit(out: &mut [u8], statement: &[u8; STATEMENT_LEN], buffer_len: u32, pad: &[u8; 32], salt: &[u8; 32]) -> Option<usize> {
+pub fn commit(out: &mut [u8], statement: &[u8; STATEMENT_LEN], buffer_len: u32) -> Option<usize> {
     let mut at = 0;
     put(out, &mut at, &[COMMIT])?;
     put(out, &mut at, statement)?;
     put(out, &mut at, &buffer_len.to_le_bytes())?;
+    Some(at)
+}
+
+/// [`SEAL`] data: `1 + 32 + 32` bytes: the prover's pad and the salt that open the statement's
+/// pad commitment.
+pub const SEAL_LEN: usize = 1 + 64;
+
+#[must_use]
+pub fn seal(out: &mut [u8], pad: &[u8; 32], salt: &[u8; 32]) -> Option<usize> {
+    let mut at = 0;
+    put(out, &mut at, &[SEAL])?;
     put(out, &mut at, pad)?;
     put(out, &mut at, salt)?;
     Some(at)
@@ -300,13 +321,13 @@ mod tests {
             nonce: 1,
             prover_fee: 2,
             seat_fee: 3,
-            bond: 4,
             deadline_slot: 5,
             claim_window: 6,
             mode: crate::account::request::MODE_POOL,
             shape: crate::account::request::SHAPE_JOINT,
             disclosure: crate::account::request::DISCLOSE_FULL,
             fact_policy: [3; 34],
+            prover: [4; 32],
             spki_sha256: [8; 32],
             server_name: b"api.example.com",
             template: [9; 32],

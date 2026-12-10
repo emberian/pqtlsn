@@ -39,8 +39,6 @@ fn template() -> [u8; 32] {
 
 const PROVER_FEE: u64 = 1_000_000;
 const SEAT_FEE: u64 = 100_000;
-/// The seat fee, as the design's default bond.
-const BOND: u64 = SEAT_FEE;
 /// What a pool request escrows at creation: the prover fee and the seat fee.
 const ESCROWED: u64 = PROVER_FEE + SEAT_FEE;
 const DEADLINE_IN: u64 = 2_000;
@@ -274,13 +272,13 @@ impl World {
             nonce,
             prover_fee: PROVER_FEE,
             seat_fee: SEAT_FEE,
-            bond: BOND,
             deadline_slot: self.now().0 + deadline_in,
             claim_window,
             mode: rq::MODE_POOL,
             shape: pqtlsn_sol_wire::account::request::SHAPE_JOINT,
             disclosure: pqtlsn_sol_wire::account::request::DISCLOSE_FULL,
             fact_policy: [0; pqtlsn_sol_wire::account::request::FACT_POLICY_LEN],
+            prover: [0; 32],
             spki_sha256: SPKI,
             server_name: SERVER_NAME,
             template: template(),
@@ -309,17 +307,16 @@ impl World {
         let (q, tpl) = (query.encode(), template_bytes());
         let req = self.create(&self.pool_terms(nonce, &q, &tpl, deadline_in, claim_window)).unwrap();
         let p = self.prover.insecure_clone();
-        self.send("claim", &[self.ix.claim(p.pubkey(), req, self.prover_token)], &[&p]).unwrap();
+        self.send("claim", &[self.ix.claim(p.pubkey(), req)], &[&p]).unwrap();
         req
     }
 
-    /// A request whose requester is its own prover (mode A): no prover fee, bond or claim window,
+    /// A request whose requester is its own prover (mode A): no prover fee or claim window,
     /// and here no template bytes, only the digest.
     fn create_self(&mut self, nonce: u64, query: &Query) -> Result<Address, String> {
         let q = query.encode();
         let terms = pqtlsn_sol_wire::ix::CreateRequest {
             prover_fee: 0,
-            bond: 0,
             claim_window: 0,
             mode: rq::MODE_SELF,
             shape: pqtlsn_sol_wire::account::request::SHAPE_JOINT,
@@ -348,15 +345,15 @@ impl World {
         self.commit_by(req, s, &p)
     }
 
-    /// Commit (the statement, the pad, a buffer of the response's length), upload the response
-    /// into the buffer and seal it (design D11).
+    /// Commit (the statement, a buffer of the response's length), upload the response into the
+    /// buffer and seal it with the pad (design D11).
     fn commit_by(&mut self, req: Address, s: &canned::Session, p: &Keypair) -> Result<u64, String> {
         let buf = s.buffer();
-        let ix = self.ix.commit(p.pubkey(), req, self.seat, &s.statement.to_bytes(), buf.len() as u32, &s.pad, &s.salt);
+        let ix = self.ix.commit(p.pubkey(), req, self.seat, &s.statement.to_bytes(), buf.len() as u32);
         let create = self.create_buffer(req, buf.len(), p);
         let cu = self.send("commit", &[create, ix], &[p])?;
         self.upload(req, &buf, p)?;
-        self.seal(req, p)?;
+        self.seal(req, s, p)?;
         Ok(cu)
     }
 
@@ -382,8 +379,9 @@ impl World {
         Ok(n)
     }
 
-    fn seal(&mut self, req: Address, p: &Keypair) -> Result<u64, String> {
-        let ix = self.ix.seal(p.pubkey(), req);
+    /// Seal `req`'s buffer as `p` with `s`'s pad and salt.
+    fn seal(&mut self, req: Address, s: &canned::Session, p: &Keypair) -> Result<u64, String> {
+        let ix = self.ix.seal(p.pubkey(), req, &s.pad, &s.salt);
         self.send("seal", &[ix], &[p])
     }
 
@@ -545,6 +543,7 @@ fn end_to_end_fulfils_settles_and_measures() {
         let a = pqtlsn_sol_wire::account::answer(&d).unwrap();
         assert_eq!(a.value, b"0.0421");
         assert_eq!(a.server_id, w.server_id);
+        assert_eq!(a.mode, rq::MODE_POOL, "a pool request, proved by a prover that claimed it");
         assert_eq!(a.date_unix, 1_796_799_600);
         let (n, cu, _) = w.meter.total("open");
         let (n_w, cu_w, b_w) = w.meter.total("write");
@@ -556,14 +555,14 @@ fn end_to_end_fulfils_settles_and_measures() {
             resp.len(), body.len(), spec_records(&spec), cu_c, b_c, n_w, cu_w, b_w, cu_s, cu_rel, b_rel, n, cu, cu as f64 / resp.len() as f64
         ));
         // Design row 3: settlement, at once (the seat's release concluded the request), pays exactly
-        // the prover fee (and the bond back) to the prover and the seat fee to the seat's owner;
+        // the prover fee to the prover and the seat fee to the seat's owner;
         // nothing else moves.
         let (bp, br, bs) = (w.balance(&w.prover_token), w.balance(&w.requester_token), w.earned());
         w.meter = Meter::default();
         w.settle(req).unwrap();
         let (_, cu_settle, b_settle) = w.meter.total("settle");
         report.push(format!("  settle {cu_settle} CU ({b_settle} B)"));
-        assert_eq!(w.balance(&w.prover_token) - bp, PROVER_FEE + BOND);
+        assert_eq!(w.balance(&w.prover_token) - bp, PROVER_FEE);
         assert_eq!(w.balance(&w.requester_token), br);
         assert_eq!(w.earned() - bs, SEAT_FEE);
         assert_eq!(w.balance(&w.ix.pdas.escrow(&req)), 0);
@@ -718,21 +717,21 @@ fn the_upload_is_the_commitment_sealed_once_whole_and_opened_by_anyone() {
     assert!(s.records.len() >= 2);
     let p = w.prover.insecure_clone();
     let buf = s.buffer();
-    let ix = w.ix.commit(p.pubkey(), req, w.seat, &s.statement.to_bytes(), buf.len() as u32, &s.pad, &s.salt);
+    let ix = w.ix.commit(p.pubkey(), req, w.seat, &s.statement.to_bytes(), buf.len() as u32);
     let create = w.create_buffer(req, buf.len(), &p);
     w.send("commit", &[create, ix], &[&p]).unwrap();
     assert_eq!(w.state(&req), rq::CLAIMED, "committed to a statement, not yet sealed");
     let mut bad = buf.clone();
     bad[s.records[0].len() + 2] = 0x01;
     w.upload(req, &bad, &p).unwrap();
-    assert!(w.seal(req, &p).is_err(), "a second record header 17 03 01");
+    assert!(w.seal(req, &s, &p).is_err(), "a second record header 17 03 01");
     assert!(w.release(req, &s, 3).is_err(), "a release before the seal");
     let stranger = Keypair::new();
     w.svm.airdrop(&stranger.pubkey(), 1_000_000_000).unwrap();
     assert!(w.send("write", &[w.ix.write(stranger.pubkey(), req, 0, &buf[..10])], &[&stranger]).is_err(), "not the submitter");
     assert!(w.send("write", &[w.ix.write(p.pubkey(), req, buf.len() as u32 - 4, &buf[..10])], &[&p]).is_err(), "past the buffer's end");
     w.upload(req, &buf, &p).unwrap();
-    w.seal(req, &p).unwrap();
+    w.seal(req, &s, &p).unwrap();
     assert_eq!(w.state(&req), rq::COMMITTED);
     let d = w.data(&req);
     assert_eq!(
@@ -742,7 +741,7 @@ fn the_upload_is_the_commitment_sealed_once_whole_and_opened_by_anyone() {
     );
     assert_eq!(u32::from_le_bytes(d[rq::N_RECORDS..rq::N_RECORDS + 4].try_into().unwrap()) as usize, s.records.len());
     assert!(w.send("write", &[w.ix.write(p.pubkey(), req, 0, &bad[..10])], &[&p]).is_err(), "a write after the seal");
-    assert!(w.seal(req, &p).is_err(), "sealed once");
+    assert!(w.seal(req, &s, &p).is_err(), "sealed once");
     assert!(w.send("open", &[w.ix.open(w.payer.pubkey(), req, w.buffer_of(req), OPEN_BUDGET)], &[]).is_err(), "nothing opens before the secret");
     w.release(req, &s, 3).unwrap();
     assert_eq!(w.state(&req), rq::RELEASED);
@@ -762,7 +761,7 @@ fn the_upload_is_the_commitment_sealed_once_whole_and_opened_by_anyone() {
     assert!(w.send("close_buffer", &[w.ix.close_buffer(req, p.pubkey())], &[]).is_err(), "before settlement");
     let (bp, bs) = (w.balance(&w.prover_token), w.balance(&w.opener_token));
     w.settle_late(req).unwrap();
-    assert_eq!(w.balance(&w.prover_token) - bp, PROVER_FEE + BOND, "the fee is the prover's");
+    assert_eq!(w.balance(&w.prover_token) - bp, PROVER_FEE, "the fee is the prover's");
     assert_eq!(w.balance(&w.opener_token), bs, "the stranger's transactions earn nothing");
     let r = w.requester.insecure_clone();
     let close = |w: &mut World| w.send("close_request", &[w.ix.close_request(r.pubkey(), req, w.requester_token, w.payer.pubkey())], &[&r]);
@@ -777,10 +776,10 @@ fn the_upload_is_the_commitment_sealed_once_whole_and_opened_by_anyone() {
 
 /// Design row 4 (§2.4 NO_ANSWER): committed records that carry no HTTP response (a record with a
 /// flipped tag bit, a fatal alert, a body that stops short) cannot be told on-chain from an
-/// on-path party's doing, so they are nobody's fault: the bond goes back to the prover, the prover
-/// fee back to the requester, and the seat, which released, is paid its fee.
+/// on-path party's doing, so they are nobody's fault: the prover fee goes back to the requester,
+/// and the seat, which released, is paid its fee.
 #[test]
-fn records_with_no_http_response_settle_as_no_answer_with_the_bond_returned() {
+fn records_with_no_http_response_settle_as_no_answer() {
     let mut w = World::new();
     let mut spec = canned::Spec::new(&http(&body_of(600)));
     spec.record_size = 200;
@@ -811,14 +810,14 @@ fn records_with_no_http_response_settle_as_no_answer_with_the_bond_returned() {
         assert_eq!(u32::from_le_bytes(d[rq::RESULT_CODE..rq::RESULT_CODE + 4].try_into().unwrap()), code, "{what}");
         let (bp, br, e0) = (w.balance(&w.prover_token), w.balance(&w.requester_token), w.earned());
         w.settle_late(req).unwrap();
-        assert_eq!(w.balance(&w.prover_token) - bp, BOND, "{what}: the bond back, no prover fee");
+        assert_eq!(w.balance(&w.prover_token), bp, "{what}: no prover fee");
         assert_eq!(w.balance(&w.requester_token) - br, PROVER_FEE, "{what}: the prover fee back");
         assert_eq!(w.earned() - e0, SEAT_FEE, "{what}: a seat that released is paid");
     }
 }
 
 /// Every way a whole HTTP response can fail the query (the server answered the question as the
-/// requester posed it) pays the prover and returns its bond.
+/// requester posed it) pays the prover.
 #[test]
 fn every_server_outcome_pays_the_prover() {
     let mut w = World::new();
@@ -841,15 +840,25 @@ fn every_server_outcome_pays_the_prover() {
         let d = w.data(&req);
         assert_eq!(d[rq::STATE], rq::UNANSWERED, "{name}");
         assert_eq!(u32::from_le_bytes(d[rq::RESULT_CODE..rq::RESULT_CODE + 4].try_into().unwrap()), code, "{name}");
+        // R4: only a dated 200 with the value absent, null or of another type is a negative; the
+        // rows of an unanswered request are never answers.
+        use pqtlsn_sol_wire::account::{negative, result, NegativeKind};
+        let want = match code {
+            48 => Some(NegativeKind::Absent),
+            46 => Some(NegativeKind::OtherType),
+            _ => None,
+        };
+        assert_eq!(negative(&d).map(|n| (n.kind, n.query, n.date_unix)), want.map(|k| (k, 0, 1_796_799_600)), "{name}");
+        assert_eq!(result(&d, 0), None, "{name}: no result read from an UNANSWERED request");
         let (bp, br) = (w.balance(&w.prover_token), w.balance(&w.requester_token));
         w.settle_late(req).unwrap();
-        assert_eq!((w.balance(&w.prover_token) - bp, w.balance(&w.requester_token) - br), (PROVER_FEE + BOND, 0), "{name}");
+        assert_eq!((w.balance(&w.prover_token) - bp, w.balance(&w.requester_token) - br), (PROVER_FEE, 0), "{name}");
     }
 }
 
 /// Design row 4 (§2.3 step 8): a claim that lapses with no commitment reopens the request before
-/// its deadline, the bond back to the prover, and a second prover fulfils it. Past the deadline an
-/// uncommitted request expires and every amount goes back to whoever posted it.
+/// its deadline, and a second prover fulfils it. Past the deadline an uncommitted request expires
+/// and every amount goes back to whoever posted it.
 #[test]
 fn a_lapsed_claim_reopens_the_request_and_a_second_prover_fulfils_it() {
     let mut w = World::new();
@@ -865,13 +874,13 @@ fn a_lapsed_claim_reopens_the_request_and_a_second_prover_fulfils_it() {
     let d = w.data(&req);
     assert_eq!((d[rq::STATE], d[rq::SETTLED]), (rq::OPEN, 0), "reopened, not settled");
     assert_eq!(d[rq::SUBMITTER..rq::SUBMITTER + 32], [0; 32]);
-    assert_eq!((w.balance(&w.prover_token) - bp, w.balance(&w.requester_token) - br), (BOND, 0), "the bond back, nothing else moved");
+    assert_eq!((w.balance(&w.prover_token) - bp, w.balance(&w.requester_token) - br), (0, 0), "nothing moved");
     assert_eq!(w.balance(&w.ix.pdas.escrow(&req)), ESCROWED);
     // A second prover claims and fulfils.
     let second = Keypair::new();
     w.svm.airdrop(&second.pubkey(), 1_000_000_000).unwrap();
-    let second_token = token_acct(&mut w.svm, &second.pubkey(), 10 * BOND);
-    w.send("claim", &[w.ix.claim(second.pubkey(), req, second_token)], &[&second]).unwrap();
+    let second_token = token_acct(&mut w.svm, &second.pubkey(), 0);
+    w.send("claim", &[w.ix.claim(second.pubkey(), req)], &[&second]).unwrap();
     w.svm.warp_to_slot(w.now().0 + 1);
     let mut ctx = w.context(req);
     ctx.submitter = second.pubkey().to_bytes();
@@ -884,7 +893,7 @@ fn a_lapsed_claim_reopens_the_request_and_a_second_prover_fulfils_it() {
     let b2 = w.balance(&second_token);
     let ix = w.ix.settle(req, w.seat, second_token, w.requester_token, w.seat_token);
     w.send("settle", &[ix], &[]).unwrap();
-    assert_eq!(w.balance(&second_token) - b2, PROVER_FEE + BOND, "the seat released: settled at once");
+    assert_eq!(w.balance(&second_token) - b2, PROVER_FEE, "the seat released: settled at once");
 
     // Claimed and lapsed past the deadline: expired, every amount back to whoever posted it.
     let req = w.create_request_with(62, &price_query(), 50, 10);
@@ -894,7 +903,7 @@ fn a_lapsed_claim_reopens_the_request_and_a_second_prover_fulfils_it() {
     let d = w.data(&req);
     assert_eq!(d[rq::STATE], rq::EXPIRED);
     assert_eq!(d[rq::RESULT_CODE..rq::RESULT_CODE + 4], rq::EXPIRED_UNCOMMITTED.to_le_bytes());
-    assert_eq!((w.balance(&w.prover_token) - bp, w.balance(&w.requester_token) - br), (BOND, ESCROWED));
+    assert_eq!((w.balance(&w.prover_token) - bp, w.balance(&w.requester_token) - br), (0, ESCROWED));
 }
 
 /// Design row 3 (D1, D2): fees are the amounts the request names, escrowed at creation, and the
@@ -907,12 +916,12 @@ fn fees_are_the_requests_amounts_and_the_server_id_is_computed() {
     let req = w.create_request(15, &price_query());
     let escrow = w.ix.pdas.escrow(&req);
     assert_eq!(br - w.balance(&w.requester_token), ESCROWED, "the prover fee and a seat fee per seat");
-    assert_eq!(w.balance(&escrow), ESCROWED + BOND, "and the bond once claimed");
+    assert_eq!(w.balance(&escrow), ESCROWED, "and nothing more once claimed");
     let d = w.data(&req);
     assert_eq!(d[rq::SERVER_ID..rq::SERVER_ID + 32], digest::server_id(&Keccak256, SERVER_NAME, &SPKI).unwrap());
     assert_eq!(d[rq::SPKI_SHA256..rq::SPKI_SHA256 + 32], SPKI);
     let at = |o: usize| u64::from_le_bytes(d[o..o + 8].try_into().unwrap());
-    assert_eq!((at(rq::PROVER_FEE), at(rq::SEAT_FEE), at(rq::BOND)), (PROVER_FEE, SEAT_FEE, BOND));
+    assert_eq!((at(rq::PROVER_FEE), at(rq::SEAT_FEE)), (PROVER_FEE, SEAT_FEE));
     // A statement naming the server under another key (Keccak of the name and another SPKI) is
     // refused at commit.
     let sats = [0x15; 32];
@@ -925,13 +934,13 @@ fn fees_are_the_requests_amounts_and_the_server_id_is_computed() {
     // Every account of every instruction of the request's life is one of its parties', a PDA of
     // the request, the seat, the mint, a program or a sysvar.
     let ixs = [
-        w.ix.commit(w.prover.pubkey(), req, w.seat, &s.statement.to_bytes(), s.buffer().len() as u32, &s.pad, &s.salt),
+        w.ix.commit(w.prover.pubkey(), req, w.seat, &s.statement.to_bytes(), s.buffer().len() as u32),
         w.ix.write(w.prover.pubkey(), req, 0, &[0; 8]),
-        w.ix.seal(w.prover.pubkey(), req),
+        w.ix.seal(w.prover.pubkey(), req, &s.pad, &s.salt),
         w.ix.open(w.payer.pubkey(), req, w.ix.pdas.buffer(&w.prover.pubkey(), &req), 64),
         w.ix.close_buffer(req, w.prover.pubkey()),
         w.ix.settle(req, w.seat, w.prover_token, w.requester_token, w.seat_token),
-        w.ix.claim(w.prover.pubkey(), req, w.prover_token),
+        w.ix.claim(w.prover.pubkey(), req),
         w.ix.release(w.payer.pubkey(), req, w.seat, &[0; 32], &[0; 868]),
         w.ix.create_request(w.payer.pubkey(), w.requester.pubkey(), w.requester_token, w.seat, &w.pool_terms(15, &[], &[], 1, 1)),
     ];
@@ -960,7 +969,7 @@ fn fees_are_the_requests_amounts_and_the_server_id_is_computed() {
     w.open(req).unwrap();
     let (bp, br) = (w.balance(&w.prover_token), w.balance(&w.requester_token));
     w.settle(req).unwrap();
-    assert_eq!((w.balance(&w.prover_token) - bp, w.balance(&w.requester_token) - br), (PROVER_FEE + BOND, 0));
+    assert_eq!((w.balance(&w.prover_token) - bp, w.balance(&w.requester_token) - br), (PROVER_FEE, 0));
     assert_eq!(w.earned(), SEAT_FEE);
 }
 
@@ -1000,16 +1009,28 @@ fn commit_refusals() {
     // Junk commitment from a key other than the submitter.
     let other = Keypair::new();
     w.svm.airdrop(&other.pubkey(), 1_000_000_000).unwrap();
-    let ix = w.ix.commit(other.pubkey(), req, w.seat, &good.statement.to_bytes(), good.buffer().len() as u32, &good.pad, &good.salt);
+    let ix = w.ix.commit(other.pubkey(), req, w.seat, &good.statement.to_bytes(), good.buffer().len() as u32);
     assert!(w.send("commit", &[ix], &[&other]).is_err(), "non-submitter");
+    // The commitment carries no pad: the pad goes on-chain only at the seal, once `R` is fixed.
+    let p = w.prover.insecure_clone();
+    let buf = good.buffer();
+    let ix = w.ix.commit(p.pubkey(), req, w.seat, &good.statement.to_bytes(), buf.len() as u32);
+    let create = w.create_buffer(req, buf.len(), &p);
+    w.send("commit", &[create, ix], &[&p]).unwrap();
+    let d = w.data(&req);
+    assert_eq!(d[rq::PAD..rq::PAD + 32], [0; 32], "no pad before the seal");
+    assert_eq!(d[rq::PAD_COMMIT..rq::PAD_COMMIT + 32], good.statement.pad_commit, "the pad commitment, from the statement");
+    assert!(w.commit(req, &good).is_err(), "a second commitment under the authenticated engine is a reroll");
+    w.upload(req, &buf, &p).unwrap();
     // sol-review-3 H1: the pad and salt must open the statement's pad commitment.
     for (what, pad, salt) in [("another pad", [1; 32], good.salt), ("another salt", good.pad, [2; 32])] {
         let s = canned::Session { pad, salt, ..good.clone() };
-        let e = w.commit(req, &s).unwrap_err();
+        let e = w.seal(req, &s, &p).unwrap_err();
         assert!(e.contains("Custom(21)"), "{what}: {e}");
+        assert_eq!(w.state(&req), rq::CLAIMED, "{what}: not sealed");
     }
-    w.commit(req, &good).unwrap();
-    assert!(w.commit(req, &good).is_err(), "a second commitment under the authenticated engine is a reroll");
+    w.seal(req, &good, &p).unwrap();
+    assert_eq!(w.data(&req)[rq::PAD..rq::PAD + 32], good.pad, "the pad, at the seal");
     // The release: a masked secret that, xor the posted pad, is not the committed secret lands
     // nothing (the transaction fails whole: its leaf is not spent); the seat's true one releases;
     // nothing is taken after it.
@@ -1306,9 +1327,9 @@ fn committed_but_never_released_is_the_seats_silence_at_the_deadline() {
     assert_eq!(d[rq::STATE], rq::EXPIRED);
     assert_eq!(d[rq::RESULT_CODE..rq::RESULT_CODE + 4], rq::EXPIRED_SEAT_SILENT.to_le_bytes());
     assert!(w.last_logs.iter().any(|l| l.starts_with("Program data: ")), "the silent seat is logged");
-    // Committed in time, not released: the requester gets every fee back, the prover its bond,
-    // the seat nothing.
-    assert_eq!((w.balance(&w.requester_token) - br, w.balance(&w.prover_token) - bp), (ESCROWED, BOND));
+    // Committed in time, not released: the requester gets every fee back, the prover and the seat
+    // nothing.
+    assert_eq!((w.balance(&w.requester_token) - br, w.balance(&w.prover_token) - bp), (ESCROWED, 0));
 }
 
 /// sol-review F2 under design D11: a prover that has read the released answer and dislikes it
@@ -1332,7 +1353,7 @@ fn a_released_answer_cannot_be_withheld_anyone_opens_it() {
     assert_eq!(w.state(&req), rq::FULFILLED);
     let (br, bp) = (w.balance(&w.requester_token), w.balance(&w.prover_token));
     w.settle(req).unwrap();
-    assert_eq!((w.balance(&w.requester_token) - br, w.balance(&w.prover_token) - bp), (0, PROVER_FEE + BOND));
+    assert_eq!((w.balance(&w.requester_token) - br, w.balance(&w.prover_token) - bp), (0, PROVER_FEE));
     assert_eq!(w.earned(), SEAT_FEE);
 }
 
@@ -1353,7 +1374,7 @@ fn a_late_release_opens_after_the_deadline_and_pays() {
     assert_eq!(w.state(&req), rq::FULFILLED);
     let bp = w.balance(&w.prover_token);
     w.settle_late(req).unwrap();
-    assert_eq!(w.balance(&w.prover_token) - bp, PROVER_FEE + BOND);
+    assert_eq!(w.balance(&w.prover_token) - bp, PROVER_FEE);
 }
 
 /// The example consumer (sol-review F4): configured once by its upgrade authority, asked only by
@@ -1381,7 +1402,7 @@ fn consumer_program_asks_by_cpi_and_reads_the_answer_without_cpi() {
         d.extend(sol_program.as_ref());
         d.extend(600u32.to_le_bytes());
         d.extend(p.to_bytes());
-        for v in [PROVER_FEE, SEAT_FEE, BOND, 2_000, CLAIM_WINDOW] {
+        for v in [PROVER_FEE, SEAT_FEE, 2_000, CLAIM_WINDOW] {
             d.extend(v.to_le_bytes());
         }
         d.extend(set.to_bytes());
@@ -1454,7 +1475,7 @@ fn consumer_program_asks_by_cpi_and_reads_the_answer_without_cpi() {
     assert!(w.send("consumer_use", &[use_ix(nonce)], &[]).is_err(), "not fulfilled yet");
 
     let pr = w.prover.insecure_clone();
-    w.send("claim", &[w.ix.claim(pr.pubkey(), req, w.prover_token)], &[&pr]).unwrap();
+    w.send("claim", &[w.ix.claim(pr.pubkey(), req)], &[&pr]).unwrap();
     w.svm.warp_to_slot(w.now().0 + 1);
     let sats = [0x61; 32];
     let mut spec = canned::Spec::new(&http(&body_of(500)));
@@ -1526,8 +1547,9 @@ fn consumer_program_asks_by_cpi_and_reads_the_answer_without_cpi() {
     assert_eq!(w.lamports(&p) + tx_fee(1), before + rent, "the admin's rent is back");
 }
 
-/// A request is closed by its requester only, after settlement, and its rent goes to the account
-/// that paid it at creation, not to the requester (who may be a program that cannot spend it).
+/// A request is closed by its requester at once after settlement (anyone else only after
+/// `CLOSE_GRACE`), and its rent goes to the account that paid it at creation, not to the
+/// requester (who may be a program that cannot spend it).
 #[test]
 fn a_request_closes_after_settlement_and_its_rent_goes_to_its_payer() {
     let mut w = World::new();
@@ -1542,7 +1564,8 @@ fn a_request_closes_after_settlement_and_its_rent_goes_to_its_payer() {
     assert!(close(&mut w, r.pubkey()).is_err(), "the rent is not the requester's");
     let stranger = Keypair::new();
     w.svm.airdrop(&stranger.pubkey(), 1_000_000_000).unwrap();
-    assert!(w.send("close", &[w.ix.close_request(stranger.pubkey(), req, rt, payer)], &[&stranger]).is_err(), "only the requester closes");
+    let e = w.send("close", &[w.ix.close_request(stranger.pubkey(), req, rt, payer)], &[&stranger]).unwrap_err();
+    assert!(e.contains("Custom(13)"), "a stranger, inside the close grace: {e}");
     let rent = w.lamports(&req) + w.lamports(&w.ix.pdas.escrow(&req));
     let before = w.lamports(&payer);
     close(&mut w, payer).unwrap();
@@ -1581,7 +1604,7 @@ fn a_seat_closes_when_unused_and_returns_its_rent() {
 }
 
 /// Design row 5 (mode A, D4): a requester that is its own prover creates its request claimed by
-/// itself, with no prover fee, bond or claim window. Nobody claims it, only it commits, and
+/// itself, with no prover fee, named prover or claim window. Nobody claims it, only it commits, and
 /// settlement pays the seat and nothing else.
 #[test]
 fn a_self_proving_request_commits_without_a_claim_and_pays_only_the_seat() {
@@ -1590,12 +1613,11 @@ fn a_self_proving_request_commits_without_a_claim_and_pays_only_the_seat() {
     // Terms that do not fit the mode are refused.
     for (what, f) in [
         ("a prover fee", &(|t: &mut pqtlsn_sol_wire::ix::CreateRequest| t.prover_fee = 1) as &dyn Fn(&mut pqtlsn_sol_wire::ix::CreateRequest)),
-        ("a bond", &|t| t.bond = 1),
+        ("a named prover", &|t| t.prover = [7; 32]),
         ("a claim window", &|t| t.claim_window = 1),
     ] {
         let mut t = pqtlsn_sol_wire::ix::CreateRequest {
             prover_fee: 0,
-            bond: 0,
             claim_window: 0,
             mode: rq::MODE_SELF,
             shape: pqtlsn_sol_wire::account::request::SHAPE_JOINT,
@@ -1615,7 +1637,7 @@ fn a_self_proving_request_commits_without_a_claim_and_pays_only_the_seat() {
     assert_eq!(d[rq::SUBMITTER..rq::SUBMITTER + 32], w.requester.pubkey().to_bytes());
     assert_eq!(rq::template_bytes(&d), Some(&[][..]), "mode A may keep its template to itself");
     let p = w.prover.insecure_clone();
-    assert!(w.send("claim", &[w.ix.claim(p.pubkey(), req, w.prover_token)], &[&p]).is_err(), "a claim on it");
+    assert!(w.send("claim", &[w.ix.claim(p.pubkey(), req)], &[&p]).is_err(), "a claim on it");
     let sats = [0x64; 32];
     let records = canned::records(&canned::Spec::new(&http("{\"data\":{\"price\":5}}")), &sats);
     // Another key's session and commitment: refused.
@@ -1732,21 +1754,21 @@ fn a_buffer_made_for_one_request_cannot_be_claimed_by_another() {
     let theirs = w.create_self(302, &price_query()).unwrap();
     let ctx = canned::Context { submitter: attacker.pubkey().to_bytes(), ..w.context(theirs) };
     let sa = canned::session(&ctx, [0x32; 32], [0x32; 32], canned::records(&spec, &[0x32; 32]));
-    let mut ix = w.ix.commit(attacker.pubkey(), theirs, w.seat, &sa.statement.to_bytes(), buf.len() as u32, &sa.pad, &sa.salt);
+    let mut ix = w.ix.commit(attacker.pubkey(), theirs, w.seat, &sa.statement.to_bytes(), buf.len() as u32);
     ix.accounts[3].pubkey = victims_buffer;
     assert!(w.send("commit_foreign_buffer", &[ix], &[&attacker]).is_err(), "another request's buffer");
     assert_eq!(w.data(&victims_buffer)[..32], [0u8; 32]);
     // The victim commits with it, uploads and seals.
-    let ix = w.ix.commit(p.pubkey(), victim, w.seat, &s.statement.to_bytes(), buf.len() as u32, &s.pad, &s.salt);
+    let ix = w.ix.commit(p.pubkey(), victim, w.seat, &s.statement.to_bytes(), buf.len() as u32);
     w.send("commit", &[ix], &[&p]).unwrap();
     w.upload(victim, &buf, &p).unwrap();
-    w.seal(victim, &p).unwrap();
+    w.seal(victim, &s, &p).unwrap();
     assert_eq!(w.buffer_of(victim), victims_buffer);
 }
 
 /// The outcome table's "pool claim lapsed, nothing sealed": a prover that commits and starts an
 /// upload but does not seal within its claim window reopens the request like one that never
-/// committed (the bond back, the request OPEN again with no buffer), its partial buffer's rent
+/// committed (the request OPEN again with no buffer), its partial buffer's rent
 /// goes back to it (anyone closes the orphan), and a second prover fulfils the request.
 #[test]
 fn a_claim_that_lapses_unsealed_reopens_and_its_buffer_goes_back() {
@@ -1757,14 +1779,14 @@ fn a_claim_that_lapses_unsealed_reopens_and_its_buffer_goes_back() {
     let s = canned::session(&w.context(req), sats, [70; 32], records.clone());
     let p = w.prover.insecure_clone();
     let buf = s.buffer();
-    let ix = w.ix.commit(p.pubkey(), req, w.seat, &s.statement.to_bytes(), buf.len() as u32, &s.pad, &s.salt);
+    let ix = w.ix.commit(p.pubkey(), req, w.seat, &s.statement.to_bytes(), buf.len() as u32);
     let create = w.create_buffer(req, buf.len(), &p);
     w.send("commit", &[create, ix], &[&p]).unwrap();
     w.send_paid("write", &[w.ix.write(p.pubkey(), req, 0, &buf[..22])], &p, &[]).unwrap();
     let orphan = w.buffer_of(req);
     assert!(w.settle(req).is_err(), "inside the window");
     w.svm.warp_to_slot(w.now().0 + CLAIM_WINDOW + 1);
-    assert!(w.seal(req, &p).is_err(), "seal after the window");
+    assert!(w.seal(req, &s, &p).is_err(), "seal after the window");
     let bp = w.balance(&w.prover_token);
     w.settle(req).unwrap();
     let d = w.data(&req);
@@ -1773,7 +1795,8 @@ fn a_claim_that_lapses_unsealed_reopens_and_its_buffer_goes_back() {
     assert_eq!(d[rq::BUFFER..rq::BUFFER + 32], [0; 32]);
     assert_eq!(w.u32_at(&req, rq::BUFFER_LEN), 0);
     assert_eq!(d[rq::STATEMENT_DIGEST..rq::STATEMENT_DIGEST + 32], [0; 32]);
-    assert_eq!(w.balance(&w.prover_token) - bp, BOND, "the bond back");
+    assert_eq!(w.balance(&w.prover_token), bp, "nothing moved");
+    assert_eq!(d[rq::PAD_COMMIT..rq::PAD_COMMIT + 32], [0; 32], "the next claimant commits afresh");
     // The orphaned buffer: to its creator only, closed by anyone, at once.
     let stranger = Keypair::new();
     assert!(w.send("close_orphan_to_stranger", &[w.ix.close_buffer_to(req, orphan, stranger.pubkey())], &[]).is_err());
@@ -1782,7 +1805,7 @@ fn a_claim_that_lapses_unsealed_reopens_and_its_buffer_goes_back() {
     assert_eq!(w.lamports(&orphan), 0);
     assert_eq!(w.lamports(&p.pubkey()), before + rent);
     // The same prover claims again and fulfils, its buffer at the same address made anew.
-    w.send("claim", &[w.ix.claim(p.pubkey(), req, w.prover_token)], &[&p]).unwrap();
+    w.send("claim", &[w.ix.claim(p.pubkey(), req)], &[&p]).unwrap();
     w.svm.warp_to_slot(w.now().0 + 1);
     let s2 = canned::session(&w.context(req), sats, [71; 32], records);
     w.commit(req, &s2).unwrap();
@@ -1797,7 +1820,7 @@ fn create_multi(w: &mut World, nonce: u64, queries: &[Query]) -> Result<Address,
     let tpl = template_bytes();
     let req = w.create(&w.pool_terms(nonce, &qs, &tpl, DEADLINE_IN, CLAIM_WINDOW))?;
     let p = w.prover.insecure_clone();
-    w.send("claim", &[w.ix.claim(p.pubkey(), req, w.prover_token)], &[&p]).unwrap();
+    w.send("claim", &[w.ix.claim(p.pubkey(), req)], &[&p]).unwrap();
     Ok(req)
 }
 
@@ -1837,13 +1860,10 @@ fn up_to_eight_queries_and_the_date_of_an_unanswered_one() {
     assert_eq!(u32::from_le_bytes(d[rq::RESULT_CODE..rq::RESULT_CODE + 4].try_into().unwrap()), 48, "target not found");
     assert_eq!(u64::from_le_bytes(d[rq::RESULT_DATE..rq::RESULT_DATE + 8].try_into().unwrap()), date, "the Date of an unanswered request");
     assert!(answer(&d).is_none(), "not every query matched");
-    let r0 = result(&d, 0).unwrap();
-    assert_eq!((r0.code, r0.kind, r0.value), (0, TYPE_NUMBER, &b"0.0421"[..]));
-    let r1 = result(&d, 1).unwrap();
-    assert_eq!((r1.code, r1.kind, r1.value), (0, pqtlsn_sol_extract::TYPE_STRING, &b"DREGG"[..]));
-    let r2 = result(&d, 2).unwrap();
-    assert_eq!((r2.code, r2.value), (48, &b""[..]));
-    assert!(result(&d, 3).is_none());
+    // The matched rows of an UNANSWERED request are not values; the negative is query 2's.
+    assert!((0..3).all(|k| result(&d, k).is_none()), "no result read from an UNANSWERED request");
+    let n = pqtlsn_sol_wire::account::negative(&d).unwrap();
+    assert_eq!((n.query, n.kind, n.date_unix), (2, pqtlsn_sol_wire::account::NegativeKind::Absent, date));
 
     // Eight that all match: FULFILLED, every value set, `answer` reads query 0.
     let eight = [price, symbol, price, symbol, price, symbol, price, symbol];
@@ -1912,14 +1932,34 @@ fn opening_eight_queries_fits_each_transaction_and_is_measured() {
     eprintln!("{}", rows.join("\n"));
 }
 
-/// A pool request with the given policy, claimed by the world's prover.
+/// A request with the given policy that the world's prover commits: a pool request it claimed
+/// under the joint shape, and under a tail shape (mode A only) a self-proving request of its own.
 fn create_with_policy(w: &mut World, nonce: u64, shape: u8, disclosure: u8, fact_policy: [u8; 34]) -> Result<Address, String> {
-    let (q, tpl) = (price_query().encode(), template_bytes());
-    let terms = pqtlsn_sol_wire::ix::CreateRequest { shape, disclosure, fact_policy, ..w.pool_terms(nonce, &q, &tpl, DEADLINE_IN, CLAIM_WINDOW) };
-    let req = w.create(&terms)?;
+    create_with_queries(w, nonce, shape, disclosure, fact_policy, &price_query().encode())
+}
+
+/// [`create_with_policy`] with the given queries (their encodings, concatenated).
+fn create_with_queries(w: &mut World, nonce: u64, shape: u8, disclosure: u8, fact_policy: [u8; 34], q: &[u8]) -> Result<Address, String> {
+    let tpl = template_bytes();
     let p = w.prover.insecure_clone();
-    w.send("claim", &[w.ix.claim(p.pubkey(), req, w.prover_token)], &[&p]).unwrap();
-    Ok(req)
+    if shape == rq::SHAPE_JOINT {
+        let terms = pqtlsn_sol_wire::ix::CreateRequest { shape, disclosure, fact_policy, ..w.pool_terms(nonce, q, &tpl, DEADLINE_IN, CLAIM_WINDOW) };
+        let req = w.create(&terms)?;
+        w.send("claim", &[w.ix.claim(p.pubkey(), req)], &[&p]).unwrap();
+        return Ok(req);
+    }
+    let terms = pqtlsn_sol_wire::ix::CreateRequest {
+        prover_fee: 0,
+        claim_window: 0,
+        mode: rq::MODE_SELF,
+        shape,
+        disclosure,
+        fact_policy,
+        ..w.pool_terms(nonce, q, &tpl, DEADLINE_IN, 0)
+    };
+    let ix = w.ix.create_request(w.payer.pubkey(), p.pubkey(), w.prover_token, w.seat, &terms);
+    w.send("create_request", &[ix], &[&p])?;
+    Ok(w.ix.pdas.request(&p.pubkey(), nonce))
 }
 
 /// Item 3: the request's policy (how it is sent, what is disclosed) is fixed at creation, read
@@ -1968,6 +2008,7 @@ fn the_request_policy_is_fixed_at_creation_and_checked_at_commit() {
     let d = w.data(&req);
     let a = pqtlsn_sol_wire::account::answer(&d).unwrap();
     assert_eq!((a.shape, a.disclosure, a.fact_policy), (rq::SHAPE_PROVER_TAIL, rq::DISCLOSE_FULL, [0; 34]));
+    assert_eq!(a.mode, rq::MODE_SELF, "a tail is mode A's");
 
     // A fact: asymmetric, one seat. A statement naming three seats does not commit; one seat
     // does, and its secret is never taken.
@@ -1981,9 +2022,14 @@ fn the_request_policy_is_fixed_at_creation_and_checked_at_commit() {
     let req = create_with_policy(&mut w, 161, rq::SHAPE_JOINT, rq::DISCLOSE_FACT, fact).unwrap();
     let mut s = canned::session(&w.context(req), sats, [0x61; 32], canned::records(&canned::Spec::new(&http("{}")), &sats));
     s.statement.engine = ENGINE_ASYMMETRIC_SHARED;
-    // Under a fact no pad is posted (it would give the seat the secret).
-    assert!(w.commit(req, &s).is_err(), "a pad posted for a fact");
+    // Under a fact no pad is posted (it would give the seat the secret): the seal refuses one.
+    let e = w.commit(req, &s).unwrap_err();
+    assert!(e.contains("Custom(21)"), "a pad posted for a fact: {e}");
+    assert_eq!(w.state(&req), rq::CLAIMED, "not sealed");
     (s.pad, s.salt) = ([0; 32], [0; 32]);
+    let p = w.prover.insecure_clone();
+    w.seal(req, &s, &p).unwrap();
+    assert_eq!(w.state(&req), rq::COMMITTED, "sealed without a pad");
     let req = create_with_policy(&mut w, 162, rq::SHAPE_JOINT, rq::DISCLOSE_FACT, fact).unwrap();
     let s = canned::session(&w.context(req), sats, [0x62; 32], canned::records(&canned::Spec::new(&http("{}")), &sats));
     let s = canned::Session { pad: [0; 32], salt: [0; 32], statement: Statement { engine: ENGINE_ASYMMETRIC_SHARED, ..s.statement }, ..s };
@@ -1999,7 +2045,7 @@ fn the_request_policy_is_fixed_at_creation_and_checked_at_commit() {
     let d = w.data(&req);
     assert_eq!(d[rq::STATE], rq::EXPIRED);
     assert_eq!(d[rq::RESULT_CODE..rq::RESULT_CODE + 4], rq::EXPIRED_FACT_UNPOSTED.to_le_bytes(), "not the seat's silence");
-    assert_eq!((w.balance(&w.prover_token) - bp, w.balance(&w.requester_token) - br), (BOND, PROVER_FEE + SEAT_FEE));
+    assert_eq!((w.balance(&w.prover_token) - bp, w.balance(&w.requester_token) - br), (0, PROVER_FEE + SEAT_FEE));
 }
 
 /// A FACT request concludes only on the value its submitter posted (selective-disclosure study
@@ -2012,6 +2058,12 @@ fn a_fact_concludes_only_on_the_value_the_submitter_posted() {
     use pqtlsn_sol_wire::fact::{FactBody, FactPolicy, FactRelease, AT_LEAST, KIND_FACT};
     let mut w = World::new();
     let policy = FactPolicy::new(AT_LEAST, b"1000").unwrap();
+    const DATE: u64 = 1_765_188_000;
+    let body = |output: u8| FactBody::new(policy, output, None, DATE).unwrap();
+    let post = |output: u8| {
+        let (b, n) = body(output).post_bytes();
+        b[..n].to_vec()
+    };
     let req = create_with_policy(&mut w, 170, rq::SHAPE_JOINT, rq::DISCLOSE_FACT, policy.to_bytes()).unwrap();
     let sats = [0x70; 32];
     let s = canned::session(&w.context(req), sats, [0x70; 32], canned::records(&canned::Spec::new(&http("{\"balance\":1500}")), &sats));
@@ -2026,7 +2078,7 @@ fn a_fact_concludes_only_on_the_value_the_submitter_posted() {
         statement_digest: d[rq::STATEMENT_DIGEST..rq::STATEMENT_DIGEST + 32].try_into().unwrap(),
         resp_commit: d[rq::RESP_COMMIT..rq::RESP_COMMIT + 32].try_into().unwrap(),
         n_records: u32::from_le_bytes(d[rq::N_RECORDS..rq::N_RECORDS + 4].try_into().unwrap()),
-        fact: FactBody::new(policy, output).unwrap().digest(&Keccak256),
+        fact: body(output).digest(&Keccak256),
     };
     let sign = |r: &FactRelease, leaf: u32| seat_key().sign(leaf, &r.digest(&Keccak256), &[3; 20]).unwrap();
     let release = |w: &mut World, r: &FactRelease, leaf: u32| {
@@ -2038,14 +2090,19 @@ fn a_fact_concludes_only_on_the_value_the_submitter_posted() {
     // Only the submitter posts.
     let stranger = Keypair::new();
     w.svm.airdrop(&stranger.pubkey(), 1_000_000_000).unwrap();
-    let ix = w.ix.post_fact(stranger.pubkey(), req, 1);
+    let ix = w.ix.post_fact(stranger.pubkey(), req, &post(1));
     assert!(w.send("post_fact", &[ix], &[&stranger]).is_err(), "a post by another key");
     let prover = w.prover.insecure_clone();
-    let ix = w.ix.post_fact(prover.pubkey(), req, 2);
+    let mut not_a_bit = post(1);
+    not_a_bit[0] = 2;
+    let ix = w.ix.post_fact(prover.pubkey(), req, &not_a_bit);
     assert!(w.send("post_fact", &[ix], &[&prover]).is_err(), "an output that is not a bit");
-    let ix = w.ix.post_fact(prover.pubkey(), req, 1);
+    let subject = FactBody { subject: pqtlsn_sol_wire::fact::FactSubject::new(1, b"alice").unwrap(), ..body(1) }.post_bytes();
+    let ix = w.ix.post_fact(prover.pubkey(), req, &subject.0[..subject.1]);
+    assert!(w.send("post_fact", &[ix], &[&prover]).is_err(), "a subject the policy did not ask for");
+    let ix = w.ix.post_fact(prover.pubkey(), req, &post(1));
     w.send("post_fact", &[ix], &[&prover]).unwrap();
-    let ix = w.ix.post_fact(prover.pubkey(), req, 0);
+    let ix = w.ix.post_fact(prover.pubkey(), req, &post(0));
     assert!(w.send("post_fact", &[ix], &[&prover]).is_err(), "a second post");
     assert_eq!(w.state(&req), rq::COMMITTED);
     // Releases for anything but the posted fact under the stored commitment: refused.
@@ -2069,10 +2126,78 @@ fn a_fact_concludes_only_on_the_value_the_submitter_posted() {
     assert_eq!(d[rq::STATE], rq::FULFILLED);
     assert_eq!((d[rq::RESULT_KIND], d[rq::RESULT_LEN], d[rq::RESULT_VALUE]), (KIND_FACT, 1, 1));
     let a = pqtlsn_sol_wire::account::answer(&d).unwrap();
-    assert_eq!((a.disclosure, a.fact_policy), (rq::DISCLOSE_FACT, policy.to_bytes()));
+    assert_eq!((a.disclosure, a.fact_policy, a.date_unix), (rq::DISCLOSE_FACT, policy.to_bytes(), DATE));
     assert!(release(&mut w, &good, 521).is_err(), "a second release by the seat");
     assert!(w.release(req, &s, 530).is_err(), "the secret release stays shut");
     println!("fact release: {cu} CU");
+}
+
+/// C12, a fact bound to its subject (design v4 §3.4): a policy with the subject flag needs exactly
+/// two queries at creation (the value, then a member of the same object naming the account); the
+/// post must carry a subject; a release over a fact with another subject or date is refused; the
+/// release over the posted fact concludes with the subject as result row 1 and the response's
+/// `Date` as `RESULT_DATE`.
+#[test]
+fn a_fact_with_a_subject_concludes_with_the_subject_as_row_1_and_the_date() {
+    use pqtlsn_sol_extract::TYPE_STRING;
+    use pqtlsn_sol_wire::fact::{FactBody, FactPolicy, FactRelease, FactSubject, AT_LEAST};
+    let mut w = World::new();
+    // Two queries and the template make `CreateRequest` 1,259 B: past a legacy transaction, so a
+    // request with a subject is created (and the rest sent) in v1 transactions.
+    w.v1 = true;
+    let policy = FactPolicy::new(AT_LEAST, b"1000").unwrap().with_subject();
+    let balance = Query::json(b"application/json", &[Seg::Key(b"data"), Seg::Key(b"balance")], TYPE_NUMBER, 1 << 20, true).unwrap();
+    let owner = Query::json(b"application/json", &[Seg::Key(b"data"), Seg::Key(b"owner")], TYPE_STRING, 1 << 20, true).unwrap();
+    let both = [balance.encode(), owner.encode()].concat();
+    assert!(
+        create_with_queries(&mut w, 180, rq::SHAPE_JOINT, rq::DISCLOSE_FACT, policy.to_bytes(), &balance.encode()).is_err(),
+        "the flag with one query"
+    );
+    let plain = FactPolicy { subject: false, ..policy };
+    assert!(create_with_queries(&mut w, 181, rq::SHAPE_JOINT, rq::DISCLOSE_FACT, plain.to_bytes(), &both).is_err(), "two queries without the flag");
+    let req = create_with_queries(&mut w, 182, rq::SHAPE_JOINT, rq::DISCLOSE_FACT, policy.to_bytes(), &both).unwrap();
+    let sats = [0x72; 32];
+    let s = canned::session(
+        &w.context(req),
+        sats,
+        [0x72; 32],
+        canned::records(&canned::Spec::new(&http("{\"data\":{\"balance\":1500,\"owner\":\"alice\"}}")), &sats),
+    );
+    let s = canned::Session { pad: [0; 32], salt: [0; 32], statement: Statement { engine: ENGINE_ASYMMETRIC_SHARED, ..s.statement }, ..s };
+    w.commit(req, &s).unwrap();
+    const DATE: u64 = 1_765_188_000;
+    let alice = FactSubject::new(TYPE_STRING, b"alice").unwrap();
+    let fact = FactBody::new(policy, 1, Some(alice), DATE).unwrap();
+    let (d, program) = (w.data(&req), w.program.to_bytes());
+    let rel = |f: &FactBody| FactRelease {
+        program_id: program,
+        request: req.to_bytes(),
+        statement_digest: d[rq::STATEMENT_DIGEST..rq::STATEMENT_DIGEST + 32].try_into().unwrap(),
+        resp_commit: d[rq::RESP_COMMIT..rq::RESP_COMMIT + 32].try_into().unwrap(),
+        n_records: u32::from_le_bytes(d[rq::N_RECORDS..rq::N_RECORDS + 4].try_into().unwrap()),
+        fact: f.digest(&Keccak256),
+    };
+    let release = |w: &mut World, r: &FactRelease, leaf: u32| {
+        let sig = seat_key().sign(leaf, &r.digest(&Keccak256), &[3; 20]).unwrap();
+        let ix = w.ix.fact_release(w.payer.pubkey(), req, w.seat, &sig);
+        w.send("fact_release", &[ix], &[])
+    };
+    let prover = w.prover.insecure_clone();
+    let no_subject = FactBody { subject: FactSubject::NONE, policy: plain, ..fact }.post_bytes();
+    let ix = w.ix.post_fact(prover.pubkey(), req, &no_subject.0[..no_subject.1]);
+    assert!(w.send("post_fact", &[ix], &[&prover]).is_err(), "a post without the subject");
+    let (b, n) = fact.post_bytes();
+    let ix = w.ix.post_fact(prover.pubkey(), req, &b[..n]);
+    w.send("post_fact", &[ix], &[&prover]).unwrap();
+    let mallory = FactBody { subject: FactSubject::new(TYPE_STRING, b"mallory").unwrap(), ..fact };
+    assert!(release(&mut w, &rel(&mallory), 600).is_err(), "a release over another subject");
+    assert!(release(&mut w, &rel(&FactBody { date_unix: DATE + 1, ..fact }), 601).is_err(), "a release over another date");
+    release(&mut w, &rel(&fact), 602).unwrap();
+    let d = w.data(&req);
+    let a = pqtlsn_sol_wire::account::answer(&d).unwrap();
+    assert_eq!((d[rq::STATE], a.value, a.date_unix, a.n_queries), (rq::FULFILLED, &[1u8][..], DATE, 2));
+    let row = pqtlsn_sol_wire::account::result(&d, 1).unwrap();
+    assert_eq!((row.code, row.kind, row.value), (0, TYPE_STRING, &b"alice"[..]));
 }
 
 /// A proved tail through the program (`pqtlsn_mpc::tailproof`): a request created with the
@@ -2103,4 +2228,128 @@ fn a_proved_tail_request_commits_and_fulfils_on_one_asymmetric_seat() {
     let d = w.data(&req);
     assert_eq!(d[rq::STATE], rq::FULFILLED);
     assert_eq!(pqtlsn_sol_wire::account::answer(&d).unwrap().shape, rq::SHAPE_PROVED_TAIL, "the answer names the policy");
+}
+
+/// C7 (design v4 B1): `Seal` lands strictly before the deadline slot, since a seat refuses a
+/// commitment at the deadline (`chain.rs` `wait_committed`): a seal on the deadline slot would
+/// otherwise be a commitment no seat releases. The control seals one slot earlier.
+#[test]
+fn a_seal_on_the_deadline_slot_is_refused() {
+    let mut w = World::new();
+    let p = w.prover.insecure_clone();
+    for (nonce, at_deadline) in [(34u64, true), (35, false)] {
+        let req = w.create_request_with(nonce, &price_query(), 400, 400);
+        let sats = [nonce as u8; 32];
+        let s =
+            canned::session(&w.context(req), sats, [nonce as u8; 32], canned::records(&canned::Spec::new(&http("{\"data\":{\"price\":4}}")), &sats));
+        let deadline = u64::from_le_bytes(w.data(&req)[rq::DEADLINE_SLOT..rq::DEADLINE_SLOT + 8].try_into().unwrap());
+        w.svm.warp_to_slot(deadline - 2);
+        let buf = s.buffer();
+        let ix = w.ix.commit(p.pubkey(), req, w.seat, &s.statement.to_bytes(), buf.len() as u32);
+        let create = w.create_buffer(req, buf.len(), &p);
+        w.send("commit", &[create, ix], &[&p]).unwrap();
+        w.upload(req, &buf, &p).unwrap();
+        w.svm.warp_to_slot(if at_deadline { deadline } else { deadline - 1 });
+        let r = w.seal(req, &s, &p);
+        if at_deadline {
+            let e = r.unwrap_err();
+            assert!(e.contains("Custom(2)"), "a seal on the deadline slot: {e}");
+            assert_eq!(w.state(&req), rq::CLAIMED);
+        } else {
+            r.unwrap();
+            assert_eq!(w.state(&req), rq::COMMITTED, "the slot before the deadline");
+        }
+    }
+}
+
+/// C8 and the named prover: a pool request is joint (a tail lets its prover, a stranger, choose
+/// the question's body), and a pool request that names a prover is claimed by that key alone; a
+/// self-proving request names none.
+#[test]
+fn a_pool_request_is_joint_and_only_its_named_prover_claims_it() {
+    let mut w = World::new();
+    let (q, tpl) = (price_query().encode(), template_bytes());
+    for shape in [rq::SHAPE_PROVED_TAIL, rq::SHAPE_PROVER_TAIL] {
+        let terms = pqtlsn_sol_wire::ix::CreateRequest { shape, ..w.pool_terms(200 + u64::from(shape), &q, &tpl, DEADLINE_IN, CLAIM_WINDOW) };
+        let e = w.create(&terms).unwrap_err();
+        assert!(e.contains("Custom(24)"), "a pool request with tail shape {shape}: {e}");
+    }
+    let named = Keypair::new();
+    w.svm.airdrop(&named.pubkey(), 1_000_000_000).unwrap();
+    let terms = pqtlsn_sol_wire::ix::CreateRequest { prover: named.pubkey().to_bytes(), ..w.pool_terms(210, &q, &tpl, DEADLINE_IN, CLAIM_WINDOW) };
+    let req = w.create(&terms).unwrap();
+    assert_eq!(w.data(&req)[rq::PROVER..rq::PROVER + 32], named.pubkey().to_bytes());
+    let p = w.prover.insecure_clone();
+    let e = w.send("claim", &[w.ix.claim(p.pubkey(), req)], &[&p]).unwrap_err();
+    assert!(e.contains("Custom(27)"), "a key the request does not name: {e}");
+    assert_eq!(w.state(&req), rq::OPEN);
+    w.send("claim", &[w.ix.claim(named.pubkey(), req)], &[&named]).unwrap();
+    let d = w.data(&req);
+    assert_eq!((d[rq::STATE], &d[rq::SUBMITTER..rq::SUBMITTER + 32]), (rq::CLAIMED, &named.pubkey().to_bytes()[..]));
+    // A claim costs nothing but its transaction: the escrow holds the fees and nothing else.
+    assert_eq!(w.balance(&w.ix.pdas.escrow(&req)), ESCROWED);
+}
+
+/// R7 (design v4 2.4): a released request that nobody opens settles after `OPEN_GRACE` past its
+/// release end: the seat, whose release is on-chain, is paid; the prover fee goes back to the
+/// requester (no outcome was reached, and anyone could have opened it); nothing opens it after.
+/// Before then it does not settle.
+#[test]
+fn a_released_request_nobody_opens_settles_after_the_open_grace() {
+    let mut w = World::new();
+    let (req, _) = up_to_release(&mut w, 40, &canned::Spec::new(&http("{\"data\":{\"price\":2}}")));
+    let end = w.release_end(&req) + rq::OPEN_GRACE;
+    w.svm.warp_to_slot(end);
+    let e = w.settle(req).unwrap_err();
+    assert!(e.contains("Custom(13)"), "inside the open grace: {e}");
+    w.svm.warp_to_slot(end + 1);
+    let (bp, br, bs) = (w.balance(&w.prover_token), w.balance(&w.requester_token), w.earned());
+    w.settle(req).unwrap();
+    assert_eq!(w.balance(&w.prover_token), bp, "no outcome: no prover fee");
+    assert_eq!(w.balance(&w.requester_token) - br, PROVER_FEE, "the prover fee back to the requester");
+    assert_eq!(w.earned() - bs, SEAT_FEE, "the seat released: paid");
+    let d = w.data(&req);
+    assert_eq!((d[rq::STATE], d[rq::SETTLED]), (rq::RELEASED, 1), "settled unopened");
+    let e = w.send("open", &[w.ix.open(w.payer.pubkey(), req, w.buffer_of(req), OPEN_BUDGET)], &[]).unwrap_err();
+    assert!(e.contains("Custom(1)"), "nothing opens a settled request: {e}");
+    w.send("close_buffer", &[w.ix.close_buffer(req, w.prover.pubkey())], &[]).unwrap();
+    let r = w.requester.insecure_clone();
+    w.send("close", &[w.ix.close_request(r.pubkey(), req, w.requester_token, w.payer.pubkey())], &[&r]).unwrap();
+}
+
+/// R8 (design v4 2.4): after `CLOSE_GRACE` past its settlement anyone closes a request, unsigned:
+/// the rent still goes to the account that paid it, and what the escrow holds to the requester's
+/// token account; another token account, or another rent payer, is refused.
+#[test]
+fn anyone_closes_a_settled_request_after_the_close_grace() {
+    let mut w = World::new();
+    let req = w.create_request(91, &price_query());
+    w.svm.warp_to_slot(w.now().0 + DEADLINE_IN + 1);
+    w.settle(req).unwrap();
+    let settled = u64::from_le_bytes(w.data(&req)[rq::SETTLE_SLOT..rq::SETTLE_SLOT + 8].try_into().unwrap());
+    assert_eq!(settled, w.now().0, "the settlement's slot");
+    let stranger = Keypair::new();
+    w.svm.airdrop(&stranger.pubkey(), 1_000_000_000).unwrap();
+    let (payer, rt) = (w.payer.pubkey(), w.requester_token);
+    // Residue in the escrow (anyone may send it tokens) goes to the requester.
+    let escrow = w.ix.pdas.escrow(&req);
+    let mut e = w.svm.get_account(&escrow).unwrap();
+    e.data[64..72].copy_from_slice(&9u64.to_le_bytes());
+    w.svm.set_account(escrow, e).unwrap();
+    w.svm.warp_to_slot(settled + rq::CLOSE_GRACE);
+    let by = |w: &mut World, token: Address, to: Address| {
+        let ix = w.ix.close_request_by(stranger.pubkey(), req, token, to);
+        w.send_signed_v0("close_by_anyone", &[ix], &stranger)
+    };
+    let e = by(&mut w, rt, payer).unwrap_err();
+    assert!(e.contains("Custom(13)"), "inside the grace: {e}");
+    w.svm.warp_to_slot(settled + rq::CLOSE_GRACE + 1);
+    let strangers_token = token_acct(&mut w.svm, &stranger.pubkey(), 0);
+    assert!(by(&mut w, strangers_token, payer).is_err(), "the residue is the requester's");
+    assert!(by(&mut w, rt, stranger.pubkey()).is_err(), "the rent is its payer's");
+    let (rent, before, br) = (w.lamports(&req) + w.lamports(&escrow), w.lamports(&payer), w.balance(&rt));
+    by(&mut w, rt, payer).unwrap();
+    assert_eq!(w.lamports(&payer), before + rent, "the rent to its payer");
+    assert_eq!(w.balance(&rt) - br, 9, "the residue to the requester");
+    assert_eq!(w.lamports(&req), 0);
 }

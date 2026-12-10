@@ -63,11 +63,11 @@ requester's process: it is a private part of the one request record, which is en
 **Mode B (`MODE_POOL`): a pool prover serves a requester that cannot run one**, such as a program asking by CPI.
 - Public data only, since the prover sees every request byte. The request stores the template's bytes, and the program
   checks them against the digest.
-- Any prover may `Claim` the request.
+- Any prover may `Claim` the request, or only the one it names (`PROVER`): with no bond (no outcome ever forfeited
+  one), naming the prover is the defence against claim-and-sit. A claim posts nothing.
 - A claim that lapses with nothing sealed reopens it.
-- **Ruled, not built:** the bond is deleted, since no outcome ever forfeited it.
-- **Decided, not built:** a request that names its one allowed prover. With the bond gone it is the defence against
-  claim-and-sit.
+- The request is joint: a pool prover is a stranger, and a tail shape would let it, or the seat on the path, choose
+  the question's body.
 
 **Public data in the layer above** is read from independent one-seat sessions, which each reader combines under its own
 seat list, its own server-key pins and its own k (FEEDS.md).
@@ -76,15 +76,15 @@ seat list, its own server-key pins and its own k (FEEDS.md).
 
 | # | Who | What | State after |
 |---|---|---|---|
-| 1 | requester | `CreateRequest` (tag 30) carries: the server name and the SHA-256 of its key (the program computes `server_id`); the template digest (bytes required in pool mode); URL; one to eight queries; the policy (§7); prover fee; seat fee; deadline; claim window; the seat. The requester escrows `prover_fee + seat_fee`. | A: CLAIMED; B: OPEN |
+| 1 | requester | `CreateRequest` (tag 30) carries: the server name and the SHA-256 of its key (the program computes `server_id`); the template digest (bytes required in pool mode); URL; one to eight queries; the policy (§7); prover fee; seat fee; deadline; claim window; the named prover (pool, optional); the seat. The requester escrows `prover_fee + seat_fee`. | A: CLAIMED; B: OPEN |
 | 2 | prover (B) | `Claim` (tag 7) | CLAIMED |
-| 3 | prover ↔ seat | Links use ML-KEM-1024 and ML-DSA-87. The seat refuses unless the request is CLAIMED and before its deadline, its policy is one the seat implements, and the request's seat holds this seat's key and owner. **Ruled, not built:** the seat fee is at least the seat's own minimum. | |
+| 3 | prover ↔ seat | Links use ML-KEM-1024 and ML-DSA-87. The seat refuses unless the request is CLAIMED and before its deadline, its policy is one the seat implements, the request's seat holds this seat's key and owner, and the seat fee is at least the seat's own minimum. | |
 | 4 | prover + seat | Joint key generation and decapsulation, then the handshake. The seat checks the certificate chain against the pin, plus CertificateVerify and Finished. The application stage gives the seat `SATS_0 ⊕ pad`, and both parties `sats_commit` and `pad_commit`. One request record is encrypted inside the computation, after the seat checks the request against the account's template. | |
-| 5 | prover | `Commit` (tag 8): the statement and the buffer length (today also the pad and salt). In the same transaction the prover creates the buffer with `CreateAccountWithSeed` (base = submitter, seed = `request::buffer_seed`). | CLAIMED |
-| 6 | prover | `Write` (tag 23) at offsets, in any order. Then `Seal` (tag 24) checks that every record header is `17 03 03` and that the records tile the buffer, and fixes `R = Keccak-256(records)` and the record count. **Ruled, not built:** the pad is opened here, not at `Commit`. | COMMITTED |
+| 5 | prover | `Commit` (tag 8): the statement and the buffer length; the program stores the statement's pad commitment. In the same transaction the prover creates the buffer with `CreateAccountWithSeed` (base = submitter, seed = `request::buffer_seed`). | CLAIMED |
+| 6 | prover | `Write` (tag 23) at offsets, in any order. Then `Seal` (tag 24) checks that every record header is `17 03 03` and that the records tile the buffer, and fixes `R = Keccak-256(records)` and the record count, and takes the pad and salt that open the pad commitment (zero under a fact), strictly before the deadline slot. The pad comes only once `R` is fixed: with it, the seat's `SATS_0 ⊕ pad` is the secret. | COMMITTED |
 | 7 | the seat | Reads its own statement digest and `R` in the account. Under the asymmetric engine it then reveals its inputs and checks the prover's proof. Then it journals, signs over the `(D, R, n)` it read, and posts `Release` until the account shows it. | RELEASED |
 | 8 | anyone | `Open` (tag 25): ChaCha20-Poly1305 per record, HTTP/1.1 framing, extraction for every query. 330 bytes take one transaction; 16.5 kB take two. It always concludes. | FULFILLED / UNANSWERED / NO_ANSWER |
-| 9 | anyone | `Settle` (tag 12). Then `CloseBuffer` (tag 26), which returns the buffer's rent to the submitter, and `CloseRequest` (tag 13), which returns the rent to the payer. **Ruled, not built:** `CloseRequest` permissionless after settle (at once for the requester, after a grace for anyone). Today the requester signs. | settled |
+| 9 | anyone | `Settle` (tag 12). Then `CloseBuffer` (tag 26), which returns the buffer's rent to the submitter, and `CloseRequest` (tag 13), which returns the rent to the payer: the requester may close at once, anyone after `CLOSE_GRACE` (216,000 slots) past the settlement (`SETTLE_SLOT`). | settled |
 
 The seat may release until `release_end = max(deadline, commit_slot + 150)`.
 
@@ -93,17 +93,17 @@ The seat may release until `release_end = max(deadline, commit_slot + 150)`.
 | OPEN | a pool request waiting for a prover |
 | CLAIMED | the submitter is fixed; after `Commit` and before `Seal` the buffer is being written |
 | COMMITTED | sealed; the seat releases |
-| RELEASED | secret recovered; anyone opens. **Ruled, not built:** after `release_end` and a grace of about a day it settles unopened, paying the seat and returning the prover fee. Today it waits for an `Open`. |
+| RELEASED | secret recovered; anyone opens. After `release_end + OPEN_GRACE` (216,000 slots, about a day) it settles unopened, paying the seat and returning the prover fee; nothing opens it after. |
 | FULFILLED | a whole HTTP response, and every query matched |
 | UNANSWERED | a whole HTTP response that some query does not match. The first failing query (`RESULT_QUERY`), its code and the response's `Date` (`RESULT_DATE`, or 0) are recorded. |
 | NO_ANSWER | no HTTP response: a bad tag, truncation, a fatal alert, or a malformed TLS layer; also a 408 under a tail shape |
 | EXPIRED | `RESULT_CODE` 1: not sealed by the deadline. 2: no correct release by `release_end`. |
 
 **Several queries are all or nothing.** A request is FULFILLED only when every query matched. Read results with
-`account::result` only for a FULFILLED request; the matched rows of an UNANSWERED one are not values. **Decided, not
-built:** `result` refuses any other state.
+`account::result`, which returns rows only for a FULFILLED request; the matched rows of an UNANSWERED one are not
+values.
 
-**A negative.** The only usable "the server had no such value at this time" is all of these:
+**A negative.** The only usable "the server had no such value at this time" (`account::negative`) is all of these:
 - an UNANSWERED request with `RESULT_DATE ≠ 0`;
 - `RESULT_CODE` 48 (pointer absent), 46 (another type, including `null`) or 45 (not a scalar), at the query the
   consumer designates;
@@ -112,8 +112,8 @@ built:** `result` refuses any other state.
 A non-200 status, a challenge page or a wrong content type never qualifies: each fails earlier, and a non-200 status
 fails before any `Date` is read.
 
-**The deadline slot. Open, a fix is decided:** the program seals at `slot ≤ deadline`, and the seat refuses a
-commitment at `slot ≥ deadline`. `Seal` is to require `slot < deadline`.
+**The deadline slot.** `Seal` requires `slot < deadline`, and the seat refuses a commitment at `slot ≥ deadline`, so
+no seal lands that the seat will not release on.
 
 ## 4. What the seat signs
 
@@ -165,7 +165,8 @@ name-only is an explicit opt-in, and it is exposed to anyone holding a WebPKI-va
   release; it may retry, and rerolling belongs to another layer.
 - when a session ran, beyond its time;
 - that the response is private;
-- that a fact proved to the seat is about the requester (§9).
+- that a fact without the subject flag is about the requester: it is about the holder of the credential in the
+  template (§9).
 
 **Classical parts:**
 - the server's certificate;
@@ -181,8 +182,8 @@ Fees are in DREGG (Token-2022); SOL pays transaction fees and rent. The requeste
 mode A) and an absolute seat fee. There is no configuration account, admin, treasury or burn, and every account's rent
 returns to whoever paid it.
 
-**Ruled, not built:** the seat refuses a request whose seat fee is below its own minimum. Today a request with a fee
-of zero is served.
+The seat refuses a request whose seat fee is below its own minimum (`"min_seat_fee"` in the daemon's `"chain"` block,
+`--sol-seat-min-fee` in process; default 0), at its hello, before any work.
 
 The rule: no escrowed amount moves from one party to another unless only that party's deviation reaches the outcome.
 
@@ -190,7 +191,7 @@ The rule: no escrowed amount moves from one party to another unless only that pa
 |---|---|---|
 | FULFILLED, UNANSWERED | prover | the seat, if its release landed |
 | NO_ANSWER | requester | the seat, if its release landed |
-| RELEASED, never opened (ruled, not built) | requester | the seat |
+| RELEASED, never opened, after `OPEN_GRACE` | requester | the seat |
 | pool claim lapsed, nothing sealed | — (the request reopens) | — |
 | EXPIRED | requester | requester |
 
@@ -208,19 +209,19 @@ it, refuses at creation a value it does not know, and `account::answer` returns 
 - disclosure (`DISCLOSURE`): the full response, or a fact proved to the seat, with its predicate (`FACT_POLICY`, in
   clear).
 
-The engine is the statement's, and `Answer` returns it. One rule,
-`request::policy_allows(shape, disclosure, engine, seats, queries)`, says which combinations are implemented. The
+The engine is the statement's, and `Answer` returns it with the request's `MODE`. One rule,
+`request::policy_allows(shape, disclosure, engine, queries)`, says which combinations are implemented. The
 program applies it at `Commit` and the seat at its hello, and both refuse any other:
 - joint full disclosure under either engine;
 - a proved tail under the asymmetric engine;
 - a prover-held tail under either engine;
-- a fact under the asymmetric engine with one query.
+- a fact under the asymmetric engine with one query, or two with the subject flag (query 1 the subject).
 
 The statement's `split` byte must be one the shape allows. A share release for a fact request is refused. Under a tail
 shape a 408 concludes NO_ANSWER (`0x300 | 408`), since the prover sends the last records itself and could provoke it.
 
-**Decided, not built:** a pool request takes only the joint shape. A pool prover is a stranger, and a tail shape would
-let it, or the seat on the path, choose the question's body.
+A pool request takes only the joint shape (`CreateRequest` refuses another): a pool prover is a stranger, and a tail
+shape would let it, or the seat on the path, choose the question's body.
 
 No statement version is added for the policy: `H_C` names the request account, whose policy cannot change after
 creation. An off-chain receipt does not carry it.
@@ -247,42 +248,43 @@ creation. An off-chain receipt does not carry it.
 
 Mode A, two parties, the asymmetric engine, one joint record.
 1. The requester commits and uploads the ciphertext as usual, with no pad.
-2. It posts the predicate's output (`PostFact`, tag 28).
+2. It posts the fact (`PostFact`, tag 28): the predicate's output, the subject under the subject flag, and the
+   response's `Date`.
 3. The seat checks the records against `R`, checks every tag under the keys the session fixed, runs the extractor over
    the response with the one hidden field, and verifies the proof of the predicate.
 4. The seat signs `FactRelease` over the digest the submitter posted.
-5. The program concludes FULFILLED with `RESULT_KIND = KIND_FACT` and the output byte.
+5. The program concludes FULFILLED with `RESULT_KIND = KIND_FACT`, the output byte, `RESULT_DATE` = the response's
+   `Date`, and under the subject flag the subject as result row 1.
 
 No share is released, so the response is never public.
 
 What the seat learns is the whole response but one field: headers, every other key and value, and the hole's position
 and length. It also learns the output. The predicate and its constant are public on-chain.
 
-The hole's being the value at the pointer is checked by a test on each document (two fillers), not by a proof.
+**The hole is the value at the pointer.** The seat runs the extractor a byte at a time over the skeleton and, at each
+hole position, feeds every byte of the hole's class from every state the hole can reach: each must move to a known
+next state and write only itself at its position; the rest of the response must bring all final states to one
+(`fact.rs` `hole_certificate`). `lean/PqTlsn/FactHole.lean` (`hole_is_value`) proves that these checks imply the
+property for every completion of the hole, over a model of the extractor as a control state and a write-only value
+buffer. That `out` is only written while feeding is read off `pqtlsn-sol-extract/src/lib.rs` and checked at each
+visited state.
 
-**Decided, not built: binding a fact to the requester.** A fact is about whichever credential is inside the template.
-Anyone holding a rich credential can prove "balance at least X". The binding is a second query on the same JSON object
-naming the account, which the seat extracts and signs together with the output. The consumer then checks it against
-the requester: the requester's own address written in a field the account holder controls, or an id the consumer
-issued or linked. Until that is built, a fact is about the holder of the credential. Design v4 §3.4 gives the full
-checks.
+**Binding a fact to the requester.** Without a subject, a fact is about whichever credential is inside the template:
+anyone holding a rich credential can prove "balance at least X". With the subject flag (bit 7 of `FACT_POLICY`'s first
+byte) the request has two queries: the value, and a member of the same JSON object naming the account
+(`Query::same_object`). The seat reads the subject and the `Date` from the skeleton and signs only if the posted fact
+carries the same (`fact::fact_release`). A consumer checks the subject against the party it serves: that party's own
+address written in a field the account holder controls, or an id the consumer issued or linked
+(`sol/consumer/src/fact.rs` `check_fact` makes every check of design v4 §3.4).
 
 ## 10. Decided and not built; deferred
 
-- **Ruled by the owner:**
-  - the pad at `Seal`;
-  - RELEASED settles after a grace;
-  - permissionless `CloseRequest`;
-  - the seat's minimum fee;
-  - a seat serves only seats its owner created (met by the seat account, in flight);
-  - the bond deleted.
-- **Decided:**
-  - `Seal` before the deadline slot;
-  - pool requests joint only;
-  - `account::result` for FULFILLED only;
-  - `Answer` returns `MODE`;
-  - a named prover;
-  - the fact subject query;
+- **Built** (ruled by the owner or decided, 2026-12-09): the pad at `Seal`; RELEASED settles after `OPEN_GRACE`;
+  `CloseRequest` permissionless after `CLOSE_GRACE`; the seat's minimum fee; a seat serves only seats its owner
+  created (the owner creates the seat account); the bond deleted; `Seal` before the deadline slot; pool requests
+  joint only; `account::result` for FULFILLED only, and `account::negative`; `Answer` returns `MODE`; a named prover;
+  the fact subject query and date.
+- **Decided, not built:**
   - `share_root` out of the statement;
   - a warning, before a request is created, that the response will be public.
 - **The layer above** (FEEDS.md): specified, not built. Offered to an outside builder to write; we review.

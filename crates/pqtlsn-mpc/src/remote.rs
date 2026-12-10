@@ -177,11 +177,9 @@ const REFUSALS: &[(&[u8], &str)] = &[
     (b"puzzle unsolved", "the prover did not solve the hello puzzle"),
     (b"busy", "the notary is at its session cap or memory budget"),
     (b"chain order not served", "the notary does not watch a chain, so it cannot release in chain order"),
-    (
-        b"request not open",
-        "the request account is not claimed by a bonded submitter before its deadline for this engine, on the chain the notary watches",
-    ),
+    (b"request not open", "the request account is not claimed by a submitter before its deadline for this engine, on the chain the notary watches"),
     (b"not the request's seat", "the request's seat does not hold this notary's Jorts key and owner, or the notary holds no Jorts key"),
+    (b"seat fee too low", "the request's seat fee is below the least this notary works for"),
 ];
 
 /// The reason for a refusal `verdict` ([`REFUSALS`]).
@@ -704,6 +702,8 @@ pub(crate) fn check_hello(
         if !reg.allows(cfg) {
             return Err(b"request shape refused");
         }
+        // The seat fee the request pays is at least the least this seat works for (R6).
+        crate::chain::check_seat_fee(&reg, chain.min_seat_fee).map_err(|_| &b"seat fee too low"[..])?;
         // The request's seat holds this seat's key and owner, checked before any work rather than
         // at release (sol-review-3 L7; F7).
         let pk = notary.identity.jorts_public_key().ok_or(&b"not the request's seat"[..])?;

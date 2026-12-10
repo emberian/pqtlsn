@@ -5,13 +5,13 @@
 //! from the consumer and a nonce), every term from the consumer account, as a pool request any
 //! prover may claim; only the pinned admin may ask, since the fees come from the consumer's token
 //! account. The answer is read straight from the request account with no CPI: owner, address,
-//! state, server, template, the query itself, the seat, the requester, the
-//! value's type and freshness are checked, and a JSON number such as `0.0421` is stored as an
+//! state, server, template, the query itself, the request's policy (a joint request, fully
+//! disclosed), the seat, the requester, the value's type and freshness are checked, and a JSON number such as `0.0421` is stored as an
 //! integer in millionths.
 //!
 //! Instructions (`tag u8` first):
 //! * 0 `Init {sol_program (32), max_age_s u32, admin (32), prover_fee u64,
-//!   seat_fee u64, bond u64, deadline_slots u64, claim_window u64, seat (32), spki_sha256 (32),
+//!   seat_fee u64, deadline_slots u64, claim_window u64, seat (32), spki_sha256 (32),
 //!   name_len u8, name, template_len u16, template, url_len u16, url, query}`
 //!   `[authority s w, consumer w, system, program_data]`, `authority` the consumer program's
 //!   upgrade authority (named by its ProgramData account);
@@ -25,9 +25,12 @@
 //!   paid it when the request was asked.
 #![cfg_attr(target_os = "solana", no_std)]
 
+/// The checks a consumer of a FACT answer makes (design v4 §3.4), as a function its `Use` calls.
+pub mod fact;
+
 /// Consumer account layout.
 pub mod layout {
-    pub const MAGIC: [u8; 8] = *b"PQSLCON5";
+    pub const MAGIC: [u8; 8] = *b"PQSLCON6";
     pub const SOL_PROGRAM: usize = 8;
     /// `pqtlsn_sol_wire::digest::server_id` of [`NAME`] and [`SPKI`], computed at `Init`.
     pub const SERVER_ID: usize = 40;
@@ -40,19 +43,18 @@ pub mod layout {
     pub const ADMIN: usize = 112; // 32
     pub const PROVER_FEE: usize = 144; // u64
     pub const SEAT_FEE: usize = 152; // u64
-    pub const BOND: usize = 160; // u64
-    pub const DEADLINE_SLOTS: usize = 168; // u64
-    pub const CLAIM_WINDOW: usize = 176; // u64
-    pub const PRICE_MICRO: usize = 184; // u64
-    pub const PRICE_DATE: usize = 192; // u64, the server's Date
-    pub const PRICE_SLOT: usize = 200; // u64
+    pub const DEADLINE_SLOTS: usize = 160; // u64
+    pub const CLAIM_WINDOW: usize = 168; // u64
+    pub const PRICE_MICRO: usize = 176; // u64
+    pub const PRICE_DATE: usize = 184; // u64, the server's Date
+    pub const PRICE_SLOT: usize = 192; // u64
     /// The seat this consumer trusts. Its address is the digest of its owner, genesis, first key
     /// and first expiry (`pqtlsn_sol_wire::account::seat::digest`), and a closed seat leaves a
     /// tombstone: this address never names another seat.
-    pub const SEAT: usize = 208; // 32
-    pub const SPKI: usize = 240; // 32
-    pub const TEMPLATE_LEN: usize = 272; // u16
-    pub const NAME: usize = 274; // up to MAX_NAME
+    pub const SEAT: usize = 200; // 32
+    pub const SPKI: usize = 232; // 32
+    pub const TEMPLATE_LEN: usize = 264; // u16
+    pub const NAME: usize = 266; // up to MAX_NAME
     pub const MAX_NAME: usize = pqtlsn_sol_wire::account::request::MAX_SERVER_NAME;
     pub const QUERY: usize = (NAME + MAX_NAME + 7) & !7; // QUERY_LEN
     pub const QUERY_LEN: usize = core::mem::size_of::<pqtlsn_sol_extract::Query>();
@@ -189,8 +191,8 @@ mod program {
             at += n;
             Ok(s)
         };
-        // sol_program, max_age, admin, the five amounts and slot counts, seat, spki.
-        let fixed = take(32 + 4 + 32 + 5 * 8 + 32 + 32)?;
+        // sol_program, max_age, admin, the four amounts and slot counts, seat, spki.
+        let fixed = take(32 + 4 + 32 + 4 * 8 + 32 + 32)?;
         let name_len = usize::from(take(1)?[0]);
         let name = take(name_len)?;
         let tpl_len = usize::from(u16::from_le_bytes(take(2)?.try_into().map_err(|_| BAD)?));
@@ -201,7 +203,7 @@ mod program {
         if at != d.len() || name.is_empty() || name_len > L::MAX_NAME || tpl.is_empty() || tpl_len > L::MAX_TEMPLATE || url_len > L::MAX_URL {
             return Err(BAD);
         }
-        let spki: [u8; 32] = arr(fixed, 32 + 4 + 32 + 40 + 32)?;
+        let spki: [u8; 32] = arr(fixed, 32 + 4 + 32 + 32 + 32)?;
         let server_id = pqtlsn_sol_wire::digest::server_id(&Kec, name, &spki).ok_or(BAD)?;
         let template = pqtlsn_sol_wire::digest::template_digest(&Kec, tpl);
         let (addr, bump) = Address::find_program_address(&[L::SEED], id);
@@ -227,8 +229,8 @@ mod program {
         c[L::SOL_PROGRAM..L::SOL_PROGRAM + 32].copy_from_slice(&fixed[..32]);
         c[L::MAX_AGE..L::MAX_AGE + 4].copy_from_slice(&fixed[32..36]);
         c[L::ADMIN..L::ADMIN + 32].copy_from_slice(&fixed[36..68]);
-        c[L::PROVER_FEE..L::PROVER_FEE + 40].copy_from_slice(&fixed[68..108]);
-        c[L::SEAT..L::SEAT + 32].copy_from_slice(&fixed[108..140]);
+        c[L::PROVER_FEE..L::PROVER_FEE + 32].copy_from_slice(&fixed[68..100]);
+        c[L::SEAT..L::SEAT + 32].copy_from_slice(&fixed[100..132]);
         c[L::SPKI..L::SPKI + 32].copy_from_slice(&spki);
         c[L::BUMP] = bump;
         c[L::SERVER_ID..L::SERVER_ID + 32].copy_from_slice(&server_id);
@@ -254,10 +256,11 @@ mod program {
             return Err(BAD);
         }
         let mut data = [0u8; 1
-            + 6 * 8
+            + 5 * 8
             + 1
             + 2
             + account::request::FACT_POLICY_LEN
+            + 32
             + 32
             + 1
             + L::MAX_NAME
@@ -286,13 +289,13 @@ mod program {
                 nonce: u64::from_le_bytes(nonce),
                 prover_fee: u64_at(L::PROVER_FEE)?,
                 seat_fee: u64_at(L::SEAT_FEE)?,
-                bond: u64_at(L::BOND)?,
                 deadline_slot: Clock::get()?.slot.saturating_add(u64_at(L::DEADLINE_SLOTS)?),
                 claim_window: u64_at(L::CLAIM_WINDOW)?,
                 mode: account::request::MODE_POOL,
                 shape: pqtlsn_sol_wire::account::request::SHAPE_JOINT,
                 disclosure: pqtlsn_sol_wire::account::request::DISCLOSE_FULL,
                 fact_policy: [0; pqtlsn_sol_wire::account::request::FACT_POLICY_LEN],
+                prover: [0; 32],
                 spki_sha256: arr(&c, L::SPKI)?,
                 server_name: &c[L::NAME..L::NAME + name_len],
                 template: arr(&c, L::TEMPLATE)?,
@@ -373,10 +376,14 @@ mod program {
         let r = request.try_borrow()?;
         let ans = account::answer(&r).ok_or(ProgramError::Custom(1))?;
         // The server, the template and the very query this consumer asks: an answer to another
-        // question (another JSON pointer on the same server) is not this one. And the seat it
+        // question (another JSON pointer on the same server) is not this one. A joint request
+        // with the response disclosed: a tail lets someone else choose the question's body, and
+        // under a fact the value is the predicate's output byte, not the field. And the seat it
         // trusts, for a request it made. Either engine: no forged answer survives the asymmetric
         // one either.
-        if ans.server_id != arr::<32>(&c, L::SERVER_ID)?
+        if ans.shape != account::request::SHAPE_JOINT
+            || ans.disclosure != account::request::DISCLOSE_FULL
+            || ans.server_id != arr::<32>(&c, L::SERVER_ID)?
             || ans.template != arr::<32>(&c, L::TEMPLATE)?
             || ans.query.get(..L::QUERY_LEN) != Some(&c[L::QUERY..L::QUERY + L::QUERY_LEN])
             || ans.kind != pqtlsn_sol_extract::TYPE_NUMBER

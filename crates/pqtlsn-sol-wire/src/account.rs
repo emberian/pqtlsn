@@ -12,7 +12,7 @@
 pub const SEAT_SEED: &[u8] = b"seat";
 /// Seeds `["request", requester, nonce (8, LE)]` of a request.
 pub const REQUEST_SEED: &[u8] = b"request";
-/// Seeds `["escrow", request]` of a request's DREGG token account (fee and bond).
+/// Seeds `["escrow", request]` of a request's DREGG token account (the fees).
 pub const ESCROW_SEED: &[u8] = b"escrow";
 /// Events the program logs (`sol_log_data`), each `[EVENT_TAG, kind, seat (32), epoch (4, LE),
 /// pk_seed || pk_root (40), expiry (8, LE)]`: the seat's audit trail.
@@ -94,52 +94,55 @@ pub mod seat {
 /// template's bytes ([`request::template_bytes`]); a consumer reads [`request::STATE`] and the
 /// result.
 ///
-/// The escrow holds [`request::PROVER_FEE`] plus [`request::SEAT_FEE`], and the bond once a
-/// prover claims. No amount moves from one party to another unless the
-/// outcome can be reached only by that party deviating; every other outcome returns each amount to
-/// whoever posted it (see the states below).
+/// The escrow holds [`request::PROVER_FEE`] plus [`request::SEAT_FEE`]. No amount moves from one
+/// party to another unless the outcome can be reached only by that party deviating; every other
+/// outcome returns each amount to whoever posted it (see the states below).
 pub mod request {
-    pub const MAGIC: [u8; 8] = *b"PQSLREQ8";
+    pub const MAGIC: [u8; 8] = *b"PQSLREQ9";
 
-    /// Mode B: any prover may claim the request by posting the bond.
+    /// Mode B: any prover may claim the request ([`PROVER`] zero), or only the one it names.
+    /// The request's shape is [`SHAPE_JOINT`]: a pool prover is a stranger, and a tail would let
+    /// it (or under a proved tail the seat) choose the body of the question.
     pub const MODE_POOL: u8 = 0;
     /// Mode A: the requester is its own prover. The request is [`CLAIMED`] by its creator at
-    /// creation, with no bond and no claim window: only the requester commits, until the deadline.
+    /// creation, with no claim window: only the requester commits, until the deadline.
     pub const MODE_SELF: u8 = 1;
 
-    /// Created in [`MODE_POOL`], waiting for a prover's bond; also a pool request whose claim
-    /// lapsed with nothing sealed (`Settle` reopens it and returns the bond).
+    /// Created in [`MODE_POOL`], waiting for a prover; also a pool request whose claim lapsed with
+    /// nothing sealed (`Settle` reopens it).
     pub const OPEN: u8 = 0;
-    /// The submitter is fixed: a prover that posted its bond, or the requester itself in
-    /// [`MODE_SELF`]. Only it may commit. After `Commit` (the statement, the pad, a buffer of the
-    /// declared [`BUFFER_LEN`]) it is still claimed while the submitter writes the response into
-    /// the buffer, until `Seal`.
+    /// The submitter is fixed: the prover that claimed it, or the requester itself in
+    /// [`MODE_SELF`]. Only it may commit. After `Commit` (the statement, a buffer of the declared
+    /// [`BUFFER_LEN`]) it is still claimed while the submitter writes the response into the
+    /// buffer, until `Seal` posts the pad and fixes the response.
     pub const CLAIMED: u8 = 1;
-    /// Sealed: the statement and the response commitment `R = Keccak-256(buffer)` are on-chain
-    /// and the buffer can no longer change; the seat posts its release (its masked secret and its
-    /// signature over both).
+    /// Sealed: the statement, the response commitment `R = Keccak-256(buffer)` and the pad are
+    /// on-chain and the buffer can no longer change; the seat posts its release (its masked secret
+    /// and its signature over both).
     pub const COMMITTED: u8 = 2;
     /// The seat's masked secret, xor the pad, is the traffic secret the statement commits to;
-    /// anyone opens the sealed buffer (`Open`), from record 0.
+    /// anyone opens the sealed buffer (`Open`), from record 0. Settled unopened after
+    /// [`OPEN_GRACE`] past [`release_end`]: the seat fee to the seat's owner, the prover fee back
+    /// to the requester (no outcome was reached, and anyone could have opened it).
     pub const RELEASED: u8 = 3;
     /// The response opened, framed and matched the query: the result is set. Prover fee to the
-    /// prover, bond back.
+    /// prover.
     pub const FULFILLED: u8 = 4;
     /// The committed records carry a whole HTTP response that does not answer the query: status,
     /// framing, content type, size, extraction ([`RESULT_CODE`] says which). The server answered
-    /// the requester's question as the requester posed it: prover fee to the prover, bond back.
+    /// the requester's question as the requester posed it: prover fee to the prover. Only a few
+    /// codes are evidence that the value is not there ([`super::negative`]).
     pub const UNANSWERED: u8 = 5;
     /// The committed records carry no HTTP response: a fatal server alert, records that stop
     /// before the message ends, a record that fails its tag, a malformed TLS layer
     /// ([`RESULT_CODE`]: `0x100 | fault` or `0x200 | level << 8 | description` for an alert).
-    /// None of these can be attributed to the prover on-chain: prover fee back to the requester,
-    /// bond back to the prover.
+    /// None of these can be attributed to the prover on-chain: prover fee back to the requester.
     pub const NO_ANSWER: u8 = 6;
     /// No outcome in time. Which one is in [`RESULT_CODE`]:
-    /// * [`EXPIRED_UNCOMMITTED`]: the deadline passed with no commitment. Everything returns:
-    ///   fees to the requester, the bond (if claimed) to the prover.
+    /// * [`EXPIRED_UNCOMMITTED`]: the deadline passed with nothing sealed. Both fees return to
+    ///   the requester.
     /// * [`EXPIRED_SEAT_SILENT`]: committed, but no release by [`release_end`]: fees to the
-    ///   requester, bond to the prover, and the seat logged as silent (`pqtlsn/silent`).
+    ///   requester, and the seat logged as silent (`pqtlsn/silent`).
     /// * [`EXPIRED_FACT_UNPOSTED`]: under [`DISCLOSE_FACT`], committed, but the submitter posted no
     ///   fact by [`release_end`], so the seat had nothing to sign: the same payments, nobody
     ///   logged.
@@ -158,6 +161,13 @@ pub mod request {
     /// proof verifies, so a commitment just before the deadline must not make an honest seat
     /// silent (sol-review-3 M1).
     pub const RELEASE_WINDOW_SLOTS: u64 = 150;
+    /// Slots after [`release_end`] in which anyone may open a [`RELEASED`] request before it may
+    /// be settled unopened (about a day).
+    pub const OPEN_GRACE: u64 = 216_000;
+    /// Slots after `Settle` ([`SETTLE_SLOT`]) after which anyone may close the request (its rent
+    /// to [`PAYER`] all the same); its requester may close it at once. The grace leaves time for
+    /// readers that need the account (a consumer's `Record`, an escrow's `Submit`).
+    pub const CLOSE_GRACE: u64 = 216_000;
     /// Longest template ([`TEMPLATE_LEN`]) a request stores.
     pub const MAX_TEMPLATE: usize = 4096;
     /// Longest server name ([`crate::digest::server_id`]).
@@ -211,8 +221,10 @@ pub mod request {
     pub const SID: usize = 312; // 32
     /// Who paid the rent of the request and its escrow: `CloseRequest` returns it there.
     pub const PAYER: usize = 344; // 32
-    /// The prover's pad on the released secret, set at commit once it opens the statement's pad
-    /// commitment: the secret is the seat's released masked secret xor this.
+    /// The prover's pad on the released secret, set at `Seal` once it opens [`PAD_COMMIT`]: the
+    /// secret is the seat's released masked secret xor this. Not before the response is fixed:
+    /// with the pad, the seat's `SATS_0 xor pad` is the secret, and a seat holding it before `R`
+    /// could seal records of its own for an on-path party.
     pub const PAD: usize = 376; // 32
     /// The response buffer: an account the submitter created for the program (in the transaction
     /// of `Commit`, its rent the submitter's) of [`BUFFER_HEAD`] + [`BUFFER_LEN`] bytes, at
@@ -235,8 +247,8 @@ pub mod request {
     pub const PROVER_FEE: usize = 512; // u64
     /// DREGG base units paid to the seat's owner when its release lands by [`release_end`].
     pub const SEAT_FEE: usize = 520; // u64
-    /// DREGG base units a pool prover posts at claim (0 in [`MODE_SELF`]).
-    pub const BOND: usize = 528; // u64
+    /// The slot of `Settle` (0 before): [`CLOSE_GRACE`] runs from it.
+    pub const SETTLE_SLOT: usize = 528; // u64
     pub const RESULT_SLOT: usize = 536; // u64
     /// The server's `Date` header as unix seconds (0 without one), in [`FULFILLED`] and in
     /// [`UNANSWERED`]: there, an authenticated "as of this date the server returned no such
@@ -277,8 +289,13 @@ pub mod request {
     /// (`crate::fact::FactPolicy::to_bytes`); zero otherwise.
     pub const FACT_POLICY: usize = 578; // 34
     pub const RESULT_VALUE: usize = 612; // 128
-    pub const URL: usize = 740; // up to MAX_URL
-    pub const MAX_URL: usize = 244;
+    /// In [`MODE_POOL`], the only key that may claim, or zero for any; zero in [`MODE_SELF`].
+    pub const PROVER: usize = 740; // 32
+    /// The statement's pad commitment (`crate::digest::pad_commitment`), set at `Commit`; `Seal`
+    /// takes the pad and salt that open it ([`PAD`]).
+    pub const PAD_COMMIT: usize = 772; // 32
+    pub const URL: usize = 804; // up to MAX_URL
+    pub const MAX_URL: usize = 180;
     pub const HEAD_LEN: usize = 984;
     pub const FACT_POLICY_LEN: usize = 34;
 
@@ -309,26 +326,28 @@ pub mod request {
     }
 
     /// The combinations that are implemented: a request's `shape` and `disclosure` with the
-    /// statement's `engine` (`crate::statement::ENGINE_*`) and its number of queries; the session
+    /// statement's `engine` (`crate::statement::ENGINE_*`), its number of queries and, under a
+    /// fact, whether its policy has the subject flag (`crate::fact::FactPolicy::subject`); the session
     /// is two-party (`crate::statement::Statement::check_chain_profile`). The program refuses at
     /// `Commit`, and the seat at its hello, any other:
     /// * joint, full disclosure: either engine;
     /// * a proved tail: the asymmetric engine (the keystream is proved from the notary's garbled
     ///   labels; an authenticated-engine version is designed, not built);
     /// * a prover-held tail: either engine;
-    /// * a fact: joint, the asymmetric engine, one query.
+    /// * a fact: joint, the asymmetric engine, one query, or two with the subject flag (query 1 is
+    ///   the subject).
     #[must_use]
-    pub const fn policy_allows(shape: u8, disclosure: u8, engine: u8, n_queries: u8) -> bool {
+    pub const fn policy_allows(shape: u8, disclosure: u8, engine: u8, n_queries: u8, fact_subject: bool) -> bool {
         use crate::statement::{ENGINE_ASYMMETRIC_SHARED, ENGINE_AUTHENTICATED_SHARED};
         let engine_ok = engine == ENGINE_AUTHENTICATED_SHARED || engine == ENGINE_ASYMMETRIC_SHARED;
         let queries_ok = n_queries >= 1 && n_queries as usize <= MAX_QUERIES;
-        if !engine_ok || !queries_ok {
+        if !engine_ok || !queries_ok || (fact_subject && disclosure != DISCLOSE_FACT) {
             return false;
         }
         match (shape, disclosure) {
             (SHAPE_JOINT | SHAPE_PROVER_TAIL, DISCLOSE_FULL) => true,
             (SHAPE_PROVED_TAIL, DISCLOSE_FULL) => engine == ENGINE_ASYMMETRIC_SHARED,
-            (SHAPE_JOINT, DISCLOSE_FACT) => engine == ENGINE_ASYMMETRIC_SHARED && n_queries == 1,
+            (SHAPE_JOINT, DISCLOSE_FACT) => engine == ENGINE_ASYMMETRIC_SHARED && n_queries == 1 + fact_subject as u8,
             _ => false,
         }
     }
@@ -375,6 +394,8 @@ pub mod request {
 /// the sol-pqtlsn program and the address is the PDA of `(requester, nonce)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Answer<'a> {
+    /// [`request::MODE_SELF`] (the requester proved it) or [`request::MODE_POOL`].
+    pub mode: u8,
     pub server_id: [u8; 32],
     pub template: [u8; 32],
     /// The seat that released the secret and the engine byte the session ran under: a consumer
@@ -413,6 +434,7 @@ pub fn answer(data: &[u8]) -> Option<Answer<'_>> {
     }
     let len = usize::from(*data.get(RESULT_LEN)?);
     Some(Answer {
+        mode: *data.get(MODE)?,
         server_id: arr(data, SERVER_ID)?,
         template: arr(data, TEMPLATE)?,
         seat: arr(data, SEAT)?,
@@ -430,8 +452,8 @@ pub fn answer(data: &[u8]) -> Option<Answer<'_>> {
     })
 }
 
-/// One query's result in a [`request::FULFILLED`] or [`request::UNANSWERED`] request: its code
-/// (0 when it matched), the value's kind and bytes (empty unless it matched).
+/// One query's result in a [`request::FULFILLED`] request: its code (0), the value's kind and
+/// bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct QueryResult<'a> {
     pub code: u32,
@@ -439,24 +461,69 @@ pub struct QueryResult<'a> {
     pub value: &'a [u8],
 }
 
-/// Query `k`'s result; `None` for a request in any other state, `k` past its queries, or a
-/// malformed account. In [`request::UNANSWERED`], [`request::RESULT_DATE`] and
-/// [`request::RESULT_QUERY`] say when the server answered and which query it did not.
+/// Query `k`'s result in a [`request::FULFILLED`] request; `None` in any other state (the rows of
+/// an [`request::UNANSWERED`] request are not answers: a negative is read with [`negative`]), for
+/// `k` past its queries, or a malformed account.
 #[must_use]
 pub fn result(data: &[u8], k: usize) -> Option<QueryResult<'_>> {
     use request::*;
-    if data.get(..8)? != MAGIC || !matches!(*data.get(STATE)?, FULFILLED | UNANSWERED) || k >= usize::from(*data.get(N_QUERIES)?) {
+    if data.get(..8)? != MAGIC || *data.get(STATE)? != FULFILLED || k >= usize::from(*data.get(N_QUERIES)?) {
         return None;
     }
     let (code, kind, len, value) = if k == 0 {
-        let code = if *data.get(STATE)? == UNANSWERED && *data.get(RESULT_QUERY)? == 0 { u32_at(data, RESULT_CODE)? } else { 0 };
-        (code, *data.get(RESULT_KIND)?, *data.get(RESULT_LEN)?, RESULT_VALUE)
+        (0, *data.get(RESULT_KIND)?, *data.get(RESULT_LEN)?, RESULT_VALUE)
     } else {
         let at = usize::try_from(u32_at(data, RESULTS)?).ok()?.checked_add((k - 1) * RESULT_ROW_LEN)?;
         (u32_at(data, at)?, *data.get(at + 4)?, *data.get(at + 5)?, at + 8)
     };
     let len = usize::from(len).min(128);
     Some(QueryResult { code, kind, value: data.get(value..value + len)? })
+}
+
+/// Why the server's response is evidence that a value is not there: the extractor's code for
+/// query [`Negative::query`] (`pqtlsn_sol_extract::Error`), after a status 200 (any other status
+/// fails earlier, with another code).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum NegativeKind {
+    /// The path's target is an object or an array (`TargetNotScalar`).
+    NotScalar = 45,
+    /// The target's JSON type, `null` included, is not the query's (`TargetTypeMismatch`).
+    OtherType = 46,
+    /// The path selects nothing (`TargetNotFound`).
+    Absent = 48,
+}
+
+/// A usable negative: an [`request::UNANSWERED`] request whose server answered status 200 on the
+/// date it says, with the query's path absent, or its value `null` or of another type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Negative {
+    pub query: u8,
+    pub kind: NegativeKind,
+    /// The response's `Date` (unix seconds): as of then, the server had no such value.
+    pub date_unix: u64,
+    pub slot: u64,
+}
+
+/// The negative an [`request::UNANSWERED`] request is evidence of, if any. Only
+/// [`NegativeKind`]'s codes with a server `Date` are: every other code (a status other than 200,
+/// such as 403, 429 or 5xx, a challenge page with another content type, a framing or JSON fault)
+/// says something about the response, not about the value, and a prover at a bad vantage point can
+/// produce it. `None` for any other state or code, or a malformed account.
+#[must_use]
+pub fn negative(data: &[u8]) -> Option<Negative> {
+    use request::*;
+    if data.get(..8)? != MAGIC || *data.get(STATE)? != UNANSWERED {
+        return None;
+    }
+    let kind = match u32_at(data, RESULT_CODE)? {
+        45 => NegativeKind::NotScalar,
+        46 => NegativeKind::OtherType,
+        48 => NegativeKind::Absent,
+        _ => return None,
+    };
+    let date_unix = u64_at(data, RESULT_DATE)?;
+    (date_unix != 0).then_some(Negative { query: *data.get(RESULT_QUERY)?, kind, date_unix, slot: u64_at(data, RESULT_SLOT)? })
 }
 
 #[inline]
@@ -475,5 +542,40 @@ mod tests {
         let want: [u8; 32] = core::array::from_fn(|i| b"0123456789abcdef"[usize::from(if i % 2 == 0 { req[i / 2] >> 4 } else { req[i / 2] & 15 })]);
         assert_eq!(super::request::buffer_seed(&req), want);
         assert_eq!(&super::request::buffer_seed(&[0xab; 32])[..4], b"abab");
+    }
+
+    /// An account in `state` whose first failing query is 1 with `code` and the server's `date`.
+    fn concluded(state: u8, code: u32, date: u64) -> [u8; super::request::HEAD_LEN] {
+        use super::request::*;
+        let mut d = [0u8; HEAD_LEN];
+        d[..8].copy_from_slice(&MAGIC);
+        d[STATE] = state;
+        d[N_QUERIES] = 2;
+        d[RESULT_QUERY] = 1;
+        d[RESULT_CODE..RESULT_CODE + 4].copy_from_slice(&code.to_le_bytes());
+        d[RESULT_DATE..RESULT_DATE + 8].copy_from_slice(&date.to_le_bytes());
+        d[RESULT_SLOT..RESULT_SLOT + 8].copy_from_slice(&7u64.to_le_bytes());
+        d
+    }
+
+    /// Only an UNANSWERED request with codes 45, 46 or 48 and a server date is a negative; its
+    /// rows are never read as answers.
+    #[test]
+    fn only_a_dated_absent_null_or_other_typed_value_is_a_negative() {
+        use super::request::*;
+        use super::{negative, result, Negative, NegativeKind};
+        for (code, kind) in [(45, NegativeKind::NotScalar), (46, NegativeKind::OtherType), (48, NegativeKind::Absent)] {
+            let d = concluded(UNANSWERED, code, 1_700_000_000);
+            assert_eq!(negative(&d), Some(Negative { query: 1, kind, date_unix: 1_700_000_000, slot: 7 }));
+            assert_eq!(result(&d, 0), None, "an UNANSWERED request has no results");
+            assert_eq!(negative(&concluded(UNANSWERED, code, 0)), None, "no server date");
+            assert_eq!(negative(&concluded(FULFILLED, code, 1_700_000_000)), None);
+            assert_eq!(negative(&concluded(NO_ANSWER, code, 1_700_000_000)), None);
+        }
+        // A status other than 200 (5), a challenge page's content type (22), a JSON fault (34).
+        for code in [5, 22, 34, 47, 49] {
+            assert_eq!(negative(&concluded(UNANSWERED, code, 1_700_000_000)), None, "code {code}");
+        }
+        assert!(result(&concluded(FULFILLED, 0, 1), 0).is_some());
     }
 }

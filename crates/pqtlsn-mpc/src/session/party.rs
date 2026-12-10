@@ -88,6 +88,8 @@ pub struct SessionParty {
     /// Seat, chain-ordered release: how it posts its release, and the Solana key that owns its
     /// seat in the request's seat set.
     pub(crate) releaser: Option<(Arc<dyn crate::chain::Releaser>, [u8; 32])>,
+    /// Seat, chain-ordered release: the least seat fee it works for ([`crate::chain::check_seat_fee`]).
+    pub(crate) min_seat_fee: u64,
 }
 
 /// Stages prepared before the `ClientHello`: the handshake stage built (authenticated engine), or
@@ -183,11 +185,21 @@ impl SessionParty {
             chain_response: None,
             chain_poll: (Duration::from_millis(500), Duration::from_secs(300)),
             releaser: None,
+            min_seat_fee: 0,
         }
     }
 
     /// Channels, base OTs, and all preprocessing. Nothing here depends on the TLS session.
+    ///
+    /// A seat under chain-ordered release first admits the request ([`crate::chain::admit`]), before
+    /// any work: a seat in this process has no hello where it would.
     pub fn link(&mut self) -> Result<()> {
+        if self.party.me() != 0 && self.cfg.release == crate::quorum::ReleaseOrder::ChainOrdered {
+            let view = self.chain.as_deref().ok_or(MpcError::Refused("chain-ordered release without a chain to watch"))?;
+            let (_, owner) = self.releaser.as_ref().ok_or(MpcError::Refused("chain-ordered release without a way to post it"))?;
+            let pk = self.identity.jorts_public_key().ok_or(MpcError::Refused("this seat holds no Jorts key"))?;
+            crate::chain::admit(view, &self.cfg, &pk, owner, self.min_seat_fee)?;
+        }
         if self.cfg.seal_links {
             let sid = self.party.sid;
             self.party.net.secure_links(&*self.identity, &self.roster, &sid, &mut self.party.prg)?;
@@ -223,6 +235,12 @@ impl SessionParty {
     /// owns its seat in the request's seat set ([`crate::chain::check_seat`]).
     pub fn set_releaser(&mut self, releaser: Arc<dyn crate::chain::Releaser>, owner: [u8; 32]) {
         self.releaser = Some((releaser, owner));
+    }
+
+    /// Seat, chain-ordered release: the least seat fee ([`pqtlsn_sol_wire::account::request::SEAT_FEE`])
+    /// it works for; it refuses a request that pays less before any work. Default 0.
+    pub fn set_min_seat_fee(&mut self, min_seat_fee: u64) {
+        self.min_seat_fee = min_seat_fee;
     }
 
     /// Every secret byte string this party holds in the clear: its share of `SATS_0`, the prover's

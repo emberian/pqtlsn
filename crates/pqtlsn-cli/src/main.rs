@@ -122,6 +122,10 @@ struct SolArgs {
     /// a request whose seat lists its key with this owner.
     #[arg(long = "sol-seat-owner")]
     sol_seat_owner: Option<String>,
+    /// The notary run in this process: the least seat fee (DREGG base units) it works for; it
+    /// refuses a request whose seat fee is lower before any work.
+    #[arg(long = "sol-seat-min-fee", default_value_t = 0)]
+    sol_seat_min_fee: u64,
     /// The notary run in this process: the shell command it runs to post its own release, with
     /// `PQTLSN_SOL_RELEASE` set to its release file and `PQTLSN_SOL_REQUEST` to the request
     /// account (for example `pqtlsn-sol release ... --request "$PQTLSN_SOL_REQUEST" --file
@@ -139,6 +143,7 @@ struct Sol {
     timeout: Duration,
     seat_seed: Option<(String, [u8; 32])>,
     seat_owner: Option<[u8; 32]>,
+    seat_min_fee: u64,
     release_cmd: Option<String>,
 }
 
@@ -181,18 +186,23 @@ impl SolArgs {
             timeout: Duration::from_secs(self.sol_timeout),
             seat_seed,
             seat_owner,
+            seat_min_fee: self.sol_seat_min_fee,
             release_cmd: self.sol_release_cmd.clone(),
         }))
     }
 }
 
 #[derive(Subcommand)]
+// Parsed once and matched by value: the size of the largest variant costs nothing.
+#[allow(clippy::large_enum_variant)]
 enum Commands {
     /// Probe live TLS servers for pure MLKEM1024 and hybrid X25519MLKEM768 support, under each
     /// cipher suite.
     Probe { host_port: String },
-    /// Print the request template digest `notarize` will put in the statement for this GET: what
-    /// a sol-pqtlsn request account must carry (`pqtlsn-sol create-request --template`).
+    /// Print the request template digest `notarize` will put in the statement for this GET (or
+    /// POST, with `--data`): what a sol-pqtlsn request account must carry (`pqtlsn-sol
+    /// create-request --template`). Give the same `--header`, `--redact-header`, `--data` and
+    /// `--redact-body` as the session.
     Template {
         #[arg(long)]
         url: String,
@@ -201,6 +211,12 @@ enum Commands {
         /// Extra HTTP header as `Name: value`; may be repeated.
         #[arg(long = "header")]
         headers: Vec<String>,
+        /// A POST whose body is this file.
+        #[arg(long)]
+        data: Option<String>,
+        /// The body is a hole in the template (any bytes of its length).
+        #[arg(long, requires = "data")]
+        redact_body: bool,
         /// Also write the encoded template (`pqtlsn_tls::request::encode_template`), the bytes
         /// whose digest is printed: what `pqtlsn-sol create-request --template-file` and
         /// `consumer-init --template-file` read.
@@ -259,6 +275,15 @@ enum Commands {
         /// With `--notary`, the notary must serve it (`notary-serve --serve-proved-tail`).
         #[arg(long)]
         proved_tail: bool,
+        /// Keep the POST body private: a hole in the template, any bytes of its length (needed by
+        /// `--prover-tail`).
+        #[arg(long, requires = "data")]
+        redact_body: bool,
+        /// Split the request at a client `KeyUpdate` before the body; this prover seals the
+        /// body alone (`RequestSplit::ProverTail`), so the receipt attests only its length. Needs
+        /// `--redact-body`. With `--notary`, the notary must serve it (daemon `limits.prover_tail`).
+        #[arg(long, requires = "redact_body", conflicts_with = "proved_tail")]
+        prover_tail: bool,
         #[command(flatten)]
         sol: SolArgs,
     },
@@ -479,12 +504,41 @@ fn connect(host: &str, port: u16) -> Result<std::net::TcpStream, String> {
 
 /// The encoded template of the GET `notarize` builds for `url` with `headers`, the values of
 /// `redact` hidden (the request a seat checks against the grammar), with the request's length.
-fn template_encoded(url: &HttpsUrl, raw_headers: &[String], redact: &[String]) -> Result<(Vec<u8>, usize), String> {
-    let request = pqtlsn_tls::http::build_get_request(&url.host, &url.path, &parse_headers(raw_headers)?).map_err(|e| e.to_string())?;
-    let private = header_value_ranges(&request, redact);
+/// The request a session sends (a GET, or a POST of `data`) and its private ranges: the values
+/// of the `redact` headers and, with `redact_body`, the body.
+fn request_of(
+    url: &HttpsUrl,
+    raw_headers: &[String],
+    redact: &[String],
+    data: Option<&[u8]>,
+    redact_body: bool,
+) -> Result<(Vec<u8>, Vec<std::ops::Range<usize>>), String> {
+    let headers = parse_headers(raw_headers)?;
+    let request = match data {
+        None => pqtlsn_tls::http::build_get_request(&url.host, &url.path, &headers),
+        Some(body) => pqtlsn_tls::http::build_post_request(&url.host, &url.path, &headers, body),
+    }
+    .map_err(|e| e.to_string())?;
+    let mut private = header_value_ranges(&request, redact);
     if private.len() != redact.len() {
         return Err("every --redact-header must name a header given with --header".into());
     }
+    match data {
+        Some(body) if redact_body && !body.is_empty() => private.push(request.len() - body.len()..request.len()),
+        _ if redact_body => return Err("--redact-body needs a nonempty --data".into()),
+        _ => {}
+    }
+    Ok((request, private))
+}
+
+fn template_encoded(
+    url: &HttpsUrl,
+    raw_headers: &[String],
+    redact: &[String],
+    data: Option<&[u8]>,
+    redact_body: bool,
+) -> Result<(Vec<u8>, usize), String> {
+    let (request, private) = request_of(url, raw_headers, redact, data, redact_body)?;
     let t = pqtlsn_tls::request::redact(&request, &private);
     pqtlsn_tls::request::check_request(&t, &private, &url.host).map_err(|e| format!("the request is outside the grammar the seats check: {e:?}"))?;
     Ok((pqtlsn_tls::request::encode_template(&t, &private), request.len()))
@@ -492,9 +546,16 @@ fn template_encoded(url: &HttpsUrl, raw_headers: &[String], redact: &[String]) -
 
 /// Print the template digest, as the statement carries it; with `out`, write the encoded
 /// template there too.
-fn template(url_text: &str, raw_headers: &[String], redact: &[String], out: Option<&std::path::Path>) -> Result<(), String> {
+fn template(
+    url_text: &str,
+    raw_headers: &[String],
+    redact: &[String],
+    data: Option<&[u8]>,
+    redact_body: bool,
+    out: Option<&std::path::Path>,
+) -> Result<(), String> {
     let url = parse_https_url(url_text)?;
-    let (encoded, request_len) = template_encoded(&url, raw_headers, redact)?;
+    let (encoded, request_len) = template_encoded(&url, raw_headers, redact, data, redact_body)?;
     let digest = pqtlsn_tls::request::template_digest(&encoded);
     if let Some(path) = out {
         let tmp = path.with_extension("tmp");
@@ -591,6 +652,10 @@ struct RequestOptions {
     notary_holds_connection: bool,
     /// [`RequestSplit::ProvedTail`] with `update_requested`.
     proved_tail: bool,
+    /// The body is private (a template hole).
+    redact_body: bool,
+    /// [`RequestSplit::ProverTail`] with `update_requested`: this prover seals the private body.
+    prover_tail: bool,
 }
 
 /// Where the notary seats run.
@@ -638,7 +703,6 @@ fn notarize(
     sol: Option<&Sol>,
 ) -> Result<(), String> {
     let url = parse_https_url(url_text)?;
-    let headers = parse_headers(raw_headers)?;
     let (group, suite) = match key_exchange {
         KeyExchange::Shared => choose_group(&url, choice, suite_choice)?,
         KeyExchange::SplitHybrid if matches!(choice, GroupChoice::Pure) => {
@@ -646,15 +710,7 @@ fn notarize(
         }
         KeyExchange::SplitHybrid => choose_group(&url, GroupChoice::Hybrid, suite_choice)?,
     };
-    let request = match &options.data {
-        None => pqtlsn_tls::http::build_get_request(&url.host, &url.path, &headers),
-        Some(body) => pqtlsn_tls::http::build_post_request(&url.host, &url.path, &headers, body),
-    }
-    .map_err(|e| e.to_string())?;
-    let private = header_value_ranges(&request, redact_headers);
-    if private.len() != redact_headers.len() {
-        return Err("every --redact-header must name a header given with --header".into());
-    }
+    let (request, private) = request_of(&url, raw_headers, redact_headers, options.data.as_deref(), options.redact_body)?;
     let mode = if seats == 1 { Mode::TwoParty } else { Mode::Quorum { seats, threshold } };
     let mut cfg = Config::new(group, suite, mode);
     cfg.max_request_len = request.len();
@@ -663,6 +719,12 @@ fn notarize(
         // The computation encrypts only through the last redacted line.
         let split = pqtlsn_mpc::keyupdate::split_point(&pqtlsn_tls::request::redact(&request, &private), &private);
         cfg.max_request_len = (split + 1).max(16);
+    }
+    if options.prover_tail {
+        cfg.request_split = pqtlsn_mpc::keyupdate::RequestSplit::ProverTail { ask_server: true };
+        // The computation encrypts the head; the body (the last private range) is this prover's.
+        let tail = private.last().map_or(request.len(), |r| r.start);
+        cfg.max_request_len = (tail + 1).max(16);
     }
     if options.notary_holds_connection {
         if seats != 1 {
@@ -766,6 +828,7 @@ fn in_process_seat_watch(s: &mut Session, sol: &Sol) -> Result<(), String> {
         timeout: sol.timeout,
         releaser: Some(releaser),
         owner,
+        min_seat_fee: sol.seat_min_fee,
     };
     watch.attach(&mut s.parties[1]);
     Ok(())
@@ -838,7 +901,7 @@ fn read_seed(path: &str) -> Result<[u8; 32], String> {
 ///   "limits": { "max_request_len": 16383, "puzzle_bits": 18, "provers": null, "split_hybrid": false,
 ///               "proved_tail": false, "prover_tail": false, "hold_connection_port": null },
 ///   "chain": { "rpc": ["127.0.0.1:8899", "https://rpc.example.org"], "program": "<base58>",
-///              "genesis": "<base58>", "poll_ms": 500, "timeout_s": 300 },
+///              "genesis": "<base58>", "poll_ms": 500, "timeout_s": 300, "min_seat_fee": 0 },
 ///   "log": "-" }
 /// ```
 ///
@@ -847,7 +910,8 @@ fn read_seed(path: &str) -> Result<[u8; 32], String> {
 /// `127.0.0.1:port`, or `https://`), at the `commitment` its operator chooses (default finalized), the program whose request accounts it reads, the
 /// cluster's genesis hash (default: the validator's answer), `owner`, the Solana key (base58) that
 /// owns this seat (the seat works only for requests whose seat holds its key with this
-/// owner), and `release_cmd`, the shell command that posts its release (`PQTLSN_SOL_RELEASE`
+/// owner), `min_seat_fee`, the least seat fee in DREGG base units it works for (default 0; a
+/// request paying less is refused at the hello), and `release_cmd`, the shell command that posts its release (`PQTLSN_SOL_RELEASE`
 /// the file, `PQTLSN_SOL_REQUEST` the account; e.g. `pqtlsn-sol release ...`), its files under
 /// `release_dir`. Without it chain-ordered sessions are refused. A seat that signs for the program holds a Jorts key: in the signer
 /// (`notary-signer --jorts-seed-file`), or here with `"jorts_seed_file"` beside `"seed_file"` (the
@@ -978,6 +1042,7 @@ fn notary_daemon(path: &str) -> Result<(), String> {
                         cmd: str_of(ch, "release_cmd").ok_or_else(|| bad("chain.release_cmd (the seat posts its own release)"))?,
                     })),
                     owner: b58_32("chain.owner", &str_of(ch, "owner").ok_or_else(|| bad("chain.owner (the Solana key owning this seat)"))?)?,
+                    min_seat_fee: num(ch, "min_seat_fee", 0)?,
                 })
             }
         },
@@ -1171,7 +1236,10 @@ fn main() {
     let cli = Cli::parse();
     let result = match cli.command {
         Commands::Probe { host_port } => probe(&host_port),
-        Commands::Template { url, redact_header, headers, out } => template(&url, &headers, &redact_header, out.as_deref()),
+        Commands::Template { url, redact_header, headers, data, redact_body, out } => match data.as_deref().map(std::fs::read).transpose() {
+            Ok(d) => template(&url, &headers, &redact_header, d.as_deref(), redact_body, out.as_deref()),
+            Err(e) => Err(format!("--data: {e}")),
+        },
         Commands::NotaryServe { listen, engine, serve_split_hybrid, serve_proved_tail, sessions, hold_connection } => {
             notary_serve(&listen, &engine, serve_split_hybrid, serve_proved_tail, hold_connection, sessions)
         }
@@ -1200,6 +1268,8 @@ fn main() {
             data,
             notary_holds_connection,
             proved_tail,
+            redact_body,
+            prover_tail,
             sol,
         } => {
             let sol = match sol.resolve() {
@@ -1229,7 +1299,7 @@ fn main() {
                 engine.engine(),
                 kx,
                 notary.as_deref().map_or(Remote::InProcess, Remote::Pair),
-                &RequestOptions { data, notary_holds_connection, proved_tail },
+                &RequestOptions { data, notary_holds_connection, proved_tail, redact_body, prover_tail },
                 &out,
                 sol.as_ref(),
             )
@@ -1300,9 +1370,9 @@ mod tests {
         let path = dir.join("t.bin");
         let (url, headers, redact) =
             ("https://api.example.com/v1/price?symbol=DREGG", ["Authorization: Bearer x".to_string()], ["Authorization".to_string()]);
-        super::template(url, &headers, &redact, Some(&path)).unwrap();
+        super::template(url, &headers, &redact, None, false, Some(&path)).unwrap();
         let written = std::fs::read(&path).unwrap();
-        let (encoded, _) = super::template_encoded(&super::parse_https_url(url).unwrap(), &headers, &redact).unwrap();
+        let (encoded, _) = super::template_encoded(&super::parse_https_url(url).unwrap(), &headers, &redact, None, false).unwrap();
         assert_eq!(written, encoded);
         let (_, digest) = pqtlsn_tls::request::check_template(&written, "api.example.com").unwrap();
         assert_eq!(digest, pqtlsn_tls::request::template_digest(&encoded));

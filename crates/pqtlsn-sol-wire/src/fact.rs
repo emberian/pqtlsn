@@ -11,6 +11,17 @@
 //! seat, as a false answer does; the seat alone, even a counterparty's, cannot conclude anything
 //! the submitter did not post, and a release signed for one commitment or one output is worthless
 //! for another.
+//!
+//! # Whom a fact is about
+//!
+//! What the seat checks is that the server named in the request answered the template, and that
+//! the member at the pointer satisfies the predicate. Which account the template addresses is
+//! decided by the credential inside it, which is private. So a fact **without a subject** is about
+//! the holder of the credential in the template, not about the requester ([`about`]). A policy with
+//! the subject flag ([`FactPolicy::subject`]) asks a second query, a member of the same JSON object
+//! that names the account, disclosed in full: the submitter posts it with the output and the
+//! response's `Date` ([`FactBody`]), the seat signs only if they are what it read from the
+//! response, and the program stores the subject as result row 1 and the date as `RESULT_DATE`.
 
 use crate::Keccak;
 
@@ -29,6 +40,10 @@ pub const KECCAK256: u8 = 4;
 pub const MAX_DIGITS: usize = 20;
 /// Most bytes of a hashed string value (one Keccak-f block).
 pub const MAX_STRING: usize = 134;
+/// Most bytes of a subject (the extractor's longest value).
+pub const MAX_SUBJECT: usize = 128;
+/// In the policy's first byte, beside the predicate: query 1 is the subject.
+pub const SUBJECT_FLAG: u8 = 0x80;
 
 /// The answer's `RESULT_KIND` for a concluded fact; its value is the one output byte.
 pub const KIND_FACT: u8 = 0x10;
@@ -36,20 +51,24 @@ pub const KIND_FACT: u8 = 0x10;
 /// Instruction tags: the submitter's `PostFact` (data: the output byte) and the seat's
 /// `FactRelease` (data: its Everyday80 signature over [`FactRelease::digest`]). (Tag 29, a fact
 /// release naming a seat index, is retired.)
+/// `PostFact` data is [`FactBody::post_bytes`].
 pub const POST_FACT: u8 = 28;
 pub const FACT_RELEASE: u8 = 36;
 
 /// Domains.
-pub const BODY_DOMAIN: &[u8] = b"sol-pqtlsn/fact-body/v1";
+pub const BODY_DOMAIN: &[u8] = b"sol-pqtlsn/fact-body/v2";
 pub const FACT_RELEASE_DOMAIN: &[u8] = b"sol-pqtlsn/fact-release/v2";
 
 /// The predicate a request names, with its constant: decimal ASCII digits (no leading zero) for
-/// [`AT_LEAST`], [`AT_MOST`], [`EQUALS`]; the 32-byte digest for [`KECCAK256`].
+/// [`AT_LEAST`], [`AT_MOST`], [`EQUALS`]; the 32-byte digest for [`KECCAK256`]. With `subject`,
+/// the request has two queries and query 1 is the subject (encoded as [`SUBJECT_FLAG`] in the
+/// first byte).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FactPolicy {
     pub predicate: u8,
     pub len: u8,
     pub constant: [u8; 32],
+    pub subject: bool,
 }
 
 /// Length of [`FactPolicy::to_bytes`].
@@ -71,7 +90,23 @@ impl FactPolicy {
         }
         let mut c = [0u8; 32];
         c[..constant.len()].copy_from_slice(constant);
-        Some(Self { predicate, len: constant.len() as u8, constant: c })
+        Some(Self { predicate, len: constant.len() as u8, constant: c, subject: false })
+    }
+
+    /// The same policy with query 1 as its subject.
+    #[must_use]
+    pub const fn with_subject(self) -> Self {
+        Self { subject: true, ..self }
+    }
+
+    /// How many queries a request under this policy asks: the value, and the subject if flagged.
+    #[must_use]
+    pub const fn n_queries(&self) -> u8 {
+        if self.subject {
+            2
+        } else {
+            1
+        }
     }
 
     #[must_use]
@@ -82,7 +117,7 @@ impl FactPolicy {
     #[must_use]
     pub fn to_bytes(&self) -> [u8; POLICY_BYTES] {
         let mut b = [0u8; POLICY_BYTES];
-        b[0] = self.predicate;
+        b[0] = self.predicate | if self.subject { SUBJECT_FLAG } else { 0 };
         b[1] = self.len;
         b[2..].copy_from_slice(&self.constant);
         b
@@ -95,30 +130,141 @@ impl FactPolicy {
             return None;
         }
         let len = usize::from(b[1]);
-        let p = Self::new(b[0], b.get(2..2 + len)?)?;
+        let mut p = Self::new(b[0] & !SUBJECT_FLAG, b.get(2..2 + len)?)?;
+        p.subject = b[0] & SUBJECT_FLAG != 0;
         (p.to_bytes() == *b).then_some(p)
     }
 }
 
-/// A claimed fact: the request's policy and the output the submitter posts (1 or 0; always 1 for
-/// [`KECCAK256`]).
+/// Whom a fact under `policy` is about, as every place that prints a fact says it.
+#[must_use]
+pub const fn about(policy: &FactPolicy) -> &'static str {
+    if policy.subject {
+        "about the subject named in the same JSON object (result row 1)"
+    } else {
+        "about the holder of the credential in the template, not bound to the requester"
+    }
+}
+
+/// A fact's subject: the JSON type the extractor gave query 1's value (`pqtlsn_sol_extract`
+/// `TYPE_*`) and its bytes as written; kind 0 and no bytes for a policy without a subject.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FactSubject {
+    pub kind: u8,
+    pub len: u8,
+    pub bytes: [u8; MAX_SUBJECT],
+}
+
+impl FactSubject {
+    pub const NONE: Self = Self { kind: 0, len: 0, bytes: [0; MAX_SUBJECT] };
+
+    /// `None` for kind 0, more than [`MAX_SUBJECT`] bytes, or no bytes.
+    #[must_use]
+    pub fn new(kind: u8, value: &[u8]) -> Option<Self> {
+        if kind == 0 || value.is_empty() || value.len() > MAX_SUBJECT {
+            return None;
+        }
+        let mut bytes = [0u8; MAX_SUBJECT];
+        bytes[..value.len()].copy_from_slice(value);
+        Some(Self { kind, len: value.len() as u8, bytes })
+    }
+
+    #[must_use]
+    pub fn value(&self) -> &[u8] {
+        &self.bytes[..usize::from(self.len).min(MAX_SUBJECT)]
+    }
+}
+
+/// A claimed fact: the request's policy, the output the submitter posts (1 or 0; always 1 for
+/// [`KECCAK256`]), the subject (only under a policy with the subject flag) and the response's
+/// `Date` as unix seconds (0 when it had none).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FactBody {
     pub policy: FactPolicy,
     pub output: u8,
+    pub subject: FactSubject,
+    pub date_unix: u64,
 }
 
+/// Length of [`FactBody::post_bytes`] before the subject's bytes.
+pub const POST_HEAD: usize = 1 + 1 + 1 + 8;
+
 impl FactBody {
-    /// `None` unless the output is 0 or 1, and 1 for an assertion.
+    /// `None` unless the output is 0 or 1 (1 for an assertion) and a subject is present exactly
+    /// when the policy has the subject flag.
     #[must_use]
-    pub fn new(policy: FactPolicy, output: u8) -> Option<Self> {
-        (output <= 1 && (policy.predicate != KECCAK256 || output == 1)).then_some(Self { policy, output })
+    pub fn new(policy: FactPolicy, output: u8, subject: Option<FactSubject>, date_unix: u64) -> Option<Self> {
+        let ok = output <= 1 && (policy.predicate != KECCAK256 || output == 1) && subject.is_some() == policy.subject;
+        ok.then_some(Self { policy, output, subject: subject.unwrap_or(FactSubject::NONE), date_unix })
     }
 
-    /// `Keccak-256(domain || predicate || len || constant (32) || output)`.
+    /// `Keccak-256(domain || policy (34) || output || subject kind || subject len || subject bytes
+    /// || date_unix (8, LE))`.
     #[must_use]
     pub fn digest<H: Keccak>(&self, h: &H) -> [u8; 32] {
-        h.hashv(&[BODY_DOMAIN, &self.policy.to_bytes(), &[self.output]])
+        h.hashv(&[
+            BODY_DOMAIN,
+            &self.policy.to_bytes(),
+            &[self.output, self.subject.kind, self.subject.len],
+            self.subject.value(),
+            &self.date_unix.to_le_bytes(),
+        ])
+    }
+
+    /// `PostFact` data: `output || subject kind || subject len || date_unix (8, LE) || subject
+    /// bytes`. Returns the buffer and its length.
+    #[must_use]
+    pub fn post_bytes(&self) -> ([u8; POST_HEAD + MAX_SUBJECT], usize) {
+        let mut b = [0u8; POST_HEAD + MAX_SUBJECT];
+        b[0] = self.output;
+        b[1] = self.subject.kind;
+        b[2] = self.subject.len;
+        b[3..11].copy_from_slice(&self.date_unix.to_le_bytes());
+        let n = self.subject.value().len();
+        b[POST_HEAD..POST_HEAD + n].copy_from_slice(self.subject.value());
+        (b, POST_HEAD + n)
+    }
+
+    /// Parse `PostFact` data under the request's `policy`, checked as [`FactBody::new`] checks.
+    #[must_use]
+    pub fn from_post_bytes(policy: FactPolicy, d: &[u8]) -> Option<Self> {
+        let (&[output, kind, len], rest) = d.split_first_chunk::<3>()?;
+        let (date, value) = rest.split_first_chunk::<8>()?;
+        if value.len() != usize::from(len) {
+            return None;
+        }
+        let subject = if kind == 0 && len == 0 { None } else { Some(FactSubject::new(kind, value)?) };
+        Self::new(policy, output, subject, u64::from_le_bytes(*date))
+    }
+}
+
+/// How a fact is printed: the predicate and constant, the output, whom it is about ([`about`]),
+/// the subject (as text when it is UTF-8, else hex) and the response's `Date`.
+impl core::fmt::Display for FactBody {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let p = &self.policy;
+        let op = match p.predicate {
+            AT_LEAST => ">=",
+            AT_MOST => "<=",
+            EQUALS => "==",
+            _ => "keccak256 ==",
+        };
+        write!(f, "value {op} ")?;
+        match core::str::from_utf8(p.constant()) {
+            Ok(t) if p.predicate != KECCAK256 => write!(f, "{t}")?,
+            _ => p.constant().iter().try_for_each(|b| write!(f, "{b:02x}"))?,
+        }
+        write!(f, ": {}, {}", if self.output == 1 { "true" } else { "false" }, about(p))?;
+        if p.subject {
+            match core::str::from_utf8(self.subject.value()) {
+                Ok(t) => write!(f, ", subject {t:?}")?,
+                Err(_) => {
+                    write!(f, ", subject 0x")?;
+                    self.subject.value().iter().try_for_each(|b| write!(f, "{b:02x}"))?;
+                }
+            }
+        }
+        write!(f, ", Date {} (unix; 0 = none)", self.date_unix)
     }
 }
 
@@ -202,15 +348,46 @@ mod tests {
         let mut b = p.to_bytes();
         b[10] = 1; // a byte past the constant
         assert_eq!(FactPolicy::from_bytes(&b), None);
-        assert!(FactBody::new(FactPolicy::new(KECCAK256, &[1; 32]).unwrap(), 0).is_none());
-        assert!(FactBody::new(p, 2).is_none());
+        assert!(FactBody::new(FactPolicy::new(KECCAK256, &[1; 32]).unwrap(), 0, None, 0).is_none());
+        assert!(FactBody::new(p, 2, None, 0).is_none());
+        // The subject flag round-trips and asks two queries; a subject only under it.
+        let ps = p.with_subject();
+        assert_eq!((p.n_queries(), ps.n_queries()), (1, 2));
+        assert_eq!(FactPolicy::from_bytes(&ps.to_bytes()), Some(ps));
+        assert_eq!(ps.to_bytes()[0], AT_MOST | SUBJECT_FLAG);
+        let who = FactSubject::new(1, b"alice").unwrap();
+        assert!(FactBody::new(ps, 1, None, 0).is_none(), "no subject under the flag");
+        assert!(FactBody::new(p, 1, Some(who), 0).is_none(), "a subject without the flag");
+        assert!(FactSubject::new(1, &[b'a'; MAX_SUBJECT + 1]).is_none());
+        assert!(FactSubject::new(0, b"a").is_none());
+        assert_ne!(about(&p), about(&ps));
+    }
+
+    #[test]
+    fn a_posted_fact_round_trips_and_its_digest_binds_the_subject_and_date() {
+        let p = FactPolicy::new(AT_LEAST, b"1000").unwrap().with_subject();
+        let who = FactSubject::new(1, b"alice").unwrap();
+        let body = FactBody::new(p, 1, Some(who), 1_765_000_000).unwrap();
+        let (b, n) = body.post_bytes();
+        assert_eq!(FactBody::from_post_bytes(p, &b[..n]), Some(body));
+        assert_eq!(FactBody::from_post_bytes(p, &b[..n - 1]), None, "a short subject");
+        assert_eq!(FactBody::from_post_bytes(FactPolicy { subject: false, ..p }, &b[..n]), None, "a subject the policy did not ask");
+        let d = body.digest(&H);
+        let other = FactBody { subject: FactSubject::new(1, b"mallory").unwrap(), ..body };
+        assert_ne!(d, other.digest(&H));
+        assert_ne!(d, FactBody { subject: FactSubject::new(2, b"alice").unwrap(), ..body }.digest(&H));
+        assert_ne!(d, FactBody { date_unix: 1, ..body }.digest(&H));
+        let plain = FactBody::new(FactPolicy { subject: false, ..p }, 1, None, 7).unwrap();
+        let (b, n) = plain.post_bytes();
+        assert_eq!(n, POST_HEAD);
+        assert_eq!(FactBody::from_post_bytes(plain.policy, &b[..n]), Some(plain));
     }
 
     #[test]
     fn a_release_digest_binds_every_field() {
         let p = FactPolicy::new(AT_LEAST, b"1000").unwrap();
-        let yes = FactBody::new(p, 1).unwrap().digest(&H);
-        let no = FactBody::new(p, 0).unwrap().digest(&H);
+        let yes = FactBody::new(p, 1, None, 0).unwrap().digest(&H);
+        let no = FactBody::new(p, 0, None, 0).unwrap().digest(&H);
         assert_ne!(yes, no);
         let r = FactRelease { program_id: [1; 32], request: [2; 32], statement_digest: [3; 32], resp_commit: [4; 32], n_records: 5, fact: yes };
         assert_eq!(FactRelease::from_bytes(&r.to_bytes()), Some(r));

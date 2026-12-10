@@ -1232,11 +1232,13 @@ mod tests {
     #[test]
     fn anti_reroll_one_statement_per_session() {
         let (mut s, _) = synthetic(3, 2, &[]);
-        s.commit_and_release(&statement(&s, 1)).unwrap();
+        let first = statement(&s, 1);
+        s.commit_and_release(&first).unwrap();
         // The prover has read the response and would like a different one attested.
-        assert_eq!(s.commit_and_release(&statement(&s, 2)).unwrap_err(), MpcError::Refused("fewer than t seats signed the statement"));
+        let other = Statement { resp_ciphertext_commit: [2; 32], ..first.clone() };
+        assert_eq!(s.commit_and_release(&other).unwrap_err(), MpcError::Refused("fewer than t seats signed the statement"));
         // Even the same statement is not signed twice once shares are out.
-        assert!(s.commit_and_release(&statement(&s, 1)).is_err());
+        assert!(s.commit_and_release(&first).is_err());
         assert!(s.parties[1..].iter().all(|p| p.released));
     }
 
@@ -1247,13 +1249,16 @@ mod tests {
         for seat in [1, 3] {
             s.parties[seat + 1].party.fault = Fault::RefuseToSign;
         }
-        assert_eq!(s.commit_and_release(&statement(&s, 1)).unwrap_err(), MpcError::Refused("fewer than t seats signed the statement"));
+        // One statement, its time included: built again after a second boundary it would be
+        // another statement, which the seats that signed this one refuse.
+        let st = statement(&s, 1);
+        assert_eq!(s.commit_and_release(&st).unwrap_err(), MpcError::Refused("fewer than t seats signed the statement"));
         assert!(s.parties[1..].iter().all(|p| !p.released));
         // The two seats that signed statement 1 will not sign statement 2 ...
         s.parties[2].party.fault = Fault::None;
         s.parties[4].party.fault = Fault::None;
         // ... but the session can still complete statement 1 once enough seats agree.
-        let r = s.commit_and_release(&statement(&s, 1)).unwrap();
+        let r = s.commit_and_release(&st).unwrap();
         assert_eq!(r.server_application_traffic_secret, sats);
     }
 
@@ -1263,7 +1268,8 @@ mod tests {
         for seat in [2, 3] {
             s.parties[seat + 1].party.fault = Fault::RefuseToSign;
         }
-        assert!(s.commit_and_release(&statement(&s, 1)).is_err()); // seats 0 and 1 are now bound to statement 1
+        let first = statement(&s, 1);
+        assert!(s.commit_and_release(&first).is_err()); // seats 0 and 1 are now bound to statement 1
         for p in &mut s.parties {
             p.party.fault = Fault::None;
         }
@@ -1272,7 +1278,9 @@ mod tests {
         for seat in [2, 3] {
             s.parties[seat + 1].resp_commit = Some([2; 32]);
         }
-        assert_eq!(s.commit_and_release(&statement(&s, 2)).unwrap_err(), MpcError::Refused("fewer than t seats signed the statement"));
+        // Statement 2 differs from statement 1 in its response alone (the same time).
+        let second = Statement { resp_ciphertext_commit: [2; 32], ..first };
+        assert_eq!(s.commit_and_release(&second).unwrap_err(), MpcError::Refused("fewer than t seats signed the statement"));
         assert!(s.parties[1..].iter().all(|p| !p.released));
     }
 

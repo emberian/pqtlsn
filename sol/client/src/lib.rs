@@ -155,13 +155,13 @@ impl Ix {
         )
     }
 
-    pub fn claim(&self, prover: Address, req: Address, prover_token: Address) -> Instruction {
-        self.ix(vec![rs(prover), w(req), w(prover_token), w(self.pdas.escrow(&req)), r(dregg_mint()), r(token_2022())], vec![ix::CLAIM])
+    /// A pool prover claims an open request (one that names no prover, or names it).
+    pub fn claim(&self, prover: Address, req: Address) -> Instruction {
+        self.ix(vec![rs(prover), w(req)], vec![ix::CLAIM])
     }
 
-    /// The statement and pad, and a response buffer of `buffer_len` bytes, its rent paid by the
-    /// submitter (design D11: the upload that follows is the commitment, fixed by [`Ix::seal`]).
-    #[allow(clippy::too_many_arguments)]
+    /// The statement, and a response buffer of `buffer_len` bytes, its rent paid by the submitter
+    /// (design D11: the upload that follows is the commitment, fixed by [`Ix::seal`]).
     pub fn commit(
         &self,
         submitter: Address,
@@ -169,11 +169,9 @@ impl Ix {
         seat: Address,
         statement: &[u8; pqtlsn_sol_wire::statement::STATEMENT_LEN],
         buffer_len: u32,
-        pad: &[u8; 32],
-        salt: &[u8; 32],
     ) -> Instruction {
         let mut d = vec![0u8; ix::COMMIT_LEN];
-        let n = ix::commit(&mut d, statement, buffer_len, pad, salt).expect("buffer is COMMIT_LEN");
+        let n = ix::commit(&mut d, statement, buffer_len).expect("buffer is COMMIT_LEN");
         d.truncate(n);
         self.ix(vec![rs(submitter), w(req), r(seat), w(self.pdas.buffer(&submitter, &req))], d)
     }
@@ -201,9 +199,13 @@ impl Ix {
         self.ix(vec![rs(submitter), r(req), w(self.pdas.buffer(&submitter, &req))], d)
     }
 
-    /// The submitter seals the buffer: `R = Keccak-256(buffer)`, the request committed.
-    pub fn seal(&self, submitter: Address, req: Address) -> Instruction {
-        self.ix(vec![rs(submitter), w(req), r(self.pdas.buffer(&submitter, &req))], vec![ix::SEAL])
+    /// The submitter seals the buffer: `R = Keccak-256(buffer)`, and the pad with the salt that
+    /// open the statement's pad commitment (both zero under a fact); the request committed.
+    pub fn seal(&self, submitter: Address, req: Address, pad: &[u8; 32], salt: &[u8; 32]) -> Instruction {
+        let mut d = vec![0u8; ix::SEAL_LEN];
+        let n = ix::seal(&mut d, pad, salt).expect("buffer is SEAL_LEN");
+        d.truncate(n);
+        self.ix(vec![rs(submitter), w(req), r(self.pdas.buffer(&submitter, &req))], d)
     }
 
     /// Anyone opens the next `budget` ciphertext bytes of the sealed buffer (`buffer`, as the
@@ -235,9 +237,13 @@ impl Ix {
         self.ix(vec![rs(payer), w(req), w(seat)], d)
     }
 
-    /// The submitter's `PostFact` (`pqtlsn_sol_wire::fact::POST_FACT`): the output it claims.
-    pub fn post_fact(&self, submitter: Address, req: Address, output: u8) -> Instruction {
-        self.ix(vec![rs(submitter), w(req)], vec![pqtlsn_sol_wire::fact::POST_FACT, output])
+    /// The submitter's `PostFact` (`pqtlsn_sol_wire::fact::POST_FACT`): the fact it claims,
+    /// `post` = `pqtlsn_sol_wire::fact::FactBody::post_bytes` (output, subject, the response's
+    /// `Date`).
+    pub fn post_fact(&self, submitter: Address, req: Address, post: &[u8]) -> Instruction {
+        let mut d = vec![pqtlsn_sol_wire::fact::POST_FACT];
+        d.extend_from_slice(post);
+        self.ix(vec![rs(submitter), w(req)], d)
     }
 
     /// The seat's `FactRelease`: its Everyday80 signature over
@@ -256,11 +262,22 @@ impl Ix {
         )
     }
 
-    /// `payer` is the account that paid the request's rent at creation (the request records it,
-    /// [`request::PAYER`]); the rent goes back there.
+    /// The requester closes its settled request at once. `payer` is the account that paid the
+    /// request's rent at creation (the request records it, [`request::PAYER`]); the rent goes
+    /// back there, and whatever the escrow still holds to `requester_token`.
     pub fn close_request(&self, requester: Address, req: Address, requester_token: Address, payer: Address) -> Instruction {
+        self.close_request_with(rs(requester), req, requester_token, payer)
+    }
+
+    /// [`Ix::close_request`] by anyone (`closer`, who need not sign), after
+    /// [`request::CLOSE_GRACE`] past the settlement: the rent and residue go where they would.
+    pub fn close_request_by(&self, closer: Address, req: Address, requester_token: Address, payer: Address) -> Instruction {
+        self.close_request_with(r(closer), req, requester_token, payer)
+    }
+
+    fn close_request_with(&self, closer: AccountMeta, req: Address, requester_token: Address, payer: Address) -> Instruction {
         self.ix(
-            vec![rs(requester), w(req), w(self.pdas.escrow(&req)), w(requester_token), r(dregg_mint()), r(token_2022()), w(payer)],
+            vec![closer, w(req), w(self.pdas.escrow(&req)), w(requester_token), r(dregg_mint()), r(token_2022()), w(payer)],
             vec![ix::CLOSE_REQUEST],
         )
     }

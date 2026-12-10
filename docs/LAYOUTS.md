@@ -15,7 +15,7 @@ The seat and the request are PDAs of the program and open with an 8-byte magic w
 | account | magic | seeds |
 |---|---|---|
 | seat | `PQSLSEA1` (closed: `PQSLSEAX`, 8 bytes, for good) | `["seat", seat::digest(owner, genesis, pk_seed, pk_root, expiry)]` |
-| request | `PQSLREQ8` | `["request", requester, nonce (u64)]` |
+| request | `PQSLREQ9` | `["request", requester, nonce (u64)]` |
 | request escrow (Token-2022 account) | — | `["escrow", request]` |
 | response buffer: a 32-byte head (the request's address), then the response records as the wire carried them | — | an account the submitter creates at `Commit`, named in `request::BUFFER` |
 
@@ -76,7 +76,7 @@ Length: 289 bytes.
 | 504 | 8 | `CLAIM_WINDOW` | u64 (slots) |
 | 512 | 8 | `PROVER_FEE` | u64 |
 | 520 | 8 | `SEAT_FEE` | u64 |
-| 528 | 8 | `BOND` | u64 |
+| 528 | 8 | `SETTLE_SLOT` | u64 |
 | 536 | 8 | `RESULT_SLOT` | u64 |
 | 544 | 8 | `RESULT_DATE` | u64 (unix s) |
 | 552 | 4 | `N_RECORDS` | u32 |
@@ -93,7 +93,9 @@ Length: 289 bytes.
 | 577 | 1 | `RESULT_QUERY` | u8 |
 | 578 | 34 | `FACT_POLICY` | fact::FactPolicy |
 | 612 | 128 | `RESULT_VALUE` | bytes |
-| 740 | 244 | `URL` | bytes |
+| 740 | 32 | `PROVER` | 32 (pool: the only claimant, or zero) |
+| 772 | 32 | `PAD_COMMIT` | 32 |
+| 804 | 180 | `URL` | bytes |
 
 Length: 984 bytes.
 
@@ -114,7 +116,7 @@ Length: 984 bytes.
 
 | `MODE` | value |
 |---|---:|
-| pool (a prover claims with a bond) | 0 |
+| pool (a prover claims it) | 0 |
 | self (the requester is its own prover) | 1 |
 
 ### Seat events
@@ -203,10 +205,20 @@ The first data byte is the tag. Account lists are in the doc comment of each tag
 | 0 | 1 | `tag` | u8 |
 | 1 | 482 | `statement` | STATEMENT_LEN |
 | 483 | 4 | `buffer_len` | u32 |
-| 487 | 32 | `pad` | 32 |
-| 519 | 32 | `salt` | 32 |
 
-Length: 551 bytes.
+Length: 487 bytes.
+
+### `SEAL` data
+
+`ix::seal`.
+
+| offset | bytes | field | type |
+|---:|---:|---|---|
+| 0 | 1 | `tag` | u8 |
+| 1 | 32 | `pad` | 32 |
+| 33 | 32 | `salt` | 32 |
+
+Length: 65 bytes.
 
 ### `WRITE` data
 
@@ -237,8 +249,8 @@ Length: 901 bytes.
 | instruction | data after the tag |
 |---|---|
 | `OPEN` | `budget u32` |
-| `SEAL`, `SETTLE`, `CLOSE_REQUEST`, `CLOSE_BUFFER`, `EXPIRE_SEAT`, `CLOSE_SEAT` | none |
-| `POST_FACT` | `output u8` |
+| `CLAIM`, `SETTLE`, `CLOSE_REQUEST`, `CLOSE_BUFFER`, `EXPIRE_SEAT`, `CLOSE_SEAT` | none |
+| `POST_FACT` | `output u8, subject_kind u8, subject_len u8, date_unix u64, subject [subject_len]` |
 | `FACT_RELEASE` | `sig (jorts::SIG_LEN)` |
 | `CREATE_SEAT`, `ROTATE_SEAT_ROOT` | in the doc comment of the tag (`ix.rs`) |
 
@@ -252,22 +264,22 @@ Length: 901 bytes.
 | 1 | 8 | `nonce` | u64 |
 | 9 | 8 | `prover_fee` | u64 |
 | 17 | 8 | `seat_fee` | u64 |
-| 25 | 8 | `bond` | u64 |
-| 33 | 8 | `deadline_slot` | u64 |
-| 41 | 8 | `claim_window` | u64 |
-| 49 | 1 | `mode` | u8 |
-| 50 | 1 | `shape` | u8 |
-| 51 | 1 | `disclosure` | u8 |
-| 52 | 34 | `fact_policy` | 34 |
-| 86 | 32 | `spki_sha256` | 32 |
-| 118 | 1 | `name_len` | u8 |
-| 119 | name_len | `name` | name_len |
-| 119 + name_len | 32 | `template` | 32 |
-| 151 + name_len | 2 | `template_len` | u16 |
-| 153 + name_len | template_len | `template bytes` | template_len |
-| 153 + name_len + template_len | 2 | `url_len` | u16 |
-| 155 + name_len + template_len | url_len | `url` | url_len |
-| 155 + name_len + template_len + url_len | rest | `queries` | rest (1 to 8 `pqtlsn_sol_extract::Query`, 196 bytes each) |
+| 25 | 8 | `deadline_slot` | u64 |
+| 33 | 8 | `claim_window` | u64 |
+| 41 | 1 | `mode` | u8 |
+| 42 | 1 | `shape` | u8 |
+| 43 | 1 | `disclosure` | u8 |
+| 44 | 34 | `fact_policy` | 34 |
+| 78 | 32 | `prover` | 32 |
+| 110 | 32 | `spki_sha256` | 32 |
+| 142 | 1 | `name_len` | u8 |
+| 143 | name_len | `name` | name_len |
+| 143 + name_len | 32 | `template` | 32 |
+| 175 + name_len | 2 | `template_len` | u16 |
+| 177 + name_len | template_len | `template bytes` | template_len |
+| 177 + name_len + template_len | 2 | `url_len` | u16 |
+| 179 + name_len + template_len | url_len | `url` | url_len |
+| 179 + name_len + template_len + url_len | rest | `queries` | rest (1 to 8 `pqtlsn_sol_extract::Query`, 196 bytes each) |
 
 ## Sizes, limits and hash domains
 
@@ -279,10 +291,10 @@ Length: 901 bytes.
 | `jorts::SIG_LEN` | 868 |
 | `jorts::LEAVES` (per key) | 1024 |
 | `release::MASKED_LEN` | 32 |
-| `ix::COMMIT_LEN` | 551 |
+| `ix::COMMIT_LEN` | 487 |
 | `ix::RELEASE_LEN` | 901 |
 | `request::MAX_TEMPLATE` | 4096 |
-| `request::MAX_URL` | 244 |
+| `request::MAX_URL` | 180 |
 | `request::MAX_SERVER_NAME` | 255 |
 | `request::RELEASE_WINDOW_SLOTS` | 150 |
 | `request::MAX_BUFFER` | 66580 |

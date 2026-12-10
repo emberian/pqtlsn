@@ -43,15 +43,28 @@
 //!
 //! # Why the hole is the value at the pointer
 //!
-//! The seat runs the request's extractor ([`pqtlsn_sol_extract`]) over the skeleton with the hole
-//! filled by two different fillers of the hole's class, and requires the extracted value to be
-//! exactly the filler both times, with the expected JSON type. With the class bits attested, every
-//! hidden byte is one on which the extractor's state machine loops without a structural change (a
-//! digit inside a number's integer part, or string content that is neither a quote nor a
-//! backslash; study §A.4, S3), so every completion of the hole in its class parses to the same
-//! skeleton with the hole as the value. The study's Lean statement of that self-loop property over
-//! a model of the extractor does not exist yet; the two-filler check is a test of it on this
-//! document, not a proof.
+//! The seat decides it on its own copy of the skeleton ([`hole_certificate`]): it runs the
+//! request's extractor ([`pqtlsn_sol_extract`]) a byte at a time over the skeleton's prefix, then
+//! at each hole position `i` feeds **every** byte of the hole's class (all digits, or all 93
+//! string-content bytes) from every state the hole can have reached, and requires each step to
+//! write that byte at `out[i]` and nowhere else; the rest of the response must bring every state
+//! the hole can end in to one state, without writing the hole's positions, ending with the
+//! expected JSON type and the hole's length. `PqTlsn.FactHole.hole_is_value` (Lean) proves that
+//! these checks imply the property for **every** completion of the hole in its class: the same
+//! parse, error or success, type, length and `Date`, and the hole as the value. The Lean model is
+//! the extractor with its state split into a control part and the write-only buffer `out`; that
+//! the extractor has that shape is read off `pqtlsn-sol-extract/src/lib.rs` (`out` is only a write
+//! target while feeding) and is also checked at each visited state by the seat, which feeds from
+//! the state with `out` complemented.
+//!
+//! # Whom the fact is about
+//!
+//! Without a subject (`FactPolicy::subject` unset) a fact is about the holder of the credential in
+//! the template, not about the requester ([`pqtlsn_sol_wire::fact::about`]). With it, query 1
+//! names the subject, a member of the same JSON object as the value
+//! ([`pqtlsn_sol_extract::Query::same_object`]) outside the hole: the seat extracts it from the
+//! opened skeleton, with the response's `Date`, and both are in the fact it signs
+//! ([`FactBody`]), so the release counts only if the submitter posted the same ([`fact_release`]).
 //!
 //! # What is signed
 //!
@@ -69,8 +82,8 @@ use crate::party::Party;
 use crate::session::stage_id;
 use crate::xorand::{Artifact, Program};
 use pqtlsn_crypto::kdf::HashAlg;
-use pqtlsn_sol_extract::{Extractor, Query, TYPE_NUMBER, TYPE_STRING};
-use pqtlsn_sol_wire::fact::{FactBody, FactPolicy, AT_LEAST, AT_MOST, EQUALS, KECCAK256, MAX_DIGITS, MAX_STRING};
+use pqtlsn_sol_extract::{Extractor, Output as Extracted, Query, MAX_VALUE, TYPE_NUMBER, TYPE_STRING};
+use pqtlsn_sol_wire::fact::{FactBody, FactPolicy, FactRelease, FactSubject, AT_LEAST, AT_MOST, EQUALS, KECCAK256, MAX_DIGITS, MAX_STRING};
 use pqtlsn_sol_wire::records::split;
 
 /// The inner content type of application data (RFC 8446 §5.1).
@@ -319,6 +332,8 @@ fn extract(q: &Query, stream: &[u8]) -> Option<(Vec<u8>, u8)> {
     Some((o.value().to_vec(), o.kind))
 }
 
+/// Two fillers of the hole's class that differ at every position (a decimal hole's first digit
+/// is never '0').
 fn fillers(policy: &FactPolicy) -> [u8; 2] {
     if decimal(policy) {
         *b"17"
@@ -327,11 +342,149 @@ fn fillers(policy: &FactPolicy) -> [u8; 2] {
     }
 }
 
+/// The bytes of the hole's class at position `i` of `n`, as the fact stage attests them: a digit
+/// (`PqTlsn.Circuit.Fact.digit_circuit_eval`), not '0' first when `n > 1` (`dec_step`); or JSON
+/// string content, `0x20 ..= 0x7E` but '"' and '\\' (`strClass_circuit_eval`).
+fn class_bytes(policy: &FactPolicy, i: usize, n: usize) -> impl Iterator<Item = u8> {
+    let dec = decimal(policy);
+    (0u8..=255).filter(move |&c| {
+        if dec {
+            c.is_ascii_digit() && !(i == 0 && n > 1 && c == b'0')
+        } else {
+            (0x20..=0x7e).contains(&c) && c != b'"' && c != b'\\'
+        }
+    })
+}
+
+/// The extractor's state without its value buffer: the control part of `PqTlsn.FactHole.Reader`.
+fn control(e: &Extractor) -> Extractor {
+    Extractor { out: [0; MAX_VALUE], ..*e }
+}
+
+/// The state with its value buffer complemented.
+fn complemented(e: &Extractor) -> Extractor {
+    let mut x = *e;
+    for b in &mut x.out {
+        *b = !*b;
+    }
+    x
+}
+
+/// Feed `bytes` one at a time (an error is sticky in the state, which is compared whole).
+fn feed_each(e: &Extractor, q: &Query, bytes: &[u8]) -> Extractor {
+    let mut x = *e;
+    for &c in bytes {
+        let _ = x.feed(q, &[c]);
+    }
+    x
+}
+
+/// Most distinct control states the hole may leave the extractor in at one position.
+const MAX_HOLE_STATES: usize = 8;
+
+/// **The hole is the value at the pointer**, decided on the skeleton (`inner`, the hole's bytes
+/// ignored), checking the hypotheses of `PqTlsn.FactHole.hole_is_value` on the real extractor fed
+/// one byte at a time. `S 0` is the state after the skeleton's prefix; for every hole position `i`,
+/// every state `x` of `S i` and **every** byte `c` of the class there ([`class_bytes`]), it feeds
+/// `c` from `x` and from `x` with `out` complemented: both control parts equal, and `out` changed at
+/// position `i`, to `c`, and nowhere else (`h2`: a position written agrees in the two runs, one not
+/// written differs); the result joins `S (i + 1)` (`h1`). Then from every state of `S n` the
+/// suffix, again with `out` and its complement: one control state for all (`hq1`), the hole's
+/// positions not written (`hq2`). By `hole_is_value` every completion of the hole in its class
+/// parses the same and returns the hole as the value; the run must end with the expected JSON type
+/// and a value of the hole's length. Returns that run's extraction (its `date_unix` is the
+/// response's `Date`).
+fn hole_certificate(query: &Query, inner: &[Vec<u8>], hole: &Hole, policy: &FactPolicy) -> Result<Extracted> {
+    let refuse = MpcError::Refused("the hole is not the value the query selects");
+    let n = hole.len as usize;
+    let (stream, at) = content(inner, hole, Some(fillers(policy)[0]))?;
+    let at = at.ok_or(MpcError::Refused("the hole is not in application data"))?;
+    let (prefix, suffix) = (stream.get(..at).ok_or(refuse.clone())?, stream.get(at + n..).ok_or(refuse.clone())?);
+    let init = Extractor::init(query).map_err(|_| refuse.clone())?;
+    let mut states = vec![feed_each(&init, query, prefix)];
+    for i in 0..n {
+        let mut next: Vec<Extractor> = Vec::new();
+        for x in &states {
+            let flipped = complemented(x);
+            for c in class_bytes(policy, i, n) {
+                let (y, z) = (feed_each(x, query, &[c]), feed_each(&flipped, query, &[c]));
+                let wrote_only_i =
+                    |r: &Extractor, base: &Extractor| r.out.iter().zip(&base.out).enumerate().all(|(j, (v, b))| *v == if j == i { c } else { *b });
+                if control(&y) != control(&z) || !wrote_only_i(&y, x) || !wrote_only_i(&z, &flipped) {
+                    return Err(refuse);
+                }
+                if !next.iter().any(|s| control(s) == control(&y)) {
+                    next.push(y);
+                }
+            }
+        }
+        if next.len() > MAX_HOLE_STATES {
+            return Err(refuse);
+        }
+        states = next;
+    }
+    let mut end: Option<Extractor> = None;
+    for x in &states {
+        let flipped = complemented(x);
+        let (r, rc) = (feed_each(x, query, suffix), feed_each(&flipped, query, suffix));
+        let hole_untouched = (0..n).all(|j| r.out[j] == x.out[j] && rc.out[j] == flipped.out[j]);
+        if control(&r) != control(&rc) || !hole_untouched || end.is_some_and(|e| control(&e) != control(&r)) {
+            return Err(refuse);
+        }
+        end.get_or_insert(r);
+    }
+    let want = if decimal(policy) { TYPE_NUMBER } else { TYPE_STRING };
+    let o = end.ok_or(refuse.clone())?.finish(query).map_err(|_| refuse.clone())?;
+    if o.kind != want || usize::from(o.len) != n {
+        return Err(refuse);
+    }
+    Ok(o)
+}
+
+/// The subject a fact names, read from the skeleton: query 1's value (`None` for a policy without
+/// the subject flag). Refused unless query 1 selects a member of the same JSON object as query 0
+/// ([`Query::same_object`]) and its value is the same for both fillers, so outside the hole.
+fn subject(queries: &[Query], inner: &[Vec<u8>], hole: &Hole, policy: &FactPolicy) -> Result<Option<FactSubject>> {
+    if queries.len() != usize::from(policy.n_queries()) {
+        return Err(MpcError::Refused("a fact asks one query, or two with the subject flag"));
+    }
+    if !policy.subject {
+        return Ok(None);
+    }
+    if !queries[0].same_object(&queries[1]) {
+        return Err(MpcError::Refused("the subject is not a member of the value's object"));
+    }
+    let mut got = None;
+    for f in fillers(policy) {
+        let (stream, _) = content(inner, hole, Some(f))?;
+        let v = extract(&queries[1], &stream).ok_or(MpcError::Refused("the response has no subject at query 1's pointer"))?;
+        if got.as_ref().is_some_and(|g| *g != v) {
+            return Err(MpcError::Refused("the subject overlaps the hole"));
+        }
+        got = Some(v);
+    }
+    let (value, kind) = got.ok_or(MpcError::Refused("no subject"))?;
+    FactSubject::new(kind, &value).map(Some).ok_or(MpcError::Refused("the subject is empty or too long"))
+}
+
+/// The fact the skeleton supports: the output, the subject and the response's `Date`, after
+/// [`hole_certificate`]. The seat and the prover both compute it from the skeleton alone, so the
+/// prover posts what the seat will sign.
+fn fact_body(queries: &[Query], inner: &[Vec<u8>], hole: &Hole, policy: &FactPolicy, output: u8) -> Result<FactBody> {
+    let who = subject(queries, inner, hole, policy)?;
+    let value = hole_certificate(&queries[0], inner, hole, policy)?;
+    if policy.predicate == KECCAK256 && output != 1 {
+        return Err(MpcError::Refused("the digest assertion does not hold"));
+    }
+    FactBody::new(*policy, output, who, value.date_unix).ok_or(MpcError::Refused("fact output"))
+}
+
 /// The seat's checks before it signs a fact, on the opened values: every record's tag verifies
 /// under its opened Poly1305 key over the committed ciphertext; the content types are visible and
-/// allowed; the hole is exactly the value the request's query selects, of the predicate's type
-/// (two fillers); every hidden byte is in its class. Returns the fact.
-pub fn seat_check(query: &Query, records: &[Vec<u8>], hole: &Hole, policy: &FactPolicy, o: &FactOpening) -> Result<FactBody> {
+/// allowed; every hidden byte is in its class; the hole is exactly the value query 0 selects, of
+/// the predicate's type ([`hole_certificate`]); under the subject flag, query 1's subject
+/// ([`subject`]). Returns the fact, with the subject and the response's `Date`.
+pub fn seat_check(queries: &[Query], records: &[Vec<u8>], hole: &Hole, policy: &FactPolicy, o: &FactOpening) -> Result<FactBody> {
     for (rec, key) in records.iter().zip(&o.poly_keys) {
         let (header, ct, tag) = split(rec).ok_or(MpcError::Malformed("a response record is not a protected record"))?;
         let mac = pqtlsn_crypto::poly1305::poly1305(key, &pqtlsn_crypto::aead::chacha20_poly1305_mac_data(&header, ct));
@@ -342,22 +495,28 @@ pub fn seat_check(query: &Query, records: &[Vec<u8>], hole: &Hole, policy: &Fact
     if !o.class_ok {
         return Err(MpcError::Refused("a hidden byte is outside its class"));
     }
-    let want = if decimal(policy) { TYPE_NUMBER } else { TYPE_STRING };
-    for f in fillers(policy) {
-        let (stream, at) = content(&o.inner, hole, Some(f))?;
-        if at.is_none() {
-            return Err(MpcError::Refused("the hole is not in application data"));
-        }
-        let filled = vec![f; hole.len as usize];
-        match extract(query, &stream) {
-            Some((v, kind)) if v == filled && kind == want => {}
-            _ => return Err(MpcError::Refused("the hole is not the value the query selects")),
-        }
+    fact_body(queries, &o.inner, hole, policy, o.output)
+}
+
+/// The seat's release of `fact` (what it checked, [`seat_check`]) for the request account
+/// `request` as it reads it now (`reg`): only if the submitter posted that same fact (the
+/// account's `FACT_DIGEST`), so a post with another output, subject or date is never signed.
+pub fn fact_release(fact: &FactBody, reg: &crate::chain::Registration, program_id: [u8; 32], request: [u8; 32]) -> Result<FactRelease> {
+    if reg.fact_posted == 0 {
+        return Err(MpcError::Refused("the submitter has not posted its fact"));
     }
-    if policy.predicate == KECCAK256 && o.output != 1 {
-        return Err(MpcError::Refused("the digest assertion does not hold"));
+    let digest = fact.digest(&pqtlsn_crypto::keccak::Keccak256);
+    if !pqtlsn_crypto::ct::ct_eq(&digest, &reg.fact_digest) {
+        return Err(MpcError::Refused("the posted fact is not the one the seat checked"));
     }
-    FactBody::new(*policy, o.output).ok_or(MpcError::Refused("fact output"))
+    Ok(FactRelease {
+        program_id,
+        request,
+        statement_digest: reg.statement_digest,
+        resp_commit: reg.resp_commit,
+        n_records: reg.n_records,
+        fact: digest,
+    })
 }
 
 /// Prover: the server write key and IV from `SATS_0`, and the inner plaintexts.
@@ -379,7 +538,8 @@ fn decrypt(sats: &[u8], records: &[Vec<u8>]) -> Result<Vec<Vec<u8>>> {
 }
 
 /// Prover: where the value at the query's pointer lies. The extractor returns the value's bytes;
-/// the hole is the occurrence of them in an application-data record that two fillers move.
+/// the hole is the occurrence of them in an application-data record that passes the seat's
+/// [`hole_certificate`].
 pub fn locate(query: &Query, inner: &[Vec<u8>], policy: &FactPolicy) -> Result<Hole> {
     let none = Hole { record: u32::MAX, start: 0, len: 0 };
     let (stream, _) = content(inner, &none, None)?;
@@ -397,10 +557,7 @@ pub fn locate(query: &Query, inner: &[Vec<u8>], policy: &FactPolicy) -> Result<H
                 continue;
             }
             let hole = Hole { record: i as u32, start: start as u32, len: value.len() as u32 };
-            let moves = fillers(policy)
-                .iter()
-                .all(|f| content(inner, &hole, Some(*f)).ok().and_then(|(s, _)| extract(query, &s)).is_some_and(|(v, _)| v == vec![*f; value.len()]));
-            if moves {
+            if hole_certificate(query, inner, &hole, policy).is_ok() {
                 return Ok(hole);
             }
         }
@@ -408,22 +565,40 @@ pub fn locate(query: &Query, inner: &[Vec<u8>], policy: &FactPolicy) -> Result<H
     Err(MpcError::Refused("the value is not inside one record"))
 }
 
-/// Prover, after [`Gtp::prover_accept_reveal`]: locate the hole, send it, attest the fact stage
-/// with opened outputs. The caller then runs [`Gtp::prover_send_proof`]. Returns the hole and the
-/// opening (whose `output` is the fact to post).
+/// Prover, before it sends the hole: refuse if the seat would refuse the subject, or if a digest
+/// assertion is false (attesting it would open the field's digest xor the constant to the seat).
+fn prover_precheck(queries: &[Query], inner: &[Vec<u8>], hole: &Hole, policy: &FactPolicy) -> Result<()> {
+    subject(queries, inner, hole, policy)?;
+    if policy.predicate == KECCAK256 {
+        let field = inner.get(hole.record as usize).and_then(|pt| pt.get(hole.range())).ok_or(MpcError::Protocol("hole"))?;
+        if pqtlsn_crypto::keccak::keccak256_parts(&[field]) != *policy.constant() {
+            return Err(MpcError::Refused("the digest assertion does not hold"));
+        }
+    }
+    Ok(())
+}
+
+/// Prover, after [`Gtp::prover_accept_reveal`]: locate the hole of query 0, send it, attest the
+/// fact stage with opened outputs. The caller then runs [`Gtp::prover_send_proof`]. Returns the
+/// hole, the opening and the fact to post with `PostFact` (computed from the skeleton as the seat
+/// computes it: the output, the subject under the subject flag, the response's `Date`).
 pub fn prove_fact(
     gtp: &mut Gtp,
     party: &mut Party,
     sats: &[Handle],
     records: &[Vec<u8>],
-    query: &Query,
+    queries: &[Query],
     policy: &FactPolicy,
-) -> Result<(Hole, FactOpening)> {
+) -> Result<(Hole, FactOpening, FactBody)> {
     let bits: Option<Vec<u8>> = sats.iter().map(|h| gtp.kept_clear(*h)).collect();
     let secret = bytes(&bits.ok_or(MpcError::Protocol("the reveal first"))?);
     let inner = decrypt(&secret, records)?;
+    let query = queries.first().ok_or(MpcError::Refused("a fact asks one query, or two with the subject flag"))?;
     let hole = locate(query, &inner, policy)?;
-    Ok((hole, attest_hole(gtp, party, sats, records, &hole, policy)?))
+    prover_precheck(queries, &inner, &hole, policy)?;
+    let opening = attest_hole(gtp, party, sats, records, &hole, policy)?;
+    let body = fact_body(queries, &opening.inner, &hole, policy, opening.output)?;
+    Ok((hole, opening, body))
 }
 
 /// Prover: send `hole` and attest the fact stage over it ([`prove_fact`] after locating it).
@@ -442,24 +617,24 @@ pub fn check_fact(
     party: &mut Party,
     sats: &[Handle],
     records: &[Vec<u8>],
-    query: &Query,
+    queries: &[Query],
     policy: &FactPolicy,
 ) -> Result<(FactBody, FactOpening)> {
     let hole = Hole::from_bytes(&party.net.recv(PROVER)?).ok_or(MpcError::Malformed("hole"))?;
     let stage = fact_stage(sats, records, &hole, policy)?;
     let out = gtp.attest_open(party, &stage, &[])?;
     let o = FactOpening::decode(records, &hole, policy, &out)?;
-    Ok((seat_check(query, records, &hole, policy, &o)?, o))
+    Ok((seat_check(queries, records, &hole, policy, &o)?, o))
 }
 
 /// What [`crate::session::SessionParty::fact_after_commit`] ends with.
 #[derive(Debug)]
 pub enum FactOutcome {
-    /// The prover: where the field was and what the stage opened (`opening.output` is the fact to
-    /// post with `PostFact`).
-    Prover { hole: Hole, opening: FactOpening },
-    /// The seat: the fact it checked and whose proof verified, to sign as a
-    /// [`pqtlsn_sol_wire::fact::FactRelease`] over the posted digest.
+    /// The prover: where the field was, what the stage opened, and the fact to post with
+    /// `PostFact` ([`FactBody::post_bytes`]).
+    Prover { hole: Hole, opening: FactOpening, body: FactBody },
+    /// The seat: the fact it checked and whose proof verified, to sign ([`fact_release`]) only if
+    /// the submitter posted the same.
     Seat { fact: FactBody },
     /// The seat declined to reveal (the statement or commitment was not its own), or the prover
     /// was told so.
@@ -477,7 +652,7 @@ impl crate::session::SessionParty {
         &mut self,
         records: &[Vec<u8>],
         resp_commit: &[u8; 32],
-        query: &Query,
+        queries: &[Query],
         policy: &FactPolicy,
         accept: bool,
     ) -> Result<FactOutcome> {
@@ -489,14 +664,14 @@ impl crate::session::SessionParty {
             if !g.prover_accept_reveal(party)? {
                 return Ok(FactOutcome::Declined);
             }
-            let (hole, opening) = prove_fact(g, party, &sats, records, query, policy)?;
+            let (hole, opening, body) = prove_fact(g, party, &sats, records, queries, policy)?;
             g.prover_send_proof(party)?;
-            Ok(FactOutcome::Prover { hole, opening })
+            Ok(FactOutcome::Prover { hole, opening, body })
         } else {
             if !g.notary_reveal(party, accept && ours)? {
                 return Ok(FactOutcome::Declined);
             }
-            let checked = check_fact(g, party, &sats, records, query, policy);
+            let checked = check_fact(g, party, &sats, records, queries, policy);
             // The proof is received whatever the checks said; a fact is returned only if both pass.
             let verified = g.notary_verify(party);
             let (fact, _) = checked?;
@@ -582,7 +757,7 @@ mod tests {
     /// application-data records after a `NewSessionTicket` record.
     fn response(balance: &str, memo: &str, pad: usize) -> Vec<Vec<u8>> {
         let body = format!("{{\"id\":12345,\"memo\":\"{memo}\",\"balance\":{balance},\"note\":\"{}\"}}", "x".repeat(pad));
-        let http = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+        let http = format!("HTTP/1.1 200 OK\r\nDate: {DATE}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len());
         let h = http.as_bytes();
         let cut = h.len() / 2;
         let mut nst = vec![NEW_SESSION_TICKET, 0, 0, 3, 1, 2, 3, HANDSHAKE];
@@ -594,6 +769,8 @@ mod tests {
         seal(&[nst, a, b])
     }
 
+    const DATE: &str = "Tue, 08 Dec 2026 10:00:00 GMT";
+
     fn number_query() -> Query {
         Query::json(b"application/json", &[Seg::Key(b"balance")], TYPE_NUMBER, 1 << 16, false).unwrap()
     }
@@ -603,7 +780,8 @@ mod tests {
     }
 
     struct Run {
-        prover: Result<(Hole, FactOpening)>,
+        /// The hole, the opening and (when the prover located the hole itself) the fact to post.
+        prover: Result<(Hole, FactOpening, Option<FactBody>)>,
         notary: Result<(FactBody, FactOpening)>,
         verified: Result<bool>,
         ands: usize,
@@ -612,6 +790,10 @@ mod tests {
     /// One session: the application stand-in, the reveal, the fact stage (the prover's own hole,
     /// or `hole`), the proof. `lie` flips the prover's opened output bit at that index.
     fn run(records: &[Vec<u8>], query: &Query, policy: &FactPolicy, hole: Option<Hole>, lie: Option<usize>) -> Run {
+        run_queries(records, std::slice::from_ref(query), policy, hole, lie)
+    }
+
+    fn run_queries(records: &[Vec<u8>], queries: &[Query], policy: &FactPolicy, hole: Option<Hole>, lie: Option<usize>) -> Run {
         let mut ps = pair();
         if let Some(i) = lie {
             ps[PROVER].gtp.inject_fault(GtpFault::OpenedOutput, i);
@@ -627,15 +809,15 @@ mod tests {
             if p.party.me() == PROVER {
                 assert!(p.gtp.prover_accept_reveal(&mut p.party)?);
                 let got = match hole {
-                    None => prove_fact(&mut p.gtp, &mut p.party, &sats, records, query, policy),
-                    Some(h) => attest_hole(&mut p.gtp, &mut p.party, &sats, records, &h, policy).map(|o| (h, o)),
+                    None => prove_fact(&mut p.gtp, &mut p.party, &sats, records, queries, policy).map(|(h, o, b)| (h, o, Some(b))),
+                    Some(h) => attest_hole(&mut p.gtp, &mut p.party, &sats, records, &h, policy).map(|o| (h, o, None)),
                 };
                 let ands = p.gtp.proof_ands();
                 let v = if got.is_ok() { p.gtp.prover_send_proof(&mut p.party) } else { Ok(false) };
                 Ok((Some(got), None, v, ands))
             } else {
                 assert!(p.gtp.notary_reveal(&mut p.party, true)?);
-                let got = check_fact(&mut p.gtp, &mut p.party, &sats, records, query, policy);
+                let got = check_fact(&mut p.gtp, &mut p.party, &sats, records, queries, policy);
                 let ands = p.gtp.proof_ands();
                 // The seat verifies whenever the stage ran (a refused check still ends the session).
                 let v = if got.is_ok() || !matches!(got, Err(MpcError::Malformed(_))) { p.gtp.notary_verify(&mut p.party) } else { Ok(false) };
@@ -667,9 +849,15 @@ mod tests {
         let r = run(&recs, &string_query(), &policy, None, None);
         assert_eq!(r.notary.unwrap().0.output, 1);
         assert!(matches!(r.verified, Ok(true)));
-        // A digest that is not the field's: the seat refuses to sign.
+        // A digest that is not the field's: the prover refuses before attesting (it would show the
+        // seat the field's digest), and a prover that attests it anyway gets no signature.
+        let hole = r.prover.unwrap().0;
         let policy = FactPolicy::new(KECCAK256, &[7; 32]).unwrap();
-        assert!(run(&recs, &string_query(), &policy, None, None).notary.is_err());
+        let inner = decrypt(&SATS, &recs).unwrap();
+        assert_eq!(locate(&string_query(), &inner, &policy), Ok(hole));
+        assert!(prover_precheck(&[string_query()], &inner, &hole, &policy).is_err());
+        assert!(prover_precheck(&[string_query()], &inner, &hole, &FactPolicy::new(KECCAK256, &digest).unwrap()).is_ok());
+        assert!(run(&recs, &string_query(), &policy, Some(hole), None).notary.is_err());
     }
 
     /// The prover claims `balance >= 2000` for a balance of 1500: it opens the comparison's `gt`
@@ -763,5 +951,147 @@ mod tests {
             stage_ands.div_ceil(8),
             256 * recs.len() + 8 * (total - 4) + 4 + 3,
         );
+    }
+
+    fn subject_policy() -> FactPolicy {
+        FactPolicy::new(AT_LEAST, b"1000").unwrap().with_subject()
+    }
+
+    /// A request account as the seat reads it, with `posted` as the posted fact.
+    fn registration(posted: &FactBody) -> crate::chain::Registration {
+        use pqtlsn_sol_wire::account::request as rq;
+        let mut a = vec![0u8; rq::HEAD_LEN];
+        a[..8].copy_from_slice(&rq::MAGIC);
+        a[rq::FACT_POSTED] = 1 + posted.output;
+        a[rq::FACT_DIGEST..rq::FACT_DIGEST + 32].copy_from_slice(&posted.digest(&pqtlsn_crypto::keccak::Keccak256));
+        a[rq::FACT_POLICY..rq::FACT_POLICY + 34].copy_from_slice(&posted.policy.to_bytes());
+        crate::chain::Registration::read(&a).unwrap()
+    }
+
+    /// C12: under the subject flag the seat reads query 1 (`memo`, a member of the same object as
+    /// `balance`) and the response's `Date` from the skeleton; the prover's fact to post is the
+    /// same; the seat releases only a posted fact with that subject and date.
+    #[test]
+    fn a_fact_names_its_subject_and_a_post_with_another_subject_is_not_signed() {
+        let recs = response("1500", "alice", 0);
+        let policy = subject_policy();
+        let qs = [number_query(), string_query()];
+        let r = run_queries(&recs, &qs, &policy, None, None);
+        assert!(matches!(r.verified, Ok(true)), "{:?}", r.verified);
+        let (seat, _) = r.notary.unwrap();
+        let posted = r.prover.unwrap().2.unwrap();
+        assert_eq!(seat, posted, "the prover posts what the seat signs");
+        assert_eq!((seat.output, seat.subject.kind, seat.subject.value()), (1, TYPE_STRING, &b"alice"[..]));
+        assert_eq!(seat.date_unix, pqtlsn_sol_extract::parse_imf_fixdate(DATE.as_bytes()).unwrap());
+        let rel = fact_release(&seat, &registration(&posted), [1; 32], [2; 32]).unwrap();
+        assert_eq!(rel.fact, posted.digest(&pqtlsn_crypto::keccak::Keccak256));
+        for lie in [
+            FactBody { subject: FactSubject::new(TYPE_STRING, b"mallory").unwrap(), ..posted },
+            FactBody { subject: FactSubject::new(TYPE_NUMBER, b"alice").unwrap(), ..posted },
+            FactBody { date_unix: posted.date_unix + 86_400, ..posted },
+            FactBody { output: 0, ..posted },
+        ] {
+            assert!(fact_release(&seat, &registration(&lie), [1; 32], [2; 32]).is_err(), "{lie:?}");
+        }
+        let mut unposted = registration(&posted);
+        unposted.fact_posted = 0;
+        assert!(fact_release(&seat, &unposted, [1; 32], [2; 32]).is_err(), "nothing posted yet");
+    }
+
+    /// The subject query must name a member of the value's own object, and the number of queries
+    /// must be the policy's: the seat refuses on the opened values, and the prover refuses before
+    /// attesting (its check is the same function on its plaintext).
+    #[test]
+    fn a_subject_outside_the_values_object_or_a_query_count_off_the_policy_is_refused() {
+        let recs = response("1500", "alice", 0);
+        let plain = FactPolicy::new(AT_LEAST, b"1000").unwrap();
+        let r = run(&recs, &number_query(), &plain, None, None);
+        let (hole, _, _) = r.prover.unwrap();
+        let (_, opening) = r.notary.unwrap();
+        let inner = decrypt(&SATS, &recs).unwrap();
+        let nested = Query::json(b"application/json", &[Seg::Key(b"id"), Seg::Key(b"owner")], TYPE_STRING, 1 << 16, false).unwrap();
+        for (qs, policy) in [
+            (vec![number_query(), nested], subject_policy()),
+            (vec![number_query(), number_query()], subject_policy()),
+            (vec![number_query()], subject_policy()),
+            (vec![number_query(), string_query()], plain),
+        ] {
+            assert!(seat_check(&qs, &recs, &hole, &policy, &opening).is_err(), "seat: {qs:?} {policy:?}");
+            assert!(subject(&qs, &inner, &hole, &policy).is_err(), "prover: {qs:?} {policy:?}");
+        }
+        let good = [number_query(), string_query()];
+        assert!(seat_check(&good, &recs, &hole, &subject_policy(), &opening).is_ok());
+    }
+
+    /// Without the subject flag the fact carries no subject, and whatever prints it says it is
+    /// about the credential holder.
+    #[test]
+    fn a_fact_without_a_subject_is_about_the_credential_holder() {
+        let recs = response("1500", "alice", 0);
+        let policy = FactPolicy::new(AT_LEAST, b"1000").unwrap();
+        let (seat, _) = run(&recs, &number_query(), &policy, None, None).notary.unwrap();
+        assert_eq!(seat.subject, FactSubject::NONE);
+        assert!(pqtlsn_sol_wire::fact::about(&seat.policy).contains("holder of the credential"));
+        assert!(seat.to_string().contains("holder of the credential"), "{seat}");
+        let with = run_queries(&recs, &[number_query(), string_query()], &subject_policy(), None, None).notary.unwrap().0;
+        assert!(with.to_string().contains("alice") && !with.to_string().contains("holder of the credential"), "{with}");
+    }
+
+    /// C13: the certificate accepts the value at the pointer (a number, a string, a lone "0" whose
+    /// '0' and '1' leave different number sub-states) and refuses a hole that takes in a
+    /// structural byte or has the wrong class; completions other than the fillers extract as
+    /// themselves.
+    #[test]
+    fn the_hole_certificate_checks_every_class_byte_at_every_position() {
+        let recs = response("1500", "alice", 0);
+        let inner = decrypt(&SATS, &recs).unwrap();
+        let policy = FactPolicy::new(AT_LEAST, b"1000").unwrap();
+        let hole = locate(&number_query(), &inner, &policy).unwrap();
+        let o = hole_certificate(&number_query(), &inner, &hole, &policy).unwrap();
+        assert_eq!((o.value().len(), o.kind), (4, TYPE_NUMBER));
+        // Every completion in the class, not only the fillers, extracts as itself.
+        for w in ["1000", "9999", "1234", "5070"] {
+            let mut x = inner.clone();
+            x[hole.record as usize][hole.range()].copy_from_slice(w.as_bytes());
+            let (stream, _) = content(&x, &Hole { record: u32::MAX, ..hole }, None).unwrap();
+            assert_eq!(extract(&number_query(), &stream).unwrap().0, w.as_bytes());
+        }
+        // A hole that starts one byte early takes in the ':' before the value: refused, as is one
+        // that ends one byte late (the ','), and a string-class hole over a number.
+        for (h, p) in [
+            (Hole { start: hole.start - 1, len: hole.len + 1, ..hole }, policy),
+            (Hole { len: hole.len + 1, ..hole }, policy),
+            (hole, FactPolicy::new(KECCAK256, &[0; 32]).unwrap()),
+        ] {
+            assert!(hole_certificate(&number_query(), &inner, &h, &p).is_err(), "{h:?}");
+        }
+        // The string class at the memo: 93 bytes at each of 5 positions.
+        let sp = FactPolicy::new(KECCAK256, &[0; 32]).unwrap();
+        assert_eq!(class_bytes(&sp, 0, 5).count(), 93);
+        assert_eq!((class_bytes(&policy, 0, 4).count(), class_bytes(&policy, 1, 4).count(), class_bytes(&policy, 0, 1).count()), (9, 10, 10));
+        let sh = locate(&string_query(), &inner, &sp).unwrap();
+        assert_eq!(hole_certificate(&string_query(), &inner, &sh, &sp).unwrap().value().len(), 5);
+        // The number "0" alone: the class at a one-digit hole includes '0', which leaves the
+        // extractor in another number sub-state than '1' to '9' (two states in `S 1`, joined by
+        // the ',' after it).
+        let recs0 = response("0", "alice", 0);
+        let inner0 = decrypt(&SATS, &recs0).unwrap();
+        let h0 = locate(&number_query(), &inner0, &policy).unwrap();
+        assert!(hole_certificate(&number_query(), &inner0, &h0, &policy).is_ok());
+    }
+
+    /// The certificate's byte classes are the emitted class circuits' (`digit_class`,
+    /// `json_str_class`, whose Lean evaluation theorems state them), on all 256 bytes.
+    #[test]
+    fn the_certificate_classes_are_the_attested_classes() {
+        let bits = |v: u8| (0..8).map(|i| (v >> i) & 1 == 1).collect::<Vec<_>>();
+        let dec = FactPolicy::new(AT_LEAST, b"1").unwrap();
+        let st = FactPolicy::new(KECCAK256, &[0; 32]).unwrap();
+        for v in 0u8..=255 {
+            let digit = Artifact::DigitClass.circuit().eval(&bits(v))[0];
+            let string = Artifact::JsonStrClass.circuit().eval(&bits(v))[0];
+            assert_eq!(class_bytes(&dec, 1, 2).any(|c| c == v), digit, "{v}");
+            assert_eq!(class_bytes(&st, 0, 1).any(|c| c == v), string, "{v}");
+        }
     }
 }

@@ -1,7 +1,7 @@
-//! Chain-ordered release ([`crate::quorum::ReleaseOrder::ChainOrdered`]): the seats release their
-//! shares of `SATS_0` only after they see, on a Solana cluster, the response commitment the
-//! session's submitter posted for the session's request account. The chain witnesses the order, so
-//! the seats never see, relay or vouch for the response, and a Solana program opens it itself from
+//! Chain-ordered release ([`crate::quorum::ReleaseOrder::ChainOrdered`]): the session's one seat
+//! releases its masked secret `SATS_0 xor pad` only after it sees, on a Solana cluster, the
+//! response commitment the session's submitter sealed for the session's request account. The
+//! chain witnesses the order, so the seat never sees, relays or vouches for the response, and a Solana program opens it itself from
 //! the revealed secret.
 //!
 //! A seat reads the chain through [`ChainView`]: tests use [`FakeChain`]; a daemon uses
@@ -80,10 +80,10 @@ pub trait ChainView: Send + Sync {
     fn slot(&self) -> Result<u64>;
 }
 
-/// How the prover gets its commitment on-chain: post `Commit { statement, resp_commit,
-/// n_records, pad, salt }` as the submitter (`resp_commit` is
-/// [`crate::quorum::response_commitment`] of `records`, the response as received; `pad` and
-/// `salt` open the statement's [`crate::quorum::pad_commitment`]), and return once it is seen.
+/// How the prover gets its commitment on-chain: as the submitter, post `Commit` (the statement),
+/// write `records` (the response as received, whose [`crate::quorum::response_commitment`] is
+/// `resp_commit`) into the request's buffer and post `Seal` with `pad` and `salt`, which open the
+/// statement's [`crate::quorum::pad_commitment`]; return once the sealed commitment is seen.
 pub trait Committer: Send + Sync {
     fn commit(
         &self,
@@ -123,6 +123,15 @@ pub struct Registration {
     pub shape: u8,
     pub disclosure: u8,
     pub n_queries: u8,
+    /// Under a fact, its policy has the subject flag ([`pqtlsn_sol_wire::fact::SUBJECT_FLAG`]).
+    pub fact_subject: bool,
+    /// Under a fact: 0 until the submitter posts, then 1 + the output; and the posted fact's
+    /// digest ([`request::FACT_DIGEST`]), which the seat signs only if it is the fact it checked
+    /// (`crate::fact::fact_release`).
+    pub fact_posted: u8,
+    pub fact_digest: [u8; 32],
+    /// What the escrow pays the seat for its release ([`request::SEAT_FEE`], DREGG base units).
+    pub seat_fee: u64,
 }
 
 fn at<const N: usize>(b: &[u8], i: usize) -> Option<[u8; N]> {
@@ -150,6 +159,10 @@ impl Registration {
             shape: *b.get(request::REQUEST_SHAPE)?,
             disclosure: *b.get(request::DISCLOSURE)?,
             n_queries: *b.get(request::N_QUERIES)?,
+            fact_subject: *b.get(request::FACT_POLICY)? & pqtlsn_sol_wire::fact::SUBJECT_FLAG != 0,
+            fact_posted: *b.get(request::FACT_POSTED)?,
+            fact_digest: at(b, request::FACT_DIGEST)?,
+            seat_fee: u64::from_le_bytes(at(b, request::SEAT_FEE)?),
         })
     }
 
@@ -161,7 +174,8 @@ impl Registration {
     #[must_use]
     pub fn allows(&self, cfg: &crate::session::Config) -> bool {
         let engine = cfg.key_exchange.engine_byte(cfg.engine);
-        request::shape_allows(self.shape, cfg.request_split.id()) && request::policy_allows(self.shape, self.disclosure, engine, self.n_queries)
+        request::shape_allows(self.shape, cfg.request_split.id())
+            && request::policy_allows(self.shape, self.disclosure, engine, self.n_queries, self.fact_subject)
     }
 
     /// The seat's release is on-chain: it alone moves a committed request on (to RELEASED, or under
@@ -174,7 +188,7 @@ impl Registration {
 
 /// What a seat in another process reads the chain with ([`crate::remote::NotaryLimits::chain`]):
 /// the view, how often it polls for the commitment and how long it waits for it, how it posts its
-/// release, and the Solana key that owns its seat.
+/// release, the Solana key that owns its seat, and the least seat fee it works for.
 #[derive(Clone)]
 pub struct ChainSeat {
     pub view: std::sync::Arc<dyn ChainView>,
@@ -182,6 +196,8 @@ pub struct ChainSeat {
     pub timeout: Duration,
     pub releaser: Option<std::sync::Arc<dyn Releaser>>,
     pub owner: [u8; 32],
+    /// The least [`request::SEAT_FEE`] this seat works for ([`check_seat_fee`]); 0 serves any.
+    pub min_seat_fee: u64,
 }
 
 impl std::fmt::Debug for ChainSeat {
@@ -198,11 +214,12 @@ impl ChainSeat {
         if let Some(r) = &self.releaser {
             sp.set_releaser(r.clone(), self.owner);
         }
+        sp.set_min_seat_fee(self.min_seat_fee);
     }
 }
 
 /// Before a session for `account` runs: it is a request account of the watched program, claimed
-/// (by a bonded pool prover, or by its requester as its own prover), and not past its deadline.
+/// (by a pool prover that claimed it, or by its requester as its own prover), and not past its deadline.
 /// Either engine (design D5). Returns it.
 pub fn check_registered(view: &dyn ChainView, account: &[u8; 32]) -> Result<Registration> {
     let r = view
@@ -211,7 +228,7 @@ pub fn check_registered(view: &dyn ChainView, account: &[u8; 32]) -> Result<Regi
         .and_then(Registration::read)
         .ok_or(MpcError::Refused("the context is not a request account of the program"))?;
     if r.state != request::CLAIMED || r.submitter == [0; 32] {
-        return Err(MpcError::Refused("the request account is not claimed by a bonded submitter"));
+        return Err(MpcError::Refused("the request account is not claimed by a submitter"));
     }
     if view.slot()? >= r.deadline_slot {
         return Err(MpcError::Refused("the request's deadline has passed"));
@@ -232,6 +249,38 @@ pub fn check_seat(view: &dyn ChainView, reg: &Registration, pk: &[u8; pqtlsn_sol
         return Err(MpcError::Refused("the request's seat does not hold this seat's key and owner"));
     }
     Ok(())
+}
+
+/// The request pays the seat at least `min_seat_fee`, the least its operator works for (design
+/// ruling R6). The fee is fixed in the request account at creation, so a seat refuses before any
+/// work rather than after it.
+pub fn check_seat_fee(reg: &Registration, min_seat_fee: u64) -> Result<()> {
+    if reg.seat_fee < min_seat_fee {
+        return Err(MpcError::Refused("the request's seat fee is below this seat's minimum"));
+    }
+    Ok(())
+}
+
+/// Everything a seat requires of a chain-ordered session's request account `cfg.context` before
+/// it does any work, on every path (the hello of a seat in another process applies the same
+/// checks one by one, [`crate::remote`], to name each refusal): it is claimed and open
+/// ([`check_registered`]), its policy allows `cfg` ([`Registration::allows`]), it pays at least
+/// `min_seat_fee` ([`check_seat_fee`]), and its seat holds this seat's Jorts key `pk` and is owned
+/// by `owner` ([`check_seat`]). Returns the request.
+pub fn admit(
+    view: &dyn ChainView,
+    cfg: &crate::session::Config,
+    pk: &[u8; pqtlsn_sol_wire::jorts::PK_LEN],
+    owner: &[u8; 32],
+    min_seat_fee: u64,
+) -> Result<Registration> {
+    let reg = check_registered(view, &cfg.context)?;
+    if !reg.allows(cfg) {
+        return Err(MpcError::Refused("the request account's shape does not allow this request split"));
+    }
+    check_seat_fee(&reg, min_seat_fee)?;
+    check_seat(view, &reg, pk, owner)?;
+    Ok(reg)
 }
 
 /// Wait until `account`, as the view reads it, holds `digest` as its committed statement
@@ -337,6 +386,13 @@ pub struct FakeChain {
 }
 
 impl FakeChain {
+    /// Set the request's [`request::SEAT_FEE`] ([`FakeChain::register`] makes it 0).
+    pub fn set_seat_fee(&self, address: [u8; 32], fee: u64) {
+        if let Some(b) = self.accounts.lock().unwrap().get_mut(&address) {
+            b[request::SEAT_FEE..request::SEAT_FEE + 8].copy_from_slice(&fee.to_le_bytes());
+        }
+    }
+
     /// Set the request's [`request::REQUEST_SHAPE`] ([`FakeChain::register`] makes a joint one).
     pub fn set_shape(&self, address: [u8; 32], shape: u8) {
         if let Some(b) = self.accounts.lock().unwrap().get_mut(&address) {

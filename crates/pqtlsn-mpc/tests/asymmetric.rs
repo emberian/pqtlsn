@@ -570,6 +570,19 @@ impl Committer for Posting {
 /// An asymmetric two-party session under chain-ordered release for request account [`ACCT`] on
 /// `chain`; the notary holds a Jorts key journaled at `journal`.
 fn chain_ordered_asymmetric(chain: &Arc<FakeChain>, posting: Arc<Posting>, journal: &std::path::Path) -> (Session, common::server::TestPki) {
+    let (mut s, pki) = chain_ordered_unprepared(chain, posting, journal, 0);
+    s.prepare().unwrap();
+    (s, pki)
+}
+
+/// [`chain_ordered_asymmetric`] before [`Session::prepare`], the notary working for a seat fee of
+/// at least `min_seat_fee`.
+fn chain_ordered_unprepared(
+    chain: &Arc<FakeChain>,
+    posting: Arc<Posting>,
+    journal: &std::path::Path,
+    min_seat_fee: u64,
+) -> (Session, common::server::TestPki) {
     let mut cfg = asymmetric(NamedGroup::MlKem1024);
     cfg.release = pqtlsn_mpc::quorum::ReleaseOrder::ChainOrdered;
     cfg.context = ACCT;
@@ -581,11 +594,56 @@ fn chain_ordered_asymmetric(chain: &Arc<FakeChain>, posting: Arc<Posting>, journ
     s.parties[PROVER].set_chain(chain.clone(), Some(posting));
     s.parties[NOTARY].set_chain(chain.clone(), None);
     s.parties[NOTARY].set_releaser(chain.clone(), OWNER);
+    s.parties[NOTARY].set_min_seat_fee(min_seat_fee);
     for p in &mut s.parties {
         p.set_chain_poll(std::time::Duration::from_millis(5), std::time::Duration::from_secs(20));
     }
-    s.prepare().unwrap();
     (s, pki)
+}
+
+/// Design ruling R6 and sol-review F7, for a notary in the prover's process (the remote hello is
+/// [`remote_notary_serves_chain_order_only_for_an_open_request_it_can_watch`]): the notary admits
+/// a request before any work only if it pays at least the notary's minimum seat fee and its seat
+/// holds the notary's Jorts key with the notary's owner. A refused session stops at the links,
+/// with the notary's reason: no base OT, nothing committed, no Jorts leaf spent. The control: the
+/// same notary, the request paying exactly its minimum, runs the session and releases.
+#[test]
+fn a_seat_refuses_a_request_below_its_minimum_seat_fee_or_naming_another_owners_seat() {
+    const MIN: u64 = 1_000_000;
+    let _g = serial();
+    let pk = pqtlsn_crypto::jorts::JortsKey::generate([4; 32], [5; 20]).public_key();
+    let chain = Arc::new(FakeChain::default());
+    register(&chain, pk);
+    let posting = Arc::new(Posting { chain: chain.clone(), forge: false, posted: Mutex::new(None) });
+    let journal = fresh_journal("seat-fee");
+    let refused = |why: &str| {
+        let (mut session, _) = chain_ordered_unprepared(&chain, posting.clone(), &journal, MIN);
+        match session.prepare() {
+            Err(MpcError::Refused(r)) => assert_eq!(r, why),
+            r => panic!("{r:?}"),
+        }
+        assert_eq!(session.phases.iter().map(|p| p.name).collect::<Vec<_>>(), ["links"], "refused before any OT");
+        assert!(chain.pending.lock().unwrap().is_empty(), "nothing committed");
+        assert_eq!(leaves_spent(&journal), 0, "nothing signed");
+    };
+    chain.set_seat_fee(ACCT, MIN);
+    // A request whose seat holds this notary's key but is owned by another key.
+    chain.add_seat(SEAT, [0xee; 32], pk);
+    refused("the request's seat does not hold this seat's key and owner");
+    chain.add_seat(SEAT, OWNER, pk);
+    // One base unit below the minimum.
+    chain.set_seat_fee(ACCT, MIN - 1);
+    refused("the request's seat fee is below this seat's minimum");
+    // Exactly the minimum: served, and released.
+    chain.set_seat_fee(ACCT, MIN);
+    let (mut session, pki) = chain_ordered_unprepared(&chain, posting.clone(), &journal, MIN);
+    session.prepare().unwrap();
+    let (r, seen) = run_against_test_server(&mut session, pki, ServerFault::None, REQUEST, &[bearer_range()]);
+    let n = r.unwrap();
+    let digest = pqtlsn_mpc::quorum::statement_digest(&n.release.signed_message).unwrap();
+    let resp = pqtlsn_mpc::quorum::chain_response_commitment(&n.response_records).unwrap();
+    check_release(&chain, &pk, &digest, &resp, n.response_records.len() as u32, &seen.sats);
+    let _ = std::fs::remove_file(&journal);
 }
 
 /// Design row 6: a seat refuses a session whose request differs by one byte from the template the
@@ -1055,7 +1113,9 @@ fn remote_notary_serves_chain_order_only_for_an_open_request_it_can_watch() {
         timeout: std::time::Duration::from_secs(20),
         releaser: Some(chain.clone()),
         owner: OWNER,
+        min_seat_fee: 1_000_000,
     };
+    chain.set_seat_fee(ACCT, 1_000_000);
     let journal = fresh_journal("remote");
     let serve = |chain: Option<ChainSeat>, sessions: usize| {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1101,8 +1161,17 @@ fn remote_notary_serves_chain_order_only_for_an_open_request_it_can_watch() {
     assert!(why.starts_with("the request's seat does not hold"), "{why}");
     assert!(t.join().unwrap()[0].is_err());
     chain.add_seat(SEAT, OWNER, key().public_key());
+    // R6: a request paying one base unit less than the notary's minimum seat fee is refused at
+    // the hello, with the reason sent to the prover.
+    chain.set_seat_fee(ACCT, 1_000_000 - 1);
+    let (addr, t) = serve(Some(watch.clone()), 1);
+    let why = refused(connect_prover(cfg(ACCT), policy.clone(), std::net::TcpStream::connect(addr).unwrap()));
+    assert_eq!(why, "the request's seat fee is below the least this notary works for");
+    assert!(t.join().unwrap()[0].is_err());
+    assert!(chain.pending.lock().unwrap().is_empty(), "nothing committed");
+    chain.set_seat_fee(ACCT, 1_000_000);
 
-    // Open: served, signed after the finalized commitment, Jorts signature checked by the prover.
+    // Open, paying exactly the minimum: served, signed after the finalized commitment, Jorts signature checked by the prover.
     let (addr, t) = serve(Some(watch), 1);
     let mut session = connect_prover(cfg(ACCT), policy.clone(), std::net::TcpStream::connect(addr).unwrap()).unwrap();
     session.prepare().unwrap();
@@ -1161,7 +1230,6 @@ fn proved_tail_under_chain_order(
     for p in &mut session.parties {
         p.set_chain_poll(std::time::Duration::from_millis(5), std::time::Duration::from_secs(20));
     }
-    session.prepare().unwrap();
     (chain, posting, journal, session, req, pki)
 }
 
@@ -1181,6 +1249,7 @@ fn a_proved_tail_is_accepted_under_chain_order() {
     let _g = serial();
     let (chain, _posting, journal, mut session, req, pki) =
         proved_tail_under_chain_order(pqtlsn_sol_wire::account::request::SHAPE_PROVED_TAIL, "proved-tail");
+    session.prepare().unwrap();
     let (r, seen) = run_against_test_server(&mut session, pki, ServerFault::None, &req, &[proved_tail_bearer(&req)]);
     let n = r.unwrap();
     assert_eq!(seen.request, req, "the server received exactly the request");
@@ -1199,16 +1268,16 @@ fn a_proved_tail_is_accepted_under_chain_order() {
 }
 
 /// Nothing is forced on the requester: the same session for a request account that asked for a
-/// joint request is refused before any request record is made, and nothing is committed or signed.
+/// joint request is refused by the notary before any work (at the links, before any OT), and
+/// nothing is committed or signed.
 #[test]
 fn a_proved_tail_is_refused_for_a_request_that_asked_for_a_joint_one() {
     let _g = serial();
-    let (chain, _posting, journal, mut session, req, pki) =
+    let (chain, _posting, journal, mut session, _req, _pki) =
         proved_tail_under_chain_order(pqtlsn_sol_wire::account::request::SHAPE_JOINT, "proved-tail-refused");
-    let (r, seen) = run_against_test_server(&mut session, pki, ServerFault::None, &req, &[proved_tail_bearer(&req)]);
-    let Err(e) = r else { panic!("a proved tail ran for a joint request") };
+    let Err(e) = session.prepare() else { panic!("a proved tail was prepared for a joint request") };
     assert!(format!("{e:?}").contains("shape does not allow"), "{e:?}");
-    assert!(seen.request.is_empty(), "no request byte reached the server");
+    assert_eq!(session.phases.iter().map(|p| p.name).collect::<Vec<_>>(), ["links"], "refused before any OT");
     assert!(chain.pending.lock().unwrap().is_empty(), "nothing committed");
     assert_eq!(leaves_spent(&journal), 0, "nothing signed");
     let _ = std::fs::remove_file(&journal);

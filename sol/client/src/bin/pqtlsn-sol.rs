@@ -11,21 +11,26 @@
 //! pqtlsn-sol create-seat     --rpc URL --program ID --keypair FILE --pk PKHEX [--expiry-slots N] [--genesis HEX]
 //!                            (the keypair is the seat's owner: it creates the seat and is paid its fees)
 //! pqtlsn-sol create-request  --rpc URL --program ID --keypair FILE --token ADDR --seat ADDR --name HOST --spki HEX
-//!                            --url URL --pointer /a/b (--template-file FILE | --self --template HEX)
-//!                            [--self] [--nonce N] [--prover-fee N] [--seat-fee N] [--bond N] [--deadline-slots N]
+//!                            --url URL (--pointer /a/b | --range OFFSET:LEN) (--template-file FILE | --self --template HEX)
+//!                            [--self] [--nonce N] [--prover-fee N] [--seat-fee N] [--prover ADDR] [--deadline-slots N]
 //!                            [--claim-window N] [--type number|string|bool|raw] [--content-type T] [--max-body N]
-//!                            [--require-date] [--shape joint|proved-tail|prover-tail]
-//!                            (`--self`: the keypair is its own prover, so no claim, bond or claim window;
+//!                            [--require-date] [--shape joint|proved-tail|prover-tail] [--range OFFSET:LEN]
+//!                            (`--self`: the keypair is its own prover, so no claim or claim window;
+//!                            `--prover`: a pool request only that key may claim;
 //!                            `--shape`: how the request may be sent, `rq::REQUEST_SHAPE`; default joint;
 //!                            `--template-file`: the encoded template, `pqtlsn_tls::request::encode_template`)
-//! pqtlsn-sol claim           --rpc URL --program ID --keypair FILE --request ADDR --token ADDR
+//! pqtlsn-sol claim           --rpc URL --program ID --keypair FILE --request ADDR
 //! pqtlsn-sol commit          --rpc URL --program ID --keypair FILE --request ADDR --session DIR [--finalized]
 //! pqtlsn-sol release         --rpc URL --program ID --keypair FILE --request ADDR --file FILE [--legacy]
 //! pqtlsn-sol open            --rpc URL --program ID --keypair FILE --request ADDR --session DIR [--wait-s N] [--legacy]
-//! pqtlsn-sol settle          --rpc URL --program ID --keypair FILE --request ADDR --prover-token ADDR
-//!                            --requester-token ADDR --seat-token ADDR (a token account of the seat's owner)
-//! pqtlsn-sol close-request   --rpc URL --program ID --keypair FILE --request ADDR --token ADDR
-//!                            (the requester; the rent goes back to whoever paid it, as the request records)
+//! pqtlsn-sol settle          --rpc URL --program ID --keypair FILE --request ADDR [--prover-token ADDR]
+//!                            [--requester-token ADDR] [--seat-token ADDR] (a token account of the seat's owner;
+//!                            each omitted one is its party's DREGG associated token account)
+//! pqtlsn-sol close-request   --rpc URL --program ID --keypair FILE --request ADDR [--token ADDR]
+//!                            (the requester at once, anyone after CLOSE_GRACE: --token is then the
+//!                            requester's token account; the rent goes back to whoever paid it)
+//! pqtlsn-sol close-buffer    --rpc URL --program ID --keypair FILE --request ADDR
+//!                            (anyone, once the request settled: the buffer's rent to its submitter)
 //! pqtlsn-sol close-seat      --rpc URL --program ID --keypair FILE --seat ADDR   (its owner)
 //! pqtlsn-sol rotate          --rpc URL --program ID --keypair FILE --seat ADDR
 //!                            --new-pk HEX --expiry SLOT --sig HEX          (from `pqtlsn jorts-rotate`)
@@ -33,7 +38,7 @@
 //! pqtlsn-sol local-accounts  --out DIR --owner PUBKEY          (account files for solana-test-validator)
 //! pqtlsn-sol consumer-init   --rpc URL --program ID --keypair FILE --consumer PROG --name HOST --spki HEX
 //!                            --template-file FILE --seat ADDR [--prover-fee N] [--seat-fee N]
-//!                            [--bond N] [--deadline-slots N] [--claim-window N] --url URL --pointer /a/b [--type ..]
+//!                            [--deadline-slots N] [--claim-window N] --url URL --pointer /a/b [--type ..]
 //!                            [--max-age-s N] [--require-date]
 //! pqtlsn-sol consumer-ask    --rpc URL --program ID --keypair FILE --consumer PROG --nonce N --seat ADDR
 //!                            --token ADDR
@@ -49,7 +54,7 @@
 //! Fees are in DREGG base units (6 decimals), absolute amounts each request sets: a prover fee paid
 //! to the prover when the server's answer was opened, and a seat fee paid to the seat's owner when
 //! its release lands in the release window. The defaults (prover fee 2,000 DREGG, seat fee 300
-//! DREGG, bond the seat fee) make a pool request about $1.62 at DREGG $0.0007 (2026-12-09), and
+//! DREGG) make a pool request about $1.62 at DREGG $0.0007 (2026-12-09), and
 //! cover every role's SOL many times over. Nothing goes to a
 //! treasury or to the program's builders. Every account's rent goes back to whoever paid it when
 //! the account is closed.
@@ -62,6 +67,7 @@ use pqtlsn_sol_client::rpc::{Res, Rpc};
 use pqtlsn_sol_client::{canned, dregg_mint, token, token_2022, v1_transaction, Ix, LEGACY_MAX, WRITE_BYTES, WRITE_BYTES_V1};
 use pqtlsn_sol_extract::{Query, Seg, TYPE_BOOL, TYPE_NUMBER, TYPE_RAW, TYPE_STRING};
 use pqtlsn_sol_wire::account::request as rq;
+use pqtlsn_sol_wire::account::seat as st;
 use pqtlsn_sol_wire::records::split;
 use pqtlsn_sol_wire::release::SeatRelease;
 use pqtlsn_sol_wire::{digest, statement::Statement};
@@ -149,7 +155,7 @@ impl Ctx {
         if bytes.len() > LEGACY_MAX {
             return Err(format!("{label}: {} B exceeds {LEGACY_MAX} B", bytes.len()));
         }
-        self.submit(label, &bytes, commitment)
+        self.submit(label, &bytes, commitment, "legacy")
     }
 
     /// [`Ctx::send`] as a v1 transaction when the cluster takes them ([`Ctx::v1`]).
@@ -159,13 +165,13 @@ impl Ctx {
         }
         let tx = v1_transaction(ixs, &[&self.payer], self.rpc.latest_blockhash()?).map_err(|e| format!("{label}: {e}"))?;
         let bytes = wincode::serialize(&tx).map_err(|e| e.to_string())?;
-        self.submit(label, &bytes, commitment)
+        self.submit(label, &bytes, commitment, "v1")
     }
 
-    fn submit(&self, label: &str, bytes: &[u8], commitment: &str) -> Res<(u64, usize)> {
+    fn submit(&self, label: &str, bytes: &[u8], commitment: &str, version: &str) -> Res<(u64, usize)> {
         let t = Instant::now();
         let cu = self.rpc.send(bytes, commitment).map_err(|e| format!("{label}: {e}"))?;
-        println!("{label:<16} {cu:>8} CU {:>5} B {:>7.2} s to {commitment}", bytes.len(), t.elapsed().as_secs_f64());
+        println!("{label:<16} {cu:>8} CU {:>5} B {version:<6} {:>7.2} s to {commitment}", bytes.len(), t.elapsed().as_secs_f64());
         Ok((cu, bytes.len()))
     }
 }
@@ -206,17 +212,17 @@ fn commit(a: &Args) -> Res<()> {
     let level = if a.has("finalized") { "finalized" } else { "confirmed" };
     let me = c.payer.pubkey();
     let create = c.ix.create_buffer(me, req, buf.len() as u32, c.rpc.rent_exempt(rq::BUFFER_HEAD + buf.len())?);
-    c.send("commit", &[create, c.ix.commit(me, req, seat, &st, buf.len() as u32, &pad, &salt)], "confirmed")?;
-    upload_and_seal(&c, req, &buf, level)
+    c.send("commit", &[create, c.ix.commit(me, req, seat, &st, buf.len() as u32)], "confirmed")?;
+    upload_and_seal(&c, req, &buf, &pad, &salt, level)
 }
 
 /// Write the response into the request's buffer (the writes are independent; sent one after the
-/// other here) and seal it at `level`: the seat releases on the sealed buffer.
-fn upload_and_seal(c: &Ctx, req: Address, buf: &[u8], level: &str) -> Res<()> {
+/// other here) and seal it at `level` with the pad: the seat releases on the sealed buffer.
+fn upload_and_seal(c: &Ctx, req: Address, buf: &[u8], pad: &[u8; 32], salt: &[u8; 32], level: &str) -> Res<()> {
     for (offset, bytes) in pqtlsn_sol_client::writes(buf, if c.v1 { WRITE_BYTES_V1 } else { WRITE_BYTES }) {
         c.send_large("write", &[c.ix.write(c.payer.pubkey(), req, offset, bytes)], "confirmed")?;
     }
-    c.send("seal", &[c.ix.seal(c.payer.pubkey(), req)], level)?;
+    c.send("seal", &[c.ix.seal(c.payer.pubkey(), req, pad, salt)], level)?;
     Ok(())
 }
 
@@ -309,8 +315,17 @@ fn create_seat(a: &Args) -> Res<()> {
     Ok(())
 }
 
-/// The query of `--pointer`, `--type`, `--content-type`, `--max-body`, `--require-date`.
+/// The query of `--pointer`, `--type`, `--content-type`, `--max-body`, `--require-date`; with
+/// `--range OFFSET:LEN`, the body bytes `OFFSET..OFFSET+LEN` instead of a JSON value.
 fn query_of(a: &Args) -> Res<Query> {
+    let ct = a.0.get("content-type").map_or("application/json", String::as_str);
+    if let Some(r) = a.0.get("range") {
+        let (off, len) = r.split_once(':').ok_or("--range OFFSET:LEN")?;
+        let off: u32 = off.parse().map_err(|_| "--range: OFFSET")?;
+        let len: u16 = len.parse().map_err(|_| "--range: LEN")?;
+        return Query::byte_range(ct.as_bytes(), off, len, a.num("max-body", 1 << 16)? as u32, a.has("require-date"))
+            .map_err(|e| format!("query: {e:?}"));
+    }
     let path: Vec<String> = a.get("pointer")?.split('/').skip(1).map(str::to_string).collect();
     let segs: Vec<Seg> = path.iter().map(|p| p.parse::<u32>().map_or(Seg::Key(p.as_bytes()), Seg::Index)).collect();
     let ty = match a.0.get("type").map_or("number", String::as_str) {
@@ -320,7 +335,6 @@ fn query_of(a: &Args) -> Res<Query> {
         "raw" => TYPE_RAW,
         t => return Err(format!("--type {t}")),
     };
-    let ct = a.0.get("content-type").map_or("application/json", String::as_str);
     Query::json(ct.as_bytes(), &segs, ty, a.num("max-body", 1 << 16)? as u32, a.has("require-date")).map_err(|e| format!("query: {e:?}"))
 }
 
@@ -343,7 +357,7 @@ fn consumer_init(a: &Args) -> Res<()> {
     d.extend((a.num("max-age-s", 600)? as u32).to_le_bytes());
     d.extend(c.payer.pubkey().as_ref());
     let (prover_fee, seat_fee) = (a.num("prover-fee", PROVER_FEE)?, a.num("seat-fee", SEAT_FEE)?);
-    for v in [prover_fee, seat_fee, a.num("bond", seat_fee)?, a.num("deadline-slots", DEADLINE_SLOTS)?, a.num("claim-window", CLAIM_WINDOW)?] {
+    for v in [prover_fee, seat_fee, a.num("deadline-slots", DEADLINE_SLOTS)?, a.num("claim-window", CLAIM_WINDOW)?] {
         d.extend(v.to_le_bytes());
     }
     d.extend(a.addr("seat")?.as_ref());
@@ -436,7 +450,6 @@ fn create_request(a: &Args) -> Res<()> {
         nonce,
         prover_fee: if own { 0 } else { a.num("prover-fee", PROVER_FEE)? },
         seat_fee,
-        bond: if own { 0 } else { a.num("bond", seat_fee)? },
         deadline_slot: slot + a.num("deadline-slots", DEADLINE_SLOTS)?,
         claim_window: if own { 0 } else { a.num("claim-window", CLAIM_WINDOW)? },
         mode: if own { rq::MODE_SELF } else { rq::MODE_POOL },
@@ -448,6 +461,14 @@ fn create_request(a: &Args) -> Res<()> {
         },
         disclosure: pqtlsn_sol_wire::account::request::DISCLOSE_FULL,
         fact_policy: [0; pqtlsn_sol_wire::account::request::FACT_POLICY_LEN],
+        prover: if a.has("prover") {
+            if own {
+                return Err("--prover names a pool request's prover; a --self request has none".into());
+            }
+            a.addr("prover")?.to_bytes()
+        } else {
+            [0; 32]
+        },
         spki_sha256: a.hex32("spki")?,
         server_name: a.get("name")?.as_bytes(),
         template,
@@ -455,7 +476,8 @@ fn create_request(a: &Args) -> Res<()> {
         url: a.get("url")?.as_bytes(),
         query: &q,
     };
-    c.send("create_request", &[c.ix.create_request(me, me, a.addr("token")?, seat, &terms)], "confirmed")?;
+    // A long template, URL or several queries pass a legacy transaction's 1,232 B.
+    c.send_large("create_request", &[c.ix.create_request(me, me, a.addr("token")?, seat, &terms)], "confirmed")?;
     println!("request {}", c.ix.pdas.request(&me, nonce));
     Ok(())
 }
@@ -463,7 +485,7 @@ fn create_request(a: &Args) -> Res<()> {
 fn claim(a: &Args) -> Res<()> {
     let c = Ctx::new(a)?;
     // A seat may read the claim at finalized commitment before it runs a session.
-    c.send("claim", &[c.ix.claim(c.payer.pubkey(), a.addr("request")?, a.addr("token")?)], "finalized")?;
+    c.send("claim", &[c.ix.claim(c.payer.pubkey(), a.addr("request")?)], "finalized")?;
     Ok(())
 }
 
@@ -476,11 +498,38 @@ fn rotate(a: &Args) -> Res<()> {
     Ok(())
 }
 
+/// The DREGG (Token-2022) associated token account of `owner`.
+fn ata(owner: &Address) -> Address {
+    let program: Address = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL".parse().expect("ATA program id");
+    Address::find_program_address(&[owner.as_ref(), token_2022().as_ref(), dregg_mint().as_ref()], &program).0
+}
+
+/// `--NAME`, or the associated token account of `owner` when it is omitted.
+fn token_or_ata(a: &Args, name: &str, owner: &Address) -> Res<Address> {
+    if a.0.contains_key(name) {
+        a.addr(name)
+    } else {
+        Ok(ata(owner))
+    }
+}
+
+/// Settle; each token account omitted is the DREGG associated token account of its party (the
+/// prover that submitted, the requester, the seat's owner), read from the request and the seat.
 fn settle(a: &Args) -> Res<()> {
     let c = Ctx::new(a)?;
     let req = a.addr("request")?;
     let seat = seat_of(&c, &req)?;
-    let ix = c.ix.settle(req, seat, a.addr("prover-token")?, a.addr("requester-token")?, a.addr("seat-token")?);
+    let (_, d) = c.rpc.account(&req)?.ok_or("no such request")?;
+    let at = |o: usize| d.get(o..o + 32).map(|b| Address::new_from_array(b.try_into().unwrap())).ok_or("not a request");
+    let (_, sd) = c.rpc.account(&seat)?.ok_or("no such seat")?;
+    let owner = sd.get(st::OWNER..st::OWNER + 32).map(|b| Address::new_from_array(b.try_into().unwrap())).ok_or("not a seat")?;
+    let ix = c.ix.settle(
+        req,
+        seat,
+        token_or_ata(a, "prover-token", &at(rq::SUBMITTER)?)?,
+        token_or_ata(a, "requester-token", &at(rq::REQUESTER)?)?,
+        token_or_ata(a, "seat-token", &owner)?,
+    );
     c.send("settle", &[ix], "confirmed")?;
     show_request(&c.rpc, &req)
 }
@@ -491,12 +540,29 @@ fn rent_payer(c: &Ctx, req: &Address) -> Res<Address> {
     Ok(Address::new_from_array(d[rq::PAYER..rq::PAYER + 32].try_into().map_err(|_| "not a request")?))
 }
 
-/// The requester closes a settled request: escrow residue to `--token`, rent to its payer.
+/// Close a settled request: the requester at once, anyone after `CLOSE_GRACE`. Escrow residue to
+/// `--token` (a token account of the requester), rent to its payer.
 fn close_request(a: &Args) -> Res<()> {
     let c = Ctx::new(a)?;
     let req = a.addr("request")?;
     let payer = rent_payer(&c, &req)?;
-    c.send("close_request", &[c.ix.close_request(c.payer.pubkey(), req, a.addr("token")?, payer)], "confirmed")?;
+    let (_, d) = c.rpc.account(&req)?.ok_or("no such request")?;
+    let me = c.payer.pubkey();
+    let requester = d.get(rq::REQUESTER..rq::REQUESTER + 32).map(|b| Address::new_from_array(b.try_into().unwrap())).ok_or("not a request")?;
+    let token = token_or_ata(a, "token", &requester)?;
+    let ix = if requester == me { c.ix.close_request(me, req, token, payer) } else { c.ix.close_request_by(me, req, token, payer) };
+    c.send("close_request", &[ix], "confirmed")?;
+    Ok(())
+}
+
+/// Anyone, once the request settled: its buffer's rent back to the submitter that made it
+/// (`CloseRequest` waits for this).
+fn close_buffer(a: &Args) -> Res<()> {
+    let c = Ctx::new(a)?;
+    let req = a.addr("request")?;
+    let (_, d) = c.rpc.account(&req)?.ok_or("no such request")?;
+    let at = |o: usize| d.get(o..o + 32).map(|b| Address::new_from_array(b.try_into().unwrap())).ok_or("not a request");
+    c.send("close_buffer", &[c.ix.close_buffer_to(req, at(rq::BUFFER)?, at(rq::SUBMITTER)?)], "confirmed")?;
     Ok(())
 }
 
@@ -587,13 +653,13 @@ fn demo(a: &Args) -> Res<()> {
         nonce,
         prover_fee: 0,
         seat_fee: 300_000,
-        bond: 0,
         deadline_slot: slot + 3_000,
         claim_window: 0,
         mode: rq::MODE_SELF,
         shape: pqtlsn_sol_wire::account::request::SHAPE_JOINT,
         disclosure: pqtlsn_sol_wire::account::request::DISCLOSE_FULL,
         fact_policy: [0; pqtlsn_sol_wire::account::request::FACT_POLICY_LEN],
+        prover: [0; 32],
         spki_sha256: spki,
         server_name: name,
         template,
@@ -629,8 +695,8 @@ fn demo(a: &Args) -> Res<()> {
     let s = canned::session(&ctx, sats, [nonce as u8; 32], canned::records(&spec, &sats));
     // A seat whose operator waits for finality releases only then: wait for it as it would.
     let create = c.ix.create_buffer(me, req, s.buffer().len() as u32, c.rpc.rent_exempt(rq::BUFFER_HEAD + s.buffer().len())?);
-    c.send("commit", &[create, c.ix.commit(me, req, seat, &s.statement.to_bytes(), s.buffer().len() as u32, &s.pad, &s.salt)], "confirmed")?;
-    upload_and_seal(&c, req, &s.buffer(), "finalized")?;
+    c.send("commit", &[create, c.ix.commit(me, req, seat, &s.statement.to_bytes(), s.buffer().len() as u32)], "confirmed")?;
+    upload_and_seal(&c, req, &s.buffer(), &s.pad, &s.salt, "finalized")?;
     let rel = SeatRelease {
         program_id: c.ix.pdas.program.to_bytes(),
         request: req.to_bytes(),
@@ -669,6 +735,7 @@ fn main() {
         Some("open") => open(&a),
         Some("settle") => settle(&a),
         Some("close-request") => close_request(&a),
+        Some("close-buffer") => close_buffer(&a),
         Some("close-seat") => close_seat(&a),
         Some("consumer-close") => consumer_close(&a),
         Some("rotate") => rotate(&a),

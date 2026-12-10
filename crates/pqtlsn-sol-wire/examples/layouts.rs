@@ -258,7 +258,9 @@ fn accounts(out: &mut String) {
             f("CLAIM_SLOT", rq::CLAIM_SLOT, 8, "u64"),
             f("COMMIT_SLOT", rq::COMMIT_SLOT, 8, "u64"),
             f("PROVER_FEE", rq::PROVER_FEE, 8, "u64"),
-            f("BOND", rq::BOND, 8, "u64"),
+            f("SETTLE_SLOT", rq::SETTLE_SLOT, 8, "u64"),
+            f("PROVER", rq::PROVER, 32, "32 (pool: the only claimant, or zero)"),
+            f("PAD_COMMIT", rq::PAD_COMMIT, 32, "32"),
             f("URL_LEN", rq::URL_LEN, 2, "u16"),
             f("URL", rq::URL, rq::MAX_URL, "bytes"),
             f("RESULT_CODE", rq::RESULT_CODE, 4, "u32"),
@@ -290,7 +292,7 @@ fn accounts(out: &mut String) {
         "### Request states and modes\n\n| `STATE` | value |\n|---|---:|\n| OPEN | {} |\n| CLAIMED | {} |\n| COMMITTED | {} |\n\
          | RELEASED | {} |\n| FULFILLED | {} |\n| UNANSWERED | {} |\n| NO_ANSWER | {} |\n| EXPIRED | {} |\n\n\
          `RESULT_CODE` of an EXPIRED request: uncommitted {}, seat silent {}, fact never posted {}.\n\n\
-         | `MODE` | value |\n|---|---:|\n| pool (a prover claims with a bond) | {} |\n| self (the requester is its own prover) | {} |\n",
+         | `MODE` | value |\n|---|---:|\n| pool (a prover claims it) | {} |\n| self (the requester is its own prover) | {} |\n",
         rq::OPEN,
         rq::CLAIMED,
         rq::COMMITTED,
@@ -360,7 +362,7 @@ fn instructions(out: &mut String) {
         b.truncate(n);
         b
     };
-    let base = enc(&|o| ix::commit(o, &st, 0, &z32, &z32));
+    let base = enc(&|o| ix::commit(o, &st, 0));
     assert_eq!(base.len(), ix::COMMIT_LEN);
     derived(
         out,
@@ -368,11 +370,20 @@ fn instructions(out: &mut String) {
         "`ix::commit`.",
         &base,
         &[
-            ("statement", "STATEMENT_LEN", enc(&|o| ix::commit(o, &[0xff; STATEMENT_LEN], 0, &z32, &z32))),
-            ("buffer_len", "u32", enc(&|o| ix::commit(o, &st, u32::MAX, &z32, &z32))),
-            ("pad", "32", enc(&|o| ix::commit(o, &st, 0, &x32, &z32))),
-            ("salt", "32", enc(&|o| ix::commit(o, &st, 0, &z32, &x32))),
+            ("statement", "STATEMENT_LEN", enc(&|o| ix::commit(o, &[0xff; STATEMENT_LEN], 0))),
+            ("buffer_len", "u32", enc(&|o| ix::commit(o, &st, u32::MAX))),
         ],
+        &[("tag", 0, 1, "u8")],
+    );
+
+    let base = enc(&|o| ix::seal(o, &z32, &z32));
+    assert_eq!(base.len(), ix::SEAL_LEN);
+    derived(
+        out,
+        "`SEAL` data",
+        "`ix::seal`.",
+        &base,
+        &[("pad", "32", enc(&|o| ix::seal(o, &x32, &z32))), ("salt", "32", enc(&|o| ix::seal(o, &z32, &x32)))],
         &[("tag", 0, 1, "u8")],
     );
 
@@ -403,8 +414,8 @@ fn instructions(out: &mut String) {
     let _ = writeln!(
         out,
         "### Data with no encoder in the crate\n\n| instruction | data after the tag |\n|---|---|\n\
-         | `OPEN` | `budget u32` |\n| `SEAL`, `SETTLE`, `CLOSE_REQUEST`, `CLOSE_BUFFER`, `EXPIRE_SEAT`, `CLOSE_SEAT` | none |\n\
-         | `POST_FACT` | `output u8` |\n| `FACT_RELEASE` | `sig (jorts::SIG_LEN)` |\n\
+         | `OPEN` | `budget u32` |\n| `CLAIM`, `SETTLE`, `CLOSE_REQUEST`, `CLOSE_BUFFER`, `EXPIRE_SEAT`, `CLOSE_SEAT` | none |\n\
+         | `POST_FACT` | `output u8, subject_kind u8, subject_len u8, date_unix u64, subject [subject_len]` |\n| `FACT_RELEASE` | `sig (jorts::SIG_LEN)` |\n\
          | `CREATE_SEAT`, `ROTATE_SEAT_ROOT` | in the doc comment of the tag (`ix.rs`) |\n"
     );
 
@@ -419,13 +430,13 @@ fn create_request(out: &mut String) {
         nonce: 0,
         prover_fee: 0,
         seat_fee: 0,
-        bond: 0,
         deadline_slot: 0,
         claim_window: 0,
         mode: 0,
         shape: pqtlsn_sol_wire::account::request::SHAPE_JOINT,
         disclosure: pqtlsn_sol_wire::account::request::DISCLOSE_FULL,
         fact_policy: [0; pqtlsn_sol_wire::account::request::FACT_POLICY_LEN],
+        prover: [0; 32],
         spki_sha256: [0; 32],
         server_name: name,
         template: [0; 32],
@@ -447,13 +458,13 @@ fn create_request(out: &mut String) {
         ("nonce", "u64", enc(&ix::CreateRequest { nonce: u64::MAX, ..c }), &[]),
         ("prover_fee", "u64", enc(&ix::CreateRequest { prover_fee: u64::MAX, ..c }), &[]),
         ("seat_fee", "u64", enc(&ix::CreateRequest { seat_fee: u64::MAX, ..c }), &[]),
-        ("bond", "u64", enc(&ix::CreateRequest { bond: u64::MAX, ..c }), &[]),
         ("deadline_slot", "u64", enc(&ix::CreateRequest { deadline_slot: u64::MAX, ..c }), &[]),
         ("claim_window", "u64", enc(&ix::CreateRequest { claim_window: u64::MAX, ..c }), &[]),
         ("mode", "u8", enc(&ix::CreateRequest { mode: u8::MAX, ..c }), &[]),
         ("shape", "u8", enc(&ix::CreateRequest { shape: u8::MAX, ..c }), &[]),
         ("disclosure", "u8", enc(&ix::CreateRequest { disclosure: u8::MAX, ..c }), &[]),
         ("fact_policy", "34", enc(&ix::CreateRequest { fact_policy: [0xff; 34], ..c }), &[]),
+        ("prover", "32", enc(&ix::CreateRequest { prover: [0xff; 32], ..c }), &[]),
         ("spki_sha256", "32", enc(&ix::CreateRequest { spki_sha256: [0xff; 32], ..c }), &[]),
         ("name_len", "u8", enc(&ix::CreateRequest { server_name: b"abcd", ..c }), &[]),
         ("name", "name_len", enc(&ix::CreateRequest { server_name: &n2, ..c }), &[]),

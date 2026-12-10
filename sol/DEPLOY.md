@@ -1,14 +1,14 @@
 # Deploying sol-pqtlsn (prepared; not done)
 
 **Status: not deployed, under independent review; do not deploy this commit.** The reviews' findings
-(F1 to F8, G1 to G3, and the third review's H1, H3 for `t < n`, M1 to M3, L1 to L7) have fixes in this
-commit that the reviewers have not yet re-read. Known open, each line removed when its fix lands:
-- With `t = n`, a seat that posts a wrong share cannot be told apart and the request ends with the seats
-  silent (H3, the `t = n` part).
+(F1 to F8, G1 to G3, and the third review's H1, M1 to M3, L1 to L7) have fixes in this commit that the
+reviewers have not yet re-read. A session on-chain has one seat: the seat sets (and with them H3, a wrong
+share among `t`) were cut (`pqtlsn-research/MULTI_SEAT_ON_CHAIN_PARKED_2026-12-09.md`). A release whose
+masked secret, xor the pad posted at `Seal`, does not open the statement's secret commitment lands nothing,
+and the request expires with the seat silent.
 
-Open design questions the code does not settle: a chain-ordered request is one record, at most 16 KB; once
-the secret is out every seat's share follows from the posted ones, so a seat that skipped the session can
-still sign its interpolated share inside the release window and is paid as the others.
+Open design questions the code does not settle: a chain-ordered request is one record, at most 16 KB; who
+holds the program's upgrade authority (design v4 §10 item 1).
 
 Deployment to devnet or mainnet is ember's decision. Nothing below has been run against devnet; it
 has been run end to end against a local `solana-test-validator` (Agave 4.0.2).
@@ -22,7 +22,8 @@ SOL_PQTLSN_DREGG_MINT=<devnet test mint> cargo-build-sbf --arch v3 -- --ignore-r
 ```
 
 Toolchain used for every figure here: `cargo-build-sbf 4.0.0`, platform-tools v1.53 (rustc 1.89.0),
-SBPF v3. The mainnet build at the time of writing is 150,552 B. The program needs no heap
+SBPF v3. The mainnet build of the seat-set program was 150,552 B; the one-seat program is 147,192 B
+(Mac, 2026-12-09). The program needs no heap
 (`no_allocator`), and the build reports no stack frame over 4 KB.
 
 Checked on 2026-12-09 with `solana feature status` on devnet and mainnet-beta (not assumed):
@@ -61,20 +62,22 @@ solana program deploy --url devnet --program-id ~/keys/sol-pqtlsn-program.json \
 ```
 
 Rent quoted by devnet `solana rent` on 2026-12-09:
-- program data of about 150.6 KB: 0.388 SOL, refundable on close;
-- a request account (the head and opening state, about 2.8 KB) and its 165-byte escrow: refunded to
-  whoever paid them (`CreateRequest`'s payer, recorded in the request) by `CloseRequest` after
-  settlement, which the requester signs (`pqtlsn-sol close-request`; the example consumer's
-  `Close`);
-- a seat set (1 KB: at most four seats, every one computing) and its vault: refunded to the creator by `CloseSeatSet` once nothing refers
-  to the set and no seat has fees left in it, less an 8-byte tombstone's rent (690,880 lamports at 5,080 a byte) kept at the set's address for good,
-  so that the address never names another set;
+- program data of about 147 KB: about 0.38 SOL, refundable on close;
+- a request account (the head and opening state, about 2.2 KB for one query) and its 165-byte escrow:
+  refunded to whoever paid them (`CreateRequest`'s payer, recorded in the request) by `CloseRequest`
+  after settlement, which the requester may post at once (`pqtlsn-sol close-request`; the example
+  consumer's `Close`) and anyone after `CLOSE_GRACE` (216,000 slots);
+- a seat (289 B; 2,118,360 lamports at 5,080 a byte): refunded to its owner by `CloseSeat` once no
+  unsettled request names it, less an 8-byte tombstone's rent (690,880 lamports) kept at the seat's address
+  for good, so that the address never names another seat; seat fees are paid at settlement straight to a
+  token account of the owner, so a seat holds no vault;
 - a pool request's template bytes (at most 4,096) add their rent to the request's;
 - a response buffer (the response's records plus 32 bytes; 16,897 B, 0.0865 SOL, for a 16.5 kB response):
   fronted by the prover at `Commit`, returned to it by `CloseBuffer` (anyone, after settlement).
 
-Then, from any key:
-- `CreateSeatSet` with each seat's Jorts Everyday80 public key (seats hold no stake).
+Then each seat's owner, from its own key:
+- `CreateSeat` with the seat's Jorts Everyday80 public key and expiry (`pqtlsn-sol create-seat`; a seat
+  holds no stake). The owner signs: nobody can make a seat in someone else's name.
 
 There is nothing else to configure: no admin, no configuration account and no server registry. Each
 request names its server (name and key; the program computes the pin), its fees as absolute amounts,
