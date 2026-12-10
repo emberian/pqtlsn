@@ -17,8 +17,8 @@ Nothing is deployed to a public cluster yet. Everything below runs against a loc
 
 ### How you will know a layout changed
 
-- Every program account opens with an 8-byte magic whose last character is its layout version (`PQSLREQ7`,
-  `PQSLSTS5`, and the example consumer's `PQSLCON4`). The wire crate compares all eight bytes, so an old reader
+- Every program account opens with an 8-byte magic whose last character is its layout version (`PQSLREQ9`
+  requests, `PQSLSEA1` seats, and the example consumer's `PQSLCON6`). The wire crate compares all eight bytes, so an old reader
   refuses a new account instead of misreading it. Check the magic in your own code the same way (or use the
   crate's readers, which do).
 - The statement carries its version in its tag (`sol-pqtlsn/C/v6`), and each hash has a versioned domain.
@@ -26,10 +26,10 @@ Nothing is deployed to a public cluster yet. Everything below runs against a loc
   is never reused (`ix.rs` lists the retired ones).
 - `docs/LAYOUTS.md` changes in the same commit as the layout. Watching that file is enough.
 
-What is moving right now (see DESIGN.md): the response upload (`Commit` with a buffer, `Write`, `Seal`, `Open`,
-`CloseBuffer`) is replacing the Merkle-proved `Stream`; `share_root` leaves the statement; `CloseRequest`
-becomes permissionless. What is decided and stable in shape: the two modes, the fee and outcome table, the
-statement's role, the release message, Jorts Everyday80 seat keys, at most four seats per set.
+The response upload (`Commit`, `Write`, `Seal`, `Open`, `CloseBuffer`) has replaced the Merkle-proved `Stream`
+(tag 11, retired), and `CloseRequest` is open to anyone after `CLOSE_GRACE`. Still moving (see DESIGN.md):
+`share_root` leaves the statement. What is decided and stable in shape: the two modes, the fee and outcome table,
+the statement's role, the release message, Jorts Everyday80 seat keys, one seat per request.
 
 ## A local run, from an empty machine
 
@@ -42,16 +42,18 @@ Needs: Rust (`rustup`), `curl`, `openssl`, about 8 GB of free memory (the prover
 and network access to api.kraken.com.
 
 ```sh
-# 1. Toolchains. The repository builds with the pinned nightly; Agave 4.0.2 brings solana-test-validator and
-#    cargo-build-sbf. (Agave 4.5 or later adds 4,096-byte v1 transactions; 4.0.2 uses legacy ones.)
+# 1. Toolchains. The repository builds with the pinned nightly. Agave 4.0.2 brings cargo-build-sbf; Agave 4.5
+#    brings the solana-test-validator, solana and spl-token that take 4,096-byte v1 transactions. 4.5.0 has no
+#    release binaries yet (2026-12-10); 4.5.0-rc.1 has them for macOS arm64 and Linux x86_64 (on an Intel Mac,
+#    drop it: 4.0.2's validator runs everything below in legacy transactions).
 rustup toolchain install nightly-2026-06-21
 git clone https://github.com/emberian/pqtlsn && cd pqtlsn && rustup override set nightly-2026-06-21
 R=$PWD
 case "$(uname -s)-$(uname -m)" in
   Darwin-arm64) T=aarch64-apple-darwin ;; Darwin-x86_64) T=x86_64-apple-darwin ;; *) T=x86_64-unknown-linux-gnu ;;
 esac
-curl -sSfL "https://github.com/anza-xyz/agave/releases/download/v4.0.2/solana-release-$T.tar.bz2" | tar -xj -C "$HOME"
-export PATH="$HOME/solana-release/bin:$PATH"
+for v in 4.0.2 4.5.0-rc.1; do mkdir -p "$HOME/agave-$v" && curl -sSfL "https://github.com/anza-xyz/agave/releases/download/v$v/solana-release-$T.tar.bz2" | tar -xj -C "$HOME/agave-$v"; done
+export PATH="$HOME/agave-4.5.0-rc.1/solana-release/bin:$HOME/agave-4.0.2/solana-release/bin:$PATH"
 
 # 2. Build: the prover and seats, the client, the program.
 cargo build --release -p pqtlsn-cli
@@ -123,9 +125,74 @@ flow with a canned session.
 
 The shell above works in bash and zsh; `C` is an array so that `"${C[@]}"` passes the common flags.
 
-The recipe has not been run end to end in this one-seat form; the runs of 2026-12-09 had three seats, with two
-HTTPS endpoints through tunnels, and the seat sets they used were since cut. The pad goes on-chain at `Seal`, not
-`Commit`; `pqtlsn-sol commit` does both, reading `pad.bin` from the session directory.
+`pqtlsn-sol commit` posts `Commit`, the `Write`s and `Seal` (the pad goes on-chain at `Seal`), reading `pad.bin`
+from the session directory. With `--range OFFSET:LEN` (and `--content-type`) instead of `--pointer`, a request
+asks for body bytes instead of a JSON value. For a POST, give `pqtlsn template` the same `--data` (and
+`--redact-body`) as the session; `notarize-2pc --proved-tail` or `--prover-tail` sends the body after a client
+`KeyUpdate` (the seat's daemon must allow it: `"limits": {"proved_tail": true, "prover_tail": true}`, engine
+`asymmetric`), and the request must be created with the same `--shape`.
+
+### Measured on 2026-12-10, commit 81ccd9e
+
+On an Apple-silicon Mac against a local `solana-test-validator` 4.5.0-rc.1 (v1 transactions active), the program
+built by `cargo-build-sbf` 4.0.0. The recipe above was extracted from this file and run under bash as written,
+except that the toolchain, the clone and the Agave download were the machine's existing copies: exit 0, 74 s
+including an incremental build, FULFILLED, settled and closed, the receipt valid, everything stopped by its PID
+file. The on-chain crates (`sol/`, `pqtlsn-sol-wire`, `pqtlsn-sol-extract`, `pqtlsn-tls`) were byte-identical to
+81ccd9e; the prover and seat binary was built from the same tree, which also carried unlanded work in
+`pqtlsn-mpc` and `pqtlsn-cli` (the key schedule among it), so the session's AND counts are that tree's. Every
+transaction landed in 0.40 to 0.44 s at `confirmed` (`claim` at `finalized`, same). Lamports are the local
+validator's rent (6,960 a byte with the 128-byte overhead), not mainnet's.
+
+**A pool request with a named prover** (api.kraken.com `/0/public/Time`, `/result/unixtime`; requester, prover
+and seat owner three separate keys; the seat a `notary-daemon` in its own process, authenticated engine):
+
+| step | who signs | CU | bytes | tx |
+|---|---|---|---|---|
+| create_request (`--prover`, template file) | requester | 19,989 | 957 | v1 |
+| claim | prover | 594 | 244 | legacy |
+| session (2-party, X25519MLKEM768, ChaCha20) | prover + seat | 4.86 s wall, 635,006 AND triples, 0.30 MB online | | |
+| commit / write / seal | prover | 12,364 / 510 / 2,159 | 958 / 1,867 / 341 | legacy / v1 / legacy |
+| release (masked secret + Jorts Everyday80 signature) | seat | 70,250 | 1,150 | v1 |
+| open (whole response, one transaction) | prover | 180,994 | 281 | legacy |
+| settle | anyone | 9,727 | 474 | legacy |
+| close_buffer / close_request | anyone / requester | 948 / 4,715 | 277 / 377 | legacy |
+
+| party | fronted | returned | net |
+|---|---|---|---|
+| requester | 2,300 DREGG escrowed (2,000 prover fee, 300 seat fee); request rent 18,388,320 lamports | the rent at `close_request` | −2,300 DREGG, −10,000 lamports (2 fees) |
+| prover | buffer rent 12,340,080 lamports at `commit` | the rent at `close_buffer`; 2,000 DREGG at `settle` | +2,000 DREGG, −35,000 lamports (7 fees) |
+| seat owner | seat account 2,902,320 lamports (until `close-seat`) | 300 DREGG at `settle` | +300 DREGG, −5,000 lamports per release |
+
+The self request of the recipe is the same without `claim` (create_request 18,306 CU, 840 B, v1; settle 6,034 CU).
+
+**Tails.** pq.cloudflareresearch.com (answers a POST with HTML), a 10,240-byte body, one redacted header line,
+asymmetric engine, `--range 0:64 --content-type text/html`, self request:
+
+| | session wall | prover peak RSS | online | commit | write | open |
+|---|---|---|---|---|---|---|
+| proved tail (`--shape proved-tail`) | 5.38 s | 660 MB | 18.2 MB, 92 rounds | 43,814 CU | 4,096 + 3,265 B, v1 | 585,994 CU, 1 tx |
+| prover-held tail (`--shape prover-tail`) | 4.16 s | 559 MB | 18.5 MB, 90 rounds | 43,814 CU | 4,096 + 3,265 B, v1 | 585,996 CU, 1 tx |
+
+Both FULFILLED with the page's first 64 bytes; the receipts verify and name the split.
+
+**Failure paths**, each driven and settled (pool requests with a named prover unless marked self):
+
+| case | how | outcome | DREGG |
+|---|---|---|---|
+| nobody seals, self | create, wait out the deadline | EXPIRED, code 1 | the 300 escrowed (a self request has no prover fee) back |
+| a pool claim seals nothing | claim with a 20-slot window, wait | `settle` reopens it (OPEN, 2,740 CU); a second claim lapses; after the deadline EXPIRED, code 1 | 2,300 back |
+| a seal after the deadline | session slower than a 60-slot deadline | `seal` refused (custom 2, DEADLINE); EXPIRED, code 1 | 2,300 back, buffer rent back |
+| the seat never releases | the daemon's release command posts nothing | the seat signs no receipt either; EXPIRED, code 2 (seat silent) | 2,300 back |
+| the value is absent | `--pointer /result/nothere`, self | UNANSWERED, code 0x30, after `open` | 300 to the seat |
+| RELEASED, nobody opens | release lands, no `open` | `settle` refused (TOO_EARLY) until `OPEN_GRACE` (216,000 slots) passed; then settled RELEASED: seat paid, prover fee back | 300 to the seat, 2,000 back |
+
+The last case needs about a day of slots. The validator was stopped, the ledger snapshotted at its finalized slot
+(`agave-ledger-tool -l ledger create-snapshot <slot> ledger`) and restarted without `--reset` with
+`--warp-slot <slot + 217,000>`; a warp without the snapshot restarts from genesis and loses every account.
+
+Not run: a FACT request. On this commit facts are checked by the program and by `pqtlsn_mpc::fact`, but no
+session, seat daemon or CLI drives one (no `prove_fact` call outside its tests, no `post-fact` command).
 
 ## The four ideas
 
