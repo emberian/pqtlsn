@@ -238,6 +238,34 @@ impl FactBody {
     }
 }
 
+/// A fact request's policy and the fact its submitter posted, as the request account `data` holds
+/// them: the output from `FACT_POSTED`, under the subject flag the subject from result row 1 (the
+/// post writes it), the date from `RESULT_DATE`; `None` for the fact before a post. `None` overall
+/// for an account that is not a fact request, or whose posted fact is not its `FACT_DIGEST`. Only a
+/// [`crate::account::request::FULFILLED`] request with [`KIND_FACT`] has a released fact.
+#[must_use]
+pub fn posted<H: Keccak>(h: &H, data: &[u8]) -> Option<(FactPolicy, Option<FactBody>)> {
+    use crate::account::request as rq;
+    if data.get(..8)? != rq::MAGIC || *data.get(rq::DISCLOSURE)? != rq::DISCLOSE_FACT {
+        return None;
+    }
+    let policy = FactPolicy::from_bytes(data.get(rq::FACT_POLICY..rq::FACT_POLICY + POLICY_BYTES)?)?;
+    let posted = *data.get(rq::FACT_POSTED)?;
+    if posted == 0 {
+        return Some((policy, None));
+    }
+    let subject = if policy.subject {
+        let at = u32::from_le_bytes(data.get(rq::RESULTS..rq::RESULTS + 4)?.try_into().ok()?) as usize;
+        let row = data.get(at..at.checked_add(rq::RESULT_ROW_LEN)?)?;
+        Some(FactSubject::new(row[4], row.get(8..8 + usize::from(row[5]))?)?)
+    } else {
+        None
+    };
+    let date = u64::from_le_bytes(data.get(rq::RESULT_DATE..rq::RESULT_DATE + 8)?.try_into().ok()?);
+    let body = FactBody::new(policy, posted - 1, subject, date)?;
+    (body.digest(h)[..] == *data.get(rq::FACT_DIGEST..rq::FACT_DIGEST + 32)?).then_some((policy, Some(body)))
+}
+
 /// How a fact is printed: the predicate and constant, the output, whom it is about ([`about`]),
 /// the subject (as text when it is UTF-8, else hex) and the response's `Date`.
 impl core::fmt::Display for FactBody {
@@ -395,5 +423,33 @@ mod tests {
         assert_ne!(d, FactRelease { fact: no, ..r }.digest(&H));
         assert_ne!(d, FactRelease { resp_commit: [9; 32], ..r }.digest(&H));
         assert_ne!(d, FactRelease { n_records: 6, ..r }.digest(&H));
+    }
+
+    /// The posted fact reads back from a request account as the post wrote it (output, subject in
+    /// result row 1, date), only while it is the posted digest; before a post there is none.
+    #[test]
+    fn a_posted_fact_reads_back_from_the_account() {
+        use crate::account::request as rq;
+        let policy = FactPolicy::new(AT_LEAST, b"1000").unwrap().with_subject();
+        let body = FactBody::new(policy, 1, FactSubject::new(2, b"alice"), 1_765_188_000).unwrap();
+        let mut d = [0u8; rq::HEAD_LEN + 2 * rq::QUERY_STRIDE + rq::RESULT_ROW_LEN];
+        d[..8].copy_from_slice(&rq::MAGIC);
+        d[rq::DISCLOSURE] = rq::DISCLOSE_FACT;
+        d[rq::FACT_POLICY..rq::FACT_POLICY + POLICY_BYTES].copy_from_slice(&policy.to_bytes());
+        assert_eq!(posted(&H, &d), Some((policy, None)), "nothing posted yet");
+        let at = rq::HEAD_LEN + 2 * rq::QUERY_STRIDE;
+        d[rq::RESULTS..rq::RESULTS + 4].copy_from_slice(&(at as u32).to_le_bytes());
+        d[at + 4] = 2;
+        d[at + 5] = 5;
+        d[at + 8..at + 13].copy_from_slice(b"alice");
+        d[rq::RESULT_DATE..rq::RESULT_DATE + 8].copy_from_slice(&body.date_unix.to_le_bytes());
+        d[rq::FACT_DIGEST..rq::FACT_DIGEST + 32].copy_from_slice(&body.digest(&H));
+        d[rq::FACT_POSTED] = 2;
+        assert_eq!(posted(&H, &d), Some((policy, Some(body))));
+        d[at + 8] = b'A';
+        assert_eq!(posted(&H, &d), None, "a subject that is not the posted digest's");
+        d[at + 8] = b'a';
+        d[rq::DISCLOSURE] = rq::DISCLOSE_FULL;
+        assert_eq!(posted(&H, &d), None, "not a fact request");
     }
 }

@@ -90,6 +90,8 @@ pub enum Shape {
     /// chunks of `chunk` bytes, the HTTP bytes cut into records of `record` bytes; halfway through,
     /// a server `KeyUpdate` and the rest under the next generation; then `close_notify`.
     Large { body: usize, chunk: usize, record: usize },
+    /// `NewSessionTicket`, these HTTP bytes in one record, `close_notify`.
+    Bytes(&'static [u8]),
 }
 
 /// The body [`Shape::Large`] sends: deterministic JSON of exactly `len` bytes (`len >= 16`).
@@ -375,6 +377,10 @@ fn respond(s: &mut TcpStream, suite: CipherSuite, cats: &[u8], sats: &[u8], shap
         Shape::Fixed => {
             s.write_all(&app_out.seal(CONTENT_APPLICATION_DATA, RESPONSE))?;
             seen.response = RESPONSE.to_vec();
+        }
+        Shape::Bytes(http) => {
+            s.write_all(&app_out.seal(CONTENT_APPLICATION_DATA, http))?;
+            seen.response = http.to_vec();
         }
         Shape::Large { body, chunk, record } => {
             let mut http = b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n".to_vec();

@@ -194,6 +194,16 @@ impl Releaser for HostReleaser {
         pqtlsn_host::release(request, &data[..n]);
         Ok(())
     }
+
+    /// A fact's `FactRelease` (the tag, then the signature), through the same page path: its
+    /// accounts are the `Release` accounts.
+    fn fact_release(&self, request: &[u8; 32], sig: &[u8]) -> MpcResult<()> {
+        if sig.len() != pqtlsn_sol_wire::jorts::SIG_LEN {
+            return Err(MpcError::Malformed("Jorts release signature"));
+        }
+        pqtlsn_host::release(request, &[&[pqtlsn_sol_wire::fact::FACT_RELEASE][..], sig].concat());
+        Ok(())
+    }
 }
 
 /// This instance's keys, made once.

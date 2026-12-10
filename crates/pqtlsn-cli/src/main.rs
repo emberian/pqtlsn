@@ -907,6 +907,8 @@ fn notarize(
                 dir: sol.dir.clone(),
                 view: sol.view.clone(),
                 submit: sol.commit_cmd.clone(),
+                // Under a fact the prover's `fact.bin` is posted by someone else meanwhile.
+                post_fact: None,
                 poll: Duration::from_millis(500),
                 timeout: sol.timeout,
             }),

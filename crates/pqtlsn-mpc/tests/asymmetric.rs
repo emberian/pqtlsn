@@ -1281,3 +1281,136 @@ fn a_proved_tail_is_refused_for_a_request_that_asked_for_a_joint_one() {
     assert_eq!(leaves_spent(&journal), 0, "nothing signed");
     let _ = std::fs::remove_file(&journal);
 }
+
+// ---------------------------------------------------------------------------------------------
+// A fact under chain order (`pqtlsn_mpc::fact`): the session entry end to end on a fake chain.
+// ---------------------------------------------------------------------------------------------
+
+/// A JSON answer with a number (the fact's value) and a member of the same object naming whose
+/// it is (the subject).
+const FACT_RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 41\r\nConnection: close\r\n\r\n{\"data\":{\"balance\":1500,\"owner\":\"alice\"}}";
+
+/// The prover's committer for a fact: posts the commitment to the chain, and the fact it is given,
+/// or, lying, the same fact with another subject.
+struct FactPosting {
+    chain: Arc<FakeChain>,
+    lie_subject: Option<&'static [u8]>,
+}
+
+impl Committer for FactPosting {
+    fn commit(
+        &self,
+        statement: &[u8; pqtlsn_sol_wire::statement::STATEMENT_LEN],
+        resp: &[u8; 32],
+        records: &[Vec<u8>],
+        pad: &[u8; 32],
+        salt: &[u8; 32],
+    ) -> pqtlsn_mpc::error::Result<()> {
+        self.chain.commit(statement, resp, records, pad, salt)
+    }
+
+    fn post_fact(&self, request: &[u8; 32], post: &[u8]) -> pqtlsn_mpc::error::Result<()> {
+        use pqtlsn_sol_wire::fact::{FactBody, FactPolicy, FactSubject, POLICY_BYTES};
+        let Some(lie) = self.lie_subject else { return self.chain.post_fact(request, post) };
+        let data = self.chain.account(request)?.unwrap();
+        let rq = pqtlsn_sol_wire::account::request::FACT_POLICY;
+        let policy = FactPolicy::from_bytes(&data[rq..rq + POLICY_BYTES]).unwrap();
+        let body = FactBody::from_post_bytes(policy, post).unwrap();
+        let lied = FactBody { subject: FactSubject::new(body.subject.kind, lie).unwrap(), ..body };
+        let (b, n) = lied.post_bytes();
+        self.chain.post_fact(request, &b[..n])
+    }
+}
+
+/// A session for request account [`ACCT`] disclosing only "balance >= 1000" about the subject at
+/// `/data/owner`, answered with [`FACT_RESPONSE`].
+fn fact_session(
+    lie_subject: Option<&'static [u8]>,
+    tag: &str,
+) -> (Arc<FakeChain>, std::path::PathBuf, pqtlsn_sol_wire::fact::FactPolicy, pqtlsn_mpc::error::Result<pqtlsn_mpc::Notarized>) {
+    use pqtlsn_sol_extract::{Query, Seg, TYPE_NUMBER, TYPE_STRING};
+    use pqtlsn_sol_wire::fact::{FactPolicy, AT_LEAST};
+    let chain = Arc::new(FakeChain::default());
+    register(&chain, pqtlsn_crypto::jorts::JortsKey::generate([4; 32], [5; 20]).public_key());
+    let policy = FactPolicy::new(AT_LEAST, b"1000").unwrap().with_subject();
+    let value = Query::json(b"application/json", &[Seg::Key(b"data"), Seg::Key(b"balance")], TYPE_NUMBER, 1 << 16, false).unwrap();
+    let subject = Query::json(b"application/json", &[Seg::Key(b"data"), Seg::Key(b"owner")], TYPE_STRING, 1 << 16, false).unwrap();
+    chain.set_fact(ACCT, &policy, &[&value.encode(), &subject.encode()]);
+    let journal = fresh_journal(tag);
+    let mut cfg = asymmetric(NamedGroup::MlKem1024);
+    cfg.release = pqtlsn_mpc::quorum::ReleaseOrder::ChainOrdered;
+    cfg.context = ACCT;
+    let (pki, policy_tls) = test_pki();
+    let mut s = Session::unprepared(cfg, policy_tls).unwrap();
+    let jorts = JortsSeat::new(pqtlsn_crypto::jorts::JortsKey::generate([4; 32], [5; 20]), Some(&journal)).unwrap();
+    let mldsa = pqtlsn_crypto::mldsa::SigningKey::generate(&mut Prg::from_os());
+    s.set_identity(NOTARY, Arc::new(SeatIdentity { mldsa, jorts: Some(jorts) }));
+    s.parties[PROVER].set_chain(chain.clone(), Some(Arc::new(FactPosting { chain: chain.clone(), lie_subject })));
+    s.parties[NOTARY].set_chain(chain.clone(), None);
+    s.parties[NOTARY].set_releaser(chain.clone(), OWNER);
+    for p in &mut s.parties {
+        // The seat waits for the post only so long (a lying post is never followed by another).
+        p.set_chain_poll(std::time::Duration::from_millis(5), std::time::Duration::from_secs(5));
+    }
+    s.prepare().unwrap();
+    let (r, seen) = common::run_shaped(&mut s, pki, ServerFault::None, common::server::Shape::Bytes(FACT_RESPONSE), REQUEST, &[bearer_range()]);
+    if let Ok(n) = &r {
+        assert_eq!(n.release.server_application_traffic_secret, seen.sats, "the prover holds SATS_0 from the reveal");
+        assert!(s.parties[NOTARY].clear_secrets().iter().all(|h| *h != seen.sats), "the seat never held SATS_0");
+    }
+    (chain, journal, policy, r)
+}
+
+/// The honest fact: the prover commits with no pad, proves "1500 >= 1000" about "alice", posts
+/// it; the seat checks the proof and the post (subject and date included), signs its
+/// `FactRelease` over the posted digest, which concludes the request, and only then signs the
+/// statement. Nothing on-chain carries a secret.
+#[test]
+fn a_fact_runs_end_to_end_under_chain_order() {
+    use pqtlsn_sol_wire::fact::{FactBody, FactRelease, FactSubject};
+    let _g = serial();
+    let (chain, journal, policy, r) = fact_session(None, "fact-honest");
+    let n = r.unwrap();
+    let alice = FactSubject::new(pqtlsn_sol_extract::TYPE_STRING, b"alice").unwrap();
+    let want = FactBody::new(policy, 1, Some(alice), 0).unwrap();
+    assert_eq!(n.release.fact.as_deref(), Some(&want), "the fact posted: true, about alice, no Date header");
+    assert_eq!(n.response_plaintext, FACT_RESPONSE);
+    let d = chain.account(&ACCT).unwrap().unwrap();
+    let reg = pqtlsn_mpc::chain::Registration::read(&d).unwrap();
+    assert_eq!(reg.state, pqtlsn_sol_wire::account::request::FULFILLED);
+    assert_eq!(chain.pad(&ACCT), Some([0; 32]), "no pad posted under a fact");
+    assert_eq!(reg.fact_digest, want.digest(&pqtlsn_crypto::keccak::Keccak256));
+    let posted = chain.releases.lock().unwrap().clone();
+    assert_eq!(posted.len(), 1, "one release, the seat's FactRelease");
+    let rel = FactRelease {
+        program_id: [0; 32],
+        request: ACCT,
+        statement_digest: pqtlsn_mpc::quorum::statement_digest(&n.release.signed_message).unwrap(),
+        resp_commit: pqtlsn_mpc::quorum::chain_response_commitment(&n.response_records).unwrap(),
+        n_records: n.response_records.len() as u32,
+        fact: reg.fact_digest,
+    };
+    let h = pqtlsn_crypto::keccak::Keccak256;
+    let pk = pqtlsn_crypto::jorts::JortsKey::generate([4; 32], [5; 20]).public_key();
+    assert!(pqtlsn_sol_wire::jorts::verify(&h, &pk, &rel.digest(&h), posted[0].2.as_slice().try_into().unwrap()).is_some());
+    assert_eq!(leaves_spent(&journal), 1);
+    let _ = std::fs::remove_file(&journal);
+}
+
+/// A prover that posts the fact with another subject than the response names ("mallory" for
+/// "alice"): the proof and the seat's checks pass, the post lands, and the seat signs nothing (no
+/// Jorts leaf, no statement signature) and says why; the request stays committed, unconcluded.
+#[test]
+fn a_fact_posted_with_another_subject_gets_no_release() {
+    let _g = serial();
+    let (chain, journal, _policy, r) = fact_session(Some(b"mallory"), "fact-subject-lie");
+    match r {
+        Err(MpcError::Refused(why)) => assert_eq!(why, "the posted fact is not the one the seat checked"),
+        r => panic!("{:?}", r.map(|n| n.release.fact)),
+    }
+    let reg = pqtlsn_mpc::chain::Registration::read(&chain.account(&ACCT).unwrap().unwrap()).unwrap();
+    assert_eq!((reg.state, reg.fact_posted), (pqtlsn_sol_wire::account::request::COMMITTED, 2), "posted, not concluded");
+    assert!(chain.releases.lock().unwrap().is_empty(), "nothing released");
+    assert_eq!(leaves_spent(&journal), 0, "nothing signed");
+    let _ = std::fs::remove_file(&journal);
+}

@@ -15,13 +15,26 @@
 //!                            [--self] [--nonce N] [--prover-fee N] [--seat-fee N] [--prover ADDR] [--deadline-slots N]
 //!                            [--claim-window N] [--type number|string|bool|raw] [--content-type T] [--max-body N]
 //!                            [--require-date] [--shape joint|proved-tail|prover-tail] [--range OFFSET:LEN]
+//!                            [--fact at-least:N|at-most:N|equals:N|keccak256:HEX
+//!                             [--subject-pointer /a/b] [--subject-type string|number|bool|raw]]
 //!                            (`--self`: the keypair is its own prover, so no claim or claim window;
 //!                            `--prover`: a pool request only that key may claim;
 //!                            `--shape`: how the request may be sent, `rq::REQUEST_SHAPE`; default joint;
-//!                            `--template-file`: the encoded template, `pqtlsn_tls::request::encode_template`)
+//!                            `--template-file`: the encoded template, `pqtlsn_tls::request::encode_template`;
+//!                            `--fact`: the request discloses only that predicate of the value at
+//!                            `--pointer` (a decimal integer, or a string's Keccak-256), never the
+//!                            response; `--subject-pointer`: a member of the same JSON object, disclosed,
+//!                            naming whom the fact is about; without it the fact is about the holder
+//!                            of the credential in the template)
 //! pqtlsn-sol claim           --rpc URL --program ID --keypair FILE --request ADDR
 //! pqtlsn-sol commit          --rpc URL --program ID --keypair FILE --request ADDR --session DIR [--finalized]
 //! pqtlsn-sol release         --rpc URL --program ID --keypair FILE --request ADDR --file FILE [--legacy]
+//!                            (a fact's release file is the signature alone, 868 B: `FactRelease`)
+//! pqtlsn-sol post-fact       --rpc URL --program ID --keypair FILE --request ADDR
+//!                            (--file FILE | --output 0|1 [--subject TEXT] [--subject-type T] [--date UNIX])
+//!                            (the submitter's `PostFact`: `--file` as `pqtlsn prove` writes it, fact.bin)
+//! pqtlsn-sol fact            --rpc URL --request ADDR     (a fact request: its policy, the posted fact, whom
+//!                            it is about, and whether the seat's release concluded it)
 //! pqtlsn-sol open            --rpc URL --program ID --keypair FILE --request ADDR --session DIR [--wait-s N] [--legacy]
 //! pqtlsn-sol settle          --rpc URL --program ID --keypair FILE --request ADDR [--prover-token ADDR]
 //!                            [--requester-token ADDR] [--seat-token ADDR] (a token account of the seat's owner;
@@ -68,6 +81,7 @@ use pqtlsn_sol_client::{canned, dregg_mint, token, token_2022, v1_transaction, I
 use pqtlsn_sol_extract::{Query, Seg, TYPE_BOOL, TYPE_NUMBER, TYPE_RAW, TYPE_STRING};
 use pqtlsn_sol_wire::account::request as rq;
 use pqtlsn_sol_wire::account::seat as st;
+use pqtlsn_sol_wire::fact::{self, FactBody, FactPolicy, FactSubject};
 use pqtlsn_sol_wire::records::split;
 use pqtlsn_sol_wire::release::SeatRelease;
 use pqtlsn_sol_wire::{digest, statement::Statement};
@@ -236,13 +250,18 @@ fn seat_of(c: &Ctx, req: &Address) -> Res<Address> {
 fn release(a: &Args) -> Res<()> {
     let c = Ctx::new(a)?;
     let f = std::fs::read(a.get("file")?).map_err(|e| format!("--file: {e}"))?;
+    let req = a.addr("request")?;
+    let seat = seat_of(&c, &req)?;
+    // A fact's release is the signature alone, over the fact the submitter posted.
+    if let Ok(sig) = <[u8; 868]>::try_from(f.as_slice()) {
+        c.send_large("fact_release", &[c.ix.fact_release(c.payer.pubkey(), req, seat, &sig)], "confirmed")?;
+        return show_request(&c.rpc, &req);
+    }
     if f.len() != 32 + 868 {
-        return Err("a release file is masked (32) || signature (868)".into());
+        return Err("a release file is masked (32) || signature (868), or a fact's signature (868)".into());
     }
     let masked: [u8; 32] = f[..32].try_into().unwrap();
     let sig: [u8; 868] = f[32..].try_into().unwrap();
-    let req = a.addr("request")?;
-    let seat = seat_of(&c, &req)?;
     c.send_large("release", &[c.ix.release(c.payer.pubkey(), req, seat, &masked, &sig)], "confirmed")?;
     Ok(())
 }
@@ -294,12 +313,112 @@ fn show_request(rpc: &Rpc, req: &Address) -> Res<()> {
     let st = d[rq::STATE];
     println!("request {req}: {}", state_name(st));
     let code = u32::from_le_bytes(d[rq::RESULT_CODE..rq::RESULT_CODE + 4].try_into().unwrap());
+    if d.get(rq::DISCLOSURE) == Some(&rq::DISCLOSE_FACT) {
+        return print_fact(&d);
+    }
     if let Some(ans) = pqtlsn_sol_wire::account::answer(&d) {
         println!("  value {:?}  date {}  slot {}", String::from_utf8_lossy(ans.value), ans.date_unix, ans.slot);
     } else if st >= rq::UNANSWERED {
         println!("  result code {code:#x}");
     }
     Ok(())
+}
+
+/// Print a fact request's fact: what it asks, whom it is about, what was posted, and whether the
+/// seat's release concluded it (only then is it an answer).
+fn print_fact(d: &[u8]) -> Res<()> {
+    let (policy, body) = fact::posted(&Keccak256, d).ok_or("not a fact request, or its posted fact is not its digest")?;
+    let asked = FactBody::new(policy, 1, policy.subject.then(|| FactSubject::new(1, b"?").unwrap()), 0).ok_or("policy")?.to_string();
+    println!("  asks   {}", asked.split(": ").next().unwrap_or(&asked));
+    println!("  about  {}", fact::about(&policy));
+    match body {
+        None => println!("  posted nothing yet"),
+        Some(b) if d[rq::STATE] == rq::FULFILLED && d[rq::RESULT_KIND] == fact::KIND_FACT => {
+            let slot = u64::from_le_bytes(d[rq::RESULT_SLOT..rq::RESULT_SLOT + 8].try_into().unwrap());
+            println!("  FACT   {b}");
+            println!("  released by the request's seat at slot {slot}: an answer");
+        }
+        Some(b) => println!("  posted {b}\n  not released by the seat: not an answer"),
+    }
+    if d[rq::STATE] >= rq::UNANSWERED && d[rq::STATE] != rq::FULFILLED {
+        let code = u32::from_le_bytes(d[rq::RESULT_CODE..rq::RESULT_CODE + 4].try_into().unwrap());
+        let why = match code {
+            rq::EXPIRED_SEAT_SILENT => " (posted, but the seat released nothing)",
+            rq::EXPIRED_FACT_UNPOSTED => " (the submitter posted no fact)",
+            _ => "",
+        };
+        println!("  result code {code:#x}{why}");
+    }
+    Ok(())
+}
+
+/// `fact`: read a fact request.
+fn show_fact(a: &Args) -> Res<()> {
+    let rpc = Rpc::new(a.get("rpc")?);
+    let req = a.addr("request")?;
+    let (_, d) = rpc.account(&req)?.ok_or("no such request")?;
+    if d.get(rq::DISCLOSURE) != Some(&rq::DISCLOSE_FACT) {
+        return Err("the request discloses its response, not a fact: `show`".into());
+    }
+    println!("request {req}: {}", state_name(d[rq::STATE]));
+    print_fact(&d)
+}
+
+/// `post-fact`: the submitter posts the fact it claims, from `--file` (`FactBody::post_bytes`, as
+/// the prover writes it) or from its fields.
+fn post_fact(a: &Args) -> Res<()> {
+    let c = Ctx::new(a)?;
+    let req = a.addr("request")?;
+    let (_, d) = c.rpc.account(&req)?.ok_or("no such request")?;
+    let policy = d.get(rq::FACT_POLICY..rq::FACT_POLICY + rq::FACT_POLICY_LEN).and_then(FactPolicy::from_bytes).ok_or("not a fact request")?;
+    let body = if a.has("file") {
+        let f = std::fs::read(a.get("file")?).map_err(|e| format!("--file: {e}"))?;
+        FactBody::from_post_bytes(policy, &f).ok_or("--file: not a fact under this request's policy")?
+    } else {
+        let output = match a.get("output")? {
+            "0" => 0,
+            "1" => 1,
+            _ => return Err("--output: 0 or 1".into()),
+        };
+        let subject = if a.has("subject") {
+            let kind = if a.has("subject-type") { value_type(a, "subject-type")? } else { TYPE_STRING };
+            Some(FactSubject::new(kind, a.get("subject")?.as_bytes()).ok_or("--subject: 1 to 128 bytes")?)
+        } else {
+            None
+        };
+        FactBody::new(policy, output, subject, a.num("date", 0)?)
+            .ok_or("not a fact under this request's policy (--subject exactly when it names one)")?
+    };
+    let (b, n) = body.post_bytes();
+    c.send("post_fact", &[c.ix.post_fact(c.payer.pubkey(), req, &b[..n])], "confirmed")?;
+    println!("posted {body}");
+    Ok(())
+}
+
+/// `--fact PREDICATE:CONSTANT` as a policy (`at-least`, `at-most`, `equals` with a decimal
+/// constant; `keccak256` with 32 bytes of hex), with the subject flag under `--subject-pointer`.
+fn fact_policy_of(a: &Args) -> Res<FactPolicy> {
+    let (p, k) = a.get("fact")?.split_once(':').ok_or("--fact PREDICATE:CONSTANT")?;
+    let (pred, constant) = match p {
+        "at-least" => (fact::AT_LEAST, k.as_bytes().to_vec()),
+        "at-most" => (fact::AT_MOST, k.as_bytes().to_vec()),
+        "equals" => (fact::EQUALS, k.as_bytes().to_vec()),
+        "keccak256" => (fact::KECCAK256, unhex(k).ok_or("--fact keccak256:HEX")?),
+        _ => return Err("--fact: at-least, at-most, equals or keccak256".into()),
+    };
+    let policy = FactPolicy::new(pred, &constant).ok_or("--fact: a decimal constant of 1 to 20 digits without a leading zero, or 32 bytes of hex")?;
+    Ok(if a.has("subject-pointer") { policy.with_subject() } else { policy })
+}
+
+/// The extractor's value type named by `--NAME` (default number).
+fn value_type(a: &Args, name: &str) -> Res<u8> {
+    Ok(match a.0.get(name).map_or("number", String::as_str) {
+        "number" => TYPE_NUMBER,
+        "string" => TYPE_STRING,
+        "bool" => TYPE_BOOL,
+        "raw" => TYPE_RAW,
+        t => return Err(format!("--{name} {t}")),
+    })
 }
 
 /// The keypair, the seat's owner, creates its seat with the Jorts key `--pk`.
@@ -328,14 +447,18 @@ fn query_of(a: &Args) -> Res<Query> {
     }
     let path: Vec<String> = a.get("pointer")?.split('/').skip(1).map(str::to_string).collect();
     let segs: Vec<Seg> = path.iter().map(|p| p.parse::<u32>().map_or(Seg::Key(p.as_bytes()), Seg::Index)).collect();
-    let ty = match a.0.get("type").map_or("number", String::as_str) {
-        "number" => TYPE_NUMBER,
-        "string" => TYPE_STRING,
-        "bool" => TYPE_BOOL,
-        "raw" => TYPE_RAW,
-        t => return Err(format!("--type {t}")),
-    };
-    Query::json(ct.as_bytes(), &segs, ty, a.num("max-body", 1 << 16)? as u32, a.has("require-date")).map_err(|e| format!("query: {e:?}"))
+    Query::json(ct.as_bytes(), &segs, value_type(a, "type")?, a.num("max-body", 1 << 16)? as u32, a.has("require-date"))
+        .map_err(|e| format!("query: {e:?}"))
+}
+
+/// The subject's query of a fact request (`--subject-pointer`, `--subject-type`, default string),
+/// with the value query's content type, body limit and date requirement.
+fn subject_query_of(a: &Args) -> Res<Query> {
+    let ct = a.0.get("content-type").map_or("application/json", String::as_str);
+    let path: Vec<String> = a.get("subject-pointer")?.split('/').skip(1).map(str::to_string).collect();
+    let segs: Vec<Seg> = path.iter().map(|p| p.parse::<u32>().map_or(Seg::Key(p.as_bytes()), Seg::Index)).collect();
+    let ty = if a.has("subject-type") { value_type(a, "subject-type")? } else { TYPE_STRING };
+    Query::json(ct.as_bytes(), &segs, ty, a.num("max-body", 1 << 16)? as u32, a.has("require-date")).map_err(|e| format!("subject query: {e:?}"))
 }
 
 /// The example consumer (`sol/consumer`) at program `--consumer`: its account, `["consumer"]`.
@@ -430,7 +553,18 @@ const CLAIM_WINDOW: u64 = 300;
 
 fn create_request(a: &Args) -> Res<()> {
     let c = Ctx::new(a)?;
-    let q = query_of(a)?.encode();
+    let value = query_of(a)?;
+    let fact_policy = if a.has("fact") { Some(fact_policy_of(a)?) } else { None };
+    let mut q = value.encode().to_vec();
+    if fact_policy.is_some_and(|p| p.subject) {
+        let subject = subject_query_of(a)?;
+        if !value.same_object(&subject) {
+            return Err("--subject-pointer: a member of the same JSON object as --pointer (/a/value and /a/owner)".into());
+        }
+        q.extend(subject.encode());
+    } else if a.has("subject-pointer") {
+        return Err("--subject-pointer is for a --fact request".into());
+    }
     let (slot, _) = c.rpc.clock()?;
     let nonce = a.num("nonce", slot)?;
     let me = c.payer.pubkey();
@@ -459,8 +593,8 @@ fn create_request(a: &Args) -> Res<()> {
             "prover-tail" => rq::SHAPE_PROVER_TAIL,
             _ => return Err("--shape: joint, proved-tail or prover-tail".into()),
         },
-        disclosure: pqtlsn_sol_wire::account::request::DISCLOSE_FULL,
-        fact_policy: [0; pqtlsn_sol_wire::account::request::FACT_POLICY_LEN],
+        disclosure: if fact_policy.is_some() { rq::DISCLOSE_FACT } else { rq::DISCLOSE_FULL },
+        fact_policy: fact_policy.map_or([0; rq::FACT_POLICY_LEN], |p| p.to_bytes()),
         prover: if a.has("prover") {
             if own {
                 return Err("--prover names a pool request's prover; a --self request has none".into());
@@ -479,6 +613,10 @@ fn create_request(a: &Args) -> Res<()> {
     // A long template, URL or several queries pass a legacy transaction's 1,232 B.
     c.send_large("create_request", &[c.ix.create_request(me, me, a.addr("token")?, seat, &terms)], "confirmed")?;
     println!("request {}", c.ix.pdas.request(&me, nonce));
+    if let Some(p) = fact_policy {
+        // Whom the fact is about, said where it is created.
+        println!("fact request: {}", fact::about(&p));
+    }
     Ok(())
 }
 
@@ -732,6 +870,8 @@ fn main() {
         Some("claim") => claim(&a),
         Some("commit") => commit(&a),
         Some("release") => release(&a),
+        Some("post-fact") => post_fact(&a),
+        Some("fact") => show_fact(&a),
         Some("open") => open(&a),
         Some("settle") => settle(&a),
         Some("close-request") => close_request(&a),

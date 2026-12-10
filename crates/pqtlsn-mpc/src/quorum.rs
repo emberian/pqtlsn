@@ -432,11 +432,11 @@ pub fn count_valid_signatures(seat_keys: &[Vec<u8>], message: &[u8], receipts: &
 }
 
 /// What a seat sends the prover: its ML-DSA-87 signature, then its Jorts signature if it has a key.
-fn encode_seat_signature(mldsa_sig: &[u8], jorts: &[u8]) -> Vec<u8> {
+pub(crate) fn encode_seat_signature(mldsa_sig: &[u8], jorts: &[u8]) -> Vec<u8> {
     [mldsa_sig, jorts].concat()
 }
 
-fn decode_seat_signature(b: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+pub(crate) fn decode_seat_signature(b: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
     match b.len() {
         n if n == mldsa::SIG_LEN => Some((b.to_vec(), Vec::new())),
         n if n == mldsa::SIG_LEN + pqtlsn_sol_wire::jorts::SIG_LEN => Some((b[..mldsa::SIG_LEN].to_vec(), b[mldsa::SIG_LEN..].to_vec())),
@@ -476,6 +476,8 @@ pub struct Release {
     pub rejected_seats: Vec<usize>,
     /// Seats whose share matched its commitment but was wrong; corrected by Reed-Solomon decoding.
     pub corrected_seats: Vec<usize>,
+    /// Under a fact (`crate::fact`): the fact this prover posted, which the seat released.
+    pub fact: Option<Box<pqtlsn_sol_wire::fact::FactBody>>,
 }
 
 /// What one party did in the release protocol.
@@ -617,14 +619,22 @@ impl SessionParty {
                 self.party.net.send(seat, message.clone())?;
             }
             // Chain-ordered release: the seat waits for this commitment, as its view reads it,
-            // before it opens anything, signs or releases.
+            // before it opens anything, signs or releases. Under a fact no pad is ever posted.
+            let fact = self.chain_fact()?;
             if cfg.release == ReleaseOrder::ChainOrdered {
                 let (resp, records) = self.chain_response.as_ref().ok_or(MpcError::Protocol("the response is not committed"))?;
                 let committer = self.committer.clone().ok_or(MpcError::Refused("chain-ordered release without a way to commit"))?;
-                let pad: [u8; 32] =
-                    self.sats_pad.as_deref().and_then(|p| p.try_into().ok()).ok_or(MpcError::Refused("the program opens SHA-256 suites only"))?;
-                let salt = self.pad_salt.ok_or(MpcError::Protocol("no pad commitment"))?;
+                let (pad, salt) = if fact.is_some() {
+                    ([0; 32], [0; 32])
+                } else {
+                    let pad: [u8; 32] =
+                        self.sats_pad.as_deref().and_then(|p| p.try_into().ok()).ok_or(MpcError::Refused("the program opens SHA-256 suites only"))?;
+                    (pad, self.pad_salt.ok_or(MpcError::Protocol("no pad commitment"))?)
+                };
                 committer.commit(signed_part(&message).expect("a whole message"), resp, records, &pad, &salt)?;
+            }
+            if let Some((policy, queries)) = fact {
+                return self.prover_fact(&message, &policy, &queries);
             }
             // Asymmetric engine: the seat opens its inputs only for a statement it accepts, and
             // signs only after the proof of every garbled stage verifies.
@@ -734,6 +744,7 @@ impl SessionParty {
                 signed_message: message,
                 rejected_seats: rejected,
                 corrected_seats: corrected,
+                fact: None,
             }))
         } else {
             let stmt_bytes = self.party.net.recv(0)?;
@@ -765,6 +776,12 @@ impl SessionParty {
             let mut reg = None;
             let acceptable = acceptable
                 && (cfg.release != ReleaseOrder::ChainOrdered || request_shape && self.chain_committed(&stmt_bytes).map(|r| reg = Some(r)).is_ok());
+            // A fact: proved after the commitment, released by the seat's own `FactRelease`; no
+            // share is released.
+            if let Some((policy, queries)) = self.chain_fact()? {
+                let released = self.seat_fact(&stmt_bytes, acceptable, reg, &policy, &queries)?;
+                return Ok(ReleaseOutcome::Seat { signed: released, released });
+            }
             // The statement (or, under chain order, the commitment) fixes the response,
             // so the inputs can be opened now.
             let acceptable = match self.gtp.as_mut() {

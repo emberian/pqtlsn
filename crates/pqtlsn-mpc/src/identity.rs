@@ -42,8 +42,9 @@ pub trait Identity: Send + Sync {
 
     /// A Jorts Everyday80 signature releasing a fact ([`FactRelease::digest`], `crate::fact`) under
     /// the same once-per-request journal as [`Identity::release_jorts`]; refused by a seat without
-    /// such a key.
-    fn release_fact_jorts(&self, _rel: &FactRelease) -> Result<Vec<u8>> {
+    /// such a key. `message` is the statement message it releases for, as for
+    /// [`Identity::release_jorts`].
+    fn release_fact_jorts(&self, _message: &[u8], _rel: &FactRelease) -> Result<Vec<u8>> {
         Err(MpcError::Refused("this seat holds no Jorts key"))
     }
 }
@@ -95,7 +96,7 @@ impl Identity for SeatIdentity {
         self.jorts.as_ref().ok_or(MpcError::Refused("this seat holds no Jorts key"))?.release(rel)
     }
 
-    fn release_fact_jorts(&self, rel: &FactRelease) -> Result<Vec<u8>> {
+    fn release_fact_jorts(&self, _message: &[u8], rel: &FactRelease) -> Result<Vec<u8>> {
         self.jorts.as_ref().ok_or(MpcError::Refused("this seat holds no Jorts key"))?.release_fact(rel)
     }
 }

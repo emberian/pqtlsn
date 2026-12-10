@@ -9,7 +9,9 @@
 //!   (`pqtlsn-sol open --session DIR`).
 //! * The seat's release file ([`FileReleaser`]): `masked || signature`, which the seat posts
 //!   itself (`pqtlsn-sol release --file F`); the prover never holds a release the chain has not
-//!   seen.
+//!   seen. Under a fact (`crate::fact`) the file is the signature alone, posted by the same
+//!   command as `FactRelease`; the prover's [`FACT_FILE`] is the fact it posts (`pqtlsn-sol
+//!   post-fact --file F`).
 //!
 //! [`write_session`] writes the prover's directory from a chain-ordered receipt.
 
@@ -30,6 +32,8 @@ pub const PAD_FILE: &str = "pad.bin";
 
 /// The seat's release ([`FileReleaser`]).
 pub const RELEASE_FILE: &str = "release.bin";
+/// Under a fact, the prover's `PostFact` data ([`pqtlsn_sol_wire::fact::FactBody::post_bytes`]).
+pub const FACT_FILE: &str = "fact.bin";
 
 /// Write `bytes` to `dir/name` whole or not at all (a reader polling the directory never sees half
 /// a file): a temporary file in `dir`, synced, then renamed.
@@ -93,17 +97,42 @@ impl Releaser for FileReleaser {
             Err(MpcError::Refused("the release command failed"))
         }
     }
+
+    /// A fact release: the file is the signature alone (868 bytes), and the same command posts it.
+    fn fact_release(&self, request: &[u8; 32], sig: &[u8]) -> Result<()> {
+        if sig.len() != SIG_LEN {
+            return Err(MpcError::Malformed("release signature"));
+        }
+        let file = put(&self.dir, RELEASE_FILE, sig)?;
+        let ok = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&self.cmd)
+            .env("PQTLSN_SOL_RELEASE", &file)
+            .env("PQTLSN_SOL_REQUEST", crate::chain::base58(request))
+            .status()
+            .map_err(|_| MpcError::Protocol("the release command did not start"))?
+            .success();
+        if ok {
+            Ok(())
+        } else {
+            Err(MpcError::Refused("the release command failed"))
+        }
+    }
 }
 
 /// The prover's [`Committer`] for a client in another process: it writes the commitment's files
 /// into `dir`, runs `submit` if given (`sh -c`, with `PQTLSN_SOL_SESSION` set to `dir`; for
 /// example `pqtlsn-sol commit ... --session "$PQTLSN_SOL_SESSION" --finalized`), and then waits
 /// until the chain it reads shows the commitment finalized for the request account. Without
-/// `submit`, someone else submits the files meanwhile.
+/// `submit`, someone else submits the files meanwhile. Under a fact it writes [`FACT_FILE`] and
+/// runs `post_fact` if given (`PQTLSN_SOL_FACT` the file, `PQTLSN_SOL_REQUEST` the account; for
+/// example `pqtlsn-sol post-fact --request "$PQTLSN_SOL_REQUEST" --file "$PQTLSN_SOL_FACT" ...`),
+/// else someone else posts it meanwhile; then it waits until the chain shows the post.
 pub struct FileCommitter {
     pub dir: PathBuf,
     pub view: Arc<dyn ChainView>,
     pub submit: Option<String>,
+    pub post_fact: Option<String>,
     pub poll: Duration,
     pub timeout: Duration,
 }
@@ -126,6 +155,24 @@ impl Committer for FileCommitter {
         }
         let digest = statement_digest(statement).expect("a whole statement");
         wait_committed(&*self.view, &w.request_account, &digest, self.poll, self.timeout).map(|_| ())
+    }
+
+    fn post_fact(&self, request: &[u8; 32], post: &[u8]) -> Result<()> {
+        let file = put(&self.dir, FACT_FILE, post)?;
+        if let Some(cmd) = &self.post_fact {
+            let ok = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(cmd)
+                .env("PQTLSN_SOL_FACT", &file)
+                .env("PQTLSN_SOL_REQUEST", crate::chain::base58(request))
+                .status()
+                .map_err(|_| MpcError::Protocol("the post-fact command did not start"))?
+                .success();
+            if !ok {
+                return Err(MpcError::Refused("the post-fact command failed"));
+            }
+        }
+        crate::fact::wait_fact_posted(&*self.view, request, u64::MAX, self.poll, self.timeout).map(|_| ())
     }
 }
 

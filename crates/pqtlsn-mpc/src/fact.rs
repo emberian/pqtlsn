@@ -72,6 +72,7 @@
 //! signs [`pqtlsn_sol_wire::fact::FactRelease`] with the fact digest it computed itself, so a
 //! release counts only for the value the submitter posted.
 
+use crate::chain::{ChainView, Registration};
 use crate::circuit::{const_bytes, Bit, Builder};
 use crate::error::{MpcError, Result};
 use crate::gadgets;
@@ -82,6 +83,7 @@ use crate::party::Party;
 use crate::session::stage_id;
 use crate::xorand::{Artifact, Program};
 use pqtlsn_crypto::kdf::HashAlg;
+use pqtlsn_crypto::platform::{sleep, Duration, Instant};
 use pqtlsn_sol_extract::{Extractor, Output as Extracted, Query, MAX_VALUE, TYPE_NUMBER, TYPE_STRING};
 use pqtlsn_sol_wire::fact::{FactBody, FactPolicy, FactRelease, FactSubject, AT_LEAST, AT_MOST, EQUALS, KECCAK256, MAX_DIGITS, MAX_STRING};
 use pqtlsn_sol_wire::records::split;
@@ -90,6 +92,8 @@ use pqtlsn_sol_wire::records::split;
 const APPLICATION_DATA: u8 = 0x17;
 /// Of a handshake message; only `NewSessionTicket` (4) may follow the handshake here.
 const HANDSHAKE: u8 = 0x16;
+/// Of an alert; only a last `close_notify`.
+const ALERT: u8 = 0x15;
 const NEW_SESSION_TICKET: u8 = 4;
 
 /// Where the hidden field lies: record `record` (its index under `SATS_0`), bytes
@@ -289,8 +293,9 @@ impl FactOpening {
 
 /// The response's content as the extractor reads it: the application-data records' contents in
 /// order, and where the hole starts in it. `filler` fills the hole. Refuses a record whose content
-/// type is hidden, any content type other than application data and a `NewSessionTicket`, and a
-/// hole outside an application-data record's content.
+/// type is hidden, any content type other than application data, a `NewSessionTicket` and a last
+/// record that is exactly a `close_notify` alert, and a hole outside an application-data record's
+/// content.
 fn content(inner: &[Vec<u8>], hole: &Hole, filler: Option<u8>) -> Result<(Vec<u8>, Option<usize>)> {
     let (mut stream, mut at) = (Vec::new(), None);
     for (i, pt) in inner.iter().enumerate() {
@@ -318,6 +323,9 @@ fn content(inner: &[Vec<u8>], hole: &Hole, filler: Option<u8>) -> Result<(Vec<u8
                     m = m.get(n..).ok_or(MpcError::Refused("a truncated post-handshake message"))?;
                 }
             }
+            // The server's `close_notify` (warning, close_notify), opened whole, as the last record:
+            // it carries nothing the extractor reads.
+            ALERT if i != hole.record as usize && i + 1 == inner.len() && pt[..t] == [1, 0] => {}
             _ => return Err(MpcError::Refused("a response record of another content type")),
         }
     }
@@ -547,6 +555,7 @@ pub fn locate(query: &Query, inner: &[Vec<u8>], policy: &FactPolicy) -> Result<H
     if value.is_empty() {
         return Err(MpcError::Refused("an empty value"));
     }
+    let mut seen = false;
     for (i, pt) in inner.iter().enumerate() {
         let Some(t) = pt.iter().rposition(|b| *b != 0) else { continue };
         if pt[t] != APPLICATION_DATA {
@@ -556,13 +565,18 @@ pub fn locate(query: &Query, inner: &[Vec<u8>], policy: &FactPolicy) -> Result<H
             if pt[start..start + value.len()] != value[..] {
                 continue;
             }
+            seen = true;
             let hole = Hole { record: i as u32, start: start as u32, len: value.len() as u32 };
             if hole_certificate(query, inner, &hole, policy).is_ok() {
                 return Ok(hole);
             }
         }
     }
-    Err(MpcError::Refused("the value is not inside one record"))
+    Err(MpcError::Refused(if seen {
+        "the value at the pointer is not of the predicate's class (a decimal comparison takes a JSON number of digits, a digest a JSON string)"
+    } else {
+        "the value is not inside one record"
+    }))
 }
 
 /// Prover, before it sends the hole: refuse if the seat would refuse the subject, or if a digest
@@ -679,6 +693,181 @@ impl crate::session::SessionParty {
             Ok(FactOutcome::Seat { fact })
         }
     }
+}
+
+/// A request account's fact terms: under [`DISCLOSE_FACT`](pqtlsn_sol_wire::account::request::DISCLOSE_FACT)
+/// its policy and its queries (the value, then the subject under the subject flag); `None` under
+/// any other disclosure.
+pub fn request_fact(data: &[u8]) -> Result<Option<(FactPolicy, Vec<Query>)>> {
+    use pqtlsn_sol_wire::account::request as rq;
+    if data.get(rq::DISCLOSURE).copied() != Some(rq::DISCLOSE_FACT) {
+        return Ok(None);
+    }
+    let policy = data
+        .get(rq::FACT_POLICY..rq::FACT_POLICY + rq::FACT_POLICY_LEN)
+        .and_then(FactPolicy::from_bytes)
+        .ok_or(MpcError::Malformed("the request's fact policy"))?;
+    let n = usize::from(*data.get(rq::N_QUERIES).ok_or(MpcError::Malformed("request account"))?);
+    if n != usize::from(policy.n_queries()) {
+        return Err(MpcError::Malformed("the request's query count is not its fact policy's"));
+    }
+    let queries = (0..n)
+        .map(|k| data.get(rq::QUERY + k * rq::QUERY_STRIDE..).and_then(|b| b.get(..rq::QUERY_SIZE)).and_then(|b| Query::decode(b).ok()))
+        .collect::<Option<Vec<_>>>()
+        .ok_or(MpcError::Malformed("a query of the request"))?;
+    Ok(Some((policy, queries)))
+}
+
+/// The seat's word to the prover after the fact proof: it checked the fact and the proof verified,
+/// so the prover posts the fact; anything else and nothing is posted.
+const FACT_CHECKED: u8 = 1;
+
+/// Wait until the submitter has posted a fact for `account` (as `view` reads it), while the
+/// request still takes releases and before `release_end`, within `timeout`.
+pub fn wait_fact_posted(view: &dyn ChainView, account: &[u8; 32], release_end: u64, poll: Duration, timeout: Duration) -> Result<Registration> {
+    let start = Instant::now();
+    loop {
+        let r = view.account(account)?.as_deref().and_then(Registration::read).ok_or(MpcError::Refused("the request account is gone"))?;
+        if r.fact_posted != 0 {
+            return Ok(r);
+        }
+        if !crate::chain::takes_releases(&r) {
+            return Err(MpcError::Refused("the request settled or expired before the submitter posted its fact"));
+        }
+        if view.slot()? > release_end || start.elapsed() >= timeout {
+            return Err(MpcError::Refused("the submitter posted no fact in the release window"));
+        }
+        sleep(poll);
+    }
+}
+
+impl crate::session::SessionParty {
+    /// Under chain-ordered release, the fact terms of the session's request account
+    /// ([`request_fact`]) as this party's view reads them; `None` otherwise.
+    pub(crate) fn chain_fact(&self) -> Result<Option<(FactPolicy, Vec<Query>)>> {
+        if self.cfg.release != crate::quorum::ReleaseOrder::ChainOrdered {
+            return Ok(None);
+        }
+        let view = self.chain.as_deref().ok_or(MpcError::Refused("chain-ordered release without a chain to watch"))?;
+        let data = view.account(&self.cfg.context)?.ok_or(MpcError::Refused("the request account is gone"))?;
+        request_fact(&data)
+    }
+
+    /// Prover, a chain-ordered fact, once its commitment (no pad) is on-chain: the committed
+    /// records to the seat, the reveal and the fact proof ([`Self::fact_after_commit`]); on the
+    /// seat's word that it checked the fact, the post ([`crate::chain::Committer::post_fact`]);
+    /// then the seat's statement signature, which it sends only once its `FactRelease` is on-chain.
+    /// The prover holds `SATS_0` from the reveal; the release carries it and that one signature.
+    pub(crate) fn prover_fact(&mut self, message: &[u8], policy: &FactPolicy, queries: &[Query]) -> Result<crate::quorum::ReleaseOutcome> {
+        use crate::quorum::{Release, ReleaseOutcome, SeatSignature};
+        let (resp, records) = self.chain_response.clone().ok_or(MpcError::Protocol("the response is not committed"))?;
+        if crate::quorum::chain_response_commitment(&records) != Some(resp) {
+            return Err(MpcError::Protocol("the committed records"));
+        }
+        self.party.net.send(NOTARY, crate::quorum::frame_records(&records))?;
+        // [`Self::fact_after_commit`]'s prover half, reading `SATS_0` once it is revealed.
+        let sats = self.sats_wires.clone().ok_or(MpcError::Protocol("the application stage kept no SATS_0"))?;
+        let g = self.gtp.as_mut().ok_or(MpcError::Refused("facts are proved under the asymmetric engine"))?;
+        if !g.prover_accept_reveal(&mut self.party)? {
+            return Ok(ReleaseOutcome::NotReleased("the seat declined to open its inputs"));
+        }
+        let bits: Option<Vec<u8>> = sats.iter().map(|h| g.kept_clear(*h)).collect();
+        let secret = bytes(&bits.ok_or(MpcError::Protocol("the reveal first"))?);
+        let (_, _, body) = prove_fact(g, &mut self.party, &sats, &records, queries, policy)?;
+        g.prover_send_proof(&mut self.party)?;
+        if self.party.net.recv(NOTARY)? != [FACT_CHECKED] {
+            return Ok(ReleaseOutcome::NotReleased("the seat did not accept the fact proof"));
+        }
+        let committer = self.committer.clone().ok_or(MpcError::Refused("chain-ordered release without a way to commit"))?;
+        let (post, n) = body.post_bytes();
+        committer.post_fact(&self.cfg.context, &post[..n])?;
+        let got = self.party.net.recv(NOTARY)?;
+        let signed = signed_part_of(message)?;
+        let seat_key = self.roster.get(1).ok_or(MpcError::Protocol("roster"))?;
+        let Some((sig, _)) = crate::quorum::decode_seat_signature(&got) else {
+            return Ok(ReleaseOutcome::NotReleased("the seat posted no fact release"));
+        };
+        if !pqtlsn_crypto::mldsa::verify(seat_key, signed, crate::quorum::STATEMENT_CONTEXT, &sig) {
+            return Ok(ReleaseOutcome::NotReleased("the seat's statement signature does not verify"));
+        }
+        Ok(ReleaseOutcome::Prover(Release {
+            server_application_traffic_secret: secret,
+            signatures: vec![SeatSignature { seat: 0, signature: sig, jorts: Vec::new() }],
+            signed_message: message.to_vec(),
+            rejected_seats: Vec::new(),
+            corrected_seats: Vec::new(),
+            fact: Some(Box::new(body)),
+        }))
+    }
+
+    /// Seat, a chain-ordered fact, after the statement checks of
+    /// [`crate::quorum`]'s release (`acceptable`, and `reg`, the commitment it read): the records
+    /// from the prover (refused unless they are the committed ones), the reveal and the fact
+    /// stage ([`Self::fact_after_commit`]); then, once the submitter posts, its `FactRelease` only
+    /// if the posted fact is the one it checked ([`fact_release`]), posted until the account shows
+    /// it; and only then its statement signature to the prover. Returns whether it released.
+    pub(crate) fn seat_fact(
+        &mut self,
+        message: &[u8],
+        acceptable: bool,
+        reg: Option<Registration>,
+        policy: &FactPolicy,
+        queries: &[Query],
+    ) -> Result<bool> {
+        let records = crate::quorum::unframe_records(&self.party.net.recv(PROVER)?).unwrap_or_default();
+        let resp = reg.map_or([0; 32], |r| r.resp_commit);
+        let accept = acceptable && reg.is_some() && !records.is_empty();
+        let checked = match self.fact_after_commit(&records, &resp, queries, policy, accept) {
+            Ok(FactOutcome::Seat { fact }) => Some(fact),
+            Ok(_) => return Ok(false),
+            Err(e) => {
+                self.party.net.send(PROVER, vec![0])?;
+                return Err(e);
+            }
+        };
+        let (Some(fact), Some(reg)) = (checked, reg) else { return Ok(false) };
+        self.party.net.send(PROVER, vec![FACT_CHECKED])?;
+        let posted = self.post_fact_release(message, &fact, &reg);
+        let sig = match &posted {
+            Ok(()) => {
+                self.signed_statement = Some(message.to_vec());
+                crate::quorum::encode_seat_signature(&self.identity.sign(message, crate::quorum::STATEMENT_CONTEXT)?, &[])
+            }
+            Err(_) => Vec::new(),
+        };
+        self.party.net.send(PROVER, sig)?;
+        posted.map(|()| true)
+    }
+
+    /// Seat: wait for the submitter's post, sign the fact release if it is the fact this seat
+    /// checked, and post it until the account shows it (the request is then fulfilled).
+    fn post_fact_release(&mut self, message: &[u8], fact: &FactBody, reg: &Registration) -> Result<()> {
+        let view = self.chain.clone().ok_or(MpcError::Refused("chain-ordered release without a chain to watch"))?;
+        let (releaser, owner) = self.releaser.clone().ok_or(MpcError::Refused("chain-ordered release without a way to post it"))?;
+        let pk = self.identity.jorts_public_key().ok_or(MpcError::Refused("this seat holds no Jorts key"))?;
+        crate::chain::check_seat(&*view, reg, &pk, &owner)?;
+        let end = pqtlsn_sol_wire::account::request::release_end(reg.deadline_slot, reg.commit_slot);
+        let (poll, timeout) = self.chain_poll;
+        let now = wait_fact_posted(&*view, &self.cfg.context, end, poll, timeout)?;
+        // The commitment is the one this seat checked the proof against.
+        if now.statement_digest != reg.statement_digest || now.resp_commit != reg.resp_commit || now.n_records != reg.n_records {
+            return Err(MpcError::Refused("the request's commitment changed"));
+        }
+        let rel = fact_release(fact, &now, view.cluster().program_id, self.cfg.context)?;
+        if Some(rel.statement_digest) != crate::quorum::statement_digest(message) {
+            return Err(MpcError::Refused("the committed statement is not the one this seat accepted"));
+        }
+        let sig = self.identity.release_fact_jorts(message, &rel)?;
+        let ctx = self.cfg.context;
+        crate::chain::post_until_seen_with(&*view, &|| releaser.fact_release(&ctx, &sig), &ctx, end, poll, crate::chain::REPOST_AFTER, timeout)?;
+        self.released = true;
+        Ok(())
+    }
+}
+
+/// The signed part of a statement message.
+fn signed_part_of(message: &[u8]) -> Result<&[u8]> {
+    crate::quorum::signed_part(message).map(|s| &s[..]).ok_or(MpcError::Malformed("statement"))
 }
 
 #[cfg(test)]

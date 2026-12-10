@@ -93,6 +93,13 @@ pub trait Committer: Send + Sync {
         pad: &[u8; 32],
         salt: &[u8; 32],
     ) -> Result<()>;
+
+    /// Under a fact (`crate::fact`): as the submitter, post `PostFact` for request account
+    /// `request` with `post` ([`pqtlsn_sol_wire::fact::FactBody::post_bytes`]), returning once it
+    /// is confirmed. Refused by a committer that cannot.
+    fn post_fact(&self, _request: &[u8; 32], _post: &[u8]) -> Result<()> {
+        Err(MpcError::Refused("this committer cannot post a fact"))
+    }
 }
 
 /// How a seat posts its release: `Release { masked, sig }` for request account `request`,
@@ -100,6 +107,12 @@ pub trait Committer: Send + Sync {
 /// not land is retried with the very same signature, [`crate::identity::JortsSeat::release`]).
 pub trait Releaser: Send + Sync {
     fn release(&self, request: &[u8; 32], masked: &[u8; 32], sig: &[u8]) -> Result<()>;
+
+    /// Under a fact: `FactRelease { sig }` (the seat's Jorts signature over
+    /// [`pqtlsn_sol_wire::fact::FactRelease::digest`]), as [`Releaser::release`] posts a release.
+    fn fact_release(&self, _request: &[u8; 32], _sig: &[u8]) -> Result<()> {
+        Err(MpcError::Refused("this releaser cannot post a fact release"))
+    }
 }
 
 /// The fields of a request account a seat reads ([`pqtlsn_sol_wire::account::request`]).
@@ -341,11 +354,25 @@ pub fn post_until_seen(
     repost: Duration,
     timeout: Duration,
 ) -> Result<()> {
+    post_until_seen_with(view, &|| releaser.release(request, masked, sig), request, release_end, poll, repost, timeout)
+}
+
+/// [`post_until_seen`] for any posting of the seat's release (`post`: a share's `Release`, or a
+/// fact's `FactRelease`, which concludes the request at once).
+pub fn post_until_seen_with(
+    view: &dyn ChainView,
+    post: &dyn Fn() -> Result<()>,
+    request: &[u8; 32],
+    release_end: u64,
+    poll: Duration,
+    repost: Duration,
+    timeout: Duration,
+) -> Result<()> {
     let start = Instant::now();
     let mut last = None;
     loop {
         let posted = Instant::now();
-        last = releaser.release(request, masked, sig).err().or(last);
+        last = post().err().or(last);
         loop {
             let r = view.account(request)?.as_deref().and_then(Registration::read).ok_or(MpcError::Refused("the request account is gone"))?;
             if r.released() {
@@ -397,6 +424,20 @@ impl FakeChain {
     pub fn set_shape(&self, address: [u8; 32], shape: u8) {
         if let Some(b) = self.accounts.lock().unwrap().get_mut(&address) {
             b[request::REQUEST_SHAPE] = shape;
+        }
+    }
+
+    /// Make the request at `address` disclose only a fact under `policy`, asking `queries`
+    /// (encoded, [`request::QUERY_SIZE`] each): the account grows to hold them.
+    pub fn set_fact(&self, address: [u8; 32], policy: &pqtlsn_sol_wire::fact::FactPolicy, queries: &[&[u8]]) {
+        if let Some(b) = self.accounts.lock().unwrap().get_mut(&address) {
+            b[request::DISCLOSURE] = request::DISCLOSE_FACT;
+            b[request::FACT_POLICY..request::FACT_POLICY + request::FACT_POLICY_LEN].copy_from_slice(&policy.to_bytes());
+            b[request::N_QUERIES] = queries.len() as u8;
+            b.resize(request::QUERY + queries.len() * request::QUERY_STRIDE, 0);
+            for (k, q) in queries.iter().enumerate() {
+                b[request::QUERY + k * request::QUERY_STRIDE..][..q.len()].copy_from_slice(q);
+            }
         }
     }
 
@@ -489,8 +530,11 @@ impl Committer for FakeChain {
     ) -> Result<()> {
         use pqtlsn_sol_wire::Keccak;
         let w = pqtlsn_sol_wire::statement::Statement::from_bytes(statement).map_err(|_| MpcError::Malformed("statement"))?;
-        // As the program: a pad that does not open the statement's commitment is refused.
-        if crate::quorum::pad_commitment(pad, salt) != w.pad_commit {
+        // As the program: a pad that does not open the statement's commitment is refused; under a
+        // fact no pad is posted (both zero).
+        let fact = self.accounts.lock().unwrap().get(&w.request_account).is_some_and(|b| b[request::DISCLOSURE] == request::DISCLOSE_FACT);
+        let pad_ok = if fact { *pad == [0; 32] && *salt == [0; 32] } else { crate::quorum::pad_commitment(pad, salt) == w.pad_commit };
+        if !pad_ok {
             return Err(MpcError::Refused("the program refused the pad"));
         }
         let poster = *self.poster.lock().unwrap();
@@ -499,6 +543,23 @@ impl Committer for FakeChain {
         } else {
             Err(MpcError::Refused("the program refused the commitment"))
         }
+    }
+
+    /// As the program's `PostFact`: once, while committed, under a fact; the digest and `1 +
+    /// output` stored (the subject row and date are not modelled).
+    fn post_fact(&self, request: &[u8; 32], post: &[u8]) -> Result<()> {
+        use pqtlsn_sol_wire::fact::{FactBody, FactPolicy, POLICY_BYTES};
+        let mut accounts = self.accounts.lock().unwrap();
+        let b = accounts.get_mut(request).ok_or(MpcError::Refused("no such request"))?;
+        if b[request::DISCLOSURE] != request::DISCLOSE_FACT || b[request::STATE] != request::COMMITTED || b[request::FACT_POSTED] != 0 {
+            return Err(MpcError::Refused("the program refused the post"));
+        }
+        let policy =
+            FactPolicy::from_bytes(&b[request::FACT_POLICY..request::FACT_POLICY + POLICY_BYTES]).ok_or(MpcError::Malformed("fact policy"))?;
+        let body = FactBody::from_post_bytes(policy, post).ok_or(MpcError::Refused("the program refused the post"))?;
+        b[request::FACT_DIGEST..request::FACT_DIGEST + 32].copy_from_slice(&body.digest(&pqtlsn_crypto::keccak::Keccak256));
+        b[request::FACT_POSTED] = 1 + body.output;
+        Ok(())
     }
 }
 
@@ -529,6 +590,37 @@ impl Releaser for FakeChain {
         }
         accounts.get_mut(request).expect("read above")[request::STATE] = request::RELEASED;
         self.releases.lock().unwrap().push((*request, *masked, sig.to_vec()));
+        Ok(())
+    }
+
+    /// As the program's `FactRelease`: after a post, while committed, the signature over the
+    /// posted digest; the request is then fulfilled. Recorded in [`FakeChain::releases`] with a
+    /// zero masked secret.
+    fn fact_release(&self, request: &[u8; 32], sig: &[u8]) -> Result<()> {
+        use pqtlsn_sol_wire::account::seat as st;
+        let mut accounts = self.accounts.lock().unwrap();
+        let b = accounts.get(request).ok_or(MpcError::Refused("no such request"))?.clone();
+        let reg = Registration::read(&b).ok_or(MpcError::Refused("no such request"))?;
+        let seat = accounts.get(&reg.seat).ok_or(MpcError::Refused("no seat"))?;
+        let pk: [u8; pqtlsn_sol_wire::jorts::PK_LEN] = seat[st::PK_SEED..st::PK_SEED + pqtlsn_sol_wire::jorts::PK_LEN].try_into().expect("40 bytes");
+        let rel = pqtlsn_sol_wire::fact::FactRelease {
+            program_id: self.cluster.program_id,
+            request: *request,
+            statement_digest: reg.statement_digest,
+            resp_commit: reg.resp_commit,
+            n_records: reg.n_records,
+            fact: reg.fact_digest,
+        };
+        let sig: &[u8; pqtlsn_sol_wire::jorts::SIG_LEN] = sig.try_into().map_err(|_| MpcError::Malformed("release signature"))?;
+        if reg.state != request::COMMITTED
+            || reg.disclosure != request::DISCLOSE_FACT
+            || reg.fact_posted == 0
+            || pqtlsn_sol_wire::jorts::verify(&pqtlsn_crypto::keccak::Keccak256, &pk, &rel.digest(&pqtlsn_crypto::keccak::Keccak256), sig).is_none()
+        {
+            return Err(MpcError::Refused("the program refused the fact release"));
+        }
+        accounts.get_mut(request).expect("read above")[request::STATE] = request::FULFILLED;
+        self.releases.lock().unwrap().push((*request, [0; 32], sig.to_vec()));
         Ok(())
     }
 }
