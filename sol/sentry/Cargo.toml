@@ -17,6 +17,9 @@ pinocchio = { version = "0.12", default-features = false, features = ["cpi"] }
 pinocchio-system = { version = "0.7.1", default-features = false }
 pqtlsn-sol-wire = { path = "../../crates/pqtlsn-sol-wire" }
 pqtlsn-sol-extract = { path = "../../crates/pqtlsn-sol-extract" }
+# Its panic handler, so the sentry also links as a library into another SBF program (the lockfile
+# attestation) that links sol-pqtlsn's.
+pqtlsn-sol-program = { path = "../program", features = ["no-entrypoint"] }
 
 [dev-dependencies]
 pqtlsn-crypto = { path = "../../crates/pqtlsn-crypto" }

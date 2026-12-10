@@ -62,7 +62,9 @@ pub mod tail {
 // Host builds compile it for its tests (the syscalls are not called off-chain).
 #[cfg(any(target_os = "solana", test))]
 pub mod chain;
-#[cfg(target_os = "solana")]
+// Reached only through the entrypoint: a crate linking the program as a library (an escrow, the
+// probes) builds the chain helpers without it.
+#[cfg(all(target_os = "solana", not(feature = "no-entrypoint")))]
 mod process;
 
 // The panic handler stays with the library: a crate linking it (the probes) uses this one.

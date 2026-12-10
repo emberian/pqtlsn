@@ -33,6 +33,10 @@ serde_json = "1"
 pqtlsn-sol-consumer = { path = "../consumer", features = ["no-entrypoint"] }
 # The registry sentry's layouts, template and queries, for `pqtlsn-registry-sentry`.
 pqtlsn-registry-sentry = { path = "../sentry", features = ["no-entrypoint"] }
+# The two-sided escrow's layouts and terms, for `pqtlsn-sol escrow`.
+pqtlsn-escrow = { path = "../escrow", features = ["no-entrypoint"] }
+# The lockfile attestation's layout and rules, for `pqtlsn-registry-sentry attest|status|verify`.
+pqtlsn-lockfile-attestation = { path = "../lockfile", features = ["no-entrypoint"] }
 base64 = "0.22"
 
 [dev-dependencies]

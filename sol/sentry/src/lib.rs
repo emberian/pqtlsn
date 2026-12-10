@@ -24,8 +24,11 @@
 //!   program, the source and the server name never change;
 //! * 2 `Track {crate_len u8, crate, version_len u8, version}` `[payer s w, sentry, artifact w,
 //!   system]`, anyone: the artifact `["artifact", sentry, Keccak(crate 0 version)]`;
-//! * 3 `Record {}` `[caller s, sentry, artifact w, request]`, anyone: a fresh reading
-//!   ([`layout::sentry::MAX_AGE`]), compared with the first one the artifact holds;
+//! * 3 `Record {}` `[caller s, sentry, artifact w, request]` and optionally `[payer s w,
+//!   seat_reading w, system]`, anyone: a fresh reading ([`layout::sentry::MAX_AGE`]), compared with
+//!   the first one the artifact holds; with the optional accounts, the seat's reading
+//!   `["reading", artifact, seat]` ([`layout::seat_reading`]) is created, the payer paying, if this
+//!   is the first reading that seat gave (later ones leave it as it is);
 //! * 4 `Contradict {}` `[caller s, sentry, artifact w, request_a, request_b]`, anyone: any two
 //!   readings, of any age, that contradict each other.
 #![cfg_attr(target_os = "solana", no_std)]
@@ -98,6 +101,25 @@ pub mod layout {
         pub const MAX_CRATE: usize = 64;
         pub const MAX_VERSION: usize = 64;
         pub const SEED: &[u8] = b"artifact";
+    }
+
+    /// The first reading one seat gave of one artifact, and who asked for it: what a dependency
+    /// attestation (`sol/lockfile`) counts and whom it pays. Never changed once written.
+    pub mod seat_reading {
+        pub const MAGIC: [u8; 8] = *b"PQRSSRD1";
+        pub const SENTRY: usize = 8; // 32
+        pub const ARTIFACT: usize = 40; // 32
+        /// [`crate::artifact_key`] of its (crate, version).
+        pub const KEY: usize = 72; // 32
+        pub const BUMP: usize = 104; // u8
+        /// The slot it was recorded.
+        pub const SLOT: usize = 112; // u64
+        /// The requester of the sol-pqtlsn request the reading came from.
+        pub const REQUESTER: usize = 120; // 32
+        /// The reading ([`crate::Reading`]; its `seat` is the seat of the address).
+        pub const READING: usize = 152;
+        pub const LEN: usize = READING + crate::Reading::LEN;
+        pub const SEED: &[u8] = b"reading";
     }
 }
 
@@ -511,6 +533,59 @@ pub fn raise(d: &mut [u8], kind: u8, stored: &Reading, new: &Reading, slot: u64,
     d.get_mut(A::ALARM_BY..A::ALARM_BY + 32)?.copy_from_slice(by);
     Some(())
 }
+
+/// A seat's reading as [`layout::seat_reading`] stores it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct SeatReading {
+    pub sentry: [u8; 32],
+    pub artifact: [u8; 32],
+    pub key: [u8; 32],
+    pub bump: u8,
+    pub slot: u64,
+    pub requester: [u8; 32],
+    pub reading: Reading,
+}
+
+impl SeatReading {
+    #[must_use]
+    pub fn to_bytes(&self) -> [u8; layout::seat_reading::LEN] {
+        use layout::seat_reading as R;
+        let mut o = [0u8; R::LEN];
+        o[..8].copy_from_slice(&R::MAGIC);
+        o[R::SENTRY..R::SENTRY + 32].copy_from_slice(&self.sentry);
+        o[R::ARTIFACT..R::ARTIFACT + 32].copy_from_slice(&self.artifact);
+        o[R::KEY..R::KEY + 32].copy_from_slice(&self.key);
+        o[R::BUMP] = self.bump;
+        o[R::SLOT..R::SLOT + 8].copy_from_slice(&self.slot.to_le_bytes());
+        o[R::REQUESTER..R::REQUESTER + 32].copy_from_slice(&self.requester);
+        o[R::READING..].copy_from_slice(&self.reading.to_bytes());
+        o
+    }
+
+    /// From an account's bytes: `None` unless it is [`layout::seat_reading::LEN`] bytes under its
+    /// magic.
+    #[must_use]
+    pub fn from_bytes(d: &[u8]) -> Option<Self> {
+        use layout::seat_reading as R;
+        if d.len() != R::LEN || d[..8] != R::MAGIC {
+            return None;
+        }
+        let a32 = |at: usize| -> [u8; 32] { d[at..at + 32].try_into().unwrap_or([0; 32]) };
+        Some(Self {
+            sentry: a32(R::SENTRY),
+            artifact: a32(R::ARTIFACT),
+            key: a32(R::KEY),
+            bump: d[R::BUMP],
+            slot: u64::from_le_bytes(d[R::SLOT..R::SLOT + 8].try_into().ok()?),
+            requester: a32(R::REQUESTER),
+            reading: Reading::from_bytes(&d[R::READING..])?,
+        })
+    }
+}
+
+// The panic handler is pqtlsn-sol-program's, also when this crate is a library of another program.
+#[cfg(target_os = "solana")]
+extern crate pqtlsn_sol_program as _;
 
 #[cfg(target_os = "solana")]
 mod program;

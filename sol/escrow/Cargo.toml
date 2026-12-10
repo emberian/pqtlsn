@@ -1,0 +1,27 @@
+[package]
+name = "pqtlsn-escrow"
+description = "A two-sided escrow on a web value read through sol-pqtlsn: two parties stake DREGG, each pins its own notary seat and both pin neutral ones, and the chain settles on the readings"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib", "lib"]
+
+[features]
+no-entrypoint = []
+
+[dependencies]
+pinocchio = { version = "0.12", default-features = false, features = ["cpi"] }
+pinocchio-system = { version = "0.7.1", default-features = false }
+pqtlsn-sol-wire = { path = "../../crates/pqtlsn-sol-wire" }
+pqtlsn-sol-extract = { path = "../../crates/pqtlsn-sol-extract" }
+# The base program's Token-2022 calls and its pinned DREGG mint (`SOL_PQTLSN_DREGG_MINT` at build).
+pqtlsn-sol-program = { path = "../program", features = ["no-entrypoint"] }
+
+[dev-dependencies]
+pqtlsn-crypto = { path = "../../crates/pqtlsn-crypto" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("solana"))'] }

@@ -1,0 +1,28 @@
+[package]
+name = "pqtlsn-lockfile-attestation"
+description = "A dependency attestation keyed to a deployed Solana program: the crates.io entries of a Cargo.lock, each confirmed by readings the registry sentry recorded from seats the payer accepts, with bounties in DREGG for the readings still missing"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib", "lib"]
+
+[features]
+no-entrypoint = []
+
+[dependencies]
+pinocchio = { version = "0.12", default-features = false, features = ["cpi"] }
+pinocchio-system = { version = "0.7.1", default-features = false }
+pqtlsn-sol-wire = { path = "../../crates/pqtlsn-sol-wire" }
+pqtlsn-registry-sentry = { path = "../sentry", features = ["no-entrypoint"] }
+# Its Token-2022 calls and the DREGG mint it pins (`SOL_PQTLSN_DREGG_MINT` at build), so both
+# programs take the one token.
+pqtlsn-sol-program = { path = "../program", features = ["no-entrypoint"] }
+
+[dev-dependencies]
+pqtlsn-crypto = { path = "../../crates/pqtlsn-crypto" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("solana"))'] }

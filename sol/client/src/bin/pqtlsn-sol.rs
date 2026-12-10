@@ -68,6 +68,7 @@
 //! pqtlsn-sol consumer-close  --rpc URL --program ID --keypair FILE --consumer PROG --nonce N --token ADDR
 //!                            (its admin, once the request settled and the answer is used)
 //! pqtlsn-sol demo            --rpc URL --program ID --keypair FILE --token ADDR [--size N]
+//! pqtlsn-sol escrow ...      the two-sided escrow (`sol/escrow`): `sol/client/src/escrow.rs`
 //! ```
 //!
 //! `open` and `release` send v1 transactions (SIMD-0385, up to 4,096 B) when the cluster has the
@@ -903,6 +904,13 @@ fn demo(a: &Args) -> Res<()> {
 
 fn main() {
     let v: Vec<String> = std::env::args().collect();
+    if v.get(1).map(String::as_str) == Some("escrow") {
+        if let Err(e) = pqtlsn_sol_client::escrow::cli(&v[2..]) {
+            eprintln!("error: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let a = match Args::parse(&v[2.min(v.len())..]) {
         Ok(a) => a,
         Err(e) => {

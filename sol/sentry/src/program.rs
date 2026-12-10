@@ -12,11 +12,9 @@ use pinocchio_system::instructions::{Allocate, Assign, CreateAccount, Transfer};
 use pqtlsn_sol_wire::account;
 
 #[cfg(not(feature = "no-entrypoint"))]
-pinocchio::nostd_panic_handler!();
-#[cfg(not(feature = "no-entrypoint"))]
 pinocchio::no_allocator!();
 #[cfg(not(feature = "no-entrypoint"))]
-pinocchio::program_entrypoint!(process, 6);
+pinocchio::program_entrypoint!(process, 7);
 
 const fn no(code: u32) -> ProgramError {
     ProgramError::Custom(code)
@@ -280,7 +278,11 @@ fn reading(sentry: &AccountView, art: &AccountView, request: &AccountView, now: 
 }
 
 fn record(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
-    let [caller, sentry, art, request] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
+    let (caller, sentry, art, request, seat_accounts) = match a {
+        [caller, sentry, art, request] => (caller, sentry, art, request, None),
+        [caller, sentry, art, request, payer, seat_reading, _system] => (caller, sentry, art, request, Some((payer, seat_reading))),
+        _ => return Err(ProgramError::NotEnoughAccountKeys),
+    };
     if !caller.is_signer() {
         return Err(ProgramError::MissingRequiredSignature);
     }
@@ -297,6 +299,52 @@ fn record(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     if let Some(kind) = alarm {
         crate::raise(&mut o, kind, &h.first, &r, clock.slot, caller.address().as_array()).ok_or(no(refuse::ACCOUNT))?;
     }
+    drop(o);
+    if let Some((payer, seat_reading)) = seat_accounts {
+        keep_seat_reading(id, sentry, art, request, payer, seat_reading, &r, clock.slot)?;
+    }
+    Ok(())
+}
+
+/// Create the seat's reading `["reading", artifact, seat]` from `r` if the seat has none yet; an
+/// existing one (this program's, at that address) is left as it is.
+#[allow(clippy::too_many_arguments)]
+fn keep_seat_reading(
+    id: &Address,
+    sentry: &AccountView,
+    art: &AccountView,
+    request: &AccountView,
+    payer: &AccountView,
+    seat_reading: &mut AccountView,
+    r: &Reading,
+    slot: u64,
+) -> ProgramResult {
+    use crate::layout::seat_reading as R;
+    let seeds: [&[u8]; 3] = [R::SEED, art.address().as_ref(), &r.seat];
+    if seat_reading.owned_by(id) {
+        let (addr, _) = Address::find_program_address(&seeds, id);
+        if seat_reading.address() != &addr || seat_reading.data_len() != R::LEN {
+            return Err(no(refuse::ACCOUNT));
+        }
+        return Ok(());
+    }
+    if !payer.is_signer() {
+        return Err(ProgramError::MissingRequiredSignature);
+    }
+    let requester: [u8; 32] = {
+        use account::request as rq;
+        request.try_borrow()?[rq::REQUESTER..rq::REQUESTER + 32].try_into().map_err(|_| no(refuse::NOT_REQUEST))?
+    };
+    let (key, bump) = {
+        let o = art.try_borrow()?;
+        let krate = &o[A::CRATE..A::CRATE + usize::from(o[A::CRATE_LEN])];
+        let version = &o[A::VERSION..A::VERSION + usize::from(o[A::VERSION_LEN])];
+        let key = crate::artifact_key(&Kec, krate, version);
+        (key, create_pda(id, payer, seat_reading, &seeds, R::LEN)?)
+    };
+    let rec =
+        crate::SeatReading { sentry: *sentry.address().as_array(), artifact: *art.address().as_array(), key, bump, slot, requester, reading: *r };
+    seat_reading.try_borrow_mut()?.copy_from_slice(&rec.to_bytes());
     Ok(())
 }
 

@@ -1939,10 +1939,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "pqtlsn-escrow"
+version = "0.1.0"
+dependencies = [
+ "pinocchio",
+ "pinocchio-system",
+ "pqtlsn-crypto",
+ "pqtlsn-sol-extract",
+ "pqtlsn-sol-program",
+ "pqtlsn-sol-wire",
+]
+
+[[package]]
 name = "pqtlsn-host"
 version = "0.1.0"
 dependencies = [
  "getrandom 0.2.17",
+]
+
+[[package]]
+name = "pqtlsn-lockfile-attestation"
+version = "0.1.0"
+dependencies = [
+ "pinocchio",
+ "pinocchio-system",
+ "pqtlsn-crypto",
+ "pqtlsn-registry-sentry",
+ "pqtlsn-sol-program",
+ "pqtlsn-sol-wire",
 ]
 
 [[package]]
@@ -1953,6 +1977,7 @@ dependencies = [
  "pinocchio-system",
  "pqtlsn-crypto",
  "pqtlsn-sol-extract",
+ "pqtlsn-sol-program",
  "pqtlsn-sol-wire",
 ]
 
@@ -1978,6 +2003,8 @@ dependencies = [
  "base64",
  "litesvm",
  "pqtlsn-crypto",
+ "pqtlsn-escrow",
+ "pqtlsn-lockfile-attestation",
  "pqtlsn-registry-sentry",
  "pqtlsn-sbf-crypto",
  "pqtlsn-sol-consumer",

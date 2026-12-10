@@ -23,6 +23,22 @@
 //!                                   [--group hybrid|pure] (default hybrid: crates.io's X25519MLKEM768)
 //! ```
 //!
+//!
+//! The lockfile attestation (`sol/lockfile`, `docs/LOCKFILE_ATTESTATION.md`):
+//!
+//! ```text
+//! pqtlsn-registry-sentry attest      --rpc URL --lockfile-program ID --sentry-program ID --keypair FILE [--admin ADDR]
+//!                                    --program SUBJECT --lockfile Cargo.lock --seat ADDR[,ADDR..] [--quorum K]
+//!                                    [--bounty N] [--deadline-slots N] [--token ADDR] [--as-authority]
+//! pqtlsn-registry-sentry status      --rpc URL --lockfile-program ID (--attestation ADDR | --program SUBJECT) [--wanted]
+//! pqtlsn-registry-sentry verify      --rpc URL --lockfile-program ID --sentry-program ID (--sentry ADDR | --admin ADDR)
+//!                                    --program SUBJECT --lockfile Cargo.lock --seat TRUSTED[,..] [--quorum K]
+//!                                    [--require-authority] [--allow-others] [--allow-alarm]
+//! pqtlsn-registry-sentry fill|reclaim|close --rpc URL --lockfile-program ID --keypair FILE --attestation ADDR
+//! pqtlsn-registry-sentry keep-wanted (keep's options, without --list) --lockfile-program ID [--subject PROGRAM]
+//!                                    (reads what OPEN attestations accepting --seat still want of it)
+//! ```
+//!
 //! `keep` reads `crate version` lines and, for each, creates a request, runs `pqtlsn prove` on it
 //! (the session with the seat, the commitment, the seat's release, the opening), records the
 //! reading, settles and closes; one JSON line per reading on standard output. It sends one HTTP
@@ -45,6 +61,9 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Duration, Instant};
+
+#[path = "sentry/attest.rs"]
+mod attest;
 
 struct Args(HashMap<String, String>);
 
@@ -187,7 +206,10 @@ fn set_terms(a: &Args) -> Res<()> {
 
 fn track(a: &Args) -> Res<()> {
     let c = Ctx::new(a)?;
-    let (krate, version) = (a.get("crate")?, a.get("version")?);
+    track_one(&c, a.get("crate")?, a.get("version")?)
+}
+
+fn track_one(c: &Ctx, krate: &str, version: &str) -> Res<()> {
     let art = c.artifact(krate, version);
     if c.rpc.account(&art)?.is_some() {
         println!("artifact {art} (already tracked)");
@@ -253,20 +275,27 @@ fn request(a: &Args, c: &Ctx) -> Res<(Address, String, Landed)> {
     Ok((req, url, landed))
 }
 
-fn record_ix(c: &Ctx, art: Address, req: Address) -> Instruction {
-    let accounts = vec![
+/// `Record`; with `seat` (the request's), the seat's reading is kept too (created the first time,
+/// the keeper paying its rent), which is what a lockfile attestation counts.
+fn record_ix(c: &Ctx, art: Address, req: Address, seat: Option<Address>) -> Instruction {
+    let mut accounts = vec![
         AccountMeta::new_readonly(c.payer.pubkey(), true),
         AccountMeta::new_readonly(c.sentry, false),
         AccountMeta::new(art, false),
         AccountMeta::new_readonly(req, false),
     ];
+    if let Some(s) = seat {
+        let sr = pqtlsn_sol_client::lockfile::seat_reading(&c.sentry_program, &art, &s);
+        accounts.extend([AccountMeta::new(c.payer.pubkey(), true), AccountMeta::new(sr, false), AccountMeta::new_readonly(SYSTEM, false)]);
+    }
     Instruction { program_id: c.sentry_program, accounts, data: vec![3u8] }
 }
 
 fn record(a: &Args) -> Res<()> {
     let c = Ctx::new(a)?;
     let art = c.artifact(a.get("crate")?, a.get("version")?);
-    c.send("sentry_record", &[record_ix(&c, art, a.addr("request")?)])?;
+    let seat = if a.opt("seat").is_some() { Some(a.addr("seat")?) } else { None };
+    c.send("sentry_record", &[record_ix(&c, art, a.addr("request")?, seat)])?;
     show_artifact(&c, art)
 }
 
@@ -407,7 +436,7 @@ fn keep_one(a: &Args, c: &Ctx, krate: &str, version: &str, work: &std::path::Pat
     let state = answer["state"].as_str().unwrap_or("?").to_string();
     let mut recorded = serde_json::Value::Null;
     if state == "FULFILLED" {
-        match c.send("sentry_record", &[record_ix(c, art, req)]) {
+        match c.send("sentry_record", &[record_ix(c, art, req, Some(a.addr("seat")?))]) {
             Ok(l) => txs.push(l),
             Err(e) => recorded = format!("refused: {e}").into(),
         }
@@ -481,7 +510,7 @@ fn keep(a: &Args) -> Res<()> {
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let Some((cmd, rest)) = argv.split_first() else {
-        eprintln!("usage: pqtlsn-registry-sentry init|set-terms|track|request|record|contradict|show|keep --help in the source");
+        eprintln!("usage: pqtlsn-registry-sentry init|set-terms|track|request|record|contradict|show|keep|attest|status|verify|fill|reclaim|close|keep-wanted --help in the source");
         std::process::exit(2);
     };
     let r = Args::parse(rest).and_then(|a| match cmd.as_str() {
@@ -493,6 +522,13 @@ fn main() {
         "contradict" => contradict(&a),
         "show" => show(&a),
         "keep" => keep(&a),
+        "attest" => attest::attest(&a),
+        "status" => attest::status(&a),
+        "verify" => attest::verify(&a),
+        "fill" => attest::fill(&a),
+        "reclaim" => attest::reclaim(&a),
+        "close" => attest::close(&a),
+        "keep-wanted" => attest::keep_wanted(&a),
         _ => Err(format!("unknown command {cmd}")),
     });
     if let Err(e) = r {

@@ -1,0 +1,790 @@
+//! The two-sided escrow (`sol/escrow`) in LiteSVM, beside the base program: both built for SBF v3
+//! (`cargo-build-sbf --arch v3` in `sol/program` and `sol/escrow`, or `SOL_PQTLSN_SO` and
+//! `SOL_ESCROW_SO`). Seats are created by the base program's own `CreateSeat`. One test takes a
+//! request the base program fulfilled itself (a canned TLS session sealed with real
+//! ChaCha20-Poly1305, released under a real Jorts Everyday80 key, opened on-chain); the others
+//! place FULFILLED request accounts owned by the base program at their request addresses, to
+//! reach every row of the settlement table and every refusal with chosen values, seats and dates.
+
+use litesvm::LiteSVM;
+use pqtlsn_crypto::{jorts::JortsKey, keccak::Keccak256};
+use pqtlsn_escrow::layout::bet as B;
+use pqtlsn_escrow::{refuse, rule, state, Propose};
+use pqtlsn_sol_client::escrow::EscrowIx;
+use pqtlsn_sol_client::{canned, dregg_mint, token, token_2022, writes, Ix, WRITE_BYTES};
+use pqtlsn_sol_extract::{Query, Seg, TYPE_NUMBER, TYPE_STRING};
+use pqtlsn_sol_wire::account::{request as rq, REQUEST_SEED};
+use pqtlsn_sol_wire::digest;
+use pqtlsn_sol_wire::release::SeatRelease;
+use solana_account::Account;
+use solana_address::Address;
+use solana_compute_budget_interface::ComputeBudgetInstruction;
+use solana_instruction::Instruction;
+use solana_keypair::Keypair;
+use solana_signer::Signer;
+use solana_transaction::Transaction;
+use std::path::PathBuf;
+
+const GENESIS: [u8; 32] = [7; 32];
+const NAME: &[u8] = b"api.example.com";
+const SPKI: [u8; 32] = [0x5a; 32];
+/// Wed, 09 Dec 2026 07:00:00 GMT: the `Date` of the canned response.
+const DATE: u64 = 1_796_799_600;
+const START_UNIX: i64 = 1_796_800_000;
+const NOT_BEFORE: u64 = DATE - 3_600;
+const MAX_SKEW: u32 = 3_600;
+const STAKE_A: u64 = 4_000_000;
+const STAKE_B: u64 = 6_000_000;
+const FUNDS: u64 = 100_000_000;
+const ACCEPT_IN: u64 = 100;
+const WINDOW: u64 = 50;
+const EXPIRY_IN: u64 = 2_000;
+const SEAT_EXPIRY: u64 = 1_000_000;
+
+fn so(var: &str, name: &str) -> PathBuf {
+    std::env::var_os(var).map(PathBuf::from).unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../target/deploy").join(name))
+}
+
+fn template() -> [u8; 32] {
+    let text = b"GET /v1/price?symbol=DREGG HTTP/1.1\r\nHost: api.example.com\r\nConnection: close\r\n\r\n";
+    digest::template_digest(&Keccak256, &[&(text.len() as u32).to_be_bytes()[..], text, &0u32.to_be_bytes()].concat())
+}
+
+fn price_query() -> Query {
+    Query::json(b"application/json", &[Seg::Key(b"data"), Seg::Key(b"price")], TYPE_NUMBER, 1 << 20, true).unwrap()
+}
+
+/// B's own seat's Jorts key, for the test whose evidence the base program fulfils itself.
+fn b_key() -> JortsKey {
+    JortsKey::generate([3; 32], [0x42; 20])
+}
+
+struct World {
+    svm: LiteSVM,
+    base: Address,
+    ix: Ix,
+    esc: EscrowIx,
+    a: Keypair,
+    b: Keypair,
+    /// The owner of the neutral seats, and a third party who sends what anyone may.
+    n: Keypair,
+    a_token: Address,
+    b_token: Address,
+    seat_a: Address,
+    seat_b: Address,
+    neutral: Vec<Address>,
+    /// Another seat B created before the bet: not pinned.
+    old_b: Address,
+    /// A seat of a stranger, neither party's nor neutral.
+    stranger: Address,
+    nonce: u64,
+    cu: Vec<(String, u64)>,
+}
+
+fn token_acct(svm: &mut LiteSVM, owner: &Address, amount: u64) -> Address {
+    let a = Address::new_unique();
+    let acct =
+        Account { lamports: 10_000_000, data: token::account(&dregg_mint(), owner, amount), owner: token_2022(), executable: false, rent_epoch: 0 };
+    svm.set_account(a, acct).unwrap();
+    a
+}
+
+impl World {
+    fn new() -> Self {
+        let mut svm = LiteSVM::new();
+        let base = Address::new_from_array([0x9d; 32]);
+        let esc = Address::new_from_array([0xe5; 32]);
+        svm.add_program_from_file(base, so("SOL_PQTLSN_SO", "pqtlsn_sol_program.so")).expect("the base program");
+        svm.add_program_from_file(esc, so("SOL_ESCROW_SO", "pqtlsn_escrow.so")).expect("the escrow program");
+        let mut clock: solana_clock::Clock = svm.get_sysvar();
+        clock.slot = 1_000;
+        clock.unix_timestamp = START_UNIX;
+        svm.set_sysvar(&clock);
+        let mint = dregg_mint();
+        let m = Account { lamports: 10_000_000, data: token::mint(&mint, 10_000_000_000), owner: token_2022(), executable: false, rent_epoch: 0 };
+        svm.set_account(mint, m).unwrap();
+        let builder = pqtlsn_sol_client::builder_token();
+        let img = token::associated_account(&mint, &pqtlsn_sol_client::builder_owner(), 0);
+        svm.set_account(builder, Account { lamports: 10_000_000, data: img, owner: token_2022(), executable: false, rent_epoch: 0 }).unwrap();
+        let (a, b, n) = (Keypair::new(), Keypair::new(), Keypair::new());
+        for k in [&a, &b, &n] {
+            svm.airdrop(&k.pubkey(), 10_000_000_000).unwrap();
+        }
+        let a_token = token_acct(&mut svm, &a.pubkey(), FUNDS);
+        let b_token = token_acct(&mut svm, &b.pubkey(), FUNDS);
+        let mut w = World {
+            svm,
+            base,
+            ix: Ix::new(base),
+            esc: EscrowIx { program: esc },
+            a,
+            b,
+            n,
+            a_token,
+            b_token,
+            seat_a: Address::default(),
+            seat_b: Address::default(),
+            neutral: Vec::new(),
+            old_b: Address::default(),
+            stranger: Address::default(),
+            nonce: 0,
+            cu: Vec::new(),
+        };
+        let (a, b, n) = (w.a.insecure_clone(), w.b.insecure_clone(), w.n.insecure_clone());
+        w.old_b = w.seat(&b, &[0x0b; 40]);
+        w.seat_a = w.seat(&a, &[0x0a; 40]);
+        w.seat_b = w.seat(&b, &b_key().public_key());
+        w.neutral = (0..3).map(|k| w.seat(&n, &[0xc0 + k; 40])).collect();
+        let s = Keypair::new();
+        w.svm.airdrop(&s.pubkey(), 1_000_000_000).unwrap();
+        w.stranger = w.seat(&s, &[0x5e; 40]);
+        w
+    }
+
+    /// A seat of `owner` made by the base program's `CreateSeat`.
+    fn seat(&mut self, owner: &Keypair, pk: &[u8; 40]) -> Address {
+        self.send("create_seat", &[self.ix.create_seat(owner.pubkey(), &GENESIS, pk, SEAT_EXPIRY)], owner).unwrap();
+        self.ix.pdas.seat(&owner.pubkey(), &GENESIS, pk, SEAT_EXPIRY)
+    }
+
+    fn send(&mut self, label: &str, ixs: &[Instruction], payer: &Keypair) -> Result<u64, String> {
+        self.svm.expire_blockhash();
+        let mut all = vec![ComputeBudgetInstruction::set_compute_unit_limit(1_400_000)];
+        all.extend_from_slice(ixs);
+        let tx = Transaction::new_signed_with_payer(&all, Some(&payer.pubkey()), &[payer], self.svm.latest_blockhash());
+        let bytes = wincode::serialize(&tx).unwrap().len();
+        assert!(bytes <= 1232, "{label}: {bytes} B");
+        match self.svm.send_transaction(tx) {
+            Ok(m) => {
+                self.cu.push((label.into(), m.compute_units_consumed));
+                Ok(m.compute_units_consumed)
+            }
+            Err(e) => Err(format!("{label}: {:?} {}", e.err, e.meta.logs.join("\n"))),
+        }
+    }
+
+    fn now(&self) -> (u64, i64) {
+        let c: solana_clock::Clock = self.svm.get_sysvar();
+        (c.slot, c.unix_timestamp)
+    }
+
+    fn warp(&mut self, slot: u64) {
+        let mut c: solana_clock::Clock = self.svm.get_sysvar();
+        c.unix_timestamp += ((slot - c.slot) * 2 / 5) as i64;
+        c.slot = slot;
+        self.svm.set_sysvar(&c);
+    }
+
+    fn data(&self, a: &Address) -> Vec<u8> {
+        self.svm.get_account(a).map(|a| a.data).unwrap_or_default()
+    }
+
+    fn balance(&self, a: &Address) -> u64 {
+        let d = self.data(a);
+        if d.is_empty() {
+            0
+        } else {
+            token::amount(&d)
+        }
+    }
+
+    fn lamports(&self, a: &Address) -> u64 {
+        self.svm.get_account(a).map_or(0, |a| a.lamports)
+    }
+
+    /// The terms of a bet `id` on `price >= 0.04` with `n_neutral` neutral seats and `q`.
+    fn terms<'a>(&self, id: u64, q: u8, n_neutral: u8, query: &'a [u8], keys: &'a [u8]) -> Propose<'a> {
+        let slot = self.now().0;
+        Propose {
+            party_b: self.b.pubkey().to_bytes(),
+            id,
+            stake_a: STAKE_A,
+            stake_b: STAKE_B,
+            not_before: NOT_BEFORE,
+            accept_deadline_slot: slot + ACCEPT_IN,
+            window_slots: WINDOW,
+            expiry_slot: slot + EXPIRY_IN,
+            max_skew_s: MAX_SKEW,
+            rule: rule::GE,
+            q,
+            n_neutral,
+            name_only: false,
+            keys,
+            strike_kind: TYPE_NUMBER,
+            strike: b"0.04",
+            query_index: 0,
+            base_program: self.base.to_bytes(),
+            template: template(),
+            name: NAME,
+            query,
+        }
+    }
+
+    /// The seats of a bet: A's, B's, then the first `n` neutral ones.
+    fn seats(&self, n: usize) -> Vec<Address> {
+        [vec![self.seat_a, self.seat_b], self.neutral[..n].to_vec()].concat()
+    }
+
+    fn propose_with(&mut self, p: &Propose, seats: &[Address]) -> Result<Address, String> {
+        let a = self.a.insecure_clone();
+        self.send("propose", &[self.esc.propose(a.pubkey(), self.a_token, seats, p)], &a)?;
+        Ok(self.esc.bet(&a.pubkey(), &self.b.pubkey(), p.id))
+    }
+
+    fn terms_hash(&self, bet: &Address) -> [u8; 32] {
+        self.data(bet)[B::TERMS_HASH..B::TERMS_HASH + 32].try_into().unwrap()
+    }
+
+    fn accept(&mut self, bet: Address) -> Result<u64, String> {
+        let b = self.b.insecure_clone();
+        let th = self.terms_hash(&bet);
+        self.send("accept", &[self.esc.accept(b.pubkey(), bet, self.b_token, &th)], &b)
+    }
+
+    /// An accepted bet `id` with `n` neutral seats and `q`.
+    fn active(&mut self, id: u64, q: u8, n: usize) -> Address {
+        let (qb, keys) = (price_query().encode(), SPKI);
+        let p = self.terms(id, q, n as u8, &qb, &keys);
+        let seats = self.seats(n);
+        let bet = self.propose_with(&p, &seats).unwrap();
+        self.accept(bet).unwrap();
+        assert_eq!(self.data(&bet)[B::STATE], state::ACTIVE);
+        bet
+    }
+
+    /// A FULFILLED request account of the base program, at the request address of a fresh
+    /// requester and nonce, answering the bet's question through `seat` with `value` and `date`;
+    /// `bend` changes its bytes before it is placed.
+    fn reading_with(&mut self, seat: &Address, value: &[u8], date: u64, bend: &dyn Fn(&mut Vec<u8>)) -> Address {
+        self.nonce += 1;
+        let requester = Address::new_unique();
+        let nonce = self.nonce.to_le_bytes();
+        let (addr, bump) = Address::find_program_address(&[REQUEST_SEED, requester.as_ref(), &nonce], &self.base);
+        let mut d = vec![0u8; rq::QUERY + rq::QUERY_STRIDE];
+        d[..8].copy_from_slice(&rq::MAGIC);
+        d[rq::STATE] = rq::FULFILLED;
+        d[rq::BUMP] = bump;
+        d[rq::N_QUERIES] = 1;
+        d[rq::NONCE..rq::NONCE + 8].copy_from_slice(&nonce);
+        d[rq::REQUESTER..rq::REQUESTER + 32].copy_from_slice(requester.as_ref());
+        d[rq::SEAT..rq::SEAT + 32].copy_from_slice(seat.as_ref());
+        d[rq::SPKI_SHA256..rq::SPKI_SHA256 + 32].copy_from_slice(&SPKI);
+        d[rq::SERVER_ID..rq::SERVER_ID + 32].copy_from_slice(&digest::server_id(&Keccak256, NAME, &SPKI).unwrap());
+        d[rq::TEMPLATE..rq::TEMPLATE + 32].copy_from_slice(&template());
+        d[rq::RESULT_DATE..rq::RESULT_DATE + 8].copy_from_slice(&date.to_le_bytes());
+        d[rq::RESULT_KIND] = TYPE_NUMBER;
+        d[rq::RESULT_LEN] = value.len() as u8;
+        d[rq::RESULT_VALUE..rq::RESULT_VALUE + value.len()].copy_from_slice(value);
+        d[rq::QUERY..rq::QUERY + rq::QUERY_SIZE].copy_from_slice(&price_query().encode());
+        bend(&mut d);
+        let lamports = self.svm.minimum_balance_for_rent_exemption(d.len());
+        self.svm.set_account(addr, Account { lamports, data: d, owner: self.base, executable: false, rent_epoch: 0 }).unwrap();
+        addr
+    }
+
+    fn reading(&mut self, seat: &Address, value: &[u8]) -> Address {
+        self.reading_with(seat, value, DATE, &|_| {})
+    }
+
+    fn submit(&mut self, bet: Address, req: Address) -> Result<u64, String> {
+        let n = self.n.insecure_clone();
+        self.send("submit", &[self.esc.submit(n.pubkey(), bet, req)], &n)
+    }
+
+    fn settle(&mut self, bet: Address) -> Result<u64, String> {
+        let n = self.n.insecure_clone();
+        self.send("settle", &[self.esc.settle(n.pubkey(), bet, self.a_token, self.b_token)], &n)
+    }
+
+    /// Settle once the window (or the expiry) has passed.
+    fn settle_late(&mut self, bet: Address) -> Result<u64, String> {
+        let d = self.data(&bet);
+        let at = |o: usize| u64::from_le_bytes(d[o..o + 8].try_into().unwrap());
+        let end = if d[B::STATE] == state::WINDOW { at(B::WINDOW_END_SLOT) } else { at(B::EXPIRY_SLOT) };
+        assert!(self.settle(bet).is_err(), "settled before its time");
+        self.warp(end + 1);
+        self.settle(bet)
+    }
+
+    fn row(&self, bet: &Address) -> (u8, u8, u8) {
+        let d = self.data(bet);
+        (d[B::STATE], d[B::ROW], d[B::WINNER])
+    }
+}
+
+fn custom(e: &str, code: u32) -> bool {
+    e.contains(&format!("Custom({code})"))
+}
+
+/// Who ended with what: (A's change, B's change) over a bet, in DREGG base units.
+fn paid(w: &World, before: (u64, u64)) -> (i64, i64) {
+    (w.balance(&w.a_token) as i64 - before.0 as i64, w.balance(&w.b_token) as i64 - before.1 as i64)
+}
+
+const WIN_A: (i64, i64) = (STAKE_B as i64, -(STAKE_B as i64));
+const WIN_B: (i64, i64) = (-(STAKE_A as i64), STAKE_A as i64);
+const REFUND: (i64, i64) = (0, 0);
+
+#[test]
+fn every_row_of_the_settlement_table_pays_as_written() {
+    let mut w = World::new();
+    let (sa, sb, n0, n1, n2) = (w.seat_a, w.seat_b, w.neutral[0], w.neutral[1], w.neutral[2]);
+    // (label, q, evidence as (seat, value), expected (state, row, winner), payment)
+    let yes = b"0.0421" as &[u8];
+    let no = b"0.0399" as &[u8];
+    type Case<'a> = (&'a str, u8, Vec<(Address, &'a [u8])>, (u8, u8, u8), (i64, i64));
+    let cases: Vec<Case> = vec![
+        ("row 1: B's own seat says A, over two neutral seats saying B", 1, vec![(sb, yes), (n0, no), (n1, no)], (state::SETTLED, 1, 1), WIN_A),
+        ("row 1: A's own seat says B, over a neutral seat saying A", 1, vec![(sa, no), (n0, yes)], (state::SETTLED, 1, 2), WIN_B),
+        ("row 2: each party's opponent's seat for the other side", 1, vec![(sb, yes), (sa, no)], (state::REFUNDED, 2, 3), REFUND),
+        ("row 3: q = 2 neutral seats for A, none for B", 2, vec![(n0, yes), (n2, yes)], (state::SETTLED, 3, 1), WIN_A),
+        ("row 3: one neutral seat for B at q = 1", 1, vec![(n1, no)], (state::SETTLED, 3, 2), WIN_B),
+        ("row 4: neutral seats on both sides", 1, vec![(n0, yes), (n1, yes), (n2, no)], (state::REFUNDED, 4, 3), REFUND),
+        ("row 5: fewer neutral seats than q", 2, vec![(n0, yes)], (state::REFUNDED, 5, 3), REFUND),
+        ("row 6: no evidence by expiry", 1, vec![], (state::REFUNDED, 6, 3), REFUND),
+    ];
+    for (id, (label, q, ev, want, pay)) in cases.into_iter().enumerate() {
+        let before = (w.balance(&w.a_token), w.balance(&w.b_token));
+        let bet = w.active(id as u64, q, 3);
+        for (seat, v) in ev {
+            let r = w.reading(&seat, v);
+            w.submit(bet, r).unwrap_or_else(|e| panic!("{label}: {e}"));
+        }
+        w.settle_late(bet).unwrap_or_else(|e| panic!("{label}: {e}"));
+        assert_eq!(w.row(&bet), want, "{label}");
+        assert_eq!(paid(&w, before), pay, "{label}");
+        assert_eq!(w.balance(&w.esc.vault(&bet)), 0, "{label}: the vault is empty");
+        assert!(w.settle(bet).is_err(), "{label}: settled twice");
+    }
+    // Row 0: a concession pays the other party at once, whoever concedes.
+    for (id, loser_is_a) in [(100u64, true), (101, false)] {
+        let before = (w.balance(&w.a_token), w.balance(&w.b_token));
+        let bet = w.active(id, 1, 1);
+        let r = w.reading(&w.neutral[0].clone(), b"0.05");
+        w.submit(bet, r).unwrap();
+        let (loser, wt) = if loser_is_a { (w.a.insecure_clone(), w.b_token) } else { (w.b.insecure_clone(), w.a_token) };
+        let n = w.n.insecure_clone();
+        assert!(w.send("concede", &[w.esc.concede(n.pubkey(), bet, wt)], &n).is_err(), "a third party cannot concede");
+        w.send("concede", &[w.esc.concede(loser.pubkey(), bet, wt)], &loser).unwrap();
+        assert_eq!(w.row(&bet), (state::SETTLED, 0, if loser_is_a { 2 } else { 1 }));
+        assert_eq!(paid(&w, before), if loser_is_a { WIN_B } else { WIN_A });
+        assert!(w.settle_late(bet).is_err(), "nothing left to settle");
+    }
+}
+
+#[test]
+fn a_partys_own_seat_vouching_for_it_is_refused() {
+    let mut w = World::new();
+    let bet = w.active(1, 1, 1);
+    let (sa, sb) = (w.seat_a, w.seat_b);
+    let r = w.reading(&sa, b"0.05");
+    assert!(custom(&w.submit(bet, r).unwrap_err(), refuse::OWN_SEAT));
+    let r = w.reading(&sb, b"0.01");
+    assert!(custom(&w.submit(bet, r).unwrap_err(), refuse::OWN_SEAT));
+    assert_eq!(w.data(&bet)[B::STATE], state::ACTIVE, "nothing recorded");
+}
+
+#[test]
+fn evidence_too_late_for_a_full_window_before_expiry_is_refused() {
+    let mut w = World::new();
+    let bet = w.active(1, 1, 1);
+    let expiry = u64::from_le_bytes(w.data(&bet)[B::EXPIRY_SLOT..B::EXPIRY_SLOT + 8].try_into().unwrap());
+    w.warp(expiry - WINDOW + 1);
+    let n0 = w.neutral[0];
+    // The clock moved: a reading dated now.
+    let now = w.now().1 as u64;
+    let r = w.reading_with(&n0, b"0.05", now, &|_| {});
+    assert!(custom(&w.submit(bet, r).unwrap_err(), refuse::LATE));
+    w.warp(expiry + 1);
+    w.settle(bet).unwrap();
+    assert_eq!(w.row(&bet), (state::REFUNDED, 6, 3));
+}
+
+#[test]
+fn eleven_readings_from_one_seat_leave_room_for_the_opposing_one() {
+    let mut w = World::new();
+    let bet = w.active(1, 1, 2);
+    let (n0, n1) = (w.neutral[0], w.neutral[1]);
+    let r = w.reading(&n0, b"0.05");
+    w.submit(bet, r).unwrap();
+    for k in 0..10 {
+        let r = w.reading(&n0, b"0.06");
+        assert!(custom(&w.submit(bet, r).unwrap_err(), refuse::DUPLICATE), "duplicate {k}");
+    }
+    let r = w.reading(&n1, b"0.03");
+    w.submit(bet, r).unwrap();
+    // The same request twice is one (seat, side) too.
+    assert!(custom(&w.submit(bet, r).unwrap_err(), refuse::DUPLICATE));
+    w.settle_late(bet).unwrap();
+    assert_eq!(w.row(&bet), (state::REFUNDED, 4, 3), "contradictory neutral seats: refund");
+}
+
+#[test]
+fn an_old_seat_the_opponent_created_counts_for_nothing() {
+    let mut w = World::new();
+    let bet = w.active(1, 1, 1);
+    // B's other seat says B: not pinned, refused (B's pinned seat would be refused for B anyway).
+    let old = w.old_b;
+    let r = w.reading(&old, b"0.01");
+    assert!(custom(&w.submit(bet, r).unwrap_err(), refuse::NOT_PINNED));
+    // And B's old seat cannot be slipped in as a neutral one: the program refuses a "neutral"
+    // seat owned by either party.
+    let (qb, keys) = (price_query().encode(), SPKI);
+    let p = w.terms(2, 1, 1, &qb, &keys);
+    let seats = [w.seat_a, w.seat_b, old];
+    assert!(custom(&w.propose_with(&p, &seats).unwrap_err(), refuse::SEAT));
+    let seats = [w.seat_a, w.seat_b, w.seat_a];
+    assert!(custom(&w.propose_with(&p, &seats).unwrap_err(), refuse::SEAT), "A's own seat as neutral");
+    // Nor in place of B's own seat by A: B's own seat must be one B owns.
+    let seats = [w.seat_a, w.neutral[0], w.neutral[1]];
+    assert!(custom(&w.propose_with(&p, &seats).unwrap_err(), refuse::SEAT));
+}
+
+#[test]
+fn a_value_read_before_not_before_is_refused() {
+    let mut w = World::new();
+    let bet = w.active(1, 1, 1);
+    let n0 = w.neutral[0];
+    let r = w.reading_with(&n0, b"0.05", NOT_BEFORE - 1, &|_| {});
+    let e = w.submit(bet, r).unwrap_err();
+    // Also older than max_skew here; either refusal keeps it out. A premature reading within the
+    // skew is refused for being premature:
+    assert!(custom(&e, refuse::PREMATURE) || custom(&e, refuse::DATE), "{e}");
+    let mut w = World::new();
+    let n0 = w.neutral[0];
+    let (qb, keys) = (price_query().encode(), SPKI);
+    let p = Propose { not_before: DATE + 1, ..w.terms(1, 1, 1, &qb, &keys) };
+    let seats = w.seats(1);
+    let bet = w.propose_with(&p, &seats).unwrap();
+    w.accept(bet).unwrap();
+    let r = w.reading(&n0, b"0.05");
+    assert!(custom(&w.submit(bet, r).unwrap_err(), refuse::PREMATURE));
+}
+
+#[test]
+fn a_seat_neither_partys_nor_neutral_is_refused() {
+    let mut w = World::new();
+    let bet = w.active(1, 1, 1);
+    let (s, n2) = (w.stranger, w.neutral[2]);
+    let r = w.reading(&s, b"0.05");
+    assert!(custom(&w.submit(bet, r).unwrap_err(), refuse::NOT_PINNED));
+    let r = w.reading(&n2, b"0.05");
+    assert!(custom(&w.submit(bet, r).unwrap_err(), refuse::NOT_PINNED), "a neutral seat of another bet");
+}
+
+#[test]
+fn a_stonewalling_loser_is_decided_by_the_neutral_seat() {
+    // B's seat (the loser's) never serves; A proves with the neutral seat instead.
+    let mut w = World::new();
+    let before = (w.balance(&w.a_token), w.balance(&w.b_token));
+    let bet = w.active(1, 1, 1);
+    let n0 = w.neutral[0];
+    let r = w.reading(&n0, b"0.0421");
+    w.submit(bet, r).unwrap();
+    w.settle_late(bet).unwrap();
+    assert_eq!(w.row(&bet), (state::SETTLED, 3, 1));
+    assert_eq!(paid(&w, before), WIN_A);
+}
+
+#[test]
+fn contradictory_neutral_evidence_refunds() {
+    let mut w = World::new();
+    let before = (w.balance(&w.a_token), w.balance(&w.b_token));
+    let bet = w.active(1, 2, 3);
+    for (k, v) in [(0, b"0.05"), (1, b"0.06"), (2, b"0.01")] {
+        let s = w.neutral[k];
+        let r = w.reading(&s, v);
+        w.submit(bet, r).unwrap();
+    }
+    w.settle_late(bet).unwrap();
+    assert_eq!(w.row(&bet), (state::REFUNDED, 4, 3));
+    assert_eq!(paid(&w, before), REFUND);
+}
+
+#[test]
+fn a_reading_of_another_question_or_account_is_refused() {
+    let mut w = World::new();
+    let bet = w.active(1, 1, 1);
+    let n0 = w.neutral[0];
+    type Bend = Box<dyn Fn(&mut Vec<u8>)>;
+    let cases: Vec<(&str, u32, Bend)> = vec![
+        ("UNANSWERED", refuse::NOT_FULFILLED, Box::new(|d| d[rq::STATE] = rq::UNANSWERED)),
+        ("RELEASED, not yet opened", refuse::NOT_FULFILLED, Box::new(|d| d[rq::STATE] = rq::RELEASED)),
+        ("a prover-held tail", refuse::POLICY, Box::new(|d| d[rq::REQUEST_SHAPE] = rq::SHAPE_PROVER_TAIL)),
+        ("a fact", refuse::POLICY, Box::new(|d| d[rq::DISCLOSURE] = rq::DISCLOSE_FACT)),
+        (
+            "another server name",
+            refuse::SERVER,
+            Box::new(|d| d[rq::SERVER_ID..rq::SERVER_ID + 32].copy_from_slice(&digest::server_id(&Keccak256, b"evil.example.com", &SPKI).unwrap())),
+        ),
+        (
+            "an unpinned key",
+            refuse::SERVER,
+            Box::new(|d| {
+                d[rq::SPKI_SHA256..rq::SPKI_SHA256 + 32].copy_from_slice(&[0x66; 32]);
+                d[rq::SERVER_ID..rq::SERVER_ID + 32].copy_from_slice(&digest::server_id(&Keccak256, NAME, &[0x66; 32]).unwrap());
+            }),
+        ),
+        ("another template", refuse::TEMPLATE, Box::new(|d| d[rq::TEMPLATE] ^= 1)),
+        ("another query", refuse::QUERY, Box::new(|d| d[rq::QUERY + 40] ^= 1)),
+        ("no Date", refuse::DATE, Box::new(|d| d[rq::RESULT_DATE..rq::RESULT_DATE + 8].fill(0))),
+        (
+            "a Date in the future",
+            refuse::DATE,
+            Box::new(|d| d[rq::RESULT_DATE..rq::RESULT_DATE + 8].copy_from_slice(&(START_UNIX as u64 + 61).to_le_bytes())),
+        ),
+        ("a string where the strike is a number", refuse::VALUE, Box::new(|d| d[rq::RESULT_KIND] = TYPE_STRING)),
+        ("a number the rule cannot read", refuse::VALUE, Box::new(|d| d[rq::RESULT_VALUE..rq::RESULT_VALUE + 6].copy_from_slice(b"4.2e-2"))),
+        ("an old magic", refuse::NOT_REQUEST, Box::new(|d| d[7] ^= 1)),
+    ];
+    for (label, code, bend) in cases {
+        let r = w.reading_with(&n0, b"0.0421", DATE, &*bend);
+        let e = w.submit(bet, r).unwrap_err();
+        assert!(custom(&e, code), "{label}: {e}");
+    }
+    // The bytes of a good reading at an address that is not its request address.
+    let good = w.reading(&n0, b"0.0421");
+    let mut acct = w.svm.get_account(&good).unwrap();
+    let elsewhere = Address::new_unique();
+    w.svm.set_account(elsewhere, acct.clone()).unwrap();
+    assert!(custom(&w.submit(bet, elsewhere).unwrap_err(), refuse::NOT_REQUEST), "not at its request address");
+    // The same bytes under another program.
+    acct.owner = Address::new_unique();
+    let other = Address::new_unique();
+    w.svm.set_account(other, acct).unwrap();
+    assert!(custom(&w.submit(bet, other).unwrap_err(), refuse::NOT_REQUEST), "another program's account");
+    assert_eq!(w.data(&bet)[B::STATE], state::ACTIVE, "nothing recorded");
+    w.submit(bet, good).unwrap();
+}
+
+#[test]
+fn propose_refuses_terms_without_a_neutral_seat_or_out_of_shape() {
+    let mut w = World::new();
+    let (qb, keys) = (price_query().encode(), SPKI);
+    let p = w.terms(1, 1, 1, &qb, &keys);
+    let two = [w.seat_a, w.seat_b];
+    assert!(custom(&w.propose_with(&Propose { n_neutral: 0, q: 0, ..p }, &two).unwrap_err(), refuse::TERMS), "no neutral seat");
+    assert!(custom(&w.propose_with(&Propose { n_neutral: 0, ..p }, &two).unwrap_err(), refuse::TERMS));
+    let seats = w.seats(1);
+    assert!(custom(&w.propose_with(&Propose { q: 2, ..p }, &seats).unwrap_err(), refuse::TERMS), "q above the neutral seats");
+    assert!(custom(&w.propose_with(&p, &w.seats(2)).unwrap_err(), refuse::TERMS), "more seats than n_neutral");
+    let dup = [w.seat_a, w.seat_b, w.neutral[0], w.neutral[0]];
+    assert!(custom(&w.propose_with(&Propose { n_neutral: 2, ..p }, &dup).unwrap_err(), refuse::SEAT), "one neutral seat twice");
+    let swapped = [w.seat_b, w.seat_a, w.neutral[0]];
+    assert!(custom(&w.propose_with(&p, &swapped).unwrap_err(), refuse::SEAT), "each party's own seat in the other's place");
+    // A request account (not a seat) where a seat goes.
+    let r = w.reading(&w.neutral[0].clone(), b"1");
+    assert!(custom(&w.propose_with(&p, &[w.seat_a, w.seat_b, r]).unwrap_err(), refuse::SEAT), "not a seat");
+    let ok = w.propose_with(&p, &seats).unwrap();
+    assert_eq!(w.balance(&w.esc.vault(&ok)), STAKE_A);
+    assert!(w.propose_with(&p, &seats).is_err(), "the same bet twice");
+    // The terms as stored, and the hash over them.
+    let d = w.data(&ok);
+    assert_eq!(pqtlsn_escrow::terms_hash(&Keccak256, &d).unwrap(), w.terms_hash(&ok));
+    assert_eq!(pqtlsn_escrow::Bet(&d).query(), &qb[..]);
+    assert_eq!(d.len(), B::LEN);
+}
+
+#[test]
+fn accept_names_the_terms_before_the_deadline_and_only_b_may() {
+    let mut w = World::new();
+    let (qb, keys) = (price_query().encode(), SPKI);
+    let p = w.terms(1, 1, 1, &qb, &keys);
+    let seats = w.seats(1);
+    let bet = w.propose_with(&p, &seats).unwrap();
+    let (b, a) = (w.b.insecure_clone(), w.a.insecure_clone());
+    let mut wrong = w.terms_hash(&bet);
+    wrong[0] ^= 1;
+    let e = w.send("accept", &[w.esc.accept(b.pubkey(), bet, w.b_token, &wrong)], &b).unwrap_err();
+    assert!(custom(&e, refuse::TERMS_HASH), "{e}");
+    let th = w.terms_hash(&bet);
+    let e = w.send("accept", &[w.esc.accept(a.pubkey(), bet, w.a_token, &th)], &a).unwrap_err();
+    assert!(custom(&e, refuse::PARTY), "A cannot accept for B: {e}");
+    // Evidence before acceptance is not taken.
+    let r = w.reading(&w.neutral[0].clone(), b"0.05");
+    assert!(custom(&w.submit(bet, r).unwrap_err(), refuse::STATE));
+    let n = w.n.insecure_clone();
+    assert!(w.send("cancel", &[w.esc.cancel(n.pubkey(), bet, w.a_token, a.pubkey())], &n).is_err(), "cancel before the deadline");
+    let slot = w.now().0;
+    w.warp(slot + ACCEPT_IN + 1);
+    assert!(custom(&w.accept(bet).unwrap_err(), refuse::STATE), "after the deadline");
+}
+
+#[test]
+fn cancel_and_close_are_anyones_and_return_rent_and_stake_to_a() {
+    let mut w = World::new();
+    let (qb, keys) = (price_query().encode(), SPKI);
+    let p = w.terms(1, 1, 1, &qb, &keys);
+    let seats = w.seats(1);
+    let a0 = (w.balance(&w.a_token), w.lamports(&w.a.pubkey()));
+    let bet = w.propose_with(&p, &seats).unwrap();
+    let rent = w.lamports(&bet) + w.lamports(&w.esc.vault(&bet));
+    let slot = w.now().0;
+    w.warp(slot + ACCEPT_IN + 1);
+    let (n, a) = (w.n.insecure_clone(), w.a.insecure_clone());
+    // Only to A: another lamport destination, or another owner's token account, is refused.
+    assert!(custom(&w.send("cancel", &[w.esc.cancel(n.pubkey(), bet, w.a_token, n.pubkey())], &n).unwrap_err(), refuse::PARTY));
+    assert!(w.send("cancel", &[w.esc.cancel(n.pubkey(), bet, w.b_token, a.pubkey())], &n).is_err());
+    let l = w.lamports(&a.pubkey());
+    w.send("cancel", &[w.esc.cancel(n.pubkey(), bet, w.a_token, a.pubkey())], &n).unwrap();
+    assert_eq!(w.balance(&w.a_token), a0.0, "A's stake back");
+    assert_eq!(w.lamports(&a.pubkey()) - l, rent, "both accounts' rent to A");
+    assert!(w.svm.get_account(&bet).is_none_or(|x| x.lamports == 0));
+    // The address is free again: a new bet with the same parties and id.
+    let p = w.terms(1, 1, 1, &qb, &keys);
+    let bet = w.propose_with(&p, &seats).unwrap();
+    w.accept(bet).unwrap();
+    assert!(w.send("close", &[w.esc.close(n.pubkey(), bet, w.a_token, a.pubkey())], &n).is_err(), "close before settlement");
+    w.settle_late(bet).unwrap();
+    // A token sent to the vault after settlement is nobody's stake: Close sweeps it to A.
+    let v = w.esc.vault(&bet);
+    let mut vd = w.svm.get_account(&v).unwrap();
+    vd.data[64..72].copy_from_slice(&5u64.to_le_bytes());
+    w.svm.set_account(v, vd).unwrap();
+    let (t, l) = (w.balance(&w.a_token), w.lamports(&a.pubkey()));
+    let rent = w.lamports(&bet) + w.lamports(&v);
+    w.send("close", &[w.esc.close(n.pubkey(), bet, w.a_token, a.pubkey())], &n).unwrap();
+    assert_eq!((w.balance(&w.a_token) - t, w.lamports(&a.pubkey()) - l), (5, rent));
+}
+
+#[test]
+fn settle_pays_only_the_parties_accounts_and_any_of_theirs() {
+    let mut w = World::new();
+    let bet = w.active(1, 1, 1);
+    let n0 = w.neutral[0];
+    let r = w.reading(&n0, b"0.05");
+    w.submit(bet, r).unwrap();
+    let end = u64::from_le_bytes(w.data(&bet)[B::WINDOW_END_SLOT..B::WINDOW_END_SLOT + 8].try_into().unwrap());
+    w.warp(end + 1);
+    let n = w.n.insecure_clone();
+    let mine = token_acct(&mut w.svm, &n.pubkey(), 0);
+    assert!(w.send("settle", &[w.esc.settle(n.pubkey(), bet, mine, w.b_token)], &n).is_err(), "A's payment to another owner");
+    // A fresh account of A's (anyone can make one): A cannot hold settlement up by closing its own.
+    let fresh = token_acct(&mut w.svm, &w.a.pubkey(), 0);
+    w.send("settle", &[w.esc.settle(n.pubkey(), bet, fresh, w.b_token)], &n).unwrap();
+    assert_eq!(w.balance(&fresh), STAKE_A + STAKE_B);
+}
+
+#[test]
+fn a_later_reading_extends_the_window_so_none_lands_unanswerable() {
+    let mut w = World::new();
+    let bet = w.active(1, 1, 2);
+    let (n0, n1) = (w.neutral[0], w.neutral[1]);
+    let r = w.reading(&n0, b"0.05");
+    w.submit(bet, r).unwrap();
+    let end0 = u64::from_le_bytes(w.data(&bet)[B::WINDOW_END_SLOT..B::WINDOW_END_SLOT + 8].try_into().unwrap());
+    w.warp(end0 - 1);
+    let now = w.now().1 as u64;
+    let r = w.reading_with(&n1, b"0.01", now, &|_| {});
+    w.submit(bet, r).unwrap();
+    let end1 = u64::from_le_bytes(w.data(&bet)[B::WINDOW_END_SLOT..B::WINDOW_END_SLOT + 8].try_into().unwrap());
+    assert_eq!(end1, end0 - 1 + WINDOW);
+    w.warp(end0 + 1);
+    assert!(custom(&w.settle(bet).unwrap_err(), refuse::STATE), "the window was extended");
+    w.warp(end1 + 1);
+    w.settle(bet).unwrap();
+    assert_eq!(w.row(&bet), (state::REFUNDED, 4, 3));
+}
+
+/// A request the base program itself fulfilled through B's own seat (a canned TLS session: real
+/// ChaCha20-Poly1305 records, B's seat's real Jorts release, opened on-chain) is evidence for A.
+/// Then the request is closed and B's seat is closed: the evidence stands (the bet holds the
+/// question and the seat's address), and an opposing reading from A's own seat still lands, so
+/// the bet is contested and refunds (row 2).
+#[test]
+fn the_base_programs_own_reading_is_evidence_and_closing_its_accounts_changes_nothing() {
+    let mut w = World::new();
+    let before = (w.balance(&w.a_token), w.balance(&w.b_token));
+    let bet = w.active(1, 1, 1);
+    let (a, b, n) = (w.a.insecure_clone(), w.b.insecure_clone(), w.n.insecure_clone());
+    // A creates a self-proving request naming B's seat, with the bet's question.
+    let q = price_query().encode();
+    let slot = w.now().0;
+    let terms = pqtlsn_sol_wire::ix::CreateRequest {
+        nonce: 77,
+        prover_fee: 0,
+        seat_fee: 100_000,
+        deadline_slot: slot + 500,
+        claim_window: 0,
+        mode: rq::MODE_SELF,
+        shape: rq::SHAPE_JOINT,
+        disclosure: rq::DISCLOSE_FULL,
+        prover_pay: rq::PAY_ON_ANSWER,
+        fact_policy: [0; rq::FACT_POLICY_LEN],
+        prover: [0; 32],
+        spki_sha256: SPKI,
+        server_name: NAME,
+        template: template(),
+        template_bytes: &[],
+        url: b"https://api.example.com/v1/price?symbol=DREGG",
+        query: &q,
+    };
+    w.send("create_request", &[w.ix.create_request(a.pubkey(), a.pubkey(), w.a_token, w.seat_b, &terms)], &a).unwrap();
+    let req = w.ix.pdas.request(&a.pubkey(), 77);
+    let body = "{\"data\":{\"symbol\":\"DREGG\",\"price\":0.0421}}";
+    let resp = format!(
+        "HTTP/1.1 200 OK\r\nDate: Wed, 09 Dec 2026 07:00:00 GMT\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let sats = [0x3c; 32];
+    let ctx = canned::Context {
+        program_id: w.base.to_bytes(),
+        genesis: GENESIS,
+        request_account: req.to_bytes(),
+        submitter: a.pubkey().to_bytes(),
+        server_id: digest::server_id(&Keccak256, NAME, &SPKI).unwrap(),
+        template: template(),
+        time_unix: w.now().1 as u64,
+    };
+    let s = canned::session(&ctx, sats, [0x3c; 32], canned::records(&canned::Spec::new(resp.as_bytes()), &sats));
+    let buf = s.buffer();
+    let rent = w.svm.minimum_balance_for_rent_exemption(rq::BUFFER_HEAD + buf.len());
+    let ixs = [
+        w.ix.create_buffer(a.pubkey(), req, buf.len() as u32, rent),
+        w.ix.commit(a.pubkey(), req, w.seat_b, &s.statement.to_bytes(), buf.len() as u32),
+    ];
+    w.send("commit", &ixs, &a).unwrap();
+    for (off, bytes) in writes(&buf, WRITE_BYTES) {
+        w.send("write", &[w.ix.write(a.pubkey(), req, off, bytes)], &a).unwrap();
+    }
+    w.send("seal", &[w.ix.seal(a.pubkey(), req, &s.pad, &s.salt)], &a).unwrap();
+    // B's seat releases: it saw the session, and its release is what makes the answer readable.
+    let rel = SeatRelease {
+        program_id: w.base.to_bytes(),
+        request: req.to_bytes(),
+        statement_digest: s.statement.digest(&Keccak256),
+        resp_commit: s.resp_commit,
+        n_records: s.records.len() as u32,
+        masked: s.masked(),
+    };
+    let sig = b_key().sign(5, &rel.digest(&Keccak256), &[5; 20]).unwrap();
+    w.send("release", &[w.ix.release(n.pubkey(), req, w.seat_b, &rel.masked, &sig)], &n).unwrap();
+    let buffer = Address::new_from_array(w.data(&req)[rq::BUFFER..rq::BUFFER + 32].try_into().unwrap());
+    while w.data(&req)[rq::STATE] == rq::RELEASED {
+        w.send("open", &[w.ix.open(n.pubkey(), req, buffer, pqtlsn_sol_client::open_budget(1))], &n).unwrap();
+    }
+    assert_eq!(w.data(&req)[rq::STATE], rq::FULFILLED);
+    // B's own seat says A.
+    w.submit(bet, req).unwrap();
+    assert_eq!(pqtlsn_escrow::Bet(&w.data(&bet)).for_a(), 1 << pqtlsn_escrow::SEAT_B);
+    // Settle the request (the seat fee to B), close it at once (its requester), and B closes its seat.
+    let b_seat_token = token_acct(&mut w.svm, &b.pubkey(), 0);
+    w.send("settle_request", &[w.ix.settle(req, w.seat_b, w.a_token, w.a_token, b_seat_token)], &n).unwrap();
+    w.send("close_buffer", &[w.ix.close_buffer(req, a.pubkey())], &n).unwrap();
+    w.send("close_request", &[w.ix.close_request(a.pubkey(), req, w.a_token, a.pubkey())], &a).unwrap();
+    w.send("close_seat", &[w.ix.close_seat(b.pubkey(), w.seat_b)], &b).unwrap();
+    assert!(w.svm.get_account(&req).is_none_or(|x| x.lamports == 0), "the request is gone");
+    // A's own seat says B: still taken, after the evidence's accounts are gone.
+    let sa = w.seat_a;
+    let r = w.reading(&sa, b"0.0399");
+    w.submit(bet, r).unwrap();
+    w.settle_late(bet).unwrap();
+    assert_eq!(w.row(&bet), (state::REFUNDED, 2, 3));
+    assert_eq!(paid(&w, before), (-((100_000 + rq::builder_share(100_000)) as i64), 0), "the stakes back; only A's request fee moved");
+    assert_eq!(w.balance(&b_seat_token), 100_000, "B's seat was paid its fee for serving");
+    let mut rows: Vec<_> = w.cu.iter().filter(|(l, _)| ["propose", "accept", "submit", "settle"].contains(&l.as_str())).collect();
+    rows.dedup_by(|x, y| x.0 == y.0);
+    for (l, cu) in rows {
+        println!("escrow {l:<8} {cu:>7} CU");
+    }
+}

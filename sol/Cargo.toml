@@ -3,7 +3,7 @@
 # workspace's no_std crates by path.
 [workspace]
 resolver = "2"
-members = ["program", "consumer", "client", "bench", "sentry"]
+members = ["program", "consumer", "client", "bench", "sentry", "escrow", "lockfile"]
 
 [workspace.package]
 version = "0.1.0"

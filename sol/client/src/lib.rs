@@ -4,6 +4,8 @@
 //! Everyday80 seat signatures) to drive the program without a live server.
 
 pub mod canned;
+pub mod escrow;
+pub mod lockfile;
 pub mod rpc;
 pub mod token;
 
