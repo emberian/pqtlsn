@@ -1,0 +1,47 @@
+#!/bin/sh
+# PID 1 of the seat image. It brings up the network, gives the seat a tmpfs for its keys' journal and
+# runs the daemon. It never starts a login or a shell on any console; when the daemon exits, the VM
+# powers off (a seat that restarts is a new key, so there is nothing to resume).
+bb=/bin/busybox
+export PATH=/usr/bin:/bin
+say() { echo "pqtlsn-seat: $*"; }
+
+$bb mount -t proc proc /proc
+$bb mount -t sysfs sysfs /sys
+$bb mount -t devtmpfs devtmpfs /dev
+# Nothing on the serial line may ask the kernel for anything.
+echo 0 > /proc/sys/kernel/sysrq
+
+kver=$($bb uname -r)
+for m in $($bb cat /lib/modules/load-order); do
+  $bb insmod "/lib/modules/$kver/$m.ko" 2>/dev/null && say "module $m" || say "module $m not loaded"
+done
+$bb mount -t configfs configfs /sys/kernel/config 2>/dev/null || true
+
+# The seat's keys' journal and releases: guest memory only.
+$bb mount -t tmpfs -o mode=0700,size=256m seat /var/lib/pqtlsn-seat
+$bb mount -t tmpfs -o mode=1777,size=64m tmp /tmp
+
+$bb ip link set lo up
+got=
+for d in /sys/class/net/*; do
+  i=${d##*/}
+  [ "$i" = lo ] && continue
+  $bb ip link set "$i" up
+  # Leave a daemon behind to renew the lease (-n: give up on this interface if none comes).
+  if $bb udhcpc -i "$i" -s /etc/udhcpc.script -t 20 -T 3 -n; then got=$i; break; fi
+done
+[ -n "$got" ] && say "network up on $got: $($bb ip -4 -o addr show dev "$got" | $bb awk '{print $4}')" || say "no DHCP lease on any interface"
+say "clock $($bb date -u +%Y-%m-%dT%H:%M:%SZ) (from the host)"
+
+# Diagnostics only: the measured-boot registers a vTPM shows, if there is one.
+for p in 4 9 11 12; do
+  f=/sys/class/tpm/tpm0/pcr-sha384/$p
+  [ -r "$f" ] && say "tpm pcr-sha384 $p $($bb cat "$f")"
+done
+
+say "starting notary-daemon"
+/usr/bin/pqtlsn notary-daemon --config /etc/pqtlsn-seat.json
+say "notary-daemon exited with status $?; powering off"
+$bb sync
+$bb poweroff -f

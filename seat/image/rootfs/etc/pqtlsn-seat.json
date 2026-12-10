@@ -1,0 +1,12 @@
+{ "listen": "0.0.0.0:47910",
+  "identity": { "ephemeral": true },
+  "engines": ["authenticated", "asymmetric"],
+  "servers": ["api.kraken.com"], "roots": "mozilla",
+  "max_sessions": 4, "memory_budget_mb": 6000,
+  "deadlines_s": { "hello": 20, "phase": 60, "idle": 60 },
+  "limits": { "puzzle_bits": 18 },
+  "chain": { "rpc": ["https://RPC-A.PLACEHOLDER.invalid", "https://RPC-B.PLACEHOLDER.invalid"], "commitment": "finalized",
+             "program": "PROGRAM_ID_PLACEHOLDER", "owner": "OWNER_PLACEHOLDER", "min_seat_fee": 300000000,
+             "release_dir": "/var/lib/pqtlsn-seat/releases",
+             "release_cmd": "RELEASE_CMD_PLACEHOLDER" },
+  "log": "-" }

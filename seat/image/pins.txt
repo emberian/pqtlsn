@@ -1,0 +1,12 @@
+# Every input of the seat image that is not this source tree, pinned by SHA-256.
+# name  sha256  url
+# Debian 13 (trixie) packages, from snapshot.debian.org at 2026-12-01T00:00:00Z: the URLs never change.
+kernel     6e5bf7a08ae170f62ab9da4f8ced023d243144583857a0e133e09a5164b2eb83  https://snapshot.debian.org/archive/debian-security/20261201T000000Z/pool/updates/main/l/linux/linux-image-6.12.118+deb13-cloud-amd64-unsigned_6.12.118-1_amd64.deb
+busybox    598a3fd92bdafc34cd81196b2952ad36e910e47a4ecf162f8ce5e8e262598e53  https://snapshot.debian.org/archive/debian/20261201T000000Z/pool/main/b/busybox/busybox-static_1.37.0-6+b9_amd64.deb
+stub       390ecdcef9bbb753f51bb6d8f696bdae2f1dbedde7239c49ccb2512f137a8933  https://snapshot.debian.org/archive/debian/20261201T000000Z/pool/main/s/systemd/systemd-boot-efi_257.13-1~deb13u1_amd64.deb
+ukify      78e1f7921f39d07512d848244b8b3e320e93e77d0b5778c211809e9f3b8b8284  https://snapshot.debian.org/archive/debian/20261201T000000Z/pool/main/s/systemd/systemd-ukify_257.13-1~deb13u1_all.deb
+pefile     2100cbd75b5dfd8a8ed5a8fe6ee7adf174e78b34004dcbb5885661834d2f972e  https://snapshot.debian.org/archive/debian/20261201T000000Z/pool/main/p/python-pefile/python3-pefile_2024.8.26-2.1_all.deb
+# C compiler, binutils and musl for the C in the binary (aws-lc-sys) and for linking it.
+cc         78d3a4683d6ac47b5ee73bd5bce210b55eb93dff1b137c61298af97eb0d2b5a6  https://toolchains.bootlin.com/downloads/releases/toolchains/x86-64/tarballs/x86-64--musl--stable-2026.08-1.tar.xz
+# The Rust release manifest: rustup checks every component it installs against the hashes in it.
+rust       fb152be80975c194aa5fc684b2aec3a6e14e2b855efe2faa4e5f8ae6e590f463  https://static.rust-lang.org/dist/channel-rust-1.99.1.toml
