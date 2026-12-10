@@ -12,16 +12,25 @@
 //! **Hellos** (relay framing, before the carried bytes; integers big-endian):
 //!
 //! ```text
-//! browser -> relay   "PQRL" 0x01 0x01 request(32)                      38 bytes
-//! prover  -> relay   "PQRL" 0x01 0x02 request(32)                      38 bytes
+//! browser -> relay   "PQRL" 0x02 0x01 request(32) ticket(32)                   70 bytes
+//! prover  -> relay   "PQRL" 0x02 0x02 request(32) ticket_tag(ticket)(32)       70 bytes
 //! relay   -> prover  challenge(32)
 //! prover  -> relay   proof length (u16) proof                          (ClaimCheck::authenticate)
 //! relay   -> each    status (1 byte): 0 spliced, else a Refusal code
 //! ```
 //!
+//! **The ticket.** The prover draws 32 random bytes for each session it invites a seat to and hands
+//! them to the seat with its relay's address, out of band (the same way a seat learns any prover's
+//! registration). The relay pairs a browser half with a prover half only when the browser's ticket
+//! hashes to the prover's tag ([`ticket_tag`]). A request account is public, so without the ticket
+//! anyone could take the browser's place for a request and make the real seat's dial `Busy`; with
+//! it, a stranger can wait only in a slot of its own that no prover will ever pair with. The ticket
+//! is a rendezvous secret and nothing more: the session's own link layer still authenticates both
+//! ends end to end, and the relay that sees the ticket can do no more with it than pair.
+//!
 //! **Bounds.** At most [`RelayConfig::session_cap`] bytes per session (both directions summed);
 //! a half waits at most [`RelayConfig::pair_timeout`] for its counterpart; one browser and one
-//! prover per request (a second is refused, not queued); the claim is re-read every
+//! prover per (request, ticket) (a second is refused, not queued); the claim is re-read every
 //! [`RelayConfig::recheck`].
 
 use crate::admission::Permit;
@@ -37,10 +46,22 @@ use std::time::{Duration, Instant};
 pub type RequestId = [u8; 32];
 
 const MAGIC: &[u8; 4] = b"PQRL";
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
 const ROLE_BROWSER: u8 = 1;
 const ROLE_PROVER: u8 = 2;
-const HELLO: usize = 4 + 1 + 1 + 32;
+const HELLO: usize = 4 + 1 + 1 + 32 + 32;
+
+/// A session's rendezvous secret (module documentation, "The ticket").
+pub type Ticket = [u8; 32];
+
+/// What the prover's hello carries in place of the ticket: the browser's ticket must hash to it.
+#[must_use]
+pub fn ticket_tag(ticket: &Ticket) -> [u8; 32] {
+    pqtlsn_crypto::sha2::sha256(&[b"pqtlsn/relay/ticket/v1".as_slice(), ticket].concat())
+}
+
+/// Where two halves meet: the request and the ticket's tag.
+type Rendezvous = (RequestId, [u8; 32]);
 const MAX_PROOF: usize = 8 * 1024;
 
 /// What the chain says about a request, as far as a relay cares.
@@ -103,10 +124,10 @@ struct Half {
 pub struct Relay {
     cfg: RelayConfig,
     check: Arc<dyn ClaimCheck>,
-    /// Requests with one half waiting: the waiting side's slot to receive its counterpart.
-    waiting: Mutex<HashMap<(RequestId, u8), SyncSender<Half>>>,
-    /// Requests being spliced now.
-    active: Mutex<std::collections::HashSet<RequestId>>,
+    /// Rendezvous with one half waiting: the waiting side's slot to receive its counterpart.
+    waiting: Mutex<HashMap<(Rendezvous, u8), SyncSender<Half>>>,
+    /// Rendezvous being spliced now (or handed over and about to be).
+    active: Mutex<std::collections::HashSet<Rendezvous>>,
     /// The last [`LOG`] finished splices, newest last.
     log: Mutex<std::collections::VecDeque<(RequestId, Spliced)>>,
 }
@@ -149,12 +170,13 @@ fn read_exact(l: &mut dyn Link, buf: &mut [u8], until: Instant) -> io::Result<()
     Ok(())
 }
 
-fn hello(role: u8, request: &RequestId) -> [u8; HELLO] {
+fn hello(role: u8, request: &RequestId, ticket_or_tag: &[u8; 32]) -> [u8; HELLO] {
     let mut h = [0u8; HELLO];
     h[..4].copy_from_slice(MAGIC);
     h[4] = VERSION;
     h[5] = role;
-    h[6..].copy_from_slice(request);
+    h[6..38].copy_from_slice(request);
+    h[38..].copy_from_slice(ticket_or_tag);
     h
 }
 
@@ -192,7 +214,10 @@ impl Relay {
             return Self::refuse(link.as_mut(), Refusal::BadHello);
         }
         let role = h[5];
-        let request: RequestId = h[6..].try_into().expect("32 bytes");
+        let request: RequestId = h[6..38].try_into().expect("32 bytes");
+        let carried: [u8; 32] = h[38..].try_into().expect("32 bytes");
+        let tag = if role == ROLE_BROWSER { ticket_tag(&carried) } else { carried };
+        let meet: Rendezvous = (request, tag);
         match self.check.claim(&request) {
             Claim::Closed => return Self::refuse(link.as_mut(), Refusal::Closed),
             Claim::Claimed { relay } if relay != Some(self.cfg.identity) => return Self::refuse(link.as_mut(), Refusal::OtherRelay),
@@ -222,49 +247,66 @@ impl Relay {
             }
         }
         let other = if role == ROLE_BROWSER { ROLE_PROVER } else { ROLE_BROWSER };
-        // Pair with a waiting counterpart, or wait for one.
+        // Pair with a waiting counterpart, or wait for one. Taking the slot and marking the
+        // rendezvous active happen under one lock, so no third half slips in between.
         let counterpart = {
             let mut w = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
-            if self.active.lock().unwrap_or_else(PoisonError::into_inner).contains(&request) || w.contains_key(&(request, role)) {
-                drop(w);
+            let mut active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+            if active.contains(&meet) || w.contains_key(&(meet, role)) {
+                drop((w, active));
                 return Self::refuse(link.as_mut(), Refusal::Busy);
             }
-            match w.remove(&(request, other)) {
-                Some(slot) => Ok(slot),
+            match w.remove(&(meet, other)) {
+                Some(slot) => {
+                    active.insert(meet);
+                    Ok(slot)
+                }
                 None => {
                     let (tx, rx) = mpsc::sync_channel(1);
-                    w.insert((request, role), tx);
+                    w.insert((meet, role), tx);
                     Err(rx)
                 }
             }
         };
         match counterpart {
             Ok(slot) => {
-                // The waiting side runs the splice; hand it this half.
-                self.active.lock().unwrap_or_else(PoisonError::into_inner).insert(request);
+                // The waiting side runs the splice; hand it this half. The channel holds one half
+                // and its receiver lives until it has taken one (`wait_and_splice`), so this send
+                // fails only if that thread is gone.
                 if slot.send(Half { link, permit }).is_err() {
-                    self.active.lock().unwrap_or_else(PoisonError::into_inner).remove(&request);
+                    self.active.lock().unwrap_or_else(PoisonError::into_inner).remove(&meet);
                 }
                 Ok(None)
             }
-            Err(rx) => self.wait_and_splice(request, role, Half { link, permit }, rx, until).map(Some),
+            Err(rx) => self.wait_and_splice(meet, role, Half { link, permit }, rx, until).map(Some),
         }
     }
 
-    fn wait_and_splice(&self, request: RequestId, role: u8, mine: Half, rx: Receiver<Half>, until: Instant) -> io::Result<Spliced> {
-        let got = rx.recv_timeout(until.saturating_duration_since(Instant::now()));
-        let theirs = match got {
+    fn wait_and_splice(&self, meet: Rendezvous, role: u8, mine: Half, rx: Receiver<Half>, until: Instant) -> io::Result<Spliced> {
+        let theirs = match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
             Ok(h) => h,
             Err(_) => {
-                self.waiting.lock().unwrap_or_else(PoisonError::into_inner).remove(&(request, role));
-                // A counterpart may have arrived in the gap; it is refused by its own send.
-                let mut l = mine.link;
-                return Self::refuse(l.as_mut(), Refusal::NoCounterpart);
+                // Still waiting means nobody took the slot: refuse. Gone means a counterpart took it
+                // (and marked the rendezvous active) and its half is being sent: take it. Refusing
+                // here instead would leave the rendezvous active with nobody to clear it.
+                if self.waiting.lock().unwrap_or_else(PoisonError::into_inner).remove(&(meet, role)).is_some() {
+                    let mut l = mine.link;
+                    return Self::refuse(l.as_mut(), Refusal::NoCounterpart);
+                }
+                match rx.recv() {
+                    Ok(h) => h,
+                    Err(_) => {
+                        self.active.lock().unwrap_or_else(PoisonError::into_inner).remove(&meet);
+                        let mut l = mine.link;
+                        return Self::refuse(l.as_mut(), Refusal::NoCounterpart);
+                    }
+                }
             }
         };
         let (browser, prover) = if role == ROLE_BROWSER { (mine, theirs) } else { (theirs, mine) };
+        let request = meet.0;
         let r = self.splice(request, browser, prover);
-        self.active.lock().unwrap_or_else(PoisonError::into_inner).remove(&request);
+        self.active.lock().unwrap_or_else(PoisonError::into_inner).remove(&meet);
         if let Ok(sp) = &r {
             let mut log = self.log.lock().unwrap_or_else(PoisonError::into_inner);
             if log.len() == LOG {
@@ -378,15 +420,21 @@ impl Relay {
 }
 
 /// Either side's hello: send it (the prover also proves itself with `prove(challenge)`) and wait
-/// for the relay's verdict; the link then carries the session.
+/// for the relay's verdict; the link then carries the session. Both sides pass the session's
+/// `ticket`: the browser sends it, the prover only its [`ticket_tag`].
 pub fn join(
     mut link: Box<dyn Link>,
     request: &RequestId,
+    ticket: &Ticket,
     prover: Option<&dyn Fn(&[u8; 32]) -> Vec<u8>>,
     timeout: Duration,
 ) -> io::Result<Box<dyn Link>> {
     let until = Instant::now() + timeout;
-    link.send(&hello(if prover.is_some() { ROLE_PROVER } else { ROLE_BROWSER }, request))?;
+    let h = match prover {
+        Some(_) => hello(ROLE_PROVER, request, &ticket_tag(ticket)),
+        None => hello(ROLE_BROWSER, request, ticket),
+    };
+    link.send(&h)?;
     if let Some(prove) = prover {
         let mut ch = [0u8; 32];
         read_exact(link.as_mut(), &mut ch, until)?;
@@ -438,5 +486,117 @@ impl Relay {
                 }
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{TcpListener, TcpStream};
+
+    const REQ: RequestId = [9; 32];
+
+    struct Open;
+    impl ClaimCheck for Open {
+        fn claim(&self, _: &RequestId) -> Claim {
+            Claim::Unclaimed
+        }
+        fn authenticate(&self, _: &RequestId, _: &[u8; 32], proof: &[u8]) -> bool {
+            proof == b"ok"
+        }
+    }
+
+    /// Two ends of one loopback TCP connection, as links.
+    fn pair() -> (Box<dyn Link>, Box<dyn Link>) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let a = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let b = l.accept().unwrap().0;
+        (Box::new(TcpLink(a)), Box::new(TcpLink(b)))
+    }
+
+    fn relay(pair_timeout: Duration) -> Arc<Relay> {
+        let mut cfg = RelayConfig::new([0xaa; 32]);
+        cfg.pair_timeout = pair_timeout;
+        Relay::new(cfg, Arc::new(Open))
+    }
+
+    /// Dial the relay as one side: the relay serves its end on a thread; returns the joined link.
+    fn dial(r: &Arc<Relay>, ticket: &Ticket, prover: bool) -> io::Result<Box<dyn Link>> {
+        let (mine, theirs) = pair();
+        let r = r.clone();
+        std::thread::spawn(move || r.serve(theirs, None));
+        let ok = |_: &[u8; 32]| b"ok".to_vec();
+        join(mine, &REQ, ticket, prover.then_some(&ok as &dyn Fn(&[u8; 32]) -> Vec<u8>), Duration::from_secs(5))
+    }
+
+    fn echo(a: &mut Box<dyn Link>, b: &mut Box<dyn Link>) {
+        a.send(b"ping").unwrap();
+        let mut buf = [0u8; 4];
+        let mut got = 0;
+        while got < 4 {
+            got += b.recv(&mut buf[got..], Duration::from_secs(5)).unwrap();
+        }
+        assert_eq!(&buf, b"ping");
+    }
+
+    /// Critique 5.2: request accounts are public, so a stranger who dials first as the request's
+    /// browser must not keep the real browser out. With the ticket it waits in a rendezvous no
+    /// prover pairs with, and the real pair splices beside it.
+    #[test]
+    fn a_stranger_without_the_ticket_cannot_take_the_browser_slot() {
+        let r = relay(Duration::from_secs(3));
+        let stranger = std::thread::spawn({
+            let r = r.clone();
+            move || dial(&r, &[1; 32], false)
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        let real = [2; 32];
+        let p = std::thread::spawn({
+            let r = r.clone();
+            move || dial(&r, &real, true)
+        });
+        let mut b = dial(&r, &real, false).expect("the real browser pairs");
+        let mut p = p.join().unwrap().expect("the prover pairs with the ticket's holder");
+        echo(&mut b, &mut p);
+        assert!(stranger.join().unwrap().is_err(), "the stranger found no counterpart");
+    }
+
+    /// Critique 5.3: a counterpart takes the waiter's slot just as the waiter's timeout fires and
+    /// sends its half a moment later. The waiter must take that half; refusing it left the
+    /// rendezvous active for good, and every later half for it was refused `Busy`.
+    #[test]
+    fn a_half_handed_over_after_the_waiters_timeout_is_spliced_not_wedged() {
+        let r = relay(Duration::from_secs(5));
+        let meet = (REQ, ticket_tag(&[3; 32]));
+        // The counterpart's side of the race, done by hand: it has removed the waiter's slot and
+        // marked the rendezvous active, and its half arrives after the waiter's deadline.
+        let (tx, rx) = mpsc::sync_channel(1);
+        r.active.lock().unwrap().insert(meet);
+        let (mut browser_far, browser_near) = pair();
+        let (mut prover_far, prover_near) = pair();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            tx.send(Half { link: prover_near, permit: None }).unwrap();
+        });
+        let waiter = std::thread::spawn({
+            let r = r.clone();
+            move || r.wait_and_splice(meet, ROLE_BROWSER, Half { link: browser_near, permit: None }, rx, Instant::now())
+        });
+        let mut status = [0u8; 1];
+        read_exact(browser_far.as_mut(), &mut status, Instant::now() + Duration::from_secs(5)).unwrap();
+        assert_eq!(status[0], 0, "spliced, not refused");
+        read_exact(prover_far.as_mut(), &mut status, Instant::now() + Duration::from_secs(5)).unwrap();
+        echo(&mut browser_far, &mut prover_far);
+        browser_far.close();
+        prover_far.close();
+        assert_eq!(waiter.join().unwrap().unwrap().ended, End::Closed);
+        // The rendezvous is free again: a later pair for it splices.
+        let p = std::thread::spawn({
+            let r = r.clone();
+            move || dial(&r, &[3; 32], true)
+        });
+        let mut b = dial(&r, &[3; 32], false).expect("not Busy");
+        let mut p = p.join().unwrap().unwrap();
+        echo(&mut p, &mut b);
     }
 }

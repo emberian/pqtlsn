@@ -3,9 +3,13 @@
 // the relay splices the stream to the prover unread (crates/pqtlsn-transport/src/relay.rs).
 
 /** Send the relay hello for `request` (32 bytes) on `stream` and wait for the relay's verdict;
- *  resolves to the same stream, now carrying the session. */
-export function joinRelay(stream, request, { timeoutMs = 30000 } = {}) {
+ *  resolves to the same stream, now carrying the session. `ticket` (32 bytes) is the rendezvous
+ *  secret the prover handed this seat with the relay's address: the relay pairs this seat only
+ *  with the prover that holds it, so a stranger who knows the (public) request cannot take its
+ *  place. */
+export function joinRelay(stream, request, ticket, { timeoutMs = 30000 } = {}) {
   if (request.length !== 32) throw new Error("a request id is 32 bytes");
+  if (!ticket || ticket.length !== 32) throw new Error("a relay ticket is 32 bytes");
   return new Promise((resolve, reject) => {
     const prev = stream.onbytes;
     const timer = setTimeout(() => { stream.onbytes = prev; reject(new Error("relay did not answer")); }, timeoutMs);
@@ -17,9 +21,10 @@ export function joinRelay(stream, request, { timeoutMs = 30000 } = {}) {
       if (rest.length) { if (stream.onbytes) stream.onbytes(rest); else stream.queue.push(rest); }
       resolve(stream);
     };
-    const hello = new Uint8Array(38);
-    hello.set([0x50, 0x51, 0x52, 0x4c, 1, 1]); // "PQRL", version 1, role browser
+    const hello = new Uint8Array(70);
+    hello.set([0x50, 0x51, 0x52, 0x4c, 2, 1]); // "PQRL", version 2, role browser
     hello.set(request, 6);
+    hello.set(ticket, 38);
     stream.send(hello);
   });
 }

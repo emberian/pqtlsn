@@ -19,6 +19,8 @@ use std::time::Duration;
 
 const RELAY: [u8; 32] = [0xaa; 32];
 const REQ: RequestId = [7; 32];
+/// The rendezvous secret the prover handed its seat with the relay's address.
+const TICKET: [u8; 32] = [0x5e; 32];
 const PROVER_PROOF: &[u8] = b"the claimant's signature";
 
 /// A scripted chain: the claim state per request, changeable during a test.
@@ -90,12 +92,12 @@ impl Drop for Setup {
 
 fn browser(s: &Setup) -> std::io::Result<Box<dyn Link>> {
     let l = dial_direct(&s.ep.registration(), "127.0.0.1:0".parse().unwrap(), Duration::from_secs(10))?;
-    join(l, &REQ, None, Duration::from_secs(10))
+    join(l, &REQ, &TICKET, None, Duration::from_secs(10))
 }
 
 fn prover(s: &Setup, proof: &dyn Fn(&[u8; 32]) -> Vec<u8>) -> std::io::Result<Box<dyn Link>> {
     let t = std::net::TcpStream::connect(s.prover_addr)?;
-    join(Box::new(TcpLink(t)), &REQ, Some(proof), Duration::from_secs(10))
+    join(Box::new(TcpLink(t)), &REQ, &TICKET, Some(proof), Duration::from_secs(10))
 }
 
 fn session(links: Option<(Box<dyn Link>, Box<dyn Link>)>) -> Vec<(&'static str, u64, u64)> {
@@ -141,7 +143,7 @@ fn a_session_through_a_named_relay_matches_tcp() {
     let s = setup(Claim::Unclaimed, 64 << 20);
     let p = std::thread::spawn({
         let addr = s.prover_addr;
-        move || join(Box::new(TcpLink(std::net::TcpStream::connect(addr).unwrap())), &REQ, Some(&prove), Duration::from_secs(10))
+        move || join(Box::new(TcpLink(std::net::TcpStream::connect(addr).unwrap())), &REQ, &TICKET, Some(&prove), Duration::from_secs(10))
     });
     let b = browser(&s).unwrap();
     let p = p.join().unwrap().unwrap();
@@ -158,7 +160,7 @@ fn a_claim_naming_another_relay_or_a_wrong_proof_is_refused_and_a_later_one_cuts
     // Spliced while unclaimed; the claim then lands naming another relay: the splice is cut.
     let pt = std::thread::spawn({
         let addr = s.prover_addr;
-        move || join(Box::new(TcpLink(std::net::TcpStream::connect(addr).unwrap())), &REQ, Some(&prove), Duration::from_secs(10))
+        move || join(Box::new(TcpLink(std::net::TcpStream::connect(addr).unwrap())), &REQ, &TICKET, Some(&prove), Duration::from_secs(10))
     });
     let mut b = browser(&s).unwrap();
     let mut p = pt.join().unwrap().unwrap();
@@ -190,7 +192,7 @@ fn the_session_cap_ends_a_splice() {
     let s = setup(Claim::Claimed { relay: Some(RELAY) }, 1 << 20);
     let pt = std::thread::spawn({
         let addr = s.prover_addr;
-        move || join(Box::new(TcpLink(std::net::TcpStream::connect(addr).unwrap())), &REQ, Some(&prove), Duration::from_secs(10))
+        move || join(Box::new(TcpLink(std::net::TcpStream::connect(addr).unwrap())), &REQ, &TICKET, Some(&prove), Duration::from_secs(10))
     });
     let mut b = browser(&s).unwrap();
     let mut p = pt.join().unwrap().unwrap();
