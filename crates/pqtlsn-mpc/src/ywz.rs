@@ -817,8 +817,9 @@ mod tests {
         }
     }
 
-    /// Every deviation aborts every honest party before it outputs anything, and some honest
-    /// party names a failed check (which one depends on where the wrong value first shows: a
+    /// Every deviation aborts every party before it outputs anything, and some party names a
+    /// failed check, an honest one unless the deviating party caught itself first and every honest
+    /// party aborted on that (which check depends on where the wrong value first shows: a
     /// corrupted row or label usually breaks the evaluator's labels, which the garblers' label hash
     /// catches; a wrong masked value is caught by that hash or by the batched check).
     #[test]
@@ -835,9 +836,16 @@ mod tests {
                 let x = inputs_of(n, p.me(), 7);
                 p.run_stage_ywz(&s1, &x)
             });
-            let caught = r.iter().enumerate().filter(|(p, _)| *p != party).any(|(_, x)| matches!(x, Err(MpcError::Cheat { .. })));
-            assert!(caught, "{fault:?} at {party}: {r:?}");
-            assert!(r.iter().enumerate().filter(|(p, _)| *p != party).all(|(_, x)| x.is_err()), "{fault:?}: an honest party output");
+            // Nobody outputs. Some party names a failed check: usually an honest one, but the
+            // deviating party runs the same label hash over the same broken labels, and when it
+            // aborts first every honest party sees `PeerAborted` at its next receive, before any
+            // output (2 runs in 30 on bb2, 2026-12-10). The run_all mesh aborts on the first error.
+            assert!(r.iter().all(Result::is_err), "{fault:?} at {party}: a party output: {r:?}");
+            let caught = r.iter().any(|x| matches!(x, Err(MpcError::Cheat { .. })));
+            assert!(caught, "{fault:?} at {party}: no party named a check: {r:?}");
+            let honest_named = r.iter().enumerate().filter(|(p, _)| *p != party).any(|(_, x)| matches!(x, Err(MpcError::Cheat { .. })));
+            let honest_aborted = r.iter().enumerate().filter(|(p, _)| *p != party).all(|(_, x)| matches!(x, Err(MpcError::PeerAborted)));
+            assert!(honest_named || honest_aborted, "{fault:?} at {party}: {r:?}");
         }
     }
 
