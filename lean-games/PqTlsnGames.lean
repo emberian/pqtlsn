@@ -9,4 +9,6 @@ import PqTlsnGames.MlKemNoiseSpec
 import PqTlsnGames.DecodeFailure
 import PqTlsnGames.KeySchedule
 import PqTlsnGames.Hybrid
+import PqTlsnGames.KeyScheduleOpen
+import PqTlsnGames.MasterSecret
 import PqTlsnGames.Axioms

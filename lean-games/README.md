@@ -68,6 +68,27 @@ headline theorem (`propext`, `Classical.choice`, `Quot.sound`; no `sorry`, no `n
      collisions of `G(·)[0..32]`: both oracles stay real in every game, and the proof pays only where the
      adversary must find `K*` without querying `G(m*)` or `HS*` without querying its Extract point
      (`Pr_lens_le`, resampling one coordinate of a random function).
+   - **`tls_open_le` and `MlKem.tls_open_real_bound` (`KeyScheduleOpen.lean`): the same derivation with
+     the handshake secrets opened.** pqtlsn opens `CHTS` and `SHTS` to every party. The game hands the
+     adversary every Derive-Secret of the challenge's `HS*` except the one under `"derived"` (whose
+     info `HkdfLabel("derived", Hash(""))` holds no transcript), and the target is that `"derived"`
+     secret `dHS*`, real or uniform. The decapsulation query is answered with the openings of its own
+     session (every Derive-Secret of its handshake secret but its `"derived"` one), which is what the
+     one-shot key share gives a party that substitutes a ciphertext. A decapsulation query that lands
+     on `HS*` (a mauled ciphertext) is answered with openings the adversary already holds, so the
+     transcript hash plays no part and there is no collision term:
+     `Adv ≤ 4 (qH+2) advCpa(realPke p)(kredO A) + 2 qH (qH+2) (2/2^256 + 1/|Key|)`
+     (`6 qH (qH+2) / 2^256` for SHA-256, `tls_open_real_bound_sha256`). The reduction guesses one of
+     `qH + 2` cases for the decapsulation query: refused or absent, on the challenge row (answered from
+     its own row), or on another handshake secret, which it learns from the first HMAC query under it.
+   - **`ms_le`, `ms_le_cpa`, `MlKem.ms_real_bound` (`MasterSecret.lean`): the master secret.**
+     `MS* = HKDF-Extract(dHS*, 0^L) = HMAC(dHS*, zm)` in the same game (every Derive-Secret of `HS*`
+     but `dHS*` opened) is indistinguishable from a uniform key:
+     `Adv^{MS}(A) ≤ Adv^{open}_{qH+1}(msRed A) + (qH+3)/|Key|`, where `msRed A` computes the master
+     secret from the challenge with one HMAC query. At the real K-PKE:
+     `Adv ≤ 4 (qH+3) advCpa + (6 (qH+1)(qH+3) + qH + 3) / 2^256` for SHA-256
+     (`ms_real_bound_sha256`). The adversary has HMAC, so the application traffic secrets and
+     everything else below `MS*` are covered: they are computed from the key it is given.
    - `zero_queries_no_advantage`, `Toy.unbound_attack_advantage`, `Toy.bound_attack_fails`
      (`Attack.lean`): the one-query mauling attack wins with advantage `1/2 − 1/(2|K|)` when the
      ciphertext is left out of the key derivation, and has advantage 0 when it is in.
@@ -98,14 +119,6 @@ headline theorem (`propext`, `Classical.choice`, `Quot.sound`; no `sorry`, no `n
 ## Not proved
 
 - The quantum random-oracle bound (JMZ23 Theorem 4.2), and tightness (JMZ23 Theorem 5.1).
-- In the IND-1CCA game of `KeySchedule.lean` the adversary receives one Derive-Secret per challenge. In the
-  session CHTS and SHTS (other Derive-Secrets of the same handshake secret) are opened to every party. The
-  split-key game of `Hybrid.lean` hands them all out. Doing the same in the IND-1CCA game needs the reduction
-  to simulate them without `HS*` (the row swap of `sk_le`), plus care for a decapsulation query that falls
-  on the challenge's handshake secret. Not done.
-- The master-secret stage (`MS = HKDF-Extract(Derive-Secret(HS, "derived", ""), 0)` and the
-  application secrets below it) is HMAC applied to a secret the theorems show uniform. That last step is
-  argued, not proved.
 - X25519 and its CDH problem; a Lean specification of X25519.
 - A sharper decryption-failure bound. The script's figures need `u` and `v` to be close to uniform, which
   holds for a uniformly random matrix `Â` (a random-oracle XOF), not for every matrix as proved here. Proving

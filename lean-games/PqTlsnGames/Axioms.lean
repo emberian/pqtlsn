@@ -7,6 +7,8 @@ import PqTlsnGames.MlKemShares
 import PqTlsnGames.DecodeFailure
 import PqTlsnGames.KeySchedule
 import PqTlsnGames.Hybrid
+import PqTlsnGames.KeyScheduleOpen
+import PqTlsnGames.MasterSecret
 
 /-! The axioms every headline theorem rests on (expected: `propext`, `Classical.choice`,
 `Quot.sound`, nothing else). Printed on every build. -/
@@ -48,3 +50,10 @@ import PqTlsnGames.Hybrid
 #print axioms PqTlsnGames.MlKem.tls_real_bound
 #print axioms PqTlsnGames.MlKem.tls_real_bound_sha256
 #print axioms PqTlsnGames.sk_le
+#print axioms PqTlsnGames.tls_open_le
+#print axioms PqTlsnGames.MlKem.tls_open_real_bound
+#print axioms PqTlsnGames.MlKem.tls_open_real_bound_sha256
+#print axioms PqTlsnGames.ms_le
+#print axioms PqTlsnGames.ms_le_cpa
+#print axioms PqTlsnGames.MlKem.ms_real_bound
+#print axioms PqTlsnGames.MlKem.ms_real_bound_sha256
