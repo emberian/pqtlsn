@@ -17,6 +17,8 @@ pqtlsn-tls = { path = "../pqtlsn-tls" }
 pqtlsn-sol-wire = { path = "../pqtlsn-sol-wire" }
 pqtlsn-sol-extract = { path = "../pqtlsn-sol-extract" }
 zeroize = { workspace = true }
+# The Solana (Ed25519) signature a chain-ordered hello carries: the prover is the request's submitter.
+ed25519-dalek = { version = "2", default-features = false, features = ["fast"] }
 
 # A seat in a browser tab reads the chain through its host page (`chain::Endpoint::call`).
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]

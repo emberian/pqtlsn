@@ -1552,6 +1552,7 @@ dependencies = [
 name = "pqtlsn-mpc"
 version = "0.1.0"
 dependencies = [
+ "ed25519-dalek",
  "peak_alloc",
  "pqtlsn-crypto",
  "pqtlsn-host",

@@ -147,6 +147,11 @@ struct SolArgs {
     /// "$PQTLSN_SOL_RELEASE"`).
     #[arg(long = "sol-release-cmd")]
     sol_release_cmd: Option<String>,
+    /// The Solana keypair file (JSON, as `solana-keygen` writes it) of the request's submitter: the
+    /// key that claimed it, or its requester for a self-proving request. A chain-ordered hello
+    /// signs the session id with it, and a seat serves only that key; needed with a remote seat.
+    #[arg(long = "sol-keypair")]
+    sol_keypair: Option<String>,
 }
 
 /// [`SolArgs`] resolved: the chain the prover (and an in-process notary) read.
@@ -162,6 +167,9 @@ struct Sol {
     seat_owner: Option<[u8; 32]>,
     seat_min_fee: u64,
     release_cmd: Option<String>,
+    /// The secret seed of the request's submitter's Solana key, which signs the chain-ordered
+    /// hello (`pqtlsn_mpc::remote::connect_prover_with`).
+    submitter_seed: Option<[u8; 32]>,
 }
 
 fn b58_32(what: &str, s: &str) -> Result<[u8; 32], String> {
@@ -206,6 +214,7 @@ impl SolArgs {
             seat_owner,
             seat_min_fee: self.sol_seat_min_fee,
             release_cmd: self.sol_release_cmd.clone(),
+            submitter_seed: self.sol_keypair.as_deref().map(|p| solana_seed(std::path::Path::new(p))).transpose()?,
         }))
     }
 }
@@ -1035,11 +1044,8 @@ fn notarize(
         }
         Remote::Pair(addr) => {
             let link = connect_seat(addr)?;
-            let mut s = match options.prover_seed {
-                Some(seed) => pqtlsn_mpc::remote::connect_prover_as(cfg, policy, link, pqtlsn_crypto::mldsa::SigningKey::from_seed(&seed)),
-                None => pqtlsn_mpc::remote::connect_prover(cfg, policy, link),
-            }
-            .map_err(|e| e.to_string())?;
+            let mut s = pqtlsn_mpc::remote::connect_prover_with(cfg, policy, link, prover_identity(options), sol.and_then(|s| s.submitter_seed))
+                .map_err(|e| e.to_string())?;
             s.parties[0].party.net.set_idle(Some(seat_idle(sol)));
             s.prepare().map_err(|e| e.to_string())?;
             s
@@ -1048,11 +1054,8 @@ fn notarize(
             let (endpoint, link) = accept_direct(direct)?;
             // The endpoint's driver carries the link: it lives as long as the session.
             _direct_endpoint = Some(endpoint);
-            let mut s = match options.prover_seed {
-                Some(seed) => pqtlsn_mpc::remote::connect_prover_link_as(cfg, policy, link, pqtlsn_crypto::mldsa::SigningKey::from_seed(&seed)),
-                None => pqtlsn_mpc::remote::connect_prover_link(cfg, policy, link),
-            }
-            .map_err(|e| e.to_string())?;
+            let mut s = pqtlsn_mpc::remote::connect_prover_link_with(cfg, policy, link, prover_identity(options), sol.and_then(|s| s.submitter_seed))
+                .map_err(|e| e.to_string())?;
             s.parties[0].party.net.set_idle(Some(seat_idle(sol)));
             s.prepare().map_err(|e| e.to_string())?;
             s
@@ -1175,6 +1178,26 @@ fn render(v: &Verified) -> serde_json::Value {
         out["response_head"] = String::from_utf8_lossy(&p[..p.len().min(200)]).into();
     }
     out
+}
+
+/// This prover's ML-DSA-87 identity for a remote seat: its long-term key (`prover_seed`), or a
+/// fresh one for this session.
+fn prover_identity(options: &RequestOptions) -> pqtlsn_crypto::mldsa::SigningKey {
+    options.prover_seed.map_or_else(
+        || pqtlsn_crypto::mldsa::SigningKey::generate(&mut pqtlsn_crypto::rng::Prg::from_os()),
+        |seed| pqtlsn_crypto::mldsa::SigningKey::from_seed(&seed),
+    )
+}
+
+/// The secret seed (the first 32 of its 64 bytes) of a Solana keypair file, as `solana-keygen`
+/// writes it.
+fn solana_seed(path: &std::path::Path) -> Result<[u8; 32], String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let bytes: Vec<u8> = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+    if bytes.len() != 64 {
+        return Err(format!("{}: a keypair is 64 bytes", path.display()));
+    }
+    Ok(bytes[..32].try_into().expect("32 bytes"))
 }
 
 fn read_seed(path: &str) -> Result<[u8; 32], String> {

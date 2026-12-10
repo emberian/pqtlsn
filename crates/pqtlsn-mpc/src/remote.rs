@@ -43,6 +43,28 @@ pub const MAGIC: &[u8; 16] = b"pqtlsn-remote-v2";
 /// ML-DSA-87 context of the prover's signature on the session id in the hello.
 pub(crate) const HELLO_CONTEXT: &[u8] = b"pqtlsn/remote-hello/v1";
 
+/// What the prover's Solana key signs (Ed25519) in a chain-ordered hello, before the session id:
+/// that key is the request's submitter ([`submitter_proof`]). The leading `0xff` keeps the signed
+/// bytes from ever reading as a Solana transaction message (as the off-chain message format's
+/// does).
+pub(crate) const SUBMITTER_DOMAIN: &[u8] = b"\xffpqtlsn/hello-submitter/v1";
+
+/// The Ed25519 signature, by the Solana key with secret seed `seed`, that a chain-ordered hello
+/// carries after the puzzle: over [`SUBMITTER_DOMAIN`] and the session id, which names the
+/// request account (the configuration's context), both parties' keys and both nonces.
+fn submitter_proof(seed: &[u8; 32], sid: &[u8; 32]) -> [u8; 64] {
+    use ed25519_dalek::Signer;
+    ed25519_dalek::SigningKey::from_bytes(seed).sign(&[SUBMITTER_DOMAIN, sid].concat()).to_bytes()
+}
+
+/// Whether `sig` is [`submitter_proof`] of session `sid` by the Solana key `submitter`.
+fn submitter_proven(submitter: &[u8; 32], sid: &[u8; 32], sig: &[u8]) -> bool {
+    let (Ok(key), Ok(sig)) = (ed25519_dalek::VerifyingKey::from_bytes(submitter), <[u8; 64]>::try_from(sig)) else {
+        return false;
+    };
+    key.verify_strict(&[SUBMITTER_DOMAIN, sid].concat(), &ed25519_dalek::Signature::from_bytes(&sig)).is_ok()
+}
+
 /// The frame that names the next phase, with its arguments.
 #[must_use]
 pub fn opcode(name: &str, args: &[u8]) -> Vec<u8> {
@@ -180,6 +202,10 @@ const REFUSALS: &[(&[u8], &str)] = &[
     (b"request not open", "the request account is not claimed by a submitter before its deadline for this engine, on the chain the notary watches"),
     (b"not the request's seat", "the request's seat does not hold this notary's Jorts key and owner, or the notary holds no Jorts key"),
     (b"seat fee too low", "the request's seat fee is below the least this notary works for"),
+    (
+        b"submitter not proven",
+        "the hello's Solana signature is missing or not by the request's submitter (the key that claimed it, or its requester in self mode)",
+    ),
     (
         b"prover not the request's submitter",
         "the notary serves this prover's key only for requests claimed by the Solana key its operator listed with it",
@@ -427,7 +453,7 @@ pub fn connect_prover(cfg: Config, policy: FlightPolicy, stream: TcpStream) -> R
 /// [`connect_prover`] under the prover's long-term `identity` (for a notary that serves listed
 /// provers only, [`NotaryLimits::provers`]).
 pub fn connect_prover_as(cfg: Config, policy: FlightPolicy, stream: TcpStream, identity: mldsa::SigningKey) -> Result<Session> {
-    connect_prover_on(cfg, policy, stream, identity)
+    connect_prover_on(cfg, policy, stream, identity, None)
 }
 
 /// [`connect_prover`] on a [`Link`] (a WebRTC data channel or WebSocket to a seat in a browser
@@ -439,7 +465,32 @@ pub fn connect_prover_link(cfg: Config, policy: FlightPolicy, link: Box<dyn Link
 
 /// [`connect_prover_link`] under the prover's long-term `identity`.
 pub fn connect_prover_link_as(cfg: Config, policy: FlightPolicy, link: Box<dyn Link>, identity: mldsa::SigningKey) -> Result<Session> {
-    connect_prover_on(cfg, policy, LinkStream::new(link), identity)
+    connect_prover_on(cfg, policy, LinkStream::new(link), identity, None)
+}
+
+/// [`connect_prover_as`] that can serve a chain-ordered session: `submitter` is the secret seed of
+/// the request's submitter's Solana key (the key that claimed it, or the requester in self mode; a
+/// Solana keypair file's first 32 bytes), whose signature on the session id the seat requires
+/// under chain order (`submitter not proven` otherwise). Without chain order it is not used.
+pub fn connect_prover_with(
+    cfg: Config,
+    policy: FlightPolicy,
+    stream: TcpStream,
+    identity: mldsa::SigningKey,
+    submitter: Option<[u8; 32]>,
+) -> Result<Session> {
+    connect_prover_on(cfg, policy, stream, identity, submitter)
+}
+
+/// [`connect_prover_with`] on a [`Link`].
+pub fn connect_prover_link_with(
+    cfg: Config,
+    policy: FlightPolicy,
+    link: Box<dyn Link>,
+    identity: mldsa::SigningKey,
+    submitter: Option<[u8; 32]>,
+) -> Result<Session> {
+    connect_prover_on(cfg, policy, LinkStream::new(link), identity, submitter)
 }
 
 /// How long the prover waits for each reply of the seat in the hello (its verdict, key and puzzle,
@@ -447,14 +498,31 @@ pub fn connect_prover_link_as(cfg: Config, policy: FlightPolicy, link: Box<dyn L
 /// prover (review K8). A notary reads the chain before answering (`check_hello`), well within it.
 pub const PROVER_HELLO: Duration = Duration::from_secs(60);
 
-fn connect_prover_on(cfg: Config, policy: FlightPolicy, stream: impl Conn, identity: mldsa::SigningKey) -> Result<Session> {
-    connect_prover_within(cfg, policy, stream, identity, PROVER_HELLO)
+fn connect_prover_on(
+    cfg: Config,
+    policy: FlightPolicy,
+    stream: impl Conn,
+    identity: mldsa::SigningKey,
+    submitter: Option<[u8; 32]>,
+) -> Result<Session> {
+    connect_prover_within(cfg, policy, stream, identity, submitter, PROVER_HELLO)
 }
 
-fn connect_prover_within(cfg: Config, policy: FlightPolicy, mut stream: impl Conn, identity: mldsa::SigningKey, hello: Duration) -> Result<Session> {
+fn connect_prover_within(
+    cfg: Config,
+    policy: FlightPolicy,
+    mut stream: impl Conn,
+    identity: mldsa::SigningKey,
+    submitter: Option<[u8; 32]>,
+    hello: Duration,
+) -> Result<Session> {
     let server_name = policy.server_name.clone();
     if cfg.mode != Mode::TwoParty {
         return Err(MpcError::Protocol("a remote notary serves the two-party mode"));
+    }
+    let chain_ordered = cfg.release == crate::quorum::ReleaseOrder::ChainOrdered;
+    if chain_ordered && submitter.is_none() {
+        return Err(MpcError::Protocol("a chain-ordered session needs the request submitter's Solana key (connect_prover_with)"));
     }
     cfg.check().map_err(MpcError::Protocol)?;
     let notary_ip = stream.addresses().map(|(_, peer)| peer);
@@ -485,6 +553,10 @@ fn connect_prover_within(cfg: Config, policy: FlightPolicy, mut stream: impl Con
     }
     write_block(&mut stream, &identity.sign(&sid, HELLO_CONTEXT, &mut prg))?;
     write_block(&mut stream, &crate::daemon::solve_puzzle(&sid, bits).to_le_bytes())?;
+    // Under chain order, that this prover's Solana key is the request's submitter.
+    if let Some(seed) = submitter.filter(|_| chain_ordered) {
+        write_block(&mut stream, &submitter_proof(&seed, &sid))?;
+    }
     let verdict = read_block(&mut stream, 256)?;
     if verdict != b"go" {
         return Err(MpcError::Refused(refusal_reason(&verdict)));
@@ -601,8 +673,10 @@ pub struct NotaryLimits {
     /// ML-DSA-87 key (which the hello proves) and the Solana key it claims requests with (which
     /// the request account names). A request that names its prover can only have been claimed by
     /// that prover (the program refuses any other claim), so the seat then works for it only with
-    /// the ML-DSA key its operator knows to be that prover's. The hello does not prove the Solana
-    /// key: the binding is the operator's, made when it admits a prover it knows. Default: none.
+    /// the ML-DSA key its operator knows to be that prover's. Every chain-ordered hello proves the
+    /// Solana key already (its submitter signature, [`check_chain_for`]), so a stranger never gets
+    /// a session for another's request without this; the list is hardening: the operator's own
+    /// choice of provers. Default: none.
     pub prover_accounts: Option<Vec<([u8; 32], [u8; 32])>>,
     /// Bound what one prover key may cost this seat ([`ProverBudget`]), with the ledger the
     /// daemon's sessions share. Default: none.
@@ -657,9 +731,11 @@ impl Upstream {
 /// What one prover key may cost a seat (review 2.2). A prover that runs a session and never seals
 /// leaves the seat's work unpaid, and the chain cannot say whose fault an unsealed session was (the
 /// prover's walk, the seat's silence, the network), so no fee is attached to an attempt; the
-/// operator bounds attempts per key instead. A key is free to make: without
-/// [`NotaryLimits::prover_accounts`] or [`NotaryLimits::provers`] these bound one key, and the hello
-/// puzzle ([`NotaryLimits::puzzle_bits`]) is what bounds many.
+/// operator bounds attempts per key instead. Under chain order the key is the request's submitter,
+/// the Solana key the hello proves (a stranger cannot spend another's budget, and a new key must
+/// first claim a request on-chain); otherwise the prover's ML-DSA key, which is free to make:
+/// without [`NotaryLimits::provers`] these bound one key, and the hello puzzle
+/// ([`NotaryLimits::puzzle_bits`]) is what bounds many.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProverBudget {
     /// Sessions one key may start per `window`.
@@ -804,16 +880,26 @@ pub(crate) fn check_hello(
 /// RPC calls): under chain-ordered release the session's request account is claimed and before
 /// its deadline, on the chain this seat watches, before anything is allocated (A5).
 pub(crate) fn check_chain(notary: &NotaryConfig, cfg: &Config) -> std::result::Result<(), &'static [u8]> {
-    check_chain_for(notary, cfg, None)
+    check_chain_for(notary, cfg, None, None).map(|_| ())
 }
 
-/// [`check_chain`] for the prover whose ML-DSA-87 key has digest `prover`: under
-/// [`NotaryLimits::prover_accounts`] the request's submitter must be the Solana key listed with
-/// it.
-pub(crate) fn check_chain_for(notary: &NotaryConfig, cfg: &Config, prover: Option<&[u8; 32]>) -> std::result::Result<(), &'static [u8]> {
+/// [`check_chain`] for the prover whose ML-DSA-87 key has digest `prover`, which sent `proof`, its
+/// Solana signature on session `sid` ([`submitter_proof`]): under chain order the request's
+/// submitter must have made it (the seat works only for the key the program lets commit), and
+/// under [`NotaryLimits::prover_accounts`] be the Solana key listed with `prover`. Returns that
+/// submitter under chain order.
+pub(crate) fn check_chain_for(
+    notary: &NotaryConfig,
+    cfg: &Config,
+    prover: Option<&[u8; 32]>,
+    proof: Option<(&[u8; 32], &[u8])>,
+) -> std::result::Result<Option<[u8; 32]>, &'static [u8]> {
     if cfg.release == crate::quorum::ReleaseOrder::ChainOrdered {
         let chain = notary.limits.chain.as_ref().ok_or(&b"chain order not served"[..])?;
         let reg = crate::chain::check_registered(&*chain.view, &cfg.context).map_err(|_| &b"request not open"[..])?;
+        if !proof.is_some_and(|(sid, sig)| submitter_proven(&reg.submitter, sid, sig)) {
+            return Err(b"submitter not proven");
+        }
         if let Some(accounts) = &notary.limits.prover_accounts {
             let prover = prover.ok_or(&b"prover not served"[..])?;
             if !accounts.iter().any(|(k, sol)| k == prover && *sol == reg.submitter) {
@@ -831,8 +917,9 @@ pub(crate) fn check_chain_for(notary: &NotaryConfig, cfg: &Config, prover: Optio
         // at release (sol-review-3 L7; F7).
         let pk = notary.identity.jorts_public_key().ok_or(&b"not the request's seat"[..])?;
         crate::chain::check_seat(&*chain.view, &reg, &pk, &chain.owner).map_err(|_| &b"not the request's seat"[..])?;
+        return Ok(Some(reg.submitter));
     }
-    Ok(())
+    Ok(None)
 }
 
 /// What one notarized session did at the notary.
@@ -924,6 +1011,9 @@ fn serve_notary_on(
     // The prover proves its key and pays, before anything is allocated for it.
     let sig = read_block(&mut stream, 8192)?;
     let solution = read_block(&mut stream, 8)?;
+    // Under chain order, the prover's Solana signature that it is the request's submitter.
+    let chain_ordered = cfg.release == crate::quorum::ReleaseOrder::ChainOrdered;
+    let submitter_sig = if chain_ordered { read_block(&mut stream, 64)? } else { Vec::new() };
     if !mldsa::verify(&prover_key, &sid, HELLO_CONTEXT, &sig) {
         refuse(&mut stream, b"bad signature");
         return Err(MpcError::Cheat { check: crate::error::Check::Signature, peer: Some(0) });
@@ -934,19 +1024,24 @@ fn serve_notary_on(
         return Err(MpcError::Refused(refusal_reason(b"puzzle unsolved")));
     }
     let prover_digest = pqtlsn_crypto::keccak::sha3_256(&prover_key);
-    if let Err(verdict) = check_chain_for(notary, &cfg, Some(&prover_digest)) {
-        refuse(&mut stream, verdict);
-        return Err(MpcError::Refused(refusal_reason(verdict)));
-    }
+    let submitter = match check_chain_for(notary, &cfg, Some(&prover_digest), chain_ordered.then_some((&sid, &submitter_sig[..]))) {
+        Ok(s) => s,
+        Err(verdict) => {
+            refuse(&mut stream, verdict);
+            return Err(MpcError::Refused(refusal_reason(verdict)));
+        }
+    };
+    // A chain-ordered session counts against the proven submitter, any other against the ML-DSA key.
+    let budget_key = submitter.unwrap_or(prover_digest);
     let mut counted = match &notary.limits.per_prover {
         None => None,
         Some((budget, ledger)) => {
             let started = Instant::now();
-            if let Err(verdict) = ledger.admit(prover_digest, budget, started) {
+            if let Err(verdict) = ledger.admit(budget_key, budget, started) {
                 refuse(&mut stream, verdict);
                 return Err(MpcError::Refused(refusal_reason(verdict)));
             }
-            Some(LedgerEntry { ledger, key: prover_digest, started, released: false })
+            Some(LedgerEntry { ledger, key: budget_key, started, released: false })
         }
     };
     let _admitted = match admission {
@@ -1111,7 +1206,9 @@ mod tests {
     #[test]
     fn a_listed_prover_is_served_only_for_the_requests_it_claimed() {
         let fake = Arc::new(crate::chain::FakeChain::default());
-        let (mine, theirs) = ([5u8; 32], [6u8; 32]);
+        let (my_seed, their_seed) = ([5u8; 32], [6u8; 32]);
+        let solana = |seed: &[u8; 32]| ed25519_dalek::SigningKey::from_bytes(seed).verifying_key().to_bytes();
+        let (mine, theirs) = (solana(&my_seed), solana(&their_seed));
         fake.register([9; 32], mine, 1_000, [0; 32]);
         fake.register([8; 32], theirs, 1_000, [0; 32]);
         let seat = crate::chain::ChainSeat {
@@ -1126,10 +1223,13 @@ mod tests {
         let notary = served(NotaryLimits { chain: Some(seat), prover_accounts: Some(vec![(key, mine)]), ..NotaryLimits::default() });
         let mut cfg = Config::new(NamedGroup::X25519MlKem768, CipherSuite::ChaCha20Poly1305Sha256, Mode::TwoParty);
         cfg.release = crate::quorum::ReleaseOrder::ChainOrdered;
+        let sid = [0x51; 32];
         let check = |context: [u8; 32], prover: Option<&[u8; 32]>| {
             let mut c = cfg;
             c.context = context;
-            check_chain_for(&notary, &c, prover)
+            // Each request proven by its own submitter: only the listing decides here.
+            let proof = submitter_proof(if context == [9; 32] { &my_seed } else { &their_seed }, &sid);
+            check_chain_for(&notary, &c, prover, Some((&sid, &proof)))
         };
         let not_submitter: &[u8] = b"prover not the request's submitter";
         assert_eq!(check([8; 32], Some(&key)), Err(not_submitter), "another key's claim");
@@ -1173,16 +1273,21 @@ mod tests {
         let mut cfg = Config::new(NamedGroup::X25519MlKem768, CipherSuite::ChaCha20Poly1305Sha256, Mode::TwoParty);
         cfg.release = crate::quorum::ReleaseOrder::ChainOrdered;
         cfg.context = [9; 32];
+        // The request's submitter is a Solana (Ed25519) key; another key's signature, or none,
+        // gets no session for it.
+        let (claimant, stranger) = ([0x41u8; 32], [0x42u8; 32]);
+        let submitter = ed25519_dalek::SigningKey::from_bytes(&claimant).verifying_key().to_bytes();
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let at = l.local_addr().unwrap();
         let n2 = notary.clone();
         std::thread::spawn(move || {
-            for s in l.incoming().take(2) {
+            for s in l.incoming().take(5) {
                 let _ = serve_notary(s.unwrap(), &n2, |_| {});
             }
         });
         let id = mldsa::SigningKey::from_seed(&[2; 32]);
-        let hello = |good: bool| -> Vec<u8> {
+        // `solana`: the Solana key that signs the session id after the puzzle (none: an empty block).
+        let hello_as = |good: bool, solana: Option<&[u8; 32]>| -> Vec<u8> {
             let mut s = TcpStream::connect(at).unwrap();
             let cfg_bytes = encode_config(&cfg);
             let nonce = [3u8; 32];
@@ -1196,14 +1301,23 @@ mod tests {
             let signed = if good { sid } else { [0; 32] };
             write_block(&mut s, &id.sign(&signed, HELLO_CONTEXT, &mut Prg::from_os())).unwrap();
             write_block(&mut s, &crate::daemon::solve_puzzle(&sid, bits).to_le_bytes()).unwrap();
+            write_block(&mut s, &solana.map_or_else(Vec::new, |k| submitter_proof(k, &sid).to_vec())).unwrap();
             read_block(&mut s, 256).unwrap_or_default()
         };
+        let hello = |good: bool| hello_as(good, Some(&claimant));
         let verdict = hello(false);
         assert_eq!(verdict, b"bad signature");
         assert_eq!(view.1.load(SeqCst), 0, "no chain read for an unauthenticated hello");
         let verdict = hello(true);
         assert_eq!(verdict, b"request not open", "the request is read once the prover proved itself");
         assert!(view.1.load(SeqCst) > 0);
+        // Claimed by `claimant`: a hello without its Solana signature, or with another key's, is
+        // refused before admission; the claimant's passes to the checks after it (this seat holds
+        // no Jorts key, so it is not the request's seat).
+        view.0.register([9; 32], submitter, 1_000, [0; 32]);
+        assert_eq!(hello_as(true, None), b"submitter not proven", "no Solana signature");
+        assert_eq!(hello_as(true, Some(&stranger)), b"submitter not proven", "a stranger's");
+        assert_eq!(hello_as(true, Some(&claimant)), b"not the request's seat", "the claimant's: past the submitter check");
     }
 
     /// Review K8 (Kimi, product path): a seat that accepts the connection and never answers ends
@@ -1217,7 +1331,7 @@ mod tests {
         let stream = TcpStream::connect(at).unwrap();
         let start = Instant::now();
         let id = mldsa::SigningKey::generate(&mut Prg::from_os());
-        let r = connect_prover_within(cfg, FlightPolicy::web("example.com".to_string(), 0), stream, id, Duration::from_millis(300));
+        let r = connect_prover_within(cfg, FlightPolicy::web("example.com".to_string(), 0), stream, id, None, Duration::from_millis(300));
         assert!(r.is_err());
         assert!(start.elapsed() < Duration::from_secs(10), "{:?}", start.elapsed());
         drop(held.join());

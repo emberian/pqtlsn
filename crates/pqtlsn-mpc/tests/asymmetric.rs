@@ -515,12 +515,18 @@ use pqtlsn_mpc::identity::{JortsSeat, SeatIdentity};
 use std::sync::{Arc, Mutex};
 
 const ACCT: [u8; 32] = [0xac; 32];
-const SUBMITTER: [u8; 32] = [0x5b; 32];
+/// The secret seed of the Solana key that claimed [`ACCT`]: the prover signs the chain-ordered
+/// hello with it (`connect_prover_with`).
+const SUBMITTER_SEED: [u8; 32] = [0x5b; 32];
+/// Its public key, the request's submitter.
+fn submitter() -> [u8; 32] {
+    ed25519_dalek::SigningKey::from_bytes(&SUBMITTER_SEED).verifying_key().to_bytes()
+}
 /// The notary's seat, and the Solana key that owns it.
 const SEAT: [u8; 32] = [0x5e; 32];
 const OWNER: [u8; 32] = [0x0e; 32];
 
-/// Request account [`ACCT`] for [`REQUEST`], claimed by [`SUBMITTER`], naming a seat that holds
+/// Request account [`ACCT`] for [`REQUEST`], claimed by [`submitter`], naming a seat that holds
 /// the notary's Jorts key `pk` with [`OWNER`].
 fn register(chain: &FakeChain, pk: [u8; pqtlsn_sol_wire::jorts::PK_LEN]) {
     register_for(chain, pk, REQUEST);
@@ -531,7 +537,7 @@ fn register_for(chain: &FakeChain, pk: [u8; pqtlsn_sol_wire::jorts::PK_LEN], req
     use pqtlsn_tls::request::{encode_template, redact, template_digest};
     let private = [bearer_range()];
     chain.add_seat(SEAT, OWNER, pk);
-    chain.register(ACCT, SUBMITTER, 1_000, template_digest(&encode_template(&redact(request, &private), &private)));
+    chain.register(ACCT, submitter(), 1_000, template_digest(&encode_template(&redact(request, &private), &private)));
 }
 
 /// The prover's committer: posts to the chain the records it is given, or, forging, those
@@ -828,7 +834,7 @@ fn a_lying_view_makes_the_two_party_notary_release_early_and_nothing_releases_th
             _salt: &[u8; 32],
         ) -> pqtlsn_mpc::error::Result<()> {
             let d = pqtlsn_crypto::keccak::Keccak256.hash(statement);
-            assert!(self.lying.post_commitment(&ACCT, &SUBMITTER, &d, &[0xbb; 32], records.len() as u32, pad));
+            assert!(self.lying.post_commitment(&ACCT, &submitter(), &d, &[0xbb; 32], records.len() as u32, pad));
             *self.posted.lock().unwrap() = Some((d, *pad));
             Ok(())
         }
@@ -865,7 +871,7 @@ fn a_lying_view_makes_the_two_party_notary_release_early_and_nothing_releases_th
     // The prover seals a response of its choosing under SATS_0 and commits it on the real chain.
     let forged = seal_record(&seen.sats, b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
     let resp = pqtlsn_mpc::quorum::chain_response_commitment(std::slice::from_ref(&forged)).unwrap();
-    assert!(real.post_commitment(&ACCT, &SUBMITTER, &d, &resp, 1, &pad));
+    assert!(real.post_commitment(&ACCT, &submitter(), &d, &resp, 1, &pad));
     // No release under it: the journal holds the one for (ACCT, D), over R*.
     let shown = Registration::read(&lying.account(&ACCT).unwrap().unwrap()).unwrap();
     let rel = |resp_commit, n_records| SeatRelease { program_id: [0; 32], request: ACCT, statement_digest: d, resp_commit, n_records, masked };
@@ -929,8 +935,8 @@ fn early_secret_forgery(deviate: bool) {
             let forged = seal_record(&sats, FORGED);
             let r = pqtlsn_mpc::quorum::chain_response_commitment(std::slice::from_ref(&forged)).unwrap();
             let d = pqtlsn_crypto::keccak::Keccak256.hash(statement);
-            assert!(self.view.post_commitment(&ACCT, &SUBMITTER, &d, &r, 1, pad));
-            assert!(self.real.post_commitment(&ACCT, &SUBMITTER, &d, &r, 1, pad));
+            assert!(self.view.post_commitment(&ACCT, &submitter(), &d, &r, 1, pad));
+            assert!(self.real.post_commitment(&ACCT, &submitter(), &d, &r, 1, pad));
             *self.held.lock().unwrap() = Some((sats, forged, r));
             Ok(())
         }
@@ -1100,7 +1106,17 @@ fn asymmetric_notary_opens_nothing_before_the_commitment_is_finalized() {
 #[test]
 fn remote_notary_serves_chain_order_only_for_an_open_request_it_can_watch() {
     use pqtlsn_mpc::chain::ChainSeat;
-    use pqtlsn_mpc::remote::{connect_prover, serve_notary, NotaryConfig, NotaryLimits};
+    use pqtlsn_mpc::remote::{serve_notary, NotaryConfig, NotaryLimits};
+    // Under chain order the prover proves the request's submitter key in the hello.
+    let connect_prover = |cfg, policy, stream| {
+        pqtlsn_mpc::remote::connect_prover_with(
+            cfg,
+            policy,
+            stream,
+            pqtlsn_crypto::mldsa::SigningKey::generate(&mut pqtlsn_crypto::rng::Prg::from_os()),
+            Some(SUBMITTER_SEED),
+        )
+    };
     let _g = serial();
     let (pki, policy) = test_pki();
     let chain = Arc::new(FakeChain::default());
@@ -1144,7 +1160,7 @@ fn remote_notary_serves_chain_order_only_for_an_open_request_it_can_watch() {
 
     // No chain to watch: refused.
     let (addr, t) = serve(None, 1);
-    let why = refused(pqtlsn_mpc::remote::connect_prover(cfg(ACCT), policy.clone(), std::net::TcpStream::connect(addr).unwrap()));
+    let why = refused(connect_prover(cfg(ACCT), policy.clone(), std::net::TcpStream::connect(addr).unwrap()));
     assert_eq!(why, "the notary does not watch a chain, so it cannot release in chain order");
     assert!(t.join().unwrap()[0].is_err());
     // A request account the chain does not hold: refused.
@@ -1209,7 +1225,7 @@ fn proved_tail_under_chain_order(
     let pk = pqtlsn_crypto::jorts::JortsKey::generate([4; 32], [5; 20]).public_key();
     chain.add_seat(SEAT, OWNER, pk);
     let private = [proved_tail_bearer(&req)];
-    chain.register(ACCT, SUBMITTER, 1_000, template_digest(&encode_template(&redact(&req, &private), &private)));
+    chain.register(ACCT, submitter(), 1_000, template_digest(&encode_template(&redact(&req, &private), &private)));
     chain.set_shape(ACCT, shape);
     let posting = Arc::new(Posting { chain: chain.clone(), forge: false, posted: Mutex::new(None) });
     let journal = fresh_journal(tag);

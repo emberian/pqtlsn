@@ -252,11 +252,15 @@ release either way: that is its work, and the chain sees it.
 
 **The seat fee buys a release, not an attempt.** A prover can run a session with a seat and never seal; the request
 then expires and both fees return to the requester. The chain cannot say whose fault an unsealed session was (the
-prover's walk, the seat's silence, the network), so there is no attempt fee. A seat's operator bounds attempts instead
-(`docs/RUNNING_A_SEAT.md`): an allowlist of prover keys (`limits.provers`), a binding of prover keys to the Solana keys
-they claim with (`limits.prover_accounts`, which also makes a request's named prover the only one it serves), a session
-rate and failure budget per prover key (`limits.per_prover`), and the hello puzzle (`limits.puzzle_bits`) against many
-keys.
+prover's walk, the seat's silence, the network), so there is no attempt fee. A chain-ordered hello proves the
+request's submitter: after its ML-DSA signature and the puzzle, the prover signs the session id (which names the request
+account) with its Solana key, and the seat serves the session only if that key is the request's `SUBMITTER`, the key
+that claimed it (the named prover, when the request names one) or the requester in self mode. A stranger therefore
+cannot spend a seat's work on someone else's request. A seat's operator bounds attempts beyond that
+(`docs/RUNNING_A_SEAT.md`): an allowlist of prover keys (`limits.provers`) or of prover keys bound to the Solana keys
+they claim with (`limits.prover_accounts`), a session rate and failure budget per prover (`limits.per_prover`, keyed
+on the proven Solana key under chain order: a new key must first claim a request on-chain), and the hello puzzle
+(`limits.puzzle_bits`) against many keys.
 
 **Refunds never hold payments up.** `Settle` reads the requester's token account only when the requester is owed
 something, and pays it only if it is a plain DREGG account of the requester's that takes a transfer; otherwise the

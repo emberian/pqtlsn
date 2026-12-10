@@ -67,7 +67,10 @@ answers.
 ## Which requests it serves
 
 The seat refuses, at the prover's hello and before any work, every request that is not all of these:
-- a request account of the configured program, CLAIMED, before its deadline;
+- a request account of the configured program, CLAIMED, before its deadline, by the prover in this hello:
+  after its ML-DSA signature and the puzzle, the prover signs the session id (which names the request account)
+  with its Solana key, and the seat checks that signature under the request's `SUBMITTER` (the key that claimed
+  it, or the requester of a self-proving request). Nobody else gets a session for that request;
 - naming this seat (the seat account holds this daemon's Jorts key and `chain.owner` as its owner): a seat
   serves only seat accounts its owner created;
 - a policy (request shape, disclosure, engine, queries) this daemon implements;
@@ -78,20 +81,22 @@ The seat refuses, at the prover's hello and before any work, every request that 
   the request's pin;
 - under `limits.provers` (hex SHA3-256 digests of prover ML-DSA-87 keys), a listed prover key;
 - under `limits.prover_accounts` (`{ "<hex digest of a prover's ML-DSA-87 key>": "<its Solana address>" }`), a
-  listed prover key, for a request its listed Solana key claimed. A request that names its prover can only be
-  claimed by that prover, so this is how a seat serves a named prover and nobody else: the hello proves the
-  ML-DSA key, the program proves the claim, and the binding between the two is yours, made when you agree to
-  serve a prover you know. The prover runs with a long-term key (`pqtlsn prove --prover-key FILE`, the prover
-  daemon's `"prover_key"`) and gives you its digest (`pqtlsn notary-key --seed-file FILE`);
-- under `limits.per_prover`, a prover key that has started fewer than `sessions` sessions here in the last
-  `window_s` seconds, and fewer than `failures` that ended without this seat's release.
+  listed prover key, for a request its listed Solana key claimed: a seat that serves only provers you know. The
+  hello proves both keys; the list is your choice of whom to work for. The prover runs with a long-term key
+  (`pqtlsn prove --prover-key FILE`, the prover daemon's `"prover_key"`) and gives you its digest
+  (`pqtlsn notary-key --seed-file FILE`);
+- under `limits.per_prover`, a prover that has started fewer than `sessions` sessions here in the last
+  `window_s` seconds, and fewer than `failures` that ended without this seat's release. Under chain order the
+  prover is its proven Solana key (the request's submitter), so a new key costs a claim on-chain first;
+  otherwise its ML-DSA key.
 
 **What a seat fee buys.** The seat fee is paid for a release that lands, never for a session: a prover can run
 a session with you and never seal, and the request then expires with both fees back to its requester. The chain
 cannot say whose fault an unsealed session was, so the program attaches no fee to an attempt. Bound the cost of
 attempts yourself: the failure budget above, the puzzle, an allowlist (`provers`, `prover_accounts`) for a seat
-that serves known provers only. Without either list a prover key is free to make, and the budget bounds one key
-while the puzzle bounds many.
+that serves known provers only. Under chain order the budget binds the request's Solana submitter, which must have
+claimed the request; without chain order and without a list an ML-DSA key is free to make, and the budget bounds one
+key while the puzzle bounds many.
 
 ## What it exposes to the network
 

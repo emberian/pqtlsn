@@ -495,6 +495,8 @@ pub(crate) fn prove(a: &ProveArgs) -> Result<(), String> {
         seat_owner: None,
         seat_min_fee: 0,
         release_cmd: None,
+        // This keypair claimed the request (or created it, self-proving): the hello proves it.
+        submitter_seed: Some(super::solana_seed(&a.keypair)?),
     };
     let direct = a.seat_direct.map(|bind| DirectArgs {
         bind,

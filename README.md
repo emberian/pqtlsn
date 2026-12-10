@@ -238,7 +238,8 @@ own prover (the request is claimed by it at creation: no claim window), or it is
 claims within a claim window (a claim posts nothing; one that lapses with nothing sealed reopens the request).
 A pool request may name the only key that may claim it, and is always joint (a tail would let a stranger choose
 the question's body). The prover runs a two-party session with the seat whose context is the request account
-(`pqtlsn notarize-2pc` with `--sol-request`, `--sol-rpc`, `--sol-program`, `--sol-session`). When the response
+(`pqtlsn notarize-2pc` with `--sol-request`, `--sol-rpc`, `--sol-program`, `--sol-session`, and `--sol-keypair`, the
+claiming key, which signs the hello so the seat serves only the request's submitter). When the response
 has arrived, the prover posts `Commit`: the statement the seat is about to sign, with a buffer account of the
 response's length that it creates and pays the rent of. It writes the records into the buffer as the wire
 carried them (writes at offsets, in any order, so they can go in parallel) and posts `Seal`: the program checks

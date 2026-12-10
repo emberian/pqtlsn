@@ -105,7 +105,7 @@ REQ=$(awk '/^request /{print $2}' create.log)
 mkdir sess
 $P notarize-2pc --notary 127.0.0.1:47910 --group hybrid --suite chacha20 --url $URL \
   --sol-request $REQ --sol-rpc 127.0.0.1:18899 --sol-confirmed --sol-program $PROG --sol-session $W/sess \
-  --sol-commit-cmd "$S commit --rpc $RPC --program $PROG --keypair $W/payer.json --request $REQ --session \"\$PQTLSN_SOL_SESSION\"" \
+  --sol-keypair $W/payer.json --sol-commit-cmd "$S commit --rpc $RPC --program $PROG --keypair $W/payer.json --request $REQ --session \"\$PQTLSN_SOL_SESSION\"" \
   --out receipt.pqtlsn
 
 # 7. Open the response on-chain, read the answer, settle, close.

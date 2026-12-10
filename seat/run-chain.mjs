@@ -196,6 +196,7 @@ try {
   const prover = await bg("prover", P, ["notarize-2pc", "--engine", engine, "--group", group, "--suite", "chacha20", "--url", url,
     "--notary-direct", `127.0.0.1:${DIRECT}`, "--registration-out", "registration.hex", "--notary-direct-wait", "120",
     "--sol-request", REQ, "--sol-rpc", `127.0.0.1:${RPC_PORT}`, "--sol-confirmed", "--sol-program", PROG, "--sol-session", join(dir, "sess"),
+    "--sol-keypair", join(dir, "keys/payer.json"),
     "--sol-commit-cmd", `${S} commit --rpc ${RPC} --program ${PROG} --keypair ${join(dir, "keys/payer.json")} --request ${REQ} --session "$PQTLSN_SOL_SESSION"`,
     "--out", "receipt.pqtlsn"]);
   const reg = await waitFor(async () => (await readFile(join(dir, "registration.hex"), "utf8").catch(() => "")).trim(), 60000, "registration");
