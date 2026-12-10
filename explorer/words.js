@@ -48,6 +48,19 @@ export function stateWords(h, L) {
       const why = c === E.UNCOMMITTED ? "nobody committed a response in time" : c === E.SEAT_SILENT ? "the seat stayed silent: it never released" : c === E.FACT_UNPOSTED ? "the fact was never posted" : `code ${c}`;
       return `expired: ${why}`;
     }
+    case S.FAULTED: {
+      // RESULT_CODE: record << 8 | kind (layouts.json `faulted`, account.rs `request::faulted`).
+      const F = L.faulted || {}, c = h.RESULT_CODE, kind = c & 0xff, rec = c >>> 8;
+      const what = {
+        [F.BAD_TAG]: `record ${rec} fails its tag`,
+        [F.PADDED]: `record ${rec} is padded (its last plaintext byte is zero)`,
+        [F.CONTENT_TYPE]: `record ${rec} has a content type other than handshake or application data`,
+        [F.ALERT]: `record ${rec} is an alert other than close_notify`,
+        [F.AFTER_CLOSE]: `record ${rec} comes after the close_notify`,
+        [F.NO_CLOSE]: "the committed records do not end in a close_notify",
+      }[kind] || `code 0x${c.toString(16)}`;
+      return `faulted: the prover committed a response its own check refuses (${what}); the requester gets the prover's fee back`;
+    }
     default: return `state ${h.STATE}`;
   }
 }

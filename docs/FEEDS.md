@@ -1,20 +1,24 @@
 # pqtlsn-feeds
 
-**Built** in `sol/feeds` (this section's escrow, §5, is `sol/escrow`, its own lane's):
+**Status (2026-12-10).** On `main`, with tests (§6); run on a local validator and on devnet, where it is deployed
+upgradeable from `3adde9d` (program id not stable, `sol/DEVNET.md`: a topic, a sponsorship of two seats, one keeper round
+per seat paid its bounty, and a read with k = 2 through two RPC hosts). Not on mainnet, where it is meant to be deployed
+immutable (below).
+
+pqtlsn-feeds is a Solana program built on sol-pqtlsn, a separate project built on the pqtlsn notary; the notary has no
+part in anything below. What is built in `sol/feeds`:
 - the program `pqtlsn-feeds` (`sol/feeds/program`): Topic, Latest, Sponsorship, Tally, SourceKey and SignedValue;
 - the reader library `pqtlsn-feeds-read` (`sol/feeds/read`, `no_std`): the layouts, the reading rule (§0.1), the
-  bounty (§3), `agree`, `median` and `signed` (§4), idea K's key tree and message (§1.5). The program runs the same
-  code, so a reader and the program cannot disagree on an offset or a check;
+  bounty (§3), `agree`, `median` and `signed` (§4), the signed-value key tree and message (§1.5). The program runs the
+  same code, so a reader and the program cannot disagree on an offset or a check;
 - the fetcher `pqtlsn-feeds-fetch` (`sol/feeds/fetch`, §4.1);
 - the client: instruction builders `pqtlsn_sol_client::feeds`, and `pqtlsn-sol feeds ...` with the keeper
-  `pqtlsn-sol feeds keep` (§3.1);
-- the tests of §6: `sol/client/tests/feeds.rs` (LiteSVM), `e2e.rs`'s
-  `a_fulfilled_request_is_a_feeds_reading_and_earns_its_bounty` (a request the base program fulfilled, recorded and
-  paid), the library's and the fetcher's unit tests.
+  `pqtlsn-sol feeds keep` (§3.1).
 
-The design and its reasons are in `pqtlsn-research/SOL_PQTLSN_DESIGN_v4_2026-12-09.md` §5, with every outside critique
-point decided in its §9. Where this document and that one differ, this one is what is built. The base is one seat per
-session (design R1): a reading is one seat's word, and k comes from the reader combining independent readings.
+The two-party escrow that was specified here is built separately, as `sol/escrow` ([`ESCROW.md`](ESCROW.md)).
+
+The base is one seat per session: a reading is one seat's word, and k comes from the reader combining independent
+readings (§4).
 
 **What it is written against.** The base layouts in `crates/pqtlsn-sol-wire`, through its constants and functions
 only (`account::request::MAGIC`, `HEAD_LEN`, `QUERY`, `account::result`, `account::seat::{MAGIC, LEN, OWNER}`):
@@ -25,13 +29,13 @@ only (`account::request::MAGIC`, `HEAD_LEN`, `QUERY`, `account::result`, `accoun
 
 **Base layout changes.** The base never changes a magic in place. A feeds build reads the request layouts its wire crate
 knows: the current one and those the base retired (`request::RETIRED`). When the base's request magic changes, a feeds
-program built before refuses the new layout (R1), and a new build is deployed beside it; the new build still reads the
+program built before refuses the new layout (check R1), and a new build is deployed beside it; the new build still reads the
 old requests.
 
 **No admin, deployed immutable.** The program has no admin, no configuration account and no instruction that changes
 anything but the accounts it describes. Three things are fixed at build, as the base fixes its mint:
 - `PQTLSN_FEEDS_BASE_PROGRAM`: the sol-pqtlsn program whose accounts it reads (an SBF build without it fails);
-- `PQTLSN_FEEDS_GENESIS`: the cluster's genesis hash, which idea K's message carries (the program has no other source
+- `PQTLSN_FEEDS_GENESIS`: the cluster's genesis hash, which the signed-value message (§1.5) carries (the program has no other source
   for it);
 - `SOL_PQTLSN_DREGG_MINT`: the mint, as the base's build sets it (mainnet DREGG by default).
 
@@ -86,18 +90,18 @@ payer (or creator, funder), never to the signer.
 `Record`, `Attest` and `PostSigned` (through the Latests it reads) share this check: `pqtlsn_feeds_read::reading(terms,
 request, seat, now)`. Here `terms` is the topic's `(name, template_digest, query_index, query, max_skew_s)`. It returns
 `(seat_owner, kind, value, date, spki, commit_slot, requester)`, or the number of the check that failed. Any program
-may call it (the escrow, §5, makes its own checks).
+may call it (the escrow, `sol/escrow`, makes its own checks).
 
 | # | Check | Read from |
 |---|---|---|
 | R1 | `request` is owned by `BASE_PROGRAM` and is of a layout this build knows: `request::layout` (the current one, or one the base retired, so an answer from before a base upgrade stays a reading after it); its queries follow that layout's head | request account |
-| R2 | `STATE == FULFILLED` (every query matched, design R12) | `request::STATE` |
+| R2 | `STATE == FULFILLED` (every query matched) | `request::STATE` |
 | R3 | `digest::server_id(terms.name, request.SPKI_SHA256) == request.SERVER_ID` | |
 | R4 | `request.TEMPLATE == terms.template_digest` | |
 | R5 | `request.N_QUERIES > terms.query_index`, and the request's query bytes at `layout.query() + query_index × QUERY_STRIDE` equal `terms.query`, byte for byte | |
 | R6 | `request.SEAT == seat.address` | |
 | R7 | `seat` is owned by `BASE_PROGRAM`, of length `seat::LEN`, with `seat::MAGIC` (not the tombstone); `seat_owner = seat.OWNER` | seat account |
-| R8 | `request.REQUEST_SHAPE == SHAPE_JOINT` and `request.DISCLOSURE == DISCLOSE_FULL`. Topics refuse both tail shapes and facts (design R5). | request policy |
+| R8 | `request.REQUEST_SHAPE == SHAPE_JOINT` and `request.DISCLOSURE == DISCLOSE_FULL`. Topics refuse both tail shapes and facts. | request policy |
 | R9 | the value: `account::result(request, terms.query_index)` gives `kind` and `value`; `date = RESULT_DATE`, `date ≠ 0` | |
 | R10 | `now − date ≤ terms.max_skew_s`, and `date ≤ now + FUTURE_S` | Clock sysvar |
 
@@ -105,12 +109,12 @@ may call it (the escrow, §5, makes its own checks).
 whoever relies on the reading (§4, the Tally).
 
 Why the seat account is enough for R7: only its owner can create or close it, so no third party can list a seat in
-something it later closes (design R10). A closed seat leaves a tombstone, so a pinned address never names another key.
+something it later closes. A closed seat leaves a tombstone, so a pinned address never names another key.
 
 Why R10 bounds the future: a `Date` far ahead would block every honest reading on the same Latest until real time caught
 up, and would be paid as perfectly fresh.
 
-Either mode is accepted. Pool requests are joint by the base's rule (design §2.3).
+Either mode is accepted. Pool requests are joint by the base's rule.
 
 **Seat fees.** A seat's software refuses a request below its operator's `min_seat_fee` (`pqtlsn_mpc::chain::
 check_seat_fee`; 0, the default, serves any). A seat listed in a sponsorship whose operator leaves it at 0 can be drafted
@@ -119,7 +123,7 @@ for a refresh that pays it nothing.
 ### 0.2 Negatives, for consumers outside this program
 
 This program takes FULFILLED readings only. A consumer that wants "the server had no such value at this time" may use
-an UNANSWERED request only when `pqtlsn_sol_wire::account::negative` returns one (design R4):
+an UNANSWERED request only when `pqtlsn_sol_wire::account::negative` returns one:
 - `RESULT_DATE ≠ 0`;
 - `RESULT_CODE` is 48 (`TargetNotFound`), 46 (`TargetTypeMismatch`, which includes `null` where another type was asked)
   or 45 (`TargetNotScalar`);
@@ -302,10 +306,15 @@ Constraints at creation:
 A Tally compares bytes. It is for a value that is fixed once published, such as a settled result. It is not for a
 moving price: honest seats reading a moving value never agree.
 
-### 1.5 SourceKey and SignedValue: values a source signs itself (idea K)
+**What a Tally's k and q mean.** `q` colluding listed seats (each with a prover of its choice) make any value FINAL at
+once, whatever the others attest. `k` colluding seats make it FINAL if no listed seat attests another value within
+`window_slots` of their last attestation: a watcher with one honest listed seat turns that into CONTESTED, which then
+needs `q`. Since `2q > n`, two values cannot both reach `q`. A consumer that runs no watcher should require `k = q`.
+
+### 1.5 SourceKey and SignedValue: values a source signs itself
 
 One notarized fetch binds a source's keys to its domain. After that the source signs its own values, and the chain
-checks a signature. The fetch carries the root of a Merkle tree over 64 Jorts Everyday80 keys (design v4 §10 item 4),
+checks a signature. The fetch carries the root of a Merkle tree over 64 Jorts Everyday80 keys,
 so one fetch covers `64 × 1,024 = 65,536` signed values (`pqtlsn_feeds_read::k`).
 
 **The key tree.** Over keys `pk_0 .. pk_63` (each `jorts::PK_LEN` = 40 bytes, seed then root):
@@ -441,7 +450,7 @@ Effect per sponsorship: if `date ≤ paid_date[i]` this reading was paid already
 `paid_date[i] = date`, apply matured pending terms (§2.4), then pay the bounty (§3) from `vault` to `keeper_token`.
 The bounty goes to the request's `REQUESTER`, whoever sends the transaction.
 
-Why a reading may be recorded again (review F1): anyone may `Record` a FULFILLED request, with no sponsorship accounts.
+Why a reading may be recorded again: anyone may `Record` a FULFILLED request, with no sponsorship accounts.
 If that consumed the reading, a third party could record every keeper's reading first and leave its bounty unclaimable.
 The requester's own `Record` of the same request still claims it, once per sponsorship.
 
@@ -465,7 +474,7 @@ Effect:
 - transfer `amount` from `funder_token`;
 - `topic.ref_count += 1`.
 
-A listed seat that expires is dead (design R9). Its slot then never records again. A funder that wants other seats
+A listed seat that expires is dead. Its slot then never records again. A funder that wants other seats
 withdraws (with notice) and sponsors anew.
 
 ### 2.4 Tag 3, `TopUp`; tag 4, `SetTerms`
@@ -573,7 +582,7 @@ tombstone keeps the address from ever holding another account.
 VOID means "no value", and each consumer must define what VOID does for it. A consumer that runs no watcher should
 require `k = q`.
 
-### 2.8 Tag 14, `PostSigned` (idea K)
+### 2.8 Tag 14, `PostSigned`
 
 Accounts: `[payer s w, key_topic w, source_key w, signed w, system, latest × m]`, with `m` from 1 to 8.
 
@@ -638,6 +647,10 @@ S.banked[i]    = accrued − paid                           // the unpaid part s
 S.last_paid[i] = now
 transfer paid from the vault to keeper_token               // skipped if 0
 ```
+
+A funded bounty that grows with the time since the last value is Tellor's (Autopay's `rewardIncreasePerSecond`,
+capped by the feed's balance; TellorFlex's time-based reward). What is particular here is the clock per listed seat,
+with a capped carried balance, and the decay keyed to the server's own authenticated `Date`.
 
 What this gives (each is a test, §6):
 - **The cap.** Waiting past `cap / rate` earns nothing more.
@@ -786,11 +799,21 @@ With `distinct_seats`, only the newest fresh reading per seat is kept.
 Neither call returns a value without its date. **Source plurality** is the same calls with several topics in `pins`.
 The reader makes the topics commensurable (same unit, same field meaning).
 
-**What k means.** With key pins, a forged value needs k listed seats, each with any prover, or a stolen server key.
-With `name_only`, add: or one WebPKI-valid key for the name, held and recorded under for `min_key_age_s`. Per-key age
-stops a new key, not a patient one.
+**What k means.** Each forging seat works with a prover of its choice; "fresh" readings are those the reader passes and
+does not skip.
+- `agree`: k colluding pinned seats make the call return their value if the honest fresh readings do not also reach k
+  on one value; if they do, the call refuses `Ambiguous`. So k forge where fewer than k honest seats have a fresh
+  reading, and otherwise can only make the read refuse.
+- `median`: the lower median of all counted readings. A forger moves it anywhere with a majority of them: two of
+  three, three of four to raise it, two of four to lower it. `max_spread` turns any spread into a refusal.
+- A stolen server key forges with no seat, under either call.
+- With `name_only`, add one WebPKI-valid key for the name, held and recorded under for `min_key_age_s`. Per-key age
+  stops a new key, not a patient one.
 
-**`signed`: reading a SignedValue (idea K).**
+A value that changes between fetches makes honest seats disagree: `agree` and a Tally are for values fixed once
+published; `median` is for numbers that move.
+
+**`signed`: reading a SignedValue.**
 1. `agree` over the key topic's Latests, under the reader's k, seat pins and key pins, gives the root. **Any fresh
    Latest carrying another root refuses (`KeyDisagree`).** A disagreement fails closed, which is how a revocation
    lands.
@@ -811,144 +834,16 @@ stops a new key, not a patient one.
 "Distinct hosts" is URL-host distinctness. Two front ends of one provider are one failure domain, and the operator's
 choice of endpoints is part of what it trusts. `pqtlsn-sol feeds read --rpc URL,URL ...` is a reader built on it.
 
-## 5. The example escrow `pqtlsn-escrow-example`
+## 5. The escrow
 
-A separate, immutable program. It holds two parties' stakes, in DREGG only, and settles them on readings of a topic. It
-is an example of the evidence ladder, not a product. Its documentation says that:
-- it is for a value fixed once, read after `not_before`;
-- it is unsuitable where a stake exceeds what the DREGG pool absorbs;
-- its client refuses topics whose value is the DREGG price.
-
-A party's seat must be software that party runs, from its own origin. A browser-tab seat whose page the opponent serves
-is the opponent's seat.
-
-### 5.1 Account `Bet`
-
-The PDA is `["bet", party_a, party_b, id u64]`. The vault is the PDA `["bvault", bet]` (Token-2022, the mint, authority =
-the bet). The length is 800.
-
-| Offset | Bytes | Field |
-|---|---|---|
-| 0 | 8 | magic `PQXBET01` |
-| 8 | 1 | bump |
-| 9 | 1 | vault bump |
-| 10 | 1 | `state`: 0 PROPOSED, 1 ACTIVE, 2 WINDOW, 3 SETTLED, 4 REFUNDED |
-| 11 | 1 | `rule`: 1 GE, 2 GT, 3 LE, 4 LT (decimal compare with the strike); 5 EQ (bytes equal the strike). True favours A. |
-| 12 | 1 | `q` (1..=`n_neutral`) |
-| 13 | 1 | `n_neutral` (1..=8) |
-| 14 | 1 | `n_keys` (0..=4; ≥ 1 unless `name_only`) |
-| 15 | 1 | `name_only` |
-| 16 | 1 | `strike_kind` |
-| 17 | 1 | `strike_len` |
-| 18 | 2 | `for_a`: bitmap over seat indices of evidence favouring A |
-| 20 | 2 | `for_b`: the same for B |
-| 22 | 2 | reserved |
-| 24 | 32 | `topic` (the Topic's address, for display) |
-| 56 | 32 | `party_a` |
-| 88 | 32 | `party_b` |
-| 120 | 8 | `id` |
-| 128 | 8 | `stake_a` |
-| 136 | 8 | `stake_b` |
-| 144 | 8 | `not_before` (unix; the reading's `Date` must be at least this) |
-| 152 | 8 | `accept_deadline_slot` |
-| 160 | 8 | `window_slots` |
-| 168 | 8 | `expiry_slot` |
-| 176 | 8 | `window_end_slot` |
-| 184 | 128 | `strike` |
-| 312 | 32 | `topic_id`: the topic's terms, as in §1.1 |
-| 344 | 32 | `seat_a`: A's own seat (index 0) |
-| 376 | 32 | `seat_b`: B's own seat (index 1) |
-| 408 | 256 | `neutral[8]` (indices 2..9) |
-| 664 | 128 | `keys[4]`: SPKI hashes |
-| 792 | 8 | reserved |
-
-**Seat indices.** 0 is `seat_a`, 1 is `seat_b`, and 2 to 9 are the neutral seats. Evidence is one bit per (seat, side).
-At most 20 bits can ever be set, and no evidence can crowd out another.
-
-### 5.2 Instructions
-
-- **Tag 0, `Propose`.**
-  - Accounts: `[party_a s w, bet w, vault w, seat_a, seat_b, neutral × n, a_token w, mint, token_program, system]`.
-  - Data: every term above, plus the topic's terms `(name, template_digest, query_index, query, max_skew_s)` and the
-    topic's address.
-  - Checks:
-    - the topic address is the feeds PDA of `topic_id` computed from those terms;
-    - `rule` is valid for `strike_kind`;
-    - `seat_a` passes R7 with owner `party_a`, and `seat_b` passes R7 with owner `party_b`;
-    - the neutral seats pass R7, are distinct, and are distinct from `seat_a` and `seat_b`;
-    - `1 ≤ q ≤ n_neutral` (design R3: at least one neutral seat);
-    - the key terms as for a Tally;
-    - `expiry_slot > accept_deadline_slot + window_slots`.
-  - Effect: deposit `stake_a`; PROPOSED.
-- **Tag 1, `Accept`.**
-  - Accounts: `[party_b s, bet w, vault w, b_token w, mint, token_program]`.
-  - Checks: PROPOSED, `slot ≤ accept_deadline_slot`.
-  - Effect: deposit `stake_b`; ACTIVE.
-  - B's signature here is its signature on every term, including its own seat, the neutral list, `q` and the keys.
-- **Tag 2, `CancelUnaccepted`.**
-  - Accounts: `[payer s, bet w, vault w, a_token w, mint, token_program, party_a w]`. Permissionless.
-  - Checks: PROPOSED, `slot > accept_deadline_slot`.
-  - Effect: refund A; close, rent to `party_a`.
-- **Tag 3, `Submit`.**
-  - Accounts: `[payer s, bet w, request, seat]`. Anyone may submit.
-  - Data: the topic's terms. The escrow recomputes `topic_id` and requires it to equal `bet.topic_id`. **The Bet keeps
-    its topic:** closing the Topic account cannot stop evidence.
-  - Checks:
-    1. ACTIVE or WINDOW.
-    2. `slot + window_slots ≤ expiry_slot`, so every window closes by expiry.
-    3. `reading(terms, request, seat)` succeeds (feeds §0.1, the library function).
-    4. `date ≥ not_before`.
-    5. Unless `name_only`: `spki ∈ keys`.
-    6. `seat` is one of the Bet's seats, at index `j`.
-  - Side: the value's side under `rule`. Decimal values compare exactly: both are parsed as in `median` at scale 18,
-    and anything that does not parse is refused.
-  - Refused: evidence for A from `seat_a` (index 0), and evidence for B from `seat_b` (index 1). A party's own seat
-    vouching for it is worth nothing.
-  - Effect:
-    - if the bit `j` of the side's bitmap is already set, refuse (nothing new);
-    - else set it;
-    - on the first bit: WINDOW, `window_end_slot = slot + window_slots`;
-    - on a later bit: `window_end_slot = max(window_end_slot, slot + window_slots)`;
-    - log the request address.
-- **Tag 4, `Concede`.**
-  - Accounts: `[loser s, bet w, vault w, winner_token w, mint, token_program]`.
-  - Checks: ACTIVE or WINDOW; the signer is A or B.
-  - Effect: pay both stakes to the other party; SETTLED.
-- **Tag 5, `Settle`.**
-  - Accounts: `[payer s, bet w, vault w, a_token w, b_token w, mint, token_program]`.
-  - Checks: WINDOW and `slot > window_end_slot`, or ACTIVE and `slot > expiry_slot`.
-  - Effect: apply the table below.
-- **Tag 6, `Close`.**
-  - Accounts: `[payer s, bet w, vault w, party_a w, mint, token_program]`. Permissionless.
-  - Checks: SETTLED or REFUNDED, and the vault empty.
-  - Effect: rent to `party_a`.
-
-### 5.3 Settlement table
-
-`O(A)` means `seat_b` (B's own seat) favours A: bit 1 of `for_a`. `O(B)` means `seat_a` favours B: bit 0 of `for_b`.
-`N(X)` is the number of neutral bits (indices 2..9) in X's bitmap.
-
-| # | Evidence when `Settle` runs | Outcome |
-|---|---|---|
-| 0 | `Concede` came first | the winner has both stakes |
-| 1 | `O(X)` and not `O(Y)` | X gets both stakes, whatever the neutral bits (the opponent's own seat outranks the neutral seats) |
-| 2 | `O(A)` and `O(B)` | refund each its stake (contested) |
-| 3 | neither `O`; `N(X) ≥ q` and `N(Y) = 0` | X gets both stakes |
-| 4 | neither `O`; `N(A) > 0` and `N(B) > 0` | refund (contested) |
-| 5 | neither `O`; `0 < N(X) < q`, `N(Y) = 0` | refund |
-| 6 | no evidence, `slot > expiry_slot` | refund |
-
-No row takes anything from a seat, or from anyone but the two parties, and only under terms both signed.
-
-A loser that refuses to run its own seat leaves no `O` evidence against itself, and the bet is then decided by the
-neutral seats.
+Specified here first and built as `sol/escrow`: [`ESCROW.md`](ESCROW.md).
 
 ## 6. Tests
 
 The program is built for LiteSVM against the base id `[0x9d; 32]` and genesis `[7; 32]` (the header of
 `sol/client/tests/feeds.rs` has the command; the `.so` goes to `sol/target/deploy/litesvm`). The base's request and
-seat accounts are written byte for byte as `pqtlsn_sol_wire::account` lays them out, owned by the base id: the feeds
-program only reads them. `e2e.rs` records a request the base program itself fulfilled.
+seat accounts are written byte for byte as `pqtlsn_sol_wire::account` lays them out, owned by the base id. `e2e.rs`
+records a request the base program itself fulfilled.
 
 ```sh
 cd sol
@@ -958,79 +853,26 @@ cargo test -p pqtlsn-sol-client --test feeds   # the program (18)
 cargo test -p pqtlsn-sol-client --test e2e a_fulfilled_request_is_a_feeds_reading
 ```
 
-1. `Record` accepts a FULFILLED one-seat joint request and refuses each check of §0.1 alone
-   (`feeds_record_takes_a_reading_and_refuses_each_check_alone`):
-   another program and a request magic no build knows (R1; a retired layout is still read:
-   `a_request_of_a_retired_layout_is_still_a_reading`); UNANSWERED and RELEASED (R2); another server name (R3); another
-   template (R4); another query, and the query at another index (R5); another seat's request (R6); a closed seat's
-   tombstone and a seat of another program (R7); a proved tail, a prover-held tail and a fact (R8); `Date = 0` (R9);
-   `Date` older than `max_skew_s` and more than `FUTURE_S` ahead (R10); an equal or older `Date` (`NotNewer`). A query
-   at index 1 of a two-query request records for a topic of index 1.
-2. Key history (`feeds_the_key_history_keeps_runs_on_the_chain_clock`): readings alternating between two keys leave
-   each key's `first_unix` unchanged; a key unseen for `RUN_GAP_S` starts a new run; a fifth key replaces the least
-   recently seen; a reading whose server `Date` is back-dated by `max_skew_s` does not age its key.
-3. The bounty:
-   - (a) a lone keeper at `cap / rate` and at twice that is paid exactly `cap`
-     (`feeds_the_bounty_is_the_cap_after_cap_over_rate_and_never_more`);
-   - (b) a reading of age `(max_skew + 60) / 2` is paid half, and the next fresh reading one second later the other
-     half and that second's accrual (`feeds_a_stale_reading_is_paid_less_and_the_rest_stays_banked`);
-   - (c) over a long run of random record times, ages and terms changes the program pays exactly what the model
-     pays, and in total at most `rate × T + cap` at the highest terms in force
-     (`feeds_the_program_pays_what_the_bounty_model_pays_over_a_random_run`, and the library's
-     `total_paid_never_exceeds_rate_times_time_plus_cap`);
-   - (d) a front-runner who sends another keeper's request cannot name its own account; the requester is paid
-     (`feeds_a_front_runner_who_sends_anothers_request_pays_the_requester`);
-   - (d') a third party who records the keeper's reading first with no sponsorships does not consume its bounty: the
-     keeper's Record of the same request is paid, once; the same reading again pays nothing; another request of the same
-     `Date` is refused (`feeds_a_reading_recorded_without_sponsorships_still_pays_its_requester_once`);
-   - (e) with banked accrual 1,000 at rate 10, a noticed cut keeps it as an amount (trimmed by a lower cap), and a
-     raise does not multiply it (`feeds_terms_changes_keep_the_accrual_and_cuts_wait_for_notice`);
-   - several sponsorships add up; the same sponsorship twice, an unlisted seat and another topic's sponsorship are
-     refused; `Sponsor` refuses duplicate seats, zero terms and an account that is not a live seat
-     (`feeds_several_sponsorships_add_up_and_only_listed_seats_are_paid`).
-4. `SetTerms`: a cut does not apply before `NOTICE_S`, a raise applies at once, only the funder sets terms. `Withdraw`
-   before `NOTICE_S` is refused; the vault pays meanwhile; a sponsorship with a balance does not close; anyone closes
-   an empty one, the rent to the funder (`feeds_withdrawal_waits_for_notice_and_the_sponsorship_closes_empty`).
-5. Tally:
-   - k readings and no contradiction give FINAL only a full window after the last attestation; at q, FINAL at once
-     (`feeds_a_tally_proposes_at_k_and_finalizes_a_full_window_after_the_last_attestation`);
-   - one contradiction gives CONTESTED, which waiting never finalizes, then FINAL at q
-     (`feeds_a_contradiction_contests_and_q_settles_it`);
-   - a window below `MIN_WINDOW_SLOTS`, `2q ≤ n`, `k > q` and no key without `name_only` are refused at creation; the
-     same seat twice, an unpinned key and an unlisted seat are refused; eight distinct values are all recorded; VOID
-     at expiry; `name_only` takes any key; a reading before `not_before` is refused
-     (`feeds_tally_refusals_void_and_eight_values`);
-   - after `CloseTally` the address holds the tombstone, the same terms are refused and other terms land at another
-     address (`feeds_a_closed_tally_leaves_a_tombstone_and_its_terms_are_never_reused`).
-6. `PostSigned` (`feeds_a_source_signs_its_own_values_under_keys_the_seats_notarized`,
-   `feeds_post_signed_refuses_latests_that_do_not_vouch_alike_and_non_key_topics`):
-   - a correct Jorts signature with one Latest passes; with three Latests from distinct seats, all three are recorded;
-     the reader's `signed` accepts the value under its pins;
-   - refused: a reused leaf; an equal or older timestamp; a timestamp more than `FUTURE_S` ahead; a signature made
-     with another genesis in the message; a key at another position than the Latests' root; Latests under two server
-     keys; a Latest carrying another root; the same Latest twice; a topic whose template is not at
-     `/.well-known/pqtlsn-key`; a stale Latest.
-7. The reader library (`sol/feeds/read`):
-   - `agree` with k = 2 over three accounts (two equal, one different) returns the pair and the older date; with two
-     pairs it refuses `Ambiguous`;
-   - an account at a non-PDA address, of another owner, twice, or of an unpinned seat is refused;
-   - by default a reading under an unpinned key is skipped; so is a reading older than `max_age_s` or more than
-     `FUTURE_S` ahead;
-   - with `name_only`, a young key is skipped, an old one counts, and `refuse_concurrent_keys` refuses two recent
-     keys but not a key last seen before `max_age_s`;
-   - `distinct_seats` counts a seat's newest reading only.
-
-   `median`:
-   - `0.0421`, `0.0423` and `0.05` at scale 6 give 42,300 (the middle one); a `max_spread` of 7,000 refuses `Spread` (they span 7,900), 7,900 does not;
-   - two valid numbers and one malformed reading at k = 2 return the lower of the two (42,100);
-   - `1e3` alone at k = 1 is `TooFew`.
-8. The fetcher: two endpoints that disagree on one byte give no account; one endpoint, two on one host, or one of
-   another cluster are refused.
-9. `Topic`: created once at its terms, showing its question; a skew of 60 or above 86,400, an invalid query, a query
-   index past `MAX_QUERIES`, and a template not under its digest are refused. `CloseLatest` waits `RETENTION_S` and
-   pays only the recorded payer; `CloseTopic` waits for both counts to reach 0
-   (`feeds_latests_and_topics_close_only_when_unused_and_pay_their_payer`).
-10. The escrow: §5 and `docs/ESCROW.md`.
+What they cover, by test name in `sol/client/tests/feeds.rs` unless noted:
+- the reading rule, each check of §0.1 refused alone, and a retired request layout still read
+  (`feeds_record_takes_a_reading_and_refuses_each_check_alone`, `a_request_of_a_retired_layout_is_still_a_reading`);
+- the key history's runs on the chain clock (`feeds_the_key_history_keeps_runs_on_the_chain_clock`);
+- the bounty: the cap, partial pay for a stale reading with the rest banked, the program equal to the model over a
+  random run and never above `rate × T + cap` (also the library's `total_paid_never_exceeds_rate_times_time_plus_cap`),
+  the requester paid whoever sends `Record`, a reading recorded without sponsorships still paying its requester once,
+  terms changes, several sponsorships (`feeds_the_bounty_*`, `feeds_a_stale_reading_*`,
+  `feeds_the_program_pays_what_the_bounty_model_pays_over_a_random_run`, `feeds_a_front_runner_*`,
+  `feeds_a_reading_recorded_without_sponsorships_*`, `feeds_terms_changes_*`, `feeds_several_sponsorships_*`);
+- notice on cuts and withdrawals, and closes (`feeds_withdrawal_waits_for_notice_and_the_sponsorship_closes_empty`,
+  `feeds_latests_and_topics_close_only_when_unused_and_pay_their_payer`);
+- the Tally: FINAL a full window after the last attestation at k and at once at q, CONTESTED until q, every creation
+  and attestation refusal, VOID, the tombstone (`feeds_a_tally_*`, `feeds_a_contradiction_contests_and_q_settles_it`,
+  `feeds_tally_refusals_void_and_eight_values`, `feeds_a_closed_tally_*`);
+- `PostSigned` and every refusal of it (`feeds_a_source_signs_its_own_values_under_keys_the_seats_notarized`,
+  `feeds_post_signed_refuses_latests_that_do_not_vouch_alike_and_non_key_topics`);
+- the reader library (`sol/feeds/read/src/read.rs`): `agree`'s `Ambiguous` and `TooFew`, pins, ages, `name_only`,
+  `distinct_seats`, `median` with `max_spread` and malformed readings;
+- the fetcher (`sol/feeds/fetch`): disagreeing endpoints, too few, one host twice, another cluster.
 
 ## 7. Costs at 2026-12-09 prices
 
@@ -1049,10 +891,22 @@ overhead (`solana rent 165` = 754,475 lamports).
 **Per refresh of one seat.** One base request, about $0.226 in all. That is mostly the 300-DREGG seat fee and the
 builders' 15 DREGG on it; `Record` ($0.0003) is included.
 
-**Per signed value (idea K).**
+**Per signed value.**
 - the first value of a label pays the SignedValue's rent once ($0.12), and the first value under a key tree pays the
   SourceKey's ($1.33);
 - each later value is one transaction ($0.0003 plus fees), about 78k CU, mostly the Jorts check;
 - each tree gives 65,536 values (64 keys of 1,024 leaves), after which the source publishes a new root and keepers
   notarize it (one refresh per seat, $0.226 each). A source posting every minute refreshes its root about every 45
   days.
+
+## 8. Prior work
+
+- Readers combining independent one-notary sessions: TLSNotary recommends requiring attestations from several
+  notaries (2023, and its post of 2026-06-17); ACTS (NDSS 2026, ePrint 2026/755) uses several notaries with separate
+  signatures; Opacity's "proof by committee" collects proofs from several nodes; RedStone's consumers choose their
+  signers and threshold (`RedstoneConsumerBase`).
+- The time-rising, funded update bounty: Tellor Autopay and TellorFlex (§3).
+- The consumer-pulled latest value: Pyth's pull updates.
+
+What is ours: the per-seat accrual clock, the decay on the server's `Date`, and the reader's own choice of seats,
+server keys and k over readings the chain decrypted and checked itself.

@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; connect-src http://127.0.0.1:* http://localhost:* http://[::1]:*; style-src '@STYLE_HASH@'; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<title>sol-pqtlsn: drive your prover</title>
+<style>
+  body { font: 14px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; margin: 2em; max-width: 72em; }
+  h1 { font-size: 1.2em; }
+  label { display: block; margin-top: .6em; }
+  input, textarea, select { width: 100%; font: inherit; box-sizing: border-box; }
+  input[type=checkbox] { width: auto; }
+  pre { background: #f4f4f4; padding: .5em; white-space: pre-wrap; word-break: break-all; max-height: 30em; overflow: auto; }
+  .warn { color: #a00; font-weight: bold; }
+  .hash { word-break: break-all; }
+  .hidden { display: none; }
+</style>
+</head>
+<body>
+<h1>sol-pqtlsn: drive your prover</h1>
+<p>A browser cannot be the prover. This page drives the native one on your machine through
+<code>pqtlsn bridge</code>, which prints a link to this page with its loopback address and a fresh token
+in the fragment (<code>#bridge=127.0.0.1:&lt;port&gt;&amp;token=&lt;hex&gt;</code>; a fragment is never
+sent to any server). The bridge fixes, out of this page's reach, the key that pays, the RPC endpoints, the
+program, the most a request may offer its seat and how many requests it will make. Each job is one
+<code>pqtlsn prove</code> run: it creates a request on-chain naming one seat, runs the session with that
+seat, and settles. See <a href="https://github.com/emberian/pqtlsn/blob/main/docs/RUNNING_A_PROVER.md">docs/RUNNING_A_PROVER.md</a>.</p>
+<p class="warn">A demo on Solana devnet, research code, not audited. The whole HTTP response becomes public
+on-chain when the seat releases: never ask for a response carrying anything you would not publish.</p>
+<p>An answer is as trustworthy as the seat that signed it.</p>
+<p><a href="../">the seat page</a> · <a href="../explorer/">the explorer</a> · <a href="../../">pqtlsn</a></p>
+<div id="status">starting</div>
+<div id="bridge" class="hidden">
+<h2>Your bridge</h2>
+<pre id="hello"></pre>
+<h2>A request</h2>
+<label for="url">URL (https only; its host must resolve to public addresses)<input id="url" value="https://api.kraken.com/0/public/Time"></label>
+<label for="headers">Headers, one <code>Name: value</code> a line (sent as you write them; the bridge adds none)<textarea id="headers" rows="2"></textarea></label>
+<label for="redact">Headers whose values stay private (names, comma-separated; the seat never sees them)<input id="redact"></label>
+<label for="pointer">JSON pointer of the value<input id="pointer" value="/result/unixtime"></label>
+<label for="type">Its type<select id="type"><option>number</option><option>string</option><option>bool</option><option>raw</option></select></label>
+<label for="seat">The seat account (base58): the one seat that runs the session and releases the key<input id="seat"></label>
+<label for="reach">How the prover reaches it<select id="reach"><option value="direct">a seat in a browser tab (WebRTC Direct to this machine)</option><option value="tcp">a seat daemon at a TCP address</option></select></label>
+<label for="seat-tcp" id="seat-tcp-label" class="hidden">The seat daemon's address (host:port; it must resolve to public addresses)<input id="seat-tcp"></label>
+<label for="seat-fee">Seat fee (DREGG base units; at most this bridge's cap)<input id="seat-fee" value="300000000"></label>
+<label for="deadline">Deadline, in slots from now (empty: the client's default)<input id="deadline"></label>
+<label for="seat-token">The seat owner's DREGG account to pay at settlement (empty: the owner's associated account)<input id="seat-token"></label>
+<label><input type="checkbox" id="public"> I understand that the whole response becomes public on-chain.</label>
+<p><button id="go" type="button">Create the request and prove it</button></p>
+</div>
+<div id="job" class="hidden">
+<h2>Job <span id="job-id"></span>: <span id="job-state"></span></h2>
+<div id="registration" class="hidden">
+<p>The seat in a browser tab dials this prover with this registration (a secret: it admits the seat). Give it
+to the seat's holder, or open the seat page with it if the seat is yours:</p>
+<pre id="registration-hex"></pre>
+<p><a id="seat-link" target="_blank" rel="noopener noreferrer">open the seat page with this registration</a></p>
+</div>
+<pre id="job-log"></pre>
+<pre id="job-result"></pre>
+</div>
+<script src="prove.js" integrity="@PROVE_SRI@" crossorigin="anonymous"></script>
+</body>
+</html>

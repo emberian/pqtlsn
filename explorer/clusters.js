@@ -13,9 +13,9 @@ export const CLUSTERS = {
       sol: "6XuB9BsdVnwpGC8d8RdfE9yJ5n3ersiJExCHZDhQd55u",
       consumer: "3NENL8B1EwVevvpdJGESUwJYZEfZytBRSSVK2XEcxFjD",
       sentry: "6hQPZnJFR1kEtsKP57nxz5eFpiqvJ19TA1JNANKz4rit",
-      escrow: null,
-      lockfile: null,
-      feeds: null,
+      escrow: "7kn99Z3T6fQPWWtHrc764MpGcQ8Frce3HHa2VMDVXmwg",
+      lockfile: "APbAFZgjaBEi3phcrotKVZKiztaJUziCK1BqxGih6XtQ",
+      feeds: "48JNUzSmeY94QRw5Sm8eXCjJfUiToLcXTRG1XNCwZ8gL",
     },
   },
   localnet: {

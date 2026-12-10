@@ -1,6 +1,12 @@
 # A lockfile attestation: a program's crates.io dependencies, checked against the registry
 
-**Status: an example, run on a local validator only (2026-12-10). Nothing is deployed to a public cluster.**
+**Status (2026-12-10): an example program of sol-pqtlsn. On `main`, with LiteSVM tests; run end to end on a local
+validator; deployed on devnet (upgradeable, program id not stable, built from `3adde9d`, `sol/DEVNET.md`), where an
+attestation of a 12-entry lockfile was filled by a keeper and then flagged (a yank and an advisory). Not on
+mainnet.**
+
+The program is built on the registry sentry and sol-pqtlsn, a separate project built on the pqtlsn notary; the
+notary has no part in anything below.
 
 `sol/lockfile` (crate `pqtlsn-lockfile-attestation`) is a Solana program that attests, for a deployed program,
 that the crates.io entries of a `Cargo.lock` are what crates.io serves. It builds on the registry sentry
@@ -28,7 +34,13 @@ at commit C"). The two join through the lockfile:
 - `verify --lockfile` recomputes D from the file the reader holds and finds an attestation carrying it.
 
 Each reading is only as good as its seat and the prover it worked with ([`REGISTRY_SENTRY.md`](REGISTRY_SENTRY.md)
-"What it claims"). With `quorum` k, a false entry needs k corrupt accepted seats.
+"What it claims"). With `quorum` k, a false entry needs k corrupt accepted seats, and no honest accepted seat's
+reading counted for that entry first (one would make the attestation FAILED). One corrupt accepted seat can make it
+FAILED.
+
+`COMPLETE` inherits the sentry's blind spot. A version deleted and republished before its first reading is read
+with the new checksum; a lockfile written before the republication then disagrees and the attestation is FAILED,
+which is correct but does not say why (`REPUBLISHED` in [`REGISTRY_SENTRY.md`](REGISTRY_SENTRY.md)).
 
 ### Which dependencies are attested
 
@@ -429,3 +441,15 @@ seat fee back.
 Every later attestation of a program that shares those crate versions is free for the readings already recorded.
 They are counted while POSTING, and only the readings still missing are deposited for. A lockfile whose versions
 were all read before (the second run above) costs the payer only its own transactions and the rent it gets back.
+
+## Prior work
+
+- Solana verified builds ([`solana-verifiable-build`](https://github.com/solana-foundation/solana-verifiable-build))
+  make the build claim this attestation defers to: the deployed executable was built from a repository at a commit.
+- SLSA provenance's `resolvedDependencies` ([v1.0](https://slsa.dev/spec/v1.0/provenance)) is the established form of
+  a dependency list with digests; there the builder signs it.
+- cargo-vet keys its audits by version without a checksum, so a republished version inherits an old audit; an
+  attestation keys each entry by (crate, version, checksum).
+
+What is ours: each entry backed by a quorum of chain-checked registry readings, keyed to a deployed program, with a
+bounty per missing reading paid to the reading's requester.

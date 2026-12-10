@@ -812,7 +812,8 @@ fn consumer_close(a: &Args) -> Res<()> {
 }
 
 /// Account files for `solana-test-validator --account ADDR FILE`: a DREGG-shaped mint at the mainnet
-/// mint address (never on mainnet itself) and two token accounts of `--owner`.
+/// mint address (never on mainnet itself), a token account of `--owner`, the builders' account, and
+/// with `--prover ADDR` that key's associated DREGG account (a pool prover's, for its bonds).
 fn local_accounts(a: &Args) -> Res<()> {
     use base64::Engine;
     let out = PathBuf::from(a.get("out")?);
@@ -842,6 +843,12 @@ fn local_accounts(a: &Args) -> Res<()> {
     // The builders' account the program's build names (`SOL_PQTLSN_BUILDER`), which a request needs.
     let builders = pqtlsn_sol_client::builder_token();
     write("builders.json", &builders, token::associated_account(&mint, &pqtlsn_sol_client::builder_owner(), 0))?;
+    // A pool prover's associated account, which a checked request's claim posts its bond from.
+    if a.has("prover") {
+        let prover = a.addr("prover")?;
+        let ata = pqtlsn_sol_client::associated_token(&prover, &mint);
+        write("prover_token.json", &ata, token::associated_account(&mint, &prover, 500_000_000_000))?;
+    }
     Ok(())
 }
 

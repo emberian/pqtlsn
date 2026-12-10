@@ -94,6 +94,8 @@ export class Layouts {
     this.L = L;
     this.tagName = Object.fromEntries(Object.entries(L.tags).map(([n, t]) => [t, n]));
     this.stateName = Object.fromEntries(Object.entries(L.states).map(([n, v]) => [v, n]));
+    // Retired CreateRequest tags still in the ledger: the current fields less those each predates.
+    this.createRetired = new Map((L.create_request_retired || []).map((r) => [r.tag, r.without]));
   }
 
   /** `{ field: value }` of a fixed table: integers for u8..u64 (u64 as BigInt), bytes otherwise. */
@@ -211,13 +213,21 @@ export class Layouts {
     return this.fields("statement_h_c", b);
   }
 
-  /** `CREATE_REQUEST` data (with its tag), its variable fields placed by their lengths. */
-  createRequest(d) {
+  /** `CREATE_REQUEST` data (with its tag), its variable fields placed by their lengths. A retired
+   *  tag's data lacks the fixed fields `without` (layouts.json `create_request_retired`): the
+   *  fields after one sit that much earlier. */
+  createRequest(d, without = []) {
     const t = this.L.create_request_data;
     const lens = {};
     const out = {};
+    let gone = 0;
     for (const f of t.fields) {
-      const at = f.at + f.after.reduce((s, v) => s + lens[v], 0);
+      if (without.includes(f.name)) {
+        if (typeof f.len !== "number" || f.after.length) throw new Error(`CREATE_REQUEST: a retired tag cannot lack ${f.name}`);
+        gone += f.len;
+        continue;
+      }
+      const at = f.at - gone + f.after.reduce((s, v) => s + lens[v], 0);
       const len = typeof f.len === "number" ? f.len : f.len === "rest" ? d.length - at : lens[f.len];
       if (at + len > d.length) throw new Error(`CREATE_REQUEST: ${f.name} runs past the data`);
       const v = d.subarray(at, at + len);
@@ -255,7 +265,9 @@ export class Layouts {
         return { name, ...c };
       }
       case "OPEN": return { name, budget: d.length >= 5 ? u(d, 1, 4) : null };
-      case undefined: return { name: `tag ${tag} (not in these layouts: retired or newer)` };
+      case undefined:
+        if (this.createRetired.has(tag)) return { name: "CREATE_REQUEST", retiredTag: tag, ...this.createRequestNamed(d, this.createRetired.get(tag)) };
+        return { name: `tag ${tag} (not in these layouts: retired or newer)` };
       default: return { name };
     }
   }
@@ -267,8 +279,8 @@ export class Layouts {
     return Object.fromEntries(list.map((a, i) => [a.split(" ")[0], addresses[i]]).filter(([, a]) => a));
   }
 
-  createRequestNamed(d) {
-    const c = this.createRequest(d);
+  createRequestNamed(d, without = []) {
+    const c = this.createRequest(d, without);
     // The generator names the variable fields as LAYOUTS.md prints them.
     return {
       nonce: c.nonce, prover_fee: c.prover_fee, seat_fee: c.seat_fee, deadline_slot: c.deadline_slot,

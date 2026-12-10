@@ -1,5 +1,9 @@
 # Running a prover
 
+This page is about sol-pqtlsn, the Solana program built on the pqtlsn notary: a prover here answers a
+request account on-chain. Notarizing an exchange off-chain, with no chain involved, is `pqtlsn notarize-2pc`
+or `pqtlsn notarize-quorum` (README).
+
 A browser cannot be the prover: the prover holds the TCP connection to the server and the private bytes of
 the request, and runs the heavy half of the computation. It ships as two programs, `pqtlsn` and `pqtlsn-sol`
 (the Solana client), from the release builds ([`RELEASES.md`](RELEASES.md)); keep them in one directory, as
@@ -89,9 +93,13 @@ pqtlsn bridge --rpc https://rpc.example.org --program <id> --keypair me.json --t
   --max-seat-fee 300000000 --max-requests 5 [--direct-bind 0.0.0.0:47920]
 ```
 
-It prints a link to the page with the bridge's address and a fresh token in its fragment
-(`#bridge=127.0.0.1:<port>&token=<hex>`; a fragment is never sent to any server). Open that link; the page
-then starts jobs on this machine and shows their progress. The full statement of what a page can and cannot
+It prints a link to the page, <https://emberian.github.io/pqtlsn/sol/prove/> (`seat/prove/`; `--page` names
+another copy, such as one you serve yourself from the commit you checked, `docs/PAGE.md`), with the bridge's
+address and a fresh token in its fragment (`#bridge=127.0.0.1:<port>&token=<hex>`; a fragment is never sent
+to any server, and the page takes it off the address bar once read). Open that link; the page shows what the
+bridge is fixed to, starts one job at a time on this machine and shows its log and result. For a seat in a
+browser tab (`--direct-bind`), the job's registration is shown with a link to the seat page carrying it. The
+page sends nothing to a bridge that is not at a loopback address. The full statement of what a page can and cannot
 make the bridge do is at the top of `crates/pqtlsn-cli/src/bridge.rs`. In short:
 
 - It binds loopback only. Every request needs the token, a `Host` of `127.0.0.1:<port>` (which defeats DNS
@@ -122,7 +130,7 @@ instruction), answers it with `pqtlsn prove --request`, and repeats. Configurati
 ```json
 { "rpc": ["https://rpc-a.example.org", "https://rpc-b.example.net"], "program": "<program id>",
   "keypair": "/var/lib/pqtlsn-prover/prover.json",
-  "min_prover_fee": 1000000000, "min_prover_fee_on_match": 1500000000, "servers": ["api.kraken.com"],
+  "min_prover_fee": 1000000000, "min_prover_fee_on_match": 1500000000, "max_bond": 0, "servers": ["api.kraken.com"],
   "seats": { "<seat account>": "seat.example.org:47910", "<another seat>": "direct" },
   "direct": { "bind": "0.0.0.0:47920", "public": null, "cert": "/var/lib/pqtlsn-prover/direct.cert" },
   "poll_s": 10, "timeout_s": 300, "retry_s": 60, "max_attempts": 3, "forget_s": 3600,
@@ -134,7 +142,11 @@ this prover or none, offers at least `min_prover_fee` (or `min_prover_fee_on_mat
 when every query matched: the prover then carries the server's errors), asks a server in `servers` (`null` for any) whose name resolves to public addresses
 only (the requester chose it; `prove --public-server` then dials the addresses checked, never the name
 again), has a template that is exactly the
-plain GET of its URL, and names a seat in `seats`. The listing comes from the first RPC endpoint and only
+plain GET of its URL, and names a seat in `seats`. A request that demands the response check (`CHECK`,
+DESIGN.md §6) is served only if its bond (its seat fee and the builders' share on it) is at most `max_bond`
+(default 0: none is served). The claim posts the bond from the keypair's associated DREGG account, the session
+runs the check the request demands, and the prover commits only what its commit rule admits; the bond comes back
+on every outcome but FAULTED, which only a commitment the check refused reaches. The listing comes from the first RPC endpoint and only
 says where to look; every request is read back through all the endpoints, which must agree, before the
 daemon claims it. A request it failed on (its `prove` failed, or another prover won the claim) is tried again
 after `retry_s`, at most `max_attempts` times for its own failures, and forgotten `forget_s` after the last

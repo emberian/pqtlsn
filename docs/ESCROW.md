@@ -1,0 +1,180 @@
+# The two-sided escrow (`sol/escrow`)
+
+**Status (2026-12-10): an example program of sol-pqtlsn. On `main`, with LiteSVM tests; run end to end on a local
+validator and on devnet (deployed upgradeable from `3adde9d`, program id not stable, `sol/DEVNET.md`: one bet settled
+to A through B's seat in a browser tab). Not on mainnet.** It is built on sol-pqtlsn, a separate project built on
+the pqtlsn notary; the notary has no part in anything below.
+
+Two named parties stake DREGG on a value a web server returns. One of them proves the value
+(`pqtlsn prove`, or `pqtlsn notarize-2pc` for a chain-ordered session); the other holds a notary seat
+(a daemon, or a browser tab). Neither can fake the answer: a prover cannot forge a response its
+opponent's seat helped open, and a party's own seat never counts for that party. The chain settles
+on what it can attribute, and returns each stake where it cannot.
+
+The program is `sol/escrow` (crate `pqtlsn-escrow`): its pure rules are `src/lib.rs`, its
+entrypoint `src/program.rs`. It holds no authority over the base program; it reads the base
+program's request accounts through `pqtlsn-sol-wire`. The client is `sol/client/src/escrow.rs`
+(`pqtlsn-sol escrow ...`). The DREGG mint is fixed at build (`SOL_PQTLSN_DREGG_MINT`, as for the base
+program); the base program is a term of each bet.
+
+## A bet
+
+`Propose` (party A, who deposits `stake_a`) creates the bet `["bet", party_a, party_b, id]` and its
+vault `["bvault", bet]` (a Token-2022 account of the pinned DREGG mint, the bet its authority). The
+bet holds every term, and nothing changes them after `Propose`:
+
+- **the question**: the base program, the server's name, its pinned keys (SHA-256 of the
+  SubjectPublicKeyInfo, one to four, or `name_only`), the request template's digest, the query's
+  bytes and which of a request's queries it is, and `max_skew_s`. Its `topic_id` is FEEDS.md §1.1's,
+  so a feeds topic of the same terms has the same identifier; no Topic account is needed or read;
+- **`not_before`**: a reading's server `Date` must be at least this (unix seconds);
+- **the rule and strike**: GE, GT, LE, LT (an exact decimal comparison at scale 18) or EQ (the value's
+  bytes); true favours A;
+- **the seats**: A's own seat (index 0), B's own seat (index 1), and one to eight neutral seats
+  (2 to 9), with `q`, the number of neutral seats a side needs;
+- **the time**: the accept deadline, the window, the expiry (all slots);
+- **the stakes**, in DREGG base units.
+
+`Propose` checks each seat against its account: a live seat of the base program, at the seat address
+of the digest it stores. A's own seat must be owned by A, B's by B, and every neutral seat by neither.
+No seat appears twice, `1 <= q <= neutral seats <= 8`, A is not B, the strike is one the rule reads,
+and the expiry leaves a full window after the accept deadline.
+
+`Accept` (party B, who deposits `stake_b`) names the bet's `terms_hash`
+(`Keccak("pqtlsn-escrow/terms/v1" || every term)`). B's signature is therefore on every term,
+including its own seat, the neutral seats, `q` and the keys, and on no other bet that might later
+stand at the same address.
+
+## Evidence
+
+`Submit` (anyone) takes one sol-pqtlsn request account. It counts as a reading of the bet's question
+when (FEEDS.md §0.1, with the bet's own terms):
+
+| Check | Refusal |
+|---|---|
+| owned by the bet's base program, its request magic, at the request address of the requester and nonce it records | `NOT_REQUEST` (10) |
+| `FULFILLED` | `NOT_FULFILLED` (11) |
+| a joint request, the response disclosed | `POLICY` (12) |
+| `server_id(name, the request's key)` is the request's, and the key is pinned (unless `name_only`) | `SERVER` (13) |
+| the template digest | `TEMPLATE` (14) |
+| the query bytes at the bet's query index | `QUERY` (15) |
+| the request's seat is one of the bet's seats | `NOT_PINNED` (16) |
+| a server `Date`, at most `max_skew_s` old and at most 60 s ahead of the chain clock | `DATE` (17) |
+| `Date >= not_before` | `PREMATURE` (18) |
+| a value of the strike's kind that the rule reads | `VALUE` (19) |
+| not A's own seat saying A, nor B's own seat saying B | `OWN_SEAT` (20) |
+| this (seat, side) not already recorded | `DUPLICATE` (21) |
+| a full window still fits before the expiry | `LATE` (22) |
+
+Evidence is one bit per (seat, side): at most twenty bits can ever be set, and no number of readings
+from one seat can crowd out another seat's. The first bit opens the window; every later bit extends
+it to a full window from itself, so no reading lands too late to be answered.
+
+`Submit` identifies the seat by its address alone. The bet pinned the address after checking the seat
+at `Propose`, and a seat's address never names another seat (it is derived from the digest of its owner,
+the cluster's genesis, its first key and first expiry, and a closed seat leaves a tombstone). So a seat closed after it signed cannot void its
+reading, and a request closed after `Submit` changes nothing: the bet keeps its bits.
+
+## Settlement
+
+`Concede` (either party, while the bet is active) pays both stakes to the other party at once.
+Otherwise `Settle` (anyone) runs once the window has closed, or after the expiry if no evidence came:
+
+`O(A)` is B's own seat saying A, `O(B)` A's own seat saying B, `N(X)` the number of neutral seats
+saying X.
+
+| Row | Evidence | Outcome |
+|---|---|---|
+| 0 | a concession | the other party has both stakes |
+| 1 | `O(X)` and not `O(Y)` | X has both stakes, whatever the neutral seats say |
+| 2 | `O(A)` and `O(B)` | each party its stake (contested) |
+| 3 | neither `O`; `N(X) >= q`, `N(Y) = 0` | X has both stakes |
+| 4 | neither `O`; `N(A) > 0` and `N(B) > 0` | each party its stake (contested) |
+| 5 | neither `O`; `0 < N(X) < q`, `N(Y) = 0` | each party its stake |
+| 6 | nothing by the expiry | each party its stake |
+
+The bet records the row and the winner. Nothing moves but the two stakes, and only to the two
+parties: settlement pays any DREGG account of the party (anyone can make one), so no party can hold
+it up by closing its own. `CancelUnaccepted` (anyone, after an unaccepted bet's deadline; `pqtlsn-sol escrow cancel`) returns
+A's stake; `Close` (anyone, once settled) closes the bet and the vault. Both return the rent to A,
+who paid it, and anything sent to the vault that was nobody's stake goes to A's token account.
+
+The 5% builders' fee is the base program's, on each request's notary fees (README, sol-pqtlsn, "Fees"). The
+escrow charges nothing on the stakes.
+
+## What each party runs and checks
+
+**Party A (proposes, usually proves):**
+1. Its own seat (`pqtlsn-sol create-seat`; it need not serve), a DREGG account, SOL for rent.
+2. Agrees with B, off-chain, on the question, the neutral seats, the stakes and the times. Reads the
+   server's key with `pqtlsn probe <host>:443` and the template with `pqtlsn template --url`.
+3. `pqtlsn-sol escrow propose ...`. The bet's rent (0.0037698 SOL for 1,336 bytes plus the vault's
+   0.00075448 SOL at mainnet's rent of 2026-12-09 and 2026-12-10) comes back to A at `Close`.
+4. After `not_before`: `pqtlsn-sol escrow request --seat <B's seat>` (a self-proving request asking
+   exactly the bet's question), proves it (`pqtlsn notarize-2pc --sol-request ...` with B's seat
+   serving), opens it (`pqtlsn-sol open`), and submits it (`pqtlsn-sol escrow submit`) within
+   `max_skew_s` of the server's `Date`. If B's seat does not serve, the same with a neutral seat.
+5. After the window: `pqtlsn-sol escrow settle` (or anyone does).
+
+**Party B (accepts, holds a seat):**
+1. Its own seat, run by B from an origin B controls: `pqtlsn notary-daemon`, or the seat page in a
+   tab B loaded from a copy of the page B checked (docs/PAGE.md). Its owner key is B's key.
+2. `pqtlsn-sol escrow show --bet ...` and reads every term: the question (is it the value agreed, at
+   the server agreed, under the key `pqtlsn probe` shows?), the rule and strike, its own seat's
+   address, the neutral seats (are they seats B trusts, run by someone who is neither party?), `q`,
+   the stakes and the times. Then `pqtlsn-sol escrow accept --terms-hash <the hash it read>`.
+3. Keeps its seat serving through the window, and answers any request that names it: its seat
+   refusing to serve is its right, but then the neutral seats decide.
+4. If the value turns out against B, `pqtlsn-sol escrow concede` ends the bet at once.
+
+**Anyone** may submit a reading, settle, cancel an unaccepted bet after its deadline, and close.
+
+## The honest limits
+
+- **A loser can switch its own seat off.** That is what the neutral seat is for: A then proves with a
+  neutral seat, and the bet is decided by row 3. A bet with no neutral seat is refused.
+- **Whoever serves a party's seat page controls that seat.** A tab seat whose page the opponent serves
+  is the opponent's seat: B's seat must be software B runs, from an origin B controls.
+- **A neutral seat and a party together can forge for that party.** A neutral seat that colludes with
+  one party's prover can make a reading say anything (rows 3 to 5). The opponent's own seat outranks
+  the neutral seats (row 1), and contradicting neutral readings refund (row 4), so a party that runs
+  its own seat and watches is protected; a party that does neither depends on the neutral seats'
+  honesty. Choose neutral seats run by someone who gains nothing from either side.
+- **A value that can change.** The escrow is for a value fixed once and read after `not_before`. Two
+  honest readings of a value that changes may disagree, and the bet refunds.
+- **A stake the DREGG market cannot absorb.** Stakes are DREGG only; a bet whose stake moves the DREGG
+  price, or whose question is the DREGG price, is one the parties should not make.
+- **Timeliness.** A reading counts only within `max_skew_s` of its server `Date`, and only before
+  `expiry - window`. A party that waits too long loses its chance to submit.
+- **What the chain checks is the request's statement.** The trust in a reading is the base program's
+  (README, sol-pqtlsn, "What the chain checks itself"): the seat's Jorts key, the server's WebPKI certificate, and the AEAD.
+
+## Tests
+
+- `cd sol && cargo test -p pqtlsn-escrow --lib`: the decimal reading, every rule, every row of the
+  table, the terms hash, the window, and every evidence check against request bytes.
+- `cd sol && cargo test -p pqtlsn-sol-client --test escrow` (after `cargo-build-sbf --arch v3` in
+  `sol/program` and `sol/escrow`): LiteSVM, both programs. Every row of the table with payments; a
+  party's own seat for itself; evidence after `expiry - window`; eleven readings from one seat then an
+  opposing one; an old seat of the opponent (as evidence and as a "neutral" seat); a premature value;
+  a seat neither party's nor neutral; a stonewalling loser decided by the neutral seat; contradictory
+  neutral evidence; a reading of another question or account; `Propose` refusals; `Accept` by the terms
+  hash, before the deadline, by B only; permissionless cancel and close; settlement to any account of
+  the party. One test takes a request the base program fulfilled itself through B's seat (real
+  ChaCha20-Poly1305 records, a real Jorts release, opened on-chain), then closes that request and B's
+  seat: the evidence stands, and an opposing reading from A's seat makes it row 2.
+- `node seat/run-escrow.mjs --dir <d> --site <site>`: a local validator, two keys, B's seat in a headless
+  browser tab, A proving a live public API value with the native prover.
+
+**Run on a local validator (2026-12-10, `seat/run-escrow.mjs`).** Two keys, A and B, 40 and 60 DREGG staked.
+B's own seat was the seat page in headless Chromium, its owner B's key as the tab's wallet (the tab signed its
+`CreateSeat`, `Release` and `CloseSeat`); A's own seat and one neutral seat (another key's) were pinned but did not
+serve. The question: `api.kraken.com` `/0/public/Time`, `/result/unixtime >= not_before`, the server key pinned.
+A's request through B's seat was proved live (X25519MLKEM768, ChaCha20-Poly1305, the asymmetric engine; 6.1 s of
+session), released by the tab, opened on-chain (value `1796937137`, the server's `Date` the same second), and
+submitted: B's own seat said A (`Submit` 19,317 CU). Anyone settled after the 25-slot window: row 1, A paid
+100 DREGG; B's seat was paid its 300 DREGG seat fee for serving. The bet, the vault, the request and the tab's seat
+were closed. About 19 s of commands in all.
+
+Compute units (LiteSVM, 2026-12-10): `Propose` 25,706 with one neutral seat; `Accept` 6,202; `Submit`
+14,293; `Settle` 10,205.

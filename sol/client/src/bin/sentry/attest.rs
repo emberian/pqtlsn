@@ -518,8 +518,14 @@ pub fn keep_wanted(a: &Args) -> Res<()> {
                 if c.rpc.account(&lf::seat_reading(&c.sentry_program, &art, &seat))?.is_some() {
                     continue;
                 }
+                // A Track that fails (an endpoint still answering 429 after the client's retries)
+                // costs this entry its reading this round, as a failed `prove` does, not the run.
                 if c.rpc.account(&art)?.is_none() {
-                    super::track_one(&c, &krate, &version)?;
+                    if let Err(e) = super::track_one(&c, &krate, &version) {
+                        let row = serde_json::json!({"crate": krate, "version": version, "attestation": at.to_string(), "round": round, "error": format!("track: {e}")});
+                        println!("{row}");
+                        continue;
+                    }
                 }
                 // Another keeper's request for this reading from this seat, in flight, is its claim.
                 let sd = c.sentry_data()?;

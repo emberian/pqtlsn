@@ -617,6 +617,15 @@ fn create_request(out: &mut String) {
         "create_request_data",
         format!("{{\"title\":\"`CREATE_REQUEST` data\",\"tag\":{},\"fields\":[{}]}}", ix::CREATE_REQUEST, json.join(",")),
     );
+    // The retired CreateRequest tags whose transactions are in the ledger (`ix::CREATE_REQUEST`'s
+    // doc): the current fields less the ones each predates. A reader of a closed request finds its
+    // queries in its CreateRequest, whichever tag made it.
+    let retired: [(u8, &[&str]); 2] = [(42, &["check"]), (30, &["prover_pay", "check"])];
+    let retired: Vec<String> = retired
+        .iter()
+        .map(|(tag, without)| format!("{{\"tag\":{tag},\"without\":[{}]}}", without.iter().map(|f| js(f)).collect::<Vec<_>>().join(",")))
+        .collect();
+    json_member("create_request_retired", format!("[{}]", retired.join(",")));
 }
 
 /// The sizes and limits, by name, with a note.

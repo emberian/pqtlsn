@@ -57,8 +57,9 @@ pub(crate) struct BridgeArgs {
     /// A web origin allowed to drive this bridge (repeatable); default the published page.
     #[arg(long = "origin")]
     origins: Vec<String>,
-    /// The page to open, printed with the bridge's address and token in its fragment.
-    #[arg(long, default_value = "https://emberian.github.io/sol-pqtlsn/")]
+    /// The page to open, printed with the bridge's address and token in its fragment (the published
+    /// one is `seat/prove/`, served at `sol/prove/`).
+    #[arg(long, default_value = "https://emberian.github.io/pqtlsn/sol/prove/")]
     page: String,
     /// The Solana JSON-RPC endpoints (as `pqtlsn prove --rpc`).
     #[arg(long)]

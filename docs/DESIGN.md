@@ -70,8 +70,9 @@ requester's process: it is a private part of the one request record, which is en
 **Mode B (`MODE_POOL`): a pool prover serves a requester that cannot run one**, such as a program asking by CPI.
 - Public data only, since the prover sees every request byte. The request stores the template's bytes, and the program
   checks them against the digest.
-- Any prover may `Claim` the request, or only the one it names (`PROVER`). A claim posts nothing and holds no bond (no
-  outcome could forfeit one the chain can attribute).
+- Any prover may `Claim` the request, or only the one it names (`PROVER`). A claim posts nothing, except under the
+  response check (`CHECK`, §6): there FAULTED is an outcome the chain attributes to the submitter, and the claim posts a
+  bond that only FAULTED forfeits.
 - A claim that lapses with nothing sealed reopens it: the next `Claim` takes the request directly (it performs the
   reopening), or `Settle` reopens it. A prover that wants a lapsed request needs nobody else's transaction, and
   `pqtlsn prover-daemon` lists lapsed claims beside open requests and takes them.
@@ -98,7 +99,7 @@ seat list, its own server-key pins and its own k (FEEDS.md).
 | 5 | prover | `Commit` (tag 8): the statement and the buffer length; the program stores the statement's pad commitment. In the same transaction the prover creates the buffer with `CreateAccountWithSeed` (base = submitter, seed = `request::buffer_seed`). | CLAIMED |
 | 6 | prover | `Write` (tag 23) at offsets, in any order. Then `Seal` (tag 24) checks that every record header is `17 03 03` and that the records tile the buffer, and fixes `R = Keccak-256(records)` and the record count, and takes the pad and salt that open the pad commitment (zero under a fact), strictly before the deadline slot. The pad comes only once `R` is fixed: with it, the seat's `SATS_0 ⊕ pad` is the secret. | COMMITTED |
 | 7 | the seat | Reads its own statement digest and `R` in the account. Under the asymmetric engine it then reveals its inputs and checks the prover's proof. Then it journals, signs over the `(D, R, n)` it read, and posts `Release` until the account shows it. | RELEASED |
-| 8 | anyone | `Open` (tag 25): ChaCha20-Poly1305 per record, HTTP/1.1 framing, extraction for every query. 330 bytes take one transaction; 16.5 kB take two. It always concludes. | FULFILLED / UNANSWERED / NO_ANSWER |
+| 8 | anyone | `Open` (tag 25): ChaCha20-Poly1305 per record, HTTP/1.1 framing, extraction for every query; under `CHECK`, the prover's commit rule on every record. 330 bytes take one transaction; 16.5 kB take two. It always concludes. | FULFILLED / UNANSWERED / NO_ANSWER / FAULTED |
 | 9 | anyone | `Settle` (tag 12). Then `CloseBuffer` (tag 26), which returns the buffer's rent to the submitter, and `CloseRequest` (tag 13), which returns the rent to the payer and delivers whatever the escrow still holds to the requester: the requester may close at once, anyone after `CLOSE_GRACE` (216,000 slots) past the settlement (`SETTLE_SLOT`). | settled |
 
 The seat may release until `release_end = max(deadline, commit_slot + 150)`.
@@ -111,8 +112,9 @@ The seat may release until `release_end = max(deadline, commit_slot + 150)`.
 | RELEASED | secret recovered; anyone opens. After `release_end + OPEN_GRACE` (216,000 slots, about a day) it settles unopened, paying the seat and returning the prover fee; nothing opens it after. |
 | FULFILLED | a whole HTTP response, and every query matched |
 | UNANSWERED | a whole HTTP response that some query does not match. The first failing query (`RESULT_QUERY`), its code and the response's `Date` (`RESULT_DATE`, or 0) are recorded. |
-| NO_ANSWER | no HTTP response: a bad tag, truncation, a fatal alert, or a malformed TLS layer; also a 408 under a tail shape |
+| NO_ANSWER | no HTTP response: a bad tag, truncation, a fatal alert, or a malformed TLS layer; also a 408 under a tail shape. Under `CHECK` only what the server sent behind valid tags (a malformed handshake message, records after its `KeyUpdate`) and, without `CHECK_CLOSE`, a truncation |
 | EXPIRED | `RESULT_CODE` 1: not sealed by the deadline. 2: no correct release by `release_end`. |
+| FAULTED | under `CHECK`: a committed record the prover's own commit rule refuses (`RESULT_CODE` = `record << 8 | kind`: a bad tag, padding, a content type, an alert, a record after `close_notify`, or under `CHECK_CLOSE` no `close_notify` at the end) |
 
 **Several queries are all or nothing.** A request is FULFILLED only when every query matched. Read results with
 `account::result`, which returns rows only for a FULFILLED request; the matched rows of an UNANSWERED one are not
@@ -269,7 +271,8 @@ refund stays in the escrow and `CloseRequest` delivers it. A requester that clos
 its own refund, never the prover's or the seat's fee.
 
 **What the token does and does not do.** DREGG is what fees and escrow are denominated in, and nothing else: no stake,
-bond, collateral, vote or slashing rests on it, and holding it earns nothing. Security rests on the cryptography of §5
+collateral, vote or slashing rests on it, and holding it earns nothing. The one bond (below) is a pool prover's under
+the response check, the size of the seat fee it would waste, forfeited only for its own commitment. Security rests on the cryptography of §5
 and on the seats a consumer chooses; the token secures nothing. A fixed supply is not a stable price: fees are fixed
 amounts at creation, so a price move changes what a request is worth to its prover and seat (a seat may refuse at its
 hello, a prover may walk before sealing), never what is escrowed. Operators set their minimums from off-chain quotes; the
@@ -284,8 +287,45 @@ The rule: no escrowed amount moves from one party to another unless only that pa
 | UNANSWERED, `PROVER_PAY` = `PAY_ON_MATCH` | requester | the seat, if its release landed | 5% of the seat fee; the rest to the requester |
 | NO_ANSWER | requester | the seat, if its release landed | 5% of the seat fee; the rest to the requester |
 | RELEASED, never opened, after `OPEN_GRACE` | requester | the seat | 5% of the seat fee; the rest to the requester |
+| FAULTED | requester | the seat | 5% of the seat fee; the rest to the requester |
 | pool claim lapsed, nothing sealed | — (the request reopens) | — | — |
 | EXPIRED | requester | requester | none: all to the requester |
+
+**The response check, and what is attributable.** A requester may demand the in-MPC response check (`CHECK`, byte 1001,
+fixed at creation, returned by `account::answer`; `pqtlsn-sol create-request --check tags|tags-close`, `pqtlsn prove
+--check`). It is opt-in because of its cost: 56.0 MB more for three response records (201, 331 and 3 bytes) under the
+authenticated engine and 8.72 MB under the asymmetric one (in process, measured 2026-12-10), plus a server-key stage
+of about 140k AND once per session. Under it the prover and the seat check every response record inside the
+computation before the prover commits (`pqtlsn_mpc::respcheck`: the tag under the first application secret, the last
+plaintext byte, a 3-byte alert's description; a seat can only make the check fail, never pass a record that fails), and
+the prover commits only what its commit rule admits: records of handshake and application data through the first
+`close_notify`, none padded, none failing its tag, and under `CHECK_CLOSE` ending in that `close_notify`. `Open` applies
+the same rule to the committed records under the released secret (`account::request::rule_step`, one function on both
+sides), so a committed record the rule refuses was committed knowingly: FAULTED, recorded against the submitter. Only
+what the chain itself checks faults: a failed or aborted check leads to no commitment, never to FAULTED (review
+POLY1305 §2.6). Records after a server's `KeyUpdate` are not judged, since the check ran under the first secret and a
+requester choosing its own server could otherwise send a `KeyUpdate` and then a record under the old key, which the
+check passes and the chain fails.
+
+Payments on FAULTED: the prover fee and its builders' share back to the requester, the seat fee to the seat (its
+release was honest work) with the builders' share on it, and in mode B the prover's **bond** to the requester. A pool
+prover posts the bond at `Claim` of a checked request, into the escrow, from its DREGG account: `SEAT_FEE +
+BUILDER_ON_SEAT`, what a FAULTED costs the requester, so the requester is made whole. Only FAULTED forfeits it; every
+other outcome returns it with the prover fee's account (`Settle`), and a lapsed claim's comes back when the request
+reopens (in the next `Claim`, or in `Settle`). A self-proving requester posts none and faults only against itself (its
+FAULTED pays as NO_ANSWER does). The prover daemon serves checked requests only up to its `max_bond` (default 0).
+Without `CHECK` nothing changes: a bad tag is NO_ANSWER.
+
+What is attributable, then:
+- under `CHECK`, to the submitter: a committed record failing its tag, a padded record, a content type other than
+  handshake and application data, an alert other than `close_notify`, a record after `close_notify`, and under
+  `CHECK_CLOSE` a stream that does not end in `close_notify`;
+- to the seat: a silent seat (EXPIRED, logged), as before;
+- to nobody: an unsealed session (the prover's walk, the seat's stall, the network), a path that only delays, a
+  truncation without `CHECK_CLOSE` (a server such as www.google.com sends no `close_notify`), a malformed handshake
+  message the server itself sent, records after the server's `KeyUpdate`, and every outcome of a request without
+  `CHECK`. An on-path party that flips a bit of a checked request's response makes the check fail: the honest prover
+  does not commit, and the request expires with every amount back to whoever posted it.
 
 At 2026-12-09 prices (SOL $61.13, DREGG $0.0007032, mainnet rent 2,575 lamports a byte), a self-proving request at
 330 bytes costs:
@@ -295,12 +335,15 @@ At 2026-12-09 prices (SOL $61.13, DREGG $0.0007032, mainnet rent 2,575 lamports 
 
 ## 7. Policy
 
-A request names its policy in `CreateRequest` (tag 42), signed by the requester as every field is. The program stores
+A request names its policy in `CreateRequest` (tag 47), signed by the requester as every field is. The program stores
 it, refuses at creation a value it does not know, and `account::answer` returns it:
 - the request shape (`REQUEST_SHAPE`): one joint record, a proved tail, or a prover-held tail;
 - disclosure (`DISCLOSURE`): the full response, or a fact proved to the seat, with its predicate (`FACT_POLICY`, in
   clear);
-- when the prover is paid (`PROVER_PAY`): for any authentic answer, or only when every query matched (§6).
+- when the prover is paid (`PROVER_PAY`): for any authentic answer, or only when every query matched (§6);
+- the response check (`CHECK`): none, the records checked in the computation, or that and a final `close_notify`
+  (§6). The seat and the prover each refuse a session that runs less than the request demands
+  (`chain::Registration::allows`).
 
 The engine is the statement's, and `Answer` returns it with the request's `MODE`. One rule,
 `request::policy_allows(shape, disclosure, engine, queries)`, says which combinations are implemented. The

@@ -1,6 +1,11 @@
 # Running a seat
 
-A seat is the one party that runs a session with a prover and, once the prover has fixed the response's
+A seat is a pqtlsn notary (`pqtlsn notary-daemon`) that also serves sol-pqtlsn, the Solana program built on
+the notary. The notary part (its ML-DSA-87 key, the session, the certificate check, the receipt) needs no chain;
+the daemon's `chain` block and the Jorts key below are sol-pqtlsn's, and a daemon without them notarizes
+off-chain only and refuses chain-ordered sessions.
+
+On-chain, a seat is the one party that runs a session with a prover and, once the prover has fixed the response's
 ciphertext on-chain, releases its key share. Under a full disclosure it never sees the response, and it
 signs nothing about its content. Under a fact (`DISCLOSE_FACT`, DESIGN.md) it does see the response: the
 prover opens the committed records to it, and the seat checks the fact over every byte of them but the
@@ -120,7 +125,10 @@ enable `hold_connection_port`).
 The seat releases after it reads the request COMMITTED with its own statement digest. Reading at
 `finalized` from two endpoints on distinct hosts, which must agree, is the safe default; `confirmed`
 and a single endpoint are your choice, and a view that lies can only make the seat release early, once,
-over a commitment the prover cannot then match (DESIGN.md §5). The release is posted until the configured
+over a commitment the prover cannot then match (DESIGN.md §5). The seat speaks TLS to an `https://` endpoint
+with pqtlsn's own client, which offers only `X25519MLKEM768` and ChaCha20-Poly1305: on 2026-12-10 the only
+keyless public devnet endpoint that accepted it was `api.devnet.solana.com`, so a second endpoint means a keyed
+RPC or a validator of your own (`sol/DEVNET.md`). The release is posted until the configured
 view shows it: at `finalized` that is final; at `confirmed` a release on a fork the cluster drops is not
 posted again once the view has shown it. A separate signer (`notary-signer`) reads its own view, finalized,
 and waits up to 40 s for it to show the commitment a `confirmed` daemon asks it to release for.

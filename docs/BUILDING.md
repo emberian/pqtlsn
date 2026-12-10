@@ -9,7 +9,7 @@ Everything below runs against a local validator; the same programs are on devnet
 
 | Piece | Depend on it | How |
 |---|---|---|
-| `crates/pqtlsn-sol-wire` | yes: it is the single source of every account layout, the statement, the release message and every instruction encoder | `no_std`, no dependencies, no allocation. Read accounts through its offset constants, `account::answer` (query 0's value and the request's policy) and `account::result` (each query's result, also in UNANSWERED); build instruction data with `ix::CreateRequest::encode`, `ix::commit`, `ix::release` and the rest. Never copy an offset or a tag into your own code by hand: the layouts change, and the crate changes with them. |
+| `crates/pqtlsn-sol-wire` | yes: it is the single source of every account layout, the statement, the release message and every instruction encoder | `no_std`, no dependencies, no allocation. Read accounts through its offset constants, `account::answer` (query 0's value and the request's policy) and `account::result` (each query's result, in a FULFILLED request only; a usable negative of an UNANSWERED one is `account::negative`); build instruction data with `ix::CreateRequest::encode`, `ix::commit`, `ix::release` and the rest. Never copy an offset or a tag into your own code by hand: the layouts change, and the crate changes with them. |
 | [`LAYOUTS.md`](LAYOUTS.md) | as a reference and a change log | generated from the wire crate by `cargo run -q -p pqtlsn-sol-wire --example layouts`; CI fails if it is stale, so every layout change is a diff of that file. |
 | `sol/consumer` | as a template to copy | an example consumer program: pins a server, a template, a query and a seat, asks by CPI, reads the answer with no CPI. |
 | `sol/client` (`pqtlsn-sol`) | as a tool and a reference client | every instruction, with the PDAs, as `Ix` builders; the CLI below. |
@@ -18,7 +18,7 @@ Everything below runs against a local validator; the same programs are on devnet
 
 ### How you will know a layout changed
 
-- Every program account opens with an 8-byte magic whose last character is its layout version (`PQSLREQ9`
+- Every program account opens with an 8-byte magic whose last character is its layout version (`PQSLREQC`
   requests, `PQSLSEA1` seats, and the example consumer's `PQSLCON6`). The wire crate compares all eight bytes, so an old reader
   refuses a new account instead of misreading it. Check the magic in your own code the same way (or use the
   crate's readers, which do).
@@ -35,9 +35,10 @@ the statement's role, the release message, Jorts Everyday80 seat keys, one seat 
 ## A local run, from an empty machine
 
 This runs a real session against a live API (api.kraken.com's public time endpoint, which serves TLS 1.3 with
-`X25519MLKEM768` and `TLS_CHACHA20_POLY1305_SHA256`) with two seats in their own processes, on a local
-validator, in mode A (the requester is its own prover). A 2-of-2 set reads the chain at `confirmed` from one
-endpoint; a set with `t < n` needs two endpoints on distinct hosts (DESIGN.md §5).
+`X25519MLKEM768` and `TLS_CHACHA20_POLY1305_SHA256`) with one seat in its own process, on a local validator,
+in mode A (the requester is its own prover). The seat reads the local validator at `confirmed`; a seat on a
+public cluster should read `finalized` from two endpoints on distinct hosts (`RUNNING_A_SEAT.md`, "The chain
+view").
 
 Needs: Rust (`rustup`), `curl`, `openssl`, about 8 GB of free memory (the prover peaks near 3 GB, each seat less),
 and network access to api.kraken.com (and api.npmjs.org for the fact, step 8).
@@ -110,7 +111,7 @@ $P notarize-2pc --notary 127.0.0.1:47910 --group hybrid --suite chacha20 --url $
 
 # 7. Open the response on-chain, read the answer, settle, close.
 $S open "${C[@]}" --request $REQ --session sess --wait-s 60
-$S show --rpc $RPC --request $REQ        # FULFILLED, value "<unix time>"
+$S show --rpc $RPC --program $PROG --request $REQ   # FULFILLED, value "<unix time>"
 $S settle "${C[@]}" --request $REQ --prover-token $TOK --requester-token $TOK --seat-token $TOK
 $S close-buffer "${C[@]}" --request $REQ   # the buffer's rent to the prover; close-request waits for it
 $S close-request "${C[@]}" --request $REQ --token $TOK
@@ -127,7 +128,7 @@ $P prove --rpc 127.0.0.1:18899 --confirmed --program $PROG --keypair payer.json 
   --seat $SEAT --seat-tcp 127.0.0.1:47910 --engine asymmetric --token $TOK --spki $NSPKI --url $NPM \
   --pointer /downloads --fact at-least:1000000 --subject-pointer /package --no-settle --work fact > fact.json
 FREQ=$(grep -o '"request": *"[1-9A-HJ-NP-Za-km-z]*"' fact.json | grep -o '[1-9A-HJ-NP-Za-km-z]\{32,44\}')
-$S fact --rpc $RPC --request $FREQ      # FULFILLED; FACT value >= 1000000: true, ..., subject "left-pad"
+$S fact --rpc $RPC --program $PROG --request $FREQ   # FULFILLED; FACT value >= 1000000: true, ..., subject "left-pad"
 # A consumer takes the fact only once it has pinned every term itself: the program, the server's name and key,
 # the template, both queries, the predicate, the seat, the requester it serves, that party's subject, a recent Date.
 $FC --rpc $RPC --program $PROG --request $FREQ --name api.npmjs.org --spki $NSPKI \
@@ -244,7 +245,8 @@ output), the subject as result row 1, the response's `Date` as the answer's date
 [`sol/DEVNET.md`](../sol/DEVNET.md) for the ids in force, the commit they were built from, every run made there
 with its transactions, and how devnet differs from the local validator. Do not pin an id, and keep nothing there.
 
-As of 2026-12-10, built from `ef21ac4`:
+As of 2026-12-10, built from `3adde9d` (`sol/DEVNET.md` has the hashes and the escrow, lockfile attestation and
+feeds programs deployed beside these):
 
 | | address |
 |---|---|
@@ -260,12 +262,13 @@ stopped, moved or replaced by another seat at any time, and it serves only `api.
 `crates.io` and `pq.cloudflareresearch.com`, at most two sessions at once, for a seat fee of 0. Whatever it
 sees is what any seat sees (DESIGN.md); the response of a request you make becomes public on-chain.
 
-A self request against it, as a stranger to this project would make it (measured on 2026-12-10 from a fresh key
+A self request against it, as a stranger to this project would make it (measured on 2026-12-10, at `ef21ac4`, from a fresh key
 holding 0.05 SOL and no DREGG: FULFILLED, settled and closed, 92 s, eight transactions of its own and 40,000
 lamports in fees, plus about 0.0008 SOL once for its token account):
 
 ```sh
-# Binaries built from the commit the programs were built from (step 2 above, at `git checkout ef21ac4`).
+# Binaries built from the commit the programs and the demo seat run (step 2 above, from an export of 3adde9d):
+# the seat's hello changes between commits, and a prover from another one may be refused.
 export SOL_PQTLSN_DREGG_MINT=BZJ9BuNDntUS6Kg5pDkA9y2UDeuHyvMbw7YXsF9QMeBB      # without these two the client
 export SOL_PQTLSN_BUILDER=4zrxtw5c4oPLpuTQbLYjRCXFUudvFCNNjzR9LqVQvEwP          # uses mainnet's and is refused
 RPC=https://api.devnet.solana.com; PROG=6XuB9BsdVnwpGC8d8RdfE9yJ5n3ersiJExCHZDhQd55u
@@ -287,7 +290,8 @@ variables above; `sol/DEVNET.md` lists the configurations of the seats and the p
 
 ### Signed receipts from the CLI, no chain
 
-**Exists.** This is pqtlsn's original mode and the most exercised path. A prover and a notary (or `t` of up to
+**Exists.** This is pqtlsn itself, the notary, which needs no chain and nothing of sol-pqtlsn; it is the most
+exercised path. A prover and a notary (or `t` of up to
 four seats) run the TLS client jointly; the result is a receipt signed with ML-DSA-87 that a third party checks:
 this server sent this response to this request.
 
@@ -337,16 +341,15 @@ the cost model a payout scheme has to beat.
 
 ### An explorer for requests, seats and fees
 
-**Exists:** all state is in program accounts with fixed layouts. Find them with `getProgramAccounts` filtered by
-the magic at offset 0 (`PQSLREQ9` requests, `PQSLSEA1` seats), decode with the wire crate's offsets (or a port
+**Exists:** a read-only explorer page, `explorer/` ([`EXPLORER.md`](EXPLORER.md)), published beside the seat page. All
+state is in program accounts with fixed layouts. Find them with `getProgramAccounts` filtered by
+the magic at offset 0 (`PQSLREQC` requests, `PQSLSEA1` seats), decode with the wire crate's offsets (or a port
 of [`LAYOUTS.md`](LAYOUTS.md)), and read the result with `account::answer`. Seat registration, rotation and expiry
 are logged as `pqtlsn/seat` events, expiries with silent seats as `pqtlsn/silent`. Per seat: its owner, its open
 requests, the leaf bitmap (how many releases a key has left), expiry. Per request: state, fees, the named prover, the
 outcome code, the value and its time. **Missing:** request state changes are not logged as events, so history means
 reading transactions; closed accounts vanish, so an explorer must index before `CloseRequest`; nothing maps a
-seat's Jorts key to its operator. **First step:** a read-only page over a local validator running `pqtlsn-sol
-demo` in a loop, decoding requests and seats with `pqtlsn-sol-wire` compiled to wasm (it is `no_std` and has no
-dependencies).
+seat's Jorts key to its operator.
 
 ## Reporting a bug
 

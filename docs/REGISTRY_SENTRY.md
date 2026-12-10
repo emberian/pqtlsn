@@ -1,15 +1,24 @@
 # A registry sentry: what crates.io said, checked on-chain
 
-**Status: an example, run on a local validator only (2026-12-10). Nothing is deployed to a public cluster.**
+**Status (2026-12-10): an example program of sol-pqtlsn. On `main`, with LiteSVM tests; run end to end on a
+local validator; deployed on devnet (upgradeable, program id not stable, built from `3adde9d`, `sol/DEVNET.md`),
+where the lockfile attestation's keeper recorded 12 crates.io readings through it. Not on mainnet.**
 
-`sol/sentry` (crate `pqtlsn-registry-sentry`) is a Solana program that keeps, per (crate, version), what
-crates.io itself said about that version: its `.crate` file's SHA-256 (`checksum`), when it was published
-(`created_at`), and whether it is yanked. Each value comes from a **reading**, a sol-pqtlsn request whose
-response the chain decrypted and parsed itself. The program raises an alarm when two readings cannot both be
-true. Anyone can record a reading or raise an alarm.
+The sentry is a Solana program built on sol-pqtlsn, which is itself a separate project built on the pqtlsn
+notary; the notary has no part in anything below.
 
-The source is a parameter of the sentry. The one built is crates.io's per-version API document,
-`GET https://crates.io/api/v1/crates/<crate>/<version>`.
+`sol/sentry` (crate `pqtlsn-registry-sentry`) keeps, per (crate, version), what crates.io itself said about that
+version: its `.crate` file's SHA-256 (`checksum`), when it was published (`created_at`), and whether it is
+yanked. Each value comes from a **reading**, a sol-pqtlsn request whose response the chain decrypted and parsed
+itself. The program raises an alarm when two readings cannot both be true. Anyone can record a reading or raise
+an alarm.
+
+The source is a parameter of the sentry. Two are built:
+- `crates.io` (`SOURCE_CRATES_IO`): the per-version API document,
+  `GET https://crates.io/api/v1/crates/<crate>/<version>`. Everything below is about this source.
+- `osv` (`SOURCE_OSV`): OSV's advisories for one crates.io version (`POST /v1/query`). A sentry of this source
+  only holds OSV's pinned keys and seats, for the lockfile attestation's advisory flags
+  ([`LOCKFILE_ATTESTATION.md`](LOCKFILE_ATTESTATION.md)); it tracks and records nothing itself.
 
 ## What it claims, and what it does not
 
@@ -25,9 +34,23 @@ crates.io sent these bytes for this GET at this `Date`."
 
 | alarm | condition | what it means |
 |---|---|---|
-| `CHANGED` | same `created_at`, different `checksum` | crates.io never replaces a published file, so either one reading is false or crates.io served two files for one publication |
-| `REPUBLISHED` | different `created_at` | the version was published twice, or one reading is false. crates.io lets an owner delete a crate within 72 hours of publication (later only if it has a single owner, no reverse dependencies and under 1,000 downloads a month). Anyone may take the name 24 hours later (`src/controllers/krate/delete.rs`), and the same version number can then be published again with other contents. Either way, a checksum pinned from the first reading no longer names what crates.io serves |
+| `CHANGED` | same `created_at`, different `checksum` | outside deletion and republication crates.io does not replace a published file, so either one reading is false or crates.io served two files for one publication |
+| `REPUBLISHED` | different `created_at` | the version was published twice, or one reading is false. See below for how a version is published twice. Either way, a checksum pinned from the first reading no longer names what crates.io serves |
 | yank (an event) | `yanked` true | recorded with the first yanked reading; un-yanking is allowed and the latest value is kept |
+
+**How a version is published twice.** In crates.io's `src/controllers/krate/delete.rs` (at commit
+[`b7a0ecd4`](https://github.com/rust-lang/crates.io/blob/b7a0ecd4b370c6a4704f7074293ea8f91cd477e9/src/controllers/krate/delete.rs),
+2026-10-11):
+- an owner may delete a crate within 72 hours of its publication, and later only if it has a single owner and
+  fewer than 1,000 downloads a month (the threshold has moved: RFC 3660 says 100);
+- a crate with reverse dependencies cannot be deleted by its owner at any age;
+- anyone may register the name again 24 hours after a deletion, and publish the same version numbers with other
+  contents.
+
+crates.io's administrators can also delete crates and single versions (`src/bin/crates-io/admin/delete_version.rs`).
+That path produced the real republished versions listed in kornelski's crates.io discussion
+[#11161](https://github.com/rust-lang/crates.io/discussions/11161) (2025). So `REPUBLISHED` happens legitimately, and an
+alarm by itself is not evidence of an attack.
 
 An alarm proves "one of these two readings is false, or crates.io's record of this version changed". It never
 says which. So no money moves on an alarm.
@@ -106,6 +129,13 @@ refuses, each with its own code:
   - it keeps the first reading, the latest reading and the first yanked reading, the counts, and the first alarm:
     both readings copied, the slot, and who raised it.
 - **`Record`** (anyone) compares a fresh reading with the first one.
+- **Seat reading**, at `["reading", artifact, seat]`:
+  - `Record` creates it when given three more accounts, `[payer s w, seat_reading w, system]`; the payer pays its
+    rent (312 B);
+  - it keeps the first reading that seat gave, and the requester of the request it came from, unchanged after that;
+  - the lockfile attestation ([`LOCKFILE_ATTESTATION.md`](LOCKFILE_ATTESTATION.md)) counts it and pays that
+    requester;
+  - `keep` always passes the accounts, and `record --seat` does too.
 - **`Contradict`** (anyone) takes any two readings of any age that still exist.
 
 Request accounts can be closed after settlement, so an alarm copies the values it compared.
@@ -225,7 +255,7 @@ Measured 2026-12-10 on a Mac, against a local `solana-test-validator` 4.5.0-rc.1
 | artifact | 1,056 B: 8,240,640 lamports on this validator (6,960 a byte with the 128-byte overhead), the tracker's, kept |
 | sentry | 920 B: 7,294,080 lamports, the creator's |
 | alarm paths | `Record` 16,048 to 16,237 CU, `Contradict` 30,203 CU, `Track` 5,873 to 7,398 CU |
-| program | 53,408 B (SBF v3) |
+| program | 53,408 B (SBF v3) at the build measured; 61,608 B at `3adde9d`, which adds per-seat readings and the OSV source |
 
 The lamport amounts are this local validator's rent, not mainnet's. The table predates the builders' fee: `create_request`
 and `settle` now also derive the builders' account and `settle` makes one more transfer (a fulfilled pool request's
@@ -240,9 +270,12 @@ at the PDA of the sentry you trust and the crate and version. Then refuse:
 - on a first reading from a seat you do not trust;
 - if `first.checksum` differs from the checksum in `Cargo.lock`.
 
-Cargo already checks the download against the index. What the sentry adds is an independent record of what
-crates.io's API said when the version was first read, checked by the chain, that no later change to the
-index, a mirror or the registry can rewrite.
+Cargo already checks the download against the index. What the sentry adds is a record of what crates.io's API
+said when the version was first read, checked by the chain, that no later change to the index, a mirror or the
+registry can rewrite. That record is as good as the one seat and one prover behind the first reading. Go's
+checksum database, which gives the global form of this guarantee, is one operator's Merkle log whose
+inconsistencies are provable from its signed tree heads; here a contradiction between two readings proves only that
+one of them is false.
 
 **A program** can pay on "crate X version Y was published at T with checksum C and is not yanked" by reading
 the same account.
@@ -252,3 +285,17 @@ can manufacture at the cost of a session (the seat fee is paid to itself), and r
 for the most disruption. A sponsor who wants coverage pays for readings (a defined set of artifacts read at a
 defined rate), not for alarms, and expects an alarm to be manufactured whenever that pays. Nothing here can slash a
 seat, since the chain cannot say which reading was false.
+
+## Prior work
+
+- kornelski proposed the sentry's core rule for crates.io (a first-seen checksum per version, and an alarm when it
+  changes) in crates.io discussion [#11161](https://github.com/rust-lang/crates.io/discussions/11161) (2025-05-10),
+  with real republished versions.
+- Go's checksum database ([design](https://go.googlesource.com/proposal/+/master/design/25530-sumdb.md), 2019) gives
+  "the bits of a version never change" for every module, from one operator's transparent log with gossip.
+- Contour (Al-Bassam and Meiklejohn, [arXiv 1712.08427](https://arxiv.org/abs/1712.08427), 2018) anchors Debian
+  package hashes in Bitcoin; there the archive commits its own hashes. CHAINIAC (USENIX Security 2017) has witnesses
+  cosign a release before it is published.
+
+What is ours: the record is made by third parties without the registry's cooperation, from the registry's own API
+response, which the chain decrypts and checks under a pinned server key; and typed alarms that move no money.

@@ -115,8 +115,8 @@ pub(crate) struct ProveArgs {
     /// The request demands the in-MPC response check (`rq::CHECK`): `tags` (every response record's
     /// tag and content type checked in the computation before this prover commits), or
     /// `tags-close` (and the response must end in the server's `close_notify`). A committed record
-    /// the check refused is FAULTED on-chain. It costs the session about 56 MB more for three small
-    /// records under the authenticated engine, about 10 MB under the asymmetric one. For a new
+    /// the check refused is FAULTED on-chain. It costs the session 56.0 MB more for three small
+    /// records under the authenticated engine, 8.72 MB under the asymmetric one. For a new
     /// request (default none); a `--request` is answered under the check it demands.
     #[arg(long, conflicts_with = "request")]
     check: Option<String>,

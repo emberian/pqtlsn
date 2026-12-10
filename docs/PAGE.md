@@ -112,8 +112,8 @@ The page opens a chain-ordered session on devnet unless the address names a rela
   "Create seat" creates the tab's seat account, owned by your Solana key, with the tab's fresh
   Jorts key; a requester names that seat in its request; "Serve" serves only a request that names
   this seat (key and owner), waits for the submitter's commitment, and sends the seat's Release
-  in a transaction your key signs. "Close seat" returns the rent once no unsettled request names
-  it. The seat's keys live in the tab's memory and are gone when it closes.
+  in a transaction your key signs. "Close seat" closes it whenever its owner chooses: the account shrinks to a 40-byte tombstone (its magic and owner, so no seat is made at that address again) and the rest of its rent comes back; a request naming it afterwards is never released and expires, and releases made before still settle to the owner
+  (`sol/program/src/process.rs`, `close_seat`). The seat's keys live in the tab's memory and are gone when it closes.
 - **Signing**: a wallet in the browser that speaks the Wallet Standard (`standard:connect`,
   `solana:signTransaction`; on devnet, set the wallet to devnet), or a throwaway key the tab makes,
   labelled as for testing only. A test validator airdrops it SOL; devnet refuses the RPC airdrop,

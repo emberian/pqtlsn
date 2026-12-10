@@ -36,9 +36,10 @@ chose to pin, and nothing else.</p>
 (set to devnet) or make a throwaway key here and fund it with devnet SOL, then "Create seat". Give the seat's
 account address to a requester; their request names it. When their prover is ready it gives you its
 registration: paste it and "Serve". The seat checks the server's certificate and the chain itself, and
-releases only for a request that names it, after the response is committed. "Close seat" returns its rent.</p>
+releases only for a request that names it, after the response is committed. "Close seat" ends it and returns its rent but for a small tombstone; a request that names it
+afterwards is never released and expires, so close it only when no request you serve is open.</p>
 <p><strong>Making a request and proving it needs the native prover</strong>, <code>pqtlsn</code> and
-<code>pqtlsn-sol</code>: build them from source (<a href="https://github.com/emberian/pqtlsn/blob/main/docs/BUILDING.md">docs/BUILDING.md</a>,
+<code>pqtlsn-sol</code>; with <code>pqtlsn bridge</code> running, <a href="prove/">a page drives it</a>. Build them from source (<a href="https://github.com/emberian/pqtlsn/blob/main/docs/BUILDING.md">docs/BUILDING.md</a>,
 <a href="https://github.com/emberian/pqtlsn/blob/main/docs/RUNNING_A_PROVER.md">docs/RUNNING_A_PROVER.md</a>).
 Release binaries will be built by <a href="https://github.com/emberian/pqtlsn/blob/main/docs/RELEASES.md">docs/RELEASES.md</a>'s
 recipe; no release has been cut yet.</p>

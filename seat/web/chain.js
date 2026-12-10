@@ -9,7 +9,9 @@
 //    and owner), reads the chain itself from the RPC endpoints entered here (never from the
 //    prover), waits for the submitter's commitment, and hands the page its signed Release, which
 //    the page sends as a transaction signed by the same key.
-// 4. "Close seat": once no unsettled request names it, the owner closes it (rent back).
+// 4. "Close seat": the owner closes it when it chooses; a 40-byte tombstone stays (the address is
+//    never reused), the rest of the rent comes back. A request naming it afterwards is never
+//    released and expires; releases made before still settle to the owner.
 //
 // Query parameters prefill the form: cluster=devnet|localnet|custom, rpc= (repeatable), program=,
 // commitment=, min_seat_fee=, expiry_slots=, engine= (repeatable), server= (repeatable),

@@ -359,7 +359,7 @@ async function viewRequest(out, addr, show, alive) {
   if (g.settles.length) out.append(settlementView(g));
   out.append(h("h2", {}, `Every transaction that named it (${events.length})`), table(["slot", "time", "transaction", "instructions"], events.map((e) => h("tr", {},
     h("td", {}, e.slot), h("td", {}, when(e.time)), h("td", {}, link(`tx/${e.sig}`, e.sig.slice(0, 16) + "…", "hash"), e.err ? h("span", { class: "bad" }, " failed") : ""),
-    h("td", {}, e.ixs.map((i) => i.d.name).join(", ") || h("span", { class: "dim" }, "(none of this program's)"))))));
+    h("td", { class: "wrap" }, e.ixs.map((i) => i.d.name).join(", ") || h("span", { class: "dim" }, "(none of this program's)"))))));
 }
 
 /** Who was paid what at settlement, from the Settle transaction's token balance changes (the
