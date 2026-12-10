@@ -1946,6 +1946,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "pqtlsn-registry-sentry"
+version = "0.1.0"
+dependencies = [
+ "pinocchio",
+ "pinocchio-system",
+ "pqtlsn-crypto",
+ "pqtlsn-sol-extract",
+ "pqtlsn-sol-wire",
+]
+
+[[package]]
 name = "pqtlsn-sbf-crypto"
 version = "0.1.0"
 
@@ -1967,6 +1978,7 @@ dependencies = [
  "base64",
  "litesvm",
  "pqtlsn-crypto",
+ "pqtlsn-registry-sentry",
  "pqtlsn-sbf-crypto",
  "pqtlsn-sol-consumer",
  "pqtlsn-sol-extract",

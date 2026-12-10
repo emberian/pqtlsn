@@ -60,6 +60,55 @@ pub fn pki_until(not_after: Option<u64>) -> TestPki {
     TestPki { root_der: root.der().to_vec(), chain: vec![leaf.der().to_vec()], other_chain: vec![other.der().to_vec()], leaf_key }
 }
 
+/// [`pki`] for the DNS name `name`, with the leaf key, the root and the leaf as DER, so that a
+/// stand-in server keeps one key across runs ([`pki_from_der`]).
+pub fn pki_named(name: &str) -> (TestPki, Vec<u8>) {
+    let root_key = KeyPair::generate_for(&PKCS_ED25519).unwrap();
+    let mut root_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    root_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let root = root_params.self_signed(&root_key).unwrap();
+    let issuer = Issuer::new(root_params, root_key);
+    let leaf_key = KeyPair::generate_for(&PKCS_ED25519).unwrap();
+    let leaf = CertificateParams::new(vec![name.to_string()]).unwrap().signed_by(&leaf_key, &issuer).unwrap();
+    let key_der = leaf_key.serialize_der();
+    (TestPki { root_der: root.der().to_vec(), chain: vec![leaf.der().to_vec()], other_chain: vec![leaf.der().to_vec()], leaf_key }, key_der)
+}
+
+/// A [`TestPki`] from a root, a leaf and the leaf's PKCS#8 key, as [`pki_named`] gave them.
+pub fn pki_from_der(root_der: Vec<u8>, leaf_der: Vec<u8>, key_der: &[u8]) -> TestPki {
+    let leaf_key = KeyPair::try_from(key_der).unwrap();
+    TestPki { root_der, chain: vec![leaf_der.clone()], other_chain: vec![leaf_der], leaf_key }
+}
+
+impl TestPki {
+    /// The leaf certificate (DER).
+    pub fn leaf_der(&self) -> &[u8] {
+        &self.chain[0]
+    }
+}
+
+/// Serve every connection on `listener`, a thread per connection, each answered with the HTTP
+/// bytes `response` returns when the connection arrives (a stand-in server whose answer changes
+/// between connections).
+pub fn serve_forever_with(
+    listener: TcpListener,
+    pki: TestPki,
+    group: NamedGroup,
+    suite: CipherSuite,
+    response: std::sync::Arc<dyn Fn() -> Vec<u8> + Send + Sync>,
+) {
+    let pki = std::sync::Arc::new(pki);
+    for conn in listener.incoming() {
+        let Ok(mut s) = conn else { continue };
+        let (pki, response) = (pki.clone(), response.clone());
+        std::thread::spawn(move || {
+            let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(120)));
+            let http: &'static [u8] = Box::leak(response().into_boxed_slice());
+            let _ = run(&mut s, &pki, group, suite, ServerFault::None, Shape::Bytes(http), &mut Seen::default());
+        });
+    }
+}
+
 pub const RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 14\r\nConnection: close\r\n\r\n{\"balance\":42}";
 
 /// `server_application_traffic_secret_0` of the last full handshake, published as soon as the

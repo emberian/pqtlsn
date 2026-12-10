@@ -713,6 +713,9 @@ struct RequestOptions {
     redact_body: bool,
     /// [`RequestSplit::ProverTail`] with `update_requested`: this prover seals the private body.
     prover_tail: bool,
+    /// Roots (DER) this prover verifies the server against instead of the Mozilla set: a local
+    /// stand-in server's. The seats verify under their own roots whatever the prover trusts.
+    roots: Vec<Vec<u8>>,
     /// The server's addresses, checked by the caller: the session dials these and never resolves
     /// the URL's host (`HttpsUrl::pin`). Empty: resolve it.
     server_addrs: Vec<std::net::SocketAddr>,
@@ -872,7 +875,10 @@ fn notarize(
         pqtlsn_mpc::chain::check_registered(&*sol.view, &sol.request).map_err(|e| e.to_string())?;
     }
     let started = std::time::Instant::now();
-    let policy = FlightPolicy::web(url.host.clone(), now_unix());
+    let mut policy = FlightPolicy::web(url.host.clone(), now_unix());
+    if !options.roots.is_empty() {
+        policy.roots = pqtlsn_tls::webpki::Roots::Custom(options.roots.clone());
+    }
     let mut in_process_relay = None;
     let mut _direct_endpoint = None;
     let mut session = match remote {
@@ -1461,7 +1467,7 @@ fn main() {
                     (None, Some(d)) => Remote::Direct(d),
                     (None, None) => Remote::InProcess,
                 },
-                &RequestOptions { data, notary_holds_connection, proved_tail, redact_body, prover_tail, server_addrs: Vec::new() },
+                &RequestOptions { data, notary_holds_connection, proved_tail, redact_body, prover_tail, roots: Vec::new(), server_addrs: Vec::new() },
                 &out,
                 sol.as_ref(),
             )

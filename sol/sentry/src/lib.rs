@@ -1,0 +1,519 @@
+//! A registry sentry, an example consumer of sol-pqtlsn (`docs/REGISTRY_SENTRY.md`).
+//!
+//! It keeps, per (crate, version), what the registry itself said in **readings**: FULFILLED
+//! sol-pqtlsn requests, joint and fully disclosed, whose response the chain decrypted and whose
+//! values ([`queries`]) it extracted, made under a server key and by a seat the sentry's creator
+//! listed. The source is a parameter of the sentry ([`SOURCE_CRATES_IO`] is the one built: the
+//! per-version document `GET /api/v1/crates/<crate>/<version>`). Two readings that cannot both be
+//! true raise an **alarm**, permissionlessly, with both readings copied into the account:
+//! * [`ALARM_CHANGED`]: one version, one publication time, two checksums. The registry never
+//!   replaces a published version's file, so one of the readings is false or the registry served
+//!   two files under one version.
+//! * [`ALARM_REPUBLISHED`]: one version, two publication times. crates.io lets a young or
+//!   little-used crate be deleted and its name registered again 24 hours later, by anyone; the
+//!   version was published twice, which is exactly what a pinned checksum must hear about.
+//!
+//! An alarm says one of the two readings is false or the registry's record of the version changed,
+//! never which, so no money moves on it. A yank is recorded as an event (it can be undone).
+//!
+//! Instructions (`tag u8` first):
+//! * 0 `Init {sol_program (32), source u8, name_len u8, name, max_age_s u32, n_keys u8,
+//!   n_keys x spki_sha256 (32), n_seats u8, n_seats x seat (32)}` `[creator s w, sentry w, system]`:
+//!   the sentry `["sentry", creator]`, the creator its admin, `name` the server;
+//! * 1 `SetTerms {max_age_s u32, n_keys u8, keys, n_seats u8, seats}` `[admin s, sentry w]`: the
+//!   program, the source and the server name never change;
+//! * 2 `Track {crate_len u8, crate, version_len u8, version}` `[payer s w, sentry, artifact w,
+//!   system]`, anyone: the artifact `["artifact", sentry, Keccak(crate 0 version)]`;
+//! * 3 `Record {}` `[caller s, sentry, artifact w, request]`, anyone: a fresh reading
+//!   ([`layout::sentry::MAX_AGE`]), compared with the first one the artifact holds;
+//! * 4 `Contradict {}` `[caller s, sentry, artifact w, request_a, request_b]`, anyone: any two
+//!   readings, of any age, that contradict each other.
+#![cfg_attr(target_os = "solana", no_std)]
+
+use pqtlsn_sol_extract::{Query, Seg, TYPE_BOOL, TYPE_STRING};
+use pqtlsn_sol_wire::{account, Keccak};
+
+/// Account layouts. Every account opens with an 8-byte magic whose last byte is its version.
+pub mod layout {
+    /// The sentry: what it reads and whom it trusts.
+    pub mod sentry {
+        pub const MAGIC: [u8; 8] = *b"PQRSNTR1";
+        pub const SOL_PROGRAM: usize = 8; // 32
+        pub const ADMIN: usize = 40; // 32
+        /// A reading's `Date` at most this many seconds before the chain clock at `Record`.
+        pub const MAX_AGE: usize = 72; // u32
+        /// [`crate::SOURCE_CRATES_IO`].
+        pub const SOURCE: usize = 76; // u8
+        pub const BUMP: usize = 77; // u8
+        pub const N_KEYS: usize = 78; // u8
+        pub const N_SEATS: usize = 79; // u8
+        pub const NAME_LEN: usize = 80; // u8
+        /// `pqtlsn_sol_wire::digest::server_id(name, key)` of each pinned key, computed at `Init`
+        /// and `SetTerms`.
+        pub const SERVER_IDS: usize = 88; // MAX_KEYS x 32
+        /// The pinned keys themselves (SHA-256 of the SubjectPublicKeyInfo), for readers.
+        pub const SPKIS: usize = SERVER_IDS + 32 * MAX_KEYS;
+        pub const SEATS: usize = SPKIS + 32 * MAX_KEYS; // MAX_SEATS x 32
+        pub const NAME: usize = SEATS + 32 * MAX_SEATS; // MAX_NAME
+        pub const LEN: usize = NAME + MAX_NAME;
+        pub const MAX_KEYS: usize = 8;
+        pub const MAX_SEATS: usize = 8;
+        pub const MAX_NAME: usize = 64;
+        pub const SEED: &[u8] = b"sentry";
+    }
+
+    /// One (crate, version) and what was read of it.
+    pub mod artifact {
+        pub const MAGIC: [u8; 8] = *b"PQRSART1";
+        pub const SENTRY: usize = 8; // 32
+        /// `pqtlsn_sol_wire::digest::template_digest` of [`crate::encoded_template`], computed at
+        /// `Track`.
+        pub const TEMPLATE: usize = 40; // 32
+        pub const BUMP: usize = 72; // u8
+        pub const CRATE_LEN: usize = 73; // u8
+        pub const VERSION_LEN: usize = 74; // u8
+        /// 0, or the kind of the first alarm raised ([`crate::ALARM_CHANGED`],
+        /// [`crate::ALARM_REPUBLISHED`]); it is never cleared.
+        pub const ALARM: usize = 75; // u8
+        /// The `yanked` value of the latest reading.
+        pub const YANKED: usize = 76; // u8
+        pub const COUNT: usize = 80; // u32, readings recorded
+        pub const ALARM_COUNT: usize = 84; // u32, contradictions found (the first is kept)
+        /// The first reading recorded ([`crate::Reading`], [`crate::Reading::LEN`] bytes).
+        pub const FIRST: usize = 88;
+        /// The reading with the latest `Date`.
+        pub const LATEST: usize = FIRST + crate::Reading::LEN;
+        /// The first reading with `yanked` true (all zero until there is one).
+        pub const FIRST_YANKED: usize = LATEST + crate::Reading::LEN;
+        /// The first alarm's two readings, the stored one first.
+        pub const ALARM_A: usize = FIRST_YANKED + crate::Reading::LEN;
+        pub const ALARM_B: usize = ALARM_A + crate::Reading::LEN;
+        pub const ALARM_SLOT: usize = ALARM_B + crate::Reading::LEN; // u64
+        /// Who sent the instruction that raised it.
+        pub const ALARM_BY: usize = ALARM_SLOT + 8; // 32
+        pub const CRATE: usize = ALARM_BY + 32; // MAX_CRATE
+        pub const VERSION: usize = CRATE + MAX_CRATE; // MAX_VERSION
+        pub const LEN: usize = VERSION + MAX_VERSION;
+        /// crates.io's limit on a crate name.
+        pub const MAX_CRATE: usize = 64;
+        pub const MAX_VERSION: usize = 64;
+        pub const SEED: &[u8] = b"artifact";
+    }
+}
+
+/// crates.io's per-version API document.
+pub const SOURCE_CRATES_IO: u8 = 1;
+
+pub const ALARM_CHANGED: u8 = 1;
+pub const ALARM_REPUBLISHED: u8 = 2;
+
+/// Refusals, as `ProgramError::Custom` codes.
+pub mod refuse {
+    /// An account is not what the instruction names (owner, magic, address, sentry).
+    pub const ACCOUNT: u32 = 1;
+    /// The request account is not a sol-pqtlsn request of the sentry's program at its own address.
+    pub const NOT_REQUEST: u32 = 2;
+    pub const NOT_FULFILLED: u32 = 3;
+    /// Not a joint request with the response disclosed.
+    pub const POLICY: u32 = 4;
+    /// The server is not the sentry's name under a pinned key.
+    pub const SERVER: u32 = 5;
+    pub const TEMPLATE: u32 = 6;
+    /// The queries are not the ones [`crate::queries`] builds.
+    pub const QUERIES: u32 = 7;
+    pub const SEAT: u32 = 8;
+    /// No `Date`, or one more than [`crate::FUTURE_S`] ahead of the chain clock.
+    pub const DATE: u32 = 9;
+    /// A `Date` older than the sentry's `max_age_s` (at `Record`).
+    pub const STALE: u32 = 10;
+    /// A value of the wrong form (checksum, timestamp, boolean).
+    pub const VALUE: u32 = 11;
+    /// The body is about another crate or version.
+    pub const SUBJECT: u32 = 12;
+    /// `Contradict`: the two readings agree (or are one request).
+    pub const NO_CONTRADICTION: u32 = 14;
+    /// A malformed instruction or term (a name, a list too long, an unknown source).
+    pub const TERMS: u32 = 15;
+}
+
+/// A `Date` at most this far ahead of the chain clock (FEEDS.md §0.1).
+pub const FUTURE_S: u64 = 60;
+pub const CONTENT_TYPE: &[u8] = b"application/json";
+/// The body limit of every query (a version document is about 2 kB).
+pub const MAX_BODY: u32 = 1 << 14;
+pub const N_QUERIES: usize = 5;
+/// The longest request text [`request_text`] builds.
+pub const MAX_REQUEST: usize = 512;
+
+/// A crate name as crates.io accepts one: ASCII letters, digits, `-` and `_`, starting with a
+/// letter, at most 64 bytes.
+#[must_use]
+pub fn valid_crate(c: &[u8]) -> bool {
+    !c.is_empty()
+        && c.len() <= layout::artifact::MAX_CRATE
+        && c[0].is_ascii_alphabetic()
+        && c.iter().all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+/// A semantic version's characters: nothing that needs escaping in a path or in a JSON string.
+#[must_use]
+pub fn valid_version(v: &[u8]) -> bool {
+    !v.is_empty() && v.len() <= layout::artifact::MAX_VERSION && v.iter().all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
+}
+
+/// A DNS name the template's `Host` carries.
+#[must_use]
+pub fn valid_host(h: &[u8]) -> bool {
+    !h.is_empty()
+        && h.len() <= layout::sentry::MAX_NAME
+        && h.iter().all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'.'))
+}
+
+/// The GET a reading sends, exactly as `pqtlsn_tls::http::build_get_request` builds it for
+/// `https://<host>/api/v1/crates/<crate>/<version>` with no extra header: written to `out`, its
+/// length returned. Its `User-Agent: pqtlsn/0.1` names the application, as crates.io's data
+/// access policy asks of API clients, and nothing else.
+#[must_use]
+pub fn request_text(source: u8, host: &[u8], krate: &[u8], version: &[u8], out: &mut [u8]) -> Option<usize> {
+    if source != SOURCE_CRATES_IO || !valid_host(host) || !valid_crate(krate) || !valid_version(version) {
+        return None;
+    }
+    let parts: [&[u8]; 8] = [
+        b"GET /api/v1/crates/",
+        krate,
+        b"/",
+        version,
+        b" HTTP/1.1\r\nHost: ",
+        host,
+        b"\r\nUser-Agent: pqtlsn/0.1\r\nAccept: */*\r\n",
+        b"Connection: close\r\n\r\n",
+    ];
+    let mut at = 0;
+    for p in parts {
+        out.get_mut(at..at + p.len())?.copy_from_slice(p);
+        at += p.len();
+    }
+    Some(at)
+}
+
+/// [`request_text`] in the template encoding (`pqtlsn_tls::request::encode_template` with no
+/// private range): `u32 len || text || u32 0`, big-endian.
+#[must_use]
+pub fn encoded_template(source: u8, host: &[u8], krate: &[u8], version: &[u8], out: &mut [u8; MAX_REQUEST + 8]) -> Option<usize> {
+    let n = request_text(source, host, krate, version, &mut out[4..4 + MAX_REQUEST])?;
+    out[..4].copy_from_slice(&(n as u32).to_be_bytes());
+    out[4 + n..8 + n].copy_from_slice(&[0; 4]);
+    Some(n + 8)
+}
+
+/// The template digest a reading of (crate, version) at `host` carries.
+#[must_use]
+pub fn template_digest<H: Keccak>(h: &H, source: u8, host: &[u8], krate: &[u8], version: &[u8]) -> Option<[u8; 32]> {
+    let mut buf = [0u8; MAX_REQUEST + 8];
+    let n = encoded_template(source, host, krate, version, &mut buf)?;
+    Some(pqtlsn_sol_wire::digest::template_digest(h, &buf[..n]))
+}
+
+/// The seed of an artifact under its sentry: `Keccak(crate 0 version)`.
+#[must_use]
+pub fn artifact_key<H: Keccak>(h: &H, krate: &[u8], version: &[u8]) -> [u8; 32] {
+    h.hashv(&[krate, &[0], version])
+}
+
+/// Query `k` of a reading, over `application/json` with a `Date` required: `/version/crate`,
+/// `/version/num`, `/version/checksum` (the SHA-256 of the `.crate` file), `/version/created_at`
+/// (strings) and `/version/yanked` (bool), for `k` 0 to 4.
+#[must_use]
+#[inline(never)]
+pub fn query(source: u8, k: usize) -> Option<[u8; Query::SIZE]> {
+    if source != SOURCE_CRATES_IO {
+        return None;
+    }
+    let (key, ty): (&[u8], u8) = match k {
+        0 => (b"crate", TYPE_STRING),
+        1 => (b"num", TYPE_STRING),
+        2 => (b"checksum", TYPE_STRING),
+        3 => (b"created_at", TYPE_STRING),
+        4 => (b"yanked", TYPE_BOOL),
+        _ => return None,
+    };
+    Query::json(CONTENT_TYPE, &[Seg::Key(b"version"), Seg::Key(key)], ty, MAX_BODY, true).ok().map(|q| q.encode())
+}
+
+/// Every query of a reading, in order ([`query`]); a request carries them concatenated.
+#[must_use]
+pub fn queries(source: u8) -> Option<[[u8; Query::SIZE]; N_QUERIES]> {
+    let mut out = [[0u8; Query::SIZE]; N_QUERIES];
+    for (k, q) in out.iter_mut().enumerate() {
+        *q = query(source, k)?;
+    }
+    Some(out)
+}
+
+/// Whether the request's query bytes (`asked`, from its first query on) are exactly the
+/// [`query`]s of `source`, built one at a time (an SBF frame is 4 KiB).
+#[inline(never)]
+fn same_queries(source: u8, asked: &[u8], n: u8) -> bool {
+    usize::from(n) == N_QUERIES
+        && (0..N_QUERIES).all(|k| query(source, k).is_some_and(|q| asked.get(k * Query::SIZE..(k + 1) * Query::SIZE) == Some(&q[..])))
+}
+
+/// One reading as the artifact stores it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct Reading {
+    pub request: [u8; 32],
+    pub seat: [u8; 32],
+    pub server_id: [u8; 32],
+    /// The `.crate` file's SHA-256.
+    pub checksum: [u8; 32],
+    /// The version's publication time, nanoseconds since the epoch ([`parse_rfc3339`]).
+    pub created: u64,
+    /// The server's `Date`, unix seconds.
+    pub date: u64,
+    /// The slot the request concluded.
+    pub slot: u64,
+    pub yanked: bool,
+}
+
+impl Reading {
+    pub const LEN: usize = 4 * 32 + 3 * 8 + 8;
+
+    #[must_use]
+    pub fn to_bytes(&self) -> [u8; Self::LEN] {
+        let mut o = [0u8; Self::LEN];
+        o[..32].copy_from_slice(&self.request);
+        o[32..64].copy_from_slice(&self.seat);
+        o[64..96].copy_from_slice(&self.server_id);
+        o[96..128].copy_from_slice(&self.checksum);
+        o[128..136].copy_from_slice(&self.created.to_le_bytes());
+        o[136..144].copy_from_slice(&self.date.to_le_bytes());
+        o[144..152].copy_from_slice(&self.slot.to_le_bytes());
+        o[152] = u8::from(self.yanked);
+        o
+    }
+
+    #[must_use]
+    pub fn from_bytes(b: &[u8]) -> Option<Self> {
+        let b: &[u8; Self::LEN] = b.get(..Self::LEN)?.try_into().ok()?;
+        let a32 = |at: usize| -> [u8; 32] { b[at..at + 32].try_into().unwrap_or([0; 32]) };
+        let u64_at = |at: usize| u64::from_le_bytes(b[at..at + 8].try_into().unwrap_or([0; 8]));
+        Some(Self {
+            request: a32(0),
+            seat: a32(32),
+            server_id: a32(64),
+            checksum: a32(96),
+            created: u64_at(128),
+            date: u64_at(136),
+            slot: u64_at(144),
+            yanked: b[152] != 0,
+        })
+    }
+}
+
+/// What a request must match to be a reading of one artifact under one sentry.
+pub struct Terms<'a> {
+    pub source: u8,
+    /// `server_id(name, key)` of every pinned key.
+    pub server_ids: &'a [[u8; 32]],
+    pub seats: &'a [[u8; 32]],
+    pub template: [u8; 32],
+    pub krate: &'a [u8],
+    pub version: &'a [u8],
+}
+
+fn hex_nibble(c: u8) -> Option<u8> {
+    match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        _ => None,
+    }
+}
+
+/// 64 lowercase hex digits.
+#[must_use]
+pub fn parse_sha256(v: &[u8]) -> Option<[u8; 32]> {
+    if v.len() != 64 {
+        return None;
+    }
+    let mut o = [0u8; 32];
+    for (i, b) in o.iter_mut().enumerate() {
+        *b = hex_nibble(v[2 * i])? << 4 | hex_nibble(v[2 * i + 1])?;
+    }
+    Some(o)
+}
+
+fn digits(v: &[u8]) -> Option<u64> {
+    if v.is_empty() {
+        return None;
+    }
+    v.iter().try_fold(0u64, |x, &b| if b.is_ascii_digit() { Some(x * 10 + u64::from(b - b'0')) } else { None })
+}
+
+/// Days from 1970-01-01 to `y-m-d` of the proleptic Gregorian calendar (Hinnant's
+/// `days_from_civil`), for `y >= 1970`.
+fn days_from_civil(y: u64, m: u64, d: u64) -> u64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y / 400;
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// `YYYY-MM-DDTHH:MM:SS[.fraction]Z` (UTC, 1 to 9 fraction digits, years 1970 to 2500) as
+/// nanoseconds since the epoch: two spellings of one instant (`.37751Z`, `.377510Z`) are one
+/// value, so a reformatted timestamp is never taken for another publication.
+#[must_use]
+pub fn parse_rfc3339(v: &[u8]) -> Option<u64> {
+    let (main, rest) = v.split_at_checked(19)?;
+    let sep = |i: usize, c: u8| main[i] == c;
+    if !(sep(4, b'-') && sep(7, b'-') && sep(10, b'T') && sep(13, b':') && sep(16, b':')) {
+        return None;
+    }
+    let (y, mo, d) = (digits(&main[..4])?, digits(&main[5..7])?, digits(&main[8..10])?);
+    let (h, mi, s) = (digits(&main[11..13])?, digits(&main[14..16])?, digits(&main[17..19])?);
+    if !(1970..=2500).contains(&y) || !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || s > 59 {
+        return None;
+    }
+    let nanos = match rest {
+        [b'Z'] => 0,
+        [b'.', frac @ .., b'Z'] if (1..=9).contains(&frac.len()) => digits(frac)? * 10u64.pow(9 - frac.len() as u32),
+        _ => return None,
+    };
+    let secs = days_from_civil(y, mo, d) * 86_400 + h * 3600 + mi * 60 + s;
+    secs.checked_mul(1_000_000_000)?.checked_add(nanos)
+}
+
+/// The reading in request account bytes `data` at address `request`, under `t`; the caller has
+/// checked that the account is the sentry's sol-pqtlsn program's, at its own request address. The
+/// `Date` is checked against the chain clock `now` (not ahead of it by more than [`FUTURE_S`];
+/// with `max_age`, not older than that).
+pub fn reading_of(data: &[u8], request: [u8; 32], t: &Terms<'_>, now: u64, max_age: Option<u64>) -> Result<Reading, u32> {
+    let ans = account::answer(data).ok_or(refuse::NOT_FULFILLED)?;
+    if ans.shape != account::request::SHAPE_JOINT || ans.disclosure != account::request::DISCLOSE_FULL {
+        return Err(refuse::POLICY);
+    }
+    if !t.server_ids.contains(&ans.server_id) {
+        return Err(refuse::SERVER);
+    }
+    if ans.template != t.template {
+        return Err(refuse::TEMPLATE);
+    }
+    if !same_queries(t.source, ans.query, ans.n_queries) {
+        return Err(refuse::QUERIES);
+    }
+    if !t.seats.contains(&ans.seat) {
+        return Err(refuse::SEAT);
+    }
+    if ans.date_unix == 0 || ans.date_unix > now.saturating_add(FUTURE_S) {
+        return Err(refuse::DATE);
+    }
+    if max_age.is_some_and(|m| now.saturating_sub(ans.date_unix) > m) {
+        return Err(refuse::STALE);
+    }
+    let value = |k: usize, kind: u8| account::result(data, k).filter(|r| r.code == 0 && r.kind == kind).map(|r| r.value).ok_or(refuse::VALUE);
+    if value(0, TYPE_STRING)? != t.krate || value(1, TYPE_STRING)? != t.version {
+        return Err(refuse::SUBJECT);
+    }
+    let checksum = parse_sha256(value(2, TYPE_STRING)?).ok_or(refuse::VALUE)?;
+    let created = parse_rfc3339(value(3, TYPE_STRING)?).ok_or(refuse::VALUE)?;
+    let yanked = match value(4, TYPE_BOOL)? {
+        b"true" => true,
+        b"false" => false,
+        _ => return Err(refuse::VALUE),
+    };
+    Ok(Reading { request, seat: ans.seat, server_id: ans.server_id, checksum, created, date: ans.date_unix, slot: ans.slot, yanked })
+}
+
+/// Whether two readings of one version contradict each other: another publication time
+/// ([`ALARM_REPUBLISHED`]), or one publication with two checksums ([`ALARM_CHANGED`]); 0 if they
+/// agree.
+#[must_use]
+pub fn conflict(a: &Reading, b: &Reading) -> u8 {
+    if a.created != b.created {
+        ALARM_REPUBLISHED
+    } else if a.checksum != b.checksum {
+        ALARM_CHANGED
+    } else {
+        0
+    }
+}
+
+/// What an artifact remembers of its readings.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct History {
+    pub count: u32,
+    pub first: Reading,
+    pub latest: Reading,
+    pub first_yanked: Option<Reading>,
+}
+
+impl History {
+    /// Take reading `r`: the alarm it raises against the first reading, if any (any reading that
+    /// differs from another differs from the first or is contradicted by it), and the history
+    /// updated with it.
+    pub fn take(&mut self, r: &Reading) -> Option<u8> {
+        if self.count == 0 {
+            *self = History { count: 1, first: *r, latest: *r, first_yanked: r.yanked.then_some(*r) };
+            return None;
+        }
+        let alarm = conflict(&self.first, r);
+        if r.date >= self.latest.date {
+            self.latest = *r;
+        }
+        if r.yanked && self.first_yanked.is_none() {
+            self.first_yanked = Some(*r);
+        }
+        self.count = self.count.saturating_add(1);
+        (alarm != 0).then_some(alarm)
+    }
+
+    /// From an artifact's bytes.
+    #[must_use]
+    pub fn read(d: &[u8]) -> Option<Self> {
+        use layout::artifact as A;
+        let count = u32::from_le_bytes(d.get(A::COUNT..A::COUNT + 4)?.try_into().ok()?);
+        let fy = Reading::from_bytes(d.get(A::FIRST_YANKED..)?)?;
+        Some(Self {
+            count,
+            first: Reading::from_bytes(d.get(A::FIRST..)?)?,
+            latest: Reading::from_bytes(d.get(A::LATEST..)?)?,
+            first_yanked: (fy.request != [0; 32]).then_some(fy),
+        })
+    }
+
+    /// Into an artifact's bytes (with the latest `yanked` value).
+    pub fn write(&self, d: &mut [u8]) -> Option<()> {
+        use layout::artifact as A;
+        d.get_mut(A::COUNT..A::COUNT + 4)?.copy_from_slice(&self.count.to_le_bytes());
+        for (at, r) in [(A::FIRST, self.first), (A::LATEST, self.latest), (A::FIRST_YANKED, self.first_yanked.unwrap_or_default())] {
+            d.get_mut(at..at + Reading::LEN)?.copy_from_slice(&r.to_bytes());
+        }
+        *d.get_mut(A::YANKED)? = u8::from(self.latest.yanked);
+        Some(())
+    }
+}
+
+/// Store alarm `kind` between `stored` and `new` in artifact bytes `d`, raised by `by` at `slot`:
+/// the first alarm is kept, every one is counted.
+pub fn raise(d: &mut [u8], kind: u8, stored: &Reading, new: &Reading, slot: u64, by: &[u8; 32]) -> Option<()> {
+    use layout::artifact as A;
+    let n = u32::from_le_bytes(d.get(A::ALARM_COUNT..A::ALARM_COUNT + 4)?.try_into().ok()?);
+    d.get_mut(A::ALARM_COUNT..A::ALARM_COUNT + 4)?.copy_from_slice(&n.saturating_add(1).to_le_bytes());
+    if *d.get(A::ALARM)? != 0 {
+        return Some(());
+    }
+    d[A::ALARM] = kind;
+    d.get_mut(A::ALARM_A..A::ALARM_A + Reading::LEN)?.copy_from_slice(&stored.to_bytes());
+    d.get_mut(A::ALARM_B..A::ALARM_B + Reading::LEN)?.copy_from_slice(&new.to_bytes());
+    d.get_mut(A::ALARM_SLOT..A::ALARM_SLOT + 8)?.copy_from_slice(&slot.to_le_bytes());
+    d.get_mut(A::ALARM_BY..A::ALARM_BY + 32)?.copy_from_slice(by);
+    Some(())
+}
+
+#[cfg(target_os = "solana")]
+mod program;
+
+#[cfg(test)]
+mod tests;

@@ -151,6 +151,11 @@ pub(crate) struct ProveArgs {
     /// Stop once the answer is on-chain: do not settle or close.
     #[arg(long)]
     no_settle: bool,
+    /// A root certificate (DER file) to verify the server against instead of the Mozilla roots;
+    /// may be repeated. For a local stand-in server: the seat verifies under its own roots, so
+    /// this changes nothing the chain or a receipt's verifier accepts.
+    #[arg(long = "roots")]
+    roots: Vec<PathBuf>,
 }
 
 /// The `pqtlsn-sol` client, run by argument vector.
@@ -479,6 +484,7 @@ pub(crate) fn prove(a: &ProveArgs) -> Result<(), String> {
             proved_tail: false,
             redact_body: false,
             prover_tail: false,
+            roots: a.roots.iter().map(|p| std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()))).collect::<Result<_, _>>()?,
             server_addrs: url.pin.clone(),
         },
         &receipt_path.to_string_lossy(),

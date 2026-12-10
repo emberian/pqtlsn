@@ -371,6 +371,16 @@ chain (`tests/asymmetric.rs`), not yet on a validator. The last validator run (2
 `solana-test-validator` 4.0.2) was of the seat sets since cut: api.kraken.com `GET /0/public/Time`, three
 `pqtlsn notary-daemon` seats with `t = 2`, FULFILLED in three runs; its record is in the parking document above.
 
+**An example: a registry sentry** ([`docs/REGISTRY_SENTRY.md`](docs/REGISTRY_SENTRY.md), `sol/sentry`). A program
+that keeps, per (crate, version), what crates.io's API said (the `.crate` file's SHA-256, the publication time, the
+yank), each from a reading whose response the chain decrypted and parsed itself, made under a pinned server key by
+a listed seat. Two readings of one version with one publication time and two checksums raise `CHANGED`; two
+publication times raise `REPUBLISHED` (crates.io lets a young crate be deleted and its name taken again); a yank is
+an event. Anyone records a reading or raises an alarm; an alarm says one of two readings is false or the registry
+changed its record, never which, so no money moves. On a local validator (2026-12-10): serde, anyhow and log from
+crates.io, 9 transactions and 7.2 to 7.8 s a reading, the whole response opened in one transaction (0.71 to 0.87M
+CU); the alarm paths and five refused forgeries against a local stand-in server.
+
 ## Machine-checked
 
 - `lean/` (no dependencies): each circuit the engines evaluate for SHA-256 and SHA-512 compression,
