@@ -46,6 +46,8 @@ pub struct SessionParty {
     /// A1 ([`crate::kschedule::a1_stage`], gated) keep for a fact proved after the reveal
     /// ([`crate::fact`]). `None` under resumption.
     pub(crate) sats_wires: Option<Vec<Handle>>,
+    /// The response check has run ([`SessionParty::check_response`]): it runs once per `SATS_0`.
+    pub(super) response_checked: bool,
     /// `CATS_1` after a client key update: at a seat from the key-update stage, at the prover
     /// once the seats hand it over after the response commitment.
     pub(super) client_update: Option<Vec<u8>>,
@@ -176,6 +178,7 @@ impl SessionParty {
             pad_salt: None,
             client_keys: None,
             sats_wires: None,
+            response_checked: false,
             client_update: None,
             tail: None,
             request_records: Vec::new(),
@@ -778,10 +781,25 @@ impl SessionParty {
             return Err(MpcError::Protocol("the response is already committed"));
         }
         // Chain-ordered release: the response goes to the chain, not to the seats. The prover
-        // commits to it there; every party's statement names none.
+        // commits to it there; every party's statement names none. Under the response check the
+        // prover first shows the seat the records, both check them in the computation, and the
+        // prover commits the records its rule admits ([`crate::respcheck::commit_rule`]) or none.
         if self.cfg.release == ReleaseOrder::ChainOrdered {
+            let mut admitted: Option<Vec<Vec<u8>>> = None;
+            if self.cfg.response_check != crate::session::ResponseCheck::Off {
+                let (recs, verdicts) = self.check_response(records)?;
+                let close = self.cfg.response_check == crate::session::ResponseCheck::TagsAndClose;
+                if self.party.me() == 0 {
+                    let n = crate::respcheck::commit_rule(&recs, &verdicts, close)
+                        .map_err(|_| MpcError::Refused("the checked response breaks the commit rule"))?;
+                    admitted = Some(recs[..n].to_vec());
+                }
+            }
             if self.party.me() == 0 {
-                let recs = records.ok_or(MpcError::Protocol("the prover holds the response"))?;
+                let recs = match &admitted {
+                    Some(a) => a.as_slice(),
+                    None => records.ok_or(MpcError::Protocol("the prover holds the response"))?,
+                };
                 let c = crate::quorum::chain_response_commitment(recs).ok_or(MpcError::Malformed("a response the program would not seal"))?;
                 self.chain_response = Some((c, recs.to_vec()));
             }
@@ -810,7 +828,8 @@ impl SessionParty {
     /// records (`records`, from sequence number 0 under `SATS_0`; the seat passes `None`), the
     /// server key and IV are derived from the kept `SATS_0`, and both learn per record whether its
     /// tag is correct and, if so, its last plaintext byte and, for a 3-byte inner plaintext, its
-    /// alert bytes. The prover then commits under [`crate::respcheck::commit_rule`].
+    /// alert bytes. The prover then commits under [`crate::respcheck::commit_rule`]. It runs once:
+    /// a second call is refused, whatever the first one gave.
     pub fn check_response(&mut self, records: Option<&[Vec<u8>]>) -> Result<(Vec<Vec<u8>>, Vec<crate::respcheck::Verdict>)> {
         if self.cfg.release != ReleaseOrder::ChainOrdered || self.party.n() != 2 {
             return Err(MpcError::Protocol("the response check runs in a two-party chain-ordered session"));
@@ -819,6 +838,11 @@ impl SessionParty {
             return Err(MpcError::Protocol("the response check is built for ChaCha20-Poly1305"));
         }
         let sats = self.sats_wires.clone().ok_or(MpcError::Protocol("application keys first"))?;
+        // Once: a second run would draw fresh challenges against the same record keys, which the
+        // check's bound does not allow (a failed or aborted check ends the session).
+        if std::mem::replace(&mut self.response_checked, true) {
+            return Err(MpcError::Refused("the response check runs once per session"));
+        }
         let recs = if self.party.me() == 0 {
             let r = records.ok_or(MpcError::Protocol("the prover holds the response"))?;
             self.party.net.send(1, frame_records(r))?;

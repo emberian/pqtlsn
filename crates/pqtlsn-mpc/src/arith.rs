@@ -275,6 +275,50 @@ mod tests {
         assert_eq!(acc(&altered, &summed), acc(&c, &honest));
     }
 
+    /// What a skewing sender gains in ECtF (two parties): on `λ² = λ · λ` it adds `e * 2^t` to its
+    /// messages, `e` times its own share of `λ` to its own output (so the error is `e λ`), and
+    /// `-e g` for a guess `g`. The x-coordinate comes out right exactly when `g = λ`: the server's
+    /// `Finished` then answers a predicate of the cheater's choosing about the ephemeral slope. It
+    /// never yields another valid secret: any other outcome is a different x-coordinate, which the
+    /// server, computing its X25519 secret itself, does not share.
+    #[test]
+    fn a_skewing_sender_in_ectf_tests_a_guess_of_the_slope() {
+        let mut prg = Prg::new(&[61; 32], 0);
+        let base = WeiPoint::basepoint();
+        let points: Vec<WeiPoint> = (0..2).map(|_| base.mul(&random_cofactor_scalar(&mut prg)).unwrap()).collect();
+        let sum = points[0].add(&points[1]).unwrap();
+        let slope = points[1].y.sub(&points[0].y).mul(&points[1].x.sub(&points[0].x).invert());
+        let e = Fe25519::random(&mut prg);
+        let other = slope.add(&Fe25519::ONE);
+        for (guess, right) in [(slope, true), (other, false)] {
+            let (mut parties, _) = local_parties(2);
+            all_ok(run_all(&mut parties, Party::setup_ot)).unwrap();
+            all_ok(run_all(&mut parties, |p| p.ensure_abits(4 * 255))).unwrap();
+            let xs = all_ok(run_all(&mut parties, |p| {
+                // `ectf` for two parties, with party 1 deviating on lam2.
+                let me = p.me();
+                let zero = Fe25519::ZERO;
+                let (xs, ys) = if me == 0 { (points[0].x, points[0].y) } else { (zero, zero) };
+                let (xi, yi) = if me == 1 { (points[1].x, points[1].y) } else { (zero, zero) };
+                let (dx, dy) = (xi.sub(&xs), yi.sub(&ys));
+                let rho = Fe25519::random(&mut p.prg);
+                let masked = p.arith_mul(&[dx], &[rho])?;
+                let opened = p.arith_open(&masked)?[0];
+                let inv = rho.mul(&opened.invert());
+                let lam = p.arith_mul(&[dy], &[inv])?[0];
+                let skew = if me == 1 { vec![e] } else { Vec::new() };
+                let mut lam2 = p.mul_skewed(&[lam], &[lam], &skew)?[0];
+                if me == 1 {
+                    lam2 = lam2.add(&e.mul(&lam)).sub(&e.mul(&guess));
+                }
+                Ok(lam2.sub(&xs).sub(&xi))
+            }))
+            .unwrap();
+            let x = xs[0].add(&xs[1]);
+            assert_eq!(x == sum.x, right, "guess right: {right}");
+        }
+    }
+
     #[test]
     fn ectf_shares_the_x_coordinate_of_the_sum() {
         for n in [2usize, 3, 4] {

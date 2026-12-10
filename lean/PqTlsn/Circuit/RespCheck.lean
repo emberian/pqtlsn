@@ -121,8 +121,8 @@ def respVerdict (Ap As Bp Bs accp accs r : Vector Lin 130) (s T : Vector Lin 128
   let rec ← eqV (m := 129) a rb
   let tag ← addN (n := 126) (low128 acc) s
   let teq ← eqV (m := 127) tag T
-  let x1 ← mulMod l1 Bs
-  let x2 ← mulMod l2 accs
+  let x1 ← mulMod Bs l1
+  let x2 ← mulMod accs l2
   let z1 ← addShares As x1
   let z ← addShares z1 x2
   let dz ← mulMod dl z
@@ -140,8 +140,8 @@ def verdictSpec (Ap As Bp Bs accp accs r s T l1 l2 dl k mm : Nat) : Bool :=
   let a := (Ap + As) % p1305
   let b := (Bp + Bs) % p1305
   let acc := (accp + accs) % p1305
-  let z := (As + (l1 * Bs) % p1305 % p1305) % p1305
-  let z := (z + (l2 * accs) % p1305 % p1305) % p1305
+  let z := (As + (Bs * l1) % p1305 % p1305) % p1305
+  let z := (z + (accs * l2) % p1305 % p1305) % p1305
   decide (a = (r * b) % p1305) && decide ((acc % 2 ^ 128 + s) % 2 ^ 128 = T) &&
     decide (((dl * z) % p1305 + k) % p1305 = mm % p1305)
 
@@ -170,18 +170,18 @@ theorem respVerdict_sound (Ap As Bp Bs accp accs r : Vector Lin 130) (s T : Vect
     fun tag => ?_
   refine Sound.bind (eqV_sound (m := 127) tag T (((Vaccp + Vaccs) % p1305 % 2 ^ 128 + Vs) % 2 ^ 128) VT
     (hlt128 _) hT) fun teq => ?_
-  refine Sound.bind (mulMod_sound l1 Bs VL1 VBs h8 h4) fun x1 => ?_
-  refine Sound.bind (mulMod_sound l2 accs VL2 Vaccs h9 h6) fun x2 => ?_
-  refine Sound.bind (addShares_sound As x1 VAs (VL1 * VBs % p1305) h2 (hlt _)) fun z1 => ?_
-  refine Sound.bind (addShares_sound z1 x2 ((VAs + VL1 * VBs % p1305) % p1305) (VL2 * Vaccs % p1305)
+  refine Sound.bind (mulMod_sound Bs l1 VBs VL1 h4 h8) fun x1 => ?_
+  refine Sound.bind (mulMod_sound accs l2 Vaccs VL2 h6 h9) fun x2 => ?_
+  refine Sound.bind (addShares_sound As x1 VAs (VBs * VL1 % p1305) h2 (hlt _)) fun z1 => ?_
+  refine Sound.bind (addShares_sound z1 x2 ((VAs + VBs * VL1 % p1305) % p1305) (Vaccs * VL2 % p1305)
     (hlt _) (hlt _)) fun z => ?_
-  refine Sound.bind (mulMod_sound dl z VD (((VAs + VL1 * VBs % p1305) % p1305 + VL2 * Vaccs % p1305) % p1305)
+  refine Sound.bind (mulMod_sound dl z VD (((VAs + VBs * VL1 % p1305) % p1305 + Vaccs * VL2 % p1305) % p1305)
     h10 (hlt _)) fun dz => ?_
-  refine Sound.bind (addShares_sound dz k (VD * (((VAs + VL1 * VBs % p1305) % p1305 + VL2 * Vaccs % p1305) % p1305) % p1305)
+  refine Sound.bind (addShares_sound dz k (VD * (((VAs + VBs * VL1 % p1305) % p1305 + Vaccs * VL2 % p1305) % p1305) % p1305)
     VK (hlt _) h11) fun lhs => ?_
   refine Sound.bind (canon_sound mm VM h12) fun rhs => ?_
   refine Sound.bind (eqV_sound (m := 129) lhs rhs
-    ((VD * (((VAs + VL1 * VBs % p1305) % p1305 + VL2 * Vaccs % p1305) % p1305) % p1305 + VK) % p1305)
+    ((VD * (((VAs + VBs * VL1 % p1305) % p1305 + Vaccs * VL2 % p1305) % p1305) % p1305 + VK) % p1305)
     (VM % p1305) (hlt _) (hlt _)) fun mac => ?_
   refine Sound.bind (Sound.emit _ _ _) fun p1 => Sound.bind (Sound.emit _ _ _) fun pass => ?_
   refine Sound.bind (muxN_sound pass last (constN 8 0) Vlast 0) fun gl => ?_
@@ -193,7 +193,7 @@ theorem respVerdict_sound (Ap As Bp Bs accp accs r : Vector Lin 130) (s T : Vect
   have vacc := hacc haccp haccs
   have vrec := hrec va (hrb hr vb)
   have vteq := hteq ((htag (DenV.low128 vacc) hs').congr (by rw [Nat.mod_mod])) hT'
-  have vz := hz (hz1 hAs (hx1 hl1 hBs)) (hx2 hl2 haccs)
+  have vz := hz (hz1 hAs (hx1 hBs hl1)) (hx2 haccs hl2)
   have vmac := hmac (hlhs (hdz hdl vz) hk) (hrhs hmm)
   have vpass : pass.val w = verdictSpec VAp VAs VBp VBs Vaccp Vaccs Vr Vs VT VL1 VL2 VD VK VM := by
     rw [hpass, hp1, vrec, vteq, vmac]
@@ -248,9 +248,9 @@ theorem fresh_respVerdict {k : Nat} {Ap As Bp Bs accp accs r : Vector Lin 130} {
   have m6 : k ≤ n6 := Nat.le_trans m5 h6
   refine Fresh.bind (fresh_eqV htag (hT.mono m6)) fun teq n7 h7 hteq => ?_
   have m7 : k ≤ n7 := Nat.le_trans m6 h7
-  refine Fresh.bind (fresh_mulMod (hl1.mono m7) (hBs.mono m7)) fun x1 n8 h8 hx1 => ?_
+  refine Fresh.bind (fresh_mulMod (hBs.mono m7) (hl1.mono m7)) fun x1 n8 h8 hx1 => ?_
   have m8 : k ≤ n8 := Nat.le_trans m7 h8
-  refine Fresh.bind (fresh_mulMod (hl2.mono m8) (haccs.mono m8)) fun x2 n9 h9 hx2 => ?_
+  refine Fresh.bind (fresh_mulMod (haccs.mono m8) (hl2.mono m8)) fun x2 n9 h9 hx2 => ?_
   have m9 : k ≤ n9 := Nat.le_trans m8 h9
   refine Fresh.bind (fresh_addShares (hAs.mono m9) (hx1.mono h9)) fun z1 n10 h10 hz1 => ?_
   have m10 : k ≤ n10 := Nat.le_trans m9 h10

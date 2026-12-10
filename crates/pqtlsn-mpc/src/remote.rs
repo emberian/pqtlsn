@@ -90,10 +90,10 @@ fn decode_request(b: &[u8]) -> Result<(Vec<u8>, Vec<Range<usize>>)> {
 }
 
 /// Version of the configuration bytes in a hello ([`encode_config`]).
-pub const CONFIG_VERSION: u8 = 7;
+pub const CONFIG_VERSION: u8 = 8;
 
 /// Length of [`encode_config`]'s output.
-pub const CONFIG_LEN: usize = 50;
+pub const CONFIG_LEN: usize = 51;
 
 /// The configuration as the prover sends it in a hello: every field of [`Config`], each of which
 /// the two sides must agree on. The session id hashes these bytes, so a byte changed on the way
@@ -110,6 +110,7 @@ pub const CONFIG_LEN: usize = 50;
 /// 46      wire seat (0: the prover holds the connection)
 /// 47, 48  seats, threshold (1, 1: Mode::TwoParty)
 /// 49      release (ReleaseOrder: 0 relayed, 1 chain-ordered)
+/// 50      response check (ResponseCheck: 0 off, 1 tags, 3 tags and close_notify)
 /// ```
 #[must_use]
 pub fn encode_config(cfg: &Config) -> Vec<u8> {
@@ -131,6 +132,7 @@ pub fn encode_config(cfg: &Config) -> Vec<u8> {
     v.push(small(cfg.mode.seats()));
     v.push(small(cfg.mode.threshold()));
     v.push(cfg.release as u8);
+    v.push(cfg.response_check as u8);
     v
 }
 
@@ -170,6 +172,7 @@ pub(crate) fn decode_config(b: &[u8]) -> std::result::Result<Config, &'static [u
     cfg.request_split = RequestSplit::from_id(b[45]).ok_or(bad)?;
     cfg.wire_seat = (b[46] != 0).then_some(usize::from(b[46]));
     cfg.release = crate::quorum::ReleaseOrder::from_byte(b[49]).ok_or(bad)?;
+    cfg.response_check = crate::session::ResponseCheck::from_byte(b[50]).ok_or(bad)?;
     Ok(cfg)
 }
 
@@ -1357,10 +1360,24 @@ mod tests {
 
     /// Every field of the configuration, as one value of the comparable tuple.
     fn fields(c: &Config) -> String {
-        let Config { group, suite, mode, engine, seal_links, max_request_len, keygen, context, rho, key_exchange, request_split, wire_seat, release } =
-            c;
+        let Config {
+            group,
+            suite,
+            mode,
+            engine,
+            seal_links,
+            max_request_len,
+            keygen,
+            context,
+            rho,
+            key_exchange,
+            request_split,
+            wire_seat,
+            release,
+            response_check,
+        } = c;
         format!(
-            "{group:?} {suite:?} {mode:?} {engine:?} {seal_links} {max_request_len} {keygen:?} {context:?} {rho} {key_exchange:?} {request_split:?} {wire_seat:?} {release:?}"
+            "{group:?} {suite:?} {mode:?} {engine:?} {seal_links} {max_request_len} {keygen:?} {context:?} {rho} {key_exchange:?} {request_split:?} {wire_seat:?} {release:?} {response_check:?}"
         )
     }
 
@@ -1394,6 +1411,14 @@ mod tests {
             with(&|c| c.request_split = RequestSplit::ProverTail { ask_server: true }),
             with(&|c| c.wire_seat = Some(1)),
             with(&|c| c.release = crate::quorum::ReleaseOrder::ChainOrdered),
+            with(&|c| {
+                c.release = crate::quorum::ReleaseOrder::ChainOrdered;
+                c.response_check = crate::session::ResponseCheck::Tags;
+            }),
+            with(&|c| {
+                c.release = crate::quorum::ReleaseOrder::ChainOrdered;
+                c.response_check = crate::session::ResponseCheck::TagsAndClose;
+            }),
             with(&|c| {
                 c.mode = Mode::Quorum { seats: 4, threshold: 3 };
                 c.wire_seat = Some(3);

@@ -297,7 +297,9 @@ pub(crate) fn check_with<E: Engine>(e: &mut E, key_iv: &[Handle], records: &[Vec
             keep1.extend(b1.inputs(party, 130));
         }
     }
-    let ids: Vec<&[u8]> = parsed.iter().map(|(ct, _)| *ct).collect();
+    // Every stage after the key blocks names the whole records, received tags included: the tags
+    // enter the verdict as public constants, which the engines' shape check does not compare.
+    let ids: Vec<&[u8]> = records.iter().map(Vec::as_slice).collect();
     let fixed = Stage {
         id: sha3_256_parts(&[&[b"pqtlsn/respcheck/fixed".as_slice()], ids.as_slice()].concat()),
         circuit: b1.finish(),
@@ -343,8 +345,13 @@ pub(crate) fn check_with<E: Engine>(e: &mut E, key_iv: &[Handle], records: &[Vec
     for (_, [ta, tb, tacc]) in &lin {
         my_inputs.extend(fe_bits(&ta.add(&l1.mul(tb)).add(&l2.mul(tacc))));
     }
-    let verdict =
-        Stage { id: sha3_256_parts(&[b"pqtlsn/respcheck/verdict".as_slice(), &coins]), circuit: b2.finish(), carried, outputs: outs, keep: vec![] };
+    let verdict = Stage {
+        id: sha3_256_parts(&[&[b"pqtlsn/respcheck/verdict".as_slice(), coins.as_slice()], ids.as_slice()].concat()),
+        circuit: b2.finish(),
+        carried,
+        outputs: outs,
+        keep: vec![],
+    };
     let out = e.run(&verdict, &my_inputs)?;
     out.outputs
         .iter()

@@ -138,6 +138,35 @@ pub struct Config {
     /// commitment on a Solana cluster for the request account [`Config::context`]
     /// ([`ReleaseOrder::ChainOrdered`], [`crate::chain`]). Named in the signed statement.
     pub release: ReleaseOrder,
+    /// Whether the prover and the seat check the server's records in the computation before the
+    /// prover commits ([`crate::respcheck`]): every record's tag, its content type, and under
+    /// [`ResponseCheck::TagsAndClose`] a final `close_notify`. Chain-ordered, two parties,
+    /// `TLS_CHACHA20_POLY1305_SHA256`. Default [`ResponseCheck::Off`]; a request account may require it.
+    pub response_check: ResponseCheck,
+}
+
+/// The in-MPC response check a session runs ([`Config::response_check`]), as the request
+/// account's policy byte names it (bit 0: checked; bit 1: and a final `close_notify`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum ResponseCheck {
+    #[default]
+    Off = 0,
+    /// Every record's tag and content type.
+    Tags = 1,
+    /// And the stream ends in an authenticated `close_notify`.
+    TagsAndClose = 3,
+}
+
+impl ResponseCheck {
+    #[must_use]
+    pub const fn from_byte(b: u8) -> Option<Self> {
+        match b {
+            0 => Some(Self::Off),
+            1 => Some(Self::Tags),
+            3 => Some(Self::TagsAndClose),
+            _ => None,
+        }
+    }
 }
 
 /// How the ML-KEM secret and error vectors are sampled.
@@ -173,6 +202,7 @@ impl Config {
             request_split: RequestSplit::Joint,
             wire_seat: None,
             release: ReleaseOrder::Relayed,
+            response_check: ResponseCheck::Off,
         }
     }
 
@@ -286,6 +316,11 @@ impl Config {
                     "chain-ordered release needs the request made by the computation, a proved tail, or a prover-held tail, sent by the prover",
                 );
             }
+        }
+        if self.response_check != ResponseCheck::Off
+            && (self.release != ReleaseOrder::ChainOrdered || self.suite != CipherSuite::ChaCha20Poly1305Sha256)
+        {
+            return Err("the response check runs in a chain-ordered TLS_CHACHA20_POLY1305_SHA256 session");
         }
         Ok(())
     }
