@@ -1265,18 +1265,20 @@ fn rotation_replaces_a_seats_root_and_logs_it() {
     w.commit(req, &s).unwrap();
     w.release(req, &s, 4).unwrap();
     let reused = seat_key().sign(4, &d, &[1; 20]).unwrap();
-    assert!(w.send("rotate", &[w.ix.rotate_seat_root(w.seat, &new_pk, exp, &reused)], &[]).is_err(), "a leaf spent on a release");
+    assert!(w.send("rotate", &[w.ix.rotate_seat_root(w.payer.pubkey(), w.seat, &new_pk, exp, &reused)], &[]).is_err(), "a leaf spent on a release");
     let bad = other_key().sign(5, &d, &[1; 20]).unwrap();
-    assert!(w.send("rotate", &[w.ix.rotate_seat_root(w.seat, &new_pk, exp, &bad)], &[]).is_err(), "signed by another key");
+    assert!(w.send("rotate", &[w.ix.rotate_seat_root(w.payer.pubkey(), w.seat, &new_pk, exp, &bad)], &[]).is_err(), "signed by another key");
     let sig = seat_key().sign(5, &d, &[1; 20]).unwrap();
-    assert!(w.send("rotate", &[w.ix.rotate_seat_root(w.seat, &new_pk, exp + 1, &sig)], &[]).is_err(), "expiry not the signed one");
-    // One account, the seat: the rotation writes no other (no key log).
-    let rot = w.ix.rotate_seat_root(w.seat, &new_pk, exp, &sig);
-    assert_eq!(rot.accounts.len(), 1);
+    assert!(w.send("rotate", &[w.ix.rotate_seat_root(w.payer.pubkey(), w.seat, &new_pk, exp + 1, &sig)], &[]).is_err(), "expiry not the signed one");
+    // The seat and the new key's record (review K1): no log of the keys it held.
+    let rot = w.ix.rotate_seat_root(w.payer.pubkey(), w.seat, &new_pk, exp, &sig);
+    let record = w.ix.pdas.key(&new_pk);
+    assert_eq!(rot.accounts.iter().map(|m| m.pubkey).collect::<Vec<_>>(), [w.payer.pubkey(), w.seat, record, pqtlsn_sol_client::SYSTEM]);
     w.send("rotate", &[rot], &[]).unwrap();
+    assert_eq!(w.data(&record), pqtlsn_sol_wire::account::key::MAGIC);
     assert!(w.last_logs.iter().any(|l| l.starts_with("Program data: ")), "rotation event logged: {:?}", w.last_logs);
     // The replayed rotation is refused (the epoch moved).
-    assert!(w.send("rotate", &[w.ix.rotate_seat_root(w.seat, &new_pk, exp, &sig)], &[]).is_err());
+    assert!(w.send("rotate", &[w.ix.rotate_seat_root(w.payer.pubkey(), w.seat, &new_pk, exp, &sig)], &[]).is_err());
     // The rotated-out key no longer counts; the new one does.
     let req = w.create_request(80, &price_query());
     let sats = [0x80; 32];
@@ -1285,6 +1287,94 @@ fn rotation_replaces_a_seats_root_and_logs_it() {
     assert!(w.release(req, &s, 30).is_err(), "rotated-out root");
     let rel = w.seat_release(req, &s);
     w.release_signed(req, &new, &rel, 30).unwrap();
+}
+
+/// Review K1 (Kimi, program): a seat rotating back to a key it held, its current one included,
+/// would have its spent leaves cleared under the same key, and a leaf would sign two releases; a
+/// second seat made with a held key would keep a second bitmap for it. A key is accepted once.
+#[test]
+fn a_key_is_accepted_once_so_a_leaf_never_signs_twice() {
+    let mut w = World::new();
+    let pk = seat_key().public_key();
+    let spec = canned::Spec::new(&http("{\"data\":{\"price\":4}}"));
+    let req = w.create_request(81, &price_query());
+    let sats = [0x81; 32];
+    let s = canned::session(&w.context(req), sats, [81; 32], canned::records(&spec, &sats));
+    w.commit(req, &s).unwrap();
+    w.release(req, &s, 4).unwrap();
+    let rotation = |w: &World, epoch: u32, to: &[u8; 40], exp: u64| {
+        pqtlsn_sol_wire::ix::Rotation {
+            program_id: w.program.to_bytes(),
+            seat: w.seat.to_bytes(),
+            epoch,
+            new_pk_seed: to[..20].try_into().unwrap(),
+            new_pk_root: to[20..].try_into().unwrap(),
+            new_expiry: exp,
+        }
+        .digest(&Keccak256)
+    };
+    let exp = SEAT_EXPIRY + 5;
+    let used = "Custom(28)";
+    // The current key again, validly signed with an unspent leaf: refused, nothing changed.
+    let sig = seat_key().sign(5, &rotation(&w, 0, &pk, exp), &[1; 20]).unwrap();
+    let e = w.send("rotate", &[w.ix.rotate_seat_root(w.payer.pubkey(), w.seat, &pk, exp, &sig)], &[]).unwrap_err();
+    assert!(e.contains(used), "{e}");
+    assert_eq!(w.u32_at(&w.seat, pqtlsn_sol_wire::account::seat::EPOCH), 0);
+    // Leaf 4 stays spent for the current key.
+    let req = w.create_request(82, &price_query());
+    let sats = [0x82; 32];
+    let s = canned::session(&w.context(req), sats, [82; 32], canned::records(&spec, &sats));
+    w.commit(req, &s).unwrap();
+    assert!(w.release(req, &s, 4).is_err(), "leaf 4 signed a release under this key");
+    // Away to a new key and back: the way back is refused.
+    let new = JortsKey::generate([0x83; 32], [0x84; 20]);
+    let new_pk = new.public_key();
+    let sig = seat_key().sign(6, &rotation(&w, 0, &new_pk, exp), &[1; 20]).unwrap();
+    w.send("rotate", &[w.ix.rotate_seat_root(w.payer.pubkey(), w.seat, &new_pk, exp, &sig)], &[]).unwrap();
+    let sig = new.sign(0, &rotation(&w, 1, &pk, exp), &[1; 20]).unwrap();
+    let e = w.send("rotate", &[w.ix.rotate_seat_root(w.payer.pubkey(), w.seat, &pk, exp, &sig)], &[]).unwrap_err();
+    assert!(e.contains(used), "{e}");
+    // Another seat (another owner) with either key: refused; with a fresh one: made.
+    let owner = Keypair::new();
+    w.svm.airdrop(&owner.pubkey(), 1_000_000_000).unwrap();
+    for held in [pk, new_pk] {
+        let e = w.send("create_seat", &[w.ix.create_seat(owner.pubkey(), &GENESIS, &held, SEAT_EXPIRY)], &[&owner]).unwrap_err();
+        assert!(e.contains(used), "{e}");
+    }
+    let fresh = other_key().public_key();
+    w.send("create_seat", &[w.ix.create_seat(owner.pubkey(), &GENESIS, &fresh, SEAT_EXPIRY)], &[&owner]).unwrap();
+}
+
+/// Review K3 (Kimi, program): `ExpireSeat` ends the key in its own slot, so the expired key can
+/// neither release nor rotate itself a new expiry in the rest of that slot.
+#[test]
+fn an_expired_key_is_dead_in_the_slot_it_was_expired() {
+    let mut w = World::new();
+    let req = w.create_request(83, &price_query());
+    let sats = [0x83; 32];
+    let s = canned::session(&w.context(req), sats, [83; 32], canned::records(&canned::Spec::new(&http("{\"data\":{\"price\":5}}")), &sats));
+    w.commit(req, &s).unwrap();
+    let owner = w.seat_owner.insecure_clone();
+    w.send("expire_seat", &[w.ix.expire_seat(owner.pubkey(), w.seat)], &[&owner]).unwrap();
+    let (slot, _) = w.now();
+    let expired = "Custom(19)";
+    let e = w.release(req, &s, 31).unwrap_err();
+    assert!(e.contains(expired), "a release in the expiring slot: {e}");
+    let new = JortsKey::generate([0x85; 32], [0x86; 20]);
+    let new_pk = new.public_key();
+    let d = pqtlsn_sol_wire::ix::Rotation {
+        program_id: w.program.to_bytes(),
+        seat: w.seat.to_bytes(),
+        epoch: 0,
+        new_pk_seed: new_pk[..20].try_into().unwrap(),
+        new_pk_root: new_pk[20..].try_into().unwrap(),
+        new_expiry: slot + 100,
+    }
+    .digest(&Keccak256);
+    let sig = seat_key().sign(32, &d, &[1; 20]).unwrap();
+    let e = w.send("rotate", &[w.ix.rotate_seat_root(w.payer.pubkey(), w.seat, &new_pk, slot + 100, &sig)], &[]).unwrap_err();
+    assert!(e.contains(expired), "a rotation in the expiring slot: {e}");
+    assert_eq!(w.now().0, slot, "all in the slot of the expiry");
 }
 
 #[test]

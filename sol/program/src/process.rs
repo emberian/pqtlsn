@@ -71,6 +71,9 @@ pub mod err {
     pub const POLICY: u32 = 26;
     /// A claim by a key other than the prover the request names (`account::request::PROVER`).
     pub const NOT_NAMED: u32 = 27;
+    /// A seat created with, or rotating to, a Jorts key the program accepted before
+    /// (`account::key`): its spent leaves would sign again.
+    pub const KEY_USED: u32 = 28;
 }
 
 fn e(code: u32) -> ProgramError {
@@ -233,7 +236,7 @@ fn count(d: &mut [u8], at: usize, up: bool) -> ProgramResult {
 /// created with: a seat closed and made again with another key lands elsewhere, and a closed
 /// seat's tombstone keeps even the same contents from coming back.
 fn create_seat(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
-    let [owner, seat, _system] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
+    let [owner, seat, key_record, _system] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
     signer(owner)?;
     let digest = st::digest(&SolKeccak, owner.address().as_array(), d).ok_or(BAD)?;
     let expiry = u64::from_le_bytes(ix_arr(d, 72)?);
@@ -241,7 +244,10 @@ fn create_seat(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     if expiry <= slot {
         return Err(BAD);
     }
+    // The seat first: the same contents again meet the tombstone; another seat with this key
+    // meets the key's record.
     let bump = create_pda(id, owner, seat, &[SEAT_SEED, &digest], st::LEN, id)?;
+    register_key(id, owner, key_record, &ix_arr(d, 32)?)?;
     let seat_addr = Address::new_from_array(*seat.address().as_array());
     let mut s = seat.try_borrow_mut()?;
     s[..8].copy_from_slice(&st::MAGIC);
@@ -287,7 +293,9 @@ fn expire_seat(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     if s[st::OWNER..st::OWNER + 32] != *owner.address().as_array() {
         return Err(SIGNER);
     }
-    let expiry = rd_u64(&s, st::EXPIRY)?.min(slot);
+    // The last live slot is the one before this: the key is dead in the rest of this slot too, so
+    // it can neither release nor rotate itself a new expiry after the owner ended it (review K3).
+    let expiry = rd_u64(&s, st::EXPIRY)?.min(slot.saturating_sub(1));
     wr(&mut s, st::EXPIRY, &expiry.to_le_bytes())?;
     seat_event(event::EXPIRE, &seat_addr, &s)
 }
@@ -309,8 +317,25 @@ fn sign_once(s: &mut [u8], msg: &[u8; 32], sig: &[u8], mark: bool) -> ProgramRes
     Ok(())
 }
 
+/// Record the Jorts key `pk` (`pk_seed || pk_root`) as accepted, for good (`account::key`),
+/// `payer` paying the record's rent; refused for a key recorded before, so the leaf bitmap a seat
+/// starts or clears for `pk` is the only one `pk` ever has (review K1).
+fn register_key(id: &Address, payer: &AccountView, record: &mut AccountView, pk: &[u8; 40]) -> ProgramResult {
+    let (seed, root) = pk.split_at(20);
+    let (addr, _) = Address::find_program_address(&[KEY_SEED, seed, root], id);
+    if record.address() != &addr {
+        return Err(ProgramError::InvalidSeeds);
+    }
+    if record.owned_by(id) {
+        return Err(e(err::KEY_USED));
+    }
+    create_pda(id, payer, record, &[KEY_SEED, seed, root], key::LEN, id)?;
+    record.try_borrow_mut()?[..8].copy_from_slice(&key::MAGIC);
+    Ok(())
+}
+
 fn rotate_seat_root(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
-    let [seat] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
+    let [payer, seat, key_record, _system] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
     check(seat, id, st::LEN, &st::MAGIC)?;
     let seed: [u8; 20] = ix_arr(d, 0)?;
     let root: [u8; 20] = ix_arr(d, 20)?;
@@ -320,6 +345,9 @@ fn rotate_seat_root(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramRes
     if new_expiry <= slot {
         return Err(BAD);
     }
+    // The new key is one no seat held, this one's current key included: the bitmap cleared below
+    // is then the new key's first (review K1).
+    register_key(id, payer, key_record, &ix_arr(d, 0)?)?;
     let seat_addr = *seat.address().as_array();
     let mut s = seat.try_borrow_mut()?;
     let epoch = rd_u32(&s, st::EPOCH)?;

@@ -50,6 +50,9 @@ Where this document and the code disagree, the code is right and the document is
 - A closed seat leaves an 8-byte tombstone, so a pinned address never names another key. Later keys come only from the
   seat's own signed rotation.
 - An expired seat is dead: rotation requires a live key.
+- A Jorts key is accepted once in the program's life (a permanent record, `account::key`, made at creation or rotation):
+  a seat cannot rotate back to a key it held, its current one included, nor a second seat take a held key, so no
+  leaf's bitmap bit is ever cleared under the key that spent it.
 
 `SATS_0` is the server application traffic secret. Before the release nobody holds it: the seat holds `SATS_0 ⊕ pad`
 and the prover holds the pad.

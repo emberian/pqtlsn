@@ -288,7 +288,9 @@ receipt whose carried key does not hash to it). It names no response, and is sig
 verifiers off-chain. On-chain, the release is signed with the seat's Jorts Everyday80 key (868 bytes) over
 `Keccak-256` of the program, the request account, the statement's digest, the response commitment and record
 count the seat read from the account, and its masked secret (`pqtlsn_sol_wire::release::SeatRelease`), so a
-signature made for one commitment opens no other. The program keeps a used-leaf bitmap per key. A seat checks,
+signature made for one commitment opens no other. The program keeps a used-leaf bitmap per key, and accepts a key once: `CreateSeat` and `RotateSeatRoot` make a
+permanent record of the key (`account::key`) and refuse a key that has one, so the bitmap a rotation clears is
+never one a key held before. A seat checks,
 before anything is allocated, that the request is claimed and open, that its policy is one the seat implements,
 that its seat fee is at least the seat's own minimum (`"min_seat_fee"`, `--sol-seat-min-fee`), and that the
 request's seat account holds the seat's own key and its own owner; before the request record, that the request

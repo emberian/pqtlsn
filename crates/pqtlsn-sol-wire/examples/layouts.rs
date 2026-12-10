@@ -185,6 +185,7 @@ fn accounts(out: &mut String) {
          | seat | `{}` (closed: `{}`, {} bytes, for good) | `[\"{}\", seat::digest(owner, genesis, pk_seed, pk_root, expiry)]` |\n\
          | request | `{}` | `[\"{}\", requester, nonce (u64)]` |\n\
          | request escrow (Token-2022 account) | — | `[\"{}\", request]` |\n\
+         | Jorts key record: the magic alone, made when a seat is created with the key or rotates to it, never closed; a key with one is refused | `{}` | `[\"{}\", pk_seed, pk_root]` |\n\
          | response buffer: a {}-byte head (the request's address), then the response records as the wire carried them | — | an account the submitter creates at `Commit`, named in `request::BUFFER` |\n",
         String::from_utf8_lossy(&st::MAGIC),
         String::from_utf8_lossy(&st::CLOSED_MAGIC),
@@ -193,6 +194,8 @@ fn accounts(out: &mut String) {
         String::from_utf8_lossy(&rq::MAGIC),
         String::from_utf8_lossy(pqtlsn_sol_wire::account::REQUEST_SEED),
         String::from_utf8_lossy(pqtlsn_sol_wire::account::ESCROW_SEED),
+        String::from_utf8_lossy(&pqtlsn_sol_wire::account::key::MAGIC),
+        String::from_utf8_lossy(pqtlsn_sol_wire::account::KEY_SEED),
         rq::BUFFER_HEAD,
     );
 

@@ -68,6 +68,11 @@ impl Pdas {
         let digest = seat::digest(&Keccak256, owner.as_array(), &seat_created(genesis, pk, expiry)).expect("CREATE_LEN bytes");
         Address::find_program_address(&[SEAT_SEED, &digest], &self.program).0
     }
+    /// The record of the Jorts key `pk` (`pk_seed || pk_root`), made by the seat creation or
+    /// rotation that brings the key in (`pqtlsn_sol_wire::account::key`).
+    pub fn key(&self, pk: &[u8; 40]) -> Address {
+        Address::find_program_address(&[KEY_SEED, &pk[..20], &pk[20..]], &self.program).0
+    }
     pub fn request(&self, requester: &Address, nonce: u64) -> Address {
         Address::find_program_address(&[REQUEST_SEED, requester.as_ref(), &nonce.to_le_bytes()], &self.program).0
     }
@@ -114,17 +119,18 @@ impl Ix {
         let seat = self.pdas.seat(&owner, genesis, pk, expiry);
         let mut d = vec![ix::CREATE_SEAT];
         d.extend(seat_created(genesis, pk, expiry));
-        self.ix(vec![ws(owner), w(seat), r(SYSTEM)], d)
+        self.ix(vec![ws(owner), w(seat), w(self.pdas.key(pk)), r(SYSTEM)], d)
     }
 
-    /// Anyone posts it; the signature is by the seat's current key over the rotation at the
-    /// seat's current epoch (as the seat holds it).
-    pub fn rotate_seat_root(&self, seat: Address, new_pk: &[u8; 40], new_expiry: u64, sig: &[u8]) -> Instruction {
+    /// Anyone posts it (`payer`, who pays the rent of the new key's record); the signature is by
+    /// the seat's current key over the rotation at the seat's current epoch (as the seat holds
+    /// it). A key the program accepted before, the seat's current one included, is refused.
+    pub fn rotate_seat_root(&self, payer: Address, seat: Address, new_pk: &[u8; 40], new_expiry: u64, sig: &[u8]) -> Instruction {
         let mut d = vec![ix::ROTATE_SEAT_ROOT];
         d.extend(new_pk);
         d.extend(new_expiry.to_le_bytes());
         d.extend(sig);
-        self.ix(vec![w(seat)], d)
+        self.ix(vec![ws(payer), w(seat), w(self.pdas.key(new_pk)), r(SYSTEM)], d)
     }
 
     /// The seat's owner ends its key now.

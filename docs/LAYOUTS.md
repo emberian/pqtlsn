@@ -17,6 +17,7 @@ The seat and the request are PDAs of the program and open with an 8-byte magic w
 | seat | `PQSLSEA1` (closed: `PQSLSEAX`, 8 bytes, for good) | `["seat", seat::digest(owner, genesis, pk_seed, pk_root, expiry)]` |
 | request | `PQSLREQ9` | `["request", requester, nonce (u64)]` |
 | request escrow (Token-2022 account) | — | `["escrow", request]` |
+| Jorts key record: the magic alone, made when a seat is created with the key or rotates to it, never closed; a key with one is refused | `PQSLKEY1` | `["jorts-key", pk_seed, pk_root]` |
 | response buffer: a 32-byte head (the request's address), then the response records as the wire carried them | — | an account the submitter creates at `Commit`, named in `request::BUFFER` |
 
 ### Seat

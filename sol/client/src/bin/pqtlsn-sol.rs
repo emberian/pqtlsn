@@ -632,7 +632,7 @@ fn rotate(a: &Args) -> Res<()> {
     let c = Ctx::new(a)?;
     let pk: [u8; 40] = unhex(a.get("new-pk")?).and_then(|v| v.try_into().ok()).ok_or("--new-pk: 40 bytes of hex")?;
     let sig = unhex(a.get("sig")?).filter(|s| s.len() == 868).ok_or("--sig: 868 bytes of hex")?;
-    c.send("rotate", &[c.ix.rotate_seat_root(a.addr("seat")?, &pk, a.num("expiry", 0)?, &sig)], "confirmed")?;
+    c.send("rotate", &[c.ix.rotate_seat_root(c.payer.pubkey(), a.addr("seat")?, &pk, a.num("expiry", 0)?, &sig)], "confirmed")?;
     Ok(())
 }
 

@@ -117,9 +117,18 @@ export async function start({ makeSeat, showEvent, status, finish, load, q, $ })
     const expiry = now + Number(expiryIn.value);
     const { data, digest } = await seat.createSeatData(s.publicKey, g, expiry);
     const [address] = await sol.findProgramAddress([new TextEncoder().encode("seat"), sol.unhex(digest)], program());
+    // The record of the seat's Jorts key (`account::KEY_SEED`): the program accepts a key once.
+    // The data is the tag, the genesis (32), then pk_seed (20) and pk_root (20).
+    const bytes = sol.unhex(data);
+    const [record] = await sol.findProgramAddress([new TextEncoder().encode("jorts-key"), bytes.subarray(33, 53), bytes.subarray(53, 73)], program());
     await sendTx("CreateSeat", [{
       program: program(),
-      keys: [{ key: s.publicKey, signer: true, writable: true }, { key: address, signer: false, writable: true }, { key: sol.SYSTEM_PROGRAM, signer: false, writable: false }],
+      keys: [
+        { key: s.publicKey, signer: true, writable: true },
+        { key: address, signer: false, writable: true },
+        { key: record, signer: false, writable: true },
+        { key: sol.SYSTEM_PROGRAM, signer: false, writable: false },
+      ],
       data: sol.unhex(data),
     }]);
     state.seatAddress = address;

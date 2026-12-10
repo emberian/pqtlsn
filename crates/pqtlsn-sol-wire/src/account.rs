@@ -14,6 +14,20 @@ pub const SEAT_SEED: &[u8] = b"seat";
 pub const REQUEST_SEED: &[u8] = b"request";
 /// Seeds `["escrow", request]` of a request's DREGG token account (the fees).
 pub const ESCROW_SEED: &[u8] = b"escrow";
+/// Seeds `["jorts-key", pk_seed, pk_root]` of a Jorts key's record ([`key`]).
+pub const KEY_SEED: &[u8] = b"jorts-key";
+
+/// The record of a Jorts key the program has accepted: made when a seat is created with the key or
+/// rotates to it, never closed. A key whose record exists is refused by `CreateSeat` and
+/// `RotateSeatRoot`, so a key is a seat's at most once, on one seat, and the leaf bitmap
+/// ([`seat::LEAVES`]) cleared at a rotation never belongs to a key that signed before: a rotation
+/// back to a key the seat held (or to its current key) would make its spent leaves sign again
+/// (review K1, 2026-12-10). A release therefore need not name the key it was signed under: a
+/// signature verifies only under the seat's current key, which no seat held before.
+pub mod key {
+    pub const MAGIC: [u8; 8] = *b"PQSLKEY1";
+    pub const LEN: usize = 8;
+}
 /// Events the program logs (`sol_log_data`), each `[EVENT_TAG, kind, seat (32), epoch (4, LE),
 /// pk_seed || pk_root (40), expiry (8, LE)]`: the seat's audit trail.
 pub mod event {
@@ -39,14 +53,15 @@ fn u64_at(b: &[u8], at: usize) -> Option<u64> {
 /// Its owner creates it (`CreateSeat`, signed by the owner) and is paid its seat fees directly at
 /// settlement. Its address is the PDA of [`seat::digest`]: the owner, the cluster's genesis, the
 /// first key and its first expiry. A consumer that pins a seat's address pins those. Later keys
-/// come only from the seat itself (`RotateSeatRoot`, signed by its current key).
+/// come only from the seat itself (`RotateSeatRoot`, signed by its current key), and each key, the
+/// first included, only once in the program's life ([`key`]).
 ///
 /// Its owner closes it (`CloseSeat`; its rent, less a tombstone's, back to the owner) once no
 /// unsettled request names it ([`seat::OPEN_REQUESTS`]). What stays at the address is
 /// [`seat::CLOSED_MAGIC`] alone, so the address cannot be created again, not even with the same
 /// contents (which would bring back a key the seat had rotated away from). A seat holds no stake: a
 /// Jorts leaf is kept from a second signature by the seat's journal and by [`seat::LEAVES`], which
-/// the program checks on every release.
+/// the program checks on every release and clears only for a key no seat held before ([`key`]).
 pub mod seat {
     pub const MAGIC: [u8; 8] = *b"PQSLSEA1";
     /// All a closed seat's account holds, for good: its address is never a seat again.

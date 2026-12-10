@@ -17,13 +17,15 @@ use crate::statement::STATEMENT_LEN;
 // rotation, release and expiry naming its index in a set, the reconstruction from `t` shares, fees
 // held in a set's vault, closing a set) are retired with them.
 
-/// `[owner s w, seat w, system]` `genesis (32), pk_seed (20), pk_root (20), expiry_slot u64`
-/// ([`crate::account::seat::CREATE_LEN`] bytes): the owner creates its seat at the PDA of
-/// [`crate::account::seat::digest`] of its key and these bytes, paying the rent.
+/// `[owner s w, seat w, key w, system]` `genesis (32), pk_seed (20), pk_root (20), expiry_slot
+/// u64` ([`crate::account::seat::CREATE_LEN`] bytes): the owner creates its seat at the PDA of
+/// [`crate::account::seat::digest`] of its key and these bytes, and the record of its Jorts key
+/// (`key`, [`crate::account::KEY_SEED`]; refused if the key has one), paying both rents.
 pub const CREATE_SEAT: u8 = 31;
-/// `[seat w]` `new_pk_seed (20), new_pk_root (20), new_expiry_slot u64, sig (868)`; anyone posts
-/// it, the signature is by the seat's current (unexpired) key, with a leaf that signed no release,
-/// over [`Rotation::digest`].
+/// `[payer s w, seat w, key w, system]` `new_pk_seed (20), new_pk_root (20), new_expiry_slot u64,
+/// sig (868)`; anyone posts it, the signature is by the seat's current (unexpired) key, with a leaf
+/// that signed no release, over [`Rotation::digest`]. `payer` pays the rent of the new key's record
+/// (`key`, [`crate::account::KEY_SEED`]): a key with a record, the seat's own included, is refused.
 pub const ROTATE_SEAT_ROOT: u8 = 32;
 /// `[payer s w, requester s, request w, escrow w, seat w, requester_token w, mint,
 /// token_program, system]` with [`CreateRequest`] data: the fields in order, the server name, template
@@ -63,7 +65,9 @@ pub const SETTLE: u8 = 12;
 /// account); whatever the escrow still holds goes to `requester_token`, the rent of both accounts
 /// to `payer`, the account that paid it.
 pub const CLOSE_REQUEST: u8 = 13;
-/// `[owner s, seat w]`: the seat's owner ends the seat's key now.
+/// `[owner s, seat w]`: the seat's owner ends the seat's key now: its expiry becomes the slot
+/// before this one (if earlier than it was), so the key releases and rotates in no later
+/// transaction, this slot's included.
 pub const EXPIRE_SEAT: u8 = 34;
 /// `[owner s w, seat w]`: the owner closes a seat no unsettled request names (see
 /// [`crate::account::seat`]); its rent, less [`crate::account::seat::CLOSED_LEN`] bytes' worth
