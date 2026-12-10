@@ -27,11 +27,18 @@
 //! * they carry no HTTP response ([`Outcome::NoAnswer`]): a record that fails its tag, records that
 //!   stop before the HTTP message ends, a fatal server alert, a malformed inner plaintext or
 //!   handshake message. On-chain none of these can be told from an on-path party's doing (a flipped
-//!   bit, a forged alert before the server's MAC, a reset), so none is anyone's fault.
+//!   bit, a forged alert before the server's MAC, a reset), so none is anyone's fault;
+//! * under the request's response check (`account::request::CHECK_TAGS`), the records hold one the
+//!   submitter's own commit rule refuses ([`Outcome::Faulted`]): the prover checked every record
+//!   inside the computation before it committed (`pqtlsn_mpc::respcheck`), so it committed that one
+//!   knowingly. The rule ([`OpenState::rule`]) is judged on every record, after a fault of the TLS
+//!   layer too (records are still decrypted in order), under the first application secret only:
+//!   the check ran under it, and a record after a server's `KeyUpdate` is not the check's.
 
 use pqtlsn_sbf_crypto::hkdf::{self, Sha256};
 use pqtlsn_sbf_crypto::record::RecordOpen;
 use pqtlsn_sol_extract::{Error as ExtractError, Extractor, Query};
+use pqtlsn_sol_wire::account::request::{rule_refusal, rule_step, rule_verdict};
 
 /// Most queries one request asks of its response.
 pub const MAX_QUERIES: usize = pqtlsn_sol_wire::account::request::MAX_QUERIES;
@@ -192,7 +199,10 @@ pub struct OpenState {
     pub record_end: u32,
     /// Records opened to their end.
     pub records: u32,
-    pub _pad: u32,
+    /// The commit rule's state over the records so far (`account::request::rule_step`, the rule
+    /// the prover applied before committing). Zero in an account written before it (the field was
+    /// padding).
+    pub rule: u32,
     pub framer: Framer,
     pub framer_spec: Framer,
 }
@@ -211,6 +221,9 @@ pub enum Outcome {
     Unanswered { code: u32, query: u8, date_unix: u64, status: u16 },
     /// `0x100 | fault` or a server alert ([`no_answer::ALERT`]).
     NoAnswer(u32),
+    /// Under the response check: `record << 8 | kind` of the first record the commit rule refuses
+    /// (`faulted::NO_CLOSE` at the last record when the rule wanted a `close_notify` there).
+    Faulted(u32),
 }
 
 /// Result of feeding one transaction's worth.
@@ -240,7 +253,7 @@ impl OpenState {
         self.alert = [0; 4];
         self.alert_code = 0;
         self.record = RecordOpen::begin(&key, &iv, 0, &[0; 5]);
-        (self.offset, self.record_end, self.records, self._pad) = (0, 0, 0, 0);
+        (self.offset, self.record_end, self.records, self.rule) = (0, 0, 0, 0);
         self.framer = Framer::default();
         self.framer_spec = Framer::default();
         x.reset();
@@ -304,10 +317,37 @@ impl OpenState {
         }
     }
 
-    /// The open record ended: check its tag and keep what its content type says.
+    /// The open record ended: check its tag, judge it by the commit rule, and keep what its content
+    /// type says. After a fault the record counts for nothing but the rule, and the sequence number
+    /// still advances, so the next record decrypts as the check decrypted it.
     fn end_record<S: Sha256>(&mut self, sha: &S, x: &mut Readers<'_>) {
         let tag = self.tag;
         let tag_ok = self.record.finish(&tag);
+        self.judge(tag_ok);
+        let seq = self.seq;
+        self.end_content(sha, x, tag_ok);
+        if self.fault != 0 {
+            self.seq = seq.wrapping_add(1);
+        }
+    }
+
+    /// The commit rule on the record that just ended, read as the check read it (the tag, the last
+    /// inner-plaintext byte, whether it is a 3-byte alert with description 0), under the first
+    /// application secret only: the check ran under it, and after a server's `KeyUpdate` the
+    /// rule's view and the check's part.
+    fn judge(&mut self, tag_ok: bool) {
+        if self.secret != self.secret0 {
+            return;
+        }
+        // The last plaintext byte: 0 if the record ended in padding.
+        let last = if self.have_last != 0 && self.pending_zeros == 0 { self.pending_last } else { 0 };
+        // With the type byte last, `alert_len` counts the bytes before it (up to 4): two of them
+        // is a 3-byte inner plaintext.
+        let close_notify = last == ALERT && self.alert_len == 2 && self.alert[1] == 0;
+        self.rule = rule_step(self.rule, self.records, tag_ok, last, close_notify);
+    }
+
+    fn end_content<S: Sha256>(&mut self, sha: &S, x: &mut Readers<'_>, tag_ok: bool) {
         if self.fault != 0 {
             return;
         }
@@ -374,7 +414,10 @@ impl OpenState {
     /// concludes after the last record. An error leaves nothing changed that the caller keeps (the
     /// transaction fails).
     ///
-    /// At the conclusion each query's result is passed to `put(k, result)`, query 0 first.
+    /// At the conclusion each query's result is passed to `put(k, result)`, query 0 first. `check`
+    /// is the request's `account::request::CHECK`: under `CHECK_TAGS` a record the commit rule
+    /// refuses concludes [`Outcome::Faulted`].
+    #[allow(clippy::too_many_arguments)]
     pub fn open<S: Sha256>(
         &mut self,
         sha: &S,
@@ -382,6 +425,7 @@ impl OpenState {
         buf: &[u8],
         n_records: u32,
         budget: u32,
+        check: u8,
         put: impl FnMut(usize, QueryResult<'_>),
     ) -> Result<Progress, OpenError> {
         let mut left = budget.max(1) as usize;
@@ -422,14 +466,13 @@ impl OpenState {
             }
             let n = ((self.record_end - self.offset) as usize).min(64);
             let c = buf.get(at..at + n).ok_or(OpenError::ChunkLength)?;
-            if self.fault == 0 {
-                let out = &mut chunk[..n];
-                if !self.record.update(c, out) {
-                    return Err(OpenError::ChunkLength);
-                }
-                let pt = chunk;
-                self.plaintext(x, &pt[..n]);
+            // After a fault too: the commit rule reads every record.
+            let out = &mut chunk[..n];
+            if !self.record.update(c, out) {
+                return Err(OpenError::ChunkLength);
             }
+            let pt = chunk;
+            self.plaintext(x, &pt[..n]);
             self.offset += n as u32;
             left = left.saturating_sub(n);
             progressed = true;
@@ -439,13 +482,20 @@ impl OpenState {
                 self.record_end = 0;
                 self.records += 1;
                 if self.records == n_records {
-                    return Ok(Progress::Done(self.conclude(x, put)));
+                    return Ok(Progress::Done(self.conclude(x, check, put)));
                 }
             }
         }
     }
 
-    fn conclude(&mut self, x: &mut Readers<'_>, mut put: impl FnMut(usize, QueryResult<'_>)) -> Outcome {
+    fn conclude(&mut self, x: &mut Readers<'_>, check: u8, mut put: impl FnMut(usize, QueryResult<'_>)) -> Outcome {
+        // A refusal stands; a missing `close_notify` only if the rule read every record (no
+        // `KeyUpdate` moved the stream off the first secret).
+        if rule_refusal(self.rule) != 0 || self.secret == self.secret0 {
+            if let Some(code) = rule_verdict(self.rule, self.records, check) {
+                return Outcome::Faulted(code);
+            }
+        }
         if self.fault != 0 {
             return Outcome::NoAnswer(0x100 | self.fault);
         }

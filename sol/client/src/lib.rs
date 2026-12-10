@@ -252,9 +252,34 @@ impl Ix {
         )
     }
 
-    /// A pool prover claims an open request (one that names no prover, or names it).
+    /// A pool prover claims an open request (one that names no prover, or names it) without the
+    /// response check: it posts nothing.
     pub fn claim(&self, prover: Address, req: Address) -> Instruction {
         self.ix(vec![rs(prover), w(req)], vec![ix::CLAIM])
+    }
+
+    /// A pool prover claims a request under the response check ([`request::CHECK_TAGS`]),
+    /// posting its bond ([`request::bond`]) from `prover_token`; a lapsed claimant's bond goes back
+    /// to `lapsed_token`, read only when the claim reopens a lapsed one.
+    pub fn claim_bonded(&self, prover: Address, req: Address, prover_token: Address, lapsed_token: Address) -> Instruction {
+        self.ix(
+            vec![rs(prover), w(req), w(prover_token), w(self.pdas.escrow(&req)), r(dregg_mint()), r(token_2022()), w(lapsed_token)],
+            vec![ix::CLAIM],
+        )
+    }
+
+    /// The claim of the request `req` whose account bytes are `d`, by `prover`: under the check,
+    /// bonded from the prover's associated DREGG account, a lapsed claimant's bond back to its
+    /// own. `None` if `d` is not a request.
+    #[must_use]
+    pub fn claim_for(&self, prover: Address, req: Address, d: &[u8]) -> Option<Instruction> {
+        if request::check(d)? & request::CHECK_TAGS == 0 {
+            return Some(self.claim(prover, req));
+        }
+        let mine = associated_token(&prover, &dregg_mint());
+        let recorded: [u8; 32] = d.get(request::SUBMITTER..request::SUBMITTER + 32)?.try_into().ok()?;
+        let lapsed = if recorded == [0; 32] { mine } else { associated_token(&Address::new_from_array(recorded), &dregg_mint()) };
+        Some(self.claim_bonded(prover, req, mine, lapsed))
     }
 
     /// The statement, and a response buffer of `buffer_len` bytes, its rent paid by the submitter

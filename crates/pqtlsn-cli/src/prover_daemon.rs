@@ -21,6 +21,11 @@
 //! - a prover fee of at least `min_prover_fee`, or of `min_prover_fee_on_match` if the request
 //!   pays its prover only when every query matched (`rq::PAY_ON_MATCH`: the prover then carries
 //!   the risk of the server's errors, which its operator prices here);
+//! - under the response check (`rq::CHECK`), a bond (`rq::bond`: the seat fee and its builders'
+//!   share, forfeited only if this prover commits a record its own check refused) of at most
+//!   `max_bond`; default 0, which serves no checked request: the bond and the check's cost
+//!   (`docs/DESIGN.md`) are its operator's to accept. The claim posts it from the keypair's DREGG
+//!   account, and the session runs the check the request demands;
 //! - a server in `servers` (`null` serves any) whose name resolves to public addresses only (a
 //!   requester chose it: the daemon reaches no loopback, private, link-local or unique-local
 //!   address for a stranger, and its `prove` dials the addresses it checked, `--public-server`);
@@ -47,7 +52,7 @@
 //! ```json
 //! { "rpc": ["https://rpc.example.org", "https://rpc2.example.net"], "program": "<base58>",
 //!   "keypair": "/etc/pqtlsn-prover/prover.json", "prover_key": null, "confirmed": false, "sol_client": null,
-//!   "min_prover_fee": 1000000000, "min_prover_fee_on_match": 1500000000, "servers": ["api.kraken.com"],
+//!   "min_prover_fee": 1000000000, "min_prover_fee_on_match": 1500000000, "max_bond": 0, "servers": ["api.kraken.com"],
 //!   "seats": { "<seat base58>": "seat.example.org:47910", "<seat base58>": "direct" },
 //!   "direct": { "bind": "0.0.0.0:47920", "public": null, "cert": "/var/lib/pqtlsn-prover/direct.cert",
 //!               "webtransport": "0.0.0.0:47921" },
@@ -81,6 +86,8 @@ struct Config {
     sol_client: Option<PathBuf>,
     min_prover_fee: u64,
     min_prover_fee_on_match: u64,
+    /// The largest bond a claim of a checked request may post (0: no checked request).
+    max_bond: u64,
     servers: Option<Vec<String>>,
     seats: HashMap<[u8; 32], Reach>,
     /// `direct.bind`, `direct.public`, `direct.cert`, `direct.webtransport`.
@@ -140,6 +147,7 @@ fn parse_config(text: &str) -> Result<Config, String> {
         sol_client: s("sol_client").map(PathBuf::from),
         min_prover_fee,
         min_prover_fee_on_match: num("min_prover_fee_on_match", min_prover_fee)?,
+        max_bond: num("max_bond", 0)?,
         servers: match v.get("servers") {
             None | Some(serde_json::Value::Null) => None,
             Some(l) => Some(
@@ -197,6 +205,12 @@ fn servable(c: &Config, me: &[u8; 32], d: &[u8], slot: u64) -> Result<(String, R
         if d[rq::PROVER_PAY] == rq::PAY_ON_MATCH { (c.min_prover_fee_on_match, " (paid only on a match)") } else { (c.min_prover_fee, "") };
     if fee < least {
         return Err(format!("prover fee {fee}{terms} below {least}"));
+    }
+    if rq::check(d).unwrap_or(0) & rq::CHECK_TAGS != 0 {
+        let bond = rq::bond(d).unwrap_or(u64::MAX);
+        if bond > c.max_bond {
+            return Err(format!("a checked request: its claim posts a bond of {bond}, above max_bond {}", c.max_bond));
+        }
     }
     let url_text = url_of(d).ok_or("no URL")?;
     let url = super::parse_https_url(&url_text)?;
@@ -545,6 +559,14 @@ mod tests {
         assert!(servable(&c, &me, &claimed, 1000).unwrap_err().contains("deadline"));
         claimed[rq::STATE] = rq::COMMITTED;
         assert!(servable(&c, &me, &claimed, 151).is_err());
+        // A checked request: served only with a bond the operator accepts.
+        let mut checked = request("https://api.kraken.com/0/public/Time");
+        checked[rq::CHECK] = rq::CHECK_TAGS;
+        checked[rq::SEAT_FEE..rq::SEAT_FEE + 8].copy_from_slice(&1_000u64.to_le_bytes());
+        checked[rq::BUILDER_ON_SEAT..rq::BUILDER_ON_SEAT + 8].copy_from_slice(&50u64.to_le_bytes());
+        assert!(servable(&c, &me, &checked, 10).unwrap_err().contains("bond of 1050"), "max_bond defaults to 0");
+        assert!(servable(&Config { max_bond: 1_049, ..config() }, &me, &checked, 10).is_err());
+        assert!(servable(&Config { max_bond: 1_050, ..config() }, &me, &checked, 10).is_ok());
     }
 
     /// Review 2.1: a request this daemon failed on is tried again after `retry_s`, at most

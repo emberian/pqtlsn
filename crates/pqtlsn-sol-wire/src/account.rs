@@ -177,7 +177,11 @@ pub mod request {
     /// The committed records carry no HTTP response: a fatal server alert, records that stop
     /// before the message ends, a record that fails its tag, a malformed TLS layer
     /// ([`RESULT_CODE`]: `0x100 | fault` or `0x200 | level << 8 | description` for an alert).
-    /// None of these can be attributed to the prover on-chain: prover fee back to the requester.
+    /// Without [`CHECK_TAGS`] none of these can be attributed to the prover on-chain (a flipped
+    /// bit or a cut on the path looks the same): prover fee back to the requester. Under it, those
+    /// the prover's commit rule refuses are [`FAULTED`]; what stays here is what the server itself
+    /// sent behind valid tags (a malformed handshake message) and, without [`CHECK_CLOSE`], a
+    /// stream that stops before its message ends.
     pub const NO_ANSWER: u8 = 6;
     /// No outcome in time. Which one is in [`RESULT_CODE`]:
     /// * [`EXPIRED_UNCOMMITTED`]: the deadline passed with nothing sealed. Both fees return to
@@ -191,12 +195,101 @@ pub mod request {
     ///   the program was upgraded past its layout, settled at once (no instruction but `Settle`
     ///   and the closes serves it any more): both fees to the requester, nobody logged.
     pub const EXPIRED: u8 = 7;
+    /// Under [`CHECK_TAGS`]: the committed records hold one the submitter's own commit rule refuses,
+    /// read on-chain under the released secret: a record failing its tag, a padded record (its last
+    /// plaintext byte zero, which the check cannot see past), a content type other than handshake
+    /// and application data, an alert other than a 3-byte `close_notify`, a record after the
+    /// `close_notify`, or under [`CHECK_CLOSE`] no `close_notify` at the end ([`RESULT_CODE`]:
+    /// `record << 8 | kind`, the kind in [`faulted`]). An honest prover saw each of these in the
+    /// computation and did not commit; nobody but the submitter can commit. Only records before the
+    /// first `KeyUpdate` are judged: the check runs under the first application secret. Prover fee
+    /// back to the requester; the seat's fee to its owner (its release was honest work); in
+    /// [`MODE_POOL`] the prover's bond ([`bond`]) to the requester.
+    pub const FAULTED: u8 = 8;
 
     pub const EXPIRED_UNCOMMITTED: u32 = 1;
     pub const EXPIRED_SEAT_SILENT: u32 = 2;
     // 3 retired (a released request not streamed in time: anyone opens the sealed buffer).
     pub const EXPIRED_FACT_UNPOSTED: u32 = 4;
     pub const EXPIRED_RETIRED_LAYOUT: u32 = 5;
+
+    /// The kinds of a [`FAULTED`] outcome (the low byte of [`RESULT_CODE`]; the record's index
+    /// above it). Each is a refusal of `pqtlsn_mpc::respcheck::commit_rule`.
+    pub mod faulted {
+        /// A committed record fails its tag.
+        pub const BAD_TAG: u32 = 1;
+        /// A committed record's last plaintext byte is zero (padding hides its type from the check).
+        pub const PADDED: u32 = 2;
+        /// A content type other than handshake, application data and a `close_notify`.
+        pub const CONTENT_TYPE: u32 = 3;
+        /// An alert record that is not a 3-byte `close_notify` (a fatal alert, or malformed).
+        pub const ALERT: u32 = 4;
+        /// A record committed after the `close_notify`.
+        pub const AFTER_CLOSE: u32 = 5;
+        /// Under [`super::CHECK_CLOSE`], the committed records do not end in a `close_notify`.
+        pub const NO_CLOSE: u32 = 6;
+    }
+
+    /// The response check's commit rule, one record at a time: the rule the prover applies to the
+    /// check's verdicts before it commits (`pqtlsn_mpc::respcheck::commit_rule`) and the one `Open`
+    /// applies to what was committed, so both judge by this code. `rule` starts at 0; a record is
+    /// `index` with its tag valid or not, its last inner-plaintext byte `last` (the content type
+    /// unless it was padded), and `close_notify` whether its inner plaintext is the three bytes of
+    /// an alert with description 0. Handshake and application data pass; a `close_notify` closes
+    /// ([`RULE_CLOSED`]); anything after it, or anything else, is refused: `index << 8 | kind`
+    /// ([`faulted`]), which stays.
+    #[must_use]
+    pub const fn rule_step(rule: u32, index: u32, tag_ok: bool, last: u8, close_notify: bool) -> u32 {
+        if rule_refusal(rule) != 0 {
+            return rule;
+        }
+        let kind = if !tag_ok {
+            faulted::BAD_TAG
+        } else if rule & RULE_CLOSED != 0 {
+            faulted::AFTER_CLOSE
+        } else {
+            match last {
+                22 | 23 => 0,
+                21 if close_notify => return rule | RULE_CLOSED,
+                21 => faulted::ALERT,
+                0 => faulted::PADDED,
+                _ => faulted::CONTENT_TYPE,
+            }
+        };
+        if kind == 0 {
+            rule
+        } else {
+            rule | kind | (if index < 0x7f_ffff { index } else { 0x7f_ffff }) << 8
+        }
+    }
+
+    /// [`rule_step`]'s state bit: a `close_notify` passed.
+    pub const RULE_CLOSED: u32 = 1 << 31;
+
+    /// The refusal's kind in a [`rule_step`] state (0 none).
+    #[must_use]
+    pub const fn rule_refusal(rule: u32) -> u32 {
+        rule & 0xff
+    }
+
+    /// The rule's verdict on all `records` (at least one) judged into `rule` under the request's
+    /// [`CHECK`]: `Some(index << 8 | kind)` for the first refusal, or under [`CHECK_CLOSE`]
+    /// `Some(last << 8 | NO_CLOSE)` for records that do not end in a `close_notify`; `None` when the
+    /// rule admits them (or there is no check).
+    #[must_use]
+    pub const fn rule_verdict(rule: u32, records: u32, check: u8) -> Option<u32> {
+        if check & CHECK_TAGS == 0 {
+            return None;
+        }
+        if rule_refusal(rule) != 0 {
+            return Some(rule & !RULE_CLOSED);
+        }
+        if check & CHECK_CLOSE != 0 && rule & RULE_CLOSED == 0 {
+            let last = records.saturating_sub(1);
+            return Some(faulted::NO_CLOSE | (if last < 0x7f_ffff { last } else { 0x7f_ffff }) << 8);
+        }
+        None
+    }
 
     /// Largest response buffer a `Commit` declares: a 16 KiB record and its overhead, four times.
     pub const MAX_BUFFER: u32 = 4 * (5 + (1 << 14) + 256);
@@ -360,10 +453,28 @@ pub mod request {
     /// When the prover is paid, part of the request's policy (returned by [`super::answer`]):
     /// [`PAY_ON_ANSWER`] or [`PAY_ON_MATCH`]. The requester chooses it at creation; it decides only
     /// [`UNANSWERED`] (a [`FULFILLED`] request always pays the prover, any other outcome never
-    /// does). [`PAY_ON_ANSWER`] in [`MODE_SELF`], which has no prover fee. Bytes 1001 to 1007 are
-    /// zero. Absent from [`RETIRED`] layouts before v11: [`prover_pay`] reads [`PAY_ON_ANSWER`],
-    /// which those layouts applied.
+    /// does). [`PAY_ON_ANSWER`] in [`MODE_SELF`], which has no prover fee. Absent from
+    /// [`RETIRED`] layouts before v11: [`prover_pay`] reads [`PAY_ON_ANSWER`], which those layouts
+    /// applied.
     pub const PROVER_PAY: usize = 1000; // u8
+    /// The response check the request demands, part of its policy (returned by [`super::answer`]),
+    /// fixed at creation: 0, [`CHECK_TAGS`], or [`CHECK_TAGS`] | [`CHECK_CLOSE`] ([`check_allows`]).
+    /// Under [`CHECK_TAGS`] the prover and the seat check every response record's tag inside the
+    /// computation before the prover commits (`pqtlsn_mpc::respcheck`), and the prover commits only
+    /// what its commit rule admits (`respcheck::commit_rule`); `Open` applies the same rule to what
+    /// was committed, so a committed record the rule refuses is the submitter's doing:
+    /// [`FAULTED`]. In [`MODE_POOL`] the prover posts a bond at `Claim` ([`bond`]). The statement
+    /// names the request account, so the seat's signature is over a request with this policy. Zero
+    /// in requests written before it (v12 kept the byte zero), and absent before v11: [`check`]
+    /// reads 0. Bytes 1002 to 1007 are zero.
+    pub const CHECK: usize = 1001; // u8
+    /// [`CHECK`] bit: the response's records are checked in the computation, and a committed record
+    /// that fails the commit rule on-chain is [`FAULTED`].
+    pub const CHECK_TAGS: u8 = 1;
+    /// [`CHECK`] bit, only with [`CHECK_TAGS`]: the committed records must end in the server's
+    /// authenticated `close_notify` (a stream that stops without one is [`FAULTED`]), so a path
+    /// that cuts the stream after a whole record gets no outcome but expiry.
+    pub const CHECK_CLOSE: u8 = 2;
     /// The builders' wallet whose associated DREGG account `CreateRequest` checked and escrowed
     /// the builders' shares for (the build's wallet then); `Settle` pays those shares to that
     /// wallet's associated account and nowhere else, so a later build with another wallet never
@@ -455,6 +566,50 @@ pub mod request {
             return Some(0);
         }
         Some(u64::from_le_bytes(data.get(at..at + 8)?.try_into().ok()?))
+    }
+
+    /// [`CHECK`], or 0 in a layout without it; `None` unless [`layout`] knows the account.
+    #[must_use]
+    pub fn check(data: &[u8]) -> Option<u8> {
+        let l = layout(data)?;
+        Some(if l.has(CHECK, 1) { data[CHECK] } else { 0 })
+    }
+
+    /// Whether `check` is a [`CHECK`] value the program takes with `disclosure`: 0, or
+    /// [`CHECK_TAGS`] with or without [`CHECK_CLOSE`] under [`DISCLOSE_FULL`] (a fact opens
+    /// nothing on-chain, so nothing could be judged).
+    #[must_use]
+    pub const fn check_allows(check: u8, disclosure: u8) -> bool {
+        match check {
+            0 => true,
+            CHECK_TAGS | 3 => disclosure == DISCLOSE_FULL,
+            _ => false,
+        }
+    }
+
+    /// The bond a pool prover posts at `Claim` of a request under [`CHECK_TAGS`]: what a
+    /// [`FAULTED`] outcome costs the requester, the seat fee and its builders' share (both paid out
+    /// for the seat's honest release). 0 for a request that takes none ([`MODE_SELF`], or no
+    /// check); `None` unless [`layout`] knows the account. It sits in the request's escrow from the
+    /// claim; a lapsed claim's is returned when the request reopens, and `Settle` returns it on
+    /// every outcome but [`FAULTED`], where it goes to the requester.
+    #[must_use]
+    pub fn bond(data: &[u8]) -> Option<u64> {
+        if *data.get(MODE)? != MODE_POOL || check(data)? & CHECK_TAGS == 0 {
+            return Some(0);
+        }
+        let seat_fee = u64::from_le_bytes(data.get(SEAT_FEE..SEAT_FEE + 8)?.try_into().ok()?);
+        // `CreateRequest` refused fees whose escrow overflows, which bounds this sum.
+        Some(seat_fee.saturating_add(u64_or_zero(data, BUILDER_ON_SEAT)?))
+    }
+
+    /// Whether the escrow holds a claimant's bond now: a request that takes one ([`bond`] of a
+    /// pool request under [`CHECK_TAGS`]), with a submitter (a pool request has one only from its
+    /// claim on, until it reopens), not yet settled.
+    #[must_use]
+    pub fn bond_posted(data: &[u8]) -> Option<bool> {
+        let takes = *data.get(MODE)? == MODE_POOL && check(data)? & CHECK_TAGS != 0;
+        Some(takes && data.get(SUBMITTER..SUBMITTER + 32)? != [0; 32] && *data.get(SETTLED)? == 0)
     }
 
     /// [`BUILDER_WALLET`]: `Some(wallet)` in a layout that stores it, `Some(None)` in one that
@@ -660,6 +815,9 @@ pub struct Answer<'a> {
     /// unmatched answer ([`request::PAY_ON_ANSWER`]) or only for this, a matched one
     /// ([`request::PAY_ON_MATCH`]).
     pub prover_pay: u8,
+    /// [`request::CHECK`]: whether the response was checked in the computation before it was
+    /// committed (and with [`request::CHECK_CLOSE`], ended in the server's `close_notify`).
+    pub check: u8,
     /// The account from its head's end ([`request::Layout::query`]) on: query 0's bytes first, then the others'
     /// ([`request::QUERY_STRIDE`] apart).
     pub query: &'a [u8],
@@ -693,6 +851,7 @@ pub fn answer(data: &[u8]) -> Option<Answer<'_>> {
         disclosure: *data.get(DISCLOSURE)?,
         fact_policy: arr(data, FACT_POLICY)?,
         prover_pay: prover_pay(data)?,
+        check: check(data)?,
         query: data.get(l.query()..)?,
         n_queries: *data.get(N_QUERIES)?,
         date_unix: u64_at(data, RESULT_DATE)?,
@@ -906,6 +1065,7 @@ mod tests {
             (BUILDER_ON_PROVER, 984),
             (BUILDER_ON_SEAT, 992),
             (PROVER_PAY, 1000),
+            (CHECK, 1001),
             (BUILDER_WALLET, 1008),
         ];
         for (now, then) in fixed {
@@ -931,6 +1091,68 @@ mod tests {
         let mut other = [0u8; HEAD_LEN];
         other[..8].copy_from_slice(b"PQSLREQ8");
         assert_eq!((layout(&other), prover_pay(&other), builder_wallet(&other)), (None, None, None));
+    }
+
+    /// The check policy and the bond: read from byte 1001 (0 in layouts without it, which v11's
+    /// head has but never wrote); a bond only for a pool request under the check, the seat fee and
+    /// its builders' share, posted from the claim until settlement.
+    #[test]
+    fn the_check_and_the_bond_read_from_the_head() {
+        use super::request::*;
+        let mut d = [0u8; HEAD_LEN];
+        d[..8].copy_from_slice(&MAGIC);
+        d[MODE] = MODE_POOL;
+        d[SEAT_FEE..SEAT_FEE + 8].copy_from_slice(&1_000u64.to_le_bytes());
+        d[BUILDER_ON_SEAT..BUILDER_ON_SEAT + 8].copy_from_slice(&50u64.to_le_bytes());
+        assert_eq!((check(&d), bond(&d), bond_posted(&d)), (Some(0), Some(0), Some(false)), "no check, no bond");
+        d[CHECK] = CHECK_TAGS | CHECK_CLOSE;
+        assert_eq!((check(&d), bond(&d), bond_posted(&d)), (Some(3), Some(1_050), Some(false)), "open: not yet posted");
+        d[SUBMITTER] = 1;
+        assert_eq!(bond_posted(&d), Some(true), "claimed");
+        d[SETTLED] = 1;
+        assert_eq!(bond_posted(&d), Some(false), "settled: paid out");
+        d[MODE] = MODE_SELF;
+        assert_eq!((bond(&d), bond_posted(&d)), (Some(0), Some(false)), "a self-proving requester posts nothing");
+        let mut v10 = [0u8; 1000];
+        v10[..8].copy_from_slice(b"PQSLREQA");
+        assert_eq!(check(&v10), Some(0));
+        for (c, disclosure, ok) in [
+            (0, DISCLOSE_FACT, true),
+            (1, DISCLOSE_FULL, true),
+            (3, DISCLOSE_FULL, true),
+            (2, DISCLOSE_FULL, false),
+            (4, DISCLOSE_FULL, false),
+            (1, DISCLOSE_FACT, false),
+        ] {
+            assert_eq!(check_allows(c, disclosure), ok, "check {c} disclosure {disclosure}");
+        }
+        // A new state, after every state a reader knew.
+        const { assert!(FAULTED > EXPIRED) };
+    }
+
+    /// The commit rule over a stream, record by record: what the prover commits and what `Open`
+    /// faults.
+    #[test]
+    fn the_commit_rule_closes_at_close_notify_and_refuses_the_rest() {
+        use super::request::*;
+        // (tag_ok, last, close_notify)
+        let run = |recs: &[(bool, u8, bool)], check: u8| {
+            let rule = recs.iter().enumerate().fold(0, |r, (i, &(ok, last, c))| rule_step(r, i as u32, ok, last, c));
+            rule_verdict(rule, recs.len() as u32, check)
+        };
+        let (hs, data, close, fatal) = ((true, 22, false), (true, 23, false), (true, 21, true), (true, 21, false));
+        let both = CHECK_TAGS | CHECK_CLOSE;
+        assert_eq!(run(&[hs, data, close], both), None);
+        assert_eq!(run(&[hs, data], CHECK_TAGS), None);
+        assert_eq!(run(&[hs, data], both), Some(1 << 8 | faulted::NO_CLOSE));
+        assert_eq!(run(&[hs, (false, 23, false), close], CHECK_TAGS), Some(1 << 8 | faulted::BAD_TAG));
+        assert_eq!(run(&[hs, (true, 0, false), close], CHECK_TAGS), Some(1 << 8 | faulted::PADDED));
+        assert_eq!(run(&[hs, (true, 24, false), close], CHECK_TAGS), Some(1 << 8 | faulted::CONTENT_TYPE));
+        assert_eq!(run(&[hs, data, fatal], CHECK_TAGS), Some(2 << 8 | faulted::ALERT));
+        assert_eq!(run(&[hs, close, data], both), Some(2 << 8 | faulted::AFTER_CLOSE));
+        // The first refusal stands, whatever follows; without the check nothing is judged.
+        assert_eq!(run(&[(false, 23, false), (true, 0, false), close], both), Some(faulted::BAD_TAG));
+        assert_eq!(run(&[(false, 23, false)], 0), None);
     }
 
     /// A consumer reads an answer of a retired layout: its queries at that head's end.

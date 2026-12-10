@@ -385,31 +385,32 @@ pub enum Refusal {
 }
 
 /// The prover's commit rule over the checked records: how many to commit (through the first
-/// `close_notify`), or why not to commit at all. It mirrors what the program's `Open` refuses at the
-/// TLS layer and the check could show: every committed record passes its tag; each is handshake
-/// (22) or application data (23), except that the last may be `close_notify` (21, a 3-byte inner
-/// plaintext with description 0); none is padded; under `require_close_notify` the last is
-/// `close_notify`. A committed record that breaks this is then the submitter's deviation.
+/// `close_notify`), or why not to commit at all. Record by record it is the program's own rule
+/// (`pqtlsn_sol_wire::account::request::rule_step`, which `Open` applies to what was committed
+/// under a request's `CHECK`): every committed record passes its tag; each is handshake (22) or
+/// application data (23), except that the last may be `close_notify` (21, a 3-byte inner plaintext
+/// with description 0); none is padded; under `require_close_notify` the last is `close_notify`.
+/// A committed record that breaks it is then the submitter's deviation (`FAULTED`).
 pub fn commit_rule(records: &[Vec<u8>], verdicts: &[Verdict], require_close_notify: bool) -> std::result::Result<usize, Refusal> {
+    use pqtlsn_sol_wire::account::request::{faulted, rule_refusal, rule_step, RULE_CLOSED};
     if records.len() != verdicts.len() {
         // A verdict per record, or nothing is known of the ones without.
         return Err(Refusal::BadTag(records.len().min(verdicts.len())));
     }
+    let mut rule = 0;
     for (i, (rec, v)) in records.iter().zip(verdicts).enumerate() {
-        if !v.pass {
-            return Err(Refusal::BadTag(i));
-        }
-        match v.last {
-            22 | 23 => {}
-            21 => {
-                // The inner plaintext is the record less its header and tag.
-                if rec.len() != 5 + 3 + 16 || v.alert[1] != 0 {
-                    return Err(Refusal::Alert(i, v.alert[0], v.alert[1]));
-                }
-                return Ok(i + 1);
-            }
-            0 => return Err(Refusal::Padded(i)),
-            t => return Err(Refusal::ContentType(i, t)),
+        // The inner plaintext is the record less its header and tag.
+        let close_notify = v.last == 21 && rec.len() == 5 + 3 + 16 && v.alert[1] == 0;
+        rule = rule_step(rule, u32::try_from(i).unwrap_or(u32::MAX), v.pass, v.last, close_notify);
+        match rule_refusal(rule) {
+            0 if rule & RULE_CLOSED != 0 => return Ok(i + 1),
+            0 => {}
+            faulted::BAD_TAG => return Err(Refusal::BadTag(i)),
+            faulted::PADDED => return Err(Refusal::Padded(i)),
+            faulted::ALERT => return Err(Refusal::Alert(i, v.alert[0], v.alert[1])),
+            // A content type the program refuses (after a `close_notify` nothing is reached: the
+            // rule commits through it).
+            _ => return Err(Refusal::ContentType(i, v.last)),
         }
     }
     if require_close_notify {

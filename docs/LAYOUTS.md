@@ -100,7 +100,8 @@ Length: 289 bytes.
 | 984 | 8 | `BUILDER_ON_PROVER` | u64 (paid with PROVER_FEE) |
 | 992 | 8 | `BUILDER_ON_SEAT` | u64 (paid with SEAT_FEE) |
 | 1000 | 1 | `PROVER_PAY` | u8 (0 on any answer, 1 only when matched) |
-| 1001 | 7 | *unused* | |
+| 1001 | 1 | `CHECK` | u8 (bit 0 the response checked, bit 1 and a final close_notify) |
+| 1002 | 6 | *unused* | |
 | 1008 | 32 | `BUILDER_WALLET` | 32 (the builders' wallet whose account the shares are paid to) |
 
 Length: 1040 bytes.
@@ -117,8 +118,9 @@ Length: 1040 bytes.
 | UNANSWERED | 5 |
 | NO_ANSWER | 6 |
 | EXPIRED | 7 |
+| FAULTED | 8 |
 
-`RESULT_CODE` of an EXPIRED request: uncommitted 1, seat silent 2, fact never posted 4.
+`RESULT_CODE` of an EXPIRED request: uncommitted 1, seat silent 2, fact never posted 4. Of a FAULTED request: `record << 8 | kind`, kind bad tag 1, padded 2, content type 3, alert 4, after close_notify 5, no close_notify 6.
 
 | `MODE` | value |
 |---|---:|
@@ -200,7 +202,7 @@ The first data byte is the tag. Account lists are in the doc comment of each tag
 | `EXPIRE_SEAT` | 34 |
 | `CLOSE_SEAT` | 35 |
 | `FACT_RELEASE` | 36 |
-| `CREATE_REQUEST` | 42 |
+| `CREATE_REQUEST` | 47 |
 
 ### `COMMIT` data
 
@@ -276,17 +278,18 @@ Length: 901 bytes.
 | 42 | 1 | `shape` | u8 |
 | 43 | 1 | `disclosure` | u8 |
 | 44 | 1 | `prover_pay` | u8 |
-| 45 | 34 | `fact_policy` | 34 |
-| 79 | 32 | `prover` | 32 |
-| 111 | 32 | `spki_sha256` | 32 |
-| 143 | 1 | `name_len` | u8 |
-| 144 | name_len | `name` | name_len |
-| 144 + name_len | 32 | `template` | 32 |
-| 176 + name_len | 2 | `template_len` | u16 |
-| 178 + name_len | template_len | `template bytes` | template_len |
-| 178 + name_len + template_len | 2 | `url_len` | u16 |
-| 180 + name_len + template_len | url_len | `url` | url_len |
-| 180 + name_len + template_len + url_len | rest | `queries` | rest (1 to 8 `pqtlsn_sol_extract::Query`, 196 bytes each) |
+| 45 | 1 | `check` | u8 |
+| 46 | 34 | `fact_policy` | 34 |
+| 80 | 32 | `prover` | 32 |
+| 112 | 32 | `spki_sha256` | 32 |
+| 144 | 1 | `name_len` | u8 |
+| 145 | name_len | `name` | name_len |
+| 145 + name_len | 32 | `template` | 32 |
+| 177 + name_len | 2 | `template_len` | u16 |
+| 179 + name_len | template_len | `template bytes` | template_len |
+| 179 + name_len + template_len | 2 | `url_len` | u16 |
+| 181 + name_len + template_len | url_len | `url` | url_len |
+| 181 + name_len + template_len + url_len | rest | `queries` | rest (1 to 8 `pqtlsn_sol_extract::Query`, 196 bytes each) |
 
 ## Sizes, limits and hash domains
 

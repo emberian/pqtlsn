@@ -3,12 +3,20 @@
 //! (well-formed records under the secret, records under another key, random bytes, every content
 //! type, KeyUpdates, alerts, padding) and any secret, repeated `OpenState::open` calls with any
 //! budget never fail, advance at every call, and reach `Progress::Done`.
+//!
+//! Under a request's response check (`account::request::CHECK`) the chain judges the committed
+//! records by the prover's commit rule (`rule_step`): it must read each record as the check read
+//! it (`pqtlsn_mpc::respcheck::Verdict`: the tag under the first application secret at sequence
+//! number `i`, the last inner-plaintext byte, a 3-byte alert's description), so a prefix the rule
+//! admits never faults, and a stream it refuses faults with the rule's own code.
 
+use pqtlsn_crypto::{aead, tls13};
 use pqtlsn_crypto::{kdf::HashAlg, sha2};
 use pqtlsn_sbf_crypto::hkdf;
 use pqtlsn_sol_client::canned;
 use pqtlsn_sol_extract::{Extractor, Query, Seg, TYPE_NUMBER};
 use pqtlsn_sol_program::open::{OpenState, Outcome, Progress, Readers};
+use pqtlsn_sol_wire::account::request::{rule_refusal, rule_step, rule_verdict, CHECK_CLOSE, CHECK_TAGS, RULE_CLOSED};
 use pqtlsn_sol_wire::records::{tile, MAX_PAYLOAD};
 
 struct HostSha;
@@ -68,7 +76,7 @@ fn records(rng: &mut Rng, sats: &[u8; 32]) -> Vec<Vec<u8>> {
     let mut resp_at = 0;
     for _ in 0..1 + rng.below(8) {
         let padding = if rng.below(4) == 0 { rng.below(64) as usize } else { 0 };
-        let rec = match rng.below(9) {
+        let rec = match rng.below(10) {
             0 | 1 => {
                 // The next piece of the HTTP response.
                 let take = (1 + rng.below(40) as usize).min(resp.len() - resp_at).max(1);
@@ -95,6 +103,13 @@ fn records(rng: &mut Rng, sats: &[u8; 32]) -> Vec<Vec<u8>> {
                 // Under another key: fails its tag.
                 let (other, n) = (rng.vec(32), 1 + rng.below(300) as usize);
                 canned::seal(&other, seq, &rng.vec(n), 23, padding)
+            }
+            8 => {
+                // A handshake message the server sent behind a valid tag that the framer refuses
+                // (an unknown type, or a KeyUpdate of the wrong length): nobody's fault but the
+                // server's, and the records after it are still read in order.
+                let m: &[u8] = if rng.below(2) == 0 { &[99, 0, 0, 1, 0] } else { &[24, 0, 0, 2, 0, 0] };
+                canned::seal(&secret, seq, m, 22, padding)
             }
             7 => {
                 // The largest record a server may send.
@@ -152,7 +167,8 @@ fn opening_any_sealable_buffer_concludes() {
             calls += 1;
             assert!(calls <= buf.len() + recs.len() + 1, "case {case}: no conclusion after {calls} calls");
             let mut seen = 0usize;
-            match st.open(&HostSha, &mut x, &buf, n, budget, |k, _| {
+            let check = [0, CHECK_TAGS, CHECK_TAGS | CHECK_CLOSE][case % 3];
+            match st.open(&HostSha, &mut x, &buf, n, budget, check, |k, _| {
                 assert_eq!(k, seen, "results in query order");
                 seen += 1;
             }) {
@@ -173,4 +189,88 @@ fn opening_any_sealable_buffer_concludes() {
     }
     // The generator reaches both kinds of conclusion.
     assert!(fulfilled > 0 && other > 0, "fulfilled {fulfilled}, other {other}");
+}
+
+/// Each record as the response check reads it (`respcheck::Verdict`): under the first application
+/// secret at sequence number `i`, whether its tag holds, its last inner-plaintext byte, and whether
+/// its inner plaintext is a 3-byte alert with description 0.
+fn check_view(recs: &[Vec<u8>], sats: &[u8; 32]) -> Vec<(bool, u8, bool)> {
+    let (key, iv) = tls13::traffic_keys(HashAlg::Sha256, sats, 32);
+    let key: [u8; 32] = key.try_into().unwrap();
+    recs.iter()
+        .enumerate()
+        .map(|(i, r)| match aead::chacha20_poly1305_open(&key, &tls13::record_nonce(&iv, i as u64), &r[..5], &r[5..]) {
+            Some(inner) => {
+                let last = *inner.last().unwrap();
+                (true, last, last == 21 && inner.len() == 3 && inner[1] == 0)
+            }
+            None => (false, 0, false),
+        })
+        .collect()
+}
+
+/// Open `recs` (released under their own secret) to the end under `check`; also whether the
+/// opening moved off the first secret (a `KeyUpdate` it followed).
+fn open_all(recs: &[Vec<u8>], sats: &[u8; 32], check: u8) -> (Outcome, bool) {
+    let q = Query::json(b"application/json", &[Seg::Key(b"data"), Seg::Key(b"price")], TYPE_NUMBER, 1 << 20, false).unwrap();
+    let buf: Vec<u8> = recs.concat();
+    let n = tile(&buf).unwrap();
+    let mut st = OpenState::read(&vec![0u8; core::mem::size_of::<OpenState>()]).unwrap();
+    let queries = [q];
+    let (mut ext, mut spec) = ([Extractor::new()], [Extractor::new()]);
+    let mut x = Readers { queries: &queries, ext: &mut ext, spec: &mut spec };
+    st.reveal(&HostSha, &mut x, sats);
+    loop {
+        if let Progress::Done(o) = st.open(&HostSha, &mut x, &buf, n, 4096, check, |_, _| {}).unwrap() {
+            return (o, st.secret != st.secret0);
+        }
+    }
+}
+
+/// The honest prover's commitment by the rule over the check's view: the records through the first
+/// `close_notify`, or all; nothing on a refusal (or under `CHECK_CLOSE` without a `close_notify`).
+fn honest_prefix(view: &[(bool, u8, bool)], check: u8) -> Option<usize> {
+    let mut rule = 0;
+    for (i, &(ok, last, close)) in view.iter().enumerate() {
+        rule = rule_step(rule, i as u32, ok, last, close);
+        if rule_refusal(rule) != 0 {
+            return None;
+        }
+        if rule & RULE_CLOSED != 0 {
+            return Some(i + 1);
+        }
+    }
+    (check & CHECK_CLOSE == 0).then_some(view.len())
+}
+
+#[test]
+fn the_chain_judges_committed_records_as_the_check_read_them() {
+    let mut rng = Rng(0x5851_f42d_4c95_7f2d);
+    let (mut honest, mut faulted, mut off_secret) = (0, 0, 0);
+    for case in 0..600 {
+        let sats: [u8; 32] = core::array::from_fn(|_| rng.next() as u8);
+        let recs = records(&mut rng, &sats);
+        let check = if case % 2 == 0 { CHECK_TAGS } else { CHECK_TAGS | CHECK_CLOSE };
+        let view = check_view(&recs, &sats);
+        // What the honest prover commits is never a fault, whatever else the chain concludes.
+        if let Some(k) = honest_prefix(&view, check).filter(|&k| k > 0) {
+            let (o, _) = open_all(&recs[..k], &sats, check);
+            assert!(!matches!(o, Outcome::Faulted(_)), "case {case}: an honest commitment of {k} records faulted: {o:?}");
+            honest += 1;
+        }
+        // The whole stream: the chain's fault is the rule's verdict on the check's view; when the
+        // chain stayed on the first secret throughout, exactly that verdict.
+        let rule = view.iter().enumerate().fold(0, |r, (i, &(ok, last, close))| rule_step(r, i as u32, ok, last, close));
+        let want = rule_verdict(rule, view.len() as u32, check);
+        let (o, moved) = open_all(&recs, &sats, check);
+        match o {
+            Outcome::Faulted(code) => {
+                assert_eq!(Some(code), want, "case {case}: a fault the check's view does not give");
+                faulted += 1;
+            }
+            _ if !moved => assert_eq!(want, None, "case {case}: the rule refuses ({want:?}) and the chain concluded {o:?}"),
+            _ => off_secret += 1,
+        }
+    }
+    assert!(honest > 0 && faulted > 0 && off_secret > 0, "honest {honest}, faulted {faulted}, after a KeyUpdate {off_secret}");
 }

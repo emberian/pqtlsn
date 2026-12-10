@@ -112,6 +112,14 @@ pub(crate) struct ProveArgs {
     /// The subject's type: string (default), number, bool or raw.
     #[arg(long, requires = "subject_pointer")]
     subject_type: Option<String>,
+    /// The request demands the in-MPC response check (`rq::CHECK`): `tags` (every response record's
+    /// tag and content type checked in the computation before this prover commits), or
+    /// `tags-close` (and the response must end in the server's `close_notify`). A committed record
+    /// the check refused is FAULTED on-chain. It costs the session about 56 MB more for three small
+    /// records under the authenticated engine, about 10 MB under the asymmetric one. For a new
+    /// request (default none); a `--request` is answered under the check it demands.
+    #[arg(long, conflicts_with = "request")]
+    check: Option<String>,
     /// Under a fact: write the fact to post (`fact.bin` in the session directory) but do not post
     /// it; someone else posts it meanwhile as the submitter (`pqtlsn-sol post-fact`), and the seat
     /// releases only if that post is the fact it checked.
@@ -364,7 +372,7 @@ fn create_request(a: &ProveArgs, client: &SolClient, url: &HttpsUrl) -> Result<S
     if let Some(d) = a.deadline_slots {
         args.extend(["--deadline-slots".into(), d.to_string().into()]);
     }
-    for (flag, v) in [("--fact", &a.fact), ("--subject-pointer", &a.subject_pointer), ("--subject-type", &a.subject_type)] {
+    for (flag, v) in [("--fact", &a.fact), ("--subject-pointer", &a.subject_pointer), ("--subject-type", &a.subject_type), ("--check", &a.check)] {
         if let Some(v) = v {
             args.extend([flag.into(), v.into()]);
         }
@@ -390,6 +398,7 @@ fn state_name(s: u8) -> &'static str {
         rq::UNANSWERED => "UNANSWERED",
         rq::NO_ANSWER => "NO_ANSWER",
         rq::EXPIRED => "EXPIRED",
+        rq::FAULTED => "FAULTED",
         _ => "unknown",
     }
 }

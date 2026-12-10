@@ -145,6 +145,9 @@ pub struct Registration {
     pub fact_digest: [u8; 32],
     /// What the escrow pays the seat for its release ([`request::SEAT_FEE`], DREGG base units).
     pub seat_fee: u64,
+    /// The response check the request demands ([`request::CHECK`]): a session for it must run at
+    /// least that check ([`Registration::allows`]), and a committed record it refuses is FAULTED.
+    pub check: u8,
 }
 
 fn at<const N: usize>(b: &[u8], i: usize) -> Option<[u8; N]> {
@@ -176,26 +179,33 @@ impl Registration {
             fact_posted: *b.get(request::FACT_POSTED)?,
             fact_digest: at(b, request::FACT_DIGEST)?,
             seat_fee: u64::from_le_bytes(at(b, request::SEAT_FEE)?),
+            check: request::check(b)?,
         })
     }
 
     /// Whether the request's policy allows a session under `cfg`: its request split is the
     /// request's shape (a joint request, a proved tail or a prover-held tail, each only where it is
     /// implemented), by the rule the program applies at `Commit`
-    /// ([`request::shape_allows`], [`request::policy_allows`]). Nothing is forced on the
-    /// requester: a seat refuses a split the request did not ask for, before any work.
+    /// ([`request::shape_allows`], [`request::policy_allows`]); and the session runs at least the
+    /// response check the request demands ([`request::CHECK`]: under [`request::CHECK_TAGS`] the
+    /// records checked, under [`request::CHECK_CLOSE`] also the final `close_notify`), so the
+    /// prover's commit rule is never weaker than the rule `Open` faults by. Nothing is forced on
+    /// the requester: a seat refuses a split the request did not ask for, before any work, and a
+    /// prover a request it would commit unchecked.
     #[must_use]
     pub fn allows(&self, cfg: &crate::session::Config) -> bool {
         let engine = cfg.key_exchange.engine_byte(cfg.engine);
+        let check = cfg.response_check as u8;
         request::shape_allows(self.shape, cfg.request_split.id())
             && request::policy_allows(self.shape, self.disclosure, engine, self.n_queries, self.fact_subject)
+            && check & self.check == self.check
     }
 
     /// The seat's release is on-chain: it alone moves a committed request on (to RELEASED, or under
     /// a fact to FULFILLED), and nothing else concludes it.
     #[must_use]
     pub fn released(&self) -> bool {
-        (request::RELEASED..=request::NO_ANSWER).contains(&self.state)
+        (request::RELEASED..=request::NO_ANSWER).contains(&self.state) || self.state == request::FAULTED
     }
 }
 
@@ -999,6 +1009,40 @@ pub fn base64_decode(s: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A request's response check (`request::CHECK`) admits only a session running at least that
+    /// check: a seat refuses at its hello, and a prover before its request record, a session whose
+    /// commit rule would be weaker than the rule the program faults by.
+    #[test]
+    fn a_checked_request_allows_only_a_session_running_its_check() {
+        use crate::session::{Config, Mode, ResponseCheck};
+        use pqtlsn_crypto::tls13::{CipherSuite, NamedGroup};
+        let mut cfg = Config::new(NamedGroup::X25519MlKem768, CipherSuite::ChaCha20Poly1305Sha256, Mode::TwoParty);
+        cfg.release = crate::quorum::ReleaseOrder::ChainOrdered;
+        let reg = |check: u8| {
+            let mut a = vec![0u8; request::HEAD_LEN + request::QUERY_SIZE];
+            a[..8].copy_from_slice(&request::MAGIC);
+            a[request::N_QUERIES] = 1;
+            a[request::CHECK] = check;
+            Registration::read(&a).unwrap()
+        };
+        let both = request::CHECK_TAGS | request::CHECK_CLOSE;
+        for (check, run, ok) in [
+            (0, ResponseCheck::Off, true),
+            (0, ResponseCheck::Tags, true),
+            (request::CHECK_TAGS, ResponseCheck::Off, false),
+            (request::CHECK_TAGS, ResponseCheck::Tags, true),
+            (request::CHECK_TAGS, ResponseCheck::TagsAndClose, true),
+            (both, ResponseCheck::Tags, false),
+            (both, ResponseCheck::TagsAndClose, true),
+        ] {
+            let c = Config { response_check: run, ..cfg };
+            assert_eq!(reg(check).allows(&c), ok, "request check {check}, session {run:?}");
+        }
+        let mut faulted = reg(both);
+        faulted.state = request::FAULTED;
+        assert!(faulted.released(), "a FAULTED request was released: the seat's work is done");
+    }
 
     /// Found on devnet (2026-12-10): api.devnet.solana.com answers 429 to a polling seat or
     /// prover. An endpoint answering 429 (once with `Retry-After: 0`, once without) and then the

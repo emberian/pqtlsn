@@ -521,6 +521,7 @@ fn keep_one(a: &Args, c: &Ctx, t: &Topic, topic: &Address, work: &Path) -> Res<s
         shape: rq::SHAPE_JOINT,
         disclosure: rq::DISCLOSE_FULL,
         prover_pay: rq::PAY_ON_ANSWER,
+        check: 0,
         fact_policy: [0; rq::FACT_POLICY_LEN],
         prover: [0; 32],
         spki_sha256: spki,

@@ -15,7 +15,7 @@
 //!                            [--self] [--nonce N] [--prover-fee N] [--seat-fee N] [--prover ADDR] [--deadline-slots N]
 //!                            [--claim-window N] [--type number|string|bool|raw] [--content-type T] [--max-body N]
 //!                            [--require-date] [--shape joint|proved-tail|prover-tail] [--range OFFSET:LEN]
-//!                            [--pay-on-match]
+//!                            [--pay-on-match] [--check none|tags|tags-close]
 //!                            [--fact at-least:N|at-most:N|equals:N|keccak256:HEX
 //!                             [--subject-pointer /a/b] [--subject-type string|number|bool|raw]]
 //!                            (`--self`: the keypair is its own prover, so no claim or claim window;
@@ -23,6 +23,10 @@
 //!                            `--pay-on-match`: a pool request whose prover is paid only when every
 //!                            query matched (`rq::PAY_ON_MATCH`); by default an authentic unmatched
 //!                            answer (a 404, a 5xx, a dated absence) pays it too;
+//!                            `--check`: the response is checked in the computation before it is
+//!                            committed (`rq::CHECK`; `tags-close`: and must end in close_notify);
+//!                            a committed record the check refused is FAULTED, and a pool prover
+//!                            posts a bond of the seat fee and its builders' share at its claim;
 //!                            `--fact` (with `--self` only: a fact is about the requester's credential)
 //!                            `--shape`: how the request may be sent, `rq::REQUEST_SHAPE`; default joint;
 //!                            `--template-file`: the encoded template, `pqtlsn_tls::request::encode_template`;
@@ -318,7 +322,10 @@ fn open(a: &Args) -> Res<()> {
 }
 
 fn state_name(s: u8) -> &'static str {
-    ["OPEN", "CLAIMED", "COMMITTED", "RELEASED", "FULFILLED", "UNANSWERED", "NO_ANSWER", "EXPIRED"].get(usize::from(s)).copied().unwrap_or("?")
+    ["OPEN", "CLAIMED", "COMMITTED", "RELEASED", "FULFILLED", "UNANSWERED", "NO_ANSWER", "EXPIRED", "FAULTED"]
+        .get(usize::from(s))
+        .copied()
+        .unwrap_or("?")
 }
 
 /// Print the request at `req`, once it is one `pdas.program` made ([`Pdas::check_request`]).
@@ -339,6 +346,20 @@ fn show_request(rpc: &Rpc, pdas: &Pdas, req: &Address) -> Res<()> {
         );
     }
     let code = u32::from_le_bytes(d[rq::RESULT_CODE..rq::RESULT_CODE + 4].try_into().unwrap());
+    let check = rq::check(&d).unwrap_or(0);
+    if check != 0 {
+        let close = if check & rq::CHECK_CLOSE != 0 { ", ending in close_notify" } else { "" };
+        println!("  check  the response checked in the computation{close}; a pool prover's bond {}", rq::bond(&d).unwrap_or(0));
+    }
+    if st == rq::FAULTED {
+        let kind = ["?", "a bad tag", "a padded record", "a content type", "an alert", "a record after close_notify", "no close_notify"];
+        println!(
+            "  FAULTED at record {}: {} (the submitter committed what its check refused)",
+            code >> 8,
+            kind.get((code & 0xff) as usize).unwrap_or(&"?")
+        );
+        return Ok(());
+    }
     if d.get(rq::DISCLOSURE) == Some(&rq::DISCLOSE_FACT) {
         return print_fact(&d);
     }
@@ -631,6 +652,12 @@ fn create_request(a: &Args) -> Res<()> {
         } else {
             rq::PAY_ON_ANSWER
         },
+        check: match if a.has("check") { a.get("check")? } else { "none" } {
+            "none" => 0,
+            "tags" => rq::CHECK_TAGS,
+            "tags-close" => rq::CHECK_TAGS | rq::CHECK_CLOSE,
+            _ => return Err("--check: none, tags or tags-close".into()),
+        },
         fact_policy: fact_policy.map_or([0; rq::FACT_POLICY_LEN], |p| p.to_bytes()),
         prover: if a.has("prover") {
             if own {
@@ -648,6 +675,10 @@ fn create_request(a: &Args) -> Res<()> {
         query: &q,
     };
     println!("{}", pqtlsn_sol_client::request_cost(terms.prover_fee, terms.seat_fee).ok_or("the fees overflow")?);
+    if terms.check & rq::CHECK_TAGS != 0 && !own {
+        let bond = terms.seat_fee + rq::builder_share(terms.seat_fee);
+        println!("check: the claiming prover posts a bond of {bond} (the seat fee and its builders' share), yours if it commits a record its check refused");
+    }
     let ixs = pqtlsn_sol_client::with_builder_token(&c.rpc, me, &[c.ix.create_request(me, me, a.addr("token")?, seat, &terms)])?;
     // A long template, URL or several queries pass a legacy transaction's 1,232 B.
     c.send_large("create_request", &ixs, "confirmed")?;
@@ -661,8 +692,12 @@ fn create_request(a: &Args) -> Res<()> {
 
 fn claim(a: &Args) -> Res<()> {
     let c = Ctx::new(a)?;
+    let req = a.addr("request")?;
+    let (_, d) = c.rpc.account(&req)?.ok_or("no such request")?;
+    // Under the response check the claim posts the bond from the payer's DREGG account.
+    let ix = c.ix.claim_for(c.payer.pubkey(), req, &d).ok_or("not a request")?;
     // A seat may read the claim at finalized commitment before it runs a session.
-    c.send("claim", &[c.ix.claim(c.payer.pubkey(), a.addr("request")?)], "finalized")?;
+    c.send("claim", &[ix], "finalized")?;
     Ok(())
 }
 
@@ -841,6 +876,7 @@ fn demo(a: &Args) -> Res<()> {
         shape: pqtlsn_sol_wire::account::request::SHAPE_JOINT,
         disclosure: pqtlsn_sol_wire::account::request::DISCLOSE_FULL,
         prover_pay: rq::PAY_ON_ANSWER,
+        check: 0,
         fact_policy: [0; pqtlsn_sol_wire::account::request::FACT_POLICY_LEN],
         prover: [0; 32],
         spki_sha256: spki,

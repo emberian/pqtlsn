@@ -300,6 +300,7 @@ mod program {
                 // to it, so it pays the prover only for a match (the seat is paid for its release
                 // either way).
                 prover_pay: pqtlsn_sol_wire::account::request::PAY_ON_MATCH,
+                check: 0,
                 fact_policy: [0; pqtlsn_sol_wire::account::request::FACT_POLICY_LEN],
                 prover: [0; 32],
                 spki_sha256: arr(&c, L::SPKI)?,

@@ -1013,9 +1013,14 @@ fn notarize(
     if let Some(sol) = sol {
         cfg.release = pqtlsn_mpc::quorum::ReleaseOrder::ChainOrdered;
         cfg.context = sol.request;
-        cfg.check().map_err(|e| format!("chain-ordered release: {e}"))?;
         // The request is claimed and open before anything runs.
-        pqtlsn_mpc::chain::check_registered(&*sol.view, &sol.request).map_err(|e| e.to_string())?;
+        let reg = pqtlsn_mpc::chain::check_registered(&*sol.view, &sol.request).map_err(|e| e.to_string())?;
+        // The response check the request demands (`rq::CHECK`): this prover and its seat run it,
+        // and this prover commits only what its commit rule admits, so the program's rule never
+        // faults what it commits.
+        cfg.response_check =
+            pqtlsn_mpc::session::ResponseCheck::from_byte(reg.check).ok_or("the request demands a response check this prover does not know")?;
+        cfg.check().map_err(|e| format!("chain-ordered release: {e}"))?;
     }
     let started = std::time::Instant::now();
     let mut policy = FlightPolicy::web(url.host.clone(), now_unix());

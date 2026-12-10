@@ -101,6 +101,9 @@ struct World {
     last_logs: Vec<String>,
     /// Send v1 transactions (SIMD-0385, up to 4,096 B) instead of legacy ones.
     v1: bool,
+    /// Encode `CreateRequest` as builds before the response check did (tag 42, no `check` byte):
+    /// for a program loaded from an earlier build.
+    legacy_create: bool,
 }
 
 fn so_path() -> PathBuf {
@@ -171,6 +174,7 @@ impl World {
             meter: Meter::default(),
             last_logs: Vec::new(),
             v1: false,
+            legacy_create: false,
         }
     }
 
@@ -295,6 +299,7 @@ impl World {
             shape: pqtlsn_sol_wire::account::request::SHAPE_JOINT,
             disclosure: pqtlsn_sol_wire::account::request::DISCLOSE_FULL,
             prover_pay: rq::PAY_ON_ANSWER,
+            check: 0,
             fact_policy: [0; pqtlsn_sol_wire::account::request::FACT_POLICY_LEN],
             prover: [0; 32],
             spki_sha256: SPKI,
@@ -309,7 +314,13 @@ impl World {
     /// Create a request with `terms`, signed by the world's requester.
     fn create(&mut self, terms: &pqtlsn_sol_wire::ix::CreateRequest) -> Result<Address, String> {
         let r = self.requester.insecure_clone();
-        let ix = self.ix.create_request(self.payer.pubkey(), r.pubkey(), self.requester_token, self.seat, terms);
+        let mut ix = self.ix.create_request(self.payer.pubkey(), r.pubkey(), self.requester_token, self.seat, terms);
+        if self.legacy_create {
+            assert_eq!(terms.check, 0, "an earlier build has no check");
+            // Tag 42: the same fields without the `check` byte after `prover_pay`.
+            ix.data[0] = 42;
+            ix.data.remove(1 + 5 * 8 + 4);
+        }
         self.send("create_request", &[ix], &[&r])?;
         Ok(self.ix.pdas.request(&r.pubkey(), terms.nonce))
     }
@@ -3205,6 +3216,7 @@ fn upgrade_so(var: &str, file: &str) -> PathBuf {
 #[test]
 fn requests_of_the_previous_layout_settle_and_close_after_an_in_place_upgrade() {
     let mut w = World::new_from(upgrade_so("SOL_PQTLSN_PREV_SO", "pqtlsn_sol_program_v11.so"));
+    w.legacy_create = true;
     let spec = canned::Spec::new(&http(&body_of(300)));
     let fulfilled = happy(&mut w, 1, &spec);
     let (released, _) = up_to_release(&mut w, 2, &spec);
@@ -3223,6 +3235,7 @@ fn requests_of_the_previous_layout_settle_and_close_after_an_in_place_upgrade() 
 
     // The upgrade, in place.
     w.svm.add_program_from_file(w.program, so_path()).unwrap();
+    w.legacy_create = false;
     assert_ne!(rq::MAGIC, *b"PQSLREQB");
     let p = w.prover.insecure_clone();
     assert!(w.send("claim", &[w.ix.claim(p.pubkey(), open)], &[&p]).is_err(), "nothing but settlement serves a retired request");
@@ -3312,4 +3325,353 @@ fn an_upgrade_to_another_builders_wallet_does_not_redirect_funded_shares() {
     w.send("create_request", &[ix], &[&r]).unwrap();
     let req2 = w.ix.pdas.request(&r.pubkey(), 2);
     assert_eq!(pqtlsn_sol_client::builder_token_of(&w.data(&req2)), other);
+}
+
+// ---------------------------------------------------------------------------------------------
+// The response check (`rq::CHECK`): FAULTED, and the pool prover's bond.
+
+/// What a pool prover posts at the claim of a checked request: the seat fee and its builders' share.
+const BOND: u64 = SEAT_FEE + BUILDER_ON_SEAT;
+
+impl World {
+    /// A pool request under `check`, claimed by the world's prover with its bond from its token
+    /// account.
+    fn create_checked(&mut self, nonce: u64, query: &Query, check: u8, pay: u8) -> Address {
+        let (q, tpl) = (query.encode(), template_bytes());
+        let terms = pqtlsn_sol_wire::ix::CreateRequest { check, prover_pay: pay, ..self.pool_terms(nonce, &q, &tpl, DEADLINE_IN, CLAIM_WINDOW) };
+        let req = self.create(&terms).unwrap();
+        let (p, pt) = (self.prover.insecure_clone(), self.prover_token);
+        let before = self.balance(&pt);
+        self.send("claim", &[self.ix.claim_bonded(p.pubkey(), req, pt, pt)], &[&p]).unwrap();
+        assert_eq!(before - self.balance(&pt), BOND, "the claim posts the bond");
+        assert_eq!(self.balance(&self.ix.pdas.escrow(&req)), ESCROWED + BOND);
+        req
+    }
+
+    /// The balances settlement moves: the prover's, the requester's, the seat owner's, the
+    /// builders', and `req`'s escrow.
+    fn books(&self, req: &Address) -> [u64; 5] {
+        [self.balance(&self.prover_token), self.balance(&self.requester_token), self.earned(), self.built(), self.balance(&self.ix.pdas.escrow(req))]
+    }
+
+    /// Settle `req` and return what each of the four was paid; every unit the escrow held is paid
+    /// out (the escrow ends empty, nothing created or lost).
+    fn settle_books(&mut self, req: Address, settle: impl FnOnce(&mut World, Address)) -> [u64; 4] {
+        let b = self.books(&req);
+        settle(self, req);
+        let a = self.books(&req);
+        let paid = [a[0] - b[0], a[1] - b[1], a[2] - b[2], a[3] - b[3]];
+        assert_eq!(a[4], 0, "the escrow paid out");
+        assert_eq!(paid.iter().sum::<u64>(), b[4], "the payments are what the escrow held");
+        paid
+    }
+}
+
+fn result_code(d: &[u8]) -> u32 {
+    u32::from_le_bytes(d[rq::RESULT_CODE..rq::RESULT_CODE + 4].try_into().unwrap())
+}
+
+/// Item 1 (response check, `rq::CHECK`): every outcome of a checked pool request, opened from
+/// what its prover committed, and what settlement pays. A committed record the prover's commit rule
+/// refuses (a bad tag, a fatal alert, padding, a record after `close_notify`, under `CHECK_CLOSE`
+/// no `close_notify`) is FAULTED: the prover fee and the bond to the requester, the seat paid for
+/// its release, so the requester recovers everything it escrowed. What the server itself sent behind
+/// valid tags (a malformed handshake message, records after its `KeyUpdate`) and a truncation
+/// without `CHECK_CLOSE` stay NO_ANSWER, the bond back to the prover; so does every other outcome.
+#[test]
+fn a_checked_request_faults_only_what_the_prover_committed_against_its_check() {
+    use rq::faulted::*;
+    let mut w = World::new();
+    let both = rq::CHECK_TAGS | rq::CHECK_CLOSE;
+    let mut spec = canned::Spec::new(&http(&body_of(600)));
+    spec.record_size = 200;
+    let closed = canned::Spec { close_notify: true, ..spec.clone() };
+    use canned::seal;
+    type Records = fn(&canned::Spec, &canned::Spec, &[u8; 32]) -> Vec<Vec<u8>>;
+    let cases: [(&str, u8, Records, u8, u32); 10] = [
+        ("honest, through close_notify", both, |_, c, s| canned::records(c, s), rq::FULFILLED, 0),
+        (
+            "a flipped tag bit",
+            rq::CHECK_TAGS,
+            |_, c, s| {
+                let mut r = canned::records(c, s);
+                let n = r[1].len();
+                r[1][n - 1] ^= 0x80;
+                r
+            },
+            rq::FAULTED,
+            1 << 8 | BAD_TAG,
+        ),
+        ("a fatal alert", rq::CHECK_TAGS, |_, _, s| vec![seal(s, 0, &[2, 40], 21, 0)], rq::FAULTED, ALERT),
+        ("a padded record", rq::CHECK_TAGS, |p, _, s| canned::records(&canned::Spec { padding: 3, ..p.clone() }, s), rq::FAULTED, PADDED),
+        (
+            "a record after close_notify",
+            rq::CHECK_TAGS,
+            |_, c, s| {
+                let mut r = canned::records(c, s);
+                r.push(seal(s, r.len() as u64, b"more", 23, 0));
+                r
+            },
+            rq::FAULTED,
+            5 << 8 | AFTER_CLOSE,
+        ),
+        ("no close_notify where one is required", both, |p, _, s| canned::records(p, s), rq::FAULTED, 3 << 8 | NO_CLOSE),
+        (
+            "truncated, no close_notify required",
+            rq::CHECK_TAGS,
+            |p, _, s| {
+                let mut r = canned::records(p, s);
+                r.pop();
+                r
+            },
+            rq::NO_ANSWER,
+            0x100 | 7,
+        ),
+        (
+            "a malformed handshake message from the server",
+            both,
+            |_, _, s| vec![seal(s, 0, &[99, 0, 0, 1, 0], 22, 0), seal(s, 1, b"x", 23, 0), seal(s, 2, b"y", 23, 0), seal(s, 3, &[1, 0], 21, 0)],
+            rq::NO_ANSWER,
+            0x100 | 4,
+        ),
+        (
+            "a KeyUpdate, then records under the old key",
+            both,
+            |_, _, s| {
+                let body = http("{\"data\":{\"price\":3}}");
+                vec![seal(s, 0, &body[..20], 23, 0), seal(s, 1, &[24, 0, 0, 1, 0], 22, 0), seal(s, 2, &body[20..], 23, 0), seal(s, 3, &[1, 0], 21, 0)]
+            },
+            rq::NO_ANSWER,
+            0x100 | 1,
+        ),
+        (
+            "a whole 404, paid only on a match",
+            both,
+            |_, _, s| {
+                let resp = b"HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}";
+                canned::records(&canned::Spec { close_notify: true, ..canned::Spec::new(resp) }, s)
+            },
+            rq::UNANSWERED,
+            5,
+        ),
+    ];
+    for (i, (what, check, records, state, code)) in cases.into_iter().enumerate() {
+        let nonce = 400 + i as u64;
+        let pay = if state == rq::UNANSWERED { rq::PAY_ON_MATCH } else { rq::PAY_ON_ANSWER };
+        let req = w.create_checked(nonce, &price_query(), check, pay);
+        let sats = [0xc0 ^ i as u8; 32];
+        let s = canned::session(&w.context(req), sats, [nonce as u8; 32], records(&spec, &closed, &sats));
+        w.commit(req, &s).unwrap();
+        w.release(req, &s, 400 + i as u32).unwrap();
+        w.open(req).unwrap();
+        let d = w.data(&req);
+        assert_eq!((d[rq::STATE], result_code(&d)), (state, code), "{what}");
+        assert_eq!(rq::bond_posted(&d), Some(true), "{what}: the bond waits for settlement");
+        let paid = w.settle_books(req, |w, req| {
+            w.settle(req).unwrap();
+        });
+        // [prover, requester, seat owner, builders]
+        let want = match state {
+            rq::FULFILLED => [PROVER_FEE + BOND, 0, SEAT_FEE, BUILDER_ON_PROVER + BUILDER_ON_SEAT],
+            rq::FAULTED => [0, PROVER_FEE + BUILDER_ON_PROVER + BOND, SEAT_FEE, BUILDER_ON_SEAT],
+            _ => [BOND, PROVER_FEE + BUILDER_ON_PROVER, SEAT_FEE, BUILDER_ON_SEAT],
+        };
+        assert_eq!(paid, want, "{what}");
+        if state == rq::FAULTED {
+            // The requester paid the seat fee and its share; the bond is exactly that.
+            assert_eq!(paid[1], ESCROWED + BOND - SEAT_FEE - BUILDER_ON_SEAT, "{what}: the requester made whole");
+        }
+    }
+}
+
+/// The bond on the outcomes nobody but the chain's clock reaches, and at a lapsed claim: back to
+/// whoever posted it, every time (only FAULTED forfeits it). A lapsed claim's bond returns in the
+/// `Claim` that takes the request, or at the `Settle` that reopens it.
+#[test]
+fn the_bond_returns_on_expiry_unopened_settlement_and_a_lapsed_claim() {
+    let mut w = World::new();
+    let both = rq::CHECK_TAGS | rq::CHECK_CLOSE;
+    let spec = canned::Spec { close_notify: true, ..canned::Spec::new(&http("{\"data\":{\"price\":5}}")) };
+
+    // Claimed, nothing committed by the deadline.
+    let req = w.create_checked(500, &price_query(), both, rq::PAY_ON_ANSWER);
+    w.svm.warp_to_slot(w.now().0 + DEADLINE_IN + 1);
+    let paid = w.settle_books(req, |w, req| {
+        w.settle(req).unwrap();
+    });
+    assert_eq!((w.state(&req), result_code(&w.data(&req))), (rq::EXPIRED, rq::EXPIRED_UNCOMMITTED));
+    assert_eq!(paid, [BOND, ESCROWED, 0, 0], "uncommitted");
+
+    // Committed, the seat silent.
+    let req = w.create_checked(501, &price_query(), both, rq::PAY_ON_ANSWER);
+    let sats = [0xd1; 32];
+    let s = canned::session(&w.context(req), sats, [1; 32], canned::records(&spec, &sats));
+    w.commit(req, &s).unwrap();
+    let paid = w.settle_books(req, |w, req| {
+        w.settle_late(req).unwrap();
+    });
+    assert_eq!(result_code(&w.data(&req)), rq::EXPIRED_SEAT_SILENT);
+    assert_eq!(paid, [BOND, ESCROWED, 0, 0], "the seat silent");
+
+    // Released, opened by nobody within the grace: the seat paid, the prover fee and bond back.
+    let req = w.create_checked(502, &price_query(), both, rq::PAY_ON_ANSWER);
+    let sats = [0xd2; 32];
+    let s = canned::session(&w.context(req), sats, [2; 32], canned::records(&spec, &sats));
+    w.commit(req, &s).unwrap();
+    w.release(req, &s, 502).unwrap();
+    let end = w.release_end(&req) + rq::OPEN_GRACE;
+    w.svm.warp_to_slot(end + 1);
+    let paid = w.settle_books(req, |w, req| {
+        w.settle(req).unwrap();
+    });
+    assert_eq!(w.state(&req), rq::RELEASED);
+    assert_eq!(paid, [BOND, PROVER_FEE + BUILDER_ON_PROVER, SEAT_FEE, BUILDER_ON_SEAT], "released, unopened");
+
+    // A lapsed claim: a second prover's claim returns the first one's bond and posts its own.
+    let req = w.create_checked(503, &price_query(), both, rq::PAY_ON_ANSWER);
+    let p = w.prover.insecure_clone();
+    let second = Keypair::new();
+    w.svm.airdrop(&second.pubkey(), 1_000_000_000).unwrap();
+    let second_token = token_acct(&mut w.svm, &second.pubkey(), 10 * BOND);
+    let escrow = w.ix.pdas.escrow(&req);
+    w.svm.warp_to_slot(w.now().0 + CLAIM_WINDOW + 1);
+    let unbonded = w.ix.claim(second.pubkey(), req);
+    let e = w.send("claim", &[unbonded], &[&second]).unwrap_err();
+    assert!(e.contains("NotEnoughAccountKeys"), "{e}");
+    let wrong = w.ix.claim_bonded(second.pubkey(), req, second_token, second_token);
+    assert!(w.send("claim", &[wrong], &[&second]).is_err(), "the lapsed bond goes only to the lapsed claimant");
+    let (p0, s0) = (w.balance(&w.prover_token), w.balance(&second_token));
+    w.send("claim", &[w.ix.claim_bonded(second.pubkey(), req, second_token, w.prover_token)], &[&second]).unwrap();
+    assert_eq!((w.balance(&w.prover_token) - p0, s0 - w.balance(&second_token), w.balance(&escrow)), (BOND, BOND, ESCROWED + BOND));
+    // The second lapses too, and `Settle` reopens the request, the bond back to it.
+    w.svm.warp_to_slot(w.now().0 + CLAIM_WINDOW + 1);
+    let s1 = w.balance(&second_token);
+    w.send("settle", &[w.ix.settle(req, w.seat, second_token, w.requester_token, w.seat_token)], &[]).unwrap();
+    let d = w.data(&req);
+    assert_eq!((d[rq::STATE], d[rq::SETTLED], rq::bond_posted(&d)), (rq::OPEN, 0, Some(false)), "reopened");
+    assert_eq!((w.balance(&second_token) - s1, w.balance(&escrow)), (BOND, ESCROWED));
+    // And the next claim, of an open request, takes the bond without a lapsed one to return.
+    let (p1, pt) = (w.balance(&w.prover_token), w.prover_token);
+    w.send("claim", &[w.ix.claim_bonded(p.pubkey(), req, pt, pt)], &[&p]).unwrap();
+    assert_eq!((p1 - w.balance(&w.prover_token), w.balance(&escrow)), (BOND, ESCROWED + BOND));
+}
+
+/// The check's policy is fixed at creation and is one the program knows (`rq::check_allows`); a
+/// self-proving requester posts no bond, and a FAULTED request of its own pays as NO_ANSWER does:
+/// it faults only against itself.
+#[test]
+fn a_check_is_a_known_policy_and_a_self_proving_requester_faults_against_itself() {
+    let mut w = World::new();
+    let (q, tpl) = (price_query().encode(), template_bytes());
+    for (check, nonce) in [(rq::CHECK_CLOSE, 600), (4, 601), (0xff, 602)] {
+        let e = w.create(&pqtlsn_sol_wire::ix::CreateRequest { check, ..w.pool_terms(nonce, &q, &tpl, DEADLINE_IN, CLAIM_WINDOW) }).unwrap_err();
+        assert!(e.contains("Custom(26)"), "check {check}: {e}");
+    }
+    // A self-proving request under the check: no claim, no bond; a bad tag it commits faults.
+    let r = w.requester.insecure_clone();
+    let terms = pqtlsn_sol_wire::ix::CreateRequest {
+        prover_fee: 0,
+        claim_window: 0,
+        mode: rq::MODE_SELF,
+        check: rq::CHECK_TAGS,
+        template_bytes: &[],
+        ..w.pool_terms(603, &q, &[], DEADLINE_IN, 0)
+    };
+    let req = w.create(&terms).unwrap();
+    let d = w.data(&req);
+    assert_eq!((rq::check(&d), rq::bond(&d), rq::bond_posted(&d)), (Some(rq::CHECK_TAGS), Some(0), Some(false)));
+    assert_eq!(w.balance(&w.ix.pdas.escrow(&req)), SEAT_FEE + BUILDER_ON_SEAT);
+    let sats = [0xe3; 32];
+    let mut records = canned::records(&canned::Spec { close_notify: true, ..canned::Spec::new(&http("{\"data\":{\"price\":6}}")) }, &sats);
+    let n = records[0].len();
+    records[0][n - 1] ^= 1;
+    let mut ctx = w.context(req);
+    ctx.submitter = r.pubkey().to_bytes();
+    let s = canned::session(&ctx, sats, [3; 32], records);
+    w.commit_by(req, &s, &r).unwrap();
+    w.release(req, &s, 603).unwrap();
+    w.open(req).unwrap();
+    assert_eq!((w.state(&req), result_code(&w.data(&req))), (rq::FAULTED, rq::faulted::BAD_TAG));
+    let paid = w.settle_books(req, |w, req| {
+        w.settle(req).unwrap();
+    });
+    assert_eq!(paid, [0, 0, SEAT_FEE, BUILDER_ON_SEAT], "as NO_ANSWER: the seat paid for its release");
+}
+
+/// Settlement conserves the escrow and the bond for any amounts: over random fees and outcomes
+/// (fulfilled, faulted, no answer, expired uncommitted), every unit escrowed and bonded is paid out,
+/// the bond goes to the requester only on FAULTED, and the prover's net is its fee less nothing but
+/// a forfeited bond.
+#[test]
+fn settlement_pays_out_exactly_the_escrow_and_the_bond_for_random_amounts() {
+    let mut w = World::new();
+    let mut x: u64 = 0x2545_f491_4f6c_dd1d;
+    let mut next = move || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x
+    };
+    let spec = canned::Spec { close_notify: true, ..canned::Spec::new(&http("{\"data\":{\"price\":7}}")) };
+    for i in 0..12u64 {
+        let (prover_fee, seat_fee) = (next() % 2_000_000, next() % 2_000_000);
+        let outcome = i % 4;
+        let nonce = 700 + i;
+        let (q, tpl) = (price_query().encode(), template_bytes());
+        let terms = pqtlsn_sol_wire::ix::CreateRequest {
+            prover_fee,
+            seat_fee,
+            check: rq::CHECK_TAGS,
+            ..w.pool_terms(nonce, &q, &tpl, DEADLINE_IN, CLAIM_WINDOW)
+        };
+        let req = w.create(&terms).unwrap();
+        let escrowed = rq::escrow_total(prover_fee, seat_fee).unwrap();
+        let bond = seat_fee + rq::builder_share(seat_fee);
+        assert_eq!(rq::bond(&w.data(&req)), Some(bond));
+        let (p, pt) = (w.prover.insecure_clone(), w.prover_token);
+        let p_before = w.balance(&pt);
+        w.send("claim", &[w.ix.claim_bonded(p.pubkey(), req, pt, pt)], &[&p]).unwrap();
+        assert_eq!(w.balance(&w.ix.pdas.escrow(&req)), escrowed + bond);
+        if outcome == 3 {
+            w.svm.warp_to_slot(w.now().0 + DEADLINE_IN + 1);
+        } else {
+            let sats = [0xf0 ^ i as u8; 32];
+            let mut records = canned::records(&spec, &sats);
+            match outcome {
+                1 => {
+                    let n = records[0].len();
+                    records[0][n - 1] ^= 1;
+                }
+                2 => records = vec![seal_bad_handshake(&sats)],
+                _ => {}
+            }
+            let s = canned::session(&w.context(req), sats, [i as u8; 32], records);
+            w.commit(req, &s).unwrap();
+            w.release(req, &s, 700 + i as u32).unwrap();
+            w.open(req).unwrap();
+        }
+        let paid = w.settle_books(req, |w, req| {
+            w.settle(req).unwrap();
+        });
+        let state = w.state(&req);
+        assert_eq!(state, [rq::FULFILLED, rq::FAULTED, rq::NO_ANSWER, rq::EXPIRED][outcome as usize], "case {i}");
+        assert_eq!(paid.iter().sum::<u64>(), escrowed + bond, "case {i}: every unit escrowed and bonded");
+        let prover_net = w.balance(&pt) as i128 - p_before as i128;
+        let want_net = match state {
+            rq::FULFILLED => prover_fee as i128,
+            rq::FAULTED => -(bond as i128),
+            _ => 0,
+        };
+        assert_eq!(prover_net, want_net, "case {i}: the prover's net");
+        let requester_gets = paid[1];
+        if state == rq::FAULTED {
+            assert_eq!(requester_gets, escrowed + bond - seat_fee - rq::builder_share(seat_fee), "case {i}: whole");
+        }
+    }
+}
+
+/// A malformed handshake message the server sent, behind a valid tag: record 0 of a stream that
+/// then ends in `close_notify`.
+fn seal_bad_handshake(sats: &[u8; 32]) -> Vec<u8> {
+    canned::seal(sats, 0, &[99, 0, 0, 1, 0], 22, 0)
 }

@@ -232,7 +232,7 @@ fn seat_release(out: &mut String) {
 }
 
 /// The request's states, by name.
-const STATES: [(&str, u8); 8] = [
+const STATES: [(&str, u8); 9] = [
     ("OPEN", rq::OPEN),
     ("CLAIMED", rq::CLAIMED),
     ("COMMITTED", rq::COMMITTED),
@@ -241,6 +241,7 @@ const STATES: [(&str, u8); 8] = [
     ("UNANSWERED", rq::UNANSWERED),
     ("NO_ANSWER", rq::NO_ANSWER),
     ("EXPIRED", rq::EXPIRED),
+    ("FAULTED", rq::FAULTED),
 ];
 
 /// Every instruction tag, by name.
@@ -383,6 +384,7 @@ fn accounts(out: &mut String) {
             f("BUILDER_ON_PROVER", rq::BUILDER_ON_PROVER, 8, "u64 (paid with PROVER_FEE)"),
             f("BUILDER_ON_SEAT", rq::BUILDER_ON_SEAT, 8, "u64 (paid with SEAT_FEE)"),
             f("PROVER_PAY", rq::PROVER_PAY, 1, "u8 (0 on any answer, 1 only when matched)"),
+            f("CHECK", rq::CHECK, 1, "u8 (bit 0 the response checked, bit 1 and a final close_notify)"),
             f("BUILDER_WALLET", rq::BUILDER_WALLET, 32, "32 (the builders' wallet whose account the shares are paid to)"),
             f("TEMPLATE_LEN", rq::TEMPLATE_LEN, 2, "u16"),
             f("REQUEST_SHAPE", rq::REQUEST_SHAPE, 1, "u8"),
@@ -405,11 +407,19 @@ fn accounts(out: &mut String) {
     }
     let _ = writeln!(
         out,
-        "\n`RESULT_CODE` of an EXPIRED request: uncommitted {}, seat silent {}, fact never posted {}.\n\n\
+        "\n`RESULT_CODE` of an EXPIRED request: uncommitted {}, seat silent {}, fact never posted {}. Of a FAULTED \
+         request: `record << 8 | kind`, kind bad tag {}, padded {}, content type {}, alert {}, after close_notify {}, no \
+         close_notify {}.\n\n\
          | `MODE` | value |\n|---|---:|\n| pool (a prover claims it) | {} |\n| self (the requester is its own prover) | {} |\n",
         rq::EXPIRED_UNCOMMITTED,
         rq::EXPIRED_SEAT_SILENT,
         rq::EXPIRED_FACT_UNPOSTED,
+        rq::faulted::BAD_TAG,
+        rq::faulted::PADDED,
+        rq::faulted::CONTENT_TYPE,
+        rq::faulted::ALERT,
+        rq::faulted::AFTER_CLOSE,
+        rq::faulted::NO_CLOSE,
         rq::MODE_POOL,
         rq::MODE_SELF,
     );
@@ -525,6 +535,7 @@ fn create_request(out: &mut String) {
         shape: pqtlsn_sol_wire::account::request::SHAPE_JOINT,
         disclosure: pqtlsn_sol_wire::account::request::DISCLOSE_FULL,
         prover_pay: pqtlsn_sol_wire::account::request::PAY_ON_ANSWER,
+        check: 0,
         fact_policy: [0; pqtlsn_sol_wire::account::request::FACT_POLICY_LEN],
         prover: [0; 32],
         spki_sha256: [0; 32],
@@ -554,6 +565,7 @@ fn create_request(out: &mut String) {
         ("shape", "u8", enc(&ix::CreateRequest { shape: u8::MAX, ..c }), &[]),
         ("disclosure", "u8", enc(&ix::CreateRequest { disclosure: u8::MAX, ..c }), &[]),
         ("prover_pay", "u8", enc(&ix::CreateRequest { prover_pay: u8::MAX, ..c }), &[]),
+        ("check", "u8", enc(&ix::CreateRequest { check: u8::MAX, ..c }), &[]),
         ("fact_policy", "34", enc(&ix::CreateRequest { fact_policy: [0xff; 34], ..c }), &[]),
         ("prover", "32", enc(&ix::CreateRequest { prover: [0xff; 32], ..c }), &[]),
         ("spki_sha256", "32", enc(&ix::CreateRequest { spki_sha256: [0xff; 32], ..c }), &[]),
@@ -705,6 +717,18 @@ fn json_extra() {
     json_member("shapes", json_ints(&[("JOINT", rq::SHAPE_JOINT), ("PROVED_TAIL", rq::SHAPE_PROVED_TAIL), ("PROVER_TAIL", rq::SHAPE_PROVER_TAIL)]));
     json_member("disclosure", json_ints(&[("FULL", rq::DISCLOSE_FULL), ("FACT", rq::DISCLOSE_FACT)]));
     json_member("prover_pay", json_ints(&[("ON_ANSWER", rq::PAY_ON_ANSWER), ("ON_MATCH", rq::PAY_ON_MATCH)]));
+    json_member("check", json_ints(&[("TAGS", rq::CHECK_TAGS), ("CLOSE", rq::CHECK_CLOSE)]));
+    json_member(
+        "faulted",
+        json_ints(&[
+            ("BAD_TAG", rq::faulted::BAD_TAG),
+            ("PADDED", rq::faulted::PADDED),
+            ("CONTENT_TYPE", rq::faulted::CONTENT_TYPE),
+            ("ALERT", rq::faulted::ALERT),
+            ("AFTER_CLOSE", rq::faulted::AFTER_CLOSE),
+            ("NO_CLOSE", rq::faulted::NO_CLOSE),
+        ]),
+    );
     json_member("builder_owner_mainnet", js(rq::BUILDER_OWNER_MAINNET));
     json_member(
         "seat_event",

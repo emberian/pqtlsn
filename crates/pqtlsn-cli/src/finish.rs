@@ -64,7 +64,7 @@ pub(crate) fn chore(role: Role, me: &[u8; 32], d: Option<&[u8]>, slot: u64, my_b
         // Funded before an upgrade past its layout: nothing it waits for can come, and it settles
         // at once (`sol/DEPLOY.md`, "Upgrading in place"). The seat is owed only for a release.
         return match role {
-            Role::Seat if matches!(state, rq::RELEASED | rq::FULFILLED | rq::UNANSWERED | rq::NO_ANSWER) => Chore::Settle,
+            Role::Seat if matches!(state, rq::RELEASED | rq::FULFILLED | rq::UNANSWERED | rq::NO_ANSWER | rq::FAULTED) => Chore::Settle,
             Role::Prover if mine => Chore::Settle,
             Role::Prover if my_buffer => Chore::CloseBuffer,
             _ => Chore::Done,
@@ -72,7 +72,7 @@ pub(crate) fn chore(role: Role, me: &[u8; 32], d: Option<&[u8]>, slot: u64, my_b
     }
     match role {
         Role::Seat => match state {
-            rq::FULFILLED | rq::UNANSWERED | rq::NO_ANSWER => Chore::Settle,
+            rq::FULFILLED | rq::UNANSWERED | rq::NO_ANSWER | rq::FAULTED => Chore::Settle,
             rq::RELEASED if slot > release_end.saturating_add(rq::OPEN_GRACE) => Chore::Settle,
             rq::RELEASED => Chore::Wait,
             // Its release may still be landing until the release window ends; after it, nothing is
@@ -90,18 +90,20 @@ pub(crate) fn chore(role: Role, me: &[u8; 32], d: Option<&[u8]>, slot: u64, my_b
             }
         }
         Role::Prover => match state {
-            rq::FULFILLED | rq::UNANSWERED | rq::NO_ANSWER => Chore::Settle,
+            rq::FULFILLED | rq::UNANSWERED | rq::NO_ANSWER | rq::FAULTED => Chore::Settle,
             rq::RELEASED if slot > release_end.saturating_add(rq::OPEN_GRACE) => Chore::Settle,
             rq::RELEASED => Chore::Open,
             rq::COMMITTED if slot > release_end => Chore::Settle,
             rq::COMMITTED => Chore::Wait,
             // Claimed with nothing sealed: only an upload's rent is this prover's. A lapsed claim is
             // taken by the next `Claim` itself, so with no upload there is nothing to do.
-            rq::CLAIMED if !my_buffer => Chore::Done,
+            // A bond (a checked request) is owed back too: at the reopening or the expiry.
+            rq::CLAIMED if !my_buffer && rq::bond_posted(d) != Some(true) => Chore::Done,
             rq::CLAIMED => {
                 let lapsed = slot > u64_at(d, rq::CLAIM_SLOT).saturating_add(u64_at(d, rq::CLAIM_WINDOW));
                 // Past the deadline it expires; a pool claim that lapsed before it reopens (and the
-                // upload becomes an orphan). Either is a `Settle`, after which the buffer closes.
+                // upload becomes an orphan, the bond comes back). Either is a `Settle`, after which
+                // the buffer closes.
                 if slot > deadline || (lapsed && d[rq::MODE] == rq::MODE_POOL) {
                     Chore::Settle
                 } else {
@@ -202,7 +204,7 @@ mod tests {
         let p = |state: u8, slot: u64, buf: bool| chore(Role::Prover, &ME, Some(&request(state)), slot, buf);
         let s = |state: u8, slot: u64| chore(Role::Seat, &ME, Some(&request(state)), slot, false);
         // Concluded: settle at once, both.
-        for st in [rq::FULFILLED, rq::UNANSWERED, rq::NO_ANSWER] {
+        for st in [rq::FULFILLED, rq::UNANSWERED, rq::NO_ANSWER, rq::FAULTED] {
             assert_eq!((p(st, 500, true), s(st, 500)), (Settle, Settle));
         }
         // Released: the prover opens; either settles after the open grace, not before.
@@ -221,6 +223,11 @@ mod tests {
         assert_eq!(p(rq::CLAIMED, 151, true), Settle);
         assert_eq!(p(rq::CLAIMED, 1_001, true), Settle);
         assert_eq!((p(rq::CLAIMED, 151, false), p(rq::CLAIMED, 1_001, false)), (Done, Done));
+        // With a bond posted (a checked request) the claimant is owed it back: settled at the lapse.
+        let mut bonded = request(rq::CLAIMED);
+        bonded[rq::CHECK] = rq::CHECK_TAGS;
+        let pb = |slot: u64| chore(Role::Prover, &ME, Some(&bonded), slot, false);
+        assert_eq!((pb(150), pb(151), pb(1_001)), (Wait, Settle, Settle));
         let mut own = request(rq::CLAIMED);
         own[rq::MODE] = rq::MODE_SELF;
         assert_eq!(chore(Role::Prover, &ME, Some(&own), 151, true), Wait, "a self claim does not lapse before its deadline");

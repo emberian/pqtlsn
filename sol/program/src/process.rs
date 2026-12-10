@@ -392,7 +392,7 @@ fn create_request(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResul
     {
         return Err(BAD);
     }
-    if c.prover_pay > rq::PAY_ON_MATCH {
+    if c.prover_pay > rq::PAY_ON_MATCH || !rq::check_allows(c.check, c.disclosure) {
         return Err(e(err::POLICY));
     }
     match c.mode {
@@ -471,6 +471,7 @@ fn create_request(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResul
     wr(&mut r, rq::BUILDER_WALLET, chain::BUILDER_OWNER.as_ref())?;
     wr(&mut r, rq::PROVER, &c.prover)?;
     r[rq::PROVER_PAY] = c.prover_pay;
+    r[rq::CHECK] = c.check;
     if c.mode == rq::MODE_SELF {
         // Claimed by its creator now: the commitment window is the time to the deadline.
         r[rq::STATE] = rq::CLAIMED;
@@ -526,35 +527,65 @@ fn before_deadline(r: &[u8], slot: u64) -> ProgramResult {
 }
 
 /// A pool prover claims an open request before its deadline: it alone commits within the claim
-/// window. Only the prover the request names, if it names one. A claim posts nothing.
+/// window. Only the prover the request names, if it names one. Under the response check
+/// ([`rq::CHECK_TAGS`]) the claim posts the prover's bond ([`rq::bond`]) into the escrow from
+/// `prover_token`; otherwise it posts nothing.
 ///
 /// A request whose claim lapsed with nothing sealed is open to a claim as it is: the claim reopens
-/// it ([`reopen`], as `Settle` would) and takes it, in one instruction. A prover that wants a
-/// lapsed request needs nobody to have reopened it first (review 2.1).
+/// it ([`reopen`], as `Settle` would) and takes it, in one instruction, returning the lapsed
+/// claimant's bond to `lapsed_token` (a DREGG account of the lapsed claimant). A prover that wants
+/// a lapsed request needs nobody to have reopened it first (review 2.1).
 fn claim(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
-    let [prover, req] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
+    let (prover, req, bonding) = match a {
+        [prover, req] => (prover, req, None),
+        [prover, req, prover_token, escrow, mint, token, lapsed_token] => (prover, req, Some((prover_token, escrow, mint, token, lapsed_token))),
+        _ => return Err(ProgramError::NotEnoughAccountKeys),
+    };
     signer(prover)?;
     load_request(id, req)?;
     if !d.is_empty() {
         return Err(BAD);
     }
     let (slot, _) = chain::clock()?;
-    let mut r = req.try_borrow_mut()?;
-    let lapsed = claim_lapsed(&r, slot)?;
-    if r[rq::STATE] != rq::OPEN && !lapsed {
-        return Err(e(err::WRONG_STATE));
+    let req_addr = Address::new_from_array(*req.address().as_array());
+    let (bond, lapsed_bond, parts) = {
+        let mut r = req.try_borrow_mut()?;
+        let lapsed = claim_lapsed(&r, slot)?;
+        if r[rq::STATE] != rq::OPEN && !lapsed {
+            return Err(e(err::WRONG_STATE));
+        }
+        before_deadline(&r, slot)?;
+        let named = arr::<32>(&r, rq::PROVER)?;
+        if named != [0; 32] && named != *prover.address().as_array() {
+            return Err(e(err::NOT_NAMED));
+        }
+        // A pool request (only those are open or lapse) under the check takes a bond.
+        let takes = rq::check(&r).ok_or(STATE)? & rq::CHECK_TAGS != 0;
+        let bond = rq::bond(&r).ok_or(STATE)?;
+        if let (true, Some((_, escrow, ..))) = (takes, &bonding) {
+            check_escrow_at(id, &req_addr, &r, escrow)?;
+        }
+        let lapsed_bond = (lapsed && rq::bond_posted(&r).ok_or(STATE)?).then(|| arr::<32>(&r, rq::SUBMITTER)).transpose()?;
+        if lapsed {
+            reopen(&mut r)?;
+        }
+        r[rq::STATE] = rq::CLAIMED;
+        wr(&mut r, rq::SUBMITTER, prover.address().as_ref())?;
+        wr(&mut r, rq::CLAIM_SLOT, &slot.to_le_bytes())?;
+        (takes.then_some(bond), lapsed_bond, request_signer_parts(&r)?)
+    };
+    let Some(bond) = bond else { return Ok(()) };
+    let Some((prover_token, escrow, mint, token, lapsed_token)) = bonding else {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    };
+    let dec = chain::dregg_decimals(mint)?;
+    if let Some(lapsed) = lapsed_bond {
+        chain::check_token_account(lapsed_token, &lapsed)?;
+        let (requester, nonce, bump) = parts;
+        let seeds = [Seed::from(REQUEST_SEED), Seed::from(&requester), Seed::from(&nonce), Seed::from(&bump)];
+        chain::transfer(token, escrow, mint, lapsed_token, req, bond, dec, &[Signer::from(&seeds)])?;
     }
-    before_deadline(&r, slot)?;
-    let named = arr::<32>(&r, rq::PROVER)?;
-    if named != [0; 32] && named != *prover.address().as_array() {
-        return Err(e(err::NOT_NAMED));
-    }
-    if lapsed {
-        reopen(&mut r)?;
-    }
-    r[rq::STATE] = rq::CLAIMED;
-    wr(&mut r, rq::SUBMITTER, prover.address().as_ref())?;
-    wr(&mut r, rq::CLAIM_SLOT, &slot.to_le_bytes())
+    chain::transfer(token, prover_token, mint, escrow, prover, bond, dec, &[])
 }
 
 /// A pool request claimed, with nothing sealed, whose claim window has ended before its deadline:
@@ -920,10 +951,12 @@ fn open(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     }
     check_buffer(id, &req_addr, &r, buffer)?;
     let n_records = rd_u32(&r, rq::N_RECORDS)?;
+    let check = r[rq::CHECK];
     let progress = {
         let b = buffer.try_borrow()?;
         let Tail { head, mut readers, open, rows } = tail_mut(&mut r)?;
-        open.open(&SolSha, &mut readers, &b[rq::BUFFER_HEAD..], n_records, budget, |k, res| put_result(head, rows, k, &res)).map_err(open_err)?
+        open.open(&SolSha, &mut readers, &b[rq::BUFFER_HEAD..], n_records, budget, check, |k, res| put_result(head, rows, k, &res))
+            .map_err(open_err)?
     };
     match progress {
         Progress::More => Ok(()),
@@ -962,6 +995,11 @@ fn conclude(r: &mut [u8], outcome: Outcome, slot: u64) -> ProgramResult {
             r[rq::STATE] = rq::NO_ANSWER;
             wr(r, rq::RESULT_CODE, &code.to_le_bytes())
         }
+        // Under the response check: a committed record the submitter's commit rule refuses.
+        Outcome::Faulted(code) => {
+            r[rq::STATE] = rq::FAULTED;
+            wr(r, rq::RESULT_CODE, &code.to_le_bytes())
+        }
     }
 }
 
@@ -972,18 +1010,28 @@ fn conclude(r: &mut [u8], outcome: Outcome, slot: u64) -> ProgramResult {
 /// request whose claim lapsed. No escrowed amount goes from one party to another unless only that
 /// party's deviation reaches the outcome (design §1, §2.4):
 ///
-/// | outcome | prover fee | seat fee |
-/// |---|---|---|
-/// | [`rq::FULFILLED`] | prover | seat |
-/// | [`rq::UNANSWERED`] under [`rq::PAY_ON_ANSWER`] | prover | seat |
-/// | [`rq::UNANSWERED`] under [`rq::PAY_ON_MATCH`] | requester | seat |
-/// | [`rq::NO_ANSWER`] | requester | seat |
-/// | [`rq::RELEASED`], unopened after [`rq::OPEN_GRACE`] | requester | seat |
-/// | [`rq::EXPIRED_SEAT_SILENT`], [`rq::EXPIRED_FACT_UNPOSTED`] | requester | requester |
-/// | [`rq::EXPIRED_UNCOMMITTED`] | requester | requester |
+/// | outcome | prover fee | seat fee | prover's bond |
+/// |---|---|---|---|
+/// | [`rq::FULFILLED`] | prover | seat | prover |
+/// | [`rq::UNANSWERED`] under [`rq::PAY_ON_ANSWER`] | prover | seat | prover |
+/// | [`rq::UNANSWERED`] under [`rq::PAY_ON_MATCH`] | requester | seat | prover |
+/// | [`rq::NO_ANSWER`] | requester | seat | prover |
+/// | [`rq::FAULTED`] | requester | seat | **requester** |
+/// | [`rq::RELEASED`], unopened after [`rq::OPEN_GRACE`] | requester | seat | prover |
+/// | [`rq::EXPIRED_SEAT_SILENT`], [`rq::EXPIRED_FACT_UNPOSTED`] | requester | requester | prover |
+/// | [`rq::EXPIRED_UNCOMMITTED`], [`rq::EXPIRED_RETIRED_LAYOUT`] | requester | requester | prover |
+/// | a lapsed claim, reopened | (escrowed) | (escrowed) | prover |
 ///
 /// The seat is paid whenever its release landed: that is its work, and the chain sees it. Which
 /// unmatched answers pay the prover is the requester's choice at creation ([`rq::PROVER_PAY`]).
+///
+/// The bond ([`rq::bond`]: the seat fee and its builders' share) is posted only by a pool prover
+/// at `Claim` of a request under [`rq::CHECK_TAGS`], and goes to the requester only on
+/// [`rq::FAULTED`], which nobody but the submitter can reach: the requester is then made whole,
+/// having paid the seat for a release the prover's commitment wasted. On every other outcome it
+/// returns to the prover with the prover fee's account ([`chain::check_token_account`] of the
+/// submitter), a lapsed claim's as the request reopens. A self-proving requester posts no bond:
+/// a [`rq::FAULTED`] request of its own pays as [`rq::NO_ANSWER`] does.
 ///
 /// Each fee's builders' share ([`rq::BUILDER_ON_PROVER`], [`rq::BUILDER_ON_SEAT`], as stored at
 /// creation) goes to the builders when that fee goes to its worker, and to the requester when the
@@ -1037,7 +1085,7 @@ fn settle(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     let dec = chain::dregg_decimals(mint)?;
     let (slot, _) = chain::clock()?;
     let req_addr = Address::new_from_array(*req.address().as_array());
-    let (state, expired, fees, prover_pay, submitter, requester, nonce, bump) = {
+    let (state, expired, fees, bond, prover_pay, submitter, requester, nonce, bump) = {
         let mut r = req.try_borrow_mut()?;
         if r[rq::SETTLED] != 0 {
             return Err(e(err::WRONG_STATE));
@@ -1046,9 +1094,21 @@ fn settle(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
             return Err(STATE);
         }
         check_escrow_at(id, &req_addr, &r, escrow)?;
+        // What the escrow holds of the claimant's: read before anything below changes it.
+        let bond = if rq::bond_posted(&r).ok_or(STATE)? { rq::bond(&r).ok_or(STATE)? } else { 0 };
         if !retired && claim_lapsed(&r, slot)? {
-            // Nothing is paid: the request waits for another prover.
-            return reopen(&mut r);
+            // Nothing is paid but the lapsed claimant's bond, back: the request waits for another
+            // prover.
+            let lapsed = arr::<32>(&r, rq::SUBMITTER)?;
+            reopen(&mut r)?;
+            if bond == 0 {
+                return Ok(());
+            }
+            let (requester, nonce, bump) = request_signer_parts(&r)?;
+            drop(r);
+            chain::check_token_account(prover_token, &lapsed)?;
+            let seeds = [Seed::from(REQUEST_SEED), Seed::from(&requester), Seed::from(&nonce), Seed::from(&bump)];
+            return chain::transfer(token, escrow, mint, prover_token, req, bond, dec, &[Signer::from(&seeds)]);
         }
         let deadline = rd_u64(&r, rq::DEADLINE_SLOT)?;
         let commit = rd_u64(&r, rq::COMMIT_SLOT)?;
@@ -1096,7 +1156,7 @@ fn settle(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
         let (requester, nonce, bump) = request_signer_parts(&r)?;
         let share = |at| rq::u64_or_zero(&r, at).ok_or(STATE);
         let fees = [rd_u64(&r, rq::PROVER_FEE)?, rd_u64(&r, rq::SEAT_FEE)?, share(rq::BUILDER_ON_PROVER)?, share(rq::BUILDER_ON_SEAT)?];
-        (state, expired, fees, rq::prover_pay(&r).ok_or(STATE)?, submitter, requester, nonce, bump)
+        (state, expired, fees, bond, rq::prover_pay(&r).ok_or(STATE)?, submitter, requester, nonce, bump)
     };
     let seeds = [Seed::from(REQUEST_SEED), Seed::from(&requester), Seed::from(&nonce), Seed::from(&bump)];
     let sg = [Signer::from(&seeds)];
@@ -1109,9 +1169,11 @@ fn settle(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     // Every concluded outcome, and a released request settled unopened, was reached by the seat's
     // release.
     let seat_paid = expired == 0;
-    let to_prover = if prover_paid { prover_fee } else { 0 };
+    // The bond back to the prover on every outcome but a fault; on a fault it is the requester's.
+    let bond_back = if state == rq::FAULTED { 0 } else { bond };
+    let to_prover = (if prover_paid { prover_fee } else { 0 }).checked_add(bond_back).ok_or(ProgramError::ArithmeticOverflow)?;
     let to_seat = if seat_paid { seat_fee } else { 0 };
-    let funded = prover_fee.checked_add(seat_fee).and_then(|f| f.checked_add(builder_on_prover)?.checked_add(builder_on_seat));
+    let funded = prover_fee.checked_add(seat_fee).and_then(|f| f.checked_add(builder_on_prover)?.checked_add(builder_on_seat)?.checked_add(bond));
     let funded = funded.ok_or(ProgramError::ArithmeticOverflow)?;
     // At most `builder_on_prover + builder_on_seat`, which `funded` bounds.
     let builders_earned = (if prover_paid { builder_on_prover } else { 0 }) + (if seat_paid { builder_on_seat } else { 0 });

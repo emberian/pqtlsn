@@ -201,7 +201,13 @@ pub struct Outcome {
 /// `r ‖ s` (258 handles) and this party's additive share of `r`. A failed check is
 /// [`Check::Mac`]: no tag exists, and the record is not sent.
 pub fn checked_tag<E: Engine>(e: &mut E, rs: &[Handle], seq: u64, ct: &[u8], r_share: Fe1305) -> Result<[u8; 16]> {
-    let o = checked_tag_with(e, rs, seq, ct, r_share, &Deviation::default())?;
+    tag_or_abort(e, rs, seq, ct, r_share, &Deviation::default())
+}
+
+/// [`checked_tag`] with this party's deviation (none in a session): the tag only when the check
+/// passed, else the session aborts with [`Check::Mac`].
+fn tag_or_abort<E: Engine>(e: &mut E, rs: &[Handle], seq: u64, ct: &[u8], r_share: Fe1305, dev: &Deviation) -> Result<[u8; 16]> {
+    let o = checked_tag_with(e, rs, seq, ct, r_share, dev)?;
     if !o.pass {
         return Err(MpcError::Cheat { check: Check::Mac, peer: None });
     }
@@ -391,6 +397,21 @@ mod tests {
     /// `n` parties: party 0 inputs `r ‖ s` into a kept stage (in a session the request stage keeps
     /// them), the prover's share of `r` is `r` less the others' random shares; then the tag stage.
     fn run(n: usize, asym: bool, key: [u8; 32], ct: &[u8], r: Fe1305, dev: &Deviation) -> (Vec<Outcome>, u64) {
+        let (res, bytes) = run_as(n, asym, key, ct, r, dev, false);
+        (all_ok(res).unwrap(), bytes)
+    }
+
+    /// Every party's result: the check's outcome, or with `abort` what [`checked_tag`] makes of it
+    /// (a passing outcome carries the tag; a failed check is the party's error).
+    #[allow(clippy::too_many_arguments)]
+    fn run_as(n: usize, asym: bool, key: [u8; 32], ct: &[u8], r: Fe1305, dev: &Deviation, abort: bool) -> (Vec<Result<Outcome>>, u64) {
+        fn go<E: Engine>(e: &mut E, kept: &[Handle], ct: &[u8], share: Fe1305, dev: &Deviation, abort: bool) -> Result<Outcome> {
+            if abort {
+                tag_or_abort(e, kept, 0, ct, share, dev).map(|tag| Outcome { pass: true, tag })
+            } else {
+                checked_tag_with(e, kept, 0, ct, share, dev)
+            }
+        }
         let (mut parties, stats) = local_parties(n);
         if asym {
             for p in &mut parties {
@@ -413,15 +434,15 @@ mod tests {
             if asym {
                 let mut e = Asym(p, crate::gtp::Gtp::new());
                 let kept = e.run(&st, &mine)?.kept;
-                checked_tag_with(&mut e, &kept, 0, ct, share, dev)
+                go(&mut e, &kept, ct, share, dev, abort)
             } else {
                 let mut e = Auth(p);
                 let kept = e.run(&st, &mine)?.kept;
-                checked_tag_with(&mut e, &kept, 0, ct, share, dev)
+                go(&mut e, &kept, ct, share, dev, abort)
             }
         });
         let bytes = stats.snapshot().since(&before).bytes;
-        (all_ok(res).unwrap(), bytes)
+        (res, bytes)
     }
 
     fn native(key: &[u8; 32], ct: &[u8]) -> [u8; 16] {
@@ -486,6 +507,25 @@ mod tests {
             let (out, _) = run(n, asym, key, &ct, r, &dev);
             for o in &out {
                 assert_eq!(*o, Outcome { pass: false, tag: [0; 16] }, "n={n} asymmetric={asym}");
+            }
+        }
+    }
+
+    /// What a session does with the check (`checked_tag`, which `mpc_record` calls): the honest tag
+    /// when it passes; when a party deviated, every party aborts with `Check::Mac` and holds no tag,
+    /// so no request record is sent.
+    #[test]
+    fn a_failed_check_aborts_every_party_with_no_tag() {
+        for (n, asym) in [(2, false), (2, true), (3, false)] {
+            let (key, ct, r) = record(4, 60);
+            let (honest, _) = run_as(n, asym, key, &ct, r, &Deviation::default(), true);
+            for o in honest {
+                assert_eq!(o.unwrap(), Outcome { pass: true, tag: native(&key, &ct) }, "n={n} asymmetric={asym}");
+            }
+            let dev = Deviation { who: n - 1, skew: vec![], local_blocks: None, acc_offset: Some(Fe1305::ONE) };
+            let (out, _) = run_as(n, asym, key, &ct, r, &dev, true);
+            for o in out {
+                assert!(matches!(o, Err(MpcError::Cheat { check: Check::Mac, .. })), "n={n} asymmetric={asym}: {o:?}");
             }
         }
     }
