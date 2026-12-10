@@ -657,10 +657,11 @@ pub fn fetch_ticket(wire: &mut dyn RecordWire, group: NamedGroup, suite: CipherS
 
 /// Authenticated bits one session of this engine consumes (no AND triples: garble-then-prove),
 /// with the same margin as [`crate::session::preprocessing_budget`]: the two garbled stages, the
-/// two attested relations, the request and tag stages, the Poly1305 powers and the proof's mask.
+/// two attested relations, the request and checked tag stages ([`crate::reqtag`]), the Poly1305
+/// powers and their commitments, and the proof's mask.
 #[must_use]
 pub fn preprocessing_budget(cfg: &Config) -> (usize, usize) {
-    use crate::session::{request_stage, tag_stage};
+    use crate::session::request_stage;
     use pqtlsn_tls::request::ByteClass;
     let handles: Vec<Handle> = (0..512).collect();
     let n = cfg.max_request_len + 1;
@@ -670,10 +671,9 @@ pub fn preprocessing_budget(cfg: &Config) -> (usize, usize) {
         attest_stage("budget", HANDSHAKE_LABELS, &[0x5a; 32], &handles),
         attest_stage("budget", APPLICATION_LABELS, &[0x5a; 32], &handles),
         request_stage(cfg, &[0; 352], 0, &vec![0x5a; n], &vec![ByteClass::Printable; n]),
-        tag_stage(cfg, &[0; 128], 0, &[]),
     ];
-    let mut abits: usize = stages.iter().map(crate::gtp::abits_for).sum();
-    abits += crate::quicksilver::MASK_BITS + 130 * (1 + n.div_ceil(16));
+    let mut abits: usize = stages.iter().chain(&crate::reqtag::sizing_stages(2)).map(crate::gtp::abits_for).sum();
+    abits += crate::quicksilver::MASK_BITS + 130 * (1 + n.div_ceil(16)) + crate::reqtag::commit_abits(2, 2 + n.div_ceil(16));
     (abits + abits / 50 + 1024, 0)
 }
 

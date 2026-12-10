@@ -324,6 +324,14 @@ pub enum Artifact {
     /// `pass · alert`, with `pass = (A = r B) ∧ ((acc + s) mod 2^128 = T) ∧ (Δ Zs + K = M)` mod
     /// `2^130 - 5`. Theorem `PqTlsn.Circuit.RespCheck.respVerdict_eval`. 146,385 rows.
     RespVerdict,
+    /// `X = Y` on 130 bits (`x` at 0, `y` at 130), one output. Theorem
+    /// `PqTlsn.Circuit.RequestTag.eq_circuit_eval`. 130 AND.
+    EqP1305,
+    /// `x_0 ∧ x_1`. Theorem `PqTlsn.Circuit.RequestTag.and2_circuit_eval`.
+    And2,
+    /// `g ∧ t_i` for `g` at input 0 and `t` at `1 .. 128`. Theorem
+    /// `PqTlsn.Circuit.RequestTag.gate_circuit_eval`. 128 AND.
+    Gate128,
     /// One byte (bit `j` at input `j`) to `0x20 <= v <= 0x7e`. Theorem
     /// `PqTlsn.Circuit.Arith.printable_circuit_eval` (all 256 bytes).
     PrintableAscii,
@@ -384,7 +392,7 @@ pub enum Artifact {
 }
 
 impl Artifact {
-    pub const ALL: [Self; 42] = [
+    pub const ALL: [Self; 45] = [
         Self::Sha256Compress,
         Self::Sha512Compress,
         Self::KeccakF1600,
@@ -402,6 +410,9 @@ impl Artifact {
         Self::Add2e128,
         Self::MulModP1305,
         Self::RespVerdict,
+        Self::EqP1305,
+        Self::And2,
+        Self::Gate128,
         Self::PrintableAscii,
         Self::Cbd2Count,
         Self::Aes128Expand,
@@ -463,6 +474,9 @@ impl Artifact {
             Self::Add2e128 => "add_2e128",
             Self::MulModP1305 => "mul_mod_p1305",
             Self::RespVerdict => "resp_verdict",
+            Self::EqP1305 => "eq_p1305",
+            Self::And2 => "and2",
+            Self::Gate128 => "gate_128",
             Self::PrintableAscii => "printable_ascii",
             Self::Cbd2Count => "cbd2_count",
             Self::Aes128Expand => "aes128_expand",
@@ -512,6 +526,9 @@ impl Artifact {
             Self::Add2e128 => include_str!("../artifacts/add_2e128.xorand"),
             Self::MulModP1305 => include_str!("../artifacts/mul_mod_p1305.xorand"),
             Self::RespVerdict => include_str!("../artifacts/resp_verdict.xorand"),
+            Self::EqP1305 => include_str!("../artifacts/eq_p1305.xorand"),
+            Self::And2 => include_str!("../artifacts/and2.xorand"),
+            Self::Gate128 => include_str!("../artifacts/gate_128.xorand"),
             Self::PrintableAscii => include_str!("../artifacts/printable_ascii.xorand"),
             Self::Cbd2Count => include_str!("../artifacts/cbd2_count.xorand"),
             Self::Aes128Expand => include_str!("../artifacts/aes128_expand.xorand"),
@@ -802,10 +819,24 @@ pub enum Program {
     /// (`m ‖ 0x01 ‖ 0 … ‖ 0x80`, input `8 i + b` bit `b` of block byte `i`); output `8 i + b` is
     /// bit `b` of digest byte `i`. Theorem `PqTlsn.Circuit.Fact.fieldKeccak_eval`.
     FieldKeccak256,
+    /// The request record's Poly1305 tag for `n` computing parties (`crate::reqtag`), released only
+    /// when the ladder checks: inputs `r` (0, 130 bits), `s` (130, 128), `λ1` (258), `λ2` (388),
+    /// then party `i`'s block at `518 + (650 + 130 n) i`: `A_i, B_i, C_i, Δ_i, K_i` and its MAC
+    /// `M_(i,v)` towards each verifier `v` (130 bits each). Outputs `pass` and `pass ∧ tag_i`
+    /// (128), `pass = (A = r B) ∧ ∀ v, Δ_v Z + K_v = Σ_i M_(i,v)` mod `2^130 - 5` with
+    /// `Z = A + λ1 B + λ2 C` and `tag = (C + s) mod 2^128` over the parties' sums. Theorem
+    /// `PqTlsn.Circuit.RequestTag.reqTag_eval`.
+    ReqTagN2,
+    /// As [`Program::ReqTagN2`], 3 parties.
+    ReqTagN3,
+    /// 4 parties.
+    ReqTagN4,
+    /// 5 parties.
+    ReqTagN5,
 }
 
 impl Program {
-    pub const ALL: [Self; 61] = [
+    pub const ALL: [Self; 65] = [
         Self::HandshakeN2K6,
         Self::HandshakeN2K7,
         Self::HandshakeN3K6,
@@ -867,6 +898,10 @@ impl Program {
         Self::KsA2GatedN5,
         Self::DecCmp20,
         Self::FieldKeccak256,
+        Self::ReqTagN2,
+        Self::ReqTagN3,
+        Self::ReqTagN4,
+        Self::ReqTagN5,
     ];
 
     /// Stage H1 of the key schedule with opened inner states for `parties` shares rounded to
@@ -1008,6 +1043,10 @@ impl Program {
             Self::KsA2GatedN5 => "ks_a2_gated_sha256_n5",
             Self::DecCmp20 => "dec_cmp20",
             Self::FieldKeccak256 => "field_keccak256",
+            Self::ReqTagN2 => "req_tag_n2",
+            Self::ReqTagN3 => "req_tag_n3",
+            Self::ReqTagN4 => "req_tag_n4",
+            Self::ReqTagN5 => "req_tag_n5",
         }
     }
 
@@ -1075,6 +1114,10 @@ impl Program {
             Self::KsA2GatedN5 => include_str!("../artifacts/ks_a2_gated_sha256_n5.prog"),
             Self::DecCmp20 => include_str!("../artifacts/dec_cmp20.prog"),
             Self::FieldKeccak256 => include_str!("../artifacts/field_keccak256.prog"),
+            Self::ReqTagN2 => include_str!("../artifacts/req_tag_n2.prog"),
+            Self::ReqTagN3 => include_str!("../artifacts/req_tag_n3.prog"),
+            Self::ReqTagN4 => include_str!("../artifacts/req_tag_n4.prog"),
+            Self::ReqTagN5 => include_str!("../artifacts/req_tag_n5.prog"),
         }
     }
 

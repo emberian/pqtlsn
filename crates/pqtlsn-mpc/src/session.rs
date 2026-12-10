@@ -52,7 +52,6 @@ use crate::net::{Stats, Traffic};
 use crate::party::{all_ok, commitment, local_parties, run_all, AsParty, Fault, Party};
 use crate::quorum::{frame_records, response_commitment, server_key_digest, unframe_records, Release, ReleaseOrder, ReleaseOutcome, Statement};
 pub use crate::split_hybrid::KeyExchange;
-use pqtlsn_crypto::aead::chacha20_poly1305_mac_data;
 use pqtlsn_crypto::field::{Fe1305, Fe25519};
 use pqtlsn_crypto::keccak::{sha3_256, sha3_256_parts};
 use pqtlsn_crypto::mldsa;
@@ -469,7 +468,7 @@ mod tests {
             let hs = handshake_stage(&cfg, &[1; 32]);
             let ap = application_stage(&cfg, &vec![0; 8 * hl]);
             let rq = request_stage(&cfg, &[0; 352], 0, &[0x41; 135], &[ByteClass::Printable; 135]);
-            let tg = tag_stage(&cfg, &[0; 128], 0, &[]);
+            let tg = &crate::reqtag::sizing_stages(2)[1];
             println!(
                 "0x{:04x} / 0x{:04x}: handshake {} AND, application keys {} AND, request(134 B) {} AND, tag {} AND; budget {:?}",
                 group.id(),

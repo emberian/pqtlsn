@@ -1064,7 +1064,8 @@ impl SessionParty {
     }
 
     /// One record made by the computation under the client write key: ChaCha20 in a garbled
-    /// stage, Poly1305 on additive shares of the powers of `r`, the tag in a garbled stage.
+    /// stage, Poly1305 on additive shares of the powers of `r`, the tag released only when those
+    /// shares are bound and correct ([`crate::reqtag`]).
     /// `inner` is the TLS inner plaintext as this party holds it (zeros in private bytes at a
     /// seat).
     pub(super) fn mpc_record(&mut self, key_iv: &[Handle], inner: &[u8], classes: &[ByteClass]) -> Result<Vec<u8>> {
@@ -1092,24 +1093,10 @@ impl SessionParty {
                 Fe1305::from_bytes_le(&from_bits(&bits))
             }
         };
-        // Poly1305 over aad || pad || ct || pad || lengths, on additive shares of r's powers.
+        // Poly1305 over aad || pad || ct || pad || lengths, on additive shares of r's powers,
+        // committed and checked before the tag exists.
         let aad = tls13::record_aad(ct.len() + 16);
-        let blocks = poly1305::blocks(&chacha20_poly1305_mac_data(&aad, &ct));
-        let k = blocks.len();
-        let mut powers = vec![r_share];
-        while powers.len() < k {
-            let m = powers.len();
-            let cnt = m.min(k - m);
-            let top = vec![powers[m - 1]; cnt];
-            let more = self.party.arith_mul(&powers[..cnt], &top)?;
-            powers.extend(more);
-        }
-        let mut acc = Fe1305::ZERO;
-        for (i, c) in blocks.iter().enumerate() {
-            acc = acc.add(&c.mul(&powers[k - 1 - i]));
-        }
-        let tag_out = self.run_stage(&tag_stage(&cfg, &out.kept, self.seq, &ct), &fe1305_bits(&acc))?;
-        let tag = from_bits(tag_out.outputs[0].as_ref().expect("public tag"));
+        let tag = crate::reqtag::checked_tag(self, &out.kept, self.seq, &ct, r_share)?;
         let mut record = aad.to_vec();
         record.extend_from_slice(&ct);
         record.extend_from_slice(&tag);

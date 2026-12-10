@@ -96,8 +96,10 @@
 //! inputs and as the proof's witness, so the notary learns nothing about them beyond the
 //! ciphertext, under a key derived from the prover's ML-KEM share (MLWE). It may still choose its
 //! own inputs freely (making the handshake fail) and, in the Gilboa sub-protocols this engine
-//! shares with the authenticated one ([`crate::arith`]), learn one selective-failure bit of the
-//! prover's share of the Poly1305 `r` or of the X25519 output.
+//! shares with the authenticated one ([`crate::arith`]), choose its error: on the X25519 leg a
+//! predicate of its choosing about the ephemeral slope, observed once through the server's
+//! `Finished`; on the Poly1305 powers the commitments of [`crate::reqtag`] turn any error into an
+//! abort before the tag exists.
 //!
 //! **What a malicious prover can do.** It can garble any function `f'` of the notary's inputs
 //! (and feed any input labels), so during the session every bit it receives may be an arbitrary

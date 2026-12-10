@@ -12,6 +12,12 @@ ML-DSA-87, that a third party can check: this server sent this response to this 
 **Status: research code under active development. It has not been audited. Interfaces, wire formats and
 numbers change daily. Do not rely on it for anything of value.**
 
+**A request-integrity hole, closed by the request-tag check (`pqtlsn_mpc::reqtag`).** Before that check,
+under `TLS_CHACHA20_POLY1305_SHA256` a prover on the default (direct) transport could send the server a
+request other than the template the seats attested, with a tag the server accepts: one skewed product of the
+Poly1305 power ladder made the computation output the valid tag of an altered ciphertext. Only the relay's
+wire log (`Config::wire_seat`) caught it. AES-GCM requests were not affected. See Known limits.
+
 What it does today, against live servers: notarize an HTTPS exchange with `api.anthropic.com`,
 `api.openai.com`, `generativelanguage.googleapis.com`, `www.google.com` and `pq.cloudflareresearch.com`, with a
 credential header hidden from the notary and a prompt of kilobytes (so far with placeholder credentials, so the
@@ -587,7 +593,16 @@ verified with three signatures against the threshold of two. Bytes are those of 
 - The server is authenticated by its WebPKI certificate, which today is almost always a classical
   signature. A post-quantum key exchange does not change that.
 - The X25519 half of the hybrid group (when it is shared) and the Poly1305 key shares use passively secure
-  multiplication; an active cheater can learn one yes-or-no fact per session about a single-use value.
+  multiplication, in which an active party chooses its error. On the X25519 leg it cannot complete a handshake
+  with another secret (the server computes that secret itself and its `Finished` fails), but it tests a
+  predicate of its choosing about the single-use ephemeral value, once per key share. On the Poly1305 shares
+  the error used to buy a forgery (the status note above): now every party commits its shares under every other
+  party's key (IT-MACs over `F_p`), and the request's tag leaves the computation only when a garbled stage
+  has checked the power ladder's recurrence at a random point and every party's commitments
+  (`pqtlsn_mpc::reqtag`; the stage is the Lean program `req_tag_n<n>`, theorem
+  `PqTlsn.Circuit.RequestTag.reqTag_eval`). A cheater can then only abort. It costs every
+  `TLS_CHACHA20_POLY1305_SHA256` request record about 129,000 AND gates with two parties (170,000 with three)
+  and `130 n (n - 1) k` authenticated bits for `k` Poly1305 blocks; the tables above predate it.
 - Silent OT adds a learning-parity-with-noise assumption. The statistical parameter of the authenticated
   core's triple check is 40 bits by default and configurable.
 - The quorum is heavy (see the tables) and any single computing seat can stop a session. Its seats run in

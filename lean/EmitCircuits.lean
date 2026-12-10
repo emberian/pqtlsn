@@ -8,6 +8,7 @@ import PqTlsn.Circuit.Handshake
 import PqTlsn.Circuit.Arith
 import PqTlsn.Circuit.MulMod
 import PqTlsn.Circuit.RespCheck
+import PqTlsn.Circuit.RequestTag
 import PqTlsn.Circuit.KeyUpdate
 import PqTlsn.Circuit.Text
 import PqTlsn.Circuit.AppStage
@@ -60,6 +61,9 @@ def artifacts : List (String × Circuit × String) :=
    ("add_2e128", PqTlsn.Circuit.Arith.addCircuit 126, "PqTlsn.Circuit.Arith.add_circuit_eval"),
    ("mul_mod_p1305", PqTlsn.Circuit.MulMod.mulModCircuit, "PqTlsn.Circuit.MulMod.mulMod_circuit_eval"),
    ("resp_verdict", PqTlsn.Circuit.RespCheck.verdictCircuit, "PqTlsn.Circuit.RespCheck.respVerdict_eval"),
+   ("eq_p1305", PqTlsn.Circuit.RequestTag.eqCircuit, "PqTlsn.Circuit.RequestTag.eq_circuit_eval"),
+   ("and2", PqTlsn.Circuit.RequestTag.and2Circuit, "PqTlsn.Circuit.RequestTag.and2_circuit_eval"),
+   ("gate_128", PqTlsn.Circuit.RequestTag.gateCircuit, "PqTlsn.Circuit.RequestTag.gate_circuit_eval"),
    ("printable_ascii", PqTlsn.Circuit.Arith.printableCircuit, "PqTlsn.Circuit.Arith.printable_circuit_eval"),
    ("cbd2_count", PqTlsn.Circuit.Arith.cbdCountCircuit, "PqTlsn.Circuit.Arith.cbdCount_circuit_eval"),
    ("aes128_expand", PqTlsn.Circuit.Aes.expandCircuit 4 10, "PqTlsn.Circuit.Aes.expand_circuit_eval"),
@@ -99,6 +103,9 @@ def programs : List (String × Prog × String) :=
    ("ks_a2_sha256", PqTlsn.Circuit.KeySchedule.a2Prog, "PqTlsn.Circuit.KeySchedule.a2_eval"),
    ("dec_cmp20", PqTlsn.Circuit.Fact.decCmpProg 20, "PqTlsn.Circuit.Fact.decCmp_eval, decCmp_numeric"),
    ("field_keccak256", PqTlsn.Circuit.Fact.fieldKeccakProg, "PqTlsn.Circuit.Fact.fieldKeccak_eval")] ++
+  -- The request record's tag, released only on a checked Poly1305 ladder, for two to five parties.
+  ([2, 3, 4, 5].map fun n => (s!"req_tag_n{n}", PqTlsn.Circuit.RequestTag.reqProg n,
+    "PqTlsn.Circuit.RequestTag.reqTag_eval")) ++
   ([1, 2, 3, 4].flatMap fun c =>
     [(s!"ks_h2_gated_sha256_n{c + 1}", PqTlsn.Circuit.KeyScheduleGated.h2G c,
        "PqTlsn.Circuit.KeyScheduleGated.h2G_refuses, h2G_eval, schedule_rfc8446"),

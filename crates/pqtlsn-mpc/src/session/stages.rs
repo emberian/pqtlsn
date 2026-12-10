@@ -402,6 +402,8 @@ pub fn request_stage(cfg: &Config, key_iv: &[Handle], seq: u64, inner: &[u8], cl
         others = gadgets::add_mod(&mut b, &others, &more, &p);
     }
     let r0 = gadgets::sub_mod(&mut b, &r, &others, &p);
+    let mut keep = r;
+    keep.extend(s);
     let public: Vec<u8> = inner.iter().zip(classes).map(|(v, c)| if c.is_private() { 0 } else { *v }).collect();
     let flags: Vec<u8> = classes.iter().map(|c| c.code()).collect();
     let mut outputs = vec![Output { bits: ct, to: everyone(n) }, Output { bits: r0, to: vec![0] }];
@@ -413,29 +415,7 @@ pub fn request_stage(cfg: &Config, key_iv: &[Handle], seq: u64, inner: &[u8], cl
         circuit: b.finish(),
         carried: key_iv.to_vec(),
         outputs,
-        keep: s,
-    }
-}
-
-/// The Poly1305 tag from every party's share of the accumulator and the kept `s`.
-#[must_use]
-pub fn tag_stage(cfg: &Config, s: &[Handle], seq: u64, ciphertext: &[u8]) -> Stage {
-    let n = cfg.computing();
-    let mut b = Builder::new();
-    let s_bits = b.carried(128);
-    let p = Fe1305::modulus();
-    let mut acc = b.inputs(0, 130);
-    for g in 1..n {
-        let more = b.inputs(g, 130);
-        acc = gadgets::add_mod(&mut b, &acc, &more, &p);
-    }
-    let tag = gadgets::add_2e128(&mut b, &acc[..128], &s_bits);
-    Stage {
-        id: stage_id("tag", &[&[n as u8], &seq.to_be_bytes(), ciphertext]),
-        circuit: b.finish(),
-        carried: s.to_vec(),
-        outputs: vec![Output { bits: tag, to: everyone(n) }],
-        keep: vec![],
+        keep,
     }
 }
 
@@ -443,11 +423,16 @@ pub(super) fn fe1305_bits(v: &Fe1305) -> Vec<u8> {
     (0..130).map(|i| u8::from(v.bit(i))).collect()
 }
 
-/// The two gate-bearing stages of one request record of the inner plaintext `inner` under
-/// `cfg.suite`, with placeholder handles: for sizing the preprocessing.
+/// The stages of one request record of the inner plaintext `inner` under `cfg.suite`, with
+/// placeholder handles: for sizing the preprocessing. Under ChaCha20-Poly1305 the tag is the
+/// checked one of [`crate::reqtag`].
 pub(super) fn record_stages(cfg: &Config, seq: u64, inner: &[u8], classes: &[ByteClass]) -> Vec<Stage> {
     match crate::aesgcm::key_bits(cfg.suite) {
-        None => vec![request_stage(cfg, &[0; 352], seq, inner, classes), tag_stage(cfg, &[0; 128], seq, &[])],
+        None => {
+            let mut v = vec![request_stage(cfg, &[0; 352], seq, inner, classes)];
+            v.extend(crate::reqtag::sizing_stages(cfg.computing()));
+            v
+        }
         Some(k) => vec![
             crate::aesgcm::request_stage(cfg, &vec![0; k + 96], seq, inner, classes),
             crate::aesgcm::tag_stage(cfg, &[0; 256], seq, &tls13::record_aad(inner.len() + 16), &vec![0; inner.len()]),
@@ -504,7 +489,7 @@ pub fn preprocessing_budget(cfg: &Config) -> (usize, usize) {
             }
         }
         if cfg.suite == CipherSuite::ChaCha20Poly1305Sha256 {
-            abits += 130 * 3;
+            abits += 130 * 3 + crate::reqtag::commit_abits(n, 4);
         }
     }
     if asymmetric {
@@ -515,7 +500,7 @@ pub fn preprocessing_budget(cfg: &Config) -> (usize, usize) {
     }
     if cfg.suite == CipherSuite::ChaCha20Poly1305Sha256 {
         let poly_blocks = 2 + (cfg.max_request_len + 1).div_ceil(16);
-        abits += 130 * (poly_blocks - 1);
+        abits += 130 * (poly_blocks - 1) + crate::reqtag::commit_abits(n, poly_blocks);
     }
     let triples = if asymmetric { 0 } else { triples + triples / 50 + 512 };
     (abits + abits / 50 + 1024, triples)

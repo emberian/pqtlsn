@@ -25,7 +25,8 @@
 //! powers of `H` and the Horner steps cost AND gates ([`ghash`], Paterson and Stockmeyer).
 //!
 //! Nothing here uses a passively secure multiplication: unlike the ChaCha20-Poly1305 path, whose
-//! Poly1305 runs on Gilboa-multiplied additive shares of the powers of `r`, every wire is
+//! Poly1305 runs on Gilboa-multiplied additive shares of the powers of `r` and is trusted only
+//! after the commitments and check of [`crate::reqtag`], every wire is
 //! MAC-authenticated in the authenticated engine and covered by the QuickSilver proof in the
 //! asymmetric one.
 //!
@@ -475,14 +476,15 @@ mod tests {
     }
 
     /// Gates per suite for a request of `len` bytes, beside ChaCha20's (printed; asserted only
-    /// for the formula). ChaCha20's count excludes its Poly1305, which runs on Gilboa products
-    /// outside the garbled stages (`130 (m - 1)` authenticated bits, no AND gates).
+    /// for the formula). ChaCha20's tag is the checked one of [`crate::reqtag`] (its AND count is an
+    /// upper bound, the challenges at all ones); the Poly1305 powers and their commitments run on
+    /// Gilboa products outside the garbled stages.
     #[test]
     fn gates_per_request_byte() {
         for len in [134usize, 1024, 10 * 1024] {
             let cfg = Config::new(pqtlsn_crypto::tls13::NamedGroup::MlKem768, CipherSuite::ChaCha20Poly1305Sha256, crate::session::Mode::TwoParty);
             let rq = crate::session::request_stage(&cfg, &[0; 352], 0, &vec![0x41u8; len + 1], &vec![ByteClass::Public; len + 1]);
-            let tg = crate::session::tag_stage(&cfg, &[0; 128], 0, &[]);
+            let tg = &crate::reqtag::sizing_stages(2)[1];
             println!(
                 "ChaCha20Poly1305Sha256 {len} B: request {} AND, tag {} AND, {:.1} AND/byte",
                 rq.circuit.ands,

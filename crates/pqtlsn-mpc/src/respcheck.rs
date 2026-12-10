@@ -188,7 +188,7 @@ pub(crate) fn commit_seat_shares(p: &mut Party, delta: &Fe1305, xs: &[Fe1305]) -
 }
 
 /// A public challenge neither party chose: each commits to a seed, then both open.
-fn coin_toss(p: &mut Party, tag: &[u8]) -> Result<[u8; 32]> {
+pub(crate) fn coin_toss(p: &mut Party, tag: &[u8]) -> Result<[u8; 32]> {
     let me = (p.me() as u32).to_le_bytes();
     let seed = p.prg.seed();
     p.net.broadcast(&sha3_256_parts(&[b"pqtlsn/respcheck/toss", tag, &p.sid, &me, &seed]))?;
@@ -210,7 +210,7 @@ fn coin_toss(p: &mut Party, tag: &[u8]) -> Result<[u8; 32]> {
     Ok(sha3_256_parts(&parts))
 }
 
-fn challenge(coins: &[u8; 32], i: u8) -> Fe1305 {
+pub(crate) fn challenge(coins: &[u8; 32], i: u8) -> Fe1305 {
     Fe1305::from_bytes_le(&sha3_256_parts(&[b"pqtlsn/respcheck/challenge", coins, &[i]])[..16])
 }
 

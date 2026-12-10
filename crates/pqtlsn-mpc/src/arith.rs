@@ -7,17 +7,26 @@
 //! bit, whether the sender's share times a power of two is added. Two rounds per multiplication
 //! depth, any batch size.
 //!
-//! **Security level.** These sub-protocols are secure against passive corruption, and against an
-//! active one up to additive errors and a selective-failure bit: a cheating OT sender can make
-//! the result wrong depending on one bit of the honest party's share. The engine uses them only
-//! where a wrong result is harmless and observable:
+//! **Security level.** These sub-protocols are secure against passive corruption only. A receiver's
+//! choice bits are tied to authenticated bits; a sender's messages are tied to nothing. A cheating
+//! OT sender that adds `d * 2^t` to its message for bit `t` moves the receiver's output by `d` times
+//! the receiver's share of the factor, and by adding `d` times its own share to its own output it
+//! makes the product's error exactly `d * y`, without knowing `y`
+//! (`tests::a_skewing_sender_turns_an_altered_ciphertext_into_the_honest_tag`). The error is chosen,
+//! not merely caused. So no output of these products is trusted as it stands:
 //!
-//! * X25519 leg: a wrong share yields a wrong handshake secret and the server's `Finished` fails.
-//!   The secret is ephemeral, and the handshake stays confidential on the ML-KEM leg alone, whose
-//!   computation is fully authenticated.
-//! * Poly1305: a wrong share yields an invalid tag and the server rejects the record. Forging a
-//!   tag for a *different* ciphertext needs the value of a nonzero polynomial in the other
-//!   party's uniformly random share of `r`.
+//! * Poly1305: every party commits its shares of the powers of `r` with IT-MACs over `F_p`, and a
+//!   garbled stage checks the ladder's recurrence and the MACs before the request's tag
+//!   ([`crate::reqtag`]) or a response verdict ([`crate::respcheck`]) leaves the computation. Before
+//!   the request check, a skewed product absorbed a chosen change to the ciphertext: the computation
+//!   output the valid tag of a request other than the one the seats attested.
+//! * X25519 leg (ECtF): a skew on the masked opening shifts the inverted denominator by a chosen
+//!   amount, and one on `λ²` makes the error `e (λ - g)` for a guess `g`, so the cheater tests a
+//!   predicate of its choosing about the ephemeral slope. It cannot complete a handshake with another
+//!   secret: both key shares are fixed by then, the server computes the X25519 secret itself, and any
+//!   other x-coordinate changes the handshake secret, so the server's `Finished` fails. One such
+//!   outcome per single-use key share; the handshake stays confidential on the ML-KEM leg alone,
+//!   whose computation is fully authenticated.
 
 use crate::abit::{pack_bits, unpack_bits};
 use crate::error::{MpcError, Result};
