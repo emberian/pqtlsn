@@ -741,6 +741,12 @@ pub enum Program {
     ReleaseSharesH32,
     /// As [`Program::ReleaseSharesH32`] for SHA-384 suites (48-byte strings).
     ReleaseSharesH48,
+    /// The release of a session with one seat: inputs `S = SATS_0` and the prover's pad `P` (32
+    /// bytes each); output `S ⊕ P`, the masked secret the seat signs and posts. Theorem
+    /// `PqTlsn.Circuit.Release.mask_eval`.
+    ReleaseMaskedH32,
+    /// As [`Program::ReleaseMaskedH32`] for SHA-384 suites (48-byte strings).
+    ReleaseMaskedH48,
     /// The pad commitment: inputs the pad `P` (32 bytes) and the prover's salt (32 bytes); outputs
     /// `Keccak-256("pqtlsn/pad" ‖ P ‖ salt)` ([`crate::quorum::pad_commitment`]). Theorem
     /// `PqTlsn.Circuit.Release.padCommit_eval`.
@@ -782,7 +788,7 @@ pub enum Program {
 }
 
 impl Program {
-    pub const ALL: [Self; 59] = [
+    pub const ALL: [Self; 61] = [
         Self::HandshakeN2K6,
         Self::HandshakeN2K7,
         Self::HandshakeN3K6,
@@ -822,6 +828,8 @@ impl Program {
         Self::KeyUpdateSha384,
         Self::ReleaseSharesH32,
         Self::ReleaseSharesH48,
+        Self::ReleaseMaskedH32,
+        Self::ReleaseMaskedH48,
         Self::PadCommitH32,
         Self::PadCommitH48,
         Self::KsH2GatedN2,
@@ -961,6 +969,8 @@ impl Program {
             Self::TrafficKeysSha256 => "traffic_keys_sha256",
             Self::ReleaseSharesH32 => "release_shares_h32",
             Self::ReleaseSharesH48 => "release_shares_h48",
+            Self::ReleaseMaskedH32 => "release_masked_h32",
+            Self::ReleaseMaskedH48 => "release_masked_h48",
             Self::PadCommitH32 => "pad_commit_h32",
             Self::PadCommitH48 => "pad_commit_h48",
             Self::KsH2GatedN2 => "ks_h2_gated_sha256_n2",
@@ -1026,6 +1036,8 @@ impl Program {
             Self::TrafficKeysSha256 => include_str!("../artifacts/traffic_keys_sha256.prog"),
             Self::ReleaseSharesH32 => include_str!("../artifacts/release_shares_h32.prog"),
             Self::ReleaseSharesH48 => include_str!("../artifacts/release_shares_h48.prog"),
+            Self::ReleaseMaskedH32 => include_str!("../artifacts/release_masked_h32.prog"),
+            Self::ReleaseMaskedH48 => include_str!("../artifacts/release_masked_h48.prog"),
             Self::PadCommitH32 => include_str!("../artifacts/pad_commit_h32.prog"),
             Self::PadCommitH48 => include_str!("../artifacts/pad_commit_h48.prog"),
             Self::KsH2GatedN2 => include_str!("../artifacts/ks_h2_gated_sha256_n2.prog"),
@@ -1563,7 +1575,8 @@ mod tests {
     }
 
     /// The release programs against [`crate::shamir::share_with_coeffs`] (zero coefficients above
-    /// the threshold) and the pad commitment against Keccak-256, with a negative control each.
+    /// the threshold), the one-seat release against `SATS_0 xor pad`, and the pad commitment
+    /// against Keccak-256, with a negative control each.
     #[test]
     fn release_programs_match_shamir_and_keccak() {
         use crate::circuit::bytes_to_bits;
@@ -1589,6 +1602,13 @@ mod tests {
                 assert_eq!(crate::shamir::reconstruct(&pts, t).unwrap(), q);
                 assert_ne!(q, s);
             }
+            let masked = if hl == 32 { Program::ReleaseMaskedH32 } else { Program::ReleaseMaskedH48 };
+            let (s, p) = (prg.bytes(hl), prg.bytes(hl));
+            let mut x = bytes_to_bits(&s);
+            x.extend(bytes_to_bits(&p));
+            let got = bits_to_bytes(&masked.prog().eval(&x));
+            assert_eq!(got, s.iter().zip(&p).map(|(a, b)| a ^ b).collect::<Vec<u8>>(), "{}", masked.name());
+            assert_ne!(got, s);
             let (p, salt) = (prg.bytes(hl), prg.bytes(32));
             let mut x = bytes_to_bits(&p);
             x.extend(bytes_to_bits(&salt));

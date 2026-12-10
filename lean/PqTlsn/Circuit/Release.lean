@@ -3,9 +3,12 @@ import PqTlsn.Circuit.Aes
 
 /-! # `PqTlsn.Circuit.Release` — the release of the server traffic secret
 
-The application stage (`session::application_stage`) ends with two programs on `SATS_0`, the
+The application stage (`session::application_stage`) ends with programs on `SATS_0`, the
 prover's pad `P` and salt, and the seats' coefficient strings:
 
+* `maskProg hl`: `SATS_0 ⊕ P`, the release of a session with one seat (every session on the
+  Solana path). The seat signs and posts it; the program XORs it with the pad the prover posted
+  and checks the result against the session's SATS commitment. `mask_eval`.
 * `releaseProg hl`: the Shamir shares of `SATS_0 ⊕ P` over `GF(2^8)` (bytewise, the AES
   polynomial), for the sixteen points `1 .. 16`, of the polynomial whose constant term is
   `SATS_0 ⊕ P` and whose fifteen further coefficients are the coefficient strings. A session with
@@ -321,6 +324,55 @@ theorem release_eval (hl : Nat) (S P C : List UInt8) (hS : S.length = hl) (hP : 
     simp [releaseSpec, List.getD_eq_getElem?_getD, List.getElem?_range hi]
   rw [e1, e2]
   exact polyB_den _ 0 _ _ hden b hb
+
+/-! ## The one-seat release -/
+
+/-- Byte `m` of the one seat's release: `S_m ⊕ P_m` (`S` at input bytes `0 .. hl`, `P` at
+`hl .. 2 hl`). -/
+def maskBytes (hl : Nat) : List Byte :=
+  (List.range hl).map fun m => xorBB (inB m) (inB (hl + m))
+
+/-- `8 · 2 hl` inputs (`S`, then the pad `P`), `hl` output bytes, no calls. -/
+def maskProg (hl : Nat) : Prog :=
+  program (8 * (2 * hl)) (pure (maskBytes hl) : PB (List Byte)) fun d => d.flatMap fun x => x.toList
+
+theorem maskProg_wf (hl : Nat) : (maskProg hl).Wf = true := rfl
+
+/-- **The emitted one-seat release.** Evaluating `maskProg hl` from the bits of `S ‖ P` (`hl`
+bytes each), output `8 i + b` is bit `b` of `S_i ⊕ P_i`: the masked secret the one seat signs
+and posts, which the Solana program XORs with the posted pad `P` to recover `S`. -/
+theorem mask_eval (hl : Nat) (S P : List UInt8) (hS : S.length = hl) (hP : P.length = hl) :
+    ∀ (i : Nat) (_ : i < hl) (b : Nat) (_ : b < 8),
+      ((maskProg hl).outputs.getD (8 * i + b) (Lin.const false)).val
+          ((maskProg hl).eval (bytesInput (S ++ P))) =
+        (S.getD i 0 ^^^ P.getD i 0).toBitVec.getLsbD b := by
+  intro i hi b hb
+  let X := S ++ P
+  let w := (maskProg hl).eval (bytesInput X)
+  have hin : ∀ t, t < 8 * (2 * hl) → w t = bytesInput X t :=
+    fun t ht => (maskProg hl).eval_input (maskProg_wf hl) _ t ht
+  have hX : ∀ t, t < 2 * hl → BDen w (inB t) (X.getD t 0) := fun t ht =>
+    inB_den t fun c hc => by
+      rw [hin _ (by omega)]
+      simp only [bytesInput, show (8 * t + c) / 8 = t by omega, show (8 * t + c) % 8 = c by omega]
+  have hXS : X.getD i 0 = S.getD i 0 := by
+    simp only [X, List.getD_eq_getElem?_getD, List.getElem?_append_left (show i < S.length by omega)]
+  have hXP : X.getD (hl + i) 0 = P.getD i 0 := by
+    simp only [X, List.getD_eq_getElem?_getD, List.getElem?_append_right (show S.length ≤ hl + i by omega), hS,
+      Nat.add_sub_cancel_left]
+  have h1 := hX i (by omega)
+  have h2 := hX (hl + i) (by omega)
+  rw [hXS] at h1
+  rw [hXP] at h2
+  show ((((pure (maskBytes hl) : PB (List Byte)).run _).val.flatMap fun x => x.toList).getD (8 * i + b)
+      (Lin.const false)).val w = _
+  rw [flatMap_getD_vec _ zeroB (fun j hj => by simp [zeroB]) i b hb]
+  have e1 : (((pure (maskBytes hl) : PB (List Byte)).run (8 * (2 * hl))).val.getD i zeroB) =
+      xorBB (inB i) (inB (hl + i)) := by
+    show (maskBytes hl).getD i zeroB = _
+    simp [maskBytes, List.getD_eq_getElem?_getD, List.getElem?_range hi]
+  rw [e1]
+  exact BDen.xorBB h1 h2 b hb
 
 /-! ## The pad commitment -/
 

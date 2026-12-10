@@ -7,17 +7,15 @@
 //! Every account is a PDA of the program (`seeds` below plus a trailing bump byte), so a reader
 //! that checks the owner and the address knows the bytes came from the program.
 
-/// Seeds `["seats", seats::digest]` of a seat set: its address is a function of its creator and
-/// what it was created with, so one address only ever means one set.
-pub const SEATS_SEED: &[u8] = b"seats";
-/// Seeds `["vault", seat_set]` of a seat set's DREGG token account (the seats' earned fees).
-pub const VAULT_SEED: &[u8] = b"vault";
+/// Seeds `["seat", seat::digest]` of a seat: its address is a function of its owner and what it
+/// was created with, so one address only ever means one seat.
+pub const SEAT_SEED: &[u8] = b"seat";
 /// Seeds `["request", requester, nonce (8, LE)]` of a request.
 pub const REQUEST_SEED: &[u8] = b"request";
 /// Seeds `["escrow", request]` of a request's DREGG token account (fee and bond).
 pub const ESCROW_SEED: &[u8] = b"escrow";
-/// Events the program logs (`sol_log_data`), each `[EVENT_TAG, kind, seat_set (32), seat u8,
-/// epoch (4, LE), pk_seed || pk_root (40), expiry (8, LE)]`: the seat set's audit trail.
+/// Events the program logs (`sol_log_data`), each `[EVENT_TAG, kind, seat (32), epoch (4, LE),
+/// pk_seed || pk_root (40), expiry (8, LE)]`: the seat's audit trail.
 pub mod event {
     pub const TAG: &[u8] = b"pqtlsn/seat";
     pub const REGISTER: u8 = 1;
@@ -35,93 +33,73 @@ fn u64_at(b: &[u8], at: usize) -> Option<u64> {
     arr::<8>(b, at).map(u64::from_le_bytes)
 }
 
-/// A seat set: up to [`seats::MAX`] seats, each with its own Jorts Everyday80 key.
+/// A seat: one notary's Jorts Everyday80 key, which signs the releases of the sessions it serves.
+/// A session on the chain path has one seat; several seats are read as independent sessions.
 ///
-/// Its address is the PDA of [`seats::digest`]: its creator, the cluster's genesis, the threshold
-/// and every seat's owner, first key and first expiry. A consumer that pins a set's address pins
-/// those. Later keys come only from the seats themselves (`RotateSeatRoot`, signed by the seat's
-/// current key).
+/// Its owner creates it (`CreateSeat`, signed by the owner) and is paid its seat fees directly at
+/// settlement. Its address is the PDA of [`seat::digest`]: the owner, the cluster's genesis, the
+/// first key and its first expiry. A consumer that pins a seat's address pins those. Later keys
+/// come only from the seat itself (`RotateSeatRoot`, signed by its current key).
 ///
-/// Its creator closes it (`CloseSeatSet`; the vault's rent and the set's, less a tombstone's, back
-/// to the creator) once nothing refers to it: no request names it that has not settled
-/// ([`seats::OPEN_REQUESTS`]) and no seat has unwithdrawn fees. What stays at the address is
-/// [`seats::CLOSED_MAGIC`] alone, so the address cannot be created again, not even with the same
-/// contents (which would bring back keys its seats had rotated away from). A seat holds no stake:
-/// a Jorts leaf is kept from a second signature by the seat's journal and by [`seats::LEAVES`],
-/// which the program checks on every release.
-pub mod seats {
-    pub const MAGIC: [u8; 8] = *b"PQSLSTS5";
-    /// All a closed set's account holds, for good: its address is never a set again.
-    pub const CLOSED_MAGIC: [u8; 8] = *b"PQSLSTSX";
+/// Its owner closes it (`CloseSeat`; its rent, less a tombstone's, back to the owner) once no
+/// unsettled request names it ([`seat::OPEN_REQUESTS`]). What stays at the address is
+/// [`seat::CLOSED_MAGIC`] alone, so the address cannot be created again, not even with the same
+/// contents (which would bring back a key the seat had rotated away from). A seat holds no stake: a
+/// Jorts leaf is kept from a second signature by the seat's journal and by [`seat::LEAVES`], which
+/// the program checks on every release.
+pub mod seat {
+    pub const MAGIC: [u8; 8] = *b"PQSLSEA1";
+    /// All a closed seat's account holds, for good: its address is never a seat again.
+    pub const CLOSED_MAGIC: [u8; 8] = *b"PQSLSEAX";
     pub const CLOSED_LEN: usize = 8;
-    /// Every seat computes with the prover and at most five parties compute, so a set has at most
-    /// four seats ([`crate::statement::MAX_SEATS`]).
-    pub const MAX: usize = crate::statement::MAX_SEATS as usize;
-    pub const CREATOR: usize = 8; // 32
-    /// [`digest`] of what the set was created with: the seed of its address.
+    /// The Solana key that created the seat, is paid its fees, may expire its key and close it.
+    pub const OWNER: usize = 8; // 32
+    /// [`digest`] of what the seat was created with: the seed of its address.
     pub const DIGEST: usize = 40; // 32
     /// The cluster's genesis hash, which every statement must carry.
     pub const GENESIS: usize = 72; // 32
-    pub const N: usize = 104; // u8
-    pub const T: usize = 105; // u8
-    pub const BUMP: usize = 106; // u8
-    pub const VAULT_BUMP: usize = 107; // u8
-    /// Requests created naming this set and not yet settled.
-    pub const OPEN_REQUESTS: usize = 108; // u32
-    pub const SEAT0: usize = 112;
-
-    /// One seat's record, at `SEAT0 + k * SEAT_LEN`.
-    pub const OWNER: usize = 0; // 32: the Solana key that withdraws the seat's fees
-    pub const PK_SEED: usize = 32; // 20
-    pub const PK_ROOT: usize = 52; // 20
+    /// The current Jorts Everyday80 public key.
+    pub const PK_SEED: usize = 104; // 20
+    pub const PK_ROOT: usize = 124; // 20
     /// Bumped by every root rotation; part of the rotation message.
-    pub const EPOCH: usize = 72; // u32
-    pub const EARNED: usize = 76; // u64, fees owed to the seat, held in the vault
-    /// One bit per leaf of the current root: set when the leaf signed on-chain.
-    pub const LEAVES: usize = 84; // 128
-    /// Last slot at which the seat's key may attest; set at registration and rotation, lowered by
+    pub const EPOCH: usize = 144; // u32
+    /// Requests created naming this seat and not yet settled.
+    pub const OPEN_REQUESTS: usize = 148; // u32
+    /// Last slot at which the seat's key may attest; set at creation and rotation, lowered by
     /// `ExpireSeat`.
-    pub const EXPIRY: usize = 212; // u64
-    pub const SEAT_LEN: usize = 220;
-
-    pub const LEN: usize = SEAT0 + MAX * SEAT_LEN;
-
-    #[must_use]
-    pub const fn seat(k: usize) -> usize {
-        SEAT0 + k * SEAT_LEN
-    }
+    pub const EXPIRY: usize = 152; // u64
+    /// One bit per leaf of the current root: set when the leaf signed on-chain.
+    pub const LEAVES: usize = 160; // 128
+    pub const BUMP: usize = 288; // u8
+    pub const LEN: usize = 289;
 
     /// Domain of [`digest`].
-    pub const DIGEST_DOMAIN: &[u8] = b"sol-pqtlsn/seats/v1";
-    /// One seat as `CreateSeatSet` carries it and [`digest`] hashes it: owner (32), pk_seed (20),
-    /// pk_root (20), expiry slot (8, LE).
-    pub const ROW_LEN: usize = 80;
+    pub const DIGEST_DOMAIN: &[u8] = b"sol-pqtlsn/seat/v1";
+    /// What `CreateSeat` carries after the tag and [`digest`] hashes after the owner: genesis
+    /// (32), pk_seed (20), pk_root (20), expiry slot (8, LE).
+    pub const CREATE_LEN: usize = 80;
 
-    /// `Keccak-256(domain || creator || genesis || t || n || rows)`, `rows` being the `n` seats
-    /// of [`ROW_LEN`] bytes each, in seat order: the seed of the set's address. `None` unless
-    /// `rows` is whole rows.
+    /// `Keccak-256(domain || owner || genesis || pk_seed || pk_root || expiry (8, LE))`, `created`
+    /// being the [`CREATE_LEN`] bytes after the owner: the seed of the seat's address. `None`
+    /// unless `created` is that long.
     #[must_use]
-    pub fn digest<H: crate::Keccak>(h: &H, creator: &[u8; 32], genesis: &[u8; 32], t: u8, rows: &[u8]) -> Option<[u8; 32]> {
-        if !rows.len().is_multiple_of(ROW_LEN) || rows.len() / ROW_LEN > MAX {
-            return None;
-        }
-        let n = (rows.len() / ROW_LEN) as u8;
-        Some(h.hashv(&[DIGEST_DOMAIN, creator, genesis, &[t, n], rows]))
+    pub fn digest<H: crate::Keccak>(h: &H, owner: &[u8; 32], created: &[u8]) -> Option<[u8; 32]> {
+        (created.len() == CREATE_LEN).then(|| h.hashv(&[DIGEST_DOMAIN, owner, created]))
     }
 }
 
-/// A request. A seat reads [`request::STATE`], [`request::SEAT_SET`], [`request::SUBMITTER`],
+/// A request. Its seat reads [`request::STATE`], [`request::SEAT`], [`request::SUBMITTER`],
 /// [`request::TEMPLATE`], [`request::STATEMENT_DIGEST`], [`request::RESP_COMMIT`],
 /// [`request::N_RECORDS`] and [`request::COMMIT_SLOT`]; a pool prover reads the terms and the
 /// template's bytes ([`request::template_bytes`]); a consumer reads [`request::STATE`] and the
 /// result.
 ///
-/// The escrow holds [`request::PROVER_FEE`] plus [`request::SEAT_FEE`] for every seat of the set,
-/// and the bond once a prover claims. No amount moves from one party to another unless the
+/// The escrow holds [`request::PROVER_FEE`] plus [`request::SEAT_FEE`], and the bond once a
+/// prover claims. No amount moves from one party to another unless the
 /// outcome can be reached only by that party deviating; every other outcome returns each amount to
 /// whoever posted it (see the states below).
 pub mod request {
-    pub const MAGIC: [u8; 8] = *b"PQSLREQ7";
+    pub const MAGIC: [u8; 8] = *b"PQSLREQ8";
 
     /// Mode B: any prover may claim the request by posting the bond.
     pub const MODE_POOL: u8 = 0;
@@ -138,11 +116,11 @@ pub mod request {
     /// the buffer, until `Seal`.
     pub const CLAIMED: u8 = 1;
     /// Sealed: the statement and the response commitment `R = Keccak-256(buffer)` are on-chain
-    /// and the buffer can no longer change; each seat posts its release (its share and its
+    /// and the buffer can no longer change; the seat posts its release (its masked secret and its
     /// signature over both).
     pub const COMMITTED: u8 = 2;
-    /// `t` released shares reconstructed the traffic secret the statement commits to; anyone
-    /// opens the sealed buffer (`Open`), from record 0.
+    /// The seat's masked secret, xor the pad, is the traffic secret the statement commits to;
+    /// anyone opens the sealed buffer (`Open`), from record 0.
     pub const RELEASED: u8 = 3;
     /// The response opened, framed and matched the query: the result is set. Prover fee to the
     /// prover, bond back.
@@ -160,29 +138,33 @@ pub mod request {
     /// No outcome in time. Which one is in [`RESULT_CODE`]:
     /// * [`EXPIRED_UNCOMMITTED`]: the deadline passed with no commitment. Everything returns:
     ///   fees to the requester, the bond (if claimed) to the prover.
-    /// * [`EXPIRED_SEATS_SILENT`]: committed, but fewer than `t` correct shares by
-    ///   [`release_end`]: fees to the requester, bond to the prover, and the seats that did not
-    ///   release in [`SILENT`].
+    /// * [`EXPIRED_SEAT_SILENT`]: committed, but no release by [`release_end`]: fees to the
+    ///   requester, bond to the prover, and the seat logged as silent (`pqtlsn/silent`).
+    /// * [`EXPIRED_FACT_UNPOSTED`]: under [`DISCLOSE_FACT`], committed, but the submitter posted no
+    ///   fact by [`release_end`], so the seat had nothing to sign: the same payments, nobody
+    ///   logged.
     pub const EXPIRED: u8 = 7;
 
     pub const EXPIRED_UNCOMMITTED: u32 = 1;
-    pub const EXPIRED_SEATS_SILENT: u32 = 2;
+    pub const EXPIRED_SEAT_SILENT: u32 = 2;
     // 3 retired (a released request not streamed in time: anyone opens the sealed buffer).
+    pub const EXPIRED_FACT_UNPOSTED: u32 = 4;
 
     /// Largest response buffer a `Commit` declares: a 16 KiB record and its overhead, four times.
     pub const MAX_BUFFER: u32 = 4 * (5 + (1 << 14) + 256);
-    /// Slots after the commitment in which the seats may still release, if that is later than
-    /// the deadline: a seat releases only after the commitment is finalized (about 32 slots) and,
-    /// under the two-party engine, after the proof verifies, so a commitment just before the
-    /// deadline must not make honest seats silent (sol-review-3 M1).
+    /// Slots after the commitment in which the seat may still release, if that is later than
+    /// the deadline: it releases only after it reads the commitment (at finalized commitment
+    /// about 32 slots, if its operator waits for that) and, under the asymmetric engine, after the
+    /// proof verifies, so a commitment just before the deadline must not make an honest seat
+    /// silent (sol-review-3 M1).
     pub const RELEASE_WINDOW_SLOTS: u64 = 150;
     /// Longest template ([`TEMPLATE_LEN`]) a request stores.
     pub const MAX_TEMPLATE: usize = 4096;
     /// Longest server name ([`crate::digest::server_id`]).
     pub const MAX_SERVER_NAME: usize = 255;
 
-    /// The last slot a release (or a `Reconstruct`) can land for a commitment at `commit_slot`.
-    /// Every correct release until then is paid [`SEAT_FEE`], before or after [`RELEASED`].
+    /// The last slot the seat's release can land for a commitment at `commit_slot`; a correct
+    /// release until then is paid [`SEAT_FEE`].
     #[must_use]
     pub const fn release_end(deadline: u64, commit_slot: u64) -> u64 {
         let w = commit_slot.saturating_add(RELEASE_WINDOW_SLOTS);
@@ -198,11 +180,19 @@ pub mod request {
     pub const ESCROW_BUMP: usize = 10; // u8
     /// [`MODE_POOL`] or [`MODE_SELF`].
     pub const MODE: usize = 11; // u8
-    /// Bit `k`: seat `k`'s release is on-chain.
-    pub const RELEASED_SEATS: usize = 12; // u32
+    pub const ENGINE: usize = 12; // u8
+    /// 1 once the escrow was paid out for the outcome in [`STATE`].
+    pub const SETTLED: usize = 13; // u8
+    /// 1 once the buffer is sealed (`Seal`: the request is then [`COMMITTED`]).
+    pub const SEALED: usize = 14; // u8
+    /// How many queries the request asks of the one response, 1 to [`MAX_QUERIES`]; their bytes
+    /// are at [`QUERY`], [`QUERY_STRIDE`] apart.
+    pub const N_QUERIES: usize = 15; // u8
     pub const NONCE: usize = 16; // u64
     pub const REQUESTER: usize = 24; // 32
-    pub const SEAT_SET: usize = 56; // 32
+    /// The seat ([`super::seat`]) whose release the request takes, and who is paid
+    /// [`SEAT_FEE`].
+    pub const SEAT: usize = 56; // 32
     /// The SHA-256 of the key the server's certificate must certify, as the requester pinned it.
     pub const SPKI_SHA256: usize = 88; // 32
     /// [`crate::digest::server_id`] of the name and key the requester gave, computed by the program.
@@ -213,103 +203,83 @@ pub mod request {
     /// The key that alone may commit: zero until a pool prover claims; the requester in
     /// [`MODE_SELF`].
     pub const SUBMITTER: usize = 184; // 32
-    /// `Statement::digest` (`D_C`), set at commit: what each seat signs.
+    /// `Statement::digest` (`D_C`), set at commit: what the seat signs.
     pub const STATEMENT_DIGEST: usize = 216; // 32
     /// The response records' commitment `R`, set at commit.
     pub const RESP_COMMIT: usize = 248; // 32
     pub const SATS_COMMIT: usize = 280; // 32
     pub const SID: usize = 312; // 32
-    pub const N_RECORDS: usize = 344; // u32
-    pub const THRESHOLD: usize = 348; // u8
-    pub const ENGINE: usize = 349; // u8
-    /// 1 once the escrow was paid out for the outcome in [`STATE`].
-    pub const SETTLED: usize = 350; // u8
-    pub const CREATED_SLOT: usize = 352; // u64
-    /// The last slot for a commitment.
-    pub const DEADLINE_SLOT: usize = 360; // u64
-    /// The slot the submitter was fixed: the claim, or the creation in [`MODE_SELF`].
-    pub const CLAIM_SLOT: usize = 368; // u64
-    pub const COMMIT_SLOT: usize = 376; // u64
-    /// DREGG base units paid to the prover on [`FULFILLED`] or [`UNANSWERED`].
-    pub const PROVER_FEE: usize = 384; // u64
-    /// DREGG base units a pool prover posts at claim (0 in [`MODE_SELF`]).
-    pub const BOND: usize = 392; // u64
-    pub const URL_LEN: usize = 400; // u16
-    pub const URL: usize = 402; // up to MAX_URL
-    pub const MAX_URL: usize = 238;
-    /// The outcome's code: 0 in [`FULFILLED`]; in [`UNANSWERED`] the code of the first query that
-    /// did not match ([`RESULT_QUERY`] says which); in [`NO_ANSWER`] / [`EXPIRED`] why.
-    pub const RESULT_CODE: usize = 640; // u32
-    /// Query 0's result (queries 1.. are in the rows at [`RESULTS`]): its JSON type, or 0 for a
-    /// byte range, its length and its bytes; set when it matched, in [`FULFILLED`] and
-    /// [`UNANSWERED`] alike.
-    pub const RESULT_KIND: usize = 644; // u8
-    pub const RESULT_LEN: usize = 645; // u8
-    /// In [`UNANSWERED`], the first query that did not match.
-    pub const RESULT_QUERY: usize = 646; // u8
-    /// The server's `Date` header as unix seconds (0 without one), in [`FULFILLED`] and in
-    /// [`UNANSWERED`]: there, an authenticated "as of this date the server returned no such
-    /// value".
-    pub const RESULT_DATE: usize = 648; // u64
-    pub const RESULT_VALUE: usize = 656; // 128
-    pub const RESULT_SLOT: usize = 784; // u64
-    /// Slots after the claim within which the commitment must land; past it with no commitment a
-    /// pool request reopens. In [`MODE_SELF`] the deadline less the creation slot.
-    pub const CLAIM_WINDOW: usize = 792; // u64
-    /// Bit `k`: seat `k` had not released when the request expired as [`EXPIRED_SEATS_SILENT`].
-    pub const SILENT: usize = 800; // u32
-    /// DREGG base units paid to each seat whose release is correct and lands by [`release_end`].
-    pub const SEAT_FEE: usize = 804; // u64
-    /// Bit `k`: seat `k`'s released share is not on the polynomial the reconstruction found; such
-    /// a seat is not paid.
-    pub const WRONG: usize = 812; // u32
-    /// Length of the template's bytes, stored at the account's end ([`template_bytes`]); 0 when
-    /// only the digest is stored ([`MODE_SELF`] may keep its template to itself).
-    pub const TEMPLATE_LEN: usize = 816; // u16
-    /// How many queries the request asks of the one response, 1 to [`MAX_QUERIES`]; their bytes
-    /// are at [`QUERY`], [`QUERY_STRIDE`] apart.
-    pub const N_QUERIES: usize = 818; // u8
-    /// The request's POLICY, fixed at creation, returned by [`super::answer`], and the rule
-    /// [`policy_allows`] that the program applies at `Commit` and a seat at its hello: how the
-    /// request is sent ([`REQUEST_SHAPE`]) and what of the response is disclosed ([`DISCLOSURE`],
-    /// with [`FACT_POLICY`] for a fact). The statement names the request account, so it is bound to
-    /// this policy too; its `split` byte must be one the shape allows.
-    pub const REQUEST_SHAPE: usize = 819; // u8
-    pub const DISCLOSURE: usize = 820; // u8
-    /// Under [`DISCLOSE_FACT`]: 0 until the submitter posts its fact, then 1 + the output.
-    pub const FACT_POSTED: usize = 821; // u8
-                                        // 822..824 unused.
-    /// The slot at which the secret was reconstructed.
-    /// The response buffer's declared length ([`BUFFER`]), set at `Commit`; zero before it and
-    /// once `CloseBuffer` returned its rent to the submitter.
-    pub const BUFFER_LEN: usize = 824; // u32
-    /// 1 once the buffer is sealed (`Seal`: the request is then [`COMMITTED`]).
-    pub const SEALED: usize = 828; // u8
-    /// The `t` seats whose shares reconstructed the secret: a release after [`RELEASED`] is
-    /// checked against the polynomial they define.
-    pub const RECONSTRUCTED: usize = 832; // u32
-    /// Where the result rows of queries 1.. begin ([`result`]): `N_QUERIES - 1` rows of
-    /// [`RESULT_ROW_LEN`] bytes, a row's code at 0 (u32), its kind at 4, its length at 5, its
-    /// value at 8.
-    pub const RESULTS: usize = 836; // u32
-                                    // 840..864 unused.
     /// Who paid the rent of the request and its escrow: `CloseRequest` returns it there.
-    pub const PAYER: usize = 864; // 32
+    pub const PAYER: usize = 344; // 32
     /// The prover's pad on the released secret, set at commit once it opens the statement's pad
-    /// commitment: the secret is the seats' shares combined, xor this.
-    pub const PAD: usize = 896; // 32
+    /// commitment: the secret is the seat's released masked secret xor this.
+    pub const PAD: usize = 376; // 32
     /// The response buffer: an account the submitter created for the program (in the transaction
     /// of `Commit`, its rent the submitter's) of [`BUFFER_HEAD`] + [`BUFFER_LEN`] bytes, at
     /// `create_with_seed(submitter, buffer_seed(request), program)`, whose head `Commit` sets to
     /// this request's address; the records follow it.
-    pub const BUFFER: usize = 928; // 32
+    pub const BUFFER: usize = 408; // 32
+    /// Under [`DISCLOSE_FACT`], the digest of the fact the submitter posted
+    /// (`crate::fact::FactBody::digest`), which the seat's fact release must sign.
+    pub const FACT_DIGEST: usize = 440; // 32
+    pub const CREATED_SLOT: usize = 472; // u64
+    /// The last slot for a commitment.
+    pub const DEADLINE_SLOT: usize = 480; // u64
+    /// The slot the submitter was fixed: the claim, or the creation in [`MODE_SELF`].
+    pub const CLAIM_SLOT: usize = 488; // u64
+    pub const COMMIT_SLOT: usize = 496; // u64
+    /// Slots after the claim within which the commitment must land; past it with no commitment a
+    /// pool request reopens. In [`MODE_SELF`] the deadline less the creation slot.
+    pub const CLAIM_WINDOW: usize = 504; // u64
+    /// DREGG base units paid to the prover on [`FULFILLED`] or [`UNANSWERED`].
+    pub const PROVER_FEE: usize = 512; // u64
+    /// DREGG base units paid to the seat's owner when its release lands by [`release_end`].
+    pub const SEAT_FEE: usize = 520; // u64
+    /// DREGG base units a pool prover posts at claim (0 in [`MODE_SELF`]).
+    pub const BOND: usize = 528; // u64
+    pub const RESULT_SLOT: usize = 536; // u64
+    /// The server's `Date` header as unix seconds (0 without one), in [`FULFILLED`] and in
+    /// [`UNANSWERED`]: there, an authenticated "as of this date the server returned no such
+    /// value".
+    pub const RESULT_DATE: usize = 544; // u64
+    pub const N_RECORDS: usize = 552; // u32
+    /// The response buffer's declared length ([`BUFFER`]), set at `Commit`; zero before it and
+    /// once `CloseBuffer` returned its rent to the submitter.
+    pub const BUFFER_LEN: usize = 556; // u32
+    /// The outcome's code: 0 in [`FULFILLED`]; in [`UNANSWERED`] the code of the first query that
+    /// did not match ([`RESULT_QUERY`] says which); in [`NO_ANSWER`] / [`EXPIRED`] why.
+    pub const RESULT_CODE: usize = 560; // u32
+    /// Where the result rows of queries 1.. begin ([`result`]): `N_QUERIES - 1` rows of
+    /// [`RESULT_ROW_LEN`] bytes, a row's code at 0 (u32), its kind at 4, its length at 5, its
+    /// value at 8.
+    pub const RESULTS: usize = 564; // u32
+    /// Length of the template's bytes, stored at the account's end ([`template_bytes`]); 0 when
+    /// only the digest is stored ([`MODE_SELF`] may keep its template to itself).
+    pub const TEMPLATE_LEN: usize = 568; // u16
+    pub const URL_LEN: usize = 570; // u16
+    /// The request's POLICY, fixed at creation, returned by [`super::answer`], and the rule
+    /// [`policy_allows`] that the program applies at `Commit` and the seat at its hello: how the
+    /// request is sent ([`REQUEST_SHAPE`]) and what of the response is disclosed ([`DISCLOSURE`],
+    /// with [`FACT_POLICY`] for a fact). The statement names the request account, so it is bound to
+    /// this policy too; its `split` byte must be one the shape allows.
+    pub const REQUEST_SHAPE: usize = 572; // u8
+    pub const DISCLOSURE: usize = 573; // u8
+    /// Under [`DISCLOSE_FACT`]: 0 until the submitter posts its fact, then 1 + the output.
+    pub const FACT_POSTED: usize = 574; // u8
+    /// Query 0's result (queries 1.. are in the rows at [`RESULTS`]): its JSON type, or 0 for a
+    /// byte range, its length and its bytes; set when it matched, in [`FULFILLED`] and
+    /// [`UNANSWERED`] alike.
+    pub const RESULT_KIND: usize = 575; // u8
+    pub const RESULT_LEN: usize = 576; // u8
+    /// In [`UNANSWERED`], the first query that did not match.
+    pub const RESULT_QUERY: usize = 577; // u8
     /// Under [`DISCLOSE_FACT`], the predicate and its constant
     /// (`crate::fact::FactPolicy::to_bytes`); zero otherwise.
-    pub const FACT_POLICY: usize = 960; // 34
-    /// Under [`DISCLOSE_FACT`], the digest of the fact the submitter posted
-    /// (`crate::fact::FactBody::digest`), which a seat's fact release must sign.
-    pub const FACT_DIGEST: usize = 994; // 32
-    pub const HEAD_LEN: usize = 1032;
+    pub const FACT_POLICY: usize = 578; // 34
+    pub const RESULT_VALUE: usize = 612; // 128
+    pub const URL: usize = 740; // up to MAX_URL
+    pub const MAX_URL: usize = 244;
+    pub const HEAD_LEN: usize = 984;
     pub const FACT_POLICY_LEN: usize = 34;
 
     /// [`REQUEST_SHAPE`]: one request record made inside the computation (statement `split` 0).
@@ -323,7 +293,7 @@ pub mod request {
     pub const SHAPE_PROVER_TAIL: u8 = 2;
     /// [`DISCLOSURE`]: the response is decrypted on-chain and the queries' values extracted.
     pub const DISCLOSE_FULL: u8 = 0;
-    /// A fact: a predicate of one field, proved to the seats; no share is released and nothing is
+    /// A fact: a predicate of one field, proved to the seat; no secret is released and nothing is
     /// decrypted (`crate::fact`).
     pub const DISCLOSE_FACT: u8 = 1;
 
@@ -339,26 +309,26 @@ pub mod request {
     }
 
     /// The combinations that are implemented: a request's `shape` and `disclosure` with the
-    /// statement's `engine` (`crate::statement::ENGINE_*`), its number of seats and its number of
-    /// queries. The program refuses at `Commit`, and a seat at its hello, any other:
-    /// * joint, full disclosure: either engine, up to four seats;
-    /// * a proved tail: two parties under the asymmetric engine (the keystream is proved from the
-    ///   notary's garbled labels; an authenticated-engine version is designed, not built);
-    /// * a prover-held tail: either engine, up to four seats;
-    /// * a fact: joint, two parties under the asymmetric engine, one query.
+    /// statement's `engine` (`crate::statement::ENGINE_*`) and its number of queries; the session
+    /// is two-party (`crate::statement::Statement::check_chain_profile`). The program refuses at
+    /// `Commit`, and the seat at its hello, any other:
+    /// * joint, full disclosure: either engine;
+    /// * a proved tail: the asymmetric engine (the keystream is proved from the notary's garbled
+    ///   labels; an authenticated-engine version is designed, not built);
+    /// * a prover-held tail: either engine;
+    /// * a fact: joint, the asymmetric engine, one query.
     #[must_use]
-    pub const fn policy_allows(shape: u8, disclosure: u8, engine: u8, seats: u8, n_queries: u8) -> bool {
-        use crate::statement::{ENGINE_ASYMMETRIC_SHARED, ENGINE_AUTHENTICATED_SHARED, MAX_SEATS};
+    pub const fn policy_allows(shape: u8, disclosure: u8, engine: u8, n_queries: u8) -> bool {
+        use crate::statement::{ENGINE_ASYMMETRIC_SHARED, ENGINE_AUTHENTICATED_SHARED};
         let engine_ok = engine == ENGINE_AUTHENTICATED_SHARED || engine == ENGINE_ASYMMETRIC_SHARED;
-        let seats_ok = seats >= 1 && seats as u32 <= MAX_SEATS;
         let queries_ok = n_queries >= 1 && n_queries as usize <= MAX_QUERIES;
-        if !engine_ok || !seats_ok || !queries_ok {
+        if !engine_ok || !queries_ok {
             return false;
         }
         match (shape, disclosure) {
             (SHAPE_JOINT | SHAPE_PROVER_TAIL, DISCLOSE_FULL) => true,
-            (SHAPE_PROVED_TAIL, DISCLOSE_FULL) => seats == 1 && engine == ENGINE_ASYMMETRIC_SHARED,
-            (SHAPE_JOINT, DISCLOSE_FACT) => seats == 1 && engine == ENGINE_ASYMMETRIC_SHARED && n_queries == 1,
+            (SHAPE_PROVED_TAIL, DISCLOSE_FULL) => engine == ENGINE_ASYMMETRIC_SHARED,
+            (SHAPE_JOINT, DISCLOSE_FACT) => engine == ENGINE_ASYMMETRIC_SHARED && n_queries == 1,
             _ => false,
         }
     }
@@ -407,11 +377,9 @@ pub mod request {
 pub struct Answer<'a> {
     pub server_id: [u8; 32],
     pub template: [u8; 32],
-    /// The seat set whose seats released the secret, the threshold their statement named, and
-    /// the engine byte it ran under: a consumer checks them against what it trusts (a request's
-    /// creator chooses all three).
-    pub seat_set: [u8; 32],
-    pub threshold: u8,
+    /// The seat that released the secret and the engine byte the session ran under: a consumer
+    /// checks them against what it trusts (a request's creator chooses both).
+    pub seat: [u8; 32],
     pub engine: u8,
     /// Who created (and paid for) the request.
     pub requester: [u8; 32],
@@ -447,8 +415,7 @@ pub fn answer(data: &[u8]) -> Option<Answer<'_>> {
     Some(Answer {
         server_id: arr(data, SERVER_ID)?,
         template: arr(data, TEMPLATE)?,
-        seat_set: arr(data, SEAT_SET)?,
-        threshold: *data.get(THRESHOLD)?,
+        seat: arr(data, SEAT)?,
         engine: *data.get(ENGINE)?,
         requester: arr(data, REQUESTER)?,
         shape: *data.get(REQUEST_SHAPE)?,

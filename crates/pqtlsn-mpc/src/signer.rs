@@ -558,15 +558,8 @@ mod tests {
         let now = unix_now();
         let m1 = message(1, &statement("a.test", now, 6));
         let d1 = crate::quorum::statement_digest(&m1).unwrap();
-        let rel = SeatRelease {
-            program_id: [0x50; 32],
-            request: [0; 32],
-            statement_digest: d1,
-            resp_commit: [0x77; 32],
-            n_records: 3,
-            seat: 0,
-            share: [0x33; 32],
-        };
+        let rel =
+            SeatRelease { program_id: [0x50; 32], request: [0; 32], statement_digest: d1, resp_commit: [0x77; 32], n_records: 3, masked: [0x33; 32] };
         let left = signer.jorts.as_ref().unwrap().0.remaining();
         assert!(remote.release_jorts(&m1, &rel).is_err(), "nothing committed on-chain yet (sol-review F8f)");
         assert!(chain.post_commitment(&[0; 32], &[2; 32], &d1, &[0x77; 32], 3, &[0; 32]));
@@ -582,7 +575,7 @@ mod tests {
         assert_eq!(pqtlsn_sol_wire::jorts::verify(&pqtlsn_crypto::keccak::Keccak256, &pk, &digest, sig.as_slice().try_into().unwrap()), Some(0));
         // The same release again (a retry): the journaled signature; another share: refused.
         assert_eq!(remote.release_jorts(&m1, &rel).unwrap(), sig);
-        assert!(remote.release_jorts(&m1, &SeatRelease { share: [0x34; 32], ..rel }).is_err(), "a second release for one request account");
+        assert!(remote.release_jorts(&m1, &SeatRelease { masked: [0x34; 32], ..rel }).is_err(), "a second release for one request account");
         // A signer without a Jorts key: the serving process sees none and signs none.
         let plain = Signer::new(mldsa::SigningKey::from_seed(&[3; 32]), SignerPolicy::default(), None).unwrap();
         assert!(plain.decide_jorts(&[&rel.to_bytes()[..], &m1].concat()).is_err());
@@ -608,15 +601,8 @@ mod tests {
         let signer = Signer::new(mldsa::SigningKey::from_seed(&[3; 32]), SignerPolicy::default(), None).unwrap().with_jorts(seat, chain.clone());
         let late = message(1, &statement("a.test", unix_now() - 310, 6));
         let dl = crate::quorum::statement_digest(&late).unwrap();
-        let rel = SeatRelease {
-            program_id: [0x50; 32],
-            request: [0; 32],
-            statement_digest: dl,
-            resp_commit: [0x77; 32],
-            n_records: 3,
-            seat: 0,
-            share: [0x33; 32],
-        };
+        let rel =
+            SeatRelease { program_id: [0x50; 32], request: [0; 32], statement_digest: dl, resp_commit: [0x77; 32], n_records: 3, masked: [0x33; 32] };
         assert!(chain.post_commitment(&[0; 32], &[2; 32], &dl, &[0x77; 32], 3, &[0; 32]));
         assert!(signer.decide(&late, STATEMENT_CONTEXT).is_err(), "the clock still governs a statement signature");
         let req = [&rel.to_bytes()[..], &late].concat();

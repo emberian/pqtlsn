@@ -111,8 +111,6 @@ pub struct Context {
     pub submitter: [u8; 32],
     pub server_id: [u8; 32],
     pub template: [u8; 32],
-    pub seats: u8,
-    pub threshold: u8,
     pub time_unix: u64,
 }
 
@@ -132,8 +130,8 @@ pub fn session(ctx: &Context, sats: [u8; 32], sid: [u8; 32], records: Vec<Vec<u8
         engine: ENGINE_AUTHENTICATED_SHARED,
         binding: 0,
         split: 0,
-        seats: ctx.seats,
-        threshold: ctx.threshold,
+        seats: 1,
+        threshold: 1,
         release: Release::ChainOrdered,
         time_unix: ctx.time_unix,
         server_id: ctx.server_id,
@@ -151,16 +149,11 @@ pub fn session(ctx: &Context, sats: [u8; 32], sid: [u8; 32], records: Vec<Vec<u8
 }
 
 impl Session {
-    /// The seats' Shamir shares of `secret xor pad` for `n` seats, any `t` reconstructing
-    /// (GF(2^8), bytewise, seat `k` at `k + 1`, as the application stage deals them); the
-    /// coefficients are a function of the secret, so a test's shares are stable.
-    pub fn shares(&self, n: usize, t: usize) -> Vec<[u8; 32]> {
-        use pqtlsn_sol_wire::Keccak;
-        let coeffs: Vec<[u8; 32]> = (1..t).map(|j| Keccak256.hashv(&[b"canned/coeff", &self.sats, &[j as u8]])).collect();
-        let mut padded = self.sats;
-        padded.iter_mut().zip(&self.pad).for_each(|(s, p)| *s ^= p);
-        let mut out = vec![[0u8; 32]; n];
-        pqtlsn_sol_wire::release::share(&padded, &coeffs, &mut out);
-        out
+    /// The seat's masked secret, `secret xor pad`, as the application stage gives it to the seat.
+    #[must_use]
+    pub fn masked(&self) -> [u8; 32] {
+        let mut m = self.sats;
+        m.iter_mut().zip(&self.pad).for_each(|(s, p)| *s ^= p);
+        m
     }
 }

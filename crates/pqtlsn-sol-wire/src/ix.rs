@@ -11,28 +11,30 @@ use crate::statement::STATEMENT_LEN;
 // Tags 0, 1, 2 and 21 (a configuration and server pins) are retired: fees are amounts each request
 // sets, and the program computes the server's id from the name and key the request names. Tags 5,
 // 14, 15, 18, 20 and 22 (stake, slashing, the logs of rotated-out keys) are retired: a seat holds
-// no stake, and a Jorts leaf is kept from a second signature by the seat's journal and the seat
-// set's leaf bitmap. Tag 3 (a seat set at an address of the creator's choosing) is retired: a set's
-// address is now its contents' digest.
+// no stake, and a Jorts leaf is kept from a second signature by the seat's journal and its
+// account's leaf bitmap. Tags 3 and 27 (seat sets) are retired: a session on the chain path has one
+// seat, and a seat is its own account (tags 31 to 35). Tags 4, 9, 10, 16, 17 and 19 (a seat's
+// rotation, release and expiry naming its index in a set, the reconstruction from `t` shares, fees
+// held in a set's vault, closing a set) are retired with them.
 
-/// `[creator s w, seat_set w, vault w, mint, token_program, system]`
-/// `genesis (32), t u8, n u8, n x (owner (32), pk_seed (20), pk_root (20), expiry_slot u64)`: the
-/// set at the PDA of [`crate::account::seats::digest`] of the creator and these bytes.
-pub const CREATE_SEAT_SET: u8 = 27;
-/// `[seat_set w]` `seat u8, new_pk_seed (20), new_pk_root (20), new_expiry_slot u64, sig (868)`;
-/// anyone posts it, the signature is by the seat's current (unexpired) key, with a leaf that
-/// signed no release, over [`Rotation::digest`].
-pub const ROTATE_SEAT_ROOT: u8 = 4;
-/// `[payer s w, requester s, request w, escrow w, seat_set w, requester_token w, mint,
+/// `[owner s w, seat w, system]` `genesis (32), pk_seed (20), pk_root (20), expiry_slot u64`
+/// ([`crate::account::seat::CREATE_LEN`] bytes): the owner creates its seat at the PDA of
+/// [`crate::account::seat::digest`] of its key and these bytes, paying the rent.
+pub const CREATE_SEAT: u8 = 31;
+/// `[seat w]` `new_pk_seed (20), new_pk_root (20), new_expiry_slot u64, sig (868)`; anyone posts
+/// it, the signature is by the seat's current (unexpired) key, with a leaf that signed no release,
+/// over [`Rotation::digest`].
+pub const ROTATE_SEAT_ROOT: u8 = 32;
+/// `[payer s w, requester s, request w, escrow w, seat w, requester_token w, mint,
 /// token_program, system]` with [`CreateRequest`] data: the fields in order, the server name, template
 /// bytes and url each after its length, then the queries (1 to `MAX_QUERIES` of `QUERY_SIZE` bytes). The payer pays the rent of the request and
-/// its escrow and gets it back at [`CLOSE_REQUEST`]; the requester escrows the prover fee and a
-/// seat fee for every seat of the set. (Tag 6, a request without its policy fields, is retired.)
+/// its escrow and gets it back at [`CLOSE_REQUEST`]; the requester escrows the prover fee and the
+/// seat fee. (Tag 6, a request without its policy fields, is retired.)
 pub const CREATE_REQUEST: u8 = 30;
 /// `[prover s, request w, prover_token w, escrow w, mint, token_program]`: posts the bond, becomes
 /// the submitter. Only an open request ([`crate::account::request::MODE_POOL`]).
 pub const CLAIM: u8 = 7;
-/// `[submitter s, request w, seat_set, buffer w]` `statement (STATEMENT_LEN), buffer_len u32, pad
+/// `[submitter s, request w, seat, buffer w]` `statement (STATEMENT_LEN), buffer_len u32, pad
 /// (32), salt (32)`: the statement and the pad, and the response buffer
 /// ([`crate::account::request::BUFFER`]): an account of the program, created by the submitter in
 /// the same transaction (`buffer_len` (at most [`crate::account::request::MAX_BUFFER`]) plus
@@ -40,37 +42,29 @@ pub const CLAIM: u8 = 7;
 /// Within the claim window, once per request under either engine. The commitment is fixed by
 /// [`SEAL`].
 pub const COMMIT: u8 = 8;
-/// `[payer s, request w, seat_set w]` `seat u8, share (32), sig (868)`: seat `seat` releases its
-/// share, signed over [`crate::release::SeatRelease::digest`] of the stored commitment. Until
-/// [`crate::account::request::release_end`] and settlement, by the seat (the payer is anyone; the
-/// signature is the seat's). When `t` releases are on-chain the lowest `t` are tried at once;
-/// [`RECONSTRUCT`] tries any other `t`. After the secret is reconstructed a release is still taken,
-/// checked against the polynomial, and marked wrong if it is off it.
-pub const RELEASE: u8 = 9;
-/// `[payer s, request w]` `seats u32`: reconstruct the secret from exactly `t` released shares,
-/// bit `k` naming seat `k`; anyone, for when a released share is wrong.
-pub const RECONSTRUCT: u8 = 10;
+/// `[payer s, request w, seat w]` `masked (32), sig (868)`: the seat releases its masked secret
+/// (`SATS_0 xor pad`), signed over [`crate::release::SeatRelease::digest`] of the stored
+/// commitment, once, until [`crate::account::request::release_end`]; the payer is anyone, the
+/// signature is the seat's. Taken only if the masked secret xor the posted pad is the secret the
+/// statement commits to: the request is then released.
+pub const RELEASE: u8 = 33;
 // Tag 11 (the Merkle-proved stream) is retired: the response is opened from the sealed buffer.
-/// `[request w, escrow w, seat_set w, vault w, prover_token w, requester_token w, mint,
+/// `[request w, escrow w, seat w, prover_token w, requester_token w, seat_owner_token w, mint,
 /// token_program]`: pays out the outcome (see [`crate::account::request`]) once nothing can change
 /// it, or reopens a pool request whose claim lapsed unsealed before the deadline (the bond back to
-/// the prover; a buffer it began is an orphan, see [`CLOSE_BUFFER`]). A concluded request settles after its release window, or at once when every
-/// seat has released.
+/// the prover; a buffer it began is an orphan, see [`CLOSE_BUFFER`]). The seat fee goes to a token
+/// account of the seat's owner. A concluded request settles at once.
 pub const SETTLE: u8 = 12;
 /// `[requester s, request w, escrow w, requester_token w, mint, token_program, payer w]`: after
 /// settlement, by the requester (a consumer program by CPI); whatever the escrow still holds goes
 /// to `requester_token`, the rent of both accounts to `payer`, the account that paid it.
 pub const CLOSE_REQUEST: u8 = 13;
-/// `[owner s, seat_set w, owner_token w, vault w, mint, token_program]` `seat u8, amount u64`: from
-/// the seat's earned fees.
-pub const WITHDRAW_EARNED: u8 = 16;
-/// `[owner s, seat_set w]` `seat u8`: the seat's owner ends the seat's key now.
-pub const EXPIRE_SEAT: u8 = 17;
-/// `[creator s w, seat_set w, vault w, creator_token w, mint, token_program]`: the creator closes
-/// a seat set nothing refers to (see [`crate::account::seats`]); what the vault still holds goes
-/// to `creator_token`, the vault's rent and the set's (less [`crate::account::seats::CLOSED_LEN`]
-/// bytes' worth, the tombstone left at the address) to the creator.
-pub const CLOSE_SEAT_SET: u8 = 19;
+/// `[owner s, seat w]`: the seat's owner ends the seat's key now.
+pub const EXPIRE_SEAT: u8 = 34;
+/// `[owner s w, seat w]`: the owner closes a seat no unsettled request names (see
+/// [`crate::account::seat`]); its rent, less [`crate::account::seat::CLOSED_LEN`] bytes' worth
+/// (the tombstone left at the address), to the owner.
+pub const CLOSE_SEAT: u8 = 35;
 
 /// `[submitter s, request, buffer w]` `offset u32, bytes`: the submitter writes `bytes` into the
 /// buffer at `offset`, in any order and in parallel, until [`SEAL`].
@@ -91,15 +85,13 @@ pub const OPEN: u8 = 25;
 pub const CLOSE_BUFFER: u8 = 26;
 
 /// Domain of [`Rotation::digest`].
-pub const ROTATION_DOMAIN: &[u8] = b"sol-pqtlsn/rotate/v2";
+pub const ROTATION_DOMAIN: &[u8] = b"sol-pqtlsn/rotate/v3";
 
-/// A seat's root rotation: which seat of which set, at which epoch of its key, to which new key
-/// and expiry.
+/// A seat's root rotation: which seat, at which epoch of its key, to which new key and expiry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rotation {
     pub program_id: [u8; 32],
-    pub seat_set: [u8; 32],
-    pub seat: u8,
+    pub seat: [u8; 32],
     pub epoch: u32,
     pub new_pk_seed: [u8; 20],
     pub new_pk_root: [u8; 20],
@@ -107,15 +99,14 @@ pub struct Rotation {
 }
 
 impl Rotation {
-    /// What the seat's current key signs: `Keccak-256(domain || program_id || seat_set || seat ||
-    /// epoch (4, LE) || new_pk_seed || new_pk_root || new_expiry (8, LE))`.
+    /// What the seat's current key signs: `Keccak-256(domain || program_id || seat || epoch (4,
+    /// LE) || new_pk_seed || new_pk_root || new_expiry (8, LE))`.
     #[must_use]
     pub fn digest<H: crate::Keccak>(&self, h: &H) -> [u8; 32] {
         h.hashv(&[
             ROTATION_DOMAIN,
             &self.program_id,
-            &self.seat_set,
-            &[self.seat],
+            &self.seat,
             &self.epoch.to_le_bytes(),
             &self.new_pk_seed,
             &self.new_pk_root,
@@ -286,23 +277,15 @@ pub fn write(out: &mut [u8], offset: u32, bytes: &[u8]) -> Option<usize> {
     Some(at)
 }
 
-/// [`RELEASE`] data: `1 + 1 + 32 + 868` bytes.
-pub const RELEASE_LEN: usize = 2 + crate::release::SHARE_LEN + EV80_SIG_LEN;
+/// [`RELEASE`] data: `1 + 32 + 868` bytes.
+pub const RELEASE_LEN: usize = 1 + crate::release::MASKED_LEN + EV80_SIG_LEN;
 
 #[must_use]
-pub fn release(out: &mut [u8], seat: u8, share: &[u8; crate::release::SHARE_LEN], sig: &[u8; EV80_SIG_LEN]) -> Option<usize> {
+pub fn release(out: &mut [u8], masked: &[u8; crate::release::MASKED_LEN], sig: &[u8; EV80_SIG_LEN]) -> Option<usize> {
     let mut at = 0;
-    put(out, &mut at, &[RELEASE, seat])?;
-    put(out, &mut at, share)?;
+    put(out, &mut at, &[RELEASE])?;
+    put(out, &mut at, masked)?;
     put(out, &mut at, sig)?;
-    Some(at)
-}
-
-#[must_use]
-pub fn reconstruct(out: &mut [u8], seats: u32) -> Option<usize> {
-    let mut at = 0;
-    put(out, &mut at, &[RECONSTRUCT])?;
-    put(out, &mut at, &seats.to_le_bytes())?;
     Some(at)
 }
 

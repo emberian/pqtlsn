@@ -49,9 +49,11 @@ fn rs(a: Address) -> AccountMeta {
     AccountMeta::new_readonly(a, true)
 }
 
-/// The seats as `CreateSeatSet` carries them, [`seats::ROW_LEN`] bytes each.
-pub fn seat_rows(set: &[(Address, [u8; 40], u64)]) -> Vec<u8> {
-    set.iter().flat_map(|(owner, pk, expiry)| [owner.as_ref(), pk, &expiry.to_le_bytes()].concat()).collect()
+/// What `CreateSeat` carries after the tag ([`seat::CREATE_LEN`] bytes): the genesis, the first
+/// key and its expiry.
+#[must_use]
+pub fn seat_created(genesis: &[u8; 32], pk: &[u8; 40], expiry: u64) -> Vec<u8> {
+    [&genesis[..], pk, &expiry.to_le_bytes()].concat()
 }
 
 /// The program's PDAs.
@@ -61,13 +63,10 @@ pub struct Pdas {
 }
 
 impl Pdas {
-    /// The set `create_seat_set` with these arguments makes: its address is the digest of them.
-    pub fn seat_set(&self, creator: &Address, genesis: &[u8; 32], t: u8, seats: &[(Address, [u8; 40], u64)]) -> Address {
-        let digest = seats::digest(&Keccak256, creator.as_array(), genesis, t, &seat_rows(seats)).expect("at most four seats");
-        Address::find_program_address(&[SEATS_SEED, &digest], &self.program).0
-    }
-    pub fn vault(&self, seat_set: &Address) -> Address {
-        Address::find_program_address(&[VAULT_SEED, seat_set.as_ref()], &self.program).0
+    /// The seat `create_seat` with these arguments makes: its address is the digest of them.
+    pub fn seat(&self, owner: &Address, genesis: &[u8; 32], pk: &[u8; 40], expiry: u64) -> Address {
+        let digest = seat::digest(&Keccak256, owner.as_array(), &seat_created(genesis, pk, expiry)).expect("CREATE_LEN bytes");
+        Address::find_program_address(&[SEAT_SEED, &digest], &self.program).0
     }
     pub fn request(&self, requester: &Address, nonce: u64) -> Address {
         Address::find_program_address(&[REQUEST_SEED, requester.as_ref(), &nonce.to_le_bytes()], &self.program).0
@@ -103,46 +102,39 @@ impl Ix {
         Instruction { program_id: self.pdas.program, accounts, data }
     }
 
-    /// What the vault still holds goes to `creator_token`; the rent to the creator.
-    pub fn close_seat_set(&self, creator: Address, set: Address, creator_token: Address) -> Instruction {
-        self.ix(vec![ws(creator), w(set), w(self.pdas.vault(&set)), w(creator_token), r(dregg_mint()), r(token_2022())], vec![ix::CLOSE_SEAT_SET])
+    /// The owner closes its seat (no unsettled request names it); the rent, less the tombstone's,
+    /// to the owner.
+    pub fn close_seat(&self, owner: Address, seat: Address) -> Instruction {
+        self.ix(vec![ws(owner), w(seat)], vec![ix::CLOSE_SEAT])
     }
 
-    /// `seats`: `(owner, pk_seed || pk_root, expiry_slot)`. The set is at
-    /// [`Pdas::seat_set`] of the same arguments.
-    pub fn create_seat_set(&self, creator: Address, genesis: &[u8; 32], t: u8, seats: &[(Address, [u8; 40], u64)]) -> Instruction {
-        let set = self.pdas.seat_set(&creator, genesis, t, seats);
-        let mut d = vec![ix::CREATE_SEAT_SET];
-        d.extend(genesis);
-        d.push(t);
-        d.push(seats.len() as u8);
-        d.extend(seat_rows(seats));
-        self.ix(vec![ws(creator), w(set), w(self.pdas.vault(&set)), r(dregg_mint()), r(token_2022()), r(SYSTEM)], d)
+    /// The owner creates its seat with its first Jorts key `pk` (`pk_seed || pk_root`), which
+    /// may attest until `expiry`. The seat is at [`Pdas::seat`] of the same arguments.
+    pub fn create_seat(&self, owner: Address, genesis: &[u8; 32], pk: &[u8; 40], expiry: u64) -> Instruction {
+        let seat = self.pdas.seat(&owner, genesis, pk, expiry);
+        let mut d = vec![ix::CREATE_SEAT];
+        d.extend(seat_created(genesis, pk, expiry));
+        self.ix(vec![ws(owner), w(seat), r(SYSTEM)], d)
     }
 
     /// Anyone posts it; the signature is by the seat's current key over the rotation at the
-    /// seat's current epoch (as the seat set holds it).
-    pub fn rotate_seat_root(&self, set: Address, seat: u8, new_pk: &[u8; 40], new_expiry: u64, sig: &[u8]) -> Instruction {
-        let mut d = vec![ix::ROTATE_SEAT_ROOT, seat];
+    /// seat's current epoch (as the seat holds it).
+    pub fn rotate_seat_root(&self, seat: Address, new_pk: &[u8; 40], new_expiry: u64, sig: &[u8]) -> Instruction {
+        let mut d = vec![ix::ROTATE_SEAT_ROOT];
         d.extend(new_pk);
         d.extend(new_expiry.to_le_bytes());
         d.extend(sig);
-        self.ix(vec![w(set)], d)
+        self.ix(vec![w(seat)], d)
     }
 
-    pub fn expire_seat(&self, authority: Address, set: Address, seat: u8) -> Instruction {
-        self.ix(vec![rs(authority), w(set)], vec![ix::EXPIRE_SEAT, seat])
-    }
-
-    pub fn withdraw_earned(&self, owner: Address, set: Address, owner_token: Address, seat: u8, amount: u64) -> Instruction {
-        let mut d = vec![ix::WITHDRAW_EARNED, seat];
-        d.extend(amount.to_le_bytes());
-        self.ix(vec![rs(owner), w(set), w(owner_token), w(self.pdas.vault(&set)), r(dregg_mint()), r(token_2022())], d)
+    /// The seat's owner ends its key now.
+    pub fn expire_seat(&self, owner: Address, seat: Address) -> Instruction {
+        self.ix(vec![rs(owner), w(seat)], vec![ix::EXPIRE_SEAT])
     }
 
     /// `requester` signs and escrows the fees; `payer` pays the rent of the request and its escrow.
     /// The request's address follows from `requester` and `c.nonce`.
-    pub fn create_request(&self, payer: Address, requester: Address, requester_token: Address, set: Address, c: &ix::CreateRequest) -> Instruction {
+    pub fn create_request(&self, payer: Address, requester: Address, requester_token: Address, seat: Address, c: &ix::CreateRequest) -> Instruction {
         let req = self.pdas.request(&requester, c.nonce);
         let mut d = vec![0u8; c.len()];
         let n = c.encode(&mut d).expect("sized by len");
@@ -153,7 +145,7 @@ impl Ix {
                 rs(requester),
                 w(req),
                 w(self.pdas.escrow(&req)),
-                w(set),
+                w(seat),
                 w(requester_token),
                 r(dregg_mint()),
                 r(token_2022()),
@@ -174,7 +166,7 @@ impl Ix {
         &self,
         submitter: Address,
         req: Address,
-        set: Address,
+        seat: Address,
         statement: &[u8; pqtlsn_sol_wire::statement::STATEMENT_LEN],
         buffer_len: u32,
         pad: &[u8; 32],
@@ -183,7 +175,7 @@ impl Ix {
         let mut d = vec![0u8; ix::COMMIT_LEN];
         let n = ix::commit(&mut d, statement, buffer_len, pad, salt).expect("buffer is COMMIT_LEN");
         d.truncate(n);
-        self.ix(vec![rs(submitter), w(req), r(set), w(self.pdas.buffer(&submitter, &req))], d)
+        self.ix(vec![rs(submitter), w(req), r(seat), w(self.pdas.buffer(&submitter, &req))], d)
     }
 
     /// The system program's `CreateAccountWithSeed` of `req`'s buffer by `submitter` (base and
@@ -233,13 +225,14 @@ impl Ix {
         self.ix(vec![w(req), w(buffer), w(to)], vec![ix::CLOSE_BUFFER])
     }
 
-    /// Seat `seat` releases `share` with its Jorts signature over the request's stored commitment
-    /// ([`pqtlsn_sol_wire::release::SeatRelease::digest`]); `payer` is anyone.
-    pub fn release(&self, payer: Address, req: Address, set: Address, seat: u8, share: &[u8; 32], sig: &[u8; 868]) -> Instruction {
+    /// The seat releases its masked secret (`SATS_0 xor pad`) with its Jorts signature over the
+    /// request's stored commitment ([`pqtlsn_sol_wire::release::SeatRelease::digest`]); `payer` is
+    /// anyone.
+    pub fn release(&self, payer: Address, req: Address, seat: Address, masked: &[u8; 32], sig: &[u8; 868]) -> Instruction {
         let mut d = vec![0u8; ix::RELEASE_LEN];
-        let n = ix::release(&mut d, seat, share, sig).expect("buffer is RELEASE_LEN");
+        let n = ix::release(&mut d, masked, sig).expect("buffer is RELEASE_LEN");
         d.truncate(n);
-        self.ix(vec![rs(payer), w(req), w(set)], d)
+        self.ix(vec![rs(payer), w(req), w(seat)], d)
     }
 
     /// The submitter's `PostFact` (`pqtlsn_sol_wire::fact::POST_FACT`): the output it claims.
@@ -247,33 +240,18 @@ impl Ix {
         self.ix(vec![rs(submitter), w(req)], vec![pqtlsn_sol_wire::fact::POST_FACT, output])
     }
 
-    /// Seat `seat`'s `FactRelease`: its Everyday80 signature over
+    /// The seat's `FactRelease`: its Everyday80 signature over
     /// `pqtlsn_sol_wire::fact::FactRelease::digest` with the posted fact's digest.
-    pub fn fact_release(&self, payer: Address, req: Address, set: Address, seat: u8, sig: &[u8; 868]) -> Instruction {
-        let mut d = vec![pqtlsn_sol_wire::fact::FACT_RELEASE, seat];
+    pub fn fact_release(&self, payer: Address, req: Address, seat: Address, sig: &[u8; 868]) -> Instruction {
+        let mut d = vec![pqtlsn_sol_wire::fact::FACT_RELEASE];
         d.extend_from_slice(sig);
-        self.ix(vec![rs(payer), w(req), w(set)], d)
+        self.ix(vec![rs(payer), w(req), w(seat)], d)
     }
 
-    pub fn reconstruct(&self, payer: Address, req: Address, seats: u32) -> Instruction {
-        let mut d = vec![0u8; 5];
-        let n = ix::reconstruct(&mut d, seats).expect("5 bytes");
-        d.truncate(n);
-        self.ix(vec![rs(payer), w(req)], d)
-    }
-
-    pub fn settle(&self, req: Address, set: Address, prover_token: Address, requester_token: Address) -> Instruction {
+    /// The seat fee, when paid, goes to `owner_token`, a token account of the seat's owner.
+    pub fn settle(&self, req: Address, seat: Address, prover_token: Address, requester_token: Address, owner_token: Address) -> Instruction {
         self.ix(
-            vec![
-                w(req),
-                w(self.pdas.escrow(&req)),
-                w(set),
-                w(self.pdas.vault(&set)),
-                w(prover_token),
-                w(requester_token),
-                r(dregg_mint()),
-                r(token_2022()),
-            ],
+            vec![w(req), w(self.pdas.escrow(&req)), w(seat), w(prover_token), w(requester_token), w(owner_token), r(dregg_mint()), r(token_2022())],
             vec![ix::SETTLE],
         )
     }
@@ -286,40 +264,6 @@ impl Ix {
             vec![ix::CLOSE_REQUEST],
         )
     }
-}
-
-/// For a request still committed with at least `t` shares released (a wrong one among the lowest
-/// `t` the program tried): a set of exactly `t` released seats whose shares, xor the pad posted at
-/// commit, give the committed secret, for `Reconstruct` (sol-review-3 M3). `None` if no set does or
-/// the account is not a committed request.
-#[must_use]
-pub fn reconstructing_subset(data: &[u8]) -> Option<u32> {
-    use pqtlsn_sol_wire::release::{reconstruct, SHARE_LEN};
-    use request as rq;
-    let shares = pqtlsn_sol_program::tail::shares(pqtlsn_sol_program::tail::n_queries(data)?);
-    if data.len() < shares + seats::MAX * SHARE_LEN || data[rq::STATE] != rq::COMMITTED {
-        return None;
-    }
-    let u32_at = |i: usize| u32::from_le_bytes(data[i..i + 4].try_into().unwrap());
-    let released = u32_at(rq::RELEASED_SEATS) & ((1u32 << seats::MAX) - 1);
-    let t = u32::from(data[rq::THRESHOLD]);
-    let pad: [u8; 32] = data[rq::PAD..rq::PAD + 32].try_into().unwrap();
-    let committed: [u8; 32] = data[rq::SATS_COMMIT..rq::SATS_COMMIT + 32].try_into().unwrap();
-    let share = |k: usize| -> [u8; SHARE_LEN] { data[shares + k * SHARE_LEN..][..SHARE_LEN].try_into().unwrap() };
-    let mut sub = released;
-    while sub != 0 {
-        if sub.count_ones() == t {
-            let pts: Vec<(u8, [u8; SHARE_LEN])> = (0..seats::MAX).filter(|k| sub & (1 << k) != 0).map(|k| (k as u8, share(k))).collect();
-            if let Some(mut s) = reconstruct(&pts) {
-                s.iter_mut().zip(&pad).for_each(|(a, p)| *a ^= p);
-                if pqtlsn_sol_wire::digest::sats_commitment(&pqtlsn_crypto::keccak::Keccak256, &s) == committed {
-                    return Some(sub);
-                }
-            }
-        }
-        sub = (sub - 1) & released;
-    }
-    None
 }
 
 /// Buffer bytes per legacy write transaction: 1,232 B less the payer's signature, the five keys

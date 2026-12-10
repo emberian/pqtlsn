@@ -14,8 +14,8 @@ use pinocchio::{
 use pinocchio_system::instructions::{Allocate, Assign, CreateAccount, Transfer};
 use pqtlsn_sbf_crypto::hkdf::Sha256 as _;
 use pqtlsn_sol_extract::{Extractor, Query};
-use pqtlsn_sol_wire::account::{request as rq, seats as st, *};
-use pqtlsn_sol_wire::release::{self, SeatRelease, SHARE_LEN};
+use pqtlsn_sol_wire::account::{request as rq, seat as st, *};
+use pqtlsn_sol_wire::release::{self, SeatRelease, MASKED_LEN};
 use pqtlsn_sol_wire::statement::{Release, Statement, ENGINE_ASYMMETRIC_SHARED, ENGINE_AUTHENTICATED_SHARED, STATEMENT_LEN};
 use pqtlsn_sol_wire::{digest, ix, jorts, Keccak};
 
@@ -34,8 +34,9 @@ pub mod err {
     pub const ENGINE: u32 = 4;
     pub const SIGNATURE: u32 = 5;
     pub const LEAF_USED: u32 = 6;
-    pub const ALREADY_RELEASED: u32 = 7;
-    pub const QUORUM: u32 = 8;
+    // 7 retired (a second release by a seat: the release concludes the request).
+    // 8 retired (a reconstruction naming other than `t` shares).
+    /// The seat's masked secret, xor the posted pad, is not the secret the statement commits to.
     pub const SATS: u32 = 9;
     /// `Open` past the conclusion, or over records `Seal` would not have taken (unreachable for a
     /// sealed buffer: see `open::OpenState::open`).
@@ -43,16 +44,15 @@ pub mod err {
     pub const QUERY: u32 = 12;
     pub const TOO_EARLY: u32 = 13;
     pub const STALE: u32 = 14;
-    // 15 retired (slashing).
-    pub const FUNDS: u32 = 16;
+    // 15 retired (slashing). 16 retired (a withdrawal above a seat's earned fees).
     // 17 retired (a configuration).
     pub const WINDOW: u32 = 18;
     pub const SEAT_EXPIRED: u32 = 19;
     // 20 retired (the statement's slot, design D7).
     /// The pad and salt posted at `Commit` do not open the statement's pad commitment.
     pub const PAD: u32 = 21;
-    /// The account to close is still referred to (a seat set with unsettled requests, or fees
-    /// owed to a seat in its vault).
+    /// The account to close is still referred to (a seat with unsettled requests, a request whose
+    /// buffer is open).
     pub const IN_USE: u32 = 22;
     /// The template's bytes do not hash to the template digest the request names.
     pub const TEMPLATE: u32 = 23;
@@ -64,7 +64,7 @@ pub mod err {
     pub const BUFFER: u32 = 25;
     /// The request's policy (`account::request::REQUEST_SHAPE`, `DISCLOSURE`, `FACT_POLICY`): one
     /// this program does not know at creation, or at `Commit` a statement whose split, engine,
-    /// seats or queries the policy does not allow (`account::request::policy_allows`); or a share
+    /// or queries the policy does not allow (`account::request::policy_allows`); or a secret
     /// released for a request that discloses only a fact.
     pub const POLICY: u32 = 26;
 }
@@ -187,22 +187,20 @@ fn create_pda(id: &Address, payer: &AccountView, target: &AccountView, seeds: &[
 pub fn process(id: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
     let (&op, d) = data.split_first().ok_or(BAD)?;
     match op {
-        ix::CREATE_SEAT_SET => create_seat_set(id, accounts, d),
+        ix::CREATE_SEAT => create_seat(id, accounts, d),
         ix::ROTATE_SEAT_ROOT => rotate_seat_root(id, accounts, d),
         ix::CREATE_REQUEST => create_request(id, accounts, d),
         ix::CLAIM => claim(id, accounts, d),
         ix::COMMIT => commit(id, accounts, d),
         ix::RELEASE => release(id, accounts, d),
-        ix::RECONSTRUCT => reconstruct(id, accounts, d),
         ix::WRITE => write(id, accounts, d),
         ix::SEAL => seal(id, accounts, d),
         ix::OPEN => open(id, accounts, d),
         ix::CLOSE_BUFFER => close_buffer(id, accounts, d),
         ix::SETTLE => settle(id, accounts, d),
         ix::CLOSE_REQUEST => close_request(id, accounts, d),
-        ix::WITHDRAW_EARNED => withdraw_earned(id, accounts, d),
         ix::EXPIRE_SEAT => expire_seat(id, accounts, d),
-        ix::CLOSE_SEAT_SET => close_seat_set(id, accounts, d),
+        ix::CLOSE_SEAT => close_seat(id, accounts, d),
         pqtlsn_sol_wire::fact::POST_FACT => fact::post_fact(id, accounts, d),
         pqtlsn_sol_wire::fact::FACT_RELEASE => fact::fact_release(id, accounts, d),
         _ => Err(BAD),
@@ -210,7 +208,7 @@ pub fn process(id: &Address, accounts: &mut [AccountView], data: &[u8]) -> Progr
 }
 
 // ---------------------------------------------------------------------------------------------
-// Seat sets.
+// Seats.
 
 /// Move all of `from`'s lamports to `to` and close `from` (an account this program owns).
 fn close_into(from: &mut AccountView, to: &mut AccountView) -> ProgramResult {
@@ -227,192 +225,110 @@ fn count(d: &mut [u8], at: usize, up: bool) -> ProgramResult {
     wr(d, at, &v.to_le_bytes())
 }
 
-fn create_seat_set(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
-    let [creator, set, vault, mint, token, _system] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
-    let genesis: [u8; 32] = ix_arr(d, 0)?;
-    let t = *d.get(32).ok_or(BAD)?;
-    let n = *d.get(33).ok_or(BAD)?;
-    if n == 0 || usize::from(n) > st::MAX || t == 0 || t > n || d.len() != 34 + st::ROW_LEN * usize::from(n) {
+/// The owner creates its seat. The address is the digest of the owner and everything the seat is
+/// created with: a seat closed and made again with another key lands elsewhere, and a closed
+/// seat's tombstone keeps even the same contents from coming back.
+fn create_seat(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
+    let [owner, seat, _system] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
+    signer(owner)?;
+    let digest = st::digest(&SolKeccak, owner.address().as_array(), d).ok_or(BAD)?;
+    let expiry = u64::from_le_bytes(ix_arr(d, 72)?);
+    let (slot, _) = chain::clock()?;
+    if expiry <= slot {
         return Err(BAD);
     }
-    let rows = &d[34..];
-    chain::dregg_decimals(mint)?;
-    // The address is the digest of everything the set is created with: a set closed and made
-    // again with other keys or owners lands elsewhere, and a closed set's tombstone keeps even
-    // the same contents from coming back.
-    let digest = st::digest(&SolKeccak, creator.address().as_array(), &genesis, t, rows).ok_or(BAD)?;
-    let bump = create_pda(id, creator, set, &[SEATS_SEED, &digest], st::LEN, id)?;
-    let vault_bump = create_pda(id, creator, vault, &[VAULT_SEED, set.address().as_ref()], chain::TOKEN_ACCOUNT_LEN, &chain::TOKEN_2022)?;
-    chain::init_token_account(token, vault, mint, set.address())?;
-    let set_addr = Address::new_from_array(*set.address().as_array());
-    let mut s = set.try_borrow_mut()?;
+    let bump = create_pda(id, owner, seat, &[SEAT_SEED, &digest], st::LEN, id)?;
+    let seat_addr = Address::new_from_array(*seat.address().as_array());
+    let mut s = seat.try_borrow_mut()?;
     s[..8].copy_from_slice(&st::MAGIC);
-    s[st::CREATOR..st::CREATOR + 32].copy_from_slice(creator.address().as_ref());
+    s[st::OWNER..st::OWNER + 32].copy_from_slice(owner.address().as_ref());
     s[st::DIGEST..st::DIGEST + 32].copy_from_slice(&digest);
-    s[st::GENESIS..st::GENESIS + 32].copy_from_slice(&genesis);
-    s[st::N] = n;
-    s[st::T] = t;
+    s[st::GENESIS..st::GENESIS + 32].copy_from_slice(&d[..32]);
+    s[st::PK_SEED..st::PK_SEED + 20].copy_from_slice(&d[32..52]);
+    s[st::PK_ROOT..st::PK_ROOT + 20].copy_from_slice(&d[52..72]);
+    s[st::EXPIRY..st::EXPIRY + 8].copy_from_slice(&d[72..80]);
     s[st::BUMP] = bump;
-    s[st::VAULT_BUMP] = vault_bump;
-    let (slot, _) = chain::clock()?;
-    for k in 0..usize::from(n) {
-        let src = &rows[st::ROW_LEN * k..st::ROW_LEN * (k + 1)];
-        let at = st::seat(k);
-        let expiry = u64::from_le_bytes(ix_arr(src, 72)?);
-        if expiry <= slot {
-            return Err(BAD);
-        }
-        s[at + st::OWNER..at + st::OWNER + 32].copy_from_slice(&src[..32]);
-        s[at + st::PK_SEED..at + st::PK_SEED + 20].copy_from_slice(&src[32..52]);
-        s[at + st::PK_ROOT..at + st::PK_ROOT + 20].copy_from_slice(&src[52..72]);
-        s[at + st::EXPIRY..at + st::EXPIRY + 8].copy_from_slice(&src[72..80]);
-        seat_event(event::REGISTER, &set_addr, &s, k)?;
-    }
-    Ok(())
+    seat_event(event::REGISTER, &seat_addr, &s)
 }
 
-/// Log the seat's current key and expiry: the seat set's audit trail.
-fn seat_event(kind: u8, set: &Address, s: &[u8], k: usize) -> ProgramResult {
-    let at = st::seat(k);
-    let rec = [kind, k as u8];
-    let epoch = arr::<4>(s, at + st::EPOCH)?;
-    let pk = arr::<40>(s, at + st::PK_SEED)?;
-    let expiry = arr::<8>(s, at + st::EXPIRY)?;
-    let parts: [&[u8]; 6] = [event::TAG, &rec, set.as_ref(), &epoch, &pk, &expiry];
+/// Log the seat's current key and expiry: the seat's audit trail.
+fn seat_event(kind: u8, seat: &Address, s: &[u8]) -> ProgramResult {
+    let epoch = arr::<4>(s, st::EPOCH)?;
+    let pk = arr::<40>(s, st::PK_SEED)?;
+    let expiry = arr::<8>(s, st::EXPIRY)?;
+    let parts: [&[u8]; 6] = [event::TAG, &[kind], seat.as_ref(), &epoch, &pk, &expiry];
     chain::log_data(&parts);
     Ok(())
 }
 
-fn seat_live(s: &[u8], k: usize, slot: u64) -> ProgramResult {
-    if slot > rd_u64(s, st::seat(k) + st::EXPIRY)? {
+fn seat_live(s: &[u8], slot: u64) -> ProgramResult {
+    if slot > rd_u64(s, st::EXPIRY)? {
         return Err(e(err::SEAT_EXPIRED));
     }
     Ok(())
 }
 
+/// The seat's owner ends its key now (sol-review F8e: only the owner, so a requester cannot silence
+/// a seat a committed request is waiting on).
 fn expire_seat(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
-    let [authority, set] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
-    signer(authority)?;
-    check(set, id, st::LEN, &st::MAGIC)?;
-    let k = usize::from(*d.first().ok_or(BAD)?);
-    let (slot, _) = chain::clock()?;
-    let set_addr = Address::new_from_array(*set.address().as_array());
-    let mut s = set.try_borrow_mut()?;
-    if k >= usize::from(s[st::N]) || d.len() != 1 {
+    let [owner, seat] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
+    signer(owner)?;
+    check(seat, id, st::LEN, &st::MAGIC)?;
+    if !d.is_empty() {
         return Err(BAD);
     }
-    // The seat's owner only (sol-review F8e): a set's creator who is also a requester must not be
-    // able to silence a seat that a committed request is waiting on.
-    let at = st::seat(k);
-    if s[at + st::OWNER..at + st::OWNER + 32] != *authority.address().as_array() {
+    let (slot, _) = chain::clock()?;
+    let seat_addr = Address::new_from_array(*seat.address().as_array());
+    let mut s = seat.try_borrow_mut()?;
+    if s[st::OWNER..st::OWNER + 32] != *owner.address().as_array() {
         return Err(SIGNER);
     }
-    let expiry = rd_u64(&s, at + st::EXPIRY)?.min(slot);
-    wr(&mut s, at + st::EXPIRY, &expiry.to_le_bytes())?;
-    seat_event(event::EXPIRE, &set_addr, &s, k)
+    let expiry = rd_u64(&s, st::EXPIRY)?.min(slot);
+    wr(&mut s, st::EXPIRY, &expiry.to_le_bytes())?;
+    seat_event(event::EXPIRE, &seat_addr, &s)
 }
 
-fn seat_pk(s: &[u8], k: usize) -> Result<[u8; jorts::PK_LEN], ProgramError> {
-    let at = st::seat(k);
-    arr(s, at + st::PK_SEED)
-}
-
-/// Verify `sig` by seat `k` over `msg`; returns the leaf.
-fn verify_seat(s: &[u8], k: usize, msg: &[u8; 32], sig: &[u8]) -> Result<u32, ProgramError> {
-    verify_pk(&seat_pk(s, k)?, msg, sig)
-}
-
-/// Verify `sig` under the Jorts key `pk` over `msg`; returns the leaf.
-fn verify_pk(pk: &[u8; jorts::PK_LEN], msg: &[u8; 32], sig: &[u8]) -> Result<u32, ProgramError> {
+/// Verify `sig` by the seat's current key over `msg`, with a leaf that never signed on-chain
+/// before, and mark the leaf used (a release; `mark` false for a rotation, which clears the
+/// bitmap anyway).
+fn sign_once(s: &mut [u8], msg: &[u8; 32], sig: &[u8], mark: bool) -> ProgramResult {
+    let pk: [u8; jorts::PK_LEN] = arr(s, st::PK_SEED)?;
     let sig: &[u8; jorts::SIG_LEN] = sig.try_into().map_err(|_| BAD)?;
-    jorts::verify(&SolKeccak, pk, msg, sig).ok_or(e(err::SIGNATURE))
-}
-
-fn rotate_seat_root(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
-    let [set] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
-    check(set, id, st::LEN, &st::MAGIC)?;
-    let k = usize::from(*d.first().ok_or(BAD)?);
-    let seed: [u8; 20] = ix_arr(d, 1)?;
-    let root: [u8; 20] = ix_arr(d, 21)?;
-    let new_expiry = u64::from_le_bytes(ix_arr(d, 41)?);
-    let sig = d.get(49..).ok_or(BAD)?;
-    let (slot, _) = chain::clock()?;
-    if new_expiry <= slot {
-        return Err(BAD);
-    }
-    let set_addr = *set.address().as_array();
-    let mut s = set.try_borrow_mut()?;
-    if k >= usize::from(s[st::N]) {
-        return Err(BAD);
-    }
-    let at = st::seat(k);
-    let epoch = rd_u32(&s, at + st::EPOCH)?;
-    seat_live(&s, k, slot)?;
-    let rotation =
-        ix::Rotation { program_id: *id.as_array(), seat_set: set_addr, seat: k as u8, epoch, new_pk_seed: seed, new_pk_root: root, new_expiry };
-    let msg = rotation.digest(&SolKeccak);
-    // A leaf that already signed a release cannot sign the rotation too (sol-review F8c).
-    let leaf = verify_seat(&s, k, &msg, sig)? as usize;
-    if s[at + st::LEAVES + leaf / 8] & (1 << (leaf % 8)) != 0 {
+    let leaf = jorts::verify(&SolKeccak, &pk, msg, sig).ok_or(e(err::SIGNATURE))? as usize;
+    let at = st::LEAVES + leaf / 8;
+    if s[at] & (1 << (leaf % 8)) != 0 {
         return Err(e(err::LEAF_USED));
     }
-    wr(&mut s, at + st::PK_SEED, &seed)?;
-    wr(&mut s, at + st::PK_ROOT, &root)?;
-    wr(&mut s, at + st::EPOCH, &epoch.wrapping_add(1).to_le_bytes())?;
-    wr(&mut s, at + st::EXPIRY, &new_expiry.to_le_bytes())?;
-    wr(&mut s, at + st::LEAVES, &[0u8; 128])?;
-    seat_event(event::ROTATE, &Address::new_from_array(set_addr), &s, k)
-}
-
-fn seat_set_signer<'a>(bump: &'a [u8; 1], digest: &'a [u8; 32]) -> [Seed<'a>; 3] {
-    [Seed::from(SEATS_SEED), Seed::from(digest), Seed::from(bump)]
-}
-
-fn check_vault(id: &Address, set: &AccountView, vault: &AccountView) -> ProgramResult {
-    let s = set.try_borrow()?;
-    let addr = Address::create_program_address(&[VAULT_SEED, set.address().as_ref(), &[s[st::VAULT_BUMP]]], id).map_err(|_| STATE)?;
-    if vault.address() != &addr {
-        return Err(STATE);
+    if mark {
+        s[at] |= 1 << (leaf % 8);
     }
     Ok(())
 }
 
-/// Pay `amount` from the seat set's vault to `to`.
-fn pay_from_vault(
-    set: &AccountView,
-    vault: &AccountView,
-    mint: &AccountView,
-    to: &AccountView,
-    token: &AccountView,
-    amount: u64,
-    dec: u8,
-) -> ProgramResult {
-    let (digest, bump) = {
-        let s = set.try_borrow()?;
-        (arr::<32>(&s, st::DIGEST)?, [s[st::BUMP]])
-    };
-    let seeds = seat_set_signer(&bump, &digest);
-    chain::transfer(token, vault, mint, to, set, amount, dec, &[Signer::from(&seeds)])
-}
-
-fn withdraw_earned(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
-    let [owner, set, owner_token, vault, mint, token] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
-    signer(owner)?;
-    check(set, id, st::LEN, &st::MAGIC)?;
-    check_vault(id, set, vault)?;
-    let k = usize::from(*d.first().ok_or(BAD)?);
-    let amount = u64::from_le_bytes(ix_arr(d, 1)?);
-    let dec = chain::dregg_decimals(mint)?;
-    {
-        let mut s = set.try_borrow_mut()?;
-        let at = st::seat(k);
-        if k >= usize::from(s[st::N]) || s[at + st::OWNER..at + st::OWNER + 32] != *owner.address().as_array() {
-            return Err(SIGNER);
-        }
-        let earned = rd_u64(&s, at + st::EARNED)?.checked_sub(amount).ok_or(e(err::FUNDS))?;
-        wr(&mut s, at + st::EARNED, &earned.to_le_bytes())?;
+fn rotate_seat_root(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
+    let [seat] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
+    check(seat, id, st::LEN, &st::MAGIC)?;
+    let seed: [u8; 20] = ix_arr(d, 0)?;
+    let root: [u8; 20] = ix_arr(d, 20)?;
+    let new_expiry = u64::from_le_bytes(ix_arr(d, 40)?);
+    let sig = d.get(48..).ok_or(BAD)?;
+    let (slot, _) = chain::clock()?;
+    if new_expiry <= slot {
+        return Err(BAD);
     }
-    pay_from_vault(set, vault, mint, owner_token, token, amount, dec)
+    let seat_addr = *seat.address().as_array();
+    let mut s = seat.try_borrow_mut()?;
+    let epoch = rd_u32(&s, st::EPOCH)?;
+    seat_live(&s, slot)?;
+    let rotation = ix::Rotation { program_id: *id.as_array(), seat: seat_addr, epoch, new_pk_seed: seed, new_pk_root: root, new_expiry };
+    // A leaf that already signed a release cannot sign the rotation too (sol-review F8c).
+    sign_once(&mut s, &rotation.digest(&SolKeccak), sig, false)?;
+    wr(&mut s, st::PK_SEED, &seed)?;
+    wr(&mut s, st::PK_ROOT, &root)?;
+    wr(&mut s, st::EPOCH, &epoch.wrapping_add(1).to_le_bytes())?;
+    wr(&mut s, st::EXPIRY, &new_expiry.to_le_bytes())?;
+    wr(&mut s, st::LEAVES, &[0u8; 128])?;
+    seat_event(event::ROTATE, &Address::new_from_array(seat_addr), &s)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -423,11 +339,11 @@ fn request_signer_parts(r: &[u8]) -> Result<([u8; 32], [u8; 8], [u8; 1]), Progra
 }
 
 fn create_request(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
-    let [payer, requester, req, escrow, set, requester_token, mint, token, _system] = a else {
+    let [payer, requester, req, escrow, seat, requester_token, mint, token, _system] = a else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
     signer(requester)?;
-    check(set, id, st::LEN, &st::MAGIC)?;
+    check(seat, id, st::LEN, &st::MAGIC)?;
     let c = ix::CreateRequest::parse(d).ok_or(BAD)?;
     let n_queries = c.query.len() / rq::QUERY_SIZE;
     if c.url.len() > rq::MAX_URL
@@ -446,8 +362,8 @@ fn create_request(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResul
         _ => return Err(e(err::MODE)),
     }
     // The policy: a shape and a disclosure this program knows, and under a fact a well-formed
-    // predicate (nothing otherwise). Which engines and seat counts each combination runs with is
-    // checked at `Commit` (`rq::policy_allows`).
+    // predicate (nothing otherwise). Which engines each combination runs with is checked at
+    // `Commit` (`rq::policy_allows`).
     let fact_ok = match c.disclosure {
         rq::DISCLOSE_FULL => c.fact_policy == [0; rq::FACT_POLICY_LEN],
         rq::DISCLOSE_FACT => pqtlsn_sol_wire::fact::FactPolicy::from_bytes(&c.fact_policy).is_some(),
@@ -475,12 +391,8 @@ fn create_request(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResul
     if c.deadline_slot <= slot {
         return Err(e(err::DEADLINE));
     }
-    let (t, n) = {
-        let mut s = set.try_borrow_mut()?;
-        count(&mut s, st::OPEN_REQUESTS, true)?;
-        (s[st::T], s[st::N])
-    };
-    let escrowed = c.seat_fee.checked_mul(u64::from(n)).and_then(|x| x.checked_add(c.prover_fee)).ok_or(ProgramError::ArithmeticOverflow)?;
+    count(&mut seat.try_borrow_mut()?, st::OPEN_REQUESTS, true)?;
+    let escrowed = c.seat_fee.checked_add(c.prover_fee).ok_or(ProgramError::ArithmeticOverflow)?;
     let dec = chain::dregg_decimals(mint)?;
     let nonce = c.nonce.to_le_bytes();
     let len = tail::len(n_queries) + c.template_bytes.len();
@@ -498,11 +410,10 @@ fn create_request(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResul
     wr(&mut r, rq::FACT_POLICY, &c.fact_policy)?;
     wr(&mut r, rq::NONCE, &nonce)?;
     wr(&mut r, rq::REQUESTER, requester.address().as_ref())?;
-    wr(&mut r, rq::SEAT_SET, set.address().as_ref())?;
+    wr(&mut r, rq::SEAT, seat.address().as_ref())?;
     wr(&mut r, rq::SPKI_SHA256, &c.spki_sha256)?;
     wr(&mut r, rq::SERVER_ID, &server_id)?;
     wr(&mut r, rq::TEMPLATE, &c.template)?;
-    r[rq::THRESHOLD] = t;
     wr(&mut r, rq::CREATED_SLOT, &slot.to_le_bytes())?;
     wr(&mut r, rq::DEADLINE_SLOT, &c.deadline_slot.to_le_bytes())?;
     wr(&mut r, rq::PROVER_FEE, &c.prover_fee.to_le_bytes())?;
@@ -541,11 +452,6 @@ fn load_request(id: &Address, req: &AccountView) -> ProgramResult {
         return Err(STATE);
     }
     Ok(())
-}
-
-/// Where a request's released shares are.
-fn shares_at(r: &[u8]) -> Result<usize, ProgramError> {
-    Ok(tail::shares(tail::n_queries(r).ok_or(STATE)?))
 }
 
 fn before_deadline(r: &[u8], slot: u64) -> ProgramResult {
@@ -590,9 +496,10 @@ fn check_escrow_at(id: &Address, req: &Address, r: &[u8], escrow: &AccountView) 
 }
 
 /// The statement as the request demands it (Mode C, chain-ordered release).
-fn check_statement(id: &Address, req: &AccountView, r: &[u8], set: &[u8], s: &Statement, unix: i64) -> ProgramResult {
+fn check_statement(id: &Address, req: &AccountView, r: &[u8], seat: &[u8], s: &Statement, unix: i64) -> ProgramResult {
     let bad = || e(err::STATEMENT);
-    s.check_chain_profile(id.as_array(), &arr(set, st::GENESIS)?).map_err(|_| bad())?;
+    // One seat, threshold one (a session on the chain path is two-party), under either engine.
+    s.check_chain_profile(id.as_array(), &arr(seat, st::GENESIS)?).map_err(|_| bad())?;
     if s.request_account != *req.address().as_array()
         || s.submitter != arr::<32>(r, rq::SUBMITTER)?
         || s.server_id != arr::<32>(r, rq::SERVER_ID)?
@@ -601,8 +508,6 @@ fn check_statement(id: &Address, req: &AccountView, r: &[u8], set: &[u8], s: &St
         || s.resp_commit != [0; 32]
         || s.binding != 0
         || s.suite != SUITE_CHACHA20_POLY1305_SHA256
-        || s.seats != set[st::N]
-        || s.threshold != set[st::T]
     {
         return Err(bad());
     }
@@ -612,9 +517,9 @@ fn check_statement(id: &Address, req: &AccountView, r: &[u8], set: &[u8], s: &St
         return Err(e(err::ENGINE));
     }
     // The request's policy: the statement's split is one its shape allows, and the combination of
-    // shape, disclosure, engine, seats and queries is one that is implemented.
+    // shape, disclosure, engine and queries is one that is implemented.
     let (shape, disclosure, n_queries) = (r[rq::REQUEST_SHAPE], r[rq::DISCLOSURE], r[rq::N_QUERIES]);
-    if !rq::shape_allows(shape, s.split) || !rq::policy_allows(shape, disclosure, s.engine, s.seats, n_queries) {
+    if !rq::shape_allows(shape, s.split) || !rq::policy_allows(shape, disclosure, s.engine, n_queries) {
         return Err(e(err::POLICY));
     }
     let t = i64::try_from(s.time_unix).map_err(|_| bad())?;
@@ -627,10 +532,10 @@ fn check_statement(id: &Address, req: &AccountView, r: &[u8], set: &[u8], s: &St
 }
 
 fn commit(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
-    let [submitter, req, set, buffer] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
+    let [submitter, req, seat, buffer] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
     signer(submitter)?;
     load_request(id, req)?;
-    check(set, id, st::LEN, &st::MAGIC)?;
+    check(seat, id, st::LEN, &st::MAGIC)?;
     if d.len() != STATEMENT_LEN + 4 + 64 {
         return Err(BAD);
     }
@@ -639,13 +544,13 @@ fn commit(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     if buffer_len < 22 || buffer_len > rq::MAX_BUFFER {
         return Err(e(err::BUFFER));
     }
-    // The prover's pad on the released secret: the seats hold shares of `SATS_0 xor pad`, so
-    // none of them held the secret before this commitment; a pad that does not open the
-    // statement's commitment is the prover's fault and lands nothing (sol-review-3 H1).
+    // The prover's pad on the released secret: the seat holds `SATS_0 xor pad`, so it did not
+    // hold the secret before this commitment; a pad that does not open the statement's commitment
+    // is the prover's fault and lands nothing (sol-review-3 H1).
     let pad: [u8; 32] = ix_arr(d, STATEMENT_LEN + 4)?;
     let salt: [u8; 32] = ix_arr(d, STATEMENT_LEN + 36)?;
-    // Under a fact no pad is ever posted: with it, the seat's share of `SATS_0 xor pad` would be
-    // the secret, and the seat would read the response the fact keeps from it. Both fields zero.
+    // Under a fact no pad is ever posted: with it, the seat's `SATS_0 xor pad` would give the
+    // secret, and the seat would read the response the fact keeps from it. Both fields zero.
     let fact = req.try_borrow()?.get(rq::DISCLOSURE).copied().ok_or(STATE)? == rq::DISCLOSE_FACT;
     if fact {
         if pad != [0; 32] || salt != [0; 32] {
@@ -657,7 +562,7 @@ fn commit(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     let (slot, unix) = chain::clock()?;
     {
         let r = req.try_borrow()?;
-        // One commitment per request, under either engine: the seats' signatures name the
+        // One commitment per request, under either engine: the seat's signatures name the
         // statement, which under chain order names no response, so the records sealed into this
         // buffer are the only ones a signature can ever open (see `ix::COMMIT`).
         if r[rq::STATE] != rq::CLAIMED || r[rq::SUBMITTER..rq::SUBMITTER + 32] != *submitter.address().as_array() || rd_u32(&r, rq::BUFFER_LEN)? != 0
@@ -667,11 +572,11 @@ fn commit(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
         if slot > rd_u64(&r, rq::CLAIM_SLOT)?.saturating_add(rd_u64(&r, rq::CLAIM_WINDOW)?) {
             return Err(e(err::WINDOW));
         }
-        if r[rq::SEAT_SET..rq::SEAT_SET + 32] != *set.address().as_array() {
+        if r[rq::SEAT..rq::SEAT + 32] != *seat.address().as_array() {
             return Err(STATE);
         }
         before_deadline(&r, slot)?;
-        check_statement(id, req, &r, &set.try_borrow()?, &s, unix)?;
+        check_statement(id, req, &r, &seat.try_borrow()?, &s, unix)?;
     }
     let digest = s.digest(&SolKeccak);
     // The buffer the response is uploaded into: a fresh account of the program (the submitter
@@ -694,7 +599,6 @@ fn commit(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     let mut r = req.try_borrow_mut()?;
     r[rq::ENGINE] = s.engine;
     wr(&mut r, rq::BUFFER, buffer.address().as_ref())?;
-    wr(&mut r, rq::RELEASED_SEATS, &0u32.to_le_bytes())?;
     wr(&mut r, rq::STATEMENT_DIGEST, &digest)?;
     wr(&mut r, rq::SATS_COMMIT, &s.sats_commit)?;
     wr(&mut r, rq::SID, &s.sid)?;
@@ -774,8 +678,8 @@ fn seal(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     Ok(())
 }
 
-/// The last slot a release or `Reconstruct` can land: the deadline, or the end of the release
-/// window after the commitment if that is later ([`rq::release_end`]).
+/// The last slot the seat's release can land: the deadline, or the end of the release window
+/// after the commitment if that is later ([`rq::release_end`]).
 fn before_release_end(r: &[u8], slot: u64) -> ProgramResult {
     if slot > rq::release_end(rd_u64(r, rq::DEADLINE_SLOT)?, rd_u64(r, rq::COMMIT_SLOT)?) {
         return Err(e(err::DEADLINE));
@@ -783,34 +687,29 @@ fn before_release_end(r: &[u8], slot: u64) -> ProgramResult {
     Ok(())
 }
 
-/// Seat `k` releases its share. The signature is over the commitment stored now (statement
-/// digest, response commitment, record count) and the share, so it is worth nothing for any other
-/// commitment or share; the leaf is marked used. Taken until the release window ends and the
-/// request settles, also after the secret is out: a seat slower than the first `t` is paid as they
-/// are (U6), its share checked against the polynomial they define and marked in [`rq::WRONG`] if
-/// it is off it.
+/// The seat releases its masked secret, `SATS_0 xor pad`. The signature is over the commitment
+/// stored now (statement digest, response commitment, record count) and the masked secret, so it
+/// is worth nothing for any other commitment; the leaf is marked used. Taken once, before the
+/// release window ends, and only if the masked secret xor the pad the prover posted is the secret
+/// the statement commits to: the request is then released, and its open state keyed. A seat
+/// whose release is not that secret lands nothing, and the request expires with the seat silent.
 fn release(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
-    let [payer, req, set] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
+    let [payer, req, seat] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
     signer(payer)?;
     load_request(id, req)?;
-    check(set, id, st::LEN, &st::MAGIC)?;
-    if d.len() != 1 + SHARE_LEN + jorts::SIG_LEN {
+    check(seat, id, st::LEN, &st::MAGIC)?;
+    if d.len() != MASKED_LEN + jorts::SIG_LEN {
         return Err(BAD);
     }
-    let k = usize::from(d[0]);
-    if k >= st::MAX {
-        return Err(BAD);
-    }
-    let share: [u8; SHARE_LEN] = ix_arr(d, 1)?;
-    let sig = &d[1 + SHARE_LEN..];
+    let masked: [u8; MASKED_LEN] = ix_arr(d, 0)?;
+    let sig = &d[MASKED_LEN..];
     let (slot, _) = chain::clock()?;
-    let (msg, state) = {
+    let msg = {
         let r = req.try_borrow()?;
-        let state = r[rq::STATE];
-        if !matches!(state, rq::COMMITTED | rq::RELEASED | rq::FULFILLED | rq::UNANSWERED | rq::NO_ANSWER) || r[rq::SETTLED] != 0 {
+        if r[rq::STATE] != rq::COMMITTED {
             return Err(e(err::WRONG_STATE));
         }
-        if r[rq::SEAT_SET..rq::SEAT_SET + 32] != *set.address().as_array() {
+        if r[rq::SEAT..rq::SEAT + 32] != *seat.address().as_array() {
             return Err(STATE);
         }
         // A request that discloses only a fact never has its secret released.
@@ -818,133 +717,28 @@ fn release(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
             return Err(e(err::POLICY));
         }
         before_release_end(&r, slot)?;
-        if rd_u32(&r, rq::RELEASED_SEATS)? & (1 << k) != 0 {
-            return Err(e(err::ALREADY_RELEASED));
-        }
-        let msg = SeatRelease {
+        SeatRelease {
             program_id: *id.as_array(),
             request: *req.address().as_array(),
             statement_digest: arr(&r, rq::STATEMENT_DIGEST)?,
             resp_commit: arr(&r, rq::RESP_COMMIT)?,
             n_records: rd_u32(&r, rq::N_RECORDS)?,
-            seat: k as u8,
-            share,
+            masked,
         }
-        .digest(&SolKeccak);
-        (msg, state)
+        .digest(&SolKeccak)
     };
-    {
-        let mut s = set.try_borrow_mut()?;
-        if k >= usize::from(s[st::N]) {
-            return Err(BAD);
-        }
-        seat_live(&s, k, slot)?;
-        let leaf = verify_seat(&s, k, &msg, sig)? as usize;
-        let at = st::seat(k) + st::LEAVES + leaf / 8;
-        if s[at] & (1 << (leaf % 8)) != 0 {
-            return Err(e(err::LEAF_USED));
-        }
-        s[at] |= 1 << (leaf % 8);
-    }
     let mut r = req.try_borrow_mut()?;
-    let at = shares_at(&r)?;
-    wr(&mut r, at + k * SHARE_LEN, &share)?;
-    let m = rd_u32(&r, rq::RELEASED_SEATS)? | 1 << k;
-    wr(&mut r, rq::RELEASED_SEATS, &m.to_le_bytes())?;
-    if state != rq::COMMITTED {
-        // After the secret: on the polynomial the reconstructing `t` define, or wrong.
-        let (pts, n) = points(&r, rd_u32(&r, rq::RECONSTRUCTED)?)?;
-        if release::interpolate_at(&pts[..n], k as u8 + 1) != Some(share) {
-            let wrong = rd_u32(&r, rq::WRONG)? | 1 << k;
-            wr(&mut r, rq::WRONG, &wrong.to_le_bytes())?;
-        }
-        return Ok(());
+    let secret = release::open(&SolKeccak, &masked, &arr(&r, rq::PAD)?, &arr(&r, rq::SATS_COMMIT)?).ok_or(e(err::SATS))?;
+    {
+        let mut s = seat.try_borrow_mut()?;
+        seat_live(&s, slot)?;
+        sign_once(&mut s, &msg, sig, true)?;
     }
-    let t = u32::from(r[rq::THRESHOLD]);
-    if m.count_ones() >= t {
-        // The lowest `t` released shares; a wrong one among them leaves the request committed, and
-        // `Reconstruct` names other `t`.
-        let mut lowest = 0u32;
-        let mut left = t;
-        for i in 0..st::MAX as u32 {
-            if left > 0 && m & (1 << i) != 0 {
-                lowest |= 1 << i;
-                left -= 1;
-            }
-        }
-        let _ = try_release(&mut r, lowest, slot)?;
-    }
-    Ok(())
-}
-
-/// The released shares of the seats in `seats`, as interpolation points (seat `k` at `k + 1`).
-fn points(r: &[u8], seats: u32) -> Result<([(u8, [u8; SHARE_LEN]); st::MAX], usize), ProgramError> {
-    let mut pts = [(0u8, [0u8; SHARE_LEN]); st::MAX];
-    let mut n = 0;
-    let at = shares_at(r)?;
-    for k in 0..st::MAX {
-        if seats & (1 << k) != 0 {
-            pts[n] = (k as u8, arr(r, at + k * SHARE_LEN)?);
-            n += 1;
-        }
-    }
-    Ok((pts, n))
-}
-
-/// Reconstruct the secret from the released shares in `seats` (exactly `t` of them), xor the pad
-/// posted at commit; if it is the committed one, the request is released and its open state
-/// keyed, and every other released share is checked against the polynomial those `t` define: one
-/// off it is marked in [`rq::WRONG`] and not paid. `Ok(false)` if it is not the committed secret.
-fn try_release(r: &mut [u8], seats: u32, slot: u64) -> Result<bool, ProgramError> {
-    let released = rd_u32(r, rq::RELEASED_SEATS)?;
-    if seats & !released != 0 || seats.count_ones() != u32::from(r[rq::THRESHOLD]) {
-        return Err(e(err::QUORUM));
-    }
-    let (pts, n) = points(r, seats)?;
-    let mut secret = release::reconstruct(&pts[..n]).ok_or(BAD)?;
-    let pad = arr::<32>(r, rq::PAD)?;
-    secret.iter_mut().zip(&pad).for_each(|(s, p)| *s ^= p);
-    if digest::sats_commitment(&SolKeccak, &secret) != arr::<32>(r, rq::SATS_COMMIT)? {
-        return Ok(false);
-    }
-    let mut wrong = 0u32;
-    let at = shares_at(r)?;
-    for k in 0..st::MAX {
-        if released & !seats & (1 << k) != 0 && release::interpolate_at(&pts[..n], k as u8 + 1) != Some(arr(r, at + k * SHARE_LEN)?) {
-            wrong |= 1 << k;
-        }
-    }
-    wr(r, rq::WRONG, &wrong.to_le_bytes())?;
-    wr(r, rq::RECONSTRUCTED, &seats.to_le_bytes())?;
     r[rq::STATE] = rq::RELEASED;
-    let _ = slot;
-    let t = tail_mut(r)?;
+    let t = tail_mut(&mut r)?;
     let mut x = t.readers;
     t.open.reveal(&SolSha, &mut x, &secret);
-    Ok(true)
-}
-
-/// Anyone: reconstruct from the `t` released shares named, when the lowest `t` did not give the
-/// committed secret (a seat released a wrong share).
-fn reconstruct(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
-    let [payer, req] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
-    signer(payer)?;
-    load_request(id, req)?;
-    if d.len() != 4 {
-        return Err(BAD);
-    }
-    let seats = u32::from_le_bytes(ix_arr(d, 0)?);
-    let (slot, _) = chain::clock()?;
-    let mut r = req.try_borrow_mut()?;
-    if r[rq::STATE] != rq::COMMITTED {
-        return Err(e(err::WRONG_STATE));
-    }
-    before_release_end(&r, slot)?;
-    if try_release(&mut r, seats, slot)? {
-        Ok(())
-    } else {
-        Err(e(err::SATS))
-    }
+    Ok(())
 }
 
 /// A request account split from one borrow of its data: the head (where query 0's result goes),
@@ -1064,46 +858,40 @@ fn conclude(r: &mut [u8], outcome: Outcome, slot: u64) -> ProgramResult {
 /// request whose claim lapsed. No escrowed amount goes from one party to another unless only that
 /// party's deviation reaches the outcome (design §1, §2.4):
 ///
-/// | outcome | prover fee | seat fees | bond |
+/// | outcome | prover fee | seat fee | bond |
 /// |---|---|---|---|
-/// | [`rq::FULFILLED`], [`rq::UNANSWERED`] | prover | each correct release | prover |
-/// | [`rq::NO_ANSWER`] | requester | each correct release | prover |
-/// | [`rq::EXPIRED_SEATS_SILENT`] | requester | requester | prover |
+/// | [`rq::FULFILLED`], [`rq::UNANSWERED`] | prover | seat | prover |
+/// | [`rq::NO_ANSWER`] | requester | seat | prover |
+/// | [`rq::EXPIRED_SEAT_SILENT`], [`rq::EXPIRED_FACT_UNPOSTED`] | requester | requester | prover |
 /// | [`rq::EXPIRED_UNCOMMITTED`] | requester | requester | prover |
 ///
-/// "Each correct release" is every seat whose release landed by [`rq::release_end`] and is on the
-/// polynomial of the secret ([`rq::WRONG`] clear), before or after the secret was out; every seat
-/// fee not paid returns to the requester. A concluded request therefore settles after its release
-/// window, or at once when every seat has released.
-///
-/// A [`rq::RELEASED`] request waits until anyone opens its sealed buffer to the end.
+/// A concluded request was concluded by the seat's release, so it settles at once and the seat's
+/// owner is paid. A [`rq::RELEASED`] request waits until anyone opens its sealed buffer to the
+/// end.
 ///
 /// A pool request still claimed when its claim window ends with nothing sealed, before its
 /// deadline, reopens: the bond goes back to the prover, a buffer it began is an orphan its creator
 /// gets back by `CloseBuffer`, and any prover may claim it again.
 fn settle(id: &Address, a: &mut [AccountView], _d: &[u8]) -> ProgramResult {
-    let [req, escrow, set, vault, prover_token, requester_token, mint, token] = a else {
+    let [req, escrow, seat, prover_token, requester_token, owner_token, mint, token] = a else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
     load_request(id, req)?;
-    check(set, id, st::LEN, &st::MAGIC)?;
+    check(seat, id, st::LEN, &st::MAGIC)?;
     let dec = chain::dregg_decimals(mint)?;
     let (slot, _) = chain::clock()?;
     let req_addr = Address::new_from_array(*req.address().as_array());
-    let n_seats = usize::from(set.try_borrow()?[st::N]);
-    let all = (1u32 << n_seats) - 1;
     let mut reopen = false;
-    let (state, expired, prover_fee, seat_fee, bond, submitter, requester, nonce, bump, paid) = {
+    let (state, expired, prover_fee, seat_fee, bond, submitter, requester, nonce, bump) = {
         let mut r = req.try_borrow_mut()?;
         if r[rq::SETTLED] != 0 {
             return Err(e(err::WRONG_STATE));
         }
-        if r[rq::SEAT_SET..rq::SEAT_SET + 32] != *set.address().as_array() {
+        if r[rq::SEAT..rq::SEAT + 32] != *seat.address().as_array() {
             return Err(STATE);
         }
         check_escrow_at(id, &req_addr, &r, escrow)?;
         let deadline = rd_u64(&r, rq::DEADLINE_SLOT)?;
-        let released = rd_u32(&r, rq::RELEASED_SEATS)?;
         let commit = rd_u64(&r, rq::COMMIT_SLOT)?;
         let submitter = arr::<32>(&r, rq::SUBMITTER)?;
         let bond = if submitter != [0; 32] { rd_u64(&r, rq::BOND)? } else { 0 };
@@ -1126,20 +914,18 @@ fn settle(id: &Address, a: &mut [AccountView], _d: &[u8]) -> ProgramResult {
                 if slot <= rq::release_end(deadline, commit) {
                     return Err(e(err::TOO_EARLY));
                 }
-                // Under a fact the seats sign only what the submitter posted: with nothing posted,
-                // no seat was silent.
-                let silent = if r[rq::DISCLOSURE] == rq::DISCLOSE_FACT && r[rq::FACT_POSTED] == 0 { 0 } else { all & !released };
-                wr(&mut r, rq::SILENT, &silent.to_le_bytes())?;
-                expired = rq::EXPIRED_SEATS_SILENT;
+                // Under a fact the seat signs only what the submitter posted: with nothing posted,
+                // the seat was not silent.
+                expired = if r[rq::DISCLOSURE] == rq::DISCLOSE_FACT && r[rq::FACT_POSTED] == 0 {
+                    rq::EXPIRED_FACT_UNPOSTED
+                } else {
+                    rq::EXPIRED_SEAT_SILENT
+                };
             }
             // Released: anyone opens the sealed buffer to its conclusion first.
             rq::RELEASED => return Err(e(err::TOO_EARLY)),
-            // Concluded: later seats may still release (and be paid) until the window ends.
-            _ => {
-                if slot <= rq::release_end(deadline, commit) && released & all != all {
-                    return Err(e(err::TOO_EARLY));
-                }
-            }
+            // Concluded, by the seat's release: nothing can change.
+            _ => {}
         }
         if reopen {
             r[rq::STATE] = rq::OPEN;
@@ -1160,9 +946,7 @@ fn settle(id: &Address, a: &mut [AccountView], _d: &[u8]) -> ProgramResult {
             r[rq::SETTLED] = 1;
         }
         let (requester, nonce, bump) = request_signer_parts(&r)?;
-        // Paid: the seats whose share was on the polynomial of the secret, once there was one.
-        let paid = if matches!(expired, rq::EXPIRED_SEATS_SILENT | rq::EXPIRED_UNCOMMITTED) { 0 } else { released & all & !rd_u32(&r, rq::WRONG)? };
-        (state, expired, rd_u64(&r, rq::PROVER_FEE)?, rd_u64(&r, rq::SEAT_FEE)?, bond, submitter, requester, nonce, bump, paid)
+        (state, expired, rd_u64(&r, rq::PROVER_FEE)?, rd_u64(&r, rq::SEAT_FEE)?, bond, submitter, requester, nonce, bump)
     };
     let seeds = [Seed::from(REQUEST_SEED), Seed::from(&requester), Seed::from(&nonce), Seed::from(&bump)];
     let sg = [Signer::from(&seeds)];
@@ -1171,48 +955,39 @@ fn settle(id: &Address, a: &mut [AccountView], _d: &[u8]) -> ProgramResult {
         chain::check_token_account(prover_token, &submitter)?;
         return pay(prover_token, bond);
     }
-    if expired == rq::EXPIRED_SEATS_SILENT {
-        silent_event(&req_addr, set.address(), &req.try_borrow()?);
+    if expired == rq::EXPIRED_SEAT_SILENT {
+        silent_event(&req_addr, seat.address());
     }
-    // Settled: the request no longer needs its seat set.
-    count(&mut set.try_borrow_mut()?, st::OPEN_REQUESTS, false)?;
+    // Settled: the request no longer needs its seat.
+    let owner = {
+        let mut s = seat.try_borrow_mut()?;
+        count(&mut s, st::OPEN_REQUESTS, false)?;
+        arr::<32>(&s, st::OWNER)?
+    };
     let to_prover = match state {
         rq::FULFILLED | rq::UNANSWERED => prover_fee.checked_add(bond).ok_or(ProgramError::ArithmeticOverflow)?,
         _ => bond,
     };
-    let to_seats = seat_fee.checked_mul(u64::from(paid.count_ones())).ok_or(ProgramError::ArithmeticOverflow)?;
-    // The rest of the escrow as funded: the prover fee and seat fees not paid, a forfeited bond.
-    let funded = seat_fee
-        .checked_mul(n_seats as u64)
-        .and_then(|x| x.checked_add(prover_fee))
-        .and_then(|x| x.checked_add(bond))
-        .ok_or(ProgramError::ArithmeticOverflow)?;
-    let to_requester = funded - to_prover - to_seats;
+    // Every concluded outcome was reached by the seat's release.
+    let to_seat = if expired == 0 { seat_fee } else { 0 };
+    let funded = seat_fee.checked_add(prover_fee).and_then(|x| x.checked_add(bond)).ok_or(ProgramError::ArithmeticOverflow)?;
+    let to_requester = funded - to_prover - to_seat;
     if to_prover > 0 {
         chain::check_token_account(prover_token, &submitter)?;
         pay(prover_token, to_prover)?;
     }
-    if to_seats > 0 {
-        check_vault(id, set, vault)?;
-        pay(vault, to_seats)?;
-        let mut s = set.try_borrow_mut()?;
-        for i in 0..n_seats {
-            if paid & (1 << i) != 0 {
-                let at = st::seat(i) + st::EARNED;
-                let v = rd_u64(&s, at)?.checked_add(seat_fee).ok_or(ProgramError::ArithmeticOverflow)?;
-                wr(&mut s, at, &v.to_le_bytes())?;
-            }
-        }
+    if to_seat > 0 {
+        chain::check_token_account(owner_token, &owner)?;
+        pay(owner_token, to_seat)?;
     }
     chain::check_token_account(requester_token, &requester)?;
     pay(requester_token, to_requester)
 }
 
-/// Log the seats that had not released when the request expired as theirs:
-/// `[pqtlsn/silent, request (32), seat_set (32), silent (4, LE)]`.
-fn silent_event(req: &Address, set: &Address, r: &[u8]) {
-    let silent = r.get(rq::SILENT..rq::SILENT + 4).unwrap_or(&[0; 4]);
-    let parts: [&[u8]; 4] = [SILENT_EVENT, req.as_ref(), set.as_ref(), silent];
+/// Log the seat that had not released when the request expired as its:
+/// `[pqtlsn/silent, request (32), seat (32)]`.
+fn silent_event(req: &Address, seat: &Address) {
+    let parts: [&[u8]; 3] = [SILENT_EVENT, req.as_ref(), seat.as_ref()];
     chain::log_data(&parts);
 }
 
@@ -1292,48 +1067,30 @@ fn close_request(id: &Address, a: &mut [AccountView], _d: &[u8]) -> ProgramResul
 // ---------------------------------------------------------------------------------------------
 // Closing what is no longer used: rent back to whoever paid it.
 
-/// The creator closes a seat set nothing refers to: no unsettled request and no seat with fees
-/// left in the vault. What the vault still holds (tokens anyone sent it) goes to the creator's
-/// token account; the set's account shrinks to the [`st::CLOSED_MAGIC`] tombstone, the rest of its
-/// rent and the vault's back to the creator.
-fn close_seat_set(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
-    let [creator, set, vault, creator_token, mint, token] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
-    signer(creator)?;
+/// The owner closes a seat no unsettled request names. The account shrinks to the
+/// [`st::CLOSED_MAGIC`] tombstone, the rest of its rent back to the owner.
+fn close_seat(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
+    let [owner, seat] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
+    signer(owner)?;
     if !d.is_empty() {
         return Err(BAD);
     }
-    check(set, id, st::LEN, &st::MAGIC)?;
-    check_vault(id, set, vault)?;
-    let dec = chain::dregg_decimals(mint)?;
-    let (digest, bump) = {
-        let s = set.try_borrow()?;
-        if s[st::CREATOR..st::CREATOR + 32] != *creator.address().as_array() {
+    check(seat, id, st::LEN, &st::MAGIC)?;
+    {
+        let s = seat.try_borrow()?;
+        if s[st::OWNER..st::OWNER + 32] != *owner.address().as_array() {
             return Err(SIGNER);
         }
         if rd_u32(&s, st::OPEN_REQUESTS)? != 0 {
             return Err(e(err::IN_USE));
         }
-        for k in 0..usize::from(s[st::N]) {
-            if rd_u64(&s, st::seat(k) + st::EARNED)? != 0 {
-                return Err(e(err::IN_USE));
-            }
-        }
-        (arr::<32>(&s, st::DIGEST)?, [s[st::BUMP]])
-    };
-    let creator_key = *creator.address().as_array();
-    let seeds = seat_set_signer(&bump, &digest);
-    let residue = rd_u64(&vault.try_borrow()?, 64)?;
-    if residue > 0 {
-        chain::check_token_account(creator_token, &creator_key)?;
-        chain::transfer(token, vault, mint, creator_token, set, residue, dec, &[Signer::from(&seeds)])?;
     }
-    chain::close_token_account(token, vault, creator, set, &[Signer::from(&seeds)])?;
-    // A tombstone, not a close: the address stays taken, so no set is ever made at it again.
-    set.resize(st::CLOSED_LEN)?;
-    set.try_borrow_mut()?.copy_from_slice(&st::CLOSED_MAGIC);
+    // A tombstone, not a close: the address stays taken, so no seat is ever made at it again.
+    seat.resize(st::CLOSED_LEN)?;
+    seat.try_borrow_mut()?.copy_from_slice(&st::CLOSED_MAGIC);
     let keep = Rent::get()?.try_minimum_balance(st::CLOSED_LEN)?;
-    let back = set.lamports().checked_sub(keep).ok_or(STATE)?;
-    set.set_lamports(keep);
-    creator.set_lamports(creator.lamports().checked_add(back).ok_or(ProgramError::ArithmeticOverflow)?);
+    let back = seat.lamports().checked_sub(keep).ok_or(STATE)?;
+    seat.set_lamports(keep);
+    owner.set_lamports(owner.lamports().checked_add(back).ok_or(ProgramError::ArithmeticOverflow)?);
     Ok(())
 }

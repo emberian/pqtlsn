@@ -249,9 +249,10 @@ pub fn application_stage(cfg: &Config, master: &[Handle]) -> Stage {
     let shape = [n as u8, seats as u8, t as u8];
     id_parts.push(&suite_id);
     id_parts.push(&shape);
-    // The pad commitment under chain-ordered release: another circuit, another id.
-    if cfg.release == crate::quorum::ReleaseOrder::ChainOrdered {
-        id_parts.push(b"chain-ordered/pad-commit");
+    // The release circuit (`sats_release`) in the id.
+    let release = release_id_part(cfg);
+    if !release.is_empty() {
+        id_parts.push(release);
     }
     Stage { id: stage_id("application", &id_parts), circuit: b.finish(), carried: master.to_vec(), outputs, keep }
 }
@@ -264,12 +265,26 @@ pub(crate) fn prover_release_len(cfg: &Config) -> usize {
     cfg.suite.hash().out_len() + salt
 }
 
-/// The release outputs of an application stage: `SATS_0 xor pad` as Shamir shares (outputs
-/// `0 .. seats`, each seat's share to that seat alone), and the commitment to `SATS_0` to every
-/// party (output `seats`). Declares, in order, the prover's pad (and salt, under chain-ordered
-/// release) and the seats' coefficient inputs.
+/// The part of a stage id that names the circuit [`sats_release`] builds for `cfg`: one seat
+/// (the masked secret) or Shamir shares, with or without the pad commitment.
+pub(crate) fn release_id_part(cfg: &Config) -> &'static [u8] {
+    match (cfg.mode.seats() == 1, cfg.release == crate::quorum::ReleaseOrder::ChainOrdered) {
+        (true, true) => b"chain-ordered/pad-commit/one-seat-masked",
+        (true, false) => b"one-seat-masked",
+        (false, true) => b"chain-ordered/pad-commit",
+        (false, false) => b"",
+    }
+}
+
+/// The release outputs of an application stage: `SATS_0 xor pad` (outputs `0 .. seats`, each
+/// seat's to that seat alone), and the commitment to `SATS_0` to every party (output `seats`).
+/// Declares, in order, the prover's pad (and salt, under chain-ordered release) and the seats'
+/// coefficient inputs (none with one seat).
 ///
-/// The shares are the Lean-emitted `release_shares_h32` / `release_shares_h48`
+/// With one seat (every session on the Solana path) its output is `SATS_0 xor pad` itself, the
+/// Lean-emitted `release_masked_h32` / `release_masked_h48`
+/// (`PqTlsn.Circuit.Release.mask_eval`): the masked secret the seat signs and posts. With more,
+/// the outputs are Shamir shares, the Lean-emitted `release_shares_h32` / `release_shares_h48`
 /// (`PqTlsn.Circuit.Release.release_eval`): the polynomial with constant term `SATS_0 xor pad`
 /// and the seats' coefficients, zero above degree `t - 1`, at the points `1 ..= 16`.
 ///
@@ -295,9 +310,16 @@ pub(crate) fn sats_release(b: &mut Builder, cfg: &Config, sats: &[Bit], commitme
         let program = if hl == 32 { Program::PadCommitH32 } else { Program::PadCommitH48 };
         program.prog().instantiate(b, &x)
     });
-    // Every seat contributes to every coefficient: unknown unless all seats collude.
     let mut x = sats.to_vec();
     x.extend_from_slice(&pad);
+    if seats == 1 {
+        let program = if hl == 32 { Program::ReleaseMaskedH32 } else { Program::ReleaseMaskedH48 };
+        let masked = program.prog().instantiate(b, &x);
+        let mut public = commitment.to_vec();
+        public.extend(pad_commit.into_iter().flatten());
+        return vec![Output { bits: masked, to: vec![1] }, Output { bits: public, to: everyone(n) }];
+    }
+    // Every seat contributes to every coefficient: unknown unless all seats collude.
     for k in 1..SHARE_POINTS {
         if k < t {
             let mut c = b.inputs(1, 8 * hl);

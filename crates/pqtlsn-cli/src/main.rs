@@ -359,7 +359,7 @@ enum Commands {
         #[arg(long)]
         seed_file: String,
         /// Print the Jorts Everyday80 public key (hex, 40 bytes) of the seed instead, the key a
-        /// sol-pqtlsn seat set pins.
+        /// sol-pqtlsn seat holds.
         #[arg(long)]
         jorts: bool,
     },
@@ -372,14 +372,12 @@ enum Commands {
         seed_file: String,
         #[arg(long)]
         new_seed_file: String,
-        /// The sol-pqtlsn program and the seat set (base58), the seat's index and the key's current
-        /// epoch (as the seat set holds it), and the new key's expiry slot.
+        /// The sol-pqtlsn program and the seat (base58), the key's current epoch (as the seat holds
+        /// it), and the new key's expiry slot.
         #[arg(long)]
         program: String,
         #[arg(long)]
-        seat_set: String,
-        #[arg(long)]
-        seat: u8,
+        seat: String,
         #[arg(long)]
         epoch: u32,
         #[arg(long)]
@@ -844,12 +842,12 @@ fn read_seed(path: &str) -> Result<[u8; 32], String> {
 ///   "log": "-" }
 /// ```
 ///
-/// `chain` (optional) serves chain-ordered release for sol-pqtlsn (`pqtlsn_mpc::chain`): at least
-/// two RPC endpoints this seat reads finality from, which must agree (a validator on this host as
-/// `127.0.0.1:port`, or `https://`), the program whose request accounts it reads, the
+/// `chain` (optional) serves chain-ordered release for sol-pqtlsn (`pqtlsn_mpc::chain`): the RPC
+/// endpoints this seat reads, on distinct hosts, which must agree (a validator on this host as
+/// `127.0.0.1:port`, or `https://`), at the `commitment` its operator chooses (default finalized), the program whose request accounts it reads, the
 /// cluster's genesis hash (default: the validator's answer), `owner`, the Solana key (base58) that
-/// owns this seat in its seat set (the seat works only for requests whose set lists its key with
-/// this owner), and `release_cmd`, the shell command that posts its release (`PQTLSN_SOL_RELEASE`
+/// owns this seat (the seat works only for requests whose seat holds its key with this
+/// owner), and `release_cmd`, the shell command that posts its release (`PQTLSN_SOL_RELEASE`
 /// the file, `PQTLSN_SOL_REQUEST` the account; e.g. `pqtlsn-sol release ...`), its files under
 /// `release_dir`. Without it chain-ordered sessions are refused. A seat that signs for the program holds a Jorts key: in the signer
 /// (`notary-signer --jorts-seed-file`), or here with `"jorts_seed_file"` beside `"seed_file"` (the
@@ -1258,14 +1256,13 @@ fn main() {
                 ),
             }
         }
-        Commands::JortsRotate { seed_file, new_seed_file, program, seat_set, seat, epoch, expiry } => (|| {
+        Commands::JortsRotate { seed_file, new_seed_file, program, seat, epoch, expiry } => (|| {
             let cur = pqtlsn_mpc::identity::JortsSeat::beside(&read_seed(&seed_file)?, std::path::Path::new(&seed_file))
                 .map_err(|e| format!("{seed_file}: {e}"))?;
             let new_pk = pqtlsn_mpc::identity::jorts_key_from_seed(&read_seed(&new_seed_file)?).public_key();
             let rotation = pqtlsn_sol_wire::ix::Rotation {
                 program_id: b58_32("--program", &program)?,
-                seat_set: b58_32("--seat-set", &seat_set)?,
-                seat,
+                seat: b58_32("--seat", &seat)?,
                 epoch,
                 new_pk_seed: new_pk[..20].try_into().expect("20 bytes"),
                 new_pk_root: new_pk[20..].try_into().expect("20 bytes"),

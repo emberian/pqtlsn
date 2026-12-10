@@ -163,7 +163,7 @@ const REFUSALS: &[(&[u8], &str)] = &[
     (b"engine not served", "the notary does not serve this engine"),
     (b"key exchange not served", "the notary does not serve the split-hybrid key exchange"),
     (b"tail not served", "the notary does not serve this request policy (a proved tail or a prover-held tail)"),
-    (b"request shape refused", "the request account's shape does not allow this request split, engine or number of seats"),
+    (b"request shape refused", "the request account's shape does not allow this request split or engine"),
     (b"request too long", "the notary preprocesses fewer request bytes than the prover asked for"),
     (b"rho out of range", "the notary does not run this statistical parameter"),
     (b"links must be sealed", "the notary does not run unsealed links"),
@@ -181,10 +181,7 @@ const REFUSALS: &[(&[u8], &str)] = &[
         b"request not open",
         "the request account is not claimed by a bonded submitter before its deadline for this engine, on the chain the notary watches",
     ),
-    (
-        b"seat not in the request's set",
-        "the request's seat set does not list this notary's Jorts key and owner at its seat index, or the notary holds no Jorts key",
-    ),
+    (b"not the request's seat", "the request's seat does not hold this notary's Jorts key and owner, or the notary holds no Jorts key"),
 ];
 
 /// The reason for a refusal `verdict` ([`REFUSALS`]).
@@ -707,10 +704,10 @@ pub(crate) fn check_hello(
         if !reg.allows(cfg) {
             return Err(b"request shape refused");
         }
-        // The request's seat set lists this seat's key and owner at its index, checked before any
-        // work rather than at release (sol-review-3 L7; F7).
-        let pk = notary.identity.jorts_public_key().ok_or(&b"seat not in the request's set"[..])?;
-        crate::chain::check_seat(&*chain.view, &reg, seat - 1, &pk, &chain.owner).map_err(|_| &b"seat not in the request's set"[..])?;
+        // The request's seat holds this seat's key and owner, checked before any work rather than
+        // at release (sol-review-3 L7; F7).
+        let pk = notary.identity.jorts_public_key().ok_or(&b"not the request's seat"[..])?;
+        crate::chain::check_seat(&*chain.view, &reg, &pk, &chain.owner).map_err(|_| &b"not the request's seat"[..])?;
     }
     (notary.policy)(server_name).ok_or(b"server not served")
 }

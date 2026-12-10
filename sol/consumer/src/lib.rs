@@ -5,17 +5,17 @@
 //! from the consumer and a nonce), every term from the consumer account, as a pool request any
 //! prover may claim; only the pinned admin may ask, since the fees come from the consumer's token
 //! account. The answer is read straight from the request account with no CPI: owner, address,
-//! state, server, template, the query itself, the seat set and threshold, the requester, the
+//! state, server, template, the query itself, the seat, the requester, the
 //! value's type and freshness are checked, and a JSON number such as `0.0421` is stored as an
 //! integer in millionths.
 //!
 //! Instructions (`tag u8` first):
-//! * 0 `Init {sol_program (32), max_age_s u32, min_threshold u8, admin (32), prover_fee u64,
-//!   seat_fee u64, bond u64, deadline_slots u64, claim_window u64, seat_set (32), spki_sha256 (32),
+//! * 0 `Init {sol_program (32), max_age_s u32, admin (32), prover_fee u64,
+//!   seat_fee u64, bond u64, deadline_slots u64, claim_window u64, seat (32), spki_sha256 (32),
 //!   name_len u8, name, template_len u16, template, url_len u16, url, query}`
 //!   `[authority s w, consumer w, system, program_data]`, `authority` the consumer program's
 //!   upgrade authority (named by its ProgramData account);
-//! * 1 `Ask {nonce u64}` `[admin s w, consumer, request w, escrow w, seat_set w, consumer_token w,
+//! * 1 `Ask {nonce u64}` `[admin s w, consumer, request w, escrow w, seat w, consumer_token w,
 //!   mint, token_program, system, sol_program]`: the admin pays the request's rent;
 //! * 2 `Use {nonce u64}` `[consumer w, request]`;
 //! * 3 `Close {}` `[admin s, consumer, request w, escrow w, consumer_token w, mint,
@@ -27,7 +27,7 @@
 
 /// Consumer account layout.
 pub mod layout {
-    pub const MAGIC: [u8; 8] = *b"PQSLCON4";
+    pub const MAGIC: [u8; 8] = *b"PQSLCON5";
     pub const SOL_PROGRAM: usize = 8;
     /// `pqtlsn_sol_wire::digest::server_id` of [`NAME`] and [`SPKI`], computed at `Init`.
     pub const SERVER_ID: usize = 40;
@@ -35,8 +35,7 @@ pub mod layout {
     pub const TEMPLATE: usize = 72;
     pub const MAX_AGE: usize = 104; // u32
     pub const BUMP: usize = 108; // u8
-    /// The least threshold it takes an answer under.
-    pub const MIN_THRESHOLD: usize = 109; // u8
+    pub const NAME_LEN: usize = 109; // u8
     pub const URL_LEN: usize = 110; // u16
     pub const ADMIN: usize = 112; // 32
     pub const PROVER_FEE: usize = 144; // u64
@@ -47,15 +46,13 @@ pub mod layout {
     pub const PRICE_MICRO: usize = 184; // u64
     pub const PRICE_DATE: usize = 192; // u64, the server's Date
     pub const PRICE_SLOT: usize = 200; // u64
-    /// The seat set this consumer trusts. Its address is the digest of its creator, genesis,
-    /// threshold and seats' owners, first keys and expiries
-    /// (`pqtlsn_sol_wire::account::seats::digest`), and a closed set leaves a tombstone: this
-    /// address never names another set.
-    pub const SEAT_SET: usize = 208; // 32
+    /// The seat this consumer trusts. Its address is the digest of its owner, genesis, first key
+    /// and first expiry (`pqtlsn_sol_wire::account::seat::digest`), and a closed seat leaves a
+    /// tombstone: this address never names another seat.
+    pub const SEAT: usize = 208; // 32
     pub const SPKI: usize = 240; // 32
-    pub const NAME_LEN: usize = 272; // u8
-    pub const TEMPLATE_LEN: usize = 274; // u16
-    pub const NAME: usize = 276; // up to MAX_NAME
+    pub const TEMPLATE_LEN: usize = 272; // u16
+    pub const NAME: usize = 274; // up to MAX_NAME
     pub const MAX_NAME: usize = pqtlsn_sol_wire::account::request::MAX_SERVER_NAME;
     pub const QUERY: usize = (NAME + MAX_NAME + 7) & !7; // QUERY_LEN
     pub const QUERY_LEN: usize = core::mem::size_of::<pqtlsn_sol_extract::Query>();
@@ -192,8 +189,8 @@ mod program {
             at += n;
             Ok(s)
         };
-        // sol_program, max_age, min_threshold, admin, the five amounts and slot counts, seat_set, spki.
-        let fixed = take(32 + 4 + 1 + 32 + 5 * 8 + 32 + 32)?;
+        // sol_program, max_age, admin, the five amounts and slot counts, seat, spki.
+        let fixed = take(32 + 4 + 32 + 5 * 8 + 32 + 32)?;
         let name_len = usize::from(take(1)?[0]);
         let name = take(name_len)?;
         let tpl_len = usize::from(u16::from_le_bytes(take(2)?.try_into().map_err(|_| BAD)?));
@@ -204,7 +201,7 @@ mod program {
         if at != d.len() || name.is_empty() || name_len > L::MAX_NAME || tpl.is_empty() || tpl_len > L::MAX_TEMPLATE || url_len > L::MAX_URL {
             return Err(BAD);
         }
-        let spki: [u8; 32] = arr(fixed, 32 + 4 + 1 + 32 + 40 + 32)?;
+        let spki: [u8; 32] = arr(fixed, 32 + 4 + 32 + 40 + 32)?;
         let server_id = pqtlsn_sol_wire::digest::server_id(&Kec, name, &spki).ok_or(BAD)?;
         let template = pqtlsn_sol_wire::digest::template_digest(&Kec, tpl);
         let (addr, bump) = Address::find_program_address(&[L::SEED], id);
@@ -229,10 +226,9 @@ mod program {
         c[..8].copy_from_slice(&L::MAGIC);
         c[L::SOL_PROGRAM..L::SOL_PROGRAM + 32].copy_from_slice(&fixed[..32]);
         c[L::MAX_AGE..L::MAX_AGE + 4].copy_from_slice(&fixed[32..36]);
-        c[L::MIN_THRESHOLD] = fixed[36];
-        c[L::ADMIN..L::ADMIN + 32].copy_from_slice(&fixed[37..69]);
-        c[L::PROVER_FEE..L::PROVER_FEE + 40].copy_from_slice(&fixed[69..109]);
-        c[L::SEAT_SET..L::SEAT_SET + 32].copy_from_slice(&fixed[109..141]);
+        c[L::ADMIN..L::ADMIN + 32].copy_from_slice(&fixed[36..68]);
+        c[L::PROVER_FEE..L::PROVER_FEE + 40].copy_from_slice(&fixed[68..108]);
+        c[L::SEAT..L::SEAT + 32].copy_from_slice(&fixed[108..140]);
         c[L::SPKI..L::SPKI + 32].copy_from_slice(&spki);
         c[L::BUMP] = bump;
         c[L::SERVER_ID..L::SERVER_ID + 32].copy_from_slice(&server_id);
@@ -249,7 +245,7 @@ mod program {
 
     /// The admin asks; every term of the request is the consumer's.
     fn ask(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
-        let [admin, consumer, request, escrow, seat_set, token_acc, mint, token, system, sol] = a else {
+        let [admin, consumer, request, escrow, seat, token_acc, mint, token, system, sol] = a else {
             return Err(ProgramError::NotEnoughAccountKeys);
         };
         consumer_ok(id, consumer)?;
@@ -279,7 +275,7 @@ mod program {
             if sol.address().as_array() != &arr::<32>(&c, L::SOL_PROGRAM)? {
                 return Err(ProgramError::IncorrectProgramId);
             }
-            if seat_set.address().as_array() != &arr::<32>(&c, L::SEAT_SET)? {
+            if seat.address().as_array() != &arr::<32>(&c, L::SEAT)? {
                 return Err(STATE);
             }
             let u64_at = |at: usize| arr::<8>(&c, at).map(u64::from_le_bytes);
@@ -311,7 +307,7 @@ mod program {
             InstructionAccount::readonly_signer(consumer.address()),
             InstructionAccount::writable(request.address()),
             InstructionAccount::writable(escrow.address()),
-            InstructionAccount::writable(seat_set.address()),
+            InstructionAccount::writable(seat.address()),
             InstructionAccount::writable(token_acc.address()),
             InstructionAccount::readonly(mint.address()),
             InstructionAccount::readonly(token.address()),
@@ -320,7 +316,7 @@ mod program {
         let view = InstructionView { program_id: sol.address(), data: &data[..n], accounts: &metas };
         let b = [bump];
         let seeds = [Seed::from(L::SEED), Seed::from(&b)];
-        invoke_signed(&view, &[&*admin, &*consumer, &*request, &*escrow, &*seat_set, &*token_acc, &*mint, &*token, &*system], &[Signer::from(&seeds)])
+        invoke_signed(&view, &[&*admin, &*consumer, &*request, &*escrow, &*seat, &*token_acc, &*mint, &*token, &*system], &[Signer::from(&seeds)])
     }
 
     /// The admin closes a settled request of this consumer: the sol-pqtlsn program checks that it
@@ -377,15 +373,14 @@ mod program {
         let r = request.try_borrow()?;
         let ans = account::answer(&r).ok_or(ProgramError::Custom(1))?;
         // The server, the template and the very query this consumer asks: an answer to another
-        // question (another JSON pointer on the same server) is not this one. And the seats it
-        // trusts, at its threshold, for a request it made. Either engine: no forged answer
-        // survives the asymmetric one either.
+        // question (another JSON pointer on the same server) is not this one. And the seat it
+        // trusts, for a request it made. Either engine: no forged answer survives the asymmetric
+        // one either.
         if ans.server_id != arr::<32>(&c, L::SERVER_ID)?
             || ans.template != arr::<32>(&c, L::TEMPLATE)?
             || ans.query.get(..L::QUERY_LEN) != Some(&c[L::QUERY..L::QUERY + L::QUERY_LEN])
             || ans.kind != pqtlsn_sol_extract::TYPE_NUMBER
-            || ans.seat_set != arr::<32>(&c, L::SEAT_SET)?
-            || ans.threshold < c[L::MIN_THRESHOLD]
+            || ans.seat != arr::<32>(&c, L::SEAT)?
             || ans.requester != *consumer.address().as_array()
         {
             return Err(ProgramError::Custom(2));

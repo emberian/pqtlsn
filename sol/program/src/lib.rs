@@ -1,8 +1,8 @@
 //! sol-pqtlsn: a Solana program that registers a web request, takes the commitment to the server's
-//! encrypted response before anyone on the prover's side can read it, counts the notary seats'
-//! Jorts Everyday80 signatures on the session's key schedule, and then opens the response itself:
-//! ChaCha20-Poly1305 from record 0, HTTP/1.1 framing, and a JSON pointer or byte range, leaving the
-//! value in the request account for any program to read.
+//! encrypted response before anyone on the prover's side can read it, takes the notary seat's
+//! Jorts Everyday80 signed release of the session's traffic secret, and then opens the response
+//! itself: ChaCha20-Poly1305 from record 0, HTTP/1.1 framing, and a JSON pointer or byte range,
+//! leaving the value in the request account for any program to read.
 //!
 //! Zero heap; every frame under 4 KB. Instruction and account layouts are in
 //! `pqtlsn_sol_wire::{ix, account}`.
@@ -16,8 +16,7 @@ pub mod open;
 pub mod tail {
     use crate::open::OpenState;
     use pqtlsn_sol_extract::{Extractor, Query};
-    use pqtlsn_sol_wire::account::{request as rq, seats as st};
-    use pqtlsn_sol_wire::release::SHARE_LEN;
+    use pqtlsn_sol_wire::account::request as rq;
 
     pub const QUERY: usize = rq::QUERY;
     pub const EXT: usize = core::mem::size_of::<Extractor>();
@@ -30,16 +29,10 @@ pub mod tail {
             && crate::open::MAX_QUERIES == rq::MAX_QUERIES
     );
 
-    /// Seat `k`'s released share at `shares(n) + 32 k` (valid where bit `k` of `RELEASED_SEATS`
-    /// is set).
-    #[must_use]
-    pub const fn shares(n: usize) -> usize {
-        QUERY + ((n * rq::QUERY_SIZE + 7) & !7)
-    }
-    /// The [`OpenState`].
+    /// The [`OpenState`], after the queries.
     #[must_use]
     pub const fn open(n: usize) -> usize {
-        shares(n) + st::MAX * SHARE_LEN
+        QUERY + ((n * rq::QUERY_SIZE + 7) & !7)
     }
     /// The queries' committed extractors, then their speculative ones (`crate::open::Readers`).
     #[must_use]

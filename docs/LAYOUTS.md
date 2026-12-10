@@ -10,54 +10,38 @@ Do not edit by hand: CI regenerates this file and fails if it differs. Every off
 
 ## Accounts
 
-The seat set and the request are PDAs of the program and open with an 8-byte magic whose last character is the layout's version: a reader compares all eight bytes and refuses anything else. Integers are little-endian.
+The seat and the request are PDAs of the program and open with an 8-byte magic whose last character is the layout's version: a reader compares all eight bytes and refuses anything else. Integers are little-endian.
 
 | account | magic | seeds |
 |---|---|---|
-| seat set | `PQSLSTS5` (closed: `PQSLSTSX`, 8 bytes, for good) | `["seats", seats::digest(creator, genesis, t, rows)]` |
-| seat set vault (Token-2022 account) | — | `["vault", seat_set]` |
-| request | `PQSLREQ7` | `["request", requester, nonce (u64)]` |
+| seat | `PQSLSEA1` (closed: `PQSLSEAX`, 8 bytes, for good) | `["seat", seat::digest(owner, genesis, pk_seed, pk_root, expiry)]` |
+| request | `PQSLREQ8` | `["request", requester, nonce (u64)]` |
 | request escrow (Token-2022 account) | — | `["escrow", request]` |
 | response buffer: a 32-byte head (the request's address), then the response records as the wire carried them | — | an account the submitter creates at `Commit`, named in `request::BUFFER` |
 
-### Seat set
+### Seat
 
-`pqtlsn_sol_wire::account::seats`: a header, then 4 seat records of `SEAT_LEN` bytes.
+`pqtlsn_sol_wire::account::seat`: who created it and is paid its fees, its Jorts Everyday80 key, and which leaves of that key signed on-chain.
 
 | offset | bytes | field | type |
 |---:|---:|---|---|
 | 0 | 8 | `MAGIC` | 8 |
-| 8 | 32 | `CREATOR` | 32 |
+| 8 | 32 | `OWNER` | 32 |
 | 40 | 32 | `DIGEST` | 32 |
 | 72 | 32 | `GENESIS` | 32 |
-| 104 | 1 | `N` | u8 |
-| 105 | 1 | `T` | u8 |
-| 106 | 1 | `BUMP` | u8 |
-| 107 | 1 | `VAULT_BUMP` | u8 |
-| 108 | 4 | `OPEN_REQUESTS` | u32 |
-| 112 | 880 | `SEAT0 (seat records)` | MAX x SEAT_LEN |
+| 104 | 20 | `PK_SEED` | 20 |
+| 124 | 20 | `PK_ROOT` | 20 |
+| 144 | 4 | `EPOCH` | u32 |
+| 148 | 4 | `OPEN_REQUESTS` | u32 |
+| 152 | 8 | `EXPIRY` | u64 (slot) |
+| 160 | 128 | `LEAVES` | bitmap |
+| 288 | 1 | `BUMP` | u8 |
 
-Length: 992 bytes.
-
-### Seat record (at `SEAT0 + k * SEAT_LEN`)
-
-One seat of a set: who withdraws its fees, its Jorts Everyday80 key, and which leaves of that key signed on-chain.
-
-| offset | bytes | field | type |
-|---:|---:|---|---|
-| 0 | 32 | `OWNER` | 32 |
-| 32 | 20 | `PK_SEED` | 20 |
-| 52 | 20 | `PK_ROOT` | 20 |
-| 72 | 4 | `EPOCH` | u32 |
-| 76 | 8 | `EARNED` | u64 |
-| 84 | 128 | `LEAVES` | bitmap |
-| 212 | 8 | `EXPIRY` | u64 (slot) |
-
-Length: 220 bytes.
+Length: 289 bytes.
 
 ### Request head
 
-`pqtlsn_sol_wire::account::request`, up to `HEAD_LEN`. After it: the `N_QUERIES` queries (`pqtlsn_sol_extract::Query`, 196 bytes each, at most 8) at `QUERY` = 1032, then the program's own state (released shares, the open's progress and the queries' extractors, `pqtlsn_sol_program::tail`), the result rows of queries 1.. at `RESULTS` (136 bytes each: code u32, kind u8, length u8, value at 8), then the template's `TEMPLATE_LEN` bytes as the account's last bytes (`request::template_bytes`; at most 4096).
+`pqtlsn_sol_wire::account::request`, up to `HEAD_LEN`. After it: the `N_QUERIES` queries (`pqtlsn_sol_extract::Query`, 196 bytes each, at most 8) at `QUERY` = 984, then the program's own state (the open's progress and the queries' extractors, `pqtlsn_sol_program::tail`), the result rows of queries 1.. at `RESULTS` (136 bytes each: code u32, kind u8, length u8, value at 8), then the template's `TEMPLATE_LEN` bytes as the account's last bytes (`request::template_bytes`; at most 4096).
 
 | offset | bytes | field | type |
 |---:|---:|---|---|
@@ -66,10 +50,13 @@ Length: 220 bytes.
 | 9 | 1 | `BUMP` | u8 |
 | 10 | 1 | `ESCROW_BUMP` | u8 |
 | 11 | 1 | `MODE` | u8 |
-| 12 | 4 | `RELEASED_SEATS` | u32 bitmap |
+| 12 | 1 | `ENGINE` | u8 |
+| 13 | 1 | `SETTLED` | u8 |
+| 14 | 1 | `SEALED` | u8 |
+| 15 | 1 | `N_QUERIES` | u8 |
 | 16 | 8 | `NONCE` | u64 |
 | 24 | 32 | `REQUESTER` | 32 |
-| 56 | 32 | `SEAT_SET` | 32 |
+| 56 | 32 | `SEAT` | 32 |
 | 88 | 32 | `SPKI_SHA256` | 32 |
 | 120 | 32 | `SERVER_ID` | 32 |
 | 152 | 32 | `TEMPLATE` | 32 |
@@ -78,51 +65,37 @@ Length: 220 bytes.
 | 248 | 32 | `RESP_COMMIT` | 32 |
 | 280 | 32 | `SATS_COMMIT` | 32 |
 | 312 | 32 | `SID` | 32 |
-| 344 | 4 | `N_RECORDS` | u32 |
-| 348 | 1 | `THRESHOLD` | u8 |
-| 349 | 1 | `ENGINE` | u8 |
-| 350 | 1 | `SETTLED` | u8 |
-| 351 | 1 | *unused* | |
-| 352 | 8 | `CREATED_SLOT` | u64 |
-| 360 | 8 | `DEADLINE_SLOT` | u64 |
-| 368 | 8 | `CLAIM_SLOT` | u64 |
-| 376 | 8 | `COMMIT_SLOT` | u64 |
-| 384 | 8 | `PROVER_FEE` | u64 |
-| 392 | 8 | `BOND` | u64 |
-| 400 | 2 | `URL_LEN` | u16 |
-| 402 | 238 | `URL` | bytes |
-| 640 | 4 | `RESULT_CODE` | u32 |
-| 644 | 1 | `RESULT_KIND` | u8 |
-| 645 | 1 | `RESULT_LEN` | u8 |
-| 646 | 1 | `RESULT_QUERY` | u8 |
-| 647 | 1 | *unused* | |
-| 648 | 8 | `RESULT_DATE` | u64 (unix s) |
-| 656 | 128 | `RESULT_VALUE` | bytes |
-| 784 | 8 | `RESULT_SLOT` | u64 |
-| 792 | 8 | `CLAIM_WINDOW` | u64 (slots) |
-| 800 | 4 | `SILENT` | u32 bitmap |
-| 804 | 8 | `SEAT_FEE` | u64 |
-| 812 | 4 | `WRONG` | u32 bitmap |
-| 816 | 2 | `TEMPLATE_LEN` | u16 |
-| 818 | 1 | `N_QUERIES` | u8 |
-| 819 | 1 | `REQUEST_SHAPE` | u8 |
-| 820 | 1 | `DISCLOSURE` | u8 |
-| 821 | 1 | `FACT_POSTED` | u8 |
-| 822 | 2 | *unused* | |
-| 824 | 4 | `BUFFER_LEN` | u32 |
-| 828 | 1 | `SEALED` | u8 |
-| 829 | 3 | *unused* | |
-| 832 | 4 | `RECONSTRUCTED` | u32 bitmap |
-| 836 | 4 | `RESULTS` | u32 (offset) |
-| 840 | 24 | *unused* | |
-| 864 | 32 | `PAYER` | 32 |
-| 896 | 32 | `PAD` | 32 |
-| 928 | 32 | `BUFFER` | 32 (address) |
-| 960 | 34 | `FACT_POLICY` | fact::FactPolicy |
-| 994 | 32 | `FACT_DIGEST` | 32 |
-| 1026 | 6 | *unused* | |
+| 344 | 32 | `PAYER` | 32 |
+| 376 | 32 | `PAD` | 32 |
+| 408 | 32 | `BUFFER` | 32 (address) |
+| 440 | 32 | `FACT_DIGEST` | 32 |
+| 472 | 8 | `CREATED_SLOT` | u64 |
+| 480 | 8 | `DEADLINE_SLOT` | u64 |
+| 488 | 8 | `CLAIM_SLOT` | u64 |
+| 496 | 8 | `COMMIT_SLOT` | u64 |
+| 504 | 8 | `CLAIM_WINDOW` | u64 (slots) |
+| 512 | 8 | `PROVER_FEE` | u64 |
+| 520 | 8 | `SEAT_FEE` | u64 |
+| 528 | 8 | `BOND` | u64 |
+| 536 | 8 | `RESULT_SLOT` | u64 |
+| 544 | 8 | `RESULT_DATE` | u64 (unix s) |
+| 552 | 4 | `N_RECORDS` | u32 |
+| 556 | 4 | `BUFFER_LEN` | u32 |
+| 560 | 4 | `RESULT_CODE` | u32 |
+| 564 | 4 | `RESULTS` | u32 (offset) |
+| 568 | 2 | `TEMPLATE_LEN` | u16 |
+| 570 | 2 | `URL_LEN` | u16 |
+| 572 | 1 | `REQUEST_SHAPE` | u8 |
+| 573 | 1 | `DISCLOSURE` | u8 |
+| 574 | 1 | `FACT_POSTED` | u8 |
+| 575 | 1 | `RESULT_KIND` | u8 |
+| 576 | 1 | `RESULT_LEN` | u8 |
+| 577 | 1 | `RESULT_QUERY` | u8 |
+| 578 | 34 | `FACT_POLICY` | fact::FactPolicy |
+| 612 | 128 | `RESULT_VALUE` | bytes |
+| 740 | 244 | `URL` | bytes |
 
-Length: 1032 bytes.
+Length: 984 bytes.
 
 ### Request states and modes
 
@@ -137,22 +110,22 @@ Length: 1032 bytes.
 | NO_ANSWER | 6 |
 | EXPIRED | 7 |
 
-`RESULT_CODE` of an EXPIRED request: uncommitted 1, seats silent 2.
+`RESULT_CODE` of an EXPIRED request: uncommitted 1, seat silent 2, fact never posted 4.
 
 | `MODE` | value |
 |---|---:|
 | pool (a prover claims with a bond) | 0 |
 | self (the requester is its own prover) | 1 |
 
-### Seat set events
+### Seat events
 
-`sol_log_data` with `["pqtlsn/seat", kind, seat_set (32), seat u8, epoch (u32), pk_seed || pk_root (40), expiry (u64)]`; kind register 1, rotate 2, expire 3.
+`sol_log_data` with `["pqtlsn/seat", kind, seat (32), epoch (u32), pk_seed || pk_root (40), expiry (u64)]`; kind register 1, rotate 2, expire 3.
 
 ## Signed bytes
 
 ### Statement `H_C`
 
-`pqtlsn_sol_wire::statement::Statement`, tag `sol-pqtlsn/C/v6`. The seats sign these bytes with ML-DSA-87 (receipts) and their Keccak-256 (`Statement::digest`) inside each Jorts release. At most 4 seats.
+`pqtlsn_sol_wire::statement::Statement`, tag `sol-pqtlsn/C/v6`. The seats sign these bytes with ML-DSA-87 (receipts) and their Keccak-256 (`Statement::digest`) inside the Jorts release. At most 4 seats off-chain; one under chain-ordered release (`Statement::check_chain_profile`).
 
 | offset | bytes | field | type |
 |---:|---:|---|---|
@@ -185,7 +158,7 @@ Length: 482 bytes.
 
 ### Seat release message
 
-`pqtlsn_sol_wire::release::SeatRelease`: the fields a seat signs to release its share, as it read them from the request account. The Jorts Everyday80 signature is over `Keccak-256("sol-pqtlsn/release/v1" || these bytes)`.
+`pqtlsn_sol_wire::release::SeatRelease`: the fields the seat signs to release its masked secret (`SATS_0 xor pad`), as it read them from the request account. The Jorts Everyday80 signature is over `Keccak-256("sol-pqtlsn/release/v2" || these bytes)`.
 
 | offset | bytes | field | type |
 |---:|---:|---|---|
@@ -194,10 +167,9 @@ Length: 482 bytes.
 | 64 | 32 | `statement_digest` | 32 |
 | 96 | 32 | `resp_commit` | 32 |
 | 128 | 4 | `n_records` | u32 |
-| 132 | 1 | `seat` | u8 |
-| 133 | 32 | `share` | 32 |
+| 132 | 32 | `masked` | 32 |
 
-Length: 165 bytes.
+Length: 164 bytes.
 
 ## Instructions
 
@@ -205,22 +177,22 @@ The first data byte is the tag. Account lists are in the doc comment of each tag
 
 | instruction | tag |
 |---|---:|
-| `ROTATE_SEAT_ROOT` | 4 |
 | `CLAIM` | 7 |
 | `COMMIT` | 8 |
-| `RELEASE` | 9 |
-| `RECONSTRUCT` | 10 |
 | `SETTLE` | 12 |
 | `CLOSE_REQUEST` | 13 |
-| `WITHDRAW_EARNED` | 16 |
-| `EXPIRE_SEAT` | 17 |
-| `CLOSE_SEAT_SET` | 19 |
 | `WRITE` | 23 |
 | `SEAL` | 24 |
 | `OPEN` | 25 |
 | `CLOSE_BUFFER` | 26 |
-| `CREATE_SEAT_SET` | 27 |
+| `POST_FACT` | 28 |
 | `CREATE_REQUEST` | 30 |
+| `CREATE_SEAT` | 31 |
+| `ROTATE_SEAT_ROOT` | 32 |
+| `RELEASE` | 33 |
+| `EXPIRE_SEAT` | 34 |
+| `CLOSE_SEAT` | 35 |
+| `FACT_RELEASE` | 36 |
 
 ### `COMMIT` data
 
@@ -255,30 +227,20 @@ Length: 13 bytes.
 | offset | bytes | field | type |
 |---:|---:|---|---|
 | 0 | 1 | `tag` | u8 |
-| 1 | 1 | `seat` | u8 |
-| 2 | 32 | `share` | 32 |
-| 34 | 868 | `sig` | jorts::SIG_LEN |
+| 1 | 32 | `masked` | 32 |
+| 33 | 868 | `sig` | jorts::SIG_LEN |
 
-Length: 902 bytes.
-
-### `RECONSTRUCT` data
-
-`ix::reconstruct`.
-
-| offset | bytes | field | type |
-|---:|---:|---|---|
-| 0 | 1 | `tag` | u8 |
-| 1 | 4 | `seats` | u32 bitmap |
-
-Length: 5 bytes.
+Length: 901 bytes.
 
 ### Data with no encoder in the crate
 
 | instruction | data after the tag |
 |---|---|
 | `OPEN` | `budget u32` |
-| `SEAL`, `SETTLE`, `CLOSE_REQUEST`, `CLOSE_BUFFER`, `CLOSE_SEAT_SET` | none |
-| `CREATE_SEAT_SET`, `ROTATE_SEAT_ROOT`, `WITHDRAW_EARNED`, `EXPIRE_SEAT` | in the doc comment of the tag (`ix.rs`) |
+| `SEAL`, `SETTLE`, `CLOSE_REQUEST`, `CLOSE_BUFFER`, `EXPIRE_SEAT`, `CLOSE_SEAT` | none |
+| `POST_FACT` | `output u8` |
+| `FACT_RELEASE` | `sig (jorts::SIG_LEN)` |
+| `CREATE_SEAT`, `ROTATE_SEAT_ROOT` | in the doc comment of the tag (`ix.rs`) |
 
 ### `CREATE_REQUEST` data
 
@@ -316,11 +278,11 @@ Length: 5 bytes.
 | `jorts::PK_LEN` | 40 |
 | `jorts::SIG_LEN` | 868 |
 | `jorts::LEAVES` (per key) | 1024 |
-| `release::SHARE_LEN` | 32 |
+| `release::MASKED_LEN` | 32 |
 | `ix::COMMIT_LEN` | 551 |
-| `ix::RELEASE_LEN` | 902 |
+| `ix::RELEASE_LEN` | 901 |
 | `request::MAX_TEMPLATE` | 4096 |
-| `request::MAX_URL` | 238 |
+| `request::MAX_URL` | 244 |
 | `request::MAX_SERVER_NAME` | 255 |
 | `request::RELEASE_WINDOW_SLOTS` | 150 |
 | `request::MAX_BUFFER` | 66580 |
@@ -343,5 +305,5 @@ Every hash is Keccak-256 with the legacy padding (`sol_keccak256`), the domain s
 | `pqtlsn/rhdr` | a record's header-and-tag leaf |
 | `pqtlsn/chunk` | a 64-byte ciphertext chunk leaf |
 | `pqtlsn/node` | a Merkle node |
-| `sol-pqtlsn/release/v1` | a seat's release |
-| `sol-pqtlsn/rotate/v2` | a seat's key rotation |
+| `sol-pqtlsn/release/v2` | a seat's release |
+| `sol-pqtlsn/rotate/v3` | a seat's key rotation |

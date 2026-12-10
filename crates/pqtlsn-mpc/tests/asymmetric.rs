@@ -517,12 +517,12 @@ use std::sync::{Arc, Mutex};
 
 const ACCT: [u8; 32] = [0xac; 32];
 const SUBMITTER: [u8; 32] = [0x5b; 32];
-/// The notary's seat set, and the Solana key that owns the notary's seat in it.
-const SEAT_SET: [u8; 32] = [0x5e; 32];
+/// The notary's seat, and the Solana key that owns it.
+const SEAT: [u8; 32] = [0x5e; 32];
 const OWNER: [u8; 32] = [0x0e; 32];
 
-/// Request account [`ACCT`] for [`REQUEST`], claimed by [`SUBMITTER`], naming a one-seat set that
-/// lists the notary's Jorts key `pk` with [`OWNER`].
+/// Request account [`ACCT`] for [`REQUEST`], claimed by [`SUBMITTER`], naming a seat that holds
+/// the notary's Jorts key `pk` with [`OWNER`].
 fn register(chain: &FakeChain, pk: [u8; pqtlsn_sol_wire::jorts::PK_LEN]) {
     register_for(chain, pk, REQUEST);
 }
@@ -531,7 +531,7 @@ fn register(chain: &FakeChain, pk: [u8; pqtlsn_sol_wire::jorts::PK_LEN]) {
 fn register_for(chain: &FakeChain, pk: [u8; pqtlsn_sol_wire::jorts::PK_LEN], request: &[u8]) {
     use pqtlsn_tls::request::{encode_template, redact, template_digest};
     let private = [bearer_range()];
-    chain.add_seat_set(SEAT_SET, &[(OWNER, pk)]);
+    chain.add_seat(SEAT, OWNER, pk);
     chain.register(ACCT, SUBMITTER, 1_000, template_digest(&encode_template(&redact(request, &private), &private)));
 }
 
@@ -609,21 +609,19 @@ fn a_seat_refuses_a_request_one_byte_off_the_request_accounts_template() {
 }
 
 /// The notary's one release on `chain`: signed with `pk` over the commitment the prover posted
-/// (`digest`, `resp`, `n_records`), and, the set being one seat at threshold one, its share is the
-/// secret itself.
+/// (`digest`, `resp`, `n_records`), and its masked secret xor the posted pad is the secret.
 fn check_release(chain: &FakeChain, pk: &[u8; 40], digest: &[u8; 32], resp: &[u8; 32], n_records: u32, sats: &[u8]) {
     use pqtlsn_sol_wire::release::SeatRelease;
     let posted = chain.releases.lock().unwrap().clone();
     assert_eq!(posted.len(), 1, "one release, posted by the notary itself");
-    let (req, seat, share, sig) = &posted[0];
-    let rel =
-        SeatRelease { program_id: [0; 32], request: *req, statement_digest: *digest, resp_commit: *resp, n_records, seat: *seat, share: *share };
+    let (req, masked, sig) = &posted[0];
+    let rel = SeatRelease { program_id: [0; 32], request: *req, statement_digest: *digest, resp_commit: *resp, n_records, masked: *masked };
     let h = pqtlsn_crypto::keccak::Keccak256;
     assert_eq!(pqtlsn_sol_wire::jorts::verify(&h, pk, &rel.digest(&h), sig.as_slice().try_into().unwrap()), Some(0));
-    // The one seat's share is SATS_0 xor the prover's pad, which went on-chain with the commitment.
-    assert_ne!(&share[..], sats, "the seat never held SATS_0");
+    // The seat's release is SATS_0 xor the prover's pad, which went on-chain with the commitment.
+    assert_ne!(&masked[..], sats, "the seat never held SATS_0");
     let pad = chain.pad(req).expect("the commitment carried the pad");
-    assert_eq!(share.iter().zip(&pad).map(|(a, b)| a ^ b).collect::<Vec<u8>>(), sats, "share xor pad is SATS_0");
+    assert_eq!(masked.iter().zip(&pad).map(|(a, b)| a ^ b).collect::<Vec<u8>>(), sats, "masked xor pad is SATS_0");
 }
 
 /// Leaves the seat's Jorts journal at `journal` records as spent; the journal must be the one the
@@ -805,22 +803,21 @@ fn a_lying_view_makes_the_two_party_notary_release_early_and_nothing_releases_th
     let (d, pad) = lie.posted.lock().unwrap().unwrap();
     let early = lying.releases.lock().unwrap().clone();
     assert_eq!(early.len(), 1, "the notary released into the lying view");
-    let (_, _, share, early_sig) = early[0].clone();
-    assert_eq!(share.iter().zip(&pad).map(|(a, b)| a ^ b).collect::<Vec<u8>>(), seen.sats, "the early share and the pad give SATS_0");
+    let (_, masked, early_sig) = early[0].clone();
+    assert_eq!(masked.iter().zip(&pad).map(|(a, b)| a ^ b).collect::<Vec<u8>>(), seen.sats, "the early release and the pad give SATS_0");
     // The prover seals a response of its choosing under SATS_0 and commits it on the real chain.
     let forged = seal_record(&seen.sats, b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
     let resp = pqtlsn_mpc::quorum::chain_response_commitment(std::slice::from_ref(&forged)).unwrap();
     assert!(real.post_commitment(&ACCT, &SUBMITTER, &d, &resp, 1, &pad));
     // No release under it: the journal holds the one for (ACCT, D), over R*.
     let shown = Registration::read(&lying.account(&ACCT).unwrap().unwrap()).unwrap();
-    let rel =
-        |resp_commit, n_records| SeatRelease { program_id: [0; 32], request: ACCT, statement_digest: d, resp_commit, n_records, seat: 0, share };
+    let rel = |resp_commit, n_records| SeatRelease { program_id: [0; 32], request: ACCT, statement_digest: d, resp_commit, n_records, masked };
     assert!(id.release_jorts(&n.release.signed_message, &rel(resp, 1)).is_err(), "a release over the landed commitment");
     assert_eq!(id.release_jorts(&n.release.signed_message, &rel(shown.resp_commit, shown.n_records)).unwrap(), early_sig, "the journaled one");
     assert_eq!(leaves_spent(&journal), 1);
     assert!(real.releases.lock().unwrap().is_empty(), "nothing released on the real chain");
     let reg = Registration::read(&real.account(&ACCT).unwrap().unwrap()).unwrap();
-    assert_eq!((reg.state, reg.released_seats), (pqtlsn_sol_wire::account::request::COMMITTED, 0), "committed, never released");
+    assert_eq!(reg.state, pqtlsn_sol_wire::account::request::COMMITTED, "committed, never released");
     let _ = std::fs::remove_file(&journal);
 }
 
@@ -843,8 +840,8 @@ fn open_record(secret: &[u8], rec: &[u8]) -> Option<Vec<u8>> {
 ///
 /// The control (`deviate` false) hands the same oracle to a prover that garbles honestly, which
 /// no real prover could have (the next test shows what an honest one holds at its commitment):
-/// then the proof verifies and the release lands over `R*`, so the proof is what refuses the
-/// forgery, and the test would see a release if it did not.
+/// then the proof verifies, the release lands over `R*` and the real request is RELEASED, so the
+/// proof is what refuses the forgery, and the test would see a release if it did not.
 #[test]
 fn a_prover_that_learned_the_secret_early_commits_its_forgery_and_gets_no_release() {
     for deviate in [true, false] {
@@ -914,15 +911,23 @@ fn early_secret_forgery(deviate: bool) {
     let (sats, forged, r_star) = forge.held.lock().unwrap().clone().expect("the prover committed");
     assert_eq!(sats, seen.sats, "the prover held SATS_0 before the notary revealed anything");
     assert_eq!(open_record(&sats, &forged).unwrap(), [FORGED, &[0x17]].concat(), "the forgery opens under the secret");
-    for chain in [&real, &view] {
+    // R* is on both chains. The notary releases only to the real chain, and a release moves the
+    // request to RELEASED at once: the real one is RELEASED exactly when a release landed.
+    use pqtlsn_sol_wire::account::request::{COMMITTED, RELEASED};
+    for (chain, state) in [(&real, if deviate { COMMITTED } else { RELEASED }), (&view, COMMITTED)] {
         let reg = Registration::read(&chain.account(&ACCT).unwrap().unwrap()).unwrap();
-        assert_eq!((reg.state, reg.resp_commit, reg.n_records), (pqtlsn_sol_wire::account::request::COMMITTED, r_star, 1), "R* is on the chain");
+        assert_eq!((reg.state, reg.resp_commit, reg.n_records), (state, r_star, 1), "R* is on the chain (deviate={deviate})");
     }
     if !deviate {
         // The on-chain release is what a forgery needs. (The notary then waits to see it on its own
         // view, which this test does not feed, so the off-chain receipt does not complete.)
         assert_eq!(real.releases.lock().unwrap().len(), 1, "the control: released over R* ({:?})", r.as_ref().err());
-        assert_eq!(real.releases.lock().unwrap()[0].2.iter().zip(&real.pad(&ACCT).unwrap()).map(|(a, b)| a ^ b).collect::<Vec<u8>>(), seen.sats);
+        assert!(view.releases.lock().unwrap().is_empty());
+        assert_eq!(
+            real.releases.lock().unwrap()[0].1.iter().zip(&real.pad(&ACCT).unwrap()).map(|(a, b)| a ^ b).collect::<Vec<u8>>(),
+            seen.sats,
+            "masked xor pad is SATS_0"
+        );
         assert_eq!(leaves_spent(&journal), 1);
         let _ = std::fs::remove_file(&journal);
         return;
@@ -934,8 +939,6 @@ fn early_secret_forgery(deviate: bool) {
     assert!(session.parties[NOTARY].signed_statement().is_none(), "nothing signed");
     assert!(real.releases.lock().unwrap().is_empty() && view.releases.lock().unwrap().is_empty(), "no release on either chain");
     assert_eq!(leaves_spent(&journal), 0, "no Jorts leaf spent");
-    let reg = Registration::read(&real.account(&ACCT).unwrap().unwrap()).unwrap();
-    assert_eq!((reg.state, reg.released_seats), (pqtlsn_sol_wire::account::request::COMMITTED, 0), "committed, never released");
     let _ = std::fs::remove_file(&journal);
 }
 
@@ -994,7 +997,7 @@ fn an_honest_prover_holds_nothing_that_opens_the_response_before_the_release() {
     // Only the release gave it SATS_0: the posted masked secret xor its pad.
     let released = chain.releases.lock().unwrap().clone();
     assert_eq!(released.len(), 1);
-    let masked = released[0].2;
+    let masked = released[0].1;
     assert_eq!(masked.iter().zip(&pad).map(|(a, b)| a ^ b).collect::<Vec<u8>>(), seen.sats);
     assert_eq!(n.release.server_application_traffic_secret, seen.sats);
     // Over the records it committed, which are the server's.
@@ -1090,14 +1093,14 @@ fn remote_notary_serves_chain_order_only_for_an_open_request_it_can_watch() {
     let why = refused(connect_prover(cfg([0x01; 32]), policy.clone(), std::net::TcpStream::connect(addr).unwrap()));
     assert!(why.starts_with("the request account is not claimed"), "{why}");
     assert!(t.join().unwrap()[0].is_err());
-    // sol-review-3 L7: a request whose seat set lists another owner at this seat's index is
-    // refused at the hello, before any work.
-    chain.add_seat_set(SEAT_SET, &[([0xee; 32], key().public_key())]);
+    // sol-review-3 L7: a request whose seat has another owner is refused at the hello, before any
+    // work.
+    chain.add_seat(SEAT, [0xee; 32], key().public_key());
     let (addr, t) = serve(Some(watch.clone()), 1);
     let why = refused(connect_prover(cfg(ACCT), policy.clone(), std::net::TcpStream::connect(addr).unwrap()));
-    assert!(why.starts_with("the request's seat set does not list"), "{why}");
+    assert!(why.starts_with("the request's seat does not hold"), "{why}");
     assert!(t.join().unwrap()[0].is_err());
-    chain.add_seat_set(SEAT_SET, &[(OWNER, key().public_key())]);
+    chain.add_seat(SEAT, OWNER, key().public_key());
 
     // Open: served, signed after the finalized commitment, Jorts signature checked by the prover.
     let (addr, t) = serve(Some(watch), 1);
@@ -1136,7 +1139,7 @@ fn proved_tail_under_chain_order(
     req.extend_from_slice(&body);
     let chain = Arc::new(FakeChain::default());
     let pk = pqtlsn_crypto::jorts::JortsKey::generate([4; 32], [5; 20]).public_key();
-    chain.add_seat_set(SEAT_SET, &[(OWNER, pk)]);
+    chain.add_seat(SEAT, OWNER, pk);
     let private = [proved_tail_bearer(&req)];
     chain.register(ACCT, SUBMITTER, 1_000, template_digest(&encode_template(&redact(&req, &private), &private)));
     chain.set_shape(ACCT, shape);

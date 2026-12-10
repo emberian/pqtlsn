@@ -34,7 +34,7 @@ pub trait Identity: Send + Sync {
         None
     }
 
-    /// A Jorts Everyday80 signature releasing this seat's share ([`SeatRelease::digest`]) for the
+    /// A Jorts Everyday80 signature releasing this seat's masked secret ([`SeatRelease::digest`]) for the
     /// statement `message`, whose digest `rel` names; refused by a seat without such a key.
     fn release_jorts(&self, _message: &[u8], _rel: &SeatRelease) -> Result<Vec<u8>> {
         Err(MpcError::Refused("this seat holds no Jorts key"))
@@ -239,7 +239,7 @@ impl JortsSeat {
 
     /// Sign `rel` with the next leaf, journaled first; the journaled signature again for the same
     /// release; refused for any other release for the same request account and statement digest
-    /// (another response commitment, record count or share), and when every leaf but the last,
+    /// (another response commitment, record count or masked secret), and when every leaf but the last,
     /// which [`JortsSeat::rotate`] keeps for the rotation, is spent. This is what makes a lying
     /// chain view only a liveness input to a session's one seat (`crate::chain`): a seat shown a
     /// commitment that never lands has released for that statement, and releases for it over
@@ -248,7 +248,7 @@ impl JortsSeat {
         self.release_digest(&rel.request, &rel.statement_digest, rel.digest(&pqtlsn_crypto::keccak::Keccak256))
     }
 
-    /// Sign a fact release ([`FactRelease`]) as [`JortsSeat::release`] signs a share release: one
+    /// Sign a fact release ([`FactRelease`]) as [`JortsSeat::release`] signs a secret release: one
     /// release (of either kind) per request account and statement, journaled first.
     pub fn release_fact(&self, rel: &FactRelease) -> Result<Vec<u8>> {
         self.release_digest(&rel.request, &rel.statement_digest, rel.digest(&pqtlsn_crypto::keccak::Keccak256))
@@ -314,15 +314,7 @@ mod tests {
     use pqtlsn_crypto::keccak::Keccak256;
 
     fn rel(account: u8, resp: u8) -> SeatRelease {
-        SeatRelease {
-            program_id: [1; 32],
-            request: [account; 32],
-            statement_digest: [2; 32],
-            resp_commit: [resp; 32],
-            n_records: 3,
-            seat: 0,
-            share: [4; 32],
-        }
+        SeatRelease { program_id: [1; 32], request: [account; 32], statement_digest: [2; 32], resp_commit: [resp; 32], n_records: 3, masked: [4; 32] }
     }
 
     fn verify(pk: &[u8; jorts::PK_LEN], r: &SeatRelease, sig: &[u8]) -> Option<u32> {
@@ -364,7 +356,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    /// A fact release shares the share release's journal: one release of either kind per request
+    /// A fact release shares the secret release's journal: one release of either kind per request
     /// account and statement; the same fact release again is the journaled signature; a fact
     /// release for another output (another posted fact) is refused.
     #[test]
@@ -378,7 +370,6 @@ mod tests {
             statement_digest: r.statement_digest,
             resp_commit: r.resp_commit,
             n_records: r.n_records,
-            seat: r.seat,
             fact: [f; 32],
         };
         let (a, b) = (rel(1, 1), rel(2, 1));
@@ -387,9 +378,9 @@ mod tests {
         assert_eq!(jorts::verify(&Keccak256, &pk, &fa.digest(&Keccak256), sig.as_slice().try_into().unwrap()), Some(0));
         assert_eq!(seat.release_fact(&fa).unwrap(), sig);
         assert!(seat.release_fact(&fact(a, 2)).is_err(), "another fact for the same request and statement");
-        assert!(seat.release(&a).is_err(), "a share release after a fact release");
+        assert!(seat.release(&a).is_err(), "a secret release after a fact release");
         seat.release(&b).unwrap();
-        assert!(seat.release_fact(&fact(b, 1)).is_err(), "a fact release after a share release");
+        assert!(seat.release_fact(&fact(b, 1)).is_err(), "a fact release after a secret release");
         let _ = std::fs::remove_file(&path);
     }
 
@@ -473,8 +464,7 @@ mod tests {
         assert!(seat.release(&rel(1, 1)).is_err(), "leaf 1023 is not a release's");
         let rotation = pqtlsn_sol_wire::ix::Rotation {
             program_id: [1; 32],
-            seat_set: [2; 32],
-            seat: 0,
+            seat: [2; 32],
             epoch: 0,
             new_pk_seed: [3; 20],
             new_pk_root: [4; 20],

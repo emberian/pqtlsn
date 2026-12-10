@@ -1,16 +1,16 @@
 //! A FACT outcome: a request whose disclosure policy is "fact" concludes with a predicate of one
-//! field of the response, proved to the seats, and never with the response itself. No share is
+//! field of the response, proved to the seat, and never with the response itself. No secret is
 //! released and nothing is decrypted on-chain.
 //!
 //! The request fixes the predicate and its constant ([`FactPolicy`], in the request account, so
 //! every consumer reads it). After its commitment the submitter, and only the submitter, posts the
 //! claimed output ([`FactBody`]: the policy and one output byte); the program stores
-//! [`FactBody::digest`]. A seat's [`FactRelease`] signs that digest together with the request, the
-//! statement digest and the response commitment it read, and the program counts a release only if
-//! its digest is the one the submitter posted. So a false fact needs the submitter **and** `t`
-//! seats, as a false answer does today; `t` seats alone, or a counterparty seat alone, cannot
-//! conclude anything the submitter did not post, and a release signed for one commitment or one
-//! output is worthless for another.
+//! [`FactBody::digest`]. The seat's [`FactRelease`] signs that digest together with the request,
+//! the statement digest and the response commitment it read, and the program takes a release only
+//! if its digest is the one the submitter posted. So a false fact needs the submitter **and** the
+//! seat, as a false answer does; the seat alone, even a counterparty's, cannot conclude anything
+//! the submitter did not post, and a release signed for one commitment or one output is worthless
+//! for another.
 
 use crate::Keccak;
 
@@ -33,14 +33,15 @@ pub const MAX_STRING: usize = 134;
 /// The answer's `RESULT_KIND` for a concluded fact; its value is the one output byte.
 pub const KIND_FACT: u8 = 0x10;
 
-/// Instruction tags: the submitter's `PostFact` (data: the output byte) and a seat's
-/// `FactRelease` (data: the seat index, its Everyday80 signature over [`FactRelease::digest`]).
+/// Instruction tags: the submitter's `PostFact` (data: the output byte) and the seat's
+/// `FactRelease` (data: its Everyday80 signature over [`FactRelease::digest`]). (Tag 29, a fact
+/// release naming a seat index, is retired.)
 pub const POST_FACT: u8 = 28;
-pub const FACT_RELEASE: u8 = 29;
+pub const FACT_RELEASE: u8 = 36;
 
 /// Domains.
 pub const BODY_DOMAIN: &[u8] = b"sol-pqtlsn/fact-body/v1";
-pub const FACT_RELEASE_DOMAIN: &[u8] = b"sol-pqtlsn/fact-release/v1";
+pub const FACT_RELEASE_DOMAIN: &[u8] = b"sol-pqtlsn/fact-release/v2";
 
 /// The predicate a request names, with its constant: decimal ASCII digits (no leading zero) for
 /// [`AT_LEAST`], [`AT_MOST`], [`EQUALS`]; the 32-byte digest for [`KECCAK256`].
@@ -121,8 +122,8 @@ impl FactBody {
     }
 }
 
-/// A seat's release of a fact: as [`crate::release::SeatRelease`] with the fact's digest in place
-/// of a share.
+/// The seat's release of a fact: as [`crate::release::SeatRelease`] with the fact's digest in
+/// place of the masked secret.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FactRelease {
     pub program_id: [u8; 32],
@@ -130,12 +131,11 @@ pub struct FactRelease {
     pub statement_digest: [u8; 32],
     pub resp_commit: [u8; 32],
     pub n_records: u32,
-    pub seat: u8,
     pub fact: [u8; 32],
 }
 
 /// Length of [`FactRelease::to_bytes`].
-pub const FACT_RELEASE_BYTES: usize = 32 * 5 + 4 + 1;
+pub const FACT_RELEASE_BYTES: usize = 32 * 5 + 4;
 
 impl FactRelease {
     #[must_use]
@@ -146,8 +146,7 @@ impl FactRelease {
         b[64..96].copy_from_slice(&self.statement_digest);
         b[96..128].copy_from_slice(&self.resp_commit);
         b[128..132].copy_from_slice(&self.n_records.to_le_bytes());
-        b[132] = self.seat;
-        b[133..].copy_from_slice(&self.fact);
+        b[132..].copy_from_slice(&self.fact);
         b
     }
 
@@ -163,13 +162,12 @@ impl FactRelease {
             statement_digest: a(64),
             resp_commit: a(96),
             n_records: u32::from_le_bytes(b[128..132].try_into().ok()?),
-            seat: b[132],
-            fact: a(133),
+            fact: a(132),
         })
     }
 
     /// What the seat signs: `Keccak-256(domain || program_id || request || statement_digest ||
-    /// resp_commit || n_records (4, LE) || seat || fact)`.
+    /// resp_commit || n_records (4, LE) || fact)`.
     #[must_use]
     pub fn digest<H: Keccak>(&self, h: &H) -> [u8; 32] {
         h.hashv(&[
@@ -179,7 +177,6 @@ impl FactRelease {
             &self.statement_digest,
             &self.resp_commit,
             &self.n_records.to_le_bytes(),
-            &[self.seat],
             &self.fact,
         ])
     }
@@ -215,12 +212,11 @@ mod tests {
         let yes = FactBody::new(p, 1).unwrap().digest(&H);
         let no = FactBody::new(p, 0).unwrap().digest(&H);
         assert_ne!(yes, no);
-        let r =
-            FactRelease { program_id: [1; 32], request: [2; 32], statement_digest: [3; 32], resp_commit: [4; 32], n_records: 5, seat: 0, fact: yes };
+        let r = FactRelease { program_id: [1; 32], request: [2; 32], statement_digest: [3; 32], resp_commit: [4; 32], n_records: 5, fact: yes };
         assert_eq!(FactRelease::from_bytes(&r.to_bytes()), Some(r));
         let d = r.digest(&H);
         assert_ne!(d, FactRelease { fact: no, ..r }.digest(&H));
         assert_ne!(d, FactRelease { resp_commit: [9; 32], ..r }.digest(&H));
-        assert_ne!(d, FactRelease { seat: 1, ..r }.digest(&H));
+        assert_ne!(d, FactRelease { n_records: 6, ..r }.digest(&H));
     }
 }

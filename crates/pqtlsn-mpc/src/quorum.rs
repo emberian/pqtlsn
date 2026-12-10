@@ -564,21 +564,21 @@ impl SessionParty {
     }
 
     /// Seat, chain-ordered release: post this seat's own release for the statement `message`,
-    /// over the commitment `reg` it read. The request's seat set must list this seat's key and
-    /// owner at its index ([`crate::chain::check_seat`]); the signature is journaled before it
+    /// over the commitment `reg` it read: its `SATS_0 xor pad`. The request's seat must hold this
+    /// seat's key and owner ([`crate::chain::check_seat`]); the signature is journaled before it
     /// leaves ([`crate::identity::JortsSeat::release`]), once per request account and statement,
     /// and posted again until the account shows it ([`crate::chain::post_until_seen`]).
     fn post_release(&mut self, message: &[u8], reg: &crate::chain::Registration) -> Result<()> {
-        use pqtlsn_sol_wire::release::{SeatRelease, SHARE_LEN};
+        use pqtlsn_sol_wire::release::{SeatRelease, MASKED_LEN};
         let view = self.chain.clone().ok_or(MpcError::Refused("chain-ordered release without a chain to watch"))?;
         let (releaser, owner) = self.releaser.clone().ok_or(MpcError::Refused("chain-ordered release without a way to post it"))?;
-        let seat = self.party.net.id() - 1;
         let pk = self.identity.jorts_public_key().ok_or(MpcError::Refused("this seat holds no Jorts key"))?;
-        crate::chain::check_seat(&*view, reg, seat, &pk, &owner)?;
-        let (share, _) = self.sats_share.as_ref().ok_or(MpcError::Protocol("no share to release"))?;
-        let mut share: [u8; SHARE_LEN] = share.as_slice().try_into().map_err(|_| MpcError::Refused("the program opens SHA-256 suites only"))?;
+        crate::chain::check_seat(&*view, reg, &pk, &owner)?;
+        // One seat: its share of `SATS_0 xor pad` is the whole of it (`Config::check`).
+        let (masked, _) = self.sats_share.as_ref().ok_or(MpcError::Protocol("no secret to release"))?;
+        let mut masked: [u8; MASKED_LEN] = masked.as_slice().try_into().map_err(|_| MpcError::Refused("the program opens SHA-256 suites only"))?;
         if self.party.fault == Fault::WrongShareRelease {
-            share[0] ^= 1;
+            masked[0] ^= 1;
         }
         let rel = SeatRelease {
             program_id: view.cluster().program_id,
@@ -586,14 +586,13 @@ impl SessionParty {
             statement_digest: statement_digest(message).ok_or(MpcError::Malformed("statement"))?,
             resp_commit: reg.resp_commit,
             n_records: reg.n_records,
-            seat: u8::try_from(seat).map_err(|_| MpcError::Refused("seat index"))?,
-            share,
+            masked,
         };
         let sig = self.identity.release_jorts(message, &rel)?;
         // Posted is what the account shows, not what one post returned.
         let end = pqtlsn_sol_wire::account::request::release_end(reg.deadline_slot, reg.commit_slot);
         let (poll, timeout) = self.chain_poll;
-        crate::chain::post_until_seen(&*view, &*releaser, &self.cfg.context, rel.seat, &share, &sig, end, poll, crate::chain::REPOST_AFTER, timeout)?;
+        crate::chain::post_until_seen(&*view, &*releaser, &self.cfg.context, &masked, &sig, end, poll, crate::chain::REPOST_AFTER, timeout)?;
         self.released = true;
         Ok(())
     }
@@ -1049,7 +1048,7 @@ mod tests {
         Arc::new(SeatIdentity { mldsa: mldsa::SigningKey::generate(&mut prg), jorts: Some(JortsSeat::new(key, None).unwrap()) })
     }
 
-    const SEAT_SET: [u8; 32] = [0x5e; 32];
+    const SEAT: [u8; 32] = [0x5e; 32];
     /// The Solana key owning the seat.
     const OWNER: [u8; 32] = [0xa0; 32];
 
@@ -1059,7 +1058,7 @@ mod tests {
     fn synthetic_chain_with(chain: &Arc<crate::chain::FakeChain>, id: &Arc<crate::identity::SeatIdentity>) -> (Session, Vec<u8>, [u8; 40]) {
         let (mut s, sats) = synthetic(1, 1, &[]);
         let jorts_pk = crate::identity::Identity::jorts_public_key(&**id).unwrap();
-        chain.add_seat_set(SEAT_SET, &[(OWNER, jorts_pk)]);
+        chain.add_seat(SEAT, OWNER, jorts_pk);
         chain.register(ACCT, SUBMITTER, 1_000, TPL);
         let mut prg = Prg::new(&[0x44; 32], 0);
         let (pad, pad_salt) = (prg.bytes(32), prg.seed());
@@ -1113,22 +1112,15 @@ mod tests {
         // The seat posted its own release over the commitment on-chain.
         let posted = chain.releases.lock().unwrap().clone();
         assert_eq!(posted.len(), 1);
-        for (req, seat, share, sig) in &posted {
-            let rel = SeatRelease {
-                program_id: [0; 32],
-                request: *req,
-                statement_digest: digest,
-                resp_commit: [0x77; 32],
-                n_records: 1,
-                seat: *seat,
-                share: *share,
-            };
+        for (req, masked, sig) in &posted {
+            let rel =
+                SeatRelease { program_id: [0; 32], request: *req, statement_digest: digest, resp_commit: [0x77; 32], n_records: 1, masked: *masked };
             let j: &[u8; pqtlsn_sol_wire::jorts::SIG_LEN] = sig.as_slice().try_into().unwrap();
             assert!(pqtlsn_sol_wire::jorts::verify(&Keccak256, &jorts_pk, &rel.digest(&Keccak256), j).is_some());
         }
         // The posted masked secret xor the pad, which the commitment carried, is the secret.
         let pad = chain.pad(&ACCT).expect("the commitment carried the pad");
-        let masked = posted[0].2;
+        let masked = posted[0].1;
         assert_ne!(masked.to_vec(), sats, "the seat's release alone is not the secret");
         assert_eq!(masked.iter().zip(&pad).map(|(a, b)| a ^ b).collect::<Vec<u8>>(), sats, "the posted masked secret xor the posted pad");
         // Nothing Jorts went to the prover: the chain holds the releases.
@@ -1153,16 +1145,8 @@ mod tests {
         let d = statement_digest(&r.signed_message).unwrap();
         let posted = chain.releases.lock().unwrap().clone();
         assert_eq!(posted.len(), 1);
-        for (_, seat, share, sig) in &posted {
-            let rel = SeatRelease {
-                program_id: [0; 32],
-                request: ACCT,
-                statement_digest: d,
-                resp_commit: [0x77; 32],
-                n_records: 1,
-                seat: *seat,
-                share: *share,
-            };
+        for (_, masked, sig) in &posted {
+            let rel = SeatRelease { program_id: [0; 32], request: ACCT, statement_digest: d, resp_commit: [0x77; 32], n_records: 1, masked: *masked };
             assert_eq!(id.release_jorts(&r.signed_message, &rel).unwrap(), *sig, "the journaled release");
             assert!(id.release_jorts(&r.signed_message, &SeatRelease { resp_commit: [0x78; 32], ..rel }).is_err(), "another commitment");
             assert_eq!(id.jorts.as_ref().unwrap().remaining(), 1024 - 1, "one leaf");
@@ -1174,14 +1158,13 @@ mod tests {
         assert_eq!(chain.releases.lock().unwrap().len(), 1, "another statement for the address");
     }
 
-    /// sol-review F7: a seat works only for a request whose seat set lists its own key and owner
-    /// at its index.
+    /// sol-review F7: a seat works only for a request whose seat holds its own key and owner.
     #[test]
-    fn a_seat_refuses_a_seat_set_that_does_not_list_it_with_its_owner() {
+    fn a_seat_refuses_a_request_whose_seat_is_not_its_own_key_and_owner() {
         let chain = Arc::new(crate::chain::FakeChain::default());
         let (mut s, _, pk) = synthetic_chain(&chain);
         // The same key, the owner replaced by the requester's own key.
-        chain.add_seat_set(SEAT_SET, &[([0xee; 32], pk)]);
+        chain.add_seat(SEAT, [0xee; 32], pk);
         assert!(s.commit_and_release(&statement(&s, RESP)).is_err());
         assert!(chain.releases.lock().unwrap().is_empty());
     }

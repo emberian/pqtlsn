@@ -227,7 +227,8 @@ pub fn ms_stage(cfg: &Config, secrets_and_iv2_d: &[Handle]) -> Stage {
 }
 
 /// Stage A1 (`ks_a1_gated_sha256_nN`): from `IV2(MS)` and every party's [`a1_digests`]:
-/// `SATS_0 xor pad` as Shamir shares (outputs `0 .. seats`), the `SATS_0` commitment (output
+/// `SATS_0 xor pad` (`session::sats_release`: itself with one seat, Shamir shares with more;
+/// outputs `0 .. seats`), the `SATS_0` commitment (output
 /// `seats`), `IV1(CATS_0)` (output `seats + 1`), the flag (output `seats + 2`); keeps
 /// `CATS_0 ‖ IV2(CATS_0)`. Inputs after the digests: the prover's pad (and its salt under chain-ordered
 /// release), then the seats' Shamir coefficients, as the application stage. The release is
@@ -247,9 +248,8 @@ pub fn a1_stage(cfg: &Config, iv2_ms: &[Handle]) -> Stage {
     outputs.push(flag_output(&out, n));
     let mut keep = cats.to_vec();
     keep.extend_from_slice(iv2);
-    // The pad commitment under chain-ordered release (`sats_release`): another circuit, another id.
-    let extra: &[u8] = if cfg.release == crate::quorum::ReleaseOrder::ChainOrdered { b"chain-ordered/pad-commit" } else { &[] };
-    Stage { id: id("ks-a1-gated", cfg, extra), circuit: b.finish(), carried: iv2_ms.to_vec(), outputs, keep }
+    // The release circuit (`sats_release`): another circuit, another id.
+    Stage { id: id("ks-a1-gated", cfg, crate::session::release_id_part(cfg)), circuit: b.finish(), carried: iv2_ms.to_vec(), outputs, keep }
 }
 
 /// Stage A2 (`ks_a2_gated_sha256_nN`): from `IV2(CATS_0)` and every party's [`a2_digests`]: keeps

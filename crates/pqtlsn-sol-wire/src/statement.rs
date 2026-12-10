@@ -32,10 +32,11 @@
 //! protocol resists; what it keeps is that no record opens under a secret the seats released before
 //! the commitment that names it was fixed.
 //!
-//! The seats share `SATS_0 ⊕ pad`. Under chain-ordered release the prover posts the pad and salt
-//! with its response commitment and the program refuses them unless they open `pad_commit`, so no
-//! coalition of seats holds `SATS_0` before the response is fixed on-chain, and a reconstruction
-//! that fails `sats_commit` is never the pad's doing.
+//! The seats hold `SATS_0 ⊕ pad` (shared among them off-chain; whole, under chain-ordered release,
+//! which has one seat). Under chain-ordered release the prover posts the pad and salt with its
+//! response commitment and the program refuses them unless they open `pad_commit`, so the seat
+//! never holds `SATS_0` before the response is fixed on-chain, and a release that fails
+//! `sats_commit` is never the pad's doing.
 //!
 //! [`STATEMENT_LEN`] = 482 bytes. The seats sign the bytes with ML-DSA-87 for verifiers
 //! off-chain and their Keccak-256, [`Statement::digest`], with Jorts Everyday80 for the program.
@@ -225,8 +226,9 @@ impl Statement {
 
     /// What a program that releases on chain order must require of a statement before it accepts
     /// one, and what a seat requires of its own configuration before it runs one (plan attacks A1
-    /// and A3): chain-ordered release; the key exchange shared, under the authenticated engine or
-    /// the two-party garble-then-prove engine (each seat signs only after the commitment is final,
+    /// and A3): chain-ordered release; one seat (a session on the chain path is two-party; several
+    /// seats are read as independent sessions); the key exchange shared, under the authenticated
+    /// engine or the garble-then-prove engine (the seat signs only after it reads the commitment,
     /// and under the latter only after its proof verifies, so records forged after a peek are
     /// never signed); not the resumption engine, whose seat signs a transcript it never held, nor
     /// the split key exchange, whose integrity rests on X25519; the prover holding the connection
@@ -242,8 +244,8 @@ impl Statement {
         if self.engine != ENGINE_AUTHENTICATED_SHARED && self.engine != ENGINE_ASYMMETRIC_SHARED {
             return Err("chain-ordered release needs the authenticated or two-party asymmetric engine with the key exchange shared");
         }
-        if self.engine == ENGINE_ASYMMETRIC_SHARED && (self.seats, self.threshold) != (1, 1) {
-            return Err("the asymmetric engine is two-party");
+        if (self.seats, self.threshold) != (1, 1) {
+            return Err("chain-ordered release has one seat");
         }
         if self.binding != 0 {
             return Err("chain-ordered release needs the request sent by the prover");
@@ -251,7 +253,7 @@ impl Statement {
         match self.split {
             0 | SPLIT_PROVER_TAIL | SPLIT_PROVER_TAIL_ASK => {}
             SPLIT_PROVED_TAIL | SPLIT_PROVED_TAIL_ASK if self.engine == ENGINE_ASYMMETRIC_SHARED => {}
-            SPLIT_PROVED_TAIL | SPLIT_PROVED_TAIL_ASK => return Err("a proved tail is a two-party asymmetric session"),
+            SPLIT_PROVED_TAIL | SPLIT_PROVED_TAIL_ASK => return Err("a proved tail is an asymmetric session"),
             _ => return Err("chain-ordered release needs the request made by the computation, a proved tail or a prover-held tail"),
         }
         if self.program_id != *program_id || self.genesis != *genesis {
@@ -359,22 +361,24 @@ mod tests {
 
     #[test]
     fn chain_profile() {
-        let s = sample();
+        let quorum = sample();
+        // One seat on the chain path, under either engine.
+        assert!(quorum.check_chain_profile(&[1; 32], &[2; 32]).is_err(), "2 of 3");
+        assert!(Statement { seats: 2, threshold: 2, ..quorum }.check_chain_profile(&[1; 32], &[2; 32]).is_err(), "2 of 2");
+        let s = Statement { seats: 1, threshold: 1, ..quorum };
         assert!(s.check_chain_profile(&[1; 32], &[2; 32]).is_ok());
         assert!(s.check_chain_profile(&[9; 32], &[2; 32]).is_err());
         assert!(s.check_chain_profile(&[1; 32], &[9; 32]).is_err());
         for engine in [0, 3, 4, 5, 6] {
             assert!(Statement { engine, ..s }.check_chain_profile(&[1; 32], &[2; 32]).is_err(), "engine {engine}");
         }
-        // The asymmetric engine, two parties only.
-        assert!(Statement { engine: 2, ..s }.check_chain_profile(&[1; 32], &[2; 32]).is_err());
-        assert!(Statement { engine: 2, seats: 1, threshold: 1, ..s }.check_chain_profile(&[1; 32], &[2; 32]).is_ok());
+        assert!(Statement { engine: 2, ..s }.check_chain_profile(&[1; 32], &[2; 32]).is_ok());
         assert!(Statement { binding: 1, ..s }.check_chain_profile(&[1; 32], &[2; 32]).is_err());
         assert!(Statement { split: 1, ..s }.check_chain_profile(&[1; 32], &[2; 32]).is_err());
         assert!(Statement { split: 2, ..s }.check_chain_profile(&[1; 32], &[2; 32]).is_err());
         assert!(Statement { split: 7, ..s }.check_chain_profile(&[1; 32], &[2; 32]).is_err());
-        // A proved tail: the two-party asymmetric engine only. A prover-held tail: either engine.
-        let asym = Statement { engine: 2, seats: 1, threshold: 1, ..s };
+        // A proved tail: the asymmetric engine only. A prover-held tail: either engine.
+        let asym = Statement { engine: 2, ..s };
         for split in [SPLIT_PROVED_TAIL, SPLIT_PROVED_TAIL_ASK] {
             assert!(Statement { split, ..s }.check_chain_profile(&[1; 32], &[2; 32]).is_err(), "split {split}");
             assert!(Statement { split, ..asym }.check_chain_profile(&[1; 32], &[2; 32]).is_ok(), "split {split}");

@@ -5,9 +5,9 @@
 //!   ([`FileCommitter`]): [`STATEMENT_FILE`], the statement `H_C` the seats will sign, and
 //!   [`RECORDS_FILE`], the response records as received (`header || ciphertext || tag` each,
 //!   concatenated). The client posts `Commit { H_C, R, n_records }` from them (`pqtlsn-sol commit
-//!   --session DIR --finalized`) and, once the seats have released, streams the records
+//!   --session DIR --finalized`) and, once the seat has released, streams the records
 //!   (`pqtlsn-sol open --session DIR`).
-//! * A seat's release file ([`FileReleaser`]): `seat || share || signature`, which the seat posts
+//! * The seat's release file ([`FileReleaser`]): `masked || signature`, which the seat posts
 //!   itself (`pqtlsn-sol release --file F`); the prover never holds a release the chain has not
 //!   seen.
 //!
@@ -28,11 +28,8 @@ pub const RECORDS_FILE: &str = "resp_records.bin";
 /// The prover's pad on the released secret, then the salt of its commitment (32 + 32 bytes).
 pub const PAD_FILE: &str = "pad.bin";
 
-/// The file of seat `k`'s release.
-#[must_use]
-pub fn release_file(k: usize) -> String {
-    format!("release-{k}.bin")
-}
+/// The seat's release ([`FileReleaser`]).
+pub const RELEASE_FILE: &str = "release.bin";
 
 /// Write `bytes` to `dir/name` whole or not at all (a reader polling the directory never sees half
 /// a file): a temporary file in `dir`, synced, then renamed.
@@ -67,7 +64,7 @@ pub fn write_session(dir: &Path, receipt: &Receipt) -> Result<Vec<PathBuf>> {
 }
 
 /// A seat's [`Releaser`] for a client in another process: it writes the release into
-/// `dir/release-<seat>.bin` (`seat || share (32) || signature (868)`) and runs `cmd` (`sh -c`,
+/// `dir/release.bin` (`masked (32) || signature (868)`) and runs `cmd` (`sh -c`,
 /// with `PQTLSN_SOL_RELEASE` set to that file and `PQTLSN_SOL_REQUEST` to the request account in
 /// base58; for example `pqtlsn-sol release --request "$PQTLSN_SOL_REQUEST" --file
 /// "$PQTLSN_SOL_RELEASE" ...`), which returns once the transaction is confirmed.
@@ -77,11 +74,11 @@ pub struct FileReleaser {
 }
 
 impl Releaser for FileReleaser {
-    fn release(&self, request: &[u8; 32], seat: u8, share: &[u8; 32], sig: &[u8]) -> Result<()> {
+    fn release(&self, request: &[u8; 32], masked: &[u8; 32], sig: &[u8]) -> Result<()> {
         if sig.len() != SIG_LEN {
             return Err(MpcError::Malformed("release signature"));
         }
-        let file = put(&self.dir, &release_file(usize::from(seat)), &[&[seat][..], share, sig].concat())?;
+        let file = put(&self.dir, RELEASE_FILE, &[&masked[..], sig].concat())?;
         let ok = std::process::Command::new("sh")
             .arg("-c")
             .arg(&self.cmd)

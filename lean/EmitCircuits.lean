@@ -79,6 +79,8 @@ def programs : List (String × Prog × String) :=
    ("sats_commit_keccak256", PqTlsn.Circuit.AppStage.satsCommitProg, "PqTlsn.Circuit.AppStage.satsCommit_eval"),
    ("release_shares_h32", PqTlsn.Circuit.Release.releaseProg 32, "PqTlsn.Circuit.Release.release_eval"),
    ("release_shares_h48", PqTlsn.Circuit.Release.releaseProg 48, "PqTlsn.Circuit.Release.release_eval"),
+   ("release_masked_h32", PqTlsn.Circuit.Release.maskProg 32, "PqTlsn.Circuit.Release.mask_eval"),
+   ("release_masked_h48", PqTlsn.Circuit.Release.maskProg 48, "PqTlsn.Circuit.Release.mask_eval"),
    ("pad_commit_h32", PqTlsn.Circuit.Release.padCommitProg 32, "PqTlsn.Circuit.Release.padCommit_eval"),
    ("pad_commit_h48", PqTlsn.Circuit.Release.padCommitProg 48, "PqTlsn.Circuit.Release.padCommit_eval"),
    ("key_update_sha256", PqTlsn.Circuit.KeyUpdate.keyUpdateProg, "PqTlsn.Circuit.KeyUpdate.keyUpdate_eval"),
