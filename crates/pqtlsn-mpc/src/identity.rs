@@ -125,6 +125,8 @@ struct JortsState {
     /// claim slot), each bound for good: the release digests and their signatures (none for a
     /// statement signature's leaf).
     legacy: HashMap<[u8; 32], Vec<([u8; 32], Option<Vec<u8>>)>>,
+    /// The rotation this key signed with its last leaf: the rotation's digest and signature.
+    rotation: Option<([u8; 32], Vec<u8>)>,
     journal: Option<std::fs::File>,
 }
 
@@ -158,11 +160,13 @@ impl JortsSeat {
     /// `release-d <leaf> <request account> <statement digest> <digest> <signature>` (hex);
     /// `release <leaf> <account> <claim slot> <digest> <signature>`, `release <leaf> <account>
     /// <digest> <signature>` and `leaf <n> <account> <digest>` from former versions, whose leaves
-    /// stay spent and whose accounts stay bound to what they signed. A journal that names another
-    /// key, or none, is refused. The file is locked exclusively until this value is dropped.
+    /// stay spent and whose accounts stay bound to what they signed; and `rotate <digest>
+    /// <signature>`, the key's rotation (with its last leaf; the key signs nothing else after it).
+    /// A journal that names another key, or none, is refused. The file is locked exclusively until
+    /// this value is dropped.
     pub fn new(key: JortsKey, journal: Option<&Path>) -> std::io::Result<Self> {
         let bad = |what: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("Jorts journal: {what}"));
-        let mut st = JortsState { next_leaf: 0, by_statement: HashMap::new(), legacy: HashMap::new(), journal: None };
+        let mut st = JortsState { next_leaf: 0, by_statement: HashMap::new(), legacy: HashMap::new(), rotation: None, journal: None };
         if let Some(p) = journal {
             let mut f = std::fs::OpenOptions::new().create(true).read(true).append(true).open(p)?;
             f.try_lock().map_err(|_| std::io::Error::new(std::io::ErrorKind::WouldBlock, "Jorts journal: held by another process"))?;
@@ -178,6 +182,11 @@ impl JortsSeat {
             for line in lines {
                 let f: Vec<&str> = line.split(' ').collect();
                 let sig_of = |s: &str| unhex(s).filter(|s| s.len() == jorts::SIG_LEN).ok_or_else(|| bad("signature"));
+                if let ["rotate", digest, sig] = f[..] {
+                    st.rotation = Some((unhex32(digest).ok_or_else(|| bad("rotation digest"))?, sig_of(sig)?));
+                    st.next_leaf = jorts::LEAVES as u32;
+                    continue;
+                }
                 let (n, acct, statement, digest, sig) = match f[..] {
                     ["release-d", n, acct, d, digest, sig] => {
                         (n, acct, Some(unhex32(d).ok_or_else(|| bad("statement digest"))?), digest, Some(sig_of(sig)?))
@@ -286,25 +295,30 @@ impl JortsSeat {
         Ok(sig)
     }
 
-    /// Sign a root rotation ([`pqtlsn_sol_wire::ix::Rotation`]) with the next leaf, journaled first
-    /// under the seat set's address. The new key takes over on-chain once the rotation lands.
+    /// Sign a root rotation ([`pqtlsn_sol_wire::ix::Rotation`]) with the key's last leaf, which no
+    /// release ever takes, journaled first. Whatever the journal says of the other leaves (it may
+    /// be lost or stale: then this is the recovery, docs/RUNNING_A_SEAT.md), the rotation never
+    /// reuses a release's leaf (review K13). The same rotation again gets the journaled signature
+    /// (a retry of a transaction that did not land); another rotation is refused, as a second
+    /// message under the last leaf; after it the key signs no release. The new key takes over
+    /// on-chain once the rotation lands.
     pub fn rotate(&self, rotation: &pqtlsn_sol_wire::ix::Rotation) -> Result<Vec<u8>> {
         let digest = rotation.digest(&pqtlsn_crypto::keccak::Keccak256);
         let mut st = self.state.lock().map_err(|_| MpcError::Protocol("Jorts state"))?;
-        let leaf = st.next_leaf;
-        if leaf as usize >= jorts::LEAVES {
-            return Err(MpcError::Refused("the Jorts key's leaves are spent: no leaf left to sign its rotation"));
+        match &st.rotation {
+            Some((d, sig)) if *d == digest => return Ok(sig.clone()),
+            Some(_) => return Err(MpcError::Refused("this key signed another rotation: its last leaf signs once")),
+            None => {}
         }
+        let leaf = jorts::LEAVES as u32 - 1;
         let mut salt = [0u8; jorts::N];
         Prg::from_os().fill(&mut salt);
         let sig = self.key.sign(leaf, &digest, &salt).map(|s| s.to_vec()).ok_or(MpcError::Protocol("Jorts signing"))?;
         if let Some(f) = st.journal.as_mut() {
-            // Keyed by a digest of the rotation, never a request account: it binds nothing.
-            writeln!(f, "leaf {leaf} {} {}", hex(&digest), hex(&digest))
-                .and_then(|()| f.sync_data())
-                .map_err(|_| MpcError::Protocol("Jorts journal"))?;
+            writeln!(f, "rotate {} {}", hex(&digest), hex(&sig)).and_then(|()| f.sync_data()).map_err(|_| MpcError::Protocol("Jorts journal"))?;
         }
-        st.next_leaf = leaf + 1;
+        st.next_leaf = jorts::LEAVES as u32;
+        st.rotation = Some((digest, sig.clone()));
         Ok(sig)
     }
 }
@@ -454,6 +468,32 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    /// Review K13 (Kimi, product path): after the journal is lost, the documented recovery (rotate
+    /// with the reserved last leaf) signs with leaf 1023, not with the next leaf a fresh journal
+    /// would give (leaf 0, which signed a release before the loss).
+    #[test]
+    fn a_rotation_after_a_lost_journal_signs_with_the_reserved_leaf() {
+        let key = || JortsKey::generate([7; 32], [8; jorts::N]);
+        let path = journal("lost");
+        let seat = JortsSeat::new(key(), Some(&path)).unwrap();
+        let first = seat.release(&rel(1, 1)).unwrap();
+        assert_eq!(verify(&seat.public_key(), &rel(1, 1), &first), Some(0));
+        drop(seat);
+        std::fs::remove_file(&path).unwrap();
+        let seat = JortsSeat::new(key(), Some(&path)).unwrap();
+        let rotation = pqtlsn_sol_wire::ix::Rotation {
+            program_id: [1; 32],
+            seat: [2; 32],
+            epoch: 0,
+            new_pk_seed: [3; 20],
+            new_pk_root: [4; 20],
+            new_expiry: 99,
+        };
+        let sig = seat.rotate(&rotation).unwrap();
+        assert_eq!(jorts::verify(&Keccak256, &seat.public_key(), &rotation.digest(&Keccak256), sig.as_slice().try_into().unwrap()), Some(1023));
+        let _ = std::fs::remove_file(&path);
+    }
+
     /// The last leaf is the rotation's: releases stop one short of it, the rotation signs with it
     /// (over `ix::Rotation::digest`, as the program checks), and nothing signs after it.
     #[test]
@@ -473,7 +513,15 @@ mod tests {
         };
         let sig = seat.rotate(&rotation).unwrap();
         assert_eq!(jorts::verify(&Keccak256, &seat.public_key(), &rotation.digest(&Keccak256), sig.as_slice().try_into().unwrap()), Some(1023));
-        assert!(seat.rotate(&rotation).is_err(), "every leaf spent");
+        // A retry of the same rotation, also after a restart, gets the same signature; another
+        // rotation, or a release, gets nothing: the last leaf signs one message.
+        assert_eq!(seat.rotate(&rotation).unwrap(), sig);
+        drop(seat);
+        let seat = JortsSeat::new(key(), Some(&path)).unwrap();
+        assert_eq!(seat.rotate(&rotation).unwrap(), sig);
+        assert!(seat.rotate(&pqtlsn_sol_wire::ix::Rotation { new_expiry: 100, ..rotation }).is_err(), "another rotation");
+        assert!(seat.release(&rel(2, 2)).is_err(), "a release after the rotation");
+        assert_eq!(seat.remaining(), 0);
         let _ = std::fs::remove_file(&path);
     }
 }
