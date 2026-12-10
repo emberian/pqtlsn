@@ -138,6 +138,22 @@ fn a_reading_carries_the_values() {
     assert_eq!(Reading::from_bytes(&r.to_bytes()), Some(r));
 }
 
+/// A reading from before the base program's upgrade past its layout (v11: the head 32 bytes
+/// shorter, the queries and result rows after it) carries the same values; with today's magic on
+/// that shorter head the queries do not match.
+#[test]
+fn a_reading_of_a_retired_layout_carries_the_values() {
+    let v11 = rq::RETIRED[0];
+    let mut d = good();
+    d.drain(v11.head_len..rq::HEAD_LEN);
+    d[..8].copy_from_slice(&v11.magic);
+    let at = u32::from_le_bytes(d[rq::RESULTS..rq::RESULTS + 4].try_into().unwrap()) - v11.shift() as u32;
+    d[rq::RESULTS..rq::RESULTS + 4].copy_from_slice(&at.to_le_bytes());
+    assert_eq!(read(&d, Some(3600)), read(&good(), Some(3600)));
+    d[..8].copy_from_slice(&rq::MAGIC);
+    assert_ne!(read(&d, Some(3600)), read(&good(), Some(3600)));
+}
+
 #[test]
 fn every_term_of_a_reading_is_checked() {
     let base = good();
@@ -221,4 +237,115 @@ fn the_alarm_keeps_the_first_and_counts_every_one() {
     assert_eq!(Reading::from_bytes(&d[A::ALARM_B..]), Some(rd(1, 2, 2)));
     assert_eq!(&d[A::ALARM_BY..A::ALARM_BY + 32], &[3; 32]);
     assert_eq!(u32::from_le_bytes(d[A::ALARM_COUNT..A::ALARM_COUNT + 4].try_into().unwrap()), 2);
+}
+
+const OSV: &[u8] = b"api.osv.dev";
+
+/// `pqtlsn template --url https://api.osv.dev/v1/query --data <body>` printed this digest
+/// (2026-12-10) for the body `{"package":{"name":"time","ecosystem":"crates.io"},"version":"0.3.36"}`:
+/// the template the program recomputes is the POST the prover sends.
+#[test]
+fn the_osv_template_is_the_clis_post() {
+    let mut out = [0u8; MAX_REQUEST];
+    let n = request_text(SOURCE_OSV, OSV, b"time", b"0.3.36", &mut out).unwrap();
+    let body = br#"{"package":{"name":"time","ecosystem":"crates.io"},"version":"0.3.36"}"#;
+    let mut want =
+        b"POST /v1/query HTTP/1.1\r\nHost: api.osv.dev\r\nUser-Agent: pqtlsn/0.1\r\nAccept: */*\r\nContent-Length: 70\r\nConnection: close\r\n\r\n"
+            .to_vec();
+    want.extend_from_slice(body);
+    assert_eq!(&out[..n], &want[..]);
+    let d = template_digest(&Keccak256, SOURCE_OSV, OSV, b"time", b"0.3.36").unwrap();
+    assert_eq!(hex(&d), "7848f739d692bf90b48d58896116add470cc6207b9c57a63aa722c6ee40161d8");
+    // The longest names still fit, with a three-digit Content-Length.
+    let long = [b'a'; 64];
+    let n = request_text(SOURCE_OSV, OSV, &long, &long[..60], &mut out).unwrap();
+    assert!(out[..n].windows(20).any(|w| w == b"Content-Length: 184\r"));
+    assert_ne!(template_digest(&Keccak256, SOURCE_OSV, OSV, b"time", b"0.3.37"), Some(d), "the version is in the body");
+    assert_eq!(n_queries(SOURCE_OSV), 1);
+    assert_eq!(&queries(SOURCE_OSV).unwrap()[1], &[0u8; pqtlsn_sol_extract::Query::SIZE]);
+}
+
+fn osv_sid() -> [u8; 32] {
+    pqtlsn_sol_wire::digest::server_id(&Keccak256, OSV, &SPKI).unwrap()
+}
+
+/// An OSV request account: FULFILLED with `id`, or (None) UNANSWERED with query 0 absent.
+fn osv_account(id: Option<&[u8]>, date: u64) -> Vec<u8> {
+    let q = queries(SOURCE_OSV).unwrap();
+    let results = rq::HEAD_LEN + rq::QUERY_STRIDE;
+    let mut d = vec![0u8; results];
+    d[..8].copy_from_slice(&rq::MAGIC);
+    d[rq::N_QUERIES] = 1;
+    d[rq::REQUESTER..rq::REQUESTER + 32].copy_from_slice(&[9; 32]);
+    d[rq::SEAT..rq::SEAT + 32].copy_from_slice(&SEAT);
+    d[rq::SERVER_ID..rq::SERVER_ID + 32].copy_from_slice(&osv_sid());
+    d[rq::TEMPLATE..rq::TEMPLATE + 32].copy_from_slice(&template_digest(&Keccak256, SOURCE_OSV, OSV, b"time", b"0.3.36").unwrap());
+    d[rq::RESULT_DATE..rq::RESULT_DATE + 8].copy_from_slice(&date.to_le_bytes());
+    d[rq::RESULT_SLOT..rq::RESULT_SLOT + 8].copy_from_slice(&42u64.to_le_bytes());
+    d[rq::QUERY..rq::QUERY + rq::QUERY_SIZE].copy_from_slice(&q[0]);
+    d[rq::RESULTS..rq::RESULTS + 4].copy_from_slice(&(results as u32).to_le_bytes());
+    match id {
+        Some(v) => {
+            d[rq::STATE] = rq::FULFILLED;
+            d[rq::RESULT_KIND] = TYPE_STRING;
+            d[rq::RESULT_LEN] = v.len() as u8;
+            d[rq::RESULT_VALUE..rq::RESULT_VALUE + v.len()].copy_from_slice(v);
+        }
+        None => {
+            d[rq::STATE] = rq::UNANSWERED;
+            d[rq::RESULT_QUERY] = 0;
+            d[rq::RESULT_CODE..rq::RESULT_CODE + 4].copy_from_slice(&48u32.to_le_bytes());
+        }
+    }
+    d
+}
+
+fn advisory(d: &[u8]) -> Result<Advisory, u32> {
+    let (ids, seats) = ([osv_sid()], [SEAT]);
+    let template = template_digest(&Keccak256, SOURCE_OSV, OSV, b"time", b"0.3.36").unwrap();
+    let t = Terms { source: SOURCE_OSV, server_ids: &ids, seats: &seats, template, krate: b"", version: b"" };
+    advisory_of(d, [1; 32], &t, NOW)
+}
+
+#[test]
+fn an_osv_reading_names_the_first_advisory_or_none() {
+    let a = advisory(&osv_account(Some(b"RUSTSEC-2026-0009"), NOW - 5)).unwrap();
+    assert!(a.listed());
+    assert_eq!(&a.id[..usize::from(a.id_len)], b"RUSTSEC-2026-0009");
+    assert_eq!((a.seat, a.requester, a.date, a.slot, a.request), (SEAT, [9; 32], NOW - 5, 42, [1; 32]));
+    let clean = advisory(&osv_account(None, NOW - 5)).unwrap();
+    assert!(!clean.listed());
+    // Old readings count (a flag records a date, not a freshness).
+    assert!(advisory(&osv_account(Some(b"GHSA-r6v5-fh4h-64xc"), NOW - 10_000_000)).is_ok());
+}
+
+#[test]
+fn every_term_of_an_osv_reading_is_checked() {
+    let base = osv_account(Some(b"RUSTSEC-2026-0009"), NOW);
+    let edit = |b: &[u8], f: &dyn Fn(&mut Vec<u8>)| {
+        let mut d = b.to_vec();
+        f(&mut d);
+        advisory(&d)
+    };
+    assert_eq!(edit(&base, &|d| d[rq::STATE] = rq::RELEASED), Err(refuse::NOT_FULFILLED));
+    assert_eq!(edit(&base, &|d| d[rq::REQUEST_SHAPE] = rq::SHAPE_PROVER_TAIL), Err(refuse::POLICY));
+    assert_eq!(edit(&base, &|d| d[rq::DISCLOSURE] = rq::DISCLOSE_FACT), Err(refuse::POLICY));
+    assert_eq!(edit(&base, &|d| d[rq::SERVER_ID] ^= 1), Err(refuse::SERVER));
+    assert_eq!(edit(&base, &|d| d[rq::TEMPLATE] ^= 1), Err(refuse::TEMPLATE), "another crate or version");
+    assert_eq!(edit(&base, &|d| d[rq::QUERY + 4] ^= 1), Err(refuse::QUERIES));
+    assert_eq!(edit(&base, &|d| d[rq::N_QUERIES] = 2), Err(refuse::QUERIES));
+    assert_eq!(edit(&base, &|d| d[rq::SEAT] ^= 1), Err(refuse::SEAT));
+    assert_eq!(edit(&base, &|d| d[rq::RESULT_DATE..rq::RESULT_DATE + 8].copy_from_slice(&(NOW + 61).to_le_bytes())), Err(refuse::DATE));
+    assert_eq!(edit(&base, &|d| d[rq::RESULT_VALUE] = b'"'), Err(refuse::VALUE), "an id with a quote");
+    assert_eq!(edit(&base, &|d| d[rq::RESULT_KIND] = pqtlsn_sol_extract::TYPE_NUMBER), Err(refuse::VALUE));
+    let clean = osv_account(None, NOW);
+    assert_eq!(edit(&clean, &|d| d[rq::RESULT_CODE] = 46), Err(refuse::VALUE), "null is not 'none listed'");
+    assert_eq!(edit(&clean, &|d| d[rq::RESULT_CODE] = 5), Err(refuse::NOT_FULFILLED), "a non-200 says nothing");
+    assert_eq!(edit(&clean, &|d| d[rq::RESULT_DATE..rq::RESULT_DATE + 8].fill(0)), Err(refuse::NOT_FULFILLED));
+    // A crates.io reading is not an OSV one, and the other way round.
+    let (ids, seats) = ([osv_sid()], [SEAT]);
+    let t = Terms { source: SRC, server_ids: &ids, seats: &seats, template: [0; 32], krate: b"time", version: b"0.3.36" };
+    assert_eq!(advisory_of(&base, [1; 32], &t, NOW), Err(refuse::TERMS));
+    let t = Terms { source: SOURCE_OSV, ..t };
+    assert_eq!(reading_of(&good(), [1; 32], &t, NOW, None), Err(refuse::TERMS));
 }

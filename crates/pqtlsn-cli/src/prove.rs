@@ -60,6 +60,10 @@ pub(crate) struct ProveArgs {
     /// has a hole in its place. Name it with `--header` too.
     #[arg(long)]
     redact_header: Vec<String>,
+    /// Send a POST whose body is this file (public: it is part of the request template, so the
+    /// chain sees it), as `notarize-2pc --data` does; the `--header`s come before `Host`.
+    #[arg(long)]
+    data: Option<PathBuf>,
 
     /// An existing request account (base58) to answer, created with `--self` by this keypair.
     /// Without it, this command creates one from the fields below.
@@ -329,7 +333,8 @@ fn create_request(a: &ProveArgs, client: &SolClient, url: &HttpsUrl) -> Result<S
             s
         }
     };
-    let (encoded, _) = template_encoded(url, &a.headers, &a.redact_header, None, false)?;
+    let body = read_data(a)?;
+    let (encoded, _) = template_encoded(url, &a.headers, &a.redact_header, body.as_deref(), false)?;
     let template = hex::encode(pqtlsn_tls::request::template_digest(&encoded));
     let mut args: Vec<OsString> = [
         "--token",
@@ -429,6 +434,11 @@ pub(crate) fn outcome(data: &[u8]) -> serde_json::Value {
     out
 }
 
+/// The `--data` body, if any.
+fn read_data(a: &ProveArgs) -> Result<Option<Vec<u8>>, String> {
+    a.data.as_ref().map(|p| std::fs::read(p).map_err(|e| format!("--data {}: {e}", p.display()))).transpose()
+}
+
 pub(crate) fn prove(a: &ProveArgs) -> Result<(), String> {
     let client = SolClient::new(a)?;
     let commitment = if a.confirmed { pqtlsn_mpc::chain::Commitment::Confirmed } else { pqtlsn_mpc::chain::Commitment::Finalized };
@@ -519,7 +529,7 @@ pub(crate) fn prove(a: &ProveArgs) -> Result<(), String> {
         KeyExchange::Shared,
         remote,
         &RequestOptions {
-            data: None,
+            data: read_data(a)?,
             notary_holds_connection: false,
             proved_tail: false,
             redact_body: false,

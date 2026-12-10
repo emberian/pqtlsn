@@ -27,6 +27,8 @@ const NOW: i64 = 1_796_930_728;
 const BOUNTY: u64 = 2_000_000;
 const DEADLINE: u64 = 5_000;
 const CREATED: &[u8] = b"2024-11-11T21:04:04.377510Z";
+const OSV_HOST: &[u8] = b"api.osv.dev";
+const OSV_SPKI: [u8; 32] = [0x05; 32];
 
 fn so(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("../target/deploy/{name}.so"))
@@ -62,6 +64,10 @@ struct World {
     subject: Address,
     seats: Vec<Address>,
     nonce: u64,
+    /// A sentry of source OSV (another admin's), with the same seats.
+    osv_sentry: Address,
+    /// The watch terms `attest` uses.
+    watch: lf::Watch,
 }
 
 fn entry(krate: &str, version: &str, sum: u8) -> Entry {
@@ -117,6 +123,8 @@ impl World {
             subject,
             seats,
             nonce: 1,
+            osv_sentry: Address::default(),
+            watch: lf::Watch::default(),
         };
         let mut d = vec![0u8];
         d.extend(w.sol.as_ref());
@@ -130,7 +138,24 @@ impl World {
         w.seats.clone().iter().for_each(|s| d.extend(s.as_ref()));
         let accounts = vec![AccountMeta::new(w.admin.pubkey(), true), AccountMeta::new(sentry, false), AccountMeta::new_readonly(SYSTEM, false)];
         let admin = w.admin.insecure_clone();
-        w.send(&[Instruction { program_id: sentry_program, accounts, data: d }], &admin, &[]).unwrap();
+        w.send(&[Instruction { program_id: sentry_program, accounts, data: d.clone() }], &admin, &[]).unwrap();
+        // The OSV sentry: another creator, source OSV, OSV's name and key.
+        let osv_admin = Keypair::new();
+        w.svm.airdrop(&osv_admin.pubkey(), 1_000_000_000).unwrap();
+        w.osv_sentry = Address::find_program_address(&[rs::layout::sentry::SEED, osv_admin.pubkey().as_ref()], &sentry_program).0;
+        let mut d = vec![0u8];
+        d.extend(w.sol.as_ref());
+        d.push(rs::SOURCE_OSV);
+        d.push(OSV_HOST.len() as u8);
+        d.extend(OSV_HOST);
+        d.extend(3600u32.to_le_bytes());
+        d.push(1);
+        d.extend(OSV_SPKI);
+        d.push(w.seats.len() as u8);
+        w.seats.clone().iter().for_each(|s| d.extend(s.as_ref()));
+        let accounts =
+            vec![AccountMeta::new(osv_admin.pubkey(), true), AccountMeta::new(w.osv_sentry, false), AccountMeta::new_readonly(SYSTEM, false)];
+        w.send(&[Instruction { program_id: sentry_program, accounts, data: d }], &osv_admin, &[]).unwrap();
         w
     }
 
@@ -178,6 +203,21 @@ impl World {
     /// A FULFILLED reading of (crate, version) by seat `seat` naming `checksum`, asked for by
     /// `requester`, at its request address; the address.
     fn fulfilled(&mut self, krate: &str, version: &str, seat: usize, checksum: &[u8; 32], requester: &Address) -> Address {
+        self.fulfilled_y(krate, version, seat, checksum, requester, b"false", NOW as u64 - 5)
+    }
+
+    /// [`Self::fulfilled`] with its `yanked` value and server date.
+    #[allow(clippy::too_many_arguments)]
+    fn fulfilled_y(
+        &mut self,
+        krate: &str,
+        version: &str,
+        seat: usize,
+        checksum: &[u8; 32],
+        requester: &Address,
+        yanked: &[u8],
+        date: u64,
+    ) -> Address {
         self.nonce += 1;
         let nonce = self.nonce;
         let (addr, bump) =
@@ -197,7 +237,7 @@ impl World {
         d[rq::SERVER_ID..rq::SERVER_ID + 32].copy_from_slice(&sid);
         let t = rs::template_digest(&Keccak256, rs::SOURCE_CRATES_IO, HOST, krate.as_bytes(), version.as_bytes()).unwrap();
         d[rq::TEMPLATE..rq::TEMPLATE + 32].copy_from_slice(&t);
-        d[rq::RESULT_DATE..rq::RESULT_DATE + 8].copy_from_slice(&(NOW as u64 - 5).to_le_bytes());
+        d[rq::RESULT_DATE..rq::RESULT_DATE + 8].copy_from_slice(&date.to_le_bytes());
         d[rq::RESULT_SLOT..rq::RESULT_SLOT + 8].copy_from_slice(&999u64.to_le_bytes());
         for (k, qk) in q.iter().enumerate() {
             d[rq::QUERY + k * rq::QUERY_STRIDE..rq::QUERY + k * rq::QUERY_STRIDE + rq::QUERY_SIZE].copy_from_slice(qk);
@@ -209,7 +249,7 @@ impl World {
             (version.as_bytes(), TYPE_STRING),
             (sum.as_bytes(), TYPE_STRING),
             (CREATED, TYPE_STRING),
-            (b"false", TYPE_BOOL),
+            (yanked, TYPE_BOOL),
         ];
         d[rq::RESULT_KIND] = vals[0].1;
         d[rq::RESULT_LEN] = vals[0].0.len() as u8;
@@ -222,6 +262,50 @@ impl World {
         }
         self.svm.set_account(addr, Account { lamports: 10_000_000, data: d, owner: self.sol, executable: false, rent_epoch: 0 }).unwrap();
         addr
+    }
+
+    /// An OSV reading of (crate, version) by seat `seat`, asked for by `requester`, at `date`:
+    /// FULFILLED naming advisory `id`, or (None) UNANSWERED with `/vulns/0/id` absent; the address.
+    fn osv(&mut self, krate: &str, version: &str, seat: usize, requester: &Address, id: Option<&[u8]>, date: u64) -> Address {
+        self.nonce += 1;
+        let nonce = self.nonce;
+        let (addr, bump) =
+            Address::find_program_address(&[pqtlsn_sol_wire::account::REQUEST_SEED, requester.as_ref(), &nonce.to_le_bytes()], &self.sol);
+        let results = rq::HEAD_LEN + rq::QUERY_STRIDE;
+        let mut d = vec![0u8; results];
+        d[..8].copy_from_slice(&rq::MAGIC);
+        d[rq::BUMP] = bump;
+        d[rq::N_QUERIES] = 1;
+        d[rq::NONCE..rq::NONCE + 8].copy_from_slice(&nonce.to_le_bytes());
+        d[rq::REQUESTER..rq::REQUESTER + 32].copy_from_slice(requester.as_ref());
+        d[rq::SEAT..rq::SEAT + 32].copy_from_slice(self.seats[seat].as_ref());
+        let sid = pqtlsn_sol_wire::digest::server_id(&Keccak256, OSV_HOST, &OSV_SPKI).unwrap();
+        d[rq::SERVER_ID..rq::SERVER_ID + 32].copy_from_slice(&sid);
+        let t = rs::template_digest(&Keccak256, rs::SOURCE_OSV, OSV_HOST, krate.as_bytes(), version.as_bytes()).unwrap();
+        d[rq::TEMPLATE..rq::TEMPLATE + 32].copy_from_slice(&t);
+        d[rq::RESULT_DATE..rq::RESULT_DATE + 8].copy_from_slice(&date.to_le_bytes());
+        d[rq::RESULT_SLOT..rq::RESULT_SLOT + 8].copy_from_slice(&999u64.to_le_bytes());
+        d[rq::QUERY..rq::QUERY + rq::QUERY_SIZE].copy_from_slice(&rs::query(rs::SOURCE_OSV, 0).unwrap());
+        d[rq::RESULTS..rq::RESULTS + 4].copy_from_slice(&(results as u32).to_le_bytes());
+        if let Some(v) = id {
+            d[rq::STATE] = rq::FULFILLED;
+            d[rq::RESULT_KIND] = TYPE_STRING;
+            d[rq::RESULT_LEN] = v.len() as u8;
+            d[rq::RESULT_VALUE..rq::RESULT_VALUE + v.len()].copy_from_slice(v);
+        } else {
+            d[rq::STATE] = rq::UNANSWERED;
+            d[rq::RESULT_CODE..rq::RESULT_CODE + 4].copy_from_slice(&48u32.to_le_bytes());
+        }
+        self.svm.set_account(addr, Account { lamports: 10_000_000, data: d, owner: self.sol, executable: false, rent_epoch: 0 }).unwrap();
+        addr
+    }
+
+    /// `Flag` sent by a stranger, paying `tokens` if it confirms.
+    fn flag(&mut self, att: Address, index: u16, kind: u8, request: Address, tokens: &[Address]) -> Result<u64, String> {
+        let stranger = Keypair::new();
+        self.svm.airdrop(&stranger.pubkey(), 1_000_000_000).unwrap();
+        let source = if kind == la::ADVISORY { self.osv_sentry } else { self.sentry };
+        self.send(&[self.att_ix.flag(stranger.pubkey(), att, index, kind, source, request, tokens)], &stranger, &[])
     }
 
     /// `Record` with the seat's reading kept, `keeper` sending and paying; the seat reading's address.
@@ -265,7 +349,7 @@ impl World {
         let create_account =
             Instruction { program_id: SYSTEM, accounts: vec![AccountMeta::new(p, true), AccountMeta::new(att.pubkey(), true)], data: alloc };
         let seats = self.seats.clone();
-        let terms = lf::Terms { subject: self.subject, quorum, seats: &seats, bounty: BOUNTY, deadline_slots: DEADLINE };
+        let terms = lf::Terms { subject: self.subject, quorum, seats: &seats, bounty: BOUNTY, deadline_slots: DEADLINE, watch: self.watch };
         let create = self.att_ix.create(p, att.pubkey(), self.sentry, program_data(&self.subject), signed.then_some(p), &terms, lock);
         let payer = self.payer.insecure_clone();
         let create_cu = self.send(&[create_account, create], &payer, &[&att])?;
@@ -419,7 +503,7 @@ fn a_seat_naming_another_checksum_fails_it_with_both_sides_and_the_rest_returns(
     assert_eq!(v.state(), la::FAILED);
     assert_eq!(v.entry(2).unwrap().checksum, [0xc3; 32]);
     assert_eq!(v.a32(L::FAIL_ADDRESS), bad.to_bytes());
-    assert_eq!(rs::SeatReading::from_bytes(&d[L::FAIL_READING..L::HEAD_LEN]).unwrap().reading.checksum, [0xee; 32]);
+    assert_eq!(rs::SeatReading::from_bytes(&d[L::FAIL_READING..L::OSV_SENTRY]).unwrap().reading.checksum, [0xee; 32]);
     // A seat that agrees cannot clear it.
     let agree = w.record(&k, "serde", "1.0.215", 2, &[0xc3; 32], &k.pubkey()).unwrap();
     assert_eq!(code(&w.fill(att, agree, t, 2).unwrap_err()), la::refuse::STATE);
@@ -441,6 +525,13 @@ fn an_open_attestation_lapses_at_its_deadline_and_returns_the_rest() {
     let payer = w.payer.insecure_clone();
     assert_eq!(code(&w.send(&[w.att_ix.close(payer.pubkey(), att, w.payer_token)], &payer, &[]).unwrap_err()), la::refuse::STATE);
     w.warp(DEADLINE + 1);
+    // Past the deadline a reading recorded in time is no longer paid, Reclaim or not (kimi F4).
+    let k0 = Keypair::new();
+    w.svm.airdrop(&k0.pubkey(), 1_000_000_000).unwrap();
+    let t0 = token_acct(&mut w.svm, &k0.pubkey(), 0);
+    let overdue = w.record(&k0, "anyhow", "1.0.93", 0, &[0xa1; 32], &k0.pubkey()).unwrap();
+    assert_eq!(code(&w.fill(att, overdue, t0, 0).unwrap_err()), la::refuse::LATE);
+    assert_eq!(balance(&w.svm, &t0), 0);
     let before = balance(&w.svm, &w.payer_token);
     w.send(&[w.att_ix.reclaim(att, w.payer_token)], &s, &[]).unwrap();
     assert_eq!(balance(&w.svm, &w.payer_token) - before, 3 * BOUNTY);
@@ -532,7 +623,7 @@ fn create_refuses_a_subject_that_is_not_the_program_and_a_seal_before_every_entr
     let create_account =
         Instruction { program_id: SYSTEM, accounts: vec![AccountMeta::new(p, true), AccountMeta::new(att.pubkey(), true)], data: alloc };
     let seats = w.seats.clone();
-    let terms = lf::Terms { subject: w.subject, quorum: 1, seats: &seats, bounty: BOUNTY, deadline_slots: DEADLINE };
+    let terms = lf::Terms { subject: w.subject, quorum: 1, seats: &seats, bounty: BOUNTY, deadline_slots: DEADLINE, watch: lf::Watch::default() };
     let create = w.att_ix.create(p, att.pubkey(), w.sentry, program_data(&w.subject), None, &terms, &lock);
     let payer = w.payer.insecure_clone();
     w.send(&[create_account, create], &payer, &[&att]).unwrap();
@@ -587,4 +678,146 @@ fn a_real_lockfile_is_posted_sealed_and_filled_and_measured() {
         w.svm.minimum_balance_for_rent_exemption(rs::layout::seat_reading::LEN),
         rs::layout::artifact::LEN
     );
+}
+
+const FLAG_BOUNTY: u64 = 300_000;
+const POOL: u64 = 1_000_000;
+const WATCH: u64 = 20_000;
+
+/// lock3, quorum 1, a watch pool; every entry present: COMPLETE.
+fn complete_watched(w: &mut World) -> Address {
+    w.watch = lf::Watch { flag_bounty: FLAG_BOUNTY, pool: POOL, slots: WATCH, osv_sentry: Some(w.osv_sentry) };
+    let lock = lock3();
+    let att = w.attest(&lock, 1, false).unwrap();
+    let before = balance(&w.svm, &w.payer_token);
+    w.seal(att).unwrap();
+    assert_eq!(before - balance(&w.svm, &w.payer_token), 3 * BOUNTY + POOL, "the readings and the pool");
+    let k = Keypair::new();
+    w.svm.airdrop(&k.pubkey(), 1_000_000_000).unwrap();
+    let t = token_acct(&mut w.svm, &k.pubkey(), 0);
+    for (i, e) in lock.entries.iter().enumerate() {
+        let sr = w.record(&k, &e.krate, &e.version, 0, &e.checksum, &k.pubkey()).unwrap();
+        w.fill(att, sr, t, i as u16).unwrap();
+    }
+    assert_eq!(View::new(&w.view(&att)).unwrap().state(), la::COMPLETE);
+    att
+}
+
+fn flag_view(w: &World, att: &Address, index: u16, kind: u8) -> Vec<u8> {
+    w.svm.get_account(&w.att_ix.flag_address(att, index, kind)).unwrap().data
+}
+
+#[test]
+fn a_yank_and_an_advisory_are_flagged_their_requesters_paid_and_the_attestation_stays_complete() {
+    let mut w = World::new();
+    let att = complete_watched(&mut w);
+    let (r1, r2) = (Address::new_unique(), Address::new_unique());
+    let (t1, t2) = (token_acct(&mut w.svm, &r1, 0), token_acct(&mut w.svm, &r2, 0));
+    // log 0.4.10 yanked, read by seat 1 for r1.
+    let yank = w.fulfilled_y("log", "0.4.10", 1, &[0xb2; 32], &r1, b"true", NOW as u64 - 100);
+    assert_eq!(code(&w.flag(att, 1, la::YANKED, yank, &[t2]).unwrap_err()), la::refuse::TOKEN, "the reading's requester, not anyone's");
+    let cu = w.flag(att, 1, la::YANKED, yank, &[t1]).unwrap();
+    println!("flag (yanked, creating the flag, paying) {cu} CU");
+    assert_eq!(balance(&w.svm, &t1), FLAG_BOUNTY);
+    // serde 1.0.215: OSV lists an advisory, read by seat 2 for r2.
+    let adv = w.osv("serde", "1.0.215", 2, &r2, Some(b"RUSTSEC-2026-0009"), NOW as u64 - 50);
+    let cu = w.flag(att, 2, la::ADVISORY, adv, &[t2]).unwrap();
+    println!("flag (advisory, creating the flag, paying) {cu} CU");
+    assert_eq!(balance(&w.svm, &t2), FLAG_BOUNTY);
+    let d = w.view(&att);
+    let v = View::new(&d).unwrap();
+    assert_eq!((v.state(), v.u64(L::FLAG_PAID)), (la::COMPLETE, 2 * FLAG_BOUNTY), "an advisory is not a mismatch");
+    assert_eq!(u32::from_le_bytes(d[L::N_FLAGS..L::N_FLAGS + 4].try_into().unwrap()), 2);
+    let f = flag_view(&w, &att, 2, la::ADVISORY);
+    let fv = la::FlagView::new(&f).unwrap();
+    assert_eq!((fv.confirmed(), fv.id(), fv.attestation(), fv.index()), (true, &b"RUSTSEC-2026-0009"[..], att.to_bytes(), 2));
+    assert_eq!(fv.evidence(2).map(|e| (e.0, e.1, e.2)), Some((adv.to_bytes(), r2.to_bytes(), NOW as u64 - 50)));
+    let listed: Vec<_> = (0..3u16)
+        .flat_map(|i| [la::YANKED, la::ADVISORY].map(|k| (i, k)))
+        .filter(|&(i, k)| w.svm.get_account(&w.att_ix.flag_address(&att, i, k)).is_some_and(|a| a.owner == w.att_ix.program))
+        .map(|(i, k)| (i, lf::kind_name(k)))
+        .collect();
+    assert_eq!(listed, [(1, "YANKED"), (2, "ADVISORY")]);
+    // Withdrawn and un-yanked later: recorded as the latest, the flags stay.
+    let clean = w.osv("serde", "1.0.215", 0, &r1, None, NOW as u64 - 10);
+    w.flag(att, 2, la::ADVISORY, clean, &[]).unwrap();
+    let unyank = w.fulfilled_y("log", "0.4.10", 0, &[0xb2; 32], &r2, b"false", NOW as u64 - 10);
+    w.flag(att, 1, la::YANKED, unyank, &[]).unwrap();
+    for (i, k) in [(1, la::YANKED), (2, la::ADVISORY)] {
+        let f = flag_view(&w, &att, i, k);
+        let fv = la::FlagView::new(&f).unwrap();
+        assert!(fv.confirmed() && !fv.latest_listed(), "{i}");
+    }
+    assert_eq!((balance(&w.svm, &t1), balance(&w.svm, &t2)), (FLAG_BOUNTY, FLAG_BOUNTY), "paid once");
+    // A clean reading with no flag to note, and a reading that adds nothing, are refused.
+    let clean0 = w.osv("anyhow", "1.0.93", 0, &r1, None, NOW as u64 - 10);
+    assert_eq!(code(&w.flag(att, 0, la::ADVISORY, clean0, &[]).unwrap_err()), la::refuse::NOTHING_NEW);
+    assert_eq!(code(&w.flag(att, 1, la::YANKED, yank, &[t1]).unwrap_err()), la::refuse::NOTHING_NEW);
+}
+
+#[test]
+fn a_flag_is_tied_to_the_entry_by_the_template_and_to_the_sources_keys_and_seats() {
+    let mut w = World::new();
+    let att = complete_watched(&mut w);
+    let r = Address::new_unique();
+    let t = token_acct(&mut w.svm, &r, 0);
+    // An advisory for another version (the body names it): its template is not entry 2's.
+    let other = w.osv("serde", "1.0.214", 1, &r, Some(b"RUSTSEC-2026-0009"), NOW as u64 - 5);
+    assert_eq!(code(&w.flag(att, 2, la::ADVISORY, other, &[t]).unwrap_err()), la::refuse::EVIDENCE);
+    // log's yank offered for serde.
+    let yank = w.fulfilled_y("log", "0.4.10", 1, &[0xb2; 32], &r, b"true", NOW as u64 - 5);
+    assert_eq!(code(&w.flag(att, 2, la::YANKED, yank, &[t]).unwrap_err()), la::refuse::EVIDENCE);
+    // A crates.io reading as an advisory, through the crates.io sentry: not the OSV sentry.
+    let s = Keypair::new();
+    w.svm.airdrop(&s.pubkey(), 1_000_000_000).unwrap();
+    let ix = w.att_ix.flag(s.pubkey(), att, 1, la::ADVISORY, w.sentry, yank, &[t]);
+    assert_eq!(code(&w.send(&[ix], &s, &[]).unwrap_err()), la::refuse::SENTRY);
+    // An OSV reading offered as a yank.
+    let adv = w.osv("log", "0.4.10", 1, &r, Some(b"RUSTSEC-2026-0009"), NOW as u64 - 5);
+    assert_eq!(code(&w.flag(att, 1, la::YANKED, adv, &[t]).unwrap_err()), la::refuse::EVIDENCE);
+    // A seat the attestation does not accept, though the sentry might.
+    w.seats.push(Address::new_unique());
+    let stranger = w.osv("log", "0.4.10", 3, &r, Some(b"RUSTSEC-2026-0009"), NOW as u64 - 5);
+    assert_eq!(code(&w.flag(att, 1, la::ADVISORY, stranger, &[t]).unwrap_err()), la::refuse::EVIDENCE);
+    // A request account at an address that is not its own.
+    let mut acct = w.svm.get_account(&adv).unwrap();
+    acct.data[rq::NONCE] ^= 1;
+    let moved = Address::new_unique();
+    w.svm.set_account(moved, acct).unwrap();
+    assert_eq!(code(&w.flag(att, 1, la::ADVISORY, moved, &[t]).unwrap_err()), la::refuse::EVIDENCE);
+    // No OSV sentry named: advisories are not flagged.
+    w.watch.osv_sentry = None;
+    let att2 = w.attest(&lock3(), 1, false).unwrap();
+    assert_eq!(code(&w.flag(att2, 1, la::ADVISORY, adv, &[t]).unwrap_err()), la::refuse::KIND);
+    assert_eq!(balance(&w.svm, &t), 0);
+}
+
+#[test]
+fn the_watch_pool_stays_for_keepers_until_the_watch_ends() {
+    let mut w = World::new();
+    let att = complete_watched(&mut w);
+    let escrow = w.att_ix.escrow(&att);
+    assert_eq!(balance(&w.svm, &escrow), POOL);
+    let s = Keypair::new();
+    w.svm.airdrop(&s.pubkey(), 1_000_000_000).unwrap();
+    let payer = w.payer.insecure_clone();
+    assert_eq!(code(&w.send(&[w.att_ix.close(payer.pubkey(), att, w.payer_token)], &payer, &[]).unwrap_err()), la::refuse::NOT_YET);
+    // Reclaim of a COMPLETE attestation returns anything beyond the pool's rest.
+    let before = balance(&w.svm, &w.payer_token);
+    w.send(&[w.att_ix.reclaim(att, w.payer_token)], &s, &[]).unwrap();
+    assert_eq!((balance(&w.svm, &w.payer_token) - before, balance(&w.svm, &escrow)), (0, POOL));
+    let r = Address::new_unique();
+    let t = token_acct(&mut w.svm, &r, 0);
+    let yank = w.fulfilled_y("log", "0.4.10", 0, &[0xb2; 32], &r, b"true", NOW as u64 - 5);
+    w.flag(att, 1, la::YANKED, yank, &[t]).unwrap();
+    w.warp(WATCH + 1);
+    // After the watch: flags are recorded unpaid, the rest goes back, the attestation closes.
+    let adv = w.osv("anyhow", "1.0.93", 0, &r, Some(b"GHSA-r6v5-fh4h-64xc"), NOW as u64 - 5);
+    w.flag(att, 0, la::ADVISORY, adv, &[t]).unwrap();
+    assert_eq!(balance(&w.svm, &t), FLAG_BOUNTY);
+    let before = balance(&w.svm, &w.payer_token);
+    w.send(&[w.att_ix.reclaim(att, w.payer_token)], &s, &[]).unwrap();
+    assert_eq!(balance(&w.svm, &w.payer_token) - before, POOL - FLAG_BOUNTY);
+    w.send(&[w.att_ix.close(payer.pubkey(), att, w.payer_token)], &payer, &[]).unwrap();
+    assert!(w.svm.get_account(&w.att_ix.flag_address(&att, 1, la::YANKED)).is_some(), "flags outlive the attestation");
 }

@@ -4,6 +4,7 @@
 //! ```text
 //! pqtlsn-registry-sentry init       --rpc URL --program SOL --sentry-program ID --keypair FILE
 //!                                   --name HOST --spki HEX[,HEX..] --seat ADDR[,ADDR..] [--max-age-s N]
+//!                                   [--source crates.io|osv] (osv: api.osv.dev's keys, for advisory flags)
 //!                                   (the keypair creates the sentry ["sentry", keypair] and is its admin)
 //! pqtlsn-registry-sentry set-terms  --rpc URL --sentry-program ID --keypair FILE --spki .. --seat .. [--max-age-s N]
 //! pqtlsn-registry-sentry track      --rpc URL --sentry-program ID --keypair FILE [--admin ADDR] --crate C --version V
@@ -37,6 +38,14 @@
 //! pqtlsn-registry-sentry fill|reclaim|close --rpc URL --lockfile-program ID --keypair FILE --attestation ADDR
 //! pqtlsn-registry-sentry keep-wanted (keep's options, without --list) --lockfile-program ID [--subject PROGRAM]
 //!                                    (reads what OPEN attestations accepting --seat still want of it)
+//! pqtlsn-registry-sentry flag        --rpc URL --lockfile-program ID --keypair FILE --attestation ADDR --index N
+//!                                    --kind yanked|advisory --request ADDR   (anyone; the reading's requester is paid)
+//! pqtlsn-registry-sentry watch       (keep's options, without --list) --lockfile-program ID [--subject PROGRAM]
+//!                                    [--osv-sentry ADDR | --osv-admin ADDR] [--rounds N] [--poll-s N]
+//!                                    [--user-agent UA] [--index-base URL] [--osv-base URL]
+//!                                    (polls crates.io's index and OSV with ordinary HTTP; on a hit one
+//!                                    notarized reading, then Flag; `attest` takes --flag-bounty N
+//!                                    --watch-pool N --watch-slots N --osv-sentry ADDR)
 //! ```
 //!
 //! `keep` reads `crate version` lines and, for each, creates a request, runs `pqtlsn prove` on it
@@ -162,9 +171,14 @@ impl Ctx {
     }
 
     fn sentry_data(&self) -> Res<Vec<u8>> {
-        let (owner, d) = self.rpc.account(&self.sentry)?.ok_or(format!("no sentry at {}", self.sentry))?;
+        self.sentry_data_at(&self.sentry)
+    }
+
+    /// The bytes of the sentry at `at` (of this sentry program).
+    fn sentry_data_at(&self, at: &Address) -> Res<Vec<u8>> {
+        let (owner, d) = self.rpc.account(at)?.ok_or(format!("no sentry at {at}"))?;
         if owner != self.sentry_program || d.get(..8) != Some(&S::MAGIC[..]) {
-            return Err(format!("{} is not a sentry of {}", self.sentry, self.sentry_program));
+            return Err(format!("{at} is not a sentry of {}", self.sentry_program));
         }
         Ok(d)
     }
@@ -186,7 +200,12 @@ fn init(a: &Args) -> Res<()> {
     let name = a.get("name")?;
     let mut d = vec![0u8];
     d.extend(a.addr("program")?.as_ref());
-    d.push(rs::SOURCE_CRATES_IO);
+    // An OSV sentry holds OSV's keys and seats for a lockfile attestation's advisory flags.
+    d.push(match a.opt("source").unwrap_or("crates.io") {
+        "crates.io" => rs::SOURCE_CRATES_IO,
+        "osv" => rs::SOURCE_OSV,
+        s => return Err(format!("--source {s}: crates.io or osv")),
+    });
     d.push(u8::try_from(name.len()).map_err(|_| "--name: too long")?);
     d.extend(name.as_bytes());
     d.extend(terms(a)?);
@@ -233,18 +252,33 @@ fn track_one(c: &Ctx, krate: &str, version: &str) -> Res<()> {
 /// Create a self request whose template and queries are the sentry's for (crate, version); its
 /// address.
 fn request(a: &Args, c: &Ctx) -> Res<(Address, String, Landed)> {
-    let sd = c.sentry_data()?;
+    request_src(a, c, &c.sentry_data()?, None).map(|(r, u, l, _)| (r, u, l))
+}
+
+/// [`request`] under the sentry whose bytes are `sd` (crates.io's, or OSV's): also the POST body
+/// for OSV. The URL's base is `base`, else `--base`, else the sentry's name.
+fn request_src(a: &Args, c: &Ctx, sd: &[u8], base: Option<&str>) -> Res<(Address, String, Landed, Option<Vec<u8>>)> {
     let name = &sd[S::NAME..S::NAME + usize::from(sd[S::NAME_LEN])];
     let (krate, version) = (a.get("crate")?, a.get("version")?);
-    let base = a.opt("base").map_or_else(|| format!("https://{}", String::from_utf8_lossy(name)), str::to_string);
-    let url = format!("{base}/api/v1/crates/{krate}/{version}");
-    let template = rs::template_digest(&pqtlsn_crypto::keccak::Keccak256, sd[S::SOURCE], name, krate.as_bytes(), version.as_bytes())
+    let base = base
+        .map(str::to_string)
+        .or_else(|| a.opt("base").map(str::to_string))
+        .unwrap_or_else(|| format!("https://{}", String::from_utf8_lossy(name)));
+    let source = sd[S::SOURCE];
+    let (url, body) = if source == rs::SOURCE_OSV {
+        let mut b = [0u8; rs::MAX_OSV_BODY];
+        let n = rs::osv_body(krate.as_bytes(), version.as_bytes(), &mut b).ok_or("the crate or version is not one OSV is asked about")?;
+        (format!("{base}/v1/query"), Some(b[..n].to_vec()))
+    } else {
+        (format!("{base}/api/v1/crates/{krate}/{version}"), None)
+    };
+    let template = rs::template_digest(&pqtlsn_crypto::keccak::Keccak256, source, name, krate.as_bytes(), version.as_bytes())
         .ok_or("the crate or version is not one the sentry reads")?;
-    let spki = match a.opt("spki") {
+    let spki = match a.opt("spki").filter(|_| source == rs::SOURCE_CRATES_IO) {
         Some(h) => unhex32(h).ok_or("--spki: 32 bytes of hex")?,
         None => sd[S::SPKIS..S::SPKIS + 32].try_into().expect("32"),
     };
-    let queries: Vec<u8> = rs::queries(sd[S::SOURCE]).ok_or("unknown source")?.concat();
+    let queries: Vec<u8> = rs::queries(source).ok_or("unknown source")?[..rs::n_queries(source)].concat();
     let program = a.addr("program")?;
     let ix = Ix::new(program);
     let (slot, _) = c.rpc.clock()?;
@@ -272,7 +306,7 @@ fn request(a: &Args, c: &Ctx) -> Res<(Address, String, Landed)> {
     let ixs = pqtlsn_sol_client::with_builder_token(&c.rpc, me, &[ix.create_request(me, me, a.addr("token")?, a.addr("seat")?, &terms)])?;
     let landed = c.send("create_request", &ixs)?;
     let req = ix.pdas.request(&me, slot);
-    Ok((req, url, landed))
+    Ok((req, url, landed, body))
 }
 
 /// `Record`; with `seat` (the request's), the seat's reading is kept too (created the first time,
@@ -400,13 +434,35 @@ fn run_logged(cmd: &mut Command, log: &std::path::Path) -> Res<(String, String)>
 
 /// One reading of (crate, version): create, prove, record, settle, close.
 fn keep_one(a: &Args, c: &Ctx, krate: &str, version: &str, work: &std::path::Path) -> Res<serde_json::Value> {
+    keep_one_src(a, c, krate, version, work, &c.sentry_data()?, None, &mut |_, _| Ok(serde_json::Value::Null))
+}
+
+/// What [`keep_one_src`] does with a concluded reading before it settles and closes the request:
+/// given the request and its state, a JSON value for the row (a lockfile flag sent with it).
+type Then<'a> = dyn FnMut(Address, &str) -> Res<serde_json::Value> + 'a;
+
+/// [`keep_one`] under the sentry whose bytes are `sd`: a crates.io reading is recorded (with the
+/// seat's reading); an OSV one is not (the sentry keeps no OSV history). `then` runs on a FULFILLED
+/// or UNANSWERED request before it is settled and closed.
+#[allow(clippy::too_many_arguments)]
+fn keep_one_src(
+    a: &Args,
+    c: &Ctx,
+    krate: &str,
+    version: &str,
+    work: &std::path::Path,
+    sd: &[u8],
+    base: Option<&str>,
+    then: &mut Then<'_>,
+) -> Res<serde_json::Value> {
     let start = Instant::now();
     let art = c.artifact(krate, version);
+    let osv = sd[S::SOURCE] == rs::SOURCE_OSV;
     let mut sub = a.0.clone();
     sub.insert("crate".into(), krate.into());
     sub.insert("version".into(), version.into());
-    let (req, url, created) = request(&Args(sub), c)?;
-    let dir = work.join(format!("{krate}-{version}-{req}"));
+    let (req, url, created, body) = request_src(&Args(sub), c, sd, base)?;
+    let dir = work.join(format!("{}{krate}-{version}-{req}", if osv { "osv-" } else { "" }));
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let rpc = a.get("rpc")?;
     let sol_client = a.opt("sol-client").map_or_else(|| beside("pqtlsn-sol"), PathBuf::from);
@@ -427,6 +483,11 @@ fn keep_one(a: &Args, c: &Ctx, krate: &str, version: &str, work: &std::path::Pat
     if let Some(r) = a.opt("roots") {
         prove.args(["--roots", r]);
     }
+    if let Some(b) = &body {
+        let f = dir.join("body.json");
+        std::fs::write(&f, b).map_err(|e| format!("{}: {e}", f.display()))?;
+        prove.arg("--data").arg(&f);
+    }
     let t = Instant::now();
     let (so, se) = run_logged(&mut prove, &dir.join("prove.log"))?;
     let session_s = t.elapsed().as_secs_f64();
@@ -435,12 +496,17 @@ fn keep_one(a: &Args, c: &Ctx, krate: &str, version: &str, work: &std::path::Pat
     txs.extend(landed_lines(&se));
     let state = answer["state"].as_str().unwrap_or("?").to_string();
     let mut recorded = serde_json::Value::Null;
-    if state == "FULFILLED" {
+    if state == "FULFILLED" && !osv {
         match c.send("sentry_record", &[record_ix(c, art, req, Some(a.addr("seat")?))]) {
             Ok(l) => txs.push(l),
             Err(e) => recorded = format!("refused: {e}").into(),
         }
     }
+    let then_out = if state == "FULFILLED" || state == "UNANSWERED" {
+        then(req, &state).unwrap_or_else(|e| format!("refused: {e}").into())
+    } else {
+        serde_json::Value::Null
+    };
     // Settle and close through the reference client: the seat is paid, the rent comes back.
     let tok = a.get("token")?;
     let base = |cmd: &str| {
@@ -471,9 +537,11 @@ fn keep_one(a: &Args, c: &Ctx, krate: &str, version: &str, work: &std::path::Pat
     }
     let art_data = c.rpc.account(&art)?.map(|(_, d)| d).unwrap_or_default();
     Ok(serde_json::json!({
-        "crate": krate, "version": version, "request": req.to_string(), "state": state,
+        "crate": krate, "version": version, "source": if osv { "osv" } else { "crates.io" },
+        "request": req.to_string(), "state": state,
         "values": answer["values"], "date_unix": answer["date_unix"],
-        "recorded": if recorded.is_null() { (state == "FULFILLED").into() } else { recorded },
+        "recorded": if osv { serde_json::Value::Null } else if recorded.is_null() { (state == "FULFILLED").into() } else { recorded },
+        "then": then_out,
         "alarm": art_data.get(A::ALARM).copied().unwrap_or(0),
         "session_s": session_s, "total_s": start.elapsed().as_secs_f64(),
         "transactions": txs.len(), "cu": txs.iter().map(|t| t.1).sum::<u64>(),
@@ -510,7 +578,7 @@ fn keep(a: &Args) -> Res<()> {
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let Some((cmd, rest)) = argv.split_first() else {
-        eprintln!("usage: pqtlsn-registry-sentry init|set-terms|track|request|record|contradict|show|keep|attest|status|verify|fill|reclaim|close|keep-wanted --help in the source");
+        eprintln!("usage: pqtlsn-registry-sentry init|set-terms|track|request|record|contradict|show|keep|attest|status|verify|fill|reclaim|close|keep-wanted|flag|watch --help in the source");
         std::process::exit(2);
     };
     let r = Args::parse(rest).and_then(|a| match cmd.as_str() {
@@ -529,6 +597,8 @@ fn main() {
         "reclaim" => attest::reclaim(&a),
         "close" => attest::close(&a),
         "keep-wanted" => attest::keep_wanted(&a),
+        "flag" => attest::flag(&a),
+        "watch" => attest::watch(&a),
         _ => Err(format!("unknown command {cmd}")),
     });
     if let Err(e) = r {

@@ -125,6 +125,10 @@ pub mod layout {
 
 /// crates.io's per-version API document.
 pub const SOURCE_CRATES_IO: u8 = 1;
+/// OSV's advisories for one crates.io version: `POST /v1/query` with a public body naming it
+/// ([`request_text`]). A sentry of this source holds OSV's pinned keys and seats (for a lockfile
+/// attestation's advisory flags); it tracks and records nothing itself.
+pub const SOURCE_OSV: u8 = 2;
 
 pub const ALARM_CHANGED: u8 = 1;
 pub const ALARM_REPUBLISHED: u8 = 2;
@@ -191,25 +195,77 @@ pub fn valid_host(h: &[u8]) -> bool {
         && h.iter().all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'.'))
 }
 
-/// The GET a reading sends, exactly as `pqtlsn_tls::http::build_get_request` builds it for
-/// `https://<host>/api/v1/crates/<crate>/<version>` with no extra header: written to `out`, its
-/// length returned. Its `User-Agent: pqtlsn/0.1` names the application, as crates.io's data
+/// The request a reading sends, written to `out`, its length returned; `None` for a name the
+/// source does not read. Its `User-Agent: pqtlsn/0.1` names the application, as crates.io's data
 /// access policy asks of API clients, and nothing else.
+/// * [`SOURCE_CRATES_IO`]: the GET `pqtlsn_tls::http::build_get_request` builds for
+///   `https://<host>/api/v1/crates/<crate>/<version>` with no extra header;
+/// * [`SOURCE_OSV`]: the POST `pqtlsn_tls::http::build_post_request` builds for
+///   `https://<host>/v1/query` with no extra header and the body [`osv_body`]. The body, and so the
+///   crate and version, are part of the template: a reading is about the version its template
+///   names, whatever the response says.
 #[must_use]
 pub fn request_text(source: u8, host: &[u8], krate: &[u8], version: &[u8], out: &mut [u8]) -> Option<usize> {
-    if source != SOURCE_CRATES_IO || !valid_host(host) || !valid_crate(krate) || !valid_version(version) {
+    if !valid_host(host) || !valid_crate(krate) || !valid_version(version) {
         return None;
     }
-    let parts: [&[u8]; 8] = [
-        b"GET /api/v1/crates/",
-        krate,
-        b"/",
-        version,
-        b" HTTP/1.1\r\nHost: ",
-        host,
-        b"\r\nUser-Agent: pqtlsn/0.1\r\nAccept: */*\r\n",
-        b"Connection: close\r\n\r\n",
-    ];
+    let mut body = [0u8; MAX_OSV_BODY];
+    let mut len = [0u8; 3];
+    let parts: [&[u8]; 10] = match source {
+        SOURCE_CRATES_IO => [
+            b"GET /api/v1/crates/",
+            krate,
+            b"/",
+            version,
+            b" HTTP/1.1\r\nHost: ",
+            host,
+            b"\r\nUser-Agent: pqtlsn/0.1\r\nAccept: */*\r\n",
+            b"Connection: close\r\n\r\n",
+            b"",
+            b"",
+        ],
+        SOURCE_OSV => {
+            let n = osv_body(krate, version, &mut body)?;
+            // At most MAX_OSV_BODY (< 1000) bytes: three digits, no leading zero.
+            let d = if n >= 100 { 3 } else { 2 };
+            for (i, c) in len[..d].iter_mut().enumerate() {
+                *c = b'0' + ((n / 10usize.pow((d - 1 - i) as u32)) % 10) as u8;
+            }
+            [
+                b"POST /v1/query HTTP/1.1\r\nHost: ",
+                host,
+                b"\r\nUser-Agent: pqtlsn/0.1\r\nAccept: */*\r\nContent-Length: ",
+                &len[..d],
+                b"\r\nConnection: close\r\n\r\n",
+                &body[..n],
+                b"",
+                b"",
+                b"",
+                b"",
+            ]
+        }
+        _ => return None,
+    };
+    let mut at = 0;
+    for p in parts {
+        out.get_mut(at..at + p.len())?.copy_from_slice(p);
+        at += p.len();
+    }
+    Some(at)
+}
+
+/// The longest [`osv_body`].
+pub const MAX_OSV_BODY: usize = 256;
+
+/// OSV's query for one crates.io version, `{"package":{"name":"<crate>","ecosystem":"crates.io"},
+/// "version":"<version>"}` (no whitespace), written to `out`; the names need no JSON escaping
+/// ([`valid_crate`], [`valid_version`]).
+#[must_use]
+pub fn osv_body(krate: &[u8], version: &[u8], out: &mut [u8]) -> Option<usize> {
+    if !valid_crate(krate) || !valid_version(version) {
+        return None;
+    }
+    let parts: [&[u8]; 5] = [b"{\"package\":{\"name\":\"", krate, b"\",\"ecosystem\":\"crates.io\"},\"version\":\"", version, b"\"}"];
     let mut at = 0;
     for p in parts {
         out.get_mut(at..at + p.len())?.copy_from_slice(p);
@@ -245,9 +301,19 @@ pub fn artifact_key<H: Keccak>(h: &H, krate: &[u8], version: &[u8]) -> [u8; 32] 
 /// Query `k` of a reading, over `application/json` with a `Date` required: `/version/crate`,
 /// `/version/num`, `/version/checksum` (the SHA-256 of the `.crate` file), `/version/created_at`
 /// (strings) and `/version/yanked` (bool), for `k` 0 to 4.
+///
+/// [`SOURCE_OSV`] has one query, `/vulns/0/id` (the first advisory's id, a string, over a body of
+/// at most [`MAX_OSV_RESPONSE`] bytes): a version OSV knows no advisory for is answered `{}`, an
+/// authenticated absence (`pqtlsn_sol_wire::account::negative`).
 #[must_use]
 #[inline(never)]
 pub fn query(source: u8, k: usize) -> Option<[u8; Query::SIZE]> {
+    if source == SOURCE_OSV {
+        return (k == 0)
+            .then(|| Query::json(CONTENT_TYPE, &[Seg::Key(b"vulns"), Seg::Index(0), Seg::Key(b"id")], TYPE_STRING, MAX_OSV_RESPONSE, true).ok())
+            .flatten()
+            .map(|q| q.encode());
+    }
     if source != SOURCE_CRATES_IO {
         return None;
     }
@@ -262,11 +328,28 @@ pub fn query(source: u8, k: usize) -> Option<[u8; Query::SIZE]> {
     Query::json(CONTENT_TYPE, &[Seg::Key(b"version"), Seg::Key(key)], ty, MAX_BODY, true).ok().map(|q| q.encode())
 }
 
-/// Every query of a reading, in order ([`query`]); a request carries them concatenated.
+/// How many queries a reading of `source` asks ([`query`]).
+#[must_use]
+pub const fn n_queries(source: u8) -> usize {
+    match source {
+        SOURCE_CRATES_IO => N_QUERIES,
+        SOURCE_OSV => 1,
+        _ => 0,
+    }
+}
+
+/// OSV's response limit: an answer listing many advisories is several kB per advisory.
+pub const MAX_OSV_RESPONSE: u32 = 60_000;
+
+/// Every query of a reading, in order ([`query`]); a request carries them concatenated. The
+/// first [`n_queries`] are the source's (the rest zero).
 #[must_use]
 pub fn queries(source: u8) -> Option<[[u8; Query::SIZE]; N_QUERIES]> {
     let mut out = [[0u8; Query::SIZE]; N_QUERIES];
-    for (k, q) in out.iter_mut().enumerate() {
+    if n_queries(source) == 0 {
+        return None;
+    }
+    for (k, q) in out.iter_mut().enumerate().take(n_queries(source)) {
         *q = query(source, k)?;
     }
     Some(out)
@@ -276,8 +359,10 @@ pub fn queries(source: u8) -> Option<[[u8; Query::SIZE]; N_QUERIES]> {
 /// [`query`]s of `source`, built one at a time (an SBF frame is 4 KiB).
 #[inline(never)]
 fn same_queries(source: u8, asked: &[u8], n: u8) -> bool {
-    usize::from(n) == N_QUERIES
-        && (0..N_QUERIES).all(|k| query(source, k).is_some_and(|q| asked.get(k * Query::SIZE..(k + 1) * Query::SIZE) == Some(&q[..])))
+    let want = n_queries(source);
+    want != 0
+        && usize::from(n) == want
+        && (0..want).all(|k| query(source, k).is_some_and(|q| asked.get(k * Query::SIZE..(k + 1) * Query::SIZE) == Some(&q[..])))
 }
 
 /// One reading as the artifact stores it.
@@ -412,6 +497,9 @@ pub fn parse_rfc3339(v: &[u8]) -> Option<u64> {
 /// `Date` is checked against the chain clock `now` (not ahead of it by more than [`FUTURE_S`];
 /// with `max_age`, not older than that).
 pub fn reading_of(data: &[u8], request: [u8; 32], t: &Terms<'_>, now: u64, max_age: Option<u64>) -> Result<Reading, u32> {
+    if t.source != SOURCE_CRATES_IO {
+        return Err(refuse::TERMS);
+    }
     let ans = account::answer(data).ok_or(refuse::NOT_FULFILLED)?;
     if ans.shape != account::request::SHAPE_JOINT || ans.disclosure != account::request::DISCLOSE_FULL {
         return Err(refuse::POLICY);
@@ -446,6 +534,100 @@ pub fn reading_of(data: &[u8], request: [u8; 32], t: &Terms<'_>, now: u64, max_a
         _ => return Err(refuse::VALUE),
     };
     Ok(Reading { request, seat: ans.seat, server_id: ans.server_id, checksum, created, date: ans.date_unix, slot: ans.slot, yanked })
+}
+
+/// The longest advisory id kept (OSV's are about 20 bytes: `RUSTSEC-2026-0009`,
+/// `GHSA-r6v5-fh4h-64xc`).
+pub const MAX_ADVISORY_ID: usize = 64;
+
+/// An OSV advisory id as kept: ASCII letters, digits, `-`, `_`, `.`, `:`, 1 to
+/// [`MAX_ADVISORY_ID`] bytes (an extracted string is undecoded: no escapes, no quotes).
+#[must_use]
+pub fn valid_advisory_id(v: &[u8]) -> bool {
+    !v.is_empty() && v.len() <= MAX_ADVISORY_ID && v.iter().all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+}
+
+/// One OSV reading of a crates.io version.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Advisory {
+    pub request: [u8; 32],
+    pub seat: [u8; 32],
+    pub server_id: [u8; 32],
+    /// The request's requester.
+    pub requester: [u8; 32],
+    /// The server's `Date`, unix seconds.
+    pub date: u64,
+    /// The slot the request concluded.
+    pub slot: u64,
+    /// The first advisory's id ([`valid_advisory_id`]), its length in `id_len`; `id_len` 0: OSV
+    /// listed none (an authenticated absence of `/vulns/0/id` in a 200 response).
+    pub id: [u8; MAX_ADVISORY_ID],
+    pub id_len: u8,
+}
+
+impl Advisory {
+    #[must_use]
+    pub fn listed(&self) -> bool {
+        self.id_len != 0
+    }
+}
+
+fn arr32(d: &[u8], at: usize) -> Option<[u8; 32]> {
+    d.get(at..at + 32)?.try_into().ok()
+}
+
+/// The OSV reading in request account bytes `data` at address `request`, under `t` (source
+/// [`SOURCE_OSV`], `t.template` the digest of the template for the version in question; the caller
+/// has checked the account is the sentry's sol-pqtlsn program's at its own request address): a
+/// FULFILLED request names the first advisory, an UNANSWERED one whose query `/vulns/0/id` is
+/// absent from a dated 200 says OSV listed none. `t.krate` and `t.version` are not read: the
+/// template binds them.
+pub fn advisory_of(data: &[u8], request: [u8; 32], t: &Terms<'_>, now: u64) -> Result<Advisory, u32> {
+    use account::request as rq;
+    if t.source != SOURCE_OSV {
+        return Err(refuse::TERMS);
+    }
+    let (date, slot, id, id_len) = if let Some(ans) = account::answer(data) {
+        let v = account::result(data, 0).filter(|r| r.code == 0 && r.kind == TYPE_STRING).map(|r| r.value).ok_or(refuse::VALUE)?;
+        if !valid_advisory_id(v) {
+            return Err(refuse::VALUE);
+        }
+        let mut id = [0u8; MAX_ADVISORY_ID];
+        id[..v.len()].copy_from_slice(v);
+        (ans.date_unix, ans.slot, id, v.len() as u8)
+    } else if let Some(neg) = account::negative(data) {
+        if neg.query != 0 || neg.kind != account::NegativeKind::Absent {
+            return Err(refuse::VALUE);
+        }
+        (neg.date_unix, neg.slot, [0u8; MAX_ADVISORY_ID], 0)
+    } else {
+        return Err(refuse::NOT_FULFILLED);
+    };
+    // Any request layout the base program still settles (`rq::RETIRED`): a reading from before its
+    // upgrade is still a reading; its queries begin at its own head's end.
+    let layout = rq::layout(data).ok_or(refuse::NOT_REQUEST)?;
+    if data[rq::REQUEST_SHAPE] != rq::SHAPE_JOINT || data[rq::DISCLOSURE] != rq::DISCLOSE_FULL {
+        return Err(refuse::POLICY);
+    }
+    let server_id = arr32(data, rq::SERVER_ID).ok_or(refuse::NOT_REQUEST)?;
+    if !t.server_ids.contains(&server_id) {
+        return Err(refuse::SERVER);
+    }
+    if arr32(data, rq::TEMPLATE) != Some(t.template) {
+        return Err(refuse::TEMPLATE);
+    }
+    if !same_queries(t.source, data.get(layout.query()..).ok_or(refuse::QUERIES)?, data[rq::N_QUERIES]) {
+        return Err(refuse::QUERIES);
+    }
+    let seat = arr32(data, rq::SEAT).ok_or(refuse::NOT_REQUEST)?;
+    if !t.seats.contains(&seat) {
+        return Err(refuse::SEAT);
+    }
+    if date == 0 || date > now.saturating_add(FUTURE_S) {
+        return Err(refuse::DATE);
+    }
+    let requester = arr32(data, rq::REQUESTER).ok_or(refuse::NOT_REQUEST)?;
+    Ok(Advisory { request, seat, server_id, requester, date, slot, id, id_len })
 }
 
 /// Whether two readings of one version contradict each other: another publication time

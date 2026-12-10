@@ -11,12 +11,13 @@ use pinocchio::{
 use pinocchio_system::instructions::{Allocate, Assign, CreateAccount, Transfer};
 use pqtlsn_registry_sentry::{layout::sentry as S, SeatReading};
 use pqtlsn_sol_program::chain::{self, SolKeccak};
+use pqtlsn_sol_wire::account;
 
 // The panic handler is pqtlsn-sol-program's (linked as a library).
 #[cfg(not(feature = "no-entrypoint"))]
 pinocchio::no_allocator!();
 #[cfg(not(feature = "no-entrypoint"))]
-pinocchio::program_entrypoint!(process, 10);
+pinocchio::program_entrypoint!(process, 17);
 
 /// The upgradeable BPF loader, `BPFLoaderUpgradeab1e11111111111111111111111`.
 const UPGRADEABLE_LOADER: Address = Address::new_from_array([
@@ -36,6 +37,7 @@ pub fn process(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
         3 => seal(id, a, d),
         4 => reclaim(id, a, d),
         5 => close(id, a, d),
+        6 => flag(id, a, d),
         _ => Err(no(refuse::TERMS)),
     }
 }
@@ -203,10 +205,22 @@ fn seal(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     chain::transfer(token, payer_token, mint, escrow, payer, deposit, dec, &[])
 }
 
-/// The escrow's whole balance (anything sent to it included) to the payer's DREGG account.
-fn drain(att: &AccountView, escrow: &AccountView, payer_token: &AccountView, mint: &AccountView, token: &AccountView, bump: u8) -> ProgramResult {
+/// The escrow's balance (anything sent to it included), less `keep`, to the payer's DREGG account.
+#[allow(clippy::too_many_arguments)]
+fn drain(
+    att: &AccountView,
+    escrow: &AccountView,
+    payer_token: &AccountView,
+    mint: &AccountView,
+    token: &AccountView,
+    bump: u8,
+    keep: u64,
+) -> ProgramResult {
     chain::check_token_account(payer_token, &a32(att, L::PAYER)?).map_err(|_| no(refuse::TOKEN))?;
-    let amount = token_amount(escrow)?;
+    let amount = token_amount(escrow)?.saturating_sub(keep);
+    if amount == 0 {
+        return Ok(());
+    }
     pay_out(att, escrow, mint, payer_token, token, bump, amount)
 }
 
@@ -215,8 +229,10 @@ fn reclaim(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     attestation_ok(id, att)?;
     crate::Cur(d).end().map_err(no)?;
     let bump = escrow_check(id, att, escrow)?;
-    crate::reclaim(&mut att.try_borrow_mut()?, slot()?).map_err(no)?;
-    drain(att, escrow, payer_token, mint, token, bump)
+    let now = slot()?;
+    crate::reclaim(&mut att.try_borrow_mut()?, now).map_err(no)?;
+    let keep = crate::watch_reserve(&att.try_borrow()?, now);
+    drain(att, escrow, payer_token, mint, token, bump, keep)
 }
 
 fn close(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
@@ -227,8 +243,12 @@ fn close(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     if att.try_borrow()?[L::STATE] == crate::OPEN {
         return Err(no(refuse::STATE));
     }
+    // The watch pool is the keepers' until the watch ends.
+    if crate::watch_reserve(&att.try_borrow()?, slot()?) > 0 {
+        return Err(no(refuse::NOT_YET));
+    }
     let bump = escrow_check(id, att, escrow)?;
-    drain(att, escrow, payer_token, mint, token, bump)?;
+    drain(att, escrow, payer_token, mint, token, bump, 0)?;
     let b = [bump];
     let seeds = [Seed::from(L::ESCROW_SEED), Seed::from(att.address().as_ref()), Seed::from(&b[..])];
     chain::close_token_account(token, escrow, payer, escrow, &[Signer::from(&seeds[..])])?;
@@ -236,4 +256,162 @@ fn close(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     payer.set_lamports(payer.lamports().checked_add(lamports).ok_or(ProgramError::ArithmeticOverflow)?);
     att.set_lamports(0);
     att.close()
+}
+
+/// The request is an account of `sol` at the PDA of its requester and nonce with the bump it
+/// stores (no other account that program owns is taken for one).
+fn request_ok(sol: &Address, request: &AccountView) -> ProgramResult {
+    use account::request as rq;
+    if !request.owned_by(sol) {
+        return Err(no(refuse::EVIDENCE));
+    }
+    let r = request.try_borrow()?;
+    // Any layout the base program still settles (`rq::RETIRED` too): a reading from before an
+    // upgrade is still a reading.
+    if rq::layout(&r).is_none() {
+        return Err(no(refuse::EVIDENCE));
+    }
+    let at = Address::create_program_address(
+        &[account::REQUEST_SEED, &r[rq::REQUESTER..rq::REQUESTER + 32], &r[rq::NONCE..rq::NONCE + 8], &[r[rq::BUMP]]],
+        sol,
+    )
+    .map_err(|_| no(refuse::EVIDENCE))?;
+    if &at != request.address() {
+        return Err(no(refuse::EVIDENCE));
+    }
+    Ok(())
+}
+
+/// The evidence `request` offers for (`kind`, crate, version) under the source sentry's keys and
+/// the attestation's seats, the template recomputed here.
+#[inline(never)]
+fn evidence(
+    att: &AccountView,
+    source: &AccountView,
+    request: &AccountView,
+    kind: u8,
+    krate: &[u8],
+    version: &[u8],
+) -> Result<crate::Evidence, ProgramError> {
+    use pqtlsn_registry_sentry as rs;
+    let (want_source, want_at) = match kind {
+        crate::YANKED => (rs::SOURCE_CRATES_IO, a32(att, L::SENTRY)?),
+        crate::ADVISORY => (rs::SOURCE_OSV, a32(att, L::OSV_SENTRY)?),
+        _ => return Err(no(refuse::KIND)),
+    };
+    if want_at == [0; 32] {
+        return Err(no(refuse::KIND));
+    }
+    let sentry_program = Address::new_from_array(a32(att, L::SENTRY_PROGRAM)?);
+    if source.address().as_array() != &want_at || !source.owned_by(&sentry_program) || source.data_len() != S::LEN {
+        return Err(no(refuse::SENTRY));
+    }
+    let c = source.try_borrow()?;
+    if c[..8] != S::MAGIC || c[S::SOURCE] != want_source {
+        return Err(no(refuse::SENTRY));
+    }
+    let sol = Address::new_from_array(c[S::SOL_PROGRAM..S::SOL_PROGRAM + 32].try_into().map_err(|_| no(refuse::SENTRY))?);
+    request_ok(&sol, request)?;
+    let mut ids = [[0u8; 32]; S::MAX_KEYS];
+    let nk = usize::from(c[S::N_KEYS]).min(S::MAX_KEYS);
+    for (k, id) in ids.iter_mut().enumerate().take(nk) {
+        id.copy_from_slice(&c[S::SERVER_IDS + 32 * k..S::SERVER_IDS + 32 * (k + 1)]);
+    }
+    let a = att.try_borrow()?;
+    let v = View(&a);
+    let mut seats = [[0u8; 32]; L::MAX_SEATS];
+    let ns = v.seats().len() / 32;
+    for (k, s) in v.seats().chunks_exact(32).enumerate() {
+        seats[k].copy_from_slice(s);
+    }
+    let host = &c[S::NAME..S::NAME + usize::from(c[S::NAME_LEN]).min(S::MAX_NAME)];
+    let template = rs::template_digest(&SolKeccak, want_source, host, krate, version).ok_or(no(refuse::EVIDENCE))?;
+    let terms = rs::Terms { source: want_source, server_ids: &ids[..nk], seats: &seats[..ns], template, krate, version };
+    let now = u64::try_from(Clock::get()?.unix_timestamp).unwrap_or(0);
+    let r = request.try_borrow()?;
+    let at = *request.address().as_array();
+    let requester: [u8; 32] = r[account::request::REQUESTER..account::request::REQUESTER + 32].try_into().map_err(|_| no(refuse::EVIDENCE))?;
+    if kind == crate::YANKED {
+        let x = rs::reading_of(&r, at, &terms, now, None).map_err(|_| no(refuse::EVIDENCE))?;
+        Ok(crate::Evidence {
+            request: at,
+            seat: x.seat,
+            requester,
+            date: x.date,
+            slot: x.slot,
+            listed: x.yanked,
+            id: [0; rs::MAX_ADVISORY_ID],
+            id_len: 0,
+        })
+    } else {
+        let x = rs::advisory_of(&r, at, &terms, now).map_err(|_| no(refuse::EVIDENCE))?;
+        Ok(crate::Evidence { request: at, seat: x.seat, requester, date: x.date, slot: x.slot, listed: x.listed(), id: x.id, id_len: x.id_len })
+    }
+}
+
+fn flag(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
+    let [payer, att, fl, source, request, escrow, mint, token, _system, requester_tokens @ ..] = a else {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    };
+    if !payer.is_signer() {
+        return Err(ProgramError::MissingRequiredSignature);
+    }
+    attestation_ok(id, att)?;
+    let mut c = crate::Cur(d);
+    let index = c.u16().map_err(no)?;
+    let kind = c.u8().map_err(no)?;
+    c.end().map_err(no)?;
+    // The entry's names, copied out of the attestation.
+    let mut names = [0u8; 128];
+    let (cl, vl) = {
+        let a = att.try_borrow()?;
+        let e = View(&a).entry(usize::from(index)).ok_or(no(refuse::INDEX))?;
+        let (cl, vl) = (e.krate.len(), e.version.len());
+        names.get_mut(..cl).ok_or(no(refuse::ACCOUNT))?.copy_from_slice(e.krate);
+        names.get_mut(cl..cl + vl).ok_or(no(refuse::ACCOUNT))?.copy_from_slice(e.version);
+        (cl, vl)
+    };
+    let ev = evidence(att, source, request, kind, &names[..cl], &names[cl..cl + vl])?;
+    // The flag account: ["flag", attestation, index, kind], created by the first flagger.
+    let ix = index.to_le_bytes();
+    let k = [kind];
+    let (at, bump) = Address::find_program_address(&[L::FLAG_SEED, att.address().as_ref(), &ix, &k], id);
+    if fl.address() != &at {
+        return Err(no(refuse::ACCOUNT));
+    }
+    if !fl.owned_by(id) {
+        if fl.data_len() != 0 || !fl.owned_by(&pinocchio_system::ID) {
+            return Err(no(refuse::ACCOUNT));
+        }
+        let b = [bump];
+        let seeds = [Seed::from(L::FLAG_SEED), Seed::from(att.address().as_ref()), Seed::from(&ix[..]), Seed::from(&k[..]), Seed::from(&b[..])];
+        let signer = [Signer::from(&seeds[..])];
+        let len = L::flag::LEN;
+        if fl.lamports() > 0 {
+            let need = Rent::get()?.try_minimum_balance(len)?;
+            if fl.lamports() < need {
+                Transfer { from: payer, to: fl, lamports: need - fl.lamports() }.invoke()?;
+            }
+            Allocate { account: fl, space: len as u64 }.invoke_signed(&signer)?;
+            Assign { account: fl, owner: id }.invoke_signed(&signer)?;
+        } else {
+            CreateAccount::with_minimum_balance(payer, fl, len as u64, id, None)?.invoke_signed(&signer)?;
+        }
+    }
+    let now = slot()?;
+    let out = {
+        let att_at = *att.address().as_array();
+        crate::flag(&mut att.try_borrow_mut()?, &mut fl.try_borrow_mut()?, &att_at, usize::from(index), kind, bump, &ev, now).map_err(no)?
+    };
+    if out.pay_each > 0 {
+        let bump = escrow_check(id, att, escrow)?;
+        if requester_tokens.len() < out.n_payees {
+            return Err(ProgramError::NotEnoughAccountKeys);
+        }
+        for (to, owner) in requester_tokens.iter().zip(&out.payees[..out.n_payees]) {
+            chain::check_token_account(to, owner).map_err(|_| no(refuse::TOKEN))?;
+            pay_out(att, escrow, mint, to, token, bump, out.pay_each)?;
+        }
+    }
+    Ok(())
 }

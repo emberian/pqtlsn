@@ -12,30 +12,50 @@
 //! It attests "these are the registry's files", not that the program was built from them: that is
 //! a verified build's claim, joined to this one by [`layout::DIGEST`], computed from the lockfile.
 //!
+//! **Watch.** Anyone can **flag** a listed version ([`flag`]): [`YANKED`], with a crates.io reading
+//! from an accepted seat saying `yanked: true`, or [`ADVISORY`], with an OSV reading
+//! (`pqtlsn_registry_sentry::SOURCE_OSV`) from an accepted seat listing an advisory, whose first id
+//! is kept. Flags are sound, not complete: each is the source's word, the absence of one proves
+//! nothing, and none changes the attestation's state (an advisory is not a mismatch). A flag is an
+//! account of its own (`["flag", attestation, index, kind]`, [`layout::flag`]); it is CONFIRMED at
+//! `quorum` accepted seats, and later readings, a yank undone or an advisory withdrawn included,
+//! are recorded as its latest reading without erasing what was flagged. The first confirmation of
+//! each (entry, kind) pays `flag_bounty` to the requester of each counted reading, from a watch pool
+//! the payer deposits at `Seal` and cannot take back before the watch ends.
+//!
 //! Instructions (`tag u8` first):
 //! * 0 `Create {subject 32, quorum u8, n_seats u8, n_seats x seat 32, bounty u64, deadline_slots
-//!   u64, n_entries u16, heap_len u32, others u16, lockfile_sha256 32}` `[payer s w, attestation s w,
+//!   u64, n_entries u16, heap_len u32, others u16, lockfile_sha256 32, flag_bounty u64, watch_pool
+//!   u64, watch_slots u64, osv_sentry 32}` `[payer s w, attestation s w,
 //!   sentry, subject, program_data, escrow w, mint, token, system]` and optionally `[authority s]`:
 //!   the attestation is an account of this program of [`len`]`(n_entries, heap_len)` zero bytes,
 //!   made by the payer's client in the same transaction; the escrow is `["escrow", attestation]`;
 //! * 1 `Post {n u8, n x (crate_len u8, crate, version_len u8, version, checksum 32)}` `[payer s,
 //!   attestation w]`: entries in strictly increasing (crate, version) order, while POSTING;
 //! * 2 `Fill {index u16}` `[attestation w, seat_reading, escrow w, requester_token w, mint, token]`,
-//!   anyone: count one seat's reading for entry `index`;
+//!   anyone: count one seat's reading for entry `index` (while OPEN, not past the deadline);
 //! * 3 `Seal {}` `[payer s, attestation w, payer_token w, escrow w, mint, token]`: every entry
-//!   posted; the payer deposits `bounty` for each reading still missing;
+//!   posted; the payer deposits `bounty` for each reading still missing, and the watch pool;
 //! * 4 `Reclaim {}` `[attestation w, escrow w, payer_token w, mint, token]`, anyone: when FAILED,
-//!   COMPLETE, or OPEN past its deadline (then LAPSED), the escrow's balance to the payer;
-//! * 5 `Close {}` `[payer s w, attestation w, escrow w, payer_token w, mint, token]`: not OPEN; the
-//!   escrow drained to the payer and both accounts closed, their rent to the payer.
+//!   COMPLETE, or OPEN past its deadline (then LAPSED), the escrow's balance to the payer, less the
+//!   watch pool's unpaid rest until the watch ends ([`watch_reserve`]);
+//! * 5 `Close {}` `[payer s w, attestation w, escrow w, payer_token w, mint, token]`: not OPEN, and
+//!   no watch pool left unpaid before the watch ends; the escrow drained to the payer and both
+//!   accounts closed, their rent to the payer. Flag accounts stay;
+//! * 6 `Flag {index u16, kind u8}` `[payer s w, attestation w, flag w, source_sentry, request,
+//!   escrow w, mint, token, system]` and, on the flag's confirmation while the pool pays, one
+//!   `requester_token w` per counted seat in seat order, anyone: [`flag`]. `source_sentry` is the
+//!   attestation's sentry for [`YANKED`], its OSV sentry for [`ADVISORY`]; `request` a concluded
+//!   sol-pqtlsn request of that sentry's program whose template the program recomputes for the
+//!   entry's crate and version.
 #![cfg_attr(target_os = "solana", no_std)]
 
-use pqtlsn_registry_sentry::{artifact_key, valid_crate, valid_version, SeatReading};
+use pqtlsn_registry_sentry::{artifact_key, valid_crate, valid_version, SeatReading, MAX_ADVISORY_ID};
 use pqtlsn_sol_wire::Keccak;
 
 /// The attestation's layout: a head, `n_entries` entries of [`entry::LEN`] bytes, then the names.
 pub mod layout {
-    pub const MAGIC: [u8; 8] = *b"PQLKATT1";
+    pub const MAGIC: [u8; 8] = *b"PQLKATT2";
     /// The program attested about.
     pub const SUBJECT: usize = 8; // 32
     /// Who created it and paid; the deposit's remainder and the rent return to it.
@@ -87,10 +107,62 @@ pub mod layout {
     pub const DONE_SLOT: usize = 608; // u64
     /// The seat reading that disagreed, copied ([`pqtlsn_registry_sentry::SeatReading`]).
     pub const FAIL_READING: usize = 616;
-    pub const HEAD_LEN: usize = FAIL_READING + pqtlsn_registry_sentry::layout::seat_reading::LEN;
+    /// The sentry of source OSV whose keys an [`crate::ADVISORY`] flag's reading must be under
+    /// (zero: advisories are not flagged).
+    pub const OSV_SENTRY: usize = FAIL_READING + pqtlsn_registry_sentry::layout::seat_reading::LEN; // 32
+    /// DREGG base units per counted reading of a flag's first confirmation.
+    pub const FLAG_BOUNTY: usize = OSV_SENTRY + 32; // u64
+    /// What the payer deposits at `Seal` for flags.
+    pub const WATCH_POOL: usize = FLAG_BOUNTY + 8; // u64
+    pub const WATCH_SLOTS: usize = WATCH_POOL + 8; // u64
+    /// Set at `Seal`: the last slot a flag is paid; the pool's rest is the payer's after it.
+    pub const WATCH_UNTIL: usize = WATCH_SLOTS + 8; // u64
+    /// Flag bounties paid.
+    pub const FLAG_PAID: usize = WATCH_UNTIL + 8; // u64
+    /// Flag accounts created.
+    pub const N_FLAGS: usize = FLAG_PAID + 8; // u32
+    /// Flags confirmed.
+    pub const N_CONFIRMED: usize = N_FLAGS + 4; // u32
+    pub const HEAD_LEN: usize = N_CONFIRMED + 4;
     pub const MAX_SEATS: usize = 8;
     pub const MAX_ENTRIES: usize = 4096;
     pub const ESCROW_SEED: &[u8] = b"escrow";
+    pub const FLAG_SEED: &[u8] = b"flag";
+
+    /// A flag: `["flag", attestation, index u16 le, kind u8]`, this program's.
+    pub mod flag {
+        pub const MAGIC: [u8; 8] = *b"PQLKFLG1";
+        pub const ATTESTATION: usize = 8; // 32
+        pub const INDEX: usize = 40; // u16
+        /// [`crate::YANKED`] or [`crate::ADVISORY`].
+        pub const KIND: usize = 42; // u8
+        pub const BUMP: usize = 43; // u8
+        /// [`crate::PENDING`] or [`crate::CONFIRMED`].
+        pub const STATE: usize = 44; // u8
+        /// Bit `k`: accepted seat `k` gave a reading showing it ([`EVIDENCE`] `k` holds it).
+        pub const SEATS: usize = 45; // u8
+        /// The length of [`ID`] (0 for [`crate::YANKED`]).
+        pub const ID_LEN: usize = 46; // u8
+        /// 1 if the latest reading ([`LATEST_REQUEST`]) still shows it: 0 records a yank undone
+        /// or an advisory no longer listed.
+        pub const LATEST_LISTED: usize = 47; // u8
+        pub const CREATED_SLOT: usize = 48; // u64
+        pub const CONFIRMED_SLOT: usize = 56; // u64
+        /// The server `Date` of the latest reading, positive or negative.
+        pub const LATEST_DATE: usize = 64; // u64
+        pub const LATEST_SLOT: usize = 72; // u64
+        /// The bounties this flag paid.
+        pub const PAID: usize = 80; // u64
+        /// The first advisory id of the first reading counted.
+        pub const ID: usize = 88; // MAX_ADVISORY_ID
+        pub const LATEST_REQUEST: usize = ID + pqtlsn_registry_sentry::MAX_ADVISORY_ID; // 32
+        pub const LATEST_SEAT: usize = LATEST_REQUEST + 32; // 32
+        /// One record per accepted seat, [`EV_LEN`] bytes: the request 32, its requester 32, the
+        /// server `Date` u64, the slot it concluded u64. Never overwritten.
+        pub const EVIDENCE: usize = LATEST_SEAT + 32;
+        pub const EV_LEN: usize = 80;
+        pub const LEN: usize = EVIDENCE + super::MAX_SEATS * EV_LEN;
+    }
 
     /// One entry, at `HEAD_LEN + index * LEN`.
     pub mod entry {
@@ -119,6 +191,13 @@ pub const PRESENT: u8 = 1;
 pub const MISMATCH: u8 = 2;
 
 pub const NONE: u32 = u32::MAX;
+
+/// A flag's kinds.
+pub const YANKED: u8 = 1;
+pub const ADVISORY: u8 = 2;
+/// A flag's states.
+pub const PENDING: u8 = 0;
+pub const CONFIRMED: u8 = 1;
 
 /// Refusals, as `ProgramError::Custom` codes.
 pub mod refuse {
@@ -152,6 +231,16 @@ pub mod refuse {
     pub const TOKEN: u32 = 15;
     /// The subject is not a program, or the ProgramData is not its.
     pub const PROGRAM: u32 = 16;
+    /// `Fill` of an OPEN attestation past its deadline: bounties stop at the deadline.
+    pub const LATE: u32 = 17;
+    /// `Flag` with a reading that adds nothing: a negative with no flag to note, or a seat
+    /// already counted with a reading no newer than the latest.
+    pub const NOTHING_NEW: u32 = 18;
+    /// `Flag` of an unknown kind, or of advisories by an attestation that names no OSV sentry.
+    pub const KIND: u32 = 19;
+    /// The evidence request is not a reading of this entry under the source's terms (the
+    /// sentry's refusal code is not kept: see the transaction log).
+    pub const EVIDENCE: u32 = 20;
 }
 
 /// Bytes of an attestation of `n_entries` entries and `heap_len` name bytes.
@@ -287,6 +376,10 @@ pub struct Terms<'a> {
     pub heap_len: u32,
     pub others: u16,
     pub lockfile_sha256: [u8; 32],
+    pub flag_bounty: u64,
+    pub watch_pool: u64,
+    pub watch_slots: u64,
+    pub osv_sentry: [u8; 32],
 }
 
 impl<'a> Terms<'a> {
@@ -307,6 +400,10 @@ impl<'a> Terms<'a> {
             heap_len: c.u32()?,
             others: c.u16()?,
             lockfile_sha256: c.a32()?,
+            flag_bounty: c.u64()?,
+            watch_pool: c.u64()?,
+            watch_slots: c.u64()?,
+            osv_sentry: c.a32()?,
         };
         c.end()?;
         let distinct = seats.chunks_exact(32).enumerate().all(|(i, s)| seats.chunks_exact(32).take(i).all(|p| p != s));
@@ -319,6 +416,7 @@ impl<'a> Terms<'a> {
             || usize::from(t.n_entries) > layout::MAX_ENTRIES
             || t.heap_len as usize > usize::from(t.n_entries) * 2 * 64
             || t.deadline_slots == 0
+            || (t.watch_pool > 0 && (t.flag_bounty == 0 || t.watch_slots == 0))
         {
             return Err(refuse::TERMS);
         }
@@ -366,6 +464,10 @@ impl<'a> Terms<'a> {
         put(d, L::DEADLINE_SLOTS, &self.deadline_slots.to_le_bytes());
         put(d, L::CREATED_SLOT, &slot.to_le_bytes());
         put(d, L::DEPLOY_SLOT, &deploy_slot.to_le_bytes());
+        put(d, L::OSV_SENTRY, &self.osv_sentry);
+        put(d, L::FLAG_BOUNTY, &self.flag_bounty.to_le_bytes());
+        put(d, L::WATCH_POOL, &self.watch_pool.to_le_bytes());
+        put(d, L::WATCH_SLOTS, &self.watch_slots.to_le_bytes());
         Ok(())
     }
 }
@@ -480,6 +582,9 @@ pub fn fill<H: Keccak>(h: &H, d: &mut [u8], index: usize, sr: &SeatReading, sr_a
     if state != POSTING && state != OPEN {
         return Err(refuse::STATE);
     }
+    if state == OPEN && slot > v.u64(layout::DEADLINE_SLOT) {
+        return Err(refuse::LATE);
+    }
     let e = v.entry(index).ok_or(refuse::INDEX)?;
     if sr.sentry != v.a32(layout::SENTRY) {
         return Err(refuse::SENTRY);
@@ -531,8 +636,8 @@ pub fn fill<H: Keccak>(h: &H, d: &mut [u8], index: usize, sr: &SeatReading, sr_a
     Ok(Filled { agreed, pay, state: new_state })
 }
 
-/// `Seal` at `slot`: the deposit the payer owes (bounty x readings missing); OPEN, or COMPLETE if
-/// nothing is missing.
+/// `Seal` at `slot`: the deposit the payer owes (bounty x readings missing, and the watch pool);
+/// OPEN, or COMPLETE if nothing is missing. The watch runs from now for `watch_slots`.
 pub fn seal(d: &mut [u8], slot: u64) -> Result<u64, u32> {
     let v = View::new(d).ok_or(refuse::ACCOUNT)?;
     if v.state() != POSTING {
@@ -542,10 +647,13 @@ pub fn seal(d: &mut [u8], slot: u64) -> Result<u64, u32> {
         return Err(refuse::INCOMPLETE);
     }
     let missing = v.readings_missing();
-    let deposit = missing.checked_mul(v.u64(layout::BOUNTY)).ok_or(refuse::TERMS)?;
+    let owed = missing.checked_mul(v.u64(layout::BOUNTY)).ok_or(refuse::TERMS)?;
+    let deposit = owed.checked_add(v.u64(layout::WATCH_POOL)).ok_or(refuse::TERMS)?;
     let deadline = slot.checked_add(v.u64(layout::DEADLINE_SLOTS)).ok_or(refuse::TERMS)?;
-    put(d, layout::OWED, &deposit.to_le_bytes());
+    let watch_until = slot.checked_add(v.u64(layout::WATCH_SLOTS)).ok_or(refuse::TERMS)?;
+    put(d, layout::OWED, &owed.to_le_bytes());
     put(d, layout::DEADLINE_SLOT, &deadline.to_le_bytes());
+    put(d, layout::WATCH_UNTIL, &watch_until.to_le_bytes());
     if missing == 0 {
         d[layout::STATE] = COMPLETE;
         put(d, layout::DONE_SLOT, &slot.to_le_bytes());
@@ -556,7 +664,7 @@ pub fn seal(d: &mut [u8], slot: u64) -> Result<u64, u32> {
 }
 
 /// `Reclaim` at `slot`: allowed when FAILED, COMPLETE or LAPSED, or OPEN past its deadline (it then
-/// lapses). Nothing more is owed afterwards.
+/// lapses). No reading bounty is owed afterwards; what the escrow keeps is [`watch_reserve`].
 pub fn reclaim(d: &mut [u8], slot: u64) -> Result<(), u32> {
     let v = View::new(d).ok_or(refuse::ACCOUNT)?;
     match v.state() {
@@ -570,6 +678,203 @@ pub fn reclaim(d: &mut [u8], slot: u64) -> Result<(), u32> {
     }
     put(d, layout::OWED, &0u64.to_le_bytes());
     Ok(())
+}
+
+/// What the escrow keeps for flags at `slot`: the watch pool's unpaid rest from `Seal` until the
+/// watch ends, else 0.
+#[must_use]
+pub fn watch_reserve(d: &[u8], slot: u64) -> u64 {
+    let Some(v) = View::new(d) else { return 0 };
+    if v.state() == POSTING || slot > v.u64(layout::WATCH_UNTIL) {
+        return 0;
+    }
+    v.u64(layout::WATCH_POOL).saturating_sub(v.u64(layout::FLAG_PAID))
+}
+
+/// One reading offered to [`flag`], checked by the caller against the source's terms for the
+/// entry's crate and version (`pqtlsn_registry_sentry::reading_of`, `advisory_of`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Evidence {
+    pub request: [u8; 32],
+    pub seat: [u8; 32],
+    pub requester: [u8; 32],
+    /// The server's `Date`.
+    pub date: u64,
+    pub slot: u64,
+    /// The reading shows it: yanked, or an advisory listed.
+    pub listed: bool,
+    /// The first advisory id ([`ADVISORY`] only).
+    pub id: [u8; MAX_ADVISORY_ID],
+    pub id_len: u8,
+}
+
+/// What one [`flag`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Flagged {
+    /// The flag account was written for the first time.
+    pub created: bool,
+    /// The flag reached `quorum` seats with this reading.
+    pub confirmed: bool,
+    /// Paid to each of `payees` (0: nothing paid).
+    pub pay_each: u64,
+    pub payees: [[u8; 32]; layout::MAX_SEATS],
+    pub n_payees: usize,
+}
+
+/// `Flag` at `slot`: `ev` (a reading of `kind` of entry `index`) into flag account bytes `f`
+/// (zero if new, [`layout::flag::LEN`] bytes at its address with `bump`), and attestation `d`'s
+/// counts.
+/// * A positive reading from an accepted seat not counted yet is kept as that seat's evidence; at
+///   `quorum` seats the flag is CONFIRMED, and if the attestation is sealed, the watch has not
+///   ended and the pool holds `quorum x flag_bounty`, each counted reading's requester is owed
+///   `flag_bounty` (once per flag: confirmation happens once).
+/// * Any reading dated after the latest becomes the latest, positive or negative: a yank undone
+///   or an advisory withdrawn is recorded, the evidence stays.
+/// * A negative reading needs a flag to note; a reading that changes nothing is refused.
+#[allow(clippy::too_many_arguments)]
+pub fn flag(d: &mut [u8], f: &mut [u8], attestation: &[u8; 32], index: usize, kind: u8, bump: u8, ev: &Evidence, slot: u64) -> Result<Flagged, u32> {
+    use layout::flag as F;
+    let v = View::new(d).ok_or(refuse::ACCOUNT)?;
+    if kind != YANKED && kind != ADVISORY {
+        return Err(refuse::KIND);
+    }
+    if f.len() != F::LEN {
+        return Err(refuse::ACCOUNT);
+    }
+    v.entry(index).ok_or(refuse::INDEX)?;
+    let k = v.seat_index(&ev.seat).ok_or(refuse::SEAT)?;
+    let quorum = v.quorum();
+    let created = f[..8] == [0; 8];
+    if created {
+        if !ev.listed {
+            return Err(refuse::NOTHING_NEW);
+        }
+        if f.iter().any(|&b| b != 0) {
+            return Err(refuse::ACCOUNT);
+        }
+        put(f, 0, &F::MAGIC);
+        put(f, F::ATTESTATION, attestation);
+        put(f, F::INDEX, &(index as u16).to_le_bytes());
+        f[F::KIND] = kind;
+        f[F::BUMP] = bump;
+        put(f, F::CREATED_SLOT, &slot.to_le_bytes());
+    } else if f[..8] != F::MAGIC
+        || f[F::ATTESTATION..F::ATTESTATION + 32] != *attestation
+        || usize::from(u16_at(f, F::INDEX)) != index
+        || f[F::KIND] != kind
+    {
+        return Err(refuse::ACCOUNT);
+    }
+    let seats = f[F::SEATS];
+    let counts = ev.listed && seats & (1 << k) == 0;
+    let newer = ev.date > u64_at(f, F::LATEST_DATE);
+    if !counts && !newer {
+        return Err(refuse::NOTHING_NEW);
+    }
+    let mut out = Flagged { created, confirmed: false, pay_each: 0, payees: [[0; 32]; layout::MAX_SEATS], n_payees: 0 };
+    if counts {
+        if seats == 0 && kind == ADVISORY {
+            let n = usize::from(ev.id_len).min(MAX_ADVISORY_ID);
+            put(f, F::ID, &ev.id[..n]);
+            f[F::ID_LEN] = n as u8;
+        }
+        let at = F::EVIDENCE + k * F::EV_LEN;
+        put(f, at, &ev.request);
+        put(f, at + 32, &ev.requester);
+        put(f, at + 64, &ev.date.to_le_bytes());
+        put(f, at + 72, &ev.slot.to_le_bytes());
+        let seats = seats | (1 << k);
+        f[F::SEATS] = seats;
+        if f[F::STATE] == PENDING && seats.count_ones() as u8 >= quorum {
+            f[F::STATE] = CONFIRMED;
+            put(f, F::CONFIRMED_SLOT, &slot.to_le_bytes());
+            out.confirmed = true;
+            let (pool, paid, bounty) = (v.u64(layout::WATCH_POOL), v.u64(layout::FLAG_PAID), v.u64(layout::FLAG_BOUNTY));
+            let total = bounty.checked_mul(u64::from(quorum)).ok_or(refuse::TERMS)?;
+            let sealed = v.state() != POSTING;
+            if sealed && bounty > 0 && slot <= v.u64(layout::WATCH_UNTIL) && paid.checked_add(total).is_some_and(|t| t <= pool) {
+                out.pay_each = bounty;
+                for j in (0..layout::MAX_SEATS).filter(|j| seats & (1 << j) != 0) {
+                    let r = F::EVIDENCE + j * F::EV_LEN + 32;
+                    out.payees[out.n_payees] = f[r..r + 32].try_into().map_err(|_| refuse::ACCOUNT)?;
+                    out.n_payees += 1;
+                }
+                put(f, F::PAID, &total.to_le_bytes());
+                put(d, layout::FLAG_PAID, &(paid + total).to_le_bytes());
+            }
+            let n = u32_at(d, layout::N_CONFIRMED).saturating_add(1);
+            put(d, layout::N_CONFIRMED, &n.to_le_bytes());
+        }
+    }
+    if newer {
+        put(f, F::LATEST_DATE, &ev.date.to_le_bytes());
+        put(f, F::LATEST_SLOT, &ev.slot.to_le_bytes());
+        put(f, F::LATEST_REQUEST, &ev.request);
+        put(f, F::LATEST_SEAT, &ev.seat);
+        f[F::LATEST_LISTED] = u8::from(ev.listed);
+    }
+    if created {
+        let n = u32_at(d, layout::N_FLAGS).saturating_add(1);
+        put(d, layout::N_FLAGS, &n.to_le_bytes());
+    }
+    Ok(out)
+}
+
+/// A flag as stored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FlagView<'a>(pub &'a [u8]);
+
+impl<'a> FlagView<'a> {
+    #[must_use]
+    pub fn new(f: &'a [u8]) -> Option<Self> {
+        (f.len() == layout::flag::LEN && f[..8] == layout::flag::MAGIC).then_some(Self(f))
+    }
+    #[must_use]
+    pub fn attestation(&self) -> [u8; 32] {
+        self.0[layout::flag::ATTESTATION..layout::flag::ATTESTATION + 32].try_into().unwrap_or([0; 32])
+    }
+    #[must_use]
+    pub fn index(&self) -> usize {
+        usize::from(u16_at(self.0, layout::flag::INDEX))
+    }
+    #[must_use]
+    pub fn kind(&self) -> u8 {
+        self.0[layout::flag::KIND]
+    }
+    #[must_use]
+    pub fn confirmed(&self) -> bool {
+        self.0[layout::flag::STATE] == CONFIRMED
+    }
+    #[must_use]
+    pub fn seats(&self) -> u8 {
+        self.0[layout::flag::SEATS]
+    }
+    #[must_use]
+    pub fn id(&self) -> &'a [u8] {
+        let n = usize::from(self.0[layout::flag::ID_LEN]).min(MAX_ADVISORY_ID);
+        &self.0[layout::flag::ID..layout::flag::ID + n]
+    }
+    #[must_use]
+    pub fn u64(&self, at: usize) -> u64 {
+        u64_at(self.0, at)
+    }
+    #[must_use]
+    pub fn a32(&self, at: usize) -> [u8; 32] {
+        self.0[at..at + 32].try_into().unwrap_or([0; 32])
+    }
+    #[must_use]
+    pub fn latest_listed(&self) -> bool {
+        self.0[layout::flag::LATEST_LISTED] != 0
+    }
+    /// Seat `k`'s evidence: (request, requester, date, slot), if counted.
+    #[must_use]
+    pub fn evidence(&self, k: usize) -> Option<([u8; 32], [u8; 32], u64, u64)> {
+        if k >= layout::MAX_SEATS || self.seats() & (1 << k) == 0 {
+            return None;
+        }
+        let at = layout::flag::EVIDENCE + k * layout::flag::EV_LEN;
+        Some((self.a32(at), self.a32(at + 32), self.u64(at + 64), self.u64(at + 72)))
+    }
 }
 
 #[cfg(target_os = "solana")]

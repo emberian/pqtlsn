@@ -120,6 +120,22 @@ pub struct Terms<'a> {
     pub seats: &'a [Address],
     pub bounty: u64,
     pub deadline_slots: u64,
+    pub watch: Watch,
+}
+
+/// `Create`'s watch terms: flags of yanks and advisories (`pqtlsn_lockfile_attestation::flag`).
+/// The default watches with no pool (flags are recorded, never paid) and no OSV sentry (no
+/// advisory flags).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Watch {
+    /// Paid to each counted reading's requester at a flag's confirmation.
+    pub flag_bounty: u64,
+    /// Deposited at `Seal` for flag bounties.
+    pub pool: u64,
+    /// How long after `Seal` flags are paid and the pool is kept.
+    pub slots: u64,
+    /// The sentry of source OSV whose keys advisory readings must be under.
+    pub osv_sentry: Option<Address>,
 }
 
 fn w(a: Address) -> AccountMeta {
@@ -167,6 +183,10 @@ impl AttIx {
         d.extend((lock.heap_len() as u32).to_le_bytes());
         d.extend((lock.others.len().min(usize::from(u16::MAX)) as u16).to_le_bytes());
         d.extend(lock.sha256);
+        d.extend(t.watch.flag_bounty.to_le_bytes());
+        d.extend(t.watch.pool.to_le_bytes());
+        d.extend(t.watch.slots.to_le_bytes());
+        d.extend(t.watch.osv_sentry.map_or([0; 32], |a| a.to_bytes()));
         let mut accounts = vec![
             AccountMeta::new(payer, true),
             AccountMeta::new(att, true),
@@ -218,6 +238,83 @@ impl AttIx {
         let accounts =
             vec![AccountMeta::new(payer, true), w(att), w(self.escrow(&att)), w(payer_token), r(crate::dregg_mint()), r(crate::token_2022())];
         self.ix(accounts, vec![5])
+    }
+
+    /// The flag `["flag", attestation, index, kind]`.
+    pub fn flag_address(&self, att: &Address, index: u16, kind: u8) -> Address {
+        Address::find_program_address(&[la::layout::FLAG_SEED, att.as_ref(), &index.to_le_bytes(), &[kind]], &self.program).0
+    }
+
+    /// `Flag {index, kind}` with the reading `request` under `source_sentry` (the attestation's
+    /// sentry for a yank, its OSV sentry for an advisory), `payer` paying a new flag's rent. A
+    /// flag's confirmation while the pool pays needs `requester_tokens`, one per counted seat in
+    /// seat order ([`flag_payees`]); otherwise they are not read.
+    #[allow(clippy::too_many_arguments)]
+    pub fn flag(
+        &self,
+        payer: Address,
+        att: Address,
+        index: u16,
+        kind: u8,
+        source_sentry: Address,
+        request: Address,
+        requester_tokens: &[Address],
+    ) -> Instruction {
+        let mut accounts = vec![
+            AccountMeta::new(payer, true),
+            w(att),
+            w(self.flag_address(&att, index, kind)),
+            r(source_sentry),
+            r(request),
+            w(self.escrow(&att)),
+            r(crate::dregg_mint()),
+            r(crate::token_2022()),
+            r(crate::SYSTEM),
+        ];
+        accounts.extend(requester_tokens.iter().map(|&t| w(t)));
+        self.ix(accounts, [&[6u8][..], &index.to_le_bytes(), &[kind]].concat())
+    }
+}
+
+/// The requesters a `Flag` with `request` (from `seat`, of `requester`) would pay if it confirms
+/// the flag whose account is `flag` (None if not created yet), in seat order: the counted ones
+/// and this one. Empty unless that reaches `quorum`.
+pub fn flag_payees(att: &[u8], flag: Option<&[u8]>, seat: &Address, requester: &Address) -> Vec<Address> {
+    let Some(v) = la::View::new(att) else { return vec![] };
+    let Some(k) = v.seat_index(&seat.to_bytes()) else { return vec![] };
+    let fv = flag.and_then(la::FlagView::new);
+    if fv.is_some_and(|f| f.confirmed()) {
+        return vec![];
+    }
+    let mut out = Vec::new();
+    for j in 0..la::layout::MAX_SEATS {
+        if j == k {
+            out.push(*requester);
+        } else if let Some((_, q, _, _)) = fv.and_then(|f| f.evidence(j)) {
+            out.push(Address::new_from_array(q));
+        }
+    }
+    if out.len() >= usize::from(v.quorum()) {
+        out
+    } else {
+        vec![]
+    }
+}
+
+/// The flags of `program` (the attestation program), of `attestation` if given: `(address, data)`.
+pub fn flags(rpc: &crate::rpc::Rpc, program: &Address, attestation: Option<&Address>) -> crate::rpc::Res<Vec<(Address, Vec<u8>)>> {
+    let mut filters = vec![serde_json::json!({"memcmp": {"offset": 0, "bytes": b58(&la::layout::flag::MAGIC)}})];
+    if let Some(a) = attestation {
+        filters.push(serde_json::json!({"memcmp": {"offset": la::layout::flag::ATTESTATION, "bytes": a.to_string()}}));
+    }
+    program_accounts(rpc, program, filters)
+}
+
+pub fn kind_name(k: u8) -> &'static str {
+    match k {
+        la::YANKED => "YANKED",
+        la::ADVISORY => "ADVISORY",
+        _ => "?",
     }
 }
 
@@ -283,29 +380,35 @@ pub fn accounts(rpc: &crate::rpc::Rpc, addrs: &[Address]) -> crate::rpc::Res<Vec
 /// The attestations of `program` (the attestation program), of `subject` if given:
 /// `(address, data)`.
 pub fn attestations(rpc: &crate::rpc::Rpc, program: &Address, subject: Option<&Address>) -> crate::rpc::Res<Vec<(Address, Vec<u8>)>> {
-    let b58 = |b: &[u8]| -> String {
-        // Base58 of a short byte string (the magic): leading zeros are '1's.
-        const A: &[u8] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
-        let mut digits: Vec<u8> = Vec::new();
-        for &x in b {
-            let mut carry = u32::from(x);
-            for d in &mut digits {
-                carry += u32::from(*d) << 8;
-                *d = (carry % 58) as u8;
-                carry /= 58;
-            }
-            while carry > 0 {
-                digits.push((carry % 58) as u8);
-                carry /= 58;
-            }
-        }
-        let zeros = b.iter().take_while(|&&x| x == 0).count();
-        std::iter::repeat_n('1', zeros).chain(digits.iter().rev().map(|&d| A[usize::from(d)] as char)).collect()
-    };
     let mut filters = vec![serde_json::json!({"memcmp": {"offset": 0, "bytes": b58(&la::layout::MAGIC)}})];
     if let Some(s) = subject {
         filters.push(serde_json::json!({"memcmp": {"offset": la::layout::SUBJECT, "bytes": s.to_string()}}));
     }
+    program_accounts(rpc, program, filters)
+}
+
+/// Base58 of a short byte string (a magic): leading zeros are '1's.
+fn b58(b: &[u8]) -> String {
+    const A: &[u8] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+    let mut digits: Vec<u8> = Vec::new();
+    for &x in b {
+        let mut carry = u32::from(x);
+        for d in &mut digits {
+            carry += u32::from(*d) << 8;
+            *d = (carry % 58) as u8;
+            carry /= 58;
+        }
+        while carry > 0 {
+            digits.push((carry % 58) as u8);
+            carry /= 58;
+        }
+    }
+    let zeros = b.iter().take_while(|&&x| x == 0).count();
+    std::iter::repeat_n('1', zeros).chain(digits.iter().rev().map(|&d| A[usize::from(d)] as char)).collect()
+}
+
+/// `getProgramAccounts` of `program` under `filters`: `(address, data)`.
+pub fn program_accounts(rpc: &crate::rpc::Rpc, program: &Address, filters: Vec<serde_json::Value>) -> crate::rpc::Res<Vec<(Address, Vec<u8>)>> {
     let r = rpc.call(
         "getProgramAccounts",
         serde_json::json!([program.to_string(), {"encoding": "base64", "commitment": "confirmed", "filters": filters}]),

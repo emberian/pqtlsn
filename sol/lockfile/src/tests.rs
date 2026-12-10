@@ -23,6 +23,14 @@ fn post_data(es: &[(&[u8], &[u8], [u8; 32])]) -> Vec<u8> {
 }
 
 fn create_data(quorum: u8, seats: &[[u8; 32]], n: u16, heap: u32) -> Vec<u8> {
+    create_watch(quorum, seats, n, heap, 0, 0, 0)
+}
+
+const FLAG_BOUNTY: u64 = 100;
+const OSV_SENTRY: [u8; 32] = [0x0a; 32];
+
+/// `Create`'s data with watch terms.
+fn create_watch(quorum: u8, seats: &[[u8; 32]], n: u16, heap: u32, flag_bounty: u64, pool: u64, watch_slots: u64) -> Vec<u8> {
     let mut d = vec![0x77; 32];
     d.push(quorum);
     d.push(seats.len() as u8);
@@ -33,6 +41,10 @@ fn create_data(quorum: u8, seats: &[[u8; 32]], n: u16, heap: u32) -> Vec<u8> {
     d.extend(heap.to_le_bytes());
     d.extend(2u16.to_le_bytes());
     d.extend([0x99; 32]);
+    d.extend(flag_bounty.to_le_bytes());
+    d.extend(pool.to_le_bytes());
+    d.extend(watch_slots.to_le_bytes());
+    d.extend(OSV_SENTRY);
     d
 }
 
@@ -177,7 +189,7 @@ fn a_disagreeing_seat_fails_it_with_the_evidence_and_the_rest_returns() {
     let v = View::new(&d).unwrap();
     assert_eq!(u32::from_le_bytes(d[layout::FAIL_ENTRY..layout::FAIL_ENTRY + 4].try_into().unwrap()), 2);
     assert_eq!(v.a32(layout::FAIL_ADDRESS), [8; 32]);
-    assert_eq!(SeatReading::from_bytes(&d[layout::FAIL_READING..layout::HEAD_LEN]), Some(liar));
+    assert_eq!(SeatReading::from_bytes(&d[layout::FAIL_READING..layout::OSV_SENTRY]), Some(liar));
     assert_eq!(v.entry(2).unwrap().checksum, [0xc3; 32], "the lockfile's side stays");
     assert_eq!(v.u64(layout::OWED), BOUNTY);
     // More seats cannot clear it.
@@ -219,4 +231,147 @@ fn seal_waits_for_every_entry() {
     t.write(&mut d, &[0x10; 32], &SENTRY, &[0x20; 32], &[0; 32], false, 0, 254, 5).unwrap();
     post(&Keccak256, &mut d, &post_data(&es[..2])).unwrap();
     assert_eq!(seal(&mut d, 9), Err(refuse::INCOMPLETE));
+}
+
+#[test]
+fn fill_stops_paying_at_the_deadline() {
+    let mut d = new_att(1);
+    seal(&mut d, 100).unwrap();
+    let r = |c, v, sum| sr(c, v, 0, sum);
+    assert_eq!(fill(&Keccak256, &mut d, 0, &r(b"anyhow", b"1.0.93", [0xa1; 32]), &[7; 32], 1_100).map(|f| f.pay), Ok(BOUNTY), "at the deadline");
+    assert_eq!(fill(&Keccak256, &mut d, 1, &r(b"log", b"0.4.10", [0xb2; 32]), &[7; 32], 1_101), Err(refuse::LATE));
+    assert_eq!(View(&d).u64(layout::OWED), 2 * BOUNTY, "what was not paid is reclaimed whole");
+    reclaim(&mut d, 1_101).unwrap();
+    assert_eq!(View(&d).state(), LAPSED);
+}
+
+/// An attestation of [`entries`] with `quorum`, a watch pool of `pool` for `FLAG_BOUNTY` flags
+/// until slot 100 + 5,000, sealed at 100.
+fn watched(quorum: u8, pool: u64) -> Vec<u8> {
+    let es = entries();
+    let heap: usize = es.iter().map(|e| e.0.len() + e.1.len()).sum();
+    let cd = create_watch(quorum, &SEATS, es.len() as u16, heap as u32, FLAG_BOUNTY, pool, 5_000);
+    let t = Terms::parse(&cd).unwrap();
+    let mut d = vec![0u8; len(es.len(), heap)];
+    t.write(&mut d, &[0x10; 32], &SENTRY, &[0x20; 32], &[0; 32], false, 0, 254, 5).unwrap();
+    post(&Keccak256, &mut d, &post_data(&es)).unwrap();
+    assert_eq!(seal(&mut d, 100), Ok(3 * u64::from(quorum) * BOUNTY + pool));
+    d
+}
+
+fn ev(seat: usize, listed: bool, date: u64) -> Evidence {
+    let mut id = [0u8; MAX_ADVISORY_ID];
+    id[..17].copy_from_slice(b"RUSTSEC-2026-0009");
+    Evidence {
+        request: [(0x60 + seat as u8).wrapping_add(date as u8); 32],
+        seat: SEATS[seat],
+        requester: [0x40 + seat as u8; 32],
+        date,
+        slot: 7,
+        listed,
+        id,
+        id_len: if listed { 17 } else { 0 },
+    }
+}
+
+const ATT: [u8; 32] = [0xaa; 32];
+
+#[test]
+fn watch_terms_are_whole_and_seal_deposits_the_pool() {
+    assert_eq!(Terms::parse(&create_watch(1, &SEATS, 3, 10, 0, 500, 10)), Err(refuse::TERMS), "a pool with no bounty");
+    assert_eq!(Terms::parse(&create_watch(1, &SEATS, 3, 10, 100, 500, 0)), Err(refuse::TERMS), "a pool with no watch");
+    assert!(Terms::parse(&create_watch(1, &SEATS, 3, 10, 100, 0, 0)).is_ok(), "flags without bounties");
+    let d = watched(1, 500);
+    let v = View::new(&d).unwrap();
+    assert_eq!((v.u64(layout::WATCH_UNTIL), v.u64(layout::WATCH_POOL), v.a32(layout::OSV_SENTRY)), (5_100, 500, OSV_SENTRY));
+    assert_eq!((watch_reserve(&d, 5_100), watch_reserve(&d, 5_101)), (500, 0));
+    assert_eq!(watch_reserve(&new_att(1), 0), 0, "nothing deposited while posting");
+}
+
+#[test]
+fn a_flag_confirms_at_quorum_one_pays_its_requester_once_and_keeps_history() {
+    let mut d = watched(1, 500);
+    let mut f = vec![0u8; layout::flag::LEN];
+    let out = flag(&mut d, &mut f, &ATT, 1, YANKED, 250, &ev(2, true, 1_000), 200).unwrap();
+    assert!(out.created && out.confirmed);
+    assert_eq!((out.pay_each, out.n_payees, out.payees[0]), (FLAG_BOUNTY, 1, [0x42; 32]), "the reading's requester, not the sender");
+    let v = View::new(&d).unwrap();
+    assert_eq!((v.u64(layout::FLAG_PAID), v.state()), (FLAG_BOUNTY, OPEN), "a flag never changes the attestation's state");
+    assert_eq!(u32::from_le_bytes(d[layout::N_FLAGS..layout::N_FLAGS + 4].try_into().unwrap()), 1);
+    assert_eq!(watch_reserve(&d, 200), 400);
+    let fv = FlagView::new(&f).unwrap();
+    assert_eq!((fv.attestation(), fv.index(), fv.kind(), fv.confirmed(), fv.seats()), (ATT, 1, YANKED, true, 0b100));
+    assert_eq!(fv.evidence(2), Some((ev(2, true, 1_000).request, [0x42; 32], 1_000, 7)));
+    assert_eq!(fv.id(), b"", "a yank has no id");
+    // Another seat's reading is kept, unpaid; the same seat again adds nothing.
+    let out = flag(&mut d, &mut f, &ATT, 1, YANKED, 250, &ev(0, true, 900), 201).unwrap();
+    assert_eq!((out.created, out.confirmed, out.pay_each), (false, false, 0));
+    assert_eq!(FlagView::new(&f).unwrap().seats(), 0b101);
+    assert_eq!(FlagView::new(&f).unwrap().u64(layout::flag::LATEST_DATE), 1_000, "an older reading is not the latest");
+    assert_eq!(flag(&mut d, &mut f, &ATT, 1, YANKED, 250, &ev(2, true, 1_000), 202), Err(refuse::NOTHING_NEW));
+    // The yank undone: recorded as the latest, nothing erased.
+    flag(&mut d, &mut f, &ATT, 1, YANKED, 250, &ev(0, false, 2_000), 203).unwrap();
+    let fv = FlagView::new(&f).unwrap();
+    assert_eq!((fv.confirmed(), fv.seats(), fv.latest_listed(), fv.u64(layout::flag::LATEST_DATE)), (true, 0b101, false, 2_000));
+    assert_eq!(fv.a32(layout::flag::LATEST_SEAT), SEATS[0]);
+    // Yanked again later.
+    flag(&mut d, &mut f, &ATT, 1, YANKED, 250, &ev(2, true, 3_000), 204).unwrap();
+    assert!(FlagView::new(&f).unwrap().latest_listed());
+    assert_eq!(View(&d).u64(layout::FLAG_PAID), FLAG_BOUNTY, "paid once per flag");
+}
+
+#[test]
+fn an_advisory_keeps_its_first_id_and_at_quorum_two_pays_both_requesters() {
+    let mut d = watched(2, 500);
+    let mut f = vec![0u8; layout::flag::LEN];
+    let out = flag(&mut d, &mut f, &ATT, 2, ADVISORY, 250, &ev(1, true, 1_000), 200).unwrap();
+    assert_eq!((out.confirmed, out.pay_each), (false, 0), "one seat of two");
+    assert!(!FlagView::new(&f).unwrap().confirmed());
+    let mut other = ev(0, true, 1_001);
+    other.id[..19].copy_from_slice(b"GHSA-r6v5-fh4h-64xc");
+    other.id_len = 19;
+    let out = flag(&mut d, &mut f, &ATT, 2, ADVISORY, 250, &other, 210).unwrap();
+    assert!(out.confirmed);
+    assert_eq!((out.pay_each, &out.payees[..out.n_payees]), (FLAG_BOUNTY, &[[0x40; 32], [0x41; 32]][..]), "in seat order");
+    let fv = FlagView::new(&f).unwrap();
+    assert_eq!((fv.id(), fv.u64(layout::flag::CONFIRMED_SLOT), fv.u64(layout::flag::PAID)), (&b"RUSTSEC-2026-0009"[..], 210, 2 * FLAG_BOUNTY));
+    assert_eq!(View(&d).u64(layout::FLAG_PAID), 2 * FLAG_BOUNTY);
+}
+
+#[test]
+fn flags_past_the_pool_or_the_watch_are_recorded_unpaid() {
+    let mut d = watched(1, 150);
+    let mut f0 = vec![0u8; layout::flag::LEN];
+    let mut f1 = vec![0u8; layout::flag::LEN];
+    let mut f2 = vec![0u8; layout::flag::LEN];
+    assert_eq!(flag(&mut d, &mut f0, &ATT, 0, YANKED, 1, &ev(0, true, 10), 200).unwrap().pay_each, FLAG_BOUNTY);
+    let out = flag(&mut d, &mut f1, &ATT, 1, YANKED, 1, &ev(0, true, 10), 200).unwrap();
+    assert_eq!((out.confirmed, out.pay_each), (true, 0), "50 left, 100 needed");
+    let out = flag(&mut d, &mut f2, &ATT, 2, ADVISORY, 1, &ev(0, true, 10), 5_101).unwrap();
+    assert_eq!((out.confirmed, out.pay_each), (true, 0), "the watch ended");
+    assert_eq!((View(&d).u64(layout::FLAG_PAID), watch_reserve(&d, 5_100), watch_reserve(&d, 5_101)), (FLAG_BOUNTY, 50, 0));
+    assert_eq!(u32::from_le_bytes(d[layout::N_CONFIRMED..layout::N_CONFIRMED + 4].try_into().unwrap()), 3);
+    // Posting: recorded, never paid.
+    let mut p = new_att(1);
+    let mut f = vec![0u8; layout::flag::LEN];
+    assert_eq!(flag(&mut p, &mut f, &ATT, 0, YANKED, 1, &ev(0, true, 10), 6).map(|o| (o.confirmed, o.pay_each)), Ok((true, 0)));
+}
+
+#[test]
+fn flag_refuses_a_negative_with_nothing_to_note_strangers_and_mixups() {
+    let mut d = watched(1, 500);
+    let mut f = vec![0u8; layout::flag::LEN];
+    assert_eq!(flag(&mut d, &mut f, &ATT, 0, YANKED, 1, &ev(0, false, 10), 200), Err(refuse::NOTHING_NEW));
+    assert_eq!(f, vec![0u8; layout::flag::LEN], "nothing written");
+    let mut stranger = ev(0, true, 10);
+    stranger.seat = [9; 32];
+    assert_eq!(flag(&mut d, &mut f, &ATT, 0, YANKED, 1, &stranger, 200), Err(refuse::SEAT));
+    assert_eq!(flag(&mut d, &mut f, &ATT, 3, YANKED, 1, &ev(0, true, 10), 200), Err(refuse::INDEX));
+    assert_eq!(flag(&mut d, &mut f, &ATT, 0, 3, 1, &ev(0, true, 10), 200), Err(refuse::KIND));
+    flag(&mut d, &mut f, &ATT, 0, YANKED, 1, &ev(0, true, 10), 200).unwrap();
+    assert_eq!(flag(&mut d, &mut f, &ATT, 0, ADVISORY, 1, &ev(1, true, 11), 200), Err(refuse::ACCOUNT), "another kind's account");
+    assert_eq!(flag(&mut d, &mut f, &ATT, 1, YANKED, 1, &ev(1, true, 11), 200), Err(refuse::ACCOUNT), "another entry's account");
+    assert_eq!(flag(&mut d, &mut f, &[0xbb; 32], 0, YANKED, 1, &ev(1, true, 11), 200), Err(refuse::ACCOUNT), "another attestation's");
+    let mut short = vec![0u8; layout::flag::LEN - 1];
+    assert_eq!(flag(&mut d, &mut short, &ATT, 2, YANKED, 1, &ev(0, true, 10), 200), Err(refuse::ACCOUNT));
 }

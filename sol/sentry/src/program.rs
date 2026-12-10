@@ -174,7 +174,7 @@ fn init(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     let sol_program = cur.take(32)?;
     let source = cur.u8()?;
     let name = cur.short()?;
-    if source != crate::SOURCE_CRATES_IO || !crate::valid_host(name) {
+    if !matches!(source, crate::SOURCE_CRATES_IO | crate::SOURCE_OSV) || !crate::valid_host(name) {
         return Err(no(refuse::TERMS));
     }
     let bump = create_pda(id, creator, sentry, &[S::SEED, creator.address().as_ref()], S::LEN)?;
@@ -213,6 +213,10 @@ fn track(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     cur.end()?;
     let template = {
         let c = sentry.try_borrow()?;
+        // An artifact's history is of crates.io readings; an OSV sentry only holds keys and seats.
+        if c[S::SOURCE] != crate::SOURCE_CRATES_IO {
+            return Err(no(refuse::TERMS));
+        }
         let n = usize::from(c[S::NAME_LEN]);
         crate::template_digest(&Kec, c[S::SOURCE], &c[S::NAME..S::NAME + n], krate, version).ok_or(no(refuse::TERMS))?
     };
@@ -243,7 +247,7 @@ fn reading(sentry: &AccountView, art: &AccountView, request: &AccountView, now: 
     // other account the program owns (a buffer, a seat) is taken for one.
     {
         use account::request as rq;
-        if r.get(..8) != Some(&rq::MAGIC[..]) || r.len() < rq::HEAD_LEN {
+        if rq::layout(&r).is_none() {
             return Err(no(refuse::NOT_REQUEST));
         }
         let at = Address::create_program_address(
