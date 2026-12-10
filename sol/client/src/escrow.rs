@@ -286,7 +286,7 @@ impl Ctx {
         let mut all = vec![ComputeBudgetInstruction::set_compute_unit_limit(400_000)];
         all.extend_from_slice(ixs);
         let bh = self.rpc.latest_blockhash()?;
-        let bytes = if wincode_len(&all, &self.me, bh)? <= crate::LEGACY_MAX {
+        let bytes = if wincode_len(&all, &self.me)? <= crate::LEGACY_MAX {
             wincode::serialize(&Transaction::new_signed_with_payer(&all, Some(&self.me.pubkey()), &[&self.me], bh)).map_err(|e| e.to_string())?
         } else {
             let tx = crate::v1_transaction(ixs, &[&self.me], bh).map_err(|e| format!("{label}: {e}"))?;
@@ -306,8 +306,12 @@ impl Ctx {
     }
 }
 
-fn wincode_len(ixs: &[Instruction], me: &Keypair, bh: solana_message::Hash) -> Res<usize> {
-    Ok(wincode::serialize(&Transaction::new_signed_with_payer(ixs, Some(&me.pubkey()), &[me], bh)).map_err(|e| e.to_string())?.len())
+/// The serialized size of `ixs` as a legacy transaction. The blockhash does not change the size, so a
+/// default one is signed over (`Hash` is `Copy` only when another crate's feature makes it so).
+fn wincode_len(ixs: &[Instruction], me: &Keypair) -> Res<usize> {
+    Ok(wincode::serialize(&Transaction::new_signed_with_payer(ixs, Some(&me.pubkey()), &[me], solana_message::Hash::default()))
+        .map_err(|e| e.to_string())?
+        .len())
 }
 
 fn ty(a: &Args) -> Res<u8> {
