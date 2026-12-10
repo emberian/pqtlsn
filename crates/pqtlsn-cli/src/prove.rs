@@ -111,6 +111,14 @@ pub(crate) struct ProveArgs {
     /// The seat's daemon at `host:port` (TCP; `pqtlsn notary-daemon`).
     #[arg(long, conflicts_with = "seat_direct")]
     seat_tcp: Option<String>,
+    /// The URL's host must resolve to public addresses only, and is reached at the addresses that
+    /// check returned, never resolved again (`pqtlsn bridge` and `pqtlsn prover-daemon` pass it:
+    /// a stranger chose the URL).
+    #[arg(long)]
+    public_server: bool,
+    /// As `--public-server`, for `--seat-tcp`'s host (`pqtlsn bridge`: the page chose it).
+    #[arg(long, requires = "seat_tcp")]
+    public_seat: bool,
     /// A seat in a browser tab dials this prover over WebRTC Direct: bind a UDP endpoint at
     /// `ip:port` and print the registration to give the tab.
     #[arg(long)]
@@ -256,7 +264,7 @@ impl Committer for ClientCommitter {
 
 /// The server key's SPKI digest as the server presents it now, through one plain TLS 1.3 GET.
 fn server_spki(url: &HttpsUrl) -> Result<[u8; 32], String> {
-    let n = clear_get(&url.host, url.port, NamedGroup::X25519MlKem768, CipherSuite::ChaCha20Poly1305Sha256)?;
+    let n = clear_get(url, NamedGroup::X25519MlKem768, CipherSuite::ChaCha20Poly1305Sha256)?;
     n.flight
         .certificate_chain
         .first()
@@ -387,11 +395,19 @@ pub(crate) fn prove(a: &ProveArgs) -> Result<(), String> {
     let client = SolClient::new(a)?;
     let commitment = if a.confirmed { pqtlsn_mpc::chain::Commitment::Confirmed } else { pqtlsn_mpc::chain::Commitment::Finalized };
     let view = Arc::new(chain_view(&a.rpc, &a.program, None, commitment)?);
-    let url = parse_https_url(&a.url)?;
+    let mut url = parse_https_url(&a.url)?;
     let timeout = Duration::from_secs(a.timeout);
     if a.seat_tcp.is_none() && a.seat_direct.is_none() {
         return Err("name how the seat is reached: --seat-tcp host:port (a daemon) or --seat-direct ip:port (a browser tab)".into());
     }
+    // Resolved and checked once, before anything is spent; every connection below dials these.
+    if a.public_server {
+        url.pin = crate::public::resolve_public(&url.host, url.port)?;
+    }
+    let seat_tcp = match &a.seat_tcp {
+        Some(s) if a.public_seat => Some(crate::public::resolve_public_addr(s)?[0].to_string()),
+        s => s.clone(),
+    };
 
     // 1. The request.
     let request = match &a.request {
@@ -439,7 +455,7 @@ pub(crate) fn prove(a: &ProveArgs) -> Result<(), String> {
         wait: timeout,
         cert_file: a.seat_direct_cert.clone(),
     });
-    let remote = match (&a.seat_tcp, &direct) {
+    let remote = match (&seat_tcp, &direct) {
         (Some(addr), _) => Remote::Pair(addr),
         (None, Some(d)) => Remote::Direct(d),
         (None, None) => unreachable!("checked above"),
@@ -457,7 +473,14 @@ pub(crate) fn prove(a: &ProveArgs) -> Result<(), String> {
         a.engine.engine(),
         KeyExchange::Shared,
         remote,
-        &RequestOptions { data: None, notary_holds_connection: false, proved_tail: false, redact_body: false, prover_tail: false },
+        &RequestOptions {
+            data: None,
+            notary_holds_connection: false,
+            proved_tail: false,
+            redact_body: false,
+            prover_tail: false,
+            server_addrs: url.pin.clone(),
+        },
         &receipt_path.to_string_lossy(),
         Some(&sol),
     )?;

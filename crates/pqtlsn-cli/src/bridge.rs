@@ -19,7 +19,8 @@
 //! many requests this bridge will create in its life (`--max-requests`), the WebRTC bind address,
 //! and the working directory. The page chooses, per job: the URL (an `https://` host that resolves
 //! only to public addresses), the headers it sends (the bridge adds no credential of its own), the
-//! seat account and how to reach it (a TCP address, or WebRTC Direct), the JSON pointer and type,
+//! seat account and how to reach it (a TCP address that resolves only to public addresses, or
+//! WebRTC Direct), the JSON pointer and type,
 //! the seat fee up to the cap, the deadline. One job runs at a time, as a child `pqtlsn prove`.
 //!
 //! **A hostile web page, without the token,** can find that something listens on the port (any page
@@ -30,14 +31,15 @@
 //! page) can spend what the caps allow: up to `--max-requests` requests, each escrowing at most
 //! `--max-seat-fee` plus transaction fees and rent from the keypair, and each publishing a public
 //! HTTPS response it chose, fetched from this machine's address with headers it supplied. It cannot
-//! read files, use a credential it does not already have, reach a host that resolves to a loopback,
-//! private, link-local or unique-local address, choose another keypair, program or RPC endpoint,
+//! read files, use a credential it does not already have, reach a host (the server's or the seat's)
+//! that resolves to a loopback, private, link-local or unique-local address (each is resolved once
+//! and dialled at the addresses checked, `crate::public`), choose another keypair, program or RPC endpoint,
 //! or sign any transaction but the fixed steps of `pqtlsn prove`. Stop the bridge (Ctrl-C) and the
 //! token dies with it.
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, Read, Write};
-use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -187,43 +189,15 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
 }
 
-/// Whether `ip` is an address a page must not make this machine fetch from: loopback, private,
-/// link-local, shared (CGNAT), unique-local, unspecified, multicast or documentation.
-fn non_public(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(a) => {
-            let o = a.octets();
-            a.is_loopback()
-                || a.is_private()
-                || a.is_link_local()
-                || a.is_unspecified()
-                || a.is_multicast()
-                || a.is_broadcast()
-                || a.is_documentation()
-                || (o[0] == 100 && (64..128).contains(&o[1]))
-                || o[0] == 0
-        }
-        IpAddr::V6(a) => match a.to_ipv4_mapped() {
-            Some(v4) => non_public(IpAddr::V4(v4)),
-            None => {
-                let s = a.segments();
-                a.is_loopback()
-                    || a.is_unspecified()
-                    || a.is_multicast()
-                    || (s[0] & 0xfe00) == 0xfc00
-                    || (s[0] & 0xffc0) == 0xfe80
-                    || s[0] == 0x2001 && s[1] == 0x0db8
-            }
-        },
-    }
-}
-
-/// The URL's host resolves, and only to public addresses.
-fn public_host(url: &str) -> Result<(), String> {
+/// The URL's host, and the seat's address if the page names one, resolve only to public
+/// addresses (`public::resolve_public`). Checked here to refuse a job before it counts against
+/// `--max-requests`; the child checks again with `--public-server`/`--public-seat` and dials the
+/// addresses its own check returned, so nothing is resolved between check and connection.
+fn public_targets(url: &str, seat_tcp: Option<&str>) -> Result<(), String> {
     let u = super::parse_https_url(url)?;
-    let addrs: Vec<SocketAddr> = (u.host.as_str(), u.port).to_socket_addrs().map_err(|e| format!("{}: {e}", u.host))?.collect();
-    if addrs.is_empty() || addrs.iter().any(|a| non_public(a.ip())) {
-        return Err(format!("{} resolves to a non-public address; the bridge fetches public hosts only", u.host));
+    crate::public::resolve_public(&u.host, u.port)?;
+    if let Some(s) = seat_tcp {
+        crate::public::resolve_public_addr(s)?;
     }
     Ok(())
 }
@@ -237,8 +211,10 @@ impl Bridge {
     fn prove_args(&self, body: &serde_json::Value, work: &std::path::Path) -> Result<Vec<String>, String> {
         let a = &self.args;
         let url = str_field(body, "url").ok_or("url")?;
-        public_host(url)?;
+        let seat_tcp = str_field(body, "seat_tcp");
+        public_targets(url, seat_tcp)?;
         let mut v: Vec<String> = vec!["prove".into(), "--rpc".into(), a.rpc.clone(), "--program".into(), a.program.clone()];
+        v.push("--public-server".into());
         v.extend(["--keypair".into(), a.keypair.to_string_lossy().into_owned(), "--token".into(), a.token.clone(), "--url".into(), url.into()]);
         v.extend(["--work".into(), work.to_string_lossy().into_owned()]);
         if a.confirmed {
@@ -279,8 +255,8 @@ impl Bridge {
         if let Some(t) = str_field(body, "seat_token") {
             v.extend(["--seat-token".into(), t.into()]);
         }
-        match (str_field(body, "seat_tcp"), body.get("seat_direct").and_then(serde_json::Value::as_bool)) {
-            (Some(addr), _) => v.extend(["--seat-tcp".into(), addr.into()]),
+        match (seat_tcp, body.get("seat_direct").and_then(serde_json::Value::as_bool)) {
+            (Some(addr), _) => v.extend(["--seat-tcp".into(), addr.into(), "--public-seat".into()]),
             (None, Some(true)) => {
                 let bind = a.direct_bind.ok_or("this bridge was started without --direct-bind")?;
                 v.extend(["--seat-direct".into(), bind.to_string()]);
@@ -463,28 +439,6 @@ pub(crate) fn bridge(a: &BridgeArgs) -> Result<(), String> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn non_public_addresses_are_refused() {
-        for a in [
-            "127.0.0.1",
-            "10.1.2.3",
-            "172.16.0.1",
-            "192.168.1.1",
-            "169.254.1.1",
-            "100.64.0.1",
-            "0.0.0.0",
-            "::1",
-            "fd00::1",
-            "fe80::1",
-            "::ffff:192.168.0.1",
-        ] {
-            assert!(non_public(a.parse().unwrap()), "{a}");
-        }
-        for a in ["1.1.1.1", "2606:4700:4700::1111", "::ffff:8.8.8.8"] {
-            assert!(!non_public(a.parse().unwrap()), "{a}");
-        }
-    }
-
     fn bridge_for_test() -> (Arc<Bridge>, SocketAddr) {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let at = l.local_addr().unwrap();
@@ -575,5 +529,23 @@ mod tests {
         let mut inside = fine.clone();
         inside["url"] = "https://127.0.0.1/".into();
         assert!(b.prove_args(&inside, w).unwrap_err().contains("non-public"));
+    }
+
+    /// Review K1/K2 (Kimi, product path): the seat's address is the page's too, so it is held to
+    /// the URL's rule; and the child connects to the addresses checked here, never resolving the
+    /// names again.
+    #[test]
+    fn a_page_reaches_only_public_addresses_and_the_child_dials_the_checked_ones() {
+        let (b, _) = bridge_for_test();
+        let w = std::path::Path::new("w");
+        let job = |seat_tcp: &str| {
+            serde_json::json!({ "url": "https://1.1.1.1/", "seat": "S", "pointer": "/a", "seat_tcp": seat_tcp, "seat_fee": 1,
+                "response_is_public": true })
+        };
+        for private in ["127.0.0.1:47910", "10.0.0.2:47910", "192.168.1.1:22", "[::1]:47910", "localhost:47910"] {
+            assert!(b.prove_args(&job(private), w).unwrap_err().contains("non-public"), "{private}");
+        }
+        let argv = b.prove_args(&job("1.2.3.4:5"), w).unwrap();
+        assert!(argv.iter().any(|a| a == "--public-server") && argv.iter().any(|a| a == "--public-seat"), "{argv:?}");
     }
 }

@@ -9,7 +9,9 @@
 //! - mode `MODE_POOL`, state OPEN, before its deadline;
 //! - naming this prover or no prover;
 //! - a prover fee of at least `min_prover_fee`;
-//! - a server in `servers` (`null` serves any);
+//! - a server in `servers` (`null` serves any) whose name resolves to public addresses only (a
+//!   requester chose it: the daemon reaches no loopback, private, link-local or unique-local
+//!   address for a stranger, and its `prove` dials the addresses it checked, `--public-server`);
 //! - a template that is exactly the plain GET of its URL (no extra header): the prover then knows
 //!   the request's bytes from the account alone;
 //! - a seat this daemon knows how to reach: `seats` maps a seat account to `"host:port"` (its
@@ -236,7 +238,12 @@ pub(crate) fn prover_daemon(path: &str) -> Result<(), String> {
                         Ok(Some(d)) => d,
                         _ => continue,
                     };
-                    match servable(&c, &me, &d, slot) {
+                    // The requester chose the URL: its host must resolve to public addresses only
+                    // (checked again, and pinned, by the child's `--public-server`).
+                    match servable(&c, &me, &d, slot).and_then(|(url, reach)| {
+                        let u = super::parse_https_url(&url)?;
+                        crate::public::resolve_public(&u.host, u.port).map(|_| (url, reach))
+                    }) {
                         Ok((url, reach)) => {
                             let fee = u64_at(&d, rq::PROVER_FEE);
                             if best.as_ref().is_none_or(|b| fee > b.0) {
@@ -267,7 +274,7 @@ pub(crate) fn prover_daemon(path: &str) -> Result<(), String> {
             if claimed {
                 let work = c.work.join(&r);
                 let mut cmd = std::process::Command::new(&exe);
-                cmd.args(["prove", "--rpc", &c.rpc.join(","), "--program", &c.program, "--keypair"]).arg(&c.keypair);
+                cmd.args(["prove", "--public-server", "--rpc", &c.rpc.join(","), "--program", &c.program, "--keypair"]).arg(&c.keypair);
                 cmd.args(["--request", &r, "--url", &url, "--timeout", &c.timeout_s.to_string(), "--work"]).arg(&work);
                 cmd.arg("--sol-client").arg(&sol_client);
                 if c.confirmed {

@@ -3,6 +3,7 @@
 mod bridge;
 mod prove;
 mod prover_daemon;
+mod public;
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -497,6 +498,9 @@ struct HttpsUrl {
     host: String,
     port: u16,
     path: String,
+    /// The addresses to dial for `host`, checked once (`public::resolve_public`); empty: resolve
+    /// `host` at each connection.
+    pin: Vec<std::net::SocketAddr>,
 }
 
 fn parse_https_url(url: &str) -> Result<HttpsUrl, String> {
@@ -522,7 +526,7 @@ fn parse_https_url(url: &str) -> Result<HttpsUrl, String> {
     if host.is_empty() {
         return Err("empty URL host".into());
     }
-    Ok(HttpsUrl { host, port, path: path.to_string() })
+    Ok(HttpsUrl { host, port, path: path.to_string(), pin: Vec::new() })
 }
 
 fn parse_headers(raw: &[String]) -> Result<Vec<(String, String)>, String> {
@@ -536,15 +540,19 @@ fn parse_headers(raw: &[String]) -> Result<Vec<(String, String)>, String> {
 
 /// One plain TLS client (the clear engine) through the notarization driver: `GET /` in `group`
 /// under `suite`.
-fn clear_get(host: &str, port: u16, group: NamedGroup, suite: CipherSuite) -> Result<Notarized, String> {
+fn clear_get(url: &HttpsUrl, group: NamedGroup, suite: CipherSuite) -> Result<Notarized, String> {
+    let host = &url.host;
     let request = pqtlsn_tls::http::build_get_request(host, "/", &[]).map_err(|e| e.to_string())?;
     let mut engine = ClearEngine::new(group, suite, FlightPolicy::web(host, now_unix()));
-    let mut stream = connect(host, port)?;
+    let mut stream = connect(url)?;
     mpc_notarize(&mut engine, &mut stream, host, &request, &[], Timing::default()).map_err(|e| e.to_string())
 }
 
-fn connect(host: &str, port: u16) -> Result<std::net::TcpStream, String> {
-    let stream = std::net::TcpStream::connect((host, port)).map_err(|e| format!("{host}:{port}: {e}"))?;
+/// A connection to the URL's server: at its pinned addresses if it has them, else by name.
+fn connect(url: &HttpsUrl) -> Result<std::net::TcpStream, String> {
+    let (host, port) = (&url.host, url.port);
+    let stream = if url.pin.is_empty() { std::net::TcpStream::connect((host.as_str(), port)) } else { std::net::TcpStream::connect(&url.pin[..]) }
+        .map_err(|e| format!("{host}:{port}: {e}"))?;
     stream.set_read_timeout(Some(Duration::from_secs(30))).map_err(|e| e.to_string())?;
     stream.set_nodelay(true).ok();
     Ok(stream)
@@ -617,6 +625,7 @@ fn template(
 
 fn probe(host_port: &str) -> Result<(), String> {
     let (host, port) = split_host_port(host_port)?;
+    let url = HttpsUrl { host: host.clone(), port, path: "/".into(), pin: Vec::new() };
     let mut rows = Vec::new();
     for (group, suite) in
         [NamedGroup::MlKem1024, NamedGroup::X25519MlKem768, NamedGroup::MlKem768].into_iter().flat_map(|g| SUITES.into_iter().map(move |s| (g, s)))
@@ -624,7 +633,7 @@ fn probe(host_port: &str) -> Result<(), String> {
         let start = std::time::Instant::now();
         let mut row = serde_json::json!({ "group": group.name(), "group_code": format!("{:#06x}", group.id()),
             "cipher_suite": suite.name() });
-        match clear_get(&host, port, group, suite) {
+        match clear_get(&url, group, suite) {
             Ok(n) => {
                 row["supported"] = true.into();
                 row["certificate_chain_len"] = n.flight.certificate_chain.len().into();
@@ -661,7 +670,7 @@ fn choose_group(url: &HttpsUrl, choice: GroupChoice, suite: SuiteChoice) -> Resu
     let mut errors = Vec::new();
     for group in groups {
         for suite in suites {
-            match clear_get(&url.host, url.port, *group, *suite) {
+            match clear_get(url, *group, *suite) {
                 Ok(_) => return Ok((*group, *suite)),
                 Err(e) => errors.push(format!("{} {}: {e}", group.name(), suite.name())),
             }
@@ -704,6 +713,9 @@ struct RequestOptions {
     redact_body: bool,
     /// [`RequestSplit::ProverTail`] with `update_requested`: this prover seals the private body.
     prover_tail: bool,
+    /// The server's addresses, checked by the caller: the session dials these and never resolves
+    /// the URL's host (`HttpsUrl::pin`). Empty: resolve it.
+    server_addrs: Vec<std::net::SocketAddr>,
 }
 
 /// Where the notary seats run.
@@ -820,7 +832,7 @@ fn notarize(
     out: &str,
     sol: Option<&Sol>,
 ) -> Result<serde_json::Value, String> {
-    let url = parse_https_url(url_text)?;
+    let url = HttpsUrl { pin: options.server_addrs.clone(), ..parse_https_url(url_text)? };
     let (group, suite) = match key_exchange {
         KeyExchange::Shared => choose_group(&url, choice, suite_choice)?,
         KeyExchange::SplitHybrid if matches!(choice, GroupChoice::Pure) => {
@@ -874,7 +886,8 @@ fn notarize(
             if cfg.wire_seat == Some(1) {
                 let front = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
                 let at = front.local_addr().map_err(|e| e.to_string())?;
-                let (log, _relay) = pqtlsn_mpc::relay::spawn(front, format!("{}:{}", url.host, url.port)).map_err(|e| e.to_string())?;
+                let server = url.pin.first().map_or_else(|| format!("{}:{}", url.host, url.port), ToString::to_string);
+                let (log, _relay) = pqtlsn_mpc::relay::spawn(front, server).map_err(|e| e.to_string())?;
                 s.parties[1].wire_log = Some(log);
                 in_process_relay = Some(at);
             }
@@ -917,8 +930,8 @@ fn notarize(
     }
     let n = if engine == Engine::Resumption {
         // The notary's ticket connection, relayed from this address, then the resumed one.
-        let mut ticket = connect(&url.host, url.port)?;
-        let mut open = || connect(&url.host, url.port).map_err(std::io::Error::other);
+        let mut ticket = connect(&url)?;
+        let mut open = || connect(&url).map_err(std::io::Error::other);
         pqtlsn_mpc::notarize_resumed(&mut session, &mut ticket, &mut open, &url.host, &request, &private, Timing::default())
     } else {
         // The server connection opens once the key share exists: a server drops a connection
@@ -927,7 +940,7 @@ fn notarize(
         let relay = session.server_address().or(in_process_relay);
         let mut open = || match relay {
             Some(at) => std::net::TcpStream::connect(at).and_then(|s| s.set_read_timeout(Some(Duration::from_secs(30))).map(|()| s)),
-            None => connect(&url.host, url.port).map_err(std::io::Error::other),
+            None => connect(&url).map_err(std::io::Error::other),
         };
         pqtlsn_mpc::notarize::notarize_connecting(&mut session, &mut open, &url.host, &request, &private, Timing::default())
     }
@@ -1445,7 +1458,7 @@ fn main() {
                     (None, Some(d)) => Remote::Direct(d),
                     (None, None) => Remote::InProcess,
                 },
-                &RequestOptions { data, notary_holds_connection, proved_tail, redact_body, prover_tail },
+                &RequestOptions { data, notary_holds_connection, proved_tail, redact_body, prover_tail, server_addrs: Vec::new() },
                 &out,
                 sol.as_ref(),
             )
@@ -1512,6 +1525,20 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    /// Review K2 (Kimi, product path): a URL with checked addresses is dialled at them, never by
+    /// its name, so a name whose answers change after the check cannot redirect the connection.
+    #[test]
+    fn a_pinned_url_is_dialled_at_its_pin_and_never_resolved() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = l.local_addr().unwrap();
+        let named = super::parse_https_url(&format!("https://unresolvable.invalid:{}/", at.port())).unwrap();
+        assert!(super::connect(&named).is_err(), "the name resolves nowhere");
+        let pinned = super::HttpsUrl { pin: vec![at], ..named };
+        let s = super::connect(&pinned).unwrap();
+        assert_eq!(s.peer_addr().unwrap(), at);
+        l.accept().unwrap();
+    }
+
     /// `template --out` writes the encoded template whose digest it prints: the bytes a pool
     /// request carries and the program hashes (`pqtlsn-sol create-request --template-file`).
     #[test]

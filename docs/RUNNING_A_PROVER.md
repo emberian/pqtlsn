@@ -68,7 +68,8 @@ make the bridge do is at the top of `crates/pqtlsn-cli/src/bridge.rs`. In short:
   address and the working directory. The bridge adds no credential of its own to any request.
 - A page that holds the token (it was given the link, or it is not the page you meant) can create up to
   `--max-requests` requests at up to `--max-seat-fee` each, for URLs on hosts that resolve to public
-  addresses only, with headers it supplies, and each response becomes public. It cannot read your files,
+  addresses only, through a TCP seat address that does too (each name is resolved once and dialled at the
+  addresses checked), with headers it supplies, and each response becomes public. It cannot read your files,
   use a credential it does not have, reach loopback, private or link-local addresses, change the keypair,
   program or RPC, or sign anything but the fixed steps of `pqtlsn prove`. Stopping the bridge ends the
   token.
@@ -91,7 +92,9 @@ answers it with `pqtlsn prove --request`, and repeats. Configuration (all fields
 ```
 
 **What it serves.** An OPEN pool request before its deadline that names this prover or none, offers at
-least `min_prover_fee`, asks a server in `servers` (`null` for any), has a template that is exactly the
+least `min_prover_fee`, asks a server in `servers` (`null` for any) whose name resolves to public addresses
+only (the requester chose it; `prove --public-server` then dials the addresses checked, never the name
+again), has a template that is exactly the
 plain GET of its URL, and names a seat in `seats`. The listing comes from the first RPC endpoint and only
 says where to look; every request is read back through all the endpoints, which must agree, before the
 daemon claims it. A request it has claimed or tried is never tried again.
