@@ -324,10 +324,22 @@ After the seal a prover cannot withhold an answer under either engine: the seat 
 the ciphertext is already on-chain, so anyone opens it.
 
 **Fees.** Fees are in the DREGG token (Token-2022) only; SOL pays transaction fees and rent. The requester
-sets two absolute amounts and escrows them: a prover fee (zero when it is its own prover) and a seat fee. There
-is no configuration account, no server account, no burn and no treasury: fees go to the parties that do the
-work, and settlement pays the seat fee straight to a token account of the seat's owner. No escrowed amount moves
-from one party to another unless only that party's deviation reaches the outcome. Every whole HTTP response pays
+sets two absolute amounts and escrows them: a prover fee (zero when it is its own prover) and a seat fee. On top
+of them it escrows the **builders' fee**: 5% of each fee (`BUILDER_BPS` = 500 basis points, floored per fee), paid
+at settlement to the builders' account only with a fee that is actually paid to its worker, and otherwise
+returned to the requester with that fee; an outcome where nobody is paid (expiry, no release) pays the builders
+nothing. The request stores the two amounts it was funded with, so a later version of the program cannot change
+what a funded request pays, and `pqtlsn-sol create-request` prints the exact total before it sends. This fee is
+the builders' (ember's): it is not a treasury, a protocol fund or a stake. The rate is a constant of the program,
+and the receiving account is the associated token account of a wallet fixed when the program is built
+(`sol/DEPLOY.md`); there is no configuration account and no instruction that changes either. The program is
+**upgradeable** on the clusters it is deployed to (devnet today), so whoever holds its upgrade authority can
+change the rate or the account for requests funded after an upgrade, never for one already funded. There is no
+server account and no burn: the fees go to the parties that do the work and the builders' share to the
+builders; settlement pays the seat fee straight to a token account of the seat's owner. If the builders' account
+was closed or changed so that it would refuse a transfer, its share goes back to the requester: the builders'
+account can never hold a settlement up, and `CreateRequest` refuses to fund a request while it does not exist.
+No escrowed amount moves from one party to another unless only that party's deviation reaches the outcome. Every whole HTTP response pays
 the prover: an HTTP error status, a body too long, or no match (`UNANSWERED`), or the value (`FULFILLED`).
 Committed records that carry no HTTP response (a record failing its tag, records that stop before the message
 ends, a fatal server alert, a malformed TLS layer: `NO_ANSWER`) cannot be told on-chain from an on-path party's

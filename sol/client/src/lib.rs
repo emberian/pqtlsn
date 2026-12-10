@@ -36,6 +36,66 @@ pub fn dregg_mint() -> Address {
         .unwrap_or(Address::from_str_const("XkeTXo1125vz5H9svJpGiw4JvLbN8VmMu9cmMvspump"))
 }
 
+/// The associated token account program.
+pub const ATA_PROGRAM: Address = Address::from_str_const("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL");
+
+/// The associated Token-2022 account of `owner` for `mint`.
+#[must_use]
+pub fn associated_token(owner: &Address, mint: &Address) -> Address {
+    Address::find_program_address(&[owner.as_ref(), token_2022().as_ref(), mint.as_ref()], &ATA_PROGRAM).0
+}
+
+/// The wallet whose associated token account receives the builders' fee: the mainnet builders'
+/// ([`request::BUILDER_OWNER_MAINNET`]), or `SOL_PQTLSN_BUILDER` at run time, which must match the
+/// program's build (as `SOL_PQTLSN_DREGG_MINT` does).
+pub fn builder_owner() -> Address {
+    std::env::var("SOL_PQTLSN_BUILDER").ok().and_then(|s| s.parse().ok()).unwrap_or(Address::from_str_const(request::BUILDER_OWNER_MAINNET))
+}
+
+/// The builders' account: [`builder_owner`]'s associated token account for [`dregg_mint`].
+pub fn builder_token() -> Address {
+    associated_token(&builder_owner(), &dregg_mint())
+}
+
+/// The associated token program's `CreateIdempotent` of the builders' account, `payer` paying its
+/// rent (170 bytes: 767,350 lamports at mainnet's rent of 2026-12-09, once for the cluster): a client prepends it to its
+/// `CreateRequest` when the account does not exist yet, since the program refuses to fund a
+/// request against a missing one.
+pub fn create_builder_token(payer: Address) -> Instruction {
+    Instruction {
+        program_id: ATA_PROGRAM,
+        accounts: vec![ws(payer), w(builder_token()), r(builder_owner()), r(dregg_mint()), r(SYSTEM), r(token_2022())],
+        data: vec![1],
+    }
+}
+
+/// `ixs` (a `CreateRequest` and what goes with it) preceded by [`create_builder_token`] if the
+/// builders' account does not exist on the cluster `rpc` reads: the requester's payer makes it once.
+pub fn with_builder_token(rpc: &rpc::Rpc, payer: Address, ixs: &[Instruction]) -> rpc::Res<Vec<Instruction>> {
+    let mut all = Vec::with_capacity(ixs.len() + 1);
+    if rpc.account(&builder_token())?.is_none() {
+        all.push(create_builder_token(payer));
+    }
+    all.extend_from_slice(ixs);
+    Ok(all)
+}
+
+/// What a request with these fees escrows, as a requester reads it before signing: each fee, the
+/// builders' share of each ([`request::builder_share`]) and the total; `None` if the total
+/// overflows (the program refuses it).
+#[must_use]
+pub fn request_cost(prover_fee: u64, seat_fee: u64) -> Option<String> {
+    let total = request::escrow_total(prover_fee, seat_fee)?;
+    let (bp, bs) = (request::builder_share(prover_fee), request::builder_share(seat_fee));
+    Some(format!(
+        "escrow {total} DREGG base units: prover fee {prover_fee} + seat fee {seat_fee} + builders' fee {} ({} of the prover fee, {} of the seat fee; {}% of each fee only when that fee is paid); what is not paid returns to the requester at settlement",
+        bp + bs,
+        bp,
+        bs,
+        request::BUILDER_BPS as f64 / 100.0,
+    ))
+}
+
 fn w(a: Address) -> AccountMeta {
     AccountMeta::new(a, false)
 }
@@ -173,6 +233,7 @@ impl Ix {
                 r(dregg_mint()),
                 r(token_2022()),
                 r(SYSTEM),
+                r(builder_token()),
             ],
             d,
         )
@@ -288,10 +349,21 @@ impl Ix {
         self.ix(vec![rs(payer), w(req), w(seat)], d)
     }
 
-    /// The seat fee, when paid, goes to `owner_token`, a token account of the seat's owner.
+    /// The seat fee, when paid, goes to `owner_token`, a token account of the seat's owner; the
+    /// builders' share of each fee paid to [`builder_token`].
     pub fn settle(&self, req: Address, seat: Address, prover_token: Address, requester_token: Address, owner_token: Address) -> Instruction {
         self.ix(
-            vec![w(req), w(self.pdas.escrow(&req)), w(seat), w(prover_token), w(requester_token), w(owner_token), r(dregg_mint()), r(token_2022())],
+            vec![
+                w(req),
+                w(self.pdas.escrow(&req)),
+                w(seat),
+                w(prover_token),
+                w(requester_token),
+                w(owner_token),
+                r(dregg_mint()),
+                r(token_2022()),
+                w(builder_token()),
+            ],
             vec![ix::SETTLE],
         )
     }

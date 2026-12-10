@@ -39,8 +39,13 @@ fn template() -> [u8; 32] {
 
 const PROVER_FEE: u64 = 1_000_000;
 const SEAT_FEE: u64 = 100_000;
-/// What a pool request escrows at creation: the prover fee and the seat fee.
-const ESCROWED: u64 = PROVER_FEE + SEAT_FEE;
+/// The builders' share of each fee (5%, floored), escrowed with it and paid only with it.
+const BUILDER_ON_PROVER: u64 = rq::builder_share(PROVER_FEE);
+const BUILDER_ON_SEAT: u64 = rq::builder_share(SEAT_FEE);
+const _: () = assert!(BUILDER_ON_PROVER == 50_000 && BUILDER_ON_SEAT == 5_000);
+/// What a pool request escrows at creation: the prover fee, the seat fee and the builders' share
+/// of each.
+const ESCROWED: u64 = PROVER_FEE + SEAT_FEE + BUILDER_ON_PROVER + BUILDER_ON_SEAT;
 const DEADLINE_IN: u64 = 2_000;
 const START_UNIX: i64 = 1_796_800_000;
 const CLAIM_WINDOW: u64 = 300;
@@ -86,6 +91,8 @@ struct World {
     seat_owner: Keypair,
     seat: Address,
     seat_token: Address,
+    /// The builders' associated token account, where `Settle` pays their share.
+    builder_token: Address,
     server_id: [u8; 32],
     requester_token: Address,
     prover_token: Address,
@@ -139,6 +146,9 @@ impl World {
         let prover_token = token_acct(&mut svm, &prover.pubkey(), 100_000_000);
         let opener_token = token_acct(&mut svm, &payer.pubkey(), 100_000_000);
         let seat_token = token_acct(&mut svm, &seat_owner.pubkey(), 0);
+        let builder_token = pqtlsn_sol_client::builder_token();
+        let image = token::associated_account(&mint, &pqtlsn_sol_client::builder_owner(), 0);
+        svm.set_account(builder_token, Account { lamports: 10_000_000, data: image, owner: token_2022(), executable: false, rent_epoch: 0 }).unwrap();
         let ix = Ix::new(program);
         let server_id = digest::server_id(&Keccak256, SERVER_NAME, &SPKI).unwrap();
         let seat = ix.pdas.seat(&seat_owner.pubkey(), &GENESIS, &seat_key().public_key(), SEAT_EXPIRY);
@@ -152,6 +162,7 @@ impl World {
             seat_owner,
             seat,
             seat_token,
+            builder_token,
             server_id,
             requester_token,
             prover_token,
@@ -462,6 +473,11 @@ impl World {
         self.balance(&self.seat_token)
     }
 
+    /// The builders' fee paid so far.
+    fn built(&self) -> u64 {
+        self.balance(&self.builder_token)
+    }
+
     fn data(&self, a: &Address) -> Vec<u8> {
         self.svm.get_account(a).map(|a| a.data).unwrap_or_default()
     }
@@ -470,8 +486,15 @@ impl World {
         self.data(req)[rq::STATE]
     }
 
+    /// A token account's amount; 0 for an account that does not exist (a builders' account its
+    /// owner closed).
     fn balance(&self, a: &Address) -> u64 {
-        token::amount(&self.data(a))
+        let d = self.data(a);
+        if d.is_empty() {
+            0
+        } else {
+            token::amount(&d)
+        }
     }
 
     fn lamports(&self, a: &Address) -> u64 {
@@ -557,7 +580,7 @@ fn end_to_end_fulfils_settles_and_measures() {
         // Design row 3: settlement, at once (the seat's release concluded the request), pays exactly
         // the prover fee to the prover and the seat fee to the seat's owner;
         // nothing else moves.
-        let (bp, br, bs) = (w.balance(&w.prover_token), w.balance(&w.requester_token), w.earned());
+        let (bp, br, bs, bb) = (w.balance(&w.prover_token), w.balance(&w.requester_token), w.earned(), w.built());
         w.meter = Meter::default();
         w.settle(req).unwrap();
         let (_, cu_settle, b_settle) = w.meter.total("settle");
@@ -565,6 +588,7 @@ fn end_to_end_fulfils_settles_and_measures() {
         assert_eq!(w.balance(&w.prover_token) - bp, PROVER_FEE);
         assert_eq!(w.balance(&w.requester_token), br);
         assert_eq!(w.earned() - bs, SEAT_FEE);
+        assert_eq!(w.built() - bb, BUILDER_ON_PROVER + BUILDER_ON_SEAT, "the builders' share of both fees paid");
         assert_eq!(w.balance(&w.ix.pdas.escrow(&req)), 0);
         let r = w.requester.insecure_clone();
         // sol-review F8d: a token sent to the escrow after settlement does not strand the request.
@@ -808,11 +832,12 @@ fn records_with_no_http_response_settle_as_no_answer() {
         let d = w.data(&req);
         assert_eq!(d[rq::STATE], rq::NO_ANSWER, "{what}");
         assert_eq!(u32::from_le_bytes(d[rq::RESULT_CODE..rq::RESULT_CODE + 4].try_into().unwrap()), code, "{what}");
-        let (bp, br, e0) = (w.balance(&w.prover_token), w.balance(&w.requester_token), w.earned());
+        let (bp, br, e0, b0) = (w.balance(&w.prover_token), w.balance(&w.requester_token), w.earned(), w.built());
         w.settle_late(req).unwrap();
         assert_eq!(w.balance(&w.prover_token), bp, "{what}: no prover fee");
-        assert_eq!(w.balance(&w.requester_token) - br, PROVER_FEE, "{what}: the prover fee back");
+        assert_eq!(w.balance(&w.requester_token) - br, PROVER_FEE + BUILDER_ON_PROVER, "{what}: the prover fee back, and its share");
         assert_eq!(w.earned() - e0, SEAT_FEE, "{what}: a seat that released is paid");
+        assert_eq!(w.built() - b0, BUILDER_ON_SEAT, "{what}: the builders' share of the seat fee only");
     }
 }
 
@@ -850,9 +875,10 @@ fn every_server_outcome_pays_the_prover() {
         };
         assert_eq!(negative(&d).map(|n| (n.kind, n.query, n.date_unix)), want.map(|k| (k, 0, 1_796_799_600)), "{name}");
         assert_eq!(result(&d, 0), None, "{name}: no result read from an UNANSWERED request");
-        let (bp, br) = (w.balance(&w.prover_token), w.balance(&w.requester_token));
+        let (bp, br, bb) = (w.balance(&w.prover_token), w.balance(&w.requester_token), w.built());
         w.settle_late(req).unwrap();
         assert_eq!((w.balance(&w.prover_token) - bp, w.balance(&w.requester_token) - br), (PROVER_FEE, 0), "{name}");
+        assert_eq!(w.built() - bb, BUILDER_ON_PROVER + BUILDER_ON_SEAT, "{name}");
     }
 }
 
@@ -898,30 +924,35 @@ fn a_lapsed_claim_reopens_the_request_and_a_second_prover_fulfils_it() {
     // Claimed and lapsed past the deadline: expired, every amount back to whoever posted it.
     let req = w.create_request_with(62, &price_query(), 50, 10);
     w.svm.warp_to_slot(w.now().0 + 51);
-    let (bp, br) = (w.balance(&w.prover_token), w.balance(&w.requester_token));
+    let (bp, br, bb) = (w.balance(&w.prover_token), w.balance(&w.requester_token), w.built());
     w.settle(req).unwrap();
     let d = w.data(&req);
     assert_eq!(d[rq::STATE], rq::EXPIRED);
     assert_eq!(d[rq::RESULT_CODE..rq::RESULT_CODE + 4], rq::EXPIRED_UNCOMMITTED.to_le_bytes());
     assert_eq!((w.balance(&w.prover_token) - bp, w.balance(&w.requester_token) - br), (0, ESCROWED));
+    assert_eq!(w.built(), bb, "nobody paid: the builders neither");
 }
 
-/// Design row 3 (D1, D2): fees are the amounts the request names, escrowed at creation, and the
-/// program pins the server from its name and key. No account the requester, the prover or a seat
-/// does not name takes part: there is no treasury, configuration or server account.
+/// Design row 3 (D1, D2): fees are the amounts the request names, and the builders' share of each,
+/// escrowed at creation, and the program pins the server from its name and key. No account the
+/// requester, the prover or a seat does not name takes part but the builders' account the build
+/// fixes: there is no treasury, configuration or server account.
 #[test]
 fn fees_are_the_requests_amounts_and_the_server_id_is_computed() {
     let mut w = World::new();
     let br = w.balance(&w.requester_token);
     let req = w.create_request(15, &price_query());
     let escrow = w.ix.pdas.escrow(&req);
-    assert_eq!(br - w.balance(&w.requester_token), ESCROWED, "the prover fee and a seat fee per seat");
+    assert_eq!(br - w.balance(&w.requester_token), ESCROWED, "the prover fee, the seat fee and the builders' share of each");
     assert_eq!(w.balance(&escrow), ESCROWED, "and nothing more once claimed");
     let d = w.data(&req);
     assert_eq!(d[rq::SERVER_ID..rq::SERVER_ID + 32], digest::server_id(&Keccak256, SERVER_NAME, &SPKI).unwrap());
     assert_eq!(d[rq::SPKI_SHA256..rq::SPKI_SHA256 + 32], SPKI);
     let at = |o: usize| u64::from_le_bytes(d[o..o + 8].try_into().unwrap());
     assert_eq!((at(rq::PROVER_FEE), at(rq::SEAT_FEE)), (PROVER_FEE, SEAT_FEE));
+    assert_eq!((at(rq::BUILDER_ON_PROVER), at(rq::BUILDER_ON_SEAT)), (BUILDER_ON_PROVER, BUILDER_ON_SEAT));
+    let f = pqtlsn_sol_wire::account::fees(&d).unwrap();
+    assert_eq!((f.builder(), f.total()), (BUILDER_ON_PROVER + BUILDER_ON_SEAT, ESCROWED), "what an explorer shows");
     // A statement naming the server under another key (Keccak of the name and another SPKI) is
     // refused at commit.
     let sats = [0x15; 32];
@@ -958,6 +989,8 @@ fn fees_are_the_requests_amounts_and_the_server_id_is_computed() {
         dregg_mint(),
         token_2022(),
         pqtlsn_sol_client::SYSTEM,
+        // The builders' account, which the build fixes (`CreateRequest` and `Settle` take only it).
+        w.builder_token,
     ];
     for ix in &ixs {
         for m in &ix.accounts {
@@ -1541,6 +1574,7 @@ fn consumer_program_asks_by_cpi_and_reads_the_answer_without_cpi() {
                 m(token_2022(), false),
                 m(pqtlsn_sol_client::SYSTEM, false),
                 m(w.program, false),
+                m(w.builder_token, false),
             ],
             data: [vec![1u8], nonce.to_le_bytes().to_vec()].concat(),
         }
@@ -1735,7 +1769,7 @@ fn a_self_proving_request_commits_without_a_claim_and_pays_only_the_seat() {
     }
     let br = w.balance(&w.requester_token);
     let req = w.create_self(100, &price_query()).unwrap();
-    assert_eq!(br - w.balance(&w.requester_token), SEAT_FEE, "the seat fee only");
+    assert_eq!(br - w.balance(&w.requester_token), SEAT_FEE + BUILDER_ON_SEAT, "the seat fee and its builders' share only");
     let d = w.data(&req);
     assert_eq!((d[rq::STATE], d[rq::MODE]), (rq::CLAIMED, rq::MODE_SELF));
     assert_eq!(d[rq::SUBMITTER..rq::SUBMITTER + 32], w.requester.pubkey().to_bytes());
@@ -1755,20 +1789,22 @@ fn a_self_proving_request_commits_without_a_claim_and_pays_only_the_seat() {
     w.release(req, &s, 300).unwrap();
     w.open(req).unwrap();
     assert_eq!(w.state(&req), rq::FULFILLED);
-    let (bp, br) = (w.balance(&w.prover_token), w.balance(&w.requester_token));
+    let (bp, br, bb) = (w.balance(&w.prover_token), w.balance(&w.requester_token), w.built());
     w.settle(req).unwrap();
     assert_eq!(w.balance(&w.prover_token), bp, "no prover fee: the requester is the prover");
     assert_eq!(w.balance(&w.requester_token), br, "nothing back: the seat released");
     assert_eq!(w.earned(), SEAT_FEE);
+    assert_eq!(w.built() - bb, BUILDER_ON_SEAT, "the builders' share of the seat fee");
     // Uncommitted by the deadline: no reopening (nobody else may prove it), every fee back.
     let req = w.create_self(101, &price_query()).unwrap();
     w.svm.warp_to_slot(w.now().0 + CLAIM_WINDOW + 1);
     assert!(w.settle(req).is_err(), "no claim window to lapse: only the deadline ends it");
     w.svm.warp_to_slot(w.now().0 + DEADLINE_IN);
-    let br = w.balance(&w.requester_token);
+    let (br, bb) = (w.balance(&w.requester_token), w.built());
     w.settle(req).unwrap();
     assert_eq!(w.data(&req)[rq::RESULT_CODE..rq::RESULT_CODE + 4], rq::EXPIRED_UNCOMMITTED.to_le_bytes());
-    assert_eq!(w.balance(&w.requester_token) - br, SEAT_FEE);
+    assert_eq!(w.balance(&w.requester_token) - br, SEAT_FEE + BUILDER_ON_SEAT);
+    assert_eq!(w.built(), bb, "expired: the builders are paid nothing");
 }
 
 /// Design row 6: a pool request stores the template's bytes, and the program recomputes the digest
@@ -2149,7 +2185,7 @@ fn the_request_policy_is_fixed_at_creation_and_checked_at_commit() {
     let d = w.data(&req);
     assert_eq!(d[rq::STATE], rq::EXPIRED);
     assert_eq!(d[rq::RESULT_CODE..rq::RESULT_CODE + 4], rq::EXPIRED_FACT_UNPOSTED.to_le_bytes(), "not the seat's silence");
-    assert_eq!((w.balance(&w.prover_token) - bp, w.balance(&w.requester_token) - br), (0, PROVER_FEE + SEAT_FEE));
+    assert_eq!((w.balance(&w.prover_token) - bp, w.balance(&w.requester_token) - br), (0, ESCROWED));
 }
 
 /// A FACT request concludes only on the value its submitter posted (selective-disclosure study
@@ -2234,6 +2270,11 @@ fn a_fact_concludes_only_on_the_value_the_submitter_posted() {
     assert!(release(&mut w, &good, 521).is_err(), "a second release by the seat");
     assert!(w.release(req, &s, 530).is_err(), "the secret release stays shut");
     println!("fact release: {cu} CU");
+    // A fact is an outcome like any: the prover, the seat and the builders' share of both.
+    let (bp, br, bs, bb) = (w.balance(&w.prover_token), w.balance(&w.requester_token), w.earned(), w.built());
+    w.settle(req).unwrap();
+    let paid = (w.balance(&w.prover_token) - bp, w.balance(&w.requester_token) - br, w.earned() - bs, w.built() - bb);
+    assert_eq!(paid, (PROVER_FEE, 0, SEAT_FEE, BUILDER_ON_PROVER + BUILDER_ON_SEAT));
 }
 
 /// C12, a fact bound to its subject (design v4 §3.4): a policy with the subject flag needs exactly
@@ -2407,11 +2448,12 @@ fn a_released_request_nobody_opens_settles_after_the_open_grace() {
     let e = w.settle(req).unwrap_err();
     assert!(e.contains("Custom(13)"), "inside the open grace: {e}");
     w.svm.warp_to_slot(end + 1);
-    let (bp, br, bs) = (w.balance(&w.prover_token), w.balance(&w.requester_token), w.earned());
+    let (bp, br, bs, bb) = (w.balance(&w.prover_token), w.balance(&w.requester_token), w.earned(), w.built());
     w.settle(req).unwrap();
     assert_eq!(w.balance(&w.prover_token), bp, "no outcome: no prover fee");
-    assert_eq!(w.balance(&w.requester_token) - br, PROVER_FEE, "the prover fee back to the requester");
+    assert_eq!(w.balance(&w.requester_token) - br, PROVER_FEE + BUILDER_ON_PROVER, "the prover fee back to the requester, and its share");
     assert_eq!(w.earned() - bs, SEAT_FEE, "the seat released: paid");
+    assert_eq!(w.built() - bb, BUILDER_ON_SEAT, "the builders' share of the seat fee");
     let d = w.data(&req);
     assert_eq!((d[rq::STATE], d[rq::SETTLED]), (rq::RELEASED, 1), "settled unopened");
     let e = w.send("open", &[w.ix.open(w.payer.pubkey(), req, w.buffer_of(req), OPEN_BUDGET)], &[]).unwrap_err();
@@ -2636,4 +2678,268 @@ fn a_key_is_not_expired_at_slot_zero_where_it_would_stay_live() {
     at(&mut w, 1);
     w.send("expire_seat", &[w.ix.expire_seat(owner.pubkey(), w.seat)], &[&owner]).unwrap();
     assert_eq!(expiry(&w), 0, "dead from slot 1, the slot it was expired");
+}
+
+// ---------------------------------------------------------------------------------------------
+// The builders' fee: 5% of each fee actually paid, escrowed at creation, stored in the request.
+
+/// A pool request with these fees, claimed by the world's prover.
+fn create_with_fees(w: &mut World, nonce: u64, prover_fee: u64, seat_fee: u64) -> Result<Address, String> {
+    let (q, tpl) = (price_query().encode(), template_bytes());
+    let terms = pqtlsn_sol_wire::ix::CreateRequest { prover_fee, seat_fee, ..w.pool_terms(nonce, &q, &tpl, DEADLINE_IN, CLAIM_WINDOW) };
+    let req = w.create(&terms)?;
+    let p = w.prover.insecure_clone();
+    w.send("claim", &[w.ix.claim(p.pubkey(), req)], &[&p])?;
+    Ok(req)
+}
+
+/// A self request (the requester proves it) with this seat fee.
+fn create_self_with_fee(w: &mut World, nonce: u64, seat_fee: u64) -> Result<Address, String> {
+    let q = price_query().encode();
+    let terms = pqtlsn_sol_wire::ix::CreateRequest {
+        prover_fee: 0,
+        seat_fee,
+        claim_window: 0,
+        mode: rq::MODE_SELF,
+        template_bytes: &[],
+        ..w.pool_terms(nonce, &q, &[], DEADLINE_IN, 0)
+    };
+    w.create(&terms)
+}
+
+/// How a request ends in [`conclude`].
+#[derive(Clone, Copy, Debug)]
+enum End {
+    /// The seat releases and the response answers the query: FULFILLED.
+    Fulfilled,
+    /// The response does not answer it (no such member): UNANSWERED.
+    Unanswered,
+    /// A fatal alert, no HTTP response: NO_ANSWER.
+    NoAnswer,
+    /// Nothing sealed by the deadline: EXPIRED_UNCOMMITTED.
+    Uncommitted,
+    /// Sealed, never released: EXPIRED_SEAT_SILENT.
+    SeatSilent,
+}
+
+/// Run `req` (submitted by `submitter`) to `end`, the seat signing with `leaf`, and settle it.
+fn conclude(w: &mut World, req: Address, submitter: &Keypair, end: End, leaf: u32) {
+    if let End::Uncommitted = end {
+        w.svm.warp_to_slot(w.now().0 + DEADLINE_IN + 1);
+        w.settle(req).unwrap();
+        return;
+    }
+    let sats = [leaf as u8 ^ 0x2b; 32];
+    let records = match end {
+        End::NoAnswer => vec![canned::seal(&sats, 0, &[2, 40], 21, 0)],
+        End::Unanswered => canned::records(&canned::Spec::new(&http("{\"data\":{\"cost\":1}}")), &sats),
+        _ => canned::records(&canned::Spec::new(&http("{\"data\":{\"price\":5}}")), &sats),
+    };
+    let mut ctx = w.context(req);
+    ctx.submitter = submitter.pubkey().to_bytes();
+    let s = canned::session(&ctx, sats, [leaf as u8; 32], records);
+    w.commit_by(req, &s, submitter).unwrap();
+    if !matches!(end, End::SeatSilent) {
+        w.release(req, &s, leaf).unwrap();
+        w.open(req).unwrap();
+    }
+    w.settle_late(req).unwrap();
+}
+
+/// Every party's DREGG: prover, seat owner, builders, requester.
+fn purses(w: &World) -> [u64; 4] {
+    [w.balance(&w.prover_token), w.earned(), w.built(), w.balance(&w.requester_token)]
+}
+
+fn gained(before: [u64; 4], after: [u64; 4]) -> [u64; 4] {
+    core::array::from_fn(|i| after[i] - before[i])
+}
+
+/// The table: each outcome pays the prover, the seat's owner, the builders and the requester
+/// exactly, the builders only their share of each fee that is paid to its worker; the escrow ends
+/// empty.
+#[test]
+fn each_outcome_pays_the_builders_their_share_of_the_fees_paid_and_nothing_else() {
+    let mut w = World::new();
+    let (pf, sf, bp, bs) = (PROVER_FEE, SEAT_FEE, BUILDER_ON_PROVER, BUILDER_ON_SEAT);
+    let prover = w.prover.insecure_clone();
+    let requester = w.requester.insecure_clone();
+    let pool: [(End, [u64; 4]); 5] = [
+        (End::Fulfilled, [pf, sf, bp + bs, 0]),
+        (End::Unanswered, [pf, sf, bp + bs, 0]),
+        (End::NoAnswer, [0, sf, bs, pf + bp]),
+        (End::Uncommitted, [0, 0, 0, ESCROWED]),
+        (End::SeatSilent, [0, 0, 0, ESCROWED]),
+    ];
+    for (i, (end, want)) in pool.into_iter().enumerate() {
+        let req = create_with_fees(&mut w, 900 + i as u64, PROVER_FEE, SEAT_FEE).unwrap();
+        let before = purses(&w);
+        conclude(&mut w, req, &prover, end, 900 + i as u32);
+        assert_eq!(gained(before, purses(&w)), want, "pool, {end:?}");
+        assert_eq!(w.balance(&w.ix.pdas.escrow(&req)), 0, "pool, {end:?}: nothing left in escrow");
+    }
+    // A self request: no prover fee, a seat fee and its share; and with a zero seat fee nothing at
+    // all is escrowed or paid.
+    for (nonce, seat_fee, end, want) in [
+        (910u64, SEAT_FEE, End::Fulfilled, [0, sf, bs, 0]),
+        (911, SEAT_FEE, End::NoAnswer, [0, sf, bs, 0]),
+        (912, SEAT_FEE, End::Uncommitted, [0, 0, 0, sf + bs]),
+        (913, 0, End::Fulfilled, [0, 0, 0, 0]),
+        (914, 19, End::Fulfilled, [0, 19, 0, 0]),
+    ] {
+        let br = w.balance(&w.requester_token);
+        let req = create_self_with_fee(&mut w, nonce, seat_fee).unwrap();
+        assert_eq!(br - w.balance(&w.requester_token), seat_fee + rq::builder_share(seat_fee), "self {nonce}: escrowed");
+        let before = purses(&w);
+        conclude(&mut w, req, &requester, end, nonce as u32);
+        assert_eq!(gained(before, purses(&w)), want, "self {nonce}, {end:?}");
+        assert_eq!(w.balance(&w.ix.pdas.escrow(&req)), 0);
+    }
+}
+
+/// The builders' account is the derived associated token account and nothing else: `CreateRequest`
+/// and `Settle` refuse another (even one of the builders' wallet), and `CreateRequest` refuses to
+/// fund a request against one that does not exist or would refuse a plain transfer.
+#[test]
+fn only_the_builders_associated_account_is_taken_and_a_request_is_never_funded_against_a_missing_one() {
+    let mut w = World::new();
+    let (q, tpl) = (price_query().encode(), template_bytes());
+    let terms = w.pool_terms(920, &q, &tpl, DEADLINE_IN, CLAIM_WINDOW);
+    let r = w.requester.insecure_clone();
+    let br = w.balance(&w.requester_token);
+    // Another token account of the builders' wallet, at another address.
+    let decoy = Address::new_unique();
+    let image = token::associated_account(&dregg_mint(), &pqtlsn_sol_client::builder_owner(), 0);
+    w.svm.set_account(decoy, Account { lamports: 10_000_000, data: image.clone(), owner: token_2022(), executable: false, rent_epoch: 0 }).unwrap();
+    let mut ix = w.ix.create_request(w.payer.pubkey(), r.pubkey(), w.requester_token, w.seat, &terms);
+    ix.accounts.last_mut().unwrap().pubkey = decoy;
+    let e = w.send("create_request", &[ix], &[&r]).unwrap_err();
+    assert!(e.contains("Custom(29)"), "another account than the derived one: {e}");
+    let builders = w.builder_token;
+    let saved = w.svm.get_account(&builders).unwrap();
+    // A builders' account that requires a memo on incoming transfers (MemoTransfer, 8), or does not
+    // exist: nothing is funded.
+    let mut memo = image.clone();
+    memo.extend([8, 0, 1, 0, 1]);
+    for (what, acct) in [
+        ("a memo required", Account { data: memo, ..saved.clone() }),
+        (
+            "frozen",
+            Account {
+                data: {
+                    let mut d = image.clone();
+                    d[108] = 2;
+                    d
+                },
+                ..saved.clone()
+            },
+        ),
+        ("missing", Account::default()),
+    ] {
+        w.svm.set_account(builders, acct).unwrap();
+        let e = w.create(&terms).unwrap_err();
+        assert!(e.contains("Custom(29)"), "{what}: {e}");
+    }
+    assert_eq!(w.balance(&w.requester_token), br, "nothing moved");
+    w.svm.set_account(builders, saved).unwrap();
+    let req = w.create(&terms).unwrap();
+    // `Settle` names the derived account too.
+    let mut ix = w.ix.settle(req, w.seat, w.prover_token, w.requester_token, w.seat_token);
+    w.svm.warp_to_slot(w.now().0 + DEADLINE_IN + 1);
+    ix.accounts.last_mut().unwrap().pubkey = decoy;
+    let e = w.send("settle", &[ix], &[]).unwrap_err();
+    assert!(e.contains("Custom(29)"), "settle with another account: {e}");
+    w.settle(req).unwrap();
+}
+
+/// A builders' account closed or changed by its owner after a request was funded does not strand
+/// the request: `Settle` pays every worker and returns the builders' share to the requester.
+#[test]
+fn a_builders_account_gone_after_funding_never_strands_a_settlement() {
+    let mut w = World::new();
+    let prover = w.prover.insecure_clone();
+    let builders = w.builder_token;
+    let saved = w.svm.get_account(&builders).unwrap();
+    let mut memo = saved.data.clone();
+    memo.extend([8, 0, 1, 0, 1]);
+    for (i, gone) in [Account::default(), Account { data: memo, ..saved.clone() }].into_iter().enumerate() {
+        let req = create_with_fees(&mut w, 930 + i as u64, PROVER_FEE, SEAT_FEE).unwrap();
+        w.svm.set_account(builders, gone).unwrap();
+        let before = purses(&w);
+        conclude(&mut w, req, &prover, End::Fulfilled, 930 + i as u32);
+        let after = purses(&w);
+        assert_eq!(
+            [after[0] - before[0], after[1] - before[1], after[3] - before[3]],
+            [PROVER_FEE, SEAT_FEE, BUILDER_ON_PROVER + BUILDER_ON_SEAT],
+            "case {i}"
+        );
+        assert_eq!(w.data(&req)[rq::SETTLED], 1);
+        assert_eq!(w.balance(&w.ix.pdas.escrow(&req)), 0);
+        w.svm.set_account(builders, saved.clone()).unwrap();
+    }
+}
+
+/// `Settle` pays the builders' share the request stored when it was funded, not what the program
+/// computes now: a request funded under another rate (written here into the account and its
+/// escrow, as a request funded before an upgrade would hold them) pays that.
+#[test]
+fn settle_pays_the_share_stored_at_funding_not_the_current_rate() {
+    let mut w = World::new();
+    let prover = w.prover.insecure_clone();
+    for (i, (on_prover, on_seat)) in [(12_345u64, 0u64), (2 * BUILDER_ON_PROVER, 3 * BUILDER_ON_SEAT), (0, 0)].into_iter().enumerate() {
+        let req = create_with_fees(&mut w, 940 + i as u64, PROVER_FEE, SEAT_FEE).unwrap();
+        let mut a = w.svm.get_account(&req).unwrap();
+        a.data[rq::BUILDER_ON_PROVER..rq::BUILDER_ON_PROVER + 8].copy_from_slice(&on_prover.to_le_bytes());
+        a.data[rq::BUILDER_ON_SEAT..rq::BUILDER_ON_SEAT + 8].copy_from_slice(&on_seat.to_le_bytes());
+        w.svm.set_account(req, a).unwrap();
+        let escrow = w.ix.pdas.escrow(&req);
+        let mut e = w.svm.get_account(&escrow).unwrap();
+        e.data[64..72].copy_from_slice(&(PROVER_FEE + SEAT_FEE + on_prover + on_seat).to_le_bytes());
+        w.svm.set_account(escrow, e).unwrap();
+        let before = purses(&w);
+        conclude(&mut w, req, &prover, End::Fulfilled, 940 + i as u32);
+        assert_eq!(gained(before, purses(&w)), [PROVER_FEE, SEAT_FEE, on_prover + on_seat, 0], "stored ({on_prover}, {on_seat})");
+        assert_eq!(w.balance(&escrow), 0);
+    }
+}
+
+/// For random fees and outcomes, everything escrowed is paid out: the prover's, the seat's, the
+/// builders' and the requester's parts sum to the escrow, each part is what the table says, and
+/// the builders' share is floored per fee.
+#[test]
+fn every_unit_escrowed_is_paid_out_for_random_fees() {
+    let mut w = World::new();
+    let mut a = w.svm.get_account(&w.requester_token).unwrap();
+    a.data[64..72].copy_from_slice(&(1u64 << 62).to_le_bytes());
+    w.svm.set_account(w.requester_token, a).unwrap();
+    let prover = w.prover.insecure_clone();
+    let mut x = 0x2545_f491_4f6c_dd1du64;
+    let mut next = || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x
+    };
+    let edges = [0u64, 1, 19, 20, 21, 39, 40, 999, 1_000_001, 1 << 50];
+    for i in 0..15u64 {
+        let pick = |r: u64| if r.is_multiple_of(3) { edges[(r / 3 % edges.len() as u64) as usize] } else { r % (1 << (r % 52)) };
+        let (pf, sf) = (pick(next()), pick(next()));
+        let end = [End::Fulfilled, End::NoAnswer, End::Uncommitted, End::Unanswered][(i % 4) as usize];
+        let total = rq::escrow_total(pf, sf).unwrap();
+        let req = create_with_fees(&mut w, 950 + i, pf, sf).unwrap();
+        let escrow = w.ix.pdas.escrow(&req);
+        assert_eq!(w.balance(&escrow), total, "fees ({pf}, {sf})");
+        let before = purses(&w);
+        conclude(&mut w, req, &prover, end, 950 + i as u32);
+        let got = gained(before, purses(&w));
+        let (bp, bs) = (pf * 500 / 10_000, sf * 500 / 10_000);
+        let want = match end {
+            End::Fulfilled | End::Unanswered => [pf, sf, bp + bs, 0],
+            End::NoAnswer => [0, sf, bs, pf + bp],
+            _ => [0, 0, 0, total],
+        };
+        assert_eq!(got, want, "fees ({pf}, {sf}), {end:?}");
+        assert_eq!(got.iter().sum::<u64>(), total, "fees ({pf}, {sf}), {end:?}: all of it");
+        assert_eq!(w.balance(&escrow), 0);
+    }
 }

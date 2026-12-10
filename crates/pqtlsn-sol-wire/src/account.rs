@@ -112,11 +112,14 @@ pub mod seat {
 /// template's bytes ([`request::template_bytes`]); a consumer reads [`request::STATE`] and the
 /// result.
 ///
-/// The escrow holds [`request::PROVER_FEE`] plus [`request::SEAT_FEE`]. No amount moves from one
-/// party to another unless the outcome can be reached only by that party deviating; every other
-/// outcome returns each amount to whoever posted it (see the states below).
+/// The escrow holds [`request::PROVER_FEE`] plus [`request::SEAT_FEE`], and the builders' share of
+/// each ([`request::BUILDER_ON_PROVER`], [`request::BUILDER_ON_SEAT`]: [`request::BUILDER_BPS`] of
+/// the fee, floored), each share paid to the builders only with the fee it is a share of
+/// ([`fees`]). No amount moves from one party to another unless the outcome can be reached only by
+/// that party deviating; every other outcome returns each amount to whoever posted it (see the
+/// states below).
 pub mod request {
-    pub const MAGIC: [u8; 8] = *b"PQSLREQ9";
+    pub const MAGIC: [u8; 8] = *b"PQSLREQA";
 
     /// Mode B: any prover may claim the request ([`PROVER`] zero), or only the one it names.
     /// The request's shape is [`SHAPE_JOINT`]: a pool prover is a stranger, and a tail would let
@@ -321,7 +324,44 @@ pub mod request {
     pub const PAD_COMMIT: usize = 772; // 32
     pub const URL: usize = 804; // up to MAX_URL
     pub const MAX_URL: usize = 180;
-    pub const HEAD_LEN: usize = 984;
+    /// DREGG base units paid to the builders ([`BUILDER_OWNER_MAINNET`]) when [`PROVER_FEE`] is
+    /// paid to the prover: [`builder_share`] of it, computed and escrowed at `CreateRequest` and
+    /// read from here at `Settle`, so a later program never changes what a funded request pays.
+    pub const BUILDER_ON_PROVER: usize = 984; // u64
+    /// The same for [`SEAT_FEE`], paid when the seat's owner is paid.
+    pub const BUILDER_ON_SEAT: usize = 992; // u64
+    pub const HEAD_LEN: usize = 1000;
+
+    /// The builders' fee, in basis points of each fee actually paid to a worker (the prover fee
+    /// when the prover is paid, the seat fee when the seat's owner is paid): 5%. A constant of the
+    /// program, not a setting; a request stores the amounts it was funded with
+    /// ([`BUILDER_ON_PROVER`], [`BUILDER_ON_SEAT`]).
+    pub const BUILDER_BPS: u64 = 500;
+    /// The wallet whose associated Token-2022 account for the pinned mint receives the builders'
+    /// fee in the mainnet build. A build sets another with `SOL_PQTLSN_BUILDER` (devnet and local
+    /// builds set the deployer's; a fork sets its own).
+    pub const BUILDER_OWNER_MAINNET: &str = "J2pW9PQdkJTy2PTzdFUnYFHgbT8btCaY7ZqYHpMFJF5G";
+
+    /// The builders' share of a fee of `fee` base units: [`BUILDER_BPS`] of it, floored (a fee
+    /// below 20 base units has none). Never overflows: the share is at most `fee / 20`.
+    #[must_use]
+    pub const fn builder_share(fee: u64) -> u64 {
+        (fee as u128 * BUILDER_BPS as u128 / 10_000) as u64
+    }
+
+    /// What `CreateRequest` escrows for these fees: both fees and both builders' shares; `None`
+    /// on overflow (the program refuses the request).
+    #[must_use]
+    pub const fn escrow_total(prover_fee: u64, seat_fee: u64) -> Option<u64> {
+        let fees = match prover_fee.checked_add(seat_fee) {
+            Some(f) => f,
+            None => return None,
+        };
+        match fees.checked_add(builder_share(prover_fee)) {
+            Some(f) => f.checked_add(builder_share(seat_fee)),
+            None => None,
+        }
+    }
     pub const FACT_POLICY_LEN: usize = 34;
 
     /// [`REQUEST_SHAPE`]: one request record made inside the computation (statement `split` 0).
@@ -413,6 +453,46 @@ pub mod request {
         }
         data.get(data.len() - n..)
     }
+}
+
+/// A request's fees as funded at `CreateRequest`: what a requester, an explorer or a consumer shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Fees {
+    pub prover: u64,
+    pub seat: u64,
+    /// The builders' share of [`Fees::prover`], paid only with it.
+    pub builder_on_prover: u64,
+    /// The builders' share of [`Fees::seat`], paid only with it.
+    pub builder_on_seat: u64,
+}
+
+impl Fees {
+    /// Everything the escrow was funded with.
+    #[must_use]
+    pub const fn total(&self) -> u64 {
+        // The program refused a request whose sum overflows.
+        self.prover.saturating_add(self.seat).saturating_add(self.builder_on_prover).saturating_add(self.builder_on_seat)
+    }
+    /// The builders' most: what they are paid if both workers are.
+    #[must_use]
+    pub const fn builder(&self) -> u64 {
+        self.builder_on_prover.saturating_add(self.builder_on_seat)
+    }
+}
+
+/// The fees of a request account in any state; `None` for a malformed account.
+#[must_use]
+pub fn fees(data: &[u8]) -> Option<Fees> {
+    use request::*;
+    if data.get(..8)? != MAGIC || data.len() < HEAD_LEN {
+        return None;
+    }
+    Some(Fees {
+        prover: u64_at(data, PROVER_FEE)?,
+        seat: u64_at(data, SEAT_FEE)?,
+        builder_on_prover: u64_at(data, BUILDER_ON_PROVER)?,
+        builder_on_seat: u64_at(data, BUILDER_ON_SEAT)?,
+    })
 }
 
 /// What a consumer program reads from a request account it was handed, after checking the owner is
@@ -602,5 +682,44 @@ mod tests {
             assert_eq!(negative(&concluded(UNANSWERED, code, 1_700_000_000)), None, "code {code}");
         }
         assert!(result(&concluded(FULFILLED, 0, 1), 0).is_some());
+    }
+
+    /// Floored per fee, never more than 5%, never overflowing, and the total is the sum exactly.
+    #[test]
+    fn the_builders_share_is_five_percent_floored_and_the_total_never_overflows() {
+        use super::request::*;
+        assert_eq!(BUILDER_BPS, 500);
+        for (fee, share) in [(0, 0), (1, 0), (19, 0), (20, 1), (39, 1), (40, 2), (1_000_000, 50_000), (100_000, 5_000), (u64::MAX, u64::MAX / 20)] {
+            assert_eq!(builder_share(fee), share, "fee {fee}");
+        }
+        assert_eq!(escrow_total(1_000_000, 100_000), Some(1_155_000));
+        assert_eq!(escrow_total(u64::MAX, 0), None);
+        assert_eq!(escrow_total(u64::MAX / 2, u64::MAX / 2), None);
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        for _ in 0..10_000 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let (p, s) = (x >> (x % 64), x.rotate_left(17) >> (x % 61));
+            let share = builder_share(p);
+            assert!(u128::from(share) * 10_000 <= u128::from(p) * 500 && u128::from(p) * 500 < (u128::from(share) + 1) * 10_000);
+            let want = u128::from(p) + u128::from(s) + u128::from(builder_share(p)) + u128::from(builder_share(s));
+            assert_eq!(escrow_total(p, s).map(u128::from), (want <= u128::from(u64::MAX)).then_some(want));
+        }
+    }
+
+    #[test]
+    fn the_fees_read_back_as_stored() {
+        use super::request::*;
+        let mut d = [0u8; HEAD_LEN];
+        d[..8].copy_from_slice(&MAGIC);
+        for (at, v) in [(PROVER_FEE, 7u64), (SEAT_FEE, 8), (BUILDER_ON_PROVER, 9), (BUILDER_ON_SEAT, 10)] {
+            d[at..at + 8].copy_from_slice(&v.to_le_bytes());
+        }
+        let f = super::fees(&d).unwrap();
+        assert_eq!((f.prover, f.seat, f.builder_on_prover, f.builder_on_seat, f.total(), f.builder()), (7, 8, 9, 10, 34, 19));
+        assert_eq!(super::fees(&d[..HEAD_LEN - 1]), None);
+        d[7] ^= 1;
+        assert_eq!(super::fees(&d), None);
     }
 }

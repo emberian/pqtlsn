@@ -293,7 +293,7 @@ fn create_request(a: &ProveArgs, client: &SolClient, url: &HttpsUrl) -> Result<S
     }
     let seat = a.seat.as_deref().ok_or("--seat (or --request)")?;
     let pointer = a.pointer.as_deref().ok_or("--pointer (or --request)")?;
-    let token = a.token.as_deref().ok_or("--token: the requester's DREGG token account, which escrows the seat fee")?;
+    let token = a.token.as_deref().ok_or("--token: the requester's DREGG token account, which escrows the seat fee and the builders' 5% of it")?;
     let spki = match &a.spki {
         Some(s) => s.clone(),
         None => {
@@ -338,6 +338,10 @@ fn create_request(a: &ProveArgs, client: &SolClient, url: &HttpsUrl) -> Result<S
         }
     }
     let out = client.run("create-request", &args)?;
+    // What the request escrows (the fees and the builders' share), as `pqtlsn-sol` printed it.
+    for l in out.lines().filter(|l| l.starts_with("escrow ")) {
+        eprintln!("pqtlsn prove: {l}");
+    }
     out.lines()
         .find_map(|l| l.strip_prefix("request ").and_then(|r| r.split_whitespace().next()))
         .map(str::to_string)

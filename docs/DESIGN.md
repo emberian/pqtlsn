@@ -79,7 +79,7 @@ seat list, its own server-key pins and its own k (FEEDS.md).
 
 | # | Who | What | State after |
 |---|---|---|---|
-| 1 | requester | `CreateRequest` (tag 30) carries: the server name and the SHA-256 of its key (the program computes `server_id`); the template digest (bytes required in pool mode); URL; one to eight queries; the policy (§7); prover fee; seat fee; deadline; claim window; the named prover (pool, optional); the seat. The requester escrows `prover_fee + seat_fee`. | A: CLAIMED; B: OPEN |
+| 1 | requester | `CreateRequest` (tag 30) carries: the server name and the SHA-256 of its key (the program computes `server_id`); the template digest (bytes required in pool mode); URL; one to eight queries; the policy (§7); prover fee; seat fee; deadline; claim window; the named prover (pool, optional); the seat. The requester escrows `prover_fee + seat_fee` and the builders' 5% of each (§6); the builders' associated token account must exist. | A: CLAIMED; B: OPEN |
 | 2 | prover (B) | `Claim` (tag 7) | CLAIMED |
 | 3 | prover ↔ seat | Links use ML-KEM-1024 and ML-DSA-87. The seat refuses unless the request is CLAIMED and before its deadline, its policy is one the seat implements, the request's seat holds this seat's key and owner, and the seat fee is at least the seat's own minimum. | |
 | 4 | prover + seat | Joint key generation and decapsulation, then the handshake. The seat checks the certificate chain against the pin, plus CertificateVerify and Finished. The application stage gives the seat `SATS_0 ⊕ pad`, and both parties `sats_commit` and `pad_commit`. One request record is encrypted inside the computation, after the seat checks the request against the account's template. | |
@@ -188,22 +188,38 @@ Fees are in DREGG (Token-2022); SOL pays transaction fees and rent. The requeste
 mode A) and an absolute seat fee. There is no configuration account, admin, treasury or burn, and every account's rent
 returns to whoever paid it.
 
+**The builders' fee.** On top of the two fees the requester escrows the builders' share of each: `BUILDER_BPS` = 500
+basis points (5%), floored per fee (`request::builder_share`; a fee under 20 base units has none). `CreateRequest` stores
+both amounts in the request (`BUILDER_ON_PROVER`, `BUILDER_ON_SEAT`) and `Settle` pays what is stored, so a later program
+cannot change what a funded request pays. Each share goes to the builders only with the fee it is a share of, when that
+fee goes to its worker; otherwise it goes back to the requester with the fee. Nothing is charged where nobody is paid, so
+the rule below holds for the builders too. The receiving account is the associated Token-2022 account, for the pinned
+mint, of a wallet fixed at build time (`SOL_PQTLSN_BUILDER`; mainnet default `J2pW9PQdkJTy2PTzdFUnYFHgbT8btCaY7ZqYHpMFJF5G`,
+ember's); `CreateRequest` and `Settle` derive it and refuse any other account. `CreateRequest` refuses to fund a request
+while that account does not exist or would refuse a plain transfer (clients create it with the associated token
+program's `CreateIdempotent`: 170 bytes, 767,350 lamports at mainnet's rent of 2026-12-09, once per cluster); if it is closed or changed after funding, `Settle` returns
+the share to the requester instead, so it can never hold a settlement up. Creating it in `Settle` instead was rejected:
+`Settle` is permissionless and has no one to pay the rent, and a created account can still be changed to refuse a
+transfer. The fee is the builders' own, not a treasury; the rate is a program constant and the wallet a build setting,
+and the program is upgradeable on the clusters it is deployed to, so the upgrade authority can change both for requests
+funded after an upgrade.
+
 The seat refuses a request whose seat fee is below its own minimum (`"min_seat_fee"` in the daemon's `"chain"` block,
 `--sol-seat-min-fee` in process; default 0), at its hello, before any work.
 
 The rule: no escrowed amount moves from one party to another unless only that party's deviation reaches the outcome.
 
-| Outcome | Prover fee | Seat fee |
-|---|---|---|
-| FULFILLED, UNANSWERED | prover | the seat, if its release landed |
-| NO_ANSWER | requester | the seat, if its release landed |
-| RELEASED, never opened, after `OPEN_GRACE` | requester | the seat |
-| pool claim lapsed, nothing sealed | — (the request reopens) | — |
-| EXPIRED | requester | requester |
+| Outcome | Prover fee | Seat fee | Builders' fee |
+|---|---|---|---|
+| FULFILLED, UNANSWERED | prover | the seat, if its release landed | 5% of each fee paid |
+| NO_ANSWER | requester | the seat, if its release landed | 5% of the seat fee; the rest to the requester |
+| RELEASED, never opened, after `OPEN_GRACE` | requester | the seat | 5% of the seat fee; the rest to the requester |
+| pool claim lapsed, nothing sealed | — (the request reopens) | — | — |
+| EXPIRED | requester | requester | none: all to the requester |
 
 At 2026-12-09 prices (SOL $61.13, DREGG $0.0007032, mainnet rent 2,575 lamports a byte), a self-proving request at
 330 bytes costs:
-- the 300-DREGG seat fee ($0.21);
+- the 300-DREGG seat fee ($0.21) and the builders' 15 DREGG on it ($0.011);
 - 9 transactions ($0.003);
 - a float of about 0.0091 SOL ($0.56), returned at close.
 

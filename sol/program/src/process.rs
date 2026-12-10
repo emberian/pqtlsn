@@ -74,6 +74,11 @@ pub mod err {
     /// A seat created with, or rotating to, a Jorts key the program accepted before
     /// (`account::key`): its spent leaves would sign again.
     pub const KEY_USED: u32 = 28;
+    /// The builders' account is not the associated token account of the build's builders
+    /// (`chain::BUILDER_OWNER`) for the pinned mint; or, at `CreateRequest`, it does not exist or
+    /// does not take a plain transfer (`chain::builder_account_takes`), so nothing is funded
+    /// against it.
+    pub const BUILDER: u32 = 29;
 }
 
 fn e(code: u32) -> ProgramError {
@@ -375,10 +380,14 @@ fn request_signer_parts(r: &[u8]) -> Result<([u8; 32], [u8; 8], [u8; 1]), Progra
 }
 
 fn create_request(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
-    let [payer, requester, req, escrow, seat, requester_token, mint, token, _system] = a else {
+    let [payer, requester, req, escrow, seat, requester_token, mint, token, _system, builder_token] = a else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
     signer(requester)?;
+    // The builders' account must take the share `Settle` pays it before anything is funded.
+    if !chain::is_builder_address(builder_token) || !chain::builder_account_takes(builder_token)? {
+        return Err(e(err::BUILDER));
+    }
     check(seat, id, st::LEN, &st::MAGIC)?;
     let c = ix::CreateRequest::parse(d).ok_or(BAD)?;
     let n_queries = c.query.len() / rq::QUERY_SIZE;
@@ -432,7 +441,9 @@ fn create_request(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResul
         return Err(e(err::DEADLINE));
     }
     count(&mut seat.try_borrow_mut()?, st::OPEN_REQUESTS, true)?;
-    let escrowed = c.seat_fee.checked_add(c.prover_fee).ok_or(ProgramError::ArithmeticOverflow)?;
+    // Both fees and the builders' share of each, as this program computes them now; the shares are
+    // stored, and `Settle` pays what is stored.
+    let escrowed = rq::escrow_total(c.prover_fee, c.seat_fee).ok_or(ProgramError::ArithmeticOverflow)?;
     let dec = chain::dregg_decimals(mint)?;
     let nonce = c.nonce.to_le_bytes();
     let len = tail::len(n_queries) + c.template_bytes.len();
@@ -458,6 +469,8 @@ fn create_request(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResul
     wr(&mut r, rq::DEADLINE_SLOT, &c.deadline_slot.to_le_bytes())?;
     wr(&mut r, rq::PROVER_FEE, &c.prover_fee.to_le_bytes())?;
     wr(&mut r, rq::SEAT_FEE, &c.seat_fee.to_le_bytes())?;
+    wr(&mut r, rq::BUILDER_ON_PROVER, &rq::builder_share(c.prover_fee).to_le_bytes())?;
+    wr(&mut r, rq::BUILDER_ON_SEAT, &rq::builder_share(c.seat_fee).to_le_bytes())?;
     wr(&mut r, rq::PROVER, &c.prover)?;
     if c.mode == rq::MODE_SELF {
         // Claimed by its creator now: the commitment window is the time to the deadline.
@@ -925,6 +938,13 @@ fn conclude(r: &mut [u8], outcome: Outcome, slot: u64) -> ProgramResult {
 /// | [`rq::EXPIRED_SEAT_SILENT`], [`rq::EXPIRED_FACT_UNPOSTED`] | requester | requester |
 /// | [`rq::EXPIRED_UNCOMMITTED`] | requester | requester |
 ///
+/// Each fee's builders' share ([`rq::BUILDER_ON_PROVER`], [`rq::BUILDER_ON_SEAT`], as stored at
+/// creation) goes to the builders when that fee goes to its worker, and to the requester when the
+/// fee does: on an outcome where nobody is paid, the builders are not either. The builders'
+/// account must be the derived one; if it no longer takes a plain transfer (its owner closed it
+/// or changed it), its share goes to the requester, so it never holds a settlement up. Every unit
+/// escrowed is paid out: the requester's part is what is left.
+///
 /// A concluded request was concluded by the seat's release, so it settles at once and the seat's
 /// owner is paid. A [`rq::RELEASED`] request waits for anyone to open its sealed buffer to the
 /// end, until [`rq::OPEN_GRACE`] past its release end: then it settles unopened, the seat paid for
@@ -935,7 +955,7 @@ fn conclude(r: &mut [u8], outcome: Outcome, slot: u64) -> ProgramResult {
 /// deadline, reopens: a buffer its claimant began is an orphan its creator gets back by
 /// `CloseBuffer`, and any prover (the named one, if any) may claim it again.
 fn settle(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
-    let [req, escrow, seat, prover_token, requester_token, owner_token, mint, token] = a else {
+    let [req, escrow, seat, prover_token, requester_token, owner_token, mint, token, builder_token] = a else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
     if !d.is_empty() {
@@ -943,11 +963,14 @@ fn settle(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     }
     load_request(id, req)?;
     check(seat, id, st::LEN, &st::MAGIC)?;
+    if !chain::is_builder_address(builder_token) {
+        return Err(e(err::BUILDER));
+    }
     let dec = chain::dregg_decimals(mint)?;
     let (slot, _) = chain::clock()?;
     let req_addr = Address::new_from_array(*req.address().as_array());
     let mut reopen = false;
-    let (state, expired, prover_fee, seat_fee, submitter, requester, nonce, bump) = {
+    let (state, expired, fees, submitter, requester, nonce, bump) = {
         let mut r = req.try_borrow_mut()?;
         if r[rq::SETTLED] != 0 {
             return Err(e(err::WRONG_STATE));
@@ -1015,7 +1038,8 @@ fn settle(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
             wr(&mut r, rq::SETTLE_SLOT, &slot.to_le_bytes())?;
         }
         let (requester, nonce, bump) = request_signer_parts(&r)?;
-        (state, expired, rd_u64(&r, rq::PROVER_FEE)?, rd_u64(&r, rq::SEAT_FEE)?, submitter, requester, nonce, bump)
+        let fees = [rd_u64(&r, rq::PROVER_FEE)?, rd_u64(&r, rq::SEAT_FEE)?, rd_u64(&r, rq::BUILDER_ON_PROVER)?, rd_u64(&r, rq::BUILDER_ON_SEAT)?];
+        (state, expired, fees, submitter, requester, nonce, bump)
     };
     let seeds = [Seed::from(REQUEST_SEED), Seed::from(&requester), Seed::from(&nonce), Seed::from(&bump)];
     let sg = [Signer::from(&seeds)];
@@ -1032,15 +1056,23 @@ fn settle(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
         count(&mut s, st::OPEN_REQUESTS, false)?;
         arr::<32>(&s, st::OWNER)?
     };
-    let to_prover = match state {
-        rq::FULFILLED | rq::UNANSWERED => prover_fee,
-        _ => 0,
-    };
+    let [prover_fee, seat_fee, builder_on_prover, builder_on_seat] = fees;
+    let prover_paid = matches!(state, rq::FULFILLED | rq::UNANSWERED);
     // Every concluded outcome, and a released request settled unopened, was reached by the seat's
     // release.
-    let to_seat = if expired == 0 { seat_fee } else { 0 };
-    let funded = seat_fee.checked_add(prover_fee).ok_or(ProgramError::ArithmeticOverflow)?;
-    let to_requester = funded - to_prover - to_seat;
+    let seat_paid = expired == 0;
+    let to_prover = if prover_paid { prover_fee } else { 0 };
+    let to_seat = if seat_paid { seat_fee } else { 0 };
+    let funded = prover_fee.checked_add(seat_fee).and_then(|f| f.checked_add(builder_on_prover)?.checked_add(builder_on_seat));
+    let funded = funded.ok_or(ProgramError::ArithmeticOverflow)?;
+    // At most `builder_on_prover + builder_on_seat`, which `funded` bounds.
+    let builders_earned = (if prover_paid { builder_on_prover } else { 0 }) + (if seat_paid { builder_on_seat } else { 0 });
+    let to_builder = if builders_earned > 0 && chain::builder_account_takes(builder_token)? { builders_earned } else { 0 };
+    // Each part is at most its own terms of `funded`.
+    let to_requester = funded - to_prover - to_seat - to_builder;
+    if to_builder > 0 {
+        pay(builder_token, to_builder)?;
+    }
     if to_prover > 0 {
         chain::check_token_account(prover_token, &submitter)?;
         pay(prover_token, to_prover)?;

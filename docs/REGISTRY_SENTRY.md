@@ -208,14 +208,17 @@ Measured 2026-12-10 on a Mac, against a local `solana-test-validator` 4.5.0-rc.1
 |---|---|
 | keeper's transactions per reading | 9 (45,000 lamports in fees); the seat sends one more, its release |
 | wall time per reading | 7.2 to 7.8 s |
-| DREGG per reading | the seat fee, 300 DREGG at the default, to the seat's owner (nothing if you are the seat's owner) |
+| DREGG per reading | the seat fee, 300 DREGG at the default, to the seat's owner (nothing if you are the seat's owner), and the builders' fee on it, 15 DREGG (5%; README "Fees"), escrowed with it and paid only if the seat is paid |
 | rent the keeper fronts per reading | the request, its escrow and the buffer (about 3 kB); all returned at `close-request` and `close-buffer` |
 | artifact | 1,056 B: 8,240,640 lamports on this validator (6,960 a byte with the 128-byte overhead), the tracker's, kept |
 | sentry | 920 B: 7,294,080 lamports, the creator's |
 | alarm paths | `Record` 16,048 to 16,237 CU, `Contradict` 30,203 CU, `Track` 5,873 to 7,398 CU |
 | program | 53,408 B (SBF v3) |
 
-The lamport amounts are this local validator's rent, not mainnet's.
+The lamport amounts are this local validator's rent, not mainnet's. The table predates the builders' fee: `create_request`
+and `settle` now also derive the builders' account and `settle` makes one more transfer (a fulfilled pool request's
+`settle` measured 20,930 CU in LiteSVM, 2026-12-10), and a cluster's first request pays the builders' account's rent
+once (`sol/DEPLOY.md`).
 
 ## What to do with it
 

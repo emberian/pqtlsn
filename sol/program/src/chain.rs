@@ -21,6 +21,16 @@ pub const DREGG_MINT: Address = Address::new_from_array(five8_const_decode(match
 }));
 /// Length of a Token-2022 account of a mint whose extensions require none on its accounts.
 pub const TOKEN_ACCOUNT_LEN: usize = 165;
+/// The associated token account program.
+pub const ATA_PROGRAM: Address = Address::new_from_array(five8_const_decode(b"ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"));
+/// The wallet whose associated token account for [`DREGG_MINT`] receives the builders' fee
+/// (`pqtlsn_sol_wire::account::request::BUILDER_BPS`): the mainnet builders', unless the build sets
+/// `SOL_PQTLSN_BUILDER` (devnet and local builds set the deployer's; a fork sets its own). Like the
+/// mint, a setting of the build and of nothing else: no account or instruction changes it.
+pub const BUILDER_OWNER: Address = Address::new_from_array(five8_const_decode(match option_env!("SOL_PQTLSN_BUILDER") {
+    Some(s) => s.as_bytes(),
+    None => pqtlsn_sol_wire::account::request::BUILDER_OWNER_MAINNET.as_bytes(),
+}));
 
 /// Base58 to 32 bytes at compile time (a malformed constant fails the build).
 const fn five8_const_decode(s: &[u8]) -> [u8; 32] {
@@ -143,6 +153,53 @@ pub fn check_token_account(a: &AccountView, owner: &[u8; 32]) -> ProgramResult {
         return Err(ProgramError::InvalidAccountData);
     }
     Ok(())
+}
+
+/// Token-2022's `ImmutableOwner` extension, which the associated token account program gives every
+/// account it creates.
+const EXT_IMMUTABLE_OWNER: u16 = 7;
+
+/// Whether `a`, at the builders' address, is a DREGG account of [`BUILDER_OWNER`] that takes a plain
+/// transfer: initialized (not frozen), and carrying no extension but `ImmutableOwner`, so none (a
+/// required memo, say) can refuse the transfer `Settle` makes. Anything else (closed, never made,
+/// changed by its owner) is not, and `Settle` returns the builders' share to the requester.
+pub fn builder_account_takes(a: &AccountView) -> Result<bool, ProgramError> {
+    if !a.owned_by(&TOKEN_2022) || a.data_len() < TOKEN_ACCOUNT_LEN {
+        return Ok(false);
+    }
+    let d = a.try_borrow()?;
+    if d[..32] != *DREGG_MINT.as_array() || d[32..64] != *BUILDER_OWNER.as_array() || d[108] != 1 {
+        return Ok(false);
+    }
+    if d.len() == TOKEN_ACCOUNT_LEN {
+        return Ok(true);
+    }
+    // `AccountType::Account`, then the extensions as (type u16, length u16, value) entries.
+    if d[TOKEN_ACCOUNT_LEN] != 2 {
+        return Ok(false);
+    }
+    let mut at = TOKEN_ACCOUNT_LEN + 1;
+    while at + 4 <= d.len() {
+        let ty = u16::from_le_bytes([d[at], d[at + 1]]);
+        let len = usize::from(u16::from_le_bytes([d[at + 2], d[at + 3]]));
+        if ty == 0 {
+            break;
+        }
+        if ty != EXT_IMMUTABLE_OWNER {
+            return Ok(false);
+        }
+        at += 4 + len;
+    }
+    Ok(true)
+}
+
+/// Whether `a` is the builders' account: the associated Token-2022 account of [`BUILDER_OWNER`]
+/// for [`DREGG_MINT`], derived here (a passed address is never trusted). Whether it takes a
+/// transfer is [`builder_account_takes`].
+#[cfg(target_os = "solana")]
+pub fn is_builder_address(a: &AccountView) -> bool {
+    let (ata, _) = Address::find_program_address(&[BUILDER_OWNER.as_ref(), TOKEN_2022.as_ref(), DREGG_MINT.as_ref()], &ATA_PROGRAM);
+    a.address() == &ata
 }
 
 /// The mint's decimals, after checking it is the DREGG mint.

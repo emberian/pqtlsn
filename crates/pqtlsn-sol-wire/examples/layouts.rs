@@ -275,6 +275,8 @@ fn accounts(out: &mut String) {
             f("RESULT_SLOT", rq::RESULT_SLOT, 8, "u64"),
             f("CLAIM_WINDOW", rq::CLAIM_WINDOW, 8, "u64 (slots)"),
             f("SEAT_FEE", rq::SEAT_FEE, 8, "u64"),
+            f("BUILDER_ON_PROVER", rq::BUILDER_ON_PROVER, 8, "u64 (paid with PROVER_FEE)"),
+            f("BUILDER_ON_SEAT", rq::BUILDER_ON_SEAT, 8, "u64 (paid with SEAT_FEE)"),
             f("TEMPLATE_LEN", rq::TEMPLATE_LEN, 2, "u16"),
             f("REQUEST_SHAPE", rq::REQUEST_SHAPE, 1, "u8"),
             f("DISCLOSURE", rq::DISCLOSURE, 1, "u8"),
@@ -521,6 +523,7 @@ fn constants(out: &mut String) {
          | `request::MAX_TEMPLATE` | {} |\n| `request::MAX_URL` | {} |\n| `request::MAX_SERVER_NAME` | {} |\n\
          | `request::RELEASE_WINDOW_SLOTS` | {} |\n| `request::MAX_DEADLINE_SLOTS` | {} |\n\
          | `request::MAX_BUFFER` | {} |\n\
+         | `request::BUILDER_BPS` (the builders' share of each fee paid, basis points) | {} |\n\
          | `records::CHUNK` | {} |\n| `records::MAX_PAYLOAD` | {} |\n",
         jorts::PK_LEN,
         jorts::SIG_LEN,
@@ -533,6 +536,7 @@ fn constants(out: &mut String) {
         rq::RELEASE_WINDOW_SLOTS,
         rq::MAX_DEADLINE_SLOTS,
         rq::MAX_BUFFER,
+        rq::BUILDER_BPS,
         records::CHUNK,
         records::MAX_PAYLOAD,
     );

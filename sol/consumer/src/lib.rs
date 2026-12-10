@@ -16,7 +16,9 @@
 //!   `[authority s w, consumer w, system, program_data]`, `authority` the consumer program's
 //!   upgrade authority (named by its ProgramData account);
 //! * 1 `Ask {nonce u64}` `[admin s w, consumer, request w, escrow w, seat w, consumer_token w,
-//!   mint, token_program, system, sol_program]`: the admin pays the request's rent;
+//!   mint, token_program, system, sol_program, builder_token]`: the admin pays the request's rent,
+//!   the consumer's token account the fees and the builders' share of each (`builder_token`, the
+//!   builders' associated token account, which the sol-pqtlsn program checks);
 //! * 2 `Use {nonce u64}` `[consumer w, request]`;
 //! * 3 `Close {}` `[admin s, consumer, request w, escrow w, consumer_token w, mint,
 //!   token_program, payer w, sol_program]`: once the request settled (and its answer was used, if
@@ -247,7 +249,7 @@ mod program {
 
     /// The admin asks; every term of the request is the consumer's.
     fn ask(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
-        let [admin, consumer, request, escrow, seat, token_acc, mint, token, system, sol] = a else {
+        let [admin, consumer, request, escrow, seat, token_acc, mint, token, system, sol, builder] = a else {
             return Err(ProgramError::NotEnoughAccountKeys);
         };
         consumer_ok(id, consumer)?;
@@ -315,11 +317,16 @@ mod program {
             InstructionAccount::readonly(mint.address()),
             InstructionAccount::readonly(token.address()),
             InstructionAccount::readonly(system.address()),
+            InstructionAccount::readonly(builder.address()),
         ];
         let view = InstructionView { program_id: sol.address(), data: &data[..n], accounts: &metas };
         let b = [bump];
         let seeds = [Seed::from(L::SEED), Seed::from(&b)];
-        invoke_signed(&view, &[&*admin, &*consumer, &*request, &*escrow, &*seat, &*token_acc, &*mint, &*token, &*system], &[Signer::from(&seeds)])
+        invoke_signed(
+            &view,
+            &[&*admin, &*consumer, &*request, &*escrow, &*seat, &*token_acc, &*mint, &*token, &*system, &*builder],
+            &[Signer::from(&seeds)],
+        )
     }
 
     /// The admin closes a settled request of this consumer: the sol-pqtlsn program checks that it

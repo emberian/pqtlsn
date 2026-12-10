@@ -52,6 +52,16 @@ pub fn account(mint: &Address, owner: &Address, amount: u64) -> Vec<u8> {
     d
 }
 
+/// The account the associated token program makes for `owner`: [`account`], then account type `2`
+/// and the `ImmutableOwner` extension (7, no value): 170 bytes.
+pub fn associated_account(mint: &Address, owner: &Address, amount: u64) -> Vec<u8> {
+    let mut d = account(mint, owner, amount);
+    d.push(2);
+    d.extend(7u16.to_le_bytes());
+    d.extend(0u16.to_le_bytes());
+    d
+}
+
 /// Amount held by a token account image.
 pub fn amount(data: &[u8]) -> u64 {
     u64::from_le_bytes(data[64..72].try_into().expect("token account"))

@@ -72,9 +72,11 @@
 //! to the prover when the server's answer was opened, and a seat fee paid to the seat's owner when
 //! its release lands in the release window. The defaults (prover fee 2,000 DREGG, seat fee 300
 //! DREGG) make a pool request about $1.62 at DREGG $0.0007 (2026-12-09), and
-//! cover every role's SOL many times over. Nothing goes to a
-//! treasury or to the program's builders. Every account's rent goes back to whoever paid it when
-//! the account is closed.
+//! cover every role's SOL many times over. On top of them the requester escrows the builders' fee:
+//! 5% of each fee (`rq::BUILDER_BPS`, floored), paid to the builders only with a fee that is paid
+//! and otherwise returned; `create-request` prints the exact total before it sends. Nothing else
+//! goes to a treasury. Every account's rent goes back to whoever paid it when the account is
+//! closed.
 //!
 //! Every command prints the compute units and bytes of each transaction it lands, and the wall
 //! time from send to the commitment level it waited for.
@@ -318,6 +320,17 @@ fn show_request(rpc: &Rpc, pdas: &Pdas, req: &Address) -> Res<()> {
     pdas.check_request(req, &owner, &d)?;
     let st = d[rq::STATE];
     println!("request {req}: {}", state_name(st));
+    if let Some(f) = pqtlsn_sol_wire::account::fees(&d) {
+        println!(
+            "  fees   prover {} + seat {} + builders {} (with the prover fee {}, with the seat fee {}) = {} escrowed",
+            f.prover,
+            f.seat,
+            f.builder(),
+            f.builder_on_prover,
+            f.builder_on_seat,
+            f.total()
+        );
+    }
     let code = u32::from_le_bytes(d[rq::RESULT_CODE..rq::RESULT_CODE + 4].try_into().unwrap());
     if d.get(rq::DISCLOSURE) == Some(&rq::DISCLOSE_FACT) {
         return print_fact(&d);
@@ -529,8 +542,10 @@ fn consumer_ask(a: &Args) -> Res<()> {
         M::new_readonly(token_2022(), false),
         M::new_readonly(pqtlsn_sol_client::SYSTEM, false),
         M::new_readonly(c.ix.pdas.program, false),
+        M::new_readonly(pqtlsn_sol_client::builder_token(), false),
     ];
-    c.send("consumer_ask", &[Instruction { program_id: prog, accounts, data: [vec![1u8], nonce.to_le_bytes().to_vec()].concat() }], "confirmed")?;
+    let ask = Instruction { program_id: prog, accounts, data: [vec![1u8], nonce.to_le_bytes().to_vec()].concat() };
+    c.send("consumer_ask", &pqtlsn_sol_client::with_builder_token(&c.rpc, c.payer.pubkey(), &[ask])?, "confirmed")?;
     println!("request {req}");
     Ok(())
 }
@@ -617,8 +632,10 @@ fn create_request(a: &Args) -> Res<()> {
         url: a.get("url")?.as_bytes(),
         query: &q,
     };
+    println!("{}", pqtlsn_sol_client::request_cost(terms.prover_fee, terms.seat_fee).ok_or("the fees overflow")?);
+    let ixs = pqtlsn_sol_client::with_builder_token(&c.rpc, me, &[c.ix.create_request(me, me, a.addr("token")?, seat, &terms)])?;
     // A long template, URL or several queries pass a legacy transaction's 1,232 B.
-    c.send_large("create_request", &[c.ix.create_request(me, me, a.addr("token")?, seat, &terms)], "confirmed")?;
+    c.send_large("create_request", &ixs, "confirmed")?;
     println!("request {}", c.ix.pdas.request(&me, nonce));
     if let Some(p) = fact_policy {
         // Whom the fact is about, said where it is created.
@@ -769,6 +786,9 @@ fn local_accounts(a: &Args) -> Res<()> {
     // Fixed addresses (the validator only loads them locally).
     let tok = Keypair::new_from_array([0x71; 32]).pubkey();
     write("token.json", &tok, token::account(&mint, &owner, 500_000_000_000))?;
+    // The builders' account the program's build names (`SOL_PQTLSN_BUILDER`), which a request needs.
+    let builders = pqtlsn_sol_client::builder_token();
+    write("builders.json", &builders, token::associated_account(&mint, &pqtlsn_sol_client::builder_owner(), 0))?;
     Ok(())
 }
 
@@ -812,7 +832,9 @@ fn demo(a: &Args) -> Res<()> {
         query: &q,
     };
     // The requester is its own prover: the request is claimed by it at creation.
-    c.send("create_request", &[c.ix.create_request(me, me, tok, seat, &terms)], "finalized")?;
+    println!("{}", pqtlsn_sol_client::request_cost(terms.prover_fee, terms.seat_fee).ok_or("the fees overflow")?);
+    let ixs = pqtlsn_sol_client::with_builder_token(&c.rpc, me, &[c.ix.create_request(me, me, tok, seat, &terms)])?;
+    c.send("create_request", &ixs, "finalized")?;
     let req = c.ix.pdas.request(&me, nonce);
     let mut body = String::from("{\"meta\":{\"note\":\"");
     while body.len() + 60 < size {

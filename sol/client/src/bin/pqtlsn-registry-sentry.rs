@@ -245,7 +245,9 @@ fn request(a: &Args, c: &Ctx) -> Res<(Address, String, Landed)> {
         url: url.as_bytes(),
         query: &queries,
     };
-    let landed = c.send("create_request", &[ix.create_request(me, me, a.addr("token")?, a.addr("seat")?, &terms)])?;
+    println!("{}", pqtlsn_sol_client::request_cost(terms.prover_fee, terms.seat_fee).ok_or("the fees overflow")?);
+    let ixs = pqtlsn_sol_client::with_builder_token(&c.rpc, me, &[ix.create_request(me, me, a.addr("token")?, a.addr("seat")?, &terms)])?;
+    let landed = c.send("create_request", &ixs)?;
     let req = ix.pdas.request(&me, slot);
     Ok((req, url, landed))
 }

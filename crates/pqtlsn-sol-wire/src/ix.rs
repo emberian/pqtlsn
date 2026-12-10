@@ -28,10 +28,14 @@ pub const CREATE_SEAT: u8 = 31;
 /// (`key`, [`crate::account::KEY_SEED`]): a key with a record, the seat's own included, is refused.
 pub const ROTATE_SEAT_ROOT: u8 = 32;
 /// `[payer s w, requester s, request w, escrow w, seat w, requester_token w, mint,
-/// token_program, system]` with [`CreateRequest`] data: the fields in order, the server name, template
+/// token_program, system, builder_token]` with [`CreateRequest`] data: the fields in order, the server name, template
 /// bytes and url each after its length, then the queries (1 to `MAX_QUERIES` of `QUERY_SIZE` bytes). The payer pays the rent of the request and
-/// its escrow and gets it back at [`CLOSE_REQUEST`]; the requester escrows the prover fee and the
-/// seat fee. (Tag 6, a request without its policy fields, is retired.)
+/// its escrow and gets it back at [`CLOSE_REQUEST`]; the requester escrows the prover fee, the
+/// seat fee and the builders' share of each
+/// ([`crate::account::request::escrow_total`]). `builder_token` is the builders' associated
+/// Token-2022 account for the pinned mint, which must exist and take a plain transfer: a request
+/// is never funded against a missing destination. (Tag 6, a request without its policy fields, is
+/// retired.)
 pub const CREATE_REQUEST: u8 = 30;
 /// `[prover s, request w]`: becomes the submitter of an open request
 /// ([`crate::account::request::MODE_POOL`]), if the request names no prover or names it
@@ -53,10 +57,15 @@ pub const COMMIT: u8 = 8;
 pub const RELEASE: u8 = 33;
 // Tag 11 (the Merkle-proved stream) is retired: the response is opened from the sealed buffer.
 /// `[request w, escrow w, seat w, prover_token w, requester_token w, seat_owner_token w, mint,
-/// token_program]`: pays out the outcome (see [`crate::account::request`]) once nothing can change
+/// token_program, builder_token w]`: pays out the outcome (see [`crate::account::request`]) once nothing can change
 /// it, or reopens a pool request whose claim lapsed unsealed before the deadline (a buffer it
 /// began is an orphan, see [`CLOSE_BUFFER`]). The seat fee goes to a token account of the seat's
-/// owner. A concluded request settles at once; a released one unopened after
+/// owner. With each fee paid goes its builders' share
+/// ([`crate::account::request::BUILDER_ON_PROVER`], [`crate::account::request::BUILDER_ON_SEAT`])
+/// to `builder_token`, which must be the builders' associated token account (refused otherwise);
+/// if that account no longer exists or no longer takes a plain transfer (its owner closed it or
+/// added an extension), the share goes to the requester instead, so the builders' account can
+/// never hold a settlement up. A concluded request settles at once; a released one unopened after
 /// [`crate::account::request::OPEN_GRACE`].
 pub const SETTLE: u8 = 12;
 /// `[closer, request w, escrow w, requester_token w, mint, token_program, payer w]`: after

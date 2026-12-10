@@ -8,7 +8,9 @@ masked secret, xor the pad posted at `Seal`, does not open the statement's secre
 and the request expires with the seat silent.
 
 Open design questions the code does not settle: a chain-ordered request is one record, at most 16 KB; who
-holds the program's upgrade authority (design v4 §10 item 1).
+holds the program's upgrade authority (design v4 §10 item 1). The program is deployed upgradeable (devnet today):
+whoever holds that authority can change it, the builders' fee rate and wallet included, for requests funded after
+an upgrade; a funded request pays the builders' amounts it stored.
 
 Deployment to devnet or mainnet is ember's decision. Nothing below has been run against devnet; it
 has been run end to end against a local `solana-test-validator` (Agave 4.0.2).
@@ -17,9 +19,32 @@ has been run end to end against a local `solana-test-validator` (Agave 4.0.2).
 
 ```sh
 cd sol/program
-cargo-build-sbf --arch v3 -- --ignore-rust-version          # mainnet DREGG mint pinned
-SOL_PQTLSN_DREGG_MINT=<devnet test mint> cargo-build-sbf --arch v3 -- --ignore-rust-version   # devnet
+cargo-build-sbf --arch v3 -- --ignore-rust-version          # mainnet DREGG mint and builders' wallet pinned
+SOL_PQTLSN_DREGG_MINT=<devnet test mint> SOL_PQTLSN_BUILDER=<deployer pubkey> \
+    cargo-build-sbf --arch v3 -- --ignore-rust-version      # devnet
 ```
+
+### The builders' fee destination
+
+The program pays the builders' fee (5% of each fee paid at settlement, `request::BUILDER_BPS`; README "Fees") to the
+associated Token-2022 account, for the pinned mint, of one wallet fixed at build time, as the mint is:
+- mainnet default: `J2pW9PQdkJTy2PTzdFUnYFHgbT8btCaY7ZqYHpMFJF5G` (ember's; a destination address only);
+- `SOL_PQTLSN_BUILDER=<wallet>` at build time sets another. Devnet and local builds set the deployer's, so tests can
+  observe the fee. A fork sets its own wallet: the fee is whoever builds and deploys the program's, and nothing in the
+  program or on-chain names anyone else.
+
+Clients must use the same wallet: `pqtlsn_sol_client` (so `pqtlsn-sol`, `pqtlsn prove` and the daemons, which run it,
+and the LiteSVM tests) reads `SOL_PQTLSN_BUILDER` at run time (default mainnet's), as it reads `SOL_PQTLSN_DREGG_MINT`. A client built for another wallet passes another
+account, and the program refuses it (`Custom(29)`). The rate is a constant of the program and there is no
+configuration account or instruction that changes the rate or the wallet; a request stores the amounts it was funded
+with, so only requests funded after an upgrade see a new build's settings.
+
+`CreateRequest` refuses to fund a request until the account exists. `pqtlsn-sol create-request` creates it if missing
+(the associated token program's `CreateIdempotent`, the requester's payer paying its rent once for the cluster:
+170 bytes, 767,350 lamports at mainnet's 2026-12-09 rent); `pqtlsn-sol local-accounts` writes it for a local
+validator. If the builders close it, or change it so it would refuse a plain transfer (a required memo, any extension
+but `ImmutableOwner`), settlements return their share to the requester until it is made again: it can never hold a
+settlement up, and keeping it open is the builders' business.
 
 Toolchain used for every figure here: `cargo-build-sbf 4.0.0`, platform-tools v1.53 (rustc 1.89.0),
 SBPF v3. The mainnet build of the seat-set program was 150,552 B; the one-seat program is 147,192 B

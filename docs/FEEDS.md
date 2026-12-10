@@ -591,14 +591,15 @@ What this gives, and what to test:
 - **One-shot use.** `rate = cap` means the whole bounty accrues one second after creation.
 - **Several sponsorships** of one `(topic, seat)` add up. The keeper lists them all in one `Record`.
 
-**Who the keeper is, honestly.** The seat fee is paid to the seat's owner at settlement.
-- A seat operator keeping its own seat pays itself 300 of the 307 DREGG a refresh costs. Its own cost is about 7 DREGG:
-  SOL fees, `Record` and traffic.
-- An independent keeper's cost is 307.
-- At a cap of 400, the seat-keeper clears about 393 a refresh and the independent 93. The seat-keeper also profits
-  after about a minute of accrual at an hourly rate, where the independent needs 46 minutes.
+**Who the keeper is, honestly.** The seat fee is paid to the seat's owner at settlement, and with it the builders'
+fee of 5% of it (15 DREGG on a 300-DREGG seat fee; README "Fees") to the builders.
+- A seat operator keeping its own seat pays itself 300 of the 322 DREGG a refresh costs. Its own cost is about 22 DREGG:
+  the builders' 15, and SOL fees, `Record` and traffic.
+- An independent keeper's cost is 322.
+- At a cap of 400, the seat-keeper clears about 378 a refresh and the independent 78. The seat-keeper also profits
+  after about three minutes of accrual at an hourly rate, where the independent needs 48 minutes.
 - Where a listed seat keeps itself, independent keepers do not survive, and two independents racing a ripe pot each
-  lose about 107.
+  lose about 122.
 
 So **the bounty pays seats for refreshing their own slot.** It buys readings, not truth: a listed seat that keeps
 itself can forge at the budgeted rate, together with its own prover. The defences are outside the bounty:
@@ -930,12 +931,12 @@ overhead (`solana rent 165` = 754,475 lamports).
 | SignedValue | 600 | 0.00187 SOL ($0.115) |
 | Bet, plus its vault | 800 + 165 | 0.00314 SOL ($0.19) |
 
-**Per refresh of one seat.** One base request, about $0.216 in all. That is mostly the 300-DREGG seat fee; `Record`
-($0.0003) is included.
+**Per refresh of one seat.** One base request, about $0.226 in all. That is mostly the 300-DREGG seat fee and the
+builders' 15 DREGG on it; `Record` ($0.0003) is included.
 
 **Per signed value (idea K).**
 - the first value of a label pays the SignedValue's rent once ($0.115), and the first value under a key pays the
   SourceKey's ($0.060);
 - each later value is one transaction ($0.0003 plus fees), about 73.5k CU for the Jorts check;
 - each key gives 1,023 values, after which the source publishes a new key and keepers notarize it (one refresh per
-  seat, $0.216 each).
+  seat, $0.226 each).
