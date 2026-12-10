@@ -1,6 +1,11 @@
-# The seat page, and how to check it is this repository's
+# The site, and how to check it is this repository's
 
-The page runs a pqtlsn notary seat in a browser tab: the seat's key share, its certificate checks
+<https://emberian.github.io/pqtlsn/> is about pqtlsn, the notary. Its application on Solana, sol-pqtlsn,
+lives under `/sol/` (sol-pqtlsn was meant to be its own repository; the two share one for convenience, and
+the site keeps them apart): the seat page at `/sol/` and the explorer at `/sol/explorer/`
+(`docs/EXPLORER.md`).
+
+The seat page runs a pqtlsn notary seat in a browser tab: the seat's key share, its certificate checks
 and (for a chain-ordered session) its on-chain release all happen in the tab, against a native
 prover on another machine, peer to peer over WebRTC. It is static files only, published by GitHub
 Pages at **<https://emberian.github.io/pqtlsn/sol/>** (a plain index at
@@ -15,7 +20,9 @@ deployment moves. The page is rebuilt and republished from the commit that devne
 ## What the page is made of
 
 `node seat/site.mjs` writes `site/`: a plain `index.html` at the root (`seat/home.html`: no script,
-the commit it was built from, links to the repository, the docs and `sol/`), and the seat page in `sol/`:
+the commit it was built from, links to the repository, the docs, and `sol/` as one application), the
+explorer in `sol/explorer/` (the files `explorer/site-files.mjs` lists), a page at `explorer/` that sends a
+visitor on to `sol/explorer/` (`seat/moved.html`, `seat/moved.js`), and the seat page in `sol/`:
 
 | file | what | checked by |
 |---|---|---|
@@ -66,6 +73,26 @@ aarch64 Mac and on an x86_64 Linux box from one source tree, every file identica
 `d765bc66…` for both, with the commit string fixed by `SEAT_COMMIT`; that was the layout before the
 seat page moved under `sol/`). A build from a tree with
 uncommitted changes names the commit with `-dirty`.
+
+## A session from the live address
+
+2026-12-10, the page served from <https://emberian.github.io/pqtlsn/sol/> at commit `3adde9d` (live
+`SHA256SUMS` `388f1a13…`, equal to a rebuild of that commit on another machine), opened in headless
+Chromium as `?chain=1&signer=throwaway&engine=asymmetric&server=api.kraken.com`, on devnet:
+
+- the tab made its keys, read devnet's genesis from api.devnet.solana.com, and its throwaway key
+  (`iv6WjNN4…`, funded 0.05 SOL from the devnet deployer: devnet refuses the RPC airdrop) created its
+  seat `CWgukS5eAUzES9xTXVHxiyS7sgqmVwPyiiih1zPC1m2E`
+  ([CreateSeat](https://explorer.solana.com/tx/4RJ59YrXdU9Bgu8b6gbBuYFzXu7MHAgocHdWE9YRAoSE8SaKpznPeSbiMQD8MJn1YSoxoZNvFsSJmtETYT7J9LQQ?cluster=devnet), 14,798 CU);
+- a native prover (`pqtlsn notarize-2pc --notary-direct`, asymmetric engine, api.kraken.com
+  `/0/public/Time`) served request `2483k7HjTfBgHHZ3hACofczWdw5qXPw27CcHzaz9Fx7i` with the tab over
+  WebRTC Direct; the tab sent its own
+  [Release](https://explorer.solana.com/tx/2CZXVfD58j1DAMUFTN1tpgspVb2MYJFkVfsJH99b3bwPwqogJqPJLv8KLDsp6hkmG7UMjV3UG6iMXQVLMvLET6QR?cluster=devnet)
+  (70,321 CU, legacy);
+- FULFILLED, value `1796943662`, session 71.7 s; settled (the seat's owner +300 DREGG), buffer and
+  request closed, the tab's seat closed
+  ([CloseSeat](https://explorer.solana.com/tx/2UjhrdcDkASLxBUDDy9NfXBSM3bLrzP25feWQNr16XZjBZN68ZQq6kwHosFZMqmfGZURJPRVNNEXCHvZKGWDwtu3?cluster=devnet));
+- the receipt verified pinned to the tab's ML-DSA-87 key, the certificate chain valid under Mozilla's roots.
 
 ## Using it
 

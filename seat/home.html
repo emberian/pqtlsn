@@ -15,18 +15,24 @@
 <body>
 <h1>pqtlsn</h1>
 <p>A notary for TLS 1.3 connections whose key exchange is post-quantum, where no single party ever holds
-the client's keys. A prover and one or more notary seats act together as the TLS client towards an ordinary
-server; the seats check the server's certificate themselves and sign what crossed the wire; the result is a
-receipt, signed with ML-DSA-87, that a third party can check. On Solana, a request for a notarized answer is
-an account, and a seat releases its key share only after the response is committed on-chain.</p>
+the client's keys. A prover and one notary, or a prover and a quorum of notary seats, act together as the TLS
+client towards an ordinary server. Every seat checks the server's certificate itself, the seats sign what
+crossed the wire, and the key that decrypts the server's response is released only after the response
+ciphertext is committed. The result is a receipt, signed with ML-DSA-87, that a third party can check: this
+server sent this response to this request.</p>
 <p><strong>Research code, not audited. Do not rely on it for anything of value.</strong></p>
 <ul>
-<li><a href="sol/">The notary seat in your browser, on Solana devnet</a> (<code>/sol/</code>)</li>
-<li><a href="explorer/">The explorer</a> (<code>/explorer/</code>): every request, seat and response on the cluster, read-only; a released response is decrypted in your browser from the chain's own bytes, every check shown</li>
-<li><a href="https://github.com/emberian/pqtlsn">The repository</a></li>
-<li><a href="https://github.com/emberian/pqtlsn/tree/main/docs">The documentation</a>: the design, building
-and running a prover or a seat, and <a href="https://github.com/emberian/pqtlsn/blob/main/docs/PAGE.md">how
-to check that this site is the repository's</a></li>
+<li><a href="https://github.com/emberian/pqtlsn">The repository</a> and
+<a href="https://github.com/emberian/pqtlsn/tree/main/docs">its documentation</a>: the design, building, and
+running a prover or a seat</li>
+<li><a href="https://github.com/emberian/pqtlsn/blob/main/docs/PAGE.md">How to check that this site is the
+repository's</a></li>
+</ul>
+<h2>Applications</h2>
+<ul>
+<li><a href="sol/">sol-pqtlsn</a> (<code>/sol/</code>): notarized answers ordered and paid for on Solana, on
+devnet as a demo. A notary seat in your browser, and <a href="sol/explorer/">an explorer</a> of what the
+program holds.</li>
 </ul>
 <p>This site was built from commit <span class="hash">@COMMIT@</span>; its files and their SHA-256 are in
 <a href="SHA256SUMS">SHA256SUMS</a>.</p>

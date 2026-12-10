@@ -99,18 +99,28 @@ function trustLine(seat, owner) {
     ". An answer here is exactly as trustworthy as that one seat: the chain checks the seat's signature and the server's bytes, not the seat's honesty, and a seat whose operator also proves can forge alone.");
 }
 
-/** The bytes of an ASCII magic. */
-const magicBytes = (s) => Uint8Array.from(s, (ch) => ch.charCodeAt(0));
 
-/** Every request account of the program in a layout the decoders know, decoded. */
-async function requestAccounts() {
+/** The program's accounts without their bodies: one getProgramAccounts returning each account's
+ *  8-byte magic only. Every list on the page starts from it. */
+async function listing() {
+  const all = await ctx.rpc.programAccounts(P(), null, { slice: { offset: 0, length: 8 } });
+  return all.map((a) => ({ address: a.address, magic: ascii(a.data) }));
+}
+const requestMagics = () => new Set((ctx.L.L.request_layouts || [{ magic: ctx.L.L.magic.request }]).map((l) => l.magic));
+
+/** Request accounts (all, or the addresses given) in a layout the decoders know, decoded: their
+ *  bodies by getMultipleAccounts, 100 to a call. */
+async function requestAccounts(addrs = null) {
   const L = ctx.L;
+  if (!addrs) { const m = requestMagics(); addrs = (await listing()).filter((a) => m.has(a.magic)).map((a) => a.address); }
+  const bodies = await ctx.rpc.accounts(addrs);
   const out = [];
-  for (const l of L.L.request_layouts || [{ magic: L.L.magic.request }]) {
-    for (const a of await ctx.rpc.programAccounts(P(), magicBytes(l.magic))) if (L.requestLayout(a.data)) out.push({ ...a, r: L.request(a.data) });
-  }
+  bodies.forEach((a, i) => { if (a && a.owner === P() && L.requestLayout(a.data)) out.push({ address: addrs[i], ...a, r: L.request(a.data) }); });
   return out;
 }
+const PAGE = 25;
+/** A link to the next page of a list, when there is one. */
+const nextPage = (route, at, total) => (at + PAGE < total ? h("p", {}, link(route, `next ${Math.min(PAGE, total - at - PAGE)} of ${total} →`)) : null);
 
 async function slotNow() {
   try { ctx.slot = await ctx.rpc.slot(); ctx.slotAt = Date.now(); } catch { /* shown as slots */ }
@@ -129,7 +139,7 @@ async function route() {
   // For a reader (and the tests): which view is drawn, and whether it is done reading.
   document.body.dataset.route = location.hash;
   document.body.dataset.done = "";
-  const [, kind, arg] = location.hash.match(/^#\/?([a-z]*)\/?([^/]*)/) || [];
+  const [, kind, arg, more] = location.hash.match(/^#\/?([a-z]*)\/?([^/]*)\/?([^/]*)/) || [];
   const main = $("main");
   main.replaceChildren(h("p", { class: "dim" }, "reading…"));
   const out = h("div");
@@ -137,9 +147,10 @@ async function route() {
   try {
     if (!P()) { out.append(h("p", { class: "warn" }, "No sol-pqtlsn program id for this cluster: enter one above.")); show(); return; }
     if (kind === "request" && arg) await viewRequest(out, arg, show, alive);
-    else if (kind === "seat" && arg) await viewSeat(out, arg, show, alive);
+    else if (kind === "seat" && arg) await viewSeat(out, arg, show, alive, more || null);
     else if (kind === "tx" && arg) await viewTx(out, arg, show, alive);
-    else if (kind === "activity") await viewActivity(out, show, alive);
+    else if (kind === "activity") await viewActivity(out, show, alive, arg || null);
+    else if (kind === "requests" || kind === "seats") await viewOverview(out, show, alive, kind, Number(arg) || 0);
     else if (kind === "contradictions") await viewContradictions(out, show, alive);
     else if (kind === "sentry") await viewSentry(out, show, alive);
     else if (kind === "programs") await viewPrograms(out, show, alive);
@@ -150,12 +161,12 @@ async function route() {
     out.append(h("p", { class: "bad" }, `Could not read: ${e.message}`));
     show();
   }
-  if (alive()) { status(""); document.body.dataset.done = "1"; }
+  if (alive()) { status(""); document.body.dataset.done = "1"; window.explorerCalls = { total: ctx.rpc.calls, byMethod: { ...ctx.rpc.byMethod } }; }
 }
 
 // -- overview ------------------------------------------------------------------------------------
 
-async function viewOverview(out, show, alive) {
+async function viewOverview(out, show, alive, only = null, at = 0) {
   const L = ctx.L;
   status("reading the cluster");
   await slotNow();
@@ -169,9 +180,9 @@ async function viewOverview(out, show, alive) {
   ]));
   show();
   status("listing the program's accounts");
-  const all = await ctx.rpc.programAccounts(P(), null, { slice: { offset: 0, length: 8 } });
+  const all = await listing();
   const counts = new Map();
-  for (const a of all) { const m = ascii(a.data); counts.set(m, (counts.get(m) || 0) + 1); }
+  for (const a of all) counts.set(a.magic, (counts.get(a.magic) || 0) + 1);
   const M = L.L.magic;
   const what = (m) => {
     const named = Object.entries(M).find(([, v]) => v === m);
@@ -182,54 +193,32 @@ async function viewOverview(out, show, alive) {
   };
   out.append(h("h2", {}, "Accounts by layout"), table(["magic", "accounts", "what"], [...counts].sort().map(([m, n]) => { const [w, cls] = what(m); return h("tr", {}, h("td", {}, m), h("td", {}, n), h("td", { class: cls }, w)); })));
   show();
+  const rm = requestMagics();
+  const reqAddrs = all.filter((a) => rm.has(a.magic)).map((a) => a.address).sort();
+  const seatAddrs = all.filter((a) => a.magic === M.seat).map((a) => a.address).sort();
+  if (only !== "seats") {
   status("reading requests");
-  const reqs = await requestAccounts();
+  const ra = only === "requests" ? at : 0;
+  const reqs = await requestAccounts(reqAddrs.slice(ra, ra + PAGE));
   reqs.sort((a, b) => Number(b.r.head.CREATED_SLOT - a.r.head.CREATED_SLOT));
-  out.append(h("h2", {}, `Requests (${reqs.length} open accounts)`),
+  out.append(h("h2", {}, `Requests (${reqAddrs.length} open accounts${reqAddrs.length > PAGE ? `; ${ra + 1} to ${Math.min(ra + PAGE, reqAddrs.length)} here` : ""})`),
     reqs.length ? table(["request", "state", "url", "seat", "fees", "created"], reqs.map(({ address, r }) => h("tr", {},
       h("td", {}, addrLink("request", address), r.layout.current ? "" : h("div", { class: "warn" }, `retired layout ${r.layout.magic}`)), h("td", {}, stateWords(r.head, L.L)), h("td", { class: "wrap" }, ascii(r.url) || h("span", { class: "dim" }, "—")),
       h("td", {}, keyLink("seat", r.head.SEAT)), h("td", {}, `${tokens(r.head.PROVER_FEE)} + ${tokens(r.head.SEAT_FEE)}`), h("td", {}, slotWhen(r.head.CREATED_SLOT)))))
-      : h("p", { class: "dim" }, "None open now. A settled request is closed and its account is gone; its transactions remain: see ", link("activity", "activity"), "."));
+      : h("p", { class: "dim" }, "None open now. A settled request is closed and its account is gone; its transactions remain: see ", link("activity", "activity"), "."),
+    nextPage(`requests/${ra + PAGE}`, ra, reqAddrs.length));
   show();
-  status("reading seats");
-  const seats = (await ctx.rpc.programAccounts(P(), magicBytes(M.seat), { dataSize: L.L.seat.len })).map((a) => ({ ...a, s: L.seat(a.data) }));
-  out.append(h("h2", {}, `Seats (${seats.length})`), table(["seat", "owner", "expiry", "signatures", "epoch"], seats.map(({ address, s }) => h("tr", {},
-    h("td", {}, addrLink("seat", address)), h("td", {}, plainKey(s.OWNER)), h("td", {}, expiryWords(s.EXPIRY)), h("td", {}, popcount(s.LEAVES)), h("td", {}, s.EPOCH)))));
-  show();
-  await recentRequests(out, alive, 25);
-}
-
-/** The requests named by the program's last `n` transactions, closed ones included, with what
- *  happened to each: a released one can be opened from the ledger. */
-async function recentRequests(out, alive, n) {
-  const L = ctx.L;
-  status("reading the program's recent transactions");
-  const sigs = await ctx.rpc.signatures(P(), { limit: n, pages: 1 });
-  const seen = new Map();
-  const body = h("tbody");
-  out.append(h("h2", {}, "Recently active requests"), h("p", { class: "notice" }, `From the program's last ${sigs.length} transactions, newest first. A settled request's account is closed, but a released one still opens from its transactions.`),
-    h("table", {}, h("tr", {}, h("th", {}, "request"), h("th", {}, "seen"), h("th", {}, "")), body));
-  for (const [i, s] of sigs.entries()) {
-    if (!alive()) return;
-    status(`decoding recent transactions ${i + 1}/${sigs.length}`);
-    if (s.err) continue;
-    const tx = await ctx.rpc.tx(s.signature).catch(() => null);
-    if (!tx) continue;
-    for (const ix of programInstructions(tx, P(), b58decode)) {
-      const d = L.ixData(ix.data);
-      const req = L.roles(d.name, ix.accounts).request;
-      if (!req) continue;
-      let row = seen.get(req);
-      if (!row) {
-        row = { names: new Set(), cell: h("td"), mark: h("td") };
-        seen.set(req, row);
-        body.append(h("tr", {}, h("td", {}, addrLink("request", req)), row.cell, row.mark));
-      }
-      row.names.add(d.name);
-      row.cell.textContent = [...row.names].reverse().join(", ");
-      if (d.name === "RELEASE") row.mark.replaceChildren(h("span", { class: "ok" }, "released: its response opens here"));
-    }
   }
+  if (only !== "requests") {
+  status("reading seats");
+  const sa = only === "seats" ? at : 0;
+  const page = seatAddrs.slice(sa, sa + PAGE);
+  const seats = (await ctx.rpc.accounts(page)).map((a, i) => (a && a.owner === P() && L.kind(a.data).kind === "seat" ? { address: page[i], s: L.seat(a.data) } : null)).filter(Boolean);
+  out.append(h("h2", {}, `Seats (${seatAddrs.length}${seatAddrs.length > PAGE ? `; ${sa + 1} to ${Math.min(sa + PAGE, seatAddrs.length)} here` : ""})`), table(["seat", "owner", "expiry", "signatures", "epoch"], seats.map(({ address, s }) => h("tr", {},
+    h("td", {}, addrLink("seat", address)), h("td", {}, plainKey(s.OWNER)), h("td", {}, expiryWords(s.EXPIRY)), h("td", {}, popcount(s.LEAVES)), h("td", {}, s.EPOCH)))),
+    nextPage(`seats/${sa + PAGE}`, sa, seatAddrs.length));
+  }
+  out.append(h("p", { class: "notice" }, "Settled requests are closed and their accounts are gone; their transactions remain in the ledger: the program's recent transactions are under ", link("activity", "activity"), ", read a page at a time."));
 }
 
 function popcount(b) { let n = 0; for (const x of b) { let y = x; while (y) { n += y & 1; y >>= 1; } } return n; }
@@ -240,11 +229,12 @@ function expiryWords(slot) {
 
 // -- activity ------------------------------------------------------------------------------------
 
-async function viewActivity(out, show, alive) {
+async function viewActivity(out, show, alive, before = null) {
   const L = ctx.L;
+  const n = 10;
   status("reading the program's recent transactions");
-  const sigs = await ctx.rpc.signatures(P(), { limit: 40, pages: 1 });
-  out.append(h("h2", {}, `Recent transactions of the program (${sigs.length})`),
+  const sigs = await ctx.rpc.signaturePage(P(), { limit: n, before });
+  out.append(h("h2", {}, `${before ? "Earlier" : "Recent"} transactions of the program (${sigs.length}, newest first)`),
     h("p", { class: "notice" }, "Each is decoded by the instruction tags in layouts.json. A closed request still has its transactions: follow its address to open its response from them."));
   const rows = sigs.map((s) => {
     const cell = h("td", { class: "dim" }, "…");
@@ -252,6 +242,7 @@ async function viewActivity(out, show, alive) {
     return { s, tr, cell };
   });
   out.append(table(["transaction", "time", "", "instructions"], rows.map((r) => r.tr)));
+  if (sigs.length === n) out.append(h("p", {}, link(`activity/${sigs[n - 1].signature}`, `the ${n} before these →`)));
   show();
   for (const [i, r] of rows.entries()) {
     if (!alive()) return;
@@ -333,7 +324,15 @@ async function viewRequest(out, addr, show, alive) {
   show();
 
   status("reading the request's transactions");
-  const events = await history(ctx.rpc, L, P(), addr, { onTx: (i, n) => status(`reading the request's transactions ${i}/${n}`) });
+  // All of a request's transactions are needed to open it (its Create is the oldest): pages of 100,
+  // at most 3, as many as it has.
+  let events = [];
+  for (let before = null, p = 0; p < 3; p++) {
+    const page = await history(ctx.rpc, L, P(), addr, { limit: 100, before, onTx: (i, n) => status(`reading the request's transactions ${i}/${n}`) });
+    events = [...page, ...events];
+    if (!page.older || !alive()) break;
+    before = page.older;
+  }
   if (!alive()) return;
   const g = gather(events, addr);
   if (!r && g.create?.d?.queries) out.append(createFields(g.create, g));
@@ -537,7 +536,7 @@ function highlight(bytes, marks) {
 
 // -- one seat ------------------------------------------------------------------------------------
 
-async function viewSeat(out, addr, show, alive) {
+async function viewSeat(out, addr, show, alive, before = null) {
   const L = ctx.L;
   await slotNow();
   const acct = await ctx.rpc.account(addr);
@@ -561,7 +560,7 @@ async function viewSeat(out, addr, show, alive) {
   }
   show();
   status("reading the seat's transactions");
-  const events = await history(ctx.rpc, L, P(), addr, { onTx: (i, n) => status(`reading the seat's transactions ${i}/${n}`) });
+  const events = await history(ctx.rpc, L, P(), addr, { limit: 20, before, onTx: (i, n) => status(`reading the seat's transactions ${i}/${n}`) });
   if (!alive()) return;
   // Per request: what this seat did.
   const per = new Map();
@@ -597,8 +596,9 @@ async function viewSeat(out, addr, show, alive) {
   const silent = list.filter((p) => p.sealed && !p.steps.includes("RELEASE") && !p.steps.includes("FACT_RELEASE")).length;
   const released = list.filter((p) => p.steps.includes("RELEASE") || p.steps.includes("FACT_RELEASE")).length;
   out.append(h("p", {}, `${released} release${released === 1 ? "" : "s"}, ${silent} silence${silent === 1 ? "" : "s"}, in the transactions read.`));
-  out.append(h("h2", {}, `Requests that named this seat (${list.length}, from ${events.length} transactions)`),
-    table(["request", "what the seat did", "instructions naming it"], list.map((p) => h("tr", {}, h("td", {}, addrLink("request", p.request)), h("td", {}, verdict(p)), h("td", {}, p.steps.join(", "))))));
+  out.append(h("h2", {}, `Requests that named this seat (${list.length}, from ${before ? "an earlier page of " : "its latest "}${events.length} transactions)`),
+    table(["request", "what the seat did", "instructions naming it"], list.map((p) => h("tr", {}, h("td", {}, addrLink("request", p.request)), h("td", {}, verdict(p)), h("td", {}, p.steps.join(", "))))),
+    events.older ? h("p", {}, link(`seat/${addr}/${events.older}`, "its earlier transactions →")) : null);
 }
 
 // -- contradictions --------------------------------------------------------------------------------
@@ -638,7 +638,7 @@ async function viewContradictions(out, show, alive) {
   go.onclick = async () => {
     go.disabled = true;
     if (!ctx.X) { results.append(h("p", { class: "warn" }, "The extractor module did not load: nothing to answer the queries with.")); return; }
-    const sigs = await ctx.rpc.signatures(P(), { limit: n, pages: 1 });
+    const sigs = await ctx.rpc.signaturePage(P(), { limit: n });
     const released = [];
     for (const [i, sg] of sigs.entries()) {
       if (!alive()) return;
@@ -677,11 +677,14 @@ async function viewContradictions(out, show, alive) {
 async function viewPrograms(out) {
   out.append(h("h2", {}, "Programs on this cluster"));
   const rows = [];
+  const ids = Object.keys(PROGRAMS).map((k) => ctx.cluster.programs[k]).filter(Boolean);
+  // One getMultipleAccounts for every id, each sliced to nothing: only whether it exists.
+  const found = new Map((await ctx.rpc.accounts(ids, { slice: { offset: 0, length: 0 } }).catch(() => [])).map((a, i) => [ids[i], a]));
   for (const [k, what] of Object.entries(PROGRAMS)) {
     const id = ctx.cluster.programs[k];
     let state = h("span", { class: "dim" }, "not deployed on this cluster (or not known to this page yet)");
     if (id) {
-      const a = await ctx.rpc.account(id).catch(() => null);
+      const a = found.get(id);
       state = a ? h("span", { class: "ok" }, "deployed") : h("span", { class: "bad" }, "no account at this id");
     }
     rows.push(h("tr", {}, h("td", {}, k), h("td", {}, what), h("td", { class: "addr" }, id || "—"), h("td", {}, state)));

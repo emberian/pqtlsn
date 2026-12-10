@@ -10,10 +10,15 @@ import { programInstructions } from "./rpc.js";
 import { keccak256 } from "./crypto.js";
 import { tile, openRecords, splitHttp, releaseChecks } from "./tls.js";
 
-/** Every transaction that named `address`, oldest first, with this program's instructions in it. */
-export async function history(rpc, L, program, address, { pages = 3, onTx = () => {} } = {}) {
-  const sigs = (await rpc.signatures(address, { pages })).reverse();
+/** One page of the transactions that named `address` (its newest `limit`, or those before
+ *  `before`), oldest first, with this program's instructions in it. `events.older` is the
+ *  signature to ask the next page before, or null when this page was the last. One
+ *  getSignaturesForAddress and one getTransaction per signature (each cached for the session). */
+export async function history(rpc, L, program, address, { limit = 50, before = null, onTx = () => {} } = {}) {
+  const page = await rpc.signaturePage(address, { limit, before });
+  const sigs = [...page].reverse();
   const events = [];
+  events.older = page.length === limit ? page[page.length - 1].signature : null;
   for (const s of sigs) {
     const tx = await rpc.tx(s.signature);
     onTx(events.length + 1, sigs.length);

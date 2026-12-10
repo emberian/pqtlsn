@@ -52,15 +52,20 @@ const seatHtml = await fill(join(here, "web", "index.html"), {
   MANIFEST: JSON.stringify(manifest),
   PAGE_SRI: `sha384-${sha("sha384", files["page.js"]).digest("base64")}`,
 });
-// The site: a plain index at the root (no script) and the seat page under sol/ (the published
-// address is https://emberian.github.io/pqtlsn/sol/). The seat page loads only relative paths.
+// The site: a plain index at the root about pqtlsn (no script), and its Solana application,
+// sol-pqtlsn, under sol/: the seat page (https://emberian.github.io/pqtlsn/sol/) and the explorer
+// (sol/explorer/). Every page loads only relative paths.
 // SHA256SUMS lists every file served but itself (Pages deployed by Actions runs no Jekyll).
-// The explorer (read-only, no script from elsewhere) under explorer/: its listed files only, its
+// The explorer (read-only, no script from elsewhere) under sol/explorer/: its listed files only, its
 // index's <style> pinned in its CSP like the others; layouts.json is committed, generated from the
 // wire crate (`cargo run -q -p pqtlsn-sol-wire --example layouts -- --json`), so no cargo here.
 const explorerDir = join(root, "explorer");
 const explorer = {};
-for (const n of EXPLORER) explorer[`explorer/${n}`] = n === "index.html" ? await fill(join(explorerDir, n), {}) : await readFile(join(explorerDir, n));
+for (const n of EXPLORER) explorer[`sol/explorer/${n}`] = n === "index.html" ? await fill(join(explorerDir, n), {}) : await readFile(join(explorerDir, n));
+// Where the explorer was first published, /explorer/: a page that sends the address on to
+// /sol/explorer/ with its query and #/route, for the links already out.
+explorer["explorer/index.html"] = await fill(join(here, "moved.html"), {});
+explorer["explorer/moved.js"] = await readFile(join(here, "moved.js"));
 const all = {
   "index.html": await fill(join(here, "home.html"), { COMMIT: manifest.commit }),
   "sol/index.html": seatHtml,
@@ -70,6 +75,7 @@ const all = {
 
 await rm(out, { recursive: true, force: true });
 await mkdir(join(out, "sol"), { recursive: true });
+await mkdir(join(out, "sol", "explorer"), { recursive: true });
 await mkdir(join(out, "explorer"), { recursive: true });
 for (const [name, bytes] of Object.entries(all)) await writeFile(join(out, name), bytes);
 const sums = Object.keys(all).sort().map((n) => `${sha("sha256", all[n]).digest("hex")}  ${n}\n`).join("");

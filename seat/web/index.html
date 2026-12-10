@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' blob: 'wasm-unsafe-eval'; worker-src blob:; connect-src 'self' https: wss: ws://127.0.0.1:* ws://localhost:* http://127.0.0.1:* http://localhost:*; style-src '@STYLE_HASH@'; base-uri 'none'; form-action 'none'">
 <meta name="referrer" content="no-referrer">
-<title>pqtlsn notary seat</title>
+<title>sol-pqtlsn: a notary seat in your browser</title>
 <style>
   body { font: 14px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; margin: 2em; max-width: 72em; }
   h1 { font-size: 1.2em; }
@@ -21,10 +21,12 @@
 </style>
 </head>
 <body>
-<h1>pqtlsn notary seat</h1>
+<h1>sol-pqtlsn: a notary seat in your browser</h1>
 <p>This tab is the notary of a two-party pqtlsn session: it holds the only notary key share, checks the
 server's certificate itself, and signs the statement only if the prover's proof checks. Its keys are made
 here, used once and never stored.</p>
+<p>sol-pqtlsn is pqtlsn's application on Solana: a request for a notarized answer is an account, and a
+seat releases its key share only after the response is committed on-chain.</p>
 <p class="warn">A demo on Solana devnet. Its program id, its token and every account on it will change
 without notice, and nothing on devnet is worth money. Research code, not audited.</p>
 <p>An answer is as trustworthy as the seat that signed it. This page proves that the code in this tab is
@@ -40,7 +42,7 @@ releases only for a request that names it, after the response is committed. "Clo
 <a href="https://github.com/emberian/pqtlsn/blob/main/docs/RUNNING_A_PROVER.md">docs/RUNNING_A_PROVER.md</a>).
 Release binaries will be built by <a href="https://github.com/emberian/pqtlsn/blob/main/docs/RELEASES.md">docs/RELEASES.md</a>'s
 recipe; no release has been cut yet.</p>
-<p><a href="../">pqtlsn</a> · <a href="https://github.com/emberian/pqtlsn">the repository</a></p>
+<p><a href="explorer/">the sol-pqtlsn explorer</a> · <a href="../">pqtlsn</a> · <a href="https://github.com/emberian/pqtlsn">the repository</a></p>
 <p>Built from commit</p>
 <div class="hash" id="commit"></div>
 <p>The code this tab runs, <code>pqtlsn_seat.wasm</code>, has SHA-256</p>

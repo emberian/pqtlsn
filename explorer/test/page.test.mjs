@@ -37,8 +37,12 @@ async function open(route, tapeName, edit = null) {
   if (edit) edit(tape);
   const recorded = {};
   const unrecorded = [];
+  // Every JSON-RPC call the page makes, by method: the budgets below are counted here, at the wire.
+  const calls = { total: 0, byMethod: {} };
   await page.route(RPC, async (r) => {
     const req = JSON.parse(r.request().postData());
+    calls.total++;
+    calls.byMethod[req.method] = (calls.byMethod[req.method] || 0) + 1;
     const key = req.method + JSON.stringify(req.params);
     if (LIVE) {
       const res = await r.fetch();
@@ -57,13 +61,49 @@ async function open(route, tapeName, edit = null) {
     await browser.close();
     srv.close();
   };
-  return { page, text, errors, unrecorded, done };
+  // The signatures the page was given for an address (from the recording, or live): a request's
+  // budget is counted against the transactions it has.
+  const sigsOf = (addr) => Object.entries(LIVE ? recorded : tape).filter(([k]) => k.startsWith(`getSignaturesForAddress["${addr}"`)).reduce((n, [, v]) => n + v.length, 0);
+  return { page, text, errors, unrecorded, calls, sigsOf, done };
 }
 
+// What the page may ask the endpoint (a public one limits each address; ember saw the explorer
+// hammer api.devnet.solana.com into HTTP 429 on a cold load: 64 calls in a minute, 34 refused).
+const BUDGET = {
+  // the genesis hash, the slot, one getProgramAccounts sliced to the magic (the list without the
+  // bodies), one getMultipleAccounts for the requests on screen and one for the seats.
+  overview: 5,
+  // the request and its seat (getMultipleAccounts each), its signatures (one page), one
+  // getTransaction per transaction it has, the sentry's accounts (one getProgramAccounts), the slot.
+  request: (txs) => 5 + txs,
+};
+
+test("a cold load of the overview stays within its call budget, and a reload asks almost nothing", { skip: NO_PW, timeout: 300000 }, async () => {
+  const { page, text, errors, unrecorded, calls, done } = await open("", "devnet-overview.json");
+  try {
+    assert.deepEqual(unrecorded, []);
+    assert.deepEqual(errors, []);
+    assert.match(text, /✓ is devnet's/);
+    assert.match(text, /Seats \(\d+/);
+    assert.ok(calls.total <= BUDGET.overview, `a cold overview made ${calls.total} calls (budget ${BUDGET.overview}): ${JSON.stringify(calls.byMethod)}`);
+    assert.equal(calls.byMethod.getTransaction || 0, 0, "the overview reads no transaction");
+    assert.equal(calls.byMethod.getProgramAccounts, 1, "one getProgramAccounts lists the program");
+    const before = calls.total;
+    await page.reload();
+    await page.waitForFunction(idle, null, { timeout: 60000 });
+    assert.ok(calls.total - before <= 1, `a reload made ${calls.total - before} calls`);
+  } finally {
+    await done();
+  }
+});
+
 test("a closed devnet request's response is opened from its transactions, every check passing", { skip: NO_PW, timeout: 300000 }, async () => {
-  const { page, text, errors, unrecorded, done } = await open(`request/${CLOSED.request}`, CLOSED.tape);
+  const { page, text, errors, unrecorded, calls, sigsOf, done } = await open(`request/${CLOSED.request}`, CLOSED.tape);
   try {
     assert.deepEqual(unrecorded, [], "every RPC call is in the recording");
+    const has = sigsOf(CLOSED.request);
+    assert.ok(has > 0 && (calls.byMethod.getTransaction || 0) <= has, `opening the request read ${calls.byMethod.getTransaction} transactions; it has ${has}`);
+    assert.ok(calls.total <= BUDGET.request(has), `opening one request made ${calls.total} calls (budget ${BUDGET.request(has)}): ${JSON.stringify(calls.byMethod)}`);
     assert.deepEqual(errors, []);
     assert.match(text, /There is no account at this address now/);
     assert.match(text, /✓ TLS_CHACHA20_POLY1305_SHA256/);
@@ -199,7 +239,7 @@ test("live: the overview reads devnet and every current-layout fulfilled request
       const t = await page.textContent("main");
       assert.doesNotMatch(t, /✗/, req);
       assert.match(t, /✓ is the R the request account stores/, req);
-      assert.match(t, /found at body byte/, `${req}: the chain's value is in the server's bytes`);
+      assert.match(t, /query 0: .*✓ at body byte \d+ ✓ is what the request account stores/, `${req}: the chain's value is in the server's bytes`);
     }
     console.log(`live: ${fulfilled.length} fulfilled request account(s) of the current layout checked`);
   } finally {
