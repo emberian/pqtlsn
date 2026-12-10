@@ -52,20 +52,19 @@ pub mod err {
     /// The pad and salt posted at `Seal` do not open the statement's pad commitment (under a fact:
     /// are not zero).
     pub const PAD: u32 = 21;
-    /// The account to close is still referred to (a seat with unsettled requests, a request whose
-    /// buffer is open).
+    /// The account to close is still referred to (a request whose buffer is open).
     pub const IN_USE: u32 = 22;
     /// The template's bytes do not hash to the template digest the request names.
     pub const TEMPLATE: u32 = 23;
     /// The request's terms do not fit its mode (a self-proving request with a prover fee, a named
-    /// prover or a claim window; a pool request with no claim window, no template bytes, or a
-    /// shape other than joint).
+    /// prover, a claim window or a prover paid only on a match; a pool request with no claim window,
+    /// no template bytes, a shape other than joint, or a fact to disclose).
     pub const MODE: u32 = 24;
     /// The response buffer: a write past its end or after `Seal`, or a buffer that is not whole
     /// records with application-data headers at `Seal`.
     pub const BUFFER: u32 = 25;
-    /// The request's policy (`account::request::REQUEST_SHAPE`, `DISCLOSURE`, `FACT_POLICY`): one
-    /// this program does not know at creation, or at `Commit` a statement whose split, engine,
+    /// The request's policy (`account::request::REQUEST_SHAPE`, `DISCLOSURE`, `FACT_POLICY`,
+    /// `PROVER_PAY`): one this program does not know at creation, or at `Commit` a statement whose split, engine,
     /// or queries the policy does not allow (`account::request::policy_allows`); or a secret
     /// released for a request that discloses only a fact.
     pub const POLICY: u32 = 26;
@@ -230,13 +229,6 @@ fn close_into(from: &mut AccountView, to: &mut AccountView) -> ProgramResult {
     from.close()
 }
 
-/// Add `by` (`1` or `-1`) to the `u32` counter at `at`.
-fn count(d: &mut [u8], at: usize, up: bool) -> ProgramResult {
-    let v = rd_u32(d, at)?;
-    let v = if up { v.checked_add(1) } else { v.checked_sub(1) }.ok_or(STATE)?;
-    wr(d, at, &v.to_le_bytes())
-}
-
 /// The owner creates its seat. The address is the digest of the owner and everything the seat is
 /// created with: a seat closed and made again with another key lands elsewhere, and a closed
 /// seat's tombstone keeps even the same contents from coming back.
@@ -399,13 +391,17 @@ fn create_request(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResul
     {
         return Err(BAD);
     }
+    if c.prover_pay > rq::PAY_ON_MATCH {
+        return Err(e(err::POLICY));
+    }
     match c.mode {
         // The requester is its own prover: nobody to pay or name, nobody to exclude.
-        rq::MODE_SELF if c.prover_fee == 0 && c.prover == [0; 32] && c.claim_window == 0 => {}
+        rq::MODE_SELF if c.prover_fee == 0 && c.prover == [0; 32] && c.claim_window == 0 && c.prover_pay == rq::PAY_ON_ANSWER => {}
         // A pool prover learns the request from the account: its bytes are required. It is a
         // stranger, so the request is joint: a tail would let it (or, proved, the seat) choose the
-        // question's body.
-        rq::MODE_POOL if c.claim_window > 0 && !c.template_bytes.is_empty() && c.shape == rq::SHAPE_JOINT => {}
+        // question's body. And it discloses the response: a fact is about the credential that
+        // fetched it, which is the requester's own (review 7.3), so a fact is self-proving only.
+        rq::MODE_POOL if c.claim_window > 0 && !c.template_bytes.is_empty() && c.shape == rq::SHAPE_JOINT && c.disclosure == rq::DISCLOSE_FULL => {}
         _ => return Err(e(err::MODE)),
     }
     // The policy: a shape and a disclosure this program knows, and under a fact a well-formed
@@ -440,7 +436,6 @@ fn create_request(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResul
     if c.deadline_slot <= slot || c.deadline_slot - slot > rq::MAX_DEADLINE_SLOTS {
         return Err(e(err::DEADLINE));
     }
-    count(&mut seat.try_borrow_mut()?, st::OPEN_REQUESTS, true)?;
     // Both fees and the builders' share of each, as this program computes them now; the shares are
     // stored, and `Settle` pays what is stored.
     let escrowed = rq::escrow_total(c.prover_fee, c.seat_fee).ok_or(ProgramError::ArithmeticOverflow)?;
@@ -472,6 +467,7 @@ fn create_request(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResul
     wr(&mut r, rq::BUILDER_ON_PROVER, &rq::builder_share(c.prover_fee).to_le_bytes())?;
     wr(&mut r, rq::BUILDER_ON_SEAT, &rq::builder_share(c.seat_fee).to_le_bytes())?;
     wr(&mut r, rq::PROVER, &c.prover)?;
+    r[rq::PROVER_PAY] = c.prover_pay;
     if c.mode == rq::MODE_SELF {
         // Claimed by its creator now: the commitment window is the time to the deadline.
         r[rq::STATE] = rq::CLAIMED;
@@ -516,6 +512,10 @@ fn before_deadline(r: &[u8], slot: u64) -> ProgramResult {
 
 /// A pool prover claims an open request before its deadline: it alone commits within the claim
 /// window. Only the prover the request names, if it names one. A claim posts nothing.
+///
+/// A request whose claim lapsed with nothing sealed is open to a claim as it is: the claim reopens
+/// it ([`reopen`], as `Settle` would) and takes it, in one instruction. A prover that wants a
+/// lapsed request needs nobody to have reopened it first (review 2.1).
 fn claim(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     let [prover, req] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
     signer(prover)?;
@@ -525,7 +525,8 @@ fn claim(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     }
     let (slot, _) = chain::clock()?;
     let mut r = req.try_borrow_mut()?;
-    if r[rq::STATE] != rq::OPEN {
+    let lapsed = claim_lapsed(&r, slot)?;
+    if r[rq::STATE] != rq::OPEN && !lapsed {
         return Err(e(err::WRONG_STATE));
     }
     before_deadline(&r, slot)?;
@@ -533,9 +534,35 @@ fn claim(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     if named != [0; 32] && named != *prover.address().as_array() {
         return Err(e(err::NOT_NAMED));
     }
+    if lapsed {
+        reopen(&mut r)?;
+    }
     r[rq::STATE] = rq::CLAIMED;
     wr(&mut r, rq::SUBMITTER, prover.address().as_ref())?;
     wr(&mut r, rq::CLAIM_SLOT, &slot.to_le_bytes())
+}
+
+/// A pool request claimed, with nothing sealed, whose claim window has ended before its deadline:
+/// it reopens ([`reopen`]) at the next `Claim` or `Settle`.
+fn claim_lapsed(r: &[u8], slot: u64) -> Result<bool, ProgramError> {
+    Ok(r[rq::STATE] == rq::CLAIMED
+        && r[rq::MODE] == rq::MODE_POOL
+        && slot > rd_u64(r, rq::CLAIM_SLOT)?.saturating_add(rd_u64(r, rq::CLAIM_WINDOW)?)
+        && slot <= rd_u64(r, rq::DEADLINE_SLOT)?)
+}
+
+/// Back to [`rq::OPEN`], with everything the lapsed claim and its `Commit` set cleared: the next
+/// claimant commits afresh. A buffer the lapsed claimant began is an orphan its creator gets back
+/// by `CloseBuffer` at once.
+fn reopen(r: &mut [u8]) -> ProgramResult {
+    r[rq::STATE] = rq::OPEN;
+    wr(r, rq::SUBMITTER, &[0; 32])?;
+    wr(r, rq::CLAIM_SLOT, &0u64.to_le_bytes())?;
+    r[rq::ENGINE] = 0;
+    for at in [rq::BUFFER, rq::STATEMENT_DIGEST, rq::SATS_COMMIT, rq::SID, rq::PAD, rq::PAD_COMMIT] {
+        wr(r, at, &[0; 32])?;
+    }
+    wr(r, rq::BUFFER_LEN, &0u32.to_le_bytes())
 }
 
 fn check_escrow(id: &Address, req: &AccountView, r: &[u8], escrow: &AccountView) -> ProgramResult {
@@ -932,18 +959,30 @@ fn conclude(r: &mut [u8], outcome: Outcome, slot: u64) -> ProgramResult {
 ///
 /// | outcome | prover fee | seat fee |
 /// |---|---|---|
-/// | [`rq::FULFILLED`], [`rq::UNANSWERED`] | prover | seat |
+/// | [`rq::FULFILLED`] | prover | seat |
+/// | [`rq::UNANSWERED`] under [`rq::PAY_ON_ANSWER`] | prover | seat |
+/// | [`rq::UNANSWERED`] under [`rq::PAY_ON_MATCH`] | requester | seat |
 /// | [`rq::NO_ANSWER`] | requester | seat |
 /// | [`rq::RELEASED`], unopened after [`rq::OPEN_GRACE`] | requester | seat |
 /// | [`rq::EXPIRED_SEAT_SILENT`], [`rq::EXPIRED_FACT_UNPOSTED`] | requester | requester |
 /// | [`rq::EXPIRED_UNCOMMITTED`] | requester | requester |
+///
+/// The seat is paid whenever its release landed: that is its work, and the chain sees it. Which
+/// unmatched answers pay the prover is the requester's choice at creation ([`rq::PROVER_PAY`]).
 ///
 /// Each fee's builders' share ([`rq::BUILDER_ON_PROVER`], [`rq::BUILDER_ON_SEAT`], as stored at
 /// creation) goes to the builders when that fee goes to its worker, and to the requester when the
 /// fee does: on an outcome where nobody is paid, the builders are not either. The builders'
 /// account must be the derived one; if it no longer takes a plain transfer (its owner closed it
 /// or changed it), its share goes to the requester, so it never holds a settlement up. Every unit
-/// escrowed is paid out: the requester's part is what is left.
+/// escrowed is paid out or stays in the escrow for the requester: the requester's part is what is
+/// left.
+///
+/// The requester's part is paid only if `requester_token` is a DREGG account of the requester's
+/// that takes a plain transfer ([`chain::account_takes`]); with nothing owed it is not read at
+/// all. Otherwise the part stays in the escrow, and `CloseRequest` delivers it (whatever the
+/// escrow holds goes to the requester): a requester that closed or changed its token account
+/// delays only its own refund, never the workers' fees (review 3.4).
 ///
 /// A concluded request was concluded by the seat's release, so it settles at once and the seat's
 /// owner is paid. A [`rq::RELEASED`] request waits for anyone to open its sealed buffer to the
@@ -952,8 +991,10 @@ fn conclude(r: &mut [u8], outcome: Outcome, slot: u64) -> ProgramResult {
 /// prover included, could have opened it).
 ///
 /// A pool request still claimed when its claim window ends with nothing sealed, before its
-/// deadline, reopens: a buffer its claimant began is an orphan its creator gets back by
-/// `CloseBuffer`, and any prover (the named one, if any) may claim it again.
+/// deadline, reopens ([`reopen`]; a `Claim` does the same itself).
+///
+/// The seat may have closed since (`CloseSeat`): its tombstone keeps the owner, who is paid for a
+/// release that landed before the close.
 fn settle(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     let [req, escrow, seat, prover_token, requester_token, owner_token, mint, token, builder_token] = a else {
         return Err(ProgramError::NotEnoughAccountKeys);
@@ -962,15 +1003,14 @@ fn settle(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
         return Err(BAD);
     }
     load_request(id, req)?;
-    check(seat, id, st::LEN, &st::MAGIC)?;
+    let owner = seat_owner(id, seat)?;
     if !chain::is_builder_address(builder_token) {
         return Err(e(err::BUILDER));
     }
     let dec = chain::dregg_decimals(mint)?;
     let (slot, _) = chain::clock()?;
     let req_addr = Address::new_from_array(*req.address().as_array());
-    let mut reopen = false;
-    let (state, expired, fees, submitter, requester, nonce, bump) = {
+    let (state, expired, fees, prover_pay, submitter, requester, nonce, bump) = {
         let mut r = req.try_borrow_mut()?;
         if r[rq::SETTLED] != 0 {
             return Err(e(err::WRONG_STATE));
@@ -979,6 +1019,10 @@ fn settle(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
             return Err(STATE);
         }
         check_escrow_at(id, &req_addr, &r, escrow)?;
+        if claim_lapsed(&r, slot)? {
+            // Nothing is paid: the request waits for another prover.
+            return reopen(&mut r);
+        }
         let deadline = rd_u64(&r, rq::DEADLINE_SLOT)?;
         let commit = rd_u64(&r, rq::COMMIT_SLOT)?;
         let submitter = arr::<32>(&r, rq::SUBMITTER)?;
@@ -986,16 +1030,10 @@ fn settle(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
         let mut expired = 0;
         match state {
             rq::OPEN | rq::CLAIMED => {
-                let window_over = slot > rd_u64(&r, rq::CLAIM_SLOT)?.saturating_add(rd_u64(&r, rq::CLAIM_WINDOW)?);
-                // A pool claim that lapsed with nothing sealed reopens, whether or not an upload
-                // began (its buffer is then an orphan its creator closes at once).
-                if state == rq::CLAIMED && r[rq::MODE] == rq::MODE_POOL && window_over && slot <= deadline {
-                    reopen = true;
-                } else if slot <= deadline {
+                if slot <= deadline {
                     return Err(e(err::TOO_EARLY));
-                } else {
-                    expired = rq::EXPIRED_UNCOMMITTED;
                 }
+                expired = rq::EXPIRED_UNCOMMITTED;
             }
             rq::COMMITTED => {
                 if slot <= rq::release_end(deadline, commit) {
@@ -1018,46 +1056,25 @@ fn settle(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
             // Concluded, by the seat's release: nothing can change.
             _ => {}
         }
-        if reopen {
-            r[rq::STATE] = rq::OPEN;
-            wr(&mut r, rq::SUBMITTER, &[0; 32])?;
-            wr(&mut r, rq::CLAIM_SLOT, &0u64.to_le_bytes())?;
-            // Everything `Commit` set: the next claimant commits afresh.
-            r[rq::ENGINE] = 0;
-            for at in [rq::BUFFER, rq::STATEMENT_DIGEST, rq::SATS_COMMIT, rq::SID, rq::PAD, rq::PAD_COMMIT] {
-                wr(&mut r, at, &[0; 32])?;
-            }
-            wr(&mut r, rq::BUFFER_LEN, &0u32.to_le_bytes())?;
-        } else {
-            if expired != 0 {
-                state = rq::EXPIRED;
-                r[rq::STATE] = state;
-                wr(&mut r, rq::RESULT_CODE, &expired.to_le_bytes())?;
-            }
-            r[rq::SETTLED] = 1;
-            wr(&mut r, rq::SETTLE_SLOT, &slot.to_le_bytes())?;
+        if expired != 0 {
+            state = rq::EXPIRED;
+            r[rq::STATE] = state;
+            wr(&mut r, rq::RESULT_CODE, &expired.to_le_bytes())?;
         }
+        r[rq::SETTLED] = 1;
+        wr(&mut r, rq::SETTLE_SLOT, &slot.to_le_bytes())?;
         let (requester, nonce, bump) = request_signer_parts(&r)?;
         let fees = [rd_u64(&r, rq::PROVER_FEE)?, rd_u64(&r, rq::SEAT_FEE)?, rd_u64(&r, rq::BUILDER_ON_PROVER)?, rd_u64(&r, rq::BUILDER_ON_SEAT)?];
-        (state, expired, fees, submitter, requester, nonce, bump)
+        (state, expired, fees, r[rq::PROVER_PAY], submitter, requester, nonce, bump)
     };
     let seeds = [Seed::from(REQUEST_SEED), Seed::from(&requester), Seed::from(&nonce), Seed::from(&bump)];
     let sg = [Signer::from(&seeds)];
     let pay = |to: &AccountView, amount: u64| if amount == 0 { Ok(()) } else { chain::transfer(token, escrow, mint, to, req, amount, dec, &sg) };
-    if reopen {
-        return Ok(());
-    }
     if expired == rq::EXPIRED_SEAT_SILENT {
         silent_event(&req_addr, seat.address());
     }
-    // Settled: the request no longer needs its seat.
-    let owner = {
-        let mut s = seat.try_borrow_mut()?;
-        count(&mut s, st::OPEN_REQUESTS, false)?;
-        arr::<32>(&s, st::OWNER)?
-    };
     let [prover_fee, seat_fee, builder_on_prover, builder_on_seat] = fees;
-    let prover_paid = matches!(state, rq::FULFILLED | rq::UNANSWERED);
+    let prover_paid = state == rq::FULFILLED || (state == rq::UNANSWERED && prover_pay == rq::PAY_ON_ANSWER);
     // Every concluded outcome, and a released request settled unopened, was reached by the seat's
     // release.
     let seat_paid = expired == 0;
@@ -1081,8 +1098,21 @@ fn settle(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
         chain::check_token_account(owner_token, &owner)?;
         pay(owner_token, to_seat)?;
     }
-    chain::check_token_account(requester_token, &requester)?;
-    pay(requester_token, to_requester)
+    // Otherwise it stays in the escrow, for `CloseRequest`.
+    if to_requester > 0 && chain::account_takes(requester_token, &requester)? {
+        pay(requester_token, to_requester)?;
+    }
+    Ok(())
+}
+
+/// The owner of the request's seat, live ([`st::MAGIC`]) or closed ([`st::CLOSED_MAGIC`], whose
+/// tombstone keeps it).
+fn seat_owner(id: &Address, seat: &AccountView) -> Result<[u8; 32], ProgramError> {
+    if check(seat, id, st::LEN, &st::MAGIC).is_ok() {
+        return arr(&seat.try_borrow()?, st::OWNER);
+    }
+    check(seat, id, st::CLOSED_LEN, &st::CLOSED_MAGIC)?;
+    arr(&seat.try_borrow()?, st::CLOSED_OWNER)
 }
 
 /// Log the seat that had not released when the request expired as its:
@@ -1175,8 +1205,12 @@ fn close_request(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult
 // ---------------------------------------------------------------------------------------------
 // Closing what is no longer used: rent back to whoever paid it.
 
-/// The owner closes a seat no unsettled request names. The account shrinks to the
-/// [`st::CLOSED_MAGIC`] tombstone, the rest of its rent back to the owner.
+/// The owner closes its seat, whenever it chooses: nothing anyone else created holds it up (review
+/// 2.3). The account shrinks to the [`st::CLOSED_MAGIC`] tombstone and the owner, the rest of its
+/// rent back to the owner. A request naming the seat is never released after this (its seat is no
+/// longer a seat), so it expires as any unreleased request does and returns its escrow to its
+/// requester; one the seat released before the close settles as usual, its seat fee to the owner the
+/// tombstone keeps.
 fn close_seat(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     let [owner, seat] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
     signer(owner)?;
@@ -1184,18 +1218,16 @@ fn close_seat(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
         return Err(BAD);
     }
     check(seat, id, st::LEN, &st::MAGIC)?;
-    {
-        let s = seat.try_borrow()?;
-        if s[st::OWNER..st::OWNER + 32] != *owner.address().as_array() {
-            return Err(SIGNER);
-        }
-        if rd_u32(&s, st::OPEN_REQUESTS)? != 0 {
-            return Err(e(err::IN_USE));
-        }
+    if seat.try_borrow()?[st::OWNER..st::OWNER + 32] != *owner.address().as_array() {
+        return Err(SIGNER);
     }
     // A tombstone, not a close: the address stays taken, so no seat is ever made at it again.
     seat.resize(st::CLOSED_LEN)?;
-    seat.try_borrow_mut()?.copy_from_slice(&st::CLOSED_MAGIC);
+    {
+        let mut s = seat.try_borrow_mut()?;
+        s[..8].copy_from_slice(&st::CLOSED_MAGIC);
+        s[st::CLOSED_OWNER..st::CLOSED_OWNER + 32].copy_from_slice(owner.address().as_ref());
+    }
     let keep = Rent::get()?.try_minimum_balance(st::CLOSED_LEN)?;
     let back = seat.lamports().checked_sub(keep).ok_or(STATE)?;
     seat.set_lamports(keep);

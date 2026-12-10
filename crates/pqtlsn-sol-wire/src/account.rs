@@ -56,17 +56,23 @@ fn u64_at(b: &[u8], at: usize) -> Option<u64> {
 /// come only from the seat itself (`RotateSeatRoot`, signed by its current key), and each key, the
 /// first included, only once in the program's life ([`key`]).
 ///
-/// Its owner closes it (`CloseSeat`; its rent, less a tombstone's, back to the owner) once no
-/// unsettled request names it ([`seat::OPEN_REQUESTS`]). What stays at the address is
-/// [`seat::CLOSED_MAGIC`] alone, so the address cannot be created again, not even with the same
-/// contents (which would bring back a key the seat had rotated away from). A seat holds no stake: a
+/// Its owner closes it whenever it chooses (`CloseSeat`; its rent, less a tombstone's, back to the
+/// owner): a request naming the seat holds nothing up, so nobody can keep a seat from retiring by
+/// creating requests that name it (review 2.3). What stays at the address is the tombstone,
+/// [`seat::CLOSED_MAGIC`] and the owner: the address cannot be created again, not even with the
+/// same contents (which would bring back a key the seat had rotated away from), and a request whose
+/// seat released before the close still settles, its seat fee to that owner. A request naming a
+/// closed seat can never be released and expires as any unreleased request does. A seat holds no stake: a
 /// Jorts leaf is kept from a second signature by the seat's journal and by [`seat::LEAVES`], which
 /// the program checks on every release and clears only for a key no seat held before ([`key`]).
 pub mod seat {
     pub const MAGIC: [u8; 8] = *b"PQSLSEA1";
-    /// All a closed seat's account holds, for good: its address is never a seat again.
+    /// All a closed seat's account holds, for good: its address is never a seat again. The magic,
+    /// then the owner ([`CLOSED_OWNER`]), who is still paid the seat fee of a request the seat
+    /// released before it closed.
     pub const CLOSED_MAGIC: [u8; 8] = *b"PQSLSEAX";
-    pub const CLOSED_LEN: usize = 8;
+    pub const CLOSED_OWNER: usize = 8; // 32
+    pub const CLOSED_LEN: usize = 40;
     /// The Solana key that created the seat, is paid its fees, may expire its key and close it.
     pub const OWNER: usize = 8; // 32
     /// [`digest`] of what the seat was created with: the seed of its address.
@@ -81,8 +87,9 @@ pub mod seat {
     pub const PK_ROOT: usize = 124; // 20
     /// Bumped by every root rotation; part of the rotation message.
     pub const EPOCH: usize = 144; // u32
-    /// Requests created naming this seat and not yet settled.
-    pub const OPEN_REQUESTS: usize = 148; // u32
+
+    // 148..152 retired (a count of the unsettled requests naming the seat, which `CloseSeat` waited
+    // on): zero, written by nothing.
     /// Last slot at which the seat's key may attest; set at creation and rotation, lowered by
     /// `ExpireSeat`.
     pub const EXPIRY: usize = 152; // u64
@@ -96,6 +103,17 @@ pub mod seat {
     /// What `CreateSeat` carries after the tag and [`digest`] hashes after the owner: genesis
     /// (32), pk_seed (20), pk_root (20), expiry slot (8, LE).
     pub const CREATE_LEN: usize = 80;
+
+    /// The owner of a seat account's data, live or closed (its tombstone keeps the owner, who is
+    /// still paid for the releases it made); `None` for anything else.
+    #[must_use]
+    pub fn owner(data: &[u8]) -> Option<[u8; 32]> {
+        match (data.get(..8)?, data.len()) {
+            (m, LEN) if m == MAGIC => super::arr(data, OWNER),
+            (m, CLOSED_LEN) if m == CLOSED_MAGIC => super::arr(data, CLOSED_OWNER),
+            _ => None,
+        }
+    }
 
     /// `Keccak-256(domain || owner || genesis || pk_seed || pk_root || expiry (8, LE))`, `created`
     /// being the [`CREATE_LEN`] bytes after the owner: the seed of the seat's address. `None`
@@ -119,7 +137,7 @@ pub mod seat {
 /// that party deviating; every other outcome returns each amount to whoever posted it (see the
 /// states below).
 pub mod request {
-    pub const MAGIC: [u8; 8] = *b"PQSLREQA";
+    pub const MAGIC: [u8; 8] = *b"PQSLREQB";
 
     /// Mode B: any prover may claim the request ([`PROVER`] zero), or only the one it names.
     /// The request's shape is [`SHAPE_JOINT`]: a pool prover is a stranger, and a tail would let
@@ -130,7 +148,8 @@ pub mod request {
     pub const MODE_SELF: u8 = 1;
 
     /// Created in [`MODE_POOL`], waiting for a prover; also a pool request whose claim lapsed with
-    /// nothing sealed (`Settle` reopens it).
+    /// nothing sealed (`Settle` reopens it; a `Claim` on such a request reopens and claims it at
+    /// once, so a lapsed claim needs nobody's separate transaction).
     pub const OPEN: u8 = 0;
     /// The submitter is fixed: the prover that claimed it, or the requester itself in
     /// [`MODE_SELF`]. Only it may commit. After `Commit` (the statement, a buffer of the declared
@@ -151,7 +170,8 @@ pub mod request {
     pub const FULFILLED: u8 = 4;
     /// The committed records carry a whole HTTP response that does not answer the query: status,
     /// framing, content type, size, extraction ([`RESULT_CODE`] says which). The server answered
-    /// the requester's question as the requester posed it: prover fee to the prover. Only a few
+    /// the requester's question as the requester posed it: prover fee to the prover under
+    /// [`PAY_ON_ANSWER`], back to the requester under [`PAY_ON_MATCH`] ([`PROVER_PAY`]). Only a few
     /// codes are evidence that the value is not there ([`super::negative`]).
     pub const UNANSWERED: u8 = 5;
     /// The committed records carry no HTTP response: a fatal server alert, records that stop
@@ -191,8 +211,10 @@ pub mod request {
     pub const CLOSE_GRACE: u64 = 216_000;
     /// Latest deadline a `CreateRequest` sets, in slots after its creation (about a year): every
     /// slot a request waits for ([`release_end`], the [`OPEN_GRACE`] after it, the
-    /// [`CLOSE_GRACE`] after `Settle`) is then a slot that comes, so every request settles and
-    /// closes (review K7: a deadline of `u64::MAX` never passed, its escrow and rent locked).
+    /// [`CLOSE_GRACE`] after `Settle`) is then a slot that comes, so every request becomes eligible
+    /// to settle and close (review K7: a deadline of `u64::MAX` never passed, its escrow and rent
+    /// locked). Eligible, not settled: `Settle` and the closes are transactions someone sends, and
+    /// nobody is paid to send them (`docs/DESIGN.md` says who is expected to).
     pub const MAX_DEADLINE_SLOTS: u64 = 365 * 216_000;
     /// Longest template ([`TEMPLATE_LEN`]) a request stores.
     pub const MAX_TEMPLATE: usize = 4096;
@@ -269,7 +291,8 @@ pub mod request {
     /// Slots after the claim within which the commitment must land; past it with no commitment a
     /// pool request reopens. In [`MODE_SELF`] the deadline less the creation slot.
     pub const CLAIM_WINDOW: usize = 504; // u64
-    /// DREGG base units paid to the prover on [`FULFILLED`] or [`UNANSWERED`].
+    /// DREGG base units paid to the prover on [`FULFILLED`], and on [`UNANSWERED`] under
+    /// [`PAY_ON_ANSWER`] ([`PROVER_PAY`]).
     pub const PROVER_FEE: usize = 512; // u64
     /// DREGG base units paid to the seat's owner when its release lands by [`release_end`].
     pub const SEAT_FEE: usize = 520; // u64
@@ -330,7 +353,23 @@ pub mod request {
     pub const BUILDER_ON_PROVER: usize = 984; // u64
     /// The same for [`SEAT_FEE`], paid when the seat's owner is paid.
     pub const BUILDER_ON_SEAT: usize = 992; // u64
-    pub const HEAD_LEN: usize = 1000;
+    /// When the prover is paid, part of the request's policy (returned by [`super::answer`]):
+    /// [`PAY_ON_ANSWER`] or [`PAY_ON_MATCH`]. The requester chooses it at creation; it decides only
+    /// [`UNANSWERED`] (a [`FULFILLED`] request always pays the prover, any other outcome never
+    /// does). [`PAY_ON_ANSWER`] in [`MODE_SELF`], which has no prover fee. Bytes 1001 to 1007 are
+    /// zero: the head ends 8-aligned.
+    pub const PROVER_PAY: usize = 1000; // u8
+    pub const HEAD_LEN: usize = 1008;
+
+    /// [`PROVER_PAY`]: the prover is paid for any authentic answer, [`UNANSWERED`] included (a
+    /// whole HTTP response that does not match: a 404, a 403, a 429, a 5xx, a dated absence). For
+    /// a requester whose negative is meaningful, or who accepts paying for the server's errors.
+    pub const PAY_ON_ANSWER: u8 = 0;
+    /// [`PROVER_PAY`]: the prover is paid only when every query matched ([`FULFILLED`]); on
+    /// [`UNANSWERED`] the prover fee returns to the requester. The prover then carries the risk of
+    /// the server's errors and prices it (it can refuse brittle endpoints); the seat is paid for its
+    /// release either way.
+    pub const PAY_ON_MATCH: u8 = 1;
 
     /// The builders' fee, in basis points of each fee actually paid to a worker (the prover fee
     /// when the prover is paid, the seat fee when the seat's owner is paid): 5%. A constant of the
@@ -515,6 +554,10 @@ pub struct Answer<'a> {
     pub shape: u8,
     pub disclosure: u8,
     pub fact_policy: [u8; request::FACT_POLICY_LEN],
+    /// [`request::PROVER_PAY`]: whether the requester would have paid the prover for an
+    /// unmatched answer ([`request::PAY_ON_ANSWER`]) or only for this, a matched one
+    /// ([`request::PAY_ON_MATCH`]).
+    pub prover_pay: u8,
     /// The account from [`request::QUERY`] on: query 0's bytes first, then the others'
     /// ([`request::QUERY_STRIDE`] apart).
     pub query: &'a [u8],
@@ -548,6 +591,7 @@ pub fn answer(data: &[u8]) -> Option<Answer<'_>> {
         shape: *data.get(REQUEST_SHAPE)?,
         disclosure: *data.get(DISCLOSURE)?,
         fact_policy: arr(data, FACT_POLICY)?,
+        prover_pay: *data.get(PROVER_PAY)?,
         query: data.get(QUERY..)?,
         n_queries: *data.get(N_QUERIES)?,
         date_unix: u64_at(data, RESULT_DATE)?,
@@ -706,6 +750,35 @@ mod tests {
             let want = u128::from(p) + u128::from(s) + u128::from(builder_share(p)) + u128::from(builder_share(s));
             assert_eq!(escrow_total(p, s).map(u128::from), (want <= u128::from(u64::MAX)).then_some(want));
         }
+    }
+
+    /// The requester's choice of when the prover is paid is part of the answer a consumer reads.
+    #[test]
+    fn the_answer_carries_when_the_prover_was_to_be_paid() {
+        use super::request::*;
+        for pay in [PAY_ON_ANSWER, PAY_ON_MATCH] {
+            let mut d = concluded(FULFILLED, 0, 1);
+            d[PROVER_PAY] = pay;
+            assert_eq!(super::answer(&d).unwrap().prover_pay, pay);
+        }
+        const { assert!(PROVER_PAY >= BUILDER_ON_SEAT + 8 && PROVER_PAY < HEAD_LEN && HEAD_LEN.is_multiple_of(8)) };
+    }
+
+    #[test]
+    fn a_seats_owner_reads_from_the_seat_and_from_its_tombstone() {
+        use super::seat::*;
+        let mut live = [0u8; LEN];
+        live[..8].copy_from_slice(&MAGIC);
+        live[OWNER..OWNER + 32].copy_from_slice(&[7; 32]);
+        assert_eq!(owner(&live), Some([7; 32]));
+        let mut closed = [0u8; CLOSED_LEN];
+        closed[..8].copy_from_slice(&CLOSED_MAGIC);
+        closed[CLOSED_OWNER..].copy_from_slice(&[9; 32]);
+        assert_eq!(owner(&closed), Some([9; 32]));
+        assert_eq!(owner(&closed[..8]), None, "an 8-byte tombstone names nobody");
+        assert_eq!(owner(&live[..LEN - 1]), None);
+        live[0] ^= 1;
+        assert_eq!(owner(&live), None);
     }
 
     #[test]

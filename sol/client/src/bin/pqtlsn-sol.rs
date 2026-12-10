@@ -15,10 +15,15 @@
 //!                            [--self] [--nonce N] [--prover-fee N] [--seat-fee N] [--prover ADDR] [--deadline-slots N]
 //!                            [--claim-window N] [--type number|string|bool|raw] [--content-type T] [--max-body N]
 //!                            [--require-date] [--shape joint|proved-tail|prover-tail] [--range OFFSET:LEN]
+//!                            [--pay-on-match]
 //!                            [--fact at-least:N|at-most:N|equals:N|keccak256:HEX
 //!                             [--subject-pointer /a/b] [--subject-type string|number|bool|raw]]
 //!                            (`--self`: the keypair is its own prover, so no claim or claim window;
 //!                            `--prover`: a pool request only that key may claim;
+//!                            `--pay-on-match`: a pool request whose prover is paid only when every
+//!                            query matched (`rq::PAY_ON_MATCH`); by default an authentic unmatched
+//!                            answer (a 404, a 5xx, a dated absence) pays it too;
+//!                            `--fact` (with `--self` only: a fact is about the requester's credential)
 //!                            `--shape`: how the request may be sent, `rq::REQUEST_SHAPE`; default joint;
 //!                            `--template-file`: the encoded template, `pqtlsn_tls::request::encode_template`;
 //!                            `--fact`: the request discloses only that predicate of the value at
@@ -69,7 +74,8 @@
 //! `enable_tx_v1` feature active (Agave 4.5 and later), legacy ones otherwise or with `--legacy`.
 //!
 //! Fees are in DREGG base units (6 decimals), absolute amounts each request sets: a prover fee paid
-//! to the prover when the server's answer was opened, and a seat fee paid to the seat's owner when
+//! to the prover when the server's answer was opened (only when it matched, under `--pay-on-match`),
+//! and a seat fee paid to the seat's owner when
 //! its release lands in the release window. The defaults (prover fee 2,000 DREGG, seat fee 300
 //! DREGG) make a pool request about $1.62 at DREGG $0.0007 (2026-12-09), and
 //! cover every role's SOL many times over. On top of them the requester escrows the builders' fee:
@@ -536,7 +542,7 @@ fn consumer_ask(a: &Args) -> Res<()> {
         M::new_readonly(consumer, false),
         M::new(req, false),
         M::new(c.ix.pdas.escrow(&req), false),
-        M::new(a.addr("seat")?, false),
+        M::new_readonly(a.addr("seat")?, false),
         M::new(a.addr("token")?, false),
         M::new_readonly(dregg_mint(), false),
         M::new_readonly(token_2022(), false),
@@ -616,6 +622,14 @@ fn create_request(a: &Args) -> Res<()> {
             _ => return Err("--shape: joint, proved-tail or prover-tail".into()),
         },
         disclosure: if fact_policy.is_some() { rq::DISCLOSE_FACT } else { rq::DISCLOSE_FULL },
+        prover_pay: if a.has("pay-on-match") {
+            if own {
+                return Err("--pay-on-match is for a pool request; a --self request pays no prover".into());
+            }
+            rq::PAY_ON_MATCH
+        } else {
+            rq::PAY_ON_ANSWER
+        },
         fact_policy: fact_policy.map_or([0; rq::FACT_POLICY_LEN], |p| p.to_bytes()),
         prover: if a.has("prover") {
             if own {
@@ -684,7 +698,8 @@ fn settle(a: &Args) -> Res<()> {
     let (_, d) = c.rpc.account(&req)?.ok_or("no such request")?;
     let at = |o: usize| d.get(o..o + 32).map(|b| Address::new_from_array(b.try_into().unwrap())).ok_or("not a request");
     let (_, sd) = c.rpc.account(&seat)?.ok_or("no such seat")?;
-    let owner = sd.get(st::OWNER..st::OWNER + 32).map(|b| Address::new_from_array(b.try_into().unwrap())).ok_or("not a seat")?;
+    // A closed seat's tombstone keeps its owner, who is paid for a release made before the close.
+    let owner = st::owner(&sd).map(Address::new_from_array).ok_or("not a seat, live or closed")?;
     let ix = c.ix.settle(
         req,
         seat,
@@ -822,6 +837,7 @@ fn demo(a: &Args) -> Res<()> {
         mode: rq::MODE_SELF,
         shape: pqtlsn_sol_wire::account::request::SHAPE_JOINT,
         disclosure: pqtlsn_sol_wire::account::request::DISCLOSE_FULL,
+        prover_pay: rq::PAY_ON_ANSWER,
         fact_policy: [0; pqtlsn_sol_wire::account::request::FACT_POLICY_LEN],
         prover: [0; 32],
         spki_sha256: spki,

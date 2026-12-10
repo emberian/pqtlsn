@@ -14,8 +14,8 @@ The seat and the request are PDAs of the program and open with an 8-byte magic w
 
 | account | magic | seeds |
 |---|---|---|
-| seat | `PQSLSEA1` (closed: `PQSLSEAX`, 8 bytes, for good) | `["seat", seat::digest(owner, genesis, pk_seed, pk_root, expiry)]` |
-| request | `PQSLREQA` | `["request", requester, nonce (u64)]` |
+| seat | `PQSLSEA1` (closed: `PQSLSEAX` and the owner, 40 bytes, for good) | `["seat", seat::digest(owner, genesis, pk_seed, pk_root, expiry)]` |
+| request | `PQSLREQB` | `["request", requester, nonce (u64)]` |
 | request escrow (Token-2022 account) | — | `["escrow", request]` |
 | Jorts key record: the magic alone, made when a seat is created with the key or rotates to it, never closed; a key with one is refused | `PQSLKEY1` | `["jorts-key", pk_seed, pk_root]` |
 | response buffer: a 32-byte head (the request's address), then the response records as the wire carried them | — | an account the submitter creates at `Commit`, named in `request::BUFFER` |
@@ -33,7 +33,7 @@ The seat and the request are PDAs of the program and open with an 8-byte magic w
 | 104 | 20 | `PK_SEED` | 20 |
 | 124 | 20 | `PK_ROOT` | 20 |
 | 144 | 4 | `EPOCH` | u32 |
-| 148 | 4 | `OPEN_REQUESTS` | u32 |
+| 148 | 4 | `retired (zero)` | u32 |
 | 152 | 8 | `EXPIRY` | u64 (slot) |
 | 160 | 128 | `LEAVES` | bitmap |
 | 288 | 1 | `BUMP` | u8 |
@@ -42,7 +42,7 @@ Length: 289 bytes.
 
 ### Request head
 
-`pqtlsn_sol_wire::account::request`, up to `HEAD_LEN`. After it: the `N_QUERIES` queries (`pqtlsn_sol_extract::Query`, 196 bytes each, at most 8) at `QUERY` = 1000, then the program's own state (the open's progress and the queries' extractors, `pqtlsn_sol_program::tail`), the result rows of queries 1.. at `RESULTS` (136 bytes each: code u32, kind u8, length u8, value at 8), then the template's `TEMPLATE_LEN` bytes as the account's last bytes (`request::template_bytes`; at most 4096).
+`pqtlsn_sol_wire::account::request`, up to `HEAD_LEN`. After it: the `N_QUERIES` queries (`pqtlsn_sol_extract::Query`, 196 bytes each, at most 8) at `QUERY` = 1008, then the program's own state (the open's progress and the queries' extractors, `pqtlsn_sol_program::tail`), the result rows of queries 1.. at `RESULTS` (136 bytes each: code u32, kind u8, length u8, value at 8), then the template's `TEMPLATE_LEN` bytes as the account's last bytes (`request::template_bytes`; at most 4096).
 
 | offset | bytes | field | type |
 |---:|---:|---|---|
@@ -99,8 +99,10 @@ Length: 289 bytes.
 | 804 | 180 | `URL` | bytes |
 | 984 | 8 | `BUILDER_ON_PROVER` | u64 (paid with PROVER_FEE) |
 | 992 | 8 | `BUILDER_ON_SEAT` | u64 (paid with SEAT_FEE) |
+| 1000 | 1 | `PROVER_PAY` | u8 (0 on any answer, 1 only when matched) |
+| 1001 | 7 | *unused* | |
 
-Length: 1000 bytes.
+Length: 1008 bytes.
 
 ### Request states and modes
 
@@ -191,13 +193,13 @@ The first data byte is the tag. Account lists are in the doc comment of each tag
 | `OPEN` | 25 |
 | `CLOSE_BUFFER` | 26 |
 | `POST_FACT` | 28 |
-| `CREATE_REQUEST` | 30 |
 | `CREATE_SEAT` | 31 |
 | `ROTATE_SEAT_ROOT` | 32 |
 | `RELEASE` | 33 |
 | `EXPIRE_SEAT` | 34 |
 | `CLOSE_SEAT` | 35 |
 | `FACT_RELEASE` | 36 |
+| `CREATE_REQUEST` | 42 |
 
 ### `COMMIT` data
 
@@ -272,17 +274,18 @@ Length: 901 bytes.
 | 41 | 1 | `mode` | u8 |
 | 42 | 1 | `shape` | u8 |
 | 43 | 1 | `disclosure` | u8 |
-| 44 | 34 | `fact_policy` | 34 |
-| 78 | 32 | `prover` | 32 |
-| 110 | 32 | `spki_sha256` | 32 |
-| 142 | 1 | `name_len` | u8 |
-| 143 | name_len | `name` | name_len |
-| 143 + name_len | 32 | `template` | 32 |
-| 175 + name_len | 2 | `template_len` | u16 |
-| 177 + name_len | template_len | `template bytes` | template_len |
-| 177 + name_len + template_len | 2 | `url_len` | u16 |
-| 179 + name_len + template_len | url_len | `url` | url_len |
-| 179 + name_len + template_len + url_len | rest | `queries` | rest (1 to 8 `pqtlsn_sol_extract::Query`, 196 bytes each) |
+| 44 | 1 | `prover_pay` | u8 |
+| 45 | 34 | `fact_policy` | 34 |
+| 79 | 32 | `prover` | 32 |
+| 111 | 32 | `spki_sha256` | 32 |
+| 143 | 1 | `name_len` | u8 |
+| 144 | name_len | `name` | name_len |
+| 144 + name_len | 32 | `template` | 32 |
+| 176 + name_len | 2 | `template_len` | u16 |
+| 178 + name_len | template_len | `template bytes` | template_len |
+| 178 + name_len + template_len | 2 | `url_len` | u16 |
+| 180 + name_len + template_len | url_len | `url` | url_len |
+| 180 + name_len + template_len + url_len | rest | `queries` | rest (1 to 8 `pqtlsn_sol_extract::Query`, 196 bytes each) |
 
 ## Sizes, limits and hash domains
 

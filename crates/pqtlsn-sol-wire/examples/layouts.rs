@@ -182,7 +182,7 @@ fn accounts(out: &mut String) {
         "## Accounts\n\nThe seat and the request are PDAs of the program and open with an 8-byte magic whose last character is the \
          layout's version: a reader compares all eight bytes and refuses anything else. Integers are little-endian.\n\n\
          | account | magic | seeds |\n|---|---|---|\n\
-         | seat | `{}` (closed: `{}`, {} bytes, for good) | `[\"{}\", seat::digest(owner, genesis, pk_seed, pk_root, expiry)]` |\n\
+         | seat | `{}` (closed: `{}` and the owner, {} bytes, for good) | `[\"{}\", seat::digest(owner, genesis, pk_seed, pk_root, expiry)]` |\n\
          | request | `{}` | `[\"{}\", requester, nonce (u64)]` |\n\
          | request escrow (Token-2022 account) | — | `[\"{}\", request]` |\n\
          | Jorts key record: the magic alone, made when a seat is created with the key or rotates to it, never closed; a key with one is refused | `{}` | `[\"{}\", pk_seed, pk_root]` |\n\
@@ -212,7 +212,7 @@ fn accounts(out: &mut String) {
             f("PK_SEED", st::PK_SEED, jorts::N, "20"),
             f("PK_ROOT", st::PK_ROOT, jorts::N, "20"),
             f("EPOCH", st::EPOCH, 4, "u32"),
-            f("OPEN_REQUESTS", st::OPEN_REQUESTS, 4, "u32"),
+            f("retired (zero)", 148, 4, "u32"),
             f("EXPIRY", st::EXPIRY, 8, "u64 (slot)"),
             f("LEAVES", st::LEAVES, jorts::LEAVES / 8, "bitmap"),
             f("BUMP", st::BUMP, 1, "u8"),
@@ -277,6 +277,7 @@ fn accounts(out: &mut String) {
             f("SEAT_FEE", rq::SEAT_FEE, 8, "u64"),
             f("BUILDER_ON_PROVER", rq::BUILDER_ON_PROVER, 8, "u64 (paid with PROVER_FEE)"),
             f("BUILDER_ON_SEAT", rq::BUILDER_ON_SEAT, 8, "u64 (paid with SEAT_FEE)"),
+            f("PROVER_PAY", rq::PROVER_PAY, 1, "u8 (0 on any answer, 1 only when matched)"),
             f("TEMPLATE_LEN", rq::TEMPLATE_LEN, 2, "u16"),
             f("REQUEST_SHAPE", rq::REQUEST_SHAPE, 1, "u8"),
             f("DISCLOSURE", rq::DISCLOSURE, 1, "u8"),
@@ -440,6 +441,7 @@ fn create_request(out: &mut String) {
         mode: 0,
         shape: pqtlsn_sol_wire::account::request::SHAPE_JOINT,
         disclosure: pqtlsn_sol_wire::account::request::DISCLOSE_FULL,
+        prover_pay: pqtlsn_sol_wire::account::request::PAY_ON_ANSWER,
         fact_policy: [0; pqtlsn_sol_wire::account::request::FACT_POLICY_LEN],
         prover: [0; 32],
         spki_sha256: [0; 32],
@@ -468,6 +470,7 @@ fn create_request(out: &mut String) {
         ("mode", "u8", enc(&ix::CreateRequest { mode: u8::MAX, ..c }), &[]),
         ("shape", "u8", enc(&ix::CreateRequest { shape: u8::MAX, ..c }), &[]),
         ("disclosure", "u8", enc(&ix::CreateRequest { disclosure: u8::MAX, ..c }), &[]),
+        ("prover_pay", "u8", enc(&ix::CreateRequest { prover_pay: u8::MAX, ..c }), &[]),
         ("fact_policy", "34", enc(&ix::CreateRequest { fact_policy: [0xff; 34], ..c }), &[]),
         ("prover", "32", enc(&ix::CreateRequest { prover: [0xff; 32], ..c }), &[]),
         ("spki_sha256", "32", enc(&ix::CreateRequest { spki_sha256: [0xff; 32], ..c }), &[]),

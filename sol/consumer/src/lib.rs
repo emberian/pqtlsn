@@ -296,6 +296,10 @@ mod program {
                 mode: account::request::MODE_POOL,
                 shape: pqtlsn_sol_wire::account::request::SHAPE_JOINT,
                 disclosure: pqtlsn_sol_wire::account::request::DISCLOSE_FULL,
+                // The consumer records only a matched value: an unmatched answer is worth nothing
+                // to it, so it pays the prover only for a match (the seat is paid for its release
+                // either way).
+                prover_pay: pqtlsn_sol_wire::account::request::PAY_ON_MATCH,
                 fact_policy: [0; pqtlsn_sol_wire::account::request::FACT_POLICY_LEN],
                 prover: [0; 32],
                 spki_sha256: arr(&c, L::SPKI)?,
@@ -312,7 +316,7 @@ mod program {
             InstructionAccount::readonly_signer(consumer.address()),
             InstructionAccount::writable(request.address()),
             InstructionAccount::writable(escrow.address()),
-            InstructionAccount::writable(seat.address()),
+            InstructionAccount::readonly(seat.address()),
             InstructionAccount::writable(token_acc.address()),
             InstructionAccount::readonly(mint.address()),
             InstructionAccount::readonly(token.address()),

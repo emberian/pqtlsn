@@ -228,7 +228,7 @@ impl Ix {
                 rs(requester),
                 w(req),
                 w(self.pdas.escrow(&req)),
-                w(seat),
+                r(seat),
                 w(requester_token),
                 r(dregg_mint()),
                 r(token_2022()),
@@ -356,7 +356,7 @@ impl Ix {
             vec![
                 w(req),
                 w(self.pdas.escrow(&req)),
-                w(seat),
+                r(seat),
                 w(prover_token),
                 w(requester_token),
                 w(owner_token),

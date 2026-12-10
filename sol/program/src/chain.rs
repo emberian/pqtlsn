@@ -160,15 +160,23 @@ pub fn check_token_account(a: &AccountView, owner: &[u8; 32]) -> ProgramResult {
 const EXT_IMMUTABLE_OWNER: u16 = 7;
 
 /// Whether `a`, at the builders' address, is a DREGG account of [`BUILDER_OWNER`] that takes a plain
-/// transfer: initialized (not frozen), and carrying no extension but `ImmutableOwner`, so none (a
-/// required memo, say) can refuse the transfer `Settle` makes. Anything else (closed, never made,
-/// changed by its owner) is not, and `Settle` returns the builders' share to the requester.
+/// transfer ([`account_takes`]). Anything else (closed, never made, changed by its owner) is not,
+/// and `Settle` returns the builders' share to the requester.
 pub fn builder_account_takes(a: &AccountView) -> Result<bool, ProgramError> {
+    account_takes(a, BUILDER_OWNER.as_array())
+}
+
+/// Whether `a` is a DREGG account of `owner` that takes a plain transfer: initialized (not
+/// frozen), and carrying no extension but `ImmutableOwner`, so none (a required memo, say) can
+/// refuse the transfer `Settle` makes. `Settle` pays a party whose account may not take it (the
+/// builders, the requester's refund) only through this, so no state of that party's account can
+/// hold the others' payments up.
+pub fn account_takes(a: &AccountView, owner: &[u8; 32]) -> Result<bool, ProgramError> {
     if !a.owned_by(&TOKEN_2022) || a.data_len() < TOKEN_ACCOUNT_LEN {
         return Ok(false);
     }
     let d = a.try_borrow()?;
-    if d[..32] != *DREGG_MINT.as_array() || d[32..64] != *BUILDER_OWNER.as_array() || d[108] != 1 {
+    if d[..32] != *DREGG_MINT.as_array() || d[32..64] != *owner || d[108] != 1 {
         return Ok(false);
     }
     if d.len() == TOKEN_ACCOUNT_LEN {

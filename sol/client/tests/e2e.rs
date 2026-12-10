@@ -288,6 +288,7 @@ impl World {
             mode: rq::MODE_POOL,
             shape: pqtlsn_sol_wire::account::request::SHAPE_JOINT,
             disclosure: pqtlsn_sol_wire::account::request::DISCLOSE_FULL,
+            prover_pay: rq::PAY_ON_ANSWER,
             fact_policy: [0; pqtlsn_sol_wire::account::request::FACT_POLICY_LEN],
             prover: [0; 32],
             spki_sha256: SPKI,
@@ -448,8 +449,22 @@ impl World {
     }
 
     fn settle(&mut self, req: Address) -> Result<u64, String> {
-        let ix = self.ix.settle(req, self.seat, self.prover_token, self.requester_token, self.seat_token);
+        let requester_token = self.requester_token;
+        self.settle_with(req, requester_token)
+    }
+
+    /// [`World::settle`] passing `requester_token` as the requester's account.
+    fn settle_with(&mut self, req: Address, requester_token: Address) -> Result<u64, String> {
+        let ix = self.ix.settle(req, self.seat, self.prover_token, requester_token, self.seat_token);
         self.send("settle", &[ix], &[])
+    }
+
+    /// A pool request with `terms`, claimed by the world's prover.
+    fn create_claimed(&mut self, terms: &pqtlsn_sol_wire::ix::CreateRequest) -> Result<Address, String> {
+        let req = self.create(terms)?;
+        let p = self.prover.insecure_clone();
+        self.send("claim", &[self.ix.claim(p.pubkey(), req)], &[&p])?;
+        Ok(req)
     }
 
     /// The slot after which no release lands for `req`.
@@ -843,43 +858,74 @@ fn records_with_no_http_response_settle_as_no_answer() {
 
 /// Every way a whole HTTP response can fail the query (the server answered the question as the
 /// requester posed it) pays the prover.
+/// Review 3.2: which unmatched answers pay the prover is the requester's choice, fixed at creation
+/// (`rq::PROVER_PAY`). Under `PAY_ON_ANSWER` (the default) every whole HTTP response pays it;
+/// under `PAY_ON_MATCH` none does and the prover fee and its builders' share go back to the
+/// requester. The seat, whose release landed, is paid either way.
 #[test]
-fn every_server_outcome_pays_the_prover() {
+fn every_server_outcome_pays_the_prover_unless_the_requester_pays_only_on_a_match() {
     let mut w = World::new();
-    let cases: [(&str, Vec<u8>, u32); 4] = [
-        ("404", b"HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}".to_vec(), 5),
-        ("too long", http(&body_of(3_000)), 27),
-        ("no match", http("{\"data\":{\"cost\":1}}"), 48),
-        ("wrong type", http("{\"data\":{\"price\":\"1\"}}"), 46),
-    ];
-    let small = Query::json(b"application/json", &[Seg::Key(b"data"), Seg::Key(b"price")], TYPE_NUMBER, 2_000, true).unwrap();
-    for (i, (name, resp, code)) in cases.into_iter().enumerate() {
-        let nonce = 50 + i as u64;
-        let req = w.create_request(nonce, &small);
-        let sats = [0x46 ^ i as u8; 32];
-        let s = canned::session(&w.context(req), sats, [nonce as u8; 32], canned::records(&canned::Spec::new(&resp), &sats));
-        w.commit(req, &s).unwrap();
-        w.release(req, &s, 9 + i as u32).unwrap();
-        assert_eq!(w.state(&req), rq::RELEASED);
-        w.open(req).unwrap();
-        let d = w.data(&req);
-        assert_eq!(d[rq::STATE], rq::UNANSWERED, "{name}");
-        assert_eq!(u32::from_le_bytes(d[rq::RESULT_CODE..rq::RESULT_CODE + 4].try_into().unwrap()), code, "{name}");
-        // R4: only a dated 200 with the value absent, null or of another type is a negative; the
-        // rows of an unanswered request are never answers.
-        use pqtlsn_sol_wire::account::{negative, result, NegativeKind};
-        let want = match code {
-            48 => Some(NegativeKind::Absent),
-            46 => Some(NegativeKind::OtherType),
-            _ => None,
-        };
-        assert_eq!(negative(&d).map(|n| (n.kind, n.query, n.date_unix)), want.map(|k| (k, 0, 1_796_799_600)), "{name}");
-        assert_eq!(result(&d, 0), None, "{name}: no result read from an UNANSWERED request");
-        let (bp, br, bb) = (w.balance(&w.prover_token), w.balance(&w.requester_token), w.built());
-        w.settle_late(req).unwrap();
-        assert_eq!((w.balance(&w.prover_token) - bp, w.balance(&w.requester_token) - br), (PROVER_FEE, 0), "{name}");
-        assert_eq!(w.built() - bb, BUILDER_ON_PROVER + BUILDER_ON_SEAT, "{name}");
+    for pay in [rq::PAY_ON_ANSWER, rq::PAY_ON_MATCH] {
+        let cases: [(&str, Vec<u8>, u32); 4] = [
+            ("404", b"HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}".to_vec(), 5),
+            ("too long", http(&body_of(3_000)), 27),
+            ("no match", http("{\"data\":{\"cost\":1}}"), 48),
+            ("wrong type", http("{\"data\":{\"price\":\"1\"}}"), 46),
+        ];
+        let small = Query::json(b"application/json", &[Seg::Key(b"data"), Seg::Key(b"price")], TYPE_NUMBER, 2_000, true).unwrap();
+        for (i, (name, resp, code)) in cases.clone().into_iter().enumerate() {
+            let nonce = 50 + i as u64 + 10 * u64::from(pay);
+            let (q, tpl) = (small.encode(), template_bytes());
+            let req = w
+                .create_claimed(&pqtlsn_sol_wire::ix::CreateRequest { prover_pay: pay, ..w.pool_terms(nonce, &q, &tpl, DEADLINE_IN, CLAIM_WINDOW) })
+                .unwrap();
+            assert_eq!(w.data(&req)[rq::PROVER_PAY], pay);
+            let sats = [0x46 ^ i as u8; 32];
+            let s = canned::session(&w.context(req), sats, [nonce as u8; 32], canned::records(&canned::Spec::new(&resp), &sats));
+            w.commit(req, &s).unwrap();
+            w.release(req, &s, 9 + i as u32 + 10 * u32::from(pay)).unwrap();
+            assert_eq!(w.state(&req), rq::RELEASED);
+            w.open(req).unwrap();
+            let d = w.data(&req);
+            assert_eq!(d[rq::STATE], rq::UNANSWERED, "{name}");
+            assert_eq!(u32::from_le_bytes(d[rq::RESULT_CODE..rq::RESULT_CODE + 4].try_into().unwrap()), code, "{name}");
+            // R4: only a dated 200 with the value absent, null or of another type is a negative; the
+            // rows of an unanswered request are never answers.
+            use pqtlsn_sol_wire::account::{negative, result, NegativeKind};
+            let want = match code {
+                48 => Some(NegativeKind::Absent),
+                46 => Some(NegativeKind::OtherType),
+                _ => None,
+            };
+            assert_eq!(negative(&d).map(|n| (n.kind, n.query, n.date_unix)), want.map(|k| (k, 0, 1_796_799_600)), "{name}");
+            assert_eq!(result(&d, 0), None, "{name}: no result read from an UNANSWERED request");
+            let (bp, br, bs, bb) = (w.balance(&w.prover_token), w.balance(&w.requester_token), w.earned(), w.built());
+            w.settle_late(req).unwrap();
+            let paid = (w.balance(&w.prover_token) - bp, w.balance(&w.requester_token) - br, w.earned() - bs, w.built() - bb);
+            if pay == rq::PAY_ON_ANSWER {
+                assert_eq!(paid, (PROVER_FEE, 0, SEAT_FEE, BUILDER_ON_PROVER + BUILDER_ON_SEAT), "{name}");
+            } else {
+                assert_eq!(paid, (0, PROVER_FEE + BUILDER_ON_PROVER, SEAT_FEE, BUILDER_ON_SEAT), "{name}, paid only on a match");
+            }
+        }
     }
+    // Under PAY_ON_MATCH a matched answer pays the prover in full, and says so to its consumer.
+    let (q, tpl) = (price_query().encode(), template_bytes());
+    let req = w
+        .create_claimed(&pqtlsn_sol_wire::ix::CreateRequest { prover_pay: rq::PAY_ON_MATCH, ..w.pool_terms(70, &q, &tpl, DEADLINE_IN, CLAIM_WINDOW) })
+        .unwrap();
+    let sats = [0x47; 32];
+    let s = canned::session(&w.context(req), sats, [70; 32], canned::records(&canned::Spec::new(&http("{\"data\":{\"price\":2}}")), &sats));
+    w.commit(req, &s).unwrap();
+    w.release(req, &s, 30).unwrap();
+    w.open(req).unwrap();
+    assert_eq!(pqtlsn_sol_wire::account::answer(&w.data(&req)).unwrap().prover_pay, rq::PAY_ON_MATCH);
+    let (bp, br) = (w.balance(&w.prover_token), w.balance(&w.requester_token));
+    w.settle(req).unwrap();
+    assert_eq!((w.balance(&w.prover_token) - bp, w.balance(&w.requester_token) - br), (PROVER_FEE, 0));
+    // An unknown choice is refused, and a self-proving request has no prover to pay.
+    let e = w.create(&pqtlsn_sol_wire::ix::CreateRequest { prover_pay: 2, ..w.pool_terms(71, &q, &tpl, DEADLINE_IN, CLAIM_WINDOW) }).unwrap_err();
+    assert!(e.contains("Custom(26)"), "{e}");
 }
 
 /// Design row 4 (§2.3 step 8): a claim that lapses with no commitment reopens the request before
@@ -1710,11 +1756,65 @@ fn a_request_closes_after_settlement_and_its_rent_goes_to_its_payer() {
     assert_eq!(w.lamports(&payer) + tx_fee(2), before + rent);
 }
 
-/// A seat is closed by its owner once no unsettled request names it (no stake, key logs or
-/// challenges exist, and its fees were paid at each settlement). Its rent comes back, less the
-/// tombstone's.
+/// Review 3.4: the workers are paid whatever became of the requester's token account. With nothing
+/// owed to the requester its account is not read; a refund its account cannot take (closed, or one
+/// that is not the requester's) stays in the escrow, and `CloseRequest` delivers it once the
+/// requester has an account that takes it.
 #[test]
-fn a_seat_closes_when_unused_and_returns_its_rent() {
+fn the_workers_are_paid_without_the_requesters_token_account() {
+    let mut w = World::new();
+    let gone = Address::new_unique();
+    // Fulfilled: nothing owed to the requester, whose account does not exist.
+    let req = happy(&mut w, 97, &canned::Spec::new(&http("{\"data\":{\"price\":7}}")));
+    let (bp, bs) = (w.balance(&w.prover_token), w.earned());
+    w.settle_with(req, gone).unwrap();
+    assert_eq!((w.balance(&w.prover_token) - bp, w.earned() - bs), (PROVER_FEE, SEAT_FEE));
+    // No answer: the seat is paid; the requester's refund (the prover fee and its share) waits in
+    // the escrow, here because the requester closed its account.
+    let (q, tpl) = (price_query().encode(), template_bytes());
+    let req = w
+        .create_claimed(&pqtlsn_sol_wire::ix::CreateRequest { prover_pay: rq::PAY_ON_MATCH, ..w.pool_terms(98, &q, &tpl, DEADLINE_IN, CLAIM_WINDOW) })
+        .unwrap();
+    let sats = [0x98; 32];
+    let s = canned::session(
+        &w.context(req),
+        sats,
+        [98; 32],
+        canned::records(&canned::Spec::new(b"HTTP/1.1 500 Oops\r\nContent-Length: 0\r\n\r\n"), &sats),
+    );
+    w.commit(req, &s).unwrap();
+    w.release(req, &s, 98).unwrap();
+    w.open(req).unwrap();
+    assert_eq!(w.state(&req), rq::UNANSWERED);
+    let rt = w.requester_token;
+    let saved = w.svm.get_account(&rt).unwrap();
+    w.svm.set_account(rt, Account::default()).unwrap();
+    let bs = w.earned();
+    w.settle(req).unwrap();
+    assert_eq!(w.earned() - bs, SEAT_FEE, "the seat is paid");
+    let escrow = w.ix.pdas.escrow(&req);
+    assert_eq!(w.balance(&escrow), PROVER_FEE + BUILDER_ON_PROVER, "the refund waits");
+    // A token account of someone else's is not the requester's either: the refund stays.
+    let p = w.prover.insecure_clone();
+    w.send("close_buffer", &[w.ix.close_buffer_to(req, w.buffer_of(req), p.pubkey())], &[]).unwrap();
+    let r = w.requester.insecure_clone();
+    let (payer, other) = (w.payer.pubkey(), w.prover_token);
+    assert!(w.send("close", &[w.ix.close_request(r.pubkey(), req, other, payer)], &[&r]).is_err(), "the residue to another's account");
+    assert!(w.send("close", &[w.ix.close_request(r.pubkey(), req, rt, payer)], &[&r]).is_err(), "the requester's account is gone");
+    // The requester has an account again: the close delivers the refund.
+    w.svm.set_account(rt, saved).unwrap();
+    let br = w.balance(&rt);
+    w.send("close", &[w.ix.close_request(r.pubkey(), req, rt, payer)], &[&r]).unwrap();
+    assert_eq!(w.balance(&rt) - br, PROVER_FEE + BUILDER_ON_PROVER);
+    assert_eq!(w.lamports(&escrow), 0);
+}
+
+/// Review 2.3: a seat's owner closes it whenever it chooses; requests others created naming it hold
+/// nothing up. The tombstone keeps the owner: a request the seat released before the close settles
+/// as usual, its seat fee to the owner. A committed request whose seat closed is never released and
+/// expires with every amount back; a request created after the close is refused.
+#[test]
+fn a_seat_closes_at_once_and_what_named_it_settles_or_expires() {
     use pqtlsn_sol_wire::account::seat as st;
     let mut w = World::new();
     let owner = w.seat_owner.insecure_clone();
@@ -1722,23 +1822,43 @@ fn a_seat_closes_when_unused_and_returns_its_rent() {
         let ix = w.ix.close_seat(k.pubkey(), w.seat);
         w.send("close_seat", &[ix], &[k])
     };
-    // A request names the seat until it settles.
-    let req = happy(&mut w, 91, &canned::Spec::new(&http("{\"data\":{\"price\":9}}")));
-    assert_eq!(w.u32_at(&w.seat, st::OPEN_REQUESTS), 1);
-    assert!(close(&mut w, &owner).is_err(), "an unsettled request");
-    w.settle(req).unwrap();
-    assert_eq!(w.u32_at(&w.seat, st::OPEN_REQUESTS), 0);
-    assert_eq!(w.earned(), SEAT_FEE, "paid at settlement: nothing held for the seat");
+    // Released and concluded, not settled; committed, not released; open, never claimed.
+    let done = happy(&mut w, 91, &canned::Spec::new(&http("{\"data\":{\"price\":9}}")));
+    let waiting = w.create_request(93, &price_query());
+    let sats = [0x93; 32];
+    let s = canned::session(&w.context(waiting), sats, [93; 32], canned::records(&canned::Spec::new(&http("{\"data\":{\"price\":9}}")), &sats));
+    w.commit(waiting, &s).unwrap();
+    let (q, tpl) = (price_query().encode(), template_bytes());
+    let unclaimed = w.create(&w.pool_terms(94, &q, &tpl, DEADLINE_IN, CLAIM_WINDOW)).unwrap();
     let stranger = Keypair::new();
     w.svm.airdrop(&stranger.pubkey(), 1_000_000_000).unwrap();
     assert!(close(&mut w, &stranger).is_err(), "only the owner");
     let rent = w.lamports(&w.seat);
     let before = w.lamports(&owner.pubkey());
     close(&mut w, &owner).unwrap();
-    // The seat leaves a tombstone (its address is never a seat again); the rest comes back.
+    // The tombstone: the magic and the owner, its rent kept; the rest comes back at once.
     let tomb = w.lamports(&w.seat);
-    assert_eq!(w.data(&w.seat), st::CLOSED_MAGIC);
+    let d = w.data(&w.seat);
+    assert_eq!((d.len(), &d[..8], &d[st::CLOSED_OWNER..]), (st::CLOSED_LEN, &st::CLOSED_MAGIC[..], &owner.pubkey().to_bytes()[..]));
     assert_eq!(w.lamports(&owner.pubkey()), before + rent - tomb);
+    // The release that landed before the close is paid to the owner the tombstone keeps.
+    w.settle(done).unwrap();
+    assert_eq!(w.earned(), SEAT_FEE);
+    // The committed request is never released now, and expires with everything back.
+    assert!(w.release(waiting, &s, 95).is_err(), "a closed seat releases nothing");
+    let br = w.balance(&w.requester_token);
+    w.settle_late(waiting).unwrap();
+    assert_eq!(w.data(&waiting)[rq::RESULT_CODE..rq::RESULT_CODE + 4], rq::EXPIRED_SEAT_SILENT.to_le_bytes());
+    assert_eq!((w.balance(&w.requester_token) - br, w.earned()), (ESCROWED, SEAT_FEE));
+    // The open one may still be claimed, but nothing it commits is released; at its deadline it
+    // expires as any unreleased request does.
+    w.svm.warp_to_slot(u64::from_le_bytes(w.data(&unclaimed)[rq::DEADLINE_SLOT..rq::DEADLINE_SLOT + 8].try_into().unwrap()) + 1);
+    let br = w.balance(&w.requester_token);
+    w.settle(unclaimed).unwrap();
+    assert_eq!(w.balance(&w.requester_token) - br, ESCROWED);
+    // Nothing new names it.
+    assert!(w.create_self(96, &price_query()).is_err());
+    assert!(close(&mut w, &owner).is_err(), "closed once");
 }
 
 /// Design row 5 (mode A, D4): a requester that is its own prover creates its request claimed by
@@ -1753,6 +1873,7 @@ fn a_self_proving_request_commits_without_a_claim_and_pays_only_the_seat() {
         ("a prover fee", &(|t: &mut pqtlsn_sol_wire::ix::CreateRequest| t.prover_fee = 1) as &dyn Fn(&mut pqtlsn_sol_wire::ix::CreateRequest)),
         ("a named prover", &|t| t.prover = [7; 32]),
         ("a claim window", &|t| t.claim_window = 1),
+        ("a prover paid only on a match", &|t| t.prover_pay = rq::PAY_ON_MATCH),
     ] {
         let mut t = pqtlsn_sol_wire::ix::CreateRequest {
             prover_fee: 0,
@@ -1842,8 +1963,9 @@ fn a_closed_seat_cannot_come_back_at_its_address() {
     let rent = w.lamports(&pinned);
     let before = w.lamports(&owner.pubkey());
     w.send("close_seat", &[w.ix.close_seat(owner.pubkey(), pinned)], &[&owner]).unwrap();
-    // A tombstone stays: the magic alone, its rent kept, the rest back to the owner.
-    assert_eq!(w.data(&pinned), st::CLOSED_MAGIC);
+    // A tombstone stays: the magic and the owner, its rent kept, the rest back to the owner.
+    assert_eq!(w.data(&pinned)[..8], st::CLOSED_MAGIC);
+    assert_eq!(st::owner(&w.data(&pinned)), Some(owner.pubkey().to_bytes()));
     let tomb = w.lamports(&pinned);
     assert!(tomb > 0);
     assert_eq!(w.lamports(&owner.pubkey()), before + rent - tomb);
@@ -1863,7 +1985,7 @@ fn a_closed_seat_cannot_come_back_at_its_address() {
     // The same contents again: the address is taken by the tombstone.
     let same = w.ix.create_seat(owner.pubkey(), &GENESIS, &seat_key().public_key(), SEAT_EXPIRY);
     assert!(w.send("same_contents", &[same], &[&owner]).is_err());
-    assert_eq!(w.data(&pinned), st::CLOSED_MAGIC);
+    assert_eq!(w.data(&pinned)[..8], st::CLOSED_MAGIC);
     // A seat in the owner's name, not signed by the owner: refused.
     let mut unsigned = w.ix.create_seat(owner.pubkey(), &GENESIS, &pk, SEAT_EXPIRY + 2);
     unsigned.accounts[0] = AccountMeta::new(owner.pubkey(), false);
@@ -1952,6 +2074,61 @@ fn a_claim_that_lapses_unsealed_reopens_and_its_buffer_goes_back() {
     w.release(req, &s2, 71).unwrap();
     w.open(req).unwrap();
     assert_eq!(w.state(&req), rq::FULFILLED);
+}
+
+/// Review 2.1: a claim that lapsed unsealed needs nobody's `Settle`: the next `Claim` reopens the
+/// request and takes it in one instruction (inside the claim window it is still the first
+/// claimant's, and past the deadline nobody's). A named prover's lapsed request goes back only to
+/// that prover.
+#[test]
+fn a_claim_on_a_lapsed_claim_reopens_and_takes_it_at_once() {
+    let mut w = World::new();
+    let req = w.create_request(75, &price_query());
+    let second = Keypair::new();
+    w.svm.airdrop(&second.pubkey(), 1_000_000_000).unwrap();
+    let e = w.send("claim", &[w.ix.claim(second.pubkey(), req)], &[&second]).unwrap_err();
+    assert!(e.contains("Custom(1)"), "the first claim's window is still open: {e}");
+    w.svm.warp_to_slot(w.now().0 + CLAIM_WINDOW + 1);
+    assert_eq!(w.state(&req), rq::CLAIMED, "lapsed, nobody reopened it");
+    w.send("claim", &[w.ix.claim(second.pubkey(), req)], &[&second]).unwrap();
+    let d = w.data(&req);
+    assert_eq!((d[rq::STATE], d[rq::SETTLED]), (rq::CLAIMED, 0));
+    assert_eq!(d[rq::SUBMITTER..rq::SUBMITTER + 32], second.pubkey().to_bytes());
+    assert_eq!(u64::from_le_bytes(d[rq::CLAIM_SLOT..rq::CLAIM_SLOT + 8].try_into().unwrap()), w.now().0);
+    assert_eq!(w.balance(&w.ix.pdas.escrow(&req)), ESCROWED, "nothing moved");
+    // The new claimant commits and fulfils; the lapsed one no longer can.
+    let sats = [0x75; 32];
+    let records = canned::records(&canned::Spec::new(&http("{\"data\":{\"price\":4}}")), &sats);
+    let mut ctx = w.context(req);
+    ctx.submitter = second.pubkey().to_bytes();
+    let s = canned::session(&ctx, sats, [75; 32], records);
+    assert!(w.commit(req, &s).is_err(), "the lapsed claimant");
+    w.commit_by(req, &s, &second).unwrap();
+    w.release(req, &s, 75).unwrap();
+    w.open(req).unwrap();
+    assert_eq!(w.state(&req), rq::FULFILLED);
+
+    // Lapsed past the deadline: no claim takes it; it expires.
+    let late = w.create_request_with(76, &price_query(), 50, 10);
+    w.svm.warp_to_slot(w.now().0 + 51);
+    let e = w.send("claim", &[w.ix.claim(second.pubkey(), late)], &[&second]).unwrap_err();
+    assert!(e.contains("Custom(1)"), "past the deadline, a lapsed claim is not open: {e}");
+
+    // A named prover's lapsed request: another key cannot take it; the named one claims again.
+    let (q, tpl) = (price_query().encode(), template_bytes());
+    let p = w.prover.insecure_clone();
+    let named = w
+        .create_claimed(&pqtlsn_sol_wire::ix::CreateRequest {
+            prover: p.pubkey().to_bytes(),
+            ..w.pool_terms(77, &q, &tpl, DEADLINE_IN, CLAIM_WINDOW)
+        })
+        .unwrap();
+    w.svm.warp_to_slot(w.now().0 + CLAIM_WINDOW + 1);
+    let e = w.send("claim", &[w.ix.claim(second.pubkey(), named)], &[&second]).unwrap_err();
+    assert!(e.contains("Custom(27)"), "{e}");
+    assert_eq!(w.state(&named), rq::CLAIMED, "a refused claim reopens nothing");
+    w.send("claim", &[w.ix.claim(p.pubkey(), named)], &[&p]).unwrap();
+    assert_eq!(u64::from_le_bytes(w.data(&named)[rq::CLAIM_SLOT..rq::CLAIM_SLOT + 8].try_into().unwrap()), w.now().0);
 }
 
 /// A pool request asking `queries` of one response, claimed by the world's prover.
@@ -2082,7 +2259,9 @@ fn create_with_policy(w: &mut World, nonce: u64, shape: u8, disclosure: u8, fact
 fn create_with_queries(w: &mut World, nonce: u64, shape: u8, disclosure: u8, fact_policy: [u8; 34], q: &[u8]) -> Result<Address, String> {
     let tpl = template_bytes();
     let p = w.prover.insecure_clone();
-    if shape == rq::SHAPE_JOINT {
+    // A pool request is joint and discloses the response; a tail or a fact is self-proving (the
+    // world's prover is then its own requester).
+    if shape == rq::SHAPE_JOINT && disclosure == rq::DISCLOSE_FULL {
         let terms = pqtlsn_sol_wire::ix::CreateRequest { shape, disclosure, fact_policy, ..w.pool_terms(nonce, q, &tpl, DEADLINE_IN, CLAIM_WINDOW) };
         let req = w.create(&terms)?;
         w.send("claim", &[w.ix.claim(p.pubkey(), req)], &[&p]).unwrap();
@@ -2120,6 +2299,16 @@ fn the_request_policy_is_fixed_at_creation_and_checked_at_commit() {
     assert!(create_with_policy(&mut w, 141, rq::SHAPE_JOINT, 2, [0; 34]).is_err(), "unknown disclosure");
     assert!(create_with_policy(&mut w, 142, rq::SHAPE_JOINT, rq::DISCLOSE_FULL, fact).is_err(), "fact bytes on a full request");
     assert!(create_with_policy(&mut w, 143, rq::SHAPE_JOINT, rq::DISCLOSE_FACT, [9; 34]).is_err(), "a malformed fact");
+    // Review 7.3: a fact is about the credential that fetched it, the requester's own, so a pool
+    // request never discloses one.
+    let (q, tpl) = (price_query().encode(), template_bytes());
+    let pool_fact = pqtlsn_sol_wire::ix::CreateRequest {
+        disclosure: rq::DISCLOSE_FACT,
+        fact_policy: fact,
+        ..w.pool_terms(144, &q, &tpl, DEADLINE_IN, CLAIM_WINDOW)
+    };
+    let e = w.create(&pool_fact).unwrap_err();
+    assert!(e.contains("Custom(24)"), "a pool fact: {e}");
 
     let resp_408 = b"HTTP/1.1 408 Request Timeout\r\nDate: Wed, 09 Dec 2026 07:00:00 GMT\r\nContent-Length: 0\r\n\r\n".to_vec();
     let run = |w: &mut World, nonce: u64, shape: u8, split: u8, resp: &[u8]| -> Result<Address, String> {
@@ -2179,13 +2368,16 @@ fn the_request_policy_is_fixed_at_creation_and_checked_at_commit() {
     assert!(err.contains("Custom(26)"), "a secret released for a fact request: {err}");
     assert_eq!(w.state(&req), rq::COMMITTED);
     // The submitter never posted its fact: at the window's end the request expires with every
-    // amount back, and the seat, which had nothing to sign, is not recorded silent.
-    let (bp, br) = (w.balance(&w.prover_token), w.balance(&w.requester_token));
-    w.settle_late(req).unwrap();
+    // amount back to its requester (the self-proving prover), and the seat, which had nothing to
+    // sign, is not recorded silent.
+    let bp = w.balance(&w.prover_token);
+    w.svm.warp_to_slot(w.release_end(&req) + 1);
+    let prover_token = w.prover_token;
+    w.settle_with(req, prover_token).unwrap();
     let d = w.data(&req);
     assert_eq!(d[rq::STATE], rq::EXPIRED);
     assert_eq!(d[rq::RESULT_CODE..rq::RESULT_CODE + 4], rq::EXPIRED_FACT_UNPOSTED.to_le_bytes(), "not the seat's silence");
-    assert_eq!((w.balance(&w.prover_token) - bp, w.balance(&w.requester_token) - br), (0, ESCROWED));
+    assert_eq!(w.balance(&w.prover_token) - bp, SEAT_FEE + BUILDER_ON_SEAT);
 }
 
 /// A FACT request concludes only on the value its submitter posted (selective-disclosure study
@@ -2270,11 +2462,13 @@ fn a_fact_concludes_only_on_the_value_the_submitter_posted() {
     assert!(release(&mut w, &good, 521).is_err(), "a second release by the seat");
     assert!(w.release(req, &s, 530).is_err(), "the secret release stays shut");
     println!("fact release: {cu} CU");
-    // A fact is an outcome like any: the prover, the seat and the builders' share of both.
-    let (bp, br, bs, bb) = (w.balance(&w.prover_token), w.balance(&w.requester_token), w.earned(), w.built());
-    w.settle(req).unwrap();
-    let paid = (w.balance(&w.prover_token) - bp, w.balance(&w.requester_token) - br, w.earned() - bs, w.built() - bb);
-    assert_eq!(paid, (PROVER_FEE, 0, SEAT_FEE, BUILDER_ON_PROVER + BUILDER_ON_SEAT));
+    // A fact is an outcome like any: the seat and the builders' share of its fee (a self-proving
+    // request has no prover fee), nothing back to the requester.
+    let (bp, bs, bb) = (w.balance(&w.prover_token), w.earned(), w.built());
+    let prover_token = w.prover_token;
+    w.settle_with(req, prover_token).unwrap();
+    let paid = (w.balance(&w.prover_token) - bp, w.earned() - bs, w.built() - bb);
+    assert_eq!(paid, (0, SEAT_FEE, BUILDER_ON_SEAT));
 }
 
 /// C12, a fact bound to its subject (design v4 §3.4): a policy with the subject flag needs exactly

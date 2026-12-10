@@ -236,6 +236,7 @@ fn request(a: &Args, c: &Ctx) -> Res<(Address, String, Landed)> {
         mode: rq::MODE_SELF,
         shape: rq::SHAPE_JOINT,
         disclosure: rq::DISCLOSE_FULL,
+        prover_pay: rq::PAY_ON_ANSWER,
         fact_policy: [0; rq::FACT_POLICY_LEN],
         prover: [0; 32],
         spki_sha256: spki,

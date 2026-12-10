@@ -27,20 +27,22 @@ pub const CREATE_SEAT: u8 = 31;
 /// that signed no release, over [`Rotation::digest`]. `payer` pays the rent of the new key's record
 /// (`key`, [`crate::account::KEY_SEED`]): a key with a record, the seat's own included, is refused.
 pub const ROTATE_SEAT_ROOT: u8 = 32;
-/// `[payer s w, requester s, request w, escrow w, seat w, requester_token w, mint,
+/// `[payer s w, requester s, request w, escrow w, seat, requester_token w, mint,
 /// token_program, system, builder_token]` with [`CreateRequest`] data: the fields in order, the server name, template
 /// bytes and url each after its length, then the queries (1 to `MAX_QUERIES` of `QUERY_SIZE` bytes). The payer pays the rent of the request and
 /// its escrow and gets it back at [`CLOSE_REQUEST`]; the requester escrows the prover fee, the
 /// seat fee and the builders' share of each
 /// ([`crate::account::request::escrow_total`]). `builder_token` is the builders' associated
 /// Token-2022 account for the pinned mint, which must exist and take a plain transfer: a request
-/// is never funded against a missing destination. (Tag 6, a request without its policy fields, is
-/// retired.)
-pub const CREATE_REQUEST: u8 = 30;
+/// is never funded against a missing destination. (Tag 6, a request without its policy fields, and
+/// tag 30, a request without [`crate::account::request::PROVER_PAY`], are retired.)
+pub const CREATE_REQUEST: u8 = 42;
 /// `[prover s, request w]`: becomes the submitter of an open request
 /// ([`crate::account::request::MODE_POOL`]), if the request names no prover or names it
 /// ([`crate::account::request::PROVER`]). A claim posts nothing: it holds the request for the
-/// claim window, after which, with nothing sealed, `Settle` reopens it.
+/// claim window, after which, with nothing sealed, `Settle` reopens it, and so does a `Claim`
+/// itself: a claimed request whose claim lapsed unsealed before the deadline is taken by the next
+/// claim directly (a buffer the lapsed claimant began is then an orphan, see [`CLOSE_BUFFER`]).
 pub const CLAIM: u8 = 7;
 /// `[submitter s, request w, seat, buffer w]` `statement (STATEMENT_LEN), buffer_len u32`: the
 /// statement, and the response buffer ([`crate::account::request::BUFFER`]): an account of the
@@ -56,11 +58,14 @@ pub const COMMIT: u8 = 8;
 /// statement commits to: the request is then released.
 pub const RELEASE: u8 = 33;
 // Tag 11 (the Merkle-proved stream) is retired: the response is opened from the sealed buffer.
-/// `[request w, escrow w, seat w, prover_token w, requester_token w, seat_owner_token w, mint,
+/// `[request w, escrow w, seat, prover_token w, requester_token w, seat_owner_token w, mint,
 /// token_program, builder_token w]`: pays out the outcome (see [`crate::account::request`]) once nothing can change
 /// it, or reopens a pool request whose claim lapsed unsealed before the deadline (a buffer it
 /// began is an orphan, see [`CLOSE_BUFFER`]). The seat fee goes to a token account of the seat's
-/// owner. With each fee paid goes its builders' share
+/// owner. `requester_token` is read only when the requester is owed a refund, and paid only if it
+/// is a plain Token-2022 account of the requester's that takes a transfer; otherwise the refund
+/// stays in the escrow, for [`CLOSE_REQUEST`] to deliver, and the workers are paid all the same.
+/// With each fee paid goes its builders' share
 /// ([`crate::account::request::BUILDER_ON_PROVER`], [`crate::account::request::BUILDER_ON_SEAT`])
 /// to `builder_token`, which must be the builders' associated token account (refused otherwise);
 /// if that account no longer exists or no longer takes a plain transfer (its owner closed it or
@@ -78,9 +83,10 @@ pub const CLOSE_REQUEST: u8 = 13;
 /// before this one (if earlier than it was), so the key releases and rotates in no later
 /// transaction, this slot's included. Refused at slot 0, which has no slot before it.
 pub const EXPIRE_SEAT: u8 = 34;
-/// `[owner s w, seat w]`: the owner closes a seat no unsettled request names (see
-/// [`crate::account::seat`]); its rent, less [`crate::account::seat::CLOSED_LEN`] bytes' worth
-/// (the tombstone left at the address), to the owner.
+/// `[owner s w, seat w]`: the owner closes its seat, at any time (see [`crate::account::seat`]):
+/// its rent, less [`crate::account::seat::CLOSED_LEN`] bytes' worth (the tombstone left at the
+/// address, which keeps the owner for the seat fees still to settle), to the owner. Requests naming
+/// it are never released after this and expire as usual.
 pub const CLOSE_SEAT: u8 = 35;
 
 /// `[submitter s, request, buffer w]` `offset u32, bytes`: the submitter writes `bytes` into the
@@ -141,14 +147,18 @@ fn put(out: &mut [u8], at: &mut usize, b: &[u8]) -> Option<()> {
 }
 
 /// [`CREATE_REQUEST`] data after the tag: `nonce u64, prover_fee u64, seat_fee u64,
-/// deadline_slot u64, claim_window u64, mode u8, shape u8, disclosure u8, fact_policy (34), prover
+/// deadline_slot u64, claim_window u64, mode u8, shape u8, disclosure u8, prover_pay u8,
+/// fact_policy (34), prover
 /// (32), spki_sha256 (32), name_len u8, name, template (32), template_len u16, template bytes,
 /// url_len u16, url, query` (the query's bytes are the rest: `pqtlsn_sol_extract::Query`).
 ///
 /// In [`crate::account::request::MODE_SELF`] the prover fee, the prover and the claim window are
-/// zero (the requester is its own prover) and the template's bytes may be left out; in
-/// [`crate::account::request::MODE_POOL`] the claim window is positive, the template's bytes are
-/// given and the shape is [`crate::account::request::SHAPE_JOINT`]. When given, the program
+/// zero and `prover_pay` is [`crate::account::request::PAY_ON_ANSWER`] (the requester is its own
+/// prover) and the template's bytes may be left out; in [`crate::account::request::MODE_POOL`] the
+/// claim window is positive, the template's bytes are given, the shape is
+/// [`crate::account::request::SHAPE_JOINT`] and the disclosure is
+/// [`crate::account::request::DISCLOSE_FULL`] (a fact is self-proving only: its credential is the
+/// requester's). When given, the program
 /// recomputes [`crate::digest::template_digest`] from them and refuses a `template` that differs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CreateRequest<'a> {
@@ -164,6 +174,9 @@ pub struct CreateRequest<'a> {
     /// (`crate::fact::FactPolicy` bytes, zero otherwise).
     pub shape: u8,
     pub disclosure: u8,
+    /// [`crate::account::request::PROVER_PAY`]: whether an [`crate::account::request::UNANSWERED`]
+    /// outcome pays the prover.
+    pub prover_pay: u8,
     pub fact_policy: [u8; crate::account::request::FACT_POLICY_LEN],
     /// In a pool request the only key that may claim it, or zero for any
     /// ([`crate::account::request::PROVER`]).
@@ -184,7 +197,7 @@ impl<'a> CreateRequest<'a> {
     pub const fn len(&self) -> usize {
         1 + 5 * 8
             + 1
-            + 2
+            + 3
             + crate::account::request::FACT_POLICY_LEN
             + 32
             + 32
@@ -213,7 +226,7 @@ impl<'a> CreateRequest<'a> {
         for v in [self.nonce, self.prover_fee, self.seat_fee, self.deadline_slot, self.claim_window] {
             put(out, &mut at, &v.to_le_bytes())?;
         }
-        put(out, &mut at, &[self.mode, self.shape, self.disclosure])?;
+        put(out, &mut at, &[self.mode, self.shape, self.disclosure, self.prover_pay])?;
         put(out, &mut at, &self.fact_policy)?;
         put(out, &mut at, &self.prover)?;
         put(out, &mut at, &self.spki_sha256)?;
@@ -244,6 +257,7 @@ impl<'a> CreateRequest<'a> {
         let mode = take(1)?[0];
         let shape = take(1)?[0];
         let disclosure = take(1)?[0];
+        let prover_pay = take(1)?[0];
         let fact_policy = take(crate::account::request::FACT_POLICY_LEN)?.try_into().ok()?;
         let prover = take(32)?.try_into().ok()?;
         let spki_sha256 = take(32)?.try_into().ok()?;
@@ -265,6 +279,7 @@ impl<'a> CreateRequest<'a> {
             mode,
             shape,
             disclosure,
+            prover_pay,
             fact_policy,
             prover,
             spki_sha256,
@@ -340,6 +355,7 @@ mod tests {
             mode: crate::account::request::MODE_POOL,
             shape: crate::account::request::SHAPE_JOINT,
             disclosure: crate::account::request::DISCLOSE_FULL,
+            prover_pay: crate::account::request::PAY_ON_MATCH,
             fact_policy: [3; 34],
             prover: [4; 32],
             spki_sha256: [8; 32],
@@ -355,7 +371,7 @@ mod tests {
         assert_eq!(out[0], CREATE_REQUEST);
         assert_eq!(CreateRequest::parse(&out[1..n]), Some(c));
         // Cut inside the url: its length no longer fits.
-        let cut = 1 + 6 * 8 + 1 + 2 + 34 + 32 + 1 + 15 + 32 + 2 + 18 + 2 + 3;
+        let cut = 1 + 5 * 8 + 4 + 34 + 32 + 32 + 1 + 15 + 32 + 2 + 18 + 2 + 3;
         assert_eq!(CreateRequest::parse(&out[1..cut]), None);
         assert_eq!(c.encode(&mut out[..n - 1]), None);
     }
