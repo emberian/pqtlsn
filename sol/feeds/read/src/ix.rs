@@ -1,0 +1,179 @@
+//! The feeds program's instructions: a one-byte tag, then the data parsed here. A retired tag is
+//! never reused. Account lists are in `docs/FEEDS.md` §2.
+
+pub const CREATE_TOPIC: u8 = 0;
+pub const RECORD: u8 = 1;
+pub const SPONSOR: u8 = 2;
+pub const TOP_UP: u8 = 3;
+pub const SET_TERMS: u8 = 4;
+pub const REQUEST_WITHDRAW: u8 = 5;
+pub const WITHDRAW: u8 = 6;
+pub const CLOSE_SPONSORSHIP: u8 = 7;
+pub const CLOSE_LATEST: u8 = 8;
+pub const CLOSE_TOPIC: u8 = 9;
+pub const CREATE_TALLY: u8 = 10;
+pub const ATTEST: u8 = 11;
+pub const FINALIZE_TALLY: u8 = 12;
+pub const CLOSE_TALLY: u8 = 13;
+pub const POST_SIGNED: u8 = 14;
+pub const CLOSE_SIGNED_VALUE: u8 = 15;
+pub const CLOSE_SOURCE_KEY: u8 = 16;
+
+/// Custom error codes (`ProgramError::Custom`).
+pub mod err {
+    pub const NOT_OWNER: u32 = 1;
+    pub const BAD_MAGIC: u32 = 2;
+    pub const BAD_ADDRESS: u32 = 3;
+    pub const BAD_DATA: u32 = 4;
+    pub const NOT_NEWER: u32 = 5;
+    pub const NOT_LISTED: u32 = 6;
+    pub const NOT_PINNED: u32 = 7;
+    pub const TOO_EARLY: u32 = 8;
+    pub const WRONG_STATE: u32 = 9;
+    pub const IN_USE: u32 = 10;
+    pub const NOT_SIGNER: u32 = 11;
+    pub const LEAF_USED: u32 = 12;
+    pub const SIGNATURE: u32 = 13;
+    /// A key topic's Latest does not carry the root, or the Latests disagree.
+    pub const KEY: u32 = 14;
+    /// `NotReading(Rn)`: check `n` of the reading rule failed.
+    pub const NOT_READING: u32 = 100;
+    #[must_use]
+    pub const fn not_reading(n: u8) -> u32 {
+        NOT_READING + n as u32
+    }
+}
+
+fn u64_at(d: &[u8], at: usize) -> Option<u64> {
+    crate::u64_at(d, at)
+}
+
+/// `CreateTopic`: `name_len u8, name, template_digest (32), query_index u8, query (QUERY_SIZE),
+/// max_skew_s u32, template_len u16, template`, nothing after.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CreateTopic<'a> {
+    pub terms: crate::Terms<'a>,
+    pub template: &'a [u8],
+}
+
+impl<'a> CreateTopic<'a> {
+    #[must_use]
+    pub fn parse(d: &'a [u8]) -> Option<Self> {
+        let n = usize::from(*d.first()?);
+        let name = d.get(1..1 + n)?;
+        let mut at = 1 + n;
+        let template_digest = crate::arr(d, at)?;
+        at += 32;
+        let query_index = *d.get(at)?;
+        at += 1;
+        let query = d.get(at..at + crate::QUERY_SIZE)?;
+        at += crate::QUERY_SIZE;
+        let max_skew_s = crate::u32_at(d, at)?;
+        at += 4;
+        let tl = usize::from(u16::from_le_bytes(crate::arr(d, at)?));
+        at += 2;
+        let template = d.get(at..at + tl)?;
+        (d.len() == at + tl).then_some(Self { terms: crate::Terms { name, template_digest, query_index, query, max_skew_s }, template })
+    }
+}
+
+/// `Sponsor`: `id u64, rate u64, cap u64, n u8, seats (n × 32), amount u64`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sponsor<'a> {
+    pub id: u64,
+    pub rate: u64,
+    pub cap: u64,
+    pub seats: &'a [u8],
+    pub amount: u64,
+}
+
+impl<'a> Sponsor<'a> {
+    #[must_use]
+    pub fn parse(d: &'a [u8]) -> Option<Self> {
+        let n = usize::from(*d.get(24)?);
+        let seats = d.get(25..25 + 32 * n)?;
+        let amount = u64_at(d, 25 + 32 * n)?;
+        (d.len() == 33 + 32 * n).then_some(Self { id: u64_at(d, 0)?, rate: u64_at(d, 8)?, cap: u64_at(d, 16)?, seats, amount })
+    }
+}
+
+/// `CreateTally`'s data, which is also what its address commits to
+/// ([`crate::layout::tally::terms_digest`]): `not_before i64, window_slots u64, expiry_slot u64,
+/// retain_slots u64, n u8, k u8, q u8, seats (n × 32), name_only u8, n_keys u8, keys (n_keys ×
+/// 32)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TallyTerms<'a> {
+    pub not_before: i64,
+    pub window_slots: u64,
+    pub expiry_slot: u64,
+    pub retain_slots: u64,
+    pub k: u8,
+    pub q: u8,
+    pub seats: &'a [u8],
+    pub name_only: u8,
+    pub keys: &'a [u8],
+}
+
+impl<'a> TallyTerms<'a> {
+    #[must_use]
+    pub fn parse(d: &'a [u8]) -> Option<Self> {
+        let n = usize::from(*d.get(32)?);
+        let seats = d.get(35..35 + 32 * n)?;
+        let at = 35 + 32 * n;
+        let name_only = *d.get(at)?;
+        let nk = usize::from(*d.get(at + 1)?);
+        let keys = d.get(at + 2..at + 2 + 32 * nk)?;
+        (d.len() == at + 2 + 32 * nk).then_some(Self {
+            not_before: crate::i64_at(d, 0)?,
+            window_slots: u64_at(d, 8)?,
+            expiry_slot: u64_at(d, 16)?,
+            retain_slots: u64_at(d, 24)?,
+            k: d[33],
+            q: d[34],
+            seats,
+            name_only,
+            keys,
+        })
+    }
+}
+
+/// `PostSigned`: `label (32), timestamp i64, len u8, value (len), key_index u8, pubkey (40), path
+/// (6 × 32), signature (868)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PostSigned<'a> {
+    pub label: [u8; 32],
+    pub timestamp: i64,
+    pub value: &'a [u8],
+    pub key_index: u8,
+    pub pubkey: [u8; pqtlsn_sol_wire::jorts::PK_LEN],
+    pub path: [[u8; 32]; crate::k::DEPTH],
+    pub signature: &'a [u8; pqtlsn_sol_wire::jorts::SIG_LEN],
+}
+
+impl<'a> PostSigned<'a> {
+    pub const FIXED: usize = 32 + 8 + 1 + 1 + pqtlsn_sol_wire::jorts::PK_LEN + 32 * crate::k::DEPTH + pqtlsn_sol_wire::jorts::SIG_LEN;
+
+    #[must_use]
+    pub fn parse(d: &'a [u8]) -> Option<Self> {
+        let len = usize::from(*d.get(40)?);
+        if len > crate::MAX_VALUE || d.len() != Self::FIXED + len {
+            return None;
+        }
+        let value = &d[41..41 + len];
+        let at = 41 + len;
+        let mut path = [[0u8; 32]; crate::k::DEPTH];
+        for (i, p) in path.iter_mut().enumerate() {
+            *p = crate::arr(d, at + 41 + 32 * i)?;
+        }
+        let sig_at = at + 41 + 32 * crate::k::DEPTH;
+        Some(Self {
+            label: crate::arr(d, 0)?,
+            timestamp: crate::i64_at(d, 32)?,
+            value,
+            key_index: d[at],
+            pubkey: crate::arr(d, at + 1)?,
+            path,
+            signature: d.get(sig_at..)?.try_into().ok()?,
+        })
+    }
+}

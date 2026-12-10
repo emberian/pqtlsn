@@ -1,0 +1,14 @@
+[package]
+name = "pqtlsn-feeds-read"
+description = "pqtlsn-feeds as its readers see it: the account layouts, the rule that makes a sol-pqtlsn request a reading of a topic, agree and median over a reader's own seats, the bounty, and idea K's signed values. no_std, no allocation."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+pqtlsn-sol-wire = { path = "../../../crates/pqtlsn-sol-wire" }
+pqtlsn-sol-extract = { path = "../../../crates/pqtlsn-sol-extract" }
+
+[dev-dependencies]
+pqtlsn-crypto = { path = "../../../crates/pqtlsn-crypto" }

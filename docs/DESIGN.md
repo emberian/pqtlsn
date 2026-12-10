@@ -15,8 +15,9 @@ This is the builder's reference. Each part carries one of these marks:
 | **ruled, not built** | decided by the owner; no code yet |
 | **open** | an unanswered question |
 
-Byte layouts are in [`LAYOUTS.md`](LAYOUTS.md), which is generated from `crates/pqtlsn-sol-wire`. The layer above (feeds,
-tallies with k and q, an escrow example, signed values) is specified in [`FEEDS.md`](FEEDS.md) and not built. The full
+Byte layouts are in [`LAYOUTS.md`](LAYOUTS.md), which is generated from `crates/pqtlsn-sol-wire`. The layer above (topics and
+their latest readings per seat, sponsorships, tallies with k and q, signed values, a reader library and a fetcher) is
+built in `sol/feeds` and described in [`FEEDS.md`](FEEDS.md); the escrow example is `sol/escrow`. The full
 design, written for a hostile reviewer, is `pqtlsn-research/SOL_PQTLSN_DESIGN_v4_2026-12-09.md`. It carries the open
 questions, trust statements, economics and attack table, and its §9 rules on every point of two outside critiques.
 
@@ -380,5 +381,6 @@ address written in a field the account holder controls, or an id the consumer is
 - **Decided, not built:**
   - `share_root` out of the statement;
   - a warning, before a request is created, that the response will be public.
-- **The layer above** (FEEDS.md): specified, not built. Offered to an outside builder to write; we review.
+- **The layer above** (FEEDS.md): built in `sol/feeds` (the program `pqtlsn-feeds`, deployed immutable; the reader
+  library, the fetcher, the keeper `pqtlsn-sol feeds keep`), and the escrow example in `sol/escrow`.
 - **Deferred:** mode T, threshold signing, other suites on-chain.

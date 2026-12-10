@@ -1,0 +1,27 @@
+[package]
+name = "pqtlsn-feeds"
+description = "pqtlsn-feeds: topics, the newest reading of each from each seat, sponsorships that pay for refreshes, tallies settled by counting seats, and values a source signs itself, over sol-pqtlsn request accounts. No admin; deployed immutable."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+crate-type = ["cdylib", "lib"]
+
+[features]
+no-entrypoint = []
+
+[dependencies]
+pinocchio = { version = "0.12", default-features = false, features = ["cpi", "account-resize"] }
+pinocchio-system = { version = "0.7.1", default-features = false }
+pqtlsn-sol-wire = { path = "../../../crates/pqtlsn-sol-wire" }
+pqtlsn-sol-extract = { path = "../../../crates/pqtlsn-sol-extract" }
+pqtlsn-feeds-read = { path = "../read" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("solana"))'] }
+
+# Host builds (checks, and the client linking the layouts) derive program addresses in software.
+[target.'cfg(not(target_os = "solana"))'.dependencies]
+solana-address = { version = "2.8", features = ["curve25519"] }

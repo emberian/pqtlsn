@@ -93,15 +93,22 @@ jobs:
       - name: clippy
         working-directory: sol
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
-      - name: SBF builds (program, consumer, compute-unit probes)
+      - name: SBF builds (program, consumer, compute-unit probes, feeds)
         working-directory: sol
         run: |
           for c in program consumer bench; do
             (cd "$c" && cargo-build-sbf --arch v3 -- --locked --ignore-rust-version)
           done
+          # pqtlsn-feeds as its LiteSVM tests load it: reading the base program at [0x9d; 32] on a
+          # cluster of genesis [7; 32] (sol/client/tests/feeds.rs).
+          (cd feeds/program && PQTLSN_FEEDS_BASE_PROGRAM=BcGQUH7bqpdZuDGgUuDFgSAmKw2bjynjj4e29g34JJdz \
+            PQTLSN_FEEDS_GENESIS=US517G5965aydkZ46HS38QLi7UQiSojurfbQfKCELFx \
+            cargo-build-sbf --arch v3 --sbf-out-dir ../../target/deploy/litesvm -- --locked --ignore-rust-version)
       - name: LiteSVM and host tests
         working-directory: sol
-        run: cargo test --locked -p pqtlsn-sol-program -p pqtlsn-sol-consumer -p pqtlsn-sol-client --lib --test e2e --test probes
+        run: |
+          cargo test --locked -p pqtlsn-sol-program -p pqtlsn-sol-consumer -p pqtlsn-sol-client --lib --test e2e --test probes --test feeds
+          cargo test --locked -p pqtlsn-feeds-read -p pqtlsn-feeds-fetch --lib
 
   lean:
     runs-on: ubuntu-24.04

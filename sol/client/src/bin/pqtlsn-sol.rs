@@ -906,6 +906,13 @@ fn demo(a: &Args) -> Res<()> {
 
 fn main() {
     let v: Vec<String> = std::env::args().collect();
+    if v.get(1).map(String::as_str) == Some("feeds") {
+        if let Err(e) = pqtlsn_sol_client::feeds::cli(&v[2..]) {
+            eprintln!("error: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if v.get(1).map(String::as_str) == Some("escrow") {
         if let Err(e) = pqtlsn_sol_client::escrow::cli(&v[2..]) {
             eprintln!("error: {e}");

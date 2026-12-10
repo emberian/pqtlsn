@@ -328,8 +328,9 @@ prover it names (`create-request --prover ADDR`); the prover fee is paid when th
 (FULFILLED or UNANSWERED), and a lapsed claim reopens the request. A pool request is joint. The template is on-chain,
 so a prover knows what to fetch. Only a dated status 200 whose value is absent, `null` or of another type is a
 usable negative (`account::negative`). Prover automation is `pqtlsn prover-daemon` (watching for OPEN requests,
-deciding which to take, claiming, running the session, uploading, settling). **Missing:** a measured picture of what a prover spends per request against what it is offered, and anything
-beyond one request per question: recurring feeds, aggregation over several servers or several provers. **First
+deciding which to take, claiming, running the session, uploading, settling). **Missing:** a measured picture of what a prover spends per request against what it is offered, and aggregation
+over several provers. Recurring readings of one question, combined across seats, are the feeds layer (`sol/feeds`,
+[`FEEDS.md`](FEEDS.md)), refreshed by `pqtlsn-sol feeds keep`. **First
 step:** run one pool request by hand end to end (the recipe above with `--template-file` instead of `--self`,
 `claim` before the session) and record each party's transactions and SOL; that is
 the cost model a payout scheme has to beat.

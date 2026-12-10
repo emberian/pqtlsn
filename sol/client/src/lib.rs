@@ -5,6 +5,7 @@
 
 pub mod canned;
 pub mod escrow;
+pub mod feeds;
 pub mod lockfile;
 pub mod rpc;
 pub mod token;

@@ -18,6 +18,9 @@ path = "src/bin/pqtlsn-registry-sentry.rs"
 pqtlsn-crypto = { path = "../../crates/pqtlsn-crypto" }
 pqtlsn-sol-wire = { path = "../../crates/pqtlsn-sol-wire" }
 pqtlsn-sol-extract = { path = "../../crates/pqtlsn-sol-extract" }
+# pqtlsn-feeds' layouts, reading rule and reader calls, for `pqtlsn_sol_client::feeds` and `pqtlsn-sol feeds`.
+pqtlsn-feeds-read = { path = "../feeds/read" }
+pqtlsn-feeds-fetch = { path = "../feeds/fetch" }
 pqtlsn-sol-program = { path = "../program", features = ["no-entrypoint"] }
 solana-address = { version = "=2.8.0", features = ["curve25519"] }
 solana-instruction = "~3.5.0"

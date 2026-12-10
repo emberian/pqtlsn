@@ -3144,6 +3144,49 @@ fn every_unit_escrowed_is_paid_out_for_random_fees() {
     }
 }
 
+/// pqtlsn-feeds records a reading this program itself fulfilled, and pays a sponsorship's bounty
+/// to the request's requester (`feeds.rs` refutes every check on byte-for-byte request images).
+/// Needs the feeds program built for LiteSVM (`sol/client/tests/feeds.rs` says how).
+#[test]
+fn a_fulfilled_request_is_a_feeds_reading_and_earns_its_bounty() {
+    use pqtlsn_feeds_read::{bounty, layout::latest as la, layout::sponsorship as sp};
+    use pqtlsn_sol_client::feeds::{FeedsIx, Topic};
+    let mut w = World::new();
+    let feeds = Address::new_from_array([0xfe; 32]);
+    let so = std::env::var_os("PQTLSN_FEEDS_SO")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../target/deploy/litesvm/pqtlsn_feeds.so"));
+    w.svm.add_program_from_file(feeds, so).expect("the feeds program built for LiteSVM");
+    let f = FeedsIx { program: feeds, base: w.program };
+    let topic = Topic { name: SERVER_NAME.to_vec(), template: template_bytes(), query_index: 0, query: price_query().encode(), max_skew_s: 3_600 };
+    let payer = w.payer.pubkey();
+    w.send("feeds create_topic", &[f.create_topic(payer, &topic)], &[]).unwrap();
+    let t = f.topic(&topic);
+    let funder = Keypair::new();
+    w.svm.airdrop(&funder.pubkey(), 1_000_000_000).unwrap();
+    let funder_token = token_acct(&mut w.svm, &funder.pubkey(), 1_000_000);
+    let seat = w.seat;
+    w.send("feeds sponsor", &[f.sponsor(funder.pubkey(), t, funder_token, 1, 10, 5_000, &[seat], 1_000_000)], &[&funder]).unwrap();
+    let sponsorship = f.sponsorship(&t, &funder.pubkey(), 1);
+    let req = happy(&mut w, 1, &canned::Spec::new(&http(&body_of(300))));
+    let mut clock: solana_clock::Clock = w.svm.get_sysvar();
+    clock.unix_timestamp += 120;
+    w.svm.set_sysvar(&clock);
+    let (kt, before) = (w.requester_token, w.balance(&w.requester_token));
+    w.send("feeds record", &[f.record(payer, t, req, seat, kt, &[sponsorship])], &[]).unwrap();
+    let latest = f.latest(&t, &seat);
+    let l = w.data(&latest);
+    assert_eq!(&l[la::VALUE..la::VALUE + usize::from(l[la::VALUE_LEN])], b"0.0421");
+    assert_eq!(l[la::REQUEST..la::REQUEST + 32], req.to_bytes());
+    let at = |d: &[u8], o: usize| u64::from_le_bytes(d[o..o + 8].try_into().unwrap());
+    let date = at(&l, la::DATE);
+    assert_eq!(date, at(&w.data(&req), rq::RESULT_DATE));
+    let created = at(&w.data(&sponsorship), sp::CREATED_UNIX) as i64;
+    let (_, paid) = bounty::refresh(bounty::Slot { last_paid: created, banked: 0 }, 10, 5_000, clock.unix_timestamp, date, 3_600, u64::MAX);
+    assert!(paid > 0);
+    assert_eq!(w.balance(&kt) - before, paid, "the bounty, to the requester");
+}
+
 /// An earlier build of the program, for the in-place upgrade tests: `var` if set, else
 /// `sol/target/deploy/upgrade/<file>`. `sol/DEPLOY.md` ("Upgrading") says how each is built.
 fn upgrade_so(var: &str, file: &str) -> PathBuf {
