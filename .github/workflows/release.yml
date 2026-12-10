@@ -1,0 +1,157 @@
+name: release binaries
+
+# Builds the prover's binaries (`pqtlsn`, `pqtlsn-sol`) for every platform with release/build.sh,
+# rebuilds each one from a second checkout path to check its bytes, and publishes them as workflow
+# artifacts with SHA256SUMS, release.json and a build provenance attestation.
+#
+# It runs only when started by hand, and it creates no release and no tag: cutting a release from its
+# artifacts is the owner's decision (docs/RELEASES.md says how).
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: commit, branch or tag to build
+        required: true
+        default: main
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_TOOLCHAIN: nightly-2026-06-21
+  ZIG_VERSION: 0.16.0
+  ZIG_SHA256_X86_64_LINUX: 70e49664a74374b48b51e6f3fdfbf437f6395d42509050588bd49abe52ba3d00
+  CARGO_ZIGBUILD_VERSION: 0.24.1
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Linux: static musl binaries, both architectures cross-built by zig from one x86_64 host.
+          - { target: x86_64-unknown-linux-musl, os: ubuntu-24.04, exact: true }
+          - { target: aarch64-unknown-linux-musl, os: ubuntu-24.04, exact: true }
+          # macOS: the SDK and linker are the runner image's Xcode; see docs/RELEASES.md.
+          - { target: aarch64-apple-darwin, os: macos-15, exact: false }
+          - { target: x86_64-apple-darwin, os: macos-15, exact: false }
+          # Windows: MSVC, static CRT.
+          - { target: x86_64-pc-windows-msvc, os: windows-2025, exact: false }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+          path: a
+      - name: toolchain
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target ${{ matrix.target }}
+      - name: zig and cargo-zigbuild (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          curl -sSfL -o zig.tar.xz "https://ziglang.org/download/$ZIG_VERSION/zig-x86_64-linux-$ZIG_VERSION.tar.xz"
+          echo "$ZIG_SHA256_X86_64_LINUX  zig.tar.xz" | sha256sum -c -
+          tar -xJf zig.tar.xz -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/zig-x86_64-linux-$ZIG_VERSION" >> "$GITHUB_PATH"
+          cargo install --locked "cargo-zigbuild@$CARGO_ZIGBUILD_VERSION"
+      - name: aws-lc's prebuilt assembly (Windows)
+        # aws-lc-sys assembles its x86_64 code with NASM, which the runner image does not carry; it
+        # ships the assembled objects for this case.
+        if: runner.os == 'Windows'
+        run: echo "AWS_LC_SYS_PREBUILT_NASM=1" >> "$GITHUB_ENV"
+      - name: build
+        run: |
+          export SOURCE_DATE_EPOCH=$(git -C a log -1 --format=%ct)
+          a/release/build.sh ${{ matrix.target }} "$RUNNER_TEMP/out-a"
+      # The same commit from a second checkout path and a second target directory: any byte that
+      # depends on where it was built shows up here. On Linux a difference fails the job; elsewhere it is
+      # recorded in release.json (docs/RELEASES.md says why).
+      - name: rebuild elsewhere and compare
+        id: rebuild
+        run: |
+          mkdir -p "$RUNNER_TEMP/second"
+          cp -R a "$RUNNER_TEMP/second/checkout"
+          export SOURCE_DATE_EPOCH=$(git -C a log -1 --format=%ct)
+          CARGO_TARGET_DIR="$RUNNER_TEMP/second/target" "$RUNNER_TEMP/second/checkout/release/build.sh" ${{ matrix.target }} "$RUNNER_TEMP/out-b"
+          same=true
+          for f in "$RUNNER_TEMP"/out-a/*; do
+            cmp "$f" "$RUNNER_TEMP/out-b/$(basename "$f")" || same=false
+          done
+          echo "same=$same" >> "$GITHUB_OUTPUT"
+          echo "${{ matrix.target }} rebuilt from another path: same bytes = $same"
+          if [ "$same" != true ] && [ "${{ matrix.exact }}" = true ]; then exit 1; fi
+          echo "{\"target\": \"${{ matrix.target }}\", \"same_bytes_on_rebuild\": $same}" > "$RUNNER_TEMP/out-a/rebuild-${{ matrix.target }}.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bin-${{ matrix.target }}
+          path: ${{ runner.temp }}/out-a/*
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+          path: a
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: bin-*
+          path: dl
+          merge-multiple: true
+      - name: SHA256SUMS and release.json
+        run: |
+          mkdir dist
+          mv dl/pqtlsn-* dist/
+          cd dist
+          sha256sum pqtlsn-* | sort -k2 > SHA256SUMS
+          python3 - "$(git -C ../a rev-parse HEAD)" "$RUST_TOOLCHAIN" "$ZIG_VERSION" ../dl <<'EOF'
+          import hashlib, json, os, sys
+          commit, toolchain, zig, rebuilds = sys.argv[1:]
+          same = {}
+          for f in os.listdir(rebuilds):
+              if f.startswith("rebuild-"):
+                  r = json.load(open(os.path.join(rebuilds, f)))
+                  same[r["target"]] = r["same_bytes_on_rebuild"]
+          version = next(l.split('"')[1] for l in open("../a/Cargo.toml") if l.startswith("version = "))
+          artifacts = []
+          for name in sorted(os.listdir(".")):
+              if not name.startswith("pqtlsn"):
+                  continue
+              data = open(name, "rb").read()
+              stem = name.removesuffix(".exe")
+              binary = "pqtlsn-sol" if stem.startswith("pqtlsn-sol-") else "pqtlsn"
+              target = stem[len(binary) + 1:]
+              artifacts.append({
+                  "name": name, "binary": binary, "target": target,
+                  "sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data),
+                  "same_bytes_on_rebuild": same[target],
+                  "cross_machine_reproducible": target.endswith("-linux-musl"),
+              })
+          json.dump({
+              "format": "pqtlsn-release/1", "version": version, "commit": commit,
+              "rust_toolchain": toolchain, "zig": zig, "recipe": "release/build.sh",
+              "artifacts": artifacts,
+          }, open("release.json", "w"), indent=2)
+          EOF
+          cat SHA256SUMS release.json
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/pqtlsn-*
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: dist/*
+          if-no-files-found: error
