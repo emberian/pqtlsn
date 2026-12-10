@@ -187,6 +187,8 @@ pub struct Net {
     echo: Vec<[u8; 32]>,
     /// A receive still waiting at this instant fails and aborts the session ([`Net::set_deadline`]).
     deadline: Option<Instant>,
+    /// A receive that has waited this long fails and aborts the session ([`Net::set_idle`]).
+    idle: Option<Duration>,
 }
 
 fn nonce(ctr: u64) -> [u8; 12] {
@@ -237,6 +239,13 @@ impl Net {
     /// prover waiting on a stalled server, frees the session's memory and its admission slot.
     pub fn set_deadline(&mut self, deadline: Option<Instant>) {
         self.deadline = deadline;
+    }
+
+    /// Fail, and abort the session, if any one receive waits `idle` (`None`: no limit): how a
+    /// prover bounds a seat that goes silent mid-session, whose phases it does not time itself
+    /// (review K8).
+    pub fn set_idle(&mut self, idle: Option<Duration>) {
+        self.idle = idle;
     }
 
     /// Mark the session dead so that every blocked party returns.
@@ -325,6 +334,10 @@ impl Net {
             if self.deadline.is_some_and(|d| Instant::now() >= d) {
                 self.abort();
                 return Err(MpcError::Protocol("a peer missed the phase deadline"));
+            }
+            if self.idle.is_some_and(|i| started.elapsed() >= i) {
+                self.abort();
+                return Err(MpcError::Protocol("a peer was silent past the idle limit"));
             }
         };
         self.stats.wait_ns.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -495,6 +508,7 @@ pub fn local_mesh(n: usize) -> (Vec<Net>, Arc<Stats>) {
             abort: abort.clone(),
             echo: vec![[0u8; 32]; n],
             deadline: None,
+            idle: None,
         })
         .collect();
     (nets, stats)
@@ -608,6 +622,7 @@ pub fn tcp_net(me: usize, links: Vec<Option<TcpStream>>) -> std::io::Result<(Net
         abort: Arc::new(AtomicBool::new(false)),
         echo: vec![[0u8; 32]; n],
         deadline: None,
+        idle: None,
     };
     Ok((net, stats))
 }
@@ -646,6 +661,7 @@ pub fn link_net(me: usize, links: Vec<Option<Box<dyn Link>>>) -> (Net, Arc<Stats
         abort: Arc::new(AtomicBool::new(false)),
         echo: vec![[0u8; 32]; n],
         deadline: None,
+        idle: None,
     };
     (net, stats)
 }
@@ -878,6 +894,22 @@ mod tests {
         assert_eq!(a.recv(1), Err(MpcError::Protocol("a peer missed the phase deadline")));
         assert!(t.elapsed() < Duration::from_secs(2));
         // The session is aborted for the other side too.
+        assert_eq!(b.send(0, vec![1]), Err(MpcError::PeerAborted));
+    }
+
+    /// Review K8: under an idle limit a receive that waits that long fails and aborts, and one
+    /// answered in time does not.
+    #[test]
+    fn a_silent_peer_misses_the_idle_limit() {
+        let (mut nets, _) = local_mesh(2);
+        let mut b = nets.pop().unwrap();
+        let mut a = nets.pop().unwrap();
+        a.set_idle(Some(Duration::from_millis(400)));
+        b.send(0, vec![7]).unwrap();
+        assert_eq!(a.recv(1).unwrap(), vec![7]);
+        let t = Instant::now();
+        assert_eq!(a.recv(1), Err(MpcError::Protocol("a peer was silent past the idle limit")));
+        assert!(t.elapsed() >= Duration::from_millis(400) && t.elapsed() < Duration::from_secs(3));
         assert_eq!(b.send(0, vec![1]), Err(MpcError::PeerAborted));
     }
 }

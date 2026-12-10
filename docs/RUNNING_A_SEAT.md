@@ -1,8 +1,10 @@
 # Running a seat
 
 A seat is the one party that runs a session with a prover and, once the prover has fixed the response's
-ciphertext on-chain, releases its key share. It never sees the response, and it signs nothing about its
-content. This page is for whoever operates one with `pqtlsn notary-daemon`. A seat in a browser tab is the
+ciphertext on-chain, releases its key share. Under a full disclosure it never sees the response, and it
+signs nothing about its content. Under a fact (`DISCLOSE_FACT`, DESIGN.md) it does see the response: the
+prover opens the committed records to it, and the seat checks the fact over every byte of them but the
+value, then signs the fact (and the subject and date, when asked), not the response. This page is for whoever operates one with `pqtlsn notary-daemon`. A seat in a browser tab is the
 page's (see the page's own notes); the rules on keys and the journal below hold for it too.
 
 What a seat is on-chain, the release message and the fee table are in [`DESIGN.md`](DESIGN.md).
@@ -89,8 +91,10 @@ enable `hold_connection_port`).
 The seat releases after it reads the request COMMITTED with its own statement digest. Reading at
 `finalized` from two endpoints on distinct hosts, which must agree, is the safe default; `confirmed`
 and a single endpoint are your choice, and a view that lies can only make the seat release early, once,
-over a commitment the prover cannot then match (DESIGN.md §5). The release is posted until it is seen at
-`finalized`.
+over a commitment the prover cannot then match (DESIGN.md §5). The release is posted until the configured
+view shows it: at `finalized` that is final; at `confirmed` a release on a fork the cluster drops is not
+posted again once the view has shown it. A separate signer (`notary-signer`) reads its own view, finalized,
+and waits up to 40 s for it to show the commitment a `confirmed` daemon asks it to release for.
 
 ## The Jorts key: leaves, rotation, expiry
 
@@ -130,7 +134,10 @@ If the journal is lost or you cannot be sure it is the latest:
 
 The ML-DSA seed has no journal on-chain; the signer's statement journal keeps it from signing two different
 statements for one session id. Restoring an old copy of that journal has the same shape of risk for
-off-chain receipts; treat it the same way.
+off-chain receipts; treat it the same way. Run one signer per ML-DSA key, always with its `--journal`: the
+signer holds the journal locked while it runs (a second signer on it refuses to start), and the journal
+names its key (a signer started on another key's journal refuses too); two signers on one key with two
+journals would each sign a different statement for one session id, and nothing can see that from here.
 
 ## Fees and closing
 

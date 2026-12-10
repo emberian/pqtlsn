@@ -275,15 +275,17 @@ enum Commands {
         #[arg(long)]
         notary: Option<String>,
         /// Let the notary dial this prover over WebRTC Direct (a browser tab seat,
-        /// `seat/web/rtc-direct.js`): bind a UDP endpoint at `ip:port`, write the 38- or 50-byte
-        /// registration (address and DTLS certificate hash) as hex to `--registration-out`, and
-        /// wait `--notary-direct-wait` seconds for the seat's data channel.
+        /// `seat/web/rtc-direct.js`): bind a UDP endpoint at `ip:port`, write the 54- or 66-byte
+        /// registration (address, DTLS certificate hash and the ticket that admits the seat: a
+        /// secret for the seat alone) as hex to `--registration-out`, and wait
+        /// `--notary-direct-wait` seconds for the seat's data channel.
         #[arg(long, conflicts_with = "notary")]
         notary_direct: Option<std::net::SocketAddr>,
         /// The address the seat reaches, if not the bound one (a forwarded or 1:1-NATed address).
         #[arg(long, requires = "notary_direct")]
         notary_direct_public: Option<std::net::SocketAddr>,
-        /// Where `--notary-direct` writes its registration (hex, one line); also printed on stderr.
+        /// Where `--notary-direct` writes its registration (hex, one line, mode 0600); also printed
+        /// on stderr.
         #[arg(long, requires = "notary_direct")]
         registration_out: Option<std::path::PathBuf>,
         #[arg(long, default_value_t = 600, requires = "notary_direct")]
@@ -772,8 +774,35 @@ fn direct_certificate(path: &std::path::Path) -> Result<(Vec<u8>, Vec<u8>), Stri
     }
 }
 
-/// Bind a WebRTC Direct endpoint, publish its registration, and take the first seat that opens a
-/// data channel to it. Nothing here claims a chain request, so the link is marked claimed at once
+/// Write `bytes` to `path` owner-only (mode 0600 where the platform has modes), whole or not at all
+/// (a temporary file, synced, then renamed): a WebRTC Direct registration, whose ticket admits a
+/// seat.
+fn write_private(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+    let at = |e: std::io::Error| format!("{}: {e}", path.display());
+    let tmp = path.with_extension("tmp");
+    let _ = std::fs::remove_file(&tmp);
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    let mut f = o.open(&tmp).map_err(at)?;
+    std::io::Write::write_all(&mut f, bytes).and_then(|()| f.sync_all()).map_err(at)?;
+    std::fs::rename(&tmp, path).map_err(at)
+}
+
+/// The registration a WebRTC Direct endpoint with the certificate kept at `cert_file` will have at
+/// `addr` (`--seat-direct-public`, else the bound address), without binding it: what a pool prover
+/// gives its tab seats ahead of any session.
+fn direct_registration(cert_file: &std::path::Path, addr: std::net::SocketAddr) -> Result<pqtlsn_transport::registration::Registration, String> {
+    let (cert, key) = direct_certificate(cert_file)?;
+    let ticket = pqtlsn_transport::registration::ticket(&key);
+    let certhash = pqtlsn_transport::rtc::certhash(&pqtlsn_transport::rtc::certificate_from_der(cert, key));
+    Ok(pqtlsn_transport::registration::Registration { addr, certhash, ticket })
+}
+
+/// Bind a WebRTC Direct endpoint, hand out its registration (a secret: its ticket is what admits a
+/// browser, `pqtlsn_transport::registration`), and take the first seat that opens a data channel
+/// to it; a dialer without the ticket never gets one. Nothing here claims a chain request, so the link is marked claimed at once
 /// (a chain-ordered prover's request names its one seat; the seat admits only that request).
 fn accept_direct(d: &DirectArgs) -> Result<(pqtlsn_transport::rtc::DirectEndpoint, Box<dyn pqtlsn_mpc::net::Link>), String> {
     use pqtlsn_transport::admission::{Admission, Bounds};
@@ -790,12 +819,34 @@ fn accept_direct(d: &DirectArgs) -> Result<(pqtlsn_transport::rtc::DirectEndpoin
     let reg = hex::encode(ep.registration().encode());
     eprintln!("registration {reg} (WebRTC Direct at {}); waiting for the seat", ep.registration().addr);
     if let Some(path) = &d.registration_out {
-        std::fs::write(path, format!("{reg}\n")).map_err(|e| format!("{}: {e}", path.display()))?;
+        write_private(path, format!("{reg}\n").as_bytes())?;
     }
     let a = ep.accept(d.wait).ok_or_else(|| format!("no seat opened a data channel in {} s", d.wait.as_secs()))?;
     eprintln!("seat connected from {}", a.peer);
     a.permit.claimed(std::time::Instant::now()).map_err(|e| format!("admission: {e:?}"))?;
     Ok((ep, a.link))
+}
+
+/// A TCP connection to a seat at `addr` (`host:port`), each address tried for at most 30 s.
+fn connect_seat(addr: &str) -> Result<std::net::TcpStream, String> {
+    use std::net::ToSocketAddrs;
+    let mut last = format!("notary {addr}: resolves to no address");
+    for a in addr.to_socket_addrs().map_err(|e| format!("notary {addr}: {e}"))? {
+        match std::net::TcpStream::connect_timeout(&a, Duration::from_secs(30)) {
+            Ok(s) => return Ok(s),
+            Err(e) => last = format!("notary {addr} ({a}): {e}"),
+        }
+    }
+    Err(last)
+}
+
+/// How long the prover waits for any one message of a remote seat before it gives the session
+/// up (review K8): the seat's own longest wait (its chain timeout, for the finalized commitment
+/// before a release; else five minutes) plus its phase and idle allowances
+/// (`pqtlsn_mpc::daemon::Deadlines`), so only a seat that has stopped answering is given up on.
+fn seat_idle(sol: Option<&Sol>) -> Duration {
+    let d = pqtlsn_mpc::daemon::Deadlines::default();
+    sol.map_or(Duration::from_secs(300), |s| s.timeout) + d.phase + d.idle
 }
 
 /// A roster file: `{"threshold": t, "seats": [{"address": "host:port", "key": "<hex>"}, ...]}`.
@@ -900,8 +951,9 @@ fn notarize(
             s
         }
         Remote::Pair(addr) => {
-            let link = std::net::TcpStream::connect(addr).map_err(|e| format!("notary {addr}: {e}"))?;
+            let link = connect_seat(addr)?;
             let mut s = pqtlsn_mpc::remote::connect_prover(cfg, policy, link).map_err(|e| e.to_string())?;
+            s.parties[0].party.net.set_idle(Some(seat_idle(sol)));
             s.prepare().map_err(|e| e.to_string())?;
             s
         }
@@ -910,6 +962,7 @@ fn notarize(
             // The endpoint's driver carries the link: it lives as long as the session.
             _direct_endpoint = Some(endpoint);
             let mut s = pqtlsn_mpc::remote::connect_prover_link(cfg, policy, link).map_err(|e| e.to_string())?;
+            s.parties[0].party.net.set_idle(Some(seat_idle(sol)));
             s.prepare().map_err(|e| e.to_string())?;
             s
         }

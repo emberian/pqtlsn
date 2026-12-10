@@ -17,7 +17,7 @@ but runs only by hand and deploys only when the repository variable `PAGES_PUBLI
 | `page.js` | loads and checks everything else | subresource integrity (`sha384`) in `index.html` |
 | `worker.js` | the seat's Web Worker: supplies the wasm's imports | `page.js`, against the manifest |
 | `pqtlsn_seat.wasm` | the seat (`seat/wasm`: the notary of `pqtlsn-mpc`) | `page.js`, against the manifest; its hash is shown on the page |
-| `rtc-direct.js` | WebRTC Direct to a prover from its 38-byte registration | `page.js`, against the manifest |
+| `rtc-direct.js` | WebRTC Direct to a prover from its 54- or 66-byte registration (address, certificate hash, ticket) | `page.js`, against the manifest |
 | `chain.js`, `solana.js` | the chain-ordered session: seat account, RPC reads, transactions, wallet | `page.js`, against the manifest |
 | `SHA256SUMS` | the SHA-256 of every file above | |
 
@@ -58,7 +58,7 @@ uncommitted changes names the commit with `-dirty`.
 
 ## Using it
 
-- **A relayed session** (`?direct=<registration hex>&engine=asymmetric`): the tab dials the prover
+- **A relayed session** (`?engine=asymmetric#direct=<registration hex>`): the tab dials the prover
   (`pqtlsn notarize-2pc --notary-direct <ip:port>` prints the registration) and serves one
   session; the prover's receipt names the tab's ML-DSA-87 key, which the page shows
   (`pqtlsn verify <receipt> --pin <it>`).

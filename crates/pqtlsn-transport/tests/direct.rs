@@ -38,7 +38,7 @@ fn pattern(n: usize, seed: u8) -> Vec<u8> {
 fn direct_link_carries_megabytes_both_ways_in_order() {
     let ep = endpoint(Bounds::default());
     let reg = ep.registration();
-    assert_eq!(reg.encode().len(), 38);
+    assert_eq!(reg.encode().len(), 54);
     let down = pattern(6 << 20, 3);
     let up = pattern(1 << 20, 11);
     let (d2, u2) = (down.clone(), up.clone());
@@ -68,6 +68,28 @@ fn direct_link_carries_megabytes_both_ways_in_order() {
     let ep = prover.join().unwrap();
     drop(l);
     drop(ep);
+}
+
+/// Review D1 (Devin, transports): a dialer that knows the endpoint's address and certificate hash
+/// but not its ticket (a stranger who found the port, or holds an old ticketless registration)
+/// gets no data channel at all, so it cannot take the place of the seat that holds the ticket,
+/// which then connects.
+#[test]
+fn a_dialer_without_the_ticket_gets_no_channel_and_the_ticket_holder_does() {
+    use pqtlsn_transport::registration::Registration;
+    let ep = endpoint(Bounds { max_per_source: 4, ..Bounds::default() });
+    let reg = ep.registration();
+    for wrong in [[0u8; 16], {
+        let mut t = reg.ticket;
+        t[15] ^= 1;
+        t
+    }] {
+        let stranger = Registration { ticket: wrong, ..reg };
+        assert!(dial_direct(&stranger, "127.0.0.1:0".parse().unwrap(), Duration::from_secs(3)).is_err(), "a channel without the ticket");
+        assert!(ep.accept(Duration::from_millis(200)).is_none(), "the endpoint accepted a ticketless dialer");
+    }
+    let _seat = dial_direct(&reg, "127.0.0.1:0".parse().unwrap(), Duration::from_secs(10)).expect("the ticket holder connects");
+    assert!(ep.accept(Duration::from_secs(5)).is_some());
 }
 
 #[test]

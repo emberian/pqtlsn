@@ -11,11 +11,12 @@
 //    the page sends as a transaction signed by the same key.
 // 4. "Close seat": once no unsettled request names it, the owner closes it (rent back).
 //
-// Query parameters prefill the form: rpc= (repeatable), program=, direct=, commitment=,
-// min_seat_fee=, expiry_slots=, engine= (repeatable), server= (repeatable), signer=throwaway.
+// Query parameters prefill the form: rpc= (repeatable), program=, commitment=, min_seat_fee=,
+// expiry_slots=, engine= (repeatable), server= (repeatable), signer=throwaway; the registration
+// comes from the fragment's #direct= (page.js: it is a secret).
 // window.seatChain exposes the same steps to a test driver.
 
-export async function start({ makeSeat, showEvent, status, finish, load, q, $ }) {
+export async function start({ makeSeat, showEvent, status, finish, load, q, direct, $ }) {
   const sol = await load("solana.js");
   const box = $("chain");
   box.classList.remove("hidden");
@@ -35,7 +36,7 @@ export async function start({ makeSeat, showEvent, status, finish, load, q, $ })
   box.append(el("h2", {}, "Chain-ordered session"));
   const rpcIn = field("RPC endpoints (yours, not the prover's; comma-separated, distinct hosts)", "rpc", q.getAll("rpc").join(", "), "https://… or a validator on this machine, http://127.0.0.1:8899");
   const programIn = field("Program id", "program", q.get("program"));
-  const regIn = field("Prover's WebRTC Direct registration (hex)", "registration", q.get("direct"));
+  const regIn = field("Prover's WebRTC Direct registration (hex, a secret)", "registration", direct);
   const feeIn = field("Least seat fee (DREGG base units)", "min-fee", q.get("min_seat_fee") || "0");
   const expiryIn = field("Seat key lifetime (slots)", "expiry", q.get("expiry_slots") || "216000", "about a day at 400 ms slots");
   const signerSel = el("select", { id: "signer" });

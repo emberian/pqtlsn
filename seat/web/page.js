@@ -3,8 +3,11 @@
 // modules and the wasm are fetched from this origin, their SHA-256 compared with the manifest's,
 // and only then run (the worker and modules from blob: URLs of exactly the checked bytes).
 //
+// In the fragment (never sent to any server; the registration is a secret: its ticket admits the
+// seat, crates/pqtlsn-transport/src/registration.rs):
+//   #direct=<hex>              the prover's WebRTC Direct registration (54 or 66 bytes)
+// A direct= in the query is refused: the query goes to whoever serves the page.
 // Parameters in the query:
-//   direct=<hex>               the prover's WebRTC Direct registration (38 or 50 bytes)
 //   link=ws://host:port/link   a WebSocket bridge to the prover instead (default without direct:
 //                              this host's /link)
 //   mode=jspi|sab              how the worker blocks (default: jspi where available)
@@ -14,6 +17,9 @@
 "use strict";
 
 const q = new URLSearchParams(location.search);
+const fragment = new URLSearchParams(location.hash.slice(1));
+if (q.has("direct")) throw new Error("the registration goes in the fragment (#direct=...), never the query: the query reaches the page's server");
+const directParam = fragment.get("direct");
 const $ = (id) => document.getElementById(id);
 window.seatEvents = [];
 window.seatDone = false;
@@ -188,8 +194,8 @@ async function makeSeat({ onEvent }) {
   };
   worker.postMessage({ type: "init", mode, wasm }, [wasm]);
 
-  // `direct`: the prover's registration (hex); default the query's direct=, else the bridge.
-  async function serve({ args, onEvent: ev, onRelease, direct = q.get("direct") }) {
+  // `direct`: the prover's registration (hex); default the fragment's direct=, else the bridge.
+  async function serve({ args, onEvent: ev, onRelease, direct = directParam }) {
     handlers.onEvent = ev || onEvent;
     handlers.onRelease = onRelease || null;
     $("config").textContent = `mode ${mode}, ${direct ? "WebRTC Direct" : "link " + defaultLink()}${args ? ", " + args.replace(/\n/g, ", ") : ""}`;
@@ -237,7 +243,7 @@ async function main() {
   // A chain-ordered session is started from its form (chain.js); a relayed one at once.
   if (q.get("chain") === "1") {
     const chain = await load("chain.js");
-    return chain.start({ makeSeat, showEvent, status, finish, load, q, $ });
+    return chain.start({ makeSeat, showEvent, status, finish, load, q, direct: directParam, $ });
   }
   const args = [...q.getAll("server").map((s) => `server=${s}`), ...q.getAll("engine").map((e) => `engine=${e}`)].join("\n");
   status("starting");

@@ -259,7 +259,9 @@ The seat holds the secret xor the prover's pad, never the secret: the applicatio
 `release_masked` and `pad_commit` programs, theorems `mask_eval` and `padCommit_eval`) gives the seat
 `SATS_0 ⊕ pad` and both parties `Keccak-256("pqtlsn/pad" ‖ pad ‖ salt)`, which the seat signs. The pad goes
 on-chain only at `Seal`, once `R` is fixed: with it public earlier, the seat would hold the secret and could
-seal records of its own for a party on the prover's path. The program xors the release with the pad and takes
+seal records of its own for a party on the prover's path. (A `Seal` included but failed publishes the pad
+too; the buffer is then still the submitter's alone, holding the records it received before the pad left
+it, so what it seals is unchanged unless the prover itself colludes with the seat.) The program xors the release with the pad and takes
 it only if the result opens the secret's commitment in the statement, so a release that does not is the
 seat's and lands nothing (`pqtlsn_sol_wire::release::open`; `crates/pqtlsn-mpc/tests/release_masked.rs` runs the
 emitted circuit through it). The seat releases until the deadline or, for a late seal, 150 slots after it.

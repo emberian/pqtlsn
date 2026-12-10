@@ -16,22 +16,24 @@
 //!   the request's bytes from the account alone;
 //! - a seat this daemon knows how to reach: `seats` maps a seat account to `"host:port"` (its
 //!   daemon, by TCP) or to `"direct"` (a browser tab that dials this prover over WebRTC Direct, at
-//!   `direct.bind`; the endpoint is bound only while a request this daemon claimed runs).
+//!   `direct.bind`; the endpoint is bound only while a request this daemon claimed runs). Its DTLS
+//!   certificate is kept in `direct.cert` (made on first use), so its registration is the same for
+//!   every session: the daemon writes it at start to `<work>/registration.hex` (mode 0600), and
+//!   the operator gives it to those seats. It is a secret: its ticket is what admits a browser.
 //!
 //! **What it exposes to the network.** Nothing at all with TCP seats only: it dials out (the RPC
 //! endpoints, the seats, the servers). With `direct`, one UDP port while a claimed session runs;
-//! the first data channel opened on it is that session's seat link (the session's own link layer
-//! authenticates it, and a link that is not the request's seat cannot release, so the session fails
-//! and the request expires with every amount returned to its requester; the daemon loses the
-//! transaction fees of that attempt). Before any claim nothing listens, so the unclaimed-link pool of
-//! `pqtlsn_transport::admission` is never exposed to strangers by this daemon.
+//! it answers only a browser whose ICE ufrag carries the registration's ticket, so a stranger who
+//! finds the port gets no data channel (`pqtlsn_transport::registration`); the session's own link
+//! layer then authenticates the seat. Before any claim nothing listens, so the unclaimed-link pool
+//! of `pqtlsn_transport::admission` is never exposed to strangers by this daemon.
 //!
 //! ```json
 //! { "rpc": ["https://rpc.example.org", "https://rpc2.example.net"], "program": "<base58>",
 //!   "keypair": "/etc/pqtlsn-prover/prover.json", "confirmed": false, "sol_client": null,
 //!   "min_prover_fee": 1000000000, "servers": ["api.kraken.com"],
 //!   "seats": { "<seat base58>": "seat.example.org:47910", "<seat base58>": "direct" },
-//!   "direct": { "bind": "0.0.0.0:47920", "public": null },
+//!   "direct": { "bind": "0.0.0.0:47920", "public": null, "cert": "/var/lib/pqtlsn-prover/direct.cert" },
 //!   "poll_s": 10, "timeout_s": 300, "work": "/var/lib/pqtlsn-prover", "log": "-" }
 //! ```
 
@@ -59,7 +61,8 @@ struct Config {
     min_prover_fee: u64,
     servers: Option<Vec<String>>,
     seats: HashMap<[u8; 32], Reach>,
-    direct: Option<(std::net::SocketAddr, Option<std::net::SocketAddr>)>,
+    /// `direct.bind`, `direct.public`, `direct.cert`.
+    direct: Option<(std::net::SocketAddr, Option<std::net::SocketAddr>, PathBuf)>,
     poll: Duration,
     timeout_s: u64,
     work: PathBuf,
@@ -91,7 +94,11 @@ fn parse_config(text: &str) -> Result<Config, String> {
             let addr = |k: &str| {
                 d.get(k).and_then(|x| x.as_str()).map(|x| x.parse::<std::net::SocketAddr>().map_err(|e| format!("config: direct.{k}: {e}")))
             };
-            Some((addr("bind").ok_or("config: direct.bind")??, addr("public").transpose()?))
+            let cert = d
+                .get("cert")
+                .and_then(|x| x.as_str())
+                .ok_or("config: direct.cert (the file that keeps the DTLS certificate, so the registration its seats hold stays the same)")?;
+            Some((addr("bind").ok_or("config: direct.bind")??, addr("public").transpose()?, PathBuf::from(cert)))
         }
     };
     if direct.is_none() && seats.values().any(|r| *r == Reach::Direct) {
@@ -220,6 +227,12 @@ pub(crate) fn prover_daemon(path: &str) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let sol_client = c.sol_client.clone().unwrap_or_else(|| exe.with_file_name(if cfg!(windows) { "pqtlsn-sol.exe" } else { "pqtlsn-sol" }));
     log.line(serde_json::json!({ "event": "start", "prover": base58(&me), "program": c.program, "seats": c.seats.len() }));
+    if let Some((bind, public, cert)) = &c.direct {
+        let reg = super::direct_registration(cert, public.unwrap_or(*bind))?;
+        let out = c.work.join("registration.hex");
+        super::write_private(&out, format!("{}\n", hex::encode(reg.encode())).as_bytes())?;
+        log.line(serde_json::json!({ "event": "direct_registration", "file": out, "addr": reg.addr.to_string() }));
+    }
     let mut refused: HashMap<[u8; 32], String> = HashMap::new();
     // Requests this daemon has claimed or tried to claim: never tried twice.
     let mut tried = std::collections::HashSet::new();
@@ -285,11 +298,12 @@ pub(crate) fn prover_daemon(path: &str) -> Result<(), String> {
                         cmd.args(["--seat-tcp", addr]);
                     }
                     Reach::Direct => {
-                        let (bind, public) = c.direct.expect("checked at load");
+                        let (bind, public, cert) = c.direct.clone().expect("checked at load");
                         cmd.args(["--seat-direct", &bind.to_string()]);
                         if let Some(p) = public {
                             cmd.args(["--seat-direct-public", &p.to_string()]);
                         }
+                        cmd.arg("--seat-direct-cert").arg(cert);
                     }
                 }
                 let out = cmd.stdin(std::process::Stdio::null()).output();
@@ -374,5 +388,38 @@ mod tests {
     fn a_direct_seat_needs_a_direct_endpoint() {
         let text = format!(r#"{{"rpc": ["127.0.0.1:1"], "program": "p", "keypair": "k", "seats": {{"{}": "direct"}}}}"#, base58(&SEAT));
         assert!(parse_config(&text).unwrap_err().contains("direct"));
+        // Review D1: a direct endpoint needs the file that keeps its certificate (and so its ticket).
+        let text = format!(
+            r#"{{"rpc": ["127.0.0.1:1"], "program": "p", "keypair": "k", "seats": {{"{}": "direct"}}, "direct": {{"bind": "127.0.0.1:47920"}}}}"#,
+            base58(&SEAT)
+        );
+        assert!(parse_config(&text).unwrap_err().contains("direct.cert"));
+    }
+
+    /// Review D1: the registration the daemon writes at start, from its kept certificate, is the
+    /// one the endpoint `prove --seat-direct-cert` binds with that certificate hands out, ticket
+    /// included, on every run.
+    #[test]
+    fn the_daemons_registration_is_the_endpoints_on_every_run() {
+        use pqtlsn_transport::admission::{Admission, Bounds};
+        use pqtlsn_transport::rtc::{certificate_from_der, DirectConfig, DirectEndpoint};
+        let dir = std::env::temp_dir().join(format!("pqtlsn-daemon-direct-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cert_file = dir.join("direct.cert");
+        let _ = std::fs::remove_file(&cert_file);
+        let bind: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let public: std::net::SocketAddr = "198.51.100.7:47920".parse().unwrap();
+        let reg = super::super::direct_registration(&cert_file, public).unwrap();
+        assert_eq!(super::super::direct_registration(&cert_file, public).unwrap(), reg, "the same file, the same registration");
+        let (cert, key) = super::super::direct_certificate(&cert_file).unwrap();
+        let ep = DirectEndpoint::bind(DirectConfig {
+            bind,
+            public: Some(public),
+            cert: certificate_from_der(cert, key),
+            admission: Admission::new(Bounds::default()),
+        })
+        .unwrap();
+        assert_eq!(ep.registration(), reg);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

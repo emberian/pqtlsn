@@ -13,7 +13,7 @@
 //! retransmission timeouts) when this end sends with it. Counting both ends' datagrams gives the
 //! path's loss in each direction without a packet capture.
 //!
-//! Prints `REG <hex>` (the 38-byte registration; its address is the emulator's when one runs),
+//! Prints `REG <hex>` (the 54-byte registration, ticket included; its address is the emulator's when one runs),
 //! then serves every browser that dials: `echo` sends back what it gets, `replay` plays the
 //! prover's side of a recorded session (`record_trace`) and prints `RESULT {json}`. `D` is the
 //! one-way delay, so the round trip is `2 D`. The process exits when its stdin closes, so no
@@ -41,7 +41,7 @@ fn main() {
         // trace (normally notary.trace).
         let hex = std::env::args().nth(2).expect("dial <registration hex>");
         let bytes: Vec<u8> = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect();
-        let reg = Registration::decode(&bytes).expect("a 38- or 50-byte registration");
+        let reg = Registration::decode(&bytes).expect("a 54- or 66-byte registration");
         let t = Trace::from_text(&std::fs::read_to_string(arg("--trace").expect("--trace")).unwrap()).unwrap();
         let bind: SocketAddr = arg("--bind").unwrap_or_else(|| "127.0.0.1:0".into()).parse().unwrap();
         let sock = std::net::UdpSocket::bind(bind).unwrap();
@@ -94,7 +94,7 @@ fn main() {
     .unwrap();
     let mut reg = ep.registration();
     if shimmed {
-        reg = Registration { addr: emulator(bind, reg.addr, delay, rate, queue), certhash: reg.certhash };
+        reg = Registration { addr: emulator(bind, reg.addr, delay, rate, queue), ..reg };
     }
     println!("REG {}", reg.encode().iter().map(|b| format!("{b:02x}")).collect::<String>());
     std::thread::spawn(|| {

@@ -38,12 +38,13 @@ server sends back does not.
 **Reaching the seat.** Nothing on-chain carries a network address; the seat's operator tells you where it is.
 - `--seat-tcp host:port`: a seat daemon (`pqtlsn notary-daemon`).
 - `--seat-direct ip:port`: a seat in a browser tab dials this prover over WebRTC Direct. The prover binds a
-  UDP port there and prints a registration (its address and its DTLS certificate's hash, 38 or 50 bytes, as
-  hex); give it to the tab. If the prover is behind a NAT with a forwarded port, `--seat-direct-public` is
-  the address the tab reaches. The first data channel opened is taken as the seat's link. The session's own
-  ML-KEM-1024 / ML-DSA-87 link layer authenticates it, and a link that is not the request's seat cannot
-  produce the release, so the request then expires and its escrow returns to you; what you lose is that
-  attempt's transaction fees.
+  UDP port there and prints a registration (its address, its DTLS certificate's hash and a 16-byte ticket
+  derived from the certificate's key: 54 or 66 bytes, as hex); give it to the tab, and to nobody else. The
+  prover answers only a browser whose ICE ufrag carries the ticket, so a stranger who finds the port gets no
+  data channel and cannot take the seat's place; the session's own ML-KEM-1024 / ML-DSA-87 link layer then
+  authenticates the seat. `--seat-direct-cert FILE` keeps the certificate, so the registration (ticket
+  included) stays the same across runs; without it each run has a fresh one. If the prover is behind a NAT
+  with a forwarded port, `--seat-direct-public` is the address the tab reaches.
 
 **Costs** (DESIGN.md §6): the seat fee you offer, about nine transactions, and a float of rent returned at
 close. The prover peaks near 3 GB of memory in a session.
@@ -87,7 +88,7 @@ answers it with `pqtlsn prove --request`, and repeats. Configuration (all fields
   "keypair": "/var/lib/pqtlsn-prover/prover.json",
   "min_prover_fee": 1000000000, "servers": ["api.kraken.com"],
   "seats": { "<seat account>": "seat.example.org:47910", "<another seat>": "direct" },
-  "direct": { "bind": "0.0.0.0:47920", "public": null },
+  "direct": { "bind": "0.0.0.0:47920", "public": null, "cert": "/var/lib/pqtlsn-prover/direct.cert" },
   "poll_s": 10, "timeout_s": 300, "work": "/var/lib/pqtlsn-prover", "log": "/var/log/pqtlsn-prover.log" }
 ```
 
@@ -101,7 +102,10 @@ daemon claims it. A request it has claimed or tried is never tried again.
 
 **What it exposes.** With TCP seats only, nothing: it dials out to the RPC endpoints, the seats and the
 servers. With a seat reached `"direct"` (a browser tab), one UDP port while a session it has claimed runs,
-and the first data channel opened there is that session's seat link (as for `prove --seat-direct` above).
+which answers only the holder of its registration's ticket (as for `prove --seat-direct` above). The
+certificate is kept in `direct.cert` (made on first use), so the registration is the same for every
+session; the daemon writes it at start to `<work>/registration.hex` (mode 0600): give it to those seats
+only.
 Before a claim nothing listens, so strangers never see the pre-claim pool of `pqtlsn-transport`.
 
 **Pricing.** A session costs the prover CPU and memory (up to about 3 GB at its peak), about nine

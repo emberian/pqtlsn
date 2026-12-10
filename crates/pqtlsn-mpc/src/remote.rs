@@ -433,7 +433,16 @@ pub fn connect_prover_link_as(cfg: Config, policy: FlightPolicy, link: Box<dyn L
     connect_prover_on(cfg, policy, LinkStream::new(link), identity)
 }
 
-fn connect_prover_on(cfg: Config, policy: FlightPolicy, mut stream: impl Conn, identity: mldsa::SigningKey) -> Result<Session> {
+/// How long the prover waits for each reply of the seat in the hello (its verdict, key and puzzle,
+/// then its go): a seat that accepts and stays silent ends the attempt instead of holding the
+/// prover (review K8). A notary reads the chain before answering (`check_hello`), well within it.
+pub const PROVER_HELLO: Duration = Duration::from_secs(60);
+
+fn connect_prover_on(cfg: Config, policy: FlightPolicy, stream: impl Conn, identity: mldsa::SigningKey) -> Result<Session> {
+    connect_prover_within(cfg, policy, stream, identity, PROVER_HELLO)
+}
+
+fn connect_prover_within(cfg: Config, policy: FlightPolicy, mut stream: impl Conn, identity: mldsa::SigningKey, hello: Duration) -> Result<Session> {
     let server_name = policy.server_name.clone();
     if cfg.mode != Mode::TwoParty {
         return Err(MpcError::Protocol("a remote notary serves the two-party mode"));
@@ -446,6 +455,7 @@ fn connect_prover_on(cfg: Config, policy: FlightPolicy, mut stream: impl Conn, i
     let mut prg = Prg::from_os();
     let nonce = prg.seed();
     let cfg_bytes = encode_config(&cfg);
+    stream.set_timeouts(Some(hello)).map_err(|_| MpcError::PeerAborted)?;
     write_block(&mut stream, MAGIC)?;
     write_block(&mut stream, &cfg_bytes)?;
     write_block(&mut stream, &identity.public_key())?;
@@ -470,6 +480,7 @@ fn connect_prover_on(cfg: Config, policy: FlightPolicy, mut stream: impl Conn, i
     if verdict != b"go" {
         return Err(MpcError::Refused(refusal_reason(&verdict)));
     }
+    stream.set_timeouts(None).map_err(|_| MpcError::PeerAborted)?;
     let (net, stats) = stream.into_net(0).map_err(|_| MpcError::PeerAborted)?;
     let roster = vec![identity.public_key(), notary_key];
     let mut session = Session::remote_prover(cfg, policy, Party::new(net, sid), stats, std::sync::Arc::new(identity), roster);
@@ -692,8 +703,17 @@ pub(crate) fn check_hello(
     if notary.limits.provers.as_ref().is_some_and(|p| !p.contains(&pqtlsn_crypto::keccak::sha3_256(prover_key))) {
         return Err(b"prover not served");
     }
-    // Chain-ordered release: the session's request account is claimed and before its deadline,
-    // on the chain this seat watches, before anything is allocated (A5).
+    if cfg.release == crate::quorum::ReleaseOrder::ChainOrdered && notary.limits.chain.is_none() {
+        return Err(b"chain order not served");
+    }
+    (notary.policy)(server_name).ok_or(b"server not served")
+}
+
+/// The hello's checks that read the chain, run only once the prover has signed the session id
+/// and solved the puzzle (review K9: before that an unauthenticated hello would spend this seat's
+/// RPC calls): under chain-ordered release the session's request account is claimed and before
+/// its deadline, on the chain this seat watches, before anything is allocated (A5).
+pub(crate) fn check_chain(notary: &NotaryConfig, cfg: &Config) -> std::result::Result<(), &'static [u8]> {
     if cfg.release == crate::quorum::ReleaseOrder::ChainOrdered {
         let chain = notary.limits.chain.as_ref().ok_or(&b"chain order not served"[..])?;
         let reg = crate::chain::check_registered(&*chain.view, &cfg.context).map_err(|_| &b"request not open"[..])?;
@@ -709,7 +729,7 @@ pub(crate) fn check_hello(
         let pk = notary.identity.jorts_public_key().ok_or(&b"not the request's seat"[..])?;
         crate::chain::check_seat(&*chain.view, &reg, &pk, &chain.owner).map_err(|_| &b"not the request's seat"[..])?;
     }
-    (notary.policy)(server_name).ok_or(b"server not served")
+    Ok(())
 }
 
 /// What one notarized session did at the notary.
@@ -809,6 +829,10 @@ fn serve_notary_on(
     if !crate::daemon::puzzle_ok(&sid, notary.limits.puzzle_bits, solution) {
         refuse(&mut stream, b"puzzle unsolved");
         return Err(MpcError::Refused(refusal_reason(b"puzzle unsolved")));
+    }
+    if let Err(verdict) = check_chain(notary, &cfg) {
+        refuse(&mut stream, verdict);
+        return Err(MpcError::Refused(refusal_reason(verdict)));
     }
     let _admitted = match admission {
         None => None,
@@ -931,6 +955,89 @@ pub(crate) fn seat_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review K9 (Kimi, product path): the seat reads the chain for a hello only once the prover
+    /// has signed the session id and solved the puzzle; a hello with a bad signature, past every
+    /// check that needs no chain, costs the seat no read at all.
+    #[test]
+    fn the_chain_is_read_only_after_the_provers_signature_and_puzzle() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        struct Counting(crate::chain::FakeChain, AtomicUsize);
+        impl crate::chain::ChainView for Counting {
+            fn cluster(&self) -> crate::chain::Cluster {
+                self.0.cluster()
+            }
+            fn account(&self, a: &[u8; 32]) -> Result<Option<Vec<u8>>> {
+                self.1.fetch_add(1, SeqCst);
+                self.0.account(a)
+            }
+            fn slot(&self) -> Result<u64> {
+                self.1.fetch_add(1, SeqCst);
+                self.0.slot()
+            }
+        }
+        let view = Arc::new(Counting(crate::chain::FakeChain::default(), AtomicUsize::new(0)));
+        let seat = crate::chain::ChainSeat {
+            view: view.clone(),
+            poll: Duration::from_millis(10),
+            timeout: Duration::from_millis(10),
+            releaser: None,
+            owner: [0; 32],
+            min_seat_fee: 0,
+        };
+        let notary = Arc::new(served(NotaryLimits { chain: Some(seat), ..NotaryLimits::default() }));
+        let mut cfg = Config::new(NamedGroup::X25519MlKem768, CipherSuite::ChaCha20Poly1305Sha256, Mode::TwoParty);
+        cfg.release = crate::quorum::ReleaseOrder::ChainOrdered;
+        cfg.context = [9; 32];
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = l.local_addr().unwrap();
+        let n2 = notary.clone();
+        std::thread::spawn(move || {
+            for s in l.incoming().take(2) {
+                let _ = serve_notary(s.unwrap(), &n2, |_| {});
+            }
+        });
+        let id = mldsa::SigningKey::from_seed(&[2; 32]);
+        let hello = |good: bool| -> Vec<u8> {
+            let mut s = TcpStream::connect(at).unwrap();
+            let cfg_bytes = encode_config(&cfg);
+            let nonce = [3u8; 32];
+            for b in [&MAGIC[..], &cfg_bytes, &id.public_key(), &nonce, b"a.test"] {
+                write_block(&mut s, b).unwrap();
+            }
+            assert_eq!(read_block(&mut s, 256).unwrap(), b"ok", "past every check that needs no chain");
+            let (key, their_nonce) = (read_block(&mut s, 4096).unwrap(), read_block(&mut s, 32).unwrap());
+            let bits = read_block(&mut s, 1).unwrap()[0];
+            let sid = session_id(&cfg_bytes, &id.public_key(), &nonce, &key, &their_nonce, "a.test");
+            let signed = if good { sid } else { [0; 32] };
+            write_block(&mut s, &id.sign(&signed, HELLO_CONTEXT, &mut Prg::from_os())).unwrap();
+            write_block(&mut s, &crate::daemon::solve_puzzle(&sid, bits).to_le_bytes()).unwrap();
+            read_block(&mut s, 256).unwrap_or_default()
+        };
+        let verdict = hello(false);
+        assert_eq!(verdict, b"bad signature");
+        assert_eq!(view.1.load(SeqCst), 0, "no chain read for an unauthenticated hello");
+        let verdict = hello(true);
+        assert_eq!(verdict, b"request not open", "the request is read once the prover proved itself");
+        assert!(view.1.load(SeqCst) > 0);
+    }
+
+    /// Review K8 (Kimi, product path): a seat that accepts the connection and never answers ends
+    /// the prover's attempt at the hello limit, instead of holding it (and a pool daemon) forever.
+    #[test]
+    fn a_silent_seat_ends_the_provers_hello() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = l.local_addr().unwrap();
+        let held = std::thread::spawn(move || l.accept().map(|(s, _)| s));
+        let cfg = Config::new(NamedGroup::X25519MlKem768, CipherSuite::ChaCha20Poly1305Sha256, Mode::TwoParty);
+        let stream = TcpStream::connect(at).unwrap();
+        let start = Instant::now();
+        let id = mldsa::SigningKey::generate(&mut Prg::from_os());
+        let r = connect_prover_within(cfg, FlightPolicy::web("example.com".to_string(), 0), stream, id, Duration::from_millis(300));
+        assert!(r.is_err());
+        assert!(start.elapsed() < Duration::from_secs(10), "{:?}", start.elapsed());
+        drop(held.join());
+    }
 
     #[test]
     fn opcodes_and_request_arguments_round_trip_and_reject_garbage() {

@@ -120,14 +120,16 @@ pub(crate) struct ProveArgs {
     #[arg(long, requires = "seat_tcp")]
     public_seat: bool,
     /// A seat in a browser tab dials this prover over WebRTC Direct: bind a UDP endpoint at
-    /// `ip:port` and print the registration to give the tab.
+    /// `ip:port` and print the registration to give the tab (a secret for that tab: its ticket is
+    /// what admits a browser).
     #[arg(long)]
     seat_direct: Option<std::net::SocketAddr>,
     /// The address the tab reaches, if not the bound one (a forwarded or 1:1-NATed address).
     #[arg(long, requires = "seat_direct")]
     seat_direct_public: Option<std::net::SocketAddr>,
     /// Keep `--seat-direct`'s DTLS certificate in this file (made on first use), so the registration
-    /// is the same on every run: what a pool prover's seats hold. Default: a fresh certificate.
+    /// (and its ticket, derived from the key) is the same on every run: what a pool prover's seats
+    /// hold. Default: a fresh certificate, so a fresh ticket.
     #[arg(long, requires = "seat_direct")]
     seat_direct_cert: Option<PathBuf>,
     /// Where `--seat-direct` writes its registration (hex, one line).

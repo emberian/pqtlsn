@@ -351,6 +351,10 @@ pub fn serve_seat(stream: TcpStream, notary: &NotaryConfig, daemon: &DaemonConfi
         refuse(&mut stream, b"puzzle unsolved");
         return Err(MpcError::Refused(refusal_reason(b"puzzle unsolved")));
     }
+    if let Err(verdict) = crate::remote::check_chain(notary, &cfg) {
+        refuse(&mut stream, verdict);
+        return Err(MpcError::Refused(refusal_reason(verdict)));
+    }
     let _admitted = match daemon.admission.admit(crate::daemon::session_memory(&cfg)) {
         Ok(a) => a,
         Err(why) => {

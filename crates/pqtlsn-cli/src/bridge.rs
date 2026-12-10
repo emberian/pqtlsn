@@ -25,7 +25,10 @@
 //!
 //! **A hostile web page, without the token,** can find that something listens on the port (any page
 //! can time a fetch to localhost) and nothing else: every request without the token is refused
-//! before it is parsed further, with no CORS headers, so the page cannot read even the refusal.
+//! once its head (at most `MAX_HEAD` bytes) is read, before its body is read or anything it says is
+//! acted on, with no CORS headers, so the page cannot read even the refusal. The one exception is a
+//! CORS preflight (`OPTIONS`, which a browser sends without credentials): it is answered, for the
+//! allowed Host and Origin only, and does nothing.
 //!
 //! **A hostile page that has the token** (it was given the link, or it is a tampered copy of the
 //! page) can spend what the caps allow: up to `--max-requests` requests, each escrowing at most
@@ -116,16 +119,18 @@ struct Bridge {
     requester: String,
 }
 
-/// A request as parsed: method, path, lower-cased headers, body.
+/// A request's head as parsed: method, path, lower-cased headers. The body is read only once the
+/// token is checked ([`read_body`]).
 struct Req {
     method: String,
     path: String,
     headers: HashMap<String, String>,
-    body: Vec<u8>,
 }
 
-fn read_req(s: &mut TcpStream) -> Result<Req, &'static str> {
-    let mut r = std::io::BufReader::new(s.take((MAX_HEAD + MAX_BODY) as u64));
+/// The request line and headers, at most [`MAX_HEAD`] bytes, read byte by byte so nothing past the
+/// head is taken from the socket.
+fn read_head(s: &mut TcpStream) -> Result<Req, &'static str> {
+    let mut r = std::io::BufReader::with_capacity(1, s.take(MAX_HEAD as u64 + 2));
     let mut head = Vec::new();
     let mut line = String::new();
     loop {
@@ -142,6 +147,9 @@ fn read_req(s: &mut TcpStream) -> Result<Req, &'static str> {
             break;
         }
     }
+    if head.len() < 2 {
+        return Err("no request line");
+    }
     let mut parts = head[0].split(' ');
     let (method, path) = (parts.next().unwrap_or("").to_string(), parts.next().unwrap_or("").to_string());
     let mut headers = HashMap::new();
@@ -150,13 +158,18 @@ fn read_req(s: &mut TcpStream) -> Result<Req, &'static str> {
             headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
         }
     }
-    let len: usize = headers.get("content-length").map_or(Ok(0), |v| v.parse()).map_err(|_| "content-length")?;
+    Ok(Req { method, path, headers })
+}
+
+/// The body `req` announces, at most [`MAX_BODY`] bytes: read only for an authenticated request.
+fn read_body(s: &mut TcpStream, req: &Req) -> Result<Vec<u8>, &'static str> {
+    let len: usize = req.headers.get("content-length").map_or(Ok(0), |v| v.parse()).map_err(|_| "content-length")?;
     if len > MAX_BODY {
         return Err("body too large");
     }
     let mut body = vec![0u8; len];
-    r.read_exact(&mut body).map_err(|_| "body")?;
-    Ok(Req { method, path, headers, body })
+    s.read_exact(&mut body).map_err(|_| "body")?;
+    Ok(body)
 }
 
 fn respond(s: &mut TcpStream, status: u16, cors: Option<&str>, body: &serde_json::Value) {
@@ -332,10 +345,20 @@ impl Bridge {
     fn handle(self: &Arc<Self>, mut s: TcpStream) {
         let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
         let _ = s.set_write_timeout(Some(Duration::from_secs(10)));
-        let Ok(req) = read_req(&mut s) else {
+        let Ok(req) = read_head(&mut s) else {
             respond(&mut s, 400, None, &serde_json::json!({"error": "malformed request"}));
             return;
         };
+        // The token first, before anything the request says is acted on, except for a CORS
+        // preflight, which a browser sends without credentials: it is answered for the allowed
+        // Host and Origin only, and does nothing.
+        if req.method != "OPTIONS" {
+            let token = req.headers.get("authorization").and_then(|a| a.strip_prefix("Bearer ")).and_then(|t| hex::decode(t.trim()).ok());
+            if !token.is_some_and(|t| ct_eq(&t, &self.token)) {
+                respond(&mut s, 401, None, &serde_json::json!({"error": "token"}));
+                return;
+            }
+        }
         if !req.headers.get("host").is_some_and(|h| self.hosts.iter().any(|a| a == h)) {
             respond(&mut s, 403, None, &serde_json::json!({"error": "Host"}));
             return;
@@ -353,11 +376,10 @@ impl Bridge {
             respond(&mut s, 204, cors, &serde_json::Value::Null);
             return;
         }
-        let token = req.headers.get("authorization").and_then(|a| a.strip_prefix("Bearer ")).and_then(|t| hex::decode(t.trim()).ok());
-        if !token.is_some_and(|t| ct_eq(&t, &self.token)) {
-            respond(&mut s, 401, None, &serde_json::json!({"error": "token"}));
+        let Ok(body) = read_body(&mut s, &req) else {
+            respond(&mut s, 400, cors, &serde_json::json!({"error": "malformed body"}));
             return;
-        }
+        };
         let (status, body) = match (req.method.as_str(), req.path.as_str()) {
             ("GET", "/v1/hello") => (
                 200,
@@ -365,7 +387,7 @@ impl Bridge {
                     "max_seat_fee": self.args.max_seat_fee, "max_requests": self.args.max_requests, "seat_direct": self.args.direct_bind.is_some() }),
             ),
             ("POST", "/v1/prove") => {
-                match serde_json::from_slice::<serde_json::Value>(&req.body).map_err(|e| e.to_string()).and_then(|b| self.start_job(&b)) {
+                match serde_json::from_slice::<serde_json::Value>(&body).map_err(|e| e.to_string()).and_then(|b| self.start_job(&b)) {
                     Ok(id) => (200, serde_json::json!({ "job": id })),
                     Err(e) => (409, serde_json::json!({ "error": e })),
                 }
@@ -508,6 +530,30 @@ mod tests {
         assert!(bad.starts_with("HTTP/1.1 401") && !bad.contains("Access-Control"), "a refusal the page cannot read: {bad}");
         let pre = call(at, &format!("OPTIONS /v1/prove HTTP/1.1\r\nHost: {host}\r\nOrigin: https://emberian.github.io\r\n\r\n"));
         assert!(pre.starts_with("HTTP/1.1 204") && pre.contains("Access-Control-Allow-Private-Network: true"), "{pre}");
+    }
+
+    /// Review K3 (Kimi, product path): without the token a request gets the token's refusal and
+    /// nothing else, whatever its Host, Origin or body say: its body is never read.
+    #[test]
+    fn without_the_token_nothing_past_the_head_is_read_or_acted_on() {
+        let (_b, at) = bridge_for_test();
+        let host = format!("127.0.0.1:{}", at.port());
+        for head in [
+            format!("GET /v1/hello HTTP/1.1\r\nHost: evil.example:{}\r\n\r\n", at.port()),
+            format!("GET /v1/hello HTTP/1.1\r\nHost: {host}\r\nOrigin: https://evil.example\r\n\r\n"),
+            format!("POST /v1/prove HTTP/1.1\r\nHost: {host}\r\nContent-Length: nonsense\r\n\r\n"),
+            format!("POST /v1/prove HTTP/1.1\r\nHost: {host}\r\nContent-Length: 999999999\r\n\r\n"),
+        ] {
+            let r = call(at, &head);
+            assert!(r.starts_with("HTTP/1.1 401") && !r.contains("Access-Control"), "{head:?}: {r}");
+        }
+        // The body of an unauthenticated request is not waited for: the refusal comes at once.
+        let mut s = TcpStream::connect(at).unwrap();
+        s.write_all(format!("POST /v1/prove HTTP/1.1\r\nHost: {host}\r\nContent-Length: 100\r\n\r\n").as_bytes()).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut first = [0u8; 12];
+        s.read_exact(&mut first).unwrap();
+        assert_eq!(&first, b"HTTP/1.1 401");
     }
 
     #[test]

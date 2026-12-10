@@ -2,13 +2,16 @@
 //! tier 1 (WebRTC Direct, [`DirectEndpoint`]) and tier 2 (hole-punched full ICE, `crate::ice`).
 //!
 //! **Tier 1.** The prover is an ICE-lite endpoint on a public UDP port with a long-lived DTLS
-//! certificate, and publishes `(ip, port, sha256(cert))` ([`Registration`]). A browser builds the
-//! prover's SDP answer itself (`seat/web/rtc-direct.js`): ICE ufrag = password =
-//! `pqtlsn+<random>`, `a=ice-lite`, `a=setup:passive`, the one host candidate, the certificate
-//! fingerprint. The prover learns that ufrag from the USERNAME of the browser's first connectivity
-//! check (`<prover ufrag>:<browser ufrag>`), which is also the only thing it needs: as an ICE-lite
-//! agent it answers checks and never sends its own. This is libp2p's `webrtc-direct` v2
-//! construction; nothing per request goes on-chain.
+//! certificate, and gives the seats it invites `(ip, port, sha256(cert), ticket)`
+//! ([`Registration`]). A browser builds the prover's SDP answer itself (`seat/web/rtc-direct.js`):
+//! ICE ufrag = password = `pqtlsn+<ticket, hex><random>`, `a=ice-lite`, `a=setup:passive`, the
+//! one host candidate, the certificate fingerprint. The prover learns that ufrag from the USERNAME
+//! of the browser's first connectivity check (`<prover ufrag>:<browser ufrag>`), which is also the
+//! only thing it needs: as an ICE-lite agent it answers checks and never sends its own. This is
+//! libp2p's `webrtc-direct` v2 construction plus the ticket; nothing per request goes on-chain.
+//! A check whose ufrag does not carry this endpoint's ticket gets no peer at all: no answer, no
+//! DTLS, no data channel, so a stranger who finds the port cannot take the seat's place
+//! (review D1).
 //!
 //! The prover does not know the browser's DTLS certificate in advance, so it does not verify it;
 //! pqtlsn's link layer authenticates and seals everything that crosses (`pqtlsn_mpc::net`), and
@@ -207,6 +210,8 @@ pub(crate) struct Driver {
     stop: Arc<AtomicBool>,
     peers: Vec<Peer>,
     by_addr: HashMap<SocketAddr, usize>,
+    /// Tier 1: what a browser's ufrag must start with (`registration::ufrag_prefix`).
+    ufrag_prefix: String,
     stun: Vec<([u8; 12], SocketAddr, Sender<SocketAddr>, Instant)>,
 }
 
@@ -247,6 +252,7 @@ pub(crate) fn spawn(
     let wake = net.waker();
     let stop = Arc::new(AtomicBool::new(false));
     let (tx, rx) = mpsc::channel();
+    let ufrag_prefix = crate::registration::ufrag_prefix(&crate::registration::ticket(&cert.private_key));
     let mut d = Driver {
         net,
         setup: PeerSetup { cert, local },
@@ -256,6 +262,7 @@ pub(crate) fn spawn(
         stop: stop.clone(),
         peers: Vec::new(),
         by_addr: HashMap::new(),
+        ufrag_prefix,
         stun: Vec::new(),
     };
     let thread = std::thread::Builder::new().name("pqtlsn-rtc".into()).spawn(move || d.run())?;
@@ -356,13 +363,11 @@ impl Driver {
         let (local, remote) = stun::binding_request_username(b)?;
         // RFC 8839: a password of 22 to 256 ice-chars; the ufrag doubles as the password here.
         let ok = |s: &str| s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'+' || c == b'/');
-        if !local.starts_with(UFRAG_PREFIX)
-            || !(22..=256).contains(&local.len())
-            || !ok(local)
-            || remote.is_empty()
-            || remote.len() > 256
-            || !ok(remote)
-        {
+        // The ticket, compared in constant time: a stranger learns nothing from how fast a guess
+        // is dropped.
+        let prefix = self.ufrag_prefix.as_bytes();
+        let ticketed = local.len() > prefix.len() && local.as_bytes()[..prefix.len()].iter().zip(prefix).fold(0u8, |d, (a, b)| d | (a ^ b)) == 0;
+        if !ticketed || !(22..=256).contains(&local.len()) || !ok(local) || remote.is_empty() || remote.len() > 256 || !ok(remote) {
             return None;
         }
         let permit = admission.begin(src.ip(), now).ok()?;
@@ -532,13 +537,15 @@ impl DirectEndpoint {
     /// UDP socket wrapped to count or trace what crosses it.
     pub fn bind_on(cfg: DirectConfig, net: Box<dyn Datagrams>) -> io::Result<Self> {
         let hash = certhash(&cfg.cert);
+        let ticket = crate::registration::ticket(&cfg.cert.private_key);
         let (tx, rx) = mpsc::sync_channel(ACCEPT_QUEUE);
         let running = spawn(net, cfg.public, cfg.cert, Some((cfg.admission, tx)))?;
-        let registration = Registration { addr: running.local, certhash: hash };
+        let registration = Registration { addr: running.local, certhash: hash, ticket };
         Ok(Self { _running: running, registration, accepted: std::sync::Mutex::new(rx) })
     }
 
-    /// What the prover publishes: its address and certificate hash.
+    /// What the prover gives the seats it invites (a secret: its ticket admits a browser): its
+    /// address, certificate hash and ticket.
     #[must_use]
     pub fn registration(&self) -> Registration {
         self.registration
@@ -622,7 +629,7 @@ pub fn dial_direct_on(reg: &Registration, net: Box<dyn Datagrams>, timeout: Dura
     pqtlsn_crypto::rng::os_random(&mut r);
     const CHARS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let ice = |b: &[u8]| -> String { b.iter().map(|x| CHARS[(x & 63) as usize] as char).collect() };
-    let theirs = format!("{UFRAG_PREFIX}{}", ice(&r[..24]));
+    let theirs = format!("{}{}", reg.ufrag_prefix(), ice(&r[..24]));
     let mine = ice(&r[24..]);
     let target = reg.addr;
     let fp = reg.certhash;

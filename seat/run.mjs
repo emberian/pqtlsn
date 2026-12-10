@@ -178,7 +178,8 @@ try {
   let prover = null, t = 0;
   if (direct) {
     prover = await directProver(receipt);
-    pageUrl += `&direct=${prover.registration}`;
+    // In the fragment: the registration is a secret and the query reaches the page's server.
+    pageUrl += `#direct=${prover.registration}`;
     result.registration = prover.registration;
     t = Date.now();
   }

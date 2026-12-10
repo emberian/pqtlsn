@@ -1,10 +1,14 @@
-// WebRTC Direct to a pqtlsn prover, from its 38- or 50-byte registration alone (no signalling,
+// WebRTC Direct to a pqtlsn prover, from its 54- or 66-byte registration alone (no signalling,
 // no STUN, no TURN). Dependency-free; the prover's end is crates/pqtlsn-transport/src/rtc.rs.
 //
-// registration = ip (4 or 16 bytes) || port (u16 BE) || sha256(prover DTLS certificate DER).
+// registration = ip (4 or 16 bytes) || port (u16 BE) || sha256(prover DTLS certificate DER)
+//                || ticket (16 bytes).
+// The registration is a secret the prover gives its seats: the prover answers only a ufrag that
+// carries its ticket, so a stranger who finds its port gets no data channel
+// (crates/pqtlsn-transport/src/registration.rs).
 //
 // The page makes an ordinary offer and builds the prover's answer itself: ICE ufrag = password =
-// "pqtlsn+<24 random chars>", a=setup:passive (the prover is the DTLS server), the one host
+// "pqtlsn+<ticket, 32 hex chars><24 random chars>", a=setup:passive (the prover is the DTLS server), the one host
 // candidate, and the certificate fingerprint. The prover learns that ufrag from the USERNAME
 // of the browser's first connectivity check. The data channel is negotiated out of band (stream 0)
 // so it opens without a DCEP round trip. DTLS here is trusted for nothing: pqtlsn's own link layer
@@ -24,8 +28,8 @@
 //   SCTP. A video transceiver makes Chromium raise them to 1 MB / 256 KB (netstat -anv). No
 //   media flows; no device is asked for.
 
-export const LEN_V4 = 38;
-export const LEN_V6 = 50;
+export const LEN_V4 = 54;
+export const LEN_V6 = 66;
 export const MESSAGE = 16 * 1024; // every browser accepts 16 KiB data channel messages
 const HIGH_WATER = 1 << 20; // stop handing bytes to the channel above this bufferedAmount
 const LOW_WATER = 256 * 1024; // resume below this
@@ -33,7 +37,7 @@ const CLOSE_LINGER_MS = 30000; // a closing stream hangs up after this whatever 
 const UFRAG_PREFIX = "pqtlsn+";
 const ICE_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
-/** {ip, port, family: 4|6, certhash: Uint8Array(32)} or throws. */
+/** {ip, port, family: 4|6, certhash: Uint8Array(32), ticket: Uint8Array(16)} or throws. */
 export function decodeRegistration(b) {
   b = b instanceof Uint8Array ? b : new Uint8Array(b);
   const ipLen = b.length === LEN_V4 ? 4 : b.length === LEN_V6 ? 16 : 0;
@@ -48,14 +52,16 @@ export function decodeRegistration(b) {
   }
   const port = (b[ipLen] << 8) | b[ipLen + 1];
   if (port === 0) throw new Error("registration port is 0");
-  return { ip, port, family: ipLen === 4 ? 4 : 6, certhash: b.slice(ipLen + 2) };
+  return { ip, port, family: ipLen === 4 ? 4 : 6, certhash: b.slice(ipLen + 2, ipLen + 34), ticket: b.slice(ipLen + 34) };
 }
 
-/** A fresh ufrag (also the password) for the prover's side: 24 ice-chars, 144 bits. */
-export function freshUfrag() {
+/** A fresh ufrag (also the password) for the prover's side: the prefix, the registration's
+ * ticket in hex (what the prover admits), then 24 random ice-chars, 144 bits. */
+export function freshUfrag(reg) {
   const r = new Uint8Array(24);
   crypto.getRandomValues(r);
-  return UFRAG_PREFIX + Array.from(r, (x) => ICE_CHARS[x & 63]).join("");
+  const ticket = Array.from(reg.ticket, (x) => x.toString(16).padStart(2, "0")).join("");
+  return UFRAG_PREFIX + ticket + Array.from(r, (x) => ICE_CHARS[x & 63]).join("");
 }
 
 function fingerprint(h) {
@@ -185,7 +191,7 @@ export async function dialDirect(registration, { timeoutMs = 10000 } = {}) {
   pc.addTransceiver("video", { direction: "recvonly" });
   const offer = await pc.createOffer();
   await pc.setLocalDescription(offer);
-  await pc.setRemoteDescription({ type: "answer", sdp: answerSdp(reg, offer.sdp, freshUfrag()) });
+  await pc.setRemoteDescription({ type: "answer", sdp: answerSdp(reg, offer.sdp, freshUfrag(reg)) });
   await new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
       pc.close();

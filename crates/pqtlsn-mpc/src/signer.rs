@@ -73,7 +73,17 @@ pub struct Signer {
     policy: SignerPolicy,
     state: Mutex<SignerState>,
     jorts: Option<(crate::identity::JortsSeat, std::sync::Arc<dyn crate::chain::ChainView>)>,
+    /// How long a release request waits for this signer's own view to show the commitment (and,
+    /// under a fact, the posted fact) it names ([`COMMIT_WAIT`]).
+    commit_wait: Duration,
 }
+
+/// How long the signer waits for its own chain view to show what a release names: a serving seat
+/// that reads at `confirmed` asks before a `finalized` view shows it (finality is about 32 slots,
+/// some 13 s) (review K11). Below [`SIGNER_REPLY`], the serving process's wait for the answer.
+pub const COMMIT_WAIT: Duration = Duration::from_secs(40);
+/// How long the serving process waits for the signer's answer.
+pub const SIGNER_REPLY: Duration = Duration::from_secs(60);
 
 struct SignerState {
     /// Session id -> SHA3-256 of the statement message signed for it.
@@ -111,22 +121,37 @@ impl Signer {
             None => None,
             Some(p) => {
                 // Only a missing journal is an empty one; one this signer cannot read entirely is an
-                // error, never a licence to sign a session again.
+                // error, never a licence to sign a session again. Held exclusively while this signer
+                // lives, and read only once held: two signers on one journal would each admit a
+                // different statement for one session (review K6).
                 let bad = || std::io::Error::new(std::io::ErrorKind::InvalidData, "signer journal");
-                let text = match std::fs::read_to_string(p) {
-                    Ok(t) => t,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-                    Err(e) => return Err(e),
-                };
-                for line in text.lines().filter(|l| !l.is_empty()) {
+                let mut f = std::fs::OpenOptions::new().create(true).read(true).append(true).open(p)?;
+                f.try_lock().map_err(|_| std::io::Error::new(std::io::ErrorKind::WouldBlock, "signer journal: held by another signer"))?;
+                let mut text = String::new();
+                f.read_to_string(&mut text)?;
+                // The journal is one key's: `key <SHA3-256 of the public key>` first (a journal from
+                // before this line has none, and is taken as this key's).
+                let header = format!("key {}", hex(&sha3_256(&key.public_key())));
+                let mut lines = text.lines().filter(|l| !l.is_empty()).peekable();
+                match lines.peek() {
+                    None => writeln!(f, "{header}").and_then(|()| f.sync_data())?,
+                    Some(first) if *first == header => {
+                        lines.next();
+                    }
+                    Some(first) if first.starts_with("key ") => {
+                        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "signer journal: another key's"))
+                    }
+                    Some(_) => {}
+                }
+                for line in lines {
                     let f: Vec<&str> = line.split(' ').collect();
                     let [_, "statement", sid, digest] = f[..] else { return Err(bad()) };
                     signed.insert(unhex32(sid).ok_or_else(bad)?, unhex32(digest).ok_or_else(bad)?);
                 }
-                Some(std::fs::OpenOptions::new().create(true).append(true).open(p)?)
+                Some(f)
             }
         };
-        Ok(Self { key, policy, state: Mutex::new(SignerState { signed, recent: Vec::new(), journal: file }), jorts: None })
+        Ok(Self { key, policy, state: Mutex::new(SignerState { signed, recent: Vec::new(), journal: file }), jorts: None, commit_wait: COMMIT_WAIT })
     }
 
     /// This signer with the seat's Jorts key, which signs releases for statements the policy
@@ -135,6 +160,13 @@ impl Signer {
     #[must_use]
     pub fn with_jorts(mut self, jorts: crate::identity::JortsSeat, chain: std::sync::Arc<dyn crate::chain::ChainView>) -> Self {
         self.jorts = Some((jorts, chain));
+        self
+    }
+
+    /// This signer waiting at most `wait` for its view to show a release's commitment.
+    #[must_use]
+    pub fn with_commit_wait(mut self, wait: Duration) -> Self {
+        self.commit_wait = wait;
         self
     }
 
@@ -179,8 +211,8 @@ impl Signer {
         {
             return Err(MpcError::Refused("the release names another statement, request or program"));
         }
-        let reg =
-            chain.account(&rel.request)?.as_deref().and_then(crate::chain::Registration::read).ok_or(MpcError::Refused("no such request account"))?;
+        // What this signer's own view shows, once it shows the commitment (review K11).
+        let reg = crate::chain::wait_committed(&**chain, &rel.request, &rel.statement_digest, Duration::from_millis(500), self.commit_wait)?;
         if !crate::chain::takes_releases(&reg)
             || reg.statement_digest != rel.statement_digest
             || reg.resp_commit != rel.resp_commit
@@ -213,8 +245,12 @@ impl Signer {
         {
             return Err(MpcError::Refused("the release names another statement, request or program"));
         }
-        let reg =
-            chain.account(&rel.request)?.as_deref().and_then(crate::chain::Registration::read).ok_or(MpcError::Refused("no such request account"))?;
+        // What this signer's own view shows, once it shows the commitment and the posted fact.
+        let start = std::time::Instant::now();
+        let reg = crate::chain::wait_committed(&**chain, &rel.request, &rel.statement_digest, Duration::from_millis(500), self.commit_wait)?;
+        let end = pqtlsn_sol_wire::account::request::release_end(reg.deadline_slot, reg.commit_slot);
+        let left = self.commit_wait.saturating_sub(start.elapsed());
+        let reg = crate::fact::wait_fact_posted(&**chain, &rel.request, end, Duration::from_millis(500), left)?;
         if !crate::chain::takes_releases(&reg)
             || reg.disclosure != pqtlsn_sol_wire::account::request::DISCLOSE_FACT
             || reg.statement_digest != rel.statement_digest
@@ -426,7 +462,7 @@ impl RemoteSigner {
         if peer_uid(&s).is_some_and(|u| u != self.signer_uid) {
             return Err(MpcError::Refused("the signer socket belongs to another user"));
         }
-        s.set_read_timeout(Some(Duration::from_secs(10))).map_err(io)?;
+        s.set_read_timeout(Some(SIGNER_REPLY)).map_err(io)?;
         write_frame(&mut s, req).map_err(io)?;
         let resp = read_frame(&mut s).map_err(io)?;
         match resp.split_first() {
@@ -484,6 +520,9 @@ impl Identity for RemoteSigner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A signer's wait for its view in tests that expect a refusal.
+    const SHORT: Duration = Duration::from_millis(200);
     use crate::quorum::{signed_message, Statement};
     use crate::session::Engine;
     use pqtlsn_crypto::tls13::{CipherSuite, NamedGroup};
@@ -571,8 +610,30 @@ mod tests {
         assert!(remote.sign(&message(3, &statement("a.test", now - 3600, 6)), STATEMENT_CONTEXT).is_err());
         assert!(remote.sign(b"not a statement at all", STATEMENT_CONTEXT).is_err());
 
-        // A restarted signer remembers the session from its journal.
-        let again = Signer::new(mldsa::SigningKey::from_seed(&[3; 32]), policy, Some(&journal)).unwrap();
+        // A restarted signer remembering the session from its journal:
+        // one_signer_per_journal_and_a_restart_remembers.
+        let _ = (policy, journal);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Review K6 (Kimi, product path): two live signers on one key and journal would each admit a
+    /// different statement for one session; the journal is held by one signer at a time (a
+    /// second is refused at start), is the journal of one key, and a restarted signer still
+    /// refuses a second statement for a session it signed.
+    #[test]
+    fn one_signer_per_journal_and_a_restart_remembers() {
+        let d = dir("one-journal");
+        let journal = d.join("journal");
+        let policy = SignerPolicy { servers: Some(vec!["a.test".into()]), ..SignerPolicy::default() };
+        let key = || mldsa::SigningKey::from_seed(&[3; 32]);
+        let now = unix_now();
+        let (m1, m1b) = (message(1, &statement("a.test", now, 6)), message(1, &statement("a.test", now, 99)));
+        let first = Signer::new(key(), policy.clone(), Some(&journal)).unwrap();
+        assert!(Signer::new(key(), policy.clone(), Some(&journal)).is_err(), "a second live signer on the journal");
+        assert!(first.decide(&m1, STATEMENT_CONTEXT).is_ok());
+        drop(first);
+        assert!(Signer::new(mldsa::SigningKey::from_seed(&[4; 32]), policy.clone(), Some(&journal)).is_err(), "another key's journal");
+        let again = Signer::new(key(), policy, Some(&journal)).unwrap();
         assert!(again.decide(&m1b, STATEMENT_CONTEXT).is_err());
         assert!(again.decide(&m1, STATEMENT_CONTEXT).is_ok());
         let _ = std::fs::remove_dir_all(&d);
@@ -599,7 +660,12 @@ mod tests {
         *chain.slot.lock().unwrap() = 10;
         chain.register([0; 32], [2; 32], 1_000, [0; 32]);
         let seat = || JortsSeat::new(JortsKey::generate([8; 32], [9; pqtlsn_sol_wire::jorts::N]), Some(&jj)).unwrap();
-        let signer = Arc::new(Signer::new(mldsa::SigningKey::from_seed(&[3; 32]), policy.clone(), None).unwrap().with_jorts(seat(), chain.clone()));
+        let signer = Arc::new(
+            Signer::new(mldsa::SigningKey::from_seed(&[3; 32]), policy.clone(), None)
+                .unwrap()
+                .with_jorts(seat(), chain.clone())
+                .with_commit_wait(SHORT),
+        );
         let listener = bind_socket(&sock).unwrap();
         let me = my_uid();
         let s2 = signer.clone();
@@ -633,6 +699,35 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// Review K11 (Kimi, product path): a serving seat that reads at `confirmed` asks for a release
+    /// its signer's own (finalized) view does not show yet; the signer waits for its view to catch
+    /// up, within its wait, and signs then, still only what its own view shows.
+    #[test]
+    fn the_signer_waits_for_its_own_view_to_show_the_commitment() {
+        use pqtlsn_crypto::jorts::JortsKey;
+        use pqtlsn_sol_wire::release::SeatRelease;
+        let mut c = crate::chain::FakeChain::default();
+        c.cluster.program_id = [0x50; 32];
+        let chain = Arc::new(c);
+        *chain.slot.lock().unwrap() = 10;
+        chain.register([0; 32], [2; 32], 1_000, [0; 32]);
+        let policy = SignerPolicy { servers: Some(vec!["a.test".into()]), ..SignerPolicy::default() };
+        let seat = crate::identity::JortsSeat::new(JortsKey::generate([8; 32], [9; pqtlsn_sol_wire::jorts::N]), None).unwrap();
+        let signer = Signer::new(mldsa::SigningKey::from_seed(&[3; 32]), policy, None).unwrap().with_jorts(seat, chain.clone());
+        let m1 = message(1, &statement("a.test", unix_now(), 6));
+        let d1 = crate::quorum::statement_digest(&m1).unwrap();
+        let rel =
+            SeatRelease { program_id: [0x50; 32], request: [0; 32], statement_digest: d1, resp_commit: [0x77; 32], n_records: 3, masked: [0x33; 32] };
+        let c2 = chain.clone();
+        let late = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(c2.post_commitment(&[0; 32], &[2; 32], &d1, &[0x77; 32], 3, &[0; 32]));
+        });
+        let sig = signer.decide_jorts(&[&rel.to_bytes()[..], &m1].concat());
+        late.join().unwrap();
+        assert!(sig.is_ok(), "{sig:?}");
+    }
+
     /// A fact release through the signer: refused before the commitment, before the submitter's
     /// post, for another fact than the one posted, and for a server outside the policy (no leaf
     /// spent); signed for the posted fact, and the same signature on a retry.
@@ -652,7 +747,9 @@ mod tests {
         let fact_policy = FactPolicy::new(AT_LEAST, b"1000").unwrap();
         chain.set_fact([0; 32], &fact_policy, &[&[0; pqtlsn_sol_wire::account::request::QUERY_SIZE]]);
         let seat = JortsSeat::new(JortsKey::generate([8; 32], [9; pqtlsn_sol_wire::jorts::N]), Some(&d.join("j"))).unwrap();
-        let signer = Arc::new(Signer::new(mldsa::SigningKey::from_seed(&[3; 32]), policy, None).unwrap().with_jorts(seat, chain.clone()));
+        let signer = Arc::new(
+            Signer::new(mldsa::SigningKey::from_seed(&[3; 32]), policy, None).unwrap().with_jorts(seat, chain.clone()).with_commit_wait(SHORT),
+        );
         let listener = bind_socket(&sock).unwrap();
         let me = my_uid();
         let s2 = signer.clone();
@@ -703,7 +800,10 @@ mod tests {
         *chain.slot.lock().unwrap() = 10;
         chain.register([0; 32], [2; 32], 1_000, [0; 32]);
         let seat = JortsSeat::new(JortsKey::generate([8; 32], [9; pqtlsn_sol_wire::jorts::N]), Some(&d.join("j"))).unwrap();
-        let signer = Signer::new(mldsa::SigningKey::from_seed(&[3; 32]), SignerPolicy::default(), None).unwrap().with_jorts(seat, chain.clone());
+        let signer = Signer::new(mldsa::SigningKey::from_seed(&[3; 32]), SignerPolicy::default(), None)
+            .unwrap()
+            .with_jorts(seat, chain.clone())
+            .with_commit_wait(SHORT);
         let late = message(1, &statement("a.test", unix_now() - 310, 6));
         let dl = crate::quorum::statement_digest(&late).unwrap();
         let rel =
