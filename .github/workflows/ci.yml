@@ -53,6 +53,12 @@ jobs:
         run: cargo test --locked -p pqtlsn-sol-wire -p pqtlsn-sbf-crypto -p pqtlsn-sol-extract --lib --test differential --test rules --test split
       - name: docs/LAYOUTS.md is what the wire crate prints
         run: cargo run --locked -q -p pqtlsn-sol-wire --example layouts | diff -u docs/LAYOUTS.md -
+      - name: the explorer's layouts and fixtures are what the wire crate prints, and its tests
+        # The page tests (Playwright) skip here; they run where Playwright is installed.
+        run: |
+          cargo run --locked -q -p pqtlsn-sol-wire --example layouts -- --json | diff -u explorer/layouts.json -
+          cargo run --locked -q -p pqtlsn-sol-wire --example explorer_fixtures | diff -u explorer/test/fixtures.json -
+          node --test explorer/test/crypto.test.mjs explorer/test/decode.test.mjs explorer/test/sources.test.mjs explorer/test/page.test.mjs
       - name: pqtlsn-cli
         run: cargo build --locked -p pqtlsn-cli
       - name: two-party notarization against the offline server (the crate-level example)

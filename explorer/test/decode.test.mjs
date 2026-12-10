@@ -1,0 +1,171 @@
+// node --test explorer/test/decode.test.mjs
+// The explorer's decoders and checks against fixtures the wire crate generates
+// (`cargo run -q -p pqtlsn-sol-wire --example explorer_fixtures > explorer/test/fixtures.json`).
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { Layouts, unhex, hex, ascii, decodeTemplate } from "../codec.js";
+import { keccak256 } from "../crypto.js";
+import { verify, releaseDigest } from "../jorts.js";
+import { releaseChecks, tile } from "../tls.js";
+import { extractor } from "../extract.js";
+import { existsSync } from "node:fs";
+
+const read = (f) => JSON.parse(readFileSync(new URL(f, import.meta.url)));
+const L = new Layouts(read("../layouts.json"));
+const F = read("./fixtures.json");
+
+test("a seat decodes by its magic and the generated offsets", () => {
+  const d = unhex(F.seat.data);
+  assert.equal(L.kind(d).kind, "seat");
+  const s = L.seat(d);
+  assert.equal(hex(s.OWNER), F.seat.OWNER);
+  assert.equal(hex(s.PK_SEED), F.seat.PK_SEED);
+  assert.equal(s.EPOCH, F.seat.EPOCH);
+  assert.equal(String(s.EXPIRY), F.seat.EXPIRY);
+});
+
+test("a request decodes: head, queries, result rows, template, policy", () => {
+  const d = unhex(F.request.data);
+  assert.equal(L.kind(d).kind, "request");
+  const r = L.request(d);
+  assert.equal(r.head.STATE, F.request.STATE);
+  assert.equal(r.head.PROVER_PAY, F.request.PROVER_PAY);
+  assert.equal(String(r.head.PROVER_FEE), F.request.PROVER_FEE);
+  assert.equal(String(r.head.BUILDER_ON_PROVER), F.request.BUILDER_ON_PROVER);
+  assert.equal(ascii(r.url), F.request.url);
+  assert.equal(r.queries.length, 2);
+  assert.deepEqual(r.queries[0].path.map((s) => s.key ?? s.index), F.request.q0);
+  assert.deepEqual(r.queries[1].path.map((s) => s.key ?? s.index), F.request.q1);
+  assert.equal(r.queries[0].contentType, "application/json");
+  assert.ok(r.queries[0].requireDate);
+  assert.equal(ascii(r.results[0].value), F.request.value0);
+  assert.equal(r.results[1].code, F.request.code1);
+  assert.equal(hex(r.template), F.request.template);
+  assert.equal(r.policy.predicate, F.request.policy.predicate);
+  assert.equal(ascii(r.policy.constant), F.request.policy.constant);
+  assert.equal(r.policy.subject, F.request.policy.subject);
+});
+
+test("a retired request layout the crate lists decodes to the same values, its queries after its own head", () => {
+  const d = unhex(F.request_retired.data);
+  const k = L.kind(d);
+  assert.equal(k.kind, "request");
+  assert.equal(k.magic, F.request_retired.magic);
+  assert.equal(k.current, false);
+  const r = L.request(d), c = L.request(unhex(F.request.data));
+  assert.equal(r.queryAt, F.request_retired.head_len);
+  assert.equal(r.head.STATE, c.head.STATE);
+  assert.equal(String(r.head.PROVER_FEE), String(c.head.PROVER_FEE));
+  assert.deepEqual(r.queries, c.queries);
+  assert.deepEqual(r.results, c.results);
+  assert.equal(hex(r.template), hex(c.template));
+});
+
+test("another version of a layout is unknown, never decoded", () => {
+  const d = unhex(F.request.data);
+  d[7] = "Z".charCodeAt(0);
+  const k = L.kind(d);
+  assert.equal(k.kind, "unknown");
+  assert.equal(k.family, "request");
+  assert.equal(k.version, "Z");
+  const s = unhex(F.seat.data);
+  s[7] = "2".charCodeAt(0);
+  assert.equal(L.kind(s).kind, "unknown");
+});
+
+test("CreateRequest data decodes through its variable-length fields", () => {
+  const c = L.ixData(unhex(F.create_request.data));
+  assert.equal(c.name, "CREATE_REQUEST");
+  assert.equal(String(c.nonce), F.create_request.nonce);
+  assert.equal(String(c.deadline_slot), F.create_request.deadline_slot);
+  assert.equal(c.prover_pay, F.create_request.prover_pay);
+  assert.equal(ascii(c.server_name), F.create_request.name);
+  assert.equal(hex(c.template_bytes), F.create_request.template);
+  assert.equal(ascii(c.url), F.create_request.url);
+  assert.equal(c.queries.length, F.create_request.queries);
+});
+
+test("the statement decodes, and its digest is Keccak-256 of its bytes", () => {
+  const b = unhex(F.statement.data);
+  const s = L.statement(b);
+  assert.equal(s.suite, F.statement.suite);
+  assert.equal(String(s.time_unix), F.statement.time_unix);
+  assert.equal(hex(s.server_id), F.statement.server_id);
+  assert.equal(hex(s.sats_commit), F.statement.sats_commit);
+  assert.equal(hex(keccak256(b)), F.statement.digest);
+});
+
+test("masked xor pad opens the secret and pad commitments; R and the seat's signature check", () => {
+  const R = F.release, s = L.statement(unhex(F.statement.data));
+  const buffer = unhex(R.buffer);
+  const c = releaseChecks({ masked: unhex(R.masked), pad: unhex(R.pad), salt: unhex(R.salt), buffer, statement: s, respCommit: null, domains: L.L.domains });
+  assert.equal(hex(c.secret), R.sats);
+  assert.ok(c.satsOk);
+  assert.ok(c.padOk);
+  assert.equal(tile(buffer).records.length, 1);
+  const dom = L.L.domains.find((d) => d.domain.startsWith("sol-pqtlsn/release/")).domain;
+  const dig = releaseDigest(dom, { program: unhex(R.program), request: unhex(R.request), statementDigest: unhex(F.statement.digest), respCommit: c.R, nRecords: 1, masked: unhex(R.masked) });
+  assert.equal(hex(dig), R.digest);
+  assert.equal(verify(unhex(R.pk), dig, unhex(R.sig)), R.leaf);
+  const bad = unhex(R.digest);
+  bad[31] ^= 1;
+  assert.equal(verify(unhex(R.pk), bad, unhex(R.sig)), null);
+  const wrongPad = unhex(R.pad);
+  wrongPad[0] ^= 1;
+  const w = releaseChecks({ masked: unhex(R.masked), pad: wrongPad, salt: unhex(R.salt), buffer, statement: s, respCommit: null, domains: L.L.domains });
+  assert.ok(!w.satsOk && !w.padOk);
+});
+
+test("account roles come from the tags' doc comments", () => {
+  assert.deepEqual(L.roles("COMMIT", ["a", "b", "c", "d"]), { submitter: "a", request: "b", seat: "c", buffer: "d" });
+  assert.equal(L.roles("RELEASE", ["p", "r", "s"]).seat, "s");
+});
+
+const WASM = new URL("../pqtlsn_extract.wasm", import.meta.url);
+test("the wasm extractor returns what pqtlsn-sol-extract returns for the same query and bytes", { skip: !existsSync(WASM) && "explorer/pqtlsn_extract.wasm not built (seat/build.sh)" }, async () => {
+  const X = await extractor(readFileSync(WASM));
+  const E = F.extract;
+  const a = X.run(unhex(E.q0), unhex(E.response));
+  assert.equal(a.code, 0);
+  assert.equal(hex(a.value), E.value0);
+  assert.equal(a.kind, E.kind0);
+  assert.equal(String(a.dateUnix), E.date0);
+  assert.equal(String(a.bodyLen), E.body_len0);
+  const b = X.run(unhex(E.q1), unhex(E.response));
+  assert.equal(b.code, E.code1);
+  assert.notEqual(b.code, 0);
+  assert.equal(b.value.length, 0);
+});
+
+test("a request template decodes with its private ranges, and anything else is refused", () => {
+  const text = new TextEncoder().encode("GET /x HTTP/1.1\r\nCookie: \0\0\0\0\r\n\r\n");
+  const enc = new Uint8Array(4 + text.length + 4 + 8);
+  const dv = new DataView(enc.buffer);
+  dv.setUint32(0, text.length);
+  enc.set(text, 4);
+  dv.setUint32(4 + text.length, 1);
+  dv.setUint32(8 + text.length, 25);
+  dv.setUint32(12 + text.length, 29);
+  const t = decodeTemplate(enc);
+  assert.deepEqual(t.ranges, [[25, 29]]);
+  assert.equal(ascii(t.text.subarray(0, 6)), "GET /x");
+  const nonzero = Uint8Array.from(enc);
+  nonzero[4 + 25] = 1;
+  assert.equal(decodeTemplate(nonzero), null, "a private byte that is not zero");
+  assert.equal(decodeTemplate(enc.subarray(0, enc.length - 1)), null, "cut short");
+  assert.equal(decodeTemplate(unhex(F.request.template)), null, "raw text is not an encoding");
+});
+
+test("the buffer is rebuilt from the Writes into the last Commit's buffer only (a lapsed claim's are another buffer)", async () => {
+  const { rebuildBuffer } = await import("../history.js");
+  const w = (slot, buffer, offset, bytes) => ({ slot, accounts: ["submitter", "req", buffer], d: { name: "WRITE", offset, bytes: Uint8Array.from(bytes) } });
+  const g = {
+    commit: { slot: 20, accounts: ["submitter2", "req", "seat", "bufB"], d: { buffer_len: 4 } },
+    writes: [w(10, "bufA", 0, [9, 9, 9, 9]), w(21, "bufB", 0, [1, 2]), w(22, "bufB", 2, [3, 4]), w(23, "bufA", 0, [7, 7])],
+    seal: { slot: 30 },
+  };
+  const b = rebuildBuffer(g, L);
+  assert.deepEqual([...b.bytes], [1, 2, 3, 4]);
+  assert.equal(b.covered, 4);
+});

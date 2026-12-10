@@ -2,7 +2,7 @@
 # The reproducible build of the seat: the same bytes from the same commit on any machine with the
 # pinned toolchain. Prints the SHA-256 the page shows (and that a user compares).
 #
-#   seat/build.sh            -> seat/web/pqtlsn_seat.wasm
+#   seat/build.sh            -> seat/web/pqtlsn_seat.wasm, explorer/pqtlsn_extract.wasm
 #
 # What makes it reproducible: the toolchain is pinned (TOOLCHAIN), dependency versions are the
 # workspace's Cargo.lock (--locked), the seat is a member of the main workspace (so Cargo hashes
@@ -31,6 +31,10 @@ if [ "$(cat "$stamp" 2>/dev/null)" != "$recipe" ]; then rm -rf "$CARGO_TARGET_DI
 mkdir -p "$CARGO_TARGET_DIR"
 cd "$root"
 cargo +"$TOOLCHAIN" build --locked --profile seat --target wasm32-unknown-unknown -p pqtlsn-seat
+# The explorer's extractor (explorer/wasm: pqtlsn-sol-extract, the program's own) by the same
+# recipe, in its own invocation so that nothing about the seat's build changes.
+cargo +"$TOOLCHAIN" build --locked --profile seat --target wasm32-unknown-unknown -p pqtlsn-explorer-extract
 printf '%s' "$recipe" > "$stamp"
 cp "$CARGO_TARGET_DIR/wasm32-unknown-unknown/seat/pqtlsn_seat.wasm" "$here/web/pqtlsn_seat.wasm"
-if command -v sha256sum >/dev/null; then sha256sum "$here/web/pqtlsn_seat.wasm"; else shasum -a 256 "$here/web/pqtlsn_seat.wasm"; fi
+cp "$CARGO_TARGET_DIR/wasm32-unknown-unknown/seat/pqtlsn_explorer_extract.wasm" "$root/explorer/pqtlsn_extract.wasm"
+if command -v sha256sum >/dev/null; then sha256sum "$here/web/pqtlsn_seat.wasm" "$root/explorer/pqtlsn_extract.wasm"; else shasum -a 256 "$here/web/pqtlsn_seat.wasm" "$root/explorer/pqtlsn_extract.wasm"; fi

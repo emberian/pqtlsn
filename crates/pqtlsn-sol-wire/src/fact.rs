@@ -48,11 +48,12 @@ pub const SUBJECT_FLAG: u8 = 0x80;
 /// The answer's `RESULT_KIND` for a concluded fact; its value is the one output byte.
 pub const KIND_FACT: u8 = 0x10;
 
-/// Instruction tags: the submitter's `PostFact` (data: the output byte) and the seat's
-/// `FactRelease` (data: its Everyday80 signature over [`FactRelease::digest`]). (Tag 29, a fact
-/// release naming a seat index, is retired.)
-/// `PostFact` data is [`FactBody::post_bytes`].
+// Instruction tags. (Tag 29, a fact release naming a seat index, is retired.)
+/// `[submitter s, request w]` [`FactBody::post_bytes`]: the submitter's `PostFact`, the fact's
+/// output.
 pub const POST_FACT: u8 = 28;
+/// `[payer s, request w, seat w]` `sig (868)`: the seat's `FactRelease`, its Everyday80 signature
+/// over [`FactRelease::digest`].
 pub const FACT_RELEASE: u8 = 36;
 
 /// Domains.

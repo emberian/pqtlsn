@@ -1,0 +1,208 @@
+// node --test explorer/test/page.test.mjs                       (replays test/devnet-*.json: no network)
+// EXPLORER_LIVE=1 node --test explorer/test/page.test.mjs       (live devnet, read-only)
+// EXPLORER_RECORD=1 node --test explorer/test/page.test.mjs     (live, and rewrites the recordings)
+//
+// The page in headless Chromium (Playwright from ~/tools/playwright, never installed here). The
+// replayed run answers each RPC call from a recording of what the page asked devnet, so it checks
+// the whole page, decryption included, on the chain's real bytes; an unrecorded call fails it.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync, writeFileSync, existsSync } from "node:fs";
+import { serve } from "./serve.mjs";
+
+const PW = process.env.PLAYWRIGHT || "/Users/ember/tools/playwright/node_modules/playwright/index.mjs";
+const LIVE = !!process.env.EXPLORER_LIVE || !!process.env.EXPLORER_RECORD;
+const RECORD = !!process.env.EXPLORER_RECORD;
+// Where Playwright is not installed (CI's runners), the page tests are skipped, not failed.
+const NO_PW = !existsSync(PW) && `no Playwright at ${PW} (set PLAYWRIGHT)`;
+const RPC = "https://api.devnet.solana.com/";
+
+// A released, settled and closed devnet request (run 01, 2026-12-10): its response is opened from
+// its transactions alone.
+const CLOSED = { request: "3rkF9EkQtjBK46g77CgPV5cSJGRCuLuQhcQZoBGX5aTF", tape: "devnet-3rkF9EkQ.json", body: '"unixtime":1796934029', seat: "Gwsa2AeV6w6dp7HCH6MahKNZAFA9UeS36VXZWwMbg9S2" };
+
+const idle = () => document.body.dataset.done === "1";
+
+async function open(route, tapeName, edit = null) {
+  const { chromium } = await import(PW);
+  const srv = await serve();
+  const browser = await chromium.launch();
+  const page = await browser.newPage();
+  const errors = [];
+  // A live endpoint's HTTP 429 is logged by the browser and asked again by the page: not an error.
+  page.on("console", (m) => { if (m.type() === "error" && !(LIVE && /status of 429/.test(m.text()))) errors.push(m.text()); });
+  page.on("pageerror", (e) => errors.push(e.message));
+  const tapePath = tapeName && new URL(tapeName, import.meta.url);
+  const tape = !LIVE && tapePath && existsSync(tapePath) ? JSON.parse(readFileSync(tapePath)) : {};
+  if (edit) edit(tape);
+  const recorded = {};
+  const unrecorded = [];
+  await page.route(RPC, async (r) => {
+    const req = JSON.parse(r.request().postData());
+    const key = req.method + JSON.stringify(req.params);
+    if (LIVE) {
+      const res = await r.fetch();
+      const body = await res.json();
+      if (res.status() === 200 && !body.error) recorded[key] = body.result;
+      return r.fulfill({ response: res, json: body });
+    }
+    if (!(key in tape)) { unrecorded.push(key.slice(0, 160)); return r.fulfill({ status: 500, body: "not in the recording" }); }
+    return r.fulfill({ json: { jsonrpc: "2.0", id: req.id, result: tape[key] } });
+  });
+  await page.goto(`${srv.url}?cluster=devnet#/${route}`);
+  await page.waitForFunction(idle, null, { timeout: LIVE ? 240000 : 60000 });
+  const text = await page.textContent("main");
+  const done = async () => {
+    if (RECORD && tapePath) writeFileSync(tapePath, JSON.stringify(recorded, null, 0) + "\n");
+    await browser.close();
+    srv.close();
+  };
+  return { page, text, errors, unrecorded, done };
+}
+
+test("a closed devnet request's response is opened from its transactions, every check passing", { skip: NO_PW, timeout: 300000 }, async () => {
+  const { page, text, errors, unrecorded, done } = await open(`request/${CLOSED.request}`, CLOSED.tape);
+  try {
+    assert.deepEqual(unrecorded, [], "every RPC call is in the recording");
+    assert.deepEqual(errors, []);
+    assert.match(text, /There is no account at this address now/);
+    assert.match(text, /✓ TLS_CHACHA20_POLY1305_SHA256/);
+    assert.match(text, /✓ opens the pad commitment/);
+    assert.match(text, /✓ opens the secret commitment the seat signed/);
+    assert.match(text, /✓ verifies under the seat's key \(one-time leaf \d+\)/);
+    const tags = await page.$$eval("td", (tds) => tds.map((t) => t.textContent).filter((t) => /verifies|fails/.test(t)));
+    assert.ok(tags.length >= 1 && tags.every((t) => t.startsWith("✓ verifies")), `record tags: ${tags}`);
+    assert.ok(text.includes(CLOSED.body), "the decrypted body holds the server's answer");
+    assert.ok(text.includes(`Vouched for by seat ${CLOSED.seat}`));
+    assert.doesNotMatch(text, /✗/);
+    await page.setViewportSize({ width: 390, height: 800 });
+    assert.ok((await page.evaluate(() => document.documentElement.scrollWidth)) <= 390, "nothing overflows a phone's width");
+  } finally {
+    await done();
+  }
+});
+
+test("the same request with one ciphertext byte changed in its Write fails its tag and the seat's signature", { skip: NO_PW || (LIVE && "replay only"), timeout: 120000 }, async () => {
+  const { b58decode, b58encode } = await import("../codec.js");
+  const flip = (tape) => {
+    for (const [k, tx] of Object.entries(tape)) {
+      if (!k.startsWith("getTransaction")) continue;
+      for (const ix of tx.transaction.message.instructions) {
+        const d = b58decode(ix.data);
+        if (d[0] !== 23 || d.length < 600) continue; // WRITE, with record 1's ciphertext in it
+        d[1 + 4 + 600] ^= 1;
+        ix.data = b58encode(d);
+        return;
+      }
+    }
+    throw new Error("no Write in the recording");
+  };
+  const { text, done } = await open(`request/${CLOSED.request}`, CLOSED.tape, flip);
+  try {
+    assert.match(text, /✗ fails/, "a record fails its tag");
+    assert.match(text, /✗ does not verify under the seat's key/, "R is not what the seat signed");
+    assert.match(text, /✓ opens the secret commitment the seat signed/, "the secret is still the seat's: only the records changed");
+  } finally {
+    await done();
+  }
+});
+
+// A sentry reading's request (crates.io's document for anyhow 1.0.93): the checksum the sentry
+// stored is in the response decrypted from the chain. Cargo's own index gives the same checksum.
+const ANYHOW = { request: "B8Ln2qzH7udkWJgGpv8F21hobo5RoKpaFuWTW3yPKvxx", tape: "devnet-B8Ln2qzH.json", checksum: "4c95c10ba0b00a02636238b814946408b1322d5ac4760326e6fb8ec956d85775" };
+
+test("a sentry reading's request opens to crates.io's document holding the checksum the sentry stored", { skip: NO_PW, timeout: 300000 }, async () => {
+  const { text, errors, unrecorded, done } = await open(`request/${ANYHOW.request}`, ANYHOW.tape);
+  try {
+    assert.deepEqual(unrecorded, []);
+    assert.deepEqual(errors, []);
+    assert.match(text, /✓ opens the secret commitment the seat signed/);
+    assert.match(text, /✓ verifies under the seat's key/);
+    assert.doesNotMatch(text, /✗/);
+    assert.ok(text.includes(`anyhow 1.0.93 (first reading`), text.slice(0, 400));
+    assert.ok(text.includes(`checksum ${ANYHOW.checksum} ✓ found in the decrypted body`));
+    assert.ok(text.includes(`"checksum":"${ANYHOW.checksum}"`));
+  } finally {
+    await done();
+  }
+});
+
+test("the devnet sentry's artifacts decode: checksums, a yank, the seat each reading is as good as", { skip: NO_PW, timeout: 300000 }, async () => {
+  const { text, errors, unrecorded, done } = await open("sentry", "devnet-sentry.json");
+  try {
+    assert.deepEqual(unrecorded, []);
+    assert.deepEqual(errors, []);
+    assert.match(text, /reads ?crates\.io/);
+    assert.ok(text.includes(`anyhow 1.0.93`) && text.includes(ANYHOW.checksum));
+    // log 0.4.10 is yanked on crates.io (cargo's index: yanked true, this checksum).
+    assert.match(text, /log 0\.4\.10 +yanked/);
+    assert.ok(text.includes("1b9ad466a945c9c40f6f9a449c55675547e59bc75a2722d4689042ab3ae80c9c"));
+    assert.match(text, /As trustworthy as seat \w+ alone/);
+  } finally {
+    await done();
+  }
+});
+
+// A pool request after the v11 deploy (CreateRequest of the current tag), settled and closed: its
+// query is read from its CreateRequest and the program's extractor (wasm) answers it on the bytes
+// decrypted here.
+const POOL = { request: "AMiKYxYgsSqzpKxPZUpf4P4LnZMUaL77jiehC4mNkXKZ", tape: "devnet-AMiKYxYg.json" };
+const WASM_BUILT = existsSync(new URL("../pqtlsn_extract.wasm", import.meta.url));
+
+test("a closed request's query is answered by the program's own extractor on the decrypted response", { skip: NO_PW || (!WASM_BUILT && "explorer/pqtlsn_extract.wasm not built (seat/build.sh)"), timeout: 300000 }, async () => {
+  const { text, errors, unrecorded, done } = await open(`request/${POOL.request}`, POOL.tape);
+  try {
+    assert.deepEqual(unrecorded, []);
+    assert.deepEqual(errors, []);
+    assert.doesNotMatch(text, /✗/);
+    assert.match(text, /serverapi\.kraken\.com/);
+    assert.match(text, /the JSON number at \/result\/unixtime/);
+    assert.match(text, /✓ is the template digest the request names/);
+    assert.match(text, /query 0: 1796939003 \(JSON number\) ✓ at body byte \d+/);
+    assert.ok(text.includes('"unixtime":1796939003'));
+    // Settlement, from the Settle transaction's token balances: 2,415 escrowed = 2,000 + 300 + 5% of 2,300.
+    assert.match(text, /the request's escrow\w+−2415 DREGG/);
+    assert.match(text, /the prover\w+\+2000 DREGG/);
+    assert.match(text, /the seat's owner4L2m9w6m5QmNZv3XgRKiNKLBgNXPXQYv8pZfmeKBRwBo\+300 DREGG/);
+    assert.match(text, /the builders\w+\+115 DREGG/);
+  } finally {
+    await done();
+  }
+});
+
+// The seat of run 07 (closed since): it stayed silent on a sealed response, which the page tells from a
+// request that was never sealed by reading the request's own transactions.
+const SILENT = { seat: "4Pi49S5G3tgVpuKLHjUHPmGDqwYQBV6R9cxTMSrqydPL", request: "2r5vzFTYqVmidhG7aJ2QZBMp6iYNyc4ipLqndsZjz5Pu", tape: "devnet-4Pi49S5G.json" };
+
+test("a seat's silence is told from the ledger: a sealed response it never released", { skip: NO_PW, timeout: 300000 }, async () => {
+  const { text, errors, unrecorded, done } = await open(`seat/${SILENT.seat}`, SILENT.tape);
+  try {
+    assert.deepEqual(unrecorded, []);
+    assert.deepEqual(errors, []);
+    assert.match(text, /Closed for good \(tombstone PQSLSEAX\)/);
+    assert.match(text, /0 releases, 1 silence/);
+    assert.ok(text.includes(`${SILENT.request}silent: the response was sealed and the seat released nothing`));
+  } finally {
+    await done();
+  }
+});
+
+test("live: the overview reads devnet and every current-layout fulfilled request's values are in its decrypted response", { skip: NO_PW || (!LIVE && "set EXPLORER_LIVE=1"), timeout: 600000 }, async () => {
+  const { page, text, errors, done } = await open("", null);
+  try {
+    assert.deepEqual(errors, []);
+    assert.match(text, /✓ is devnet's/);
+    const fulfilled = await page.$$eval("tr", (rows) => rows.filter((r) => /^fulfilled/.test(r.children[1]?.textContent || "")).map((r) => r.querySelector("a").textContent));
+    for (const req of fulfilled) {
+      await page.goto(page.url().replace(/#.*$/, `#/request/${req}`));
+      await page.waitForFunction(idle, null, { timeout: 240000 });
+      const t = await page.textContent("main");
+      assert.doesNotMatch(t, /✗/, req);
+      assert.match(t, /✓ is the R the request account stores/, req);
+      assert.match(t, /found at body byte/, `${req}: the chain's value is in the server's bytes`);
+    }
+    console.log(`live: ${fulfilled.length} fulfilled request account(s) of the current layout checked`);
+  } finally {
+    await done();
+  }
+});

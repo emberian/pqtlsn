@@ -1,0 +1,16 @@
+[package]
+name = "pqtlsn-explorer-extract"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "The explorer page's extractor: pqtlsn-sol-extract, the code the Solana program extracts a response's values with, as a small wasm module (seat/build.sh builds it)"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+pqtlsn-sol-extract = { path = "../../crates/pqtlsn-sol-extract" }
+
+[lints]
+workspace = true

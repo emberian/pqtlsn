@@ -1,0 +1,755 @@
+// The explorer page: reads sol-pqtlsn's accounts and transactions from a cluster and shows them in
+// words. Every DOM node is built with textContent (a server's bytes, a name in a request, a URL are
+// all someone else's), and nothing is fetched from another origin but the RPC endpoint.
+
+import { Layouts, hex, b58decode, b58encode, ascii, eq, isZero, decodeTemplate } from "./codec.js";
+import { keccak256 } from "./crypto.js";
+import { extractor } from "./extract.js";
+import { Rpc, programInstructions } from "./rpc.js";
+import { history, gather, openFromLedger } from "./history.js";
+import { findAll } from "./tls.js";
+import { CLUSTERS, PROGRAMS } from "./clusters.js";
+import { codeWords, stateWords, TYPE_WORDS } from "./words.js";
+import { readSentry, fromNs } from "./sentry.js";
+
+const $ = (id) => document.getElementById(id);
+
+/** An element: `attrs` may hold class, href, title, id; children are strings, nodes, arrays or null. */
+function h(tag, attrs = {}, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v == null) continue;
+    if (k === "class") e.className = v;
+    else if (k === "href" || k === "title" || k === "id" || k === "colSpan") e[k] = v;
+    else e.setAttribute(k, v);
+  }
+  const add = (k) => { if (k == null || k === false) return; if (Array.isArray(k)) k.forEach(add); else e.append(k instanceof Node ? k : String(k)); };
+  kids.forEach(add);
+  return e;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Configuration from the address bar: ?cluster=devnet|localnet|custom&rpc=…&program=…
+
+const q = new URLSearchParams(location.search);
+const ctx = { L: null, rpc: null, cluster: null, programs: {}, gen: 0, slot: null, slotAt: 0 };
+
+function configure() {
+  const sel = $("cluster");
+  sel.replaceChildren(...Object.entries(CLUSTERS).map(([k, c]) => h("option", { value: k }, `${k}: ${c.label}`)), h("option", { value: "custom" }, "custom: another cluster"));
+  const name = q.get("cluster") || (q.has("rpc") ? "custom" : "devnet");
+  sel.value = CLUSTERS[name] || name === "custom" ? name : "devnet";
+  const c = CLUSTERS[sel.value] || { label: "custom", rpc: "", genesis: null, decimals: 6, programs: {} };
+  ctx.cluster = { name: sel.value, ...c, programs: { ...c.programs } };
+  if (q.get("program")) ctx.cluster.programs.sol = q.get("program");
+  for (const k of Object.keys(PROGRAMS)) if (q.get(k)) ctx.cluster.programs[k] = q.get(k);
+  const rpcUrl = q.get("rpc") || c.rpc;
+  $("rpc").value = rpcUrl || "";
+  $("program").value = ctx.cluster.programs.sol || "";
+  ctx.rpc = new Rpc(rpcUrl, { onWait: (w) => setWait(w) });
+  sel.onchange = () => { const p = new URLSearchParams(); p.set("cluster", sel.value); location.search = p.toString(); };
+  $("read").onclick = () => {
+    const p = new URLSearchParams();
+    p.set("cluster", sel.value);
+    if ($("rpc").value && $("rpc").value !== (CLUSTERS[sel.value] || {}).rpc) p.set("rpc", $("rpc").value);
+    if ($("program").value && $("program").value !== (CLUSTERS[sel.value] || {}).programs?.sol) p.set("program", $("program").value);
+    location.search = p.toString();
+  };
+}
+
+let waitMsg = null, statusMsg = "";
+function setWait(w) { waitMsg = w; paintStatus(); }
+function status(s) { statusMsg = s; paintStatus(); }
+function paintStatus() { $("status").textContent = [statusMsg, waitMsg].filter(Boolean).join(" · ") + (ctx.rpc ? ` · ${ctx.rpc.calls} RPC calls` : ""); }
+
+const P = () => ctx.cluster.programs.sol;
+const link = (route, text, cls) => h("a", { href: `#/${route}`, class: cls }, text);
+const addrLink = (kind, a) => (a ? link(`${kind}/${a}`, a, "addr") : h("span", { class: "dim" }, "—"));
+const key = (b) => (b && !isZero(b) ? b58encode(b) : null);
+const keyLink = (kind, b) => { const a = key(b); return a ? addrLink(kind, a) : h("span", { class: "dim" }, "none"); };
+const plainKey = (b) => { const a = key(b); return a ? h("span", { class: "addr" }, a) : h("span", { class: "dim" }, "none"); };
+
+function kv(rows) {
+  return h("table", { class: "kv" }, rows.filter(Boolean).map(([k, ...v]) => h("tr", {}, h("td", {}, k), h("td", { class: "wrap" }, v))));
+}
+function table(head, rows) {
+  return h("table", {}, h("tr", {}, head.map((x) => h("th", {}, x))), rows);
+}
+function tokens(n) {
+  if (n == null) return "—";
+  const d = BigInt(10) ** BigInt(ctx.cluster.decimals || 6);
+  const big = BigInt(n);
+  const frac = (big % d).toString().padStart(Number(ctx.cluster.decimals || 6), "0").replace(/0+$/, "");
+  return `${big / d}${frac ? "." + frac : ""} DREGG`;
+}
+function slotWhen(slot) {
+  const s = Number(slot);
+  if (!s) return h("span", { class: "dim" }, "—");
+  if (!ctx.slot) return `slot ${s}`;
+  const dt = ((s - ctx.slot) * 0.4 + (ctx.slotAt - Date.now()) / 1000) | 0;
+  const abs = Math.abs(dt);
+  const span = abs < 120 ? `${abs} s` : abs < 7200 ? `${(abs / 60) | 0} min` : abs < 172800 ? `${(abs / 3600).toFixed(1)} h` : `${(abs / 86400).toFixed(1)} days`;
+  return `slot ${s} (≈ ${dt >= 0 ? "in " + span : span + " ago"})`;
+}
+const when = (t) => (t ? new Date(t * 1000).toISOString().replace("T", " ").replace(".000Z", " UTC") : "—");
+const yes = (ok, what) => h("span", { class: ok ? "ok" : ok === false ? "bad" : "dim" }, ok ? `✓ ${what}` : ok === false ? `✗ ${what}` : `· ${what}`);
+
+function trustLine(seat, owner) {
+  return h("div", { class: "trust" }, "Vouched for by seat ", seat ? addrLink("seat", seat) : "(none)", owner ? [" (owner ", h("span", { class: "addr" }, owner), ")"] : "",
+    ". An answer here is exactly as trustworthy as that one seat: the chain checks the seat's signature and the server's bytes, not the seat's honesty, and a seat whose operator also proves can forge alone.");
+}
+
+/** The bytes of an ASCII magic. */
+const magicBytes = (s) => Uint8Array.from(s, (ch) => ch.charCodeAt(0));
+
+/** Every request account of the program in a layout the decoders know, decoded. */
+async function requestAccounts() {
+  const L = ctx.L;
+  const out = [];
+  for (const l of L.L.request_layouts || [{ magic: L.L.magic.request }]) {
+    for (const a of await ctx.rpc.programAccounts(P(), magicBytes(l.magic))) if (L.requestLayout(a.data)) out.push({ ...a, r: L.request(a.data) });
+  }
+  return out;
+}
+
+async function slotNow() {
+  try { ctx.slot = await ctx.rpc.slot(); ctx.slotAt = Date.now(); } catch { /* shown as slots */ }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Routes.
+
+const ROUTES = [
+  ["", "overview"], ["activity", "activity"], ["contradictions", "contradictions"], ["sentry", "sentry"], ["programs", "other programs"], ["layouts", "layouts"],
+];
+
+async function route() {
+  const gen = ++ctx.gen;
+  const alive = () => gen === ctx.gen;
+  // For a reader (and the tests): which view is drawn, and whether it is done reading.
+  document.body.dataset.route = location.hash;
+  document.body.dataset.done = "";
+  const [, kind, arg] = location.hash.match(/^#\/?([a-z]*)\/?([^/]*)/) || [];
+  const main = $("main");
+  main.replaceChildren(h("p", { class: "dim" }, "reading…"));
+  const out = h("div");
+  const show = () => { if (alive()) main.replaceChildren(out); };
+  try {
+    if (!P()) { out.append(h("p", { class: "warn" }, "No sol-pqtlsn program id for this cluster: enter one above.")); show(); return; }
+    if (kind === "request" && arg) await viewRequest(out, arg, show, alive);
+    else if (kind === "seat" && arg) await viewSeat(out, arg, show, alive);
+    else if (kind === "tx" && arg) await viewTx(out, arg, show, alive);
+    else if (kind === "activity") await viewActivity(out, show, alive);
+    else if (kind === "contradictions") await viewContradictions(out, show, alive);
+    else if (kind === "sentry") await viewSentry(out, show, alive);
+    else if (kind === "programs") await viewPrograms(out, show, alive);
+    else if (kind === "layouts") viewLayouts(out);
+    else await viewOverview(out, show, alive);
+    show();
+  } catch (e) {
+    out.append(h("p", { class: "bad" }, `Could not read: ${e.message}`));
+    show();
+  }
+  if (alive()) { status(""); document.body.dataset.done = "1"; }
+}
+
+// -- overview ------------------------------------------------------------------------------------
+
+async function viewOverview(out, show, alive) {
+  const L = ctx.L;
+  status("reading the cluster");
+  await slotNow();
+  const c = ctx.cluster;
+  const genesis = await ctx.rpc.genesis().catch((e) => `(${e.message})`);
+  out.append(h("h2", {}, "Cluster"), kv([
+    ["RPC", ctx.rpc.url],
+    ["genesis", h("span", { class: "addr" }, genesis), c.genesis ? [" ", yes(genesis === c.genesis, genesis === c.genesis ? `is ${c.name}'s` : `is not ${c.name}'s (${c.genesis})`)] : ""],
+    ["slot", ctx.slot ?? "—"],
+    ["sol-pqtlsn", h("span", { class: "addr" }, P())],
+  ]));
+  show();
+  status("listing the program's accounts");
+  const all = await ctx.rpc.programAccounts(P(), null, { slice: { offset: 0, length: 8 } });
+  const counts = new Map();
+  for (const a of all) { const m = ascii(a.data); counts.set(m, (counts.get(m) || 0) + 1); }
+  const M = L.L.magic;
+  const what = (m) => {
+    const named = Object.entries(M).find(([, v]) => v === m);
+    if (named) return [named[0].replace("_", " "), ""];
+    const rl = (L.L.request_layouts || []).find((l) => l.magic === m);
+    if (rl) return [`request, retired layout (${rl.head_len}-byte head): decoded, and still settled and closed by the program`, "warn"];
+    return [`unknown layout${m.slice(0, 7) === M.request.slice(0, 7) || m.slice(0, 7) === M.seat.slice(0, 7) ? " v" + m[7] : ""}: not decoded (a build these layouts do not describe wrote it)`, "warn"];
+  };
+  out.append(h("h2", {}, "Accounts by layout"), table(["magic", "accounts", "what"], [...counts].sort().map(([m, n]) => { const [w, cls] = what(m); return h("tr", {}, h("td", {}, m), h("td", {}, n), h("td", { class: cls }, w)); })));
+  show();
+  status("reading requests");
+  const reqs = await requestAccounts();
+  reqs.sort((a, b) => Number(b.r.head.CREATED_SLOT - a.r.head.CREATED_SLOT));
+  out.append(h("h2", {}, `Requests (${reqs.length} open accounts)`),
+    reqs.length ? table(["request", "state", "url", "seat", "fees", "created"], reqs.map(({ address, r }) => h("tr", {},
+      h("td", {}, addrLink("request", address), r.layout.current ? "" : h("div", { class: "warn" }, `retired layout ${r.layout.magic}`)), h("td", {}, stateWords(r.head, L.L)), h("td", { class: "wrap" }, ascii(r.url) || h("span", { class: "dim" }, "—")),
+      h("td", {}, keyLink("seat", r.head.SEAT)), h("td", {}, `${tokens(r.head.PROVER_FEE)} + ${tokens(r.head.SEAT_FEE)}`), h("td", {}, slotWhen(r.head.CREATED_SLOT)))))
+      : h("p", { class: "dim" }, "None open now. A settled request is closed and its account is gone; its transactions remain: see ", link("activity", "activity"), "."));
+  show();
+  status("reading seats");
+  const seats = (await ctx.rpc.programAccounts(P(), magicBytes(M.seat), { dataSize: L.L.seat.len })).map((a) => ({ ...a, s: L.seat(a.data) }));
+  out.append(h("h2", {}, `Seats (${seats.length})`), table(["seat", "owner", "expiry", "signatures", "epoch"], seats.map(({ address, s }) => h("tr", {},
+    h("td", {}, addrLink("seat", address)), h("td", {}, plainKey(s.OWNER)), h("td", {}, expiryWords(s.EXPIRY)), h("td", {}, popcount(s.LEAVES)), h("td", {}, s.EPOCH)))));
+  show();
+  await recentRequests(out, alive, 25);
+}
+
+/** The requests named by the program's last `n` transactions, closed ones included, with what
+ *  happened to each: a released one can be opened from the ledger. */
+async function recentRequests(out, alive, n) {
+  const L = ctx.L;
+  status("reading the program's recent transactions");
+  const sigs = await ctx.rpc.signatures(P(), { limit: n, pages: 1 });
+  const seen = new Map();
+  const body = h("tbody");
+  out.append(h("h2", {}, "Recently active requests"), h("p", { class: "notice" }, `From the program's last ${sigs.length} transactions, newest first. A settled request's account is closed, but a released one still opens from its transactions.`),
+    h("table", {}, h("tr", {}, h("th", {}, "request"), h("th", {}, "seen"), h("th", {}, "")), body));
+  for (const [i, s] of sigs.entries()) {
+    if (!alive()) return;
+    status(`decoding recent transactions ${i + 1}/${sigs.length}`);
+    if (s.err) continue;
+    const tx = await ctx.rpc.tx(s.signature).catch(() => null);
+    if (!tx) continue;
+    for (const ix of programInstructions(tx, P(), b58decode)) {
+      const d = L.ixData(ix.data);
+      const req = L.roles(d.name, ix.accounts).request;
+      if (!req) continue;
+      let row = seen.get(req);
+      if (!row) {
+        row = { names: new Set(), cell: h("td"), mark: h("td") };
+        seen.set(req, row);
+        body.append(h("tr", {}, h("td", {}, addrLink("request", req)), row.cell, row.mark));
+      }
+      row.names.add(d.name);
+      row.cell.textContent = [...row.names].reverse().join(", ");
+      if (d.name === "RELEASE") row.mark.replaceChildren(h("span", { class: "ok" }, "released: its response opens here"));
+    }
+  }
+}
+
+function popcount(b) { let n = 0; for (const x of b) { let y = x; while (y) { n += y & 1; y >>= 1; } } return n; }
+function expiryWords(slot) {
+  const live = ctx.slot ? BigInt(ctx.slot) < slot : null;
+  return [slotWhen(slot), " ", live === null ? "" : h("span", { class: live ? "ok" : "dim" }, live ? "live" : "expired")];
+}
+
+// -- activity ------------------------------------------------------------------------------------
+
+async function viewActivity(out, show, alive) {
+  const L = ctx.L;
+  status("reading the program's recent transactions");
+  const sigs = await ctx.rpc.signatures(P(), { limit: 40, pages: 1 });
+  out.append(h("h2", {}, `Recent transactions of the program (${sigs.length})`),
+    h("p", { class: "notice" }, "Each is decoded by the instruction tags in layouts.json. A closed request still has its transactions: follow its address to open its response from them."));
+  const rows = sigs.map((s) => {
+    const cell = h("td", { class: "dim" }, "…");
+    const tr = h("tr", {}, h("td", {}, link(`tx/${s.signature}`, s.signature.slice(0, 16) + "…", "hash")), h("td", {}, when(s.blockTime)), h("td", {}, s.err ? h("span", { class: "bad" }, "failed") : "ok"), cell);
+    return { s, tr, cell };
+  });
+  out.append(table(["transaction", "time", "", "instructions"], rows.map((r) => r.tr)));
+  show();
+  for (const [i, r] of rows.entries()) {
+    if (!alive()) return;
+    status(`decoding ${i + 1}/${rows.length}`);
+    const tx = await ctx.rpc.tx(r.s.signature).catch(() => null);
+    if (!tx) { r.cell.textContent = "(not available)"; continue; }
+    const ixs = programInstructions(tx, P(), b58decode);
+    r.cell.className = "";
+    r.cell.replaceChildren(...ixs.map((ix) => {
+      const d = L.ixData(ix.data);
+      const roles = L.roles(d.name, ix.accounts);
+      return h("div", {}, d.name, ix.inner ? h("span", { class: "dim" }, " (by another program)") : "",
+        roles.request ? [" ", link(`request/${roles.request}`, roles.request.slice(0, 8) + "…", "addr")] : "",
+        roles.seat ? [" seat ", link(`seat/${roles.seat}`, roles.seat.slice(0, 8) + "…", "addr")] : "");
+    }));
+  }
+}
+
+// -- one transaction -----------------------------------------------------------------------------
+
+async function viewTx(out, sig) {
+  const L = ctx.L;
+  const tx = await ctx.rpc.tx(sig);
+  if (!tx) { out.append(h("p", {}, "No such transaction on this cluster (or the endpoint no longer keeps it).")); return; }
+  out.append(h("h2", {}, "Transaction"), kv([
+    ["signature", h("span", { class: "hash" }, sig)], ["slot", tx.slot], ["time", when(tx.blockTime)], ["version", String(tx.version ?? "legacy")],
+    ["result", tx.meta?.err ? h("span", { class: "bad" }, JSON.stringify(tx.meta.err)) : h("span", { class: "ok" }, "ok")],
+    ["fee payer", h("span", { class: "addr" }, tx.transaction.message.accountKeys[0])],
+  ]));
+  for (const ix of programInstructions(tx, P(), b58decode)) {
+    const d = L.ixData(ix.data);
+    const roles = L.roles(d.name, ix.accounts);
+    out.append(h("h3", {}, d.name, ix.inner ? " (called by another program)" : ""), kv([
+      ...Object.entries(roles).map(([k, a]) => [k, k === "request" ? addrLink("request", a) : k === "seat" ? addrLink("seat", a) : h("span", { class: "addr" }, a)]),
+      ...ixFields(d),
+    ]));
+  }
+  out.append(h("h3", {}, "log"), h("pre", {}, (tx.meta?.logMessages || []).join("\n")));
+}
+
+function ixFields(d) {
+  switch (d.name) {
+    case "COMMIT": return [["buffer length", d.buffer_len], ["statement digest", h("span", { class: "hash" }, "(Keccak-256 of the 482 bytes)")], ...statementRows(d.statement)];
+    case "SEAL": return [["pad", h("span", { class: "hash" }, hex(d.pad))], ["salt", h("span", { class: "hash" }, hex(d.salt))]];
+    case "WRITE": return [["offset", d.offset], ["bytes", d.bytes.length]];
+    case "RELEASE": return [["masked secret", h("span", { class: "hash" }, hex(d.masked))], ["signature", `${d.sig.length} bytes (Jorts Everyday80)`]];
+    case "OPEN": return [["budget", d.budget]];
+    case "CREATE_REQUEST": return [["server", ascii(d.server_name)], ["url", ascii(d.url)], ["prover fee", tokens(d.prover_fee)], ["seat fee", tokens(d.seat_fee)], ["queries", d.queries.length]];
+    default: return d.error ? [["error", d.error]] : [];
+  }
+}
+
+function statementRows(s) {
+  return [
+    ["suite", `0x${s.suite.toString(16)}${s.suite === 0x1303 ? " TLS_CHACHA20_POLY1305_SHA256" : ""}`], ["group", `0x${s.group.toString(16)}`],
+    ["time", when(Number(s.time_unix))], ["server id", h("span", { class: "hash" }, hex(s.server_id))], ["template", h("span", { class: "hash" }, hex(s.template))],
+    ["secret commitment", h("span", { class: "hash" }, hex(s.sats_commit))], ["pad commitment", h("span", { class: "hash" }, hex(s.pad_commit))],
+    ["seats / threshold", `${s.seats} / ${s.threshold}`], ["release", s.release === 1 ? "chain-ordered" : "relayed"], ["engine", s.engine],
+  ];
+}
+
+// -- one request ---------------------------------------------------------------------------------
+
+async function viewRequest(out, addr, show, alive) {
+  const L = ctx.L;
+  await slotNow();
+  status("reading the request");
+  const acct = await ctx.rpc.account(addr);
+  let r = null;
+  out.append(h("h2", {}, "Request ", h("span", { class: "addr" }, addr)));
+  if (!acct) out.append(h("p", { class: "notice" }, "There is no account at this address now: the request was settled and closed (or never made). Its transactions remain in the ledger, and everything below is read from them."));
+  else if (acct.owner !== P()) out.append(h("p", { class: "warn" }, `This account belongs to ${acct.owner}, not to the sol-pqtlsn program read here.`));
+  else {
+    const k = L.kind(acct.data);
+    if (k.kind === "request") r = L.request(acct.data);
+    else out.append(h("p", { class: "warn" }, `This account's layout is ${k.magic}: ${k.kind === "unknown" ? `unknown layout${k.version ? " v" + k.version : ""} (these decoders are for ${L.L.magic.request}), so its fields are not shown rather than mis-read` : `a ${k.kind}, not a request`}. Its transactions follow.`));
+  }
+  if (r) out.append(requestFields(r));
+  show();
+
+  status("reading the request's transactions");
+  const events = await history(ctx.rpc, L, P(), addr, { onTx: (i, n) => status(`reading the request's transactions ${i}/${n}`) });
+  if (!alive()) return;
+  const g = gather(events, addr);
+  if (!r && g.create?.d?.queries) out.append(createFields(g.create, g));
+  const seatAddr = r ? key(r.head.SEAT) : g.create ? L.roles("CREATE_REQUEST", g.create.accounts).seat : g.commit ? L.roles("COMMIT", g.commit.accounts).seat : null;
+  out.append(h("h2", {}, "The response, opened from the chain"));
+  let seat = null;
+  const sacct = seatAddr ? await ctx.rpc.account(seatAddr).catch(() => null) : null;
+  if (sacct && L.kind(sacct.data).kind === "seat") { const s = L.seat(sacct.data); seat = { pk: new Uint8Array([...s.PK_SEED, ...s.PK_ROOT]), epoch: s.EPOCH }; }
+  const opened = openFromLedger(g, L, { account: r, program: P(), request: addr, seat });
+  // What the registry sentry kept from this response, if it recorded it: the chain's copy of the
+  // values after the request's own account is closed.
+  let kept = [];
+  if (ctx.cluster.programs.sentry && ctx.S?.sentry) {
+    const x = await readSentry(ctx.rpc, ctx.cluster.programs.sentry, ctx.S.sentry).catch(() => null);
+    for (const a of x?.artifacts || []) {
+      for (const [label, rd] of [["first", a.first], ["latest", a.latest], ["first yanked", a.firstYanked], ["alarm A", a.alarmA], ["alarm B", a.alarmB]]) {
+        if (rd?.request === addr) kept.push({ where: `${a.crate} ${a.version} (${label} reading of artifact ${a.address.slice(0, 8)}…)`, rd });
+      }
+    }
+    const seen = new Set();
+    kept = kept.filter((k) => !seen.has(k.where.split(" (")[0] + k.rd.checksum) && seen.add(k.where.split(" (")[0] + k.rd.checksum));
+  }
+  out.append(responseView(opened, r, g, seatAddr, kept));
+  if (g.settles.length) out.append(settlementView(g));
+  out.append(h("h2", {}, `Every transaction that named it (${events.length})`), table(["slot", "time", "transaction", "instructions"], events.map((e) => h("tr", {},
+    h("td", {}, e.slot), h("td", {}, when(e.time)), h("td", {}, link(`tx/${e.sig}`, e.sig.slice(0, 16) + "…", "hash"), e.err ? h("span", { class: "bad" }, " failed") : ""),
+    h("td", {}, e.ixs.map((i) => i.d.name).join(", ") || h("span", { class: "dim" }, "(none of this program's)"))))));
+}
+
+/** Who was paid what at settlement, from the Settle transaction's token balance changes (the
+ *  RPC's pre and post balances), each token account named by its place in SETTLE's account list. */
+function settlementView(g) {
+  const L = ctx.L;
+  const rows = [];
+  for (const s of g.settles) {
+    const roles = L.roles("SETTLE", s.accounts);
+    const byAccount = Object.fromEntries(Object.entries(roles).map(([role, a]) => [a, role]));
+    const words = { escrow: "the request's escrow", prover_token: "the prover", requester_token: "the requester", seat_owner_token: "the seat's owner", builder_token: "the builders" };
+    for (const [acct, m] of Object.entries(s.tokens || {})) {
+      if (ctx.cluster.mint && m.mint !== ctx.cluster.mint) continue;
+      rows.push(h("tr", {}, h("td", {}, words[byAccount[acct]] || "another account"), h("td", { class: "addr" }, m.owner || acct),
+        h("td", { class: m.delta > 0n ? "ok" : "" }, `${m.delta > 0n ? "+" : "−"}${tokens(m.delta > 0n ? m.delta : -m.delta)}`), h("td", {}, link(`tx/${s.sig}`, s.sig.slice(0, 10) + "…", "hash"))));
+    }
+  }
+  return h("div", {}, h("h2", {}, "Settlement: who was paid"), h("p", { class: "notice" }, "From the Settle transaction's token balances as the cluster reports them. The builders' share goes with each fee its worker is paid."),
+    rows.length ? table(["to", "owner", "amount", "in"], rows) : h("p", { class: "dim" }, "No token moved at settlement (fees of zero, or everything returned to the escrow for CloseRequest)."));
+}
+
+function requestFields(r) {
+  const L = ctx.L, H = r.head, M = L.L.modes, TW = TYPE_WORDS(L.L);
+  const resultRows = r.queries.map((qq, k) => {
+    const res = r.results[k];
+    return h("tr", {}, h("td", {}, k), h("td", { class: "wrap" }, queryWords(qq)),
+      h("td", { class: "wrap" }, res && H.STATE >= L.L.states.FULFILLED && H.STATE !== L.L.states.EXPIRED ? [codeWords(res.code, L.L), res.value.length ? [": ", h("b", {}, ascii(res.value)), ` (${TW[res.kind] || "kind " + res.kind})`] : ""] : h("span", { class: "dim" }, "not concluded")));
+  });
+  const owed = (H.PROVER_FEE + H.SEAT_FEE + H.BUILDER_ON_PROVER + H.BUILDER_ON_SEAT);
+  return h("div", {}, kv([
+    ["layout", r.layout.magic, r.layout.current ? "" : h("span", { class: "warn" }, ` (retired: written by an earlier build; the program still settles and closes it, ${r.layout.head_len}-byte head)`)],
+    ["state", h("b", {}, stateWords(H, L.L)), H.SETTLED ? h("span", { class: "dim" }, " · settled") : ""],
+    ["mode", H.MODE === M.SELF ? "self: the requester is its own prover" : "pool: any prover may claim it" + (isZero(H.PROVER) ? "" : " (one named prover)")],
+    ["url", ascii(r.url) || "—"], ["server key pin", h("span", { class: "hash" }, "SHA-256(SPKI) ", hex(H.SPKI_SHA256))], ["server id", h("span", { class: "hash" }, hex(H.SERVER_ID))],
+    ["template", h("span", { class: "hash" }, hex(H.TEMPLATE)), r.template ? ` (${r.template.length} bytes on-chain, below)` : " (bytes not on-chain)"],
+    ["requester", plainKey(H.REQUESTER)], ["paid rent", plainKey(H.PAYER)], ["prover", plainKey(H.SUBMITTER)], ["seat", keyLink("seat", H.SEAT)],
+    ["fees", `prover ${tokens(H.PROVER_FEE)}, seat ${tokens(H.SEAT_FEE)}`],
+    ["builders' share", `${tokens(H.BUILDER_ON_PROVER)} with the prover's fee, ${tokens(H.BUILDER_ON_SEAT)} with the seat's (${L.L.request_consts.BUILDER_BPS / 100}% of each fee paid); escrowed in all ${tokens(owed)}`],
+    ["prover paid", H.PROVER_PAY === L.L.prover_pay.ON_MATCH ? "only when every query matched" : "on any answer"],
+    ["policy", r.policy ? `fact: the value ${r.policy.predicate.toLowerCase().replace("_", " ")} ${ascii(r.policy.constant)}${r.policy.subject ? ", about the subject in query 1" : ""}` : "full disclosure: the response is released"],
+    ["created", slotWhen(H.CREATED_SLOT)], ["deadline", slotWhen(H.DEADLINE_SLOT)], ["claimed", slotWhen(H.CLAIM_SLOT)], ["committed", slotWhen(H.COMMIT_SLOT)],
+    ["concluded", slotWhen(H.RESULT_SLOT)], ["server's Date", H.RESULT_DATE ? when(Number(H.RESULT_DATE)) : "—"], ["settled", slotWhen(H.SETTLE_SLOT)],
+    ["records", `${H.N_RECORDS} records, ${H.BUFFER_LEN} bytes in buffer `, plainKey(H.BUFFER)],
+    ["result code", `${H.RESULT_CODE} (${codeWords(H.RESULT_CODE, L.L)})`],
+  ]), h("h3", {}, "Queries and the program's results"), table(["#", "query", "the program's result"], resultRows),
+  r.template ? templateView(r.template, H.TEMPLATE) : "");
+}
+
+function createFields(c, g) {
+  const d = c.d, L = ctx.L;
+  const cr = L.roles("CREATE_REQUEST", c.accounts);
+  const prover = g.commit ? L.roles("COMMIT", g.commit.accounts).submitter : null;
+  return h("div", {}, h("h3", {}, "As created (from CreateRequest), and who acted"), kv([
+    ["server", ascii(d.server_name)], ["url", ascii(d.url)], ["server key pin", h("span", { class: "hash" }, "SHA-256(SPKI) ", hex(d.spki_sha256))],
+    ["mode", d.mode === L.L.modes.SELF ? "self: the requester is its own prover" : "pool: any prover may claim it" + (isZero(d.prover) ? "" : " (one named prover)")],
+    ["requester", h("span", { class: "addr" }, cr.requester || "—")], ["paid rent", h("span", { class: "addr" }, cr.payer || "—")],
+    ["prover", prover ? h("span", { class: "addr" }, prover) : h("span", { class: "dim" }, "none committed")], ["seat", addrLink("seat", cr.seat)],
+    ["fees", `prover ${tokens(d.prover_fee)}, seat ${tokens(d.seat_fee)}`], ["prover paid", d.prover_pay === L.L.prover_pay.ON_MATCH ? "only when every query matched" : "on any answer"],
+    ["deadline", slotWhen(d.deadline_slot)],
+  ]), table(["#", "query"], d.queries.map((qq, k) => h("tr", {}, h("td", {}, k), h("td", {}, queryWords(qq))))),
+  d.template_bytes?.length ? templateView(d.template_bytes, d.template) : "");
+}
+
+/** The request the seat checked: the template's text with its private ranges marked, and whether
+ *  its Keccak-256 is the digest the request names (the program recomputes it the same way). */
+function templateView(bytes, digest) {
+  const dom = ctx.L.L.domains.find((d) => d.domain.endsWith("request-template")).domain;
+  const ok = eq(keccak256(new TextEncoder().encode(dom), bytes), digest);
+  const t = decodeTemplate(bytes);
+  const parts = [];
+  if (t) {
+    let at = 0;
+    for (const [s, e] of t.ranges) { parts.push(printable(t.text.subarray(at, s)), h("mark", { title: "private: the prover's, never seen by the seat" }, `[private, ${e - s} bytes]`)); at = e; }
+    parts.push(printable(t.text.subarray(at)));
+  }
+  return [h("h3", {}, "The request sent to the server"), h("p", {}, "Keccak-256(\"", dom, "\" ‖ template) ", yes(ok, ok ? "is the template digest the request names" : "is not the template digest the request names"),
+    t ? ` · ${t.ranges.length} private range${t.ranges.length === 1 ? "" : "s"}, zeroed` : ""), h("pre", {}, t ? parts : printable(bytes))];
+}
+
+function queryWords(qq) {
+  const TW = TYPE_WORDS(ctx.L.L);
+  const head = `${qq.contentType}${qq.requireDate ? ", Date required" : ""}, body ≤ ${qq.maxBody} B: `;
+  if (qq.kind === "range") return head + `bytes ${qq.rangeOffset}..${qq.rangeOffset + qq.rangeLen} of the body`;
+  return head + `the ${TW[qq.expectedType] || "value"} at /` + qq.path.map((s) => ("key" in s ? s.key : `[${s.index}]`)).join("/");
+}
+
+function printable(b) {
+  return Array.from(b, (x) => (x === 10 || x === 13 || x === 9 || (x >= 32 && x < 127) ? String.fromCharCode(x) : x === 0 ? "·" : "�")).join("");
+}
+
+/** The centrepiece: the response's bytes from the chain, the checks that tie them to what the seat
+ *  signed, and the decrypted response beside the chain's value. */
+function responseView(o, r, g, seatAddr, kept = []) {
+  const L = ctx.L;
+  const box = h("div");
+  if (o.stage !== "released") {
+    const why = { uncommitted: "No response was committed (no Commit in its transactions).", unsealed: "A statement was committed but the response was never sealed.", unreleased: "The response was sealed but the seat never released the key: it cannot be read." }[o.stage];
+    box.append(h("p", { class: "dim" }, why));
+    if (o.stage === "unreleased" && seatAddr) {
+      box.append(g.settles.length
+        ? h("p", { class: "bad" }, "The seat that was to release it: ", addrLink("seat", seatAddr), ". It stayed silent and the request was settled without its release: both fees went back to the requester.")
+        : h("p", {}, "The seat that is to release it: ", addrLink("seat", seatAddr), ". It has not released yet."));
+    }
+    return box;
+  }
+  const c = o.checks;
+  const tx = (x) => (x ? link(`tx/${x.sig}`, x.sig.slice(0, 10) + "…", "hash") : "");
+  box.append(trustLine(seatAddr, null));
+  box.append(h("ol", {},
+    h("li", { class: "check" }, "The seat signed a statement (", tx(g.commit), ") committing to the server's secret, ", h("span", { class: "hash" }, hex(o.statement.sats_commit)),
+      ", and to the prover's pad, ", h("span", { class: "hash" }, hex(o.statement.pad_commit)), ". Suite: ", yes(o.suiteOk, o.suiteOk ? "TLS_CHACHA20_POLY1305_SHA256" : `0x${o.statement.suite.toString(16)}`),
+      o.accountOk ? [" Statement digest ", yes(o.accountOk.stmt, "is the one the request account stores")] : ""),
+    h("li", { class: "check" }, `The prover wrote ${o.buffer.bytes.length} bytes of TLS records in ${g.writes.length} Write${g.writes.length === 1 ? "" : "s"} and sealed them (`, tx(g.seal), "): R = Keccak-256(buffer) = ",
+      h("span", { class: "hash" }, hex(c.R)), " ", c.rOk === null ? h("span", { class: "dim" }, "(the account that stored R is closed)") : yes(c.rOk, "is the R the request account stores"), "."),
+    h("li", { class: "check" }, "At Seal the prover posted its pad ", h("span", { class: "hash" }, hex(g.seal.d.pad)), " and salt: Keccak-256(\"pqtlsn/pad\" ‖ pad ‖ salt) = ",
+      h("span", { class: "hash" }, hex(c.padCommit)), " ", yes(c.padOk, "opens the pad commitment"), "."),
+    h("li", { class: "check" }, "The seat released its masked secret (", tx(g.release), ") ", h("span", { class: "hash" }, hex(g.release.d.masked)), ". Masked ⊕ pad = SATS_0 = ",
+      h("span", { class: "hash" }, hex(c.secret)), "; Keccak-256(\"pqtlsn/sats\" ‖ SATS_0) ", yes(c.satsOk, "opens the secret commitment the seat signed"), "."),
+    h("li", { class: "check" }, "The seat's Jorts Everyday80 signature on its release covers R, the record count and the masked secret: ",
+      o.jorts ? (o.jorts.ok ? yes(true, `verifies under the seat's key (one-time leaf ${o.jorts.leaf}), so these are the exact bytes the seat released on`)
+        : yes(false, o.jorts.epoch ? "does not verify under the seat's current key (it has rotated since; the key it signed with is not read here)" : "does not verify under the seat's key"))
+        : h("span", { class: "dim" }, "not checked: the seat's account (its key) is not readable here"), "."),
+    o.error ? h("li", { class: "check bad" }, o.error) : h("li", { class: "check" }, `From SATS_0, TLS 1.3's HKDF-Expand-Label gives the record key and IV; each of the ${o.nRecords} records opens under ChaCha20-Poly1305 with its header as associated data:`),
+  ));
+  if (o.error) return box;
+  box.append(table(["record", "bytes", "tag", "inner content"], o.opened.records.map((x) => h("tr", {}, h("td", {}, x.i, x.epoch ? ` (key ${x.epoch})` : ""), h("td", {}, x.len),
+    h("td", {}, yes(x.ok, x.ok ? "verifies" : "fails"), h("span", { class: "hash dim" }, " ", hex(x.tag))), h("td", {}, x.what || "—")))));
+  if (o.opened.fault) box.append(h("p", { class: "bad" }, `TLS layer: ${o.opened.fault}`));
+
+  const http = o.http;
+  const body = http.decoded;
+  const enc = new TextEncoder();
+  const TW = TYPE_WORDS(L.L);
+  // The program's extractor, run here on the decrypted application data, for each query the
+  // request asked (from its account, or from its CreateRequest once the account is closed).
+  const qbytes = r ? r.queryBytes : g.create?.d?.queryBytes || [];
+  const ran = ctx.X && !o.opened.fault ? qbytes.map((q, k) => ({ k, x: ctx.X.run(q, o.opened.plaintext) })) : [];
+  const stored = (k) => (r && r.results[k] && r.head.STATE !== L.L.states.EXPIRED ? r.results[k] : null);
+  const ranView = ran.map(({ k, x }) => {
+    const st = stored(k);
+    const agree = st ? st.code === x.code && eq(st.value, x.value) : null;
+    return h("p", {}, `query ${k}: `, x.code === 0 ? [h("mark", {}, ascii(x.value)), ` (${TW[x.kind] || "kind " + x.kind})`] : h("span", { class: "warn" }, codeWords(x.code, L.L)), " ",
+      x.code === 0 ? (findAll(body, x.value).length ? yes(true, `at body byte ${findAll(body, x.value).join(", ")}`) : yes(false, "not verbatim in the body")) : "",
+      st ? [" ", yes(agree, agree ? "is what the request account stores" : `differs from the request account's: ${st.code ? codeWords(st.code, L.L) : ascii(st.value)}`)] : "");
+  });
+  const valueMarks = ran.filter(({ x }) => x.code === 0).flatMap(({ k, x }) => findAll(body, x.value).map((at) => ({ at, len: x.value.length, k })));
+  const keptMarks = kept.flatMap((x) => findAll(body, enc.encode(x.rd.checksum)).map((at) => ({ at, len: x.rd.checksum.length, k: "sentry" })));
+  const marks = [...valueMarks, ...keptMarks];
+  const keptView = kept.length ? h("div", {}, h("p", {}, "The registry sentry recorded from this response:"), kept.map((x) => h("p", {}, x.where, ": checksum ", h("mark", { class: "hash" }, x.rd.checksum), " ",
+    findAll(body, enc.encode(x.rd.checksum)).length ? yes(true, "found in the decrypted body") : yes(false, "not in the decrypted body"), x.rd.yanked ? " · yanked" : "", " · ", link("sentry", "the sentry")))) : null;
+  const chainSide = h("div", {}, h("h3", {}, "The value"),
+    ran.length ? [h("p", { class: "dim" }, "The program's own extractor (pqtlsn-sol-extract, built to wasm), run here on the decrypted response:"), ranView]
+      : h("p", { class: "dim" }, o.opened.fault ? "The records carry no whole response, so no query is answered." : !ctx.X ? "The extractor module did not load, so the queries are not run here." : "The queries this request asked are not in these layouts (its CreateRequest is of a retired tag), so they are not run here."),
+    r ? null : h("p", { class: "dim" }, "The request account is closed, so the result the program stored is gone with it", ran.length ? "; the value above is the same code run on the same bytes." : "."),
+    keptView,
+    trustLine(seatAddr, null));
+  const serverSide = h("div", {}, h("h3", {}, "The server's bytes, decrypted here"), h("pre", {}, http.status || "", "\n", http.headers.map(([k, v]) => `${k}: ${v}`).join("\n")),
+    h("div", { class: "dim" }, `body (${body.length} bytes${http.decoded !== http.body ? ", de-chunked" : ""}):`), h("pre", {}, highlight(body, marks)));
+  box.append(h("div", { class: "side" }, chainSide, serverSide));
+  return box;
+}
+
+function highlight(bytes, marks) {
+  const parts = [];
+  let at = 0;
+  for (const m of [...marks].sort((a, b) => a.at - b.at)) {
+    if (m.at < at) continue;
+    parts.push(printable(bytes.subarray(at, m.at)), h("mark", { title: `query ${m.k}` }, printable(bytes.subarray(m.at, m.at + m.len))));
+    at = m.at + m.len;
+  }
+  parts.push(printable(bytes.subarray(at)));
+  return parts;
+}
+
+// -- one seat ------------------------------------------------------------------------------------
+
+async function viewSeat(out, addr, show, alive) {
+  const L = ctx.L;
+  await slotNow();
+  const acct = await ctx.rpc.account(addr);
+  out.append(h("h2", {}, "Seat ", h("span", { class: "addr" }, addr)));
+  let owner = null;
+  if (!acct) out.append(h("p", { class: "dim" }, "No account at this address."));
+  else {
+    const k = L.kind(acct.data);
+    if (k.kind === "seat") {
+      const s = L.seat(acct.data);
+      owner = key(s.OWNER);
+      out.append(kv([
+        ["owner (paid its fees)", plainKey(s.OWNER)], ["Jorts key", h("span", { class: "hash" }, hex(s.PK_SEED), " ", hex(s.PK_ROOT))], ["epoch (rotations)", s.EPOCH],
+        ["expiry", expiryWords(s.EXPIRY)], ["signatures made", `${popcount(s.LEAVES)} of ${L.L.limits["jorts::LEAVES"]} one-time leaves`], ["genesis", plainKey(s.GENESIS)],
+        ["attestation", h("span", { class: "dim" }, "none in this layout")],
+      ]));
+    } else if (k.kind === "seat_closed") {
+      const s = L.seatClosed(acct.data);
+      out.append(h("p", {}, "Closed for good (tombstone ", k.magic, "). ", s.OWNER ? ["Owner: ", plainKey(s.OWNER)] : h("span", { class: "dim" }, "This tombstone predates the owner field.")));
+    } else out.append(h("p", { class: "warn" }, `Layout ${k.magic}: not a seat these decoders read.`));
+  }
+  show();
+  status("reading the seat's transactions");
+  const events = await history(ctx.rpc, L, P(), addr, { onTx: (i, n) => status(`reading the seat's transactions ${i}/${n}`) });
+  if (!alive()) return;
+  // Per request: what this seat did.
+  const per = new Map();
+  for (const e of events) {
+    if (e.err) continue;
+    for (const ix of e.ixs) {
+      const roles = L.roles(ix.d.name, ix.accounts);
+      if (roles.seat !== addr || !roles.request) continue;
+      const p = per.get(roles.request) || { request: roles.request, steps: [], first: e.slot };
+      p.steps.push(ix.d.name);
+      per.set(roles.request, p);
+    }
+  }
+  // A seat is silent on a request only if the response was sealed (Seal, or PostFact under a fact)
+  // and it released nothing: read those requests' own transactions to tell (the seat is not named in
+  // Seal). A request committed but never sealed never asked the seat for anything.
+  for (const p of per.values()) {
+    if (p.steps.includes("RELEASE") || p.steps.includes("FACT_RELEASE") || !p.steps.includes("COMMIT")) continue;
+    if (!alive()) return;
+    status(`reading request ${p.request.slice(0, 8)}… to tell a silence from a request never sealed`);
+    const g = gather(await history(ctx.rpc, L, P(), p.request), p.request);
+    p.sealed = !!g.seal || g.other.some((x) => x.d.name === "POST_FACT");
+  }
+  const verdict = (p) => {
+    const st = p.steps;
+    if (st.includes("RELEASE")) return h("span", { class: "ok" }, "released the key");
+    if (st.includes("FACT_RELEASE")) return h("span", { class: "ok" }, "released the fact");
+    if (!st.includes("COMMIT")) return h("span", { class: "dim" }, "no response was committed");
+    if (p.sealed) return h("span", { class: "bad" }, "silent: the response was sealed and the seat released nothing");
+    return h("span", { class: "dim" }, "never asked: the response was committed but never sealed");
+  };
+  const list = [...per.values()].sort((a, b) => b.first - a.first);
+  const silent = list.filter((p) => p.sealed && !p.steps.includes("RELEASE") && !p.steps.includes("FACT_RELEASE")).length;
+  const released = list.filter((p) => p.steps.includes("RELEASE") || p.steps.includes("FACT_RELEASE")).length;
+  out.append(h("p", {}, `${released} release${released === 1 ? "" : "s"}, ${silent} silence${silent === 1 ? "" : "s"}, in the transactions read.`));
+  out.append(h("h2", {}, `Requests that named this seat (${list.length}, from ${events.length} transactions)`),
+    table(["request", "what the seat did", "instructions naming it"], list.map((p) => h("tr", {}, h("td", {}, addrLink("request", p.request)), h("td", {}, verdict(p)), h("td", {}, p.steps.join(", "))))));
+}
+
+// -- contradictions --------------------------------------------------------------------------------
+
+async function viewContradictions(out, show, alive) {
+  const L = ctx.L;
+  const C = L.L.request_consts;
+  // Groups by (server id, template digest, query bytes): the same question to the same server.
+  const groups = new Map();
+  const add = (server, template, q, label, qdec, item) => {
+    const id = hex(server) + hex(template) + hex(q);
+    const g = groups.get(id) || { label, qdec, items: [] };
+    if (!g.items.some((i) => i.address === item.address)) g.items.push(item);
+    groups.set(id, g);
+  };
+  const reqs = await requestAccounts();
+  for (const { address, r } of reqs) {
+    if (r.head.STATE !== L.L.states.FULFILLED) continue;
+    r.queryBytes.forEach((qb, k) => add(r.head.SERVER_ID, r.head.TEMPLATE, qb, ascii(r.url), r.queries[k],
+      { address, seat: key(r.head.SEAT), value: r.results[k]?.value || new Uint8Array(0), date: r.head.RESULT_DATE, k, from: "the request account" }));
+  }
+  out.append(h("h2", {}, "Contradictions"), h("p", { class: "notice" },
+    "Requests answered for the same server, template and query whose values differ. A difference may be honest (the value changed between the server's Dates) or a seat that lied; the chain cannot tell which, so each value is shown with the seat that vouched for it."));
+  const results = h("div");
+  const render = (what) => {
+    const bad = [...groups.values()].filter((g) => new Set(g.items.map((i) => hex(i.value))).size > 1);
+    results.replaceChildren(h("p", { class: bad.length ? "warn" : "ok" }, `${bad.length} of ${groups.size} groups disagree (${what}).`),
+      ...bad.map((g) => h("div", { class: "card" }, h("p", {}, g.label, " · query ", g.items[0].k, ": ", queryWords(g.qdec)),
+        table(["value", "server's Date", "seat (vouched for it)", "request", "read from"], g.items.map((i) => h("tr", {}, h("td", {}, h("b", {}, ascii(i.value))),
+          h("td", {}, i.date ? when(Number(i.date)) : "—"), h("td", {}, addrLink("seat", i.seat)), h("td", {}, addrLink("request", i.address)), h("td", { class: "dim" }, i.from)))))));
+  };
+  render(`${reqs.length} open request accounts`);
+  // The ledger: released requests whose accounts are closed, each opened here and answered by the
+  // program's extractor. Many RPC calls, so only when asked.
+  const n = 60, cap = 12;
+  const go = h("button", { type: "button" }, `Also open the requests released in the program's last ${n} transactions (up to ${cap}, about ${cap * 11 + n} RPC calls)`);
+  go.onclick = async () => {
+    go.disabled = true;
+    if (!ctx.X) { results.append(h("p", { class: "warn" }, "The extractor module did not load: nothing to answer the queries with.")); return; }
+    const sigs = await ctx.rpc.signatures(P(), { limit: n, pages: 1 });
+    const released = [];
+    for (const [i, sg] of sigs.entries()) {
+      if (!alive()) return;
+      status(`finding released requests ${i + 1}/${sigs.length}`);
+      const tx = sg.err ? null : await ctx.rpc.tx(sg.signature).catch(() => null);
+      for (const ix of tx ? programInstructions(tx, P(), b58decode) : []) {
+        const d = L.ixData(ix.data);
+        const req = L.roles(d.name, ix.accounts).request;
+        if (d.name === "RELEASE" && req && !released.includes(req) && released.length < cap) released.push(req);
+      }
+    }
+    let opened = 0;
+    for (const [i, req] of released.entries()) {
+      if (!alive()) return;
+      status(`opening released request ${i + 1}/${released.length} from the ledger`);
+      const g = gather(await history(ctx.rpc, L, P(), req), req);
+      const o = openFromLedger(g, L, { program: P(), request: req });
+      const qbytes = g.create?.d?.queryBytes;
+      if (o.stage !== "released" || o.error || o.opened.fault || !qbytes) continue;
+      opened++;
+      const seat = L.roles("COMMIT", g.commit.accounts).seat;
+      qbytes.forEach((q, k) => {
+        const x = ctx.X.run(q, o.opened.plaintext);
+        if (x.code === 0) add(o.statement.server_id, o.statement.template, q, ascii(g.create.d.url), g.create.d.queries[k],
+          { address: req, seat, value: x.value, date: x.dateUnix, k, from: "the ledger, extracted here" });
+      });
+    }
+    status("");
+    if (alive()) render(`${reqs.length} open request accounts, and ${opened} of ${released.length} released requests opened from the ledger (the others' queries are not in these layouts, or their records carry no response)`);
+  };
+  out.append(h("p", {}, go), results);
+}
+
+// -- the other programs ----------------------------------------------------------------------------
+
+async function viewPrograms(out) {
+  out.append(h("h2", {}, "Programs on this cluster"));
+  const rows = [];
+  for (const [k, what] of Object.entries(PROGRAMS)) {
+    const id = ctx.cluster.programs[k];
+    let state = h("span", { class: "dim" }, "not deployed on this cluster (or not known to this page yet)");
+    if (id) {
+      const a = await ctx.rpc.account(id).catch(() => null);
+      state = a ? h("span", { class: "ok" }, "deployed") : h("span", { class: "bad" }, "no account at this id");
+    }
+    rows.push(h("tr", {}, h("td", {}, k), h("td", {}, what), h("td", { class: "addr" }, id || "—"), h("td", {}, state)));
+  }
+  out.append(table(["", "program", "id", ""], rows));
+}
+
+// -- the registry sentry ----------------------------------------------------------------------------
+
+async function viewSentry(out, show) {
+  const id = ctx.cluster.programs.sentry;
+  out.append(h("h2", {}, PROGRAMS.sentry));
+  if (!id) { out.append(h("p", { class: "dim" }, "Not deployed on this cluster.")); return; }
+  const S = ctx.S.sentry;
+  status("reading the sentry's accounts");
+  const x = await readSentry(ctx.rpc, id, S);
+  out.append(h("p", { class: "notice" }, "Program ", h("span", { class: "addr" }, id), `: ${x.sentries.length} sentr${x.sentries.length === 1 ? "y" : "ies"}, ${x.artifacts.length} artifacts, ${x.readings.length} seat readings`,
+    x.unknown.length ? `, ${x.unknown.length} of an unknown layout (${[...new Set(x.unknown.map((u) => u.magic))].join(", ")}), not decoded` : "", "."));
+  for (const s of x.sentries) {
+    out.append(h("h3", {}, "Sentry ", h("span", { class: "addr" }, s.address)), kv([
+      ["reads", s.name === s.source ? s.source : `${s.source} at ${s.name}`], ["sol-pqtlsn program", h("span", { class: "addr" }, s.solProgram)], ["admin", h("span", { class: "addr" }, s.admin || "none")],
+      ["readings at most", `${s.maxAge} s old when recorded`], ["pinned server keys", s.spkis.map((k) => h("div", { class: "hash" }, "SHA-256(SPKI) ", k))],
+      ["seats it trusts", s.seats.map((a) => h("div", {}, addrLink("seat", a)))],
+    ]));
+  }
+  show();
+  const reading = (r, label) => (r ? h("div", { class: "card" }, h("b", {}, label), kv([
+    ["checksum", h("span", { class: "hash" }, r.checksum)], ["published", fromNs(r.created)], ["yanked", r.yanked ? h("span", { class: "warn" }, "yes") : "no"],
+    ["server's Date", when(Number(r.date))], ["request", addrLink("request", r.request)], ["seat", addrLink("seat", r.seat)],
+  ]), h("div", { class: "dim" }, "As trustworthy as seat ", addrLink("seat", r.seat), " alone.")) : null);
+  for (const a of x.artifacts) {
+    const perSeat = x.readings.filter((r) => r.artifact === a.address);
+    out.append(h("h3", {}, `${a.crate} ${a.version}`, " ", a.alarm ? h("span", { class: "bad" }, `ALARM: ${a.alarm}`) : "", a.yanked ? h("span", { class: "warn" }, " yanked") : ""),
+      kv([["artifact", h("span", { class: "addr" }, a.address)], ["readings", `${a.count} recorded, from ${perSeat.length} seat${perSeat.length === 1 ? "" : "s"}`], ["contradictions found", a.alarmCount]]));
+    if (a.alarm) {
+      out.append(h("p", { class: "bad" }, `Two readings that cannot both be true (${a.alarm === "CHANGED" ? "same publication time, different checksum" : "different publication times"}), raised by `,
+        h("span", { class: "addr" }, a.alarmBy || "—"), " at ", slotWhen(a.alarmSlot), ". The chain cannot say which seat lied, or whether crates.io changed its record."),
+      h("div", { class: "side" }, reading(a.alarmA, "the reading stored first"), reading(a.alarmB, "the reading that contradicts it")));
+    }
+    out.append(h("div", { class: "side" }, reading(a.first, "first reading"), reading(a.latest, "latest reading")));
+    if (a.firstYanked) out.append(reading(a.firstYanked, "the first reading that saw it yanked"));
+    if (perSeat.length) out.append(table(["seat", "its first reading", "checksum", "recorded", "asked by"], perSeat.map((r) => h("tr", {},
+      h("td", {}, addrLink("seat", r.reading?.seat)), h("td", {}, addrLink("request", r.reading?.request)), h("td", { class: "hash" }, (r.reading?.checksum || "").slice(0, 16) + "…"),
+      h("td", {}, slotWhen(r.slot)), h("td", { class: "addr" }, r.requester || "—")))));
+  }
+}
+
+function viewLayouts(out) {
+  const L = ctx.L.L;
+  out.append(h("h2", {}, "The layouts this page decodes"), h("p", { class: "notice" }, "Generated from the wire crate by ", h("code", {}, L.generator), ". An account whose magic is not one of these is shown as an unknown layout, never decoded."),
+    kv(Object.entries(L.magic).map(([k, v]) => [k, v])));
+  for (const t of ["seat", "request_head", "statement_h_c", "query"]) {
+    out.append(h("h3", {}, L[t].title, ` (${L[t].len} bytes)`), table(["offset", "bytes", "field", "type"], L[t].fields.map((f) => h("tr", {}, h("td", {}, f.at), h("td", {}, f.len), h("td", {}, f.name), h("td", {}, f.ty)))));
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+
+async function main() {
+  configure();
+  $("nav").replaceChildren(...ROUTES.map(([r, t]) => link(r, t)));
+  status("loading layouts");
+  const res = await fetch("layouts.json");
+  ctx.L = new Layouts(await res.json());
+  ctx.S = await (await fetch("layouts-sol.json")).json();
+  ctx.X = await fetch("pqtlsn_extract.wasm").then((r) => (r.ok ? r.arrayBuffer() : Promise.reject(new Error(r.status)))).then(extractor).catch(() => null);
+  addEventListener("hashchange", route);
+  await route();
+}
+
+main().catch((e) => { $("main").replaceChildren(h("p", { class: "bad" }, `The explorer could not start: ${e.message}`)); });

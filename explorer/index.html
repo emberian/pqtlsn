@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' https: http://127.0.0.1:* http://localhost:*; style-src '@STYLE_HASH@'; img-src 'none'; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<title>pqtlsn explorer</title>
+<style>
+  :root { --fg: #1b1b1b; --dim: #666; --line: #ddd; --ok: #0a7a2f; --bad: #b3261e; --warn: #8a5a00; --hl: #fff2a8; --bg2: #f6f6f4; }
+  @media (prefers-color-scheme: dark) { :root { --fg: #e6e6e6; --dim: #9a9a9a; --line: #333; --ok: #5fd07f; --bad: #ff7b72; --warn: #e3b341; --hl: #5c4d00; --bg2: #1d1d1d; } body { background: #121212; } a { color: #8ab4f8; } }
+  body { font: 14px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color: var(--fg); margin: 0 auto; padding: 0.8em; max-width: 72em; }
+  h1 { font-size: 1.25em; margin: 0.2em 0; } h2 { font-size: 1.1em; margin-top: 1.6em; border-bottom: 1px solid var(--line); } h3 { font-size: 1em; margin-bottom: 0.3em; }
+  nav a { margin-right: 0.9em; white-space: nowrap; } nav { margin: 0.4em 0; display: flex; flex-wrap: wrap; row-gap: 0.2em; }
+  .bar { display: flex; flex-wrap: wrap; gap: 0.5em; align-items: end; margin: 0.5em 0; }
+  .bar label { display: flex; flex-direction: column; font-size: 0.85em; color: var(--dim); }
+  input, select, button { font: inherit; padding: 0.2em 0.4em; max-width: 100%; }
+  input.wide { width: 28em; }
+  .notice { color: var(--dim); font-size: 0.9em; }
+  .status { color: var(--dim); font-size: 0.85em; min-height: 1.3em; }
+  table { border-collapse: collapse; width: 100%; margin: 0.4em 0; }
+  td, th { border-bottom: 1px solid var(--line); padding: 0.2em 0.5em 0.2em 0; text-align: left; vertical-align: top; }
+  th { color: var(--dim); font-weight: normal; }
+  .kv td:first-child { color: var(--dim); white-space: nowrap; width: 12em; }
+  .addr, .hash, .wrap { word-break: break-all; }
+  .ok { color: var(--ok); } .bad { color: var(--bad); } .warn { color: var(--warn); } .dim { color: var(--dim); }
+  .trust { border-left: 3px solid var(--warn); padding: 0.3em 0.7em; background: var(--bg2); margin: 0.6em 0; }
+  .check { margin: 0.25em 0; } .check b { display: inline-block; min-width: 1.6em; }
+  pre { background: var(--bg2); padding: 0.6em; overflow-x: auto; white-space: pre-wrap; word-break: break-all; margin: 0.3em 0; }
+  mark { background: var(--hl); color: inherit; outline: 1px solid var(--warn); }
+  .side { display: grid; grid-template-columns: 1fr 1fr; gap: 1em; } @media (max-width: 760px) { .side { grid-template-columns: 1fr; } .kv td:first-child { width: auto; } input.wide { width: 100%; } }
+  .card { border: 1px solid var(--line); padding: 0.5em 0.8em; margin: 0.6em 0; }
+  .hidden { display: none; }
+</style>
+</head>
+<body>
+<header>
+<h1>pqtlsn explorer</h1>
+<p class="notice">Read-only. This page holds no key and signs nothing: it reads the cluster through the RPC endpoint below, and every check (the commitments, the decryption, the record tags) runs here in your browser.</p>
+<div class="bar">
+  <label for="cluster">cluster<select id="cluster"></select></label>
+  <label for="rpc">RPC endpoint<input id="rpc" class="wide"></label>
+  <label for="program">sol-pqtlsn program<input id="program" class="wide"></label>
+  <button id="read" type="button">read</button>
+</div>
+<nav id="nav"></nav>
+<div id="status" class="status" aria-live="polite"></div>
+</header>
+<main id="main"></main>
+<script type="module" src="explorer.js"></script>
+</body>
+</html>

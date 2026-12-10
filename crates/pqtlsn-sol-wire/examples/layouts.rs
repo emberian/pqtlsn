@@ -11,12 +11,65 @@
 //! where the crate says the layout ends. Statement, release and instruction offsets are not
 //! listed by hand at all: each field is found by encoding once with that field set and every
 //! other field zero, through the crate's own encoder.
+//!
+//! ```text
+//! cargo run -q -p pqtlsn-sol-wire --example layouts -- --json > explorer/layouts.json
+//! ```
+//!
+//! prints the same tables, and the magics, states, tags, limits and domains, as JSON: the decoders
+//! of the explorer page (`explorer/`) read every offset from it, and CI checks it is this output.
 
 use pqtlsn_sol_wire::account::{event, request as rq, seat as st};
 use pqtlsn_sol_wire::release::{SeatRelease, MASKED_LEN, RELEASE_BYTES, RELEASE_DOMAIN};
 use pqtlsn_sol_wire::statement::{Release, Statement, MAX_SEATS, STATEMENT_LEN, TAG};
 use pqtlsn_sol_wire::{digest, ix, jorts, records};
+use std::cell::RefCell;
 use std::fmt::Write;
+
+thread_local! {
+    /// The tables as JSON members, in the order they are printed, for `--json`.
+    static JSON: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+/// A JSON string.
+fn js(s: &str) -> String {
+    let mut o = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => o.push_str("\\\""),
+            '\\' => o.push_str("\\\\"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(o, "\\u{:04x}", c as u32);
+            }
+            c => o.push(c),
+        }
+    }
+    o.push('"');
+    o
+}
+
+/// A table's JSON key: its title without backticks, lowercased, words joined by `_`.
+fn key(title: &str) -> String {
+    title.replace('`', "").to_lowercase().split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join("_")
+}
+
+/// Records a table of fixed fields `(offset, bytes, name, type)` for `--json`.
+fn json_table(title: &str, rows: &[(usize, usize, &str, &str)], end: usize) {
+    let fields: Vec<String> = rows.iter().map(|(o, l, n, t)| format!("{{\"name\":{},\"at\":{o},\"len\":{l},\"ty\":{}}}", js(n), js(t))).collect();
+    let m = format!("{}:{{\"title\":{},\"len\":{end},\"fields\":[{}]}}", js(&key(title)), js(title), fields.join(","));
+    JSON.with(|j| j.borrow_mut().push(m));
+}
+
+/// Records a JSON member as given.
+fn json_member(k: &str, value: String) {
+    JSON.with(|j| j.borrow_mut().push(format!("{}:{value}", js(k))));
+}
+
+/// A JSON object of `(name, value)` integers.
+fn json_ints<T: std::fmt::Display>(pairs: &[(&str, T)]) -> String {
+    let v: Vec<String> = pairs.iter().map(|(n, x)| format!("{}:{x}", js(n))).collect();
+    format!("{{{}}}", v.join(","))
+}
 
 struct Field {
     name: &'static str,
@@ -47,6 +100,7 @@ fn fixed(out: &mut String, title: &str, intro: &str, mut fields: Vec<Field>, end
         let _ = writeln!(out, "| {at} | {} | *unused* | |", end - at);
     }
     let _ = writeln!(out, "\nLength: {end} bytes.\n");
+    json_table(title, &fields.iter().map(|x| (x.at, x.len, x.name, x.ty)).collect::<Vec<_>>(), end);
 }
 
 /// The byte range where `with` differs from `base`.
@@ -77,6 +131,7 @@ fn derived(out: &mut String, title: &str, intro: &str, base: &[u8], fields: &[(&
     }
     assert_eq!(end, base.len(), "{title}: the listed fields do not cover the encoding");
     let _ = writeln!(out, "\nLength: {} bytes.\n", base.len());
+    json_table(title, &rows, base.len());
 }
 
 fn zero_statement() -> Statement {
@@ -175,6 +230,56 @@ fn seat_release(out: &mut String) {
     derived(out, "Seat release message", &intro, &z.to_bytes(), &fields, &[]);
     assert_eq!(z.to_bytes().len(), RELEASE_BYTES);
 }
+
+/// The request's states, by name.
+const STATES: [(&str, u8); 8] = [
+    ("OPEN", rq::OPEN),
+    ("CLAIMED", rq::CLAIMED),
+    ("COMMITTED", rq::COMMITTED),
+    ("RELEASED", rq::RELEASED),
+    ("FULFILLED", rq::FULFILLED),
+    ("UNANSWERED", rq::UNANSWERED),
+    ("NO_ANSWER", rq::NO_ANSWER),
+    ("EXPIRED", rq::EXPIRED),
+];
+
+/// Every instruction tag, by name.
+const TAGS: [(&str, u8); 16] = [
+    ("CREATE_SEAT", ix::CREATE_SEAT),
+    ("ROTATE_SEAT_ROOT", ix::ROTATE_SEAT_ROOT),
+    ("CREATE_REQUEST", ix::CREATE_REQUEST),
+    ("CLAIM", ix::CLAIM),
+    ("COMMIT", ix::COMMIT),
+    ("RELEASE", ix::RELEASE),
+    ("WRITE", ix::WRITE),
+    ("SEAL", ix::SEAL),
+    ("OPEN", ix::OPEN),
+    ("CLOSE_BUFFER", ix::CLOSE_BUFFER),
+    ("SETTLE", ix::SETTLE),
+    ("CLOSE_REQUEST", ix::CLOSE_REQUEST),
+    ("EXPIRE_SEAT", ix::EXPIRE_SEAT),
+    ("CLOSE_SEAT", ix::CLOSE_SEAT),
+    ("POST_FACT", pqtlsn_sol_wire::fact::POST_FACT),
+    ("FACT_RELEASE", pqtlsn_sol_wire::fact::FACT_RELEASE),
+];
+
+/// The hash domains and what each is for.
+const DOMAINS: [(&[u8], &str); 14] = [
+    (digest::SERVER_DOMAIN, "`digest::server_id`: the server's name and key"),
+    (digest::TEMPLATE_DOMAIN, "`digest::template_digest`: the request template"),
+    (digest::TRANSCRIPT_DOMAIN, "`digest::transcript_id`"),
+    (digest::SATS_DOMAIN, "`digest::sats_commitment`: the server traffic secret"),
+    (digest::PAD_DOMAIN, "`digest::pad_commitment`: the prover's pad"),
+    (digest::SEAT_KEYS_DOMAIN, "`digest::seat_keys`: the seats' ML-DSA-87 keys"),
+    (digest::SHARES_DOMAIN, "`digest::share_root`"),
+    (records::RESPONSE_DOMAIN, "response records commitment"),
+    (records::REQUEST_DOMAIN, "request records commitment"),
+    (records::HEADER_DOMAIN, "a record's header-and-tag leaf"),
+    (records::CHUNK_DOMAIN, "a 64-byte ciphertext chunk leaf"),
+    (pqtlsn_sol_wire::merkle::NODE_DOMAIN, "a Merkle node"),
+    (RELEASE_DOMAIN, "a seat's release"),
+    (ix::ROTATION_DOMAIN, "a seat's key rotation"),
+];
 
 fn accounts(out: &mut String) {
     let _ = writeln!(
@@ -294,20 +399,14 @@ fn accounts(out: &mut String) {
         rq::HEAD_LEN,
     );
 
+    let _ = writeln!(out, "### Request states and modes\n\n| `STATE` | value |\n|---|---:|");
+    for (n, v) in STATES {
+        let _ = writeln!(out, "| {n} | {v} |");
+    }
     let _ = writeln!(
         out,
-        "### Request states and modes\n\n| `STATE` | value |\n|---|---:|\n| OPEN | {} |\n| CLAIMED | {} |\n| COMMITTED | {} |\n\
-         | RELEASED | {} |\n| FULFILLED | {} |\n| UNANSWERED | {} |\n| NO_ANSWER | {} |\n| EXPIRED | {} |\n\n\
-         `RESULT_CODE` of an EXPIRED request: uncommitted {}, seat silent {}, fact never posted {}.\n\n\
+        "\n`RESULT_CODE` of an EXPIRED request: uncommitted {}, seat silent {}, fact never posted {}.\n\n\
          | `MODE` | value |\n|---|---:|\n| pool (a prover claims it) | {} |\n| self (the requester is its own prover) | {} |\n",
-        rq::OPEN,
-        rq::CLAIMED,
-        rq::COMMITTED,
-        rq::RELEASED,
-        rq::FULFILLED,
-        rq::UNANSWERED,
-        rq::NO_ANSWER,
-        rq::EXPIRED,
         rq::EXPIRED_UNCOMMITTED,
         rq::EXPIRED_SEAT_SILENT,
         rq::EXPIRED_FACT_UNPOSTED,
@@ -332,24 +431,7 @@ fn instructions(out: &mut String) {
          `crates/pqtlsn-sol-wire/src/ix.rs`; build instructions with the encoders there (and the client's `Ix`), never by hand. \
          A retired tag is never reused.\n\n| instruction | tag |\n|---|---:|"
     );
-    let mut tags = vec![
-        ("CREATE_SEAT", ix::CREATE_SEAT),
-        ("ROTATE_SEAT_ROOT", ix::ROTATE_SEAT_ROOT),
-        ("CREATE_REQUEST", ix::CREATE_REQUEST),
-        ("CLAIM", ix::CLAIM),
-        ("COMMIT", ix::COMMIT),
-        ("RELEASE", ix::RELEASE),
-        ("WRITE", ix::WRITE),
-        ("SEAL", ix::SEAL),
-        ("OPEN", ix::OPEN),
-        ("CLOSE_BUFFER", ix::CLOSE_BUFFER),
-        ("SETTLE", ix::SETTLE),
-        ("CLOSE_REQUEST", ix::CLOSE_REQUEST),
-        ("EXPIRE_SEAT", ix::EXPIRE_SEAT),
-        ("CLOSE_SEAT", ix::CLOSE_SEAT),
-        ("POST_FACT", pqtlsn_sol_wire::fact::POST_FACT),
-        ("FACT_RELEASE", pqtlsn_sol_wire::fact::FACT_RELEASE),
-    ];
+    let mut tags = TAGS.to_vec();
     tags.sort_by_key(|t| t.1);
     for w in tags.windows(2) {
         assert_ne!(w[0].1, w[1].1, "two instructions share a tag");
@@ -500,10 +582,12 @@ fn create_request(out: &mut String) {
         "### `CREATE_REQUEST` data\n\n`ix::CreateRequest::encode` / `parse`. Offsets after `name` move with the lengths \
          before them.\n\n| offset | bytes | field | type |\n|---:|---|---|---|\n| 0 | 1 | `tag` | u8 |"
     );
+    let mut json = vec!["{\"name\":\"tag\",\"at\":0,\"after\":[],\"len\":1,\"ty\":\"u8\"}".to_string()];
     for (n, ty, e, before) in rows {
         // A length change shifts what follows; the field's own bytes are where the encodings first differ.
         let o = base.iter().zip(&e).position(|(a, b)| a != b).expect("the field changed no byte");
         let fixed = o - before.iter().map(|v| sample(v)).sum::<usize>();
+        let after: Vec<String> = before.iter().map(|v| js(v)).collect();
         let at = if before.is_empty() { fixed.to_string() } else { format!("{fixed} + {}", before.join(" + ")) };
         let w = match ty {
             "u64" => "8".to_string(),
@@ -513,63 +597,201 @@ fn create_request(out: &mut String) {
             t => t.split(' ').next().unwrap_or(t).to_string(),
         };
         let _ = writeln!(out, "| {at} | {w} | `{n}` | {ty} |");
+        let len = if w.parse::<usize>().is_ok() { w.clone() } else { js(&w) };
+        json.push(format!("{{\"name\":{},\"at\":{fixed},\"after\":[{}],\"len\":{len},\"ty\":{}}}", js(n), after.join(","), js(ty)));
     }
     let _ = writeln!(out);
+    json_member(
+        "create_request_data",
+        format!("{{\"title\":\"`CREATE_REQUEST` data\",\"tag\":{},\"fields\":[{}]}}", ix::CREATE_REQUEST, json.join(",")),
+    );
 }
 
+/// The sizes and limits, by name, with a note.
+const LIMITS: [(&str, &str, u64); 17] = [
+    ("statement::STATEMENT_LEN", "", STATEMENT_LEN as u64),
+    ("statement::MAX_SEATS", "", MAX_SEATS as u64),
+    ("jorts::PK_LEN", "", jorts::PK_LEN as u64),
+    ("jorts::SIG_LEN", "", jorts::SIG_LEN as u64),
+    ("jorts::LEAVES", " (per key)", jorts::LEAVES as u64),
+    ("release::MASKED_LEN", "", MASKED_LEN as u64),
+    ("ix::COMMIT_LEN", "", ix::COMMIT_LEN as u64),
+    ("ix::RELEASE_LEN", "", ix::RELEASE_LEN as u64),
+    ("request::MAX_TEMPLATE", "", rq::MAX_TEMPLATE as u64),
+    ("request::MAX_URL", "", rq::MAX_URL as u64),
+    ("request::MAX_SERVER_NAME", "", rq::MAX_SERVER_NAME as u64),
+    ("request::RELEASE_WINDOW_SLOTS", "", rq::RELEASE_WINDOW_SLOTS),
+    ("request::MAX_DEADLINE_SLOTS", "", rq::MAX_DEADLINE_SLOTS),
+    ("request::MAX_BUFFER", "", rq::MAX_BUFFER as u64),
+    ("request::BUILDER_BPS", " (the builders' share of each fee paid, basis points)", rq::BUILDER_BPS),
+    ("records::CHUNK", "", records::CHUNK as u64),
+    ("records::MAX_PAYLOAD", "", records::MAX_PAYLOAD as u64),
+];
+
 fn constants(out: &mut String) {
-    let _ = writeln!(
-        out,
-        "## Sizes, limits and hash domains\n\n| constant | value |\n|---|---:|\n\
-         | `statement::STATEMENT_LEN` | {STATEMENT_LEN} |\n| `statement::MAX_SEATS` | {MAX_SEATS} |\n\
-         | `jorts::PK_LEN` | {} |\n| `jorts::SIG_LEN` | {} |\n| `jorts::LEAVES` (per key) | {} |\n\
-         | `release::MASKED_LEN` | {MASKED_LEN} |\n| `ix::COMMIT_LEN` | {} |\n| `ix::RELEASE_LEN` | {} |\n\
-         | `request::MAX_TEMPLATE` | {} |\n| `request::MAX_URL` | {} |\n| `request::MAX_SERVER_NAME` | {} |\n\
-         | `request::RELEASE_WINDOW_SLOTS` | {} |\n| `request::MAX_DEADLINE_SLOTS` | {} |\n\
-         | `request::MAX_BUFFER` | {} |\n\
-         | `request::BUILDER_BPS` (the builders' share of each fee paid, basis points) | {} |\n\
-         | `records::CHUNK` | {} |\n| `records::MAX_PAYLOAD` | {} |\n",
-        jorts::PK_LEN,
-        jorts::SIG_LEN,
-        jorts::LEAVES,
-        ix::COMMIT_LEN,
-        ix::RELEASE_LEN,
-        rq::MAX_TEMPLATE,
-        rq::MAX_URL,
-        rq::MAX_SERVER_NAME,
-        rq::RELEASE_WINDOW_SLOTS,
-        rq::MAX_DEADLINE_SLOTS,
-        rq::MAX_BUFFER,
-        rq::BUILDER_BPS,
-        records::CHUNK,
-        records::MAX_PAYLOAD,
-    );
+    let _ = writeln!(out, "## Sizes, limits and hash domains\n\n| constant | value |\n|---|---:|");
+    for (n, note, v) in LIMITS {
+        let _ = writeln!(out, "| `{n}`{note} | {v} |");
+    }
+    let _ = writeln!(out);
     let _ = writeln!(
         out,
         "Every hash is Keccak-256 with the legacy padding (`sol_keccak256`), the domain string first.\n\n| domain | used for |\n|---|---|"
     );
-    for (d, what) in [
-        (digest::SERVER_DOMAIN, "`digest::server_id`: the server's name and key"),
-        (digest::TEMPLATE_DOMAIN, "`digest::template_digest`: the request template"),
-        (digest::TRANSCRIPT_DOMAIN, "`digest::transcript_id`"),
-        (digest::SATS_DOMAIN, "`digest::sats_commitment`: the server traffic secret"),
-        (digest::PAD_DOMAIN, "`digest::pad_commitment`: the prover's pad"),
-        (digest::SEAT_KEYS_DOMAIN, "`digest::seat_keys`: the seats' ML-DSA-87 keys"),
-        (digest::SHARES_DOMAIN, "`digest::share_root`"),
-        (records::RESPONSE_DOMAIN, "response records commitment"),
-        (records::REQUEST_DOMAIN, "request records commitment"),
-        (records::HEADER_DOMAIN, "a record's header-and-tag leaf"),
-        (records::CHUNK_DOMAIN, "a 64-byte ciphertext chunk leaf"),
-        (pqtlsn_sol_wire::merkle::NODE_DOMAIN, "a Merkle node"),
-        (RELEASE_DOMAIN, "a seat's release"),
-        (ix::ROTATION_DOMAIN, "a seat's key rotation"),
-    ] {
+    for (d, what) in DOMAINS {
         let _ = writeln!(out, "| `{}` | {what} |", String::from_utf8_lossy(d));
     }
     let _ = writeln!(out);
 }
 
+/// The JSON members besides the tables: magics, states and codes, tags, limits, domains, and the
+/// query layout (`pqtlsn_sol_extract::Query`, by `offset_of!` on the struct itself).
+fn json_extra() {
+    use pqtlsn_sol_extract::{Error, Query};
+    use pqtlsn_sol_wire::fact;
+    let s8 = |m: &[u8; 8]| js(&String::from_utf8_lossy(m));
+    json_member(
+        "magic",
+        format!(
+            "{{\"seat\":{},\"seat_closed\":{},\"request\":{},\"key\":{}}}",
+            s8(&st::MAGIC),
+            s8(&st::CLOSED_MAGIC),
+            s8(&rq::MAGIC),
+            s8(&pqtlsn_sol_wire::account::key::MAGIC)
+        ),
+    );
+    // Every request layout a build still reads (`request::CURRENT`, then `request::RETIRED`): each
+    // is the current head cut at its length, its queries from there.
+    let layouts: Vec<String> = core::iter::once(rq::CURRENT)
+        .chain(rq::RETIRED)
+        .map(|l| format!("{{\"magic\":{},\"head_len\":{},\"current\":{}}}", s8(&l.magic), l.head_len, l.is_current()))
+        .collect();
+    json_member("request_layouts", format!("[{}]", layouts.join(",")));
+    json_member(
+        "seat_consts",
+        json_ints(&[
+            ("LEN", st::LEN),
+            ("CLOSED_LEN", st::CLOSED_LEN),
+            ("CLOSED_OWNER", st::CLOSED_OWNER),
+            ("KEY_LEN", pqtlsn_sol_wire::account::key::LEN),
+        ]),
+    );
+    json_member(
+        "request_consts",
+        json_ints(&[
+            ("HEAD_LEN", rq::HEAD_LEN as u64),
+            ("QUERY", rq::QUERY as u64),
+            ("QUERY_SIZE", rq::QUERY_SIZE as u64),
+            ("MAX_QUERIES", rq::MAX_QUERIES as u64),
+            ("RESULT_ROW_LEN", rq::RESULT_ROW_LEN as u64),
+            ("BUFFER_HEAD", rq::BUFFER_HEAD as u64),
+            ("FACT_POLICY_LEN", rq::FACT_POLICY_LEN as u64),
+            ("RELEASE_WINDOW_SLOTS", rq::RELEASE_WINDOW_SLOTS),
+            ("OPEN_GRACE", rq::OPEN_GRACE),
+            ("CLOSE_GRACE", rq::CLOSE_GRACE),
+            ("BUILDER_BPS", rq::BUILDER_BPS),
+        ]),
+    );
+    json_member("states", json_ints(&STATES));
+    json_member(
+        "expired",
+        json_ints(&[
+            ("UNCOMMITTED", rq::EXPIRED_UNCOMMITTED),
+            ("SEAT_SILENT", rq::EXPIRED_SEAT_SILENT),
+            ("FACT_UNPOSTED", rq::EXPIRED_FACT_UNPOSTED),
+        ]),
+    );
+    json_member("modes", json_ints(&[("POOL", rq::MODE_POOL), ("SELF", rq::MODE_SELF)]));
+    json_member("shapes", json_ints(&[("JOINT", rq::SHAPE_JOINT), ("PROVED_TAIL", rq::SHAPE_PROVED_TAIL), ("PROVER_TAIL", rq::SHAPE_PROVER_TAIL)]));
+    json_member("disclosure", json_ints(&[("FULL", rq::DISCLOSE_FULL), ("FACT", rq::DISCLOSE_FACT)]));
+    json_member("prover_pay", json_ints(&[("ON_ANSWER", rq::PAY_ON_ANSWER), ("ON_MATCH", rq::PAY_ON_MATCH)]));
+    json_member("builder_owner_mainnet", js(rq::BUILDER_OWNER_MAINNET));
+    json_member(
+        "seat_event",
+        format!(
+            "{{\"tag\":{},\"kinds\":{}}}",
+            js(&String::from_utf8_lossy(event::TAG)),
+            json_ints(&[("REGISTER", event::REGISTER), ("ROTATE", event::ROTATE), ("EXPIRE", event::EXPIRE)])
+        ),
+    );
+    json_member("tags", json_ints(&TAGS));
+    // Each instruction's accounts, as the doc comment of its tag in `ix.rs` (or `fact.rs`) lists them.
+    let src = [include_str!("../src/ix.rs"), include_str!("../src/fact.rs")].concat();
+    let lists: Vec<String> = TAGS
+        .iter()
+        .filter_map(|(n, _)| {
+            let at = src.find(&format!("pub const {n}: u8 = "))?;
+            let doc: Vec<&str> = src[..at].lines().rev().take_while(|l| l.trim_start().starts_with("///")).collect();
+            let doc = doc.iter().rev().map(|l| l.trim_start().trim_start_matches("///").trim()).collect::<Vec<_>>().join(" ");
+            let list = doc.strip_prefix("`[")?.split("]`").next()?;
+            let names: Vec<String> = list.split(',').map(|a| js(a.trim())).collect();
+            Some(format!("{}:[{}]", js(n), names.join(",")))
+        })
+        .collect();
+    json_member("accounts", format!("{{{}}}", lists.join(",")));
+    json_member(
+        "fact",
+        json_ints(&[
+            ("AT_LEAST", fact::AT_LEAST),
+            ("AT_MOST", fact::AT_MOST),
+            ("EQUALS", fact::EQUALS),
+            ("KECCAK256", fact::KECCAK256),
+            ("SUBJECT_FLAG", fact::SUBJECT_FLAG),
+            ("KIND_FACT", fact::KIND_FACT),
+        ]),
+    );
+    json_member("limits", json_ints(&LIMITS.map(|(n, _, v)| (n, v))));
+    let d: Vec<String> = DOMAINS.iter().map(|(d, w)| format!("{{\"domain\":{},\"use\":{}}}", js(&String::from_utf8_lossy(d)), js(w))).collect();
+    json_member("domains", format!("[{}]", d.join(",")));
+    json_member("records", json_ints(&[("CHUNK", records::CHUNK), ("TAG", records::TAG), ("MAX_PAYLOAD", records::MAX_PAYLOAD)]));
+
+    // The query, field by field from the struct.
+    macro_rules! q {
+        ($($f:ident),*) => {{
+            let z = Query::json(b"a/b", &[], pqtlsn_sol_extract::TYPE_NUMBER, 1, false).expect("a query");
+            vec![$((core::mem::offset_of!(Query, $f), core::mem::size_of_val(&z.$f), stringify!($f), core::any::type_name_of_val(&z.$f))),*]
+        }};
+    }
+    let rows: Vec<(usize, usize, &str, &str)> = q!(
+        max_body,
+        range_offset,
+        seg_index,
+        range_len,
+        extract_kind,
+        expected_type,
+        require_date,
+        ctype_len,
+        nseg,
+        reserved,
+        seg_kind,
+        seg_end,
+        ctype,
+        path
+    );
+    assert_eq!(rows.iter().map(|r| r.1).sum::<usize>(), Query::SIZE);
+    json_table("Query", &rows, Query::SIZE);
+    json_member(
+        "query_consts",
+        json_ints(&[
+            ("EXTRACT_RANGE", pqtlsn_sol_extract::EXTRACT_RANGE),
+            ("EXTRACT_JSON", pqtlsn_sol_extract::EXTRACT_JSON),
+            ("TYPE_RAW", pqtlsn_sol_extract::TYPE_RAW),
+            ("TYPE_STRING", pqtlsn_sol_extract::TYPE_STRING),
+            ("TYPE_NUMBER", pqtlsn_sol_extract::TYPE_NUMBER),
+            ("TYPE_BOOL", pqtlsn_sol_extract::TYPE_BOOL),
+            ("TYPE_NULL", pqtlsn_sol_extract::TYPE_NULL),
+            ("SEG_KEY", pqtlsn_sol_extract::SEG_KEY),
+            ("SEG_INDEX", pqtlsn_sol_extract::SEG_INDEX),
+            ("MAX_SEGS", pqtlsn_sol_extract::MAX_SEGS as u8),
+        ]),
+    );
+    let errs: Vec<String> =
+        (1..=u8::MAX).filter_map(|c| Error::from_code(c).map(|e| format!("{}:{}", js(&c.to_string()), js(&format!("{e:?}"))))).collect();
+    json_member("extract_errors", format!("{{{}}}", errs.join(",")));
+}
+
 fn main() {
+    let json = std::env::args().any(|a| a == "--json");
     let mut out = String::new();
     let _ = writeln!(
         out,
@@ -582,6 +804,12 @@ fn main() {
     seat_release(&mut out);
     instructions(&mut out);
     constants(&mut out);
+    if json {
+        json_extra();
+        let members = JSON.with(|j| j.borrow().join(",\n"));
+        println!("{{\"generator\":\"cargo run -q -p pqtlsn-sol-wire --example layouts -- --json\",\n{members}}}");
+        return;
+    }
     print!("{}", out.trim_end());
     println!();
 }

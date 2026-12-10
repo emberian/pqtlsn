@@ -12,6 +12,8 @@ members = [
     "crates/pqtlsn-host",
     # The notary seat for a browser tab: empty except on wasm32-unknown-unknown (seat/build.sh).
     "seat/wasm",
+    # The explorer page's extractor (pqtlsn-sol-extract as wasm; seat/build.sh builds it too).
+    "explorer/wasm",
 ]
 # Patched dependencies (below) are built as dependencies, not as members.
 exclude = ["third_party"]
