@@ -118,8 +118,9 @@ pub fn get_url(name: &[u8], template: &[u8]) -> Res<String> {
 /// What a party agrees to send the server: `--header` and `--data`, beside a URL.
 #[derive(clap::Args, Clone, Debug, Default)]
 pub struct RequestArgs {
-    /// An extra request header, `Name: value` (repeat for more).
-    #[arg(long = "header")]
+    /// An extra request header, `Name: value`, or `@FILE` for a file holding that one line (a
+    /// credential then stays off the command line); repeat for more.
+    #[arg(long = "header", value_parser = pqtlsn_cli::notarize::header_arg)]
     pub headers: Vec<String>,
     /// POST this file's bytes as the body (without it the request is a GET).
     #[arg(long)]

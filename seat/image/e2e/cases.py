@@ -379,7 +379,12 @@ def run(E, a):
             """Why the seat ended its session(s) since `since`, from its console."""
             return [{"error": e.get("error"), "signed": e.get("signed")} for e in vm.events() if e.get("ev") == "end" and e["t"] / 1000 >= since]
 
-        if on("lie"):
+        if on("lie") and len(E.PROXIES) < 2:
+            # Provider B lies and A and C do not: the seat refuses because its endpoints disagree.
+            # With one provider there is nobody to disagree with; `collude` states what it trusts.
+            R.setdefault("skipped", {})["lie"] = "one provider: nothing to disagree with (collude states what the seat trusts)"
+            E.log(f"=== case lie: skipped ({R['skipped']['lie']})")
+        elif on("lie"):
             def lie():
                 # Provider B forges the commitment once the request is committed; A and C do not.
                 E.set_proxy(1, {"mode": "lie"})

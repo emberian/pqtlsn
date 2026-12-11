@@ -81,6 +81,11 @@ impl RecordKeys {
         if record.header.content_type != CONTENT_APPLICATION_DATA {
             return wire("expected a protected (application_data) record");
         }
+        // TLS 1.3 fixes a protected record's legacy_version (RFC 8446 section 5.2), as `seal`
+        // writes it.
+        if record.header.legacy_version != TLS12_LEGACY_VERSION {
+            return wire("a protected record's legacy_version is not 0x0303");
+        }
         if record.payload.len() < aead::TAG_LEN {
             return wire("protected record shorter than its tag");
         }
@@ -124,6 +129,14 @@ mod tests {
                 let mut bad = r.clone();
                 bad.header.legacy_version = 0x0301;
                 assert!(k.open(seq, &bad).is_err());
+                // Audit N2: a record that authenticates under a 0x0301 header (sealed with that
+                // header as its additional data) is still not a TLS 1.3 protected record.
+                let (key, iv) = tls13::record_keys(suite, &secret);
+                let forged = Record {
+                    payload: aead::seal(suite.aead(), &key, &tls13::record_nonce(&iv, seq), &bad.header.encode(), b"hello\x16"),
+                    header: bad.header,
+                };
+                assert!(matches!(k.open(seq, &forged), Err(Error::Wire(_))), "{:?}", k.open(seq, &forged));
                 // The same bytes as sealing directly with the crypto module.
                 let (key, iv) = tls13::record_keys(suite, &secret);
                 let direct = aead::seal(suite.aead(), &key, &tls13::record_nonce(&iv, seq), &r.header.encode(), b"hello\x16");

@@ -136,7 +136,7 @@ pub fn connect_quorum_as(cfg: Config, policy: FlightPolicy, roster: &Roster, ide
     let mut nonces = Vec::with_capacity(32 * n);
     let mut bits = Vec::with_capacity(n);
     for (j, seat) in roster.seats.iter().enumerate() {
-        let mut s = TcpStream::connect(&seat.address).map_err(|_| MpcError::PeerAborted)?;
+        let mut s = TcpStream::connect(&seat.address).map_err(MpcError::io("connecting to a seat"))?;
         write_block(&mut s, MAGIC_QUORUM)?;
         write_block(&mut s, &cfg_bytes)?;
         write_block(&mut s, &digest)?;

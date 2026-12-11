@@ -116,7 +116,8 @@ impl RemoteReleaseKey {
                 let public_key = pk.try_into().map_err(|_| MpcError::Malformed("signer release key"))?;
                 Ok(Some(Self { signer, public_key }))
             }
-            Err(MpcError::Refused(_)) => Ok(None),
+            // The signer refused: it holds no release key (any other refusal is its reason too).
+            Err(MpcError::Signer(_)) => Ok(None),
             Err(e) => Err(e),
         }
     }

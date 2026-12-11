@@ -25,6 +25,15 @@ pub const NO_CLOSE: u32 = 6;
 /// [`step`]'s state bit: a `close_notify` passed.
 pub const CLOSED: u32 = 1 << 31;
 
+/// Whether an alert's content (`level, description`, the inner plaintext less its type byte) is
+/// `close_notify`: two bytes, description 0. Its level is not part of it: in TLS 1.3 an alert's
+/// description says what it is and the level "can safely be ignored" (RFC 8446 section 6). The
+/// one predicate the commit rule, the receipt's decryption and an opening application use.
+#[must_use]
+pub const fn close_notify(alert: &[u8]) -> bool {
+    matches!(alert, [_, 0])
+}
+
 /// The rule, one record at a time. `rule` starts at 0; a record is `index` with its tag valid or
 /// not, its last inner-plaintext byte `last` (the content type unless it was padded), and
 /// `close_notify` whether its inner plaintext is the three bytes of an alert with description 0.

@@ -308,22 +308,59 @@ impl RecordStream {
         })
     }
 
-    /// Feed one whole protected record.
-    pub fn record<H: Keccak>(&mut self, h: &H, record: &[u8]) -> Result<(), StreamError> {
-        let (header, ct, tag) = split(record).ok_or(StreamError::BadHeader)?;
-        self.begin(h, &header, &tag)?;
-        for c in ct.chunks(CHUNK) {
-            self.chunk(h, c)?;
+    /// Feed one whole protected record (the same leaves as [`RecordStream::begin`] and its
+    /// chunks); returns the record's own root ([`record_root`]).
+    pub fn record<H: Keccak>(&mut self, h: &H, record: &[u8]) -> Result<[u8; 32], StreamError> {
+        if self.open() {
+            return Err(StreamError::OutOfOrder);
         }
-        Ok(())
+        if u64::from(self.records.count()) + 1 >= 1 << RECORDS_DEPTH {
+            return Err(StreamError::TooMany);
+        }
+        let root = record_root(h, self.records.count(), record)?;
+        if !self.records.push(h, root) {
+            return Err(StreamError::TooMany);
+        }
+        Ok(root)
     }
+}
+
+/// The root of record `i`'s own tree (its header-and-tag leaf, then its chunk leaves): what a proof
+/// about one record's contents starts from. Only protected records of TLS 1.3 (`0x17 0x03 0x03`,
+/// as [`RecordStream::begin`] accepts) have one.
+pub fn record_root<H: Keccak>(h: &H, i: u32, record: &[u8]) -> Result<[u8; 32], StreamError> {
+    let (header, ct, tag) = split(record).ok_or(StreamError::BadHeader)?;
+    if header[..3] != [0x17, 0x03, 0x03] {
+        return Err(StreamError::BadHeader);
+    }
+    let mut f = Frontier::<RECORD_DEPTH>::new();
+    let mut ok = f.push(h, header_leaf(h, i, &header, &tag));
+    for (j, c) in ct.chunks(CHUNK).enumerate() {
+        ok &= f.push(h, chunk_leaf(h, i, j as u32, c));
+    }
+    if !ok {
+        return Err(StreamError::TooMany);
+    }
+    Ok(f.root(h))
 }
 
 /// The commitment over whole records (each `header || ciphertext || tag`), in sequence order.
 pub fn commitment<'a, H: Keccak>(h: &H, domain: &[u8], sid: &[u8; 32], records: impl IntoIterator<Item = &'a [u8]>) -> Result<[u8; 32], StreamError> {
+    commitment_and_roots(h, domain, sid, records, |_| {})
+}
+
+/// [`commitment`], handing `each` every record's [`record_root`] in order: one pass over the
+/// records for both.
+pub fn commitment_and_roots<'a, H: Keccak>(
+    h: &H,
+    domain: &[u8],
+    sid: &[u8; 32],
+    records: impl IntoIterator<Item = &'a [u8]>,
+    mut each: impl FnMut([u8; 32]),
+) -> Result<[u8; 32], StreamError> {
     let mut s = RecordStream::new();
     for r in records {
-        s.record(h, r)?;
+        each(s.record(h, r)?);
     }
     Ok(s.finish(h, domain, sid).expect("whole records leave none open"))
 }
@@ -457,5 +494,37 @@ mod tests {
         bad[0] = 0x16;
         assert_eq!(s.begin(&H, &bad, &tag), Err(StreamError::BadHeader));
         assert!(split(&a[..a.len() - 1]).is_none());
+    }
+
+    /// Audit N9, N2: one pass gives the commitment and every record's root, equal to the stream's
+    /// and to `record_root`; a record that is not `17 03 03` (another outer type, or a protected
+    /// record under another legacy version) has no root, as the stream refuses it.
+    #[test]
+    fn one_pass_gives_the_commitment_and_the_record_roots_of_protected_records_only() {
+        let (a, b) = (rec(16 + 200, 1), rec(16 + 64, 2));
+        let (a, b) = (&a[..5 + 216], &b[..5 + 80]);
+        let mut roots = [[0u8; 32]; 2];
+        let mut k = 0;
+        let c = commitment_and_roots(&H, RESPONSE_DOMAIN, &[7; 32], [a, b], |r| {
+            roots[k] = r;
+            k += 1;
+        })
+        .unwrap();
+        let mut s = RecordStream::new();
+        for r in [a, b] {
+            let (hd, ct, tag) = split(r).unwrap();
+            s.begin(&H, &hd, &tag).unwrap();
+            for c in ct.chunks(CHUNK) {
+                s.chunk(&H, c).unwrap();
+            }
+        }
+        assert_eq!(Some(c), s.finish(&H, RESPONSE_DOMAIN, &[7; 32]), "the begin/chunk stream");
+        assert_eq!(roots, [record_root(&H, 0, a).unwrap(), record_root(&H, 1, b).unwrap()]);
+        for (at, v) in [(0usize, 0x16u8), (2, 0x01)] {
+            let mut x = a.to_vec();
+            x[at] = v;
+            assert_eq!(record_root(&H, 0, &x), Err(StreamError::BadHeader), "byte {at} = {v:#04x}");
+            assert_eq!(commitment(&H, RESPONSE_DOMAIN, &[7; 32], [&x[..]]), Err(StreamError::BadHeader));
+        }
     }
 }

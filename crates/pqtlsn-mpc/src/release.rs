@@ -294,6 +294,12 @@ impl DeferredProver for LedgerProver {
         let entry = state.get_mut(&m.statement.context).ok_or(MpcError::Refused("the ledger serves no session for this context"))?;
         match &entry.commitment {
             Some((d, _, _)) if *d != digest => Err(MpcError::Refused("the context holds another commitment")),
+            // A retry of the same commit is idempotent only with the same records and pad: the
+            // ledger keeps what it first committed, so a different response is a conflict, not a
+            // success that left the first one in place.
+            Some((_, r, p)) if r.as_slice() != records || p.as_slice() != pad => {
+                Err(MpcError::Refused("the context holds this statement's commitment to other records"))
+            }
             Some(_) => Ok(()),
             None => {
                 entry.commitment = Some((digest, records.to_vec(), pad.to_vec()));

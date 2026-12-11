@@ -313,7 +313,7 @@ pub trait RecordWire {
 
 impl RecordWire for TcpStream {
     fn send(&mut self, bytes: &[u8]) -> Result<()> {
-        self.write_all(bytes).map_err(|_| MpcError::Malformed("socket"))
+        self.write_all(bytes).map_err(MpcError::io("writing to the server"))
     }
 
     fn record(&mut self) -> Result<Record> {
@@ -324,6 +324,20 @@ impl RecordWire for TcpStream {
 const OP_WRITE: u8 = 1;
 const OP_READ: u8 = 2;
 const OP_DONE: u8 = 3;
+
+/// The prover's answers to [`OP_READ`]: records follow (one or more, each after its four-byte
+/// length); or why none came.
+const READ_RECORDS: u8 = 0;
+const READ_ENDED: u8 = 1;
+const READ_TIMED_OUT: u8 = 2;
+const READ_MALFORMED: u8 = 3;
+const READ_FAILED: u8 = 4;
+
+/// At most this many records, and this many bytes past the first record, answer one [`OP_READ`]:
+/// the first record and those already waiting behind it, so a flight of records costs one round
+/// trip between the prover and the notary, not one each.
+const READ_BATCH: usize = 32;
+const READ_BATCH_BYTES: usize = 1 << 17;
 /// Most relay operations one ticket connection may take (a handshake is about a dozen).
 const RELAY_OPS: usize = 256;
 
@@ -332,6 +346,8 @@ const RELAY_OPS: usize = 256;
 /// keeps them from the prover; the prover can only drop or garble them, which fails the
 /// handshake.
 pub struct RelayedWire<'a> {
+    /// Records the prover sent ahead of this side's reads.
+    pending: std::collections::VecDeque<Record>,
     pub party: &'a mut Party,
 }
 
@@ -343,19 +359,79 @@ impl RecordWire for RelayedWire<'_> {
     }
 
     fn record(&mut self) -> Result<Record> {
+        if let Some(r) = self.pending.pop_front() {
+            return Ok(r);
+        }
         self.party.net.send(PROVER, vec![OP_READ])?;
         let r = self.party.net.recv(PROVER)?;
         match r.split_first() {
-            Some((0, raw)) => pqtlsn_tls::record::parse_record(raw).map_err(tls),
-            _ => Err(MpcError::Refused("the relayed ticket connection ended")),
+            Some((&READ_RECORDS, mut rest)) if !rest.is_empty() && rest.len() <= READ_BATCH * (4 + 5 + (1 << 14) + 256) => {
+                while !rest.is_empty() {
+                    let len =
+                        rest.get(..4).map(|l| u32::from_be_bytes(l.try_into().unwrap()) as usize).ok_or(MpcError::Malformed("relayed records"))?;
+                    let raw = rest.get(4..4 + len).ok_or(MpcError::Malformed("relayed records"))?;
+                    self.pending.push_back(pqtlsn_tls::record::parse_record(raw).map_err(tls)?);
+                    rest = &rest[4 + len..];
+                }
+                self.pending.pop_front().ok_or(MpcError::Malformed("relayed records"))
+            }
+            Some((&READ_ENDED, [])) => Err(MpcError::Refused("the server closed the ticket connection")),
+            Some((&READ_TIMED_OUT, [])) => Err(MpcError::Refused("the server did not answer on the ticket connection in time")),
+            Some((&READ_MALFORMED, [])) => Err(MpcError::Refused("the server sent a malformed record on the ticket connection")),
+            Some((&READ_FAILED, [])) => Err(MpcError::Refused("the prover's ticket connection to the server failed")),
+            _ => Err(MpcError::Malformed("relayed records")),
         }
     }
 }
 
-impl RelayedWire<'_> {
+impl<'a> RelayedWire<'a> {
+    /// The notary's side of the relay over `party`'s link to the prover.
+    pub fn new(party: &'a mut Party) -> Self {
+        Self { party, pending: std::collections::VecDeque::new() }
+    }
+
     /// End the relay.
     pub fn close(self) -> Result<()> {
         self.party.net.send(PROVER, vec![OP_DONE])
+    }
+}
+
+/// Whether a byte of the server's is waiting on `stream` now, without waiting for one.
+fn waiting(stream: &TcpStream) -> bool {
+    if stream.set_nonblocking(true).is_err() {
+        return false;
+    }
+    let r = stream.peek(&mut [0u8; 1]);
+    let _ = stream.set_nonblocking(false);
+    matches!(r, Ok(n) if n > 0)
+}
+
+/// The prover's answer to one [`OP_READ`]: the next record from `stream` and those already waiting
+/// behind it ([`READ_BATCH`]), or why there was none.
+fn read_batch(stream: &mut TcpStream) -> Vec<u8> {
+    let why = |e: &pqtlsn_tls::Error| match e {
+        pqtlsn_tls::Error::Io(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => READ_ENDED,
+        pqtlsn_tls::Error::Io(e) if matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) => READ_TIMED_OUT,
+        pqtlsn_tls::Error::Io(_) => READ_FAILED,
+        _ => READ_MALFORMED,
+    };
+    let mut v = vec![READ_RECORDS];
+    let mut n = 0;
+    loop {
+        match read_record(stream) {
+            Ok(r) => {
+                let r = r.encode();
+                v.extend_from_slice(&(r.len() as u32).to_be_bytes());
+                v.extend_from_slice(&r);
+                n += 1;
+            }
+            // The first read's failure is the answer; a later one is the next read's.
+            Err(e) if n == 0 => return vec![why(&e)],
+            Err(_) => return v,
+        }
+        if n >= READ_BATCH || v.len() > READ_BATCH_BYTES || !waiting(stream) {
+            return v;
+        }
     }
 }
 
@@ -365,16 +441,9 @@ pub fn serve_relay(party: &mut Party, stream: &mut TcpStream) -> Result<()> {
     for _ in 0..RELAY_OPS {
         let m = party.net.recv(NOTARY)?;
         match m.split_first() {
-            Some((&OP_WRITE, bytes)) => stream.write_all(bytes).map_err(|_| MpcError::Malformed("socket"))?,
+            Some((&OP_WRITE, bytes)) => stream.write_all(bytes).map_err(MpcError::io("writing to the ticket connection"))?,
             Some((&OP_READ, [])) => {
-                let reply = match read_record(stream) {
-                    Ok(r) => {
-                        let mut v = vec![0];
-                        v.extend(r.encode());
-                        v
-                    }
-                    Err(_) => vec![1],
-                };
+                let reply = read_batch(stream);
                 party.net.send(NOTARY, reply)?;
             }
             Some((&OP_DONE, [])) => return Ok(()),
@@ -424,6 +493,7 @@ impl Ticket {
             identity: self.identity.clone(),
             age_add: self.age_add,
             age_ms: u32::try_from(self.received.elapsed().as_millis()).unwrap_or(u32::MAX),
+            lifetime: self.lifetime,
             handed: Instant::now(),
             binder_key: self.binder_key(),
             certificate_chain: self.certificate_chain.clone(),
@@ -444,6 +514,8 @@ pub struct Resumption {
     pub age_add: u32,
     /// The ticket's age in milliseconds when the notary handed it over.
     pub age_ms: u32,
+    /// The ticket's lifetime in seconds, as the server gave it (RFC 8446 section 4.6.1).
+    pub lifetime: u32,
     /// When the prover received it.
     pub handed: Instant,
     pub binder_key: Zeroizing<Vec<u8>>,
@@ -452,11 +524,14 @@ pub struct Resumption {
 }
 
 impl Resumption {
-    /// The `pre_shared_key` offer at this moment: `obfuscated_ticket_age = age + ticket_age_add`.
-    #[must_use]
-    pub fn offer(&self) -> PskOffer {
+    /// The `pre_shared_key` offer at this moment: `obfuscated_ticket_age = age + ticket_age_add`;
+    /// refused once the ticket is as old as its lifetime (the server would refuse it).
+    pub fn offer(&self) -> Result<PskOffer> {
         let age = u64::from(self.age_ms) + u64::try_from(self.handed.elapsed().as_millis()).unwrap_or(u64::MAX / 2);
-        PskOffer { identity: self.identity.clone(), obfuscated_age: self.age_add.wrapping_add(age as u32) }
+        if age >= 1000 * u64::from(self.lifetime) {
+            return Err(MpcError::Refused("the ticket expired before the resumed handshake"));
+        }
+        Ok(PskOffer { identity: self.identity.clone(), obfuscated_age: self.age_add.wrapping_add(age as u32) })
     }
 
     fn encode(&self) -> Vec<u8> {
@@ -464,6 +539,7 @@ impl Resumption {
         encode_vec16(&mut v, &self.identity);
         v.extend_from_slice(&self.age_add.to_be_bytes());
         v.extend_from_slice(&self.age_ms.to_be_bytes());
+        v.extend_from_slice(&self.lifetime.to_be_bytes());
         encode_vec8(&mut v, &self.binder_key);
         v.extend_from_slice(&(self.certificate_chain.len() as u16).to_be_bytes());
         for c in &self.certificate_chain {
@@ -478,6 +554,7 @@ impl Resumption {
         let identity = c.vec16().map_err(bad)?.to_vec();
         let age_add = c.u32().map_err(bad)?;
         let age_ms = c.u32().map_err(bad)?;
+        let lifetime = c.u32().map_err(bad)?;
         let binder_key = Zeroizing::new(c.vec8().map_err(bad)?.to_vec());
         let n = c.u16().map_err(bad)?;
         let mut certificate_chain = Vec::with_capacity(usize::from(n));
@@ -488,7 +565,7 @@ impl Resumption {
         if identity.is_empty() || binder_key.len() != 32 {
             return Err(MpcError::Malformed("resumption offer"));
         }
-        Ok(Self { identity, age_add, age_ms, handed: Instant::now(), binder_key, certificate_chain })
+        Ok(Self { identity, age_add, age_ms, lifetime, handed: Instant::now(), binder_key, certificate_chain })
     }
 }
 
@@ -575,7 +652,7 @@ pub fn fetch_ticket(wire: &mut dyn RecordWire, group: NamedGroup, suite: CipherS
                 }
             }
             CONTENT_CHANGE_CIPHER_SPEC => {}
-            _ => return Err(MpcError::Refused("the server did not answer with a ServerHello")),
+            t => return Err(crate::notarize::no_server_hello(t, &r.payload)),
         }
     };
     if clear.buffered_bytes() != 0 {
@@ -700,6 +777,13 @@ pub enum Cheat {
     WrongInnerState,
 }
 
+impl PartyState {
+    /// Whether this party still holds the resumed connection's key, which can decapsulate once.
+    pub(crate) fn holds_key(&self) -> bool {
+        self.key.is_some()
+    }
+}
+
 /// One party's state in the resumption engine.
 #[derive(Default)]
 pub(crate) struct PartyState {
@@ -766,10 +850,12 @@ pub(crate) fn ticket(p: &mut crate::session::SessionParty, stream: Option<&mut T
     }
     let policy = p.policy.clone();
     let mut prg = Prg::from_os();
-    let mut wire = RelayedWire { party: &mut p.party };
+    let mut wire = RelayedWire::new(&mut p.party);
     let fetched = fetch_ticket(&mut wire, cfg.group, cfg.suite, &policy, &mut prg);
-    wire.close()?;
+    // The relay is ended either way; the failure that ended the ticket is the one reported.
+    let closed = wire.close();
     let t = fetched?;
+    closed?;
     p.party.net.send(PROVER, t.resumption().encode())?;
     p.server_key = Some(t.cert_digest);
     p.server_chain = Some(t.certificate_chain.clone());
@@ -999,6 +1085,30 @@ mod tests {
     const H2: &str = "b0aeffc46a2cfe33114e6fd7d51f9f04b1ca3c497dab08934a774a9d9ad7dbf3";
     const CATS: &str = "2abbf2b8e381d23dbebe1dd2a7d16a8bf484cb4950d23fb7fb7fa8547062d9a1";
     const SATS: &str = "cc21f1bf8feb7dd5fa505bd9c4b468a9984d554a993dc49e6d285598fb672691";
+
+    /// Audit N26: the offer carries the ticket's lifetime across the relay and is refused once the
+    /// ticket is that old; a resumption key the notary holds is a key not yet consumed.
+    #[test]
+    fn an_offer_carries_the_lifetime_and_an_expired_ticket_is_not_offered() {
+        let r = Resumption {
+            identity: vec![7; 16],
+            age_add: 5,
+            age_ms: 1_500,
+            lifetime: 2,
+            handed: Instant::now(),
+            binder_key: Zeroizing::new(vec![1; 32]),
+            certificate_chain: vec![vec![2; 10]],
+        };
+        let back = Resumption::decode(&r.encode()).unwrap();
+        assert_eq!((back.lifetime, back.age_ms, back.age_add), (2, 1_500, 5));
+        assert!(back.offer().is_ok(), "1.5 s into a 2 s ticket");
+        let old = Resumption { age_ms: 2_000, ..back.clone() };
+        assert_eq!(old.offer().err(), Some(MpcError::Refused("the ticket expired before the resumed handshake")));
+        let mut st = PartyState::default();
+        assert!(!st.holds_key());
+        st.key = Some(ClientKey::generate(NamedGroup::MlKem768, &mut Prg::new(&[3; 32], 0)).0);
+        assert!(st.holds_key());
+    }
 
     fn cfg() -> Config {
         let mut c = Config::new(NamedGroup::X25519MlKem768, CipherSuite::ChaCha20Poly1305Sha256, Mode::TwoParty);

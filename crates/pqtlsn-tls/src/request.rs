@@ -38,8 +38,11 @@ use crate::error::{http, Result};
 use pqtlsn_crypto::keccak::keccak256_parts;
 use std::ops::Range;
 
-/// Methods a seat accepts.
-pub const METHODS: [&str; 7] = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"];
+/// Methods a seat accepts. Not `HEAD`: the end of a response to it is not in the response's bytes
+/// (RFC 9112 section 6.3: no body, whatever `Content-Length` says), and a receipt does not carry the
+/// method, so a verifier reading the response alone ([`crate::http::completeness`]) would call it
+/// cut short; nor `CONNECT`, `TRACE`, which are not requests for a resource.
+pub const METHODS: [&str; 6] = ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"];
 
 /// Headers a template may not carry at all: each changes how the request or the connection is
 /// framed.
@@ -114,10 +117,17 @@ fn tchar(b: u8) -> bool {
 /// `private` ranges against the grammar above, for a request to `host`. Returns every byte's class.
 pub fn check_request(template: &[u8], private: &[Range<usize>], host: &str) -> Result<CheckedRequest> {
     let mut hole = vec![false; template.len()];
+    // One encoding per request: each range nonempty, inside the request, and after the one before
+    // it (no overlap, no repeat), so the holes are listed once, in order.
+    let mut after = 0;
     for r in private {
         if r.start >= r.end || r.end > template.len() {
             return http("a private range is empty or outside the request");
         }
+        if r.start < after {
+            return http("the private ranges overlap or are out of order");
+        }
+        after = r.end;
         hole[r.clone()].fill(true);
     }
     // The end of the header section: the first CR LF CR LF, all four bytes public. Holes before
@@ -341,6 +351,9 @@ mod tests {
         }
         let refuse = |req: &[u8]| assert!(!ok(req, &[]), "{}", String::from_utf8_lossy(req));
         refuse(b"GET /x HTTP/1.1\r\nHost: other.test\r\nConnection: close\r\n\r\n");
+        // Audit N1: a HEAD response's end is not in its bytes, so HEAD is not asked.
+        refuse(b"HEAD /x HTTP/1.1\r\nHost: notary.test\r\nConnection: close\r\n\r\n");
+        assert!(ok(b"OPTIONS /x HTTP/1.1\r\nHost: notary.test\r\nConnection: close\r\n\r\n", &[]));
         // A port: any but the default (sent without one), canonical decimal.
         assert!(ok(b"GET /x HTTP/1.1\r\nHost: notary.test:8443\r\nConnection: close\r\n\r\n", &[]));
         for bad in

@@ -33,10 +33,11 @@ pub struct Session {
 }
 
 impl Session {
-    /// Whether no party holds a key share that could still decapsulate.
+    /// Whether no party holds a key share that could still decapsulate (the resumption engine's
+    /// notary holds its whole key in its engine state).
     #[must_use]
     pub fn key_consumed_everywhere(&self) -> bool {
-        self.parties.iter().all(|p| p.key.is_none())
+        self.parties.iter().all(|p| p.key.is_none() && p.resumption.as_ref().is_none_or(|r| !r.holds_key()))
     }
 
     /// Create the parties, key the links, run the base OTs and all preprocessing. Every party

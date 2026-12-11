@@ -69,8 +69,9 @@ enum Commands {
 struct RequestArgs {
     /// An `https://` URL.
     url: String,
-    /// An extra header as `Name: value`; may be repeated.
-    #[arg(long = "header", value_name = "H")]
+    /// An extra header as `Name: value`, or `@FILE` for a file holding that one line (a
+    /// credential then stays off the command line); may be repeated.
+    #[arg(long = "header", value_name = "H", value_parser = pqtlsn_cli::notarize::header_arg)]
     headers: Vec<String>,
     /// Keep this header's value from the seats (a hole in the template); it must be given with
     /// `--header`. May be repeated.
@@ -157,9 +158,9 @@ struct NotarizeArgs {
     /// that seat.
     #[arg(long, requires = "notary_relay", value_name = "FILE")]
     fragment_out: Option<PathBuf>,
-    /// Seconds to wait for a browser seat (`--notary-webtransport`, `--notary-relay`).
-    #[arg(long, default_value_t = 600, value_name = "SECONDS")]
-    notary_wait: u64,
+    /// Seconds to wait for a browser seat (`--notary-webtransport`, `--notary-relay`; default 600).
+    #[arg(long, value_name = "SECONDS")]
+    notary_wait: Option<u64>,
     /// Run only with the notary whose ML-DSA-87 key has this SHA3-256 (hex: what `pqtlsn notary
     /// key` prints as `pin`): a far end presenting another key is refused before anything of the
     /// session is sent. Without it this prover runs with whoever answers.
@@ -198,12 +199,20 @@ struct NotarizeArgs {
     report: bool,
 }
 
+/// Seconds `notarize` waits for a browser seat by default.
+const NOTARY_WAIT: u64 = 600;
+
+/// `T/N`, checked as the session's configuration checks it (`Config::check_parameters`: at most
+/// four seats, `1 <= T <= N`, `2T > N`) before any server is asked anything.
 fn parse_quorum(s: &str) -> Result<(usize, usize), String> {
     let (t, n) = s.split_once('/').ok_or("T/N, for example 2/3")?;
     let (t, n) = (t.parse::<usize>().map_err(|_| "T/N: T is a number")?, n.parse::<usize>().map_err(|_| "T/N: N is a number")?);
     if n < 2 {
         return Err("a quorum has at least two seats; one notary is --notary (or none: this process)".into());
     }
+    let mode = Mode::Quorum { seats: n, threshold: t };
+    pqtlsn_mpc::session::Config::new(pqtlsn_crypto::tls13::NamedGroup::MlKem1024, pqtlsn_crypto::tls13::CipherSuite::ChaCha20Poly1305Sha256, mode)
+        .check_parameters()?;
     Ok((t, n))
 }
 
@@ -343,7 +352,7 @@ fn notarize_cmd(a: &NotarizeArgs, out: &Out) -> Result<(), String> {
         bind,
         public: a.notary_webtransport_public,
         registration_out: a.registration_out.clone(),
-        wait: Duration::from_secs(a.notary_wait),
+        wait: Duration::from_secs(a.notary_wait.unwrap_or(NOTARY_WAIT)),
         secret_file: None,
         wss: a.notary_wss.map(|bind| WssArgs {
             bind,
@@ -357,8 +366,11 @@ fn notarize_cmd(a: &NotarizeArgs, out: &Out) -> Result<(), String> {
         registration: a.notary_relay_registration.clone().expect("required by clap"),
         pairing: a.notary_relay_pairing.clone(),
         fragment_out: a.fragment_out.clone(),
-        wait: Duration::from_secs(a.notary_wait),
+        wait: Duration::from_secs(a.notary_wait.unwrap_or(NOTARY_WAIT)),
     });
+    if a.notary_wait.is_some() && direct.is_none() && relay.is_none() {
+        return Err("--notary-wait is how long to wait for a browser seat: give --notary-webtransport or --notary-relay".into());
+    }
     let mut mode = Mode::TwoParty;
     let (notary, place) = if let Some(addr) = &a.notary {
         (Notary::Tcp(addr), addr.clone())
@@ -450,8 +462,9 @@ fn verify_cmd(a: &VerifyArgs, out: &Out) -> Result<(), String> {
         let body = verify::body(&c.verified, &receipt)?;
         if dest == "-" {
             use std::io::Write;
+            // Exactly the body's bytes: `body_bytes` counts them.
             let mut so = std::io::stdout().lock();
-            so.write_all(&body).and_then(|()| if body.ends_with(b"\n") { Ok(()) } else { so.write_all(b"\n") }).map_err(|e| e.to_string())?;
+            so.write_all(&body).and_then(|()| so.flush()).map_err(|e| e.to_string())?;
         } else {
             std::fs::write(dest, &body).map_err(|e| format!("--body {dest}: {e}"))?;
             c.json["body_file"] = dest.clone().into();
@@ -497,6 +510,12 @@ fn template_cmd(a: &TemplateArgs, out: &Out) -> Result<(), String> {
 }
 
 fn serve_cmd(a: &ServeArgs, out: &Out) -> Result<(), String> {
+    if out.json && !a.check {
+        return Err(JSON_ENDS.into());
+    }
+    if a.sessions == Some(0) {
+        return Err("--sessions: at least one".into());
+    }
     if let Some(path) = &a.config {
         let cfg = daemon::load(path)?;
         if a.check {
@@ -575,10 +594,16 @@ fn key_cmd(seed_file: &Path, new: bool, out: &Out) -> Result<(), String> {
     }
 }
 
+/// Why a command that runs until stopped takes no `--json`.
+const JSON_ENDS: &str = "--json is one JSON object at the end of a command that ends with a result: a running notary, signer or relay has none";
+
 fn main() {
     let cli = Cli::parse();
     let out = Out { json: cli.json };
     let result = match &cli.command {
+        #[cfg(unix)]
+        Commands::Notary(NotaryCmd::Signer(_)) if cli.json => Err(JSON_ENDS.into()),
+        Commands::Relay(_) if cli.json => Err(JSON_ENDS.into()),
         Commands::Notarize(a) => notarize_cmd(a, &out),
         Commands::Verify(a) => verify_cmd(a, &out),
         Commands::Probe { host } => probe_cmd(host, &out),
@@ -622,5 +647,30 @@ mod tests {
         assert!(super::Cli::try_parse_from(["pqtlsn", "notary", "serve"]).is_err(), "--config or --ephemeral");
         assert!(super::Cli::try_parse_from(["pqtlsn", "notary", "serve", "--ephemeral"]).is_err(), "--ephemeral needs --listen");
         assert!(super::Cli::try_parse_from(["pqtlsn", "notary", "serve", "--config", "c", "--listen", "h:1"]).is_err());
+        // Audit N24: a quorum the session would refuse is refused as the flag is read.
+        for bad in ["0/3", "3/2", "2/4", "3/5", "1/2"] {
+            assert!(p(&["--quorum", bad]).is_err(), "{bad}");
+        }
+        for good in ["2/2", "2/3", "3/4", "4/4"] {
+            assert!(p(&["--quorum", good]).is_ok(), "{good}");
+        }
+    }
+
+    /// Audit N24: flags that would mean nothing are refused: a browser-seat wait for another
+    /// notary, `--json` on a command with no end, zero sessions; and `--body -` writes exactly the
+    /// body's bytes (checked in `verify_cmd`).
+    #[test]
+    fn flags_that_mean_nothing_are_refused() {
+        let cli = |args: &[&str]| super::Cli::try_parse_from([&["pqtlsn"][..], args].concat()).unwrap();
+        let out = |c: &super::Cli| super::Out { json: c.json };
+        let c = cli(&["notarize", "https://a.example/", "--notary", "127.0.0.1:1", "--notary-wait", "5"]);
+        let super::Commands::Notarize(a) = &c.command else { unreachable!() };
+        assert!(super::notarize_cmd(a, &out(&c)).unwrap_err().contains("--notary-wait"));
+        let c = cli(&["--json", "notary", "serve", "--ephemeral", "--listen", "127.0.0.1:0"]);
+        let super::Commands::Notary(super::NotaryCmd::Serve(a)) = &c.command else { unreachable!() };
+        assert_eq!(super::serve_cmd(a, &out(&c)).unwrap_err(), super::JSON_ENDS);
+        let c = cli(&["notary", "serve", "--ephemeral", "--listen", "127.0.0.1:0", "--sessions", "0"]);
+        let super::Commands::Notary(super::NotaryCmd::Serve(a)) = &c.command else { unreachable!() };
+        assert!(super::serve_cmd(a, &out(&c)).unwrap_err().contains("--sessions"));
     }
 }

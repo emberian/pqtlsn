@@ -841,9 +841,9 @@ pub(crate) fn open_relay(sp: &mut SessionParty, upstream: Option<&str>, addresse
     }
     let upstream = upstream.ok_or(MpcError::Refused(refusal_reason(b"connection not held")))?.to_string();
     let (local, prover) = addresses.ok_or(MpcError::Refused("a seat on a host link cannot hold the server connection"))?;
-    let listener = TcpListener::bind((local, 0)).map_err(|_| MpcError::PeerAborted)?;
-    let port = listener.local_addr().map_err(|_| MpcError::PeerAborted)?.port();
-    let (log, _relay) = crate::relay::spawn_from(listener, upstream, Some(prover)).map_err(|_| MpcError::PeerAborted)?;
+    let listener = TcpListener::bind((local, 0)).map_err(MpcError::io("binding the seat's relay"))?;
+    let port = listener.local_addr().map_err(MpcError::io("binding the seat's relay"))?.port();
+    let (log, _relay) = crate::relay::spawn_from(listener, upstream, Some(prover)).map_err(MpcError::io("starting the seat's relay"))?;
     sp.wire_log = Some(log);
     sp.party.net.send(0, port.to_be_bytes().to_vec())
 }
@@ -1727,6 +1727,23 @@ mod tests {
         }
         let one = ProverBudget { failures: 1, ..b };
         assert_eq!(l.admit(other, &one, at(5)), Err(&b"prover over its failure budget"[..]));
+    }
+
+    /// Audit N25: an in-process deferred session is not renewed (as a remote seat refuses to), and
+    /// the refusal changes nothing: every party keeps its session id.
+    #[test]
+    fn a_deferred_session_is_not_renewed_and_is_left_as_it_was() {
+        let mut cfg = asymmetric();
+        cfg.release = pqtlsn_wire::table::Release::Deferred;
+        let mut s = Session::unprepared(cfg, FlightPolicy::web("a.test", 0)).unwrap();
+        let sids: Vec<[u8; 32]> = s.parties.iter().map(|p| p.party.sid).collect();
+        assert!(matches!(s.renew(), Err(MpcError::Protocol(_))));
+        assert_eq!(s.parties.iter().map(|p| p.party.sid).collect::<Vec<_>>(), sids);
+        // The control: the same session relayed renews, to a new session id.
+        let mut relayed = Session::unprepared(asymmetric(), FlightPolicy::web("a.test", 0)).unwrap();
+        let before = relayed.parties[0].party.sid;
+        relayed.renew().unwrap();
+        assert_ne!(relayed.parties[0].party.sid, before);
     }
 
     /// Audit N11: each renewed session on one connection is one more session of the prover's key,

@@ -94,7 +94,8 @@ the prover's key, the seat it proves through and its `prover` section); a sessio
 
 `--providers 1` builds the image with ONE provider whose endpoint takes its key from the host
 (`/?api-key={rpc_key}`): the proxy answers 401 without the key the host's input carries. `lie`
-needs more than one provider; with one, `collude` is the whole statement of what the seat trusts.
+needs more than one provider (with one, the run records it under `skipped` in `report.json`);
+with one, `collude` is the whole statement of what the seat trusts.
 
 ## What this does not show
 

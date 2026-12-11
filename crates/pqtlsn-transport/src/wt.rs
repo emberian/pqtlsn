@@ -535,14 +535,15 @@ struct Server {
 }
 
 impl Server {
-    /// The server configuration of the current epoch, rebuilt when the epoch turns.
-    fn config(&mut self) -> Option<Arc<ServerConfig>> {
+    /// The server configuration of the current epoch, rebuilt when the epoch turns; the error
+    /// that kept it from being built, if one did (asked again on the next call).
+    fn config(&mut self) -> io::Result<Arc<ServerConfig>> {
         let e = epoch_at(unix_now());
         if e != self.epoch || self.config.is_none() {
-            self.config = server_config(&self.secret, e).ok();
             self.epoch = e;
+            self.config = Some(server_config(&self.secret, e).inspect_err(|_| self.config = None)?);
         }
-        self.config.clone()
+        Ok(self.config.clone().expect("built above"))
     }
 }
 
@@ -971,7 +972,7 @@ fn spawn(net: Box<dyn Datagrams>, public: Option<SocketAddr>, server: Option<Ser
     let mut server = server;
     // Build the first certificate now, so a bad secret fails the bind rather than every browser.
     let config = match server.as_mut() {
-        Some(s) => Some(s.config().ok_or_else(|| io::Error::other("webtransport: no server configuration"))?),
+        Some(s) => Some(s.config().map_err(|e| io::Error::new(e.kind(), format!("webtransport: the server certificate: {e}")))?),
         None => None,
     };
     let ep = Endpoint::new(Arc::new(EndpointConfig::default()), config, false, None);
@@ -1054,8 +1055,12 @@ impl Driver {
         // The endpoint answers new connections with the current epoch's certificate.
         if let Some(s) = self.server.as_mut() {
             let epoch = s.epoch;
-            if let Some(c) = s.config().filter(|_| s.epoch != epoch) {
-                self.ep.set_server_config(Some(c));
+            match s.config() {
+                Ok(c) if s.epoch != epoch => self.ep.set_server_config(Some(c)),
+                Ok(_) => {}
+                // Once per epoch: browsers are refused until a certificate is built.
+                Err(e) if s.epoch != epoch => eprintln!("webtransport: the certificate for epoch {}: {e}", s.epoch),
+                Err(_) => {}
             }
         }
         self.out.clear();
@@ -1084,7 +1089,7 @@ impl Driver {
                 }
                 let peer = incoming.remote_address();
                 let Ok(permit) = server.admission.begin(peer.ip(), now) else { return self.ep.ignore(incoming) };
-                let Some(config) = server.config() else { return self.ep.ignore(incoming) };
+                let Ok(config) = server.config() else { return self.ep.ignore(incoming) };
                 let (accept, path) = (server.accept.clone(), server.path.clone());
                 self.out.clear();
                 match self.ep.accept(incoming, now, &mut self.out, Some(config)) {

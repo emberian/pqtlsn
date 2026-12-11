@@ -168,6 +168,14 @@ pub enum Completeness {
     Truncated,
 }
 
+/// Whether a response with status `code` has no body whatever its headers say (RFC 9112 section
+/// 6.3, rule 1: `1xx`, `204`, `304`; a `304` carries the `Content-Length` of the representation it
+/// stands for). The request grammar accepts no method whose response is bodiless too
+/// ([`crate::request::METHODS`]: no `HEAD`), so the response alone decides its framing.
+fn bodiless(code: u16) -> bool {
+    code == 204 || code == 304 || (100..200).contains(&code)
+}
+
 /// [`Completeness`] of `response`. Malformed heads, conflicting lengths and trailing bytes after
 /// a delimited message are errors.
 pub fn completeness(response: &[u8]) -> Result<Completeness> {
@@ -175,12 +183,12 @@ pub fn completeness(response: &[u8]) -> Result<Completeness> {
         return Ok(Completeness::Truncated);
     };
     let body = &response[head_len..];
-    let delimited_len = if is_chunked(&headers) {
+    let delimited_len = if bodiless(code) {
+        Some(0)
+    } else if is_chunked(&headers) {
         decode_chunked(body)?.map(|(_, used)| used)
     } else if let Some(len) = parse_content_length(&headers)? {
         (body.len() >= len).then_some(len)
-    } else if code == 204 || code == 304 || (100..200).contains(&code) {
-        Some(0)
     } else {
         return Ok(Completeness::CloseDelimited);
     };
@@ -199,14 +207,14 @@ pub fn body(response: &[u8]) -> Result<Option<Vec<u8>>> {
         return Ok(None);
     };
     let body = &response[head_len..];
+    if bodiless(code) {
+        return Ok(Some(Vec::new()));
+    }
     if is_chunked(&headers) {
         return Ok(decode_chunked(body)?.map(|(b, _)| b));
     }
     if let Some(len) = parse_content_length(&headers)? {
         return Ok(body.get(..len).map(<[u8]>::to_vec));
-    }
-    if code == 204 || code == 304 || (100..200).contains(&code) {
-        return Ok(Some(Vec::new()));
     }
     Ok(Some(body.to_vec()))
 }
@@ -259,6 +267,13 @@ mod tests {
         assert_eq!(completeness(&chunked[..chunked.len() - 5]).unwrap(), Completeness::Truncated);
         assert_eq!(completeness(b"HTTP/1.1 200 OK\r\n\r\nanything").unwrap(), Completeness::CloseDelimited);
         assert_eq!(completeness(b"HTTP/1.1 204 No Content\r\n\r\n").unwrap(), Completeness::Complete);
+        // Audit N1: a 304 with the representation's Content-Length has no body, and is whole.
+        let not_modified = b"HTTP/1.1 304 Not Modified\r\nContent-Length: 1200\r\nETag: \"x\"\r\n\r\n";
+        assert_eq!(completeness(not_modified).unwrap(), Completeness::Complete);
+        assert_eq!(body(not_modified).unwrap().as_deref(), Some(&b""[..]));
+        assert!(completeness(&[&not_modified[..], b"x"].concat()).is_err(), "bytes after a bodiless response");
+        // The control: a 200 with the same length and no body is still cut short.
+        assert_eq!(completeness(b"HTTP/1.1 200 OK\r\nContent-Length: 1200\r\n\r\n").unwrap(), Completeness::Truncated);
         assert!(completeness(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\nx").is_err());
     }
 }

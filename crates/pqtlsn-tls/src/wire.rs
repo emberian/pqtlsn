@@ -268,10 +268,17 @@ pub fn parse_server_hello_body(body: &[u8]) -> Result<ServerHello> {
     let mut key_exchange = None;
     let mut alpn_protocol = None;
     let mut pre_shared_key = None;
+    // RFC 8446 section 4.2: no extension type appears twice (as for the ClientHello and
+    // EncryptedExtensions above).
+    let mut seen: Vec<u16> = Vec::new();
     let mut ec = Cursor::new(extensions);
     while !ec.is_empty() {
         let ty = ec.u16()?;
         let data = ec.vec16()?;
+        if seen.contains(&ty) {
+            return handshake(format!("ServerHello repeats extension {ty}"));
+        }
+        seen.push(ty);
         match ty {
             EXT_SUPPORTED_VERSIONS => {
                 if data != TLS13_VERSION.to_be_bytes() {
@@ -302,9 +309,7 @@ pub fn parse_server_hello_body(body: &[u8]) -> Result<ServerHello> {
                 let mut pc = Cursor::new(data);
                 let selected = pc.u16()?;
                 pc.finish()?;
-                if pre_shared_key.replace(selected).is_some() {
-                    return handshake("ServerHello repeats pre_shared_key");
-                }
+                pre_shared_key = Some(selected);
             }
             _ => {
                 return handshake(format!("unexpected ServerHello extension {ty}"));
@@ -542,4 +547,46 @@ pub fn parse_client_hello_body(body: &[u8]) -> Result<ClientHello> {
         extensions.push((ty, data));
     }
     Ok(ClientHello { random, legacy_session_id, cipher_suites, extensions })
+}
+
+#[cfg(test)]
+mod server_hello_tests {
+    use super::*;
+
+    /// A ServerHello body with these extensions (type, data).
+    fn sh(exts: &[(u16, Vec<u8>)]) -> Vec<u8> {
+        let mut v = TLS12_LEGACY_VERSION.to_be_bytes().to_vec();
+        v.extend_from_slice(&[7; 32]);
+        v.push(0);
+        v.extend_from_slice(&0x1303u16.to_be_bytes());
+        v.push(0);
+        let mut e = Vec::new();
+        for (ty, data) in exts {
+            e.extend_from_slice(&ty.to_be_bytes());
+            e.extend_from_slice(&(data.len() as u16).to_be_bytes());
+            e.extend_from_slice(data);
+        }
+        v.extend_from_slice(&(e.len() as u16).to_be_bytes());
+        v.extend(e);
+        v
+    }
+
+    /// Audit N2: every extension appears at most once (RFC 8446 section 4.2), not only
+    /// `pre_shared_key`: a repeated `supported_versions`, `key_share` or ALPN is refused rather
+    /// than its last value taken.
+    #[test]
+    fn a_server_hello_repeating_any_extension_is_refused() {
+        let versions = (EXT_SUPPORTED_VERSIONS, TLS13_VERSION.to_be_bytes().to_vec());
+        let share = (EXT_KEY_SHARE, [&0x0202u16.to_be_bytes()[..], &3u16.to_be_bytes(), &[1, 2, 3]].concat());
+        let alpn = (EXT_ALPN, [&3u16.to_be_bytes()[..], &[2], b"h2"].concat());
+        let psk = (EXT_PRE_SHARED_KEY, 0u16.to_be_bytes().to_vec());
+        let all = [versions.clone(), share.clone(), alpn.clone(), psk.clone()];
+        let ok = parse_server_hello_body(&sh(&all)).unwrap();
+        assert_eq!((ok.selected_group, ok.alpn_protocol.as_deref(), ok.pre_shared_key), (0x0202, Some(&b"h2"[..]), Some(0)));
+        for twice in &all {
+            let mut exts = all.to_vec();
+            exts.push(twice.clone());
+            assert!(parse_server_hello_body(&sh(&exts)).is_err(), "extension {} twice", twice.0);
+        }
+    }
 }

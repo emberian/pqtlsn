@@ -75,6 +75,34 @@ fn refused(r: &Receipt) -> bool {
     matches!(r.verify(), Err(MpcError::Refused(_) | MpcError::Malformed(_)))
 }
 
+/// Audit N4: private ranges that overlap, repeat or run backwards are refused by the template
+/// check every seat and verifier runs, so a template the seats signed is never one whose rendering
+/// slices backwards. Here a receipt is made to sign such a template's digest (as a seat that
+/// skipped the check would): the relying party's view refuses it instead of rendering it.
+#[test]
+fn a_template_with_overlapping_ranges_is_refused_not_rendered() {
+    use pqtlsn_tls::request::{encode_template, redact, template_digest};
+    let n = session(ServerFault::None);
+    let text = b"GET / HTTP/1.1\r\nHost: notary.test\r\nX-Key: abcdefghij\r\nConnection: close\r\n\r\n";
+    let v = text.windows(10).position(|w| w == b"abcdefghij").unwrap();
+    for ranges in [vec![v..v + 6, v + 3..v + 10], vec![v..v + 5, v..v + 5], vec![v + 5..v + 10, v..v + 5]] {
+        let encoded = encode_template(&redact(text, &ranges), &ranges);
+        let mut n = n.clone();
+        n.statement.request_template = template_digest(&encoded);
+        let (r, _) = receipt(&n, Engine::Authenticated, true);
+        let seen = pqtlsn_mpc::view::view(&r, Some(&encoded), None);
+        assert!(matches!(seen, Err(MpcError::Refused(_))), "{ranges:?}: {:?}", seen.map(|v| v.request.map(|q| q.render())));
+    }
+    // The control: the same value as one range is a template the view reads and renders.
+    let one = [v..v + 10];
+    let encoded = encode_template(&redact(text, &one), &one);
+    let mut n = n.clone();
+    n.statement.request_template = template_digest(&encoded);
+    let (r, _) = receipt(&n, Engine::Authenticated, true);
+    let seen = pqtlsn_mpc::view::view(&r, Some(&encoded), None).unwrap();
+    assert!(seen.request.unwrap().render().contains("X-Key: [hidden: 10 bytes, Printable]"));
+}
+
 #[test]
 fn a_receipt_round_trips_and_verifies() {
     let n = session(ServerFault::None);

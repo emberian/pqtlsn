@@ -135,17 +135,41 @@ fn tls(e: pqtlsn_tls::Error) -> MpcError {
     MpcError::Tls(e.to_string())
 }
 
-fn io(_: std::io::Error) -> MpcError {
-    MpcError::Malformed("socket")
+fn io(e: std::io::Error) -> MpcError {
+    MpcError::io("the connection to the server")(e)
 }
 
-/// Whether a byte arrives within `wait`; `Ok(false)` on silence or a closed connection.
+/// What the server sent instead of a ServerHello: an alert is named, since `handshake_failure` is
+/// how a server says it accepts none of the offered groups (`probe` reports it per group).
+pub(crate) fn no_server_hello(content_type: u8, payload: &[u8]) -> MpcError {
+    MpcError::Refused(match (content_type, payload.get(1)) {
+        (CONTENT_ALERT, Some(40)) => "the server answered the ClientHello with a handshake_failure alert: it accepts none of the offered groups, suites or signature algorithms",
+        (CONTENT_ALERT, Some(47)) => "the server answered the ClientHello with an illegal_parameter alert",
+        (CONTENT_ALERT, Some(70)) => "the server answered the ClientHello with a protocol_version alert: it does not speak TLS 1.3",
+        (CONTENT_ALERT, Some(112)) => "the server answered the ClientHello with an unrecognized_name alert: it serves no such name",
+        (CONTENT_ALERT, _) => "the server answered the ClientHello with an alert",
+        _ => "the server did not answer with a ServerHello",
+    })
+}
+
+/// Whether a byte arrives within `wait`: `Ok(false)` on silence (the wait passes) or a clean end
+/// of the connection; any other socket failure (a reset, say) is the session's error, not the
+/// response's end.
 fn more_within(stream: &TcpStream, wait: Duration, restore: Duration) -> Result<bool> {
     stream.set_read_timeout(Some(wait)).map_err(io)?;
     let mut b = [0u8; 1];
-    let r = stream.peek(&mut b);
+    let r = loop {
+        match stream.peek(&mut b) {
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            r => break r,
+        }
+    };
     stream.set_read_timeout(Some(restore)).map_err(io)?;
-    Ok(matches!(r, Ok(n) if n > 0))
+    match r {
+        Ok(n) => Ok(n > 0),
+        Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => Ok(false),
+        Err(e) => Err(io(e)),
+    }
 }
 
 /// Run one notarized request. `private` ranges of `request` never leave the prover in the clear.
@@ -219,7 +243,7 @@ fn drive(
     let alpn = [b"http/1.1".to_vec()];
     let client_hello = match &resumption {
         None => build_client_hello(server_name, group, &share, &random, &session_id, &alpn, &[suite]),
-        Some(r) => build_resumption_client_hello(server_name, group, &share, &random, &session_id, &alpn, suite, &r.offer(), &r.binder_key),
+        Some(r) => build_resumption_client_hello(server_name, group, &share, &random, &session_id, &alpn, suite, &r.offer()?, &r.binder_key),
     }
     .map_err(tls)?;
     write_plain_record(stream, CONTENT_HANDSHAKE, &client_hello).map_err(tls)?;
@@ -238,7 +262,7 @@ fn drive(
                 }
             }
             CONTENT_CHANGE_CIPHER_SPEC => {}
-            _ => return Err(MpcError::Refused("the server did not answer with a ServerHello")),
+            t => return Err(no_server_hello(t, &record.payload)),
         }
     };
     let hello_received = Instant::now();
@@ -408,7 +432,7 @@ pub fn decrypt_response(suite: CipherSuite, sats: &[u8], records: &[Vec<u8>]) ->
                     }
                 }
             }
-            CONTENT_ALERT if i + 1 == records.len() => close_notify = content == [1, 0],
+            CONTENT_ALERT if i + 1 == records.len() => close_notify = pqtlsn_wire::check::close_notify(&content),
             CONTENT_ALERT => return Err(MpcError::Malformed("records after an alert")),
             _ => return Err(MpcError::Malformed("response record type")),
         }
@@ -417,4 +441,40 @@ pub fn decrypt_response(suite: CipherSuite, sats: &[u8], records: &[Vec<u8>]) ->
         return Err(MpcError::Malformed("a post-handshake message cut short"));
     }
     Ok(OpenedResponse { plaintext, close_notify })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    /// Audit N28: silence and a clean close end the response; a reset is the session's error, with
+    /// its cause, not a quiet end that would commit what arrived as if it were all.
+    #[test]
+    fn a_reset_is_an_error_and_silence_or_a_close_is_the_end() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = l.local_addr().unwrap();
+        let w = Duration::from_millis(100);
+        let pair = || {
+            let c = TcpStream::connect(at).unwrap();
+            (c, l.accept().unwrap().0)
+        };
+        let (c, s) = pair();
+        assert_eq!(more_within(&c, w, w), Ok(false), "silence");
+        (&s).write_all(b"x").unwrap();
+        assert_eq!(more_within(&c, w, w), Ok(true), "a byte");
+        let (c, s) = pair();
+        drop(s);
+        assert_eq!(more_within(&c, w, w), Ok(false), "a clean close");
+        // The server closes with bytes of ours unread: its kernel resets the connection.
+        let (c, s) = pair();
+        (&c).write_all(&[7; 4096]).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        drop(s);
+        std::thread::sleep(Duration::from_millis(50));
+        // Linux reports the reset at the read (ECONNRESET), macOS already when the wait is set
+        // (EINVAL): either way an I/O error with the system's words.
+        let r = more_within(&c, w, w);
+        assert!(matches!(r, Err(MpcError::Io { kind: ErrorKind::ConnectionReset | ErrorKind::InvalidInput, .. })), "a reset: {r:?}");
+    }
 }

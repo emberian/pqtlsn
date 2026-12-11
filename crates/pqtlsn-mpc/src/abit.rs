@@ -53,6 +53,16 @@ pub struct AuthBits {
     pub keys: Vec<u128>,
 }
 
+/// Shares, MACs and keys authenticate this party's session bits (and the pools of them: the
+/// preprocessed mask pool, the triples, a garbling's masks): wiped wherever they are dropped.
+impl Drop for AuthBits {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.bits);
+        zeroize::Zeroize::zeroize(&mut self.macs);
+        zeroize::Zeroize::zeroize(&mut self.keys);
+    }
+}
+
 impl AuthBits {
     #[must_use]
     pub fn new(n: usize, me: usize) -> Self {

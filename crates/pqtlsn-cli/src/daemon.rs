@@ -306,6 +306,9 @@ pub fn check(cfg: &Config, hooks: &Hooks, files_root: Option<&Path>) -> Result<B
         if i.seed_file.is_some() == i.signer_socket.is_some() {
             return Err(bad("identity: exactly one of seed_file and signer_socket"));
         }
+        if i.signer_uid.is_some() && i.signer_socket.is_none() {
+            return Err(bad("identity: signer_uid is the signer socket's owner, given with signer_socket"));
+        }
     }
     Ok(Built {
         listen: cfg.listen.clone(),
@@ -347,10 +350,13 @@ pub fn run(cfg: &Config, hooks: Hooks) -> Result<(), String> {
             Some(f) => {
                 let file =
                     std::sync::Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(f).map_err(|e| bad(&format!("log {f}: {e}")))?);
+                let path = f.to_string();
                 Arc::new(move |l: &str| {
                     use std::io::Write;
-                    if let Ok(mut w) = file.lock() {
-                        let _ = writeln!(w, "{l}");
+                    // A line the log file did not take goes to standard error, with why.
+                    let written = file.lock().map_err(|_| std::io::Error::other("the log's lock is poisoned")).and_then(|mut w| writeln!(w, "{l}"));
+                    if let Err(e) = written {
+                        eprintln!("log {path}: {e}: {l}");
                     }
                 })
             }
@@ -386,4 +392,20 @@ pub fn run(cfg: &Config, hooks: Hooks) -> Result<(), String> {
         std::thread::Builder::new().name(name.clone()).spawn(move || work(log)).map_err(|e| format!("the {name} thread: {e}"))?;
     }
     pqtlsn_mpc::daemon::run(listener, notary, built.daemon, log).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Audit N24: `signer_uid` names the owner of the signer's socket, so beside a `seed_file`
+    /// (the key in this process) it is refused rather than ignored.
+    #[test]
+    fn a_signer_uid_without_a_signer_socket_is_refused() {
+        let cfg = |identity: &str| -> Config { toml::from_str(&format!("listen = \"127.0.0.1:0\"\n[identity]\n{identity}\n")).unwrap() };
+        let err = |c: &Config| check(c, &Hooks::default(), None).err().unwrap_or_default();
+        assert!(err(&cfg("seed_file = \"/n.seed\"\nsigner_uid = 1000")).contains("signer_uid"));
+        assert!(!err(&cfg("signer_socket = \"/s.sock\"\nsigner_uid = 1000")).contains("signer_uid"));
+        assert!(!err(&cfg("seed_file = \"/n.seed\"")).contains("signer_uid"));
+    }
 }

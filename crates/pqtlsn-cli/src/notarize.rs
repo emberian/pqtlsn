@@ -147,6 +147,23 @@ pub fn parse_https_url(url: &str) -> Result<HttpsUrl, String> {
     Ok(HttpsUrl { host, port, path: path.to_string(), pin: Vec::new() })
 }
 
+/// One `--header` argument: `Name: value`, or `@FILE`, a file holding that one line (curl's
+/// convention; a header name cannot begin with `@`). The file keeps a credential off the command
+/// line, where other users of the machine can read it. A clap value parser, so only command-line
+/// arguments read files: headers that arrive any other way (the bridge's jobs) are taken as given.
+pub fn header_arg(arg: &str) -> Result<String, String> {
+    let Some(path) = arg.strip_prefix('@') else { return Ok(arg.to_string()) };
+    let text = std::fs::read_to_string(path).map_err(|e| format!("--header @{path}: {e}"))?;
+    let line = text.strip_suffix('\n').map_or(text.as_str(), |l| l.strip_suffix('\r').unwrap_or(l));
+    if line.contains(['\r', '\n']) {
+        return Err(format!("--header @{path}: the file holds more than one line (one `Name: value` header per file)"));
+    }
+    if !line.contains(':') {
+        return Err(format!("--header @{path}: the file's line is not `Name: value`"));
+    }
+    Ok(line.to_string())
+}
+
 pub fn parse_headers(raw: &[String]) -> Result<Vec<(String, String)>, String> {
     raw.iter()
         .map(|h| {
@@ -809,6 +826,31 @@ mod tests {
         assert!(text[private[0].clone()].iter().all(|&b| b == 0), "the redacted value is not in the template");
         let unnamed = Request { redact_headers: vec!["Cookie".into()], ..r };
         assert!(unnamed.bytes().is_err(), "a redacted header that is not sent");
+    }
+
+    /// `--header @FILE` is the file's one line, its line ending dropped; the value it carries is
+    /// sent and, redacted, is a hole in the template like a header typed on the command line.
+    #[test]
+    fn a_header_from_a_file_is_its_one_line_and_redacts_like_a_typed_one() {
+        let dir = std::env::temp_dir().join(format!("pqtlsn-header-arg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (one, two, bare) = (dir.join("one"), dir.join("two"), dir.join("bare"));
+        std::fs::write(&one, "Authorization: Bearer s3cr3t-from-file\r\n").unwrap();
+        std::fs::write(&two, "Authorization: Bearer a\nCookie: b\n").unwrap();
+        std::fs::write(&bare, "s3cr3t-from-file\n").unwrap();
+        let h = header_arg(&format!("@{}", one.display())).unwrap();
+        assert_eq!(h, "Authorization: Bearer s3cr3t-from-file");
+        assert_eq!(header_arg("X-Plain: @not-a-file").unwrap(), "X-Plain: @not-a-file", "only a leading @ names a file");
+        assert!(header_arg(&format!("@{}", two.display())).is_err(), "two headers in one file");
+        assert!(header_arg(&format!("@{}", bare.display())).is_err(), "a bare value, not a header line");
+        assert!(header_arg(&format!("@{}", dir.join("absent").display())).is_err());
+        let r =
+            Request { headers: vec![h], redact_headers: vec!["Authorization".into()], ..Request::get("https://api.example.com/v1/models").unwrap() };
+        let (bytes, private) = r.bytes().unwrap();
+        assert_eq!(&bytes[private[0].clone()], b"Bearer s3cr3t-from-file");
+        let (text, _) = pqtlsn_tls::request::decode_template(&r.template().unwrap().0).unwrap();
+        assert!(!text.windows(6).any(|w| w == b"s3cr3t"), "the file's secret is not in the template");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// The resumption engine with the notary in this process is refused before anything is dialed.

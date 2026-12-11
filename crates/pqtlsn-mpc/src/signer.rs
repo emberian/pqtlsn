@@ -325,7 +325,8 @@ pub fn serve_signer(listener: &UnixListener, signer: &Arc<Signer>, allowed_uids:
     Ok(())
 }
 
-/// Response: status `0` and the body, or status `1` and the refusal reason.
+/// Response: status `0` and the body, or status `1` and the refusal reason, in words (UTF-8, as
+/// the error displays): the serving process passes it on ([`MpcError::Signer`]).
 fn handle(signer: &Signer, req: &[u8]) -> Vec<u8> {
     let r = match req.first() {
         Some(&OP_PUBLIC_KEY) if req.len() == 1 => Ok(signer.public_key()),
@@ -341,7 +342,7 @@ fn handle(signer: &Signer, req: &[u8]) -> Vec<u8> {
     };
     match r {
         Ok(body) => [&[0u8][..], &body].concat(),
-        Err(e) => [&[1u8][..], format!("{e:?}").as_bytes()].concat(),
+        Err(e) => [&[1u8][..], e.to_string().as_bytes()].concat(),
     }
 }
 
@@ -358,14 +359,14 @@ impl RemoteSigner {
     pub fn connect(path: &Path, signer_uid: u32) -> Result<Self> {
         let mut r = Self { path: path.to_path_buf(), public_key: Vec::new(), signer_uid };
         r.public_key = r.request(&[OP_PUBLIC_KEY])?;
-        if r.public_key.len() != mldsa::SigningKey::from_seed(&[0; 32]).public_key().len() {
+        if r.public_key.len() != mldsa::PK_LEN {
             return Err(MpcError::Malformed("signer public key"));
         }
         Ok(r)
     }
 
     /// Request `op` (at least [`FIRST_EXTENSION_OP`]) of the signer's extension with `body`: its
-    /// answer, or `Refused` (the signer refused, or holds no extension).
+    /// answer, or [`MpcError::Signer`] (the signer refused, or holds no extension, in its words).
     pub fn extension(&self, op: u8, body: &[u8]) -> Result<Vec<u8>> {
         if op < FIRST_EXTENSION_OP {
             return Err(MpcError::Protocol("an extension opcode is 16 or above"));
@@ -374,17 +375,17 @@ impl RemoteSigner {
     }
 
     fn request(&self, req: &[u8]) -> Result<Vec<u8>> {
-        let io = |_| MpcError::Protocol("signer unreachable");
-        let mut s = UnixStream::connect(&self.path).map_err(io)?;
+        let mut s = UnixStream::connect(&self.path).map_err(MpcError::io("connecting to the signer"))?;
         if peer_uid(&s).is_some_and(|u| u != self.signer_uid) {
             return Err(MpcError::Refused("the signer socket belongs to another user"));
         }
-        s.set_read_timeout(Some(SIGNER_REPLY)).map_err(io)?;
-        write_frame(&mut s, req).map_err(io)?;
-        let resp = read_frame(&mut s).map_err(io)?;
+        s.set_read_timeout(Some(SIGNER_REPLY)).map_err(MpcError::io("the signer socket"))?;
+        write_frame(&mut s, req).map_err(MpcError::io("writing to the signer"))?;
+        let resp = read_frame(&mut s).map_err(MpcError::io("reading the signer's answer"))?;
         match resp.split_first() {
             Some((0, body)) => Ok(body.to_vec()),
-            Some((1, _)) => Err(MpcError::Refused("the signer refused")),
+            // Its reason, as it gave it (bounded: it is a line for a log).
+            Some((1, why)) => Err(MpcError::Signer(String::from_utf8_lossy(&why[..why.len().min(512)]).into_owned())),
             _ => Err(MpcError::Malformed("signer response")),
         }
     }
@@ -489,7 +490,12 @@ mod tests {
         assert!(mldsa::verify(&remote.public_key(), crate::quorum::signed_part(&m1).unwrap(), MLDSA_CONTEXT, &sig));
         remote.sign(&m1, MLDSA_CONTEXT).unwrap();
         let m1b = message(1, &statement("a.test", now, 99));
-        assert_eq!(remote.sign(&m1b, MLDSA_CONTEXT).unwrap_err(), MpcError::Refused("the signer refused"));
+        // Audit N6: the signer's own reason reaches the serving process.
+        assert_eq!(
+            remote.sign(&m1b, MLDSA_CONTEXT).unwrap_err(),
+            MpcError::Signer("refused: a different statement was already signed for this session".into())
+        );
+        assert_eq!(remote.extension(FIRST_EXTENSION_OP, &[]).unwrap_err(), MpcError::Signer("refused: this signer holds no extension".into()));
         assert!(signer.decide(&m1b, MLDSA_CONTEXT).is_err());
         assert!(remote.sign(&message(2, &statement("b.test", now, 6)), MLDSA_CONTEXT).is_err());
         assert!(remote.sign(&message(3, &statement("a.test", now - 3600, 6)), MLDSA_CONTEXT).is_err());

@@ -194,6 +194,18 @@ pub fn response_commitment(sid: &[u8; 32], records: &[Vec<u8>]) -> Option<[u8; 3
     records_commitment(pqtlsn_wire::records::RESPONSE_DOMAIN, sid, records)
 }
 
+/// [`response_commitment`] and each record's [`record_root`], hashing every record once.
+#[must_use]
+pub fn response_commitment_and_roots(sid: &[u8; 32], records: &[Vec<u8>]) -> Option<([u8; 32], Vec<[u8; 32]>)> {
+    let mut roots = Vec::with_capacity(records.len());
+    let c =
+        pqtlsn_wire::records::commitment_and_roots(&Keccak256, pqtlsn_wire::records::RESPONSE_DOMAIN, sid, records.iter().map(Vec::as_slice), |r| {
+            roots.push(r);
+        })
+        .ok()?;
+    Some((c, roots))
+}
+
 /// Under deferred release, the response commitment an application fixes and
 /// [`crate::receipt::Receipt::verify_committed`] compares: `Keccak-256` of the records as the wire
 /// carried them, concatenated (`pqtlsn_wire::records::buffer_commitment`). `None` unless the
@@ -204,19 +216,11 @@ pub fn deferred_response_commitment(records: &[Vec<u8>]) -> Option<[u8; 32]> {
     Some(pqtlsn_wire::records::buffer_commitment(&Keccak256, &records.iter().map(Vec::as_slice).collect::<Vec<_>>()))
 }
 
-/// The root of record `i`'s own tree (its header-and-tag leaf and its chunk leaves): what a proof
-/// about one record's contents starts from. `None` if it is not a protected record.
+/// The root of record `i`'s own tree (`pqtlsn_wire::records::record_root`). `None` if it is not
+/// a protected TLS 1.3 record (`0x17 0x03 0x03`).
 #[must_use]
 pub fn record_root(i: u32, record: &[u8]) -> Option<[u8; 32]> {
-    use pqtlsn_wire::merkle::Frontier;
-    use pqtlsn_wire::records::{chunk_leaf, header_leaf, split, CHUNK, RECORD_DEPTH};
-    let (header, ct, tag) = split(record)?;
-    let mut f = Frontier::<RECORD_DEPTH>::new();
-    let mut ok = f.push(&Keccak256, header_leaf(&Keccak256, i, &header, &tag));
-    for (j, c) in ct.chunks(CHUNK).enumerate() {
-        ok &= f.push(&Keccak256, chunk_leaf(&Keccak256, i, j as u32, c));
-    }
-    ok.then(|| f.root(&Keccak256))
+    pqtlsn_wire::records::record_root(&Keccak256, i, record).ok()
 }
 
 /// Records framed for a relay: each a four-byte big-endian length, then the record.
@@ -1153,6 +1157,14 @@ mod tests {
         let m2 = message_of(&s2, &st2);
         let (pad, salt) = (s2.parties[0].sats_pad.clone().unwrap(), s2.parties[0].pad_salt.unwrap());
         fresh.prover().commit(&m2, &[rec(0, 40)], &pad, &salt).unwrap();
+        // Audit N25: a retry of the same commit succeeds only with the same records; another
+        // response for the same statement is a conflict (the first one stays committed).
+        fresh.prover().commit(&m2, &[rec(0, 40)], &pad, &salt).unwrap();
+        assert_eq!(
+            fresh.prover().commit(&m2, &[rec(0, 41)], &pad, &salt).err(),
+            Some(MpcError::Refused("the context holds this statement's commitment to other records"))
+        );
+        assert_eq!(fresh.entry(&ACCT).unwrap().commitment.unwrap().1, vec![rec(0, 40)]);
         let mut hold = s2.parties[1].hold.take().unwrap();
         hold.committed(&m2).unwrap();
         assert!(hold.release(&other, &[1; 32]).is_err(), "a statement other than the committed one");

@@ -173,13 +173,14 @@ The realistic case, a large request through a notary in another process that hol
 ```
 pqtlsn notary serve --ephemeral --listen 0.0.0.0:47900 --hold-connection   # on the notary's host; prints its pin
 pqtlsn notarize https://api.anthropic.com/v1/messages \
-  --header "x-api-key: $KEY" --redact-header x-api-key \
+  --header @key.header --redact-header x-api-key \
   --header "anthropic-version: 2023-06-01" --header "content-type: application/json" \
   --data prompt.json \
   --notary notary-host:47900 --pin <its pin> --notary-holds-connection
 ```
 
-The prover's whole configuration (engine, request split, the seat holding the
+`key.header` holds the one line `x-api-key: <key>` (`--header @FILE`, read only by this user), so the key is in
+no process's command line. The prover's whole configuration (engine, request split, the seat holding the
 connection, and the rest) crosses the hello, and the notary runs what it reads there or refuses
 with a reason the prover prints (`pqtlsn_mpc::remote::encode_config`).
 

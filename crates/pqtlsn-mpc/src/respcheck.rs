@@ -563,7 +563,7 @@ pub fn commit_rule(records: &[Vec<u8>], verdicts: &[Verdict], require_close_noti
     let mut rule = 0;
     for (i, (rec, v)) in records.iter().zip(verdicts).enumerate() {
         // The inner plaintext is the record less its header and tag.
-        let close_notify = v.last == 21 && rec.len() == 5 + 3 + 16 && v.alert[1] == 0;
+        let close_notify = v.last == 21 && rec.len() == 5 + 3 + 16 && pqtlsn_wire::check::close_notify(&v.alert);
         rule = step(rule, u32::try_from(i).unwrap_or(u32::MAX), v.pass, v.last, close_notify);
         match refusal(rule) {
             0 if rule & CLOSED != 0 => return Ok(i + 1),
@@ -697,6 +697,26 @@ mod tests {
         assert_eq!(commit_rule(&recs[..3], &[ok(22), ok(23), fatal], false), Err(Refusal::Alert(2, 2, 40)));
         // An alert record of another length: Open's alert reader refuses it.
         assert_eq!(commit_rule(&recs[..3], &[ok(22), close, close], false), Err(Refusal::Alert(1, 1, 0)));
+    }
+
+    /// Audit N27: one `close_notify` predicate (`pqtlsn_wire::check::close_notify`): the commit
+    /// rule and the receipt's decryption judge the same authenticated alert alike, whatever its
+    /// level (RFC 8446 section 6: the level is ignored in TLS 1.3), and another description is no
+    /// close in either.
+    #[test]
+    fn the_commit_rule_and_the_decryption_agree_on_close_notify() {
+        use pqtlsn_crypto::tls13::CipherSuite;
+        use pqtlsn_tls::record::RecordKeys;
+        let suite = CipherSuite::ChaCha20Poly1305Sha256;
+        let sats = [9u8; 32];
+        let k = RecordKeys::new(suite, &sats);
+        for (alert, closes) in [([1u8, 0u8], true), ([2, 0], true), ([1, 1], false), ([2, 40], false)] {
+            let data = k.seal(0, 23, b"x").unwrap().encode();
+            let last = k.seal(1, 21, &alert).unwrap().encode();
+            let opened = crate::notarize::decrypt_response(suite, &sats, &[data.clone(), last.clone()]).unwrap();
+            let rule = commit_rule(&[data, last], &[Verdict { pass: true, last: 23, alert: [0, 0] }, Verdict { pass: true, last: 21, alert }], true);
+            assert_eq!((opened.close_notify, rule.is_ok()), (closes, closes), "{alert:?}");
+        }
     }
 
     #[test]

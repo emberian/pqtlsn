@@ -51,6 +51,17 @@ pub enum MpcError {
     Reconstruction(&'static str),
     /// The TLS connection or its bytes failed.
     Tls(String),
+    /// An operating-system I/O failure: what was being done, the error's kind and its words.
+    Io { what: &'static str, kind: std::io::ErrorKind, error: String },
+    /// The notary's signer process refused, in its own words.
+    Signer(String),
+}
+
+impl MpcError {
+    /// The [`MpcError::Io`] of `e` while doing `what`.
+    pub fn io(what: &'static str) -> impl Fn(std::io::Error) -> Self {
+        move |e| Self::Io { what, kind: e.kind(), error: e.to_string() }
+    }
 }
 
 impl core::fmt::Display for MpcError {
@@ -65,6 +76,8 @@ impl core::fmt::Display for MpcError {
             Self::Refused(m) => write!(f, "refused: {m}"),
             Self::Reconstruction(m) => write!(f, "reconstruction failed: {m}"),
             Self::Tls(m) => write!(f, "TLS: {m}"),
+            Self::Io { what, error, .. } => write!(f, "{what}: {error}"),
+            Self::Signer(m) => write!(f, "the signer refused: {m}"),
         }
     }
 }

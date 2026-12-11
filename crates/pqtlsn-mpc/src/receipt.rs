@@ -102,7 +102,7 @@ use crate::error::{MpcError, Result};
 use crate::keyupdate::RequestSplit;
 use crate::notarize::{decrypt_response, Notarized};
 use crate::quorum::{
-    count_valid_signatures, deferred_response_commitment, record_root, request_commitment, response_commitment, sats_commitment, server_key_digest,
+    count_valid_signatures, deferred_response_commitment, request_commitment, response_commitment_and_roots, sats_commitment, server_key_digest,
     Part, SeatSignature, SignedMessage, Statement,
 };
 pub use crate::relay::RequestBinding;
@@ -399,7 +399,9 @@ impl Receipt {
         if request_commitment(&m.sid, &self.request_records) != Some(st.req_commit) {
             return Err(refused("the request records are not the ones the seats committed to"));
         }
-        let response = response_commitment(&m.sid, &self.response_records).ok_or(refused("a response record is not a protected record"))?;
+        // Every record's own root and the stream's commitment, from one pass over the records.
+        let (response, response_roots) =
+            response_commitment_and_roots(&m.sid, &self.response_records).ok_or(refused("a response record is not a protected record"))?;
         let bound = match (&st.part, app_commit) {
             (Part::Shared { release: Commitment::Relayed { resp_commit }, .. } | Part::Resumed { resp_commit, .. }, _)
                 if response != *resp_commit =>
@@ -432,13 +434,7 @@ impl Receipt {
             threshold: m.threshold,
             signers,
             seat_key_digests: self.seat_keys.iter().map(|k| sha3_256(k)).collect(),
-            response_record_digests: self
-                .response_records
-                .iter()
-                .enumerate()
-                .map(|(i, r)| record_root(i as u32, r).map(|d| (i as u64, d)))
-                .collect::<Option<_>>()
-                .ok_or(refused("a response record is not a protected record"))?,
+            response_record_digests: response_roots.into_iter().enumerate().map(|(i, d)| (i as u64, d)).collect(),
             response_commitment: response,
             response_bound: bound,
             http: opened.as_ref().and_then(|o| completeness(&o.plaintext).ok()),
