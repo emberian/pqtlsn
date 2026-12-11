@@ -14,6 +14,13 @@
 //! messages of depth at most `d` has depth `d + 1`, and several messages sent back to back share a
 //! depth. The largest depth is the number of sequential network flights, i.e. the wall-clock cost
 //! in units of one-way latency, independent of how the threads happened to interleave.
+//!
+//! *Where the time goes.* Beside the counters, a process started with `PQTLSN_NET_TRACE=<file>`
+//! appends one line per frame to that file ([`Trace`]): when, which way, to or from whom, its
+//! depth, its bytes, and how long the call was blocked (a receive: waiting for the frame; a send:
+//! in the transport's write, which is the path's bandwidth pushing back). With the peer's file
+//! beside it, a session's wall time splits into flights times latency, bytes over bandwidth, each
+//! side's own work, and waiting on something outside the link (the server, a chain).
 
 use crate::error::{cheat, Check, MpcError, Result};
 use pqtlsn_crypto::aead::{chacha20_poly1305_open, chacha20_poly1305_seal};
@@ -31,12 +38,55 @@ use std::sync::{Arc, Condvar, Mutex};
 use zeroize::Zeroize;
 
 /// Shared traffic counters of a mesh.
-#[derive(Default)]
 pub struct Stats {
     bytes: AtomicU64,
     messages: AtomicU64,
     rounds: AtomicU64,
     wait_ns: AtomicU64,
+    send_ns: AtomicU64,
+    received: AtomicU64,
+    trace: Option<Trace>,
+}
+
+impl Default for Stats {
+    fn default() -> Self {
+        let zero = || AtomicU64::new(0);
+        Self { bytes: zero(), messages: zero(), rounds: zero(), wait_ns: zero(), send_ns: zero(), received: zero(), trace: Trace::from_env() }
+    }
+}
+
+/// The per-frame trace of a process started with `PQTLSN_NET_TRACE=<file>` (measurement only:
+/// times and sizes, nothing of any frame's content). Lines, appended, space separated:
+///
+/// ```text
+/// <unix microseconds> S <to>   <depth> <bytes> <microseconds the write took>
+/// <unix microseconds> R <from> <depth> <bytes> <microseconds waited for it>
+/// <unix microseconds> P <label>            (a phase begins: [`Stats::mark`])
+/// ```
+///
+/// The time is taken when the call returns. A file that cannot be opened, or a write that fails,
+/// leaves the session alone.
+struct Trace(Mutex<std::fs::File>);
+
+impl Trace {
+    fn from_env() -> Option<Self> {
+        if cfg!(all(target_arch = "wasm32", target_os = "unknown")) {
+            return None;
+        }
+        Self::open(std::env::var_os("PQTLSN_NET_TRACE")?.as_ref())
+    }
+
+    fn open(path: &std::path::Path) -> Option<Self> {
+        std::fs::OpenOptions::new().create(true).append(true).open(path).ok().map(|f| Self(Mutex::new(f)))
+    }
+
+    fn line(&self, rest: std::fmt::Arguments<'_>) {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_micros());
+        if let Ok(mut f) = self.0.lock() {
+            // One write per line, so two processes tracing into one file do not interleave.
+            let _ = f.write_all(format!("{now} {rest}\n").as_bytes());
+        }
+    }
 }
 
 /// A point-in-time reading of [`Stats`].
@@ -48,8 +98,13 @@ pub struct Traffic {
     /// Message-dependency depth so far.
     pub rounds: u64,
     /// Time spent blocked in `recv` by the parties sharing these counters (one party per process
-    /// over TCP: its waiting time, so wall minus wait is its own work).
+    /// over TCP: its waiting time, so wall minus wait and [`Traffic::send_ns`] is its own work).
     pub wait_ns: u64,
+    /// Time spent inside sends: over TCP or a host link, in the transport's write, which returns
+    /// only as fast as the path takes the bytes.
+    pub send_ns: u64,
+    /// Payload bytes received.
+    pub received: u64,
 }
 
 impl Traffic {
@@ -61,6 +116,8 @@ impl Traffic {
             messages: self.messages - earlier.messages,
             rounds: self.rounds - earlier.rounds,
             wait_ns: self.wait_ns - earlier.wait_ns,
+            send_ns: self.send_ns - earlier.send_ns,
+            received: self.received - earlier.received,
         }
     }
 }
@@ -73,6 +130,15 @@ impl Stats {
             messages: self.messages.load(Ordering::Relaxed),
             rounds: self.rounds.load(Ordering::Relaxed),
             wait_ns: self.wait_ns.load(Ordering::Relaxed),
+            send_ns: self.send_ns.load(Ordering::Relaxed),
+            received: self.received.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Note in the trace, if this process keeps one, that the phase `label` begins.
+    pub fn mark(&self, label: &str) {
+        if let Some(t) = &self.trace {
+            t.line(format_args!("P {label}"));
         }
     }
 }
@@ -323,7 +389,8 @@ impl Net {
         self.stats.bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
         self.stats.messages.fetch_add(1, Ordering::Relaxed);
         self.stats.rounds.fetch_max(depth, Ordering::Relaxed);
-        match self.tx[to].as_mut().ok_or(MpcError::PeerAborted)? {
+        let (started, sent) = (Instant::now(), data.len());
+        let r = match self.tx[to].as_mut().ok_or(MpcError::PeerAborted)? {
             Tx::Local(tx) => tx.send(Frame { depth, data }).map_err(|_| MpcError::PeerAborted),
             Tx::Tcp(s) => {
                 let len = u32::try_from(data.len()).map_err(|_| MpcError::Malformed("frame too long"))?;
@@ -340,7 +407,13 @@ impl Net {
                 frame.extend_from_slice(&data);
                 lock_link(l).send(&frame).map_err(|_| MpcError::PeerAborted)
             }
+        };
+        let took = started.elapsed();
+        self.stats.send_ns.fetch_add(took.as_nanos() as u64, Ordering::Relaxed);
+        if let Some(t) = &self.stats.trace {
+            t.line(format_args!("S {to} {depth} {sent} {}", took.as_micros()));
         }
+        r
     }
 
     fn recv_from(&mut self, from: usize) -> Result<Vec<u8>> {
@@ -378,7 +451,12 @@ impl Net {
                 return Err(MpcError::Protocol("a peer was silent past the idle limit"));
             }
         };
-        self.stats.wait_ns.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        let waited = started.elapsed();
+        self.stats.wait_ns.fetch_add(waited.as_nanos() as u64, Ordering::Relaxed);
+        self.stats.received.fetch_add(frame.data.len() as u64, Ordering::Relaxed);
+        if let Some(t) = &self.stats.trace {
+            t.line(format_args!("R {from} {} {} {}", frame.depth, frame.data.len(), waited.as_micros()));
+        }
         self.moved += frame.data.len() as u64;
         self.clock = self.clock.max(frame.depth);
         match &mut self.sealed[from] {
@@ -518,8 +596,12 @@ impl Net {
 /// A fully connected in-process mesh of `n` endpoints sharing one set of counters.
 #[must_use]
 pub fn local_mesh(n: usize) -> (Vec<Net>, Arc<Stats>) {
-    assert!((2..=255).contains(&n));
     let stats = Arc::new(Stats::default());
+    (mesh_counted_by(n, &stats), stats)
+}
+
+fn mesh_counted_by(n: usize, stats: &Arc<Stats>) -> Vec<Net> {
+    assert!((2..=255).contains(&n));
     let abort = Arc::new(AtomicBool::new(false));
     let mut txs: Vec<Vec<Option<Tx>>> = (0..n).map(|_| (0..n).map(|_| None).collect()).collect();
     let mut rxs: Vec<Vec<Option<Rx>>> = (0..n).map(|_| (0..n).map(|_| None).collect()).collect();
@@ -532,8 +614,7 @@ pub fn local_mesh(n: usize) -> (Vec<Net>, Arc<Stats>) {
             }
         }
     }
-    let nets = txs
-        .into_iter()
+    txs.into_iter()
         .zip(rxs)
         .enumerate()
         .map(|(me, (tx, rx))| Net {
@@ -550,8 +631,7 @@ pub fn local_mesh(n: usize) -> (Vec<Net>, Arc<Stats>) {
             moved: 0,
             idle: None,
         })
-        .collect();
-    (nets, stats)
+        .collect()
 }
 
 /// Largest frame a TCP link accepts (a garbled-table chunk is 512 kB).
@@ -761,6 +841,44 @@ mod tests {
         assert_eq!(got, (0..10).collect::<Vec<u8>>());
         drop(peer);
         reader.join().unwrap();
+    }
+
+    /// The trace of `PQTLSN_NET_TRACE`: a line per frame sent and received (direction, peer,
+    /// depth, bytes, microseconds blocked) and per phase mark, in the order they happened, and the
+    /// counters beside it: bytes received, and time inside sends and receives.
+    #[test]
+    fn the_trace_has_a_line_per_frame_and_mark() {
+        let path = std::env::temp_dir().join(format!("pqtlsn-net-trace-{}-{:x}", std::process::id(), Prg::from_os().below(u64::MAX)));
+        let stats = Arc::new(Stats { trace: Trace::open(&path), ..Stats::default() });
+        let mut nets = mesh_counted_by(2, &stats);
+        let mut b = nets.pop().unwrap();
+        let mut a = nets.pop().unwrap();
+        stats.mark("one");
+        a.send(1, vec![7; 300]).unwrap();
+        let waiter = std::thread::spawn(move || {
+            assert_eq!(b.recv(0).unwrap().len(), 300);
+            // Waits for the answer's request: about 60 ms.
+            assert_eq!(b.recv(0).unwrap(), vec![1]);
+            b.send(0, vec![2, 2]).unwrap();
+        });
+        std::thread::sleep(Duration::from_millis(60));
+        stats.mark("two");
+        a.send(1, vec![1]).unwrap();
+        assert_eq!(a.recv(1).unwrap(), vec![2, 2]);
+        waiter.join().unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let lines: Vec<Vec<&str>> = text.lines().map(|l| l.split(' ').collect()).collect();
+        let times: Vec<u128> = lines.iter().map(|l| l[0].parse().unwrap()).collect();
+        assert!(times.windows(2).all(|w| w[0] <= w[1]) && times[0] > 1_600_000_000_000_000, "unix microseconds, in order: {text}");
+        let shape: Vec<String> = lines.iter().map(|l| l[1..l.len().min(5)].join(" ")).collect();
+        assert_eq!(shape, ["P one", "S 1 1 300", "R 0 1 300", "P two", "S 1 1 1", "R 0 1 1", "S 0 2 2", "R 1 2 2"], "{text}");
+        // The second receive of party 1 waited for the send that came 60 ms later.
+        let waited: u64 = lines[5][5].parse().unwrap();
+        assert!((40_000..5_000_000).contains(&waited), "{text}");
+        let t = stats.snapshot();
+        assert_eq!((t.bytes, t.received, t.messages), (303, 303, 3));
+        assert!(t.wait_ns >= 40_000_000 && t.send_ns < t.wait_ns, "{t:?}");
     }
 
     #[test]

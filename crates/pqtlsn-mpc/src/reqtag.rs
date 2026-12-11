@@ -512,8 +512,9 @@ mod tests {
     }
 
     /// What a session does with the check (`checked_tag`, which `mpc_record` calls): the honest tag
-    /// when it passes; when a party deviated, every party aborts with `Check::Mac` and holds no tag,
-    /// so no request record is sent.
+    /// when it passes; when a party deviated, some party aborts with `Check::Mac` and every party
+    /// holds no tag, so no request record is sent. A party still waiting for a message when another
+    /// has aborted sees `PeerAborted` (`run_all` closes the mesh at the first error).
     #[test]
     fn a_failed_check_aborts_every_party_with_no_tag() {
         for (n, asym) in [(2, false), (2, true), (3, false)] {
@@ -524,8 +525,10 @@ mod tests {
             }
             let dev = Deviation { who: n - 1, skew: vec![], local_blocks: None, acc_offset: Some(Fe1305::ONE) };
             let (out, _) = run_as(n, asym, key, &ct, r, &dev, true);
-            for o in out {
-                assert!(matches!(o, Err(MpcError::Cheat { check: Check::Mac, .. })), "n={n} asymmetric={asym}: {o:?}");
+            let mac = |o: &Result<Outcome>| matches!(o, Err(MpcError::Cheat { check: Check::Mac, .. }));
+            assert!(out.iter().any(mac), "n={n} asymmetric={asym}: {out:?}");
+            for o in &out {
+                assert!(mac(o) || matches!(o, Err(MpcError::PeerAborted)), "n={n} asymmetric={asym}: {o:?}");
             }
         }
     }

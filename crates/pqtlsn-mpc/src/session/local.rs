@@ -106,6 +106,7 @@ impl Session {
     ) -> Result<Vec<T>> {
         let before = self.stats.snapshot();
         let start = Instant::now();
+        self.stats.mark(name);
         if self.remote {
             // Every seat runs the phase the prover names (one remote seat, or a quorum's mesh).
             for seat in 1..self.cfg.mode.parties() {
@@ -168,7 +169,9 @@ impl Session {
         (self.parties[0].party.pre.pool.len(), self.parties[0].party.pre.triples[0].len())
     }
 
-    /// A table of the phases run so far: wall-clock milliseconds, bytes, rounds.
+    /// A table of the phases run so far: wall-clock milliseconds, bytes sent, rounds, and of the
+    /// wall time how much was spent waiting in receives and inside sends (the rest is this
+    /// process's own work, and under a remote notary whatever it waited for outside the link).
     #[must_use]
     pub fn report(&self) -> String {
         let mut s = format!(
@@ -182,17 +185,28 @@ impl Session {
             self.cfg.key_exchange,
             self.cfg.seal_links
         );
-        s.push_str("  phase               wall ms        bytes   rounds\n");
+        s.push_str("  phase               wall ms        bytes   rounds   waiting ms   sending ms\n");
+        let ms = |ns: u64| ns as f64 / 1e6;
         for p in &self.phases {
-            s.push_str(&format!("  {:<16} {:>10.1} {:>12} {:>8}\n", p.name, p.wall.as_secs_f64() * 1e3, p.traffic.bytes, p.traffic.rounds));
+            s.push_str(&format!(
+                "  {:<16} {:>10.1} {:>12} {:>8} {:>12.1} {:>12.1}\n",
+                p.name,
+                p.wall.as_secs_f64() * 1e3,
+                p.traffic.bytes,
+                p.traffic.rounds,
+                ms(p.traffic.wait_ns),
+                ms(p.traffic.send_ns)
+            ));
         }
         let online: Vec<&Phase> = self.phases.iter().filter(|p| !matches!(p.name, "links" | "base-ot" | "preprocessing")).collect();
         s.push_str(&format!(
-            "  {:<16} {:>10.1} {:>12} {:>8}\n",
+            "  {:<16} {:>10.1} {:>12} {:>8} {:>12.1} {:>12.1}\n",
             "online total",
             online.iter().map(|p| p.wall.as_secs_f64() * 1e3).sum::<f64>(),
             online.iter().map(|p| p.traffic.bytes).sum::<u64>(),
-            online.iter().map(|p| p.traffic.rounds).sum::<u64>()
+            online.iter().map(|p| p.traffic.rounds).sum::<u64>(),
+            online.iter().map(|p| ms(p.traffic.wait_ns)).sum::<f64>(),
+            online.iter().map(|p| ms(p.traffic.send_ns)).sum::<f64>()
         ));
         let pre = &self.parties[0].party.pre;
         let prep: u64 = self.phases.iter().filter(|p| p.name == "preprocessing").map(|p| p.traffic.bytes).sum();

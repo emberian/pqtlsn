@@ -1555,13 +1555,14 @@ fn notary_serve(
         let mut online = (0f64, 0u64, 0f64);
         let r = serve_notary(stream, &notary, |p| {
             eprintln!(
-                "  {:<18} {:>9.1} ms {:>11} B sent {:>4} rounds, waiting {:>8.1} ms, working {:>8.1} ms",
+                "  {:<18} {:>9.1} ms {:>11} B sent {:>4} rounds, waiting {:>8.1} ms, sending {:>8.1} ms, working {:>8.1} ms",
                 p.name,
                 p.wall.as_secs_f64() * 1e3,
                 p.traffic.bytes,
                 p.traffic.rounds,
                 p.traffic.wait_ns as f64 / 1e6,
-                p.wall.as_secs_f64() * 1e3 - p.traffic.wait_ns as f64 / 1e6
+                p.traffic.send_ns as f64 / 1e6,
+                p.wall.as_secs_f64() * 1e3 - (p.traffic.wait_ns + p.traffic.send_ns) as f64 / 1e6
             );
             if !matches!(p.name, "links" | "base-ot" | "preprocessing") {
                 online.0 += p.wall.as_secs_f64() * 1e3;

@@ -226,7 +226,8 @@ pub struct DaemonConfig {
 /// there is none; a failed accept (a descriptor limit, say) waits before the next, and a thread
 /// the system refuses closes its connection. Every event is one [`log_line`] passed to `log`:
 /// `accept`, `refused` (with why), `accept_error`, `phase` (per phase: wall ms, bytes and rounds
-/// this notary sent, admitted sessions and bytes), `end` (with `signed` or the error).
+/// this notary sent, bytes it received, the ms it waited in receives and spent inside sends,
+/// admitted sessions and bytes), `end` (with `signed` or the error).
 pub fn run(
     listener: std::net::TcpListener,
     notary: Arc<crate::remote::NotaryConfig>,
@@ -273,6 +274,9 @@ pub fn run(
                             ("ms", (p.wall.as_millis() as u64).into()),
                             ("sent", p.traffic.bytes.into()),
                             ("rounds", p.traffic.rounds.into()),
+                            ("received", p.traffic.received.into()),
+                            ("wait_ms", (p.traffic.wait_ns / 1_000_000).into()),
+                            ("send_ms", (p.traffic.send_ns / 1_000_000).into()),
                             ("sessions", sessions.into()),
                             ("admitted_mb", (bytes >> 20).into()),
                         ],

@@ -1144,6 +1144,7 @@ pub(crate) fn seat_loop(
         }
         let before = stats.snapshot();
         let start = Instant::now();
+        stats.mark(name);
         let r = match name {
             "links" => sp.link().map(|()| linked = true),
             "base-ot" => sp.setup_ot().map(|()| setup = true),
