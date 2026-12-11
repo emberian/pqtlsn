@@ -23,8 +23,12 @@
 //! `h2G_eval` .. `a2G_eval`, and `schedule_rfc8446`: on the digests every party computes from the
 //! opened `IV1` (`inner_from_iv`), H2, Ms, A1 and A2 chained by value from H1's outputs are
 //! RFC 8446 §7.1 and §7.3, flags clear. H1 is `KeySchedule.h1_eval` (it opens `IV1(HS)` and keeps
-//! `IV2(HS)`); which output slice feeds which stage is the Rust here, checked by
-//! `tests::the_five_stages_compute_rfc_8446`.
+//! `IV2(HS)`). `PqTlsn.Circuit.KeyScheduleWired.schedule_wired` chains all five by their wiring:
+//! from H1's program on the rounded shares, each stage runs on the input built from the previous
+//! stage's outputs with the slices taken below and in `session/party.rs` (`out[..512] ++
+//! out[768..1024]`, `kept()[256..512]`, `state_from_bits`, ...), and every opened value, the client
+//! keys and every flag are RFC 8446's. `tests::the_five_stages_compute_rfc_8446` checks the same
+//! slices against the instantiated circuits.
 //!
 //! # The flag is load-bearing
 //!

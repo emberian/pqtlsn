@@ -11,4 +11,5 @@ import PqTlsnGames.KeySchedule
 import PqTlsnGames.Hybrid
 import PqTlsnGames.KeyScheduleOpen
 import PqTlsnGames.MasterSecret
+import PqTlsnGames.HybridX25519
 import PqTlsnGames.Axioms
