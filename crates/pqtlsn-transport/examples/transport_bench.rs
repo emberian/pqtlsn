@@ -450,7 +450,7 @@ fn wss_echo(bind: SocketAddr) {
         ticket: BENCH_TICKET,
     })
     .unwrap();
-    println!("WSS wss://{}{} {}", l.local_addr(), pqtlsn_transport::wt::path(&BENCH_TICKET), base64(&spki));
+    println!("WSS wss://{}{} {}", l.local_addr(), pqtlsn_transport::wt::path(&BENCH_TICKET), pqtlsn_crypto::base64(&spki));
     println!("REG -");
     std::thread::spawn(|| {
         let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
@@ -469,16 +469,4 @@ fn wss_echo(bind: SocketAddr) {
             }
         });
     }
-}
-
-fn base64(b: &[u8]) -> String {
-    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut s = String::new();
-    for c in b.chunks(3) {
-        let n = (u32::from(c[0]) << 16) | (u32::from(*c.get(1).unwrap_or(&0)) << 8) | u32::from(*c.get(2).unwrap_or(&0));
-        for i in 0..4 {
-            s.push(if i <= c.len() { A[((n >> (18 - 6 * i)) & 63) as usize] as char } else { '=' });
-        }
-    }
-    s
 }

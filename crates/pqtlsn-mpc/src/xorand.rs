@@ -641,8 +641,8 @@ pub enum Program {
     /// `CATS_0 ‖ SATS_0 ‖ key(16) ‖ iv(12) ‖ commitment`. Theorem
     /// `PqTlsn.Circuit.AppStage.appStage_eval` at `kl = 16`.
     AppStageSha256K16,
-    /// From `SATS_0` (32 bytes): `Keccak-256("pqtlsn/sats" ‖ SATS_0)` (`0x01` padding, as
-    /// `sol_keccak256` computes it; [`crate::quorum::sats_commitment`]), for the resumption engine,
+    /// From `SATS_0` (32 bytes): `Keccak-256("pqtlsn/sats" ‖ SATS_0)` (`0x01` padding;
+    /// [`crate::quorum::sats_commitment`]), for the resumption engine,
     /// whose application stage is composed in [`crate::resumption`]. Theorem
     /// `PqTlsn.Circuit.AppStage.satsCommit_eval`.
     SatsCommitKeccak256,
@@ -674,6 +674,12 @@ pub enum Program {
     PadCommitH32,
     /// As [`Program::PadCommitH32`] with a 48-byte pad.
     PadCommitH48,
+    /// Whether two SHA-256 transcript hashes differ: inputs `X ‖ Y` (32 bytes each); one output,
+    /// set exactly when `X ≠ Y` (the OR of `X ⊕ Y`, 255 AND gates). Theorem
+    /// `PqTlsn.Circuit.Agree.differ_eval`.
+    TranscriptDifferH32,
+    /// As [`Program::TranscriptDifferH32`] for SHA-384 (48 bytes each, 383 AND gates).
+    TranscriptDifferH48,
     /// The request record's Poly1305 tag for `n` computing parties (`crate::reqtag`), released only
     /// when the ladder checks: inputs `r` (0, 130 bits), `s` (130, 128), `λ1` (258), `λ2` (388),
     /// then party `i`'s block at `518 + (650 + 130 n) i`: `A_i, B_i, C_i, Δ_i, K_i` and its MAC
@@ -691,7 +697,7 @@ pub enum Program {
 }
 
 impl Program {
-    pub const ALL: [Self; 36] = [
+    pub const ALL: [Self; 38] = [
         Self::HandshakeN2K6,
         Self::HandshakeN3K6,
         Self::HandshakeN4K7,
@@ -724,6 +730,8 @@ impl Program {
         Self::ReleaseMaskedH48,
         Self::PadCommitH32,
         Self::PadCommitH48,
+        Self::TranscriptDifferH32,
+        Self::TranscriptDifferH48,
         Self::ReqTagN2,
         Self::ReqTagN3,
         Self::ReqTagN4,
@@ -814,6 +822,8 @@ impl Program {
             Self::ReleaseMaskedH48 => "release_masked_h48",
             Self::PadCommitH32 => "pad_commit_h32",
             Self::PadCommitH48 => "pad_commit_h48",
+            Self::TranscriptDifferH32 => "transcript_differ_h32",
+            Self::TranscriptDifferH48 => "transcript_differ_h48",
             Self::ReqTagN2 => "req_tag_n2",
             Self::ReqTagN3 => "req_tag_n3",
             Self::ReqTagN4 => "req_tag_n4",
@@ -856,6 +866,8 @@ impl Program {
             Self::ReleaseMaskedH48 => include_str!("../artifacts/release_masked_h48.prog"),
             Self::PadCommitH32 => include_str!("../artifacts/pad_commit_h32.prog"),
             Self::PadCommitH48 => include_str!("../artifacts/pad_commit_h48.prog"),
+            Self::TranscriptDifferH32 => include_str!("../artifacts/transcript_differ_h32.prog"),
+            Self::TranscriptDifferH48 => include_str!("../artifacts/transcript_differ_h48.prog"),
             Self::ReqTagN2 => include_str!("../artifacts/req_tag_n2.prog"),
             Self::ReqTagN3 => include_str!("../artifacts/req_tag_n3.prog"),
             Self::ReqTagN4 => include_str!("../artifacts/req_tag_n4.prog"),

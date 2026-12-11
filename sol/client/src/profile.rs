@@ -58,7 +58,7 @@ impl ClusterName {
 /// The commitment a profile reads and sends at: one level, so a command never reads at one level
 /// what it sent at another (the survey's J2: "not a request account" for an account sent at
 /// `confirmed` and read at `finalized`). Not the seat's: a seat reads only at `finalized`
-/// ([`pqtlsn_sol_seat::chain::ChainView`]), and a prover waits for its claim to be finalized before
+/// ([`pqtlsn_sol_seat::chain::ChainView`]), and a prover waits for its request to be finalized before
 /// it reaches the seat.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
@@ -135,18 +135,19 @@ pub struct Seat {
     /// The least seat fee (DREGG base units) this seat works for.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub min_fee: u64,
+    /// The least seat fee for a request under the response check, which costs the seat the check's
+    /// share of the computation; the greater of it and `min_fee` applies there.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub min_fee_checked: u64,
     /// The notary daemon's configuration for `seat run` (the same type `pqtlsn notary serve
     /// --config` reads).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub serve: Option<pqtlsn_cli::daemon::Config>,
     /// Serve chain-ordered sessions only to these provers: the SHA3-256 (hex) of a prover's
-    /// ML-DSA-87 key (the pin `prover run` prints) to the Solana address (base58) it claims
-    /// requests with. Absent: any prover, for a request its own submitter signs for.
+    /// ML-DSA-87 key (the pin `prover run` prints) to the Solana address (base58) it commits
+    /// with. Absent: any prover, for a request its own submitter signs for.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub prover_accounts: BTreeMap<String, String>,
-    /// How long a session waits for its request's commitment, and posts its release (seconds).
-    #[serde(default = "default_chain_timeout_s", skip_serializing_if = "is_default_chain_timeout_s")]
-    pub chain_timeout_s: u64,
     /// The seat in an Intel TDX trust domain: what the image pins of it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attested: Option<Attested>,
@@ -162,9 +163,9 @@ impl Default for Seat {
             relay_wait_s: default_relay_wait_s(),
             keys: None,
             min_fee: 0,
+            min_fee_checked: 0,
             serve: None,
             prover_accounts: BTreeMap::new(),
-            chain_timeout_s: default_chain_timeout_s(),
             attested: None,
         }
     }
@@ -177,15 +178,6 @@ const fn default_relay_wait_s() -> u64 {
 #[allow(clippy::trivially_copy_pass_by_ref)]
 fn is_default_relay_wait_s(v: &u64) -> bool {
     *v == default_relay_wait_s()
-}
-
-const fn default_chain_timeout_s() -> u64 {
-    300
-}
-
-#[allow(clippy::trivially_copy_pass_by_ref)]
-fn is_default_chain_timeout_s(v: &u64) -> bool {
-    *v == default_chain_timeout_s()
 }
 
 /// A seat in an Intel TDX trust domain (`pqtlsn_sol_client::attested_seat`): at boot it makes its
@@ -247,11 +239,15 @@ fn is_zero(v: &u64) -> bool {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Prover {
-    /// The least prover fee (DREGG base units) it claims for.
+    /// The least prover fee (DREGG base units) it answers for.
     #[serde(default)]
     pub min_fee: u64,
-    /// The largest bond (DREGG base units) it posts at a claim.
+    /// The least prover fee for a request under the response check (the check's share of the
+    /// session is the prover's too); the greater of it and `min_fee` applies there.
     #[serde(default)]
+    pub min_fee_checked: u64,
+    /// The largest bond (DREGG base units) it posts with a commitment.
+    #[serde(default = "default_max_bond")]
     pub max_bond: u64,
     /// Server names it answers for; absent: any the seats serve.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -267,8 +263,15 @@ pub struct Prover {
 
 impl Default for Prover {
     fn default() -> Self {
-        Self { min_fee: 0, max_bond: 0, servers: None, seats: Vec::new(), poll_s: default_poll_s() }
+        Self { min_fee: 0, min_fee_checked: 0, max_bond: default_max_bond(), servers: None, seats: Vec::new(), poll_s: default_poll_s() }
     }
+}
+
+/// The default `max_bond`: five default seat fees (1,500 DREGG), the bond (a seat fee and its 5%
+/// builders' share) of any request whose seat fee is up to 1,428 DREGG, so the stock daemon serves
+/// checked requests; an honest prover's bond comes back on every outcome but FAULTED.
+const fn default_max_bond() -> u64 {
+    5 * crate::answer::SEAT_FEE
 }
 
 fn default_poll_s() -> u64 {
@@ -324,7 +327,7 @@ pub struct Profile {
     pub acknowledge_mainnet: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub seats: BTreeMap<String, Seat>,
-    /// Prover keys by name (base58), for a request only one prover may claim.
+    /// Prover keys by name (base58), for a request only one prover may commit.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub provers: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

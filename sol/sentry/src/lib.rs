@@ -2,8 +2,10 @@
 //!
 //! It keeps, per (crate, version), what the registry itself said in **readings**: FULFILLED
 //! sol-pqtlsn joint requests whose response the chain decrypted and whose
-//! values ([`queries`]) it extracted, made under a server key and by a seat the sentry's creator
-//! listed. The source is a parameter of the sentry ([`SOURCE_CRATES_IO`] is the one built: the
+//! values ([`queries`]) it extracted, made under a server key the sentry's admin pinned, by a seat
+//! and a prover its terms accept (`pqtlsn_sol_wire::accept`): a seat listed by address, or any
+//! attested seat whose record names a listed measurement meeting the terms' floors; a prover listed,
+//! or anyone if none is. The source is a parameter of the sentry ([`SOURCE_CRATES_IO`] is the one built: the
 //! per-version document `GET /api/v1/crates/<crate>/<version>`). Two readings that cannot both be
 //! true raise an **alarm**, permissionlessly, with both readings copied into the account:
 //! * [`ALARM_CHANGED`]: one version, one publication time, two checksums. The registry never
@@ -21,22 +23,32 @@
 //!
 //! Instructions (`tag u8` first):
 //! * 0 `Init {source u8, name_len u8, name, max_age_s u32, n_keys u8,
-//!   n_keys x spki_sha256 (32), n_seats u8, n_seats x seat (32)}` `[creator s w, sentry w, system]`:
-//!   the sentry `["sentry", creator]`, the creator its admin, `name` the server;
-//! * 1 `SetTerms {max_age_s u32, n_keys u8, keys, n_seats u8, seats}` `[admin s, sentry w]`: the
-//!   source and the server name never change;
+//!   n_keys x spki_sha256 (32), accept}` `[creator s w, sentry w, system]`: the sentry
+//!   `["sentry", creator]`, the creator its admin, `name` the server; `accept` the seats,
+//!   measurements, floors and provers in `pqtlsn_sol_wire::accept`'s wire form;
+//! * 1 `SetTerms {max_age_s u32, n_keys u8, keys, accept}` `[admin s, sentry w]`: the source and
+//!   the server name never change. Removing a measurement or raising a floor refuses new readings
+//!   from those seats; what was recorded stays;
 //! * 2 `Track {crate_len u8, crate, version_len u8, version}` `[payer s w, sentry, artifact w,
 //!   system]`, anyone: the artifact `["artifact", sentry, Keccak(crate 0 version)]`;
-//! * 3 `Record {}` `[caller s, sentry, artifact w, request]` and optionally `[payer s w,
-//!   seat_reading w, system]`, anyone: a fresh reading ([`layout::sentry::MAX_AGE`]), compared with
-//!   the first one the artifact holds; with the optional accounts, the seat's reading
-//!   `["reading", artifact, seat]` ([`layout::seat_reading`]) is created, the payer paying, if this
-//!   is the first reading that seat gave (later ones leave it as it is);
-//! * 4 `Contradict {}` `[caller s, sentry, artifact w, request_a, request_b]`, anyone: any two
-//!   readings, of any age, that contradict each other.
+//! * 3 `Record {}` `[caller s, sentry, artifact w, request, seat_record]` and optionally `[payer s
+//!   w, seat_reading w, system]`, anyone: a fresh reading ([`layout::sentry::MAX_AGE`]), compared
+//!   with the first one the artifact holds. `seat_record` is the base program's attestation account
+//!   of the request's seat (`["attest", seat]`; it need not exist): an attested seat's appraisal is
+//!   read from it and kept with the reading. With the optional accounts, the seat's reading
+//!   `["reading", artifact, seat]` ([`layout::seat_reading`]) is created, the payer paying its rent,
+//!   if that seat has none (a later one leaves it as it is);
+//! * 4 `Contradict {}` `[caller s, sentry, artifact w, request_a, request_b, seat_record_a,
+//!   seat_record_b]`, anyone: any two readings, of any age, that contradict each other;
+//! * 5 `CloseReading {}` `[payer s w, seat_reading w]`: the payer of a seat's reading takes its
+//!   rent back. A TD seat is a new address at every boot, so seat readings are per seat and never
+//!   reused; whoever paid for one closes it once nothing it serves still wants it (a lockfile
+//!   attestation keeps the seats it counted, not their readings). A seat with no reading may be
+//!   recorded again.
 #![cfg_attr(target_os = "solana", no_std)]
 
 use pqtlsn_sol_extract::{Query, Seg, TYPE_BOOL, TYPE_STRING};
+use pqtlsn_sol_wire::accept::{Accept, Appraisal, Refusal};
 use pqtlsn_sol_wire::account;
 use pqtlsn_wire::Keccak;
 
@@ -44,7 +56,7 @@ use pqtlsn_wire::Keccak;
 pub mod layout {
     /// The sentry: what it reads and whom it trusts.
     pub mod sentry {
-        pub const MAGIC: [u8; 8] = *b"PQRSNTR2";
+        pub const MAGIC: [u8; 8] = *b"PQRSNTR3";
         pub const ADMIN: usize = 8; // 32
         /// A reading's `Date` at most this many seconds before the chain clock at `Record`.
         pub const MAX_AGE: usize = 40; // u32
@@ -54,23 +66,37 @@ pub mod layout {
         pub const N_KEYS: usize = 46; // u8
         pub const N_SEATS: usize = 47; // u8
         pub const NAME_LEN: usize = 48; // u8
+        pub const N_MEASUREMENTS: usize = 49; // u8
+        pub const N_PROVERS: usize = 50; // u8
+        /// The floors (`pqtlsn_sol_wire::accept::Floors`) an attested seat's appraisal must meet:
+        /// the highest TCB status, the lowest evaluation number, the earliest TCB date.
+        pub const MAX_STATUS: usize = 51; // u8
+        pub const MIN_TCB_EVAL: usize = 52; // u32
+        pub const MIN_TCB_DATE: usize = 56; // i64
         /// `pqtlsn_wire::digest::server_id(name, key)` of each pinned key, computed at `Init`
         /// and `SetTerms`.
-        pub const SERVER_IDS: usize = 56; // MAX_KEYS x 32
+        pub const SERVER_IDS: usize = 64; // MAX_KEYS x 32
         /// The pinned keys themselves (SHA-256 of the SubjectPublicKeyInfo), for readers.
         pub const SPKIS: usize = SERVER_IDS + 32 * MAX_KEYS;
-        pub const SEATS: usize = SPKIS + 32 * MAX_KEYS; // MAX_SEATS x 32
-        pub const NAME: usize = SEATS + 32 * MAX_SEATS; // MAX_NAME
+        /// Seats accepted by address.
+        pub const SEATS: usize = SPKIS + 32 * MAX_KEYS; // MAX_LISTED x 32
+        /// Measurements an attested seat is accepted by.
+        pub const MEASUREMENTS: usize = SEATS + 32 * MAX_LISTED; // MAX_LISTED x 32
+        /// Provers (submitters) accepted; none listed: anyone.
+        pub const PROVERS: usize = MEASUREMENTS + 32 * MAX_LISTED; // MAX_LISTED x 32
+        pub const NAME: usize = PROVERS + 32 * MAX_LISTED; // MAX_NAME
         pub const LEN: usize = NAME + MAX_NAME;
         pub const MAX_KEYS: usize = 8;
-        pub const MAX_SEATS: usize = 8;
+        /// `pqtlsn_sol_wire::accept::MAX_LISTED`: the most entries over the seats, measurements
+        /// and provers together.
+        pub const MAX_LISTED: usize = pqtlsn_sol_wire::accept::MAX_LISTED;
         pub const MAX_NAME: usize = 64;
         pub const SEED: &[u8] = b"sentry";
     }
 
     /// One (crate, version) and what was read of it.
     pub mod artifact {
-        pub const MAGIC: [u8; 8] = *b"PQRSART1";
+        pub const MAGIC: [u8; 8] = *b"PQRSART2";
         pub const SENTRY: usize = 8; // 32
         /// `pqtlsn_wire::digest::template_digest` of [`crate::encoded_template`], computed at
         /// `Track`.
@@ -107,9 +133,10 @@ pub mod layout {
     }
 
     /// The first reading one seat gave of one artifact, and who asked for it: what a dependency
-    /// attestation (`sol/lockfile`) counts and whom it pays. Never changed once written.
+    /// attestation (`sol/lockfile`) counts and whom it pays. Never changed while it exists; its
+    /// payer may close it (`CloseReading`).
     pub mod seat_reading {
-        pub const MAGIC: [u8; 8] = *b"PQRSSRD1";
+        pub const MAGIC: [u8; 8] = *b"PQRSSRD2";
         pub const SENTRY: usize = 8; // 32
         pub const ARTIFACT: usize = 40; // 32
         /// [`crate::artifact_key`] of its (crate, version).
@@ -119,8 +146,10 @@ pub mod layout {
         pub const SLOT: usize = 112; // u64
         /// The requester of the sol-pqtlsn request the reading came from.
         pub const REQUESTER: usize = 120; // 32
+        /// Who paid its rent, and may close it.
+        pub const PAYER: usize = 152; // 32
         /// The reading ([`crate::Reading`]; its `seat` is the seat of the address).
-        pub const READING: usize = 152;
+        pub const READING: usize = 184;
         pub const LEN: usize = READING + crate::Reading::LEN;
         pub const SEED: &[u8] = b"reading";
     }
@@ -163,6 +192,25 @@ pub mod refuse {
     pub const NO_CONTRADICTION: u32 = 14;
     /// A malformed instruction or term (a name, a list too long, an unknown source).
     pub const TERMS: u32 = 15;
+    /// An attested seat whose measurement the terms do not list.
+    pub const MEASUREMENT: u32 = 16;
+    /// An attested seat of a listed measurement, appraised below the terms' floors.
+    pub const FLOOR: u32 = 17;
+    /// The request's submitter is not a prover the terms list.
+    pub const PROVER: u32 = 18;
+    /// `CloseReading` by another than the reading's payer.
+    pub const NOT_PAYER: u32 = 19;
+}
+
+/// The refusal code of an [`Accept`] refusal.
+#[must_use]
+pub const fn refusal(r: Refusal) -> u32 {
+    match r {
+        Refusal::Seat => refuse::SEAT,
+        Refusal::Measurement => refuse::MEASUREMENT,
+        Refusal::Floor => refuse::FLOOR,
+        Refusal::Prover => refuse::PROVER,
+    }
 }
 
 /// A `Date` at most this far ahead of the chain clock (FEEDS.md §0.1).
@@ -372,10 +420,13 @@ fn same_queries(source: u8, asked: &[u8], n: u8) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct Reading {
     pub request: [u8; 32],
+    /// The seat that served it (`account::request::SEAT`).
     pub seat: [u8; 32],
     pub server_id: [u8; 32],
     /// The `.crate` file's SHA-256.
     pub checksum: [u8; 32],
+    /// The prover: the request's submitter, the key that committed it.
+    pub submitter: [u8; 32],
     /// The version's publication time, nanoseconds since the epoch ([`parse_rfc3339`]).
     pub created: u64,
     /// The server's `Date`, unix seconds.
@@ -383,10 +434,13 @@ pub struct Reading {
     /// The slot the request concluded.
     pub slot: u64,
     pub yanked: bool,
+    /// The seat's attestation as its record said when the reading was recorded, if the seat is
+    /// attested (by whatever list it was accepted).
+    pub appraisal: Option<Appraisal>,
 }
 
 impl Reading {
-    pub const LEN: usize = 4 * 32 + 3 * 8 + 8;
+    pub const LEN: usize = 5 * 32 + 3 * 8 + 4 + 4 + 8 + 32;
 
     #[must_use]
     pub fn to_bytes(&self) -> [u8; Self::LEN] {
@@ -395,10 +449,18 @@ impl Reading {
         o[32..64].copy_from_slice(&self.seat);
         o[64..96].copy_from_slice(&self.server_id);
         o[96..128].copy_from_slice(&self.checksum);
-        o[128..136].copy_from_slice(&self.created.to_le_bytes());
-        o[136..144].copy_from_slice(&self.date.to_le_bytes());
-        o[144..152].copy_from_slice(&self.slot.to_le_bytes());
-        o[152] = u8::from(self.yanked);
+        o[128..160].copy_from_slice(&self.submitter);
+        o[160..168].copy_from_slice(&self.created.to_le_bytes());
+        o[168..176].copy_from_slice(&self.date.to_le_bytes());
+        o[176..184].copy_from_slice(&self.slot.to_le_bytes());
+        o[184] = u8::from(self.yanked);
+        if let Some(a) = &self.appraisal {
+            o[185] = 1;
+            o[186] = a.status;
+            o[188..192].copy_from_slice(&a.tcb_eval.to_le_bytes());
+            o[192..200].copy_from_slice(&a.tcb_date.to_le_bytes());
+            o[200..232].copy_from_slice(&a.measurement);
+        }
         o
     }
 
@@ -412,10 +474,17 @@ impl Reading {
             seat: a32(32),
             server_id: a32(64),
             checksum: a32(96),
-            created: u64_at(128),
-            date: u64_at(136),
-            slot: u64_at(144),
-            yanked: b[152] != 0,
+            submitter: a32(128),
+            created: u64_at(160),
+            date: u64_at(168),
+            slot: u64_at(176),
+            yanked: b[184] != 0,
+            appraisal: (b[185] != 0).then(|| Appraisal {
+                measurement: a32(200),
+                tcb_date: u64_at(192) as i64,
+                tcb_eval: u32::from_le_bytes(b[188..192].try_into().unwrap_or([0; 4])),
+                status: b[186],
+            }),
         })
     }
 }
@@ -425,10 +494,34 @@ pub struct Terms<'a> {
     pub source: u8,
     /// `server_id(name, key)` of every pinned key.
     pub server_ids: &'a [[u8; 32]],
-    pub seats: &'a [[u8; 32]],
+    /// The seats, measurements and provers accepted.
+    pub accept: Accept<'a>,
+    /// The root the base program's attestation records are read under
+    /// (`pqtlsn_sol_wire::deployment::ATTEST_ROOT` on-chain).
+    pub root: [u8; 32],
     pub template: [u8; 32],
     pub krate: &'a [u8],
     pub version: &'a [u8],
+}
+
+/// The accepted seats, measurements, floors and provers of the sentry account bytes `d`.
+#[must_use]
+pub fn accept_of(d: &[u8]) -> Option<Accept<'_>> {
+    use layout::sentry as S;
+    let list = |at: usize, n: usize| d.get(at..at + 32 * n.min(S::MAX_LISTED));
+    Some(Accept {
+        seats: list(S::SEATS, usize::from(*d.get(S::N_SEATS)?))?,
+        measurements: list(S::MEASUREMENTS, usize::from(*d.get(S::N_MEASUREMENTS)?))?,
+        // MAX_STATUS, MIN_TCB_EVAL and MIN_TCB_DATE are the floors' wire form, in its order.
+        floors: pqtlsn_sol_wire::accept::Floors::from_bytes(d.get(S::MAX_STATUS..S::MAX_STATUS + pqtlsn_sol_wire::accept::Floors::LEN)?)?,
+        provers: list(S::PROVERS, usize::from(*d.get(S::N_PROVERS)?))?,
+    })
+}
+
+/// The appraisal of the seat that released `data` (a request account), from its record
+/// `record` if given, under `root`.
+fn appraisal(data: &[u8], record: Option<&[u8]>, root: &[u8; 32]) -> Option<Appraisal> {
+    Appraisal::of_answer(data, record?, root)
 }
 
 fn hex_nibble(c: u8) -> Option<u8> {
@@ -496,10 +589,12 @@ pub fn parse_rfc3339(v: &[u8]) -> Option<u64> {
 }
 
 /// The reading in request account bytes `data` at address `request`, under `t`; the caller has
-/// checked that the account is the sentry's sol-pqtlsn program's, at its own request address. The
-/// `Date` is checked against the chain clock `now` (not ahead of it by more than [`FUTURE_S`];
-/// with `max_age`, not older than that).
-pub fn reading_of(data: &[u8], request: [u8; 32], t: &Terms<'_>, now: u64, max_age: Option<u64>) -> Result<Reading, u32> {
+/// checked that the account is the sentry's sol-pqtlsn program's, at its own request address, and
+/// passes the base program's attestation account of the request's seat as `record` if it exists.
+/// The seat and the submitter must be accepted (`t.accept`). The `Date` is checked against the
+/// chain clock `now` (not ahead of it by more than [`FUTURE_S`]; with `max_age`, not older than
+/// that).
+pub fn reading_of(data: &[u8], request: [u8; 32], t: &Terms<'_>, record: Option<&[u8]>, now: u64, max_age: Option<u64>) -> Result<Reading, u32> {
     if t.source != SOURCE_CRATES_IO {
         return Err(refuse::TERMS);
     }
@@ -516,9 +611,9 @@ pub fn reading_of(data: &[u8], request: [u8; 32], t: &Terms<'_>, now: u64, max_a
     if !same_queries(t.source, ans.query, ans.n_queries) {
         return Err(refuse::QUERIES);
     }
-    if !t.seats.contains(&ans.seat) {
-        return Err(refuse::SEAT);
-    }
+    let submitter = arr32(data, account::request::SUBMITTER).ok_or(refuse::NOT_REQUEST)?;
+    let appraisal = appraisal(data, record, &t.root);
+    t.accept.answer(&ans.seat, &submitter, appraisal.as_ref()).map_err(refusal)?;
     if ans.date_unix == 0 || ans.date_unix > now.saturating_add(FUTURE_S) {
         return Err(refuse::DATE);
     }
@@ -536,7 +631,18 @@ pub fn reading_of(data: &[u8], request: [u8; 32], t: &Terms<'_>, now: u64, max_a
         b"false" => false,
         _ => return Err(refuse::VALUE),
     };
-    Ok(Reading { request, seat: ans.seat, server_id: ans.server_id, checksum, created, date: ans.date_unix, slot: ans.slot, yanked })
+    Ok(Reading {
+        request,
+        seat: ans.seat,
+        server_id: ans.server_id,
+        checksum,
+        submitter,
+        created,
+        date: ans.date_unix,
+        slot: ans.slot,
+        yanked,
+        appraisal,
+    })
 }
 
 /// The longest advisory id kept (OSV's are about 20 bytes: `RUSTSEC-2026-0009`,
@@ -555,6 +661,8 @@ pub fn valid_advisory_id(v: &[u8]) -> bool {
 pub struct Advisory {
     pub request: [u8; 32],
     pub seat: [u8; 32],
+    /// The request's submitter.
+    pub submitter: [u8; 32],
     pub server_id: [u8; 32],
     /// The request's requester.
     pub requester: [u8; 32],
@@ -581,11 +689,11 @@ fn arr32(d: &[u8], at: usize) -> Option<[u8; 32]> {
 
 /// The OSV reading in request account bytes `data` at address `request`, under `t` (source
 /// [`SOURCE_OSV`], `t.template` the digest of the template for the version in question; the caller
-/// has checked the account is the sentry's sol-pqtlsn program's at its own request address): a
-/// FULFILLED request names the first advisory, an UNANSWERED one whose query `/vulns/0/id` is
-/// absent from a dated 200 says OSV listed none. `t.krate` and `t.version` are not read: the
-/// template binds them.
-pub fn advisory_of(data: &[u8], request: [u8; 32], t: &Terms<'_>, now: u64) -> Result<Advisory, u32> {
+/// has checked the account is the sentry's sol-pqtlsn program's at its own request address, and
+/// passes the seat's attestation account as `record` if it exists): a FULFILLED request names the
+/// first advisory, an UNANSWERED one whose query `/vulns/0/id` is absent from a dated 200 says OSV
+/// listed none. `t.krate` and `t.version` are not read: the template binds them.
+pub fn advisory_of(data: &[u8], request: [u8; 32], t: &Terms<'_>, record: Option<&[u8]>, now: u64) -> Result<Advisory, u32> {
     use account::request as rq;
     if t.source != SOURCE_OSV {
         return Err(refuse::TERMS);
@@ -623,14 +731,13 @@ pub fn advisory_of(data: &[u8], request: [u8; 32], t: &Terms<'_>, now: u64) -> R
         return Err(refuse::QUERIES);
     }
     let seat = arr32(data, rq::SEAT).ok_or(refuse::NOT_REQUEST)?;
-    if !t.seats.contains(&seat) {
-        return Err(refuse::SEAT);
-    }
+    let submitter = arr32(data, rq::SUBMITTER).ok_or(refuse::NOT_REQUEST)?;
+    t.accept.answer(&seat, &submitter, appraisal(data, record, &t.root).as_ref()).map_err(refusal)?;
     if date == 0 || date > now.saturating_add(FUTURE_S) {
         return Err(refuse::DATE);
     }
     let requester = arr32(data, rq::REQUESTER).ok_or(refuse::NOT_REQUEST)?;
-    Ok(Advisory { request, seat, server_id, requester, date, slot, id, id_len })
+    Ok(Advisory { request, seat, submitter, server_id, requester, date, slot, id, id_len })
 }
 
 /// Whether two readings of one version contradict each other: another publication time
@@ -728,6 +835,7 @@ pub struct SeatReading {
     pub bump: u8,
     pub slot: u64,
     pub requester: [u8; 32],
+    pub payer: [u8; 32],
     pub reading: Reading,
 }
 
@@ -743,6 +851,7 @@ impl SeatReading {
         o[R::BUMP] = self.bump;
         o[R::SLOT..R::SLOT + 8].copy_from_slice(&self.slot.to_le_bytes());
         o[R::REQUESTER..R::REQUESTER + 32].copy_from_slice(&self.requester);
+        o[R::PAYER..R::PAYER + 32].copy_from_slice(&self.payer);
         o[R::READING..].copy_from_slice(&self.reading.to_bytes());
         o
     }
@@ -763,6 +872,7 @@ impl SeatReading {
             bump: d[R::BUMP],
             slot: u64::from_le_bytes(d[R::SLOT..R::SLOT + 8].try_into().ok()?),
             requester: a32(R::REQUESTER),
+            payer: a32(R::PAYER),
             reading: Reading::from_bytes(&d[R::READING..])?,
         })
     }

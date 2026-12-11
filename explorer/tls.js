@@ -1,4 +1,4 @@
-// Opening a sealed response buffer in the browser, as the program does on-chain
+// Opening a committed response buffer in the browser, as the program does on-chain
 // (sol/program/src/open.rs): the records tile the buffer (`pqtlsn_sol_wire::records::tile`), each
 // is opened with TLS_CHACHA20_POLY1305_SHA256 under the server application traffic secret, its
 // inner content type is its last non-zero byte, and a KeyUpdate moves the next record to the next
@@ -241,15 +241,18 @@ export function findAll(hay, needle) {
   return out;
 }
 
-/** The checks that tie a released request's public bytes to the statement the seat signed:
- *  `SATS_0 = masked xor pad` opens `sats_commit`, the pad and salt open `pad_commit`, and the
- *  buffer's Keccak-256 is `R`. Domains from layouts.json. */
-export function releaseChecks({ masked, pad, salt, buffer, statement, respCommit, domains }) {
+/** The checks that tie a released request's public bytes to the statement the seat endorsed:
+ *  `SATS_0 = masked xor pad` opens `sats_commit`, the pad and salt open `pad_commit`, the records'
+ *  Keccak-256 is `R`, and the released token opens the lock the endorsement signed
+ *  (`Keccak-256(release-lock domain ‖ token)`). Domains from layouts.json. */
+export function releaseChecks({ masked, token, lock, pad, salt, records, statement, respCommit, domains }) {
   const D = (name) => new TextEncoder().encode(domains.find((d) => d.domain === name).domain);
   const secret = masked.map((x, i) => x ^ pad[i]);
   const sats = keccak256(D("pqtlsn/sats"), secret);
   const padC = keccak256(D("pqtlsn/pad"), pad, salt);
-  const R = keccak256(buffer);
+  const R = keccak256(records);
+  const lockDomain = new TextEncoder().encode(domains.find((d) => d.domain.startsWith("sol-pqtlsn/release-lock/")).domain);
+  const opens = keccak256(lockDomain, token);
   return {
     secret,
     satsCommit: sats,
@@ -258,5 +261,7 @@ export function releaseChecks({ masked, pad, salt, buffer, statement, respCommit
     padOk: statement ? eq(padC, statement.pad_commit) : null,
     R,
     rOk: respCommit ? eq(R, respCommit) : null,
+    lock: opens,
+    lockOk: lock ? eq(opens, lock) : null,
   };
 }

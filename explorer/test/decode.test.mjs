@@ -4,10 +4,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { Layouts, unhex, hex, ascii, cat, b58encode, decodeTemplate, combination } from "../codec.js";
-import { solContext, contextCheck } from "../history.js";
+import { Layouts, unhex, hex, ascii, cat, b58encode, b64encode, le, decodeTemplate, combination } from "../codec.js";
+import { solContext, contextCheck, silentEvents, gather, openFromLedger } from "../history.js";
 import { keccak256 } from "../crypto.js";
-import { verify, releaseDigest } from "../jorts.js";
+import { verify, endorsementDigest } from "../jorts.js";
+import { releaseEnd } from "../words.js";
 import { releaseChecks, tile } from "../tls.js";
 import { extractor } from "../extract.js";
 import { existsSync } from "node:fs";
@@ -45,6 +46,12 @@ test("a request decodes: head, queries, result rows, template, policy", () => {
   assert.equal(ascii(r.results[0].value), F.request.value0);
   assert.equal(r.results[1].code, F.request.code1);
   assert.equal(hex(r.template), F.request.template);
+  assert.equal(r.head.N_SEATS, F.request.N_SEATS);
+  assert.deepEqual(r.seats.map(hex), F.request.seats, "the listed seats, past the first slot");
+  assert.equal(hex(r.head.SEAT), F.request.SEAT);
+  assert.equal(hex(r.head.RELEASE_LOCK), F.request.RELEASE_LOCK);
+  assert.equal(String(r.head.COMMIT_BY), F.request.COMMIT_BY);
+  assert.equal(String(releaseEnd(r.head.COMMIT_BY, L.L)), F.request.release_end, "the release end is request::release_end of COMMIT_BY");
 });
 
 test("a request's policy is found in the table of combinations by its bytes, supported or refused with the rule's message", () => {
@@ -104,15 +111,16 @@ test("the statement decodes by its kind, and its digest is Keccak-256 of its byt
   assert.equal(hex(s.context), F.statement.context);
   assert.equal(s.resp_commit, undefined, "a deferred statement names no response commitment");
   assert.equal(hex(keccak256(b)), F.statement.digest);
-  const c = L.ixData(cat(Uint8Array.of(L.L.tags.COMMIT), b, Uint8Array.of(7, 0, 0, 0)));
+  const [pad, salt, r] = [1, 2, 3].map((v) => new Uint8Array(32).fill(v));
+  const c = L.ixData(cat(Uint8Array.of(L.L.tags.COMMIT), b, pad, salt, r));
   assert.equal(c.name, "COMMIT");
-  assert.equal(c.buffer_len, 7);
+  assert.deepEqual([c.pad[0], c.salt[0], c.resp_commit[0]], [1, 2, 3], "pad, salt and R in that order after the statement");
   assert.equal(hex(c.statementBytes), F.statement.data);
 });
 
-test("the statement's context is the hash of the program, the seat's genesis, the request and its submitter", () => {
+test("the statement's context is the hash of the program, the seat's genesis, the request, its submitter and the seat", () => {
   const S = F.statement;
-  const parts = { program: unhex(S.program), genesis: unhex(S.genesis), request: unhex(S.request), submitter: unhex(S.submitter) };
+  const parts = { program: unhex(S.program), genesis: unhex(S.genesis), request: unhex(S.request), submitter: unhex(S.submitter), seat: unhex(S.seat) };
   assert.equal(hex(solContext(L.L.domains, parts)), S.context);
   for (const k of Object.keys(parts)) {
     const other = Uint8Array.from(parts[k]);
@@ -121,9 +129,11 @@ test("the statement's context is the hash of the program, the seat's genesis, th
   }
   // As the explorer checks it from a request's ledger: the Commit's signer is the submitter.
   const b58 = (x) => b58encode(x);
-  const g = { commit: { accounts: [b58(parts.submitter), b58(parts.request), "seat", "buffer"], d: { statement: L.statement(unhex(S.data)) } } };
+  const g = { commit: { accounts: [b58(parts.submitter), b58(parts.request), b58(parts.seat), "buffer"], d: { statement: L.statement(unhex(S.data)) } } };
   const ok = contextCheck(g, L, { program: b58(parts.program), request: b58(parts.request), genesis: b58(parts.genesis) });
   assert.equal(ok.ok, true);
+  const otherSeat = { commit: { ...g.commit, accounts: [b58(parts.submitter), b58(parts.request), b58(parts.program), "buffer"] } };
+  assert.equal(contextCheck(otherSeat, L, { program: b58(parts.program), request: b58(parts.request), genesis: b58(parts.genesis) }).ok, false, "a Commit naming another seat");
   assert.equal(contextCheck(g, L, { program: b58(parts.program), request: b58(parts.request), genesis: b58(parts.program) }).ok, false, "another genesis");
   assert.equal(contextCheck(g, L, { program: b58(parts.program), request: b58(parts.request), genesis: null }).ok, null, "no seat account: not checked");
 });
@@ -150,34 +160,56 @@ test("a statement of another tag, version, kind or length is refused, never read
   assert.equal(s3.position, 1);
   assert.equal(hex(s3.resp_commit), F.statement.pad_commit);
   assert.equal(hex(s3.context), F.statement.context);
-  // Commit data of another length (the 487 bytes of the retired statement) is refused.
-  assert.throws(() => L.ixData(cat(Uint8Array.of(L.L.tags.COMMIT), new Uint8Array(486))), /COMMIT data is 360 bytes, not 487/);
+  // Commit data of another length is refused, never read as one.
+  assert.throws(() => L.ixData(cat(Uint8Array.of(L.L.tags.COMMIT), new Uint8Array(L.L.commit_data.len))), new RegExp(`COMMIT data is ${L.L.commit_data.len} bytes, not ${L.L.commit_data.len + 1}`));
 });
 
-test("masked xor pad opens the secret and pad commitments; R and the seat's signature check", () => {
+test("masked xor pad opens the secret and pad commitments, the token opens the lock, and the seat's endorsement verifies", () => {
   const R = F.release, s = L.statement(unhex(F.statement.data));
-  const buffer = unhex(R.buffer);
-  const c = releaseChecks({ masked: unhex(R.masked), pad: unhex(R.pad), salt: unhex(R.salt), buffer, statement: s, respCommit: null, domains: L.L.domains });
+  const records = unhex(R.records);
+  const args = { masked: unhex(R.masked), token: unhex(R.token), lock: unhex(R.lock), pad: unhex(R.pad), salt: unhex(R.salt), records, statement: s, respCommit: null, domains: L.L.domains };
+  const c = releaseChecks(args);
   assert.equal(hex(c.secret), R.sats);
-  assert.ok(c.satsOk);
-  assert.ok(c.padOk);
-  assert.equal(tile(buffer).records.length, 1);
-  const dom = L.L.domains.find((d) => d.domain.startsWith("sol-pqtlsn/release/")).domain;
-  const dig = releaseDigest(dom, { program: unhex(R.program), request: unhex(R.request), statementDigest: unhex(F.statement.digest), respCommit: c.R, nRecords: 1, masked: unhex(R.masked) });
+  assert.ok(c.satsOk && c.padOk && c.lockOk);
+  assert.equal(tile(records).records.length, 1);
+  assert.equal(releaseChecks({ ...args, respCommit: c.R }).rOk, true);
+  const otherToken = unhex(R.token);
+  otherToken[0] ^= 1;
+  assert.equal(releaseChecks({ ...args, token: otherToken }).lockOk, false, "a token that does not open the lock");
+  assert.equal(releaseChecks({ ...args, token: unhex(R.lock) }).lockOk, false, "the lock itself is not its own token");
+  // The endorsement, field by field as the program rebuilds it at Commit.
+  const parts = {
+    program_id: unhex(R.program), request: unhex(R.request), instance: BigInt(R.instance), seat: unhex(R.seat),
+    statement_digest: unhex(F.statement.digest), resp_commit: unhex(R.resp_commit), lock: unhex(R.lock), commit_by: BigInt(R.commit_by),
+  };
+  assert.equal(R.resp_commit, hex(keccak256(records)), "R is the Keccak-256 of the records");
+  const dig = endorsementDigest(L.L, parts);
   assert.equal(hex(dig), R.digest);
   assert.equal(verify(unhex(R.pk), dig, unhex(R.sig)), R.leaf);
-  const bad = unhex(R.digest);
-  bad[31] ^= 1;
-  assert.equal(verify(unhex(R.pk), bad, unhex(R.sig)), null);
+  for (const k of Object.keys(parts)) {
+    let other;
+    if (typeof parts[k] === "bigint") other = parts[k] + 1n;
+    else { other = Uint8Array.from(parts[k]); other[0] ^= 1; }
+    assert.equal(verify(unhex(R.pk), endorsementDigest(L.L, { ...parts, [k]: other }), unhex(R.sig)), null, `an endorsement read with another ${k}`);
+  }
+  assert.deepEqual(L.L.endorsement_digest.order, Object.keys(parts), "every field of the message is in the digest, in the order the generator checked");
+  // The buffer's endorsement: lock, commit-by slot (u64 LE), signature.
+  assert.equal(hex(cat(unhex(R.lock), le(BigInt(R.commit_by), 8), unhex(R.sig))), R.in_buffer);
+  const be = L.fields("buffer_endorsement", unhex(R.in_buffer));
+  assert.deepEqual([hex(be.lock), String(be.commit_by), hex(be.sig)], [R.lock, R.commit_by, R.sig]);
+  assert.equal(L.L.buffer_endorsement.len, L.L.request_consts.BUFFER_RECORDS - L.L.request_consts.BUFFER_HEAD);
+  assert.equal(String(releaseEnd(BigInt(R.commit_by), L.L)), R.release_end);
   const wrongPad = unhex(R.pad);
   wrongPad[0] ^= 1;
-  const w = releaseChecks({ masked: unhex(R.masked), pad: wrongPad, salt: unhex(R.salt), buffer, statement: s, respCommit: null, domains: L.L.domains });
+  const w = releaseChecks({ ...args, pad: wrongPad });
   assert.ok(!w.satsOk && !w.padOk);
 });
 
 test("account roles come from the tags' doc comments", () => {
   assert.deepEqual(L.roles("COMMIT", ["a", "b", "c", "d"]), { submitter: "a", request: "b", seat: "c", buffer: "d" });
   assert.equal(L.roles("RELEASE", ["p", "r", "s"]).seat, "s");
+  const create = ["payer", "requester", "request", "escrow", "requester_token", "mint", "token", "system", "builder", "seat0", "seat1"];
+  assert.deepEqual(L.listedSeats(create), ["seat0", "seat1"], "CreateRequest's seats are its trailing accounts");
 });
 
 const WASM = new URL("../pqtlsn_extract.wasm", import.meta.url);
@@ -217,15 +249,108 @@ test("a request template decodes with its private ranges, and anything else is r
   assert.equal(decodeTemplate(unhex(F.request.template)), null, "raw text is not an encoding");
 });
 
-test("the buffer is rebuilt from the Writes into the last Commit's buffer only (a lapsed claim's are another buffer)", async () => {
+test("the buffer is the Writes into the Commit's buffer before the Commit: the endorsement, then the records", async () => {
   const { rebuildBuffer } = await import("../history.js");
-  const w = (slot, buffer, offset, bytes) => ({ slot, accounts: ["submitter", "req", buffer], d: { name: "WRITE", offset, bytes: Uint8Array.from(bytes) } });
+  const C = L.L.request_consts, split = C.BUFFER_RECORDS - C.BUFFER_HEAD;
+  const w = (n, buffer, offset, bytes) => ({ n, accounts: ["submitter", "req", buffer], d: { name: "WRITE", offset, bytes: Uint8Array.from(bytes) } });
+  const endorsement = Uint8Array.from({ length: split }, (_, i) => i & 0xff);
   const g = {
-    commit: { slot: 20, accounts: ["submitter2", "req", "seat", "bufB"], d: { buffer_len: 4 } },
-    writes: [w(10, "bufA", 0, [9, 9, 9, 9]), w(21, "bufB", 0, [1, 2]), w(22, "bufB", 2, [3, 4]), w(23, "bufA", 0, [7, 7])],
-    seal: { slot: 30 },
+    commit: { n: 20, accounts: ["submitter2", "req", "seat", "bufB"], d: {} },
+    writes: [w(10, "bufA", split, [9, 9, 9, 9]), w(11, "bufB", 0, endorsement), w(12, "bufB", split, [1, 2]), w(13, "bufB", split + 2, [3, 4]), w(21, "bufB", split, [7, 7])],
   };
   const b = rebuildBuffer(g, L);
-  assert.deepEqual([...b.bytes], [1, 2, 3, 4]);
-  assert.equal(b.covered, 4);
+  assert.deepEqual([...b.records], [1, 2, 3, 4], "another prover's buffer and anything after the Commit are not in it");
+  assert.deepEqual([...b.lock], [...endorsement.subarray(0, 32)]);
+  assert.equal(b.commitBy, new DataView(endorsement.buffer, 32, 8).getBigUint64(0, true), "the commit-by slot after the lock, little-endian");
+  assert.equal(b.sig.length, L.L.limits["jorts::SIG_LEN"]);
+  assert.deepEqual([...b.sig], [...endorsement.subarray(40)]);
+  assert.equal(b.writes, 3);
+  // A close of the buffer before the Commit: what was written before it went with the account.
+  const close = { n: 12.5, accounts: ["req", "bufB", "submitter2"], d: { name: "CLOSE_BUFFER" } };
+  const c = rebuildBuffer({ ...g, bufferCloses: [close] }, L);
+  assert.deepEqual([...c.records], [0, 0, 3, 4], "only the Write after the close");
+  assert.equal(c.writes, 1);
+});
+
+test("an address created again is read as its latest instance, whose creation slot the endorsement signs", () => {
+  const ev = (slot, name, accounts, d = {}) => ({ slot, ixs: [{ accounts, d: { name, ...d } }] });
+  const req = "req";
+  const events = [
+    ev(100, "CREATE_REQUEST", ["payer", "requester", req]), ev(110, "COMMIT", ["sub", req, "seat", "buf"]),
+    ev(900, "SETTLE", [req]), ev(901, "CLOSE_REQUEST", ["requester", req]), ev(950, "CREATE_REQUEST", ["payer", "requester", req]),
+  ];
+  const g = gather(events, req);
+  assert.equal(g.instance, 950n);
+  assert.equal(g.commit, null, "the first instance's Commit is not the second's");
+  assert.equal(g.earlier.length, 1);
+  assert.equal(g.earlier[0].commit.slot, 110);
+  assert.equal(openFromLedger(g, L, { program: "x", request: req }).stage, "uncommitted");
+});
+
+test("a silence is read from a Settle's logs only as the program logs it: its tag, the request, the seat", () => {
+  const tag = new TextEncoder().encode(L.L.silent_event.tag);
+  const [req, seat] = [new Uint8Array(32).fill(4), new Uint8Array(32).fill(5)];
+  const line = (...f) => `Program data: ${f.map(b64encode).join(" ")}`;
+  assert.deepEqual(silentEvents(["Program log: x", line(tag, req, seat)], L), [{ request: b58encode(req), seat: b58encode(seat) }]);
+  assert.deepEqual(silentEvents([line(new TextEncoder().encode("pqtlsn/seat"), req, seat)], L), [], "another event's tag");
+  assert.deepEqual(silentEvents([line(tag, req)], L), [], "a field missing");
+  assert.deepEqual(silentEvents([line(tag, req, seat.subarray(1))], L), [], "a field cut short");
+});
+
+test("a request rebuilt from its instructions alone: the seat's endorsement verifies, the token opens its lock, R, the pad and the secret check", () => {
+  const S = F.statement, R = F.release, b58 = (x) => b58encode(unhex(x));
+  const [submitter, request, seat, buffer] = [b58(S.submitter), b58(S.request), b58(S.seat), b58encode(new Uint8Array(32).fill(0xbb))];
+  const records = unhex(R.records), atRecords = L.L.request_consts.BUFFER_RECORDS - L.L.request_consts.BUFFER_HEAD;
+  const ix = (accounts, data) => ({ accounts, d: L.ixData(data) });
+  const create = ix([submitter, submitter, request, seat, seat, seat, seat, seat, seat, seat], unhex(F.create_request.data));
+  const ledger = (endorsement, { commitR = keccak256(records), token = unhex(R.token), created = Number(R.instance) } = {}) => [
+    { slot: created, ixs: [create] },
+    { slot: created + 1, ixs: [ix([submitter, request, buffer], cat(Uint8Array.of(L.L.tags.WRITE), le(0, 4), endorsement))] },
+    { slot: created + 2, ixs: [ix([submitter, request, buffer], cat(Uint8Array.of(L.L.tags.WRITE), le(atRecords, 4), records))] },
+    { slot: created + 3, ixs: [ix([submitter, request, seat, buffer], cat(Uint8Array.of(L.L.tags.COMMIT), unhex(S.data), unhex(R.pad), unhex(R.salt), commitR))] },
+    { slot: created + 4, ixs: [ix([submitter, request, seat], cat(Uint8Array.of(L.L.tags.RELEASE), unhex(R.masked), token))] },
+  ];
+  const seatAcct = { pk: unhex(F.release.pk), epoch: 0, genesis: b58(S.genesis) };
+  const open = (events) => openFromLedger(gather(events, request), L, { program: b58(S.program), request, seat: seatAcct });
+  const good = unhex(R.in_buffer);
+  const o = open(ledger(good));
+  assert.equal(o.stage, "released");
+  assert.equal(o.jorts.ok, true, "the endorsement verifies under the seat's key");
+  assert.equal(o.jorts.leaf, R.leaf);
+  assert.equal(o.context.ok, true);
+  assert.ok(o.checks.lockOk && o.checks.rOk && o.checks.padOk && o.checks.satsOk);
+  assert.equal(o.servingSeat, seat);
+  assert.equal(String(o.instance), R.instance);
+  assert.equal(String(o.commitBy), R.commit_by);
+  assert.equal(String(o.releaseEnd), R.release_end);
+  const others = (x) => [x.checks.lockOk, x.checks.rOk, x.checks.padOk, x.checks.satsOk, x.context.ok];
+  // Each piece changed alone fails its own check, and only it.
+  const otherLock = Uint8Array.from(good);
+  otherLock[0] ^= 1;
+  const o2 = open(ledger(otherLock));
+  assert.equal(o2.jorts.ok, false, "a lock the seat did not sign");
+  assert.equal(o2.checks.lockOk, false, "and the token no longer opens it");
+  assert.ok(o2.checks.rOk && o2.checks.padOk && o2.checks.satsOk);
+  const otherBy = Uint8Array.from(good);
+  otherBy.set(le(BigInt(R.commit_by) + 1n, 8), 32);
+  const o5 = open(ledger(otherBy));
+  assert.equal(o5.jorts.ok, false, "a commit-by slot the seat did not sign");
+  assert.deepEqual(others(o5), [true, true, true, true, true]);
+  assert.equal(o5.releaseEnd, o5.commitBy + BigInt(L.L.request_consts.RELEASE_WINDOW_SLOTS));
+  const o6 = open(ledger(good, { created: Number(R.instance) + 1 }));
+  assert.equal(o6.jorts.ok, false, "another instance of the request at its address");
+  assert.deepEqual(others(o6), [true, true, true, true, true]);
+  const o3 = open(ledger(good, { commitR: new Uint8Array(32) }));
+  assert.equal(o3.checks.rOk, false, "records that are not the committed R");
+  assert.equal(o3.jorts.ok, false, "and not the R the seat endorsed");
+  assert.ok(o3.checks.lockOk && o3.checks.padOk && o3.checks.satsOk);
+  const t = unhex(R.token);
+  t[31] ^= 1;
+  const o4 = open(ledger(good, { token: t }));
+  assert.equal(o4.checks.lockOk, false, "a token that does not open the lock");
+  assert.equal(o4.jorts.ok, true);
+  assert.equal(o4.checks.satsOk, true);
+  assert.equal(open(ledger(good).slice(0, 4)).stage, "unreleased");
+  // Without its CreateRequest (and no account), the instance is unknown: the signature is not checked.
+  assert.equal(open(ledger(good).slice(1)).jorts, null);
 });

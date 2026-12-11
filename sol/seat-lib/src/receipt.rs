@@ -1,4 +1,4 @@
-//! A chain-ordered receipt (`pqtlsn-receipt/3`, statement kind 2), checked against the request
+//! A chain-ordered receipt (`pqtlsn-receipt/4`, statement kind 2), checked against the request
 //! account it was made for: the notary's receipt binds a deferred response only through the
 //! commitment the application fixed ([`pqtlsn_mpc::receipt::Receipt::verify_committed`]), and here
 //! that is the account's `RESP_COMMIT`.
@@ -17,8 +17,8 @@ use pqtlsn_wire::statement::Kind;
 ///
 /// *It guarantees:* the seats' signatures are valid for the seat keys the receipt carries and the
 /// statement names, and enough of them signed it; the statement is a deferred one (kind 2) whose
-/// context is the view's program and cluster, `request` and the request's submitter
-/// ([`session_context`]); the request account holds this statement's digest and is past
+/// context is the view's program and cluster, `request`, the request's submitter and its serving
+/// seat ([`session_context`]); the request account holds this statement's digest and is past
 /// COMMITTED (the seat released); the records it carries are the buffer sealed there; and the
 /// response it discloses opens under the secret it discloses.
 ///
@@ -43,8 +43,8 @@ pub fn verify_on_chain(receipt: &Receipt, view: &dyn ChainView, request: &[u8; 3
         return Err(MpcError::Refused("the request account is not a request"));
     }
     let at = |o: usize| -> [u8; 32] { data[o..o + 32].try_into().expect("32 bytes inside the head") };
-    if st.context != session_context(&view.cluster(), request, &at(rq::SUBMITTER)) {
-        return Err(MpcError::Refused("the statement's context is not this program's, cluster's and request's"));
+    if st.context != session_context(&view.cluster(), request, &at(rq::SUBMITTER), &at(rq::SEAT)) {
+        return Err(MpcError::Refused("the statement's context is not this program's, cluster's, request's, submitter's and seat's"));
     }
     if Some(at(rq::STATEMENT_DIGEST)) != statement_digest(&receipt.signed_message) {
         return Err(MpcError::Refused("the request account committed another statement"));

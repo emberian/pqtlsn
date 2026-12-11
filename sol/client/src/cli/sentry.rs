@@ -3,10 +3,14 @@
 //! alarms two contradicting readings raise.
 //!
 //! A sentry is `["sentry", admin]`: by default your keypair's own (`--sentry ADDR` or `--admin
-//! ADDR` names another). `request` reads one version now; `keep` reads a list of versions every
-//! round. A reading is asked in this process as your own prover (no other program is run) and
-//! recorded with the seat's reading (what a lockfile attestation counts); the request is then
-//! settled and closed.
+//! ADDR` names another). Its terms accept seats by address (`--seat`), or any attested seat whose
+//! record names a listed measurement over the floors (`--measurement`), and, if any is listed, only
+//! the provers listed (`--prover`). `request` reads one version now; `keep` reads a list of
+//! versions every round. A reading is asked in this process as your own prover (no other program is
+//! run), of up to four seats the terms accept in a random order (any of them may serve it: the
+//! listed seats you reach, and every live attested seat with a listed measurement, found by its
+//! record), and recorded with the seat's reading (what a lockfile attestation counts); the request
+//! is then settled and closed. `reclaim` takes back the rent of seat readings you paid for.
 
 use crate::answer::{self, Answer, Question};
 use crate::ctx::{App, Ctx, Global};
@@ -14,10 +18,11 @@ use crate::keeper::{self, KeepArgs, Keeper};
 use crate::net::Landed;
 use crate::out::{b58, iso_date, Out};
 use crate::profile::Res;
-use crate::sentry::SentryIx;
+use crate::sentry::{Lists, SentryIx};
 use pqtlsn_crypto::hex;
 use pqtlsn_registry_sentry as reg;
 use pqtlsn_sol_seat::soltx::{Address, Instruction};
+use pqtlsn_sol_wire::accept::Floors;
 use pqtlsn_sol_wire::account::request as rq;
 use reg::layout::{artifact as A, seat_reading as SR, sentry as S};
 use serde_json::{json, Value};
@@ -39,6 +44,8 @@ pub enum Cmd {
     Record(RecordArgs),
     /// Raise an alarm with two readings of a version that cannot both be true.
     Contradict(ContradictArgs),
+    /// Close the seat readings your keypair paid for that are older than a day (their rent back).
+    Reclaim(Which),
     /// The sentry, or what it recorded of one version.
     Show(ShowArgs),
     /// Read every version of a list (`crate version` lines) each round.
@@ -73,12 +80,60 @@ pub struct TrustArgs {
     /// the server presents now.
     #[arg(long)]
     pub spki: Vec<String>,
-    /// A seat whose readings count (name or address; repeat, up to 8). Default: the profile's seats.
-    #[arg(long = "seat")]
-    pub seats: Vec<String>,
+    #[command(flatten)]
+    pub accept: AcceptArgs,
     /// A reading's `Date` at most this many seconds before the chain's clock when recorded.
     #[arg(long, default_value_t = 3_600)]
     pub max_age_s: u32,
+}
+
+/// Whose readings count: seats by address or by measurement, and provers. At most 8 seats,
+/// measurements and provers together.
+#[derive(clap::Args, Clone, Default)]
+pub struct AcceptArgs {
+    /// A seat whose readings count (name or address; repeat). Default, when no --measurement
+    /// either: the profile's seats.
+    #[arg(long = "seat")]
+    pub seats: Vec<String>,
+    /// A measurement (hex) an attested seat's readings count by, whoever runs it (repeat):
+    /// `seat/image/RELEASES.json` lists the published ones. Trusts every machine running that image.
+    #[arg(long = "measurement")]
+    pub measurements: Vec<String>,
+    /// Take an attested seat only on a platform Intel rates UpToDate (else SWHardeningNeeded too).
+    #[arg(long)]
+    pub up_to_date_only: bool,
+    /// The lowest Intel TCB evaluation number taken for an attested seat.
+    #[arg(long, default_value_t = 0)]
+    pub min_tcb_eval: u32,
+    /// The only prover (the key that commits a reading) whose readings count (repeat). None: anyone,
+    /// and a reading is then as good as its seat alone.
+    #[arg(long = "prover")]
+    pub provers: Vec<String>,
+}
+
+impl AcceptArgs {
+    /// Whether any list is given.
+    #[must_use]
+    pub fn given(&self) -> bool {
+        !self.seats.is_empty() || !self.measurements.is_empty() || !self.provers.is_empty()
+    }
+
+    /// The lists, `default_seats` taken when neither a seat nor a measurement is named.
+    pub fn lists(&self, ctx: &Ctx, default_seats: impl FnOnce() -> Res<Vec<Address>>) -> Res<Lists> {
+        let seats = if self.seats.is_empty() && self.measurements.is_empty() {
+            default_seats()?
+        } else {
+            self.seats.iter().map(|n| ctx.seat(n).map(|x| x.0)).collect::<Res<_>>()?
+        };
+        let measurements = self
+            .measurements
+            .iter()
+            .map(|h| pqtlsn_crypto::parse_hex_array::<32>(h).ok_or(format!("--measurement {h}: 32 bytes of hex")))
+            .collect::<Res<_>>()?;
+        let provers = self.provers.iter().map(|p| crate::net::addr("--prover", p)).collect::<Res<_>>()?;
+        let floors = Floors { max_status: u8::from(!self.up_to_date_only), min_tcb_eval: self.min_tcb_eval, min_tcb_date: 0 };
+        Ok(Lists { seats, measurements, floors, provers })
+    }
 }
 
 #[derive(clap::Args)]
@@ -119,7 +174,8 @@ pub struct RequestArgs {
     /// The version.
     #[arg(value_name = "VERSION")]
     pub ver: String,
-    /// The seat to ask (name or address; one the sentry trusts). Default: the profile's only seat.
+    /// The seat to ask (name or address; one the sentry accepts). Default: up to four the sentry
+    /// accepts, at random.
     #[arg(long)]
     pub seat: Option<String>,
     #[command(flatten)]
@@ -176,7 +232,8 @@ pub struct KeepList {
     /// A file of `crate version` lines (`#` starts a comment).
     #[arg(long)]
     pub list: PathBuf,
-    /// The seat to ask (name or address). Default: the profile's only seat.
+    /// The seat to ask (name or address). Default: up to four the sentry accepts, at random, for
+    /// each reading.
     #[arg(long)]
     pub seat: Option<String>,
     #[command(flatten)]
@@ -187,7 +244,7 @@ pub struct KeepList {
 
 pub fn run(g: &Global, c: Cmd, out: &mut Out) -> Res<()> {
     let ctx = Ctx::load(g)?;
-    let ix = SentryIx { program: ctx.program(App::Sentry)? };
+    let ix = SentryIx { program: ctx.program(App::Sentry)?, base: ctx.base() };
     match c {
         Cmd::Init(a) => init(&ctx, &a, out),
         Cmd::Terms(a) => {
@@ -207,8 +264,8 @@ pub fn run(g: &Global, c: Cmd, out: &mut Out) -> Res<()> {
         }
         Cmd::Request(a) => {
             let s = Sentry::load(&ctx, &a.which)?;
-            let seat = seat_or_only(&ctx, a.seat.as_deref())?;
-            let row = read_one(&ctx, &s, &a.krate, &a.ver, &seat, &mut |_, _, _| Ok(Value::Null), out)?;
+            let seats = s.seats_to_ask(&ctx, a.seat.as_deref(), &[])?;
+            let row = read_one(&ctx, &s, &a.krate, &a.ver, &seats, &mut |_, _, _| Ok(Value::Null), out)?;
             out.line(format!("{} {}  {}", a.krate, a.ver, row["line"].as_str().unwrap_or_default()));
             if let Value::Object(m) = row {
                 for (k, v) in m.into_iter().filter(|(k, _)| k != "line") {
@@ -224,8 +281,7 @@ pub fn run(g: &Global, c: Cmd, out: &mut Out) -> Res<()> {
             let seat: Address = d[rq::SEAT..rq::SEAT + 32].try_into().expect("32");
             let art = s.track(&ctx, &a.krate, &a.ver, out)?;
             let me = ctx.keypair()?.address();
-            let keep_seat = (s.source() == reg::SOURCE_CRATES_IO).then_some(seat);
-            send(&ctx, "sentry_record", &[s.ix.record(me, s.at, art, req, keep_seat)], out)?;
+            send(&ctx, "sentry_record", &[s.ix.record(me, s.at, art, req, seat, s.source() == reg::SOURCE_CRATES_IO)], out)?;
             print_artifact(&art, &s.artifact_data(&ctx, &art)?, out);
             Ok(())
         }
@@ -234,7 +290,8 @@ pub fn run(g: &Global, c: Cmd, out: &mut Out) -> Res<()> {
             let art = s.ix.artifact(&s.at, &a.krate, &a.ver);
             let me = ctx.keypair()?.address();
             let (ra, rb) = (crate::net::addr("--a", &a.a)?, crate::net::addr("--b", &a.b)?);
-            send(&ctx, "sentry_contradict", &[s.ix.contradict(me, s.at, art, ra, rb)], out)?;
+            let seat_of = |r: &Address| -> Res<Address> { Ok(crate::finish::request(&ctx, r)?[rq::SEAT..rq::SEAT + 32].try_into().expect("32")) };
+            send(&ctx, "sentry_contradict", &[s.ix.contradict(me, s.at, art, (ra, seat_of(&ra)?), (rb, seat_of(&rb)?))], out)?;
             print_artifact(&art, &s.artifact_data(&ctx, &art)?, out);
             Ok(())
         }
@@ -249,9 +306,16 @@ pub fn run(g: &Global, c: Cmd, out: &mut Out) -> Res<()> {
             }
             Ok(())
         }
+        Cmd::Reclaim(w) => {
+            let s = Sentry::load(&ctx, &w)?;
+            let n = s.reclaim(&ctx, out)?;
+            out.line(format!("{n} seat reading(s) closed"));
+            out.set("closed", n);
+            Ok(())
+        }
         Cmd::Keep(a) => {
             let s = Sentry::load(&ctx, &a.which)?;
-            let seat = seat_or_only(&ctx, a.seat.as_deref())?;
+            let seat = a.seat.as_deref().map(|n| ctx.seat(n).map(|x| x.0)).transpose()?;
             let text = std::fs::read_to_string(&a.list).map_err(|e| format!("--list {}: {e}", a.list.display()))?;
             let mut list = Vec::new();
             for (n, line) in text.lines().enumerate().map(|(n, l)| (n + 1, l.trim())).filter(|(_, l)| !l.is_empty() && !l.starts_with('#')) {
@@ -266,7 +330,7 @@ pub fn run(g: &Global, c: Cmd, out: &mut Out) -> Res<()> {
     }
 }
 
-/// The seat named, or the profile's only seat.
+/// The seat named, or the profile's only seat (a keeper's own seat).
 pub fn seat_or_only(ctx: &Ctx, seat: Option<&str>) -> Res<Address> {
     let name = match seat {
         Some(s) => s.to_string(),
@@ -284,7 +348,7 @@ pub fn send(ctx: &Ctx, what: &str, ixs: &[Instruction], out: &Out) -> Res<Landed
 }
 
 /// `Init`'s or `SetTerms`'s terms from the options, their defaults filled in: the key `name`
-/// presents now, the profile's seats.
+/// presents now, the profile's seats (when neither a seat nor a measurement is named).
 fn trust_terms(ctx: &Ctx, t: &TrustArgs, name: &[u8]) -> Res<Vec<u8>> {
     let keys: Vec<[u8; 32]> = if t.spki.is_empty() {
         let url = format!("https://{}/", String::from_utf8_lossy(name));
@@ -292,21 +356,19 @@ fn trust_terms(ctx: &Ctx, t: &TrustArgs, name: &[u8]) -> Res<Vec<u8>> {
     } else {
         t.spki.iter().map(|h| pqtlsn_crypto::parse_hex_array::<32>(h).ok_or(format!("--spki {h}: 32 bytes of hex"))).collect::<Res<_>>()?
     };
-    let seats: Vec<Address> = if t.seats.is_empty() {
+    let lists = t.accept.lists(ctx, || {
         let all: Vec<String> = ctx.profile.seats.iter().filter(|(_, s)| s.account.is_some()).map(|(n, _)| n.clone()).collect();
         if all.is_empty() {
-            return Err(format!("profile \"{}\" has no seats: name the seats the sentry trusts with --seat", ctx.name));
+            return Err(format!("profile \"{}\" has no seats: name the seats the sentry trusts with --seat, or a --measurement", ctx.name));
         }
-        all.iter().map(|n| ctx.seat(n).map(|x| x.0)).collect::<Res<_>>()?
-    } else {
-        t.seats.iter().map(|n| ctx.seat(n).map(|x| x.0)).collect::<Res<_>>()?
-    };
-    crate::sentry::terms(t.max_age_s, &keys, &seats)
+        all.iter().map(|n| ctx.seat(n).map(|x| x.0)).collect()
+    })?;
+    crate::sentry::terms(t.max_age_s, &keys, &lists)
 }
 
 /// `sentry init`, also what `pqtlsn-sol local up` runs for the local profile's crates.io sentry.
 pub fn init(ctx: &Ctx, a: &InitArgs, out: &mut Out) -> Res<()> {
-    let ix = SentryIx { program: ctx.program(App::Sentry)? };
+    let ix = SentryIx { program: ctx.program(App::Sentry)?, base: ctx.base() };
     let me = ctx.keypair()?.address();
     let at = ix.sentry(&me);
     if ctx.chain.account(&at)?.is_some() {
@@ -337,7 +399,7 @@ pub struct Sentry {
 impl Sentry {
     /// The sentry `which` names (default: the keypair's own).
     pub fn load(ctx: &Ctx, which: &Which) -> Res<Self> {
-        let ix = SentryIx { program: ctx.program(App::Sentry)? };
+        let ix = SentryIx { program: ctx.program(App::Sentry)?, base: ctx.base() };
         let at = match (&which.sentry, &which.admin) {
             (Some(s), _) => crate::net::addr("--sentry", s)?,
             (None, Some(a)) => ix.sentry(&crate::net::addr("--admin", a)?),
@@ -374,9 +436,54 @@ impl Sentry {
         self.data[S::SOURCE]
     }
 
+    /// The seats, measurements, floors and provers the sentry accepts now.
     #[must_use]
-    pub fn seats(&self) -> Vec<Address> {
-        (0..usize::from(self.data[S::N_SEATS])).map(|i| self.data[S::SEATS + 32 * i..S::SEATS + 32 * i + 32].try_into().expect("32")).collect()
+    pub fn lists(&self) -> Lists {
+        reg::accept_of(&self.data).map(|a| Lists::of(&a)).unwrap_or_default()
+    }
+
+    /// The seats a reading is asked of: `named` (a seat name or address), or up to four the sentry
+    /// accepts, at random, none of `exclude` ([`crate::sentry::candidates`]).
+    pub fn seats_to_ask(&self, ctx: &Ctx, named: Option<&str>, exclude: &[Address]) -> Res<Vec<Address>> {
+        if let Some(n) = named {
+            return Ok(vec![ctx.seat(n)?.0]);
+        }
+        let l = self.lists();
+        let f = l.flat();
+        let mut seats = crate::sentry::candidates(ctx, &[f.accept()], exclude)?;
+        seats.truncate(rq::MAX_SEATS);
+        if seats.is_empty() {
+            return Err(format!(
+                "no seat the sentry {} accepts can be asked now: no listed seat this profile reaches, and no live attested seat with a listed measurement (name one with --seat)",
+                b58(&self.at)
+            ));
+        }
+        Ok(seats)
+    }
+
+    /// Close the seat readings of this sentry the profile's keypair paid for, recorded more than a
+    /// day ago (a lockfile attestation in progress may still count a younger one); how many.
+    pub fn reclaim(&self, ctx: &Ctx, out: &Out) -> Res<usize> {
+        /// About a day of slots.
+        const AGE: u64 = 216_000;
+        let me = ctx.keypair()?.address();
+        let filters = json!([
+            {"memcmp": {"offset": 0, "bytes": pqtlsn_sol_seat::chain::base58(&SR::MAGIC)}},
+            {"memcmp": {"offset": SR::SENTRY, "bytes": b58(&self.at)}},
+            {"memcmp": {"offset": SR::PAYER, "bytes": b58(&me)}},
+        ]);
+        let slot = ctx.chain.slot()?;
+        let old: Vec<Address> = ctx
+            .chain
+            .program_accounts(&self.ix.program, filters)?
+            .into_iter()
+            .filter(|(_, d)| reg::SeatReading::from_bytes(d).is_some_and(|r| r.slot.saturating_add(AGE) < slot))
+            .map(|(a, _)| a)
+            .collect();
+        for group in old.chunks(8) {
+            send(ctx, "sentry_close_reading", &group.iter().map(|a| self.ix.close_reading(me, *a)).collect::<Vec<_>>(), out)?;
+        }
+        Ok(old.len())
     }
 
     #[must_use]
@@ -390,9 +497,10 @@ impl Sentry {
             .ok_or_else(|| format!("{krate} {version}: not a crate name and version the sentry reads"))
     }
 
-    /// The question a reading of (crate, version) from `seat` asks, as the sentry reads it, pinning
-    /// the one of the sentry's keys the registry presents ([`answer::presented_key`]).
-    pub fn question(&self, ctx: &Ctx, krate: &str, version: &str, seat: &Address) -> Res<Question> {
+    /// The question a reading of (crate, version) from any of `seats` asks, as the sentry reads it,
+    /// pinning the one of the sentry's keys the registry presents ([`answer::presented_key`]), under
+    /// the check the registry's answers take ([`answer::keeper_check`]).
+    pub fn question(&self, ctx: &Ctx, krate: &str, version: &str, seats: &[Address], out: &Out) -> Res<Question> {
         let name = String::from_utf8_lossy(self.name()).into_owned();
         let source = self.source();
         let mut request = if source == reg::SOURCE_OSV {
@@ -408,14 +516,15 @@ impl Sentry {
         request.headers = Vec::new();
         let queries = reg::queries(source).ok_or("a sentry of an unknown source")?;
         let spki = answer::presented_key(ctx, &request.url, &self.keys())?;
+        let check = answer::keeper_check(ctx, &request, out)?;
         Ok(Question {
             request,
             query: queries[..reg::n_queries(source)].concat(),
-            seat: *seat,
+            seats: seats.to_vec(),
             pool: None,
             seat_fee: None,
             deadline_slots: None,
-            check: pqtlsn_sol_wire::policy::Check::Off,
+            check: Some(check),
             spki_sha256: Some(spki),
             template: Some(self.template(krate, version)?),
         })
@@ -452,23 +561,24 @@ impl Sentry {
 /// and closed: a value for the row (a lockfile flag sent with it).
 pub type Then<'a> = dyn FnMut(&Address, &Answer, &Out) -> Res<Value> + 'a;
 
-/// One reading of (crate, version) from `seat` under sentry `s`: the artifact tracked if new, the
-/// request created and answered in this process, a crates.io reading recorded with the seat's
+/// One reading of (crate, version) from any of `seats` under sentry `s` (the request lists them
+/// all; the first that serves a session is the reading's seat): the artifact tracked if new, the
+/// request created and answered in this process, a crates.io reading recorded with its seat's
 /// reading (an OSV one is not: the sentry keeps no OSV history), `then` run, the request settled
-/// and closed. The row: `line` (prose), request, state, values, the record's outcome.
-pub fn read_one(ctx: &Ctx, s: &Sentry, krate: &str, version: &str, seat: &Address, then: &mut Then<'_>, out: &Out) -> Res<Value> {
+/// and closed. The row: `line` (prose), request, its seat, state, values, the record's outcome.
+pub fn read_one(ctx: &Ctx, s: &Sentry, krate: &str, version: &str, seats: &[Address], then: &mut Then<'_>, out: &Out) -> Res<Value> {
     // An OSV sentry tracks nothing (the program refuses `Track` there): its readings flag advisories
     // and are not recorded.
     let osv = s.source() == reg::SOURCE_OSV;
     let art = if osv { None } else { Some(s.track(ctx, krate, version, out)?) };
-    let q = s.question(ctx, krate, version, seat)?;
+    let q = s.question(ctx, krate, version, seats, out)?;
     let made = answer::create(ctx, &q, out)?;
     let req = made.request;
     let worked = (|| -> Res<Value> {
         let ans = answer::answer(ctx, &req, &q, out)?;
         let recorded = if let (rq::FULFILLED, Some(art)) = (ans.state, art) {
             let me = ctx.keypair()?.address();
-            send(ctx, "sentry_record", &[s.ix.record(me, s.at, art, req, Some(*seat))], out).map(|_| ())
+            send(ctx, "sentry_record", &[s.ix.record(me, s.at, art, req, ans.seat, true)], out).map(|_| ())
         } else {
             Ok(())
         };
@@ -476,7 +586,7 @@ pub fn read_one(ctx: &Ctx, s: &Sentry, krate: &str, version: &str, seat: &Addres
         recorded.map_err(|e| format!("{} but its record was refused: {e}", ans.state_name))?;
         let values: Vec<Value> = ans.values.iter().map(|v| v.as_ref().map(|b| String::from_utf8_lossy(b).into_owned()).into()).collect();
         let alarm = art.and_then(|art| s.artifact_data(ctx, &art).ok()).and_then(|d| d.get(A::ALARM).copied()).unwrap_or(0);
-        let mut line = format!("request {} {}", b58(&req), ans.state_name);
+        let mut line = format!("request {} {} seat {}", b58(&req), ans.state_name, b58(&ans.seat));
         if ans.state == rq::FULFILLED && !osv {
             line.push_str("  recorded");
         }
@@ -485,7 +595,7 @@ pub fn read_one(ctx: &Ctx, s: &Sentry, krate: &str, version: &str, seat: &Addres
         }
         Ok(json!({
             "line": line, "crate": krate, "version": version, "source": if osv { "osv" } else { "crates.io" },
-            "request": b58(&req), "state": ans.state_name, "values": values, "date_unix": ans.date_unix,
+            "request": b58(&req), "seat": b58(&ans.seat), "state": ans.state_name, "values": values, "date_unix": ans.date_unix,
             "recorded": ans.state == rq::FULFILLED && !osv, "alarm": alarm, "then": then_v, "session_s": ans.session_s,
         }))
     })();
@@ -497,11 +607,12 @@ pub fn read_one(ctx: &Ctx, s: &Sentry, krate: &str, version: &str, seat: &Addres
     }
 }
 
-/// `sentry keep`: every listed version, every round.
+/// `sentry keep`: every listed version, every round, of the seat named or of seats the sentry
+/// accepts, chosen afresh for each reading.
 struct ListKeeper<'a> {
     ctx: &'a Ctx,
     sentry: Sentry,
-    seat: Address,
+    seat: Option<Address>,
     list: Vec<(String, String)>,
 }
 
@@ -521,7 +632,11 @@ impl Keeper for ListKeeper<'_> {
     }
 
     fn work(&mut self, (k, v): (String, String), out: &Out) -> Res<Value> {
-        read_one(self.ctx, &self.sentry, &k, &v, &self.seat, &mut |_, _, _| Ok(Value::Null), out)
+        let seats = match self.seat {
+            Some(s) => vec![s],
+            None => self.sentry.seats_to_ask(self.ctx, None, &[])?,
+        };
+        read_one(self.ctx, &self.sentry, &k, &v, &seats, &mut |_, _, _| Ok(Value::Null), out)
     }
 }
 
@@ -536,22 +651,42 @@ fn alarm_name(a: u8) -> &'static str {
 
 fn reading_json(r: &reg::Reading) -> Value {
     json!({
-        "request": b58(&r.request), "seat": b58(&r.seat), "checksum": hex(&r.checksum),
+        "request": b58(&r.request), "seat": b58(&r.seat), "prover": b58(&r.submitter), "checksum": hex(&r.checksum),
         "created_ns": r.created, "date": r.date, "slot": r.slot, "yanked": r.yanked,
+        "measurement": r.appraisal.map(|a| hex(&a.measurement)),
     })
+}
+
+/// The lists in words and JSON.
+pub fn print_lists(l: &Lists, out: &mut Out) {
+    let seats: Vec<String> = l.seats.iter().map(b58).collect();
+    let ms: Vec<String> = l.measurements.iter().map(|m| hex(m)).collect();
+    let provers: Vec<String> = l.provers.iter().map(b58).collect();
+    out.line(format!("  seats by address: {}", if seats.is_empty() { "none".into() } else { seats.join(" ") }));
+    if !ms.is_empty() {
+        out.line(format!(
+            "  any attested seat running: {} (TCB {}, evaluation >= {})",
+            ms.join(" "),
+            if l.floors.max_status == 0 { "UpToDate" } else { "UpToDate or SWHardeningNeeded" },
+            l.floors.min_tcb_eval
+        ));
+    }
+    out.line(format!("  provers: {}", if provers.is_empty() { "anyone (a reading is as good as its seat alone)".into() } else { provers.join(" ") }));
+    out.set("seats", seats);
+    out.set("measurements", ms);
+    out.set("floors", json!({"max_status": l.floors.max_status, "min_tcb_eval": l.floors.min_tcb_eval, "min_tcb_date": l.floors.min_tcb_date}));
+    out.set("provers", provers);
 }
 
 fn print_sentry(at: &Address, d: &[u8], out: &mut Out) {
     let name = String::from_utf8_lossy(&d[S::NAME..S::NAME + usize::from(d[S::NAME_LEN])]).into_owned();
     let source = if d[S::SOURCE] == reg::SOURCE_OSV { "osv" } else { "crates.io" };
     let keys: Vec<String> = (0..usize::from(d[S::N_KEYS])).map(|i| hex(&d[S::SPKIS + 32 * i..S::SPKIS + 32 * i + 32])).collect();
-    let seats: Vec<String> =
-        (0..usize::from(d[S::N_SEATS])).map(|i| b58(&d[S::SEATS + 32 * i..S::SEATS + 32 * i + 32].try_into().expect("32"))).collect();
     let max_age = u32::from_le_bytes(d[S::MAX_AGE..S::MAX_AGE + 4].try_into().expect("4"));
     let admin: Address = d[S::ADMIN..S::ADMIN + 32].try_into().expect("32");
     out.line(format!("sentry {} reads {name} ({source}), admin {}", b58(at), b58(&admin)));
     out.line(format!("  server keys spki-sha256 {}", keys.join(", ")));
-    out.line(format!("  seats {}", seats.join(" ")));
+    print_lists(&reg::accept_of(d).map(|a| Lists::of(&a)).unwrap_or_default(), out);
     out.line(format!("  readings at most {max_age} s old when recorded"));
     out.set("kind", "sentry");
     out.set("sentry", b58(at));
@@ -559,7 +694,6 @@ fn print_sentry(at: &Address, d: &[u8], out: &mut Out) {
     out.set("source", source);
     out.set("admin", b58(&admin));
     out.set("spki_sha256", keys);
-    out.set("seats", seats);
     out.set("max_age_s", max_age);
 }
 
@@ -577,12 +711,12 @@ fn print_artifact(at: &Address, d: &[u8], out: &mut Out) {
     out.set("yanked", d[A::YANKED] == 1);
     out.set("alarm", alarm_name(d[A::ALARM]));
     if let Some(h) = h.filter(|h| h.count > 0) {
-        out.line(format!("  first  checksum {} dated {} from seat {}", hex(&h.first.checksum), iso_date(h.first.date), b58(&h.first.seat)));
+        out.line(format!("  first  checksum {} dated {} {}", hex(&h.first.checksum), iso_date(h.first.date), served(&h.first)));
         out.line(format!(
-            "  latest checksum {} dated {} from seat {}{}",
+            "  latest checksum {} dated {} {}{}",
             hex(&h.latest.checksum),
             iso_date(h.latest.date),
-            b58(&h.latest.seat),
+            served(&h.latest),
             if h.latest.yanked { " (yanked)" } else { "" }
         ));
         out.set("first", reading_json(&h.first));
@@ -600,6 +734,12 @@ fn print_artifact(at: &Address, d: &[u8], out: &mut Out) {
     }
 }
 
+/// Which seat served a reading, how it is attested, and its prover: `from seat X (attested M…) by P`.
+fn served(r: &reg::Reading) -> String {
+    let how = r.appraisal.map_or(String::new(), |a| format!(" (attested, measurement {}…)", &hex(&a.measurement)[..12]));
+    format!("from seat {}{how}, proved by {}", b58(&r.seat), b58(&r.submitter))
+}
+
 /// Print the account at `address` if it is one of the sentry program's (by its magic); false if not.
 pub fn describe(_ctx: &Ctx, address: &Address, data: &[u8], out: &mut Out) -> Res<bool> {
     let magic = data.get(..8).unwrap_or_default();
@@ -610,16 +750,17 @@ pub fn describe(_ctx: &Ctx, address: &Address, data: &[u8], out: &mut Out) -> Re
     } else if magic == SR::MAGIC {
         let Some(sr) = reg::SeatReading::from_bytes(data) else { return Ok(false) };
         out.line(format!(
-            "seat reading {} of artifact {} by seat {}",
+            "seat reading {} of artifact {} {}",
             b58(address),
             b58(&data[SR::ARTIFACT..SR::ARTIFACT + 32].try_into().expect("32")),
-            b58(&sr.reading.seat)
+            served(&sr.reading)
         ));
         out.line(format!("  checksum {} dated {}, asked by {}", hex(&sr.reading.checksum), iso_date(sr.reading.date), b58(&sr.requester)));
         out.set("kind", "seat_reading");
         out.set("seat_reading", b58(address));
         out.set("reading", reading_json(&sr.reading));
         out.set("requester", b58(&sr.requester));
+        out.set("payer", b58(&sr.payer));
     } else {
         return Ok(false);
     }

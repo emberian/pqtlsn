@@ -500,7 +500,7 @@ const mintAccount = () => { const d = new Uint8Array(82); d[44] = 6; d[45] = 1; 
 function fulfilled(M, { requester, payer = requester, seat, submitter, query, value = "5" }) {
   const { L } = M;
   const cur = { head_len: L.request_head.len, magic: L.magic.request };
-  const head = fill({ ...L.request_head, len: cur.head_len, magic: cur.magic }, { STATE: L.states.FULFILLED, N_QUERIES: 1, REQUESTER: requester, PAYER: payer, SEAT: seat, SUBMITTER: submitter,
+  const head = fill({ ...L.request_head, len: cur.head_len, magic: cur.magic }, { STATE: L.states.FULFILLED, N_QUERIES: 1, REQUESTER: requester, PAYER: payer, N_SEATS: 1, SEATS: seat, SEAT: seat, SUBMITTER: submitter,
     RESULT_DATE: Math.floor(Date.now() / 1000) - 5, RESULT_KIND: 2, RESULT_LEN: value.length, RESULT_VALUE: M.utf8(value), DEADLINE_SLOT: SLOT + 1000 }, M);
   const d = new Uint8Array(cur.head_len + query.length);
   d.set(head);
@@ -577,6 +577,46 @@ test("escrow: a pool reading the page asked for is followed from the chain: FULF
     const submitAt = chain.sent.findIndex((t) => t.some((x) => x.program === DEV.escrow)), closeAt = chain.sent.findIndex((t) => t.some((x) => x.program === DEV.sol));
     assert.ok(submitAt < closeAt, "the bet took the reading before the request closed");
     assert.equal(await page.evaluate((k) => localStorage.getItem(k), `pqtlsn-pending escrow-proof devnet ${DEV.escrow} ${bet} ${A.address}`), null, "nothing left to resume");
+    assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+});
+
+test("escrow: a committed request its seat does not release is waited for until its release end, then settled and closed", { skip: NO_PW || ((RECORD || WRITE) && "replay only"), timeout: 180000 }, async () => {
+  const { chromium } = await import(PW);
+  const M = await siteModules();
+  const A = freshKeypair(), B = addrOf(48), owner = addrOf(49);
+  const seats = [addrOf(59), addrOf(60), DEV.seat];
+  const url = "https://api.kraken.com/0/public/Time", bet = addrOf(70), R = addrOf(71);
+  const query = M.es.encodeQuery(M.L, { pointer: "/result/unixtime" });
+  const window = M.L.request_consts.RELEASE_WINDOW_SLOTS;
+  // COMMITTED under a seat whose commit-by slot leaves its release end at `SLOT + endAfter`.
+  const committed = (endAfter) => {
+    const L = M.L, d = new Uint8Array(L.request_head.len + query.length);
+    d.set(fill({ ...L.request_head, magic: L.magic.request }, { STATE: L.states.COMMITTED, N_QUERIES: 1, REQUESTER: A.address, PAYER: A.address, N_SEATS: 1, SEATS: DEV.seat, SEAT: DEV.seat,
+      SUBMITTER: DEV.prover, DEADLINE_SLOT: SLOT + 1000, COMMIT_SLOT: SLOT - window, COMMIT_BY: SLOT - window + endAfter }, M));
+    d.set(query, L.request_head.len);
+    return { owner: DEV.sol, data: d };
+  };
+  const accounts = new Map([[DEV.mint, mintAccount()], [seats[0], seatAccount(M, A.address)], [seats[1], seatAccount(M, B)], [DEV.seat, seatAccount(M, owner)],
+    [bet, betAccount(M, { partyA: A.address, partyB: B, seats, url, query, state: 1 })], [R, committed(0)]]);
+  const chain = fakeDevnet(M, accounts, { onSend: (ixs) => { if (ixs.some((x) => x.program === DEV.sol && x.data[0] === M.L.tags.CLOSE_REQUEST)) accounts.delete(R); } });
+  const browser = await chromium.launch();
+  try {
+    const { page, errors } = await open(browser, "", null, { live: false, missing: chain.answer });
+    await injectWallet(page, A, "A");
+    await page.addInitScript(([k, v]) => localStorage.setItem(k, v), [`pqtlsn-pending escrow-proof devnet ${DEV.escrow} ${bet} ${A.address}`, JSON.stringify({ route: "pool", request: R, sig: "1".repeat(64), lastValid: 1000 })]);
+    await page.goto(`${base}/sol/escrow/#${new URLSearchParams({ bet, url })}`);
+    await page.locator("#connect:not([disabled])").click();
+    await page.locator("#actions button", { hasText: "resume it from the chain" }).click();
+    // The release end is the current slot: the seat may still release, so nothing is settled.
+    await page.locator("#bet-log", { hasText: "COMMITTED" }).waitFor({ timeout: 60000 });
+    assert.deepEqual(tagsSent(chain.sent, DEV.sol), [], "no Settle while the seat's release can still land");
+    // One slot past it: the program expires the request at Settle, and the page sends it.
+    accounts.set(R, committed(-1));
+    await page.locator("#bet-log .ok", { hasText: "the request is closed" }).waitFor({ timeout: 60000 }).catch(async (e) => { throw new Error(`${e.message}: ${await text(page, "#bet-log")}`); });
+    const T = M.L.tags;
+    assert.deepEqual(tagsSent(chain.sent, DEV.sol), [T.SETTLE, T.CLOSE_REQUEST]);
+    assert.deepEqual(tagsSent(chain.sent, DEV.escrow), [], "nothing submitted to the bet");
     assert.deepEqual(errors, []);
   } finally { await browser.close(); }
 });

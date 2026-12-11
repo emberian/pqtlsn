@@ -1,0 +1,11 @@
+# What this image's trust domain runs (/etc/pqtlsn-sol/image.toml in the measured initrd): one deployment,
+# the profile "mainnet" of profiles.toml beside it, as one seat identity at a time; a successor with a
+# fresh key replaces it when its key is spent. The pool is what every identity's sessions draw from
+# together, sized for the cheapest TDX shape, c4-standard-2 (2 vCPUs, 7 GB): the VM's memory less some
+# 1.4 GB for the kernel, the initrd and the identities' processes.
+max_sessions = 4
+memory_budget_mb = 5632
+
+[[deployment]]
+profile = "mainnet"
+identities = 1

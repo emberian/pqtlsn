@@ -11,7 +11,7 @@
 //! | point | knows | function | who calls it |
 //! |---|---|---|---|
 //! | `CreateRequest` | the policy | [`request`] | the program (authoritative), the requester's client and page before they send |
-//! | `Claim` | the policy | [`request`], [`servable_by`] | a pool prover's daemon before it claims and bonds |
+//! | before a session | the policy | [`request`], [`servable_by`] | a pool prover's daemon, before it dials a seat for an open request |
 //! | the hello | policy, session, deployment | [`serve`], [`deploy`], [`seat_serves`] | the seat before any work (authoritative: `pqtlsn_sol_seat`'s admission), the prover before it dials |
 //! | `Commit` | policy, the statement | [`serve`] on [`Session::of_statement`] | the program, as the backstop: nothing is first refused here |
 //!
@@ -29,7 +29,8 @@ pub use pqtlsn_wire::table::{Check, Engine, Session, Transport};
 axis! {
     /// Who commits the response (`account::request::MODE`).
     Mode {
-        /// Any prover claims it, is paid the prover fee, and reads the request from the account.
+        /// Any prover the request allows commits it, is paid the prover fee, and reads the request
+        /// from the account.
         Pool = 0 => "pool",
         /// The requester is its own prover.
         SelfProving = 1 => "self",
@@ -139,7 +140,7 @@ pub enum Who {
     Program,
     /// The seat, at its hello, before any work.
     Seat,
-    /// The prover, before it dials or claims.
+    /// The prover, before it dials.
     Prover,
 }
 
@@ -160,8 +161,8 @@ impl Who {
 pub enum At {
     /// `CreateRequest`: before anything is funded.
     Create,
-    /// The hello: after a claim (a pool prover's bond is posted), before any link, OT or
-    /// preprocessing, before a Jorts leaf or an RPC read is spent on the session.
+    /// The hello: before any link, OT or preprocessing, before a Jorts leaf or an RPC read is
+    /// spent on the session.
     Hello,
 }
 
@@ -352,7 +353,7 @@ pub const fn verdict(c: &Combination) -> Result<(), Refusal> {
 }
 
 /// Whether a prover that runs `engine`, reaching a seat of kind `seat`, can serve a request of
-/// policy `r` at all. A pool prover's daemon asks this before it claims (and bonds).
+/// policy `r` at all. A pool prover's daemon asks this before it dials a seat for a request.
 #[must_use]
 pub fn servable_by(r: &Request, engine: Engine, seat: SeatKind) -> bool {
     Session::all().any(|s| s.engine == engine && serve(r, &s).is_ok() && seat_serves(&s, seat).is_ok())
@@ -385,7 +386,7 @@ pub const TRUST: &[Trust] = &[
     Trust {
         name: "Pool (mode B)",
         applies: |r, _, _| matches!(r.mode, Mode::Pool),
-        forge: "the claimant and the seat; a seat's operator can claim with a fresh key, so in effect the seat alone",
+        forge: "the submitter and the seat; a seat's operator can commit with a fresh key, so in effect the seat alone",
         also: "A pool answer is as good as its seat. The prover sees every request byte. Extra prover keys add nothing.",
     },
     Trust {
@@ -410,7 +411,7 @@ pub const TRUST: &[Trust] = &[
         name: "Response check",
         applies: |r, _, _| !matches!(r.check, Check::Off),
         forge: "unchanged",
-        also: "Adds attribution (FAULTED) and, for a pool request, the claimant's bond.",
+        also: "Adds attribution (FAULTED) and, for a pool request, the submitter's bond, posted with its commitment.",
     },
     Trust {
         name: "Attested seat (section 8)",
@@ -418,6 +419,12 @@ pub const TRUST: &[Trust] = &[
         forge:
             "the submitter and a seat whose measured code misbehaves, or a broken TEE (Intel, the cloud's firmware, physical access, side channels)",
         also: "Removes trust in the seat's operator, adds a vendor.",
+    },
+    Trust {
+        name: "Several listed seats",
+        applies: |_, _, _| true,
+        forge: "any one listed seat in place of the seat: an answer is as good as the weakest seat the request lists",
+        also: "One seat is the default. With several, a seat that refuses or stalls costs one session attempt: another listed seat serves.",
     },
 ];
 

@@ -6,8 +6,9 @@ runs the notary's own daemon (the loop and the configuration of `pqtlsn notary s
 for deferred release plugged in: the notary part (its ML-DSA-87 key, the session, the certificate check, the
 receipt) needs no chain; the Jorts key, the seat account and the chain reads below are sol-pqtlsn's.
 
-On-chain, a seat is the one party that runs a session with a prover and, once the prover has fixed the response's
-ciphertext on-chain, releases its key share. It never sees the response, and it signs nothing about its content.
+On-chain, a seat is the one party that runs a session with a prover, endorses its statement and the response's
+records (as ciphertext) before the prover commits them, and, once the commitment is on-chain, releases its key share.
+It cannot read the response before the commitment.
 This page is for whoever operates one with `pqtlsn-sol seat run`. A seat in a browser tab is the page's (see the
 page's own notes); the rules on keys and the journal below hold for it too.
 
@@ -18,14 +19,15 @@ What a seat is on-chain, the release message and the fee table are in [`DESIGN.m
 | Key or file | What it does | Where |
 |---|---|---|
 | ML-DSA-87 link key (32-byte seed) | authenticates the seat's MPC links and signs off-chain receipts | `link.seed` in the seat's `keys` directory, or in a separate signer process (`pqtlsn-sol seat signer`, named by `serve.identity.signer_socket`) |
-| Jorts Everyday80 release key (32-byte seed) | signs on-chain releases; 1,024 one-time leaves, the last kept for the key's rotation | `release.seed` in the seat's `keys` directory, or in the signer |
-| The Jorts leaf journal | which leaves are spent, and which release each request account and statement got | beside the release seed, named by the key |
+| Jorts Everyday80 release key (32-byte seed) | endorses, on-chain, the statement of each session it serves to the end (one leaf each); 1,024 one-time leaves, the last kept for the key's rotation | `release.seed` in the seat's `keys` directory, or in the signer |
+| The Jorts leaf journal | which leaves are spent, and which endorsement each request account and statement got | beside the release seed, named by the key |
+| The release journal | one line per endorsed session: what the endorsement names, its release token and the seat's masked secret. **Secret material**: the masked secrets open the responses of commitments not yet released, and the tokens release them. Owner-only (0600) | `releases-<first 16 bytes of the seat address, hex>.journal` in the seat's `keys` directory, or, for a seat whose keys are in its signer, in `$PQTLSN_SOL_HOME/<profile>/seat-<name>/`; a seat in a browser tab keeps it in the page's own storage (the origin-private file system) |
 | The signer's statement journal | the statements the signer signed (one per session id) | the signer's `--journal` |
 | The profile's Solana keypair | created the seat account, receives its fees, pays for posting its releases, closes it | the profile's `keypair` |
 
 Keep the seeds on the machine that runs the seat (or its signer) and nowhere else online. The signer
 process is the way to keep both keys out of the process that talks to the network: it signs link
-transcripts, statements and releases only, one statement per session id, and journals each before it
+transcripts, statements and endorsements only, one statement per session id, and journals each before it
 answers.
 
 ## Setting it up
@@ -51,7 +53,6 @@ account = "<the seat's address>"
 tcp     = "seat.example.org:47910"            # where provers reach it
 keys    = "~/.config/pqtlsn-sol/devnet/seat-mine"
 min_fee = 300000000                           # DREGG base units: the least seat fee it works for
-chain_timeout_s = 300                         # how long a session waits for its commitment and posts its release
 
 [devnet.seats.mine.serve]
 listen = "0.0.0.0:47910"
@@ -69,47 +70,62 @@ idle = 60
 [devnet.seats.mine.serve.limits]
 puzzle_bits = 18
 [devnet.seats.mine.serve.limits.per_prover]
-sessions = 20
-failures = 3
+failures = 8
 window_s = 3600
 ```
 
+The `limits` above are what `seat create` writes (add `sessions = <n>` under `per_prover` for a rate cap per
+key). An honest prover pays the puzzle once a session, about a quarter of a second of CPU beside a 14 to 24 s
+session; eight failures an hour per submitter key is above what server faults, check refusals and late commitments
+give an honest key.
+
 4. Run it under a service manager with its own user: `pqtlsn-sol seat run mine`. It posts each release itself,
-   from the profile's keypair, and settles what it is owed. Tell the provers you serve where it listens
+   from the profile's keypair, at a priority fee of the profile's `priority_fee` or 10,000 micro-lamports per
+   compute unit, whichever is more, and settles what it is owed. At start it releases what its release journal
+   still owes (below). Tell the provers you serve where it listens
    (`tcp`): nothing on-chain carries a network address.
 
 ## Which requests it serves
 
 The seat refuses, at the prover's hello and before any work, every request that is not all of these:
-- a request account of the configured program, CLAIMED, before its deadline, by the prover in this hello:
-  after its ML-DSA signature and the puzzle, the prover signs the session id (which names the request account)
-  with its Solana key, and the seat checks that signature under the request's `SUBMITTER` (the key that claimed
-  it, or the requester of a self-proving request). Nobody else gets a session for that request;
-- naming this seat (the seat account holds this seat's release key, its link key, and the profile's keypair as
+- a request account of the configured program, OPEN, before its deadline, for the submitter this hello names:
+  after its ML-DSA signature and the puzzle, the prover's admission block names the request and the Solana key
+  that will commit, signed by that key over the session id, and the seat checks the signature and that the
+  request allows the key (a self-proving request its requester; a pool request the prover it names, or any).
+  The session's statement names that key and this seat, so no other key can commit it;
+- listing this seat (the seat account holds this seat's release key, its link key, and the profile's keypair as
   its owner): a seat serves only seat accounts its owner created;
 - a policy (request shape, engine, queries) this daemon implements;
-- a seat fee of at least `min_fee` (DREGG base units; default 0). The fee is the requester's offer,
-  fixed in the request; set the minimum to what a session costs you (CPU, memory, the release's
-  transaction fee) plus what you want for it;
+- a seat fee of at least `min_fee` (DREGG base units; default 0), and under the response check at least the
+  greater of it and `min_fee_checked`. The fee is the requester's offer, fixed in the request; set the minimums
+  to what a session costs you (CPU, memory, the release's transaction fee, a leaf of your key; what the check adds is in
+  DESIGN.md §5) plus what you want for it;
 - a server in `servers` (`null` serves any name), whose certificate chains to `roots` and whose key matches
   the request's pin;
 - under `serve.limits.provers` (hex SHA3-256 digests of prover ML-DSA-87 keys), a listed prover key;
 - under the seat entry's `prover_accounts` (`"<hex digest of a prover's ML-DSA-87 key>" = "<its Solana
-  address>"`), a listed prover key, for a request its listed Solana key claimed: a seat that serves only provers
+  address>"`), a listed prover key, for a session whose submitter is its listed Solana key: a seat that serves only provers
   you know. The hello proves both keys; the list is your choice of whom to work for. The prover runs with a
   long-term key and gives you its digest (the pin `pqtlsn-sol prover run` prints);
 - under `limits.per_prover`, a prover that has started fewer than `sessions` sessions here in the last
   `window_s` seconds, and fewer than `failures` that ended without this seat's release. Under chain order the
-  prover is its proven Solana key (the request's submitter), so a new key costs a claim on-chain first;
-  otherwise its ML-DSA key.
+  prover is the submitter key its admission proves, which costs nothing to make: the puzzle is what meters
+  fresh keys; otherwise its ML-DSA key. A prover that ran a whole session and lost the race to commit to another
+  is not charged a failure;
+- at most 2 sessions at once for one request in this seat process (`MAX_SESSIONS_PER_REQUEST`), so strangers
+  cannot hold a request's sessions; a session holds its place until it endorses, not through the wait for the
+  commitment. The
+  requester's own key is outside that bound and never refused by it, and is charged against the failure budget
+  like any key.
 
 **Prepared sessions** (`limits.prepared`, off unless set). Most of a session does not depend on its request:
 links, base OTs, preprocessing, the joint key share and the garbled handshake stages (8.5 of 14.1 s under the
 asymmetric engine, 16.9 of 24 s under the authenticated one, measured between two data centers). With
 `"prepared": { "per_key": 1, "max": 2, "ttl_s": 600 }` your seat lets a prover make that part before its request
 exists and bind the session to the request in one message (`bind`) just before the handshake. At the bind the
-seat runs every check it runs at the hello of an ordinary session: the request is claimed and before its
-deadline, the submitter's signature (over the bound session id), your listed prover account, the shape and
+seat runs every check it runs at the hello of an ordinary session: the request is open, before its deadline
+and lists this seat, the submitter's signature (over the bound session id) and that the request allows it, your
+listed prover account, the shape and
 response check, your minimum fee, your seat account's key, owner and link key.
 - Who may prepare: a prover key you list (`serve.limits.provers` or `prover_accounts`). For keys you do not
   list set `"puzzle_bits"` inside `prepared`; with neither, the configuration is refused.
@@ -122,7 +138,7 @@ response check, your minimum fee, your seat account's key, owner and link key.
   fresh joint key share each time), or bind several sessions to one request, as fast as your other limits allow.
   If that rate matters to you, set `limits.per_prover`. It bounds a key's sessions per window (each prepare is
   one), and counts as a failure of the key that prepared it a session never bound, or bound and ended without
-  a release. Under chain order a bound session counts against the request's submitter instead.
+  a release. Under chain order a bound session counts against its submitter key instead.
 - Your seat sees the server name and the redacted request of a prepared session before its bind, even if the
   bind never comes (`docs/DESIGN.md` §7). Never the private bytes.
 - Nothing of a prepared session is written to disk, by the seat or by the prover: its key share and
@@ -131,12 +147,12 @@ response check, your minimum fee, your seat account's key, owner and link key.
   session if your seat refuses.
 
 **What a seat fee buys.** The seat fee is paid for a release that lands, never for a session: a prover can run
-a session with you and never seal, and the request then expires with both fees back to its requester. The chain
-cannot say whose fault an unsealed session was, so the program attaches no fee to an attempt. Bound the cost of
-attempts yourself: the failure budget above, the puzzle, an allowlist (`provers`, `prover_accounts`) for a seat
-that serves known provers only. Under chain order the budget binds the request's Solana submitter, which must have
-claimed the request; without chain order and without a list an ML-DSA key is free to make, and the budget bounds one
-key while the puzzle bounds many.
+a whole session with you and never commit, which costs you the session and the leaf your endorsement spent, and
+the request then stays open for other provers or expires with both fees back to its requester. The chain cannot
+say whose fault an uncommitted session was, so the program attaches no fee to an attempt. The puzzle and the
+failure budget `seat create` writes bound the cost of attempts; an allowlist (`provers`, `prover_accounts`) makes a
+seat that serves known provers only. The budget binds a submitter key, and a key is free to make: the budget bounds
+one key while the puzzle bounds many.
 
 ## What it exposes to the network
 
@@ -157,27 +173,43 @@ enable `hold_connection_port`).
 
 ## The chain view
 
-The seat releases after it reads the request COMMITTED with its own statement digest, from the profile's RPC
-endpoints (one, or several on distinct hosts whose answers must then agree), at `finalized` commitment on every
+The seat releases after it reads the request COMMITTED with exactly the commitment it endorsed (this instance of
+the request, itself as the serving seat, the statement digest, `R`, the lock and the commit-by slot), from the
+profile's RPC endpoints (one, or several on distinct hosts whose answers must then agree), at `finalized` commitment on every
 cluster (local, devnet, mainnet, the browser seat, the attested image alike: about 13 s after the commitment
 lands). The profile's `commitment` is only what the seat's own transactions wait for. The
 seat trusts its RPC provider for its view of the chain; a dishonest provider is outside what this design defends
 against. The seat speaks TLS to an `https://` endpoint with pqtlsn's own client, which offers only
 `X25519MLKEM768` and ChaCha20-Poly1305: on 2026-12-10 the only keyless public devnet endpoint that accepted it was
 `api.devnet.solana.com` (`sol/DEVNET.md`). The release is posted until the view shows it
-finalized (again every 20 s until then: a post on a fork the cluster drops, or one the RPC lost, is posted again).
-A separate signer (`pqtlsn-sol seat signer`) reads its own view, finalized, and waits up to 40 s for it to show the
-commitment the seat asks it to release for.
+finalized (again every 20 s until then: a post on a fork the cluster drops, or one the RPC lost, is posted again),
+or until the release end passes.
+
+**Two windows, both in slots.** When the seat endorses, it signs a commit-by slot: the finalized slot it reads plus
+750 (`COMMIT_WINDOW_SLOTS`, about 300 s, enough for the largest upload under load), or the request's deadline if that
+comes first. The program takes the commitment only strictly before that slot. The seat waits for it, the token kept,
+reading the finalized slot first and the account after it, and gives up only once a slot at or past the commit-by
+slot was final before an account read that does not hold the commitment. A read that fails teaches it nothing: it
+reads again. Its release can then land until the release end, the commit-by slot plus 600
+(`RELEASE_WINDOW_SLOTS`), whenever in its bound the prover committed. A seat does not endorse when its key would
+expire before that release end. A commitment the program takes is therefore one your seat was still waiting for;
+under the authenticated engine, a commitment your seat does not release by the release end is logged against it.
+
+A separate signer (`pqtlsn-sol seat signer`) signs endorsements only, and reads its own view, finalized, to check each
+one first: its instance is the request's `CREATED_SLOT`, its commit-by slot is at most the deadline and more than 32
+slots past the signer's finalized slot, and the key's expiry is at least the release end. It holds no token and no
+masked secret, so it can endorse but never release.
 
 ## The Jorts key: leaves, rotation, expiry
 
-- Each release spends one leaf; a key has 1,023 for releases. The daemon refuses to sign once only the last
-  leaf is left: that leaf signs the key's rotation.
+- Each endorsement spends one leaf, whether or not the prover then commits; a key has 1,023 for endorsements.
+  The daemon refuses to endorse once only the last leaf is left: that leaf signs the key's rotation.
 - Rotate before you run out, or before the key's expiry slot, whichever comes first: `pqtlsn-sol seat rotate
   mine` makes the new release seed beside the old one, signs the rotation with the reserved leaf and posts it.
   Restart `seat run` afterwards. Rotation requires a live key: **an expired seat is dead**, and only closing it
   is left.
-- The program keeps a bitmap of the leaves each key has used on-chain and refuses a used one.
+- The program keeps a bitmap of the leaves each key has used on-chain (each `Commit` marks its endorsement's) and
+  refuses a used one.
 
 ## Backups, and what must never be restored
 
@@ -189,17 +221,31 @@ Back up, offline, encrypted:
 is the only record of which leaves have signed. A copy that is older than the live one has forgotten
 leaves the key already used, so the seat would sign a second message with a leaf that has signed one. A
 Jorts leaf is a one-time signature: two signatures under one leaf can let whoever holds both forge a third
-message for it. If the first of them never landed on-chain (a release signed but not posted, or posted to a
-request that then expired), the bitmap does not protect it, and the forged message can be posted under that
-leaf.
+message for it. If the first of them never landed on-chain (an endorsement no prover committed), the bitmap does
+not protect it, and the forged message can be posted under that leaf.
 
 The journal is append-only and synced before a signature leaves the process; the daemon takes an exclusive
 lock on it, so a second process on the same key and journal refuses to start. Copying the journal for
 inspection is harmless; putting a copy back is not.
 
-If the journal is lost or you cannot be sure it is the latest:
+**The release journal** is what a restart releases from: `seat run` reads it at start and releases every
+authenticated-engine session it endorsed whose commitment is on-chain inside its window, or still may be (its request
+open before the commit-by slot: it waits for that commitment as the session would have). An asymmetric one it does
+not: its prover's proof is checked inside the session, which the restart ended, so it expires unreleased, logged
+against nobody. A seat in a browser tab does the same when its page is opened again (its next "Serve", or "Release
+earlier sessions"), from the journals earlier tabs left in the page's storage; it serves no chain-ordered session
+when the browser gives the page no such storage, and the page says whether the browser granted it persistent
+storage (without it the browser may clear the journal while no tab of the page is open: reopen the page within the
+release window).
+Keep it on the seat's machine, owner-only, and never copy it anywhere less trusted: its masked secrets and tokens
+release, and open, every commitment not yet released. A seat that starts without it (lost, or a fresh machine)
+cannot release what it endorsed before, and each such commitment expires at its release end, logged against your
+seat under the authenticated engine. To restart without that, stop admitting sessions and wait until the last
+endorsement's release end (its commit-by slot plus 600 slots) has passed.
+
+If the leaf journal is lost or you cannot be sure it is the latest:
 1. stop the seat;
-2. do not sign any release with that key again;
+2. do not endorse anything with that key again;
 3. rotate with the reserved last leaf to a fresh key (`pqtlsn-sol seat rotate`) and start the seat on the new
    seed with a new, empty journal. If the rotation leaf may already have signed (a
    rotation you started and cannot account for), close the seat instead and create a new one.
@@ -215,10 +261,12 @@ journals would each sign a different statement for one session id, and nothing c
 
 The seat fee is paid to the owner's DREGG token account at `Settle`, when the seat's release landed in its
 window, on every outcome but one: a NO_ANSWER of a request without the response check returns the seat fee to
-the requester (without the check a bad tag cannot be told from a bad release; DESIGN.md §4 has the table). Anyone
+the requester (without the check a bad tag cannot be told from the prover's doing; DESIGN.md §4 has the table).
+A commitment that landed before the commit-by slot you signed and that you did not release by its release end is,
+under the authenticated engine, logged against your seat (`EXPIRED_SEAT_SILENT`, DESIGN.md §5). Anyone
 may settle, and nobody is paid to, so `seat run` settles what it is owed itself: it reads each request it
 released and, once the request concluded or its open grace passed, settles it. To retire a seat: stop accepting
-sessions and `pqtlsn-sol seat close mine`, at any time (`seat expire mine` first ends its key before its expiry slot); requests that name it are never released after that and
+sessions and `pqtlsn-sol seat close mine`, at any time (`seat expire mine` first ends its key before its expiry slot); requests it serves are never released after that and
 expire, and the ones it released before still settle to the owner.
 
 ## In a TEE: an attested seat (an option)

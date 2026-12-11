@@ -4,7 +4,7 @@ use crate::ctx::{Ctx, Global};
 use crate::out::{b58, parse_dregg, Out};
 use crate::profile::{self, Res};
 use crate::seat_host::{keys_dir, Keys, LINK_SEED, RELEASE_SEED};
-use pqtlsn_cli::daemon::{Config, EngineName};
+use pqtlsn_cli::daemon::{Config, EngineName, Limits, PerProver};
 use pqtlsn_cli::notarize::EngineChoice;
 use pqtlsn_crypto::hex;
 
@@ -56,6 +56,44 @@ pub fn run(g: &Global, a: Args, out: &mut Out) -> Res<()> {
 /// default: what `local up` makes its seat with.
 pub fn create(ctx: &mut Ctx, name: &str, listen: &str, servers: Option<Vec<String>>, out: &mut Out) -> Res<()> {
     make(ctx, name, listen, None, servers, None, 0, 10_000_000, out)
+}
+
+/// Leading zero bits of the hello puzzle a stock seat asks: about a quarter of a second of a
+/// prover's CPU (`docs/RUNNING_A_SEAT.md`), once per session against a session of 14 to 24 s, and
+/// what makes a fresh submitter key cost something, since the failure budget binds one key.
+pub const STOCK_PUZZLE_BITS: u8 = 18;
+/// Sessions of one submitter key a stock seat lets end without its release in
+/// [`STOCK_FAILURE_WINDOW_S`] before it refuses the key's hellos: a session that endorsed and was
+/// never committed, or broke off, is one (losing a race to another commitment is not). An honest
+/// key fails when its server misbehaves under the response check, or its commitment cannot land in
+/// time; eight an hour is above that, and below what a sitter spends leaves at.
+pub const STOCK_FAILURES: u32 = 8;
+/// The window [`STOCK_FAILURES`] counts in (seconds).
+pub const STOCK_FAILURE_WINDOW_S: u64 = 3_600;
+
+/// The daemon configuration `seat create` writes: listening on `listen`, serving `engines` and
+/// `servers` (`None`: the defaults), with the hello puzzle and a per-key failure budget on
+/// ([`STOCK_PUZZLE_BITS`], [`STOCK_FAILURES`]), so a stock seat bounds what provers that never
+/// commit cost it (each such session spends one of its key's endorsements).
+#[must_use]
+pub fn stock_serve(listen: &str, engines: Option<Vec<EngineName>>, servers: Option<Vec<String>>) -> Config {
+    Config {
+        listen: listen.to_string(),
+        identity: None,
+        engines,
+        servers,
+        roots: None,
+        max_sessions: None,
+        memory_budget_mb: None,
+        deadlines_s: None,
+        limits: Some(Limits {
+            puzzle_bits: Some(STOCK_PUZZLE_BITS),
+            per_prover: Some(PerProver { sessions: None, failures: Some(STOCK_FAILURES), window_s: Some(STOCK_FAILURE_WINDOW_S) }),
+            ..Limits::default()
+        }),
+        roster_file: None,
+        log: None,
+    }
 }
 
 /// The address provers reach a daemon listening on `listen` at: the same, with an unspecified
@@ -117,7 +155,7 @@ fn make(
     let landed = ctx.chain.send("create_seat", &[ix.create_seat(owner.address(), &genesis, &pk, expiry, &link_hash)], &[&owner])?;
     out.note(landed.line());
     // The journal is made now, beside the seed, so the count printed is the key's own.
-    let left = keys.release_key()?.releases_left();
+    let left = keys.release_key()?.endorsements_left();
     ctx.profile.seats.insert(
         name.to_string(),
         profile::Seat {
@@ -125,26 +163,14 @@ fn make(
             tcp: Some(tcp.clone()),
             keys: Some(dir.clone()),
             min_fee,
-            serve: Some(Config {
-                listen: listen.to_string(),
-                identity: None,
-                engines,
-                servers,
-                roots: None,
-                max_sessions: None,
-                memory_budget_mb: None,
-                deadlines_s: None,
-                limits: None,
-                roster_file: None,
-                log: None,
-            }),
+            serve: Some(stock_serve(listen, engines, servers)),
             ..profile::Seat::default()
         },
     );
     ctx.save()?;
     out.line(format!("keys {}/{{{LINK_SEED},{RELEASE_SEED}}} (0600)", dir.display()));
     out.line(format!(
-        "seat {} created (release key {} releases left, link key pin {}); added to profile \"{}\" as \"{name}\", reached at {tcp}",
+        "seat {} created (release key {} endorsed sessions left, link key pin {}); added to profile \"{}\" as \"{name}\", reached at {tcp}",
         b58(&seat),
         super::count(u64::from(left)),
         hex(&pin),
@@ -155,9 +181,43 @@ fn make(
     out.set("profile", ctx.name.clone());
     out.set("keys", dir.display().to_string());
     out.set("pin", hex(&pin));
-    out.set("releases_left", left);
+    out.set("endorsements_left", left);
     out.set("expiry_slot", expiry);
     out.set("tcp", tcp);
     out.set("tx", landed.json());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Fix 7 (lifecycle 2.7 row 5): a stock seat's daemon, as `seat run` builds it from the
+    /// configuration `seat create` writes, asks the hello puzzle and keeps a failure budget per
+    /// submitter key: a key whose sessions end without the seat's release that often is refused,
+    /// another key is not, and the budget's failures leave the window.
+    #[test]
+    fn a_stock_seat_asks_a_puzzle_and_keeps_a_failure_budget() {
+        use pqtlsn_mpc::remote::ProverLedger;
+        let hooks = pqtlsn_cli::daemon::Hooks {
+            identity: Some(std::sync::Arc::new(pqtlsn_crypto::mldsa::SigningKey::from_seed(&[1; 32]))),
+            deferred: Some(pqtlsn_mpc::release::Ledger::new(std::time::Duration::from_secs(1)).seat()),
+            ..pqtlsn_cli::daemon::Hooks::default()
+        };
+        let built = pqtlsn_cli::daemon::check(&stock_serve("127.0.0.1:0", None, None), &hooks, None).unwrap();
+        assert_eq!(built.limits.puzzle_bits, STOCK_PUZZLE_BITS);
+        let (budget, _) = built.limits.per_prover.expect("a per-key budget");
+        assert_eq!((budget.failures, budget.window), (STOCK_FAILURES, std::time::Duration::from_secs(STOCK_FAILURE_WINDOW_S)));
+        let ledger = ProverLedger::default();
+        let t0 = std::time::Instant::now();
+        for i in 0..STOCK_FAILURES {
+            let at = t0 + std::time::Duration::from_secs(u64::from(i));
+            ledger.admit([1; 32], &budget, at).expect("within the budget");
+            ledger.finish([1; 32], at, false);
+        }
+        let next = t0 + std::time::Duration::from_secs(60);
+        assert_eq!(ledger.admit([1; 32], &budget, next), Err(&b"prover over its failure budget"[..]));
+        assert!(ledger.admit([2; 32], &budget, next).is_ok(), "another key");
+        assert!(ledger.admit([1; 32], &budget, t0 + budget.window + std::time::Duration::from_secs(1)).is_ok(), "the failures left the window");
+    }
 }

@@ -34,7 +34,7 @@ use pqtlsn_attest::host::{CollateralV3, HostSha};
 use pqtlsn_attest::{binding, test_pki};
 use pqtlsn_crypto::keccak::Keccak256;
 use pqtlsn_sol_client::{attest, canned, net, program_data, token, Ix, DREGG_MINT_MAINNET, TOKEN_2022};
-use pqtlsn_sol_seat::commit::{self, Commitment};
+use pqtlsn_sol_seat::commit::{self, Bond, Commitment};
 use pqtlsn_sol_seat::jorts::JortsKey;
 use pqtlsn_sol_wire::account::{request as rq, seat as st};
 use pqtlsn_sol_wire::attest::{self as wa, attestation as at};
@@ -1045,9 +1045,12 @@ impl W {
         let mut d = vec![0u8];
         d.extend((30 * DAY as u32).to_le_bytes());
         d.extend(me);
-        for v in [PROVER_FEE, SEAT_FEE, DEADLINE_IN, 300] {
+        for v in [PROVER_FEE, SEAT_FEE, DEADLINE_IN] {
             d.extend(v.to_le_bytes());
         }
+        // The consumer's requests are checked, as `pqtlsn-sol consumer init` makes them; tags only,
+        // as for a server whose answer does not end with close_notify (the records here do not).
+        d.push(rq::CHECK_TAGS);
         d.extend([0u8; 32]);
         d.extend(SPKI);
         d.push(SERVER_NAME.len() as u8);
@@ -1123,14 +1126,15 @@ impl W {
         req
     }
 
-    /// The session whose statement the world's owner commits for `req`: the server's [`answer`]
-    /// sealed under `sats`.
-    fn session(&self, req: Address, sats: [u8; 32]) -> canned::Session {
+    /// The session whose statement the world's owner commits for `req` with `seat`: the server's
+    /// [`answer`] sealed under `sats`.
+    fn session(&self, req: Address, seat: &Address, sats: [u8; 32]) -> canned::Session {
         let ctx = canned::Context {
             program_id: self.program,
             genesis: GENESIS,
             request_account: req,
             submitter: self.owner.pubkey(),
+            seat: *seat,
             server_id: pqtlsn_wire::digest::server_id(&Keccak256, SERVER_NAME, &SPKI).unwrap(),
             template: pqtlsn_wire::digest::template_digest(&Keccak256, &template_bytes()),
             time_unix: self.now() as u64,
@@ -1138,51 +1142,78 @@ impl W {
         canned::session(&ctx, sats, sats, canned::records(&canned::Spec::new(&answer()), &sats))
     }
 
-    /// The world's owner commits `s` for `req`, uploads its records and seals the buffer, in the
-    /// transactions the prover sends ([`commit::upload`]): the request is committed.
-    fn commit(&mut self, req: Address, seat: &Address, s: &canned::Session) {
-        let (buf, statement) = (s.buffer(), s.statement_bytes());
-        let c = Commitment {
-            program: self.program,
-            submitter: self.owner.pubkey(),
-            request: req,
-            seat: *seat,
-            statement: &statement,
-            records: &buf,
-            pad: s.pad,
-            salt: s.salt,
-        };
-        let rent = self.svm.minimum_balance_for_rent_exemption(rq::BUFFER_HEAD + buf.len());
-        let blockhash = self.svm.latest_blockhash();
-        for stage in commit::upload(&c, true, rent, |ixs| v1_tx(ixs, &[&self.owner], blockhash).is_ok()) {
-            for ixs in stage {
-                self.send("Commit/Write/Seal", &ixs).unwrap_or_else(|(_, e)| panic!("{e}"));
-            }
-        }
+    /// The release token of the seat's endorsement for `req` (the seat draws one per session).
+    fn token(req: &Address) -> [u8; 32] {
+        use pqtlsn_wire::Keccak;
+        Keccak256.hashv(&[b"attest-test/token", req])
+    }
+
+    /// The world's owner commits `s` for `req` with the endorsement of `seat`'s `key` on `leaf`
+    /// (under the lock of [`W::token`], this instance of the request, the records' `R` and a
+    /// commit-by slot one commit window ahead, at most the deadline, as a seat signs it), uploading
+    /// it and the records in the transactions the prover sends ([`commit::upload`], the bond's
+    /// accounts for a request that takes one): the request is committed.
+    fn commit(&mut self, req: Address, seat: &Address, s: &canned::Session, key: &JortsKey, leaf: u32) {
+        self.try_commit(req, seat, s, key, leaf).unwrap_or_else(|(_, e)| panic!("{e}"));
         assert_eq!(self.data(&req)[rq::STATE], rq::COMMITTED);
     }
 
-    /// The consumer's request `nonce` of `seat`, claimed and committed by the world's owner.
-    fn committed(&mut self, c: &Consumer, nonce: u64, seat: &Address) -> (Address, canned::Session) {
+    /// [`W::commit`], the program's refusal of a transaction returned.
+    fn try_commit(&mut self, req: Address, seat: &Address, s: &canned::Session, key: &JortsKey, leaf: u32) -> Result<(), (u64, String)> {
+        let (buf, statement) = (s.buffer(), s.statement_bytes());
+        let d = self.data(&req);
+        let at = |o: usize| u64::from_le_bytes(d[o..o + 8].try_into().unwrap());
+        let slot = self.svm.get_sysvar::<solana_clock::Clock>().slot;
+        let e = s.endorsement(
+            self.program,
+            req,
+            at(rq::CREATED_SLOT),
+            *seat,
+            (slot + pqtlsn_sol_seat::chain::COMMIT_WINDOW_SLOTS).min(at(rq::DEADLINE_SLOT)),
+        );
+        let e = pqtlsn_sol_wire::release::Endorsement { lock: pqtlsn_sol_wire::release::lock(&Keccak256, &Self::token(&req)), ..e };
+        let endorsement = e.in_buffer(&key.sign(leaf, &e.digest(&Keccak256), &[leaf as u8; 20]).unwrap());
+        let owner = self.owner.pubkey();
+        let bond = (rq::bond(&self.data(&req)) != Some(0)).then(|| {
+            let b = Bond::of(&self.program, &owner, &req, &self.ix.mint);
+            self.put(b.prover_token, token::account(&self.ix.mint, &owner, 10 * SEAT_FEE));
+            b
+        });
+        let c = Commitment {
+            program: self.program,
+            submitter: owner,
+            request: req,
+            seat: *seat,
+            statement: &statement,
+            endorsement: &endorsement,
+            records: &buf,
+            pad: s.pad,
+            salt: s.salt,
+            bond,
+        };
+        let rent = self.svm.minimum_balance_for_rent_exemption(rq::BUFFER_RECORDS + buf.len());
+        let blockhash = self.svm.latest_blockhash();
+        for stage in commit::upload(&c, true, rent, |ixs| v1_tx(ixs, &[&self.owner], blockhash).is_ok()) {
+            for ixs in stage {
+                self.send("Write/Commit", &ixs)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The consumer's request `nonce` of `seat`, committed by the world's owner with the
+    /// endorsement of `seat`'s `key` on `leaf`.
+    fn committed(&mut self, c: &Consumer, nonce: u64, seat: &Address, key: &JortsKey, leaf: u32) -> (Address, canned::Session) {
         let req = self.ask(c, nonce, seat);
-        self.send("Claim", &[self.ix.claim(self.owner.pubkey(), req)]).unwrap_or_else(|(_, e)| panic!("{e}"));
-        let s = self.session(req, [nonce as u8 ^ 0x66; 32]);
-        self.commit(req, seat, &s);
+        let s = self.session(req, seat, [nonce as u8 ^ 0x66; 32]);
+        self.commit(req, seat, &s, key, leaf);
         (req, s)
     }
 
-    /// The release of `s` for `req`, signed by `key` with `leaf`, posted by the world's owner.
-    fn release(&mut self, req: Address, seat: &Address, s: &canned::Session, key: &JortsKey, leaf: u32) -> Result<u64, (u64, String)> {
-        let rel = pqtlsn_sol_wire::release::SeatRelease {
-            program_id: self.program,
-            request: req,
-            statement_digest: s.statement_digest(),
-            resp_commit: s.resp_commit,
-            n_records: s.records.len() as u32,
-            masked: s.masked(),
-        };
-        let sig = key.sign(leaf, &rel.digest(&Keccak256), &[leaf as u8; 20]).unwrap();
-        self.send("Release", &[self.ix.release(self.owner.pubkey(), req, *seat, &rel.masked, &sig)])
+    /// The seat's release of `s` for `req` (its masked secret and the token of its lock), posted by
+    /// the world's owner.
+    fn release(&mut self, req: Address, seat: &Address, s: &canned::Session) -> Result<u64, (u64, String)> {
+        self.send("Release", &[self.ix.release(self.owner.pubkey(), req, *seat, &s.masked(), &Self::token(&req))])
     }
 
     /// Anyone opens the released `req` to its conclusion.
@@ -1277,12 +1308,13 @@ fn rotation(w: &W, seat: &Address, key: &JortsKey, leaf: u32, to: &[u8; 40]) -> 
     w.ix.rotate_seat_root(w.owner.pubkey(), *seat, to, SEAT_EXPIRY + 5, &sig)
 }
 
-const NOT_FRESH: &str = "a seat that rotated or released is not attested afterwards";
+const NOT_FRESH: &str = "a seat that rotated or endorsed a commitment is not attested afterwards";
 
-/// A seat is attested only if it never rotated and never released. The first case is the forgery
+/// A seat is attested only if it never rotated and no commitment took its endorsement. The first
+/// case is the forgery
 /// the read-time check took before this rule (it passed against main at 161f293): a host boots an
 /// honest TD and never registers it, creates a seat of its own key naming the TD's link key,
-/// lands an answer of its own making under its key, rotates the seat to the TD's key and
+/// lands an answer of its own making endorsed by its key, rotates the seat to the TD's key and
 /// registers the TD's quote for it, which binds the key and the link key but not the seat. The
 /// record would say the honest measurement for a seat whose earlier answer no TD signed.
 #[test]
@@ -1294,13 +1326,13 @@ fn test_pki_a_seat_that_released_or_rotated_is_not_attested_afterwards() {
     let (k1, link) = (td_key().public_key(), [0x1c; 32]);
     let (quote, collateral) = w.quote(&k1, &link, NEWEST_SLOT, &spec);
     w.post_all(&quote, &collateral, &TEST_ROOT);
-    // The host's seat: its own key, the TD's link key hash. An answer released under its key.
+    // The host's seat: its own key, the TD's link key hash. An answer endorsed by its key.
     let seat = w.seat(&host_key().public_key(), &link);
-    let (req, s) = w.committed(&c, 1, &seat);
-    w.release(req, &seat, &s, host_key(), 3).unwrap_or_else(|(_, e)| panic!("{e}"));
+    let (req, s) = w.committed(&c, 1, &seat, host_key(), 3);
+    w.release(req, &seat, &s).unwrap_or_else(|(_, e)| panic!("{e}"));
     w.open(req);
     assert_eq!(w.data(&req)[rq::STATE], rq::FULFILLED);
-    // Released, not rotated: a quote of the seat's own key (any TD can make one) is refused.
+    // Endorsed, not rotated: a quote of the seat's own key (any TD can make one) is refused.
     let (own, _) = w.quote(&host_key().public_key(), &link, NEWEST_SLOT, &spec);
     let ixs = w.register(&owner, &seat, &own, &link, b"", NEWEST_SLOT);
     assert_refused(w.send("Register (a seat that released)", &ixs), NOT_FRESH);
@@ -1313,7 +1345,7 @@ fn test_pki_a_seat_that_released_or_rotated_is_not_attested_afterwards() {
     assert!(w.attestation(&seat).is_empty() && w.attested_until(&seat) == 0);
     assert_eq!(w.attested_answer(&req, &seat), None);
     assert_custom(w.use_attested(&c, 1, &seat), 10, "the answer the host signed is not an attested one");
-    // Rotated, never released under either key: refused all the same (the key the quote binds is
+    // Rotated, never endorsing a commitment: refused all the same (the key the quote binds is
     // not the one the seat was created with).
     let other = w.seat(&other_key().public_key(), &link);
     let rotate = rotation(&w, &other, other_key(), 5, &[0x33; 40]);
@@ -1340,12 +1372,15 @@ fn test_pki_an_attested_seat_never_rotates() {
     assert_eq!(w.data(&seat)[st::PK_SEED..st::PK_SEED + 40], td_key().public_key());
 }
 
-/// An attested seat releases only while a registration of it counts. After its two days it lands
-/// nothing: a request that waits for it expires with the
-/// seat silent and unpaid, everything back with the requester. A fresh quote registered, it
-/// releases again. A seat that was never attested is held to no time.
+/// Coordinator (a): an attested seat's registration is read at `Commit`, never at `Release`. A
+/// request committed while the registration counts is released after it lapsed (a host that
+/// withholds renewals cannot make the seat silent inside its window), the seat is paid, and the
+/// answer is attested by the record (the endorsement was taken while a registration counted). A
+/// `Commit` once the registration lapsed is refused (`ATTESTATION_LAPSED`) and moves nothing; a
+/// fresh quote registered, the seat is committed with again. A seat that was never attested is
+/// held to no time.
 #[test]
-fn test_pki_a_lapsed_attested_seat_releases_nothing_and_is_not_paid() {
+fn test_pki_a_lapsed_attested_seat_releases_what_it_endorsed_and_takes_no_new_commitment() {
     let (mut w, spec) = test_world();
     let m = measurement_of(&spec);
     let c = w.consumer(&[m]);
@@ -1355,48 +1390,51 @@ fn test_pki_a_lapsed_attested_seat_releases_nothing_and_is_not_paid() {
     let worker = unique();
     w.put(worker, token::account(&test_mint(), &w.owner.pubkey(), 10 * SEAT_FEE));
 
-    // A request committed while the registration counts.
-    let (req, s) = w.committed(&c, 1, &seat);
+    // A request committed while the registration counts, its endorsement on leaf 1.
+    let (req, s) = w.committed(&c, 1, &seat, td_key(), 1);
+    let mut leaves = [0u8; 128];
+    leaves[0] = 1 << 1;
+    assert_eq!(w.data(&seat)[st::LEAVES..st::BUMP], leaves, "the commitment took the endorsement's leaf");
 
-    // The last second of the registration counts; the next does not.
+    // The registration lapses (the last second counts, the next does not) before the release.
     w.set_clock(SLOT, registered + 2 * DAY + 1);
-    assert_custom(w.release(req, &seat, &s, td_key(), 1), 33, "a release after the registration lapsed");
-    assert_eq!(w.data(&req)[rq::STATE], rq::COMMITTED);
-    assert_eq!(w.data(&seat)[st::LEAVES..st::BUMP], [0u8; 128], "no leaf was spent");
-
-    // The request waits out its release window and expires with the seat silent: nothing to the
-    // seat's owner, everything back with the requester.
     let (funds, earned) = (w.balance(&c.token), w.balance(&worker));
-    let late = SLOT + DEADLINE_IN + 1;
-    w.set_clock(late, registered + 2 * DAY + 1);
+    let bond = rq::bond(&w.data(&req)).unwrap();
+    assert_ne!(bond, 0, "a checked pool request holds the prover's bond");
+    w.release(req, &seat, &s).unwrap_or_else(|(_, e)| panic!("a release of a commitment taken in time: {e}"));
+    w.open(req);
+    assert_eq!(w.data(&req)[rq::STATE], rq::FULFILLED);
+    assert_eq!(w.attested_answer(&req, &seat), Some(m), "attested: the endorsement was taken while the registration counted");
+    // The seat is paid for it: the world's owner is the seat's owner and the prover (`worker` is
+    // its account in both roles), so the worker gets both fees and the bond.
     w.settle(req, &seat, worker, c.token).unwrap_or_else(|(_, e)| panic!("{e}"));
-    let d = w.data(&req);
-    assert_eq!(
-        (d[rq::STATE], u32::from_le_bytes(d[rq::RESULT_CODE..rq::RESULT_CODE + 4].try_into().unwrap())),
-        (rq::EXPIRED, rq::EXPIRED_SEAT_SILENT)
-    );
-    assert_eq!(w.balance(&worker), earned, "a lapsed seat is not paid");
-    assert_eq!(w.balance(&c.token) - funds, rq::escrow_total(PROVER_FEE, SEAT_FEE).unwrap(), "the requester has everything back");
-    assert_eq!(w.attested_answer(&req, &seat), None, "an expired request is no answer");
+    assert_eq!(w.balance(&worker), earned + PROVER_FEE + SEAT_FEE + bond, "the seat paid after the lapse");
+    assert_eq!(funds, w.balance(&c.token), "nothing back with the requester");
 
-    // A fresh quote registered, the same seat releases again, and its answers are attested.
+    // A commitment after the lapse is refused, and moves nothing.
+    let req2 = w.ask(&c, 2, &seat);
+    let s2 = w.session(req2, &seat, [0x64; 32]);
+    assert_custom(w.try_commit(req2, &seat, &s2, td_key(), 2).map(|()| 0), 33, "a Commit after the registration lapsed");
+    assert_eq!(w.data(&req2)[rq::STATE], rq::OPEN);
+    assert_eq!(w.data(&seat)[st::LEAVES..st::BUMP], leaves, "the refused Commit took no leaf");
+
+    // A fresh quote registered, the seat is committed with and releases again.
     w.renew(&seat, td_key(), &link, &spec).unwrap_or_else(|(_, e)| panic!("{e}"));
     assert_eq!(i64::from(w.attested_until(&seat)), registered + 4 * DAY + 1);
-    let (req2, s2) = w.committed(&c, 2, &seat);
-    w.set_clock(late, registered + 4 * DAY + 1);
-    w.release(req2, &seat, &s2, td_key(), 3).unwrap_or_else(|(_, e)| panic!("{e}"));
-    assert_eq!(w.attested_answer(&req2, &seat), Some(m), "released: in the registration's last second");
+    let (req3, s3) = w.committed(&c, 3, &seat, td_key(), 3);
+    w.release(req3, &seat, &s3).unwrap_or_else(|(_, e)| panic!("{e}"));
+    assert_eq!(w.attested_answer(&req3, &seat), Some(m));
 
-    // A seat that was never attested releases days after its request was committed, as before,
-    // and its answer is no attested one.
+    // A seat that was never attested releases long after, as before, and its answer is no
+    // attested one.
     let plain = w.seat(&host_key().public_key(), &link);
-    let (req3, s3) = w.committed(&c, 3, &plain);
-    w.set_clock(late, registered + 30 * DAY);
-    w.release(req3, &plain, &s3, host_key(), 3).unwrap_or_else(|(_, e)| panic!("{e}"));
-    assert_eq!((w.data(&req3)[rq::STATE], w.attested_until(&plain)), (rq::RELEASED, 0));
-    assert_eq!(w.attested_answer(&req3, &plain), None);
-    w.open(req3);
-    assert_custom(w.use_attested(&c, 3, &plain), 10, "a plain seat's answer is not taken by measurement");
+    let (req4, s4) = w.committed(&c, 4, &plain, host_key(), 3);
+    w.set_clock(SLOT, registered + 30 * DAY);
+    w.release(req4, &plain, &s4).unwrap_or_else(|(_, e)| panic!("{e}"));
+    assert_eq!((w.data(&req4)[rq::STATE], w.attested_until(&plain)), (rq::RELEASED, 0));
+    assert_eq!(w.attested_answer(&req4, &plain), None);
+    w.open(req4);
+    assert_custom(w.use_attested(&c, 4, &plain), 10, "a plain seat's answer is not taken by measurement");
     w.print();
 }
 
@@ -1412,8 +1450,8 @@ fn test_pki_an_attested_answer_outlives_its_seat() {
         let m = measurement_of(&spec);
         let c = w.consumer(&[m]);
         let seat = w.attested_seat(td_key(), &[0x1c; 32], &spec);
-        let (req, s) = w.committed(&c, 1, &seat);
-        w.release(req, &seat, &s, td_key(), 1).unwrap_or_else(|(_, e)| panic!("{e}"));
+        let (req, s) = w.committed(&c, 1, &seat, td_key(), 1);
+        w.release(req, &seat, &s).unwrap_or_else(|(_, e)| panic!("{e}"));
         w.open(req);
         assert_eq!(w.data(&req)[rq::STATE], rq::FULFILLED);
 

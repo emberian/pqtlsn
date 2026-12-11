@@ -1,4 +1,5 @@
 import PqTlsn.Circuit.Sha256
+import PqTlsn.Circuit.Agree
 import PqTlsn.Circuit.Aes
 import PqTlsn.Circuit.AppStage
 import PqTlsn.Circuit.Arith
@@ -24,6 +25,7 @@ import PqTlsn.Circuit.Text
 (expected: at most `propext`, `Classical.choice`, `Quot.sound`). Printed on every build and
 checked by `ci/lean_axioms.py`, which also requires every theorem the emitter names to be here. -/
 
+#print axioms PqTlsn.Circuit.Agree.differ_eval
 #print axioms PqTlsn.Circuit.Aes.cipher_circuit_eval
 #print axioms PqTlsn.Circuit.Aes.expand_circuit_eval
 #print axioms PqTlsn.Circuit.AppStage.appStage_eval

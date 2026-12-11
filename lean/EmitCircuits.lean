@@ -19,6 +19,7 @@ import PqTlsn.Circuit.Stages384
 import PqTlsn.Circuit.Hybrid384
 import PqTlsn.Circuit.Aes
 import PqTlsn.Circuit.Gf128
+import PqTlsn.Circuit.Agree
 
 open PqTlsn.Circuit.XorAnd PqTlsn.Circuit.Prog PqTlsn.Circuit.Text
 
@@ -79,6 +80,8 @@ def programs : List (String × Prog × String) :=
    ("release_masked_h48", PqTlsn.Circuit.Release.maskProg 48, "PqTlsn.Circuit.Release.mask_eval"),
    ("pad_commit_h32", PqTlsn.Circuit.Release.padCommitProg 32, "PqTlsn.Circuit.Release.padCommit_eval"),
    ("pad_commit_h48", PqTlsn.Circuit.Release.padCommitProg 48, "PqTlsn.Circuit.Release.padCommit_eval"),
+   ("transcript_differ_h32", PqTlsn.Circuit.Agree.differProg 32, "PqTlsn.Circuit.Agree.differ_eval"),
+   ("transcript_differ_h48", PqTlsn.Circuit.Agree.differProg 48, "PqTlsn.Circuit.Agree.differ_eval"),
    ("key_update_sha256", PqTlsn.Circuit.KeyUpdate.keyUpdateProg, "PqTlsn.Circuit.KeyUpdate.keyUpdate_eval"),
    ("tth_outer_sha256", PqTlsn.Circuit.Resumption.outerProg, "PqTlsn.Circuit.Resumption.outer_eval"),
    ("tth_inner_hs_sha256", PqTlsn.Circuit.Resumption.innerHsProg, "PqTlsn.Circuit.Resumption.inner_eval"),

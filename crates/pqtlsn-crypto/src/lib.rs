@@ -86,10 +86,12 @@ pub fn base64(b: &[u8]) -> String {
 }
 
 /// Bytes of standard base64 (RFC 4648 §4), ASCII whitespace ignored (a PEM body), padding optional
-/// but only at the end; `None` for anything else, a dangling sixth of a byte included.
+/// but, if present, exactly what completes the last quantum and only at the end; the bits the last
+/// symbol carries beyond the data zero (section 3.5: one encoding per bytes). `None` for anything
+/// else, a dangling sixth of a byte included.
 pub fn base64_decode(s: &[u8]) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(s.len() * 3 / 4);
-    let (mut acc, mut bits, mut pad) = (0u32, 0u32, 0usize);
+    let (mut acc, mut bits, mut pad, mut symbols) = (0u32, 0u32, 0usize, 0usize);
     for &c in s.iter().filter(|c| !c.is_ascii_whitespace()) {
         if c == b'=' {
             pad += 1;
@@ -98,14 +100,21 @@ pub fn base64_decode(s: &[u8]) -> Option<Vec<u8>> {
         if pad > 0 {
             return None;
         }
-        acc = (acc << 6) | BASE64.iter().position(|&a| a == c)? as u32;
+        acc = ((acc << 6) | BASE64.iter().position(|&a| a == c)? as u32) & 0xfff;
         bits += 6;
+        symbols += 1;
         if bits >= 8 {
             bits -= 8;
             out.push((acc >> bits) as u8);
         }
     }
-    (bits < 6 && pad <= 2).then_some(out)
+    let padding_ok = match symbols % 4 {
+        0 => pad == 0,
+        2 => pad == 0 || pad == 2,
+        3 => pad == 0 || pad == 1,
+        _ => false,
+    };
+    (padding_ok && acc & ((1 << bits) - 1) == 0).then_some(out)
 }
 
 #[cfg(test)]
@@ -128,5 +137,13 @@ mod text_tests {
         assert_eq!(base64_decode(b"Zm9vY"), None, "a dangling sixth of a byte");
         assert_eq!(base64_decode(b"Zm=9v"), None, "padding inside");
         assert_eq!(base64_decode(b"Zm9v!"), None);
+        // Audit N8: padding that does not complete the quantum, excess padding, and set bits past
+        // the data are refused; the canonical forms, padded or not, are read.
+        for bad in [&b"Zg="[..], b"Zh==", b"Zg===", b"Zm9v=", b"Zm9=v", b"Z", b"Zm9vZ===", b"Zm9vYh=="] {
+            assert_eq!(base64_decode(bad), None, "{}", String::from_utf8_lossy(bad));
+        }
+        for (good, want) in [(&b"Zg=="[..], &b"f"[..]), (b"Zg", b"f"), (b"Zm8=", b"fo"), (b"Zm8", b"fo"), (b"", b"")] {
+            assert_eq!(base64_decode(good).as_deref(), Some(want), "{}", String::from_utf8_lossy(good));
+        }
     }
 }

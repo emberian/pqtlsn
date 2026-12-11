@@ -4,16 +4,17 @@
 //! A receipt carries the message the seats signed exactly as they signed it
 //! ([`crate::quorum::signed_message`]: session id, quorum shape, engine, share commitments, and the
 //! [`Statement`]), the seats' verification keys and signatures, and the public material a verifier
-//! recomputes the statement's digests from: the certificate chain, the hellos, and the request and
-//! response records as ciphertext. If the prover chose to disclose it, it also carries
-//! `server_application_traffic_secret_0`, and then anyone can read the response.
+//! recomputes the statement's digests from: the certificate chain, the hellos, the request template
+//! (what was asked, as every seat checked it), and the request and response records as ciphertext.
+//! If the prover chose to disclose it, it also carries `server_application_traffic_secret_0`, and
+//! then anyone can read the response.
 //!
-//! # Byte format (`pqtlsn-receipt/3`)
+//! # Byte format (`pqtlsn-receipt/4`)
 //!
 //! Integers are big-endian; `vec32(x)` is a four-byte length then `x`, `vec16`, `vec8` likewise.
 //!
 //! ```text
-//! magic              16 bytes  "pqtlsn-receipt/3"
+//! magic              16 bytes  "pqtlsn-receipt/4"
 //! signed_message     vec32     the statement message: the statement every seat signed
 //!                              (`pqtlsn/statement` v1, 355 bytes for kinds 1 and 2, 319 for
 //!                              kind 3), then its preimage (`crate::quorum::signed_message`)
@@ -22,6 +23,9 @@
 //! certificate_chain  u16 count, then count x vec32(DER), as transmitted
 //! client_hello       vec32     the handshake message as sent; absent for kind 3
 //! server_hello       vec32     the handshake message as received; absent for kind 3
+//! request_template   vec32     the request as every seat checked it
+//!                              (`pqtlsn_tls::request::encode_template`: private bytes zero, the
+//!                              holes listed), whose digest is the statement's `request_template`
 //! request_records    u32 count, then count x vec32(record), in sequence order
 //! response_records   u32 count, then count x vec32(record), in sequence order
 //! disclosed_sats     vec8      server_application_traffic_secret_0, or empty
@@ -37,9 +41,10 @@
 //! [`Receipt::verify`] checks that the signed message parses (its preimage hashing to the digests
 //! in the signed statement);
 //! that at least `t` distinct seats signed it under the keys carried (or under pinned keys,
-//! [`Receipt::verify_pinned`]); that the certificate chain, the hellos and both record lists hash
-//! to the statement's values; that the hellos are a TLS 1.3 exchange for the statement's server
-//! name, group and suite; and, if a secret is disclosed, that it is the one the statement commits
+//! [`Receipt::verify_pinned`]); that the certificate chain, the hellos, the request template and
+//! both record lists hash to the statement's values; that the hellos are a TLS 1.3 exchange for the
+//! statement's server name, group and suite; that the template is in the request grammar for that
+//! name ([`pqtlsn_tls::request`]), which makes it [`Verified::request`]; and, if a secret is disclosed, that it is the one the statement commits
 //! to ([`crate::quorum::sats_commitment`]) before any record is opened with it, and that every
 //! response record opens under it. If that passes, and fewer than `t` seats are dishonest, and the
 //! verifier knows the seat keys to be the seats':
@@ -79,7 +84,9 @@
 //! * that the response is complete: only [`Verified::close_notify`] (the server's encrypted
 //!   `close_notify` as the last committed record) marks the end of the stream, and
 //!   [`Verified::http`] whether the bytes are a whole HTTP message, both known only with the
-//!   secret disclosed; otherwise the records may be a prefix;
+//!   secret disclosed; otherwise the records may be a prefix. Where the response ends depends on
+//!   the request's method too (a `HEAD` response ends with its headers): it is framed by the
+//!   method of the template the seats signed;
 //! * anything about plaintext unless the secret is disclosed; nothing in this repository proves
 //!   statements about undisclosed plaintext;
 //! * freshness beyond the signed time;
@@ -110,11 +117,13 @@ use crate::session::Engine;
 use pqtlsn_crypto::keccak::sha3_256;
 use pqtlsn_tls::flight::check_hellos;
 use pqtlsn_tls::http::{completeness, Completeness};
+use pqtlsn_tls::request::{check_template, decode_template, ByteClass};
 use pqtlsn_tls::webpki::{verify_chain, CertificateChainReport, P256CaPolicy, Roots};
 use pqtlsn_tls::wire::{parse_client_hello_body, parse_handshake_message, HS_CLIENT_HELLO};
 use pqtlsn_wire::statement::{Kind, NotaryPosition, Release as Commitment};
+use std::ops::Range;
 
-const MAGIC: &[u8; 16] = b"pqtlsn-receipt/3";
+const MAGIC: &[u8; 16] = b"pqtlsn-receipt/4";
 
 /// A notarization receipt (see the module documentation for its byte format).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -128,6 +137,9 @@ pub struct Receipt {
     /// The hellos of the notarized connection; absent for a resumed statement (kind 3), whose
     /// seat never saw them.
     pub hellos: Option<Hellos>,
+    /// The request template as every seat checked it ([`pqtlsn_tls::request::encode_template`]):
+    /// the statement signs its digest.
+    pub request_template: Vec<u8>,
     pub request_records: Vec<Vec<u8>>,
     pub response_records: Vec<Vec<u8>>,
     /// `server_application_traffic_secret_0`, if the prover disclosed it.
@@ -193,9 +205,40 @@ pub struct Verified {
     /// Whether the committed records end with the server's `close_notify` (known only if the
     /// secret was disclosed).
     pub close_notify: Option<bool>,
-    /// Whether the response is one whole HTTP/1.1 message (known only if the secret was disclosed;
-    /// `None` also if it does not parse as HTTP).
+    /// Whether the response is one whole HTTP/1.1 message answering [`Self::request`]'s method
+    /// (a `HEAD` response ends with its header section); known only if the secret was disclosed,
+    /// `None` also if it does not parse as HTTP.
     pub http: Option<Completeness>,
+    /// What was asked: the request every signing seat checked, from the template the receipt
+    /// carries.
+    pub request: AttestedRequest,
+}
+
+/// The request as attested: every public byte, and the holes with their classes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AttestedRequest {
+    pub method: String,
+    pub target: String,
+    /// The plaintext with every private byte zero.
+    pub template: Vec<u8>,
+    /// Private ranges, in order, each with the class the computation enforced on its bytes.
+    pub hidden: Vec<(Range<usize>, ByteClass)>,
+}
+
+impl AttestedRequest {
+    /// The request for display: each hidden range shown as `[hidden: n bytes, class]`.
+    #[must_use]
+    pub fn render(&self) -> String {
+        let mut out = String::new();
+        let mut at = 0;
+        for (r, class) in &self.hidden {
+            out.push_str(&String::from_utf8_lossy(&self.template[at..r.start]));
+            out.push_str(&format!("[hidden: {} bytes, {class:?}]", r.len()));
+            at = r.end;
+        }
+        out.push_str(&String::from_utf8_lossy(&self.template[at..]));
+        out
+    }
 }
 
 impl Verified {
@@ -243,6 +286,7 @@ impl Receipt {
             signatures: n.release.signatures.clone(),
             certificate_chain: n.flight.certificate_chain.clone(),
             hellos: (!resumed).then(|| Hellos { client_hello: n.client_hello.clone(), server_hello: n.server_hello.clone() }),
+            request_template: n.request_template.clone(),
             request_records: n.request_records.clone(),
             response_records: n.response_records.clone(),
             disclosed_sats: disclose_response.then(|| n.release.server_application_traffic_secret.clone()),
@@ -280,6 +324,7 @@ impl Receipt {
             vec32(&mut v, &h.client_hello);
             vec32(&mut v, &h.server_hello);
         }
+        vec32(&mut v, &self.request_template);
         for list in [&self.request_records, &self.response_records] {
             v.extend_from_slice(&u32::try_from(list.len()).expect("count fits").to_be_bytes());
             for r in list {
@@ -308,6 +353,7 @@ impl Receipt {
             Kind::Resumed => None,
             Kind::SharedRelayed | Kind::SharedDeferred => Some(Hellos { client_hello: r.vec(4)?, server_hello: r.vec(4)? }),
         };
+        let request_template = r.vec(4)?;
         let request_records = (0..r.int(4)?).map(|_| r.vec(4)).collect::<Result<_>>()?;
         let response_records = (0..r.int(4)?).map(|_| r.vec(4)).collect::<Result<_>>()?;
         let sats = r.vec(1)?;
@@ -320,6 +366,7 @@ impl Receipt {
             signatures,
             certificate_chain,
             hellos,
+            request_template,
             request_records,
             response_records,
             disclosed_sats: (!sats.is_empty()).then_some(sats),
@@ -396,6 +443,19 @@ impl Receipt {
                 }
             }
         };
+        // What was asked: the template the seats signed, in the grammar they checked.
+        let (checked, digest) =
+            check_template(&self.request_template, &st.server_name).map_err(|_| refused("the request template is outside the request grammar"))?;
+        if digest != st.request_template {
+            return Err(refused("the request template is not the one the seats signed"));
+        }
+        let (template, ranges) = decode_template(&self.request_template).map_err(|_| refused("the request template"))?;
+        let request = AttestedRequest {
+            hidden: ranges.iter().map(|r| (r.clone(), checked.classes[r.start])).collect(),
+            method: checked.method,
+            target: checked.target,
+            template,
+        };
         if request_commitment(&m.sid, &self.request_records) != Some(st.req_commit) {
             return Err(refused("the request records are not the ones the seats committed to"));
         }
@@ -437,7 +497,8 @@ impl Receipt {
             response_record_digests: response_roots.into_iter().enumerate().map(|(i, d)| (i as u64, d)).collect(),
             response_commitment: response,
             response_bound: bound,
-            http: opened.as_ref().and_then(|o| completeness(&o.plaintext).ok()),
+            http: opened.as_ref().and_then(|o| completeness(&o.plaintext, &request.method).ok()),
+            request,
             close_notify: opened.as_ref().map(|o| o.close_notify),
             response_plaintext: opened.map(|o| o.plaintext),
         })

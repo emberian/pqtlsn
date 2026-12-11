@@ -6,11 +6,12 @@
 //! public to both (the prover shows them; the application it commits them to may publish them anyway).
 //!
 //! Per record, with `p = 2^130 - 5` and `k` Poly1305 blocks:
-//! 1. **Key block** ([`key_block_stage`]): ChaCha20 block 0 gives the clamped `r` and `s`; the prover
-//!    receives `r - R_S` for the seat's random `R_S`; `r`, `s`, the last plaintext byte and the first
-//!    two are kept.
+//! 1. **Key block** ([`key_blocks_stage`], every record's in one stage): ChaCha20 block 0 gives the
+//!    clamped `r` and `s`; the prover receives `r - R_S` for the seat's random `R_S`; `r`, `s`, the
+//!    last plaintext byte and the first two are kept.
 //! 2. **Ladder**: the shares of `P_j = r^j`, `j = 1..k`, by Gilboa multiplication ([`Party::arith_mul`]),
-//!    as `mpc_record` makes the request's tag. A cheating OT sender can add an error of its choice
+//!    as `mpc_record` makes the request's tag; every record's ladder side by side, so a doubling is
+//!    one multiplication round for all records. A cheating OT sender can add an error of its choice
 //!    proportional to a power of `r` (`arith::tests::a_skewing_sender_turns_an_altered_ciphertext_into_the_honest_tag`):
 //!    nothing below trusts the ladder.
 //! 3. **Commitment**: the seat commits to its shares with IT-MACs over `F_p` under the prover's `Δ`
@@ -39,7 +40,8 @@
 //! **What is fixed before each coin.**
 //! - Before `ρ`: the committed values. The seat's choice bits in the commitment's OTs and the
 //!   offsets it then sends define one `x̃_(i,j)` per power, and its MAC on it; with the prover's
-//!   share that is `P̃_(i,j)`. The ladder is over, so nothing the seat did in it can still move.
+//!   share that is `P̃_(i,j)`. Every record's ladder is over (steps 1 and 2 run for all records
+//!   before the one commitment of step 3), so nothing the seat did in them can still move.
 //! - Before `λ`: the wires `As_i, Bs_i, accs_i` (the stage of step 5), hence their differences
 //!   `(α_i, β_i, γ_i)` from the same combinations of the committed values, `ρ` being known.
 //! - Before `μ`: the wires `Zs_i` (the record stage), hence `e_i = α_i + λ1 β_i + λ2 γ_i`, the
@@ -153,36 +155,50 @@ fn mac_blocks(ct: &[u8]) -> Vec<Fe1305> {
     poly1305::blocks(&chacha20_poly1305_mac_data(&tls13::record_aad(ct.len() + 16), ct))
 }
 
-/// Step 1 for the record `seq` with ciphertext `ct` (the inner plaintext's length), two parties.
-/// Carries `key ‖ iv` (352 handles). The seat inputs `R_S` (130 bits); output 0, to the prover, is
-/// `r − R_S mod p`. Keeps `r` (130), `s` (128), the last plaintext byte (8) and, when `ct` is 3
-/// bytes, the first two (16; constant zero otherwise).
+/// Bits each record keeps from [`key_blocks_stage`]: `r` (130), `s` (128), the last plaintext byte
+/// (8) and the first two (16).
+const KEPT_PER_RECORD: usize = 282;
+
+/// Step 1 for every record at once: record `i` is sequence number `first_seq + i` with ciphertext
+/// `cts[i]` (the inner plaintext's length), two parties. Carries `key ‖ iv` (352 handles). The
+/// seat inputs `R_S` (130 bits) per record; output `i`, to the prover, is `r_i − R_S,i mod p`.
+/// Keeps, per record, `r` (130), `s` (128), the last plaintext byte (8) and, when the ciphertext
+/// is 3 bytes, the first two (16; constant zero otherwise).
 #[must_use]
-pub fn key_block_stage(key_iv: &[Handle], seq: u64, ct: &[u8]) -> Stage {
+pub fn key_blocks_stage(key_iv: &[Handle], first_seq: u64, cts: &[&[u8]]) -> Stage {
     let mut b = Builder::new();
     let key = b.carried(256);
     let iv = b.carried(96);
-    let mut seq_pad = [0u8; 12];
-    seq_pad[4..].copy_from_slice(&seq.to_be_bytes());
-    let nonce = b.xor_many(&iv, &const_bytes(&seq_pad));
-    let block0 = gadgets::chacha20_block(&mut b, &key, 0, &nonce);
-    let clamp = const_bytes(&poly1305::clamp_r(&[0xff; 16]));
-    let mut r: Vec<Bit> = (0..128).map(|i| b.and(block0[i], clamp[i])).collect();
-    r.extend([Bit::ZERO, Bit::ZERO]);
-    let s = block0[128..256].to_vec();
-    let l = ct.len();
-    let blk = gadgets::chacha20_block(&mut b, &key, 1 + ((l - 1) / 64) as u32, &nonce);
-    let off = (l - 1) % 64;
-    let last = b.xor_many(&blk[8 * off..8 * off + 8], &const_bytes(&ct[l - 1..]));
-    let alert = if l == 3 { b.xor_many(&blk[..16], &const_bytes(&ct[..2])) } else { vec![Bit::ZERO; 16] };
-    let rs = b.inputs(1, 130);
-    let r0 = gadgets::sub_mod(&mut b, &r, &rs, &Fe1305::modulus());
-    let mut keep = r;
-    keep.extend(s);
-    keep.extend(last);
-    keep.extend(alert);
-    let id = sha3_256_parts(&[b"pqtlsn/respcheck/key-block", &seq.to_be_bytes(), &(l as u64).to_le_bytes(), ct]);
-    Stage { id, circuit: b.finish(), carried: key_iv.to_vec(), outputs: vec![Output { bits: r0, to: vec![0] }], keep }
+    let mut outputs = Vec::with_capacity(cts.len());
+    let mut keep = Vec::with_capacity(KEPT_PER_RECORD * cts.len());
+    let mut id: Vec<Vec<u8>> = vec![b"pqtlsn/respcheck/key-blocks".to_vec(), first_seq.to_be_bytes().to_vec()];
+    for (i, ct) in cts.iter().enumerate() {
+        let seq = first_seq + i as u64;
+        let mut seq_pad = [0u8; 12];
+        seq_pad[4..].copy_from_slice(&seq.to_be_bytes());
+        let nonce = b.xor_many(&iv, &const_bytes(&seq_pad));
+        let block0 = gadgets::chacha20_block(&mut b, &key, 0, &nonce);
+        let clamp = const_bytes(&poly1305::clamp_r(&[0xff; 16]));
+        let mut r: Vec<Bit> = (0..128).map(|i| b.and(block0[i], clamp[i])).collect();
+        r.extend([Bit::ZERO, Bit::ZERO]);
+        let s = block0[128..256].to_vec();
+        let l = ct.len();
+        let blk = gadgets::chacha20_block(&mut b, &key, 1 + ((l - 1) / 64) as u32, &nonce);
+        let off = (l - 1) % 64;
+        let last = b.xor_many(&blk[8 * off..8 * off + 8], &const_bytes(&ct[l - 1..]));
+        let alert = if l == 3 { b.xor_many(&blk[..16], &const_bytes(&ct[..2])) } else { vec![Bit::ZERO; 16] };
+        let rs = b.inputs(1, 130);
+        let r0 = gadgets::sub_mod(&mut b, &r, &rs, &Fe1305::modulus());
+        outputs.push(Output { bits: r0, to: vec![0] });
+        keep.extend(r);
+        keep.extend(s);
+        keep.extend(last);
+        keep.extend(alert);
+        id.push((l as u64).to_le_bytes().to_vec());
+        id.push(ct.to_vec());
+    }
+    let id = sha3_256_parts(&id.iter().map(Vec::as_slice).collect::<Vec<_>>());
+    Stage { id, circuit: b.finish(), carried: key_iv.to_vec(), outputs, keep }
 }
 
 /// The server write key and IV from the kept `SATS_0` of a SHA-256 suite (256 handles):
@@ -198,23 +214,43 @@ pub fn server_keys_stage(sats: &[Handle]) -> Result<Stage> {
     Ok(Stage { id: sha3_256_parts(&[b"pqtlsn/respcheck/server-keys"]), circuit: b.finish(), carried: sats.to_vec(), outputs: vec![], keep })
 }
 
-/// Step 2: this party's shares of `r^1 .. r^k` from its share of `r` (the ladder of `mpc_record`).
-fn ladder(p: &mut Party, r: Fe1305, k: usize, dev: &Deviation) -> Result<Vec<Fe1305>> {
-    let mut powers = vec![r];
-    while powers.len() < k {
-        let m = powers.len();
-        let cnt = m.min(k - m);
-        let top = vec![powers[m - 1]; cnt];
-        let skew = if p.me() == 1 { dev.skew.iter().filter(|(at, _)| *at == m).map(|(_, d)| *d).collect() } else { Vec::new() };
-        let mut more = p.mul_skewed(&powers[..cnt], &top, &skew)?;
-        if p.me() == 1 && dev.compensate {
-            for (i, d) in skew.iter().enumerate() {
-                more[i] = more[i].add(&d.mul(&powers[m - 1]));
+/// Step 2: this party's shares of `r_i^1 .. r_i^(k_i)` from its share of each record's `r_i` (the
+/// ladder of `mpc_record`), every record's ladder side by side: each doubling is one
+/// multiplication round for all records that still need it, record 0's products first.
+fn ladders(p: &mut Party, r: &[Fe1305], ks: &[usize], dev: &Deviation) -> Result<Vec<Vec<Fe1305>>> {
+    let mut powers: Vec<Vec<Fe1305>> = r.iter().map(|x| vec![*x]).collect();
+    loop {
+        let (mut xs, mut ys, mut at) = (Vec::new(), Vec::new(), Vec::new());
+        for (i, pw) in powers.iter().enumerate() {
+            let m = pw.len();
+            if m < ks[i] {
+                let cnt = m.min(ks[i] - m);
+                xs.extend_from_slice(&pw[..cnt]);
+                ys.extend(std::iter::repeat_n(pw[m - 1], cnt));
+                at.push((i, cnt));
             }
         }
-        powers.extend(more);
+        if at.is_empty() {
+            return Ok(powers);
+        }
+        // The deviations act on record 0's ladder, whose products lead the round.
+        let m0 = powers[0].len();
+        let skew: Vec<Fe1305> =
+            if p.me() == 1 && at[0].0 == 0 { dev.skew.iter().filter(|(at, _)| *at == m0).map(|(_, d)| *d).collect() } else { Vec::new() };
+        let more = p.mul_skewed(&xs, &ys, &skew)?;
+        let mut off = 0;
+        for (i, cnt) in at {
+            let m = powers[i].len();
+            let mut add = more[off..off + cnt].to_vec();
+            if i == 0 && p.me() == 1 && dev.compensate {
+                for (j, d) in skew.iter().enumerate() {
+                    add[j] = add[j].add(&d.mul(&powers[0][m - 1]));
+                }
+            }
+            powers[i].extend(add);
+            off += cnt;
+        }
     }
-    Ok(powers)
 }
 
 /// Step 3: the seat commits to `xs` (its values) under the prover's `delta`. Returns the prover's
@@ -340,19 +376,20 @@ pub(crate) fn check_with<E: Engine>(e: &mut E, key_iv: &[Handle], records: &[Vec
     }
     let me = e.party().me();
     let parsed: Vec<(&[u8], &[u8])> = records.iter().map(|r| split(r)).collect::<Result<_>>()?;
-    // 1-2. Key blocks and ladders.
-    let mut kept = Vec::with_capacity(records.len());
-    let mut powers = Vec::with_capacity(records.len());
-    for (i, (ct, _)) in parsed.iter().enumerate() {
-        let rs = Fe1305::random(&mut e.party().prg);
-        let inputs = if me == 1 { fe_bits(&rs) } else { Vec::new() };
-        let out = e.run(&key_block_stage(key_iv, first_seq + i as u64, ct), &inputs)?;
-        let r = if me == 0 { fe_from_bits(out.outputs[0].as_ref().ok_or(MpcError::Protocol("the prover's share of r"))?) } else { rs };
-        let k = mac_blocks(ct).len();
-        let none = Deviation::default();
-        powers.push(ladder(e.party(), r, k, if i == 0 { dev } else { &none })?);
-        kept.push(out.kept);
-    }
+    // 1. Every record's key block, in one stage.
+    let cts: Vec<&[u8]> = parsed.iter().map(|(ct, _)| *ct).collect();
+    let rs: Vec<Fe1305> = cts.iter().map(|_| Fe1305::random(&mut e.party().prg)).collect();
+    let inputs: Vec<u8> = if me == 1 { rs.iter().flat_map(fe_bits).collect() } else { Vec::new() };
+    let out = e.run(&key_blocks_stage(key_iv, first_seq, &cts), &inputs)?;
+    let r: Vec<Fe1305> = if me == 0 {
+        out.outputs.iter().map(|o| o.as_deref().map(fe_from_bits).ok_or(MpcError::Protocol("the prover's share of r"))).collect::<Result<_>>()?
+    } else {
+        rs
+    };
+    let kept: Vec<Vec<Handle>> = out.kept.chunks(KEPT_PER_RECORD).map(<[Handle]>::to_vec).collect();
+    // 2. The ladders, side by side.
+    let ks: Vec<usize> = cts.iter().map(|ct| mac_blocks(ct).len()).collect();
+    let powers = ladders(e.party(), &r, &ks, dev)?;
     // 3. The seat's commitments, under the prover's delta.
     let delta = Fe1305::random(&mut e.party().prg);
     let mut flat: Vec<Vec<Fe1305>> = powers.clone();
@@ -409,24 +446,11 @@ pub(crate) fn check_with<E: Engine>(e: &mut E, key_iv: &[Handle], records: &[Vec
         at += k;
         lin.push(([a, b, acc], [dot(&ca, tags), dot(&cb, tags), dot(&cacc, tags)]));
     }
-    // 5. The shares of A, B, acc become input wires, fixed before lambda.
-    let mut b1 = Builder::new();
-    let mut keep1 = Vec::new();
-    for _ in &parsed {
-        for party in [0usize, 1, 0, 1, 0, 1] {
-            keep1.extend(b1.inputs(party, 130));
-        }
-    }
-    // Every stage after the key blocks names the whole records, received tags included: the tags
-    // enter the verdict as public constants, which the engines' shape check does not compare.
+    // 5. The shares of A, B, acc become input wires, fixed before lambda. Every stage after the
+    //    key blocks names the whole records, received tags included: the tags enter the verdict
+    //    as public constants, which the engines' shape check does not compare.
     let ids: Vec<&[u8]> = records.iter().map(Vec::as_slice).collect();
-    let fixed = Stage {
-        id: sha3_256_parts(&[&[b"pqtlsn/respcheck/fixed".as_slice()], ids.as_slice()].concat()),
-        circuit: b1.finish(),
-        carried: vec![],
-        outputs: vec![],
-        keep: keep1,
-    };
+    let fixed = fixed_stage(&ids);
     // In declaration order: per record A, B, acc, each party's own.
     let mine: Vec<u8> = lin.iter().flat_map(|(v, _)| v.iter().flat_map(fe_bits)).collect();
     let fixed = e.run(&fixed, &mine)?.kept;
@@ -434,28 +458,8 @@ pub(crate) fn check_with<E: Engine>(e: &mut E, key_iv: &[Handle], records: &[Vec
     let (l1, l2) = dev.rig.lambda.unwrap_or((challenge(&coins, 1), challenge(&coins, 2)));
     // 6. Per record (the Lean-emitted `resp_record`, in one stage): `ok = (A = r B) ∧ (tag = T)` and
     //    the seat's `Zs = As + λ1 Bs + λ2 accs`, both kept; nothing is output yet.
-    let mut b2 = Builder::new();
-    let mut carried = Vec::new();
-    let mut keep2 = Vec::new();
-    for (i, (_, tag)) in parsed.iter().enumerate() {
-        // Ap As Bp Bs accp accs: B1 declared them A_p A_s B_p B_s acc_p acc_s.
-        let mut x = b2.carried(780);
-        carried.extend_from_slice(&fixed[780 * i..780 * (i + 1)]);
-        // r (130) and s (128), the first kept wires of the key block.
-        x.extend(b2.carried(258));
-        carried.extend_from_slice(&kept[i][..258]);
-        x.extend(const_bytes(tag));
-        x.extend(fe_const(&l1));
-        x.extend(fe_const(&l2));
-        keep2.extend(Artifact::RespRecord.circuit().instantiate(&mut b2, &x));
-    }
-    let record = Stage {
-        id: sha3_256_parts(&[&[b"pqtlsn/respcheck/record".as_slice(), coins.as_slice()], ids.as_slice()].concat()),
-        circuit: b2.finish(),
-        carried,
-        outputs: vec![],
-        keep: keep2,
-    };
+    let tags: Vec<&[u8]> = parsed.iter().map(|(_, tag)| *tag).collect();
+    let record = record_stage(&fixed, &kept, &tags, (l1, l2), &coins, &ids);
     // Per record: `ok`, then `Zs` (130).
     let oz = e.run(&record, &[])?.kept;
     // 7. Challenges `μ_i` (a third coin toss, after every `Zs_i` is fixed), `μ_0 = 1`: one MAC check
@@ -468,53 +472,11 @@ pub(crate) fn check_with<E: Engine>(e: &mut E, key_iv: &[Handle], records: &[Vec
         used.extend([rho, l1, l2]);
         used.extend_from_slice(&mu[1..]);
     }
-    let mut b3 = Builder::new();
-    let mut carried = Vec::new();
-    let mut gates = Vec::with_capacity(parsed.len());
-    let mut z: Option<Vec<Bit>> = None;
-    for (i, mu_i) in mu.iter().enumerate() {
-        let w = b3.carried(131);
-        carried.extend_from_slice(&oz[131 * i..131 * (i + 1)]);
-        // last (8) and alert (16), the rest of the key block's kept wires.
-        let la = b3.carried(24);
-        carried.extend_from_slice(&kept[i][258..282]);
-        let zi = w[1..].to_vec();
-        z = Some(match z {
-            None => zi,
-            Some(mut x) => {
-                x.extend(zi);
-                x.extend(fe_const(mu_i));
-                Artifact::RespFold.circuit().instantiate(&mut b3, &x)
-            }
-        });
-        gates.push((w[0], la));
-    }
-    // Declared in input order: the prover's `Δ` and `K`, the seat's `M`.
-    let mut x = b3.inputs(0, 130);
-    x.extend(z.unwrap_or_default());
-    x.extend(b3.inputs(0, 130));
-    x.extend(b3.inputs(1, 130));
-    let mac = Artifact::RespMac.circuit().instantiate(&mut b3, &x)[0];
-    // 8. Per record (`resp_gate`): `pass = ok ∧ mac` and the gated bytes, to both.
-    let outs = gates
-        .into_iter()
-        .map(|(ok, la)| {
-            let mut x = vec![ok, mac];
-            x.extend(la);
-            Output { bits: Artifact::RespGate.circuit().instantiate(&mut b3, &x), to: vec![0, 1] }
-        })
-        .collect();
+    let verdict = verdict_stage(&oz, &kept, &mu, (&coins, &mu_coins), &ids);
     // Each party's MAC side of `Zs_i` (the prover's key `K_i`, the seat's MAC `M_i`), batched by `μ`.
     let batched = mu.iter().zip(&lin).fold(Fe1305::ZERO, |acc, (m, (_, [ta, tb, tacc]))| acc.add(&m.mul(&ta.add(&l1.mul(tb)).add(&l2.mul(tacc)))));
     let mut my_inputs = if me == 0 { fe_bits(&delta) } else { Vec::new() };
     my_inputs.extend(fe_bits(&batched));
-    let verdict = Stage {
-        id: sha3_256_parts(&[&[b"pqtlsn/respcheck/mac".as_slice(), coins.as_slice(), mu_coins.as_slice()], ids.as_slice()].concat()),
-        circuit: b3.finish(),
-        carried,
-        outputs: outs,
-        keep: vec![],
-    };
     let out = e.run(&verdict, &my_inputs)?;
     out.outputs
         .iter()
@@ -529,6 +491,142 @@ pub(crate) fn check_with<E: Engine>(e: &mut E, key_iv: &[Handle], records: &[Vec
             Ok(Verdict { pass, last, alert: [al[0], al[1]] })
         })
         .collect()
+}
+
+/// Step 5's stage for the records `ids`: per record, `A`, `B`, `acc` as each party's input (130
+/// bits each, declared `A_p A_s B_p B_s acc_p acc_s`), kept. No gate.
+fn fixed_stage(ids: &[&[u8]]) -> Stage {
+    let mut b = Builder::new();
+    let mut keep = Vec::with_capacity(780 * ids.len());
+    for _ in ids {
+        for party in [0usize, 1, 0, 1, 0, 1] {
+            keep.extend(b.inputs(party, 130));
+        }
+    }
+    Stage {
+        id: sha3_256_parts(&[&[b"pqtlsn/respcheck/fixed".as_slice()], ids].concat()),
+        circuit: b.finish(),
+        carried: vec![],
+        outputs: vec![],
+        keep,
+    }
+}
+
+/// Step 6's stage: per record `resp_record` on the fixed shares (`fixed`, 780 handles each), `r`
+/// and `s` (the first 258 kept wires of its key block, `kept[i]`), its received tag and the
+/// challenges `λ1, λ2`. Keeps `ok` and `Zs` (131 per record); outputs nothing.
+fn record_stage(fixed: &[Handle], kept: &[Vec<Handle>], tags: &[&[u8]], (l1, l2): (Fe1305, Fe1305), coins: &[u8; 32], ids: &[&[u8]]) -> Stage {
+    let mut b = Builder::new();
+    let mut carried = Vec::new();
+    let mut keep = Vec::new();
+    for (i, tag) in tags.iter().enumerate() {
+        // Ap As Bp Bs accp accs, as the fixed stage declared them.
+        let mut x = b.carried(780);
+        carried.extend_from_slice(&fixed[780 * i..780 * (i + 1)]);
+        x.extend(b.carried(258));
+        carried.extend_from_slice(&kept[i][..258]);
+        x.extend(const_bytes(tag));
+        x.extend(fe_const(&l1));
+        x.extend(fe_const(&l2));
+        keep.extend(Artifact::RespRecord.circuit().instantiate(&mut b, &x));
+    }
+    Stage {
+        id: sha3_256_parts(&[&[b"pqtlsn/respcheck/record".as_slice(), coins.as_slice()], ids].concat()),
+        circuit: b.finish(),
+        carried,
+        outputs: vec![],
+        keep,
+    }
+}
+
+/// Steps 7 and 8 in one stage: `Z = Σ μ_i Zs_i` (`resp_fold`) from the kept `ok ‖ Zs` (`oz`, 131
+/// per record), the MAC check (`resp_mac`) on the prover's `Δ` and `K` and the seat's `M` (its
+/// inputs, in that order), and per record (`resp_gate`) `pass = ok ∧ mac` and the gated last and
+/// alert bytes (`kept[i][258..282]`), output to both.
+fn verdict_stage(oz: &[Handle], kept: &[Vec<Handle>], mu: &[Fe1305], (coins, mu_coins): (&[u8; 32], &[u8; 32]), ids: &[&[u8]]) -> Stage {
+    let mut b = Builder::new();
+    let mut carried = Vec::new();
+    let mut gates = Vec::with_capacity(mu.len());
+    let mut z: Option<Vec<Bit>> = None;
+    for (i, mu_i) in mu.iter().enumerate() {
+        let w = b.carried(131);
+        carried.extend_from_slice(&oz[131 * i..131 * (i + 1)]);
+        let la = b.carried(24);
+        carried.extend_from_slice(&kept[i][258..KEPT_PER_RECORD]);
+        let zi = w[1..].to_vec();
+        z = Some(match z {
+            None => zi,
+            Some(mut x) => {
+                x.extend(zi);
+                x.extend(fe_const(mu_i));
+                Artifact::RespFold.circuit().instantiate(&mut b, &x)
+            }
+        });
+        gates.push((w[0], la));
+    }
+    let mut x = b.inputs(0, 130);
+    x.extend(z.unwrap_or_default());
+    x.extend(b.inputs(0, 130));
+    x.extend(b.inputs(1, 130));
+    let mac = Artifact::RespMac.circuit().instantiate(&mut b, &x)[0];
+    let outputs = gates
+        .into_iter()
+        .map(|(ok, la)| {
+            let mut x = vec![ok, mac];
+            x.extend(la);
+            Output { bits: Artifact::RespGate.circuit().instantiate(&mut b, &x), to: vec![0, 1] }
+        })
+        .collect();
+    Stage {
+        id: sha3_256_parts(&[&[b"pqtlsn/respcheck/mac".as_slice(), coins.as_slice(), mu_coins.as_slice()], ids].concat()),
+        circuit: b.finish(),
+        carried,
+        outputs,
+        keep: vec![],
+    }
+}
+
+/// Inner plaintext bytes, per record, of the response a checked session's preprocessing is made
+/// for ([`sizing`]): a `NewSessionTicket` (up to 256 bytes), the HTTP answer in one record of up
+/// to 4 KiB, and `close_notify`. That is what a server sends for an API answer (one ticket, which
+/// the check reads as a record, one application record, the close); a response with more or
+/// longer records makes the rest of its material on demand.
+pub const EXPECTED_RESPONSE: [usize; 3] = [256, 4096, 3];
+
+/// What the check costs a session whose response has inner plaintexts of `inner` bytes, record
+/// by record: every stage it evaluates (the server-key stage included), built on placeholder
+/// handles and challenges (the gate count moves slightly with the challenges' constant bits),
+/// and the number of `F_p` products of its ladders and commitments (each takes 130 authenticated
+/// bits of OT).
+#[must_use]
+pub fn sizing(inner: &[usize]) -> (Vec<Stage>, usize) {
+    let mut prg = pqtlsn_crypto::rng::Prg::new(&[0x5a; 32], 0);
+    let records: Vec<Vec<u8>> = inner
+        .iter()
+        .map(|l| {
+            let mut r = vec![0x17, 0x03, 0x03];
+            r.extend(u16::try_from(l + 16).unwrap_or(u16::MAX).to_be_bytes());
+            r.extend(prg.bytes(l + 16));
+            r
+        })
+        .collect();
+    let parsed: Vec<(&[u8], &[u8])> = records.iter().map(|r| split(r).expect("a sizing record")).collect();
+    let cts: Vec<&[u8]> = parsed.iter().map(|(ct, _)| *ct).collect();
+    let tags: Vec<&[u8]> = parsed.iter().map(|(_, t)| *t).collect();
+    let ids: Vec<&[u8]> = records.iter().map(Vec::as_slice).collect();
+    let n = records.len();
+    let kept: Vec<Vec<Handle>> = (0..n).map(|_| vec![0; KEPT_PER_RECORD]).collect();
+    let coins = prg.seed();
+    let mu = mus(&prg.seed(), n);
+    let stages = vec![
+        server_keys_stage(&[0; 256]).expect("256 handles"),
+        key_blocks_stage(&[0; 352], 0, &cts),
+        fixed_stage(&ids),
+        record_stage(&vec![0; 780 * n], &kept, &tags, (challenge(&coins, 1), challenge(&coins, 2)), &coins, &ids),
+        verdict_stage(&vec![0; 131 * n], &kept, &mu, (&coins, &coins), &ids),
+    ];
+    let products = cts.iter().map(|ct| 2 * mac_blocks(ct).len() - 1).sum();
+    (stages, products)
 }
 
 /// Why an honest prover does not commit a checked response ([`commit_rule`]).
@@ -636,13 +734,19 @@ mod tests {
 
     /// Two parties with the server key and IV as kept wires (the prover inputs them here; in a
     /// session they come from `traffic_keys_sha256` on the kept `SATS_0`).
-    fn run_check(asym: bool, records: Vec<Vec<u8>>, key: [u8; 32], iv: [u8; 12], dev: Deviation) -> (Vec<Vec<Verdict>>, u64) {
-        let (res, bytes) = run_check_each(asym, [records.clone(), records], key, iv, dev);
-        (all_ok(res).unwrap(), bytes)
+    fn run_check(asym: bool, records: Vec<Vec<u8>>, key: [u8; 32], iv: [u8; 12], dev: Deviation) -> (Vec<Vec<Verdict>>, crate::net::Traffic) {
+        let (res, traffic) = run_check_each(asym, [records.clone(), records], key, iv, dev);
+        (all_ok(res).unwrap(), traffic)
     }
 
     /// [`run_check`] with each party's own records (the prover's first).
-    fn run_check_each(asym: bool, records: [Vec<Vec<u8>>; 2], key: [u8; 32], iv: [u8; 12], dev: Deviation) -> (Vec<Result<Vec<Verdict>>>, u64) {
+    fn run_check_each(
+        asym: bool,
+        records: [Vec<Vec<u8>>; 2],
+        key: [u8; 32],
+        iv: [u8; 12],
+        dev: Deviation,
+    ) -> (Vec<Result<Vec<Verdict>>>, crate::net::Traffic) {
         let (mut parties, stats) = local_parties(2);
         if asym {
             // The garble-then-prove garbler (the prover) keeps the offset with lsb 1.
@@ -670,8 +774,7 @@ mod tests {
                 check_with(&mut e, &kept, records, 0, &dev)
             }
         });
-        let bytes = stats.snapshot().since(&before).bytes;
-        (res, bytes)
+        (res, stats.snapshot().since(&before))
     }
 
     fn key_iv(seed: u8) -> ([u8; 32], [u8; 12]) {
@@ -723,8 +826,8 @@ mod tests {
     fn honest_records_pass_and_show_their_types_in_both_engines() {
         for asym in [false, true] {
             let (key, iv) = key_iv(1);
-            let (v, bytes) = run_check(asym, stream(&key, &iv), key, iv, Deviation::default());
-            eprintln!("asymmetric={asym}: three records (201, 331, 3 bytes), {bytes} bytes moved");
+            let (v, traffic) = run_check(asym, stream(&key, &iv), key, iv, Deviation::default());
+            eprintln!("asymmetric={asym}: three records (201, 331, 3 bytes), {} bytes moved", traffic.bytes);
             for party in &v {
                 assert_eq!(
                     party,
@@ -1087,6 +1190,46 @@ mod tests {
             assert!(*c != Fe1305::ZERO && *c != Fe1305::ONE && seen.insert(c.to_bytes_le().to_vec()), "a challenge is constant or repeats");
         }
     }
+
+    /// `cargo test -p pqtlsn-mpc --lib -- respcheck::tests::rounds_and_bytes --ignored --nocapture`:
+    /// the check's rounds and bytes on two in-process parties, every triple and abit made on
+    /// demand, for the streams of the study's table (inner plaintext bytes per record), both engines.
+    #[test]
+    #[ignore = "measurement"]
+    fn rounds_and_bytes() {
+        let (key, iv) = key_iv(3);
+        let shapes: [(&str, Vec<usize>); 5] = [
+            ("1: 331", vec![331]),
+            ("3: 201 + 331 + 3", vec![201, 331, 3]),
+            ("4: 201 + 331 + 331 + 3", vec![201, 331, 331, 3]),
+            ("6: 201 + 331 x4 + 3", vec![201, 331, 331, 331, 331, 3]),
+            ("4: 201 + 16384 x2 + 3", vec![201, 16384, 16384, 3]),
+        ];
+        for asym in [false, true] {
+            for (name, lens) in &shapes {
+                let recs: Vec<Vec<u8>> = lens
+                    .iter()
+                    .enumerate()
+                    .map(|(i, len)| {
+                        let mut inner = if *len == 3 { vec![1, 0] } else { vec![b'x'; len - 1] };
+                        inner.push(if *len == 3 { 21 } else { 23 });
+                        seal(&key, &iv, i as u64, &inner)
+                    })
+                    .collect();
+                let start = std::time::Instant::now();
+                let (v, t) = run_check(asym, recs, key, iv, Deviation::default());
+                assert!(v.iter().all(|p| p.iter().all(|x| x.pass)));
+                println!(
+                    "MEASURE {} | {name} | rounds {} | messages {} | bytes {} | wall ms {}",
+                    if asym { "asymmetric" } else { "authenticated" },
+                    t.rounds,
+                    t.messages,
+                    t.bytes,
+                    start.elapsed().as_millis()
+                );
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1109,7 +1252,7 @@ mod cost {
             art.circuit().instantiate(&mut b, &x);
             b.finish().ands
         };
-        let key_block = key_block_stage(&vec![0; 352], 0, &[0u8; 331]).circuit.ands;
+        let key_block = key_blocks_stage(&vec![0; 352], 0, &[&[0u8; 331]]).circuit.ands;
         let server_keys = server_keys_stage(&vec![0; 256]).unwrap().circuit.ands;
         // resp_record: six shares, r (carried), s, then the tag (constant) and two challenges.
         let record = {

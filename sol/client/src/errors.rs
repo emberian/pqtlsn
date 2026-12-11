@@ -19,6 +19,8 @@ pub enum Program {
     Feeds,
     Consumer,
     Token,
+    /// The system program, which a program calls to create an account or move SOL.
+    System,
 }
 
 impl Program {
@@ -32,6 +34,7 @@ impl Program {
             Self::Feeds => "pqtlsn-feeds",
             Self::Consumer => "the example consumer",
             Self::Token => "Token-2022",
+            Self::System => "the system program",
         }
     }
 
@@ -46,6 +49,7 @@ impl Program {
             Self::Feeds => FEEDS,
             Self::Consumer => CONSUMER,
             Self::Token => TOKEN,
+            Self::System => SYSTEM,
         }
     }
 }
@@ -69,31 +73,33 @@ pub fn describe(program: Program, code: u32) -> Option<String> {
 
 /// The base program's `err` codes (`sol/program/src/process.rs`).
 pub const BASE: &[(u32, &str, &str)] = &[
-    (1, "WRONG_STATE", "the request (or seat) is not in a state that takes this instruction"),
+    (1, "WRONG_STATE", "the request (or seat) is not in a state that takes this instruction (at Commit: another commitment came first)"),
     (2, "DEADLINE", "the request's deadline has passed (or, at Settle, has not)"),
     (3, "STATEMENT", "the statement is not this request's: another kind, context, server, template, engine or session shape"),
-    (5, "SIGNATURE", "the seat's Jorts signature does not verify under its current key"),
-    (6, "LEAF_USED", "the seat's Jorts leaf has signed before"),
+    (5, "SIGNATURE", "a Jorts signature does not verify under the seat's current key: at Commit the seat's endorsement in the buffer, at RotateSeatRoot the rotation"),
+    (6, "LEAF_USED", "the signature's Jorts leaf was taken by a Commit before"),
     (9, "SATS", "the seat's masked secret, xor the posted pad, is not the secret the statement commits to"),
-    (11, "OPEN", "Open past the conclusion, or over records Seal would not have taken"),
+    (11, "OPEN", "Open past the conclusion, or over records Commit would not have taken"),
     (12, "QUERY", "the request's query is malformed"),
     (13, "TOO_EARLY", "too early: the release window, the open grace or the close grace has not passed"),
     (14, "STALE", "the statement's time is more than 300 s from the chain's clock"),
-    (18, "WINDOW", "the claim window has passed (or the release came after the request's release window)"),
     (19, "SEAT_EXPIRED", "the seat's key has expired"),
-    (21, "PAD", "the pad and salt posted at Seal do not open the statement's pad commitment"),
+    (21, "PAD", "the pad and salt posted at Commit do not open the statement's pad commitment"),
     (22, "IN_USE", "the account to close is still referred to (a request whose buffer is open)"),
-    (23, "TEMPLATE", "the template's bytes do not hash to the template digest the request names"),
-    (24, "MODE", "the request's terms do not fit its mode (fees, prover, claim window, template bytes, shape)"),
-    (25, "BUFFER", "the response buffer: a write past its end or after Seal, or not whole application-data records at Seal"),
+    (23, "TEMPLATE", "the template's bytes do not hash to the template digest the request names, or are a HEAD request (no query can be answered from its bodiless response)"),
+    (24, "MODE", "the request's terms do not fit its mode (fees, prover, template bytes, shape)"),
+    (25, "BUFFER", "the response buffer: not the submitter's for this request, a write past its end or into a buffer a Commit took, or at Commit not whole application-data records"),
     (26, "POLICY", "the request's policy: one this program does not know, or a statement the policy does not allow"),
-    (27, "NOT_NAMED", "a claim by a key other than the prover the request names"),
+    (27, "NOT_NAMED", "a Commit by a key the request does not allow (not its requester in self mode, not the prover it names in a pool)"),
     (28, "KEY_USED", "a seat created with, or rotating to, a Jorts key the program accepted before"),
     (29, "BUILDER", "the builders' account is not the build's associated DREGG account, or does not exist or take a transfer"),
     (30, "ATTESTATION", "an attested-seat instruction refused: the quote, the collateral or the binding did not check (the log names why)"),
-    (31, "RESPONSE", "at Seal, the buffer does not hash to the response commitment sealed: a write is missing or not the submitter's"),
+    (31, "RESPONSE", "at Commit, the buffer does not hash to the response commitment signed: a write is missing or not the submitter's"),
     (32, "SEAT_ATTESTED", "RotateSeatRoot of an attested seat: its key is the one its attestation names"),
     (33, "ATTESTATION_LAPSED", "the attested seat's last registration no longer counts: it registers a fresh quote first"),
+    (34, "LOCK", "the release token does not open the release lock the serving seat's endorsement signed"),
+    (35, "SEATS", "a seat the request does not list: at CreateRequest none, more than 4 or one twice; at Commit a seat not among them"),
+    (36, "LATE", "at Commit, the seat's commit-by slot has come (the seat no longer waits for this commitment), or it is past the request's deadline: the prover asks the seat again"),
 ];
 
 /// `pqtlsn_escrow::refuse`.
@@ -128,13 +134,17 @@ pub const SENTRY: &[(u32, &str, &str)] = &[
     (5, "SERVER", "the server is not the sentry's name under a pinned key"),
     (6, "TEMPLATE", "another request template than the sentry's"),
     (7, "QUERIES", "the queries are not the ones the sentry builds"),
-    (8, "SEAT", "the request's seat is not one the sentry accepts"),
+    (8, "SEAT", "the request's seat is neither listed nor attested"),
     (9, "DATE", "no Date, or one too far ahead of the chain clock"),
     (10, "STALE", "a Date older than the sentry's max age"),
     (11, "VALUE", "a value of the wrong form (checksum, timestamp, boolean)"),
     (12, "SUBJECT", "the body is about another crate or version"),
     (14, "NO_CONTRADICTION", "Contradict: the two readings agree (or are one request)"),
     (15, "TERMS", "a malformed instruction or term (a name, a list too long, an unknown source)"),
+    (16, "MEASUREMENT", "an attested seat whose measurement the terms do not list"),
+    (17, "FLOOR", "an attested seat of a listed measurement, appraised below the terms' floors"),
+    (18, "PROVER", "the request's submitter is not a prover the terms list"),
+    (19, "NOT_PAYER", "CloseReading by another than the reading's payer"),
 ];
 
 /// `pqtlsn_lockfile_attestation::refuse`.
@@ -148,7 +158,7 @@ pub const LOCKFILE: &[(u32, &str, &str)] = &[
     (7, "INDEX", "no entry at that index"),
     (8, "SENTRY", "the seat reading is not the attestation's sentry's"),
     (9, "SUBJECT", "the seat reading is of another (crate, version)"),
-    (10, "SEAT", "the seat is not accepted"),
+    (10, "SEAT", "the seat is neither listed nor attested"),
     (11, "COUNTED", "this seat already counted for this entry"),
     (12, "NOT_WANTED", "the entry is not wanted (present already)"),
     (13, "INCOMPLETE", "Seal before every entry is posted"),
@@ -159,6 +169,9 @@ pub const LOCKFILE: &[(u32, &str, &str)] = &[
     (18, "NOTHING_NEW", "Flag with a reading that adds nothing"),
     (19, "KIND", "Flag of an unknown kind, or of advisories by an attestation that names no OSV sentry"),
     (20, "EVIDENCE", "the evidence request is not a reading of this entry under the source's terms (the sentry's refusal is in the log)"),
+    (21, "MEASUREMENT", "an attested seat whose measurement the attestation does not list"),
+    (22, "FLOOR", "an attested seat of a listed measurement, appraised below the attestation's floors"),
+    (23, "PROVER", "the reading's prover is not one the attestation lists"),
 ];
 
 /// `pqtlsn_feeds_read::ix::err`; `NOT_READING + n` is check `n` of the reading rule.
@@ -207,6 +220,12 @@ const CONSUMER_ATTESTED: [Option<(&str, &str)>; 14] = [
     Some(("PPID_HASH", "not on a machine the policy lists")),
     Some(("MROWNER", "not an instance the policy lists")),
     Some(("CLASSICAL", "classically attested, registered after the consumer stopped accepting that")),
+];
+
+/// The system program's codes a program's account creation or transfer meets (`SystemError`).
+pub const SYSTEM: &[(u32, &str, &str)] = &[
+    (0, "AccountAlreadyInUse", "an account it would create already exists"),
+    (1, "ResultWithNegativeLamports", "too little SOL: the payer cannot cover the new account's rent or the transfer"),
 ];
 
 /// SPL Token's codes as Token-2022 returns them.

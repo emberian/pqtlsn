@@ -17,12 +17,15 @@
 //!   (`pqtlsn_wire::table`) accepts and its deployment exist, and for every other who refuses it,
 //!   where, and with which message: the one table every sol-pqtlsn component decides by.
 //! * [`account`], [`ix`]: the program's accounts and instructions.
+//! * [`accept`]: the seats (by address, or by an attested seat's measurement) and provers an
+//!   application accepts answers from.
 //! * [`cluster`]: the Solana clusters the clients know by name, and mainnet's notice.
 //! * [`deployment`]: the base program every program built on sol-pqtlsn reads, fixed at build.
 //! * [`jorts`]: the Everyday80 one-time-signature-under-a-Merkle-tree verifier.
 
 #![no_std]
 
+pub mod accept;
 pub mod account;
 pub mod attest;
 pub mod cluster;

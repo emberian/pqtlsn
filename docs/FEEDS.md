@@ -117,8 +117,8 @@ up, and would be paid as perfectly fresh.
 
 Either mode is accepted. Pool requests are joint by the base's rule.
 
-**Seat fees.** A seat's software refuses a request below its operator's `min_seat_fee` (`pqtlsn_mpc::chain::
-check_seat_fee`; 0, the default, serves any). A seat listed in a sponsorship whose operator leaves it at 0 can be drafted
+**Seat fees.** A seat's software refuses a request below its operator's floor (`min_fee`, and under the response
+check the greater of it and `min_fee_checked`; 0, the default, serves any). A seat listed in a sponsorship whose operator leaves it at 0 can be drafted
 for a refresh that pays it nothing.
 
 ### 0.2 Negatives, for consumers outside this program

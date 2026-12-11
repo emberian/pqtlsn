@@ -1,7 +1,7 @@
 // The browser subset of the matrix is the tables' (explorer/combos.json, printed by sol-wire's
 // `combos` example): `run-chain.mjs --list` offers one run for each engine of every row it can
 // drive that the tables serve on a browser seat (a self-proving joint request), names every other
-// browser-served row as not driven with its reason (a pool request needs a claimant; the tab's
+// browser-served row as not driven with its reason (a pool request needs a prover daemon; the tab's
 // limits serve no prover-held tail), and offers nothing the tables refuse for a browser seat.
 // Offline: no browser, no chain.
 import { test } from "node:test";
@@ -29,7 +29,7 @@ test("run-chain.mjs --list is the table's browser rows: each driven under all it
   }
   assert.equal(runs.length, driven, "a run the table has no row for");
   assert.ok(driven >= 6, "the three checks under both engines at least");
-  // Every self-proving joint row is driven: what is only named needs a claimant or a tail.
+  // Every self-proving joint row is driven: what is only named needs a prover daemon or a tail.
   for (const p of served) assert.equal(named.includes(`not driven by this script: ${name(p)}`), p.mode === "pool" || p.shape !== "joint", name(p));
   // What the tables refuse for a browser seat is never offered nor named.
   for (const p of C.policies.filter((p) => !p.refused && !p.seats.includes("browser"))) assert.ok(!named.includes(`not driven by this script: ${name(p)}`), name(p));

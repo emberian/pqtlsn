@@ -19,7 +19,7 @@ export const SERVICES = {
     seat: "HvosLijbBrwdefgDkuRjt6cMLjzRKEEyNHBaSG1tzbaX",
     seatTcp: "2.31.77.40:47910",
     seatServers: ["api.kraken.com", "api.npmjs.org", "crates.io", "pq.cloudflareresearch.com", "api.osv.dev"],
-    // The pool prover daemon on bb2: claims pool requests naming it (or no prover) for those
+    // The pool prover daemon on bb2: answers and commits pool requests naming it (or no prover) for those
     // servers, through the bb2 seat; prover fee 0.
     prover: "9jCYhUZSQg3PJha4Bh5r9QgfcdNiLquG2s3R5oFuYZcn",
     // The keeper on bb2: fills every OPEN attestation that accepts the bb2 seat and names the

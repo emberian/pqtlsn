@@ -455,6 +455,8 @@ fn verify_cmd(a: &VerifyArgs, out: &Out) -> Result<(), String> {
         }
     };
     out.line(&c.line);
+    // What was asked, as every signing seat checked it (hidden values as their lengths).
+    out.line(&format!("asked: {}", c.verified.request.render().lines().next().unwrap_or_default()));
     for n in &c.notes {
         eprintln!("note: {n}");
     }

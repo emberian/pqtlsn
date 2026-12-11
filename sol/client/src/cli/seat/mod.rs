@@ -2,7 +2,7 @@
 //! profile entry in one step; `run` serves it (the notary daemon with the chain's release rule,
 //! posting its releases and settling its fees itself); `signer` holds its keys in a process of their
 //! own; `rotate`, `expire` and `close` change its account; `attest` is its attestation in an Intel
-//! TDX trust domain.
+//! TDX trust domain; `supervise` runs the attested seat identities of a seat image.
 
 use crate::ctx::{Ctx, Global};
 use crate::out::Out;
@@ -13,6 +13,7 @@ mod attest;
 mod create;
 mod manage;
 mod run;
+mod supervise;
 
 pub use create::create;
 
@@ -24,7 +25,8 @@ pub enum Cmd {
     Create(create::Args),
     /// Serve a seat of the profile: the notary daemon with the chain's release rule. It posts its
     /// releases and settles the fees it is owed itself, through the profile's chain, and runs until
-    /// stopped. A seat with an `attested` table is the seat of a trust domain (the seat image).
+    /// stopped. A seat with an `attested` table is the seat of a trust domain, run as one identity
+    /// of a seat image by `seat supervise`.
     Run(run::Args),
     /// Hold a seat's keys in a process of their own, on a Unix socket: its link key signs links and
     /// statements, its release key signs releases only for commitments this process reads on the
@@ -43,6 +45,9 @@ pub enum Cmd {
     /// and Intel's collateral the program checks it against.
     #[command(subcommand)]
     Attest(attest::Cmd),
+    /// What a seat image's `/init` runs: every attested seat identity its description
+    /// (`image.toml`) names, each as its own `seat run`, a spent key replaced by a fresh identity.
+    Supervise(supervise::Args),
 }
 
 pub fn run(g: &Global, c: Cmd, out: &mut Out) -> Res<()> {
@@ -54,6 +59,7 @@ pub fn run(g: &Global, c: Cmd, out: &mut Out) -> Res<()> {
         Cmd::Expire(t) => manage::expire(g, t, out),
         Cmd::Close(t) => manage::close(g, t, out),
         Cmd::Attest(c) => attest::run(g, c, out),
+        Cmd::Supervise(a) => supervise::supervise(g, a, out),
     }
 }
 
@@ -119,7 +125,10 @@ mod tests {
         assert!(!parses(&["create", "--listen", "0.0.0.0:47910"]), "no name");
         assert!(!parses(&["create", "--name", "mine", "--listen", "0.0.0.0:47910", "--engine", "garbled"]), "an unknown engine");
         assert!(!parses(&["create", "--name", "mine", "--listen", "0.0.0.0:47910", "--min-fee", "1.0000001"]), "past 6 decimals");
-        assert!(parses(&["run", "mine"]) && parses(&["run", "attested", "--check-image", "/stage"]));
+        assert!(parses(&["run", "mine"]) && parses(&["run", "attested", "--identity", "mainnet/1", "--image", "/etc/pqtlsn-sol/image.toml"]));
+        assert!(!parses(&["run", "attested", "--identity", "mainnet/1"]), "an identity without its image");
+        assert!(!parses(&["run", "attested", "--identity", "mainnet", "--image", "i.toml"]), "an identity without its index");
+        assert!(parses(&["supervise"]) && parses(&["supervise", "/stage/etc/pqtlsn-sol/image.toml", "--check-image", "/stage"]));
         assert!(parses(&["signer", "mine", "--socket", "/run/s.sock", "--allow-uid", "1000", "--allow-uid", "1001"]));
         assert!(!parses(&["signer", "mine"]), "no socket");
         assert!(parses(&["attest", "register", "mine", "--quote", "q.bin"]));

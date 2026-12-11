@@ -107,14 +107,15 @@ pub fn check(
     Ok(Checked { verified: v, line, notes, json })
 }
 
-/// The body of the disclosed response, as its HTTP framing delimits it (chunks decoded).
+/// The body of the disclosed response, as its HTTP framing delimits it (chunks decoded) for the
+/// method of the request the seats signed (none for `HEAD`).
 pub fn body(v: &Verified, receipt: &Receipt) -> Result<Vec<u8>, String> {
     let plain = v.response_plaintext.as_deref().ok_or(if receipt.disclosed_sats.is_none() {
         "the receipt does not disclose the response (notarize with --disclose)"
     } else {
         "the response is not bound by this receipt, so it is not opened"
     })?;
-    pqtlsn_tls::http::body(plain)
+    pqtlsn_tls::http::body(plain, &v.request.method)
         .map_err(|e| format!("the response is not an HTTP/1.1 message: {e}"))?
         .ok_or_else(|| "the response is cut short: no whole HTTP message".into())
 }

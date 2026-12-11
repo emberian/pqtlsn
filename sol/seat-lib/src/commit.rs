@@ -1,16 +1,16 @@
-//! The prover's commitment, sent by the prover itself ([`crate::soltx`]): the buffer's creation
-//! with `Commit` (the statement, kind 2), the writes of the response records and `Seal` with the
-//! pad, in as few waits for the cluster as the transaction size allows ([`upload`]); and
-//! [`TxCommitter`], the [`Committer`] that sends them through the prover's [`RpcChain`]. The
-//! account lists are `pqtlsn_sol_wire::ix`'s.
+//! The prover's commitment, sent by the prover itself ([`crate::soltx`]): its buffer's creation,
+//! the writes of the seat's endorsement and the response records, and the one `Commit` (the
+//! statement, the pad and `R`, with the bond for a bonded request), in as few waits for the cluster
+//! as the transaction size allows ([`upload`]); and [`TxCommitter`], the [`Committer`] that sends
+//! them through the prover's [`RpcChain`]. The account lists are `pqtlsn_sol_wire::ix`'s.
 
-use crate::chain::{wait_committed, ChainView, Committer, RpcChain};
+use crate::chain::{holds, lands_before, wait_committed, ChainView, Committer, RpcChain, Submission, OTHER_COMMITMENT};
 use crate::soltx::{self, AccountMeta, Address, Instruction, Keypair, TxError};
 use pqtlsn_crypto::platform::{sleep, Duration, Instant};
 use pqtlsn_mpc::error::{MpcError, Result};
 use pqtlsn_sol_wire::account::request as rq;
 use pqtlsn_sol_wire::ix;
-use pqtlsn_wire::statement::SHARED_LEN as STATEMENT_LEN;
+use pqtlsn_sol_wire::release::Endorsement;
 use std::sync::Arc;
 
 /// `create_with_seed(base, seed, owner)`: `SHA-256(base ‖ seed ‖ owner)`.
@@ -30,21 +30,46 @@ pub fn buffer(program: &Address, submitter: &Address, request: &Address) -> Addr
     create_with_seed(submitter, &rq::buffer_seed(request), program)
 }
 
+/// The token accounts a bonded request's `Commit` takes ([`rq::bond`] not zero): the submitter's
+/// DREGG account the bond comes from, the request's escrow it goes to, and the mint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Bond {
+    pub prover_token: Address,
+    pub escrow: Address,
+    pub mint: Address,
+}
+
+impl Bond {
+    /// The bond accounts of `submitter` for `request` of `program` under the DREGG `mint`: its
+    /// associated Token-2022 account and the request's escrow.
+    #[must_use]
+    pub fn of(program: &Address, submitter: &Address, request: &Address, mint: &Address) -> Self {
+        let escrow = soltx::find_program_address(&[pqtlsn_sol_wire::account::ESCROW_SEED, request], program).expect("an escrow address").0;
+        Self { prover_token: soltx::associated_token(submitter, mint), escrow, mint: *mint }
+    }
+}
+
 /// What a prover commits for one session.
 #[derive(Clone, Copy, Debug)]
 pub struct Commitment<'a> {
     pub program: Address,
     pub submitter: Address,
     pub request: Address,
-    /// The request's seat ([`rq::SEAT`]).
+    /// The serving seat: one of the request's seats ([`rq::SEATS`]), whose endorsement this is.
     pub seat: Address,
     /// The bytes of the session's statement: the 355 of a kind-2 statement, the one kind the
     /// program commits (another is refused there, not here).
     pub statement: &'a [u8],
-    /// The response records as the wire carried them, concatenated.
+    /// The seat's endorsement ([`pqtlsn_sol_wire::release::ENDORSEMENT_LEN`] bytes), written at
+    /// the buffer's offset 0.
+    pub endorsement: &'a [u8],
+    /// The response records as the wire carried them, concatenated, written from
+    /// [`ix::WRITE_RECORDS`].
     pub records: &'a [u8],
     pub pad: [u8; 32],
     pub salt: [u8; 32],
+    /// The bond's accounts, for a request that takes one.
+    pub bond: Option<Bond>,
 }
 
 impl Commitment<'_> {
@@ -56,10 +81,16 @@ impl Commitment<'_> {
         buffer(&self.program, &self.submitter, &self.request)
     }
 
-    /// The system program's creation of the buffer, `BUFFER_HEAD` plus the records' bytes owned
-    /// by the program, `rent` lamports from the submitter: a transfer and `AllocateWithSeed`
-    /// (which assigns it too), not `CreateAccountWithSeed`, which refuses an address anyone sent
-    /// lamports to first ([`ix::COMMIT`]).
+    /// What the buffer holds past its head: the endorsement, then the records.
+    #[must_use]
+    pub fn body(&self) -> Vec<u8> {
+        [self.endorsement, self.records].concat()
+    }
+
+    /// The system program's creation of the buffer, its head, the endorsement and the records'
+    /// bytes, owned by the program, `rent` lamports from the submitter: a transfer and
+    /// `AllocateWithSeed` (which assigns it too), not `CreateAccountWithSeed`, which refuses an
+    /// address anyone sent lamports to first ([`ix::WRITE`]).
     #[must_use]
     pub fn create_buffer(&self, rent: u64) -> [Instruction; 2] {
         let buffer = self.buffer();
@@ -70,7 +101,7 @@ impl Commitment<'_> {
         alloc.extend(self.submitter);
         alloc.extend((seed.len() as u64).to_le_bytes());
         alloc.extend(seed);
-        alloc.extend(((rq::BUFFER_HEAD + self.records.len()) as u64).to_le_bytes());
+        alloc.extend(((rq::BUFFER_HEAD + self.endorsement.len() + self.records.len()) as u64).to_le_bytes());
         alloc.extend(self.program);
         [
             Instruction {
@@ -86,22 +117,33 @@ impl Commitment<'_> {
         ]
     }
 
-    /// `Commit`: `[submitter s, request w, seat, buffer w]`, the statement and the buffer's length.
+    /// `Commit`: `[submitter s, request w, seat w, buffer w]` and, bonded, `[prover_token w,
+    /// escrow w, mint, token_program]`; the statement, the pad and salt and `Keccak-256` of the
+    /// records.
     #[must_use]
     pub fn commit(&self) -> Instruction {
-        let mut d = vec![0u8; 1 + self.statement.len() + 4];
-        let n = ix::commit(&mut d, self.statement, self.records.len() as u32).expect("sized for the statement");
+        let r = pqtlsn_wire::records::buffer_commitment(&pqtlsn_crypto::keccak::Keccak256, &[self.records]);
+        let mut d = vec![0u8; 1 + self.statement.len() + 96];
+        let n = ix::commit(&mut d, self.statement, &self.pad, &self.salt, &r).expect("sized for the statement");
         d.truncate(n);
-        let a = vec![
+        let mut a = vec![
             AccountMeta::readonly_signer(self.submitter),
             AccountMeta::writable(self.request),
-            AccountMeta::readonly(self.seat),
+            AccountMeta::writable(self.seat),
             AccountMeta::writable(self.buffer()),
         ];
+        if let Some(b) = &self.bond {
+            a.extend([
+                AccountMeta::writable(b.prover_token),
+                AccountMeta::writable(b.escrow),
+                AccountMeta::readonly(b.mint),
+                AccountMeta::readonly(soltx::TOKEN_2022),
+            ]);
+        }
         self.ix(a, d)
     }
 
-    /// `Write`: `[submitter s, request, buffer w]`, `bytes` at `offset`.
+    /// `Write`: `[submitter s, request, buffer w]`, `bytes` at `offset` past the buffer's head.
     #[must_use]
     pub fn write(&self, offset: u32, bytes: &[u8]) -> Instruction {
         let mut d = vec![0u8; 5 + bytes.len()];
@@ -111,33 +153,27 @@ impl Commitment<'_> {
         self.ix(a, d)
     }
 
-    /// `Seal`: `[submitter s, request w, buffer]`, the pad and salt and `Keccak-256` of the
-    /// records.
+    /// `CloseBuffer` by its maker: `[request w, buffer w, submitter s w]`, a buffer no `Commit`
+    /// took (an earlier upload of another session), its rent back to the submitter.
     #[must_use]
-    pub fn seal(&self) -> Instruction {
-        let r = pqtlsn_wire::records::buffer_commitment(&pqtlsn_crypto::keccak::Keccak256, &[self.records]);
-        let mut d = vec![0u8; ix::SEAL_LEN];
-        let n = ix::seal(&mut d, &self.pad, &self.salt, &r).expect("SEAL_LEN bytes");
-        d.truncate(n);
-        let a = vec![AccountMeta::readonly_signer(self.submitter), AccountMeta::writable(self.request), AccountMeta::readonly(self.buffer())];
-        self.ix(a, d)
+    pub fn close_buffer(&self) -> Instruction {
+        let a = vec![AccountMeta::writable(self.request), AccountMeta::writable(self.buffer()), AccountMeta::writable_signer(self.submitter)];
+        self.ix(a, vec![ix::CLOSE_BUFFER])
     }
 }
 
 /// The transactions that put commitment `c` on-chain, in stages: the transactions of one stage
-/// are independent, and a stage goes out once the one before it has landed. `head`: the buffer's
-/// creation (its rent `rent`) and `Commit` are still to be sent (not when the request already
-/// holds this statement from this submitter). `fits` says whether one transaction carries a list
-/// of instructions. Every stage is a wait for the cluster, so the plan has as few as `fits`
-/// allows: everything in one transaction when it fits; otherwise the head with the first bytes,
-/// the writes of the middle together, and the last bytes with `Seal`. The program takes
-/// `Commit`, `Write` and `Seal` in one transaction as it takes them in three: each requires the
-/// request claimed and unsealed, and only `Seal` changes that.
+/// are independent, and a stage goes out once the one before it has landed. `create`: the buffer
+/// is still to be created (its rent `rent`). `fits` says whether one transaction carries a list of
+/// instructions. Every stage is a wait for the cluster, so the plan has as few as `fits` allows:
+/// everything in one transaction when it fits; otherwise the creation with the first bytes of the
+/// buffer (the endorsement first), the writes of the middle together, and the last bytes with
+/// `Commit`, which takes the buffer only whole.
 #[must_use]
-pub fn upload(c: &Commitment<'_>, head: bool, rent: u64, fits: impl Fn(&[Instruction]) -> bool) -> Vec<Vec<Vec<Instruction>>> {
-    let buf = c.records;
-    let head: Vec<Instruction> = if head { c.create_buffer(rent).into_iter().chain([c.commit()]).collect() } else { Vec::new() };
-    let seal = [c.seal()];
+pub fn upload(c: &Commitment<'_>, create: bool, rent: u64, fits: impl Fn(&[Instruction]) -> bool) -> Vec<Vec<Vec<Instruction>>> {
+    let buf = c.body();
+    let head: Vec<Instruction> = if create { c.create_buffer(rent).to_vec() } else { Vec::new() };
+    let commit = [c.commit()];
     let tx = |before: &[Instruction], offset: usize, n: usize, after: &[Instruction]| {
         let mut v = before.to_vec();
         if n > 0 {
@@ -163,31 +199,32 @@ pub fn upload(c: &Commitment<'_>, head: bool, rent: u64, fits: impl Fn(&[Instruc
         }
         lo
     };
-    if room(&head, 0, &seal) == buf.len() {
-        return vec![vec![tx(&head, 0, buf.len(), &seal)]];
+    if room(&head, 0, &commit) == buf.len() {
+        return vec![vec![tx(&head, 0, buf.len(), &commit)]];
     }
     let mut stages = Vec::new();
     let first = if head.is_empty() { 0 } else { room(&head, 0, &[]) };
     if !head.is_empty() {
         stages.push(vec![tx(&head, 0, first, &[])]);
     }
-    // The last bytes go with the seal; the middle in writes as large as fit alone.
-    let last = room(&[], first, &seal);
+    // The last bytes go with `Commit`; the middle in writes as large as fit alone.
+    let last = room(&[], first, &commit);
     let last_at = buf.len() - last;
     let alone = room(&[], first, &[]).max(1);
     let middle: Vec<_> = (first..last_at).step_by(alone).map(|at| tx(&[], at, alone.min(last_at - at), &[])).collect();
     if !middle.is_empty() {
         stages.push(middle);
     }
-    stages.push(vec![tx(&[], last_at, last, &seal)]);
+    stages.push(vec![tx(&[], last_at, last, &commit)]);
     stages
 }
 
 /// The prover's [`Committer`] that sends its own transactions: as the submitter `submitter`
 /// (paying), through `chain` (the prover's view: its endpoints and commitment), legacy or v1
 /// transactions, waiting at most `timeout` for each and for the whole. Decided from the chain, so
-/// that a pass whose answers were lost is finished by the next: a request that already holds this
-/// statement from this submitter is not committed again, and a sealed one is done.
+/// that a pass whose answers were lost is finished by the next: a request that holds this
+/// commitment is done, a buffer already made at the right size is not made again, and one made by
+/// an earlier session (another size) is closed first.
 pub struct TxCommitter {
     pub chain: Arc<RpcChain>,
     pub submitter: Keypair,
@@ -197,17 +234,41 @@ pub struct TxCommitter {
     /// one, [`soltx::V1Config::priced`] in a v1 one).
     pub priority: u64,
     pub timeout: Duration,
+    /// The DREGG mint the program pins: a bonded request's bond is paid from the submitter's
+    /// associated account for it ([`Bond::of`]).
+    pub mint: Address,
 }
+
+/// Compute units a transaction carrying the `Commit` asks: the worst case measured (65,540 bytes
+/// of records hashed, the endorsement verified, the bond transferred: 104,412 CU in LiteSVM) with
+/// room for the writes beside it. Its priority fee is paid on this, not on the 1.4M others ask.
+pub const COMMIT_CU: u32 = 200_000;
 
 impl TxCommitter {
     fn signed(&self, ixs: &[Instruction], blockhash: &[u8; 32]) -> soltx::TxResult<soltx::Signed> {
+        let program = self.chain.cluster.program_id;
+        let limit = if ixs.iter().any(|i| i.program == program && i.data.first() == Some(&ix::COMMIT)) { COMMIT_CU } else { soltx::CU_LIMIT };
         if self.v1 {
-            soltx::v1_with(ixs, &[&self.submitter], blockhash, &soltx::V1Config::priced(self.priority))
+            soltx::v1_with(ixs, &[&self.submitter], blockhash, &soltx::V1Config::priced_for(limit, self.priority))
         } else {
             let mut all = ixs.to_vec();
-            all.extend(soltx::compute_budget(soltx::CU_LIMIT, self.priority));
+            all.extend(soltx::compute_budget(limit, self.priority));
             soltx::legacy(&all, &[&self.submitter], blockhash)
         }
+    }
+
+    /// Send the transactions of one stage, [`TOGETHER`] at a time.
+    fn send(&self, stage: &[Vec<Instruction>]) -> std::result::Result<(), Pass> {
+        for wave in stage.chunks(TOGETHER) {
+            let blockhash = self.chain.latest_blockhash().map_err(pass_error)?;
+            let txs = wave.iter().map(|ixs| self.signed(ixs, &blockhash)).collect::<soltx::TxResult<Vec<_>>>().map_err(pass_error)?;
+            std::thread::scope(|s| {
+                let sent: Vec<_> = txs.iter().map(|tx| s.spawn(move || self.chain.submit(tx, self.timeout))).collect();
+                sent.into_iter().map(|h| h.join().unwrap_or(Err(TxError::Build("a sending thread panicked")))).collect::<soltx::TxResult<Vec<()>>>()
+            })
+            .map_err(pass_error)?;
+        }
+        Ok(())
     }
 }
 
@@ -215,8 +276,13 @@ impl TxCommitter {
 /// public endpoint limits a client's request rate.
 pub const TOGETHER: usize = 8;
 
-/// Why one pass at a commitment failed: for good (the program refused a transaction), or worth
-/// another pass from what the chain then holds.
+/// The fewest slots one stage of an upload takes: a stage goes out once every transaction of the
+/// one before it is confirmed, a few slots after it lands. An upload of `n` stages is not started
+/// unless `n` such stages fit before the seat's commit-by slot ([`lands_before`]).
+pub const STAGE_SLOTS: u64 = 4;
+
+/// Why one pass at a commitment failed: for good (the program refused a transaction, or another
+/// session committed the request), or worth another pass from what the chain then holds.
 enum Pass {
     Final(MpcError),
     Again(MpcError),
@@ -231,48 +297,57 @@ fn pass_error(e: TxError) -> Pass {
 }
 
 impl TxCommitter {
-    /// One pass from what the chain holds now: nothing if the request holds this statement from
-    /// this submitter sealed; the writes and `Seal` if it holds it unsealed; else everything.
-    fn pass(
-        &self,
-        request: &[u8; 32],
-        statement: &[u8; STATEMENT_LEN],
-        buf: &[u8],
-        pad: &[u8; 32],
-        salt: &[u8; 32],
-        digest: &[u8; 32],
-    ) -> std::result::Result<(), Pass> {
+    /// One pass from what the chain holds now: nothing if the request holds this commitment;
+    /// refused for good if it holds another, is no longer open or is another instance, or if the
+    /// upload cannot land before the seat's commit-by slot (nothing is sent then); else the upload,
+    /// closing first a buffer of another size.
+    fn pass(&self, s: &Submission<'_>, records: &[u8], e: &Endorsement) -> std::result::Result<(), Pass> {
         let me = self.submitter.address();
-        let d = self.chain.account(request).map_err(Pass::Again)?.ok_or(Pass::Final(MpcError::Refused("the request account is gone")))?;
-        let at = |o: usize| -> Option<[u8; 32]> { d.get(o..o + 32)?.try_into().ok() };
-        let seat = at(rq::SEAT).ok_or(Pass::Final(MpcError::Refused("not a request account")))?;
-        let ours = at(rq::SUBMITTER) == Some(me) && at(rq::STATEMENT_DIGEST) == Some(*digest);
-        if ours && d.get(rq::SEALED).is_some_and(|s| *s != 0) {
-            return Ok(());
+        // The slot first: an account read after it that is not committed was not committed then.
+        let slot = self.chain.slot().map_err(Pass::Again)?;
+        let d = self.chain.account(&s.request).map_err(Pass::Again)?.ok_or(Pass::Final(MpcError::Refused("the request account is gone")))?;
+        let reg = crate::chain::Registration::read(&d).ok_or(Pass::Final(MpcError::Refused("not a request account")))?;
+        if reg.instance != e.instance {
+            return Err(Pass::Final(MpcError::Refused("the request at the address is another instance than the one endorsed")));
         }
+        if reg.committed() {
+            return if reg.submitter == me && holds(&reg, e) { Ok(()) } else { Err(Pass::Final(MpcError::Refused(OTHER_COMMITMENT))) };
+        }
+        if reg.state != rq::OPEN {
+            return Err(Pass::Final(MpcError::Refused("the request is no longer open")));
+        }
+        let program = self.chain.cluster.program_id;
+        let bond = (rq::bond(&d).unwrap_or(0) != 0).then(|| Bond::of(&program, &me, &s.request, &self.mint));
         let c = Commitment {
-            program: self.chain.cluster.program_id,
+            program,
             submitter: me,
-            request: *request,
-            seat,
-            statement,
-            records: buf,
-            pad: *pad,
-            salt: *salt,
+            request: s.request,
+            seat: s.seat,
+            statement: s.statement,
+            endorsement: s.endorsement,
+            records,
+            pad: s.pad,
+            salt: s.salt,
+            bond,
         };
-        let rent = if ours { 0 } else { self.chain.rent_exempt(rq::BUFFER_HEAD + buf.len()).map_err(pass_error)? };
-        for stage in upload(&c, !ours, rent, |ixs| self.signed(ixs, &[0; 32]).is_ok()) {
-            for wave in stage.chunks(TOGETHER) {
-                let blockhash = self.chain.latest_blockhash().map_err(pass_error)?;
-                let txs = wave.iter().map(|ixs| self.signed(ixs, &blockhash)).collect::<soltx::TxResult<Vec<_>>>().map_err(pass_error)?;
-                std::thread::scope(|s| {
-                    let sent: Vec<_> = txs.iter().map(|tx| s.spawn(move || self.chain.submit(tx, self.timeout))).collect();
-                    sent.into_iter()
-                        .map(|h| h.join().unwrap_or(Err(TxError::Build("a sending thread panicked"))))
-                        .collect::<soltx::TxResult<Vec<()>>>()
-                })
-                .map_err(pass_error)?;
+        let len = rq::BUFFER_HEAD + s.endorsement.len() + records.len();
+        let create = match self.chain.account(&c.buffer()).map_err(Pass::Again)? {
+            Some(b) if b.len() == len => false,
+            // An upload of an earlier session of this submitter for the request: closed, then
+            // this one is made.
+            Some(_) => {
+                self.send(&[vec![c.close_buffer()]])?;
+                return Err(Pass::Again(MpcError::Refused("an earlier buffer was closed")));
             }
+            None => true,
+        };
+        let rent = if create { self.chain.rent_exempt(len).map_err(pass_error)? } else { 0 };
+        let plan = upload(&c, create, rent, |ixs| self.signed(ixs, &[0; 32]).is_ok());
+        if !lands_before(slot, STAGE_SLOTS * plan.len() as u64, e.commit_by) {
+            return Err(Pass::Final(MpcError::Refused("the upload cannot land before the seat's commit-by slot")));
+        }
+        for stage in plan {
+            self.send(&stage)?;
         }
         Ok(())
     }
@@ -280,40 +355,44 @@ impl TxCommitter {
 
 impl Committer for TxCommitter {
     /// Sends what [`upload`] plans, decided from the chain: a pass whose answers were lost (a
-    /// transaction landed, its reply did not) is finished by the next, until `timeout`; a
-    /// transaction the program refused ends it. Returns once this prover's view shows the
-    /// commitment.
-    fn commit(
-        &self,
-        request: &[u8; 32],
-        statement: &[u8; STATEMENT_LEN],
-        resp_commit: &[u8; 32],
-        records: &[Vec<u8>],
-        pad: &[u8; 32],
-        salt: &[u8; 32],
-    ) -> Result<()> {
-        use pqtlsn_wire::Keccak;
-        let buf = records.concat();
-        if pqtlsn_wire::records::buffer_commitment(&pqtlsn_crypto::keccak::Keccak256, &[&buf]) != *resp_commit {
+    /// transaction landed, its reply did not) is finished by the next, until `timeout` or until the
+    /// rest of the upload cannot land before the seat's commit-by slot; a transaction the program
+    /// refused, or another session's commitment, ends it. Returns once this prover's view shows
+    /// this commitment.
+    fn commit(&self, s: &Submission<'_>) -> Result<()> {
+        let records = s.records.concat();
+        if pqtlsn_wire::records::buffer_commitment(&pqtlsn_crypto::keccak::Keccak256, &[&records]) != s.endorsed.resp_commit {
             return Err(MpcError::Malformed("records other than the response commitment's"));
         }
-        let digest = pqtlsn_crypto::keccak::Keccak256.hash(statement);
+        let e = s.endorsed;
         let start = Instant::now();
         loop {
-            match self.pass(request, statement, &buf, pad, salt, &digest) {
+            match self.pass(s, &records, &e) {
                 Ok(()) => break,
-                Err(Pass::Final(e)) => return Err(e),
-                Err(Pass::Again(e)) if start.elapsed() >= self.timeout => return Err(e),
+                // A refused `Commit` most often lost the race: say so when the request shows it.
+                Err(Pass::Final(err)) => {
+                    let other = self
+                        .chain
+                        .account(&s.request)
+                        .ok()
+                        .flatten()
+                        .as_deref()
+                        .and_then(crate::chain::Registration::read)
+                        .is_some_and(|r| r.committed());
+                    return Err(if other { MpcError::Refused(OTHER_COMMITMENT) } else { err });
+                }
+                Err(Pass::Again(err)) if start.elapsed() >= self.timeout => return Err(err),
                 Err(Pass::Again(_)) => sleep(Duration::from_secs(2)),
             }
         }
-        wait_committed(&*self.chain, request, &digest, Duration::from_millis(500), self.timeout).map(|_| ())
+        wait_committed(&*self.chain, &e, Duration::from_millis(500)).map(|_| ())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pqtlsn_wire::statement::SHARED_LEN as STATEMENT_LEN;
 
     /// Audit #16: a v1 commitment offers the profile's priority fee as a legacy one does, priced
     /// as `pqtlsn-sol`'s own sends are.
@@ -326,6 +405,7 @@ mod tests {
             v1: true,
             priority,
             timeout: Duration::from_secs(1),
+            mint: [8; 32],
         };
         let ixs = [Instruction { program: [9; 32], accounts: vec![], data: vec![1] }];
         let bh = [3; 32];
@@ -334,6 +414,20 @@ mod tests {
         assert_eq!(c(0).signed(&ixs, &bh).unwrap().bytes, soltx::v1(&ixs, &[&c(0).submitter], &bh).unwrap().bytes, "no fee: none offered");
         assert_ne!(priced.bytes, soltx::v1(&ixs, &[&c(0).submitter], &bh).unwrap().bytes);
         assert_eq!(soltx::V1Config::priced(2_000).priority_fee, Some((2_000 * u64::from(soltx::CU_LIMIT)).div_ceil(1_000_000)));
+        // A transaction carrying the program's `Commit` asks `COMMIT_CU`, and is priced on it, v1
+        // or legacy; one carrying another program's instruction with the same tag does not.
+        let commit = [Instruction { program: chain.cluster.program_id, accounts: vec![], data: vec![ix::COMMIT] }];
+        let want = soltx::v1_with(&commit, &[&c(0).submitter], &bh, &soltx::V1Config::priced_for(COMMIT_CU, 2_000)).unwrap();
+        assert_eq!(c(2_000).signed(&commit, &bh).unwrap().bytes, want.bytes);
+        assert_eq!(soltx::V1Config::priced_for(COMMIT_CU, 2_000).priority_fee, Some(400));
+        let legacy = TxCommitter { v1: false, ..c(2_000) };
+        let mut all = commit.to_vec();
+        all.extend(soltx::compute_budget(COMMIT_CU, 2_000));
+        assert_eq!(legacy.signed(&commit, &bh).unwrap().bytes, soltx::legacy(&all, &[&legacy.submitter], &bh).unwrap().bytes);
+        let elsewhere = [Instruction { program: [9; 32], ..commit[0].clone() }];
+        let mut all = elsewhere.to_vec();
+        all.extend(soltx::compute_budget(soltx::CU_LIMIT, 2_000));
+        assert_eq!(legacy.signed(&elsewhere, &bh).unwrap().bytes, soltx::legacy(&all, &[&legacy.submitter], &bh).unwrap().bytes);
     }
 
     /// The writes of a plan, `(offset, length)`, in order, and whether every transaction fits.
@@ -347,14 +441,24 @@ mod tests {
             .collect()
     }
 
-    /// An upload writes every byte of the buffer exactly once, each transaction fits, the head
-    /// (buffer, `Commit`) is first and `Seal` last; a small response is one transaction, a large one
-    /// as few stages as fit (three), legacy or v1.
+    /// An upload writes every byte of the buffer (the endorsement at offset 0, the records from
+    /// `WRITE_RECORDS`) exactly once, each transaction fits, the buffer's creation is first and
+    /// the one `Commit` last, after every write; a small response is one transaction, a large one
+    /// as few stages as fit (three), legacy or v1, bonded or not.
     #[test]
-    fn an_upload_writes_the_buffer_once_in_transactions_that_fit() {
+    fn an_upload_writes_the_buffer_once_then_commits_in_transactions_that_fit() {
         let kp = Keypair::from_seed(&[1; 32]);
         let statement = [7u8; STATEMENT_LEN];
-        for (len, v1, stages_want) in [(200, false, 1), (300, false, 2), (2_500, true, 1), (20_000, false, 3), (65_000, true, 3)] {
+        let endorsement = [0xe0u8; pqtlsn_sol_wire::release::ENDORSEMENT_LEN];
+        let bond = Bond::of(&[2; 32], &kp.address(), &[3; 32], &[9; 32]);
+        for (len, v1, bonded, stages_want) in [
+            (20, false, false, 2),
+            (1_500, true, false, 1),
+            (1_500, true, true, 1),
+            (2_500, true, false, 2),
+            (20_000, false, true, 3),
+            (65_000, true, false, 3),
+        ] {
             let records: Vec<u8> = (0..len).map(|i| i as u8).collect();
             let c = Commitment {
                 program: [2; 32],
@@ -362,10 +466,14 @@ mod tests {
                 request: [3; 32],
                 seat: [4; 32],
                 statement: &statement,
+                endorsement: &endorsement,
                 records: &records,
                 pad: [5; 32],
                 salt: [6; 32],
+                bond: bonded.then_some(bond),
             };
+            let body = c.body();
+            assert_eq!(&body[ix::WRITE_RECORDS as usize..], &records[..], "the records from WRITE_RECORDS");
             let fits = |ixs: &[Instruction]| {
                 if v1 {
                     soltx::v1(ixs, &[&kp], &[0; 32]).is_ok()
@@ -375,38 +483,34 @@ mod tests {
                     soltx::legacy(&all, &[&kp], &[0; 32]).is_ok()
                 }
             };
-            for head in [true, false] {
-                let plan = upload(&c, head, 1_000, fits);
-                assert!(plan.iter().flatten().all(|t| fits(t)), "{len} {v1} {head}");
+            for create in [true, false] {
+                let plan = upload(&c, create, 1_000, fits);
+                let what = format!("{len} v1 {v1} bonded {bonded} create {create}");
+                assert!(plan.iter().flatten().all(|t| fits(t)), "{what}");
                 let mut at = 0;
                 for (o, n) in writes(&plan) {
-                    assert_eq!(o as usize, at, "{len} {v1} {head}: in order, no gap or overlap");
-                    assert_eq!(
-                        &records[at..at + n],
-                        &plan
-                            .iter()
-                            .flatten()
-                            .flatten()
-                            .find(|i| i.data.first() == Some(&ix::WRITE) && i.data[1..5] == o.to_le_bytes())
-                            .unwrap()
-                            .data[5..]
-                    );
+                    assert_eq!(o as usize, at, "{what}: in order, no gap or overlap");
+                    let w = plan.iter().flatten().flatten().find(|i| i.data.first() == Some(&ix::WRITE) && i.data[1..5] == o.to_le_bytes()).unwrap();
+                    assert_eq!(&body[at..at + n], &w.data[5..]);
                     at += n;
                 }
-                assert_eq!(at, len, "every byte");
+                assert_eq!(at, body.len(), "{what}: every byte");
                 let all: Vec<&Instruction> = plan.iter().flatten().flatten().collect();
-                assert_eq!(all.last().unwrap().data[0], ix::SEAL);
-                assert_eq!(all.iter().filter(|i| i.program == [2; 32] && i.data[0] == ix::COMMIT).count(), usize::from(head));
-                if head {
-                    assert_eq!(
-                        (all[0].program, all[1].program, all[2].data[0]),
-                        (soltx::SYSTEM, soltx::SYSTEM, ix::COMMIT),
-                        "the buffer, then Commit"
-                    );
-                    assert_eq!(&all[2].data[1..1 + STATEMENT_LEN], &statement[..]);
+                let last = all.last().unwrap();
+                assert_eq!(last.data[0], ix::COMMIT, "{what}: Commit last");
+                assert_eq!(all.iter().filter(|i| i.program == [2; 32] && i.data[0] == ix::COMMIT).count(), 1, "{what}: one Commit");
+                assert_eq!(&last.data[1..1 + STATEMENT_LEN], &statement[..]);
+                assert_eq!(last.accounts.len(), if bonded { 8 } else { 4 }, "{what}");
+                assert!(last.accounts[2].writable && last.accounts[2].address == [4; 32], "{what}: the seat, writable (its leaf is marked)");
+                if bonded {
+                    assert_eq!(last.accounts[4].address, bond.prover_token);
+                    assert_eq!(last.accounts[7].address, soltx::TOKEN_2022);
                 }
-                if head {
-                    assert_eq!(plan.len(), stages_want, "{len} {v1} {head}");
+                // Commit goes in the last stage, after every write of earlier stages landed.
+                assert!(plan.last().unwrap().len() == 1 && plan.last().unwrap()[0].last().unwrap().data[0] == ix::COMMIT, "{what}");
+                if create {
+                    assert_eq!((all[0].program, all[1].program), (soltx::SYSTEM, soltx::SYSTEM), "{what}: the buffer first");
+                    assert_eq!(plan.len(), stages_want, "{what}");
                 }
             }
         }

@@ -6,8 +6,11 @@
 //!
 //! - `link.seed`: the ML-DSA-87 key provers run their sessions with (its Keccak-256 is the seat
 //!   account's `LINK_KEY`, its SHA3-256 the pin a receipt is checked against);
-//! - `release.seed`: the Jorts Everyday80 key the seat account pins, which signs releases, with its
-//!   leaf journal beside it (`jorts-<key>.journal`, `pqtlsn_sol_seat::release_key::JortsSeat`);
+//! - `release.seed`: the Jorts Everyday80 key the seat account pins, which signs endorsements,
+//!   with its leaf journal beside it (`jorts-<key>.journal`, `pqtlsn_sol_seat::release_key::JortsSeat`);
+//! - `releases-<seat>.journal`: each endorsed session's release token and masked secret, written by
+//!   `seat run` before the endorsement is signed and read back when it starts
+//!   (`pqtlsn_sol_seat::release_key::ReleaseJournal`, [`recovery`]);
 //! - `signer.journal`: the statements a `seat signer` signed;
 //! - during a rotation, `release.next.seed` and `release.next.expiry`; after it, the retired key
 //!   as `release.<epoch>.seed`.
@@ -15,8 +18,8 @@
 use crate::net::Chain;
 use crate::profile::{self, Res};
 use pqtlsn_mpc::error::{MpcError, Result as MpcResult};
-use pqtlsn_sol_seat::chain::{base58, Releaser};
-use pqtlsn_sol_seat::release_key::{jorts_key_from_seed, JortsSeat};
+use pqtlsn_sol_seat::chain::{base58, ChainView, Releaser};
+use pqtlsn_sol_seat::release_key::{jorts_key_from_seed, JortsSeat, ReleaseJournal};
 use pqtlsn_sol_seat::soltx::{Address, Keypair};
 use pqtlsn_sol_wire::account::request as rq;
 use std::collections::HashSet;
@@ -126,7 +129,15 @@ pub fn say(log: &Log, ev: &str, fields: &[(&str, String)]) {
     log(&pqtlsn_mpc::daemon::log_line(ev, &f));
 }
 
-/// The seat's releases, posted from this process through the profile's chain, paid by `payer`.
+/// The least priority fee a seat's release offers, in micro-lamports a compute unit, over the
+/// profile's own when that is lower: the mainnet image's `priority_fee`, near the medium level on
+/// mainnet (7,772 on 2026-12-10, `sol/DEPLOY.md`), so a release lands under load inside its window
+/// (`RELEASE_WINDOW_SLOTS` after the commit-by slot), which nobody else can extend. At the 1.4M
+/// compute-unit limit every transaction asks, 14,000 lamports a release.
+pub const RELEASE_PRIORITY_FEE: u64 = 10_000;
+
+/// The seat's releases, posted from this process through the profile's chain, paid by `payer`,
+/// at the profile's priority fee or [`RELEASE_PRIORITY_FEE`], whichever is higher.
 /// The first post of a request's release carries the request's first `Open` when the cluster takes
 /// the pair in one transaction (`Ix::release_and_open`); a repost, or a pair the cluster refuses, is
 /// the release alone. `pqtlsn_sol_seat::chain::post_until_seen` decides by the request account
@@ -149,15 +160,16 @@ impl TxReleaser {
 }
 
 impl Releaser for TxReleaser {
-    fn release(&self, request: &[u8; 32], masked: &[u8; 32], sig: &[u8]) -> MpcResult<()> {
-        let sig: &[u8; pqtlsn_sol_wire::jorts::SIG_LEN] = sig.try_into().map_err(|_| MpcError::Malformed("release signature"))?;
+    fn release(&self, request: &[u8; 32], masked: &[u8; 32], token: &[u8; 32]) -> MpcResult<()> {
         let ix = crate::Ix::new(self.chain.base_program(), self.mint, self.builder);
         let payer = self.payer.address();
+        let fee = self.chain.priority_fee().max(RELEASE_PRIORITY_FEE);
         let first = self.sent_with_open.lock().map(|mut s| s.insert(*request)).unwrap_or(false);
         if first {
-            let pair = self.chain.account(request).ok().flatten().and_then(|a| ix.release_and_open(payer, *request, self.seat, masked, sig, &a.data));
+            let pair =
+                self.chain.account(request).ok().flatten().and_then(|a| ix.release_and_open(payer, *request, self.seat, masked, token, &a.data));
             if let Some(both) = pair {
-                match self.chain.send("release+open", &both, &[&self.payer]) {
+                match self.chain.send_priced("release+open", &both, &[&self.payer], fee) {
                     Ok(l) => {
                         say(&self.log, "release_posted", &[("request", base58(request)), ("tx", l.line()), ("signature", base58(&l.signature))]);
                         return Ok(());
@@ -166,7 +178,7 @@ impl Releaser for TxReleaser {
                 }
             }
         }
-        match self.chain.send("release", &[ix.release(payer, *request, self.seat, masked, sig)], &[&self.payer]) {
+        match self.chain.send_priced("release", &[ix.release(payer, *request, self.seat, masked, token)], &[&self.payer], fee) {
             Ok(l) => {
                 say(&self.log, "release_posted", &[("request", base58(request)), ("tx", l.line()), ("signature", base58(&l.signature))]);
                 Ok(())
@@ -177,6 +189,49 @@ impl Releaser for TxReleaser {
             }
         }
     }
+}
+
+/// The release journal of the seat account `seat` in its keys directory `dir`, opened (made the
+/// first time), held by this process until it is dropped.
+pub fn release_journal(dir: &Path, program: &Address, seat: &Address) -> Res<Arc<ReleaseJournal>> {
+    let path = ReleaseJournal::path_in(&profile::expand(dir), seat);
+    ReleaseJournal::open(&path, program, seat).map(Arc::new).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::WouldBlock {
+            format!("{}: held by another process (a `seat run` of this seat is running)", path.display())
+        } else {
+            format!("{}: {e}", path.display())
+        }
+    })
+}
+
+/// How long the recovery waits before it reads the chain again after a read failed.
+const RECOVERY_RETRY: Duration = Duration::from_secs(5);
+
+/// The work that releases, when the seat starts, what it endorsed before it stopped: each
+/// authenticated-engine session in `journal` whose request holds its commitment, or may still
+/// (`pqtlsn_sol_seat::chain::pending_releases`), waited for and released through `releaser`, each
+/// on its own thread. One log line for what is owed, and one per release with its outcome.
+pub fn recovery(view: Arc<dyn ChainView>, journal: Arc<ReleaseJournal>, releaser: Arc<dyn Releaser>, poll: Duration) -> Work {
+    Box::new(move |log: Log| {
+        let owed = loop {
+            match pqtlsn_sol_seat::chain::pending_releases(&*journal, &*view) {
+                Ok(p) => break p,
+                Err(e) => say(&log, "recovery_unread", &[("error", format!("{e:?}"))]),
+            }
+            std::thread::sleep(RECOVERY_RETRY);
+        };
+        say(&log, "recovery", &[("owed", owed.len().to_string())]);
+        for p in owed {
+            let (view, releaser, log) = (view.clone(), releaser.clone(), log.clone());
+            let _ = std::thread::Builder::new().name("recovery".into()).spawn(move || {
+                let request = base58(&p.endorsement.request);
+                match pqtlsn_sol_seat::chain::release_pending(&p, &*view, &*releaser, poll) {
+                    Ok(()) => say(&log, "recovered_release", &[("request", request)]),
+                    Err(e) => say(&log, "recovery_failed", &[("request", request), ("error", format!("{e:?}"))]),
+                }
+            });
+        }
+    })
 }
 
 /// How often the settler looks at the seat's requests.
@@ -193,8 +248,9 @@ pub fn unsettled_requests(chain: &Chain, seat: &Address) -> Res<Vec<(Address, Ve
 }
 
 /// The seat's settler, for the life of `seat run`: every [`SETTLE_EVERY`] it reads the requests
-/// that name this seat and are not settled, and settles each one that owes the seat its fee once
-/// the program takes the settlement (`crate::finish::chore` for the seat), paid by `payer`. One
+/// that name this seat and are not settled, and settles each one that owes the seat its fee and
+/// was already so a round before (the requester and the prover settle first) once the program
+/// takes the settlement (`crate::finish::chore` for the seat), paid by `payer`. One
 /// line per settlement, or per failure with its cause.
 pub fn settle_loop(ctx: &crate::ctx::Ctx, seat: &Address, payer: &Keypair, log: &Log) -> ! {
     use crate::finish::{chore, Chore, Role};
@@ -202,13 +258,22 @@ pub fn settle_loop(ctx: &crate::ctx::Ctx, seat: &Address, payer: &Keypair, log: 
     let me = payer.address();
     // Its progress notes go to stderr with the log; the outcome is the log line.
     let quiet = crate::out::Out::new(true);
+    // The requester and the prover settle at once; the seat is the backstop. It settles a request
+    // only on the second round it finds it settleable and unsettled, a round after the others had
+    // their turn, so it does not race their Settle and pay for one that fails (devnet, 2026-12-11).
+    let mut waiting: HashSet<Address> = HashSet::new();
     loop {
         let round = ctx.chain.slot().and_then(|slot| unsettled_requests(&ctx.chain, seat).map(|r| (slot, r)));
         match round {
             Err(e) => say(log, "settle_unread", &[("error", e)]),
             Ok((slot, requests)) => {
+                let mut next = HashSet::new();
                 for (req, d) in requests {
                     if chore(Role::Seat, &me, Some(&d), slot, false) != Chore::Settle {
+                        continue;
+                    }
+                    if !waiting.contains(&req) {
+                        next.insert(req);
                         continue;
                     }
                     match crate::finish::settle_as(ctx, payer, &req, false, &quiet) {
@@ -217,9 +282,13 @@ pub fn settle_loop(ctx: &crate::ctx::Ctx, seat: &Address, payer: &Keypair, log: 
                             "settled",
                             &[("request", base58(&req)), ("tx", l.iter().map(crate::net::Landed::line).collect::<Vec<_>>().join("; "))],
                         ),
-                        Err(e) => say(log, "settle_failed", &[("request", base58(&req)), ("error", e)]),
+                        Err(e) => {
+                            say(log, "settle_failed", &[("request", base58(&req)), ("error", e)]);
+                            next.insert(req);
+                        }
                     }
                 }
+                waiting = next;
             }
         }
         std::thread::sleep(SETTLE_EVERY);

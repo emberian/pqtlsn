@@ -33,20 +33,26 @@ export function codeWords(code, L) {
   return `code 0x${code.toString(16)}`;
 }
 
+/** The last slot a release can land for a request whose serving seat signed `commitBy` (its
+ *  COMMIT_BY, a BigInt): `RELEASE_WINDOW_SLOTS` after it (`request::release_end`). */
+export const releaseEnd = (commitBy, L) => BigInt(commitBy) + BigInt(L.request_consts.RELEASE_WINDOW_SLOTS);
+
 /** The request's state in words, with the code of an expired one. */
 export function stateWords(h, L) {
   const S = L.states, E = L.expired, self = h.MODE === L.modes.SELF;
   switch (h.STATE) {
-    case S.OPEN: return self ? "open: its requester proves it itself" : "open: waiting for a prover to claim it";
-    case S.CLAIMED: return "claimed: a prover holds it and has not sealed a response";
-    case S.COMMITTED: return "committed: the response is sealed on-chain; waiting for the seat's release";
+    case S.OPEN: return self ? "open: its requester proves it itself" : "open: waiting for a prover's commitment (the first whole one is taken)";
+    case S.COMMITTED: return `committed: the response and the seat's endorsement are on-chain; waiting for the seat's release${h.COMMIT_BY != null ? `, which can land until slot ${releaseEnd(h.COMMIT_BY, L)}` : ""}`;
     case S.RELEASED: return "released: the seat released the key; anyone may open the response";
     case S.FULFILLED: return "fulfilled: the server's response answered every query";
     case S.UNANSWERED: return "unanswered: the server answered, but not the question asked";
     case S.NO_ANSWER: return "no answer: the records carry no HTTP response";
     case S.EXPIRED: {
       const c = h.RESULT_CODE;
-      const why = c === E.UNCOMMITTED ? "nobody committed a response in time" : c === E.SEAT_SILENT ? "the seat stayed silent: it never released" : `code ${c}`;
+      const why = c === E.UNCOMMITTED ? "nobody committed a response in time"
+        : c === E.SEAT_SILENT ? "the seat endorsed the commitment with its own commit-by slot, the commitment landed before it, and the seat did not release by the release end that slot sets: logged against the seat"
+        : c === E.UNRELEASED ? "not released by the release end, under the asymmetric engine: there the seat endorses before the prover's proof, so a silent seat and a failed proof look alike, and nobody is logged"
+        : `code ${c}`;
       return `expired: ${why}`;
     }
     case S.FAULTED: {

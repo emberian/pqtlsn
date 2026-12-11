@@ -28,7 +28,6 @@ use pqtlsn_sol_seat::commit::{self, Commitment};
 use pqtlsn_sol_seat::jorts::JortsKey;
 use pqtlsn_sol_seat::soltx;
 use pqtlsn_sol_wire::account::{request as rq, seat as st, REQUEST_SEED};
-use pqtlsn_sol_wire::release::SeatRelease;
 use pqtlsn_wire::digest;
 use solana_keypair::Keypair;
 use solana_transaction::versioned::VersionedTransaction;
@@ -780,7 +779,6 @@ fn the_base_programs_own_reading_is_evidence_and_closing_its_accounts_changes_no
         prover_fee: 0,
         seat_fee: 100_000,
         deadline_slot: slot + 500,
-        claim_window: 0,
         mode: rq::MODE_SELF,
         shape: rq::SHAPE_JOINT,
         prover_pay: rq::PAY_ON_ANSWER,
@@ -793,7 +791,7 @@ fn the_base_programs_own_reading_is_evidence_and_closing_its_accounts_changes_no
         url: b"https://api.example.com/v1/price?symbol=DREGG",
         query: &q,
     };
-    w.send("create_request", &[w.ix.create_request(a.pubkey(), a.pubkey(), w.a_token, w.seat_b, &terms)], &a).unwrap();
+    w.send("create_request", &[w.ix.create_request(a.pubkey(), a.pubkey(), w.a_token, &[w.seat_b], &terms)], &a).unwrap();
     let req = w.ix.pdas.request(&a.pubkey(), 77);
     let body = "{\"data\":{\"symbol\":\"DREGG\",\"price\":0.0421}}";
     let resp = format!(
@@ -806,13 +804,21 @@ fn the_base_programs_own_reading_is_evidence_and_closing_its_accounts_changes_no
         genesis: GENESIS,
         request_account: req,
         submitter: a.pubkey(),
+        seat: w.seat_b,
         server_id: digest::server_id(&Keccak256, NAME, &SPKI).unwrap(),
         template: template(),
         time_unix: w.now().1 as u64,
     };
     let s = canned::session(&ctx, sats, [0x3c; 32], canned::records(&canned::Spec::new(resp.as_bytes()), &sats));
     let buf = s.buffer();
-    let rent = w.svm.minimum_balance_for_rent_exemption(rq::BUFFER_HEAD + buf.len());
+    // B's seat endorsed the session: its Jorts signature over this instance of the request, the
+    // statement, the records, its release lock and its commit-by slot.
+    let d = w.data(&req);
+    let at = |o: usize| u64::from_le_bytes(d[o..o + 8].try_into().unwrap());
+    let commit_by = (w.now().0 + pqtlsn_sol_seat::chain::COMMIT_WINDOW_SLOTS).min(at(rq::DEADLINE_SLOT));
+    let e = s.endorsement(w.base, req, at(rq::CREATED_SLOT), w.seat_b, commit_by);
+    let endorsement = e.in_buffer(&b_key().sign(5, &e.digest(&Keccak256), &[5; 20]).unwrap());
+    let rent = w.svm.minimum_balance_for_rent_exemption(rq::BUFFER_HEAD + endorsement.len() + buf.len());
     let statement = s.statement_bytes();
     let c = Commitment {
         program: w.base,
@@ -820,11 +826,13 @@ fn the_base_programs_own_reading_is_evidence_and_closing_its_accounts_changes_no
         request: req,
         seat: w.seat_b,
         statement: &statement,
+        endorsement: &endorsement,
         records: &buf,
         pad: s.pad,
         salt: s.salt,
+        bond: None,
     };
-    // The buffer, `Commit`, the writes and `Seal`, in legacy transactions `send` takes.
+    // The buffer, the writes and `Commit`, in legacy transactions `send` takes.
     let blockhash = w.svm.latest_blockhash();
     let fits = |ixs: &[Instruction]| wincode::serialize(&tx(ixs, &a, blockhash)).unwrap().len() <= soltx::LEGACY_MAX;
     for stage in commit::upload(&c, true, rent, fits) {
@@ -832,17 +840,9 @@ fn the_base_programs_own_reading_is_evidence_and_closing_its_accounts_changes_no
             w.send("upload", &ixs, &a).unwrap();
         }
     }
-    // B's seat releases: it saw the session, and its release is what makes the answer readable.
-    let rel = SeatRelease {
-        program_id: w.base,
-        request: req,
-        statement_digest: s.statement_digest(),
-        resp_commit: s.resp_commit,
-        n_records: s.records.len() as u32,
-        masked: s.masked(),
-    };
-    let sig = b_key().sign(5, &rel.digest(&Keccak256), &[5; 20]).unwrap();
-    w.send("release", &[w.ix.release(n.pubkey(), req, w.seat_b, &rel.masked, &sig)], &n).unwrap();
+    // B's seat releases with the token its endorsement locked: its release is what makes the
+    // answer readable.
+    w.send("release", &[w.ix.release(n.pubkey(), req, w.seat_b, &s.masked(), &s.token)], &n).unwrap();
     let buffer: Address = w.data(&req)[rq::BUFFER..rq::BUFFER + 32].try_into().unwrap();
     while w.data(&req)[rq::STATE] == rq::RELEASED {
         w.send("open", &[w.ix.open(n.pubkey(), req, buffer, pqtlsn_sol_client::open_budget(1))], &n).unwrap();
@@ -854,7 +854,7 @@ fn the_base_programs_own_reading_is_evidence_and_closing_its_accounts_changes_no
     // Settle the request (the seat fee to B), close it at once (its requester), and B closes its seat.
     let b_seat_token = token_acct(&mut w.svm, &b.pubkey(), 0);
     w.send("settle_request", &[w.ix.settle(req, w.seat_b, w.a_token, w.a_token, b_seat_token)], &n).unwrap();
-    w.send("close_buffer", &[w.ix.close_buffer(req, a.pubkey())], &n).unwrap();
+    w.send("close_buffer", &[w.ix.close_buffer_to(req, w.ix.pdas.buffer(&a.pubkey(), &req), a.pubkey())], &n).unwrap();
     w.send("close_request", &[w.ix.close_request(a.pubkey(), req, w.a_token, a.pubkey())], &a).unwrap();
     w.send("close_seat", &[w.ix.close_seat(b.pubkey(), w.seat_b)], &b).unwrap();
     assert!(w.svm.get_account(&req).is_none_or(|x| x.lamports == 0), "the request is gone");

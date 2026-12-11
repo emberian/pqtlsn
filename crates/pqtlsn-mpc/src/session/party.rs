@@ -68,6 +68,9 @@ pub struct SessionParty {
     pub(crate) share_commitments: Option<Vec<[u8; 32]>>,
     pub(crate) signed_statement: Option<Vec<u8>>,
     pub(crate) released: bool,
+    /// Seat, deferred release: the application reported that another session's commitment won
+    /// the request ([`crate::release::OTHER_COMMITMENT`]).
+    pub(crate) superseded: bool,
     /// The asymmetric engine's state; `None` under [`Engine::Authenticated`].
     pub gtp: Option<crate::gtp::Gtp>,
     /// The resumption engine's state; `None` under the other engines.
@@ -86,7 +89,9 @@ pub struct SessionParty {
     pub(crate) hold: Option<Box<dyn crate::release::SeatHold>>,
     /// Prover, deferred release: how it commits the response ([`SessionParty::set_deferred_prover`]).
     pub(crate) prover: Option<Arc<dyn crate::release::DeferredProver>>,
-    /// Prover, deferred release: the response records it commits.
+    /// Deferred release: the response records the prover commits; at the seat, under the response
+    /// check, the prefix the commit rule admitted of the records it checked (the records its
+    /// endorsement may name), and nothing without the check.
     pub(crate) deferred_response: Option<Vec<Vec<u8>>>,
     /// The session is bound to what it is for: from the start ([`BindAt::Hello`]), or since its
     /// one [`SessionParty::bind`]. The handshake is refused before.
@@ -95,8 +100,9 @@ pub struct SessionParty {
     pub(crate) bound_template: Option<[u8; 32]>,
 }
 
-/// Stages prepared before the `ClientHello`: the handshake stage built (authenticated engine), or
-/// the ids of the handshake and application stages garbled (asymmetric engine).
+/// Stages prepared before the `ClientHello`: the handshake and application stages garbled (two
+/// parties under the authenticated engine, the asymmetric engine) and their ids, or with three or
+/// more parties the handshake stage built and garbled.
 #[derive(Default)]
 pub(super) struct Ahead {
     pub(super) handshake: Option<Stage>,
@@ -104,6 +110,10 @@ pub(super) struct Ahead {
     /// before the `ClientHello`, so that only inputs, labels and the check cross the network
     /// between the `ServerHello` and the opened handshake secrets.
     pub(super) garbled: Option<crate::ywz::Garbled>,
+    /// Two computing parties (authenticated engine): the stages garbled before the `ClientHello`
+    /// ([`crate::krrw`]: the handshake and application-key stages, then the first request
+    /// record's), each with its circuit, run online by id ([`SessionParty::run_stage`]).
+    pub(super) krrw: Vec<(Stage, crate::krrw::Garbled)>,
     pub(super) handshake_id: Option<[u8; 32]>,
     pub(super) application_id: Option<[u8; 32]>,
     /// Asymmetric engine: the handles of the client write key and IV, which the application
@@ -192,6 +202,7 @@ impl SessionParty {
             share_commitments: None,
             signed_statement: None,
             released: false,
+            superseded: false,
             gtp: matches!(cfg.engine, Engine::Asymmetric | Engine::Resumption).then(crate::gtp::Gtp::new),
             resumption: (cfg.engine == Engine::Resumption).then(Default::default),
             ahead: Ahead::default(),
@@ -344,12 +355,28 @@ impl SessionParty {
         out
     }
 
-    /// One garbled stage under the configured [`Engine`].
+    /// One garbled stage under the configured [`Engine`]; a two-party authenticated stage garbled
+    /// ahead (same id) runs its online part.
     pub(super) fn run_stage(&mut self, stage: &Stage, inputs: &[u8]) -> Result<crate::garble::StageResult> {
+        if self.ahead.krrw.iter().any(|(s, _)| s.id == stage.id) {
+            return self.run_garbled_ahead(&stage.id, inputs);
+        }
         match self.gtp.as_mut() {
             Some(g) => g.run_stage(&mut self.party, stage, inputs),
             None => self.party.run_stage(stage, inputs),
         }
+    }
+
+    /// The online part of the two-party authenticated stage garbled ahead under `id`
+    /// ([`crate::krrw::Party::krrw_evaluate`]). Refused while a wire it carries belongs to a
+    /// stage garbled ahead that has not run: that wire has no value yet.
+    fn run_garbled_ahead(&mut self, id: &[u8; 32], inputs: &[u8]) -> Result<crate::garble::StageResult> {
+        let at = self.ahead.krrw.iter().position(|(s, _)| &s.id == id).ok_or(MpcError::Protocol("no stage was garbled under this id"))?;
+        let (stage, g) = self.ahead.krrw.remove(at);
+        if stage.carried.iter().any(|h| self.ahead.krrw.iter().any(|(_, o)| o.kept.contains(h))) {
+            return Err(MpcError::Protocol("a stage garbled ahead carries a wire of a stage that has not run"));
+        }
+        self.party.krrw_evaluate(&stage, g, inputs)
     }
 
     /// This party's additive shares of `s` and `e`, sampled from `CBD_2` inside the sharing by
@@ -446,10 +473,12 @@ impl SessionParty {
 
     /// Everything about the handshake that does not depend on the server, done before the
     /// `ClientHello` is sent: the handshake stage depends only on `H(ek)` once the transcript
-    /// hashes are inputs. The asymmetric engine garbles it, and the application-key stage that
-    /// carries its master secret, now ([`crate::gtp::Gtp::pregarble`]), so that between the
-    /// `ServerHello` and the opened handshake secrets only input labels cross the network. The
-    /// authenticated engine builds the handshake stage now.
+    /// hashes are inputs. Two parties garble it, and the application-key stage that carries its
+    /// master secret, now (the asymmetric engine [`crate::gtp::Gtp::pregarble`], the authenticated
+    /// engine [`crate::krrw::Party::krrw_garble`]), so that between the `ServerHello` and the
+    /// opened handshake secrets only inputs, input labels and the checks cross the network. With
+    /// three or more parties the authenticated engine garbles the handshake stage
+    /// ([`crate::ywz`]).
     pub fn garble_ahead(&mut self) -> Result<()> {
         if self.resumption.is_some() {
             return crate::resumption::garble_ahead(self);
@@ -476,10 +505,21 @@ impl SessionParty {
                 self.ahead.application_id = Some(app.id);
                 self.garbling_acknowledged()?;
             }
+            None if self.party.n() == 2 => {
+                let g = self.party.krrw_garble(&stage)?;
+                let master = g.kept[16 * cfg.suite.hash().out_len()..].to_vec();
+                self.ahead.handshake_id = Some(stage.id);
+                self.ahead.krrw.push((stage, g));
+                let app = application_stage(&cfg, &master);
+                let g = self.party.krrw_garble(&app)?;
+                let hl = 8 * cfg.suite.hash().out_len();
+                self.ahead.key_iv = Some(g.kept[hl..g.kept.len() - hl].to_vec());
+                self.ahead.application_id = Some(app.id);
+                self.ahead.krrw.push((app, g));
+                self.garbling_acknowledged()?;
+            }
             None => {
-                if self.party.n() >= 3 {
-                    self.ahead.garbled = Some(self.party.ywz_garble(&stage)?);
-                }
+                self.ahead.garbled = Some(self.party.ywz_garble(&stage)?);
                 self.ahead.handshake = Some(stage);
             }
         }
@@ -490,7 +530,9 @@ impl SessionParty {
     /// the ClientHello: otherwise, on a slow uplink, the tables are still queued in the network
     /// when the ServerHello arrives and the handshake's input labels wait behind them (measured:
     /// 19.9 MB at 20 Mbit/s put 7.9 s between the ServerHello and the client Finished, and the
-    /// server dropped the connection).
+    /// server dropped the connection). Under the two-party authenticated engine the prover
+    /// evaluates and has read the tables itself; the acknowledgement then also says the seat
+    /// has nothing of the stages left to send.
     pub(crate) fn garbling_acknowledged(&mut self) -> Result<()> {
         if self.party.me() == 0 {
             if !self.party.net.recv(1)?.is_empty() {
@@ -532,7 +574,8 @@ impl SessionParty {
     /// on the key and IV the application stage garbled ahead will keep: its circuit is fixed by the
     /// template, so its tables leave the time between the client `Finished` and the request. (The
     /// tag stage is not garbled: its circuit holds challenges drawn after the record exists,
-    /// [`crate::reqtag`].) The authenticated engine garbles nothing ahead.
+    /// [`crate::reqtag`].) The two-party authenticated engine garbles it ahead the same way
+    /// ([`crate::krrw::Party::krrw_garble`]); with three or more parties nothing is garbled ahead.
     pub fn garble_request(&mut self, server_name: &str, plaintext: &[u8], private: &[Range<usize>]) -> Result<()> {
         if self.ahead.request.is_some() {
             return Err(MpcError::Refused("the request was already prepared"));
@@ -560,9 +603,17 @@ impl SessionParty {
             None => request_stage(&cfg, &key_iv, 0, &inner, &classes),
             Some(_) => crate::aesgcm::request_stage(&cfg, &key_iv, 0, &inner, &classes),
         };
-        let Some(g) = self.gtp.as_mut() else { return Ok(()) };
-        // `Gtp::run_stage` finds the garbled copy by the stage's id when the request runs.
-        g.pregarble(&mut self.party, &stage)?;
+        // `run_stage` finds the garbled copy by the stage's id when the request runs.
+        match self.gtp.as_mut() {
+            Some(g) => {
+                g.pregarble(&mut self.party, &stage)?;
+            }
+            None if self.party.n() == 2 => {
+                let g = self.party.krrw_garble(&stage)?;
+                self.ahead.krrw.push((stage, g));
+            }
+            None => return Ok(()),
+        }
         self.garbling_acknowledged()
     }
 
@@ -632,7 +683,7 @@ impl SessionParty {
 
     /// The handshake stage inputs under the shared key exchange: this party's share of the
     /// decapsulation (`DecLin`, rounded locally), its share of the X25519 u-coordinate for the
-    /// hybrid group (ECtF), and the transcript hash (seats). Consumes the key share.
+    /// hybrid group (ECtF), and the transcript hash (every party). Consumes the key share.
     pub(super) fn shared_inputs(&mut self, key: EphemeralKeyShare, server_share: &[u8], hello_hash: &[u8]) -> Result<Vec<u8>> {
         let cfg = self.cfg;
         let ct_len = cfg.params().ct_len();
@@ -665,7 +716,7 @@ impl SessionParty {
             }
             inputs.extend((0..255).map(|i| u8::from(share.bit(i))));
         }
-        inputs.extend(transcript_bits(me, hello_hash));
+        inputs.extend(transcript_bits(hello_hash));
         Ok(inputs)
     }
 
@@ -725,6 +776,7 @@ impl SessionParty {
         let mut inputs = self.shared_inputs(key, &server_share, &hello_hash)?;
         let out = match (self.ahead.handshake_id.take(), self.gtp.as_mut()) {
             (Some(id), Some(g)) => g.run_pregarbled(&mut self.party, &id, &inputs),
+            (Some(id), None) => self.run_garbled_ahead(&id, &inputs),
             _ => {
                 let stage = self.ahead.handshake.take().unwrap_or_else(|| handshake_stage(&cfg, &self.ek_hash));
                 match self.ahead.garbled.take() {
@@ -735,7 +787,7 @@ impl SessionParty {
         };
         inputs.zeroize();
         let out = out?;
-        check_agree(&out, 0, cfg.computing())?;
+        check_agree(&out, 0)?;
         let (secrets, master) = out.kept.split_at(16 * hl);
         self.master = Some(master.to_vec());
         // CHTS and SHTS open before the server flight is held: every party verifies the
@@ -800,11 +852,11 @@ impl SessionParty {
             if self.cfg.response_check != crate::session::ResponseCheck::Off {
                 let (recs, verdicts) = self.check_response(records)?;
                 let close = self.cfg.response_check == crate::session::ResponseCheck::TagsAndClose;
-                if self.party.me() == 0 {
-                    let n = crate::respcheck::commit_rule(&recs, &verdicts, close)
-                        .map_err(|_| MpcError::Refused("the checked response breaks the commit rule"))?;
-                    admitted = Some(recs[..n].to_vec());
-                }
+                // Both parties learned the verdicts, so both know the prefix the rule admits: the
+                // seat endorses exactly that prefix (`quorum`'s `commit_release`).
+                let n = crate::respcheck::commit_rule(&recs, &verdicts, close)
+                    .map_err(|_| MpcError::Refused("the checked response breaks the commit rule"))?;
+                admitted = Some(recs[..n].to_vec());
             }
             if self.party.me() == 0 {
                 let recs = match &admitted {
@@ -815,6 +867,9 @@ impl SessionParty {
                     return Err(MpcError::Malformed("a response the application would not commit"));
                 }
                 self.deferred_response = Some(recs.to_vec());
+            } else {
+                // The seat's: the admitted prefix under the check, nothing without it.
+                self.deferred_response = admitted;
             }
             self.resp_commit = Some([0; 32]);
             return Ok([0; 32]);
@@ -902,15 +957,23 @@ impl SessionParty {
         let (me, seats, t) = (self.party.me(), cfg.mode.seats(), cfg.mode.threshold());
         // A seat: its Shamir coefficients.
         let mine = self.party.prg.bytes(if me == 0 { super::prover_release_len(&cfg) } else { (t - 1) * hl });
-        let mut inputs = transcript_bits(me, &handshake_hash);
+        let mut hash = handshake_hash.clone();
+        if me > 0 && self.party.fault == Fault::WrongTranscript {
+            hash[0] ^= 1;
+        }
+        let mut inputs = transcript_bits(&hash);
         inputs.extend(to_bits(&mine));
         let out = match (self.ahead.application_id.take(), self.gtp.as_mut()) {
             (Some(id), Some(g)) => g.run_pregarbled(&mut self.party, &id, &inputs),
+            (Some(id), None) => self.run_garbled_ahead(&id, &inputs),
             _ => self.run_stage(&application_stage(&cfg, &master), &inputs),
         };
         inputs.zeroize();
         let out = out?;
-        check_agree(&out, seats + 1, cfg.computing())?;
+        // Every party's transcript hash agrees, or the session ends here: nothing the stage kept
+        // (the client keys, SATS_0) has been used, and nothing is encrypted, committed or
+        // released before this check.
+        check_agree(&out, seats + 1)?;
         let mut kept = out.kept.clone();
         self.sats_wires = Some(kept.split_off(kept.len() - 8 * hl));
         self.finish_application(&out, mine, kept)

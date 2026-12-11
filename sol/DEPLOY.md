@@ -3,13 +3,13 @@
 sol-pqtlsn is a separate project built on pqtlsn, the notary, and shares its repository for convenience; the
 notary has nothing to do with Solana and no part in anything below.
 
-**Status (2026-12-11): on devnet (every program built from `9846e74`, upgradeable; `DEVNET.md`); not on mainnet;
+**Status (2026-12-11): devnet is redeployed for this build (`DEVNET.md`); not on mainnet;
 under independent review; do not deploy this commit to mainnet.** The reviews' findings
 (F1 to F8, G1 to G3, and the third review's H1, M1 to M3, L1 to L7) have fixes in this commit that the
 reviewers have not yet re-read. A session on-chain has one seat: the seat sets (and with them H3, a wrong
 share among `t`) were cut (`docs/DESIGN.md` §12). A release whose
-masked secret, xor the pad posted at `Seal`, does not open the statement's secret commitment lands nothing,
-and the request expires with the seat silent.
+masked secret, xor the pad posted at `Commit`, does not open the statement's secret commitment lands nothing,
+and the request expires unreleased.
 
 Open design questions the code does not settle: a chain-ordered request is one record, at most 16 KB; who
 holds the program's upgrade authority. The program is deployed upgradeable (devnet today):
@@ -397,7 +397,7 @@ it, never once its window has passed.
 1. Build the new commit as in step 1, run the upgrade tests, and preflight with both `--so` and `--program $P`: it refuses a build that pins another mint than the program it replaces
    ("Upgrading in place", "The mint never changes").
 2. Drain: say on the page that requests are paused, stop the public seat from admitting new sessions, and wait
-   until `python3 sol/mainnet.py requests --program $P` shows nothing open, claimed, committed or released and
+   until `python3 sol/mainnet.py requests --program $P` shows nothing open, committed or released and
    unsettled (it prints the latest deadline among the unsettled; at most `MAX_DEADLINE_SLOTS` ahead). What is not
    drained is not stranded: a retired layout's requests settle at once ("Upgrading in place"), but their work in
    flight ends.

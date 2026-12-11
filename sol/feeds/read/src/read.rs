@@ -173,6 +173,13 @@ fn fresh<'a, P: Pda>(
     Ok(n)
 }
 
+/// How many of `accounts` are fresh readings under `pins` (the readings [`agree`] and [`median`]
+/// count): for a reader to say why it refused, `TooFew` of them or too many that disagree.
+pub fn fresh_count<P: Pda>(pda: &P, pins: &Pins<'_>, accounts: &[Account<'_>], now_unix: i64) -> Result<usize, Refusal> {
+    let mut f = [None; MAX_READINGS];
+    fresh(pda, pins, accounts, now_unix, &mut f)
+}
+
 /// The value at least `pins.k` fresh readings agree on, byte for byte; `Ambiguous` if two values
 /// do, `TooFew` if none.
 pub fn agree<'a, P: Pda>(pda: &P, pins: &Pins<'_>, accounts: &[Account<'a>], now_unix: i64) -> Result<Agreed<'a>, Refusal> {
@@ -401,6 +408,12 @@ mod tests {
         let ls = [l(1, b"7", NOW - 10), l(2, b"7", NOW - 50), l(3, b"8", NOW - 5), l(4, b"8", NOW - 5)];
         assert_eq!(run(&ls, &pins(2), |a| agree(&FakePda, &pins(2), a, NOW)), Err(Refusal::Ambiguous));
         assert_eq!(run(&ls[..1], &pins(2), |a| agree(&FakePda, &pins(2), a, NOW)), Err(Refusal::TooFew));
+        // Two fresh readings that disagree are TooFew for --k 2, and fresh_count tells a reader
+        // that it was disagreement (the devnet feeds read of two seats a minute apart), not age.
+        let two = [l(1, b"7", NOW - 10), l(3, b"8", NOW - 5)];
+        assert_eq!(run(&two, &pins(2), |a| agree(&FakePda, &pins(2), a, NOW)), Err(Refusal::TooFew));
+        assert_eq!(run(&two, &pins(2), |a| fresh_count(&FakePda, &pins(2), a, NOW)), Ok(2));
+        assert_eq!(run(&[l(1, b"7", NOW - 601)], &pins(1), |a| fresh_count(&FakePda, &pins(1), a, NOW)), Ok(0), "stale");
     }
 
     #[test]

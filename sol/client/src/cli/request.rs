@@ -1,7 +1,7 @@
 //! `pqtlsn-sol request`: a request's single steps, for scripts and for what `ask` does not cover
-//! (a pool request other provers answer, a claim, a settlement after the fact). There is no
-//! `commit`: the session commits, since the seat waits for the commitment inside the session and
-//! the pad it commits to never leaves the prover's session.
+//! (a pool request other provers answer, a settlement after the fact). There is no `commit`: the
+//! session commits, since the seat endorses the statement inside the session and the pad it commits
+//! to never leaves the prover's session.
 
 use crate::ctx::{Ctx, Global};
 use crate::net::addr;
@@ -12,10 +12,8 @@ use std::time::Duration;
 #[derive(clap::Subcommand)]
 pub enum Cmd {
     /// Create a request: self-proving (you answer it with `ask`'s session) or, with --pool, one
-    /// any prover may claim for its fee.
+    /// any prover may answer for its fee (the first whole commitment is the request's).
     Create(CreateArgs),
-    /// Claim a pool request as its prover (under the response check, with its bond).
-    Claim(One),
     /// Open a released response on-chain, waiting for the seat's release first.
     Open(OpenArgs),
     /// Settle a request that may settle: each party paid into its DREGG account.
@@ -57,10 +55,12 @@ pub struct CreateArgs {
     pub query: crate::question::QueryArgs,
     #[command(flatten)]
     pub request: crate::question::RequestArgs,
-    /// The seat (a name in the profile, or an address; default: the profile's only seat).
-    #[arg(long)]
-    pub seat: Option<String>,
-    /// A request any prover may claim (the default is self-proving: you are its prover).
+    /// A seat the request lists (a name in the profile, or an address; default: the profile's only
+    /// seat). Repeat for up to 4: any one of them may serve it, and the answer is as good as the
+    /// weakest.
+    #[arg(long = "seat")]
+    pub seats: Vec<String>,
+    /// A request any prover may answer (the default is self-proving: you are its prover).
     #[arg(long)]
     pub pool: bool,
     /// The prover's fee, DREGG (a pool request; default 2,000).
@@ -69,7 +69,7 @@ pub struct CreateArgs {
     /// The seat's fee, DREGG (default 300).
     #[arg(long, value_parser = crate::out::parse_dregg)]
     pub seat_fee: Option<u64>,
-    /// Only this prover (a name in the profile's provers, or an address) may claim it.
+    /// Only this prover (a name in the profile's provers, or an address) may commit it.
     #[arg(long)]
     pub prover: Option<String>,
     /// Slots until the request's deadline.
@@ -78,9 +78,11 @@ pub struct CreateArgs {
     /// Pay the prover only when every query matched (a pool request).
     #[arg(long)]
     pub pay_on_match: bool,
-    /// Check the response in the computation before it is committed.
-    #[arg(long, value_enum, default_value_t = Check::None)]
-    pub check: Check,
+    /// Check the response in the computation before it is committed. Default: a pool request
+    /// `tags-close` if the server ends its answer to this request with close_notify (the client
+    /// sends it once to see), else `tags`; a self-proving request `none`.
+    #[arg(long, value_enum)]
+    pub check: Option<Check>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
@@ -108,18 +110,6 @@ pub fn run(g: &Global, c: Cmd, out: &mut Out) -> Res<()> {
     let ctx = Ctx::load(g)?;
     match c {
         Cmd::Create(a) => create(&ctx, a, out),
-        Cmd::Claim(a) => {
-            let req = addr("request", &a.request)?;
-            let d = crate::finish::request(&ctx, &req)?;
-            let me = ctx.keypair()?;
-            let ix = ctx.ix()?.claim_for(me.address(), req, &d).ok_or("not a request")?;
-            let landed = ctx.chain.send("claim", &[ix], &[&me])?;
-            out.note(landed.line());
-            out.line(format!("claimed {} as {}", b58(&req), b58(&me.address())));
-            out.set("request", b58(&req));
-            out.push("transactions", landed.json());
-            Ok(())
-        }
         Cmd::Open(a) => {
             let req = addr("request", &a.request)?;
             let me = ctx.keypair()?;
@@ -170,12 +160,16 @@ fn report(ctx: &Ctx, req: &[u8; 32], landed: &[crate::net::Landed], out: &mut Ou
     Ok(())
 }
 
+/// The seats `--seat` names (default: the profile's only seat), as addresses.
+pub fn seats(ctx: &Ctx, names: &[String]) -> Res<Vec<[u8; 32]>> {
+    if names.is_empty() {
+        return Ok(vec![ctx.seat(&ctx.only_seat()?)?.0]);
+    }
+    names.iter().map(|n| ctx.seat(n).map(|(a, _)| a)).collect()
+}
+
 fn create(ctx: &Ctx, a: CreateArgs, out: &mut Out) -> Res<()> {
-    let seat = match &a.seat {
-        Some(s) => s.clone(),
-        None => ctx.only_seat()?,
-    };
-    let (seat, _) = ctx.seat(&seat)?;
+    let seats = seats(ctx, &a.seats)?;
     let prover = a.prover.as_deref().map(|p| ctx.prover(p)).transpose()?;
     if !a.pool && (a.prover_fee.is_some() || prover.is_some() || a.pay_on_match) {
         return Err("--prover-fee, --prover and --pay-on-match are a pool request's terms: add --pool".into());
@@ -186,16 +180,15 @@ fn create(ctx: &Ctx, a: CreateArgs, out: &mut Out) -> Res<()> {
     let q = crate::answer::Question {
         request,
         query: a.query.query()?.encode().to_vec(),
-        seat,
         pool: a.pool.then_some(crate::answer::Pool {
             prover_fee: a.prover_fee.unwrap_or(crate::answer::PROVER_FEE),
             prover,
             pay_on_match: a.pay_on_match,
-            claim_window: None,
         }),
+        seats: seats.clone(),
         seat_fee: a.seat_fee,
         deadline_slots: a.deadline_slots,
-        check: a.check.policy(),
+        check: a.check.map(Check::policy),
         spki_sha256: None,
         template: None,
     };
@@ -208,13 +201,17 @@ fn create(ctx: &Ctx, a: CreateArgs, out: &mut Out) -> Res<()> {
         Some(p) => format!("prover {} DREGG, seat {} DREGG", dregg(p.prover_fee), dregg(made.seat_fee)),
         None => format!("seat {} DREGG", dregg(made.seat_fee)),
     };
+    let listed: Vec<String> = seats.iter().map(b58).collect();
     out.line(format!(
-        "request {} OPEN, {} (seat {}, {fees})",
+        "request {} OPEN, {} (seat {}, {fees}, check {})",
         b58(&made.request),
-        if a.pool { "for provers to claim" } else { "self-proving" },
-        b58(&seat)
+        if a.pool { "for provers to answer" } else { "self-proving" },
+        listed.join(" or "),
+        made.check.name()
     ));
     out.set("request", b58(&made.request));
+    out.set("seats", listed);
+    out.set("check", made.check.name());
     for l in &made.landed {
         out.push("transactions", l.json());
     }

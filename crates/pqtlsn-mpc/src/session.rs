@@ -328,17 +328,23 @@ mod tests {
                 for u in &us {
                     x.extend(u.to_bytes_le().iter().flat_map(|b| (0..8).map(move |j| (b >> j) & 1 == 1)).take(255));
                 }
-                // Every seat inputs the transcript hash, after all the shares.
-                for seat in 1..n {
-                    x.extend(transcript_bits(seat, &hh).into_iter().map(|b| b == 1));
+                // Every party inputs the transcript hash, after all the shares: party `p`'s bits at
+                // `start + 8 hl p`.
+                let start = x.len();
+                for _ in 0..n {
+                    x.extend(transcript_bits(&hh).into_iter().map(|b| b == 1));
                 }
                 let w = st.circuit.eval(&x);
-                if n > 2 {
-                    assert!(!Circuit::read(&w, st.outputs[0].bits[0]), "seats that agree raise no flag");
-                    let last = x.len() - 1;
-                    x[last] = !x[last];
-                    assert!(Circuit::read(&st.circuit.eval(&x), st.outputs[0].bits[0]), "a seat with another hash raises the flag");
-                    x[last] = !x[last];
+                let flags = |w: &[bool]| st.outputs[0].bits.iter().map(|o| Circuit::read(w, *o)).collect::<Vec<bool>>();
+                assert_eq!(flags(&w), vec![false; n - 1], "parties that agree raise no flag");
+                // A party with another hash: the prover's (compared with seat 1's), seat 1's (with
+                // the prover's and every other seat's), the last seat's (with seat 1's).
+                for (p, want) in [(0, 0..1), (1, 0..n - 1), (n - 1, n - 2..n - 1)] {
+                    let at = start + 8 * alg.out_len() * p + 5;
+                    x[at] = !x[at];
+                    let got = flags(&st.circuit.eval(&x));
+                    assert!(got.iter().enumerate().all(|(i, f)| *f == want.contains(&i)), "party {p} with another hash: {got:?}");
+                    x[at] = !x[at];
                 }
                 let got: Vec<bool> = st.keep.iter().map(|o| Circuit::read(&w, *o)).collect();
                 assert_eq!(crate::circuit::bits_to_bytes(&got), want, "{group:?} {suite:?} n {n}");
@@ -493,7 +499,7 @@ mod tests {
             fn response_admissible(&self, _: &[Vec<u8>]) -> bool {
                 false
             }
-            fn commit(&self, _: &[u8], _: &[Vec<u8>], _: &[u8], _: &[u8; 32]) -> crate::error::Result<()> {
+            fn commit(&self, _: &[u8], _: &[u8], _: &[Vec<u8>], _: &[u8], _: &[u8; 32]) -> crate::error::Result<()> {
                 Ok(())
             }
             fn verdicts(&self) -> &'static [crate::release::Verdict] {

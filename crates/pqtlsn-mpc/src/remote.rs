@@ -457,7 +457,7 @@ fn session_id(cfg: &[u8], prover_key: &[u8], prover_nonce: &[u8], notary_key: &[
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SeatKey {
     /// A key named by its Keccak-256, as an application that defers the release names a seat's
-    /// link key (a seat account of sol-pqtlsn). The notary knows the hash, not where it is kept.
+    /// link key (where it records its seats). The notary knows the hash, not where it is kept.
     Keccak256([u8; 32]),
     /// A key the prover's operator pinned: its SHA3-256, as receipts, a seat's prover list and
     /// `pqtlsn verify --pin` name keys.
@@ -1078,8 +1078,9 @@ impl Upstream {
 /// leaves the seat's work unpaid, and nobody can say whose fault an unreleased session was (the
 /// prover's walk, the seat's silence, the network), so no fee is attached to an attempt; the
 /// operator bounds attempts per key instead. Under deferred release the key is the one the
-/// application's admission names ([`DeferredSeat::admit`]: for sol-pqtlsn the request's
-/// submitter, which a stranger cannot spend and a new key must first make a request for);
+/// application's admission names ([`DeferredSeat::admit`]: for example the submitter of the
+/// application's request, which a stranger cannot spend and a new key must first make a request
+/// for);
 /// otherwise the prover's ML-DSA key, which is free to make:
 /// without [`NotaryLimits::provers`] these bound one key, and the hello puzzle
 /// ([`NotaryLimits::puzzle_bits`]) is what bounds many.
@@ -1088,7 +1089,9 @@ pub struct ProverBudget {
     /// Sessions one key may start per `window`.
     pub sessions: u32,
     /// Sessions of one key that ended without this seat's release, per `window`: past it the key's
-    /// hellos are refused until the oldest leaves the window.
+    /// hellos are refused until the oldest leaves the window. A deferred session that ended because
+    /// another session's commitment won its request ([`crate::release::OTHER_COMMITMENT`]) is not
+    /// one.
     pub failures: u32,
     pub window: Duration,
 }
@@ -1546,14 +1549,17 @@ fn serve_notary_on(
     // deferred release a bound session is counted against the key its admission named, and the
     // key that prepared it is not charged for it; any other session is counted against the key
     // of its hello, a failure unless it released.
+    // A deferred session that ended because another session's commitment won its request is
+    // not the key's failure: booked as if released.
+    let settled = sp.released || sp.superseded;
     match (bound_entry.as_mut(), counted.as_mut()) {
         (Some(b), c) => {
-            b.released = sp.released;
+            b.released = settled;
             if let Some(c) = c {
                 c.released = true;
             }
         }
-        (None, Some(c)) => c.released = sp.released,
+        (None, Some(c)) => c.released = settled,
         (None, None) => {}
     }
     let phases = phases?;

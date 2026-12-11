@@ -1,7 +1,7 @@
 //! Prints the fixtures the explorer's decoders are tested against (`explorer/test/fixtures.json`):
-//! accounts and instruction data built by this crate's constants and encoders, a Jorts Everyday80
-//! signature by the signer seats use, and the digests the page recomputes, each with the values it
-//! must decode to.
+//! accounts and instruction data built by this crate's constants and encoders, a seat's endorsement
+//! signed with Jorts Everyday80 by the signer seats use, a release, and the digests the page
+//! recomputes, each with the values it must decode to.
 //!
 //! ```text
 //! cargo run -q -p pqtlsn-sol-wire --example explorer_fixtures > explorer/test/fixtures.json
@@ -11,7 +11,7 @@ use pqtlsn_crypto::hex;
 use pqtlsn_sol_extract::{Query, Seg, TYPE_NUMBER, TYPE_STRING};
 use pqtlsn_sol_wire::account::{request as rq, seat as st};
 use pqtlsn_sol_wire::ix;
-use pqtlsn_sol_wire::release::SeatRelease;
+use pqtlsn_sol_wire::release::{self, Endorsement};
 use pqtlsn_wire::statement::{Core, Release, Shared, Statement};
 use pqtlsn_wire::{digest, Keccak};
 
@@ -61,12 +61,18 @@ fn main() {
     put(&mut r, rq::NONCE, &7u64.to_le_bytes());
     put(&mut r, rq::REQUESTER, &[0x44; 32]);
     put(&mut r, rq::SEAT, &[0x55; 32]);
+    r[rq::N_SEATS] = 2;
+    put(&mut r, rq::SEATS, &[0x56; 32]);
+    put(&mut r, rq::SEATS + 32, &[0x55; 32]);
+    put(&mut r, rq::RELEASE_LOCK, &[0x57; 32]);
     put(&mut r, rq::PROVER_FEE, &2_000_000u64.to_le_bytes());
     put(&mut r, rq::SEAT_FEE, &1_000_000u64.to_le_bytes());
     put(&mut r, rq::BUILDER_ON_PROVER, &rq::builder_share(2_000_000).to_le_bytes());
     put(&mut r, rq::BUILDER_ON_SEAT, &rq::builder_share(1_000_000).to_le_bytes());
     put(&mut r, rq::CREATED_SLOT, &1000u64.to_le_bytes());
     put(&mut r, rq::DEADLINE_SLOT, &5000u64.to_le_bytes());
+    put(&mut r, rq::COMMIT_SLOT, &1200u64.to_le_bytes());
+    put(&mut r, rq::COMMIT_BY, &1300u64.to_le_bytes());
     let url = b"https://example.com/time";
     put(&mut r, rq::URL_LEN, &(url.len() as u16).to_le_bytes());
     put(&mut r, rq::URL, url);
@@ -84,10 +90,15 @@ fn main() {
     let tl = r.len() - template.len();
     put(&mut r, tl, template);
     out.push(format!(
-        "\"request\":{{\"data\":\"{}\",\"STATE\":{},\"N_QUERIES\":2,\"PROVER_PAY\":{},\"PROVER_FEE\":\"2000000\",\"BUILDER_ON_PROVER\":\"{}\",\"url\":\"https://example.com/time\",\
+        "\"request\":{{\"data\":\"{}\",\"STATE\":{},\"N_QUERIES\":2,\"N_SEATS\":2,\"SEAT\":\"{}\",\"seats\":[\"{}\",\"{}\"],\"RELEASE_LOCK\":\"{}\",\"COMMIT_BY\":\"1300\",\"release_end\":\"{}\",\"PROVER_PAY\":{},\"PROVER_FEE\":\"2000000\",\"BUILDER_ON_PROVER\":\"{}\",\"url\":\"https://example.com/time\",\
          \"value0\":\"1796934029\",\"code1\":48,\"template\":\"{}\",\"q0\":[\"result\",\"unixtime\"],\"q1\":[\"items\",2,\"name\"]}}",
         hex(&r),
         rq::FULFILLED,
+        hex(&[0x55; 32]),
+        hex(&[0x56; 32]),
+        hex(&[0x55; 32]),
+        hex(&[0x57; 32]),
+        rq::release_end(1300),
         rq::PAY_ON_MATCH,
         rq::builder_share(2_000_000),
         hex(template)
@@ -100,7 +111,6 @@ fn main() {
         prover_fee: 2_000_000,
         seat_fee: 1_000_000,
         deadline_slot: 7777,
-        claim_window: 150,
         mode: rq::MODE_POOL,
         shape: rq::SHAPE_JOINT,
         prover_pay: rq::PAY_ON_MATCH,
@@ -123,11 +133,12 @@ fn main() {
         hex(template)
     ));
 
-    // A statement, its digest, the digests the page recomputes, and a release signed by a seat key.
+    // A statement, its digest, the digests the page recomputes, the seat's endorsement of it signed by
+    // a seat key, and the release that opens it.
     let sats = [0x77u8; 32];
     let (pad, salt) = ([0x88u8; 32], [0x99u8; 32]);
-    // Its context: program [1; 32], genesis [2; 32], request [4; 32], submitter [8; 32].
-    let context = pqtlsn_sol_wire::context::context(&H, &[1; 32], &[2; 32], &[4; 32], &[8; 32]);
+    // Its context: program [1; 32], genesis [2; 32], request [4; 32], submitter [8; 32], seat [0x10; 32].
+    let context = pqtlsn_sol_wire::context::context(&H, &[1; 32], &[2; 32], &[4; 32], &[8; 32], &[0x10; 32]);
     let core = Core {
         sid: [3; 32],
         context,
@@ -155,13 +166,26 @@ fn main() {
     let sb = s.to_bytes();
     let masked: [u8; 32] = core::array::from_fn(|i| sats[i] ^ pad[i]);
     let buffer = b"\x17\x03\x03\x00\x14any twenty bytes....";
-    let rel =
-        SeatRelease { program_id: [1; 32], request: [4; 32], statement_digest: s.digest(&H), resp_commit: H.hash(buffer), n_records: 1, masked };
+    let token = [0x6b; 32];
+    let lock = release::lock(&H, &token);
+    // The request's instance (its CREATED_SLOT), R of the records, and the seat's commit-by slot.
+    let (instance, commit_by) = (1000u64, 1300u64);
+    let resp_commit = pqtlsn_wire::records::buffer_commitment(&H, &[buffer]);
+    let e = Endorsement {
+        program_id: [1; 32],
+        request: [4; 32],
+        instance,
+        seat: [0x10; 32],
+        statement_digest: s.digest(&H),
+        resp_commit,
+        lock,
+        commit_by,
+    };
     let key = pqtlsn_sol_seat::jorts::JortsKey::generate([0x5a; 32], [0x3c; 20]);
-    let rd = rel.digest(&H);
-    let sig = key.sign(5, &rd, &[0x42; 20]).expect("leaf 5 signs");
+    let ed = e.digest(&H);
+    let sig = key.sign(5, &ed, &[0x42; 20]).expect("leaf 5 signs");
     out.push(format!(
-        "\"statement\":{{\"data\":\"{}\",\"digest\":\"{}\",\"kind\":2,\"suite\":4867,\"time_unix\":\"1796934029\",\"server_id\":\"{}\",\"sats_commit\":\"{}\",\"pad_commit\":\"{}\",\"context\":\"{}\",\"program\":\"{}\",\"genesis\":\"{}\",\"request\":\"{}\",\"submitter\":\"{}\"}}",
+        "\"statement\":{{\"data\":\"{}\",\"digest\":\"{}\",\"kind\":2,\"suite\":4867,\"time_unix\":\"1796934029\",\"server_id\":\"{}\",\"sats_commit\":\"{}\",\"pad_commit\":\"{}\",\"context\":\"{}\",\"program\":\"{}\",\"genesis\":\"{}\",\"request\":\"{}\",\"submitter\":\"{}\",\"seat\":\"{}\"}}",
         hex(&sb),
         hex(&s.digest(&H)),
         hex(&core.server_id),
@@ -171,20 +195,28 @@ fn main() {
         hex(&[1; 32]),
         hex(&[2; 32]),
         hex(&[4; 32]),
-        hex(&[8; 32])
+        hex(&[8; 32]),
+        hex(&[0x10; 32])
     ));
     out.push(format!(
-        "\"release\":{{\"sats\":\"{}\",\"pad\":\"{}\",\"salt\":\"{}\",\"masked\":\"{}\",\"buffer\":\"{}\",\"program\":\"{}\",\"request\":\"{}\",\"digest\":\"{}\",\"pk\":\"{}\",\"sig\":\"{}\",\"leaf\":5}}",
+        "\"release\":{{\"sats\":\"{}\",\"pad\":\"{}\",\"salt\":\"{}\",\"masked\":\"{}\",\"token\":\"{}\",\"lock\":\"{}\",\"records\":\"{}\",\"program\":\"{}\",\"request\":\"{}\",\"seat\":\"{}\",\"instance\":\"{instance}\",\"resp_commit\":\"{}\",\"commit_by\":\"{commit_by}\",\"release_end\":\"{}\",\"digest\":\"{}\",\"pk\":\"{}\",\"sig\":\"{}\",\"leaf\":5,\"in_buffer\":\"{}\",\"data\":\"{}\"}}",
         hex(&sats),
         hex(&pad),
         hex(&salt),
         hex(&masked),
+        hex(&token),
+        hex(&lock),
         hex(buffer),
         hex(&[1; 32]),
         hex(&[4; 32]),
-        hex(&rd),
+        hex(&[0x10; 32]),
+        hex(&resp_commit),
+        rq::release_end(commit_by),
+        hex(&ed),
         hex(&key.public_key()),
-        hex(&sig)
+        hex(&sig),
+        hex(&e.in_buffer(&sig)),
+        hex(&ix::release(&masked, &token))
     ));
     // The extractor (`pqtlsn_sol_extract`) on a response, as the program runs it: what the explorer's
     // wasm build of it must return for the same query and bytes; and a refusal.

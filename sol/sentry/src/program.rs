@@ -1,4 +1,4 @@
-//! The entrypoint: account checks and the five instructions over the crate's pure rules.
+//! The entrypoint: account checks and the six instructions over the crate's pure rules.
 
 use crate::layout::{artifact as A, sentry as S};
 use crate::{refuse, History, Reading, Terms};
@@ -9,7 +9,7 @@ use pinocchio::{
     AccountView, Address, ProgramResult,
 };
 use pinocchio_system::instructions::{Allocate, Assign, CreateAccount, Transfer};
-use pqtlsn_sol_wire::account;
+use pqtlsn_sol_wire::{accept::Accept, account};
 
 #[cfg(not(feature = "no-entrypoint"))]
 pinocchio::no_allocator!();
@@ -55,6 +55,7 @@ pub fn process(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
         2 => track(id, a, d),
         3 => record(id, a, d),
         4 => contradict(id, a, d),
+        5 => close_reading(id, a, d),
         _ => Err(no(refuse::TERMS)),
     }
 }
@@ -140,7 +141,8 @@ fn artifact_ok(id: &Address, sentry: &AccountView, art: &AccountView) -> Program
     Ok(())
 }
 
-/// Write the key and seat lists (and the age limit) into the sentry's bytes.
+/// Write the keys, the accepted seats, measurements, floors and provers, and the age limit into
+/// the sentry's bytes.
 fn put_terms(c: &mut [u8], name: &[u8], cur: &mut Cursor<'_>) -> ProgramResult {
     let max_age = cur.u32()?;
     let n_keys = usize::from(cur.u8()?);
@@ -148,23 +150,24 @@ fn put_terms(c: &mut [u8], name: &[u8], cur: &mut Cursor<'_>) -> ProgramResult {
         return Err(no(refuse::TERMS));
     }
     let keys = cur.take(32 * n_keys)?;
-    let n_seats = usize::from(cur.u8()?);
-    if n_seats == 0 || n_seats > S::MAX_SEATS {
-        return Err(no(refuse::TERMS));
-    }
-    let seats = cur.take(32 * n_seats)?;
-    cur.end()?;
+    let (accept, rest) = Accept::parse(cur.0).ok_or(no(refuse::TERMS))?;
+    Cursor(rest).end()?;
     c[S::MAX_AGE..S::MAX_AGE + 4].copy_from_slice(&max_age.to_le_bytes());
     c[S::N_KEYS] = n_keys as u8;
-    c[S::N_SEATS] = n_seats as u8;
-    c[S::SERVER_IDS..S::SEATS + 32 * S::MAX_SEATS].fill(0);
+    c[S::N_SEATS] = (accept.seats.len() / 32) as u8;
+    c[S::N_MEASUREMENTS] = (accept.measurements.len() / 32) as u8;
+    c[S::N_PROVERS] = (accept.provers.len() / 32) as u8;
+    c[S::MAX_STATUS..S::MAX_STATUS + pqtlsn_sol_wire::accept::Floors::LEN].copy_from_slice(&accept.floors.to_bytes());
+    c[S::SERVER_IDS..S::NAME].fill(0);
     for (k, spki) in keys.chunks_exact(32).enumerate() {
         let spki: &[u8; 32] = spki.try_into().map_err(|_| no(refuse::TERMS))?;
         let sid = pqtlsn_wire::digest::server_id(&Kec, name, spki).ok_or(no(refuse::TERMS))?;
         c[S::SERVER_IDS + 32 * k..S::SERVER_IDS + 32 * (k + 1)].copy_from_slice(&sid);
         c[S::SPKIS + 32 * k..S::SPKIS + 32 * (k + 1)].copy_from_slice(spki);
     }
-    c[S::SEATS..S::SEATS + seats.len()].copy_from_slice(seats);
+    c[S::SEATS..S::SEATS + accept.seats.len()].copy_from_slice(accept.seats);
+    c[S::MEASUREMENTS..S::MEASUREMENTS + accept.measurements.len()].copy_from_slice(accept.measurements);
+    c[S::PROVERS..S::PROVERS + accept.provers.len()].copy_from_slice(accept.provers);
     Ok(())
 }
 
@@ -235,9 +238,28 @@ fn track(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     Ok(())
 }
 
-/// The reading `request` is of the artifact's (crate, version) under the sentry's terms; with
-/// `fresh`, within the sentry's age limit.
-fn reading(sentry: &AccountView, art: &AccountView, request: &AccountView, now: u64, fresh: bool) -> Result<Reading, ProgramError> {
+/// The base program's attestation account of the seat of the request `r` (its bytes, or `None` if
+/// it does not exist): `record` must be at `["attest", seat]` of the base program, existing or not,
+/// so that no caller can leave a seat's record out of what is kept of its reading.
+fn seat_record<'a>(r: &[u8], record: &'a AccountView) -> Result<Option<pinocchio::account::Ref<'a, [u8]>>, ProgramError> {
+    let seat = r.get(account::request::SEAT..account::request::SEAT + 32).ok_or(no(refuse::NOT_REQUEST))?;
+    let (at, _) = Address::find_program_address(&[pqtlsn_sol_wire::attest::ATTEST_SEED, seat], &BASE);
+    if record.address() != &at {
+        return Err(no(refuse::ACCOUNT));
+    }
+    Ok(if record.owned_by(&BASE) { Some(record.try_borrow()?) } else { None })
+}
+
+/// The reading `request` is of the artifact's (crate, version) under the sentry's terms, its seat's
+/// attestation read from `record`; with `fresh`, within the sentry's age limit.
+fn reading(
+    sentry: &AccountView,
+    art: &AccountView,
+    request: &AccountView,
+    record: &AccountView,
+    now: u64,
+    fresh: bool,
+) -> Result<Reading, ProgramError> {
     let c = sentry.try_borrow()?;
     if !request.owned_by(&BASE) {
         return Err(no(refuse::NOT_REQUEST));
@@ -259,32 +281,30 @@ fn reading(sentry: &AccountView, art: &AccountView, request: &AccountView, now: 
             return Err(no(refuse::NOT_REQUEST));
         }
     }
+    let rec = seat_record(&r, record)?;
     let o = art.try_borrow()?;
     let mut ids = [[0u8; 32]; S::MAX_KEYS];
-    let mut seats = [[0u8; 32]; S::MAX_SEATS];
-    let (nk, ns) = (usize::from(c[S::N_KEYS]).min(S::MAX_KEYS), usize::from(c[S::N_SEATS]).min(S::MAX_SEATS));
+    let nk = usize::from(c[S::N_KEYS]).min(S::MAX_KEYS);
     for (k, id) in ids.iter_mut().enumerate().take(nk) {
         id.copy_from_slice(&c[S::SERVER_IDS + 32 * k..S::SERVER_IDS + 32 * (k + 1)]);
-    }
-    for (k, seat) in seats.iter_mut().enumerate().take(ns) {
-        seat.copy_from_slice(&c[S::SEATS + 32 * k..S::SEATS + 32 * (k + 1)]);
     }
     let terms = Terms {
         source: c[S::SOURCE],
         server_ids: &ids[..nk],
-        seats: &seats[..ns],
+        accept: crate::accept_of(&c).ok_or(no(refuse::ACCOUNT))?,
+        root: pqtlsn_sol_wire::deployment::ATTEST_ROOT,
         template: o[A::TEMPLATE..A::TEMPLATE + 32].try_into().map_err(|_| no(refuse::ACCOUNT))?,
         krate: &o[A::CRATE..A::CRATE + usize::from(o[A::CRATE_LEN])],
         version: &o[A::VERSION..A::VERSION + usize::from(o[A::VERSION_LEN])],
     };
     let max_age = fresh.then(|| u64::from(u32::from_le_bytes(c[S::MAX_AGE..S::MAX_AGE + 4].try_into().unwrap_or([0; 4]))));
-    crate::reading_of(&r, *request.address().as_array(), &terms, now, max_age).map_err(no)
+    crate::reading_of(&r, *request.address().as_array(), &terms, rec.as_deref(), now, max_age).map_err(no)
 }
 
 fn record(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
-    let (caller, sentry, art, request, seat_accounts) = match a {
-        [caller, sentry, art, request] => (caller, sentry, art, request, None),
-        [caller, sentry, art, request, payer, seat_reading, _system] => (caller, sentry, art, request, Some((payer, seat_reading))),
+    let (caller, sentry, art, request, record, seat_accounts) = match a {
+        [caller, sentry, art, request, record] => (caller, sentry, art, request, record, None),
+        [caller, sentry, art, request, record, payer, seat_reading, _system] => (caller, sentry, art, request, record, Some((payer, seat_reading))),
         _ => return Err(ProgramError::NotEnoughAccountKeys),
     };
     if !caller.is_signer() {
@@ -295,7 +315,7 @@ fn record(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     Cursor(d).end()?;
     let clock = Clock::get()?;
     let now = u64::try_from(clock.unix_timestamp).unwrap_or(0);
-    let r = reading(sentry, art, request, now, true)?;
+    let r = reading(sentry, art, request, record, now, true)?;
     let mut o = art.try_borrow_mut()?;
     let mut h = History::read(&o).ok_or(no(refuse::ACCOUNT))?;
     let alarm = h.take(&r);
@@ -346,14 +366,22 @@ fn keep_seat_reading(
         let key = crate::artifact_key(&Kec, krate, version);
         (key, create_pda(id, payer, seat_reading, &seeds, R::LEN)?)
     };
-    let rec =
-        crate::SeatReading { sentry: *sentry.address().as_array(), artifact: *art.address().as_array(), key, bump, slot, requester, reading: *r };
+    let rec = crate::SeatReading {
+        sentry: *sentry.address().as_array(),
+        artifact: *art.address().as_array(),
+        key,
+        bump,
+        slot,
+        requester,
+        payer: *payer.address().as_array(),
+        reading: *r,
+    };
     seat_reading.try_borrow_mut()?.copy_from_slice(&rec.to_bytes());
     Ok(())
 }
 
 fn contradict(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
-    let [caller, sentry, art, req_a, req_b] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
+    let [caller, sentry, art, req_a, req_b, rec_a, rec_b] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
     if !caller.is_signer() {
         return Err(ProgramError::MissingRequiredSignature);
     }
@@ -365,12 +393,32 @@ fn contradict(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     }
     let clock = Clock::get()?;
     let now = u64::try_from(clock.unix_timestamp).unwrap_or(0);
-    let ra = reading(sentry, art, req_a, now, false)?;
-    let rb = reading(sentry, art, req_b, now, false)?;
+    let ra = reading(sentry, art, req_a, rec_a, now, false)?;
+    let rb = reading(sentry, art, req_b, rec_b, now, false)?;
     let kind = crate::conflict(&ra, &rb);
     if kind == 0 {
         return Err(no(refuse::NO_CONTRADICTION));
     }
     let mut o = art.try_borrow_mut()?;
     crate::raise(&mut o, kind, &ra, &rb, clock.slot, caller.address().as_array()).ok_or(no(refuse::ACCOUNT))
+}
+
+/// `CloseReading`: the payer of a seat's reading takes its rent back.
+fn close_reading(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
+    let [payer, seat_reading] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
+    if !payer.is_signer() {
+        return Err(ProgramError::MissingRequiredSignature);
+    }
+    Cursor(d).end()?;
+    if !seat_reading.owned_by(id) {
+        return Err(no(refuse::ACCOUNT));
+    }
+    let sr = crate::SeatReading::from_bytes(&seat_reading.try_borrow()?).ok_or(no(refuse::ACCOUNT))?;
+    if sr.payer != *payer.address().as_array() {
+        return Err(no(refuse::NOT_PAYER));
+    }
+    let lamports = seat_reading.lamports();
+    payer.set_lamports(payer.lamports().checked_add(lamports).ok_or(ProgramError::ArithmeticOverflow)?);
+    seat_reading.set_lamports(0);
+    seat_reading.close()
 }

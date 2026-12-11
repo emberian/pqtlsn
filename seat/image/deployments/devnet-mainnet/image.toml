@@ -1,0 +1,18 @@
+# What this image's trust domain runs (/etc/pqtlsn-sol/image.toml in the measured initrd): two deployments in
+# one TD, devnet (one identity, port 47910) and mainnet (two identities at once, ports 47920 and 47921),
+# each identity with its own keys, quote, registration and journal, each replaced by a successor with a
+# fresh key when its key is spent. One measurement covers all three: a consumer that lists it accepts each
+# of them on the cluster it registered on (docs/RUNNING_AN_ATTESTED_SEAT.md, "Several identities in one
+# TD"). The pool is what their sessions draw from together, sized for c4-standard-2 (2 vCPUs, 7 GB); each
+# identity's own cap (3 sessions, 4,096 MB) leaves the other cluster room for one authenticated session
+# (1,447 MB as the daemon admits one for a short request).
+max_sessions = 4
+memory_budget_mb = 5632
+
+[[deployment]]
+profile = "devnet"
+identities = 1
+
+[[deployment]]
+profile = "mainnet"
+identities = 2

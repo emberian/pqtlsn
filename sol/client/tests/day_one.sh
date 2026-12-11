@@ -2,7 +2,7 @@
 # The five day-one transcripts of the split (docs: SPLIT_SPEC section 5, "Day one"), run for real on
 # a validator on this machine:
 #   (a) pqtlsn notarize + verify --body    (b) pqtlsn-sol local up, ask, show
-#   (c) seat create + seat run             (d) prover run answering a pool request
+#   (c) seat create + seat run             (d) prover run answering a checked pool request
 #   (e) lockfile attest, keep, verify
 # Each step checks what it printed; the script exits non-zero at the first wrong answer.
 #
@@ -96,12 +96,34 @@ expect "$W/c.run.log" 'serving on 127\.0\.0\.1:47911 for api\.kraken\.com'
 kill "$(cat "$SEAT2_PID")"; rm -f "$SEAT2_PID"
 
 step "(d) run a prover that answers a pool request"
-"$S" --yes --json request create "$URL" --pointer /result/unixtime --type number --pool --prover-fee 10 --seat mine >"$W/d.create.json"
+# A pool request made with the defaults is checked: tags+close if the server ended its answer to
+# the request with close_notify, else tags (the client sends the request once to see).
+"$S" --yes --json request create "$URL" --pointer /result/unixtime --type number --pool --prover-fee 10 --seat mine >"$W/d.create.json" 2>"$W/d.create.err"
+cat "$W/d.create.err"
 POOL=$(field "$W/d.create.json" request)
-"$S" --keypair "$W/prover.json" prover run --rounds 6 --every-s 3 | tee "$W/d.prover"
-expect "$W/d.prover" "$POOL"
+CHECK=$(field "$W/d.create.json" check)
+case "$CHECK" in tags|tags+close) ;; *) fail "(d) a pool request made with the defaults is checked, not $CHECK" ;; esac
+# $CHECK is a name, not a pattern: its + is literal.
+expect "$W/d.create.err" "ended its answer to this request (with|without) close_notify: the response check is ${CHECK//+/\\+}$"
+# A fresh prover key holds no DREGG: it passes the request over (its commitment posts a bond)
+# rather than spend a session it could not commit.
+"$S" --keypair "$W/prover.json" prover run --rounds 1 >"$W/d.fresh" 2>&1 || true
+cat "$W/d.fresh"
+expect "$W/d.fresh" "$POOL  passed over: its commitment posts a bond of"
+# The payer's daemon, priced above the fee under the check (min_fee_checked), passes it over too.
+cp "$PQTLSN_SOL_HOME/profiles.toml" "$W/profiles.saved"
+printf '\n[local.prover]\nmin_fee_checked = 20000000\n' >>"$PQTLSN_SOL_HOME/profiles.toml"
+"$S" prover run --rounds 1 >"$W/d.priced" 2>&1 || true
+cat "$W/d.priced"
+expect "$W/d.priced" "$POOL  passed over: prover fee 10 DREGG below 20 DREGG \\(min_fee_checked"
+# The stock daemon (no [prover] section: any fee, a bond up to 1,500 DREGG) answers it; its bond
+# comes back at the settlement.
+cp "$W/profiles.saved" "$PQTLSN_SOL_HOME/profiles.toml"
+"$S" prover run --rounds 6 --every-s 3 | tee "$W/d.prover"
+expect "$W/d.prover" "$POOL  answered for "
 "$S" --json show "$POOL" >"$W/d.show.json"
 [ "$(field "$W/d.show.json" state)" = FULFILLED ] || fail "(d) the pool request is $(field "$W/d.show.json" state)"
+[ "$(field "$W/d.show.json" check)" = "$CHECK" ] || fail "(d) show names another check"
 
 step "(e) the watchtower: attest a lockfile's crates.io entries"
 # The subject: the example consumer, which `local up` deploys upgradeable by the payer.

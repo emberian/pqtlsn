@@ -40,7 +40,9 @@ fn extractor_agrees_with_reference_and_completeness() {
             (Err(e), Err(_)) => *by_error.entry(format!("{e:?}")).or_default() += 1,
             _ => panic!("extractor {mine:?} but reference {refr:?}\n{}", show()),
         }
-        let c = completeness(resp);
+        // sol-pqtlsn refuses HEAD requests (no query can be answered from a bodiless response), so
+        // every response the extractor reads answers a method that frames as GET does.
+        let c = completeness(resp, "GET");
         match (&mine, &c) {
             (Ok(_), Ok(Completeness::Complete)) => {}
             (Ok(_), other) => {

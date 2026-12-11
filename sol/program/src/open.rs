@@ -1,11 +1,11 @@
 //! Opening a committed response on-chain, one transaction at a time: the state machine between the
-//! revealed server application traffic secret and the extracted value, reading the sealed response
-//! buffer (design D11: the upload is the commitment, `R = Keccak-256(buffer)` fixed at `Seal`, and
-//! the buffer cannot change after it). Pure logic over the hash oracle, so it runs (and is tested)
+//! revealed server application traffic secret and the extracted value, reading the committed
+//! response buffer (design D11: the upload is the commitment, `R = Keccak-256(records)` fixed at
+//! `Commit`, and the buffer cannot change after it). Pure logic over the hash oracle, so it runs (and is tested)
 //! on the host exactly as on SBF.
 //!
 //! Per record, from record 0, in order:
-//! 1. its header (checked at `Seal`: `17 03 03` and a length a record can have) and tag are read
+//! 1. its header (checked at `Commit`: `17 03 03` and a length a record can have) and tag are read
 //!    from the buffer;
 //! 2. its ciphertext is decrypted and authenticated (`RecordOpen`);
 //! 3. the plaintext, whose content type is its last non-zero byte (RFC 8446 section 5.4), is fed
@@ -18,7 +18,7 @@
 //! (a committed one and a speculative one, in [`Readers`]), fed the same bytes.
 //!
 //! Anyone may open, with no lock: an `Open` carries no data but how far to go, so nothing an opener
-//! sends can change what is opened. Opening concludes after the last sealed record, and then:
+//! sends can change what is opened. Opening concludes after the last committed record, and then:
 //! * the records carry a whole HTTP response that answers every query: the values stand
 //!   ([`Outcome::Fulfilled`]);
 //! * they carry a whole HTTP response that does not answer one or more (status, framing, content
@@ -109,7 +109,7 @@ pub mod no_answer {
 }
 
 /// Errors of the instruction itself (the transaction fails; nothing changes). None is reachable
-/// for a buffer `Seal` took: `records::tile` checked the headers and lengths this walk reads, and
+/// for a buffer `Commit` took: `records::tile` checked the headers and lengths this walk reads, and
 /// `RecordOpen::update` refuses only an output shorter than its input.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OpenError {
@@ -427,8 +427,8 @@ impl OpenState {
         self.seq = self.seq.wrapping_add(1);
     }
 
-    /// Open the next `budget` ciphertext bytes of `buf`, the sealed buffer of `n_records` records
-    /// (`pqtlsn_wire::records::tile` held at `Seal`), from where the last call stopped: whole
+    /// Open the next `budget` ciphertext bytes of `buf`, the committed records of `n_records`
+    /// records (`pqtlsn_wire::records::tile` held at `Commit`), from where the last call stopped: whole
     /// 64-byte chunks of the open record, at least one, each record's tag taken at its end;
     /// concludes after the last record. An error leaves nothing changed that the caller keeps (the
     /// transaction fails).

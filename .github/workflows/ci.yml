@@ -199,6 +199,8 @@ jobs:
         run: cargo test --locked --no-fail-fast --workspace --lib --tests
       - name: node instantiates the seat's wasm with every host import it declares (seat/node-seat.mjs --check)
         run: node seat/node-seat.mjs --check
+      - name: the tab seat's release journal and a reopened page's releases, on the seat's wasm
+        run: node --test seat/release-journal.test.mjs
 
   lean:
     runs-on: ubuntu-24.04

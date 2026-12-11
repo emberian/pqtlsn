@@ -12,7 +12,7 @@ import assert from "node:assert/strict";
 import { readFileSync, existsSync } from "node:fs";
 import { createCipheriv } from "node:crypto";
 import { tile, openRecords, chainOutcome } from "../tls.js";
-import { trafficKeyIv } from "../crypto.js";
+import { trafficKeyIv, keccak256 } from "../crypto.js";
 import { extractor } from "../extract.js";
 import { Layouts, b58encode, cat } from "../codec.js";
 import { gather, openFromLedger, wholeHistory } from "../history.js";
@@ -116,22 +116,22 @@ test("a record under another key is BAD_TAG, and the records after it count for 
 const LL = new Layouts(L);
 const FX = JSON.parse(readFileSync(new URL("./fixtures.json", import.meta.url)));
 const addr = (n) => b58encode(Uint8Array.from({ length: 32 }, () => n));
-const [PAYER, REQUEST, SEAT, BUFFER, PROGRAM, ESCROW] = [1, 2, 3, 4, 5, 6].map(addr);
+const [PAYER, REQUEST, SEAT, BUFFER, PROGRAM, ESCROW, OTHER] = [1, 2, 3, 4, 5, 6, 7].map(addr);
 const u32 = (n) => Uint8Array.of(n & 0xff, (n >> 8) & 0xff, (n >> 16) & 0xff, n >>> 24);
 
-/** The transactions a released request leaves (CreateRequest with `check`, Commit, the records in
- *  Writes of `chunk` bytes, Seal, Release), oldest first, as getTransaction returns them. */
+/** The transactions a released request leaves (CreateRequest with `check` listing one seat, the
+ *  endorsement and then the records in Writes of `chunk` bytes, Commit, Release), oldest first, as
+ *  getTransaction returns them. */
 function closedLedger(check, records, chunk = records.length) {
   const pad = Uint8Array.from({ length: 32 }, (_, i) => 0xa0 ^ i);
   const create = unhex(FX.create_request.data);
   create[L.create_request_data.fields.find((f) => f.name === "check").at] = check;
-  const ixs = [
-    [[PAYER, PAYER, REQUEST, ESCROW, SEAT], create],
-    [[PAYER, REQUEST, SEAT, BUFFER], cat(Uint8Array.of(L.tags.COMMIT), unhex(FX.statement.data), u32(records.length))],
-  ];
-  for (let at = 0; at < records.length; at += chunk) ixs.push([[PAYER, REQUEST, BUFFER], cat(Uint8Array.of(L.tags.WRITE), u32(at), records.subarray(at, at + chunk))]);
-  ixs.push([[PAYER, REQUEST, BUFFER], cat(Uint8Array.of(L.tags.SEAL), pad, new Uint8Array(64))]);
-  ixs.push([[PAYER, REQUEST, SEAT], cat(Uint8Array.of(L.tags.RELEASE), SECRET.map((x, i) => x ^ pad[i]), new Uint8Array(L.release_data.len - 33))]);
+  const atRecords = L.request_consts.BUFFER_RECORDS - L.request_consts.BUFFER_HEAD;
+  const ixs = [[[PAYER, PAYER, REQUEST, ESCROW, OTHER, OTHER, OTHER, OTHER, OTHER, SEAT], create]];
+  ixs.push([[PAYER, REQUEST, BUFFER], cat(Uint8Array.of(L.tags.WRITE), u32(0), new Uint8Array(atRecords))]);
+  for (let at = 0; at < records.length; at += chunk) ixs.push([[PAYER, REQUEST, BUFFER], cat(Uint8Array.of(L.tags.WRITE), u32(atRecords + at), records.subarray(at, at + chunk))]);
+  ixs.push([[PAYER, REQUEST, SEAT, BUFFER], cat(Uint8Array.of(L.tags.COMMIT), unhex(FX.statement.data), pad, new Uint8Array(32), keccak256(records))]);
+  ixs.push([[PAYER, REQUEST, SEAT], cat(Uint8Array.of(L.tags.RELEASE), SECRET.map((x, i) => x ^ pad[i]), new Uint8Array(32))]);
   return ixs.map(([accounts, data], i) => {
     const keys = [...accounts.filter((a, j) => accounts.indexOf(a) === j), PROGRAM];
     return {
@@ -167,6 +167,7 @@ test("a closed request's response is opened from the ledger under the check its 
     const events = await wholeHistory(ledgerRpc(closedLedger(check, records)), LL, PROGRAM, REQUEST);
     const o = openFromLedger(gather(events, REQUEST), LL, { program: PROGRAM, request: REQUEST });
     assert.equal(o.stage, "released");
+    assert.equal(o.checks.rOk, true, "R is the records' Keccak-256, as the Commit carried it");
     assert.equal(o.check, check);
     assert.deepEqual(o.opened.verdict, want, `check ${check}`);
   }
@@ -184,7 +185,7 @@ test("a request with more transactions than a few pages is read to its CreateReq
   const g = gather(events, REQUEST);
   assert.ok(g.create, "the CreateRequest, the oldest transaction, is read");
   const o = openFromLedger(g, LL, { program: PROGRAM, request: REQUEST });
-  assert.equal(o.buffer.covered, records.length, "every Write is in the buffer");
+  assert.deepEqual([...o.buffer.records], [...records], "every Write is in the buffer");
   assert.deepEqual(o.opened.verdict, { state: "FAULTED", code: L.faulted.PADDED | (0 << 8) }, "under the CreateRequest's check");
   assert.equal(await wholeHistory(ledgerRpc(txs), LL, PROGRAM, REQUEST, { alive: () => false }), null, "a page navigated away from stops reading");
 });

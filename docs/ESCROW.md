@@ -64,7 +64,7 @@ when (FEEDS.md §0.1, with the bet's own terms):
 | `server_id(name, the request's key)` is the request's, and the key is pinned (unless `name_only`) | `SERVER` (13) |
 | the template digest | `TEMPLATE` (14) |
 | the query bytes at the bet's query index | `QUERY` (15) |
-| the request's seat is one of the bet's seats | `NOT_PINNED` (16) |
+| the request's serving seat is one of the bet's seats | `NOT_PINNED` (16) |
 | a server `Date`, at most `max_skew_s` old and at most 60 s ahead of the chain clock | `DATE` (17) |
 | `Date >= not_before` | `PREMATURE` (18) |
 | a value of the strike's kind that the rule reads | `VALUE` (19) |
@@ -124,9 +124,11 @@ escrow charges nothing on the stakes.
    reaches the tab through a relay that both dial (B's seat entry in A's profile names the relay and its
    registration) and hands B's tab the page fragment written beside the profile (docs/RUNNING_A_PROVER.md, "The relay"). The
    relay carries the sealed session unread, and A's prover runs only with the link key B's seat account names,
-   so the relay cannot answer as B's seat. A tab on a home uplink serves under `escrow ask --engine asymmetric`:
-   under the authenticated engine its 27 MB between the server's handshake and the request reached api.kraken.com
-   after the server had closed the connection, and the request concluded NO_ANSWER (`sol/DEVNET.md`).
+   so the relay cannot answer as B's seat. A tab on a home uplink serves under either engine. The authenticated
+   engine garbles the handshake, application-key and first request stages before the `ClientHello`, so between
+   the server's handshake and the request the tab sends 4.4 MB (10.2 s and 11.4 s in two runs against
+   api.kraken.com through the bb2 relay, both answered, 2026-12-11); before it did, the tab sent 27 MB there and
+   api.kraken.com closed the connection first, which concluded the request NO_ANSWER (`sol/DEVNET.md`).
 5. After the window: `pqtlsn-sol escrow settle` (or anyone does).
 
 **Party B (accepts, holds a seat):**
@@ -139,7 +141,7 @@ escrow charges nothing on the stakes.
    digest, so `--url` (with `--header`/`--data` for anything but a plain GET) is checked against
    it: B reads the request itself, not a hash. Then `pqtlsn-sol escrow accept <bet> --terms-hash
    <the hash it read> --url <the same URL>`.
-3. Keeps its seat serving through the window, and answers any request that names it: its seat
+3. Keeps its seat serving through the window, and answers any request that lists it: its seat
    refusing to serve is its right, but then the neutral seats decide.
 4. If the value turns out against B, `pqtlsn-sol escrow concede` ends the bet at once.
 

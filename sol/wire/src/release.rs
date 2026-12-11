@@ -1,93 +1,162 @@
-//! The seat's release, as the program takes it: its masked secret, `SATS_0 ⊕ pad` as the
-//! application stage gave it to the seat, and its Jorts Everyday80 signature over
-//! [`SeatRelease::digest`], posted by the seat itself once it has read the response commitment
-//! ([`SeatRelease`]).
+//! The seat's part in a request's commitment and its release, as the program takes them.
 //!
-//! The prover holds the pad and posts it with its commitment, where the program checks it against
-//! the pad commitment the seat signed; the seat never holds `SATS_0`. So the released masked
-//! secret xor the posted pad is the secret, for anyone, the program included, and the commitment
-//! in the signed statement says whether it is. Nothing from the prover is needed after its
+//! **The endorsement.** At the end of a session, before the prover commits anything, the seat signs
+//! [`Endorsement::digest`] once with its Jorts Everyday80 key: the request and which instance of it
+//! (its creation slot), itself, the notary's statement by its Keccak-256 digest
+//! ([`pqtlsn_wire::statement::Statement::digest`], which the seat signs with ML-DSA-87 only), the
+//! response records the seat saw (`R`, as `Commit` hashes them), a release lock ([`lock`] of a token
+//! the seat drew and journaled) and a commit-by slot. The prover puts the lock, the commit-by slot
+//! and the signature in its buffer ([`ENDORSEMENT_LEN`] bytes), and `Commit` takes a statement only
+//! with the seat's signature over exactly these, strictly before the commit-by slot: a commitment
+//! on-chain is one the seat's session produced, of the records the seat saw, at a time the seat
+//! named.
+//!
+//! **One clock.** The commit-by slot is the seat's own bound on the commitment, in the chain's
+//! slots: the seat waits for the commitment until its finalized view has passed that slot, and
+//! keeps its token (journaled before the signature leaves) until then. So a commitment the program
+//! takes is one the seat is still waiting for, and a release that does not land by the release end
+//! the program computes from the same slot is the seat's own.
+//!
+//! **The release.** The seat releases by posting its masked secret, `SATS_0 ⊕ pad` as the
+//! application stage gave it, and the token. The program takes them if the token opens the lock the
+//! seat signed and the masked secret xor the pad the prover posted is the secret the statement
+//! commits to ([`open`]). The seat never holds `SATS_0`; nothing from the prover is needed after its
 //! commitment.
 //!
-//! [`SeatRelease::digest`] binds the masked secret to the commitment the seat read: a signature
-//! made for one response commitment `R` is worthless for another, whatever happens to the request
-//! account's commitment path later. It is the one message the seat's hash-based key signs for the
-//! program; it names the notary's statement by [`SeatRelease::statement_digest`], Keccak-256 of the
-//! statement's bytes ([`pqtlsn_wire::statement::Statement::digest`]), which the seat signs with
-//! ML-DSA-87 only.
+//! The token and not a second signature: a request is committed once and its commitment never
+//! changes afterwards, and the endorsement already names the records, so a release needs only the
+//! seat's consent. The token and not the masked secret alone: under the asymmetric engine a prover
+//! that garbles dishonestly can learn `SATS_0`, and so the masked secret; it never learns the token,
+//! which the seat reveals only after it read the commitment and the prover's proof verified. One
+//! leaf of the seat's key is spent per endorsed session.
 
+use crate::jorts::SIG_LEN;
 use pqtlsn_wire::Keccak;
 
-/// Domain of [`SeatRelease::digest`].
-pub const RELEASE_DOMAIN: &[u8] = b"sol-pqtlsn/release/v3";
+/// Domain of [`Endorsement::digest`].
+pub const ENDORSE_DOMAIN: &[u8] = b"sol-pqtlsn/endorse/v2";
+/// Domain of [`lock`].
+pub const LOCK_DOMAIN: &[u8] = b"sol-pqtlsn/release-lock/v1";
 
 /// Bytes of the masked secret: `SATS_0` of a SHA-256 suite, the only hash the program opens
 /// under.
 pub const MASKED_LEN: usize = 32;
+/// Bytes of a release token.
+pub const TOKEN_LEN: usize = 32;
+/// What the seat hands the prover for its buffer: the lock (32), the commit-by slot (8, LE), then
+/// the Jorts signature on [`Endorsement::digest`] ([`SIG_LEN`]). In the buffer right after its head
+/// ([`crate::account::request::BUFFER_HEAD`]).
+pub const ENDORSEMENT_LEN: usize = 32 + 8 + SIG_LEN;
 
-/// The seat's release for a request, with the commitment fields as the seat read them from the
-/// request account.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SeatRelease {
-    pub program_id: [u8; 32],
-    pub request: [u8; 32],
-    /// Keccak-256 of the 355 bytes of the session's `pqtlsn/statement` (kind 2), as `Commit`
-    /// stored it (`account::request::STATEMENT_DIGEST`).
-    pub statement_digest: [u8; 32],
-    pub resp_commit: [u8; 32],
-    pub n_records: u32,
-    /// `SATS_0 ⊕ pad`.
-    pub masked: [u8; MASKED_LEN],
+/// The release lock of `token`: `Keccak-256(domain || token)`.
+#[must_use]
+pub fn lock<H: Keccak>(h: &H, token: &[u8; TOKEN_LEN]) -> [u8; 32] {
+    h.hashv(&[LOCK_DOMAIN, token])
 }
 
-/// Length of [`SeatRelease::to_bytes`].
-pub const RELEASE_BYTES: usize = 32 * 4 + 4 + MASKED_LEN;
+/// What the seat signs for a session of a request, before the prover's commitment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Endorsement {
+    pub program_id: [u8; 32],
+    pub request: [u8; 32],
+    /// The request's creation slot (`account::request::CREATED_SLOT`): this instance of the
+    /// request at its address, and no later one.
+    pub instance: u64,
+    /// The seat's own account: of a request's listed seats, the one that served.
+    pub seat: [u8; 32],
+    /// Keccak-256 of the 355 bytes of the session's `pqtlsn/statement` (kind 2), as `Commit`
+    /// computes it from the statement it is given (`account::request::STATEMENT_DIGEST`).
+    pub statement_digest: [u8; 32],
+    /// `Keccak-256` of the response records the seat saw the prover commit to
+    /// ([`pqtlsn_wire::records::buffer_commitment`]), as `Commit` checks the buffer against it
+    /// (`account::request::RESP_COMMIT`).
+    pub resp_commit: [u8; 32],
+    /// [`lock`] of the seat's release token (`account::request::RELEASE_LOCK`).
+    pub lock: [u8; 32],
+    /// `Commit` lands strictly before this slot (`account::request::COMMIT_BY`); the seat waits
+    /// for it, token kept, until its finalized view has passed it.
+    pub commit_by: u64,
+}
 
-impl SeatRelease {
-    /// The fields in order, integers little-endian: how a serving process hands a release to a
-    /// signer process.
+/// Length of [`Endorsement::to_bytes`].
+pub const ENDORSEMENT_BYTES: usize = 32 * 6 + 8 * 2;
+
+impl Endorsement {
+    /// The fields in order: how a serving process hands an endorsement to a signer process.
     #[must_use]
-    pub fn to_bytes(&self) -> [u8; RELEASE_BYTES] {
-        let mut b = [0u8; RELEASE_BYTES];
-        b[..32].copy_from_slice(&self.program_id);
-        b[32..64].copy_from_slice(&self.request);
-        b[64..96].copy_from_slice(&self.statement_digest);
-        b[96..128].copy_from_slice(&self.resp_commit);
-        b[128..132].copy_from_slice(&self.n_records.to_le_bytes());
-        b[132..].copy_from_slice(&self.masked);
+    pub fn to_bytes(&self) -> [u8; ENDORSEMENT_BYTES] {
+        let mut b = [0u8; ENDORSEMENT_BYTES];
+        for (i, f) in [&self.program_id, &self.request, &self.seat, &self.statement_digest, &self.resp_commit, &self.lock].into_iter().enumerate() {
+            b[32 * i..32 * (i + 1)].copy_from_slice(f);
+        }
+        b[192..200].copy_from_slice(&self.instance.to_le_bytes());
+        b[200..].copy_from_slice(&self.commit_by.to_le_bytes());
         b
     }
 
     #[must_use]
     pub fn from_bytes(b: &[u8]) -> Option<Self> {
-        if b.len() != RELEASE_BYTES {
+        if b.len() != ENDORSEMENT_BYTES {
             return None;
         }
-        let a = |i: usize| -> [u8; 32] { b[i..i + 32].try_into().expect("32 bytes") };
+        let a = |i: usize| -> [u8; 32] { b[32 * i..32 * (i + 1)].try_into().expect("32 bytes") };
+        let u = |i: usize| u64::from_le_bytes(b[i..i + 8].try_into().expect("8 bytes"));
         Some(Self {
             program_id: a(0),
-            request: a(32),
-            statement_digest: a(64),
-            resp_commit: a(96),
-            n_records: u32::from_le_bytes(b[128..132].try_into().ok()?),
-            masked: a(132),
+            request: a(1),
+            seat: a(2),
+            statement_digest: a(3),
+            resp_commit: a(4),
+            lock: a(5),
+            instance: u(192),
+            commit_by: u(200),
         })
     }
 
-    /// What the seat signs: `Keccak-256(domain || program_id || request || statement_digest ||
-    /// resp_commit || n_records (4, LE) || masked)`.
+    /// What the seat signs: `Keccak-256(domain || program_id || request || instance (8, LE) || seat
+    /// || statement_digest || resp_commit || lock || commit_by (8, LE))`.
     #[must_use]
     pub fn digest<H: Keccak>(&self, h: &H) -> [u8; 32] {
         h.hashv(&[
-            RELEASE_DOMAIN,
+            ENDORSE_DOMAIN,
             &self.program_id,
             &self.request,
+            &self.instance.to_le_bytes(),
+            &self.seat,
             &self.statement_digest,
             &self.resp_commit,
-            &self.n_records.to_le_bytes(),
-            &self.masked,
+            &self.lock,
+            &self.commit_by.to_le_bytes(),
         ])
     }
+
+    /// The [`ENDORSEMENT_LEN`] bytes of a buffer's endorsement for this lock, commit-by slot and
+    /// `sig`.
+    #[must_use]
+    pub fn in_buffer(&self, sig: &[u8; SIG_LEN]) -> [u8; ENDORSEMENT_LEN] {
+        let mut b = [0u8; ENDORSEMENT_LEN];
+        b[..32].copy_from_slice(&self.lock);
+        b[32..40].copy_from_slice(&self.commit_by.to_le_bytes());
+        b[40..].copy_from_slice(sig);
+        b
+    }
+}
+
+/// What a buffer carries of an endorsement: the lock, the commit-by slot and the signature.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InBuffer<'a> {
+    pub lock: &'a [u8; 32],
+    pub commit_by: u64,
+    pub sig: &'a [u8; SIG_LEN],
+}
+
+/// A buffer's endorsement split into its parts; `None` unless it is [`ENDORSEMENT_LEN`] bytes.
+#[must_use]
+pub fn endorsement_parts(b: &[u8]) -> Option<InBuffer<'_>> {
+    if b.len() != ENDORSEMENT_LEN {
+        return None;
+    }
+    Some(InBuffer { lock: b[..32].try_into().ok()?, commit_by: u64::from_le_bytes(b[32..40].try_into().ok()?), sig: b[40..].try_into().ok()? })
 }
 
 /// What a release opens to, as the program's `Release` computes it: the secret `masked ⊕ pad`,
@@ -106,21 +175,39 @@ mod tests {
     use crate::test_hash::H;
 
     #[test]
-    fn the_digest_binds_every_field() {
-        let base =
-            SeatRelease { program_id: [1; 32], request: [2; 32], statement_digest: [3; 32], resp_commit: [4; 32], n_records: 5, masked: [7; 32] };
+    fn the_endorsement_binds_every_field_and_a_lock_opens_to_one_token() {
+        let base = Endorsement {
+            program_id: [1; 32],
+            request: [2; 32],
+            instance: 7,
+            seat: [3; 32],
+            statement_digest: [4; 32],
+            resp_commit: [6; 32],
+            lock: [5; 32],
+            commit_by: 9,
+        };
         let d = base.digest(&H);
         for other in [
-            SeatRelease { program_id: [0; 32], ..base },
-            SeatRelease { request: [0; 32], ..base },
-            SeatRelease { statement_digest: [0; 32], ..base },
-            SeatRelease { resp_commit: [0; 32], ..base },
-            SeatRelease { n_records: 4, ..base },
-            SeatRelease { masked: [6; 32], ..base },
+            Endorsement { program_id: [0; 32], ..base },
+            Endorsement { request: [0; 32], ..base },
+            Endorsement { instance: 8, ..base },
+            Endorsement { seat: [0; 32], ..base },
+            Endorsement { statement_digest: [0; 32], ..base },
+            Endorsement { resp_commit: [0; 32], ..base },
+            Endorsement { lock: [0; 32], ..base },
+            Endorsement { commit_by: 10, ..base },
         ] {
             assert_ne!(d, other.digest(&H));
+            assert_ne!(base.to_bytes(), other.to_bytes());
         }
-        assert_eq!(SeatRelease::from_bytes(&base.to_bytes()), Some(base));
-        assert_eq!(SeatRelease::from_bytes(&base.to_bytes()[1..]), None);
+        assert_eq!(Endorsement::from_bytes(&base.to_bytes()), Some(base));
+        assert_eq!(Endorsement::from_bytes(&base.to_bytes()[1..]), None);
+        let sig = [9u8; SIG_LEN];
+        let b = base.in_buffer(&sig);
+        assert_eq!(endorsement_parts(&b), Some(InBuffer { lock: &base.lock, commit_by: 9, sig: &sig }));
+        assert_eq!(endorsement_parts(&b[1..]), None);
+        assert_ne!(lock(&H, &[1; 32]), lock(&H, &[2; 32]));
+        // A lock is not the bare hash of its token: a digest signed elsewhere is no lock.
+        assert_ne!(lock(&H, &[1; 32]), H.hashv(&[&[1u8; 32]]));
     }
 }

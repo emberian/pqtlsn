@@ -1,0 +1,1491 @@
+//! The program's request life as the attribution build made it, run in LiteSVM against the
+//! program `cargo-build-sbf` built: nothing reserves a request, one `Commit` carries the whole
+//! commitment with the serving seat's endorsement and (under the check, in a pool) the bond, the
+//! seat releases with a token, and a request may list several seats. Each test names the deviation
+//! it covers (`RESPONSE_CHECK_STUDY_2026-12-11.md` P1-P8, S1-S2) and drives the program only through
+//! its instructions as `pqtlsn_sol_wire::ix` lays them out.
+//!
+//! `SOL_PQTLSN_SO` names the program to load (default `sol/target/deploy/pqtlsn_sol_program.so`).
+
+use base64::Engine as _;
+use litesvm::LiteSVM;
+use pqtlsn_crypto::{aead, kdf::HashAlg, keccak::Keccak256, tls13};
+use pqtlsn_sol_extract::{Query, Seg, TYPE_NUMBER};
+use pqtlsn_sol_seat::jorts::JortsKey;
+use pqtlsn_sol_wire::account::{self, request as rq, seat as st};
+use pqtlsn_sol_wire::release::{self, Endorsement};
+use pqtlsn_sol_wire::{base58_32, context, ix};
+use pqtlsn_wire::statement::{Core, Release, Shared, Statement, ENGINE_ASYMMETRIC, ENGINE_AUTHENTICATED};
+use pqtlsn_wire::{digest, Keccak};
+use solana_account::Account;
+use solana_address::Address;
+use solana_instruction::{AccountMeta, Instruction};
+use solana_instruction_error::InstructionError;
+use solana_keypair::Keypair;
+use solana_signer::Signer;
+use solana_transaction::Transaction;
+use solana_transaction_error::TransactionError;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::OnceLock;
+
+const PROGRAM: Address = Address::new_from_array([0x9d; 32]);
+const SYSTEM: Address = Address::new_from_array([0; 32]);
+const TOKEN_2022: Address = Address::new_from_array(base58_32(b"TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"));
+const ATA_PROGRAM: Address = Address::new_from_array(base58_32(b"ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"));
+const MINT: Address = Address::new_from_array(base58_32(pqtlsn_sol_token::DREGG_MINT_MAINNET.as_bytes()));
+/// The builders' wallet the default build pays (mainnet's).
+const BUILDER: Address = Address::new_from_array(base58_32(rq::BUILDER_OWNER_MAINNET.as_bytes()));
+
+const GENESIS: [u8; 32] = [7; 32];
+const SERVER_NAME: &[u8] = b"api.example.com";
+const SPKI: [u8; 32] = [0x5a; 32];
+const LINK_KEY: [u8; 32] = [0x1c; 32];
+const SEAT_EXPIRY: u64 = 1_000_000;
+const START_SLOT: u64 = 1_000;
+const START_UNIX: i64 = 1_796_800_000;
+const DEADLINE_IN: u64 = 2_000;
+/// Slots between a seat's endorsement and its commit-by slot in these tests.
+const COMMIT_WINDOW: u64 = 300;
+
+const PROVER_FEE: u64 = 1_000_000;
+const SEAT_FEE: u64 = 100_000;
+const BUILDER_ON_PROVER: u64 = rq::builder_share(PROVER_FEE);
+const BUILDER_ON_SEAT: u64 = rq::builder_share(SEAT_FEE);
+const ESCROWED: u64 = PROVER_FEE + SEAT_FEE + BUILDER_ON_PROVER + BUILDER_ON_SEAT;
+/// What a pool prover posts with its `Commit` of a checked request: the seat fee and its share.
+const BOND: u64 = SEAT_FEE + BUILDER_ON_SEAT;
+const CHECKED: u8 = rq::CHECK_TAGS;
+const CHECKED_CLOSE: u8 = rq::CHECK_TAGS | rq::CHECK_CLOSE;
+
+mod err {
+    pub const WRONG_STATE: u32 = 1;
+    pub const DEADLINE: u32 = 2;
+    pub const STATEMENT: u32 = 3;
+    pub const SIGNATURE: u32 = 5;
+    pub const LEAF_USED: u32 = 6;
+    pub const SATS: u32 = 9;
+    pub const TOO_EARLY: u32 = 13;
+    pub const SEAT_EXPIRED: u32 = 19;
+    pub const TEMPLATE: u32 = 23;
+    pub const MODE: u32 = 24;
+    pub const BUFFER: u32 = 25;
+    pub const NOT_NAMED: u32 = 27;
+    pub const RESPONSE: u32 = 31;
+    pub const LOCK: u32 = 34;
+    pub const SEATS: u32 = 35;
+    pub const LATE: u32 = 36;
+}
+
+/// The `i`th Jorts key: seat `i`'s in `World::new` (a key is a seat's at most once).
+fn key(i: usize) -> &'static JortsKey {
+    static K: [OnceLock<JortsKey>; 4] = [const { OnceLock::new() }; 4];
+    K[i].get_or_init(|| JortsKey::generate([i as u8 + 1; 32], [0x40 + i as u8; 20]))
+}
+
+const REQUEST_TEXT: &[u8] = b"GET /v1/price?symbol=DREGG HTTP/1.1\r\nHost: api.example.com\r\nConnection: close\r\n\r\n";
+
+/// The encoded template of `text` with no holes.
+fn template_of(text: &[u8]) -> Vec<u8> {
+    [&(text.len() as u32).to_be_bytes()[..], text, &0u32.to_be_bytes()].concat()
+}
+
+fn template_bytes() -> Vec<u8> {
+    template_of(REQUEST_TEXT)
+}
+
+fn template() -> [u8; 32] {
+    digest::template_digest(&Keccak256, &template_bytes())
+}
+
+fn price_query() -> Query {
+    Query::json(b"application/json", &[Seg::Key(b"data"), Seg::Key(b"price")], TYPE_NUMBER, 1 << 20, true).unwrap()
+}
+
+fn http(body: &str) -> Vec<u8> {
+    format!(
+        "HTTP/1.1 200 OK\r\nDate: Wed, 09 Dec 2026 07:00:00 GMT\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .into_bytes()
+}
+
+/// A JSON body of about `n` bytes with `data.price` at its end.
+fn body_of(n: usize) -> String {
+    let mut s = String::from("{\"meta\":{\"note\":\"");
+    while s.len() + 60 < n {
+        s.push_str("filler ");
+    }
+    s.push_str("\"},\"data\":{\"symbol\":\"DREGG\",\"price\":0.0421}}");
+    s
+}
+
+/// A TLS 1.3 ChaCha20-Poly1305 record of `content` of type `ctype`, sequence `seq`, under the
+/// server traffic secret `secret`: `header || ciphertext || tag`.
+fn seal(secret: &[u8; 32], seq: u64, content: &[u8], ctype: u8) -> Vec<u8> {
+    let (key, iv) = tls13::traffic_keys(HashAlg::Sha256, secret, 32);
+    let mut inner = content.to_vec();
+    inner.push(ctype);
+    let header = tls13::record_aad(inner.len() + 16);
+    let key: [u8; 32] = key.try_into().expect("32-byte key");
+    let mut rec = header.to_vec();
+    rec.extend(aead::chacha20_poly1305_seal(&key, &tls13::record_nonce(&iv, seq), &header, &inner));
+    rec
+}
+
+/// `response` as the server sends it under `sats`: records of at most `size` plaintext bytes, then
+/// a `close_notify` if `close`.
+fn records(sats: &[u8; 32], response: &[u8], size: usize, close: bool) -> Vec<Vec<u8>> {
+    let mut out: Vec<Vec<u8>> = response.chunks(size).enumerate().map(|(i, c)| seal(sats, i as u64, c, 23)).collect();
+    if close {
+        out.push(seal(sats, out.len() as u64, &[1, 0], 21));
+    }
+    out
+}
+
+/// A session's results as the prover holds them: the statement the seat signs for the request,
+/// the prover's pad and salt, the records it commits, and the seat's release token (the seat's).
+#[derive(Clone)]
+struct Session {
+    sats: [u8; 32],
+    pad: [u8; 32],
+    salt: [u8; 32],
+    statement: Vec<u8>,
+    records: Vec<u8>,
+    token: [u8; 32],
+}
+
+impl Session {
+    fn digest(&self) -> [u8; 32] {
+        Keccak256.hash(&self.statement)
+    }
+    /// `R`: Keccak-256 of the committed records.
+    fn resp_commit(&self) -> [u8; 32] {
+        Keccak256.hash(&self.records)
+    }
+    fn masked(&self) -> [u8; 32] {
+        core::array::from_fn(|i| self.sats[i] ^ self.pad[i])
+    }
+    fn lock(&self) -> [u8; 32] {
+        release::lock(&Keccak256, &self.token)
+    }
+}
+
+/// Why a transaction failed.
+#[derive(Debug)]
+struct Fail {
+    err: TransactionError,
+    logs: Vec<String>,
+}
+
+impl Fail {
+    /// The program's custom error code, if that is what failed.
+    fn code(&self) -> Option<u32> {
+        match self.err {
+            TransactionError::InstructionError(_, InstructionError::Custom(c)) => Some(c),
+            _ => None,
+        }
+    }
+    fn instruction(&self) -> Option<&InstructionError> {
+        match &self.err {
+            TransactionError::InstructionError(_, e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+/// The custom code a failed call returned; panics on success or another error.
+#[track_caller]
+fn code<T: std::fmt::Debug>(r: Result<T, Fail>) -> u32 {
+    let f = r.expect_err("the program refuses this");
+    f.code().unwrap_or_else(|| panic!("not a custom error: {:?}\n{}", f.err, f.logs.join("\n")))
+}
+
+struct SeatW {
+    address: Address,
+    /// Its owner's DREGG account, where `Settle` pays its seat fees.
+    token: Address,
+}
+
+/// A request's terms as a test varies them.
+#[derive(Clone)]
+struct Terms {
+    nonce: u64,
+    mode: u8,
+    check: u8,
+    prover: [u8; 32],
+    seats: Vec<Address>,
+    /// How many queries (the same one) the request asks.
+    queries: usize,
+    /// The request's text, as a hole-free template.
+    text: &'static [u8],
+}
+
+struct World {
+    svm: LiteSVM,
+    payer: Keypair,
+    requester: Keypair,
+    provers: Vec<Keypair>,
+    /// Every party's DREGG account, by its key.
+    tokens: HashMap<Address, Address>,
+    seats: Vec<SeatW>,
+    builder_token: Address,
+    server_id: [u8; 32],
+    /// The logs of the last transaction that landed.
+    logs: Vec<String>,
+    /// The next Jorts leaf an endorsement here signs with (every seat's leaves start unused).
+    leaf: u32,
+}
+
+fn so_path() -> PathBuf {
+    std::env::var_os("SOL_PQTLSN_SO")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../target/deploy/pqtlsn_sol_program.so"))
+}
+
+fn mint_image() -> Vec<u8> {
+    // `Mint` (82) padded to an account's length, `AccountType::Mint`, then the metadata pointer
+    // and an empty token metadata, as the mainnet mint carries them.
+    let mut d = vec![0u8; 82];
+    d[36..44].copy_from_slice(&10_000_000_000u64.to_le_bytes());
+    d[44] = 6;
+    d[45] = 1;
+    d.resize(165, 0);
+    d.push(1);
+    d.extend(18u16.to_le_bytes());
+    d.extend(64u16.to_le_bytes());
+    d.extend([0u8; 32]);
+    d.extend(MINT.to_bytes());
+    let mut m = vec![0u8; 32];
+    m.extend(MINT.to_bytes());
+    for s in [&b"DREGG (test)"[..], b"DREGG", b""] {
+        m.extend((s.len() as u32).to_le_bytes());
+        m.extend(s);
+    }
+    m.extend(0u32.to_le_bytes());
+    d.extend(19u16.to_le_bytes());
+    d.extend((m.len() as u16).to_le_bytes());
+    d.extend(m);
+    d
+}
+
+/// An initialized DREGG account of `owner` holding `amount`.
+fn token_image(owner: &Address, amount: u64) -> Vec<u8> {
+    let mut d = vec![0u8; 165];
+    d[..32].copy_from_slice(&MINT.to_bytes());
+    d[32..64].copy_from_slice(&owner.to_bytes());
+    d[64..72].copy_from_slice(&amount.to_le_bytes());
+    d[108] = 1;
+    d
+}
+
+fn pda(seeds: &[&[u8]]) -> Address {
+    Address::find_program_address(seeds, &PROGRAM).0
+}
+
+fn request_address(requester: &Address, nonce: u64) -> Address {
+    pda(&[account::REQUEST_SEED, requester.as_ref(), &nonce.to_le_bytes()])
+}
+
+fn escrow_address(req: &Address) -> Address {
+    pda(&[account::ESCROW_SEED, req.as_ref()])
+}
+
+fn buffer_address(submitter: &Address, req: &Address) -> Address {
+    let seed = rq::buffer_seed(&req.to_bytes());
+    Address::create_with_seed(submitter, std::str::from_utf8(&seed).unwrap(), &PROGRAM).unwrap()
+}
+
+fn wm(a: Address) -> AccountMeta {
+    AccountMeta::new(a, false)
+}
+fn rm(a: Address) -> AccountMeta {
+    AccountMeta::new_readonly(a, false)
+}
+
+impl World {
+    /// The program loaded, every party funded, `n_seats` seats created (seat `i` with key `i`).
+    fn new(n_seats: usize) -> Self {
+        let mut svm = LiteSVM::new();
+        let so = so_path();
+        svm.add_program_from_file(PROGRAM, &so).unwrap_or_else(|e| panic!("load {}: {e:?}", so.display()));
+        let mut clock: solana_clock::Clock = svm.get_sysvar();
+        clock.slot = START_SLOT;
+        clock.unix_timestamp = START_UNIX;
+        svm.set_sysvar(&clock);
+        svm.set_account(MINT, Account { lamports: 10_000_000, data: mint_image(), owner: TOKEN_2022, executable: false, rent_epoch: 0 }).unwrap();
+        let builder_token = Address::find_program_address(&[BUILDER.as_ref(), TOKEN_2022.as_ref(), MINT.as_ref()], &ATA_PROGRAM).0;
+        // The associated account image: a plain account, `AccountType::Account`, `ImmutableOwner`.
+        let mut image = token_image(&BUILDER, 0);
+        image.extend([2, 7, 0, 0, 0]);
+        svm.set_account(builder_token, Account { lamports: 10_000_000, data: image, owner: TOKEN_2022, executable: false, rent_epoch: 0 }).unwrap();
+        let mut world = World {
+            svm,
+            payer: Keypair::new(),
+            requester: Keypair::new(),
+            provers: vec![Keypair::new(), Keypair::new(), Keypair::new()],
+            tokens: HashMap::new(),
+            seats: Vec::new(),
+            builder_token,
+            server_id: digest::server_id(&Keccak256, SERVER_NAME, &SPKI).unwrap(),
+            logs: Vec::new(),
+            leaf: 0,
+        };
+        let keys: Vec<Address> = [&world.payer, &world.requester].into_iter().chain(&world.provers).map(Keypair::pubkey).collect();
+        for k in keys {
+            world.svm.airdrop(&k, 10_000_000_000).unwrap();
+            world.token_for(k, 100_000_000);
+        }
+        for i in 0..n_seats {
+            world.add_seat(i);
+        }
+        world
+    }
+
+    /// A DREGG account for `owner` holding `amount`, remembered as its.
+    fn token_for(&mut self, owner: Address, amount: u64) -> Address {
+        let a = Address::new_unique();
+        self.svm
+            .set_account(a, Account { lamports: 10_000_000, data: token_image(&owner, amount), owner: TOKEN_2022, executable: false, rent_epoch: 0 })
+            .unwrap();
+        self.tokens.insert(owner, a);
+        a
+    }
+
+    /// A seat with Jorts key `k`, created by a fresh owner.
+    fn add_seat(&mut self, k: usize) -> Address {
+        self.add_seat_expiring(k, SEAT_EXPIRY)
+    }
+
+    /// A seat with Jorts key `k` whose key expires at slot `expiry`, created by a fresh owner.
+    fn add_seat_expiring(&mut self, k: usize, expiry: u64) -> Address {
+        let owner = Keypair::new();
+        self.svm.airdrop(&owner.pubkey(), 10_000_000_000).unwrap();
+        let pk = key(k).public_key();
+        let created = st::created(&GENESIS, &pk, expiry, &LINK_KEY);
+        let digest = st::digest(&Keccak256, &owner.pubkey().to_bytes(), &created).unwrap();
+        let address = pda(&[account::SEAT_SEED, &digest]);
+        let record = pda(&[account::KEY_SEED, &pk[..20], &pk[20..]]);
+        let ixn = Instruction {
+            program_id: PROGRAM,
+            accounts: vec![AccountMeta::new(owner.pubkey(), true), wm(address), wm(record), rm(SYSTEM)],
+            data: [&[ix::CREATE_SEAT][..], &created].concat(),
+        };
+        self.send(&[ixn], &[&owner]).unwrap();
+        let token = self.token_for(owner.pubkey(), 0);
+        self.seats.push(SeatW { address, token });
+        address
+    }
+
+    fn send(&mut self, ixs: &[Instruction], signers: &[&Keypair]) -> Result<u64, Fail> {
+        let budget = solana_compute_budget_interface::ComputeBudgetInstruction::set_compute_unit_limit(1_400_000);
+        let all: Vec<Instruction> = std::iter::once(budget).chain(ixs.iter().cloned()).collect();
+        let mut keys: Vec<&Keypair> = vec![&self.payer];
+        keys.extend(signers.iter().copied().filter(|s| s.pubkey() != self.payer.pubkey()));
+        self.svm.expire_blockhash();
+        let tx = Transaction::new_signed_with_payer(&all, Some(&self.payer.pubkey()), &keys, self.svm.latest_blockhash());
+        match self.svm.send_transaction(tx) {
+            Ok(m) => {
+                self.logs = m.logs;
+                Ok(m.compute_units_consumed)
+            }
+            // A failed transaction's instruction index counts the compute-budget one: the
+            // program's instructions are from 1.
+            Err(e) => Err(Fail { err: e.err, logs: e.meta.logs }),
+        }
+    }
+
+    fn now(&self) -> (u64, i64) {
+        let c: solana_clock::Clock = self.svm.get_sysvar();
+        (c.slot, c.unix_timestamp)
+    }
+
+    fn warp(&mut self, slot: u64) {
+        self.svm.warp_to_slot(slot);
+    }
+
+    fn data(&self, a: &Address) -> Vec<u8> {
+        self.svm.get_account(a).map(|a| a.data).unwrap_or_default()
+    }
+
+    fn state(&self, req: &Address) -> u8 {
+        self.data(req)[rq::STATE]
+    }
+
+    fn balance(&self, a: &Address) -> u64 {
+        let d = self.data(a);
+        if d.is_empty() {
+            0
+        } else {
+            u64::from_le_bytes(d[64..72].try_into().unwrap())
+        }
+    }
+
+    fn token(&self, who: &Address) -> Address {
+        self.tokens[who]
+    }
+
+    fn seat(&self, i: usize) -> Address {
+        self.seats[i].address
+    }
+
+    fn terms(&self, nonce: u64) -> Terms {
+        Terms { nonce, mode: rq::MODE_POOL, check: 0, prover: [0; 32], seats: vec![self.seat(0)], queries: 1, text: REQUEST_TEXT }
+    }
+
+    /// `CreateRequest` of `t` by the world's requester, its seats the accounts after
+    /// `builder_token`.
+    fn create(&mut self, t: &Terms) -> Result<Address, Fail> {
+        let q = price_query().encode().repeat(t.queries);
+        let tpl = if t.mode == rq::MODE_POOL { template_of(t.text) } else { Vec::new() };
+        let c = ix::CreateRequest {
+            nonce: t.nonce,
+            prover_fee: if t.mode == rq::MODE_POOL { PROVER_FEE } else { 0 },
+            seat_fee: SEAT_FEE,
+            deadline_slot: self.now().0 + DEADLINE_IN,
+            mode: t.mode,
+            shape: rq::SHAPE_JOINT,
+            prover_pay: rq::PAY_ON_ANSWER,
+            check: t.check,
+            prover: t.prover,
+            spki_sha256: SPKI,
+            server_name: SERVER_NAME,
+            template: digest::template_digest(&Keccak256, &template_of(t.text)),
+            template_bytes: &tpl,
+            url: b"https://api.example.com/v1/price?symbol=DREGG",
+            query: &q[..],
+        };
+        let mut data = vec![0u8; c.len()];
+        c.encode(&mut data).unwrap();
+        let requester = self.requester.insecure_clone();
+        let req = request_address(&requester.pubkey(), t.nonce);
+        let mut accounts = vec![
+            AccountMeta::new(self.payer.pubkey(), true),
+            AccountMeta::new_readonly(requester.pubkey(), true),
+            wm(req),
+            wm(escrow_address(&req)),
+            wm(self.token(&requester.pubkey())),
+            rm(MINT),
+            rm(TOKEN_2022),
+            rm(SYSTEM),
+            rm(self.builder_token),
+        ];
+        accounts.extend(t.seats.iter().map(|s| rm(*s)));
+        self.send(&[Instruction { program_id: PROGRAM, accounts, data }], &[&requester])?;
+        Ok(req)
+    }
+
+    /// The session prover `p` runs for `req` with seat `seat` under `engine`: its statement (the
+    /// v2 context names `p` and `seat`) and the records `recs` makes under its secret.
+    fn session(&self, req: &Address, p: &Address, seat: &Address, engine: u8, tag: u8, recs: impl Fn(&[u8; 32]) -> Vec<Vec<u8>>) -> Session {
+        let sats = Keccak256.hashv(&[b"sats", &[tag], &req.to_bytes(), &p.to_bytes()]);
+        let pad = Keccak256.hashv(&[b"pad", &sats]);
+        let salt = Keccak256.hashv(&[b"salt", &sats]);
+        let token = Keccak256.hashv(&[b"token", &sats]);
+        let shared = Shared {
+            core: Core {
+                sid: [tag; 32],
+                context: context::context(&Keccak256, &PROGRAM.to_bytes(), &GENESIS, &req.to_bytes(), &p.to_bytes(), &seat.to_bytes()),
+                time_unix: self.now().1 as u64,
+                group: 0x0202,
+                suite: 0x1303,
+                server_id: self.server_id,
+                template: template(),
+                req_commit: [0x22; 32],
+                sats_commit: digest::sats_commitment(&Keccak256, &sats),
+                seat_keys: [0x44; 32],
+                share_root: [0x33; 32],
+            },
+            engine,
+            binding: 0,
+            split: 0,
+            seats: 1,
+            threshold: 1,
+            transcript_id: [0x11; 32],
+            release: Release::Deferred { pad_commit: digest::pad_commitment(&Keccak256, &pad, &salt) },
+        };
+        Session { sats, pad, salt, statement: Statement::Shared(shared).to_bytes().to_vec(), records: recs(&sats).concat(), token }
+    }
+
+    /// An honest session's: a small JSON answer in one record, with or without `close_notify`.
+    fn honest(&self, req: &Address, p: &Address, seat: &Address, tag: u8, close: bool) -> Session {
+        self.session(req, p, seat, ENGINE_AUTHENTICATED, tag, |s| records(s, &http("{\"data\":{\"price\":42}}"), 1 << 14, close))
+    }
+
+    /// What a seat signs for `s` of `req` as it stands now (its instance), served by `seat`: the
+    /// records `s` commits, and a commit-by slot [`COMMIT_WINDOW`] ahead, at most the deadline.
+    fn endorsement(&self, req: &Address, seat: &Address, s: &Session) -> Endorsement {
+        let d = self.data(req);
+        let at = |o: usize| u64::from_le_bytes(d[o..o + 8].try_into().unwrap());
+        Endorsement {
+            program_id: PROGRAM.to_bytes(),
+            request: req.to_bytes(),
+            instance: at(rq::CREATED_SLOT),
+            seat: seat.to_bytes(),
+            statement_digest: s.digest(),
+            resp_commit: s.resp_commit(),
+            lock: s.lock(),
+            commit_by: (self.now().0 + COMMIT_WINDOW).min(at(rq::DEADLINE_SLOT)),
+        }
+    }
+
+    /// `e` signed with Jorts key `k` on the next unused leaf, as the buffer carries it; and the leaf.
+    fn sign(&mut self, k: usize, e: &Endorsement) -> (Vec<u8>, u32) {
+        let leaf = self.leaf;
+        self.leaf += 1;
+        let sig = key(k).sign(leaf, &e.digest(&Keccak256), &[leaf as u8; 20]).unwrap();
+        (e.in_buffer(&sig).to_vec(), leaf)
+    }
+
+    /// Seat `i`'s honest endorsement of `s` for `req`.
+    fn endorse(&mut self, i: usize, req: &Address, s: &Session) -> Vec<u8> {
+        let e = self.endorsement(req, &self.seat(i), s);
+        self.sign(i, &e).0
+    }
+
+    /// `p` makes its buffer for `req` (a transfer of its rent and `AllocateWithSeed`) and writes
+    /// `endorsement` and `records` into it, a few hundred bytes a transaction.
+    fn upload(&mut self, p: &Keypair, req: &Address, endorsement: &[u8], records: &[u8]) -> Result<Address, Fail> {
+        let buffer = buffer_address(&p.pubkey(), req);
+        let len = rq::BUFFER_RECORDS + records.len();
+        let rent = self.svm.minimum_balance_for_rent_exemption(len);
+        let seed = rq::buffer_seed(&req.to_bytes());
+        let fund = Instruction {
+            program_id: SYSTEM,
+            accounts: vec![AccountMeta::new(p.pubkey(), true), wm(buffer)],
+            data: [&2u32.to_le_bytes()[..], &rent.to_le_bytes()].concat(),
+        };
+        let alloc = Instruction {
+            program_id: SYSTEM,
+            accounts: vec![wm(buffer), AccountMeta::new_readonly(p.pubkey(), true)],
+            data: [
+                &9u32.to_le_bytes()[..],
+                p.pubkey().as_ref(),
+                &(seed.len() as u64).to_le_bytes(),
+                &seed,
+                &(len as u64).to_le_bytes(),
+                PROGRAM.as_ref(),
+            ]
+            .concat(),
+        };
+        self.send(&[fund, alloc], &[p])?;
+        let body = [endorsement, records].concat();
+        for (i, chunk) in body.chunks(800).enumerate() {
+            self.write(p, req, (i * 800) as u32, chunk)?;
+        }
+        Ok(buffer)
+    }
+
+    fn write(&mut self, p: &Keypair, req: &Address, offset: u32, bytes: &[u8]) -> Result<u64, Fail> {
+        let mut data = vec![0u8; 5 + bytes.len()];
+        ix::write(&mut data, offset, bytes).unwrap();
+        let accounts = vec![AccountMeta::new_readonly(p.pubkey(), true), rm(*req), wm(buffer_address(&p.pubkey(), req))];
+        self.send(&[Instruction { program_id: PROGRAM, accounts, data }], &[p])
+    }
+
+    /// `Commit` of `s` by `p` with seat account `seat`; with the bond's accounts if `bonded`.
+    fn commit_ix(&self, p: &Address, req: &Address, seat: &Address, s: &Session, bonded: bool) -> Instruction {
+        let mut data = vec![0u8; ix::COMMIT_LEN];
+        ix::commit(&mut data, &s.statement, &s.pad, &s.salt, &s.resp_commit()).unwrap();
+        let mut accounts = vec![AccountMeta::new_readonly(*p, true), wm(*req), wm(*seat), wm(buffer_address(p, req))];
+        if bonded {
+            accounts.extend([wm(self.token(p)), wm(escrow_address(req)), rm(MINT), rm(TOKEN_2022)]);
+        }
+        Instruction { program_id: PROGRAM, accounts, data }
+    }
+
+    fn commit(&mut self, p: &Keypair, req: &Address, seat: &Address, s: &Session, bonded: bool) -> Result<u64, Fail> {
+        let ixn = self.commit_ix(&p.pubkey(), req, seat, s, bonded);
+        self.send(&[ixn], &[p])
+    }
+
+    /// `p`'s whole commitment of `s`, endorsed honestly by seat `i`: upload, then `Commit`.
+    fn serve(&mut self, i: usize, p: &Keypair, req: &Address, s: &Session, bonded: bool) -> Result<u64, Fail> {
+        let e = self.endorse(i, req, s);
+        self.upload(p, req, &e, &s.records)?;
+        let seat = self.seat(i);
+        self.commit(p, req, &seat, s, bonded)
+    }
+
+    /// `p` writes `endorsement` and `records` over its buffer for `req` again.
+    fn rewrite(&mut self, p: &Keypair, req: &Address, endorsement: &[u8], records: &[u8]) {
+        let body = [endorsement, records].concat();
+        for (i, chunk) in body.chunks(800).enumerate() {
+            self.write(p, req, (i * 800) as u32, chunk).unwrap();
+        }
+    }
+
+    fn release_ix(&self, req: &Address, seat: &Address, masked: &[u8; 32], token: &[u8; 32]) -> Instruction {
+        let accounts = vec![AccountMeta::new_readonly(self.payer.pubkey(), true), wm(*req), rm(*seat)];
+        Instruction { program_id: PROGRAM, accounts, data: ix::release(masked, token).to_vec() }
+    }
+
+    fn release(&mut self, req: &Address, seat: &Address, masked: &[u8; 32], token: &[u8; 32]) -> Result<u64, Fail> {
+        let ixn = self.release_ix(req, seat, masked, token);
+        self.send(&[ixn], &[])
+    }
+
+    fn open_ix(&self, req: &Address, budget: u32) -> Instruction {
+        let buffer = Address::new_from_array(self.data(req)[rq::BUFFER..rq::BUFFER + 32].try_into().unwrap());
+        let accounts = vec![AccountMeta::new_readonly(self.payer.pubkey(), true), wm(*req), rm(buffer)];
+        Instruction { program_id: PROGRAM, accounts, data: ix::open(budget).to_vec() }
+    }
+
+    /// Anyone opens `req` to its conclusion.
+    fn open(&mut self, req: &Address) {
+        for _ in 0..64 {
+            if self.state(req) != rq::RELEASED {
+                return;
+            }
+            let ixn = self.open_ix(req, ix::open_budget(1));
+            self.send(&[ixn], &[]).unwrap();
+        }
+        panic!("open did not conclude");
+    }
+
+    /// `Settle` of `req`, naming `seat` and paying a prover at `prover`'s account.
+    fn settle(&mut self, req: &Address, seat: &Address, prover: &Address) -> Result<u64, Fail> {
+        let owner_token = self.seats.iter().find(|s| s.address == *seat).map_or(self.seats[0].token, |s| s.token);
+        let accounts = vec![
+            wm(*req),
+            wm(escrow_address(req)),
+            rm(*seat),
+            wm(self.token(prover)),
+            wm(self.token(&self.requester.pubkey())),
+            wm(owner_token),
+            rm(MINT),
+            rm(TOKEN_2022),
+            wm(self.builder_token),
+        ];
+        self.send(&[Instruction { program_id: PROGRAM, accounts, data: vec![ix::SETTLE] }], &[])
+    }
+
+    /// `CloseBuffer` of `submitter`'s buffer for `req`, the submitter signing if `by` is it.
+    fn close_buffer(&mut self, req: &Address, submitter: &Address, by: Option<&Keypair>) -> Result<u64, Fail> {
+        let accounts = vec![wm(*req), wm(buffer_address(submitter, req)), AccountMeta::new(*submitter, by.is_some())];
+        let signers: Vec<&Keypair> = by.into_iter().collect();
+        self.send(&[Instruction { program_id: PROGRAM, accounts, data: vec![ix::CLOSE_BUFFER] }], &signers)
+    }
+
+    /// `CloseRequest` of settled `req` by its requester.
+    fn close_request(&mut self, req: &Address) -> Result<u64, Fail> {
+        let requester = self.requester.insecure_clone();
+        let accounts = vec![
+            AccountMeta::new_readonly(requester.pubkey(), true),
+            wm(*req),
+            wm(escrow_address(req)),
+            wm(self.token(&requester.pubkey())),
+            rm(MINT),
+            rm(TOKEN_2022),
+            wm(self.payer.pubkey()),
+        ];
+        self.send(&[Instruction { program_id: PROGRAM, accounts, data: vec![ix::CLOSE_REQUEST] }], &[&requester])
+    }
+
+    /// The `u64` at `at` in `req`'s account.
+    fn slot_at(&self, req: &Address, at: usize) -> u64 {
+        u64::from_le_bytes(self.data(req)[at..at + 8].try_into().unwrap())
+    }
+
+    /// Past the release window of committed `req`.
+    fn past_release_end(&mut self, req: &Address) {
+        let d = self.data(req);
+        let at = |o: usize| u64::from_le_bytes(d[o..o + 8].try_into().unwrap());
+        self.warp(rq::release_end(at(rq::COMMIT_BY)) + 1);
+    }
+
+    /// Whether seat `seat`'s account has `leaf` marked taken.
+    fn leaf_taken(&self, seat: &Address, leaf: u32) -> bool {
+        self.data(seat)[st::LEAVES + leaf as usize / 8] & (1 << (leaf % 8)) != 0
+    }
+
+    /// The balances settlement moves: `prover`'s, the requester's, each seat owner's, the
+    /// builders', and `req`'s escrow.
+    fn books(&self, req: &Address, prover: &Address) -> Vec<u64> {
+        let mut b = vec![self.balance(&self.token(prover)), self.balance(&self.token(&self.requester.pubkey()))];
+        b.extend(self.seats.iter().map(|s| self.balance(&s.token)));
+        b.push(self.balance(&self.builder_token));
+        b.push(self.balance(&escrow_address(req)));
+        b
+    }
+
+    /// Settle `req` and return what `prover`, the requester, each seat's owner and the builders
+    /// were paid; the escrow ends empty and every unit it held is paid out.
+    fn settle_books(&mut self, req: &Address, seat: &Address, prover: &Address) -> Vec<u64> {
+        let before = self.books(req, prover);
+        self.settle(req, seat, prover).unwrap();
+        let after = self.books(req, prover);
+        let n = before.len();
+        assert_eq!(after[n - 1], 0, "the escrow paid out");
+        let paid: Vec<u64> = (0..n - 1).map(|i| after[i] - before[i]).collect();
+        assert_eq!(paid.iter().sum::<u64>(), before[n - 1], "the payments are what the escrow held");
+        paid
+    }
+}
+
+fn result_code(d: &[u8]) -> u32 {
+    u32::from_le_bytes(d[rq::RESULT_CODE..rq::RESULT_CODE + 4].try_into().unwrap())
+}
+
+/// The events of `logs` (`sol_log_data`), each its parts decoded and joined.
+fn events(logs: &[String]) -> Vec<Vec<u8>> {
+    let b64 = base64::engine::general_purpose::STANDARD;
+    logs.iter().filter_map(|l| l.strip_prefix("Program data: ")).map(|l| l.split(' ').flat_map(|p| b64.decode(p).unwrap()).collect()).collect()
+}
+
+const SILENT: &[u8] = b"pqtlsn/silent";
+
+// ---------------------------------------------------------------------------------------------
+// P6: a fabricated commit.
+
+/// P6: a `Commit` the serving seat did not endorse is refused and moves nothing: no endorsement,
+/// one by another key, and a valid endorsement of another statement, request, submitter or seat.
+/// The request stays open, no leaf is taken, the bond stays with the prover, the buffer's head
+/// stays zero; the honest commitment then lands in the same world.
+#[test]
+fn p6_a_commit_the_seat_did_not_endorse_is_refused_and_moves_nothing() {
+    let mut w = World::new(2);
+    let (a, b) = (w.seat(0), w.seat(1));
+    let p = w.provers[0].insecure_clone();
+    let q = w.provers[1].insecure_clone();
+    let req = w.create(&Terms { check: CHECKED, seats: vec![a, b], ..w.terms(1) }).unwrap();
+    let other = w.create(&Terms { check: CHECKED, ..w.terms(2) }).unwrap();
+    let s = w.honest(&req, &p.pubkey(), &a, 1, true);
+    let first_leaf = w.leaf;
+    // (what, the endorsement's bytes in the buffer, the refusal)
+    // No endorsement at all: its commit-by slot reads as 0, LATE before anything else.
+    let mut cases: Vec<(&str, Vec<u8>, u32)> = vec![("no endorsement", vec![0u8; release::ENDORSEMENT_LEN], err::LATE)];
+    let e = w.endorsement(&req, &a, &s);
+    cases.push(("a lock and commit-by slot with no signature", e.in_buffer(&[0u8; pqtlsn_sol_wire::jorts::SIG_LEN]).to_vec(), err::SIGNATURE));
+    cases.push(("signed by a key no listed seat holds", w.sign(2, &e).0, err::SIGNATURE));
+    cases.push(("signed by the other listed seat's key", w.sign(1, &e).0, err::SIGNATURE));
+    let s2 = w.honest(&req, &p.pubkey(), &a, 2, true);
+    cases.push(("an endorsement of another statement", w.sign(0, &w.endorsement(&req, &a, &s2)).0, err::SIGNATURE));
+    cases.push(("an endorsement for another request", w.sign(0, &w.endorsement(&other, &a, &s)).0, err::SIGNATURE));
+    cases.push(("an endorsement naming the other seat", w.sign(0, &w.endorsement(&req, &b, &s)).0, err::SIGNATURE));
+    // The seat's signature beside a lock the prover chose (one whose token it knows).
+    let mut swapped = w.sign(0, &e).0;
+    swapped[..32].copy_from_slice(&release::lock(&Keccak256, &[9; 32]));
+    cases.push(("the seat's signature with another release lock", swapped, err::SIGNATURE));
+    w.upload(&p, &req, &cases[0].1, &s.records).unwrap();
+    let tokens = w.balance(&w.token(&p.pubkey()));
+    for (what, endorsement, want) in &cases {
+        w.write(&p, &req, 0, endorsement).unwrap();
+        let r = w.commit(&p, &req, &a, &s, true);
+        assert!(r.is_err(), "{what}: committed");
+        assert_eq!(code(r), *want, "{what}");
+        assert_eq!(w.state(&req), rq::OPEN, "{what}");
+        assert_eq!(w.data(&buffer_address(&p.pubkey(), &req))[..32], [0; 32], "{what}: the buffer is not taken");
+        assert_eq!(w.balance(&w.token(&p.pubkey())), tokens, "{what}: no bond moved");
+    }
+    for leaf in first_leaf..w.leaf {
+        assert!(!w.leaf_taken(&a, leaf) && !w.leaf_taken(&b, leaf), "leaf {leaf} untaken");
+    }
+    // A valid endorsement of `s` for prover `p`, presented by another submitter `q` with `p`'s
+    // statement: the statement's context names `p`.
+    let good = w.endorse(0, &req, &s);
+    w.upload(&q, &req, &good, &s.records).unwrap();
+    assert_eq!(code(w.commit(&q, &req, &a, &s, true)), err::STATEMENT, "another submitter's statement");
+    // The same statement and endorsement, from its own submitter: committed.
+    w.write(&p, &req, 0, &good).unwrap();
+    w.commit(&p, &req, &a, &s, true).unwrap();
+    let d = w.data(&req);
+    assert_eq!(d[rq::STATE], rq::COMMITTED);
+    assert_eq!(w.balance(&w.token(&p.pubkey())), tokens - BOND, "the bond is posted with the commitment");
+    assert!(w.leaf_taken(&a, w.leaf - 1), "the endorsement's leaf is taken");
+    assert_eq!(d[rq::SEAT..rq::SEAT + 32], a.to_bytes());
+    assert_eq!(d[rq::RELEASE_LOCK..rq::RELEASE_LOCK + 32], s.lock());
+}
+
+// ---------------------------------------------------------------------------------------------
+// P8 and the race: nothing reserves a request.
+
+/// P8: a sitter that makes and fills a buffer for a request, and one whose `Commit` fails, holds
+/// nothing: another prover's `Commit` lands in the next transaction. Nobody but the sitter can
+/// undo its upload while the request is open; once the request is committed anyone closes it.
+#[test]
+fn p8_a_sitter_holds_nothing_the_next_commit_lands() {
+    let mut w = World::new(1);
+    let a = w.seat(0);
+    let (sitter, p) = (w.provers[0].insecure_clone(), w.provers[1].insecure_clone());
+    let req = w.create(&w.terms(10)).unwrap();
+    // The sitter uploads a whole endorsed session and sends a `Commit` whose `R` is not its
+    // buffer's.
+    let s = w.honest(&req, &sitter.pubkey(), &a, 10, true);
+    let e = w.endorse(0, &req, &s);
+    w.upload(&sitter, &req, &e, &s.records).unwrap();
+    let wrong = Session { records: [&s.records[..], b"x"].concat(), ..s.clone() };
+    assert_eq!(code(w.commit(&sitter, &req, &a, &wrong, false)), err::RESPONSE);
+    assert_eq!(w.state(&req), rq::OPEN);
+    // A stranger cannot close the sitter's upload while the request is open (nor the sitter's
+    // honest neighbour anyone's).
+    let e = w.close_buffer(&req, &sitter.pubkey(), None).unwrap_err();
+    assert_eq!(e.instruction(), Some(&InstructionError::MissingRequiredSignature));
+    let t = w.honest(&req, &p.pubkey(), &a, 11, true);
+    w.serve(0, &p, &req, &t, false).unwrap();
+    let d = w.data(&req);
+    assert_eq!((d[rq::STATE], &d[rq::SUBMITTER..rq::SUBMITTER + 32]), (rq::COMMITTED, &p.pubkey().to_bytes()[..]));
+    // The sitter's buffer is an orphan now: anyone closes it, its rent to the sitter.
+    let lamports = w.svm.get_balance(&sitter.pubkey()).unwrap();
+    let rent = w.svm.get_balance(&buffer_address(&sitter.pubkey(), &req)).unwrap();
+    w.close_buffer(&req, &sitter.pubkey(), None).unwrap();
+    assert_eq!(w.svm.get_balance(&sitter.pubkey()).unwrap(), lamports + rent);
+}
+
+/// The race: two provers hold valid endorsed sessions. The first `Commit` lands; the second fails
+/// with WRONG_STATE, its bond and its endorsement's leaf unmoved, and its buffer closes at once.
+#[test]
+fn race_the_second_commit_fails_and_moves_nothing() {
+    let mut w = World::new(1);
+    let a = w.seat(0);
+    let (p, q) = (w.provers[0].insecure_clone(), w.provers[1].insecure_clone());
+    let req = w.create(&Terms { check: CHECKED_CLOSE, ..w.terms(20) }).unwrap();
+    let s = w.honest(&req, &p.pubkey(), &a, 20, true);
+    let t = w.honest(&req, &q.pubkey(), &a, 21, true);
+    let es = w.endorse(0, &req, &s);
+    let (et, t_leaf) = {
+        let e = w.endorsement(&req, &a, &t);
+        w.sign(0, &e)
+    };
+    w.upload(&p, &req, &es, &s.records).unwrap();
+    w.upload(&q, &req, &et, &t.records).unwrap();
+    let (pt, qt) = (w.balance(&w.token(&p.pubkey())), w.balance(&w.token(&q.pubkey())));
+    w.commit(&p, &req, &a, &s, true).unwrap();
+    assert_eq!(code(w.commit(&q, &req, &a, &t, true)), err::WRONG_STATE);
+    assert_eq!(w.balance(&w.token(&p.pubkey())), pt - BOND);
+    assert_eq!(w.balance(&w.token(&q.pubkey())), qt, "the loser's bond did not move");
+    assert!(!w.leaf_taken(&a, t_leaf), "the loser's endorsement's leaf is not taken");
+    assert_eq!(w.balance(&escrow_address(&req)), ESCROWED + BOND);
+    let lamports = w.svm.get_balance(&q.pubkey()).unwrap();
+    let rent = w.svm.get_balance(&buffer_address(&q.pubkey(), &req)).unwrap();
+    w.close_buffer(&req, &q.pubkey(), None).unwrap();
+    assert_eq!(w.svm.get_balance(&q.pubkey()).unwrap(), lamports + rent, "the loser's rent back at once");
+    // The winner's buffer waits for settlement.
+    assert_eq!(code(w.close_buffer(&req, &p.pubkey(), None)), err::WRONG_STATE);
+}
+
+// ---------------------------------------------------------------------------------------------
+// The bond, and P1-P4 under the check.
+
+/// The bond is taken at `Commit` of a checked pool request, not before and not without its
+/// accounts, and returned on every outcome but FAULTED (here: FULFILLED, NO_ANSWER, and expiry
+/// with no release). A self-proving request and an unchecked one post none.
+#[test]
+fn the_bond_is_posted_at_commit_and_returned_unless_faulted() {
+    let mut w = World::new(1);
+    let a = w.seat(0);
+    let p = w.provers[0].insecure_clone();
+    let pk = p.pubkey();
+    let start = w.balance(&w.token(&pk));
+    let req = w.create(&Terms { check: CHECKED, ..w.terms(30) }).unwrap();
+    assert_eq!(w.balance(&w.token(&pk)), start, "creation takes no bond");
+    let s = w.honest(&req, &pk, &a, 30, true);
+    let e = w.endorse(0, &req, &s);
+    w.upload(&p, &req, &e, &s.records).unwrap();
+    let f = w.commit(&p, &req, &a, &s, false).unwrap_err();
+    // The program's `NotEnoughAccountKeys`, as the runtime reports it.
+    #[allow(deprecated)]
+    let missing = InstructionError::NotEnoughAccountKeys;
+    assert_eq!(f.instruction(), Some(&missing), "a bonded request needs the bond's accounts");
+    assert_eq!(w.state(&req), rq::OPEN);
+    w.commit(&p, &req, &a, &s, true).unwrap();
+    assert_eq!(start - w.balance(&w.token(&pk)), BOND);
+    w.release(&req, &a, &s.masked(), &s.token).unwrap();
+    w.open(&req);
+    assert_eq!(w.state(&req), rq::FULFILLED);
+    let paid = w.settle_books(&req, &a, &pk);
+    assert_eq!(paid, [PROVER_FEE + BOND, 0, SEAT_FEE, BUILDER_ON_PROVER + BUILDER_ON_SEAT]);
+
+    // Truncated without `close_notify` required: NO_ANSWER, the bond back.
+    let req = w.create(&Terms { check: CHECKED, ..w.terms(31) }).unwrap();
+    let s = w.session(&req, &pk, &a, ENGINE_AUTHENTICATED, 31, |s| {
+        let mut r = records(s, &http(&body_of(600)), 200, false);
+        r.pop();
+        r
+    });
+    w.serve(0, &p, &req, &s, true).unwrap();
+    w.release(&req, &a, &s.masked(), &s.token).unwrap();
+    w.open(&req);
+    assert_eq!(w.state(&req), rq::NO_ANSWER);
+    assert_eq!(w.settle_books(&req, &a, &pk), [BOND, PROVER_FEE + BUILDER_ON_PROVER, SEAT_FEE, BUILDER_ON_SEAT]);
+
+    // Committed and never released: the bond back with every fee to the requester.
+    let req = w.create(&Terms { check: CHECKED, ..w.terms(32) }).unwrap();
+    let s = w.honest(&req, &pk, &a, 32, true);
+    w.serve(0, &p, &req, &s, true).unwrap();
+    w.past_release_end(&req);
+    assert_eq!(w.settle_books(&req, &a, &pk), [BOND, ESCROWED, 0, 0]);
+
+    // Unchecked, and self-proving: no bond, and a `Commit` needs no token accounts.
+    let start = w.balance(&w.token(&pk));
+    let req = w.create(&w.terms(33)).unwrap();
+    let s = w.honest(&req, &pk, &a, 33, true);
+    w.serve(0, &p, &req, &s, false).unwrap();
+    assert_eq!(w.balance(&w.token(&pk)), start);
+    let me = w.requester.insecure_clone();
+    let req = w.create(&Terms { mode: rq::MODE_SELF, check: CHECKED, ..w.terms(34) }).unwrap();
+    let s = w.honest(&req, &me.pubkey(), &a, 34, true);
+    let before = w.balance(&w.token(&me.pubkey()));
+    w.serve(0, &me, &req, &s, false).unwrap();
+    assert_eq!(w.balance(&w.token(&me.pubkey())), before);
+}
+
+/// P1-P4 under the check: a committed record the prover's commit rule refuses is FAULTED (the
+/// bond, posted at `Commit`, to the requester, the seat paid); a truncation is FAULTED under
+/// `tags+close` and NO_ANSWER under `tags`, the bond back.
+#[test]
+fn p1_to_p4_under_the_check_fault_the_submitter_and_its_bond() {
+    use pqtlsn_wire::check::{BAD_TAG, NO_CLOSE};
+    let mut w = World::new(1);
+    let a = w.seat(0);
+    let p = w.provers[0].insecure_clone();
+    let pk = p.pubkey();
+    let response = http(&body_of(600));
+    type Records = fn(&[u8; 32], &[u8]) -> Vec<Vec<u8>>;
+    let cases: [(&str, u8, Records, u8, u32); 6] = [
+        (
+            "P1: a corrupted record",
+            CHECKED,
+            |s, resp| {
+                let mut r = records(s, resp, 200, true);
+                r[1][10] ^= 1;
+                r
+            },
+            rq::FAULTED,
+            1 << 8 | BAD_TAG,
+        ),
+        (
+            "P4: a record sealed under another secret",
+            CHECKED_CLOSE,
+            |s, resp| {
+                let mut r = records(s, resp, 200, true);
+                r[2] = seal(&[0xee; 32], 2, &resp[400..600], 23);
+                r
+            },
+            rq::FAULTED,
+            2 << 8 | BAD_TAG,
+        ),
+        (
+            "P2: a prefix cut inside the message, tags+close",
+            CHECKED_CLOSE,
+            |s, resp| {
+                let mut r = records(s, resp, 200, false);
+                r.truncate(2);
+                r
+            },
+            rq::FAULTED,
+            1 << 8 | NO_CLOSE,
+        ),
+        (
+            "P2: a prefix cut inside the message, tags",
+            CHECKED,
+            |s, resp| {
+                let mut r = records(s, resp, 200, false);
+                r.truncate(2);
+                r
+            },
+            rq::NO_ANSWER,
+            0x100 | 7,
+        ),
+        (
+            "P3: the whole message without close_notify, tags+close",
+            CHECKED_CLOSE,
+            |s, resp| records(s, resp, 200, false),
+            rq::FAULTED,
+            3 << 8 | NO_CLOSE,
+        ),
+        ("honest, through close_notify", CHECKED_CLOSE, |s, resp| records(s, resp, 200, true), rq::FULFILLED, 0),
+    ];
+    for (i, (what, check, recs, state, want_code)) in cases.into_iter().enumerate() {
+        let req = w.create(&Terms { check, ..w.terms(40 + i as u64) }).unwrap();
+        let resp = response.clone();
+        let s = w.session(&req, &pk, &a, ENGINE_AUTHENTICATED, 40 + i as u8, move |s| recs(s, &resp));
+        w.serve(0, &p, &req, &s, true).unwrap();
+        w.release(&req, &a, &s.masked(), &s.token).unwrap();
+        w.open(&req);
+        let d = w.data(&req);
+        assert_eq!((d[rq::STATE], result_code(&d)), (state, want_code), "{what}");
+        let paid = w.settle_books(&req, &a, &pk);
+        let want = match state {
+            rq::FULFILLED => [PROVER_FEE + BOND, 0, SEAT_FEE, BUILDER_ON_PROVER + BUILDER_ON_SEAT],
+            rq::FAULTED => [0, PROVER_FEE + BUILDER_ON_PROVER + BOND, SEAT_FEE, BUILDER_ON_SEAT],
+            _ => [BOND, PROVER_FEE + BUILDER_ON_PROVER, SEAT_FEE, BUILDER_ON_SEAT],
+        };
+        assert_eq!(paid, want, "{what}");
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// S1, S2: the seat after its endorsement.
+
+/// S1: committed, no release by the release end. Under the authenticated engine the silence is
+/// the serving seat's: EXPIRED_SEAT_SILENT and the `pqtlsn/silent` event naming the request and
+/// that seat (the second of two listed). Under the asymmetric engine nobody is named:
+/// EXPIRED_UNRELEASED, no event. Both return every fee to the requester.
+#[test]
+fn s1_silence_after_the_endorsement_is_the_seats_only_under_the_authenticated_engine() {
+    let mut w = World::new(2);
+    let (a, b) = (w.seat(0), w.seat(1));
+    let p = w.provers[0].insecure_clone();
+    let pk = p.pubkey();
+    for (nonce, engine, want, logged) in
+        [(50, ENGINE_AUTHENTICATED, rq::EXPIRED_SEAT_SILENT, true), (51, ENGINE_ASYMMETRIC, rq::EXPIRED_UNRELEASED, false)]
+    {
+        let req = w.create(&Terms { seats: vec![a, b], ..w.terms(nonce) }).unwrap();
+        let s = w.session(&req, &pk, &b, engine, nonce as u8, |s| records(s, &http("{\"data\":{\"price\":1}}"), 1 << 14, true));
+        w.serve(1, &p, &req, &s, false).unwrap();
+        assert_eq!(code(w.settle(&req, &b, &pk)), 13, "TOO_EARLY within the release window");
+        w.past_release_end(&req);
+        assert_eq!(code(w.release(&req, &b, &s.masked(), &s.token)), 2, "a release after its window");
+        let paid = w.settle_books(&req, &b, &pk);
+        let d = w.data(&req);
+        assert_eq!((d[rq::STATE], result_code(&d)), (rq::EXPIRED, want));
+        assert_eq!(paid, [0, ESCROWED, 0, 0, 0]);
+        let silent: Vec<Vec<u8>> = events(&w.logs).into_iter().filter(|e| e.starts_with(SILENT)).collect();
+        if logged {
+            assert_eq!(silent, [[SILENT, req.as_ref(), b.as_ref()].concat()], "the serving seat is logged");
+        } else {
+            assert!(silent.is_empty(), "nobody is logged under the asymmetric engine");
+        }
+    }
+}
+
+/// S2: a release with a token that does not open the lock (LOCK), or a masked secret that does
+/// not open the statement's secret (SATS), lands nothing; the seat's own release then lands.
+#[test]
+fn s2_a_release_that_does_not_open_lands_nothing() {
+    let mut w = World::new(1);
+    let a = w.seat(0);
+    let p = w.provers[0].insecure_clone();
+    let req = w.create(&w.terms(60)).unwrap();
+    let s = w.honest(&req, &p.pubkey(), &a, 60, true);
+    w.serve(0, &p, &req, &s, false).unwrap();
+    let mut wrong_token = s.token;
+    wrong_token[0] ^= 1;
+    assert_eq!(code(w.release(&req, &a, &s.masked(), &wrong_token)), err::LOCK);
+    let mut garbage = s.masked();
+    garbage[31] ^= 1;
+    assert_eq!(code(w.release(&req, &a, &garbage, &s.token)), err::SATS);
+    // `masked` alone is not enough: a prover that learned the secret has no token.
+    assert_eq!(code(w.release(&req, &a, &s.masked(), &[0; 32])), err::LOCK);
+    assert_eq!(w.state(&req), rq::COMMITTED);
+    w.release(&req, &a, &s.masked(), &s.token).unwrap();
+    assert_eq!(w.state(&req), rq::RELEASED);
+    assert_eq!(code(w.release(&req, &a, &s.masked(), &s.token)), err::WRONG_STATE, "once");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Any-of seats.
+
+/// A request listing seats [A, B] with A silent is committed with B's endorsement, released by B,
+/// answered as B's, and B's owner is paid. A seat the request does not list is refused; so is A's
+/// endorsement presented with B's account, a statement naming A committed with B, and a release by
+/// the listed seat that did not serve.
+#[test]
+fn any_of_seats_the_serving_seat_is_bound_three_ways() {
+    let mut w = World::new(3);
+    let (a, b, c) = (w.seat(0), w.seat(1), w.seat(2));
+    let p = w.provers[0].insecure_clone();
+    let pk = p.pubkey();
+    let req = w.create(&Terms { seats: vec![a, b], ..w.terms(70) }).unwrap();
+    assert_eq!(rq::seats(&w.data(&req)), Some(&[a.to_bytes(), b.to_bytes()][..]));
+    assert_eq!(w.data(&req)[rq::SEAT..rq::SEAT + 32], [0; 32], "no serving seat before the commitment");
+
+    // A seat that is not listed: its own endorsement of a statement naming it.
+    let sc = w.honest(&req, &pk, &c, 70, true);
+    let ec = w.endorse(2, &req, &sc);
+    w.upload(&p, &req, &ec, &sc.records).unwrap();
+    assert_eq!(code(w.commit(&p, &req, &c, &sc, false)), err::SEATS);
+    // A statement naming A, endorsed by A, presented with B's account.
+    let sa = w.honest(&req, &pk, &a, 71, true);
+    let ea = w.endorse(0, &req, &sa);
+    w.write(&p, &req, 0, &ea).unwrap();
+    assert_eq!(code(w.commit(&p, &req, &b, &sa, false)), err::STATEMENT, "the context names A");
+    // A statement naming B, endorsed by A's key (as if for B), presented with B's account.
+    let sb = w.honest(&req, &pk, &b, 72, true);
+    let (forged, _) = w.sign(0, &w.endorsement(&req, &b, &sb));
+    w.rewrite(&p, &req, &forged, &sb.records);
+    assert_eq!(code(w.commit(&p, &req, &b, &sb, false)), err::SIGNATURE, "A's key does not sign for B");
+    // B serves.
+    let eb = w.endorse(1, &req, &sb);
+    w.write(&p, &req, 0, &eb).unwrap();
+    w.commit(&p, &req, &b, &sb, false).unwrap();
+    assert_eq!(w.data(&req)[rq::SEAT..rq::SEAT + 32], b.to_bytes());
+    // A cannot release B's commitment, not even with B's token.
+    let f = w.release(&req, &a, &sb.masked(), &sb.token).unwrap_err();
+    assert_eq!(f.instruction(), Some(&InstructionError::InvalidAccountData));
+    w.release(&req, &b, &sb.masked(), &sb.token).unwrap();
+    w.open(&req);
+    let d = w.data(&req);
+    assert_eq!(d[rq::STATE], rq::FULFILLED);
+    assert_eq!(account::answer(&d).unwrap().seat, b.to_bytes(), "the answer is B's");
+    // Settled to B's owner, A's owner nothing; naming A at settlement is refused.
+    let f = w.settle(&req, &a, &pk).unwrap_err();
+    assert_eq!(f.instruction(), Some(&InstructionError::InvalidAccountData));
+    let paid = w.settle_books(&req, &b, &pk);
+    assert_eq!(paid, [PROVER_FEE, 0, 0, SEAT_FEE, 0, BUILDER_ON_PROVER + BUILDER_ON_SEAT]);
+}
+
+/// `CreateRequest` lists 1 to 4 live seats, no two the same.
+#[test]
+fn a_request_lists_one_to_four_distinct_live_seats() {
+    let mut w = World::new(3);
+    let s: Vec<Address> = (0..3).map(|i| w.seat(i)).collect();
+    let fourth = w.add_seat(3);
+    assert_eq!(code(w.create(&Terms { seats: vec![], ..w.terms(80) })), err::SEATS, "none");
+    assert_eq!(code(w.create(&Terms { seats: vec![s[0], s[1], s[0]], ..w.terms(80) })), err::SEATS, "a seat twice");
+    let five = vec![s[0], s[1], s[2], fourth, Address::new_unique()];
+    assert_eq!(code(w.create(&Terms { seats: five, ..w.terms(80) })), err::SEATS, "five");
+    let f = w.create(&Terms { seats: vec![s[0], Address::new_unique()], ..w.terms(80) }).unwrap_err();
+    assert_eq!(f.instruction(), Some(&InstructionError::InvalidAccountData), "an account that is not a seat");
+    let req = w.create(&Terms { seats: vec![s[0], s[1], s[2], fourth], ..w.terms(80) }).unwrap();
+    assert_eq!(rq::seats(&w.data(&req)).map(<[_]>::len), Some(4));
+}
+
+/// sol-pqtlsn asks no HEAD request: its response has no body, and every query reads one. A pool
+/// request whose template bytes are one is refused at `CreateRequest`; the same request as a GET
+/// is created.
+#[test]
+fn a_head_request_is_refused_at_create() {
+    const HEAD: &[u8] = b"HEAD /v1/price?symbol=DREGG HTTP/1.1\r\nHost: api.example.com\r\nConnection: close\r\n\r\n";
+    let mut w = World::new(1);
+    assert_eq!(code(w.create(&Terms { text: HEAD, ..w.terms(85) })), err::TEMPLATE);
+    w.create(&w.terms(85)).unwrap();
+}
+
+// ---------------------------------------------------------------------------------------------
+// Who commits.
+
+/// A named prover alone commits a pool request that names it; only the requester commits a
+/// self-proving one, whose terms carry no prover fee and no named prover.
+#[test]
+fn only_the_named_prover_or_the_requester_commits() {
+    let mut w = World::new(1);
+    let a = w.seat(0);
+    let (p, named) = (w.provers[0].insecure_clone(), w.provers[1].insecure_clone());
+    let req = w.create(&Terms { prover: named.pubkey().to_bytes(), ..w.terms(90) }).unwrap();
+    let s = w.honest(&req, &p.pubkey(), &a, 90, true);
+    assert_eq!(code(w.serve(0, &p, &req, &s, false)), err::NOT_NAMED);
+    let t = w.honest(&req, &named.pubkey(), &a, 91, true);
+    w.serve(0, &named, &req, &t, false).unwrap();
+
+    let me = w.requester.insecure_clone();
+    let req = w.create(&Terms { mode: rq::MODE_SELF, ..w.terms(92) }).unwrap();
+    assert_eq!(w.state(&req), rq::OPEN);
+    let s = w.honest(&req, &p.pubkey(), &a, 92, true);
+    assert_eq!(code(w.serve(0, &p, &req, &s, false)), err::NOT_NAMED);
+    let t = w.honest(&req, &me.pubkey(), &a, 93, true);
+    w.serve(0, &me, &req, &t, false).unwrap();
+    assert_eq!(code(w.create(&Terms { mode: rq::MODE_SELF, prover: [5; 32], ..w.terms(94) })), err::MODE);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Leaves.
+
+/// An endorsement's leaf is taken by its `Commit`: the same leaf endorsing another request's
+/// session is LEAF_USED there, and a rotation signed with it is refused too; a rotation with an
+/// untaken leaf lands.
+#[test]
+fn a_leaf_a_commit_took_never_signs_again() {
+    let mut w = World::new(1);
+    let a = w.seat(0);
+    let p = w.provers[0].insecure_clone();
+    let r1 = w.create(&w.terms(100)).unwrap();
+    let r2 = w.create(&w.terms(101)).unwrap();
+    let s1 = w.honest(&r1, &p.pubkey(), &a, 100, true);
+    let s2 = w.honest(&r2, &p.pubkey(), &a, 101, true);
+    let leaf = w.leaf;
+    w.serve(0, &p, &r1, &s1, false).unwrap();
+    w.leaf = leaf;
+    assert_eq!(code(w.serve(0, &p, &r2, &s2, false)), err::LEAF_USED);
+    // A rotation to key 2, signed by the seat's key with the taken leaf, then with a fresh one.
+    let new_pk = key(2).public_key();
+    let rotate = |w: &mut World, leaf: u32| {
+        let rot = ix::Rotation {
+            program_id: PROGRAM.to_bytes(),
+            seat: a.to_bytes(),
+            epoch: 0,
+            new_pk_seed: new_pk[..20].try_into().unwrap(),
+            new_pk_root: new_pk[20..].try_into().unwrap(),
+            new_expiry: SEAT_EXPIRY,
+        };
+        let sig = key(0).sign(leaf, &rot.digest(&Keccak256), &[0xaa; 20]).unwrap();
+        let record = pda(&[account::KEY_SEED, &new_pk[..20], &new_pk[20..]]);
+        let data = [&[ix::ROTATE_SEAT_ROOT][..], &new_pk, &SEAT_EXPIRY.to_le_bytes(), &sig].concat();
+        let accounts = vec![AccountMeta::new(w.payer.pubkey(), true), wm(a), wm(record), rm(SYSTEM)];
+        w.send(&[Instruction { program_id: PROGRAM, accounts, data }], &[])
+    };
+    assert_eq!(code(rotate(&mut w, leaf)), err::LEAF_USED);
+    rotate(&mut w, 700).unwrap();
+    assert_eq!(w.data(&a)[st::PK_SEED..st::PK_SEED + 40], new_pk);
+}
+
+// ---------------------------------------------------------------------------------------------
+// The buffer.
+
+/// `Write` needs no request state, only the submitter's own buffer with its head zero: another
+/// key cannot write into it, and nobody writes into a buffer a `Commit` took.
+#[test]
+fn a_buffer_is_written_only_by_its_maker_and_only_before_its_commit() {
+    let mut w = World::new(1);
+    let a = w.seat(0);
+    let (p, q) = (w.provers[0].insecure_clone(), w.provers[1].insecure_clone());
+    let req = w.create(&w.terms(110)).unwrap();
+    let s = w.honest(&req, &p.pubkey(), &a, 110, true);
+    let e = w.endorse(0, &req, &s);
+    let buffer = w.upload(&p, &req, &e, &s.records).unwrap();
+    // Another key's write names its own buffer address, which holds nothing of the program's.
+    let mut data = vec![0u8; 9];
+    ix::write(&mut data, 0, b"evil").unwrap();
+    let accounts = vec![AccountMeta::new_readonly(q.pubkey(), true), rm(req), wm(buffer)];
+    assert_eq!(code(w.send(&[Instruction { program_id: PROGRAM, accounts, data }], &[&q])), err::BUFFER);
+    w.commit(&p, &req, &a, &s, false).unwrap();
+    assert_eq!(code(w.write(&p, &req, ix::WRITE_RECORDS, b"late")), err::BUFFER, "the buffer is committed");
+    assert_eq!(w.data(&buffer)[..32], req.to_bytes());
+}
+
+// ---------------------------------------------------------------------------------------------
+// Measured.
+
+/// The compute units of the largest `Commit` (a buffer of four full records, `rq::MAX_BUFFER`'s
+/// worth, hashed; the endorsement verified; the bond moved) and of a `Release` of a request of one
+/// query and of eight, printed; `ix::RELEASE_ROOM` covers the release, and a `Release` with an
+/// `Open` of `ix::open_budget_after_release` bytes beside it fits one transaction for one query
+/// and for eight.
+#[test]
+fn commit_and_release_compute_units() {
+    let mut w = World::new(1);
+    let a = w.seat(0);
+    let p = w.provers[0].insecure_clone();
+    let full = http(&body_of(4 * (1 << 14) - 200));
+    let req = w.create(&Terms { check: CHECKED, ..w.terms(120) }).unwrap();
+    let s = w.session(&req, &p.pubkey(), &a, ENGINE_AUTHENTICATED, 120, |s| records(s, &full, 1 << 14, false));
+    assert!(s.records.len() <= rq::MAX_BUFFER as usize && s.records.len() > 3 * (1 << 14));
+    let commit = w.serve(0, &p, &req, &s, true).unwrap();
+    eprintln!("Commit of {} B of records, bonded: {commit} CU", s.records.len());
+    for (nonce, queries) in [(121, 1), (122, rq::MAX_QUERIES)] {
+        let req = w.create(&Terms { queries, ..w.terms(nonce) }).unwrap();
+        let s = w.session(&req, &p.pubkey(), &a, ENGINE_AUTHENTICATED, nonce as u8, |s| records(s, &full, 1 << 14, false));
+        w.serve(0, &p, &req, &s, false).unwrap();
+        let release = w.release(&req, &a, &s.masked(), &s.token).unwrap();
+        eprintln!("Release, {queries} queries: {release} CU");
+        assert!(release < u64::from(ix::RELEASE_ROOM), "RELEASE_ROOM covers a release");
+        // The same release beside the open, in one transaction, opening as many bytes as it may.
+        let req = w.create(&Terms { queries, ..w.terms(nonce + 10) }).unwrap();
+        let s = w.session(&req, &p.pubkey(), &a, ENGINE_AUTHENTICATED, nonce as u8 + 10, |s| records(s, &full, 1 << 14, false));
+        w.serve(0, &p, &req, &s, false).unwrap();
+        let budget = ix::open_budget_after_release(queries);
+        let both = [w.release_ix(&req, &a, &s.masked(), &s.token), w.open_ix(&req, budget)];
+        let cu = w.send(&both, &[]).unwrap();
+        eprintln!("Release + Open of {budget} B, {queries} queries: {cu} CU");
+        assert_eq!(w.state(&req), rq::RELEASED, "opened part of the way");
+    }
+}
+
+/// An open request past its deadline expires uncommitted: it has no serving seat, so `Settle` reads
+/// none (any account in its place), and the requester gets everything back. Before the deadline
+/// passes it cannot settle, and at the deadline nothing commits.
+#[test]
+fn an_uncommitted_request_expires_without_a_seat() {
+    let mut w = World::new(1);
+    let a = w.seat(0);
+    let p = w.provers[0].insecure_clone();
+    let pk = p.pubkey();
+    let req = w.create(&Terms { check: CHECKED, ..w.terms(130) }).unwrap();
+    let deadline = u64::from_le_bytes(w.data(&req)[rq::DEADLINE_SLOT..rq::DEADLINE_SLOT + 8].try_into().unwrap());
+    let s = w.honest(&req, &pk, &a, 130, true);
+    let e = w.endorse(0, &req, &s);
+    w.upload(&p, &req, &e, &s.records).unwrap();
+    w.warp(deadline);
+    assert_eq!(code(w.commit(&p, &req, &a, &s, true)), 2, "DEADLINE: nothing commits at the deadline slot");
+    assert_eq!(code(w.settle(&req, &a, &pk)), 13, "TOO_EARLY at the deadline slot");
+    w.warp(deadline + 1);
+    let nobody = Address::new_unique();
+    let before = w.books(&req, &pk);
+    w.settle(&req, &nobody, &pk).unwrap();
+    let after = w.books(&req, &pk);
+    let d = w.data(&req);
+    assert_eq!((d[rq::STATE], result_code(&d)), (rq::EXPIRED, rq::EXPIRED_UNCOMMITTED));
+    assert_eq!(after[1] - before[1], ESCROWED, "the requester gets everything back");
+    assert_eq!((after[0], after[2], after[3], after[4]), (before[0], before[2], before[3], 0), "nobody else is paid; the escrow is empty");
+    // The upload nobody committed is its maker's, closed by anyone now that the request is not open.
+    w.close_buffer(&req, &pk, None).unwrap();
+}
+
+// ---------------------------------------------------------------------------------------------
+// Round 2: one clock, the instance, the records, the window, the key's life.
+
+/// Fix 1 (lifecycle C4, GLM F1): `Commit` lands only strictly before the commit-by slot the seat's
+/// endorsement signed, which is at most the deadline. One slot late it is LATE: the request stays
+/// open, the leaf untaken, the bond unmoved, so no commitment exists that the seat has stopped
+/// waiting for. A commit-by slot past the deadline is LATE as well. In the last slot before the
+/// commit-by slot the commitment lands, and records that slot.
+#[test]
+fn a_commit_at_or_after_the_seats_commit_by_slot_is_refused() {
+    let mut w = World::new(1);
+    let a = w.seat(0);
+    let p = w.provers[0].insecure_clone();
+    let pk = p.pubkey();
+    let req = w.create(&Terms { check: CHECKED, ..w.terms(140) }).unwrap();
+    let s = w.honest(&req, &pk, &a, 140, true);
+    let e = w.endorsement(&req, &a, &s);
+    let (bytes, leaf) = w.sign(0, &e);
+    w.upload(&p, &req, &bytes, &s.records).unwrap();
+    let tokens = w.balance(&w.token(&pk));
+    w.warp(e.commit_by);
+    assert_eq!(code(w.commit(&p, &req, &a, &s, true)), err::LATE, "at the commit-by slot");
+    assert_eq!(w.state(&req), rq::OPEN);
+    assert!(!w.leaf_taken(&a, leaf), "the late endorsement's leaf is untaken");
+    assert_eq!(w.balance(&w.token(&pk)), tokens, "no bond moved");
+    assert_eq!(w.data(&buffer_address(&pk, &req))[..32], [0; 32], "the buffer is not taken");
+    // A commit-by slot past the deadline: the seat never signs one, and the program never takes it.
+    let deadline = w.slot_at(&req, rq::DEADLINE_SLOT);
+    let past = Endorsement { commit_by: deadline + 1, ..w.endorsement(&req, &a, &s) };
+    let (bytes, _) = w.sign(0, &past);
+    w.write(&p, &req, 0, &bytes).unwrap();
+    assert_eq!(code(w.commit(&p, &req, &a, &s, true)), err::LATE, "a commit-by slot past the deadline");
+    // A fresh endorsement, committed in the last slot before its commit-by slot.
+    let e = w.endorsement(&req, &a, &s);
+    let (bytes, leaf) = w.sign(0, &e);
+    w.write(&p, &req, 0, &bytes).unwrap();
+    w.warp(e.commit_by - 1);
+    w.commit(&p, &req, &a, &s, true).unwrap();
+    assert_eq!(w.state(&req), rq::COMMITTED);
+    assert!(w.leaf_taken(&a, leaf));
+    assert_eq!((w.slot_at(&req, rq::COMMIT_BY), w.slot_at(&req, rq::COMMIT_SLOT)), (e.commit_by, e.commit_by - 1));
+}
+
+/// Fix 2 (GLM F2): an endorsement names the instance of its request (its `CREATED_SLOT`). Two
+/// provers' sessions of one request are endorsed; the first commits, is released and concluded,
+/// and the requester settles and closes the request and makes it again at the same address before
+/// the second endorsement's commit-by slot. The second prover's buffer, never taken, still holds
+/// that endorsement: its `Commit` on the new request is refused (SIGNATURE) and moves nothing. The
+/// control: the same session endorsed for the new instance (the lock and commit-by slot unchanged)
+/// commits.
+#[test]
+fn an_endorsement_of_a_closed_request_does_not_commit_its_successor_at_the_address() {
+    let mut w = World::new(1);
+    let a = w.seat(0);
+    let (p, q) = (w.provers[0].insecure_clone(), w.provers[1].insecure_clone());
+    let req = w.create(&w.terms(150)).unwrap();
+    let first = w.slot_at(&req, rq::CREATED_SLOT);
+    let s = w.honest(&req, &p.pubkey(), &a, 150, true);
+    let t = w.honest(&req, &q.pubkey(), &a, 151, true);
+    let et = w.endorsement(&req, &a, &t);
+    let (t_bytes, t_leaf) = w.sign(0, &et);
+    w.upload(&q, &req, &t_bytes, &t.records).unwrap();
+    w.serve(0, &p, &req, &s, false).unwrap();
+    w.release(&req, &a, &s.masked(), &s.token).unwrap();
+    w.open(&req);
+    assert_eq!(w.state(&req), rq::FULFILLED);
+    w.settle(&req, &a, &p.pubkey()).unwrap();
+    w.close_buffer(&req, &p.pubkey(), None).unwrap();
+    w.close_request(&req).unwrap();
+    assert!(w.data(&req).is_empty(), "closed");
+    w.warp(first + 10);
+    assert!(first + 10 < et.commit_by, "the old endorsement's commit-by slot is still ahead");
+    assert_eq!(w.create(&w.terms(150)).unwrap(), req, "the same address");
+    assert_eq!(w.slot_at(&req, rq::CREATED_SLOT), first + 10, "another instance");
+    assert_eq!(code(w.commit(&q, &req, &a, &t, false)), err::SIGNATURE, "the old instance's endorsement");
+    assert_eq!(w.state(&req), rq::OPEN);
+    assert!(!w.leaf_taken(&a, t_leaf));
+    let (bytes, _) = w.sign(0, &Endorsement { instance: first + 10, ..et });
+    w.write(&q, &req, 0, &bytes).unwrap();
+    w.commit(&q, &req, &a, &t, false).unwrap();
+    assert_eq!(w.state(&req), rq::COMMITTED);
+}
+
+/// Fix 3 (GLM construction D): the endorsement names `R` of the records the seat was shown. A
+/// `Commit` of other records under it is refused at the signature (the instruction's `R` the other
+/// records') or at the buffer (the instruction's `R` the endorsed one): nothing moves, the leaf is
+/// untaken. The endorsed records then commit.
+#[test]
+fn a_commit_of_other_records_than_the_endorsed_ones_is_refused() {
+    let mut w = World::new(1);
+    let a = w.seat(0);
+    let p = w.provers[0].insecure_clone();
+    let pk = p.pubkey();
+    let req = w.create(&Terms { check: CHECKED, ..w.terms(160) }).unwrap();
+    let s = w.honest(&req, &pk, &a, 160, true);
+    let e = w.endorsement(&req, &a, &s);
+    let (bytes, leaf) = w.sign(0, &e);
+    // The same statement and secret, the last record's last byte flipped.
+    let mut other = s.records.clone();
+    *other.last_mut().unwrap() ^= 1;
+    let forged = Session { records: other.clone(), ..s.clone() };
+    w.upload(&p, &req, &bytes, &other).unwrap();
+    let tokens = w.balance(&w.token(&pk));
+    assert_eq!(code(w.commit(&p, &req, &a, &forged, true)), err::SIGNATURE, "other records, their own R");
+    assert_eq!(code(w.commit(&p, &req, &a, &s, true)), err::RESPONSE, "other records, the endorsed R");
+    assert_eq!(w.state(&req), rq::OPEN);
+    assert!(!w.leaf_taken(&a, leaf));
+    assert_eq!(w.balance(&w.token(&pk)), tokens, "no bond moved");
+    w.rewrite(&p, &req, &bytes, &s.records);
+    w.commit(&p, &req, &a, &s, true).unwrap();
+    assert_eq!(w.data(&req)[rq::RESP_COMMIT..rq::RESP_COMMIT + 32], s.resp_commit());
+}
+
+/// Fix 8 (lifecycle K4): the release window is `RELEASE_WINDOW_SLOTS` from the commit-by slot the
+/// seat signed, whenever in its bound the prover committed. Two sessions endorsed at one slot, one
+/// committed at once and one in the last slot before the commit-by slot, have the same window: a
+/// release in its last slot lands, one a slot later is refused (DEADLINE), `Settle` is TOO_EARLY
+/// through it and expires the request after it.
+#[test]
+fn the_release_window_runs_from_commit_by_whenever_the_prover_committed() {
+    let mut w = World::new(1);
+    let a = w.seat(0);
+    let p = w.provers[0].insecure_clone();
+    let pk = p.pubkey();
+    let (early, late) = (w.create(&w.terms(170)).unwrap(), w.create(&w.terms(171)).unwrap());
+    let (se, sl) = (w.honest(&early, &pk, &a, 170, true), w.honest(&late, &pk, &a, 171, true));
+    let (ee, el) = (w.endorsement(&early, &a, &se), w.endorsement(&late, &a, &sl));
+    assert_eq!(ee.commit_by, el.commit_by);
+    let commit_by = ee.commit_by;
+    let end = rq::release_end(commit_by);
+    assert_eq!(end, commit_by + rq::RELEASE_WINDOW_SLOTS);
+    let (be, _) = w.sign(0, &ee);
+    let (bl, _) = w.sign(0, &el);
+    w.upload(&p, &early, &be, &se.records).unwrap();
+    w.upload(&p, &late, &bl, &sl.records).unwrap();
+    w.commit(&p, &early, &a, &se, false).unwrap();
+    w.warp(commit_by - 1);
+    w.commit(&p, &late, &a, &sl, false).unwrap();
+    for req in [early, late] {
+        assert_eq!(rq::release_end_of(&w.data(&req)), Some(end), "one window, from the commit-by slot");
+    }
+    w.warp(end);
+    assert_eq!(code(w.settle(&early, &a, &pk)), err::TOO_EARLY, "the window's last slot");
+    w.release(&early, &a, &se.masked(), &se.token).unwrap();
+    assert_eq!(w.state(&early), rq::RELEASED, "released in the last slot of a window counted from commit-by");
+    w.warp(end + 1);
+    assert_eq!(code(w.release(&late, &a, &sl.masked(), &sl.token)), err::DEADLINE, "a slot after the window");
+    w.settle(&late, &a, &pk).unwrap();
+    let d = w.data(&late);
+    assert_eq!((d[rq::STATE], result_code(&d)), (rq::EXPIRED, rq::EXPIRED_SEAT_SILENT));
+}
+
+/// Coordinator (b): `Commit` refuses a seat whose key expires before the release window of the
+/// endorsement's commit-by slot ends (SEAT_EXPIRED), and moves nothing: such a seat could not
+/// release what it endorsed, and its silence would be logged. An endorsement whose window ends in
+/// the key's last slot commits.
+#[test]
+fn a_seat_whose_key_expires_inside_the_window_is_not_committed_with() {
+    let mut w = World::new(1);
+    let p = w.provers[0].insecure_clone();
+    let pk = p.pubkey();
+    let commit_by = w.now().0 + COMMIT_WINDOW;
+    let short = w.add_seat_expiring(1, rq::release_end(commit_by) - 1);
+    let req = w.create(&Terms { seats: vec![short], ..w.terms(180) }).unwrap();
+    let s = w.honest(&req, &pk, &short, 180, true);
+    let e = w.endorsement(&req, &short, &s);
+    assert_eq!(e.commit_by, commit_by);
+    let (bytes, leaf) = w.sign(1, &e);
+    w.upload(&p, &req, &bytes, &s.records).unwrap();
+    assert_eq!(code(w.commit(&p, &req, &short, &s, false)), err::SEAT_EXPIRED);
+    assert_eq!(w.state(&req), rq::OPEN);
+    assert!(!w.leaf_taken(&short, leaf));
+    let (bytes, _) = w.sign(1, &Endorsement { commit_by: commit_by - 1, ..e });
+    w.write(&p, &req, 0, &bytes).unwrap();
+    w.commit(&p, &req, &short, &s, false).unwrap();
+    assert_eq!(w.state(&req), rq::COMMITTED);
+}

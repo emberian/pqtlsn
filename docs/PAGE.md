@@ -16,9 +16,8 @@ started by hand, and deploys only while the repository variable `PAGES_PUBLISH` 
 
 The published page is a demo on Solana devnet: it opens on devnet's program id and token
 (`seat/web/chain.js`, `CLUSTERS`, the ids of `sol/DEVNET.md`), which change when the devnet
-deployment moves. The page is rebuilt and republished from the commit that devnet runs. **Today (2026-12-11) it is
-not**: the live site is `66a785c`'s and names programs that were closed; devnet runs the build of `9846e74` at the ids
-`210d2ed` names (`sol/DEVNET.md`). No session works from the live page until it is republished.
+deployment moves. The page is rebuilt and republished from the commit that devnet runs: today (2026-12-11) the live
+site is `31013b6`'s, and devnet's programs, seats, prover and keeper run that commit's builds (`sol/DEVNET.md`).
 
 ## What the page is made of
 
@@ -124,16 +123,26 @@ uncommitted changes names the commit with `-dirty`.
 
 ## A session from the live address
 
-The latest, 2026-12-11, the page served from <https://emberian.github.io/pqtlsn/sol/> at commit `66a785c`
-(live `SHA256SUMS` `64f1ad67…`, equal to a rebuild of that commit on another machine), devnet's programs,
-seats and prover daemon on the same commit: the tab's throwaway key (`SAgaonDe…`, funded 0.05 SOL from the
-devnet deployer) created seat `4JSEms3kPfxg57RvfVniz6MXUWy482eyT9u5ZSH825Ej`
-([CreateSeat](https://explorer.solana.com/tx/61jptdYjusbxZjUWa1DS5QQ98uG6Zgw6bZLYsPnKKfebwi7Ee4AufwVrgimTJEtg77wp5Txa1reV6nbvsD6e5yAG?cluster=devnet),
-19,298 CU); a native prover served request `2G4QFMCUNwkyu4qmB9vNpPDD3Thc9WFi42bzJst5DyYR` with it (asymmetric
-engine, api.kraken.com `/0/public/Time`); the tab sent its
-[Release](https://explorer.solana.com/tx/41ootG1c1tNWsos1AjVhUDnPsakgmppZBKvzG3okHHUAZDDPB6oyb8BS3nasNGZ4F37FWYyHEwsGrGs1Q3k3FEza?cluster=devnet)
-(70,321 CU); FULFILLED, value `1796947572`, session 24.0 s, settled (the seat's owner +300 DREGG), closed; the
-receipt verified pinned to the tab's ML-DSA-87 key.
+2026-12-11, the site published from `31013b6` by the Pages workflow (run 48849826374): its `SHA256SUMS`
+(`5b9513e8…`) is byte for byte that of a build of the same commit on the Mac, and each of its 40 files fetched from
+<https://emberian.github.io/pqtlsn/> hashes to its line. Then, in a fresh headless Chromium (no cache, no storage):
+
+- the seat page, <https://emberian.github.io/pqtlsn/sol/?chain=1&cluster=devnet&server=api.kraken.com>, with a key as
+  its Wallet Standard wallet, created seat `DViuuaMh7GrdWiG2bVrzf6cseha1gqBuL6UUzXXTgTHo`
+  ([66DhSpv2…](https://explorer.solana.com/tx/66DhSpv2Be5bgSHWsK6RTwdx8uV1S8Jfz4nUBprjB9v7gCJphUTY7PhX1z9668q1EAjzpkJyJN2o4az4VS6XYGSb?cluster=devnet), 19,379 CU); a native prover on the Mac, with no
+  public address, served request `DnHx8dRCJUk74TTS7JE3Nst2Ptb2XYKXQ86N9ch2XbN4` with it through the relay on bb2
+  (WebTransport, asymmetric engine, api.kraken.com `/0/public/Time`); the tab posted its `Release`
+  ([4zHhfcex…](https://explorer.solana.com/tx/4zHhfcexb5uBe89sUnEdC3dwZNY1XdN8EoJj8rnRoanfPs4ccvC9KKbDPLo5k7h5wmjAjYvEXT8jCf5gMBqBBGnH?cluster=devnet), with the first `Open`, 251,390 CU): FULFILLED
+  `1797014562`, session 29.2 s, settled and closed; the tab closed its seat
+  ([5fEq5kj8…](https://explorer.solana.com/tx/5fEq5kj8VwnPgaVx3pYExZ9rmj8Qx8ueUr3wt24cBaRWypn5qa7uAaiKwR8ob7dYs7Y1pj4BmjWLeGk9PkBVoC3V?cluster=devnet)); the receipt verified;
+- the explorer read devnet's genesis (`✓ is devnet's`) and opened the request left FULFILLED for it, `AnNiipBU…`,
+  every check passing;
+- the watchtower showed the attestation `78rmrWkR…` of `9JNNrMfs…` COMPLETE, each of its 12 entries read by the bb2
+  seat, YANKED `log 0.4.10` and ADVISORY `time 0.3.36`;
+- the escrow page read a bet proposed on devnet a minute before (`3RDLsgKQ…`, PROPOSED; cancelled after) and checked
+  its URL against the bet's template.
+
+No page error and no console error but devnet's HTTP 429s.
 
 ## Where a page names an attested seat
 
@@ -179,9 +188,13 @@ The page opens a chain-ordered session on devnet unless the address names a rela
   wallet signs, the page shows the program by full id, the account of yours it changes and the
   most that can leave it.
   "Create seat" creates the tab's seat account, owned by your Solana key, with the tab's fresh
-  Jorts key; a requester names that seat in its request; "Serve" serves only a request that names
-  this seat (key and owner), waits for the submitter's commitment, and sends the seat's Release
-  in a transaction your key signs. "Close seat" closes it whenever its owner chooses: the account shrinks to a 40-byte tombstone (its magic and owner, so no seat is made at that address again) and the rest of its rent comes back; a request naming it afterwards is never released and expires, and releases made before still settle to the owner
+  Jorts key; a requester lists that seat in its request; "Serve" serves only a request that lists
+  this seat (key and owner), endorses the session's statement and records at its end (a leaf of the
+  tab's Jorts key) with a commit-by slot, waits for the submitter's commitment, and sends the seat's
+  Release (its masked secret and the release token) in a transaction your key signs. The token and
+  the masked secret live in the tab's memory only: a tab closed before a session's release end (its
+  commit-by slot plus 600 slots, about four minutes) loses that release, and a commitment the
+  prover made in time then expires, under the authenticated engine logged against the tab's seat. "Close seat" closes it whenever its owner chooses: the account shrinks to a 40-byte tombstone (its magic and owner, so no seat is made at that address again) and the rest of its rent comes back; a request it serves afterwards is never released and expires, and releases made before still settle to the owner
   (`sol/program/src/process.rs`, `close_seat`). The seat's keys live in the tab's memory and are gone when it closes.
 - **Signing**: a wallet in the browser that speaks the Wallet Standard (`standard:connect`,
   `solana:signTransaction`; on devnet, set the wallet to devnet), or a throwaway key the tab makes,

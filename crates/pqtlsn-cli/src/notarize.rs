@@ -230,15 +230,22 @@ impl Request {
 /// under `suite`.
 /// The certificate chain is checked under `roots` (none: the Mozilla roots), as the session's.
 pub fn clear_get(url: &HttpsUrl, group: NamedGroup, suite: CipherSuite, roots: &[Vec<u8>]) -> Result<Notarized, String> {
-    let host = &url.host;
     let request = pqtlsn_tls::http::build_get_request(&url.host_header(), "/", &[]).map_err(|e| e.to_string())?;
+    clear_send(url, &request, group, suite, roots)
+}
+
+/// [`clear_get`] sending `request`, the bytes a session for it sends ([`Request::bytes`]): what
+/// the server answers that request with, read as a session reads it (until it closes or falls
+/// silent), so `response_close_notify` says whether its answer ends with `close_notify`.
+pub fn clear_send(url: &HttpsUrl, request: &[u8], group: NamedGroup, suite: CipherSuite, roots: &[Vec<u8>]) -> Result<Notarized, String> {
+    let host = &url.host;
     let mut policy = FlightPolicy::web(host, now_unix());
     if !roots.is_empty() {
         policy.roots = pqtlsn_tls::webpki::Roots::Custom(roots.to_vec());
     }
     let mut engine = ClearEngine::new(group, suite, policy);
     let mut stream = connect(url)?;
-    mpc_notarize(&mut engine, &mut stream, host, &request, &[], Timing::default()).map_err(|e| e.to_string())
+    mpc_notarize(&mut engine, &mut stream, host, request, &[], Timing::default()).map_err(|e| e.to_string())
 }
 
 /// A connection to the URL's server: at its pinned addresses if it has them, else by name.
@@ -383,6 +390,12 @@ pub fn render(v: &Verified) -> serde_json::Value {
             out["notary_position"] = "off-path: the notary carried no byte of the notarized connection; the session is private from it only if it also saw no copy of that connection's bytes".into();
         }
     }
+    out["request"] = serde_json::json!({
+        "method": v.request.method,
+        "target": v.request.target,
+        "as_checked": v.request.render(),
+        "template_digest": hex::encode(st.request_template),
+    });
     if let Some(p) = &v.response_plaintext {
         out["close_notify"] = v.close_notify.into();
         out["http"] = v.http.map(|c| format!("{c:?}")).into();

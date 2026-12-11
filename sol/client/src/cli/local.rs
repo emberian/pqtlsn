@@ -383,7 +383,7 @@ fn up(g: &Global, a: &UpArgs, out: &mut Out) -> Res<()> {
         // The payer's own registry sentry for crates.io, trusting this seat: what the lockfile
         // watchtower reads its entries through.
         if id("sentry").is_some() {
-            let trust = super::sentry::TrustArgs { spki: vec![], seats: vec![], max_age_s: 3600 };
+            let trust = super::sentry::TrustArgs { spki: vec![], accept: super::sentry::AcceptArgs::default(), max_age_s: 3600 };
             super::sentry::init(&ctx, &super::sentry::InitArgs { source: super::sentry::Source::CratesIo, name: None, trust }, out)?;
         }
     }

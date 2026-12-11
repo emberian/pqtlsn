@@ -239,6 +239,20 @@ export async function walletSigner(w, chain) {
  * associated-account creations and fees are counted here from the instructions themselves.
  * `rent(len)` is the rent of `len` bytes; `custom` marks programs the visitor entered.
  */
+/** The priority fee, in lamports, of a transaction of `ixs`: its `SetComputeUnitPrice`
+ *  (micro-lamports per compute unit) times its `SetComputeUnitLimit`, rounded up; without a limit,
+ *  the runtime's default of 200,000 compute units per other instruction, at most 1,400,000. */
+export function priorityFee(ixs) {
+  let price = 0n, limit = null, others = 0n;
+  for (const ix of ixs) {
+    if (b58encode(ix.program) !== COMPUTE_BUDGET) { others++; continue; }
+    if (ix.data[0] === 2 && ix.data.length === 5) limit = BigInt(uint(ix.data, 1, 4));
+    if (ix.data[0] === 3 && ix.data.length === 9) price = uint(ix.data, 1, 8);
+  }
+  const cu = limit ?? (others * 200000n < 1400000n ? others * 200000n : 1400000n);
+  return (price * cu + 999999n) / 1000000n;
+}
+
 export async function summarize({ known, custom = false, where = "this page's" }, payer, txIxs, spend, rent, mine = new Map()) {
   const me = b58encode(key(payer));
   mine = new Map([[me, "your wallet (fee payer)"], ...mine]);
@@ -259,7 +273,7 @@ export async function summarize({ known, custom = false, where = "this page's" }
       if (p === ATA_PROGRAM && b58encode(ix.keys[0].key) === me) atas++;
     }
     writable.add(me);
-    lamports += 5000n * BigInt(signers.size);
+    lamports += 5000n * BigInt(signers.size) + priorityFee(ixs);
     return { programs: programs.map((p) => ({ id: p, words: known[p] })), writable: [...writable].map((a) => ({ address: a, words: mine.get(a) })) };
   });
   if (atas) lamports += BigInt(atas) * BigInt(await rent(ATA_LEN));

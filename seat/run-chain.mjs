@@ -16,7 +16,8 @@
 // --list prints the arguments of every such row, one run per line (`--check <c> --engine <e>`): the
 // browser subset of the matrix is one run of this script per line. The rows the table serves on a
 // browser seat that this script cannot drive are named on stderr with the reason: a pool request
-// needs a claimant, and a prover-held tail is refused by the tab's own limits (its NotaryLimits
+// needs a prover daemon, which this script does not run, and a prover-held tail is refused by the
+// tab's own limits (its NotaryLimits
 // are the default, which serve no tail: "tail not served"), not by the table.
 //
 // --wallet test: sign with a wallet the page finds through the Wallet Standard instead of the
@@ -35,7 +36,7 @@
 // (--ignore-certificate-errors-spki-list), as a WebPKI one would be. The run passes only if the
 // session ran over the transport named.
 //
-// --other-seat: the refutation. The request names a seat the requester created (another key,
+// --other-seat: the refutation. The request lists a seat the requester created (another key,
 // another owner) instead of the tab's, reached through the same relay; the session must be refused
 // at its hello, before any work, and nothing committed.
 //
@@ -47,9 +48,10 @@
 // 3. The page (`site/`, served by bridge.mjs) with ?chain=1&signer=throwaway: the tab makes its
 //    keys, a throwaway Ed25519 key airdrops itself SOL and creates the tab's seat account.
 // 4. The tab's seat goes into the profile, reached through the relay; `pqtlsn-sol ask --keep`
-//    creates the request naming it, and once it waits at the relay the tab is given the fragment and
-//    serves: it admits the request (it names the tab's seat), reads the chain from the validator
-//    itself, waits for the commitment, and sends its Release signed by the throwaway key.
+//    creates the request listing it, and once it waits at the relay the tab is given the fragment and
+//    serves: it admits the request (it lists the tab's seat), reads the chain from the validator
+//    itself, endorses the statement, waits for the commitment, and sends its Release (its masked
+//    secret and the token of its lock) in a transaction the throwaway key signs.
 // 5. `ask` opens and settles; the receipt is verified against the request account and pinned to the
 //    tab's ML-DSA-87 key; the request closes; the tab closes its seat.
 //
@@ -68,7 +70,7 @@ const opt = (n, d) => { const i = argv.indexOf(n); return i >= 0 ? argv[i + 1] :
 // The table's rows a browser seat serves, and of those the ones this script drives.
 const COMBOS = JSON.parse(await readFile(join(here, "..", "explorer", "combos.json"), "utf8"));
 const browserRows = COMBOS.policies.filter((p) => !p.refused && p.seats.includes("browser"));
-const notDriven = (p) => (p.mode === "pool" ? "a pool request needs a claimant" : p.shape !== "joint" ? "the tab's limits serve no prover-held tail" : null);
+const notDriven = (p) => (p.mode === "pool" ? "a pool request needs a prover daemon" : p.shape !== "joint" ? "the tab's limits serve no prover-held tail" : null);
 const drives = (p) => !notDriven(p);
 const rowName = (p) => [p.mode, p.shape, p.check, p.prover_pay].join("/");
 if (argv.includes("--list")) {
@@ -219,7 +221,7 @@ try {
   Object.assign(result, seat);
   log(`tab seat ${seat.seat} owned by ${seat.owner}`);
 
-  // 4. the request names the tab's seat (or, refuting, a seat of the requester's own: its keys are
+  // 4. the request lists the tab's seat (or, refuting, a seat of the requester's own: its keys are
   // nobody's this run reaches, and the relay carries the session to the tab).
   let named = seat.seat;
   if (otherSeat) {
@@ -257,7 +259,7 @@ try {
       const shown = json(sh("show", S, ["--json", "show", req]));
       result.request = req;
       result.request_state = shown.state;
-      if (!["OPEN", "CLAIMED"].includes(shown.state)) throw new Error(`the refused request is ${shown.state}: something was committed`);
+      if (shown.state !== "OPEN") throw new Error(`the refused request is ${shown.state}: something was committed`);
     }
     if (r.signed) throw new Error("the tab signed for a request naming another seat");
     result.ok = true;

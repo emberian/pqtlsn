@@ -10,7 +10,7 @@ use pinocchio::{
 };
 use pinocchio_system::instructions::{Allocate, Assign, CreateAccount, Transfer};
 use pqtlsn_registry_sentry::{layout::sentry as S, SeatReading};
-use pqtlsn_sol_program::chain::{self, SolKeccak};
+use pqtlsn_sol_program::chain::SolKeccak;
 use pqtlsn_sol_token as dregg;
 use pqtlsn_sol_wire::account;
 
@@ -284,12 +284,14 @@ fn request_ok(request: &AccountView) -> ProgramResult {
 }
 
 /// The evidence `request` offers for (`kind`, crate, version) under the source sentry's keys and
-/// the attestation's seats, the template recomputed here.
+/// the attestation's seats, measurements and provers, the template recomputed here; `record` is
+/// the base program's attestation account of the request's seat, existing or not.
 #[inline(never)]
 fn evidence(
     att: &AccountView,
     source: &AccountView,
     request: &AccountView,
+    record: &AccountView,
     kind: u8,
     krate: &[u8],
     version: &[u8],
@@ -319,20 +321,30 @@ fn evidence(
     }
     let a = att.try_borrow()?;
     let v = View(&a);
-    let mut seats = [[0u8; 32]; L::MAX_SEATS];
-    let ns = v.seats().len() / 32;
-    for (k, s) in v.seats().chunks_exact(32).enumerate() {
-        seats[k].copy_from_slice(s);
-    }
     let host = &c[S::NAME..S::NAME + usize::from(c[S::NAME_LEN]).min(S::MAX_NAME)];
     let template = rs::template_digest(&SolKeccak, want_source, host, krate, version).ok_or(no(refuse::EVIDENCE))?;
-    let terms = rs::Terms { source: want_source, server_ids: &ids[..nk], seats: &seats[..ns], template, krate, version };
+    let terms = rs::Terms {
+        source: want_source,
+        server_ids: &ids[..nk],
+        accept: v.accept(),
+        root: pqtlsn_sol_wire::deployment::ATTEST_ROOT,
+        template,
+        krate,
+        version,
+    };
     let now = u64::try_from(Clock::get()?.unix_timestamp).unwrap_or(0);
     let r = request.try_borrow()?;
     let at = *request.address().as_array();
+    // The seat's record: at ["attest", seat] of the base program, so that none is left out.
+    let sol = Address::new_from_array(pqtlsn_sol_wire::deployment::BASE_PROGRAM);
+    let seat = r.get(account::request::SEAT..account::request::SEAT + 32).ok_or(no(refuse::EVIDENCE))?;
+    if record.address() != &Address::find_program_address(&[pqtlsn_sol_wire::attest::ATTEST_SEED, seat], &sol).0 {
+        return Err(no(refuse::ACCOUNT));
+    }
+    let rec = if record.owned_by(&sol) { Some(record.try_borrow()?) } else { None };
     let requester: [u8; 32] = r[account::request::REQUESTER..account::request::REQUESTER + 32].try_into().map_err(|_| no(refuse::EVIDENCE))?;
     if kind == crate::YANKED {
-        let x = rs::reading_of(&r, at, &terms, now, None).map_err(|_| no(refuse::EVIDENCE))?;
+        let x = rs::reading_of(&r, at, &terms, rec.as_deref(), now, None).map_err(|_| no(refuse::EVIDENCE))?;
         Ok(crate::Evidence {
             request: at,
             seat: x.seat,
@@ -344,13 +356,13 @@ fn evidence(
             id_len: 0,
         })
     } else {
-        let x = rs::advisory_of(&r, at, &terms, now).map_err(|_| no(refuse::EVIDENCE))?;
+        let x = rs::advisory_of(&r, at, &terms, rec.as_deref(), now).map_err(|_| no(refuse::EVIDENCE))?;
         Ok(crate::Evidence { request: at, seat: x.seat, requester, date: x.date, slot: x.slot, listed: x.listed(), id: x.id, id_len: x.id_len })
     }
 }
 
 fn flag(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
-    let [payer, att, fl, source, request, escrow, mint, token, _system, requester_tokens @ ..] = a else {
+    let [payer, att, fl, source, request, record, escrow, mint, token, _system, requester_tokens @ ..] = a else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
     if !payer.is_signer() {
@@ -371,7 +383,7 @@ fn flag(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
         names.get_mut(cl..cl + vl).ok_or(no(refuse::ACCOUNT))?.copy_from_slice(e.version);
         (cl, vl)
     };
-    let ev = evidence(att, source, request, kind, &names[..cl], &names[cl..cl + vl])?;
+    let ev = evidence(att, source, request, record, kind, &names[..cl], &names[cl..cl + vl])?;
     // The flag account: ["flag", attestation, index, kind], created by the first flagger.
     let ix = index.to_le_bytes();
     let k = [kind];

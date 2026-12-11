@@ -36,9 +36,36 @@ pub const DEFAULT_BASE_PROGRAM: &str = {
     }
 };
 
+/// The root an attestation record of the base program `program` was verified under
+/// ([`crate::attest::attestation::ROOT`]): the test PKI's at [`cluster::TEST_ROOT_PROGRAM`], the
+/// one id a program built with `attest-test-root` serves, and Intel's at any other. An application
+/// that takes answers by measurement reads records under this root and no other.
+#[must_use]
+pub const fn attest_root(program: &[u8; 32]) -> [u8; 32] {
+    let test = base58_32(cluster::TEST_ROOT_PROGRAM.as_bytes());
+    let mut i = 0;
+    while i < 32 {
+        if program[i] != test[i] {
+            return crate::attest::INTEL_ROOT;
+        }
+        i += 1;
+    }
+    crate::attest::TEST_ROOT
+}
+
+/// [`attest_root`] of [`BASE_PROGRAM`].
+pub const ATTEST_ROOT: [u8; 32] = attest_root(&BASE_PROGRAM);
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_test_root_is_read_only_at_the_test_root_program() {
+        assert_eq!(attest_root(&base58_32(cluster::TEST_ROOT_PROGRAM.as_bytes())), crate::attest::TEST_ROOT);
+        assert_eq!(attest_root(&base58_32(cluster::DEVNET.program.unwrap().as_bytes())), crate::attest::INTEL_ROOT);
+        assert_eq!(attest_root(&[0x9d; 32]), crate::attest::INTEL_ROOT);
+    }
 
     #[test]
     fn the_default_is_the_first_deployed_cluster() {

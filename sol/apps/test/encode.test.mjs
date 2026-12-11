@@ -118,7 +118,7 @@ test("the escrow's Propose, its terms hash and its other instructions are the Ru
   assert.deepEqual([b.partyA, b.partyB, b.strike, b.name, b.seatA, b.seatB, b.neutral], [X.party_a, X.party_b, "1796899999.5", "api.kraken.com", ...X.seats.slice(0, 2), X.seats.slice(2)]);
   const rq = es.readQuery(L, b.query);
   assert.deepEqual(rq.segs.map(es.segWords), ['key "result"', 'key "unixtime"']);
-  assert.deepEqual([rq.type, rq.contentType, rq.maxBody, rq.requireDate], ["number", "application/json", 65536, false]);
+  assert.deepEqual([rq.type, rq.contentType, rq.maxBody, rq.requireDate], ["number", "application/json", 65536, true]);
   assert.equal(es.acceptRefusal(L, b), null, "the page's own proposal is one its provers can answer");
   const th = unhex(X.terms_hash);
   assert.deepEqual(asJson(await eix.accept(X.party_b, bet, bToken[0], th)), X.accept);
@@ -132,10 +132,16 @@ test("the escrow's Propose, its terms hash and its other instructions are the Ru
 test("a pool request asking a bet's question, and a placeholder seat, are the Rust client's", async () => {
   const X = F.pool;
   const reqTok = (await pda([b58decode(X.requester), b58decode("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"), b58decode(F.mint)], "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"))[0];
-  const { ix, request, escrow } = await es.poolRequestIx({ L, pda, program: X.program, mint: b58decode(F.mint), builderToken: b58decode(X.builder_token) }, b58decode(X.requester), reqTok, b58decode(X.seat),
-    { nonce: 123456789n, proverFee: 5n, seatFee: 6n, deadlineSlot: 999999n, claimWindow: 150n, prover: X.prover, spki: new Uint8Array(32).fill(0x33), name: "api.kraken.com",
-      templateBytes: Uint8Array.of(0, 0, 0, 1, 0x58, 0, 0, 0, 0), url: X.url, query: unhex(F.escrow.query_number) });
+  const c = { nonce: 123456789n, proverFee: 5n, seatFee: 6n, deadlineSlot: 999999n, check: X.check, prover: X.prover, spki: new Uint8Array(32).fill(0x33), name: "api.kraken.com",
+    templateBytes: Uint8Array.of(0, 0, 0, 1, 0x58, 0, 0, 0, 0), url: X.url, query: unhex(F.escrow.query_number) };
+  const ctx = { L, pda, program: X.program, mint: b58decode(F.mint), builderToken: b58decode(X.builder_token) };
+  const seats = X.seats.map(b58decode);
+  assert.ok(seats.length > 1, "the fixture lists several seats");
+  const { ix, request, escrow } = await es.poolRequestIx(ctx, b58decode(X.requester), reqTok, seats, c);
   assert.deepEqual(asJson(ix), X.create_request);
+  await assert.rejects(es.poolRequestIx(ctx, b58decode(X.requester), reqTok, [], c), /1 to \d+ seats/, "a request lists a seat");
+  await assert.rejects(es.poolRequestIx(ctx, b58decode(X.requester), reqTok, [seats[0], seats[0]], c), /no two the same/);
+  await assert.rejects(es.poolRequestIx(ctx, b58decode(X.requester), reqTok, Array(L.request_consts.MAX_SEATS + 1).fill(0).map((_, i) => new Uint8Array(32).fill(i + 1)), c), /1 to \d+ seats/);
   assert.equal(b58encode(request), X.request);
   assert.equal(b58encode(escrow), X.escrow);
   const seat = await es.createSeatIx({ L, pda, program: X.program }, b58decode(X.requester), unhex(X.genesis), unhex(X.pk), BigInt(X.expiry), new Uint8Array(32).fill(0x66));
@@ -157,7 +163,12 @@ test("a key holding '/' or digits is shown as one key, and the page's provers re
   assert.deepEqual(es.nativeQuery(L, unhex(T.nested_a_b)), { pointer: "/a/b", type: "number" });
   assert.deepEqual(es.nativeQuery(L, unhex(T.index_zero)), { pointer: "/0", type: "number" });
   for (const k of ["key_slash", "key_zero", "mixed"]) assert.equal(es.nativeQuery(L, unhex(T[k])), null, k);
-  assert.equal(es.nativeQuery(L, unhex(F.escrow.query_string)), null, "a 4096-byte limit and a Date required: not the bridge's defaults");
+  assert.equal(es.nativeQuery(L, unhex(F.escrow.query_string)), null, "a 4096-byte limit: not the bridge's defaults");
+  // The devnet finding: a bet `pqtlsn-sol escrow propose` made with its defaults (Date required)
+  // is one the page's provers answer; one without the Date rule is not (the bridge requires it).
+  assert.deepEqual(es.nativeQuery(L, unhex(F.escrow.query_number)), { pointer: "/result/unixtime", type: "number" });
+  const noDate = es.encodeQuery(L, { pointer: "/a/b", requireDate: false });
+  assert.equal(es.nativeQuery(L, noDate), null);
   // A bet asking each of those: Accept is refused, with the reason.
   const bet = (query, queryIndex = 0) => {
     const d = new Uint8Array(S.escrow.bet.len);
@@ -171,7 +182,8 @@ test("a key holding '/' or digits is shown as one key, and the page's provers re
   assert.equal(es.acceptRefusal(L, bet(unhex(T.nested_a_b))), null);
   assert.match(es.acceptRefusal(L, bet(unhex(T.key_slash))), /a key holding '\/' or only digits/);
   assert.match(es.acceptRefusal(L, bet(unhex(T.key_zero))), /a key holding '\/' or only digits/);
-  assert.match(es.acceptRefusal(L, bet(unhex(F.escrow.query_string))), /a body limit of 4096 bytes; a server Date required/);
+  assert.match(es.acceptRefusal(L, bet(unhex(F.escrow.query_string))), /\(a body limit of 4096 bytes\)/);
+  assert.match(es.acceptRefusal(L, bet(noDate)), /\(no server Date required\)/);
   assert.match(es.acceptRefusal(L, bet(unhex(T.nested_a_b), 1)), /query 1 of a request/);
   // The page never proposes what the base program would refuse.
   for (const k of ['a"b', "a\\b", "a\u0001b"]) assert.throws(() => es.encodeQuery(L, { pointer: `/${k}` }), /quote, a backslash or a control/, k);

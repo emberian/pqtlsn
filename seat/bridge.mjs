@@ -29,7 +29,7 @@ const httpPort = +opt("--http", "47951");
 const proverPort = +opt("--prover-port", "47950");
 const pidFile = opt("--pid-file", null);
 // Measurement only: once `--hold-at` bytes have gone to the seat, hold the rest for `--hold-ms`
-// (the seat waits with its prepared state, as it would for an on-chain claim to land).
+// (the seat waits with its prepared state, as it would for a request account to be read).
 const holdAt = +opt("--hold-at", "0"), holdMs = +opt("--hold-ms", "0");
 // Where the page's POST /result goes (one JSON object per line).
 const resultFile = opt("--result-file", null);

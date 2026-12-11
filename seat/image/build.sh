@@ -1,14 +1,15 @@
 #!/bin/bash
 # The reproducible build of the seat's boot image: a UKI (systemd-stub + kernel + initrd + cmdline) whose
-# initrd holds a static `pqtlsn-sol` and the seat's profiles file. The same bytes from the same tree on
-# any x86_64 Linux machine with python3, curl, ar, tar and xz. See README.md.
+# initrd holds a static `pqtlsn-sol`, the image's description and the seat's profiles file. The same bytes
+# from the same tree on any x86_64 Linux machine with python3, curl, ar, tar and xz. See README.md.
 #
 #   SEAT_DEPLOYMENT=<name> seat/image/build.sh   -> seat/image/target/out/<name>/{pqtlsn-sol,initrd.cpio,seat.efi,SHA256SUMS,measure.*,inputs.txt}
 #
-# <name> is a directory of deployments/: the seat's profiles file (profiles.toml: the cluster, the
-# program, the RPC provider, and the seat entry `attested` the image boots) and the roots its RPC
-# provider's certificate must chain to (rpc-roots/*.der). Both go into the measured initrd
-# (/etc/pqtlsn-sol/), so each deployment is its own image.
+# <name> is a directory of deployments/: the image's description (image.toml: which profiles the TD
+# runs, how many seat identities of each, the session pool they share), the profiles file
+# (profiles.toml: for each, the cluster, the program, the RPC provider, and the seat entry `attested`)
+# and the roots the RPC providers' certificates must chain to (rpc-roots/*.der). All go into the
+# measured initrd (/etc/pqtlsn-sol/), so each deployment directory is its own image.
 #
 # A published image is a COMMIT's: the release build (the default) exports ${SEAT_COMMIT:-HEAD} with
 # `git archive` and builds that export and nothing else: the Rust source, and this directory's
@@ -19,8 +20,8 @@
 # for trying a change before it is committed. Its inputs.txt names no commit and it is never
 # published (RELEASES.json takes commits only).
 #
-# SEAT_VARIANT=test (with SEAT_TEST_CONFIG=<the run's profiles.toml> and SEAT_TEST_ROOTFS=<a directory laid
-# over rootfs/>) builds the TEST image of the local end-to-end run (seat/image/e2e) into
+# SEAT_VARIANT=test (with SEAT_TEST_CONFIG=<the run's profiles.toml>, SEAT_TEST_IMAGE=<the run's image.toml>
+# and SEAT_TEST_ROOTFS=<a directory laid over rootfs/>) builds the TEST image of the local end-to-end run (seat/image/e2e) into
 # target/out-test, from the working tree: `pqtlsn-sol` with the cargo feature `test-quote-device`
 # (quotes signed by a throwaway test PKI, accepted only by a program built with
 # `attest-test-root`), QEMU's fw_cfg module, and the run's own configuration and pinned RPC roots.
@@ -87,11 +88,14 @@ case "$VARIANT" in
   release | dev)
     dep="${SEAT_DEPLOYMENT:?name the deployment: SEAT_DEPLOYMENT=<a directory of seat/image/deployments>}"
     case "$dep" in *[!a-z0-9-]* | "") echo "SEAT_DEPLOYMENT: lowercase letters, digits and -" >&2; exit 2 ;; esac
-    [ -f "$img/deployments/$dep/profiles.toml" ] || { echo "no deployment $dep: $img/deployments/$dep/profiles.toml" >&2; exit 2; }
+    for f in image.toml profiles.toml; do
+      [ -f "$img/deployments/$dep/$f" ] || { echo "no deployment $dep: $img/deployments/$dep/$f" >&2; exit 2; }
+    done
     if [ "$VARIANT" = release ]; then out="$work/out/$dep"; else out="$work/out-dev/$dep"; fi
     mkdir -p "$out" ;;
   test)
-    : "${SEAT_TEST_CONFIG:?SEAT_VARIANT=test needs SEAT_TEST_CONFIG}" "${SEAT_TEST_ROOTFS:?SEAT_VARIANT=test needs SEAT_TEST_ROOTFS}"
+    : "${SEAT_TEST_CONFIG:?SEAT_VARIANT=test needs SEAT_TEST_CONFIG}" "${SEAT_TEST_IMAGE:?SEAT_VARIANT=test needs SEAT_TEST_IMAGE}" \
+      "${SEAT_TEST_ROOTFS:?SEAT_VARIANT=test needs SEAT_TEST_ROOTFS}"
     FEATURES=(--features test-quote-device)
     # The test quote device reads the host's registers from fw_cfg (opt/pqtlsn/test-td).
     MODULES="$MODULES qemu_fw_cfg"
@@ -211,21 +215,25 @@ mkdir -p "$stage/etc/pqtlsn-sol"
 if [ "$VARIANT" = test ]; then
   cp -R "$SEAT_TEST_ROOTFS/." "$stage/"
   cp "$SEAT_TEST_CONFIG" "$stage/etc/pqtlsn-sol/profiles.toml"
+  cp "$SEAT_TEST_IMAGE" "$stage/etc/pqtlsn-sol/image.toml"
 else
-  # The deployment: the seat's profiles file, and the roots its RPC provider's certificate chains to.
+  # The deployment: the image's description, the profiles file, and the roots the RPC providers'
+  # certificates chain to.
+  cp "$img/deployments/$dep/image.toml" "$stage/etc/pqtlsn-sol/image.toml"
   cp "$img/deployments/$dep/profiles.toml" "$stage/etc/pqtlsn-sol/profiles.toml"
   mkdir -p "$stage/etc/pqtlsn-sol/rpc-roots"
   for r in "$img/deployments/$dep/rpc-roots"/*.der; do
     [ -f "$r" ] && cp "$r" "$stage/etc/pqtlsn-sol/rpc-roots/"
   done
 fi
-# The seat that goes into the image reads the image's own profiles file (and the files it names,
-# under the staged root) as its boot will, and accepts it, or there is no image: one whose seat
-# stops at its configuration powers off at boot (review A2). The line it prints (the program, the
-# genesis, the RPC hosts, the pinned roots' hashes) goes into inputs.txt.
+# The seat that goes into the image reads the image's own description and profiles file (and the
+# files they name, under the staged root) as its boot will, for every identity the image runs, and
+# accepts them, or there is no image: one whose seats stop at their configuration serve nothing
+# (review A2). The line it prints (the pool; per deployment the program, the genesis, the RPC hosts,
+# the pinned roots' hashes, the identities and their ports) goes into inputs.txt.
 image_config="$(env -u PQTLSN_SOL_PROFILE -u PQTLSN_SOL_PROFILES -u PQTLSN_SOL_HOME \
-  "$bin" --profiles "$stage/etc/pqtlsn-sol/profiles.toml" seat run attested --check-image "$stage")" || {
-  echo "the image's seat refuses the image's profiles file: no image" >&2
+  "$bin" --profiles "$stage/etc/pqtlsn-sol/profiles.toml" seat supervise "$stage/etc/pqtlsn-sol/image.toml" --check-image "$stage")" || {
+  echo "the image's seat refuses the image's description or profiles file: no image" >&2
   exit 1
 }
 mkdir -p "$stage/bin" "$stage/usr/bin" "$stage/proc" "$stage/sys" "$stage/dev" "$stage/run" "$stage/tmp" \
@@ -284,6 +292,7 @@ digest_of() { (cd "$1" && shift && find "$@" -name target -prune -o -type f -pri
   echo "image config $image_config"
   if [ "$VARIANT" = test ]; then
     echo "test config $(sha "$SEAT_TEST_CONFIG")"
+    echo "test image $(sha "$SEAT_TEST_IMAGE")"
     echo "test rootfs $(digest_of "$SEAT_TEST_ROOTFS" .)"
   fi
   "$RUSTC" -vV | sed 's/^/rustc: /'

@@ -392,14 +392,15 @@ impl<'a> Escrow<'a> {
         let pinned = if d[B::NAME_ONLY] == 0 { Some(answer::presented_key(self.ctx, &request.url, &keys)?) } else { None };
         request.headers = headers;
         request.data = data;
+        let check = answer::keeper_check(self.ctx, &request, out)?;
         let q = Question {
             request,
             query: k.query().to_vec(),
-            seat,
+            seats: vec![seat],
             pool: None,
             seat_fee: None,
             deadline_slots: None,
-            check: pqtlsn_sol_wire::policy::Check::Off,
+            check: Some(check),
             spki_sha256: pinned,
             template: Some(k.key(B::TEMPLATE)),
         };

@@ -1,6 +1,8 @@
-# The seat image's profiles file (devnet-public): `/etc/pqtlsn-sol/profiles.toml` in the measured initrd. The image
-# boots `pqtlsn-sol --profiles /etc/pqtlsn-sol/profiles.toml seat run attested`. No key is in here: the
-# RPC provider's key goes where an endpoint says {rpc_key}, the owner and fee payer are the host's.
+# The seat image's profiles file (devnet-public): `/etc/pqtlsn-sol/profiles.toml` in the measured initrd, beside
+# `image.toml`, which says which of its profiles the image runs and how many identities of each. The image
+# boots `pqtlsn-sol --profiles /etc/pqtlsn-sol/profiles.toml seat supervise /etc/pqtlsn-sol/image.toml`. No
+# key is in here: the RPC provider's key goes where an endpoint says {rpc_key}, the owner and fee payer
+# are the host's.
 default = "devnet"
 
 [devnet]
@@ -27,7 +29,7 @@ listen = "0.0.0.0:47910"
 engines = ["authenticated", "asymmetric"]
 servers = ["api.kraken.com"]
 max_sessions = 4
-memory_budget_mb = 6000
+memory_budget_mb = 5632
 
 [devnet.seats.attested.serve.deadlines_s]
 hello = 20

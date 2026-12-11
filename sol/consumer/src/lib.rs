@@ -4,7 +4,9 @@
 //! template (its bytes), which query and which request terms it trusts, and who may ask. Asking is
 //! by CPI with the consumer's PDA as the requester (so the request account's address is derivable
 //! from the consumer and a nonce), every term from the consumer account, as a pool request any
-//! prover may claim; only the pinned admin may ask, since the fees come from the consumer's token
+//! prover may commit, served by one seat, under the response check `Init` pinned (`check`:
+//! `account::request::CHECK_TAGS`, with `CHECK_CLOSE` for a server that ends its responses with
+//! `close_notify`; 0 none); only the pinned admin may ask, since the fees come from the consumer's token
 //! account. The answer is read straight from the request account with no CPI: owner, address,
 //! state, server, template, the query itself, the request's policy (a joint request),
 //! the seat, the requester, the value's type and freshness are checked, and a JSON number such as `0.0421` is stored as an
@@ -12,14 +14,15 @@
 //!
 //! Instructions (`tag u8` first):
 //! * 0 `Init {max_age_s u32, admin (32), prover_fee u64,
-//!   seat_fee u64, deadline_slots u64, claim_window u64, seat (32), spki_sha256 (32),
+//!   seat_fee u64, deadline_slots u64, check u8, seat (32), spki_sha256 (32),
 //!   name_len u8, name, template_len u16, template, url_len u16, url, query}`
 //!   `[authority s w, consumer w, system, program_data]`, `authority` the consumer program's
 //!   upgrade authority (named by its ProgramData account);
-//! * 1 `Ask {nonce u64}` `[admin s w, consumer, request w, escrow w, seat w, consumer_token w,
+//! * 1 `Ask {nonce u64}` `[admin s w, consumer, request w, escrow w, seat, consumer_token w,
 //!   mint, token_program, system, sol_program, builder_token]`: the admin pays the request's rent,
 //!   the consumer's token account the fees and the builders' share of each (`builder_token`, the
-//!   builders' associated token account, which the sol-pqtlsn program checks);
+//!   builders' associated token account, which the sol-pqtlsn program checks); the request lists
+//!   the one seat `seat`;
 //! * 2 `Use {nonce u64}` `[consumer w, request]`;
 //! * 3 `Close {}` `[admin s, consumer, request w, escrow w, consumer_token w, mint,
 //!   token_program, payer w, sol_program]`: once the request settled (and its answer was used, if
@@ -220,7 +223,7 @@ pub const ASK_DATA_LEN: usize =
 
 /// Consumer account layout.
 pub mod layout {
-    pub const MAGIC: [u8; 8] = *b"PQSLCON7";
+    pub const MAGIC: [u8; 8] = *b"PQSLCON8";
     /// `pqtlsn_wire::digest::server_id` of [`NAME`] and [`SPKI`], computed at `Init`.
     pub const SERVER_ID: usize = 8;
     /// `pqtlsn_wire::digest::template_digest` of the template's bytes, computed at `Init`.
@@ -233,17 +236,18 @@ pub mod layout {
     pub const PROVER_FEE: usize = 112; // u64
     pub const SEAT_FEE: usize = 120; // u64
     pub const DEADLINE_SLOTS: usize = 128; // u64
-    pub const CLAIM_WINDOW: usize = 136; // u64
-    pub const PRICE_MICRO: usize = 144; // u64
-    pub const PRICE_DATE: usize = 152; // u64, the server's Date
-    pub const PRICE_SLOT: usize = 160; // u64
+    pub const PRICE_MICRO: usize = 136; // u64
+    pub const PRICE_DATE: usize = 144; // u64, the server's Date
+    pub const PRICE_SLOT: usize = 152; // u64
     /// The seat this consumer trusts. Its address is the digest of its owner, genesis, first key
     /// and first expiry (`pqtlsn_sol_wire::account::seat::digest`), and a closed seat leaves a
     /// tombstone: this address never names another seat.
-    pub const SEAT: usize = 168; // 32
-    pub const SPKI: usize = 200; // 32
-    pub const TEMPLATE_LEN: usize = 232; // u16
-    pub const NAME: usize = 234; // up to MAX_NAME
+    pub const SEAT: usize = 160; // 32
+    pub const SPKI: usize = 192; // 32
+    pub const TEMPLATE_LEN: usize = 224; // u16
+    /// The response check every request it asks demands (`account::request::CHECK`).
+    pub const CHECK: usize = 226; // u8
+    pub const NAME: usize = 227; // up to MAX_NAME
     pub const MAX_NAME: usize = pqtlsn_sol_wire::account::request::MAX_SERVER_NAME;
     pub const QUERY: usize = (NAME + MAX_NAME + 7) & !7; // QUERY_LEN
     pub const QUERY_LEN: usize = core::mem::size_of::<pqtlsn_sol_extract::Query>();
@@ -403,8 +407,8 @@ mod program {
             at += n;
             Ok(s)
         };
-        // max_age, admin, the four amounts and slot counts, seat, spki.
-        let fixed = take(4 + 32 + 4 * 8 + 32 + 32)?;
+        // max_age, admin, the three amounts and slot counts, the check, seat, spki.
+        let fixed = take(4 + 32 + 3 * 8 + 1 + 32 + 32)?;
         let name_len = usize::from(take(1)?[0]);
         let name = take(name_len)?;
         let tpl_len = usize::from(u16::from_le_bytes(take(2)?.try_into().map_err(|_| BAD)?));
@@ -415,7 +419,15 @@ mod program {
         if at != d.len() || name.is_empty() || name_len > L::MAX_NAME || tpl.is_empty() || tpl_len > L::MAX_TEMPLATE || url_len > L::MAX_URL {
             return Err(BAD);
         }
-        let spki: [u8; 32] = arr(fixed, 4 + 32 + 32 + 32)?;
+        // A check the table of combinations takes for this consumer's policy, or the program would
+        // refuse every request it asks.
+        let check = fixed[60];
+        let policy =
+            pqtlsn_sol_wire::policy::Request::of(account::request::MODE_POOL, account::request::SHAPE_JOINT, check, account::request::PAY_ON_MATCH);
+        if !policy.is_some_and(|p| pqtlsn_sol_wire::policy::request(&p).is_ok()) {
+            return Err(BAD);
+        }
+        let spki: [u8; 32] = arr(fixed, 4 + 32 + 24 + 1 + 32)?;
         let server_id = pqtlsn_wire::digest::server_id(&Kec, name, &spki).ok_or(BAD)?;
         let template = pqtlsn_wire::digest::template_digest(&Kec, tpl);
         let (addr, bump) = Address::find_program_address(&[L::SEED], id);
@@ -429,8 +441,9 @@ mod program {
         c[..8].copy_from_slice(&L::MAGIC);
         c[L::MAX_AGE..L::MAX_AGE + 4].copy_from_slice(&fixed[..4]);
         c[L::ADMIN..L::ADMIN + 32].copy_from_slice(&fixed[4..36]);
-        c[L::PROVER_FEE..L::PROVER_FEE + 32].copy_from_slice(&fixed[36..68]);
-        c[L::SEAT..L::SEAT + 32].copy_from_slice(&fixed[68..100]);
+        c[L::PROVER_FEE..L::PROVER_FEE + 24].copy_from_slice(&fixed[36..60]);
+        c[L::CHECK] = check;
+        c[L::SEAT..L::SEAT + 32].copy_from_slice(&fixed[61..93]);
         c[L::SPKI..L::SPKI + 32].copy_from_slice(&spki);
         c[L::BUMP] = bump;
         c[L::SERVER_ID..L::SERVER_ID + 32].copy_from_slice(&server_id);
@@ -479,14 +492,13 @@ mod program {
                 prover_fee: u64_at(L::PROVER_FEE)?,
                 seat_fee: u64_at(L::SEAT_FEE)?,
                 deadline_slot: Clock::get()?.slot.saturating_add(u64_at(L::DEADLINE_SLOTS)?),
-                claim_window: u64_at(L::CLAIM_WINDOW)?,
                 mode: account::request::MODE_POOL,
                 shape: pqtlsn_sol_wire::account::request::SHAPE_JOINT,
                 // The consumer records only a matched value: an unmatched answer is worth nothing
                 // to it, so it pays the prover only for a match (the seat is paid for its release
                 // either way).
                 prover_pay: pqtlsn_sol_wire::account::request::PAY_ON_MATCH,
-                check: 0,
+                check: c[L::CHECK],
                 prover: [0; 32],
                 spki_sha256: arr(&c, L::SPKI)?,
                 server_name: &c[L::NAME..L::NAME + name_len],
@@ -497,24 +509,25 @@ mod program {
             };
             (c[L::BUMP], req.encode(&mut data).ok_or(BAD)?)
         };
+        // `CreateRequest`'s accounts, the request's one seat last.
         let metas = [
             InstructionAccount::writable_signer(admin.address()),
             InstructionAccount::readonly_signer(consumer.address()),
             InstructionAccount::writable(request.address()),
             InstructionAccount::writable(escrow.address()),
-            InstructionAccount::readonly(seat.address()),
             InstructionAccount::writable(token_acc.address()),
             InstructionAccount::readonly(mint.address()),
             InstructionAccount::readonly(token.address()),
             InstructionAccount::readonly(system.address()),
             InstructionAccount::readonly(builder.address()),
+            InstructionAccount::readonly(seat.address()),
         ];
         let view = InstructionView { program_id: sol.address(), data: &data[..n], accounts: &metas };
         let b = [bump];
         let seeds = [Seed::from(L::SEED), Seed::from(&b)];
         invoke_signed(
             &view,
-            &[&*admin, &*consumer, &*request, &*escrow, &*seat, &*token_acc, &*mint, &*token, &*system, &*builder],
+            &[&*admin, &*consumer, &*request, &*escrow, &*token_acc, &*mint, &*token, &*system, &*builder, &*seat],
             &[Signer::from(&seeds)],
         )
     }
@@ -740,7 +753,6 @@ mod tests {
             prover_fee: 1,
             seat_fee: 1,
             deadline_slot: 1,
-            claim_window: 1,
             mode: rq::MODE_POOL,
             shape: rq::SHAPE_JOINT,
             prover_pay: rq::PAY_ON_MATCH,

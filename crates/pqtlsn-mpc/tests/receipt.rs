@@ -5,8 +5,8 @@
 
 use pqtlsn_test_support as common;
 
-use common::server::{ServerFault, RESPONSE, SLOW_GAP};
-use common::{run_against_test_server, test_pki};
+use common::server::{ServerFault, Shape, RESPONSE, SLOW_GAP};
+use common::{run_against_test_server, run_shaped, test_pki};
 use pqtlsn_crypto::mldsa;
 use pqtlsn_crypto::rng::Prg;
 use pqtlsn_crypto::tls13::{CipherSuite, NamedGroup};
@@ -77,30 +77,67 @@ fn refused(r: &Receipt) -> bool {
 
 /// Audit N4: private ranges that overlap, repeat or run backwards are refused by the template
 /// check every seat and verifier runs, so a template the seats signed is never one whose rendering
-/// slices backwards. Here a receipt is made to sign such a template's digest (as a seat that
-/// skipped the check would): the relying party's view refuses it instead of rendering it.
+/// slices backwards. Here a receipt is made to carry such a template and sign its digest (as a seat
+/// that skipped the check would): the verifier refuses it instead of rendering it.
 #[test]
 fn a_template_with_overlapping_ranges_is_refused_not_rendered() {
     use pqtlsn_tls::request::{encode_template, redact, template_digest};
     let n = session(ServerFault::None);
     let text = b"GET / HTTP/1.1\r\nHost: notary.test\r\nX-Key: abcdefghij\r\nConnection: close\r\n\r\n";
     let v = text.windows(10).position(|w| w == b"abcdefghij").unwrap();
-    for ranges in [vec![v..v + 6, v + 3..v + 10], vec![v..v + 5, v..v + 5], vec![v + 5..v + 10, v..v + 5]] {
-        let encoded = encode_template(&redact(text, &ranges), &ranges);
+    let carrying = |ranges: &[std::ops::Range<usize>]| {
         let mut n = n.clone();
-        n.statement.request_template = template_digest(&encoded);
-        let (r, _) = receipt(&n, Engine::Authenticated, true);
-        let seen = pqtlsn_mpc::view::view(&r, Some(&encoded), None);
-        assert!(matches!(seen, Err(MpcError::Refused(_))), "{ranges:?}: {:?}", seen.map(|v| v.request.map(|q| q.render())));
+        n.request_template = encode_template(&redact(text, ranges), ranges);
+        n.statement.request_template = template_digest(&n.request_template);
+        receipt(&n, Engine::Authenticated, true).0
+    };
+    for ranges in [vec![v..v + 6, v + 3..v + 10], vec![v..v + 5, v..v + 5], vec![v + 5..v + 10, v..v + 5]] {
+        let seen = carrying(&ranges).verify();
+        assert!(matches!(seen, Err(MpcError::Refused(_))), "{ranges:?}: {:?}", seen.map(|v| v.request.render()));
     }
-    // The control: the same value as one range is a template the view reads and renders.
-    let one = [v..v + 10];
-    let encoded = encode_template(&redact(text, &one), &one);
-    let mut n = n.clone();
-    n.statement.request_template = template_digest(&encoded);
+    // The control: the same value as one range is a template the verifier reads and renders.
+    let seen = carrying(&[v..v + 10]).verify().unwrap();
+    assert!(seen.request.render().contains("X-Key: [hidden: 10 bytes, Printable]"));
+}
+
+/// A HEAD request is answered with its GET's header section alone, `Content-Length` and all. The
+/// receipt carries the template the seats signed, and the verifier frames the response by its
+/// method from the receipt alone: whole, with no body. The same records under a statement that
+/// signed the same request as a GET are a cut-short response; neither template stands in for the
+/// other under the same signature.
+#[test]
+fn a_head_response_is_framed_by_the_method_the_seats_signed() {
+    use pqtlsn_tls::request::{encode_template, template_digest};
+    const HEAD: &[u8] = b"HEAD / HTTP/1.1\r\nHost: notary.test\r\nConnection: close\r\n\r\n";
+    let headers: &'static [u8] = &RESPONSE[..RESPONSE.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4];
+    assert!(headers.windows(18).any(|w| w == b"Content-Length: 14"), "the GET body's length");
+    let (pki, policy) = test_pki();
+    ROOT.with(|r| *r.borrow_mut() = Some(pki.root_der.clone()));
+    let mut engine = ClearEngine::new(NamedGroup::MlKem1024, CipherSuite::ChaCha20Poly1305Sha256, policy);
+    let (n, _) = run_shaped(&mut engine, pki, ServerFault::None, Shape::Bytes(headers), HEAD, &[]);
+    let n = n.unwrap();
+    let (head_t, get_t) = (encode_template(HEAD, &[]), encode_template(REQUEST, &[]));
+    assert_eq!(n.request_template, head_t);
     let (r, _) = receipt(&n, Engine::Authenticated, true);
-    let seen = pqtlsn_mpc::view::view(&r, Some(&encoded), None).unwrap();
-    assert!(seen.request.unwrap().render().contains("X-Key: [hidden: 10 bytes, Printable]"));
+    let v = Receipt::from_bytes(&r.to_bytes()).unwrap().verify().unwrap();
+    assert_eq!((v.response_plaintext.as_deref(), v.close_notify), (Some(headers), Some(true)));
+    assert_eq!((v.request.method.as_str(), v.http), ("HEAD", Some(Completeness::Complete)));
+    assert_eq!(pqtlsn_tls::http::body(headers, &v.request.method).unwrap().as_deref(), Some(&b""[..]));
+    // The GET template in the HEAD receipt is not the one signed.
+    let swapped = Receipt { request_template: get_t.clone(), ..r.clone() };
+    assert!(matches!(swapped.verify(), Err(MpcError::Refused("the request template is not the one the seats signed"))));
+    // The same records under a statement that signs the GET template: a GET's answer, cut short;
+    // and the HEAD template is not that statement's.
+    let mut g = n.clone();
+    (g.request_template, g.statement.request_template) = (get_t.clone(), template_digest(&get_t));
+    let (r, _) = receipt(&g, Engine::Authenticated, true);
+    let v = r.verify().unwrap();
+    assert_eq!((v.request.method.as_str(), v.http), ("GET", Some(Completeness::Truncated)));
+    assert_eq!(pqtlsn_tls::http::body(headers, "GET").unwrap(), None);
+    assert!(matches!(
+        Receipt { request_template: head_t, ..r }.verify(),
+        Err(MpcError::Refused("the request template is not the one the seats signed"))
+    ));
 }
 
 #[test]
@@ -108,7 +145,7 @@ fn a_receipt_round_trips_and_verifies() {
     let n = session(ServerFault::None);
     let (r, _) = receipt(&n, Engine::Authenticated, true);
     let bytes = r.to_bytes();
-    assert_eq!(&bytes[..16], b"pqtlsn-receipt/3");
+    assert_eq!(&bytes[..16], b"pqtlsn-receipt/4");
     assert_eq!(Receipt::from_bytes(&bytes).unwrap(), r);
     assert!(Receipt::from_bytes(&bytes[..bytes.len() - 1]).is_err());
     assert!(Receipt::from_bytes(&[bytes.clone(), vec![0]].concat()).is_err());
@@ -185,6 +222,15 @@ fn every_check_refuses_a_receipt_that_violates_it() {
     assert!(refused(&mutate(&|r| r.hellos.as_mut().unwrap().server_hello[40] ^= 1)));
     // A shared handshake's receipt carries its hellos.
     assert!(matches!(mutate(&|r| r.hellos = None).verify(), Err(MpcError::Refused("a shared-handshake receipt carries its hellos"))));
+    // The carried request template: another request (here its method), or one with a hole in its
+    // request line (outside the grammar the seats check), or none.
+    use pqtlsn_tls::request::{encode_template, redact};
+    let delete = encode_template(b"DELETE / HTTP/1.1\r\nHost: notary.test\r\nConnection: close\r\n\r\n", &[]);
+    let refused_as = |r: Receipt, why: &str| matches!(r.verify(), Err(MpcError::Refused(w)) if w == why);
+    assert!(refused_as(mutate(&|r| r.request_template.clone_from(&delete)), "the request template is not the one the seats signed"));
+    let hole = encode_template(&redact(REQUEST, &[4..5]), &[4..5]);
+    assert!(refused_as(mutate(&|r| r.request_template.clone_from(&hole)), "the request template is outside the request grammar"));
+    assert!(refused(&mutate(&|r| r.request_template.clear())));
     assert!(refused(&mutate(&|r| r.request_records[0][7] ^= 1)));
     assert!(refused(&mutate(&|r| r.response_records[1][7] ^= 1)));
     assert!(refused(&mutate(&|r| r.response_records.swap(0, 1))));

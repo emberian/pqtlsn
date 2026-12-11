@@ -3,7 +3,8 @@
 //! Nobody can read the response before the release, so the prover cannot delimit it by its HTTP
 //! framing: it reads until the server closes (`Connection: close`) or falls silent, and commits to
 //! what arrived. After the release, [`completeness`] says whether the decrypted bytes are one whole
-//! HTTP/1.1 message.
+//! HTTP/1.1 message answering the request, whose method frames it too (a `HEAD` response ends with
+//! its header section).
 
 use crate::error::{http, Error, Result};
 
@@ -168,22 +169,26 @@ pub enum Completeness {
     Truncated,
 }
 
-/// Whether a response with status `code` has no body whatever its headers say (RFC 9112 section
-/// 6.3, rule 1: `1xx`, `204`, `304`; a `304` carries the `Content-Length` of the representation it
-/// stands for). The request grammar accepts no method whose response is bodiless too
-/// ([`crate::request::METHODS`]: no `HEAD`), so the response alone decides its framing.
-fn bodiless(code: u16) -> bool {
-    code == 204 || code == 304 || (100..200).contains(&code)
+/// Whether the answer to a `method` request with status `code` has no body whatever its headers
+/// say (RFC 9112 section 6.3, rule 1): the answer to `HEAD` (whose `Content-Length` is the one a
+/// `GET` would have been answered with), and `1xx`, `204`, `304` (a `304` carries the
+/// `Content-Length` of the representation it stands for).
+fn bodiless(method: &str, code: u16) -> bool {
+    method == "HEAD" || code == 204 || code == 304 || (100..200).contains(&code)
 }
 
-/// [`Completeness`] of `response`. Malformed heads, conflicting lengths and trailing bytes after
-/// a delimited message are errors.
-pub fn completeness(response: &[u8]) -> Result<Completeness> {
+/// [`Completeness`] of `response` as the answer to a request with `method`. The method frames the
+/// response as much as its bytes do: a `HEAD` response ends with its header section, whatever its
+/// `Content-Length` says. A verifier reads the method from the request template the receipt
+/// carries, whose digest the seats signed (`pqtlsn_mpc::receipt`), never from the response.
+///
+/// Malformed heads, conflicting lengths and trailing bytes after a delimited message are errors.
+pub fn completeness(response: &[u8], method: &str) -> Result<Completeness> {
     let Some((head_len, code, _reason, headers)) = parse_head(response)? else {
         return Ok(Completeness::Truncated);
     };
     let body = &response[head_len..];
-    let delimited_len = if bodiless(code) {
+    let delimited_len = if bodiless(method, code) {
         Some(0)
     } else if is_chunked(&headers) {
         decode_chunked(body)?.map(|(_, used)| used)
@@ -199,15 +204,16 @@ pub fn completeness(response: &[u8]) -> Result<Completeness> {
     }
 }
 
-/// The body of a whole HTTP/1.1 response, as its framing delimits it: the chunks decoded, the
-/// `Content-Length` bytes, or the rest of a close-delimited message. `None` if the head is
-/// incomplete or the body is cut short ([`Completeness::Truncated`]).
-pub fn body(response: &[u8]) -> Result<Option<Vec<u8>>> {
+/// The body of a whole HTTP/1.1 response to a request with `method`, as its framing delimits it:
+/// none for a `HEAD` request or a bodiless status, the chunks decoded, the `Content-Length` bytes,
+/// or the rest of a close-delimited message. `None` if the head is incomplete or the body is cut
+/// short ([`Completeness::Truncated`]).
+pub fn body(response: &[u8], method: &str) -> Result<Option<Vec<u8>>> {
     let Some((head_len, code, _reason, headers)) = parse_head(response)? else {
         return Ok(None);
     };
     let body = &response[head_len..];
-    if bodiless(code) {
+    if bodiless(method, code) {
         return Ok(Some(Vec::new()));
     }
     if is_chunked(&headers) {
@@ -223,16 +229,18 @@ pub fn body(response: &[u8]) -> Result<Option<Vec<u8>>> {
 mod tests {
     use super::*;
 
+    const GET: &str = "GET";
+
     #[test]
     fn the_body_is_what_the_framing_delimits() {
         let len = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello";
-        assert_eq!(body(len).unwrap().as_deref(), Some(&b"hello"[..]));
-        assert_eq!(body(&len[..len.len() - 1]).unwrap(), None, "cut short");
+        assert_eq!(body(len, GET).unwrap().as_deref(), Some(&b"hello"[..]));
+        assert_eq!(body(&len[..len.len() - 1], GET).unwrap(), None, "cut short");
         let chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n";
-        assert_eq!(body(chunked).unwrap().as_deref(), Some(&b"abcde"[..]));
+        assert_eq!(body(chunked, GET).unwrap().as_deref(), Some(&b"abcde"[..]));
         let closed = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nto the end";
-        assert_eq!(body(closed).unwrap().as_deref(), Some(&b"to the end"[..]));
-        assert_eq!(body(b"HTTP/1.1 200 OK\r\nContent-Le").unwrap(), None, "no whole head");
+        assert_eq!(body(closed, GET).unwrap().as_deref(), Some(&b"to the end"[..]));
+        assert_eq!(body(b"HTTP/1.1 200 OK\r\nContent-Le", GET).unwrap(), None, "no whole head");
     }
 
     #[test]
@@ -258,22 +266,43 @@ mod tests {
     #[test]
     fn completeness_is_decided_by_the_framing() {
         let head = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n";
-        assert_eq!(completeness(&[&head[..], b"hello"].concat()).unwrap(), Completeness::Complete);
-        assert_eq!(completeness(&[&head[..], b"hel"].concat()).unwrap(), Completeness::Truncated);
-        assert!(completeness(&[&head[..], b"hello!"].concat()).is_err());
-        assert_eq!(completeness(b"HTTP/1.1 200 OK\r\nContent-Le").unwrap(), Completeness::Truncated);
+        assert_eq!(completeness(&[&head[..], b"hello"].concat(), GET).unwrap(), Completeness::Complete);
+        assert_eq!(completeness(&[&head[..], b"hel"].concat(), GET).unwrap(), Completeness::Truncated);
+        assert!(completeness(&[&head[..], b"hello!"].concat(), GET).is_err());
+        assert_eq!(completeness(b"HTTP/1.1 200 OK\r\nContent-Le", GET).unwrap(), Completeness::Truncated);
         let chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
-        assert_eq!(completeness(chunked).unwrap(), Completeness::Complete);
-        assert_eq!(completeness(&chunked[..chunked.len() - 5]).unwrap(), Completeness::Truncated);
-        assert_eq!(completeness(b"HTTP/1.1 200 OK\r\n\r\nanything").unwrap(), Completeness::CloseDelimited);
-        assert_eq!(completeness(b"HTTP/1.1 204 No Content\r\n\r\n").unwrap(), Completeness::Complete);
+        assert_eq!(completeness(chunked, GET).unwrap(), Completeness::Complete);
+        assert_eq!(completeness(&chunked[..chunked.len() - 5], GET).unwrap(), Completeness::Truncated);
+        assert_eq!(completeness(b"HTTP/1.1 200 OK\r\n\r\nanything", GET).unwrap(), Completeness::CloseDelimited);
+        assert_eq!(completeness(b"HTTP/1.1 204 No Content\r\n\r\n", GET).unwrap(), Completeness::Complete);
         // Audit N1: a 304 with the representation's Content-Length has no body, and is whole.
         let not_modified = b"HTTP/1.1 304 Not Modified\r\nContent-Length: 1200\r\nETag: \"x\"\r\n\r\n";
-        assert_eq!(completeness(not_modified).unwrap(), Completeness::Complete);
-        assert_eq!(body(not_modified).unwrap().as_deref(), Some(&b""[..]));
-        assert!(completeness(&[&not_modified[..], b"x"].concat()).is_err(), "bytes after a bodiless response");
+        assert_eq!(completeness(not_modified, GET).unwrap(), Completeness::Complete);
+        assert_eq!(body(not_modified, GET).unwrap().as_deref(), Some(&b""[..]));
+        assert!(completeness(&[&not_modified[..], b"x"].concat(), GET).is_err(), "bytes after a bodiless response");
         // The control: a 200 with the same length and no body is still cut short.
-        assert_eq!(completeness(b"HTTP/1.1 200 OK\r\nContent-Length: 1200\r\n\r\n").unwrap(), Completeness::Truncated);
-        assert!(completeness(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\nx").is_err());
+        assert_eq!(completeness(b"HTTP/1.1 200 OK\r\nContent-Length: 1200\r\n\r\n", GET).unwrap(), Completeness::Truncated);
+        assert!(completeness(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\nx", GET).is_err());
+    }
+
+    /// A HEAD response carries the Content-Length its GET would have had, and ends with its
+    /// header section: the method decides.
+    #[test]
+    fn a_head_response_ends_with_its_headers() {
+        let head = "HEAD";
+        let r = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 1234\r\n\r\n";
+        assert_eq!(completeness(r, head).unwrap(), Completeness::Complete);
+        assert_eq!(body(r, head).unwrap().as_deref(), Some(&b""[..]));
+        // The same bytes answering GET are cut short.
+        assert_eq!(completeness(r, GET).unwrap(), Completeness::Truncated);
+        assert_eq!(body(r, GET).unwrap(), None);
+        // Chunked or close-delimited, a HEAD response is still whole at its header section.
+        for r in [&b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"[..], b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n"] {
+            assert_eq!(completeness(r, head).unwrap(), Completeness::Complete);
+            assert_ne!(completeness(r, GET).unwrap(), Completeness::Complete);
+        }
+        // A byte after the header section is not part of a HEAD response.
+        assert!(completeness(&[&r[..], b"{"].concat(), head).is_err());
+        assert_eq!(completeness(&r[..r.len() - 2], head).unwrap(), Completeness::Truncated, "no whole head");
     }
 }

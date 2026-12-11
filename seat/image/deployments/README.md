@@ -1,24 +1,33 @@
 # Deployments
 
-One directory per seat image: `seat.json`, the daemon's configuration, and `rpc-roots/*.der`, the
-root certificates its RPC provider's certificate must chain to. Both go into the measured initrd
-(`/etc/pqtlsn-seat.json`, `/etc/pqtlsn/rpc-roots/`), so a deployment is part of what a measurement
-names: the cluster (genesis hash), the program, the RPC provider's host, the roots, the servers the
-seat notarizes, its least fee.
+One directory per seat image, all of it in the measured initrd (`/etc/pqtlsn-sol/`), so a deployment
+directory is part of what a measurement names:
 
-| Deployment | Cluster | RPC | Roots pinned |
+- `image.toml`: what the TD runs. Its deployments (profiles of `profiles.toml`, each with its seat entry
+  `attested`), how many seat identities of each at once, and the session pool every identity shares
+  (`sol/client/src/image.rs`; `docs/RUNNING_AN_ATTESTED_SEAT.md`, "Several identities in one TD");
+- `profiles.toml`: for each deployment the cluster (genesis hash), the program, the RPC provider's host, the
+  servers its seat notarizes, its least fee, its port and its own session caps;
+- `rpc-roots/*.der`: the root certificates the RPC providers' certificates must chain to.
+
+| Deployment | Runs | RPC | Roots pinned |
 |---|---|---|---|
-| `mainnet` | Solana mainnet | one provider, `mainnet.helius-rpc.com` | ISRG Root X1, ISRG Root X2 (Let's Encrypt) |
-| `devnet` | Solana devnet | one provider, `devnet.helius-rpc.com`: the mainnet shape, for rehearsal | the same |
-| `devnet-public` | Solana devnet | `api.devnet.solana.com` and `api.devnet.sonic.game`, which must agree | Sectigo E46, USERTrust ECC, GTS Root R4 |
+| `mainnet` | one mainnet identity (port 47910) | one provider, `mainnet.helius-rpc.com` | ISRG Root X1, ISRG Root X2 (Let's Encrypt) |
+| `devnet` | one devnet identity (port 47910) | one provider, `devnet.helius-rpc.com`: the mainnet shape, for rehearsal | the same |
+| `devnet-public` | one devnet identity (port 47910) | `api.devnet.solana.com` and `api.devnet.sonic.game`, which must agree | Sectigo E46, USERTrust ECC, GTS Root R4 |
+| `devnet-mainnet` | one devnet identity (port 47910) and two mainnet identities (47920, 47921) in one TD | Helius for each cluster | ISRG Root X1, ISRG Root X2 |
 
-`mainnet`'s `chain.program` is empty until the program is deployed there; the build refuses it until
-then (`sol/DEPLOY.md`, "Mainnet").
+Every image is sized for `c4-standard-2` (2 vCPUs, 7 GB): a pool of 4 sessions and 5,632 MiB. A mainnet
+consumer lists `mainnet`'s measurement; `devnet-mainnet` has another, and the guide says what serving both
+clusters from one TD costs in isolation and in coupling.
 
-**No key is in here.** An endpoint that needs the provider's API key says `{rpc_key}` where it
-goes; the host gives the key at boot (`docs/RUNNING_AN_ATTESTED_SEAT.md`, "What the host gives").
-The daemon refuses a configuration with a key written into an endpoint, and `build.sh` runs that
-check with the binary it puts into the image.
+The mainnet profile's `programs.base` (in `mainnet` and `devnet-mainnet`) is empty until the program is deployed there; the
+build refuses them until then (`sol/DEPLOY.md`, "Mainnet").
+
+**No key is in here.** An endpoint that needs the provider's API key says `{rpc_key}` where it goes; the host
+gives the key at boot, one per deployment (`docs/RUNNING_AN_ATTESTED_SEAT.md`, "What the host gives"). The seat
+refuses a configuration with a key written into an endpoint, and `build.sh` runs that check with the binary it
+puts into the image.
 
 **The roots are the provider's CA today.** `*.helius-rpc.com` is issued by Let's Encrypt (read
 2026-12-10: `YE1` under `Root YE`, cross-signed by ISRG Root X2, cross-signed by ISRG Root X1).

@@ -1,8 +1,10 @@
 // The Jorts Everyday80 verifier (`sol/wire/src/jorts.rs`, which the program runs), so
-// a seat's release signature is checked here as the chain checked it: over Keccak-256 of the
-// release message, which names the response commitment R and the record count.
+// a seat's endorsement is checked here as the chain checked it at `Commit`: over Keccak-256 of the
+// endorsement message, which names the request's instance, the seat, the statement, the records,
+// the release lock and the seat's commit-by slot.
 
 import { keccak256 } from "./crypto.js";
+import { le } from "./codec.js";
 
 const PROFILE_EV80 = 1, HEIGHT = 10, LEAVES = 1 << HEIGHT, N = 20, W_STEPS = 31, V = 32, TARGET_SUM = 640, MAX_GRIND = 1 << 24;
 const ROLE = { WotsChainF: 1, WotsLeafPk: 2, MerkleTree: 3, DigestGrind: 4, MsgBind: 5 };
@@ -56,11 +58,22 @@ export function verify(pk, digest, sig) {
   return leaf;
 }
 
-/** The digest a seat signs to release: Keccak-256(domain ‖ program ‖ request ‖ statement digest ‖
- *  R ‖ n_records (4, LE) ‖ masked) (`pqtlsn_sol_wire::release::SeatRelease::digest`), the statement
- *  digest Keccak-256 of the `pqtlsn/statement` bytes `Commit` carried. */
-export function releaseDigest(domain, { program, request, statementDigest, respCommit, nRecords, masked }) {
-  const n = new Uint8Array(4);
-  new DataView(n.buffer).setUint32(0, nRecords, true);
-  return keccak256(new TextEncoder().encode(domain), program, request, statementDigest, respCommit, n, masked);
+/** The digest a seat signs to endorse a session before the prover's commitment
+ *  (`pqtlsn_sol_wire::release::Endorsement::digest`): Keccak-256 of the domain and the fields in
+ *  the order layouts.json's `endorsement_digest` lists (`J` is layouts.json), each as wide as its
+ *  `seat_endorsement_message` table says, the integers (`instance`, the request's CREATED_SLOT,
+ *  and `commit_by`) little-endian. `e` names every field: `program_id`, `request`, `instance`,
+ *  `seat`, `statement_digest` (Keccak-256 of the statement `Commit` carried), `resp_commit` (its
+ *  R), `lock`, `commit_by` (both from the buffer). */
+export function endorsementDigest(J, e) {
+  const D = J.endorsement_digest, T = J.seat_endorsement_message;
+  const parts = D.order.map((name) => {
+    const f = T.fields.find((x) => x.name === name);
+    if (!f) throw new Error(`endorsement: layouts.json has no field ${name}`);
+    if (e[name] == null) throw new Error(`endorsement: no ${name}`);
+    const b = /^u64\b/.test(f.ty) ? le(e[name], f.len) : e[name];
+    if (b.length !== f.len) throw new Error(`endorsement: ${name} is ${b.length} bytes, not ${f.len}`);
+    return b;
+  });
+  return keccak256(new TextEncoder().encode(D.domain), ...parts);
 }

@@ -1,6 +1,7 @@
 use super::*;
 use pqtlsn_crypto::keccak::Keccak256;
 use pqtlsn_registry_sentry::Reading;
+use pqtlsn_sol_wire::accept::Appraisal;
 
 const SENTRY: [u8; 32] = [0x51; 32];
 const SEATS: [[u8; 32]; 3] = [[1; 32], [2; 32], [3; 32]];
@@ -26,6 +27,63 @@ fn create_data(quorum: u8, seats: &[[u8; 32]], n: u16, heap: u32) -> Vec<u8> {
     create_watch(quorum, seats, n, heap, 0, 0, 0)
 }
 
+/// The measurement attested seats here run.
+const MEASURED: [u8; 32] = [0x6d; 32];
+/// The one prover an attestation of [`create_accepting`] may list.
+const PROVER: [u8; 32] = [0x44; 32];
+
+/// `Create`'s data accepting `seats` by address, `measurements` at evaluation 17 or later, and
+/// `provers`.
+fn create_accepting(quorum: u8, seats: &[[u8; 32]], measurements: &[[u8; 32]], provers: &[[u8; 32]], n: u16, heap: u32) -> Vec<u8> {
+    let (s, m, p) = (seats.concat(), measurements.concat(), provers.concat());
+    let a = Accept { seats: &s, measurements: &m, floors: Floors { max_status: 0, min_tcb_eval: 17, min_tcb_date: 0 }, provers: &p };
+    let mut d = vec![0x77; 32];
+    d.push(quorum);
+    let mut w = [0u8; 512];
+    let k = a.write(&mut w).unwrap();
+    d.extend(&w[..k]);
+    d.extend(BOUNTY.to_le_bytes());
+    d.extend(1_000u64.to_le_bytes());
+    d.extend(n.to_le_bytes());
+    d.extend(heap.to_le_bytes());
+    d.extend(2u16.to_le_bytes());
+    d.extend([0x99; 32]);
+    d.extend([0u8; 24]);
+    d.extend(OSV_SENTRY);
+    d
+}
+
+/// An attestation of [`entries`] under `create_accepting`'s terms, posted.
+fn att_accepting(quorum: u8, seats: &[[u8; 32]], measurements: &[[u8; 32]], provers: &[[u8; 32]]) -> Vec<u8> {
+    let es = entries();
+    let heap: usize = es.iter().map(|e| e.0.len() + e.1.len()).sum();
+    let cd = create_accepting(quorum, seats, measurements, provers, es.len() as u16, heap as u32);
+    let t = Terms::parse(&cd).unwrap();
+    let mut d = vec![0u8; len(es.len(), usize::from(quorum), heap)];
+    t.write(&mut d, &[0x10; 32], &SENTRY, &[0x20; 32], &[0; 32], false, 0, 254, 5).unwrap();
+    post(&Keccak256, &mut d, &post_data(&es)).unwrap();
+    d
+}
+
+/// A seat reading from `seat`, a seat nobody listed, attested under `measurement` at evaluation
+/// `eval`, proved by `submitter`.
+fn attested_sr(
+    krate: &[u8],
+    version: &[u8],
+    seat: [u8; 32],
+    measurement: [u8; 32],
+    eval: u32,
+    submitter: [u8; 32],
+    checksum: [u8; 32],
+) -> SeatReading {
+    let mut r = sr(krate, version, 0, checksum);
+    r.reading.seat = seat;
+    r.reading.submitter = submitter;
+    r.reading.appraisal = Some(Appraisal { measurement, tcb_date: 0, tcb_eval: eval, status: 0 });
+    r.requester = [seat[0]; 32];
+    r
+}
+
 const FLAG_BOUNTY: u64 = 100;
 const OSV_SENTRY: [u8; 32] = [0x0a; 32];
 
@@ -35,6 +93,9 @@ fn create_watch(quorum: u8, seats: &[[u8; 32]], n: u16, heap: u32, flag_bounty: 
     d.push(quorum);
     d.push(seats.len() as u8);
     seats.iter().for_each(|s| d.extend(s));
+    d.push(0);
+    d.extend([0u8; 13]);
+    d.push(0);
     d.extend(BOUNTY.to_le_bytes());
     d.extend(1_000u64.to_le_bytes());
     d.extend(n.to_le_bytes());
@@ -53,7 +114,7 @@ fn new_att(quorum: u8) -> Vec<u8> {
     let heap: usize = es.iter().map(|e| e.0.len() + e.1.len()).sum();
     let cd = create_data(quorum, &SEATS, es.len() as u16, heap as u32);
     let t = Terms::parse(&cd).unwrap();
-    let mut d = vec![0u8; len(es.len(), heap)];
+    let mut d = vec![0u8; len(es.len(), usize::from(quorum), heap)];
     t.write(&mut d, &[0x10; 32], &SENTRY, &[0x20; 32], &[0; 32], false, 0, 254, 5).unwrap();
     post(&Keccak256, &mut d, &post_data(&es)).unwrap();
     d
@@ -67,6 +128,7 @@ fn sr(krate: &[u8], version: &[u8], seat: usize, checksum: [u8; 32]) -> SeatRead
         bump: 255,
         slot: 9,
         requester: [0x40 + seat as u8; 32],
+        payer: [0x30; 32],
         reading: Reading { seat: SEATS[seat], checksum, ..Reading::default() },
     }
 }
@@ -79,6 +141,11 @@ fn terms_refuse_what_cannot_be_met() {
     assert_eq!(Terms::parse(&create_data(1, &[[1; 32], [1; 32]], 3, 10)), Err(refuse::TERMS), "a seat twice");
     assert_eq!(Terms::parse(&create_data(1, &[], 3, 10)), Err(refuse::TERMS));
     assert_eq!(Terms::parse(&create_data(1, &SEATS, 0, 0)), Err(refuse::TERMS));
+    // By measurement, a quorum past the listed seats waits for seats that show up, up to MAX_QUORUM.
+    assert!(Terms::parse(&create_accepting(2, &[], &[MEASURED], &[], 3, 10)).is_ok());
+    assert!(Terms::parse(&create_accepting(8, &SEATS[..1], &[MEASURED], &[], 3, 10)).is_ok());
+    assert_eq!(Terms::parse(&create_accepting(9, &[], &[MEASURED], &[], 3, 10)), Err(refuse::TERMS), "past MAX_QUORUM");
+    assert_eq!(Terms::parse(&create_accepting(1, &[], &[], &[PROVER], 3, 10)), Err(refuse::TERMS), "no seat at all");
     let mut long = create_data(1, &SEATS, 3, 10);
     long.push(0);
     assert_eq!(Terms::parse(&long), Err(refuse::TERMS));
@@ -106,7 +173,7 @@ fn posting_refuses_disorder_duplicates_bad_names_and_overflow() {
     let fresh = || {
         let cd = create_data(1, &SEATS, 3, heap as u32);
         let t = Terms::parse(&cd).unwrap();
-        let mut d = vec![0u8; len(3, heap)];
+        let mut d = vec![0u8; len(3, 1, heap)];
         t.write(&mut d, &[0x10; 32], &SENTRY, &[0x20; 32], &[0; 32], false, 0, 254, 5).unwrap();
         d
     };
@@ -121,7 +188,7 @@ fn posting_refuses_disorder_duplicates_bad_names_and_overflow() {
     assert_eq!(post(&Keccak256, &mut d, &post_data(&[es[0]])), Err(refuse::ORDER), "not after the last batch");
     post(&Keccak256, &mut d, &post_data(&es[1..])).unwrap();
     assert_eq!(post(&Keccak256, &mut d, &post_data(&[(b"zz", b"1.0.0", [0; 32])])), Err(refuse::FULL));
-    let mut w = vec![0u8; len(3, heap)];
+    let mut w = vec![0u8; len(3, 1, heap)];
     let cd = create_data(1, &SEATS, 3, heap as u32);
     let t = Terms::parse(&cd).unwrap();
     w[9] = 1;
@@ -151,7 +218,8 @@ fn an_open_attestation_pays_each_reading_to_its_requester_and_completes_at_quoru
             assert!(f.agreed);
             paid += f.pay;
         }
-        assert_eq!(View(&d).entry(i).unwrap().state, PRESENT);
+        let e = View(&d).entry(i).unwrap();
+        assert_eq!((e.state, e.counted), (PRESENT, &[SEATS[0], SEATS[2]].concat()[..]), "the seats it counted, in order");
     }
     let v = View::new(&d).unwrap();
     assert_eq!((v.state(), v.present(), v.u64(layout::OWED), v.u64(layout::PAID), paid), (COMPLETE, 3, 0, 6 * BOUNTY, 6 * BOUNTY));
@@ -227,7 +295,7 @@ fn seal_waits_for_every_entry() {
     let heap: usize = es.iter().map(|e| e.0.len() + e.1.len()).sum();
     let cd = create_data(1, &SEATS, 3, heap as u32);
     let t = Terms::parse(&cd).unwrap();
-    let mut d = vec![0u8; len(3, heap)];
+    let mut d = vec![0u8; len(3, 1, heap)];
     t.write(&mut d, &[0x10; 32], &SENTRY, &[0x20; 32], &[0; 32], false, 0, 254, 5).unwrap();
     post(&Keccak256, &mut d, &post_data(&es[..2])).unwrap();
     assert_eq!(seal(&mut d, 9), Err(refuse::INCOMPLETE));
@@ -252,7 +320,7 @@ fn watched(quorum: u8, pool: u64) -> Vec<u8> {
     let heap: usize = es.iter().map(|e| e.0.len() + e.1.len()).sum();
     let cd = create_watch(quorum, &SEATS, es.len() as u16, heap as u32, FLAG_BOUNTY, pool, 5_000);
     let t = Terms::parse(&cd).unwrap();
-    let mut d = vec![0u8; len(es.len(), heap)];
+    let mut d = vec![0u8; len(es.len(), usize::from(quorum), heap)];
     t.write(&mut d, &[0x10; 32], &SENTRY, &[0x20; 32], &[0; 32], false, 0, 254, 5).unwrap();
     post(&Keccak256, &mut d, &post_data(&es)).unwrap();
     assert_eq!(seal(&mut d, 100), Ok(3 * u64::from(quorum) * BOUNTY + pool));
@@ -300,19 +368,20 @@ fn a_flag_confirms_at_quorum_one_pays_its_requester_once_and_keeps_history() {
     assert_eq!(u32::from_le_bytes(d[layout::N_FLAGS..layout::N_FLAGS + 4].try_into().unwrap()), 1);
     assert_eq!(watch_reserve(&d, 200), 400);
     let fv = FlagView::new(&f).unwrap();
-    assert_eq!((fv.attestation(), fv.index(), fv.kind(), fv.confirmed(), fv.seats()), (ATT, 1, YANKED, true, 0b100));
-    assert_eq!(fv.evidence(2), Some((ev(2, true, 1_000).request, [0x42; 32], 1_000, 7)));
+    assert_eq!((fv.attestation(), fv.index(), fv.kind(), fv.confirmed(), fv.n_counted()), (ATT, 1, YANKED, true, 1));
+    assert_eq!(fv.evidence(0), Some(Evidenced { seat: SEATS[2], request: ev(2, true, 1_000).request, requester: [0x42; 32], date: 1_000, slot: 7 }));
     assert_eq!(fv.id(), b"", "a yank has no id");
     // Another seat's reading is kept, unpaid; the same seat again adds nothing.
     let out = flag(&mut d, &mut f, &ATT, 1, YANKED, 250, &ev(0, true, 900), 201).unwrap();
     assert_eq!((out.created, out.confirmed, out.pay_each), (false, false, 0));
-    assert_eq!(FlagView::new(&f).unwrap().seats(), 0b101);
+    assert_eq!(FlagView::new(&f).unwrap().n_counted(), 2);
+    assert!(FlagView::new(&f).unwrap().counted(&SEATS[0]));
     assert_eq!(FlagView::new(&f).unwrap().u64(layout::flag::LATEST_DATE), 1_000, "an older reading is not the latest");
     assert_eq!(flag(&mut d, &mut f, &ATT, 1, YANKED, 250, &ev(2, true, 1_000), 202), Err(refuse::NOTHING_NEW));
     // The yank undone: recorded as the latest, nothing erased.
     flag(&mut d, &mut f, &ATT, 1, YANKED, 250, &ev(0, false, 2_000), 203).unwrap();
     let fv = FlagView::new(&f).unwrap();
-    assert_eq!((fv.confirmed(), fv.seats(), fv.latest_listed(), fv.u64(layout::flag::LATEST_DATE)), (true, 0b101, false, 2_000));
+    assert_eq!((fv.confirmed(), fv.n_counted(), fv.latest_listed(), fv.u64(layout::flag::LATEST_DATE)), (true, 2, false, 2_000));
     assert_eq!(fv.a32(layout::flag::LATEST_SEAT), SEATS[0]);
     // Yanked again later.
     flag(&mut d, &mut f, &ATT, 1, YANKED, 250, &ev(2, true, 3_000), 204).unwrap();
@@ -332,7 +401,7 @@ fn an_advisory_keeps_its_first_id_and_at_quorum_two_pays_both_requesters() {
     other.id_len = 19;
     let out = flag(&mut d, &mut f, &ATT, 2, ADVISORY, 250, &other, 210).unwrap();
     assert!(out.confirmed);
-    assert_eq!((out.pay_each, &out.payees[..out.n_payees]), (FLAG_BOUNTY, &[[0x40; 32], [0x41; 32]][..]), "in seat order");
+    assert_eq!((out.pay_each, &out.payees[..out.n_payees]), (FLAG_BOUNTY, &[[0x41; 32], [0x40; 32]][..]), "in the order counted");
     let fv = FlagView::new(&f).unwrap();
     assert_eq!((fv.id(), fv.u64(layout::flag::CONFIRMED_SLOT), fv.u64(layout::flag::PAID)), (&b"RUSTSEC-2026-0009"[..], 210, 2 * FLAG_BOUNTY));
     assert_eq!(View(&d).u64(layout::FLAG_PAID), 2 * FLAG_BOUNTY);
@@ -363,9 +432,6 @@ fn flag_refuses_a_negative_with_nothing_to_note_strangers_and_mixups() {
     let mut f = vec![0u8; layout::flag::LEN];
     assert_eq!(flag(&mut d, &mut f, &ATT, 0, YANKED, 1, &ev(0, false, 10), 200), Err(refuse::NOTHING_NEW));
     assert_eq!(f, vec![0u8; layout::flag::LEN], "nothing written");
-    let mut stranger = ev(0, true, 10);
-    stranger.seat = [9; 32];
-    assert_eq!(flag(&mut d, &mut f, &ATT, 0, YANKED, 1, &stranger, 200), Err(refuse::SEAT));
     assert_eq!(flag(&mut d, &mut f, &ATT, 3, YANKED, 1, &ev(0, true, 10), 200), Err(refuse::INDEX));
     assert_eq!(flag(&mut d, &mut f, &ATT, 0, 3, 1, &ev(0, true, 10), 200), Err(refuse::KIND));
     flag(&mut d, &mut f, &ATT, 0, YANKED, 1, &ev(0, true, 10), 200).unwrap();
@@ -374,4 +440,37 @@ fn flag_refuses_a_negative_with_nothing_to_note_strangers_and_mixups() {
     assert_eq!(flag(&mut d, &mut f, &[0xbb; 32], 0, YANKED, 1, &ev(1, true, 11), 200), Err(refuse::ACCOUNT), "another attestation's");
     let mut short = vec![0u8; layout::flag::LEN - 1];
     assert_eq!(flag(&mut d, &mut short, &ATT, 2, YANKED, 1, &ev(0, true, 10), 200), Err(refuse::ACCOUNT));
+}
+
+/// A seat nobody listed counts by its measurement, as one seat of its own: two attested seats
+/// fill a quorum of two, each reading's requester paid; the same seat cannot count twice; an
+/// unlisted measurement, an appraisal below the floors and, under a prover list, another prover
+/// are refused.
+#[test]
+fn attested_seats_count_by_measurement_each_as_itself() {
+    let mut d = att_accepting(2, &SEATS[..1], &[MEASURED], &[]);
+    seal(&mut d, 100).unwrap();
+    let (a, b) = ([0xa0; 32], [0xb0; 32]);
+    let r = |seat, m, eval| attested_sr(b"log", b"0.4.10", seat, m, eval, PROVER, [0xb2; 32]);
+    assert_eq!(fill(&Keccak256, &mut d, 1, &r(a, [0x6e; 32], 17), &[7; 32], 200), Err(refuse::MEASUREMENT));
+    assert_eq!(fill(&Keccak256, &mut d, 1, &r(a, MEASURED, 16), &[7; 32], 200), Err(refuse::FLOOR));
+    let mut unattested = r(a, MEASURED, 17);
+    unattested.reading.appraisal = None;
+    assert_eq!(fill(&Keccak256, &mut d, 1, &unattested, &[7; 32], 200), Err(refuse::SEAT));
+    assert_eq!(fill(&Keccak256, &mut d, 1, &r(a, MEASURED, 17), &[7; 32], 200).map(|f| f.pay), Ok(BOUNTY));
+    assert_eq!(fill(&Keccak256, &mut d, 1, &r(a, MEASURED, 17), &[7; 32], 200), Err(refuse::COUNTED), "one seat counts once");
+    assert_eq!(View(&d).entry(1).unwrap().state, WANTED);
+    assert_eq!(fill(&Keccak256, &mut d, 1, &r(b, MEASURED, 17), &[7; 32], 200).map(|f| f.pay), Ok(BOUNTY));
+    let e = View(&d).entry(1).unwrap();
+    assert_eq!((e.state, e.counted), (PRESENT, &[a, b].concat()[..]));
+    // A listed address and an attested seat together, too.
+    fill(&Keccak256, &mut d, 0, &sr(b"anyhow", b"1.0.93", 0, [0xa1; 32]), &[7; 32], 201).unwrap();
+    fill(&Keccak256, &mut d, 0, &attested_sr(b"anyhow", b"1.0.93", a, MEASURED, 17, PROVER, [0xa1; 32]), &[7; 32], 201).unwrap();
+    assert_eq!(View(&d).entry(0).unwrap().state, PRESENT);
+    // Under a prover list, another submitter is refused, a listed one counts.
+    let mut p = att_accepting(1, &[], &[MEASURED], &[PROVER]);
+    seal(&mut p, 100).unwrap();
+    let other = attested_sr(b"log", b"0.4.10", a, MEASURED, 17, [0x45; 32], [0xb2; 32]);
+    assert_eq!(fill(&Keccak256, &mut p, 1, &other, &[7; 32], 200), Err(refuse::PROVER));
+    assert!(fill(&Keccak256, &mut p, 1, &r(a, MEASURED, 17), &[7; 32], 200).is_ok());
 }

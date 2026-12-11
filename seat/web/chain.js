@@ -5,16 +5,25 @@
 //    for local testing) creates this tab's seat account with the program: owner = that key, the
 //    Jorts key, the cluster's genesis hash, an expiry slot. A requester then names that seat.
 // 3. "Serve": the page dials the prover (its registration: WebTransport, or wss) and the seat serves one
-//    session. It admits only a request account that is claimed and open and names this seat (key
-//    and owner), reads the chain itself from the RPC endpoints entered here (never from the
-//    prover), waits for the submitter's commitment, and hands the page its signed Release, which
-//    the page sends as a transaction signed by the same key.
+//    session. It admits only a request account that is open and lists this seat (key and owner),
+//    for a submitter the request allows, and reads the chain itself from the RPC endpoints entered
+//    here (never from the prover). At the session's end it endorses the statement and the records
+//    with a commit-by slot (one leaf of its Jorts key) and hands the prover the endorsement; it
+//    waits for the submitter's commitment and hands the page its Release (the masked secret and the
+//    release token), which the page sends as a transaction signed by the same key, until the
+//    request's release end. Before it signs the endorsement, the seat's worker writes the token and
+//    the masked secret to this seat's release journal in the page's storage (worker.js); the seat
+//    serves no chain-ordered session without it.
+// 3a. A closed or reloaded tab owes what it endorsed: the page opened again (its next "Serve", or
+//    "Release earlier sessions") releases, from the journals of earlier tabs' seats, every
+//    authenticated-engine session whose request holds that commitment or may still before its
+//    commit-by slot, signed by the key chosen here (anyone may pay for a release).
 // 4. "Close seat": the owner closes it when it chooses; a 40-byte tombstone stays (the address is
-//    never reused), the rest of the rent comes back. A request naming it afterwards is never
+//    never reused), the rest of the rent comes back. A request it serves afterwards is never
 //    released and expires; releases made before still settle to the owner.
 //
 // Query parameters prefill the form: cluster=devnet|mainnet|localnet|custom, rpc= (repeatable; on
-// devnet and mainnet only, whose genesis hash the endpoints must serve), min_seat_fee=,
+// devnet and mainnet only, whose genesis hash the endpoints must serve), min_seat_fee=, min_seat_fee_checked=,
 // expiry_slots=, engine= (repeatable), server= (repeatable), signer=throwaway, wallet_chain=; the
 // registration comes from the fragment's #direct= (page.js: it is a secret). Without cluster= or
 // rpc= the page is on devnet. A program id never comes from the address: devnet's and mainnet's
@@ -28,7 +37,7 @@
 import { CLUSTERS as NAMED } from "./explorer/clusters.js";
 import { b58encode, hex, unhex } from "./explorer/codec.js";
 import * as sol from "./solana.js";
-import { releaseAndOpen } from "./release.js";
+import { releaseAndOpen, releaseAlone, RELEASE_PRIORITY_FEE, CU_LIMIT } from "./release.js";
 
 /** How the tab reaches the prover, as the seat's holder was given it: the prover's registration
  *  (hex), or the fragment a prover wrote for this tab (`#direct=<registration>&relay=<session id and
@@ -62,10 +71,11 @@ export const CLUSTERS = {
 /** The seat account's length and its key record's (explorer/layouts.json seat.len and
  *  seat_consts.KEY_LEN; explorer/test/sources.test.mjs checks): the rent a CreateSeat takes. */
 export const SEAT_LEN = 369, KEY_RECORD_LEN = 8;
-/** A release's transaction: the fee, nothing else (it names the request and this seat). */
-const RELEASE_SPEND = { words: "Release: a fee; it pays you any seat fee." };
+/** A release's transaction: the fee and its priority fee, nothing else (it names the request and
+ *  this seat); solana.js counts the priority fee from its compute-budget instructions. */
+const RELEASE_SPEND = { words: "Release: a fee and a priority fee; it pays you any seat fee." };
 
-export async function start({ makeSeat, showEvent, status, finish, q, direct, $ }) {
+export async function start({ makeSeat, recoverJournals, showEvent, status, finish, q, direct, $ }) {
   const box = $("chain");
   box.classList.remove("hidden");
   const el = (tag, props = {}, ...kids) => {
@@ -99,6 +109,7 @@ export async function start({ makeSeat, showEvent, status, finish, q, direct, $ 
   box.append(customP);
   const regIn = field("Prover's registration (hex), or the fragment it wrote for this tab (#direct=…&relay=…); a secret", "registration", direct);
   const feeIn = field("Least seat fee (DREGG base units)", "min-fee", q.get("min_seat_fee") || "0");
+  const feeCheckedIn = field("Least seat fee under the response check (the greater of the two applies)", "min-fee-checked", q.get("min_seat_fee_checked") || "0");
   const expiryIn = field("Seat key lifetime (slots)", "expiry", q.get("expiry_slots") || "216000", "about a day at 400 ms slots");
   const signerSel = el("select", { id: "signer" });
   box.append(el("label", { htmlFor: "signer" }, "Signs the seat's transactions", signerSel));
@@ -167,6 +178,13 @@ export async function start({ makeSeat, showEvent, status, finish, q, direct, $ 
   const seat = await makeSeat({ onEvent: showEvent });
   state.seat = seat;
   keysP.textContent = `This tab's seat keys: Jorts ${seat.keys.jorts_pk} (keygen ${seat.keys.jorts_keygen_ms} ms; memory only); ML-DSA-87 SHA3 ${seat.keys.mldsa87_sha3}`;
+  // The release journal lives in this page's storage. Persistent storage keeps the browser from
+  // clearing it under storage pressure while no tab of the page is open; without it, reopen the
+  // page before a commitment's release window ends.
+  const persisted = navigator.storage && navigator.storage.persist ? await navigator.storage.persist().catch(() => false) : false;
+  const journalP = line("chain-journal");
+  journalP.textContent = `Release journal: this page's storage (each session's release token is written there before the seat endorses, so a reloaded page still releases). Persistent storage: ${persisted ? "granted" : "NOT granted: the browser may clear it while this page is closed; reopen the page before a commitment's release window ends"}.`;
+  state.persisted = persisted;
 
   // Signers: wallets that announce themselves, and the throwaway key.
   const wallets = await sol.walletStandardWallets();
@@ -263,35 +281,61 @@ export async function start({ makeSeat, showEvent, status, finish, q, direct, $ 
     }], { rentBytes: [SEAT_LEN, KEY_RECORD_LEN], words: "CreateSeat: the seat account's rent and its key record's (the seat's comes back when you close it), and the fee." });
     state.seatAddress = address;
     state.expiry = expiry;
-    seatP.textContent = `This tab's seat account: ${b58encode(address)} (expires at slot ${expiry}). A requester names this seat; the seat serves only such a request.`;
+    seatP.textContent = `This tab's seat account: ${b58encode(address)} (expires at slot ${expiry}). A requester lists this seat; the seat serves only such a request.`;
     status("seat created; waiting for you to serve");
   }
 
-  // The seat's Release: sent once; the same signed release again only after the last one failed.
+  // The seat's Release: sent once; the same release again only after the last one failed.
   // Its first post carries the request's first Open (web/release.js), so a small response is
   // answered by this one transaction; a refused pair, and any later post, is the release alone.
+  // The release names the request's serving seat as its account records it (`account::request`
+  // SEAT): this tab's seat, or an earlier tab's whose journal is being released.
+  const SEAT_AT = 56;
   function onRelease(request, data) {
-    const k = hex(request) + hex(data.subarray(0, 33));
+    const k = hex(request) + hex(data);
     const prior = state.releases.get(k);
     if (prior && prior.state !== "failed") return;
     const rec = { state: "sending", request: b58encode(request) };
     state.releases.set(k, rec);
-    const release = {
-      program: program(),
-      keys: [{ key: state.signer.publicKey, signer: true, writable: true }, { key: request, signer: false, writable: true }, { key: state.seatAddress, signer: false, writable: true }],
-      data,
-    };
     const asked = async () => {};
-    const alone = () => sendTx("Release", [release], RELEASE_SPEND, asked);
     const first = !state.withOpen.has(k);
     state.withOpen.add(k);
-    const withOpen = async () => {
+    (async () => {
       const acct = await sol.accountData(url(endpoints()[0]), request);
-      const ixs = acct && acct.owner === b58encode(program()) ? releaseAndOpen(release, state.signer.publicKey, request, acct.data) : null;
+      const ours = acct && acct.owner === b58encode(program()) && acct.data.length >= SEAT_AT + 32;
+      const release = {
+        program: program(),
+        keys: [
+          { key: state.signer.publicKey, signer: true, writable: true },
+          { key: request, signer: false, writable: true },
+          { key: ours ? acct.data.slice(SEAT_AT, SEAT_AT + 32) : state.seatAddress, signer: false, writable: false },
+        ],
+        data,
+      };
+      const alone = () => sendTx("Release", releaseAlone(release), RELEASE_SPEND, asked);
+      const ixs = first && ours ? releaseAndOpen(release, state.signer.publicKey, request, acct.data) : null;
       if (!ixs) return alone();
       return sendTx("Release+Open", ixs, RELEASE_SPEND, asked).catch((e) => { note(`Release+Open refused (${e.message || e}): the release alone`); return alone(); });
-    };
-    (first ? withOpen() : alone()).then((r) => { rec.state = "confirmed"; rec.signature = r.signature; }, (e) => { rec.state = "failed"; rec.error = String(e.message || e); note(`Release failed: ${rec.error}`); });
+    })().then((r) => { rec.state = "confirmed"; rec.signature = r.signature; }, (e) => { rec.state = "failed"; rec.error = String(e.message || e); note(`Release failed: ${rec.error}`); });
+  }
+
+  // What earlier tabs' seats owe, from their journals in this page's storage (page.js
+  // recoverJournals): released through onRelease, signed by the key chosen here.
+  async function recoverEarlier() {
+    mainnetGuard();
+    await signer();
+    const g = await genesis();
+    const args = [...endpoints().map((e) => `rpc=${e}`), `program=${b58encode(program())}`, `genesis=${b58encode(g)}`].join("\n");
+    const except = state.seatAddress ? `releases-${hex(state.seatAddress).slice(0, 32)}.journal` : null;
+    state.recovery = "running";
+    const reports = await recoverJournals({ args, onEvent: showEvent, onRelease, except });
+    state.recovery = reports;
+    for (const r of reports) {
+      note(r.ok
+        ? `earlier seat ${r.seat}: ${r.owed} owed, ${r.released.length} released${r.failed.length ? `, ${r.failed.length} failed (${r.failed.map((f) => f.error).join("; ")})` : ""}${r.done ? "; its journal is done and deleted" : ""}`
+        : `journal ${r.journal}: ${r.error}`);
+    }
+    return reports;
   }
 
   async function serve() {
@@ -303,7 +347,7 @@ export async function start({ makeSeat, showEvent, status, finish, q, direct, $ 
     programGuard();
     if ((await signer()).kind === "wallet") {
       await sol.confirmSigning({ txs: [], custom: !isNamed(), words: `Release (and Open) transactions for each request this seat serves, as they come, to ${b58encode(program())} (${isNamed() ? `sol-pqtlsn, ${clusterSel.value}'s, built into this page` : "typed by you, not the project's"}).` },
-        { title: "Your wallet will be asked to sign, as requests come", most: "a fee of 5,000 lamports per signature on each; nothing else (a release names the request and this seat, and pays you any seat fee)" });
+        { title: "Your wallet will be asked to sign, as requests come", most: `a fee of 5,000 lamports per signature and a priority fee of at most ${(RELEASE_PRIORITY_FEE * CU_LIMIT / 1e6).toLocaleString("en")} lamports on each; nothing else (a release names the request and this seat, and pays you any seat fee)` });
     }
     const args = [
       ...endpoints().map((e) => `rpc=${e}`),
@@ -311,11 +355,17 @@ export async function start({ makeSeat, showEvent, status, finish, q, direct, $ 
       `genesis=${b58encode(state.genesis)}`,
       `owner=${b58encode(state.signer.publicKey)}`,
       `min_seat_fee=${Number(feeIn.value) || 0}`,
+      `min_seat_fee_checked=${Number(feeCheckedIn.value) || 0}`,
       ...q.getAll("engine").map((e) => `engine=${e}`),
       ...q.getAll("server").map((s) => `server=${s}`),
     ].join("\n");
-    status("serving: waiting for the prover's session");
-    const report = await seat.serve({ args, onRelease, ...link });
+    // Earlier tabs' journals are released beside this session.
+    if (state.recovery === undefined) recoverEarlier().catch((e) => note(`releasing earlier sessions: ${e.message || e}`));
+    // The release token and masked secret of an endorsement are in this seat's journal in the
+    // page's storage before the endorsement leaves: a tab closed before its release lands owes it
+    // until the page is opened again.
+    status("serving: waiting for the prover's session (keep this tab open until its release lands, or reopen the page within the release window)");
+    const report = await seat.serve({ args, onRelease, journal: hex(state.seatAddress), ...link });
     state.report = report;
     $("report").textContent = JSON.stringify(report, null, 2);
     status(report.ok ? (report.signed ? `released for request ${report.request}` : "session ended, nothing released") : "failed: " + report.error);
@@ -335,8 +385,9 @@ export async function start({ makeSeat, showEvent, status, finish, q, direct, $ 
   airdropBtn = btn("Airdrop 2 SOL (test validators only)", airdrop);
   btn("Create seat", createSeat);
   btn("Serve", serve);
+  btn("Release earlier sessions", recoverEarlier);
   btn("Close seat", closeSeat);
   await fillCluster();
-  Object.assign(state, { airdrop, createSeat, serve, closeSeat, ready: true });
+  Object.assign(state, { airdrop, createSeat, serve, closeSeat, recoverEarlier, ready: true });
   status("seat keys made: create the seat");
 }

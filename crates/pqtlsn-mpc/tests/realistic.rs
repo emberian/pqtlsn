@@ -88,7 +88,7 @@ fn the_clear_engine_splits_the_request_at_a_key_update() {
     let n = r.unwrap();
     let cats1 = e.client_update_secret().unwrap();
     check_exchange(&n, &seen, &req, &cred, &cats1);
-    assert_eq!(pqtlsn_tls::http::completeness(&n.response_plaintext).unwrap(), Completeness::Complete);
+    assert_eq!(pqtlsn_tls::http::completeness(&n.response_plaintext, "POST").unwrap(), Completeness::Complete);
 }
 
 /// Review F2. With one notary, the notary alone holds `CATS_1` until the response is committed and
@@ -295,9 +295,9 @@ fn a_relayed_quorum_splits_the_request() {
             assert_eq!(v.close_notify, Some(true));
             assert_eq!(v.http, Some(Completeness::Complete));
             // The relying party: the request as attested, the credential hidden, the tail opened.
-            let rp = view(&receipt, Some(&n.request_template), Some(&cats1)).unwrap();
-            let r = rp.request.as_ref().unwrap();
-            assert_eq!((r.method.as_str(), r.target.as_str(), r.tail_opened), ("POST", "/v1/messages", true));
+            let rp = view(&receipt, Some(&cats1)).unwrap();
+            let r = &rp.verified.request;
+            assert_eq!((r.method.as_str(), r.target.as_str(), rp.tail_opened), ("POST", "/v1/messages", true));
             assert_eq!(r.hidden, vec![(cred.clone(), pqtlsn_tls::request::ByteClass::Printable)]);
             assert!(r.render().starts_with("POST /v1/messages HTTP/1.1\r\nx-api-key: [hidden: 108 bytes, Printable]\r\nHost: notary.test"));
             assert!(!r.render().contains("QQQQ"));
@@ -310,16 +310,16 @@ fn a_relayed_quorum_splits_the_request() {
                     "the hidden bytes' values (only their positions, lengths and classes are attested)",
                 ]
             );
-            // Another CATS_1, another template, or none: refused, or listed as unchecked.
+            // Another CATS_1, or another template carried: refused. No CATS_1: listed as unchecked.
             let mut wrong = cats1.clone();
             wrong[0] ^= 1;
-            assert!(view(&receipt, Some(&n.request_template), Some(&wrong)).is_err());
-            let mut other = n.request_template.clone();
-            let at = other.len() - 20;
-            other[at] ^= 1;
-            assert!(view(&receipt, Some(&other), None).is_err());
-            let bare = view(&receipt, None, None).unwrap();
-            assert!(bare.request.is_none() && bare.unchecked.iter().any(|u| u.starts_with("what was asked")));
+            assert!(view(&receipt, Some(&wrong)).is_err());
+            let mut other = receipt.clone();
+            let at = other.request_template.len() - 20;
+            other.request_template[at] ^= 1;
+            assert!(view(&other, None).is_err());
+            let bare = view(&receipt, None).unwrap();
+            assert!(!bare.tail_opened && bare.unchecked.iter().any(|u| u.starts_with("the records after the KeyUpdate")));
             println!("relayed 2-of-2 quorum, key-update split:\n{}", s.report());
         } else {
             assert!(r.is_err());

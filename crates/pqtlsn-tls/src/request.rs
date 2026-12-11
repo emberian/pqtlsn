@@ -31,18 +31,19 @@
 //! can hide in them)"), and RFC 9112 sections 3, 5 and 6 for the framing.
 //!
 //! What it does not stop: a server that parses differently from RFC 9112 for a request that is
-//! well formed by it. The statement carries [`template_digest`], and a verifier is given the
-//! template, so a relying party can see exactly what was asked.
+//! well formed by it. The statement carries [`template_digest`], and the receipt the template, so
+//! a relying party can see exactly what was asked.
 
 use crate::error::{http, Result};
 use pqtlsn_crypto::keccak::keccak256_parts;
 use std::ops::Range;
 
-/// Methods a seat accepts. Not `HEAD`: the end of a response to it is not in the response's bytes
-/// (RFC 9112 section 6.3: no body, whatever `Content-Length` says), and a receipt does not carry the
-/// method, so a verifier reading the response alone ([`crate::http::completeness`]) would call it
-/// cut short; nor `CONNECT`, `TRACE`, which are not requests for a resource.
-pub const METHODS: [&str; 6] = ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"];
+/// Methods a seat accepts; not `CONNECT` or `TRACE`, which are not requests for a resource. A
+/// `HEAD` response ends with its header section whatever its `Content-Length` says (RFC 9112
+/// section 6.3), so its framing needs the method: the request line is the start of the template
+/// whose digest the statement carries, and a verifier frames the response by the method there
+/// ([`crate::http::completeness`]).
+pub const METHODS: [&str; 7] = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"];
 
 /// Headers a template may not carry at all: each changes how the request or the connection is
 /// framed.
@@ -350,8 +351,9 @@ mod tests {
         }
         let refuse = |req: &[u8]| assert!(!ok(req, &[]), "{}", String::from_utf8_lossy(req));
         refuse(b"GET /x HTTP/1.1\r\nHost: other.test\r\nConnection: close\r\n\r\n");
-        // Audit N1: a HEAD response's end is not in its bytes, so HEAD is not asked.
-        refuse(b"HEAD /x HTTP/1.1\r\nHost: notary.test\r\nConnection: close\r\n\r\n");
+        // HEAD and OPTIONS, without a body like GET.
+        assert!(ok(b"HEAD /x HTTP/1.1\r\nHost: notary.test\r\nConnection: close\r\n\r\n", &[]));
+        refuse(b"HEAD /x HTTP/1.1\r\nHost: notary.test\r\nContent-Length: 4\r\nConnection: close\r\n\r\nabcd");
         assert!(ok(b"OPTIONS /x HTTP/1.1\r\nHost: notary.test\r\nConnection: close\r\n\r\n", &[]));
         // A port: any but the default (sent without one), canonical decimal.
         assert!(ok(b"GET /x HTTP/1.1\r\nHost: notary.test:8443\r\nConnection: close\r\n\r\n", &[]));

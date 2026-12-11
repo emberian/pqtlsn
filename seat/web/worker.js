@@ -8,13 +8,22 @@
 // * "sab": the page owns the WebSocket and fills a SharedArrayBuffer ring; `link_recv` blocks in
 //   `Atomics.wait`. Needs a cross-origin-isolated page (COOP/COEP).
 //
-// Messages from the page: {type:"init", mode, wasm}; {type:"serve", link, args, sab};
-// {type:"create-seat", owner, genesis, expiry}; {type:"bytes"} / {type:"closed"} (a page-owned link).
+// Messages from the page: {type:"init", mode, wasm}; {type:"serve", link, args, sab, journal};
+// {type:"create-seat", owner, genesis, expiry}; {type:"bytes"} / {type:"closed"} (a page-owned link);
+// {type:"recover", args, journal} (release what an earlier tab's seat endorsed, from its journal's text).
 // Messages to the page: {type:"keys", keys} after init; {type:"event", event} for every line the
 // seat logs, annotated with the link's byte counters, the WASM memory size and the time;
 // {type:"report", report} at the end; {type:"send", bytes} / {type:"close"} for a page-owned link;
 // {type:"release", request, data} (a deferred-release seat's Release instruction to sign and send);
-// {type:"create-seat", result}; {type:"error", error}.
+// {type:"create-seat", result}; {type:"recovered", report}; {type:"error", error}.
+//
+// The release journal: before the seat signs an endorsement it hands this worker the session's
+// line (its release token and masked secret among it: pqtlsn_sol_seat::release_key::Journaled), and
+// the worker appends it to `releases-<seat hex, 32 digits>.journal` in the page's origin-private file
+// system and flushes it (a FileSystemSyncAccessHandle, which a dedicated worker writes
+// synchronously, so the line is on disk before the import returns and the signature exists). A
+// page opened again reads the journals of seats of closed tabs and releases what they owe
+// (page.js recoverJournals). Without the journal the seat serves no chain-ordered session.
 "use strict";
 
 const dec = new TextDecoder();
@@ -143,6 +152,8 @@ function sabLink(sab) {
 // serve one session on the transport the message names (posts {type:"report"}).
 let link = null;
 let instance = null;
+let journal = null; // {seat, handle}: this seat's release journal, open while the worker lives
+let initMode = null;
 let lastBody = null; // the body of the last http_post, until http_take
 const hostErrors = [];
 
@@ -260,6 +271,7 @@ function tookRpc(url, r) {
 
 async function init(msg) {
   // Under JSPI an import that waits returns a promise and the engine suspends; under sab it blocks.
+  initMode = msg.mode;
   const wait = (f) => (msg.mode === "sab" ? f : new WebAssembly.Suspending(f));
   const imports = {
     pqtlsn_host: {
@@ -305,6 +317,8 @@ async function init(msg) {
       chain_release: (reqPtr, dataPtr, dataLen) => {
         postMessage({ type: "release", request: view(reqPtr, 32).slice(), data: view(dataPtr, dataLen).slice() });
       },
+      // A line of this seat's release journal, on disk before it returns (0), or -1.
+      journal_append: (ptr, len) => appendJournal(view(ptr, len)),
     },
   };
   if (msg.mode === "sab") await startRpcHelper();
@@ -315,11 +329,60 @@ async function init(msg) {
   postMessage({ type: "keys", keys: JSON.parse(dec.decode(view(instance.exports.seat_report(), len))) });
 }
 
+/** This seat's release journal in the origin-private file system, `releases-<hex>.journal` (the
+ *  seat address's first 16 bytes, as `pqtlsn-sol seat run` names its own), its first line
+ *  `key <seat hex>`; held open (a sync access handle is exclusive) while this worker lives. */
+async function openJournal(seatHex) {
+  if (journal && journal.seat === seatHex) return;
+  if (!/^[0-9a-f]{64}$/.test(seatHex)) throw new Error("the seat's address, 64 hex digits");
+  const dir = await navigator.storage.getDirectory();
+  const file = await dir.getFileHandle(`releases-${seatHex.slice(0, 32)}.journal`, { create: true });
+  const handle = await file.createSyncAccessHandle();
+  const head = enc.encode(`key ${seatHex}\n`);
+  if (handle.getSize() === 0) {
+    handle.write(head, { at: 0 });
+    handle.flush();
+  } else {
+    const got = new Uint8Array(head.length);
+    handle.read(got, { at: 0 });
+    if (dec.decode(got) !== dec.decode(head)) { handle.close(); throw new Error("the journal file names another seat"); }
+  }
+  journal = { seat: seatHex, handle };
+}
+
+/** Append `bytes` and a newline to this seat's journal and flush it: 0 once it is on disk, -1 if
+ *  no journal is open or the write failed. */
+function appendJournal(bytes) {
+  if (!journal) return -1;
+  try {
+    const line = new Uint8Array(bytes.length + 1);
+    line.set(bytes);
+    line[bytes.length] = 10;
+    if (journal.handle.write(line, { at: journal.handle.getSize() }) !== line.length) return -1;
+    journal.handle.flush();
+    return 0;
+  } catch (e) {
+    hostErrors.push(`release journal: ${e}`);
+    return -1;
+  }
+}
+
 async function serve(msg) {
+  let journalArg = "";
+  if (msg.journal) {
+    try {
+      await openJournal(msg.journal);
+      journalArg = "\njournal=1";
+      postMessage({ type: "event", event: annotate({ event: "journal", ok: true }) });
+    } catch (e) {
+      // The seat then refuses every chain-ordered session, saying why.
+      postMessage({ type: "event", event: annotate({ event: "journal", ok: false, error: String(e && e.message || e) }) });
+    }
+  }
   link = msg.sab ? sabLink(msg.sab) : msg.link ? wsLink(msg.link) : pageLink();
   await link.opened;
   postMessage({ type: "event", event: annotate({ event: "link-open", mode: msg.sab ? "sab" : "jspi" }) });
-  const args = enc.encode(msg.args || "");
+  const args = enc.encode((msg.args || "") + journalArg);
   const ptr = instance.exports.seat_alloc(args.length);
   view(ptr, args.length).set(args);
   const run = msg.sab ? instance.exports.seat_serve : WebAssembly.promising(instance.exports.seat_serve);
@@ -344,6 +407,20 @@ function createSeat(m) {
   return out;
 }
 
+// Release what an earlier tab's seat endorsed, from its journal's text (wasm `seat_recover`).
+async function recover(msg) {
+  const put = (s) => { const b = enc.encode(s); const p = instance.exports.seat_alloc(b.length); view(p, b.length).set(b); return [p, b.length]; };
+  const [ap, al] = put(msg.args || "");
+  const [jp, jl] = put(msg.journal || "");
+  const run = initMode === "sab" ? instance.exports.seat_recover : WebAssembly.promising(instance.exports.seat_recover);
+  const len = await run(ap, al, jp, jl);
+  const report = JSON.parse(dec.decode(view(instance.exports.seat_report(), len)));
+  instance.exports.seat_free(ap, al);
+  instance.exports.seat_free(jp, jl);
+  if (hostErrors.length) report.host_errors = hostErrors.slice(-8);
+  postMessage({ type: "recovered", report });
+}
+
 const fail = (err) => postMessage({ type: "error", error: `${err}\n${(err && err.stack) || ""}` });
 let ready = null;
 onmessage = (e) => {
@@ -353,4 +430,5 @@ onmessage = (e) => {
   else if (m.type === "init") ready = init(m).catch(fail);
   else if (m.type === "serve") ready.then(() => instance && serve(m)).catch(fail);
   else if (m.type === "create-seat") ready.then(() => postMessage({ type: "create-seat", result: createSeat(m) })).catch(fail);
+  else if (m.type === "recover") ready.then(() => instance && recover(m)).catch(fail);
 };

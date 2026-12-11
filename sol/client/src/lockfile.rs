@@ -111,7 +111,8 @@ impl Lock {
 pub struct Terms<'a> {
     pub subject: Address,
     pub quorum: u8,
-    pub seats: &'a [Address],
+    /// The seats (by address and by measurement) and provers whose readings count, fixed here.
+    pub lists: &'a crate::sentry::Lists,
     pub bounty: u64,
     pub deadline_slots: u64,
     pub watch: Watch,
@@ -135,11 +136,12 @@ pub struct Watch {
 use crate::{r, w};
 
 /// The instruction builders of one deployment of the attestation program, its escrows of the
-/// deployment's DREGG mint.
+/// deployment's DREGG mint, reading seats of the base program `base`.
 #[derive(Clone, Copy, Debug)]
 pub struct AttIx {
     pub program: Address,
     pub mint: Address,
+    pub base: Address,
 }
 
 impl AttIx {
@@ -152,7 +154,8 @@ impl AttIx {
     }
 
     /// `Create` for `lock`; the attestation account must exist, this program's, of
-    /// [`pqtlsn_lockfile_attestation::len`] zero bytes (see [`Self::account_len`]).
+    /// [`pqtlsn_lockfile_attestation::len`] zero bytes (see [`Self::account_len`]). Refused if
+    /// the lists are.
     #[allow(clippy::too_many_arguments)]
     pub fn create(
         &self,
@@ -163,12 +166,11 @@ impl AttIx {
         authority: Option<Address>,
         t: &Terms<'_>,
         lock: &Lock,
-    ) -> Instruction {
+    ) -> crate::profile::Res<Instruction> {
         let mut d = vec![0u8];
         d.extend(t.subject.as_ref());
         d.push(t.quorum);
-        d.push(t.seats.len() as u8);
-        t.seats.iter().for_each(|s| d.extend(s.as_ref()));
+        d.extend(t.lists.wire()?);
         d.extend(t.bounty.to_le_bytes());
         d.extend(t.deadline_slots.to_le_bytes());
         d.extend((lock.entries.len() as u16).to_le_bytes());
@@ -193,11 +195,12 @@ impl AttIx {
         if let Some(a) = authority {
             accounts.push(AccountMeta::readonly_signer(a));
         }
-        self.ix(accounts, d)
+        Ok(self.ix(accounts, d))
     }
 
-    pub fn account_len(lock: &Lock) -> usize {
-        la::len(lock.entries.len(), lock.heap_len())
+    /// The attestation's bytes for `lock` under `quorum` (each entry keeps the seats it counted).
+    pub fn account_len(lock: &Lock, quorum: u8) -> usize {
+        la::len(lock.entries.len(), usize::from(quorum), lock.heap_len())
     }
 
     pub fn post(&self, payer: Address, att: Address, batch: &[u8]) -> Instruction {
@@ -229,10 +232,10 @@ impl AttIx {
         crate::pda(&[la::layout::FLAG_SEED, att, &index.to_le_bytes(), &[kind]], &self.program)
     }
 
-    /// `Flag {index, kind}` with the reading `request` under `source_sentry` (the attestation's
-    /// sentry for a yank, its OSV sentry for an advisory), `payer` paying a new flag's rent. A
-    /// flag's confirmation while the pool pays needs `requester_tokens`, one per counted seat in
-    /// seat order ([`flag_payees`]); otherwise they are not read.
+    /// `Flag {index, kind}` with the reading `request` (served by `seat`) under `source_sentry`
+    /// (the attestation's sentry for a yank, its OSV sentry for an advisory), `payer` paying a new
+    /// flag's rent. A flag's confirmation while the pool pays needs `requester_tokens`, one per
+    /// counted seat in the order counted ([`flag_payees`]); otherwise they are not read.
     #[allow(clippy::too_many_arguments)]
     pub fn flag(
         &self,
@@ -242,6 +245,7 @@ impl AttIx {
         kind: u8,
         source_sentry: Address,
         request: Address,
+        seat: Address,
         requester_tokens: &[Address],
     ) -> Instruction {
         let mut accounts = vec![
@@ -250,6 +254,7 @@ impl AttIx {
             w(self.flag_address(&att, index, kind)),
             r(source_sentry),
             r(request),
+            r(crate::attest::attestation_address(&self.base, &seat)),
             w(self.escrow(&att)),
             r(self.mint),
             r(crate::TOKEN_2022),
@@ -261,23 +266,16 @@ impl AttIx {
 }
 
 /// The requesters a `Flag` with `request` (from `seat`, of `requester`) would pay if it confirms
-/// the flag whose account is `flag` (None if not created yet), in seat order: the counted ones
-/// and this one. Empty unless that reaches `quorum`.
+/// the flag whose account is `flag` (None if not created yet), in the order counted: the counted
+/// ones, then this one. Empty unless that reaches `quorum`.
 pub fn flag_payees(att: &[u8], flag: Option<&[u8]>, seat: &Address, requester: &Address) -> Vec<Address> {
     let Some(v) = la::View::new(att) else { return vec![] };
-    let Some(k) = v.seat_index(seat) else { return vec![] };
     let fv = flag.and_then(la::FlagView::new);
-    if fv.is_some_and(|f| f.confirmed()) {
+    if fv.is_some_and(|f| f.confirmed() || f.counted(seat)) {
         return vec![];
     }
-    let mut out = Vec::new();
-    for j in 0..la::layout::MAX_SEATS {
-        if j == k {
-            out.push(*requester);
-        } else if let Some((_, q, _, _)) = fv.and_then(|f| f.evidence(j)) {
-            out.push(q);
-        }
-    }
+    let mut out: Vec<Address> = fv.map(|f| (0..f.n_counted()).filter_map(|k| f.evidence(k)).map(|e| e.requester).collect()).unwrap_or_default();
+    out.push(*requester);
     if out.len() >= usize::from(v.quorum()) {
         out
     } else {
@@ -311,6 +309,23 @@ pub fn artifact(sentry_program: &Address, sentry: &Address, krate: &str, version
 /// A seat's reading of an artifact.
 pub fn seat_reading(sentry_program: &Address, artifact: &Address, seat: &Address) -> Address {
     crate::pda(&[SR::SEED, artifact.as_ref(), seat.as_ref()], sentry_program)
+}
+
+/// Every seat reading of `sentry` (of the sentry program `sentry_program`): `(address, reading)`.
+pub fn seat_readings(
+    chain: &crate::net::Chain,
+    sentry_program: &Address,
+    sentry: &Address,
+) -> crate::profile::Res<Vec<(Address, pqtlsn_registry_sentry::SeatReading)>> {
+    let filters = serde_json::json!([
+        {"memcmp": {"offset": 0, "bytes": base58(&SR::MAGIC)}},
+        {"memcmp": {"offset": SR::SENTRY, "bytes": base58(sentry)}},
+    ]);
+    Ok(chain
+        .program_accounts(sentry_program, filters)?
+        .into_iter()
+        .filter_map(|(a, d)| Some((a, pqtlsn_registry_sentry::SeatReading::from_bytes(&d)?)))
+        .collect())
 }
 
 /// The attestations of `program` (the attestation program), of `subject` if given:

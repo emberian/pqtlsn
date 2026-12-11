@@ -9,32 +9,14 @@ use pqtlsn_test_support as common;
 
 use common::server::ServerFault;
 use pqtlsn_crypto::tls13::{CipherSuite, NamedGroup};
-use pqtlsn_mpc::net::Link;
 use pqtlsn_mpc::remote::{connect_prover_link, serve_notary_link, NotaryConfig, NotaryLimits};
 use pqtlsn_mpc::session::{Config, Engine, Mode};
+use pqtlsn_transport::relay::TcpLink;
 use pqtlsn_transport::trace::Recording;
-use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::time::Duration;
 
 const REQUEST: &[u8] =
     b"GET /v1/models HTTP/1.1\r\nHost: notary.test\r\nAuthorization: Bearer sk-live-0123456789abcdefghijklmnop\r\nConnection: close\r\n\r\n";
-
-/// A TCP socket as a [`Link`].
-struct TcpLink(TcpStream);
-
-impl Link for TcpLink {
-    fn send(&mut self, b: &[u8]) -> std::io::Result<()> {
-        self.0.write_all(b)
-    }
-    fn recv(&mut self, buf: &mut [u8], timeout: Duration) -> std::io::Result<usize> {
-        self.0.set_read_timeout(Some(timeout.max(Duration::from_millis(1))))?;
-        self.0.read(buf)
-    }
-    fn close(&mut self) {
-        let _ = self.0.shutdown(std::net::Shutdown::Both);
-    }
-}
 
 fn main() {
     let dir = std::path::PathBuf::from(std::env::args().nth(1).expect("usage: record_trace <dir>"));

@@ -181,9 +181,9 @@ request when the reading is recorded. So front-running a `Fill`, or a `Record`, 
 - **Keepers racing for one item.** The first reading recorded per seat is the one that counts, so a second
   keeper's reading from the same seat earns nothing. This is a race, not front-running: the reading is theirs or
   it is not. The CLI keepers (`pqtlsn-sol lockfile keep` and `lockfile watch`) look before they pay: a sol-pqtlsn request with the same
-  template from the same seat, still in flight, is another keeper's **claim**, and they skip that reading. The
-  claim needs no program change and cannot be had for free: it is a paid request, and if it concludes, its
-  reading pays its own requester. An abandoned one blocks only until its deadline.
+  template from the same seat, still in flight, is another keeper's reading under way, and they skip it. That
+  check needs no program change and cannot be had for free: the other reading is a paid request, and if it
+  concludes, it pays its own requester. An abandoned one blocks only until its deadline.
 - **A requester with no DREGG account** cannot hold up a `Fill`. Anyone can create its associated account without
   its signature, and the CLI's `Fill` does.
 - **Nobody loses escrowed money on blame.** Bounties pay for readings delivered by seats the payer chose,
@@ -381,14 +381,13 @@ small project's, pinning `time = "=0.3.36"` (OSV lists GHSA-r6v5-fh4h-64xc and R
 | `watch`, round 2 | the same 15 ordinary requests, no notarized reading, no transaction |
 
 A withdrawn advisory and an undone yank (the latest reading recorded, the evidence kept), the pool
-kept until the watch ends, and every refusal of `Flag` are LiteSVM tests (`sol/client/tests/lockfile.rs`). The keepers' claim check has not met a rival keeper yet: no run has had two.
+kept until the watch ends, and every refusal of `Flag` are LiteSVM tests (`sol/client/tests/lockfile.rs`). The keepers' in-flight check has not met a rival keeper yet: no run has had two.
 
 The keeper's transactions per reading (CU):
 
 | tx | CU |
 |---|---|
 | create_request | 29,047 to 41,047 |
-| commit / write / seal | 18,101 to 25,655 / 513 to 518 / 2,626 to 3,311 |
 | open | 619,588 to 954,998 |
 | sentry `Record` with the seat reading | 19,612 to 22,575 (first reading per seat; 377 B) |
 | settle / close_buffer / close_request | 17,287 / 950 / 4,728 |

@@ -315,11 +315,11 @@ fn spec(body: &Value, max_seat_fee: u64, direct: bool) -> Result<Spec, String> {
     let question = Question {
         request,
         query,
-        seat,
+        seats: vec![seat],
         pool: None,
         seat_fee,
         deadline_slots: body.get("deadline_slots").and_then(Value::as_u64),
-        check: pqtlsn_sol_wire::policy::Check::Off,
+        check: None,
         spki_sha256: None,
         template: None,
     };
@@ -524,9 +524,10 @@ fn prove(ctx: &Ctx, spec: &Spec, reach: Reach, out: &Out) -> Res<Value> {
     let mut q = spec.question.clone();
     let request = match spec.existing {
         Some(r) => {
-            // An existing request: its own seat and template, which the answer checks.
+            // An existing request: its own seats and template, which the answer checks (the job's
+            // way reaches the first it lists).
             let d = crate::finish::request(ctx, &r)?;
-            q.seat = d[rq::SEAT..rq::SEAT + 32].try_into().expect("32 bytes");
+            q.seats = rq::seats(&d).ok_or("not a request listing 1 to 4 seats")?.to_vec();
             r
         }
         None => answer::create(ctx, &q, out)?.request,
@@ -684,7 +685,8 @@ mod tests {
         use pqtlsn_sol_wire::policy::{self, Engine, SeatKind};
         let s =
             spec(&body(json!({ "check": "tags", "engine": "resumption", "pool": true, "prover_fee": 9, "pay_on_match": true })), 300, false).unwrap();
-        let asked = s.question.policy();
+        assert!(s.question.check.is_none() && s.question.pool.is_none(), "self-proving, the default check (none)");
+        let asked = s.question.policy(policy::Check::Off);
         assert_eq!(
             asked,
             policy::Request {

@@ -111,13 +111,15 @@ test("a closed devnet request's response is opened from its transactions, every 
     assert.match(text, /There is no account at this address now/);
     assert.match(text, /✓ TLS_CHACHA20_POLY1305_SHA256/);
     assert.match(text, /✓ opens the pad commitment/);
-    assert.match(text, /✓ opens the secret commitment the seat signed/);
+    assert.match(text, /✓ opens the secret commitment of the statement/);
     assert.match(text, /✓ verifies under the seat's key \(one-time leaf \d+\)/);
+    assert.match(text, /✓ is the R the Commit carried/);
+    assert.match(text, /✓ opens the lock its endorsement signed/);
     assert.match(text, /✓ is the statement's, as the program found at Commit/);
     const tags = await page.$$eval("td", (tds) => tds.map((t) => t.textContent).filter((t) => /verifies|fails/.test(t)));
     assert.ok(tags.length >= 1 && tags.every((t) => t.startsWith("✓ verifies")), `record tags: ${tags}`);
     assert.ok(text.includes(CLOSED.body), "the decrypted body holds the server's answer");
-    assert.ok(text.includes(`Vouched for by seat ${CLOSED.seat}`));
+    assert.ok(text.includes(`Served by seat ${CLOSED.seat}`));
     assert.doesNotMatch(text, /✗/);
     await page.setViewportSize({ width: 390, height: 800 });
     assert.ok((await page.evaluate(() => document.documentElement.scrollWidth)) <= 390, "nothing overflows a phone's width");
@@ -126,26 +128,33 @@ test("a closed devnet request's response is opened from its transactions, every 
   }
 });
 
-test("the same request with one ciphertext byte changed in its Write fails its tag and the seat's signature", { skip: NO_PW || (LIVE && "replay only"), timeout: 120000 }, async () => {
+test("the same request with one ciphertext byte changed in its Write fails its tag and R, and the seat's endorsement of the Commit's R still verifies", { skip: NO_PW || (LIVE && "replay only"), timeout: 120000 }, async () => {
   const { b58decode, b58encode } = await import("../codec.js");
+  const L = JSON.parse(readFileSync(new URL("../layouts.json", import.meta.url)));
+  // A byte inside record 0's ciphertext: past the endorsement and the record's 5-byte header.
+  const target = L.request_consts.BUFFER_RECORDS - L.request_consts.BUFFER_HEAD + 10;
   const flip = (tape) => {
     for (const [k, tx] of Object.entries(tape)) {
       if (!k.startsWith("getTransaction")) continue;
       for (const ix of tx.transaction.message.instructions) {
         const d = b58decode(ix.data);
-        if (d[0] !== 23 || d.length < 600) continue; // WRITE, with record 1's ciphertext in it
-        d[1 + 4 + 600] ^= 1;
+        if (d[0] !== L.tags.WRITE) continue;
+        const offset = d[1] | (d[2] << 8) | (d[3] << 16) | (d[4] << 24);
+        const i = target - offset;
+        if (i < 0 || 5 + i >= d.length) continue;
+        d[5 + i] ^= 1;
         ix.data = b58encode(d);
         return;
       }
     }
-    throw new Error("no Write in the recording");
+    throw new Error("no Write of record 0 in the recording");
   };
   const { text, done } = await open(`request/${CLOSED.request}`, CLOSED.tape, flip);
   try {
     assert.match(text, /✗ fails/, "a record fails its tag");
-    assert.match(text, /✗ does not verify under the seat's key/, "R is not what the seat signed");
-    assert.match(text, /✓ opens the secret commitment the seat signed/, "the secret is still the seat's: only the records changed");
+    assert.match(text, /✗ is the R the Commit carried/, "the records are not the ones committed");
+    assert.match(text, /✓ verifies under the seat's key/, "the endorsement names the Commit's R, which the changed Write does not touch");
+    assert.match(text, /✓ opens the secret commitment of the statement/, "the secret is still the seat's: only the records changed");
   } finally {
     await done();
   }
@@ -215,18 +224,18 @@ test("a closed request's query is answered by the program's own extractor on the
   }
 });
 
-// A seat whose owner could not pay for its release (closed since): it stayed silent on a sealed response, which the page tells from a
-// request that was never sealed by reading the request's own transactions.
+// A seat that endorsed a commitment under the authenticated engine and never released it: the
+// request's Settle logged the silence against it (pqtlsn/silent), which the seat's own
+// transactions carry.
 const SILENT = { seat: "Aa4wigmJRvGZFSyyhJGQfqBNSXqSgVrEPdNtuZJ2ds7y", request: "7m6CuGFzDtuBv2d2aAKchVz2gXfifrBAsCkB6CPPaheS", tape: "devnet-Aa4wigmJ.json" };
 
-test("a seat's silence is told from the ledger: a sealed response it never released", { skip: NO_PW, timeout: 300000 }, async () => {
+test("a seat's silence is told from the ledger: a commitment it endorsed and never released, logged at Settle", { skip: NO_PW, timeout: 300000 }, async () => {
   const { text, errors, unrecorded, done } = await open(`seat/${SILENT.seat}`, SILENT.tape);
   try {
     assert.deepEqual(unrecorded, []);
     assert.deepEqual(errors, []);
-    assert.match(text, /Closed for good \(tombstone PQSLSEAX\)/);
-    assert.match(text, /0 releases, 1 silence/);
-    assert.ok(text.includes(`${SILENT.request}silent: the response was sealed and the seat released nothing`));
+    assert.match(text, /0 releases, 1 silence logged against it/);
+    assert.ok(text.includes(`${SILENT.request}silent: the commitment landed inside the commit-by bound it signed and it did not release by the release end (logged against it)`));
   } finally {
     await done();
   }

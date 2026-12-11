@@ -80,7 +80,7 @@ impl Chain {
         let cluster = Cluster { program_id: addr("programs.base", &p.programs.base)?, genesis: addr("genesis", &p.genesis)? };
         let endpoints: Vec<&str> = p.rpc.iter().map(String::as_str).collect();
         let rpc = RpcChain::new(cluster, &endpoints, p.commitment.chain()).map_err(|e| format!("rpc: {e}"))?;
-        let mut programs = vec![(cluster.program_id, Program::Base), (crate::TOKEN_2022, Program::Token)];
+        let mut programs = vec![(cluster.program_id, Program::Base), (crate::TOKEN_2022, Program::Token), (crate::SYSTEM, Program::System)];
         let pr = &p.programs;
         for (key, v, program) in [
             ("escrow", &pr.escrow, Program::Escrow),
@@ -277,10 +277,16 @@ impl Chain {
     /// it fits 1,232 bytes, else v1 if the cluster takes it, else an error saying so; the profile's
     /// priority fee and the compute limit ride along). Returns once the profile's commitment has it.
     pub fn send(&self, what: &str, ixs: &[Instruction], signers: &[&Keypair]) -> Res<Landed> {
+        self.send_priced(what, ixs, signers, self.priority_fee)
+    }
+
+    /// [`Chain::send`] offering `priority_fee` micro-lamports a compute unit instead of the
+    /// profile's: a transaction that must land inside a window (a seat's release).
+    pub fn send_priced(&self, what: &str, ixs: &[Instruction], signers: &[&Keypair], priority_fee: u64) -> Res<Landed> {
         self.check()?;
         let start = Instant::now();
         let blockhash = self.rpc.latest_blockhash().map_err(|e| format!("{what}: {e}"))?;
-        let (tx, format) = transaction(ixs, signers, &blockhash, self.priority_fee, || self.v1()).map_err(|e| format!("{what}: {e}"))?;
+        let (tx, format) = transaction(ixs, signers, &blockhash, priority_fee, || self.v1()).map_err(|e| format!("{what}: {e}"))?;
         self.rpc.submit(&tx, soltx::SUBMIT_TIMEOUT).map_err(|e| format!("{what}: {}", explain(&e, ixs, &signers[0].address(), &self.programs)))?;
         let cu = self
             .call(
@@ -421,11 +427,23 @@ fn explain_err(m: &str, ixs: &[Instruction], payer: &Address, programs: &[(Addre
     };
     let known = programs.iter().find(|(a, _)| *a == ix.program).map(|(_, p)| *p);
     let program = known.map_or_else(|| base58(&ix.program), |p| format!("{} {}", p.name(), base58(&ix.program)));
+    // A custom code is the code of the program that failed first: the innermost, which the logs
+    // name first ("Program <id> failed: …"). When the instruction's program called another (the
+    // system program to create an account, Token-2022 to move DREGG) and that one failed, the code
+    // is the callee's, never to be read in the caller's table.
+    let raiser = logs.iter().find_map(|l| l.strip_prefix("Program ").and_then(|r| r.split_once(" failed: ")).map(|(p, _)| p.to_string()));
+    let callee = raiser.filter(|r| *r != base58(&ix.program)).map(|r| (programs.iter().find(|(a, _)| base58(a) == r).map(|(_, p)| *p), r));
     let what = &ie[1];
     let why = match what.get("Custom").and_then(Value::as_u64) {
         Some(n) => {
             let n = u32::try_from(n).ok()?;
-            known.and_then(|p| crate::errors::describe(p, n)).unwrap_or_else(|| format!("error {n}"))
+            match &callee {
+                Some((inner, id)) => {
+                    let name = inner.map_or_else(|| id.clone(), |p| p.name().to_string());
+                    format!("in its call to {name}: {}", inner.and_then(|p| crate::errors::describe(p, n)).unwrap_or_else(|| format!("error {n}")))
+                }
+                None => known.and_then(|p| crate::errors::describe(p, n)).unwrap_or_else(|| format!("error {n}")),
+            }
         }
         None => match what.as_str() {
             Some("MissingRequiredSignature") => "a signature it needs is missing".into(),
@@ -487,6 +505,21 @@ mod tests {
                 base58(&crate::TOKEN_2022)
             )
         );
+        // Devnet, `seat create` with too little SOL: the system program's code 1 under CreateSeat,
+        // not the base program's WRONG_STATE.
+        let programs3 = [(base, Program::Base), (crate::TOKEN_2022, Program::Token), (crate::SYSTEM, Program::System)];
+        let e = preflight(
+            "{\"InstructionError\":[0,{\"Custom\":1}]}",
+            &[
+                format!("Program {} invoke [1]", base58(&base)).as_str(),
+                "Program 11111111111111111111111111111111 invoke [2]",
+                "Transfer: insufficient lamports 1000, need 2672640",
+                "Program 11111111111111111111111111111111 failed: custom program error: 0x1",
+                format!("Program {} failed: custom program error: 0x1", base58(&base)).as_str(),
+            ],
+        );
+        let m = explain(&e, &ixs, &[5; 32], &programs3);
+        assert!(m.contains("in its call to the system program: ResultWithNegativeLamports: too little SOL") && !m.contains("WRONG_STATE"), "{m}");
         // A program this profile does not name: its address and the bare code.
         let e = preflight("{\"InstructionError\":[0,{\"Custom\":7}]}", &[]);
         let other = [Instruction { program: [3; 32], accounts: vec![], data: vec![] }];

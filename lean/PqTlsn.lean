@@ -12,6 +12,7 @@ import PqTlsn.Circuit.Arith
 import PqTlsn.Circuit.MulMod
 import PqTlsn.Circuit.RespCheck
 import PqTlsn.Circuit.RequestTag
+import PqTlsn.Circuit.Agree
 import PqTlsn.Circuit.KeyUpdate
 import PqTlsn.Circuit.Text
 import PqTlsn.Circuit.AppStage

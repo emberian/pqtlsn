@@ -61,9 +61,9 @@ without notice, and nothing on devnet is worth money. Research code, not audited
 runs a seat is honest: a consumer of answers trusts the seat keys it chose to pin, and nothing else.</p>
 <p><strong>With only this browser</strong> you can hold a seat for someone else's request: connect a wallet
 (set to devnet) or make a throwaway key here and fund it with devnet SOL, then "Create seat". Give the seat's
-account address to a requester; their request names it. When their prover is ready it gives you its
+account address to a requester; their request lists it. When their prover is ready it gives you its
 registration: paste it and "Serve". The seat checks the server's certificate and the chain itself, and
-releases only for a request that names it, after the response is committed. "Close seat" ends it and returns its rent but for a small tombstone; a request that names it
+releases only for a request that lists it, after the response is committed. "Close seat" ends it and returns its rent but for a small tombstone; a request it serves
 afterwards is never released and expires, so close it only when no request you serve is open.</p>
 <p><strong>Making a request and proving it needs the native prover</strong>,
 <code>pqtlsn-sol</code>; with <code>pqtlsn-sol prover bridge</code> running, <a href="prove/">a page drives it</a>. Build them from source (<a href="https://github.com/emberian/pqtlsn/blob/main/docs/BUILDING.md">docs/BUILDING.md</a>,

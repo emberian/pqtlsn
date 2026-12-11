@@ -218,7 +218,11 @@ export class Layouts {
     }
     const template = h.TEMPLATE_LEN ? data.slice(data.length - h.TEMPLATE_LEN) : null;
     const url = h.URL.slice(0, Math.min(h.URL_LEN, h.URL.length));
-    return { head: h, queries, queryBytes, queryAt: Q, results, template, url };
+    // The seats it lists (N_SEATS of the MAX_SEATS slots at SEATS); the serving one is SEAT, zero
+    // until a Commit recorded it.
+    const seats = [];
+    for (let k = 0; k < Math.min(h.N_SEATS, c.MAX_SEATS); k++) seats.push(h.SEATS.slice(32 * k, 32 * (k + 1)));
+    return { head: h, queries, queryBytes, queryAt: Q, results, template, url, seats };
   }
 
   /** A `pqtlsn_sol_extract::Query`. */
@@ -308,14 +312,16 @@ export class Layouts {
       case "COMMIT": {
         if (d.length !== T.commit_data.len) throw new Error(`COMMIT data is ${T.commit_data.len} bytes, not ${d.length}`);
         const f = take("commit_data");
-        return { name, statement: this.statement(f.statement), statementBytes: f.statement, buffer_len: f.buffer_len };
+        return { name, statement: this.statement(f.statement), statementBytes: f.statement, pad: f.pad, salt: f.salt, resp_commit: f.resp_commit };
       }
-      case "SEAL": return { name, ...take("seal_data") };
       case "WRITE": {
         const at = T.write_data.fields.find((x) => x.name === "bytes").at;
         return { name, offset: take("write_data").offset, bytes: d.slice(at) };
       }
-      case "RELEASE": return { name, ...take("release_data") };
+      case "RELEASE": {
+        if (d.length !== T.release_data.len) throw new Error(`RELEASE data is ${T.release_data.len} bytes, not ${d.length}`);
+        return { name, ...take("release_data") };
+      }
       case "CREATE_REQUEST": {
         const c = this.createRequestNamed(d);
         return { name, ...c };
@@ -334,12 +340,18 @@ export class Layouts {
     return Object.fromEntries(list.map((a, i) => [a.split(" ")[0], addresses[i]]).filter(([, a]) => a));
   }
 
+  /** The seats a `CREATE_REQUEST` lists: its accounts from the list's `seat...` entry on. */
+  listedSeats(addresses) {
+    const at = (this.L.accounts.CREATE_REQUEST || []).findIndex((a) => a.startsWith("seat"));
+    return at < 0 ? [] : addresses.slice(at);
+  }
+
   createRequestNamed(d) {
     const c = this.createRequest(d);
     // The generator names the variable fields as LAYOUTS.md prints them.
     return {
       nonce: c.nonce, prover_fee: c.prover_fee, seat_fee: c.seat_fee, deadline_slot: c.deadline_slot,
-      claim_window: c.claim_window, mode: c.mode, shape: c.shape, prover_pay: c.prover_pay, check: c.check,
+      mode: c.mode, shape: c.shape, prover_pay: c.prover_pay, check: c.check,
       prover: c.prover, spki_sha256: c.spki_sha256, server_name: c.name,
       template: c.template, template_bytes: c["template bytes"], url: c.url, queries: c.queries, queryBytes: c.queryBytes,
     };

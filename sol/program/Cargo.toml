@@ -26,5 +26,24 @@ pqtlsn-sbf-crypto = { path = "../sbf-crypto" }
 pqtlsn-sol-extract = { path = "../extract" }
 pqtlsn-attest = { path = "../attest", features = ["ladder"] }
 
+[dev-dependencies]
+# `tests/`: LiteSVM runs of the program `cargo-build-sbf` built (`SOL_PQTLSN_SO`, or
+# `sol/target/deploy`), its instructions laid out from `pqtlsn-sol-wire`, the response records
+# sealed with `pqtlsn-crypto`, the seats' endorsements signed with their Jorts signer.
+litesvm = "0.18.3"
+solana-address = { version = "=2.8.0", features = ["curve25519"] }
+solana-account = "4.7"
+solana-clock = "=3.2.1"
+solana-compute-budget-interface = "3.1"
+solana-instruction = "~3.5.0"
+solana-instruction-error = "~2.5.0"
+solana-keypair = "3.1.2"
+solana-signer = "3.0.1"
+solana-transaction = "4.3"
+solana-transaction-error = "~3.4.0"
+base64 = "0.22"
+pqtlsn-crypto = { path = "../../crates/pqtlsn-crypto" }
+pqtlsn-sol-seat = { path = "../seat-lib" }
+
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("solana"))'] }

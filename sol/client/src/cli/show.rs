@@ -164,8 +164,15 @@ fn request(ctx: &Ctx, address: &Address, d: &[u8], out: &mut Out) -> Res<()> {
     out.set("url", url);
     out.set("queries", queries);
     let mode = if d[rq::MODE] == rq::MODE_SELF { "self-proving" } else { "pool" };
-    out.line(format!("  seat    {}   {mode}", seat_label(ctx, &arr32(d, rq::SEAT))));
-    out.set("seat", b58(&arr32(d, rq::SEAT)));
+    let listed: Vec<Address> = rq::seats(d).map(<[Address]>::to_vec).unwrap_or_default();
+    let serving = arr32(d, rq::SEAT);
+    let seats: Vec<String> = listed.iter().map(|s| seat_label(ctx, s)).collect();
+    let served = if serving == [0; 32] { String::new() } else { format!("   served by {}", seat_label(ctx, &serving)) };
+    out.line(format!("  seats   {}   {mode}{served}", seats.join(" or ")));
+    out.set("seats", listed.iter().map(b58).collect::<Vec<_>>());
+    if serving != [0; 32] {
+        out.set("seat", b58(&serving));
+    }
     out.set("requester", b58(&arr32(d, rq::REQUESTER)));
     out.set("mode", mode);
     let submitter = arr32(d, rq::SUBMITTER);
@@ -190,6 +197,9 @@ fn request(ctx: &Ctx, address: &Address, d: &[u8], out: &mut Out) -> Res<()> {
         let code = u32_at(d, rq::RESULT_CODE);
         out.line(format!("  result  code {code:#x}"));
         out.set("result_code", code);
+    } else if let Some(end) = rq::release_end_of(d) {
+        out.line(format!("  release until slot {end} (the seat's commit-by slot {} + {})", u64_at(d, rq::COMMIT_BY), rq::RELEASE_WINDOW_SLOTS));
+        out.set("release_end", end);
     } else {
         out.line(format!("  until   slot {} (deadline)", u64_at(d, rq::DEADLINE_SLOT)));
     }
@@ -201,7 +211,12 @@ fn request(ctx: &Ctx, address: &Address, d: &[u8], out: &mut Out) -> Res<()> {
         out.set("fees", json!({"prover": f.prover, "seat": f.seat, "builders": f.builder(), "total": f.total()}));
     }
     if rq::check(d).unwrap_or(0) != 0 {
-        out.line(format!("  check   the response is checked in the computation; a pool prover's bond {} DREGG", dregg(rq::bond(d).unwrap_or(0))));
+        let check = if rq::check(d).unwrap_or(0) & rq::CHECK_CLOSE != 0 { "tags+close" } else { "tags" };
+        out.line(format!(
+            "  check   {check}: the response is checked in the computation; a pool prover's bond {} DREGG",
+            dregg(rq::bond(d).unwrap_or(0))
+        ));
+        out.set("check", check);
     }
     Ok(())
 }
@@ -226,7 +241,7 @@ fn seat(ctx: &Ctx, address: &Address, d: &[u8], out: &mut Out) -> Res<()> {
     out.line(format!("seat {} {state}", seat_label(ctx, address)));
     out.line(format!("  owner   {}", b58(&owner)));
     out.line(format!(
-        "  key     epoch {}, {leaves} of 1,024 leaves unused (a release or a rotation spends one), expires at slot {expiry}",
+        "  key     epoch {}, {leaves} of 1,024 leaves unused (a committed endorsement or a rotation spends one), expires at slot {expiry}",
         u32_at(d, st::EPOCH)
     ));
     out.line(format!("  link    {} (Keccak-256 of its ML-DSA-87 key)", pqtlsn_crypto::hex(&link)));

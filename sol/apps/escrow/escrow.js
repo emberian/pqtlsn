@@ -489,8 +489,12 @@ async function poolProve(bet, b, url) {
   const tpl = getTemplate(url);
   const builderToken = await ata(svc.builder, C.mint);
   const reqTok = await ata(signer.address, C.mint);
-  const { ix, request } = await poolRequestIx({ L, pda, program: C.programs.sol, mint: b58decode(C.mint), builderToken }, signer.publicKey, reqTok, b58decode(svc.seat),
-    { nonce: slot, proverFee: 0, seatFee: 0, deadlineSlot: slot + 3000n, claimWindow: 300, prover: svc.prover, spki, name: b.name, templateBytes: tpl.encoded, url, query: b.query });
+  // A pool request is checked by default. The CLI decides between tags+close and tags by whether its
+  // probe of the server saw close_notify; this page cannot open a TLS connection, so it asks for
+  // tags, which a server that never sends close_notify can still answer (its bond: the seat fee
+  // and its builders' share, 0 here).
+  const { ix, request } = await poolRequestIx({ L, pda, program: C.programs.sol, mint: b58decode(C.mint), builderToken }, signer.publicKey, reqTok, [b58decode(svc.seat)],
+    { nonce: slot, proverFee: 0, seatFee: 0, deadlineSlot: slot + 3000n, check: L.check.TAGS, prover: svc.prover, spki, name: b.name, templateBytes: tpl.encoded, url, query: b.query });
   const r = b58encode(request);
   let p = null;
   try {
@@ -502,7 +506,7 @@ async function poolProve(bet, b, url) {
     if (!(e instanceof SendError && e.outcome === "unknown")) { pending.drop(key); throw e; }
     blog(`${e.message}: this page follows the request from the chain`, "warn");
   }
-  blog(h("span", {}, "pool request ", addr(r, explorerLink(C, `request/${r}`)), ". The daemon polls every 20 s, claims it, runs the session with its seat, and opens the response on-chain: about one to two minutes."));
+  blog(h("span", {}, "pool request ", addr(r, explorerLink(C, `request/${r}`)), ". The daemon polls every 20 s, runs the session with its seat, commits the response with the seat's endorsement, and opens it on-chain once the seat released: about one to two minutes."));
   await carryOn(bet, b, p);
 }
 
@@ -601,9 +605,13 @@ async function carryOn(bet, b, p) {
       p.submitted = true;
       save();
     }
-    // An unclaimed request past its deadline stays OPEN until a Settle expires it (its fees back).
-    const lapsed = name === "OPEN" && BigInt(await C.rpc.slot()) > BigInt(r.head.DEADLINE_SLOT);
-    const concluded = lapsed || !["OPEN", "CLAIMED", "COMMITTED", "RELEASED"].includes(name);
+    // An uncommitted request past its deadline stays OPEN, and a committed one its seat did not
+    // release by the release end (its COMMIT_BY plus RELEASE_WINDOW_SLOTS) stays COMMITTED, until a
+    // Settle expires it (its fees back).
+    const now = name === "OPEN" || name === "COMMITTED" ? BigInt(await C.rpc.slot()) : 0n;
+    const lapsed = (name === "OPEN" && now > BigInt(r.head.DEADLINE_SLOT))
+      || (name === "COMMITTED" && now > BigInt(r.head.COMMIT_BY) + BigInt(L.request_consts.RELEASE_WINDOW_SLOTS));
+    const concluded = lapsed || !["OPEN", "COMMITTED", "RELEASED"].includes(name);
     if (concluded && (p.submitted || name !== "FULFILLED")) {
       await finish(p, r);
       p.closed = true;
@@ -642,15 +650,25 @@ async function finish(p, r) {
   const reqTok = await ata(me, C.mint);
   const ixs = [];
   if (!hd.SETTLED) {
-    const [seatAcc] = await freshAccounts(C.rpc, [b58encode(hd.SEAT)]);
-    const kind = seatAcc?.owner === C.programs.sol ? LL.kind(seatAcc.data).kind : null;
-    const ownerBytes = kind === "seat_closed" ? LL.seatClosed(seatAcc.data).OWNER : kind === "seat" ? LL.seat(seatAcc.data).OWNER : null;
-    const owner = ownerBytes ? b58encode(ownerBytes) : null;
-    if (!owner) throw new Error(`the request's seat ${b58encode(hd.SEAT)} is gone: it cannot be settled here`);
+    // The serving seat's owner is paid from a committed request; an uncommitted one has no serving
+    // seat (SEAT zero), and Settle reads neither the seat nor its owner's account: the first listed
+    // seat and the requester's own account fill those places.
+    const committed = hd.SEAT.some((x) => x);
+    let seat = hd.SEAT, ownerTok = reqTok;
     const prover = b58encode(hd.SUBMITTER).replace(/^1{32}$/, me);
     const wallet = hd.BUILDER_WALLET && hd.BUILDER_WALLET.some((x) => x) ? b58encode(hd.BUILDER_WALLET) : C.services.builder;
-    for (const o of new Set([prover, me, owner])) ixs.push(await createAtaIx(me, o, C.mint));
-    ixs.push(await settleIx({ L, pda, program: C.programs.sol, mint: b58decode(C.mint) }, b58decode(p.request), hd.SEAT, await ata(prover, C.mint), reqTok, await ata(owner, C.mint), await ata(wallet, C.mint)));
+    const atas = new Set([prover, me]);
+    if (committed) {
+      const [seatAcc] = await freshAccounts(C.rpc, [b58encode(hd.SEAT)]);
+      const kind = seatAcc?.owner === C.programs.sol ? LL.kind(seatAcc.data).kind : null;
+      const ownerBytes = kind === "seat_closed" ? LL.seatClosed(seatAcc.data).OWNER : kind === "seat" ? LL.seat(seatAcc.data).OWNER : null;
+      const owner = ownerBytes ? b58encode(ownerBytes) : null;
+      if (!owner) throw new Error(`the request's seat ${b58encode(hd.SEAT)} is gone: it cannot be settled here`);
+      atas.add(owner);
+      ownerTok = await ata(owner, C.mint);
+    } else seat = r.seats[0];
+    for (const o of atas) ixs.push(await createAtaIx(me, o, C.mint));
+    ixs.push(await settleIx({ L, pda, program: C.programs.sol, mint: b58decode(C.mint) }, b58decode(p.request), seat, await ata(prover, C.mint), reqTok, ownerTok, await ata(wallet, C.mint)));
   }
   ixs.push(...await closeSettledIxs({ L, pda, program: C.programs.sol, mint: b58decode(C.mint) }, b58decode(me), b58decode(p.request), hd, reqTok));
   const [sig] = await send([ixs], { spend: { words: `${hd.SETTLED ? "" : "Settle and "}close request ${p.request}: its fee escrow pays as the base program says, then its rent comes back to whoever paid it. Your wallet pays the fee and the rent of any token account the settlement needs that does not exist.` } });

@@ -231,8 +231,6 @@ Measured 2026-12-10 on a Mac, against a local `solana-test-validator` 4.5.0-rc.1
 |---|---|---|---|---|
 | create_request (5 queries, template digest only) | keeper | 24,255 to 31,755 | 1,625 to 1,628 | v1 |
 | session | keeper + seat | 5.2 to 5.7 s wall | | |
-| commit / write / seal | keeper | 20,158 to 23,548 / 511 to 513 / 2,864 to 3,146 | 958 / 3,162 to 3,731 / 341 | legacy / v1 / legacy |
-| release | seat | (about 70k, BUILDING.md) | | v1 |
 | open (whole response) | keeper | 714,485 to 865,069 | 281 | legacy, one transaction |
 | sentry `Record` | keeper | 16,058 to 16,097 | 310 | legacy |
 | settle / close_buffer / close_request | keeper | 6,047 / 948 / 4,727 | 410 / 277 / 377 | legacy |

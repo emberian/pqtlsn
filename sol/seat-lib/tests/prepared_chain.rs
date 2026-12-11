@@ -1,7 +1,7 @@
 //! A prepared session bound to a request account made after it: the bind is admitted by the
-//! chain seat's rule exactly as a hello is (a request that is not claimed, another key's submitter
-//! signature, a far end that is not the request's seat are refused), and the session then
-//! releases after the chain's commitment. (Prepared sessions as such: `pqtlsn-mpc`'s
+//! chain seat's rule exactly as a hello is (a request that is not open, a submitter key the seat
+//! does not serve with the prover's key, a far end that is not the seat are refused), and the
+//! session then releases after the chain's commitment. (Prepared sessions as such: `pqtlsn-mpc`'s
 //! `tests/prepared.rs`.)
 
 use pqtlsn_test_support as common;
@@ -14,7 +14,7 @@ use pqtlsn_mpc::error::MpcError;
 use pqtlsn_mpc::quorum::{statement_digest, verify_release, SignedMessage};
 use pqtlsn_mpc::remote::{bind_prover, prepare_prover, serve_notary, NotaryConfig, NotaryLimits, Prepared, SeatKey, NOT_THE_SEAT};
 use pqtlsn_mpc::session::{Binding, Config, Engine, Mode, ResponseCheck};
-use pqtlsn_sol_seat::chain::{link_key_hash, session_context, solana_address, ChainProver, ChainSeat, FakeChain};
+use pqtlsn_sol_seat::chain::{link_key_hash, session_context, solana_address, ChainProver, ChainSeat, FakeChain, FakeCommitter, Sessions};
 use pqtlsn_sol_seat::jorts::JortsKey;
 use pqtlsn_sol_seat::release_key::JortsSeat;
 use pqtlsn_sol_wire::policy::SeatKind;
@@ -48,7 +48,7 @@ fn solana(seed: &[u8; 32]) -> [u8; 32] {
 
 /// The context of a session for [`ACCT`] submitted by the key of `seed`, on the default chain.
 fn context(seed: &[u8; 32]) -> [u8; 32] {
-    session_context(&FakeChain::default().cluster, &ACCT, &solana(seed))
+    session_context(&FakeChain::default().cluster, &ACCT, &solana(seed), &SEAT)
 }
 
 fn seat_link() -> mldsa::SigningKey {
@@ -75,10 +75,10 @@ fn refusal<T>(r: pqtlsn_mpc::error::Result<T>) -> &'static str {
 }
 
 /// A seat that lists the prover prepares sessions for it while the request does not exist; a bind
-/// then gets exactly what a hello gets: refused for a request that is not claimed, for another
-/// key's submitter signature, never sent to a far end that is not the request's seat; and for the
-/// claimed request the session runs, the seat releases after the commitment, and the statement
-/// the seat signed carries the session id of the binding.
+/// then gets exactly what a hello gets: refused for a request that is not open, for a submitter
+/// key the seat does not list with the prover's key, never sent to a far end that is not the seat;
+/// and for the open request the session runs, the seat endorses, releases after the commitment, and
+/// the statement the seat signed carries the session id of the binding.
 fn a_prepared_session_serves_a_request_made_after_it(engine: Engine) {
     let _g = serial();
     let (pki, policy) = test_pki();
@@ -93,15 +93,19 @@ fn a_prepared_session_serves_a_request_made_after_it(engine: Engine) {
         kind: SeatKind::Daemon,
         view: chain.clone(),
         poll: Duration::from_millis(5),
-        timeout: Duration::from_secs(30),
         releaser: chain.clone(),
+        journal: None,
+        address: SEAT,
         owner: OWNER,
         min_seat_fee: 0,
+        min_seat_fee_checked: 0,
         release_key,
         prover_accounts: Some(vec![(prover_digest, solana(&SUBMITTER_SEED))]),
+        sessions: Sessions::default(),
     };
     let deferred = |seed: [u8; 32]| -> Option<Arc<dyn pqtlsn_mpc::release::DeferredProver>> {
-        Some(Arc::new(ChainProver { view: chain.clone(), committer: chain.clone(), submitter: seed, request: ACCT }))
+        let committer = Arc::new(FakeCommitter { chain: chain.clone(), submitter: solana(&seed) });
+        Some(Arc::new(ChainProver { view: chain.clone(), committer, submitter: seed, request: ACCT, seat: SEAT }))
     };
     let prepared = Prepared::new(2, 2, Duration::from_secs(300));
     let held = prepared.held.clone();
@@ -140,30 +144,30 @@ fn a_prepared_session_serves_a_request_made_after_it(engine: Engine) {
     let prepared_sid = session.parties[0].party.sid;
     assert_eq!(held.held(), 1);
 
-    // A bind for a request that is not claimed: what the hello says of it, and the session is over.
+    // A bind for a request that is not there: what the hello says of it, and the session is over.
     let mut early = prepare();
     early.setup().unwrap();
     let why = refusal(bind_prover(&mut early, &binding, policy.clone(), deferred(SUBMITTER_SEED), seat));
-    assert!(why.starts_with("the request account is not claimed"), "{why}");
+    assert!(why.starts_with("the request account is not open"), "{why}");
     assert!(results.recv().unwrap().is_err());
     drop(early);
 
-    // The request is created, claimed by the submitter, naming the seat.
+    // The request is created, any prover, listing the seat.
     chain.add_seat(SEAT, OWNER, jorts().public_key(), &seat_link().public_key());
-    chain.register(ACCT, solana(&SUBMITTER_SEED), 1_000, template_of(REQUEST));
+    chain.register(ACCT, [0x0d; 32], 1_000, template_of(REQUEST));
 
-    // Another key's signature on the bound session id (under the context that key would sign)
-    // is not the submitter's.
+    // Another Solana key, proven over the bound session id (under the context that key would
+    // sign), is not the one the seat's operator listed with this prover key.
     let mut stranger = prepare();
     stranger.setup().unwrap();
     let theirs = Binding { context: context(&[0x42; 32]), ..binding.clone() };
     let why = refusal(bind_prover(&mut stranger, &theirs, policy.clone(), deferred([0x42; 32]), seat));
-    assert!(why.starts_with("the admission block is not a request address and the Solana signature"), "{why}");
+    assert!(why.starts_with("the notary serves this prover's key only for sessions submitted by the Solana key"), "{why}");
     assert!(results.recv().unwrap().is_err());
     drop(stranger);
     assert_eq!(held.held(), 1, "the two refused sessions hold no place");
 
-    // A request whose seat account names another link key than the far end's: nothing is sent,
+    // A seat account that names another link key than the far end's: nothing is sent,
     // and the session is still whole.
     let other_seat = SeatKey::Keccak256([0x99; 32]);
     assert_eq!(

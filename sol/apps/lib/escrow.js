@@ -19,7 +19,7 @@ export const TYPES = { raw: 0, string: 1, number: 2, bool: 3, null: 4 };
  *  the server's `Date` is required. What the base program's validator (`Query::validate`) refuses
  *  is refused here: a key with a quote, a backslash or a control byte, a content type that is not
  *  visible ASCII without `;`, a JSON query of no JSON type. */
-export function encodeQuery(L, { pointer, type = "number", contentType = "application/json", maxBody = 65536, requireDate = false }) {
+export function encodeQuery(L, { pointer, type = "number", contentType = "application/json", maxBody = 65536, requireDate = true }) {
   const Q = L.query, C = L.query_consts;
   if (!pointer.startsWith("/") && pointer !== "") throw new Error("a JSON pointer starts with /");
   const segs = pointer === "" ? [] : pointer.split("/").slice(1);
@@ -210,7 +210,8 @@ export const segWords = (s) => ("index" in s ? `index ${s.index}` : s.text != nu
 
 /** The `{ pointer, type }` a native prover (`pqtlsn-sol prover bridge` → `pqtlsn-sol ask` → its
  *  `CreateRequest`) turns back into exactly the query bytes `q`, at a request's only query, with
- *  its defaults (application/json, 65,536 body bytes, no Date required); null when no pointer text
+ *  its defaults, which are the CLI's (application/json, 65,536 body bytes, the server's Date
+ *  required: what a bet's skew is checked by); null when no pointer text
  *  does (a key holding `/` or digits, another content type, limit or Date rule, a byte range). */
 export function nativeQuery(L, q) {
   const r = readQuery(L, q);
@@ -224,14 +225,14 @@ export function nativeQuery(L, q) {
 /** A pool request asking exactly a bet's question (`CreateRequest`), its data built field by field
  *  in the order layouts.json's create_request_data lists them, each fixed field at its width; a
  *  field this page has no value for is refused, never guessed. `c` holds nonce, proverFee,
- *  seatFee, deadlineSlot, claimWindow, prover (32 or null for any), spki (32), name,
- *  templateBytes (the encoding), url, query. Accounts as `Ix::create_request`, the requester
- *  paying. */
-export async function poolRequestIx({ L, pda, program, mint, builderToken, token = TOKEN_2022 }, requester, requesterToken, seat, c) {
+ *  seatFee, deadlineSlot, check, prover (32 or null for any), spki (32), name, templateBytes (the
+ *  encoding), url, query. `seats` are the 1 to MAX_SEATS seats it lists, any one of which may
+ *  serve it. Accounts as `Ix::create_request`, the requester paying, the seats last. */
+export async function poolRequestIx({ L, pda, program, mint, builderToken, token = TOKEN_2022 }, requester, requesterToken, seats, c) {
   const T = L.create_request_data;
   const name = utf8(c.name), url = utf8(c.url);
   const vals = {
-    tag: Uint8Array.of(T.tag), nonce: le(c.nonce, 8), prover_fee: le(c.proverFee, 8), seat_fee: le(c.seatFee, 8), deadline_slot: le(c.deadlineSlot, 8), claim_window: le(c.claimWindow, 8),
+    tag: Uint8Array.of(T.tag), nonce: le(c.nonce, 8), prover_fee: le(c.proverFee, 8), seat_fee: le(c.seatFee, 8), deadline_slot: le(c.deadlineSlot, 8),
     mode: Uint8Array.of(L.modes.POOL), shape: Uint8Array.of(L.shapes.JOINT), disclosure: L.disclosure ? Uint8Array.of(L.disclosure.FULL) : null, prover_pay: Uint8Array.of(L.prover_pay.ON_ANSWER),
     check: Uint8Array.of(c.check || 0), fact_policy: L.request_consts.FACT_POLICY_LEN ? new Uint8Array(L.request_consts.FACT_POLICY_LEN) : null,
     prover: c.prover ? key(c.prover) : new Uint8Array(32), spki_sha256: c.spki, name_len: Uint8Array.of(name.length), name, template: templateDigest(c.templateBytes),
@@ -247,9 +248,11 @@ export async function poolRequestIx({ L, pda, program, mint, builderToken, token
   const req = (await pda([utf8("request"), key(requester), le(c.nonce, 8)], p))[0];
   const esc = (await pda([utf8("escrow"), req], p))[0];
   const names = L.accounts.CREATE_REQUEST;
-  const keys = [meta(requester, true, true), meta(requester, true, false), meta(req, false, true), meta(esc, false, true), meta(seat, false, false), meta(requesterToken, false, true),
+  const keys = [meta(requester, true, true), meta(requester, true, false), meta(req, false, true), meta(esc, false, true), meta(requesterToken, false, true),
     meta(mint, false, false), meta(token, false, false), meta(SYSTEM, false, false), meta(builderToken, false, false)];
-  if (names.length !== keys.length) throw new Error("CreateRequest's accounts changed: the page is older than these layouts");
+  if (names.findIndex((n) => n.startsWith("seat")) !== keys.length || names.length !== keys.length + 1) throw new Error("CreateRequest's accounts changed: the page is older than these layouts");
+  if (!seats.length || seats.length > L.request_consts.MAX_SEATS || new Set(seats.map((s) => hex(key(s)))).size !== seats.length) throw new Error(`a request lists 1 to ${L.request_consts.MAX_SEATS} seats, no two the same`);
+  for (const s of seats) keys.push(meta(s, false, false));
   return { ix: { program: p, keys, data: d }, request: req, escrow: esc };
 }
 
@@ -323,7 +326,7 @@ export function acceptRefusal(L, b) {
   if (r.segs.some((s) => "key" in s && (s.text == null || s.text.includes("/") || /^\+?[0-9]+$/.test(s.text)))) why.push("a key holding '/' or only digits, which no pointer text names apart from other segments");
   if (r.contentType !== "application/json") why.push(`the content type ${JSON.stringify(r.contentType)}`);
   if (r.maxBody !== 65536) why.push(`a body limit of ${r.maxBody} bytes`);
-  if (r.requireDate) why.push("a server Date required");
+  if (!r.requireDate) why.push("no server Date required");
   if (!["number", "string", "bool"].includes(r.type)) why.push(`a ${r.type} value`);
   return `this page's provers cannot ask exactly its query (${why.join("; ") || "its bytes are not the ones a pointer gives"})`;
 }

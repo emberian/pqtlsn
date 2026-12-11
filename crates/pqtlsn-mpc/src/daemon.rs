@@ -48,7 +48,9 @@ pub const DEFAULT_PER_SOURCE: usize = 8;
 /// one authenticated bit (asymmetric, 33 bytes with both halves) or a triple and its bits
 /// (authenticated, about 100 bytes), so 12 KiB and 32 KiB per byte bound it from above. The
 /// relayed response ([`Config::max_response_len`]) is held twice beyond the link's backlog: the
-/// frame as received and its records unframed.
+/// frame as received and its records unframed. A session that may run the response check
+/// ([`crate::session::preprocessing_budget`] then makes the check's material for
+/// [`crate::respcheck::EXPECTED_RESPONSE`] ahead) peaks higher (`check_memory`, measured).
 #[must_use]
 pub fn session_memory(cfg: &Config) -> usize {
     const MB: usize = 1 << 20;
@@ -62,7 +64,24 @@ pub fn session_memory(cfg: &Config) -> usize {
     // And every link it holds (to the prover and to each other seat) may hold its bounded backlog
     // of frames received ahead of the protocol.
     let links = cfg.mode.seats().max(1);
-    (base + per_byte * cfg.max_request_len) * peers.max(1) + crate::net::LINK_BACKLOG * links + 2 * cfg.max_response_len
+    let check = if crate::session::may_check_response(cfg) { check_memory(cfg.engine) } else { 0 };
+    (base + per_byte * cfg.max_request_len) * peers.max(1) + crate::net::LINK_BACKLOG * links + 2 * cfg.max_response_len + check
+}
+
+/// What the response check's preprocessing adds to one party's peak heap, per engine: measured
+/// (`tests/session_memory.rs`, a deferred two-party session on the expected response, ML-KEM-1024,
+/// macOS arm64 and Linux x86-64 alike) at 174 to 219 MiB authenticated (its 339k triples and their
+/// bits) and 18 to 41 MiB asymmetric (its authenticated bits: the checked peak is the same in every
+/// run, the unchecked session's peak it is compared with moves by 23 MiB a party between trees),
+/// with a margin above the largest. A session
+/// whose check makes its material on demand peaks no higher than one without the check: that
+/// material is made after the session's own pool is spent.
+const fn check_memory(engine: Engine) -> usize {
+    const MB: usize = 1 << 20;
+    match engine {
+        Engine::Asymmetric => 48 * MB,
+        _ => 256 * MB,
+    }
 }
 
 /// What a notary admits: connections before their peer has proved anything, and sessions
@@ -86,7 +105,13 @@ pub struct Admission {
     /// [`Admission::bound_by_attestation`]: whether the seat's attestation will still count when a
     /// session admitted now posts its release.
     attested: std::sync::OnceLock<Box<dyn Fn() -> bool + Send + Sync>>,
+    /// [`Admission::bound_by_pool`]: a place in a pool this notary shares with others.
+    pool: std::sync::OnceLock<Box<PoolTake>>,
 }
+
+/// What [`Admission::bound_by_pool`] is given: take a place for a session of `bytes` in the shared
+/// pool, held until the session's [`Admitted`] is dropped, or say why there is none.
+pub type PoolTake = dyn Fn(usize) -> Result<Box<dyn Send + Sync>, &'static str> + Send + Sync;
 
 #[derive(Default)]
 struct Conns {
@@ -129,6 +154,8 @@ fn source(ip: IpAddr) -> [u8; 16] {
 pub struct Admitted {
     admission: Arc<Admission>,
     bytes: usize,
+    /// Its place in the shared pool, if the notary is bound by one: given back when dropped.
+    _pool: Option<Box<dyn Send + Sync>>,
 }
 
 impl Drop for Admitted {
@@ -160,6 +187,7 @@ impl Admission {
             conns: Mutex::default(),
             releases_left: std::sync::OnceLock::new(),
             attested: std::sync::OnceLock::new(),
+            pool: std::sync::OnceLock::new(),
         })
     }
 
@@ -179,6 +207,14 @@ impl Admission {
     /// again and sessions are admitted. Set once.
     pub fn bound_by_attestation(&self, counts: impl Fn() -> bool + Send + Sync + 'static) {
         let _ = self.attested.set(Box::new(counts));
+    }
+
+    /// For a notary that shares its machine with others (the seat identities of one trust
+    /// domain): admit a session only when `take` also finds it a place in the pool they share, and
+    /// hold that place for as long as the session is admitted. Checked after this notary's own
+    /// caps, so a session this notary would refuse takes nothing from the others. Set once.
+    pub fn bound_by_pool(&self, take: impl Fn(usize) -> Result<Box<dyn Send + Sync>, &'static str> + Send + Sync + 'static) {
+        let _ = self.pool.set(Box::new(take));
     }
 
     /// Whether a seat bound by its key's releases ([`Admission::bound_by_releases`]) has signed
@@ -227,9 +263,10 @@ impl Admission {
         if self.attested.get().is_some_and(|counts| !counts()) {
             return Err("the seat's attestation lapses before a release of this session could land; it admits again once a renewal lands");
         }
+        let pool = self.pool.get().map(|take| take(bytes)).transpose()?;
         u.0 += 1;
         u.1 += bytes;
-        Ok(Admitted { admission: self.clone(), bytes })
+        Ok(Admitted { admission: self.clone(), bytes, _pool: pool })
     }
 
     /// `(sessions, bytes)` admitted now.
@@ -504,6 +541,42 @@ mod tests {
         drop(s1);
         counts.store(true, Ordering::SeqCst);
         assert!(a.admit(1).is_ok(), "a renewal landed");
+    }
+
+    /// Two notaries sharing one pool (the identities of one trust domain): a session either refuses
+    /// takes nothing from the pool, the pool's refusal is the session's, and a place comes back when
+    /// the session holding it ends.
+    #[test]
+    fn a_shared_pool_bounds_every_notary_that_shares_it() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let free = Arc::new(AtomicUsize::new(2));
+        struct Place(Arc<AtomicUsize>);
+        impl Drop for Place {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let bind = |a: &Arc<Admission>| {
+            let free = free.clone();
+            a.bound_by_pool(move |_| {
+                free.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).map_err(|_| "the pool is full")?;
+                Ok(Box::new(Place(free.clone())) as Box<dyn Send + Sync>)
+            });
+        };
+        let (a, b) = (Admission::new(2, 1000), Admission::new(2, 1000));
+        bind(&a);
+        bind(&b);
+        let x = a.admit(100).unwrap();
+        assert_eq!(a.admit(2000).err(), Some("the notary's memory budget is spent"));
+        assert_eq!(free.load(Ordering::SeqCst), 1, "a session its own notary refused took nothing from the pool");
+        let y = b.admit(100).unwrap();
+        assert_eq!(b.admit(100).err(), Some("the pool is full"));
+        assert_eq!(b.in_use(), (1, 100), "the pool's refusal admits nothing");
+        drop(x);
+        let z = b.admit(100).unwrap();
+        assert_eq!((a.in_use(), b.in_use()), ((0, 0), (2, 200)));
+        drop((y, z));
+        assert_eq!(free.load(Ordering::SeqCst), 2);
     }
 
     #[test]

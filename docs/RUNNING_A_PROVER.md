@@ -39,16 +39,18 @@ whose answer was lost is resent and decided by the chain, not reported failed. R
 pqtlsn-sol ask https://api.kraken.com/0/public/Time --pointer /result/unixtime --type number --seat bb2
 ```
 
-It creates the request naming the seat (a name in the profile's `seats`, or an address), runs the session with
-the seat, writes the response's records to the chain and seals them, waits for the seat's release, opens the
+It creates the request listing the seat (a name in the profile's `seats`, or an address; `--seat` up to four
+times lists several, any of which may serve), runs the session with the seat, uploads the seat's endorsement and
+the response's records and commits them in one instruction, waits for the seat's release, opens the
 response on-chain, prints the answer, then settles (the seat is paid into its owner's DREGG account) and closes
 the buffer and the request, which returns their rent. `--keep` settles but keeps the request account, to read it
 or verify the receipt against it (`pqtlsn-sol verify <receipt> --request <it>`); `pqtlsn-sol request close`
 closes it later. A request that may not settle yet (released but unopened) is left for `request settle` once it
 may, by anyone: nobody is paid to settle. `--seat-fee` is what the request offers its seat, in DREGG (default the
-seat entry's `min_fee`). `--request <it>` answers a self request of the profile's key that an earlier `ask`
-created and did not answer. `--check tags|tags-close` demands the response check (DESIGN.md §6); `--spki` pins the
-server's key (default: the key it presents now). Progress, and every transaction it
+seat entry's `min_fee`, or under the response check the greater of it and `min_fee_checked`; with several seats,
+the highest). `--request <it>` answers a self request of the profile's key that an earlier `ask`
+created and did not answer. `--check none|tags|tags-close` sets the response check (DESIGN.md §5); a self request
+has none unless asked. `--spki` pins the server's key (default: the key it presents now). Progress, and every transaction it
 lands, go to standard error; `--json` prints one object (request, state, value, receipt). The off-chain receipt is
 kept in `$PQTLSN_SOL_HOME/<profile>/receipts/<request>.pqtlsn`.
 
@@ -148,18 +150,19 @@ the secret. If the prover is behind a NAT with a forwarded port, `--direct-publi
 
 A pool request (mode B) is created by someone who cannot run a prover, such as a program asking by CPI. It
 offers a prover fee, paid when the server's answer is opened (only when every query matched, if the requester
-chose `PAY_ON_MATCH`). `prover run` first finishes the requests it claimed (opens a released response, settles
-once the program takes it, closes its buffers, the orphan of a lapsed claim included), then lists the program's
-pool requests that are open or whose claim lapsed with nothing sealed, keeps those it is willing and able to
-serve, claims the one paying most (a claim on a lapsed request reopens it in the same instruction), answers it as
-`ask` does, and repeats. What it owes survives a restart: at start it lists the program's requests whose
-submitter is its key and finishes those as it does its own (a session that failed after `Commit`, a released
-response left unopened, a buffer's rent, a bond awaiting a reopening). It reads its own section of the profile:
+chose `PAY_ON_MATCH`). `prover run` first finishes the requests it committed (opens a released response, settles
+once the program takes it, closes its buffers), then lists the program's open pool requests, keeps those it is
+willing and able to serve, answers the one paying most as `ask` does, and commits it if no other prover committed
+first, and repeats. Nothing reserves a request: a `Commit` that comes second fails with nothing moved, and the
+prover closes that upload's buffer at once. What it owes survives a restart: at start it lists the program's
+requests whose submitter is its key and finishes those as it does its own (a released response left unopened, a
+buffer's rent, a bond awaiting settlement). It reads its own section of the profile:
 
 ```toml
 [devnet.prover]
-min_fee  = 1000000000            # DREGG base units: the least prover fee it claims for
-max_bond = 0                     # the largest bond it posts (requests demanding the response check)
+min_fee         = 1000000000     # DREGG base units: the least prover fee it serves for
+min_fee_checked = 3000000000     # under the response check, the greater of this and min_fee
+max_bond        = 1500000000     # the largest bond it posts with a commitment (default 1,500 DREGG)
 servers  = ["api.kraken.com"]    # absent: any its seats serve
 seats    = ["bb2"]               # names in [devnet.seats]; absent: every seat with a way to reach it
 poll_s   = 10
@@ -170,30 +173,32 @@ non-zero if any request it took failed. Receipts go to `$PQTLSN_SOL_HOME/<profil
 Its ML-DSA-87 key is long-term, `$PQTLSN_SOL_HOME/<profile>/prover.seed`, and its pin is printed at start: give it
 to seats that serve listed provers only (RUNNING_A_SEAT.md) and to the relays you use.
 
-**What it serves.** A pool request before its deadline, OPEN or with a claim that lapsed unsealed, that names
-this prover or none, offers at least `min_fee`, asks a server in `servers` whose name resolves to public addresses
+**What it serves.** An OPEN pool request before its deadline that names this prover or none, offers at least
+`min_fee` (under the response check the greater of it and `min_fee_checked`), asks a server in `servers` whose name resolves to public addresses
 only (the requester chose it; the session then dials the addresses checked, never the name again), has a template
-that is exactly the plain GET of its URL, and names a seat in `seats`. A request that demands the response check (`CHECK`,
-DESIGN.md §6) is served only if its bond (its seat fee and the builders' share on it) is at most `max_bond`
-(default 0: none is served). The claim posts the bond from the keypair's associated DREGG account, the session
-runs the check the request demands, and the prover commits only what its commit rule admits; the bond comes back
-on every outcome but FAULTED, which only a commitment the check refused reaches. The listing only says where to look: every request is read back
-(from the first RPC endpoint that answers, as every read of `pqtlsn-sol` is) and checked against what the
-prover serves before it claims it.
+that is exactly the plain GET of its URL, and lists a seat in `seats`. A request under the response check
+(`CHECK`, DESIGN.md §5; the default for pool requests) is served only if its bond (its seat fee and the builders'
+share on it) is at most `max_bond` (default 1,500 DREGG). The session runs the check the request demands, the
+prover commits only what its commit rule admits, and the `Commit` posts the bond from the keypair's associated
+DREGG account; the bond comes back on every outcome but FAULTED, which only a commitment the check refused reaches.
+The listing only says where to look: every request is read back (from the first RPC endpoint that answers, as every
+read of `pqtlsn-sol` is) and checked against what the prover serves before it runs a session for it.
 
 **What it exposes.** Nothing: it dials out to the RPC endpoints, the seats (by TCP, or to their relays) and the
-servers. Before a claim nothing listens, so strangers never see the pre-claim pool of `pqtlsn-transport`.
+servers. Nothing listens, so strangers never see the pre-session pool of `pqtlsn-transport`.
 
 **Pricing.** A session costs the prover CPU and memory (see Costs, above), its
-transactions, and the buffer's rent until it is closed (returned). Set `min_fee` above that.
+transactions, and the buffer's rent until it is closed (returned); the response check adds to a session what
+DESIGN.md §5 measures. A session another prover beats to the `Commit` is unpaid. Set `min_fee` and
+`min_fee_checked` above that.
 Settlement pays the prover fee into the keypair's associated DREGG token account.
 
-**Keys and backups.** The prover holds two long-term keys: its Solana keypair (the profile's: it claims, pays
+**Keys and backups.** The prover holds two long-term keys: its Solana keypair (the profile's: it commits, pays
 fees and rent, and is paid) and its ML-DSA-87 seed (`prover.seed`, which seats and relays may list). Back them
 up offline. Nothing in the prover is a one-time key and it keeps no journal whose
 rollback is dangerous: a session's pad, key share and records live in its working directory only until the
 request is closed, and a lost working directory costs that one request (it expires; its escrow returns to the
-requester). Keep the working directory on a disk that is not shared with other users: until `Seal` it holds
+requester). Keep the working directory on a disk that is not shared with other users: until `Commit` it holds
 the pad, and in mode A the request's private bytes are only ever in the process.
 
 ## The relay
@@ -239,4 +244,4 @@ tag, so a stranger who knows the relay cannot take the tab's place. Off the chai
 (`--notary-relay-pairing FILE` keeps the pairing, `--fragment-out` writes the fragment).
 
 What a relay does not do: it is not paid (its operator serves the provers it lists for its own reasons), and
-it does not check a sol-pqtlsn claim (the claim names no relay).
+it does not check a sol-pqtlsn request (the request names no relay).

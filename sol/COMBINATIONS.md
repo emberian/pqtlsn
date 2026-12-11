@@ -6,7 +6,8 @@ Generated from `sol/wire/src/policy.rs` by `cargo run -q -p pqtlsn-sol-wire --ex
 That module decides, over the sessions the notary's table admits (`docs/COMBINATIONS.md`, `pqtlsn_wire::table`), which of them
 serve which request, and is the one place a combination is supported or refused on sol-pqtlsn. Its callers: the program at `CreateRequest` and at `Commit`;
 a seat at the hello (the session's configuration, the request account it is asked to serve, and what a seat of its kind serves);
-the prover before it dials; the requester's clients before they send a `CreateRequest`; the prover daemon before it claims. The
+the prover before it dials; the requester's clients before they send a `CreateRequest`; the prover daemon before it runs a session
+for an open request. The
 explorer shows a request's row of this table; the prove page asks for one policy, which a test of its bridge holds to the table.
 
 `sol/client/tests/matrix.rs` runs every policy below end to end against the program with the seat in the prover's process: each on

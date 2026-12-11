@@ -31,18 +31,25 @@ of them refused with HTTP 429, before this; 5 calls and no 429 after, twice in a
 
 ## What it checks
 
-For a request whose seat released its key, the page opens the response from the ledger alone, so it works
-after the request's account is closed:
+For a released request, the page opens the response from the ledger alone, so it works after the request's
+account is closed:
 
-1. the statement the seat signed, from the `Commit` instruction: the commitments to the server's traffic
-   secret and to the prover's pad, and the suite;
-2. the response buffer, rebuilt from the `Write` instructions, and its Keccak-256 `R`;
-3. the pad and salt posted at `Seal`, which must open the pad commitment;
-4. the masked secret released at `Release`: masked ⊕ pad is `SATS_0`, which must open the secret commitment;
-5. the seat's Jorts Everyday80 signature on its release, verified under the seat's key over the release
-   message (`docs/LAYOUTS.md`, `SeatRelease`): Keccak-256 of the domain `sol-pqtlsn/release/v3`, the
-   program, the request, the statement digest, `R`, the record count and the masked secret
-   (`jorts.js` is the verifier of `sol/wire/src/jorts.rs`);
+1. the statement, from the `Commit` instruction: the commitments to the server's traffic secret and to the
+   prover's pad, and the suite; and the serving seat it names;
+2. the buffer, rebuilt from the `Write` instructions into the `Commit`'s buffer after its last close: the
+   seat's endorsement (the release lock, the commit-by slot and the seat's Jorts signature), then the records,
+   whose Keccak-256 must be the `R` the `Commit` carries;
+3. the pad and salt the `Commit` carries, which must open the pad commitment;
+4. the masked secret and token released at `Release`: the token must open the lock
+   (`Keccak-256("sol-pqtlsn/release-lock/v1" ‖ token)`), and masked ⊕ pad is `SATS_0`, which must open the
+   secret commitment;
+5. the seat's Jorts Everyday80 signature on its endorsement, verified under the seat's key over the
+   endorsement digest in the order `layouts.json` gives (`endorsement_digest`; `docs/LAYOUTS.md`, "Seat
+   endorsement message"): Keccak-256 of the domain, the program, the request, its instance (its creation slot:
+   the account's `CREATED_SLOT`, or the slot of its `CreateRequest` once closed), the seat, the statement
+   digest, the `Commit`'s `R`, the lock and the commit-by slot (`jorts.js` is the verifier of
+   `sol/wire/src/jorts.rs`). An address whose request was closed and created again is read as its latest
+   instance;
 6. each record opened with TLS 1.3's key schedule and ChaCha20-Poly1305, every tag checked;
 7. each query the request asked (from its account, or from its `CreateRequest` once closed) answered by
    the program's own extractor, `pqtlsn-sol-extract` built to wasm (`explorer/wasm`, built by
@@ -51,12 +58,20 @@ after the request's account is closed:
 8. the request template the seat checked (private ranges marked), whose Keccak-256 must be the request's
    template digest.
 
-A seat's page counts its releases and its silences. A silence is a response that was sealed (`Seal`) and that the seat never released; a request committed but never sealed did not
-ask the seat for anything. The contradictions page groups answers to the same server, template and query
-and shows those that differ, with the seat behind each: open request accounts at once, and, on request,
-recent released requests opened from the ledger.
+A request's page shows the seats it lists and, once committed, the one that served, the commit-by slot its
+endorsement signed, the slot the `Commit` landed at and the release end (`COMMIT_BY` plus
+`RELEASE_WINDOW_SLOTS`, the last slot a release lands). A seat's page counts the commitments it endorsed, its
+releases and its silences. A silence is `EXPIRED_SEAT_SILENT`: a commitment under the authenticated engine that
+landed before the commit-by slot the seat signed, which the seat did not release by the release end that slot
+sets, logged against it. An `EXPIRED_UNRELEASED`
+request (the asymmetric engine) is shown beside it and counted against nobody: there the seat's silence and a
+prover's failed proof look alike. A request that expired uncommitted asked the seat for nothing on-chain. The
+contradictions page groups answers to the same server, template and query and shows those that differ, with
+the serving seat behind each: open request accounts at once, and, on request, recent released requests opened
+from the ledger.
 
-Every value is shown with the seat that vouched for it. An answer is exactly as trustworthy as that one seat.
+Every value is shown with the seat that served it and the seats its request listed (what that is worth:
+`docs/DESIGN.md` §7).
 
 ## Where the layouts come from
 
@@ -97,5 +112,7 @@ EXPLORER_RECORD=1 node --test explorer/test/page.test.mjs         # live, and re
 
 The page tests run headless Chromium through Playwright (`PLAYWRIGHT=<path to playwright/index.mjs>`) and
 are skipped where it is not installed. The recorded runs replay what the page asked devnet. One of them
-changes a single ciphertext byte of a `Write`, and the page must then show the record's tag and the seat's
-signature failing.
+changes a single ciphertext byte of a `Write`, and the page must then show the record's tag and `R` failing
+while the seat's endorsement, which names the `R` the `Commit` carries, still verifies. The decoder tests
+change each field of an endorsement alone (the lock, the commit-by slot, the instance, `R`, the token) and
+find that only the checks that read it fail.

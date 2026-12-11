@@ -16,6 +16,7 @@
 //! | `http_post(url_ptr, url_len, body_ptr, body_len) -> i32` | POST the UTF-8 `body` (JSON) to the UTF-8 `url`, wait for the answer; the length of a status-200 body, kept for `http_take`, or -1 |
 //! | `http_take(ptr, len)` | copy the body the last `http_post` kept (`len` bytes) to `ptr` |
 //! | `chain_release(request_ptr, data_ptr, data_len)` | sign and send a transaction with the program's `Release` instruction (`data`, `ix::release`) for request account `request` (32 bytes); returns at once, the page sends it |
+//! | `journal_append(ptr, len) -> i32` | append the UTF-8 line (a newline added) to this seat's release journal in the page's storage and flush it to disk; 0 once it is, -1 if the page holds no journal or the write failed |
 //!
 //! This is the only crate of a seat with `unsafe` code: the import calls, each passing a pointer
 //! and length of a live Rust slice, and getrandom's registration hook. On every other target it is
@@ -37,6 +38,7 @@ mod imp {
         fn http_post(url_ptr: *const u8, url_len: usize, body_ptr: *const u8, body_len: usize) -> i32;
         fn http_take(ptr: *mut u8, len: usize);
         fn chain_release(request_ptr: *const u8, data_ptr: *const u8, data_len: usize);
+        fn journal_append(ptr: *const u8, len: usize) -> i32;
     }
 
     /// Milliseconds on the host's monotonic clock.
@@ -135,6 +137,14 @@ mod imp {
     pub fn release(request: &[u8; 32], data: &[u8]) {
         // SAFETY: the host reads 32 bytes at `request` and `data.len()` at `data` during the call.
         unsafe { chain_release(request.as_ptr(), data.as_ptr(), data.len()) }
+    }
+
+    /// Append `line` to this seat's release journal in the page's storage, flushed to disk before
+    /// this returns. `false`: the page holds no journal, or the write failed.
+    #[must_use]
+    pub fn journal_line(line: &str) -> bool {
+        // SAFETY: the host reads `line.len()` bytes at `line`'s address during the call.
+        unsafe { journal_append(line.as_ptr(), line.len()) == 0 }
     }
 }
 

@@ -42,7 +42,7 @@ use pqtlsn_mpc::gtp::{NOTARY, PROVER};
 use pqtlsn_mpc::session::{Config, Mode as SessionMode, Session};
 use pqtlsn_sol_client::{token, Ix, DREGG_MINT_MAINNET, TOKEN_2022};
 use pqtlsn_sol_extract::{Query, Seg, TYPE_NUMBER};
-use pqtlsn_sol_seat::chain::{base58, session_context, submitter_proof, ChainView, Cluster, Committer, Releaser};
+use pqtlsn_sol_seat::chain::{base58, session_context, submitter_proof, ChainView, Cluster, Committer, Releaser, Submission};
 use pqtlsn_sol_seat::commit::Commitment;
 use pqtlsn_sol_seat::jorts::JortsKey;
 use pqtlsn_sol_seat::release_key::JortsSeat;
@@ -274,7 +274,6 @@ impl World {
             prover_fee: if pool { PROVER_FEE } else { 0 },
             seat_fee: SEAT_FEE,
             deadline_slot: self.slot() + DEADLINE_IN,
-            claim_window: if pool { 300 } else { 0 },
             mode: r.mode as u8,
             shape: r.shape as u8,
             prover_pay: r.prover_pay as u8,
@@ -288,27 +287,30 @@ impl World {
             query: &query,
         };
         let q = self.requester.insecure_clone();
-        let ix = self.ix.create_request(self.payer.pubkey(), q.pubkey(), self.requester_token, self.seat, &terms);
+        let ix = self.ix.create_request(self.payer.pubkey(), q.pubkey(), self.requester_token, &[self.seat], &terms);
         let payer = self.payer.insecure_clone();
         self.send("create_request", &[ix], &payer, &[&q])?;
         Ok(self.ix.pdas.request(&q.pubkey(), terms.nonce))
     }
 
-    /// The key that commits `req`: its claimant (a pool request, claimed here, the bond posted
-    /// under a check) or its requester.
-    fn submitter(&mut self, r: &Request, req: Address) -> Result<Keypair, String> {
+    /// The key that commits a request of policy `r`: the pool prover (any key may commit a pool
+    /// request; its bond, under a check, moves with its commitment) or the requester.
+    fn submitter(&self, r: &Request) -> Keypair {
         if r.mode == policy::Mode::SelfProving {
-            return Ok(self.requester.insecure_clone());
-        }
-        let p = self.prover.insecure_clone();
-        // Under a check the claim posts the claimant's bond from its token account.
-        let claim = if r.check == policy::Check::Off {
-            self.ix.claim(p.pubkey(), req)
+            self.requester.insecure_clone()
         } else {
-            self.ix.claim_bonded(p.pubkey(), req, self.prover_token, self.prover_token)
-        };
-        self.send("claim", &[claim], &p, &[])?;
-        Ok(p)
+            self.prover.insecure_clone()
+        }
+    }
+
+    /// The bond accounts of `submitter`'s commitment of `req`, when the request takes a bond.
+    fn bond(&self, req: &Address, submitter: &Address) -> Option<pqtlsn_sol_seat::commit::Bond> {
+        let token = if *submitter == self.prover.pubkey() { self.prover_token } else { self.requester_token };
+        (rq::bond(&self.data(req)).unwrap_or(0) != 0).then(|| pqtlsn_sol_seat::commit::Bond {
+            prover_token: token,
+            escrow: self.ix.pdas.escrow(req),
+            mint: DREGG_MINT_MAINNET,
+        })
     }
 }
 
@@ -342,33 +344,28 @@ impl ChainView for Chain {
 }
 
 impl Committer for Chain {
-    /// What the prover's own sender sends (`pqtlsn_sol_seat::commit::upload`: the buffer and
-    /// `Commit`, the writes, `Seal`, sized for the world's transaction format), signed and sent
-    /// here into the SVM, stage by stage.
-    fn commit(
-        &self,
-        request: &[u8; 32],
-        statement: &[u8; pqtlsn_wire::statement::SHARED_LEN],
-        _resp: &[u8; 32],
-        records: &[Vec<u8>],
-        pad: &[u8; 32],
-        salt: &[u8; 32],
-    ) -> MpcResult<()> {
+    /// What the prover's own sender sends (`pqtlsn_sol_seat::commit::upload`: the buffer, the
+    /// writes of the seat's endorsement and the records, and the one `Commit`, with the bond under
+    /// a check, sized for the world's transaction format), signed and sent here into the SVM,
+    /// stage by stage.
+    fn commit(&self, s: &Submission<'_>) -> MpcResult<()> {
         let p = self.submitter.lock().unwrap().as_ref().expect("a submitter").insecure_clone();
         let kp = soltx::Keypair::from_seed(&p.to_bytes()[..32].try_into().expect("a keypair's seed"));
-        let buf = records.concat();
+        let buf = s.records.concat();
         let mut w = self.w.lock().unwrap();
         let c = Commitment {
             program: w.program,
             submitter: kp.address(),
-            request: *request,
-            seat: w.seat,
-            statement,
+            request: s.request,
+            seat: s.seat,
+            statement: s.statement,
+            endorsement: s.endorsement,
             records: &buf,
-            pad: *pad,
-            salt: *salt,
+            pad: s.pad,
+            salt: s.salt,
+            bond: w.bond(&s.request, &kp.address()),
         };
-        let rent = w.svm.minimum_balance_for_rent_exemption(rq::BUFFER_HEAD + buf.len());
+        let rent = w.svm.minimum_balance_for_rent_exemption(rq::BUFFER_HEAD + s.endorsement.len() + buf.len());
         let v1 = w.v1;
         let fits = |ixs: &[soltx::Instruction]| {
             if v1 {
@@ -381,14 +378,10 @@ impl Committer for Chain {
         };
         for stage in pqtlsn_sol_seat::commit::upload(&c, true, rent, fits) {
             for tx in stage {
-                let label = match tx
-                    .iter()
-                    .map(|i| i.data.first().copied())
-                    .find(|t| matches!(t, Some(pqtlsn_sol_wire::ix::COMMIT | pqtlsn_sol_wire::ix::SEAL)))
-                {
-                    Some(Some(pqtlsn_sol_wire::ix::COMMIT)) => "commit",
-                    Some(_) => "seal",
-                    None => "write",
+                let label = if tx.iter().any(|i| i.program == w.program && i.data.first() == Some(&pqtlsn_sol_wire::ix::COMMIT)) {
+                    "commit"
+                } else {
+                    "write"
                 };
                 if let Err(e) = w.send(label, &tx, &p, &[]) {
                     drop(w);
@@ -401,10 +394,9 @@ impl Committer for Chain {
 }
 
 impl Releaser for Chain {
-    fn release(&self, request: &[u8; 32], masked: &[u8; 32], sig: &[u8]) -> MpcResult<()> {
+    fn release(&self, request: &[u8; 32], masked: &[u8; 32], token: &[u8; 32]) -> MpcResult<()> {
         let mut w = self.w.lock().unwrap();
-        let sig: &[u8; 868] = sig.try_into().map_err(|_| MpcError::Refused("a Jorts signature is 868 bytes"))?;
-        let ix = w.ix.release(w.payer.pubkey(), *request, w.seat, masked, sig);
+        let ix = w.ix.release(w.payer.pubkey(), *request, w.seat, masked, token);
         let payer = w.payer.insecure_clone();
         let sent = w.send("release", &[ix], &payer, &[]);
         drop(w);
@@ -474,12 +466,13 @@ fn run(c: &Combination) -> Result<Ran, String> {
     let spki = pqtlsn_tls::webpki::leaf_spki_sha256(pki.leaf_der()).ok_or("the test leaf has no key")?;
     let mut w = World::new(c.deployment.tx == policy::TxFormat::V1);
     let req = w.create(&r, spki)?;
-    let submitter = w.submitter(&r, req)?;
+    let submitter = w.submitter(&r);
+    let seat_address = w.seat;
     let before = [w.balance(&w.prover_token), w.balance(&w.seat_token), w.balance(&w.requester_token)];
     let chain = Arc::new(Chain { w: Mutex::new(w), submitter: Mutex::new(Some(submitter.insecure_clone())) });
 
     // The session: the table's verdict first, by the functions the parties themselves call.
-    let context = session_context(&chain.cluster(), &req, &submitter.pubkey());
+    let context = session_context(&chain.cluster(), &req, &submitter.pubkey(), &seat_address);
     let cfg = config(&s, &f, context);
     cfg.check().map_err(|e| format!("Config::check refused a supported combination: {e}"))?;
     let journal = std::env::temp_dir().join(format!("pqtlsn-matrix-{}-{}.journal", std::process::id(), base58(&unique())));
@@ -503,17 +496,21 @@ fn run(c: &Combination) -> Result<Ran, String> {
         committer: chain.clone(),
         submitter: seed,
         request: req,
+        seat: seat_address,
     }));
     session.parties[NOTARY].set_deferred_seat(Arc::new(pqtlsn_sol_seat::chain::ChainSeat {
         kind: c.deployment.seat,
         view: chain.clone(),
         poll: std::time::Duration::from_millis(5),
-        timeout: std::time::Duration::from_secs(30),
         releaser: chain.clone(),
+        journal: None,
+        address: seat_address,
         owner,
         min_seat_fee: 0,
+        min_seat_fee_checked: 0,
         release_key,
         prover_accounts: None,
+        sessions: pqtlsn_sol_seat::chain::Sessions::default(),
     }));
     if late {
         // As `pqtlsn prove` does while its request confirms: everything that needs no request,
@@ -521,7 +518,7 @@ fn run(c: &Combination) -> Result<Ran, String> {
         use pqtlsn_tls::request::{encode_template, redact, template_digest};
         session.prepare_ahead().map_err(|e| format!("prepare ahead: {e}"))?;
         session.garble_request(support::HOST, &f.text, &f.private).map_err(|e| format!("garble-request: {e}"))?;
-        if chain.w.lock().unwrap().sent.iter().any(|l| l != "create_request" && l != "claim") || session.bound() {
+        if chain.w.lock().unwrap().sent.iter().any(|l| l != "create_request") || session.bound() {
             return Err("a prepared session touched the chain or was bound before its bind".into());
         }
         let binding = pqtlsn_mpc::session::Binding {
@@ -603,10 +600,10 @@ fn run(c: &Combination) -> Result<Ran, String> {
     let after = [w.balance(&w.prover_token), w.balance(&w.seat_token), w.balance(&w.requester_token)];
     let pool = r.mode == policy::Mode::Pool;
     let paid = [after[0] - before[0], after[1] - before[1], after[2].saturating_sub(before[2])];
-    // The claimant's bond (under a check) was posted before `before` was read and returns here.
-    let bond = if pool && r.check != policy::Check::Off { SEAT_FEE + rq::builder_share(SEAT_FEE) } else { 0 };
-    if paid[0] != if pool { PROVER_FEE + bond } else { 0 } || paid[1] != SEAT_FEE {
-        return Err(format!("settlement paid prover {} seat {} (bond {bond})", paid[0], paid[1]));
+    // A pool prover's bond (under a check) moved in with its commitment and is back: its net is
+    // the fee.
+    if paid[0] != if pool { PROVER_FEE } else { 0 } || paid[1] != SEAT_FEE {
+        return Err(format!("settlement paid prover {} seat {}", paid[0], paid[1]));
     }
     if w.balance(&w.builder_token) != rq::builder_share(SEAT_FEE) + if pool { rq::builder_share(PROVER_FEE) } else { 0 } {
         return Err("the builders' share is not the share of the fees paid".into());
@@ -669,30 +666,35 @@ fn refuse(chain: &Arc<Chain>, c: &Combination, rule: Refusal) -> Result<&'static
             // The session for the request: the seat's admission (`ChainSeat::admit`, the
             // `DeferredSeat` a hello or a bind calls), reading the real account, before any work;
             // no transaction is sent and no Jorts leaf is spent.
-            let (req, owner, submitter) = {
+            let (req, owner, submitter, seat_address) = {
                 let mut w = chain.w.lock().unwrap();
                 let req = w.create(&r, [0x5a; 32])?;
-                let p = w.submitter(&r, req)?;
+                let p = w.submitter(&r);
                 w.sent.clear();
-                (req, w.seat_owner.pubkey(), p)
+                (req, w.seat_owner.pubkey(), p, w.seat)
             };
             let mut cfg = Config::new(group_of(c.session.group), CipherSuite::ChaCha20Poly1305Sha256, SessionMode::TwoParty);
             apply(&mut cfg, &c.session);
-            cfg.context = session_context(&chain.cluster(), &req, &submitter.pubkey());
+            cfg.context = session_context(&chain.cluster(), &req, &submitter.pubkey(), &seat_address);
             let seat = pqtlsn_sol_seat::chain::ChainSeat {
                 kind: c.deployment.seat,
                 view: chain.clone(),
                 poll: std::time::Duration::from_millis(5),
-                timeout: std::time::Duration::from_secs(1),
                 releaser: chain.clone(),
+                journal: None,
+                address: seat_address,
                 owner,
                 min_seat_fee: 0,
+                min_seat_fee_checked: 0,
                 release_key: Arc::new(JortsSeat::new(seat_jorts(), None).map_err(|e| e.to_string())?),
                 prover_accounts: None,
+                sessions: pqtlsn_sol_seat::chain::Sessions::default(),
             };
             let sid = [0x51; 32];
             let seed: [u8; 32] = submitter.to_bytes()[..32].try_into().expect("a keypair's seed");
-            let proof = pqtlsn_sol_wire::context::Admission { request: req, submitter_sig: submitter_proof(&seed, &sid) }.to_bytes();
+            let proof =
+                pqtlsn_sol_wire::context::Admission { request: req, submitter: submitter.pubkey(), submitter_sig: submitter_proof(&seed, &sid) }
+                    .to_bytes();
             let link = seat_link().public_key();
             let admitted = pqtlsn_mpc::release::DeferredSeat::admit(
                 &seat,
@@ -709,9 +711,9 @@ fn refuse(chain: &Arc<Chain>, c: &Combination, rule: Refusal) -> Result<&'static
 }
 
 /// The program's backstop for a session the table refuses for request `c.request`: the statement
-/// such a session would sign, for a real claimed request and under its context, is refused at
-/// `Commit` (`STATEMENT`, 3: a kind other than 2, or a shape that could not have run; `POLICY`, 26),
-/// and the request stays claimed with no buffer. `None` when the statement cannot show the refusal
+/// such a session would sign, for a real open request and under its context, is refused at
+/// `Commit` (a kind other than 2 by its length; `STATEMENT`, 3: a shape that could not have run;
+/// `POLICY`, 26), and the request stays open with no buffer. `None` when the statement cannot show the refusal
 /// (when the session was bound, a check the session did not run): those the hello alone refuses,
 /// as the table says.
 fn backstop(chain: &Arc<Chain>, c: &Combination) -> Result<Option<&'static str>, String> {
@@ -758,34 +760,41 @@ fn backstop(chain: &Arc<Chain>, c: &Combination) -> Result<Option<&'static str>,
     let cluster = chain.cluster();
     let mut w = chain.w.lock().unwrap();
     let req = w.create(&r, [0x5a; 32])?;
-    let p = w.submitter(&r, req)?;
+    let p = w.submitter(&r);
     let d = w.data(&req);
     let at = |o: usize| -> [u8; 32] { d[o..o + 32].try_into().unwrap() };
-    core.context = session_context(&cluster, &req, &p.pubkey());
+    core.context = session_context(&cluster, &req, &p.pubkey(), &w.seat);
     core.server_id = at(rq::SERVER_ID);
     core.template = at(rq::TEMPLATE);
     core.time_unix = w.svm.get_sysvar::<solana_clock::Clock>().unix_timestamp as u64;
     let st = statement(core).to_bytes();
-    let rent = w.svm.minimum_balance_for_rent_exemption(rq::BUFFER_HEAD + 64);
+    let endorsement = [0u8; pqtlsn_sol_wire::release::ENDORSEMENT_LEN];
+    let rent = w.svm.minimum_balance_for_rent_exemption(rq::BUFFER_HEAD + endorsement.len() + 64);
     let c = Commitment {
         program: w.program,
         submitter: p.pubkey(),
         request: req,
         seat: w.seat,
         statement: &st,
+        endorsement: &endorsement,
         records: &[0; 64],
         pad: [0; 32],
         salt: [0; 32],
+        bond: w.bond(&req, &p.pubkey()),
     };
     let mut ixs = c.create_buffer(rent).to_vec();
     ixs.push(c.commit());
     let sent = w.send("commit", &ixs, &p, &[]);
     let d = w.data(&req);
-    let untouched = d[rq::STATE] == rq::CLAIMED && d[rq::BUFFER_LEN..rq::BUFFER_LEN + 4] == [0; 4];
+    let untouched = d[rq::STATE] == rq::OPEN && d[rq::BUFFER_LEN..rq::BUFFER_LEN + 4] == [0; 4];
+    // A statement of another kind than 2 has another length than the one `Commit` carries (a
+    // resumed one, kind 3): the instruction itself does not parse.
+    let other_length = st.len() != pqtlsn_wire::statement::SHARED_LEN;
     match sent {
         Ok(()) => Err("Commit took the statement of a session the table refuses".into()),
         Err(_) if !untouched => Err("Commit refused it and the request changed".into()),
-        Err(e) if e.contains("Custom(3)") || e.contains("Custom(26)") => Ok(Some("and the program at Commit")),
+        Err(e) if other_length && e.contains("InvalidInstructionData") => Ok(Some("and the program at Commit (its length)")),
+        Err(e) if !other_length && (e.contains("Custom(3)") || e.contains("Custom(26)")) => Ok(Some("and the program at Commit")),
         Err(e) => Err(format!("Commit refused it for another reason than its statement or policy: {e}")),
     }
 }

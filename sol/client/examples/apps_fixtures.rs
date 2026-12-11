@@ -141,11 +141,11 @@ fn main() {
     let eix = EscrowIx { program: addr(10), mint };
     let (party_a, party_b, base) = (addr(11), addr(12), addr(13));
     let eseats = [addr(14), addr(15), addr(16), addr(17)];
-    let q_num = query("/result/unixtime", TYPE_NUMBER, "application/json", 1 << 16, false).expect("query").encode();
+    let q_num = query("/result/unixtime", TYPE_NUMBER, "application/json", 1 << 16, true).expect("query").encode();
     let q_str = query("/a/0/b-c", TYPE_STRING, "application/json", 4096, true).expect("query").encode();
     // Typed segments no JSON-pointer text writes (review F2): a key with a slash, a key that is
     // digits, and both beside an index.
-    let typed = |segs: &[Seg<'_>]| hex(&Query::json(b"application/json", segs, TYPE_NUMBER, 1 << 16, false).expect("query").encode());
+    let typed = |segs: &[Seg<'_>]| hex(&Query::json(b"application/json", segs, TYPE_NUMBER, 1 << 16, true).expect("query").encode());
     let q_typed = serde_json::json!({
         "key_slash": typed(&[Seg::Key(b"a/b")]),
         "nested_a_b": typed(&[Seg::Key(b"a"), Seg::Key(b"b")]),
@@ -213,11 +213,10 @@ fn main() {
         prover_fee: 5,
         seat_fee: 6,
         deadline_slot: 999_999,
-        claim_window: 150,
         mode: rq::MODE_POOL,
         shape: rq::SHAPE_JOINT,
         prover_pay: rq::PAY_ON_ANSWER,
-        check: 0,
+        check: rq::CHECK_TAGS,
         prover: addr(21),
         spki_sha256: [0x33; 32],
         server_name: b"api.kraken.com",
@@ -243,11 +242,12 @@ fn main() {
     });
     let pool = serde_json::json!({
         "finish": finish,
-        "program": b(&base), "requester": b(&requester), "seat": b(&seat), "prover": b(&addr(21)),
+        "program": b(&base), "requester": b(&requester), "seat": b(&seat), "seats": [b(&seat), b(&addr(29))],
+        "check": rq::CHECK_TAGS, "prover": b(&addr(21)),
         "nonce": "123456789", "url": String::from_utf8_lossy(url),
         "request": b(&bix.pdas.request(&requester, 123_456_789)),
         "escrow": b(&bix.pdas.escrow(&bix.pdas.request(&requester, 123_456_789))),
-        "create_request": ix_json(&bix.create_request(requester, requester, req_tok, seat, &cr)),
+        "create_request": ix_json(&bix.create_request(requester, requester, req_tok, &[seat, addr(29)], &cr)),
         "builder_token": b(&bix.builder_token()),
         "create_builder_token": ix_json(&bix.create_builder_token(requester)),
         // A seat whose key nobody holds (the escrow page's placeholder own seat).

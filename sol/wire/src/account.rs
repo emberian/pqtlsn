@@ -22,7 +22,7 @@ pub const KEY_SEED: &[u8] = b"jorts-key";
 /// `RotateSeatRoot`, so a key is a seat's at most once, on one seat, and the leaf bitmap
 /// ([`seat::LEAVES`]) cleared at a rotation never belongs to a key that signed before: a rotation
 /// back to a key the seat held (or to its current key) would make its spent leaves sign again
-/// (review K1, 2026-12-10). A release therefore need not name the key it was signed under: a
+/// (review K1, 2026-12-10). An endorsement therefore need not name the key it was signed under: a
 /// signature verifies only under the seat's current key, which no seat held before.
 pub mod key {
     pub const MAGIC: [u8; 8] = *b"PQSLKEY1";
@@ -35,6 +35,10 @@ pub mod event {
     pub const REGISTER: u8 = 1;
     pub const ROTATE: u8 = 2;
     pub const EXPIRE: u8 = 3;
+    /// `Settle` of a request committed under the authenticated engine and never released by its
+    /// release end ([`super::request::EXPIRED_SEAT_SILENT`]) logs `[SILENT_TAG, request (32), seat
+    /// (32)]`, the serving seat whose silence it was.
+    pub const SILENT_TAG: &[u8] = b"pqtlsn/silent";
 }
 
 #[inline]
@@ -47,7 +51,8 @@ fn u64_at(b: &[u8], at: usize) -> Option<u64> {
     arr::<8>(b, at).map(u64::from_le_bytes)
 }
 
-/// A seat: one notary's Jorts Everyday80 key, which signs the releases of the sessions it serves.
+/// A seat: one notary's Jorts Everyday80 key, which signs for each session it serves the statement
+/// the prover commits ([`crate::release::Endorsement`], a leaf each).
 /// A session on the chain path has one seat; several seats are read as independent sessions.
 ///
 /// Its owner creates it (`CreateSeat`, signed by the owner) and is paid its seat fees directly at
@@ -61,7 +66,7 @@ fn u64_at(b: &[u8], at: usize) -> Option<u64> {
 /// ([`seat::ATTESTED_UNTIL`]) keeps its first key for good.
 ///
 /// The link key ([`seat::LINK_KEY`]) is how a prover knows the party at the other end of its link
-/// is this seat: the seat's Jorts key signs only releases (a leaf each), so it cannot vouch for a
+/// is this seat: the seat's Jorts key signs only endorsements (a leaf each), so it cannot vouch for a
 /// link, and the ML-DSA-87 key that authenticates the link is named here instead, by the owner's
 /// signature on `CreateSeat`. It never changes: a seat with another link key is another seat.
 ///
@@ -73,7 +78,7 @@ fn u64_at(b: &[u8], at: usize) -> Option<u64> {
 /// seat released before the close still settles, its seat fee to that owner. A request naming a
 /// closed seat can never be released and expires as any unreleased request does. A seat holds no stake: a
 /// Jorts leaf is kept from a second signature by the seat's journal and by [`seat::LEAVES`], which
-/// the program checks on every release and clears only for a key no seat held before ([`key`]).
+/// the program checks at every `Commit` and clears only for a key no seat held before ([`key`]).
 pub mod seat {
     pub const MAGIC: [u8; 8] = *b"PQSLSEA2";
     /// All a closed seat's account holds, for good: its address is never a seat again. The magic,
@@ -101,16 +106,19 @@ pub mod seat {
     /// Zero for a seat that was never attested. Otherwise the Unix time (seconds) until which the
     /// seat's last registered attestation counts (`crate::attest::attestation::VALID_UNTIL` of its
     /// record), set by `RegisterAttestedSeat`, which takes a seat for the first time only if it
-    /// never rotated and never released ([`EPOCH`] zero, no bit of [`LEAVES`] set). From then on
-    /// the seat never rotates (`RotateSeatRoot` refuses it) and releases only until that time
-    /// (`Release` refuses it afterwards, until it registers a fresh quote). So
-    /// every release an attested seat lands is signed by the one key its record names, while a
-    /// registration of it counted: what `crate::attest::attested_answer` rests on.
+    /// never rotated and no `Commit` took an endorsement of it ([`EPOCH`] zero, no bit of
+    /// [`LEAVES`] set). From then on the seat never rotates (`RotateSeatRoot` refuses it) and is
+    /// committed with only until that time (`Commit` refuses it afterwards, until it registers a
+    /// fresh quote; a release of an endorsement taken in time lands after it too). So every
+    /// endorsement a `Commit` takes of an
+    /// attested seat is signed by the one key its record names, while a registration of it
+    /// counted: what `crate::attest::attested_answer` rests on.
     pub const ATTESTED_UNTIL: usize = 148; // u32
     /// Last slot at which the seat's key may attest; set at creation and rotation, lowered by
     /// `ExpireSeat`.
     pub const EXPIRY: usize = 152; // u64
-    /// One bit per leaf of the current root: set when the leaf signed on-chain.
+    /// One bit per leaf of the current root: set when a `Commit` took the leaf's endorsement. (A
+    /// leaf whose endorsement no prover committed is spent all the same, in the seat's journal.)
     pub const LEAVES: usize = 160; // 128
     pub const BUMP: usize = 288; // u8
     /// Keccak-256 of the seat's ML-DSA-87 link key ([`link_key_hash`]), set by `CreateSeat` and
@@ -206,11 +214,11 @@ pub mod seat {
     }
 }
 
-/// A request. Its seat reads [`request::STATE`], [`request::SEAT`], [`request::SUBMITTER`],
-/// [`request::TEMPLATE`], [`request::STATEMENT_DIGEST`], [`request::RESP_COMMIT`],
-/// [`request::N_RECORDS`] and [`request::COMMIT_SLOT`]; a pool prover reads the terms and the
-/// template's bytes ([`request::template_bytes`]); a consumer reads [`request::STATE`] and the
-/// result.
+/// A request. A seat reads [`request::STATE`], [`request::SEATS`], [`request::MODE`],
+/// [`request::PROVER`], [`request::TEMPLATE`] and the policy before it serves a session, and
+/// [`request::SEAT`], [`request::STATEMENT_DIGEST`] and [`request::COMMIT_SLOT`] before it releases;
+/// a pool prover reads the terms and the template's bytes ([`request::template_bytes`]); a consumer
+/// reads [`request::STATE`] and the result.
 ///
 /// The escrow holds [`request::PROVER_FEE`] plus [`request::SEAT_FEE`], and the builders' share of
 /// each ([`request::BUILDER_ON_PROVER`], [`request::BUILDER_ON_SEAT`]: [`request::BUILDER_BPS`] of
@@ -221,26 +229,23 @@ pub mod seat {
 pub mod request {
     pub const MAGIC: [u8; 8] = *b"PQSLREQD";
 
-    /// Mode B: any prover may claim the request ([`PROVER`] zero), or only the one it names.
+    /// Mode B: any prover may commit the request ([`PROVER`] zero), or only the one it names.
     /// The request's shape is [`SHAPE_JOINT`]: a pool prover is a stranger, and a tail would let
     /// it choose the body of the question.
     pub const MODE_POOL: u8 = 0;
-    /// Mode A: the requester is its own prover. The request is [`CLAIMED`] by its creator at
-    /// creation, with no claim window: only the requester commits, until the deadline.
+    /// Mode A: the requester is its own prover: only the requester commits.
     pub const MODE_SELF: u8 = 1;
 
-    /// Created in [`MODE_POOL`], waiting for a prover; also a pool request whose claim lapsed with
-    /// nothing sealed (`Settle` reopens it; a `Claim` on such a request reopens and claims it at
-    /// once, so a lapsed claim needs nobody's separate transaction).
+    /// Created, waiting for a commitment. Nothing reserves it: any prover the request allows runs
+    /// a session with one of its seats, and the first whole commitment the program takes
+    /// (`Commit`) is the request's only one. (Value 1, a request claimed but not yet committed, is
+    /// retired.)
     pub const OPEN: u8 = 0;
-    /// The submitter is fixed: the prover that claimed it, or the requester itself in
-    /// [`MODE_SELF`]. Only it may commit. After `Commit` (the statement, a buffer of the declared
-    /// [`BUFFER_LEN`]) it is still claimed while the submitter writes the response into the
-    /// buffer, until `Seal` posts the pad and fixes the response.
-    pub const CLAIMED: u8 = 1;
-    /// Sealed: the statement, the response commitment `R = Keccak-256(buffer)` and the pad are
-    /// on-chain and the buffer can no longer change; the seat posts its release (its masked secret
-    /// and its signature over both).
+    /// Committed, by one instruction: the statement with the serving seat's endorsement
+    /// ([`crate::release::Endorsement`]), the response commitment `R = Keccak-256(records)`, the
+    /// record count and the prover's pad are on-chain, the buffer can no longer change, and a
+    /// bonded request holds the prover's bond. None of it changes afterwards: the seat posts its
+    /// release (its masked secret and the token that opens [`RELEASE_LOCK`]).
     pub const COMMITTED: u8 = 2;
     /// The seat's masked secret, xor the pad, is the traffic secret the statement commits to;
     /// anyone opens the sealed buffer (`Open`), from record 0. Settled unopened after
@@ -265,11 +270,16 @@ pub mod request {
     /// sent behind valid tags (a malformed handshake message) and, without [`CHECK_CLOSE`], a
     /// stream that stops before its message ends.
     pub const NO_ANSWER: u8 = 6;
-    /// No outcome in time. Which one is in [`RESULT_CODE`]:
-    /// * [`EXPIRED_UNCOMMITTED`]: the deadline passed with nothing sealed. Both fees return to
-    ///   the requester.
-    /// * [`EXPIRED_SEAT_SILENT`]: committed, but no release by [`release_end`]: fees to the
-    ///   requester, and the seat logged as silent (`pqtlsn/silent`).
+    /// No outcome in time. Which one is in [`RESULT_CODE`]; every one returns both fees to the
+    /// requester and the bond to the prover:
+    /// * [`EXPIRED_UNCOMMITTED`]: the deadline passed with no commitment.
+    /// * [`EXPIRED_SEAT_SILENT`]: committed under the authenticated engine, and no release by
+    ///   [`release_end`]. The seat signed the statement and nothing more was needed from the
+    ///   prover, so the silence is the seat's: it is logged against it (`pqtlsn/silent`).
+    /// * [`EXPIRED_UNRELEASED`]: committed under the asymmetric engine, and no release by
+    ///   [`release_end`]. There the seat endorses before the prover's proof of its garbling, and
+    ///   releases only if the proof verifies: the chain cannot tell a silent seat from a prover
+    ///   whose proof failed, and logs nobody.
     pub const EXPIRED: u8 = 7;
     /// Under [`CHECK_TAGS`]: the committed records hold one the submitter's own commit rule refuses,
     /// read on-chain under the released secret: a record failing its tag, a padded record (its last
@@ -279,7 +289,7 @@ pub mod request {
     /// `record << 8 | kind`, the kind one of `pqtlsn_wire::check`'s, [`pqtlsn_wire::check::BAD_TAG`]
     /// to [`pqtlsn_wire::check::NO_CLOSE`], by the response check's commit rule
     /// [`pqtlsn_wire::check::step`]). An honest prover saw each of these in the
-    /// computation and did not commit; nobody but the submitter can commit. Only records before the
+    /// computation and did not commit; nobody but the submitter can commit its statement. Only records before the
     /// first `KeyUpdate` are judged: the check runs under the first application secret. Prover fee
     /// back to the requester; the seat's fee to its owner (its release was honest work); in
     /// [`MODE_POOL`] the prover's bond ([`bond`]) to the requester.
@@ -290,7 +300,6 @@ pub mod request {
     pub const fn state_name(state: u8) -> &'static str {
         match state {
             OPEN => "OPEN",
-            CLAIMED => "CLAIMED",
             COMMITTED => "COMMITTED",
             RELEASED => "RELEASED",
             FULFILLED => "FULFILLED",
@@ -304,17 +313,19 @@ pub mod request {
 
     pub const EXPIRED_UNCOMMITTED: u32 = 1;
     pub const EXPIRED_SEAT_SILENT: u32 = 2;
+    pub const EXPIRED_UNRELEASED: u32 = 6;
     // 3 retired (a released request not streamed in time: anyone opens the sealed buffer).
     // 4 retired (a fact its submitter never posted), 5 retired (a request of a retired layout).
 
-    /// Largest response buffer a `Commit` declares: a 16 KiB record and its overhead, four times.
+    /// Most bytes of response records a `Commit` takes: a 16 KiB record and its overhead, four
+    /// times.
     pub const MAX_BUFFER: u32 = 4 * (5 + (1 << 14) + 256);
-    /// Slots after the commitment in which the seat may still release, if that is later than
-    /// the deadline: it releases only after it reads the commitment (at finalized commitment
-    /// about 32 slots, if its operator waits for that) and, under the asymmetric engine, after the
-    /// proof verifies, so a commitment just before the deadline must not make an honest seat
-    /// silent (sol-review-3 M1).
-    pub const RELEASE_WINDOW_SLOTS: u64 = 150;
+    /// Slots after the seat's commit-by slot ([`COMMIT_BY`]) in which it may still release. It is
+    /// counted from the bound the seat signed, not from the slot the prover chose to commit at, so
+    /// the prover cannot shorten it: the seat reads the commitment at finalized (about 32 slots
+    /// behind), under the asymmetric engine verifies the prover's proof, and lands its release
+    /// under load at its own priority fee.
+    pub const RELEASE_WINDOW_SLOTS: u64 = 600;
     /// Slots after [`release_end`] in which anyone may open a [`RELEASED`] request before it may
     /// be settled unopened (about a day).
     pub const OPEN_GRACE: u64 = 216_000;
@@ -334,16 +345,20 @@ pub mod request {
     /// Longest server name ([`pqtlsn_wire::digest::server_id`]).
     pub const MAX_SERVER_NAME: usize = 255;
 
-    /// The last slot the seat's release can land for a commitment at `commit_slot`; a correct
-    /// release until then is paid [`SEAT_FEE`].
+    /// The last slot the seat's release can land for a commitment its endorsement bounded by
+    /// `commit_by` ([`COMMIT_BY`]); a correct release until then is paid [`SEAT_FEE`].
     #[must_use]
-    pub const fn release_end(deadline: u64, commit_slot: u64) -> u64 {
-        let w = commit_slot.saturating_add(RELEASE_WINDOW_SLOTS);
-        if w > deadline {
-            w
-        } else {
-            deadline
+    pub const fn release_end(commit_by: u64) -> u64 {
+        commit_by.saturating_add(RELEASE_WINDOW_SLOTS)
+    }
+
+    /// [`release_end`] of a committed request account; `None` for anything else.
+    #[must_use]
+    pub fn release_end_of(data: &[u8]) -> Option<u64> {
+        if !is_request(data) || data[STATE] < COMMITTED {
+            return None;
         }
+        Some(release_end(u64::from_le_bytes(data.get(COMMIT_BY..COMMIT_BY + 8)?.try_into().ok()?)))
     }
 
     pub const STATE: usize = 8; // u8
@@ -354,15 +369,16 @@ pub mod request {
     pub const ENGINE: usize = 12; // u8
     /// 1 once the escrow was paid out for the outcome in [`STATE`].
     pub const SETTLED: usize = 13; // u8
-    /// 1 once the buffer is sealed (`Seal`: the request is then [`COMMITTED`]).
-    pub const SEALED: usize = 14; // u8
+    /// How many seats the request lists ([`SEATS`]), 1 to [`MAX_SEATS`].
+    pub const N_SEATS: usize = 14; // u8
     /// How many queries the request asks of the one response, 1 to [`MAX_QUERIES`]; their bytes
     /// are at [`QUERY`], [`QUERY_STRIDE`] apart.
     pub const N_QUERIES: usize = 15; // u8
     pub const NONCE: usize = 16; // u64
     pub const REQUESTER: usize = 24; // 32
-    /// The seat ([`super::seat`]) whose release the request takes, and who is paid
-    /// [`SEAT_FEE`].
+    /// The serving seat ([`super::seat`]): zero until `Commit` records the one of [`SEATS`] whose
+    /// endorsement it took. Its release the request takes, its owner is paid [`SEAT_FEE`], and an
+    /// answer is its ([`super::answer`]).
     pub const SEAT: usize = 56; // 32
     /// The SHA-256 of the key the server's certificate must certify, as the requester pinned it.
     pub const SPKI_SHA256: usize = 88; // 32
@@ -371,11 +387,11 @@ pub mod request {
     /// [`pqtlsn_wire::digest::template_digest`] of the request template the statement must carry; the
     /// program computed it from [`template_bytes`] when the request stores them.
     pub const TEMPLATE: usize = 152; // 32
-    /// The key that alone may commit: zero until a pool prover claims; the requester in
-    /// [`MODE_SELF`].
+    /// The key that committed: zero until `Commit`. The statement's context names it
+    /// ([`crate::context`]), so only it could commit that statement.
     pub const SUBMITTER: usize = 184; // 32
     /// Keccak-256 of the statement's 355 bytes ([`pqtlsn_wire::statement::Statement::digest`]), set
-    /// at commit: what the seat's release names ([`crate::release::SeatRelease::statement_digest`]).
+    /// at commit: what the seat's endorsement names ([`crate::release::Endorsement::statement_digest`]).
     pub const STATEMENT_DIGEST: usize = 216; // 32
     /// The response records' commitment `R`, set at commit.
     pub const RESP_COMMIT: usize = 248; // 32
@@ -383,87 +399,88 @@ pub mod request {
     pub const SID: usize = 312; // 32
     /// Who paid the rent of the request and its escrow: `CloseRequest` returns it there.
     pub const PAYER: usize = 344; // 32
-    /// The prover's pad on the released secret, set at `Seal` once it opens [`PAD_COMMIT`]: the
-    /// secret is the seat's released masked secret xor this. Not before the response is fixed:
-    /// with the pad, the seat's `SATS_0 xor pad` is the secret, and a seat holding it before `R`
-    /// could seal records of its own for an on-path party.
+    /// The prover's pad on the released secret, set at `Commit` once it opens the statement's pad
+    /// commitment: the secret is the seat's released masked secret xor this. It is public only
+    /// with the response commitment, in the same instruction: with the pad, the seat's
+    /// `SATS_0 xor pad` is the secret, and a seat holding it before `R` could seal records of its
+    /// own for an on-path party.
     pub const PAD: usize = 376; // 32
-    /// The response buffer: an account the submitter created for the program (in the transaction
-    /// of `Commit`, its rent the submitter's) of [`BUFFER_HEAD`] + [`BUFFER_LEN`] bytes, at
-    /// `create_with_seed(submitter, buffer_seed(request), program)`, whose head `Commit` sets to
-    /// this request's address; the records follow it.
+    /// The response buffer: an account the submitter created for the program (its rent the
+    /// submitter's) at `create_with_seed(submitter, buffer_seed(request), program)`, of
+    /// [`BUFFER_RECORDS`] + [`BUFFER_LEN`] bytes: a head `Commit` sets to this request's address,
+    /// the seat's endorsement ([`crate::release::ENDORSEMENT_LEN`] bytes), then the records.
     pub const BUFFER: usize = 408; // 32
+    /// The slot of `CreateRequest`: which instance of the request at this address an endorsement
+    /// is for ([`crate::release::Endorsement::instance`]). A request closed and created again at
+    /// the same address has a later one, so an endorsement of the first never commits the second.
     pub const CREATED_SLOT: usize = 440; // u64
-    /// The last slot for a commitment.
+    /// A commitment lands strictly before this slot.
     pub const DEADLINE_SLOT: usize = 448; // u64
-    /// The slot the submitter was fixed: the claim, or the creation in [`MODE_SELF`].
-    pub const CLAIM_SLOT: usize = 456; // u64
-    pub const COMMIT_SLOT: usize = 464; // u64
-    /// Slots after the claim within which the commitment must land; past it with no commitment a
-    /// pool request reopens. In [`MODE_SELF`] the deadline less the creation slot.
-    pub const CLAIM_WINDOW: usize = 472; // u64
+    /// The slot of the commitment; 0 before.
+    pub const COMMIT_SLOT: usize = 456; // u64
     /// DREGG base units paid to the prover on [`FULFILLED`], and on [`UNANSWERED`] under
     /// [`PAY_ON_ANSWER`] ([`PROVER_PAY`]).
-    pub const PROVER_FEE: usize = 480; // u64
-    /// DREGG base units paid to the seat's owner when its release lands by [`release_end`].
-    pub const SEAT_FEE: usize = 488; // u64
+    pub const PROVER_FEE: usize = 464; // u64
+    /// DREGG base units paid to the serving seat's owner when its release lands by
+    /// [`release_end`].
+    pub const SEAT_FEE: usize = 472; // u64
     /// The slot of `Settle` (0 before): [`CLOSE_GRACE`] runs from it.
-    pub const SETTLE_SLOT: usize = 496; // u64
-    pub const RESULT_SLOT: usize = 504; // u64
+    pub const SETTLE_SLOT: usize = 480; // u64
+    pub const RESULT_SLOT: usize = 488; // u64
     /// The server's `Date` header as unix seconds (0 without one), in [`FULFILLED`] and in
     /// [`UNANSWERED`]: there, an authenticated "as of this date the server returned no such
     /// value".
-    pub const RESULT_DATE: usize = 512; // u64
+    pub const RESULT_DATE: usize = 496; // u64
     /// DREGG base units paid to the builders ([`BUILDER_OWNER_MAINNET`]) when [`PROVER_FEE`] is
     /// paid to the prover: [`builder_share`] of it, computed and escrowed at `CreateRequest` and
     /// read from here at `Settle`, so a later program never changes what a funded request pays.
-    pub const BUILDER_ON_PROVER: usize = 520; // u64
+    pub const BUILDER_ON_PROVER: usize = 504; // u64
     /// The same for [`SEAT_FEE`], paid when the seat's owner is paid.
-    pub const BUILDER_ON_SEAT: usize = 528; // u64
-    pub const N_RECORDS: usize = 536; // u32
-    /// The response buffer's declared length ([`BUFFER`]), set at `Commit`; zero before it and
-    /// once `CloseBuffer` returned its rent to the submitter.
-    pub const BUFFER_LEN: usize = 540; // u32
+    pub const BUILDER_ON_SEAT: usize = 512; // u64
+    pub const N_RECORDS: usize = 520; // u32
+    /// The length of the response records in the buffer ([`BUFFER`]), set at `Commit`; zero
+    /// before it and once `CloseBuffer` returned the buffer's rent to the submitter.
+    pub const BUFFER_LEN: usize = 524; // u32
     /// The outcome's code: 0 in [`FULFILLED`]; in [`UNANSWERED`] the code of the first query that
     /// did not match ([`RESULT_QUERY`] says which); in [`NO_ANSWER`] / [`EXPIRED`] why.
-    pub const RESULT_CODE: usize = 544; // u32
+    pub const RESULT_CODE: usize = 528; // u32
     /// Where the result rows of queries 1.. begin ([`result`]): `N_QUERIES - 1` rows of
     /// [`RESULT_ROW_LEN`] bytes, a row's code at 0 (u32), its kind at 4, its length at 5, its
     /// value at 8.
-    pub const RESULTS: usize = 548; // u32
+    pub const RESULTS: usize = 532; // u32
     /// Length of the template's bytes, stored at the account's end ([`template_bytes`]); 0 when
     /// only the digest is stored ([`MODE_SELF`] may keep its template to itself).
-    pub const TEMPLATE_LEN: usize = 552; // u16
-    pub const URL_LEN: usize = 554; // u16
+    pub const TEMPLATE_LEN: usize = 536; // u16
+    pub const URL_LEN: usize = 538; // u16
     /// The request's POLICY, fixed at creation and returned by [`super::answer`]: how the request
     /// is sent ([`REQUEST_SHAPE`]), with [`MODE`], [`CHECK`] and [`PROVER_PAY`]. Which policies
     /// exist, and which sessions serve each, is one table ([`crate::policy`]: `request` at
     /// `CreateRequest`, `serve` at the seat's hello and at `Commit`), not a rule kept here. The
     /// statement's context names the request account ([`crate::context`]), so it is bound to this
     /// policy too.
-    pub const REQUEST_SHAPE: usize = 556; // u8
+    pub const REQUEST_SHAPE: usize = 540; // u8
     /// Query 0's result (queries 1.. are in the rows at [`RESULTS`]): its JSON type, or 0 for a
     /// byte range, its length and its bytes; set when it matched, in [`FULFILLED`] and
     /// [`UNANSWERED`] alike.
-    pub const RESULT_KIND: usize = 557; // u8
-    pub const RESULT_LEN: usize = 558; // u8
+    pub const RESULT_KIND: usize = 541; // u8
+    pub const RESULT_LEN: usize = 542; // u8
     /// In [`UNANSWERED`], the first query that did not match.
-    pub const RESULT_QUERY: usize = 559; // u8
+    pub const RESULT_QUERY: usize = 543; // u8
     /// When the prover is paid, part of the request's policy (returned by [`super::answer`]):
     /// [`PAY_ON_ANSWER`] or [`PAY_ON_MATCH`]. The requester chooses it at creation; it decides only
     /// [`UNANSWERED`] (a [`FULFILLED`] request always pays the prover, any other outcome never
     /// does). [`PAY_ON_ANSWER`] in [`MODE_SELF`], which has no prover fee.
-    pub const PROVER_PAY: usize = 560; // u8
+    pub const PROVER_PAY: usize = 544; // u8
     /// The response check the request demands, part of its policy (returned by [`super::answer`]),
     /// fixed at creation: 0, [`CHECK_TAGS`], or [`CHECK_TAGS`] | [`CHECK_CLOSE`] ([`crate::policy::Check`]).
     /// Under [`CHECK_TAGS`] the prover and the seat check every response record's tag inside the
     /// computation before the prover commits (`pqtlsn_mpc::respcheck`), and the prover commits only
     /// what its commit rule admits ([`pqtlsn_wire::check`]); `Open` applies the same rule to what
     /// was committed, so a committed record the rule refuses is the submitter's doing:
-    /// [`FAULTED`]. In [`MODE_POOL`] the prover posts a bond at `Claim` ([`bond`]). The statement's
-    /// context names the request account, so the seat's signature is over a request with this
-    /// policy.
-    pub const CHECK: usize = 561; // u8
+    /// [`FAULTED`]. In [`MODE_POOL`] the prover posts a bond with its `Commit` ([`bond`]). The
+    /// statement's context names the request account, so the seat's signature is over a request
+    /// with this policy.
+    pub const CHECK: usize = 545; // u8
     /// [`CHECK`] bit: the response's records are checked in the computation, and a committed record
     /// that fails the commit rule on-chain is [`FAULTED`].
     pub const CHECK_TAGS: u8 = 1;
@@ -471,22 +488,69 @@ pub mod request {
     /// authenticated `close_notify` (a stream that stops without one is [`FAULTED`]), so a path
     /// that cuts the stream after a whole record gets no outcome but expiry.
     pub const CHECK_CLOSE: u8 = 2;
-    pub const RESULT_VALUE: usize = 562; // 128
-    /// In [`MODE_POOL`], the only key that may claim, or zero for any; zero in [`MODE_SELF`].
-    pub const PROVER: usize = 690; // 32
-    /// The statement's pad commitment (`pqtlsn_wire::digest::pad_commitment`), set at `Commit`; `Seal`
-    /// takes the pad and salt that open it ([`PAD`]).
-    pub const PAD_COMMIT: usize = 722; // 32
+    pub const RESULT_VALUE: usize = 546; // 128
+    /// In [`MODE_POOL`], the only key that may commit, or zero for any; zero in [`MODE_SELF`]
+    /// (where it is the requester).
+    pub const PROVER: usize = 674; // 32
+    /// The serving seat's release lock ([`crate::release::lock`] of its release token), as its
+    /// endorsement signed it, set at `Commit`; `Release` takes the token that opens it.
+    pub const RELEASE_LOCK: usize = 706; // 32
     /// The builders' wallet whose associated DREGG account `CreateRequest` checked and escrowed
     /// the builders' shares for (the build's wallet then); `Settle` pays those shares to that
     /// wallet's associated account and nowhere else, so a later build with another wallet never
     /// redirects them (review F3).
-    pub const BUILDER_WALLET: usize = 754; // 32
-    pub const URL: usize = 786; // up to MAX_URL
+    pub const BUILDER_WALLET: usize = 738; // 32
+    /// The seats the requester accepts, [`N_SEATS`] addresses then zeros, fixed at creation: any
+    /// one of them serves the request, and `Commit` records which ([`SEAT`]). One seat is the
+    /// usual request. With several, a seat that refuses or stalls costs one session attempt
+    /// (another serves), and an answer is as good as the weakest of them: any listed seat can
+    /// forge one with a prover ([`crate::policy::TRUST`]). A consumer that trusts fewer reads
+    /// [`SEAT`].
+    pub const SEATS: usize = 770; // MAX_SEATS * 32
+    /// Most seats a request lists.
+    pub const MAX_SEATS: usize = 4;
+    pub const URL: usize = 898; // up to MAX_URL
     pub const MAX_URL: usize = 180;
-    /// Bytes 966 and 967 are zero: the head is a multiple of 8 bytes, so the tail's opening state
-    /// (`Extractor`) is 8-byte aligned in account data.
-    pub const HEAD_LEN: usize = 968;
+    // Bytes 1078 and 1079 are zero.
+    /// The serving seat's commit-by slot, as its endorsement signed it, set at `Commit` (which
+    /// lands strictly before it): [`release_end`] runs from it.
+    pub const COMMIT_BY: usize = 1080; // u64
+    /// The head is a multiple of 8 bytes, so the tail's opening state (`Extractor`) is 8-byte
+    /// aligned in account data.
+    pub const HEAD_LEN: usize = 1088;
+
+    /// The seats a request account lists ([`SEATS`]); `None` unless `data` is a request account's
+    /// with 1 to [`MAX_SEATS`] of them.
+    #[must_use]
+    pub fn seats(data: &[u8]) -> Option<&[[u8; 32]]> {
+        let n = usize::from(*data.get(N_SEATS)?);
+        if !is_request(data) || !(1..=MAX_SEATS).contains(&n) {
+            return None;
+        }
+        Some(data[SEATS..SEATS + 32 * n].as_chunks::<32>().0)
+    }
+
+    /// Whether the request account `data` lists `seat`.
+    #[must_use]
+    pub fn lists(data: &[u8], seat: &[u8; 32]) -> bool {
+        seats(data).is_some_and(|s| s.contains(seat))
+    }
+
+    /// Whether `submitter` may commit the request account `data`: the requester in
+    /// [`MODE_SELF`]; in [`MODE_POOL`] the prover it names, or anyone if it names none. The rule
+    /// `Commit` applies and a seat applies before it serves a session.
+    #[must_use]
+    pub fn may_commit(data: &[u8], submitter: &[u8; 32]) -> bool {
+        if !is_request(data) {
+            return false;
+        }
+        let named = &data[PROVER..PROVER + 32];
+        match data[MODE] {
+            MODE_SELF => data[REQUESTER..REQUESTER + 32] == *submitter,
+            MODE_POOL => named == [0; 32] || named == submitter,
+            _ => false,
+        }
+    }
 
     /// Whether `data` is a request account's: its magic, and at least its head.
     #[must_use]
@@ -506,12 +570,12 @@ pub mod request {
         is_request(data).then(|| data[CHECK])
     }
 
-    /// The bond a pool prover posts at `Claim` of a request under [`CHECK_TAGS`]: what a
+    /// The bond a pool prover posts with its `Commit` of a request under [`CHECK_TAGS`]: what a
     /// [`FAULTED`] outcome costs the requester, the seat fee and its builders' share (both paid out
     /// for the seat's honest release). 0 for a request that takes none ([`MODE_SELF`], or no
-    /// check); `None` unless `data` is a request account's. It sits in the request's escrow from the
-    /// claim; a lapsed claim's is returned when the request reopens, and `Settle` returns it on
-    /// every outcome but [`FAULTED`], where it goes to the requester.
+    /// check); `None` unless `data` is a request account's. It sits in the request's escrow from
+    /// the commitment, and `Settle` returns it on every outcome but [`FAULTED`], where it goes to
+    /// the requester.
     #[must_use]
     pub fn bond(data: &[u8]) -> Option<u64> {
         if *data.get(MODE)? != MODE_POOL || check(data)? & CHECK_TAGS == 0 {
@@ -522,9 +586,8 @@ pub mod request {
         Some(seat_fee.saturating_add(u64::from_le_bytes(data.get(BUILDER_ON_SEAT..BUILDER_ON_SEAT + 8)?.try_into().ok()?)))
     }
 
-    /// Whether the escrow holds a claimant's bond now: a request that takes one ([`bond`] of a
-    /// pool request under [`CHECK_TAGS`]), with a submitter (a pool request has one only from its
-    /// claim on, until it reopens), not yet settled.
+    /// Whether the escrow holds a prover's bond now: a request that takes one ([`bond`] of a pool
+    /// request under [`CHECK_TAGS`]), committed (it has a submitter), not yet settled.
     #[must_use]
     pub fn bond_posted(data: &[u8]) -> Option<bool> {
         let takes = *data.get(MODE)? == MODE_POOL && check(data)? & CHECK_TAGS != 0;
@@ -579,8 +642,11 @@ pub mod request {
     /// only by its length (`split` 5 or 6: [`pqtlsn_wire::table::Split::ProverTail`] and its ask).
     pub const SHAPE_PROVER_TAIL: u8 = 2;
 
-    /// The buffer's head: the request it belongs to.
+    /// The buffer's head: zero while its maker writes it, the request it belongs to once `Commit`
+    /// took it (it never changes afterwards).
     pub const BUFFER_HEAD: usize = 32;
+    /// Where the buffer's records begin: after the head and the seat's endorsement.
+    pub const BUFFER_RECORDS: usize = BUFFER_HEAD + crate::release::ENDORSEMENT_LEN;
 
     /// The seed of a request's buffer under its submitter: the request address's first 16 bytes
     /// as lowercase hex (32 ASCII bytes, the most a seed may have).
@@ -616,6 +682,73 @@ pub mod request {
         }
         data.get(data.len() - n..)
     }
+}
+
+/// What `Settle` pays out of a request's escrow, by recipient (`sol/program/src/process.rs`
+/// `settle` pays exactly this). The builders' shares go to the builders only if their account takes
+/// a plain transfer at settlement; otherwise `Settle` adds them to the requester's part.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Payout {
+    /// To the submitter's DREGG account: the prover fee if the prover is paid, and its bond back
+    /// on every outcome but [`request::FAULTED`].
+    pub prover: u64,
+    /// To the serving seat's owner: the seat fee, whenever its release landed (but NO_ANSWER
+    /// without the response check).
+    pub seat: u64,
+    /// To the builders: the share of each fee paid to its worker.
+    pub builders: u64,
+    /// To the requester: everything else the escrow was funded with, a FAULTED request's bond
+    /// included.
+    pub requester: u64,
+}
+
+impl Payout {
+    /// Everything the escrow pays out: what it was funded with.
+    #[must_use]
+    pub const fn total(&self) -> u64 {
+        self.prover.saturating_add(self.seat).saturating_add(self.builders).saturating_add(self.requester)
+    }
+}
+
+/// [`Payout`] of the request account `data`, not yet settled, when it settles in `state`: its state
+/// then, [`request::EXPIRED`] for one that expires at that `Settle` (an [`request::OPEN`] one past
+/// its deadline, a [`request::COMMITTED`] one past its release end). `None` unless `data` is an
+/// unsettled request account, or for amounts that overflow (`CreateRequest` refuses those).
+///
+/// | outcome | prover fee | seat fee | prover's bond |
+/// |---|---|---|---|
+/// | [`request::FULFILLED`] | prover | seat | prover |
+/// | [`request::UNANSWERED`] under [`request::PAY_ON_ANSWER`] | prover | seat | prover |
+/// | [`request::UNANSWERED`] under [`request::PAY_ON_MATCH`] | requester | seat | prover |
+/// | [`request::NO_ANSWER`] under [`request::CHECK_TAGS`] | requester | seat | prover |
+/// | [`request::NO_ANSWER`] without it | requester | requester | prover |
+/// | [`request::FAULTED`] | requester | seat | requester |
+/// | [`request::RELEASED`], settled unopened | requester | seat | prover |
+/// | [`request::EXPIRED`] | requester | requester | prover |
+///
+/// Each fee's builders' share goes with the fee: to the builders when the fee goes to its worker,
+/// to the requester otherwise. The bond is [`request::bond`] of a request a pool prover committed
+/// under the check ([`request::bond_posted`]), zero otherwise.
+#[must_use]
+pub fn payout(data: &[u8], state: u8) -> Option<Payout> {
+    use request::*;
+    if *data.get(SETTLED)? != 0 {
+        return None;
+    }
+    let f = fees(data)?;
+    let bond = if bond_posted(data)? { bond(data)? } else { 0 };
+    let prover_paid = state == FULFILLED || (state == UNANSWERED && prover_pay(data)? == PAY_ON_ANSWER);
+    // Every outcome but expiry was reached by the seat's release; NO_ANSWER without the check is
+    // the one the chain cannot attribute, so it pays nobody.
+    let seat_paid = state != EXPIRED && state != OPEN && state != COMMITTED && (state != NO_ANSWER || check(data)? & CHECK_TAGS != 0);
+    let bond_back = if state == FAULTED { 0 } else { bond };
+    let prover = (if prover_paid { f.prover } else { 0 }).checked_add(bond_back)?;
+    let seat = if seat_paid { f.seat } else { 0 };
+    let builders = (if prover_paid { f.builder_on_prover } else { 0 }).checked_add(if seat_paid { f.builder_on_seat } else { 0 })?;
+    let funded = f.prover.checked_add(f.seat)?.checked_add(f.builder_on_prover)?.checked_add(f.builder_on_seat)?.checked_add(bond)?;
+    // Each part is at most its own terms of `funded`.
+    let requester = funded.checked_sub(prover)?.checked_sub(seat)?.checked_sub(builders)?;
+    Some(Payout { prover, seat, builders, requester })
 }
 
 /// A request's fees as funded at `CreateRequest`: what a requester, an explorer or a consumer shows.
@@ -666,8 +799,9 @@ pub struct Answer<'a> {
     pub mode: u8,
     pub server_id: [u8; 32],
     pub template: [u8; 32],
-    /// The seat that released the secret and the engine byte the session ran under: a consumer
-    /// checks them against what it trusts (a request's creator chooses both).
+    /// The seat that served and released ([`request::SEAT`]: of the seats the request listed, the
+    /// one whose endorsement its commitment carried) and the engine byte the session ran under: a
+    /// consumer checks them against what it trusts (a request's creator chooses both).
     pub seat: [u8; 32],
     pub engine: u8,
     /// Who created (and paid for) the request.
@@ -902,7 +1036,7 @@ mod tests {
     }
 
     /// The check policy and the bond: a bond only for a pool request under the check, the seat fee
-    /// and its builders' share, posted from the claim until settlement.
+    /// and its builders' share, posted from the commitment until settlement.
     #[test]
     fn the_check_and_the_bond_read_from_the_head() {
         use super::request::*;
@@ -915,7 +1049,7 @@ mod tests {
         d[CHECK] = CHECK_TAGS | CHECK_CLOSE;
         assert_eq!((check(&d), bond(&d), bond_posted(&d)), (Some(3), Some(1_050), Some(false)), "open: not yet posted");
         d[SUBMITTER] = 1;
-        assert_eq!(bond_posted(&d), Some(true), "claimed");
+        assert_eq!(bond_posted(&d), Some(true), "committed");
         d[SETTLED] = 1;
         assert_eq!(bond_posted(&d), Some(false), "settled: paid out");
         d[MODE] = MODE_SELF;
@@ -956,6 +1090,36 @@ mod tests {
         assert_eq!(run(&[(false, 23, false)], 0), None);
     }
 
+    /// Who may commit, and which seats serve: the rules `Commit` and a seat's admission share.
+    #[test]
+    fn the_listed_seats_and_the_keys_that_may_commit() {
+        use super::request::*;
+        let mut d = [0u8; HEAD_LEN];
+        d[..8].copy_from_slice(&MAGIC);
+        assert_eq!(seats(&d), None, "a request lists at least one seat");
+        d[N_SEATS] = 2;
+        d[SEATS..SEATS + 32].copy_from_slice(&[7; 32]);
+        d[SEATS + 32..SEATS + 64].copy_from_slice(&[8; 32]);
+        assert_eq!(seats(&d), Some(&[[7u8; 32], [8; 32]][..]));
+        assert!(lists(&d, &[8; 32]) && !lists(&d, &[9; 32]) && !lists(&d, &[0; 32]));
+        d[N_SEATS] = MAX_SEATS as u8 + 1;
+        assert_eq!(seats(&d), None);
+        const { assert!(SEATS + 32 * MAX_SEATS == URL && RELEASE_LOCK + 32 == BUILDER_WALLET && PROVER + 32 == RELEASE_LOCK) };
+        const { assert!(RESULT_VALUE + 128 == PROVER && BUFFER_LEN + 4 == RESULT_CODE && COMMIT_SLOT + 8 == PROVER_FEE) };
+
+        d[N_SEATS] = 1;
+        d[REQUESTER..REQUESTER + 32].copy_from_slice(&[1; 32]);
+        d[MODE] = MODE_POOL;
+        assert!(may_commit(&d, &[2; 32]) && may_commit(&d, &[1; 32]), "an unnamed pool request: anyone");
+        d[PROVER..PROVER + 32].copy_from_slice(&[3; 32]);
+        assert!(may_commit(&d, &[3; 32]) && !may_commit(&d, &[2; 32]) && !may_commit(&d, &[1; 32]), "the named prover only");
+        d[PROVER..PROVER + 32].copy_from_slice(&[0; 32]);
+        d[MODE] = MODE_SELF;
+        assert!(may_commit(&d, &[1; 32]) && !may_commit(&d, &[2; 32]), "self: the requester only");
+        d[MODE] = 2;
+        assert!(!may_commit(&d, &[1; 32]));
+    }
+
     #[test]
     fn a_seats_owner_reads_from_the_seat_and_from_its_tombstone() {
         use super::seat::*;
@@ -971,6 +1135,48 @@ mod tests {
         assert_eq!(owner(&live[..LEN - 1]), None);
         live[0] ^= 1;
         assert_eq!(owner(&live), None);
+    }
+
+    /// Settlement pays the escrow out whole, by the table of [`super::payout`]: the bond back on
+    /// every outcome but FAULTED, the seat paid whenever its release landed but for NO_ANSWER
+    /// unchecked, nobody but the requester on expiry.
+    #[test]
+    fn the_payout_pays_the_escrow_out_by_the_outcome() {
+        use super::request::*;
+        use super::{payout, Payout};
+        let (pf, sf, bp, bs) = (1_000_000u64, 100_000u64, 50_000u64, 5_000u64);
+        let mut d = [0u8; HEAD_LEN];
+        d[..8].copy_from_slice(&MAGIC);
+        for (at, v) in [(PROVER_FEE, pf), (SEAT_FEE, sf), (BUILDER_ON_PROVER, bp), (BUILDER_ON_SEAT, bs)] {
+            d[at..at + 8].copy_from_slice(&v.to_le_bytes());
+        }
+        d[MODE] = MODE_POOL;
+        d[CHECK] = CHECK_TAGS;
+        d[SUBMITTER] = 1;
+        let bond = sf + bs;
+        let all = pf + sf + bp + bs + bond;
+        let p = |prover, seat, builders, requester| Some(Payout { prover, seat, builders, requester });
+        assert_eq!(payout(&d, FULFILLED), p(pf + bond, sf, bp + bs, 0));
+        assert_eq!(payout(&d, FAULTED), p(0, sf, bs, pf + bp + bond));
+        assert_eq!(payout(&d, NO_ANSWER), p(bond, sf, bs, pf + bp));
+        assert_eq!(payout(&d, RELEASED), p(bond, sf, bs, pf + bp));
+        assert_eq!(payout(&d, EXPIRED), p(bond, 0, 0, pf + sf + bp + bs));
+        d[PROVER_PAY] = PAY_ON_MATCH;
+        assert_eq!(payout(&d, UNANSWERED), p(bond, sf, bs, pf + bp));
+        d[PROVER_PAY] = PAY_ON_ANSWER;
+        assert_eq!(payout(&d, UNANSWERED), p(pf + bond, sf, bp + bs, 0));
+        for state in [FULFILLED, FAULTED, NO_ANSWER, RELEASED, EXPIRED, UNANSWERED] {
+            assert_eq!(payout(&d, state).map(|x| x.total()), Some(all), "state {state}: every unit paid out");
+        }
+        // Unchecked: NO_ANSWER pays the seat nothing, and there is no bond.
+        d[CHECK] = 0;
+        assert_eq!(payout(&d, NO_ANSWER), p(0, 0, 0, pf + sf + bp + bs));
+        // Never committed: no bond, and everything to the requester.
+        d[CHECK] = CHECK_TAGS;
+        d[SUBMITTER] = 0;
+        assert_eq!(payout(&d, EXPIRED), p(0, 0, 0, pf + sf + bp + bs));
+        d[SETTLED] = 1;
+        assert_eq!(payout(&d, EXPIRED), None, "settled: paid out already");
     }
 
     #[test]

@@ -49,6 +49,21 @@ pub const SUBMIT_TIMEOUT: Duration = Duration::from_secs(120);
 /// The system program.
 pub const SYSTEM: Address = [0; 32];
 
+/// `TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb`: the Token-2022 program, which holds DREGG.
+pub const TOKEN_2022: Address = [
+    6, 221, 246, 225, 238, 117, 143, 222, 24, 66, 93, 188, 228, 108, 205, 218, 182, 26, 252, 77, 131, 185, 13, 39, 254, 189, 249, 40, 216, 161, 139,
+    252,
+];
+/// `ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL`: the associated token account program.
+pub const ATA_PROGRAM: Address =
+    [140, 151, 37, 143, 78, 36, 137, 241, 187, 61, 16, 41, 20, 142, 13, 131, 11, 90, 19, 153, 218, 255, 16, 132, 4, 142, 123, 216, 219, 233, 248, 89];
+
+/// The associated Token-2022 account of `owner` for `mint`.
+#[must_use]
+pub fn associated_token(owner: &Address, mint: &Address) -> Address {
+    find_program_address(&[owner, &TOKEN_2022, mint], &ATA_PROGRAM).expect("some bump gives an address off the curve").0
+}
+
 /// `ComputeBudget111111111111111111111111111111`.
 pub const COMPUTE_BUDGET: Address =
     [3, 6, 70, 111, 229, 33, 23, 50, 255, 236, 173, 186, 114, 195, 155, 231, 188, 140, 229, 187, 197, 247, 18, 107, 44, 67, 155, 58, 64, 0, 0, 0];
@@ -299,8 +314,18 @@ impl V1Config {
     /// lamports); none for 0. Every v1 sender (`pqtlsn-sol`'s, the prover's commitments) prices so.
     #[must_use]
     pub fn priced(micro_lamports_per_cu: u64) -> Self {
-        let total = (u128::from(micro_lamports_per_cu) * u128::from(CU_LIMIT)).div_ceil(1_000_000);
-        Self { priority_fee: (micro_lamports_per_cu > 0).then_some(u64::try_from(total).unwrap_or(u64::MAX)), ..Self::DEFAULT }
+        Self::priced_for(CU_LIMIT, micro_lamports_per_cu)
+    }
+
+    /// [`Self::priced`] for a transaction that asks `limit` compute units.
+    #[must_use]
+    pub fn priced_for(limit: u32, micro_lamports_per_cu: u64) -> Self {
+        let total = (u128::from(micro_lamports_per_cu) * u128::from(limit)).div_ceil(1_000_000);
+        Self {
+            priority_fee: (micro_lamports_per_cu > 0).then_some(u64::try_from(total).unwrap_or(u64::MAX)),
+            compute_unit_limit: Some(limit),
+            ..Self::DEFAULT
+        }
     }
 
     /// [`CU_LIMIT`] and [`LOADED_ACCOUNTS_LIMIT`], as `sol/client`'s `v1_transaction`.

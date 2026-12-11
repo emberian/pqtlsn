@@ -195,7 +195,7 @@ names.
 
 ## What a receipt says
 
-A receipt (`pqtlsn_mpc::receipt::Receipt`, byte format `pqtlsn-receipt/3`) carries the bytes the seats
+A receipt (`pqtlsn_mpc::receipt::Receipt`, byte format `pqtlsn-receipt/4`) carries the bytes the seats
 signed, a fixed-width statement (`pqtlsn/statement` v1, `pqtlsn_wire::statement`, in one of three kinds: a
 shared handshake released relayed or deferred, or a partitioned resumption) followed by the values it
 digests: the session, the quorum shape, the evaluation core and key-exchange mode, the seat holding the server
@@ -204,13 +204,16 @@ each seat checked against its own clock, the hello and handshake transcript hash
 traffic secret, the SHA-256 of the server certificate's public key, a digest of the request as the seats saw
 it (public bytes, and where the hidden bytes are and of what class), Keccak Merkle commitments to the request
 and response records (each record's header and tag and its 64-byte chunks), and a Keccak commitment to the
-server application traffic secret. A seat signs only a statement equal to the one it computes itself.
+server application traffic secret. A seat signs only a statement equal to the one it computes itself. The
+receipt also carries that request as the seats saw it, the hidden bytes as zeros: a verifier checks it against
+the signed digest, shows it (`asked: GET /path HTTP/1.1`), and frames the response by its method (a `HEAD`
+response ends with its headers).
 `pqtlsn verify receipt.pqtlsn --pin <seat 0 key digest> --pin <seat 1 key digest> ..` (every seat, in seat
 order) checks it, and can re-validate the certificate chain under the verifier's own roots. A deferred
 receipt's statement names no response and no request account (it signs only a hash of its application
 context): `pqtlsn verify` reports such a response unbound and does not open it. `pqtlsn-sol verify RECEIPT
 --request <account>` (with its global `--rpc`/`--program`, or a profile) reads that request account, checks that
-it committed this statement and was released, and that the carried records are the buffer it sealed, and then
+it committed this statement and was released, and that the carried records are the buffer it committed, and then
 opens the response.
 
 It attests that a server holding the certified key for that name completed this handshake; that the request
@@ -494,18 +497,22 @@ verified with three signatures against the threshold of two. Bytes are those of 
 ## sol-pqtlsn: a separate project built on the notary
 
 A Solana program asks an HTTPS API a question. A prover answers it in a two-party pqtlsn session with **one
-seat**, uploads the response's records to the chain and seals them; the seat reads the sealed commitment from
+seat** (of the one to four the request lists); the seat endorses the session's statement; the prover uploads the
+response's records and commits them with that endorsement in one instruction; the seat reads the commitment from
 the cluster and only then releases its masked share of the server's key (`SATS_0 ⊕ pad`); the program
 derives the keys, checks every record's ChaCha20-Poly1305 tag, parses the HTTP response and extracts the
 value itself. Fees are in the DREGG token, with 5% to the builders on each fee that is paid.
 
-- **What the seat signs.** It never sees, relays or vouches for the response and signs nothing about its
-  content: it signs the release of its share over the commitment it read.
-- **Trust.** One seat is one trust root: a forged answer needs the submitter and the seat, and those can be
-  one operator. A consumer that needs more combines sessions on seats it believes have different operators.
-- **Status (2026-12-11).** Built on `main` with LiteSVM tests. Deployed to devnet (built from `9846e74`), upgradeable, with the
-  example consumer, the registry sentry, the lockfile attestation, the escrow and the feeds, and run there end
-  to end ([`sol/DEVNET.md`](sol/DEVNET.md)). Not on mainnet ([`sol/DEPLOY.md`](sol/DEPLOY.md)).
+- **What the seat signs.** Before the commitment, once per session: the statement, the records' commitment (as
+  ciphertext, which it cannot read before the commitment), the request's instance, a release lock and a slot the
+  commitment must land before. It releases with the token that lock opens; a request committed before that slot
+  and not released in the window after it is logged against the seat under the authenticated engine.
+- **Trust.** The serving seat is one trust root: a forged answer needs the submitter and the seat, and those can
+  be one operator (`docs/DESIGN.md` §7 for several listed seats). A consumer that needs more combines sessions on
+  seats it believes have different operators.
+- **Status (2026-12-11).** Built on `main` with LiteSVM tests, with the example consumer, the registry sentry,
+  the lockfile attestation, the escrow and the feeds. Devnet is redeployed for this build; its runs are in
+  [`sol/DEVNET.md`](sol/DEVNET.md). Not on mainnet ([`sol/DEPLOY.md`](sol/DEPLOY.md)).
 
 Documents: [`docs/DESIGN.md`](docs/DESIGN.md) (the design, top to bottom, with a trust statement per
 configuration), [`docs/BUILDING.md`](docs/BUILDING.md) (building on it), [`docs/LAYOUTS.md`](docs/LAYOUTS.md)
@@ -525,7 +532,7 @@ What sol-pqtlsn borrows:
   record's ChaCha20-Poly1305 tag and parsing the response.
 - The seat's on-chain key, Jorts Everyday80, is WOTS+C (Hülsing, Kudinov, Ronen, Yogev, IEEE S&P 2023)
   under a 2^10-leaf Merkle tree, rated at least 80-bit quantum with 160-bit hashes: below the 192- and
-  256-bit sets NIST SP 800-208 approves. The seat persists the leaf index before a signature leaves, as SP
+  256-bit sets NIST SP 800-208 approves. The seat persists the leaf index before an endorsement leaves, as SP
   800-208 §8.1 asks; the program also refuses a spent leaf and a key it has seen before.
 - On-chain verification of Intel's attestation chain is Automata's (full DCAP on EVM; a Solana DCAP framework
   since 2025-02), and Flashbots' Flashtestations registers a TDX-attested key on EVM as our attested seat

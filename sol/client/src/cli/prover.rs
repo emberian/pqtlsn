@@ -13,25 +13,25 @@ use pqtlsn_sol_wire::account::request as rq;
 use pqtlsn_sol_wire::policy;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 #[derive(clap::Subcommand)]
 pub enum Cmd {
     /// Answer pool requests for their prover fee, through the profile's seats, until stopped.
     ///
-    /// Each round it first finishes what it owes for the requests it claimed (opens a released
-    /// response, settles once the program takes it, closes its buffers, the orphan of a lapsed
-    /// claim included), then claims the best-paying pool request it is willing and able to serve
-    /// and answers it: the session with the request's seat, the commitment, the seat's release,
-    /// the answer opened and settled. One line per claim, answer and chore; `--json`, one object
-    /// per line as it happens.
+    /// Each round it first finishes what it owes for the requests it committed (opens a released
+    /// response, settles once the program takes it, closes its buffers), then answers the
+    /// best-paying open pool request it is willing and able to serve: a session with one of the
+    /// request's seats (the next tried if one refuses or stalls), its upload and its one `Commit`
+    /// (with the bond, under the check), the seat's release, the answer opened and settled. Another
+    /// prover's commitment landing first is a clean loss: its upload closed, nothing else moved. One
+    /// line per answer, loss and chore; `--json`, one object per line as it happens.
     ///
-    /// What it serves is `[<profile>.prover]`: `min_fee` and `max_bond` (DREGG base units),
-    /// `servers` (absent: any), `seats` (names in the profile; absent: every seat it can reach),
-    /// `poll_s`. Without that section: any fee, no checked request, every seat. It creates its
-    /// keypair's DREGG account if missing, and on a local cluster a keypair file that does not
-    /// exist yet, funded.
+    /// What it serves is `[<profile>.prover]`: `min_fee`, `min_fee_checked` and `max_bond` (DREGG
+    /// base units), `servers` (absent: any), `seats` (names in the profile; absent: every seat it
+    /// can reach), `poll_s`. Without that section: any fee, a bond up to 1,500 DREGG, every seat.
+    /// It creates its keypair's DREGG account if missing, and on a local cluster a keypair file
+    /// that does not exist yet, funded.
     Run(RunArgs),
     /// A loopback HTTP endpoint through which a web page (the escrow page's "prove through my
     /// bridge", `seat/prove`) drives this machine's prover: each job creates a request with the
@@ -106,37 +106,19 @@ fn prover_run(g: &Global, a: RunArgs, out: &mut Out) -> Res<()> {
     }
     let pin = answer::prover_pin(&answer::prover_seed(&ctx, out)?);
     out.note(format!(
-        "prover {} (key pin {}) answers {} for at least {} DREGG through {}; paid into {}{}",
+        "prover {} (key pin {}) answers {} for at least {} DREGG ({} under the check, with a bond up to {} DREGG) through {}; paid into {}",
         b58(&me),
         pqtlsn_crypto::hex(&pin),
         cfg.servers.as_ref().map_or_else(|| "any server".to_string(), |s| s.join(", ")),
         dregg(cfg.min_fee),
+        dregg(cfg.min_fee.max(cfg.min_fee_checked)),
+        dregg(cfg.max_bond),
         names.join(", "),
         b58(&token),
-        if cfg.max_bond > 0 { format!("; checked requests with a bond up to {} DREGG", dregg(cfg.max_bond)) } else { String::new() }
     ));
-    let claims = profile::home().join(&ctx.name).join(format!("prover-{}.claims", b58(&me)));
-    let mine = read_claims(&claims)?;
     let keep = KeepArgs { rounds: a.keep.rounds, every_s: a.keep.every_s.or(Some(cfg.poll_s)) };
-    let mut p = Prover { ctx: &ctx, kp, me, cfg, seats, mine, claims, tried: HashMap::new(), skipped: HashMap::new(), resumed: false };
+    let mut p = Prover { ctx: &ctx, kp, me, cfg, seats, mine: HashMap::new(), tried: HashMap::new(), skipped: HashMap::new(), resumed: false };
     keeper::run(&mut p, &keep, out)
-}
-
-/// The requests a prover claimed and still owes something for, kept across runs (one address a
-/// line): a claim that lapsed and was reopened names this key nowhere on-chain, and its upload's
-/// rent is still this key's.
-/// No file is no claims; a file it cannot read, or a line that is not an address, is an error (a
-/// claim forgotten is rent and a bond nobody collects).
-fn read_claims(path: &std::path::Path) -> Res<HashMap<Address, u32>> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(format!("{}: {e}", path.display())),
-    };
-    text.lines()
-        .filter(|l| !l.trim().is_empty())
-        .map(|l| crate::net::addr("claim", l.trim()).map(|a| (a, 0)).map_err(|e| format!("{}: {e}", path.display())))
-        .collect()
 }
 
 /// A request this prover tried: its own failures, when it may try again, when it last did, and
@@ -170,9 +152,9 @@ struct Prover<'a> {
     cfg: profile::Prover,
     /// The seats it proves through: name and what runs them.
     seats: HashMap<Address, (String, policy::SeatKind)>,
-    /// Requests it claimed and still owes something for, with the chores that failed in a row.
+    /// Requests it committed and still owes something for, or holds an upload for, with the
+    /// chores that failed in a row.
     mine: HashMap<Address, u32>,
-    claims: PathBuf,
     tried: HashMap<Address, Tried>,
     /// Why each request was last passed over (reported when it changes).
     skipped: HashMap<Address, String>,
@@ -181,13 +163,13 @@ struct Prover<'a> {
 
 /// One piece of work.
 enum Entry {
-    /// A chore for a request it claimed.
+    /// A chore for a request it committed or uploaded for.
     Chore(Address, Chore),
     /// A read or a write that failed while finding work (what, why): reported as a failed row,
     /// the work found beside it still done.
     Failed(String, String),
-    /// Claim and answer a pool request.
-    Answer { request: Address, url: String, fee: u64 },
+    /// Answer a pool request through these of its seats (as it lists them).
+    Answer { request: Address, url: String, fee: u64, seats: Vec<Address> },
 }
 
 /// The engine of every session a prover runs.
@@ -207,26 +189,38 @@ fn url_of(d: &[u8]) -> Option<String> {
     String::from_utf8(d.get(rq::URL..rq::URL + n.min(rq::MAX_URL))?.to_vec()).ok()
 }
 
-/// Why this prover will not serve the request whose account is `d` at `slot`, or the URL it asks.
+/// The least prover fee this prover takes for the request whose account is `d`: `min_fee`, and
+/// under the response check the greater of that and `min_fee_checked`.
+fn fee_floor(cfg: &profile::Prover, d: &[u8]) -> u64 {
+    if rq::check(d).unwrap_or(0) & rq::CHECK_TAGS == 0 {
+        cfg.min_fee
+    } else {
+        cfg.min_fee.max(cfg.min_fee_checked)
+    }
+}
+
+/// Why this prover will not serve the request whose account is `d` at `slot`, or the URL it asks
+/// and the listed seats it would run the session with, in the request's order.
 ///
 /// # Seam contract: prover to chain
 ///
-/// *The prover guarantees:* it claims (and under a check bonds for) a request only after this
-/// function took it: a pool request, open or a lapsed claim, before its deadline, at a fee and a
-/// bond its operator accepts, whose policy the table takes ([`policy::request`]) and a session of
-/// its engine serves over the request's seat ([`policy::servable_by`]), whose template is the
-/// plain GET of its URL and whose server identity is that URL's host with the pinned key.
+/// *The prover guarantees:* it spends a session on a request (and under a check bonds its
+/// commitment) only after this function took it: an open pool request this key may commit, at
+/// least [`answer::SESSION_SLOTS`] before its deadline, at a fee and a bond its operator accepts,
+/// whose policy the table takes ([`policy::request`]) and a session of its engine serves over one
+/// of its listed seats this prover reaches ([`policy::servable_by`]), whose template is the plain
+/// GET of its URL and whose server identity is that URL's host with the pinned key.
 ///
 /// *It assumes:* the view of the first RPC endpoint that answers (the RPC provider is trusted for the
-/// chain). A view that lies can make it claim a request it
-/// cannot then commit; what it commits is still only what its session with the seat produced.
-fn servable(
+/// chain). A view that lies can make it run a session for a request it cannot then commit; what
+/// it commits is still only what its session with the seat produced.
+pub fn servable(
     cfg: &profile::Prover,
     seats: &HashMap<Address, (String, policy::SeatKind)>,
     me: &Address,
     d: &[u8],
     slot: u64,
-) -> Result<String, String> {
+) -> Result<(String, Vec<Address>), String> {
     if !rq::is_request(d) {
         return Err("not a request of this layout".into());
     }
@@ -235,27 +229,27 @@ fn servable(
     }
     let policy = policy::Request::read(d).ok_or("a policy this build does not know")?;
     policy::request(&policy).map_err(|rule| rule.why().to_string())?;
-    if slot >= u64_at(d, rq::DEADLINE_SLOT) {
-        return Err("past its deadline".into());
+    if d[rq::STATE] != rq::OPEN {
+        return Err(format!("{}, not open", rq::state_name(d[rq::STATE])));
     }
-    // A claim that lapsed with nothing sealed is open to the next claim, which reopens it.
-    let lapsed = d[rq::STATE] == rq::CLAIMED && slot > u64_at(d, rq::CLAIM_SLOT).saturating_add(u64_at(d, rq::CLAIM_WINDOW));
-    if d[rq::STATE] != rq::OPEN && !lapsed {
-        return Err("neither open nor a lapsed claim".into());
+    let deadline = u64_at(d, rq::DEADLINE_SLOT);
+    if slot.saturating_add(answer::SESSION_SLOTS) >= deadline {
+        return Err(format!("within {} slots of its deadline {deadline}: no time for a session", answer::SESSION_SLOTS));
     }
-    let named = key_at(d, rq::PROVER);
-    if named != [0; 32] && named != *me {
+    if !rq::may_commit(d, me) {
         return Err("names another prover".into());
     }
     let fee = u64_at(d, rq::PROVER_FEE);
-    if fee < cfg.min_fee {
+    let floor = fee_floor(cfg, d);
+    if fee < floor {
         let terms = if d[rq::PROVER_PAY] == rq::PAY_ON_MATCH { " (paid only on a match)" } else { "" };
-        return Err(format!("prover fee {} DREGG{terms} below {}", dregg(fee), dregg(cfg.min_fee)));
+        let checked = if floor > cfg.min_fee { " (min_fee_checked: a checked request)" } else { "" };
+        return Err(format!("prover fee {} DREGG{terms} below {} DREGG{checked}", dregg(fee), dregg(floor)));
     }
     if rq::check(d).unwrap_or(0) & rq::CHECK_TAGS != 0 {
         let bond = rq::bond(d).unwrap_or(u64::MAX);
         if bond > cfg.max_bond {
-            return Err(format!("a checked request: its claim posts a bond of {} DREGG, above max_bond {}", dregg(bond), dregg(cfg.max_bond)));
+            return Err(format!("a checked request: its commitment posts a bond of {} DREGG, above max_bond {}", dregg(bond), dregg(cfg.max_bond)));
         }
     }
     let url = url_of(d).ok_or("no URL")?;
@@ -272,25 +266,19 @@ fn servable(
     if id != Some(key_at(d, rq::SERVER_ID)) {
         return Err("its SERVER_ID is not its URL's host with its pinned key".into());
     }
-    let (_, kind) = seats.get(&key_at(d, rq::SEAT)).ok_or("a seat this prover does not reach")?;
-    if !policy::servable_by(&policy, ENGINE, *kind) {
-        return Err(format!("no session of the {} engine serves its policy over this seat ({})", ENGINE.name(), kind.name()));
+    let listed = rq::seats(d).ok_or("no seats listed")?;
+    let reached: Vec<&Address> = listed.iter().filter(|s| seats.contains_key(*s)).collect();
+    if reached.is_empty() {
+        return Err("lists no seat this prover reaches".into());
     }
-    Ok(url)
+    let mine: Vec<Address> = reached.iter().filter(|s| policy::servable_by(&policy, ENGINE, seats[**s].1)).map(|s| **s).collect();
+    if mine.is_empty() {
+        return Err(format!("no session of the {} engine serves its policy over the seats it lists that this prover reaches", ENGINE.name()));
+    }
+    Ok((url, mine))
 }
 
 impl Prover<'_> {
-    /// The claims file rewritten whole: a temporary file beside it, renamed over it.
-    fn save_claims(&self) -> Res<()> {
-        let text: String = self.mine.keys().map(|k| format!("{}\n", b58(k))).collect();
-        let at = |e: std::io::Error| format!("the claims file {}: {e}", self.claims.display());
-        if let Some(dir) = self.claims.parent() {
-            std::fs::create_dir_all(dir).map_err(at)?;
-        }
-        let tmp = self.claims.with_extension("claims.tmp");
-        std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, &self.claims)).map_err(at)
-    }
-
     /// The program's requests in `filters` (getProgramAccounts memcmp filters): discovery only,
     /// each read back before it is acted on.
     fn list(&self, filters: &[(usize, &[u8])]) -> Res<Vec<(Address, Vec<u8>)>> {
@@ -315,24 +303,32 @@ impl Keeper for Prover<'_> {
     /// row of its own ([`Entry::Failed`]) and never hides the chores already found.
     fn wanted(&mut self, out: &Out) -> Res<Vec<Entry>> {
         let mut wanted = Vec::new();
-        // What an earlier run claimed and did not finish: every request whose submitter is this
-        // key, beside the claims file.
+        let program = self.ctx.base();
+        // What an earlier run left: every request this key committed, and every pool request
+        // still on-chain beside which this key holds an upload (a run that stopped between its
+        // upload and its commitment).
         if !self.resumed {
-            match self.list(&[(rq::SUBMITTER, &self.me)]) {
-                Ok(listed) => {
-                    for (k, _) in listed {
+            let found = self.list(&[(rq::SUBMITTER, &self.me)]).and_then(|committed| {
+                let pool = self.list(&[(rq::MODE, &[rq::MODE_POOL])])?;
+                let buffers: Vec<Address> = pool.iter().map(|(k, _)| pqtlsn_sol_seat::commit::buffer(&program, &self.me, k)).collect();
+                let mut held = Vec::new();
+                for (keys, accounts) in pool.chunks(100).zip(buffers.chunks(100)) {
+                    let got = self.ctx.chain.accounts(accounts)?;
+                    held.extend(keys.iter().zip(got).filter(|(_, a)| a.is_some()).map(|((k, _), _)| *k));
+                }
+                Ok(committed.into_iter().map(|(k, _)| k).chain(held).collect::<Vec<_>>())
+            });
+            match found {
+                Ok(keys) => {
+                    for k in keys {
                         self.mine.entry(k).or_insert(0);
                     }
                     self.resumed = true;
-                    if let Err(e) = self.save_claims() {
-                        wanted.push(Entry::Failed("claims".into(), e));
-                    }
                 }
-                Err(e) => wanted.push(Entry::Failed("resume".into(), format!("listing this key's requests: {e}"))),
+                Err(e) => wanted.push(Entry::Failed("resume".into(), format!("listing this key's requests and uploads: {e}"))),
             }
         }
         let slot = self.ctx.chain.slot()?;
-        let program = self.ctx.base();
         let keys: Vec<Address> = self.mine.keys().copied().collect();
         for key in keys {
             let read = || -> Res<(Option<Vec<u8>>, bool)> {
@@ -342,7 +338,7 @@ impl Keeper for Prover<'_> {
             let (d, buffer) = match read() {
                 Ok(x) => x,
                 Err(e) => {
-                    wanted.push(Entry::Failed(b58(&key), format!("reading a claimed request: {e}")));
+                    wanted.push(Entry::Failed(b58(&key), format!("reading a request it committed: {e}")));
                     continue;
                 }
             };
@@ -350,49 +346,55 @@ impl Keeper for Prover<'_> {
                 Chore::Wait => {}
                 Chore::Done => {
                     self.mine.remove(&key);
-                    if let Err(e) = self.save_claims() {
-                        wanted.push(Entry::Failed("claims".into(), e));
-                    }
                 }
                 c => wanted.push(Entry::Chore(key, c)),
             }
         }
         self.tried.retain(|_, t| slot <= t.deadline && t.last.elapsed() < FORGET);
-        let mut best: Option<(u64, Address, String)> = None;
-        for state in [rq::OPEN, rq::CLAIMED] {
-            let listed = match self.list(&[(rq::STATE, &[state]), (rq::MODE, &[rq::MODE_POOL])]) {
-                Ok(l) => l,
-                Err(e) => {
-                    wanted.push(Entry::Failed("discovery".into(), format!("listing pool requests: {e}")));
-                    continue;
-                }
-            };
-            for (key, d) in listed {
-                if self.tried.get(&key).is_some_and(|t| !t.again()) {
-                    continue;
-                }
-                // The requester chose the URL: its host must resolve to public addresses only.
-                let r = servable(&self.cfg, &self.seats, &self.me, &d, slot).and_then(|url| {
-                    let u = pqtlsn_cli::notarize::parse_https_url(&url)?;
-                    pqtlsn_cli::public::resolve_public(&u.host, u.port).map(|_| url)
-                });
-                match r {
-                    Ok(url) => {
-                        let fee = u64_at(&d, rq::PROVER_FEE);
-                        if best.as_ref().is_none_or(|b| fee > b.0) {
-                            best = Some((fee, key, url));
-                        }
+        // What this key can bond: a checked request whose bond is more is passed over before any
+        // session is spent on it.
+        let funds = match self.ctx.token_of(&self.me).and_then(|t| self.ctx.chain.account(&t)) {
+            Ok(a) => a.filter(|a| a.owner == crate::TOKEN_2022).map_or(0, |a| crate::token::amount(&a.data)),
+            Err(e) => {
+                wanted.push(Entry::Failed("funds".into(), format!("reading this key's DREGG account: {e}")));
+                0
+            }
+        };
+        let mut best: Option<(u64, Address, String, Vec<Address>)> = None;
+        match self.list(&[(rq::STATE, &[rq::OPEN]), (rq::MODE, &[rq::MODE_POOL])]) {
+            Err(e) => wanted.push(Entry::Failed("discovery".into(), format!("listing pool requests: {e}"))),
+            Ok(listed) => {
+                for (key, d) in listed {
+                    if self.tried.get(&key).is_some_and(|t| !t.again()) {
+                        continue;
                     }
-                    Err(why) => {
-                        if self.skipped.insert(key, why.clone()).as_deref() != Some(why.as_str()) {
-                            out.note(format!("{}  passed over: {why}", b58(&key)));
+                    // The requester chose the URL: its host must resolve to public addresses only.
+                    let r = servable(&self.cfg, &self.seats, &self.me, &d, slot).and_then(|(url, seats)| {
+                        let bond = rq::bond(&d).unwrap_or(0);
+                        if bond > funds {
+                            return Err(format!("its commitment posts a bond of {} DREGG; this key holds {}", dregg(bond), dregg(funds)));
+                        }
+                        let u = pqtlsn_cli::notarize::parse_https_url(&url)?;
+                        pqtlsn_cli::public::resolve_public(&u.host, u.port).map(|_| (url, seats))
+                    });
+                    match r {
+                        Ok((url, seats)) => {
+                            let fee = u64_at(&d, rq::PROVER_FEE);
+                            if best.as_ref().is_none_or(|b| fee > b.0) {
+                                best = Some((fee, key, url, seats));
+                            }
+                        }
+                        Err(why) => {
+                            if self.skipped.insert(key, why.clone()).as_deref() != Some(why.as_str()) {
+                                out.note(format!("{}  passed over: {why}", b58(&key)));
+                            }
                         }
                     }
                 }
             }
         }
-        if let Some((fee, request, url)) = best {
-            wanted.push(Entry::Answer { request, url, fee });
+        if let Some((fee, request, url, seats)) = best {
+            wanted.push(Entry::Answer { request, url, fee, seats });
         }
         Ok(wanted)
     }
@@ -427,21 +429,20 @@ impl Keeper for Prover<'_> {
                         *failures += 1;
                         if *failures >= MAX_CHORE_FAILURES {
                             self.mine.remove(&key);
-                            let saved = self.save_claims().err().map_or_else(String::new, |s| format!("; {s}"));
-                            return Err(format!("{e} (given up after {MAX_CHORE_FAILURES} tries){saved}"));
+                            return Err(format!("{e} (given up after {MAX_CHORE_FAILURES} tries)"));
                         }
                         Err(e)
                     }
                 }
             }
-            Entry::Answer { request, url, fee } => {
+            Entry::Answer { request, url, fee, seats } => {
                 let deadline = self.ctx.chain.account(&request)?.map_or(0, |a| u64_at(&a.data, rq::DEADLINE_SLOT));
                 let t = self.tried.entry(request).or_insert(Tried { failures: 0, next: Instant::now(), last: Instant::now(), deadline });
                 (t.last, t.next) = (Instant::now(), Instant::now() + RETRY);
-                let r = self.claim_and_answer(&request, &url, fee, out);
+                let r = self.answer_one(&request, &url, fee, seats, out);
                 if let Some(t) = self.tried.get_mut(&request) {
-                    // Answered: never claimed again. Failed: again after RETRY, a bounded number of
-                    // times (the claim lapses and any prover, this one included, may take it).
+                    // Answered or lost: the request is committed, never tried again. Failed: again
+                    // after RETRY, a bounded number of times, while it stays open.
                     t.failures = if r.is_ok() { u32::MAX } else { t.failures.saturating_add(1) };
                 }
                 r
@@ -451,14 +452,17 @@ impl Keeper for Prover<'_> {
 }
 
 impl Prover<'_> {
-    fn claim_and_answer(&mut self, request: &Address, url: &str, fee: u64, out: &Out) -> Res<Value> {
+    /// Answer `request` through `seats`, or lose it to a commitment that landed first. Whatever
+    /// happens, the request is followed afterwards for what this key is owed or holds there (its
+    /// settlement, an upload left behind).
+    fn answer_one(&mut self, request: &Address, url: &str, fee: u64, seats: Vec<Address>, out: &Out) -> Res<Value> {
         let ctx = self.ctx;
         let d = crate::finish::request(ctx, request)?;
         let mut r = pqtlsn_cli::notarize::Request::get(url)?;
         // Resolved and checked once; every connection below dials these addresses.
         r.url.pin = pqtlsn_cli::public::resolve_public(&r.url.host, r.url.port)?;
         // The server presents the pinned key now, at the public addresses checked: otherwise the
-        // session could never be committed, and the claim (and its bond) would be for nothing.
+        // session could never be committed.
         let pinned = key_at(&d, rq::SPKI_SHA256);
         let presented = answer::server_key_at(&r.url, &answer::server_roots(ctx)?)?;
         if presented != pinned {
@@ -469,44 +473,45 @@ impl Prover<'_> {
                 pqtlsn_crypto::hex(&pinned)
             ));
         }
-        let ix = ctx.ix()?.claim_for(self.me, *request, &d).ok_or("not a request")?;
-        out.note(ctx.chain.send("claim", &[ix], &[&self.kp])?.line());
-        self.mine.insert(*request, 0);
-        // Claimed: answer it even if the claim cannot be recorded (this run still owes its chores),
-        // and fail the row after.
-        let saved = self.save_claims();
         let q = Question {
             request: r,
             query: Vec::new(),
-            seat: key_at(&d, rq::SEAT),
+            seats,
             pool: None,
             seat_fee: None,
             deadline_slots: None,
-            check: policy::Check::Off,
+            check: None,
             spki_sha256: Some(pinned),
             template: Some(key_at(&d, rq::TEMPLATE)),
         };
-        let unsaved = saved.err();
-        let ans = answer::answer(ctx, request, &q, out).map_err(|e| unsaved.as_ref().map_or_else(|| e.clone(), |s| format!("{e}; and {s}")))?;
-        // Paid now if the program takes the settlement (an opened answer concludes at once).
-        let settled = crate::finish::settle_as(ctx, &self.kp, request, false, out);
-        let mut row = ans.json();
-        row["prover_fee"] = fee.into();
-        row["settled"] = settled.is_ok().into();
-        row["line"] = format!(
-            "claimed for {} DREGG  {} {}  {}",
-            dregg(fee),
-            ans.line(),
-            ans.state_name,
-            match &settled {
-                Ok(_) => "settled".to_string(),
-                Err(e) => format!("not settled yet ({e})"),
+        let outcome = answer::attempt(ctx, request, &q, None, pqtlsn_mpc::session::Engine::Authenticated, out);
+        self.mine.entry(*request).or_insert(0);
+        match outcome? {
+            answer::Outcome::Lost { by } => Ok(json!({
+                "request": b58(request),
+                "lost_to": b58(&by),
+                "line": format!("lost: {} committed it first; this upload closed, nothing else moved", b58(&by)),
+            })),
+            answer::Outcome::Answered(ans) => {
+                // Paid now if the program takes the settlement (an opened answer concludes at once).
+                let settled = crate::finish::settle_as(ctx, &self.kp, request, false, out);
+                let mut row = ans.json();
+                row["prover_fee"] = fee.into();
+                row["settled"] = settled.is_ok().into();
+                row["line"] = format!(
+                    "answered for {} DREGG through seat {}  {} {}  {}",
+                    dregg(fee),
+                    b58(&ans.seat),
+                    ans.line(),
+                    ans.state_name,
+                    match &settled {
+                        Ok(_) => "settled".to_string(),
+                        Err(e) => format!("not settled yet ({e})"),
+                    }
+                )
+                .into();
+                Ok(row)
             }
-        )
-        .into();
-        match unsaved {
-            Some(s) => Err(format!("request {} {} (claimed and answered), but {s}", b58(request), ans.state_name)),
-            None => Ok(row),
         }
     }
 }
@@ -516,25 +521,6 @@ mod tests {
     use super::*;
 
     const SEAT: [u8; 32] = [5; 32];
-
-    /// Audit #17: the claims file is what this key still owes for. No file is no claims; a file
-    /// that cannot be read, or holds a line that is not an address, is an error rather than an
-    /// empty set that forgets them.
-    #[test]
-    fn the_claims_file_is_read_or_refused() {
-        let dir = std::env::temp_dir().join(format!("pqtlsn-claims-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        assert!(read_claims(&dir.join("absent")).unwrap().is_empty());
-        let a = [7u8; 32];
-        let good = dir.join("good");
-        std::fs::write(&good, format!("{}\n\n", b58(&a))).unwrap();
-        assert_eq!(read_claims(&good).unwrap().keys().collect::<Vec<_>>(), vec![&a]);
-        let bad = dir.join("bad");
-        std::fs::write(&bad, format!("{}\nnot-an-address\n", b58(&a))).unwrap();
-        assert!(read_claims(&bad).is_err(), "a malformed line");
-        assert!(read_claims(&dir).is_err(), "a directory, not a file");
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
 
     fn cfg() -> profile::Prover {
         profile::Prover { min_fee: 100, servers: Some(vec!["api.kraken.com".into()]), ..profile::Prover::default() }
@@ -549,9 +535,10 @@ mod tests {
         d[..8].copy_from_slice(&rq::MAGIC);
         d[rq::STATE] = rq::OPEN;
         d[rq::MODE] = rq::MODE_POOL;
+        d[rq::N_SEATS] = 1;
         d[rq::DEADLINE_SLOT..rq::DEADLINE_SLOT + 8].copy_from_slice(&1000u64.to_le_bytes());
         d[rq::PROVER_FEE..rq::PROVER_FEE + 8].copy_from_slice(&100u64.to_le_bytes());
-        d[rq::SEAT..rq::SEAT + 32].copy_from_slice(&SEAT);
+        d[rq::SEATS..rq::SEATS + 32].copy_from_slice(&SEAT);
         d[rq::URL_LEN..rq::URL_LEN + 2].copy_from_slice(&(url.len() as u16).to_le_bytes());
         d[rq::URL..rq::URL + url.len()].copy_from_slice(url.as_bytes());
         let r = pqtlsn_cli::notarize::Request::get(url).unwrap();
@@ -567,9 +554,12 @@ mod tests {
     #[test]
     fn serves_only_what_it_is_configured_and_able_to() {
         let (c, s, me) = (cfg(), seats(), [1; 32]);
-        let ok = request("https://api.kraken.com/0/public/Time");
-        assert_eq!(servable(&c, &s, &me, &ok, 10).unwrap(), "https://api.kraken.com/0/public/Time");
-        assert!(servable(&c, &s, &me, &ok, 1000).unwrap_err().contains("deadline"));
+        let url = "https://api.kraken.com/0/public/Time";
+        let ok = request(url);
+        assert_eq!(servable(&c, &s, &me, &ok, 10).unwrap(), (url.to_string(), vec![SEAT]));
+        // A session must have room before the deadline.
+        assert!(servable(&c, &s, &me, &ok, 1000 - answer::SESSION_SLOTS - 1).is_ok());
+        assert!(servable(&c, &s, &me, &ok, 1000 - answer::SESSION_SLOTS).unwrap_err().contains("deadline"));
         let mut cheap = ok.clone();
         cheap[rq::PROVER_FEE..rq::PROVER_FEE + 8].copy_from_slice(&99u64.to_le_bytes());
         assert!(servable(&c, &s, &me, &cheap, 10).unwrap_err().contains("below"));
@@ -583,8 +573,15 @@ mod tests {
         tpl[rq::TEMPLATE] ^= 1;
         assert!(servable(&c, &s, &me, &tpl, 10).unwrap_err().contains("template"));
         let mut seat = ok.clone();
-        seat[rq::SEAT] ^= 1;
+        seat[rq::SEATS] ^= 1;
         assert!(servable(&c, &s, &me, &seat, 10).unwrap_err().contains("seat"));
+        // Any of its seats: a request listing an unknown seat first and this prover's second is
+        // served through the second alone.
+        let mut two = ok.clone();
+        two[rq::N_SEATS] = 2;
+        two[rq::SEATS..rq::SEATS + 32].copy_from_slice(&[6; 32]);
+        two[rq::SEATS + 32..rq::SEATS + 64].copy_from_slice(&SEAT);
+        assert_eq!(servable(&c, &s, &me, &two, 10).unwrap().1, vec![SEAT]);
         assert!(servable(&c, &s, &me, &request("https://example.com/x"), 10).unwrap_err().contains("not served"));
         let mut id = ok.clone();
         id[rq::SERVER_ID] ^= 1;
@@ -592,21 +589,22 @@ mod tests {
         let mut own = ok.clone();
         own[rq::MODE] = rq::MODE_SELF;
         assert!(servable(&c, &s, &me, &own, 10).is_err());
-        // A claim that lapsed unsealed is servable (the claim reopens it); one in its window, or
-        // past the deadline, is not.
-        let mut claimed = ok.clone();
-        claimed[rq::STATE] = rq::CLAIMED;
-        claimed[rq::CLAIM_SLOT..rq::CLAIM_SLOT + 8].copy_from_slice(&100u64.to_le_bytes());
-        claimed[rq::CLAIM_WINDOW..rq::CLAIM_WINDOW + 8].copy_from_slice(&50u64.to_le_bytes());
-        assert!(servable(&c, &s, &me, &claimed, 150).unwrap_err().contains("lapsed"));
-        assert!(servable(&c, &s, &me, &claimed, 151).is_ok());
-        // A checked request: served only with a bond the operator accepts (none by default).
+        // Only an open request: one committed (by anyone) is no session's.
+        let mut committed = ok.clone();
+        committed[rq::STATE] = rq::COMMITTED;
+        assert!(servable(&c, &s, &me, &committed, 10).unwrap_err().contains("not open"));
+        // A checked request: served with the stock profile's bond, priced at min_fee_checked.
         let mut checked = ok.clone();
         checked[rq::CHECK] = rq::CHECK_TAGS;
-        checked[rq::SEAT_FEE..rq::SEAT_FEE + 8].copy_from_slice(&1_000u64.to_le_bytes());
-        checked[rq::BUILDER_ON_SEAT..rq::BUILDER_ON_SEAT + 8].copy_from_slice(&50u64.to_le_bytes());
-        assert!(servable(&c, &s, &me, &checked, 10).unwrap_err().contains("bond"));
-        assert!(servable(&profile::Prover { max_bond: 1_050, ..cfg() }, &s, &me, &checked, 10).is_ok());
+        checked[rq::SEAT_FEE..rq::SEAT_FEE + 8].copy_from_slice(&answer::SEAT_FEE.to_le_bytes());
+        checked[rq::BUILDER_ON_SEAT..rq::BUILDER_ON_SEAT + 8].copy_from_slice(&rq::builder_share(answer::SEAT_FEE).to_le_bytes());
+        assert!(servable(&c, &s, &me, &checked, 10).is_ok(), "the default max_bond covers a default seat fee's bond");
+        assert!(servable(&profile::Prover { max_bond: rq::bond(&checked).unwrap() - 1, ..cfg() }, &s, &me, &checked, 10)
+            .unwrap_err()
+            .contains("bond"));
+        let pricey = profile::Prover { min_fee_checked: 101, ..cfg() };
+        assert!(servable(&pricey, &s, &me, &checked, 10).unwrap_err().contains("min_fee_checked"));
+        assert!(servable(&pricey, &s, &me, &ok, 10).is_ok(), "min_fee_checked does not price an unchecked request");
         // The table judges the policy: a pool request with a tail is the program's refusal.
         let mut tail = ok;
         tail[rq::REQUEST_SHAPE] = rq::SHAPE_PROVER_TAIL;
@@ -616,6 +614,15 @@ mod tests {
                 assert!(policy::servable_by(&r, ENGINE, kind), "{r:?} over a {} seat: never served", kind.name());
             }
         }
+    }
+
+    /// A `[prover]` section that names no `max_bond` gets the default, as `Prover::default()` does:
+    /// the stock daemon serves checked requests.
+    #[test]
+    fn a_profile_without_max_bond_bonds_by_default() {
+        let p: profile::Prover = toml::from_str("min_fee = 5").unwrap();
+        assert_eq!((p.min_fee, p.max_bond), (5, profile::Prover::default().max_bond));
+        assert!(p.max_bond >= answer::SEAT_FEE + rq::builder_share(answer::SEAT_FEE));
     }
 
     /// The group's options are consistent.

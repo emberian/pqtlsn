@@ -103,7 +103,7 @@ pub fn run_shaped(
     engine: &mut dyn HandshakeEngine,
     pki: server::TestPki,
     fault: ServerFault,
-    shape: server::Shape,
+    shape: server::Shape<'static>,
     request: &[u8],
     private: &[std::ops::Range<usize>],
 ) -> (MpcResult<Notarized>, Seen) {
@@ -122,7 +122,7 @@ pub fn run_relayed(
     wire: usize,
     pki: server::TestPki,
     fault: ServerFault,
-    shape: server::Shape,
+    shape: server::Shape<'static>,
     request: &[u8],
     private: &[std::ops::Range<usize>],
 ) -> (MpcResult<Notarized>, Seen) {

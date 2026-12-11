@@ -17,7 +17,7 @@ Everything below runs against a local validator; the same programs are on devnet
 | `sol/consumer` | as a template to copy | an example consumer program: pins a server, a template, a query and a seat, asks by CPI, reads the answer with no CPI. |
 | `sol/client` (`pqtlsn-sol`) | as a tool and a reference client | every instruction, with the PDAs, as `Ix` builders; the one CLI of sol-pqtlsn: `ask` (a requester's whole run in one command), `request` (its single steps), `seat` (create, run, attest), `prover run` (a pool prover) and `prover bridge` (the page drives it), and the applications' groups; operators read [`RUNNING_A_PROVER.md`](RUNNING_A_PROVER.md) and [`RUNNING_A_SEAT.md`](RUNNING_A_SEAT.md). |
 | `pqtlsn` (the `pqtlsn-cli` crate) | as a tool | the notary alone: `notarize`, `verify`, `probe`, `template`, `notary serve\|signer\|key`, `relay`. It knows nothing of Solana. |
-| receipts (`pqtlsn-receipt/3`) | yes, through `pqtlsn verify` or `pqtlsn_mpc::receipt` | the format names its version; a verifier refuses one it does not know. |
+| receipts (`pqtlsn-receipt/4`) | yes, through `pqtlsn verify` or `pqtlsn_mpc::receipt` | the format names its version; a verifier refuses one it does not know. |
 
 ### How you will know a layout changed
 
@@ -31,10 +31,9 @@ Everything below runs against a local validator; the same programs are on devnet
   is never reused (`ix.rs` lists the retired ones).
 - `docs/LAYOUTS.md` changes in the same commit as the layout. Watching that file is enough.
 
-The response upload (`Commit`, `Write`, `Seal`, `Open`, `CloseBuffer`) has replaced the Merkle-proved `Stream`
-(tag 11, retired), and `CloseRequest` is open to anyone after `CLOSE_GRACE`. Still moving (see DESIGN.md):
-`share_root` leaves the statement. What is decided and stable in shape: the two modes, the fee and outcome table,
-the statement's role, the release message, Jorts Everyday80 seat keys, one seat per request.
+Still moving (see DESIGN.md): `share_root` leaves the statement. What is decided and stable in shape: the two
+modes, the fee and outcome table, the statement's role, the seat's endorsement and release token, Jorts Everyday80
+seat keys, one serving seat per request.
 
 ## A local run, from an empty machine
 
@@ -92,68 +91,10 @@ lines instead: one object a row as it happens (the bridge: one line at start, it
 closing object) and exits non-zero on any failure. `local up` writes the profile; `pqtlsn-sol --help` and `pqtlsn-sol <group> --help` are the manual.
 
 `ask` is the whole of a self request. Its single steps, for a script or for what it does not cover, are the
-`request` group (`pqtlsn-sol request --help`): create, claim, open, settle, close. The query is `--pointer` and
+`request` group (`pqtlsn-sol request --help`): create, open, settle, close. The query is `--pointer` and
 `--type`, shaped by `--content-type`, `--max-body` and `--no-require-date`; a POST takes `--data`; a private
 header is `--header "Authorization: Bearer …" --redact-header Authorization` (a hole in the template on-chain, never
 seen by the seat).
-
-### Measured on 2026-12-10, commit 81ccd9e
-
-On an Apple-silicon Mac against a local `solana-test-validator` 4.5.0-rc.1 (v1 transactions active), the program
-built by `cargo-build-sbf` 4.0.0. The recipe as this file had it then (the same transactions, driven by the
-commands that came before `pqtlsn-sol`'s groups) was extracted and run under bash as written, except that the toolchain, the clone and the Agave download were the machine's existing copies: exit 0, 74 s
-including an incremental build, FULFILLED, settled and closed, the receipt valid, everything stopped by its PID
-file. The on-chain crates (`sol/`, `pqtlsn-sol-wire`, `pqtlsn-sol-extract`, `pqtlsn-tls`) were byte-identical to
-81ccd9e; the prover and seat binary was built from the same tree, which also carried unlanded work in
-`pqtlsn-mpc` and `pqtlsn-cli` (the key schedule among it), so the session's AND counts are that tree's. Every
-transaction landed in 0.40 to 0.44 s at `confirmed` (`claim` at `finalized`, same). Lamports are the local
-validator's rent (6,960 a byte with the 128-byte overhead), not mainnet's.
-
-**A pool request with a named prover** (api.kraken.com `/0/public/Time`, `/result/unixtime`; requester, prover
-and seat owner three separate keys; the seat a daemon in its own process, authenticated engine):
-
-| step | who signs | CU | bytes | tx |
-|---|---|---|---|---|
-| create_request (`--prover`, template file) | requester | 19,989 | 957 | v1 |
-| claim | prover | 594 | 244 | legacy |
-| session (2-party, X25519MLKEM768, ChaCha20) | prover + seat | 4.86 s wall, 635,006 AND triples, 0.30 MB online | | |
-| commit / write / seal | prover | 12,364 / 510 / 2,159 | 958 / 1,867 / 341 | legacy / v1 / legacy |
-| release (masked secret + Jorts Everyday80 signature) | seat | 70,250 | 1,150 | v1 |
-| open (whole response, one transaction) | prover | 180,994 | 281 | legacy |
-| settle | anyone | 9,727 | 474 | legacy |
-| close_buffer / close_request | anyone / requester | 948 / 4,715 | 277 / 377 | legacy |
-
-| party | fronted | returned | net |
-|---|---|---|---|
-| requester | 2,300 DREGG escrowed (2,000 prover fee, 300 seat fee); request rent 18,388,320 lamports | the rent at `close_request` | −2,300 DREGG, −10,000 lamports (2 fees) |
-| prover | buffer rent 12,340,080 lamports at `commit` | the rent at `close_buffer`; 2,000 DREGG at `settle` | +2,000 DREGG, −35,000 lamports (7 fees) |
-| seat owner | seat account 2,902,320 lamports (until `close-seat`) | 300 DREGG at `settle` | +300 DREGG, −5,000 lamports per release |
-
-The self request of the recipe is the same without `claim` (create_request 18,306 CU, 840 B, v1; settle 6,034 CU).
-
-**Tails.** pq.cloudflareresearch.com (answers a POST with HTML), a 10,240-byte body, one redacted header line,
-asymmetric engine, `--range 0:64 --content-type text/html`, self request:
-
-| | session wall | prover peak RSS | online | commit | write | open |
-|---|---|---|---|---|---|---|
-| prover-held tail (`--shape prover-tail`) | 4.16 s | 559 MB | 18.5 MB, 90 rounds | 43,814 CU | 4,096 + 3,265 B, v1 | 585,996 CU, 1 tx |
-
-FULFILLED with the page's first 64 bytes; the receipt verifies and names the split.
-
-**Failure paths**, each driven and settled (pool requests with a named prover unless marked self):
-
-| case | how | outcome | DREGG |
-|---|---|---|---|
-| nobody seals, self | create, wait out the deadline | EXPIRED, code 1 | the 300 escrowed (a self request has no prover fee) back |
-| a pool claim seals nothing | claim with a 20-slot window, wait | `settle` reopens it (OPEN, 2,740 CU); a second claim lapses; after the deadline EXPIRED, code 1 | 2,300 back |
-| a seal after the deadline | session slower than a 60-slot deadline | `seal` refused (custom 2, DEADLINE); EXPIRED, code 1 | 2,300 back, buffer rent back |
-| the seat never releases | the daemon's release command posts nothing | the seat signs no receipt either; EXPIRED, code 2 (seat silent) | 2,300 back |
-| the value is absent | `--pointer /result/nothere`, self | UNANSWERED, code 0x30, after `open` | 300 to the seat |
-| RELEASED, nobody opens | release lands, no `open` | `settle` refused (TOO_EARLY) until `OPEN_GRACE` (216,000 slots) passed; then settled RELEASED: seat paid, prover fee back | 300 to the seat, 2,000 back |
-
-The last case needs about a day of slots. The validator was stopped, the ledger snapshotted at its finalized slot
-(`agave-ledger-tool -l ledger create-snapshot <slot> ledger`) and restarted without `--reset` with
-`--warp-slot <slot + 217,000>`; a warp without the snapshot restarts from genesis and loses every account.
 
 ## On devnet
 
@@ -233,7 +174,7 @@ pool request by CPI; `Use` reads the answer straight from the request account (o
 template, query, policy (joint), seat, requester, type, freshness by the server's `Date`, and an answer no newer than
 the last one used is refused). An escrow replaces `Use` with "check the answer, then move the funds".
 **Missing:** the consumer asks in pool mode, so someone must run a prover for it: `pqtlsn-sol
-prover run` watches for open pool requests, claims what its configuration serves and answers it
+prover run` watches for open pool requests, answers what its configuration serves and commits it
 ([`RUNNING_A_PROVER.md`](RUNNING_A_PROVER.md)); `prover run --rounds 1` answers one round by hand. `pqtlsn template <URL> -o FILE` writes the encoded template that
 `pqtlsn-sol consumer init` and a pool `pqtlsn-sol request create` take, and prints its digest. **First step:** copy `sol/consumer`, change `Use` into your release
 condition, and test it in LiteSVM the way `sol/client/tests/e2e.rs` tests the consumer, with a canned session from
@@ -242,12 +183,12 @@ expiry: the request returns every amount, and your program should too.
 
 ### Payouts on public data
 
-**Exists:** mode B. A request offers a prover fee; any prover may claim it (a claim posts nothing), or only the
-prover it names (`pqtlsn-sol request create --prover NAME|ADDR`); the prover fee is paid when the server's answer is opened
-(FULFILLED or UNANSWERED), and a lapsed claim reopens the request. A pool request is joint. The template is on-chain,
+**Exists:** mode B. A request offers a prover fee; any prover may commit it (the first whole commitment wins), or
+only the prover it names (`pqtlsn-sol request create --prover NAME|ADDR`); the prover fee is paid when the server's
+answer is opened (FULFILLED or UNANSWERED). A pool request is joint. The template is on-chain,
 so a prover knows what to fetch. Only a dated status 200 whose value is absent, `null` or of another type is a
 usable negative (`account::negative`). Prover automation is `pqtlsn-sol prover run` (watching for OPEN requests,
-deciding which to take, claiming, running the session, uploading, settling). **Missing:** a measured picture of what a prover spends per request against what it is offered, and aggregation
+deciding which to take, running the session, uploading and committing, settling). **Missing:** a measured picture of what a prover spends per request against what it is offered, and aggregation
 over several provers. Recurring readings of one question, combined across seats, are the feeds layer (`sol/feeds`,
 [`FEEDS.md`](FEEDS.md)), refreshed by `pqtlsn-sol feeds keep`. **First
 step:** run one pool request end to end (`pqtlsn-sol request create --pool --prover-fee N`, then
@@ -261,7 +202,7 @@ state is in program accounts with fixed layouts. Find them with `getProgramAccou
 the magic at offset 0 (`PQSLREQD` requests, `PQSLSEA2` seats), decode with the wire crate's offsets (or a port
 of [`LAYOUTS.md`](LAYOUTS.md)), and read the result with `account::answer`. Seat registration, rotation and expiry
 are logged as `pqtlsn/seat` events, expiries with silent seats as `pqtlsn/silent`. Per seat: its owner, its open
-requests, the leaf bitmap (how many releases a key has left), expiry. Per request: state, fees, the named prover, the
+requests, the leaf bitmap (which leaves of its key a `Commit` took), expiry. Per request: state, fees, the named prover, the
 outcome code, the value and its time. **Missing:** request state changes are not logged as events, so history means
 reading transactions; closed accounts vanish, so an explorer must index before `CloseRequest`; nothing maps a
 seat's Jorts key to its operator.

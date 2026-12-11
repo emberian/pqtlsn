@@ -34,15 +34,21 @@ TARGET = os.environ.get("CARGO_TARGET_DIR", os.path.join(REPO, "target"))
 SOL_TARGET = os.environ.get("CARGO_TARGET_DIR", os.path.join(REPO, "sol", "target"))
 OVMF = os.environ.get("OVMF_DIR", "/usr/share/OVMF")
 
-# `local up` derives the validator's other ports from its RPC port.
-RPC_PORT, FORK_RPC_PORT = 38899, 48899
-PROXIES = [("rpc-a.pqtlsn.test", 18443), ("rpc-b.pqtlsn.test", 18444), ("rpc-c.pqtlsn.test", 18445)]
+# `local up` derives the validator's other ports from its RPC port (up to +1001). E2E_PORT_OFFSET moves
+# the validators' and the providers' ports together, so two runs can share a machine (seats: E2E_SEAT_PORT).
+PORT_OFFSET = int(os.environ.get("E2E_PORT_OFFSET", "0"))
+RPC_PORT, FORK_RPC_PORT = 38899 + PORT_OFFSET, 48899 + PORT_OFFSET
+PROXIES = [("rpc-a.pqtlsn.test", 18443 + PORT_OFFSET), ("rpc-b.pqtlsn.test", 18444 + PORT_OFFSET), ("rpc-c.pqtlsn.test", 18445 + PORT_OFFSET)]
 # `--providers 1`: the image names ONE provider and its endpoint takes the provider's key from the
 # host (`{rpc_key}`), the shape of the mainnet seat. The provider refuses any call without the key.
 RPC_KEY = "e2e-Key_0123456789abcdef"
 # The port a seat listens on inside its TD, and the first host port forwarded to a seat (seat k of
 # a run at HOST_PORT + k): another seat on the same host may hold 47910 (E2E_SEAT_PORT moves them).
+# The image runs two deployments (`image.toml`): `e2e`, the seat every case uses, on SEAT_PORT, and
+# `e2e-b` on SEAT_PORT_B, which runs only when the host's input names it (the `twoseat` case).
 SEAT_PORT = 47910
+SEAT_PORT_B = 47920
+DEPLOYMENTS = ["e2e", "e2e-b"]
 HOST_PORT = int(os.environ.get("E2E_SEAT_PORT", SEAT_PORT))
 URL, POINTER, SERVER = "https://api.kraken.com/0/public/Time", "/result/unixtime", "api.kraken.com"
 SHAPE = {"smp": 2, "mem": 4096}
@@ -266,21 +272,36 @@ def toml(tables):
 
 
 def seat_profile(genesis, rpc_names):
-    """The image's profiles file: the seat entry `attested` the image boots, its chain read through
-    the TLS providers under the test CA."""
+    """The image's profiles file: two deployments, `e2e` and `e2e-b`, each with the seat entry
+    `attested`, both on this run's validator (one chain, two seats of one TD), on their own ports,
+    their chain read through the TLS providers under the test CA."""
     rpc = [f"https://{h}:{p}" + ("/?api-key={rpc_key}" if len(rpc_names) == 1 else "") for h, p in rpc_names]
-    return toml({
-        "": {"default": "e2e"},
-        "e2e": {"cluster": "local", "rpc": rpc, "genesis": genesis, "commitment": "finalized", "mint": REPORT["mint"], "builder": REPORT["builder"],
-                "programs": {"base": REPORT["program"]}},
-        "e2e.seats.attested": {"min_fee": 0},
-        "e2e.seats.attested.attested": {"rpc_roots": ["/etc/pqtlsn-sol/rpc-roots/test-ca.der"], "host_input": ["fw_cfg:opt/pqtlsn/host"],
-                                        "journal_dir": "/var/lib/pqtlsn-seat", "quote_device": "test", "expiry_slots": 1_000_000},
-        "e2e.seats.attested.serve": {"listen": f"0.0.0.0:{SEAT_PORT}", "engines": ["authenticated", "asymmetric"], "servers": [SERVER],
-                                     "max_sessions": 2, "memory_budget_mb": 3000},
-        "e2e.seats.attested.serve.deadlines_s": {"hello": 30, "phase": 120, "idle": 120},
-        "e2e.seats.attested.serve.limits": {"puzzle_bits": 8},
-    })
+    tables = {"": {"default": "e2e"}}
+    for name, port in [("e2e", SEAT_PORT), ("e2e-b", SEAT_PORT_B)]:
+        tables.update({
+            name: {"cluster": "local", "rpc": rpc, "genesis": genesis, "commitment": "finalized", "mint": REPORT["mint"], "builder": REPORT["builder"],
+                   "programs": {"base": REPORT["program"]}},
+            f"{name}.seats.attested": {"min_fee": 0},
+            f"{name}.seats.attested.attested": {"rpc_roots": ["/etc/pqtlsn-sol/rpc-roots/test-ca.der"], "host_input": ["fw_cfg:opt/pqtlsn/host"],
+                                                "journal_dir": "/var/lib/pqtlsn-seat", "quote_device": "test", "expiry_slots": 1_000_000},
+            f"{name}.seats.attested.serve": {"listen": f"0.0.0.0:{port}", "engines": ["authenticated", "asymmetric"], "servers": [SERVER],
+                                             "max_sessions": 2, "memory_budget_mb": POOL["memory_budget_mb"]},
+            f"{name}.seats.attested.serve.deadlines_s": {"hello": 30, "phase": 120, "idle": 120},
+            f"{name}.seats.attested.serve.limits": {"puzzle_bits": 8},
+        })
+    return toml(tables)
+
+
+# The image's shared session pool: two sessions at once in the 4 GiB VM, every identity together.
+POOL = {"max_sessions": 2, "memory_budget_mb": 2816}
+
+
+def image_toml():
+    """The image's description: both deployments, one identity each, and the pool they share."""
+    out = [f"max_sessions = {POOL['max_sessions']}", f"memory_budget_mb = {POOL['memory_budget_mb']}", ""]
+    for name in DEPLOYMENTS:
+        out += ["[[deployment]]", f'profile = "{name}"', "identities = 1", ""]
+    return "\n".join(out)
 
 
 def profile_of(name):
@@ -324,8 +345,11 @@ def build_image(genesis):
         f.write("127.0.0.1 localhost\n::1 localhost\n" + "".join(f"10.0.2.2 {h}\n" for h, _ in PROXIES))
     with open(cfg, "w") as f:
         f.write(seat_profile(genesis, PROXIES))
+    image = os.path.join(W, "image", "image.toml")
+    with open(image, "w") as f:
+        f.write(image_toml())
     sh("build-image", [os.path.join(REPO, "seat", "image", "build.sh")], cwd=REPO,
-       extra_env={"SEAT_VARIANT": "test", "SEAT_TEST_CONFIG": cfg, "SEAT_TEST_ROOTFS": overlay, "CARGO_TARGET_DIR": SOL_TARGET})
+       extra_env={"SEAT_VARIANT": "test", "SEAT_TEST_CONFIG": cfg, "SEAT_TEST_IMAGE": image, "SEAT_TEST_ROOTFS": overlay, "CARGO_TARGET_DIR": SOL_TARGET})
     out = os.path.join(REPO, "seat", "image", "target", "out-test")
     for f in ["seat.efi", "measure.json", "SHA256SUMS", "inputs.txt"]:
         shutil.copy(os.path.join(out, f), os.path.join(W, "image", f))
@@ -351,7 +375,7 @@ def proxies():
                           "--pid-file", os.path.join(W, "pids", f"proxy-{i}.self.pid")] + (["--api-key", RPC_KEY] if len(PROXIES) == 1 else []))
 
 
-PROVER_PROXY = 18446
+PROVER_PROXY = 18446 + PORT_OFFSET
 
 
 def prover_proxy():
@@ -450,7 +474,7 @@ def sigs_for(addr, url=None):
 
 
 class Vm:
-    def __init__(self, name, shape, test_td, host_input, rtc=None, port=HOST_PORT, esp_extra=None, cmdline=None):
+    def __init__(self, name, shape, test_td, host_input, rtc=None, port=HOST_PORT, esp_extra=None, cmdline=None, port_b=None):
         """`esp_extra`: files a hostile host adds to the ESP, {path under the ESP: bytes}. `cmdline`: a
         hostile host starts the UKI with this command line in place of its own, as a boot option's
         load options would: QEMU hands the firmware the UKI and the command line (`-kernel`,
@@ -478,7 +502,8 @@ class Vm:
                 "-drive", f"if=pflash,format=raw,unit=0,readonly=on,file={OVMF}/OVMF_CODE_4M.fd",
                 "-drive", f"if=pflash,format=raw,unit=1,file={self.dir}/vars.fd",
                 "-drive", f"if=none,id=esp,format=raw,readonly=on,file=fat:{self.dir}/esp", "-device", "virtio-blk-pci,drive=esp,bootindex=1",
-                "-netdev", f"user,id=n0,hostfwd=tcp:127.0.0.1:{port}-:{SEAT_PORT}", "-device", "virtio-net-pci,netdev=n0,romfile=",
+                "-netdev", f"user,id=n0,hostfwd=tcp:127.0.0.1:{port}-:{SEAT_PORT}" + (f",hostfwd=tcp:127.0.0.1:{port_b}-:{SEAT_PORT_B}" if port_b else ""),
+                "-device", "virtio-net-pci,netdev=n0,romfile=",
                 "-chardev", f"socket,id=chrtpm,path={sock}", "-tpmdev", "emulator,id=tpm0,chardev=chrtpm", "-device", "tpm-tis,tpmdev=tpm0",
                 "-fw_cfg", f"name=opt/pqtlsn/test-td,file={test_td}", "-fw_cfg", f"name=opt/pqtlsn/host,file={hi}",
                 "-display", "none", "-monitor", "none", "-serial", f"file:{self.serial}", "-no-reboot"]
@@ -489,7 +514,7 @@ class Vm:
         if cmdline is not None:
             args += ["-kernel", os.path.join(W, "image", "seat.efi"), "-append", cmdline]
         self.qemu = bg(f"qemu-{name}", args)
-        self.port = port
+        self.port, self.port_b = port, port_b
 
     def events(self):
         """The seat's JSON log lines on the console. The kernel's console messages share the serial
@@ -517,12 +542,14 @@ class Vm:
             return {}
         return {int(p): h.lower() for p, h in re.findall(r"pqtlsn-seat: tpm pcr-sha384 (\d+) ([0-9A-Fa-f]{96})", text)}
 
-    def event(self, ev, secs, pred=lambda e: True):
+    def event(self, ev, secs, pred=lambda e: True, identity="e2e/0"):
+        """The first event `ev` of `identity` (each seat line names the identity it is of; the
+        supervisor's own lines about an identity too) that `pred` takes; `identity=None`: of any."""
         def f():
             if self.qemu.poll() is not None:
                 raise RuntimeError(f"vm {self.name} exited ({self.qemu.returncode}); serial tail:\n{self.tail()}")
-            return next((e for e in self.events() if e.get("ev") == ev and pred(e)), None)
-        return wait_for(f, secs, f"vm {self.name}: {ev}")
+            return next((e for e in self.events() if e.get("ev") == ev and (identity is None or e.get("identity") == identity) and pred(e)), None)
+        return wait_for(f, secs, f"vm {self.name}: {ev} of {identity or 'any identity'}")
 
     def tail(self, n=40):
         try:
@@ -586,8 +613,8 @@ def consumer_ask(tag, seat, nonce, profile="e2e"):
 
 
 def session(tag, seat, port, nonce, during=None, after_response=None, vm=None):
-    """The consumer asks naming `seat`; the prover (`prover run`, one round) claims it and runs the
-    session with the seat at `port`, commits, opens and settles. `after_response` runs once `vm`'s
+    """The consumer asks naming `seat`; the prover (`prover run`, one round) runs the session with
+    the seat at `port`, commits with the seat's endorsement, opens and settles. `after_response` runs once `vm`'s
     console shows the session's response phase ended (the moment between the session and the
     commitment). Returns (request, prover exit, request state, the receipt's path)."""
     req = consumer_ask(tag, seat, nonce)
@@ -648,11 +675,19 @@ def boot_seat(name, shape=SHAPE, issued=None, rtc=None, port=HOST_PORT, test_td=
         td = os.path.join(W, f"test-td-{name}.json")
         with open(td, "w") as f:
             json.dump(j, f)
-    host = host or {"owner": keypair_bytes("owner"), "payer": keypair_bytes("seatpayer"), "endpoint": f"127.0.0.1:{port}"}
+    # The host's input has an entry per deployment it runs: by default `e2e` alone.
+    host = host or {"e2e": host_entry(f"127.0.0.1:{port}")}
     if len(PROXIES) == 1:
-        host.setdefault("rpc_key", RPC_KEY)
+        for entry in host.values():
+            entry.setdefault("rpc_key", RPC_KEY)
     vm = Vm(name, shape, td, host, rtc=rtc, port=port, **vm_args)
     return vm, regs
+
+
+def host_entry(endpoint, owner=None):
+    """One deployment's entry of the host's input: the owner (its keypair, or `owner`, an address),
+    the seat's fee payer, the endpoint hint."""
+    return {"owner": owner or keypair_bytes("owner"), "payer": keypair_bytes("seatpayer"), "endpoint": endpoint}
 
 
 def case(name, f):

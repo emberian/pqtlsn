@@ -59,3 +59,49 @@ fn unsealed_links_measurement() {
     run_against_test_server(&mut session, pki, ServerFault::None, REQUEST, &[bearer_range()]).0.unwrap();
     println!("{}", session.report());
 }
+
+/// Study T3: a deferred session that runs the response check makes the check's triples
+/// (authenticated engine) and authenticated bits (both engines) in its preprocessing, for a
+/// response of `respcheck::EXPECTED_RESPONSE`: against the test server's ticket, one HTTP record
+/// and `close_notify`, no party makes another triple or bit once `prepare` has run, in the
+/// `response` phase or any other. The control: an HTTP record of 12 KiB, longer than the expected
+/// one, makes the rest of its ladder's bits on demand, which the same counters see.
+#[test]
+fn a_checked_session_of_the_expected_size_makes_nothing_after_its_preprocessing() {
+    use common::server::Shape;
+    use pqtlsn_mpc::release::Ledger;
+    use pqtlsn_mpc::session::{Engine, ResponseCheck};
+    let _g = serial();
+    let mut long = b"HTTP/1.1 200 OK\r\nContent-Length: 12288\r\nConnection: close\r\n\r\n".to_vec();
+    long.resize(long.len() + 12288, b'7');
+    let long: &'static [u8] = Box::leak(long.into_boxed_slice());
+    for engine in [Engine::Authenticated, Engine::Asymmetric] {
+        for (shape, expected) in [(Shape::Fixed, true), (Shape::Bytes(long), false)] {
+            let ledger = Ledger::new(std::time::Duration::from_secs(60));
+            let context = [0x7a ^ u8::from(expected); 32];
+            ledger.open(context);
+            let mut cfg = Config::new(NamedGroup::MlKem1024, CipherSuite::ChaCha20Poly1305Sha256, Mode::TwoParty);
+            cfg.engine = engine;
+            cfg.release = pqtlsn_wire::table::Release::Deferred;
+            cfg.context = context;
+            cfg.response_check = ResponseCheck::TagsAndClose;
+            let (pki, policy) = test_pki();
+            let mut s = Session::unprepared(cfg, policy).unwrap();
+            s.parties[0].set_deferred_prover(ledger.prover());
+            s.parties[1].set_deferred_seat(ledger.seat());
+            s.prepare().unwrap();
+            let made = |s: &Session| s.parties.iter().map(|p| (p.party.pre.made_triples, p.party.pre.made_abits)).collect::<Vec<_>>();
+            let prepared = made(&s);
+            let (r, _) = common::run_shaped(&mut s, pki, ServerFault::None, shape, REQUEST, &[bearer_range()]);
+            let n = r.unwrap_or_else(|e| panic!("{engine:?} expected {expected}: {e:?} {:?}", s.last_errors));
+            assert_eq!(n.response_records.len(), 3, "a ticket, the HTTP record, close_notify");
+            if expected {
+                let response = s.phases.iter().find(|p| p.name == "response").expect("a response phase");
+                println!("{engine:?} response phase: {} bytes, {} rounds, {:?}", response.traffic.bytes, response.traffic.rounds, response.wall);
+                assert_eq!(made(&s), prepared, "{engine:?}: material made after preprocessing");
+            } else {
+                assert!(made(&s).iter().zip(&prepared).all(|(a, b)| a.1 > b.1), "{engine:?}: the longer record's bits are made on demand");
+            }
+        }
+    }
+}

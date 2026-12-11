@@ -15,14 +15,18 @@ first; the plain seat is [`RUNNING_A_SEAT.md`](RUNNING_A_SEAT.md).
 
 ## What the seat does when it boots
 
-The image is one file (a UKI: kernel, initrd, command line). It runs `pqtlsn-sol --profiles
-/etc/pqtlsn-sol/profiles.toml seat run attested` with the profile baked into its initrd
-(`seat/image/deployments/<name>/profiles.toml`, whose seat `attested` carries the daemon's `serve` table and the
-image's `attested` table). Inside the trust domain the seat:
+The image is one file (a UKI: kernel, initrd, command line). Its initrd holds the image's description
+(`image.toml`) and a profiles file, both from `seat/image/deployments/<name>/`: the description names the
+deployments the TD runs (profiles of the profiles file: devnet, mainnet, or both), how many seat identities of each
+run at once, and the session pool they share; each profile's seat entry `attested` carries the daemon's `serve`
+table and the image's `attested` table. `/init` runs `pqtlsn-sol --profiles /etc/pqtlsn-sol/profiles.toml seat
+supervise /etc/pqtlsn-sol/image.toml`, which runs each identity as its own process ("Several identities in one
+TD", below). Inside the trust domain each identity:
 
 1. draws fresh seeds for its ML-DSA-87 link key and its Jorts signing key from the CPU's generator. Nothing is
-   written to disk: the Jorts leaf journal is on a tmpfs in guest memory, for this boot only;
-2. takes from the host the four things below ("What the host gives");
+   written to disk: the Jorts journal, which holds each endorsement's release token and masked secret until its
+   release, is on a tmpfs in guest memory, for this boot only ("A reboot", below);
+2. takes from the host its deployment's four things below ("What the host gives");
 3. reads the chain itself, over TLS to the RPC provider named in its image, under the roots its image pins
    (`attested.rpc_roots`, DER files in the measured initrd: required, never the general web roots), and checks that
    the provider serves the cluster whose genesis hash the image pins. It also bounds its clock by the chain's: every
@@ -33,26 +37,37 @@ image's `attested` table). Inside the trust domain the seat:
    three P-256 signatures, and `RegisterAttestedSeat`, signed by the owner key. `CreateSeat` carries the hash of
    the seat's link key, and the program registers only a quote that binds that same link key. The program takes a
    quote only while its slot hash is among the cluster's last 512 (about 3.4 minutes), and an attestation lapses
-   two days after its registration, so the seat registers a fresh quote every 12 hours. An attested seat lands a
-   release only while a registration of it counts (the seat account's `ATTESTED_UNTIL`);
+   two days after its registration, so the seat registers a fresh quote every 12 hours. An attested seat's
+   endorsement is taken at `Commit` only while a registration of it counts (the seat account's `ATTESTED_UNTIL`).
+   `Release` does not read the registration: a commitment taken in time is released, and paid, after a lapse too;
 6. prints the quote, the firmware's event log, the seat address, the measurement and each registration on the
    serial console;
-7. serves, and posts its own releases from inside. Its key signs 1,023 releases and is never rotated: a session is
-   admitted only while a release is left for it and for every session already admitted, and when the last is signed
-   the seat admits nothing more, finishes the releases in flight, and powers off.
+7. serves, endorses each session's statement and posts its own releases from inside. Its key endorses 1,023
+   sessions and is never rotated: a session is admitted only while a leaf is left for it and for every session
+   already admitted, and when the last is signed the seat admits nothing more, finishes the releases in flight,
+   and exits. The supervisor starts a successor in its place: a new identity with fresh keys, a fresh quote and a
+   new seat account, on the same port. A session whose prover never commits spends its leaf all the same.
 
-The first line it prints, `chain_view`, says what its image pins: the program, the genesis, the RPC hosts, the
-SHA-256 of each pinned root, and in words what its view of the chain rests on.
+The supervisor's first line, `image`, names the deployments and their identities, the pool, and the VM's memory
+beside it. Each identity's first line, `chain_view`, says what its image pins for its deployment: the program, the
+genesis, the RPC hosts, the SHA-256 of each pinned root, and in words what its view of the chain rests on. Every
+line of an identity names it: `"identity":"mainnet/1","generation":3` (identity 1 of `mainnet`, its third key).
 
 ### What the host gives
 
 Everything else the seat runs or reads is in the measured image. What is **not** measured is the host's to choose,
-and it is exactly this: one JSON object, read once at boot from the instance's metadata attribute `pqtlsn-host`
-(Google Cloud) or QEMU's fw_cfg item `opt/pqtlsn/host`,
+and it is exactly this: one JSON object, read by each identity when it starts from the instance's metadata
+attribute `pqtlsn-host` (Google Cloud) or QEMU's fw_cfg item `opt/pqtlsn/host`, with an entry for each deployment
+of the image the host runs, under its profile's name:
 
-    {"owner": [64 bytes] | "<address>", "payer": [64 bytes], "rpc_key": "…", "endpoint": "host:port"}
+    {"devnet":  {"owner": [64 bytes] | "<address>", "payer": [64 bytes], "rpc_key": "…", "endpoint": "host:port"},
+     "mainnet": {"owner": …, "payer": …, "rpc_key": "…", "endpoint": "host:port"}}
 
-Any other field is refused, so no configuration rides in beside them.
+A deployment the host leaves out is not run this boot: its identities say `not_run` and exit, and the supervisor
+does not start them again. Any other key, and any other field in an entry, is refused, so no configuration rides
+in beside them. Every identity of a deployment, its successors included, uses that entry's owner, payer and RPC
+key. Identity `k` of a deployment listens on its seat entry's port plus `k` and advertises the entry's endpoint
+with its port plus `k`: map the VM's ports one to one (on Google Cloud they are; open each in the firewall).
 
 | Input | A host that substitutes it can | Needed for the seat's safety? |
 |---|---|---|
@@ -78,7 +93,73 @@ prints its quote with the `pqtlsn-sol seat attest register` command for it, a ne
 attestation shows on chain, and you run that command within 150 s of the quote it names (a quote registers only
 while its slot hash is recent). That is the only time the owner signs: the program takes a renewal from any signer
 when the fresh quote gives what the record already holds (the same measurement, platform, link key, root and
-endpoint), so the seat renews every 12 hours with its fee payer alone.
+endpoint), so the seat renews every 12 hours with its fee payer alone. Every identity is a seat of its own, so with
+the address alone each one needs you once: each identity at boot, and each successor (after a key's 1,023
+endorsements, or a crash), prints its command and waits for you. With the keypair in the TD they register
+themselves.
+
+## Several identities in one TD
+
+One VM can serve several deployments and several seat keys of each. The image's `image.toml` says which:
+
+    max_sessions = 4             # the pool: sessions at once, every identity together
+    memory_budget_mb = 5632      # and the memory they are admitted for, together
+    [[deployment]]
+    profile = "devnet"           # a profile of profiles.toml, its seat entry `attested`
+    identities = 1
+    [[deployment]]
+    profile = "mainnet"
+    identities = 2               # two mainnet seats at once, on ports 47920 and 47921
+
+- **Each identity is a seat.** It has its own link key and Jorts key, its own quote, whose `REPORTDATA` binds its
+  deployment's program and genesis, its Jorts key and its link key (a devnet identity's quote never registers with
+  the mainnet program, and no identity's quote registers another's key), its own seat account, registration and
+  12-hourly renewal, its own journal directory (`/var/lib/pqtlsn-seat/<profile>/`, a tmpfs) and its own port (its
+  seat entry's port plus its index).
+- **One process each, under a supervisor.** `pqtlsn-sol seat supervise` starts every identity as its own `seat
+  run`, so each runs exactly the single seat's daemon, and a crash, a memory exhaustion (the kernel's OOM killer
+  ends one process) or a spent key ends that identity alone. We chose processes over N identities in one process
+  for that reason: a fault in one identity's daemon cannot take another's down, and the daemon needs no change to
+  carry several keys. The supervisor holds no key and reads no host input; it copies every identity's lines to the
+  console, whole, and replaces an identity that ends: at once after a spent key (`identity_exited`, then
+  `identity_started` with the next generation), after a crash 20 s later, doubling to an hour while it keeps
+  crashing within an hour of its start, and after 8 such crashes in a row it leaves that place empty for the boot,
+  since every registration leaves rent on the chain. A crashed identity's successor releases what it had endorsed
+  and not released (the journal directory is the deployment's, and it is still in memory). If the supervisor itself
+  ends, every identity ends and the VM powers off.
+- **Sessions share the VM.** Every session is admitted twice: under its identity's own caps (the seat entry's
+  `serve.max_sessions` and `memory_budget_mb`) and under the image's pool, which every identity shares (a lock file
+  for each session place and each 64 MiB in guest memory, so an identity that crashes gives its places back with
+  its process). A session is admitted for what `pqtlsn_mpc::daemon::session_memory` estimates of it (the engine, the
+  request's length, the link's 256 MiB backlog, the response check). The images we ship are sized for the cheapest
+  TDX shape, `c4-standard-2` (2 vCPUs, 7 GB; the shape of our real quotes): a pool of 4 sessions and 5,632 MiB, the
+  VM's memory less about 1.5 GiB for the kernel, the initrd and the identities' processes (the supervisor's `image`
+  line prints the VM's memory beside the pool). The daemon admitted each authenticated session of our end-to-end
+  run (a request of some hundred bytes) for 1,447 MiB, and the same estimate gives an asymmetric one about
+  830 MiB, so that VM carries 3 authenticated sessions or 4 asymmetric ones at once, over every identity together.
+  In `devnet-mainnet` each identity may take 3 sessions and 4,096 MiB, so one busy cluster leaves the other room
+  for an authenticated session.
+- **What consumers see.** One measurement covers every identity of the image: each registers it, and a consumer
+  that lists it accepts each of them, on the cluster where that identity registered. A successor is a new seat
+  address under the same measurement, with its own attestation account; the old seat's record stays (the answers
+  it released stay attested), its key has nothing left to endorse, and its registration lapses two days after its
+  last renewal. Provers and keepers find the current seats as they find any attested seat: the attestation records
+  of the measurement (`getProgramAccounts`, memcmp 0 = `PQSLATT3`, memcmp 88 = the measurement), each checked with
+  `attested_seat` (live, registered now), each naming its seat, its link key hash and its `host:port` hint. A prover
+  that reaches an old seat's port finds its successor there, whose link key is not the one the old seat's account
+  names, and leaves at the hello.
+- **An image that serves both clusters is not the mainnet image.** The description and both profiles are in the
+  measured initrd, so `devnet-mainnet` has its own measurement, other than `mainnet`'s, and a mainnet consumer that
+  lists it accepts a TD that also serves devnet. **The identities share one TD: one kernel and one copy of the seat
+  binary, so a flaw in either that one identity's sessions can reach exposes every identity's keys, mainnet's to
+  an attacker who only ever spoke to the devnet seat.** And every change to the devnet profile (devnet's program
+  was redeployed at new ids on 2026-12-11; a new devnet provider) is a new image, a new measurement, and a list entry
+  every mainnet consumer must add.
+
+What to ship: for mainnet consumers, `mainnet` (one deployment; set its `identities = 2` to run two keys at once
+without a second VM), and devnet on its own VM, a Spot one if cost matters. `devnet-mainnet` serves both from one
+`c4-standard-2` (about $71 a month, against $113 to $142 for two), and its measurement is what mainnet consumers
+then list, with both costs above.
 
 ## The steps
 
@@ -109,9 +190,19 @@ endpoint), so the seat renews every 12 hours with its fee payer alone.
 4. **Serve.** Requesters find attested seats with no registry: `getProgramAccounts(program, memcmp 0 = "PQSLATT3",
    memcmp 88 = <measurement>)` (`pqtlsn_sol_wire::attest::attestation`: 512 bytes, the measurement at 88). Each attestation names its seat, its `host:port` hint (not attested) and the hash of
    its link key (attested): whoever answers at the hint proves itself with that key.
-- **A reboot is a new key, and so a new seat.** Register again; the old seat expires. A TEE seat never rotates its
-  key (the program refuses a rotation of an attested seat): after its 1,023 releases it stops, and you boot a new
-  one. The answers the old seat released stay attested.
+- **A reboot is a new key, and so a new seat**, for every identity. Register again; the old seats expire. A TEE seat
+  never rotates its key (the program refuses a rotation of an attested seat): after its 1,023 endorsements its
+  identity stops and the supervisor starts a successor, a new key and a new seat account, without a reboot. The
+  answers the old seat released stay attested.
+- **A reboot loses the journal, and with it every release the seat still owed.** Each endorsement's token lives
+  only in the TD's memory. A session the seat endorsed before the reboot and had not released is never released:
+  if its prover commits it (before the commit-by slot the seat signed), the request expires at its release end,
+  every amount goes back to whoever posted it, the seat is not paid, and under the authenticated engine the
+  silence is logged against the old seat (`EXPIRED_SEAT_SILENT`, `pqtlsn/silent`); under the asymmetric engine it
+  is `EXPIRED_UNRELEASED`. Before a restart you plan, stop admitting sessions and wait until the last
+  endorsement's release end (its commit-by slot plus 600 slots) has passed. An unplanned restart (a host's, or the
+  cloud's maintenance) does the same to whatever was in flight, and the log names the seat. An identity that
+  crashes is not a reboot: its journal is still in the TD's memory, and its successor releases what it owed.
 
 ### Google Cloud
 
@@ -175,7 +266,7 @@ seats on the day of a roll, never accepts a wrong one.
 
 | The host (you, or your cloud) can | It cannot |
 |---|---|
-| stop, starve, delay or cut the seat; refuse it network; skew its clock by up to 120 s | read or change the seat's keys or memory (TDX), short of the physical attacks below |
+| stop, starve, delay or cut the seat; refuse it network; skew its clock by up to 120 s; restart it, which loses the releases it still owed and has each one a prover commits logged against the seat as silent | read or change the seat's keys or memory (TDX), short of the physical attacks below |
 | hand it an old disk or journal | do anything with it: there is nothing on disk, and a key never outlives the boot that made it |
 | intercept its RPC traffic | be believed without a certificate for the provider's name under the roots pinned in the image |
 | close the seat, collect its fees, change its endpoint hint (the owner key) | make the seat sign for anything else, or move its attestation to another key |
@@ -197,13 +288,17 @@ Rehearse each on `seat/image/e2e` (QEMU, the test root) before doing it on a clo
 1. Build the image from the release commit and check it against `seat/image/RELEASES.json` ("Rebuild the image and
    compare"). Make the disk with `seat/image/mkdisk.py` (its partition table is measured) and import it (Google
    Cloud, above).
-2. Make two keys for this seat alone: the owner (`solana-keygen new`) and the fee payer. Fund the payer for the
-   registration (rent for the seat, its key record and the attestation account, about 0.003 SOL at mainnet's rent
-   on 2026-12-10, plus fees) and for a 5,000-lamport fee per release, plus the priority fee the image sets.
+2. Make two keys for each deployment the image runs, for its seats alone: the owner (`solana-keygen new`) and the
+   fee payer. Fund each payer for the registrations (rent for each seat, its key record and its attestation account,
+   about 0.003 SOL at mainnet's rent on 2026-12-10, plus fees: once for each identity at boot and once for each
+   successor, one every 1,023 sessions or so) and for a 5,000-lamport fee per release, plus the priority fee the
+   image sets.
 3. Post collateral for your platform if it is missing or old (next procedure).
 4. Create the instance with the machine type the measurement names and the metadata attribute `pqtlsn-host` holding
-   the JSON above. Read the serial console: `chain_view`, `keys`, `host_input` (it shows addresses and whether a key
-   was given, never a key), `clock`, `quote`, `event_log`, `seat`, `registered`.
+   the JSON above, and open each identity's port in the firewall. Read the serial console: the supervisor's `image`
+   (`pool_fits` should say `yes`) and `identity_started`, then for each identity `chain_view`, `keys`, `host_input`
+   (it shows addresses and whether a key was given, never a key), `clock`, `quote`, `event_log`, `seat`,
+   `registered`.
 5. Check from another machine: `pqtlsn-sol seat attest show <the seat>`, and that the
    measurement on the `quote` line is on the published list. If it is not, the cloud's firmware has changed: do "a
    firmware roll" before anything else.
@@ -214,7 +309,7 @@ Rehearse each on `seat/image/e2e` (QEMU, the test root) before doing it on a clo
 
 - **Who.** Anyone: every byte is Intel-signed and checked by the program, and an item is replaced only by a newer
   one. In practice the operator of each seat, for its own platform (its FMSPC), because a seat whose collateral
-  lapses cannot renew and then releases nothing. Run `pqtlsn-sol seat attest collateral keep` on a machine that is **not** the seat (the seat
+  lapses cannot renew and then is committed with no more. Run `pqtlsn-sol seat attest collateral keep` on a machine that is **not** the seat (the seat
   has no Intel endpoint pinned and fetches nothing).
 - **How often.** At registration the program wants the TCB info, the QE identity and the PCK CRL issued within the
   last 7 days, and the seat registers every 12 hours, so post at least every few days; daily leaves margin. Intel's
@@ -225,10 +320,11 @@ Rehearse each on `seat/image/e2e` (QEMU, the test root) before doing it on a clo
   has been measured in LiteSVM, not yet on a live cluster.
 - **When it lapses.** The seat's next registration is refused (`register_refused`, with the program's reason); two
   days after its last good registration the attestation lapses: `attested_seat()` no longer returns the seat, so
-  whoever chooses a seat passes it by, and the program refuses its releases (a request that waits for one expires
-  with the seat silent and unpaid). From an hour plus twice the seat entry's `chain_timeout_s` before that, the seat admits no
-  session, and it admits again once a registration lands: collateral posted, renewal retried every 20 s. The
-  answers it released before the lapse stay attested, taken or not.
+  whoever chooses a seat passes it by, and the program refuses a `Commit` of its endorsement
+  (`ATTESTATION_LAPSED`). A commitment taken before the lapse is still released and paid. From an hour plus the
+  commit window (750 slots and the finalized lag, about 470 s) before the lapse, the seat admits no session, and it
+  admits again once a registration lands: collateral posted, renewal retried every 20 s. The answers committed
+  before the lapse stay attested.
 - **A renewal never makes the record worse.** The program takes a renewal only from the TD the record names, and
   only with an appraisal no worse than the record's (a status no higher, a TCB date and an evaluation number no
   lower). If Intel comes to rate the platform worse while still accepting it, the running seat cannot renew: its
@@ -276,17 +372,19 @@ program has no registry and no key that removes a measurement, by design. The le
   security advisory on the repository, and put the same sentence at the top of the page (`sol/prove/`). Those three
   places are where a consumer looks. We expire our own seat (`pqtlsn-sol seat expire`), which stops it from
   releasing anything more; other operators' seats under the same measurement are theirs to stop. Expiring a seat
-  does not un-accept the answers it already released: an answer is attested by its release, and afterwards only
+  does not un-accept the answers it already released: an answer is attested by its commitment, and afterwards only
   a consumer's own list and floors refuse it.
 - **An attestation lapses by itself two days after its last registration**, and a registration needs collateral at
   most 7 days old, so once Intel's collateral names the fix and it is posted, seats on unfixed platforms stop
-  registering without anyone acting, and two days later release nothing. Between the disclosure and Intel's
+  registering without anyone acting, and two days later are committed with no more. Between the disclosure and Intel's
   collateral, and for every answer released before the lapse, only consumers' lists act.
 
 ### Retiring a seat
 
-Stop the instance: its keys are gone with its memory, and nothing can sign as that seat again. Then, with the owner
-key, `pqtlsn-sol seat expire <seat>` (if it should end before its expiry slot) and `pqtlsn-sol seat close <seat>`. Retiring a
+Stop the instance: its keys are gone with its memory, and nothing can sign as any of its seats again. Then, with each
+deployment's owner key, for every seat the console's `seat` lines name (each identity's, every generation:
+successors are seats too), `pqtlsn-sol seat expire <seat>` (if it should end before its expiry slot) and
+`pqtlsn-sol seat close <seat>`. A seat whose key was spent while the TD ran can be closed then too. Retiring a
 seat does not touch the answers it gave: a consumer that accepts by measurement reads the request and the seat's
 attestation account, which stays, and takes them as before. Closing returns
 the seat account's rent above a 40-byte tombstone. What stays for good: the tombstone, the key record (it is what
@@ -349,24 +447,24 @@ holds; that the collateral is recent. It records the measurement; it does not ju
 `pqtlsn_sol_wire::attest::attested_answer`): that the request was released, that the attestation account is the
 record of the request's seat, made under Intel's root, and its own policy: the measurements it lists, the TCB status
 and least TCB date it wants. It reads no seat account and no clock, because the program already made sure of the
-rest when the release landed: a seat is attested only if it never rotated and never released before, an attested
-seat never rotates, it releases only while a registration of it counts, and nobody, its owner included, makes its
-record name another TD. So the answer was signed by the key the record names, at most two days after a fresh quote
-of that TD was checked, and that stays true whatever becomes of the seat. Someone choosing a seat to ask checks
+rest when the commitment landed: a seat is attested only if it never rotated and its key never endorsed a
+commitment before, an attested seat never rotates, its endorsement is taken at `Commit` only while a registration
+of it counts, and nobody, its owner included, makes its record name another TD. So the answer
+was endorsed by the key the record names, at most two days after a fresh quote of that TD was checked, and that stays true whatever becomes of the seat. Someone choosing a seat to ask checks
 instead that it is attested now (`attested_seat`).
 
 **What nobody checks on-chain:** that the measured image is right; where the machine is or who can touch it; that
 the RPC provider tells the seat the truth; that Intel's keys, firmware and judgement are sound.
 
-So an accepted answer says: *Intel said, at most two days before this answer was released, that a platform it
-considered current ran this measured image, which made the key that signed the release.* It is a fact about the
-release, so it does not expire and the seat's owner cannot take it back. Read these beside it:
+So an accepted answer says: *Intel said, at most two days before this answer was committed, that a platform it
+considered current ran this measured image, which made the key that endorsed the statement and its records.* It is
+a fact about the commitment, so it does not expire and the seat's owner cannot take it back. Read these beside it:
 
 - **Admission is classical.** It rests on Intel's ECDSA P-256 signatures. P-256 is not post-quantum, and it is below
   what the NSA accepts for its own systems (its CNSA suite never included P-256, and CNSA 2.0 retires ECDSA
   altogether in favour of ML-DSA). Whoever can forge those signatures can register a seat that runs anything.
   Everything a seat signs **after** admission is post-quantum: its link transcripts and statements under ML-DSA-87,
-  its releases under Jorts, a hash-based signature. A forged admission is not a forged release by an honest seat;
+  its endorsements under Jorts, a hash-based signature. A forged admission is not a forged answer by an honest seat;
   it is a dishonest seat.
 - **Physical access forges quotes.** Memory-bus interposers (BadRAM, Battering RAM, WireTap, TEE.fail, 2024 to
   2025) broke TDX and SEV-SNP memory protection and extracted attestation keys with hardware costing under a
@@ -400,7 +498,7 @@ release, so it does not expire and the seat's owner cannot take it back. Read th
 ### One running copy
 
 A Jorts key signs each of its leaves once. Two running copies of one seat would share its key and its leaf journal,
-and could sign two releases under one leaf. What keeps a seat to one copy:
+and could sign two endorsements under one leaf. What keeps a seat to one copy:
 
 - Its keys and journal live only in the TD's private memory, which the TDX module encrypts and integrity-protects
   with keys no software outside the TD holds; its CPU state is in control structures only the module reads (Intel,
@@ -418,9 +516,9 @@ and could sign two releases under one leaf. What keeps a seat to one copy:
 
 What this rests on, then, is the TDX module and the CPU. TDX's memory integrity has no freshness, so an attacker on the
 memory bus could replay an old copy of the journal's memory (the interposers above), and a flaw in the TDX module
-(whose version Intel's TCB info appraises) would undo the second point. If one copy fails, two releases can be signed
-under one leaf: the program lets at most one land per leaf, and a release lands only with the masked share that opens
-the request's commitment (DESIGN.md §7), but that leaf's one-time unforgeability is gone.
+(whose version Intel's TCB info appraises) would undo the second point. If one copy fails, two endorsements can be
+signed under one leaf: the program lets at most one `Commit` take a leaf, but that leaf's one-time unforgeability is
+gone.
 
 We do not call any of this trustless or permissionless. "Verified on-chain" means the first paragraph of this
 section, and nothing in the third.
@@ -513,7 +611,7 @@ and refuses a FAT32 with too few clusters. The 2026-12-10 disks had been formatt
 
 ## The test attestation root and the real one: what differs
 
-The local end-to-end run (`seat/image/e2e/`, 9 cases) and the real run share the image recipe, the daemon, the
+The local end-to-end run (`seat/image/e2e/`, its cases in its README) and the real run share the image recipe, the daemon, the
 binding, the program's checks and the client. They differ in:
 
 | | Test root (e2e) | Real (GCP) |

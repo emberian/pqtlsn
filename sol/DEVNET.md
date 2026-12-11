@@ -13,7 +13,10 @@ transaction: genesis hash `EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG` (devnet
 
 Every program is the build of `9846e74` (the notary and sol-pqtlsn split: statement v1, release v3, the request
 layout `PQSLREQD`, seats `PQSLSEA2`, the registry sentry `PQRSNTR2`, the consumer `PQSLCON7`), deployed fresh at
-these ids on 2026-12-11 between 16:57 and 16:59 UTC. `solana program dump` of each matched the file below.
+these ids on 2026-12-11 between 16:57 and 16:59 UTC. `solana program dump` of each matched the file below. The
+builds of `210d2ed`, `13b23d5` and `31013b6` are byte for byte these, but the example consumer's: `31013b6`'s
+(48,440 B, `175360e4e27051272d747bafd98b9c4895b563b8934f24cf7ca30e643efa8ecf`) was upgraded in place at 18:33 UTC
+([7s7NPmxm…](https://explorer.solana.com/tx/7s7NPmxmLvKid783QnTCkmKDwYPzYU6AwWP2iEPXxFz2Ve3oAMbrFUjzzkAujDk7os258CmS6UfrEQ766hKXnEz?cluster=devnet)), its dump the file.
 
 | | address | built from | SHA-256 of the `.so` | size | rent held |
 |---|---|---|---|---:|---:|
@@ -58,9 +61,8 @@ gone with them: sol-pqtlsn `6XuB9Bsd…`, the consumer `3NENL8B1…`, the regist
 
 Each was set up as `docs/RUNNING_A_SEAT.md` and `docs/RUNNING_A_PROVER.md` give it: `pqtlsn-sol init --cluster devnet
 --keypair <its key>` (the profile names every program of the table above), then `seat create` / `seat run` or
-`prover run`, now with the binaries of `13b23d5` (`210d2ed`, the commit naming these ids, and the two client
-fixes these runs found, below), built on bb2 from an export (`pqtlsn` `676c4453…`, `pqtlsn-sol` `1865c906…`) and
-copied to persvati. Each runs detached under `swarm-build`'s cgroup with a
+`prover run`, now with the binaries of `31013b6` (the commit the site is published from), built on bb2 from an export
+(`pqtlsn` `30148390…`, `pqtlsn-sol` `d2324866…`) and copied to persvati; the runs below used `210d2ed`'s and `13b23d5`'s. Each runs detached under `swarm-build`'s cgroup with a
 PID file; each directory's `start.sh` refuses to start a second copy. The Solana keys are the previous deployment's
 (made on their own machines, funded from the deployer); the seat seeds are new, made by `seat create`.
 
@@ -77,7 +79,7 @@ Before stopping one, check that its PID file still names it: `tr '\0' ' ' < /pro
 a second `seat run` on a seat's keys or restore its journal (`docs/RUNNING_A_SEAT.md`).
 
 - The seats serve `api.kraken.com`, `api.npmjs.org`, `crates.io`, `pq.cloudflareresearch.com` (bb2's also
-  `api.osv.dev`), both engines, `min_fee` 0, at most 2 sessions at once on bb2 and 1 on persvati, a 120 s phase
+  `api.osv.dev`, `api.moonshot.ai` and `api.kimi.com`), both engines, `min_fee` 0, at most 2 sessions at once on bb2 and 1 on persvati, a 120 s phase
   deadline, and read the chain at `confirmed` from api.devnet.solana.com. `seat run` posts each release and settles
   what the seat is owed itself. Created by `seat create` ([SWm1s1vy…](https://explorer.solana.com/tx/SWm1s1vyDoFJMKK3W8i6i77dVWaZyhzenuZQGhC8CNSMD9ZKTsGosXqtu9NH1e9wChaYk5hAxhkj6sW5X9ZnHrb?cluster=devnet), 16,529 CU;
   [3vsxLDKJ…](https://explorer.solana.com/tx/3vsxLDKJkRwGXn7BB7GUrYoxUHZD5k6PmiwhYDQ8VXEHUyHErkZckqnQS5z1oZ4ENHi2dFV6SXujiGVDZ65s5V8A?cluster=devnet), 15,029 CU), release keys good for 10,000,000 slots.
@@ -182,7 +184,10 @@ the profile (`docs/RUNNING_A_PROVER.md`, "The relay").
   10.6 MB deriving the application keys (7.0 s) and 5.2 MB encrypting the request (6.5 s): api.kraken.com had sent
   its NewSessionTicket and `close_notify` before the request arrived, and the prover committed those two records,
   which carry no HTTP response (the explorer shows them). Both requests settled with the seat fee back to the
-  requester. A tab seat on a home uplink serves these servers under the asymmetric engine.
+  requester. Those seats ran an authenticated engine that garbled its stages only once their inputs existed. It now
+  garbles the handshake, application-key and first request stages before the `ClientHello`: through the same relay
+  a tab then sends 4.4 MB in 10.2 s and 11.4 s after the ServerHello, and api.kraken.com answers (two off-chain runs,
+  2026-12-11; the same tab and relay without that change: 26.1 MB in 19.1 s and 26.6 s, closed by the server).
 
 ### The escrow: a bet between two keys, one party's seat in a browser tab
 

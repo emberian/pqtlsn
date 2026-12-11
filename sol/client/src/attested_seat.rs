@@ -4,9 +4,11 @@
 //!
 //! 1. it draws two 32-byte seeds from `getrandom` (RDRAND/RDSEED-backed in a TD, with
 //!    `random.trust_cpu=on`): the ML-DSA-87 link key and the Jorts key. Nothing is sealed or written
-//!    but the Jorts leaf journal, which must be on a tmpfs (guest memory) and lives for this boot
-//!    only. A reboot is a new key and a new seat account; the old key is gone with the memory that
-//!    held it, so a host has no journal to roll back under a key that still exists;
+//!    but the Jorts leaf journal and the release journal (each endorsed session's token and masked
+//!    secret), which must be on a tmpfs (guest memory) and live for this boot only. A reboot is a
+//!    new key and a new seat account; the old key is gone with the memory that held it, so a host
+//!    has no journal to roll back under a key that still exists. A seat process that restarts
+//!    inside the same boot releases what an earlier one endorsed ([`Seat::recovery`]);
 //! 2. it reads the chain itself, over TLS from inside, from the profile's RPC endpoints (one
 //!    provider, or several on distinct hosts whose answers must then agree), under the certificate
 //!    roots pinned in the measured image (`attested.rpc_roots`, required: never the general web
@@ -19,10 +21,16 @@
 //!    quote the seat prints when the host gave only the owner's address ([`Owner`]). Every 12 hours
 //!    it registers a fresh quote over a recent slot hash (an attestation counts for two days): a
 //!    renewal the fee payer alone signs;
-//! 5. it serves, posting its releases and settling its fees itself ([`crate::seat`]). Its key signs
-//!    a fixed number of releases and is never rotated: a session is admitted only while a release
-//!    is left for it, and when the last is signed the seat admits nothing more, finishes the
-//!    releases in flight and stops for good ([`Seat::end_with_the_key`]).
+//! 5. it serves, endorsing each session's statement, posting its releases and settling its fees
+//!    itself ([`crate::seat`]). Its key signs one endorsement per session, a fixed number in all,
+//!    and is never rotated: a session is admitted only while an endorsement is left for it, and
+//!    when the last is signed the seat admits nothing more, finishes the sessions in flight and
+//!    stops for good ([`Seat::end_with_the_key`]); the image's supervisor then starts a successor,
+//!    a new identity with fresh keys and a new seat account. Each release token is drawn in the TD
+//!    and leaves it only in that session's release.
+//!
+//! One TD may run several such seats (`crate::image`): each its own process, its own keys, quote,
+//! registration, journal directory and port, started by `pqtlsn-sol seat supervise`.
 //!
 //! # What the guest reads that is not measured
 //!
@@ -40,7 +48,8 @@
 //! | the clock | kvmclock / RTC | nothing past [`MAX_SKEW_S`]: see Time below |
 //!
 //! None of them is needed for the seat's safety: the seat's keys are made inside and never leave,
-//! a release is signed only for a commitment the seat's chain view shows, and a consumer accepts a
+//! the seat endorses only a session it served and releases only for its own commitment as its
+//! chain view shows it, and a consumer accepts a
 //! seat by its measurement and its attested key, never by its owner, payer or address. The vTPM's
 //! PCRs and the firmware's event log are read only to be printed. Any field in the host's input
 //! other than these four is refused.
@@ -48,7 +57,8 @@
 //! With the owner's keypair the host can: close the seat or end its key (`CloseSeat`,
 //! `ExpireSeat`), which stops its releases and leaves the answers it gave attested; receive its
 //! seat fees (paid to the owner's token account at `Settle`); renew its attestation with another
-//! endpoint hint. It can **not** sign a release, read or replace the seat's keys, rotate the
+//! endpoint hint. It can **not** endorse a statement, release a request, read or replace the
+//! seat's keys or tokens, rotate the
 //! seat to another key, or make the seat's attestation name another TD: the Jorts and ML-DSA keys
 //! never leave the TD's memory, an attested seat never rotates, and its record takes only a fresh
 //! quote of the TD it already names. An operator who gives the address only keeps the owner's
@@ -56,12 +66,8 @@
 //!
 //! # The chain view
 //!
-//! Solana has no light client: what the seat sees of the chain is what its RPC providers say.
-//! With one provider the view is **that provider's word**: it can show the seat a commitment the
-//! chain does not hold, and the seat then signs its one release for that request over it (an early
-//! release of the seat's share for a response nobody committed; the signature names the shown
-//! response, so it opens nothing else, and the seat signs no second release for the request). The
-//! host cannot play the provider without a certificate for its name under the pinned roots. With
+//! Solana has no light client: what the seat sees of the chain is what its RPC providers say. The
+//! host cannot play a provider without a certificate for its name under the pinned roots. With
 //! several providers all of them must say the same.
 //!
 //! # Time
@@ -76,6 +82,7 @@
 //! its own `Clock`.
 
 use crate::attest::{attestation_address, register_seat, SeatArg};
+use crate::image::Identity;
 use crate::net::{addr, Chain};
 use crate::profile::{Profile, QuoteDeviceName, Res};
 use crate::seat_host::{say, Log, TxReleaser};
@@ -83,7 +90,7 @@ use pqtlsn_attest::host::HostSha;
 use pqtlsn_attest::quote::Quote;
 use pqtlsn_crypto::hex;
 use pqtlsn_sol_seat::chain::{base58, ChainView};
-use pqtlsn_sol_seat::release_key::{jorts_key_from_seed, JortsSeat};
+use pqtlsn_sol_seat::release_key::{jorts_key_from_seed, JortsSeat, ReleaseJournal};
 use pqtlsn_sol_seat::soltx::{Address, Keypair};
 use pqtlsn_sol_wire::attest as wa;
 use std::path::{Path, PathBuf};
@@ -193,16 +200,23 @@ impl TestTd {
         Ok((reg(&v["mrtd"])?, [reg(&r[0])?, reg(&r[1])?, reg(&r[2])?], issued))
     }
 
-    /// The knobs a TEST platform shortens a seat's life with ([`TestKnobs`]), read at boot.
-    fn knobs(&self) -> Result<TestKnobs, String> {
+    /// The knobs a TEST platform shortens the life of a seat of `deployment` with ([`TestKnobs`]),
+    /// read at boot. A knob is a count for every identity of the image, or an object of counts by
+    /// deployment (`{"e2e-b": 1}`), for the identities of the deployments it names.
+    fn knobs(&self, deployment: &str) -> Result<TestKnobs, String> {
         let v = self.read()?;
         let count = |k: &str| match v.get(k) {
             None => Ok(None),
-            Some(n) => n.as_u64().map(Some).ok_or(format!("test-td: {k} is a count")),
+            Some(serde_json::Value::Object(by)) => match by.get(deployment) {
+                None => Ok(None),
+                Some(n) => n.as_u64().map(Some).ok_or(format!("test-td: {k}.{deployment} is a count")),
+            },
+            Some(n) => n.as_u64().map(Some).ok_or(format!("test-td: {k} is a count, or counts by deployment")),
         };
         Ok(TestKnobs {
-            release_budget: count("release_budget")?.map(|n| usize::try_from(n).unwrap_or(usize::MAX)),
+            endorsement_budget: count("endorsement_budget")?.map(|n| usize::try_from(n).unwrap_or(usize::MAX)),
             refresh: count("refresh_s")?.map(Duration::from_secs),
+            abort_after: count("abort_after_s")?.map(Duration::from_secs),
         })
     }
 }
@@ -246,15 +260,36 @@ impl QuoteDevice for TestTd {
 }
 
 /// What a TEST platform may shorten so that the ends of a seat's life are run in minutes
-/// (the host's test-td file). No published image has either: the test quote device's build is
+/// (the host's test-td file). No published image has any: the test quote device's build is
 /// refused for one.
 #[derive(Default, Clone, Copy)]
 struct TestKnobs {
-    /// `"release_budget": n`: the seat ends after `n` releases as if its key had no more
+    /// `"endorsement_budget": n`: the seat ends after `n` endorsements as if its key had no more
     /// ([`Seat::end_with_the_key`]), without signing a thousand.
-    release_budget: Option<usize>,
+    endorsement_budget: Option<usize>,
     /// `"refresh_s": n`: a fresh quote is registered every `n` seconds, not every [`REFRESH_EVERY`].
     refresh: Option<Duration>,
+    /// `"abort_after_s": n`: the first identity of the deployment in this boot aborts `n` seconds
+    /// after its first registration, as a seat process that crashes does (its supervisor's restart,
+    /// and the other identities serving on, are what a run then shows).
+    #[cfg(feature = "test-quote-device")]
+    abort_after: Option<Duration>,
+}
+
+/// [`TestKnobs::abort_after`]: once per deployment and boot (a mark in its journal directory, which
+/// the successor shares), abort `after` from now.
+#[cfg(feature = "test-quote-device")]
+fn test_abort(journal_dir: &Path, after: Duration, log: &Log) {
+    let mark = journal_dir.join("test-aborted");
+    if std::fs::OpenOptions::new().write(true).create_new(true).open(&mark).is_err() {
+        return;
+    }
+    let log = log.clone();
+    let _ = std::thread::Builder::new().name("test-abort".into()).spawn(move || {
+        std::thread::sleep(after);
+        say(&log, "test_abort", &[("why", "the test platform's abort_after_s: this process crashes now".into())]);
+        std::process::abort();
+    });
 }
 
 /// The device `attested.quote_device` names, and the test platform's file when it is the test
@@ -277,14 +312,15 @@ fn quote_device(name: QuoteDeviceName, test_td: Option<&Path>) -> Result<(Box<dy
     }
 }
 
-/// The test platform's knobs, from its file at `source` (`None`: the platform's own device).
+/// The test platform's knobs for a seat of `deployment`, from its file at `source` (`None`: the
+/// platform's own device).
 #[cfg(feature = "test-quote-device")]
-fn test_knobs(source: Option<&Path>) -> Result<TestKnobs, String> {
-    source.map_or(Ok(TestKnobs::default()), |s| TestTd { source: s.to_path_buf() }.knobs())
+fn test_knobs(source: Option<&Path>, deployment: &str) -> Result<TestKnobs, String> {
+    source.map_or(Ok(TestKnobs::default()), |s| TestTd { source: s.to_path_buf() }.knobs(deployment))
 }
 
 #[cfg(not(feature = "test-quote-device"))]
-fn test_knobs(_: Option<&Path>) -> Result<TestKnobs, String> {
+fn test_knobs(_: Option<&Path>, _: &str) -> Result<TestKnobs, String> {
     Ok(TestKnobs::default())
 }
 
@@ -313,10 +349,13 @@ impl Owner {
 /// Everything the host gives the seat at boot, none of it measured (the module's table says what
 /// a host that substitutes each can do): the owner, the fee payer, the RPC provider's API key and
 /// the endpoint hint the attestation account carries (`host:port`, not attested: the link key
-/// authenticates whoever answers there). JSON
-/// `{"owner": [64 bytes] | "<address>", "payer": [64 bytes], "rpc_key": "…", "endpoint": "host:port"}`,
+/// authenticates whoever answers there). One JSON object with an entry for each deployment of the
+/// image the host runs (`crate::image`),
+/// `{"<profile>": {"owner": [64 bytes] | "<address>", "payer": [64 bytes], "rpc_key": "…", "endpoint": "host:port"}, …}`,
 /// read from the first source in `attested.host_input` that has it: `gce-metadata:<attribute>`
-/// (GCP's metadata server), `fw_cfg:<name>` (QEMU) or `file:<path>`. Any other field is refused.
+/// (GCP's metadata server), `fw_cfg:<name>` (QEMU) or `file:<path>`. A key that is not a
+/// deployment of the image, or any other field in an entry, is refused. Identity `k` of a
+/// deployment advertises the entry's endpoint with its port plus `k` (the port it listens on).
 pub struct HostInput {
     pub owner: Owner,
     pub payer: Keypair,
@@ -354,7 +393,10 @@ fn read_bounded(path: &str) -> Result<String, String> {
 }
 
 impl HostInput {
-    fn read(sources: &[String]) -> Result<Self, String> {
+    /// Identity `id`'s input, from the first source that has the host's: `None` when the host's
+    /// input names no identity of `id`'s deployment (the host does not run it). `deployments`: the
+    /// image's.
+    fn read(sources: &[String], id: &Identity, deployments: &[String]) -> Result<Option<Self>, String> {
         let mut why = Vec::new();
         for src in sources {
             let text = match src.split_once(':') {
@@ -364,11 +406,28 @@ impl HostInput {
                 _ => Err("a source is fw_cfg:<name>, gce-metadata:<attribute> or file:<path>".into()),
             };
             match text {
-                Ok(t) => return Self::parse(&t).map_err(|e| format!("{src}: {e}")),
+                Ok(t) => return Self::select(&t, id, deployments).map_err(|e| format!("{src}: {e}")),
                 Err(e) => why.push(format!("{src}: {e}")),
             }
         }
         Err(format!("no host input ({})", why.join("; ")))
+    }
+
+    /// Identity `id`'s entry of the host's input `text`. No error here repeats a value.
+    fn select(text: &str, id: &Identity, deployments: &[String]) -> Result<Option<Self>, String> {
+        let v: serde_json::Value = serde_json::from_str(text).map_err(|_| "not JSON".to_string())?;
+        let o = v.as_object().ok_or("a JSON object, an entry for each deployment the host runs")?;
+        if let Some(k) = o.keys().find(|k| !deployments.contains(k)) {
+            return Err(format!(
+                "{}: the host gives an entry for each deployment of the image it runs ({}), nothing else",
+                k.escape_default(),
+                deployments.join(", ")
+            ));
+        }
+        let Some(entry) = o.get(&id.profile) else { return Ok(None) };
+        let mut h = Self::parse(&entry.to_string()).map_err(|e| format!("{}: {e}", id.profile))?;
+        h.endpoint = crate::image::endpoint_of(&h.endpoint, id.index).map_err(|e| format!("{}: {e}", id.profile))?;
+        Ok(Some(h))
     }
 
     /// No error here repeats a value: what the host gave may be a key.
@@ -511,12 +570,13 @@ fn valid_until_of(d: &[u8]) -> Option<i64> {
 const SESSION_ALLOWANCE: Duration = Duration::from_secs(3600);
 
 /// How long before its attestation's `VALID_UNTIL` an attested seat stops admitting sessions: a
-/// session admitted now has posted its release, or given up, by the end of the session itself
-/// ([`SESSION_ALLOWANCE`]), the wait for its commitment (the seat's `chain_timeout_s`) and the
-/// posting of the release (the same again). It costs nothing while renewals land (each leaves some
-/// 36 hours).
-fn lapse_margin(chain_timeout: Duration) -> Duration {
-    SESSION_ALLOWANCE + 2 * chain_timeout
+/// session admitted now is committed, or can no longer be, by the end of the session itself
+/// ([`SESSION_ALLOWANCE`]) and the commit window its endorsement signs
+/// ([`pqtlsn_sol_seat::chain::commit_wait`]). `Commit` alone reads the registration: a release of
+/// a commitment taken while it counted lands after a lapse too. It costs nothing while renewals
+/// land (each leaves some 36 hours).
+fn lapse_margin() -> Duration {
+    SESSION_ALLOWANCE + pqtlsn_sol_seat::chain::commit_wait()
 }
 
 /// Whether an attestation valid until `valid_until` still counts `margin` after `now` (Unix
@@ -686,8 +746,9 @@ pub const RPC_KEY_SLOT: &str = "{rpc_key}";
 
 /// What an attested seat's profile says, read and checked before any key is made: the measured
 /// part of what the seat is. `seat/image/build.sh` runs the very binary it puts into an image over
-/// that image's profiles file (`seat run attested --check-image ROOTFS`), so an image whose seat
-/// would stop at its own configuration is never built (review A2).
+/// that image's description and profiles file (`seat supervise IMAGE --check-image ROOTFS`, every
+/// identity's plan), so an image whose seats would stop at their own configuration is never built
+/// (review A2).
 pub struct Plan {
     /// The seat entry's name.
     pub name: String,
@@ -702,9 +763,9 @@ pub struct Plan {
     /// The DER roots the endpoints' certificates must chain to. Never the general web roots.
     pub roots: Vec<Vec<u8>>,
     pub expiry_slots: u64,
-    /// How long a session waits for its commitment and posts its release.
-    pub chain_timeout: Duration,
     pub min_fee: u64,
+    /// The least seat fee for a request under the response check (`min_fee_checked`).
+    pub min_fee_checked: u64,
     pub prover_accounts: Option<crate::seat_host::ProverAccounts>,
     pub journal_dir: PathBuf,
     pub host_input: Vec<String>,
@@ -804,8 +865,8 @@ impl Plan {
             rpc,
             roots,
             expiry_slots: a.expiry_slots,
-            chain_timeout: Duration::from_secs(s.chain_timeout_s),
             min_fee: s.min_fee,
+            min_fee_checked: s.min_fee_checked,
             prover_accounts: crate::seat_host::prover_accounts(name, s)?,
             journal_dir: a.journal_dir.clone(),
             host_input: a.host_input.clone(),
@@ -879,7 +940,7 @@ fn in_memory(dir: &Path) -> Res<bool> {
 pub struct Seat {
     /// The seat's ML-DSA-87 key (its link key).
     pub identity: Arc<pqtlsn_crypto::mldsa::SigningKey>,
-    /// Its release key, journaled in guest memory.
+    /// Its Jorts key, journaled in guest memory.
     pub release_key: Arc<JortsSeat>,
     /// The profile's chain, read from inside under the pinned roots, with the host's RPC key.
     pub chain: Arc<Chain>,
@@ -890,10 +951,14 @@ pub struct Seat {
     pub payer: Arc<Keypair>,
     pub clock: Arc<ClockGuard>,
     pub releaser: Arc<TxReleaser>,
+    /// Each endorsed session's token and masked secret, in guest memory beside the Jorts journal.
+    pub releases: Arc<ReleaseJournal>,
+    /// The directory both journals are in (a tmpfs).
+    journal_dir: PathBuf,
     registrar: Option<Registrar>,
     refresh: Duration,
-    /// A test platform's [`TestKnobs::release_budget`]; `None` in every published image.
-    release_budget: Option<usize>,
+    /// A test platform's [`TestKnobs::endorsement_budget`]; `None` in every published image.
+    endorsement_budget: Option<usize>,
     /// The landed registration's `VALID_UNTIL` ([`Registrar::valid_until`]).
     valid_until: Arc<AtomicI64>,
     lapse_margin: Duration,
@@ -901,10 +966,13 @@ pub struct Seat {
 }
 
 impl Seat {
-    /// Boot the seat `plan` describes: keys made here, the host's input, the chain, the quote, the
-    /// first registration (retried until it lands). Profile `p` gives the chain's commitment,
-    /// priority fee and mainnet acknowledgement.
-    pub fn boot(plan: Plan, p: &Profile, log: &Log) -> Res<Self> {
+    /// Boot the seat `plan` describes, identity `id` of an image whose deployments are
+    /// `deployments`: keys made here, the host's input, the chain, the quote, the first
+    /// registration (retried until it lands). Profile `p` gives the chain's commitment, priority fee
+    /// and mainnet acknowledgement. When the host's input names no identity of `id`'s deployment,
+    /// the process exits with [`crate::image::EXIT_NOT_RUN`]: the host does not run it this boot.
+    pub fn boot(plan: Plan, p: &Profile, log: &Log, id: &Identity, deployments: &[String]) -> Res<Self> {
+        std::fs::create_dir_all(&plan.journal_dir).map_err(|e| format!("{}: {e}", plan.journal_dir.display()))?;
         if !in_memory(&plan.journal_dir)? {
             return Err(format!(
                 "seats.{}.attested.journal_dir {}: not a tmpfs; the journal lives in guest memory only",
@@ -914,7 +982,7 @@ impl Seat {
         }
         let plan_view = plan.chain_view_fields();
         say(log, "chain_view", &plan_view);
-        let knobs = test_knobs(plan.test_td.as_deref())?;
+        let knobs = test_knobs(plan.test_td.as_deref(), &id.profile)?;
 
         // 1. The keys, from the TD's own randomness, in memory only.
         let (mldsa_seed, jorts_seed) = (pqtlsn_crypto::rng::os_seed(), pqtlsn_crypto::rng::os_seed());
@@ -939,8 +1007,18 @@ impl Seat {
         // 2. What the host gives: the owner, the fee payer, the RPC key, the endpoint hint. Read
         //    before the chain, because the provider's key is among them.
         let (host, rpc) = loop {
-            match HostInput::read(&plan.host_input).and_then(|h| endpoints(&plan.rpc, h.rpc_key.as_deref()).map(|e| (h, e))) {
-                Ok(x) => break x,
+            match HostInput::read(&plan.host_input, id, deployments)
+                .and_then(|h| h.map(|h| endpoints(&plan.rpc, h.rpc_key.as_deref()).map(|e| (h, e))).transpose())
+            {
+                Ok(Some(x)) => break x,
+                Ok(None) => {
+                    say(
+                        log,
+                        "not_run",
+                        &[("why", format!("the host's input has no entry \"{}\": the host does not run this deployment", id.profile))],
+                    );
+                    std::process::exit(crate::image::EXIT_NOT_RUN);
+                }
                 Err(e) => {
                     say(log, "host_input_missing", &[("error", e)]);
                     std::thread::sleep(RETRY);
@@ -1014,7 +1092,12 @@ impl Seat {
             log: log.clone(),
         };
         registrar.until_registered();
+        #[cfg(feature = "test-quote-device")]
+        if let Some(after) = knobs.abort_after {
+            test_abort(&plan.journal_dir, after, log);
+        }
         let releaser = Arc::new(TxReleaser::new(chain.clone(), payer.clone(), plan.mint, plan.builder, seat, log.clone()));
+        let releases = crate::seat_host::release_journal(&plan.journal_dir, &plan.program, &seat)?;
         Ok(Self {
             identity,
             release_key,
@@ -1025,11 +1108,13 @@ impl Seat {
             payer,
             clock,
             releaser,
+            releases,
+            journal_dir: plan.journal_dir.clone(),
             registrar: Some(registrar),
             refresh: knobs.refresh.unwrap_or(REFRESH_EVERY),
-            release_budget: knobs.release_budget,
+            endorsement_budget: knobs.endorsement_budget,
             valid_until,
-            lapse_margin: lapse_margin(plan.chain_timeout),
+            lapse_margin: lapse_margin(),
             plan_view,
         })
     }
@@ -1050,11 +1135,13 @@ impl Seat {
         &self.plan_view
     }
 
-    /// A TD seat's key signs a fixed number of releases and is never rotated, so the seat ends
-    /// with it, in this order (review A7): `admission` admits a session only while the key has a
-    /// release left for it and for every session already admitted; once the last is signed no
+    /// A TD seat's key signs a fixed number of endorsements and is never rotated, so the seat ends
+    /// with it, in this order (review A7): `admission` admits a session only while the key has an
+    /// endorsement left for it and for every session already admitted; once the last is signed no
     /// session is admitted; the sessions in flight finish (each posts its release until the seat's
-    /// chain view shows it, and answers its prover); then the process exits and the VM powers off.
+    /// chain view shows it, or ends without a commitment, and answers its prover); then the process
+    /// exits ([`crate::image::EXIT_KEY_SPENT`]) and the image's supervisor starts a successor with a
+    /// fresh key, a fresh quote and a new seat account in its place.
     /// Nor is a session admitted while the seat's attestation would lapse before its release lands
     /// ([`lapse_margin`], review S8): the program refuses an attested seat's release after its
     /// registration's `VALID_UNTIL` (the seat account's `ATTESTED_UNTIL` holds the same time), so
@@ -1062,12 +1149,12 @@ impl Seat {
     pub fn end_with_the_key(&self, log: Log) -> impl FnOnce(&Arc<pqtlsn_mpc::daemon::Admission>) {
         let (valid_until, margin) = (self.valid_until.clone(), self.lapse_margin);
         let key = self.release_key.clone();
-        let budget = self.release_budget;
+        let budget = self.endorsement_budget;
         move |admission: &Arc<pqtlsn_mpc::daemon::Admission>| {
             admission.bound_by_attestation(move || counts_through(valid_until.load(Ordering::SeqCst), now_unix(), margin));
             let left = {
-                let of_key = move || key.releases_left() as usize;
-                // A test platform's budget: what is left of it after the releases signed since now.
+                let of_key = move || key.endorsements_left() as usize;
+                // A test platform's budget: what is left of it after the endorsements signed since now.
                 let at_start = of_key();
                 move || {
                     let left = of_key();
@@ -1079,15 +1166,15 @@ impl Seat {
             let _ = std::thread::Builder::new().name("leaves".into()).spawn(move || {
                 let mut told = false;
                 loop {
-                    // Told before stopped, even when the last release lands within one poll.
+                    // Told before stopped, even when the last session ends within one poll.
                     if !told && left() == 0 {
                         told = true;
                         say(
                             &log,
-                            "last_release_signed",
+                            "last_endorsement_signed",
                             &[
                                 ("in_flight", admission.in_use().0.to_string()),
-                                ("action", "no session is admitted; the releases in flight finish, then this seat stops".into()),
+                                ("action", "no session is admitted; the sessions in flight finish, then this seat stops".into()),
                             ],
                         );
                     }
@@ -1095,9 +1182,12 @@ impl Seat {
                         say(
                             &log,
                             "stopped",
-                            &[("why", "the key's last release landed or its window passed; a seat in a TD never rotates: boot a new one".into())],
+                            &[(
+                                "why",
+                                "the key's last endorsement was signed and its sessions ended; a seat in a TD never rotates: its supervisor starts a successor with a fresh key".into(),
+                            )],
                         );
-                        std::process::exit(0);
+                        std::process::exit(crate::image::EXIT_KEY_SPENT);
                     }
                     std::thread::sleep(Duration::from_secs(1));
                 }
@@ -1110,21 +1200,57 @@ impl Seat {
     pub fn chain_seat(
         &self,
         plan_poll: Duration,
-        chain_timeout: Duration,
         min_fee: u64,
+        min_fee_checked: u64,
         prover_accounts: Option<crate::seat_host::ProverAccounts>,
     ) -> pqtlsn_sol_seat::chain::ChainSeat {
         pqtlsn_sol_seat::chain::ChainSeat {
             kind: pqtlsn_sol_wire::policy::SeatKind::Attested,
             view: self.chain.clone() as Arc<dyn ChainView>,
             poll: plan_poll,
-            timeout: chain_timeout,
             releaser: self.releaser.clone(),
+            journal: Some(self.releases.clone()),
+            address: self.seat,
             owner: self.owner,
             min_seat_fee: min_fee,
+            min_seat_fee_checked: min_fee_checked,
             release_key: self.release_key.clone(),
             prover_accounts,
+            sessions: pqtlsn_sol_seat::chain::Sessions::default(),
         }
+    }
+
+    /// The work that releases what an earlier seat process of this boot endorsed before it
+    /// stopped: every release journal in the journal directory (the guest memory this boot's
+    /// processes share) of another seat account than this process's (each process makes its own
+    /// keys and seat) that no running process holds, through [`crate::seat_host::recovery`], the
+    /// releases paid by this process's payer.
+    #[must_use]
+    pub fn recovery(&self, poll: Duration) -> crate::seat_host::Work {
+        let (dir, chain, me) = (self.journal_dir.clone(), self.chain.clone(), self.seat);
+        let (payer, mint, builder) = (self.payer.clone(), self.releaser.mint, self.releaser.builder);
+        Box::new(move |log: Log| {
+            let program = chain.base_program();
+            let journals = std::fs::read_dir(&dir).into_iter().flatten().flatten().map(|e| e.path());
+            for path in journals.filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("releases-"))) {
+                // The seat a journal is for is its first line's (`key <seat hex>`).
+                let seat = std::fs::read_to_string(&path)
+                    .ok()
+                    .and_then(|t| t.lines().next().and_then(|l| l.strip_prefix("key ")).and_then(pqtlsn_crypto::parse_hex_array::<32>));
+                let Some(seat) = seat.filter(|s| *s != me) else { continue };
+                let journal = match ReleaseJournal::open(&path, &program, &seat) {
+                    Ok(j) => Arc::new(j),
+                    Err(e) => {
+                        say(&log, "recovery_journal", &[("journal", path.display().to_string()), ("error", e.to_string())]);
+                        continue;
+                    }
+                };
+                let releaser = Arc::new(TxReleaser::new(chain.clone(), payer.clone(), mint, builder, seat, log.clone()));
+                let work = crate::seat_host::recovery(chain.clone() as Arc<dyn ChainView>, journal, releaser, poll);
+                let log = log.clone();
+                std::thread::spawn(move || work(log));
+            }
+        })
     }
 }
 
@@ -1133,26 +1259,10 @@ mod tests {
     use super::*;
     use pqtlsn_sol_seat::soltx;
 
-    /// Review M3: the largest release (`Release`: tag, masked secret, Everyday80 signature) fits
-    /// one legacy transaction with the compute budget `net::Chain::send` adds (the limit and the
-    /// priority fee's price, both always present).
-    #[test]
-    fn a_release_with_a_priority_fee_fits_a_legacy_transaction() {
-        let payer = Keypair::from_seed(&[1; 32]);
-        let ix = crate::Ix::new([9; 32], [5; 32], [6; 32]);
-        for fee in [0, 7_772] {
-            let mut ixs = vec![ix.release(payer.address(), [2; 32], [3; 32], &[0; 32], &[0; pqtlsn_sol_wire::jorts::SIG_LEN])];
-            ixs.extend(soltx::compute_budget(soltx::CU_LIMIT, fee));
-            let tx = soltx::legacy(&ixs, &[&payer], &[0; 32]).expect("within 1,232 bytes");
-            assert!(tx.bytes.len() <= soltx::LEGACY_MAX, "{}", tx.bytes.len());
-        }
-    }
-
-    /// D4a: the release carries the request's first `Open` in one legacy transaction under the
-    /// compute limit `net::Chain::send` adds after it (1,221 bytes); with a priority fee's price
-    /// instruction the pair is over, and goes as a v1 transaction where the cluster takes them,
-    /// else the release goes alone. The open reads the request's buffer, with the budget left
-    /// beside a release. A request with no buffer gets the release alone.
+    /// D4a: the release (masked secret and token) carries the request's first `Open` in one legacy
+    /// transaction with the compute budget `net::Chain::send` adds after it, the priority fee's
+    /// price included. The open reads the request's buffer, with the budget left beside a release.
+    /// A request with no buffer gets the release alone.
     #[test]
     fn the_release_carries_the_first_open() {
         use pqtlsn_sol_wire::account::request as rq;
@@ -1160,19 +1270,20 @@ mod tests {
         let ix = crate::Ix::new([9; 32], [5; 32], [6; 32]);
         let mut d = vec![0u8; rq::BUFFER + 32];
         d[rq::N_QUERIES] = 1;
-        let sig = [0; pqtlsn_sol_wire::jorts::SIG_LEN];
-        assert!(ix.release_and_open(payer.address(), [2; 32], [3; 32], &[0; 32], &sig, &d).is_none(), "no buffer");
+        let token = [0x70; 32];
+        assert!(ix.release_and_open(payer.address(), [2; 32], [3; 32], &[0; 32], &token, &d).is_none(), "no buffer");
         d[rq::BUFFER..].copy_from_slice(&[4; 32]);
-        let both = ix.release_and_open(payer.address(), [2; 32], [3; 32], &[0; 32], &sig, &d).unwrap();
+        let both = ix.release_and_open(payer.address(), [2; 32], [3; 32], &[0; 32], &token, &d).unwrap();
+        assert_eq!(both[0].data, pqtlsn_sol_wire::ix::release(&[0; 32], &token));
         assert_eq!(both[1].data, pqtlsn_sol_wire::ix::open(pqtlsn_sol_wire::ix::open_budget_after_release(1)));
         assert_eq!(both[1].accounts[2].address, [4; 32]);
         let [limit, price] = soltx::compute_budget(soltx::CU_LIMIT, 7_772);
         let mut ixs = both.to_vec();
         ixs.push(limit);
-        assert_eq!(soltx::legacy(&ixs, &[&payer], &[0; 32]).map(|t| t.bytes.len()), Ok(1_221));
+        // The limit alone, as the tab seat's page builds it (`seat/release-open.test.mjs` pins 384).
+        assert_eq!(soltx::legacy(&ixs, &[&payer], &[0; 32]).map(|t| t.bytes.len()), Ok(384));
         ixs.push(price);
-        assert!(soltx::legacy(&ixs, &[&payer], &[0; 32]).is_err(), "with the price, over the legacy limit");
-        assert!(soltx::v1(&both, &[&payer], &[0; 32]).is_ok_and(|t| t.bytes.len() <= soltx::V1_MAX));
+        assert_eq!(soltx::legacy(&ixs, &[&payer], &[0; 32]).map(|t| t.bytes.len()), Ok(396), "with the price, as `net::Chain::send` sends it");
     }
 
     /// The one transaction a TD seat registers with is `attest::register_seat`'s: `CreateSeat`,
@@ -1225,11 +1336,11 @@ mod tests {
         assert_eq!(valid_until_of(&d[..at::LEN - 1]), None, "not an attestation account");
         d[0] ^= 1;
         assert_eq!(valid_until_of(&d), None, "another magic");
-        // The default chain timeout (300 s): an hour for the session, then 600 s.
-        let margin = lapse_margin(Duration::from_secs(300));
-        assert_eq!(margin, Duration::from_secs(4_200));
-        assert!(counts_through(1_000_000, 1_000_000 - 4_201, margin));
-        assert!(!counts_through(1_000_000, 1_000_000 - 4_200, margin), "inside the margin");
+        // An hour for the session, then the commit window: 782 slots at 600 ms, 469.2 s.
+        let margin = lapse_margin();
+        assert_eq!(margin, Duration::from_millis(4_069_200));
+        assert!(counts_through(1_000_000, 1_000_000 - 4_070, margin));
+        assert!(!counts_through(1_000_000, 1_000_000 - 4_069, margin), "inside the margin");
         assert!(!counts_through(0, 1_765_000_000, margin), "before the first registration is seen");
     }
 
@@ -1284,6 +1395,43 @@ mod tests {
         }
         let e = HostInput::parse(r#"{"owner":"SECRETSECRET","payer":[1,2,3]}"#).err().unwrap();
         assert!(!e.contains("SECRET"), "{e}");
+    }
+
+    /// The host's input has an entry for each deployment of the image it runs, and each identity
+    /// takes its own deployment's: a deployment the host leaves out is not run, a key that is not a
+    /// deployment of the image is refused (no configuration rides in under another name), and
+    /// identity k advertises the entry's endpoint with its port plus k.
+    #[test]
+    fn each_identity_takes_its_deployments_entry_of_the_host_input() {
+        let (dev, dev_arr) = keypair_json(5);
+        let (main, main_arr) = keypair_json(6);
+        let deployments = ["devnet".to_string(), "mainnet".to_string()];
+        let id = |s: &str| -> Identity { s.parse().unwrap() };
+        let both = format!(
+            r#"{{"devnet":{{"owner":{dev_arr},"payer":{dev_arr},"endpoint":"seat.example:47910"}},"mainnet":{{"owner":"{}","payer":{main_arr},"rpc_key":"mk","endpoint":"seat.example:47920"}}}}"#,
+            base58(&main.address())
+        );
+        let d = HostInput::select(&both, &id("devnet/0"), &deployments).unwrap().unwrap();
+        assert_eq!(
+            (d.owner.address(), d.payer.address(), d.endpoint.as_str(), d.rpc_key),
+            (dev.address(), dev.address(), "seat.example:47910", None)
+        );
+        let m = HostInput::select(&both, &id("mainnet/1"), &deployments).unwrap().unwrap();
+        assert!(matches!(m.owner, Owner::Address(a) if a == main.address()));
+        assert_eq!((m.endpoint.as_str(), m.rpc_key.as_deref()), ("seat.example:47921", Some("mk")));
+        let only_main = format!(r#"{{"mainnet":{{"owner":{main_arr},"payer":{main_arr}}}}}"#);
+        assert!(HostInput::select(&only_main, &id("devnet/0"), &deployments).unwrap().is_none(), "the host does not run devnet");
+        assert_eq!(HostInput::select(&only_main, &id("mainnet/1"), &deployments).unwrap().unwrap().endpoint, "", "no hint given, none advertised");
+        let e = HostInput::select(&format!(r#"{{"local":{{"owner":{dev_arr},"payer":{dev_arr}}}}}"#), &id("devnet/0"), &deployments).err().unwrap();
+        assert!(e.contains("devnet, mainnet") && e.contains("nothing else"), "{e}");
+        // The flat input of a one-seat image is not an entry: it is refused, never taken as one.
+        let flat = format!(r#"{{"owner":{dev_arr},"payer":{dev_arr}}}"#);
+        assert!(HostInput::select(&flat, &id("devnet/0"), &deployments).err().unwrap().contains("owner"));
+        // An entry is read as the one-seat input was: four fields and nothing else.
+        let extra = format!(r#"{{"devnet":{{"owner":{dev_arr},"payer":{dev_arr},"rpc":"https://evil.example"}}}}"#);
+        assert!(HostInput::select(&extra, &id("devnet/0"), &deployments).err().unwrap().contains("nothing else"));
+        let portless = format!(r#"{{"devnet":{{"owner":{dev_arr},"payer":{dev_arr},"endpoint":"seat.example"}}}}"#);
+        assert!(HostInput::select(&portless, &id("devnet/1"), &deployments).err().unwrap().contains("port plus k"));
     }
 
     fn seat(p: &mut Profile) -> &mut crate::profile::Seat {

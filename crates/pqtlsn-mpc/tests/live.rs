@@ -21,7 +21,7 @@ fn live_get(host: &str, group: NamedGroup) {
         "{}",
         String::from_utf8_lossy(&n.response_plaintext[..64.min(n.response_plaintext.len())])
     );
-    let c = completeness(&n.response_plaintext).unwrap();
+    let c = completeness(&n.response_plaintext, "GET").unwrap();
     println!(
         "{host} {}: {} flight records, {} response records, {} bytes, close_notify {}, {c:?}",
         group.name(),

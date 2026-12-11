@@ -141,12 +141,16 @@ fn run(f: &Fixture, asymmetric: bool) -> (Vec<Seat>, Outcome) {
         let me = s.party.me();
         let hs = handshake_stage(&cfg, &f.ek_hash);
         let mut w = f.w_bits[me].clone();
-        w.extend(transcript_bits(me, &f.hello_hash));
+        w.extend(transcript_bits(&f.hello_hash));
         let r = s.run(&hs, &w)?;
         let (secrets, master) = r.kept.split_at(16 * 32);
         let opened = s.run(&open_stage(&cfg, "handshake-secrets", secrets, b"flight"), &[])?;
         let ap = application_stage(&cfg, master);
-        let a = s.run(&ap, &if me == PROVER { to_bits(&f.pad) } else { transcript_bits(me, &f.handshake_hash) })?;
+        let mut x = transcript_bits(&f.handshake_hash);
+        if me == PROVER {
+            x.extend(to_bits(&f.pad));
+        }
+        let a = s.run(&ap, &x)?;
         let classes: Vec<ByteClass> = flags.iter().map(|p| if *p { ByteClass::Printable } else { ByteClass::Public }).collect();
         // The application stage keeps CATS_0 || key || iv || SATS_0; the request stage carries key || iv.
         let rq = request_stage(&cfg, &a.kept[8 * 32..8 * 32 + 352], 0, &inner, &classes);
@@ -489,7 +493,6 @@ fn remote_pair_serves_two_sessions_on_one_setup() {
 /// session of that key, on the same connection or a new one, is refused.
 #[test]
 fn a_release_round_that_released_nothing_is_the_provers_failure() {
-    use pqtlsn_mpc::party::Fault;
     use pqtlsn_mpc::remote::{connect_prover_as, serve_notary, NotaryConfig, NotaryLimits, ProverBudget, ProverLedger};
     let _g = serial();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -567,14 +570,16 @@ fn a_certificate_that_expires_between_sessions_is_refused_in_the_second() {
 // `tests/chain_asymmetric.rs`.)
 // ---------------------------------------------------------------------------------------------
 
+use pqtlsn_mpc::party::Fault;
 use pqtlsn_mpc::release::{DeferredProver, Ledger, Verdict};
 use std::sync::Arc;
 
 const CONTEXT: [u8; 32] = [0xac; 32];
 
 /// The prover's side of the ledger, deviating: `forge` commits the records with the last byte of
-/// the last one's ciphertext flipped (a record it would make up after reading the response under
-/// keys it peeked); `withhold` commits nothing and says it did.
+/// the first one flipped (a record it would make up after reading the response under keys it
+/// peeked), the same flip `Fault::OtherRecords` shows the seat for its endorsement; `withhold`
+/// commits nothing and says it did.
 struct Deviating {
     ledger: Arc<Ledger>,
     forge: bool,
@@ -591,17 +596,15 @@ impl DeferredProver for Deviating {
     fn response_admissible(&self, records: &[Vec<u8>]) -> bool {
         !records.is_empty()
     }
-    fn commit(&self, message: &[u8], records: &[Vec<u8>], pad: &[u8], salt: &[u8; 32]) -> pqtlsn_mpc::error::Result<()> {
+    fn commit(&self, message: &[u8], endorsement: &[u8], records: &[Vec<u8>], pad: &[u8], salt: &[u8; 32]) -> pqtlsn_mpc::error::Result<()> {
         if self.withhold {
             return Ok(());
         }
         let mut records = records.to_vec();
         if self.forge {
-            let last = records.last_mut().unwrap();
-            let at = last.len() - 17;
-            last[at] ^= 1;
+            *records[0].last_mut().unwrap() ^= 1;
         }
-        self.ledger.prover().commit(message, &records, pad, salt)
+        self.ledger.prover().commit(message, endorsement, &records, pad, salt)
     }
     fn verdicts(&self) -> &'static [Verdict] {
         pqtlsn_mpc::release::LEDGER_VERDICTS
@@ -661,28 +664,49 @@ fn asymmetric_deferred_session_releases_after_the_commitment() {
 }
 
 /// The coordinator's test: a prover that used the asymmetric engine's peek channel (a wrong pad
-/// on its private output) and commits fabricated records gets them committed and nothing else:
-/// the notary opens its inputs only after the commitment, the proof fails, and it neither
-/// releases nor signs.
+/// on its private output) and fabricates records gets them committed only by showing the seat the
+/// same records for its endorsement (an unchecked request: the seat holds none to compare), and
+/// then nothing else: the notary opens its inputs only after the commitment, the proof fails, and
+/// it neither releases nor signs.
 #[test]
 fn asymmetric_prover_fabricating_records_gets_no_release_under_deferred_release() {
     let _g = serial();
     let ledger = Ledger::new(std::time::Duration::from_secs(20));
     let prover = Arc::new(Deviating { ledger: ledger.clone(), forge: true, withhold: false });
     let (mut session, pki) = deferred_asymmetric(&ledger, prover);
+    session.parties[PROVER].party.inject_fault(Fault::OtherRecords);
     session.parties[PROVER].gtp.as_mut().unwrap().inject_fault(GtpFault::WrongPad, REQUEST_STAGE);
     let (r, seen) = run_against_test_server(&mut session, pki, ServerFault::None, REQUEST, &[bearer_range()]);
     assert_eq!(seen.request, REQUEST, "the TLS session itself succeeded");
     assert!(r.is_err(), "no receipt");
     let entry = ledger.entry(&CONTEXT).unwrap();
-    assert!(entry.commitment.is_some(), "the fabricated records were committed");
+    assert!(entry.commitment.is_some(), "the fabricated records the seat endorsed were committed");
     assert_eq!(session.last_errors[NOTARY], Some(MpcError::Cheat { check: Check::Proof, peer: Some(PROVER) }));
     assert!(session.parties[NOTARY].gtp.as_ref().unwrap().revealed(), "the notary opened its inputs, after the commitment");
     assert!(session.parties[NOTARY].signed_statement().is_none(), "nothing signed");
     assert_eq!(entry.release, None, "nothing released");
 }
 
-/// The order behind the test above: the same fabricating prover, committing nothing. The notary
+/// The same fabricating prover, committing other records than it showed the seat: the endorsement
+/// names the shown records' commitment, so the commitment is refused and nothing lands; the
+/// notary opens nothing, signs nothing and releases nothing, and says it had no commitment.
+#[test]
+fn asymmetric_prover_committing_other_records_than_it_showed_commits_nothing() {
+    let _g = serial();
+    let ledger = Ledger::new(std::time::Duration::from_secs(1));
+    let prover = Arc::new(Deviating { ledger: ledger.clone(), forge: true, withhold: false });
+    let (mut session, pki) = deferred_asymmetric(&ledger, prover);
+    session.parties[PROVER].gtp.as_mut().unwrap().inject_fault(GtpFault::WrongPad, REQUEST_STAGE);
+    let (r, seen) = run_against_test_server(&mut session, pki, ServerFault::None, REQUEST, &[bearer_range()]);
+    assert_eq!(seen.request, REQUEST, "the TLS session itself succeeded");
+    assert!(r.is_err(), "no receipt");
+    assert_eq!(ledger.entry(&CONTEXT).unwrap(), pqtlsn_mpc::release::Entry::default(), "nothing committed, nothing released");
+    assert!(!session.parties[NOTARY].gtp.as_ref().unwrap().revealed(), "the notary opened its inputs without a commitment");
+    assert!(session.parties[NOTARY].signed_statement().is_none(), "nothing signed");
+    assert_eq!(session.last_errors[NOTARY], Some(MpcError::Refused("no commitment within the wait")), "the notary says why it stopped");
+}
+
+/// The order behind the tests above: the same fabricating prover, committing nothing. The notary
 /// must open nothing (its inputs stay unrevealed, so the prover cannot complete the proof or read
 /// anything from the openings), sign nothing and release nothing. A notary that opened its inputs
 /// before the commitment fails here.

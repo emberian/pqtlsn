@@ -17,6 +17,7 @@ pub mod errors;
 pub mod escrow;
 pub mod feeds;
 pub mod finish;
+pub mod image;
 pub mod keeper;
 pub mod keys;
 pub mod lockfile;
@@ -36,12 +37,11 @@ use pqtlsn_sol_wire::{base58_32, ix};
 
 /// The system program.
 pub const SYSTEM: Address = soltx::SYSTEM;
-/// Token-2022.
-pub const TOKEN_2022: Address = base58_32(b"TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb");
+/// Token-2022, the associated token account program, and an owner's associated Token-2022
+/// account for a mint.
+pub use soltx::{associated_token, ATA_PROGRAM, TOKEN_2022};
 /// `BPFLoaderUpgradeab1e11111111111111111111111`.
 pub const UPGRADEABLE_LOADER: Address = base58_32(b"BPFLoaderUpgradeab1e11111111111111111111111");
-/// The associated token account program.
-pub const ATA_PROGRAM: Address = base58_32(b"ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL");
 /// The DREGG mint on mainnet; a deployment's mint is its profile's (`profile.mint`).
 pub const DREGG_MINT_MAINNET: Address = base58_32(b"XkeTXo1125vz5H9svJpGiw4JvLbN8VmMu9cmMvspump");
 
@@ -55,12 +55,6 @@ pub fn pda(seeds: &[&[u8]], program: &Address) -> Address {
 #[must_use]
 pub fn program_data(program: &Address) -> Address {
     pda(&[program], &UPGRADEABLE_LOADER)
-}
-
-/// The associated Token-2022 account of `owner` for `mint`.
-#[must_use]
-pub fn associated_token(owner: &Address, mint: &Address) -> Address {
-    pda(&[owner, &TOKEN_2022, mint], &ATA_PROGRAM)
 }
 
 /// The associated token program's `CreateIdempotent` of `owner`'s account for `mint`, `payer`
@@ -154,8 +148,8 @@ impl Pdas {
 
 /// Instruction builders, one per program instruction (account lists as in `pqtlsn_sol_wire::ix`),
 /// for one deployment: the base program, the DREGG mint its build pins and the builders' wallet
-/// its build pays (a profile's `programs.base`, `mint` and `builder`). The prover's `Commit`,
-/// writes and `Seal` are `pqtlsn_sol_seat::commit`'s.
+/// its build pays (a profile's `programs.base`, `mint` and `builder`). The prover's buffer, its
+/// writes and `Commit` are `pqtlsn_sol_seat::commit`'s.
 #[derive(Clone, Copy, Debug)]
 pub struct Ix {
     pub pdas: Pdas,
@@ -235,54 +229,33 @@ impl Ix {
     }
 
     /// `requester` signs and escrows the fees; `payer` pays the rent of the request and its escrow.
-    /// The request's address follows from `requester` and `c.nonce`.
-    pub fn create_request(&self, payer: Address, requester: Address, requester_token: Address, seat: Address, c: &ix::CreateRequest) -> Instruction {
+    /// The request's address follows from `requester` and `c.nonce`; `seats` are the 1 to
+    /// [`request::MAX_SEATS`] seats it lists, any one of which may serve it.
+    pub fn create_request(
+        &self,
+        payer: Address,
+        requester: Address,
+        requester_token: Address,
+        seats: &[Address],
+        c: &ix::CreateRequest,
+    ) -> Instruction {
         let req = self.pdas.request(&requester, c.nonce);
         let mut d = vec![0u8; c.len()];
         let n = c.encode(&mut d).expect("sized by len");
         d.truncate(n);
-        self.ix(
-            vec![
-                ws(payer),
-                rs(requester),
-                w(req),
-                w(self.pdas.escrow(&req)),
-                r(seat),
-                w(requester_token),
-                r(self.mint),
-                r(TOKEN_2022),
-                r(SYSTEM),
-                r(self.builder_token()),
-            ],
-            d,
-        )
-    }
-
-    /// A pool prover claims an open request (one that names no prover, or names it) without the
-    /// response check: it posts nothing.
-    pub fn claim(&self, prover: Address, req: Address) -> Instruction {
-        self.ix(vec![rs(prover), w(req)], vec![ix::CLAIM])
-    }
-
-    /// A pool prover claims a request under the response check ([`request::CHECK_TAGS`]),
-    /// posting its bond ([`request::bond`]) from `prover_token`; a lapsed claimant's bond goes back
-    /// to `lapsed_token`, read only when the claim reopens a lapsed one.
-    pub fn claim_bonded(&self, prover: Address, req: Address, prover_token: Address, lapsed_token: Address) -> Instruction {
-        self.ix(vec![rs(prover), w(req), w(prover_token), w(self.pdas.escrow(&req)), r(self.mint), r(TOKEN_2022), w(lapsed_token)], vec![ix::CLAIM])
-    }
-
-    /// The claim of the request `req` whose account bytes are `d`, by `prover`: under the check,
-    /// bonded from the prover's associated DREGG account, a lapsed claimant's bond back to its
-    /// own. `None` if `d` is not a request.
-    #[must_use]
-    pub fn claim_for(&self, prover: Address, req: Address, d: &[u8]) -> Option<Instruction> {
-        if request::check(d)? & request::CHECK_TAGS == 0 {
-            return Some(self.claim(prover, req));
-        }
-        let mine = associated_token(&prover, &self.mint);
-        let recorded: Address = d.get(request::SUBMITTER..request::SUBMITTER + 32)?.try_into().ok()?;
-        let lapsed = if recorded == [0; 32] { mine } else { associated_token(&recorded, &self.mint) };
-        Some(self.claim_bonded(prover, req, mine, lapsed))
+        let mut accounts = vec![
+            ws(payer),
+            rs(requester),
+            w(req),
+            w(self.pdas.escrow(&req)),
+            w(requester_token),
+            r(self.mint),
+            r(TOKEN_2022),
+            r(SYSTEM),
+            r(self.builder_token()),
+        ];
+        accounts.extend(seats.iter().map(|s| r(*s)));
+        self.ix(accounts, d)
     }
 
     /// Anyone opens the next `budget` ciphertext bytes of the sealed buffer (`buffer`, as the
@@ -293,43 +266,32 @@ impl Ix {
         self.ix(vec![rs(payer), w(req), r(buffer)], d)
     }
 
-    /// Anyone, once the request settled: the buffer's rent to `submitter`, who paid it.
+    /// `submitter` closes its own buffer for `req`, its rent back to it: an upload no `Commit`
+    /// took (another prover's landed first, or none came; while the request is open only its
+    /// maker may close it, so the submitter signs), or the request's own once it settled.
     pub fn close_buffer(&self, req: Address, submitter: Address) -> Instruction {
-        self.close_buffer_to(req, self.pdas.buffer(&submitter, &req), submitter)
+        self.ix(vec![w(req), w(self.pdas.buffer(&submitter, &req)), ws(submitter)], vec![ix::CLOSE_BUFFER])
     }
 
-    /// [`Ix::close_buffer`] for the request `req` whose account bytes are `d`: the buffer of
-    /// `submitter` if given, else of the submitter the request records, else of `me` (a request a
-    /// lapsed claim reopened records none, and its orphan is its maker's: review K9). `None` if
-    /// `d` is not a request.
-    #[must_use]
-    pub fn close_buffer_for(&self, req: Address, d: &[u8], submitter: Option<Address>, me: Address) -> Option<Instruction> {
-        let recorded: Address = d.get(request::SUBMITTER..request::SUBMITTER + 32)?.try_into().ok()?;
-        let submitter = submitter.unwrap_or(if recorded == [0; 32] { me } else { recorded });
-        Some(self.close_buffer(req, submitter))
-    }
-
-    /// [`Ix::close_buffer`] of the buffer at `buffer`, its rent to `to` (the program pays only the
-    /// key the buffer's address derives from).
+    /// Anyone's close of the buffer at `buffer`, its rent to `to` (the program pays only the key
+    /// the buffer's address derives from): a settled request's own, or an upload no `Commit` took
+    /// once its request is no longer open.
     pub fn close_buffer_to(&self, req: Address, buffer: Address, to: Address) -> Instruction {
         self.ix(vec![w(req), w(buffer), w(to)], vec![ix::CLOSE_BUFFER])
     }
 
-    /// The seat releases its masked secret (`SATS_0 xor pad`) with its Jorts signature over the
-    /// request's stored commitment ([`pqtlsn_sol_wire::release::SeatRelease::digest`]); `payer` is
+    /// The serving seat releases its masked secret (`SATS_0 xor pad`) with the token that opens the
+    /// release lock its endorsement signed ([`pqtlsn_sol_wire::release::lock`]); `payer` is
     /// anyone.
-    pub fn release(&self, payer: Address, req: Address, seat: Address, masked: &[u8; 32], sig: &[u8; 868]) -> Instruction {
-        let mut d = vec![0u8; ix::RELEASE_LEN];
-        let n = ix::release(&mut d, masked, sig).expect("buffer is RELEASE_LEN");
-        d.truncate(n);
-        self.ix(vec![rs(payer), w(req), w(seat)], d)
+    pub fn release(&self, payer: Address, req: Address, seat: Address, masked: &[u8; 32], token: &[u8; 32]) -> Instruction {
+        self.ix(vec![rs(payer), w(req), r(seat)], ix::release(masked, token).to_vec())
     }
 
     /// [`Ix::release`] and the first `Open` of the request whose account bytes are `d`, for one
     /// transaction: the program opens the sealed buffer from the secret the release reveals, so
     /// nothing waits for the release to be seen before the answer is read, and a response of up to
     /// [`open_budget_after_release`] bytes is concluded by the seat's one transaction. `Open` is
-    /// anyone's and adds nothing the seat vouches for: it reads the buffer the submitter sealed.
+    /// anyone's and adds nothing the seat vouches for: it reads the buffer the submitter committed.
     /// `None` if `d` is not a request with a buffer.
     #[must_use]
     pub fn release_and_open(
@@ -338,7 +300,7 @@ impl Ix {
         req: Address,
         seat: Address,
         masked: &[u8; 32],
-        sig: &[u8; 868],
+        token: &[u8; 32],
         d: &[u8],
     ) -> Option<[Instruction; 2]> {
         let buffer: Address = d.get(request::BUFFER..request::BUFFER + 32)?.try_into().ok()?;
@@ -346,10 +308,11 @@ impl Ix {
             return None;
         }
         let budget = open_budget_after_release(usize::from(*d.get(request::N_QUERIES)?));
-        Some([self.release(payer, req, seat, masked, sig), self.open(payer, req, buffer, budget)])
+        Some([self.release(payer, req, seat, masked, token), self.open(payer, req, buffer, budget)])
     }
 
-    /// The seat fee, when paid, goes to `owner_token`, a token account of the seat's owner; the
+    /// `seat` is the request's serving seat ([`request::SEAT`]; any account for a request never
+    /// committed). The seat fee, when paid, goes to `owner_token`, a token account of its owner; the
     /// builders' share of each fee paid to [`Ix::builder_token`]. For a request that stored another
     /// builders' account (funded under another build's wallet), [`Ix::settle_to`] with
     /// [`Ix::builder_token_of`].
@@ -443,7 +406,7 @@ pub fn v1_size(ixs: &[Instruction], payer: &Address) -> usize {
 /// The most template bytes the v1 transaction that creates a request can carry, given `ixs` (the
 /// `CreateRequest` with template bytes `template_len` long, and whatever goes with it): the
 /// transaction grows by a byte with each template byte, and is at most [`soltx::V1_MAX`] (review
-/// M2: with a one-byte name and URL and one query, 3,304 bytes). The program admits
+/// M2: with a one-byte name and URL and one query, 3,312 bytes). The program admits
 /// [`request::MAX_TEMPLATE`], which a program creating the request by CPI (10 KiB of instruction
 /// data) can pass; a client sending `CreateRequest` itself is bound by this.
 #[must_use]
@@ -456,7 +419,7 @@ mod tests {
     use super::*;
 
     /// Review M2: the room [`template_room`] reports is exact (a template of that length makes a
-    /// transaction of [`soltx::V1_MAX`] bytes, whatever template the instructions were built with): 3,304
+    /// transaction of [`soltx::V1_MAX`] bytes, whatever template the instructions were built with): 3,312
     /// bytes with a one-byte name and URL and one query, under the program's 4,096.
     #[test]
     fn the_template_room_of_a_request_is_exact() {
@@ -470,7 +433,6 @@ mod tests {
                 prover_fee: 0,
                 seat_fee: 0,
                 deadline_slot: 0,
-                claim_window: 0,
                 mode: 0,
                 shape: 0,
                 prover_pay: 0,
@@ -483,10 +445,10 @@ mod tests {
                 url: b"/",
                 query: &query,
             };
-            vec![ix.create_request(me, me, [2; 32], [3; 32], &c)]
+            vec![ix.create_request(me, me, [2; 32], &[[3; 32]], &c)]
         };
         let room = template_room(&ixs(0), &me, 0);
-        assert_eq!(room, 3_304);
+        assert_eq!(room, 3_312);
         assert_eq!(template_room(&ixs(request::MAX_TEMPLATE), &me, request::MAX_TEMPLATE), room);
         assert_eq!(v1_size(&ixs(room), &me), soltx::V1_MAX);
         assert!(v1_size(&ixs(room + 1), &me) > soltx::V1_MAX);

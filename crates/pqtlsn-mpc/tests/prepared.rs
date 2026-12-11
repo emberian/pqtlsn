@@ -50,8 +50,8 @@ impl DeferredProver for Stranger {
     fn response_admissible(&self, records: &[Vec<u8>]) -> bool {
         self.0.response_admissible(records)
     }
-    fn commit(&self, message: &[u8], records: &[Vec<u8>], pad: &[u8], salt: &[u8; 32]) -> pqtlsn_mpc::error::Result<()> {
-        self.0.commit(message, records, pad, salt)
+    fn commit(&self, message: &[u8], endorsement: &[u8], records: &[Vec<u8>], pad: &[u8], salt: &[u8; 32]) -> pqtlsn_mpc::error::Result<()> {
+        self.0.commit(message, endorsement, records, pad, salt)
     }
     fn verdicts(&self) -> &'static [Verdict] {
         self.0.verdicts()
@@ -221,10 +221,18 @@ fn a_prepared_session_serves_a_request_made_after_it(engine: Engine) {
             p.traffic.rounds
         );
     }
-    if engine == Engine::Asymmetric {
-        let received = |name: &str| report.phases.iter().find(|p| p.name == name).unwrap().traffic.received;
-        assert!(received("garble-request") > 100_000, "the request stage's tables crossed before the handshake");
-    }
+    // The stages' tables cross before the handshake: the prover garbles under the asymmetric
+    // engine (the seat receives them), the seat under the authenticated engine (it sends them).
+    let moved = |name: &str| {
+        let t = &report.phases.iter().find(|p| p.name == name).unwrap().traffic;
+        if engine == Engine::Asymmetric {
+            t.received
+        } else {
+            t.bytes
+        }
+    };
+    assert!(moved("garble-ahead") > 1_000_000, "the handshake and application stages' tables crossed before the handshake");
+    assert!(moved("garble-request") > 100_000, "the request stage's tables crossed before the handshake");
 }
 
 #[test]
@@ -250,7 +258,7 @@ impl DeferredProver for Withholding {
     fn response_admissible(&self, records: &[Vec<u8>]) -> bool {
         self.0.response_admissible(records)
     }
-    fn commit(&self, _: &[u8], _: &[Vec<u8>], _: &[u8], _: &[u8; 32]) -> pqtlsn_mpc::error::Result<()> {
+    fn commit(&self, _: &[u8], _: &[u8], _: &[Vec<u8>], _: &[u8], _: &[u8; 32]) -> pqtlsn_mpc::error::Result<()> {
         Ok(())
     }
     fn verdicts(&self) -> &'static [Verdict] {
@@ -294,6 +302,90 @@ fn a_seat_whose_application_refuses_says_why() {
     let seat_end = served.join().unwrap();
     assert_eq!(seat_end.err(), Some(MpcError::Refused("no commitment within the wait")), "the seat says why");
     assert_eq!(ledger.entry(&ACCT).unwrap(), pqtlsn_mpc::release::Entry::default(), "nothing committed, nothing released");
+}
+
+/// A seat whose application charges every deferred session to one key, `SUBMITTER`, whatever the
+/// prover's ML-DSA key: as a chain seat charges the request's submitter.
+struct Charging(LedgerSeat);
+
+const SUBMITTER: [u8; 32] = [0x5b; 32];
+
+impl pqtlsn_mpc::release::DeferredSeat for Charging {
+    fn admit(&self, a: &pqtlsn_mpc::release::Admission<'_>) -> Result<(Box<dyn pqtlsn_mpc::release::SeatHold>, Option<[u8; 32]>), Verdict> {
+        self.0.admit(a).map(|(hold, _)| (hold, Some(SUBMITTER)))
+    }
+    fn prepares_for(&self, k: &[u8; 32]) -> Option<bool> {
+        self.0.prepares_for(k)
+    }
+    fn verdicts(&self) -> &'static [Verdict] {
+        self.0.verdicts()
+    }
+}
+
+/// Study F11 and P5, over TCP: a deferred session is charged to the key the seat's application
+/// names. A session that lost its request to another session's commitment (the seat's application
+/// says [`pqtlsn_mpc::release::OTHER_COMMITMENT`]) is not that key's failure; a session the seat
+/// endorsed and whose prover never committed (the seat's wait ends) is, and at a budget of one
+/// failure the key's next hello is refused, from another ML-DSA key as well.
+#[test]
+fn a_deferred_session_is_charged_to_its_submitter_and_a_lost_race_is_not_its_failure() {
+    use pqtlsn_mpc::release::OTHER_COMMITMENT;
+    use pqtlsn_mpc::remote::{connect_prover_with, ProverBudget, ProverLedger};
+    let _g = serial();
+    const OTHER: [u8; 32] = [0xad; 32];
+    let ledger = Ledger::new(Duration::from_millis(500));
+    ledger.open(ACCT);
+    ledger.open(OTHER);
+    let budget = ProverBudget { sessions: 8, failures: 1, window: Duration::from_secs(60) };
+    let charged = Arc::new(ProverLedger::default());
+    let seat = SeatKey::Keccak256({
+        use pqtlsn_wire::Keccak;
+        pqtlsn_crypto::keccak::Keccak256.hash(&seat_link().public_key())
+    });
+    // One session for `context` by `key`, committing through `prover`: the prover's result and the
+    // seat's.
+    let run = |context: [u8; 32], key: mldsa::SigningKey, prover: Arc<dyn DeferredProver>| {
+        let (pki, policy) = test_pki();
+        let notary_policy = policy.clone();
+        let notary = NotaryConfig {
+            policy: Box::new(move |name| (name == common::HOST).then(|| notary_policy.clone())),
+            engines: vec![Engine::Asymmetric],
+            identity: Arc::new(seat_link()),
+            limits: NotaryLimits {
+                deferred: Some(Arc::new(Charging(LedgerSeat { ledger: ledger.clone(), provers: None }))),
+                per_prover: Some((budget, charged.clone())),
+                ..NotaryLimits::default()
+            },
+        };
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let served = std::thread::spawn(move || serve_notary(listener.accept().unwrap().0, &notary, |_| {}));
+        let mut cfg = config(Engine::Asymmetric, Release::Deferred);
+        cfg.context = context;
+        let r = connect_prover_with(cfg, policy, std::net::TcpStream::connect(addr).unwrap(), key, Some(prover), seat).and_then(|mut session| {
+            session.prepare()?;
+            run_against_test_server(&mut session, pki, ServerFault::None, REQUEST, &[bearer_range()]).0
+        });
+        (r.map(drop), served.join().unwrap().map(drop))
+    };
+    // The control: an honest session commits and the seat releases.
+    let (p, s) = run(ACCT, prover_key(), ledger.prover());
+    p.unwrap();
+    s.unwrap();
+    // A second session for the same context: the seat endorses its statement, the prover cannot
+    // commit over the first commitment, and the seat's application says another one won.
+    let (p, s) = run(ACCT, prover_key(), ledger.prover());
+    assert_eq!(p.err(), Some(MpcError::Refused("the context holds another commitment")));
+    assert_eq!(s.err(), Some(MpcError::Refused(OTHER_COMMITMENT)));
+    // Not a failure: the key still has its one failure, which a prover that never commits spends.
+    let (p, s) = run(OTHER, prover_key(), Arc::new(Withholding(ledger.prover())));
+    assert_eq!(p.err(), Some(MpcError::PeerAborted));
+    assert_eq!(s.err(), Some(MpcError::Refused("no commitment within the wait")), "endorsed, never committed");
+    assert_eq!(ledger.entry(&OTHER).unwrap(), pqtlsn_mpc::release::Entry::default());
+    // The failure is the submitter's: its next session is refused at the hello, under another
+    // ML-DSA key too.
+    let (p, _) = run(OTHER, mldsa::SigningKey::from_seed(&[0x31; 32]), ledger.prover());
+    assert_eq!(refusal(p), "too many of this prover's sessions at the notary ended without a release; refused until they leave the window");
 }
 
 /// Every party in one process: a prepared session bound to one template encrypts no other, and

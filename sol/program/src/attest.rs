@@ -21,6 +21,7 @@ use pqtlsn_attest::{binding, precompile, P256};
 use pqtlsn_sbf_crypto::hkdf::Sha256 as _;
 use pqtlsn_sol_wire::account::seat as st;
 use pqtlsn_sol_wire::attest::{self as wa, attestation as at};
+#[cfg(feature = "attest-test-root")]
 use pqtlsn_sol_wire::base58_32;
 
 /// The root every DCAP chain must end at, and its hash, which every attestation records
@@ -382,16 +383,18 @@ fn register_tdx(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult 
         let s = held(seat, id, st::LEN, &st::MAGIC)?;
         let by_owner = s[st::OWNER..st::OWNER + 32] == *owner.address().as_array();
         super::seat_live(&s, slot)?;
-        // A seat is taken for the first time only if it never rotated and never released: its key
-        // is then the one it was created with, and no release of it is older than its record. With
-        // no rotation afterwards (`RotateSeatRoot`) and no release while unregistered (`Release`),
-        // a record's existence says that every release of its seat is the recorded key's, landed
-        // while a registration counted (`pqtlsn_sol_wire::attest::attested_answer`). Otherwise a
-        // seat could land releases under a key of its owner's, rotate to a TD's key and register
-        // that TD's quote, which binds the key and the link key but not the seat.
+        // A seat is taken for the first time only if it never rotated and no `Commit` took an
+        // endorsement of it (no leaf marked): its key is then the one it was created with, and no
+        // commitment it endorsed is older than its record. With no rotation afterwards
+        // (`RotateSeatRoot`) and no `Commit` or release while unregistered (`Commit`, `Release`),
+        // a record's existence says that every endorsement a `Commit` took of its seat, and so
+        // every answer it released, is the recorded key's, taken while a registration counted
+        // (`pqtlsn_sol_wire::attest::attested_answer`). Otherwise a seat could have commitments
+        // taken under a key of its owner's, rotate to a TD's key and register that TD's quote,
+        // which binds the key and the link key but not the seat.
         let first = rd_u32(&s, st::ATTESTED_UNTIL)? == 0;
         if first && (rd_u32(&s, st::EPOCH)? != 0 || s[st::LEAVES..st::BUMP].iter().any(|&b| b != 0)) {
-            return Err(refused(pqtlsn_attest::Error::Mismatch("a seat that rotated or released is not attested afterwards")));
+            return Err(refused(pqtlsn_attest::Error::Mismatch("a seat that rotated or endorsed a commitment is not attested afterwards")));
         }
         let g: [u8; 32] = s[st::GENESIS..st::GENESIS + 32].try_into().map_err(|_| STATE)?;
         let p: [u8; 40] = s[st::PK_SEED..st::PK_SEED + 40].try_into().map_err(|_| STATE)?;
@@ -507,7 +510,8 @@ fn register_tdx(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult 
         wr(&mut s, at::ADVISORIES + 2 * i, &id.to_le_bytes())?;
     }
     wr(&mut s, at::ENDPOINT, p.endpoint)?;
-    // The seat releases until then, and from its first registration never rotates.
+    // The seat is committed with and releases until then, and from its first registration never
+    // rotates.
     wr(&mut seat.try_borrow_mut()?, st::ATTESTED_UNTIL, &attested_until.to_le_bytes())?;
     chain::log_data(&[&b"attested"[..], &seat_addr, &r.measurement, &[r.status]]);
     Ok(())

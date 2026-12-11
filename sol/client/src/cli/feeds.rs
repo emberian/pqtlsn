@@ -225,7 +225,9 @@ pub struct TallyCreate {
 /// Which server keys a reading may be under.
 #[derive(clap::Args, Clone)]
 pub struct KeyPins {
-    /// The SHA-256 of a server key's SubjectPublicKeyInfo (hex; repeat).
+    /// The SHA-256 of a server key's SubjectPublicKeyInfo (hex; repeat). This or --name-only is
+    /// required: a reading under a key you did not pin does not count. A Latest's key is what
+    /// `pqtlsn-sol show <latest>` prints as `spki-sha256`; the server's now, `pqtlsn probe <url>`.
     #[arg(long, required_unless_present = "name_only", conflicts_with = "name_only")]
     pub spki: Vec<String>,
     /// Any key a certificate for the topic's name carries.
@@ -739,7 +741,13 @@ impl<'a> Feeds<'a> {
             out.set("date_unix", m.date_unix);
             out.set("count", m.count);
         } else {
-            let g = agree(&HostPda, &pins, &accounts, now).map_err(|r| format!("refused: {}", refusal(r)))?;
+            let g = agree(&HostPda, &pins, &accounts, now).map_err(|r| match (r, pqtlsn_feeds_read::read::fresh_count(&HostPda, &pins, &accounts, now)) {
+                // Enough fresh readings, but no value has --k of them: they disagree.
+                (Refusal::TooFew, Ok(n)) if n >= usize::from(pins.k) => {
+                    format!("refused: {n} fresh readings under your pins, but no value has --k {} of them (they disagree: --median reads a moving value)", pins.k)
+                }
+                _ => format!("refused: {}", refusal(r)),
+            })?;
             let v = String::from_utf8_lossy(g.value).into_owned();
             out.line(format!("{v}  ({} in agreement, the oldest dated {})", readings(g.count), iso_date(g.date_unix)));
             out.set("value", v);
@@ -885,14 +893,16 @@ impl Keeper for FeedKeeper<'_, '_> {
 
     fn work(&mut self, (): (), out: &Out) -> Res<Value> {
         let ctx = self.feeds.ctx;
+        let request = pqtlsn_cli::notarize::Request::get(&self.url)?;
+        let check = answer::keeper_check(ctx, &request, out)?;
         let q = Question {
-            request: pqtlsn_cli::notarize::Request::get(&self.url)?,
+            request,
             query: self.t.query.to_vec(),
-            seat: self.seat,
+            seats: vec![self.seat],
             pool: None,
             seat_fee: None,
             deadline_slots: None,
-            check: pqtlsn_sol_wire::policy::Check::Off,
+            check: Some(check),
             spki_sha256: self.spki,
             template: Some(self.t.template_digest()),
         };

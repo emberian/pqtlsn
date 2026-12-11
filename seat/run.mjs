@@ -8,7 +8,11 @@
 //                     [--direct local|bb2|persvati] [--transport webtransport|wss]
 //                     [--tcp-via bb2] [--no-coi]
 //                     [--relay bb2 [--prover-host local|bb2|persvati] --prover-key <seed file on that host>]
-//                     [--device "<Playwright device>"]
+//                     [--device "<Playwright device>"] [--disclose]
+//
+// --disclose: the prover puts the released server secret in the receipt (`notarize --disclose`), and
+// the run records the response's body (`pqtlsn verify --body`), so a run that the server
+// answered and one it closed are told apart.
 //
 // --device emulates a phone's viewport, user agent and touch (not its CPU, memory or network).
 // The page's visibilityState is recorded once a second. Headless Chromium never hides a page
@@ -49,6 +53,7 @@ const mode = opt("--mode", "jspi");
 const engine = opt("--engine", "asymmetric");
 const url = opt("--url", "https://www.google.com/");
 const group = opt("--group", "pure");
+const disclose = argv.includes("--disclose") ? ["--disclose"] : [];
 const out = opt("--out", join(here, "target", "runs", `${browserName}-${mode}-${engine}-${Date.now()}`));
 const pqtlsn = opt("--pqtlsn", join(here, "..", "target", "release", "pqtlsn"));
 const httpPort = +opt("--http", "47951"), proverPort = +opt("--prover-port", "47950");
@@ -193,7 +198,7 @@ function remoteStop(h, rdir) {
 async function directProver(receipt) {
   const h = PROVERS[direct];
   if (!h) throw new Error(`--direct ${direct}: one of ${Object.keys(PROVERS).join(", ")}`);
-  const common = ["notarize", url, "--engine", engine, "--group", group, "--notary-webtransport", h.bind, ...(h.public ? ["--notary-webtransport-public", h.public] : [])];
+  const common = ["notarize", url, "--engine", engine, "--group", group, ...disclose, "--notary-webtransport", h.bind, ...(h.public ? ["--notary-webtransport-public", h.public] : [])];
   let p;
   if (h.ssh) {
     const rdir = `${h.dir}/${out.split("/").pop()}`;
@@ -235,7 +240,7 @@ async function relayProver(relay, keys, receipt) {
   const key = opt("--prover-key", null);
   if (!h) throw new Error(`--prover-host ${hostName}: one of ${Object.keys(PROVERS).join(", ")}`);
   if (!key) throw new Error("--relay needs --prover-key (a seed file on the prover host that the relay lists)");
-  const args = ["notarize", url, "--engine", engine, "--group", group, "--notary-relay", relay.at, "--notary-relay-registration", "relay.hex",
+  const args = ["notarize", url, "--engine", engine, "--group", group, ...disclose, "--notary-relay", relay.at, "--notary-relay-registration", "relay.hex",
     "--notary-relay-pairing", "relay.pairing", "--pin", keys.mldsa87_sha3, "--prover-key", key];
   let p;
   if (h.ssh) {
@@ -304,7 +309,7 @@ try {
     result.transport = `tcp-over-ssh:${via}`;
   } else if (!direct) {
     t = Date.now();
-    prover = start("/usr/bin/time", ["-l", pqtlsn, "notarize", url, "--engine", engine, "--group", group, "--notary", `127.0.0.1:${proverPort}`, "-o", receipt], "prover");
+    prover = start("/usr/bin/time", ["-l", pqtlsn, "notarize", url, "--engine", engine, "--group", group, ...disclose, "--notary", `127.0.0.1:${proverPort}`, "-o", receipt], "prover");
   }
   const code = await prover.done;
   if (code === 0 && prover.fetch) await prover.fetch();
@@ -320,6 +325,11 @@ try {
     const v = start(pqtlsn, ["verify", receipt, "--pin", keys.mldsa87_sha3], "verify");
     result.verify_exit = await v.done;
     result.verify_log = v.lines.join("");
+    if (disclose.length) {
+      const b = start(pqtlsn, ["verify", receipt, "--pin", keys.mldsa87_sha3, "--body", "-"], "body");
+      result.body_exit = await b.done;
+      result.response_body = b.lines.join("").slice(0, 2000);
+    }
   }
 } catch (e) {
   result.error = String(e && e.stack || e);

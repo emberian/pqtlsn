@@ -165,17 +165,66 @@ async function transportStats(stream) {
   }
 }
 
-/**
- * Start the seat: the worker with the checked wasm, which makes its keys at once. Resolves to
- * {mode, keys, serve({args, onEvent, onRelease}) -> report}. `keys` holds the public halves (the
- * ML-DSA-87 key's SHA3-256, the Jorts public key). `serve` runs one session on the transport the
- * query names; `onRelease(request, data)` gets a deferred-release seat's signed Release instruction.
- */
-async function makeSeat({ onEvent }) {
+/** How the worker blocks: JSPI where the browser has it, else a SharedArrayBuffer (sab). */
+function blockingMode() {
   const jspi = typeof WebAssembly.Suspending === "function" && typeof WebAssembly.promising === "function";
   const mode = q.get("mode") || (jspi ? "jspi" : "sab");
   if (mode === "jspi" && !jspi) throw new Error("this browser has no JSPI; use mode=sab");
   if (mode === "sab" && !self.crossOriginIsolated) throw new Error("mode=sab needs a cross-origin-isolated page (COOP/COEP)");
+  return mode;
+}
+
+/**
+ * Release what the seats of earlier tabs endorsed: every `releases-*.journal` in this page's
+ * origin-private file system that no open tab holds (worker.js writes them, one per seat, before
+ * each endorsement is signed), each handed to a worker of its own (wasm `seat_recover`), which
+ * waits for the commitments still due and hands `onRelease(request, data)` the releases they owe.
+ * A journal with nothing left to owe is deleted (its masked secrets open committed responses).
+ * `args` are the chain arguments (rpc=, program=, genesis=). Resolves to one report per journal.
+ */
+async function recoverJournals({ args, onEvent, onRelease, except }) {
+  if (!navigator.storage || !navigator.storage.getDirectory) return [];
+  const dir = await navigator.storage.getDirectory();
+  const reports = [];
+  const pending = [];
+  for await (const [name, handle] of dir.entries()) {
+    if (handle.kind !== "file" || !/^releases-[0-9a-f]{32}\.journal$/.test(name) || name === except) continue;
+    let text;
+    // A journal an open tab's worker holds is that tab's to release.
+    try { text = await (await handle.getFile()).text(); } catch (e) { reports.push({ journal: name, ok: false, error: `held: ${e.message || e}` }); continue; }
+    pending.push((async () => {
+      const mode = blockingMode();
+      const wasm = await fetchChecked("pqtlsn_seat.wasm");
+      const worker = new Worker(blobUrl(await fetchChecked("worker.js")));
+      const report = await new Promise((res, rej) => {
+        worker.onmessage = (e) => {
+          const m = e.data;
+          if (m.type === "event") onEvent(m.event);
+          else if (m.type === "release") onRelease(m.request, m.data);
+          else if (m.type === "recovered") res(m.report);
+          else if (m.type === "error") rej(new Error(m.error));
+        };
+        worker.postMessage({ type: "init", mode, wasm }, [wasm]);
+        worker.postMessage({ type: "recover", args, journal: text });
+      }).finally(() => worker.terminate());
+      if (report.ok && report.done) await dir.removeEntry(name);
+      reports.push({ journal: name, ...report });
+    })().catch((e) => reports.push({ journal: name, ok: false, error: String(e.message || e) })));
+  }
+  await Promise.all(pending);
+  return reports;
+}
+
+/**
+ * Start the seat: the worker with the checked wasm, which makes its keys at once. Resolves to
+ * {mode, keys, serve({args, onEvent, onRelease, journal}) -> report}. `keys` holds the public
+ * halves (the ML-DSA-87 key's SHA3-256, the Jorts public key). `serve` runs one session on the
+ * transport the query names; `onRelease(request, data)` gets a deferred-release seat's signed
+ * Release instruction; `journal` (the seat account's address, hex) names the seat whose release
+ * journal the worker keeps, which a chain-ordered session needs.
+ */
+async function makeSeat({ onEvent }) {
+  const mode = blockingMode();
   const wasm = await fetchChecked("pqtlsn_seat.wasm");
   window.seatEvents.push({ event: "wasm", sha256: manifest.files["pqtlsn_seat.wasm"], bytes: wasm.byteLength, mode, user_agent: navigator.userAgent });
   const worker = new Worker(blobUrl(await fetchChecked("worker.js")));
@@ -200,7 +249,7 @@ async function makeSeat({ onEvent }) {
 
   // `direct`: the prover's registration (hex); default the fragment's direct=, else the bridge.
   // `relay`: the session id and ticket (hex) when `direct` names a relay; default the fragment's.
-  async function serve({ args, onEvent: ev, onRelease, direct = directParam, relay = relayParam }) {
+  async function serve({ args, onEvent: ev, onRelease, journal, direct = directParam, relay = relayParam }) {
     handlers.onEvent = ev || onEvent;
     handlers.onRelease = onRelease || null;
     $("config").textContent = `mode ${mode}, ${direct ? "the prover's registration" : "link " + defaultLink()}${args ? ", " + args.replace(/\n/g, ", ") : ""}`;
@@ -225,7 +274,7 @@ async function makeSeat({ onEvent }) {
     // a relay, WebTransport, or a WebSocket (wss, or the worker's own socket to the link).
     const carried = relay ? "relay" : pageOwns && handlers.stream.transport === "webtransport" ? "webtransport" : "wss";
     args = [args, `transport=${carried}`].filter(Boolean).join("\n");
-    worker.postMessage({ type: "serve", link: pageOwns ? null : defaultLink(), args, sab: r && r.sab });
+    worker.postMessage({ type: "serve", link: pageOwns ? null : defaultLink(), args, sab: r && r.sab, journal });
     const stream = handlers.stream;
     if (stream) {
       const feed = r ? r.feed : (b) => worker.postMessage({ type: "bytes", bytes: b }, [b.buffer]);
@@ -243,6 +292,7 @@ async function makeSeat({ onEvent }) {
   return { mode, keys: await keys, serve, createSeatData };
 }
 window.seatMake = makeSeat;
+window.seatRecover = recoverJournals;
 
 
 function showEvent(ev) {
@@ -261,7 +311,7 @@ async function main() {
   // registration (#direct=) or a bridge (link=), at once.
   if (q.get("chain") === "1" || (!directParam && !q.has("link"))) {
     const chain = await load("chain.js");
-    return chain.start({ makeSeat, showEvent, status, finish, load, q, direct: directParam, $ });
+    return chain.start({ makeSeat, recoverJournals, showEvent, status, finish, load, q, direct: directParam, $ });
   }
   const args = [...q.getAll("server").map((s) => `server=${s}`), ...q.getAll("engine").map((e) => `engine=${e}`)].join("\n");
   status("starting");

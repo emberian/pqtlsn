@@ -4,7 +4,7 @@
 //! shares to the prover ([`crate::quorum`]); nothing here is used. Under deferred release
 //! ([`pqtlsn_wire::table::Release::Deferred`], the statement's kind 2) an application fixes the
 //! response commitment somewhere the seat can read it, and the seat releases its share there
-//! instead: the notary knows that only as three hooks, which this module names. A seat holds a [`DeferredSeat`] (one per seat process:
+//! instead: the notary knows that only as the hooks this module names. A seat holds a [`DeferredSeat`] (one per seat process:
 //! [`crate::remote::NotaryLimits::deferred`], or [`crate::session::SessionParty::set_deferred_seat`]
 //! in process); the prover holds a [`DeferredProver`]. A deferred session without the one its
 //! side needs is refused before any work.
@@ -15,6 +15,14 @@
 //! ([`crate::quorum::signed_part`]) is the statement itself. The statement binds the application
 //! only through [`Config::context`], 32 bytes the session signs and never interprets: an
 //! application that needs more of itself in the signature hashes it into the context.
+//!
+//! The release order under deferred release, between the prover and its one seat: the prover sends
+//! the statement message; the seat, if it computed the same statement itself, sends its
+//! endorsement ([`SeatHold::endorse`]); the prover fixes the commitment with that endorsement
+//! ([`DeferredProver::commit`]) and (asymmetric engine) proves its garbling; the seat waits for the
+//! commitment ([`SeatHold::committed`]), opens its inputs, verifies the proof and releases
+//! ([`SeatHold::release`]). A seat that does not accept the statement sends no endorsement: it ends
+//! the session with its reason.
 //!
 //! [`Ledger`] is an application that fixes commitments and holds releases in memory: the seam's
 //! reference behaviour, which the session tests run against.
@@ -39,6 +47,14 @@ pub const NOT_SERVED: Verdict =
 
 /// The largest admission block a prover sends ([`DeferredProver::admission`]).
 pub const MAX_ADMISSION: usize = 256;
+
+/// The largest endorsement a seat sends ([`SeatHold::endorse`]).
+pub const MAX_ENDORSEMENT: usize = 1024;
+
+/// The reason [`SeatHold::committed`] refuses with (as [`MpcError::Refused`]) when the request was
+/// committed by another session than this one: the prover lost the first-valid-commit race, which
+/// a seat does not count as a failure of the key the session is charged to.
+pub const OTHER_COMMITMENT: &str = "another commitment won the request";
 
 /// What a seat is shown before it works for a deferred session.
 #[derive(Clone, Copy, Debug)]
@@ -76,9 +92,18 @@ pub trait SeatHold: Send {
     /// Whether these response records could be committed at all (asked before the response check
     /// works on them).
     fn response_admissible(&self, records: &[Vec<u8>]) -> bool;
-    /// `message` is the statement message this seat computed itself and was asked to sign.
-    /// Returns once the commitment to the response for exactly this statement is fixed where the
-    /// application fixes it. Until it returns the seat opens no input and signs nothing.
+    /// What this seat gives the prover to fix its commitment to `records` for the statement message
+    /// `message`, which the seat computed itself and accepts (at most [`MAX_ENDORSEMENT`] bytes;
+    /// empty where the application needs nothing). `records` are the response records the prover
+    /// will commit, as the seat holds them (under the response check, the prefix the commit rule
+    /// admits of the records it checked); `masked` is this seat's `SATS_0 xor pad`, for an
+    /// application that keeps what it needs to release after a restart (it is not released here).
+    /// Called once per session, before [`Self::committed`].
+    fn endorse(&mut self, message: &[u8], records: &[Vec<u8>], masked: &[u8]) -> Result<Vec<u8>>;
+    /// `message` is the statement message this seat endorsed. Returns once the commitment to the
+    /// response for exactly this statement is fixed where the application fixes it; refuses with
+    /// [`OTHER_COMMITMENT`] if another session's commitment took the application's place for it.
+    /// Until it returns the seat opens no input and signs nothing.
     fn committed(&mut self, message: &[u8]) -> Result<()>;
     /// Release `masked` (`SATS_0 xor pad`, this seat's whole share) for the commitment
     /// [`Self::committed`] saw, for the statement message `message`. Returns once the application
@@ -98,8 +123,9 @@ pub trait DeferredProver: Send + Sync {
     fn response_admissible(&self, records: &[Vec<u8>]) -> bool;
     /// Fix the commitment to `records` for the statement message `message` and open the pad to
     /// it (`pad`, `salt` open the statement's pad commitment, [`crate::quorum::pad_commitment`]);
-    /// return once the seat can see it.
-    fn commit(&self, message: &[u8], records: &[Vec<u8>], pad: &[u8], salt: &[u8; 32]) -> Result<()>;
+    /// return once the seat can see it. `endorsement` is what the seat's [`SeatHold::endorse`]
+    /// returned for `message`: the session calls this only with it.
+    fn commit(&self, message: &[u8], endorsement: &[u8], records: &[Vec<u8>], pad: &[u8], salt: &[u8; 32]) -> Result<()>;
     /// The verdicts of the seats this prover's application admits at (as
     /// [`DeferredSeat::verdicts`]), for its report of a refusal.
     fn verdicts(&self) -> &'static [Verdict];
@@ -112,13 +138,17 @@ impl std::fmt::Debug for dyn DeferredSeat {
 }
 
 /// An application that fixes commitments and holds releases in memory, per context: a context is
-/// served once it is opened ([`Ledger::open`]); the prover commits once per context
-/// ([`LedgerProver`]); the seat waits for the commitment of exactly its statement and releases
-/// once, for that statement ([`LedgerSeat`]). The admission block is a digest of the context and
-/// the session id ([`Ledger::admission`]), which the seat recomputes.
-#[derive(Debug, Default)]
+/// served once it is opened ([`Ledger::open`]); the prover commits once per context, and only a
+/// statement the seat endorsed ([`LedgerProver`]); the seat endorses the statement it computed,
+/// waits for the commitment of exactly that statement and releases once, for it ([`LedgerSeat`]).
+/// The admission block is a digest of the context and the session id ([`Ledger::admission`]),
+/// which the seat recomputes. An endorsement is a MAC of the context and the statement digest under
+/// a key the ledger and its seat share and the prover never sees ([`Ledger::endorsement`]), as a
+/// chain verifies the seat's signature at its commit.
+#[derive(Debug)]
 pub struct Ledger {
     state: Mutex<HashMap<[u8; 32], Entry>>,
+    key: [u8; 32],
     /// How long a seat waits for a commitment ([`SeatHold::wait`]).
     pub wait: Duration,
 }
@@ -147,7 +177,13 @@ fn statement_digest(message: &[u8]) -> Result<[u8; 32]> {
 impl Ledger {
     #[must_use]
     pub fn new(wait: Duration) -> Arc<Self> {
-        Arc::new(Self { state: Mutex::default(), wait })
+        Arc::new(Self { state: Mutex::default(), key: pqtlsn_crypto::rng::os_seed(), wait })
+    }
+
+    /// The endorsement of the statement with digest `digest` for `context`, committing the records
+    /// whose commitment is `resp` ([`crate::quorum::deferred_response_commitment`]).
+    fn endorsement(&self, context: &[u8; 32], digest: &[u8; 32], resp: &[u8; 32]) -> [u8; 32] {
+        sha3_256(&[&b"pqtlsn/ledger-endorsement"[..], &self.key, context, digest, resp].concat())
     }
 
     /// Serve sessions for `context`.
@@ -200,7 +236,7 @@ impl DeferredSeat for LedgerSeat {
         if self.provers.as_ref().is_some_and(|p| !p.contains(a.prover_key)) {
             return Err(LEDGER_VERDICTS[2]);
         }
-        Ok((Box::new(LedgerHold { ledger: self.ledger.clone(), context, committed: None, released: false }), None))
+        Ok((Box::new(LedgerHold { ledger: self.ledger.clone(), context, endorsed: None, committed: None, released: false }), None))
     }
 
     fn prepares_for(&self, prover_key: &[u8; 32]) -> Option<bool> {
@@ -216,6 +252,7 @@ impl DeferredSeat for LedgerSeat {
 struct LedgerHold {
     ledger: Arc<Ledger>,
     context: [u8; 32],
+    endorsed: Option<[u8; 32]>,
     committed: Option<[u8; 32]>,
     released: bool,
 }
@@ -229,8 +266,21 @@ impl SeatHold for LedgerHold {
         !records.is_empty()
     }
 
+    fn endorse(&mut self, message: &[u8], records: &[Vec<u8>], _masked: &[u8]) -> Result<Vec<u8>> {
+        let digest = statement_digest(message)?;
+        if self.endorsed.is_some_and(|d| d != digest) {
+            return Err(MpcError::Protocol("a seat endorses one statement per session"));
+        }
+        let resp = crate::quorum::deferred_response_commitment(records).ok_or(MpcError::Malformed("a response the ledger would not commit"))?;
+        self.endorsed = Some(digest);
+        Ok(self.ledger.endorsement(&self.context, &digest, &resp).to_vec())
+    }
+
     fn committed(&mut self, message: &[u8]) -> Result<()> {
         let digest = statement_digest(message)?;
+        if self.endorsed != Some(digest) {
+            return Err(MpcError::Protocol("the seat waits only for the statement it endorsed"));
+        }
         let start = pqtlsn_crypto::platform::Instant::now();
         loop {
             let entry = self.ledger.entry(&self.context).ok_or(MpcError::Refused("the ledger no longer serves the context"))?;
@@ -239,7 +289,7 @@ impl SeatHold for LedgerHold {
                     self.committed = Some(d);
                     return Ok(());
                 }
-                Some(_) => return Err(MpcError::Refused("another statement was committed for the context")),
+                Some(_) => return Err(MpcError::Refused(OTHER_COMMITMENT)),
                 None if start.elapsed() >= self.ledger.wait => return Err(MpcError::Refused("no commitment within the wait")),
                 None => pqtlsn_crypto::platform::sleep(Duration::from_millis(1)),
             }
@@ -284,12 +334,16 @@ impl DeferredProver for LedgerProver {
         !records.is_empty()
     }
 
-    fn commit(&self, message: &[u8], records: &[Vec<u8>], pad: &[u8], salt: &[u8; 32]) -> Result<()> {
+    fn commit(&self, message: &[u8], endorsement: &[u8], records: &[Vec<u8>], pad: &[u8], salt: &[u8; 32]) -> Result<()> {
         let m = crate::quorum::SignedMessage::parse(message)?;
         if m.statement.pad_commit() != Some(crate::quorum::pad_commitment(pad, salt)) {
             return Err(MpcError::Refused("the pad does not open the statement's pad commitment"));
         }
         let digest = statement_digest(message)?;
+        let resp = crate::quorum::deferred_response_commitment(records).ok_or(MpcError::Malformed("a response the ledger would not commit"))?;
+        if !pqtlsn_crypto::ct::ct_eq(endorsement, &self.0.endorsement(&m.statement.context, &digest, &resp)) {
+            return Err(MpcError::Refused("the statement is not endorsed by the seat"));
+        }
         let mut state = self.0.state.lock().expect("ledger");
         let entry = state.get_mut(&m.statement.context).ok_or(MpcError::Refused("the ledger serves no session for this context"))?;
         match &entry.commitment {

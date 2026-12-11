@@ -1,7 +1,9 @@
 use super::*;
 use pqtlsn_crypto::hex;
 use pqtlsn_crypto::keccak::Keccak256;
+use pqtlsn_sol_wire::accept::{Accept, Floors};
 use pqtlsn_sol_wire::account::request as rq;
+use pqtlsn_sol_wire::attest::{attestation as at, INTEL_ROOT, MEASUREMENT_VERSION, PLATFORM_TDX};
 
 const HOST: &[u8] = b"crates.io";
 const SRC: u8 = SOURCE_CRATES_IO;
@@ -79,6 +81,30 @@ fn checksums_parse_strictly() {
 const SEAT: [u8; 32] = [7; 32];
 const SPKI: [u8; 32] = [9; 32];
 const NOW: u64 = 1_796_930_728;
+/// The prover of every request here.
+const PROVER: [u8; 32] = [0x44; 32];
+/// The measurement the attested seats here run.
+const MEASURED: [u8; 32] = [0x6d; 32];
+
+/// What the terms of these tests accept: [`SEAT`] by address, [`MEASURED`] at evaluation 17 or
+/// later, `provers`.
+fn accept(provers: &[u8]) -> Accept<'_> {
+    Accept { seats: &SEAT, measurements: &MEASURED, floors: Floors { max_status: 0, min_tcb_eval: 17, min_tcb_date: 0 }, provers }
+}
+
+/// The base program's attestation record of `seat`, under Intel's root, running `measurement`
+/// appraised at evaluation `eval`.
+fn record(seat: &[u8; 32], measurement: &[u8; 32], eval: u32) -> Vec<u8> {
+    let mut a = vec![0u8; at::LEN];
+    a[..8].copy_from_slice(&at::MAGIC);
+    a[at::SEAT..at::SEAT + 32].copy_from_slice(seat);
+    a[at::PLATFORM] = PLATFORM_TDX;
+    a[at::MEASUREMENT_VERSION] = MEASUREMENT_VERSION;
+    a[at::MEASUREMENT..at::MEASUREMENT + 32].copy_from_slice(measurement);
+    a[at::ROOT..at::ROOT + 32].copy_from_slice(&INTEL_ROOT);
+    a[at::TCB_EVAL..at::TCB_EVAL + 4].copy_from_slice(&eval.to_le_bytes());
+    a
+}
 
 fn sid() -> [u8; 32] {
     pqtlsn_wire::digest::server_id(&Keccak256, HOST, &SPKI).unwrap()
@@ -94,6 +120,7 @@ fn fulfilled(krate: &[u8], num: &[u8], sum: &[u8], created: &[u8], yanked: &[u8]
     d[rq::STATE] = rq::FULFILLED;
     d[rq::N_QUERIES] = N_QUERIES as u8;
     d[rq::SEAT..rq::SEAT + 32].copy_from_slice(&SEAT);
+    d[rq::SUBMITTER..rq::SUBMITTER + 32].copy_from_slice(&PROVER);
     d[rq::SERVER_ID..rq::SERVER_ID + 32].copy_from_slice(&sid());
     d[rq::TEMPLATE..rq::TEMPLATE + 32].copy_from_slice(&template_digest(&Keccak256, SRC, HOST, b"serde", b"1.0.215").unwrap());
     d[rq::RESULT_DATE..rq::RESULT_DATE + 8].copy_from_slice(&date.to_le_bytes());
@@ -116,10 +143,15 @@ fn fulfilled(krate: &[u8], num: &[u8], sum: &[u8], created: &[u8], yanked: &[u8]
 }
 
 fn read(d: &[u8], max_age: Option<u64>) -> Result<Reading, u32> {
-    let (ids, seats) = ([sid()], [SEAT]);
+    read_as(d, None, &[], max_age)
+}
+
+/// [`read`] with the seat's record and a prover list.
+fn read_as(d: &[u8], rec: Option<&[u8]>, provers: &[u8], max_age: Option<u64>) -> Result<Reading, u32> {
+    let ids = [sid()];
     let template = template_digest(&Keccak256, SRC, HOST, b"serde", b"1.0.215").unwrap();
-    let t = Terms { source: SRC, server_ids: &ids, seats: &seats, template, krate: b"serde", version: b"1.0.215" };
-    reading_of(d, [1; 32], &t, NOW, max_age)
+    let t = Terms { source: SRC, server_ids: &ids, accept: accept(provers), root: INTEL_ROOT, template, krate: b"serde", version: b"1.0.215" };
+    reading_of(d, [1; 32], &t, rec, NOW, max_age)
 }
 
 fn good() -> Vec<u8> {
@@ -129,10 +161,36 @@ fn good() -> Vec<u8> {
 #[test]
 fn a_reading_carries_the_values() {
     let r = read(&good(), Some(3600)).unwrap();
-    assert_eq!((r.date, r.yanked, r.seat, r.slot), (NOW - 5, false, SEAT, 42));
+    assert_eq!((r.date, r.yanked, r.seat, r.slot, r.submitter, r.appraisal), (NOW - 5, false, SEAT, 42, PROVER, None));
     assert_eq!(r.checksum, parse_sha256(SUM_A).unwrap());
     assert_eq!(r.created, parse_rfc3339(CREATED).unwrap());
     assert_eq!(Reading::from_bytes(&r.to_bytes()), Some(r));
+}
+
+/// A seat nobody listed is accepted by its record's measurement, kept with the reading; an
+/// unlisted measurement, an appraisal below the floors, a record of another seat or a request not
+/// released are not. A listed prover list refuses every other submitter.
+#[test]
+fn an_attested_seat_is_accepted_by_its_measurement_and_a_prover_list_by_the_submitter() {
+    let newcomer = [0x21; 32];
+    let mut d = good();
+    d[rq::SEAT..rq::SEAT + 32].copy_from_slice(&newcomer);
+    d[rq::STATE] = rq::FULFILLED;
+    assert_eq!(read(&d, None), Err(refuse::SEAT), "neither listed nor attested");
+    let rec = record(&newcomer, &MEASURED, 17);
+    let r = read_as(&d, Some(&rec), &[], None).unwrap();
+    assert_eq!((r.seat, r.appraisal.map(|a| (a.measurement, a.tcb_eval))), (newcomer, Some((MEASURED, 17))));
+    assert_eq!(Reading::from_bytes(&r.to_bytes()), Some(r), "the appraisal is kept");
+    assert_eq!(read_as(&d, Some(&record(&newcomer, &[0x6e; 32], 17)), &[], None), Err(refuse::MEASUREMENT));
+    assert_eq!(read_as(&d, Some(&record(&newcomer, &MEASURED, 16)), &[], None), Err(refuse::FLOOR));
+    assert_eq!(read_as(&d, Some(&record(&[0x22; 32], &MEASURED, 17)), &[], None), Err(refuse::SEAT), "another seat's record");
+    // A listed seat with a record: accepted by address, its appraisal kept all the same.
+    let listed = read_as(&good(), Some(&record(&SEAT, &[0x6e; 32], 1)), &[], None).unwrap();
+    assert_eq!(listed.appraisal.map(|a| a.measurement), Some([0x6e; 32]));
+    // Provers: the submitter must be listed.
+    assert!(read_as(&d, Some(&rec), &PROVER, None).is_ok());
+    assert_eq!(read_as(&d, Some(&rec), &[0x45; 32], None), Err(refuse::PROVER));
+    assert_eq!(read_as(&good(), None, &[0x45; 32], None), Err(refuse::PROVER), "a listed seat too");
 }
 
 #[test]
@@ -172,10 +230,12 @@ fn rd(created: u64, date: u64, sum: u8) -> Reading {
         seat: SEAT,
         server_id: sid(),
         checksum: [sum; 32],
+        submitter: PROVER,
         created,
         date,
         slot: date / 2,
         yanked: false,
+        appraisal: None,
     }
 }
 
@@ -258,6 +318,7 @@ fn osv_account(id: Option<&[u8]>, date: u64) -> Vec<u8> {
     d[rq::N_QUERIES] = 1;
     d[rq::REQUESTER..rq::REQUESTER + 32].copy_from_slice(&[9; 32]);
     d[rq::SEAT..rq::SEAT + 32].copy_from_slice(&SEAT);
+    d[rq::SUBMITTER..rq::SUBMITTER + 32].copy_from_slice(&PROVER);
     d[rq::SERVER_ID..rq::SERVER_ID + 32].copy_from_slice(&osv_sid());
     d[rq::TEMPLATE..rq::TEMPLATE + 32].copy_from_slice(&template_digest(&Keccak256, SOURCE_OSV, OSV, b"time", b"0.3.36").unwrap());
     d[rq::RESULT_DATE..rq::RESULT_DATE + 8].copy_from_slice(&date.to_le_bytes());
@@ -281,10 +342,10 @@ fn osv_account(id: Option<&[u8]>, date: u64) -> Vec<u8> {
 }
 
 fn advisory(d: &[u8]) -> Result<Advisory, u32> {
-    let (ids, seats) = ([osv_sid()], [SEAT]);
+    let ids = [osv_sid()];
     let template = template_digest(&Keccak256, SOURCE_OSV, OSV, b"time", b"0.3.36").unwrap();
-    let t = Terms { source: SOURCE_OSV, server_ids: &ids, seats: &seats, template, krate: b"", version: b"" };
-    advisory_of(d, [1; 32], &t, NOW)
+    let t = Terms { source: SOURCE_OSV, server_ids: &ids, accept: accept(&[]), root: INTEL_ROOT, template, krate: b"", version: b"" };
+    advisory_of(d, [1; 32], &t, None, NOW)
 }
 
 #[test]
@@ -292,7 +353,7 @@ fn an_osv_reading_names_the_first_advisory_or_none() {
     let a = advisory(&osv_account(Some(b"RUSTSEC-2026-0009"), NOW - 5)).unwrap();
     assert!(a.listed());
     assert_eq!(&a.id[..usize::from(a.id_len)], b"RUSTSEC-2026-0009");
-    assert_eq!((a.seat, a.requester, a.date, a.slot, a.request), (SEAT, [9; 32], NOW - 5, 42, [1; 32]));
+    assert_eq!((a.seat, a.submitter, a.requester, a.date, a.slot, a.request), (SEAT, PROVER, [9; 32], NOW - 5, 42, [1; 32]));
     let clean = advisory(&osv_account(None, NOW - 5)).unwrap();
     assert!(!clean.listed());
     // Old readings count (a flag records a date, not a freshness).
@@ -322,9 +383,9 @@ fn every_term_of_an_osv_reading_is_checked() {
     assert_eq!(edit(&clean, &|d| d[rq::RESULT_CODE] = 5), Err(refuse::NOT_FULFILLED), "a non-200 says nothing");
     assert_eq!(edit(&clean, &|d| d[rq::RESULT_DATE..rq::RESULT_DATE + 8].fill(0)), Err(refuse::NOT_FULFILLED));
     // A crates.io reading is not an OSV one, and the other way round.
-    let (ids, seats) = ([osv_sid()], [SEAT]);
-    let t = Terms { source: SRC, server_ids: &ids, seats: &seats, template: [0; 32], krate: b"time", version: b"0.3.36" };
-    assert_eq!(advisory_of(&base, [1; 32], &t, NOW), Err(refuse::TERMS));
+    let ids = [osv_sid()];
+    let t = Terms { source: SRC, server_ids: &ids, accept: accept(&[]), root: INTEL_ROOT, template: [0; 32], krate: b"time", version: b"0.3.36" };
+    assert_eq!(advisory_of(&base, [1; 32], &t, None, NOW), Err(refuse::TERMS));
     let t = Terms { source: SOURCE_OSV, ..t };
-    assert_eq!(reading_of(&good(), [1; 32], &t, NOW, None), Err(refuse::TERMS));
+    assert_eq!(reading_of(&good(), [1; 32], &t, None, NOW, None), Err(refuse::TERMS));
 }

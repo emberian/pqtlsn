@@ -18,11 +18,11 @@ use pinocchio::{
 use pinocchio_system::instructions::{Allocate, Assign, CreateAccount, Transfer};
 use pqtlsn_sbf_crypto::hkdf::Sha256 as _;
 use pqtlsn_sol_extract::{Extractor, Query};
-use pqtlsn_sol_wire::account::{request as rq, seat as st, *};
+use pqtlsn_sol_wire::account::{payout, request as rq, seat as st, *};
 use pqtlsn_sol_wire::policy::{self, Refusal};
-use pqtlsn_sol_wire::release::{self, SeatRelease, MASKED_LEN};
+use pqtlsn_sol_wire::release::{self, Endorsement, MASKED_LEN, TOKEN_LEN};
 use pqtlsn_sol_wire::{context, ix, jorts};
-use pqtlsn_wire::statement::{Release, Shared, Statement};
+use pqtlsn_wire::statement::{Release, Shared, Statement, ENGINE_AUTHENTICATED, SHARED_LEN};
 use pqtlsn_wire::table::{self, Session};
 use pqtlsn_wire::{digest, Keccak};
 
@@ -38,41 +38,50 @@ pub mod err {
     // 4 (an engine the chain path does not take) is retired and not reused: the engine is one of
     // the session rules of the two tables (`pqtlsn_sol_wire::policy::serve`), refused as
     // `STATEMENT`.
+    /// A Jorts signature that does not verify under the seat's current key: at `Commit` the
+    /// endorsement in the buffer, over this request, seat, statement and release lock
+    /// (`release::Endorsement`); at `RotateSeatRoot` the rotation.
     pub const SIGNATURE: u32 = 5;
+    /// The signature's leaf was taken by a `Commit` before.
     pub const LEAF_USED: u32 = 6;
     // 7 retired (a second release by a seat: the release concludes the request).
     // 8 retired (a reconstruction naming other than `t` shares).
     /// The seat's masked secret, xor the posted pad, is not the secret the statement commits to.
     pub const SATS: u32 = 9;
-    /// `Open` past the conclusion, or over records `Seal` would not have taken (unreachable for a
-    /// sealed buffer: see `open::OpenState::open`).
+    /// `Open` past the conclusion, or over records `Commit` would not have taken (unreachable for a
+    /// committed buffer: see `open::OpenState::open`).
     pub const OPEN: u32 = 11;
     pub const QUERY: u32 = 12;
     pub const TOO_EARLY: u32 = 13;
     pub const STALE: u32 = 14;
     // 15 retired (slashing). 16 retired (a withdrawal above a seat's earned fees).
     // 17 retired (a configuration).
-    pub const WINDOW: u32 = 18;
+    // 18 retired (a commitment after its claim window: there is no claim).
     pub const SEAT_EXPIRED: u32 = 19;
     // 20 retired (the statement's slot, design D7).
-    /// The pad and salt posted at `Seal` do not open the statement's pad commitment.
+    /// The pad and salt posted at `Commit` do not open the statement's pad commitment.
     pub const PAD: u32 = 21;
     /// The account to close is still referred to (a request whose buffer is open).
     pub const IN_USE: u32 = 22;
-    /// The template's bytes do not hash to the template digest the request names.
+    /// The template's bytes do not hash to the template digest the request names, or they are a
+    /// `HEAD` request, which no query can be answered from.
     pub const TEMPLATE: u32 = 23;
     /// The request's terms do not fit its mode (a self-proving request with a prover fee, a named
-    /// prover, a claim window or a prover paid only on a match; a pool request with no claim window,
-    /// no template bytes, or a shape other than joint).
+    /// prover or a prover paid only on a match; a pool request with no template bytes, or a shape
+    /// other than joint).
     pub const MODE: u32 = 24;
-    /// The response buffer: a write past its end or after `Seal`, or a buffer that is not whole
-    /// records with application-data headers at `Seal`.
+    /// The response buffer: not the one derived for the submitter and the request, not the
+    /// program's, a write past its end or into a buffer a `Commit` took (its head set), or at
+    /// `Commit` a length outside a response's, a head already set, or records that are not whole
+    /// records with application-data headers.
     pub const BUFFER: u32 = 25;
     /// The request's policy (`account::request::REQUEST_SHAPE`, `CHECK`, `PROVER_PAY`): one this
     /// program does not know at creation, or at `Commit` a statement whose split, engine, or check
     /// the policy does not allow (`pqtlsn_sol_wire::policy::serve`).
     pub const POLICY: u32 = 26;
-    /// A claim by a key other than the prover the request names (`account::request::PROVER`).
+    /// A `Commit` by a key the request does not allow (`account::request::may_commit`): in a
+    /// self-proving request any key but the requester, in a pool request any key but the prover it
+    /// names (`account::request::PROVER`).
     pub const NOT_NAMED: u32 = 27;
     /// A seat created with, or rotating to, a Jorts key the program accepted before
     /// (`account::key`): its spent leaves would sign again.
@@ -86,15 +95,27 @@ pub mod err {
     /// An attested-seat instruction refused (`attest`): the quote, the collateral or the binding
     /// did not check; the log names why.
     pub const ATTESTATION: u32 = 30;
-    /// At `Seal`, the buffer does not hash to the response commitment the submitter seals: a write
-    /// missing or not the submitter's (an RPC endpoint that reported a write it dropped).
+    /// At `Commit`, the buffer's records do not hash to the response commitment the submitter
+    /// signs: a write missing or not the submitter's (an RPC endpoint that reported a write it
+    /// dropped).
     pub const RESPONSE: u32 = 31;
     /// `RotateSeatRoot` of an attested seat (`account::seat::ATTESTED_UNTIL` not zero): its key is
     /// the one its attestation names, for good.
     pub const SEAT_ATTESTED: u32 = 32;
-    /// A release by an attested seat whose last registration no longer counts
+    /// A `Commit` with an endorsement of an attested seat whose last registration no longer counts
     /// (`account::seat::ATTESTED_UNTIL` before the clock): it registers a fresh quote first.
     pub const ATTESTATION_LAPSED: u32 = 33;
+    /// A release token that does not open the release lock the serving seat's endorsement signed
+    /// (`account::request::RELEASE_LOCK`).
+    pub const LOCK: u32 = 34;
+    /// A seat the request does not list (`account::request::SEATS`): at `CreateRequest`, none,
+    /// more than `account::request::MAX_SEATS` or one twice; at `Commit`, a seat account not among
+    /// them.
+    pub const SEATS: u32 = 35;
+    /// A `Commit` at or after the commit-by slot the seat's endorsement signed
+    /// (`account::request::COMMIT_BY`), or an endorsement whose commit-by slot is past the
+    /// request's deadline: the seat no longer waits for it.
+    pub const LATE: u32 = 36;
 }
 
 fn e(code: u32) -> ProgramError {
@@ -225,11 +246,9 @@ pub fn process(id: &Address, accounts: &mut [AccountView], data: &[u8]) -> Progr
         ix::CREATE_SEAT => create_seat(id, accounts, d),
         ix::ROTATE_SEAT_ROOT => rotate_seat_root(id, accounts, d),
         ix::CREATE_REQUEST => create_request(id, accounts, d),
-        ix::CLAIM => claim(id, accounts, d),
         ix::COMMIT => commit(id, accounts, d),
         ix::RELEASE => release(id, accounts, d),
         ix::WRITE => write(id, accounts, d),
-        ix::SEAL => seal(id, accounts, d),
         ix::OPEN => open(id, accounts, d),
         ix::CLOSE_BUFFER => close_buffer(id, accounts, d),
         ix::SETTLE => settle(id, accounts, d),
@@ -310,12 +329,14 @@ fn seat_live(s: &[u8], slot: u64) -> ProgramResult {
     Ok(())
 }
 
-/// An attested seat ([`st::ATTESTED_UNTIL`] not zero) releases only while a registration of it
-/// counts: until that time, its last second included. With `RegisterAttestedSeat` taking only a
-/// seat that never released and `RotateSeatRoot` refusing an attested one, every release such a
-/// seat lands is its attested key's, at most `pqtlsn_attest::ATTESTATION_PERIOD_S` after a fresh
-/// quote of it was checked (`pqtlsn_sol_wire::attest::attested_answer`). A seat that was never
-/// attested is held to no time.
+/// An attested seat ([`st::ATTESTED_UNTIL`] not zero) is committed with and releases only while a
+/// registration of it counts: until that time, its last second included. With
+/// `RegisterAttestedSeat` taking only a seat no `Commit` took an endorsement of and
+/// `RotateSeatRoot` refusing an attested one, every endorsement a `Commit` takes of such a seat,
+/// and so every answer it releases, is its attested key's, at most
+/// `pqtlsn_attest::ATTESTATION_PERIOD_S` after a fresh quote of it was checked
+/// (`pqtlsn_sol_wire::attest::attested_answer`). A seat that was never attested is held to no
+/// time.
 fn attestation_counts(s: &[u8], unix: i64) -> ProgramResult {
     let until = rd_u32(s, st::ATTESTED_UNTIL)?;
     if until != 0 && unix > i64::from(until) {
@@ -350,8 +371,8 @@ fn expire_seat(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     seat_event(event::EXPIRE, &seat_addr, &s)
 }
 
-/// Verify `sig` by the seat's current key over `msg`, with a leaf that never signed on-chain
-/// before, and mark the leaf used (a release; `mark` false for a rotation, which clears the
+/// Verify `sig` by the seat's current key over `msg`, with a leaf no `Commit` took before, and
+/// mark the leaf used (an endorsement at `Commit`; `mark` false for a rotation, which clears the
 /// bitmap anyway).
 fn sign_once(s: &mut [u8], msg: &[u8; 32], sig: &[u8], mark: bool) -> ProgramResult {
     let pk: [u8; jorts::PK_LEN] = arr(s, st::PK_SEED)?;
@@ -395,8 +416,8 @@ fn rotate_seat_root(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramRes
     if new_expiry <= slot {
         return Err(BAD);
     }
-    // An attested seat keeps the key its attestation names, for good: every release it lands is
-    // then that key's.
+    // An attested seat keeps the key its attestation names, for good: every endorsement a
+    // `Commit` takes of it is then that key's.
     if rd_u32(&seat.try_borrow()?, st::ATTESTED_UNTIL)? != 0 {
         return Err(e(err::SEAT_ATTESTED));
     }
@@ -408,7 +429,7 @@ fn rotate_seat_root(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramRes
     let epoch = rd_u32(&s, st::EPOCH)?;
     seat_live(&s, slot)?;
     let rotation = ix::Rotation { program_id: *id.as_array(), seat: seat_addr, epoch, new_pk_seed: seed, new_pk_root: root, new_expiry };
-    // A leaf that already signed a release cannot sign the rotation too (sol-review F8c).
+    // A leaf whose endorsement a `Commit` took cannot sign the rotation too (sol-review F8c).
     sign_once(&mut s, &rotation.digest(&SolKeccak), sig, false)?;
     wr(&mut s, st::PK_SEED, &seed)?;
     wr(&mut s, st::PK_ROOT, &root)?;
@@ -425,8 +446,11 @@ fn request_signer_parts(r: &[u8]) -> Result<([u8; 32], [u8; 8], [u8; 1]), Progra
     Ok((arr(r, rq::REQUESTER)?, arr(r, rq::NONCE)?, [r[rq::BUMP]]))
 }
 
+/// The requester creates a request listing 1 to [`rq::MAX_SEATS`] live seats (the accounts after
+/// `builder_token`, no two the same), open to a commitment by any key it allows
+/// ([`rq::may_commit`]) with any of them; nothing is reserved until that commitment.
 fn create_request(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
-    let [payer, requester, req, escrow, seat, requester_token, mint, token, _system, builder_token] = a else {
+    let [payer, requester, req, escrow, requester_token, mint, token, _system, builder_token, seats @ ..] = a else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
     signer(requester)?;
@@ -434,7 +458,15 @@ fn create_request(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResul
     if !chain::is_builder_address(builder_token) || !chain::builder_account_takes(builder_token)? {
         return Err(e(err::BUILDER));
     }
-    check(seat, id, st::LEN, &st::MAGIC)?;
+    if !(1..=rq::MAX_SEATS).contains(&seats.len()) {
+        return Err(e(err::SEATS));
+    }
+    for (i, seat) in seats.iter().enumerate() {
+        check(seat, id, st::LEN, &st::MAGIC)?;
+        if seats[..i].iter().any(|o| o.address() == seat.address()) {
+            return Err(e(err::SEATS));
+        }
+    }
     let c = ix::CreateRequest::parse(d).ok_or(BAD)?;
     let n_queries = c.query.len() / rq::QUERY_SIZE;
     if c.url.len() > rq::MAX_URL
@@ -460,13 +492,20 @@ fn create_request(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResul
     // The mode's parameters. The requester as its own prover: nobody to pay or name, nobody to
     // exclude. A pool prover learns the request from the account: its bytes are required.
     let terms_ok = match policy.mode {
-        policy::Mode::SelfProving => c.prover_fee == 0 && c.prover == [0; 32] && c.claim_window == 0,
-        policy::Mode::Pool => c.claim_window > 0 && !c.template_bytes.is_empty(),
+        policy::Mode::SelfProving => c.prover_fee == 0 && c.prover == [0; 32],
+        policy::Mode::Pool => !c.template_bytes.is_empty(),
     };
     if !terms_ok {
         return Err(e(err::MODE));
     }
     if !c.template_bytes.is_empty() && digest::template_digest(&SolKeccak, c.template_bytes) != c.template {
+        return Err(e(err::TEMPLATE));
+    }
+    // Not a HEAD request (its text follows the four-byte length): a HEAD response has no body, and
+    // every query reads one (a byte range of at least one byte, or a JSON value). The extractor
+    // frames a response as every other method's, so it would also take a HEAD response's header
+    // section, whose Content-Length is its GET's, for a message cut short.
+    if c.template_bytes.get(4..9) == Some(&b"HEAD "[..]) {
         return Err(e(err::TEMPLATE));
     }
     let server_id = digest::server_id(&SolKeccak, c.server_name, &c.spki_sha256).ok_or(BAD)?;
@@ -500,7 +539,11 @@ fn create_request(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResul
     r[rq::REQUEST_SHAPE] = c.shape;
     wr(&mut r, rq::NONCE, &nonce)?;
     wr(&mut r, rq::REQUESTER, requester.address().as_ref())?;
-    wr(&mut r, rq::SEAT, seat.address().as_ref())?;
+    // The serving seat ([`rq::SEAT`]) stays zero until `Commit` records one of these.
+    r[rq::N_SEATS] = seats.len() as u8;
+    for (i, seat) in seats.iter().enumerate() {
+        wr(&mut r, rq::SEATS + 32 * i, seat.address().as_ref())?;
+    }
     wr(&mut r, rq::SPKI_SHA256, &c.spki_sha256)?;
     wr(&mut r, rq::SERVER_ID, &server_id)?;
     wr(&mut r, rq::TEMPLATE, &c.template)?;
@@ -515,16 +558,7 @@ fn create_request(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResul
     wr(&mut r, rq::PROVER, &c.prover)?;
     r[rq::PROVER_PAY] = c.prover_pay;
     r[rq::CHECK] = c.check;
-    if c.mode == rq::MODE_SELF {
-        // Claimed by its creator now: the commitment window is the time to the deadline.
-        r[rq::STATE] = rq::CLAIMED;
-        wr(&mut r, rq::SUBMITTER, requester.address().as_ref())?;
-        wr(&mut r, rq::CLAIM_SLOT, &slot.to_le_bytes())?;
-        wr(&mut r, rq::CLAIM_WINDOW, &(c.deadline_slot - slot).to_le_bytes())?;
-    } else {
-        r[rq::STATE] = rq::OPEN;
-        wr(&mut r, rq::CLAIM_WINDOW, &c.claim_window.to_le_bytes())?;
-    }
+    r[rq::STATE] = rq::OPEN;
     wr(&mut r, rq::PAYER, payer.address().as_ref())?;
     wr(&mut r, rq::URL_LEN, &(c.url.len() as u16).to_le_bytes())?;
     wr(&mut r, rq::URL, c.url)?;
@@ -553,100 +587,6 @@ fn load_request(id: &Address, req: &AccountView) -> ProgramResult {
     Ok(())
 }
 
-fn before_deadline(r: &[u8], slot: u64) -> ProgramResult {
-    if slot > rd_u64(r, rq::DEADLINE_SLOT)? {
-        return Err(e(err::DEADLINE));
-    }
-    Ok(())
-}
-
-/// A pool prover claims an open request before its deadline: it alone commits within the claim
-/// window. Only the prover the request names, if it names one. Under the response check
-/// ([`rq::CHECK_TAGS`]) the claim posts the prover's bond ([`rq::bond`]) into the escrow from
-/// `prover_token`; otherwise it posts nothing.
-///
-/// A request whose claim lapsed with nothing sealed is open to a claim as it is: the claim reopens
-/// it ([`reopen`], as `Settle` would) and takes it, in one instruction, returning the lapsed
-/// claimant's bond to `lapsed_token` (a DREGG account of the lapsed claimant). A prover that wants
-/// a lapsed request needs nobody to have reopened it first (review 2.1).
-fn claim(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
-    let (prover, req, bonding) = match a {
-        [prover, req] => (prover, req, None),
-        [prover, req, prover_token, escrow, mint, token, lapsed_token] => (prover, req, Some((prover_token, escrow, mint, token, lapsed_token))),
-        _ => return Err(ProgramError::NotEnoughAccountKeys),
-    };
-    signer(prover)?;
-    load_request(id, req)?;
-    if !d.is_empty() {
-        return Err(BAD);
-    }
-    let (slot, _) = chain::clock()?;
-    let req_addr = Address::new_from_array(*req.address().as_array());
-    let (bond, lapsed_bond, parts) = {
-        let mut r = req.try_borrow_mut()?;
-        let lapsed = claim_lapsed(&r, slot)?;
-        if r[rq::STATE] != rq::OPEN && !lapsed {
-            return Err(e(err::WRONG_STATE));
-        }
-        before_deadline(&r, slot)?;
-        let named = arr::<32>(&r, rq::PROVER)?;
-        if named != [0; 32] && named != *prover.address().as_array() {
-            return Err(e(err::NOT_NAMED));
-        }
-        // A pool request (only those are open or lapse) under the check takes a bond.
-        let takes = rq::check(&r).ok_or(STATE)? & rq::CHECK_TAGS != 0;
-        let bond = rq::bond(&r).ok_or(STATE)?;
-        if let (true, Some((_, escrow, ..))) = (takes, &bonding) {
-            check_escrow_at(id, &req_addr, &r, escrow)?;
-        }
-        let lapsed_bond = (lapsed && rq::bond_posted(&r).ok_or(STATE)?).then(|| arr::<32>(&r, rq::SUBMITTER)).transpose()?;
-        if lapsed {
-            reopen(&mut r)?;
-        }
-        r[rq::STATE] = rq::CLAIMED;
-        wr(&mut r, rq::SUBMITTER, prover.address().as_ref())?;
-        wr(&mut r, rq::CLAIM_SLOT, &slot.to_le_bytes())?;
-        (takes.then_some(bond), lapsed_bond, request_signer_parts(&r)?)
-    };
-    let Some(bond) = bond else { return Ok(()) };
-    let Some((prover_token, escrow, mint, token, lapsed_token)) = bonding else {
-        return Err(ProgramError::NotEnoughAccountKeys);
-    };
-    let dec = dregg::dregg_decimals(mint)?;
-    // A zero bond (no seat fee) moves nothing back: the lapsed claimant needs no DREGG account for
-    // it, as at `Settle`'s reopening, or a fresh key with none would hold up the replacement claim.
-    if let Some(lapsed) = lapsed_bond.filter(|_| bond != 0) {
-        dregg::token_account(lapsed_token, Some(&lapsed))?;
-        let (requester, nonce, bump) = parts;
-        let seeds = [Seed::from(REQUEST_SEED), Seed::from(&requester), Seed::from(&nonce), Seed::from(&bump)];
-        dregg::transfer(token, escrow, mint, lapsed_token, req, bond, dec, &[Signer::from(&seeds)])?;
-    }
-    dregg::transfer(token, prover_token, mint, escrow, prover, bond, dec, &[])
-}
-
-/// A pool request claimed, with nothing sealed, whose claim window has ended before its deadline:
-/// it reopens ([`reopen`]) at the next `Claim` or `Settle`.
-fn claim_lapsed(r: &[u8], slot: u64) -> Result<bool, ProgramError> {
-    Ok(r[rq::STATE] == rq::CLAIMED
-        && r[rq::MODE] == rq::MODE_POOL
-        && slot > rd_u64(r, rq::CLAIM_SLOT)?.saturating_add(rd_u64(r, rq::CLAIM_WINDOW)?)
-        && slot <= rd_u64(r, rq::DEADLINE_SLOT)?)
-}
-
-/// Back to [`rq::OPEN`], with everything the lapsed claim and its `Commit` set cleared: the next
-/// claimant commits afresh. A buffer the lapsed claimant began is an orphan its creator gets back
-/// by `CloseBuffer` at once.
-fn reopen(r: &mut [u8]) -> ProgramResult {
-    r[rq::STATE] = rq::OPEN;
-    wr(r, rq::SUBMITTER, &[0; 32])?;
-    wr(r, rq::CLAIM_SLOT, &0u64.to_le_bytes())?;
-    r[rq::ENGINE] = 0;
-    for at in [rq::BUFFER, rq::STATEMENT_DIGEST, rq::SATS_COMMIT, rq::SID, rq::PAD, rq::PAD_COMMIT] {
-        wr(r, at, &[0; 32])?;
-    }
-    wr(r, rq::BUFFER_LEN, &0u32.to_le_bytes())
-}
-
 fn check_escrow(id: &Address, req: &AccountView, r: &[u8], escrow: &AccountView) -> ProgramResult {
     check_escrow_at(id, req.address(), r, escrow)
 }
@@ -660,12 +600,15 @@ fn check_escrow_at(id: &Address, req: &Address, r: &[u8], escrow: &AccountView) 
 }
 
 /// The statement as the request demands it: a shared handshake with deferred release (kind 2;
-/// a relayed or a resumed statement is never this program's), for this request.
+/// a relayed or a resumed statement is never this program's), for this request, its submitter
+/// `submitter` and the serving seat `seat` (its account's data `seat_data`).
 fn check_statement<'s>(
     id: &Address,
-    req: &AccountView,
+    req: &Address,
     r: &[u8],
-    seat: &[u8],
+    submitter: &Address,
+    seat: &Address,
+    seat_data: &[u8],
     s: &'s Statement,
     unix: i64,
 ) -> Result<(&'s Shared, [u8; 32]), ProgramError> {
@@ -674,9 +617,10 @@ fn check_statement<'s>(
         return Err(bad());
     };
     // The session signed this request's context: this program, the cluster the seat's owner
-    // declared at `CreateSeat` (the program has no other), the request's address and the key
-    // that alone may commit for it.
-    let want = context::context(&SolKeccak, id.as_array(), &arr(seat, st::GENESIS)?, req.address().as_array(), &arr(r, rq::SUBMITTER)?);
+    // declared at `CreateSeat` (the program has no other), the request's address, the key that
+    // alone may commit it (the signer here) and the seat that served it. So another prover cannot
+    // commit the statement, and no other listed seat's endorsement fits it.
+    let want = context::context(&SolKeccak, id.as_array(), &arr(seat_data, st::GENESIS)?, req.as_array(), submitter.as_array(), seat.as_array());
     if sh.core.context != want || sh.core.server_id != arr::<32>(r, rq::SERVER_ID)? || sh.core.template != arr::<32>(r, rq::TEMPLATE)? {
         return Err(bad());
     }
@@ -696,74 +640,183 @@ fn check_statement<'s>(
         return Err(if about_the_policy { e(err::POLICY) } else { bad() });
     }
     let t = i64::try_from(sh.core.time_unix).map_err(|_| bad())?;
-    // The session ran recently. When it ran relative to the claim is not bound (design D7): a
-    // prover choosing its moment, or running again, forges nothing.
+    // The session ran recently. When it ran relative to the commitment is not bound (design D7):
+    // a prover choosing its moment, or running again, forges nothing.
     if (unix - t).abs() > STATEMENT_SKEW {
         return Err(e(err::STALE));
     }
     Ok((sh, *pad_commit))
 }
 
+/// The buffer `submitter` uploads for request `req` into: the account at
+/// `create_with_seed(submitter, buffer_seed(request), program)`, the program's. A buffer made for
+/// another request, or by another key, is not this request's (its rent goes to the key it derives
+/// from).
+fn own_buffer(id: &Address, req: &Address, submitter: &Address, buffer: &AccountView) -> ProgramResult {
+    let seed = rq::buffer_seed(req.as_array());
+    if *buffer.address().as_array() != SolSha.hashv(&[submitter.as_ref(), &seed, id.as_ref()]) || !buffer.owned_by(id) {
+        return Err(e(err::BUFFER));
+    }
+    Ok(())
+}
+
+/// The whole commitment of an open request, in one instruction (`ix::COMMIT`): the first one the
+/// program takes is the request's only one, and nothing reserves the request before it. Checked
+/// in this order, each refusal moving nothing:
+///
+/// 1. the request is [`rq::OPEN`] ([`err::WRONG_STATE`]: a second prover's `Commit` stops here)
+///    and the slot strictly before its deadline ([`err::DEADLINE`]);
+/// 2. the signer may commit it ([`rq::may_commit`], [`err::NOT_NAMED`]);
+/// 3. `seat` is a live seat ([`STATE`]) the request lists ([`err::SEATS`]), its key unexpired
+///    ([`err::SEAT_EXPIRED`]) and, if attested, its registration counting
+///    ([`err::ATTESTATION_LAPSED`]): the registration is read here and not at `Release`, which
+///    signs nothing (`pqtlsn_sol_wire::attest::attested_answer`);
+/// 4. the statement is this request's, for this submitter and seat ([`check_statement`]:
+///    [`err::STATEMENT`], [`err::POLICY`], [`err::STALE`]), and `pad`, `salt` open its pad
+///    commitment ([`err::PAD`]);
+/// 5. the buffer is the submitter's for this request ([`own_buffer`]), its head zero, its length
+///    an endorsement and at most [`rq::MAX_BUFFER`] bytes of records that tile
+///    ([`err::BUFFER`]), and `Keccak-256` of the records is the `R` the submitter signs here
+///    ([`err::RESPONSE`]);
+/// 6. the slot is strictly before the commit-by slot beside the endorsement, which is at most the
+///    deadline ([`err::LATE`]), and the seat's key does not expire before the release end that
+///    slot sets ([`rq::release_end`], [`err::SEAT_EXPIRED`]): the seat is still waiting for this
+///    commitment, and can still release it;
+/// 7. the endorsement in the buffer verifies under the seat's current key over
+///    [`Endorsement::digest`] of this program, the request and its instance
+///    ([`rq::CREATED_SLOT`]), the seat, the statement digest, `R`, and the lock and commit-by slot
+///    beside it ([`err::SIGNATURE`]), on a leaf no `Commit` took ([`err::LEAF_USED`]), which is
+///    marked.
+///
+/// Then the commitment is recorded for good (submitter, serving seat, engine, statement digest,
+/// SATS commitment, session id, `R`, record count, pad, release lock, commit-by slot, buffer,
+/// slot), the buffer's
+/// head names the request, and a request that takes a bond ([`rq::bond`] not zero) takes it from
+/// `prover_token`, a DREGG account the submitter signs for.
+///
+/// The pad is public only here, with `R` in the same instruction: the seat holds `SATS_0 xor pad`,
+/// so with the pad public before `R` is fixed the seat would hold the secret and could seal records
+/// of its own for a party on the prover's path. A `Commit` that is included but fails publishes
+/// its pad all the same (review K4): only the submitter writes its buffer, with the records it
+/// received before its pad left it, so a later `Commit` of the same session commits the same
+/// records; a submitter that commits records the seat made is a prover colluding with the seat,
+/// against which nothing here stands.
 fn commit(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
-    let [submitter, req, seat, buffer] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
+    let (submitter, req, seat, buffer, bonding) = match a {
+        [submitter, req, seat, buffer] => (submitter, req, seat, buffer, None),
+        [submitter, req, seat, buffer, prover_token, escrow, mint, token] => {
+            (submitter, req, seat, buffer, Some((prover_token, escrow, mint, token)))
+        }
+        _ => return Err(ProgramError::NotEnoughAccountKeys),
+    };
     signer(submitter)?;
     load_request(id, req)?;
-    check(seat, id, st::LEN, &st::MAGIC)?;
-    // The statement's bytes, then the buffer's length: the statement's length is its kind's.
-    let at = d.len().checked_sub(4).ok_or(BAD)?;
-    let bytes = &d[..at];
-    let s = Statement::from_bytes(bytes).map_err(|_| e(err::STATEMENT))?;
-    let buffer_len = u32::from_le_bytes(ix_arr(d, at)?);
-    if buffer_len < 22 || buffer_len > rq::MAX_BUFFER {
-        return Err(e(err::BUFFER));
+    if d.len() != SHARED_LEN + 96 {
+        return Err(BAD);
     }
+    let (bytes, rest) = d.split_at(SHARED_LEN);
+    let pad: [u8; 32] = ix_arr(rest, 0)?;
+    let salt: [u8; 32] = ix_arr(rest, 32)?;
+    let want: [u8; 32] = ix_arr(rest, 64)?;
+    let s = Statement::from_bytes(bytes).map_err(|_| e(err::STATEMENT))?;
     let (slot, unix) = chain::clock()?;
-    let (sh, pad_commit) = {
+    let req_addr = Address::new_from_array(*req.address().as_array());
+    let seat_addr = Address::new_from_array(*seat.address().as_array());
+    // What the seat's endorsement names and the request records: Keccak-256 of the statement.
+    let statement_digest = SolKeccak.hash(bytes);
+    let (sh, bond, instance, deadline) = {
         let r = req.try_borrow()?;
-        // One commitment per request, under either engine: the seat's release names the
-        // statement, which under deferred release names no response, so the records sealed into
-        // this buffer are the only ones a release can ever open (see `ix::COMMIT`).
-        if r[rq::STATE] != rq::CLAIMED || r[rq::SUBMITTER..rq::SUBMITTER + 32] != *submitter.address().as_array() || rd_u32(&r, rq::BUFFER_LEN)? != 0
-        {
+        if r[rq::STATE] != rq::OPEN {
             return Err(e(err::WRONG_STATE));
         }
-        if slot > rd_u64(&r, rq::CLAIM_SLOT)?.saturating_add(rd_u64(&r, rq::CLAIM_WINDOW)?) {
-            return Err(e(err::WINDOW));
+        if slot >= rd_u64(&r, rq::DEADLINE_SLOT)? {
+            return Err(e(err::DEADLINE));
         }
-        if r[rq::SEAT..rq::SEAT + 32] != *seat.address().as_array() {
-            return Err(STATE);
+        if !rq::may_commit(&r, submitter.address().as_array()) {
+            return Err(e(err::NOT_NAMED));
         }
-        before_deadline(&r, slot)?;
-        check_statement(id, req, &r, &seat.try_borrow()?, &s, unix)?
+        check(seat, id, st::LEN, &st::MAGIC)?;
+        if !rq::lists(&r, seat_addr.as_array()) {
+            return Err(e(err::SEATS));
+        }
+        let s_data = seat.try_borrow()?;
+        seat_live(&s_data, slot)?;
+        attestation_counts(&s_data, unix)?;
+        let (sh, pad_commit) = check_statement(id, &req_addr, &r, submitter.address(), &seat_addr, &s_data, &s, unix)?;
+        if digest::pad_commitment(&SolKeccak, &pad, &salt) != pad_commit {
+            return Err(e(err::PAD));
+        }
+        let bond = rq::bond(&r).ok_or(STATE)?;
+        if let (true, Some((_, escrow, ..))) = (bond != 0, &bonding) {
+            check_escrow_at(id, &req_addr, &r, escrow)?;
+        }
+        (sh, bond, rd_u64(&r, rq::CREATED_SLOT)?, rd_u64(&r, rq::DEADLINE_SLOT)?)
     };
-    // What the seat's release names: Keccak-256 of the statement's bytes.
-    let digest = SolKeccak.hash(bytes);
-    // The buffer the response is uploaded into: a fresh account of the program (the submitter
-    // created it, its rent the submitter's, back at `CloseBuffer`), which this request claims by
-    // writing its address at its head. Only the one at `create_with_seed(submitter,
-    // buffer_seed(request), program)`: a buffer made for another request, or by another key, is
-    // not this request's to claim (its rent would go to this request's submitter).
-    let seed = rq::buffer_seed(req.address().as_array());
-    let expected = SolSha.hashv(&[submitter.address().as_ref(), &seed, id.as_ref()]);
-    if *buffer.address().as_array() != expected || !buffer.owned_by(id) || buffer.data_len() != rq::BUFFER_HEAD + buffer_len as usize {
-        return Err(e(err::BUFFER));
-    }
-    {
-        let mut b = buffer.try_borrow_mut()?;
-        if b.iter().any(|x| *x != 0) {
+    // The buffer: the submitter's, untaken, an endorsement then whole records hashing to `R`.
+    own_buffer(id, &req_addr, submitter.address(), buffer)?;
+    let records_len =
+        buffer.data_len().checked_sub(rq::BUFFER_RECORDS).filter(|n| (1..=rq::MAX_BUFFER as usize).contains(n)).ok_or(e(err::BUFFER))?;
+    let (lock, commit_by, n_records) = {
+        let b = buffer.try_borrow()?;
+        if b[..rq::BUFFER_HEAD].iter().any(|x| *x != 0) {
             return Err(e(err::BUFFER));
         }
-        b[..32].copy_from_slice(req.address().as_ref());
+        let records = &b[rq::BUFFER_RECORDS..];
+        let n_records = pqtlsn_wire::records::tile(records).ok_or(e(err::BUFFER))?;
+        if SolKeccak.hashv(&[records]) != want {
+            return Err(e(err::RESPONSE));
+        }
+        let en = release::endorsement_parts(&b[rq::BUFFER_HEAD..rq::BUFFER_RECORDS]).ok_or(e(err::BUFFER))?;
+        // The seat's bound, in slots: it waits for this commitment, token kept, until its
+        // finalized view passes `commit_by`, and can release it until `release_end(commit_by)`.
+        if slot >= en.commit_by || en.commit_by > deadline {
+            return Err(e(err::LATE));
+        }
+        if rd_u64(&seat.try_borrow()?, st::EXPIRY)? < rq::release_end(en.commit_by) {
+            return Err(e(err::SEAT_EXPIRED));
+        }
+        // What the seat signed: this instance of the request, itself, the statement, the records
+        // it saw, the lock it drew and its bound.
+        let endorsement = Endorsement {
+            program_id: *id.as_array(),
+            request: *req_addr.as_array(),
+            instance,
+            seat: *seat_addr.as_array(),
+            statement_digest,
+            resp_commit: want,
+            lock: *en.lock,
+            commit_by: en.commit_by,
+        };
+        sign_once(&mut seat.try_borrow_mut()?, &endorsement.digest(&SolKeccak), en.sig, true)?;
+        (*en.lock, en.commit_by, n_records)
+    };
+    buffer.try_borrow_mut()?[..rq::BUFFER_HEAD].copy_from_slice(req_addr.as_ref());
+    {
+        let mut r = req.try_borrow_mut()?;
+        r[rq::STATE] = rq::COMMITTED;
+        r[rq::ENGINE] = sh.engine;
+        wr(&mut r, rq::SUBMITTER, submitter.address().as_ref())?;
+        wr(&mut r, rq::SEAT, seat_addr.as_ref())?;
+        wr(&mut r, rq::STATEMENT_DIGEST, &statement_digest)?;
+        wr(&mut r, rq::SATS_COMMIT, &sh.core.sats_commit)?;
+        wr(&mut r, rq::SID, &sh.core.sid)?;
+        wr(&mut r, rq::RESP_COMMIT, &want)?;
+        wr(&mut r, rq::N_RECORDS, &n_records.to_le_bytes())?;
+        wr(&mut r, rq::PAD, &pad)?;
+        wr(&mut r, rq::RELEASE_LOCK, &lock)?;
+        wr(&mut r, rq::COMMIT_BY, &commit_by.to_le_bytes())?;
+        wr(&mut r, rq::BUFFER, buffer.address().as_ref())?;
+        wr(&mut r, rq::BUFFER_LEN, &(records_len as u32).to_le_bytes())?;
+        wr(&mut r, rq::COMMIT_SLOT, &slot.to_le_bytes())?;
     }
-    let mut r = req.try_borrow_mut()?;
-    r[rq::ENGINE] = sh.engine;
-    wr(&mut r, rq::BUFFER, buffer.address().as_ref())?;
-    wr(&mut r, rq::STATEMENT_DIGEST, &digest)?;
-    wr(&mut r, rq::SATS_COMMIT, &sh.core.sats_commit)?;
-    wr(&mut r, rq::SID, &sh.core.sid)?;
-    // The pad itself comes at `Seal`, once the response is fixed.
-    wr(&mut r, rq::PAD_COMMIT, &pad_commit)?;
-    wr(&mut r, rq::BUFFER_LEN, &buffer_len.to_le_bytes())
+    if bond == 0 {
+        return Ok(());
+    }
+    let Some((prover_token, escrow, mint, token)) = bonding else {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    };
+    let dec = dregg::dregg_decimals(mint)?;
+    dregg::transfer(token, prover_token, mint, escrow, submitter, bond, dec, &[])
 }
 
 /// The request's buffer account: the one `Commit` recorded, still the program's, its head this
@@ -771,7 +824,7 @@ fn commit(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
 fn check_buffer(id: &Address, req: &Address, r: &[u8], buffer: &AccountView) -> ProgramResult {
     if r[rq::BUFFER..rq::BUFFER + 32] != *buffer.address().as_array()
         || !buffer.owned_by(id)
-        || buffer.data_len() != rq::BUFFER_HEAD + rd_u32(r, rq::BUFFER_LEN)? as usize
+        || buffer.data_len() != rq::BUFFER_RECORDS + rd_u32(r, rq::BUFFER_LEN)? as usize
         || buffer.try_borrow()?[..32] != *req.as_array()
     {
         return Err(STATE);
@@ -779,148 +832,67 @@ fn check_buffer(id: &Address, req: &Address, r: &[u8], buffer: &AccountView) -> 
     Ok(())
 }
 
-/// The submitter writes `bytes` at `offset` into the buffer, before `Seal`.
+/// The submitter writes `bytes` at `offset` past the head of its buffer for `request`, before a
+/// `Commit` takes it. Nothing of the request is read: any number of provers upload for one request
+/// at once, each into its own buffer.
 fn write(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     let [submitter, req, buffer] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
     signer(submitter)?;
-    load_request(id, req)?;
-    let req_addr = Address::new_from_array(*req.address().as_array());
+    own_buffer(id, req.address(), submitter.address(), buffer)?;
     let offset = u32::from_le_bytes(ix_arr(d, 0)?) as usize;
     let bytes = &d[4..];
-    {
-        let r = req.try_borrow()?;
-        if r[rq::STATE] != rq::CLAIMED || r[rq::SEALED] != 0 || r[rq::SUBMITTER..rq::SUBMITTER + 32] != *submitter.address().as_array() {
-            return Err(e(err::WRONG_STATE));
-        }
-        check_buffer(id, &req_addr, &r, buffer)?;
-    }
     let mut b = buffer.try_borrow_mut()?;
-    let records = &mut b[rq::BUFFER_HEAD..];
-    let end = offset.checked_add(bytes.len()).filter(|e| *e <= records.len()).ok_or(e(err::BUFFER))?;
-    records[offset..end].copy_from_slice(bytes);
+    let (head, body) = b.split_at_mut_checked(rq::BUFFER_HEAD).ok_or(e(err::BUFFER))?;
+    if head.iter().any(|x| *x != 0) {
+        return Err(e(err::BUFFER));
+    }
+    let end = offset.checked_add(bytes.len()).filter(|e| *e <= body.len()).ok_or(e(err::BUFFER))?;
+    body[offset..end].copy_from_slice(bytes);
     Ok(())
 }
 
-/// The submitter seals the buffer: whole records with application-data headers, then
-/// `R = Keccak-256(buffer)` and the record count are the commitment the seat releases on, and the
-/// prover's pad is posted. `R` must be the one the submitter names in the instruction: the writes
-/// went through an RPC endpoint that may report one landed that did not, and a buffer missing one
-/// would otherwise be sealed, released and opened to a bad tag, under the response check FAULTED
-/// against a prover that committed nothing its check refused ([`err::RESPONSE`]).
-///
-/// The pad comes here and not at `Commit`: the seat holds `SATS_0 xor pad`, so with the pad
-/// public before `R` is fixed, the seat would hold the secret and could seal records of its own
-/// for a party on the prover's path. A `Seal` that is included but fails (past the window or the
-/// deadline, a buffer that is not whole records) publishes its pad all the same (review K4): what
-/// keeps that harmless is that only the submitter writes the buffer, with the records it received
-/// before its pad left it (they are its session's, written at the commitment), so the records
-/// sealed later are the same; a submitter that seals records the seat made is a prover colluding
-/// with the seat, against which nothing here stands. A pad that does not open the statement's
-/// commitment is the prover's fault and lands nothing (sol-review-3 H1).
-///
-/// Strictly before the deadline slot: a seat refuses a commitment at the deadline, so a seal there
-/// would be a commitment nobody releases.
-fn seal(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
-    let [submitter, req, buffer] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
-    signer(submitter)?;
-    load_request(id, req)?;
-    let req_addr = Address::new_from_array(*req.address().as_array());
-    if d.len() != 96 {
-        return Err(BAD);
-    }
-    let pad: [u8; 32] = ix_arr(d, 0)?;
-    let salt: [u8; 32] = ix_arr(d, 32)?;
-    let want: [u8; 32] = ix_arr(d, 64)?;
-    let (slot, _) = chain::clock()?;
-    let mut r = req.try_borrow_mut()?;
-    if r[rq::STATE] != rq::CLAIMED
-        || r[rq::SEALED] != 0
-        || rd_u32(&r, rq::BUFFER_LEN)? == 0
-        || r[rq::SUBMITTER..rq::SUBMITTER + 32] != *submitter.address().as_array()
-    {
-        return Err(e(err::WRONG_STATE));
-    }
-    if slot > rd_u64(&r, rq::CLAIM_SLOT)?.saturating_add(rd_u64(&r, rq::CLAIM_WINDOW)?) {
-        return Err(e(err::WINDOW));
-    }
-    if slot >= rd_u64(&r, rq::DEADLINE_SLOT)? {
-        return Err(e(err::DEADLINE));
-    }
-    if digest::pad_commitment(&SolKeccak, &pad, &salt) != arr::<32>(&r, rq::PAD_COMMIT)? {
-        return Err(e(err::PAD));
-    }
-    check_buffer(id, &req_addr, &r, buffer)?;
-    let (n_records, resp) = {
-        let b = buffer.try_borrow()?;
-        let records = &b[rq::BUFFER_HEAD..];
-        (pqtlsn_wire::records::tile(records).ok_or(e(err::BUFFER))?, SolKeccak.hashv(&[records]))
-    };
-    if resp != want {
-        return Err(e(err::RESPONSE));
-    }
-    wr(&mut r, rq::RESP_COMMIT, &resp)?;
-    wr(&mut r, rq::N_RECORDS, &n_records.to_le_bytes())?;
-    wr(&mut r, rq::COMMIT_SLOT, &slot.to_le_bytes())?;
-    wr(&mut r, rq::PAD, &pad)?;
-    r[rq::SEALED] = 1;
-    r[rq::STATE] = rq::COMMITTED;
-    Ok(())
-}
-
-/// The last slot the seat's release can land: the deadline, or the end of the release window
-/// after the commitment if that is later ([`rq::release_end`]).
+/// The last slot the seat's release can land: the release window after the commit-by slot its
+/// endorsement signed ([`rq::release_end`]), whenever in that bound the prover committed.
 fn before_release_end(r: &[u8], slot: u64) -> ProgramResult {
-    if slot > rq::release_end(rd_u64(r, rq::DEADLINE_SLOT)?, rd_u64(r, rq::COMMIT_SLOT)?) {
+    if slot > rq::release_end(rd_u64(r, rq::COMMIT_BY)?) {
         return Err(e(err::DEADLINE));
     }
     Ok(())
 }
 
-/// The seat releases its masked secret, `SATS_0 xor pad`. The signature is over the commitment
-/// stored now (statement digest, response commitment, record count) and the masked secret, so it
-/// is worth nothing for any other commitment; the leaf is marked used. Taken once, before the
-/// release window ends, and only if the masked secret xor the pad the prover posted is the secret
-/// the statement commits to: the request is then released, and its open state keyed. A seat
-/// whose release is not that secret lands nothing, and the request expires with the seat silent.
-/// So does an attested seat whose registration has lapsed ([`attestation_counts`]).
+/// The serving seat releases its masked secret, `SATS_0 xor pad`, with the token that opens the
+/// release lock its endorsement signed ([`rq::RELEASE_LOCK`]): the token is the seat's consent, and
+/// no other is needed, since the commitment its endorsement named cannot change. Taken once,
+/// before the release window ends, only from the serving seat while its key is unexpired (`Commit`
+/// took the endorsement only if the key outlives the window; an owner that ends it early silences
+/// its own seat), and only if the token opens the lock ([`err::LOCK`]) and the
+/// masked secret xor the pad the prover posted is the secret the statement commits to
+/// ([`err::SATS`]): the request is then released, and its open state keyed. A release that is
+/// neither lands nothing, and the request expires unreleased. The seat account is only read.
 fn release(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     let [payer, req, seat] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
     signer(payer)?;
     load_request(id, req)?;
     check(seat, id, st::LEN, &st::MAGIC)?;
-    if d.len() != MASKED_LEN + jorts::SIG_LEN {
+    if d.len() != MASKED_LEN + TOKEN_LEN {
         return Err(BAD);
     }
     let masked: [u8; MASKED_LEN] = ix_arr(d, 0)?;
-    let sig = &d[MASKED_LEN..];
-    let (slot, unix) = chain::clock()?;
-    let msg = {
-        let r = req.try_borrow()?;
-        if r[rq::STATE] != rq::COMMITTED {
-            return Err(e(err::WRONG_STATE));
-        }
-        if r[rq::SEAT..rq::SEAT + 32] != *seat.address().as_array() {
-            return Err(STATE);
-        }
-        before_release_end(&r, slot)?;
-        SeatRelease {
-            program_id: *id.as_array(),
-            request: *req.address().as_array(),
-            statement_digest: arr(&r, rq::STATEMENT_DIGEST)?,
-            resp_commit: arr(&r, rq::RESP_COMMIT)?,
-            n_records: rd_u32(&r, rq::N_RECORDS)?,
-            masked,
-        }
-        .digest(&SolKeccak)
-    };
+    let token: [u8; TOKEN_LEN] = ix_arr(d, MASKED_LEN)?;
+    let (slot, _) = chain::clock()?;
     let mut r = req.try_borrow_mut()?;
-    let secret = release::open(&SolKeccak, &masked, &arr(&r, rq::PAD)?, &arr(&r, rq::SATS_COMMIT)?).ok_or(e(err::SATS))?;
-    {
-        let mut s = seat.try_borrow_mut()?;
-        seat_live(&s, slot)?;
-        attestation_counts(&s, unix)?;
-        sign_once(&mut s, &msg, sig, true)?;
+    if r[rq::STATE] != rq::COMMITTED {
+        return Err(e(err::WRONG_STATE));
     }
+    if r[rq::SEAT..rq::SEAT + 32] != *seat.address().as_array() {
+        return Err(STATE);
+    }
+    before_release_end(&r, slot)?;
+    seat_live(&seat.try_borrow()?, slot)?;
+    if release::lock(&SolKeccak, &token) != arr::<32>(&r, rq::RELEASE_LOCK)? {
+        return Err(e(err::LOCK));
+    }
+    let secret = release::open(&SolKeccak, &masked, &arr(&r, rq::PAD)?, &arr(&r, rq::SATS_COMMIT)?).ok_or(e(err::SATS))?;
     r[rq::STATE] = rq::RELEASED;
     let t = tail_mut(&mut r)?;
     let mut x = t.readers;
@@ -974,9 +946,10 @@ fn put_result(head: &mut [u8], rows: &mut [u8], k: usize, res: &QueryResult<'_>)
     }
 }
 
-/// Anyone, once the secret is out: open the next `budget` bytes of the sealed buffer. Every call
-/// advances, and opening concludes for every buffer `Seal` took (`tests/open_concludes.rs`), so a
-/// RELEASED request always reaches an outcome `Settle` pays.
+/// Anyone, once the secret is out: open the next `budget` bytes of the committed buffer. Every
+/// call advances, and opening concludes for every buffer `Commit` took
+/// (`sol/client/tests/open_concludes.rs`), so a RELEASED request always reaches an outcome `Settle`
+/// pays.
 fn open(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     let [payer, req, buffer] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
     signer(payer)?;
@@ -998,7 +971,7 @@ fn open(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     let progress = {
         let b = buffer.try_borrow()?;
         let Tail { head, mut readers, open, rows } = tail_mut(&mut r)?;
-        open.open(&SolSha, &mut readers, &b[rq::BUFFER_HEAD..], n_records, budget, check, |k, res| put_result(head, rows, k, &res))
+        open.open(&SolSha, &mut readers, &b[rq::BUFFER_RECORDS..], n_records, budget, check, |k, res| put_result(head, rows, k, &res))
             .map_err(open_err)?
     };
     match progress {
@@ -1049,46 +1022,23 @@ fn conclude(r: &mut [u8], outcome: Outcome, slot: u64) -> ProgramResult {
 // ---------------------------------------------------------------------------------------------
 // Settlement.
 
-/// Pay out the escrow for the request's outcome once nothing can change it, or reopen a pool
-/// request whose claim lapsed. No escrowed amount goes from one party to another unless only that
-/// party's deviation reaches the outcome (design §1, §2.4):
+/// Pay out the escrow for the request's outcome once nothing can change it: [`payout`] of the
+/// outcome, the one table of who is paid what (no escrowed amount goes from one party to another
+/// unless only that party's deviation reaches the outcome, design §1, §2.4). The seat is paid
+/// whenever its release landed but for NO_ANSWER without the response check, the outcome the chain
+/// cannot attribute among the server, the path and the seat; the prover's bond (posted at
+/// `Commit` of a checked pool request) goes to the requester only on [`rq::FAULTED`], which nobody
+/// but the submitter can reach. If the builders' account no longer takes a plain transfer (its
+/// owner closed it or changed it), its share goes to the requester, so it never holds a settlement
+/// up.
 ///
-/// | outcome | prover fee | seat fee | prover's bond |
-/// |---|---|---|---|
-/// | [`rq::FULFILLED`] | prover | seat | prover |
-/// | [`rq::UNANSWERED`] under [`rq::PAY_ON_ANSWER`] | prover | seat | prover |
-/// | [`rq::UNANSWERED`] under [`rq::PAY_ON_MATCH`] | requester | seat | prover |
-/// | [`rq::NO_ANSWER`] under [`rq::CHECK_TAGS`] | requester | seat | prover |
-/// | [`rq::NO_ANSWER`] without it | requester | **requester** | prover |
-/// | [`rq::FAULTED`] | requester | seat | **requester** |
-/// | [`rq::RELEASED`], unopened after [`rq::OPEN_GRACE`] | requester | seat | prover |
-/// | [`rq::EXPIRED_SEAT_SILENT`] | requester | requester | prover |
-/// | [`rq::EXPIRED_UNCOMMITTED`] | requester | requester | prover |
-/// | a lapsed claim, reopened | (escrowed) | (escrowed) | prover |
-///
-/// The seat is paid whenever its release landed: that is its work, and the chain sees it; except
-/// NO_ANSWER without the response check, the outcome the chain cannot attribute among the server,
-/// the path and the seat (a seat that inputs a wrong transcript hash makes every key wrong and the
-/// server alert, and the honest prover, unable to check, commits it), so nobody is paid from it. A
-/// requester that wants seats paid for a server's own failures chooses [`rq::CHECK_TAGS`], under
-/// which a spoiled key never reaches a commitment. Which unmatched answers pay the prover is the requester's
-/// choice at creation ([`rq::PROVER_PAY`]).
-///
-/// The bond ([`rq::bond`]: the seat fee and its builders' share) is posted only by a pool prover
-/// at `Claim` of a request under [`rq::CHECK_TAGS`], and goes to the requester only on
-/// [`rq::FAULTED`], which nobody but the submitter can reach: the requester is then made whole,
-/// having paid the seat for a release the prover's commitment wasted. On every other outcome it
-/// returns to the prover with the prover fee's account ([`dregg::token_account`] of the
-/// submitter), a lapsed claim's as the request reopens. A self-proving requester posts no bond:
-/// a [`rq::FAULTED`] request of its own pays as [`rq::NO_ANSWER`] does.
-///
-/// Each fee's builders' share ([`rq::BUILDER_ON_PROVER`], [`rq::BUILDER_ON_SEAT`], as stored at
-/// creation) goes to the builders when that fee goes to its worker, and to the requester when the
-/// fee does: on an outcome where nobody is paid, the builders are not either. The builders'
-/// account must be the derived one; if it no longer takes a plain transfer (its owner closed it
-/// or changed it), its share goes to the requester, so it never holds a settlement up. Every unit
-/// escrowed is paid out or stays in the escrow for the requester: the requester's part is what is
-/// left.
+/// A committed request with no release by [`rq::release_end`] expires. Under the authenticated
+/// engine the seat endorsed the statement and nothing more was needed from the prover: the silence
+/// is the serving seat's, logged against it ([`silent_event`], [`rq::EXPIRED_SEAT_SILENT`]). Under
+/// the asymmetric engine the seat endorses before the prover's proof of its garbling and releases
+/// only if it verifies, so the chain cannot tell a silent seat from a failed proof: it logs nobody
+/// ([`rq::EXPIRED_UNRELEASED`]). An open request past its deadline is
+/// [`rq::EXPIRED_UNCOMMITTED`].
 ///
 /// The requester's part is paid only if `requester_token` is a DREGG account of the requester's
 /// that takes a plain transfer ([`dregg::account_takes`]); with nothing owed it is not read at
@@ -1097,16 +1047,15 @@ fn conclude(r: &mut [u8], outcome: Outcome, slot: u64) -> ProgramResult {
 /// delays only its own refund, never the workers' fees (review 3.4).
 ///
 /// A concluded request was concluded by the seat's release, so it settles at once and the seat's
-/// owner is paid. A [`rq::RELEASED`] request waits for anyone to open its sealed buffer to the
+/// owner is paid. A [`rq::RELEASED`] request waits for anyone to open its committed buffer to the
 /// end, until [`rq::OPEN_GRACE`] past its release end: then it settles unopened, the seat paid for
 /// its release, the prover fee back to the requester (no outcome was reached, and anyone, the
 /// prover included, could have opened it).
 ///
-/// A pool request still claimed when its claim window ends with nothing sealed, before its
-/// deadline, reopens ([`reopen`]; a `Claim` does the same itself).
-///
-/// The seat may have closed since (`CloseSeat`): its tombstone keeps the owner, who is paid for a
-/// release that landed before the close.
+/// `seat` is read only for a committed request, and must be its serving seat ([`rq::SEAT`]). It
+/// may have closed since (`CloseSeat`): its tombstone keeps the owner, who is paid for a release
+/// that landed before the close. An uncommitted request has no serving seat, and the account is
+/// not read.
 fn settle(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     let [req, escrow, seat, prover_token, requester_token, owner_token, mint, token, builder_token] = a else {
         return Err(ProgramError::NotEnoughAccountKeys);
@@ -1115,7 +1064,6 @@ fn settle(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
         return Err(BAD);
     }
     load_request(id, req)?;
-    let owner = seat_owner(id, seat)?;
     // The wallet the request escrowed the builders' shares for (F3).
     let wallet = arr::<32>(&req.try_borrow()?, rq::BUILDER_WALLET)?;
     if builder_token.address() != &chain::builder_address(&wallet) {
@@ -1124,52 +1072,47 @@ fn settle(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     let dec = dregg::dregg_decimals(mint)?;
     let (slot, _) = chain::clock()?;
     let req_addr = Address::new_from_array(*req.address().as_array());
-    let (state, expired, fees, bond, prover_pay, checked, submitter, requester, nonce, bump) = {
+    let (expired, pay, submitter, owner, requester, nonce, bump) = {
         let mut r = req.try_borrow_mut()?;
         if r[rq::SETTLED] != 0 {
             return Err(e(err::WRONG_STATE));
         }
-        if r[rq::SEAT..rq::SEAT + 32] != *seat.address().as_array() {
-            return Err(STATE);
-        }
         check_escrow_at(id, &req_addr, &r, escrow)?;
-        // What the escrow holds of the claimant's: read before anything below changes it.
-        let bond = if rq::bond_posted(&r).ok_or(STATE)? { rq::bond(&r).ok_or(STATE)? } else { 0 };
-        if claim_lapsed(&r, slot)? {
-            // Nothing is paid but the lapsed claimant's bond, back: the request waits for another
-            // prover.
-            let lapsed = arr::<32>(&r, rq::SUBMITTER)?;
-            reopen(&mut r)?;
-            if bond == 0 {
-                return Ok(());
+        let committed = r[rq::STATE] != rq::OPEN;
+        // The serving seat's owner, for a committed request; an uncommitted one has none.
+        let owner = if committed {
+            if r[rq::SEAT..rq::SEAT + 32] != *seat.address().as_array() {
+                return Err(STATE);
             }
-            let (requester, nonce, bump) = request_signer_parts(&r)?;
-            drop(r);
-            dregg::token_account(prover_token, Some(&lapsed))?;
-            let seeds = [Seed::from(REQUEST_SEED), Seed::from(&requester), Seed::from(&nonce), Seed::from(&bump)];
-            return dregg::transfer(token, escrow, mint, prover_token, req, bond, dec, &[Signer::from(&seeds)]);
-        }
+            Some(seat_owner(id, seat)?)
+        } else {
+            None
+        };
         let deadline = rd_u64(&r, rq::DEADLINE_SLOT)?;
-        let commit = rd_u64(&r, rq::COMMIT_SLOT)?;
+        let release_end = rq::release_end(rd_u64(&r, rq::COMMIT_BY)?);
         let submitter = arr::<32>(&r, rq::SUBMITTER)?;
         let mut state = r[rq::STATE];
         let mut expired = 0;
         match state {
-            rq::OPEN | rq::CLAIMED => {
+            rq::OPEN => {
                 if slot <= deadline {
                     return Err(e(err::TOO_EARLY));
                 }
                 expired = rq::EXPIRED_UNCOMMITTED;
             }
             rq::COMMITTED => {
-                if slot <= rq::release_end(deadline, commit) {
+                if slot <= release_end {
                     return Err(e(err::TOO_EARLY));
                 }
-                expired = rq::EXPIRED_SEAT_SILENT;
+                // Silence after the seat's endorsement is the seat's only where nothing more was
+                // needed from the prover: the commitment landed before the seat's own commit-by
+                // slot, while it still waited with its token journaled, its key outliving the
+                // window and the window counted from that slot.
+                expired = if r[rq::ENGINE] == ENGINE_AUTHENTICATED { rq::EXPIRED_SEAT_SILENT } else { rq::EXPIRED_UNRELEASED };
             }
-            // Released: anyone opens the sealed buffer to its conclusion first, for a grace.
+            // Released: anyone opens the committed buffer to its conclusion first, for a grace.
             rq::RELEASED => {
-                if slot <= rq::release_end(deadline, commit).saturating_add(rq::OPEN_GRACE) {
+                if slot <= release_end.saturating_add(rq::OPEN_GRACE) {
                     return Err(e(err::TOO_EARLY));
                 }
             }
@@ -1178,58 +1121,49 @@ fn settle(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
         }
         if expired != 0 {
             state = rq::EXPIRED;
+        }
+        // What each party is paid, read from the unsettled account (`account::payout`, the one rule
+        // the clients read too).
+        let pay = payout(&r, state).ok_or(ProgramError::ArithmeticOverflow)?;
+        if expired != 0 {
             r[rq::STATE] = state;
             wr(&mut r, rq::RESULT_CODE, &expired.to_le_bytes())?;
         }
         r[rq::SETTLED] = 1;
         wr(&mut r, rq::SETTLE_SLOT, &slot.to_le_bytes())?;
         let (requester, nonce, bump) = request_signer_parts(&r)?;
-        let fees = [rd_u64(&r, rq::PROVER_FEE)?, rd_u64(&r, rq::SEAT_FEE)?, rd_u64(&r, rq::BUILDER_ON_PROVER)?, rd_u64(&r, rq::BUILDER_ON_SEAT)?];
-        let checked = rq::check(&r).ok_or(STATE)? & rq::CHECK_TAGS != 0;
-        (state, expired, fees, bond, rq::prover_pay(&r).ok_or(STATE)?, checked, submitter, requester, nonce, bump)
+        (expired, pay, submitter, owner, requester, nonce, bump)
     };
     let seeds = [Seed::from(REQUEST_SEED), Seed::from(&requester), Seed::from(&nonce), Seed::from(&bump)];
     let sg = [Signer::from(&seeds)];
-    let pay = |to: &AccountView, amount: u64| if amount == 0 { Ok(()) } else { dregg::transfer(token, escrow, mint, to, req, amount, dec, &sg) };
+    let transfer = |to: &AccountView, amount: u64| dregg::transfer(token, escrow, mint, to, req, amount, dec, &sg);
     if expired == rq::EXPIRED_SEAT_SILENT {
         silent_event(&req_addr, seat.address());
     }
-    let [prover_fee, seat_fee, builder_on_prover, builder_on_seat] = fees;
-    let prover_paid = state == rq::FULFILLED || (state == rq::UNANSWERED && prover_pay == rq::PAY_ON_ANSWER);
-    // Every concluded outcome, and a released request settled unopened, was reached by the seat's
-    // release; NO_ANSWER without the check pays nobody (the table above).
-    let seat_paid = expired == 0 && (state != rq::NO_ANSWER || checked);
-    // The bond back to the prover on every outcome but a fault; on a fault it is the requester's.
-    let bond_back = if state == rq::FAULTED { 0 } else { bond };
-    let to_prover = (if prover_paid { prover_fee } else { 0 }).checked_add(bond_back).ok_or(ProgramError::ArithmeticOverflow)?;
-    let to_seat = if seat_paid { seat_fee } else { 0 };
-    let funded = prover_fee.checked_add(seat_fee).and_then(|f| f.checked_add(builder_on_prover)?.checked_add(builder_on_seat)?.checked_add(bond));
-    let funded = funded.ok_or(ProgramError::ArithmeticOverflow)?;
-    // At most `builder_on_prover + builder_on_seat`, which `funded` bounds.
-    let builders_earned = (if prover_paid { builder_on_prover } else { 0 }) + (if seat_paid { builder_on_seat } else { 0 });
-    let to_builder = if builders_earned > 0 && dregg::account_takes(builder_token, &wallet)? { builders_earned } else { 0 };
-    // Each part is at most its own terms of `funded`.
-    let to_requester = funded - to_prover - to_seat - to_builder;
+    // The builders' shares go to the requester if the builders' account no longer takes them.
+    let to_builder = if pay.builders > 0 && dregg::account_takes(builder_token, &wallet)? { pay.builders } else { 0 };
+    let to_requester = pay.requester + (pay.builders - to_builder);
     if to_builder > 0 {
-        pay(builder_token, to_builder)?;
+        transfer(builder_token, to_builder)?;
     }
-    if to_prover > 0 {
+    if pay.prover > 0 {
         dregg::token_account(prover_token, Some(&submitter))?;
-        pay(prover_token, to_prover)?;
+        transfer(prover_token, pay.prover)?;
     }
-    if to_seat > 0 {
-        dregg::token_account(owner_token, Some(&owner))?;
-        pay(owner_token, to_seat)?;
+    if pay.seat > 0 {
+        // A seat is paid only for a release, so only for a committed request, which has an owner.
+        dregg::token_account(owner_token, Some(&owner.ok_or(STATE)?))?;
+        transfer(owner_token, pay.seat)?;
     }
     // Otherwise it stays in the escrow, for `CloseRequest`.
     if to_requester > 0 && dregg::account_takes(requester_token, &requester)? {
-        pay(requester_token, to_requester)?;
+        transfer(requester_token, to_requester)?;
     }
     Ok(())
 }
 
-/// The owner of the request's seat, live ([`st::MAGIC`]) or closed ([`st::CLOSED_MAGIC`], whose
-/// tombstone keeps it).
+/// The owner of the request's serving seat, live ([`st::MAGIC`]) or closed ([`st::CLOSED_MAGIC`],
+/// whose tombstone keeps it).
 fn seat_owner(id: &Address, seat: &AccountView) -> Result<[u8; 32], ProgramError> {
     if check(seat, id, st::LEN, &st::MAGIC).is_ok() {
         return arr(&seat.try_borrow()?, st::OWNER);
@@ -1238,17 +1172,18 @@ fn seat_owner(id: &Address, seat: &AccountView) -> Result<[u8; 32], ProgramError
     arr(&seat.try_borrow()?, st::CLOSED_OWNER)
 }
 
-/// Log the seat that had not released when the request expired as its:
-/// `[pqtlsn/silent, request (32), seat (32)]`.
+/// Log the seat whose silence after its endorsement expired the request:
+/// `[event::SILENT_TAG, request (32), seat (32)]`.
 fn silent_event(req: &Address, seat: &Address) {
-    let parts: [&[u8]; 3] = [SILENT_EVENT, req.as_ref(), seat.as_ref()];
+    let parts: [&[u8]; 3] = [event::SILENT_TAG, req.as_ref(), seat.as_ref()];
     chain::log_data(&parts);
 }
 
-/// Tag of the event [`silent_event`] logs.
-pub const SILENT_EVENT: &[u8] = b"pqtlsn/silent";
-
-/// Anyone: a buffer's rent back to the key that made it (see `ix::CLOSE_BUFFER`).
+/// A buffer's rent back to the key that made it (see `ix::CLOSE_BUFFER`). The request's own buffer
+/// (the one its `Commit` took) waits for settlement. A buffer no `Commit` took (its head zero)
+/// closes at once, by anyone once its request is no longer open (committed with another buffer,
+/// expired, or gone), and by its maker alone (`submitter` signing) while the request is open: a
+/// stranger cannot destroy a prover's upload before its `Commit`.
 fn close_buffer(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     let [req, buffer, submitter] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
     if !d.is_empty() {
@@ -1256,20 +1191,14 @@ fn close_buffer(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult 
     }
     // The rent goes only to the key that made the buffer for this request: its address is
     // `create_with_seed(submitter, buffer_seed(request), program)`.
-    let seed = rq::buffer_seed(req.address().as_array());
-    if !buffer.owned_by(id)
-        || *buffer.address().as_array() != SolSha.hashv(&[submitter.address().as_ref(), &seed, id.as_ref()])
-        || buffer.data_len() < rq::BUFFER_HEAD
-    {
+    own_buffer(id, req.address(), submitter.address(), buffer).map_err(|_| STATE)?;
+    if buffer.data_len() < rq::BUFFER_HEAD {
         return Err(STATE);
     }
     let head = arr::<32>(&buffer.try_borrow()?, 0)?;
     if head != *req.address().as_array() && head != [0; 32] {
         return Err(STATE);
     }
-    // The request's own buffer waits for settlement. Any other is an orphan, closed at once: made
-    // and never committed, or the upload of a claim that lapsed unsealed (`Settle` reopened the
-    // request), or one whose request is gone.
     if load_request(id, req).is_ok() {
         let mut r = req.try_borrow_mut()?;
         if r[rq::BUFFER..rq::BUFFER + 32] == *buffer.address().as_array() {
@@ -1277,6 +1206,8 @@ fn close_buffer(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult 
                 return Err(e(err::WRONG_STATE));
             }
             wr(&mut r, rq::BUFFER_LEN, &0u32.to_le_bytes())?;
+        } else if r[rq::STATE] == rq::OPEN && r[rq::SETTLED] == 0 && !submitter.is_signer() {
+            return Err(SIGNER);
         }
     }
     close_into(buffer, submitter)

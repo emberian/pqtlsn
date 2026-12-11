@@ -197,20 +197,25 @@ fn the_clear_engine_applies_the_same_checks() {
     assert_eq!(clear.handshake(&ch, &sh).unwrap_err(), MpcError::KeyShareConsumed);
 }
 
-/// A notary that garbles wrong half-gate rows is caught by the prover's batch check of the AND
-/// gates (KRRW18); a prover that announces a wrong masked AND output is caught by the notary's
+/// A notary that garbles wrong half-gate rows (before the `ClientHello`, where the handshake
+/// stage is garbled) is caught by the prover's batch check of the AND gates (KRRW18) when the
+/// handshake runs; a prover that announces a wrong masked AND output is caught by the notary's
 /// half of the same check. The key share is gone either way.
 #[test]
 fn a_deviating_party_aborts_the_handshake() {
+    use pqtlsn_mpc::party::{all_ok, run_all};
+    use pqtlsn_mpc::session::SessionParty;
     let _g = serial();
     for (cheater, fault, check) in [(1usize, Fault::GarbledRow, Check::Garbling), (0, Fault::MaskedOutput, Check::Garbling)] {
         let group = NamedGroup::MlKem768;
         let (_, policy) = test_pki();
         let mut s = Session::unprepared(cfg(group), policy).unwrap();
         s.setup().unwrap();
-        let share = s.client_key_share().unwrap();
-        let (ch, sh) = hellos(group, &share);
+        // Key generation honest; the deviation from the stages garbled ahead on.
+        let share = all_ok(run_all(&mut s.parties, SessionParty::keygen)).unwrap().remove(0);
         s.parties[cheater].party.inject_fault(fault);
+        all_ok(run_all(&mut s.parties, SessionParty::garble_ahead)).unwrap();
+        let (ch, sh) = hellos(group, &share);
         assert_eq!(s.handshake(&ch, &sh).unwrap_err(), MpcError::Cheat { check, peer: Some(cheater) }, "{fault:?}");
         assert!(s.key_consumed_everywhere());
         assert!(s.application_keys().is_err());
@@ -226,4 +231,87 @@ fn a_bad_triple_aborts_preprocessing() {
     session.parties[1].party.inject_fault(Fault::TripleShare);
     assert_eq!(session.prepare().unwrap_err(), MpcError::Cheat { check: Check::Triple, peer: None });
     assert_eq!(session.pool(), (0, 0));
+}
+
+/// Study D2 (S3): a seat that inputs another transcript hash through the server `Finished` than
+/// the one every other party holds would make `SATS_0`, the client keys and the SATS commitment
+/// from it. Every party inputs the hash to the application stage, and its differ bits
+/// (`PqTlsn.Circuit.Agree.differ_eval`), opened to every party, end the session there: no request
+/// record is made, the server sees no request, and no seat signs a statement. Under both engines,
+/// with one seat (against the prover) and with two (seat 2 against seat 1). The control: the
+/// honest session's bits are clear, so it runs through.
+#[test]
+fn a_seat_with_another_transcript_hash_ends_the_session_at_the_application_stage() {
+    use pqtlsn_mpc::session::Engine;
+    let _g = serial();
+    for (engine, mode, cheater) in [
+        (Engine::Authenticated, Mode::TwoParty, 1),
+        (Engine::Asymmetric, Mode::TwoParty, 1),
+        (Engine::Authenticated, Mode::Quorum { seats: 2, threshold: 2 }, 2),
+    ] {
+        for fault in [Fault::None, Fault::WrongTranscript] {
+            let (pki, policy) = test_pki();
+            let mut c = cfg(NamedGroup::MlKem768);
+            c.engine = engine;
+            c.mode = mode;
+            let mut s = Session::unprepared(c, policy).unwrap();
+            s.parties[cheater].party.inject_fault(fault);
+            s.prepare().unwrap();
+            let (r, seen) = run_against_test_server(&mut s, pki, ServerFault::None, REQUEST, &[]);
+            if fault == Fault::None {
+                let n = r.unwrap_or_else(|e| panic!("{engine:?} {mode:?}: {e:?} {:?}", s.last_errors));
+                assert_eq!(n.release.server_application_traffic_secret, seen.sats, "{engine:?} {mode:?}");
+                continue;
+            }
+            assert_eq!(r.err(), Some(MpcError::Cheat { check: Check::PublicInput, peer: None }), "{engine:?} {mode:?}");
+            assert_eq!(s.phases.last().map(|p| p.name), Some("application-keys"), "{engine:?} {mode:?}");
+            assert!(seen.request.is_empty(), "{engine:?} {mode:?}: the server received no request");
+            assert!(s.parties.iter().all(|p| p.request_records().is_empty() && p.signed_statement().is_none()), "{engine:?} {mode:?}");
+        }
+    }
+}
+
+/// GLM construction D at the session: under the response check the seat endorses exactly the
+/// records the commit rule admitted of those it checked, by their commitment. A prover that shows
+/// the seat any other records for its endorsement gets none, and nothing is committed; the honest
+/// control commits the admitted records.
+#[test]
+fn a_prover_showing_other_records_than_the_checked_ones_gets_no_endorsement() {
+    use pqtlsn_mpc::release::Ledger;
+    use pqtlsn_mpc::session::{Engine, ResponseCheck};
+    let _g = serial();
+    for engine in [Engine::Authenticated, Engine::Asymmetric] {
+        for fault in [Fault::None, Fault::OtherRecords] {
+            let ledger = Ledger::new(std::time::Duration::from_secs(60));
+            let context = [0x5c; 32];
+            ledger.open(context);
+            let mut c = cfg(NamedGroup::MlKem768);
+            c.engine = engine;
+            c.release = pqtlsn_wire::table::Release::Deferred;
+            c.context = context;
+            c.response_check = ResponseCheck::Tags;
+            let (pki, policy) = test_pki();
+            let mut s = Session::unprepared(c, policy).unwrap();
+            s.parties[0].set_deferred_prover(ledger.prover());
+            s.parties[1].set_deferred_seat(ledger.seat());
+            s.parties[0].party.inject_fault(fault);
+            s.prepare().unwrap();
+            let (r, _) = run_against_test_server(&mut s, pki, ServerFault::None, REQUEST, &[]);
+            let committed = ledger.entry(&context).unwrap().commitment;
+            if fault == Fault::None {
+                r.unwrap_or_else(|e| panic!("{engine:?}: {e:?} {:?}", s.last_errors));
+                assert!(committed.is_some(), "{engine:?}: the honest session commits");
+                continue;
+            }
+            // The seat's own refusal: it compared the records with the ones its check admitted.
+            // (The endorsement also names their commitment, so even a seat that skipped the
+            // comparison would leave the prover's true records unendorsed; the error says which
+            // stopped it.)
+            let refused = MpcError::Refused("the records to commit are not the ones the response check admitted");
+            assert!(r.is_err(), "{engine:?}: other records got an endorsement");
+            assert!(s.last_errors.iter().any(|e| e.as_ref() == Some(&refused)), "{engine:?}: {:?}", s.last_errors);
+            assert_eq!(committed, None, "{engine:?}: nothing committed");
+            assert!(s.parties.iter().all(|p| p.signed_statement().is_none()), "{engine:?}");
+        }
+    }
 }

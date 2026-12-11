@@ -124,9 +124,9 @@ pub fn rotate(g: &Global, a: RotateArgs, out: &mut Out) -> Res<()> {
     let landed = ctx.chain.send("rotate_seat_root", &[ix.rotate_seat_root(payer.address(), seat, &new_pk, expiry, &sig)], &[&payer])?;
     out.note(landed.line());
     swap(&dir, epoch)?;
-    let left = Keys::read(&dir)?.release_key()?.releases_left();
+    let left = Keys::read(&dir)?.release_key()?.endorsements_left();
     out.line(format!(
-        "seat {} rotated to release key {} (epoch {}, {} releases left, expiring at slot {expiry}); restart `pqtlsn-sol seat run {}`",
+        "seat {} rotated to release key {} (epoch {}, {} endorsed sessions left, expiring at slot {expiry}); restart `pqtlsn-sol seat run {}`",
         b58(&seat),
         hex(&new_pk),
         epoch + 1,
@@ -136,7 +136,7 @@ pub fn rotate(g: &Global, a: RotateArgs, out: &mut Out) -> Res<()> {
     out.set("seat", b58(&seat));
     out.set("release_key", hex(&new_pk));
     out.set("epoch", epoch + 1);
-    out.set("releases_left", left);
+    out.set("endorsements_left", left);
     out.set("expiry_slot", expiry);
     out.set("tx", landed.json());
     Ok(())

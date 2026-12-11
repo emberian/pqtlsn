@@ -47,6 +47,6 @@ fuzz_target!(|data: &[u8]| {
             let line = line.strip_suffix(b"\r").unwrap_or(line);
             line.len() > 15 && line[..15].eq_ignore_ascii_case(b"content-length:") && matches!(line.last(), Some(b' ' | b'\t'))
         });
-        assert!(cl_ows || matches!(completeness(resp), Ok(Completeness::Complete)));
+        assert!(cl_ows || matches!(completeness(resp, "GET"), Ok(Completeness::Complete)));
     }
 });

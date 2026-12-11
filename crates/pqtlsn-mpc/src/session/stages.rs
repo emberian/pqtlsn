@@ -28,10 +28,10 @@ pub(super) fn everyone(n: usize) -> Vec<usize> {
 
 /// Decode, G, HKDF-Extract and the handshake-phase Derive-Secrets. Opens nothing: keeps
 /// `CHTS || SHTS` (opened by [`open_stage`] once every party holds the server flight) and the
-/// master secret. The transcript hash through the `ServerHello` is the seats' input
-/// ([`transcript_input`], declared after the key shares; with several seats their disagreement
-/// flag is the one output), so the stage depends only on `H(ek)` and is built, and under the
-/// asymmetric engine garbled, before the `ClientHello` ([`SessionParty::garble_ahead`]).
+/// master secret. The transcript hash through the `ServerHello` is every party's input
+/// ([`transcript_input`], declared after the key shares; the differ bits are the one output), so
+/// the stage depends only on `H(ek)` and is built, and under the asymmetric engine garbled, before
+/// the `ClientHello` ([`SessionParty::garble_ahead`]).
 #[must_use]
 pub fn handshake_stage(cfg: &Config, ek_hash: &[u8; 32]) -> Stage {
     let n = cfg.computing();
@@ -40,7 +40,7 @@ pub fn handshake_stage(cfg: &Config, ek_hash: &[u8; 32]) -> Stage {
     let mut b = Builder::new();
     let width = gadgets::decode_rounding_bits(n).expect("Config::check refuses more than five computing parties");
     let w_in: Vec<Vec<Bits>> = (0..n).map(|p| (0..256).map(|_| b.inputs(p, width)).collect()).collect();
-    let id = stage_id("handshake", &[&cfg.group.id().to_be_bytes(), &cfg.suite.id().to_be_bytes(), &[n as u8], ek_hash]);
+    let id = stage_id("handshake", &[&cfg.group.id().to_be_bytes(), &cfg.suite.id().to_be_bytes(), &[n as u8], ek_hash, AGREED]);
     // ML-KEM groups with SHA-256: the Lean-emitted program `handshake_mlkem_sha256_n*_k*.prog`,
     // proved to output CHTS ‖ SHTS ‖ MS of RFC 8446 §7.1 on K = SHA3-512(m ‖ H(ek))[..32], where
     // m is the decode of the rounded shares (`PqTlsn.Circuit.Handshake.handshake_eval`, composed
@@ -72,60 +72,62 @@ pub fn handshake_stage(cfg: &Config, ek_hash: &[u8; 32]) -> Stage {
     x.extend(hello_hash);
     x.extend(u_in.into_iter().flatten());
     let keep = program.prog().instantiate(&mut b, &x);
-    Stage { id, circuit: b.finish(), carried: vec![], outputs: agree_output(agree, n), keep }
+    Stage { id, circuit: b.finish(), carried: vec![], outputs: vec![agree_output(agree, n)], keep }
 }
+
+/// In the id of every stage that takes the transcript hash through [`transcript_input`]: the
+/// prover's hash is compared too.
+const AGREED: &[u8] = b"transcript/prover-and-seats";
 
 /// A transcript hash of `len` bytes as circuit input, so that a stage can be built, and garbled,
-/// before the hash exists (the handshake stage before the `ClientHello`). The bits are seat 1's
-/// input; the prover supplies none, so it cannot substitute another transcript. With several
-/// seats every seat inputs the hash and the returned flag (opened to every party by
-/// [`agree_output`]) is set unless all seats input the same bits; each party then refuses. Its
-/// cost is `8 len` AND gates per seat beyond the first. A seat that inputs a wrong hash only makes the
-/// derived secrets wrong (the server flight then fails to verify), which any seat can do by
-/// aborting.
-pub(crate) fn transcript_input(b: &mut Builder, n: usize, len: usize) -> (Bits, Option<Bit>) {
+/// before the hash exists (the handshake stage before the `ClientHello`). Every party inputs the
+/// hash it computed itself; the stage computes with seat 1's bits, and the returned differ bits
+/// compare the prover's with seat 1's and seat 1's with each further seat's, each by the
+/// Lean-emitted `transcript_differ_h32` / `transcript_differ_h48`
+/// (`PqTlsn.Circuit.Agree.differ_eval`: set exactly when the two inputs differ). [`agree_output`]
+/// opens them to every party and [`check_agree`] refuses the stage unless every one is clear, so
+/// neither a seat nor the prover can make the stage's secrets from another transcript than the
+/// one every other party holds. Cost: `8 len - 1` AND gates per seat.
+pub(crate) fn transcript_input(b: &mut Builder, n: usize, len: usize) -> (Bits, Vec<Bit>) {
+    let program = match len {
+        32 => crate::xorand::Program::TranscriptDifferH32,
+        48 => crate::xorand::Program::TranscriptDifferH48,
+        _ => unreachable!("no TLS 1.3 hash of {len} bytes"),
+    };
+    let differ = |b: &mut Builder, x: &[Bit], y: &[Bit]| {
+        let mut io = x.to_vec();
+        io.extend_from_slice(y);
+        program.prog().instantiate(b, &io)
+    };
+    let prover = b.inputs(0, 8 * len);
     let first = b.inputs(1, 8 * len);
-    let mut differ: Option<Bit> = None;
+    let mut bits = differ(b, &prover, &first);
     for seat in 2..n {
         let other = b.inputs(seat, 8 * len);
-        for (x, y) in first.iter().zip(&other) {
-            let d = b.xor(*x, *y);
-            differ = Some(match differ {
-                None => d,
-                Some(acc) => {
-                    let both = b.and(acc, d);
-                    let either = b.xor(acc, d);
-                    b.xor(either, both)
-                }
-            });
-        }
+        bits.extend(differ(b, &first, &other));
     }
-    (first, differ)
+    (first, bits)
 }
 
-/// The seats-disagree flag of [`transcript_input`], opened to every party (none with one seat).
-pub(crate) fn agree_output(differ: Option<Bit>, n: usize) -> Vec<Output> {
-    differ.map(|d| Output { bits: vec![d], to: everyone(n) }).into_iter().collect()
+/// The differ bits of [`transcript_input`], opened to every party.
+pub(crate) fn agree_output(differ: Vec<Bit>, n: usize) -> Output {
+    Output { bits: differ, to: everyone(n) }
 }
 
-/// This party's input bits for a transcript hash taken by [`transcript_input`]: the hash at every
-/// seat, nothing at the prover.
+/// This party's input bits for a transcript hash taken by [`transcript_input`]: every party
+/// inputs the hash it holds.
 #[must_use]
-pub fn transcript_bits(me: usize, hash: &[u8]) -> Vec<u8> {
-    if me == 0 {
-        Vec::new()
-    } else {
-        to_bits(hash)
-    }
+pub fn transcript_bits(hash: &[u8]) -> Vec<u8> {
+    to_bits(hash)
 }
 
-/// Refuse a stage whose seats input different transcript hashes (output `at`, present with more
-/// than one seat).
-pub(super) fn check_agree(out: &crate::garble::StageResult, at: usize, n: usize) -> Result<()> {
-    if n > 2 && out.outputs.get(at).and_then(|o| o.as_deref()) != Some(&[0]) {
-        return Err(MpcError::Cheat { check: Check::PublicInput, peer: None });
+/// Refuse a stage in which two parties input different transcript hashes (output `at`, the
+/// differ bits of [`transcript_input`]), before any secret it keeps is used.
+pub(super) fn check_agree(out: &crate::garble::StageResult, at: usize) -> Result<()> {
+    match out.outputs.get(at).and_then(|o| o.as_deref()) {
+        Some(bits) if !bits.is_empty() && bits.iter().all(|b| *b == 0) => Ok(()),
+        _ => Err(MpcError::Cheat { check: Check::PublicInput, peer: None }),
     }
-    Ok(())
 }
 
 /// The noise of key generation: for each of the `2 k 256` coefficients of `s || e`, every party's
@@ -176,9 +178,9 @@ pub fn open_stage(cfg: &Config, tag: &str, handles: &[Handle], binding: &[u8]) -
 /// From the master secret: the client write key and IV (kept), `SATS_0 xor pad` as Shamir
 /// shares, one private output per seat, and [`crate::quorum::sats_commitment`] of `SATS_0` to
 /// every party (output index `seats`; under deferred release followed there by
-/// [`crate::quorum::pad_commitment`]). The transcript hash through the server `Finished` is the
-/// seats' input ([`transcript_input`]; with several seats their disagreement flag is output
-/// `seats + 1`), so the stage can be built before the hash exists.
+/// [`crate::quorum::pad_commitment`]). The transcript hash through the server `Finished` is every
+/// party's input ([`transcript_input`]; the differ bits are output `seats + 1`), so the stage can
+/// be built before the hash exists.
 #[must_use]
 pub fn application_stage(cfg: &Config, master: &[Handle]) -> Stage {
     let n = cfg.computing();
@@ -187,7 +189,7 @@ pub fn application_stage(cfg: &Config, master: &[Handle]) -> Stage {
     let (seats, t) = (cfg.mode.seats(), cfg.mode.threshold());
     let mut b = Builder::new();
     let ms = b.carried(8 * hl);
-    // The transcript hash through the server Finished: the seats' first inputs.
+    // The transcript hash through the server Finished: every party's first inputs.
     let (handshake_hash, agree) = transcript_input(&mut b, n, hl);
     // RFC 8446 §7.1/§7.3: SATS_0, the client write key and IV, and the commitment
     // Keccak-256("pqtlsn/sats" ‖ SATS_0) ([`crate::quorum::sats_commitment`]): the Lean-emitted
@@ -217,12 +219,13 @@ pub fn application_stage(cfg: &Config, master: &[Handle]) -> Stage {
         (out[s..2 * s].to_vec(), keep, out[2 * s + kv..].to_vec())
     };
     let mut outputs = sats_release(&mut b, cfg, &sats, &commitment);
-    outputs.extend(agree_output(agree, n));
-    let mut id_parts: Vec<&[u8]> = Vec::with_capacity(3);
+    outputs.push(agree_output(agree, n));
+    let mut id_parts: Vec<&[u8]> = Vec::with_capacity(4);
     let suite_id = cfg.suite.id().to_be_bytes();
     let shape = [n as u8, seats as u8, t as u8];
     id_parts.push(&suite_id);
     id_parts.push(&shape);
+    id_parts.push(AGREED);
     // The release circuit (`sats_release`) in the id.
     let release = release_id_part(cfg);
     if !release.is_empty() {
@@ -414,8 +417,21 @@ pub(super) fn record_stages(cfg: &Config, seq: u64, inner: &[u8], classes: &[Byt
     }
 }
 
+/// Whether a session made under `cfg` runs the response check ([`crate::respcheck`]): a
+/// two-party deferred ChaCha20-Poly1305 session whose configuration asks for it, or a prepared
+/// one ([`BindAt::Message`]), which learns at its bind whether it does.
+pub(crate) fn may_check_response(cfg: &Config) -> bool {
+    cfg.release == pqtlsn_wire::table::Release::Deferred
+        && cfg.computing() == 2
+        && cfg.suite == CipherSuite::ChaCha20Poly1305Sha256
+        && (cfg.response_check != ResponseCheck::Off || cfg.bind == BindAt::Message)
+}
+
 /// Authenticated bits and AND triples a whole session consumes, with a margin: the exact gate
-/// count depends slightly on the public constants folded into the circuits.
+/// count depends slightly on the public constants folded into the circuits. A session that may
+/// run the response check ([`may_check_response`]) includes it for a response of
+/// [`crate::respcheck::EXPECTED_RESPONSE`] (T3: its material made before the server answers); a
+/// response with more or longer records makes the rest on demand.
 #[must_use]
 pub fn preprocessing_budget(cfg: &Config) -> (usize, usize) {
     if cfg.engine == Engine::Resumption {
@@ -425,31 +441,29 @@ pub fn preprocessing_budget(cfg: &Config) -> (usize, usize) {
     let hl = cfg.suite.hash().out_len();
     let mut stages = vec![keygen_stage(cfg, &[0x5a; 32]), handshake_stage(cfg, &[0x5a; 32]), application_stage(cfg, &vec![0; 8 * hl])];
     stages.extend(record_stages(cfg, 0, &vec![0x5a; cfg.max_request_len + 1], &vec![ByteClass::Printable; cfg.max_request_len + 1]));
+    let mut abits = 0usize;
+    // A key update: the KeyUpdate record (one keystream block), its tag, and the derivation.
+    if cfg.request_split != RequestSplit::Joint {
+        let ku = keyupdate::key_update_inner(false);
+        stages.extend(record_stages(cfg, 1, &ku, &vec![ByteClass::Public; ku.len()]));
+        stages.push(keyupdate::key_update_stage(cfg, &vec![0; 8 * hl]));
+        if cfg.suite == CipherSuite::ChaCha20Poly1305Sha256 {
+            abits += 130 * 3 + crate::reqtag::commit_abits(n, 4);
+        }
+    }
+    if may_check_response(cfg) {
+        let (check, products) = crate::respcheck::sizing(&crate::respcheck::EXPECTED_RESPONSE);
+        stages.extend(check);
+        abits += 130 * products;
+    }
     let asymmetric = cfg.engine == Engine::Asymmetric;
-    let (mut abits, mut triples) = (0usize, 0usize);
+    let mut triples = 0usize;
     for s in &stages {
         if asymmetric {
             abits += crate::gtp::abits_for(s);
         } else {
             triples += s.circuit.ands;
             abits += s.circuit.ands + s.circuit.inputs.len() - s.circuit.carried();
-        }
-    }
-    // A key update: the KeyUpdate record (one keystream block), its tag, and the derivation.
-    if cfg.request_split != RequestSplit::Joint {
-        let ku = keyupdate::key_update_inner(false);
-        let mut more = record_stages(cfg, 1, &ku, &vec![ByteClass::Public; ku.len()]);
-        more.push(keyupdate::key_update_stage(cfg, &vec![0; 8 * hl]));
-        for s in &more {
-            if asymmetric {
-                abits += crate::gtp::abits_for(s);
-            } else {
-                triples += s.circuit.ands;
-                abits += s.circuit.ands + s.circuit.inputs.len() - s.circuit.carried();
-            }
-        }
-        if cfg.suite == CipherSuite::ChaCha20Poly1305Sha256 {
-            abits += 130 * 3 + crate::reqtag::commit_abits(n, 4);
         }
     }
     if asymmetric {

@@ -42,8 +42,14 @@ pub enum Fault {
     MaskedOutput,
     /// (Seat) refuse to sign the notarization statement.
     RefuseToSign,
+    /// (Seat) input the transcript hash through the server `Finished` with one bit flipped to the
+    /// application stage: keys and `SATS_0` from another transcript than the prover's.
+    WrongTranscript,
     /// (Seat) release a share that differs from the committed one.
     WrongShareRelease,
+    /// (Prover, deferred release) show the seat, for its endorsement, response records other than
+    /// the ones the response check admitted: the last byte of the first record flipped.
+    OtherRecords,
     /// (Seat) commit to, and later release, a wrong share.
     WrongShareCommitted,
     /// (Prover) present a quorum certificate with fewer than `t` signatures.
@@ -60,12 +66,6 @@ pub enum Fault {
     Collude,
     /// (Prover) skip its own checks of the hellos, so only the seats' checks stand.
     SkipChecks,
-    /// (Split-hybrid key exchange) publish an invalid public half: the prover an encapsulation key
-    /// that fails the FIPS 203 check, the notary a small-order X25519 point.
-    BadPublicHalf,
-    /// (Split-hybrid key exchange) input a half of the shared secret other than the one computed:
-    /// the prover a wrong `K`, the notary a wrong `ss`.
-    WrongKeyHalf,
     /// (Seat 1, key-update split) hand the prover a tail record with one bit flipped.
     TailTamper,
     /// (Seat 1, key-update split) seal another tail of the same length under `CATS_1`, hand the

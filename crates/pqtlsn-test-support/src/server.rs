@@ -97,14 +97,39 @@ pub fn serve_forever_with(
     suite: CipherSuite,
     response: std::sync::Arc<dyn Fn() -> Vec<u8> + Send + Sync>,
 ) {
+    serve_each(listener, pki, group, suite, response, true);
+}
+
+/// [`serve_forever_with`] by a server that ends its answers with no `close_notify`: it closes the
+/// connection after the response (as servers that never send one do).
+pub fn serve_forever_unclosed(
+    listener: TcpListener,
+    pki: TestPki,
+    group: NamedGroup,
+    suite: CipherSuite,
+    response: std::sync::Arc<dyn Fn() -> Vec<u8> + Send + Sync>,
+) {
+    serve_each(listener, pki, group, suite, response, false);
+}
+
+fn serve_each(
+    listener: TcpListener,
+    pki: TestPki,
+    group: NamedGroup,
+    suite: CipherSuite,
+    response: std::sync::Arc<dyn Fn() -> Vec<u8> + Send + Sync>,
+    close_notify: bool,
+) {
     let pki = std::sync::Arc::new(pki);
     for conn in listener.incoming() {
         let Ok(mut s) = conn else { continue };
         let (pki, response) = (pki.clone(), response.clone());
         std::thread::spawn(move || {
             let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(120)));
-            let http: &'static [u8] = Box::leak(response().into_boxed_slice());
-            let _ = run(&mut s, &pki, group, suite, ServerFault::None, Shape::Bytes(http), &mut Seen::default());
+            // The connection's own answer, dropped with it.
+            let http = response();
+            let shape = if close_notify { Shape::Bytes(&http) } else { Shape::Unclosed(&http) };
+            let _ = run(&mut s, &pki, group, suite, ServerFault::None, shape, &mut Seen::default());
         });
     }
 }
@@ -132,7 +157,7 @@ pub struct Seen {
 
 /// How the server answers a complete request.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Shape {
+pub enum Shape<'a> {
     /// `NewSessionTicket`, [`RESPONSE`] in one record, `close_notify`.
     Fixed,
     /// `NewSessionTicket`, then a JSON body of `body` bytes, `Transfer-Encoding: chunked` with
@@ -140,7 +165,9 @@ pub enum Shape {
     /// a server `KeyUpdate` and the rest under the next generation; then `close_notify`.
     Large { body: usize, chunk: usize, record: usize },
     /// `NewSessionTicket`, these HTTP bytes in one record, `close_notify`.
-    Bytes(&'static [u8]),
+    Bytes(&'a [u8]),
+    /// `NewSessionTicket`, these HTTP bytes in one record, and no `close_notify`.
+    Unclosed(&'a [u8]),
 }
 
 /// The body [`Shape::Large`] sends: deterministic JSON of exactly `len` bytes (`len >= 16`).
@@ -234,7 +261,7 @@ pub fn serve_forever(pki: TestPki, group: NamedGroup, suite: CipherSuite) -> u16
 }
 
 /// [`serve`] with a chosen response [`Shape`].
-pub fn serve_shaped(pki: TestPki, group: NamedGroup, suite: CipherSuite, fault: ServerFault, shape: Shape) -> (u16, JoinHandle<Seen>) {
+pub fn serve_shaped(pki: TestPki, group: NamedGroup, suite: CipherSuite, fault: ServerFault, shape: Shape<'static>) -> (u16, JoinHandle<Seen>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let h = std::thread::spawn(move || {
@@ -253,7 +280,7 @@ fn run(
     group: NamedGroup,
     suite: CipherSuite,
     fault: ServerFault,
-    shape: Shape,
+    shape: Shape<'_>,
     seen: &mut Seen,
 ) -> std::io::Result<()> {
     let mut prg = Prg::from_os();
@@ -387,8 +414,8 @@ fn client_finished(s: &mut TcpStream, suite: CipherSuite, chts: &[u8], transcrip
 }
 
 /// The request under `cats` (following client `KeyUpdate`s), then the response under `sats` in
-/// `shape`, then `close_notify`.
-fn respond(s: &mut TcpStream, suite: CipherSuite, cats: &[u8], sats: &[u8], shape: Shape, seen: &mut Seen) -> std::io::Result<()> {
+/// `shape`, then `close_notify` (unless the shape is [`Shape::Unclosed`]).
+fn respond(s: &mut TcpStream, suite: CipherSuite, cats: &[u8], sats: &[u8], shape: Shape<'_>, seen: &mut Seen) -> std::io::Result<()> {
     let alg = suite.hash();
     // The request: application data until a whole HTTP request, following client KeyUpdates
     // (RFC 8446 section 4.6.3: the next record is the first, number 0, of the next generation).
@@ -427,7 +454,7 @@ fn respond(s: &mut TcpStream, suite: CipherSuite, cats: &[u8], sats: &[u8], shap
             s.write_all(&app_out.seal(CONTENT_APPLICATION_DATA, RESPONSE))?;
             seen.response = RESPONSE.to_vec();
         }
-        Shape::Bytes(http) => {
+        Shape::Bytes(http) | Shape::Unclosed(http) => {
             s.write_all(&app_out.seal(CONTENT_APPLICATION_DATA, http))?;
             seen.response = http.to_vec();
         }
@@ -449,7 +476,9 @@ fn respond(s: &mut TcpStream, suite: CipherSuite, cats: &[u8], sats: &[u8], shap
             seen.response = http;
         }
     }
-    s.write_all(&app_out.seal(CONTENT_ALERT, &[1, 0]))?;
+    if !matches!(shape, Shape::Unclosed(_)) {
+        s.write_all(&app_out.seal(CONTENT_ALERT, &[1, 0]))?;
+    }
     s.flush()?;
     Ok(())
 }

@@ -13,12 +13,14 @@
 //!   slot hash, so it was made within minutes of the registration. The program checks it against
 //!   the held collateral and writes the seat's [`attestation`] account, which counts for
 //!   `pqtlsn_attest::ATTESTATION_PERIOD_S` (two days): the seat registers a fresh quote before
-//!   then, or releases nothing until it does (`account::seat::ATTESTED_UNTIL`).
+//!   then, or no commitment takes its endorsement until it does (`account::seat::ATTESTED_UNTIL`).
 //! * A consumer reads the request's answer (`account::answer`, which names the seat) and that
 //!   seat's attestation account, and calls [`attested_answer`]. Then it decides: a measurement it
 //!   accepts, a TCB date and evaluation number at least those it requires, perhaps
 //!   `status == STATUS_UP_TO_DATE`, no advisory it refuses, perhaps one platform. The verdict on
-//!   an answer is fixed when its release lands: nothing the seat's owner does afterwards, and no
+//!   an answer is fixed when its commitment lands (the seat's key never rotates, and `Commit` takes
+//!   its endorsement only while the registration counts; the release that follows reveals a token
+//!   under that endorsement and signs nothing): nothing the seat's owner does afterwards, and no
 //!   passing of time, changes it.
 //!
 //! What an attested seat does not give (Intel and the cloud's firmware are trusted, physical
@@ -54,7 +56,8 @@ pub const POST_TDX_QE_IDENTITY: u8 = 40;
 /// check needs (see `pqtlsn-attest`'s `precompile`).
 ///
 /// The first registration is the owner's (the first account), and only of a seat that never
-/// rotated and never released: it makes the seat's [`attestation`] record and sets the seat's
+/// rotated and of which no `Commit` took an endorsement (no leaf of `account::seat::LEAVES` set):
+/// it makes the seat's [`attestation`] record and sets the seat's
 /// `account::seat::ATTESTED_UNTIL`. What the record says of the TD (the key, the measurement and
 /// its version, the link key, the root, the platform, the PPID hash, `MROWNER`) is fixed then,
 /// for everyone: any TD can quote a seat's public key, and neither a stranger's quote nor the
@@ -224,7 +227,7 @@ pub mod attestation {
     pub const SGX_TYPE: usize = 46; // u8
     pub const PLATFORM_FLAGS: usize = 47; // u8
     /// The Jorts key (seed ‖ root) the quote bound: the seat's key, which an attested seat keeps
-    /// for good, so the key that signed every release the seat landed.
+    /// for good, so the key that signed every endorsement a `Commit` took of the seat.
     pub const PK: usize = 48; // 40
     /// `pqtlsn_attest::binding::measurement`: firmware, machine shape, seat image and the launch
     /// settings the host chose, together.
@@ -431,16 +434,20 @@ fn facts<'a>(a: &'a [u8], root: &[u8; 32]) -> Option<Attested<'a>> {
 /// expiring or closing it, its registration lapsing, its instance stopping) changes the verdict
 /// on the answer, and an answer accepted once is accepted for as long as its request is there.
 /// That is sound because of what the program keeps for every record (`REGISTER_ATTESTED_SEAT`,
-/// `RotateSeatRoot`, `Release`; `account::seat::ATTESTED_UNTIL`):
+/// `RotateSeatRoot`, `Commit`; `account::seat::ATTESTED_UNTIL`):
 ///
-/// * a record is made only for a seat that never rotated and never released, so no release of
-///   the seat is older than its record;
-/// * from then on the seat never rotates, so every release it lands is signed by the key the
-///   record names ([`attestation::PK`]), the key the quote bound;
-/// * it lands a release only while a registration of it counts, so each release came at most
-///   `pqtlsn_attest::ATTESTATION_PERIOD_S` after a fresh quote of the TD holding that key was
-///   checked against the collateral held then, and a seat that can no longer register (a platform
-///   Intel rates worse than accepted) releases nothing more;
+/// * a record is made only for a seat that never rotated and of which no `Commit` took an
+///   endorsement, so no commitment the seat endorsed is older than its record;
+/// * from then on the seat never rotates, so every endorsement a `Commit` takes of it, the one
+///   its release opens included, is signed by the key the record names ([`attestation::PK`]), the
+///   key the quote bound;
+/// * a `Commit` takes its endorsement only while a registration of it counts, so each endorsement
+///   an answer rests on was taken at most `pqtlsn_attest::ATTESTATION_PERIOD_S` after a fresh
+///   quote of the TD holding that key was checked against the collateral held then, and a seat
+///   that can no longer register (a platform Intel rates worse than accepted) is committed with
+///   no more. The release that follows signs nothing: it reveals the token whose lock that
+///   endorsement signed, so the registration need not count again when it lands (a lapse inside
+///   the release window, a host withholding renewals among them, then costs nobody the answer);
 /// * which TD the record names never changes (key, measurement and its version, link key, root,
 ///   platform, PPID hash, `MROWNER`), for its owner either, and a renewal never makes its
 ///   appraisal worse (status, TCB date, evaluation number): what is read here of a past answer's
@@ -557,7 +564,6 @@ mod tests {
         a[attestation::VALID_UNTIL..attestation::VALID_UNTIL + 8].copy_from_slice(&2_000i64.to_le_bytes());
         for (state, released) in [
             (rq::OPEN, false),
-            (rq::CLAIMED, false),
             (rq::COMMITTED, false),
             (rq::RELEASED, true),
             (rq::FULFILLED, true),

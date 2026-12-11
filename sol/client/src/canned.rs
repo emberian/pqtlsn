@@ -84,14 +84,15 @@ pub fn records(spec: &Spec, sats: &[u8; 32]) -> Vec<Vec<u8>> {
 #[derive(Clone)]
 pub struct Session {
     pub sats: [u8; 32],
-    /// The prover's pad on the secret and the salt of its commitment (a function of the secret,
-    /// so a test's values are stable).
+    /// The prover's pad on the secret and the salt of its commitment, and the seat's release token
+    /// (each a function of the secret, so a test's values are stable).
     pub pad: [u8; 32],
     pub salt: [u8; 32],
+    pub token: [u8; 32],
     /// The session's `pqtlsn/statement`: a shared handshake with deferred release (kind 2).
     pub statement: Shared,
     pub records: Vec<Vec<u8>>,
-    /// `Keccak-256` of the records concatenated: what `Seal` fixes over the uploaded buffer.
+    /// `Keccak-256` of the records concatenated: what `Commit` fixes over the uploaded buffer.
     pub resp_commit: [u8; 32],
 }
 
@@ -108,7 +109,7 @@ impl Session {
         Statement::Shared(self.statement).to_bytes().to_vec()
     }
 
-    /// Keccak-256 of [`Session::statement_bytes`]: what the seat's release names.
+    /// Keccak-256 of [`Session::statement_bytes`]: what the seat's endorsement names.
     #[must_use]
     pub fn statement_digest(&self) -> [u8; 32] {
         Statement::Shared(self.statement).digest(&Keccak256)
@@ -123,6 +124,8 @@ pub struct Context {
     pub genesis: [u8; 32],
     pub request_account: [u8; 32],
     pub submitter: [u8; 32],
+    /// The seat that serves the session: one the request lists.
+    pub seat: [u8; 32],
     pub server_id: [u8; 32],
     pub template: [u8; 32],
     pub time_unix: u64,
@@ -133,10 +136,11 @@ pub fn session(ctx: &Context, sats: [u8; 32], sid: [u8; 32], records: Vec<Vec<u8
     let resp_commit = buffer_commitment(&Keccak256, &records.iter().map(Vec::as_slice).collect::<Vec<_>>());
     let pad = Keccak256.hashv(&[b"canned/pad", &sats]);
     let salt = Keccak256.hashv(&[b"canned/salt", &sats]);
+    let token = Keccak256.hashv(&[b"canned/token", &sats]);
     let statement = Shared {
         core: Core {
             sid,
-            context: pqtlsn_sol_wire::context::context(&Keccak256, &ctx.program_id, &ctx.genesis, &ctx.request_account, &ctx.submitter),
+            context: pqtlsn_sol_wire::context::context(&Keccak256, &ctx.program_id, &ctx.genesis, &ctx.request_account, &ctx.submitter, &ctx.seat),
             time_unix: ctx.time_unix,
             group: 0x0202,
             suite: 0x1303,
@@ -155,10 +159,34 @@ pub fn session(ctx: &Context, sats: [u8; 32], sid: [u8; 32], records: Vec<Vec<u8
         transcript_id: [0x11; 32],
         release: Release::Deferred { pad_commit: digest::pad_commitment(&Keccak256, &pad, &salt) },
     };
-    Session { sats, pad, salt, statement, records, resp_commit }
+    Session { sats, pad, salt, token, statement, records, resp_commit }
 }
 
 impl Session {
+    /// What the serving `seat` signs for this session of instance `instance` of `request` (its
+    /// `CREATED_SLOT`) before the commitment, bounded by `commit_by`: the statement's digest, the
+    /// records' `R` and the lock of [`Session::token`].
+    #[must_use]
+    pub fn endorsement(
+        &self,
+        program_id: [u8; 32],
+        request: [u8; 32],
+        instance: u64,
+        seat: [u8; 32],
+        commit_by: u64,
+    ) -> pqtlsn_sol_wire::release::Endorsement {
+        pqtlsn_sol_wire::release::Endorsement {
+            program_id,
+            request,
+            instance,
+            seat,
+            statement_digest: self.statement_digest(),
+            resp_commit: self.resp_commit,
+            lock: pqtlsn_sol_wire::release::lock(&Keccak256, &self.token),
+            commit_by,
+        }
+    }
+
     /// The seat's masked secret, `secret xor pad`, as the application stage gives it to the seat.
     #[must_use]
     pub fn masked(&self) -> [u8; 32] {

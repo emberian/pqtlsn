@@ -2,10 +2,10 @@
 //! a request it has an interest in. Nobody is paid to send them (review 1.1: a reward for them
 //! would be farmed), so each party's own software sends the ones that pay it or return its rent:
 //!
-//! - the prover (`pqtlsn-sol ask`, `pqtlsn-sol prover run`): for a request it claimed, it opens a
-//!   released response (an opened FULFILLED, or UNANSWERED under `PAY_ON_ANSWER`, pays its fee),
-//!   settles once the request may settle, and closes its buffer (its rent), including the orphan
-//!   upload of a claim that lapsed;
+//! - the prover (`pqtlsn-sol ask`, `pqtlsn-sol prover run`): for a request it committed, it opens
+//!   a released response (an opened FULFILLED, or UNANSWERED under `PAY_ON_ANSWER`, pays its fee),
+//!   settles once the request may settle (its bond comes back with it), and closes its buffer (its
+//!   rent); an upload no commitment took (another prover's landed first) it closes at once;
 //! - the seat (`pqtlsn-sol seat run`): for a request it released, it settles once the request may
 //!   settle, which pays its fee;
 //! - the requester closes the request itself (`ask`, `request close`): that rent is its payer's.
@@ -26,7 +26,8 @@ use std::time::{Duration, Instant};
 /// Whose interest the request is followed for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
-    /// The key that claimed the request (or, self-proving, created it).
+    /// The key that committed the request (its `SUBMITTER`): a pool prover, or a self-proving
+    /// requester.
     Prover,
     /// The seat's owner, which released it.
     Seat,
@@ -39,7 +40,7 @@ pub enum Chore {
     Wait,
     /// Open the released response ([`open`]).
     Open,
-    /// Pay out, expire, or reopen a lapsed claim ([`settle_as`]).
+    /// Pay out, or expire ([`settle_as`]).
     Settle,
     /// This prover's buffer rent back ([`close_buffer_as`]).
     CloseBuffer,
@@ -55,6 +56,13 @@ fn key_at(d: &[u8], at: usize) -> Address {
     d.get(at..at + 32).and_then(|b| b.try_into().ok()).unwrap_or([0; 32])
 }
 
+/// The last slot the serving seat's release lands for the request at `d`: the release window
+/// after the commit-by slot its endorsement signed (`rq::release_end`, as `sol/program` computes
+/// it), whatever slot the prover committed at.
+fn release_end_of(d: &[u8]) -> u64 {
+    rq::release_end(u64_at(d, rq::COMMIT_BY))
+}
+
 /// The next chore for `role` (as key `me`) on the request whose account is `d` (`None`: closed) at
 /// `slot`; `my_buffer` says whether a buffer this key made for the request still exists. The same
 /// windows the program applies (`sol/program`, `settle`), so a chore returned here lands.
@@ -66,8 +74,7 @@ pub fn chore(role: Role, me: &Address, d: Option<&[u8]>, slot: u64, my_buffer: b
     };
     let state = d[rq::STATE];
     let mine = d[rq::SUBMITTER..rq::SUBMITTER + 32] == me[..];
-    let (deadline, commit) = (u64_at(d, rq::DEADLINE_SLOT), u64_at(d, rq::COMMIT_SLOT));
-    let release_end = rq::release_end(deadline, commit);
+    let release_end = release_end_of(d);
     if d[rq::SETTLED] != 0 {
         // Settled: only a buffer's rent is left for the prover (`CloseRequest` waits for it).
         let buffer_open = u32::from_le_bytes(d[rq::BUFFER_LEN..rq::BUFFER_LEN + 4].try_into().expect("4 bytes")) != 0;
@@ -85,8 +92,8 @@ pub fn chore(role: Role, me: &Address, d: Option<&[u8]>, slot: u64, my_buffer: b
             rq::COMMITTED if slot <= release_end => Chore::Wait,
             _ => Chore::Done,
         },
-        // Another key holds it now (a lapsed claim of this one was reopened and taken, or it never
-        // was this one's): only an orphaned upload is left.
+        // Not committed by this key (open, or another key's commitment won): only an upload of its
+        // own is left, which no commitment took and which closes at once.
         Role::Prover if !mine => {
             if my_buffer {
                 Chore::CloseBuffer
@@ -98,23 +105,10 @@ pub fn chore(role: Role, me: &Address, d: Option<&[u8]>, slot: u64, my_buffer: b
             rq::FULFILLED | rq::UNANSWERED | rq::NO_ANSWER | rq::FAULTED => Chore::Settle,
             rq::RELEASED if slot > release_end.saturating_add(rq::OPEN_GRACE) => Chore::Settle,
             rq::RELEASED => Chore::Open,
+            // Unreleased by the end of its release window: it expires (EXPIRED_SEAT_SILENT or
+            // EXPIRED_UNRELEASED), the prover fee back to the requester and a bond to this key.
             rq::COMMITTED if slot > release_end => Chore::Settle,
             rq::COMMITTED => Chore::Wait,
-            // Claimed with nothing sealed: only an upload's rent is this prover's. A lapsed claim is
-            // taken by the next `Claim` itself, so with no upload there is nothing to do. A bond (a
-            // checked request) is owed back too: at the reopening or the expiry.
-            rq::CLAIMED if !my_buffer && rq::bond_posted(d) != Some(true) => Chore::Done,
-            rq::CLAIMED => {
-                let lapsed = slot > u64_at(d, rq::CLAIM_SLOT).saturating_add(u64_at(d, rq::CLAIM_WINDOW));
-                // Past the deadline it expires; a pool claim that lapsed before it reopens (and the
-                // upload becomes an orphan, the bond comes back). Either is a `Settle`, after which
-                // the buffer closes.
-                if slot > deadline || (lapsed && d[rq::MODE] == rq::MODE_POOL) {
-                    Chore::Settle
-                } else {
-                    Chore::Wait
-                }
-            }
             _ => Chore::Done,
         },
     }
@@ -122,19 +116,16 @@ pub fn chore(role: Role, me: &Address, d: Option<&[u8]>, slot: u64, my_buffer: b
 
 /// The slot after which the request at `d` may settle, if it may not now: a released request after
 /// the open grace (an opened one concludes, and settles, at once), a committed one after its
-/// release window, a claimed one after its claim window (a pool claim that lapses reopens) or its
-/// deadline. `None` once it may settle, or has.
+/// release window, an open one after its deadline. `None` once it may settle, or has.
 #[must_use]
 pub fn settles_from(d: &[u8]) -> Option<u64> {
     if !rq::is_request(d) || d[rq::SETTLED] != 0 {
         return None;
     }
-    let (deadline, commit) = (u64_at(d, rq::DEADLINE_SLOT), u64_at(d, rq::COMMIT_SLOT));
     match d[rq::STATE] {
-        rq::RELEASED => Some(rq::release_end(deadline, commit).saturating_add(rq::OPEN_GRACE)),
-        rq::COMMITTED => Some(rq::release_end(deadline, commit)),
-        rq::CLAIMED if d[rq::MODE] == rq::MODE_POOL => Some(u64_at(d, rq::CLAIM_SLOT).saturating_add(u64_at(d, rq::CLAIM_WINDOW)).min(deadline)),
-        rq::OPEN | rq::CLAIMED => Some(deadline),
+        rq::RELEASED => Some(release_end_of(d).saturating_add(rq::OPEN_GRACE)),
+        rq::COMMITTED => Some(release_end_of(d)),
+        rq::OPEN => Some(u64_at(d, rq::DEADLINE_SLOT)),
         _ => None,
     }
 }
@@ -183,7 +174,7 @@ pub fn open(ctx: &Ctx, payer: &Keypair, req: &Address, wait: Duration, out: &Out
                     "request {}: its seat did not release within {} s (still COMMITTED); it may release until slot {}",
                     b58(req),
                     wait.as_secs(),
-                    rq::release_end(u64_at(&d, rq::DEADLINE_SLOT), u64_at(&d, rq::COMMIT_SLOT))
+                    release_end_of(&d)
                 ))
             }
             s => return Err(format!("request {} is {}: nothing to open", b58(req), rq::state_name(s))),
@@ -214,11 +205,11 @@ pub fn settle_as(ctx: &Ctx, payer: &Keypair, req: &Address, close_too: bool, out
     ixs.extend(create);
     let mut what = String::new();
     if d[rq::SETTLED] == 0 {
+        // The serving seat; a request never committed has none, and the program reads no seat or
+        // prover account for it (the requester's stand in).
         let seat = key_at(&d, rq::SEAT);
-        let owner = seat_owner(ctx, &seat)?;
-        // A request reopened by a lapse records no submitter: nothing is paid to a prover, and the
-        // program reads the requester's account in its place.
         let submitter = key_at(&d, rq::SUBMITTER);
+        let owner = if seat == [0; 32] { requester } else { seat_owner(ctx, &seat)? };
         let prover_token = if submitter == [0; 32] {
             requester_token
         } else {
@@ -242,16 +233,11 @@ pub fn settle_as(ctx: &Ctx, payer: &Keypair, req: &Address, close_too: bool, out
     Ok(vec![l])
 }
 
-/// The buffer `payer` made for `req` closed, its rent back to `payer`: after the settlement, or
-/// at once for the orphan of a claim that lapsed (the request reopened, or closed).
+/// The buffer `payer` made for `req` closed, its rent back to `payer`: the request's own after the
+/// settlement, an upload no commitment took (another key's commitment won, or none came) at once.
 pub fn close_buffer_as(ctx: &Ctx, payer: &Keypair, req: &Address, out: &Out) -> Res<Landed> {
     let ix = ctx.ix()?;
-    let me = payer.address();
-    let close = match ctx.chain.account(req)? {
-        Some(a) if a.owner == ctx.base() && rq::is_request(&a.data) => ix.close_buffer_for(*req, &a.data, None, me).ok_or("not a request")?,
-        _ => ix.close_buffer(*req, me),
-    };
-    let l = ctx.chain.send("close_buffer", &[close], &[payer])?;
+    let l = ctx.chain.send("close_buffer", &[ix.close_buffer(*req, payer.address())], &[payer])?;
     out.note(l.line());
     Ok(l)
 }
@@ -303,8 +289,10 @@ mod tests {
         d[..8].copy_from_slice(&rq::MAGIC);
         d[rq::STATE] = state;
         d[rq::MODE] = rq::MODE_POOL;
-        d[rq::SUBMITTER..rq::SUBMITTER + 32].copy_from_slice(&ME);
-        for (at, v) in [(rq::DEADLINE_SLOT, 1_000u64), (rq::CLAIM_SLOT, 100), (rq::CLAIM_WINDOW, 50), (rq::COMMIT_SLOT, 120)] {
+        if state != rq::OPEN {
+            d[rq::SUBMITTER..rq::SUBMITTER + 32].copy_from_slice(&ME);
+        }
+        for (at, v) in [(rq::DEADLINE_SLOT, 1_000u64), (rq::COMMIT_SLOT, 120), (rq::COMMIT_BY, 400)] {
             d[at..at + 8].copy_from_slice(&v.to_le_bytes());
         }
         d
@@ -315,8 +303,12 @@ mod tests {
     #[test]
     fn each_party_finishes_what_it_is_owed_once_the_program_takes_it() {
         use Chore::*;
-        let end = rq::release_end(1_000, 120);
+        let end = rq::release_end(400);
         let grace = end + rq::OPEN_GRACE;
+        // The window runs from the commit-by slot the seat signed, whenever the prover committed.
+        let mut late = request(rq::COMMITTED);
+        late[rq::COMMIT_SLOT..rq::COMMIT_SLOT + 8].copy_from_slice(&399u64.to_le_bytes());
+        assert_eq!(settles_from(&late), Some(end));
         let p = |state: u8, slot: u64, buf: bool| chore(Role::Prover, &ME, Some(&request(state)), slot, buf);
         let s = |state: u8, slot: u64| chore(Role::Seat, &ME, Some(&request(state)), slot, false);
         for st in [rq::FULFILLED, rq::UNANSWERED, rq::FAULTED] {
@@ -330,20 +322,11 @@ mod tests {
         assert_eq!((p(rq::RELEASED, grace, true), s(rq::RELEASED, grace)), (Open, Wait));
         assert_eq!((p(rq::RELEASED, grace + 1, true), s(rq::RELEASED, grace + 1)), (Settle, Settle));
         assert_eq!(p(rq::COMMITTED, end, true), Wait);
-        assert_eq!(p(rq::COMMITTED, end + 1, true), Settle);
+        assert_eq!(p(rq::COMMITTED, end + 1, true), Settle, "an unreleased commitment expires and its bond comes back");
         assert_eq!(s(rq::COMMITTED, end), Wait, "the seat's release may be landing");
         assert_eq!(s(rq::COMMITTED, end + 1), Done);
-        assert_eq!(p(rq::CLAIMED, 150, true), Wait);
-        assert_eq!(p(rq::CLAIMED, 151, true), Settle);
-        assert_eq!(p(rq::CLAIMED, 1_001, true), Settle);
-        assert_eq!((p(rq::CLAIMED, 151, false), p(rq::CLAIMED, 1_001, false)), (Done, Done));
-        let mut bonded = request(rq::CLAIMED);
-        bonded[rq::CHECK] = rq::CHECK_TAGS;
-        let pb = |slot: u64| chore(Role::Prover, &ME, Some(&bonded), slot, false);
-        assert_eq!((pb(150), pb(151), pb(1_001)), (Wait, Settle, Settle));
-        let mut own = request(rq::CLAIMED);
-        own[rq::MODE] = rq::MODE_SELF;
-        assert_eq!(chore(Role::Prover, &ME, Some(&own), 151, true), Wait, "a self claim does not lapse before its deadline");
+        // Open: nothing is this key's but an upload no commitment took, closed at once.
+        assert_eq!((p(rq::OPEN, 500, true), p(rq::OPEN, 500, false)), (CloseBuffer, Done));
         let mut settled = request(rq::FULFILLED);
         settled[rq::SETTLED] = 1;
         settled[rq::BUFFER_LEN] = 1;
@@ -351,24 +334,29 @@ mod tests {
         assert_eq!(chore(Role::Seat, &ME, Some(&settled), 2_000, false), Done);
         settled[rq::BUFFER_LEN] = 0;
         assert_eq!(chore(Role::Prover, &ME, Some(&settled), 2_000, false), Done);
-        let mut other = request(rq::CLAIMED);
-        other[rq::SUBMITTER] = 9;
-        assert_eq!(chore(Role::Prover, &ME, Some(&other), 151, true), CloseBuffer);
-        assert_eq!(chore(Role::Prover, &ME, Some(&other), 151, false), Done);
+        // Another key committed: this key's upload is a loser's, closed at once, whatever the state.
+        for st in [rq::COMMITTED, rq::RELEASED, rq::FULFILLED] {
+            let mut other = request(st);
+            other[rq::SUBMITTER] = 9;
+            assert_eq!(chore(Role::Prover, &ME, Some(&other), 500, true), CloseBuffer);
+            assert_eq!(chore(Role::Prover, &ME, Some(&other), 500, false), Done);
+        }
         assert_eq!(chore(Role::Prover, &ME, None, 0, true), CloseBuffer);
         assert_eq!(chore(Role::Prover, &ME, None, 0, false), Done);
         assert_eq!(chore(Role::Seat, &ME, None, 0, false), Done);
     }
 
-    /// `settles_from` is the last slot `chore` waits through: one slot later the prover settles.
+    /// `settles_from` is the last slot the program refuses a settlement in: one slot later the
+    /// committing prover settles.
     #[test]
     fn a_request_settles_the_slot_after_settles_from() {
-        for state in [rq::RELEASED, rq::COMMITTED, rq::CLAIMED] {
+        for state in [rq::RELEASED, rq::COMMITTED] {
             let d = request(state);
             let from = settles_from(&d).unwrap();
             assert_ne!(chore(Role::Prover, &ME, Some(&d), from, true), Chore::Settle, "state {state} at {from}");
             assert_eq!(chore(Role::Prover, &ME, Some(&d), from + 1, true), Chore::Settle, "state {state} after {from}");
         }
+        assert_eq!(settles_from(&request(rq::OPEN)), Some(1_000));
         assert_eq!(settles_from(&request(rq::FULFILLED)), None);
     }
 }

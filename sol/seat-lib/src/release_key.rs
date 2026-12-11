@@ -1,39 +1,41 @@
-//! A seat's release key: the Jorts Everyday80 key ([`crate::jorts`]) the program pins for the
+//! A seat's endorsing key: the Jorts Everyday80 key ([`crate::jorts`]) the program pins for the
 //! seat, with the journal that keeps it sound ([`JortsSeat`]), held in the serving process or in
 //! the seat's signer process ([`crate::signer`]); both are a [`ReleaseKey`] to the seat's rule
-//! ([`crate::chain::ChainSeat`]).
+//! ([`crate::chain::ChainSeat`]). The key signs one [`Endorsement`] per session the seat accepts,
+//! before the prover commits; the seat's release itself carries no signature (its token opens the
+//! lock the endorsement signed).
 
 use crate::jorts::JortsKey;
 use pqtlsn_crypto::rng::Prg;
 use pqtlsn_crypto::{hex, parse_hex, parse_hex_array};
 use pqtlsn_mpc::error::{MpcError, Result};
 use pqtlsn_sol_wire::jorts;
-use pqtlsn_sol_wire::release::SeatRelease;
+use pqtlsn_sol_wire::release::Endorsement;
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::Path;
 use std::sync::Mutex;
 
-/// The key a seat's releases are signed with, wherever it is held.
+/// The seat's Jorts key, wherever it is held.
 pub trait ReleaseKey: Send + Sync {
     /// The public key the seat account pins.
     fn public_key(&self) -> [u8; jorts::PK_LEN];
-    /// The signature releasing `rel` ([`SeatRelease::digest`]) for the statement message
-    /// `statement`, whose digest `rel` names.
-    fn release(&self, statement: &[u8], rel: &SeatRelease) -> Result<Vec<u8>>;
+    /// The signature on `e` ([`Endorsement::digest`]) for the statement message `statement`,
+    /// whose digest `e` names, of a session `submitter` is to commit (which a signer process
+    /// checks against the request itself, [`crate::signer`]).
+    fn endorse(&self, statement: &[u8], submitter: &[u8; 32], e: &Endorsement) -> Result<Vec<u8>>;
 }
 
-/// The statement a release is for: the head of the statement message `message` is a deferred
-/// statement (`pqtlsn/statement` kind 2) whose digest `rel` names. A release key signs for no
-/// other.
-pub fn released_statement(message: &[u8], rel: &SeatRelease) -> Result<pqtlsn_wire::statement::Statement> {
+/// The statement an endorsement is for: the head of the statement message `message` is a deferred
+/// statement (`pqtlsn/statement` kind 2) whose digest `e` names. The key endorses no other.
+pub fn endorsed_statement(message: &[u8], e: &Endorsement) -> Result<pqtlsn_wire::statement::Statement> {
     use pqtlsn_wire::statement::{Kind, Statement};
     let st = pqtlsn_mpc::quorum::signed_part(message)
         .and_then(|s| Statement::from_bytes(s).ok())
         .filter(|s| s.kind() == Kind::SharedDeferred)
-        .ok_or(MpcError::Refused("a release is for a deferred statement only"))?;
-    if pqtlsn_mpc::quorum::statement_digest(message) != Some(rel.statement_digest) {
-        return Err(MpcError::Refused("the release names another statement"));
+        .ok_or(MpcError::Refused("an endorsement is for a deferred statement only"))?;
+    if pqtlsn_mpc::quorum::statement_digest(message) != Some(e.statement_digest) {
+        return Err(MpcError::Refused("the endorsement names another statement"));
     }
     Ok(st)
 }
@@ -43,9 +45,9 @@ impl ReleaseKey for JortsSeat {
         JortsSeat::public_key(self)
     }
 
-    fn release(&self, statement: &[u8], rel: &SeatRelease) -> Result<Vec<u8>> {
-        released_statement(statement, rel)?;
-        JortsSeat::release(self, rel)
+    fn endorse(&self, statement: &[u8], _submitter: &[u8; 32], e: &Endorsement) -> Result<Vec<u8>> {
+        endorsed_statement(statement, e)?;
+        JortsSeat::endorse(self, e)
     }
 }
 
@@ -54,17 +56,25 @@ impl ReleaseKey for JortsSeat {
 /// the life of this value (two processes never sign with one key and journal), every line is
 /// synced before the signature it records leaves the process, and a journal that cannot be read
 /// entirely, names another key or none, is an error, never an empty one. [`JortsSeat`] keeps its
-/// releases here; a feeds source (`pqtlsn-sol feeds signed post`) its signed values.
+/// endorsements here; a feeds source (`pqtlsn-sol feeds signed post`) its signed values.
 pub struct LeafJournal {
     file: std::fs::File,
 }
 
 impl LeafJournal {
     /// Open (or create) the journal at `path` for the key `key` (hex): the journal and its
-    /// records, each line split at spaces, in order.
+    /// records, each line split at spaces, in order. Its owner's only (0600), like the seeds beside
+    /// it: what it signed is the seat's to tell.
     pub fn open(path: &Path, key: &str) -> std::io::Result<(Self, Vec<Vec<String>>)> {
         let bad = |what: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("Jorts journal: {what}"));
-        let mut file = std::fs::OpenOptions::new().create(true).read(true).append(true).open(path)?;
+        let mut o = std::fs::OpenOptions::new();
+        o.create(true).read(true).append(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+        let mut file = o.open(path)?;
+        // One an earlier build made under the umask (0664) is narrowed too.
+        #[cfg(unix)]
+        file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
         file.try_lock().map_err(|_| std::io::Error::new(std::io::ErrorKind::WouldBlock, "Jorts journal: held by another process"))?;
         let text = std::fs::read_to_string(path)?;
         let header = format!("key {key}");
@@ -84,26 +94,171 @@ impl LeafJournal {
     }
 }
 
+/// What a seat keeps of a session it endorses, written before the endorsement's signature exists
+/// ([`ReleaseJournal::record`]): enough to release the commitment the endorsement names after the
+/// seat's process restarts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Journaled {
+    /// The endorsement as signed: the request and its instance, the statement digest, `R`, the
+    /// lock and the commit-by slot (the program and seat are the journal's own).
+    pub endorsement: Endorsement,
+    /// The statement's engine byte (`pqtlsn_wire::statement::ENGINE_AUTHENTICATED` or
+    /// `ENGINE_ASYMMETRIC`): only an authenticated-engine session is released after a restart.
+    pub engine: u8,
+    /// The release token whose lock the endorsement names.
+    pub token: [u8; pqtlsn_sol_wire::release::TOKEN_LEN],
+    /// This seat's `SATS_0 xor pad`, what its release posts.
+    pub masked: [u8; pqtlsn_sol_wire::release::MASKED_LEN],
+}
+
+/// Where a seat keeps each endorsed session's [`Journaled`] before the signature exists: a file
+/// ([`ReleaseJournal`]) for a seat process, the page's storage for a seat in a browser tab.
+pub trait Journal: Send + Sync {
+    /// Keep `j` durably (synced) before this returns; an error means it may not be kept, and the
+    /// endorsement is not signed.
+    fn record(&self, j: &Journaled) -> Result<()>;
+    /// Every session kept, oldest first.
+    fn entries(&self) -> Vec<Journaled>;
+}
+
+impl Journaled {
+    /// The journal line of `self`: `endorsed <request> <instance> <statement digest> <R> <lock>
+    /// <commit_by> <engine> <token> <masked>` (hex; the slots and the engine decimal). The program
+    /// and the seat are the journal's own (its first line, `key <seat hex>`, names the seat).
+    #[must_use]
+    pub fn line(&self) -> String {
+        let e = &self.endorsement;
+        [
+            "endorsed".to_string(),
+            hex(&e.request),
+            e.instance.to_string(),
+            hex(&e.statement_digest),
+            hex(&e.resp_commit),
+            hex(&e.lock),
+            e.commit_by.to_string(),
+            self.engine.to_string(),
+            hex(&self.token),
+            hex(&self.masked),
+        ]
+        .join(" ")
+    }
+
+    /// A journal line's fields read back, for seat `seat` of program `program`; `None` for a line
+    /// of another format.
+    #[must_use]
+    pub fn parse(fields: &[&str], program: &[u8; 32], seat: &[u8; 32]) -> Option<Self> {
+        let ["endorsed", request, instance, digest, resp, lock, commit_by, engine, token, masked] = fields[..] else { return None };
+        let h32 = parse_hex_array::<32>;
+        Some(Self {
+            endorsement: Endorsement {
+                program_id: *program,
+                request: h32(request)?,
+                instance: instance.parse().ok()?,
+                seat: *seat,
+                statement_digest: h32(digest)?,
+                resp_commit: h32(resp)?,
+                lock: h32(lock)?,
+                commit_by: commit_by.parse().ok()?,
+            },
+            engine: engine.parse().ok()?,
+            token: h32(token)?,
+            masked: h32(masked)?,
+        })
+    }
+}
+
+/// A release journal's text read whole, for program `program`: the seat its first line names
+/// (`key <seat hex>`) and its sessions. `None` unless every line reads. How a seat that reads its
+/// journal from storage it does not hold open (a browser tab's) recovers it.
+#[must_use]
+pub fn parse_journal(text: &str, program: &[u8; 32]) -> Option<([u8; 32], Vec<Journaled>)> {
+    let mut lines = text.lines().filter(|l| !l.is_empty());
+    let seat = parse_hex_array::<32>(lines.next()?.strip_prefix("key ")?)?;
+    let entries = lines.map(|l| Journaled::parse(&l.split(' ').collect::<Vec<_>>(), program, &seat)).collect::<Option<Vec<_>>>()?;
+    Some((seat, entries))
+}
+
+/// The seat's release journal in a file: one line per endorsed session ([`Journaled::line`]), the
+/// token and the masked secret with what the endorsement names, synced before the endorsement is
+/// signed. It is the serving process's (the one that draws the token, holds the masked secret,
+/// posts releases and restarts), never the signer's: the signer process holds the key and sees
+/// only the lock, so it can endorse but never release, and a release after a restart needs
+/// nothing from it. A [`LeafJournal`] whose first line names the seat account (`key <seat hex>`),
+/// locked for the life of this value. The file is its owner's only (0600): its masked secrets
+/// open the responses of commitments not yet released.
+pub struct ReleaseJournal {
+    seat: [u8; 32],
+    program: [u8; 32],
+    state: Mutex<(LeafJournal, Vec<Journaled>)>,
+}
+
+impl ReleaseJournal {
+    /// The journal of seat account `seat` of program `program` at `path`, its lines read back; a
+    /// journal of another seat, or with a line of another format, is refused.
+    pub fn open(path: &Path, program: &[u8; 32], seat: &[u8; 32]) -> std::io::Result<Self> {
+        let bad = || std::io::Error::new(std::io::ErrorKind::InvalidData, "release journal: unreadable line");
+        let (journal, lines) = LeafJournal::open(path, &hex(seat))?;
+        let entries = lines
+            .iter()
+            .map(|l| Journaled::parse(&l.iter().map(String::as_str).collect::<Vec<_>>(), program, seat).ok_or_else(bad))
+            .collect::<std::io::Result<Vec<_>>>()?;
+        Ok(Self { seat: *seat, program: *program, state: Mutex::new((journal, entries)) })
+    }
+
+    /// The journal of seat `seat` in the directory `dir`: `releases-<first 16 bytes of the seat
+    /// address, hex>.journal`.
+    #[must_use]
+    pub fn path_in(dir: &Path, seat: &[u8; 32]) -> std::path::PathBuf {
+        dir.join(format!("releases-{}.journal", hex(&seat[..16])))
+    }
+}
+
+impl Journal for ReleaseJournal {
+    /// Append `j`, synced before this returns; refused for an endorsement of another seat or
+    /// program than the journal's.
+    fn record(&self, j: &Journaled) -> Result<()> {
+        let e = &j.endorsement;
+        if e.seat != self.seat || e.program_id != self.program {
+            return Err(MpcError::Protocol("a release journal keeps its own seat's endorsements"));
+        }
+        let mut st = self.state.lock().map_err(|_| MpcError::Protocol("release journal"))?;
+        let line = j.line();
+        st.0.append(&line.split(' ').collect::<Vec<_>>()).map_err(|_| MpcError::Protocol("release journal"))?;
+        st.1.push(*j);
+        Ok(())
+    }
+
+    fn entries(&self) -> Vec<Journaled> {
+        self.state.lock().map_or_else(|_| Vec::new(), |s| s.1.clone())
+    }
+}
+
 /// A Jorts Everyday80 key ([`crate::jorts`]) with the journal that keeps it sound. The key
-/// signs releases ([`SeatRelease`]): one per request account and statement digest (a session names
-/// its statement, so this is one per session; a request address closed and created again is a new
-/// session and another statement: sol-review-3 L5), and each of its `2^10` leaves once, in order. The journal is named by the public key, beside the
-/// seed ([`JortsSeat::beside`]), and its first line names the key, so every process that holds the
-/// seed finds the one journal (sol-review-3 L2). Before a signature leaves this process the journal holds it, synced (plan
-/// attacks A5 and A14; coordinator #9752): a second release for an account is refused, and the same
-/// release asked again (a seat retrying a post that did not land) gets the very signature
-/// journaled, so a retry never spends a leaf. The journal is read back at start, and a journal it
-/// cannot read entirely is an error, never an empty one; it is locked for the life of the key, so
-/// two processes never sign with one key and journal.
+/// signs endorsements ([`Endorsement`]): one per request account and statement digest (a session
+/// names its statement, so this is one per session; a request address closed and created again is
+/// a new session and another statement: sol-review-3 L5), and each of its `2^10` leaves once, in
+/// order. A leaf is spent when the seat endorses, whether or not the prover then commits. The
+/// journal is named by the public key, beside the seed ([`JortsSeat::beside`]), and its first line
+/// names the key, so every process that holds the seed finds the one journal (sol-review-3 L2).
+/// Before a signature leaves this process the journal holds the leaf and what it signed (request,
+/// statement digest, release lock), synced (plan attacks A5 and A14): an endorsement with another
+/// lock for the same request and statement is refused, and the same endorsement asked again gets
+/// the very signature journaled, so a retry never spends a leaf. The journal is read back at
+/// start, and a journal it cannot read entirely is an error, never an empty one; it is locked for
+/// the life of the key, so two processes never sign with one key and journal.
 pub struct JortsSeat {
     key: JortsKey,
     state: Mutex<JortsState>,
 }
 
+/// What a leaf endorsed for one request and statement: the release lock, the endorsement's
+/// digest and the signature.
+type Endorsed = ([u8; 32], [u8; 32], Vec<u8>);
+
 struct JortsState {
     next_leaf: u32,
-    /// Per request account and statement digest: the release digest signed and its signature.
-    by_statement: HashMap<([u8; 32], [u8; 32]), ([u8; 32], Vec<u8>)>,
+    /// Per request account and statement digest: what the key endorsed for it.
+    by_statement: HashMap<([u8; 32], [u8; 32]), Endorsed>,
     /// The rotation this key signed with its last leaf: the rotation's digest and signature.
     rotation: Option<([u8; 32], Vec<u8>)>,
     journal: Option<LeafJournal>,
@@ -121,10 +276,10 @@ pub fn jorts_key_from_seed(seed: &[u8; 32]) -> JortsKey {
 
 impl JortsSeat {
     /// `key` with the journal at `journal`: a first line `key <public key>`, then lines
-    /// `release-d <leaf> <request account> <statement digest> <digest> <signature>` (hex), and
-    /// `rotate <digest> <signature>`, the key's rotation (with its last leaf; the key signs nothing else after it).
-    /// A journal that names another key, or none, is refused. The file is locked exclusively until
-    /// this value is dropped.
+    /// `endorse <leaf> <request account> <statement digest> <lock> <digest> <signature>` (hex),
+    /// and `rotate <digest> <signature>`, the key's rotation (with its last leaf; the key signs
+    /// nothing else after it). A journal that names another key, or none, or holds a line of
+    /// another format, is refused. The file is locked exclusively until this value is dropped.
     pub fn new(key: JortsKey, journal: Option<&Path>) -> std::io::Result<Self> {
         let bad = |what: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("Jorts journal: {what}"));
         let mut st = JortsState { next_leaf: 0, by_statement: HashMap::new(), rotation: None, journal: None };
@@ -133,18 +288,17 @@ impl JortsSeat {
             for r in records {
                 let f: Vec<&str> = r.iter().map(String::as_str).collect();
                 let sig_of = |s: &str| parse_hex(s).filter(|s| s.len() == jorts::SIG_LEN).ok_or_else(|| bad("signature"));
+                let h32 = |s: &str, what: &str| parse_hex_array::<32>(s).ok_or_else(|| bad(what));
                 if let ["rotate", digest, sig] = f[..] {
-                    st.rotation = Some((parse_hex_array::<32>(digest).ok_or_else(|| bad("rotation digest"))?, sig_of(sig)?));
+                    st.rotation = Some((h32(digest, "rotation digest")?, sig_of(sig)?));
                     st.next_leaf = jorts::LEAVES as u32;
                     continue;
                 }
-                let ["release-d", n, acct, statement, digest, sig] = f[..] else { return Err(bad("unreadable line")) };
+                let ["endorse", n, acct, statement, lock, digest, sig] = f[..] else { return Err(bad("unreadable line")) };
                 let n: u32 = n.parse().map_err(|_| bad("leaf"))?;
                 st.next_leaf = st.next_leaf.max(n + 1);
-                let acct = parse_hex_array::<32>(acct).ok_or_else(|| bad("account"))?;
-                let statement = parse_hex_array::<32>(statement).ok_or_else(|| bad("statement digest"))?;
-                let digest = parse_hex_array::<32>(digest).ok_or_else(|| bad("digest"))?;
-                st.by_statement.insert((acct, statement), (digest, sig_of(sig)?));
+                let key = (h32(acct, "account")?, h32(statement, "statement digest")?);
+                st.by_statement.insert(key, (h32(lock, "lock")?, h32(digest, "digest")?, sig_of(sig)?));
             }
             st.journal = Some(j);
         }
@@ -184,53 +338,51 @@ impl JortsSeat {
         self.state.lock().map_or(0, |s| jorts::LEAVES as u32 - s.next_leaf.min(jorts::LEAVES as u32))
     }
 
-    /// Releases this key can still sign: its leaves but the last, which no release takes.
+    /// Sessions this key can still endorse: its leaves but the last, which no endorsement takes.
     #[must_use]
-    pub fn releases_left(&self) -> u32 {
+    pub fn endorsements_left(&self) -> u32 {
         self.remaining().saturating_sub(1)
     }
 
-    /// Sign `rel` with the next leaf, journaled first; the journaled signature again for the same
-    /// release; refused for any other release for the same request account and statement digest
-    /// (another response commitment, record count or masked secret), and when every leaf but the last,
-    /// which [`JortsSeat::rotate`] keeps for the rotation, is spent. This is what makes a lying
-    /// chain view only a liveness input to a session's one seat ([`crate::chain`]): a seat shown a
-    /// commitment that never lands has released for that statement, and releases for it over
-    /// nothing else.
-    pub fn release(&self, rel: &SeatRelease) -> Result<Vec<u8>> {
-        self.release_digest(&rel.request, &rel.statement_digest, rel.digest(&pqtlsn_crypto::keccak::Keccak256))
-    }
-
-    fn release_digest(&self, request: &[u8; 32], statement_digest: &[u8; 32], digest: [u8; 32]) -> Result<Vec<u8>> {
+    /// Sign `e` with the next leaf, journaled first; the journaled signature again for the same
+    /// endorsement; refused for any other endorsement for the same request account and statement
+    /// digest (another release lock above all: a second lock would let a second token release the
+    /// one commitment), and when every leaf but the last, which [`JortsSeat::rotate`] keeps for
+    /// the rotation, is spent.
+    pub fn endorse(&self, e: &Endorsement) -> Result<Vec<u8>> {
+        let digest = e.digest(&pqtlsn_crypto::keccak::Keccak256);
         let mut st = self.state.lock().map_err(|_| MpcError::Protocol("Jorts state"))?;
-        match st.by_statement.get(&(*request, *statement_digest)) {
-            Some((d, sig)) if *d == digest => return Ok(sig.clone()),
-            Some(_) => return Err(MpcError::Refused("this seat already released for this request and statement")),
+        match st.by_statement.get(&(e.request, e.statement_digest)) {
+            Some((_, d, sig)) if *d == digest => return Ok(sig.clone()),
+            Some((lock, _, _)) if *lock != e.lock => {
+                return Err(MpcError::Refused("this seat endorsed this request and statement under another lock"))
+            }
+            Some(_) => return Err(MpcError::Refused("this seat endorsed this request and statement for another program or seat")),
             None => {}
         }
         let leaf = st.next_leaf;
         // The last leaf is kept for the rotation to the next key.
         if leaf as usize + 1 >= jorts::LEAVES {
-            return Err(MpcError::Refused("the Jorts key's release leaves are spent: rotate its root"));
+            return Err(MpcError::Refused("the Jorts key's endorsing leaves are spent: rotate its root, or register a new seat if it is attested"));
         }
         let mut salt = [0u8; jorts::N];
         Prg::from_os().fill(&mut salt);
         let sig = self.key.sign(leaf, &digest, &salt).map(|s| s.to_vec()).ok_or(MpcError::Protocol("Jorts signing"))?;
         if let Some(f) = st.journal.as_mut() {
-            f.append(&["release-d", &leaf.to_string(), &hex(request), &hex(statement_digest), &hex(&digest), &hex(&sig)])
+            f.append(&["endorse", &leaf.to_string(), &hex(&e.request), &hex(&e.statement_digest), &hex(&e.lock), &hex(&digest), &hex(&sig)])
                 .map_err(|_| MpcError::Protocol("Jorts journal"))?;
         }
         st.next_leaf = leaf + 1;
-        st.by_statement.insert((*request, *statement_digest), (digest, sig.clone()));
+        st.by_statement.insert((e.request, e.statement_digest), (e.lock, digest, sig.clone()));
         Ok(sig)
     }
 
     /// Sign a root rotation ([`pqtlsn_sol_wire::ix::Rotation`]) with the key's last leaf, which no
-    /// release ever takes, journaled first. Whatever the journal says of the other leaves (it may
+    /// endorsement ever takes, journaled first. Whatever the journal says of the other leaves (it may
     /// be lost or stale: then this is the recovery, docs/RUNNING_A_SEAT.md), the rotation never
-    /// reuses a release's leaf (review K13). The same rotation again gets the journaled signature
+    /// reuses an endorsement's leaf (review K13). The same rotation again gets the journaled signature
     /// (a retry of a transaction that did not land); another rotation is refused, as a second
-    /// message under the last leaf; after it the key signs no release. The new key takes over
+    /// message under the last leaf; after it the key endorses nothing. The new key takes over
     /// on-chain once the rotation lands.
     pub fn rotate(&self, rotation: &pqtlsn_sol_wire::ix::Rotation) -> Result<Vec<u8>> {
         let digest = rotation.digest(&pqtlsn_crypto::keccak::Keccak256);
@@ -259,12 +411,43 @@ mod tests {
     use crate::jorts::JortsKey;
     use pqtlsn_crypto::keccak::Keccak256;
 
-    fn rel(account: u8, resp: u8) -> SeatRelease {
-        SeatRelease { program_id: [1; 32], request: [account; 32], statement_digest: [2; 32], resp_commit: [resp; 32], n_records: 3, masked: [4; 32] }
+    /// The journal is its owner's only, made so and narrowed so when an earlier build left it
+    /// readable by others.
+    #[cfg(unix)]
+    #[test]
+    fn the_journal_is_the_owners_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("pqtlsn-journal-mode-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let fresh = dir.join("fresh.journal");
+        drop(LeafJournal::open(&fresh, "aa").unwrap());
+        assert_eq!(mode(&fresh), 0o600);
+        let old = dir.join("old.journal");
+        std::fs::write(&old, "key aa\n").unwrap();
+        std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o664)).unwrap();
+        drop(LeafJournal::open(&old, "aa").unwrap());
+        assert_eq!(mode(&old), 0o600);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    fn verify(pk: &[u8; jorts::PK_LEN], r: &SeatRelease, sig: &[u8]) -> Option<u32> {
-        jorts::verify(&Keccak256, pk, &r.digest(&Keccak256), sig.try_into().ok()?)
+    /// An endorsement of statement `[2; 32]` for request account `[account; 32]` under the lock
+    /// `[lock; 32]`.
+    fn end(account: u8, lock: u8) -> Endorsement {
+        Endorsement {
+            program_id: [1; 32],
+            request: [account; 32],
+            instance: 7,
+            seat: [3; 32],
+            statement_digest: [2; 32],
+            resp_commit: [4; 32],
+            lock: [lock; 32],
+            commit_by: 900,
+        }
+    }
+
+    fn verify(pk: &[u8; jorts::PK_LEN], e: &Endorsement, sig: &[u8]) -> Option<u32> {
+        jorts::verify(&Keccak256, pk, &e.digest(&Keccak256), sig.try_into().ok()?)
     }
 
     fn journal(name: &str) -> std::path::PathBuf {
@@ -273,40 +456,44 @@ mod tests {
         path
     }
 
-    /// A5, A14 and coordinator #9752: one release per request account and statement, the same one
-    /// again is the journaled signature (no leaf spent), a leaf is never used twice, also across a
-    /// restart.
+    /// A5, A14: one endorsement per request account and statement, its lock fixed by the first:
+    /// the same one again is the journaled signature (no leaf spent), another lock for the pair
+    /// is refused, a leaf is never used twice, also across a restart.
     #[test]
-    fn jorts_seat_releases_once_per_account_and_never_reuses_a_leaf() {
-        let path = journal("release");
+    fn jorts_seat_endorses_once_per_account_and_statement_and_never_reuses_a_leaf() {
+        let path = journal("endorse");
         let key = || JortsKey::generate([5; 32], [6; jorts::N]);
         let seat = JortsSeat::new(key(), Some(&path)).unwrap();
         let pk = seat.public_key();
-        let (a, b, c) = (rel(1, 1), rel(1, 2), rel(2, 1));
-        let sa = seat.release(&a).unwrap();
+        let (a, b, c) = (end(1, 1), end(1, 2), end(2, 1));
+        let sa = seat.endorse(&a).unwrap();
         assert_eq!(verify(&pk, &a, &sa), Some(0));
-        // Another commitment for the same request account and statement: refused.
-        assert!(seat.release(&b).is_err());
-        // The same release again: the very signature, no leaf spent; another account: the next leaf.
-        assert_eq!(seat.release(&a).unwrap(), sa);
-        assert_eq!(verify(&pk, &c, &seat.release(&c).unwrap()), Some(1));
+        // Another lock for the same request account and statement: refused, no leaf spent.
+        assert!(seat.endorse(&b).is_err());
+        assert!(seat.endorse(&Endorsement { seat: [4; 32], ..a }).is_err(), "the same pair for another seat");
+        assert_eq!(seat.remaining(), 1024 - 1);
+        // The same endorsement again: the very signature, no leaf spent; another account: the next leaf.
+        assert_eq!(seat.endorse(&a).unwrap(), sa);
+        assert_eq!(verify(&pk, &c, &seat.endorse(&c).unwrap()), Some(1));
         // Two processes never hold one journal.
         assert!(JortsSeat::new(key(), Some(&path)).is_err(), "the journal is locked");
         drop(seat);
-        // Restarted from the journal: leaves 0 and 1 spent, both accounts bound, the signature kept.
+        // Restarted from the journal: leaves 0 and 1 spent, both pairs bound to their locks, the
+        // signature kept.
         let seat = JortsSeat::new(key(), Some(&path)).unwrap();
         assert_eq!(seat.remaining(), 1024 - 2);
-        assert!(seat.release(&b).is_err());
-        assert_eq!(seat.release(&a).unwrap(), sa);
-        assert_eq!(verify(&pk, &rel(3, 1), &seat.release(&rel(3, 1)).unwrap()), Some(2));
+        assert_eq!(seat.endorsements_left(), 1024 - 3);
+        assert!(seat.endorse(&b).is_err(), "another lock, after the restart");
+        assert_eq!(seat.endorse(&a).unwrap(), sa);
+        assert_eq!(verify(&pk, &end(3, 1), &seat.endorse(&end(3, 1)).unwrap()), Some(2));
         let _ = std::fs::remove_file(&path);
     }
 
-    /// Design D7 and sol-review-3 L5, L2: a release is bound to (request account, statement
+    /// Design D7 and sol-review-3 L5, L2: an endorsement is bound to (request account, statement
     /// digest): another statement for the address (another session, as after the address was
-    /// closed and created again) gets a release of its own, the same statement over another
-    /// commitment does not; the journal is named by the key beside its seed, and a journal of
-    /// another key, or of no key, or with a line of another format, is refused.
+    /// closed and created again) gets one of its own, the same statement under another lock does
+    /// not; the journal is named by the key beside its seed, and a journal of another key, or of
+    /// no key, or with a line of another format, is refused.
     #[test]
     fn the_journal_is_the_keys_and_binds_a_request_per_statement() {
         let dir = std::env::temp_dir().join(format!("pqtlsn-jorts-beside-{}", std::process::id()));
@@ -316,32 +503,65 @@ mod tests {
         let seat = JortsSeat::beside(&[7; 32], &seed_file).unwrap();
         let path = JortsSeat::journal_path(&seed_file, &seat.public_key());
         assert!(path.exists() && path.starts_with(&dir));
-        let (a, b) = (rel(1, 1), rel(1, 2));
-        let sa = seat.release(&a).unwrap();
-        assert!(seat.release(&b).is_err(), "the same request and statement, another commitment");
-        assert!(seat.release(&SeatRelease { statement_digest: [8; 32], ..b }).is_ok(), "another session's statement");
-        assert_eq!(seat.release(&a).unwrap(), sa);
+        let (a, b) = (end(1, 1), end(1, 2));
+        let sa = seat.endorse(&a).unwrap();
+        assert!(seat.endorse(&b).is_err(), "the same request and statement, another lock");
+        assert!(seat.endorse(&Endorsement { statement_digest: [8; 32], ..b }).is_ok(), "another session's statement");
+        assert_eq!(seat.endorse(&a).unwrap(), sa);
         // Every process that holds the seed finds this journal, locked.
         assert!(JortsSeat::beside(&[7; 32], &seed_file).is_err(), "held by this process");
         drop(seat);
         let seat = JortsSeat::beside(&[7; 32], &seed_file).unwrap();
-        assert_eq!(seat.release(&a).unwrap(), sa);
-        assert!(seat.release(&b).is_err());
+        assert_eq!(seat.endorse(&a).unwrap(), sa);
+        assert!(seat.endorse(&b).is_err());
         drop(seat);
         // Another key's journal, or one without a key line, is refused.
         let other = JortsKey::generate([5; 32], [6; jorts::N]);
         assert!(JortsSeat::new(other, Some(&path)).is_err(), "the journal of another key");
-        // A line of a format this build does not write is refused, not skipped.
+        // A line of a format this build does not write (a signed release's) is refused, not skipped.
         let old = dir.join("old.journal");
         let k = JortsKey::generate([5; 32], [6; jorts::N]);
-        let d = rel(5, 1).digest(&Keccak256);
-        std::fs::write(&old, format!("key {}\nrelease 3 {} 77 {} {}\n", hex(&k.public_key()), hex(&[5; 32]), hex(&d), hex(&[0xab; jorts::SIG_LEN])))
-            .unwrap();
+        let d = end(5, 1).digest(&Keccak256);
+        let line = format!("release-d 3 {} {} {} {}", hex(&[5; 32]), hex(&[2; 32]), hex(&d), hex(&[0xab; jorts::SIG_LEN]));
+        std::fs::write(&old, format!("key {}\n{line}\n", hex(&k.public_key()))).unwrap();
         assert!(JortsSeat::new(k, Some(&old)).is_err(), "a line of another format");
         let bare = dir.join("bare.journal");
         std::fs::write(&bare, format!("leaf 5 {} {}\n", hex(&[1; 32]), hex(&[9; 32]))).unwrap();
         assert!(JortsSeat::new(JortsKey::generate([5; 32], [6; jorts::N]), Some(&bare)).is_err(), "no key line");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Fix 4: a release journal keeps the token and the masked secret with everything the
+    /// endorsement names, read back alike from its file and from its text (a browser tab reads its
+    /// page storage's copy); a journal of another seat, or a line of another format, is refused.
+    #[test]
+    fn a_release_journal_reads_back_from_its_file_and_its_text() {
+        let path = journal("releases");
+        let (program, seat) = ([1; 32], [3; 32]);
+        let j = |account: u8, engine: u8| Journaled {
+            endorsement: end(account, account),
+            engine,
+            token: [account ^ 0x70; 32],
+            masked: [account ^ 0x22; 32],
+        };
+        let written = [j(1, 1), j(2, 0)];
+        {
+            let rj = ReleaseJournal::open(&path, &program, &seat).unwrap();
+            for w in &written {
+                rj.record(w).unwrap();
+            }
+            assert!(
+                rj.record(&Journaled { endorsement: Endorsement { seat: [4; 32], ..written[0].endorsement }, ..written[0] }).is_err(),
+                "another seat's"
+            );
+            assert!(ReleaseJournal::open(&path, &program, &seat).is_err(), "held by this value");
+        }
+        assert_eq!(ReleaseJournal::open(&path, &program, &seat).unwrap().entries(), written);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(parse_journal(&text, &program), Some((seat, written.to_vec())));
+        assert!(ReleaseJournal::open(&path, &program, &[4; 32]).is_err(), "the journal of another seat");
+        assert_eq!(parse_journal(&format!("{text}endorse 1 2\n"), &program), None, "a line of another format");
+        let _ = std::fs::remove_file(&path);
     }
 
     /// sol-review-2 G3(a): a journal that cannot be read entirely is an error, never a fresh key.
@@ -350,7 +570,7 @@ mod tests {
         let key = || JortsKey::generate([5; 32], [6; jorts::N]);
         let path = journal("bad");
         let seat = JortsSeat::new(key(), Some(&path)).unwrap();
-        seat.release(&rel(1, 1)).unwrap();
+        seat.endorse(&end(1, 1)).unwrap();
         drop(seat);
         let mut bytes = std::fs::read(&path).unwrap();
         bytes.extend_from_slice(b"\xff\n");
@@ -364,14 +584,14 @@ mod tests {
 
     /// Review K13 (Kimi, product path): after the journal is lost, the documented recovery (rotate
     /// with the reserved last leaf) signs with leaf 1023, not with the next leaf a fresh journal
-    /// would give (leaf 0, which signed a release before the loss).
+    /// would give (leaf 0, which signed an endorsement before the loss).
     #[test]
     fn a_rotation_after_a_lost_journal_signs_with_the_reserved_leaf() {
         let key = || JortsKey::generate([7; 32], [8; jorts::N]);
         let path = journal("lost");
         let seat = JortsSeat::new(key(), Some(&path)).unwrap();
-        let first = seat.release(&rel(1, 1)).unwrap();
-        assert_eq!(verify(&seat.public_key(), &rel(1, 1), &first), Some(0));
+        let first = seat.endorse(&end(1, 1)).unwrap();
+        assert_eq!(verify(&seat.public_key(), &end(1, 1), &first), Some(0));
         drop(seat);
         std::fs::remove_file(&path).unwrap();
         let seat = JortsSeat::new(key(), Some(&path)).unwrap();
@@ -388,16 +608,16 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    /// The last leaf is the rotation's: releases stop one short of it, the rotation signs with it
+    /// The last leaf is the rotation's: endorsements stop one short of it, the rotation signs with it
     /// (over `ix::Rotation::digest`, as the program checks), and nothing signs after it.
     #[test]
     fn the_last_leaf_is_kept_for_the_rotation() {
         let key = || JortsKey::generate([5; 32], [6; jorts::N]);
         let path = journal("rotate");
-        let spent = format!("release-d 1022 {} {} {} {}", hex(&[9; 32]), hex(&[9; 32]), hex(&[9; 32]), hex(&[0xab; jorts::SIG_LEN]));
+        let spent = format!("endorse 1022 {} {} {} {} {}", hex(&[9; 32]), hex(&[9; 32]), hex(&[9; 32]), hex(&[9; 32]), hex(&[0xab; jorts::SIG_LEN]));
         std::fs::write(&path, format!("key {}\n{spent}\n", hex(&key().public_key()))).unwrap();
         let seat = JortsSeat::new(key(), Some(&path)).unwrap();
-        assert!(seat.release(&rel(1, 1)).is_err(), "leaf 1023 is not a release's");
+        assert!(seat.endorse(&end(1, 1)).is_err(), "leaf 1023 is not an endorsement's");
         let rotation = pqtlsn_sol_wire::ix::Rotation {
             program_id: [1; 32],
             seat: [2; 32],
@@ -409,13 +629,13 @@ mod tests {
         let sig = seat.rotate(&rotation).unwrap();
         assert_eq!(jorts::verify(&Keccak256, &seat.public_key(), &rotation.digest(&Keccak256), sig.as_slice().try_into().unwrap()), Some(1023));
         // A retry of the same rotation, also after a restart, gets the same signature; another
-        // rotation, or a release, gets nothing: the last leaf signs one message.
+        // rotation, or an endorsement, gets nothing: the last leaf signs one message.
         assert_eq!(seat.rotate(&rotation).unwrap(), sig);
         drop(seat);
         let seat = JortsSeat::new(key(), Some(&path)).unwrap();
         assert_eq!(seat.rotate(&rotation).unwrap(), sig);
         assert!(seat.rotate(&pqtlsn_sol_wire::ix::Rotation { new_expiry: 100, ..rotation }).is_err(), "another rotation");
-        assert!(seat.release(&rel(2, 2)).is_err(), "a release after the rotation");
+        assert!(seat.endorse(&end(2, 2)).is_err(), "an endorsement after the rotation");
         assert_eq!(seat.remaining(), 0);
         let _ = std::fs::remove_file(&path);
     }

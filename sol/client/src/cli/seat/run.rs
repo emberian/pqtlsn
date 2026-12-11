@@ -4,9 +4,10 @@
 
 use crate::attested_seat;
 use crate::ctx::{Ctx, Global};
+use crate::image;
 use crate::out::{b58, Out};
 use crate::profile::{self, Res};
-use crate::seat_host::{prover_accounts, Keys, Log, TxReleaser, Work, LINK_SEED, SIGNER_JOURNAL};
+use crate::seat_host::{keys_dir, prover_accounts, release_journal, Keys, Log, TxReleaser, Work, LINK_SEED, SIGNER_JOURNAL};
 use pqtlsn_cli::daemon::{self, Hooks};
 use pqtlsn_crypto::hex;
 use pqtlsn_mpc::release::{Admission, DeferredSeat, SeatHold, Verdict};
@@ -14,7 +15,7 @@ use pqtlsn_sol_seat::chain::{ChainSeat, ChainView};
 use pqtlsn_sol_seat::release_key::ReleaseKey;
 use pqtlsn_sol_wire::account::seat as st;
 use pqtlsn_sol_wire::policy::SeatKind;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -25,21 +26,30 @@ const POLL: Duration = Duration::from_millis(500);
 pub struct Args {
     /// The seat's name in the profile.
     pub name: String,
-    /// Start nothing: read this attested seat's entry and its daemon configuration as the image's
-    /// boot would, the files they name under this staged root filesystem, and print what the image
-    /// pins (`seat/image/build.sh` runs it on every image it builds).
-    #[arg(long, value_name = "ROOTFS")]
-    pub check_image: Option<PathBuf>,
+    /// An attested seat runs as one identity of a seat image (`<profile>/<index>`), which `seat
+    /// supervise` starts: the image's description names it (`--image`), its index sets its port and
+    /// its endpoint hint, and its sessions draw from the image's shared pool.
+    #[arg(long, value_name = "PROFILE/INDEX", requires = "image")]
+    pub identity: Option<image::Identity>,
+    /// The image's description (`/etc/pqtlsn-sol/image.toml`), with `--identity`.
+    #[arg(long, value_name = "IMAGE_TOML", requires = "identity")]
+    pub image: Option<PathBuf>,
 }
 
 pub fn run(g: &Global, a: Args, out: &mut Out) -> Res<()> {
     let ctx = Ctx::load(g)?;
     let s = ctx.profile.seats.get(&a.name).cloned().ok_or_else(|| missing(&ctx, &a.name))?;
-    if let Some(root) = &a.check_image {
-        return check_image(&ctx, &a.name, root, out);
-    }
     if s.attested.is_some() {
-        return run_attested(ctx, &a.name, out);
+        let (Some(id), Some(image)) = (a.identity, a.image) else {
+            return Err(format!(
+                "seats.{}: an attested seat runs in a seat image, as an identity `seat supervise` starts (`--identity <profile>/<index> --image <image.toml>`)",
+                a.name
+            ));
+        };
+        return run_attested(g, ctx, &a.name, &id, &image, out);
+    }
+    if a.identity.is_some() {
+        return Err(format!("seats.{}: --identity is an attested seat's, in a seat image", a.name));
     }
     let ctx = Arc::new(ctx);
     let name = a.name;
@@ -67,14 +77,32 @@ pub fn run(g: &Global, a: Args, out: &mut Out) -> Res<()> {
     let log = log_of(&serve)?;
     let mint_builder = (ctx.mint()?, ctx.builder()?);
     let releaser = Arc::new(TxReleaser::new(ctx.chain.clone(), payer.clone(), mint_builder.0, mint_builder.1, seat, log.clone()));
+    // Each endorsed session's token and masked secret, kept beside the seat's keys (the keys
+    // directory `seat create` made, also for a seat whose keys its signer holds).
+    let dir = match &s.keys {
+        Some(d) => profile::expand(d),
+        None => {
+            let d = keys_dir(&ctx.name, &name);
+            std::fs::create_dir_all(&d).map_err(|e| format!("{}: {e}", d.display()))?;
+            #[cfg(unix)]
+            std::fs::set_permissions(&d, std::os::unix::fs::PermissionsExt::from_mode(0o700)).map_err(|e| format!("{}: {e}", d.display()))?;
+            d
+        }
+    };
+    let journal = release_journal(&dir, &ctx.chain.base_program(), &seat)?;
+    let view = ctx.chain.clone() as Arc<dyn ChainView>;
+    let recovery = crate::seat_host::recovery(view.clone(), journal.clone(), releaser.clone(), POLL);
     let deferred = ChainSeat {
         kind: SeatKind::Daemon,
-        view: ctx.chain.clone() as Arc<dyn ChainView>,
+        view,
         poll: POLL,
-        timeout: Duration::from_secs(s.chain_timeout_s),
         releaser,
+        journal: Some(journal),
         owner,
+        address: seat,
         min_seat_fee: s.min_fee,
+        min_seat_fee_checked: s.min_fee_checked,
+        sessions: pqtlsn_sol_seat::chain::Sessions::default(),
         release_key,
         prover_accounts: prover_accounts(&name, &s)?,
     };
@@ -94,7 +122,7 @@ pub fn run(g: &Global, a: Args, out: &mut Out) -> Res<()> {
     let hooks = Hooks {
         identity: Some(identity),
         deferred: Some(Arc::new(deferred)),
-        background: vec![("settler".into(), settler)],
+        background: vec![("settler".into(), settler), ("recovery".into(), recovery)],
         log: Some(log),
         ..Hooks::default()
     };
@@ -188,22 +216,30 @@ fn log_of(cfg: &daemon::Config) -> Res<Log> {
     }
 }
 
-/// A seat in a trust domain: booted (keys, host input, chain, registration), then served.
-fn run_attested(mut ctx: Ctx, name: &str, out: &mut Out) -> Res<()> {
+/// A seat in a trust domain, identity `id` of the image `image_file` describes: booted (keys, host
+/// input, chain, registration), then served, its sessions admitted by its own daemon's caps and by
+/// the image's shared pool.
+fn run_attested(g: &Global, ctx: Ctx, name: &str, id: &image::Identity, image_file: &Path, out: &mut Out) -> Res<()> {
+    let image = image::Image::load(image_file)?;
+    if name != image::SEAT || id.profile != ctx.name || !image.runs(id) {
+        return Err(format!("identity {id} of seat \"{name}\" of profile \"{}\": not an identity {} runs", ctx.name, image_file.display()));
+    }
+    let mut ctx = super::supervise::identity_ctx(g, id)?;
     let plan = attested_seat::Plan::of(&ctx.profile, name, None)?;
+    let pool = Arc::new(image::Pool::open(Path::new(image::POOL_DIR), &image)?);
     let log = log_of(&plan.serve)?;
-    let (serve, min_fee, prover_accounts, timeout) = (plan.serve.clone(), plan.min_fee, plan.prover_accounts.clone(), plan.chain_timeout);
-    let mut seat = attested_seat::Seat::boot(plan, &ctx.profile, &log)?;
+    let (serve, min_fee, min_fee_checked, prover_accounts) = (plan.serve.clone(), plan.min_fee, plan.min_fee_checked, plan.prover_accounts.clone());
+    let mut seat = attested_seat::Seat::boot(plan, &ctx.profile, &log, id, &image.profiles())?;
     // From here every read and send is the seat's own view: the host's key in place, the pinned
     // roots. The profile file is not written.
     ctx.profile.rpc.clone_from(&seat.rpc);
     ctx.chain = seat.chain.clone();
-    let deferred = seat.chain_seat(POLL, timeout, min_fee, prover_accounts);
+    let deferred = seat.chain_seat(POLL, min_fee, min_fee_checked, prover_accounts);
     let clock = seat.clock.clone();
     let ctx = Arc::new(ctx);
     let (address, payer) = (seat.seat, seat.payer.clone());
     let settler: Work = Box::new(move |log: daemon::Log| crate::seat_host::settle_loop(&ctx, &address, &payer, &log));
-    let mut background = vec![("settler".to_string(), settler)];
+    let mut background = vec![("settler".to_string(), settler), ("recovery".to_string(), seat.recovery(POLL))];
     if let Some(r) = seat.renewals() {
         background.push(("attestation".into(), r));
     }
@@ -214,20 +250,24 @@ fn run_attested(mut ctx: Ctx, name: &str, out: &mut Out) -> Res<()> {
         serve.engines.as_ref().map_or(2, Vec::len),
         b58(&seat.payer.address())
     ));
+    let end = seat.end_with_the_key(log.clone());
     let hooks = Hooks {
         identity: Some(seat.identity.clone()),
         deferred: Some(Arc::new(deferred)),
         serving: Some(Arc::new(move || clock.ok())),
-        on_admission: Some(Box::new(seat.end_with_the_key(log.clone()))),
+        on_admission: Some(Box::new(move |admission: &Arc<pqtlsn_mpc::daemon::Admission>| {
+            admission.bound_by_pool(move |bytes| pool.take(bytes).map(|h| Box::new(h) as Box<dyn Send + Sync>));
+            end(admission);
+        })),
         background,
         log: Some(log),
     };
     daemon::run(&serve, hooks)
 }
 
-/// What stands for an attested seat's rule in a check of its image: it refuses everything (no
-/// seat is booted by a check).
-struct Unbooted;
+/// What stands for an attested seat's rule in a check of its image (`seat supervise
+/// --check-image`): it refuses everything (no seat is booted by a check).
+pub(super) struct Unbooted;
 
 impl DeferredSeat for Unbooted {
     fn admit(&self, _: &Admission<'_>) -> Result<(Box<dyn SeatHold>, Option<[u8; 32]>), Verdict> {
@@ -239,26 +279,6 @@ impl DeferredSeat for Unbooted {
     fn verdicts(&self) -> &'static [Verdict] {
         &[]
     }
-}
-
-/// `seat run NAME --check-image ROOTFS`: the boot's whole reading of the seat's entry and its
-/// daemon configuration, files under `root`, nothing made or started.
-fn check_image(ctx: &Ctx, name: &str, root: &std::path::Path, out: &mut Out) -> Res<()> {
-    let plan = attested_seat::Plan::of(&ctx.profile, name, Some(root))?;
-    let hooks = Hooks {
-        // No key is made: this one stands where the seat's would and signs nothing.
-        identity: Some(Arc::new(pqtlsn_crypto::mldsa::SigningKey::from_seed(&[0; 32]))),
-        deferred: Some(Arc::new(Unbooted)),
-        ..Hooks::default()
-    };
-    daemon::check(&plan.serve, &hooks, Some(root)).map_err(|e| format!("seats.{name}.serve: {e}"))?;
-    // One JSON object, the same for the same image (build.sh records it in inputs.txt).
-    let fields: serde_json::Map<String, serde_json::Value> = plan.chain_view_fields().into_iter().map(|(k, v)| (k.to_string(), v.into())).collect();
-    out.line(serde_json::Value::Object(fields.clone()).to_string());
-    for (k, v) in fields {
-        out.set(&k, v);
-    }
-    Ok(())
 }
 
 #[derive(clap::Args)]
@@ -280,9 +300,9 @@ pub fn signer(g: &Global, a: SignerArgs, out: &mut Out) -> Res<()> {
     let dir = profile::expand(s.keys.as_ref().ok_or_else(|| format!("seats.{}: no keys directory: its keys are not on this machine", a.name))?);
     let keys = Keys::read(&dir)?;
     let release = keys.release_key()?;
-    // The signer reads each commitment itself, at the profile's commitment; checked now.
+    // The signer reads each request it endorses for itself, at finalized; checked now.
     ctx.chain.slot()?;
-    let (left, pk) = (release.releases_left(), release.public_key());
+    let (left, pk) = (release.endorsements_left(), release.public_key());
     let view = ctx.chain.clone() as Arc<dyn ChainView>;
     let extension = Arc::new(pqtlsn_sol_seat::signer::JortsExtension::new(release, view));
     let servers = s.serve.as_ref().and_then(|c| c.servers.clone()).unwrap_or_default();
@@ -299,7 +319,7 @@ pub fn signer(g: &Global, a: SignerArgs, out: &mut Out) -> Res<()> {
     let json = out.json();
     pqtlsn_cli::signer::serve(&args, Some(extension), |pin, uids| {
         let line = format!(
-            "signer for seat \"{name}\" on {socket} for uids {uids:?}: link key pin {}, release key {} ({} releases left)",
+            "signer for seat \"{name}\" on {socket} for uids {uids:?}: link key pin {}, release key {} ({} endorsed sessions left)",
             hex(pin),
             hex(&pk),
             super::count(u64::from(left))
@@ -310,67 +330,4 @@ pub fn signer(g: &Global, a: SignerArgs, out: &mut Out) -> Res<()> {
             println!("{line}");
         }
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::path::Path;
-
-    /// Review A2: what `seat/image/build.sh` asks of the binary it puts into an image
-    /// (`seat run attested --check-image ROOTFS`) is the seat's whole reading of the image's
-    /// profiles file, so no image is built whose seat would stop at it after boot. Every deployment
-    /// in the tree passes it (one without a program yet is refused for that alone), and a file the
-    /// boot would refuse is refused by the check.
-    #[test]
-    fn every_deployment_passes_the_seats_own_reading_of_its_image() {
-        let deployments = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../seat/image/deployments"));
-        let scratch = std::env::temp_dir().join(format!("pqtlsn-image-{}-{:x}", std::process::id(), pqtlsn_crypto::rng::os_seed()[0]));
-        let mut seen = 0;
-        for d in std::fs::read_dir(deployments).unwrap().map(|d| d.unwrap().path()).filter(|d| d.is_dir()) {
-            // The staged root, as build.sh lays it out.
-            let stage = scratch.join(d.file_name().unwrap());
-            let etc = stage.join("etc/pqtlsn-sol");
-            std::fs::create_dir_all(etc.join("rpc-roots")).unwrap();
-            for r in std::fs::read_dir(d.join("rpc-roots")).unwrap().map(|r| r.unwrap().path()) {
-                std::fs::copy(&r, etc.join("rpc-roots").join(r.file_name().unwrap())).unwrap();
-            }
-            let text = std::fs::read_to_string(d.join("profiles.toml")).unwrap();
-            let file = etc.join("profiles.toml");
-            std::fs::write(&file, &text).unwrap();
-            let g = Global { profiles: Some(file.clone()), profile: None, ..Global::default() };
-            let ctx = match Ctx::load(&g) {
-                Ok(c) => c,
-                Err(e) if text.contains("base = \"\"") => {
-                    assert!(e.contains("programs.base"), "{}: {e}", d.display());
-                    continue;
-                }
-                Err(e) => panic!("{}: {e}", d.display()),
-            };
-            check_image(&ctx, "attested", &stage, &mut Out::new(true)).unwrap_or_else(|e| panic!("{}: {e}", d.display()));
-            seen += 1;
-            // The same profile with a part the boot reads gone wrong.
-            let wrong = |edit: &dyn Fn(&mut crate::profile::Seat)| {
-                let mut c = Ctx::load(&g).unwrap();
-                edit(c.profile.seats.get_mut("attested").unwrap());
-                check_image(&c, "attested", &stage, &mut Out::new(true)).expect_err("refused")
-            };
-            assert!(wrong(&|s| s.serve.as_mut().unwrap().engines = Some(vec![])).contains("engines"));
-            assert!(wrong(
-                &|s| s.serve.as_mut().unwrap().roots = Some(pqtlsn_cli::daemon::RootsConfig::Files(vec!["/etc/pqtlsn-sol/none.der".into()]))
-            )
-            .contains("none.der"));
-            assert!(wrong(&|s| s.serve.as_mut().unwrap().log = Some("/var/log/seat.log".into())).contains("no disk"));
-            assert!(wrong(&|s| s.attested.as_mut().unwrap().rpc_roots = vec!["/etc/pqtlsn-sol/rpc-roots/none.der".into()]).contains("none.der"));
-            assert!(wrong(&|s| s.keys = Some("/k".into())).contains("makes its keys at boot"));
-            // A key mistyped in the file is refused when it is read, never taken as a default.
-            std::fs::write(&file, text.replace("puzzle_bits = 18", "puzzle_bits = \"eighteen\"")).unwrap();
-            let e = Ctx::load(&g).err().expect("refused");
-            assert!(e.contains("puzzle_bits"), "{}: {e}", d.display());
-            std::fs::write(&file, text.replace("expiry_slots", "expiry_slot")).unwrap();
-            assert!(Ctx::load(&g).err().expect("refused").contains("expiry_slot"), "{}", d.display());
-        }
-        assert!(seen >= 2, "the devnet deployments");
-        std::fs::remove_dir_all(&scratch).unwrap();
-    }
 }

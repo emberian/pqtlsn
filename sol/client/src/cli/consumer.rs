@@ -61,9 +61,6 @@ pub struct InitArgs {
     /// Slots from a request's creation to its deadline.
     #[arg(long, default_value_t = 3_000)]
     pub deadline_slots: u64,
-    /// Slots a prover's claim holds.
-    #[arg(long, default_value_t = 300)]
-    pub claim_window: u64,
     /// An answer's `Date` at most this many seconds old when used.
     #[arg(long, default_value_t = 600)]
     pub max_age_s: u32,
@@ -186,20 +183,32 @@ impl<'a> Consumer<'a> {
             Some(s) => self.ctx.seat(s)?.0,
             None => [0; 32],
         };
+        // Its requests are pool requests: checked, as the server's answer to this request ends
+        // (`tags+close` after close_notify, `tags` otherwise), probed once here and pinned with
+        // the key it presents.
+        let mut request = pqtlsn_cli::notarize::Request::get(&a.url)?;
+        request.headers.clone_from(&a.request.headers);
+        request.data = a.request.body()?;
+        let probe = crate::answer::probe(&request, &crate::answer::server_roots(self.ctx)?)?;
+        out.note(format!(
+            "{name} ended its answer {}: the consumer's requests are checked {}",
+            if probe.close_notify { "with close_notify" } else { "without close_notify" },
+            probe.check().name()
+        ));
         let spki = match &a.spki {
             Some(h) => pqtlsn_crypto::parse_hex_array::<32>(h).ok_or(format!("--spki {h}: 32 bytes of hex"))?,
             None => {
-                let k = crate::answer::server_key(self.ctx, &a.url)?;
-                out.note(format!("pinning the key {name} presents now: spki-sha256 {}", hex(&k)));
-                k
+                out.note(format!("pinning the key {name} presents now: spki-sha256 {}", hex(&probe.spki)));
+                probe.spki
             }
         };
         let mut d = vec![0u8];
         d.extend(a.max_age_s.to_le_bytes());
         d.extend(me);
-        for v in [a.prover_fee, a.seat_fee, a.deadline_slots, a.claim_window] {
+        for v in [a.prover_fee, a.seat_fee, a.deadline_slots] {
             d.extend(v.to_le_bytes());
         }
+        d.push(probe.check() as u8);
         d.extend(seat);
         d.extend(spki);
         d.push(u8::try_from(name.len()).map_err(|_| "the URL's host: at most 255 bytes")?);
@@ -383,8 +392,9 @@ fn print_consumer(at: &Address, d: &[u8], out: &mut Out) {
     let (price, date, slot) = (u64_at(d, L::PRICE_MICRO), u64_at(d, L::PRICE_DATE), u64_at(d, L::PRICE_SLOT));
     out.line(format!("consumer {} of {name}, admin {}", b58(at), b58(&d[L::ADMIN..L::ADMIN + 32].try_into().expect("32"))));
     out.line(format!("  asks {url}  {query}"));
+    let check = pqtlsn_sol_wire::policy::Check::from_byte(d[L::CHECK]).map_or("?", pqtlsn_sol_wire::policy::Check::name);
     out.line(format!(
-        "  fees prover {} DREGG, seat {} DREGG; seat {}",
+        "  fees prover {} DREGG, seat {} DREGG; seat {}; check {check}",
         dregg(u64_at(d, L::PROVER_FEE)),
         dregg(u64_at(d, L::SEAT_FEE)),
         if seat == [0; 32] { "any (attested)".to_string() } else { b58(&seat) }
@@ -398,6 +408,7 @@ fn print_consumer(at: &Address, d: &[u8], out: &mut Out) {
     out.set("url", url);
     out.set("query", query);
     out.set("seat", if seat == [0; 32] { None } else { Some(b58(&seat)) });
+    out.set("check", check);
     out.set("prover_fee", u64_at(d, L::PROVER_FEE));
     out.set("seat_fee", u64_at(d, L::SEAT_FEE));
     out.set("price_micro", price);

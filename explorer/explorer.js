@@ -6,10 +6,10 @@ import { Layouts, STATEMENT_TABLES, hex, b58decode, ascii, eq, isZero, decodeTem
 import { keccak256 } from "./crypto.js";
 import { extractor } from "./extract.js";
 import { Rpc, programInstructions } from "./rpc.js";
-import { history, wholeHistory, gather, openFromLedger } from "./history.js";
+import { history, wholeHistory, gather, openFromLedger, silentEvents } from "./history.js";
 import { findAll, chainOutcome } from "./tls.js";
 import { CLUSTERS, PROGRAMS } from "./clusters.js";
-import { codeWords, stateWords, TYPE_WORDS } from "./words.js";
+import { codeWords, stateWords, releaseEnd, TYPE_WORDS } from "./words.js";
 import { readSentry, fromNs } from "./sentry.js";
 
 const $ = (id) => document.getElementById(id);
@@ -104,9 +104,18 @@ function slotWhen(slot) {
 const when = (t) => (t ? new Date(t * 1000).toISOString().replace("T", " ").replace(".000Z", " UTC") : "—");
 const yes = (ok, what) => h("span", { class: ok ? "ok" : ok === false ? "bad" : "dim" }, ok ? `✓ ${what}` : ok === false ? `✗ ${what}` : `· ${what}`);
 
-function trustLine(seat, owner) {
-  return h("div", { class: "trust" }, "Vouched for by seat ", seat ? addrLink("seat", seat) : "(none)", owner ? [" (owner ", h("span", { class: "addr" }, owner), ")"] : "",
-    ". An answer here is exactly as trustworthy as that one seat: the chain checks the seat's signature and the server's bytes, not the seat's honesty, and a seat whose operator also proves can forge alone.");
+function trustLine(seat, listed = []) {
+  const others = listed.filter((a) => a !== seat);
+  return h("div", { class: "trust" }, "Served by seat ", seat ? addrLink("seat", seat) : "(none)",
+    others.length ? [", one of the ", listed.length, " seats its request listed (", others.map((a, i) => [i ? ", " : "", addrLink("seat", a)]), ")"] : "",
+    ". The chain checks the seat's endorsement and the server's bytes, not the seat's honesty: a seat whose operator also proves can forge alone",
+    others.length ? ", and an answer is as good as the weakest seat its request listed." : ".");
+}
+
+/** The serving seat of a decoded request, or its listed seats while none served. */
+function seatCell(r) {
+  if (!isZero(r.head.SEAT)) return keyLink("seat", r.head.SEAT);
+  return r.seats.length ? h("span", {}, r.seats.map((b, i) => [i ? ", " : "", keyLink("seat", b)]), h("span", { class: "dim" }, r.seats.length > 1 ? " (listed; none served yet)" : " (listed)")) : h("span", { class: "dim" }, "none");
 }
 
 
@@ -212,7 +221,7 @@ async function viewOverview(out, show, alive, only = null, at = 0) {
   out.append(h("h2", {}, `Requests (${reqAddrs.length} open accounts${reqAddrs.length > PAGE ? `; ${ra + 1} to ${Math.min(ra + PAGE, reqAddrs.length)} here` : ""})`),
     reqs.length ? table(["request", "state", "url", "seat", "fees", "created"], reqs.map(({ address, r }) => h("tr", {},
       h("td", {}, addrLink("request", address)), h("td", {}, stateWords(r.head, L.L)), h("td", { class: "wrap" }, ascii(r.url) || h("span", { class: "dim" }, "—")),
-      h("td", {}, keyLink("seat", r.head.SEAT)), h("td", {}, `${tokens(r.head.PROVER_FEE)} + ${tokens(r.head.SEAT_FEE)}`), h("td", {}, slotWhen(r.head.CREATED_SLOT)))))
+      h("td", {}, seatCell(r)), h("td", {}, `${tokens(r.head.PROVER_FEE)} + ${tokens(r.head.SEAT_FEE)}`), h("td", {}, slotWhen(r.head.CREATED_SLOT)))))
       : h("p", { class: "dim" }, "None open now. A settled request is closed and its account is gone; its transactions remain: see ", link("activity", "activity"), "."),
     nextPage(`requests/${ra + PAGE}`, ra, reqAddrs.length));
   show();
@@ -222,7 +231,7 @@ async function viewOverview(out, show, alive, only = null, at = 0) {
   const sa = only === "seats" ? at : 0;
   const page = seatAddrs.slice(sa, sa + PAGE);
   const seats = (await ctx.rpc.accounts(page)).map((a, i) => (a && a.owner === P() && L.kind(a.data).kind === "seat" ? { address: page[i], s: L.seat(a.data) } : null)).filter(Boolean);
-  out.append(h("h2", {}, `Seats (${seatAddrs.length}${seatAddrs.length > PAGE ? `; ${sa + 1} to ${Math.min(sa + PAGE, seatAddrs.length)} here` : ""})`), table(["seat", "owner", "expiry", "signatures", "epoch"], seats.map(({ address, s }) => h("tr", {},
+  out.append(h("h2", {}, `Seats (${seatAddrs.length}${seatAddrs.length > PAGE ? `; ${sa + 1} to ${Math.min(sa + PAGE, seatAddrs.length)} here` : ""})`), table(["seat", "owner", "expiry", "endorsements committed", "epoch"], seats.map(({ address, s }) => h("tr", {},
     h("td", {}, addrLink("seat", address)), h("td", {}, plainKey(s.OWNER)), h("td", {}, expiryWords(s.EXPIRY)), h("td", {}, popcount(s.LEAVES)), h("td", {}, s.EPOCH)))),
     nextPage(`seats/${sa + PAGE}`, sa, seatAddrs.length));
   }
@@ -262,9 +271,10 @@ async function viewActivity(out, show, alive, before = null) {
     r.cell.replaceChildren(...ixs.map((ix) => {
       const d = L.ixData(ix.data);
       const roles = L.roles(d.name, ix.accounts);
+      const seats = d.name === "CREATE_REQUEST" ? L.listedSeats(ix.accounts) : roles.seat ? [roles.seat] : [];
       return h("div", {}, d.name, ix.inner ? h("span", { class: "dim" }, " (by another program)") : "",
         roles.request ? [" ", link(`request/${roles.request}`, roles.request.slice(0, 8) + "…", "addr")] : "",
-        roles.seat ? [" seat ", link(`seat/${roles.seat}`, roles.seat.slice(0, 8) + "…", "addr")] : "");
+        seats.map((a) => [" seat ", link(`seat/${a}`, a.slice(0, 8) + "…", "addr")]));
     }));
   }
 }
@@ -283,8 +293,10 @@ async function viewTx(out, sig) {
   for (const ix of programInstructions(tx, P(), b58decode)) {
     const d = L.ixData(ix.data);
     const roles = L.roles(d.name, ix.accounts);
+    const listed = d.name === "CREATE_REQUEST" ? L.listedSeats(ix.accounts) : [];
     out.append(h("h3", {}, d.name, ix.inner ? " (called by another program)" : ""), kv([
-      ...Object.entries(roles).map(([k, a]) => [k, k === "request" ? addrLink("request", a) : k === "seat" ? addrLink("seat", a) : h("span", { class: "addr" }, a)]),
+      ...Object.entries(roles).filter(([k]) => !k.startsWith("seat.")).map(([k, a]) => [k, k === "request" ? addrLink("request", a) : k === "seat" ? addrLink("seat", a) : h("span", { class: "addr" }, a)]),
+      ...(listed.length ? [["seats listed", listed.map((a, i) => [i ? ", " : "", addrLink("seat", a)])]] : []),
       ...ixFields(d),
     ]));
   }
@@ -293,10 +305,10 @@ async function viewTx(out, sig) {
 
 function ixFields(d) {
   switch (d.name) {
-    case "COMMIT": return [["buffer length", d.buffer_len], ["statement digest", h("span", { class: "hash" }, hex(keccak256(d.statementBytes)), ` (Keccak-256 of its ${d.statementBytes.length} bytes)`)], ...statementRows(d.statement)];
-    case "SEAL": return [["pad", h("span", { class: "hash" }, hex(d.pad))], ["salt", h("span", { class: "hash" }, hex(d.salt))]];
+    case "COMMIT": return [["statement digest", h("span", { class: "hash" }, hex(keccak256(d.statementBytes)), ` (Keccak-256 of its ${d.statementBytes.length} bytes)`)],
+      ["response commitment R", h("span", { class: "hash" }, hex(d.resp_commit))], ["pad", h("span", { class: "hash" }, hex(d.pad))], ["salt", h("span", { class: "hash" }, hex(d.salt))], ...statementRows(d.statement)];
     case "WRITE": return [["offset", d.offset], ["bytes", d.bytes.length]];
-    case "RELEASE": return [["masked secret", h("span", { class: "hash" }, hex(d.masked))], ["signature", `${d.sig.length} bytes (Jorts Everyday80)`]];
+    case "RELEASE": return [["masked secret", h("span", { class: "hash" }, hex(d.masked))], ["release token", h("span", { class: "hash" }, hex(d.token))]];
     case "OPEN": return [["budget", d.budget]];
     case "CREATE_REQUEST": return [["server", ascii(d.server_name)], ["url", ascii(d.url)], ["prover fee", tokens(d.prover_fee)], ["seat fee", tokens(d.seat_fee)], ["queries", d.queries.length]];
     default: return d.error ? [["error", d.error]] : [];
@@ -311,7 +323,7 @@ function statementRows(s) {
   const k = ctx.L.L.statement_consts.KINDS;
   return [
     ["kind", `${s.kind}: ${KIND_WORDS[s.kind]}`], ["session id", h("span", { class: "hash" }, hex(s.sid))],
-    ["context", h("span", { class: "hash" }, hex(s.context)), h("span", { class: "dim" }, " (Keccak-256 of the program, the seat's genesis, the request and its submitter; the program checked it at Commit)")],
+    ["context", h("span", { class: "hash" }, hex(s.context)), h("span", { class: "dim" }, " (Keccak-256 of the program, the seat's genesis, the request, its submitter and the serving seat; the program checked it at Commit)")],
     ["suite", `0x${s.suite.toString(16)}${s.suite === 0x1303 ? " TLS_CHACHA20_POLY1305_SHA256" : ""}`], ["group", `0x${s.group.toString(16)}`],
     ["time", when(Number(s.time_unix))], ["server id", h("span", { class: "hash" }, hex(s.server_id))], ["template", h("span", { class: "hash" }, hex(s.template))],
     ["secret commitment", h("span", { class: "hash" }, hex(s.sats_commit))],
@@ -346,7 +358,8 @@ async function viewRequest(out, addr, show, alive) {
   if (!events) return;
   const g = gather(events, addr);
   if (!r && g.create?.d?.queries) out.append(createFields(g.create, g));
-  const seatAddr = r ? key(r.head.SEAT) : g.create ? L.roles("CREATE_REQUEST", g.create.accounts).seat : g.commit ? L.roles("COMMIT", g.commit.accounts).seat : null;
+  const seatAddr = g.commit ? L.roles("COMMIT", g.commit.accounts).seat : r ? key(r.head.SEAT) : null;
+  const listed = r ? r.seats.map((b) => key(b)) : g.create ? L.listedSeats(g.create.accounts) : [];
   out.append(h("h2", {}, "The response, opened from the chain"));
   let seat = null;
   const sacct = seatAddr ? await ctx.rpc.account(seatAddr).catch(() => null) : null;
@@ -365,7 +378,7 @@ async function viewRequest(out, addr, show, alive) {
     const seen = new Set();
     kept = kept.filter((k) => !seen.has(k.where.split(" (")[0] + k.rd.checksum) && seen.add(k.where.split(" (")[0] + k.rd.checksum));
   }
-  out.append(responseView(opened, r, g, seatAddr, kept));
+  out.append(responseView(opened, r, g, seatAddr, kept, listed));
   if (g.settles.length) out.append(settlementView(g));
   out.append(h("h2", {}, `Every transaction that named it (${events.length})`), table(["slot", "time", "transaction", "instructions"], events.map((e) => h("tr", {},
     h("td", {}, e.slot), h("td", {}, when(e.time)), h("td", {}, link(`tx/${e.sig}`, e.sig.slice(0, 16) + "…", "hash"), e.err ? h("span", { class: "bad" }, " failed") : ""),
@@ -410,15 +423,18 @@ function requestFields(r) {
   const owed = (H.PROVER_FEE + H.SEAT_FEE + H.BUILDER_ON_PROVER + H.BUILDER_ON_SEAT);
   return h("div", {}, kv([
     ["state", h("b", {}, stateWords(H, L.L)), H.SETTLED ? h("span", { class: "dim" }, " · settled") : ""],
-    ["mode", H.MODE === M.SELF ? "self: the requester is its own prover" : "pool: any prover may claim it" + (isZero(H.PROVER) ? "" : " (one named prover)")],
+    ["mode", H.MODE === M.SELF ? "self: the requester is its own prover" : "pool: any prover may commit it" + (isZero(H.PROVER) ? "" : " (one named prover)")],
     ["url", ascii(r.url) || "—"], ["server key pin", h("span", { class: "hash" }, "SHA-256(SPKI) ", hex(H.SPKI_SHA256))], ["server id", h("span", { class: "hash" }, hex(H.SERVER_ID))],
     ["template", h("span", { class: "hash" }, hex(H.TEMPLATE)), r.template ? ` (${r.template.length} bytes on-chain, below)` : " (bytes not on-chain)"],
-    ["requester", plainKey(H.REQUESTER)], ["paid rent", plainKey(H.PAYER)], ["prover", plainKey(H.SUBMITTER)], ["seat", keyLink("seat", H.SEAT)],
+    ["requester", plainKey(H.REQUESTER)], ["paid rent", plainKey(H.PAYER)], ["prover", plainKey(H.SUBMITTER)], ["serving seat", keyLink("seat", H.SEAT)],
+    ["seats listed", r.seats.map((b, i) => [i ? ", " : "", keyLink("seat", b)]), r.seats.length > 1 ? h("span", { class: "dim" }, " (any one serves; an answer is as good as the weakest)") : ""],
     ["fees", `prover ${tokens(H.PROVER_FEE)}, seat ${tokens(H.SEAT_FEE)}`],
     ["builders' share", `${tokens(H.BUILDER_ON_PROVER)} with the prover's fee, ${tokens(H.BUILDER_ON_SEAT)} with the seat's (${L.L.request_consts.BUILDER_BPS / 100}% of each fee paid); escrowed in all ${tokens(owed)}`],
     ["prover paid", H.PROVER_PAY === L.L.prover_pay.ON_MATCH ? "only when every query matched" : "on any answer"],
     ["combination", combinationWords(H)],
-    ["created", slotWhen(H.CREATED_SLOT)], ["deadline", slotWhen(H.DEADLINE_SLOT)], ["claimed", slotWhen(H.CLAIM_SLOT)], ["committed", slotWhen(H.COMMIT_SLOT)],
+    ["created", slotWhen(H.CREATED_SLOT)], ["deadline", slotWhen(H.DEADLINE_SLOT)], ["committed", slotWhen(H.COMMIT_SLOT)],
+    H.COMMIT_BY ? ["commit-by", slotWhen(H.COMMIT_BY), h("span", { class: "dim" }, " (the serving seat's bound, in its endorsement: the Commit landed before it)")] : null,
+    H.COMMIT_BY ? ["release end", slotWhen(releaseEnd(H.COMMIT_BY, L.L)), h("span", { class: "dim" }, ` (the commit-by slot plus ${L.L.request_consts.RELEASE_WINDOW_SLOTS}: the last slot the seat's release can land)`)] : null,
     ["concluded", slotWhen(H.RESULT_SLOT)], ["server's Date", H.RESULT_DATE ? when(Number(H.RESULT_DATE)) : "—"], ["settled", slotWhen(H.SETTLE_SLOT)],
     ["records", `${H.N_RECORDS} records, ${H.BUFFER_LEN} bytes in buffer `, plainKey(H.BUFFER)],
     ["result code", `${H.RESULT_CODE} (${codeWords(H.RESULT_CODE, L.L)})`],
@@ -432,9 +448,11 @@ function createFields(c, g) {
   const prover = g.commit ? L.roles("COMMIT", g.commit.accounts).submitter : null;
   return h("div", {}, h("h3", {}, "As created (from CreateRequest), and who acted"), kv([
     ["server", ascii(d.server_name)], ["url", ascii(d.url)], ["server key pin", h("span", { class: "hash" }, "SHA-256(SPKI) ", hex(d.spki_sha256))],
-    ["mode", d.mode === L.L.modes.SELF ? "self: the requester is its own prover" : "pool: any prover may claim it" + (isZero(d.prover) ? "" : " (one named prover)")],
+    ["mode", d.mode === L.L.modes.SELF ? "self: the requester is its own prover" : "pool: any prover may commit it" + (isZero(d.prover) ? "" : " (one named prover)")],
     ["requester", h("span", { class: "addr" }, cr.requester || "—")], ["paid rent", h("span", { class: "addr" }, cr.payer || "—")],
-    ["prover", prover ? h("span", { class: "addr" }, prover) : h("span", { class: "dim" }, "none committed")], ["seat", addrLink("seat", cr.seat)],
+    ["prover", prover ? h("span", { class: "addr" }, prover) : h("span", { class: "dim" }, "none committed")],
+    ["serving seat", g.commit ? addrLink("seat", L.roles("COMMIT", g.commit.accounts).seat) : h("span", { class: "dim" }, "none: nothing committed")],
+    ["seats listed", L.listedSeats(c.accounts).map((a, i) => [i ? ", " : "", addrLink("seat", a)])],
     ["fees", `prover ${tokens(d.prover_fee)}, seat ${tokens(d.seat_fee)}`], ["prover paid", d.prover_pay === L.L.prover_pay.ON_MATCH ? "only when every query matched" : "on any answer"],
     ["deadline", slotWhen(d.deadline_slot)],
   ]), table(["#", "query"], d.queries.map((qq, k) => h("tr", {}, h("td", {}, k), h("td", {}, queryWords(qq))))),
@@ -470,40 +488,56 @@ function printable(b) {
 
 /** The centrepiece: the response's bytes from the chain, the checks that tie them to what the seat
  *  signed, and the decrypted response beside the chain's value. */
-function responseView(o, r, g, seatAddr, kept = []) {
+function responseView(o, r, g, seatAddr, kept = [], listed = []) {
   const L = ctx.L;
   const box = h("div");
-  if (o.stage !== "released") {
-    const why = { uncommitted: "No response was committed (no Commit in its transactions).", unsealed: "A statement was committed but the response was never sealed.", unreleased: "The response was sealed but the seat never released the key: it cannot be read." }[o.stage];
-    box.append(h("p", { class: "dim" }, why));
-    if (o.stage === "unreleased" && seatAddr) {
-      box.append(g.settles.length
-        ? h("p", { class: "bad" }, "The seat that was to release it: ", addrLink("seat", seatAddr), ". It stayed silent and the request was settled without its release: both fees went back to the requester.")
-        : h("p", {}, "The seat that is to release it: ", addrLink("seat", seatAddr), ". It has not released yet."));
-    }
+  const tx = (x) => (x ? link(`tx/${x.sig}`, x.sig.slice(0, 10) + "…", "hash") : "");
+  const ED = L.L.endorsement_digest;
+  const endorsement = () => h("li", { class: "check" }, `The prover wrote ${o.buffer.space.length} bytes in ${o.buffer.writes} Write${o.buffer.writes === 1 ? "" : "s"} before its Commit (`, tx(g.commit),
+    "): first the seat's endorsement, its release lock ", h("span", { class: "hash" }, hex(o.buffer.lock)), ", its commit-by slot ", String(o.commitBy),
+    " and its Jorts Everyday80 signature over Keccak-256(\"", ED.domain, "\" ‖ ", ED.order.join(" ‖ "), "), the instance being the request's creation slot",
+    o.instance != null ? ` (${o.instance})` : "", " and R the Commit's: ",
+    o.jorts ? (o.jorts.ok ? yes(true, `verifies under the seat's key (one-time leaf ${o.jorts.leaf}): the seat signed this statement and these records for this instance of the request, and bound the commitment to land before slot ${o.commitBy}`)
+      : yes(false, o.jorts.epoch ? "does not verify under the seat's current key (it has rotated since; the key it signed with is not read here)" : "does not verify under the seat's key"))
+      : h("span", { class: "dim" }, o.instance == null ? "not checked: the request's creation slot is not readable here (no account, and no CreateRequest in the ledger read)" : "not checked: the seat's account (its key) is not readable here"),
+    o.commitSlot != null ? `. The Commit landed at slot ${o.commitSlot}, ${o.commitBy - o.commitSlot} slots before that bound` : "",
+    `; the seat's release could land until slot ${o.releaseEnd}, ${L.L.request_consts.RELEASE_WINDOW_SLOTS} slots after it.`);
+  if (o.stage === "uncommitted") {
+    box.append(h("p", { class: "dim" }, "No response was committed (no Commit in its transactions). Nothing on-chain asked a seat for anything."));
+    return box;
+  }
+  if (o.stage === "unreleased") {
+    const E = L.L.expired;
+    const silent = g.settles.some((s) => silentEvents(s.logs, L).some((e) => e.seat === seatAddr));
+    const code = r && r.head.STATE === L.L.states.EXPIRED ? r.head.RESULT_CODE : null;
+    const asym = o.engine === L.L.statement_consts.ENGINES.ASYMMETRIC;
+    box.append(h("ol", {}, endorsement()));
+    box.append(silent || code === E.SEAT_SILENT
+      ? h("p", { class: "bad" }, "The serving seat, ", addrLink("seat", seatAddr), `, endorsed this commitment with its own commit-by slot ${o.commitBy}, the Commit landed before it, and the seat did not release by slot ${o.releaseEnd}: settled EXPIRED with the silence logged against it (pqtlsn/silent). Every amount went back; the prover was not compensated.`)
+      : g.settles.length || code === E.UNRELEASED
+        ? h("p", { class: "warn" }, `Not released by slot ${o.releaseEnd}, under the `, asym ? "asymmetric" : "authenticated", " engine, and settled EXPIRED", asym ? ": there the seat endorses before the prover's proof, so a silent seat and a failed proof look alike, and nobody is logged." : ".", " Every amount went back.")
+        : h("p", {}, "The seat that is to release it: ", addrLink("seat", seatAddr), `. It has not released yet; its release can land until slot `, slotWhen(o.releaseEnd), "."));
     return box;
   }
   const c = o.checks;
-  const tx = (x) => (x ? link(`tx/${x.sig}`, x.sig.slice(0, 10) + "…", "hash") : "");
-  box.append(trustLine(seatAddr, null));
+  box.append(trustLine(seatAddr, listed));
   box.append(h("ol", {},
-    h("li", { class: "check" }, "The seat signed a statement (", tx(g.commit), ") committing to the server's secret, ", h("span", { class: "hash" }, hex(o.statement.sats_commit)),
+    h("li", { class: "check" }, "The Commit (", tx(g.commit), ") carried the session's statement, committing to the server's secret, ", h("span", { class: "hash" }, hex(o.statement.sats_commit)),
       ", and to the prover's pad, ", h("span", { class: "hash" }, hex(o.statement.pad_commit)), ". Suite: ", yes(o.suiteOk, o.suiteOk ? "TLS_CHACHA20_POLY1305_SHA256" : `0x${o.statement.suite.toString(16)}`),
       o.accountOk ? [" Statement digest ", yes(o.accountOk.stmt, "is the one the request account stores")] : ""),
-    h("li", { class: "check" }, "Its context, ", h("span", { class: "hash" }, hex(o.statement.context)), ", recomputed here as Keccak-256(\"", L.L.domains.find((d) => d.domain.startsWith("sol-pqtlsn/context/")).domain, "\" ‖ program ‖ the seat's genesis ‖ request ‖ submitter) from this program, the genesis ",
-      o.context.genesis ? h("span", { class: "addr" }, o.context.genesis) : "(not read: the seat's account is not readable here)", ", this request and the Commit's signer ",
-      o.context.submitter ? h("span", { class: "addr" }, o.context.submitter) : "(unknown)", ": ",
+    h("li", { class: "check" }, "Its context, ", h("span", { class: "hash" }, hex(o.statement.context)), ", recomputed here as Keccak-256(\"", L.L.domains.find((d) => d.domain.startsWith("sol-pqtlsn/context/")).domain, "\" ‖ program ‖ the seat's genesis ‖ request ‖ submitter ‖ seat) from this program, the genesis ",
+      o.context.genesis ? h("span", { class: "addr" }, o.context.genesis) : "(not read: the seat's account is not readable here)", ", this request, the Commit's signer ",
+      o.context.submitter ? h("span", { class: "addr" }, o.context.submitter) : "(unknown)", " and the seat it names: ",
       o.context.ok === null ? h("span", { class: "dim" }, "not checked here") : yes(o.context.ok, o.context.ok ? "is the statement's, as the program found at Commit" : "is not the statement's"), "."),
-    h("li", { class: "check" }, `The prover wrote ${o.buffer.bytes.length} bytes of TLS records in ${g.writes.length} Write${g.writes.length === 1 ? "" : "s"} and sealed them (`, tx(g.seal), "): R = Keccak-256(buffer) = ",
-      h("span", { class: "hash" }, hex(c.R)), " ", c.rOk === null ? h("span", { class: "dim" }, "(the account that stored R is closed)") : yes(c.rOk, "is the R the request account stores"), "."),
-    h("li", { class: "check" }, "At Seal the prover posted its pad ", h("span", { class: "hash" }, hex(g.seal.d.pad)), " and salt: Keccak-256(\"pqtlsn/pad\" ‖ pad ‖ salt) = ",
+    endorsement(),
+    h("li", { class: "check" }, `Then ${c ? o.buffer.records.length : 0} bytes of TLS records: R = Keccak-256(records) = `, h("span", { class: "hash" }, hex(c.R)), " ",
+      yes(c.rOk, "is the R the Commit carried"), o.accountOk ? [" and ", yes(o.accountOk.r, "the R the request account stores")] : "", "."),
+    h("li", { class: "check" }, "The Commit posted the prover's pad ", h("span", { class: "hash" }, hex(g.commit.d.pad)), " and salt: Keccak-256(\"pqtlsn/pad\" ‖ pad ‖ salt) = ",
       h("span", { class: "hash" }, hex(c.padCommit)), " ", yes(c.padOk, "opens the pad commitment"), "."),
-    h("li", { class: "check" }, "The seat released its masked secret (", tx(g.release), ") ", h("span", { class: "hash" }, hex(g.release.d.masked)), ". Masked ⊕ pad = SATS_0 = ",
-      h("span", { class: "hash" }, hex(c.secret)), "; Keccak-256(\"pqtlsn/sats\" ‖ SATS_0) ", yes(c.satsOk, "opens the secret commitment the seat signed"), "."),
-    h("li", { class: "check" }, "The seat's Jorts Everyday80 signature on its release covers R, the record count and the masked secret: ",
-      o.jorts ? (o.jorts.ok ? yes(true, `verifies under the seat's key (one-time leaf ${o.jorts.leaf}), so these are the exact bytes the seat released on`)
-        : yes(false, o.jorts.epoch ? "does not verify under the seat's current key (it has rotated since; the key it signed with is not read here)" : "does not verify under the seat's key"))
-        : h("span", { class: "dim" }, "not checked: the seat's account (its key) is not readable here"), "."),
+    h("li", { class: "check" }, "The seat released (", tx(g.release), ") its token ", h("span", { class: "hash" }, hex(g.release.d.token)), ": Keccak-256(\"",
+      L.L.domains.find((d) => d.domain.startsWith("sol-pqtlsn/release-lock/")).domain, "\" ‖ token) ", yes(c.lockOk, "opens the lock its endorsement signed"),
+      "; and its masked secret ", h("span", { class: "hash" }, hex(g.release.d.masked)), ". Masked ⊕ pad = SATS_0 = ",
+      h("span", { class: "hash" }, hex(c.secret)), "; Keccak-256(\"pqtlsn/sats\" ‖ SATS_0) ", yes(c.satsOk, "opens the secret commitment of the statement"), "."),
     o.error ? h("li", { class: "check bad" }, o.error) : h("li", { class: "check" }, `From SATS_0, TLS 1.3's HKDF-Expand-Label gives the record key and IV; each of the ${o.nRecords} records opens under ChaCha20-Poly1305 with its header as associated data:`),
   ));
   if (o.error) return box;
@@ -545,7 +579,7 @@ function responseView(o, r, g, seatAddr, kept = []) {
       : h("p", { class: outcome ? "bad" : "dim" }, outcome ? "The program concludes that these records carry no answer, so no value stands, and none is shown as one." : !ctx.X ? "The extractor module did not load, so the queries are not run here." : "The queries this request asked are not in these layouts, so they are not run here."),
     r ? null : h("p", { class: "dim" }, "The request account is closed, so the result the program stored is gone with it", ran.length ? "; the value above is the same code run on the same bytes." : "."),
     keptView,
-    trustLine(seatAddr, null));
+    trustLine(seatAddr, listed));
   const serverSide = h("div", {}, h("h3", {}, "The server's bytes, decrypted here"), h("pre", {}, http.status || "", "\n", http.headers.map(([k, v]) => `${k}: ${v}`).join("\n")),
     h("div", { class: "dim" }, `body (${body.length} bytes${http.decoded !== http.body ? ", de-chunked" : ""}):`), h("pre", {}, highlight(body, marks)));
   box.append(h("div", { class: "side" }, chainSide, serverSide));
@@ -606,11 +640,11 @@ async function viewSeat(out, addr, show, alive, before = null) {
       owner = key(s.OWNER);
       out.append(kv([
         ["owner (paid its fees)", plainKey(s.OWNER)], ["Jorts key", h("span", { class: "hash" }, hex(s.PK_SEED), " ", hex(s.PK_ROOT))], ["epoch (rotations)", s.EPOCH],
-        ["expiry", expiryWords(s.EXPIRY)], ["signatures made", `${popcount(s.LEAVES)} of ${L.L.limits["jorts::LEAVES"]} one-time leaves`], ["genesis", plainKey(s.GENESIS)],
+        ["expiry", expiryWords(s.EXPIRY)], ["endorsements committed", `${popcount(s.LEAVES)} of ${L.L.limits["jorts::LEAVES"]} one-time leaves of its current key (a leaf whose endorsement no prover committed is spent in the seat's journal only)`], ["genesis", plainKey(s.GENESIS)],
         ["link key", s.LINK_KEY ? [h("span", { class: "hash" }, hex(s.LINK_KEY)), h("span", { class: "dim" }, " (Keccak-256 of its ML-DSA-87 key: a prover talks to this seat only if the key in its hello hashes to this)")]
           : h("span", { class: "warn" }, `none: a seat of the layout before the link key (${k.magic}); the program still closes and pays it, but serves no new request with it`)],
         ["attested", !s.ATTESTED_UNTIL ? h("span", { class: "dim" }, "never: no attestation was registered for this seat")
-          : [`its registration counts until ${when(s.ATTESTED_UNTIL)}`, h("span", { class: "dim" }, " (an attested seat keeps its key for good and releases only until then, or after a fresh registration; its record is the account [\"attest\", seat])")]],
+          : [`its registration counts until ${when(s.ATTESTED_UNTIL)}`, h("span", { class: "dim" }, " (an attested seat keeps its key for good and is committed with only while a registration counts; a commitment taken in time is released after a lapse too; its record is the account [\"attest\", seat])")]],
       ]));
     } else if (k.kind === "seat_closed") {
       const s = L.seatClosed(acct.data);
@@ -621,40 +655,37 @@ async function viewSeat(out, addr, show, alive, before = null) {
   status("reading the seat's transactions");
   const events = await history(ctx.rpc, L, P(), addr, { limit: 20, before, onTx: (i, n) => status(`reading the seat's transactions ${i}/${n}`) });
   if (!alive()) return;
-  // Per request: what this seat did.
+  // Per request: what this seat did. A seat is named by a CreateRequest that lists it, by the
+  // Commit it endorsed (the serving seat), by its Release, and by the Settle of a request it served,
+  // whose logs carry a silence the program attributed to it (`pqtlsn/silent`).
   const per = new Map();
   for (const e of events) {
     if (e.err) continue;
     for (const ix of e.ixs) {
       const roles = L.roles(ix.d.name, ix.accounts);
-      if (roles.seat !== addr || !roles.request) continue;
-      const p = per.get(roles.request) || { request: roles.request, steps: [], first: e.slot };
+      const named = ix.d.name === "CREATE_REQUEST" ? L.listedSeats(ix.accounts).includes(addr) : roles.seat === addr;
+      if (!named || !roles.request) continue;
+      const p = per.get(roles.request) || { request: roles.request, steps: [], first: e.slot, silent: false, engine: null };
       p.steps.push(ix.d.name);
+      if (ix.d.name === "COMMIT") p.engine = ix.d.statement?.engine ?? null;
+      if (ix.d.name === "SETTLE" && silentEvents(e.logs, L).some((x) => x.request === roles.request && x.seat === addr)) p.silent = true;
       per.set(roles.request, p);
     }
   }
-  // A seat is silent on a request only if the response was sealed (Seal) and it released nothing: read those requests' own transactions to tell (the seat is not named in
-  // Seal). A request committed but never sealed never asked the seat for anything.
-  for (const p of per.values()) {
-    if (p.steps.includes("RELEASE") || !p.steps.includes("COMMIT")) continue;
-    if (!alive()) return;
-    status(`reading request ${p.request.slice(0, 8)}… to tell a silence from a request never sealed`);
-    const ev = await wholeHistory(ctx.rpc, L, P(), p.request, { alive });
-    if (!ev) return;
-    const g = gather(ev, p.request);
-    p.sealed = !!g.seal;
-  }
+  const E = L.L.statement_consts.ENGINES;
   const verdict = (p) => {
     const st = p.steps;
-    if (st.includes("RELEASE")) return h("span", { class: "ok" }, "released the key");
-    if (!st.includes("COMMIT")) return h("span", { class: "dim" }, "no response was committed");
-    if (p.sealed) return h("span", { class: "bad" }, "silent: the response was sealed and the seat released nothing");
-    return h("span", { class: "dim" }, "never asked: the response was committed but never sealed");
+    if (st.includes("RELEASE")) return h("span", { class: "ok" }, "endorsed the commitment and released");
+    if (!st.includes("COMMIT")) return h("span", { class: "dim" }, "listed; it served no commitment");
+    if (p.silent) return h("span", { class: "bad" }, "silent: the commitment landed inside the commit-by bound it signed and it did not release by the release end (logged against it)");
+    if (st.includes("SETTLE")) return h("span", { class: "warn" }, p.engine === E.ASYMMETRIC ? "not released, under the asymmetric engine: a silent seat or a failed proof, logged against nobody" : "not released");
+    return h("span", { class: "dim" }, "endorsed the commitment; not released yet");
   };
   const list = [...per.values()].sort((a, b) => b.first - a.first);
-  const silent = list.filter((p) => p.sealed && !p.steps.includes("RELEASE")).length;
+  const endorsed = list.filter((p) => p.steps.includes("COMMIT")).length;
   const released = list.filter((p) => p.steps.includes("RELEASE")).length;
-  out.append(h("p", {}, `${released} release${released === 1 ? "" : "s"}, ${silent} silence${silent === 1 ? "" : "s"}, in the transactions read.`));
+  const silent = list.filter((p) => p.silent).length;
+  out.append(h("p", {}, `${endorsed} commitment${endorsed === 1 ? "" : "s"} it endorsed, ${released} release${released === 1 ? "" : "s"}, ${silent} silence${silent === 1 ? "" : "s"} logged against it, in the transactions read.`));
   out.append(h("h2", {}, `Requests that named this seat (${list.length}, from ${before ? "an earlier page of " : "its latest "}${events.length} transactions)`),
     table(["request", "what the seat did", "instructions naming it"], list.map((p) => h("tr", {}, h("td", {}, addrLink("request", p.request)), h("td", {}, verdict(p)), h("td", {}, p.steps.join(", "))))),
     events.older ? h("p", {}, link(`seat/${addr}/${events.older}`, "its earlier transactions →")) : null);
@@ -801,7 +832,7 @@ function viewLayouts(out) {
   const L = ctx.L.L;
   out.append(h("h2", {}, "The layouts this page decodes"), h("p", { class: "notice" }, "Generated from the wire crate by ", h("code", {}, L.generator), ". An account whose magic is not one of these is shown as an unknown layout, never decoded."),
     kv(Object.entries(L.magic).map(([k, v]) => [k, v])));
-  for (const t of ["seat", "request_head", STATEMENT_TABLES.shared, STATEMENT_TABLES.resumed, "admission_block", "query"]) {
+  for (const t of ["seat", "request_head", STATEMENT_TABLES.shared, STATEMENT_TABLES.resumed, "admission_block", "seat_endorsement_message", "buffer_endorsement", "query"]) {
     out.append(h("h3", {}, L[t].title, ` (${L[t].len} bytes)`), table(["offset", "bytes", "field", "type"], L[t].fields.map((f) => h("tr", {}, h("td", {}, f.at), h("td", {}, f.len), h("td", {}, f.name), h("td", {}, f.ty)))));
   }
 }

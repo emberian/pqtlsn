@@ -97,9 +97,14 @@ def run(E, a):
             reg = vm.event("registered", 180)
             s1["registered"] = reg
             att = E.check_attestation(seat["seat"], keys)
-            out.update(registration_signature=reg.get("signature"), tx=reg.get("tx"), attestation=att)
+            # The image's other deployment, which this host's input does not name: not run, and not
+            # started again.
+            b = vm.event("identity_exited", 60, identity="e2e-b/0")
+            out.update(registration_signature=reg.get("signature"), tx=reg.get("tx"), attestation=att,
+                       not_run={"why": b.get("why"), "action": b.get("action")})
             out["ok"] = bool(att and att["pk_is_seats"] and att["link_key_is_seats"] and att["measurement"] == R["measurement"]
-                             and all(any("attestation refused" in l for l in r["program_log"]) for r in out["refusals"].values()))
+                             and all(any("attestation refused" in l for l in r["program_log"]) for r in out["refusals"].values())
+                             and "names no identity" in b.get("why", "") and "not started again" in b.get("action", ""))
             return out
 
         E.case("register", register)
@@ -211,39 +216,113 @@ def run(E, a):
 
             E.case("measurement", measurement)
 
-        # --- The end of a key (review A7): after its last release the seat admits nothing, lets the
-        # release in flight land, and stops. The test platform gives this seat a budget of one.
+        # --- The end of a key (review A7): after its last endorsement the seat admits nothing, lets
+        # the session in flight release, and stops; the image's supervisor then starts a successor:
+        # a fresh key, a fresh quote, a new seat account, on the same port. The test platform gives
+        # this seat a budget of one.
         if on("lastleaf"):
             def lastleaf():
                 td, regs = E.td_registers(E.SHAPE, R["quote_issued"], "lastleaf")
                 with open(td) as f:
                     j = json.load(f)
-                j["release_budget"] = 1
+                j["endorsement_budget"] = 1
                 with open(td, "w") as f:
                     json.dump(j, f)
                 port = E.HOST_PORT + 4
                 vm, _ = E.boot_seat("lastleaf", port=port, test_td=(td, regs))
                 vms.append(vm)
-                seat = vm.event("seat", 240)["seat"]
-                vm.event("registered", 180)
+                first = lambda e: e.get("generation") == 1  # noqa: E731
+                seat = vm.event("seat", 240, first)["seat"]
+                vm.event("registered", 180, first)
                 req, rc, st, _ = E.session("lastleaf", seat, port, next_nonce())
-                E.wait_for(lambda: vm.qemu.poll() is not None, 240, "the seat to stop after its last release")
-                evs = vm.events()
+                exited = vm.event("identity_exited", 240, first)
+                successor = vm.event("seat", 240, lambda e: e.get("generation") == 2)["seat"]
+                vm.event("registered", 180, lambda e: e.get("generation") == 2)
+                evs = [e for e in vm.events() if e.get("identity") == "e2e/0" and e.get("generation") == 1]
                 names = [e.get("ev") for e in evs]
                 sent = [i for i, e in enumerate(evs) if e.get("ev") == "release_posted" and e.get("request") == req]
-                last = names.index("last_release_signed") if "last_release_signed" in names else None
+                last = names.index("last_endorsement_signed") if "last_endorsement_signed" in names else None
                 stopped = names.index("stopped") if "stopped" in names else None
                 state = E.request_state(req)
-                # Nobody answers there now: a second request for this seat finds no seat.
+                # The old seat's key is gone: a request naming it finds, at its port, the successor,
+                # whose link key is not the one the old seat's account names. Nothing is released.
                 req2, rc2, st2, _ = E.session("lastleaf-after", seat, port, next_nonce())
                 vm.stop()
                 return {"seat": seat, "request": req, "prover_exit": rc, "state": E.STATES.get(state, state), "events": names[-8:],
                         "release_sent_before_stopped": bool(sent) and stopped is not None and sent[0] < stopped,
+                        "exited": {"why": exited.get("why"), "action": exited.get("action")}, "successor_seat": successor,
                         "after": {"request": req2, "prover_exit": rc2, "state": E.STATES.get(st2, st2)},
                         "ok": rc == 0 and state in (3, 4) and last is not None and stopped is not None and last < stopped
-                              and bool(sent) and sent[0] < stopped and rc2 != 0 and st2 not in (3, 4)}
+                              and bool(sent) and sent[0] < stopped and "last endorsement" in exited.get("why", "") and successor != seat
+                              and rc2 != 0 and st2 not in (3, 4)}
 
             E.case("lastleaf", lastleaf)
+
+        # --- Two identities in one TD (the image's two deployments, `e2e` on one port, `e2e-b` on
+        # another): both register (one measurement, two seats, two keys), both serve; then `e2e-b`
+        # crashes (the test platform aborts its first process 30 s after it registered) and later
+        # spends its key (a budget of one endorsement), and each time the supervisor starts a
+        # successor with a fresh key and seat while `e2e` serves on, the same process throughout.
+        # Needs `main` (the consumer).
+        if on("twoseat"):
+            def twoseat():
+                td, regs = E.td_registers(E.SHAPE, R["quote_issued"], "twoseat")
+                with open(td) as f:
+                    j = json.load(f)
+                j["endorsement_budget"] = {"e2e-b": 1}
+                j["abort_after_s"] = {"e2e-b": 30}
+                with open(td, "w") as f:
+                    json.dump(j, f)
+                pa, pb = E.HOST_PORT + 7, E.HOST_PORT + 8
+                host = {"e2e": E.host_entry(f"127.0.0.1:{pa}"), "e2e-b": E.host_entry(f"127.0.0.1:{pb}")}
+                vm, _ = E.boot_seat("twoseat", port=pa, port_b=pb, test_td=(td, regs), host=host)
+                vms.append(vm)
+                gen = lambda g: (lambda e: e.get("generation") == g)  # noqa: E731
+                A, B = "e2e/0", "e2e-b/0"
+                keys = {i: vm.event("keys", 240, gen(1), identity=i) for i in (A, B)}
+                seats = {i: vm.event("seat", 240, gen(1), identity=i)["seat"] for i in (A, B)}
+                regd = {i: vm.event("registered", 240, gen(1), identity=i) for i in (A, B)}
+                atts = {i: E.check_attestation(seats[i], keys[i]) for i in (A, B)}
+                out = {"seats": seats, "measurements": {i: (atts[i] or {}).get("measurement") for i in (A, B)},
+                       "keys_are_each_seats_own": all(atts[i] and atts[i]["pk_is_seats"] and atts[i]["link_key_is_seats"] for i in (A, B))}
+                # A serves while B's first process crashes (30 s after its registration) and its
+                # successor starts (20 s later).
+                t_a1 = time.time()
+                a1, rc_a1, st_a1, _ = E.session("two-a1", seats[A], pa, next_nonce())
+                crash = vm.event("identity_exited", 300, gen(1), identity=B)
+                b2_seat = vm.event("seat", 300, gen(2), identity=B)["seat"]
+                vm.event("registered", 240, gen(2), identity=B)
+                out["a1"] = {"request": a1, "prover_exit": rc_a1, "state": E.STATES.get(st_a1, st_a1),
+                             "session_s": round(time.time() - t_a1), "b_crashed_at_s": round(crash["t"] / 1000 - t_a1)}
+                out["b_crash"] = {"why": crash.get("why"), "action": crash.get("action"), "successor_seat": b2_seat}
+                # B's successor serves its one endorsement, spends its key and is succeeded at once.
+                b2, rc_b2, st_b2, _ = E.session("two-b2", b2_seat, pb, next_nonce())
+                spent = vm.event("identity_exited", 300, gen(2), identity=B)
+                b3_seat = vm.event("seat", 300, gen(3), identity=B)["seat"]
+                vm.event("registered", 240, gen(3), identity=B)
+                out["b2"] = {"request": b2, "prover_exit": rc_b2, "state": E.STATES.get(st_b2, st_b2), "exit": {"why": spent.get("why"), "action": spent.get("action")},
+                             "successor_seat": b3_seat}
+                # A, still its first process, serves again; and B's third identity serves.
+                a2, rc_a2, st_a2, _ = E.session("two-a2", seats[A], pa, next_nonce())
+                b3, rc_b3, st_b3, _ = E.session("two-b3", b3_seat, pb, next_nonce())
+                out["a2"] = {"request": a2, "prover_exit": rc_a2, "state": E.STATES.get(st_a2, st_a2)}
+                out["b3"] = {"request": b3, "prover_exit": rc_b3, "state": E.STATES.get(st_b3, st_b3)}
+                a_exits = [e for e in vm.events() if e.get("ev") == "identity_exited" and e.get("identity") == A]
+                a_gens = sorted({e.get("generation") for e in vm.events() if e.get("identity") == A and e.get("generation") is not None})
+                image = next((e for e in vm.events() if e.get("ev") == "image"), {})
+                b3_att = E.check_attestation(b3_seat, vm.event("keys", 5, gen(3), identity=B))
+                vm.stop()
+                out.update(a_generations=a_gens, a_exits=len(a_exits), image={k: image.get(k) for k in ("deployments", "pool_sessions", "pool_mib", "mem_total_mib", "pool_fits")},
+                           b3_measurement=(b3_att or {}).get("measurement"))
+                released = lambda rc, st: rc == 0 and st in (3, 4)  # noqa: E731
+                out["ok"] = (out["keys_are_each_seats_own"] and set(out["measurements"].values()) == {R["measurement"]} and seats[A] != seats[B]
+                             and released(rc_a1, st_a1) and "crashed (signal 6)" in crash.get("why", "") and b2_seat not in seats.values()
+                             and released(rc_b2, st_b2) and "last endorsement" in spent.get("why", "") and b3_seat not in (b2_seat, *seats.values())
+                             and released(rc_a2, st_a2) and released(rc_b3, st_b3) and a_gens == [1] and not a_exits
+                             and out["b3_measurement"] == R["measurement"])
+                return out
+
+            E.case("twoseat", twoseat)
 
         # --- Retiring a seat, as the guide's procedure has it: stop the instance (its keys go with its
         # memory), ExpireSeat and CloseSeat by the owner. The seat account is a 40-byte tombstone; the
@@ -286,7 +365,7 @@ def run(E, a):
                     json.dump(j, f)
                 port = E.HOST_PORT + 5
                 endpoint = f"127.0.0.1:{port}"
-                host = {"owner": R["other-owner"], "payer": E.keypair_bytes("seatpayer"), "endpoint": endpoint}
+                host = {"e2e": E.host_entry(endpoint, owner=R["other-owner"])}
                 vm, _ = E.boot_seat("outside", port=port, test_td=(td, regs), host=host)
                 vms.append(vm)
                 keys = vm.event("keys", 240)
@@ -403,8 +482,10 @@ def run(E, a):
             def mitm():
                 # After the session, before the commitment lands, the host intercepts every provider
                 # with a certificate under a CA the image does not pin: switched when the seat's
-                # console shows the response phase ended, before the prover's commitment (three
-                # transactions, through its own provider) can have landed and been read.
+                # console shows the response phase ended, before the prover's commitment (its
+                # uploads, then `Commit`, through its own provider) can have landed and been read. The
+                # seat reads the request again to endorse: if that read fails too, nothing is
+                # committed (OPEN); if not, the commitment lands and is never read (COMMITTED).
                 def flip():
                     for i in range(len(E.PROXIES)):
                         E.set_proxy(i, {"mode": "mitm"})
@@ -413,10 +494,17 @@ def run(E, a):
                 req, rc, st, _ = E.session("mitm", seat1, E.HOST_PORT, next_nonce(), after_response=flip, vm=s1["vm"])
                 for i in range(len(E.PROXIES)):
                     E.set_proxy(i, {"mode": "honest"})
+                t_back = time.time()
                 tls = sum(1 for i in range(len(E.PROXIES)) for e in E.proxy_log(i, t) if "tls_error" in e)
                 r = no_release("mitm", req, t)
                 r.update(prover_exit=rc, tls_failures=tls, seat_ended=seat_end(s1["vm"], t))
-                r["ok"] = r["nothing_released"] and tls > 0 and st == 2 and all("does not verify" in (x["error"] or "") or x["signed"] == 0 for x in r["seat_ended"]) and r["seat_ended"] != []
+                # The seat reads chain time through its providers too, so its clock guard went stale
+                # while they were intercepted and it refused every session: it serves again at its
+                # next good reading (every 30 s). The next case starts after that, not inside it.
+                if any(e.get("ev") == "clock_unread" and e.get("serving") == "no" and e["t"] / 1000 >= t for e in s1["vm"].events()):
+                    back = s1["vm"].event("clock", 120, lambda e: e["t"] / 1000 >= t_back and e.get("serving") == "yes")
+                    r["serving_again_after_s"] = round(back["t"] / 1000 - t_back)
+                r["ok"] = r["nothing_released"] and tls > 0 and st in (0, 2) and all("does not verify" in (x["error"] or "") or x["signed"] == 0 for x in r["seat_ended"]) and r["seat_ended"] != []
                 return r
 
             E.case("mitm", mitm)
@@ -439,7 +527,7 @@ def run(E, a):
                 for i in E.all_proxies():
                     E.set_proxy(i, {"mode": "collude", "fork": url_b})
                 # The colluding prover reads and sends through the host's provider (index 3): it
-                # claims and commits on B, which every provider shows the seat.
+                # commits on B, which every provider shows the seat.
                 profiles = E.prover_profiles("collude", {"collude": (seat1, E.HOST_PORT)}, rpc=f"http://127.0.0.1:{E.PROVER_PROXY}")
                 p = E.bg("prover-collude", [E.bins()["sol"], "--profiles", profiles, "--profile", "e2e", "-y", "prover", "run", "--rounds", "1"])
                 rc = p.wait(timeout=600)
@@ -450,8 +538,7 @@ def run(E, a):
                 rel = [e for e in s1["vm"].events() if e.get("ev") == "release_posted" and e.get("request") == req]
                 r.update(prover_exit=rc, fork_state=E.STATES.get(fork_state, fork_state), seat_release_posted=[e.get("signature") for e in rel],
                          residual="the seat released for a commitment that exists only on the host's validator: with every pinned provider "
-                                  "in the host's hands the seat sees the host's chain (no light client); the real chain shows no commitment "
-                                  "and no release, and a release made there can never land on the real chain")
+                                  "in the host's hands the seat sees the host's chain (no light client)")
                 r["ok"] = r["nothing_released"] and fork_state in (3, 4) and bool(rel)
                 E.validator_down("fork")
                 return r

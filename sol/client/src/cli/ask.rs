@@ -24,9 +24,10 @@ pub struct Args {
     pub request: RequestArgs,
     /// The seat that runs the session and releases the response: a seat of the profile by name,
     /// or a seat account's address that the profile has an entry for (how to reach it). Default:
-    /// the profile's only seat.
-    #[arg(long)]
-    pub seat: Option<String>,
+    /// the profile's only seat. Repeat for up to 4: the request lists them all, any one may serve
+    /// it (tried in order), and the answer is as good as the weakest.
+    #[arg(long = "seat")]
+    pub seats: Vec<String>,
     /// A header (given with `--header`) whose value stays private: the seat never sees it, and the
     /// request's template has a hole in its place.
     #[arg(long = "redact-header")]
@@ -36,14 +37,15 @@ pub struct Args {
     pub seat_fee: Option<u64>,
     /// The response check the request demands: the records' tags (and with `tags-close` the
     /// server's close_notify) checked in the computation before the response is committed.
-    #[arg(long, value_enum, default_value = "none", conflicts_with = "existing")]
-    pub check: super::request::Check,
+    /// Default `none`: you are the request's prover.
+    #[arg(long, value_enum, conflicts_with = "existing")]
+    pub check: Option<super::request::Check>,
     /// SHA-256 (hex) of the server's key (its SPKI) to pin (default: the key it presents now).
     #[arg(long, value_parser = parse_spki, conflicts_with = "existing")]
     pub spki: Option<[u8; 32]>,
     /// Answer this request instead of creating one: a self-proving request of this profile's key
     /// (one `ask` created and did not answer), asked again with the same URL, headers and body.
-    #[arg(long = "request", conflicts_with = "seat", value_parser = |s: &str| crate::net::addr("--request", s))]
+    #[arg(long = "request", conflicts_with = "seats", value_parser = |s: &str| crate::net::addr("--request", s))]
     pub existing: Option<[u8; 32]>,
     /// The session's engine: `authenticated` (the prover cannot read the response before the seat
     /// signs) or `asymmetric` (far less traffic; a prover that reads it early gets no receipt).
@@ -65,21 +67,20 @@ pub fn run(g: &Global, a: Args, out: &mut Out) -> Res<()> {
     request.headers.clone_from(&a.request.headers);
     request.redact_headers.clone_from(&a.redact_headers);
     request.data = a.request.body()?;
-    // An existing request names its seat and template; a new one the profile's seat.
+    // An existing request names its seats and template; a new one the profile's seat.
     let existing = a.existing.map(|r| crate::finish::request(&ctx, &r).map(|d| (r, d))).transpose()?;
-    let (seat, template) = match &existing {
-        Some((_, d)) => (key_at(d, rq::SEAT), Some(key_at(d, rq::TEMPLATE))),
-        None => (ctx.seat(&a.seat.clone().map_or_else(|| ctx.only_seat(), Ok)?)?.0, None),
+    let (seats, template) = match &existing {
+        Some((_, d)) => (rq::seats(d).ok_or("not a request listing 1 to 4 seats")?.to_vec(), Some(key_at(d, rq::TEMPLATE))),
+        None => (super::request::seats(&ctx, &a.seats)?, None),
     };
-    let seat_name = crate::answer::seat_entry(&ctx, &seat).map_or_else(|| b58(&seat), |(n, _)| n.to_string());
     let q = Question {
         request,
         query: a.query.query()?.encode().to_vec(),
-        seat,
+        seats,
         pool: None,
         seat_fee: a.seat_fee,
         deadline_slots: None,
-        check: a.check.policy(),
+        check: a.check.map(super::request::Check::policy),
         spki_sha256: a.spki,
         template,
     };
@@ -94,11 +95,14 @@ pub fn run(g: &Global, a: Args, out: &mut Out) -> Res<()> {
             (made.request, made.seat_fee)
         }
     };
+    let names = |s: &[[u8; 32]]| -> String {
+        s.iter().map(|s| crate::answer::seat_entry(&ctx, s).map_or_else(|| b58(s), |(n, _)| n.to_string())).collect::<Vec<_>>().join(" or ")
+    };
     out.set("request", b58(&req));
-    out.set("seat", b58(&seat));
     out.set("seat_fee", seat_fee);
-    out.note(format!("request {} (seat {seat_name}, fee {} DREGG)", b58(&req), dregg(seat_fee)));
+    out.note(format!("request {} (seat {}, fee {} DREGG)", b58(&req), names(&q.seats), dregg(seat_fee)));
     let ans = answer::answer_with(&ctx, &req, &q, None, a.engine.engine(), out).map_err(|e| unfinished(&ctx, &req, &e))?;
+    let seat_name = names(&[ans.seat]);
     for (k, v) in ans.json().as_object().into_iter().flatten() {
         out.set(k, v.clone());
     }
@@ -175,7 +179,9 @@ mod tests {
     fn asks_options() {
         T::command().debug_assert();
         let a = parse(&["--seat-fee", "1.5", "--check", "tags", "--keep"]).unwrap();
-        assert_eq!((a.seat_fee, a.check, a.keep), (Some(1_500_000), super::super::request::Check::Tags, true));
+        assert_eq!((a.seat_fee, a.check, a.keep), (Some(1_500_000), Some(super::super::request::Check::Tags), true));
+        assert_eq!(parse(&[]).unwrap().check, None, "no check given: the default");
+        assert_eq!(parse(&["--seat", "a", "--seat", "b"]).unwrap().seats, ["a", "b"]);
         assert!(parse(&["--seat-fe", "5"]).is_err(), "the survey's typo");
         let r = crate::out::b58(&[3; 32]);
         assert_eq!(parse(&["--request", &r]).unwrap().existing, Some([3; 32]));
