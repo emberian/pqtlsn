@@ -453,7 +453,7 @@ async function siteModules() {
   const m = (p) => import(pathToFileURL(join(site, "sol", p)).href);
   const [codec, crypto, es, lf, sol] = await Promise.all([m("explorer/codec.js"), m("explorer/crypto.js"), m("lib/escrow.js"), m("lib/lockfile.js"), m("solana.js")]);
   const L = JSON.parse(readFileSync(join(site, "sol/explorer/layouts.json"), "utf8")), S = JSON.parse(readFileSync(join(site, "sol/explorer/layouts-sol.json"), "utf8"));
-  const pda = (seeds, program) => sol.findProgramAddress(seeds, typeof program === "string" ? codec.b58decode(program) : program);
+  const pda = sol.pda;
   return { ...codec, keccak256: crypto.keccak256, es, lf, L, S, pda };
 }
 
@@ -541,7 +541,7 @@ const mintAccount = () => { const d = new Uint8Array(82); d[44] = 6; d[45] = 1; 
 /** A FULFILLED request of the devnet sol-pqtlsn answering `query` with `value`, read now. */
 function fulfilled(M, { requester, payer = requester, seat, submitter, query, value = "5" }) {
   const { L } = M;
-  const cur = L.request_layouts.find((x) => x.current);
+  const cur = { head_len: L.request_head.len, magic: L.magic.request };
   const head = fill({ ...L.request_head, len: cur.head_len, magic: cur.magic }, { STATE: L.states.FULFILLED, N_QUERIES: 1, REQUESTER: requester, PAYER: payer, SEAT: seat, SUBMITTER: submitter,
     RESULT_DATE: Math.floor(Date.now() / 1000) - 5, RESULT_KIND: 2, RESULT_LEN: value.length, RESULT_VALUE: M.utf8(value), DEADLINE_SLOT: SLOT + 1000 }, M);
   const d = new Uint8Array(cur.head_len + query.length);

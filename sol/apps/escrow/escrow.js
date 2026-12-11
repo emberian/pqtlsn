@@ -3,11 +3,11 @@
 // `pqtlsn bridge`), submit the reading, settle (docs/ESCROW.md). A bet's address and its URL travel
 // in the link (#bet=…&url=…); everything else is read from the chain and checked here.
 
-import { $, h, kv, table, yes, addr, short, tokens, units, slotWhen, when, trust, statusLine } from "../lib/ui.js";
-import { clusterFromQuery, clusterBanner, customSetup, loadLayouts, loadMint, freshAccounts, checkGenesis, wallets, connect, sendAll, SendError, pending, signatureFate, refusals, explorerLink, pda, ata, createAtaIx } from "../lib/chain.js";
+import { $, h, kv, table, yes, addr, short, tokens, units, slotWhen, when, trust, statusLine, busy } from "../lib/ui.js";
+import { clusterFromQuery, clusterBanner, customSetup, loadLayouts, loadMint, freshAccounts, checkGenesis, wallets, connect, sendAll, explorerLink } from "../lib/chain.js";
 import { EscrowIx, decodeBet, encodeQuery, getTemplate, parseUrl, readQuery, segWords, nativeQuery, acceptRefusal, topicId, poolRequestIx, settleIx, closeSettledIxs, createSeatIx, liveSeatOwner, RULES, RULE_WORDS, ROW_WORDS, TYPES, decimalOk } from "../lib/escrow.js";
-import { Layouts, b58encode, b58decode, b64decode, hex, unhex, eq, ascii, utf8, decode } from "../explorer/codec.js";
-import { rpc as rawRpc } from "../solana.js";
+import { Layouts, owned, uint, isAddress, b58encode, b58decode, b64decode, hex, unhex, eq, ascii, utf8, decode } from "../explorer/codec.js";
+import { SendError, pending, signatureFate, refusals, pda, ata, createAtaIx, transferIx, balance, slot as slotNow, TOKEN_2022 } from "../solana.js";
 
 const q = new URLSearchParams(location.search);
 const manifest = JSON.parse($("manifest").textContent);
@@ -60,8 +60,8 @@ function setupWallet() {
     $("connect").onclick = async () => {
       try {
         signer = await connect(ws[Number($("wallet-list").value)], C);
-        const [lamports, tok] = await Promise.all([rawRpc(C.url, "getBalance", [signer.address, { commitment: "confirmed" }]), tokenBalance(signer.address)]);
-        $("wallet").replaceChildren(addr(signer.address), ` · ${(lamports.value / 1e9).toFixed(4)} SOL · ${tok == null ? "no DREGG account" : tokens(tok)}`, lamports.value < 20_000_000 && C.faucet ? [" · ", h("a", { href: C.faucet }, "get devnet SOL")] : "");
+        const [lamports, tok] = await Promise.all([balance(C.url, signer.address), tokenBalance(signer.address)]);
+        $("wallet").replaceChildren(addr(signer.address), ` · ${(lamports / 1e9).toFixed(4)} SOL · ${tok == null ? "no DREGG account" : tokens(tok)}`, lamports < 20_000_000 && C.faucet ? [" · ", h("a", { href: C.faucet }, "get devnet SOL")] : "");
         if (C.services.drip && (tok == null || tok === 0n)) $("wallet").append(" · ", h("button", { onclick: () => drip().catch((e) => $("wallet").append(h("span", { class: "bad" }, ` ${e.message}`))) }, "get 1,000 test DREGG"));
         if (!$("seat-a").value && localStorage.getItem(`pqtlsn-escrow-seat ${C.name} ${signer.address}`)) $("seat-a").value = localStorage.getItem(`pqtlsn-escrow-seat ${C.name} ${signer.address}`);
         check();
@@ -75,7 +75,7 @@ function setupWallet() {
 async function tokenBalance(owner) {
   const a = b58encode(await ata(owner, C.mint));
   const [acc] = await freshAccounts(C.rpc, [a]);
-  return acc && acc.data.length >= 72 ? new DataView(acc.data.buffer, acc.data.byteOffset + 64, 8).getBigUint64(0, true) : null;
+  return acc?.owner === TOKEN_2022 && acc.data.length >= 72 ? uint(acc.data, 64, 8) : null;
 }
 
 const send = (txs, opts = {}) => sendAll(C, signer, txs, opts);
@@ -83,8 +83,7 @@ const send = (txs, opts = {}) => sendAll(C, signer, txs, opts);
 /** Ask the devnet drip for test DREGG: send it 0.001 SOL (sol/apps/drip.mjs pays each wallet once). */
 async function drip() {
   if (!C.services.drip) throw new Error("no drip on this cluster");
-  const amt = new Uint8Array(8); new DataView(amt.buffer).setBigUint64(0, 1_000_000n, true);
-  const transfer = { program: new Uint8Array(32), keys: [{ key: signer.publicKey, signer: true, writable: true }, { key: b58decode(C.services.drip), signer: false, writable: true }], data: Uint8Array.of(2, 0, 0, 0, ...amt) };
+  const transfer = transferIx(signer.publicKey, C.services.drip, 1_000_000n);
   const [sig] = await send([[await createAtaIx(signer.address, signer.address, C.mint), transfer]], { spend: { words: `0.001 SOL to the test-DREGG drip (${C.services.drip}), which pays 1,000 test DREGG back to this wallet once.` } });
   $("wallet").append(h("span", {}, " · asked the drip (", txLink(sig), "); it pays within a minute"));
 }
@@ -95,7 +94,7 @@ const txLink = (sig) => h("a", { href: `https://explorer.solana.com/tx/${sig}?cl
 async function makeSeat() {
   if (!signer) throw new Error("connect a wallet first");
   const pk = crypto.getRandomValues(new Uint8Array(40)), link = crypto.getRandomValues(new Uint8Array(32));
-  const slot = await rawRpc(C.url, "getSlot", [{ commitment: "confirmed" }]);
+  const slot = await slotNow(C.url);
   const { seat, ix } = await createSeatIx({ L, pda, program: C.programs.sol }, signer.address, b58decode(C.genesis || genesisSeen), pk, BigInt(slot) + 2_000_000n, link);
   const [sig] = await send([[ix]], { spend: { rentBytes: [L.seat.len, L.seat_consts.KEY_LEN], words: "A placeholder seat: its account's rent and its key record's, from your wallet (the seat's rent comes back when you close it)." } });
   const s = b58encode(seat);
@@ -118,8 +117,9 @@ async function cratesIoKeys() {
   if (sentryKeys) return sentryKeys;
   const sentry = b58encode((await pda([utf8("sentry"), b58decode(C.services.sentryAdmin)], C.programs.sentry))[0]);
   const [acc] = await C.rpc.accounts([sentry]);
-  if (!acc) return (sentryKeys = []);
-  const s = decode(S.sentry.sentry, acc.data);
+  const d = owned(acc, C.programs.sentry, S.sentry.sentry, { min: true });
+  if (!d) return (sentryKeys = []);
+  const s = decode(S.sentry.sentry, d);
   sentryKeys = Array.from({ length: s.N_KEYS }, (_, i) => hex(s.SPKIS.subarray(32 * i, 32 * i + 32)));
   return sentryKeys;
 }
@@ -149,12 +149,11 @@ function setupPropose() {
   $("strike").oninput = () => { $("strike").dataset.touched = "1"; check(); };
   for (const id of ["pointer", "type", "rule", "not-before", "keys", "name-only", "party-b", "seat-a", "seat-b", "neutral", "q", "stake-a", "stake-b", "accept-slots"]) $(id).oninput = check;
   $("make-seat").onclick = () => makeSeat().catch((e) => $("my-seat").replaceChildren(h("span", { class: "bad" }, e.message)));
-  $("propose").onclick = () => propose().catch((e) => { plog(`${e instanceof SendError && e.outcome === "unknown" ? "unknown" : "stopped"}: ${e.message}`, "bad"); console.error(e); check(); });
+  $("propose").onclick = busy(propose, (e) => { plog(`${e instanceof SendError && e.outcome === "unknown" ? "unknown" : "stopped"}: ${e.message}`, "bad"); console.error(e); check(); });
   apply();
 }
 
 function plog(s, cls) { $("propose-log").append(h("div", { class: cls }, s)); }
-const isAddr = (s) => { try { return b58decode(s).length === 32; } catch { return false; } };
 
 function terms() {
   const url = $("url").value.trim();
@@ -169,7 +168,7 @@ function terms() {
   if (keys.length > 4) throw new Error("at most 4 keys");
   const partyB = $("party-b").value.trim(), seatA = $("seat-a").value.trim(), seatB = $("seat-b").value.trim();
   const neutral = $("neutral").value.split(",").map((s) => s.trim()).filter(Boolean);
-  for (const [n, a] of [["opponent's wallet", partyB], ["your own seat", seatA], ["their own seat", seatB], ...neutral.map((x) => ["a neutral seat", x])]) if (!isAddr(a)) throw new Error(`${n}: not an address`);
+  for (const [n, a] of [["opponent's wallet", partyB], ["your own seat", seatA], ["their own seat", seatB], ...neutral.map((x) => ["a neutral seat", x])]) if (!isAddress(a)) throw new Error(`${n}: not an address`);
   if (new Set([seatA, seatB, ...neutral]).size !== 2 + neutral.length) throw new Error("each seat once");
   const qv = Number($("q").value);
   if (!neutral.length || neutral.length > 8 || !Number.isInteger(qv) || !(qv >= 1 && qv <= neutral.length)) throw new Error("one to eight neutral seats, and q a whole number, 1 ≤ q ≤ their number");
@@ -206,7 +205,7 @@ async function propose() {
     const ok = j === 0 ? o === signer.address : j === 1 ? o === t.partyB : o !== signer.address && o !== t.partyB;
     if (!ok) throw new Error(`seat ${seats[j]} is owned by ${o}: your own seat must be yours, theirs theirs, and a neutral seat neither's`);
   });
-  const slot = BigInt(await rawRpc(C.url, "getSlot", [{ commitment: "confirmed" }]));
+  const slot = BigInt(await slotNow(C.url));
   // Times in slots (0.4 s each): the accept deadline, a window of 150 slots (≈ 1 min) after each
   // reading, and an expiry one day past the time to read (so a reading has a day to come).
   const toRead = BigInt(Math.max(0, t.notBefore - Math.floor(Date.now() / 1000))) * 5n / 2n;
@@ -240,7 +239,7 @@ async function resumeProposal() {
   const p = pending.get(proposalKey());
   if (!p) return false;
   const [acc] = await freshAccounts(C.rpc, [p.bet]);
-  if (acc && acc.owner === C.programs.escrow) {
+  if (decodeBet(acc, C.programs.escrow, S)) {
     pending.drop(proposalKey());
     const link = betLink(p.bet, p.url);
     if (parseUrl(p.url).port !== 443) plog(`The URL's port, ${parseUrl(p.url).port}, is in the request's Host header and so in the terms; nothing binds the port a prover connects to (docs/ESCROW.md).`, "warn");
@@ -300,9 +299,9 @@ async function renderBet(address, url, g = generation) {
   st.set(`reading bet ${address}`);
   const [acc] = await freshAccounts(C.rpc, [address]);
   if (g !== generation) return;
-  if (!acc || acc.owner !== C.programs.escrow) { $("view").replaceChildren(h("h2", {}, "No such bet"), h("p", {}, `${address} is not a bet of the escrow program ${C.programs.escrow} on ${C.name === "custom" ? "this custom deployment" : C.name}.`)); return; }
-  const b = decodeBet(acc.data, S);
-  if (!b) { $("view").replaceChildren(h("p", { class: "warn" }, "A bet in a layout this page does not know.")); return; }
+  const b = decodeBet(acc, C.programs.escrow, S);
+  if (!b && acc?.owner === C.programs.escrow) { $("view").replaceChildren(h("p", { class: "warn" }, "A bet in a layout this page does not know.")); return; }
+  if (!b) { $("view").replaceChildren(h("h2", {}, "No such bet"), h("p", {}, `${address} is not a bet of the escrow program ${C.programs.escrow} on ${C.name === "custom" ? "this custom deployment" : C.name}.`)); return; }
   const slot = await C.rpc.slot();
   let urlOk = null;
   if (url) { try { urlOk = eq(getTemplate(url).digest, b.template) && parseUrl(url).host === b.name; } catch { urlOk = false; } }
@@ -390,7 +389,7 @@ async function submittedEvidence(bet, b) {
 const b64encodeAscii = (s) => btoa(s);
 
 function blog(s, cls) { $("bet-log").append(h("div", { class: cls }, s)); }
-const guard = (f) => () => f().catch((e) => { blog(`${e instanceof SendError && e.outcome === "unknown" ? "unknown" : "stopped"}: ${e.message}`, "bad"); console.error(e); });
+const guard = (f) => busy(f, (e) => { blog(`${e instanceof SendError && e.outcome === "unknown" ? "unknown" : "stopped"}: ${e.message}`, "bad"); console.error(e); });
 
 function actions(bet, b, role, slot, url, { refusal, baseOk, termsOk }) {
   const box = $("actions");
@@ -477,7 +476,7 @@ async function poolProve(bet, b, url) {
   if (pending.get(key)) throw new Error("a reading you asked for is not finished: resume it");
   const spki = b.nameOnly ? (b.name === "crates.io" ? unhex((await cratesIoKeys())[0] || "") : null) : b.keys[0];
   if (!spki || spki.length !== 32) throw new Error("a pool request pins the server's key, and this bet names none this page knows");
-  const slot = BigInt(await rawRpc(C.url, "getSlot", [{ commitment: "confirmed" }]));
+  const slot = BigInt(await slotNow(C.url));
   const tpl = getTemplate(url);
   const builderToken = await ata(svc.builder, C.mint);
   const reqTok = await ata(signer.address, C.mint);
@@ -570,6 +569,7 @@ async function carryOn(bet, b, p) {
       await new Promise((r) => setTimeout(r, 5000));
       continue;
     }
+    if (a.owner !== C.programs.sol || !LL.isRequest(a.data)) throw new Error(`${p.request} is not a request of sol-pqtlsn ${C.programs.sol}: this page follows no other`);
     const r = LL.request(a.data);
     const name = states[r.head.STATE] || `state ${r.head.STATE}`;
     const res = r.results[b.queryIndex];
@@ -623,7 +623,9 @@ async function finish(p, r) {
   const ixs = [];
   if (!hd.SETTLED) {
     const [seatAcc] = await freshAccounts(C.rpc, [b58encode(hd.SEAT)]);
-    const owner = seatAcc && seatAcc.data.length === L.seat_consts.CLOSED_LEN ? b58encode(LL.seatClosed(seatAcc.data).OWNER) : seatAcc ? b58encode(LL.seat(seatAcc.data).OWNER) : null;
+    const kind = seatAcc?.owner === C.programs.sol ? LL.kind(seatAcc.data).kind : null;
+    const ownerBytes = kind === "seat_closed" ? LL.seatClosed(seatAcc.data).OWNER : kind === "seat" ? LL.seat(seatAcc.data).OWNER : null;
+    const owner = ownerBytes ? b58encode(ownerBytes) : null;
     if (!owner) throw new Error(`the request's seat ${b58encode(hd.SEAT)} is gone: it cannot be settled here`);
     const prover = b58encode(hd.SUBMITTER).replace(/^1{32}$/, me);
     const wallet = hd.BUILDER_WALLET && hd.BUILDER_WALLET.some((x) => x) ? b58encode(hd.BUILDER_WALLET) : C.services.builder;

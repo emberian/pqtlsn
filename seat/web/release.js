@@ -2,8 +2,10 @@
 // that Open's budget is answered by the release itself, one confirmation after the seat signs
 // (`pqtlsn_sol_wire::ix::{open, open_budget_after_release}`; the attested seat's `ChainReleaser`
 // and `pqtlsn-sol release` do the same). The offsets and constants are the wire crate's, as
-// explorer/layouts.json prints them; seat/release-open.test.mjs checks them against it. It imports
-// nothing: the page loads its modules as checked blobs (page.js `load`).
+// explorer/layouts.json prints them; seat/release-open.test.mjs checks them against it.
+
+import { cat, key, le } from "./explorer/codec.js";
+import { COMPUTE_BUDGET } from "./solana.js";
 
 /** Request account offsets (`account::request`) and its query limit. */
 export const REQUEST = { N_QUERIES: 15, BUFFER: 408, MAX_QUERIES: 8 };
@@ -15,16 +17,12 @@ export const RELEASE_LEN = 1 + 32 + 868;
 export const OPEN_BUDGET = 14336;
 export const RELEASE_ROOM = 100000;
 export const CU_LIMIT = 1400000;
-/** `ComputeBudget111111111111111111111111111111`. */
-export const COMPUTE_BUDGET = Uint8Array.from([3, 6, 70, 111, 229, 33, 23, 50, 255, 236, 173, 186, 114, 195, 155, 231, 188, 140, 229, 187, 197, 247, 18, 107, 44, 67, 155, 58, 64, 0, 0, 0]);
 
 /** `ix::open_budget_after_release`: the bytes an Open opens beside the release's compute units. */
 export function openAfterRelease(nQueries) {
   const n = Math.min(Math.max(nQueries, 1), REQUEST.MAX_QUERIES);
   return Math.floor((OPEN_BUDGET * 89 - RELEASE_ROOM) / (72 + 17 * n)) & ~63;
 }
-
-const u32 = (v) => [v & 255, (v >>> 8) & 255, (v >>> 16) & 255, (v >>> 24) & 255];
 
 /**
  * `[SetComputeUnitLimit(1.4M), Release, Open]` for the request whose account bytes are `account`,
@@ -37,7 +35,7 @@ export function releaseAndOpen(release, payer, request, account) {
   if (!account || account.length < REQUEST.BUFFER + 32) return null;
   const buffer = account.subarray(REQUEST.BUFFER, REQUEST.BUFFER + 32);
   if (buffer.every((b) => b === 0)) return null;
-  const limit = { program: COMPUTE_BUDGET, keys: [], data: Uint8Array.from([2, ...u32(CU_LIMIT)]) };
+  const limit = { program: key(COMPUTE_BUDGET), keys: [], data: cat(Uint8Array.of(2), le(CU_LIMIT, 4)) };
   const open = {
     program: release.program,
     keys: [
@@ -45,7 +43,7 @@ export function releaseAndOpen(release, payer, request, account) {
       { key: request, signer: false, writable: true },
       { key: buffer.slice(), signer: false, writable: false },
     ],
-    data: Uint8Array.from([OPEN, ...u32(openAfterRelease(account[REQUEST.N_QUERIES]))]),
+    data: cat(Uint8Array.of(OPEN), le(openAfterRelease(account[REQUEST.N_QUERIES]), 4)),
   };
   return [limit, release, open];
 }

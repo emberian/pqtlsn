@@ -1,7 +1,8 @@
 // The tab seat's release transaction carries the first Open (web/release.js): its offsets and tags
 // are the wire crate's as explorer/layouts.json prints them, its budgets the values the wire
 // crate's own test pins (`ix::tests::the_open_budget_beside_a_release`), and the three
-// instructions fit one legacy transaction. Node, no dependencies:
+// instructions fit one legacy transaction. Node, no dependencies (web/explorer is the tree's explorer/,
+// as sol/explorer/ is on the site):
 // `node --test seat/release-open.test.mjs`.
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -19,7 +20,6 @@ test("offsets, tags and lengths are the wire crate's", () => {
   assert.equal(R.RELEASE, L.tags.RELEASE);
   assert.equal(R.OPEN, L.tags.OPEN);
   assert.equal(R.RELEASE_LEN, L.limits["ix::RELEASE_LEN"]);
-  assert.deepEqual(R.COMPUTE_BUDGET, sol.b58decode("ComputeBudget111111111111111111111111111111"));
 });
 
 test("the open budget beside a release is the wire crate's", () => {

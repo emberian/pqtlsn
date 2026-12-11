@@ -253,7 +253,7 @@ try {
   await tab("airdrop");
   await tab("createSeat");
   const seat = await page.evaluate(async () => {
-    const sol = await window.seatLoad("solana.js");
+    const sol = await window.seatLoad("explorer/codec.js");
     const s = window.seatChain;
     return { seat: sol.b58encode(s.seatAddress), owner: sol.b58encode(s.signer.publicKey), signer: s.signer.label, keys: s.seat.keys, expiry: s.expiry };
   });

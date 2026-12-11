@@ -2,7 +2,7 @@
 // constants: `sol/client/examples/explorer_layouts.rs`): sentries, artifacts with their readings,
 // yanks and alarms, and each seat's first reading.
 
-import { decode, ascii, b58encode, hex, isZero } from "./codec.js";
+import { decode, ascii, hex, isZero, addressOrNone as addr } from "./codec.js";
 
 const magicOf = (d) => ascii(d.subarray(0, 8));
 
@@ -20,7 +20,6 @@ export async function readSentry(rpc, program, S) {
   return out;
 }
 
-const addr = (b) => (b && !isZero(b) ? b58encode(b) : null);
 
 export function readingOf(b, S) {
   const r = decode(S.reading, b);

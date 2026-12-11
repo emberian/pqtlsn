@@ -1,50 +1,24 @@
-// What the seat page needs of Solana, with no dependencies: base58, program addresses, legacy
-// transactions, JSON-RPC to endpoints the user names, and two signers: a wallet the browser has
-// (Wallet Standard: `standard:connect` and `solana:signTransaction`) or a throwaway Ed25519 key
-// made here (WebCrypto) for local testing. The page never asks for a seed phrase and keeps no key.
+// Solana for every page that signs (the seat page, sol/; the demo pages, sol/lib/; the devnet drip,
+// sol/apps/drip.mjs): program addresses, legacy transactions, JSON-RPC to an endpoint the page
+// names, the signers (a Wallet Standard wallet, a throwaway key or a local key made in this tab;
+// the page never asks for a seed phrase and keeps no key), and the one path every transaction takes:
+// build, summarise for the visitor, sign, send, and follow until its fate is known. Bytes, base58
+// and base64 are the explorer's (explorer/codec.js), which signs nothing and imports none of this.
 
-const B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+import { b58encode, b58decode, b64encode, b64decode, cat, eq, key, le, uint } from "./explorer/codec.js";
 
-export function b58encode(bytes) {
-  let n = 0n;
-  for (const b of bytes) n = (n << 8n) | BigInt(b);
-  let s = "";
-  while (n > 0n) { s = B58[Number(n % 58n)] + s; n /= 58n; }
-  for (const b of bytes) { if (b !== 0) break; s = "1" + s; }
-  return s;
-}
+export const SYSTEM = "11111111111111111111111111111111";
+export const TOKEN_2022 = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
+export const ATA_PROGRAM = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL";
+export const UPGRADEABLE_LOADER = "BPFLoaderUpgradeab1e11111111111111111111111";
+export const COMPUTE_BUDGET = "ComputeBudget111111111111111111111111111111";
+/** Token-2022's associated account (the ImmutableOwner extension): 170 bytes. */
+const ATA_LEN = 170;
+/** The most bytes a transaction may have on the wire. */
+export const TX_MAX = 1232;
 
-export function b58decode(s) {
-  let n = 0n;
-  for (const c of s) {
-    const i = B58.indexOf(c);
-    if (i < 0) throw new Error(`not base58: ${s}`);
-    n = n * 58n + BigInt(i);
-  }
-  const out = [];
-  while (n > 0n) { out.unshift(Number(n & 255n)); n >>= 8n; }
-  for (const c of s) { if (c !== "1") break; out.unshift(0); }
-  return Uint8Array.from(out);
-}
-
-export function key32(s) {
-  const k = b58decode(s);
-  if (k.length !== 32) throw new Error(`not a 32-byte key: ${s}`);
-  return k;
-}
-
-export const hex = (b) => Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
-export const unhex = (h) => Uint8Array.from(h.match(/../g) || [], (x) => parseInt(x, 16));
-const concat = (...parts) => {
-  const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
-  let o = 0;
-  for (const p of parts) { out.set(p, o); o += p.length; }
-  return out;
-};
-const sha256 = async (b) => new Uint8Array(await crypto.subtle.digest("SHA-256", b));
-const eq = (a, b) => a.length === b.length && a.every((x, i) => x === b[i]);
-
-export const SYSTEM_PROGRAM = new Uint8Array(32);
+/** An instruction's account: `k` an address (base58 or bytes). */
+export const meta = (k, signer, writable) => ({ key: key(k), signer, writable });
 
 // --- program addresses -----------------------------------------------------------------------------
 // A program address must not be an Ed25519 point: y (255 bits, little-endian) decompresses iff
@@ -66,16 +40,39 @@ function onCurve(bytes) {
   const x2 = (u * modpow(v, P - 2n)) % P;
   return x2 === 0n || modpow(x2, (P - 1n) / 2n) === 1n;
 }
+const sha256 = async (b) => new Uint8Array(await crypto.subtle.digest("SHA-256", b));
 
-/** [address, bump] of the program address of `seeds` under `program`, as `find_program_address`. */
-export async function findProgramAddress(seeds, program) {
+/** [address, bump] of the program address of `seeds` under `program` (base58 or bytes), as
+ *  `find_program_address`. */
+export async function pda(seeds, program) {
   const tag = new TextEncoder().encode("ProgramDerivedAddress");
   for (let bump = 255; bump >= 0; bump--) {
-    const h = await sha256(concat(...seeds, Uint8Array.of(bump), program, tag));
+    const h = await sha256(cat(...seeds, Uint8Array.of(bump), key(program), tag));
     if (!onCurve(h)) return [h, bump];
   }
   throw new Error("no program address");
 }
+
+/** `owner`'s associated Token-2022 account of `mint`. */
+export async function ata(owner, mint) {
+  return (await pda([key(owner), key(TOKEN_2022), key(mint)], ATA_PROGRAM))[0];
+}
+
+/** The associated token program's CreateIdempotent of `owner`'s account of `mint` (Token-2022),
+ *  `payer` paying: anyone may make anyone's. */
+export async function createAtaIx(payer, owner, mint) {
+  return { program: key(ATA_PROGRAM), data: Uint8Array.of(1), keys: [meta(payer, true, true), meta(await ata(owner, mint), false, true),
+    meta(owner, false, false), meta(mint, false, false), meta(SYSTEM, false, false), meta(TOKEN_2022, false, false)] };
+}
+
+/** Token-2022's TransferChecked of `amount` base units from `from` (a token account) to `to`, by
+ *  its owner `authority`, at the mint's `decimals`. */
+export const transferCheckedIx = (from, mint, to, authority, amount, decimals) =>
+  ({ program: key(TOKEN_2022), data: cat(Uint8Array.of(12), le(amount, 8), Uint8Array.of(decimals)), keys: [meta(from, false, true), meta(mint, false, false), meta(to, false, true), meta(authority, true, false)] });
+
+/** The System program's Transfer of `lamports` from `from` to `to`. */
+export const transferIx = (from, to, lamports) =>
+  ({ program: key(SYSTEM), data: cat(le(2, 4), le(lamports, 8)), keys: [meta(from, true, true), meta(to, false, true)] });
 
 // --- transactions ----------------------------------------------------------------------------------
 function compact(n) {
@@ -87,13 +84,18 @@ function compact(n) {
     out.push(b | 0x80);
   }
 }
+/** A compact-u16 at `at` in `b`: [value, the offset after it]. */
+function readCompact(b, at) {
+  let n = 0, shift = 0;
+  for (;;) { const x = b[at++]; n |= (x & 0x7f) << shift; if (!(x & 0x80)) return [n, at]; shift += 7; }
+}
 
 /**
  * A legacy message: `ixs` are {program, keys: [{key, signer, writable}], data}; the fee payer
  * signs first. Returns {message, signers} (the signer keys in signature order).
  */
 export function legacyMessage(feePayer, ixs, blockhash) {
-  const metas = [{ key: feePayer, signer: true, writable: true }];
+  const metas = [{ key: key(feePayer), signer: true, writable: true }];
   const add = (m) => {
     const have = metas.find((x) => eq(x.key, m.key));
     if (have) { have.signer ||= m.signer; have.writable ||= m.writable; } else metas.push({ ...m });
@@ -114,21 +116,27 @@ export function legacyMessage(feePayer, ixs, blockhash) {
     body.push(index(ix.program), ...compact(ix.keys.length), ...ix.keys.map((k) => index(k.key)), ...compact(ix.data.length));
     body.push(...ix.data);
   }
-  const message = concat(Uint8Array.from(header), Uint8Array.from(compact(metas.length)), ...metas.map((m) => m.key), blockhash, Uint8Array.from(compact(ixs.length)), Uint8Array.from(body));
+  const message = cat(Uint8Array.from(header), Uint8Array.from(compact(metas.length)), ...metas.map((m) => m.key), key(blockhash), Uint8Array.from(compact(ixs.length)), Uint8Array.from(body));
   return { message, signers: metas.slice(0, nSigners).map((m) => m.key) };
 }
 
 /** A transaction of `message` with `sigs` (64 bytes each, zero where not yet signed). */
 export function transaction(message, sigs) {
-  return concat(Uint8Array.from(compact(sigs.length)), ...sigs, message);
+  return cat(Uint8Array.from(compact(sigs.length)), ...sigs, message);
 }
 
-/** The message of a serialized transaction (after its signatures). */
-function messageOf(tx) {
-  let n = 0, shift = 0, i = 0;
-  for (;;) { const b = tx[i++]; n |= (b & 0x7f) << shift; if (!(b & 0x80)) break; shift += 7; }
-  return { sigCount: n, message: tx.subarray(i + 64 * n) };
+/** A serialized transaction's parts: `n` signatures from `sigAt`, its `message`, and the message's
+ *  account keys (base58), signers first. */
+export function parseTx(tx) {
+  const [n, sigAt] = readCompact(tx, 0);
+  const message = tx.subarray(sigAt + 64 * n);
+  const [nKeys, keysAt] = readCompact(message, 3);
+  const keys = Array.from({ length: nKeys }, (_, k) => b58encode(message.subarray(keysAt + 32 * k, keysAt + 32 * k + 32)));
+  return { n, sigAt, message, keys };
 }
+
+/** The fee payer's signature of a signed transaction, base58: the transaction's id on-chain. */
+export const signatureOf = (tx) => { const { sigAt } = parseTx(tx); return b58encode(tx.subarray(sigAt, sigAt + 64)); };
 
 // --- JSON-RPC ----------------------------------------------------------------------------------------
 let rpcId = 0;
@@ -152,55 +160,40 @@ export async function rpc(url, method, params = []) {
   return j.result;
 }
 
-const b64 = (b) => btoa(String.fromCharCode(...b));
-const unb64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
-
 export async function accountData(url, address, commitment = "confirmed") {
-  const r = await rpc(url, "getAccountInfo", [b58encode(address), { encoding: "base64", commitment }]);
-  return r.value ? { owner: key32(r.value.owner), lamports: r.value.lamports, data: unb64(r.value.data[0]) } : null;
+  const r = await rpc(url, "getAccountInfo", [b58encode(key(address)), { encoding: "base64", commitment }]);
+  return r.value ? { owner: r.value.owner, lamports: r.value.lamports, data: b64decode(r.value.data[0]) } : null;
 }
 export const slot = (url, commitment = "confirmed") => rpc(url, "getSlot", [{ commitment }]);
-export const genesisHash = async (url) => key32(await rpc(url, "getGenesisHash"));
-export const balance = async (url, key) => (await rpc(url, "getBalance", [b58encode(key), { commitment: "confirmed" }])).value;
-
-/**
- * Sign `ixs` with `signer` (fee payer and only signer), send through `url`, and wait for the
- * signature to be confirmed or the blockhash to expire. Resolves to {signature, slot} or throws.
- */
-export async function send(url, signer, ixs, { timeoutMs = 60000 } = {}) {
-  const { value } = await rpc(url, "getLatestBlockhash", [{ commitment: "confirmed" }]);
-  const { message, signers } = legacyMessage(signer.publicKey, ixs, key32(value.blockhash));
-  if (signers.length !== 1) throw new Error("only the fee payer signs these transactions");
-  const tx = await signer.signTransaction(transaction(message, [new Uint8Array(64)]));
-  if (tx.length > 1232) throw new Error(`transaction is ${tx.length} bytes, over 1232`);
-  const signature = await rpc(url, "sendTransaction", [b64(tx), { encoding: "base64", preflightCommitment: "confirmed" }]);
-  for (const end = Date.now() + timeoutMs; Date.now() < end; await new Promise((r) => setTimeout(r, 500))) {
-    const st = (await rpc(url, "getSignatureStatuses", [[signature]])).value[0];
-    if (st && st.err) throw new Error(`${signature} failed: ${JSON.stringify(st.err)}`);
-    if (st && (st.confirmationStatus === "confirmed" || st.confirmationStatus === "finalized")) return { signature, slot: st.slot, bytes: tx.length };
-    const h = await rpc(url, "getBlockHeight", [{ commitment: "confirmed" }]);
-    if (h > value.lastValidBlockHeight) throw new Error(`${signature} expired unconfirmed`);
-  }
-  throw new Error(`${signature} not confirmed in ${timeoutMs} ms`);
-}
+export const genesisHash = async (url) => key(await rpc(url, "getGenesisHash"));
+export const balance = async (url, k) => (await rpc(url, "getBalance", [b58encode(key(k)), { commitment: "confirmed" }])).value;
+export const rentFor = (url) => (n) => rpc(url, "getMinimumBalanceForRentExemption", [n]);
 
 // --- signers ---------------------------------------------------------------------------------------
-/** A throwaway Ed25519 key made in this tab (WebCrypto, not extractable): for local testing. */
-export async function throwawaySigner() {
+// A signer is { kind, label, publicKey, address, signTransactions([tx]) -> [signed tx] }: the fee
+// payer, asked once for a group. A local key ({ publicKey, address, sign(message) }) signs beside it
+// where an instruction needs a new account's own signature.
+
+/** A key made in this tab (WebCrypto, not extractable), never stored. */
+export async function localKey() {
   const kp = await crypto.subtle.generateKey({ name: "Ed25519" }, false, ["sign", "verify"]);
   const publicKey = new Uint8Array(await crypto.subtle.exportKey("raw", kp.publicKey));
+  return { publicKey, address: b58encode(publicKey), sign: async (msg) => new Uint8Array(await crypto.subtle.sign({ name: "Ed25519" }, kp.privateKey, msg)) };
+}
+
+/** A fee payer that signs with `k` (a local key) alone: the seat page's throwaway key for local
+ *  testing, or a service's own key. */
+export function keySigner(k, { kind = "throwaway", label = "throwaway key made in this tab (testing only; lost when the tab closes)" } = {}) {
   return {
-    kind: "throwaway",
-    label: "throwaway key made in this tab (testing only; lost when the tab closes)",
-    publicKey,
-    async signTransaction(tx) {
-      const { sigCount, message } = messageOf(tx);
-      if (sigCount !== 1) throw new Error("one signature expected");
-      const sig = new Uint8Array(await crypto.subtle.sign({ name: "Ed25519" }, kp.privateKey, message));
-      return transaction(message, [sig]);
-    },
+    kind, label, publicKey: k.publicKey, address: k.address,
+    signTransactions: (txs) => Promise.all(txs.map(async (tx) => {
+      const { n, message } = parseTx(tx);
+      if (n !== 1) throw new Error(`${label}: one signature expected, the transaction has ${n}`);
+      return transaction(message, [await k.sign(message)]);
+    })),
   };
 }
+export const throwawaySigner = async () => keySigner(await localKey());
 
 /** Wallets that announced themselves by the Wallet Standard and can sign Solana transactions. */
 export function walletStandardWallets(timeoutMs = 300) {
@@ -217,18 +210,226 @@ export function walletStandardWallets(timeoutMs = 300) {
   }, timeoutMs));
 }
 
-/** A signer through wallet `w` (Wallet Standard), for `chain` (e.g. "solana:localnet"). */
+/** A signer through wallet `w` (Wallet Standard), for `chain` (e.g. "solana:devnet"): several
+ *  transactions in one request where the wallet allows, one prompt. */
 export async function walletSigner(w, chain) {
   const { accounts } = await w.features["standard:connect"].connect();
   const account = accounts.find((a) => !a.chains || a.chains.includes(chain)) || accounts[0];
   if (!account) throw new Error(`${w.name}: no account`);
+  const publicKey = new Uint8Array(account.publicKey);
+  const sign = w.features["solana:signTransaction"];
   return {
-    kind: "wallet",
-    label: `${w.name} (Wallet Standard)`,
-    publicKey: new Uint8Array(account.publicKey),
-    async signTransaction(tx) {
-      const [out] = await w.features["solana:signTransaction"].signTransaction({ account, transaction: tx, chain });
-      return new Uint8Array(out.signedTransaction);
+    kind: "wallet", label: `${w.name} (Wallet Standard)`, publicKey, address: b58encode(publicKey), chain,
+    async signTransactions(txs) {
+      const outs = await sign.signTransaction(...txs.map((transaction) => ({ account, transaction, chain })));
+      return outs.map((o) => new Uint8Array(o.signedTransaction));
     },
   };
 }
+
+// --- what a signer is asked to sign ------------------------------------------------------------------
+
+/**
+ * What `txIxs` (each a list of instructions, `payer` paying) can take from the payer, in figures:
+ * every program by full id (refused when `known`, a map of program id to words, does not name it),
+ * the payer's own accounts each transaction makes writable (`mine`: address to words, the payer's
+ * included), and the most that can leave the payer. `spend` is what the page knows its program
+ * instructions take: `tokens` (base units), `lamports`, `rentBytes` (accounts the program creates
+ * with the payer's lamports) and `words`. System transfers and account creations from the payer,
+ * associated-account creations and fees are counted here from the instructions themselves.
+ * `rent(len)` is the rent of `len` bytes; `custom` marks programs the visitor entered.
+ */
+export async function summarize({ known, custom = false, where = "this page's" }, payer, txIxs, spend, rent, mine = new Map()) {
+  const me = b58encode(key(payer));
+  mine = new Map([[me, "your wallet (fee payer)"], ...mine]);
+  let lamports = BigInt(spend.lamports || 0), atas = 0;
+  for (const n of spend.rentBytes || []) lamports += BigInt(await rent(n));
+  const txs = txIxs.map((ixs, i) => {
+    const programs = [], writable = new Set(), signers = new Set([me]);
+    for (const ix of ixs) {
+      const p = b58encode(ix.program);
+      if (!known[p]) throw new Error(`transaction ${i + 1} names program ${p}, which is not one of ${where}: refusing to ask your wallet to sign it`);
+      if (!programs.includes(p)) programs.push(p);
+      for (const k of ix.keys) {
+        const a = b58encode(k.key);
+        if (k.signer) signers.add(a);
+        if (k.writable && mine.has(a)) writable.add(a);
+      }
+      if (p === SYSTEM && b58encode(ix.keys[0]?.key || new Uint8Array(32)) === me && (ix.data[0] === 0 || ix.data[0] === 2) && ix.data.length >= 12) lamports += uint(ix.data, 4, 8);
+      if (p === ATA_PROGRAM && b58encode(ix.keys[0].key) === me) atas++;
+    }
+    writable.add(me);
+    lamports += 5000n * BigInt(signers.size);
+    return { programs: programs.map((p) => ({ id: p, words: known[p] })), writable: [...writable].map((a) => ({ address: a, words: mine.get(a) })) };
+  });
+  if (atas) lamports += BigInt(atas) * BigInt(await rent(ATA_LEN));
+  return { txs, lamports, tokens: BigInt(spend.tokens || 0), words: spend.words || "", custom };
+}
+
+const sol = (l) => `${(Number(l) / 1e9).toFixed(6)} SOL`;
+
+/** The summary in words, in a dialog; resolves when the visitor confirms, rejects when they do not
+ *  (Cancel, Escape, or the dialog closed any other way). `tokens(n)` words a token amount; `most`,
+ *  when given, says the most that can leave the visitor instead of the summary's figures. */
+export function confirmSigning(summary, { tokens = (n) => `${n} base units`, title = null, most = null } = {}) {
+  const el = (tag, attrs = {}, ...kids) => {
+    const e = document.createElement(tag);
+    for (const [k, v] of Object.entries(attrs)) if (k.startsWith("on")) e.addEventListener(k.slice(2), v); else e.setAttribute(k, v);
+    for (const c of kids.flat(2)) if (c != null && c !== false) e.append(c);
+    return e;
+  };
+  const n = summary.txs.length;
+  return new Promise((resolve, reject) => {
+    let done = false;
+    const end = (ok) => { if (done) return; done = true; if (d.open) d.close(); d.remove(); if (ok) resolve(); else reject(new Error("you declined: nothing was signed")); };
+    const d = el("dialog", { id: "sign-summary", class: summary.custom ? "custom" : "" },
+      el("h3", {}, title || `Your wallet will be asked to sign ${n} transaction${n > 1 ? "s" : ""}`),
+      summary.custom ? el("p", { class: "bad" }, "CUSTOM DEPLOYMENT: these programs were entered in this tab and are not the project's. Whatever they do with your signature is theirs to decide.") : null,
+      summary.words ? el("p", {}, summary.words) : null,
+      summary.txs.map((t, i) => el("div", { class: "card" }, el("b", {}, n > 1 ? `Transaction ${i + 1}` : "The transaction"),
+        el("div", {}, "programs: ", t.programs.map((p) => el("div", {}, el("span", { class: "addr" }, p.id), ` (${p.words})`))),
+        el("div", {}, "your accounts it may change: ", t.writable.map((w) => el("div", {}, el("span", { class: "addr" }, w.address), ` (${w.words})`))))),
+      el("p", {}, el("b", {}, `The most that can leave you: ${most || `${summary.tokens ? `${tokens(summary.tokens)} and ` : ""}${sol(summary.lamports)}`}`),
+        most ? "" : summary.custom ? " (as far as this page can tell: a program it does not know may take more)" : " (fees, rent and transfers counted from the instructions and the programs this page knows)"),
+      el("button", { id: "sign-ok", class: "go", onclick: () => end(true) }, "Ask my wallet to sign"), " ",
+      el("button", { id: "sign-cancel", onclick: () => end(false) }, "Cancel"));
+    // Escape fires `cancel` and then closes the dialog: both are a refusal, never a pending action.
+    d.addEventListener("cancel", (e) => { e.preventDefault(); end(false); });
+    d.addEventListener("close", () => end(false));
+    document.body.append(d);
+    d.showModal();
+  });
+}
+
+// --- sending -----------------------------------------------------------------------------------------
+
+/** A send whose outcome is known or not: `outcome` is "failed" (refused in preflight or on-chain:
+ *  nothing of it took effect), "expired" (its blockhash aged out with no status: it never will
+ *  land), or "unknown" (the endpoint could not say: it may have landed). `sig` is its signature,
+ *  known from the signed bytes before it was sent; `index` its place in the group. */
+export class SendError extends Error {
+  constructor(message, { sig, index, outcome }) {
+    super(message);
+    Object.assign(this, { sig, index, outcome });
+  }
+}
+
+/** A program's refusal code, when a page has words for it (set by each page). */
+export const refusals = { words: {} };
+function refusalWords(err) {
+  const c = err?.InstructionError?.[1]?.Custom;
+  return c != null && refusals.words[c] ? ` (code ${c}: ${refusals.words[c]})` : "";
+}
+/** The program error a preflight refusal names, when it names one (`custom program error: 0x..`). */
+function simulatedErr(e) {
+  const m = /custom program error: 0x([0-9a-f]+)/i.exec(String(e?.message || ""));
+  return m ? { InstructionError: [0, { Custom: parseInt(m[1], 16) }] } : null;
+}
+
+/**
+ * Sign and send several transactions (each a list of instructions, `signer` paying), the signer
+ * asked once for all of them. `review(summary)` sees what they are first (`summarize` with
+ * `scope`, which refuses a program it does not know) and resolves to go on; by default a wallet's
+ * visitor reads it in a dialog (`confirmSigning`) and a key of the page's own signs without asking.
+ * `extra[i]` are local keys that also sign transaction i, after the signer, and only the message
+ * that was built and summarised: a signer that returns another message is refused before any local
+ * key signs it. Every transaction must fit `TX_MAX` bytes; nothing is sent otherwise.
+ *
+ * Every signature is known from the signed bytes before anything is sent: `onSigned(sigs,
+ * lastValidBlockHeight)` gets them first, so a page can keep them and reconcile later. Each is then
+ * sent and followed in order until it is confirmed, refused, or its blockhash ages out; a lost
+ * response or a slow endpoint is not taken for a failure (it is resent and asked again until the
+ * blockhash expires), and what cannot be settled is a SendError of outcome "unknown", never
+ * "stopped". `onConfirmed(i, signature, status)` reports each confirmation. Returns the signatures.
+ */
+export async function sendAll(url, signer, txIxs, { scope, spend, review = null, tokens, extra = [], onSigned = () => {}, onConfirmed = () => {}, pollMs = 2000, mine } = {}) {
+  if (!spend) throw new Error("a page states what its instructions take before it asks a wallet to sign (spend)");
+  const summary = await summarize(scope, signer.publicKey, txIxs, spend, rentFor(url), mine);
+  await (review ? review(summary) : signer.kind === "wallet" ? confirmSigning(summary, { tokens }) : null);
+  const { value } = await rpc(url, "getLatestBlockhash", [{ commitment: "confirmed" }]);
+  const unsigned = txIxs.map((ixs) => {
+    const { message, signers } = legacyMessage(signer.publicKey, ixs, b58decode(value.blockhash));
+    return { message, tx: transaction(message, signers.map(() => new Uint8Array(64))) };
+  });
+  const fromSigner = await signer.signTransactions(unsigned.map((u) => u.tx));
+  if (!Array.isArray(fromSigner) || fromSigner.length !== unsigned.length) throw new Error(`the wallet returned ${fromSigner?.length} transactions for ${unsigned.length}: nothing was sent`);
+  const signed = [];
+  for (let i = 0; i < fromSigner.length; i++) {
+    let tx = fromSigner[i];
+    if (extra[i]?.length) {
+      const { n, sigAt, message, keys } = parseTx(tx);
+      if (!eq(message, unsigned[i].message)) throw new Error(`the wallet changed transaction ${i + 1} before signing it: this page's own key signs only what it built and showed you, so nothing was sent`);
+      tx = new Uint8Array(tx);
+      for (const k of extra[i]) {
+        const at = keys.indexOf(k.address);
+        if (at < 0 || at >= n) throw new Error(`${k.address} is not a signer of transaction ${i + 1}`);
+        tx.set(await k.sign(message), sigAt + 64 * at);
+      }
+    }
+    if (tx.length > TX_MAX) throw new Error(`transaction ${i + 1} is ${tx.length} bytes, over ${TX_MAX}: nothing was sent`);
+    signed.push(tx);
+  }
+  const sigs = signed.map(signatureOf);
+  onSigned(sigs, value.lastValidBlockHeight);
+  for (let i = 0; i < signed.length; i++) {
+    const st = await land(url, signed[i], sigs[i], i, value.lastValidBlockHeight, pollMs);
+    onConfirmed(i, sigs[i], { ...st, bytes: signed[i].length });
+  }
+  return sigs;
+}
+
+/** Send `tx` (signature `sig`) and follow it until confirmed; a SendError otherwise. A refusal in
+ *  preflight (a simulation that failed, an unknown blockhash) is "failed": nothing landed. Any other
+ *  error of the send is a lost answer, not a failure: the status decides. */
+async function land(url, tx, sig, index, lastValid, pollMs, giveUpMs = 180000) {
+  const b64 = b64encode(tx);
+  const sendOnce = async () => {
+    try { await rpc(url, "sendTransaction", [b64, { encoding: "base64", preflightCommitment: "confirmed" }]); return null; } catch (e) { return e; }
+  };
+  const first = await sendOnce();
+  if (first && /simulation failed|blockhash not found/i.test(first.message)) {
+    throw new SendError(`${sig} was refused before it could land: ${first.message}${refusalWords(simulatedErr(first))}`, { sig, index, outcome: "failed" });
+  }
+  // Polled every `pollMs` (2 s by default, not the 0.4 s of a CLI): a public endpoint limits each address.
+  for (let t0 = Date.now(), k = 0; ; k++) {
+    await new Promise((r) => setTimeout(r, pollMs));
+    let st, height;
+    try {
+      st = (await rpc(url, "getSignatureStatuses", [[sig], { searchTransactionHistory: true }])).value[0];
+      if (st && (st.confirmationStatus === "confirmed" || st.confirmationStatus === "finalized" || st.err)) {
+        if (st.err) throw new SendError(`${sig} failed: ${JSON.stringify(st.err)}${refusalWords(st.err)}`, { sig, index, outcome: "failed" });
+        return st;
+      }
+      height = await rpc(url, "getBlockHeight", [{ commitment: "confirmed" }]);
+    } catch (e) {
+      if (e instanceof SendError) throw e;
+      if (Date.now() - t0 > giveUpMs) throw new SendError(`${sig}: the endpoint did not say whether it landed (${e.message}). Its outcome is unknown: this page reads it from the chain when you come back`, { sig, index, outcome: "unknown" });
+      continue;
+    }
+    if (height > lastValid) {
+      // One last look: a status can trail the height that expired it.
+      const late = (await rpc(url, "getSignatureStatuses", [[sig], { searchTransactionHistory: true }]).catch(() => null))?.value?.[0];
+      if (late && !late.err) return late;
+      throw new SendError(`${sig} expired unconfirmed (its blockhash aged out: it never landed)`, { sig, index, outcome: "expired" });
+    }
+    if (!st && k % 5 === 4) await sendOnce();
+    if (Date.now() - t0 > giveUpMs) throw new SendError(`${sig} is not confirmed yet and its blockhash is still valid: its outcome is unknown; this page reads it from the chain when you come back`, { sig, index, outcome: "unknown" });
+  }
+}
+
+/** What the chain says of a signature: "landed", "failed", "expired" (its blockhash aged out with no
+ *  status: it never will land) or "unknown" (it still may). */
+export async function signatureFate(url, sig, lastValid) {
+  const st = (await rpc(url, "getSignatureStatuses", [[sig], { searchTransactionHistory: true }])).value[0];
+  if (st) return st.err ? "failed" : "landed";
+  const height = await rpc(url, "getBlockHeight", [{ commitment: "confirmed" }]);
+  return height > lastValid ? "expired" : "unknown";
+}
+
+/** Where a page's multi-step flow stands, kept in this browser (localStorage) so a refresh or a
+ *  lost answer resumes it from the chain instead of starting it again. `key` names the flow. */
+export const pending = {
+  get(k) { try { return JSON.parse(globalThis.localStorage?.getItem(`pqtlsn-pending ${k}`) || "null"); } catch { return null; } },
+  set(k, v) { try { globalThis.localStorage?.setItem(`pqtlsn-pending ${k}`, JSON.stringify(v, (_, x) => (typeof x === "bigint" ? x.toString() : x))); } catch {} },
+  drop(k) { try { globalThis.localStorage?.removeItem(`pqtlsn-pending ${k}`); } catch {} },
+};

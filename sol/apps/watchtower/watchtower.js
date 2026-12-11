@@ -5,16 +5,17 @@
 // ../lib/lockfile.js, checked against the Rust client.
 
 import { $, h, kv, table, yes, addr, short, tokens, units, slotWhen, when, trust, statusLine, saveFile } from "../lib/ui.js";
-import { clusterFromQuery, clusterBanner, customSetup, loadLayouts, loadMint, freshAccounts, checkGenesis, wallets, connect, localKey, sendAll, SendError, pending, signatureFate, refusals, explorerLink, pda, ata } from "../lib/chain.js";
-import { parseLock, entriesDigest, postBatches, heapLen, AttIx, artifactAddress, seatReadingAddress, decodeAttestation, decodeFlag, decodeProgramData, decodeProgramAccount, artifactKey } from "../lib/lockfile.js";
-import { decode, b58encode, b58decode, b64decode, hex, eq, ascii, utf8 } from "../explorer/codec.js";
+import { clusterFromQuery, clusterBanner, customSetup, loadLayouts, loadMint, freshAccounts, checkGenesis, wallets, connect, sendAll, explorerLink } from "../lib/chain.js";
+import { parseLock, entriesDigest, postBatches, heapLen, AttIx, artifactAddress, seatReadingAddress, decodeAttestation, decodeFlag, decodeProgramData, decodeProgramAccount } from "../lib/lockfile.js";
+import { decode, owned, b58encode, b58decode, b64decode, hex, eq, ascii, utf8, isAddress } from "../explorer/codec.js";
 import { readingOf } from "../explorer/sentry.js";
-import { rpc as rawRpc } from "../solana.js";
+import { localKey, SendError, pending, signatureFate, refusals, pda, ata, balance, rentFor } from "../solana.js";
 
-const LOADER = "BPFLoaderUpgradeab1e11111111111111111111111";
 const q = new URLSearchParams(location.search);
 const manifest = JSON.parse($("manifest").textContent);
 let st, C, L, S, ix, signer = null, lock = null;
+/** The route a lookup or a watch belongs to: one of an older route commits nothing. */
+let generation = 0;
 
 refusals.words = {
   1: "ACCOUNT: an account is not the one expected", 2: "TERMS: the terms are refused (seats 1 to 8, quorum 1 to seats, a deadline, a watch pool needs a flag bounty and watch slots)",
@@ -52,7 +53,8 @@ async function route() {
   const t = f.get("attestation") || f.get("program");
   if (!t) { st.set("Enter a program id to see its attestations, or attest one below."); return; }
   $("target").value = t;
-  try { await lookup(t); } catch (e) { st.set(`error: ${e.message}`); console.error(e); }
+  const gen = ++generation;
+  try { await lookup(t, gen); } catch (e) { if (gen === generation) st.set(`error: ${e.message}`); console.error(e); }
 }
 
 // --- reading -------------------------------------------------------------------------------------
@@ -60,19 +62,20 @@ async function route() {
 async function attestationsOf(target) {
   const A = S.lockfile.attestation;
   const [acc] = await C.rpc.accounts([target]);
-  if (acc && acc.owner === C.programs.lockfile && ascii(acc.data.subarray(0, 8)) === A.magic) return { subject: null, list: [{ address: target, data: acc.data }] };
+  if (owned(acc, C.programs.lockfile, A, { min: true })) return { subject: null, list: [{ address: target, acc }] };
   const filters = [{ memcmp: { offset: 0, bytes: b58encode(utf8(A.magic)) } }, { memcmp: { offset: A.fields.find((x) => x.name === "SUBJECT").at, bytes: target } }];
   const r = await C.rpc.call("getProgramAccounts", [C.programs.lockfile, { encoding: "base64", commitment: "confirmed", filters, withContext: true }], { slotOf: (v) => v?.context?.slot });
-  const list = (Array.isArray(r) ? r : r.value).map((a) => ({ address: a.pubkey, data: b64decode(a.account.data[0]) }));
+  const list = (Array.isArray(r) ? r : r.value).map((a) => ({ address: a.pubkey, acc: { owner: a.account.owner, data: b64decode(a.account.data[0]) } }));
   return { subject: target, programAccount: acc, list };
 }
 
-async function lookup(target) {
+async function lookup(target, gen = generation) {
   const view = $("view");
   view.replaceChildren(h("p", { class: "dim" }, "reading…"));
   st.set(`reading the attestations of ${target}`);
   const { subject, list } = await attestationsOf(target);
   const slot = await C.rpc.slot();
+  if (gen !== generation) return;
   if (!list.length) {
     view.replaceChildren(h("h2", {}, `No attestation of ${target}`), h("p", {}, "Nobody has attested this program's dependencies on this cluster. You can, below."));
     $("subject").value = target; $("subject").dispatchEvent(new Event("change"));
@@ -80,25 +83,33 @@ async function lookup(target) {
     return;
   }
   const parts = [h("h2", {}, `${list.length} attestation${list.length > 1 ? "s" : ""} of ${subject || "this address"}`)];
-  for (const a of list.sort((x, y) => (decodeAttestation(y.data, S)?.createdSlot > decodeAttestation(x.data, S)?.createdSlot ? 1 : -1))) parts.push(await renderAttestation(a.address, a.data, slot));
+  const created = (a) => decodeAttestation(a.acc, C.programs.lockfile, S)?.createdSlot;
+  for (const a of list.sort((x, y) => (created(y) > created(x) ? 1 : -1))) parts.push(await renderAttestation(a.address, a.acc, slot));
+  if (gen !== generation) return;
+  for (const u of badgeUrls.splice(0)) URL.revokeObjectURL(u);
+  badgeUrls.push(...parts.flatMap((p) => [...(p.querySelectorAll?.("img[data-badge]") || [])].map((i) => i.src)));
   view.replaceChildren(...parts);
   st.set(`read ${list.length} attestation${list.length > 1 ? "s" : ""}`);
 }
+
+/** The badge images of the shown attestations: revoked when the view is drawn again. */
+const badgeUrls = [];
 
 /** A seat's first reading of an artifact, only from an initialized seat reading of `program`
  *  (owner, length, magic, a reading in it); null for anything else at that address. Anyone can
  *  send lamports to an absent reading's address: that account is no reading, not an error. */
 function seatReading(acc, program) {
   const T = S.sentry.seat_reading;
-  if (!acc || acc.owner !== program || acc.data.length !== T.len || ascii(acc.data.subarray(0, 8)) !== T.magic) return null;
-  const sr = decode(T, acc.data);
+  const d = owned(acc, program, T);
+  if (!d) return null;
+  const sr = decode(T, d);
   const rd = readingOf(sr.READING, S.sentry);
   return rd ? { sr, rd } : null;
 }
 
 /** Every reader check and every entry of one attestation. */
-async function renderAttestation(address, data, slot) {
-  const a = decodeAttestation(data, S);
+async function renderAttestation(address, acc, slot) {
+  const a = decodeAttestation(acc, C.programs.lockfile, S);
   if (!a) return h("div", { class: "card" }, h("p", { class: "warn" }, `${address}: a layout this page does not know (not decoded).`));
   const sentryAdmin = C.services.sentryAdmin;
   const knownSentry = sentryAdmin ? b58encode((await pda([utf8("sentry"), b58decode(sentryAdmin)], C.programs.sentry))[0]) : null;
@@ -106,8 +117,8 @@ async function renderAttestation(address, data, slot) {
   // One read: the subject, its ProgramData, the sentry, the accepted seats.
   const head = [a.subject, programData, a.sentry, ...a.seats];
   const [subj, pdAcc, sentryAcc, ...seatAccs] = await C.rpc.accounts(head);
-  const pd = pdAcc && pdAcc.owner === LOADER ? decodeProgramData(pdAcc.data) : null;
-  const progOk = subj && subj.owner === LOADER && decodeProgramAccount(subj.data) === programData;
+  const pd = decodeProgramData(pdAcc);
+  const progOk = decodeProgramAccount(subj) === programData;
   // One read per 100: each accepted seat's reading of each entry, and each entry's artifact.
   const readAddrs = [], artAddrs = [];
   for (const e of a.entries) {
@@ -121,18 +132,19 @@ async function renderAttestation(address, data, slot) {
   const F = S.lockfile.flag;
   const fr = await C.rpc.call("getProgramAccounts", [C.programs.lockfile, { encoding: "base64", commitment: "confirmed", withContext: true,
     filters: [{ memcmp: { offset: 0, bytes: b58encode(utf8(F.magic)) } }, { memcmp: { offset: F.fields.find((x) => x.name === "ATTESTATION").at, bytes: address } }] }], { slotOf: (v) => v?.context?.slot });
-  const flags = (Array.isArray(fr) ? fr : fr.value).map((x) => ({ address: x.pubkey, ...decodeFlag(b64decode(x.account.data[0]), S, a.seats) })).filter((x) => x.kind);
+  const flags = (Array.isArray(fr) ? fr : fr.value).map((x) => ({ address: x.pubkey, ...decodeFlag({ owner: x.account.owner, data: b64decode(x.account.data[0]) }, C.programs.lockfile, S, a.seats) })).filter((x) => x.kind);
 
   const D = entriesDigest(a.entries);
   const digestOk = a.posted === a.nEntries && eq(D, a.digest);
-  const alarms = arts.map((x, i) => (x && x.owner === a.sentryProgram && x.data.length >= S.sentry.artifact.len && ascii(x.data.subarray(0, 8)) === S.sentry.artifact.magic ? { i, alarm: decode(S.sentry.artifact, x.data).ALARM } : null)).filter((x) => x && x.alarm);
+  const alarms = arts.map((x, i) => { const d = owned(x, a.sentryProgram, S.sentry.artifact, { min: true }); return d && { i, alarm: decode(S.sentry.artifact, d).ALARM }; }).filter((x) => x && x.alarm);
   // Each check's verdict (true, false, or null: nothing to compare), shown below and summed up in
   // the badge: the badge is green only when the page is.
   // The known sentry is the sentry program's account at ["sentry", admin]: only that program could
   // write it, at its admin's Init, which fixed the sol-pqtlsn program it reads for good. The
   // attestation's own sentry program (its creator's choice) must be that program too, or its
   // seat readings are another program's.
-  const sentryBase = sentryAcc && sentryAcc.owner === C.programs.sentry && ascii(sentryAcc.data.subarray(0, 8)) === S.sentry.sentry.magic ? b58encode(decode(S.sentry.sentry, sentryAcc.data).SOL_PROGRAM) : null;
+  const sentryD = owned(sentryAcc, C.programs.sentry, S.sentry.sentry, { min: true });
+  const sentryBase = sentryD ? b58encode(decode(S.sentry.sentry, sentryD).SOL_PROGRAM) : null;
   const sentryOk = knownSentry ? a.sentry === knownSentry && a.sentryProgram === C.programs.sentry && sentryBase === C.programs.sol : null;
   const authorityOk = a.authoritySigned && pd ? pd.authority === a.authority : null;
   const deployOk = pd ? pd.slot === a.deploySlot : a.deploySlot === 0n ? null : false;
@@ -148,7 +160,7 @@ async function renderAttestation(address, data, slot) {
       : a.sentryProgram !== C.programs.sentry ? `the known sentry's address, but readings of another program (${a.sentryProgram})`
       : sentryBase !== C.programs.sol ? `the crates.io sentry this site knows, but reading ${sentryBase ? `sol-pqtlsn ${sentryBase}` : "nothing this page can read"}, not this site's ${C.programs.sol}`
       : `the crates.io sentry this site knows, reading sol-pqtlsn ${C.programs.sol}`) : "no sentry known here to compare"), " ", addr(a.sentry, explorerLink(C, "sentry")),
-      sentryAcc ? h("span", { class: "dim" }, ` (${sentryWords(sentryAcc.data)})`) : h("span", { class: "bad" }, " (no such account)")]),
+      sentryAcc ? h("span", { class: "dim" }, ` (${sentryD ? sentryWords(sentryD) : "not a sentry of this cluster's sentry program"})`) : h("span", { class: "bad" }, " (no such account)")]),
     L1("3. seats, quorum", [`${a.quorum} of ${a.seats.length} accepted seat${a.seats.length > 1 ? "s" : ""} must agree per entry: `, a.seats.map((s, k) => [k ? ", " : "", h("a", { href: explorerLink(C, `seat/${s}`), class: "addr" }, s), seatLabel()[s] ? ` (${seatLabel()[s]})` : "", seatAccs[k] ? "" : h("span", { class: "dim" }, " (closed)")])]),
     L1("4. state", h("b", { class: a.state === "COMPLETE" ? "ok" : a.state === "FAILED" ? "bad" : "warn" }, `${a.state}${a.state === "OPEN" ? `: ${a.present} of ${a.nEntries} entries present, waiting for keepers until ${slotWhen(a.deadlineSlot, slot)}` : ""}`)),
     L1("5. the owner's statement", a.authoritySigned
@@ -204,16 +216,14 @@ async function renderAttestation(address, data, slot) {
     flags.length ? [h("h3", {}, "Flags"), flagRows] : null,
     h("h3", {}, "Share it"),
     h("p", {}, "This attestation, checked again in the reader's own browser: ", h("a", { href: link }, link)),
-    h("p", {}, h("img", { src: URL.createObjectURL(new Blob([badge], { type: "image/svg+xml" })), alt: /aria-label="([^"]*)"/.exec(badge)[1] }), " ",
+    h("p", {}, h("img", { "data-badge": "1", src: URL.createObjectURL(new Blob([badge], { type: "image/svg+xml" })), alt: /aria-label="([^"]*)"/.exec(badge)[1] }), " ",
       h("button", { onclick: () => saveFile(`lockfile-attestation-${address.slice(0, 8)}.svg`, badge, "image/svg+xml") }, "save the badge (SVG)")),
     h("pre", {}, `[![lockfile attestation](lockfile-attestation-${address.slice(0, 8)}.svg)](${link})`),
     h("p", { class: "notice" }, `The badge is a picture of what the chain said at slot ${slot}, and of the checks above as this page made them then: green only when the attestation is COMPLETE and none of them failed${verdict.fails.length ? ` (now it is red: ${verdict.fails.join(", ")})` : verdict.unknown.length ? ` (now it is grey: ${verdict.unknown.join(", ")})` : ""}. It does not change by itself. ${BADGE_LIMITS} What makes it worth anything is the link under it: the reader's browser reads the chain again and runs every check above. Commit the SVG next to your README with that markdown, and anyone who doubts it clicks.`));
 }
 
 function sentryWords(d) {
-  const T = S.sentry.sentry;
-  if (ascii(d.subarray(0, 8)) !== T.magic) return "not a sentry";
-  const s = decode(T, d);
+  const s = decode(S.sentry.sentry, d);
   return `${s.SOURCE === S.sentry.consts.SOURCE_CRATES_IO ? "crates.io" : s.SOURCE === S.sentry.consts.SOURCE_OSV ? "OSV" : "source " + s.SOURCE} at ${ascii(s.NAME.subarray(0, s.NAME_LEN))}, ${s.N_KEYS} pinned TLS key${s.N_KEYS === 1 ? "" : "s"}, admin ${short(b58encode(s.ADMIN))}`;
 }
 
@@ -281,7 +291,7 @@ function setupCreate() {
     $("connect").onclick = async () => {
       try {
         signer = await connect(ws[Number($("wallet-list").value)], C);
-        const lamports = (await rawRpc(C.url, "getBalance", [signer.address, { commitment: "confirmed" }])).value;
+        const lamports = await balance(C.url, signer.address);
         $("wallet").replaceChildren(addr(signer.address), ` · ${(lamports / 1e9).toFixed(4)} SOL`, lamports < 20_000_000 && C.faucet ? [" · ", h("a", { href: C.faucet }, "get devnet SOL")] : "");
         subjectInfo().catch(() => {});
         ready();
@@ -301,8 +311,8 @@ async function subjectInfo() {
   if (!id) return ready();
   const pdAddr = b58encode(await ix.programData(id));
   const [p, pdAcc] = await freshAccounts(C.rpc, [id, pdAddr]);
-  if (!p || !p.executable || p.owner !== LOADER || decodeProgramAccount(p.data) !== pdAddr) throw new Error(`${id} is not an upgradeable program on this cluster (the attestation program refuses it: PROGRAM)`);
-  const pd = pdAcc && decodeProgramData(pdAcc.data);
+  if (!p?.executable || decodeProgramAccount(p) !== pdAddr) throw new Error(`${id} is not an upgradeable program on this cluster (the attestation program refuses it: PROGRAM)`);
+  const pd = decodeProgramData(pdAcc);
   subject = { id, authority: pd?.authority || null, slot: pd?.slot };
   const mine = signer && subject.authority === signer.address;
   $("subject-info").replaceChildren(kv([
@@ -315,13 +325,16 @@ async function subjectInfo() {
 
 function terms() {
   const seats = $("seats").value.split(",").map((s) => s.trim()).filter(Boolean);
-  seats.forEach((s) => { if (b58decode(s).length !== 32) throw new Error(`${s}: not an address`); });
+  seats.forEach((s) => { if (!isAddress(s)) throw new Error(`${s}: not an address`); });
+  if (new Set(seats).size !== seats.length) throw new Error("each accepted seat once");
   const quorum = Number($("quorum").value);
   if (!seats.length || seats.length > 8) throw new Error("one to eight accepted seats");
   if (!Number.isInteger(quorum) || quorum < 1 || quorum > seats.length) throw new Error("quorum: 1 to the number of seats");
   const deadlineSlots = BigInt($("deadline").value.trim());
   if (deadlineSlots <= 0n) throw new Error("a deadline of at least one slot");
   const osv = $("osv").value.trim();
+  if (osv && !isAddress(osv)) throw new Error("the OSV sentry: an address, or nothing");
+  if (lock.entries.length > S.lockfile.consts.MAX_ENTRIES) throw new Error(`${lock.entries.length} crates.io entries: an attestation holds at most ${S.lockfile.consts.MAX_ENTRIES}`);
   return { subject: subject.id, quorum, seats, bounty: units($("bounty").value), deadlineSlots, flagBounty: 0n, watchPool: 0n, watchSlots: 0n, osvSentry: osv || null };
 }
 
@@ -349,7 +362,7 @@ async function attest() {
   let prior = pending.get(key), now = null;
   if (prior) {
     const [acc] = await freshAccounts(C.rpc, [prior.attestation]);
-    now = acc && acc.owner === C.programs.lockfile ? decodeAttestation(acc.data, S) : null;
+    now = decodeAttestation(acc, C.programs.lockfile, S);
     if (now && now.payer === signer.address) log(`resuming attestation ${prior.attestation} from the chain: ${now.state}, ${now.posted} of ${now.nEntries} entries posted`);
     else {
       const fate = prior.created ? "landed" : await signatureFate(C.url, prior.createSig, prior.lastValid);
@@ -389,7 +402,7 @@ async function attest() {
   const missing = lock.entries.reduce((n, _, i) => n + t.quorum - Math.min(t.quorum, per.get(i) ?? popcount(counted(i))), 0);
   const deposit = BigInt(missing) * t.bounty;
   const accountLen = S.lockfile.attestation.len + lock.entries.length * S.lockfile.entry.len + heapLen(lock.entries);
-  const rent = await rawRpc(C.url, "getMinimumBalanceForRentExemption", [accountLen]);
+  const rent = await rentFor(C.url)(accountLen);
   log(`${fillable.length} readings to count now; ${missing} missing. You deposit ${tokens(deposit)} (bounty ${tokens(t.bounty)} × ${missing})${now ? "" : ` and lock ${(rent / 1e9).toFixed(5)} SOL of rent for ${accountLen} bytes, returned when you close it`}.`);
   if (!keeperServes && C.name === "devnet" && !C.custom) log(`None of your seats is the project's keeper's (${C.services.seat}): the devnet keeper will not fill this one. Someone running pqtlsn-registry-sentry keep-wanted for your seats must.`, "warn");
   let att = null, address = prior?.attestation;
@@ -450,18 +463,19 @@ async function attest() {
 const popcount = (x) => { let n = 0; for (let v = x; v; v &= v - 1) n++; return n; };
 
 /** Read the attestation every 20 s until it is no longer OPEN (each read is one call). */
-async function watch(address) {
+async function watch(address, gen = generation) {
   let last = -1;
   for (;;) {
+    if (gen !== generation) return;
     const [acc] = await freshAccounts(C.rpc, [address]);
-    const a = acc && decodeAttestation(acc.data, S);
+    const a = decodeAttestation(acc, C.programs.lockfile, S);
     if (!a) { log("the attestation is gone (closed?)", "bad"); return; }
     if (a.present !== last) {
       last = a.present;
       const now = a.entries.filter((e) => e.state === "PRESENT").map((e) => `${e.crate} ${e.version}`);
       log(`${a.state}: ${a.present} of ${a.nEntries} present${now.length && a.state === "OPEN" ? ` (latest: ${now[now.length - 1]})` : ""}${a.state === "OPEN" ? ". A keeper reads crates.io through a seat for each missing entry, about one to two minutes each on devnet; this page checks every 20 s." : ""}`, a.state === "COMPLETE" ? "ok" : a.state === "FAILED" ? "bad" : "");
     }
-    if (a.state !== "OPEN") { await lookup(address); return; }
+    if (a.state !== "OPEN") { if (gen === generation) await lookup(address, gen); return; }
     await new Promise((r) => setTimeout(r, 20000));
   }
 }

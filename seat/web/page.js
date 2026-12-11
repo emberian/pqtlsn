@@ -81,10 +81,24 @@ async function fetchChecked(name) {
 }
 
 const blobUrl = (bytes) => URL.createObjectURL(new Blob([bytes], { type: "text/javascript" }));
+const linked = {};
+/** The blob: URL of module `name` (a path under this page), its bytes checked against the
+ *  manifest, each relative `from "./x.js"` in it pointed at the blob: URL of that module, checked
+ *  the same way (a blob: module has no base to resolve a relative import against). One URL per
+ *  module, so each runs once. */
+function link(name) {
+  linked[name] ||= fetchChecked(name).then(async (b) => {
+    let src = new TextDecoder().decode(b);
+    const deps = [...new Set([...src.matchAll(/(?:^|\n)\s*(?:import|export)\s[^;]*?from "(\.{1,2}\/[^"]+)"/g)].map((m) => m[1]))];
+    for (const d of deps) src = src.replaceAll(`from "${d}"`, `from "${await link(new URL(d, `https://x/${name}`).pathname.slice(1))}"`);
+    return blobUrl(src);
+  });
+  return linked[name];
+}
 const modules = {};
-/** A module of this page, checked against the manifest. */
+/** A module of this page, checked against the manifest with every module it imports. */
 async function load(name) {
-  if (!modules[name]) modules[name] = fetchChecked(name).then((b) => import(blobUrl(b)));
+  modules[name] ||= link(name).then((u) => import(u));
   return modules[name];
 }
 window.seatLoad = load;

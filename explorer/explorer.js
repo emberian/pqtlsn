@@ -2,7 +2,7 @@
 // words. Every DOM node is built with textContent (a server's bytes, a name in a request, a URL are
 // all someone else's), and nothing is fetched from another origin but the RPC endpoint.
 
-import { Layouts, hex, b58decode, b58encode, ascii, eq, isZero, decodeTemplate, combination } from "./codec.js";
+import { Layouts, hex, b58decode, ascii, eq, isZero, decodeTemplate, combination, addressOrNone as key } from "./codec.js";
 import { keccak256 } from "./crypto.js";
 import { extractor } from "./extract.js";
 import { Rpc, programInstructions } from "./rpc.js";
@@ -76,7 +76,6 @@ function paintStatus() { $("status").textContent = [statusMsg, waitMsg].filter(B
 const P = () => ctx.cluster.programs.sol;
 const link = (route, text, cls) => h("a", { href: `#/${route}`, class: cls }, text);
 const addrLink = (kind, a) => (a ? link(`${kind}/${a}`, a, "addr") : h("span", { class: "dim" }, "—"));
-const key = (b) => (b && !isZero(b) ? b58encode(b) : null);
 const keyLink = (kind, b) => { const a = key(b); return a ? addrLink(kind, a) : h("span", { class: "dim" }, "none"); };
 const plainKey = (b) => { const a = key(b); return a ? h("span", { class: "addr" }, a) : h("span", { class: "dim" }, "none"); };
 

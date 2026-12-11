@@ -19,6 +19,20 @@ export function h(tag, attrs = {}, ...kids) {
   return e;
 }
 
+/** A click handler that runs `f` once at a time: its button is disabled while `f` runs, and a click
+ *  meanwhile does nothing (a second request to a wallet, or a second transaction, never starts
+ *  from a double click). `onError(e)` reports a failure. */
+export function busy(f, onError) {
+  let running = false;
+  return async (ev) => {
+    if (running) return;
+    running = true;
+    const b = ev?.currentTarget;
+    if (b) b.disabled = true;
+    try { await f(); } catch (e) { onError(e); } finally { running = false; if (b) b.disabled = false; }
+  };
+}
+
 export const kv = (rows) => h("table", { class: "kv" }, rows.filter(Boolean).map(([k, ...v]) => h("tr", {}, h("td", {}, k), h("td", { class: "wrap" }, v))));
 export const table = (head, rows) => h("table", {}, h("tr", {}, head.map((x) => h("th", {}, x))), rows);
 export const yes = (ok, what) => h("span", { class: ok ? "ok" : ok === false ? "bad" : "dim" }, ok ? `✓ ${what}` : ok === false ? `✗ ${what}` : `· ${what}`);

@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { readFileSync, readdirSync } from "node:fs";
 import { FAULT, NO_ANSWER } from "../words.js";
 import { CLUSTERS } from "../clusters.js";
-import { CLUSTERS as SEAT_CLUSTERS, SEAT_LEN, KEY_RECORD_LEN } from "../../seat/web/chain.js";
+import { SEAT_LEN, KEY_RECORD_LEN } from "../../seat/web/chain.js";
 import { FILES } from "./serve.mjs";
 
 const root = new URL("../../", import.meta.url);
@@ -21,15 +21,7 @@ test("the program's fault and no-answer codes are the page's", () => {
   assert.deepEqual(mod("no_answer"), NO_ANSWER);
 });
 
-test("devnet's program, mint and genesis are the seat page's", () => {
-  const a = CLUSTERS.devnet, b = SEAT_CLUSTERS.devnet;
-  assert.equal(a.programs.sol, b.program);
-  assert.equal(a.mint, b.mint);
-  assert.equal(a.genesis, b.genesis);
-  assert.equal(a.rpc, b.rpc[0]);
-});
-
-test("mainnet and devnet in both pages are crates/pqtlsn-sol-wire/src/cluster.rs's", () => {
+test("mainnet and devnet are crates/pqtlsn-sol-wire/src/cluster.rs's", () => {
   const rs = src("crates/pqtlsn-sol-wire/src/cluster.rs");
   const one = (name) => {
     const body = rs.split(`pub const ${name}: Cluster = Cluster {`)[1].split("};")[0];
@@ -37,16 +29,12 @@ test("mainnet and devnet in both pages are crates/pqtlsn-sol-wire/src/cluster.rs
     return { genesis: f("genesis"), rpc: f("rpc"), program: f("program"), mint: f("mint") };
   };
   for (const [k, name] of [["mainnet", "MAINNET"], ["devnet", "DEVNET"]]) {
-    const w = one(name), e = CLUSTERS[k], s = SEAT_CLUSTERS[k];
+    const w = one(name), e = CLUSTERS[k];
     assert.equal(e.genesis, w.genesis, k);
-    assert.equal(s.genesis, w.genesis, k);
     // A cluster with no default endpoint there (mainnet: its public one refuses web pages) has none here.
     assert.equal(e.rpc || null, w.rpc, k);
-    assert.equal(s.rpc[0] || null, w.rpc, k);
     assert.equal(e.mint, w.mint, k);
-    assert.equal(s.mint, w.mint, k);
     assert.equal(e.programs.sol, w.program, k);
-    assert.equal(s.program || null, w.program, k);
   }
 });
 

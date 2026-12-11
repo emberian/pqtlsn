@@ -16,7 +16,8 @@
 
 import { createPrivateKey, sign as edSign } from "node:crypto";
 import { readFileSync, writeFileSync, appendFileSync, existsSync } from "node:fs";
-import { b58encode, b58decode, findProgramAddress, legacyMessage, transaction, rpc } from "../../seat/web/solana.js";
+import { b58encode } from "../../explorer/codec.js";
+import { ata, createAtaIx, transferCheckedIx, keySigner, sendAll, rpc, ATA_PROGRAM, TOKEN_2022 } from "../../seat/web/solana.js";
 
 const argv = process.argv.slice(2);
 const opt = (n, d) => { const i = argv.indexOf(n); return i >= 0 ? argv[i + 1] : d; };
@@ -24,32 +25,19 @@ const need = (n) => { const v = opt(n); if (!v) throw new Error(`${n} is require
 const RPC = need("--rpc"), MINT = need("--mint"), JOURNAL = need("--journal");
 const AMOUNT = BigInt(opt("--amount", "1000000000")), MIN = Number(opt("--min-lamports", "1000000")), POLL = Number(opt("--poll-s", "20")) * 1000;
 const DEVNET = "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG";
-const TOKEN = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb", ATA = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL", SYSTEM = "11111111111111111111111111111111";
 
 const kp = Uint8Array.from(JSON.parse(readFileSync(need("--keypair"), "utf8")));
 const priv = createPrivateKey({ key: Buffer.concat([Buffer.from("302e020100300506032b657004220420", "hex"), Buffer.from(kp.subarray(0, 32))]), format: "der", type: "pkcs8" });
 const me = kp.subarray(32, 64), ME = b58encode(me);
+const signer = keySigner({ publicKey: me, address: ME, sign: async (m) => new Uint8Array(edSign(null, m, priv)) }, { kind: "service", label: "the drip's key" });
 const log = (o) => console.log(JSON.stringify({ t: new Date().toISOString(), ...o }));
 
-const ata = async (owner) => (await findProgramAddress([b58decode(owner), b58decode(TOKEN), b58decode(MINT)], b58decode(ATA)))[0];
-const m = (k, signer, writable) => ({ key: typeof k === "string" ? b58decode(k) : k, signer, writable });
-
+/** Pay `to` AMOUNT test DREGG (six decimals), creating its account if missing. */
 async function pay(to) {
-  const dest = await ata(to);
-  const createIdem = { program: b58decode(ATA), keys: [m(me, true, true), m(dest, false, true), m(to, false, false), m(MINT, false, false), m(SYSTEM, false, false), m(TOKEN, false, false)], data: Uint8Array.of(1) };
-  const amt = new Uint8Array(8); new DataView(amt.buffer).setBigUint64(0, AMOUNT, true);
-  const transfer = { program: b58decode(TOKEN), keys: [m(await ata(ME), false, true), m(MINT, false, false), m(dest, false, true), m(me, true, false)], data: Uint8Array.of(12, ...amt, 6) };
-  const { value } = await rpc(RPC, "getLatestBlockhash", [{ commitment: "confirmed" }]);
-  const { message } = legacyMessage(me, [createIdem, transfer], b58decode(value.blockhash));
-  const tx = transaction(message, [new Uint8Array(edSign(null, message, priv))]);
-  const sig = await rpc(RPC, "sendTransaction", [Buffer.from(tx).toString("base64"), { encoding: "base64", preflightCommitment: "confirmed" }]);
-  for (let i = 0; i < 45; i++) {
-    await new Promise((r) => setTimeout(r, 2000));
-    const st = (await rpc(RPC, "getSignatureStatuses", [[sig]])).value[0];
-    if (st?.err) throw new Error(`${sig} failed: ${JSON.stringify(st.err)}`);
-    if (st?.confirmationStatus === "confirmed" || st?.confirmationStatus === "finalized") return sig;
-  }
-  throw new Error(`${sig} not confirmed in 90 s`);
+  const ixs = [await createAtaIx(me, to, MINT), transferCheckedIx(await ata(ME, MINT), MINT, await ata(to, MINT), me, AMOUNT, 6)];
+  const scope = { known: { [ATA_PROGRAM]: "the associated token program", [TOKEN_2022]: "Token-2022" }, where: "the drip's" };
+  const [sig] = await sendAll(RPC, signer, [ixs], { scope, spend: { words: `${AMOUNT} test DREGG to ${to}` } });
+  return sig;
 }
 
 /** Who sent at least MIN lamports to this address in transaction `sig` (the signer of the transfer). */

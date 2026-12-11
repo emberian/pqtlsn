@@ -5,7 +5,7 @@
 // Every builder is checked byte for byte against the Rust client (test/encode.test.mjs, fixtures
 // from sol/client/examples/apps_fixtures.rs).
 
-import { decode, owned, ascii, b58encode, hex, unhex, isZero, utf8, cat, key, le, uint } from "../explorer/codec.js";
+import { decode, owned, ascii, b58encode, hex, unhex, isZero, utf8, cat, key, le, uint, addressOrNone as addr } from "../explorer/codec.js";
 import { keccak256, sha256 } from "../explorer/crypto.js";
 import { meta, createAtaIx, SYSTEM, TOKEN_2022, UPGRADEABLE_LOADER } from "../solana.js";
 
@@ -145,13 +145,13 @@ export async function seatReadingAddress(pda, sentryProgram, artifact, seat) {
 // --- the accounts -----------------------------------------------------------------------------
 
 const STATE_NAMES = ["POSTING", "OPEN", "COMPLETE", "FAILED", "LAPSED"];
-const addr = (b) => (b && !isZero(b) ? b58encode(b) : null);
 
-/** An attestation's bytes decoded by `S.lockfile` (layouts-sol.json), or null when its magic or
- *  size is not one these layouts describe. */
-export function decodeAttestation(d, S) {
+/** The attestation in account `acc` (an RPC read) of the lockfile program `program`, decoded by
+ *  `S.lockfile` (layouts-sol.json); null for any other account. */
+export function decodeAttestation(acc, program, S) {
   const T = S.lockfile, A = T.attestation, E = T.entry, C = T.consts;
-  if (d.length < A.len || ascii(d.subarray(0, 8)) !== A.magic) return null;
+  const d = owned(acc, program, A, { min: true });
+  if (!d) return null;
   const f = decode(A, d);
   const nSeats = Math.min(f.N_SEATS, C.MAX_SEATS);
   const seats = Array.from({ length: nSeats }, (_, i) => b58encode(f.SEATS.subarray(32 * i, 32 * i + 32)));
@@ -180,11 +180,12 @@ export function decodeAttestation(d, S) {
   };
 }
 
-/** A flag's bytes decoded, or null. `seats` are the attestation's accepted seats (evidence is
- *  per seat index). */
-export function decodeFlag(d, S, seats = []) {
+/** The flag in account `acc` of the lockfile program `program`, decoded, or null. `seats` are the
+ *  attestation's accepted seats (evidence is per seat index). */
+export function decodeFlag(acc, program, S, seats = []) {
   const T = S.lockfile, F = T.flag, V = T.evidence, C = T.consts;
-  if (d.length < F.len || ascii(d.subarray(0, 8)) !== F.magic) return null;
+  const d = owned(acc, program, F, { min: true });
+  if (!d) return null;
   const f = decode(F, d);
   const evidence = [];
   for (let k = 0; k < C.MAX_SEATS; k++) {
@@ -200,16 +201,18 @@ export function decodeFlag(d, S, seats = []) {
   };
 }
 
-/** The upgradeable loader's ProgramData: `{ slot, authority }` (authority null when immutable),
- *  or null for bytes that are not one. Layout of the loader's `UpgradeableLoaderState::ProgramData`
- *  (bincode: u32 tag 3, u64 slot, Option<Pubkey>). */
-export function decodeProgramData(d) {
+/** The upgradeable loader's ProgramData in account `acc`: `{ slot, authority }` (authority null
+ *  when immutable), or null for an account that is not one. Layout of the loader's
+ *  `UpgradeableLoaderState::ProgramData` (bincode: u32 tag 3, u64 slot, Option<Pubkey>). */
+export function decodeProgramData(acc) {
+  const d = acc?.owner === UPGRADEABLE_LOADER ? acc.data : null;
   if (!d || d.length < 45 || d[0] !== 3 || d[1] || d[2] || d[3]) return null;
   return { slot: uint(d, 4, 8), authority: d[12] === 1 ? b58encode(d.subarray(13, 45)) : null };
 }
 
-/** The upgradeable loader's Program account: the ProgramData address it names. */
-export function decodeProgramAccount(d) {
+/** The upgradeable loader's Program account `acc`: the ProgramData address it names, or null. */
+export function decodeProgramAccount(acc) {
+  const d = acc?.owner === UPGRADEABLE_LOADER ? acc.data : null;
   if (!d || d.length < 36 || d[0] !== 2 || d[1] || d[2] || d[3]) return null;
   return b58encode(d.subarray(4, 36));
 }

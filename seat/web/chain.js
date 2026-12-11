@@ -25,46 +25,31 @@
 // most that can leave it.
 // window.seatChain exposes the same steps to a test driver.
 
-// The clusters the form offers: the ids of crates/pqtlsn-sol-wire/src/cluster.rs (devnet's also
-// sol/DEVNET.md's: a demo deployment that may move to new ids; the page is republished when they
-// change). Mainnet's program is not deployed: with no program id the page sends nothing there, and
-// once there is one it sends only after the user accepts `notice` (the CLI's
-// --mainnet-public-and-upgradeable). A cluster is known by its genesis hash, not its URL.
+import { CLUSTERS as NAMED } from "./explorer/clusters.js";
+import { b58encode, hex, unhex } from "./explorer/codec.js";
+import * as sol from "./solana.js";
+import { releaseAndOpen } from "./release.js";
+
+// The clusters the form offers: the site's (explorer/clusters.js, the ids of
+// crates/pqtlsn-sol-wire/src/cluster.rs; devnet's also sol/DEVNET.md's: a demo deployment that may
+// move to new ids; the page is republished when they change), and any other. Mainnet's program is
+// not deployed: with no program id the page sends nothing there, and once there is one it sends
+// only after the user accepts `notice`. A cluster is known by its genesis hash, not its URL.
+const named = (c) => ({ ...c, rpc: c.rpc ? [c.rpc] : [], program: c.programs.sol || "" });
 export const CLUSTERS = {
-  mainnet: {
-    label: "Solana mainnet (not deployed yet)",
-    // No default endpoint: api.mainnet-beta.solana.com (cluster.rs's, for the CLI) refuses a
-    // request that carries a web page's Origin (HTTP 403 in Chromium, 415 to curl; 2026-12-10).
-    rpc: [],
-    rpcNote: "Solana's public mainnet endpoint refuses requests from web pages: enter one that serves browsers.",
-    program: "",
-    mint: "XkeTXo1125vz5H9svJpGiw4JvLbN8VmMu9cmMvspump",
-    genesis: "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d",
-    upgradeAuthority: "9WzXc4RnZuaNdSGyDzKsF71ALyFmCTAT1h5mMJCW9zsB",
-    wallet: "solana:mainnet",
-    notice: "Experimental; upgradeable by its author (9WzXc4Rn…); use at your own risk; every response is public.",
-    walletNotice: "Signing with a wallet extension on this page has not been tested with a real wallet yet.",
-  },
-  devnet: {
-    label: "Solana devnet (the demo deployment)",
-    rpc: ["https://api.devnet.solana.com"],
-    program: "6XuB9BsdVnwpGC8d8RdfE9yJ5n3ersiJExCHZDhQd55u",
-    mint: "BZJ9BuNDntUS6Kg5pDkA9y2UDeuHyvMbw7YXsF9QMeBB",
-    genesis: "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG",
-    wallet: "solana:devnet",
-    faucet: "https://faucet.solana.com",
-  },
-  localnet: { label: "a validator on this machine", rpc: ["http://127.0.0.1:8899"], program: "", wallet: "solana:localnet", airdrop: true },
-  custom: { label: "another cluster (enter its RPC endpoints and program id)", rpc: [], program: "", wallet: "solana:localnet", airdrop: true },
+  mainnet: named(NAMED.mainnet),
+  devnet: named(NAMED.devnet),
+  localnet: named(NAMED.localnet),
+  custom: { label: "another cluster (enter its RPC endpoints and program id)", rpc: [], program: "", genesis: null, wallet: "solana:localnet", airdrop: true },
 };
 
 /** The seat account's length and its key record's (explorer/layouts.json seat.len and
  *  seat_consts.KEY_LEN; explorer/test/sources.test.mjs checks): the rent a CreateSeat takes. */
 export const SEAT_LEN = 369, KEY_RECORD_LEN = 8;
+/** A release's transaction: the fee, nothing else (it names the request and this seat). */
+const RELEASE_SPEND = { words: "Release: a fee; it pays you any seat fee." };
 
-export async function start({ makeSeat, showEvent, status, finish, load, q, direct, $ }) {
-  const sol = await load("solana.js");
-  const { releaseAndOpen } = await load("release.js");
+export async function start({ makeSeat, showEvent, status, finish, q, direct, $ }) {
   const box = $("chain");
   box.classList.remove("hidden");
   const el = (tag, props = {}, ...kids) => {
@@ -121,7 +106,7 @@ export async function start({ makeSeat, showEvent, status, finish, load, q, dire
   const endpoints = () => rpcIn.value.split(",").map((s) => s.trim()).filter(Boolean);
   // A loopback endpoint as the seat writes it (host:port) and as fetch needs it (http://host:port/).
   const url = (e) => (e.startsWith("https://") ? e : `http://${e.replace(/^http:\/\//, "").replace(/\/$/, "")}/`);
-  const program = () => sol.key32(programIn.value.trim());
+  const program = () => sol.meta(programIn.value.trim()).key;
 
   // The cluster: its endpoints and program id fill the form (what the query named wins), and the
   // genesis hash its endpoints serve is shown (and, for a known cluster, must be its own).
@@ -139,20 +124,20 @@ export async function start({ makeSeat, showEvent, status, finish, load, q, dire
     const g = el("span", { textContent: "genesis: asking the endpoints..." });
     clusterP.append(g);
     try {
-      g.textContent = `genesis hash ${sol.b58encode(await genesis())}${c.genesis ? ` (${clusterSel.value}'s)` : ""}`;
+      g.textContent = `genesis hash ${b58encode(await genesis())}${c.genesis ? ` (${clusterSel.value}'s)` : ""}`;
     } catch (e) {
       g.textContent = `genesis: ${e.message || e}`;
       g.className = "warn";
     }
   }
   // A named cluster (one with a genesis hash) has its program built in; any other is custom.
-  const named = () => !!cluster().genesis;
+  const isNamed = () => !!cluster().genesis;
   function fillCluster() {
     const c = cluster();
-    rpcIn.value = q.has("rpc") && named() ? q.getAll("rpc").join(", ") : c.rpc.join(", ");
-    programIn.value = named() ? c.program : "";
-    programIn.readOnly = named();
-    customP.classList.toggle("hidden", named());
+    rpcIn.value = q.has("rpc") && isNamed() ? q.getAll("rpc").join(", ") : c.rpc.join(", ");
+    programIn.value = isNamed() ? c.program : "";
+    programIn.readOnly = isNamed();
+    customP.classList.toggle("hidden", isNamed());
     customAck.checked = false;
     if (airdropBtn) airdropBtn.hidden = !c.airdrop;
     state.signer = null;
@@ -179,7 +164,7 @@ export async function start({ makeSeat, showEvent, status, finish, load, q, dire
     state.signer = v === "throwaway" ? await sol.throwawaySigner() : await sol.walletSigner(wallets.find((w) => `wallet:${w.name}` === v), q.get("wallet_chain") || cluster().wallet);
     state.signerChoice = v;
     signerP.textContent = "";
-    signerP.append(state.signer.kind === "throwaway" ? el("span", { className: "warn" }, "THROWAWAY KEY (testing only): ") : "", `${state.signer.label}: ${sol.b58encode(state.signer.publicKey)}`);
+    signerP.append(state.signer.kind === "throwaway" ? el("span", { className: "warn" }, "THROWAWAY KEY (testing only): ") : "", `${state.signer.label}: ${b58encode(state.signer.publicKey)}`);
     try { signerP.append(`, ${(await sol.balance(url(endpoints()[0]), state.signer.publicKey)) / 1e9} SOL`); } catch (_) {}
     return state.signer;
   }
@@ -188,10 +173,10 @@ export async function start({ makeSeat, showEvent, status, finish, load, q, dire
   async function genesis() {
     const hs = await Promise.all(endpoints().map((e) => sol.genesisHash(url(e))));
     if (!hs.length) throw new Error("name at least one RPC endpoint");
-    if (hs.some((h) => sol.b58encode(h) !== sol.b58encode(hs[0]))) throw new Error("the RPC endpoints serve different clusters");
+    if (hs.some((h) => b58encode(h) !== b58encode(hs[0]))) throw new Error("the RPC endpoints serve different clusters");
     const want = cluster().genesis;
-    if (want && sol.b58encode(hs[0]) !== want) throw new Error(`the RPC endpoints serve genesis ${sol.b58encode(hs[0])}, not ${clusterSel.value}'s ${want}`);
-    if (!want && sol.b58encode(hs[0]) === CLUSTERS.mainnet.genesis) throw new Error("the RPC endpoints serve Solana mainnet: choose the mainnet cluster, whose notice applies");
+    if (want && b58encode(hs[0]) !== want) throw new Error(`the RPC endpoints serve genesis ${b58encode(hs[0])}, not ${clusterSel.value}'s ${want}`);
+    if (!want && b58encode(hs[0]) === CLUSTERS.mainnet.genesis) throw new Error("the RPC endpoints serve Solana mainnet: choose the mainnet cluster, whose notice applies");
     state.genesis = hs[0];
     return hs[0];
   }
@@ -202,39 +187,30 @@ export async function start({ makeSeat, showEvent, status, finish, load, q, dire
     const c = cluster();
     if (c.notice && !c.program) throw new Error("sol-pqtlsn is not deployed on mainnet yet: nothing is sent");
     if (c.notice && !ackBox.checked) throw new Error("accept the mainnet notice first");
-    programGuard([]);
+    programGuard();
   }
-  // Every program a transaction names is this cluster's: the built-in one, or the one the visitor
-  // typed and confirmed. A wallet signs only after the visitor reads what (`most`: words for the most
-  // that can leave their key); a throwaway key made in this tab holds nothing of theirs.
-  function programGuard(ixs) {
+  // The program is this cluster's: the built-in one, or the one the visitor typed and confirmed.
+  function programGuard() {
     const c = cluster();
-    if (named() && sol.b58encode(program()) !== c.program) throw new Error(`the program is ${clusterSel.value}'s own, ${c.program || "none yet"}`);
-    if (!named() && !customAck.checked) throw new Error("confirm that the program id you typed is not the project's (the box under the cluster)");
-    for (const ix of ixs) if (sol.b58encode(ix.program) !== sol.b58encode(program())) throw new Error(`refusing to sign for program ${sol.b58encode(ix.program)}: not this cluster's ${sol.b58encode(program())}`);
+    if (isNamed() && b58encode(program()) !== c.program) throw new Error(`the program is ${clusterSel.value}'s own, ${c.program || "none yet"}`);
+    if (!isNamed() && !customAck.checked) throw new Error("confirm that the program id you typed is not the project's (the box under the cluster)");
   }
-  function confirmSigning(what, ixs, most, s) {
-    if (s.kind === "throwaway") return Promise.resolve();
-    return new Promise((resolve, reject) => {
-      const d = el("dialog", { id: "sign-summary", className: named() ? "" : "custom" },
-        el("h3", { textContent: `Your wallet will be asked to sign: ${what}` }),
-        named() ? "" : el("p", { className: "warn", textContent: "A program you typed, not the project's: whatever it does with your signature is its own." }),
-        el("p", {}, "program: ", el("span", { className: "hash", textContent: sol.b58encode(program()) }), ` (${named() ? `sol-pqtlsn, ${clusterSel.value}'s, built into this page` : "typed by you"})`),
-        el("p", {}, "your account it may change: ", el("span", { className: "hash", textContent: sol.b58encode(s.publicKey) }), " (fee payer)"),
-        el("p", {}, el("b", { textContent: `The most that can leave it: ${most}` })),
-        el("button", { id: "sign-ok", textContent: "Ask my wallet to sign", onclick: () => { d.close(); d.remove(); resolve(); } }), " ",
-        el("button", { id: "sign-cancel", textContent: "Cancel", onclick: () => { d.close(); d.remove(); reject(new Error("you declined: nothing was signed")); } }));
-      document.body.append(d);
-      d.showModal();
-    });
-  }
-  async function sendTx(what, ixs, most) {
+  // What a transaction of this page may name: the program, and the compute budget a Release+Open
+  // asks for; any other is refused before anything is signed (solana.js `summarize`).
+  const scope = () => ({
+    known: { [b58encode(program())]: isNamed() ? `sol-pqtlsn, ${clusterSel.value}'s, built into this page` : "typed by you, not the project's", [sol.COMPUTE_BUDGET]: "the compute budget program" },
+    custom: !isNamed(), where: `this cluster's program (${b58encode(program())})`,
+  });
+  // A wallet signs only after the visitor reads what (solana.js `confirmSigning`); a throwaway key
+  // made in this tab holds nothing of theirs and signs without asking. `review` replaces the
+  // question (a release, approved once for the session, is not asked again).
+  async function sendTx(what, ixs, spend, review) {
     mainnetGuard();
-    programGuard(ixs);
     await genesis();
     const s = await signer();
-    if (most) await confirmSigning(what, ixs, most, s);
-    const r = await sol.send(url(endpoints()[0]), s, ixs);
+    let r = null;
+    await sol.sendAll(url(endpoints()[0]), s, [ixs], { scope: scope(), spend, review, pollMs: 500,
+      onConfirmed: (_, signature, st) => { r = { signature, slot: st.slot, bytes: st.bytes }; } });
     state.txs.push({ what, ...r });
     note(`${what}: ${r.signature} (slot ${r.slot}, ${r.bytes} B)`);
     return r;
@@ -243,19 +219,13 @@ export async function start({ makeSeat, showEvent, status, finish, load, q, dire
   async function airdrop() {
     const s = await signer();
     const e = url(endpoints()[0]);
-    const sig = await sol.rpc(e, "requestAirdrop", [sol.b58encode(s.publicKey), 2e9]);
+    const sig = await sol.rpc(e, "requestAirdrop", [b58encode(s.publicKey), 2e9]);
     for (let i = 0; i < 60; i++) {
       const st = (await sol.rpc(e, "getSignatureStatuses", [[sig]])).value[0];
       if (st && st.confirmationStatus) break;
       await new Promise((r) => setTimeout(r, 500));
     }
     note(`airdrop: ${await sol.balance(e, s.publicKey)} lamports`);
-  }
-
-  async function rentWords(words, lens) {
-    let lamports = 5000;
-    for (const n of lens) lamports += Number(await sol.rpc(url(endpoints()[0]), "getMinimumBalanceForRentExemption", [n]));
-    return `${(lamports / 1e9).toFixed(6)} SOL: ${words}`;
   }
 
   async function createSeat() {
@@ -265,24 +235,19 @@ export async function start({ makeSeat, showEvent, status, finish, load, q, dire
     const now = await sol.slot(url(endpoints()[0]));
     const expiry = now + Number(expiryIn.value);
     const { data, digest } = await seat.createSeatData(s.publicKey, g, expiry);
-    const [address] = await sol.findProgramAddress([new TextEncoder().encode("seat"), sol.unhex(digest)], program());
+    const [address] = await sol.pda([new TextEncoder().encode("seat"), unhex(digest)], program());
     // The record of the seat's Jorts key (`account::KEY_SEED`): the program accepts a key once.
     // The data is the tag, the genesis (32), then pk_seed (20) and pk_root (20).
-    const bytes = sol.unhex(data);
-    const [record] = await sol.findProgramAddress([new TextEncoder().encode("jorts-key"), bytes.subarray(33, 53), bytes.subarray(53, 73)], program());
+    const bytes = unhex(data);
+    const [record] = await sol.pda([new TextEncoder().encode("jorts-key"), bytes.subarray(33, 53), bytes.subarray(53, 73)], program());
     await sendTx("CreateSeat", [{
       program: program(),
-      keys: [
-        { key: s.publicKey, signer: true, writable: true },
-        { key: address, signer: false, writable: true },
-        { key: record, signer: false, writable: true },
-        { key: sol.SYSTEM_PROGRAM, signer: false, writable: false },
-      ],
-      data: sol.unhex(data),
-    }], await rentWords("the seat account's rent and its key record's (the seat's comes back when you close it), and the fee", [SEAT_LEN, KEY_RECORD_LEN]));
+      keys: [sol.meta(s.publicKey, true, true), sol.meta(address, false, true), sol.meta(record, false, true), sol.meta(sol.SYSTEM, false, false)],
+      data: bytes,
+    }], { rentBytes: [SEAT_LEN, KEY_RECORD_LEN], words: "CreateSeat: the seat account's rent and its key record's (the seat's comes back when you close it), and the fee." });
     state.seatAddress = address;
     state.expiry = expiry;
-    seatP.textContent = `This tab's seat account: ${sol.b58encode(address)} (expires at slot ${expiry}). A requester names this seat; the seat serves only such a request.`;
+    seatP.textContent = `This tab's seat account: ${b58encode(address)} (expires at slot ${expiry}). A requester names this seat; the seat serves only such a request.`;
     status("seat created; waiting for you to serve");
   }
 
@@ -290,24 +255,25 @@ export async function start({ makeSeat, showEvent, status, finish, load, q, dire
   // Its first post carries the request's first Open (web/release.js), so a small response is
   // answered by this one transaction; a refused pair, and any later post, is the release alone.
   function onRelease(request, data) {
-    const k = sol.hex(request) + sol.hex(data.subarray(0, 33));
+    const k = hex(request) + hex(data.subarray(0, 33));
     const prior = state.releases.get(k);
     if (prior && prior.state !== "failed") return;
-    const rec = { state: "sending", request: sol.b58encode(request) };
+    const rec = { state: "sending", request: b58encode(request) };
     state.releases.set(k, rec);
     const release = {
       program: program(),
       keys: [{ key: state.signer.publicKey, signer: true, writable: true }, { key: request, signer: false, writable: true }, { key: state.seatAddress, signer: false, writable: true }],
       data,
     };
-    const alone = () => sendTx("Release", [release]);
+    const asked = async () => {};
+    const alone = () => sendTx("Release", [release], RELEASE_SPEND, asked);
     const first = !state.withOpen.has(k);
     state.withOpen.add(k);
     const withOpen = async () => {
       const acct = await sol.accountData(url(endpoints()[0]), request);
-      const ixs = acct && sol.b58encode(acct.owner) === sol.b58encode(program()) ? releaseAndOpen(release, state.signer.publicKey, request, acct.data) : null;
+      const ixs = acct && acct.owner === b58encode(program()) ? releaseAndOpen(release, state.signer.publicKey, request, acct.data) : null;
       if (!ixs) return alone();
-      return sendTx("Release+Open", ixs).catch((e) => { note(`Release+Open refused (${e.message || e}): the release alone`); return alone(); });
+      return sendTx("Release+Open", ixs, RELEASE_SPEND, asked).catch((e) => { note(`Release+Open refused (${e.message || e}): the release alone`); return alone(); });
     };
     (first ? withOpen() : alone()).then((r) => { rec.state = "confirmed"; rec.signature = r.signature; }, (e) => { rec.state = "failed"; rec.error = String(e.message || e); note(`Release failed: ${rec.error}`); });
   }
@@ -318,12 +284,16 @@ export async function start({ makeSeat, showEvent, status, finish, load, q, dire
     if (!regIn.value.trim()) throw new Error("the prover's registration is needed");
     // The releases this session sends are signed as they come, without asking again: they are said
     // here, once.
-    await confirmSigning("Release (and Open) transactions for each request this seat serves, as they come", [], "a fee of 5,000 lamports per signature on each; nothing else (a release names the request and this seat, and pays you any seat fee)", await signer());
+    programGuard();
+    if ((await signer()).kind === "wallet") {
+      await sol.confirmSigning({ txs: [], custom: !isNamed(), words: `Release (and Open) transactions for each request this seat serves, as they come, to ${b58encode(program())} (${isNamed() ? `sol-pqtlsn, ${clusterSel.value}'s, built into this page` : "typed by you, not the project's"}).` },
+        { title: "Your wallet will be asked to sign, as requests come", most: "a fee of 5,000 lamports per signature on each; nothing else (a release names the request and this seat, and pays you any seat fee)" });
+    }
     const args = [
       ...endpoints().map((e) => `rpc=${e}`),
-      `program=${sol.b58encode(program())}`,
-      `genesis=${sol.b58encode(state.genesis)}`,
-      `owner=${sol.b58encode(state.signer.publicKey)}`,
+      `program=${b58encode(program())}`,
+      `genesis=${b58encode(state.genesis)}`,
+      `owner=${b58encode(state.signer.publicKey)}`,
       `commitment=${q.get("commitment") || "confirmed"}`,
       `min_seat_fee=${Number(feeIn.value) || 0}`,
       ...q.getAll("engine").map((e) => `engine=${e}`),
@@ -340,11 +310,8 @@ export async function start({ makeSeat, showEvent, status, finish, load, q, dire
   async function closeSeat() {
     mainnetGuard();
     const s = await signer();
-    await sendTx("CloseSeat", [{
-      program: program(),
-      keys: [{ key: s.publicKey, signer: true, writable: true }, { key: state.seatAddress, signer: false, writable: true }],
-      data: Uint8Array.of(35),
-    }], "the fee (5,000 lamports); the seat's rent comes back to you");
+    await sendTx("CloseSeat", [{ program: program(), keys: [sol.meta(s.publicKey, true, true), sol.meta(state.seatAddress, false, true)], data: Uint8Array.of(35) }],
+      { words: "CloseSeat: the seat's rent comes back to you." });
     seatP.textContent += " Closed.";
     status("seat closed");
   }

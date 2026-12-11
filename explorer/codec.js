@@ -47,6 +47,8 @@ export function key(k) {
   return b;
 }
 export const isAddress = (s) => { try { key(s); return true; } catch { return false; } };
+/** Base58 of an address field, or null when the field is empty (all zero) or absent. */
+export const addressOrNone = (b) => (b && !b.every((x) => x === 0) ? b58encode(b) : null);
 
 export const hex = (b) => Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
 /** Bytes of even-length hex text; anything else is refused. */
