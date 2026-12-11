@@ -8,7 +8,12 @@
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 
 /// Whether `ip` is an address a stranger must not make this machine reach: loopback, private,
-/// link-local, shared (CGNAT), unique-local, unspecified, multicast or documentation.
+/// link-local, shared (CGNAT), unique-local, unspecified, multicast, documentation, benchmarking
+/// (198.18.0.0/15), reserved (240.0.0.0/4), IETF protocol assignments (192.0.0.0/24); an IPv6
+/// address that carries an IPv4 one (mapped, NAT64 `64:ff9b::/96`, 6to4 `2002::/16`) is judged by
+/// the IPv4 address a gateway would reach; the local-use NAT64 prefix `64:ff9b:1::/48`, the
+/// deprecated IPv4-compatible `::/96` and Teredo `2001::/32` (whose far end is obfuscated) are
+/// refused whole.
 pub(crate) fn non_public(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(a) => {
@@ -22,19 +27,33 @@ pub(crate) fn non_public(ip: IpAddr) -> bool {
                 || a.is_documentation()
                 || (o[0] == 100 && (64..128).contains(&o[1]))
                 || o[0] == 0
+                || (o[0] == 198 && (o[1] & 0xfe) == 18)
+                || o[0] >= 240
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0)
         }
-        IpAddr::V6(a) => match a.to_ipv4_mapped() {
-            Some(v4) => non_public(IpAddr::V4(v4)),
-            None => {
-                let s = a.segments();
-                a.is_loopback()
-                    || a.is_unspecified()
-                    || a.is_multicast()
-                    || (s[0] & 0xfe00) == 0xfc00
-                    || (s[0] & 0xffc0) == 0xfe80
-                    || s[0] == 0x2001 && s[1] == 0x0db8
+        IpAddr::V6(a) => {
+            let s = a.segments();
+            let o = a.octets();
+            let v4 = |b: [u8; 4]| non_public(IpAddr::V4(b.into()));
+            if let Some(m) = a.to_ipv4_mapped() {
+                return non_public(IpAddr::V4(m));
             }
-        },
+            if s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
+                return v4([o[12], o[13], o[14], o[15]]);
+            }
+            if s[0] == 0x2002 {
+                return v4([o[2], o[3], o[4], o[5]]);
+            }
+            a.is_loopback()
+                || a.is_unspecified()
+                || a.is_multicast()
+                || s[..6] == [0; 6]
+                || s[..3] == [0x64, 0xff9b, 1]
+                || s[0] == 0x2001 && s[1] == 0
+                || (s[0] & 0xfe00) == 0xfc00
+                || (s[0] & 0xffc0) == 0xfe80
+                || s[0] == 0x2001 && s[1] == 0x0db8
+        }
     }
 }
 
@@ -76,10 +95,25 @@ mod tests {
             "fd00::1",
             "fe80::1",
             "::ffff:192.168.0.1",
+            "198.18.0.1",
+            "198.19.255.254",
+            "240.0.0.1",
+            "255.255.255.254",
+            "192.0.0.8",
+            "64:ff9b::10.0.0.1",
+            "64:ff9b::127.0.0.1",
+            "64:ff9b:1::8.8.8.8",
+            "2002:c0a8:0001::1",
+            "2002:7f00:0001::1",
+            "::10.0.0.1",
+            "::8.8.8.8",
+            "2001:0:4136:e378:8000:63bf:3fff:fdd2",
         ] {
             assert!(non_public(a.parse().unwrap()), "{a}");
         }
-        for a in ["1.1.1.1", "2606:4700:4700::1111", "::ffff:8.8.8.8"] {
+        for a in
+            ["1.1.1.1", "2606:4700:4700::1111", "::ffff:8.8.8.8", "64:ff9b::8.8.8.8", "2002:0808:0808::1", "198.20.0.1", "192.0.1.1", "223.1.1.1"]
+        {
             assert!(!non_public(a.parse().unwrap()), "{a}");
         }
     }
