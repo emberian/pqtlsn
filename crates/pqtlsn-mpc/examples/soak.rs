@@ -1,4 +1,4 @@
-//! Soak a notary daemon: `pqtlsn notary-daemon` as a child process, the offline test server in
+//! Soak a notary daemon: `pqtlsn notary serve --config` as a child process, the offline test server in
 //! this process, sequential and then concurrent two-party sessions; prints the daemon's resident
 //! set size after every session (measurement; the test server is the test suite's).
 //!
@@ -49,16 +49,32 @@ fn main() {
     let root = pki.root_der.clone();
     std::fs::write(format!("{dir}/root.der"), &root).unwrap();
     std::fs::write(format!("{dir}/seed"), "11".repeat(32)).unwrap();
+    // A seed is read only if its owner alone can read it.
+    #[cfg(unix)]
+    std::fs::set_permissions(format!("{dir}/seed"), std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
     let server_port = server::serve_forever(pki, NamedGroup::MlKem1024, CipherSuite::ChaCha20Poly1305Sha256);
     let config = format!(
-        r#"{{"listen":"127.0.0.1:{port}","identity":{{"seed_file":"{dir}/seed"}},"engines":["asymmetric","authenticated"],
-"servers":["notary.test"],"roots":["{dir}/root.der"],"max_sessions":{conc},"memory_budget_mb":{budget},
-"deadlines_s":{{"hello":20,"phase":120,"idle":60}},"limits":{{"puzzle_bits":12}},"log":"{dir}/daemon.log"}}"#,
+        r#"listen = "127.0.0.1:{port}"
+engines = ["asymmetric", "authenticated"]
+servers = ["notary.test"]
+roots = ["{dir}/root.der"]
+max_sessions = {conc}
+memory_budget_mb = {budget}
+log = "{dir}/daemon.log"
+[identity]
+seed_file = "{dir}/seed"
+[deadlines_s]
+hello = 20
+phase = 120
+idle = 60
+[limits]
+puzzle_bits = 12
+"#,
         budget = conc * 1100
     );
-    std::fs::write(format!("{dir}/daemon.json"), config).unwrap();
+    std::fs::write(format!("{dir}/daemon.toml"), config).unwrap();
     let mut child: Child =
-        Command::new(bin).args(["notary-daemon", "--config", &format!("{dir}/daemon.json")]).stderr(Stdio::inherit()).spawn().expect("daemon");
+        Command::new(bin).args(["notary", "serve", "--config", &format!("{dir}/daemon.toml")]).stderr(Stdio::inherit()).spawn().expect("daemon");
     let pid = child.id();
     std::fs::write(format!("{dir}/daemon.pid"), pid.to_string()).unwrap();
     let daemon = format!("127.0.0.1:{port}");

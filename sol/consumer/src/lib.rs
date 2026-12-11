@@ -1,5 +1,6 @@
-//! An example consumer of sol-pqtlsn, meant to be copied. Its upgrade authority, once, pins which
-//! sol-pqtlsn program, which server (its name and the key its certificate certifies), which request
+//! An example consumer of sol-pqtlsn, meant to be copied. It reads the sol-pqtlsn program it was
+//! built for ([`pqtlsn_sol_wire::deployment::BASE_PROGRAM`]). Its upgrade authority, once, pins
+//! which server (its name and the key its certificate certifies), which request
 //! template (its bytes), which query and which request terms it trusts, and who may ask. Asking is
 //! by CPI with the consumer's PDA as the requester (so the request account's address is derivable
 //! from the consumer and a nonce), every term from the consumer account, as a pool request any
@@ -10,7 +11,7 @@
 //! integer in millionths.
 //!
 //! Instructions (`tag u8` first):
-//! * 0 `Init {sol_program (32), max_age_s u32, admin (32), prover_fee u64,
+//! * 0 `Init {max_age_s u32, admin (32), prover_fee u64,
 //!   seat_fee u64, deadline_slots u64, claim_window u64, seat (32), spki_sha256 (32),
 //!   name_len u8, name, template_len u16, template, url_len u16, url, query}`
 //!   `[authority s w, consumer w, system, program_data]`, `authority` the consumer program's
@@ -215,31 +216,30 @@ pub mod attested_policy {
 
 /// Consumer account layout.
 pub mod layout {
-    pub const MAGIC: [u8; 8] = *b"PQSLCON6";
-    pub const SOL_PROGRAM: usize = 8;
+    pub const MAGIC: [u8; 8] = *b"PQSLCON7";
     /// `pqtlsn_wire::digest::server_id` of [`NAME`] and [`SPKI`], computed at `Init`.
-    pub const SERVER_ID: usize = 40;
+    pub const SERVER_ID: usize = 8;
     /// `pqtlsn_wire::digest::template_digest` of the template's bytes, computed at `Init`.
-    pub const TEMPLATE: usize = 72;
-    pub const MAX_AGE: usize = 104; // u32
-    pub const BUMP: usize = 108; // u8
-    pub const NAME_LEN: usize = 109; // u8
-    pub const URL_LEN: usize = 110; // u16
-    pub const ADMIN: usize = 112; // 32
-    pub const PROVER_FEE: usize = 144; // u64
-    pub const SEAT_FEE: usize = 152; // u64
-    pub const DEADLINE_SLOTS: usize = 160; // u64
-    pub const CLAIM_WINDOW: usize = 168; // u64
-    pub const PRICE_MICRO: usize = 176; // u64
-    pub const PRICE_DATE: usize = 184; // u64, the server's Date
-    pub const PRICE_SLOT: usize = 192; // u64
+    pub const TEMPLATE: usize = 40;
+    pub const MAX_AGE: usize = 72; // u32
+    pub const BUMP: usize = 76; // u8
+    pub const NAME_LEN: usize = 77; // u8
+    pub const URL_LEN: usize = 78; // u16
+    pub const ADMIN: usize = 80; // 32
+    pub const PROVER_FEE: usize = 112; // u64
+    pub const SEAT_FEE: usize = 120; // u64
+    pub const DEADLINE_SLOTS: usize = 128; // u64
+    pub const CLAIM_WINDOW: usize = 136; // u64
+    pub const PRICE_MICRO: usize = 144; // u64
+    pub const PRICE_DATE: usize = 152; // u64, the server's Date
+    pub const PRICE_SLOT: usize = 160; // u64
     /// The seat this consumer trusts. Its address is the digest of its owner, genesis, first key
     /// and first expiry (`pqtlsn_sol_wire::account::seat::digest`), and a closed seat leaves a
     /// tombstone: this address never names another seat.
-    pub const SEAT: usize = 200; // 32
-    pub const SPKI: usize = 232; // 32
-    pub const TEMPLATE_LEN: usize = 264; // u16
-    pub const NAME: usize = 266; // up to MAX_NAME
+    pub const SEAT: usize = 168; // 32
+    pub const SPKI: usize = 200; // 32
+    pub const TEMPLATE_LEN: usize = 232; // u16
+    pub const NAME: usize = 234; // up to MAX_NAME
     pub const MAX_NAME: usize = pqtlsn_sol_wire::account::request::MAX_SERVER_NAME;
     pub const QUERY: usize = (NAME + MAX_NAME + 7) & !7; // QUERY_LEN
     pub const QUERY_LEN: usize = core::mem::size_of::<pqtlsn_sol_extract::Query>();
@@ -288,6 +288,9 @@ mod program {
     };
     use pinocchio_system::instructions::{Allocate, Assign, CreateAccount, Transfer};
     use pqtlsn_sol_wire::{account, ix};
+
+    /// The sol-pqtlsn deployment this consumer asks and reads.
+    const BASE: Address = Address::new_from_array(pqtlsn_sol_wire::deployment::BASE_PROGRAM);
 
     #[cfg(not(feature = "no-entrypoint"))]
     pinocchio::nostd_panic_handler!();
@@ -379,8 +382,8 @@ mod program {
             at += n;
             Ok(s)
         };
-        // sol_program, max_age, admin, the four amounts and slot counts, seat, spki.
-        let fixed = take(32 + 4 + 32 + 4 * 8 + 32 + 32)?;
+        // max_age, admin, the four amounts and slot counts, seat, spki.
+        let fixed = take(4 + 32 + 4 * 8 + 32 + 32)?;
         let name_len = usize::from(take(1)?[0]);
         let name = take(name_len)?;
         let tpl_len = usize::from(u16::from_le_bytes(take(2)?.try_into().map_err(|_| BAD)?));
@@ -391,7 +394,7 @@ mod program {
         if at != d.len() || name.is_empty() || name_len > L::MAX_NAME || tpl.is_empty() || tpl_len > L::MAX_TEMPLATE || url_len > L::MAX_URL {
             return Err(BAD);
         }
-        let spki: [u8; 32] = arr(fixed, 32 + 4 + 32 + 32 + 32)?;
+        let spki: [u8; 32] = arr(fixed, 4 + 32 + 32 + 32)?;
         let server_id = pqtlsn_wire::digest::server_id(&Kec, name, &spki).ok_or(BAD)?;
         let template = pqtlsn_wire::digest::template_digest(&Kec, tpl);
         let (addr, bump) = Address::find_program_address(&[L::SEED], id);
@@ -414,11 +417,10 @@ mod program {
         }
         let mut c = consumer.try_borrow_mut()?;
         c[..8].copy_from_slice(&L::MAGIC);
-        c[L::SOL_PROGRAM..L::SOL_PROGRAM + 32].copy_from_slice(&fixed[..32]);
-        c[L::MAX_AGE..L::MAX_AGE + 4].copy_from_slice(&fixed[32..36]);
-        c[L::ADMIN..L::ADMIN + 32].copy_from_slice(&fixed[36..68]);
-        c[L::PROVER_FEE..L::PROVER_FEE + 32].copy_from_slice(&fixed[68..100]);
-        c[L::SEAT..L::SEAT + 32].copy_from_slice(&fixed[100..132]);
+        c[L::MAX_AGE..L::MAX_AGE + 4].copy_from_slice(&fixed[..4]);
+        c[L::ADMIN..L::ADMIN + 32].copy_from_slice(&fixed[4..36]);
+        c[L::PROVER_FEE..L::PROVER_FEE + 32].copy_from_slice(&fixed[36..68]);
+        c[L::SEAT..L::SEAT + 32].copy_from_slice(&fixed[68..100]);
         c[L::SPKI..L::SPKI + 32].copy_from_slice(&spki);
         c[L::BUMP] = bump;
         c[L::SERVER_ID..L::SERVER_ID + 32].copy_from_slice(&server_id);
@@ -449,7 +451,7 @@ mod program {
             if !admin.is_signer() || c[L::ADMIN..L::ADMIN + 32] != *admin.address().as_array() {
                 return Err(ProgramError::MissingRequiredSignature);
             }
-            if sol.address().as_array() != &arr::<32>(&c, L::SOL_PROGRAM)? {
+            if sol.address() != &BASE {
                 return Err(ProgramError::IncorrectProgramId);
             }
             // An all-zero pinned seat: any seat the admin names, whose answer only `UseAttested`
@@ -523,7 +525,7 @@ mod program {
             if !admin.is_signer() || c[L::ADMIN..L::ADMIN + 32] != *admin.address().as_array() {
                 return Err(ProgramError::MissingRequiredSignature);
             }
-            if sol.address().as_array() != &arr::<32>(&c, L::SOL_PROGRAM)? {
+            if sol.address() != &BASE {
                 return Err(ProgramError::IncorrectProgramId);
             }
             c[L::BUMP]
@@ -561,12 +563,11 @@ mod program {
         }
         let pinned = P::Policy::read(&policy.try_borrow()?).ok_or(STATE)?;
         let want = pinned.want();
-        take_answer(id, consumer, request, d, |c, r, ans_seat| {
-            let sol = arr::<32>(c, L::SOL_PROGRAM)?;
-            let (expected, _) = Address::find_program_address(&[pqtlsn_sol_wire::attest::ATTEST_SEED, &ans_seat], &Address::new_from_array(sol));
+        take_answer(id, consumer, request, d, |_, r, ans_seat| {
+            let (expected, _) = Address::find_program_address(&[pqtlsn_sol_wire::attest::ATTEST_SEED, &ans_seat], &BASE);
             let ad = attestation.try_borrow()?;
             super::attested::check_attested(
-                &sol,
+                BASE.as_array(),
                 r,
                 (attestation.owner().as_array(), attestation.address().as_array(), &ad),
                 expected.as_array(),
@@ -622,12 +623,11 @@ mod program {
         consumer_ok(id, consumer)?;
         let nonce: [u8; 8] = arr(d, 0)?;
         let c = consumer.try_borrow()?;
-        let sol = Address::new_from_array(arr::<32>(&c, L::SOL_PROGRAM)?);
         // The read path: the account is sol-pqtlsn's, at the request PDA of (this consumer, nonce).
-        if !request.owned_by(&sol) {
+        if !request.owned_by(&BASE) {
             return Err(STATE);
         }
-        let (expected, _) = Address::find_program_address(&[account::REQUEST_SEED, consumer.address().as_ref(), &nonce], &sol);
+        let (expected, _) = Address::find_program_address(&[account::REQUEST_SEED, consumer.address().as_ref(), &nonce], &BASE);
         if request.address() != &expected {
             return Err(STATE);
         }

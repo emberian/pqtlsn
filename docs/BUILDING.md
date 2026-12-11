@@ -15,14 +15,14 @@ Everything below runs against a local validator; the same programs are on devnet
 | `sol/wire` | yes: it is the single source of every account layout, the statement, the release message and every instruction encoder | `no_std`, no dependencies, no allocation. Read accounts through its offset constants, `account::answer` (query 0's value and the request's policy) and `account::result` (each query's result, in a FULFILLED request only; a usable negative of an UNANSWERED one is `account::negative`); build instruction data with `ix::CreateRequest::encode`, `ix::commit`, `ix::release` and the rest. Never copy an offset or a tag into your own code by hand: the layouts change, and the crate changes with them. |
 | [`LAYOUTS.md`](LAYOUTS.md) | as a reference and a change log | generated from the wire crate by `cargo run -q -p pqtlsn-sol-wire --example layouts`; CI fails if it is stale, so every layout change is a diff of that file. |
 | `sol/consumer` | as a template to copy | an example consumer program: pins a server, a template, a query and a seat, asks by CPI, reads the answer with no CPI. |
-| `sol/client` (`pqtlsn-sol`) | as a tool and a reference client | every instruction, with the PDAs, as `Ix` builders; the CLI below. |
-| `pqtlsn` (the `pqtlsn-cli` crate) | as a tool | the prover, the notary and seat daemons, receipts, `verify`, `pqtlsn prove` (a requester's whole run in one command), `pqtlsn bridge` (the page drives it), `pqtlsn prover-daemon` (a pool prover); operators read [`RUNNING_A_PROVER.md`](RUNNING_A_PROVER.md) and [`RUNNING_A_SEAT.md`](RUNNING_A_SEAT.md). |
+| `sol/client` (`pqtlsn-sol`) | as a tool and a reference client | every instruction, with the PDAs, as `Ix` builders; the one CLI of sol-pqtlsn: `ask` (a requester's whole run in one command), `request` (its single steps), `seat` (create, run, attest), `prover run` (a pool prover) and `prover bridge` (the page drives it), and the applications' groups; operators read [`RUNNING_A_PROVER.md`](RUNNING_A_PROVER.md) and [`RUNNING_A_SEAT.md`](RUNNING_A_SEAT.md). |
+| `pqtlsn` (the `pqtlsn-cli` crate) | as a tool | the notary alone: `notarize`, `verify`, `probe`, `template`, `notary serve\|signer\|key`, `relay`. It knows nothing of Solana. |
 | receipts (`pqtlsn-receipt/3`) | yes, through `pqtlsn verify` or `pqtlsn_mpc::receipt` | the format names its version; a verifier refuses one it does not know. |
 
 ### How you will know a layout changed
 
 - Every program account opens with an 8-byte magic whose last character is its layout version (`PQSLREQD`
-  requests, `PQSLSEA2` seats, and the example consumer's `PQSLCON6`). The wire crate compares all eight bytes, so an old reader
+  requests, `PQSLSEA2` seats, and the example consumer's `PQSLCON7`). The wire crate compares all eight bytes, so an old reader
   refuses a new account instead of misreading it. Check the magic in your own code the same way (or use the
   crate's readers, which do).
 - The notary's statement carries its tag and version (`pqtlsn/statement`, version 1) and its kind, and each hash has
@@ -40,111 +40,66 @@ the statement's role, the release message, Jorts Everyday80 seat keys, one seat 
 
 This runs a real session against a live API (api.kraken.com's public time endpoint, which serves TLS 1.3 with
 `X25519MLKEM768` and `TLS_CHACHA20_POLY1305_SHA256`) with one seat in its own process, on a local validator,
-in mode A (the requester is its own prover). The seat reads the local validator at `confirmed`.
+in mode A (the requester is its own prover).
 
-Needs: Rust (`rustup`), `curl`, `openssl`, a few GB of free memory (measured peaks: 1.39 GB for prover and notary together in one process under the authenticated engine (README, "Live servers"), 0.56 to 0.66 GB for the prover alone under the asymmetric engine ("Tails", below)),
+Needs: Rust (`rustup`), `curl`, a few GB of free memory (measured peaks: 1.39 GB for prover and notary together in one process under the authenticated engine (README, "Live servers"), 0.56 to 0.66 GB for the prover alone under the asymmetric engine ("Tails", below)),
 and network access to api.kraken.com.
 
 ```sh
 # 1. Toolchains. The repository builds with the pinned nightly. Agave 4.0.2 brings cargo-build-sbf; Agave 4.5
-#    brings the solana-test-validator, solana and spl-token that take 4,096-byte v1 transactions. 4.5.0 has no
-#    release binaries yet (2026-12-10); 4.5.0-rc.1 has them for macOS arm64 and Linux x86_64 (on an Intel Mac,
-#    drop it: 4.0.2's validator runs everything below in legacy transactions).
+#    brings the solana-test-validator that takes 4,096-byte v1 transactions. 4.5.0 has no release binaries yet
+#    (2026-12-10); 4.5.0-rc.1 has them for macOS arm64 and Linux x86_64 (on an Intel Mac, drop it: 4.0.2's
+#    validator runs everything below in legacy transactions, except the watchtower's requests).
 rustup toolchain install nightly-2026-06-21
 git clone https://github.com/emberian/pqtlsn && cd pqtlsn && rustup override set nightly-2026-06-21
-R=$PWD
 case "$(uname -s)-$(uname -m)" in
   Darwin-arm64) T=aarch64-apple-darwin ;; Darwin-x86_64) T=x86_64-apple-darwin ;; *) T=x86_64-unknown-linux-gnu ;;
 esac
 for v in 4.0.2 4.5.0-rc.1; do mkdir -p "$HOME/agave-$v" && curl -sSfL "https://github.com/anza-xyz/agave/releases/download/v$v/solana-release-$T.tar.bz2" | tar -xj -C "$HOME/agave-$v"; done
 export PATH="$HOME/agave-4.5.0-rc.1/solana-release/bin:$HOME/agave-4.0.2/solana-release/bin:$PATH"
 
-# 2. Build: the prover and seats, the client, the program.
+# 2. Build: the notary's `pqtlsn`, sol-pqtlsn's `pqtlsn-sol`, and the programs (into sol/target/deploy, where
+#    `local up` finds them).
 cargo build --release -p pqtlsn-cli
-(cd sol && cargo build --release -p pqtlsn-sol-client --bins --example local_accounts)
-(cd sol/program && cargo-build-sbf --arch v3 -- --ignore-rust-version)
-P=$R/target/release/pqtlsn; S=$R/sol/target/release/pqtlsn-sol; LA=$R/sol/target/release/examples/local_accounts
+(cd sol && cargo build --release -p pqtlsn-sol-client --bin pqtlsn-sol)
+for d in program escrow feeds/program lockfile sentry consumer; do (cd sol/$d && cargo-build-sbf --arch v3 -- --ignore-rust-version); done
+export PATH="$PWD/target/release:$PWD/sol/target/release:$PATH"
 
-# 3. A validator with a DREGG-shaped mint and a funded token account for the payer.
-W=$(mktemp -d) && cd "$W"
-solana-keygen new --no-bip39-passphrase -so payer.json; solana-keygen new --no-bip39-passphrase -so program.json
-PAYER=$(solana-keygen pubkey payer.json); PROG=$(solana-keygen pubkey program.json)
-$LA --out accounts --owner "$PAYER" > accounts.flags
-TOK=$(awk '/token.json/{print $2}' accounts.flags)
-nohup solana-test-validator --ledger ledger --reset --quiet --rpc-port 18899 --faucet-port 19900 \
-  --bpf-program "$PROG" "$R/sol/target/deploy/pqtlsn_sol_program.so" $(cat accounts.flags) \
-  > validator.log 2>&1 & echo $! > validator.pid
-sleep 10
-RPC=http://127.0.0.1:18899; C=(--rpc $RPC --program $PROG --keypair payer.json)
-solana -u $RPC airdrop 100 "$PAYER"
+# 3. A validator with every program deployed, a payer with 100 SOL and 1,000,000 DREGG, a seat serving, and
+#    the profile "local" naming them all. PQTLSN_SOL_HOME keeps this run's profile and keys out of
+#    ~/.config/pqtlsn-sol.
+export PQTLSN_SOL_HOME=$(mktemp -d)
+pqtlsn-sol local up
 
-# 4. The seat: an ML-DSA-87 link key, a Jorts Everyday80 release key, and a Solana owner key that creates
-#    its seat account and is paid its fees (here the payer, whose DREGG account settlement pays into).
-mkdir -p seat/rel && openssl rand -hex 32 > seat/mldsa.seed && openssl rand -hex 32 > seat/jorts.seed
-#    The seat account names the link key: the prover below runs only with a far end that holds it.
-$S create-seat "${C[@]}" --pk "$($P notary-key --seed-file seat/jorts.seed --jorts)" \
-  --link-key "$($P notary-key --seed-file seat/mldsa.seed 2>/dev/null)" | tee seat.log
-SEAT=$(awk '/^seat /{print $2}' seat.log)
-cat > seat/daemon.json <<EOF
-{ "listen": "127.0.0.1:47910",
-  "identity": { "seed_file": "$W/seat/mldsa.seed", "jorts_seed_file": "$W/seat/jorts.seed" },
-  "engines": ["authenticated", "asymmetric"], "servers": ["api.kraken.com", "api.npmjs.org"], "roots": "mozilla",
-  "max_sessions": 2, "memory_budget_mb": 4000,
-  "chain": { "rpc": ["127.0.0.1:18899"], "commitment": "confirmed", "program": "$PROG",
-             "owner": "$PAYER", "min_seat_fee": 0, "release_dir": "$W/seat/rel",
-             "release_cmd": "$S release --rpc $RPC --program $PROG --keypair $W/payer.json --request \"\$PQTLSN_SOL_REQUEST\" --file \"\$PQTLSN_SOL_RELEASE\" >> $W/seat/release.log 2>&1" },
-  "log": "$W/seat/daemon.log" }
-EOF
-nohup $P notary-daemon --config seat/daemon.json > seat/stdout.log 2>&1 & echo $! > seat/daemon.pid
+# 4. Ask: create the request naming the seat, run the session with it as your own prover, commit, open,
+#    settle and close. It asks before it starts, because the whole response becomes public on-chain.
+pqtlsn-sol ask https://api.kraken.com/0/public/Time --pointer /result/unixtime --type number --keep
+pqtlsn-sol show <REQUEST>                     # the request ask printed: FULFILLED, settled, the answer and its date
+pqtlsn-sol verify <RECEIPT> --request <REQUEST> --body -   # the receipt ask kept: the notary's checks, then the chain's
+pqtlsn-sol request close <REQUEST>            # --keep settled but kept the account for the two commands above
 
-# 5. The request: the server's key as of now, the template digest of the exact GET, the value to extract.
-URL=https://api.kraken.com/0/public/Time
-SPKI=$($P probe api.kraken.com:443 | grep -o '"server_key_spki_sha256": *"[0-9a-f]*"' | head -1 | grep -o '[0-9a-f]\{64\}')
-TPL=$($P template --url $URL | grep -o '"template_digest": *"[0-9a-f]*"' | grep -o '[0-9a-f]\{64\}')
-$S create-request "${C[@]}" --token $TOK --seat $SEAT --name api.kraken.com --spki $SPKI --url $URL \
-  --pointer /result/unixtime --type number --self --template $TPL | tee create.log
-REQ=$(awk '/^request /{print $2}' create.log)
-
-# 6. The session, two-party with the seat. The prover commits, uploads and seals through the command
-#    given; the seat posts its own release.
-mkdir sess
-$P notarize-2pc --notary 127.0.0.1:47910 --group hybrid --suite chacha20 --url $URL \
-  --sol-request $REQ --sol-rpc 127.0.0.1:18899 --sol-confirmed --sol-program $PROG --sol-session $W/sess \
-  --sol-keypair $W/payer.json --sol-commit-cmd "$S commit --rpc $RPC --program $PROG --keypair $W/payer.json --request $REQ --session \"\$PQTLSN_SOL_SESSION\"" \
-  --out receipt.pqtlsn
-
-# 7. Open the response on-chain, read the answer, settle, close.
-$S open "${C[@]}" --request $REQ --session sess --wait-s 60
-$S show --rpc $RPC --program $PROG --request $REQ   # FULFILLED, value "<unix time>"
-$S settle "${C[@]}" --request $REQ --prover-token $TOK --requester-token $TOK --seat-token $TOK
-$S close-buffer "${C[@]}" --request $REQ   # the buffer's rent to the prover; close-request waits for it
-$S close-request "${C[@]}" --request $REQ --token $TOK
-$P verify receipt.pqtlsn                 # the same session as an off-chain receipt
-
-# 8. Stop what you started, by PID file.
-for f in seat/daemon.pid validator.pid; do kill "$(cat $f)"; done
+# 5. Stop what `local up` started (by its PID files).
+pqtlsn-sol local down
 ```
 
 A request that carries a credential (a bearer token as a private part of the template) runs the same way;
 [`sol/demo/credentialed`](../sol/demo/credentialed/README.md) runs one against a local API that refuses it
 without the token, then checks the token is in no transaction, account, ledger file, seat file or seat memory.
 
-Every `pqtlsn-sol` command prints the compute units, bytes and wall time of each transaction it lands.
+Every `pqtlsn-sol` command takes `--json` (one object on stdout, nothing else there) and exits non-zero on any
+failure. `local up` writes the profile; `pqtlsn-sol --help` and `pqtlsn-sol <group> --help` are the manual.
 
-The shell above works in bash and zsh; `C` is an array so that `"${C[@]}"` passes the common flags.
-
-`pqtlsn-sol commit` posts `Commit`, the `Write`s and `Seal` (the pad goes on-chain at `Seal`), reading `pad.bin`
-from the session directory. With `--range OFFSET:LEN` (and `--content-type`) instead of `--pointer`, a request
-asks for body bytes instead of a JSON value. For a POST, give `pqtlsn template` the same `--data` (and
-`--redact-body`) as the session; `notarize-2pc --prover-tail` sends the body after a client
-`KeyUpdate` (the seat's daemon must allow it: `"limits": {"prover_tail": true}`), and the request must be created
-with the same `--shape`.
+`ask` is the whole of a self request. Its single steps, for a script or for what it does not cover, are the
+`request` group (`pqtlsn-sol request --help`): create, claim, open, settle, close. The query is `--pointer` and
+`--type`, shaped by `--content-type`, `--max-body` and `--no-require-date`; a POST takes `--data`; a private
+header is `--header "Authorization: Bearer …" --redact-header Authorization` (a hole in the template on-chain, never
+seen by the seat).
 
 ### Measured on 2026-12-10, commit 81ccd9e
 
 On an Apple-silicon Mac against a local `solana-test-validator` 4.5.0-rc.1 (v1 transactions active), the program
-built by `cargo-build-sbf` 4.0.0. The recipe above was extracted from this file and run under bash as written,
-except that the toolchain, the clone and the Agave download were the machine's existing copies: exit 0, 74 s
+built by `cargo-build-sbf` 4.0.0. The recipe as this file had it then (the same transactions, driven by the
+commands that came before `pqtlsn-sol`'s groups) was extracted and run under bash as written, except that the toolchain, the clone and the Agave download were the machine's existing copies: exit 0, 74 s
 including an incremental build, FULFILLED, settled and closed, the receipt valid, everything stopped by its PID
 file. The on-chain crates (`sol/`, `pqtlsn-sol-wire`, `pqtlsn-sol-extract`, `pqtlsn-tls`) were byte-identical to
 81ccd9e; the prover and seat binary was built from the same tree, which also carried unlanded work in
@@ -153,7 +108,7 @@ transaction landed in 0.40 to 0.44 s at `confirmed` (`claim` at `finalized`, sam
 validator's rent (6,960 a byte with the 128-byte overhead), not mainnet's.
 
 **A pool request with a named prover** (api.kraken.com `/0/public/Time`, `/result/unixtime`; requester, prover
-and seat owner three separate keys; the seat a `notary-daemon` in its own process, authenticated engine):
+and seat owner three separate keys; the seat a daemon in its own process, authenticated engine):
 
 | step | who signs | CU | bytes | tx |
 |---|---|---|---|---|
@@ -216,34 +171,34 @@ feeds programs deployed beside these):
 | builders' wallet of these builds | `4zrxtw5c4oPLpuTQbLYjRCXFUudvFCNNjzR9LqVQvEwP` |
 | a demo seat you may use | `DKvRkbZz5sXGv9ofkndQGs6NyywznuBZnATbmzesA7NT` at `2.31.77.40:47910` (TCP) |
 
-The demo seat is a `notary-daemon` on one of our build machines. **There is no promise of uptime**: it may be
+The demo seat is a `pqtlsn-sol seat run` on one of our build machines. **There is no promise of uptime**: it may be
 stopped, moved or replaced by another seat at any time (each seat layout change gives it a new address), and it
 serves only `api.kraken.com`, `api.npmjs.org`, `crates.io`, `pq.cloudflareresearch.com` and `api.osv.dev`, at most
 two sessions at once, for a seat fee of 0. Whatever it sees is what any seat sees (DESIGN.md); the response of a
 request you make becomes public on-chain.
 
-A self request against it, as a stranger to this project would make it (measured on 2026-12-11 from a fresh clone of
-`main` at `161f293`, built as in step 2, with a fresh key holding 0.05 SOL and no DREGG: FULFILLED, settled and closed,
-74 s, three transactions of its own and 15,000 lamports in fees, plus 0.00077 SOL once for its token account):
+A self request against it, as a stranger to this project would make it:
 
 ```sh
-# Binaries built from main (step 2 above, which defines $P and $S). --cluster devnet fills the RPC endpoint and the
-# program id and checks the endpoint's genesis hash; pqtlsn prove sends its transactions through $S.
-export SOL_PQTLSN_DREGG_MINT=BZJ9BuNDntUS6Kg5pDkA9y2UDeuHyvMbw7YXsF9QMeBB      # without these two the client
-export SOL_PQTLSN_BUILDER=4zrxtw5c4oPLpuTQbLYjRCXFUudvFCNNjzR9LqVQvEwP          # uses mainnet's and is refused
-solana-keygen new --no-bip39-passphrase -o me.json; ME=$(solana-keygen pubkey me.json)
+# Binaries built from main (step 2 above). `init --cluster devnet` writes the profile "devnet": the endpoint,
+# its genesis hash (checked), the programs and the devnet test mint of the build, your keypair (made if the
+# file is absent), and its DREGG token account.
+export PQTLSN_SOL_HOME=$(mktemp -d)
+pqtlsn-sol init --cluster devnet --keypair me.json
 # Devnet SOL from https://faucet.solana.com (api.devnet.solana.com answers requestAirdrop with HTTP 410).
-spl-token -ud --program-2022 --fee-payer me.json create-account BZJ9BuNDntUS6Kg5pDkA9y2UDeuHyvMbw7YXsF9QMeBB --owner $ME
-TOK=$(spl-token -ud --program-2022 address --token BZJ9BuNDntUS6Kg5pDkA9y2UDeuHyvMbw7YXsF9QMeBB --owner $ME --verbose | awk '/Associated token address/{print $NF}')
-$P prove --cluster devnet --keypair me.json --sol-client $S --url https://api.kraken.com/0/public/Time \
-  --pointer /result/unixtime --type number --seat DKvRkbZz5sXGv9ofkndQGs6NyywznuBZnATbmzesA7NT \
-  --seat-tcp 2.31.77.40:47910 --token $TOK --seat-fee 0 --response-is-public
+# The demo seat goes into the profile: its account and where it listens.
+cat >> "$PQTLSN_SOL_HOME/profiles.toml" <<'END'
+[devnet.seats.demo]
+account = "DKvRkbZz5sXGv9ofkndQGs6NyywznuBZnATbmzesA7NT"
+tcp = "2.31.77.40:47910"
+END
+pqtlsn-sol ask https://api.kraken.com/0/public/Time --pointer /result/unixtime --type number --seat demo --seat-fee 0
 ```
 
-With `--seat-fee 0` the escrow is 0 and an empty token account is enough; the test mint has no mint authority, so
+A seat fee of 0 escrows nothing and an empty token account is enough; the test mint has no mint authority, so
 test DREGG comes only from someone who holds it. To run your own seat or prover on devnet instead, follow
-[`RUNNING_A_SEAT.md`](RUNNING_A_SEAT.md) and [`RUNNING_A_PROVER.md`](RUNNING_A_PROVER.md) with the RPC and the two
-variables above; `sol/DEVNET.md` lists the configurations of the seats and the prover that ran there.
+[`RUNNING_A_SEAT.md`](RUNNING_A_SEAT.md) and [`RUNNING_A_PROVER.md`](RUNNING_A_PROVER.md) with the profile
+`init --cluster devnet` wrote; `sol/DEVNET.md` lists the configurations of the seats and the prover that ran there.
 
 ## The four ideas
 
@@ -255,13 +210,13 @@ four seats) run the TLS client jointly; the result is a receipt signed with ML-D
 this server sent this response to this request.
 
 ```sh
-pqtlsn notarize-2pc --url https://api.kraken.com/0/public/Time --disclose-response --out r.pqtlsn   # notary in-process
-pqtlsn verify r.pqtlsn                    # prints what it attests and the notary key digests to pin
-pqtlsn notary-serve --listen 0.0.0.0:47900               # a notary in its own process (or notary-daemon --config)
-pqtlsn notarize-2pc --url ... --notary host:47900 --header "x-api-key: $KEY" --redact-header x-api-key
+pqtlsn notarize https://api.kraken.com/0/public/Time --disclose -o r.pqtlsn   # notary in this process (a demonstration)
+pqtlsn verify r.pqtlsn --body -              # prints what it attests and the notary key digests to pin
+pqtlsn notary serve --ephemeral --listen 0.0.0.0:47900   # a notary in its own process (or `notary serve --config`)
+pqtlsn notarize <URL> --notary host:47900 --header "x-api-key: $KEY" --redact-header x-api-key
 ```
 
-A redacted header is never seen by the notary. Without `--disclose-response` the receipt attests ciphertext and
+A redacted header is never seen by the notary. Without `--disclose` the receipt attests ciphertext and
 the prover decides later whether to reveal the secret. **Missing:** a library API documented for embedding (use
 `pqtlsn_mpc::notarize` and `pqtlsn_mpc::receipt` from the source), a public notary to point at, and a stability
 promise for the receipt format beyond its version tag. **First step:** notarize the endpoint you care about with
@@ -275,11 +230,10 @@ the template's bytes, the query, the seat, a maximum age and the fee terms; `Ask
 pool request by CPI; `Use` reads the answer straight from the request account (owner, address, state, server,
 template, query, policy (joint), seat, requester, type, freshness by the server's `Date`, and an answer no newer than
 the last one used is refused). An escrow replaces `Use` with "check the answer, then move the funds".
-**Missing:** the consumer asks in pool mode, so someone must run a prover for it: `pqtlsn
-prover-daemon` watches for open pool requests, claims what its configuration serves and answers it
-([`RUNNING_A_PROVER.md`](RUNNING_A_PROVER.md)); by hand a prover is `pqtlsn-sol claim` followed by `pqtlsn prove
---request`. `pqtlsn template --url URL --out FILE` writes the encoded template that
-`consumer-init --template-file` and a pool `create-request --template-file` take, and prints its digest. **First step:** copy `sol/consumer`, change `Use` into your release
+**Missing:** the consumer asks in pool mode, so someone must run a prover for it: `pqtlsn-sol
+prover run` watches for open pool requests, claims what its configuration serves and answers it
+([`RUNNING_A_PROVER.md`](RUNNING_A_PROVER.md)); `prover run --rounds 1` answers one round by hand. `pqtlsn template <URL> -o FILE` writes the encoded template that
+`pqtlsn-sol consumer init` and a pool `pqtlsn-sol request create` take, and prints its digest. **First step:** copy `sol/consumer`, change `Use` into your release
 condition, and test it in LiteSVM the way `sol/client/tests/e2e.rs` tests the consumer, with a canned session from
 `sol/client/src/canned.rs`; no MPC is needed until the live run. Decide what your escrow does on NO_ANSWER and on
 expiry: the request returns every amount, and your program should too.
@@ -287,15 +241,15 @@ expiry: the request returns every amount, and your program should too.
 ### Payouts on public data
 
 **Exists:** mode B. A request offers a prover fee; any prover may claim it (a claim posts nothing), or only the
-prover it names (`create-request --prover ADDR`); the prover fee is paid when the server's answer is opened
+prover it names (`pqtlsn-sol request create --prover NAME|ADDR`); the prover fee is paid when the server's answer is opened
 (FULFILLED or UNANSWERED), and a lapsed claim reopens the request. A pool request is joint. The template is on-chain,
 so a prover knows what to fetch. Only a dated status 200 whose value is absent, `null` or of another type is a
-usable negative (`account::negative`). Prover automation is `pqtlsn prover-daemon` (watching for OPEN requests,
+usable negative (`account::negative`). Prover automation is `pqtlsn-sol prover run` (watching for OPEN requests,
 deciding which to take, claiming, running the session, uploading, settling). **Missing:** a measured picture of what a prover spends per request against what it is offered, and aggregation
 over several provers. Recurring readings of one question, combined across seats, are the feeds layer (`sol/feeds`,
 [`FEEDS.md`](FEEDS.md)), refreshed by `pqtlsn-sol feeds keep`. **First
-step:** run one pool request by hand end to end (the recipe above with `--template-file` instead of `--self`,
-`claim` before the session) and record each party's transactions and SOL; that is
+step:** run one pool request end to end (`pqtlsn-sol request create --pool --prover-fee N`, then
+`pqtlsn-sol prover run --rounds 1` with the prover's key, `--keypair`) and record each party's transactions and SOL; that is
 the cost model a payout scheme has to beat.
 
 ### An explorer for requests, seats and fees

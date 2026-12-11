@@ -2,7 +2,7 @@
 //! `solana-test-validator --account`): a mint of the mainnet mint's shape (6 decimals, no mint or
 //! freeze authority, metadata-pointer and token-metadata extensions) and plain token accounts.
 
-use solana_address::Address;
+use pqtlsn_sol_seat::soltx::Address;
 
 pub const DECIMALS: u8 = 6;
 pub const ACCOUNT_LEN: usize = 165;

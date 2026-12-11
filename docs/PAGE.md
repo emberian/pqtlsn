@@ -35,8 +35,8 @@ visitor on to `sol/explorer/` (`seat/moved.html`, `seat/moved.js`), and the seat
 | `worker.js` | the seat's Web Worker: supplies the wasm's imports | `page.js`, against the manifest |
 | `pqtlsn_seat.wasm` | the seat (`seat/wasm`: the notary of `pqtlsn-mpc`) | `page.js`, against the manifest; its hash is shown on the page |
 | `wt.js` | WebTransport to a prover from its 86- or 98-byte registration (address, ticket, the current and next certificate hashes) | `page.js`, against the manifest |
-| `wss.js` | the `wss://` fallback for a network that blocks UDP (`?wss=<port>`, `prove --seat-wss`): the registration's address and ticket | `page.js`, against the manifest |
-| `relay.js` | with `#direct=` naming a relay and `&relay=` the session id and ticket of the prover behind it: the relay hello, after which the relay splices the stream to that prover (`prove --seat-relay`, docs/RUNNING_A_PROVER.md "The relay") | `page.js`, against the manifest |
+| `wss.js` | the `wss://` fallback for a network that blocks UDP (`?wss=<port>`, `notarize --notary-wss`): the registration's address and ticket | `page.js`, against the manifest |
+| `relay.js` | with `#direct=` naming a relay and `&relay=` the session id and ticket of the prover behind it: the relay hello, after which the relay splices the stream to that prover (`notarize --notary-relay`, docs/RUNNING_A_PROVER.md "The relay") | `page.js`, against the manifest |
 | `chain.js`, `solana.js` | the chain-ordered session: seat account, RPC reads, transactions, wallet | `page.js`, against the manifest |
 | `sol/watchtower/index.html`, `sol/escrow/index.html` | the demo pages ([below](#the-demo-pages-the-watchtower-and-the-escrow)); each pins every module it loads (`sol/lib/`, the explorer's, `solana.js`) in an import map with `sha384` integrity, the import map itself by hash in its Content-Security-Policy, its entry script by `integrity`, and the layouts' SHA-256 in its manifest | you, as `sol/index.html`; the browser refuses a module whose hash differs |
 | `SHA256SUMS` | the SHA-256 of every file served but itself, paths relative to the site's root (`index.html`, `sol/…`) | |
@@ -73,7 +73,7 @@ transactions per prompt); the one local key is the attestation account's own, ma
 once, never stored.
 
 **On devnet** the pages use services this project runs (`sol/apps/lib/chain.js`, `SERVICES`, and
-`sol/DEVNET.md`): the bb2 seat, the pool prover daemon, the keeper (`keep-wanted` and `watch` for every
+`sol/DEVNET.md`): the bb2 seat, the pool prover daemon, the keeper (`pqtlsn-sol lockfile keep` and `lockfile watch` for every
 attestation that accepts the bb2 seat, any bounty), and a drip of test DREGG (`sol/apps/drip.mjs`; the escrow page offers it once its address is
 in `SERVICES`). They run
 on one machine of the project's author, so on devnet a reading is exactly as trustworthy as that machine;
@@ -144,7 +144,7 @@ Chromium as `?chain=1&signer=throwaway&engine=asymmetric&server=api.kraken.com`,
   (`iv6WjNN4…`, funded 0.05 SOL from the devnet deployer: devnet refuses the RPC airdrop) created its
   seat `CWgukS5eAUzES9xTXVHxiyS7sgqmVwPyiiih1zPC1m2E`
   ([CreateSeat](https://explorer.solana.com/tx/4RJ59YrXdU9Bgu8b6gbBuYFzXu7MHAgocHdWE9YRAoSE8SaKpznPeSbiMQD8MJn1YSoxoZNvFsSJmtETYT7J9LQQ?cluster=devnet), 14,798 CU);
-- a native prover (`pqtlsn notarize-2pc --notary-direct`, asymmetric engine, api.kraken.com
+- a native prover (`pqtlsn notarize-2pc --notary-direct` as the CLI was then, asymmetric engine, api.kraken.com
   `/0/public/Time`) served request `2483k7HjTfBgHHZ3hACofczWdw5qXPw27CcHzaz9Fx7i` with the tab over
   WebRTC Direct; the tab sent its own
   [Release](https://explorer.solana.com/tx/2CZXVfD58j1DAMUFTN1tpgspVb2MYJFkVfsJH99b3bwPwqogJqPJLv8KLDsp6hkmG7UMjV3UG6iMXQVLMvLET6QR?cluster=devnet)
@@ -184,7 +184,7 @@ The page opens a chain-ordered session on devnet unless the address names a rela
 
 - **A relayed session** (`?engine=asymmetric#direct=<registration hex>`, or `?link=<ws url>` for a
   bridge on your machine): the tab dials the prover
-  (`pqtlsn notarize-2pc --notary-direct <ip:port>` prints the registration) and serves one
+  (`pqtlsn notarize <URL> --notary-webtransport <ip:port>` prints the registration) and serves one
   session; the prover's receipt names the tab's ML-DSA-87 key, which the page shows
   (`pqtlsn verify <receipt> --pin <it>`).
 - **A chain-ordered session** (the default, or `?chain=1`): a cluster (devnet by default, a

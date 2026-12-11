@@ -38,8 +38,9 @@ pub struct Commitment<'a> {
     pub request: Address,
     /// The request's seat ([`rq::SEAT`]).
     pub seat: Address,
-    /// The 355 bytes of the session's statement (kind 2).
-    pub statement: &'a [u8; STATEMENT_LEN],
+    /// The bytes of the session's statement: the 355 of a kind-2 statement, the one kind the
+    /// program commits (another is refused there, not here).
+    pub statement: &'a [u8],
     /// The response records as the wire carried them, concatenated.
     pub records: &'a [u8],
     pub pad: [u8; 32],
@@ -88,8 +89,8 @@ impl Commitment<'_> {
     /// `Commit`: `[submitter s, request w, seat, buffer w]`, the statement and the buffer's length.
     #[must_use]
     pub fn commit(&self) -> Instruction {
-        let mut d = vec![0u8; ix::COMMIT_LEN];
-        let n = ix::commit(&mut d, self.statement, self.records.len() as u32).expect("COMMIT_LEN bytes");
+        let mut d = vec![0u8; 1 + self.statement.len() + 4];
+        let n = ix::commit(&mut d, self.statement, self.records.len() as u32).expect("sized for the statement");
         d.truncate(n);
         let a = vec![
             AccountMeta::readonly_signer(self.submitter),

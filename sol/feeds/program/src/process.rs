@@ -1,7 +1,7 @@
 //! The instructions (`docs/FEEDS.md` §2). Layouts and the shared rules are in
 //! `pqtlsn_feeds_read`.
 
-use crate::chain::{self, SolKeccak, SolPda, BASE_PROGRAM};
+use crate::chain::{self, SolKeccak, SolPda};
 use pinocchio::sysvars::{rent::Rent, Sysvar};
 use pinocchio::Resize;
 use pinocchio::{
@@ -18,6 +18,9 @@ use pqtlsn_sol_token as dregg;
 use pqtlsn_sol_wire::account::{request as rq, seat as st};
 use pqtlsn_sol_wire::jorts;
 use pqtlsn_wire::digest;
+
+/// The sol-pqtlsn deployment whose seats and requests this program reads.
+const BASE: Address = Address::new_from_array(pqtlsn_sol_wire::deployment::BASE_PROGRAM);
 
 fn e(code: u32) -> ProgramError {
     ProgramError::Custom(code)
@@ -92,7 +95,7 @@ fn signer(a: &AccountView) -> ProgramResult {
 
 /// A live seat of the base program (R7).
 fn check_seat(s: &AccountView) -> ProgramResult {
-    if !s.owned_by(&BASE_PROGRAM) || s.data_len() != st::LEN || s.try_borrow()?[..8] != st::MAGIC {
+    if !s.owned_by(&BASE) || s.data_len() != st::LEN || s.try_borrow()?[..8] != st::MAGIC {
         return Err(e(err::not_reading(7)));
     }
     Ok(())
@@ -224,7 +227,7 @@ fn create_topic(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult 
         return Err(BAD);
     }
     // 6-7: at the PDA of its terms, and new.
-    let topic_id = tp::id(&SolKeccak, BASE_PROGRAM.as_array(), &t).ok_or(BAD)?;
+    let topic_id = tp::id(&SolKeccak, BASE.as_array(), &t).ok_or(BAD)?;
     let bump = create_pda(id, payer, topic, &[tp::SEED, &topic_id], tp::HEAD + c.template.len(), id)?;
     let mut x = topic.try_borrow_mut()?;
     x[..8].copy_from_slice(&tp::MAGIC);
@@ -234,7 +237,7 @@ fn create_topic(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult 
     wr(&mut x, tp::MAX_SKEW, &t.max_skew_s.to_le_bytes())?;
     wr(&mut x, tp::QUERY_LEN, &(QUERY_SIZE as u16).to_le_bytes())?;
     wr(&mut x, tp::TEMPLATE_LEN, &(c.template.len() as u16).to_le_bytes())?;
-    wr(&mut x, tp::BASE_PROGRAM, BASE_PROGRAM.as_ref())?;
+    wr(&mut x, tp::BASE_PROGRAM, BASE.as_ref())?;
     wr(&mut x, tp::TEMPLATE_DIGEST, &t.template_digest)?;
     wr(&mut x, tp::TOPIC_ID, &topic_id)?;
     wr(&mut x, tp::PAYER, payer.address().as_ref())?;
@@ -283,7 +286,7 @@ fn read(t: &TopicCopy, request: &AccountView, seat: &AccountView, now: i64) -> R
     let (rd, sd) = (request.try_borrow()?, seat.try_borrow()?);
     let r = pqtlsn_feeds_read::reading(
         &SolKeccak,
-        BASE_PROGRAM.as_array(),
+        BASE.as_array(),
         &t.terms(),
         View { address: request.address().as_array(), owner: ro.as_array(), data: &rd },
         View { address: seat.address().as_array(), owner: so.as_array(), data: &sd },
@@ -864,10 +867,10 @@ fn close_tally(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
 // Idea K.
 
 fn post_signed(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
-    if a.len() < 6 || a.len() > 5 + MAX_SEATS {
+    if a.len() < 7 || !(a.len() - 5).is_multiple_of(2) || (a.len() - 5) / 2 > MAX_SEATS {
         return Err(ProgramError::NotEnoughAccountKeys);
     }
-    let (fixed, latests) = a.split_at_mut(5);
+    let (fixed, pairs) = a.split_at_mut(5);
     let [payer, key_topic, source_key, signed, _system] = fixed else { return Err(ProgramError::NotEnoughAccountKeys) };
     let p = ix::PostSigned::parse(d).ok_or(BAD)?;
     // 1: a key topic.
@@ -887,7 +890,9 @@ fn post_signed(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     let root = k::root_of(&SolKeccak, p.key_index, &p.pubkey, &p.path).ok_or(BAD)?;
     let mut seats = [[0u8; 32]; MAX_SEATS];
     let mut spki = [0u8; 32];
-    for (i, l) in latests.iter().enumerate() {
+    let mut genesis = [0u8; 32];
+    for (i, pair) in pairs.chunks_exact(2).enumerate() {
+        let [l, seat_account] = pair else { return Err(ProgramError::NotEnoughAccountKeys) };
         owned(l, id, &la::MAGIC, la::LEN, false)?;
         let x = l.try_borrow()?;
         let seat: [u8; 32] = arr(&x, la::SEAT)?;
@@ -905,13 +910,23 @@ fn post_signed(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
             return Err(e(err::KEY));
         }
         let s: [u8; 32] = arr(&x, la::SPKI)?;
+        // The cluster the message names is the one the Latest's seat declared: a seat already
+        // vouches for the root, and its address commits to its genesis.
+        if seat_account.address().as_array() != &seat {
+            return Err(e(err::BAD_ADDRESS));
+        }
+        check_seat(seat_account)?;
+        let g: [u8; 32] = arr(&seat_account.try_borrow()?, st::GENESIS)?;
         if i == 0 {
-            spki = s;
+            (spki, genesis) = (s, g);
         } else if s != spki || seats[..i].contains(&seat) {
             return Err(e(err::KEY));
+        } else if g != genesis {
+            return Err(e(err::GENESIS));
         }
         seats[i] = seat;
     }
+    let n_seats = pairs.len() / 2;
     // 4: the source's time.
     if i128::from(p.timestamp) > i128::from(now) + i128::from(pqtlsn_feeds_read::FUTURE_S)
         || i128::from(now) - i128::from(p.timestamp) > i128::from(max_skew)
@@ -919,7 +934,7 @@ fn post_signed(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
         return Err(e(err::TOO_EARLY));
     }
     // 3: the signature, with a leaf never used on-chain under this root.
-    let msg = k::message(&SolKeccak, &chain::GENESIS, id.as_array(), &kt, &p.label, p.timestamp, p.value);
+    let msg = k::message(&SolKeccak, &genesis, id.as_array(), &kt, &p.label, p.timestamp, p.value);
     let leaf = jorts::verify(&SolKeccak, &p.pubkey, &msg, p.signature).ok_or(e(err::SIGNATURE))? as usize;
     let bit = usize::from(p.key_index) * jorts::LEAVES + leaf;
     if source_key.owned_by(&pinocchio_system::ID) && source_key.data_len() == 0 {
@@ -963,7 +978,7 @@ fn post_signed(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     }
     let mut x = signed.try_borrow_mut()?;
     x[sg::VALUE_LEN] = p.value.len() as u8;
-    x[sg::N_SEATS] = latests.len() as u8;
+    x[sg::N_SEATS] = n_seats as u8;
     x[sg::KEY_INDEX] = p.key_index;
     wr(&mut x, sg::ROOT, &root)?;
     wr(&mut x, sg::PUBKEY, &p.pubkey)?;
@@ -975,7 +990,7 @@ fn post_signed(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     v[..p.value.len()].copy_from_slice(p.value);
     wr(&mut x, sg::VALUE, &v)?;
     let mut s = [0u8; 32 * MAX_SEATS];
-    for (i, seat) in seats[..latests.len()].iter().enumerate() {
+    for (i, seat) in seats[..n_seats].iter().enumerate() {
         s[32 * i..32 * i + 32].copy_from_slice(seat);
     }
     wr(&mut x, sg::SEATS, &s)

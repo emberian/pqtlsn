@@ -1,6 +1,6 @@
 #!/bin/sh
 # PID 1 of the seat image. It brings up the network, gives the seat a tmpfs for its keys' journal and
-# runs the daemon. It never starts a login or a shell on any console; when the daemon exits, the VM
+# runs the seat (`pqtlsn-sol seat run attested`, the image's one profiles file). It never starts a login or a shell on any console; when the daemon exits, the VM
 # powers off (a seat that restarts is a new key, so there is nothing to resume).
 bb=/bin/busybox
 export PATH=/usr/bin:/bin
@@ -18,7 +18,7 @@ for m in $($bb cat /lib/modules/load-order); do
 done
 $bb mount -t configfs configfs /sys/kernel/config 2>/dev/null || true
 
-# The seat's keys' journal and releases: guest memory only.
+# The seat's release key's journal: guest memory only.
 $bb mount -t tmpfs -o mode=0700,size=256m seat /var/lib/pqtlsn-seat
 $bb mount -t tmpfs -o mode=1777,size=64m tmp /tmp
 
@@ -42,8 +42,8 @@ for p in 4 9 11 12 13; do
   [ -r "$f" ] && say "tpm pcr-sha384 $p $($bb cat "$f")"
 done
 
-say "starting notary-daemon"
-/usr/bin/pqtlsn notary-daemon --config /etc/pqtlsn-seat.json
-say "notary-daemon exited with status $?; powering off"
+say "starting the seat"
+/usr/bin/pqtlsn-sol --profiles /etc/pqtlsn-sol/profiles.toml seat run attested
+say "the seat exited with status $?; powering off"
 $bb sync
 $bb poweroff -f

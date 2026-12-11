@@ -2,11 +2,10 @@
 //! history, the bounty and its notice, the Tally, idea K's `PostSigned`, and the closes.
 //!
 //! The program is built for these tests against the base program id `[0x9d; 32]` (the id the base
-//! program's own LiteSVM tests load it at) and the genesis `[7; 32]`:
+//! program's own LiteSVM tests load it at); the seats here declare the genesis `[7; 32]`:
 //!
 //! ```sh
-//! cd sol/feeds/program && PQTLSN_FEEDS_BASE_PROGRAM=BcGQUH7bqpdZuDGgUuDFgSAmKw2bjynjj4e29g34JJdz \
-//!   PQTLSN_FEEDS_GENESIS=US517G5965aydkZ46HS38QLi7UQiSojurfbQfKCELFx \
+//! cd sol/feeds/program && SOL_PQTLSN_BASE_PROGRAM=BcGQUH7bqpdZuDGgUuDFgSAmKw2bjynjj4e29g34JJdz \
 //!   cargo-build-sbf --arch v3 --sbf-out-dir ../../target/deploy/litesvm -- --ignore-rust-version
 //! ```
 //!
@@ -14,6 +13,9 @@
 //! byte as the base lays them out (`pqtlsn_sol_wire::account`), owned by the base program id: the
 //! feeds program only reads them. `e2e.rs` records a request the base program itself fulfilled.
 
+mod common;
+
+use common::*;
 use litesvm::LiteSVM;
 use pqtlsn_crypto::hex;
 use pqtlsn_crypto::keccak::Keccak256;
@@ -21,22 +23,17 @@ use pqtlsn_feeds_read::ix::err;
 use pqtlsn_feeds_read::layout::{latest as la, signed as sg, source_key as sk, sponsorship as sp, tally as ta, topic as tp};
 use pqtlsn_feeds_read::{bounty, k};
 use pqtlsn_sol_client::feeds::{FeedsIx, Topic};
-use pqtlsn_sol_client::{dregg_mint, token, token_2022};
+use pqtlsn_sol_client::{token, DREGG_MINT_MAINNET, TOKEN_2022};
 use pqtlsn_sol_extract::{Query, Seg, TYPE_NUMBER, TYPE_STRING};
 use pqtlsn_sol_seat::jorts::JortsKey;
+use pqtlsn_sol_seat::soltx;
 use pqtlsn_sol_wire::account::{request as rq, seat as st};
 use pqtlsn_wire::digest;
-use solana_account::Account;
-use solana_address::Address;
-use solana_compute_budget_interface::ComputeBudgetInstruction;
-use solana_instruction::Instruction;
 use solana_keypair::Keypair;
-use solana_signer::Signer;
-use solana_transaction::Transaction;
 use std::path::PathBuf;
 
-const BASE: Address = Address::new_from_array([0x9d; 32]);
-const FEEDS: Address = Address::new_from_array([0xfe; 32]);
+const BASE: Address = [0x9d; 32];
+const FEEDS: Address = [0xfe; 32];
 const GENESIS: [u8; 32] = [7; 32];
 const NAME: &[u8] = b"api.example.com";
 const SPKI: [u8; 32] = [0x5a; 32];
@@ -130,7 +127,7 @@ impl Req {
 }
 
 struct World {
-    svm: LiteSVM,
+    svm: Svm,
     f: FeedsIx,
     payer: Keypair,
     nonce: u64,
@@ -143,17 +140,13 @@ fn custom(e: &str) -> Option<u32> {
 
 impl World {
     fn new() -> Self {
-        let mut svm = LiteSVM::new();
+        let mut svm = Svm(LiteSVM::new());
         svm.add_program_from_file(FEEDS, so_path()).expect("build the feeds program for LiteSVM: see this file's header");
-        let mint = dregg_mint();
-        svm.set_account(
-            mint,
-            Account { lamports: 10_000_000, data: token::mint(&mint, 10_000_000_000), owner: token_2022(), executable: false, rent_epoch: 0 },
-        )
-        .unwrap();
+        let mint = DREGG_MINT_MAINNET;
+        svm.set_account(mint, account(&TOKEN_2022, 10_000_000, token::mint(&mint, 10_000_000_000))).unwrap();
         let payer = Keypair::new();
         svm.airdrop(&payer.pubkey(), 100_000_000_000).unwrap();
-        let mut w = World { svm, f: FeedsIx { program: FEEDS, base: BASE }, payer, nonce: 0 };
+        let mut w = World { svm, f: FeedsIx { program: FEEDS, base: BASE, mint }, payer, nonce: 0 };
         w.set_clock(1_000, START);
         w
     }
@@ -176,18 +169,14 @@ impl World {
 
     fn send(&mut self, ixs: &[Instruction], extra: &[&Keypair]) -> Result<u64, String> {
         self.svm.expire_blockhash();
-        let payer = self.payer.insecure_clone();
-        let mut signers = vec![&payer];
-        signers.extend_from_slice(extra);
-        let mut all = vec![ComputeBudgetInstruction::set_compute_unit_limit(1_400_000)];
+        let mut all = vec![soltx::compute_budget(1_400_000, 0)[0].clone()];
         all.extend_from_slice(ixs);
-        let tx = Transaction::new_signed_with_payer(&all, Some(&payer.pubkey()), &signers, self.svm.latest_blockhash());
+        let tx = legacy_tx(&all, &self.payer, extra, self.svm.latest_blockhash());
         self.svm.send_transaction(tx).map(|m| m.compute_units_consumed).map_err(|e| format!("{:?} {}", e.err, e.meta.logs.join("\n")))
     }
     fn send_v1(&mut self, ixs: &[Instruction]) -> Result<u64, String> {
         self.svm.expire_blockhash();
-        let payer = self.payer.insecure_clone();
-        let tx = pqtlsn_sol_client::v1_transaction(ixs, &[&payer], self.svm.latest_blockhash())?;
+        let tx = v1_tx(ixs, &[&self.payer], self.svm.latest_blockhash())?;
         self.svm.send_transaction(tx).map(|m| m.compute_units_consumed).map_err(|e| format!("{:?} {}", e.err, e.meta.logs.join("\n")))
     }
     /// The custom error code `ixs` fail with.
@@ -211,29 +200,19 @@ impl World {
         }
     }
     fn token(&mut self, owner: &Address, amount: u64) -> Address {
-        let a = Address::new_unique();
-        self.svm
-            .set_account(
-                a,
-                Account {
-                    lamports: 10_000_000,
-                    data: token::account(&dregg_mint(), owner, amount),
-                    owner: token_2022(),
-                    executable: false,
-                    rent_epoch: 0,
-                },
-            )
-            .unwrap();
+        let a = unique();
+        self.svm.set_account(a, account(&TOKEN_2022, 10_000_000, token::account(&DREGG_MINT_MAINNET, owner, amount))).unwrap();
         a
     }
 
-    /// A live seat of the base program, owned by a fresh key.
+    /// A live seat of the base program, owned by a fresh key, declaring [`GENESIS`].
     fn seat(&mut self) -> Address {
-        let a = Address::new_unique();
+        let a = unique();
         let mut d = vec![0u8; st::LEN];
         d[..8].copy_from_slice(&st::MAGIC);
-        d[st::OWNER..st::OWNER + 32].copy_from_slice(Address::new_unique().as_ref());
-        self.svm.set_account(a, Account { lamports: 10_000_000, data: d, owner: BASE, executable: false, rent_epoch: 0 }).unwrap();
+        d[st::OWNER..st::OWNER + 32].copy_from_slice(&unique());
+        d[st::GENESIS..st::GENESIS + 32].copy_from_slice(&GENESIS);
+        self.svm.set_account(a, account(&BASE, 10_000_000, d)).unwrap();
         a
     }
 
@@ -258,8 +237,8 @@ impl World {
     }
     fn put(&mut self, r: &Req) -> Address {
         self.nonce += 1;
-        let a = Address::new_unique();
-        self.svm.set_account(a, Account { lamports: 10_000_000, data: r.bytes(), owner: r.owner, executable: false, rent_epoch: 0 }).unwrap();
+        let a = unique();
+        self.svm.set_account(a, account(&r.owner, 10_000_000, r.bytes())).unwrap();
         a
     }
 
@@ -303,7 +282,7 @@ fn feeds_a_topic_is_created_once_at_its_terms_and_shows_its_question() {
     assert_eq!(d.len(), tp::HEAD + t.template.len());
     assert_eq!(Topic::from_account(&d).unwrap(), t);
     assert_eq!(d[tp::TOPIC_ID..tp::TOPIC_ID + 32], w.f.topic_id(&t));
-    assert_eq!(d[tp::BASE_PROGRAM..tp::BASE_PROGRAM + 32], BASE.to_bytes());
+    assert_eq!(d[tp::BASE_PROGRAM..tp::BASE_PROGRAM + 32], BASE);
     // The same question again meets the account; another skew is another topic.
     let ix = w.f.create_topic(w.payer.pubkey(), &t);
     assert_eq!(w.refused(&[ix], &[]), err::IN_USE, "the same question meets its account");
@@ -330,7 +309,7 @@ fn feeds_record_takes_a_reading_and_refuses_each_check_alone() {
     let mut w = World::new();
     let topic = w.create_topic(&price_topic());
     let seat = w.seat();
-    let keeper = Address::new_unique();
+    let keeper = unique();
     let (_, now) = w.now();
     let good = w.req(seat, keeper, now - 10, b"0.0421");
     let nr = err::not_reading;
@@ -340,7 +319,7 @@ fn feeds_record_takes_a_reading_and_refuses_each_check_alone() {
         f(&mut r);
         cases.push((label, r, code));
     };
-    c("another program", &|r| r.owner = Address::new_unique(), nr(1));
+    c("another program", &|r| r.owner = unique(), nr(1));
     c("a request magic no build knows", &|r| r.magic = *b"PQSLREQ8", nr(1));
     c("unanswered", &|r| r.state = rq::UNANSWERED, nr(2));
     c("released, not opened", &|r| r.state = rq::RELEASED, nr(2));
@@ -354,13 +333,13 @@ fn feeds_record_takes_a_reading_and_refuses_each_check_alone() {
     c("more than FUTURE_S ahead", &|r| r.date = (START + 61) as u64, nr(10));
     for (label, r, code) in cases {
         let req = w.put(&r);
-        let ix = w.f.record(w.payer.pubkey(), topic, req, seat, Address::new_unique(), &[]);
+        let ix = w.f.record(w.payer.pubkey(), topic, req, seat, unique(), &[]);
         assert_eq!(w.refused(&[ix], &[]), code, "{label}");
     }
     // R6: a request of another seat, passed with this seat.
     let other = w.seat();
     let req = w.put(&w.req(other, keeper, now - 10, b"1"));
-    let ix = w.f.record(w.payer.pubkey(), topic, req, seat, Address::new_unique(), &[]);
+    let ix = w.f.record(w.payer.pubkey(), topic, req, seat, unique(), &[]);
     assert_eq!(w.refused(&[ix], &[]), nr(6), "another seat's request");
     // R7: a closed seat (its tombstone), a seat of another program.
     let tomb = w.seat();
@@ -368,30 +347,30 @@ fn feeds_record_takes_a_reading_and_refuses_each_check_alone() {
     acct.data = [&st::CLOSED_MAGIC[..], &[0; 32]].concat();
     w.svm.set_account(tomb, acct).unwrap();
     let req = w.put(&w.req(tomb, keeper, now - 10, b"1"));
-    let ix = w.f.record(w.payer.pubkey(), topic, req, tomb, Address::new_unique(), &[]);
+    let ix = w.f.record(w.payer.pubkey(), topic, req, tomb, unique(), &[]);
     assert_eq!(w.refused(&[ix], &[]), nr(7), "a closed seat");
-    let fake = Address::new_unique();
+    let fake = unique();
     let mut d = vec![0u8; st::LEN];
     d[..8].copy_from_slice(&st::MAGIC);
-    w.svm.set_account(fake, Account { lamports: 10_000_000, data: d, owner: Address::new_unique(), executable: false, rent_epoch: 0 }).unwrap();
+    w.svm.set_account(fake, account(&unique(), 10_000_000, d)).unwrap();
     let req = w.put(&w.req(fake, keeper, now - 10, b"1"));
-    let ix = w.f.record(w.payer.pubkey(), topic, req, fake, Address::new_unique(), &[]);
+    let ix = w.f.record(w.payer.pubkey(), topic, req, fake, unique(), &[]);
     assert_eq!(w.refused(&[ix], &[]), nr(7), "a seat of another program");
 
     // The good one, then the same Date and an older one.
-    w.record(topic, &good, Address::new_unique(), &[]).unwrap();
+    w.record(topic, &good, unique(), &[]).unwrap();
     let latest = w.f.latest(&topic, &seat);
     let l = w.data(&latest);
     assert_eq!(l.len(), la::LEN);
     assert_eq!(&l[la::VALUE..la::VALUE + 6], b"0.0421");
     assert_eq!((l[la::KIND], l[la::VALUE_LEN]), (TYPE_NUMBER, 6));
     assert_eq!(w.u64_at(&latest, la::DATE), (now - 10) as u64);
-    assert_eq!(l[la::KEEPER..la::KEEPER + 32], keeper.to_bytes());
+    assert_eq!(l[la::KEEPER..la::KEEPER + 32], keeper);
     assert_eq!(w.u32_at(&topic, tp::LATEST_COUNT), 1);
     for date in [now - 10, now - 11] {
         let r = w.req(seat, keeper, date, b"0.05");
         let req = w.put(&r);
-        let ix = w.f.record(w.payer.pubkey(), topic, req, seat, Address::new_unique(), &[]);
+        let ix = w.f.record(w.payer.pubkey(), topic, req, seat, unique(), &[]);
         assert_eq!(w.refused(&[ix], &[]), err::NOT_NEWER, "date {date}");
     }
     // A query at index 1 of a two-query request, for a topic asking index 1.
@@ -400,7 +379,7 @@ fn feeds_record_takes_a_reading_and_refuses_each_check_alone() {
     let mut r = w.req(seat, keeper, now - 5, b"7");
     r.queries = vec![[0; rq::QUERY_SIZE], price_query()];
     r.queries[0] = Query::json(b"application/json", &[Seg::Key(b"x")], TYPE_NUMBER, 1 << 20, true).unwrap().encode();
-    w.record(topic1, &r, Address::new_unique(), &[]).unwrap();
+    w.record(topic1, &r, unique(), &[]).unwrap();
     assert_eq!(&w.data(&w.f.latest(&topic1, &seat))[la::VALUE..la::VALUE + 1], b"7");
 }
 
@@ -410,7 +389,7 @@ fn feeds_the_key_history_keeps_runs_on_the_chain_clock() {
     let topic = w.create_topic(&price_topic());
     let seat = w.seat();
     let latest = w.f.latest(&topic, &seat);
-    let keeper = Address::new_unique();
+    let keeper = unique();
     let key_entry = |w: &World, spki: [u8; 32]| -> Option<(i64, i64, u32)> {
         let d = w.data(&latest);
         (0..usize::from(d[la::N_KEYS])).map(|j| la::KEYS + j * la::KEY_LEN).find(|&at| d[at..at + 32] == spki).map(|at| {
@@ -426,7 +405,7 @@ fn feeds_the_key_history_keeps_runs_on_the_chain_clock() {
         let (_, now) = w.now();
         let mut r = w.req(seat, keeper, now - back, b"1");
         r.spki = spki;
-        w.record(topic, &r, Address::new_unique(), &[]).unwrap();
+        w.record(topic, &r, unique(), &[]).unwrap();
     };
     let (a, b) = ([0xa1; 32], [0xb2; 32]);
     read(&mut w, a, 0);
@@ -502,7 +481,7 @@ fn feeds_the_bounty_is_the_cap_after_cap_over_rate_and_never_more() {
     assert_eq!(sp_data.len(), sp::LEN);
     assert_eq!(w.balance(&w.f.vault(&s.sponsorship)), 1_000_000);
     assert_eq!(w.u32_at(&s.topic, tp::REF_COUNT), 1);
-    let keeper = Address::new_unique();
+    let keeper = unique();
     let kt = w.token(&keeper, 0);
     w.wait((cap / rate) as i64);
     assert_eq!(w.refresh(&s, &keeper, kt, 0).unwrap(), cap);
@@ -517,7 +496,7 @@ fn feeds_the_bounty_is_the_cap_after_cap_over_rate_and_never_more() {
 fn feeds_a_stale_reading_is_paid_less_and_the_rest_stays_banked() {
     let mut w = World::new();
     let s = sponsored(&mut w, 1, 1_000, 1_000_000);
-    let keeper = Address::new_unique();
+    let keeper = unique();
     let kt = w.token(&keeper, 0);
     w.wait(5_000);
     let half_age = (i64::from(SKEW) + 60) / 2;
@@ -536,9 +515,9 @@ fn feeds_a_stale_reading_is_paid_less_and_the_rest_stays_banked() {
 fn feeds_a_front_runner_who_sends_anothers_request_pays_the_requester() {
     let mut w = World::new();
     let s = sponsored(&mut w, 10, 1_000, 1_000_000);
-    let keeper = Address::new_unique();
+    let keeper = unique();
     let kt = w.token(&keeper, 0);
-    let thief = Address::new_unique();
+    let thief = unique();
     let thief_token = w.token(&thief, 0);
     w.wait(1_000);
     let (_, now) = w.now();
@@ -559,14 +538,14 @@ fn feeds_a_front_runner_who_sends_anothers_request_pays_the_requester() {
 fn feeds_a_reading_recorded_without_sponsorships_still_pays_its_requester_once() {
     let mut w = World::new();
     let s = sponsored(&mut w, 10, 1_000, 1_000_000);
-    let keeper = Address::new_unique();
+    let keeper = unique();
     let kt = w.token(&keeper, 0);
     w.wait(1_000);
     let (_, now) = w.now();
     let req = w.put(&w.req(s.seat, keeper, now, b"1"));
     let latest = w.f.latest(&s.topic, &s.seat);
     // The griefer records it first, paying nothing out.
-    let ix = w.f.record(w.payer.pubkey(), s.topic, req, s.seat, Address::new_unique(), &[]);
+    let ix = w.f.record(w.payer.pubkey(), s.topic, req, s.seat, unique(), &[]);
     w.send(&[ix], &[]).unwrap();
     let count = w.u32_at(&latest, la::COUNT);
     // The same reading again with nothing to pay: refused, nothing changes.
@@ -597,7 +576,7 @@ fn feeds_a_reading_recorded_without_sponsorships_still_pays_its_requester_once()
 fn feeds_terms_changes_keep_the_accrual_and_cuts_wait_for_notice() {
     let mut w = World::new();
     let s = sponsored(&mut w, 10, 50_000, 1_000_000);
-    let keeper = Address::new_unique();
+    let keeper = unique();
     let kt = w.token(&keeper, 0);
     w.wait(100);
     // A cut is pending for NOTICE_S; the accrual up to it stays at the old rate.
@@ -650,7 +629,7 @@ fn feeds_withdrawal_waits_for_notice_and_the_sponsorship_closes_empty() {
     let ix = w.f.withdraw(s.funder.pubkey(), s.sponsorship, s.funder_token);
     assert_eq!(w.refused(std::slice::from_ref(&ix), &[&s.funder]), err::TOO_EARLY);
     // The vault keeps paying meanwhile.
-    let keeper = Address::new_unique();
+    let keeper = unique();
     let kt = w.token(&keeper, 0);
     assert_eq!(w.refresh(&s, &keeper, kt, 0).unwrap(), 1_000);
     // Closing with a balance is refused.
@@ -682,7 +661,7 @@ fn feeds_several_sponsorships_add_up_and_only_listed_seats_are_paid() {
     let ix = w.f.sponsor(funder2.pubkey(), s.topic, ft2, 7, 5, 300, &[other_seat, s.seat], 1_000_000);
     w.send(&[ix], &[&funder2]).unwrap();
     let s2 = w.f.sponsorship(&s.topic, &funder2.pubkey(), 7);
-    let keeper = Address::new_unique();
+    let keeper = unique();
     let kt = w.token(&keeper, 0);
     w.wait(1_000);
     let (_, now) = w.now();
@@ -722,7 +701,7 @@ fn feeds_the_program_pays_what_the_bounty_model_pays_over_a_random_run() {
     let mut w = World::new();
     let (mut rate, mut cap) = (7u64, 2_000u64);
     let s = sponsored(&mut w, rate, cap, 10_000_000);
-    let keeper = Address::new_unique();
+    let keeper = unique();
     let kt = w.token(&keeper, 0);
     let (mut max_rate, mut max_cap) = (rate, cap);
     let t0 = w.now().1;
@@ -802,7 +781,7 @@ fn tallied(w: &mut World, n: usize, k: u8, q: u8, window: u64, keys: Option<&[[u
 impl World {
     fn attest(&mut self, t: &Tallied, i: usize, value: &[u8], spki: [u8; 32]) -> Result<u64, String> {
         let (_, now) = self.now();
-        let mut r = self.req(t.seats[i], Address::new_unique(), now - 5, value);
+        let mut r = self.req(t.seats[i], unique(), now - 5, value);
         r.spki = spki;
         let req = self.put(&r);
         let ix = self.f.attest(self.payer.pubkey(), t.tally, t.topic, req, t.seats[i]);
@@ -876,7 +855,7 @@ fn feeds_tally_refusals_void_and_eight_values() {
     assert_eq!(w.attest(&t, 0, b"0", SPKI).map_err(|e| custom(&e)), Err(Some(err::NOT_NEWER)));
     assert_eq!(w.attest(&t, 1, b"0", [0x66; 32]).map_err(|e| custom(&e)), Err(Some(err::NOT_PINNED)));
     let stranger = w.seat();
-    let r = w.req(stranger, Address::new_unique(), w.now().1, b"0");
+    let r = w.req(stranger, unique(), w.now().1, b"0");
     let req = w.put(&r);
     let ix = w.f.attest(w.payer.pubkey(), t.tally, t.topic, req, stranger);
     assert_eq!(w.refused(&[ix], &[]), err::NOT_LISTED);
@@ -905,12 +884,12 @@ fn feeds_tally_refusals_void_and_eight_values() {
     let ix = w.f.create_tally(w.payer.pubkey(), topic, &terms);
     w.send(&[ix], &[]).unwrap();
     let tally = w.f.tally(&w.payer.pubkey(), &topic, &terms);
-    let mut r = w.req(seats[0], Address::new_unique(), now - 3_601, b"5");
+    let mut r = w.req(seats[0], unique(), now - 3_601, b"5");
     r.date = (now - 3_601) as u64;
     let req = w.put(&r);
     let ix = w.f.attest(w.payer.pubkey(), tally, topic, req, seats[0]);
     assert_eq!(w.refused(&[ix], &[]), err::TOO_EARLY);
-    let r = w.req(seats[0], Address::new_unique(), now - 3_599, b"5");
+    let r = w.req(seats[0], unique(), now - 3_599, b"5");
     let req = w.put(&r);
     let ix = w.f.attest(w.payer.pubkey(), tally, topic, req, seats[0]);
     w.send(&[ix], &[]).unwrap();
@@ -958,8 +937,8 @@ fn feeds_latests_and_topics_close_only_when_unused_and_pay_their_payer() {
     let mut w = World::new();
     let topic = w.create_topic(&price_topic());
     let seat = w.seat();
-    let r = w.req(seat, Address::new_unique(), w.now().1, b"1");
-    w.record(topic, &r, Address::new_unique(), &[]).unwrap();
+    let r = w.req(seat, unique(), w.now().1, b"1");
+    w.record(topic, &r, unique(), &[]).unwrap();
     let latest = w.f.latest(&topic, &seat);
     let closer = Keypair::new();
     w.svm.airdrop(&closer.pubkey(), 1_000_000_000).unwrap();
@@ -998,6 +977,7 @@ fn source_tree(index: u8) -> ([u8; 32], [[u8; 32]; k::DEPTH]) {
 
 struct Source {
     key_topic: Address,
+    seats: Vec<Address>,
     latests: Vec<Address>,
     root: [u8; 32],
     path: [[u8; 32]; k::DEPTH],
@@ -1010,19 +990,27 @@ impl World {
         let kt = key_topic();
         let key_topic = self.create_topic(&kt);
         let (root, path) = source_tree(index);
-        let mut latests = Vec::new();
+        let (mut seats, mut latests) = (Vec::new(), Vec::new());
         for i in 0..n {
             let seat = self.seat();
             let (_, now) = self.now();
-            let mut r = self.req(seat, Address::new_unique(), now - 5, &hex(&root).into_bytes());
+            let mut r = self.req(seat, unique(), now - 5, &hex(&root).into_bytes());
             r.kind = TYPE_STRING;
             r.template = kt.template_digest();
             r.queries = vec![kt.query];
             r.spki = spki[i % spki.len()];
-            self.record(key_topic, &r, Address::new_unique(), &[]).unwrap();
+            self.record(key_topic, &r, unique(), &[]).unwrap();
             latests.push(self.f.latest(&key_topic, &seat));
+            seats.push(seat);
         }
-        Source { key_topic, latests, root, path, index }
+        Source { key_topic, seats, latests, root, path, index }
+    }
+
+    /// Seat `seat` now declares `genesis`.
+    fn declare(&mut self, seat: &Address, genesis: [u8; 32]) {
+        let mut a = self.svm.get_account(seat).unwrap();
+        a.data[st::GENESIS..st::GENESIS + 32].copy_from_slice(&genesis);
+        self.svm.set_account(*seat, a).unwrap();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1034,11 +1022,27 @@ impl World {
         value: &[u8],
         leaf: u32,
         genesis: [u8; 32],
-        latests: &[Address],
+        seats: &[Address],
     ) -> Result<u64, String> {
-        let msg = k::message(&Keccak256, &genesis, FEEDS.as_array(), s.key_topic.as_array(), &label, timestamp, value);
+        let ix = self.post_ix(s, label, timestamp, value, leaf, genesis, seats);
+        self.send_v1(&[ix])
+    }
+
+    /// The `PostSigned` of [`World::post`], unsent.
+    #[allow(clippy::too_many_arguments)]
+    fn post_ix(
+        &self,
+        s: &Source,
+        label: [u8; 32],
+        timestamp: i64,
+        value: &[u8],
+        leaf: u32,
+        genesis: [u8; 32],
+        seats: &[Address],
+    ) -> soltx::Instruction {
+        let msg = k::message(&Keccak256, &genesis, &FEEDS, &s.key_topic, &label, timestamp, value);
         let sig = source_key().sign(leaf, &msg, &[leaf as u8; 20]).expect("a signature");
-        let ix = self.f.post_signed(
+        self.f.post_signed(
             self.payer.pubkey(),
             s.key_topic,
             &s.root,
@@ -1049,9 +1053,8 @@ impl World {
             &source_key().public_key(),
             &s.path,
             &sig,
-            latests,
-        );
-        self.send_v1(&[ix])
+            seats,
+        )
     }
 }
 
@@ -1061,7 +1064,7 @@ fn feeds_a_source_signs_its_own_values_under_keys_the_seats_notarized() {
     let s = w.source(3, 5, &[SPKI]);
     let label = [0x11; 32];
     let (_, now) = w.now();
-    let cu = w.post(&s, label, now - 2, b"0.0421", 0, GENESIS, &s.latests[..1]).unwrap();
+    let cu = w.post(&s, label, now - 2, b"0.0421", 0, GENESIS, &s.seats[..1]).unwrap();
     eprintln!("PostSigned, one Latest: {cu} CU");
     let signed = w.f.signed(&s.key_topic, &label);
     let d = w.data(&signed);
@@ -1073,7 +1076,7 @@ fn feeds_a_source_signs_its_own_values_under_keys_the_seats_notarized() {
     let skey = w.f.source_key(&s.key_topic, &s.root);
     assert_eq!(w.data(&skey).len(), sk::LEN);
     // Three Latests from distinct seats: all three recorded.
-    let cu = w.post(&s, label, now - 1, b"0.0422", 1, GENESIS, &s.latests).unwrap();
+    let cu = w.post(&s, label, now - 1, b"0.0422", 1, GENESIS, &s.seats).unwrap();
     eprintln!("PostSigned, three Latests: {cu} CU");
     let d = w.data(&signed);
     assert_eq!(d[sg::N_SEATS], 3);
@@ -1085,13 +1088,13 @@ fn feeds_a_source_signs_its_own_values_under_keys_the_seats_notarized() {
     {
         use pqtlsn_feeds_read::{signed as read_signed, Account, Pins};
         let accts: Vec<(Address, Vec<u8>)> = s.latests.iter().map(|l| (*l, w.data(l))).collect();
-        let latests: Vec<Account> = accts.iter().map(|(a, d)| Account { owner: FEEDS.to_bytes(), address: a.to_bytes(), data: d }).collect();
+        let latests: Vec<Account> = accts.iter().map(|(a, d)| Account { owner: FEEDS, address: *a, data: d }).collect();
         let sd = w.data(&signed);
         let pinned: Vec<[u8; 32]> = seats.clone();
-        let keys = [(s.key_topic.to_bytes(), SPKI)];
-        let topics = [s.key_topic.to_bytes()];
+        let keys = [(s.key_topic, SPKI)];
+        let topics = [s.key_topic];
         let pins = Pins {
-            feeds_program: FEEDS.to_bytes(),
+            feeds_program: FEEDS,
             topics: &topics,
             seats: &pinned,
             keys: &keys,
@@ -1105,9 +1108,9 @@ fn feeds_a_source_signs_its_own_values_under_keys_the_seats_notarized() {
         let v = read_signed(
             &pqtlsn_sol_client::feeds::HostPda,
             &pins,
-            &s.key_topic.to_bytes(),
+            &s.key_topic,
             &latests,
-            &Account { owner: FEEDS.to_bytes(), address: signed.to_bytes(), data: &sd },
+            &Account { owner: FEEDS, address: signed, data: &sd },
             w.now().1,
             60,
         )
@@ -1116,14 +1119,14 @@ fn feeds_a_source_signs_its_own_values_under_keys_the_seats_notarized() {
     }
     // Refusals: a reused leaf; an older or equal timestamp; one more than FUTURE_S ahead; a
     // signature made for another genesis.
-    assert_eq!(custom(&w.post(&s, [0x12; 32], now, b"1", 1, GENESIS, &s.latests).unwrap_err()), Some(err::LEAF_USED));
-    assert_eq!(custom(&w.post(&s, label, now - 1, b"1", 2, GENESIS, &s.latests).unwrap_err()), Some(err::NOT_NEWER));
-    assert_eq!(custom(&w.post(&s, label, now + 61, b"1", 3, GENESIS, &s.latests).unwrap_err()), Some(err::TOO_EARLY));
-    assert_eq!(custom(&w.post(&s, label, now, b"1", 4, [8; 32], &s.latests).unwrap_err()), Some(err::SIGNATURE));
+    assert_eq!(custom(&w.post(&s, [0x12; 32], now, b"1", 1, GENESIS, &s.seats).unwrap_err()), Some(err::LEAF_USED));
+    assert_eq!(custom(&w.post(&s, label, now - 1, b"1", 2, GENESIS, &s.seats).unwrap_err()), Some(err::NOT_NEWER));
+    assert_eq!(custom(&w.post(&s, label, now + 61, b"1", 3, GENESIS, &s.seats).unwrap_err()), Some(err::TOO_EARLY));
+    assert_eq!(custom(&w.post(&s, label, now, b"1", 4, [8; 32], &s.seats).unwrap_err()), Some(err::SIGNATURE));
     // Another key position (another root) than the Latests carry.
-    let mut other = Source { root: s.root, path: s.path, index: s.index, key_topic: s.key_topic, latests: s.latests.clone() };
+    let mut other = Source { root: s.root, path: s.path, index: s.index, key_topic: s.key_topic, seats: s.seats.clone(), latests: s.latests.clone() };
     other.index = 6;
-    assert_eq!(custom(&w.post(&other, label, now, b"1", 5, GENESIS, &s.latests).unwrap_err()), Some(err::KEY));
+    assert_eq!(custom(&w.post(&other, label, now, b"1", 5, GENESIS, &s.seats).unwrap_err()), Some(err::KEY));
 }
 
 #[test]
@@ -1133,29 +1136,63 @@ fn feeds_post_signed_refuses_latests_that_do_not_vouch_alike_and_non_key_topics(
     // Two server keys among the vouching Latests.
     let s = w.source(2, 0, &[SPKI, [0x66; 32]]);
     let (_, now) = w.now();
-    assert_eq!(custom(&w.post(&s, label, now, b"1", 10, GENESIS, &s.latests).unwrap_err()), Some(err::KEY));
-    w.post(&s, label, now, b"1", 11, GENESIS, &s.latests[..1]).unwrap();
+    assert_eq!(custom(&w.post(&s, label, now, b"1", 10, GENESIS, &s.seats).unwrap_err()), Some(err::KEY));
+    w.post(&s, label, now, b"1", 11, GENESIS, &s.seats[..1]).unwrap();
     // A Latest carrying another key (another root).
     let s2 = w.source(1, 0, &[SPKI]);
-    let mut wrong = s2.latests[0];
+    let wrong = s2.latests[0];
     let mut acct = w.svm.get_account(&wrong).unwrap();
     acct.data[la::VALUE] = if acct.data[la::VALUE] == b'0' { b'1' } else { b'0' };
     w.svm.set_account(wrong, acct).unwrap();
-    assert_eq!(custom(&w.post(&s2, label, now, b"1", 12, GENESIS, &[wrong]).unwrap_err()), Some(err::KEY));
+    assert_eq!(custom(&w.post(&s2, label, now, b"1", 12, GENESIS, &s2.seats).unwrap_err()), Some(err::KEY));
     // The same Latest twice.
     let s3 = w.source(1, 0, &[SPKI]);
-    wrong = s3.latests[0];
-    assert_eq!(custom(&w.post(&s3, label, now, b"1", 13, GENESIS, &[wrong, wrong]).unwrap_err()), Some(err::KEY));
+    let twice = [s3.seats[0], s3.seats[0]];
+    assert_eq!(custom(&w.post(&s3, label, now, b"1", 13, GENESIS, &twice).unwrap_err()), Some(err::KEY));
     // A topic whose template is not at /.well-known/pqtlsn-key.
     let price = w.create_topic(&price_topic());
     let seat = w.seat();
-    let mut r = w.req(seat, Address::new_unique(), now - 5, &hex(&s3.root).into_bytes());
+    let mut r = w.req(seat, unique(), now - 5, &hex(&s3.root).into_bytes());
     r.kind = TYPE_STRING;
-    w.record(price, &r, Address::new_unique(), &[]).unwrap();
-    let not_key = Source { key_topic: price, latests: vec![w.f.latest(&price, &seat)], root: s3.root, path: s3.path, index: 0 };
-    assert_eq!(custom(&w.post(&not_key, label, now, b"1", 14, GENESIS, &not_key.latests).unwrap_err()), Some(err::KEY));
+    w.record(price, &r, unique(), &[]).unwrap();
+    let not_key = Source { key_topic: price, seats: vec![seat], latests: vec![w.f.latest(&price, &seat)], root: s3.root, path: s3.path, index: 0 };
+    assert_eq!(custom(&w.post(&not_key, label, now, b"1", 14, GENESIS, &not_key.seats).unwrap_err()), Some(err::KEY));
     // A stale Latest.
     w.wait(i64::from(SKEW) + 1);
     let (_, now) = w.now();
-    assert_eq!(custom(&w.post(&s3, label, now, b"1", 15, GENESIS, &s3.latests).unwrap_err()), Some(err::KEY));
+    assert_eq!(custom(&w.post(&s3, label, now, b"1", 15, GENESIS, &s3.seats).unwrap_err()), Some(err::KEY));
+}
+
+/// The cluster a signed value is bound to is the genesis the seats behind its Latests declared at
+/// `CreateSeat`: no build of the program fixes one. A signature for another genesis is refused,
+/// seats that declared different ones are refused together, and each Latest must come with its own
+/// seat, live.
+#[test]
+fn feeds_post_signed_binds_the_genesis_the_seats_declared() {
+    let mut w = World::new();
+    let label = [0x31; 32];
+    // Seats that declared another cluster: the message is the one for theirs, not [`GENESIS`].
+    let s = w.source(2, 0, &[SPKI]);
+    let (_, now) = w.now();
+    for seat in &s.seats {
+        w.declare(seat, [8; 32]);
+    }
+    assert_eq!(custom(&w.post(&s, label, now, b"1", 20, GENESIS, &s.seats).unwrap_err()), Some(err::SIGNATURE));
+    w.post(&s, label, now, b"1", 21, [8; 32], &s.seats).unwrap();
+    // Two seats behind one key that declared different clusters.
+    let s2 = w.source(2, 0, &[SPKI]);
+    w.declare(&s2.seats[1], [8; 32]);
+    assert_eq!(custom(&w.post(&s2, label, now, b"1", 22, GENESIS, &s2.seats).unwrap_err()), Some(err::GENESIS));
+    assert_eq!(custom(&w.post(&s2, label, now, b"1", 23, [8; 32], &s2.seats).unwrap_err()), Some(err::GENESIS));
+    w.post(&s2, [0x32; 32], now, b"1", 24, GENESIS, &s2.seats[..1]).unwrap();
+    // A Latest followed by another seat than its own, though a live one of the same genesis.
+    let s3 = w.source(1, 0, &[SPKI]);
+    let mut ix = w.post_ix(&s3, label, now, b"1", 25, GENESIS, &s3.seats);
+    ix.accounts[6].address = s2.seats[0];
+    assert_eq!(custom(&w.send_v1(&[ix]).unwrap_err()), Some(err::BAD_ADDRESS));
+    // A seat closed since it vouched: its tombstone declares nothing.
+    let mut a = w.svm.get_account(&s3.seats[0]).unwrap();
+    a.data = [&st::CLOSED_MAGIC[..], &[0u8; 32]].concat();
+    w.svm.set_account(s3.seats[0], a).unwrap();
+    assert_eq!(custom(&w.post(&s3, label, now, b"1", 26, GENESIS, &s3.seats).unwrap_err()), Some(err::not_reading(7)));
 }

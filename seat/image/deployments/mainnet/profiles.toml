@@ -1,0 +1,40 @@
+# The seat image's profiles file (mainnet): `/etc/pqtlsn-sol/profiles.toml` in the measured initrd. The image
+# boots `pqtlsn-sol --profiles /etc/pqtlsn-sol/profiles.toml seat run attested`. No key is in here: the
+# RPC provider's key goes where an endpoint says {rpc_key}, the owner and fee payer are the host's.
+default = "mainnet"
+
+[mainnet]
+cluster = "mainnet"
+rpc = ["https://mainnet.helius-rpc.com/?api-key={rpc_key}"]
+genesis = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d"
+commitment = "finalized"
+mint = "XkeTXo1125vz5H9svJpGiw4JvLbN8VmMu9cmMvspump"
+builder = "J2pW9PQdkJTy2PTzdFUnYFHgbT8btCaY7ZqYHpMFJF5G"
+programs = { base = "" }
+priority_fee = 10000
+acknowledge_mainnet = true
+
+[mainnet.seats.attested]
+min_fee = 300000000
+
+[mainnet.seats.attested.attested]
+rpc_roots = ["/etc/pqtlsn-sol/rpc-roots/isrg-root-x1.der", "/etc/pqtlsn-sol/rpc-roots/isrg-root-x2.der"]
+host_input = ["gce-metadata:pqtlsn-host", "fw_cfg:opt/pqtlsn/host"]
+journal_dir = "/var/lib/pqtlsn-seat"
+quote_device = "tsm"
+expiry_slots = 6480000
+
+[mainnet.seats.attested.serve]
+listen = "0.0.0.0:47910"
+engines = ["authenticated", "asymmetric"]
+servers = ["api.kraken.com"]
+max_sessions = 4
+memory_budget_mb = 6000
+
+[mainnet.seats.attested.serve.deadlines_s]
+hello = 20
+phase = 60
+idle = 60
+
+[mainnet.seats.attested.serve.limits]
+puzzle_bits = 18

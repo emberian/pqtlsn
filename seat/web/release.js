@@ -1,7 +1,6 @@
 // The tab seat's release transaction carries the request's first `Open`, so a response within
 // that Open's budget is answered by the release itself, one confirmation after the seat signs
-// (`pqtlsn_sol_wire::ix::{open, open_budget_after_release}`; the attested seat's `ChainReleaser`
-// and `pqtlsn-sol release` do the same). The offsets and constants are the wire crate's, as
+// (`pqtlsn_sol_wire::ix::{open, open_budget_after_release}`; `pqtlsn-sol seat run` does the same). The offsets and constants are the wire crate's, as
 // explorer/layouts.json prints them; seat/release-open.test.mjs checks them against it.
 
 import { cat, key, le } from "./explorer/codec.js";

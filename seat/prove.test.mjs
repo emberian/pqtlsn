@@ -1,5 +1,5 @@
-// The page `pqtlsn bridge` links to (seat/prove/, published at sol/prove/), against a stand-in
-// bridge that answers as crates/pqtlsn-cli/src/bridge.rs does (the token, the Host and Origin
+// The page `pqtlsn-sol prover bridge` links to (seat/prove/, published at sol/prove/), against a stand-in
+// bridge that answers as sol/client/src/cli/bridge.rs does (the token, the Host and Origin
 // checks, CORS with Access-Control-Allow-Private-Network, /v1/hello, /v1/prove, /v1/jobs/<n>).
 //
 //   node seat/prove.test.mjs          (needs Playwright at ~/tools/playwright, or PLAYWRIGHT=)

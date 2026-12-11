@@ -43,9 +43,10 @@ jobs:
         run: cargo fmt --all -- --check
       - name: clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
-      - name: the notary's crates reach nothing of sol-pqtlsn (ci/separation.sh)
-        # pqtlsn-cli joins the list when its Solana commands move to pqtlsn-sol (split stage 4).
-        run: ci/separation.sh -p pqtlsn-wire -p pqtlsn-crypto -p pqtlsn-tls -p pqtlsn-mpc -p pqtlsn-transport -p pqtlsn-host -p pqtlsn-test-support
+      - name: the notary's crates reach nothing of sol-pqtlsn, and its binary names none of it (ci/separation.sh)
+        run: |
+          cargo build --locked --release -p pqtlsn-cli
+          ci/separation.sh -p pqtlsn-wire -p pqtlsn-crypto -p pqtlsn-tls -p pqtlsn-mpc -p pqtlsn-transport -p pqtlsn-host -p pqtlsn-test-support -p pqtlsn-cli target/release/pqtlsn
       - name: docs/COMBINATIONS.md is what the notary's table prints
         run: cargo run --locked -q -p pqtlsn-wire --example table | diff -u docs/COMBINATIONS.md -
       # The fast tests, by name. Not run here: pqtlsn-mpc's end-to-end binaries (two_party, quorum,
@@ -68,11 +69,9 @@ jobs:
         run: cargo test --locked -p pqtlsn-transport --lib --test webtransport --test wss --test relay
       - name: the seat page's scripts (no browser)
         # seat/prove.test.mjs drives a browser and runs where Playwright is installed.
-        run: node --test seat/solana-rpc-429.test.mjs seat/worker-rpc.test.mjs seat/wss-close.test.mjs seat/release-open.test.mjs seat/run-chain.test.mjs
+        run: node --test seat/solana-rpc-429.test.mjs seat/worker-rpc.test.mjs seat/wss-close.test.mjs seat/release-open.test.mjs seat/run-chain.test.mjs seat/prover-link.test.mjs seat/local-relay.test.mjs
       - name: pqtlsn-cli
-        run: |
-          cargo build --locked -p pqtlsn-cli
-          cargo test --locked -p pqtlsn-cli --bins
+        run: cargo test --locked -p pqtlsn-cli --lib --bins
       - name: two-party notarization against the offline server (the crate-level example)
         run: cargo run --locked -p pqtlsn-mpc --example notarize_offline
 
@@ -134,8 +133,8 @@ jobs:
           (cd program && SOL_PQTLSN_DREGG_MINT=BZJ9BuNDntUS6Kg5pDkA9y2UDeuHyvMbw7YXsF9QMeBB \
             cargo-build-sbf --arch v3 --sbf-out-dir ../target/deploy/upgrade/other -- --locked --ignore-rust-version)
           mv target/deploy/upgrade/other/pqtlsn_sol_program.so target/deploy/upgrade/pqtlsn_sol_program_other_mint.so
-          # This tree's programs, as deployed.
-          for c in program consumer bench sentry lockfile; do
+          # The base program as deployed (it reads no other program's id), and the measuring program.
+          for c in program bench; do
             (cd "$c" && cargo-build-sbf --arch v3 -- --locked --ignore-rust-version)
           done
           # The test-root build the attested-seat tests load (sol/client/tests/attest.rs; sol/DEPLOY.md,
@@ -144,15 +143,16 @@ jobs:
           (cd program && env -u PQTLSN_TEST_ROOT_PROGRAM SOL_PQTLSN_DREGG_MINT=BZJ9BuNDntUS6Kg5pDkA9y2UDeuHyvMbw7YXsF9QMeBB \
             cargo-build-sbf --arch v3 --sbf-out-dir ../target/deploy/attest-test --features attest-test-root -- --locked --ignore-rust-version)
           mv target/deploy/attest-test/pqtlsn_sol_program.so target/deploy/pqtlsn_sol_program_attest_test.so
-          # The escrow as its LiteSVM tests load it: reading the base program at [0x9d; 32]
-          # (sol/client/tests/escrow.rs). It reads one deployment, fixed at build: no build without one.
-          (cd escrow && PQTLSN_ESCROW_BASE_PROGRAM=BcGQUH7bqpdZuDGgUuDFgSAmKw2bjynjj4e29g34JJdz \
-            cargo-build-sbf --arch v3 --sbf-out-dir ../target/deploy/litesvm -- --locked --ignore-rust-version)
-          # pqtlsn-feeds as its LiteSVM tests load it: reading the base program at [0x9d; 32] on a
-          # cluster of genesis [7; 32] (sol/client/tests/feeds.rs).
-          (cd feeds/program && PQTLSN_FEEDS_BASE_PROGRAM=BcGQUH7bqpdZuDGgUuDFgSAmKw2bjynjj4e29g34JJdz \
-            PQTLSN_FEEDS_GENESIS=US517G5965aydkZ46HS38QLi7UQiSojurfbQfKCELFx \
-            cargo-build-sbf --arch v3 --sbf-out-dir ../../target/deploy/litesvm -- --locked --ignore-rust-version)
+          # The example consumer for those tests: reading the base program at the test-root id.
+          (cd consumer && SOL_PQTLSN_BASE_PROGRAM=2R28yRKkPJYvzmhcDJ9QNURxy2Z4RMsMEpuZ4fRku7pL \
+            cargo-build-sbf --arch v3 --sbf-out-dir ../target/deploy/attest-test -- --locked --ignore-rust-version)
+          mv target/deploy/attest-test/pqtlsn_sol_consumer.so target/deploy/pqtlsn_sol_consumer_attest_test.so
+          # Every application program as the LiteSVM tests load it: reading the base program they
+          # load at [0x9d; 32] (pqtlsn_sol_wire::deployment::BASE_PROGRAM, fixed at build).
+          for c in escrow feeds/program sentry lockfile consumer; do
+            (cd "$c" && SOL_PQTLSN_BASE_PROGRAM=BcGQUH7bqpdZuDGgUuDFgSAmKw2bjynjj4e29g34JJdz \
+              cargo-build-sbf --arch v3 --sbf-out-dir "$GITHUB_WORKSPACE/sol/target/deploy/litesvm" -- --locked --ignore-rust-version)
+          done
       - name: explorer/layouts-sol.json is what the program crates print
         working-directory: sol
         run: |

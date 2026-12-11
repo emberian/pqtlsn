@@ -23,7 +23,7 @@ export const SERVICES = {
     // servers, through the bb2 seat; prover fee 0.
     prover: "9jCYhUZSQg3PJha4Bh5r9QgfcdNiLquG2s3R5oFuYZcn",
     // The keeper on bb2: fills every OPEN attestation that accepts the bb2 seat and names the
-    // crates.io sentry below, and flags yanks and advisories (keep-wanted and watch).
+    // crates.io sentry below, and flags yanks and advisories (`pqtlsn-sol lockfile keep` and `lockfile watch`).
     keeper: "8quHEZ44AvCGT3dHB1uYHt9reFyEBbnM5z9xsKpxxuxU",
     // The crates.io sentry's admin (the deployer): the sentry is ["sentry", admin].
     sentryAdmin: "4zrxtw5c4oPLpuTQbLYjRCXFUudvFCNNjzR9LqVQvEwP",

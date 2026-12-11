@@ -20,7 +20,7 @@ pinocchio::no_allocator!();
 pinocchio::program_entrypoint!(process, 18);
 
 /// The sol-pqtlsn deployment whose seats a bet pins and whose requests are evidence.
-const BASE: Address = Address::new_from_array(crate::BASE_PROGRAM);
+const BASE: Address = Address::new_from_array(pqtlsn_sol_wire::deployment::BASE_PROGRAM);
 
 const fn no(code: u32) -> ProgramError {
     ProgramError::Custom(code)
@@ -191,7 +191,7 @@ fn propose(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     b[B::BUMP] = bump;
     b[B::VAULT_BUMP] = vbump;
     b[B::STATE] = state::PROPOSED;
-    p.write(&SolKeccak, &pa, &pinned[..seats.len()], &mut b).ok_or(no(refuse::TERMS))?;
+    p.write(&SolKeccak, BASE.as_array(), &pa, &pinned[..seats.len()], &mut b).ok_or(no(refuse::TERMS))?;
     let th: [u8; 32] = b[B::TERMS_HASH..B::TERMS_HASH + 32].try_into().map_err(|_| no(refuse::TERMS))?;
     drop(b);
     chain::log_data(&[EVENT, &[EV_PROPOSED], bet.address().as_ref(), &th]);

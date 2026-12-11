@@ -1,36 +1,24 @@
-//! pqtlsn-feeds' instructions as `solana_instruction::Instruction`s and its addresses
+//! pqtlsn-feeds' instructions as [`Instruction`]s and its addresses
 //! (`docs/FEEDS.md` §2; layouts and data in `pqtlsn_feeds_read`).
 
 use pqtlsn_crypto::keccak::Keccak256;
 use pqtlsn_feeds_read::ix;
 use pqtlsn_feeds_read::layout::{latest as la, signed as sg, source_key as sk, sponsorship as sp, tally as ta, topic as tp};
 use pqtlsn_feeds_read::{k, Terms};
+use pqtlsn_sol_seat::soltx::{AccountMeta, Address, Instruction};
 use pqtlsn_sol_wire::jorts;
 use pqtlsn_wire::digest;
-use solana_address::Address;
-use solana_instruction::{AccountMeta, Instruction};
 
 /// Program addresses in software, for `pqtlsn_feeds_read`'s calls off-chain.
 pub struct HostPda;
 
 impl pqtlsn_feeds_read::Pda for HostPda {
     fn create_program_address(&self, seeds: &[&[u8]], program: &[u8; 32]) -> Option<[u8; 32]> {
-        Address::create_program_address(seeds, &Address::new_from_array(*program)).ok().map(|a| a.to_bytes())
+        pqtlsn_sol_seat::soltx::create_program_address(seeds, program)
     }
 }
 
-fn ws(a: Address) -> AccountMeta {
-    AccountMeta::new(a, true)
-}
-fn w(a: Address) -> AccountMeta {
-    AccountMeta::new(a, false)
-}
-fn r(a: Address) -> AccountMeta {
-    AccountMeta::new_readonly(a, false)
-}
-fn rs(a: Address) -> AccountMeta {
-    AccountMeta::new_readonly(a, true)
-}
+use crate::{r, rs, w, ws};
 
 /// A topic's question, owned.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -72,23 +60,26 @@ impl Topic {
     }
 }
 
-/// Builders for one deployment of the feeds program reading one base program.
+/// Builders for one deployment of the feeds program reading one base program, its escrows of
+/// the deployment's DREGG mint.
+#[derive(Clone, Copy, Debug)]
 pub struct FeedsIx {
     pub program: Address,
     pub base: Address,
+    pub mint: Address,
 }
 
 impl FeedsIx {
     fn ix(&self, accounts: Vec<AccountMeta>, data: Vec<u8>) -> Instruction {
-        Instruction { program_id: self.program, accounts, data }
+        Instruction { program: self.program, accounts, data }
     }
     fn pda(&self, seeds: &[&[u8]]) -> Address {
-        Address::find_program_address(seeds, &self.program).0
+        crate::pda(seeds, &self.program)
     }
 
     #[must_use]
     pub fn topic_id(&self, t: &Topic) -> [u8; 32] {
-        tp::id(&Keccak256, self.base.as_array(), &t.terms()).expect("a name of 1 to 255 bytes")
+        tp::id(&Keccak256, &self.base, &t.terms()).expect("a name of 1 to 255 bytes")
     }
     #[must_use]
     pub fn topic(&self, t: &Topic) -> Address {
@@ -108,7 +99,7 @@ impl FeedsIx {
     }
     #[must_use]
     pub fn tally(&self, creator: &Address, topic: &Address, terms: &[u8]) -> Address {
-        self.pda(&[ta::SEED, &ta::terms_digest(&Keccak256, creator.as_array(), topic.as_array(), terms)])
+        self.pda(&[ta::SEED, &ta::terms_digest(&Keccak256, creator, topic, terms)])
     }
     #[must_use]
     pub fn source_key(&self, key_topic: &Address, root: &[u8; 32]) -> Address {
@@ -152,8 +143,8 @@ impl FeedsIx {
             r(request),
             r(seat),
             w(keeper_token),
-            r(crate::dregg_mint()),
-            r(crate::token_2022()),
+            r(self.mint),
+            r(crate::TOKEN_2022),
             r(crate::SYSTEM),
         ];
         for s in sponsorships {
@@ -187,8 +178,7 @@ impl FeedsIx {
             d.extend(x.as_ref());
         }
         d.extend(amount.to_le_bytes());
-        let mut a =
-            vec![ws(funder), w(s), w(self.vault(&s)), w(topic), w(funder_token), r(crate::dregg_mint()), r(crate::token_2022()), r(crate::SYSTEM)];
+        let mut a = vec![ws(funder), w(s), w(self.vault(&s)), w(topic), w(funder_token), r(self.mint), r(crate::TOKEN_2022), r(crate::SYSTEM)];
         a.extend(seats.iter().map(|x| r(*x)));
         self.ix(a, d)
     }
@@ -197,7 +187,7 @@ impl FeedsIx {
     pub fn top_up(&self, from: Address, sponsorship: Address, from_token: Address, amount: u64) -> Instruction {
         let mut d = vec![ix::TOP_UP];
         d.extend(amount.to_le_bytes());
-        self.ix(vec![rs(from), r(sponsorship), w(self.vault(&sponsorship)), w(from_token), r(crate::dregg_mint()), r(crate::token_2022())], d)
+        self.ix(vec![rs(from), r(sponsorship), w(self.vault(&sponsorship)), w(from_token), r(self.mint), r(crate::TOKEN_2022)], d)
     }
 
     #[must_use]
@@ -218,7 +208,7 @@ impl FeedsIx {
     #[must_use]
     pub fn withdraw(&self, funder: Address, sponsorship: Address, funder_token: Address) -> Instruction {
         self.ix(
-            vec![rs(funder), w(sponsorship), w(self.vault(&sponsorship)), w(funder_token), r(crate::dregg_mint()), r(crate::token_2022())],
+            vec![rs(funder), w(sponsorship), w(self.vault(&sponsorship)), w(funder_token), r(self.mint), r(crate::TOKEN_2022)],
             vec![ix::WITHDRAW],
         )
     }
@@ -226,7 +216,7 @@ impl FeedsIx {
     #[must_use]
     pub fn close_sponsorship(&self, payer: Address, funder: Address, sponsorship: Address, topic: Address) -> Instruction {
         self.ix(
-            vec![rs(payer), w(funder), w(sponsorship), w(self.vault(&sponsorship)), r(crate::dregg_mint()), r(crate::token_2022()), w(topic)],
+            vec![rs(payer), w(funder), w(sponsorship), w(self.vault(&sponsorship)), r(self.mint), r(crate::TOKEN_2022), w(topic)],
             vec![ix::CLOSE_SPONSORSHIP],
         )
     }
@@ -279,7 +269,7 @@ impl FeedsIx {
     pub fn create_tally(&self, creator: Address, topic: Address, terms: &[u8]) -> Instruction {
         let t = ix::TallyTerms::parse(terms).expect("well-formed terms");
         let mut a = vec![ws(creator), w(self.tally(&creator, &topic, terms)), w(topic), r(crate::SYSTEM)];
-        a.extend(t.seats.chunks(32).map(|s| r(Address::new_from_array(s.try_into().expect("32")))));
+        a.extend(t.seats.chunks(32).map(|s| r(s.try_into().expect("32"))));
         let mut d = vec![ix::CREATE_TALLY];
         d.extend(terms);
         self.ix(a, d)
@@ -300,8 +290,9 @@ impl FeedsIx {
         self.ix(vec![rs(closer), w(creator), w(tally), w(topic)], vec![ix::CLOSE_TALLY])
     }
 
-    /// `PostSigned`: `value` signed by key `key_index` of the tree whose root `latests` (Latests of
-    /// `key_topic`) carry.
+    /// `PostSigned`: `value` signed by key `key_index` of the tree whose root the Latests of
+    /// `key_topic` of `seats` carry; each Latest is followed by its seat, whose declared genesis the
+    /// program puts in the signed message.
     #[allow(clippy::too_many_arguments)]
     #[must_use]
     pub fn post_signed(
@@ -316,7 +307,7 @@ impl FeedsIx {
         pubkey: &[u8; jorts::PK_LEN],
         path: &[[u8; 32]; k::DEPTH],
         sig: &[u8; jorts::SIG_LEN],
-        latests: &[Address],
+        seats: &[Address],
     ) -> Instruction {
         let mut d = vec![ix::POST_SIGNED];
         d.extend(label);
@@ -330,7 +321,7 @@ impl FeedsIx {
         }
         d.extend(sig);
         let mut a = vec![ws(payer), w(key_topic), w(self.source_key(&key_topic, root)), w(self.signed(&key_topic, label)), r(crate::SYSTEM)];
-        a.extend(latests.iter().map(|l| r(*l)));
+        a.extend(seats.iter().flat_map(|s| [r(self.latest(&key_topic, s)), r(*s)]));
         self.ix(a, d)
     }
 
@@ -344,8 +335,3 @@ impl FeedsIx {
         self.ix(vec![rs(closer), w(payer), w(source_key)], vec![ix::CLOSE_SOURCE_KEY])
     }
 }
-
-/// `pqtlsn-sol feeds ...`.
-#[path = "feeds_cli.rs"]
-mod cli_impl;
-pub use cli_impl::cli;

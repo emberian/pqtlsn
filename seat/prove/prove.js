@@ -1,4 +1,4 @@
-// The page that drives `pqtlsn bridge` (crates/pqtlsn-cli/src/bridge.rs): GET /v1/hello, POST
+// The page that drives `pqtlsn-sol prover bridge` (sol/client/src/cli/bridge.rs): GET /v1/hello, POST
 // /v1/prove, GET /v1/jobs/<n>, each with the token from the fragment. The bridge is reached only at
 // a loopback address: a link naming another host is refused, since the form's headers (perhaps a
 // credential) would go wherever the link says. The fragment is taken off the address bar once read.
@@ -60,7 +60,7 @@ function jobBody(get) {
 async function main() {
   const b = readFragment();
   if (!b) {
-    status("No bridge named. Start one on your machine (pqtlsn bridge …, docs/RUNNING_A_PROVER.md) and open the link it prints.");
+    status("No bridge named. Start one on your machine (pqtlsn-sol prover bridge, docs/RUNNING_A_PROVER.md) and open the link it prints.");
     return;
   }
   status("asking the bridge who it is");

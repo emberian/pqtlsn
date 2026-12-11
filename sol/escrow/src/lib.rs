@@ -8,9 +8,10 @@
 //! ones. A party's own seat never counts for that party, and the opponent's own seat outranks the
 //! neutral seats ([`outcome`]).
 //!
-//! The base program is the one sol-pqtlsn deployment this build reads ([`BASE_PROGRAM`], fixed at
-//! build): a bet does not name one, so no party can propose a bet whose "requests" and "seats" are
-//! accounts of a program it wrote itself.
+//! The base program is the one sol-pqtlsn deployment this build reads
+//! ([`pqtlsn_sol_wire::deployment::BASE_PROGRAM`], fixed at build): a bet does not name one, so
+//! no party can propose a bet whose "requests" and "seats" are accounts of a program it wrote
+//! itself.
 //!
 //! Nothing here holds authority over the base program, and nothing moves but the two stakes, under
 //! the terms both parties signed (party A by `Propose`, party B by `Accept`, which names the hash
@@ -37,26 +38,7 @@
 
 use pqtlsn_sol_extract::{Query, EXTRACT_JSON, TYPE_NUMBER, TYPE_RAW, TYPE_STRING};
 use pqtlsn_sol_wire::account::{self, request as rq};
-use pqtlsn_sol_wire::base58_32;
 use pqtlsn_wire::{digest, Keccak};
-
-/// The sol-pqtlsn program whose requests are evidence and whose seats a bet pins, fixed at build
-/// (`PQTLSN_ESCROW_BASE_PROGRAM`, base58). An SBF build without it fails: there is no default, so a
-/// build never reads another deployment's accounts by accident. Host builds (the client, the pure
-/// checks) get the system program, which owns no request.
-pub const BASE_PROGRAM: [u8; 32] = base58_32(base_program_str().as_bytes());
-
-#[cfg(target_os = "solana")]
-const fn base_program_str() -> &'static str {
-    env!("PQTLSN_ESCROW_BASE_PROGRAM")
-}
-#[cfg(not(target_os = "solana"))]
-const fn base_program_str() -> &'static str {
-    match option_env!("PQTLSN_ESCROW_BASE_PROGRAM") {
-        Some(s) => s,
-        None => "11111111111111111111111111111111",
-    }
-}
 
 /// A reading's `Date` at most this far ahead of the chain clock (FEEDS.md §0.1, R10).
 pub const FUTURE_S: u64 = 60;
@@ -169,8 +151,9 @@ pub mod layout {
         /// Which of the request's queries is the question's.
         pub const QUERY_INDEX: usize = 203; // u8
         pub const NAME_LEN: usize = 204; // u8
-        /// [`crate::topic_id`] of the question under [`crate::BASE_PROGRAM`], for display and for a
-        /// feeds topic of the same terms.
+        /// [`crate::topic_id`] of the question under the base program
+        /// ([`pqtlsn_sol_wire::deployment::BASE_PROGRAM`]), for display and for a feeds topic of
+        /// the same terms.
         pub const TOPIC_ID: usize = 208; // 32
         /// `pqtlsn_wire::digest::template_digest` of the request the server is sent.
         pub const TEMPLATE: usize = 240; // 32
@@ -201,13 +184,15 @@ pub mod refuse {
     pub const ACCOUNT: u32 = 2;
     /// The bet is not in a state that takes this instruction, or its time has not come or passed.
     pub const STATE: u32 = 3;
-    /// A seat is not a seat of [`crate::BASE_PROGRAM`], or not owned by whom the bet says.
+    /// A seat is not a seat of the base program
+    /// ([`pqtlsn_sol_wire::deployment::BASE_PROGRAM`]), or not owned by whom the bet says.
     pub const SEAT: u32 = 4;
     /// `Accept` named other terms than the bet's.
     pub const TERMS_HASH: u32 = 5;
     /// The signer is not the party the instruction needs.
     pub const PARTY: u32 = 6;
-    /// The request account is not a request of [`crate::BASE_PROGRAM`] at its own address.
+    /// The request account is not a request of the base program
+    /// ([`pqtlsn_sol_wire::deployment::BASE_PROGRAM`]) at its own address.
     pub const NOT_REQUEST: u32 = 10;
     pub const NOT_FULFILLED: u32 = 11;
     /// Not a joint request (R8).
@@ -464,8 +449,8 @@ pub struct Evidence {
 
 /// Whether request account bytes `req` are a reading of the bet's question (FEEDS.md §0.1 R2 to
 /// R10, with the bet's terms), and what it is evidence of. The caller checked R1: the account is
-/// [`BASE_PROGRAM`]'s, at the request address of the requester and nonce it records. The
-/// seat is identified by its address alone (R6): the bet pinned it, after checking it was a seat
+/// [`pqtlsn_sol_wire::deployment::BASE_PROGRAM`]'s, at the request address of the requester and
+/// nonce it records. The seat is identified by its address alone (R6): the bet pinned it, after checking it was a seat
 /// of the base program owned by whom the bet says, and a seat's address never names another seat,
 /// so a seat closed since cannot void what it signed.
 ///
@@ -703,8 +688,9 @@ impl<'a> Propose<'a> {
             && self.accept_deadline_slot.checked_add(self.window_slots).is_some_and(|t| self.expiry_slot > t)
     }
 
-    /// Write the terms into a new bet's bytes (the head is the program's).
-    pub fn write<H: Keccak>(&self, h: &H, party_a: &[u8; 32], seats: &[[u8; 32]], bet: &mut [u8]) -> Option<()> {
+    /// Write the terms into a new bet's bytes (the head is the program's); `base` is the base
+    /// program the bet's topic is read from.
+    pub fn write<H: Keccak>(&self, h: &H, base: &[u8; 32], party_a: &[u8; 32], seats: &[[u8; 32]], bet: &mut [u8]) -> Option<()> {
         use layout::bet as B;
         let put = |b: &mut [u8], at: usize, v: &[u8]| -> Option<()> {
             b.get_mut(at..at + v.len())?.copy_from_slice(v);
@@ -739,7 +725,7 @@ impl<'a> Propose<'a> {
                 self.name.len() as u8,
             ],
         )?;
-        put(bet, B::TOPIC_ID, &topic_id(h, &BASE_PROGRAM, self.name, &self.template, self.query_index, self.query, self.max_skew_s))?;
+        put(bet, B::TOPIC_ID, &topic_id(h, base, self.name, &self.template, self.query_index, self.query, self.max_skew_s))?;
         put(bet, B::TEMPLATE, &self.template)?;
         let (own, neutral) = seats.split_at_checked(2)?;
         put(bet, B::SEAT_A, &own[0])?;

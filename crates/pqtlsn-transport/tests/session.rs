@@ -173,7 +173,7 @@ fn a_wrong_key_link_first_then_the_seat_and_the_session_completes() {
     let (mut session, _permit) = connect_prover_first(
         cfg,
         policy.clone(),
-        // As `pqtlsn prove` takes a link (`DirectEndpoints::accept`): claimed at once, so the
+        // As `pqtlsn notarize --notary-webtransport` takes a link (`DirectEndpoints::accept`): claimed at once, so the
         // listener does not close it at the unproved hello timeout while the session runs.
         |step| {
             l.accept(step).map(|a| {

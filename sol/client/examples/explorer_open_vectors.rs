@@ -10,7 +10,6 @@
 #[allow(dead_code, unused_imports)]
 mod open_concludes;
 
-use base64::Engine as _;
 use pqtlsn_crypto::hex;
 use pqtlsn_sbf_crypto::hkdf;
 use pqtlsn_sol_extract::{Extractor, Query, Seg, TYPE_NUMBER, TYPE_STRING};
@@ -34,7 +33,6 @@ const CASES: usize = 160;
 const MAX_BUFFER: usize = 2500;
 
 fn main() {
-    let b64 = base64::engine::general_purpose::STANDARD;
     let queries = [
         Query::json(b"application/json", &[Seg::Key(b"data"), Seg::Key(b"price")], TYPE_NUMBER, 1 << 20, false).unwrap(),
         Query::json(b"application/json", &[Seg::Key(b"data")], TYPE_STRING, 1 << 20, false).unwrap(),
@@ -83,7 +81,7 @@ fn main() {
         };
         out.push(serde_json::json!({
             "secret": hex(&secret),
-            "buffer": b64.encode(&buf),
+            "buffer": pqtlsn_crypto::base64(&buf),
             "check": check,
             "queries": qs.iter().map(|q| hex(&q.encode())).collect::<Vec<_>>(),
             "outcome": { "state": state, "code": code, "query": query },

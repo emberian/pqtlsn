@@ -746,8 +746,12 @@ impl SessionParty {
             let deferred = cfg.release == table::Release::Deferred;
             let acceptable = acceptable && (!deferred || request_shape);
             // Deferred release: the application fixes the commitment to the response for this
-            // statement before anything is opened or signed.
-            let acceptable = acceptable && (!deferred || self.hold.as_mut().is_some_and(|h| h.committed(&stmt_bytes).is_ok()));
+            // statement before anything is opened or signed. Its refusal ends the session with
+            // its reason (the seat's error, so its log and the prover see why): a deferred session
+            // has one seat (`Config::check`), so no other seat's signature is lost by it.
+            if acceptable && deferred {
+                self.hold.as_mut().ok_or(MpcError::Refused(crate::release::NOT_SERVED.why))?.committed(&stmt_bytes)?;
+            }
             // The statement (or, deferred, the commitment) fixes the response, so the inputs can
             // be opened now.
             let acceptable = match self.gtp.as_mut() {
@@ -755,8 +759,10 @@ impl SessionParty {
                 None => acceptable,
             };
             // Deferred: this seat releases its share where the application holds it before
-            // anything goes to the prover.
-            let acceptable = acceptable && (!deferred || self.deferred_release(&stmt_bytes).is_ok());
+            // anything goes to the prover; a refusal there ends the session the same way.
+            if acceptable && deferred {
+                self.deferred_release(&stmt_bytes)?;
+            }
             let message = acceptable.then(|| stmt_bytes.clone());
             let sig = match &message {
                 Some(m) => {
@@ -1190,7 +1196,10 @@ mod tests {
         let ledger = new_ledger();
         let (mut s, _) = synthetic_deferred(&ledger);
         s.parties[0].set_deferred_prover(Arc::new(Withholding));
-        assert!(s.commit_and_release(&statement(&s, RESP)).is_err());
+        // The seat's application refuses, and the session ends with its reason.
+        let why = MpcError::Refused("no commitment within the wait");
+        assert_eq!(s.commit_and_release(&statement(&s, RESP)).err(), Some(why.clone()));
+        assert_eq!(s.last_errors[1], Some(why), "the seat's own result");
         assert!(s.parties[1..].iter().all(|p| !p.released && p.signed_statement.is_none()));
         assert_eq!(ledger.entry(&ACCT).unwrap(), crate::release::Entry::default(), "nothing committed, nothing released");
     }

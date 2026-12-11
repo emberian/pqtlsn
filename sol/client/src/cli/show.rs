@@ -1,0 +1,243 @@
+//! `pqtlsn-sol show <ADDRESS>`: any account sol-pqtlsn or one of its applications made, recognised
+//! by its owner and its magic.
+
+use crate::ctx::{Ctx, Global};
+use crate::net::addr;
+use crate::out::{b58, dregg, iso_date, Out};
+use crate::profile::Res;
+use pqtlsn_sol_extract::{Query, Seg, EXTRACT_JSON, TYPE_BOOL, TYPE_NULL, TYPE_NUMBER, TYPE_RAW, TYPE_STRING};
+use pqtlsn_sol_seat::soltx::Address;
+use pqtlsn_sol_wire::account::{request as rq, seat as st};
+use serde_json::json;
+
+/// Show an account: a request, a seat, a bet, a topic, an attestation, a sentry record, a
+/// consumer; whatever the address holds, decoded.
+#[derive(clap::Args)]
+pub struct Args {
+    /// The account (base58), or a seat's name in the profile.
+    pub address: String,
+}
+
+pub fn run(g: &Global, a: Args, out: &mut Out) -> Res<()> {
+    let ctx = Ctx::load(g)?;
+    let address = match ctx.profile.seats.get(&a.address) {
+        Some(s) => addr("seat", s.account.as_deref().ok_or_else(|| format!("seat \"{}\" has no account yet", a.address))?)?,
+        None => addr("address", &a.address)?,
+    };
+    let acc = ctx.chain.account(&address)?.ok_or_else(|| {
+        format!(
+            "{}: no account there at {} commitment (never created, closed, or not yet {})",
+            a.address,
+            ctx.chain.commitment(),
+            ctx.chain.commitment()
+        )
+    })?;
+    out.set("address", b58(&address));
+    out.set("owner", b58(&acc.owner));
+    if acc.owner == ctx.base() {
+        if rq::is_request(&acc.data) {
+            return request(&ctx, &address, &acc.data, out);
+        }
+        if acc.data.get(..8) == Some(&st::MAGIC[..]) || acc.data.get(..8) == Some(&st::CLOSED_MAGIC[..]) {
+            return seat(&ctx, &address, &acc.data, out);
+        }
+        if super::seat::describe(&ctx, &address, &acc.data, out)? {
+            return Ok(());
+        }
+    }
+    if acc.owner == crate::SYSTEM && acc.data.is_empty() {
+        return wallet(&ctx, &address, acc.lamports, out);
+    }
+    if acc.owner == crate::TOKEN_2022 && acc.data.get(..32) == Some(&ctx.mint()?[..]) {
+        let owner = arr32(&acc.data, 32);
+        let amount = crate::token::amount(&acc.data);
+        out.line(format!("DREGG account {} of {}: {} DREGG", b58(&address), b58(&owner), dregg(amount)));
+        out.set("kind", "dregg_account");
+        out.set("account_owner", b58(&owner));
+        out.set("amount", amount);
+        return Ok(());
+    }
+    for describe in [super::escrow::describe, super::feeds::describe, super::lockfile::describe, super::sentry::describe, super::consumer::describe] {
+        if describe(&ctx, &address, &acc.data, out)? {
+            return Ok(());
+        }
+    }
+    let magic = acc.data.get(..8).map(|m| String::from_utf8_lossy(m).into_owned()).unwrap_or_default();
+    Err(format!(
+        "{}: an account of {} ({} bytes, starting {magic:?}) that this client does not know: not one of the programs of profile \"{}\"",
+        b58(&address),
+        b58(&acc.owner),
+        acc.data.len(),
+        ctx.name
+    ))
+}
+
+/// A wallet: its SOL and its DREGG account.
+fn wallet(ctx: &Ctx, address: &Address, lamports: u64, out: &mut Out) -> Res<()> {
+    let token = ctx.token_of(address)?;
+    let dregg_held = ctx.chain.account(&token)?.map(|a| crate::token::amount(&a.data));
+    let sol = format!("{}.{:09}", lamports / 1_000_000_000, lamports % 1_000_000_000);
+    let sol = sol.trim_end_matches('0').trim_end_matches('.');
+    let held = dregg_held.map_or_else(|| "no DREGG account".to_string(), |n| format!("{} DREGG in {}", dregg(n), b58(&token)));
+    out.line(format!("wallet {}: {sol} SOL, {held}", b58(address)));
+    out.set("kind", "wallet");
+    out.set("lamports", lamports);
+    out.set("token", b58(&token));
+    out.set("dregg", dregg_held);
+    Ok(())
+}
+
+fn u64_at(d: &[u8], at: usize) -> u64 {
+    d.get(at..at + 8).map_or(0, |b| u64::from_le_bytes(b.try_into().expect("8 bytes")))
+}
+
+fn u32_at(d: &[u8], at: usize) -> u32 {
+    d.get(at..at + 4).map_or(0, |b| u32::from_le_bytes(b.try_into().expect("4 bytes")))
+}
+
+fn arr32(d: &[u8], at: usize) -> [u8; 32] {
+    d.get(at..at + 32).and_then(|b| b.try_into().ok()).unwrap_or([0; 32])
+}
+
+/// What a query asks, as a reader says it: `/result/unixtime as number`, `bytes 0..64 of
+/// text/plain`.
+#[must_use]
+pub fn describe_query(q: &Query) -> String {
+    let ty = match q.expected_type {
+        TYPE_RAW => "raw",
+        TYPE_STRING => "string",
+        TYPE_NUMBER => "number",
+        TYPE_BOOL => "bool",
+        TYPE_NULL => "null",
+        _ => "?",
+    };
+    let ctype = String::from_utf8_lossy(q.content_type()).into_owned();
+    let what = if q.extract_kind == EXTRACT_JSON {
+        let mut p = String::new();
+        let mut i = 0;
+        while let Some(s) = q.segment(i) {
+            match s {
+                Seg::Key(k) => p.push_str(&format!("/{}", String::from_utf8_lossy(k).replace('~', "~0").replace('/', "~1"))),
+                Seg::Index(n) => p.push_str(&format!("/{n}")),
+            }
+            i += 1;
+        }
+        format!("{} as {ty}", if p.is_empty() { "/".into() } else { p })
+    } else {
+        format!("bytes {}..{}", q.range_offset, u64::from(q.range_offset) + u64::from(q.range_len))
+    };
+    let date = if q.require_date != 0 { ", Date required" } else { "" };
+    if ctype.is_empty() {
+        format!("{what}{date}")
+    } else {
+        format!("{what} of {ctype}{date}")
+    }
+}
+
+/// A seat's name in the profile, or its address.
+fn seat_label(ctx: &Ctx, seat: &Address) -> String {
+    let a = b58(seat);
+    ctx.profile.seats.iter().find(|(_, s)| s.account.as_deref() == Some(a.as_str())).map_or(a.clone(), |(n, _)| format!("{n} ({a})"))
+}
+
+fn request(ctx: &Ctx, address: &Address, d: &[u8], out: &mut Out) -> Res<()> {
+    let state = d[rq::STATE];
+    let settled = d[rq::SETTLED] != 0;
+    let name = rq::state_name(state);
+    out.line(format!("request {} {name}{}", b58(address), if settled { ", settled" } else { "" }));
+    out.set("kind", "request");
+    out.set("state", name);
+    out.set("settled", settled);
+    let url_len = usize::from(u16::from_le_bytes([d[rq::URL_LEN], d[rq::URL_LEN + 1]])).min(rq::MAX_URL);
+    let url = String::from_utf8_lossy(&d[rq::URL..rq::URL + url_len]).into_owned();
+    let n = usize::from(d[rq::N_QUERIES]);
+    let queries: Vec<String> = (0..n)
+        .filter_map(|k| d.get(rq::QUERY + k * rq::QUERY_STRIDE..rq::QUERY + k * rq::QUERY_STRIDE + rq::QUERY_SIZE))
+        .map(|b| Query::decode(b).map_or_else(|_| "(an unreadable query)".into(), |q| describe_query(&q)))
+        .collect();
+    out.line(format!("  asked   {url}  {}", queries.join("; ")));
+    out.set("url", url);
+    out.set("queries", queries);
+    let mode = if d[rq::MODE] == rq::MODE_SELF { "self-proving" } else { "pool" };
+    out.line(format!("  seat    {}   {mode}", seat_label(ctx, &arr32(d, rq::SEAT))));
+    out.set("seat", b58(&arr32(d, rq::SEAT)));
+    out.set("requester", b58(&arr32(d, rq::REQUESTER)));
+    out.set("mode", mode);
+    let submitter = arr32(d, rq::SUBMITTER);
+    if submitter != [0; 32] {
+        out.line(format!("  prover  {}", b58(&submitter)));
+        out.set("submitter", b58(&submitter));
+    }
+    if state == rq::FAULTED {
+        let code = u32_at(d, rq::RESULT_CODE);
+        let kind = ["?", "a bad tag", "a padded record", "a content type", "an alert", "a record after close_notify", "no close_notify"];
+        let why =
+            format!("record {}: {} (the submitter committed what its check refused)", code >> 8, kind.get((code & 0xff) as usize).unwrap_or(&"?"));
+        out.line(format!("  faulted {why}"));
+        out.set("fault", why);
+    } else if let Some(ans) = pqtlsn_sol_wire::account::answer(d) {
+        let value = String::from_utf8_lossy(ans.value).into_owned();
+        out.line(format!("  answer  {value:?}  date {}  slot {}", iso_date(ans.date_unix), ans.slot));
+        out.set("value", value);
+        out.set("date", ans.date_unix);
+        out.set("slot", ans.slot);
+    } else if state >= rq::UNANSWERED {
+        let code = u32_at(d, rq::RESULT_CODE);
+        out.line(format!("  result  code {code:#x}"));
+        out.set("result_code", code);
+    } else {
+        out.line(format!("  until   slot {} (deadline)", u64_at(d, rq::DEADLINE_SLOT)));
+    }
+    out.set("deadline_slot", u64_at(d, rq::DEADLINE_SLOT));
+    if let Some(f) = pqtlsn_sol_wire::account::fees(d) {
+        let when = if settled { "settled" } else { "escrowed" };
+        let prover = if f.prover > 0 { format!("prover {} DREGG, ", dregg(f.prover)) } else { String::new() };
+        out.line(format!("  fees    {prover}seat {} DREGG, builders {} DREGG ({when})", dregg(f.seat), dregg(f.builder())));
+        out.set("fees", json!({"prover": f.prover, "seat": f.seat, "builders": f.builder(), "total": f.total()}));
+    }
+    if rq::check(d).unwrap_or(0) != 0 {
+        out.line(format!("  check   the response is checked in the computation; a pool prover's bond {} DREGG", dregg(rq::bond(d).unwrap_or(0))));
+    }
+    Ok(())
+}
+
+fn seat(ctx: &Ctx, address: &Address, d: &[u8], out: &mut Out) -> Res<()> {
+    out.set("kind", "seat");
+    if d.get(..8) == Some(&st::CLOSED_MAGIC[..]) {
+        let owner = st::owner(d).unwrap_or([0; 32]);
+        out.line(format!("seat {} CLOSED (owner {})", b58(address), b58(&owner)));
+        out.set("state", "CLOSED");
+        out.set("seat_owner", b58(&owner));
+        return Ok(());
+    }
+    let owner = arr32(d, st::OWNER);
+    let expiry = u64_at(d, st::EXPIRY);
+    let leaves = d.get(st::LEAVES..st::LEAVES + 128).map_or(0, |b| b.iter().map(|x| x.count_zeros()).sum::<u32>());
+    let attested = u32_at(d, st::ATTESTED_UNTIL);
+    let link = arr32(d, st::LINK_KEY);
+    let slot = ctx.chain.slot().unwrap_or(0);
+    let state = if expiry <= slot { "EXPIRED" } else { "LIVE" };
+    out.line(format!("seat {} {state}", seat_label(ctx, address)));
+    out.line(format!("  owner   {}", b58(&owner)));
+    out.line(format!(
+        "  key     epoch {}, {leaves} of 1,024 leaves unused (a release or a rotation spends one), expires at slot {expiry}",
+        u32_at(d, st::EPOCH)
+    ));
+    out.line(format!("  link    {} (Keccak-256 of its ML-DSA-87 key)", pqtlsn_crypto::hex(&link)));
+    if attested != 0 {
+        out.line(format!("  attested until {}", iso_date(u64::from(attested))));
+    }
+    if let Some((name, s)) = ctx.profile.seats.iter().find(|(_, s)| s.account.as_deref() == Some(b58(address).as_str())) {
+        if let Some(tcp) = &s.tcp {
+            out.line(format!("  reach   {tcp} (profile seat \"{name}\")"));
+        }
+    }
+    out.set("state", state);
+    out.set("seat_owner", b58(&owner));
+    out.set("epoch", u32_at(d, st::EPOCH));
+    out.set("leaves_unused", leaves);
+    out.set("expiry_slot", expiry);
+    out.set("link_key_hash", pqtlsn_crypto::hex(&link));
+    out.set("attested_until", attested);
+    Ok(())
+}

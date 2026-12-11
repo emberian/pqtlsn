@@ -4,33 +4,34 @@
 //!
 //! ```sh
 //! (cd sol/program && cargo-build-sbf --arch v3 -- --ignore-rust-version)
-//! (cd sol/escrow && PQTLSN_ESCROW_BASE_PROGRAM=BcGQUH7bqpdZuDGgUuDFgSAmKw2bjynjj4e29g34JJdz \
+//! (cd sol/escrow && SOL_PQTLSN_BASE_PROGRAM=BcGQUH7bqpdZuDGgUuDFgSAmKw2bjynjj4e29g34JJdz \
 //!   cargo-build-sbf --arch v3 --sbf-out-dir ../target/deploy/litesvm -- --ignore-rust-version)
 //! ```
+//! (`.github/workflows/ci.yml` builds every application program so, into the same directory.)
 //! Seats are created by the base program's own `CreateSeat`. One test takes a
 //! request the base program fulfilled itself (a canned TLS session sealed with real
 //! ChaCha20-Poly1305, released under a real Jorts Everyday80 key, opened on-chain); the others
 //! place FULFILLED request accounts owned by the base program at their request addresses, to
 //! reach every row of the settlement table and every refusal with chosen values, seats and dates.
 
+mod common;
+
+use common::*;
 use litesvm::LiteSVM;
 use pqtlsn_crypto::keccak::Keccak256;
 use pqtlsn_escrow::layout::bet as B;
 use pqtlsn_escrow::{refuse, rule, state, Propose};
 use pqtlsn_sol_client::escrow::EscrowIx;
-use pqtlsn_sol_client::{canned, dregg_mint, token, token_2022, writes, Ix, WRITE_BYTES};
+use pqtlsn_sol_client::{canned, token, Ix, DREGG_MINT_MAINNET, TOKEN_2022};
 use pqtlsn_sol_extract::{Query, Seg, TYPE_NUMBER, TYPE_STRING};
+use pqtlsn_sol_seat::commit::{self, Commitment};
 use pqtlsn_sol_seat::jorts::JortsKey;
+use pqtlsn_sol_seat::soltx;
 use pqtlsn_sol_wire::account::{request as rq, seat as st, REQUEST_SEED};
 use pqtlsn_sol_wire::release::SeatRelease;
 use pqtlsn_wire::digest;
-use solana_account::Account;
-use solana_address::Address;
-use solana_compute_budget_interface::ComputeBudgetInstruction;
-use solana_instruction::Instruction;
 use solana_keypair::Keypair;
-use solana_signer::Signer;
-use solana_transaction::Transaction;
+use solana_transaction::versioned::VersionedTransaction;
 use std::path::PathBuf;
 
 const GENESIS: [u8; 32] = [7; 32];
@@ -68,7 +69,7 @@ fn b_key() -> JortsKey {
 }
 
 struct World {
-    svm: LiteSVM,
+    svm: Svm,
     base: Address,
     ix: Ix,
     esc: EscrowIx,
@@ -89,31 +90,37 @@ struct World {
     cu: Vec<(String, u64)>,
 }
 
-fn token_acct(svm: &mut LiteSVM, owner: &Address, amount: u64) -> Address {
-    let a = Address::new_unique();
-    let acct =
-        Account { lamports: 10_000_000, data: token::account(&dregg_mint(), owner, amount), owner: token_2022(), executable: false, rent_epoch: 0 };
-    svm.set_account(a, acct).unwrap();
+fn token_acct(svm: &mut Svm, owner: &Address, amount: u64) -> Address {
+    let a = unique();
+    svm.set_account(a, account(&TOKEN_2022, 10_000_000, token::account(&DREGG_MINT_MAINNET, owner, amount))).unwrap();
     a
+}
+
+/// The legacy transaction `send` sends: a compute-unit limit, then `ixs`, `payer` paying and
+/// signing alone.
+fn tx(ixs: &[Instruction], payer: &Keypair, blockhash: solana_message::Hash) -> VersionedTransaction {
+    let mut all = vec![soltx::compute_budget(1_400_000, 0)[0].clone()];
+    all.extend_from_slice(ixs);
+    legacy_tx(&all, payer, &[], blockhash)
 }
 
 impl World {
     fn new() -> Self {
-        let mut svm = LiteSVM::new();
-        let base = Address::new_from_array([0x9d; 32]);
-        let esc = Address::new_from_array([0xe5; 32]);
+        let mut svm = Svm(LiteSVM::new());
+        let base = [0x9d; 32];
+        let esc = [0xe5; 32];
         svm.add_program_from_file(base, so("SOL_PQTLSN_SO", "pqtlsn_sol_program.so")).expect("the base program");
         svm.add_program_from_file(esc, so("SOL_ESCROW_SO", "litesvm/pqtlsn_escrow.so")).expect("the escrow program: see this file's header");
         let mut clock: solana_clock::Clock = svm.get_sysvar();
         clock.slot = 1_000;
         clock.unix_timestamp = START_UNIX;
         svm.set_sysvar(&clock);
-        let mint = dregg_mint();
-        let m = Account { lamports: 10_000_000, data: token::mint(&mint, 10_000_000_000), owner: token_2022(), executable: false, rent_epoch: 0 };
-        svm.set_account(mint, m).unwrap();
-        let builder = pqtlsn_sol_client::builder_token();
-        let img = token::associated_account(&mint, &pqtlsn_sol_client::builder_owner(), 0);
-        svm.set_account(builder, Account { lamports: 10_000_000, data: img, owner: token_2022(), executable: false, rent_epoch: 0 }).unwrap();
+        let mint = DREGG_MINT_MAINNET;
+        let builder_owner = pqtlsn_sol_wire::base58_32(pqtlsn_sol_wire::account::request::BUILDER_OWNER_MAINNET.as_bytes());
+        let ix = Ix::new(base, mint, builder_owner);
+        svm.set_account(mint, account(&TOKEN_2022, 10_000_000, token::mint(&mint, 10_000_000_000))).unwrap();
+        let img = token::associated_account(&mint, &builder_owner, 0);
+        svm.set_account(ix.builder_token(), account(&TOKEN_2022, 10_000_000, img)).unwrap();
         let (a, b, n) = (Keypair::new(), Keypair::new(), Keypair::new());
         for k in [&a, &b, &n] {
             svm.airdrop(&k.pubkey(), 10_000_000_000).unwrap();
@@ -123,18 +130,18 @@ impl World {
         let mut w = World {
             svm,
             base,
-            ix: Ix::new(base),
-            esc: EscrowIx { program: esc },
+            ix,
+            esc: EscrowIx { program: esc, mint },
             a,
             b,
             n,
             a_token,
             b_token,
-            seat_a: Address::default(),
-            seat_b: Address::default(),
+            seat_a: [0; 32],
+            seat_b: [0; 32],
             neutral: Vec::new(),
-            old_b: Address::default(),
-            stranger: Address::default(),
+            old_b: [0; 32],
+            stranger: [0; 32],
             nonce: 0,
             cu: Vec::new(),
         };
@@ -157,9 +164,7 @@ impl World {
 
     fn send(&mut self, label: &str, ixs: &[Instruction], payer: &Keypair) -> Result<u64, String> {
         self.svm.expire_blockhash();
-        let mut all = vec![ComputeBudgetInstruction::set_compute_unit_limit(1_400_000)];
-        all.extend_from_slice(ixs);
-        let tx = Transaction::new_signed_with_payer(&all, Some(&payer.pubkey()), &[payer], self.svm.latest_blockhash());
+        let tx = tx(ixs, payer, self.svm.latest_blockhash());
         let bytes = wincode::serialize(&tx).unwrap().len();
         assert!(bytes <= 1232, "{label}: {bytes} B");
         match self.svm.send_transaction(tx) {
@@ -204,7 +209,7 @@ impl World {
     fn terms<'a>(&self, id: u64, q: u8, n_neutral: u8, query: &'a [u8], keys: &'a [u8]) -> Propose<'a> {
         let slot = self.now().0;
         Propose {
-            party_b: self.b.pubkey().to_bytes(),
+            party_b: self.b.pubkey(),
             id,
             stake_a: STAKE_A,
             stake_b: STAKE_B,
@@ -264,9 +269,9 @@ impl World {
     /// `bend` changes its bytes before it is placed.
     fn reading_with(&mut self, seat: &Address, value: &[u8], date: u64, bend: &dyn Fn(&mut Vec<u8>)) -> Address {
         self.nonce += 1;
-        let requester = Address::new_unique();
+        let requester = unique();
         let nonce = self.nonce.to_le_bytes();
-        let (addr, bump) = Address::find_program_address(&[REQUEST_SEED, requester.as_ref(), &nonce], &self.base);
+        let (addr, bump) = soltx::find_program_address(&[REQUEST_SEED, requester.as_ref(), &nonce], &self.base).unwrap();
         let mut d = vec![0u8; rq::QUERY + rq::QUERY_STRIDE];
         d[..8].copy_from_slice(&rq::MAGIC);
         d[rq::STATE] = rq::FULFILLED;
@@ -285,7 +290,7 @@ impl World {
         d[rq::QUERY..rq::QUERY + rq::QUERY_SIZE].copy_from_slice(&price_query().encode());
         bend(&mut d);
         let lamports = self.svm.minimum_balance_for_rent_exemption(d.len());
-        self.svm.set_account(addr, Account { lamports, data: d, owner: self.base, executable: false, rent_epoch: 0 }).unwrap();
+        self.svm.set_account(addr, account(&self.base, lamports, d)).unwrap();
         addr
     }
 
@@ -552,12 +557,12 @@ fn a_reading_of_another_question_or_account_is_refused() {
     // The bytes of a good reading at an address that is not its request address.
     let good = w.reading(&n0, b"0.0421");
     let mut acct = w.svm.get_account(&good).unwrap();
-    let elsewhere = Address::new_unique();
+    let elsewhere = unique();
     w.svm.set_account(elsewhere, acct.clone()).unwrap();
     assert!(custom(&w.submit(bet, elsewhere).unwrap_err(), refuse::NOT_REQUEST), "not at its request address");
     // The same bytes under another program.
-    acct.owner = Address::new_unique();
-    let other = Address::new_unique();
+    acct.owner = sdk(&unique());
+    let other = unique();
     w.svm.set_account(other, acct).unwrap();
     assert!(custom(&w.submit(bet, other).unwrap_err(), refuse::NOT_REQUEST), "another program's account");
     assert_eq!(w.data(&bet)[B::STATE], state::ACTIVE, "nothing recorded");
@@ -571,7 +576,7 @@ fn a_reading_of_another_question_or_account_is_refused() {
 #[test]
 fn a_bet_reads_only_the_base_program_it_was_built_for() {
     let mut w = World::new();
-    let x = Address::new_from_array([0x66; 32]);
+    let x = [0x66; 32];
     let (qb, keys) = (price_query().encode(), SPKI);
     let p = w.terms(1, 1, 1, &qb, &keys);
     // Each seat, copied under the attacker's program at the seat address of its own digest there.
@@ -581,9 +586,9 @@ fn a_bet_reads_only_the_base_program_it_was_built_for() {
         .map(|s| {
             let mut acct = w.svm.get_account(s).unwrap();
             let digest: [u8; 32] = acct.data[st::DIGEST..st::DIGEST + 32].try_into().unwrap();
-            let (at, bump) = Address::find_program_address(&[pqtlsn_sol_wire::account::SEAT_SEED, &digest], &x);
+            let (at, bump) = soltx::find_program_address(&[pqtlsn_sol_wire::account::SEAT_SEED, &digest], &x).unwrap();
             acct.data[st::BUMP] = bump;
-            acct.owner = x;
+            acct.owner = sdk(&x);
             w.svm.set_account(at, acct).unwrap();
             at
         })
@@ -592,7 +597,7 @@ fn a_bet_reads_only_the_base_program_it_was_built_for() {
     // The old `Propose` data, which named a base program after the query index: refused whole.
     let mut d = w.esc.propose(w.a.pubkey(), w.a_token, &w.seats(1), &p).data;
     let at = d.len() - rq::QUERY_SIZE - 1 - NAME.len() - 32;
-    d.splice(at..at, x.to_bytes());
+    d.splice(at..at, x);
     let a = w.a.insecure_clone();
     let mut ix = w.esc.propose(a.pubkey(), w.a_token, &w.seats(1), &p);
     ix.data = d;
@@ -603,13 +608,13 @@ fn a_bet_reads_only_the_base_program_it_was_built_for() {
     let n0 = w.neutral[0];
     let good = w.reading(&n0, b"0.0421");
     let mut acct = w.svm.get_account(&good).unwrap();
-    let requester = Address::new_unique();
+    let requester = unique();
     let nonce = 9u64.to_le_bytes();
-    let (at, bump) = Address::find_program_address(&[REQUEST_SEED, requester.as_ref(), &nonce], &x);
+    let (at, bump) = soltx::find_program_address(&[REQUEST_SEED, requester.as_ref(), &nonce], &x).unwrap();
     acct.data[rq::REQUESTER..rq::REQUESTER + 32].copy_from_slice(requester.as_ref());
     acct.data[rq::NONCE..rq::NONCE + 8].copy_from_slice(&nonce);
     acct.data[rq::BUMP] = bump;
-    acct.owner = x;
+    acct.owner = sdk(&x);
     w.svm.set_account(at, acct).unwrap();
     assert!(custom(&w.submit(bet, at).unwrap_err(), refuse::NOT_REQUEST), "the attacker's request");
     assert_eq!(w.data(&bet)[B::STATE], state::ACTIVE, "nothing recorded");
@@ -797,10 +802,10 @@ fn the_base_programs_own_reading_is_evidence_and_closing_its_accounts_changes_no
     );
     let sats = [0x3c; 32];
     let ctx = canned::Context {
-        program_id: w.base.to_bytes(),
+        program_id: w.base,
         genesis: GENESIS,
-        request_account: req.to_bytes(),
-        submitter: a.pubkey().to_bytes(),
+        request_account: req,
+        submitter: a.pubkey(),
         server_id: digest::server_id(&Keccak256, NAME, &SPKI).unwrap(),
         template: template(),
         time_unix: w.now().1 as u64,
@@ -808,17 +813,29 @@ fn the_base_programs_own_reading_is_evidence_and_closing_its_accounts_changes_no
     let s = canned::session(&ctx, sats, [0x3c; 32], canned::records(&canned::Spec::new(resp.as_bytes()), &sats));
     let buf = s.buffer();
     let rent = w.svm.minimum_balance_for_rent_exemption(rq::BUFFER_HEAD + buf.len());
-    let mut ixs = w.ix.create_buffer(a.pubkey(), req, buf.len() as u32, rent);
-    ixs.push(w.ix.commit(a.pubkey(), req, w.seat_b, &s.statement_bytes(), buf.len() as u32));
-    w.send("commit", &ixs, &a).unwrap();
-    for (off, bytes) in writes(&buf, WRITE_BYTES) {
-        w.send("write", &[w.ix.write(a.pubkey(), req, off, bytes)], &a).unwrap();
+    let statement = s.statement_bytes();
+    let c = Commitment {
+        program: w.base,
+        submitter: a.pubkey(),
+        request: req,
+        seat: w.seat_b,
+        statement: &statement,
+        records: &buf,
+        pad: s.pad,
+        salt: s.salt,
+    };
+    // The buffer, `Commit`, the writes and `Seal`, in legacy transactions `send` takes.
+    let blockhash = w.svm.latest_blockhash();
+    let fits = |ixs: &[Instruction]| wincode::serialize(&tx(ixs, &a, blockhash)).unwrap().len() <= soltx::LEGACY_MAX;
+    for stage in commit::upload(&c, true, rent, fits) {
+        for ixs in stage {
+            w.send("upload", &ixs, &a).unwrap();
+        }
     }
-    w.send("seal", &[w.ix.seal(a.pubkey(), req, &s.pad, &s.salt, &buf)], &a).unwrap();
     // B's seat releases: it saw the session, and its release is what makes the answer readable.
     let rel = SeatRelease {
-        program_id: w.base.to_bytes(),
-        request: req.to_bytes(),
+        program_id: w.base,
+        request: req,
         statement_digest: s.statement_digest(),
         resp_commit: s.resp_commit,
         n_records: s.records.len() as u32,
@@ -826,7 +843,7 @@ fn the_base_programs_own_reading_is_evidence_and_closing_its_accounts_changes_no
     };
     let sig = b_key().sign(5, &rel.digest(&Keccak256), &[5; 20]).unwrap();
     w.send("release", &[w.ix.release(n.pubkey(), req, w.seat_b, &rel.masked, &sig)], &n).unwrap();
-    let buffer = Address::new_from_array(w.data(&req)[rq::BUFFER..rq::BUFFER + 32].try_into().unwrap());
+    let buffer: Address = w.data(&req)[rq::BUFFER..rq::BUFFER + 32].try_into().unwrap();
     while w.data(&req)[rq::STATE] == rq::RELEASED {
         w.send("open", &[w.ix.open(n.pubkey(), req, buffer, pqtlsn_sol_client::open_budget(1))], &n).unwrap();
     }

@@ -1,25 +1,25 @@
 //! The lockfile attestation (`sol/lockfile`) with the registry sentry (`sol/sentry`) in LiteSVM:
-//! both programs built for SBF v3 (`cargo-build-sbf --arch v3` in each), a DREGG-shaped mint, and
-//! FULFILLED sol-pqtlsn request accounts placed at their addresses (the sentry's reading checks
-//! are its own tests'; what is tested here is what the readings do to an attestation and who is
-//! paid). The subject is this repository's example consumer, loaded as an upgradeable program.
+//! both programs built for SBF v3 against the base program id `[0x9d; 32]`
+//! (`SOL_PQTLSN_BASE_PROGRAM=BcGQUH7bqpdZuDGgUuDFgSAmKw2bjynjj4e29g34JJdz cargo-build-sbf --arch v3
+//! --sbf-out-dir ../target/deploy/litesvm` in each, as `.github/workflows/ci.yml` builds them), a
+//! DREGG-shaped mint, and FULFILLED sol-pqtlsn request accounts placed at their addresses (the
+//! sentry's reading checks are its own tests'; what is tested here is what the readings do to an
+//! attestation and who is paid). The subject is this repository's example consumer, loaded as an upgradeable program.
 
+mod common;
+
+use common::*;
 use litesvm::LiteSVM;
 use pqtlsn_crypto::hex;
 use pqtlsn_crypto::keccak::Keccak256;
 use pqtlsn_lockfile_attestation::{self as la, layout as L, View};
 use pqtlsn_registry_sentry as rs;
 use pqtlsn_sol_client::lockfile::{self as lf, AttIx, Entry, Lock};
-use pqtlsn_sol_client::{dregg_mint, program_data, token, token_2022, SYSTEM};
+use pqtlsn_sol_client::{pda, program_data, token, DREGG_MINT_MAINNET, SYSTEM, TOKEN_2022};
 use pqtlsn_sol_extract::{TYPE_BOOL, TYPE_STRING};
+use pqtlsn_sol_seat::soltx;
 use pqtlsn_sol_wire::account::request as rq;
-use solana_account::Account;
-use solana_address::Address;
-use solana_compute_budget_interface::ComputeBudgetInstruction;
-use solana_instruction::{AccountMeta, Instruction};
 use solana_keypair::Keypair;
-use solana_signer::Signer;
-use solana_transaction::Transaction;
 use std::path::PathBuf;
 
 const HOST: &[u8] = b"crates.io";
@@ -32,23 +32,21 @@ const OSV_HOST: &[u8] = b"api.osv.dev";
 const OSV_SPKI: [u8; 32] = [0x05; 32];
 
 fn so(name: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("../target/deploy/{name}.so"))
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("../target/deploy/litesvm/{name}.so"))
 }
 
-fn token_acct(svm: &mut LiteSVM, owner: &Address, amount: u64) -> Address {
-    let a = Address::new_unique();
-    let acct =
-        Account { lamports: 10_000_000, data: token::account(&dregg_mint(), owner, amount), owner: token_2022(), executable: false, rent_epoch: 0 };
-    svm.set_account(a, acct).unwrap();
+fn token_acct(svm: &mut Svm, owner: &Address, amount: u64) -> Address {
+    let a = unique();
+    svm.set_account(a, account(&TOKEN_2022, 10_000_000, token::account(&DREGG_MINT_MAINNET, owner, amount))).unwrap();
     a
 }
 
-fn balance(svm: &LiteSVM, a: &Address) -> u64 {
+fn balance(svm: &Svm, a: &Address) -> u64 {
     svm.get_account(a).map_or(0, |x| token::amount(&x.data))
 }
 
 struct World {
-    svm: LiteSVM,
+    svm: Svm,
     /// Stands in for sol-pqtlsn: the owner of the request accounts the sentry reads.
     sol: Address,
     sentry_program: Address,
@@ -81,50 +79,50 @@ fn lock3() -> Lock {
 
 impl World {
     fn new() -> Self {
-        let mut svm = LiteSVM::new();
-        let sentry_program = Address::new_from_array([0x5e; 32]);
-        let lockfile_program = Address::new_from_array([0x1f; 32]);
+        let mut svm = Svm(LiteSVM::new());
+        let sentry_program = [0x5e; 32];
+        let lockfile_program = [0x1f; 32];
         svm.add_program_from_file(sentry_program, so("pqtlsn_registry_sentry")).expect("sentry .so");
         svm.add_program_from_file(lockfile_program, so("pqtlsn_lockfile_attestation")).expect("lockfile .so");
-        let subject = Address::new_from_array([0xc0; 32]);
+        let subject = [0xc0; 32];
         svm.add_program_from_file(subject, so("pqtlsn_sol_consumer")).expect("consumer .so");
         let mut clock: solana_clock::Clock = svm.get_sysvar();
         clock.slot = 1_000;
         clock.unix_timestamp = NOW;
         svm.set_sysvar(&clock);
-        let mint = dregg_mint();
-        let m = Account { lamports: 10_000_000, data: token::mint(&mint, 10_000_000_000_000), owner: token_2022(), executable: false, rent_epoch: 0 };
-        svm.set_account(mint, m).unwrap();
+        let mint = DREGG_MINT_MAINNET;
+        svm.set_account(mint, account(&TOKEN_2022, 10_000_000, token::mint(&mint, 10_000_000_000_000))).unwrap();
         let (admin, payer) = (Keypair::new(), Keypair::new());
         for k in [&admin, &payer] {
             svm.airdrop(&k.pubkey(), 100_000_000_000).unwrap();
         }
-        let payer_token = token_acct(&mut svm, &payer.pubkey(), 1_000_000_000);
+        // Enough for the deposit of a lockfile of the most entries the program takes, at quorum 1
+        // (the real lockfile's test posts this workspace's `Cargo.lock`, which grows).
+        let payer_token = token_acct(&mut svm, &payer.pubkey(), la::layout::MAX_ENTRIES as u64 * BOUNTY);
         // The payer is the subject's upgrade authority.
         let pd = program_data(&subject);
         let mut a = svm.get_account(&pd).unwrap();
         a.data[12] = 1;
-        a.data[13..45].copy_from_slice(payer.pubkey().as_ref());
+        a.data[13..45].copy_from_slice(&payer.pubkey());
         svm.set_account(pd, a).unwrap();
-        let sentry = Address::find_program_address(&[rs::layout::sentry::SEED, admin.pubkey().as_ref()], &sentry_program).0;
-        let seats = (0..3).map(|_| Address::new_unique()).collect();
+        let sentry = pda(&[rs::layout::sentry::SEED, &admin.pubkey()], &sentry_program);
+        let seats = (0..3).map(|_| unique()).collect();
         let mut w = World {
             svm,
-            sol: Address::new_from_array([0x9d; 32]),
+            sol: [0x9d; 32],
             sentry_program,
             sentry,
-            att_ix: AttIx { program: lockfile_program },
+            att_ix: AttIx { program: lockfile_program, mint },
             admin,
             payer,
             payer_token,
             subject,
             seats,
             nonce: 1,
-            osv_sentry: Address::default(),
+            osv_sentry: [0; 32],
             watch: lf::Watch::default(),
         };
         let mut d = vec![0u8];
-        d.extend(w.sol.as_ref());
         d.push(rs::SOURCE_CRATES_IO);
         d.push(HOST.len() as u8);
         d.extend(HOST);
@@ -132,16 +130,15 @@ impl World {
         d.push(1);
         d.extend(SPKI);
         d.push(w.seats.len() as u8);
-        w.seats.clone().iter().for_each(|s| d.extend(s.as_ref()));
-        let accounts = vec![AccountMeta::new(w.admin.pubkey(), true), AccountMeta::new(sentry, false), AccountMeta::new_readonly(SYSTEM, false)];
+        w.seats.clone().iter().for_each(|s| d.extend(s));
+        let accounts = vec![AccountMeta::writable_signer(w.admin.pubkey()), AccountMeta::writable(sentry), AccountMeta::readonly(SYSTEM)];
         let admin = w.admin.insecure_clone();
-        w.send(&[Instruction { program_id: sentry_program, accounts, data: d.clone() }], &admin, &[]).unwrap();
+        w.send(&[Instruction { program: sentry_program, accounts, data: d.clone() }], &admin, &[]).unwrap();
         // The OSV sentry: another creator, source OSV, OSV's name and key.
         let osv_admin = Keypair::new();
         w.svm.airdrop(&osv_admin.pubkey(), 1_000_000_000).unwrap();
-        w.osv_sentry = Address::find_program_address(&[rs::layout::sentry::SEED, osv_admin.pubkey().as_ref()], &sentry_program).0;
+        w.osv_sentry = pda(&[rs::layout::sentry::SEED, &osv_admin.pubkey()], &sentry_program);
         let mut d = vec![0u8];
-        d.extend(w.sol.as_ref());
         d.push(rs::SOURCE_OSV);
         d.push(OSV_HOST.len() as u8);
         d.extend(OSV_HOST);
@@ -149,20 +146,18 @@ impl World {
         d.push(1);
         d.extend(OSV_SPKI);
         d.push(w.seats.len() as u8);
-        w.seats.clone().iter().for_each(|s| d.extend(s.as_ref()));
-        let accounts =
-            vec![AccountMeta::new(osv_admin.pubkey(), true), AccountMeta::new(w.osv_sentry, false), AccountMeta::new_readonly(SYSTEM, false)];
-        w.send(&[Instruction { program_id: sentry_program, accounts, data: d }], &osv_admin, &[]).unwrap();
+        w.seats.clone().iter().for_each(|s| d.extend(s));
+        let accounts = vec![AccountMeta::writable_signer(osv_admin.pubkey()), AccountMeta::writable(w.osv_sentry), AccountMeta::readonly(SYSTEM)];
+        w.send(&[Instruction { program: sentry_program, accounts, data: d }], &osv_admin, &[]).unwrap();
         w
     }
 
     fn send(&mut self, ixs: &[Instruction], fee_payer: &Keypair, extra: &[&Keypair]) -> Result<u64, String> {
         self.svm.expire_blockhash();
-        let mut all = vec![ComputeBudgetInstruction::set_compute_unit_limit(1_400_000)];
+        let [limit, _] = soltx::compute_budget(1_400_000, 0);
+        let mut all = vec![limit];
         all.extend_from_slice(ixs);
-        let mut signers = vec![fee_payer];
-        signers.extend_from_slice(extra);
-        let tx = Transaction::new_signed_with_payer(&all, Some(&fee_payer.pubkey()), &signers, self.svm.latest_blockhash());
+        let tx = legacy_tx(&all, fee_payer, extra, self.svm.latest_blockhash());
         let bytes = wincode::serialize(&tx).unwrap().len();
         assert!(bytes <= 1232, "{bytes} B");
         self.svm.send_transaction(tx).map(|m| m.compute_units_consumed).map_err(|e| format!("{:?} {}", e.err, e.meta.logs.join("\n")))
@@ -180,7 +175,7 @@ impl World {
 
     fn track(&mut self, krate: &str, version: &str) {
         let art = self.artifact(krate, version);
-        if self.svm.get_account(&art).is_some_and(|a| a.owner == self.sentry_program) {
+        if self.svm.get_account(&art).is_some_and(|a| raw(&a.owner) == self.sentry_program) {
             return;
         }
         let mut d = vec![2u8, krate.len() as u8];
@@ -188,13 +183,13 @@ impl World {
         d.push(version.len() as u8);
         d.extend(version.as_bytes());
         let accounts = vec![
-            AccountMeta::new(self.payer.pubkey(), true),
-            AccountMeta::new_readonly(self.sentry, false),
-            AccountMeta::new(art, false),
-            AccountMeta::new_readonly(SYSTEM, false),
+            AccountMeta::writable_signer(self.payer.pubkey()),
+            AccountMeta::readonly(self.sentry),
+            AccountMeta::writable(art),
+            AccountMeta::readonly(SYSTEM),
         ];
         let p = self.payer.insecure_clone();
-        self.send(&[Instruction { program_id: self.sentry_program, accounts, data: d }], &p, &[]).unwrap();
+        self.send(&[Instruction { program: self.sentry_program, accounts, data: d }], &p, &[]).unwrap();
     }
 
     /// A FULFILLED reading of (crate, version) by seat `seat` naming `checksum`, asked for by
@@ -218,7 +213,7 @@ impl World {
         self.nonce += 1;
         let nonce = self.nonce;
         let (addr, bump) =
-            Address::find_program_address(&[pqtlsn_sol_wire::account::REQUEST_SEED, requester.as_ref(), &nonce.to_le_bytes()], &self.sol);
+            soltx::find_program_address(&[pqtlsn_sol_wire::account::REQUEST_SEED, requester, &nonce.to_le_bytes()], &self.sol).unwrap();
         let q = rs::queries(rs::SOURCE_CRATES_IO).unwrap();
         let n = rs::N_QUERIES;
         let results = rq::HEAD_LEN + n * rq::QUERY_STRIDE;
@@ -228,8 +223,8 @@ impl World {
         d[rq::BUMP] = bump;
         d[rq::N_QUERIES] = n as u8;
         d[rq::NONCE..rq::NONCE + 8].copy_from_slice(&nonce.to_le_bytes());
-        d[rq::REQUESTER..rq::REQUESTER + 32].copy_from_slice(requester.as_ref());
-        d[rq::SEAT..rq::SEAT + 32].copy_from_slice(self.seats[seat].as_ref());
+        d[rq::REQUESTER..rq::REQUESTER + 32].copy_from_slice(requester);
+        d[rq::SEAT..rq::SEAT + 32].copy_from_slice(&self.seats[seat]);
         let sid = pqtlsn_wire::digest::server_id(&Keccak256, HOST, &SPKI).unwrap();
         d[rq::SERVER_ID..rq::SERVER_ID + 32].copy_from_slice(&sid);
         let t = rs::template_digest(&Keccak256, rs::SOURCE_CRATES_IO, HOST, krate.as_bytes(), version.as_bytes()).unwrap();
@@ -257,7 +252,7 @@ impl World {
             d[at + 5] = v.len() as u8;
             d[at + 8..at + 8 + v.len()].copy_from_slice(v);
         }
-        self.svm.set_account(addr, Account { lamports: 10_000_000, data: d, owner: self.sol, executable: false, rent_epoch: 0 }).unwrap();
+        self.svm.set_account(addr, account(&self.sol, 10_000_000, d)).unwrap();
         addr
     }
 
@@ -267,15 +262,15 @@ impl World {
         self.nonce += 1;
         let nonce = self.nonce;
         let (addr, bump) =
-            Address::find_program_address(&[pqtlsn_sol_wire::account::REQUEST_SEED, requester.as_ref(), &nonce.to_le_bytes()], &self.sol);
+            soltx::find_program_address(&[pqtlsn_sol_wire::account::REQUEST_SEED, requester, &nonce.to_le_bytes()], &self.sol).unwrap();
         let results = rq::HEAD_LEN + rq::QUERY_STRIDE;
         let mut d = vec![0u8; results];
         d[..8].copy_from_slice(&rq::MAGIC);
         d[rq::BUMP] = bump;
         d[rq::N_QUERIES] = 1;
         d[rq::NONCE..rq::NONCE + 8].copy_from_slice(&nonce.to_le_bytes());
-        d[rq::REQUESTER..rq::REQUESTER + 32].copy_from_slice(requester.as_ref());
-        d[rq::SEAT..rq::SEAT + 32].copy_from_slice(self.seats[seat].as_ref());
+        d[rq::REQUESTER..rq::REQUESTER + 32].copy_from_slice(requester);
+        d[rq::SEAT..rq::SEAT + 32].copy_from_slice(&self.seats[seat]);
         let sid = pqtlsn_wire::digest::server_id(&Keccak256, OSV_HOST, &OSV_SPKI).unwrap();
         d[rq::SERVER_ID..rq::SERVER_ID + 32].copy_from_slice(&sid);
         let t = rs::template_digest(&Keccak256, rs::SOURCE_OSV, OSV_HOST, krate.as_bytes(), version.as_bytes()).unwrap();
@@ -293,7 +288,7 @@ impl World {
             d[rq::STATE] = rq::UNANSWERED;
             d[rq::RESULT_CODE..rq::RESULT_CODE + 4].copy_from_slice(&48u32.to_le_bytes());
         }
-        self.svm.set_account(addr, Account { lamports: 10_000_000, data: d, owner: self.sol, executable: false, rent_epoch: 0 }).unwrap();
+        self.svm.set_account(addr, account(&self.sol, 10_000_000, d)).unwrap();
         addr
     }
 
@@ -320,15 +315,15 @@ impl World {
         let art = self.artifact(krate, version);
         let sr = lf::seat_reading(&self.sentry_program, &art, &self.seats[seat]);
         let accounts = vec![
-            AccountMeta::new_readonly(keeper.pubkey(), true),
-            AccountMeta::new_readonly(self.sentry, false),
-            AccountMeta::new(art, false),
-            AccountMeta::new_readonly(req, false),
-            AccountMeta::new(keeper.pubkey(), true),
-            AccountMeta::new(sr, false),
-            AccountMeta::new_readonly(SYSTEM, false),
+            AccountMeta::readonly_signer(keeper.pubkey()),
+            AccountMeta::readonly(self.sentry),
+            AccountMeta::writable(art),
+            AccountMeta::readonly(req),
+            AccountMeta::writable_signer(keeper.pubkey()),
+            AccountMeta::writable(sr),
+            AccountMeta::readonly(SYSTEM),
         ];
-        let cu = self.send(&[Instruction { program_id: self.sentry_program, accounts, data: vec![3] }], keeper, &[])?;
+        let cu = self.send(&[Instruction { program: self.sentry_program, accounts, data: vec![3] }], keeper, &[])?;
         println!("record with the seat's reading {cu} CU");
         Ok(sr)
     }
@@ -342,9 +337,9 @@ impl World {
         let mut alloc = vec![0u8; 4];
         alloc.extend(lamports.to_le_bytes());
         alloc.extend((len as u64).to_le_bytes());
-        alloc.extend(self.att_ix.program.as_ref());
+        alloc.extend(self.att_ix.program);
         let create_account =
-            Instruction { program_id: SYSTEM, accounts: vec![AccountMeta::new(p, true), AccountMeta::new(att.pubkey(), true)], data: alloc };
+            Instruction { program: SYSTEM, accounts: vec![AccountMeta::writable_signer(p), AccountMeta::writable_signer(att.pubkey())], data: alloc };
         let seats = self.seats.clone();
         let terms = lf::Terms { subject: self.subject, quorum, seats: &seats, bounty: BOUNTY, deadline_slots: DEADLINE, watch: self.watch };
         let create = self.att_ix.create(p, att.pubkey(), self.sentry, program_data(&self.subject), signed.then_some(p), &terms, lock);
@@ -384,18 +379,18 @@ fn the_sentry_keeps_each_seats_first_reading_and_its_requester() {
     let mut w = World::new();
     let keeper = Keypair::new();
     w.svm.airdrop(&keeper.pubkey(), 1_000_000_000).unwrap();
-    let requester = Address::new_unique();
+    let requester = unique();
     let sr = w.record(&keeper, "serde", "1.0.215", 1, &[0xc3; 32], &requester).unwrap();
     let a = w.svm.get_account(&sr).unwrap();
-    assert_eq!(a.owner, w.sentry_program);
+    assert_eq!(raw(&a.owner), w.sentry_program);
     let got = rs::SeatReading::from_bytes(&a.data).unwrap();
-    assert_eq!((got.requester, got.reading.seat, got.reading.checksum), (requester.to_bytes(), w.seats[1].to_bytes(), [0xc3; 32]));
+    assert_eq!((got.requester, got.reading.seat, got.reading.checksum), (requester, w.seats[1], [0xc3; 32]));
     assert_eq!(got.key, rs::artifact_key(&Keccak256, b"serde", b"1.0.215"));
-    assert_eq!((got.sentry, got.artifact), (w.sentry.to_bytes(), w.artifact("serde", "1.0.215").to_bytes()));
+    assert_eq!((got.sentry, got.artifact), (w.sentry, w.artifact("serde", "1.0.215")));
     // A second reading from the same seat leaves the first; the artifact compares it as before.
-    let other = Address::new_unique();
+    let other = unique();
     w.record(&keeper, "serde", "1.0.215", 1, &[0xc3; 32], &other).unwrap();
-    assert_eq!(rs::SeatReading::from_bytes(&w.svm.get_account(&sr).unwrap().data).unwrap().requester, requester.to_bytes());
+    assert_eq!(rs::SeatReading::from_bytes(&w.svm.get_account(&sr).unwrap().data).unwrap().requester, requester);
     let art = w.svm.get_account(&w.artifact("serde", "1.0.215")).unwrap().data;
     assert_eq!(rs::History::read(&art).unwrap().count, 2);
     // A seat reading at another seat's address is refused.
@@ -404,15 +399,15 @@ fn the_sentry_keeps_each_seats_first_reading_and_its_requester() {
     let art = w.artifact("log", "0.4.10");
     let wrong = lf::seat_reading(&w.sentry_program, &art, &w.seats[2]);
     let accounts = vec![
-        AccountMeta::new_readonly(keeper.pubkey(), true),
-        AccountMeta::new_readonly(w.sentry, false),
-        AccountMeta::new(art, false),
-        AccountMeta::new_readonly(req, false),
-        AccountMeta::new(keeper.pubkey(), true),
-        AccountMeta::new(wrong, false),
-        AccountMeta::new_readonly(SYSTEM, false),
+        AccountMeta::readonly_signer(keeper.pubkey()),
+        AccountMeta::readonly(w.sentry),
+        AccountMeta::writable(art),
+        AccountMeta::readonly(req),
+        AccountMeta::writable_signer(keeper.pubkey()),
+        AccountMeta::writable(wrong),
+        AccountMeta::readonly(SYSTEM),
     ];
-    let e = w.send(&[Instruction { program_id: w.sentry_program, accounts, data: vec![3] }], &keeper, &[]).unwrap_err();
+    let e = w.send(&[Instruction { program: w.sentry_program, accounts, data: vec![3] }], &keeper, &[]).unwrap_err();
     assert!(e.contains("InvalidSeeds"), "{e}");
 }
 
@@ -435,8 +430,8 @@ fn readings_already_recorded_complete_it_at_seal_for_nothing() {
     let v = View::new(&d).unwrap();
     assert_eq!((v.state(), v.present(), v.u64(L::PAID)), (la::COMPLETE, 3, 0));
     assert_eq!(v.a32(L::DIGEST), lock.digest(), "the digest a reader computes from the lockfile");
-    assert_eq!((v.a32(L::SUBJECT), v.a32(L::PAYER)), (w.subject.to_bytes(), w.payer.pubkey().to_bytes()));
-    assert_eq!((d[L::AUTHORITY_SIGNED], v.a32(L::AUTHORITY)), (1, w.payer.pubkey().to_bytes()));
+    assert_eq!((v.a32(L::SUBJECT), v.a32(L::PAYER)), (w.subject, w.payer.pubkey()));
+    assert_eq!((d[L::AUTHORITY_SIGNED], v.a32(L::AUTHORITY)), (1, w.payer.pubkey()));
     assert_eq!((balance(&w.svm, &w.payer_token), balance(&w.svm, &rt)), (before, 0), "nothing deposited, nothing paid");
 }
 
@@ -499,7 +494,7 @@ fn a_seat_naming_another_checksum_fails_it_with_both_sides_and_the_rest_returns(
     let v = View::new(&d).unwrap();
     assert_eq!(v.state(), la::FAILED);
     assert_eq!(v.entry(2).unwrap().checksum, [0xc3; 32]);
-    assert_eq!(v.a32(L::FAIL_ADDRESS), bad.to_bytes());
+    assert_eq!(v.a32(L::FAIL_ADDRESS), bad);
     assert_eq!(rs::SeatReading::from_bytes(&d[L::FAIL_READING..L::OSV_SENTRY]).unwrap().reading.checksum, [0xee; 32]);
     // A seat that agrees cannot clear it.
     let agree = w.record(&k, "serde", "1.0.215", 2, &[0xc3; 32], &k.pubkey()).unwrap();
@@ -554,8 +549,8 @@ fn fill_takes_only_the_sentrys_reading_of_that_entry_from_an_accepted_seat_once(
     assert_eq!(code(&w.fill(att, sr, t, 3).unwrap_err()), la::refuse::INDEX);
     // The same bytes in an account the sentry program does not own.
     let mut forged = w.svm.get_account(&sr).unwrap();
-    forged.owner = Address::new_unique();
-    let f = Address::new_unique();
+    forged.owner = sdk(&unique());
+    let f = unique();
     w.svm.set_account(f, forged).unwrap();
     assert_eq!(code(&w.fill(att, f, t, 1).unwrap_err()), la::refuse::SENTRY);
     w.fill(att, sr, t, 1).unwrap();
@@ -587,9 +582,9 @@ fn a_reading_from_another_sentry_is_not_this_attestations() {
     // A second sentry of the same program, another admin, the same seats.
     let admin2 = Keypair::new();
     w.svm.airdrop(&admin2.pubkey(), 1_000_000_000).unwrap();
-    let sentry2 = Address::find_program_address(&[rs::layout::sentry::SEED, admin2.pubkey().as_ref()], &w.sentry_program).0;
+    let sentry2 = pda(&[rs::layout::sentry::SEED, &admin2.pubkey()], &w.sentry_program);
     let mut d = w.svm.get_account(&w.sentry).unwrap();
-    d.data[rs::layout::sentry::ADMIN..rs::layout::sentry::ADMIN + 32].copy_from_slice(admin2.pubkey().as_ref());
+    d.data[rs::layout::sentry::ADMIN..rs::layout::sentry::ADMIN + 32].copy_from_slice(&admin2.pubkey());
     w.svm.set_account(sentry2, d).unwrap();
     let (s1, p1) = (w.sentry, w.payer.insecure_clone());
     w.sentry = sentry2;
@@ -602,11 +597,11 @@ fn a_reading_from_another_sentry_is_not_this_attestations() {
 #[test]
 fn create_refuses_a_subject_that_is_not_the_program_and_a_seal_before_every_entry() {
     let mut w = World::new();
-    let plain = Address::new_unique();
+    let plain = unique();
     w.svm.airdrop(&plain, 1_000_000).unwrap();
     w.subject = plain;
     assert_eq!(code(&w.attest(&lock3(), 1, false).unwrap_err()), la::refuse::PROGRAM, "not executable");
-    w.subject = Address::new_from_array([0xc0; 32]);
+    w.subject = [0xc0; 32];
     // Posting only part of the lockfile.
     let lock = lock3();
     let att = Keypair::new();
@@ -616,9 +611,9 @@ fn create_refuses_a_subject_that_is_not_the_program_and_a_seal_before_every_entr
     let mut alloc = vec![0u8; 4];
     alloc.extend(lamports.to_le_bytes());
     alloc.extend((len as u64).to_le_bytes());
-    alloc.extend(w.att_ix.program.as_ref());
+    alloc.extend(w.att_ix.program);
     let create_account =
-        Instruction { program_id: SYSTEM, accounts: vec![AccountMeta::new(p, true), AccountMeta::new(att.pubkey(), true)], data: alloc };
+        Instruction { program: SYSTEM, accounts: vec![AccountMeta::writable_signer(p), AccountMeta::writable_signer(att.pubkey())], data: alloc };
     let seats = w.seats.clone();
     let terms = lf::Terms { subject: w.subject, quorum: 1, seats: &seats, bounty: BOUNTY, deadline_slots: DEADLINE, watch: lf::Watch::default() };
     let create = w.att_ix.create(p, att.pubkey(), w.sentry, program_data(&w.subject), None, &terms, &lock);
@@ -708,7 +703,7 @@ fn flag_view(w: &World, att: &Address, index: u16, kind: u8) -> Vec<u8> {
 fn a_yank_and_an_advisory_are_flagged_their_requesters_paid_and_the_attestation_stays_complete() {
     let mut w = World::new();
     let att = complete_watched(&mut w);
-    let (r1, r2) = (Address::new_unique(), Address::new_unique());
+    let (r1, r2) = (unique(), unique());
     let (t1, t2) = (token_acct(&mut w.svm, &r1, 0), token_acct(&mut w.svm, &r2, 0));
     // log 0.4.10 yanked, read by seat 1 for r1.
     let yank = w.fulfilled_y("log", "0.4.10", 1, &[0xb2; 32], &r1, b"true", NOW as u64 - 100);
@@ -727,11 +722,11 @@ fn a_yank_and_an_advisory_are_flagged_their_requesters_paid_and_the_attestation_
     assert_eq!(u32::from_le_bytes(d[L::N_FLAGS..L::N_FLAGS + 4].try_into().unwrap()), 2);
     let f = flag_view(&w, &att, 2, la::ADVISORY);
     let fv = la::FlagView::new(&f).unwrap();
-    assert_eq!((fv.confirmed(), fv.id(), fv.attestation(), fv.index()), (true, &b"RUSTSEC-2026-0009"[..], att.to_bytes(), 2));
-    assert_eq!(fv.evidence(2).map(|e| (e.0, e.1, e.2)), Some((adv.to_bytes(), r2.to_bytes(), NOW as u64 - 50)));
+    assert_eq!((fv.confirmed(), fv.id(), fv.attestation(), fv.index()), (true, &b"RUSTSEC-2026-0009"[..], att, 2));
+    assert_eq!(fv.evidence(2).map(|e| (e.0, e.1, e.2)), Some((adv, r2, NOW as u64 - 50)));
     let listed: Vec<_> = (0..3u16)
         .flat_map(|i| [la::YANKED, la::ADVISORY].map(|k| (i, k)))
-        .filter(|&(i, k)| w.svm.get_account(&w.att_ix.flag_address(&att, i, k)).is_some_and(|a| a.owner == w.att_ix.program))
+        .filter(|&(i, k)| w.svm.get_account(&w.att_ix.flag_address(&att, i, k)).is_some_and(|a| raw(&a.owner) == w.att_ix.program))
         .map(|(i, k)| (i, lf::kind_name(k)))
         .collect();
     assert_eq!(listed, [(1, "YANKED"), (2, "ADVISORY")]);
@@ -756,7 +751,7 @@ fn a_yank_and_an_advisory_are_flagged_their_requesters_paid_and_the_attestation_
 fn a_flag_is_tied_to_the_entry_by_the_template_and_to_the_sources_keys_and_seats() {
     let mut w = World::new();
     let att = complete_watched(&mut w);
-    let r = Address::new_unique();
+    let r = unique();
     let t = token_acct(&mut w.svm, &r, 0);
     // An advisory for another version (the body names it): its template is not entry 2's.
     let other = w.osv("serde", "1.0.214", 1, &r, Some(b"RUSTSEC-2026-0009"), NOW as u64 - 5);
@@ -773,13 +768,13 @@ fn a_flag_is_tied_to_the_entry_by_the_template_and_to_the_sources_keys_and_seats
     let adv = w.osv("log", "0.4.10", 1, &r, Some(b"RUSTSEC-2026-0009"), NOW as u64 - 5);
     assert_eq!(code(&w.flag(att, 1, la::YANKED, adv, &[t]).unwrap_err()), la::refuse::EVIDENCE);
     // A seat the attestation does not accept, though the sentry might.
-    w.seats.push(Address::new_unique());
+    w.seats.push(unique());
     let stranger = w.osv("log", "0.4.10", 3, &r, Some(b"RUSTSEC-2026-0009"), NOW as u64 - 5);
     assert_eq!(code(&w.flag(att, 1, la::ADVISORY, stranger, &[t]).unwrap_err()), la::refuse::EVIDENCE);
     // A request account at an address that is not its own.
     let mut acct = w.svm.get_account(&adv).unwrap();
     acct.data[rq::NONCE] ^= 1;
-    let moved = Address::new_unique();
+    let moved = unique();
     w.svm.set_account(moved, acct).unwrap();
     assert_eq!(code(&w.flag(att, 1, la::ADVISORY, moved, &[t]).unwrap_err()), la::refuse::EVIDENCE);
     // No OSV sentry named: advisories are not flagged.
@@ -803,7 +798,7 @@ fn the_watch_pool_stays_for_keepers_until_the_watch_ends() {
     let before = balance(&w.svm, &w.payer_token);
     w.send(&[w.att_ix.reclaim(att, w.payer_token)], &s, &[]).unwrap();
     assert_eq!((balance(&w.svm, &w.payer_token) - before, balance(&w.svm, &escrow)), (0, POOL));
-    let r = Address::new_unique();
+    let r = unique();
     let t = token_acct(&mut w.svm, &r, 0);
     let yank = w.fulfilled_y("log", "0.4.10", 0, &[0xb2; 32], &r, b"true", NOW as u64 - 5);
     w.flag(att, 1, la::YANKED, yank, &[t]).unwrap();

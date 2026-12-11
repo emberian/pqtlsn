@@ -30,6 +30,22 @@ import { b58encode, hex, unhex } from "./explorer/codec.js";
 import * as sol from "./solana.js";
 import { releaseAndOpen } from "./release.js";
 
+/** How the tab reaches the prover, as the seat's holder was given it: the prover's registration
+ *  (hex), or the fragment a prover wrote for this tab (`#direct=<registration>&relay=<session id and
+ *  ticket>`, a relayed seat's: `pqtlsn-sol ask` writes it beside its profile), pasted whole so a tab
+ *  that already made its seat serves without reloading (its keys live in this tab's memory only).
+ *  `relay` is left out when the text names none, so the page's own fragment still applies. */
+export function proverLink(text) {
+  const t = text.trim();
+  if (!t) throw new Error("the prover's registration is needed");
+  if (/^(?:[0-9a-f]{2})+$/i.test(t)) return { direct: t };
+  const f = new URLSearchParams(t.replace(/^#/, ""));
+  const direct = f.get("direct"), relay = f.get("relay");
+  if (!direct) throw new Error("the prover's registration: its hex, or a fragment naming direct=");
+  for (const k of f.keys()) if (k !== "direct" && k !== "relay") throw new Error(`the prover's fragment names ${k}=, which is not a registration's`);
+  return relay ? { direct, relay } : { direct };
+}
+
 // The clusters the form offers: the site's (explorer/clusters.js, the ids of
 // sol/wire/src/cluster.rs; devnet's also sol/DEVNET.md's: a demo deployment that may
 // move to new ids; the page is republished when they change), and any other. Mainnet's program is
@@ -81,7 +97,7 @@ export async function start({ makeSeat, showEvent, status, finish, q, direct, $ 
     "On this cluster the page knows no program: type the endpoints and the program id yourself, from someone you trust. ",
     el("label", {}, customAck, " I typed this program id myself; it is not the project's, and I trust its deployer with what my key signs to it."));
   box.append(customP);
-  const regIn = field("Prover's registration (hex, a secret)", "registration", direct);
+  const regIn = field("Prover's registration (hex), or the fragment it wrote for this tab (#direct=…&relay=…); a secret", "registration", direct);
   const feeIn = field("Least seat fee (DREGG base units)", "min-fee", q.get("min_seat_fee") || "0");
   const expiryIn = field("Seat key lifetime (slots)", "expiry", q.get("expiry_slots") || "216000", "about a day at 400 ms slots");
   const signerSel = el("select", { id: "signer" });
@@ -281,7 +297,7 @@ export async function start({ makeSeat, showEvent, status, finish, q, direct, $ 
   async function serve() {
     mainnetGuard();
     if (!state.seatAddress) throw new Error("create the seat first");
-    if (!regIn.value.trim()) throw new Error("the prover's registration is needed");
+    const link = proverLink(regIn.value);
     // The releases this session sends are signed as they come, without asking again: they are said
     // here, once.
     programGuard();
@@ -300,7 +316,7 @@ export async function start({ makeSeat, showEvent, status, finish, q, direct, $ 
       ...q.getAll("server").map((s) => `server=${s}`),
     ].join("\n");
     status("serving: waiting for the prover's session");
-    const report = await seat.serve({ args, onRelease, direct: regIn.value.trim() });
+    const report = await seat.serve({ args, onRelease, ...link });
     state.report = report;
     $("report").textContent = JSON.stringify(report, null, 2);
     status(report.ok ? (report.signed ? `released for request ${report.request}` : "session ended, nothing released") : "failed: " + report.error);

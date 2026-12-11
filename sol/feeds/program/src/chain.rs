@@ -2,42 +2,6 @@
 //! DREGG mint is `pqtlsn_sol_token`'s, as the base program's).
 
 use pinocchio::{error::ProgramError, Address};
-use pqtlsn_sol_wire::base58_32;
-
-/// The sol-pqtlsn program whose requests and seats this program reads, fixed at build
-/// (`PQTLSN_FEEDS_BASE_PROGRAM`, base58). An SBF build without it fails: there is no default, so
-/// a build never reads another deployment's accounts by accident. Host builds (checks, the
-/// client) get the system program, which owns no request.
-pub const BASE_PROGRAM: Address = Address::new_from_array(base58_32(base_program_str().as_bytes()));
-
-#[cfg(target_os = "solana")]
-const fn base_program_str() -> &'static str {
-    env!("PQTLSN_FEEDS_BASE_PROGRAM")
-}
-#[cfg(not(target_os = "solana"))]
-const fn base_program_str() -> &'static str {
-    match option_env!("PQTLSN_FEEDS_BASE_PROGRAM") {
-        Some(s) => s,
-        None => "11111111111111111111111111111111",
-    }
-}
-
-/// The cluster's genesis hash, fixed at build (`PQTLSN_FEEDS_GENESIS`, base58): idea K's message
-/// carries it, so a source's signature for one cluster is worthless on another. The program has no
-/// other source for it.
-pub const GENESIS: [u8; 32] = base58_32(genesis_str().as_bytes());
-
-#[cfg(target_os = "solana")]
-const fn genesis_str() -> &'static str {
-    env!("PQTLSN_FEEDS_GENESIS")
-}
-#[cfg(not(target_os = "solana"))]
-const fn genesis_str() -> &'static str {
-    match option_env!("PQTLSN_FEEDS_GENESIS") {
-        Some(s) => s,
-        None => "11111111111111111111111111111111",
-    }
-}
 
 #[repr(C)]
 struct Slice {

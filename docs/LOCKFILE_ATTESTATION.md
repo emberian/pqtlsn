@@ -66,7 +66,7 @@ also needs the request's **requester**, whom a bounty pays. So the sentry keeps 
   reading the first time, the payer paying its rent, and leaves it alone after that.
 - A later reading from the same seat is compared with the artifact's first reading as before.
 - The four-account `Record` is unchanged.
-- `pqtlsn-registry-sentry keep` and `record --seat` pass the three accounts.
+- `pqtlsn-sol sentry keep` and `sentry record` pass the three accounts.
 
 ## The attestation
 
@@ -180,7 +180,7 @@ request when the reading is recorded. So front-running a `Fill`, or a `Record`, 
   Its deposit is fixed at `Seal`, and it cannot take it back from an OPEN attestation before the deadline.
 - **Keepers racing for one item.** The first reading recorded per seat is the one that counts, so a second
   keeper's reading from the same seat earns nothing. This is a race, not front-running: the reading is theirs or
-  it is not. The CLI keepers (`keep-wanted`, `watch`) look before they pay: a sol-pqtlsn request with the same
+  it is not. The CLI keepers (`pqtlsn-sol lockfile keep` and `lockfile watch`) look before they pay: a sol-pqtlsn request with the same
   template from the same seat, still in flight, is another keeper's **claim**, and they skip that reading. The
   claim needs no program change and cannot be had for free: it is a paid request, and if it concludes, its
   reading pays its own requester. An abandoned one blocks only until its deadline.
@@ -193,8 +193,8 @@ request when the reading is recorded. So front-running a `Fill`, or a `Record`, 
 
 A wallet, an explorer, CI, or a program reading the bytes checks:
 1. the owner is the attestation program it trusts, and `subject` is the program;
-2. sentry and sentry program are the ones it trusts, and the sentry reads the sol-pqtlsn deployment it trusts
-   (`SOL_PROGRAM` in the sentry's account, fixed at its `Init`). The attestation program checks none of this: an
+2. sentry and sentry program are the ones it trusts, and the sentry program reads the sol-pqtlsn deployment it trusts
+   (fixed when the sentry program is built, `SOL_PQTLSN_BASE_PROGRAM`). The attestation program checks none of this: an
    attestation may name any sentry, and its readings are then that program's. A sentry trusted by address alone is
    enough when the address is the sentry program's `["sentry", admin]` of an admin the reader trusts, since only that
    program writes there and only at that admin's `Init`; the watchtower page checks all three;
@@ -209,7 +209,7 @@ A wallet, an explorer, CI, or a program reading the bytes checks:
 9. the flags, if it cares: each one names a kind, an entry, the advisory id, the seats' evidence and the latest
    reading. A flag never changes the state; what a flag means for the reader's decision is the reader's.
 
-`pqtlsn-registry-sentry verify` does all of this and lists the flags (`--refuse-flagged` refuses a confirmed one). It finds the attestations of `--program` with
+`pqtlsn-sol lockfile verify` does all of this and lists the flags (`--refuse-flagged` refuses a confirmed one). It finds the attestations of `--subject` with
 `getProgramAccounts` (magic, subject) and prints the first that passes, or each one's objections.
 
 ## The watch: yanks and advisories
@@ -236,7 +236,7 @@ checked, from a seat the attestation's payer accepted.
 
 The OSV reading is `POST https://api.osv.dev/v1/query` with the public body
 `{"package":{"name":"<crate>","ecosystem":"crates.io"},"version":"<version>"}`. Its request is exactly what
-`pqtlsn prove --url https://api.osv.dev/v1/query --data <body>` sends (no other header):
+`pqtlsn-sol ask https://api.osv.dev/v1/query --data <body>` sends (no other header):
 
 ```
 POST /v1/query HTTP/1.1\r\nHost: api.osv.dev\r\nUser-Agent: pqtlsn/0.1\r\nAccept: */*\r\nContent-Length: <n>\r\nConnection: close\r\n\r\n<body>
@@ -302,7 +302,7 @@ the seat fee, the builders' 5%, the flag account's rent and the transactions. `a
 
 ### The keeper's watch
 
-`pqtlsn-registry-sentry watch` keeps the flags of the attestations that accept its seat. Each round it:
+`pqtlsn-sol lockfile watch` keeps the flags of the attestations that accept its seat. Each round it:
 1. collects every (crate, version) the attestations list;
 2. reads, with **ordinary HTTP**, crates.io's sparse index (`https://index.crates.io/<prefix>/<crate>`, one request
    per crate, every version's `yanked`) and OSV's batch endpoint (`POST /v1/querybatch`, up to 1,000 versions a
@@ -316,58 +316,47 @@ concluded, unclosed request for the same reading is used as it is.
 ## Run it
 
 Follow [`REGISTRY_SENTRY.md`](REGISTRY_SENTRY.md) "Run it" for the validator, a seat for crates.io and a sentry.
-Then add the attestation program, and the subject, to the validator:
+`local up` also deploys the attestation program and the subject: the example consumer, upgradeable by the
+profile's payer (its address is the `consumer` program `local up` prints).
 
 ```sh
-(cd sol/lockfile && cargo-build-sbf --arch v3 -- --ignore-rust-version)
-solana-keygen new --no-bip39-passphrase -so lockfile-program.json; LP=$(solana-keygen pubkey lockfile-program.json)
-# add to the solana-test-validator line:
-#   --upgradeable-program "$LP" "$R/sol/target/deploy/pqtlsn_lockfile_attestation.so" "$PAYER"
-#   --upgradeable-program "$CONS" "$R/sol/target/deploy/pqtlsn_sol_consumer.so" "$PAYER"   # the subject
-
+SUBJECT=<the consumer program local up printed>
 # The payer (the subject's upgrade authority, so --as-authority) attests; it deposits for what is missing.
-$RS attest --rpc $RPC --lockfile-program $LP --sentry-program $SP --keypair payer.json --program $CONS \
-  --lockfile consumer.lock --seat $SEAT --quorum 1 --bounty 400000000 --token $TOK --as-authority
+pqtlsn-sol lockfile attest --subject $SUBJECT --lockfile consumer.lock --seat mine --quorum 1 --bounty 400 --as-authority
 # A keeper with its own key and DREGG reads what is wanted of its seat. It is paid at its associated account.
-$RS keep-wanted --rpc $RPC --program $PROG --sentry-program $SP --keypair keeper.json --admin $PAYER \
-  --lockfile-program $LP --subject $CONS --seat $SEAT --seat-tcp 127.0.0.1:47941 --token $KTOK \
-  --seat-token $TOK --pqtlsn $P --sol-client $S --gap-s 2
-$RS status --rpc $RPC --lockfile-program $LP --program $CONS --wanted
-$RS verify --rpc $RPC --lockfile-program $LP --sentry-program $SP --admin $PAYER --program $CONS \
-  --lockfile consumer.lock --seat $SEAT --require-authority
+pqtlsn-sol --keypair keeper.json lockfile keep --subject $SUBJECT --seat mine
+pqtlsn-sol lockfile status --subject $SUBJECT --wanted
+pqtlsn-sol lockfile verify --subject $SUBJECT --lockfile consumer.lock --seat mine --require-authority
 ```
 
-`keep-wanted` takes `keep`'s options; the attested program is `--subject`, since `--program` is sol-pqtlsn's. It
-follows the same crates.io etiquette as `keep`: one API request per reading, at least `--gap-s` apart (never less
-than 1 s), with the template's `User-Agent: pqtlsn/0.1`.
+`lockfile keep` follows the same crates.io etiquette as `sentry keep`: one API request per reading, with the
+template's `User-Agent: pqtlsn/0.1`.
 
 ### The watch
 
-Add a sentry for OSV, under its own admin key, served by the same seat (its daemon's `"servers"` lists
-`"api.osv.dev"` beside `"crates.io"`), and give the attestation a watch pool:
+Add a sentry for OSV, under its own admin key, served by the same seat (`local up --server api.osv.dev --server
+crates.io`, or the seat's `serve.servers`), and give the attestation a watch pool:
 
 ```sh
-$RS init --rpc $RPC --program $PROG --sentry-program $SP --keypair osv-admin.json --source osv \
-  --name api.osv.dev --spki 876bcc2682fef01e4ebd2c7965c4151a35941cb611245b0e0f464ed9a3347f9a --seat $SEAT
-$RS attest ... --flag-bounty 400000000 --watch-pool 2000000000 --watch-slots 1000000 --osv-sentry $OSVS
-# The keeper: one round of ordinary polling, a notarized reading per incident, then Flag.
-$RS watch --rpc $RPC --program $PROG --sentry-program $SP --keypair keeper.json --admin $PAYER \
-  --lockfile-program $LP --subject $CONS --seat $SEAT --seat-tcp 127.0.0.1:47941 --token $KTOK \
-  --seat-token $TOK --pqtlsn $P --sol-client $S --gap-s 2 --osv-sentry $OSVS [--rounds N --poll-s 3600]
-$RS status --rpc $RPC --lockfile-program $LP --program $CONS          # "flag_list"
-$RS verify ... [--refuse-flagged]
+pqtlsn-sol --keypair osv-admin.json sentry init --source osv \
+  --spki 876bcc2682fef01e4ebd2c7965c4151a35941cb611245b0e0f464ed9a3347f9a --seat mine
+pqtlsn-sol lockfile attest ... --flag-bounty 400 --watch-pool 2000 --watch-slots 1000000 --osv-sentry $OSVS
+# The keeper: ordinary polling, a notarized reading per incident, then Flag.
+pqtlsn-sol --keypair keeper.json lockfile watch --subject $SUBJECT --seat mine --rounds 1
+pqtlsn-sol lockfile status --subject $SUBJECT          # the flags
+pqtlsn-sol lockfile verify ... --refuse-flagged
 ```
 
 ## Measured
 
-**Local run, 2026-12-10**, on a Mac against `solana-test-validator` 4.5.0-rc.1, with one `notary-daemon` seat for
+**Local run, 2026-12-10** (with the commands of that date; the steps are the ones above), on a Mac against `solana-test-validator` 4.5.0-rc.1, with one daemon seat for
 crates.io. The subject was this repository's example consumer, `sol/consumer`. Its lockfile is its dependency
 closure as resolved in `sol/Cargo.lock`: 10 crates.io crates and 3 path crates.
 
 | step | outcome |
 |---|---|
 | `attest` (payer, `--as-authority`) | Create 14,283 CU, one Post 7,809 CU, Seal 6,225 CU. OPEN with 10 readings wanted; deposit 4,000 DREGG (bounty 400) |
-| `keep-wanted` (a separate keeper key) | 10 readings from crates.io, each FULFILLED, recorded with its seat reading, and counted, 6.5 to 9.4 s each. COMPLETE |
+| `keep` (a separate keeper key) | 10 readings from crates.io, each FULFILLED, recorded with its seat reading, and counted, 6.5 to 9.4 s each. COMPLETE |
 | where the bounties went | 4,000 DREGG to the keeper's associated account, the requester of every reading. The keeper's own account paid 10 × 315 DREGG (seat fee and builders' fee) |
 | `verify --require-authority` | verified |
 | `verify` of the lockfile with one checksum digit changed | refused: "entries digest differs from this lockfile's" |
@@ -383,7 +372,7 @@ small project's, pinning `time = "=0.3.36"` (OSV lists GHSA-r6v5-fh4h-64xc and R
 | step | outcome |
 |---|---|
 | `attest` with `--watch-pool 2000 DREGG --flag-bounty 400 DREGG` | Create 13,325 CU, Post 9,524, Seal 6,451; deposit 7,600 DREGG (14 × 400 and the pool) |
-| `keep-wanted` | 14 readings, 6.5 to 8.1 s each; COMPLETE |
+| `keep` | 14 readings, 6.5 to 8.1 s each; COMPLETE |
 | `watch`, round 1 | ordinary requests: 14 to crates.io's sparse index (one per crate), 1 to OSV's `querybatch`. Found 1 yanked (log 0.4.10), 1 with advisories (time 0.3.36). Two notarized readings: crates.io for log (open 864,831 CU, 9 transactions, 7.0 s), OSV's POST for time (open 557,582 CU, 9 transactions, 7.3 s, first id GHSA-r6v5-fh4h-64xc) |
 | `Flag` | YANKED 38,684 CU, ADVISORY 28,697 CU, each creating its flag and paying 400 DREGG to the keeper, the readings' requester |
 | after | state COMPLETE; 2 flags, both confirmed; flag paid 800 DREGG; the keeper's associated account 6,400 DREGG (14 fills, 2 flags) |
@@ -437,7 +426,7 @@ So 200 new readings cost:
 - 63,000 DREGG in seat and builders' fees;
 - about 0.84 SOL of permanent rent;
 - 0.011 SOL in transaction fees;
-- about 25 minutes for one keeper at `--gap-s 2`.
+- about 25 minutes for one keeper at two seconds between readings.
 
 The bounty is the payer's to set, and it has to cover what the keeper fronts. A keeper that owns its seat gets the
 seat fee back.

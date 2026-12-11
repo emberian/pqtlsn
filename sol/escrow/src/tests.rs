@@ -170,7 +170,7 @@ fn bet() -> Vec<u8> {
     let mut b = vec![0u8; B::LEN];
     b[..8].copy_from_slice(&B::MAGIC);
     let seats = [[0xa0; 32], [0xb0; 32], [0xc0; 32], [0xc1; 32]];
-    propose(&keys, &q).write(&Keccak256, &[0xaa; 32], &seats, &mut b).unwrap();
+    propose(&keys, &q).write(&Keccak256, &[0x9d; 32], &[0xaa; 32], &seats, &mut b).unwrap();
     b[B::STATE] = state::ACTIVE;
     b
 }

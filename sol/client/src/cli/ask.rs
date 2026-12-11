@@ -1,0 +1,187 @@
+//! `pqtlsn-sol ask`: ask the chain for a value from a web page, as your own prover.
+
+use crate::answer::{self, Question};
+use crate::ctx::{Ctx, Global};
+use crate::out::{b58, dregg, parse_dregg, Out};
+use crate::profile::Res;
+use crate::question::{QueryArgs, RequestArgs};
+use pqtlsn_sol_wire::account::request as rq;
+
+/// Ask the chain for a value from a web page, as your own prover: create the request naming a
+/// seat, run the session with that seat in this process, commit the response, wait for the seat's
+/// release, open it on-chain and print the answer; then settle and close the request.
+///
+/// The whole HTTP response becomes public on-chain when the seat releases: ask only for a page
+/// that carries nothing you would not publish. The server's name and key and the request's
+/// template are taken from the URL and the server itself.
+#[derive(clap::Args)]
+pub struct Args {
+    /// The `https://` URL to fetch.
+    pub url: String,
+    #[command(flatten)]
+    pub query: QueryArgs,
+    #[command(flatten)]
+    pub request: RequestArgs,
+    /// The seat that runs the session and releases the response: a seat of the profile by name,
+    /// or a seat account's address that the profile has an entry for (how to reach it). Default:
+    /// the profile's only seat.
+    #[arg(long)]
+    pub seat: Option<String>,
+    /// A header (given with `--header`) whose value stays private: the seat never sees it, and the
+    /// request's template has a hole in its place.
+    #[arg(long = "redact-header")]
+    pub redact_headers: Vec<String>,
+    /// The seat fee in DREGG (default: the seat entry's `min_fee`, else 300).
+    #[arg(long, value_parser = parse_dregg, conflicts_with = "existing")]
+    pub seat_fee: Option<u64>,
+    /// The response check the request demands: the records' tags (and with `tags-close` the
+    /// server's close_notify) checked in the computation before the response is committed.
+    #[arg(long, value_enum, default_value = "none", conflicts_with = "existing")]
+    pub check: super::request::Check,
+    /// SHA-256 (hex) of the server's key (its SPKI) to pin (default: the key it presents now).
+    #[arg(long, value_parser = parse_spki, conflicts_with = "existing")]
+    pub spki: Option<[u8; 32]>,
+    /// Answer this request instead of creating one: a self-proving request of this profile's key
+    /// (one `ask` created and did not answer), asked again with the same URL, headers and body.
+    #[arg(long = "request", conflicts_with = "seat", value_parser = |s: &str| crate::net::addr("--request", s))]
+    pub existing: Option<[u8; 32]>,
+    /// The session's engine: `authenticated` (the prover cannot read the response before the seat
+    /// signs) or `asymmetric` (far less traffic; a prover that reads it early gets no receipt).
+    #[arg(long, value_enum, default_value = "authenticated")]
+    pub engine: pqtlsn_cli::notarize::EngineChoice,
+    /// Settle but keep the request account (to read it, or verify the receipt against it); close
+    /// it later with `pqtlsn-sol request close`.
+    #[arg(long)]
+    pub keep: bool,
+}
+
+fn parse_spki(s: &str) -> Result<[u8; 32], String> {
+    pqtlsn_crypto::parse_hex_array::<32>(s).ok_or_else(|| format!("{s}: 64 hex digits (the SHA-256 of the server's key)"))
+}
+
+pub fn run(g: &Global, a: Args, out: &mut Out) -> Res<()> {
+    let ctx = Ctx::load(g)?;
+    let mut request = pqtlsn_cli::notarize::Request::get(&a.url)?;
+    request.headers.clone_from(&a.request.headers);
+    request.redact_headers.clone_from(&a.redact_headers);
+    request.data = a.request.body()?;
+    // An existing request names its seat and template; a new one the profile's seat.
+    let existing = a.existing.map(|r| crate::finish::request(&ctx, &r).map(|d| (r, d))).transpose()?;
+    let (seat, template) = match &existing {
+        Some((_, d)) => (key_at(d, rq::SEAT), Some(key_at(d, rq::TEMPLATE))),
+        None => (ctx.seat(&a.seat.clone().map_or_else(|| ctx.only_seat(), Ok)?)?.0, None),
+    };
+    let seat_name = crate::answer::seat_entry(&ctx, &seat).map_or_else(|| b58(&seat), |(n, _)| n.to_string());
+    let q = Question {
+        request,
+        query: a.query.query()?.encode().to_vec(),
+        seat,
+        pool: None,
+        seat_fee: a.seat_fee,
+        deadline_slots: None,
+        check: a.check.policy(),
+        spki_sha256: a.spki,
+        template,
+    };
+    // Before anything is signed: the request's template is one the seats take (and, for an
+    // existing request, the one it names).
+    q.template()?;
+    ctx.confirm("The whole response becomes public on-chain when the seat releases. Continue?")?;
+    let (req, seat_fee) = match &existing {
+        Some((r, d)) => (*r, u64_at(d, rq::SEAT_FEE)),
+        None => {
+            let made = answer::create(&ctx, &q, out)?;
+            (made.request, made.seat_fee)
+        }
+    };
+    out.set("request", b58(&req));
+    out.set("seat", b58(&seat));
+    out.set("seat_fee", seat_fee);
+    out.note(format!("request {} (seat {seat_name}, fee {} DREGG)", b58(&req), dregg(seat_fee)));
+    let ans = answer::answer_with(&ctx, &req, &q, None, a.engine.engine(), out).map_err(|e| unfinished(&ctx, &req, &e))?;
+    for (k, v) in ans.json().as_object().into_iter().flatten() {
+        out.set(k, v.clone());
+    }
+    // The requester's last steps: the seat is paid, the escrow's rest and the rents come back.
+    let finished = if a.keep { crate::finish::settle_as(&ctx, &ctx.keypair()?, &req, false, out) } else { crate::finish::finish(&ctx, &req, out) };
+    let (settled, closed) = match &finished {
+        Ok(_) => (true, !a.keep),
+        Err(e) => {
+            out.note(format!("not settled: {e}"));
+            (false, false)
+        }
+    };
+    out.set("settled", settled);
+    out.set("closed", closed);
+    let end = match (settled, closed) {
+        (true, true) => "settled and closed".to_string(),
+        (true, false) => "settled (kept)".to_string(),
+        _ => format!("not settled: `pqtlsn-sol request settle {}`", b58(&req)),
+    };
+    out.line(format!(
+        "request {} (seat {seat_name}, fee {} DREGG)   session {:.1} s   {}   {end}",
+        b58(&req),
+        dregg(seat_fee),
+        ans.session_s,
+        ans.line()
+    ));
+    out.line(format!("receipt {}", ans.receipt.display()));
+    finished?;
+    if ans.value().is_none() {
+        return Err(format!("request {} ended {}: the response gave no value (`pqtlsn-sol show {}` says why)", b58(&req), ans.state_name, b58(&req)));
+    }
+    Ok(())
+}
+
+fn key_at(d: &[u8], at: usize) -> [u8; 32] {
+    d.get(at..at + 32).and_then(|b| b.try_into().ok()).unwrap_or([0; 32])
+}
+
+fn u64_at(d: &[u8], at: usize) -> u64 {
+    d.get(at..at + 8).map_or(0, |b| u64::from_le_bytes(b.try_into().expect("8 bytes")))
+}
+
+/// The error of a request made and not answered, with what is left of it: the escrow comes back
+/// when it settles, at its deadline.
+fn unfinished(ctx: &Ctx, req: &[u8; 32], e: &str) -> String {
+    let after = crate::finish::request(ctx, req).ok().and_then(|d| crate::finish::settles_from(&d));
+    let when = after.map_or_else(|| "now".to_string(), |s| format!("after slot {s}"));
+    format!(
+        "{e}\nrequest {} was created and is not answered: it settles (the escrow back to you) {when}: `pqtlsn-sol request settle {}`",
+        b58(req),
+        b58(req)
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::{CommandFactory, Parser};
+
+    #[derive(Parser)]
+    struct T {
+        #[command(flatten)]
+        a: super::Args,
+    }
+
+    fn parse(extra: &[&str]) -> Result<super::Args, String> {
+        let mut v = vec!["ask", "https://api.kraken.com/0/public/Time", "--pointer", "/result/unixtime"];
+        v.extend(extra);
+        T::try_parse_from(v).map(|t| t.a).map_err(|e| e.to_string())
+    }
+
+    /// Its options are consistent, a mistyped one is refused, and an existing request's terms are
+    /// not asked for again.
+    #[test]
+    fn asks_options() {
+        T::command().debug_assert();
+        let a = parse(&["--seat-fee", "1.5", "--check", "tags", "--keep"]).unwrap();
+        assert_eq!((a.seat_fee, a.check, a.keep), (Some(1_500_000), super::super::request::Check::Tags, true));
+        assert!(parse(&["--seat-fe", "5"]).is_err(), "the survey's typo");
+        let r = crate::out::b58(&[3; 32]);
+        assert_eq!(parse(&["--request", &r]).unwrap().existing, Some([3; 32]));
+        assert!(parse(&["--request", &r, "--seat-fee", "5"]).is_err());
+        assert!(parse(&["--request", &r, "--seat", "mine"]).is_err());
+        assert!(parse(&["--request", "not-an-address"]).is_err());
+        assert!(parse(&["--spki", "00"]).is_err());
+    }
+}

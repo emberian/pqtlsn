@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """The attested seat end to end, with our own keys: the TEST seat image under QEMU (OVMF + swtpm, no
-TDX), a local validator running the program built with `attest-test-root`, TLS RPC providers on
+TDX), a local validator (`pqtlsn-sol local up`) running the program built with `attest-test-root`, TLS RPC providers on
 distinct names with certificates from a test CA the image pins, test-PKI collateral, a real prover
 session against a real server, a consumer program that accepts the answer by measurement, and the
 refusals, the hostile host's among them. README.md beside this file says what each case shows.
@@ -28,10 +28,11 @@ HOME = os.path.expanduser("~")
 AGAVE = os.environ.get("AGAVE", "/home/ember/mdpool/pqtlsn/tools/agave-4.5.0-rc.1/solana-release/bin")
 SBF = os.environ.get("CARGO_BUILD_SBF", f"{HOME}/.local/share/solana/install/active_release/bin/cargo-build-sbf")
 TARGET = os.environ.get("CARGO_TARGET_DIR", os.path.join(REPO, "target"))
+SOL_TARGET = os.environ.get("CARGO_TARGET_DIR", os.path.join(REPO, "sol", "target"))
 OVMF = os.environ.get("OVMF_DIR", "/usr/share/OVMF")
 
-RPC_PORT, FAUCET_PORT, GOSSIP_PORT, DYN = 38899, 39900, 38001, "38100-38300"
-FORK_RPC_PORT, FORK_FAUCET_PORT, FORK_GOSSIP_PORT, FORK_DYN = 48899, 49900, 48001, "48100-48300"
+# `local up` derives the validator's other ports from its RPC port.
+RPC_PORT, FORK_RPC_PORT = 38899, 48899
 PROXIES = [("rpc-a.pqtlsn.test", 18443), ("rpc-b.pqtlsn.test", 18444), ("rpc-c.pqtlsn.test", 18445)]
 # `--providers 1`: the image names ONE provider and its endpoint takes the provider's key from the
 # host (`{rpc_key}`), the shape of the mainnet seat. The provider refuses any call without the key.
@@ -56,13 +57,15 @@ def log(msg):
 def env():
     e = dict(os.environ)
     e["PATH"] = f"{AGAVE}:{os.path.dirname(SBF)}:{e['PATH']}"
-    e["SOL_PQTLSN_DREGG_MINT"] = REPORT["mint"]
-    e["SOL_PQTLSN_BUILDER"] = REPORT["payer"]
+    # Every pqtlsn-sol this run starts reads and writes this run's profiles and keys only.
+    e["PQTLSN_SOL_HOME"] = os.path.join(W, "home")
+    for k in ("PQTLSN_SOL_PROFILE", "PQTLSN_SOL_PROFILES"):
+        e.pop(k, None)
     return e
 
 
 def sh(name, args, cwd=None, check=True, extra_env=None, timeout=3600):
-    e = env() if "mint" in REPORT else dict(os.environ, PATH=f"{AGAVE}:{os.environ['PATH']}")
+    e = env()
     if extra_env:
         e.update(extra_env)
     t = time.time()
@@ -78,7 +81,7 @@ def sh(name, args, cwd=None, check=True, extra_env=None, timeout=3600):
 def bg(name, args, cwd=None):
     """A detached process with its PID file; stopped by stop(name)."""
     out = open(os.path.join(W, "logs", f"{name}.out"), "a")
-    e = env() if "mint" in REPORT else dict(os.environ)
+    e = env()
     p = subprocess.Popen(args, cwd=cwd or W, env=e, stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
     with open(os.path.join(W, "pids", f"{name}.pid"), "w") as f:
         f.write(str(p.pid))
@@ -121,9 +124,9 @@ def wait_for(f, secs, what):
 def bins():
     return {
         "pqtlsn": os.path.join(TARGET, "release", "pqtlsn"),
-        "sol": os.path.join(TARGET, "release", "pqtlsn-sol"),
-        "local_accounts": os.path.join(TARGET, "release", "examples", "local_accounts"),
-        "collateral": os.path.join(TARGET, "release", "examples", "test_collateral"),
+        "sol": os.path.join(SOL_TARGET, "release", "pqtlsn-sol"),
+        "hostile_seat": os.path.join(SOL_TARGET, "release", "examples", "hostile_seat"),
+        "collateral": os.path.join(SOL_TARGET, "release", "examples", "test_collateral"),
     }
 
 
@@ -135,7 +138,7 @@ TEST_ROOT_PROGRAM = "2R28yRKkPJYvzmhcDJ9QNURxy2Z4RMsMEpuZ4fRku7pL"
 
 def keys():
     os.makedirs(os.path.join(W, "keys"), exist_ok=True)
-    for k in ["payer", "consumer", "owner", "seatpayer", "prover", "mint", "other-owner", "payertok"]:
+    for k in ["payer", "owner", "seatpayer", "prover", "other-owner"]:
         f = os.path.join(W, "keys", f"{k}.json")
         if not os.path.exists(f):
             sh("keygen", [f"{AGAVE}/solana-keygen", "new", "--no-bip39-passphrase", "-so", f])
@@ -172,88 +175,133 @@ def ca():
 
 
 def build_host():
-    e = {"CARGO_TARGET_DIR": TARGET}
-    sh("build-pqtlsn", ["cargo", "build", "--release", "-p", "pqtlsn-cli", "--bin", "pqtlsn"], cwd=REPO, extra_env=e)
-    sh("build-collateral", ["cargo", "build", "--release", "-p", "pqtlsn-attest", "--example", "test_collateral"], cwd=REPO, extra_env=e)
-    sh("build-pqtlsn-sol", ["cargo", "build", "--release", "--manifest-path", "sol/Cargo.toml", "-p", "pqtlsn-sol-client", "--bin", "pqtlsn-sol", "--example", "local_accounts"],
+    sh("build-pqtlsn", ["cargo", "build", "--release", "-p", "pqtlsn-cli", "--bin", "pqtlsn"], cwd=REPO, extra_env={"CARGO_TARGET_DIR": TARGET})
+    e = {"CARGO_TARGET_DIR": SOL_TARGET}
+    sh("build-collateral", ["cargo", "build", "--release", "--manifest-path", "sol/Cargo.toml", "-p", "pqtlsn-attest", "--example", "test_collateral"],
        cwd=REPO, extra_env=e)
+    sh("build-pqtlsn-sol", ["cargo", "build", "--release", "--manifest-path", "sol/Cargo.toml", "-p", "pqtlsn-sol-client", "--bin", "pqtlsn-sol",
+                            "--example", "hostile_seat"], cwd=REPO, extra_env=e)
 
 
 def build_sbf():
+    """The program built with `attest-test-root` (runs at TEST_ROOT_PROGRAM only) and the consumer,
+    both for mainnet's DREGG mint and builders' wallet (the default build), which `local up` makes on
+    its validator. The consumer's id is its keypair's, written beside it."""
     out = os.path.join(W, "bin")
     os.makedirs(out, exist_ok=True)
-    e = {"SOL_PQTLSN_DREGG_MINT": REPORT["mint"], "SOL_PQTLSN_BUILDER": REPORT["payer"],
-         "CARGO_TARGET_DIR": os.path.join(W, "sbf-target")}
+    e = {"CARGO_TARGET_DIR": os.path.join(W, "sbf-target")}
     sh("build-sbf-program", [SBF, "--manifest-path", "sol/program/Cargo.toml", "--sbf-out-dir", out, "--arch", "v3", "--features", "attest-test-root",
                              "--", "--ignore-rust-version"], cwd=REPO, extra_env=e)
     sh("build-sbf-consumer", [SBF, "--manifest-path", "sol/consumer/Cargo.toml", "--sbf-out-dir", out, "--arch", "v3", "--", "--ignore-rust-version"],
        cwd=REPO, extra_env=e)
 
 
-def validator(name, rpc, faucet, gossip, dyn):
-    """A fresh validator with the program, the consumer (upgradeable, the payer its authority), a
-    DREGG mint and the requester's DREGG account."""
-    B = bins()
-    # The consumer's DREGG account (it pays the fees of the requests it asks), the mint, the
-    # builders' account; and the payer's own DREGG account (a --self request's).
-    lines = []
-    for owner, keep in [(REPORT["consumer_pda"], None), (REPORT["payer"], "token.json")]:
-        out = sh("local-accounts", [B["local_accounts"], "--out", os.path.join(W, f"accounts-{name}-{owner[:8]}"), "--owner", owner])
-        got = [l.split() for l in out.splitlines() if l.startswith("--account") and (keep is None or l.endswith(keep))]
-        if keep:
-            # local-accounts puts every owner's DREGG account at one fixed address: load the
-            # payer's at an address of its own.
-            got = [[g[0], REPORT["payertok"], g[2]] for g in got]
-        lines += got
-    flags = [x for l in lines for x in l]
-    v = bg(name, [f"{AGAVE}/solana-test-validator", "--ledger", os.path.join(W, f"ledger-{name}"), "--reset", "--quiet",
-                  "--rpc-port", str(rpc), "--faucet-port", str(faucet), "--gossip-port", str(gossip), "--dynamic-port-range", dyn,
-                  "--bpf-program", REPORT["program"], os.path.join(W, "bin", "pqtlsn_sol_program.so"),
-                  "--upgradeable-program", REPORT["consumer"], os.path.join(W, "bin", "pqtlsn_sol_consumer.so"), os.path.join(W, "keys", "payer.json"),
-                  *flags])
-    url = f"http://127.0.0.1:{rpc}"
-
-    def up():
-        rc, _ = sh("cluster-version", [f"{AGAVE}/solana", "-u", url, "cluster-version"], check=False)
-        return rc == 0
-
-    wait_for(up, 120, f"validator {name}")
-    for k in ["payer", "owner", "seatpayer", "prover", "other-owner"]:
-        sh("airdrop", [f"{AGAVE}/solana", "-u", url, "airdrop", "100", os.path.join(W, "keys", f"{k}.json")])
+def validator(name, rpc):
+    """`pqtlsn-sol local up` as profile `name`: a fresh validator (its other ports follow from `rpc`)
+    with the program at TEST_ROOT_PROGRAM, the consumer (upgradeable, the payer its authority), a
+    DREGG mint, the payer's and the consumer's DREGG accounts; no seat. `local down` stops it."""
+    out = json.loads(sh(f"local-up-{name}", [bins()["sol"], "--profile", name, "--keypair", kp("payer"), "--json", "local", "up", "--rpc-port", str(rpc),
+                                            "--programs", os.path.join(W, "bin"), "--base-so", os.path.join(W, "bin", "pqtlsn_sol_program.so"),
+                                            "--base-id", REPORT["program"], "--dregg-for", REPORT["consumer_pda"], "--no-seat"]))
+    url = out["rpc"]
+    if out["programs"].get("consumer") != REPORT["consumer"]:
+        raise RuntimeError(f"local up deployed the consumer at {out['programs'].get('consumer')}, not {REPORT['consumer']}")
+    for k in ["owner", "seatpayer", "prover", "other-owner"]:
+        sh("airdrop", [f"{AGAVE}/solana", "-u", url, "airdrop", "100", kp(k)])
     genesis = sh("genesis", [f"{AGAVE}/solana", "-u", url, "genesis-hash"]).strip()
-    toks = [l[1] for l in lines if l[2].endswith("token.json")]
-    return url, genesis, toks[0], toks[1]
+    return url, genesis, out["dregg_for"][0]["token"], out["token"]
 
 
-def seat_config(genesis, rpc_names):
-    return {
-        "listen": f"0.0.0.0:{SEAT_PORT}",
-        "identity": {"ephemeral": True, "quote_device": "test", "journal_dir": "/var/lib/pqtlsn-seat", "host_input": ["fw_cfg:opt/pqtlsn/host"]},
-        "engines": ["authenticated", "asymmetric"],
-        "servers": [SERVER], "roots": "mozilla",
-        "max_sessions": 2, "memory_budget_mb": 3000,
-        "deadlines_s": {"hello": 30, "phase": 120, "idle": 120},
-        "limits": {"puzzle_bits": 8},
-        "chain": {"rpc": [f"https://{h}:{p}" + ("/?api-key={rpc_key}" if len(rpc_names) == 1 else "") for h, p in rpc_names], "commitment": "finalized",
-                  "rpc_roots": ["/etc/pqtlsn/rpc-roots/test-ca.der"],
-                  "program": REPORT["program"], "genesis": genesis, "min_seat_fee": 0, "seat_expiry_slots": 1_000_000},
-        "log": "-",
-    }
+def validator_down(name):
+    sh(f"local-down-{name}", [bins()["sol"], "--profile", name, "local", "down"], check=False)
+
+
+def toml_value(v):
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, (int, float)):
+        return str(v)
+    if isinstance(v, str):
+        return json.dumps(v)
+    if isinstance(v, list):
+        return "[" + ", ".join(toml_value(x) for x in v) + "]"
+    if isinstance(v, dict):
+        return "{ " + ", ".join(f"{k} = {toml_value(x)}" for k, x in v.items()) + " }"
+    raise TypeError(v)
+
+
+def toml(tables):
+    """A TOML document of `{"a.b": {key: value}}` tables (values: strings, numbers, lists, inline
+    tables): the profiles files this run writes."""
+    out = []
+    for name, t in tables.items():
+        out.append(f"[{name}]" if name else "")
+        out += [f"{k} = {toml_value(v)}" for k, v in t.items()]
+        out.append("")
+    return "\n".join(out)
+
+
+def seat_profile(genesis, rpc_names):
+    """The image's profiles file: the seat entry `attested` the image boots, its chain read through
+    the TLS providers under the test CA."""
+    rpc = [f"https://{h}:{p}" + ("/?api-key={rpc_key}" if len(rpc_names) == 1 else "") for h, p in rpc_names]
+    return toml({
+        "": {"default": "e2e"},
+        "e2e": {"cluster": "local", "rpc": rpc, "genesis": genesis, "commitment": "finalized", "mint": REPORT["mint"], "builder": REPORT["builder"],
+                "programs": {"base": REPORT["program"]}},
+        "e2e.seats.attested": {"min_fee": 0},
+        "e2e.seats.attested.attested": {"rpc_roots": ["/etc/pqtlsn-sol/rpc-roots/test-ca.der"], "host_input": ["fw_cfg:opt/pqtlsn/host"],
+                                        "journal_dir": "/var/lib/pqtlsn-seat", "quote_device": "test", "expiry_slots": 1_000_000},
+        "e2e.seats.attested.serve": {"listen": f"0.0.0.0:{SEAT_PORT}", "engines": ["authenticated", "asymmetric"], "servers": [SERVER],
+                                     "max_sessions": 2, "memory_budget_mb": 3000},
+        "e2e.seats.attested.serve.deadlines_s": {"hello": 30, "phase": 120, "idle": 120},
+        "e2e.seats.attested.serve.limits": {"puzzle_bits": 8},
+    })
+
+
+def profile_of(name):
+    """Profile `name` as `local up` wrote it (tomllib, Python 3.11+)."""
+    import tomllib
+    with open(os.path.join(W, "home", "profiles.toml"), "rb") as f:
+        return tomllib.load(f)[name]
+
+
+def prover_profiles(tag, seats, rpc=None, profile="e2e"):
+    """A profiles file for one prover run: profile `profile` as `local up` wrote it, with the prover
+    key, the seats it proves through (`{name: (account, port)}`) and its `prover` section; `rpc` in
+    place of the profile's endpoints (the colluding prover reads through the host's provider)."""
+    p = profile_of(profile)
+    top = {k: v for k, v in p.items() if not isinstance(v, dict) or k == "programs"}
+    top.pop("local", None)
+    top.pop("seats", None)
+    top.pop("prover", None)
+    top["keypair"] = kp("prover")
+    top["token"] = "auto"
+    if rpc:
+        top["rpc"] = [rpc]
+    tables = {"": {"default": profile}, profile: top}
+    for name, (account, port) in seats.items():
+        tables[f"{profile}.seats.{name}"] = {"account": account, "tcp": f"127.0.0.1:{port}"}
+    tables[f"{profile}.prover"] = {"seats": list(seats), "poll_s": 1, "work": os.path.join(W, f"work-{tag}")}
+    f = os.path.join(W, f"prover-{tag}.toml")
+    with open(f, "w") as o:
+        o.write(toml(tables))
+    return f
 
 
 def build_image(genesis):
-    cfg = os.path.join(W, "image", "seat.json")
+    cfg = os.path.join(W, "image", "profiles.toml")
     overlay = os.path.join(W, "image", "rootfs")
     shutil.rmtree(overlay, ignore_errors=True)
-    os.makedirs(os.path.join(overlay, "etc", "pqtlsn", "rpc-roots"))
-    shutil.copy(os.path.join(W, "ca", "test-ca.der"), os.path.join(overlay, "etc", "pqtlsn", "rpc-roots", "test-ca.der"))
+    os.makedirs(os.path.join(overlay, "etc", "pqtlsn-sol", "rpc-roots"))
+    shutil.copy(os.path.join(W, "ca", "test-ca.der"), os.path.join(overlay, "etc", "pqtlsn-sol", "rpc-roots", "test-ca.der"))
     # QEMU's user network: the host is 10.0.2.2. Three names, three "providers".
     with open(os.path.join(overlay, "etc", "hosts"), "w") as f:
         f.write("127.0.0.1 localhost\n::1 localhost\n" + "".join(f"10.0.2.2 {h}\n" for h, _ in PROXIES))
     with open(cfg, "w") as f:
-        json.dump(seat_config(genesis, PROXIES), f, indent=1)
+        f.write(seat_profile(genesis, PROXIES))
     sh("build-image", [os.path.join(REPO, "seat", "image", "build.sh")], cwd=REPO,
-       extra_env={"SEAT_VARIANT": "test", "SEAT_TEST_CONFIG": cfg, "SEAT_TEST_ROOTFS": overlay, "CARGO_TARGET_DIR": TARGET})
+       extra_env={"SEAT_VARIANT": "test", "SEAT_TEST_CONFIG": cfg, "SEAT_TEST_ROOTFS": overlay, "CARGO_TARGET_DIR": SOL_TARGET})
     out = os.path.join(REPO, "seat", "image", "target", "out-test")
     for f in ["seat.efi", "measure.json", "SHA256SUMS", "inputs.txt"]:
         shutil.copy(os.path.join(out, f), os.path.join(W, "image", f))
@@ -420,7 +468,7 @@ class Vm:
         self.port = port
 
     def events(self):
-        """The daemon's JSON lines on the console. The kernel's console messages share the serial
+        """The seat's JSON log lines on the console. The kernel's console messages share the serial
         line and can land inside one (`...00[    1.646648] clocksource: ...\n00...`): cut them out."""
         out = []
         try:
@@ -481,53 +529,55 @@ def post_collateral(tag, issued, status="UpToDate", revoke=False):
     args = [B["collateral"], "--issued", str(issued), "--status", status] + (["--revoke-pck"] if revoke else [])
     with open(f, "w") as o:
         o.write(sh(f"collateral-{tag}", args))
-    out = sh(f"post-collateral-{tag}", [B["sol"], "tdx-collateral", "post", "--rpc", REPORT["rpc"], "--program", REPORT["program"],
-                                        "--keypair", os.path.join(W, "keys", "payer.json"), "--collateral", f, "--root", "test"])
+    out = sol(f"post-collateral-{tag}", "seat", "attest", "collateral", "post", "--collateral", f, "--root", "test")
     log(f"collateral {tag}: issued {issued} status {status} revoke_pck {revoke}: {out.strip().splitlines()[-1] if out.strip() else 'posted'}")
 
 
 # --- The prover and the consumer -----------------------------------------------------------------
 
-SOL = lambda: [bins()["sol"]]  # noqa: E731
+
+def sol(name, *args, profile="e2e", keypair=None, check=True, profiles=None):
+    """`pqtlsn-sol` under this run's profiles (`profile`), signing with `keypair` (a key of keys/)
+    or the profile's (the payer's)."""
+    k = ["--keypair", kp(keypair)] if keypair else []
+    return sh(name, [bins()["sol"], "--profiles", profiles or os.path.join(W, "home", "profiles.toml"), "--profile", profile, "-y", *k, *args], check=check)
 
 
-def sol(name, *args, check=True):
-    return sh(name, [bins()["sol"], *args, "--rpc", REPORT["rpc"], "--program", REPORT["program"]], check=check)
-
-
-def consumer_init(measurements, tag):
+def consumer_init(measurements, tag, profile="e2e"):
     """Init with no seat (any seat may be asked), then the attested policy: the test root and these
     measurements."""
-    sol(f"consumer-init-{tag}", "consumer-init", "--keypair", kp("payer"), "--consumer", REPORT["consumer"], "--name", SERVER,
-        "--spki", REPORT["spki"], "--template-file", os.path.join(W, "tpl.bin"), "--seat", SYSTEM, "--url", URL, "--pointer", POINTER,
-        "--type", "number", "--seat-fee", "0", "--max-age-s", "3600")
-    sol(f"consumer-init-attested-{tag}", "consumer-init-attested", "--keypair", kp("payer"), "--consumer", REPORT["consumer"], "--root", "test",
-        "--measurements", ",".join(measurements))
+    sol(f"consumer-init-{tag}", "consumer", "init", URL, "--pointer", POINTER, "--type", "number", "--any-seat", "--spki", REPORT["spki"],
+        "--seat-fee", "0", "--max-age-s", "3600", profile=profile)
+    sol(f"consumer-init-attested-{tag}", "consumer", "init-attested", "--root", "test", *[x for m in measurements for x in ("--measurement", m)],
+        profile=profile)
 
 
 def kp(name):
     return os.path.join(W, "keys", f"{name}.json")
 
 
-def session(tag, seat, port, nonce, during=None, pre_commit=None):
-    """consumer-ask naming `seat`, the prover claims and runs the session with the seat at `port`,
-    commits (after the shell command `pre_commit`, if any: the moment between the session and the
-    commitment); returns (request, prover exit, request state, session dir)."""
-    out = sol(f"ask-{tag}", "consumer-ask", "--keypair", kp("payer"), "--consumer", REPORT["consumer"], "--nonce", str(nonce), "--seat", seat,
-              "--token", REPORT["consumer_token"])
-    req = re.search(r"^request (\S+)", out, re.M).group(1)
-    sol(f"claim-{tag}", "claim", "--keypair", kp("prover"), "--request", req)
-    sess = os.path.join(W, f"sess-{tag}")
-    shutil.rmtree(sess, ignore_errors=True)
-    commit = f"{bins()['sol']} commit --rpc {REPORT['rpc']} --program {REPORT['program']} --keypair {kp('prover')} --request {req} --session \"$PQTLSN_SOL_SESSION\""
-    if pre_commit:
-        commit = f"{pre_commit} && {commit}"
+def consumer_ask(tag, seat, nonce, profile="e2e"):
+    out = sol(f"ask-{tag}", "consumer", "ask", "--nonce", str(nonce), "--seat", seat, profile=profile)
+    return re.search(r"^request (\S+)", out, re.M).group(1)
+
+
+def session(tag, seat, port, nonce, during=None, after_response=None, vm=None):
+    """The consumer asks naming `seat`; the prover (`prover run`, one round) claims it and runs the
+    session with the seat at `port`, commits, opens and settles. `after_response` runs once `vm`'s
+    console shows the session's response phase ended (the moment between the session and the
+    commitment). Returns (request, prover exit, request state, the prover's work directory)."""
+    req = consumer_ask(tag, seat, nonce)
+    work = os.path.join(W, f"work-{tag}")
+    shutil.rmtree(work, ignore_errors=True)
+    profiles = prover_profiles(tag, {tag: (seat, port)})
     t0 = time.time()
-    p = bg(f"prover-{tag}", [bins()["pqtlsn"], "notarize-2pc", "--engine", "asymmetric", "--group", "hybrid", "--suite", "chacha20", "--url", URL,
-                             "--notary", f"127.0.0.1:{port}", "--sol-request", req, "--sol-rpc", f"127.0.0.1:{RPC_PORT}", "--sol-program", REPORT["program"],
-                             "--sol-session", sess, "--sol-keypair", kp("prover"), "--sol-commit-cmd", commit, "--sol-timeout", "240", "--out", os.path.join(W, f"receipt-{tag}.pqtlsn")])
+    p = bg(f"prover-{tag}", [bins()["sol"], "--profiles", profiles, "--profile", "e2e", "-y", "prover", "run", "--rounds", "1"])
     if during:
         during(req)
+    if after_response:
+        wait_for(lambda: p.poll() is not None or any(e.get("ev") == "phase" and e.get("phase") == "response" and e["t"] / 1000 >= t0 for e in vm.events()),
+                 600, f"{tag}: the session's response phase")
+        after_response()
     try:
         rc = p.wait(timeout=600)
     except subprocess.TimeoutExpired:
@@ -536,11 +586,18 @@ def session(tag, seat, port, nonce, during=None, pre_commit=None):
     os.unlink(os.path.join(W, "pids", f"prover-{tag}.pid")) if os.path.exists(os.path.join(W, "pids", f"prover-{tag}.pid")) else None
     st = request_state(req)
     log(f"session {tag}: request {req} prover exit {rc} after {time.time() - t0:.0f} s, request {STATES.get(st, st)}")
-    return req, rc, st, sess
+    return req, rc, st, work
+
+
+def receipt_of(work):
+    """The receipt the prover wrote in its work directory."""
+    found = [os.path.join(d, f) for d, _, fs in os.walk(work) for f in fs if f.endswith(".pqtlsn")]
+    return found[0] if found else None
 
 
 def check_attestation(seat, vm_keys):
     att = pda(REPORT["program"], "string:attest", f"pubkey:{seat}")
+    # The release key is the record's `pk`; the seat's console names it `jorts_pk`.
     d = account(att)
     if d is None:
         return None

@@ -1,0 +1,488 @@
+//! The one RPC client and the one transaction sender of `pqtlsn-sol`: [`Chain`], over
+//! `pqtlsn_sol_seat`'s [`RpcChain`] (pqtlsn's own TLS, no Solana SDK) and [`soltx`].
+//!
+//! Every read and every send is at the profile's one commitment. Before the first of either, the
+//! endpoints' genesis hash must be the profile's, and mainnet's only with the profile's
+//! acknowledgement. A failed transaction is reported by its cause: the instruction that failed, the
+//! program's own error name where it has one, the token program's ("insufficient DREGG"), never a
+//! bare `{"Custom":1}`.
+
+use crate::errors::Program;
+use crate::profile::{ClusterName, Profile, Res};
+use pqtlsn_sol_seat::chain::{base58, base58_decode, ChainView, Cluster, RpcChain};
+use pqtlsn_sol_seat::soltx::{self, Address, Instruction, Keypair, Signed, TxError, V1Config};
+use serde_json::{json, Value};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+/// An account as the cluster holds it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Account {
+    pub owner: Address,
+    pub lamports: u64,
+    pub data: Vec<u8>,
+}
+
+/// One landed transaction.
+#[derive(Clone, Debug)]
+pub struct Landed {
+    /// What it did (`create_request`, `settle+close`): printed with it.
+    pub what: String,
+    pub signature: [u8; 64],
+    pub bytes: usize,
+    /// `legacy` or `v1`.
+    pub format: &'static str,
+    /// Compute units it used, when the cluster reported them.
+    pub cu: Option<u64>,
+    /// From the first send to the profile's commitment.
+    pub secs: f64,
+}
+
+impl Landed {
+    /// `create_request 25125 CU 1,034 B legacy 0.41 s`
+    #[must_use]
+    pub fn line(&self) -> String {
+        let cu = self.cu.map_or_else(String::new, |c| format!(" {c} CU"));
+        format!("{}{cu} {} B {} {:.2} s", self.what, self.bytes, self.format, self.secs)
+    }
+
+    #[must_use]
+    pub fn json(&self) -> Value {
+        json!({"what": self.what, "signature": base58(&self.signature), "bytes": self.bytes, "format": self.format, "cu": self.cu, "secs": self.secs})
+    }
+}
+
+/// `Feature111111111111111111111111111111111111` and the `enable_tx_v1` feature account.
+const FEATURE_OWNER: &str = "Feature111111111111111111111111111111111111";
+const TX_V1_FEATURE: &str = "txv1aq4pp281K9um3tnPgkfX8UqtFT6wcVW3hNezGLL";
+
+/// The profile's cluster: reads and sends.
+pub struct Chain {
+    rpc: std::sync::Arc<RpcChain>,
+    name: ClusterName,
+    priority_fee: u64,
+    acknowledged: bool,
+    checked: OnceLock<()>,
+    v1: OnceLock<bool>,
+    /// The profile's programs, by which a refusal's code is named ([`crate::errors`]).
+    programs: Vec<(Address, Program)>,
+}
+
+/// A base58 address, or a message naming `what`.
+pub fn addr(what: &str, s: &str) -> Res<Address> {
+    base58_decode(s).and_then(|v| v.try_into().ok()).ok_or_else(|| format!("{what}: \"{s}\" is not a base58 address"))
+}
+
+impl Chain {
+    /// The cluster `p` names, read at its commitment.
+    pub fn new(p: &Profile) -> Res<Self> {
+        let cluster = Cluster { program_id: addr("programs.base", &p.programs.base)?, genesis: addr("genesis", &p.genesis)? };
+        let endpoints: Vec<&str> = p.rpc.iter().map(String::as_str).collect();
+        let rpc = RpcChain::new(cluster, &endpoints, p.commitment.chain()).map_err(|e| format!("rpc: {e}"))?;
+        let mut programs = vec![(cluster.program_id, Program::Base), (crate::TOKEN_2022, Program::Token)];
+        let pr = &p.programs;
+        for (key, v, program) in [
+            ("escrow", &pr.escrow, Program::Escrow),
+            ("lockfile", &pr.lockfile, Program::Lockfile),
+            ("sentry", &pr.sentry, Program::Sentry),
+            ("feeds", &pr.feeds, Program::Feeds),
+            ("consumer", &pr.consumer, Program::Consumer),
+        ] {
+            if let Some(v) = v {
+                programs.push((addr(&format!("programs.{key}"), v)?, program));
+            }
+        }
+        Ok(Self {
+            rpc: std::sync::Arc::new(rpc),
+            name: p.cluster,
+            priority_fee: p.priority_fee,
+            acknowledged: p.acknowledge_mainnet,
+            checked: OnceLock::new(),
+            v1: OnceLock::new(),
+            programs,
+        })
+    }
+
+    /// Every HTTPS endpoint's certificate checked under `roots` instead of the Mozilla roots (an
+    /// attested seat's pinned roots).
+    #[must_use]
+    pub fn with_roots(mut self, roots: &pqtlsn_tls::webpki::Roots) -> Self {
+        let rpc = std::sync::Arc::try_unwrap(self.rpc).unwrap_or_else(|_| unreachable!("with_roots is called on a chain not yet shared"));
+        self.rpc = std::sync::Arc::new(rpc.with_roots(roots));
+        self
+    }
+
+    /// The seat-side view of the same endpoints, for the session code (`ChainView`) and the
+    /// prover's commitment sender (`pqtlsn_sol_seat::commit::TxCommitter`).
+    #[must_use]
+    pub const fn rpc(&self) -> &std::sync::Arc<RpcChain> {
+        &self.rpc
+    }
+
+    /// The profile's priority fee (micro-lamports a compute unit).
+    #[must_use]
+    pub const fn priority_fee(&self) -> u64 {
+        self.priority_fee
+    }
+
+    #[must_use]
+    pub fn base_program(&self) -> Address {
+        self.rpc.cluster.program_id
+    }
+
+    #[must_use]
+    pub fn commitment(&self) -> &'static str {
+        self.rpc.commitment().rpc()
+    }
+
+    /// The endpoints serve the profile's cluster, and mainnet only with its acknowledgement.
+    fn check(&self) -> Res<()> {
+        if self.checked.get().is_some() {
+            return Ok(());
+        }
+        let g = self.call("getGenesisHash", json!([]))?;
+        let g = g.as_str().ok_or("getGenesisHash: no hash")?;
+        if addr("genesis", g)? != self.rpc.cluster.genesis {
+            return Err(format!(
+                "the RPC endpoint serves another cluster (genesis {g}, the profile records {}): run `pqtlsn-sol init` again if the validator was reset",
+                base58(&self.rpc.cluster.genesis)
+            ));
+        }
+        if g == pqtlsn_sol_wire::cluster::MAINNET.genesis && !(self.acknowledged && self.name == ClusterName::Mainnet) {
+            return Err(pqtlsn_sol_wire::cluster::MAINNET_NOTICE.into());
+        }
+        let _ = self.checked.set(());
+        Ok(())
+    }
+
+    /// One JSON-RPC call; its `result`.
+    pub fn call(&self, method: &str, params: Value) -> Res<Value> {
+        self.rpc.call(method, params).map_err(|e| e.to_string())
+    }
+
+    /// The account at `a`, any owner, at the profile's commitment; `None` if it does not exist
+    /// there (which may mean: not yet at this commitment).
+    pub fn account(&self, a: &Address) -> Res<Option<Account>> {
+        self.check()?;
+        let r = self.call("getAccountInfo", json!([base58(a), {"encoding": "base64", "commitment": self.commitment()}]))?;
+        let v = &r["value"];
+        if v.is_null() {
+            return Ok(None);
+        }
+        decode_account(v, "getAccountInfo").map(Some)
+    }
+
+    /// The accounts at `addrs`, in order, as [`Chain::account`] reads one (`getMultipleAccounts`,
+    /// 100 a call).
+    pub fn accounts(&self, addrs: &[Address]) -> Res<Vec<Option<Account>>> {
+        self.check()?;
+        let mut out = Vec::with_capacity(addrs.len());
+        for chunk in addrs.chunks(100) {
+            let keys: Vec<String> = chunk.iter().map(|a| base58(a)).collect();
+            let r = self.call("getMultipleAccounts", json!([keys, {"encoding": "base64", "commitment": self.commitment()}]))?;
+            let list = r["value"].as_array().filter(|l| l.len() == chunk.len()).ok_or("getMultipleAccounts: not one value an address")?;
+            for v in list {
+                out.push(if v.is_null() { None } else { Some(decode_account(v, "getMultipleAccounts")?) });
+            }
+        }
+        Ok(out)
+    }
+
+    /// The data at `a` if `owner` owns it; an error naming what is there otherwise. `what` names
+    /// the account in the message ("request", "seat").
+    pub fn owned(&self, what: &str, a: &Address, owner: &Address) -> Res<Vec<u8>> {
+        match self.account(a)? {
+            None => Err(format!(
+                "{what} {}: no account there at {} commitment (not created, closed, or not yet {})",
+                base58(a),
+                self.commitment(),
+                self.commitment()
+            )),
+            Some(acc) if acc.owner != *owner => Err(format!("{what} {}: owned by {}, not by {}", base58(a), base58(&acc.owner), base58(owner))),
+            Some(acc) => Ok(acc.data),
+        }
+    }
+
+    /// Every account `program` owns that passes `filters` (`getProgramAccounts` filters, JSON).
+    pub fn program_accounts(&self, program: &Address, filters: Value) -> Res<Vec<(Address, Vec<u8>)>> {
+        self.check()?;
+        let r =
+            self.call("getProgramAccounts", json!([base58(program), {"encoding": "base64", "commitment": self.commitment(), "filters": filters}]))?;
+        r.as_array()
+            .ok_or("getProgramAccounts: not a list")?
+            .iter()
+            .map(|e| {
+                let a = addr("pubkey", e["pubkey"].as_str().ok_or("getProgramAccounts: pubkey")?)?;
+                let d =
+                    e["account"]["data"][0].as_str().and_then(|s| pqtlsn_crypto::base64_decode(s.as_bytes())).ok_or("getProgramAccounts: data")?;
+                Ok((a, d))
+            })
+            .collect()
+    }
+
+    /// The slot at the profile's commitment.
+    pub fn slot(&self) -> Res<u64> {
+        self.check()?;
+        self.call("getSlot", json!([{"commitment": self.commitment()}]))?.as_u64().ok_or_else(|| "getSlot".into())
+    }
+
+    /// `(slot, unix_timestamp)` of the Clock sysvar.
+    pub fn clock(&self) -> Res<(u64, i64)> {
+        let clock = addr("clock", "SysvarC1ock11111111111111111111111111111111")?;
+        let d = self.account(&clock)?.ok_or("no Clock sysvar")?.data;
+        let at = |r: std::ops::Range<usize>| d.get(r).map(|b| <[u8; 8]>::try_from(b).expect("8 bytes")).ok_or("the Clock sysvar");
+        Ok((u64::from_le_bytes(at(0..8)?), i64::from_le_bytes(at(32..40)?)))
+    }
+
+    pub fn rent_exempt(&self, len: usize) -> Res<u64> {
+        self.rpc.rent_exempt(len).map_err(|e| e.to_string())
+    }
+
+    /// Lamports at `a` (0 for no account).
+    pub fn balance(&self, a: &Address) -> Res<u64> {
+        self.check()?;
+        self.call("getBalance", json!([base58(a), {"commitment": self.commitment()}]))?["value"].as_u64().ok_or_else(|| "getBalance".into())
+    }
+
+    /// Ask the cluster (a local validator, devnet) for lamports, and wait for them.
+    pub fn airdrop(&self, to: &Address, lamports: u64) -> Res<()> {
+        self.check()?;
+        let before = self.balance(to)?;
+        self.call("requestAirdrop", json!([base58(to), lamports, {"commitment": self.commitment()}]))?;
+        let start = Instant::now();
+        while self.balance(to)? < before.saturating_add(lamports) {
+            if start.elapsed() > Duration::from_secs(60) {
+                return Err(format!("airdrop to {}: not seen after 60 s", base58(to)));
+            }
+            std::thread::sleep(Duration::from_millis(400));
+        }
+        Ok(())
+    }
+
+    /// Whether the cluster takes v1 transactions (SIMD-0385, up to 4,096 B): the `enable_tx_v1`
+    /// feature account records an activation. Asked once.
+    pub fn v1(&self) -> Res<bool> {
+        if let Some(v) = self.v1.get() {
+            return Ok(*v);
+        }
+        let v = self
+            .account(&addr("feature", TX_V1_FEATURE)?)?
+            .is_some_and(|a| a.owner == addr("owner", FEATURE_OWNER).expect("const") && a.data.first() == Some(&1));
+        Ok(*self.v1.get_or_init(|| v))
+    }
+
+    /// Sign `ixs` (`signers[0]` pays) and send them as one transaction: legacy if it fits 1,232
+    /// bytes, else v1 if the cluster takes it, else an error saying so. The profile's priority fee
+    /// and the compute limit ride along. Returns once the profile's commitment has it.
+    pub fn send(&self, what: &str, ixs: &[Instruction], signers: &[&Keypair]) -> Res<Landed> {
+        self.check()?;
+        if signers.is_empty() {
+            return Err(format!("{what}: a transaction needs a payer"));
+        }
+        let start = Instant::now();
+        let blockhash = self.rpc.latest_blockhash().map_err(|e| format!("{what}: {e}"))?;
+        // The compute limit, and the price only when the profile pays one: a seat's release with
+        // the request's first `Open` fits a legacy transaction without it (1,221 B), not with it.
+        let [limit, price] = soltx::compute_budget(soltx::CU_LIMIT, self.priority_fee);
+        let mut legacy_ixs = if self.priority_fee == 0 { vec![limit] } else { vec![limit, price] };
+        let lead = legacy_ixs.len();
+        legacy_ixs.extend_from_slice(ixs);
+        // The legacy form's size, from its message (one byte of signature count, then each
+        // signature): signed as legacy only if it fits.
+        let message = soltx::legacy_message(&signers[0].address(), &legacy_ixs, &blockhash).map_err(|e| format!("{what}: {e}"))?;
+        let legacy_len = 1 + 64 * usize::from(message[0]) + message.len();
+        let (tx, format): (Signed, &'static str) = if legacy_len <= soltx::LEGACY_MAX {
+            (soltx::legacy(&legacy_ixs, signers, &blockhash).map_err(|e| format!("{what}: {e}"))?, "legacy")
+        } else if self.v1()? {
+            let config =
+                V1Config { priority_fee: (self.priority_fee > 0).then_some(lamports_at(self.priority_fee, soltx::CU_LIMIT)), ..V1Config::DEFAULT };
+            (soltx::v1_with(ixs, signers, &blockhash, &config).map_err(|e| format!("{what}: {e}"))?, "v1")
+        } else {
+            return Err(format!(
+                "{what}: the transaction is {} B, over the legacy limit of {} B, and this cluster has no v1 transactions (enable_tx_v1; Agave 4.5 or later)",
+                legacy_len,
+                soltx::LEGACY_MAX
+            ));
+        };
+        let lead = if format == "legacy" { lead } else { 0 };
+        self.rpc
+            .submit(&tx, soltx::SUBMIT_TIMEOUT)
+            .map_err(|e| format!("{what}: {}", explain(&e, ixs, lead, &signers[0].address(), &self.programs)))?;
+        let cu = self
+            .call(
+                "getTransaction",
+                json!([base58(&tx.signature), {"commitment": self.commitment(), "maxSupportedTransactionVersion": 1, "encoding": "json"}]),
+            )
+            .ok()
+            .and_then(|t| t["meta"]["computeUnitsConsumed"].as_u64());
+        Ok(Landed { what: what.to_string(), signature: tx.signature, bytes: tx.bytes.len(), format, cu, secs: start.elapsed().as_secs_f64() })
+    }
+}
+
+/// The session code's view of the profile's chain (a seat's admission, commitment and release
+/// checks; a signer's own reading of each commitment): the same endpoints and commitment.
+impl ChainView for Chain {
+    fn cluster(&self) -> Cluster {
+        self.rpc.cluster
+    }
+    fn account(&self, address: &[u8; 32]) -> pqtlsn_mpc::error::Result<Option<Vec<u8>>> {
+        ChainView::account(&*self.rpc, address)
+    }
+    fn owner(&self, address: &[u8; 32]) -> pqtlsn_mpc::error::Result<Option<[u8; 32]>> {
+        ChainView::owner(&*self.rpc, address)
+    }
+    fn commitment(&self) -> pqtlsn_sol_seat::chain::Commitment {
+        self.rpc.commitment()
+    }
+    fn slot(&self) -> pqtlsn_mpc::error::Result<u64> {
+        ChainView::slot(&*self.rpc)
+    }
+}
+
+/// An account as `getAccountInfo` and `getMultipleAccounts` give one (base64 data).
+fn decode_account(v: &Value, method: &str) -> Res<Account> {
+    let owner = addr("owner", v["owner"].as_str().ok_or_else(|| format!("{method}: no owner"))?)?;
+    let data = v["data"][0].as_str().and_then(|s| pqtlsn_crypto::base64_decode(s.as_bytes())).ok_or_else(|| format!("{method}: data"))?;
+    Ok(Account { owner, lamports: v["lamports"].as_u64().unwrap_or(0), data })
+}
+
+fn lamports_at(micro_lamports_per_cu: u64, limit: u32) -> u64 {
+    (u128::from(micro_lamports_per_cu) * u128::from(limit)).div_ceil(1_000_000) as u64
+}
+
+/// A send's failure by its cause. `ixs` are the caller's instructions, after `lead` the sender put
+/// first (the compute budget's two in a legacy transaction); `payer` paid; `programs` name the
+/// programs whose codes [`crate::errors`] knows.
+#[must_use]
+pub fn explain(e: &TxError, ixs: &[Instruction], lead: usize, payer: &Address, programs: &[(Address, Program)]) -> String {
+    match e {
+        TxError::Rpc(m) | TxError::Failed(m) => explain_err(m, ixs, lead, payer, programs).unwrap_or_else(|| e.to_string()),
+        _ => e.to_string(),
+    }
+}
+
+/// The JSON-RPC error (or the failed status) in `m`: its `err` and the program logs it carries.
+fn parts(m: &str) -> (Value, Vec<String>) {
+    let json = m.find('{').and_then(|at| serde_json::from_str::<Value>(&m[at..]).ok());
+    let Some(v) = json else { return (Value::String(m.to_string()), Vec::new()) };
+    let data = if v.get("data").is_some() { &v["data"] } else { &v };
+    let err = if data.get("err").is_some() { data["err"].clone() } else { data.clone() };
+    let logs = data["logs"].as_array().map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
+    (err, logs)
+}
+
+/// The parts of a `Program data:` log line (base64, space-separated) as text joined by `: `, when
+/// every part is printable UTF-8.
+fn data_text(parts: &str) -> Option<String> {
+    parts
+        .split_whitespace()
+        .map(|b| pqtlsn_crypto::base64_decode(b.as_bytes()).and_then(|d| String::from_utf8(d).ok()).filter(|t| t.chars().all(|c| !c.is_control())))
+        .collect::<Option<Vec<_>>>()
+        .map(|v| v.join(": "))
+}
+
+fn explain_err(m: &str, ixs: &[Instruction], lead: usize, payer: &Address, programs: &[(Address, Program)]) -> Option<String> {
+    let (err, logs) = parts(m);
+    // The last line the failing program logged, which often names the account or the check: a
+    // `msg!` line, or an event (`sol_log_data`, base64 parts) whose parts are text, as the
+    // program's attestation refusals are ("attestation refused: <why>").
+    let said = logs
+        .iter()
+        .rev()
+        .find_map(|l| l.strip_prefix("Program log: ").map(str::to_string).or_else(|| l.strip_prefix("Program data: ").and_then(data_text)))
+        .map(|l| format!(" (its log: {l})"))
+        .unwrap_or_default();
+    if let Some(s) = err.as_str() {
+        return match s {
+            "AccountNotFound" => {
+                Some(format!("the fee payer {} has no SOL on this cluster: fund it (`solana airdrop` on a local validator or devnet)", base58(payer)))
+            }
+            "InsufficientFundsForFee" => Some(format!("the fee payer {} has too little SOL for the fee", base58(payer))),
+            "BlockhashNotFound" => Some("the blockhash expired before the transaction landed: send it again".into()),
+            _ => None,
+        };
+    }
+    if let Some(i) = err.get("InsufficientFundsForRent").and_then(|x| x["account_index"].as_u64()) {
+        return Some(format!("account {i} of the transaction would hold too little SOL for its rent{said}"));
+    }
+    let ie = err.get("InstructionError")?.as_array()?;
+    let i = usize::try_from(ie.first()?.as_u64()?).ok()?;
+    let Some(ix) = i.checked_sub(lead).and_then(|k| ixs.get(k)) else {
+        return Some(format!("the compute budget instruction {i} failed: {}", ie.get(1)?));
+    };
+    let known = programs.iter().find(|(a, _)| *a == ix.program).map(|(_, p)| *p);
+    let program = known.map_or_else(|| base58(&ix.program), |p| format!("{} {}", p.name(), base58(&ix.program)));
+    let what = &ie[1];
+    let why = match what.get("Custom").and_then(Value::as_u64) {
+        Some(n) => {
+            let n = u32::try_from(n).ok()?;
+            known.and_then(|p| crate::errors::describe(p, n)).unwrap_or_else(|| format!("error {n}"))
+        }
+        None => match what.as_str() {
+            Some("MissingRequiredSignature") => "a signature it needs is missing".into(),
+            Some("NotEnoughAccountKeys") => "too few accounts for the instruction (a client of another version?)".into(),
+            Some("AccountNotEnoughKeys" | "UninitializedAccount") => "an account it reads does not exist yet".into(),
+            Some(other) => other.to_string(),
+            None => what.to_string(),
+        },
+    };
+    Some(format!("instruction {} ({program}) failed: {why}{said}", i - lead))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pqtlsn_sol_seat::soltx::AccountMeta;
+
+    /// A program's text event (`sol_log_data`) is read back as its words; a binary one is not.
+    #[test]
+    fn a_text_event_names_the_refusal() {
+        assert_eq!(
+            data_text("YXR0ZXN0YXRpb24gcmVmdXNlZA== dGhlIHF1b3RlOiBSRVBPUlREQVRB").as_deref(),
+            Some("attestation refused: the quote: REPORTDATA")
+        );
+        assert_eq!(data_text("YXR0ZXN0YXRpb24gcmVmdXNlZA== AAEC/w=="), None);
+    }
+
+    fn preflight(err: &str, logs: &[&str]) -> TxError {
+        let logs: Vec<String> = logs.iter().map(|l| format!("\"{l}\"")).collect();
+        TxError::Rpc(format!(
+            "127.0.0.1:8899 sendTransaction: {{\"code\":-32002,\"message\":\"Transaction simulation failed\",\"data\":{{\"err\":{err},\"logs\":[{}]}}}}",
+            logs.join(",")
+        ))
+    }
+
+    /// A refusal is named by the failing program's own error table, with the last line it logged;
+    /// a fee payer with no SOL is named as such, not as a bare `AccountNotFound`.
+    #[test]
+    fn a_refusal_names_its_cause() {
+        let base = [0x9d; 32];
+        let ixs = [Instruction { program: base, accounts: vec![AccountMeta::writable([1; 32])], data: vec![8] }];
+        let programs = [(base, Program::Base), (crate::TOKEN_2022, Program::Token)];
+        let e =
+            preflight("{\"InstructionError\":[2,{\"Custom\":3}]}", &["Program x invoke [1]", "Program log: context mismatch", "Program x failed"]);
+        let m = explain(&e, &ixs, 2, &[5; 32], &programs);
+        assert!(m.starts_with(&format!("instruction 0 (sol-pqtlsn {}) failed: STATEMENT: ", base58(&base))), "{m}");
+        assert!(m.ends_with("(its log: context mismatch)"), "{m}");
+        let e = preflight("\"AccountNotFound\"", &[]);
+        assert_eq!(
+            explain(&e, &ixs, 2, &[5; 32], &programs),
+            format!("the fee payer {} has no SOL on this cluster: fund it (`solana airdrop` on a local validator or devnet)", base58(&[5; 32]))
+        );
+        let e = preflight("{\"InstructionError\":[0,{\"Custom\":1}]}", &[]);
+        let token = [Instruction { program: crate::TOKEN_2022, accounts: vec![], data: vec![12] }];
+        assert_eq!(
+            explain(&e, &token, 0, &[5; 32], &programs),
+            format!(
+                "instruction 0 (Token-2022 {}) failed: InsufficientFunds: insufficient DREGG in the paying token account",
+                base58(&crate::TOKEN_2022)
+            )
+        );
+        // A program this profile does not name: its address and the bare code.
+        let e = preflight("{\"InstructionError\":[2,{\"Custom\":7}]}", &[]);
+        let other = [Instruction { program: [3; 32], accounts: vec![], data: vec![] }];
+        assert_eq!(explain(&e, &other, 2, &[5; 32], &programs), format!("instruction 0 ({}) failed: error 7", base58(&[3; 32])));
+        // Not a JSON error: as the transport said it.
+        assert_eq!(explain(&TxError::Timeout("x".into()), &ixs, 2, &[5; 32], &programs), "transaction not landed: x");
+    }
+}

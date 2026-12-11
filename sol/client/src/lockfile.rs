@@ -5,8 +5,8 @@ use pqtlsn_crypto::keccak::Keccak256;
 use pqtlsn_crypto::parse_hex_array;
 use pqtlsn_lockfile_attestation as la;
 use pqtlsn_registry_sentry::layout::seat_reading as SR;
-use solana_address::Address;
-use solana_instruction::{AccountMeta, Instruction};
+use pqtlsn_sol_seat::chain::base58;
+use pqtlsn_sol_seat::soltx::{AccountMeta, Address, Instruction};
 
 /// The `source` values under which `Cargo.lock` names crates.io.
 pub const CRATES_IO_SOURCES: [&str; 2] = ["registry+https://github.com/rust-lang/crates.io-index", "sparse+https://index.crates.io/"];
@@ -132,25 +132,23 @@ pub struct Watch {
     pub osv_sentry: Option<Address>,
 }
 
-fn w(a: Address) -> AccountMeta {
-    AccountMeta::new(a, false)
-}
-fn r(a: Address) -> AccountMeta {
-    AccountMeta::new_readonly(a, false)
-}
+use crate::{r, w};
 
-/// The instruction builders of one deployment of the attestation program.
+/// The instruction builders of one deployment of the attestation program, its escrows of the
+/// deployment's DREGG mint.
+#[derive(Clone, Copy, Debug)]
 pub struct AttIx {
     pub program: Address,
+    pub mint: Address,
 }
 
 impl AttIx {
     pub fn escrow(&self, att: &Address) -> Address {
-        Address::find_program_address(&[la::layout::ESCROW_SEED, att.as_ref()], &self.program).0
+        crate::pda(&[la::layout::ESCROW_SEED, att], &self.program)
     }
 
     fn ix(&self, accounts: Vec<AccountMeta>, data: Vec<u8>) -> Instruction {
-        Instruction { program_id: self.program, accounts, data }
+        Instruction { program: self.program, accounts, data }
     }
 
     /// `Create` for `lock`; the attestation account must exist, this program's, of
@@ -180,20 +178,20 @@ impl AttIx {
         d.extend(t.watch.flag_bounty.to_le_bytes());
         d.extend(t.watch.pool.to_le_bytes());
         d.extend(t.watch.slots.to_le_bytes());
-        d.extend(t.watch.osv_sentry.map_or([0; 32], |a| a.to_bytes()));
+        d.extend(t.watch.osv_sentry.unwrap_or([0; 32]));
         let mut accounts = vec![
-            AccountMeta::new(payer, true),
-            AccountMeta::new(att, true),
+            AccountMeta::writable_signer(payer),
+            AccountMeta::writable_signer(att),
             r(sentry),
             r(t.subject),
             r(program_data),
             w(self.escrow(&att)),
-            r(crate::dregg_mint()),
-            r(crate::token_2022()),
+            r(self.mint),
+            r(crate::TOKEN_2022),
             r(crate::SYSTEM),
         ];
         if let Some(a) = authority {
-            accounts.push(AccountMeta::new_readonly(a, true));
+            accounts.push(AccountMeta::readonly_signer(a));
         }
         self.ix(accounts, d)
     }
@@ -203,40 +201,32 @@ impl AttIx {
     }
 
     pub fn post(&self, payer: Address, att: Address, batch: &[u8]) -> Instruction {
-        self.ix(vec![AccountMeta::new_readonly(payer, true), w(att)], [&[1u8][..], batch].concat())
+        self.ix(vec![AccountMeta::readonly_signer(payer), w(att)], [&[1u8][..], batch].concat())
     }
 
     pub fn fill(&self, att: Address, seat_reading: Address, requester_token: Address, index: u16) -> Instruction {
-        let accounts = vec![w(att), r(seat_reading), w(self.escrow(&att)), w(requester_token), r(crate::dregg_mint()), r(crate::token_2022())];
+        let accounts = vec![w(att), r(seat_reading), w(self.escrow(&att)), w(requester_token), r(self.mint), r(crate::TOKEN_2022)];
         self.ix(accounts, [&[2u8][..], &index.to_le_bytes()].concat())
     }
 
     pub fn seal(&self, payer: Address, att: Address, payer_token: Address) -> Instruction {
-        let accounts = vec![
-            AccountMeta::new_readonly(payer, true),
-            w(att),
-            w(payer_token),
-            w(self.escrow(&att)),
-            r(crate::dregg_mint()),
-            r(crate::token_2022()),
-        ];
+        let accounts = vec![AccountMeta::readonly_signer(payer), w(att), w(payer_token), w(self.escrow(&att)), r(self.mint), r(crate::TOKEN_2022)];
         self.ix(accounts, vec![3])
     }
 
     pub fn reclaim(&self, att: Address, payer_token: Address) -> Instruction {
-        let accounts = vec![w(att), w(self.escrow(&att)), w(payer_token), r(crate::dregg_mint()), r(crate::token_2022())];
+        let accounts = vec![w(att), w(self.escrow(&att)), w(payer_token), r(self.mint), r(crate::TOKEN_2022)];
         self.ix(accounts, vec![4])
     }
 
     pub fn close(&self, payer: Address, att: Address, payer_token: Address) -> Instruction {
-        let accounts =
-            vec![AccountMeta::new(payer, true), w(att), w(self.escrow(&att)), w(payer_token), r(crate::dregg_mint()), r(crate::token_2022())];
+        let accounts = vec![AccountMeta::writable_signer(payer), w(att), w(self.escrow(&att)), w(payer_token), r(self.mint), r(crate::TOKEN_2022)];
         self.ix(accounts, vec![5])
     }
 
     /// The flag `["flag", attestation, index, kind]`.
     pub fn flag_address(&self, att: &Address, index: u16, kind: u8) -> Address {
-        Address::find_program_address(&[la::layout::FLAG_SEED, att.as_ref(), &index.to_le_bytes(), &[kind]], &self.program).0
+        crate::pda(&[la::layout::FLAG_SEED, att, &index.to_le_bytes(), &[kind]], &self.program)
     }
 
     /// `Flag {index, kind}` with the reading `request` under `source_sentry` (the attestation's
@@ -255,14 +245,14 @@ impl AttIx {
         requester_tokens: &[Address],
     ) -> Instruction {
         let mut accounts = vec![
-            AccountMeta::new(payer, true),
+            AccountMeta::writable_signer(payer),
             w(att),
             w(self.flag_address(&att, index, kind)),
             r(source_sentry),
             r(request),
             w(self.escrow(&att)),
-            r(crate::dregg_mint()),
-            r(crate::token_2022()),
+            r(self.mint),
+            r(crate::TOKEN_2022),
             r(crate::SYSTEM),
         ];
         accounts.extend(requester_tokens.iter().map(|&t| w(t)));
@@ -275,7 +265,7 @@ impl AttIx {
 /// and this one. Empty unless that reaches `quorum`.
 pub fn flag_payees(att: &[u8], flag: Option<&[u8]>, seat: &Address, requester: &Address) -> Vec<Address> {
     let Some(v) = la::View::new(att) else { return vec![] };
-    let Some(k) = v.seat_index(&seat.to_bytes()) else { return vec![] };
+    let Some(k) = v.seat_index(seat) else { return vec![] };
     let fv = flag.and_then(la::FlagView::new);
     if fv.is_some_and(|f| f.confirmed()) {
         return vec![];
@@ -285,7 +275,7 @@ pub fn flag_payees(att: &[u8], flag: Option<&[u8]>, seat: &Address, requester: &
         if j == k {
             out.push(*requester);
         } else if let Some((_, q, _, _)) = fv.and_then(|f| f.evidence(j)) {
-            out.push(Address::new_from_array(q));
+            out.push(q);
         }
     }
     if out.len() >= usize::from(v.quorum()) {
@@ -296,12 +286,12 @@ pub fn flag_payees(att: &[u8], flag: Option<&[u8]>, seat: &Address, requester: &
 }
 
 /// The flags of `program` (the attestation program), of `attestation` if given: `(address, data)`.
-pub fn flags(rpc: &crate::rpc::Rpc, program: &Address, attestation: Option<&Address>) -> crate::rpc::Res<Vec<(Address, Vec<u8>)>> {
-    let mut filters = vec![serde_json::json!({"memcmp": {"offset": 0, "bytes": b58(&la::layout::flag::MAGIC)}})];
+pub fn flags(chain: &crate::net::Chain, program: &Address, attestation: Option<&Address>) -> crate::profile::Res<Vec<(Address, Vec<u8>)>> {
+    let mut filters = vec![serde_json::json!({"memcmp": {"offset": 0, "bytes": base58(&la::layout::flag::MAGIC)}})];
     if let Some(a) = attestation {
-        filters.push(serde_json::json!({"memcmp": {"offset": la::layout::flag::ATTESTATION, "bytes": a.to_string()}}));
+        filters.push(serde_json::json!({"memcmp": {"offset": la::layout::flag::ATTESTATION, "bytes": base58(a)}}));
     }
-    program_accounts(rpc, program, filters)
+    chain.program_accounts(program, serde_json::Value::Array(filters))
 }
 
 pub fn kind_name(k: u8) -> &'static str {
@@ -315,106 +305,22 @@ pub fn kind_name(k: u8) -> &'static str {
 /// The sentry's artifact of (crate, version).
 pub fn artifact(sentry_program: &Address, sentry: &Address, krate: &str, version: &str) -> Address {
     let key = pqtlsn_registry_sentry::artifact_key(&Keccak256, krate.as_bytes(), version.as_bytes());
-    Address::find_program_address(&[pqtlsn_registry_sentry::layout::artifact::SEED, sentry.as_ref(), &key], sentry_program).0
+    crate::pda(&[pqtlsn_registry_sentry::layout::artifact::SEED, sentry.as_ref(), &key], sentry_program)
 }
 
 /// A seat's reading of an artifact.
 pub fn seat_reading(sentry_program: &Address, artifact: &Address, seat: &Address) -> Address {
-    Address::find_program_address(&[SR::SEED, artifact.as_ref(), seat.as_ref()], sentry_program).0
-}
-
-/// The upgradeable loader's ProgramData address of `program`.
-pub fn program_data(program: &Address) -> Address {
-    crate::program_data(program)
-}
-
-/// The associated token program's `CreateIdempotent` of `owner`'s DREGG account, `payer` paying.
-pub fn create_ata(payer: Address, owner: Address) -> Instruction {
-    let mint = crate::dregg_mint();
-    Instruction {
-        program_id: crate::ATA_PROGRAM,
-        accounts: vec![
-            AccountMeta::new(payer, true),
-            w(crate::associated_token(&owner, &mint)),
-            r(owner),
-            r(mint),
-            r(crate::SYSTEM),
-            r(crate::token_2022()),
-        ],
-        data: vec![1],
-    }
-}
-
-fn decode(v: &serde_json::Value) -> crate::rpc::Res<Fetched> {
-    use base64::Engine;
-    if v.is_null() {
-        return Ok(None);
-    }
-    let owner: Address = v["owner"].as_str().ok_or("owner")?.parse().map_err(|_| "owner")?;
-    let data = base64::engine::general_purpose::STANDARD.decode(v["data"][0].as_str().ok_or("data")?).map_err(|e| e.to_string())?;
-    Ok(Some((owner, data)))
-}
-
-/// An account as fetched: `(owner, data)`, or `None` if there is none.
-pub type Fetched = Option<(Address, Vec<u8>)>;
-
-/// `getMultipleAccounts`, 100 at a time: `(owner, data)` of each, in order.
-pub fn accounts(rpc: &crate::rpc::Rpc, addrs: &[Address]) -> crate::rpc::Res<Vec<Fetched>> {
-    let mut out = Vec::with_capacity(addrs.len());
-    for chunk in addrs.chunks(100) {
-        let keys: Vec<String> = chunk.iter().map(ToString::to_string).collect();
-        let r = rpc.call("getMultipleAccounts", serde_json::json!([keys, {"encoding": "base64", "commitment": "confirmed"}]))?;
-        for v in r["value"].as_array().ok_or("getMultipleAccounts")? {
-            out.push(decode(v)?);
-        }
-    }
-    Ok(out)
+    crate::pda(&[SR::SEED, artifact.as_ref(), seat.as_ref()], sentry_program)
 }
 
 /// The attestations of `program` (the attestation program), of `subject` if given:
 /// `(address, data)`.
-pub fn attestations(rpc: &crate::rpc::Rpc, program: &Address, subject: Option<&Address>) -> crate::rpc::Res<Vec<(Address, Vec<u8>)>> {
-    let mut filters = vec![serde_json::json!({"memcmp": {"offset": 0, "bytes": b58(&la::layout::MAGIC)}})];
+pub fn attestations(chain: &crate::net::Chain, program: &Address, subject: Option<&Address>) -> crate::profile::Res<Vec<(Address, Vec<u8>)>> {
+    let mut filters = vec![serde_json::json!({"memcmp": {"offset": 0, "bytes": base58(&la::layout::MAGIC)}})];
     if let Some(s) = subject {
-        filters.push(serde_json::json!({"memcmp": {"offset": la::layout::SUBJECT, "bytes": s.to_string()}}));
+        filters.push(serde_json::json!({"memcmp": {"offset": la::layout::SUBJECT, "bytes": base58(s)}}));
     }
-    program_accounts(rpc, program, filters)
-}
-
-/// Base58 of a short byte string (a magic): leading zeros are '1's.
-fn b58(b: &[u8]) -> String {
-    const A: &[u8] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
-    let mut digits: Vec<u8> = Vec::new();
-    for &x in b {
-        let mut carry = u32::from(x);
-        for d in &mut digits {
-            carry += u32::from(*d) << 8;
-            *d = (carry % 58) as u8;
-            carry /= 58;
-        }
-        while carry > 0 {
-            digits.push((carry % 58) as u8);
-            carry /= 58;
-        }
-    }
-    let zeros = b.iter().take_while(|&&x| x == 0).count();
-    std::iter::repeat_n('1', zeros).chain(digits.iter().rev().map(|&d| A[usize::from(d)] as char)).collect()
-}
-
-/// `getProgramAccounts` of `program` under `filters`: `(address, data)`.
-pub fn program_accounts(rpc: &crate::rpc::Rpc, program: &Address, filters: Vec<serde_json::Value>) -> crate::rpc::Res<Vec<(Address, Vec<u8>)>> {
-    let r = rpc.call(
-        "getProgramAccounts",
-        serde_json::json!([program.to_string(), {"encoding": "base64", "commitment": "confirmed", "filters": filters}]),
-    )?;
-    let mut out = Vec::new();
-    for v in r.as_array().ok_or("getProgramAccounts")? {
-        let at: Address = v["pubkey"].as_str().ok_or("pubkey")?.parse().map_err(|_| "pubkey")?;
-        if let Some((_, d)) = decode(&v["account"])? {
-            out.push((at, d));
-        }
-    }
-    Ok(out)
+    chain.program_accounts(program, serde_json::Value::Array(filters))
 }
 
 pub fn state_name(s: u8) -> &'static str {

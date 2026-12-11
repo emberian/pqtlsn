@@ -19,17 +19,22 @@ transactions) and `cargo-build-sbf` (`CARGO_BUILD_SBF`). On persvati, from the M
 
 It writes `<dir>/transcript.log` (every step), `<dir>/report.json` (every case's observations),
 `<dir>/logs/` (each command's output, each provider's calls) and `<dir>/vm/<name>/serial.log` (each
-seat's console). Every process it starts has a PID file in `<dir>/pids` and is stopped by it; the run
-itself is stopped by `<dir>.pid`.
+seat's console). Every process it starts has a PID file in `<dir>/pids` and is stopped by it (the
+validators by `pqtlsn-sol local down`, through theirs); the run itself is stopped by `<dir>.pid`. Every
+`pqtlsn-sol` it runs reads `<dir>/home` (`PQTLSN_SOL_HOME`): the profiles `e2e` and `fork` that
+`local up` wrote, and one profiles file per prover run (`<dir>/prover-<case>.toml`: the profile with
+the prover's key, the seat it proves through and its `prover` section).
 
 ## What it sets up
 
-- **Keys**: a requester/admin, the program id, the consumer program id, the seat's owner, the seat's
-  fee payer, a prover, a DREGG test mint (`SOL_PQTLSN_DREGG_MINT`), all `solana-keygen` files in
-  `<dir>/keys`.
-- **The program**, `cargo-build-sbf --features attest-test-root` with
-  `PQTLSN_TEST_ROOT_PROGRAM=<program id>`, and the example consumer (`sol/consumer`), on a fresh
-  `solana-test-validator` (RPC 38899; the consumer is upgradeable, the admin its authority).
+- **Keys**: a requester/admin (the payer), the seat's owner, the seat's fee payer, a prover and
+  another owner (the hostile host's), all `solana-keygen` files in `<dir>/keys`.
+- **The program**, `cargo-build-sbf --features attest-test-root` (it runs only at
+  `TEST_ROOT_PROGRAM`, which nobody holds a key for), and the example consumer (`sol/consumer`),
+  both built for mainnet's DREGG mint and builders' wallet (the default build), on a fresh validator:
+  `pqtlsn-sol --profile e2e local up --rpc-port 38899 --base-so <the build> --base-id TEST_ROOT_PROGRAM
+  --dregg-for <the consumer's PDA> --no-seat` (the consumer is upgradeable, the payer its
+  authority; `local up` makes the mint, the payer's and the consumer's DREGG accounts).
 - **Three RPC providers** (`rpc_proxy.py`): TLS-terminating JSON-RPC proxies on
   `rpc-a/b/c.pqtlsn.test` (ports 18443-18445; in the image's `/etc/hosts` they are the QEMU host,
   10.0.2.2), with certificates from a test CA made for the run. Each provider's behaviour is the
@@ -37,8 +42,10 @@ itself is stopped by `<dir>.pid`.
   colluding, or down.
 - **The TEST image**: `SEAT_VARIANT=test seat/image/build.sh` (the same recipe as the published
   image, plus the cargo feature `test-quote-device`, QEMU's fw_cfg module, and this run's
-  configuration in the measured initrd: the program, the validator's genesis, the three provider
-  names, the test CA as `chain.rpc_roots`). The published image's build refuses a binary that
+  profiles file in the measured initrd, `/etc/pqtlsn-sol/profiles.toml`: the program, the
+  validator's genesis, the three provider names, the seat entry `attested` with the test CA as its
+  `rpc_roots` and `quote_device = "test"`). The image boots `pqtlsn-sol --profiles
+  /etc/pqtlsn-sol/profiles.toml seat run attested`. The published image's build refuses a binary that
   holds the test quote device.
 - **The measurement**: `td_registers.py` emulates the registers a TD reports for this boot, from the
   image itself (`measure.py`): MRTD = SHA-384 of the OVMF code image; RTMR0 = an extend over the
@@ -50,28 +57,34 @@ itself is stopped by `<dir>.pid`.
   `SHA-256("pqtlsn/measurement/v2" || MRTD || RTMR0 || RTMR1 || RTMR2 || RTMR3 || MRCONFIGID || MROWNERCONFIG ||
   TDATTRIBUTES || XFAM)`.
 - **Host inputs**: the owner keypair, the fee payer and the endpoint hint, through fw_cfg
-  (`opt/pqtlsn/host`). They are the only runtime inputs; see `crates/pqtlsn-cli/src/attested_seat.rs`
+  (`opt/pqtlsn/host`). They are the only runtime inputs; see `sol/client/src/attested_seat.rs`
   for what an owner key lets the host do (close the seat, take its fees, set the endpoint hint) and
   what it does not (sign a release, read or replace the seat's keys).
 - **Collateral**: `test_collateral` (an example of `pqtlsn-attest`) writes `test_pki`'s collateral as
-  dcap-qvl JSON; `pqtlsn-sol tdx-collateral post --root test` posts it.
+  dcap-qvl JSON; `pqtlsn-sol seat attest collateral post --collateral FILE --root test` posts it.
+- **The prover**: `pqtlsn-sol prover run --rounds 1` under a profiles file naming the one seat it
+  proves through (`tcp` the port the case forwards to that VM): it claims the consumer's request, runs
+  the session, commits, opens and settles.
+- **The hostile host's own seats** (a seat of another key naming an attested seat's link key; a copy
+  of an attested seat on the host's validator): `hostile_seat`, an example of `pqtlsn-sol-client`
+  (`pqtlsn-sol seat create` makes a seat only with keys it draws itself).
 
 ## The cases
 
 | Case | What happens | Passes when (observed on-chain or on the console) |
 |---|---|---|
 | register | Collateral past its nextUpdate, then a revoked PCK, then an OutOfDate TCB level are posted in turn while the seat retries its registration; then good collateral | the program refuses each (its `attestation refused` log), no attestation account exists; then the seat's one transaction (CreateSeat + precompile + RegisterAttestedSeat) lands and the attestation names the seat's key, its link key hash and the harness's measurement |
-| main | The consumer is set to any seat with this measurement; it asks, a prover claims and runs a real session (api.kraken.com) with the seat, commits; the seat releases from inside; the prover opens; the consumer takes the answer | prover exit 0, the seat's release transaction, the request FULFILLED, `consumer-use-attested` succeeds, the receipt verifies pinned to the seat's link key |
+| main | The consumer is set to any seat with this measurement; it asks, a prover claims and runs a real session (api.kraken.com) with the seat, commits; the seat releases from inside; the prover opens; the consumer takes the answer | prover exit 0, the seat's release transaction, the request FULFILLED, `consumer use-attested` succeeds, the receipt verifies pinned to the seat's link key |
 | binding | Straight after the registration (a quote registers only while the slot hash it binds is among the last 512), the host replays the registered quote, with its slot, for a seat of another Jorts key and the same link key | the program refuses: REPORTDATA is not that seat's binding; no attestation |
-| measurement | The same image under another machine shape (4 vCPUs: RTMR0 differs) registers and serves | the consumer refuses the answer: `Custom(13)` (Measurement). Then a request names the first seat while the prover is sent to this VM (the host answering in a seat's place): the prover, which read the first seat's link key hash from its account, leaves at the hello and nothing is committed. Then a firmware roll and disclosure day by the consumer's authority (`consumer-set-attested`): the prover's key setting the policy is refused; the other shape's measurement added beside the published one, the refused answer is taken; dropped again, a fresh answer from the same seat is refused `Custom(13)` |
-| lastleaf | A seat whose test platform gives it a budget of one release (`release_budget` in the host's test-td file; the feature is the test quote device's, which no published image has) serves one session; then a second request names it | the first request is released; the console shows `release_sent`, `last_release_signed`, then `stopped`, in that order, and the VM powers off; the second request's prover finds no seat and nothing is released for it |
+| measurement | The same image under another machine shape (4 vCPUs: RTMR0 differs) registers and serves | the consumer refuses the answer: `Custom(13)` (Measurement). Then a request names the first seat while the prover is sent to this VM (the host answering in a seat's place): the prover, which read the first seat's link key hash from its account, leaves at the hello and nothing is committed. Then a firmware roll and disclosure day by the consumer's authority (`consumer set-attested`): the prover's key setting the policy is refused; the other shape's measurement added beside the published one, the refused answer is taken; dropped again, a fresh answer from the same seat is refused `Custom(13)` |
+| lastleaf | A seat whose test platform gives it a budget of one release (`release_budget` in the host's test-td file; the feature is the test quote device's, which no published image has) serves one session; then a second request names it | the first request is released; the console shows `release_posted`, `last_release_signed`, then `stopped`, in that order, and the VM powers off; the second request's prover finds no seat and nothing is released for it |
 | retire | A seat answers once (the answer is not taken); its instance is stopped; the owner sends `expire-seat`, then `close-seat` (needs `main`: the consumer) | the seat account is a 40-byte tombstone; the attestation account stays; the consumer then takes the old answer (it is attested by its release, whatever became of the seat) |
-| outside | The host gives the seat the owner's address, not its keypair; the operator runs the `pqtlsn-sol register-attested-seat --create` command the seat prints, with the quote from the console, from outside; the test platform shortens the 12-hourly refresh to 60 s | the first registration is the owner's, from outside; the next is a renewal the seat's fee payer alone signed, and the record's quote slot moved forward |
+| outside | The host gives the seat the owner's address, not its keypair; the operator runs the `pqtlsn-sol seat attest register --create` command the seat prints, with the quote from the console, from outside; the test platform shortens the 12-hourly refresh to 60 s | the first registration is the owner's, from outside; the next is a renewal the seat's fee payer alone signed, and the record's quote slot moved forward |
 | cmdline | The host starts the UKI with another command line (the image's own with `mitigations=off`; QEMU `-kernel`/`-append`, as a boot option's load options) | systemd-stub measures it (PCR 12 is not zero; in a TD: RTMR2), and the measurement the seat quotes, if any, is not the published one |
 | esp | The host adds credential files beside the UKI on the ESP | the same |
 | debug | The host launches a debug TD (TDATTRIBUTES bit 0) | the program refuses the quote: the seat never registers |
 | lie | One provider forges the request's commitment once it is committed | endpoints disagree: no release transaction, the request stays COMMITTED |
-| mitm | Once the request is committed the host intercepts every provider with a certificate under another CA | TLS fails inside the TD: nothing released |
+| mitm | When the seat's console shows the session's response phase ended (the prover's commitment, three transactions through its own provider, not yet landed), the host intercepts every provider with a certificate under another CA | TLS fails inside the TD, so the seat never reads the commitment: nothing released |
 | collude | The host owns every provider and runs its own validator with the same program, seat and request; the prover commits only there | the seat releases on the host's chain, and the real chain shows no commitment and no release. This is the residual trust, stated plainly: the seat trusts that its pinned providers do not all collude (Solana has no light client) |
 | clock | The VM's clock 10 minutes ahead; then 2 days behind | ahead: the seat's guard sees the skew against chain time and refuses every session (nothing released); behind: the providers' certificates are not yet valid by the seat's clock, so it cannot read the chain and never registers |
 | rollback | The host restarts the seat hoping to hand it back old state | the VM has no writable disk (the ESP is read-only and holds the UKI alone); the restarted seat has a new key and a new seat account, the old key is gone |

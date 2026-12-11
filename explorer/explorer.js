@@ -773,7 +773,7 @@ async function viewSentry(out, show) {
     x.unknown.length ? `, ${x.unknown.length} of an unknown layout (${[...new Set(x.unknown.map((u) => u.magic))].join(", ")}), not decoded` : "", "."));
   for (const s of x.sentries) {
     out.append(h("h3", {}, "Sentry ", h("span", { class: "addr" }, s.address)), kv([
-      ["reads", s.name === s.source ? s.source : `${s.source} at ${s.name}`], ["sol-pqtlsn program", h("span", { class: "addr" }, s.solProgram)], ["admin", h("span", { class: "addr" }, s.admin || "none")],
+      ["reads", s.name === s.source ? s.source : `${s.source} at ${s.name}`], ["admin", h("span", { class: "addr" }, s.admin || "none")],
       ["readings at most", `${s.maxAge} s old when recorded`], ["pinned server keys", s.spkis.map((k) => h("div", { class: "hash" }, "SHA-256(SPKI) ", k))],
       ["seats it trusts", s.seats.map((a) => h("div", {}, addrLink("seat", a)))],
     ]));

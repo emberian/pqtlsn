@@ -29,9 +29,11 @@ cd sol/program
 cargo-build-sbf --arch v3 -- --ignore-rust-version          # mainnet DREGG mint and builders' wallet pinned
 SOL_PQTLSN_DREGG_MINT=<devnet test mint> SOL_PQTLSN_BUILDER=<deployer pubkey> \
     cargo-build-sbf --arch v3 -- --ignore-rust-version      # devnet
-# The escrow reads one sol-pqtlsn deployment, fixed at build (an SBF build without it fails), with the
-# same mint as the base program:
-cd ../escrow && PQTLSN_ESCROW_BASE_PROGRAM=<the base program id> cargo-build-sbf --arch v3 -- --ignore-rust-version
+# Every application (escrow, feeds, sentry, lockfile, consumer) reads one sol-pqtlsn deployment, fixed at
+# build (default: the cluster table's program id), with the same mint as the base program:
+for c in ../escrow ../feeds/program ../sentry ../lockfile ../consumer; do
+  (cd $c && SOL_PQTLSN_BASE_PROGRAM=<the base program id> cargo-build-sbf --arch v3 -- --ignore-rust-version)
+done
 ```
 
 ### The builders' fee destination
@@ -43,15 +45,15 @@ associated Token-2022 account, for the pinned mint, of one wallet fixed at build
   observe the fee. A fork sets its own wallet: the fee is whoever builds and deploys the program's, and nothing in the
   program or on-chain names anyone else.
 
-Clients must use the same wallet: `pqtlsn_sol_client` (so `pqtlsn-sol`, `pqtlsn prove` and the daemons, which run it,
-and the LiteSVM tests) reads `SOL_PQTLSN_BUILDER` at run time (default mainnet's), as it reads `SOL_PQTLSN_DREGG_MINT`. A client built for another wallet passes another
-account, and the program refuses it (`Custom(29)`). The rate is a constant of the program and there is no
+Clients must use the same wallet: `pqtlsn-sol` (its `ask`, `prover run`, `seat run` and every other command)
+takes the builders' wallet and the DREGG mint from the profile (`builder`, `mint`; `init` writes the cluster's).
+A profile naming another wallet passes another account, and the program refuses it (`Custom(29)`). The rate is a constant of the program and there is no
 configuration account or instruction that changes the rate or the wallet. A request stores the amounts it was funded
 with and the builders' wallet it escrowed them for (`request::BUILDER_WALLET`), and `Settle` pays that
 wallet's associated account and no other: a build with another wallet pays only the requests funded after it.
-`pqtlsn-sol settle` passes that account (`pqtlsn_sol_client::builder_token_of`).
+`pqtlsn-sol request settle` passes that account (`Ix::builder_token_of`).
 
-`CreateRequest` refuses to fund a request until the account exists. `pqtlsn-sol create-request` creates it if missing
+`CreateRequest` refuses to fund a request until the account exists. `pqtlsn-sol request create` creates it if missing
 (the associated token program's `CreateIdempotent`, the requester's payer paying its rent once for the cluster:
 170 bytes, 767,350 lamports at mainnet's 2026-12-09 rent); `cargo run -p pqtlsn-sol-client --example local_accounts` writes it for a local
 validator. If the builders close it, or change it so it would refuse a plain transfer (a required memo, any extension
@@ -96,8 +98,8 @@ These take the CLI's default keypair as payer and authority; with none configure
 mint was lost that way).
 
 Leave no freeze authority (the default above sets none), so the mint has the same shape as mainnet's:
-6 decimals, no mint or freeze authority, metadata-pointer and token-metadata extensions only. Run the
-client with the same `SOL_PQTLSN_DREGG_MINT` in its environment.
+6 decimals, no mint or freeze authority, metadata-pointer and token-metadata extensions only. The client
+takes the mint from its profile (`mint`; `pqtlsn-sol init` writes the cluster's).
 
 
 ### Attested seats: the test root
@@ -149,7 +151,7 @@ a byte; a local `solana-test-validator` charges 5,080):
 - program data (the `.so` plus 45 bytes): refundable on close;
 - a request account (the head and opening state, about 2.2 KB for one query) and its 165-byte escrow:
   refunded to whoever paid them (`CreateRequest`'s payer, recorded in the request) by `CloseRequest`
-  after settlement, which the requester may post at once (`pqtlsn-sol close-request`; the example
+  after settlement, which the requester may post at once (`pqtlsn-sol request close`; the example
   consumer's `Close`) and anyone after `CLOSE_GRACE` (216,000 slots);
 - a seat (369 B; 1,279,775 lamports on mainnet, at the same 2,575 lamports a byte): refunded to its owner by `CloseSeat`, less a 40-byte tombstone's
   rent (432,600 lamports; magic and owner, `seat::CLOSED_LEN`) kept at the seat's address
@@ -158,14 +160,14 @@ a byte; a local `solana-test-validator` charges 5,080):
 - a request's template bytes add their rent to the request's. The program stores up to 4,096 (`MAX_TEMPLATE`),
   which a program creating the request by CPI can pass; a client sending `CreateRequest` itself is bound by the
   one v1 transaction that carries it: 3,269 bytes with a one-byte server name and URL and one query, less with
-  more of either (`pqtlsn-sol create-request` computes the room for its request and says so before signing,
+  more of either (`pqtlsn-sol request create` computes the room for its request and says so before signing,
   `pqtlsn_sol_client::template_room`; review M2);
 - a response buffer (the response's records plus 32 bytes; 16,897 B, 0.0438 SOL on mainnet, for a 16.5 kB response):
   fronted by the prover at `Commit`, returned to it by `CloseBuffer` (anyone, after settlement).
 
 Then each seat's owner, from its own key:
 - `CreateSeat` with the seat's Jorts Everyday80 public key, its expiry and the hash of its ML-DSA-87 link key
-  (`pqtlsn-sol create-seat --pk ... --link-key ...`; a seat holds no stake). A prover runs a session only with
+  (`pqtlsn-sol seat create`, which makes both keys; a seat holds no stake). A prover runs a session only with
   the link key the seat account names. The owner signs: nobody can make a seat in someone else's name.
 
 There is nothing else to configure: no admin, no configuration account and no server registry. Each
@@ -301,13 +303,13 @@ It checks, against mainnet (by its genesis hash, `5eykt4UsFv8P8NJdTREpY1vzqKqZKv
   metadata pointer and the metadata (anything else, a transfer fee or hook, a permanent delegate, a default frozen
   state, would change what a transfer does; the program handles none of them);
 - the builders' associated account `4BwRQ4xgjqudLcrng3GwmiDN3KcAxW1DeY9wAxwbhy87`: exists with no extension but
-  `ImmutableOwner`, or does not yet (2026-12-10: it does not). Then the first `pqtlsn-sol create-request` creates it
+  `ImmutableOwner`, or does not yet (2026-12-10: it does not). Then the first `pqtlsn-sol request create` creates it
   (`CreateIdempotent`, its payer paying 0.00076735 SOL once), or the builders create it first:
   `spl-token create-account --owner J2pW9PQdkJTy2PTzdFUnYFHgbT8btCaY7ZqYHpMFJF5G XkeTXo1125vz5H9svJpGiw4JvLbN8VmMu9cmMvspump --program-2022 --fee-payer <KEYPAIR>`;
 - the feature gates the program needs: SBPFv3 deployment and execution (`5cC3foj77CWun58pC51ebHFUWavHWKarWyR5UUik7dnC`)
   and the secp256r1 precompile (`srremy31J5Y25FrAApwVb9kZcfXbusYMMsvTK9aWv5q`), both active on 2026-12-10;
   `enable_tx_v1` (`txv1aq4pp281K9um3tnPgkfX8UqtFT6wcVW3hNezGLL`, optional: `open`, `release` and long
-  `create-request`s fit one v1 transaction) is active too;
+  `CreateRequest`s fit one v1 transaction) is active too;
 - the balances of the upgrade authority and the fee payer; the rent of every account at the day's rate; the day's
   priority fees.
 
@@ -415,18 +417,17 @@ it, never once its window has passed.
 ## Local validator, as run
 
 ```sh
-W=/tmp/pqtlsn-sol-validator; mkdir -p $W && cd $W
-solana-keygen new --no-bip39-passphrase -o payer.json; solana-keygen new --no-bip39-passphrase -o program.json
-../sol/target/release/examples/local_accounts --out accounts --owner $(solana-keygen pubkey payer.json) > accounts.flags
-nohup solana-test-validator --ledger ledger --reset --quiet --rpc-port 18899 --faucet-port 19900 \
-  --bpf-program $(solana-keygen pubkey program.json) ../sol/target/deploy/pqtlsn_sol_program.so \
-  $(tr '\n' ' ' < accounts.flags) > validator.out 2>&1 & echo $! > validator.pid
-solana -u http://127.0.0.1:18899 airdrop 100 $(solana-keygen pubkey payer.json)
-kill $(cat validator.pid)
+export PQTLSN_SOL_HOME=$(mktemp -d)   # this run's profile and keys
+pqtlsn-sol local up                   # a validator on 127.0.0.1:18899 with every program in sol/target/deploy,
+                                      # a payer with 100 SOL and 1,000,000 DREGG, a seat, the profile "local"
+pqtlsn-sol local down                 # stops what it started, by its PID files; keeps the ledger
 ```
 
-v1 transactions (SIMD-0385, up to 4,096 bytes), which `pqtlsn-sol open` and `release` use when the
+`local up --validator <path>` (or `PQTLSN_SOL_VALIDATOR`) names the `solana-test-validator` to run;
+`pqtlsn-sol local up --help` lists the rest.
+
+v1 transactions (SIMD-0385, up to 4,096 bytes), which `pqtlsn-sol request open` and a seat's release use when the
 cluster's `enable_tx_v1` feature is active, need Agave 4.5 or later. `solana-test-validator` 4.0.2 does
 not know the feature, so the CLI sends legacy transactions there. Agave 4.5.0-rc.1 is installed beside
 the active 4.0.2 at `/Users/ember/tools/agave-4.5/solana-release/bin/`; for a local run with v1
-transactions, start that `solana-test-validator` by absolute path in the recipe above.
+transactions, name that `solana-test-validator` with `local up --validator`.

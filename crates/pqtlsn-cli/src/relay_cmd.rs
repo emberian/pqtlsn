@@ -1,13 +1,13 @@
 //! `pqtlsn relay`: a relay for provers without a public address (`pqtlsn_transport::relay`), and
-//! the prover's side of it (`prove --seat-relay`, `notarize-2pc --notary-relay`).
+//! the prover's side of it (`pqtlsn notarize --notary-relay`).
 //!
 //! The relay binds the endpoint a browser tab seat dials (WebTransport, and `wss://` beside it for
 //! a network that blocks UDP) and a TCP port its provers dial out to. It serves the provers its
-//! operator lists (the SHA3-256 of each one's ML-DSA-87 public key, as `pqtlsn notary-key
-//! --seed-file FILE` prints it) and nobody else; it reads no chain. A listed prover proves its key
+//! operator lists (the SHA3-256 of each one's ML-DSA-87 public key, as `pqtlsn notary key
+//! --seed-file FILE` prints it as `pin`) and nobody else; it reads no chain. A listed prover proves its key
 //! over the relay's challenge, then waits for the seat that holds its ticket; the relay splices the
 //! two links and carries the session's sealed link unread. The prover pins the seat's link key
-//! (from the seat account, or `--notary-pin`), so the relay, which sees the ticket, cannot answer
+//! (`--pin`, or what its application knows the seat by), so the relay, which sees the ticket, cannot answer
 //! in the seat's place.
 //!
 //! The prover's side (`pqtlsn_transport::relay::RelayLinks`) hands its seat one fragment for the
@@ -15,7 +15,7 @@
 //! hand over its own registration: a secret for that seat, since its ticket is what pairs a browser
 //! with this prover.
 
-use super::{write_private, DirectArgs, WssArgs};
+use pqtlsn_cli::links::{bind_endpoints, write_private, DirectArgs, WssArgs};
 use pqtlsn_transport::relay::{Listed, Relay, RelayConfig};
 use std::collections::HashSet;
 use std::net::SocketAddr;
@@ -110,7 +110,7 @@ pub(crate) fn relay(a: &RelayArgs) -> Result<(), String> {
     // for as long as it runs, so no wait applies.
     let d =
         DirectArgs { bind: a.webtransport, public: a.public, registration_out: None, wait: Duration::ZERO, secret_file: Some(a.secret.clone()), wss };
-    let (ep, reg) = super::bind_endpoints(&d)?;
+    let (ep, reg) = bind_endpoints(&d)?;
     // The identity a chain claim would name; a listed relay reads no claim, so it only labels logs.
     let identity = pqtlsn_crypto::sha2::sha256(&[b"pqtlsn/relay/identity/v1".as_slice(), &reg.ticket].concat());
     let listener = std::net::TcpListener::bind(a.provers_listen).map_err(|e| format!("--provers-listen {}: {e}", a.provers_listen))?;

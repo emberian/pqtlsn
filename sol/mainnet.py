@@ -89,7 +89,7 @@ ACCOUNTS = [
     ("request, 8 queries, 4,096 template bytes", 8064 + 4096, "the largest request"),
     ("request escrow (Token-2022 account)", 165, "per request; back at CloseRequest"),
     ("response buffer for a 16.5 kB response", 32 + 16865, "per request; back to the prover at CloseBuffer"),
-    ("builders' associated token account", 170, "once, if missing (create-request creates it)"),
+    ("builders' associated token account", 170, "once, if missing (request create creates it)"),
 ]
 READ_ONLY = {
     "getGenesisHash", "getAccountInfo", "getMultipleAccounts", "getMinimumBalanceForRentExemption",
@@ -291,7 +291,7 @@ def preflight(args):
     b_ata = ata(BUILDERS, DREGG_MINT)
     a = rpc.account(b_ata)
     if a is None:
-        r.note(f"{b_ata} does not exist yet: the first `pqtlsn-sol create-request` creates it (its payer pays "
+        r.note(f"{b_ata} does not exist yet: the first `pqtlsn-sol request create` creates it (its payer pays "
                f"{sol(rpc.rent(170))} once), or the builders create it first: "
                f"spl-token create-account --owner {BUILDERS} {DREGG_MINT} --program-2022 --fee-payer <KEYPAIR>")
     else:

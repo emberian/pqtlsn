@@ -22,7 +22,7 @@
 //! `to_json`), and [`fetch`] runs `pqtlsn_attest::host::hold` on it, every check the program makes
 //! when the items are posted, before returning it.
 
-use crate::rpc::Res;
+use crate::profile::Res;
 use pqtlsn_attest::host::{self, CollateralV3};
 use pqtlsn_attest::quote::Quote;
 use pqtlsn_attest::x509::{self, Cert, SgxExtension};

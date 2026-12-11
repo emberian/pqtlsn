@@ -123,7 +123,6 @@ fn sentry_tables() -> Vec<(String, String)> {
                 &snt::MAGIC,
                 snt::LEN,
                 vec![
-                    ("SOL_PROGRAM", snt::SOL_PROGRAM, 32, "32 (address)"),
                     ("ADMIN", snt::ADMIN, 32, "32 (address)"),
                     ("MAX_AGE", snt::MAX_AGE, 4, "u32 (s)"),
                     ("SOURCE", snt::SOURCE, 1, "u8"),

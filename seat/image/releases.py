@@ -56,7 +56,7 @@ def lint(doc):
         for k, n in [("commit", 40), ("seat_efi_sha256", 64), ("rtmr1", 96), ("rtmr2", 96)]:
             if not is_hex(r.get(k), n):
                 bad.append(f"{tag}: {k} is {n} lowercase hex digits")
-        if not os.path.isfile(os.path.join(HERE, "deployments", str(r.get("deployment")), "seat.json")):
+        if not os.path.isfile(os.path.join(HERE, "deployments", str(r.get("deployment")), "profiles.toml")):
             bad.append(f"{tag}: no such deployment")
         for p in r.get("platforms", []):
             name = p.get("name", "?")

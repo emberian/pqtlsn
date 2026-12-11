@@ -18,7 +18,7 @@
 //   link=ws://host:port/link   a session through a WebSocket bridge to the prover
 //   mode=jspi|sab              how the worker blocks (default: jspi where available)
 //   transport=webtransport|wss only this transport for #direct= (no fallback)
-//   wss=<port>                 the prover's wss listener (`prove --seat-wss`) on the registration's
+//   wss=<port>                 the prover's wss listener (`pqtlsn notarize --notary-wss`) on the registration's
 //                              address, for a network that blocks UDP: dialed with the registration's
 //                              ticket (wss.js) after WebTransport fails, or alone under transport=wss
 //   server=<name>              a server name this seat attests (repeatable; default any)
@@ -130,7 +130,7 @@ async function openStream(direct) {
     const only = q.get("transport");
     if (only && only !== "webtransport" && only !== "wss") throw new Error("transport= is webtransport or wss");
     const wssPort = Number(q.get("wss")) || 0;
-    if (only === "wss" && !wssPort) throw new Error("transport=wss: the page needs wss=<port> (prove --seat-wss)");
+    if (only === "wss" && !wssPort) throw new Error("transport=wss: the page needs wss=<port> (pqtlsn notarize --notary-wss)");
     const overWss = async () => {
       const wss = await load("wss.js");
       return Object.assign(await wss.dialWss(wss.wssTicketUrl(reg, wssPort)), { transport: "wss" });

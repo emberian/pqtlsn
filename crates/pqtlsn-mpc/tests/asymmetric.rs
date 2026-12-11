@@ -644,4 +644,5 @@ fn asymmetric_notary_opens_nothing_before_the_commitment() {
     assert!(!session.parties[NOTARY].gtp.as_ref().unwrap().revealed(), "the notary opened its inputs before the commitment");
     assert!(session.parties[NOTARY].signed_statement().is_none(), "nothing signed");
     assert_eq!(ledger.entry(&CONTEXT).unwrap(), pqtlsn_mpc::release::Entry::default(), "nothing committed, nothing released");
+    assert_eq!(session.last_errors[NOTARY], Some(MpcError::Refused("no commitment within the wait")), "the notary says why it stopped");
 }

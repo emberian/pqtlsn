@@ -1,9 +1,10 @@
-//! The Solana clusters the clients know by name (`pqtlsn-sol --cluster`, `pqtlsn prove --cluster`),
-//! and the notice a client shows before it sends anything to mainnet.
+//! The Solana clusters the clients know by name (`pqtlsn-sol init --cluster`), and the notice a
+//! client shows before it sends anything to mainnet.
 //!
 //! A cluster is recognised by its genesis hash, never by its RPC URL: a client that sends a
 //! transaction first asks its endpoint for `getGenesisHash`, and on mainnet's it refuses unless the
-//! user passed [`MAINNET_ACK_FLAG`], whatever URL or cluster name the user gave.
+//! user acknowledged [`MAINNET_NOTICE`] when they wrote the profile (`pqtlsn-sol init --cluster
+//! mainnet`), whatever URL the profile names.
 //!
 //! The page's tables (`seat/web/chain.js`, `explorer/clusters.js`) hold the same ids.
 
@@ -68,15 +69,13 @@ pub fn named(name: &str) -> Option<Cluster> {
     CLUSTERS.into_iter().find(|c| c.name == name)
 }
 
-/// The option (without its leading `--`) that a client needs before it sends a transaction to
-/// mainnet: the user's acknowledgement of [`MAINNET_NOTICE`].
-pub const MAINNET_ACK_FLAG: &str = "mainnet-public-and-upgradeable";
-
-/// What a client prints when it refuses to send to mainnet without [`MAINNET_ACK_FLAG`].
+/// What a client prints before it writes a mainnet profile, and when it refuses to send to mainnet
+/// under a profile that did not acknowledge it.
 pub const MAINNET_NOTICE: &str = "this RPC endpoint serves Solana mainnet. sol-pqtlsn on mainnet is experimental and \
 upgradeable by its author (upgrade authority 9WzXc4RnZuaNdSGyDzKsF71ALyFmCTAT1h5mMJCW9zsB): an upgrade can change \
 what the program does with the tokens a request escrows. Every response a request opens is public, on-chain, \
-forever. Use it at your own risk. Pass --mainnet-public-and-upgradeable to proceed.";
+forever. Use it at your own risk. A profile that sends there is written by `pqtlsn-sol init --cluster mainnet`, \
+which asks you to acknowledge this.";
 
 #[cfg(test)]
 mod tests {
@@ -110,7 +109,7 @@ mod tests {
         assert_eq!(m.mint, "XkeTXo1125vz5H9svJpGiw4JvLbN8VmMu9cmMvspump");
         assert_eq!(m.builder, "J2pW9PQdkJTy2PTzdFUnYFHgbT8btCaY7ZqYHpMFJF5G");
         assert_eq!((m.program, m.rpc), (None, None));
-        assert!(MAINNET_NOTICE.contains(MAINNET_ACK_FLAG));
+        assert!(MAINNET_NOTICE.contains("init --cluster mainnet"));
         assert_eq!(named("testnet"), None);
     }
 }

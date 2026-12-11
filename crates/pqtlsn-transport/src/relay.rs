@@ -19,8 +19,8 @@
 //! check is built: sol-pqtlsn's claim carries no relay.
 //!
 //! **The session id.** The 32 bytes both halves name: whatever the prover and its seat agreed
-//! with the ticket (a fresh random id for each `pqtlsn prove`; a chain-reading check would need it
-//! to be the request account's address).
+//! with the ticket (a fresh random id for each session; a check against an application's record
+//! would need it to be that record's).
 //!
 //! **Hellos** (relay framing, before the carried bytes; integers big-endian):
 //!
@@ -613,8 +613,7 @@ pub fn read_registration(file: &std::path::Path) -> io::Result<String> {
     Ok(text)
 }
 
-/// How a prover reaches a browser seat through a relay (`pqtlsn prove --seat-relay`,
-/// `pqtlsn notarize-2pc --notary-relay`).
+/// How a prover reaches a browser seat through a relay (`pqtlsn notarize --notary-relay`).
 #[derive(Clone, Debug)]
 pub struct RelayDial {
     /// The relay's prover port, `host:port`.
@@ -730,7 +729,7 @@ pub fn prover_proof(key: &pqtlsn_crypto::mldsa::SigningKey, session: &RequestId,
 
 /// An operator's relay: it serves the provers whose ML-DSA-87 public keys hash (SHA3-256) to one
 /// of `provers`, for any session, and reads no chain (module documentation). The digests are
-/// what a prover's operator gets from `pqtlsn notary-key --seed-file FILE`, as a seat's
+/// what a prover's operator gets from `pqtlsn notary key --seed-file FILE` (its `pin`), as a seat's
 /// `limits.provers` lists them.
 pub struct Listed {
     pub provers: std::collections::HashSet<[u8; 32]>,

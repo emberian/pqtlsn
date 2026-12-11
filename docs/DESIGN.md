@@ -13,8 +13,8 @@ code disagree, the code is right and the document is the bug.
 ## 0. Status (2026-12-10)
 
 - **On `main`, with tests:** the program (`sol/program`), its client `pqtlsn-sol` (`sol/client`), the example
-  consumer (`sol/consumer`), the seat and prover in `pqtlsn` (`notary-daemon`, `notarize-2pc --sol-*`, `prove`,
-  `prover-daemon`), the proved and prover-held tails, the registry sentry, the lockfile attestation, the
+  consumer (`sol/consumer`), the seat and prover in `pqtlsn-sol` (`seat run`, `ask`, `prover run`,
+  `prover bridge`, all on the notary's own client and daemon, `pqtlsn_cli`), the proved and prover-held tails, the registry sentry, the lockfile attestation, the
   escrow and the feeds (§9), the response check with FAULTED and the pool prover's bond (§5, `d0badc0`), the seat's
   link key in its account, which the prover checks before it runs a session (§2, "Who a prover runs with"), and
   attested TDX seats (§8).
@@ -27,7 +27,7 @@ code disagree, the code is right and the document is the bug.
 
 ## 1. The base: what a session gives the chain
 
-A sol-pqtlsn session is a two-party pqtlsn session (`notarize-2pc`) between a **prover** and one **seat**, with
+A sol-pqtlsn session is a two-party pqtlsn session (`pqtlsn_cli::notarize`) between a **prover** and one **seat**, with
 the release order `Deferred` (`pqtlsn_wire::table::Release`, the seam `pqtlsn_mpc::release`). From the notary it takes:
 
 - **The shared client.** The ML-KEM key is generated and decapsulated on shares; the handshake and key schedule run
@@ -110,13 +110,13 @@ another link key is another seat at another address.
   `Keccak("sol-pqtlsn/seat/v2" ‖ owner ‖ genesis ‖ first Jorts key ‖ first expiry ‖ link-key hash)`, and the program
   creates a live seat only there. The first key and expiry are the account's own until the seat rotates its key or
   lowers its expiry; after that they come from the `CreateSeat` in the seat's oldest transaction.
-- So a self-proving user's seat key rests on the address they typed: `pqtlsn prove --seat <address>` creates the
+- So a self-proving user's seat key rests on the address they typed: `pqtlsn-sol ask --seat <address>` creates the
   request naming it, refuses a request read back naming any other, and runs only with the key that address opens
   to. A pool daemon dials only seats its operator configured.
 - A seat in a browser tab makes its keys for one run and creates its seat account with them, so the same check
   holds: the tab's link key is in the account the request names.
-- Off the chain path (`notarize-2pc` without `--sol-*`) nothing names the notary but the operator:
-  `--notary-pin` gives the SHA3-256 of its key, and without it the prover says so and runs with whoever answers.
+- Off the chain path (`pqtlsn notarize`) nothing names the notary but the operator: `--pin` gives the SHA3-256
+  of its key, and without it the prover says so and runs with whoever answers.
 
 *Before this change* (2026-12-10; finding F1 of a read of the whole system) the prover took the link key from the
 far end's hello, and nothing on its side read the chain's. Whoever answered was the seat for the whole
@@ -137,7 +137,7 @@ request record.
   choose the question's body.
 - Any prover may `Claim` it, or only the one it names. A claim posts nothing, except under the response check (§5).
 - A claim that lapses with nothing sealed reopens the request: the next `Claim` takes it directly, or `Settle`
-  reopens it. `pqtlsn prover-daemon` lists lapsed claims beside open requests.
+  reopens it. `pqtlsn-sol prover run` lists lapsed claims beside open requests.
 - Claim-and-sit is bounded, not prevented: a key that claims and walks holds an unnamed request for one claim window
   per claim. A named prover trades that race for a single point of liveness. Keep claim windows short.
 
@@ -190,10 +190,10 @@ it or returns its rent (`crates/pqtlsn-cli/src/finish.rs`):
 
 | Party | Sends | Software |
 |---|---|---|
-| prover (pool) | `Open` of a released response; `Settle` once eligible; `CloseBuffer` of its buffers | `pqtlsn prove`, `pqtlsn prover-daemon` |
-| seat | `Settle` of a request it released | `pqtlsn notary-daemon` with `chain.settle_cmd` |
-| requester (mode A) | everything above, then `CloseRequest` | `pqtlsn prove` |
-| requester (pool), payer | `CloseRequest` | `pqtlsn-sol close-request`, a consumer program's own close |
+| prover (pool) | `Open` of a released response; `Settle` once eligible; `CloseBuffer` of its buffers | `pqtlsn-sol ask`, `pqtlsn-sol prover run` |
+| seat | `Settle` of a request it released | `pqtlsn-sol seat run` |
+| requester (mode A) | everything above, then `CloseRequest` | `pqtlsn-sol ask` |
+| requester (pool), payer | `CloseRequest` | `pqtlsn-sol request close`, a consumer program's own close |
 
 A request whose parties all walk away stays on-chain, its escrow and rent locked, until one of them or a stranger
 sends the transaction.
@@ -222,7 +222,7 @@ Merkle tree with 160-bit Keccak-256 truncations, rated at least 80-bit quantum (
 verifies in about 70k CU; Solana has no post-quantum signature precompile.
 
 **The chain view.** The seat reads `(D, R, n)`, then reveals, then releases over what it read, once per
-`(request account, D)`. It may read at `confirmed` (`--sol-confirmed`, the daemon's `"commitment"`).
+`(request account, D)`. It may read at `confirmed` (the profile's `commitment`).
 
 ## 4. Outcomes and fees
 
@@ -233,7 +233,7 @@ rent returns to whoever paid it.
 **The builders' fee.** On top of the two fees the requester escrows the builders' share of each: `BUILDER_BPS` = 500
 basis points (5%), floored per fee (a fee under 20 base units has none). `CreateRequest` stores both amounts
 (`BUILDER_ON_PROVER`, `BUILDER_ON_SEAT`) and `Settle` pays what is stored, so a later program cannot change what a
-funded request pays; `pqtlsn-sol create-request` prints the total before it sends. Each share goes to the builders
+funded request pays; `pqtlsn-sol request create` prints the total before it sends. Each share goes to the builders
 only with the fee it is a share of, when that fee goes to its worker; otherwise it goes back to the requester with
 the fee. The receiving account is the associated Token-2022 account, for the pinned mint, of a wallet fixed at build
 time (`SOL_PQTLSN_BUILDER`; mainnet default `J2pW9PQdkJTy2PTzdFUnYFHgbT8btCaY7ZqYHpMFJF5G`, ember's). `CreateRequest`
@@ -288,10 +288,10 @@ layout settle as their build did.
 **The seat fee buys a release, not an attempt.** A prover can run a session and never seal; the request expires and
 both fees return. The chain cannot say whose fault an unsealed session was, so there is no attempt fee. The hello's
 Solana signature (flow step 3) keeps a stranger from spending a seat's work on someone else's request. A seat's
-operator bounds attempts beyond that (`docs/RUNNING_A_SEAT.md`): a prover allowlist (`limits.provers`,
-`limits.prover_accounts`), a session rate and failure budget per prover keyed on the proven Solana key
-(`limits.per_prover`), the hello puzzle (`limits.puzzle_bits`), and a minimum seat fee (`"min_seat_fee"`,
-`--sol-seat-min-fee`, default 0), checked at the hello.
+operator bounds attempts beyond that (`docs/RUNNING_A_SEAT.md`): a prover allowlist (`limits.provers`, the
+seat entry's `prover_accounts`), a session rate and failure budget per prover keyed on the proven Solana key
+(`limits.per_prover`), the hello puzzle (`limits.puzzle_bits`), and a minimum seat fee (the seat entry's
+`min_fee`, default 0), checked at the hello.
 
 **Refunds never hold payments up.** `Settle` reads the requester's token account only when the requester is owed
 something; a refund its account cannot take stays in the escrow for `CloseRequest`.
@@ -316,8 +316,8 @@ session before a tag exists. It costs about 129,000 AND gates per request record
 
 **The response check (opt-in, `CHECK`).** Without it the chain cannot say who is at fault when a committed record
 fails its tag: the prover, the seat, the network and the server look alike, so a bad tag is NO_ANSWER and nobody is
-charged or paid. A requester may demand the check at creation (`CHECK` byte; `pqtlsn-sol create-request --check
-tags|tags-close`, `pqtlsn prove --check`; returned by `account::answer`). The prover and the seat then check every
+charged or paid. A requester may demand the check at creation (`CHECK` byte; `pqtlsn-sol request create
+--check`, `pqtlsn-sol ask --check`; returned by `account::answer`). The prover and the seat then check every
 response record inside the computation before the prover commits (`pqtlsn_mpc::respcheck`: the tag under the first
 application secret, the last plaintext byte, a 3-byte alert's description). Its stages are Lean programs
 (`PqTlsn.Circuit.RespCheck`): per record `respRecord_eval` (`A = rB` and the tag equals the received one); once per
@@ -492,14 +492,14 @@ readers.
   certificates, the root and PCK CRLs, the TCB info per FMSPC, the TD QE identity); everything is checked under
   Intel's keys, and an item is replaced only by a strictly newer one. Of Intel's two TCB evaluation sets (`standard`,
   which lags a year, and `early`) the program keeps whichever posted one has the higher number, so the chain follows
-  `early` once anyone posts it, and `pqtlsn-sol tdx-collateral` fetches `early`. The TCB Signing certificate a TCB
+  `early` once anyone posts it, and `pqtlsn-sol seat attest collateral fetch` fetches `early`. The TCB Signing certificate a TCB
   info or QE identity was verified under is kept beside it and checked against the root CRL again at every
   registration; once it is revoked or expired its documents stop counting and any valid document may replace them.
   A document's validity may not exceed 35 days nor its evaluation number 4,096.
 - A document too large for one transaction with the precompile goes through a buffer (`TDX_BUFFER_WRITE`, then
   repeated `TDX_BUFFER_POST`, each running 22 bits of a software P-256 verification, `pqtlsn_attest::ladder`). Intel's
   TDX TCB info for FMSPC B0C06F000000 was 5,524 bytes on 2026-12-10: 2 writes and 12 posts, 10.67M CU; one platform's whole collateral (two CA certificates, two CRLs, the TCB info, the QE identity) is 19 transactions and 10.75M CU in all, at most
-  0.99M in one (LiteSVM, production build). `pqtlsn-sol tdx-collateral post` picks the path by size.
+  0.99M in one (LiteSVM, production build). `pqtlsn-sol seat attest collateral post` picks the path by size.
 - A seat's owner registers its quote in one transaction: the precompile verifies the PCK leaf under its CA, the QE
   report under the PCK key and the TD report under the attestation key, and the program runs the rest of DCAP (CRLs,
   the QE identity, the TCB level as `dcap-qvl` 0.7.1 matches it, the TDX module identity, for a TD 1.5 report the
@@ -556,8 +556,8 @@ with P-384, which Solana cannot verify in a transaction's budget; no seat of the
 
 **Built:** the checker (it accepts real Intel quotes with their collateral and refuses tampered, expired,
 out-of-date, debug and unbound ones); the instructions, the consumer check and the client; the seat's in-TD key
-generation, quote and registration (`crates/pqtlsn-cli/src/attested_seat.rs`); Intel PCS collateral fetch and
-posting (`pqtlsn-sol tdx-collateral`); a local end-to-end run with our own keys and a hostile host
+generation, quote and registration (`pqtlsn-sol seat run` in the image, `seat attest register`); Intel PCS
+collateral fetch and posting (`pqtlsn-sol seat attest collateral`); a local end-to-end run with our own keys and a hostile host
 (`seat/image/e2e/`); the release list with real boots (`seat/image/RELEASES.json`,
 `docs/RUNNING_AN_ATTESTED_SEAT.md`).
 

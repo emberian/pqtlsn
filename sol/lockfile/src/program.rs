@@ -259,10 +259,12 @@ fn close(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     att.close()
 }
 
-/// The request is an account of `sol` at the PDA of its requester and nonce with the bump it
-/// stores (no other account that program owns is taken for one).
-fn request_ok(sol: &Address, request: &AccountView) -> ProgramResult {
+/// The request is an account of the base program
+/// ([`pqtlsn_sol_wire::deployment::BASE_PROGRAM`]) at the PDA of its requester and nonce with the
+/// bump it stores (no other account that program owns is taken for one).
+fn request_ok(request: &AccountView) -> ProgramResult {
     use account::request as rq;
+    let sol = &Address::new_from_array(pqtlsn_sol_wire::deployment::BASE_PROGRAM);
     if !request.owned_by(sol) {
         return Err(no(refuse::EVIDENCE));
     }
@@ -309,8 +311,7 @@ fn evidence(
     if c[..8] != S::MAGIC || c[S::SOURCE] != want_source {
         return Err(no(refuse::SENTRY));
     }
-    let sol = Address::new_from_array(c[S::SOL_PROGRAM..S::SOL_PROGRAM + 32].try_into().map_err(|_| no(refuse::SENTRY))?);
-    request_ok(&sol, request)?;
+    request_ok(request)?;
     let mut ids = [[0u8; 32]; S::MAX_KEYS];
     let nk = usize::from(c[S::N_KEYS]).min(S::MAX_KEYS);
     for (k, id) in ids.iter_mut().enumerate().take(nk) {

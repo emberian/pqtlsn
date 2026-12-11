@@ -42,7 +42,7 @@ The notary:
 | `pqtlsn-transport`, `pqtlsn-host`, `seat/` | A two-party notary seat in a browser tab: the notary compiled to `wasm32-unknown-unknown` (`seat/wasm`), the host functions a Web Worker supplies (`pqtlsn-host`), and the prover's end of the transports a tab can dial (WebTransport, and WebSocket over TLS where UDP is blocked), and a relay both dial for a prover without a public address: `pqtlsn-transport`) |
 | `lean/` | Lean 4: circuits as XOR-AND rows with theorems that the emitted circuit computes its specification: SHA-256 and SHA-512 compression, Keccak-f[1600], the ChaCha20 block, AES, GF(2^128) multiplication, the rounded ML-KEM decode, the request-tag and response-check verdicts, and the handshake and application-key stages as whole programs that output what RFC 8446 specifies. The Rust side evaluates no gate outside the emitted, pinned artifacts; some stages are whole Lean programs, others are composed in Rust from the emitted circuits, with tests and no theorem about the composition (which are which: "Machine-checked", below) |
 | `lean-games/` | Lean 4 with Mathlib, separate from `lean/`: proofs about the FIPS 203 definitions in `lean/`. Computing on shares is ML-KEM; the decryption-failure probability on shares is bounded; the KEM without the Fujisaki-Okamoto re-encryption, with keys derived as TLS 1.3 derives them, is IND-1CCA in the random-oracle model for `G` and HMAC (`MlKem.tls_real_bound_sha256`: advantage at most `4 (q + 1) · Adv^{IND-CPA}` of an explicit reduction `+ 6 q (q + 1) / 2^256 +` twice a transcript-hash collision); the same with every Derive-Secret of the handshake secret but `"derived"` opened, as the session opens `CHTS` and `SHTS` (`MlKem.tls_open_real_bound_sha256`), and the master secret below it (`MlKem.ms_real_bound_sha256`); HKDF-Extract of `K ‖ ss` is split-key pseudorandom with the X25519 half the RFC 7748 function (`X25519.sk_le_x25519`); the one-query attack on the unbound KEM is an adversary in the same game (`lean-games/README.md`) |
-| `pqtlsn-cli` | The `pqtlsn` binary. Notary commands: `probe`, `notarize-2pc` (in-process or `--notary host:port`), `notary-serve`, `notarize-quorum`, `notary-daemon`, `notary-signer`, `notary-key`, `verify`, `relay` (for provers without a public address: browser seats dial it and it splices each to its prover, carrying the sealed session unread). It also carries sol-pqtlsn's commands (below) |
+| `pqtlsn-cli` | The `pqtlsn` binary and the library under it (`pqtlsn_cli`: the prover's session client, the notary daemon and its TOML configuration, the signer). Commands: `notarize` (the notary in this process, `--notary host:port`, a browser seat over `--notary-webtransport` or `--notary-relay`, or `--quorum T/N --roster FILE`), `verify`, `probe`, `template`, `notary serve` (`--config FILE` or `--ephemeral`), `notary signer`, `notary key`, `relay` (for provers without a public address: browser seats dial it and it splices each to its prover, carrying the sealed session unread) |
 
 sol-pqtlsn (a separate project, below):
 
@@ -52,7 +52,6 @@ sol-pqtlsn (a separate project, below):
 | `pqtlsn-sbf-crypto`, `pqtlsn-sol-extract` | ChaCha20-Poly1305 and HKDF without a heap for SBF; the streaming HTTP/JSON extractor |
 | `pqtlsn-attest` | The Intel TDX quote check one attested seat's registration runs on-chain and every reader runs off-chain |
 | `sol/` (its own cargo workspace) | The program, its client `pqtlsn-sol`, the example consumer, the registry sentry, the lockfile attestation, the escrow, the feeds, LiteSVM tests |
-| `pqtlsn-cli` | sol-pqtlsn's commands in the `pqtlsn` binary: `prove`, `prover-daemon`, `bridge`, `template`, `sol-session`, `jorts-rotate`, `seat-attestation`, `notary-key --jorts`, and `notarize-2pc`'s `--sol-*` options |
 | `explorer/` | A read-only page that reads the cluster and checks every account in the browser |
 
 
@@ -171,26 +170,26 @@ connection has one far end, so it rests on that one seat, whatever the quorum; t
 The realistic case, a large request through a notary in another process that holds the server connection:
 
 ```
-pqtlsn notary-serve --listen 0.0.0.0:47900 --hold-connection        # on the notary's host
-pqtlsn notarize-2pc --url https://api.anthropic.com/v1/messages \
+pqtlsn notary serve --ephemeral --listen 0.0.0.0:47900 --hold-connection   # on the notary's host; prints its pin
+pqtlsn notarize https://api.anthropic.com/v1/messages \
   --header "x-api-key: $KEY" --redact-header x-api-key \
   --header "anthropic-version: 2023-06-01" --header "content-type: application/json" \
   --data prompt.json \
-  --notary notary-host:47900 --notary-holds-connection
+  --notary notary-host:47900 --pin <its pin> --notary-holds-connection
 ```
 
 The prover's whole configuration (engine, request split, the seat holding the
 connection, and the rest) crosses the hello, and the notary runs what it reads there or refuses
 with a reason the prover prints (`pqtlsn_mpc::remote::encode_config`).
 
-Off the chain, without `--notary-pin <SHA3-256 of the notary's ML-DSA-87 key>` (as `pqtlsn notary-key`
-prints it), the session runs with whoever answers at the notary's address: whoever is on the path can answer
+Without `--pin <SHA3-256 of the notary's ML-DSA-87 key>` (`pqtlsn notary key` prints it as `pin`, and
+`notary serve --ephemeral` on start), the session runs with whoever answers at the notary's address: whoever is on the path can answer
 with a key of its own and is then the notary, holding its share of every key and seeing what the session
 shows the notary. That is by design for a notary whose key the prover does not know yet, and the prover says
 so on standard error every time; the receipt names the key that answered, and `pqtlsn verify --pin` checks
-it afterwards. With `--notary-pin`, the prover ends the hello at any other key, before it signs anything. A
-chain-ordered session (`--sol-*`, `pqtlsn prove`) takes no `--notary-pin`: it runs only with the key its
-request's seat account names.
+it afterwards. With `--pin`, the prover ends the hello at any other key, before it signs anything. A
+sol-pqtlsn session (`pqtlsn-sol ask`) takes no `--pin`: it runs only with the key its request's seat account
+names.
 
 ## What a receipt says
 
@@ -472,8 +471,8 @@ verified with three signatures against the threshold of two. Bytes are those of 
 - Silent OT adds a learning-parity-with-noise assumption. The statistical parameter of the authenticated
   core's triple check is 40 bits by default and configurable.
 - The quorum is heavy (see the tables) and any single computing seat can stop a session. Its seats run in
-  the prover's process or as separate `pqtlsn notary-daemon` processes (`pqtlsn notarize-quorum --roster`);
-  the two-party notary as `pqtlsn notary-serve` (`pqtlsn notarize-2pc --notary host:port`).
+  the prover's process or as separate `pqtlsn notary serve` daemons (`pqtlsn notarize --quorum T/N --roster
+  FILE`); the two-party notary as `pqtlsn notary serve` (`pqtlsn notarize --notary host:port`).
 - The request is encrypted inside the computation under `TLS_CHACHA20_POLY1305_SHA256`,
   `TLS_AES_128_GCM_SHA256` and `TLS_AES_256_GCM_SHA384`. AES-GCM costs more gates per byte (about 330
   and 460 AND per byte for a 10 kB request, ChaCha20 about 165) but its GHASH is in the garbled circuit, so
@@ -543,16 +542,18 @@ are the separate workspace `sol/`). It is developed and linted with the toolchai
 ```
 rustup toolchain install nightly-2026-06-21
 cargo +nightly-2026-06-21 build --release -p pqtlsn-cli         # target/release/pqtlsn
-target/release/pqtlsn probe www.google.com:443                   # which groups and suites a server completes
-target/release/pqtlsn notarize-2pc --url https://www.google.com/ --out receipt.pqtlsn   # prover and notary in one process
-target/release/pqtlsn verify receipt.pqtlsn
+target/release/pqtlsn probe www.google.com                       # which groups and suites a server completes
+target/release/pqtlsn notarize https://api.kraken.com/0/public/Time --disclose -o r.pqtlsn   # the notary in this process
+target/release/pqtlsn verify r.pqtlsn --body -                   # what it attests, then the response body
 ```
 
-With the notary in another process, as in "Where the notary sits": `pqtlsn notary-serve --listen <addr>` on
-its host, which makes a fresh key at start and prints its digest (`notary key (ML-DSA-87) sha3-256: ..`), and
-`pqtlsn notarize-2pc --notary <host:port> --notary-pin <digest>` on the prover's. A notary with a key that
-outlives the process is `pqtlsn notary-daemon`, from a JSON configuration (`docs/RUNNING_A_SEAT.md` describes
-it as a sol-pqtlsn seat; off the chain, leave out its `chain` section). Peak memory of a two-party session in
+With the notary in another process, as in "Where the notary sits": `pqtlsn notary serve --ephemeral --listen
+<addr>` on its host, which makes a fresh key at start and prints its pin, and `pqtlsn notarize <URL> --notary
+<host:port> --pin <pin>` on the prover's. A notary with a key that outlives the process is `pqtlsn notary
+serve --config FILE`, from a TOML configuration (`pqtlsn_cli::daemon::Config`: `listen`, `[identity]`
+`seed_file` or `signer_socket`, `engines`, `servers`, `roots`, `max_sessions`, `memory_budget_mb`,
+`[deadlines_s]`, `[limits]`; every key it does not know is refused); `pqtlsn notary key --seed-file FILE --new`
+makes its seed. Peak memory of a two-party session in
 one process is in "Live servers".
 
 The Lean side (elan picks the version in each `lean-toolchain`):

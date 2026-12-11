@@ -36,7 +36,7 @@ function sentryOf(d, S) {
   const s = decode(S.sentry, d);
   const list = (b, n) => Array.from({ length: n }, (_, i) => b.subarray(32 * i, 32 * i + 32));
   return {
-    solProgram: addr(s.SOL_PROGRAM), admin: addr(s.ADMIN), maxAge: s.MAX_AGE,
+    admin: addr(s.ADMIN), maxAge: s.MAX_AGE,
     source: s.SOURCE === S.consts.SOURCE_CRATES_IO ? "crates.io" : s.SOURCE === S.consts.SOURCE_OSV ? "OSV" : `source ${s.SOURCE}`,
     name: ascii(s.NAME.subarray(0, s.NAME_LEN)),
     spkis: list(s.SPKIS, s.N_KEYS).map(hex), seats: list(s.SEATS, s.N_SEATS).map(addr),

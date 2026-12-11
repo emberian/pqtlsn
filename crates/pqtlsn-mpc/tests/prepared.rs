@@ -237,6 +237,65 @@ fn a_prepared_authenticated_session_serves_a_request_made_after_it() {
     a_prepared_session_serves_a_request_made_after_it(Engine::Authenticated);
 }
 
+/// A prover that says it committed and committed nothing.
+struct Withholding(Arc<dyn DeferredProver>);
+
+impl DeferredProver for Withholding {
+    fn admission(&self, cfg: &Config, sid: &[u8; 32]) -> pqtlsn_mpc::error::Result<Vec<u8>> {
+        self.0.admission(cfg, sid)
+    }
+    fn request(&self, cfg: &Config, template: &[u8; 32]) -> pqtlsn_mpc::error::Result<()> {
+        self.0.request(cfg, template)
+    }
+    fn response_admissible(&self, records: &[Vec<u8>]) -> bool {
+        self.0.response_admissible(records)
+    }
+    fn commit(&self, _: &[u8], _: &[Vec<u8>], _: &[u8], _: &[u8; 32]) -> pqtlsn_mpc::error::Result<()> {
+        Ok(())
+    }
+    fn verdicts(&self) -> &'static [Verdict] {
+        self.0.verdicts()
+    }
+}
+
+/// Over TCP: when the seat's application refuses the statement (here: no commitment within its
+/// wait), the seat ends the session with the application's reason, which is what its daemon logs,
+/// and the prover sees the seat abort; nothing is committed, released or signed.
+#[test]
+fn a_seat_whose_application_refuses_says_why() {
+    use pqtlsn_mpc::remote::connect_prover_with;
+    let _g = serial();
+    let (pki, policy) = test_pki();
+    let ledger = Ledger::new(Duration::from_secs(1));
+    ledger.open(ACCT);
+    let notary_policy = policy.clone();
+    let notary = NotaryConfig {
+        policy: Box::new(move |name| (name == common::HOST).then(|| notary_policy.clone())),
+        engines: vec![Engine::Authenticated],
+        identity: Arc::new(seat_link()),
+        limits: NotaryLimits { deferred: Some(ledger.seat()), ..NotaryLimits::default() },
+    };
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let served = std::thread::spawn(move || serve_notary(listener.accept().unwrap().0, &notary, |_| {}));
+    let seat = SeatKey::Keccak256({
+        use pqtlsn_wire::Keccak;
+        pqtlsn_crypto::keccak::Keccak256.hash(&seat_link().public_key())
+    });
+    let mut cfg = config(Engine::Authenticated, Release::Deferred);
+    cfg.context = ACCT;
+    let prover = Arc::new(Withholding(ledger.prover()));
+    let mut session = connect_prover_with(cfg, policy, std::net::TcpStream::connect(addr).unwrap(), prover_key(), Some(prover), seat).unwrap();
+    session.prepare().unwrap();
+    let (r, seen) = run_against_test_server(&mut session, pki, ServerFault::None, REQUEST, &[bearer_range()]);
+    assert_eq!(seen.request, REQUEST, "the TLS session itself succeeded");
+    assert_eq!(r.err(), Some(MpcError::PeerAborted), "the prover sees the seat end the session");
+    drop(session);
+    let seat_end = served.join().unwrap();
+    assert_eq!(seat_end.err(), Some(MpcError::Refused("no commitment within the wait")), "the seat says why");
+    assert_eq!(ledger.entry(&ACCT).unwrap(), pqtlsn_mpc::release::Entry::default(), "nothing committed, nothing released");
+}
+
 /// Every party in one process: a prepared session bound to one template encrypts no other, and
 /// the refusal comes before the handshake has consumed anything; bound to the request it then
 /// carries, it is notarized.

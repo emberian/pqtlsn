@@ -32,31 +32,29 @@
 //! combination this one cannot (a browser seat, a link over a socket), and the slow lane fails on
 //! a supported combination that nothing carries.
 
-use pqtlsn_test_support as common;
+mod common;
 
-use common::server::{ServerFault, Shape as ServerShape};
+use common::*;
 use litesvm::LiteSVM;
 use pqtlsn_crypto::tls13::{CipherSuite, NamedGroup};
 use pqtlsn_mpc::error::{MpcError, Result as MpcResult};
 use pqtlsn_mpc::gtp::{NOTARY, PROVER};
 use pqtlsn_mpc::session::{Config, Mode as SessionMode, Session};
-use pqtlsn_sol_client::{dregg_mint, token, token_2022, Ix};
+use pqtlsn_sol_client::{token, Ix, DREGG_MINT_MAINNET, TOKEN_2022};
 use pqtlsn_sol_extract::{Query, Seg, TYPE_NUMBER};
-use pqtlsn_sol_seat::chain::{session_context, submitter_proof, ChainView, Cluster, Committer, Releaser};
+use pqtlsn_sol_seat::chain::{base58, session_context, submitter_proof, ChainView, Cluster, Committer, Releaser};
+use pqtlsn_sol_seat::commit::Commitment;
 use pqtlsn_sol_seat::jorts::JortsKey;
 use pqtlsn_sol_seat::release_key::JortsSeat;
+use pqtlsn_sol_seat::soltx;
 use pqtlsn_sol_wire::account::{self, request as rq};
 use pqtlsn_sol_wire::policy::{self, Combination, Deployment, Refusal, Request, Rule};
+use pqtlsn_test_support as support;
 use pqtlsn_wire::table;
-use solana_account::Account;
-use solana_address::Address;
-use solana_compute_budget_interface::ComputeBudgetInstruction;
-use solana_instruction::Instruction;
 use solana_keypair::Keypair;
-use solana_signer::Signer;
-use solana_transaction::Transaction;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use support::server::{ServerFault, Shape as ServerShape};
 
 const GENESIS: [u8; 32] = [7; 32];
 const PROVER_FEE: u64 = 1_000_000;
@@ -103,7 +101,7 @@ fn fixture(r: &Request) -> Fixture {
         // A tail: the credential on the line after the request line (the computation's part ends
         // with it), then a private body after a client `KeyUpdate`, the prover's alone.
         (policy::Mode::SelfProving, policy::Shape::ProverTail) => {
-            let body = common::server::large_body(TAIL_BODY);
+            let body = support::server::large_body(TAIL_BODY);
             let mut text = format!(
                 "POST /v1/price?symbol=DREGG HTTP/1.1\r\nAuthorization: Bearer sk-live-0123456789abcdefghijklmnop\r\nHost: notary.test\r\n\
                  Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -146,7 +144,7 @@ fn seat_link() -> pqtlsn_crypto::mldsa::SigningKey {
 /// The chain: the program in LiteSVM with a seat, a requester, a pool prover and their DREGG
 /// accounts. One per combination.
 struct World {
-    svm: LiteSVM,
+    svm: Svm,
     program: Address,
     ix: Ix,
     payer: Keypair,
@@ -167,20 +165,16 @@ struct World {
     errors: Vec<String>,
 }
 
-fn token_acct(svm: &mut LiteSVM, owner: &Address, amount: u64) -> Address {
-    let a = Address::new_unique();
-    svm.set_account(
-        a,
-        Account { lamports: 10_000_000, data: token::account(&dregg_mint(), owner, amount), owner: token_2022(), executable: false, rent_epoch: 0 },
-    )
-    .unwrap();
+fn token_acct(svm: &mut Svm, owner: &Address, amount: u64) -> Address {
+    let a = unique();
+    svm.set_account(a, common::account(&TOKEN_2022, 10_000_000, token::account(&DREGG_MINT_MAINNET, owner, amount))).unwrap();
     a
 }
 
 impl World {
     fn new(v1: bool) -> Self {
-        let mut svm = LiteSVM::new();
-        let program = Address::new_from_array([0x9d; 32]);
+        let mut svm = Svm(LiteSVM::new());
+        let program = [0x9d; 32];
         let so = so_path();
         svm.add_program_from_file(program, &so).unwrap_or_else(|e| panic!("load the SBF program {}: {e:?}", so.display()));
         // The statement's time is the session's wall clock; the program takes it within 300 s of
@@ -189,12 +183,8 @@ impl World {
         clock.slot = 1_000;
         clock.unix_timestamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
         svm.set_sysvar(&clock);
-        let mint = dregg_mint();
-        svm.set_account(
-            mint,
-            Account { lamports: 10_000_000, data: token::mint(&mint, 10_000_000_000), owner: token_2022(), executable: false, rent_epoch: 0 },
-        )
-        .unwrap();
+        let mint = DREGG_MINT_MAINNET;
+        svm.set_account(mint, common::account(&TOKEN_2022, 10_000_000, token::mint(&mint, 10_000_000_000))).unwrap();
         let (payer, requester, prover, seat_owner) = (Keypair::new(), Keypair::new(), Keypair::new(), Keypair::new());
         for k in [&payer, &requester, &prover, &seat_owner] {
             svm.airdrop(&k.pubkey(), 10_000_000_000_000).unwrap();
@@ -202,10 +192,10 @@ impl World {
         let requester_token = token_acct(&mut svm, &requester.pubkey(), FUNDED);
         let prover_token = token_acct(&mut svm, &prover.pubkey(), FUNDED);
         let seat_token = token_acct(&mut svm, &seat_owner.pubkey(), 0);
-        let builder_token = pqtlsn_sol_client::builder_token();
-        let image = token::associated_account(&mint, &pqtlsn_sol_client::builder_owner(), 0);
-        svm.set_account(builder_token, Account { lamports: 10_000_000, data: image, owner: token_2022(), executable: false, rent_epoch: 0 }).unwrap();
-        let ix = Ix::new(program);
+        let builder = pqtlsn_sol_wire::base58_32(rq::BUILDER_OWNER_MAINNET.as_bytes());
+        let ix = Ix::new(program, mint, builder);
+        let builder_token = ix.builder_token();
+        svm.set_account(builder_token, common::account(&TOKEN_2022, 10_000_000, token::associated_account(&mint, &builder, 0))).unwrap();
         let (pk, link) = (seat_jorts().public_key(), pqtlsn_sol_seat::chain::link_key_hash(&seat_link().public_key()));
         let seat = ix.pdas.seat(&seat_owner.pubkey(), &GENESIS, &pk, 1_000_000, &link);
         let mut w = Self {
@@ -238,12 +228,13 @@ impl World {
         self.svm.expire_blockhash();
         let mut signers: Vec<&Keypair> = vec![payer];
         signers.extend_from_slice(extra);
-        let tx: solana_transaction::versioned::VersionedTransaction = if self.v1 {
-            pqtlsn_sol_client::v1_transaction(ixs, &signers, self.svm.latest_blockhash()).map_err(|e| format!("{label}: {e}"))?
+        let tx = if self.v1 {
+            v1_tx(ixs, &signers, self.svm.latest_blockhash()).map_err(|e| format!("{label}: {e}"))?
         } else {
-            let mut all = vec![ComputeBudgetInstruction::set_compute_unit_limit(1_400_000)];
+            let [limit, _] = soltx::compute_budget(1_400_000, 0);
+            let mut all = vec![limit];
             all.extend_from_slice(ixs);
-            Transaction::new_signed_with_payer(&all, Some(&payer.pubkey()), &signers, self.svm.latest_blockhash()).into()
+            legacy_tx(&all, payer, extra, self.svm.latest_blockhash())
         };
         self.sent.push(label.to_string());
         self.svm.send_transaction(tx).map(|_| ()).map_err(|e| format!("{label}: {:?} {}", e.err, e.meta.logs.join("\n")))
@@ -290,7 +281,7 @@ impl World {
             check: r.check as u8,
             prover: [0; 32],
             spki_sha256: spki,
-            server_name: common::HOST.as_bytes(),
+            server_name: support::HOST.as_bytes(),
             template: pqtlsn_tls::request::template_digest(&encoded),
             template_bytes: if pool { &encoded } else { &[] },
             url: b"https://notary.test/v1/price?symbol=DREGG",
@@ -336,11 +327,17 @@ impl Chain {
 
 impl ChainView for Chain {
     fn cluster(&self) -> Cluster {
-        Cluster { program_id: self.w.lock().unwrap().program.to_bytes(), genesis: GENESIS }
+        Cluster { program_id: self.w.lock().unwrap().program, genesis: GENESIS }
     }
     fn account(&self, address: &[u8; 32]) -> MpcResult<Option<Vec<u8>>> {
         let w = self.w.lock().unwrap();
-        Ok(w.svm.get_account(&Address::new_from_array(*address)).filter(|a| a.owner == w.program).map(|a| a.data))
+        Ok(w.svm.get_account(address).filter(|a| raw(&a.owner) == w.program).map(|a| a.data))
+    }
+    fn owner(&self, address: &[u8; 32]) -> MpcResult<Option<[u8; 32]>> {
+        Ok(self.w.lock().unwrap().svm.get_account(address).map(|a| raw(&a.owner)))
+    }
+    fn commitment(&self) -> pqtlsn_sol_seat::chain::Commitment {
+        pqtlsn_sol_seat::chain::Commitment::Confirmed
     }
     fn slot(&self) -> MpcResult<u64> {
         Ok(self.w.lock().unwrap().slot())
@@ -360,16 +357,15 @@ impl Committer for Chain {
         pad: &[u8; 32],
         salt: &[u8; 32],
     ) -> MpcResult<()> {
-        use pqtlsn_sol_seat::soltx;
         let p = self.submitter.lock().unwrap().as_ref().expect("a submitter").insecure_clone();
         let kp = soltx::Keypair::from_seed(&p.to_bytes()[..32].try_into().expect("a keypair's seed"));
         let buf = records.concat();
         let mut w = self.w.lock().unwrap();
-        let c = pqtlsn_sol_seat::commit::Commitment {
-            program: w.program.to_bytes(),
+        let c = Commitment {
+            program: w.program,
             submitter: kp.address(),
             request: *request,
-            seat: w.seat.to_bytes(),
+            seat: w.seat,
             statement,
             records: &buf,
             pad: *pad,
@@ -397,23 +393,7 @@ impl Committer for Chain {
                     Some(_) => "seal",
                     None => "write",
                 };
-                let ixs: Vec<Instruction> = tx
-                    .into_iter()
-                    .map(|i| Instruction {
-                        program_id: Address::new_from_array(i.program),
-                        accounts: i
-                            .accounts
-                            .iter()
-                            .map(|a| solana_instruction::AccountMeta {
-                                pubkey: Address::new_from_array(a.address),
-                                is_signer: a.signer,
-                                is_writable: a.writable,
-                            })
-                            .collect(),
-                        data: i.data,
-                    })
-                    .collect();
-                if let Err(e) = w.send(label, &ixs, &p, &[]) {
+                if let Err(e) = w.send(label, &tx, &p, &[]) {
                     drop(w);
                     return Err(self.fail(e));
                 }
@@ -427,7 +407,7 @@ impl Releaser for Chain {
     fn release(&self, request: &[u8; 32], masked: &[u8; 32], sig: &[u8]) -> MpcResult<()> {
         let mut w = self.w.lock().unwrap();
         let sig: &[u8; 868] = sig.try_into().map_err(|_| MpcError::Refused("a Jorts signature is 868 bytes"))?;
-        let ix = w.ix.release(w.payer.pubkey(), Address::new_from_array(*request), w.seat, masked, sig);
+        let ix = w.ix.release(w.payer.pubkey(), *request, w.seat, masked, sig);
         let payer = w.payer.insecure_clone();
         let sent = w.send("release", &[ix], &payer, &[]);
         drop(w);
@@ -492,8 +472,8 @@ struct Ran {
 fn run(c: &Combination) -> Result<Ran, String> {
     let (r, s) = (c.request, c.session);
     let f = fixture(&r);
-    let _g = common::serial();
-    let (pki, policy) = common::test_pki();
+    let _g = support::serial();
+    let (pki, policy) = support::test_pki();
     let spki = pqtlsn_tls::webpki::leaf_spki_sha256(pki.leaf_der()).ok_or("the test leaf has no key")?;
     let mut w = World::new(c.deployment.tx == policy::TxFormat::V1);
     let req = w.create(&r, spki)?;
@@ -502,10 +482,10 @@ fn run(c: &Combination) -> Result<Ran, String> {
     let chain = Arc::new(Chain { w: Mutex::new(w), submitter: Mutex::new(Some(submitter.insecure_clone())) });
 
     // The session: the table's verdict first, by the functions the parties themselves call.
-    let context = session_context(&chain.cluster(), &req.to_bytes(), &submitter.pubkey().to_bytes());
+    let context = session_context(&chain.cluster(), &req, &submitter.pubkey());
     let cfg = config(&s, &f, context);
     cfg.check().map_err(|e| format!("Config::check refused a supported combination: {e}"))?;
-    let journal = std::env::temp_dir().join(format!("pqtlsn-matrix-{}-{}.journal", std::process::id(), Address::new_unique()));
+    let journal = std::env::temp_dir().join(format!("pqtlsn-matrix-{}-{}.journal", std::process::id(), base58(&unique())));
     // A session bound by a message starts for no request, no server and no check: its bind gives
     // it the three (`pqtlsn_mpc::remote::prepare_prover` clears the same fields).
     let late = s.bind == table::BindAt::Message;
@@ -519,13 +499,13 @@ fn run(c: &Combination) -> Result<Ran, String> {
     let mut session = Session::unprepared(first, served).map_err(|e| e.to_string())?;
     let release_key = Arc::new(JortsSeat::new(seat_jorts(), Some(&journal)).map_err(|e| e.to_string())?);
     session.set_identity(NOTARY, Arc::new(seat_link()));
-    let owner = chain.w.lock().unwrap().seat_owner.pubkey().to_bytes();
+    let owner = chain.w.lock().unwrap().seat_owner.pubkey();
     let seed: [u8; 32] = submitter.to_bytes()[..32].try_into().expect("a keypair's seed");
     session.parties[PROVER].set_deferred_prover(Arc::new(pqtlsn_sol_seat::chain::ChainProver {
         view: chain.clone(),
         committer: chain.clone(),
         submitter: seed,
-        request: req.to_bytes(),
+        request: req,
     }));
     session.parties[NOTARY].set_deferred_seat(Arc::new(pqtlsn_sol_seat::chain::ChainSeat {
         kind: c.deployment.seat,
@@ -543,7 +523,7 @@ fn run(c: &Combination) -> Result<Ran, String> {
         // the request's first record, then the bind, where the seat admits the request account.
         use pqtlsn_tls::request::{encode_template, redact, template_digest};
         session.prepare_ahead().map_err(|e| format!("prepare ahead: {e}"))?;
-        session.garble_request(common::HOST, &f.text, &f.private).map_err(|e| format!("garble-request: {e}"))?;
+        session.garble_request(support::HOST, &f.text, &f.private).map_err(|e| format!("garble-request: {e}"))?;
         if chain.w.lock().unwrap().sent.iter().any(|l| l != "create_request" && l != "claim") || session.bound() {
             return Err("a prepared session touched the chain or was bound before its bind".into());
         }
@@ -552,7 +532,7 @@ fn run(c: &Combination) -> Result<Ran, String> {
             template: template_digest(&encode_template(&redact(&f.text, &f.private), &f.private)),
             release: cfg.release,
             response_check: cfg.response_check,
-            server_name: common::HOST.into(),
+            server_name: support::HOST.into(),
         };
         session.bind(&binding, policy).map_err(|e| format!("bind: {e}"))?;
         if session.config().axes() != s || session.config().context != context || !session.bound() {
@@ -561,7 +541,7 @@ fn run(c: &Combination) -> Result<Ran, String> {
     } else {
         session.prepare().map_err(|e| format!("prepare: {e}"))?;
     }
-    let (n, seen) = common::run_shaped(&mut session, pki, ServerFault::None, ServerShape::Bytes(RESPONSE), &f.text, &f.private);
+    let (n, seen) = support::run_shaped(&mut session, pki, ServerFault::None, ServerShape::Bytes(RESPONSE), &f.text, &f.private);
     let _ = std::fs::remove_file(&journal);
     let n = n.map_err(|e| format!("the session: {e}; chain: {:?}", chain.w.lock().unwrap().errors))?;
     // The server received the request asked, whoever sealed its tail, after one client
@@ -578,7 +558,7 @@ fn run(c: &Combination) -> Result<Ran, String> {
 
     // The receipt, off-chain, against the account as a verifier reads it.
     let receipt = pqtlsn_mpc::receipt::Receipt::new(&n, vec![seat_link().public_key()], true);
-    let verified = pqtlsn_sol_seat::receipt::verify_on_chain(&receipt, &*chain, &req.to_bytes())
+    let verified = pqtlsn_sol_seat::receipt::verify_on_chain(&receipt, &*chain, &req)
         .map_err(|e| format!("the receipt does not verify against the chain: {e}"))?;
     let digest = pqtlsn_mpc::quorum::statement_digest(&n.release.signed_message).ok_or("no statement")?;
     if n.response_plaintext != RESPONSE {
@@ -602,7 +582,7 @@ fn run(c: &Combination) -> Result<Ran, String> {
         if d[rq::STATE] != rq::RELEASED {
             break;
         }
-        let buffer = Address::new_from_array(d[rq::BUFFER..rq::BUFFER + 32].try_into().unwrap());
+        let buffer: Address = d[rq::BUFFER..rq::BUFFER + 32].try_into().unwrap();
         let open = w.ix.open(payer.pubkey(), req, buffer, pqtlsn_sol_client::open_budget(usize::from(d[rq::N_QUERIES])));
         w.send("open", &[open], &payer, &[])?;
     }
@@ -613,7 +593,7 @@ fn run(c: &Combination) -> Result<Ran, String> {
         format!("no answer: state {} code {}", d[rq::STATE], u32::from_le_bytes(d[rq::RESULT_CODE..rq::RESULT_CODE + 4].try_into().unwrap()))
     })?;
     let asked = Request::read(&d).ok_or("the account's policy does not read back")?;
-    if asked != r || a.seat != w.seat.to_bytes() || a.requester != w.requester.pubkey().to_bytes() || a.engine != s.engine as u8 {
+    if asked != r || a.seat != w.seat || a.requester != w.requester.pubkey() || a.engine != s.engine as u8 {
         return Err(format!("the answer is not to the request asked: {asked:?}, engine {}", a.engine));
     }
     if a.value != PRICE || a.kind != TYPE_NUMBER {
@@ -697,11 +677,11 @@ fn refuse(chain: &Arc<Chain>, c: &Combination, rule: Refusal) -> Result<&'static
                 let req = w.create(&r, [0x5a; 32])?;
                 let p = w.submitter(&r, req)?;
                 w.sent.clear();
-                (req, w.seat_owner.pubkey().to_bytes(), p)
+                (req, w.seat_owner.pubkey(), p)
             };
             let mut cfg = Config::new(group_of(c.session.group), CipherSuite::ChaCha20Poly1305Sha256, SessionMode::TwoParty);
             apply(&mut cfg, &c.session);
-            cfg.context = session_context(&chain.cluster(), &req.to_bytes(), &submitter.pubkey().to_bytes());
+            cfg.context = session_context(&chain.cluster(), &req, &submitter.pubkey());
             let seat = pqtlsn_sol_seat::chain::ChainSeat {
                 kind: c.deployment.seat,
                 view: chain.clone(),
@@ -715,7 +695,7 @@ fn refuse(chain: &Arc<Chain>, c: &Combination, rule: Refusal) -> Result<&'static
             };
             let sid = [0x51; 32];
             let seed: [u8; 32] = submitter.to_bytes()[..32].try_into().expect("a keypair's seed");
-            let proof = pqtlsn_sol_wire::context::Admission { request: req.to_bytes(), submitter_sig: submitter_proof(&seed, &sid) }.to_bytes();
+            let proof = pqtlsn_sol_wire::context::Admission { request: req, submitter_sig: submitter_proof(&seed, &sid) }.to_bytes();
             let link = seat_link().public_key();
             let admitted = pqtlsn_mpc::release::DeferredSeat::admit(
                 &seat,
@@ -784,14 +764,24 @@ fn backstop(chain: &Arc<Chain>, c: &Combination) -> Result<Option<&'static str>,
     let p = w.submitter(&r, req)?;
     let d = w.data(&req);
     let at = |o: usize| -> [u8; 32] { d[o..o + 32].try_into().unwrap() };
-    core.context = session_context(&cluster, &req.to_bytes(), &p.pubkey().to_bytes());
+    core.context = session_context(&cluster, &req, &p.pubkey());
     core.server_id = at(rq::SERVER_ID);
     core.template = at(rq::TEMPLATE);
     core.time_unix = w.svm.get_sysvar::<solana_clock::Clock>().unix_timestamp as u64;
     let st = statement(core).to_bytes();
     let rent = w.svm.minimum_balance_for_rent_exemption(rq::BUFFER_HEAD + 64);
-    let mut ixs = w.ix.create_buffer(p.pubkey(), req, 64, rent);
-    ixs.push(w.ix.commit(p.pubkey(), req, w.seat, &st, 64));
+    let c = Commitment {
+        program: w.program,
+        submitter: p.pubkey(),
+        request: req,
+        seat: w.seat,
+        statement: &st,
+        records: &[0; 64],
+        pad: [0; 32],
+        salt: [0; 32],
+    };
+    let mut ixs = c.create_buffer(rent).to_vec();
+    ixs.push(c.commit());
     let sent = w.send("commit", &ixs, &p, &[]);
     let d = w.data(&req);
     let untouched = d[rq::STATE] == rq::CLAIMED && d[rq::BUFFER_LEN..rq::BUFFER_LEN + 4] == [0; 4];
@@ -1072,7 +1062,7 @@ fn the_fixtures_are_well_formed() {
     for r in Request::all() {
         let f = fixture(&r);
         let template = pqtlsn_tls::request::redact(&f.text, &f.private);
-        let checked = pqtlsn_tls::request::check_request(&template, &f.private, common::HOST).unwrap_or_else(|e| panic!("{r:?}: {e}"));
+        let checked = pqtlsn_tls::request::check_request(&template, &f.private, support::HOST).unwrap_or_else(|e| panic!("{r:?}: {e}"));
         let split = match r.shape {
             policy::Shape::Joint => continue,
             policy::Shape::ProverTail => pqtlsn_mpc::keyupdate::RequestSplit::ProverTail { ask_server: false },

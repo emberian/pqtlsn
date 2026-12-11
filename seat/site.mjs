@@ -62,7 +62,7 @@ for (const n of EXPLORER) explorer[`sol/explorer/${n}`] = n === "index.html" ? a
 // /sol/explorer/ with its query and #/route, for the links already out.
 explorer["explorer/index.html"] = await fill(join(here, "moved.html"), {});
 explorer["explorer/moved.js"] = await readFile(join(here, "moved.js"));
-// The page `pqtlsn bridge` links to (sol/prove/): it drives the native prover on the visitor's
+// The page `pqtlsn-sol prover bridge` links to (sol/prove/): it drives the native prover on the visitor's
 // machine. Its script is pinned by subresource integrity, as the seat page's is.
 const proveJs = await readFile(join(here, "prove", "prove.js"));
 explorer["sol/prove/prove.js"] = proveJs;

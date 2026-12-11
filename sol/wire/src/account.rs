@@ -285,6 +285,23 @@ pub mod request {
     /// [`MODE_POOL`] the prover's bond ([`bond`]) to the requester.
     pub const FAULTED: u8 = 8;
 
+    /// A state's name as the clients print it (`"?"` for a byte no state has).
+    #[must_use]
+    pub const fn state_name(state: u8) -> &'static str {
+        match state {
+            OPEN => "OPEN",
+            CLAIMED => "CLAIMED",
+            COMMITTED => "COMMITTED",
+            RELEASED => "RELEASED",
+            FULFILLED => "FULFILLED",
+            UNANSWERED => "UNANSWERED",
+            NO_ANSWER => "NO_ANSWER",
+            EXPIRED => "EXPIRED",
+            FAULTED => "FAULTED",
+            _ => "?",
+        }
+    }
+
     pub const EXPIRED_UNCOMMITTED: u32 = 1;
     pub const EXPIRED_SEAT_SILENT: u32 = 2;
     // 3 retired (a released request not streamed in time: anyone opens the sealed buffer).

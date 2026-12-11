@@ -28,10 +28,6 @@ serde_json = "1.0.145"
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 pqtlsn-host = { path = "../../crates/pqtlsn-host" }
 
-# The session directory's ownership check (`sol`): this process's uid, without unsafe code.
-[target.'cfg(unix)'.dependencies]
-rustix = { version = "1.1", default-features = false, features = ["std", "process"] }
-
 [dev-dependencies]
 # The offline TLS server and the runners every session test notarizes against.
 pqtlsn-test-support = { path = "../../crates/pqtlsn-test-support" }

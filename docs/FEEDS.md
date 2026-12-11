@@ -32,11 +32,13 @@ crate knows. When the base's request magic changes, a feeds program built before
 new build is deployed beside it.
 
 **No admin, deployed immutable.** The program has no admin, no configuration account and no instruction that changes
-anything but the accounts it describes. Three things are fixed at build, as the base fixes its mint:
-- `PQTLSN_FEEDS_BASE_PROGRAM`: the sol-pqtlsn program whose accounts it reads (an SBF build without it fails);
-- `PQTLSN_FEEDS_GENESIS`: the cluster's genesis hash, which the signed-value message (§1.5) carries (the program has no other source
-  for it);
+anything but the accounts it describes. Two things are fixed at build, as the base fixes its mint:
+- `SOL_PQTLSN_BASE_PROGRAM`: the sol-pqtlsn program whose accounts it reads (`pqtlsn_sol_wire::deployment::BASE_PROGRAM`,
+  the one setting every program built on sol-pqtlsn shares; by default the cluster table's program id);
 - `SOL_PQTLSN_DREGG_MINT`: the mint, as the base's build sets it (mainnet DREGG by default).
+
+The cluster is not fixed at build: the genesis hash the signed-value message (§1.5) carries is the one the seats behind
+its Latests declared at `CreateSeat` (§2.8), whose addresses commit to it.
 
 It is deployed final (`solana program deploy --final`). A reader pinning the program id pins its code.
 
@@ -82,7 +84,7 @@ payer (or creator, funder), never to the signer.
 
 **Errors** (`pqtlsn_feeds_read::ix::err`, as `Custom(n)`): 1 `NotOwner`, 2 `BadMagic`, 3 `BadAddress`, 4 `BadData`,
 5 `NotNewer`, 6 `NotListed`, 7 `NotPinned`, 8 `TooEarly`, 9 `WrongState`, 10 `InUse`, 11 `NotSigner`, 12 `LeafUsed`,
-13 `Signature`, 14 `Key`, and `100 + n` for `NotReading(Rn)`, check `n` of §0.1.
+13 `Signature`, 14 `Key`, 15 `Genesis`, and `100 + n` for `NotReading(Rn)`, check `n` of §0.1.
 
 ### 0.1 The reading rule: when a base request counts as a reading of a topic
 
@@ -172,8 +174,8 @@ Its length is `HEAD (612) + template_len`. The template's bytes are required, so
 A topic is pinned by name. Which server keys count is the reader's (or the Tally's) pin, not the topic's, so one topic
 survives a key rotation.
 
-`pqtlsn-sol feeds create-topic --url URL` takes the template from `pqtlsn template --url URL`: the bytes `pqtlsn prove`
-sends for that URL, so a keeper's readings match the topic.
+`pqtlsn-sol feeds topic create URL --pointer P` takes the template from the URL as `pqtlsn template URL` prints
+it: the bytes `pqtlsn-sol ask` sends for that URL, so a keeper's readings match the topic.
 
 ### 1.2 Latest: the newest reading of a topic from one seat, with its key history
 
@@ -332,7 +334,7 @@ A key's authentication path is its six siblings, bottom-up (`k::tree`, `k::root_
 
 The source serves at that path a JSON string of 64 lowercase hex characters: its root. The name must be one the source
 alone controls. A path on shared hosting binds nothing, and the reader judges this; the program cannot.
-`pqtlsn-sol feeds create-topic --key-topic --url https://HOST/.well-known/pqtlsn-key` makes one.
+`pqtlsn-sol feeds topic create-key HOST` makes one.
 
 **SourceKey.** The PDA is `["skey", key_topic, root]`. It keeps the leaves the root's 64 keys used on-chain. The length
 is 8,320.
@@ -377,18 +379,20 @@ What the source signs, with one leaf of one of its keys, is (`k::message`)
 Keccak("pqtlsn-feeds/k/v2" ‖ genesis (32) ‖ feeds_program (32) ‖ key_topic (32) ‖ label (32) ‖ timestamp i64 ‖ len u8 ‖ value (len))
 ```
 
-Genesis and program are inside, so a signature made for one cluster or deployment is worthless on another.
+Genesis and program are inside, so a signature made for one cluster or deployment is worthless on another. The genesis
+`PostSigned` checks it under is the one the vouching seats declared (§2.8): a seat already vouches for the root, so a
+seat that declared another cluster's genesis is inside any coalition that could forge the root anyway.
 
 **A source, with `pqtlsn-sol feeds`:**
-- `source-key --seed-file F` derives the 64 keys from a 32-byte secret (`F`, hex; key `i` from
+- `feeds signed key --seed F` (`--new` makes the seed first) derives the 64 keys from a 32-byte secret (`F`, hex; key `i` from
   `Keccak("pqtlsn-feeds/k/sk" ‖ secret ‖ i)` and the public seed `Keccak("pqtlsn-feeds/k/pk-seed" ‖ secret ‖ i)[..20]`),
   keeps their public keys in `F.keys`, and prints the root and the document to serve (29 s the first time on an M-series
   Mac, then instant);
-- `post-signed --seed-file F --journal J --key-topic T --seat A,B --label TEXT --value V` takes the next leaf from the
-  journal, writes the journal before it signs (a crash never signs twice with one leaf), and posts. It needs a cluster
+- `feeds signed post T --seed F --seat A --seat B --label TEXT --value V` takes the next leaf from the journal
+  beside the seed, writes the journal before it signs (a crash never signs twice with one leaf), and posts. It needs a cluster
   that takes v1 transactions;
-- `read-signed --rpc URL --key-topic T --seat A,B --label TEXT --k N --spki KEY` is the reader's `signed` through
-  the fetcher.
+- `feeds signed read T --seat A --seat B --label TEXT --k N --spki KEY` is the reader's `signed` through the
+  fetcher, over the profile's endpoints.
 
 ## 2. Instructions of `pqtlsn-feeds`
 
@@ -583,7 +587,8 @@ require `k = q`.
 
 ### 2.8 Tag 14, `PostSigned`
 
-Accounts: `[payer s w, key_topic w, source_key w, signed w, system, latest × m]`, with `m` from 1 to 8.
+Accounts: `[payer s w, key_topic w, source_key w, signed w, system, (latest, seat) × m]`, with `m` from 1 to 8: each
+Latest followed by the seat account it names.
 
 Data: `label (32), timestamp i64, len u8, value (len), key_index u8, pubkey (40), path (6 × 32), signature
 (jorts::SIG_LEN = 868)`: 1,142 bytes and the value. It needs a v1 transaction (up to 4,096 bytes); with eight Latests
@@ -595,8 +600,10 @@ Checks:
    - is a Latest of `key_topic` at its PDA;
    - its `kind` is a JSON string, and its value is 64 lowercase hex characters decoding to exactly `root`;
    - `now − latest.date_unix ≤ key_topic.max_skew_s`;
-   - all have distinct `seat`, and all have the same `spki_sha256`.
-   Any failure here is `Key`.
+   - all have distinct `seat`, and all have the same `spki_sha256`;
+   any failure so far is `Key`. Each Latest's seat account is at its `seat` (`BadAddress`) and is a live seat of the base
+   program (`NotReading(R7)`: a seat closed since it vouched declares nothing), and all of them declared the same
+   genesis (`Genesis`), which is the message's.
 3. `timestamp ≤ now + FUTURE_S` and `now − timestamp ≤ key_topic.max_skew_s` (`TooEarly`).
 4. The Jorts Everyday80 signature verifies over the message of §1.5 under `pubkey` (`Signature`). Bit
    `key_index × 1,024 + leaf` is clear in `source_key.leaves`, else `LeafUsed`.
@@ -686,30 +693,29 @@ brings its own reading.
 
 ### 3.1 The keeper `pqtlsn-sol feeds keep`
 
-One process refreshes one seat's Latest of one topic, `--rounds` times, `--gap-s` apart. Per round:
+One process refreshes one seat's Latest of one topic, `--rounds` times, `--every-s` apart. Per round:
 1. it creates a request in mode A (the keeper is its own prover) from the Topic account itself: its name, template
-   digest and query, the server key `--spki`, the seat, `--seat-fee`. The reading then matches the topic byte for byte;
-2. it runs `pqtlsn prove --request R --url URL --seat-tcp ... --no-settle`, the URL being `https://NAME` and the
-   template's request target;
-3. if the request is FULFILLED, it `Record`s it with `--sponsorship` (each sponsorship's bounty to `--token`, the
-   keeper's own DREGG account: the keeper is the request's requester);
-4. it settles and closes through `pqtlsn-sol` (the seat fee to the seat's owner, the rent back).
+   digest and query, the server key `--spki`, the seat. The reading then matches the topic byte for byte;
+2. it answers it as `ask` does, the URL being `https://NAME` and the template's request target;
+3. if the request is FULFILLED, it `Record`s it with `--sponsorship` (each sponsorship's bounty to the keeper's own
+   DREGG account, the profile's: the keeper is the request's requester);
+4. it settles and closes the request (the seat fee to the seat's owner, the rent back).
 
-It prints one JSON line per round: the request, the state, the value and its date, whether it was recorded, the bounty
-paid, the Latest after it, the transactions and their compute units.
+It prints one line per round (with `--json`, one object for the run): the request, the state, the value and its date,
+whether it was recorded, the bounty paid, the Latest after it, the transactions and their compute units.
 
 With `--tally ADDR` it also `Attest`s each FULFILLED reading to that Tally before the request is closed.
 
-**As run** on a local validator (Agave 4.0.2, 2026-12-10): the base program and `pqtlsn-feeds`, deployed `--final`
+**As run** on a local validator (Agave 4.0.2, 2026-12-10, with the commands of that date): the base program and `pqtlsn-feeds`, deployed `--final`
 (authority none); two seat daemons (seats A and B); api.kraken.com under its key of the day.
 - The topic `https://api.kraken.com/0/public/Time`, `/result/unixtime`, `max_skew_s` 600, created with
-  `pqtlsn-sol feeds create-topic` (8,478 CU). A sponsorship of both seats: 0.1 DREGG a second, cap 50 DREGG,
+  `pqtlsn-sol feeds topic create` (8,478 CU). A sponsorship of both seats: 0.1 DREGG a second, cap 50 DREGG,
   1,000 DREGG in the vault (16,439 CU).
 - Three keeper rounds (one with seat A, two with seat B), each FULFILLED and recorded: the session 6.1 to 6.8 s, 8.5 to
   9.2 s in all, 10 transactions and 257k to 260k CU a round (the base's `Open` is 180k of it); `Record` with one
   sponsorship 11,100 CU. Bounties 1.7, 3.4 and 2.9 DREGG: 17, 34 and 29 seconds of accrual, paid in full (fresh).
-- A reader, `pqtlsn-sol feeds read --rpc http://127.0.0.1:28899,http://localhost:28899 --topic T --seat A,B --k 2
-  --spki KEY --median 0`, returned the median of the two seats' readings with the older date. `agree` on the same
+- A reader, `pqtlsn-sol feeds read --topic T --seat A --seat B --k 2 --spki KEY --median 0` over a profile naming
+  the validator twice (`rpc = ["http://127.0.0.1:28899", "http://localhost:28899"]`), returned the median of the two seats' readings with the older date. `agree` on the same
   accounts refused `TooFew` (the value moves); an unpinned key gave `TooFew`. The two URLs name one validator.
 - A Tally of seats A and B, k = q = 2, the server's key pinned, on `https://api.kraken.com/0/public/Assets?asset=XBT`,
   `/result/XXBT/decimals` (4,252 CU to create): the two seats' readings of `10`, attested (2,505 and 2,512 CU), made it
@@ -830,7 +836,7 @@ published; `median` is for numbers that move.
   disagree on an account written in between: it retries (three attempts by default), then refuses.
 - It returns `Fetched { owner, address, data }`, whose `account()` is the reader's `Account`.
 
-`pqtlsn-sol feeds read --rpc URL ...` is a reader built on it.
+`pqtlsn-sol feeds read` is a reader built on it.
 
 ## 5. The escrow
 
@@ -838,8 +844,8 @@ Specified here first and built as `sol/escrow`: [`ESCROW.md`](ESCROW.md).
 
 ## 6. Tests
 
-The program is built for LiteSVM against the base id `[0x9d; 32]` and genesis `[7; 32]` (the header of
-`sol/client/tests/feeds.rs` has the command; the `.so` goes to `sol/target/deploy/litesvm`). The base's request and
+The program is built for LiteSVM against the base id `[0x9d; 32]` (the header of `sol/client/tests/feeds.rs` has the
+command; the `.so` goes to `sol/target/deploy/litesvm`); its seats declare the genesis `[7; 32]`. The base's request and
 seat accounts are written byte for byte as `pqtlsn_sol_wire::account` lays them out, owned by the base id. `e2e.rs`
 records a request the base program itself fulfilled.
 

@@ -1,0 +1,407 @@
+//! `pqtlsn-sol consumer`: the example consumer program (`sol/consumer`): a program that asks
+//! sol-pqtlsn for a price by CPI under terms its upgrade authority fixed once, and takes the answer
+//! of a seat it trusts (`use`) or of any seat attested under its policy (`use-attested`).
+
+use crate::ctx::{App, Ctx, Global};
+use crate::out::{b58, dregg, iso_date, parse_dregg, Out};
+use crate::profile::Res;
+use crate::question::{QueryArgs, RequestArgs};
+use crate::{r, rs, w, ws, SYSTEM, TOKEN_2022};
+use pqtlsn_crypto::hex;
+use pqtlsn_sol_consumer::attested_policy as P;
+use pqtlsn_sol_consumer::layout as L;
+use pqtlsn_sol_seat::soltx::{Address, Instruction};
+use pqtlsn_sol_wire::account::request as rq;
+
+#[derive(clap::Subcommand)]
+pub enum Cmd {
+    /// Fix the consumer's terms, as its program's upgrade authority (your keypair): the question,
+    /// the fees, the seat it trusts; you become its admin.
+    Init(InitArgs),
+    /// As its admin: the consumer asks its question by CPI (request `(consumer, NONCE)`), paying
+    /// the fees from its own DREGG account.
+    Ask(AskArgs),
+    /// Anyone: the consumer takes the answer of request `(consumer, NONCE)` from the seat it trusts.
+    Use(NonceArg),
+    /// As its admin: close the settled request `(consumer, NONCE)` by CPI.
+    Close(NonceArg),
+    /// As the upgrade authority, after `init --any-seat`: the policy under which an attested seat's
+    /// answer is taken (Intel TDX).
+    InitAttested(Policy),
+    /// As the upgrade authority: replace the whole attested policy (every option given again).
+    SetAttested(Policy),
+    /// Anyone: the consumer takes the answer of request `(consumer, NONCE)` if its seat is
+    /// attested under the policy.
+    UseAttested(NonceArg),
+}
+
+#[derive(clap::Args)]
+pub struct InitArgs {
+    /// The URL whose response answers the question (`https://`).
+    pub url: String,
+    #[command(flatten)]
+    pub request: RequestArgs,
+    #[command(flatten)]
+    pub query: QueryArgs,
+    /// The seat it trusts (name or address).
+    #[arg(long, required_unless_present = "any_seat", conflicts_with = "any_seat")]
+    pub seat: Option<String>,
+    /// Any seat (an answer is then taken only through `use-attested`).
+    #[arg(long)]
+    pub any_seat: bool,
+    /// The server key's SHA-256 of its SubjectPublicKeyInfo (hex). Default: the key it presents now.
+    #[arg(long)]
+    pub spki: Option<String>,
+    /// The prover fee of each request, DREGG.
+    #[arg(long, value_parser = parse_dregg, default_value = "2000")]
+    pub prover_fee: u64,
+    /// The seat fee of each request, DREGG.
+    #[arg(long, value_parser = parse_dregg, default_value = "300")]
+    pub seat_fee: u64,
+    /// Slots from a request's creation to its deadline.
+    #[arg(long, default_value_t = 3_000)]
+    pub deadline_slots: u64,
+    /// Slots a prover's claim holds.
+    #[arg(long, default_value_t = 300)]
+    pub claim_window: u64,
+    /// An answer's `Date` at most this many seconds old when used.
+    #[arg(long, default_value_t = 600)]
+    pub max_age_s: u32,
+}
+
+#[derive(clap::Args)]
+pub struct AskArgs {
+    /// The request's nonce under the consumer.
+    #[arg(long)]
+    pub nonce: u64,
+    /// The seat to ask (a consumer of `--any-seat` needs one; else its own).
+    #[arg(long)]
+    pub seat: Option<String>,
+}
+
+#[derive(clap::Args)]
+pub struct NonceArg {
+    /// The request's nonce under the consumer.
+    #[arg(long)]
+    pub nonce: u64,
+}
+
+#[derive(clap::ValueEnum, Clone, Copy, Debug)]
+pub enum Root {
+    /// Intel's SGX/TDX root.
+    Intel,
+    /// The test PKI's root (local tests only).
+    Test,
+}
+
+/// The attested policy (`sol/consumer/src/attested.rs`, `AttestWant`). It has no age: an answer is
+/// judged by what its seat was when it released.
+#[derive(clap::Args)]
+pub struct Policy {
+    #[arg(long, value_enum)]
+    pub root: Root,
+    /// An accepted measurement (hex, 32 bytes; repeat, 1 to 4).
+    #[arg(long = "measurement", required = true)]
+    pub measurements: Vec<String>,
+    /// The oldest TCB date accepted (Unix seconds).
+    #[arg(long, default_value_t = 0)]
+    pub min_tcb_date: i64,
+    /// Require Intel's UpToDate (otherwise SWHardeningNeeded passes too).
+    #[arg(long)]
+    pub up_to_date_only: bool,
+    /// The lowest tcbEvaluationDataNumber accepted (0: any).
+    #[arg(long, default_value_t = 0)]
+    pub min_tcb_eval: u32,
+    /// An advisory refused on the platform's TCB levels (`1312` for INTEL-SA-01312; repeat).
+    #[arg(long = "refuse-advisory")]
+    pub refuse_advisories: Vec<u16>,
+    /// A platform family accepted (FMSPC, hex 6 bytes; repeat, at most 2).
+    #[arg(long = "fmspc")]
+    pub fmspcs: Vec<String>,
+    /// A machine accepted (SHA-256 of its PPID, hex; repeat, at most 2).
+    #[arg(long = "ppid-hash")]
+    pub ppid_hashes: Vec<String>,
+    /// An owner accepted (MROWNER, hex 48 bytes; repeat, at most 2).
+    #[arg(long = "mrowner")]
+    pub mrowners: Vec<String>,
+    /// Seats attested by ECDSA P-256 and registered after this Unix time are refused.
+    #[arg(long)]
+    pub classical_until: Option<i64>,
+}
+
+pub fn run(g: &Global, c: Cmd, out: &mut Out) -> Res<()> {
+    let ctx = Ctx::load(g)?;
+    let k = Consumer::new(&ctx)?;
+    match c {
+        Cmd::Init(a) => k.init(&a, out),
+        Cmd::Ask(a) => k.ask(&a, out),
+        Cmd::Use(a) => k.use_(a.nonce, None, out),
+        Cmd::Close(a) => k.close(a.nonce, out),
+        Cmd::InitAttested(p) => k.policy(&p, false, out),
+        Cmd::SetAttested(p) => k.policy(&p, true, out),
+        Cmd::UseAttested(a) => {
+            let req = k.ix.pdas.request(&k.account, a.nonce);
+            let d = crate::finish::request(&ctx, &req)?;
+            let seat: Address = d[rq::SEAT..rq::SEAT + 32].try_into().expect("32");
+            k.use_(a.nonce, Some(seat), out)
+        }
+    }
+}
+
+struct Consumer<'a> {
+    ctx: &'a Ctx,
+    program: Address,
+    /// The consumer account `["consumer"]`.
+    account: Address,
+    ix: crate::Ix,
+}
+
+impl<'a> Consumer<'a> {
+    fn new(ctx: &'a Ctx) -> Res<Self> {
+        let program = ctx.program(App::Consumer)?;
+        Ok(Self { ctx, program, account: crate::pda(&[L::SEED], &program), ix: ctx.ix()? })
+    }
+
+    fn send(&self, what: &str, ixs: &[Instruction], out: &mut Out) -> Res<()> {
+        let kp = self.ctx.keypair()?;
+        let l = self.ctx.chain.send(what, ixs, &[&kp])?;
+        out.note(l.line());
+        out.push("transactions", l.json());
+        Ok(())
+    }
+
+    fn data(&self) -> Res<Vec<u8>> {
+        let d = self.ctx.chain.owned("consumer", &self.account, &self.program)?;
+        if d.len() != L::LEN || d[..8] != L::MAGIC {
+            return Err(format!("{} is an account of the consumer program, not its consumer", b58(&self.account)));
+        }
+        Ok(d)
+    }
+
+    fn init(&self, a: &InitArgs, out: &mut Out) -> Res<()> {
+        let me = self.ctx.keypair()?.address();
+        let name = crate::question::host_of(&a.url)?;
+        let tpl = a.request.template(&a.url)?;
+        let seat = match &a.seat {
+            Some(s) => self.ctx.seat(s)?.0,
+            None => [0; 32],
+        };
+        let spki = match &a.spki {
+            Some(h) => pqtlsn_crypto::parse_hex_array::<32>(h).ok_or(format!("--spki {h}: 32 bytes of hex"))?,
+            None => {
+                let k = crate::answer::server_key(&a.url)?;
+                out.note(format!("pinning the key {name} presents now: spki-sha256 {}", hex(&k)));
+                k
+            }
+        };
+        let mut d = vec![0u8];
+        d.extend(a.max_age_s.to_le_bytes());
+        d.extend(me);
+        for v in [a.prover_fee, a.seat_fee, a.deadline_slots, a.claim_window] {
+            d.extend(v.to_le_bytes());
+        }
+        d.extend(seat);
+        d.extend(spki);
+        d.push(u8::try_from(name.len()).map_err(|_| "the URL's host: at most 255 bytes")?);
+        d.extend(name.as_bytes());
+        d.extend(
+            u16::try_from(tpl.len())
+                .ok()
+                .filter(|&n| usize::from(n) <= L::MAX_TEMPLATE)
+                .ok_or(format!("the request's template is {} B, over {}", tpl.len(), L::MAX_TEMPLATE))?
+                .to_le_bytes(),
+        );
+        d.extend(&tpl);
+        d.extend(
+            u16::try_from(a.url.len())
+                .ok()
+                .filter(|&n| usize::from(n) <= L::MAX_URL)
+                .ok_or(format!("the URL is over {} B", L::MAX_URL))?
+                .to_le_bytes(),
+        );
+        d.extend(a.url.as_bytes());
+        d.extend(a.query.query()?.encode());
+        let accounts = vec![ws(me), w(self.account), r(SYSTEM), r(crate::program_data(&self.program))];
+        self.send("consumer_init", &[Instruction { program: self.program, accounts, data: d }], out)?;
+        self.print(out)
+    }
+
+    fn ask(&self, a: &AskArgs, out: &mut Out) -> Res<()> {
+        let d = self.data()?;
+        let own: Address = d[L::SEAT..L::SEAT + 32].try_into().expect("32");
+        let seat = match (&a.seat, own == [0; 32]) {
+            (Some(s), _) => self.ctx.seat(s)?.0,
+            (None, false) => own,
+            (None, true) => return Err("the consumer takes any seat: name the one to ask with --seat".into()),
+        };
+        let me = self.ctx.keypair()?.address();
+        let req = self.ix.pdas.request(&self.account, a.nonce);
+        let token = self.ctx.token_from(&self.account)?;
+        let fees = u64::from_le_bytes(d[L::PROVER_FEE..L::PROVER_FEE + 8].try_into().expect("8"))
+            + u64::from_le_bytes(d[L::SEAT_FEE..L::SEAT_FEE + 8].try_into().expect("8"));
+        let mut ixs = Vec::new();
+        if self.ctx.chain.account(&self.ix.builder_token())?.is_none() {
+            ixs.push(self.ix.create_builder_token(me));
+        }
+        let accounts = vec![
+            ws(me),
+            r(self.account),
+            w(req),
+            w(self.ix.pdas.escrow(&req)),
+            r(seat),
+            w(token),
+            r(self.ix.mint),
+            r(TOKEN_2022),
+            r(SYSTEM),
+            r(self.ctx.base()),
+            r(self.ix.builder_token()),
+        ];
+        ixs.push(Instruction { program: self.program, accounts, data: [&[1u8][..], &a.nonce.to_le_bytes()].concat() });
+        self.ctx.confirm(&format!("The consumer escrows {} DREGG from its account {} for request {}?", dregg(fees), b58(&token), b58(&req)))?;
+        self.send("consumer_ask", &ixs, out)?;
+        out.line(format!("request {} of consumer {} nonce {}", b58(&req), b58(&self.account), a.nonce));
+        out.set("request", b58(&req));
+        Ok(())
+    }
+
+    /// `Use` (or with `attested_seat`, `UseAttested` through that seat's attestation).
+    fn use_(&self, nonce: u64, attested_seat: Option<Address>, out: &mut Out) -> Res<()> {
+        let req = self.ix.pdas.request(&self.account, nonce);
+        let (what, accounts, tag) = match attested_seat {
+            None => ("consumer_use", vec![w(self.account), r(req)], 2u8),
+            Some(seat) => {
+                let policy = crate::pda(&[P::SEED], &self.program);
+                let att = crate::attest::attestation_address(&self.ctx.base(), &seat);
+                ("consumer_use_attested", vec![w(self.account), r(req), r(policy), r(att)], 5u8)
+            }
+        };
+        self.send(what, &[Instruction { program: self.program, accounts, data: [&[tag][..], &nonce.to_le_bytes()].concat() }], out)?;
+        self.print(out)
+    }
+
+    fn close(&self, nonce: u64, out: &mut Out) -> Res<()> {
+        let me = self.ctx.keypair()?.address();
+        let req = self.ix.pdas.request(&self.account, nonce);
+        let d = crate::finish::request(self.ctx, &req)?;
+        if d[rq::SETTLED] == 0 {
+            return Err(format!(
+                "request {} is {} and not settled: settle it first (`pqtlsn-sol request settle`)",
+                b58(&req),
+                rq::state_name(d[rq::STATE])
+            ));
+        }
+        let payer: Address = d[rq::PAYER..rq::PAYER + 32].try_into().expect("32");
+        let token = self.ctx.token_from(&self.account)?;
+        let accounts = vec![
+            rs(me),
+            r(self.account),
+            w(req),
+            w(self.ix.pdas.escrow(&req)),
+            w(token),
+            r(self.ix.mint),
+            r(TOKEN_2022),
+            w(payer),
+            r(self.ctx.base()),
+        ];
+        self.send("consumer_close", &[Instruction { program: self.program, accounts, data: vec![3u8] }], out)?;
+        out.line(format!("request {} closed", b58(&req)));
+        Ok(())
+    }
+
+    fn policy(&self, p: &Policy, set: bool, out: &mut Out) -> Res<()> {
+        use pqtlsn_sol_consumer::attested::AttestWant;
+        fn hexes<const N: usize>(what: &str, v: &[String]) -> Res<Vec<[u8; N]>> {
+            v.iter().map(|m| pqtlsn_crypto::parse_hex_array::<N>(m.trim()).ok_or(format!("--{what} {m}: {N} bytes of hex"))).collect()
+        }
+        let me = self.ctx.keypair()?.address();
+        let policy = crate::pda(&[P::SEED], &self.program);
+        let ms: Vec<[u8; 32]> = hexes("measurement", &p.measurements)?;
+        let fmspcs: Vec<[u8; 6]> = hexes("fmspc", &p.fmspcs)?;
+        let ppids: Vec<[u8; 32]> = hexes("ppid-hash", &p.ppid_hashes)?;
+        let mrowners: Vec<[u8; 48]> = hexes("mrowner", &p.mrowners)?;
+        let want = AttestWant {
+            root: match p.root {
+                Root::Intel => pqtlsn_sol_wire::attest::INTEL_ROOT,
+                Root::Test => pqtlsn_sol_wire::attest::TEST_ROOT,
+            },
+            measurements: &ms,
+            min_tcb_date: p.min_tcb_date,
+            up_to_date_only: p.up_to_date_only,
+            min_tcb_eval: p.min_tcb_eval,
+            refused_advisories: &p.refuse_advisories,
+            fmspcs: &fmspcs,
+            ppid_hashes: &ppids,
+            mrowners: &mrowners,
+            classical_until: p.classical_until.unwrap_or(i64::MAX),
+        };
+        let mut body = [0u8; P::INIT_MAX];
+        let n = P::init_data(&want, &mut body).ok_or(format!(
+            "the policy holds 1 to {} measurements, at most {} advisories and at most {} each of FMSPCs, PPID hashes and MROWNERs",
+            P::MAX_MEASUREMENTS,
+            P::MAX_ADVISORIES,
+            P::MAX_PINS
+        ))?;
+        let data = [&[if set { 6u8 } else { 4 }][..], &body[..n]].concat();
+        let mut accounts = vec![ws(me), w(policy), r(SYSTEM), r(crate::program_data(&self.program))];
+        if set {
+            accounts.remove(2);
+        }
+        self.send(
+            if set { "consumer_set_attested" } else { "consumer_init_attested" },
+            &[Instruction { program: self.program, accounts, data }],
+            out,
+        )?;
+        out.line(format!("attested policy {} ({} measurement(s))", b58(&policy), ms.len()));
+        out.set("policy", b58(&policy));
+        Ok(())
+    }
+
+    fn print(&self, out: &mut Out) -> Res<()> {
+        print_consumer(&self.account, &self.data()?, out);
+        Ok(())
+    }
+}
+
+fn u64_at(d: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes(d[at..at + 8].try_into().expect("8"))
+}
+
+fn print_consumer(at: &Address, d: &[u8], out: &mut Out) {
+    let name = String::from_utf8_lossy(&d[L::NAME..L::NAME + usize::from(d[L::NAME_LEN])]).into_owned();
+    let url_len = usize::from(u16::from_le_bytes([d[L::URL_LEN], d[L::URL_LEN + 1]]));
+    let url = String::from_utf8_lossy(&d[L::URL..L::URL + url_len.min(L::MAX_URL)]).into_owned();
+    let query = crate::question::describe_query_bytes(&d[L::QUERY..L::QUERY + L::QUERY_LEN]);
+    let seat: Address = d[L::SEAT..L::SEAT + 32].try_into().expect("32");
+    let (price, date, slot) = (u64_at(d, L::PRICE_MICRO), u64_at(d, L::PRICE_DATE), u64_at(d, L::PRICE_SLOT));
+    out.line(format!("consumer {} of {name}, admin {}", b58(at), b58(&d[L::ADMIN..L::ADMIN + 32].try_into().expect("32"))));
+    out.line(format!("  asks {url}  {query}"));
+    out.line(format!(
+        "  fees prover {} DREGG, seat {} DREGG; seat {}",
+        dregg(u64_at(d, L::PROVER_FEE)),
+        dregg(u64_at(d, L::SEAT_FEE)),
+        if seat == [0; 32] { "any (attested)".to_string() } else { b58(&seat) }
+    ));
+    if slot != 0 {
+        out.line(format!("  price {price} micro, dated {}, slot {slot}", iso_date(date)));
+    }
+    out.set("kind", "consumer");
+    out.set("consumer", b58(at));
+    out.set("server", name);
+    out.set("url", url);
+    out.set("query", query);
+    out.set("seat", if seat == [0; 32] { None } else { Some(b58(&seat)) });
+    out.set("prover_fee", u64_at(d, L::PROVER_FEE));
+    out.set("seat_fee", u64_at(d, L::SEAT_FEE));
+    out.set("price_micro", price);
+    out.set("price_date", date);
+    out.set("price_slot", slot);
+}
+
+/// Print the account at `address` if it is the consumer's (by its magic); false if not.
+pub fn describe(_ctx: &Ctx, address: &Address, data: &[u8], out: &mut Out) -> Res<bool> {
+    if data.len() == L::LEN && data[..8] == L::MAGIC {
+        print_consumer(address, data, out);
+        return Ok(true);
+    }
+    Ok(false)
+}

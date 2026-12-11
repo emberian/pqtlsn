@@ -21,11 +21,11 @@
 <body>
 <h1>sol-pqtlsn: drive your prover</h1>
 <p>A browser cannot be the prover. This page drives the native one on your machine through
-<code>pqtlsn bridge</code>, which prints a link to this page with its loopback address and a fresh token
+<code>pqtlsn-sol prover bridge</code>, which prints a link to this page with its loopback address and a fresh token
 in the fragment (<code>#bridge=127.0.0.1:&lt;port&gt;&amp;token=&lt;hex&gt;</code>; a fragment is never
-sent to any server). The bridge fixes, out of this page's reach, the key that pays, the RPC endpoints, the
-program, the most a request may offer its seat and how many requests it will make. Each job is one
-<code>pqtlsn prove</code> run: it creates a request on-chain naming one seat, runs the session with that
+sent to any server). The bridge fixes, out of this page's reach, its profile (the key that pays, the RPC endpoints, the
+program), the most a request may offer its seat and how many requests it will make. Each job is one
+<code>pqtlsn-sol ask</code> run: it creates a request on-chain naming one seat, runs the session with that
 seat, and settles. See <a href="https://github.com/emberian/pqtlsn/blob/main/docs/RUNNING_A_PROVER.md">docs/RUNNING_A_PROVER.md</a>.</p>
 <p class="warn">A demo on Solana devnet, research code, not audited. The whole HTTP response becomes public
 on-chain when the seat releases: never ask for a response carrying anything you would not publish.</p>

@@ -15,15 +15,16 @@ first; the plain seat is [`RUNNING_A_SEAT.md`](RUNNING_A_SEAT.md).
 
 ## What the seat does when it boots
 
-The image is one file (a UKI: kernel, initrd, command line). It runs `pqtlsn notary-daemon` with the configuration
-baked into its initrd (`seat/image/deployments/<name>/seat.json`), `"identity": {"ephemeral": true}`. Inside the
-trust domain the daemon:
+The image is one file (a UKI: kernel, initrd, command line). It runs `pqtlsn-sol --profiles
+/etc/pqtlsn-sol/profiles.toml seat run attested` with the profile baked into its initrd
+(`seat/image/deployments/<name>/profiles.toml`, whose seat `attested` carries the daemon's `serve` table and the
+image's `attested` table). Inside the trust domain the seat:
 
 1. draws fresh seeds for its ML-DSA-87 link key and its Jorts signing key from the CPU's generator. Nothing is
    written to disk: the Jorts leaf journal is on a tmpfs in guest memory, for this boot only;
 2. takes from the host the four things below ("What the host gives");
 3. reads the chain itself, over TLS to the RPC provider named in its image, under the roots its image pins
-   (`chain.rpc_roots`, DER files in the measured initrd: required, never the general web roots), and checks that
+   (`attested.rpc_roots`, DER files in the measured initrd: required, never the general web roots), and checks that
    the provider serves the cluster whose genesis hash the image pins. It also bounds its clock by the chain's: every
    30 s it reads the Clock sysvar and refuses every session while its own clock is more than 120 s off;
 4. asks the TD for a quote whose `REPORTDATA` binds the program, the genesis, its Jorts key, its link key and the
@@ -64,7 +65,7 @@ Also the host's, as for any VM: the DHCP lease and DNS answers (they choose wher
 is believed), every packet, the schedule, and the clock up to the 120 s the chain bounds it to. The vTPM's PCRs and
 the event log are read only to be printed.
 
-**The RPC key is in no image and no log.** The published image holds `{rpc_key}`; the daemon refuses a configuration
+**The RPC key is in no image and no log.** The published image holds `{rpc_key}`; the seat refuses a profile
 with a key written into an endpoint, and `seat/image/build.sh` runs that check with the binary it puts in the image.
 The console names RPC hosts, never an endpoint's path.
 
@@ -73,7 +74,7 @@ your cloud project's instance metadata, readable by Google and by anyone with re
 key for this seat alone that holds nothing else: all it can do is collect this seat's fees, close or expire this seat,
 and change its endpoint hint. It cannot rotate the seat's key, make the seat's attestation name another TD, or undo
 the attestation of an answer the seat released. With the address alone the keypair stays on your own machine: at first boot the seat
-prints its quote with the `pqtlsn-sol register-attested-seat` command for it, a new quote every 150 s until the
+prints its quote with the `pqtlsn-sol seat attest register` command for it, a new quote every 150 s until the
 attestation shows on chain, and you run that command within 150 s of the quote it names (a quote registers only
 while its slot hash is recent). That is the only time the owner signs: the program takes a renewal from any signer
 when the fresh quote gives what the record already holds (the same measurement, platform, link key, root and
@@ -86,22 +87,21 @@ endpoint), so the seat renews every 12 hours with its fee payer alone.
    Anyone may post them, with nobody's permission, because every byte is Intel-signed and checked on-chain, and a
    held item is replaced only by a strictly newer one. If yours is missing or old:
 
-       pqtlsn-sol tdx-collateral fetch --quote quote.bin --out collateral.json   # from Intel's PCS
-       pqtlsn-sol tdx-collateral post  --collateral collateral.json --keypair payer.json
+       pqtlsn-sol seat attest collateral fetch --quote quote.bin --out collateral.json   # from Intel's PCS
+       pqtlsn-sol seat attest collateral post --collateral collateral.json --keypair payer.json
 
    Most items fit one transaction, verified by the secp256r1 precompile. One that does not (Intel's TCB info for
    the platform of our sample quote was 5,524 B on 2026-12-10, more than a 4,096 B transaction carries) is
    uploaded to a buffer and its signature checked by the program in software, a slice per transaction: for that
    TCB info 14 transactions and about 10.6M CU, at most about 1M CU in one. Posting all six items for that platform
    took 19 transactions. `post` picks the path by size.
-   `tdx-collateral keep` does both on a schedule for a list of FMSPCs. Seat operators should run it; so does our
+   `seat attest collateral keep --fmspc <FMSPC>` (repeated) does both on a schedule for a list of FMSPCs. Seat operators should run it; so does our
    sentry; so may any consumer that cares how fresh the collateral is.
 2. **Boot** the image on the TDX VM (Google Cloud below). Watch the serial console.
 3. **Check** your seat from anywhere:
 
-       pqtlsn seat-attestation show --rpc https://… --program <program> --seat <address>
-       pqtlsn seat-attestation verify --quote quote.bin --collateral collateral.json \
-           --program <program> --genesis <genesis> --pk <jorts key hex> --link-key-hash <hex>
+       pqtlsn-sol seat attest show <address>
+       pqtlsn-sol seat attest verify <address> --quote quote.bin --collateral collateral.json
 
    `show` reads the seat and attestation accounts and says whether the seat is attested now (`attested_seat`, the
    check of whoever chooses a seat to ask); `verify` checks
@@ -204,7 +204,7 @@ Rehearse each on `seat/image/e2e` (QEMU, the test root) before doing it on a clo
 4. Create the instance with the machine type the measurement names and the metadata attribute `pqtlsn-host` holding
    the JSON above. Read the serial console: `chain_view`, `keys`, `host_input` (it shows addresses and whether a key
    was given, never a key), `clock`, `quote`, `event_log`, `seat`, `registered`.
-5. Check from another machine: `pqtlsn seat-attestation show --rpc … --program … --seat …`, and that the
+5. Check from another machine: `pqtlsn-sol seat attest show <the seat>`, and that the
    measurement on the `quote` line is on the published list. If it is not, the cloud's firmware has changed: do "a
    firmware roll" before anything else.
 6. `register_refused` repeats every 20 s with the program's reason until the cause is fixed (collateral missing or
@@ -214,7 +214,7 @@ Rehearse each on `seat/image/e2e` (QEMU, the test root) before doing it on a clo
 
 - **Who.** Anyone: every byte is Intel-signed and checked by the program, and an item is replaced only by a newer
   one. In practice the operator of each seat, for its own platform (its FMSPC), because a seat whose collateral
-  lapses cannot renew and then releases nothing. Run `pqtlsn-sol tdx-collateral keep` on a machine that is **not** the seat (the seat
+  lapses cannot renew and then releases nothing. Run `pqtlsn-sol seat attest collateral keep` on a machine that is **not** the seat (the seat
   has no Intel endpoint pinned and fetches nothing).
 - **How often.** At registration the program wants the TCB info, the QE identity and the PCK CRL issued within the
   last 7 days, and the seat registers every 12 hours, so post at least every few days; daily leaves margin. Intel's
@@ -226,7 +226,7 @@ Rehearse each on `seat/image/e2e` (QEMU, the test root) before doing it on a clo
 - **When it lapses.** The seat's next registration is refused (`register_refused`, with the program's reason); two
   days after its last good registration the attestation lapses: `attested_seat()` no longer returns the seat, so
   whoever chooses a seat passes it by, and the program refuses its releases (a request that waits for one expires
-  with the seat silent and unpaid). From an hour plus twice `chain.timeout_s` before that, the seat admits no
+  with the seat silent and unpaid). From an hour plus twice the seat entry's `chain_timeout_s` before that, the seat admits no
   session, and it admits again once a registration lands: collateral posted, renewal retried every 20 s. The
   answers it released before the lapse stay attested, taken or not.
 - **A renewal never makes the record worse.** The program takes a renewal only from the TD the record names, and
@@ -254,8 +254,8 @@ seat, and possibly the new firmware.
   `gce-tcb-verifier` under `GCE-cc-tcb-root_1.crt`), which shows the MRTD is a firmware Google built, for that RAM
   size. An MRTD with no endorsement is not added.
 - **Consumers add the entry** to their own list (a transaction by each consumer's authority; nobody can do it for
-  them; for the example consumer, `pqtlsn-sol consumer-set-attested` with the old and the new measurement in
-  `--measurements` and every other flag given again: it replaces the whole policy, and a flag left out takes its
+  them; for the example consumer, `pqtlsn-sol consumer set-attested` with the old and the new measurement as
+  `--measurement` (repeated) and every other flag given again: it replaces the whole policy, and a flag left out takes its
   default). Until a consumer has, it does not accept seats on the new firmware: they go unused, never wrongly accepted.
 - **An unplanned restart onto unlisted firmware** therefore takes the public seat out of use for each consumer until
   that consumer adds the entry. Publish the entry the same day; say on the page that the seat is waiting.
@@ -268,13 +268,13 @@ program has no registry and no key that removes a measurement, by design. The le
 - **A consumer** drops the affected measurements from its list, or raises its floor: require `UpToDate`, a later
   least TCB date or evaluation number (once Intel has published the fixed level), the advisory's number refused.
   It is one transaction by the consumer's authority (for the example consumer, `pqtlsn-sol
-  consumer-set-attested` with `--measurements`, `--up-to-date-only`, `--min-tcb-date`, `--min-tcb-eval`,
-  `--refuse-advisories`; the whole policy is replaced, so give every flag again). The list and the floors judge the
+  consumer set-attested` with `--measurement`, `--up-to-date-only`, `--min-tcb-date`, `--min-tcb-eval`,
+  `--refuse-advisory`; the whole policy is replaced, so give every flag again). The list and the floors judge the
   answers a seat already released as well as new ones: they are the only thing that refuses a past answer. A
   consumer that cannot move quickly should not accept seats by measurement alone.
 - **We** mark the entries `withdrawn` in `seat/image/RELEASES.json` with the date and the reason, publish a
   security advisory on the repository, and put the same sentence at the top of the page (`sol/prove/`). Those three
-  places are where a consumer looks. We expire our own seat (`pqtlsn-sol expire-seat`), which stops it from
+  places are where a consumer looks. We expire our own seat (`pqtlsn-sol seat expire`), which stops it from
   releasing anything more; other operators' seats under the same measurement are theirs to stop. Expiring a seat
   does not un-accept the answers it already released: an answer is attested by its release, and afterwards only
   a consumer's own list and floors refuse it.
@@ -286,7 +286,7 @@ program has no registry and no key that removes a measurement, by design. The le
 ### Retiring a seat
 
 Stop the instance: its keys are gone with its memory, and nothing can sign as that seat again. Then, with the owner
-key, `pqtlsn-sol expire-seat` (if it should end before its expiry slot) and `pqtlsn-sol close-seat`. Retiring a
+key, `pqtlsn-sol seat expire <seat>` (if it should end before its expiry slot) and `pqtlsn-sol seat close <seat>`. Retiring a
 seat does not touch the answers it gave: a consumer that accepts by measurement reads the request and the seat's
 attestation account, which stays, and takes them as before. Closing returns
 the seat account's rent above a 40-byte tombstone. What stays for good: the tombstone, the key record (it is what
@@ -332,7 +332,7 @@ the seat account's above a tombstone ("Retiring a seat"); each release and settl
 
 **Earnings.** The seat fee of each request it releases (but a NO_ANSWER of a request without the response check,
 whose seat fee goes back to the requester; DESIGN.md §4), paid at `Settle` to the owner's DREGG account (DESIGN.md
-§4, "Outcomes and fees"; you set the least fee you work for, `chain.min_seat_fee`). How many requests a seat gets depends on how many
+§4, "Outcomes and fees"; you set the least fee you work for, the seat entry's `min_fee`). How many requests a seat gets depends on how many
 consumers accept it, which nothing yet measures. On devnet the token is a test token and earns nothing.
 
 ## What is checked, and what is not
@@ -443,7 +443,7 @@ consumer names the root it accepts (`attested_answer(..., &INTEL_ROOT)`), so its
 
 A seat image built from this tree booted on Google Cloud TDX VMs, took real Intel-signed quotes through configfs-tsm
 over its own keys, and printed its event log. The image: `seat/image/build.sh` (release variant) with
-`rootfs/etc/pqtlsn-seat.json` set to devnet (program `6XuB9Bsd…d55u`, genesis `EtWTRABZ…rZBG`, endpoints
+`rootfs/etc/pqtlsn-seat.json` (the configuration file of the time) set to devnet (program `6XuB9Bsd…d55u`, genesis `EtWTRABZ…rZBG`, endpoints
 `api.devnet.solana.com` and `api.devnet.sonic.game`), `seat.efi` `d6a920bf20162fff4001e89b0f85cdc793bfc1577195451e2dff64d98d818344`
 (its `measure.json` is in `seat/image/gcp-2026-12-10/`). It was a test of the platform, not a release: the
 release's image differs (its configuration and daemon), so its list is computed with `eventlog.py predict` from the
@@ -465,12 +465,13 @@ events go to the vTPM and not to RTMR2). A reset reported the same registers wit
 same RTMR0 in different zones and regions; another shape or another firmware build gave another.
 
 What was checked with those quotes:
-- **Off-chain**, under Intel's real root (`pqtlsn seat-attestation verify`, collateral from Intel's PCS by
-  `pqtlsn-sol tdx-collateral fetch`): the quote, the PCK chain, the QE, the TCB level (`UpToDate`, FMSPC
+- **Off-chain**, under Intel's real root (`pqtlsn seat-attestation verify` as the CLI was then, now `pqtlsn-sol
+  seat attest verify`; collateral from Intel's PCS by `seat attest collateral fetch`): the quote, the PCK chain, the QE, the TCB level (`UpToDate`, FMSPC
   `00806f050000`, TCB date 2025-08-13, evaluation 20) and the binding of the seat's keys.
 - **On-chain**, on a local validator (Agave 4.5) running the production build (Intel's root only) at the devnet
   program id, with the seat account created for devnet's genesis (the program takes the genesis from the seat, so a
-  devnet-bound quote checks there): `pqtlsn-sol register-attested-seat --create --collateral` first posted Intel's
+  devnet-bound quote checks there): the outside registration (now `pqtlsn-sol seat attest register --create
+--post-collateral`) first posted Intel's
   collateral fetched from PCS that hour (both CAs, both CRLs, the QE identity, and the 7,798-byte TCB info through
   the buffer: 3 writes and 12 verifying transactions, 10.66M CU), then registered in one 3,579-byte transaction at
   59,865 CU. The attestation account holds status `UpToDate`, FMSPC `00806f050000`, TCB date 2025-08-13, Intel's

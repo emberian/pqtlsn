@@ -140,12 +140,12 @@ async function renderAttestation(address, acc, slot) {
   // Each check's verdict (true, false, or null: nothing to compare), shown below and summed up in
   // the badge: the badge is green only when the page is.
   // The known sentry is the sentry program's account at ["sentry", admin]: only that program could
-  // write it, at its admin's Init, which fixed the sol-pqtlsn program it reads for good. The
-  // attestation's own sentry program (its creator's choice) must be that program too, or its
-  // seat readings are another program's.
+  // write it, at its admin's Init. The sol-pqtlsn program a sentry reads is the one its sentry
+  // program was built for (SOL_PQTLSN_BASE_PROGRAM), so this site's sentry program reads this
+  // site's. The attestation's own sentry program (its creator's choice) must be that program too,
+  // or its seat readings are another program's.
   const sentryD = owned(sentryAcc, C.programs.sentry, S.sentry.sentry, { min: true });
-  const sentryBase = sentryD ? b58encode(decode(S.sentry.sentry, sentryD).SOL_PROGRAM) : null;
-  const sentryOk = knownSentry ? a.sentry === knownSentry && a.sentryProgram === C.programs.sentry && sentryBase === C.programs.sol : null;
+  const sentryOk = knownSentry ? a.sentry === knownSentry && a.sentryProgram === C.programs.sentry : null;
   const authorityOk = a.authoritySigned && pd ? pd.authority === a.authority : null;
   const deployOk = pd ? pd.slot === a.deploySlot : a.deploySlot === 0n ? null : false;
   const verdict = { state: a.state, fails: [
@@ -158,7 +158,6 @@ async function renderAttestation(address, acc, slot) {
     L1("   subject", [yes(progOk, progOk ? "an upgradeable program, ProgramData its own" : "not an upgradeable program whose ProgramData is its own"), " ", addr(a.subject)]),
     L1("2. sentry", [yes(sentryOk, knownSentry ? (a.sentry !== knownSentry ? "another sentry than the one this site knows"
       : a.sentryProgram !== C.programs.sentry ? `the known sentry's address, but readings of another program (${a.sentryProgram})`
-      : sentryBase !== C.programs.sol ? `the crates.io sentry this site knows, but reading ${sentryBase ? `sol-pqtlsn ${sentryBase}` : "nothing this page can read"}, not this site's ${C.programs.sol}`
       : `the crates.io sentry this site knows, reading sol-pqtlsn ${C.programs.sol}`) : "no sentry known here to compare"), " ", addr(a.sentry, explorerLink(C, "sentry")),
       sentryAcc ? h("span", { class: "dim" }, ` (${sentryD ? sentryWords(sentryD) : "not a sentry of this cluster's sentry program"})`) : h("span", { class: "bad" }, " (no such account)")]),
     L1("3. seats, quorum", [`${a.quorum} of ${a.seats.length} accepted seat${a.seats.length > 1 ? "s" : ""} must agree per entry: `, a.seats.map((s, k) => [k ? ", " : "", h("a", { href: explorerLink(C, `seat/${s}`), class: "addr" }, s), seatLabel()[s] ? ` (${seatLabel()[s]})` : "", seatAccs[k] ? "" : h("span", { class: "dim" }, " (closed)")])]),
@@ -353,7 +352,7 @@ async function attest() {
   $("attest").disabled = true;
   $("progress").replaceChildren();
   const t = terms();
-  if (!C.services.sentryAdmin) throw new Error("this page knows no crates.io sentry on this cluster: attest with pqtlsn-registry-sentry's CLI");
+  if (!C.services.sentryAdmin) throw new Error("this page knows no crates.io sentry on this cluster: attest with `pqtlsn-sol lockfile attest`");
   const sentry = b58encode((await pda([utf8("sentry"), b58decode(C.services.sentryAdmin)], C.programs.sentry))[0]);
   const keeperServes = t.seats.includes(C.services.seat);
   // One attestation per (program, lockfile, payer) in flight: a retry resumes it from the chain at
@@ -404,7 +403,7 @@ async function attest() {
   const accountLen = S.lockfile.attestation.len + lock.entries.length * S.lockfile.entry.len + heapLen(lock.entries);
   const rent = await rentFor(C.url)(accountLen);
   log(`${fillable.length} readings to count now; ${missing} missing. You deposit ${tokens(deposit)} (bounty ${tokens(t.bounty)} × ${missing})${now ? "" : ` and lock ${(rent / 1e9).toFixed(5)} SOL of rent for ${accountLen} bytes, returned when you close it`}.`);
-  if (!keeperServes && C.name === "devnet" && !C.custom) log(`None of your seats is the project's keeper's (${C.services.seat}): the devnet keeper will not fill this one. Someone running pqtlsn-registry-sentry keep-wanted for your seats must.`, "warn");
+  if (!keeperServes && C.name === "devnet" && !C.custom) log(`None of your seats is the project's keeper's (${C.services.seat}): the devnet keeper will not fill this one. Someone running pqtlsn-sol lockfile keep for your seats must.`, "warn");
   let att = null, address = prior?.attestation;
   if (!now) {
     att = (address && attKeys.get(address)) || await localKey();

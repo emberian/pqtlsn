@@ -1,7 +1,7 @@
 // The two-sided escrow (sol/escrow, docs/ESCROW.md) and the sol-pqtlsn request that answers a
 // bet, for the escrow page: the query and request template a bet pins, the bet decoded by
-// layouts-sol.json, its terms hash, and the instructions `pqtlsn-sol escrow` and `create-request`
-// send. Offsets come from the generated layouts (layouts.json: the wire crate's; layouts-sol.json:
+// layouts-sol.json, its terms hash, and the instructions `pqtlsn-sol escrow` and `pqtlsn-sol request
+// create` send. Offsets come from the generated layouts (layouts.json: the wire crate's; layouts-sol.json:
 // the escrow crate's); each builder is checked against the Rust client (test/encode.test.mjs).
 
 import { decode, owned, ascii, b58encode, hex, utf8, eq, cat, key, le, uint } from "../explorer/codec.js";
@@ -14,7 +14,7 @@ const field = (t, name) => { const f = t.fields.find((x) => x.name === name); if
 export const TYPES = { raw: 0, string: 1, number: 2, bool: 3, null: 4 };
 
 /** A JSON-pointer query (`Query::json`) encoded by layouts.json's query table, as `pqtlsn-sol
- *  escrow propose` and `create-request` build it: `/a/0/b` (a segment that parses as a u32 is an
+ *  escrow propose` and `request create` build it: `/a/0/b` (a segment that parses as a u32 is an
  *  index), the type, the content type the response must carry, the body's size limit, and whether
  *  the server's `Date` is required. What the base program's validator (`Query::validate`) refuses
  *  is refused here: a key with a quote, a backslash or a control byte, a content type that is not
@@ -58,7 +58,7 @@ export function encodeQuery(L, { pointer, type = "number", contentType = "applic
   return out;
 }
 
-/** An https URL as `pqtlsn prove` reads it (crates/pqtlsn-cli `parse_https_url`). */
+/** An https URL as `pqtlsn-sol ask` reads it (`pqtlsn_cli::notarize::parse_https_url`). */
 export function parseUrl(url) {
   if (!url.startsWith("https://")) throw new Error("only https:// URLs");
   const rest = url.slice(8);
@@ -208,8 +208,8 @@ export function readQuery(L, q) {
 /** One segment in words that cannot be mistaken for another: `key "a/b"`, `index 0`. */
 export const segWords = (s) => ("index" in s ? `index ${s.index}` : s.text != null ? `key ${JSON.stringify(s.text)}` : `key 0x${hex(s.key)}`);
 
-/** The `{ pointer, type }` a native prover (`pqtlsn bridge` → `pqtlsn prove` → `pqtlsn-sol
- *  create-request`) turns back into exactly the query bytes `q`, at a request's only query, with
+/** The `{ pointer, type }` a native prover (`pqtlsn-sol prover bridge` → `pqtlsn-sol ask` → its
+ *  `CreateRequest`) turns back into exactly the query bytes `q`, at a request's only query, with
  *  its defaults (application/json, 65,536 body bytes, no Date required); null when no pointer text
  *  does (a key holding `/` or digits, another content type, limit or Date rule, a byte range). */
 export function nativeQuery(L, q) {

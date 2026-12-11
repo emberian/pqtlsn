@@ -7,22 +7,22 @@
 #
 #   sol/demo/credentialed/run.sh [WORKDIR]
 #
-# Needs the binaries of BUILDING.md step 2 (P, S, SO below; override by environment), an Agave whose
-# solana-test-validator, solana and solana-keygen are on PATH (4.5 for v1 transactions), python3 with
-# OpenSSL 3.5 or later (ML-KEM groups) and openssl. lldb for the seat's memory image is optional.
+# Needs the binaries and programs of BUILDING.md step 2 (S below, and the programs in sol/target/deploy;
+# override S by environment), an Agave whose solana-test-validator is on PATH (4.5 for v1 transactions),
+# python3 with OpenSSL 3.5 or later (ML-KEM groups) and openssl. lldb for the seat's memory image is optional.
+# Its profile and keys live in WORKDIR/home (PQTLSN_SOL_HOME): it never reads or writes ~/.config/pqtlsn-sol.
 set -euo pipefail
 R=$(cd "$(dirname "$0")/../../.." && pwd)
 D=$R/sol/demo/credentialed
-P=${P:-$R/target/release/pqtlsn}
 S=${S:-$R/sol/target/release/pqtlsn-sol}
-SO=${SO:-$R/sol/target/deploy/pqtlsn_sol_program.so}
 RPC_PORT=${RPC_PORT:-28979}
 SEAT_PORT=${SEAT_PORT:-47961}
 API_PORT=${API_PORT:-8463}
-GROUP=${GROUP:-pure}   # hybrid: the API then names its preferred group (MLKEM1024) in EncryptedExtensions
 W=${1:-$(mktemp -d -t pqtlsn-credentialed)}
 mkdir -p "$W" && cd "$W"
 W=$PWD
+export PQTLSN_SOL_HOME=$W/home
+unset PQTLSN_SOL_PROFILE PQTLSN_SOL_PROFILES
 echo "work directory $W"
 
 # The secret and two public markers. The token lives only in this shell and the processes given it
@@ -33,9 +33,10 @@ DEMO_PUBLIC="demo-public-$(openssl rand -hex 8)"  # in the URL and a header: pub
 export DEMO_MARKER DEMO_PUBLIC
 
 stop() {
-  for f in seat/daemon.pid server/pid validator.pid; do
+  for f in seat/seat.pid server/pid; do
     if [ -f "$f" ]; then kill "$(cat "$f")" 2>/dev/null || true; rm -f "$f"; fi
   done
+  "$S" local down >/dev/null 2>&1 || true
 }
 trap stop EXIT
 
@@ -69,50 +70,46 @@ for _ in $(seq 50); do [ "$(T= status)" != down ] && break; sleep 0.2; done
 echo "API without the token: $(T= status)"
 echo "API with the token:    $(T=$DEMO_TOKEN status)"
 
-# 2. A validator with the program, a DREGG-shaped mint and the payer's token account (BUILDING.md step 3).
-solana-keygen new --no-bip39-passphrase -so payer.json >/dev/null
-solana-keygen new --no-bip39-passphrase -so program.json >/dev/null
-PAYER=$(solana-keygen pubkey payer.json); PROG=$(solana-keygen pubkey program.json)
-"${LA:-$R/sol/target/release/examples/local_accounts}" --out accounts --owner "$PAYER" > accounts.flags
-TOK=$(awk '/token.json/{print $2}' accounts.flags)
-# shellcheck disable=SC2046
-nohup solana-test-validator --ledger ledger --reset --quiet --rpc-port "$RPC_PORT" --faucet-port $((RPC_PORT + 1)) \
-  --gossip-port $((RPC_PORT + 2)) --dynamic-port-range $((RPC_PORT + 3))-$((RPC_PORT + 60)) \
-  --bpf-program "$PROG" "$SO" $(cat accounts.flags) > validator.log 2>&1 & echo $! > validator.pid
-RPC=http://127.0.0.1:$RPC_PORT
-for _ in $(seq 120); do solana -u "$RPC" cluster-version >/dev/null 2>&1 && break; sleep 0.5; done
-solana -u "$RPC" airdrop 100 "$PAYER" >/dev/null
-C=(--rpc "$RPC" --program "$PROG" --keypair payer.json)
+# 2. A validator with the programs, a payer with SOL and DREGG, and the profile "local" (BUILDING.md step 3),
+#    without the default seat: this run's seat serves only the API.
+"$S" --json local up --rpc-port "$RPC_PORT" --no-seat > up.json
+j() { python3 -I -c 'import json,sys; v=json.load(open(sys.argv[1])); [v := v[k] for k in sys.argv[2:]]; print(v)' "$@"; }
+RPC=$(j up.json rpc); PROG=$(j up.json programs base); PAYER=$(j up.json payer); TOK=$(j up.json token)
+PROFILES=$PQTLSN_SOL_HOME/profiles.toml
+# The prover checks the API's certificate under the API's root alone (the profile's server_roots).
+python3 -I - "$PROFILES" "$W/server/root.der" <<'PY'
+import sys
+p, root = sys.argv[1], sys.argv[2]
+t = open(p).read()
+assert "\n[local]\n" in "\n" + t, "no [local] table"
+open(p, "w").write(t.replace("[local]\n", f'[local]\nserver_roots = ["{root}"]\n', 1))
+PY
 
-# 3. The seat (BUILDING.md step 4): it serves localhost and trusts the API's root, nothing else.
-mkdir -p seat/rel && openssl rand -hex 32 > seat/mldsa.seed && openssl rand -hex 32 > seat/jorts.seed
-"$S" create-seat "${C[@]}" --pk "$("$P" notary-key --seed-file seat/jorts.seed --jorts)" \
-  --link-key "$("$P" notary-key --seed-file seat/mldsa.seed 2>/dev/null)" > seat/create.log 2>&1
-SEAT=$(awk '/^seat /{print $2}' seat/create.log)
-cat > seat/daemon.json <<EOF
-{ "listen": "127.0.0.1:$SEAT_PORT",
-  "identity": { "seed_file": "$W/seat/mldsa.seed", "jorts_seed_file": "$W/seat/jorts.seed" },
-  "engines": ["authenticated", "asymmetric"], "servers": ["localhost"], "roots": ["$W/server/root.der"],
-  "max_sessions": 1, "memory_budget_mb": 4000,
-  "chain": { "rpc": ["127.0.0.1:$RPC_PORT"], "commitment": "confirmed", "program": "$PROG",
-             "owner": "$PAYER", "min_seat_fee": 0, "release_dir": "$W/seat/rel",
-             "release_cmd": "$S release --rpc $RPC --program $PROG --keypair $W/payer.json --request \"\$PQTLSN_SOL_REQUEST\" --file \"\$PQTLSN_SOL_RELEASE\" >> $W/seat/release.log 2>&1" },
-  "log": "$W/seat/daemon.log" }
-EOF
-nohup "$P" notary-daemon --config seat/daemon.json > seat/stdout.log 2>&1 & echo $! > seat/daemon.pid
+# 3. The seat: it serves localhost and trusts the API's root, nothing else (its `serve.roots`).
+mkdir -p seat
+"$S" seat create --name demo --listen "127.0.0.1:$SEAT_PORT" --server localhost > seat/create.log 2>&1
+SEAT=$(sed -n 's/^seat \([1-9A-HJ-NP-Za-km-z]*\) created.*/\1/p' seat/create.log)
+python3 -I - "$PROFILES" "$W/server/root.der" "$W/seat/seat.log" <<'PY'
+import sys
+p, root, log = sys.argv[1:4]
+t = open(p).read()
+h = "[local.seats.demo.serve]\n"
+assert h in t, "seat create wrote no serve table"
+open(p, "w").write(t.replace(h, f'{h}roots = ["{root}"]\nmax_sessions = 1\nlog = "{log}"\n', 1))
+PY
+nohup "$S" seat run demo > seat/stdout.log 2>&1 < /dev/null & echo $! > seat/seat.pid
 for _ in $(seq 100); do nc -z 127.0.0.1 "$SEAT_PORT" 2>/dev/null && break; sleep 0.2; done
 
 # 4. The request, mode A: the requester is its own prover. Authorization is a private part of the
 #    template (`--redact-header`); the URL and X-Demo-Client are public. The answer is the API's "owner".
-"$P" prove --rpc "127.0.0.1:$RPC_PORT" --confirmed --program "$PROG" --keypair payer.json --sol-client "$S" \
-  --seat "$SEAT" --seat-tcp "127.0.0.1:$SEAT_PORT" --token "$TOK" --spki "$SPKI" --url "$URL" \
+#    --keep: settled, its account kept for the dump below.
+"$S" --yes --json ask "$URL" --seat demo --spki "$SPKI" --pointer /owner --type string \
   --header "Authorization: Bearer $DEMO_TOKEN" --redact-header Authorization --header "X-Demo-Client: $DEMO_PUBLIC" \
-  --pointer /owner --type string --group "$GROUP" --roots server/root.der --response-is-public \
-  --no-settle --work prove > prove.json 2> prove.err
-REQ=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["request"])' prove.json)
-echo "request $REQ: $(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print({k: d[k] for k in d if k in ("state","value","answer")})' prove.json)"
-"$S" show --rpc "$RPC" --program "$PROG" --request "$REQ" > show.txt 2>&1 || true
-"$P" verify prove/receipt.pqtlsn > verify.txt 2>&1 || true
+  --keep > ask.json 2> ask.err
+REQ=$(j ask.json request)
+echo "request $REQ: $(python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); print({k: d[k] for k in d if k in ("state","value")})' ask.json)"
+"$S" show "$REQ" > show.txt 2>&1 || true
+"$S" verify "$(j ask.json receipt)" --request "$REQ" > verify.txt 2>&1 || true
 
 # 5. Everything on the chain while the request is open: each transaction's bytes and logs, each account.
 python3 -I "$D/evidence.py" dump "$RPC" chain-open "$PROG" "$PAYER" "$SEAT" "$REQ" "$TOK"
@@ -120,17 +117,12 @@ python3 -I "$D/evidence.py" dump "$RPC" chain-open "$PROG" "$PAYER" "$SEAT" "$RE
 # 6. The seat's memory, after the session (when lldb may attach to it).
 if command -v lldb >/dev/null; then
   mkdir -p seat-core
-  lldb -p "$(cat seat/daemon.pid)" --batch -o "process save-core --style modified-memory $W/seat-core/seat.core" \
+  lldb -p "$(cat seat/seat.pid)" --batch -o "process save-core --style modified-memory $W/seat-core/seat.core" \
     > seat-core/lldb.log 2>&1 || true
 fi
 
-# 7. Settle and close (the seat's fee, the buffer's and the request's rent), then the chain again.
-for _ in $(seq 60); do
-  "$S" settle "${C[@]}" --request "$REQ" --prover-token "$TOK" --requester-token "$TOK" --seat-token "$TOK" >> settle.log 2>&1 && break
-  sleep 2
-done
-"$S" close-buffer "${C[@]}" --request "$REQ" >> settle.log 2>&1 || true
-"$S" close-request "${C[@]}" --request "$REQ" --token "$TOK" >> settle.log 2>&1 || true
+# 7. Close the request (its rent back; ask settled it and closed its buffer), then the chain again.
+"$S" request close "$REQ" >> settle.log 2>&1 || true
 python3 -I "$D/evidence.py" dump "$RPC" chain-closed "$PROG" "$PAYER" "$SEAT" "$REQ" "$TOK"
 
 # 8. Stop everything, then scan every file of the run. The first needle is the token: any hit fails.

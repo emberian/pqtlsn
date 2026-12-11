@@ -1,6 +1,6 @@
 //! Attested seats (Intel TDX): the instructions that post Intel's collateral and register a seat's
 //! quote, each with the secp256r1 precompile instruction that verifies its P-256 signatures. Each
-//! transaction is one v1 transaction ([`crate::v1_transaction`], up to 4,096 B): the precompile
+//! transaction is one v1 transaction (as `crate::net::Chain::send` chooses, up to 4,096 B): the precompile
 //! instruction first, then the program's. The precompile carries keys and low-S signatures and
 //! points at messages inside the program instruction's data, so no message travels twice.
 //! Layouts: `pqtlsn_sol_wire::attest`; the check: `pqtlsn-attest`.
@@ -10,15 +10,14 @@ use pqtlsn_attest::host::CollateralV3;
 use pqtlsn_attest::precompile::{self, Sig};
 use pqtlsn_attest::quote::Quote;
 use pqtlsn_attest::x509::{Cert, Crl};
+use pqtlsn_sol_seat::soltx::{AccountMeta, Address, Instruction};
 use pqtlsn_sol_wire::attest as wa;
-use solana_address::Address;
-use solana_instruction::{AccountMeta, Instruction};
 
 /// The instructions sysvar.
-pub const INSTRUCTIONS_SYSVAR: Address = Address::new_from_array([
+pub const INSTRUCTIONS_SYSVAR: Address = [
     0x06, 0xa7, 0xd5, 0x17, 0x18, 0x7b, 0xd1, 0x66, 0x35, 0xda, 0xd4, 0x04, 0x55, 0xfd, 0xc2, 0xc0, 0xc1, 0x24, 0xc6, 0x8f, 0x21, 0x56, 0x75, 0xa5,
     0xdb, 0xba, 0xcb, 0x5f, 0x08, 0x00, 0x00, 0x00,
-]);
+];
 
 /// The precompile instruction for `sigs`, whose messages lie in instruction `program_ix`'s data
 /// (`pqtlsn_attest::precompile::instruction_data`, which the main workspace's transaction path uses too).
@@ -27,7 +26,7 @@ fn precompile_ix(sigs: &[Sig], program_ix: u16) -> Instruction {
 }
 
 fn precompile_ix_data(data: Vec<u8>) -> Instruction {
-    Instruction { program_id: Address::new_from_array(wa::SECP256R1_PROGRAM), accounts: vec![], data }
+    Instruction { program: wa::SECP256R1_PROGRAM, accounts: vec![], data }
 }
 
 /// Offset of `inner` in `outer` (a subslice of it).
@@ -38,7 +37,7 @@ fn offset_in(outer: &[u8], inner: &[u8]) -> usize {
 }
 
 fn pda(program: &Address, seeds: &[&[u8]]) -> Address {
-    Address::find_program_address(seeds, program).0
+    crate::pda(seeds, program)
 }
 
 fn sha256(b: &[u8]) -> [u8; 32] {
@@ -88,12 +87,12 @@ pub fn post_ca(program: &Address, payer: &Address, cert_der: &[u8], root_key: &[
     Ok(vec![
         precompile_ix(&[Sig { key: *root_key, sig: c.sig, msg_off: tbs, msg_len: c.tbs.len() }], 1),
         Instruction {
-            program_id: *program,
+            program: *program,
             accounts: vec![
-                AccountMeta::new(*payer, true),
-                AccountMeta::new(ca_address(program, &c.key), false),
-                AccountMeta::new_readonly(crate::SYSTEM, false),
-                AccountMeta::new_readonly(INSTRUCTIONS_SYSVAR, false),
+                AccountMeta::writable_signer(*payer),
+                AccountMeta::writable(ca_address(program, &c.key)),
+                AccountMeta::readonly(crate::SYSTEM),
+                AccountMeta::readonly(INSTRUCTIONS_SYSVAR),
             ],
             data: d,
         },
@@ -110,18 +109,18 @@ pub fn post_crl(
     issuer_key: &[u8; 64],
 ) -> Result<Vec<Instruction>, pqtlsn_attest::Error> {
     let c = Crl::parse(crl_der)?;
-    let seed: [u8; 32] = issuer.map_or(wa::ROOT_ISSUER, |a| a.to_bytes());
+    let seed: [u8; 32] = issuer.map_or(wa::ROOT_ISSUER, |a| *a);
     let tbs = offset_in(crl_der, c.tbs) + 1;
     Ok(vec![
         precompile_ix(&[Sig { key: *issuer_key, sig: c.sig, msg_off: tbs, msg_len: c.tbs.len() }], 1),
         Instruction {
-            program_id: *program,
+            program: *program,
             accounts: vec![
-                AccountMeta::new(*payer, true),
-                AccountMeta::new(crl_address(program, &seed), false),
-                AccountMeta::new_readonly(*issuer.unwrap_or(&INSTRUCTIONS_SYSVAR), false),
-                AccountMeta::new_readonly(crate::SYSTEM, false),
-                AccountMeta::new_readonly(INSTRUCTIONS_SYSVAR, false),
+                AccountMeta::writable_signer(*payer),
+                AccountMeta::writable(crl_address(program, &seed)),
+                AccountMeta::readonly(*issuer.unwrap_or(&INSTRUCTIONS_SYSVAR)),
+                AccountMeta::readonly(crate::SYSTEM),
+                AccountMeta::readonly(INSTRUCTIONS_SYSVAR),
             ],
             data: data(wa::POST_TDX_CRL, &[crl_der]),
         },
@@ -148,14 +147,14 @@ pub fn post_json(
     vec![
         precompile_ix(&[Sig { key: *key, sig: *sig, msg_off: doc_off, msg_len: doc.len() }], 1),
         Instruction {
-            program_id: *program,
+            program: *program,
             accounts: vec![
-                AccountMeta::new(*payer, true),
-                AccountMeta::new(acct, false),
-                AccountMeta::new_readonly(*signing, false),
-                AccountMeta::new_readonly(crl_address(program, &wa::ROOT_ISSUER), false),
-                AccountMeta::new_readonly(crate::SYSTEM, false),
-                AccountMeta::new_readonly(INSTRUCTIONS_SYSVAR, false),
+                AccountMeta::writable_signer(*payer),
+                AccountMeta::writable(acct),
+                AccountMeta::readonly(*signing),
+                AccountMeta::readonly(crl_address(program, &wa::ROOT_ISSUER)),
+                AccountMeta::readonly(crate::SYSTEM),
+                AccountMeta::readonly(INSTRUCTIONS_SYSVAR),
             ],
             data: d,
         },
@@ -197,8 +196,8 @@ pub fn buffer_address(program: &Address, poster: &Address, hash: &[u8; 32]) -> A
 #[must_use]
 pub fn buffer_close(program: &Address, poster: &Address, buffer: &Address) -> Instruction {
     Instruction {
-        program_id: *program,
-        accounts: vec![AccountMeta::new(*poster, true), AccountMeta::new(*buffer, false)],
+        program: *program,
+        accounts: vec![AccountMeta::writable_signer(*poster), AccountMeta::writable(*buffer)],
         data: vec![wa::TDX_BUFFER_CLOSE],
     }
 }
@@ -229,16 +228,16 @@ fn buffered(
         .enumerate()
         .map(|(i, c)| {
             vec![Instruction {
-                program_id: *program,
-                accounts: vec![AccountMeta::new(*payer, true), AccountMeta::new(buffer, false), AccountMeta::new_readonly(crate::SYSTEM, false)],
+                program: *program,
+                accounts: vec![AccountMeta::writable_signer(*payer), AccountMeta::writable(buffer), AccountMeta::readonly(crate::SYSTEM)],
                 data: data(wa::TDX_BUFFER_WRITE, &[&hash, &(body.len() as u32).to_le_bytes(), &((i * BUFFER_CHUNK) as u32).to_le_bytes(), c]),
             }]
         })
         .collect();
     let w = pqtlsn_attest::host::s_inverse(sig).ok_or(pqtlsn_attest::Error::Signature("s out of range"))?;
-    let mut accounts = vec![AccountMeta::new(*payer, true), AccountMeta::new(buffer, false)];
+    let mut accounts = vec![AccountMeta::writable_signer(*payer), AccountMeta::writable(buffer)];
     accounts.extend(after);
-    let post = vec![Instruction { program_id: *program, accounts, data: data(wa::TDX_BUFFER_POST, &[&[kind], head, &w]) }];
+    let post = vec![Instruction { program: *program, accounts, data: data(wa::TDX_BUFFER_POST, &[&[kind], head, &w]) }];
     Ok(Tx::Buffered { buffer, writes, post })
 }
 
@@ -257,11 +256,11 @@ pub fn collateral_items(program: &Address, payer: &Address, c: &CollateralV3, ro
     let (ca_key, tcb_key) = (Cert::parse(&ca)?.key, Cert::parse(&tcb)?.key);
     let fmspc = tcb_info_of(c)?.1;
     let (ca_acct, tcb_acct) = (ca_address(program, &ca_key), ca_address(program, &tcb_key));
-    let (root_crl, pck_crl) = (crl_address(program, &wa::ROOT_ISSUER), crl_address(program, &ca_acct.to_bytes()));
+    let (root_crl, pck_crl) = (crl_address(program, &wa::ROOT_ISSUER), crl_address(program, &ca_acct));
     let (tcb_held, qe_held) = (tcb_address(program, &fmspc), qe_address(program));
-    let fits = |ixs: &[Instruction]| v1_size(ixs, payer) <= crate::V1_MAX;
-    let r = |a: Address| AccountMeta::new_readonly(a, false);
-    let w = |a: Address| AccountMeta::new(a, false);
+    let fits = |ixs: &[Instruction]| v1_size(ixs, payer) <= pqtlsn_sol_seat::soltx::V1_MAX;
+    let r = |a: Address| AccountMeta::readonly(a);
+    let w = |a: Address| AccountMeta::writable(a);
     let one_or = |ixs: Vec<Instruction>, alt: &dyn Fn() -> Result<Tx, pqtlsn_attest::Error>| -> Result<Tx, pqtlsn_attest::Error> {
         if fits(&ixs) {
             Ok(Tx::One(ixs))
@@ -474,19 +473,19 @@ fn register_at(
     Ok(vec![
         precompile_ix_data(r.precompile),
         Instruction {
-            program_id: *program,
+            program: *program,
             accounts: vec![
-                AccountMeta::new(*signer, true),
-                AccountMeta::new(*seat, false),
-                AccountMeta::new(attestation_address(program, seat), false),
-                AccountMeta::new_readonly(ca_acct, false),
-                AccountMeta::new_readonly(crl_address(program, &wa::ROOT_ISSUER), false),
-                AccountMeta::new_readonly(crl_address(program, &ca_acct.to_bytes()), false),
-                AccountMeta::new_readonly(tcb_address(program, &r.fmspc), false),
-                AccountMeta::new_readonly(qe_address(program), false),
-                AccountMeta::new_readonly(Address::new_from_array(wa::SLOT_HASHES), false),
-                AccountMeta::new_readonly(crate::SYSTEM, false),
-                AccountMeta::new_readonly(INSTRUCTIONS_SYSVAR, false),
+                AccountMeta::writable_signer(*signer),
+                AccountMeta::writable(*seat),
+                AccountMeta::writable(attestation_address(program, seat)),
+                AccountMeta::readonly(ca_acct),
+                AccountMeta::readonly(crl_address(program, &wa::ROOT_ISSUER)),
+                AccountMeta::readonly(crl_address(program, &ca_acct)),
+                AccountMeta::readonly(tcb_address(program, &r.fmspc)),
+                AccountMeta::readonly(qe_address(program)),
+                AccountMeta::readonly(wa::SLOT_HASHES),
+                AccountMeta::readonly(crate::SYSTEM),
+                AccountMeta::readonly(INSTRUCTIONS_SYSVAR),
             ],
             data: r.data,
         },
@@ -519,7 +518,7 @@ pub enum SeatArg {
 /// it, wherever it sits.
 #[allow(clippy::too_many_arguments)]
 pub fn register_seat(
-    program: &Address,
+    ix: &crate::Ix,
     signer: &Address,
     seat: &SeatArg,
     quote: &[u8],
@@ -528,7 +527,7 @@ pub fn register_seat(
     slot: u64,
     root_key: &[u8; 64],
 ) -> Result<(Address, Vec<Instruction>), pqtlsn_attest::Error> {
-    let ix = crate::Ix::new(*program);
+    let program = &ix.pdas.program;
     let (addr, mut ixs) = match seat {
         SeatArg::Existing(a) => (*a, Vec::new()),
         SeatArg::Create { genesis, pk, expiry } => {

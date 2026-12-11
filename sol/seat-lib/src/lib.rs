@@ -10,7 +10,6 @@
 //! * [`soltx`]: the transactions a seat or prover signs and sends, without the Solana SDK;
 //!   [`commit`]: the prover's commitment through it.
 //! * [`receipt`]: a chain-ordered receipt (statement kind 2) checked against its request account.
-//! * [`sol`]: the session directory and release files of the client in another process.
 #![forbid(unsafe_code)]
 
 pub mod chain;
@@ -20,5 +19,4 @@ pub mod receipt;
 pub mod release_key;
 #[cfg(unix)]
 pub mod signer;
-pub mod sol;
 pub mod soltx;

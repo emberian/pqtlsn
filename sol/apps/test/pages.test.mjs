@@ -392,7 +392,7 @@ test("the seat tab: a link's program= is never the program it signs for; a custo
 // --- the review of the two wallet pages (PQTLSN_KIMI_REVIEW_PAGES_CODE): F1, F2, F6, F7, F9 -------
 //
 // Offline: a fake devnet answers every RPC call from accounts the test writes, and records every
-// transaction the page sends (its instructions decoded); a fake `pqtlsn bridge` answers the page's
+// transaction the page sends (its instructions decoded); a fake `pqtlsn-sol prover bridge` answers the page's
 // fetches. The wallets are throwaway Ed25519 keys made here.
 
 const DEV = { sol: "6XuB9BsdVnwpGC8d8RdfE9yJ5n3ersiJExCHZDhQd55u", escrow: "7kn99Z3T6fQPWWtHrc764MpGcQ8Frce3HHa2VMDVXmwg", sentry: "6hQPZnJFR1kEtsKP57nxz5eFpiqvJ19TA1JNANKz4rit",
@@ -599,7 +599,7 @@ test("escrow: the bridge's reading stays open until the bet has it, then the bri
       if (m === "OPTIONS") return r.fulfill({ status: 204, headers: cors });
       const json = (o) => r.fulfill({ status: 200, contentType: "application/json", headers: cors, body: JSON.stringify(o) });
       events.push(`${m} ${u.pathname}`);
-      if (u.pathname === "/v1/hello") return json({ bridge: 1, program: DEV.sol, requester });
+      if (u.pathname === "/v1/hello") return json({ bridge: 2, relay: true, program: DEV.sol, requester });
       if (u.pathname === "/v1/prove") {
         events.push(JSON.parse(r.request().postData()));
         // The bridge's prover answers the request and, asked not to settle, leaves it open.
@@ -614,12 +614,14 @@ test("escrow: the bridge's reading stays open until the bet has it, then the bri
     await injectWallet(page, A, "A");
     await page.goto(`${base}/sol/escrow/#${new URLSearchParams({ bet, url })}`);
     await page.locator("#connect:not([disabled])").click();
-    const panel = page.locator(".card", { hasText: "Your own prover, through pqtlsn bridge" });
+    const panel = page.locator(".card", { hasText: "Your own prover, through pqtlsn-sol prover bridge" });
     await panel.waitFor();
     const cmd = await panel.locator("pre").innerText();
-    for (const flag of [`--program ${DEV.sol}`, "--rpc ", "--keypair ", "--token ", "--max-seat-fee 0"]) assert.ok(cmd.includes(flag), `${flag} in ${cmd}`);
+    // The bridge reads its cluster, programs and keypair from the profile: the command names none.
+    for (const want of ["pqtlsn-sol init --cluster devnet", "pqtlsn-sol prover bridge --max-seat-fee 0"]) assert.ok(cmd.includes(want), `${want} in ${cmd}`);
+    for (const gone of ["--rpc", "--program", "--keypair", "--token"]) assert.ok(!cmd.includes(gone), `${gone} in ${cmd}`);
     await panel.locator("input.wide").fill(`https://emberian.github.io/pqtlsn/sol/prove/#bridge=127.0.0.1:47999&token=${"ab".repeat(32)}`);
-    await panel.locator("input:not(.wide)").fill("1.2.3.4:5");
+    await panel.locator("input[name=tcp]").fill("1.2.3.4:5");
     await panel.locator("button", { hasText: "Prove through my bridge" }).click();
     await page.locator("#bet-log .ok", { hasText: "the request is closed" }).waitFor({ timeout: 60000 }).catch(async (e) => { throw new Error(`${e.message}: ${await text(page, "#bet-log")}`); });
     const job = events.find((e) => typeof e === "object" && "url" in e);

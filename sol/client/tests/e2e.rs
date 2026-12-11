@@ -4,22 +4,24 @@
 //! Measures compute units and transaction bytes per instruction and per response size, and
 //! refutes the program on the plan's attacks.
 
+mod common;
+use common::*;
+
 use litesvm::LiteSVM;
 use pqtlsn_crypto::keccak::Keccak256;
-use pqtlsn_sol_client::{canned, dregg_mint, program_data, token, token_2022, writes, Ix, OPEN_BUDGET, V1_MAX, WRITE_BYTES, WRITE_BYTES_V1};
+use pqtlsn_sol_client::{canned, pda, program_data, token, Ix, DREGG_MINT_MAINNET, OPEN_BUDGET, TOKEN_2022};
 use pqtlsn_sol_extract::{Query, Seg, TYPE_NUMBER};
+use pqtlsn_sol_seat::chain::base58;
+use pqtlsn_sol_seat::commit::{self, Commitment};
 use pqtlsn_sol_seat::jorts::JortsKey;
+use pqtlsn_sol_seat::soltx::{self, LEGACY_MAX, V1_MAX};
 use pqtlsn_sol_wire::account::request as rq;
 use pqtlsn_sol_wire::release::SeatRelease;
 use pqtlsn_wire::statement::{NotaryPosition, Release, Resumed, Shared, Statement, ENGINE_ASYMMETRIC};
 use pqtlsn_wire::{digest, Keccak};
 use solana_account::Account;
-use solana_address::Address;
-use solana_compute_budget_interface::ComputeBudgetInstruction;
-use solana_instruction::{AccountMeta, Instruction};
 use solana_keypair::Keypair;
-use solana_signer::Signer;
-use solana_transaction::Transaction;
+use solana_transaction::versioned::VersionedTransaction;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
@@ -60,6 +62,12 @@ const fn tx_fee(signatures: u64) -> u64 {
     5_000 * signatures
 }
 
+/// `ixs` after the compute-unit limit every legacy transaction here asks for.
+fn with_cu_limit(ixs: &[Instruction]) -> Vec<Instruction> {
+    let [limit, _] = soltx::compute_budget(soltx::CU_LIMIT, 0);
+    [&[limit][..], ixs].concat()
+}
+
 /// The Jorts key of [`World::new`]'s seat.
 fn seat_key() -> &'static JortsKey {
     static K: OnceLock<JortsKey> = OnceLock::new();
@@ -84,8 +92,11 @@ impl Meter {
     }
 }
 
+/// The builders' wallet the tests' builds pay (mainnet's).
+const BUILDER: Address = pqtlsn_sol_wire::base58_32(rq::BUILDER_OWNER_MAINNET.as_bytes());
+
 struct World {
-    svm: LiteSVM,
+    svm: Svm,
     program: Address,
     ix: Ix,
     payer: Keypair,
@@ -113,13 +124,9 @@ fn so_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../target/deploy/pqtlsn_sol_program.so"))
 }
 
-fn token_acct(svm: &mut LiteSVM, owner: &Address, amount: u64) -> Address {
-    let a = Address::new_unique();
-    svm.set_account(
-        a,
-        Account { lamports: 10_000_000, data: token::account(&dregg_mint(), owner, amount), owner: token_2022(), executable: false, rent_epoch: 0 },
-    )
-    .unwrap();
+fn token_acct(svm: &mut Svm, owner: &Address, amount: u64) -> Address {
+    let a = unique();
+    svm.set_account(a, account(&TOKEN_2022, 10_000_000, token::account(&DREGG_MINT_MAINNET, owner, amount))).unwrap();
     a
 }
 
@@ -127,19 +134,15 @@ impl World {
     /// The program built at `so` loaded (this tree's, or an earlier build upgraded in place later),
     /// accounts funded, no seat yet.
     fn bare_from(so: PathBuf) -> Self {
-        let mut svm = LiteSVM::new();
-        let program = Address::new_from_array([0x9d; 32]);
+        let mut svm = Svm(LiteSVM::new());
+        let program = [0x9d; 32];
         svm.add_program_from_file(program, &so).unwrap_or_else(|e| panic!("load the SBF program {}: {e:?}", so.display()));
         let mut clock: solana_clock::Clock = svm.get_sysvar();
         clock.slot = 1_000;
         clock.unix_timestamp = START_UNIX;
         svm.set_sysvar(&clock);
-        let mint = dregg_mint();
-        svm.set_account(
-            mint,
-            Account { lamports: 10_000_000, data: token::mint(&mint, 10_000_000_000), owner: token_2022(), executable: false, rent_epoch: 0 },
-        )
-        .unwrap();
+        let mint = DREGG_MINT_MAINNET;
+        svm.set_account(mint, account(&TOKEN_2022, 10_000_000, token::mint(&mint, 10_000_000_000))).unwrap();
         let payer = Keypair::new();
         let requester = Keypair::new();
         let prover = Keypair::new();
@@ -151,10 +154,10 @@ impl World {
         let prover_token = token_acct(&mut svm, &prover.pubkey(), 100_000_000);
         let opener_token = token_acct(&mut svm, &payer.pubkey(), 100_000_000);
         let seat_token = token_acct(&mut svm, &seat_owner.pubkey(), 0);
-        let builder_token = pqtlsn_sol_client::builder_token();
-        let image = token::associated_account(&mint, &pqtlsn_sol_client::builder_owner(), 0);
-        svm.set_account(builder_token, Account { lamports: 10_000_000, data: image, owner: token_2022(), executable: false, rent_epoch: 0 }).unwrap();
-        let ix = Ix::new(program);
+        let ix = Ix::new(program, mint, BUILDER);
+        let builder_token = ix.builder_token();
+        let image = token::associated_account(&mint, &BUILDER, 0);
+        svm.set_account(builder_token, account(&TOKEN_2022, 10_000_000, image)).unwrap();
         let server_id = digest::server_id(&Keccak256, SERVER_NAME, &SPKI).unwrap();
         let seat = ix.pdas.seat(&seat_owner.pubkey(), &GENESIS, &seat_key().public_key(), SEAT_EXPIRY, &LINK_KEY);
         World {
@@ -195,20 +198,30 @@ impl World {
         self.send_paid(label, ixs, &payer, extra)
     }
 
+    /// The transaction [`World::send_paid`] sends: v1, or legacy with a compute-unit limit before
+    /// `ixs`.
+    fn tx(&self, ixs: &[Instruction], payer: &Keypair, extra: &[&Keypair], blockhash: solana_message::Hash) -> Result<VersionedTransaction, String> {
+        if self.v1 {
+            let mut signers: Vec<&Keypair> = vec![payer];
+            signers.extend_from_slice(extra);
+            v1_tx(ixs, &signers, blockhash)
+        } else {
+            Ok(legacy_tx(&with_cu_limit(ixs), payer, extra, blockhash))
+        }
+    }
+
+    /// Whether one transaction of [`World::send_paid`] carries `ixs`, `payer` paying and signing.
+    fn fits(&self, ixs: &[Instruction], payer: &Keypair) -> bool {
+        self.tx(ixs, payer, &[], solana_message::Hash::default())
+            .is_ok_and(|tx| wincode::serialized_size(&tx).is_ok_and(|n| n as usize <= if self.v1 { V1_MAX } else { LEGACY_MAX }))
+    }
+
     /// [`World::send`] with `payer` paying the fee.
     fn send_paid(&mut self, label: &str, ixs: &[Instruction], payer: &Keypair, extra: &[&Keypair]) -> Result<u64, String> {
         self.svm.expire_blockhash();
-        let mut signers: Vec<&Keypair> = vec![payer];
-        signers.extend_from_slice(extra);
-        let tx: solana_transaction::versioned::VersionedTransaction = if self.v1 {
-            pqtlsn_sol_client::v1_transaction(ixs, &signers, self.svm.latest_blockhash()).map_err(|e| format!("{label}: {e}"))?
-        } else {
-            let mut all = vec![ComputeBudgetInstruction::set_compute_unit_limit(1_400_000)];
-            all.extend_from_slice(ixs);
-            Transaction::new_signed_with_payer(&all, Some(&payer.pubkey()), &signers, self.svm.latest_blockhash()).into()
-        };
+        let tx = self.tx(ixs, payer, extra, self.svm.latest_blockhash()).map_err(|e| format!("{label}: {e}"))?;
         let bytes = wincode::serialize(&tx).unwrap().len();
-        let most = if self.v1 { V1_MAX } else { 1232 };
+        let most = if self.v1 { V1_MAX } else { LEGACY_MAX };
         assert!(bytes <= most, "{label}: {bytes} B exceeds {most} B");
         match self.svm.send_transaction(tx) {
             Ok(m) => {
@@ -228,18 +241,17 @@ impl World {
             state::{AddressLookupTable, LookupTableMeta},
         };
         use solana_message::{v0, AddressLookupTableAccount, VersionedMessage};
-        use solana_transaction::versioned::VersionedTransaction;
-        let mut all = vec![ComputeBudgetInstruction::set_compute_unit_limit(1_400_000)];
-        all.extend_from_slice(ixs);
+        let all = with_cu_limit(ixs);
         let mut addresses: Vec<Address> = Vec::new();
         for ix in &all {
             for m in &ix.accounts {
-                if !m.is_signer && !addresses.contains(&m.pubkey) {
-                    addresses.push(m.pubkey);
+                if !m.signer && !addresses.contains(&m.address) {
+                    addresses.push(m.address);
                 }
             }
         }
-        let table = Address::new_unique();
+        let addresses: Vec<_> = addresses.iter().map(sdk).collect();
+        let table = unique();
         let t = AddressLookupTable {
             meta: LookupTableMeta { last_extended_slot_start_index: addresses.len() as u8, ..LookupTableMeta::default() },
             addresses: std::borrow::Cow::Owned(addresses.clone()),
@@ -251,12 +263,16 @@ impl World {
             )
             .unwrap();
         self.svm.expire_blockhash();
-        let msg =
-            v0::Message::try_compile(&self.payer.pubkey(), &all, &[AddressLookupTableAccount { key: table, addresses }], self.svm.latest_blockhash())
-                .unwrap();
+        let msg = v0::Message::try_compile(
+            &sdk(&self.payer.pubkey()),
+            &sdk_ixs(&all),
+            &[AddressLookupTableAccount { key: sdk(&table), addresses }],
+            self.svm.latest_blockhash(),
+        )
+        .unwrap();
         let tx = VersionedTransaction::try_new(VersionedMessage::V0(msg), &[&self.payer]).unwrap();
         let bytes = wincode::serialize(&tx).unwrap().len();
-        assert!(bytes <= 1232, "{label}: {bytes} B exceeds 1,232 B");
+        assert!(bytes <= LEGACY_MAX, "{label}: {bytes} B exceeds 1,232 B");
         match self.svm.send_transaction(tx) {
             Ok(m) => {
                 self.meter.rows.push((label.to_string(), m.compute_units_consumed, bytes));
@@ -272,6 +288,11 @@ impl World {
         let r = self.send_v0(label, ixs);
         self.payer = saved;
         r
+    }
+
+    /// Warp the chain to `slot`.
+    fn warp(&mut self, slot: u64) {
+        self.svm.warp_to_slot(slot);
     }
 
     fn now(&self) -> (u64, i64) {
@@ -347,12 +368,17 @@ impl World {
         self.create(&terms)
     }
 
+    /// `s`'s commitment to `req` by `p`, of `statement` and `records` (`s`'s own, or deviant ones).
+    fn commitment<'a>(&self, req: Address, p: &Keypair, s: &canned::Session, statement: &'a [u8], records: &'a [u8]) -> Commitment<'a> {
+        Commitment { program: self.program, submitter: p.pubkey(), request: req, seat: self.seat, statement, records, pad: s.pad, salt: s.salt }
+    }
+
     fn context(&self, req: Address) -> canned::Context {
         canned::Context {
-            program_id: self.program.to_bytes(),
+            program_id: self.program,
             genesis: GENESIS,
-            request_account: req.to_bytes(),
-            submitter: self.prover.pubkey().to_bytes(),
+            request_account: req,
+            submitter: self.prover.pubkey(),
             server_id: self.server_id,
             template: template(),
             time_unix: self.now().1 as u64,
@@ -367,55 +393,71 @@ impl World {
     /// Commit (the statement, a buffer of the response's length), upload the response into the
     /// buffer and seal it with the pad (design D11).
     fn commit_by(&mut self, req: Address, s: &canned::Session, p: &Keypair) -> Result<u64, String> {
-        let buf = s.buffer();
-        let ix = self.ix.commit(p.pubkey(), req, self.seat, &s.statement_bytes(), buf.len() as u32);
-        let cu = self.send("commit", &self.with_buffer(req, buf.len(), p, ix), &[p])?;
-        self.upload(req, &buf, p)?;
-        self.seal(req, s, p)?;
+        let (statement, buf) = (s.statement_bytes(), s.buffer());
+        let c = self.commitment(req, p, s, &statement, &buf);
+        let cu = self.send("commit", &self.with_buffer(&c), &[p])?;
+        self.upload(&c, p)?;
+        self.seal(&c, p)?;
         Ok(cu)
     }
 
-    /// The creation of `req`'s buffer for `len` response bytes, funded by `p` ([`Ix::create_buffer`]).
-    fn create_buffer(&self, req: Address, len: usize, p: &Keypair) -> Vec<Instruction> {
-        let rent = self.svm.minimum_balance_for_rent_exemption(rq::BUFFER_HEAD + len);
-        self.ix.create_buffer(p.pubkey(), req, len as u32, rent)
+    /// The creation of `c`'s buffer, funded by its submitter ([`Commitment::create_buffer`]).
+    fn create_buffer(&self, c: &Commitment) -> Vec<Instruction> {
+        c.create_buffer(self.svm.minimum_balance_for_rent_exemption(rq::BUFFER_HEAD + c.records.len())).to_vec()
     }
 
-    /// [`World::create_buffer`], then `commit`: one transaction.
-    fn with_buffer(&self, req: Address, len: usize, p: &Keypair, commit: Instruction) -> Vec<Instruction> {
-        let mut ixs = self.create_buffer(req, len, p);
-        ixs.push(commit);
+    /// [`World::create_buffer`], then `Commit`: one transaction.
+    fn with_buffer(&self, c: &Commitment) -> Vec<Instruction> {
+        let mut ixs = self.create_buffer(c);
+        ixs.push(c.commit());
         ixs
     }
 
     /// The buffer `req` recorded at `Commit`.
     fn buffer_of(&self, req: Address) -> Address {
-        Address::new_from_array(self.data(&req)[rq::BUFFER..rq::BUFFER + 32].try_into().unwrap())
+        self.data(&req)[rq::BUFFER..rq::BUFFER + 32].try_into().unwrap()
     }
 
-    /// Write `buf` into `req`'s buffer as `p`, which pays, one write a transaction; how many.
-    fn upload(&mut self, req: Address, buf: &[u8], p: &Keypair) -> Result<usize, String> {
-        let ws = writes(buf, if self.v1 { WRITE_BYTES_V1 } else { WRITE_BYTES });
-        let n = ws.len();
-        for (offset, bytes) in ws {
-            let ix = self.ix.write(p.pubkey(), req, offset, bytes);
-            self.send_paid("write", &[ix], p, &[])?;
+    /// The writes that upload `c`'s records as `p`, one a transaction, each as long as one
+    /// transaction carries: `(offset, length)`.
+    fn writes(&self, c: &Commitment, p: &Keypair) -> Vec<(u32, usize)> {
+        let buf = c.records;
+        let fits = |n: usize| self.fits(&[c.write(0, &buf[..n])], p);
+        let (mut lo, mut hi) = (1, buf.len());
+        if !fits(hi) {
+            while hi - lo > 1 {
+                let mid = lo + (hi - lo) / 2;
+                if fits(mid) {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            hi = lo;
         }
-        Ok(n)
+        (0..buf.len()).step_by(hi).map(|o| (o as u32, hi.min(buf.len() - o))).collect()
     }
 
-    /// Seal `req`'s buffer as `p` with `s`'s pad and salt.
-    fn seal(&mut self, req: Address, s: &canned::Session, p: &Keypair) -> Result<u64, String> {
-        let ix = self.ix.seal(p.pubkey(), req, &s.pad, &s.salt, &s.buffer());
-        self.send("seal", &[ix], &[p])
+    /// Write `c`'s records into its buffer as `p`, which pays, one write a transaction; how many.
+    fn upload(&mut self, c: &Commitment, p: &Keypair) -> Result<usize, String> {
+        let ws = self.writes(c, p);
+        for &(offset, n) in &ws {
+            self.send_paid("write", &[c.write(offset, &c.records[offset as usize..offset as usize + n])], p, &[])?;
+        }
+        Ok(ws.len())
+    }
+
+    /// Seal `c`'s buffer as `p` with its pad and salt.
+    fn seal(&mut self, c: &Commitment, p: &Keypair) -> Result<u64, String> {
+        self.send("seal", &[c.seal()], &[p])
     }
 
     /// What the seat signs to release its masked secret of `s` for `req`, over the commitment `s`
     /// posts.
     fn seat_release(&self, req: Address, s: &canned::Session) -> SeatRelease {
         SeatRelease {
-            program_id: self.program.to_bytes(),
-            request: req.to_bytes(),
+            program_id: self.program,
+            request: req,
             statement_digest: s.statement_digest(),
             resp_commit: s.resp_commit,
             n_records: s.records.len() as u32,
@@ -768,28 +810,30 @@ fn the_upload_is_the_commitment_sealed_once_whole_and_opened_by_anyone() {
     let s = canned::session(&w.context(req), sats, [2; 32], canned::records(&spec, &sats));
     assert!(s.records.len() >= 2);
     let p = w.prover.insecure_clone();
-    let buf = s.buffer();
-    let ix = w.ix.commit(p.pubkey(), req, w.seat, &s.statement_bytes(), buf.len() as u32);
-    w.send("commit", &w.with_buffer(req, buf.len(), &p, ix), &[&p]).unwrap();
+    let (statement, buf) = (s.statement_bytes(), s.buffer());
+    let c = w.commitment(req, &p, &s, &statement, &buf);
+    w.send("commit", &w.with_buffer(&c), &[&p]).unwrap();
     assert_eq!(w.state(&req), rq::CLAIMED, "committed to a statement, not yet sealed");
     let mut bad = buf.clone();
     bad[s.records[0].len() + 2] = 0x01;
-    w.upload(req, &bad, &p).unwrap();
-    let e = w.send("seal", &[w.ix.seal(p.pubkey(), req, &s.pad, &s.salt, &bad)], &[&p]).unwrap_err();
+    let c_bad = Commitment { records: &bad, ..c };
+    w.upload(&c_bad, &p).unwrap();
+    let e = w.send("seal", &[c_bad.seal()], &[&p]).unwrap_err();
     assert!(e.contains("Custom(25)"), "a second record header 17 03 01, sealed as written: {e}");
     assert!(w.release(req, &s, 3).is_err(), "a release before the seal");
     let stranger = Keypair::new();
     w.svm.airdrop(&stranger.pubkey(), 1_000_000_000).unwrap();
-    assert!(w.send("write", &[w.ix.write(stranger.pubkey(), req, 0, &buf[..10])], &[&stranger]).is_err(), "not the submitter");
-    assert!(w.send("write", &[w.ix.write(p.pubkey(), req, buf.len() as u32 - 4, &buf[..10])], &[&p]).is_err(), "past the buffer's end");
-    w.upload(req, &buf, &p).unwrap();
-    w.seal(req, &s, &p).unwrap();
+    let by_stranger = Commitment { submitter: stranger.pubkey(), ..c };
+    assert!(w.send("write", &[by_stranger.write(0, &buf[..10])], &[&stranger]).is_err(), "not the submitter");
+    assert!(w.send("write", &[c.write(buf.len() as u32 - 4, &buf[..10])], &[&p]).is_err(), "past the buffer's end");
+    w.upload(&c, &p).unwrap();
+    w.seal(&c, &p).unwrap();
     assert_eq!(w.state(&req), rq::COMMITTED);
     let d = w.data(&req);
     assert_eq!(d[rq::RESP_COMMIT..rq::RESP_COMMIT + 32], pqtlsn_wire::records::buffer_commitment(&Keccak256, &[&buf]), "R is the buffer's Keccak");
     assert_eq!(u32::from_le_bytes(d[rq::N_RECORDS..rq::N_RECORDS + 4].try_into().unwrap()) as usize, s.records.len());
-    assert!(w.send("write", &[w.ix.write(p.pubkey(), req, 0, &bad[..10])], &[&p]).is_err(), "a write after the seal");
-    assert!(w.seal(req, &s, &p).is_err(), "sealed once");
+    assert!(w.send("write", &[c.write(0, &bad[..10])], &[&p]).is_err(), "a write after the seal");
+    assert!(w.seal(&c, &p).is_err(), "sealed once");
     assert!(w.send("open", &[w.ix.open(w.payer.pubkey(), req, w.buffer_of(req), OPEN_BUDGET)], &[]).is_err(), "nothing opens before the secret");
     w.release(req, &s, 3).unwrap();
     assert_eq!(w.state(&req), rq::RELEASED);
@@ -949,7 +993,7 @@ fn a_lapsed_claim_reopens_the_request_and_a_second_prover_fulfils_it() {
     let records = canned::records(&canned::Spec::new(&http("{\"data\":{\"price\":1}}")), &sats);
     let s = canned::session(&w.context(req), sats, [60; 32], records.clone());
     assert!(w.settle(req).is_err(), "inside the window, before the deadline");
-    w.svm.warp_to_slot(w.now().0 + CLAIM_WINDOW + 1);
+    w.warp(w.now().0 + CLAIM_WINDOW + 1);
     assert!(w.commit(req, &s).is_err(), "commit after the window");
     let (bp, br) = (w.balance(&w.prover_token), w.balance(&w.requester_token));
     w.settle(req).unwrap();
@@ -963,9 +1007,9 @@ fn a_lapsed_claim_reopens_the_request_and_a_second_prover_fulfils_it() {
     w.svm.airdrop(&second.pubkey(), 1_000_000_000).unwrap();
     let second_token = token_acct(&mut w.svm, &second.pubkey(), 0);
     w.send("claim", &[w.ix.claim(second.pubkey(), req)], &[&second]).unwrap();
-    w.svm.warp_to_slot(w.now().0 + 1);
+    w.warp(w.now().0 + 1);
     let mut ctx = w.context(req);
-    ctx.submitter = second.pubkey().to_bytes();
+    ctx.submitter = second.pubkey();
     let s2 = canned::session(&ctx, sats, [61; 32], records);
     assert!(w.commit(req, &s2).is_err(), "the first prover no longer commits");
     w.commit_by(req, &s2, &second).unwrap();
@@ -979,7 +1023,7 @@ fn a_lapsed_claim_reopens_the_request_and_a_second_prover_fulfils_it() {
 
     // Claimed and lapsed past the deadline: expired, every amount back to whoever posted it.
     let req = w.create_request_with(62, &price_query(), 50, 10);
-    w.svm.warp_to_slot(w.now().0 + 51);
+    w.warp(w.now().0 + 51);
     let (bp, br, bb) = (w.balance(&w.prover_token), w.balance(&w.requester_token), w.built());
     w.settle(req).unwrap();
     let d = w.data(&req);
@@ -1020,10 +1064,12 @@ fn fees_are_the_requests_amounts_and_the_server_id_is_computed() {
     let s = canned::session(&w.context(req), sats, [15; 32], records);
     // Every account of every instruction of the request's life is one of its parties', a PDA of
     // the request, the seat, the mint, a program or a sysvar.
+    let (statement, buf) = (s.statement_bytes(), s.buffer());
+    let c = w.commitment(req, &w.prover, &s, &statement, &buf);
     let ixs = [
-        w.ix.commit(w.prover.pubkey(), req, w.seat, &s.statement_bytes(), s.buffer().len() as u32),
-        w.ix.write(w.prover.pubkey(), req, 0, &[0; 8]),
-        w.ix.seal(w.prover.pubkey(), req, &s.pad, &s.salt, &s.buffer()),
+        c.commit(),
+        c.write(0, &[0; 8]),
+        c.seal(),
         w.ix.open(w.payer.pubkey(), req, w.ix.pdas.buffer(&w.prover.pubkey(), &req), 64),
         w.ix.close_buffer(req, w.prover.pubkey()),
         w.ix.settle(req, w.seat, w.prover_token, w.requester_token, w.seat_token),
@@ -1042,15 +1088,15 @@ fn fees_are_the_requests_amounts_and_the_server_id_is_computed() {
         w.seat,
         w.seat_token,
         w.ix.pdas.buffer(&w.prover.pubkey(), &req),
-        dregg_mint(),
-        token_2022(),
+        DREGG_MINT_MAINNET,
+        TOKEN_2022,
         pqtlsn_sol_client::SYSTEM,
         // The builders' account, which the build fixes (`CreateRequest` and `Settle` take only it).
         w.builder_token,
     ];
     for ix in &ixs {
         for m in &ix.accounts {
-            assert!(known.contains(&m.pubkey), "an account no party names: {}", m.pubkey);
+            assert!(known.contains(&m.address), "an account no party names: {}", base58(&m.address));
         }
     }
     w.commit(req, &s).unwrap();
@@ -1082,8 +1128,8 @@ fn commit_refuses_another_context_and_other_kinds() {
     for (what, c) in [
         ("another program", canned::Context { program_id: [1; 32], ..ctx }),
         ("another genesis", canned::Context { genesis: [1; 32], ..ctx }),
-        ("another request", canned::Context { request_account: w.ix.pdas.request(&w.requester.pubkey(), 17).to_bytes(), ..ctx }),
-        ("another submitter", canned::Context { submitter: w.requester.pubkey().to_bytes(), ..ctx }),
+        ("another request", canned::Context { request_account: w.ix.pdas.request(&w.requester.pubkey(), 17), ..ctx }),
+        ("another submitter", canned::Context { submitter: w.requester.pubkey(), ..ctx }),
     ] {
         refused(&mut w, &canned::session(&c, sats, [16; 32], records.clone()), what);
     }
@@ -1095,9 +1141,8 @@ fn commit_refuses_another_context_and_other_kinds() {
     // Kind 3: a resumed statement over this request's context, server and template.
     let resumed = Statement::Resumed(Resumed { core: good.statement.core, position: NotaryPosition::OffPath, resp_commit: good.resp_commit });
     let p = w.prover.insecure_clone();
-    let buf = good.buffer();
-    let ix = w.ix.commit(p.pubkey(), req, w.seat, &resumed.to_bytes(), buf.len() as u32);
-    let e = w.send("commit", &w.with_buffer(req, buf.len(), &p, ix), &[&p]).unwrap_err();
+    let (resumed, buf) = (resumed.to_bytes(), good.buffer());
+    let e = w.send("commit", &w.with_buffer(&w.commitment(req, &p, &good, &resumed, &buf)), &[&p]).unwrap_err();
     assert!(e.contains("Custom(3)"), "a resumed statement (kind 3): {e}");
     assert_eq!(w.state(&req), rq::CLAIMED);
     // The statement of this request's own context commits.
@@ -1138,13 +1183,13 @@ fn commit_refusals() {
     // Junk commitment from a key other than the submitter.
     let other = Keypair::new();
     w.svm.airdrop(&other.pubkey(), 1_000_000_000).unwrap();
-    let ix = w.ix.commit(other.pubkey(), req, w.seat, &good.statement_bytes(), good.buffer().len() as u32);
+    let (statement, buf) = (good.statement_bytes(), good.buffer());
+    let ix = w.commitment(req, &other, &good, &statement, &buf).commit();
     assert!(w.send("commit", &[ix], &[&other]).is_err(), "non-submitter");
     // The commitment carries no pad: the pad goes on-chain only at the seal, once `R` is fixed.
     let p = w.prover.insecure_clone();
-    let buf = good.buffer();
-    let ix = w.ix.commit(p.pubkey(), req, w.seat, &good.statement_bytes(), buf.len() as u32);
-    w.send("commit", &w.with_buffer(req, buf.len(), &p, ix), &[&p]).unwrap();
+    let c = w.commitment(req, &p, &good, &statement, &buf);
+    w.send("commit", &w.with_buffer(&c), &[&p]).unwrap();
     let d = w.data(&req);
     assert_eq!(d[rq::PAD..rq::PAD + 32], [0; 32], "no pad before the seal");
     assert_eq!(
@@ -1153,15 +1198,14 @@ fn commit_refusals() {
         "the pad commitment, from the statement"
     );
     assert!(w.commit(req, &good).is_err(), "a second commitment under the authenticated engine is a reroll");
-    w.upload(req, &buf, &p).unwrap();
+    w.upload(&c, &p).unwrap();
     // sol-review-3 H1: the pad and salt must open the statement's pad commitment.
     for (what, pad, salt) in [("another pad", [1; 32], good.salt), ("another salt", good.pad, [2; 32])] {
-        let s = canned::Session { pad, salt, ..good.clone() };
-        let e = w.seal(req, &s, &p).unwrap_err();
+        let e = w.seal(&Commitment { pad, salt, ..c }, &p).unwrap_err();
         assert!(e.contains("Custom(21)"), "{what}: {e}");
         assert_eq!(w.state(&req), rq::CLAIMED, "{what}: not sealed");
     }
-    w.seal(req, &good, &p).unwrap();
+    w.seal(&c, &p).unwrap();
     assert_eq!(w.data(&req)[rq::PAD..rq::PAD + 32], good.pad, "the pad, at the seal");
     // The release: a masked secret that, xor the posted pad, is not the committed secret lands
     // nothing (the transaction fails whole: its leaf is not spent); the seat's true one releases;
@@ -1235,7 +1279,7 @@ fn the_release_is_taken_once_and_only_in_its_window() {
     let sats = [0x35; 32];
     let s = canned::session(&w.context(req), sats, [35; 32], canned::records(&spec, &sats));
     w.commit(req, &s).unwrap();
-    w.svm.warp_to_slot(w.release_end(&req) + 1);
+    w.warp(w.release_end(&req) + 1);
     assert!(w.release(req, &s, 135).is_err(), "past the release window");
 }
 
@@ -1248,24 +1292,24 @@ fn a_commitment_at_the_deadline_leaves_the_seats_their_release_window() {
     let sats = [0x32; 32];
     let s = canned::session(&w.context(req), sats, [32; 32], canned::records(&canned::Spec::new(&http("{\"data\":{\"price\":4}}")), &sats));
     let deadline = u64::from_le_bytes(w.data(&req)[rq::DEADLINE_SLOT..rq::DEADLINE_SLOT + 8].try_into().unwrap());
-    w.svm.warp_to_slot(deadline - 5);
+    w.warp(deadline - 5);
     w.commit(req, &s).unwrap();
-    w.svm.warp_to_slot(deadline + 1);
+    w.warp(deadline + 1);
     assert!(w.settle(req).is_err(), "the seat's release window is still open");
-    w.svm.warp_to_slot(deadline - 5 + rq::RELEASE_WINDOW_SLOTS);
+    w.warp(deadline - 5 + rq::RELEASE_WINDOW_SLOTS);
     w.release(req, &s, 132).unwrap();
     assert_eq!(w.state(&req), rq::RELEASED);
     // Released after the deadline: anyone opens it whenever.
-    w.svm.warp_to_slot(deadline + 1_000);
+    w.warp(deadline + 1_000);
     w.open(req).unwrap();
     assert_eq!(w.state(&req), rq::FULFILLED);
     // The control: past the window a release is refused and the request expires, the seat silent.
     let req2 = w.create_request_with(33, &price_query(), 400, 400);
     let s2 = canned::session(&w.context(req2), sats, [33; 32], s.records.clone());
     let deadline2 = u64::from_le_bytes(w.data(&req2)[rq::DEADLINE_SLOT..rq::DEADLINE_SLOT + 8].try_into().unwrap());
-    w.svm.warp_to_slot(deadline2 - 5);
+    w.warp(deadline2 - 5);
     w.commit(req2, &s2).unwrap();
-    w.svm.warp_to_slot(deadline2 - 5 + rq::RELEASE_WINDOW_SLOTS + 1);
+    w.warp(deadline2 - 5 + rq::RELEASE_WINDOW_SLOTS + 1);
     assert!(w.release(req2, &s2, 133).is_err(), "past the release window");
     w.settle(req2).unwrap();
     assert_eq!(w.data(&req2)[rq::RESULT_CODE..rq::RESULT_CODE + 4], rq::EXPIRED_SEAT_SILENT.to_le_bytes());
@@ -1355,11 +1399,11 @@ fn a_reused_leaf_is_refused_and_stake_and_slashing_are_gone() {
     let p = w.payer.pubkey();
     let tok = token_acct(&mut w.svm, &p, 1_000_000);
     let accounts = vec![
-        AccountMeta::new(p, true),
-        AccountMeta::new(w.seat, false),
-        AccountMeta::new(tok, false),
-        AccountMeta::new_readonly(dregg_mint(), false),
-        AccountMeta::new_readonly(token_2022(), false),
+        AccountMeta::writable_signer(p),
+        AccountMeta::writable(w.seat),
+        AccountMeta::writable(tok),
+        AccountMeta::readonly(DREGG_MINT_MAINNET),
+        AccountMeta::readonly(TOKEN_2022),
     ];
     // Stake and slashing (5, 14, 15, 18, 20, 22); seat sets and what only they had: their creation
     // (3, 27), a release, rotation and expiry naming a seat index (9, 4, 17), the reconstruction
@@ -1368,7 +1412,7 @@ fn a_reused_leaf_is_refused_and_stake_and_slashing_are_gone() {
     for tag in [3u8, 4, 5, 9, 10, 14, 15, 16, 17, 18, 19, 20, 22, 27, 28, 29, 36] {
         let mut data = vec![tag, 0];
         data.extend(1_000u64.to_le_bytes());
-        let ix = Instruction { program_id: w.program, accounts: accounts.clone(), data };
+        let ix = Instruction { program: w.program, accounts: accounts.clone(), data };
         let e = w.send("retired", &[ix], &[]).unwrap_err();
         assert!(e.contains("InvalidInstructionData"), "tag {tag}: {e}");
     }
@@ -1382,8 +1426,8 @@ fn rotation_replaces_a_seats_root_and_logs_it() {
     let new_pk = new.public_key();
     let exp = SEAT_EXPIRY + 5;
     let d = pqtlsn_sol_wire::ix::Rotation {
-        program_id: w.program.to_bytes(),
-        seat: w.seat.to_bytes(),
+        program_id: w.program,
+        seat: w.seat,
         epoch: 0,
         new_pk_seed: new_pk[..20].try_into().unwrap(),
         new_pk_root: new_pk[20..].try_into().unwrap(),
@@ -1405,7 +1449,7 @@ fn rotation_replaces_a_seats_root_and_logs_it() {
     // The seat and the new key's record (review K1): no log of the keys it held.
     let rot = w.ix.rotate_seat_root(w.payer.pubkey(), w.seat, &new_pk, exp, &sig);
     let record = w.ix.pdas.key(&new_pk);
-    assert_eq!(rot.accounts.iter().map(|m| m.pubkey).collect::<Vec<_>>(), [w.payer.pubkey(), w.seat, record, pqtlsn_sol_client::SYSTEM]);
+    assert_eq!(rot.accounts.iter().map(|m| m.address).collect::<Vec<_>>(), [w.payer.pubkey(), w.seat, record, pqtlsn_sol_client::SYSTEM]);
     w.send("rotate", &[rot], &[]).unwrap();
     assert_eq!(w.data(&record), pqtlsn_sol_wire::account::key::MAGIC);
     assert_eq!(pqtlsn_sol_wire::account::seat::link_key(&w.data(&w.seat)), Some(LINK_KEY), "a rotation keeps the link key");
@@ -1442,8 +1486,8 @@ fn a_key_is_accepted_once_so_a_leaf_never_signs_twice() {
     w.release(req, &s, 4).unwrap();
     let rotation = |w: &World, epoch: u32, to: &[u8; 40], exp: u64| {
         pqtlsn_sol_wire::ix::Rotation {
-            program_id: w.program.to_bytes(),
-            seat: w.seat.to_bytes(),
+            program_id: w.program,
+            seat: w.seat,
             epoch,
             new_pk_seed: to[..20].try_into().unwrap(),
             new_pk_root: to[20..].try_into().unwrap(),
@@ -1491,7 +1535,7 @@ fn opens_its_own_address(w: &World) -> bool {
     let d = w.data(&w.seat);
     let owner: [u8; 32] = d[st::OWNER..st::OWNER + 32].try_into().unwrap();
     let digest = st::digest(&Keccak256, &owner, &st::opening(&d).expect("a live seat")).unwrap();
-    Address::find_program_address(&[pqtlsn_sol_wire::account::SEAT_SEED, &digest], &w.program).0 == w.seat
+    pda(&[pqtlsn_sol_wire::account::SEAT_SEED, &digest], &w.program) == w.seat
 }
 
 /// Review K3 (Kimi, program): `ExpireSeat` ends the key in its own slot, so the expired key can
@@ -1512,8 +1556,8 @@ fn an_expired_key_is_dead_in_the_slot_it_was_expired() {
     let new = JortsKey::generate([0x85; 32], [0x86; 20]);
     let new_pk = new.public_key();
     let d = pqtlsn_sol_wire::ix::Rotation {
-        program_id: w.program.to_bytes(),
-        seat: w.seat.to_bytes(),
+        program_id: w.program,
+        seat: w.seat,
         epoch: 0,
         new_pk_seed: new_pk[..20].try_into().unwrap(),
         new_pk_root: new_pk[20..].try_into().unwrap(),
@@ -1544,7 +1588,7 @@ fn an_expired_seat_cannot_release() {
     assert!(w.last_logs.iter().any(|l| l.starts_with("Program data: ")), "expiry event logged");
     assert!(opens_its_own_address(&w), "a seat whose expiry was lowered still opens its address from its own bytes");
     let (slot, _) = w.now();
-    w.svm.warp_to_slot(slot + 1);
+    w.warp(slot + 1);
     assert!(w.release(req, &s, 31).is_err(), "expired seat");
     assert_eq!(w.state(&req), rq::COMMITTED);
 }
@@ -1557,9 +1601,9 @@ fn committed_but_never_released_is_the_seats_silence_at_the_deadline() {
     let s = canned::session(&w.context(req), sats, [10; 32], canned::records(&canned::Spec::new(&http("{\"data\":{\"price\":1}}")), &sats));
     w.commit(req, &s).unwrap();
     // The seat stays silent.
-    w.svm.warp_to_slot(w.now().0 + CLAIM_WINDOW + 1);
+    w.warp(w.now().0 + CLAIM_WINDOW + 1);
     assert!(w.settle(req).is_err(), "before the deadline");
-    w.svm.warp_to_slot(w.now().0 + 3_000);
+    w.warp(w.now().0 + 3_000);
     assert!(w.release(req, &s, 51).is_err(), "a release after the deadline");
     let (br, bp) = (w.balance(&w.requester_token), w.balance(&w.prover_token));
     w.settle(req).unwrap();
@@ -1587,7 +1631,7 @@ fn a_released_answer_cannot_be_withheld_anyone_opens_it() {
     assert_eq!(w.state(&req), rq::RELEASED);
     // The prover opens nothing; long after the deadline the request is still released, not lost.
     let deadline = u64::from_le_bytes(w.data(&req)[rq::DEADLINE_SLOT..rq::DEADLINE_SLOT + 8].try_into().unwrap());
-    w.svm.warp_to_slot(deadline + 100_000);
+    w.warp(deadline + 100_000);
     assert!(w.settle(req).is_err(), "released and not opened: nothing to settle yet");
     w.open(req).unwrap();
     assert_eq!(w.state(&req), rq::FULFILLED);
@@ -1607,9 +1651,9 @@ fn a_late_release_opens_after_the_deadline_and_pays() {
     let s = canned::session(&w.context(req), sats, [14; 32], canned::records(&canned::Spec::new(&http("{\"data\":{\"price\":7}}")), &sats));
     w.commit(req, &s).unwrap();
     let deadline = u64::from_le_bytes(w.data(&req)[rq::DEADLINE_SLOT..rq::DEADLINE_SLOT + 8].try_into().unwrap());
-    w.svm.warp_to_slot(deadline);
+    w.warp(deadline);
     w.release(req, &s, 70).unwrap();
-    w.svm.warp_to_slot(deadline + 10);
+    w.warp(deadline + 10);
     w.open(req).unwrap();
     assert_eq!(w.state(&req), rq::FULFILLED);
     let bp = w.balance(&w.prover_token);
@@ -1622,30 +1666,28 @@ fn a_late_release_opens_after_the_deadline_and_pays() {
 #[test]
 fn consumer_program_asks_by_cpi_and_reads_the_answer_without_cpi() {
     use pqtlsn_sol_consumer::layout as L;
-    use solana_instruction::AccountMeta;
     let mut w = World::new();
-    let consumer_prog = Address::new_from_array([0xc0; 32]);
-    let so = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../target/deploy/pqtlsn_sol_consumer.so");
-    w.svm.add_program_from_file(consumer_prog, so).unwrap();
-    let consumer = Address::find_program_address(&[L::SEED], &consumer_prog).0;
+    let consumer_prog = [0xc0; 32];
+    let so = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../target/deploy/litesvm/pqtlsn_sol_consumer.so");
+    w.svm.add_program_from_file(consumer_prog, so).expect("the example consumer built for LiteSVM (sol/client/tests/escrow.rs says how)");
+    let consumer = pda(&[L::SEED], &consumer_prog);
     let p = w.payer.pubkey();
     // Name the payer the consumer's upgrade authority.
     let pd = program_data(&consumer_prog);
     let mut a = w.svm.get_account(&pd).unwrap();
     a.data[12] = 1;
-    a.data[13..45].copy_from_slice(&p.to_bytes());
+    a.data[13..45].copy_from_slice(&p);
     w.svm.set_account(pd, a).unwrap();
     let url = b"https://api.example.com/v1/price?symbol=DREGG";
     let (sol_program, pdas, set) = (w.program, w.ix.pdas, w.seat);
     let init_data = |q: &Query| {
         let mut d = vec![0u8];
-        d.extend(sol_program.as_ref());
         d.extend(600u32.to_le_bytes());
-        d.extend(p.to_bytes());
+        d.extend(p);
         for v in [PROVER_FEE, SEAT_FEE, 2_000, CLAIM_WINDOW] {
             d.extend(v.to_le_bytes());
         }
-        d.extend(set.to_bytes());
+        d.extend(set);
         d.extend(SPKI);
         d.push(SERVER_NAME.len() as u8);
         d.extend(SERVER_NAME);
@@ -1658,12 +1700,12 @@ fn consumer_program_asks_by_cpi_and_reads_the_answer_without_cpi() {
         d
     };
     let init = |who: Address, d: Vec<u8>| Instruction {
-        program_id: consumer_prog,
+        program: consumer_prog,
         accounts: vec![
-            AccountMeta::new(who, true),
-            AccountMeta::new(consumer, false),
-            AccountMeta::new_readonly(pqtlsn_sol_client::SYSTEM, false),
-            AccountMeta::new_readonly(pd, false),
+            AccountMeta::writable_signer(who),
+            AccountMeta::writable(consumer),
+            AccountMeta::readonly(pqtlsn_sol_client::SYSTEM),
+            AccountMeta::readonly(pd),
         ],
         data: d,
     };
@@ -1675,20 +1717,20 @@ fn consumer_program_asks_by_cpi_and_reads_the_answer_without_cpi() {
     w.send("consumer_init", &[init(p, init_data(&price_query()))], &[]).unwrap();
     let consumer_token = token_acct(&mut w.svm, &consumer, 10 * ESCROWED);
 
-    let m = |a: Address, wr: bool| if wr { AccountMeta::new(a, false) } else { AccountMeta::new_readonly(a, false) };
+    let m = |a: Address, wr: bool| if wr { AccountMeta::writable(a) } else { AccountMeta::readonly(a) };
     let ask = |w: &World, asker: Address, nonce: u64| {
         let req = w.ix.pdas.request(&consumer, nonce);
         Instruction {
-            program_id: consumer_prog,
+            program: consumer_prog,
             accounts: vec![
-                AccountMeta::new(asker, true),
+                AccountMeta::writable_signer(asker),
                 m(consumer, false),
                 m(req, true),
                 m(w.ix.pdas.escrow(&req), true),
                 m(w.seat, true),
                 m(consumer_token, true),
-                m(dregg_mint(), false),
-                m(token_2022(), false),
+                m(DREGG_MINT_MAINNET, false),
+                m(TOKEN_2022, false),
                 m(pqtlsn_sol_client::SYSTEM, false),
                 m(w.program, false),
                 m(w.builder_token, false),
@@ -1709,7 +1751,7 @@ fn consumer_program_asks_by_cpi_and_reads_the_answer_without_cpi() {
     assert_eq!(d[rq::QUERY..rq::QUERY + L::QUERY_LEN], price_query().encode()[..], "the consumer's own query");
 
     let use_ix = |nonce: u64| Instruction {
-        program_id: consumer_prog,
+        program: consumer_prog,
         accounts: vec![m(consumer, true), m(pdas.request(&consumer, nonce), false)],
         data: [vec![2u8], nonce.to_le_bytes().to_vec()].concat(),
     };
@@ -1717,7 +1759,7 @@ fn consumer_program_asks_by_cpi_and_reads_the_answer_without_cpi() {
 
     let pr = w.prover.insecure_clone();
     w.send("claim", &[w.ix.claim(pr.pubkey(), req)], &[&pr]).unwrap();
-    w.svm.warp_to_slot(w.now().0 + 1);
+    w.warp(w.now().0 + 1);
     let sats = [0x61; 32];
     let mut spec = canned::Spec::new(&http(&body_of(500)));
     spec.tickets = 1;
@@ -1775,22 +1817,22 @@ fn consumer_program_asks_by_cpi_and_reads_the_answer_without_cpi() {
     // Close: by the admin only, once the request settled; the residue to the consumer's token
     // account, the rent to the admin who paid it when asking (not stranded in the consumer).
     let close_ix = |caller: Address, payer: Address| Instruction {
-        program_id: consumer_prog,
+        program: consumer_prog,
         accounts: vec![
-            AccountMeta::new_readonly(caller, true),
+            AccountMeta::readonly_signer(caller),
             m(consumer, false),
             m(req, true),
             m(pdas.escrow(&req), true),
             m(consumer_token, true),
-            m(dregg_mint(), false),
-            m(token_2022(), false),
+            m(DREGG_MINT_MAINNET, false),
+            m(TOKEN_2022, false),
             m(payer, true),
             m(sol_program, false),
         ],
         data: vec![3u8],
     };
     assert!(w.send("consumer_close", &[close_ix(p, p)], &[]).is_err(), "not settled yet");
-    w.svm.warp_to_slot(w.release_end(&req) + 1);
+    w.warp(w.release_end(&req) + 1);
     w.send("settle", &[w.ix.settle(req, set, w.prover_token, consumer_token, w.seat_token)], &[]).unwrap();
     w.send("close_buffer", &[w.ix.close_buffer(req, w.prover.pubkey())], &[]).unwrap();
     assert!(w.send_signed_v0("consumer_close", &[close_ix(stranger.pubkey(), p)], &stranger).is_err(), "only the admin closes");
@@ -1814,7 +1856,7 @@ fn a_request_closes_after_settlement_and_its_rent_goes_to_its_payer() {
     let close = |w: &mut World, to: Address| w.send("close", &[w.ix.close_request(r.pubkey(), req, rt, to)], &[&r]);
     assert!(close(&mut w, payer).is_err(), "not settled");
     // Expire it uncommitted (past the deadline) and settle.
-    w.svm.warp_to_slot(w.now().0 + DEADLINE_IN + 1);
+    w.warp(w.now().0 + DEADLINE_IN + 1);
     w.settle(req).unwrap();
     assert!(close(&mut w, r.pubkey()).is_err(), "the rent is not the requester's");
     let stranger = Keypair::new();
@@ -1834,7 +1876,7 @@ fn a_request_closes_after_settlement_and_its_rent_goes_to_its_payer() {
 #[test]
 fn the_workers_are_paid_without_the_requesters_token_account() {
     let mut w = World::new();
-    let gone = Address::new_unique();
+    let gone = unique();
     // Fulfilled: nothing owed to the requester, whose account does not exist.
     let req = happy(&mut w, 97, &canned::Spec::new(&http("{\"data\":{\"price\":7}}")));
     let (bp, bs) = (w.balance(&w.prover_token), w.earned());
@@ -1910,7 +1952,7 @@ fn a_seat_closes_at_once_and_what_named_it_settles_or_expires() {
     // The tombstone: the magic and the owner, its rent kept; the rest comes back at once.
     let tomb = w.lamports(&w.seat);
     let d = w.data(&w.seat);
-    assert_eq!((d.len(), &d[..8], &d[st::CLOSED_OWNER..]), (st::CLOSED_LEN, &st::CLOSED_MAGIC[..], &owner.pubkey().to_bytes()[..]));
+    assert_eq!((d.len(), &d[..8], &d[st::CLOSED_OWNER..]), (st::CLOSED_LEN, &st::CLOSED_MAGIC[..], &owner.pubkey()[..]));
     assert_eq!(w.lamports(&owner.pubkey()), before + rent - tomb);
     // The release that landed before the close is paid to the owner the tombstone keeps.
     w.settle(done).unwrap();
@@ -1923,7 +1965,7 @@ fn a_seat_closes_at_once_and_what_named_it_settles_or_expires() {
     assert_eq!((w.balance(&w.requester_token) - br, w.earned()), (ESCROWED, SEAT_FEE));
     // The open one may still be claimed, but nothing it commits is released; at its deadline it
     // expires as any unreleased request does.
-    w.svm.warp_to_slot(u64::from_le_bytes(w.data(&unclaimed)[rq::DEADLINE_SLOT..rq::DEADLINE_SLOT + 8].try_into().unwrap()) + 1);
+    w.warp(u64::from_le_bytes(w.data(&unclaimed)[rq::DEADLINE_SLOT..rq::DEADLINE_SLOT + 8].try_into().unwrap()) + 1);
     let br = w.balance(&w.requester_token);
     w.settle(unclaimed).unwrap();
     assert_eq!(w.balance(&w.requester_token) - br, ESCROWED);
@@ -1962,7 +2004,7 @@ fn a_self_proving_request_commits_without_a_claim_and_pays_only_the_seat() {
     assert_eq!(br - w.balance(&w.requester_token), SEAT_FEE + BUILDER_ON_SEAT, "the seat fee and its builders' share only");
     let d = w.data(&req);
     assert_eq!((d[rq::STATE], d[rq::MODE]), (rq::CLAIMED, rq::MODE_SELF));
-    assert_eq!(d[rq::SUBMITTER..rq::SUBMITTER + 32], w.requester.pubkey().to_bytes());
+    assert_eq!(d[rq::SUBMITTER..rq::SUBMITTER + 32], w.requester.pubkey());
     assert_eq!(rq::template_bytes(&d), Some(&[][..]), "mode A may keep its template to itself");
     let p = w.prover.insecure_clone();
     assert!(w.send("claim", &[w.ix.claim(p.pubkey(), req)], &[&p]).is_err(), "a claim on it");
@@ -1972,7 +2014,7 @@ fn a_self_proving_request_commits_without_a_claim_and_pays_only_the_seat() {
     let s = canned::session(&w.context(req), sats, [100; 32], records.clone());
     assert!(w.commit(req, &s).is_err(), "a commit by any other key");
     let mut ctx = w.context(req);
-    ctx.submitter = w.requester.pubkey().to_bytes();
+    ctx.submitter = w.requester.pubkey();
     let s = canned::session(&ctx, sats, [100; 32], records);
     let r = w.requester.insecure_clone();
     w.commit_by(req, &s, &r).unwrap();
@@ -1987,9 +2029,9 @@ fn a_self_proving_request_commits_without_a_claim_and_pays_only_the_seat() {
     assert_eq!(w.built() - bb, BUILDER_ON_SEAT, "the builders' share of the seat fee");
     // Uncommitted by the deadline: no reopening (nobody else may prove it), every fee back.
     let req = w.create_self(101, &price_query()).unwrap();
-    w.svm.warp_to_slot(w.now().0 + CLAIM_WINDOW + 1);
+    w.warp(w.now().0 + CLAIM_WINDOW + 1);
     assert!(w.settle(req).is_err(), "no claim window to lapse: only the deadline ends it");
-    w.svm.warp_to_slot(w.now().0 + DEADLINE_IN);
+    w.warp(w.now().0 + DEADLINE_IN);
     let (br, bb) = (w.balance(&w.requester_token), w.built());
     w.settle(req).unwrap();
     assert_eq!(w.data(&req)[rq::RESULT_CODE..rq::RESULT_CODE + 4], rq::EXPIRED_UNCOMMITTED.to_le_bytes());
@@ -2052,7 +2094,7 @@ fn a_closed_seat_cannot_come_back_at_its_address() {
     w.send("close_seat", &[w.ix.close_seat(owner.pubkey(), pinned)], &[&owner]).unwrap();
     // A tombstone stays: the magic and the owner, its rent kept, the rest back to the owner.
     assert_eq!(w.data(&pinned)[..8], st::CLOSED_MAGIC);
-    assert_eq!(st::owner(&w.data(&pinned)), Some(owner.pubkey().to_bytes()));
+    assert_eq!(st::owner(&w.data(&pinned)), Some(owner.pubkey()));
     let tomb = w.lamports(&pinned);
     assert!(tomb > 0);
     assert_eq!(w.lamports(&owner.pubkey()), before + rent - tomb);
@@ -2062,7 +2104,7 @@ fn a_closed_seat_cannot_come_back_at_its_address() {
     w.send("create_seat", &[w.ix.create_seat(owner.pubkey(), &GENESIS, &pk, SEAT_EXPIRY, &LINK_KEY)], &[&owner]).unwrap();
     // Another key under the pinned address, through the new tag or the retired ones: refused.
     let mut forged = w.ix.create_seat(owner.pubkey(), &GENESIS, &pk, SEAT_EXPIRY + 1, &LINK_KEY);
-    forged.accounts[1].pubkey = pinned;
+    forged.accounts[1].address = pinned;
     assert!(w.send("forged_address", &[forged.clone()], &[&owner]).is_err());
     for tag in [3u8, 27] {
         let mut old = forged.clone();
@@ -2075,7 +2117,7 @@ fn a_closed_seat_cannot_come_back_at_its_address() {
     assert_eq!(w.data(&pinned)[..8], st::CLOSED_MAGIC);
     // A seat in the owner's name, not signed by the owner: refused.
     let mut unsigned = w.ix.create_seat(owner.pubkey(), &GENESIS, &pk, SEAT_EXPIRY + 2, &LINK_KEY);
-    unsigned.accounts[0] = AccountMeta::new(owner.pubkey(), false);
+    unsigned.accounts[0] = AccountMeta::writable(owner.pubkey());
     assert!(w.send("unsigned", &[unsigned], &[]).is_err());
     // A request naming the closed seat is refused.
     assert!(w.create_self(92, &price_query()).is_err());
@@ -2102,28 +2144,29 @@ fn lamports_sent_to_a_buffer_before_it_exists_do_not_stop_the_commit() {
         let at = w.ix.pdas.buffer(&p.pubkey(), &req);
         let mut d = 2u32.to_le_bytes().to_vec();
         d.extend(gift.to_le_bytes());
-        let to = vec![AccountMeta::new(stranger.pubkey(), true), AccountMeta::new(at, false)];
-        w.send("prefund", &[Instruction { program_id: pqtlsn_sol_client::SYSTEM, accounts: to, data: d }], &[&stranger]).unwrap();
+        let to = vec![AccountMeta::writable_signer(stranger.pubkey()), AccountMeta::writable(at)];
+        w.send("prefund", &[Instruction { program: pqtlsn_sol_client::SYSTEM, accounts: to, data: d }], &[&stranger]).unwrap();
         // What the client sent before: `CreateAccountWithSeed`, refused on a funded address.
         let rent = w.svm.minimum_balance_for_rent_exemption(rq::BUFFER_HEAD + buf.len());
-        let seed = pqtlsn_sol_client::buffer_seed(&req);
+        let seed = rq::buffer_seed(&req);
         let mut d = 3u32.to_le_bytes().to_vec();
-        d.extend(p.pubkey().as_ref());
+        d.extend(p.pubkey());
         d.extend((seed.len() as u64).to_le_bytes());
-        d.extend(seed.as_bytes());
+        d.extend(seed);
         d.extend(rent.to_le_bytes());
         d.extend(((rq::BUFFER_HEAD + buf.len()) as u64).to_le_bytes());
-        d.extend(w.ix.pdas.program.as_ref());
-        let to = vec![AccountMeta::new(p.pubkey(), true), AccountMeta::new(at, false)];
-        let old = Instruction { program_id: pqtlsn_sol_client::SYSTEM, accounts: to, data: d };
-        let commit = w.ix.commit(p.pubkey(), req, w.seat, &s.statement_bytes(), buf.len() as u32);
+        d.extend(w.ix.pdas.program);
+        let to = vec![AccountMeta::writable_signer(p.pubkey()), AccountMeta::writable(at)];
+        let old = Instruction { program: pqtlsn_sol_client::SYSTEM, accounts: to, data: d };
+        let statement = s.statement_bytes();
+        let commit = w.commitment(req, &p, &s, &statement, &buf).commit();
         let e = w.send("create_with_seed_and_commit", &[old, commit], &[&p]).unwrap_err();
         assert!(e.contains("AccountAlreadyInUse") || e.contains("already in use"), "gift {gift}: {e}");
         w.commit_by(req, &s, &p).unwrap();
         assert_eq!(w.state(&req), rq::COMMITTED, "gift {gift}: committed and sealed");
         assert_eq!(w.buffer_of(req), at);
         let acct = w.svm.get_account(&at).unwrap();
-        assert_eq!((acct.owner, acct.data.len()), (w.ix.pdas.program, rq::BUFFER_HEAD + buf.len()));
+        assert_eq!((raw(&acct.owner), acct.data.len()), (w.ix.pdas.program, rq::BUFFER_HEAD + buf.len()));
         assert_eq!(acct.lamports, rent + gift, "gift {gift}: the submitter's rent and the gift");
     }
 }
@@ -2140,25 +2183,25 @@ fn a_buffer_made_for_one_request_cannot_be_claimed_by_another() {
     let victim = w.create_request(301, &price_query());
     let sats = [0x31; 32];
     let s = canned::session(&w.context(victim), sats, [0x31; 32], canned::records(&spec, &sats));
-    let buf = s.buffer();
+    let (statement, buf) = (s.statement_bytes(), s.buffer());
     let p = w.prover.insecure_clone();
-    let create = w.create_buffer(victim, buf.len(), &p);
-    w.send("create_buffer", &create, &[&p]).unwrap();
+    let c = w.commitment(victim, &p, &s, &statement, &buf);
+    w.send("create_buffer", &w.create_buffer(&c), &[&p]).unwrap();
     let victims_buffer = w.ix.pdas.buffer(&p.pubkey(), &victim);
     // The attacker: its own self-proving request, committed with the victim's buffer.
     let attacker = w.requester.insecure_clone();
     let theirs = w.create_self(302, &price_query()).unwrap();
-    let ctx = canned::Context { submitter: attacker.pubkey().to_bytes(), ..w.context(theirs) };
+    let ctx = canned::Context { submitter: attacker.pubkey(), ..w.context(theirs) };
     let sa = canned::session(&ctx, [0x32; 32], [0x32; 32], canned::records(&spec, &[0x32; 32]));
-    let mut ix = w.ix.commit(attacker.pubkey(), theirs, w.seat, &sa.statement_bytes(), buf.len() as u32);
-    ix.accounts[3].pubkey = victims_buffer;
+    let theirs_statement = sa.statement_bytes();
+    let mut ix = w.commitment(theirs, &attacker, &sa, &theirs_statement, &buf).commit();
+    ix.accounts[3].address = victims_buffer;
     assert!(w.send("commit_foreign_buffer", &[ix], &[&attacker]).is_err(), "another request's buffer");
     assert_eq!(w.data(&victims_buffer)[..32], [0u8; 32]);
     // The victim commits with it, uploads and seals.
-    let ix = w.ix.commit(p.pubkey(), victim, w.seat, &s.statement_bytes(), buf.len() as u32);
-    w.send("commit", &[ix], &[&p]).unwrap();
-    w.upload(victim, &buf, &p).unwrap();
-    w.seal(victim, &s, &p).unwrap();
+    w.send("commit", &[c.commit()], &[&p]).unwrap();
+    w.upload(&c, &p).unwrap();
+    w.seal(&c, &p).unwrap();
     assert_eq!(w.buffer_of(victim), victims_buffer);
 }
 
@@ -2174,14 +2217,14 @@ fn a_claim_that_lapses_unsealed_reopens_and_its_buffer_goes_back() {
     let records = canned::records(&canned::Spec::new(&http("{\"data\":{\"price\":3}}")), &sats);
     let s = canned::session(&w.context(req), sats, [70; 32], records.clone());
     let p = w.prover.insecure_clone();
-    let buf = s.buffer();
-    let ix = w.ix.commit(p.pubkey(), req, w.seat, &s.statement_bytes(), buf.len() as u32);
-    w.send("commit", &w.with_buffer(req, buf.len(), &p, ix), &[&p]).unwrap();
-    w.send_paid("write", &[w.ix.write(p.pubkey(), req, 0, &buf[..22])], &p, &[]).unwrap();
+    let (statement, buf) = (s.statement_bytes(), s.buffer());
+    let c = w.commitment(req, &p, &s, &statement, &buf);
+    w.send("commit", &w.with_buffer(&c), &[&p]).unwrap();
+    w.send_paid("write", &[c.write(0, &buf[..22])], &p, &[]).unwrap();
     let orphan = w.buffer_of(req);
     assert!(w.settle(req).is_err(), "inside the window");
-    w.svm.warp_to_slot(w.now().0 + CLAIM_WINDOW + 1);
-    assert!(w.seal(req, &s, &p).is_err(), "seal after the window");
+    w.warp(w.now().0 + CLAIM_WINDOW + 1);
+    assert!(w.seal(&c, &p).is_err(), "seal after the window");
     let bp = w.balance(&w.prover_token);
     w.settle(req).unwrap();
     let d = w.data(&req);
@@ -2201,7 +2244,7 @@ fn a_claim_that_lapses_unsealed_reopens_and_its_buffer_goes_back() {
     assert_eq!(w.lamports(&p.pubkey()), before + rent);
     // The same prover claims again and fulfils, its buffer at the same address made anew.
     w.send("claim", &[w.ix.claim(p.pubkey(), req)], &[&p]).unwrap();
-    w.svm.warp_to_slot(w.now().0 + 1);
+    w.warp(w.now().0 + 1);
     let s2 = canned::session(&w.context(req), sats, [71; 32], records);
     w.commit(req, &s2).unwrap();
     w.release(req, &s2, 71).unwrap();
@@ -2221,19 +2264,19 @@ fn a_claim_on_a_lapsed_claim_reopens_and_takes_it_at_once() {
     w.svm.airdrop(&second.pubkey(), 1_000_000_000).unwrap();
     let e = w.send("claim", &[w.ix.claim(second.pubkey(), req)], &[&second]).unwrap_err();
     assert!(e.contains("Custom(1)"), "the first claim's window is still open: {e}");
-    w.svm.warp_to_slot(w.now().0 + CLAIM_WINDOW + 1);
+    w.warp(w.now().0 + CLAIM_WINDOW + 1);
     assert_eq!(w.state(&req), rq::CLAIMED, "lapsed, nobody reopened it");
     w.send("claim", &[w.ix.claim(second.pubkey(), req)], &[&second]).unwrap();
     let d = w.data(&req);
     assert_eq!((d[rq::STATE], d[rq::SETTLED]), (rq::CLAIMED, 0));
-    assert_eq!(d[rq::SUBMITTER..rq::SUBMITTER + 32], second.pubkey().to_bytes());
+    assert_eq!(d[rq::SUBMITTER..rq::SUBMITTER + 32], second.pubkey());
     assert_eq!(u64::from_le_bytes(d[rq::CLAIM_SLOT..rq::CLAIM_SLOT + 8].try_into().unwrap()), w.now().0);
     assert_eq!(w.balance(&w.ix.pdas.escrow(&req)), ESCROWED, "nothing moved");
     // The new claimant commits and fulfils; the lapsed one no longer can.
     let sats = [0x75; 32];
     let records = canned::records(&canned::Spec::new(&http("{\"data\":{\"price\":4}}")), &sats);
     let mut ctx = w.context(req);
-    ctx.submitter = second.pubkey().to_bytes();
+    ctx.submitter = second.pubkey();
     let s = canned::session(&ctx, sats, [75; 32], records);
     assert!(w.commit(req, &s).is_err(), "the lapsed claimant");
     w.commit_by(req, &s, &second).unwrap();
@@ -2243,7 +2286,7 @@ fn a_claim_on_a_lapsed_claim_reopens_and_takes_it_at_once() {
 
     // Lapsed past the deadline: no claim takes it; it expires.
     let late = w.create_request_with(76, &price_query(), 50, 10);
-    w.svm.warp_to_slot(w.now().0 + 51);
+    w.warp(w.now().0 + 51);
     let e = w.send("claim", &[w.ix.claim(second.pubkey(), late)], &[&second]).unwrap_err();
     assert!(e.contains("Custom(1)"), "past the deadline, a lapsed claim is not open: {e}");
 
@@ -2251,12 +2294,9 @@ fn a_claim_on_a_lapsed_claim_reopens_and_takes_it_at_once() {
     let (q, tpl) = (price_query().encode(), template_bytes());
     let p = w.prover.insecure_clone();
     let named = w
-        .create_claimed(&pqtlsn_sol_wire::ix::CreateRequest {
-            prover: p.pubkey().to_bytes(),
-            ..w.pool_terms(77, &q, &tpl, DEADLINE_IN, CLAIM_WINDOW)
-        })
+        .create_claimed(&pqtlsn_sol_wire::ix::CreateRequest { prover: p.pubkey(), ..w.pool_terms(77, &q, &tpl, DEADLINE_IN, CLAIM_WINDOW) })
         .unwrap();
-    w.svm.warp_to_slot(w.now().0 + CLAIM_WINDOW + 1);
+    w.warp(w.now().0 + CLAIM_WINDOW + 1);
     let e = w.send("claim", &[w.ix.claim(second.pubkey(), named)], &[&second]).unwrap_err();
     assert!(e.contains("Custom(27)"), "{e}");
     assert_eq!(w.state(&named), rq::CLAIMED, "a refused claim reopens nothing");
@@ -2460,13 +2500,13 @@ fn a_seal_on_the_deadline_slot_is_refused() {
         let s =
             canned::session(&w.context(req), sats, [nonce as u8; 32], canned::records(&canned::Spec::new(&http("{\"data\":{\"price\":4}}")), &sats));
         let deadline = u64::from_le_bytes(w.data(&req)[rq::DEADLINE_SLOT..rq::DEADLINE_SLOT + 8].try_into().unwrap());
-        w.svm.warp_to_slot(deadline - 2);
-        let buf = s.buffer();
-        let ix = w.ix.commit(p.pubkey(), req, w.seat, &s.statement_bytes(), buf.len() as u32);
-        w.send("commit", &w.with_buffer(req, buf.len(), &p, ix), &[&p]).unwrap();
-        w.upload(req, &buf, &p).unwrap();
-        w.svm.warp_to_slot(if at_deadline { deadline } else { deadline - 1 });
-        let r = w.seal(req, &s, &p);
+        w.warp(deadline - 2);
+        let (statement, buf) = (s.statement_bytes(), s.buffer());
+        let c = w.commitment(req, &p, &s, &statement, &buf);
+        w.send("commit", &w.with_buffer(&c), &[&p]).unwrap();
+        w.upload(&c, &p).unwrap();
+        w.warp(if at_deadline { deadline } else { deadline - 1 });
+        let r = w.seal(&c, &p);
         if at_deadline {
             let e = r.unwrap_err();
             assert!(e.contains("Custom(2)"), "a seal on the deadline slot: {e}");
@@ -2493,16 +2533,16 @@ fn a_pool_request_is_joint_and_only_its_named_prover_claims_it() {
     }
     let named = Keypair::new();
     w.svm.airdrop(&named.pubkey(), 1_000_000_000).unwrap();
-    let terms = pqtlsn_sol_wire::ix::CreateRequest { prover: named.pubkey().to_bytes(), ..w.pool_terms(210, &q, &tpl, DEADLINE_IN, CLAIM_WINDOW) };
+    let terms = pqtlsn_sol_wire::ix::CreateRequest { prover: named.pubkey(), ..w.pool_terms(210, &q, &tpl, DEADLINE_IN, CLAIM_WINDOW) };
     let req = w.create(&terms).unwrap();
-    assert_eq!(w.data(&req)[rq::PROVER..rq::PROVER + 32], named.pubkey().to_bytes());
+    assert_eq!(w.data(&req)[rq::PROVER..rq::PROVER + 32], named.pubkey());
     let p = w.prover.insecure_clone();
     let e = w.send("claim", &[w.ix.claim(p.pubkey(), req)], &[&p]).unwrap_err();
     assert!(e.contains("Custom(27)"), "a key the request does not name: {e}");
     assert_eq!(w.state(&req), rq::OPEN);
     w.send("claim", &[w.ix.claim(named.pubkey(), req)], &[&named]).unwrap();
     let d = w.data(&req);
-    assert_eq!((d[rq::STATE], &d[rq::SUBMITTER..rq::SUBMITTER + 32]), (rq::CLAIMED, &named.pubkey().to_bytes()[..]));
+    assert_eq!((d[rq::STATE], &d[rq::SUBMITTER..rq::SUBMITTER + 32]), (rq::CLAIMED, &named.pubkey()[..]));
     // A claim costs nothing but its transaction: the escrow holds the fees and nothing else.
     assert_eq!(w.balance(&w.ix.pdas.escrow(&req)), ESCROWED);
 }
@@ -2516,10 +2556,10 @@ fn a_released_request_nobody_opens_settles_after_the_open_grace() {
     let mut w = World::new();
     let (req, _) = up_to_release(&mut w, 40, &canned::Spec::new(&http("{\"data\":{\"price\":2}}")));
     let end = w.release_end(&req) + rq::OPEN_GRACE;
-    w.svm.warp_to_slot(end);
+    w.warp(end);
     let e = w.settle(req).unwrap_err();
     assert!(e.contains("Custom(13)"), "inside the open grace: {e}");
-    w.svm.warp_to_slot(end + 1);
+    w.warp(end + 1);
     let (bp, br, bs, bb) = (w.balance(&w.prover_token), w.balance(&w.requester_token), w.earned(), w.built());
     w.settle(req).unwrap();
     assert_eq!(w.balance(&w.prover_token), bp, "no outcome: no prover fee");
@@ -2542,7 +2582,7 @@ fn a_released_request_nobody_opens_settles_after_the_open_grace() {
 fn anyone_closes_a_settled_request_after_the_close_grace() {
     let mut w = World::new();
     let req = w.create_request(91, &price_query());
-    w.svm.warp_to_slot(w.now().0 + DEADLINE_IN + 1);
+    w.warp(w.now().0 + DEADLINE_IN + 1);
     w.settle(req).unwrap();
     let settled = u64::from_le_bytes(w.data(&req)[rq::SETTLE_SLOT..rq::SETTLE_SLOT + 8].try_into().unwrap());
     assert_eq!(settled, w.now().0, "the settlement's slot");
@@ -2554,14 +2594,14 @@ fn anyone_closes_a_settled_request_after_the_close_grace() {
     let mut e = w.svm.get_account(&escrow).unwrap();
     e.data[64..72].copy_from_slice(&9u64.to_le_bytes());
     w.svm.set_account(escrow, e).unwrap();
-    w.svm.warp_to_slot(settled + rq::CLOSE_GRACE);
+    w.warp(settled + rq::CLOSE_GRACE);
     let by = |w: &mut World, token: Address, to: Address| {
         let ix = w.ix.close_request_by(stranger.pubkey(), req, token, to);
         w.send_signed_v0("close_by_anyone", &[ix], &stranger)
     };
     let e = by(&mut w, rt, payer).unwrap_err();
     assert!(e.contains("Custom(13)"), "inside the grace: {e}");
-    w.svm.warp_to_slot(settled + rq::CLOSE_GRACE + 1);
+    w.warp(settled + rq::CLOSE_GRACE + 1);
     let strangers_token = token_acct(&mut w.svm, &stranger.pubkey(), 0);
     assert!(by(&mut w, strangers_token, payer).is_err(), "the residue is the requester's");
     assert!(by(&mut w, rt, stranger.pubkey()).is_err(), "the rent is its payer's");
@@ -2595,13 +2635,13 @@ fn a_deadline_past_the_longest_is_refused_so_every_request_settles_and_closes() 
     assert_eq!(deadline, longest);
     let sats = [0x23; 32];
     let s = canned::session(&w.context(req), sats, [0x23; 32], canned::records(&canned::Spec::new(&http("{\"data\":{\"price\":5}}")), &sats));
-    w.svm.warp_to_slot(deadline - 1);
+    w.warp(deadline - 1);
     let p = w.prover.insecure_clone();
     w.commit(req, &s).unwrap();
     assert_eq!(w.state(&req), rq::COMMITTED);
     let end = w.release_end(&req);
     assert_eq!(end, deadline - 1 + rq::RELEASE_WINDOW_SLOTS);
-    w.svm.warp_to_slot(end);
+    w.warp(end);
     let e = w.settle(req).unwrap_err();
     assert!(e.contains("Custom(13)"), "inside the release window: {e}");
     w.settle_late(req).unwrap();
@@ -2686,16 +2726,16 @@ fn the_client_shows_only_a_request_the_program_made() {
     let req = happy(&mut w, 225, &canned::Spec::new(&http("{\"data\":{\"price\":7}}")));
     let pdas = w.ix.pdas;
     let a = w.svm.get_account(&req).unwrap();
-    assert_eq!(pdas.check_request(&req, &a.owner, &a.data), Ok(()));
+    assert_eq!(pdas.check_request(&req, &raw(&a.owner), &a.data), Ok(()));
     assert!(pqtlsn_sol_wire::account::answer(&a.data).is_some());
     let system = pqtlsn_sol_client::SYSTEM;
     assert_eq!(pdas.check_request(&req, &system, &a.data), Err("not owned by the program"));
-    let elsewhere = Address::new_from_array([0x42; 32]);
-    assert_eq!(pdas.check_request(&elsewhere, &a.owner, &a.data), Err("not at the address of the requester and nonce it records"));
-    assert_eq!(pdas.check_request(&req, &a.owner, &a.data[..rq::HEAD_LEN - 1]), Err("not a request"));
+    let elsewhere = [0x42; 32];
+    assert_eq!(pdas.check_request(&elsewhere, &raw(&a.owner), &a.data), Err("not at the address of the requester and nonce it records"));
+    assert_eq!(pdas.check_request(&req, &raw(&a.owner), &a.data[..rq::HEAD_LEN - 1]), Err("not a request"));
     let mut other = a.data.clone();
     other[rq::NONCE] ^= 1;
-    assert_eq!(pdas.check_request(&req, &a.owner, &other), Err("not at the address of the requester and nonce it records"));
+    assert_eq!(pdas.check_request(&req, &raw(&a.owner), &other), Err("not at the address of the requester and nonce it records"));
 }
 
 /// Review K9: after a lapsed claim reopened the request (it records no submitter or buffer), the
@@ -2708,20 +2748,19 @@ fn the_client_closes_the_orphan_of_a_reopened_request() {
     let sats = [0x26; 32];
     let s = canned::session(&w.context(req), sats, [0x26; 32], canned::records(&canned::Spec::new(&http("{\"data\":{\"price\":8}}")), &sats));
     let p = w.prover.insecure_clone();
-    let buf = s.buffer();
-    let ix = w.ix.commit(p.pubkey(), req, w.seat, &s.statement_bytes(), buf.len() as u32);
-    w.send("commit", &w.with_buffer(req, buf.len(), &p, ix), &[&p]).unwrap();
+    let (statement, buf) = (s.statement_bytes(), s.buffer());
+    w.send("commit", &w.with_buffer(&w.commitment(req, &p, &s, &statement, &buf)), &[&p]).unwrap();
     let orphan = w.buffer_of(req);
     let recorded = w.ix.close_buffer_for(req, &w.data(&req), None, w.payer.pubkey()).unwrap();
-    assert_eq!(recorded.accounts[1].pubkey, orphan, "the recorded submitter's buffer");
-    w.svm.warp_to_slot(w.now().0 + CLAIM_WINDOW + 1);
+    assert_eq!(recorded.accounts[1].address, orphan, "the recorded submitter's buffer");
+    w.warp(w.now().0 + CLAIM_WINDOW + 1);
     w.settle(req).unwrap();
     assert_eq!(w.state(&req), rq::OPEN);
     let d = w.data(&req);
     let by_flag = w.ix.close_buffer_for(req, &d, Some(p.pubkey()), w.payer.pubkey()).unwrap();
     let by_default = w.ix.close_buffer_for(req, &d, None, p.pubkey()).unwrap();
     assert_eq!(by_flag, by_default);
-    assert_eq!(by_default.accounts[1].pubkey, orphan);
+    assert_eq!(by_default.accounts[1].address, orphan);
     let (rent, before) = (w.lamports(&orphan), w.lamports(&p.pubkey()));
     w.send("close_orphan", &[by_default], &[]).unwrap();
     assert_eq!((w.lamports(&orphan), w.lamports(&p.pubkey())), (0, before + rent));
@@ -2796,7 +2835,7 @@ enum End {
 /// Run `req` (submitted by `submitter`) to `end`, the seat signing with `leaf`, and settle it.
 fn conclude(w: &mut World, req: Address, submitter: &Keypair, end: End, leaf: u32) {
     if let End::Uncommitted = end {
-        w.svm.warp_to_slot(w.now().0 + DEADLINE_IN + 1);
+        w.warp(w.now().0 + DEADLINE_IN + 1);
         w.settle(req).unwrap();
         return;
     }
@@ -2807,7 +2846,7 @@ fn conclude(w: &mut World, req: Address, submitter: &Keypair, end: End, leaf: u3
         _ => canned::records(&canned::Spec::new(&http("{\"data\":{\"price\":5}}")), &sats),
     };
     let mut ctx = w.context(req);
-    ctx.submitter = submitter.pubkey().to_bytes();
+    ctx.submitter = submitter.pubkey();
     let s = canned::session(&ctx, sats, [leaf as u8; 32], records);
     w.commit_by(req, &s, submitter).unwrap();
     if !matches!(end, End::SeatSilent) {
@@ -2879,11 +2918,11 @@ fn only_the_builders_associated_account_is_taken_and_a_request_is_never_funded_a
     let r = w.requester.insecure_clone();
     let br = w.balance(&w.requester_token);
     // Another token account of the builders' wallet, at another address.
-    let decoy = Address::new_unique();
-    let image = token::associated_account(&dregg_mint(), &pqtlsn_sol_client::builder_owner(), 0);
-    w.svm.set_account(decoy, Account { lamports: 10_000_000, data: image.clone(), owner: token_2022(), executable: false, rent_epoch: 0 }).unwrap();
+    let decoy = unique();
+    let image = token::associated_account(&DREGG_MINT_MAINNET, &BUILDER, 0);
+    w.svm.set_account(decoy, account(&TOKEN_2022, 10_000_000, image.clone())).unwrap();
     let mut ix = w.ix.create_request(w.payer.pubkey(), r.pubkey(), w.requester_token, w.seat, &terms);
-    ix.accounts.last_mut().unwrap().pubkey = decoy;
+    ix.accounts.last_mut().unwrap().address = decoy;
     let e = w.send("create_request", &[ix], &[&r]).unwrap_err();
     assert!(e.contains("Custom(29)"), "another account than the derived one: {e}");
     let builders = w.builder_token;
@@ -2916,8 +2955,8 @@ fn only_the_builders_associated_account_is_taken_and_a_request_is_never_funded_a
     let req = w.create(&terms).unwrap();
     // `Settle` names the derived account too.
     let mut ix = w.ix.settle(req, w.seat, w.prover_token, w.requester_token, w.seat_token);
-    w.svm.warp_to_slot(w.now().0 + DEADLINE_IN + 1);
-    ix.accounts.last_mut().unwrap().pubkey = decoy;
+    w.warp(w.now().0 + DEADLINE_IN + 1);
+    ix.accounts.last_mut().unwrap().address = decoy;
     let e = w.send("settle", &[ix], &[]).unwrap_err();
     assert!(e.contains("Custom(29)"), "settle with another account: {e}");
     w.settle(req).unwrap();
@@ -3023,12 +3062,12 @@ fn a_fulfilled_request_is_a_feeds_reading_and_earns_its_bounty() {
     use pqtlsn_feeds_read::{bounty, layout::latest as la, layout::sponsorship as sp};
     use pqtlsn_sol_client::feeds::{FeedsIx, Topic};
     let mut w = World::new();
-    let feeds = Address::new_from_array([0xfe; 32]);
+    let feeds = [0xfe; 32];
     let so = std::env::var_os("PQTLSN_FEEDS_SO")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../target/deploy/litesvm/pqtlsn_feeds.so"));
     w.svm.add_program_from_file(feeds, so).expect("the feeds program built for LiteSVM");
-    let f = FeedsIx { program: feeds, base: w.program };
+    let f = FeedsIx { program: feeds, base: w.program, mint: DREGG_MINT_MAINNET };
     let topic = Topic { name: SERVER_NAME.to_vec(), template: template_bytes(), query_index: 0, query: price_query().encode(), max_skew_s: 3_600 };
     let payer = w.payer.pubkey();
     w.send("feeds create_topic", &[f.create_topic(payer, &topic)], &[]).unwrap();
@@ -3048,7 +3087,7 @@ fn a_fulfilled_request_is_a_feeds_reading_and_earns_its_bounty() {
     let latest = f.latest(&t, &seat);
     let l = w.data(&latest);
     assert_eq!(&l[la::VALUE..la::VALUE + usize::from(l[la::VALUE_LEN])], b"0.0421");
-    assert_eq!(l[la::REQUEST..la::REQUEST + 32], req.to_bytes());
+    assert_eq!(l[la::REQUEST..la::REQUEST + 32], req);
     let at = |d: &[u8], o: usize| u64::from_le_bytes(d[o..o + 8].try_into().unwrap());
     let date = at(&l, la::DATE);
     assert_eq!(date, at(&w.data(&req), rq::RESULT_DATE));
@@ -3066,6 +3105,10 @@ fn upgrade_so(var: &str, file: &str) -> PathBuf {
     assert!(p.exists(), "{} missing: build it as sol/DEPLOY.md \"Upgrading\" says, or set {var}", p.display());
     p
 }
+
+/// The DREGG mint of the build at `upgrade/pqtlsn_sol_program_other_mint.so` (`SOL_PQTLSN_DREGG_MINT`
+/// at its build): the devnet test mint.
+const OTHER_MINT: &str = "BZJ9BuNDntUS6Kg5pDkA9y2UDeuHyvMbw7YXsF9QMeBB";
 
 /// Kimi money F2: the DREGG mint is the build's (`SOL_PQTLSN_DREGG_MINT`), not stored per request,
 /// so an in-place upgrade to a build with another mint (`SOL_PQTLSN_OTHER_MINT_SO`, the devnet test
@@ -3089,10 +3132,13 @@ fn an_upgrade_to_another_mint_freezes_funded_escrows_and_the_preflight_refuses_i
     let fulfilled = happy(&mut w, 1, &spec);
     let escrow = w.ix.pdas.escrow(&fulfilled);
     assert_eq!(w.balance(&escrow), ESCROWED);
-    // The upgrade made anyway: nothing pays out or closes.
+    // The upgrade made anyway: nothing pays out or closes, for a client of either build.
     w.svm.add_program_from_file(w.program, &other).unwrap();
     let e = w.settle(fulfilled).unwrap_err();
     assert!(e.contains("InvalidAccountData") || e.contains("Custom("), "{e}");
+    let new_build = Ix::new(w.program, pqtlsn_sol_wire::base58_32(OTHER_MINT.as_bytes()), BUILDER);
+    let ix = new_build.settle(fulfilled, w.seat, w.prover_token, w.requester_token, w.seat_token);
+    assert!(w.send("settle", &[ix], &[]).is_err(), "a client of the new build");
     assert_eq!((w.data(&fulfilled)[rq::SETTLED], w.balance(&escrow)), (0, ESCROWED), "frozen, not paid");
     let r = w.requester.insecure_clone();
     let (payer, rt) = (w.payer.pubkey(), w.requester_token);
@@ -3115,13 +3161,16 @@ const OTHER_BUILDER: &str = "D2ZcUbtpG5sKq7XLeB4YnpNnTGSptKCxTddoNeydzJQq";
 #[test]
 fn an_upgrade_to_another_builders_wallet_does_not_redirect_funded_shares() {
     let mut w = World::new();
-    let other_owner = Address::from_str_const(OTHER_BUILDER);
-    assert_eq!(other_owner.to_bytes(), [0xb2; 32]);
-    let other = pqtlsn_sol_client::associated_token(&other_owner, &dregg_mint());
-    let image = token::associated_account(&dregg_mint(), &other_owner, 0);
-    w.svm.set_account(other, Account { lamports: 10_000_000, data: image, owner: token_2022(), executable: false, rent_epoch: 0 }).unwrap();
+    let other_owner = pqtlsn_sol_wire::base58_32(OTHER_BUILDER.as_bytes());
+    assert_eq!(other_owner, [0xb2; 32]);
+    // The client of the build upgraded to.
+    let new_build = Ix::new(w.program, DREGG_MINT_MAINNET, other_owner);
+    let other = new_build.builder_token();
+    assert_eq!(other, pqtlsn_sol_client::associated_token(&other_owner, &DREGG_MINT_MAINNET));
+    let image = token::associated_account(&DREGG_MINT_MAINNET, &other_owner, 0);
+    w.svm.set_account(other, account(&TOKEN_2022, 10_000_000, image)).unwrap();
     let req = happy(&mut w, 1, &canned::Spec::new(&http(&body_of(300))));
-    assert_eq!(pqtlsn_sol_client::builder_token_of(&w.data(&req)), w.builder_token);
+    assert_eq!(new_build.builder_token_of(&w.data(&req)), w.builder_token);
     let before = w.data(&req);
 
     w.svm.add_program_from_file(w.program, upgrade_so("SOL_PQTLSN_OTHER_BUILDER_SO", "pqtlsn_sol_program_other_builder.so")).unwrap();
@@ -3129,19 +3178,20 @@ fn an_upgrade_to_another_builders_wallet_does_not_redirect_funded_shares() {
     let e = w.send("settle", &[to(&w, other)], &[]).unwrap_err();
     assert!(e.contains("Custom(29)"), "the new build's account is not where these shares were escrowed for: {e}");
     let (b0, o0) = (w.built(), w.balance(&other));
-    w.send("settle", &[to(&w, pqtlsn_sol_client::builder_token_of(&before))], &[]).unwrap();
+    w.send("settle", &[to(&w, new_build.builder_token_of(&before))], &[]).unwrap();
     assert_eq!((w.built() - b0, w.balance(&other) - o0), (BUILDER_ON_PROVER + BUILDER_ON_SEAT, 0));
 
     // A request funded after the upgrade: the new build's account, which it stores.
     let (q, tpl) = (price_query().encode(), template_bytes());
     let terms = w.pool_terms(2, &q, &tpl, DEADLINE_IN, CLAIM_WINDOW);
     let r = w.requester.insecure_clone();
-    let mut ix = w.ix.create_request(w.payer.pubkey(), r.pubkey(), w.requester_token, w.seat, &terms);
-    assert!(w.send("create_request", &[ix.clone()], &[&r]).unwrap_err().contains("Custom(29)"), "the old wallet's account");
-    ix.accounts.last_mut().unwrap().pubkey = other;
+    let ix = w.ix.create_request(w.payer.pubkey(), r.pubkey(), w.requester_token, w.seat, &terms);
+    assert!(w.send("create_request", &[ix], &[&r]).unwrap_err().contains("Custom(29)"), "the old wallet's account");
+    let ix = new_build.create_request(w.payer.pubkey(), r.pubkey(), w.requester_token, w.seat, &terms);
+    assert_eq!(ix.accounts.last().unwrap().address, other);
     w.send("create_request", &[ix], &[&r]).unwrap();
     let req2 = w.ix.pdas.request(&r.pubkey(), 2);
-    assert_eq!(pqtlsn_sol_client::builder_token_of(&w.data(&req2)), other);
+    assert_eq!(new_build.builder_token_of(&w.data(&req2)), other);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -3202,31 +3252,32 @@ fn a_seal_names_its_records_so_a_dropped_write_is_refused_not_sealed() {
     let sats = [0x61; 32];
     let s = canned::session(&w.context(req), sats, [0x61; 32], canned::records(&spec, &sats));
     let p = w.prover.insecure_clone();
-    let buf = s.buffer();
-    let ix = w.ix.commit(p.pubkey(), req, w.seat, &s.statement_bytes(), buf.len() as u32);
-    w.send("commit", &w.with_buffer(req, buf.len(), &p, ix), &[&p]).unwrap();
-    let ws = writes(&buf, if w.v1 { WRITE_BYTES_V1 } else { WRITE_BYTES });
+    let (statement, buf) = (s.statement_bytes(), s.buffer());
+    let c = w.commitment(req, &p, &s, &statement, &buf);
+    w.send("commit", &w.with_buffer(&c), &[&p]).unwrap();
+    let ws = w.writes(&c, &p);
+    let bytes = |(off, n): (u32, usize)| &buf[off as usize..off as usize + n];
     // A write inside a record: the buffer without it still tiles (only a tag fails), so nothing
     // but `R` tells it from the records.
     let dropped = (0..ws.len())
         .find(|&i| {
-            let (off, bytes) = ws[i];
+            let (off, n) = ws[i];
             let mut holed = buf.clone();
-            holed[off as usize..off as usize + bytes.len()].fill(0);
+            holed[off as usize..off as usize + n].fill(0);
             pqtlsn_wire::records::tile(&holed).is_some()
         })
         .expect("a write inside a record");
-    for (i, &(off, bytes)) in ws.iter().enumerate() {
+    for (i, &(off, n)) in ws.iter().enumerate() {
         if i != dropped {
-            w.send_paid("write", &[w.ix.write(p.pubkey(), req, off, bytes)], &p, &[]).unwrap();
+            w.send_paid("write", &[c.write(off, bytes((off, n)))], &p, &[]).unwrap();
         }
     }
-    let e = w.seal(req, &s, &p).unwrap_err();
+    let e = w.seal(&c, &p).unwrap_err();
     assert!(e.contains("Custom(31)"), "a buffer missing a write: {e}");
     assert_eq!(w.state(&req), rq::CLAIMED, "nothing sealed");
-    let (off, bytes) = ws[dropped];
-    w.send_paid("write", &[w.ix.write(p.pubkey(), req, off, bytes)], &p, &[]).unwrap();
-    w.seal(req, &s, &p).unwrap();
+    let (off, n) = ws[dropped];
+    w.send_paid("write", &[c.write(off, bytes((off, n)))], &p, &[]).unwrap();
+    w.seal(&c, &p).unwrap();
     w.release(req, &s, 600).unwrap();
     w.open(req).unwrap();
     assert_eq!(w.state(&req), rq::FULFILLED);
@@ -3357,7 +3408,7 @@ fn the_bond_returns_on_expiry_unopened_settlement_and_a_lapsed_claim() {
 
     // Claimed, nothing committed by the deadline.
     let req = w.create_checked(500, &price_query(), both, rq::PAY_ON_ANSWER);
-    w.svm.warp_to_slot(w.now().0 + DEADLINE_IN + 1);
+    w.warp(w.now().0 + DEADLINE_IN + 1);
     let paid = w.settle_books(req, |w, req| {
         w.settle(req).unwrap();
     });
@@ -3382,7 +3433,7 @@ fn the_bond_returns_on_expiry_unopened_settlement_and_a_lapsed_claim() {
     w.commit(req, &s).unwrap();
     w.release(req, &s, 502).unwrap();
     let end = w.release_end(&req) + rq::OPEN_GRACE;
-    w.svm.warp_to_slot(end + 1);
+    w.warp(end + 1);
     let paid = w.settle_books(req, |w, req| {
         w.settle(req).unwrap();
     });
@@ -3396,7 +3447,7 @@ fn the_bond_returns_on_expiry_unopened_settlement_and_a_lapsed_claim() {
     w.svm.airdrop(&second.pubkey(), 1_000_000_000).unwrap();
     let second_token = token_acct(&mut w.svm, &second.pubkey(), 10 * BOND);
     let escrow = w.ix.pdas.escrow(&req);
-    w.svm.warp_to_slot(w.now().0 + CLAIM_WINDOW + 1);
+    w.warp(w.now().0 + CLAIM_WINDOW + 1);
     let unbonded = w.ix.claim(second.pubkey(), req);
     let e = w.send("claim", &[unbonded], &[&second]).unwrap_err();
     assert!(e.contains("NotEnoughAccountKeys"), "{e}");
@@ -3406,7 +3457,7 @@ fn the_bond_returns_on_expiry_unopened_settlement_and_a_lapsed_claim() {
     w.send("claim", &[w.ix.claim_bonded(second.pubkey(), req, second_token, w.prover_token)], &[&second]).unwrap();
     assert_eq!((w.balance(&w.prover_token) - p0, s0 - w.balance(&second_token), w.balance(&escrow)), (BOND, BOND, ESCROWED + BOND));
     // The second lapses too, and `Settle` reopens the request, the bond back to it.
-    w.svm.warp_to_slot(w.now().0 + CLAIM_WINDOW + 1);
+    w.warp(w.now().0 + CLAIM_WINDOW + 1);
     let s1 = w.balance(&second_token);
     w.send("settle", &[w.ix.settle(req, w.seat, second_token, w.requester_token, w.seat_token)], &[]).unwrap();
     let d = w.data(&req);
@@ -3437,13 +3488,13 @@ fn a_zero_bond_lapsed_claim_needs_no_token_account_to_be_replaced() {
     let ix = w.ix.claim_for(ghost.pubkey(), req, &w.data(&req)).unwrap();
     w.send("claim", &[ix], &[&ghost]).unwrap();
     assert_eq!(rq::bond_posted(&w.data(&req)), Some(true));
-    w.svm.warp_to_slot(w.now().0 + CLAIM_WINDOW + 1);
+    w.warp(w.now().0 + CLAIM_WINDOW + 1);
     let p = w.prover.insecure_clone();
     let ix = w.ix.claim_for(p.pubkey(), req, &w.data(&req)).unwrap();
-    assert!(w.svm.get_account(&ix.accounts[6].pubkey).is_none(), "the lapsed key has no DREGG account");
+    assert!(w.svm.get_account(&ix.accounts[6].address).is_none(), "the lapsed key has no DREGG account");
     w.send("claim", &[ix], &[&p]).unwrap();
     let d = w.data(&req);
-    assert_eq!((d[rq::STATE], &d[rq::SUBMITTER..rq::SUBMITTER + 32]), (rq::CLAIMED, p.pubkey().as_ref()));
+    assert_eq!((d[rq::STATE], &d[rq::SUBMITTER..rq::SUBMITTER + 32]), (rq::CLAIMED, &p.pubkey()[..]));
 }
 
 /// The check's policy is fixed at creation and is one the table takes (`policy::request`); a
@@ -3476,7 +3527,7 @@ fn a_check_is_a_known_policy_and_a_self_proving_requester_faults_against_itself(
     let n = records[0].len();
     records[0][n - 1] ^= 1;
     let mut ctx = w.context(req);
-    ctx.submitter = r.pubkey().to_bytes();
+    ctx.submitter = r.pubkey();
     let s = canned::session(&ctx, sats, [3; 32], records);
     w.commit_by(req, &s, &r).unwrap();
     w.release(req, &s, 603).unwrap();
@@ -3506,7 +3557,7 @@ fn a_check_is_a_known_policy_and_a_self_proving_requester_faults_against_itself(
         let sats = [nonce as u8; 32];
         let records = canned::records(&canned::Spec { close_notify: true, ..canned::Spec::new(&http("{\"data\":{\"price\":6}}")) }, &sats);
         let mut ctx = w.context(req);
-        ctx.submitter = r.pubkey().to_bytes();
+        ctx.submitter = r.pubkey();
         let mut s = canned::session(&ctx, sats, [nonce as u8; 32], records);
         s.statement.split = split;
         let got = w.commit_by(req, &s, &r);
@@ -3554,7 +3605,7 @@ fn settlement_pays_out_exactly_the_escrow_and_the_bond_for_random_amounts() {
         w.send("claim", &[w.ix.claim_bonded(p.pubkey(), req, pt, pt)], &[&p]).unwrap();
         assert_eq!(w.balance(&w.ix.pdas.escrow(&req)), escrowed + bond);
         if outcome == 3 {
-            w.svm.warp_to_slot(w.now().0 + DEADLINE_IN + 1);
+            w.warp(w.now().0 + DEADLINE_IN + 1);
         } else {
             let sats = [0xf0 ^ i as u8; 32];
             let mut records = canned::records(&spec, &sats);
@@ -3598,7 +3649,7 @@ fn seal_bad_handshake(sats: &[u8; 32]) -> Vec<u8> {
 }
 
 /// What `pqtlsn-sol commit` and `pqtlsn-sol settle --close` send, against the program, as v1 and
-/// as legacy transactions. The upload plan ([`pqtlsn_sol_client::plan_upload`]): `Commit`, the
+/// as legacy transactions. The upload plan ([`pqtlsn_sol_seat::commit::upload`]): `Commit`, the
 /// response and `Seal` in one transaction when they fit, otherwise in three stages whose middle
 /// writes land in any order (here last first); either way the request ends committed to the very
 /// response, the seat's release lands and the answer opens. Then the requester's `Settle`,
@@ -3606,7 +3657,6 @@ fn seal_bad_handshake(sats: &[u8; 32]) -> Vec<u8> {
 /// the request and its buffer are gone, their rent returned.
 #[test]
 fn the_planned_upload_and_the_one_transaction_close_do_what_the_separate_steps_do() {
-    use pqtlsn_sol_client::{legacy_size, plan_upload, v1_size};
     for v1 in [true, false] {
         let mut w = World::new();
         w.v1 = v1;
@@ -3618,15 +3668,11 @@ fn the_planned_upload_and_the_one_transaction_close_do_what_the_separate_steps_d
             let req = w.create_request(nonce, &price_query());
             let sats = [nonce as u8 ^ 0x5c; 32];
             let s = canned::session(&w.context(req), sats, [nonce as u8; 32], canned::records(&spec, &sats));
-            let (p, buf) = (w.prover.insecure_clone(), s.buffer());
+            let (p, statement, buf) = (w.prover.insecure_clone(), s.statement_bytes(), s.buffer());
             let me = p.pubkey();
-            let head = w.with_buffer(req, buf.len(), &p, w.ix.commit(me, req, w.seat, &s.statement_bytes(), buf.len() as u32));
-            let seal = w.ix.seal(me, req, &s.pad, &s.salt, &buf);
-            let plan = {
-                let ix = &w.ix;
-                let fits = |ixs: &[Instruction]| if v1 { v1_size(ixs, &me) <= V1_MAX } else { legacy_size(ixs, &me) <= 1232 };
-                plan_upload(&head, &seal, &buf, if v1 { WRITE_BYTES_V1 } else { WRITE_BYTES }, |o, b| ix.write(me, req, o, b), fits)
-            };
+            let c = w.commitment(req, &p, &s, &statement, &buf);
+            let rent = w.svm.minimum_balance_for_rent_exemption(rq::BUFFER_HEAD + buf.len());
+            let plan = commit::upload(&c, true, rent, |ixs| w.fits(ixs, &p));
             // One transaction for the small response in a v1 transaction; the large one needs all
             // three stages (head, middle writes, seal) in either kind.
             match (v1, size) {
@@ -3635,8 +3681,8 @@ fn the_planned_upload_and_the_one_transaction_close_do_what_the_separate_steps_d
                 _ => assert!(plan.len() <= 3, "{what}: stages"),
             }
             for stage in &plan {
-                for (label, ixs) in stage.iter().rev() {
-                    w.send_paid(label, ixs, &p, &[]).unwrap_or_else(|e| panic!("{what}: {e}"));
+                for ixs in stage.iter().rev() {
+                    w.send_paid("upload", ixs, &p, &[]).unwrap_or_else(|e| panic!("{what}: {e}"));
                 }
             }
             assert_eq!(w.state(&req), rq::COMMITTED, "{what}");
@@ -3668,7 +3714,7 @@ fn the_planned_upload_and_the_one_transaction_close_do_what_the_separate_steps_d
 /// the one the separate steps reach, and a release the program refuses lands nothing of the pair.
 #[test]
 fn the_release_carries_the_first_open() {
-    use pqtlsn_sol_client::{legacy_size, open_budget_after_release, v1_size};
+    use pqtlsn_sol_client::open_budget_after_release;
     let result = |d: &[u8]| {
         (d[rq::STATE], d[rq::RESULT_KIND], d[rq::RESULT_CODE..rq::RESULT_CODE + 4].to_vec(), d[rq::RESULT_VALUE..rq::RESULT_VALUE + 128].to_vec())
     };
@@ -3692,8 +3738,7 @@ fn the_release_carries_the_first_open() {
                 w.ix.release_and_open(me, req, w.seat, masked, &sig, &w.data(&req)).expect("a committed request names its buffer")
             };
             let both = pair(&w, &rel.masked);
-            let fits = if v1 { v1_size(&both, &me) <= V1_MAX } else { legacy_size(&both, &me) <= 1232 };
-            assert!(fits, "{what}: the release and an open fit one transaction");
+            assert!(w.fits(&both, &w.payer), "{what}: the release and an open fit one transaction");
             // Another masked secret under the same signature: the release is refused and the
             // open with it, so the request stays committed.
             let mut wrong = rel.masked;

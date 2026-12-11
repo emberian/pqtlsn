@@ -3,7 +3,7 @@
 // * serves seat/web/ over HTTP with the cross-origin-isolation headers (COOP/COEP), so both the
 //   JSPI and the SharedArrayBuffer worker run;
 // * accepts the seat's WebSocket at /link and the prover's TCP connection on --prover-port (the
-//   prover runs `pqtlsn notarize-2pc --notary 127.0.0.1:<port>` as against any notary), and
+//   prover runs `pqtlsn notarize <URL> --notary 127.0.0.1:<port>` as against any notary), and
 //   copies bytes between them unchanged in both directions. The link is sealed end to end
 //   (ML-KEM-1024 / ML-DSA-87) by the two parties, so this bridge is not trusted.
 //

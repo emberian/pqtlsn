@@ -398,22 +398,32 @@ pub fn v1_with(ixs: &[Instruction], signers: &[&Keypair], blockhash: &[u8; 32], 
     Ok(Signed { bytes, signature: sigs[0] })
 }
 
+/// The program-derived address of `seeds` (the bump among them, last) under `program`, as
+/// Solana's `create_program_address`: `SHA-256(seeds ‖ program ‖ "ProgramDerivedAddress")`, or
+/// `None` if that is a point of ed25519 (a key could sign for it).
+#[must_use]
+pub fn create_program_address(seeds: &[&[u8]], program: &Address) -> Option<Address> {
+    let mut h = pqtlsn_crypto::sha2::Sha256::new();
+    for s in seeds {
+        h.update(s);
+    }
+    h.update(program);
+    h.update(b"ProgramDerivedAddress");
+    let a: Address = h.finalize();
+    // On the curve iff it decompresses to a point.
+    ed25519_dalek::VerifyingKey::from_bytes(&a).is_err().then_some(a)
+}
+
 /// The program-derived address of `seeds` under `program` and its bump, as Solana's
-/// `find_program_address`: the first bump from 255 down whose
-/// `SHA-256(seeds ‖ bump ‖ program ‖ "ProgramDerivedAddress")` is not a point of ed25519.
+/// `find_program_address`: [`create_program_address`] of the seeds and the first bump from 255
+/// down that gives one.
 #[must_use]
 pub fn find_program_address(seeds: &[&[u8]], program: &Address) -> Option<(Address, u8)> {
     (0..=255u8).rev().find_map(|bump| {
-        let mut h = pqtlsn_crypto::sha2::Sha256::new();
-        for s in seeds {
-            h.update(s);
-        }
-        h.update(&[bump]);
-        h.update(program);
-        h.update(b"ProgramDerivedAddress");
-        let a: Address = h.finalize();
-        // On the curve iff it decompresses to a point.
-        ed25519_dalek::VerifyingKey::from_bytes(&a).is_err().then_some((a, bump))
+        let b = [bump];
+        let mut with: Vec<&[u8]> = seeds.to_vec();
+        with.push(&b);
+        create_program_address(&with, program).map(|a| (a, bump))
     })
 }
 
@@ -465,6 +475,21 @@ impl RpcChain {
         for e in self.endpoints() {
             match rpc_call(e, "getMinimumBalanceForRentExemption", serde_json::json!([len, {"commitment": self.commitment().rpc()}])) {
                 Ok(r) => return r.as_u64().ok_or(TxError::Chain(MpcError::Malformed("RPC rent"))),
+                Err(err) => last = err,
+            }
+        }
+        Err(last)
+    }
+
+    /// One JSON-RPC call (`method`, `params`) to the first endpoint that answers: its `result`.
+    /// For a client's reads that decide nothing a seat signs (`pqtlsn-sol show`, a balance, a
+    /// program's accounts); a seat's reads go through [`crate::chain::ChainView`], which every
+    /// endpoint must agree on.
+    pub fn call(&self, method: &str, params: serde_json::Value) -> TxResult<serde_json::Value> {
+        let mut last = TxError::Build("no RPC endpoint");
+        for e in self.endpoints() {
+            match rpc_call(e, method, params.clone()) {
+                Ok(r) => return Ok(r),
                 Err(err) => last = err,
             }
         }

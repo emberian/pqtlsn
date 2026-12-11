@@ -36,6 +36,8 @@ pub mod err {
     pub const SIGNATURE: u32 = 13;
     /// A key topic's Latest does not carry the root, or the Latests disagree.
     pub const KEY: u32 = 14;
+    /// The seats behind a signed value's Latests declared different clusters (genesis hashes).
+    pub const GENESIS: u32 = 15;
     /// `NotReading(Rn)`: check `n` of the reading rule failed.
     pub const NOT_READING: u32 = 100;
     #[must_use]

@@ -9,30 +9,22 @@ repository.workspace = true
 pqtlsn-crypto = { path = "../pqtlsn-crypto" }
 pqtlsn-tls = { path = "../pqtlsn-tls" }
 pqtlsn-mpc = { path = "../pqtlsn-mpc" }
-# sol-pqtlsn's seat and prover, until its commands move to `pqtlsn-sol` (split stage 4).
-pqtlsn-sol-seat = { path = "../../sol/seat-lib" }
 pqtlsn-wire = { path = "../pqtlsn-wire" }
-pqtlsn-sol-wire = { path = "../../sol/wire" }
-# A seat in an Intel TDX trust domain (`attested_seat`): its quote, its binding, its registration.
-pqtlsn-attest = { path = "../../sol/attest", features = ["host"] }
-# `notarize-2pc --notary-direct`: a browser tab seat dials this prover over WebTransport (or wss).
+# A browser tab seat dials this prover over WebTransport or wss, or reaches it through a relay.
 pqtlsn-transport = { path = "../pqtlsn-transport" }
 clap = { version = "4.5.53", features = ["derive"] }
 hex = "0.4.3"
 serde_json = "1.0.145"
-
-[features]
-default = []
-# A TEST quote device for an attested seat (`attested_seat::TestTd`): quotes signed by
-# `pqtlsn_attest::test_pki`, which verify only under its throwaway root, for the local end-to-end run
-# (`seat/image/e2e`). `seat/image/build.sh` refuses it for the published image.
-test-quote-device = ["pqtlsn-attest/test-pki"]
+serde = { version = "1", features = ["derive"] }
+toml = "1.1"
 
 [dev-dependencies]
-# `seat_attestation`'s tests: structurally real quotes and collateral under the test root.
-pqtlsn-attest = { path = "../../sol/attest", features = ["host", "test-pki"] }
 # The end-to-end tests' TLS server, for the probe-under-roots test.
 pqtlsn-test-support = { path = "../pqtlsn-test-support" }
+
+[lib]
+name = "pqtlsn_cli"
+path = "src/lib.rs"
 
 [[bin]]
 name = "pqtlsn"

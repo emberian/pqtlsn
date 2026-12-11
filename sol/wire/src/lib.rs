@@ -18,6 +18,7 @@
 //!   where, and with which message: the one table every sol-pqtlsn component decides by.
 //! * [`account`], [`ix`]: the program's accounts and instructions.
 //! * [`cluster`]: the Solana clusters the clients know by name, and mainnet's notice.
+//! * [`deployment`]: the base program every program built on sol-pqtlsn reads, fixed at build.
 //! * [`jorts`]: the Everyday80 one-time-signature-under-a-Merkle-tree verifier.
 
 #![no_std]
@@ -26,6 +27,7 @@ pub mod account;
 pub mod attest;
 pub mod cluster;
 pub mod context;
+pub mod deployment;
 pub mod ix;
 pub mod jorts;
 pub mod policy;

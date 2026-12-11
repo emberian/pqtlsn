@@ -39,7 +39,7 @@ test("a run the table has no browser-seat row for is refused before anything sta
   for (const [args, why] of [
     [["--check", "tags", "--engine", "resumption"], /under authenticated or asymmetric only/],
     [["--check", "close"], /no such request for a browser seat/],
-    [["--transport", "wss", "--other-seat"], /without --other-seat/],
+    [["--transport", "quic"], /--transport webtransport\|wss/],
   ]) {
     const r = spawnSync(process.execPath, [script, "--dir", "unused", ...args], { encoding: "utf8" });
     assert.notEqual(r.status, 0);

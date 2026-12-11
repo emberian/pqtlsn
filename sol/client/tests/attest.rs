@@ -15,9 +15,10 @@
 //!   `SOL_PQTLSN_DREGG_MINT=<a test mint> cargo-build-sbf --manifest-path program/Cargo.toml
 //!   --sbf-out-dir <dir> --features attest-test-root`.
 //! * The tests of answers (requests, releases, the example consumer: `SOL_PQTLSN_CONSUMER_SO`,
-//!   default `target/deploy/pqtlsn_sol_consumer.so`) fund their requests in the mint that build
-//!   pins ([`test_mint`]: devnet's, as `.github/workflows/ci.yml` builds it, unless
-//!   `SOL_PQTLSN_DREGG_MINT` names the build's at run time).
+//!   default `target/deploy/pqtlsn_sol_consumer_attest_test.so`, built with
+//!   `SOL_PQTLSN_BASE_PROGRAM` the test-root program id) fund their requests in the mint the
+//!   test-root build pins ([`test_mint`]: devnet's, as `.github/workflows/ci.yml` builds it) and
+//!   pay the builders' share to mainnet's builders' wallet, which it keeps.
 //!
 //! A quote binds the hash of a recent slot, which the program looks up in the `SlotHashes` sysvar.
 //! LiteSVM starts with one entry and only `warp_to_slot` adds more, so [`W::at`] writes the sysvar
@@ -26,18 +27,19 @@
 //! Each test prints a table: instruction, CU, transaction bytes. Lines starting `MEASURE` are the
 //! figures quoted in the documents.
 
+mod common;
+use common::*;
 use litesvm::LiteSVM;
 use pqtlsn_attest::host::{CollateralV3, HostSha};
 use pqtlsn_attest::{binding, test_pki};
 use pqtlsn_crypto::keccak::Keccak256;
-use pqtlsn_sol_client::{attest, canned, program_data, token, token_2022, v1_transaction, writes, Ix, WRITE_BYTES_V1};
+use pqtlsn_sol_client::{attest, canned, program_data, token, Ix, DREGG_MINT_MAINNET, TOKEN_2022};
+use pqtlsn_sol_seat::commit::{self, Commitment};
 use pqtlsn_sol_seat::jorts::JortsKey;
 use pqtlsn_sol_wire::account::{request as rq, seat as st};
 use pqtlsn_sol_wire::attest::{self as wa, attestation as at};
-use solana_address::Address;
-use solana_instruction::{AccountMeta, Instruction};
+use pqtlsn_sol_wire::base58_32;
 use solana_keypair::Keypair;
-use solana_signer::Signer;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
@@ -63,25 +65,32 @@ fn so(var: &str, default: &str) -> PathBuf {
     std::env::var_os(var).map(PathBuf::from).unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../target/deploy").join(default))
 }
 
+/// The builders' wallet every build these tests load pays.
+const BUILDER: Address = base58_32(pqtlsn_sol_wire::account::request::BUILDER_OWNER_MAINNET.as_bytes());
+
 struct W {
-    svm: LiteSVM,
+    svm: Svm,
     program: Address,
+    /// The instructions of the build loaded: its id, the mint it pins, [`BUILDER`].
+    ix: Ix,
     owner: Keypair,
     rows: Vec<(String, u64, usize)>,
 }
 
 impl W {
+    /// The production build (mainnet's mint) at an id of its own.
     fn new(so: PathBuf, unix: i64) -> Self {
-        Self::at(so, unix, Address::new_from_array([0x9d; 32]))
+        Self::at(so, unix, [0x9d; 32], DREGG_MINT_MAINNET)
     }
 
-    fn at(so: PathBuf, unix: i64, program: Address) -> Self {
-        let mut svm = LiteSVM::new().with_precompiles();
+    /// The build at `so`, which pins `mint`, loaded at `program`.
+    fn at(so: PathBuf, unix: i64, program: Address, mint: Address) -> Self {
+        let mut svm = Svm(LiteSVM::new().with_precompiles());
         svm.add_program_from_file(program, &so)
             .unwrap_or_else(|e| panic!("load {}: {e:?} (build it: see sol/DEPLOY.md, attested seats)", so.display()));
         let owner = Keypair::new();
         svm.airdrop(&owner.pubkey(), 100_000_000_000).unwrap();
-        let mut w = Self { svm, program, owner, rows: Vec::new() };
+        let mut w = Self { svm, program, ix: Ix::new(program, mint, BUILDER), owner, rows: Vec::new() };
         w.set_clock(SLOT, unix);
         // The `SlotHashes` sysvar account as a validator serialises it: a count, then (slot, hash)
         // newest first, in an account of the sysvar's full size.
@@ -91,10 +100,9 @@ impl W {
             data.extend(slot_hash(slot));
         }
         data.resize(20_488, 0);
-        let sysvar_owner = Address::from_str_const("Sysvar1111111111111111111111111111111111111");
-        let account = solana_account::Account { lamports: 1, data, owner: sysvar_owner, executable: false, rent_epoch: 0 };
-        w.svm.set_account(Address::new_from_array(wa::SLOT_HASHES), account).unwrap();
-        let held = w.svm.get_account(&Address::new_from_array(wa::SLOT_HASHES)).unwrap();
+        let sysvar_owner = base58_32(b"Sysvar1111111111111111111111111111111111111");
+        w.svm.set_account(wa::SLOT_HASHES, account(&sysvar_owner, 1, data)).unwrap();
+        let held = w.svm.get_account(&wa::SLOT_HASHES).unwrap();
         assert_eq!(wa::newest_slot_hash(&held.data), Some((NEWEST_SLOT, slot_hash(NEWEST_SLOT))));
         assert_eq!(wa::slot_hash(&held.data, OLDEST_SLOT), Some(&slot_hash(OLDEST_SLOT)));
         w
@@ -119,7 +127,7 @@ impl W {
     /// One v1 transaction of `ixs`, paid and signed by `payer` alone.
     fn send_as(&mut self, label: &str, ixs: &[Instruction], payer: &Keypair) -> Result<u64, (u64, String)> {
         self.svm.expire_blockhash();
-        let tx = v1_transaction(ixs, &[payer], self.svm.latest_blockhash()).map_err(|e| (0, e))?;
+        let tx = v1_tx(ixs, &[payer], self.svm.latest_blockhash()).map_err(|e| (0, e))?;
         let bytes = wincode::serialize(&tx).unwrap().len();
         match self.svm.send_transaction(tx) {
             Ok(m) => {
@@ -142,16 +150,15 @@ impl W {
 
     /// The owner's seat with Jorts key `pk` and link key hash `link`.
     fn seat(&mut self, pk: &[u8; 40], link: &[u8; 32]) -> Address {
-        let ix = Ix::new(self.program);
-        let create = ix.create_seat(self.owner.pubkey(), &GENESIS, pk, 1_000_000, link);
+        let create = self.ix.create_seat(self.owner.pubkey(), &GENESIS, pk, 1_000_000, link);
         self.send("CreateSeat", &[create]).unwrap();
-        ix.pdas.seat(&self.owner.pubkey(), &GENESIS, pk, 1_000_000, link)
+        self.ix.pdas.seat(&self.owner.pubkey(), &GENESIS, pk, 1_000_000, link)
     }
 
     /// The `REPORTDATA` of a quote for the seat key `pk` and link key hash `link` on this program,
     /// binding `hash` as its slot hash.
     fn report_data(&self, pk: &[u8; 40], link: &[u8; 32], hash: &[u8; 32]) -> [u8; 64] {
-        binding::report_data(&HostSha, &self.program.to_bytes(), &GENESIS, pk, link, hash)
+        binding::report_data(&HostSha, &self.program, &GENESIS, pk, link, hash)
     }
 
     /// A test-PKI quote for `(pk, link)` binding the hash of `slot`, and its collateral.
@@ -168,10 +175,10 @@ impl W {
         self.svm.get_account(&attest::attestation_address(&self.program, seat)).map(|a| a.data).unwrap_or_default()
     }
 
-    /// Post `c` as `pqtlsn-sol tdx-collateral post` does: [`attest::post_plan`] over the accounts
+    /// Post `c` as `pqtlsn-sol seat attest collateral post` does: [`attest::post_plan`] over the accounts
     /// the program holds, sending only what is missing or newer. Returns the items sent.
     fn post_all(&mut self, quote: &[u8], c: &CollateralV3, root: &[u8; 64]) -> usize {
-        // The collateral is the quote's (`tdx-collateral post --quote` checks the same).
+        // The collateral is the quote's (`seat attest collateral post --quote` checks the same).
         attest::collateral_is_for(quote, c, root).unwrap();
         let items = self.plan(c, root).0;
         let n = items.len();
@@ -183,11 +190,11 @@ impl W {
 
     fn plan(&self, c: &CollateralV3, root: &[u8; 64]) -> attest::PostPlan {
         let (svm, program) = (&self.svm, self.program);
-        let held = |a: &Address| svm.get_account(a).filter(|x| x.owner == program && x.lamports > 0).map(|x| x.data);
+        let held = |a: &Address| svm.get_account(a).filter(|x| x.owner == sdk(&program) && x.lamports > 0).map(|x| x.data);
         attest::post_plan(&self.program, &self.owner.pubkey(), c, root, self.now(), held).unwrap()
     }
 
-    /// One collateral item as `tdx-collateral post` sends it: one transaction, or a buffer's
+    /// One collateral item as `seat attest collateral post` sends it: one transaction, or a buffer's
     /// writes and its post sent again until the buffer is gone. Returns (transactions, CU).
     fn send_item(&mut self, it: &attest::Item) -> Result<(usize, u64), String> {
         match &it.tx {
@@ -273,7 +280,7 @@ fn real_intel_quote_checks_on_chain_up_to_its_binding() {
     // A slot the cluster lists: the program finds its hash, builds the binding the seat's quote
     // would have, and runs the whole check. Phala's REPORTDATA is not that binding.
     let ixs = attest::register(&w.program, &owner, &seat, REAL_QUOTE, &link, b"seat.example:47910", NEWEST_SLOT, &INTEL_ROOT).unwrap();
-    let bytes = wincode::serialize(&v1_transaction(&ixs, &[&w.owner], w.svm.latest_blockhash()).unwrap()).unwrap().len();
+    let bytes = wincode::serialize(&v1_tx(&ixs, &[&w.owner], w.svm.latest_blockhash()).unwrap()).unwrap().len();
     let r = w.send("RegisterAttestedSeat (real quote)", &ixs);
     w.print();
     let cu = r.as_ref().err().map_or(0, |e| e.0);
@@ -297,7 +304,7 @@ fn real_intel_quote_checks_on_chain_up_to_its_binding() {
 
 /// The one program id the test-root build serves attested seats at.
 fn test_root_program() -> Address {
-    Address::from_str_const(pqtlsn_sol_wire::cluster::TEST_ROOT_PROGRAM)
+    base58_32(pqtlsn_sol_wire::cluster::TEST_ROOT_PROGRAM.as_bytes())
 }
 
 fn test_root_so() -> PathBuf {
@@ -307,7 +314,7 @@ fn test_root_so() -> PathBuf {
 /// The test-root build at its id, a day after the default collateral's issue.
 fn test_world() -> (W, test_pki::Spec) {
     let spec = test_pki::Spec::default();
-    (W::at(test_root_so(), spec.issued + DAY, test_root_program()), spec)
+    (W::at(test_root_so(), spec.issued + DAY, test_root_program(), test_mint()), spec)
 }
 
 fn svn(a: u8, b: u8, c: u8) -> [u8; 16] {
@@ -321,7 +328,7 @@ fn svn(a: u8, b: u8, c: u8) -> [u8; 16] {
 #[test]
 fn test_pki_build_refuses_another_id() {
     let spec = test_pki::Spec::default();
-    let mut w = W::at(test_root_so(), spec.issued + DAY, Address::new_from_array([0x9d; 32]));
+    let mut w = W::at(test_root_so(), spec.issued + DAY, [0x9d; 32], test_mint());
     let (quote, c) = test_pki::make(&spec);
     let (_, ca, _) = test_pki::certs(&quote, &c);
     let ix = attest::post_ca(&w.program, &w.owner.pubkey(), &ca, &TEST_ROOT).unwrap();
@@ -358,9 +365,9 @@ fn test_pki_seat_registers_and_a_consumer_reads_it() {
     let now = w.now();
     let s = w.svm.get_account(&seat).unwrap();
     let a = w.attestation(&seat);
-    assert!(wa::attested_seat(&seat.to_bytes(), &s.data, &a, SLOT, now, &wa::INTEL_ROOT).is_none(), "a test-root record is never Intel's");
+    assert!(wa::attested_seat(&seat, &s.data, &a, SLOT, now, &wa::INTEL_ROOT).is_none(), "a test-root record is never Intel's");
     assert_eq!(a[at::ROOT..at::ROOT + 32], wa::TEST_ROOT);
-    let got = wa::attested_seat(&seat.to_bytes(), &s.data, &a, SLOT, now, &wa::TEST_ROOT).expect("attested");
+    let got = wa::attested_seat(&seat, &s.data, &a, SLOT, now, &wa::TEST_ROOT).expect("attested");
 
     // What the checker returns for this quote against this collateral, off-chain.
     let rd = w.report_data(&pk, &link, &slot_hash(NEWEST_SLOT));
@@ -394,7 +401,7 @@ fn test_pki_seat_registers_and_a_consumer_reads_it() {
     assert_eq!(i64::from(w.attested_until(&seat)), got.valid_until);
 
     // Expiry: it counts from the registration for two days, and not one second more.
-    let at_time = |t: i64| wa::attested_seat(&seat.to_bytes(), &s.data, &a, SLOT, t, &wa::TEST_ROOT).is_some();
+    let at_time = |t: i64| wa::attested_seat(&seat, &s.data, &a, SLOT, t, &wa::TEST_ROOT).is_some();
     assert!(at_time(now));
     assert!(at_time(now + 2 * DAY), "the last second");
     assert!(!at_time(now + 2 * DAY + 1), "two days and one second later");
@@ -468,11 +475,11 @@ fn test_pki_quote_must_bind_a_recent_slot_hash() {
     }
     // Another account in the sysvar's place, holding the hash the quote binds.
     let mut ixs = w.register(&owner, &seat, &quote, &link, b"", NEWEST_SLOT);
-    let fake = Address::new_from_array([0xfa; 32]);
-    let real = w.svm.get_account(&Address::new_from_array(wa::SLOT_HASHES)).unwrap();
-    w.svm.set_account(fake, solana_account::Account { owner: Address::new_from_array([0xfb; 32]), ..real }).unwrap();
-    let at_sysvar = ixs[1].accounts.iter().position(|m| m.pubkey == Address::new_from_array(wa::SLOT_HASHES)).expect("the sysvar is an account");
-    ixs[1].accounts[at_sysvar].pubkey = fake;
+    let fake: Address = [0xfa; 32];
+    let real = w.svm.get_account(&wa::SLOT_HASHES).unwrap();
+    w.svm.set_account(fake, solana_account::Account { owner: sdk(&[0xfb; 32]), ..real }).unwrap();
+    let at_sysvar = ixs[1].accounts.iter().position(|m| m.address == wa::SLOT_HASHES).expect("the sysvar is an account");
+    ixs[1].accounts[at_sysvar].address = fake;
     let (_, logs) = w.send("Register (not the sysvar)", &ixs).expect_err("another account as SlotHashes");
     assert!(logs.contains("InvalidInstructionData"), "{logs}");
     assert!(w.attestation(&seat).is_empty());
@@ -676,8 +683,8 @@ fn test_pki_anyone_renews_and_nobody_changes_the_td_the_record_names() {
     // A consumer reads it past the first registration's two days.
     let s = w.svm.get_account(&seat).unwrap().data;
     let read_at = first_time + 2 * DAY + 1;
-    assert!(wa::attested_seat(&seat.to_bytes(), &s, &first, SLOT, read_at, &wa::TEST_ROOT).is_none());
-    assert!(wa::attested_seat(&seat.to_bytes(), &s, &renewed, SLOT, read_at, &wa::TEST_ROOT).is_some());
+    assert!(wa::attested_seat(&seat, &s, &first, SLOT, read_at, &wa::TEST_ROOT).is_none());
+    assert!(wa::attested_seat(&seat, &s, &renewed, SLOT, read_at, &wa::TEST_ROOT).is_some());
 
     assert_eq!(i64::from(w.attested_until(&seat)), first_time + DAY + pqtlsn_attest::ATTESTATION_PERIOD_S, "the seat releases until then");
 
@@ -734,9 +741,9 @@ fn test_pki_anyone_renews_and_nobody_changes_the_td_the_record_names() {
     w.print();
 }
 
-/// `tdx-collateral post` twice: the second finds everything held and sends nothing; a newer TCB
+/// `seat attest collateral post` twice: the second finds everything held and sends nothing; a newer TCB
 /// info and QE identity (issued an hour later) are the only items it sends then. And
-/// `register-attested-seat --create`: CreateSeat, the precompile and RegisterAttestedSeat in one
+/// `seat attest register --create`: CreateSeat, the precompile and RegisterAttestedSeat in one
 /// v1 transaction.
 #[test]
 fn test_pki_post_plan_and_one_transaction_registration() {
@@ -752,20 +759,20 @@ fn test_pki_post_plan_and_one_transaction_registration() {
     assert_eq!(w.post_all(&quote, &later, &TEST_ROOT), 4);
     let owner = w.owner.pubkey();
     let create = attest::SeatArg::Create { genesis: GENESIS, pk, expiry: 1_000_000 };
-    let (seat, ixs) = attest::register_seat(&w.program, &owner, &create, &quote, &link, b"seat.example:47910", NEWEST_SLOT, &TEST_ROOT).unwrap();
+    let (seat, ixs) = attest::register_seat(&w.ix, &owner, &create, &quote, &link, b"seat.example:47910", NEWEST_SLOT, &TEST_ROOT).unwrap();
     assert_eq!(ixs.len(), 3);
-    assert_eq!(seat, Ix::new(w.program).pdas.seat(&owner, &GENESIS, &pk, 1_000_000, &link), "the address a seat derives for itself");
+    assert_eq!(seat, w.ix.pdas.seat(&owner, &GENESIS, &pk, 1_000_000, &link), "the address a seat derives for itself");
     let cu = w.send("CreateSeat+RegisterAttestedSeat", &ixs).unwrap_or_else(|(_, e)| panic!("{e}"));
     w.print();
     println!("MEASURE CreateSeat+RegisterAttestedSeat, test-PKI quote, test-root build: {cu} CU, 1 transaction of {} B", w.rows.last().unwrap().2);
     let s = w.svm.get_account(&seat).unwrap();
     assert_eq!(pqtlsn_sol_wire::account::seat::link_key(&s.data), Some(link), "the seat names the link key the quote bound");
     let a = w.attestation(&seat);
-    assert!(wa::attested_seat(&seat.to_bytes(), &s.data, &a, SLOT, w.now(), &wa::TEST_ROOT).is_some());
+    assert!(wa::attested_seat(&seat, &s.data, &a, SLOT, w.now(), &wa::TEST_ROOT).is_some());
     // The same transaction for Intel's real quote (Phala's, a 1,269-byte PCK leaf) fits too.
     let create = attest::SeatArg::Create { genesis: GENESIS, pk, expiry: 1_000_000 };
-    let (_, ixs) = attest::register_seat(&w.program, &owner, &create, REAL_QUOTE, &link, &[b'x'; 64], NEWEST_SLOT, &INTEL_ROOT).unwrap();
-    let tx = v1_transaction(&ixs, &[&w.owner], w.svm.latest_blockhash()).unwrap();
+    let (_, ixs) = attest::register_seat(&w.ix, &owner, &create, REAL_QUOTE, &link, &[b'x'; 64], NEWEST_SLOT, &INTEL_ROOT).unwrap();
+    let tx = v1_tx(&ixs, &[&w.owner], w.svm.latest_blockhash()).unwrap();
     let bytes = wincode::serialize(&tx).unwrap().len();
     println!("MEASURE CreateSeat+RegisterAttestedSeat, real Intel quote, 64-byte endpoint: 1 transaction of {bytes} B");
     assert!(bytes <= 4_096);
@@ -872,12 +879,12 @@ fn test_pki_large_tcb_info_is_buffered_and_registers() {
     assert_eq!(w.post_all(&quote, &c, &TEST_ROOT), 6);
     let create = attest::SeatArg::Create { genesis: GENESIS, pk, expiry: 1_000_000 };
     let owner = w.owner.pubkey();
-    let (seat, ixs) = attest::register_seat(&w.program, &owner, &create, &quote, &link, b"seat.example:47910", NEWEST_SLOT, &TEST_ROOT).unwrap();
+    let (seat, ixs) = attest::register_seat(&w.ix, &owner, &create, &quote, &link, b"seat.example:47910", NEWEST_SLOT, &TEST_ROOT).unwrap();
     w.send("CreateSeat+RegisterAttestedSeat", &ixs).unwrap_or_else(|(_, e)| panic!("{e}"));
     w.print();
     let s = w.svm.get_account(&seat).unwrap();
     let a = w.attestation(&seat);
-    assert!(wa::attested_seat(&seat.to_bytes(), &s.data, &a, SLOT, w.now(), &wa::TEST_ROOT).is_some());
+    assert!(wa::attested_seat(&seat, &s.data, &a, SLOT, w.now(), &wa::TEST_ROOT).is_some());
 }
 
 // --- Answers accepted by measurement: requests, releases and the example consumer -----------------
@@ -891,20 +898,9 @@ const DEADLINE_IN: u64 = 2_000;
 /// The first expiry of [`W::seat`]'s seats.
 const SEAT_EXPIRY: u64 = 1_000_000;
 
-/// The mint the test-root build pins: the one this process's client names if it names a test mint
-/// (`SOL_PQTLSN_DREGG_MINT`), else devnet's, which `.github/workflows/ci.yml` builds it with.
+/// The mint the test-root build pins: devnet's, which `.github/workflows/ci.yml` builds it with.
 fn test_mint() -> Address {
-    let named = pqtlsn_sol_client::dregg_mint();
-    if named == Address::from_str_const(pqtlsn_sol_wire::cluster::MAINNET.mint) {
-        Address::from_str_const(pqtlsn_sol_wire::cluster::DEVNET.mint)
-    } else {
-        named
-    }
-}
-
-/// The builders' account for [`test_mint`].
-fn test_builder_token() -> Address {
-    pqtlsn_sol_client::associated_token(&pqtlsn_sol_client::builder_owner(), &test_mint())
+    base58_32(pqtlsn_sol_wire::cluster::DEVNET.mint.as_bytes())
 }
 
 /// The request a pool prover reads from the account: a GET with no private bytes.
@@ -972,9 +968,7 @@ impl W {
     }
 
     fn put(&mut self, at: Address, data: Vec<u8>) {
-        self.svm
-            .set_account(at, solana_account::Account { lamports: 10_000_000, data, owner: token_2022(), executable: false, rent_epoch: 0 })
-            .unwrap();
+        self.svm.set_account(at, account(&TOKEN_2022, 10_000_000, data)).unwrap();
     }
 
     /// Load the example consumer, pinned to no seat and accepting `measurements` under the test
@@ -982,24 +976,25 @@ impl W {
     /// account every request needs.
     fn consumer(&mut self, measurements: &[[u8; 32]]) -> Consumer {
         use pqtlsn_sol_consumer::{attested_policy as P, layout as L};
-        let (mint, me) = (test_mint(), self.owner.pubkey());
+        let (mint, me) = (self.ix.mint, self.owner.pubkey());
         self.put(mint, token::mint(&mint, 10_000_000_000));
-        self.put(test_builder_token(), token::associated_account(&mint, &pqtlsn_sol_client::builder_owner(), 0));
-        let program = Address::new_from_array([0xc0; 32]);
-        self.svm.add_program_from_file(program, so("SOL_PQTLSN_CONSUMER_SO", "pqtlsn_sol_consumer.so")).expect("the example consumer's SBF build");
+        self.put(self.ix.builder_token(), token::associated_account(&mint, &self.ix.builder, 0));
+        let program: Address = [0xc0; 32];
+        self.svm
+            .add_program_from_file(program, so("SOL_PQTLSN_CONSUMER_SO", "pqtlsn_sol_consumer_attest_test.so"))
+            .expect("the example consumer built for the test-root program id");
         let pd = program_data(&program);
         let mut a = self.svm.get_account(&pd).unwrap();
         a.data[12] = 1;
-        a.data[13..45].copy_from_slice(&me.to_bytes());
+        a.data[13..45].copy_from_slice(&me);
         self.svm.set_account(pd, a).unwrap();
-        let account = Address::find_program_address(&[L::SEED], &program).0;
-        let policy = Address::find_program_address(&[P::SEED], &program).0;
+        let account = pqtlsn_sol_client::pda(&[L::SEED], &program);
+        let policy = pqtlsn_sol_client::pda(&[P::SEED], &program);
         // Init: an answer may be 30 days old by the server's Date; any seat (the zero address).
         let (tpl, url) = (template_bytes(), b"https://api.example.com/v1/price?symbol=DREGG");
         let mut d = vec![0u8];
-        d.extend(self.program.as_ref());
         d.extend((30 * DAY as u32).to_le_bytes());
-        d.extend(me.to_bytes());
+        d.extend(me);
         for v in [PROVER_FEE, SEAT_FEE, DEADLINE_IN, 300] {
             d.extend(v.to_le_bytes());
         }
@@ -1013,15 +1008,15 @@ impl W {
         d.extend(url);
         d.extend(price_query().encode());
         let authority = |extra: &[AccountMeta], target: Address| {
-            let mut m = vec![AccountMeta::new(me, true), AccountMeta::new(target, false)];
+            let mut m = vec![AccountMeta::writable_signer(me), AccountMeta::writable(target)];
             m.extend_from_slice(extra);
-            m.push(AccountMeta::new_readonly(pd, false));
+            m.push(AccountMeta::readonly(pd));
             m
         };
-        let system = AccountMeta::new_readonly(pqtlsn_sol_client::SYSTEM, false);
-        let init = Instruction { program_id: program, accounts: authority(std::slice::from_ref(&system), account), data: d };
+        let system = AccountMeta::readonly(pqtlsn_sol_client::SYSTEM);
+        let init = Instruction { program, accounts: authority(std::slice::from_ref(&system), account), data: d };
         self.send("consumer Init", &[init]).unwrap_or_else(|(_, e)| panic!("{e}"));
-        let token = Address::new_unique();
+        let token = unique();
         self.put(token, token::account(&mint, &account, 100 * (PROVER_FEE + SEAT_FEE)));
         let c = Consumer { program, account, token, policy };
         self.set_policy(&c, measurements, false).unwrap_or_else(|(_, e)| panic!("{e}"));
@@ -1046,34 +1041,34 @@ impl W {
         };
         let mut body = [0u8; P::INIT_MAX];
         let n = P::init_data(&want, &mut body).unwrap();
-        let mut accounts = vec![AccountMeta::new(self.owner.pubkey(), true), AccountMeta::new(c.policy, false)];
+        let mut accounts = vec![AccountMeta::writable_signer(self.owner.pubkey()), AccountMeta::writable(c.policy)];
         if !set {
-            accounts.push(AccountMeta::new_readonly(pqtlsn_sol_client::SYSTEM, false));
+            accounts.push(AccountMeta::readonly(pqtlsn_sol_client::SYSTEM));
         }
-        accounts.push(AccountMeta::new_readonly(program_data(&c.program), false));
+        accounts.push(AccountMeta::readonly(program_data(&c.program)));
         let data = [&[if set { 6u8 } else { 4 }][..], &body[..n]].concat();
-        self.send(if set { "consumer SetAttested" } else { "consumer InitAttested" }, &[Instruction { program_id: c.program, accounts, data }])
+        self.send(if set { "consumer SetAttested" } else { "consumer InitAttested" }, &[Instruction { program: c.program, accounts, data }])
     }
 
     /// The consumer asks request `nonce` of `seat`: a pool request, the consumer its requester.
     fn ask(&mut self, c: &Consumer, nonce: u64, seat: &Address) -> Address {
-        let ix = Ix::new(self.program);
+        let ix = self.ix;
         let req = ix.pdas.request(&c.account, nonce);
-        let m = |a: Address, w: bool| if w { AccountMeta::new(a, false) } else { AccountMeta::new_readonly(a, false) };
+        let m = |a: Address, w: bool| if w { AccountMeta::writable(a) } else { AccountMeta::readonly(a) };
         let accounts = vec![
-            AccountMeta::new(self.owner.pubkey(), true),
+            AccountMeta::writable_signer(self.owner.pubkey()),
             m(c.account, false),
             m(req, true),
             m(ix.pdas.escrow(&req), true),
             m(*seat, false),
             m(c.token, true),
-            m(test_mint(), false),
-            m(token_2022(), false),
+            m(ix.mint, false),
+            m(TOKEN_2022, false),
             m(pqtlsn_sol_client::SYSTEM, false),
             m(self.program, false),
-            m(test_builder_token(), false),
+            m(ix.builder_token(), false),
         ];
-        let ask = Instruction { program_id: c.program, accounts, data: [vec![1u8], nonce.to_le_bytes().to_vec()].concat() };
+        let ask = Instruction { program: c.program, accounts, data: [vec![1u8], nonce.to_le_bytes().to_vec()].concat() };
         self.send("consumer Ask", &[ask]).unwrap_or_else(|(_, e)| panic!("{e}"));
         req
     }
@@ -1082,10 +1077,10 @@ impl W {
     /// sealed under `sats`.
     fn session(&self, req: Address, sats: [u8; 32]) -> canned::Session {
         let ctx = canned::Context {
-            program_id: self.program.to_bytes(),
+            program_id: self.program,
             genesis: GENESIS,
-            request_account: req.to_bytes(),
-            submitter: self.owner.pubkey().to_bytes(),
+            request_account: req,
+            submitter: self.owner.pubkey(),
             server_id: pqtlsn_wire::digest::server_id(&Keccak256, SERVER_NAME, &SPKI).unwrap(),
             template: pqtlsn_wire::digest::template_digest(&Keccak256, &template_bytes()),
             time_unix: self.now() as u64,
@@ -1093,26 +1088,34 @@ impl W {
         canned::session(&ctx, sats, sats, canned::records(&canned::Spec::new(&answer()), &sats))
     }
 
-    /// The world's owner commits `s` for `req`, uploads its records and seals the buffer: the
-    /// request is committed.
+    /// The world's owner commits `s` for `req`, uploads its records and seals the buffer, in the
+    /// transactions the prover sends ([`commit::upload`]): the request is committed.
     fn commit(&mut self, req: Address, seat: &Address, s: &canned::Session) {
-        let (ix, me) = (Ix::new(self.program), self.owner.pubkey());
-        let buf = s.buffer();
+        let (buf, statement) = (s.buffer(), s.statement_bytes());
+        let c = Commitment {
+            program: self.program,
+            submitter: self.owner.pubkey(),
+            request: req,
+            seat: *seat,
+            statement: &statement,
+            records: &buf,
+            pad: s.pad,
+            salt: s.salt,
+        };
         let rent = self.svm.minimum_balance_for_rent_exemption(rq::BUFFER_HEAD + buf.len());
-        let mut ixs = ix.create_buffer(me, req, buf.len() as u32, rent);
-        ixs.push(ix.commit(me, req, *seat, &s.statement_bytes(), buf.len() as u32));
-        self.send("Commit", &ixs).unwrap_or_else(|(_, e)| panic!("{e}"));
-        for (offset, bytes) in writes(&buf, WRITE_BYTES_V1) {
-            self.send("Write", &[ix.write(me, req, offset, bytes)]).unwrap_or_else(|(_, e)| panic!("{e}"));
+        let blockhash = self.svm.latest_blockhash();
+        for stage in commit::upload(&c, true, rent, |ixs| v1_tx(ixs, &[&self.owner], blockhash).is_ok()) {
+            for ixs in stage {
+                self.send("Commit/Write/Seal", &ixs).unwrap_or_else(|(_, e)| panic!("{e}"));
+            }
         }
-        self.send("Seal", &[ix.seal(me, req, &s.pad, &s.salt, &buf)]).unwrap_or_else(|(_, e)| panic!("{e}"));
         assert_eq!(self.data(&req)[rq::STATE], rq::COMMITTED);
     }
 
     /// The consumer's request `nonce` of `seat`, claimed and committed by the world's owner.
     fn committed(&mut self, c: &Consumer, nonce: u64, seat: &Address) -> (Address, canned::Session) {
         let req = self.ask(c, nonce, seat);
-        self.send("Claim", &[Ix::new(self.program).claim(self.owner.pubkey(), req)]).unwrap_or_else(|(_, e)| panic!("{e}"));
+        self.send("Claim", &[self.ix.claim(self.owner.pubkey(), req)]).unwrap_or_else(|(_, e)| panic!("{e}"));
         let s = self.session(req, [nonce as u8 ^ 0x66; 32]);
         self.commit(req, seat, &s);
         (req, s)
@@ -1121,23 +1124,23 @@ impl W {
     /// The release of `s` for `req`, signed by `key` with `leaf`, posted by the world's owner.
     fn release(&mut self, req: Address, seat: &Address, s: &canned::Session, key: &JortsKey, leaf: u32) -> Result<u64, (u64, String)> {
         let rel = pqtlsn_sol_wire::release::SeatRelease {
-            program_id: self.program.to_bytes(),
-            request: req.to_bytes(),
+            program_id: self.program,
+            request: req,
             statement_digest: s.statement_digest(),
             resp_commit: s.resp_commit,
             n_records: s.records.len() as u32,
             masked: s.masked(),
         };
         let sig = key.sign(leaf, &rel.digest(&Keccak256), &[leaf as u8; 20]).unwrap();
-        self.send("Release", &[Ix::new(self.program).release(self.owner.pubkey(), req, *seat, &rel.masked, &sig)])
+        self.send("Release", &[self.ix.release(self.owner.pubkey(), req, *seat, &rel.masked, &sig)])
     }
 
     /// Anyone opens the released `req` to its conclusion.
     fn open(&mut self, req: Address) {
-        let ix = Ix::new(self.program);
+        let ix = self.ix;
         while self.data(&req)[rq::STATE] == rq::RELEASED {
             let d = self.data(&req);
-            let buffer = Address::new_from_array(d[rq::BUFFER..rq::BUFFER + 32].try_into().unwrap());
+            let buffer: Address = d[rq::BUFFER..rq::BUFFER + 32].try_into().unwrap();
             let budget = pqtlsn_sol_client::open_budget(usize::from(d[rq::N_QUERIES]));
             self.send("Open", &[ix.open(self.owner.pubkey(), req, buffer, budget)]).unwrap_or_else(|(_, e)| panic!("{e}"));
         }
@@ -1146,17 +1149,14 @@ impl W {
     /// The consumer's `UseAttested` of its request `nonce`, whose seat is `seat`: it is given the
     /// request and that seat's attestation account, never the seat.
     fn use_attested(&mut self, c: &Consumer, nonce: u64, seat: &Address) -> Result<u64, (u64, String)> {
-        let m = |a: Address| AccountMeta::new_readonly(a, false);
+        let m = AccountMeta::readonly;
         let accounts = vec![
-            AccountMeta::new(c.account, false),
-            m(Ix::new(self.program).pdas.request(&c.account, nonce)),
+            AccountMeta::writable(c.account),
+            m(self.ix.pdas.request(&c.account, nonce)),
             m(c.policy),
             m(attest::attestation_address(&self.program, seat)),
         ];
-        self.send(
-            "consumer UseAttested",
-            &[Instruction { program_id: c.program, accounts, data: [vec![5u8], nonce.to_le_bytes().to_vec()].concat() }],
-        )
+        self.send("consumer UseAttested", &[Instruction { program: c.program, accounts, data: [vec![5u8], nonce.to_le_bytes().to_vec()].concat() }])
     }
 
     /// The price the consumer holds (millionths) and the server's `Date` it took it at.
@@ -1170,7 +1170,7 @@ impl W {
     /// `Settle` of `req`, the seat fee (if paid) and anything the prover is owed to `worker`, a
     /// token account of the world's owner; the rest back to `requester_token`.
     fn settle(&mut self, req: Address, seat: &Address, worker: Address, requester_token: Address) -> Result<u64, (u64, String)> {
-        let ix = for_test_mint(Ix::new(self.program).settle(req, *seat, worker, requester_token, worker));
+        let ix = self.ix.settle(req, *seat, worker, requester_token, worker);
         self.send("Settle", &[ix])
     }
 
@@ -1182,8 +1182,7 @@ impl W {
         let (quote, collateral) = self.quote(&pk, link, NEWEST_SLOT, spec);
         self.post_all(&quote, &collateral, &TEST_ROOT);
         let create = attest::SeatArg::Create { genesis: GENESIS, pk, expiry: SEAT_EXPIRY };
-        let (seat, ixs) =
-            attest::register_seat(&self.program, &owner, &create, &quote, link, b"seat.example:47910", NEWEST_SLOT, &TEST_ROOT).unwrap();
+        let (seat, ixs) = attest::register_seat(&self.ix, &owner, &create, &quote, link, b"seat.example:47910", NEWEST_SLOT, &TEST_ROOT).unwrap();
         self.send("CreateSeat+RegisterAttestedSeat", &ixs).unwrap_or_else(|(_, e)| panic!("{e}"));
         seat
     }
@@ -1207,18 +1206,6 @@ impl W {
     }
 }
 
-/// `ix` as the client builds it, for the test-root build's mint: its mint and builders' account.
-fn for_test_mint(mut ix: Instruction) -> Instruction {
-    for m in &mut ix.accounts {
-        if m.pubkey == pqtlsn_sol_client::dregg_mint() {
-            m.pubkey = test_mint();
-        } else if m.pubkey == pqtlsn_sol_client::builder_token() {
-            m.pubkey = test_builder_token();
-        }
-    }
-    ix
-}
-
 /// `r` is the program's refusal `Custom(code)`.
 #[track_caller]
 fn assert_custom(r: Result<u64, (u64, String)>, code: u32, why: &str) {
@@ -1229,15 +1216,15 @@ fn assert_custom(r: Result<u64, (u64, String)>, code: u32, why: &str) {
 /// The rotation of `seat` from `key` (at epoch 0) to `to`, signed by `key`'s `leaf`.
 fn rotation(w: &W, seat: &Address, key: &JortsKey, leaf: u32, to: &[u8; 40]) -> Instruction {
     let r = pqtlsn_sol_wire::ix::Rotation {
-        program_id: w.program.to_bytes(),
-        seat: seat.to_bytes(),
+        program_id: w.program,
+        seat: *seat,
         epoch: 0,
         new_pk_seed: to[..20].try_into().unwrap(),
         new_pk_root: to[20..].try_into().unwrap(),
         new_expiry: SEAT_EXPIRY + 5,
     };
     let sig = key.sign(leaf, &r.digest(&Keccak256), &[1; 20]).unwrap();
-    Ix::new(w.program).rotate_seat_root(w.owner.pubkey(), *seat, to, SEAT_EXPIRY + 5, &sig)
+    w.ix.rotate_seat_root(w.owner.pubkey(), *seat, to, SEAT_EXPIRY + 5, &sig)
 }
 
 const NOT_FRESH: &str = "a seat that rotated or released is not attested afterwards";
@@ -1315,7 +1302,7 @@ fn test_pki_a_lapsed_attested_seat_releases_nothing_and_is_not_paid() {
     let link = [0x1c; 32];
     let seat = w.attested_seat(td_key(), &link, &spec);
     let registered = w.now();
-    let worker = Address::new_unique();
+    let worker = unique();
     w.put(worker, token::account(&test_mint(), &w.owner.pubkey(), 10 * SEAT_FEE));
 
     // A request committed while the registration counts.
@@ -1380,7 +1367,7 @@ fn test_pki_an_attested_answer_outlives_its_seat() {
         w.open(req);
         assert_eq!(w.data(&req)[rq::STATE], rq::FULFILLED);
 
-        let (ix, owner) = (Ix::new(w.program), w.owner.pubkey());
+        let (ix, owner) = (w.ix, w.owner.pubkey());
         if close {
             w.send("CloseSeat", &[ix.close_seat(owner, seat)]).unwrap_or_else(|(_, e)| panic!("{e}"));
             assert_eq!(w.data(&seat).len(), st::CLOSED_LEN, "a tombstone");

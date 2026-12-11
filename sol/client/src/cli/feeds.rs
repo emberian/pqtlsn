@@ -1,0 +1,1232 @@
+//! `pqtlsn-sol feeds`: topics, sponsorships, readings and tallies of the feeds program
+//! (`sol/feeds`, `docs/FEEDS.md`), its keeper, its reader, and a source's signed values (idea K).
+//!
+//! A topic is one question (a server, a request template, a query); each seat's latest reading of
+//! it is that seat's Latest. `keep` refreshes one seat's Latest by asking the question as its own
+//! prover and recording the answer (sponsorships pay the bounty to the keeper); `read` reads
+//! Latests as a consumer does, under the reader's own pins, through every endpoint of the profile.
+
+use crate::answer::{self, Question};
+use crate::ctx::{App, Ctx, Global};
+use crate::feeds::{FeedsIx, HostPda, Topic};
+use crate::keeper::{self, KeepArgs, Keeper};
+use crate::out::{b58, dregg, iso_date, parse_dregg, Out};
+use crate::profile::Res;
+use crate::question::{QueryArgs, RequestArgs};
+use pqtlsn_crypto::hex;
+use pqtlsn_feeds_read::layout::{latest as la, signed as sg, sponsorship as sp, tally as ta, topic as tp};
+use pqtlsn_feeds_read::{agree, median, Account, Pins, Refusal};
+use pqtlsn_sol_extract::{Query, TYPE_STRING};
+use pqtlsn_sol_seat::soltx::{Address, Instruction};
+use pqtlsn_sol_wire::account::request as rq;
+use serde_json::{json, Value};
+use std::path::PathBuf;
+
+#[derive(clap::Subcommand)]
+pub enum Cmd {
+    /// Create or close a topic, or a seat's Latest of it.
+    #[command(subcommand)]
+    Topic(TopicCmd),
+    /// Fund refreshes of a topic by chosen seats: a rate, a cap per refresh, a deposit.
+    #[command(subcommand)]
+    Sponsor(SponsorCmd),
+    /// Record a FULFILLED request as its seat's reading of a topic (anyone may; the bounty goes to
+    /// the request's requester).
+    Record(RecordArgs),
+    /// Tallies: k of a set of seats agreeing on one value of a topic, finalized on-chain.
+    #[command(subcommand)]
+    Tally(TallyCmd),
+    /// Keep one seat's Latest of a topic fresh: each round ask the topic's question as your own
+    /// prover, record the answer (and attest it to a tally), then settle and close the request.
+    Keep(KeepFeed),
+    /// Read a topic's value as a consumer does: the Latests of the seats you trust, under your
+    /// pins, the same from every endpoint of the profile.
+    Read(ReadArgs),
+    /// A source's own signed values (idea K): its key tree, a signed post, a reading of one.
+    #[command(subcommand)]
+    Signed(SignedCmd),
+}
+
+#[derive(clap::Subcommand)]
+pub enum TopicCmd {
+    /// Create the topic of a question (or say it exists): its address is its terms' hash.
+    Create(TopicCreate),
+    /// Create the key topic of a source: `https://HOST/.well-known/pqtlsn-key`, whose readings
+    /// carry the root of the source's key tree.
+    CreateKey(TopicCreateKey),
+    /// Close a topic no Latest, sponsorship or tally refers to (its rent back to its payer).
+    Close(TopicArg),
+    /// Close one seat's Latest of a topic (its rent back to its payer).
+    CloseLatest(CloseLatest),
+}
+
+#[derive(clap::Args)]
+pub struct TopicCreate {
+    /// The URL whose response answers the question (`https://`).
+    pub url: String,
+    #[command(flatten)]
+    pub request: RequestArgs,
+    #[command(flatten)]
+    pub query: QueryArgs,
+    /// A reading's `Date` at most this many seconds before the chain's clock when recorded.
+    #[arg(long, default_value_t = 600)]
+    pub max_skew_s: u32,
+}
+
+#[derive(clap::Args)]
+pub struct TopicCreateKey {
+    /// The source's host name.
+    pub host: String,
+    /// A reading's `Date` at most this many seconds before the chain's clock when recorded.
+    #[arg(long, default_value_t = 600)]
+    pub max_skew_s: u32,
+}
+
+#[derive(clap::Args)]
+pub struct TopicArg {
+    /// The topic's address.
+    pub topic: String,
+}
+
+#[derive(clap::Args)]
+pub struct CloseLatest {
+    /// The topic's address.
+    pub topic: String,
+    /// The seat whose Latest closes (name in the profile, or address).
+    #[arg(long)]
+    pub seat: String,
+}
+
+#[derive(clap::Subcommand)]
+pub enum SponsorCmd {
+    /// Sponsor seats' refreshes of a topic: `--rate` DREGG a second of freshness, at most `--cap`
+    /// a refresh, `--amount` deposited now.
+    Create(SponsorCreate),
+    /// Deposit more.
+    TopUp(SponsorAmount),
+    /// Change the rate and cap (they apply after the program's notice period).
+    Terms(SponsorTerms),
+    /// Announce a withdrawal (taken with `withdraw` after the notice period).
+    RequestWithdraw(SponsorWithdraw),
+    /// Take the announced withdrawal.
+    Withdraw(SponsorshipArg),
+    /// Close an emptied sponsorship (its rent back to the funder).
+    Close(SponsorshipArg),
+}
+
+#[derive(clap::Args)]
+pub struct SponsorCreate {
+    /// The topic's address.
+    pub topic: String,
+    /// A seat whose refreshes are paid (name or address; repeat for more).
+    #[arg(long = "seat", required = true)]
+    pub seats: Vec<String>,
+    /// DREGG a second since the seat's last paid refresh.
+    #[arg(long, value_parser = parse_dregg)]
+    pub rate: u64,
+    /// The most DREGG one refresh is paid.
+    #[arg(long, value_parser = parse_dregg)]
+    pub cap: u64,
+    /// DREGG deposited now.
+    #[arg(long, value_parser = parse_dregg)]
+    pub amount: u64,
+    /// Your sponsorship's id on this topic (several may coexist).
+    #[arg(long, default_value_t = 0)]
+    pub id: u64,
+}
+
+#[derive(clap::Args)]
+pub struct SponsorshipArg {
+    /// The sponsorship's address.
+    pub sponsorship: String,
+}
+
+#[derive(clap::Args)]
+pub struct SponsorAmount {
+    /// The sponsorship's address.
+    pub sponsorship: String,
+    /// DREGG deposited.
+    #[arg(long, value_parser = parse_dregg)]
+    pub amount: u64,
+}
+
+#[derive(clap::Args)]
+pub struct SponsorTerms {
+    /// The sponsorship's address.
+    pub sponsorship: String,
+    #[arg(long, value_parser = parse_dregg)]
+    pub rate: u64,
+    #[arg(long, value_parser = parse_dregg)]
+    pub cap: u64,
+}
+
+#[derive(clap::Args)]
+pub struct SponsorWithdraw {
+    /// The sponsorship's address.
+    pub sponsorship: String,
+    /// DREGG to withdraw (default: all of it).
+    #[arg(long, value_parser = parse_dregg)]
+    pub amount: Option<u64>,
+}
+
+#[derive(clap::Args)]
+pub struct RecordArgs {
+    /// The topic's address.
+    pub topic: String,
+    /// The FULFILLED request.
+    #[arg(long)]
+    pub request: String,
+    /// A sponsorship that pays this refresh (repeat for more).
+    #[arg(long = "sponsorship")]
+    pub sponsorships: Vec<String>,
+}
+
+#[derive(clap::Subcommand)]
+pub enum TallyCmd {
+    /// Create a tally of a topic: which seats count, how many must agree, until when.
+    Create(TallyCreate),
+    /// Attest a FULFILLED request of one of the tally's seats.
+    Attest(TallyAttest),
+    /// Finalize a tally whose window is over.
+    Finalize(TallyArg),
+    /// Close a final or void tally (its rent back to its creator).
+    Close(TallyArg),
+}
+
+#[derive(clap::Args)]
+pub struct TallyCreate {
+    /// The topic's address.
+    pub topic: String,
+    /// A seat whose readings count (name or address; repeat).
+    #[arg(long = "seat", required = true)]
+    pub seats: Vec<String>,
+    /// Readings that must agree on one value.
+    #[arg(long)]
+    pub k: u8,
+    /// Seats that must have attested before a proposed value stands.
+    #[arg(long)]
+    pub q: u8,
+    /// Slots a proposal may be contested.
+    #[arg(long, default_value_t = pqtlsn_feeds_read::MIN_WINDOW_SLOTS)]
+    pub window_slots: u64,
+    /// Slots until the tally expires (default: the window and 216,000 more).
+    #[arg(long)]
+    pub expiry_slots: Option<u64>,
+    /// Slots a final tally is kept before anyone may close it.
+    #[arg(long, default_value_t = 216_000)]
+    pub retain_slots: u64,
+    /// A reading's `Date` must be at least this Unix time (default: the chain's clock now).
+    #[arg(long)]
+    pub not_before: Option<i64>,
+    #[command(flatten)]
+    pub keys: KeyPins,
+}
+
+/// Which server keys a reading may be under.
+#[derive(clap::Args, Clone)]
+pub struct KeyPins {
+    /// The SHA-256 of a server key's SubjectPublicKeyInfo (hex; repeat).
+    #[arg(long, required_unless_present = "name_only", conflicts_with = "name_only")]
+    pub spki: Vec<String>,
+    /// Any key a certificate for the topic's name carries.
+    #[arg(long)]
+    pub name_only: bool,
+}
+
+impl KeyPins {
+    fn keys(&self) -> Res<Option<Vec<[u8; 32]>>> {
+        if self.name_only {
+            return Ok(None);
+        }
+        self.spki.iter().map(|h| pqtlsn_crypto::parse_hex_array::<32>(h).ok_or(format!("--spki {h}: 32 bytes of hex"))).collect::<Res<_>>().map(Some)
+    }
+}
+
+#[derive(clap::Args)]
+pub struct TallyAttest {
+    /// The tally's address.
+    pub tally: String,
+    /// The FULFILLED request.
+    #[arg(long)]
+    pub request: String,
+}
+
+#[derive(clap::Args)]
+pub struct TallyArg {
+    /// The tally's address.
+    pub tally: String,
+}
+
+#[derive(clap::Args)]
+pub struct KeepFeed {
+    /// The topic's address.
+    pub topic: String,
+    /// The seat whose Latest is kept (name or address). Default: the profile's only seat.
+    #[arg(long)]
+    pub seat: Option<String>,
+    /// The server key to ask under (hex SHA-256 of its SubjectPublicKeyInfo). Default: the key
+    /// the server presents now.
+    #[arg(long)]
+    pub spki: Option<String>,
+    /// A sponsorship that pays the refresh (repeat).
+    #[arg(long = "sponsorship")]
+    pub sponsorships: Vec<String>,
+    /// Attest each reading to this tally too.
+    #[arg(long)]
+    pub tally: Option<String>,
+    #[command(flatten)]
+    pub keep: KeepArgs,
+}
+
+#[derive(clap::Args)]
+pub struct ReadArgs {
+    /// A topic (repeat: several topics of one value, as from several servers).
+    #[arg(long = "topic", required = true)]
+    pub topics: Vec<String>,
+    /// A seat you trust (name or address; repeat, one per operator you believe independent).
+    #[arg(long = "seat", required = true)]
+    pub seats: Vec<String>,
+    /// Readings that must agree.
+    #[arg(long, default_value_t = 1)]
+    pub k: u8,
+    /// A reading's `Date` at most this many seconds old.
+    #[arg(long, default_value_t = 600)]
+    pub max_age_s: u64,
+    #[command(flatten)]
+    pub keys: KeyPins,
+    /// With --name-only: a key must have been seen this long before the reading.
+    #[arg(long, default_value_t = 0, requires = "name_only")]
+    pub min_key_age_s: u64,
+    /// The lower median of the readings at this many decimals, instead of one agreed value.
+    #[arg(long)]
+    pub median: Option<u8>,
+    /// With --median: refuse readings further apart than this (in units of the last decimal).
+    #[arg(long, requires = "median")]
+    pub max_spread: Option<u64>,
+    /// Across several topics, count one reading per seat.
+    #[arg(long)]
+    pub distinct_seats: bool,
+}
+
+#[derive(clap::Subcommand)]
+pub enum SignedCmd {
+    /// A source's 64-key tree from its seed: the root, and the document to serve at
+    /// `/.well-known/pqtlsn-key`.
+    Key(SignedKey),
+    /// Sign a value with the source's next leaf (journaled before the signature leaves this
+    /// process) and post it beside the key topic's Latests.
+    Post(SignedPost),
+    /// Read a source's signed value under the key topic's agreed root.
+    Read(SignedRead),
+}
+
+#[derive(clap::Args)]
+pub struct SignedKey {
+    /// The source's seed file (64 hex digits, owner-only).
+    #[arg(long)]
+    pub seed: PathBuf,
+    /// Make a new seed at that path first (refused if the file exists).
+    #[arg(long)]
+    pub new: bool,
+}
+
+#[derive(clap::Args)]
+pub struct SignedPost {
+    /// The key topic's address.
+    pub key_topic: String,
+    /// The source's seed file.
+    #[arg(long)]
+    pub seed: PathBuf,
+    /// A seat whose Latest of the key topic carries the root (repeat).
+    #[arg(long = "seat", required = true)]
+    pub seats: Vec<String>,
+    /// The value's label (at most 32 bytes).
+    #[arg(long)]
+    pub label: String,
+    /// The value.
+    #[arg(long)]
+    pub value: String,
+    /// The value's time (Unix seconds; default now).
+    #[arg(long)]
+    pub timestamp: Option<i64>,
+}
+
+#[derive(clap::Args)]
+pub struct SignedRead {
+    /// The key topic's address.
+    pub key_topic: String,
+    /// A seat you trust (repeat).
+    #[arg(long = "seat", required = true)]
+    pub seats: Vec<String>,
+    /// The value's label.
+    #[arg(long)]
+    pub label: String,
+    /// Readings of the key topic that must agree on the root.
+    #[arg(long, default_value_t = 1)]
+    pub k: u8,
+    #[command(flatten)]
+    pub keys: KeyPins,
+    /// A key-topic reading at most this many seconds old.
+    #[arg(long, default_value_t = 600)]
+    pub max_age_s: u64,
+    /// The signed value at most this many seconds old.
+    #[arg(long, default_value_t = 600)]
+    pub value_max_age_s: u64,
+}
+
+pub fn run(g: &Global, c: Cmd, out: &mut Out) -> Res<()> {
+    if let Cmd::Signed(SignedCmd::Key(a)) = &c {
+        return signed_key(a, out);
+    }
+    let ctx = Ctx::load(g)?;
+    let f = Feeds::new(&ctx)?;
+    match c {
+        Cmd::Topic(TopicCmd::Create(a)) => f.topic_create(&a, out),
+        Cmd::Topic(TopicCmd::CreateKey(a)) => f.topic_create_key(&a, out),
+        Cmd::Topic(TopicCmd::Close(a)) => f.topic_close(&addr("topic", &a.topic)?, out),
+        Cmd::Topic(TopicCmd::CloseLatest(a)) => f.latest_close(&addr("topic", &a.topic)?, &a.seat, out),
+        Cmd::Sponsor(s) => f.sponsor(s, out),
+        Cmd::Record(a) => f.record_cmd(&a, out),
+        Cmd::Tally(t) => f.tally(t, out),
+        Cmd::Keep(a) => f.keep(&a, out),
+        Cmd::Read(a) => f.read(&a, out),
+        Cmd::Signed(SignedCmd::Post(a)) => f.signed_post(&a, out),
+        Cmd::Signed(SignedCmd::Read(a)) => f.signed_read(&a, out),
+        Cmd::Signed(SignedCmd::Key(_)) => unreachable!("handled before the profile is read"),
+    }
+}
+
+fn addr(what: &str, s: &str) -> Res<Address> {
+    crate::net::addr(what, s)
+}
+
+fn key_at(d: &[u8], at: usize) -> Address {
+    d.get(at..at + 32).and_then(|b| b.try_into().ok()).unwrap_or([0; 32])
+}
+
+fn u64_at(d: &[u8], at: usize) -> u64 {
+    d.get(at..at + 8).map_or(0, |b| u64::from_le_bytes(b.try_into().expect("8")))
+}
+
+/// A reader's seats, and its server keys (`None`: any).
+type Pinned = (Vec<Address>, Option<Vec<[u8; 32]>>);
+
+/// What a reader's refusal means.
+fn refusal(r: Refusal) -> &'static str {
+    match r {
+        Refusal::Owner => "an account the feeds program does not own",
+        Refusal::Magic => "an account that is not a Latest",
+        Refusal::Address => "a Latest at another address than its topic and seat give",
+        Refusal::Pin => "a Latest of a topic or seat you did not pin",
+        Refusal::Duplicate => "the same Latest twice",
+        Refusal::TooFew => "fewer fresh readings under your pins than --k (stale, missing, or under a key you did not pin)",
+        Refusal::Ambiguous => "the readings disagree: no value has --k of them",
+        Refusal::Spread => "the readings are further apart than --max-spread",
+        Refusal::ConcurrentKeys => "another server key was seen for the same Latest within --max-age-s (--name-only)",
+        Refusal::Bad => "too many readings, or --k 0",
+        Refusal::KeyDisagree => "a fresh reading of the key topic carries another root (a revocation)",
+        Refusal::Signed => "the signed value does not check: its root, seats or key are not yours, or it is too old or ahead of the clock",
+    }
+}
+
+fn tally_state(s: u8) -> &'static str {
+    ["OPEN", "PROPOSED", "CONTESTED", "FINAL", "VOID"].get(usize::from(s)).copied().unwrap_or("?")
+}
+
+struct Feeds<'a> {
+    ctx: &'a Ctx,
+    f: FeedsIx,
+}
+
+impl<'a> Feeds<'a> {
+    fn new(ctx: &'a Ctx) -> Res<Self> {
+        Ok(Self { ctx, f: FeedsIx { program: ctx.program(App::Feeds)?, base: ctx.base(), mint: ctx.mint()? } })
+    }
+
+    fn me(&self) -> Res<Address> {
+        Ok(self.ctx.keypair()?.address())
+    }
+
+    fn send(&self, what: &str, ixs: &[Instruction], out: &mut Out) -> Res<()> {
+        let kp = self.ctx.keypair()?;
+        let l = self.ctx.chain.send(what, ixs, &[&kp])?;
+        out.note(l.line());
+        out.push("transactions", l.json());
+        Ok(())
+    }
+
+    fn data(&self, what: &str, a: &Address, magic: &[u8; 8]) -> Res<Vec<u8>> {
+        let d = self.ctx.chain.owned(what, a, &self.f.program)?;
+        if d.get(..8) != Some(&magic[..]) {
+            return Err(format!("{what} {} is an account of the feeds program but not a {what}", b58(a)));
+        }
+        Ok(d)
+    }
+
+    fn topic(&self, a: &Address) -> Res<Topic> {
+        Topic::from_account(&self.data("topic", a, &tp::MAGIC)?).ok_or_else(|| format!("topic {} is unreadable", b58(a)))
+    }
+
+    /// A request's seat and requester, once it is FULFILLED.
+    fn fulfilled(&self, req: &Address) -> Res<(Address, Address)> {
+        let d = crate::finish::request(self.ctx, req)?;
+        if d[rq::STATE] != rq::FULFILLED {
+            return Err(format!("request {} is {}, not FULFILLED", b58(req), rq::state_name(d[rq::STATE])));
+        }
+        Ok((key_at(&d, rq::SEAT), key_at(&d, rq::REQUESTER)))
+    }
+
+    fn create_topic(&self, t: &Topic, out: &mut Out) -> Res<()> {
+        let topic = self.f.topic(t);
+        let made = if self.ctx.chain.account(&topic)?.is_some() {
+            out.note("the topic exists");
+            false
+        } else {
+            self.send("feeds_create_topic", &[self.f.create_topic(self.me()?, t)], out)?;
+            true
+        };
+        let asked = crate::question::describe_template(&t.name, &t.template).unwrap_or_default();
+        let query = crate::question::describe_query_bytes(&t.query);
+        out.line(format!("topic {} {}", b58(&topic), if made { "created" } else { "exists" }));
+        out.line(format!("  asks {asked}  {query}"));
+        out.set("topic", b58(&topic));
+        out.set("topic_id", hex(&self.f.topic_id(t)));
+        out.set("request", asked);
+        out.set("query", query);
+        out.set("template_digest", hex(&t.template_digest()));
+        out.set("created", made);
+        Ok(())
+    }
+
+    fn topic_create(&self, a: &TopicCreate, out: &mut Out) -> Res<()> {
+        let t = Topic {
+            name: crate::question::host_of(&a.url)?.into_bytes(),
+            template: a.request.template(&a.url)?,
+            query_index: 0,
+            query: a.query.query()?.encode(),
+            max_skew_s: a.max_skew_s,
+        };
+        self.create_topic(&t, out)
+    }
+
+    fn topic_create_key(&self, a: &TopicCreateKey, out: &mut Out) -> Res<()> {
+        let url = format!("https://{}/.well-known/pqtlsn-key", a.host);
+        let t = Topic {
+            name: a.host.clone().into_bytes(),
+            template: RequestArgs::default().template(&url)?,
+            query_index: 0,
+            query: Query::json(b"application/json", &[], TYPE_STRING, 4_096, true).map_err(|e| format!("query: {e:?}"))?.encode(),
+            max_skew_s: a.max_skew_s,
+        };
+        self.create_topic(&t, out)
+    }
+
+    fn topic_close(&self, topic: &Address, out: &mut Out) -> Res<()> {
+        let d = self.data("topic", topic, &tp::MAGIC)?;
+        self.send("feeds_close_topic", &[self.f.close_topic(self.me()?, key_at(&d, tp::PAYER), *topic)], out)?;
+        out.line(format!("topic {} closed", b58(topic)));
+        Ok(())
+    }
+
+    fn latest_close(&self, topic: &Address, seat: &str, out: &mut Out) -> Res<()> {
+        let (seat, _) = self.ctx.seat(seat)?;
+        let l = self.f.latest(topic, &seat);
+        let d = self.data("Latest", &l, &la::MAGIC)?;
+        self.send("feeds_close_latest", &[self.f.close_latest(self.me()?, key_at(&d, la::PAYER), l, *topic)], out)?;
+        out.line(format!("Latest {} closed", b58(&l)));
+        Ok(())
+    }
+
+    fn sponsor(&self, c: SponsorCmd, out: &mut Out) -> Res<()> {
+        let me = self.me()?;
+        let (what, ix, s) = match c {
+            SponsorCmd::Create(a) => {
+                let topic = addr("topic", &a.topic)?;
+                self.topic(&topic)?;
+                let seats = a.seats.iter().map(|s| self.ctx.seat(s).map(|x| x.0)).collect::<Res<Vec<_>>>()?;
+                let token = self.ctx.token_from(&me)?;
+                let s = self.f.sponsorship(&topic, &me, a.id);
+                ("feeds_sponsor", self.f.sponsor(me, topic, token, a.id, a.rate, a.cap, &seats, a.amount), s)
+            }
+            SponsorCmd::TopUp(a) => {
+                let s = addr("sponsorship", &a.sponsorship)?;
+                self.data("sponsorship", &s, &sp::MAGIC)?;
+                ("feeds_top_up", self.f.top_up(me, s, self.ctx.token_from(&me)?, a.amount), s)
+            }
+            SponsorCmd::Terms(a) => {
+                let s = addr("sponsorship", &a.sponsorship)?;
+                ("feeds_set_terms", self.f.set_terms(me, s, a.rate, a.cap), s)
+            }
+            SponsorCmd::RequestWithdraw(a) => {
+                let s = addr("sponsorship", &a.sponsorship)?;
+                ("feeds_request_withdraw", self.f.request_withdraw(me, s, a.amount.unwrap_or(u64::MAX)), s)
+            }
+            SponsorCmd::Withdraw(a) => {
+                let s = addr("sponsorship", &a.sponsorship)?;
+                let (t, create) = self.ctx.token_to("funder", &me, &me, out)?;
+                let ixs: Vec<_> = create.into_iter().chain([self.f.withdraw(me, s, t)]).collect();
+                self.send("feeds_withdraw", &ixs, out)?;
+                return self.print_sponsorship(&s, out);
+            }
+            SponsorCmd::Close(a) => {
+                let s = addr("sponsorship", &a.sponsorship)?;
+                let d = self.data("sponsorship", &s, &sp::MAGIC)?;
+                self.send("feeds_close_sponsorship", &[self.f.close_sponsorship(me, key_at(&d, sp::FUNDER), s, key_at(&d, sp::TOPIC))], out)?;
+                out.line(format!("sponsorship {} closed", b58(&s)));
+                return Ok(());
+            }
+        };
+        self.send(what, &[ix], out)?;
+        self.print_sponsorship(&s, out)
+    }
+
+    fn print_sponsorship(&self, s: &Address, out: &mut Out) -> Res<()> {
+        let d = self.data("sponsorship", s, &sp::MAGIC)?;
+        let balance = self.ctx.chain.account(&self.f.vault(s))?.map_or(0, |a| crate::token::amount(&a.data));
+        print_sponsorship(s, &d, Some(balance), out);
+        Ok(())
+    }
+
+    /// `Record` of `req` (of `seat`, by `requester`) into `topic`'s Latest, the bounty of each
+    /// sponsorship to the requester's DREGG account.
+    fn record(&self, topic: &Address, req: &Address, seat: &Address, requester: &Address, sponsorships: &[Address], out: &mut Out) -> Res<u64> {
+        let me = self.me()?;
+        let (token, create) = self.ctx.token_to("requester", requester, &me, out)?;
+        let before = self.ctx.chain.account(&token)?.map_or(0, |a| crate::token::amount(&a.data));
+        let ixs: Vec<_> = create.into_iter().chain([self.f.record(me, *topic, *req, *seat, token, sponsorships)]).collect();
+        self.send("feeds_record", &ixs, out)?;
+        let after = self.ctx.chain.account(&token)?.map_or(0, |a| crate::token::amount(&a.data));
+        Ok(after.saturating_sub(before))
+    }
+
+    fn record_cmd(&self, a: &RecordArgs, out: &mut Out) -> Res<()> {
+        let topic = addr("topic", &a.topic)?;
+        let req = addr("request", &a.request)?;
+        let (seat, requester) = self.fulfilled(&req)?;
+        let sponsorships = a.sponsorships.iter().map(|s| addr("sponsorship", s)).collect::<Res<Vec<_>>>()?;
+        let bounty = self.record(&topic, &req, &seat, &requester, &sponsorships, out)?;
+        let l = self.f.latest(&topic, &seat);
+        let d = self.data("Latest", &l, &la::MAGIC)?;
+        print_latest(&l, &d, out);
+        out.line(format!("  bounty {} DREGG to {}", dregg(bounty), b58(&requester)));
+        out.set("bounty", bounty);
+        Ok(())
+    }
+
+    fn tally(&self, c: TallyCmd, out: &mut Out) -> Res<()> {
+        let me = self.me()?;
+        match c {
+            TallyCmd::Create(a) => {
+                let topic = addr("topic", &a.topic)?;
+                self.topic(&topic)?;
+                let seats = a.seats.iter().map(|s| self.ctx.seat(s).map(|x| x.0)).collect::<Res<Vec<_>>>()?;
+                let (slot, now) = self.ctx.chain.clock()?;
+                let keys = a.keys.keys()?;
+                let terms = FeedsIx::tally_terms(
+                    a.not_before.unwrap_or(now),
+                    a.window_slots,
+                    slot + a.expiry_slots.unwrap_or(a.window_slots + 216_000),
+                    a.retain_slots,
+                    a.k,
+                    a.q,
+                    &seats,
+                    keys.as_deref(),
+                );
+                if pqtlsn_feeds_read::ix::TallyTerms::parse(&terms).is_none() {
+                    return Err("the tally's terms are refused: 1 <= --k, --q <= seats (at most 8), at most 4 --spki".into());
+                }
+                let t = self.f.tally(&me, &topic, &terms);
+                self.send("feeds_create_tally", &[self.f.create_tally(me, topic, &terms)], out)?;
+                self.print_tally(&t, out)
+            }
+            TallyCmd::Attest(a) => {
+                let t = addr("tally", &a.tally)?;
+                let d = self.data("tally", &t, &ta::MAGIC)?;
+                let req = addr("request", &a.request)?;
+                let (seat, _) = self.fulfilled(&req)?;
+                self.send("feeds_attest", &[self.f.attest(me, t, key_at(&d, ta::TOPIC), req, seat)], out)?;
+                self.print_tally(&t, out)
+            }
+            TallyCmd::Finalize(a) => {
+                let t = addr("tally", &a.tally)?;
+                self.send("feeds_finalize_tally", &[self.f.finalize_tally(me, t)], out)?;
+                self.print_tally(&t, out)
+            }
+            TallyCmd::Close(a) => {
+                let t = addr("tally", &a.tally)?;
+                let d = self.data("tally", &t, &ta::MAGIC)?;
+                self.send("feeds_close_tally", &[self.f.close_tally(me, key_at(&d, ta::CREATOR), t, key_at(&d, ta::TOPIC))], out)?;
+                out.line(format!("tally {} closed", b58(&t)));
+                Ok(())
+            }
+        }
+    }
+
+    fn print_tally(&self, t: &Address, out: &mut Out) -> Res<()> {
+        print_tally(t, &self.data("tally", t, &ta::MAGIC)?, out);
+        Ok(())
+    }
+
+    fn keep(&self, a: &KeepFeed, out: &mut Out) -> Res<()> {
+        let topic = addr("topic", &a.topic)?;
+        let t = self.topic(&topic)?;
+        if t.query_index != 0 {
+            return Err("the keeper asks topics of query index 0".into());
+        }
+        let url = crate::question::get_url(&t.name, &t.template)?;
+        let seat_name = match &a.seat {
+            Some(s) => s.clone(),
+            None => self.ctx.only_seat().map_err(|e| format!("--seat: {e}"))?,
+        };
+        let (seat, _) = self.ctx.seat(&seat_name)?;
+        let spki = a.spki.as_deref().map(|h| pqtlsn_crypto::parse_hex_array::<32>(h).ok_or(format!("--spki {h}: 32 bytes of hex"))).transpose()?;
+        let mut k = FeedKeeper {
+            feeds: self,
+            topic,
+            t,
+            url,
+            seat,
+            spki,
+            sponsorships: a.sponsorships.iter().map(|s| addr("sponsorship", s)).collect::<Res<_>>()?,
+            tally: a.tally.as_deref().map(|s| addr("tally", s)).transpose()?,
+        };
+        keeper::run(&mut k, &a.keep, out)
+    }
+
+    /// The endpoints' Latests of `topics` x `seats`, as the reader's library fetches them: every
+    /// endpoint of the profile must return the same.
+    fn fetch(&self, addrs: &[Address]) -> Res<Vec<pqtlsn_feeds_fetch::Fetched>> {
+        let genesis = addr("genesis", &self.ctx.profile.genesis)?;
+        let fetcher = pqtlsn_feeds_fetch::Fetcher::new(&self.ctx.profile.rpc, &genesis)?;
+        fetcher.accounts(addrs)
+    }
+
+    /// The seats `seats` name, and the keys `keys` pin (`None`: any key, `--name-only`).
+    fn pins_parts(&self, seats: &[String], keys: &KeyPins) -> Res<Pinned> {
+        let seats = seats.iter().map(|s| self.ctx.seat(s).map(|x| x.0)).collect::<Res<Vec<_>>>()?;
+        Ok((seats, keys.keys()?))
+    }
+
+    fn read(&self, a: &ReadArgs, out: &mut Out) -> Res<()> {
+        let topics = a.topics.iter().map(|t| addr("topic", t)).collect::<Res<Vec<_>>>()?;
+        let (seats, spkis) = self.pins_parts(&a.seats, &a.keys)?;
+        let latests: Vec<Address> = topics.iter().flat_map(|t| seats.iter().map(|s| self.f.latest(t, s))).collect();
+        let fetched = self.fetch(&latests)?;
+        let accounts: Vec<Account<'_>> = fetched.iter().map(pqtlsn_feeds_fetch::Fetched::account).collect();
+        let keys: Vec<(Address, [u8; 32])> = topics.iter().flat_map(|t| spkis.iter().flatten().map(move |k| (*t, *k))).collect();
+        let pins = Pins {
+            feeds_program: self.f.program,
+            topics: &topics,
+            seats: &seats,
+            keys: &keys,
+            name_only: a.keys.name_only,
+            min_key_age_s: a.min_key_age_s,
+            refuse_concurrent_keys: a.keys.name_only,
+            k: a.k,
+            max_age_s: a.max_age_s,
+            distinct_seats: a.distinct_seats,
+        };
+        let now = i64::try_from(pqtlsn_cli::notarize::now_unix()).unwrap_or(i64::MAX);
+        out.set("latests_found", fetched.len());
+        out.set("endpoints", self.ctx.profile.rpc.len());
+        if let Some(scale) = a.median {
+            let m = median(&HostPda, &pins, &accounts, now, scale, a.max_spread.map(u128::from)).map_err(|r| format!("refused: {}", refusal(r)))?;
+            let v = decimal(m.value, m.scale);
+            out.line(format!("{v}  (the median of {}, the oldest dated {})", readings(m.count), iso_date(m.date_unix)));
+            out.set("median", v);
+            out.set("scale", m.scale);
+            out.set("date_unix", m.date_unix);
+            out.set("count", m.count);
+        } else {
+            let g = agree(&HostPda, &pins, &accounts, now).map_err(|r| format!("refused: {}", refusal(r)))?;
+            let v = String::from_utf8_lossy(g.value).into_owned();
+            out.line(format!("{v}  ({} in agreement, the oldest dated {})", readings(g.count), iso_date(g.date_unix)));
+            out.set("value", v);
+            out.set("type", g.kind);
+            out.set("date_unix", g.date_unix);
+            out.set("count", g.count);
+        }
+        Ok(())
+    }
+
+    fn signed_post(&self, a: &SignedPost, out: &mut Out) -> Res<()> {
+        let key_topic = addr("key topic", &a.key_topic)?;
+        let kt = self.topic(&key_topic)?;
+        if !pqtlsn_feeds_read::k::is_key_topic(&kt.template, &kt.query) {
+            return Err(format!("topic {} is not a key topic (`feeds topic create-key`)", b58(&key_topic)));
+        }
+        let source = Source::open(&a.seed)?;
+        let label = label_of(&a.label)?;
+        let timestamp = match a.timestamp {
+            Some(t) => t,
+            None => i64::try_from(pqtlsn_cli::notarize::now_unix()).map_err(|e| e.to_string())?,
+        };
+        let genesis = addr("genesis", &self.ctx.profile.genesis)?;
+        let msg = pqtlsn_feeds_read::k::message(
+            &pqtlsn_crypto::keccak::Keccak256,
+            &genesis,
+            &self.f.program,
+            &key_topic,
+            &label,
+            timestamp,
+            a.value.as_bytes(),
+        );
+        let s = source.sign(&msg)?;
+        let seats = a.seats.iter().map(|x| self.ctx.seat(x).map(|y| y.0)).collect::<Res<Vec<_>>>()?;
+        let k = usize::from(s.key_index);
+        let ix = self.f.post_signed(
+            self.me()?,
+            key_topic,
+            &source.root,
+            &label,
+            timestamp,
+            a.value.as_bytes(),
+            s.key_index,
+            &source.keys[k],
+            &source.paths[k],
+            &s.sig,
+            &seats,
+        );
+        self.send("feeds_post_signed", &[ix], out)?;
+        let at = self.f.signed(&key_topic, &label);
+        out.line(format!(
+            "signed value {} posted ({} at {}, key {} leaf {}, {} leaves left)",
+            b58(&at),
+            a.value,
+            iso_date(timestamp as u64),
+            s.key_index,
+            s.leaf,
+            s.left
+        ));
+        out.set("signed", b58(&at));
+        out.set("key_index", s.key_index);
+        out.set("leaf", s.leaf);
+        out.set("leaves_left", s.left);
+        out.set("timestamp", timestamp);
+        Ok(())
+    }
+
+    fn signed_read(&self, a: &SignedRead, out: &mut Out) -> Res<()> {
+        let kt = addr("key topic", &a.key_topic)?;
+        let (seats, spkis) = self.pins_parts(&a.seats, &a.keys)?;
+        let mut addrs: Vec<Address> = seats.iter().map(|s| self.f.latest(&kt, s)).collect();
+        let at = self.f.signed(&kt, &label_of(&a.label)?);
+        addrs.push(at);
+        let mut fetched = self.fetch(&addrs)?;
+        let sv_pos = fetched.iter().position(|f| f.address == at).ok_or_else(|| format!("no signed value {} for this label", b58(&at)))?;
+        let sv = fetched.remove(sv_pos);
+        let latests: Vec<Account<'_>> = fetched.iter().map(pqtlsn_feeds_fetch::Fetched::account).collect();
+        let keys: Vec<(Address, [u8; 32])> = spkis.iter().flatten().map(|k| (kt, *k)).collect();
+        let topics = [kt];
+        let pins = Pins {
+            feeds_program: self.f.program,
+            topics: &topics,
+            seats: &seats,
+            keys: &keys,
+            name_only: a.keys.name_only,
+            min_key_age_s: 0,
+            refuse_concurrent_keys: a.keys.name_only,
+            k: a.k,
+            max_age_s: a.max_age_s,
+            distinct_seats: false,
+        };
+        let now = i64::try_from(pqtlsn_cli::notarize::now_unix()).unwrap_or(i64::MAX);
+        let v = pqtlsn_feeds_read::signed(&HostPda, &pins, &kt, &latests, &sv.account(), now, a.value_max_age_s)
+            .map_err(|r| format!("refused: {}", refusal(r)))?;
+        let value = String::from_utf8_lossy(v.value).into_owned();
+        out.line(format!("{value}  (signed at {}, under root {})", iso_date(v.timestamp as u64), hex(&v.root)));
+        out.set("value", value);
+        out.set("timestamp", v.timestamp);
+        out.set("root", hex(&v.root));
+        Ok(())
+    }
+}
+
+/// `1 reading`, `3 readings`.
+fn readings(n: u8) -> String {
+    format!("{n} reading{}", if n == 1 { "" } else { "s" })
+}
+
+/// A scaled integer as a decimal: `123456` at scale 2 is `1234.56`.
+fn decimal(v: i128, scale: u8) -> String {
+    let s = v.unsigned_abs().to_string();
+    let n = usize::from(scale);
+    let sign = if v < 0 { "-" } else { "" };
+    if n == 0 {
+        return format!("{sign}{s}");
+    }
+    let s = format!("{s:0>width$}", width = n + 1);
+    format!("{sign}{}.{}", &s[..s.len() - n], &s[s.len() - n..])
+}
+
+/// One seat's refreshes of one topic, a round at a time.
+struct FeedKeeper<'a, 'b> {
+    feeds: &'b Feeds<'a>,
+    topic: Address,
+    t: Topic,
+    url: String,
+    seat: Address,
+    spki: Option<[u8; 32]>,
+    sponsorships: Vec<Address>,
+    tally: Option<Address>,
+}
+
+impl Keeper for FeedKeeper<'_, '_> {
+    type Entry = ();
+
+    fn wanted(&mut self, _: &Out) -> Res<Vec<()>> {
+        Ok(vec![()])
+    }
+
+    fn label(&self, (): &()) -> String {
+        self.url.clone()
+    }
+
+    fn work(&mut self, (): (), out: &Out) -> Res<Value> {
+        let ctx = self.feeds.ctx;
+        let q = Question {
+            request: pqtlsn_cli::notarize::Request::get(&self.url)?,
+            query: self.t.query.to_vec(),
+            seat: self.seat,
+            pool: None,
+            seat_fee: None,
+            deadline_slots: None,
+            check: pqtlsn_sol_wire::policy::Check::Off,
+            spki_sha256: self.spki,
+            template: Some(self.t.template_digest()),
+        };
+        let made = answer::create(ctx, &q, out)?;
+        let req = made.request;
+        // Progress lines go to stderr through a scratch `Out`; the row carries the result.
+        let mut scratch = Out::new(true);
+        let worked = (|| -> Res<Value> {
+            let ans = answer::answer(ctx, &req, &q, out)?;
+            if ans.state != rq::FULFILLED {
+                return Err(format!("concluded {}: no reading to record", ans.state_name));
+            }
+            let me = ctx.keypair()?.address();
+            let bounty = self.feeds.record(&self.topic, &req, &self.seat, &me, &self.sponsorships, &mut scratch)?;
+            let attested = match self.tally {
+                Some(t) => {
+                    self.feeds.send("feeds_attest", &[self.feeds.f.attest(me, t, self.topic, req, self.seat)], &mut scratch)?;
+                    Some(tally_state(self.feeds.data("tally", &t, &ta::MAGIC)?[ta::STATE]))
+                }
+                None => None,
+            };
+            let value = ans.values.first().cloned().flatten().map(|v| String::from_utf8_lossy(&v).into_owned()).unwrap_or_default();
+            Ok(json!({
+                "line": format!("request {} FULFILLED  value {value}  recorded{}{}", b58(&req),
+                    if bounty > 0 { format!(", bounty {} DREGG", dregg(bounty)) } else { String::new() },
+                    attested.map_or_else(String::new, |s| format!(", tally {s}"))),
+                "request": b58(&req), "state": "FULFILLED", "value": value, "date_unix": ans.date_unix,
+                "bounty": bounty, "tally": attested, "session_s": ans.session_s,
+            }))
+        })();
+        let finished = crate::finish::finish(ctx, &req, out);
+        match (worked, finished) {
+            (Ok(row), Ok(_)) => Ok(row),
+            (Err(e), _) => Err(format!("request {} failed: {e}", b58(&req))),
+            (Ok(_), Err(e)) => Err(format!("request {} was recorded, but its settlement failed: {e}", b58(&req))),
+        }
+    }
+}
+
+/// A label of at most 32 bytes of text, zero-padded.
+fn label_of(t: &str) -> Res<[u8; 32]> {
+    let mut l = [0u8; 32];
+    l.get_mut(..t.len()).ok_or("--label: at most 32 bytes")?.copy_from_slice(t.as_bytes());
+    Ok(l)
+}
+
+/// A source's key tree (idea K): 64 Jorts keys from one seed, their Merkle root and paths, and the
+/// leaf journal every signature goes through.
+struct Source {
+    secret: [u8; 32],
+    root: [u8; 32],
+    paths: [[[u8; 32]; pqtlsn_feeds_read::k::DEPTH]; pqtlsn_feeds_read::k::KEYS],
+    keys: Vec<[u8; pqtlsn_sol_wire::jorts::PK_LEN]>,
+    seed_file: PathBuf,
+}
+
+/// One signature of a source: which key and leaf, and the leaves left.
+struct Signature {
+    key_index: u8,
+    leaf: u32,
+    left: u32,
+    sig: [u8; pqtlsn_sol_wire::jorts::SIG_LEN],
+}
+
+/// Key `i` of a source's tree from its 32-byte secret: the secret seed
+/// `Keccak("pqtlsn-feeds/k/sk" ‖ secret ‖ i)` and the public seed, the first 20 bytes of
+/// `Keccak("pqtlsn-feeds/k/pk-seed" ‖ secret ‖ i)`.
+fn source_key(secret: &[u8; 32], i: u8) -> pqtlsn_sol_seat::jorts::JortsKey {
+    use pqtlsn_wire::Keccak;
+    let h = pqtlsn_crypto::keccak::Keccak256;
+    let sk = h.hashv(&[b"pqtlsn-feeds/k/sk", secret, &[i]]);
+    let pk: [u8; 20] = h.hashv(&[b"pqtlsn-feeds/k/pk-seed", secret, &[i]])[..20].try_into().expect("20");
+    pqtlsn_sol_seat::jorts::JortsKey::generate(sk, pk)
+}
+
+impl Source {
+    /// The source of the seed at `seed_file`; its 64 public keys are kept beside it
+    /// (`<seed>.keys`, one hex key a line), so a signature regenerates only its own key.
+    fn open(seed_file: &std::path::Path) -> Res<Self> {
+        let secret = crate::keys::seed(seed_file)?;
+        let cache = seed_file.with_extension("keys");
+        let n = pqtlsn_feeds_read::k::KEYS;
+        let cached: Option<Vec<[u8; 40]>> = std::fs::read_to_string(&cache)
+            .ok()
+            .and_then(|t| t.lines().map(pqtlsn_crypto::parse_hex_array::<40>).collect::<Option<Vec<_>>>())
+            .filter(|k| k.len() == n);
+        let keys = match cached {
+            Some(k) => k,
+            None => {
+                let keys: Vec<[u8; 40]> = (0..n as u8).map(|i| source_key(&secret, i).public_key()).collect();
+                let text: String = keys.iter().map(|k| format!("{}\n", hex(k))).collect();
+                let tmp = cache.with_extension("keys.tmp");
+                std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, &cache)).map_err(|e| format!("{}: {e}", cache.display()))?;
+                keys
+            }
+        };
+        let arr: [[u8; 40]; 64] = keys.clone().try_into().map_err(|_| "64 keys")?;
+        let (root, paths) = pqtlsn_feeds_read::k::tree(&pqtlsn_crypto::keccak::Keccak256, &arr);
+        Ok(Self { secret, root, paths, keys, seed_file: seed_file.to_path_buf() })
+    }
+
+    /// The journal of this source: named by its root, beside the seed.
+    fn journal_path(&self) -> PathBuf {
+        self.seed_file.parent().unwrap_or_else(|| std::path::Path::new(".")).join(format!("source-{}.journal", hex(&self.root[..16])))
+    }
+
+    /// Sign `msg` with the next leaf, journaled (synced) before the signature leaves; the same
+    /// message again gets the journaled signature (a post that did not land, retried).
+    fn sign(&self, msg: &[u8; 32]) -> Res<Signature> {
+        journaled(&self.journal_path(), &hex(&self.root), msg, pqtlsn_feeds_read::k::KEYS as u32, |next, key_index, leaf| {
+            let key = source_key(&self.secret, key_index);
+            if key.public_key() != self.keys[usize::from(key_index)] {
+                return Err(format!("{} does not match the seed", self.seed_file.with_extension("keys").display()));
+            }
+            let salt: [u8; 20] = {
+                use pqtlsn_wire::Keccak;
+                pqtlsn_crypto::keccak::Keccak256.hashv(&[b"pqtlsn-feeds/k/salt", msg, &next.to_le_bytes()])[..20].try_into().expect("20")
+            };
+            key.sign(leaf, msg, &salt).ok_or_else(|| "no signature under this leaf (grinding bound)".into())
+        })
+    }
+}
+
+/// Sign `msg` through the journal at `path` of the key tree named `root` (`keys` keys of
+/// [`pqtlsn_sol_wire::jorts::LEAVES`] leaves): the same message again gets its journaled signature;
+/// otherwise `sign(n, key index, leaf)` signs with the next leaf `n`, journaled (synced) before the
+/// signature is returned. A journal line this cannot read is an error, never a fresh start.
+fn journaled(
+    path: &std::path::Path,
+    root: &str,
+    msg: &[u8; 32],
+    keys: u32,
+    sign: impl FnOnce(u32, u8, u32) -> Res<[u8; pqtlsn_sol_wire::jorts::SIG_LEN]>,
+) -> Res<Signature> {
+    use pqtlsn_sol_seat::release_key::LeafJournal;
+    let leaves = pqtlsn_sol_wire::jorts::LEAVES as u32;
+    let total = keys * leaves;
+    let unreadable = |what: &str| format!("{}: an unreadable {what}", path.display());
+    let (mut j, records) = LeafJournal::open(path, root).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut next = 0u32;
+    let mut again = None;
+    for r in &records {
+        let [kind, n, digest, sig] = &r[..] else { return Err(unreadable("line")) };
+        if kind != "sign" {
+            return Err(unreadable("line"));
+        }
+        let n: u32 = n.parse().map_err(|_| unreadable("leaf"))?;
+        next = next.max(n + 1);
+        if *digest == hex(msg) {
+            again = Some((n, pqtlsn_crypto::parse_hex_array(sig).ok_or_else(|| unreadable("signature"))?));
+        }
+    }
+    if let Some((n, sig)) = again {
+        return Ok(Signature { key_index: (n / leaves) as u8, leaf: n % leaves, left: total.saturating_sub(next), sig });
+    }
+    if next >= total {
+        return Err("every leaf of this source's tree is used: make a new seed and publish its root".into());
+    }
+    let (key_index, leaf) = ((next / leaves) as u8, next % leaves);
+    let sig = sign(next, key_index, leaf)?;
+    j.append(&["sign", &next.to_string(), &hex(msg), &hex(&sig)]).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(Signature { key_index, leaf, left: total - next - 1, sig })
+}
+
+fn signed_key(a: &SignedKey, out: &mut Out) -> Res<()> {
+    if a.new {
+        crate::keys::new_seed(&a.seed)?;
+        out.note(format!("seed {} made (owner-only)", a.seed.display()));
+    }
+    let s = Source::open(&a.seed)?;
+    let root = hex(&s.root);
+    out.line(format!("root {root}"));
+    out.line(format!("serve \"{root}\" as application/json at https://<host>/.well-known/pqtlsn-key"));
+    out.set("root", root.clone());
+    out.set("serve", format!("\"{root}\""));
+    out.set("content_type", "application/json");
+    Ok(())
+}
+
+fn print_latest(at: &Address, d: &[u8], out: &mut Out) {
+    let value = String::from_utf8_lossy(&d[la::VALUE..la::VALUE + usize::from(d[la::VALUE_LEN]).min(128)]).into_owned();
+    let date = u64_at(d, la::DATE);
+    out.line(format!("Latest {} of topic {} by seat {}", b58(at), b58(&key_at(d, la::TOPIC)), b58(&key_at(d, la::SEAT))));
+    out.line(format!(
+        "  value {value}  date {}  readings {}",
+        iso_date(date),
+        u32::from_le_bytes(d[la::COUNT..la::COUNT + 4].try_into().expect("4"))
+    ));
+    out.line(format!("  server key spki-sha256 {}  keeper {}", hex(&d[la::SPKI..la::SPKI + 32]), b58(&key_at(d, la::KEEPER))));
+    out.set("kind", "latest");
+    out.set("latest", b58(at));
+    out.set("topic", b58(&key_at(d, la::TOPIC)));
+    out.set("seat", b58(&key_at(d, la::SEAT)));
+    out.set("value", value);
+    out.set("date_unix", date);
+    out.set("record_unix", u64_at(d, la::RECORD_UNIX));
+    out.set("count", u32::from_le_bytes(d[la::COUNT..la::COUNT + 4].try_into().expect("4")));
+    out.set("spki", hex(&d[la::SPKI..la::SPKI + 32]));
+    out.set("keeper", b58(&key_at(d, la::KEEPER)));
+}
+
+fn print_topic(at: &Address, d: &[u8], out: &mut Out) {
+    let t = Topic::from_account(d);
+    let asked = t.as_ref().and_then(|t| crate::question::describe_template(&t.name, &t.template)).unwrap_or_else(|| "?".into());
+    let query = t.as_ref().map_or_else(String::new, |t| crate::question::describe_query_bytes(&t.query));
+    let u32_at = |o: usize| u32::from_le_bytes(d[o..o + 4].try_into().expect("4"));
+    out.line(format!("topic {}", b58(at)));
+    out.line(format!("  asks {asked}  {query}"));
+    out.line(format!(
+        "  Latests {}, references {}, readings at most {} s old when recorded",
+        u32_at(tp::LATEST_COUNT),
+        u32_at(tp::REF_COUNT),
+        t.as_ref().map_or(0, |t| t.max_skew_s)
+    ));
+    out.set("kind", "topic");
+    out.set("topic", b58(at));
+    out.set("request", asked);
+    out.set("query", query);
+    out.set("latests", u32_at(tp::LATEST_COUNT));
+    out.set("refs", u32_at(tp::REF_COUNT));
+}
+
+fn print_sponsorship(at: &Address, d: &[u8], balance: Option<u64>, out: &mut Out) {
+    let n = usize::from(d[sp::N_SEATS]);
+    let seats: Vec<Value> = (0..n)
+        .map(|i| json!({"seat": b58(&key_at(d, sp::SEATS + 32 * i)), "last_paid_unix": u64_at(d, sp::LAST_PAID + 8 * i), "banked": u64_at(d, sp::BANKED + 8 * i)}))
+        .collect();
+    out.line(format!("sponsorship {} of topic {} by {}", b58(at), b58(&key_at(d, sp::TOPIC)), b58(&key_at(d, sp::FUNDER))));
+    out.line(format!(
+        "  rate {} DREGG a second, at most {} a refresh{}",
+        dregg(u64_at(d, sp::RATE)),
+        dregg(u64_at(d, sp::CAP)),
+        balance.map_or_else(String::new, |b| format!(", {} DREGG left", dregg(b)))
+    ));
+    for i in 0..n {
+        out.line(format!("  seat {}  banked {} DREGG", b58(&key_at(d, sp::SEATS + 32 * i)), dregg(u64_at(d, sp::BANKED + 8 * i))));
+    }
+    if u64_at(d, sp::PENDING_WITHDRAW_AT) != 0 {
+        out.line(format!("  withdrawal of {} DREGG from {}", dregg(u64_at(d, sp::PENDING_WITHDRAW)), iso_date(u64_at(d, sp::PENDING_WITHDRAW_AT))));
+    }
+    out.set("kind", "sponsorship");
+    out.set("sponsorship", b58(at));
+    out.set("topic", b58(&key_at(d, sp::TOPIC)));
+    out.set("funder", b58(&key_at(d, sp::FUNDER)));
+    out.set("rate", u64_at(d, sp::RATE));
+    out.set("cap", u64_at(d, sp::CAP));
+    out.set("balance", balance);
+    out.set("seats", seats);
+    out.set("pending_terms_at", u64_at(d, sp::PENDING_TERMS_AT));
+    out.set("pending_withdraw_at", u64_at(d, sp::PENDING_WITHDRAW_AT));
+}
+
+fn print_tally(at: &Address, d: &[u8], out: &mut Out) {
+    let values: Vec<Value> = (0..usize::from(d[ta::N_VALUES]))
+        .map(|v| {
+            let o = ta::VALUES + v * ta::VALUE_LEN;
+            json!({"value": String::from_utf8_lossy(&d[o + ta::V_VALUE..o + ta::V_VALUE + usize::from(d[o + ta::V_LEN])]), "seats": d[o + ta::V_SEATS].count_ones()})
+        })
+        .collect();
+    let fin = ta::final_value(d).map(|(_, v)| String::from_utf8_lossy(v).into_owned());
+    let st = tally_state(d[ta::STATE]);
+    out.line(format!("tally {} {st} of topic {}", b58(at), b58(&key_at(d, ta::TOPIC))));
+    out.line(format!("  {} of {} seats must agree, {} attested", d[ta::K], d[ta::N_SEATS], d[ta::COUNTED].count_ones()));
+    for v in &values {
+        out.line(format!("  value {} from {} seat(s)", v["value"].as_str().unwrap_or_default(), v["seats"]));
+    }
+    if let Some(f) = &fin {
+        out.line(format!("  final {f}"));
+    }
+    out.set("kind", "tally");
+    out.set("tally", b58(at));
+    out.set("state", st);
+    out.set("values", values);
+    out.set("final", fin);
+}
+
+/// Print the account at `address` if it is one of the feeds program's (by its magic); false if not.
+pub fn describe(_ctx: &Ctx, address: &Address, data: &[u8], out: &mut Out) -> Res<bool> {
+    let magic = data.get(..8).unwrap_or_default();
+    if magic == tp::MAGIC {
+        print_topic(address, data, out);
+    } else if magic == la::MAGIC && data.len() == la::LEN {
+        print_latest(address, data, out);
+    } else if magic == sp::MAGIC {
+        print_sponsorship(address, data, None, out);
+    } else if magic == ta::MAGIC {
+        print_tally(address, data, out);
+    } else if magic == sg::MAGIC {
+        out.line(format!("signed value {} of key topic {}", b58(address), b58(&key_at(data, sg::KEY_TOPIC))));
+        out.set("kind", "signed");
+        out.set("signed", b58(address));
+        out.set("key_topic", b58(&key_at(data, sg::KEY_TOPIC)));
+    } else {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    /// The source's journal: a message signed again gets its signature without a leaf; a new one
+    /// takes the next leaf; another process cannot hold the journal; an unreadable line is an
+    /// error, not leaf 0 again (the old counter file's failure).
+    #[test]
+    fn a_source_signs_each_leaf_once_through_its_journal() {
+        let dir = std::env::temp_dir().join(format!("pqtlsn-feeds-journal-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("source.journal");
+        let _ = std::fs::remove_file(&path);
+        let fake = |n: u32| [u8::try_from(n % 251).unwrap(); pqtlsn_sol_wire::jorts::SIG_LEN];
+        let mut leaves_used = Vec::new();
+        let mut sign = |m: u8| {
+            super::journaled(&path, "aa", &[m; 32], 2, |n, _, _| {
+                leaves_used.push(n);
+                Ok(fake(n))
+            })
+            .unwrap()
+        };
+        let (a, b, a2) = (sign(1), sign(2), sign(1));
+        assert_eq!((a.leaf, b.leaf, a2.leaf), (0, 1, 0));
+        assert_eq!(a2.sig, a.sig);
+        assert_eq!(leaves_used, [0, 1], "the same message again spends no leaf");
+        let held = pqtlsn_sol_seat::release_key::LeafJournal::open(&path, "aa").unwrap();
+        assert!(super::journaled(&path, "aa", &[3; 32], 2, |n, _, _| Ok(fake(n))).is_err(), "a journal held by another");
+        drop(held);
+        assert!(super::journaled(&path, "bb", &[3; 32], 2, |n, _, _| Ok(fake(n))).is_err(), "another key's journal");
+        std::fs::write(&path, "key aa\nsign 0 zz\n").unwrap();
+        assert!(super::journaled(&path, "aa", &[3; 32], 2, |n, _, _| Ok(fake(n))).is_err(), "an unreadable line");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_median_prints_as_a_decimal() {
+        assert_eq!(super::decimal(123_456, 2), "1234.56");
+        assert_eq!(super::decimal(-5, 3), "-0.005");
+        assert_eq!(super::decimal(7, 0), "7");
+    }
+}

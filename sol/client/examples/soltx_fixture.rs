@@ -11,8 +11,11 @@
 
 use pqtlsn_attest::host::HostSha;
 use pqtlsn_attest::{binding, test_pki};
-use pqtlsn_sol_client::{attest, v1_transaction};
+use pqtlsn_sol_client::{attest, Ix};
 use serde_json::{json, Value};
+
+#[path = "../tests/common/mod.rs"]
+mod common;
 use solana_address::Address;
 use solana_compute_budget_interface::ComputeBudgetInstruction;
 use solana_instruction::{AccountMeta, Instruction};
@@ -32,13 +35,19 @@ fn ix_json(ix: &Instruction) -> Value {
     })
 }
 
+/// The v1 transaction of SDK instructions, as `common::v1_tx` makes it of the client's.
+fn v1_sdk(ixs: &[Instruction], signers: &[&Keypair], bh: solana_message::Hash) -> solana_transaction::versioned::VersionedTransaction {
+    let msg = solana_message::v1::Message::try_compile_with_config(&signers[0].pubkey(), ixs, bh, common::v1_config()).unwrap();
+    solana_transaction::versioned::VersionedTransaction::try_new(solana_message::VersionedMessage::V1(msg), signers).unwrap()
+}
+
 fn case(name: &str, version: &str, ixs: &[Instruction], seeds: &[[u8; 32]], blockhash: [u8; 32]) -> Value {
     let kps: Vec<Keypair> = seeds.iter().map(|s| Keypair::new_from_array(*s)).collect();
     let signers: Vec<&Keypair> = kps.iter().collect();
     let bh = solana_message::Hash::new_from_array(blockhash);
     let bytes = match version {
         "legacy" => wincode::serialize(&Transaction::new_signed_with_payer(ixs, Some(&kps[0].pubkey()), &signers, bh)).unwrap(),
-        _ => wincode::serialize(&v1_transaction(ixs, &signers, bh).unwrap()).unwrap(),
+        _ => wincode::serialize(&v1_sdk(ixs, &signers, bh)).unwrap(),
     };
     json!({
         "name": name,
@@ -66,9 +75,14 @@ fn main() {
     let spec = test_pki::Spec { report_data: rd, ..test_pki::Spec::default() };
     let (quote, _) = test_pki::make(&spec);
     let create = attest::SeatArg::Create { genesis, pk, expiry: 1_000_000 };
+    let ix = Ix::new(program.to_bytes(), pqtlsn_sol_client::DREGG_MINT_MAINNET, [0; 32]);
     let (seat, register) =
-        attest::register_seat(&program, &owner, &create, &quote, &link, b"seat.example:47910", slot, &pqtlsn_attest::TEST_ROOT_KEY).unwrap();
-    let alone = attest::register(&program, &owner, &seat, &quote, &link, b"seat.example:47910", slot, &pqtlsn_attest::TEST_ROOT_KEY).unwrap();
+        attest::register_seat(&ix, &owner.to_bytes(), &create, &quote, &link, b"seat.example:47910", slot, &pqtlsn_attest::TEST_ROOT_KEY).unwrap();
+    let register = common::sdk_ixs(&register);
+    let alone = common::sdk_ixs(
+        &attest::register(&program.to_bytes(), &owner.to_bytes(), &seat, &quote, &link, b"seat.example:47910", slot, &pqtlsn_attest::TEST_ROOT_KEY)
+            .unwrap(),
+    );
 
     // Keys named several times with different flags, a read-only signer, a program also an account.
     let other = Address::new_from_array([0x01; 32]);

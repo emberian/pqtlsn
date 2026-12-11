@@ -49,6 +49,41 @@ impl ReleaseKey for JortsSeat {
     }
 }
 
+/// A one-time-signature key's journal: a file named by the key, whose first line names the key
+/// (`key <hex>`) and whose other lines record what each leaf signed. It is locked exclusively for
+/// the life of this value (two processes never sign with one key and journal), every line is
+/// synced before the signature it records leaves the process, and a journal that cannot be read
+/// entirely, names another key or none, is an error, never an empty one. [`JortsSeat`] keeps its
+/// releases here; a feeds source (`pqtlsn-sol feeds signed post`) its signed values.
+pub struct LeafJournal {
+    file: std::fs::File,
+}
+
+impl LeafJournal {
+    /// Open (or create) the journal at `path` for the key `key` (hex): the journal and its
+    /// records, each line split at spaces, in order.
+    pub fn open(path: &Path, key: &str) -> std::io::Result<(Self, Vec<Vec<String>>)> {
+        let bad = |what: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("Jorts journal: {what}"));
+        let mut file = std::fs::OpenOptions::new().create(true).read(true).append(true).open(path)?;
+        file.try_lock().map_err(|_| std::io::Error::new(std::io::ErrorKind::WouldBlock, "Jorts journal: held by another process"))?;
+        let text = std::fs::read_to_string(path)?;
+        let header = format!("key {key}");
+        let mut lines = text.lines().filter(|l| !l.is_empty());
+        match lines.next() {
+            None => writeln!(file, "{header}").and_then(|()| file.sync_data())?,
+            Some(first) if first == header => {}
+            Some(first) if first.starts_with("key ") => return Err(bad("the journal of another key")),
+            Some(_) => return Err(bad("no key line")),
+        }
+        Ok((Self { file }, lines.map(|l| l.split(' ').map(str::to_string).collect()).collect()))
+    }
+
+    /// Append one record, synced before this returns.
+    pub fn append(&mut self, fields: &[&str]) -> std::io::Result<()> {
+        writeln!(self.file, "{}", fields.join(" ")).and_then(|()| self.file.sync_data())
+    }
+}
+
 /// A Jorts Everyday80 key ([`crate::jorts`]) with the journal that keeps it sound. The key
 /// signs releases ([`SeatRelease`]): one per request account and statement digest (a session names
 /// its statement, so this is one per session; a request address closed and created again is a new
@@ -71,7 +106,7 @@ struct JortsState {
     by_statement: HashMap<([u8; 32], [u8; 32]), ([u8; 32], Vec<u8>)>,
     /// The rotation this key signed with its last leaf: the rotation's digest and signature.
     rotation: Option<([u8; 32], Vec<u8>)>,
-    journal: Option<std::fs::File>,
+    journal: Option<LeafJournal>,
 }
 
 /// The Jorts Everyday80 key of a 32-byte seed: secret seed `Keccak-256("pqtlsn/jorts/sk" ||
@@ -94,19 +129,9 @@ impl JortsSeat {
         let bad = |what: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("Jorts journal: {what}"));
         let mut st = JortsState { next_leaf: 0, by_statement: HashMap::new(), rotation: None, journal: None };
         if let Some(p) = journal {
-            let mut f = std::fs::OpenOptions::new().create(true).read(true).append(true).open(p)?;
-            f.try_lock().map_err(|_| std::io::Error::new(std::io::ErrorKind::WouldBlock, "Jorts journal: held by another process"))?;
-            let text = std::fs::read_to_string(p)?;
-            let header = format!("key {}", hex(&key.public_key()));
-            let mut lines = text.lines().filter(|l| !l.is_empty());
-            match lines.next() {
-                None => writeln!(f, "{header}").and_then(|()| f.sync_data())?,
-                Some(first) if first == header => {}
-                Some(first) if first.starts_with("key ") => return Err(bad("the journal of another key")),
-                Some(_) => return Err(bad("no key line")),
-            }
-            for line in lines {
-                let f: Vec<&str> = line.split(' ').collect();
+            let (j, records) = LeafJournal::open(p, &hex(&key.public_key()))?;
+            for r in records {
+                let f: Vec<&str> = r.iter().map(String::as_str).collect();
                 let sig_of = |s: &str| parse_hex(s).filter(|s| s.len() == jorts::SIG_LEN).ok_or_else(|| bad("signature"));
                 if let ["rotate", digest, sig] = f[..] {
                     st.rotation = Some((parse_hex_array::<32>(digest).ok_or_else(|| bad("rotation digest"))?, sig_of(sig)?));
@@ -121,7 +146,7 @@ impl JortsSeat {
                 let digest = parse_hex_array::<32>(digest).ok_or_else(|| bad("digest"))?;
                 st.by_statement.insert((acct, statement), (digest, sig_of(sig)?));
             }
-            st.journal = Some(f);
+            st.journal = Some(j);
         }
         Ok(Self { key, state: Mutex::new(st) })
     }
@@ -192,8 +217,7 @@ impl JortsSeat {
         Prg::from_os().fill(&mut salt);
         let sig = self.key.sign(leaf, &digest, &salt).map(|s| s.to_vec()).ok_or(MpcError::Protocol("Jorts signing"))?;
         if let Some(f) = st.journal.as_mut() {
-            writeln!(f, "release-d {leaf} {} {} {} {}", hex(request), hex(statement_digest), hex(&digest), hex(&sig))
-                .and_then(|()| f.sync_data())
+            f.append(&["release-d", &leaf.to_string(), &hex(request), &hex(statement_digest), &hex(&digest), &hex(&sig)])
                 .map_err(|_| MpcError::Protocol("Jorts journal"))?;
         }
         st.next_leaf = leaf + 1;
@@ -221,7 +245,7 @@ impl JortsSeat {
         Prg::from_os().fill(&mut salt);
         let sig = self.key.sign(leaf, &digest, &salt).map(|s| s.to_vec()).ok_or(MpcError::Protocol("Jorts signing"))?;
         if let Some(f) = st.journal.as_mut() {
-            writeln!(f, "rotate {} {}", hex(&digest), hex(&sig)).and_then(|()| f.sync_data()).map_err(|_| MpcError::Protocol("Jorts journal"))?;
+            f.append(&["rotate", &hex(&digest), &hex(&sig)]).map_err(|_| MpcError::Protocol("Jorts journal"))?;
         }
         st.next_leaf = jorts::LEAVES as u32;
         st.rotation = Some((digest, sig.clone()));

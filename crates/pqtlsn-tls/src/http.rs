@@ -191,9 +191,41 @@ pub fn completeness(response: &[u8]) -> Result<Completeness> {
     }
 }
 
+/// The body of a whole HTTP/1.1 response, as its framing delimits it: the chunks decoded, the
+/// `Content-Length` bytes, or the rest of a close-delimited message. `None` if the head is
+/// incomplete or the body is cut short ([`Completeness::Truncated`]).
+pub fn body(response: &[u8]) -> Result<Option<Vec<u8>>> {
+    let Some((head_len, code, _reason, headers)) = parse_head(response)? else {
+        return Ok(None);
+    };
+    let body = &response[head_len..];
+    if is_chunked(&headers) {
+        return Ok(decode_chunked(body)?.map(|(b, _)| b));
+    }
+    if let Some(len) = parse_content_length(&headers)? {
+        return Ok(body.get(..len).map(<[u8]>::to_vec));
+    }
+    if code == 204 || code == 304 || (100..200).contains(&code) {
+        return Ok(Some(Vec::new()));
+    }
+    Ok(Some(body.to_vec()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_body_is_what_the_framing_delimits() {
+        let len = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello";
+        assert_eq!(body(len).unwrap().as_deref(), Some(&b"hello"[..]));
+        assert_eq!(body(&len[..len.len() - 1]).unwrap(), None, "cut short");
+        let chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n";
+        assert_eq!(body(chunked).unwrap().as_deref(), Some(&b"abcde"[..]));
+        let closed = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nto the end";
+        assert_eq!(body(closed).unwrap().as_deref(), Some(&b"to the end"[..]));
+        assert_eq!(body(b"HTTP/1.1 200 OK\r\nContent-Le").unwrap(), None, "no whole head");
+    }
 
     #[test]
     fn requests_are_strict() {

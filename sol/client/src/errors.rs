@@ -1,0 +1,280 @@
+//! Every program's custom error codes by name and cause, for [`crate::net::explain`]: the base
+//! program's `err` module (`sol/program/src/process.rs`), the escrow's, the sentry's and the
+//! lockfile attestation's `refuse` modules, the feeds program's `err` (`pqtlsn_feeds_read::ix`),
+//! the example consumer's codes, and Token-2022's. The tests hold each table to its program's
+//! source: a code added there without a name here fails them.
+
+use pqtlsn_sol_seat::soltx::Address;
+
+/// `TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb` (Token-2022), whose errors share SPL Token's codes.
+pub const TOKEN_2022: Address = crate::TOKEN_2022;
+
+/// Which program refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Program {
+    Base,
+    Escrow,
+    Lockfile,
+    Sentry,
+    Feeds,
+    Consumer,
+    Token,
+}
+
+impl Program {
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Base => "sol-pqtlsn",
+            Self::Escrow => "the escrow",
+            Self::Lockfile => "the lockfile attestation",
+            Self::Sentry => "the registry sentry",
+            Self::Feeds => "pqtlsn-feeds",
+            Self::Consumer => "the example consumer",
+            Self::Token => "Token-2022",
+        }
+    }
+
+    /// The table of codes this client names for the program.
+    #[must_use]
+    pub const fn table(self) -> &'static [(u32, &'static str, &'static str)] {
+        match self {
+            Self::Base => BASE,
+            Self::Escrow => ESCROW,
+            Self::Lockfile => LOCKFILE,
+            Self::Sentry => SENTRY,
+            Self::Feeds => FEEDS,
+            Self::Consumer => CONSUMER,
+            Self::Token => TOKEN,
+        }
+    }
+}
+
+/// `NAME: cause` of error `code` of `program`, where this client knows it.
+#[must_use]
+pub fn describe(program: Program, code: u32) -> Option<String> {
+    if let Some((_, name, cause)) = program.table().iter().find(|(c, _, _)| *c == code) {
+        return Some(format!("{name}: {cause}"));
+    }
+    match program {
+        Program::Feeds if code > FEEDS_NOT_READING => {
+            Some(format!("NOT_READING({}): check R{} of the reading rule failed (docs/FEEDS.md)", code - FEEDS_NOT_READING, code - FEEDS_NOT_READING))
+        }
+        Program::Consumer if (10..10 + CONSUMER_ATTESTED.len() as u32).contains(&code) => {
+            CONSUMER_ATTESTED[(code - 10) as usize].map(|(name, cause)| format!("{name}: {cause}"))
+        }
+        _ => None,
+    }
+}
+
+/// The base program's `err` codes (`sol/program/src/process.rs`).
+pub const BASE: &[(u32, &str, &str)] = &[
+    (1, "WRONG_STATE", "the request (or seat) is not in a state that takes this instruction"),
+    (2, "DEADLINE", "the request's deadline has passed (or, at Settle, has not)"),
+    (3, "STATEMENT", "the statement is not this request's: another kind, context, server, template, engine or session shape"),
+    (5, "SIGNATURE", "the seat's Jorts signature does not verify under its current key"),
+    (6, "LEAF_USED", "the seat's Jorts leaf has signed before"),
+    (9, "SATS", "the seat's masked secret, xor the posted pad, is not the secret the statement commits to"),
+    (11, "OPEN", "Open past the conclusion, or over records Seal would not have taken"),
+    (12, "QUERY", "the request's query is malformed"),
+    (13, "TOO_EARLY", "too early: the release window, the open grace or the close grace has not passed"),
+    (14, "STALE", "the statement's time is more than 300 s from the chain's clock"),
+    (18, "WINDOW", "the claim window has passed (or the release came after the request's release window)"),
+    (19, "SEAT_EXPIRED", "the seat's key has expired"),
+    (21, "PAD", "the pad and salt posted at Seal do not open the statement's pad commitment"),
+    (22, "IN_USE", "the account to close is still referred to (a request whose buffer is open)"),
+    (23, "TEMPLATE", "the template's bytes do not hash to the template digest the request names"),
+    (24, "MODE", "the request's terms do not fit its mode (fees, prover, claim window, template bytes, shape)"),
+    (25, "BUFFER", "the response buffer: a write past its end or after Seal, or not whole application-data records at Seal"),
+    (26, "POLICY", "the request's policy: one this program does not know, or a statement the policy does not allow"),
+    (27, "NOT_NAMED", "a claim by a key other than the prover the request names"),
+    (28, "KEY_USED", "a seat created with, or rotating to, a Jorts key the program accepted before"),
+    (29, "BUILDER", "the builders' account is not the build's associated DREGG account, or does not exist or take a transfer"),
+    (30, "ATTESTATION", "an attested-seat instruction refused: the quote, the collateral or the binding did not check (the log names why)"),
+    (31, "RESPONSE", "at Seal, the buffer does not hash to the response commitment sealed: a write is missing or not the submitter's"),
+    (32, "SEAT_ATTESTED", "RotateSeatRoot of an attested seat: its key is the one its attestation names"),
+    (33, "ATTESTATION_LAPSED", "the attested seat's last registration no longer counts: it registers a fresh quote first"),
+];
+
+/// `pqtlsn_escrow::refuse`.
+pub const ESCROW: &[(u32, &str, &str)] = &[
+    (1, "TERMS", "malformed instruction data or terms"),
+    (2, "ACCOUNT", "an account is not what the instruction names (owner, magic, address, bet)"),
+    (3, "STATE", "the bet is not in a state that takes this instruction, or its time has not come or passed"),
+    (4, "SEAT", "a seat is not a seat of the base program, or not owned by whom the bet says"),
+    (5, "TERMS_HASH", "Accept named other terms than the bet's"),
+    (6, "PARTY", "the signer is not the party the instruction needs"),
+    (10, "NOT_REQUEST", "the request account is not a request of the base program at its own address"),
+    (11, "NOT_FULFILLED", "the request is not FULFILLED"),
+    (12, "POLICY", "not a joint request"),
+    (13, "SERVER", "another server name, or a key the bet does not pin"),
+    (14, "TEMPLATE", "another request template than the bet's"),
+    (15, "QUERY", "another query, or another query index"),
+    (16, "NOT_PINNED", "the request's seat is none of the bet's"),
+    (17, "DATE", "no Date, one older than the bet's skew, or one too far ahead"),
+    (18, "PREMATURE", "a Date before the bet's not-before"),
+    (19, "VALUE", "a value of another kind than the strike's, or one the rule cannot read"),
+    (20, "OWN_SEAT", "a party's own seat vouching for that party"),
+    (21, "DUPLICATE", "this (seat, side) is already recorded"),
+    (22, "LATE", "evidence too late for a full window before expiry"),
+];
+
+/// `pqtlsn_registry_sentry::refuse`.
+pub const SENTRY: &[(u32, &str, &str)] = &[
+    (1, "ACCOUNT", "an account is not what the instruction names (owner, magic, address, sentry)"),
+    (2, "NOT_REQUEST", "the request account is not a request of the sentry's base program at its own address"),
+    (3, "NOT_FULFILLED", "the request is not FULFILLED"),
+    (4, "POLICY", "not a joint request"),
+    (5, "SERVER", "the server is not the sentry's name under a pinned key"),
+    (6, "TEMPLATE", "another request template than the sentry's"),
+    (7, "QUERIES", "the queries are not the ones the sentry builds"),
+    (8, "SEAT", "the request's seat is not one the sentry accepts"),
+    (9, "DATE", "no Date, or one too far ahead of the chain clock"),
+    (10, "STALE", "a Date older than the sentry's max age"),
+    (11, "VALUE", "a value of the wrong form (checksum, timestamp, boolean)"),
+    (12, "SUBJECT", "the body is about another crate or version"),
+    (14, "NO_CONTRADICTION", "Contradict: the two readings agree (or are one request)"),
+    (15, "TERMS", "a malformed instruction or term (a name, a list too long, an unknown source)"),
+];
+
+/// `pqtlsn_lockfile_attestation::refuse`.
+pub const LOCKFILE: &[(u32, &str, &str)] = &[
+    (1, "ACCOUNT", "an account is not what the instruction names"),
+    (2, "TERMS", "malformed instruction data or terms"),
+    (3, "STATE", "the attestation is not in a state that takes the instruction"),
+    (4, "NOT_PAYER", "the signer is not the attestation's payer"),
+    (5, "FULL", "more entries or name bytes than declared"),
+    (6, "ORDER", "an entry that is not a crates.io name and version, or not after the one before it"),
+    (7, "INDEX", "no entry at that index"),
+    (8, "SENTRY", "the seat reading is not the attestation's sentry's"),
+    (9, "SUBJECT", "the seat reading is of another (crate, version)"),
+    (10, "SEAT", "the seat is not accepted"),
+    (11, "COUNTED", "this seat already counted for this entry"),
+    (12, "NOT_WANTED", "the entry is not wanted (present already)"),
+    (13, "INCOMPLETE", "Seal before every entry is posted"),
+    (14, "NOT_YET", "Reclaim of an OPEN attestation before its deadline"),
+    (15, "TOKEN", "a token account is not the payer's, the requester's or the escrow"),
+    (16, "PROGRAM", "the subject is not a program, or the ProgramData is not its"),
+    (17, "LATE", "Fill of an OPEN attestation past its deadline"),
+    (18, "NOTHING_NEW", "Flag with a reading that adds nothing"),
+    (19, "KIND", "Flag of an unknown kind, or of advisories by an attestation that names no OSV sentry"),
+    (20, "EVIDENCE", "the evidence request is not a reading of this entry under the source's terms (the sentry's refusal is in the log)"),
+];
+
+/// `pqtlsn_feeds_read::ix::err`; `NOT_READING + n` is check `n` of the reading rule.
+pub const FEEDS: &[(u32, &str, &str)] = &[
+    (1, "NOT_OWNER", "an account is not owned by the program it should be"),
+    (2, "BAD_MAGIC", "an account is not of the kind the instruction names"),
+    (3, "BAD_ADDRESS", "an account is not at the address its seeds give"),
+    (4, "BAD_DATA", "malformed instruction data"),
+    (5, "NOT_NEWER", "the reading is not newer than the one recorded"),
+    (6, "NOT_LISTED", "the seat is not one the tally lists"),
+    (7, "NOT_PINNED", "the request's seat or source is not the topic's"),
+    (8, "TOO_EARLY", "too early for this instruction"),
+    (9, "WRONG_STATE", "the account is not in a state that takes this instruction"),
+    (10, "IN_USE", "the account to close is still in use"),
+    (11, "NOT_SIGNER", "the account that must sign did not"),
+    (12, "LEAF_USED", "the source key's leaf has signed before"),
+    (13, "SIGNATURE", "the source's signature does not verify"),
+    (14, "KEY", "a key topic's Latest does not carry the root, or the Latests disagree"),
+    (15, "GENESIS", "the seats behind the signed value's Latests declared different clusters (genesis hashes)"),
+    (FEEDS_NOT_READING, "NOT_READING", "the request is not a reading of the topic (docs/FEEDS.md)"),
+];
+const FEEDS_NOT_READING: u32 = 100;
+
+/// The example consumer's codes (`sol/consumer/src/lib.rs`); `10 + n` are `attested::Refusal`.
+pub const CONSUMER: &[(u32, &str, &str)] = &[
+    (1, "NOT_ANSWERED", "the request is not FULFILLED"),
+    (2, "NOT_ASKED", "the answer is not to this consumer's question (server, template, query, kind, requester, shape) or seat"),
+    (3, "AGE", "the answer's Date is in the future or older than the consumer's max age"),
+    (4, "VALUE", "the value is not a number the consumer reads"),
+    (5, "OLDER", "the answer is no newer than the price the consumer holds"),
+];
+
+/// `pqtlsn_sol_consumer::attested::Refusal`, by its number (the code less 10).
+const CONSUMER_ATTESTED: [Option<(&str, &str)>; 14] = [
+    Some(("ATTESTED_ACCOUNT", "the attestation account is not the sol-pqtlsn program's, or not at its address")),
+    Some(("NOT_ATTESTED", "the request was not released, or its seat has no attestation under this root")),
+    Some(("PLATFORM", "attested, but not on Intel TDX")),
+    Some(("MEASUREMENT", "a measurement the consumer does not list")),
+    Some(("TCB", "TCB status or date below the policy")),
+    None,
+    Some(("MEASUREMENT_VERSION", "a measurement of another definition than the consumer's list is of")),
+    Some(("TCB_EVAL", "judged by an older evaluation of Intel's than the policy asks")),
+    Some(("ADVISORY", "an advisory the policy refuses, or an incomplete advisory list")),
+    None,
+    Some(("FMSPC", "not on a platform family the policy lists")),
+    Some(("PPID_HASH", "not on a machine the policy lists")),
+    Some(("MROWNER", "not an instance the policy lists")),
+    Some(("CLASSICAL", "classically attested, registered after the consumer stopped accepting that")),
+];
+
+/// SPL Token's codes as Token-2022 returns them.
+pub const TOKEN: &[(u32, &str, &str)] = &[
+    (0, "NotRentExempt", "the token account is not rent-exempt"),
+    (1, "InsufficientFunds", "insufficient DREGG in the paying token account"),
+    (2, "InvalidMint", "invalid mint"),
+    (3, "MintMismatch", "the token account's mint is not DREGG"),
+    (4, "OwnerMismatch", "the token account's owner did not sign"),
+    (9, "UninitializedState", "the token account is not initialized (create it: `pqtlsn-sol init` makes the keypair's associated account)"),
+    (17, "AccountFrozen", "the token account is frozen"),
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `pub const NAME: u32 = N;` of module `module` in `src`, in order.
+    fn consts(src: &str, module: &str) -> Vec<(u32, String)> {
+        let at = src.find(&format!("pub mod {module} {{")).unwrap_or_else(|| panic!("no mod {module}"));
+        let body = &src[at..];
+        let body = &body[..body.find("\n}").expect("the module ends")];
+        body.lines()
+            .filter_map(|l| {
+                let l = l.trim().strip_prefix("pub const ")?;
+                let (name, rest) = l.split_once(": u32 = ")?;
+                Some((rest.trim_end_matches(';').parse().ok()?, name.to_string()))
+            })
+            .collect()
+    }
+
+    fn same(table: &[(u32, &str, &str)], src: &str, module: &str) {
+        let want = consts(src, module);
+        assert!(!want.is_empty());
+        let have: Vec<(u32, String)> = table.iter().map(|(c, n, _)| (*c, (*n).to_string())).collect();
+        assert_eq!(have, want, "the {module} table against its source");
+        assert!(table.iter().all(|(_, _, cause)| !cause.is_empty()));
+    }
+
+    /// Every code of every program's error module has its name here, and no other.
+    #[test]
+    fn every_programs_codes_are_named() {
+        same(BASE, include_str!("../../program/src/process.rs"), "err");
+        same(ESCROW, include_str!("../../escrow/src/lib.rs"), "refuse");
+        same(SENTRY, include_str!("../../sentry/src/lib.rs"), "refuse");
+        same(LOCKFILE, include_str!("../../lockfile/src/lib.rs"), "refuse");
+        same(FEEDS, include_str!("../../feeds/read/src/ix.rs"), "err");
+        assert_eq!(FEEDS_NOT_READING, pqtlsn_feeds_read::ix::err::NOT_READING);
+        assert_eq!(
+            (ESCROW[0].0, SENTRY[0].0, LOCKFILE[0].0),
+            (pqtlsn_escrow::refuse::TERMS, pqtlsn_registry_sentry::refuse::ACCOUNT, pqtlsn_lockfile_attestation::refuse::ACCOUNT)
+        );
+    }
+
+    /// The consumer's attested refusals by their numbers.
+    #[test]
+    fn the_consumers_attested_refusals_are_its_enum() {
+        use pqtlsn_sol_consumer::attested::Refusal as R;
+        for (r, name) in [(R::Account, "ATTESTED_ACCOUNT"), (R::Tcb, "TCB"), (R::Advisory, "ADVISORY"), (R::Classical, "CLASSICAL")] {
+            assert!(describe(Program::Consumer, 10 + r as u32).unwrap().starts_with(name), "{r:?}");
+        }
+        assert_eq!(describe(Program::Consumer, 15), None, "5 retired");
+        assert_eq!(describe(Program::Feeds, 103).unwrap(), "NOT_READING(3): check R3 of the reading rule failed (docs/FEEDS.md)");
+    }
+
+    #[test]
+    fn token_2022_is_its_address() {
+        assert_eq!(pqtlsn_sol_seat::chain::base58(&TOKEN_2022), "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb");
+        assert_eq!(describe(Program::Token, 1).unwrap(), "InsufficientFunds: insufficient DREGG in the paying token account");
+    }
+}

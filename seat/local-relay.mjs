@@ -1,0 +1,35 @@
+// A browser seat on a validator on this machine, reached the way a prover reaches any browser seat
+// without a public address: through `pqtlsn relay` (docs/RUNNING_A_PROVER.md, "The relay"). Shared by
+// run-chain.mjs and run-escrow.mjs, which drive `pqtlsn-sol` with a profile in a scratch
+// PQTLSN_SOL_HOME (never ~/.config/pqtlsn-sol).
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { randomBytes } from "node:crypto";
+
+/** `pqtlsn relay`'s arguments: WebTransport and wss on loopback, the provers listed in `provers`
+ *  (a file of pins), its registration written to `registration`. */
+export function relayArgs({ wt, wss, provers, http, cert, key, registration, secret, proversList }) {
+  return ["relay", "--webtransport", `127.0.0.1:${wt}`, "--secret", secret, "--registration-out", registration,
+    "--provers-listen", `127.0.0.1:${provers}`, "--provers", proversList,
+    "--wss", `127.0.0.1:${wss}`, "--wss-cert", cert, "--wss-key", key, "--wss-origin", `http://127.0.0.1:${http}`];
+}
+
+/** A pairing for seat `name` of profile `profile`, written where `pqtlsn-sol ask` reads it, and the
+ *  fragment the tab is given for it (`direct=<relay registration>&relay=<session id><ticket>`). */
+export async function pairing(home, profile, name, relayRegistration) {
+  const d = join(home, profile, `relay-${name}`);
+  const session = randomBytes(32).toString("hex"), ticket = randomBytes(32).toString("hex");
+  await mkdir(d, { recursive: true });
+  await writeFile(join(d, "pairing"), `session ${session}\nticket ${ticket}\n`, { mode: 0o600 });
+  return { fragmentFile: join(d, "fragment"), fragment: `direct=${relayRegistration.toLowerCase()}&relay=${session}${ticket}` };
+}
+
+/** Seat `name` of profile `profile` in `profilesFile`, reached through the relay and nothing else:
+ *  an entry `seat create` wrote is replaced (its tcp would win over the relay), any other appended. */
+export async function relaySeat(profilesFile, profile, name, account, relayAt, registrationFile) {
+  const t = await readFile(profilesFile, "utf8");
+  const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const block = new RegExp(`\\n\\[${esc(profile)}\\.seats\\.${esc(name)}\\]\\n[^\\[]*`);
+  const entry = `\n[${profile}.seats.${name}]\naccount = "${account}"\nrelay = "${relayAt}"\nrelay_registration = "${registrationFile}"\n`;
+  await writeFile(profilesFile, block.test(t) ? t.replace(block, entry) : `${t.trimEnd()}\n${entry}`);
+}

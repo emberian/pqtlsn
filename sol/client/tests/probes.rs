@@ -2,42 +2,41 @@
 //! (`sol/bench`, built with `cargo-build-sbf --arch v3`). Each figure is
 //! `(CU(n) - CU(0)) / n`, so instruction and entry overhead cancel.
 
+mod common;
+use common::*;
 use litesvm::LiteSVM;
 use pqtlsn_sol_extract::{Query, Seg, TYPE_NUMBER};
-use solana_address::Address;
-use solana_compute_budget_interface::ComputeBudgetInstruction;
-use solana_instruction::Instruction;
+use pqtlsn_sol_seat::soltx;
 use solana_keypair::Keypair;
-use solana_signer::Signer;
-use solana_transaction::Transaction;
 use std::path::PathBuf;
 
-fn cu(svm: &mut LiteSVM, payer: &Keypair, prog: Address, op: u8, n: u16, input: &[u8]) -> u64 {
+/// `SetComputeUnitLimit(1,400,000)` and `ix`.
+fn with_limit(ix: Instruction) -> [Instruction; 2] {
+    let [limit, _] = soltx::compute_budget(1_400_000, 0);
+    [limit, ix]
+}
+
+fn cu(svm: &mut Svm, payer: &Keypair, prog: Address, op: u8, n: u16, input: &[u8]) -> u64 {
     svm.expire_blockhash();
     let mut data = vec![op];
     data.extend(n.to_le_bytes());
     data.extend(input);
-    let ix = Instruction { program_id: prog, accounts: vec![], data };
-    let tx = Transaction::new_signed_with_payer(
-        &[ComputeBudgetInstruction::set_compute_unit_limit(1_400_000), ix],
-        Some(&payer.pubkey()),
-        &[payer],
-        svm.latest_blockhash(),
-    );
+    let ix = Instruction { program: prog, accounts: vec![], data };
+    let tx = legacy_tx(&with_limit(ix), payer, &[], svm.latest_blockhash());
     let m = svm.send_transaction(tx).unwrap_or_else(|e| panic!("op {op}: {:?} {:?}", e.err, e.meta.logs));
     m.compute_units_consumed
 }
 
 #[test]
 fn per_primitive_compute_units() {
-    let mut svm = LiteSVM::new();
-    let prog = Address::new_from_array([0xbe; 32]);
+    let mut svm = Svm(LiteSVM::new());
+    let prog: Address = [0xbe; 32];
     let so = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../target/deploy/pqtlsn_sol_bench.so");
     svm.add_program_from_file(prog, so).unwrap();
     let payer = Keypair::new();
     svm.airdrop(&payer.pubkey(), 1_000_000_000).unwrap();
     let block: Vec<u8> = (0..64u8).collect();
-    let per = |svm: &mut LiteSVM, op: u8, n: u16, input: &[u8]| {
+    let per = |svm: &mut Svm, op: u8, n: u16, input: &[u8]| {
         let a = cu(svm, &payer, prog, op, 0, input);
         let b = cu(svm, &payer, prog, op, n, input);
         (b - a) as f64 / n as f64
@@ -81,29 +80,23 @@ fn p256_in_software_over_an_account() {
     let c = pcs::assemble(&r).unwrap();
     let signing = pqtlsn_attest::host::pem_certs(c.tcb_info_issuer_chain.as_bytes()).unwrap().remove(0);
     let key = pqtlsn_attest::x509::Cert::parse(&signing).unwrap().key;
-    let mut svm = LiteSVM::new();
-    let prog = Address::new_from_array([0xbe; 32]);
+    let mut svm = Svm(LiteSVM::new());
+    let prog: Address = [0xbe; 32];
     svm.add_program_from_file(prog, PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../target/deploy/pqtlsn_sol_bench.so")).unwrap();
     let payer = Keypair::new();
     svm.airdrop(&payer.pubkey(), 1_000_000_000).unwrap();
-    let doc = Address::new_from_array([0xd0; 32]);
-    let put = |svm: &mut LiteSVM, data: &[u8]| {
-        svm.set_account(doc, solana_account::Account { lamports: 1_000_000_000, data: data.to_vec(), owner: prog, executable: false, rent_epoch: 0 })
-            .unwrap();
+    let doc: Address = [0xd0; 32];
+    let put = |svm: &mut Svm, data: &[u8]| {
+        svm.set_account(doc, account(&prog, 1_000_000_000, data.to_vec())).unwrap();
     };
-    let run = |svm: &mut LiteSVM, op: u8, n: u16| {
+    let run = |svm: &mut Svm, op: u8, n: u16| {
         svm.expire_blockhash();
         let mut data = vec![op];
         data.extend(n.to_le_bytes());
         data.extend(key);
         data.extend(c.tcb_info_signature);
-        let ix = Instruction { program_id: prog, accounts: vec![solana_instruction::AccountMeta::new_readonly(doc, false)], data };
-        let tx = Transaction::new_signed_with_payer(
-            &[ComputeBudgetInstruction::set_compute_unit_limit(1_400_000), ix],
-            Some(&payer.pubkey()),
-            &[&payer],
-            svm.latest_blockhash(),
-        );
+        let ix = Instruction { program: prog, accounts: vec![AccountMeta::readonly(doc)], data };
+        let tx = legacy_tx(&with_limit(ix), &payer, &[], svm.latest_blockhash());
         svm.send_transaction(tx).map(|m| m.compute_units_consumed).map_err(|e| (e.meta.compute_units_consumed, format!("{:?}", e.err)))
     };
     put(&mut svm, c.tcb_info.as_bytes());

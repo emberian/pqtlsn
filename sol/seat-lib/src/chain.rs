@@ -94,6 +94,11 @@ pub trait ChainView: Send + Sync {
     fn cluster(&self) -> Cluster;
     /// The data of `address` if it exists and the program owns it.
     fn account(&self, address: &[u8; 32]) -> Result<Option<Vec<u8>>>;
+    /// The owner of `address` if any account is there, whoever owns it: why [`Self::account`]
+    /// found nothing.
+    fn owner(&self, address: &[u8; 32]) -> Result<Option<[u8; 32]>>;
+    /// The commitment every answer is read at.
+    fn commitment(&self) -> Commitment;
     /// The last slot at the view's commitment.
     fn slot(&self) -> Result<u64>;
 }
@@ -578,20 +583,79 @@ impl DeferredProver for ChainProver {
     }
 }
 
+/// Why no session may run for a request account ([`check_registered`]), with its cause: a
+/// request sent at one commitment and read at a stricter one is not yet there, which is not the
+/// same as an account of another program or of another layout.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NotServable {
+    /// No account at the address at the view's commitment: not created, closed, or not yet
+    /// visible at that commitment.
+    Absent { request: [u8; 32], commitment: Commitment },
+    /// An account another program owns.
+    Foreign { request: [u8; 32], owner: [u8; 32], program: [u8; 32] },
+    /// An account of the program that is not a request.
+    Layout { request: [u8; 32] },
+    /// A request in a state no session runs in (`state`), or claimed by nobody.
+    NotClaimed { request: [u8; 32], state: u8 },
+    /// Its deadline slot has passed.
+    PastDeadline { request: [u8; 32], deadline: u64, slot: u64 },
+    /// The view could not be read.
+    Chain { request: [u8; 32], error: MpcError },
+}
+
+impl core::fmt::Display for NotServable {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Absent { request, commitment } => {
+                let c = commitment.rpc();
+                write!(f, "request {}: no account at {c} commitment yet (not created, closed, or not yet {c})", base58(request))
+            }
+            Self::Foreign { request, owner, program } => {
+                write!(f, "request {}: owned by {}, not by the program {}", base58(request), base58(owner), base58(program))
+            }
+            Self::Layout { request } => write!(f, "request {}: an account of the program, but not a request", base58(request)),
+            Self::NotClaimed { request, state } if *state == pqtlsn_sol_wire::account::request::CLAIMED => {
+                write!(f, "request {}: CLAIMED by no submitter", base58(request))
+            }
+            Self::NotClaimed { request, state } => {
+                write!(
+                    f,
+                    "request {} is {}: a session runs only for a CLAIMED request",
+                    base58(request),
+                    pqtlsn_sol_wire::account::request::state_name(*state)
+                )
+            }
+            Self::PastDeadline { request, deadline, slot } => {
+                write!(f, "request {}: its deadline slot {deadline} has passed (slot {slot})", base58(request))
+            }
+            Self::Chain { request, error } => write!(f, "request {}: {error}", base58(request)),
+        }
+    }
+}
+
+impl std::error::Error for NotServable {}
+
 /// Before a session for `account` runs: it is a request account of the watched program, claimed
 /// (by a pool prover that claimed it, or by its requester as its own prover), and not past its deadline.
 /// Either engine (design D5). Returns it.
-pub fn check_registered(view: &dyn ChainView, account: &[u8; 32]) -> Result<Registration> {
-    let r = view
-        .account(account)?
-        .as_deref()
-        .and_then(Registration::read)
-        .ok_or(MpcError::Refused("the context is not a request account of the program"))?;
+pub fn check_registered(view: &dyn ChainView, account: &[u8; 32]) -> core::result::Result<Registration, NotServable> {
+    let at = *account;
+    let chain = |error| NotServable::Chain { request: at, error };
+    let Some(data) = view.account(account).map_err(chain)? else {
+        let program = view.cluster().program_id;
+        return Err(match view.owner(account).map_err(chain)? {
+            Some(owner) if owner != program => NotServable::Foreign { request: at, owner, program },
+            Some(_) => NotServable::Layout { request: at },
+            None => NotServable::Absent { request: at, commitment: view.commitment() },
+        });
+    };
+    let r = Registration::read(&data).ok_or(NotServable::Layout { request: at })?;
     if r.state != request::CLAIMED || r.submitter == [0; 32] {
-        return Err(MpcError::Refused("the request account is not claimed by a submitter"));
+        return Err(NotServable::NotClaimed { request: at, state: r.state });
     }
-    if view.slot()? >= r.deadline_slot {
-        return Err(MpcError::Refused("the request's deadline has passed"));
+    let slot = view.slot().map_err(chain)?;
+    if slot >= r.deadline_slot {
+        return Err(NotServable::PastDeadline { request: at, deadline: r.deadline_slot, slot });
     }
     Ok(r)
 }
@@ -945,6 +1009,15 @@ impl ChainView for FakeChain {
 
     fn account(&self, address: &[u8; 32]) -> Result<Option<Vec<u8>>> {
         Ok(self.accounts.lock().unwrap().get(address).cloned())
+    }
+
+    /// Every account the fake chain holds is the program's.
+    fn owner(&self, address: &[u8; 32]) -> Result<Option<[u8; 32]>> {
+        Ok(self.accounts.lock().unwrap().contains_key(address).then_some(self.cluster.program_id))
+    }
+
+    fn commitment(&self) -> Commitment {
+        Commitment::Confirmed
     }
 
     fn slot(&self) -> Result<u64> {
@@ -1359,6 +1432,21 @@ impl Endpoint {
         pqtlsn_crypto::base64_decode(&resp.as_bytes()[i..i + end]).map(Some).ok_or(MpcError::Malformed("validator RPC base64"))
     }
 
+    /// The owner of the account at `address`, if one is there.
+    fn owner_of(&self, address: &[u8; 32], commitment: Commitment) -> Result<Option<[u8; 32]>> {
+        let body = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"getAccountInfo","params":["{}",{{"encoding":"base64","dataSlice":{{"offset":0,"length":0}},"commitment":"{}"}}]}}"#,
+            base58(address),
+            commitment.rpc()
+        );
+        let resp = self.call(&body)?;
+        if resp.contains(r#""value":null"#) {
+            return Ok(None);
+        }
+        let got = json_field(&resp, "owner").ok_or(MpcError::Malformed("validator RPC account"))?;
+        base58_decode(got).and_then(|v| v.try_into().ok()).map(Some).ok_or(MpcError::Malformed("validator RPC account owner"))
+    }
+
     fn slot(&self, commitment: Commitment) -> Result<u64> {
         let resp = self.call(&format!(r#"{{"jsonrpc":"2.0","id":1,"method":"getSlot","params":[{{"commitment":"{}"}}]}}"#, commitment.rpc()))?;
         json_field(&resp, "result").and_then(|s| s.parse().ok()).ok_or(MpcError::Malformed("validator RPC slot"))
@@ -1386,6 +1474,15 @@ impl ChainView for RpcChain {
     fn account(&self, address: &[u8; 32]) -> Result<Option<Vec<u8>>> {
         self.on_cluster()?;
         self.agree(|e| e.owned_by(address, &self.cluster.program_id, self.commitment))
+    }
+
+    fn owner(&self, address: &[u8; 32]) -> Result<Option<[u8; 32]>> {
+        self.on_cluster()?;
+        self.agree(|e| e.owner_of(address, self.commitment))
+    }
+
+    fn commitment(&self) -> Commitment {
+        self.commitment
     }
 
     /// The lowest slot the endpoints report at the view's commitment.
@@ -2019,11 +2116,19 @@ mod tests {
         let chain = FakeChain::default();
         *chain.slot.lock().unwrap() = 100;
         let (acct, sub) = ([1; 32], [2; 32]);
-        assert!(check_registered(&chain, &acct).is_err(), "unregistered");
+        // Each refusal names its cause: an account not yet at the view's commitment is not an
+        // account of another layout.
+        let why = |a: &[u8; 32]| check_registered(&chain, a).unwrap_err();
+        assert_eq!(why(&acct), NotServable::Absent { request: acct, commitment: Commitment::Confirmed });
+        assert!(why(&acct).to_string().ends_with("no account at confirmed commitment yet (not created, closed, or not yet confirmed)"));
+        chain.accounts.lock().unwrap().insert([4; 32], vec![0; 64]);
+        assert_eq!(why(&[4; 32]), NotServable::Layout { request: [4; 32] });
         chain.register(acct, sub, 200, [0; 32]);
         assert!(check_registered(&chain, &acct).is_ok());
         chain.register([3; 32], sub, 100, [0; 32]);
-        assert!(check_registered(&chain, &[3; 32]).is_err(), "past its deadline");
+        assert_eq!(why(&[3; 32]), NotServable::PastDeadline { request: [3; 32], deadline: 100, slot: 100 });
+        chain.accounts.lock().unwrap().get_mut(&[3; 32]).unwrap()[request::STATE] = request::FULFILLED;
+        assert!(why(&[3; 32]).to_string().ends_with("is FULFILLED: a session runs only for a CLAIMED request"));
         let fast = Duration::from_millis(1);
         // A10: a junk commitment by anyone but the submitter does not land.
         assert!(!chain.post(&acct, &[9; 32], &[7; 32]));

@@ -16,6 +16,9 @@ pinocchio::no_allocator!();
 #[cfg(not(feature = "no-entrypoint"))]
 pinocchio::program_entrypoint!(process, 7);
 
+/// The sol-pqtlsn deployment whose requests are readings.
+const BASE: Address = Address::new_from_array(pqtlsn_sol_wire::deployment::BASE_PROGRAM);
+
 const fn no(code: u32) -> ProgramError {
     ProgramError::Custom(code)
 }
@@ -171,7 +174,6 @@ fn init(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
         return Err(ProgramError::MissingRequiredSignature);
     }
     let mut cur = Cursor(d);
-    let sol_program = cur.take(32)?;
     let source = cur.u8()?;
     let name = cur.short()?;
     if !matches!(source, crate::SOURCE_CRATES_IO | crate::SOURCE_OSV) || !crate::valid_host(name) {
@@ -180,7 +182,6 @@ fn init(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     let bump = create_pda(id, creator, sentry, &[S::SEED, creator.address().as_ref()], S::LEN)?;
     let mut c = sentry.try_borrow_mut()?;
     c[..8].copy_from_slice(&S::MAGIC);
-    c[S::SOL_PROGRAM..S::SOL_PROGRAM + 32].copy_from_slice(sol_program);
     c[S::ADMIN..S::ADMIN + 32].copy_from_slice(creator.address().as_ref());
     c[S::SOURCE] = source;
     c[S::BUMP] = bump;
@@ -238,8 +239,7 @@ fn track(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
 /// `fresh`, within the sentry's age limit.
 fn reading(sentry: &AccountView, art: &AccountView, request: &AccountView, now: u64, fresh: bool) -> Result<Reading, ProgramError> {
     let c = sentry.try_borrow()?;
-    let sol = Address::new_from_array(c[S::SOL_PROGRAM..S::SOL_PROGRAM + 32].try_into().map_err(|_| no(refuse::ACCOUNT))?);
-    if !request.owned_by(&sol) {
+    if !request.owned_by(&BASE) {
         return Err(no(refuse::NOT_REQUEST));
     }
     let r = request.try_borrow()?;
@@ -252,7 +252,7 @@ fn reading(sentry: &AccountView, art: &AccountView, request: &AccountView, now: 
         }
         let at = Address::create_program_address(
             &[account::REQUEST_SEED, &r[rq::REQUESTER..rq::REQUESTER + 32], &r[rq::NONCE..rq::NONCE + 8], &[r[rq::BUMP]]],
-            &sol,
+            &BASE,
         )
         .map_err(|_| no(refuse::NOT_REQUEST))?;
         if &at != request.address() {

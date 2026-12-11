@@ -1,6 +1,6 @@
 // The escrow page: propose a bet on a public JSON value, accept it, have the value notarized
 // (through the project's devnet prover as a pool request, or through your own prover driven over
-// `pqtlsn bridge`), submit the reading, settle (docs/ESCROW.md). A bet's address and its URL travel
+// `pqtlsn-sol prover bridge`), submit the reading, settle (docs/ESCROW.md). A bet's address and its URL travel
 // in the link (#bet=…&url=…); everything else is read from the chain and checked here.
 
 import { $, h, kv, table, yes, addr, short, tokens, units, slotWhen, when, trust, statusLine, busy } from "../lib/ui.js";
@@ -441,7 +441,7 @@ const flowKey = (bet) => `escrow-proof ${C.name} ${C.programs.escrow} ${bet} ${s
 let bridge = null;
 
 /** The two ways to a reading: the project's devnet prover (a pool request through its seat), or
- *  your own prover over `pqtlsn bridge`. Either follows the request to its end: submitted to the
+ *  your own prover over `pqtlsn-sol prover bridge`. Either follows the request to its end: submitted to the
  *  bet, then settled and closed. */
 function provePanel(bet, b, url, ready) {
   const box = h("div", {});
@@ -455,19 +455,28 @@ function provePanel(bet, b, url, ready) {
     h("p", { class: "notice" }, `A pool request naming the devnet prover daemon (${short(svc.prover)}) and the project's seat (${short(svc.seat)}). Both run on one machine of this project's author, so this reading is exactly as trustworthy as that machine: its operator could forge it alone. That is fine for trying the escrow on devnet; on a bet that matters, the prover is you (below) and the seat is your opponent's own or a neutral one neither of you runs. It costs you only transaction fees and the request's rent, which this page returns by closing the request once the bet has its reading: the daemon and the seat charge nothing on devnet.`),
     poolSeat ? h("button", { onclick: guard(() => poolProve(bet, b, checkUrl())), disabled: !ready }, "Ask the devnet prover") : h("p", { class: "dim" }, `Not for this bet: it needs the project's seat among its neutral seats and a server that seat serves (${(svc.seatServers || []).join(", ")}).`)));
   // (b) Your own prover through the bridge.
-  const link = h("input", { class: "wide", spellcheck: "false", placeholder: "the link pqtlsn bridge printed (…#bridge=127.0.0.1:PORT&token=…)" });
+  const link = h("input", { class: "wide", spellcheck: "false", placeholder: "the link pqtlsn-sol prover bridge printed (…#bridge=127.0.0.1:PORT&token=…)" });
   const seatSel = h("select", {}, [b.seatB, b.seatA, ...b.neutral].map((s) => h("option", { value: s }, `${short(s)} ${seatWords(b)[s] || ""}`)));
-  const reach = h("select", {}, h("option", { value: "tcp" }, "TCP (a seat daemon)"), h("option", { value: "direct" }, "WebTransport (a seat in a browser tab)"));
-  const tcp = h("input", { value: svc.seatTcp || "", spellcheck: "false" });
+  const reach = h("select", {}, h("option", { value: "tcp" }, "TCP (a seat daemon)"), h("option", { value: "direct" }, "WebTransport (a seat in a browser tab dials your prover)"),
+    h("option", { value: "relay" }, "a relay (a seat in a browser tab; your prover needs no public address)"));
+  const tcp = h("input", { name: "tcp", value: svc.seatTcp || "", spellcheck: "false" });
+  const relayAt = h("input", { name: "relay-at", spellcheck: "false", placeholder: "host:port" });
+  const relayReg = h("input", { name: "relay-registration", spellcheck: "false", placeholder: "the relay's registration (hex)" });
+  const tcpRow = h("label", {}, "TCP address ", tcp), relayRow = h("span", {}, h("label", {}, "relay ", relayAt), h("label", {}, "registration ", relayReg));
   const cmd = h("pre", {});
-  const showCmd = () => { cmd.textContent = `pqtlsn bridge --rpc ${C.url} --program ${C.programs.sol} --keypair <your keypair.json> --token <your DREGG token account> --max-seat-fee 0${reach.value === "direct" ? " --direct-bind <ip:port the seat's browser tab can reach>" : ""}`; };
+  const showCmd = () => {
+    const init = !C.custom && ["devnet", "mainnet"].includes(C.name) ? `pqtlsn-sol init --cluster ${C.name}` : "pqtlsn-sol init --help   # a profile naming this deployment's endpoint and programs";
+    cmd.textContent = `${init}      # once: the profile (endpoint, programs, your keypair and its DREGG account)\npqtlsn-sol prover bridge --max-seat-fee 0${reach.value === "direct" ? " --direct-bind <ip:port the seat's browser tab can reach>" : ""}`;
+    tcpRow.hidden = reach.value !== "tcp";
+    relayRow.hidden = reach.value !== "relay";
+  };
   reach.onchange = showCmd;
   showCmd();
-  box.append(h("div", { class: "card" }, h("b", {}, "Your own prover, through pqtlsn bridge"),
-    h("p", { class: "notice" }, "A browser cannot be the prover: it needs the native prover, pqtlsn, on your machine. No release is cut yet: build it from source (docs/BUILDING.md), then run this (docs/RUNNING_A_PROVER.md) and paste the link it prints. The bridge creates a request asking exactly this question, proves it with the seat you choose, and leaves it open; this page submits it to the bet and then asks the bridge to settle and close it, which returns its rent to the bridge's keypair. Name your opponent's own seat when it serves (their reading against themselves decides at once), or a neutral one."),
+  box.append(h("div", { class: "card" }, h("b", {}, "Your own prover, through pqtlsn-sol prover bridge"),
+    h("p", { class: "notice" }, "A browser cannot be the prover: it needs the native prover, pqtlsn-sol, on your machine. No release is cut yet: build it from source (docs/BUILDING.md), then run this (docs/RUNNING_A_PROVER.md) and paste the link it prints. The bridge creates a request asking exactly this question, proves it with the seat you choose, and leaves it open; this page submits it to the bet and then asks the bridge to settle and close it, which returns its rent to the bridge's keypair. Name your opponent's own seat when it serves (their reading against themselves decides at once), or a neutral one. A seat in a browser tab is reached either by dialing your prover (WebTransport: your prover needs an address the tab can reach) or through a relay both dial (pqtlsn relay, someone's with a public address): the page shows what to give the seat's holder."),
     cmd,
-    h("div", { class: "row" }, link), h("div", { class: "row" }, h("label", {}, "seat ", seatSel), h("label", {}, "reached by ", reach), h("label", {}, "TCP address ", tcp)),
-    h("button", { onclick: guard(() => bridgeProve(bet, b, checkUrl(), link.value.trim(), seatSel.value, reach.value, tcp.value.trim())), disabled: !ready }, "Prove through my bridge")));
+    h("div", { class: "row" }, link), h("div", { class: "row" }, h("label", {}, "seat ", seatSel), h("label", {}, "reached by ", reach), tcpRow, relayRow),
+    h("button", { onclick: guard(() => bridgeProve(bet, b, checkUrl(), link.value.trim(), seatSel.value, reach.value, { tcp: tcp.value.trim(), relayAt: relayAt.value.trim(), relayReg: relayReg.value.trim() })), disabled: !ready }, "Prove through my bridge")));
   return box;
 }
 
@@ -507,7 +516,10 @@ function bridgeAt(at, token) {
   };
 }
 
-async function bridgeProve(bet, b, url, link, seat, reach, tcp) {
+/** The bridge protocol this page speaks (`GET /v1/hello`'s `bridge`). */
+const BRIDGE_PROTOCOL = 2;
+
+async function bridgeProve(bet, b, url, link, seat, reach, { tcp, relayAt, relayReg }) {
   const key = flowKey(bet);
   const asked = nativeQuery(L, b.query);
   if (!asked || b.queryIndex !== 0) throw new Error("the bridge cannot ask exactly this bet's question");
@@ -517,6 +529,8 @@ async function bridgeProve(bet, b, url, link, seat, reach, tcp) {
   if (!/^[0-9a-f]{64}$/i.test(token || "")) throw new Error("the link's token is 64 hex digits");
   const call = bridgeAt(at, token);
   const hello = await call("GET", "/v1/hello");
+  if (hello.bridge !== BRIDGE_PROTOCOL) throw new Error(`the bridge speaks protocol ${hello.bridge}, this page ${BRIDGE_PROTOCOL}: run pqtlsn-sol prover bridge from the same commit as this page`);
+  if (reach === "relay" && !hello.relay) throw new Error("this bridge cannot reach a seat through a relay");
   if (hello.program !== C.programs.sol) throw new Error(`the bridge serves program ${hello.program}, not this cluster's ${C.programs.sol}`);
   bridge = { at, token };
   const prior = pending.get(key);
@@ -526,7 +540,12 @@ async function bridgeProve(bet, b, url, link, seat, reach, tcp) {
   }
   // The request stays open once answered (`no_settle`): the bet reads it first.
   const body = { url, headers: [], redact_headers: [], seat, pointer: asked.pointer, type: asked.type, seat_fee: 0, response_is_public: true, no_settle: true };
-  if (reach === "tcp") body.seat_tcp = tcp; else body.seat_direct = true;
+  if (reach === "tcp") body.seat_tcp = tcp;
+  else if (reach === "relay") {
+    if (!/^[^\s:]+:\d{1,5}$/.test(relayAt)) throw new Error("the relay is host:port, where your prover dials it");
+    if (!/^(?:[0-9a-f]{2})+$/i.test(relayReg)) throw new Error("the relay's registration is hex, as pqtlsn relay --registration-out wrote it");
+    body.relay = { at: relayAt, registration: relayReg.toLowerCase() };
+  } else body.seat_direct = true;
   const { job } = await call("POST", "/v1/prove", body);
   pending.set(key, { route: "bridge", at, job });
   blog(`the bridge (requester ${short(hello.requester)}) is proving, job ${job}`);
@@ -545,10 +564,11 @@ async function carryOn(bet, b, p) {
   if (p.route === "bridge" && !p.request) {
     if (!bridge || bridge.at !== p.at) throw new Error(`paste the link of the bridge at ${p.at} (job ${p.job}) above and press Prove: its token is kept in no storage`);
     const call = bridgeAt(bridge.at, bridge.token);
-    let shownReg = false;
+    let shownReg = false, shownFrag = false;
     for (;;) {
       const j = await call("GET", `/v1/jobs/${p.job}`);
       if (j.registration && !shownReg) { shownReg = true; blog(h("span", {}, "Give this registration to the seat's holder, to paste into their seat tab and Serve: ", h("pre", {}, j.registration))); }
+      if (j.fragment && !shownFrag) { shownFrag = true; blog(h("span", {}, "Give the seat's holder this page fragment (a secret for their tab: the relay pairs only the tab that holds it), to open their seat page with: ", h("pre", {}, `#${j.fragment.replace(/^#/, "")}`))); }
       if (j.state === "running") { await new Promise((r) => setTimeout(r, 3000)); continue; }
       if (j.state !== "done" || !j.result?.request) { pending.drop(key); throw new Error(`the bridge's prover stopped: ${(j.log || []).slice(-3).join(" | ")}`); }
       p.request = j.result.request;

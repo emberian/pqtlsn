@@ -164,7 +164,7 @@ fn a_notary_with_a_wrong_inner_state_is_caught_by_the_prover() {
 }
 
 // ---- Over the remote link: the prover in this process, the seat behind `serve_notary` on
-// loopback TCP, as `pqtlsn notary-daemon` with `resumption` among its engines serves it.
+// loopback TCP, as `pqtlsn notary serve` with `resumption` among its engines serves it.
 
 use pqtlsn_crypto::mldsa::SigningKey;
 use pqtlsn_mpc::remote::{connect_prover_as, encode_config, serve_notary, NotaryConfig, NotaryLimits, NotaryReport, Upstream, MAGIC};

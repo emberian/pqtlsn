@@ -1,19 +1,20 @@
-// A deferred-release session with the seat in a browser tab, end to end on a local validator:
+// A sol-pqtlsn session (deferred release, in chain order) with the seat in a browser tab, end to end
+// on a validator on this machine:
 //
-//   node seat/run-chain.mjs --dir <scratch dir> [--agave <dir with solana-test-validator, solana,
-//        spl-token>] [--bin <dir with pqtlsn, pqtlsn-sol, pqtlsn_sol_program.so>] [--engine asymmetric]
-//        [--url https://api.kraken.com/0/public/Time --pointer /result/unixtime --group hybrid]
+//   node seat/run-chain.mjs --dir <scratch dir> [--agave <dir with solana-test-validator>]
+//        [--bin <dir with pqtlsn, pqtlsn-sol and the programs (.so and -keypair.json)>] [--engine asymmetric]
+//        [--url https://api.kraken.com/0/public/Time --pointer /result/unixtime]
 //        [--other-seat] [--wallet test|phantom:<unpacked extension dir>] [--rpc-port 28899]
 //        [--check off|tags|tags+close] [--transport webtransport|wss]
 //   node seat/run-chain.mjs --list
 //
 // Which combination a run is comes from the table of combinations (explorer/combos.json, printed
 // by sol-wire's `combos` example from the notary's table and sol's; sol/client/tests/matrix.rs runs
-// the same tables with the seat in process): a self-proving, joint request under --check, the session under --engine, the seat a
-// browser tab over --transport (default webtransport). A run starts only for a row the table has for a browser seat
-// under that engine. --list prints the arguments of every such row, one run per line
-// (`--check <c> --engine <e>`): the browser
-// subset of the matrix is one run of this script per line. The rows the table serves on a
+// the same tables with the seat in process): a self-proving, joint request under --check, the
+// session under --engine, the seat a browser tab reached through a relay over --transport (default
+// webtransport). A run starts only for a row the table has for a browser seat under that engine.
+// --list prints the arguments of every such row, one run per line (`--check <c> --engine <e>`): the
+// browser subset of the matrix is one run of this script per line. The rows the table serves on a
 // browser seat that this script cannot drive are named on stderr with the reason: a pool request
 // needs a claimant, and a prover-held tail is refused by the tab's own limits (its NotaryLimits
 // are the default, which serve no tail: "tail not served"), not by the table.
@@ -28,30 +29,29 @@
 // --dir/phantom-profile: a new recovery-phrase wallet with a throwaway password, every connect and
 // signature approved in Phantom's own window (seat/wallet-ext.mjs). No one's real wallet.
 //
-// --transport wss: the documented path for a tab whose network blocks UDP
-// (docs/RUNNING_A_PROVER.md), with `pqtlsn prove` as the requester and the prover at once: it
-// creates the request naming the tab's seat, runs the session, opens, settles and closes. `prove --seat-direct ...
-// --seat-wss 127.0.0.1:<port> --seat-wss-cert --seat-wss-key --seat-wss-origin <the page's>`, the
-// page opened with `?chain=1&wss=<port>&transport=wss` and given the registration as always; the
-// tab dials wss://127.0.0.1:<port>/pqtlsn/<ticket> and nothing else. The certificate is a
-// self-signed one for 127.0.0.1 made for the run, which Chromium is told to trust by its key
+// --transport wss: the tab reaches the relay over wss:// instead of WebTransport (a network that
+// blocks UDP; docs/RUNNING_A_PROVER.md, "The relay"). The relay's certificate is a self-signed one
+// for 127.0.0.1 made for the run, which Chromium is told to trust by its key
 // (--ignore-certificate-errors-spki-list), as a WebPKI one would be. The run passes only if the
-// session ran over wss and `prove` settled the answered request.
+// session ran over the transport named.
 //
 // --other-seat: the refutation. The request names a seat the requester created (another key,
-// another owner) instead of the tab's; the tab must refuse the session before any work, and the
-// run passes only if it did (the seat names another key and owner) and nothing was committed.
+// another owner) instead of the tab's, reached through the same relay; the session must be refused
+// at its hello, before any work, and nothing committed.
 //
-// 1. A fresh validator (ports 28899/29900, so it runs beside another lane's on 18899) with the
-//    program and a DREGG mint (`--example local_accounts` of `pqtlsn-sol-client`); the requester's key `keys/payer.json`.
-// 2. The page (`site/`, served by bridge.mjs) with ?chain=1&signer=throwaway: the tab makes its
+// 1. `pqtlsn-sol local up --no-seat` on --rpc-port, its profile and keys in --dir/home
+//    (PQTLSN_SOL_HOME): a validator with the programs and a payer with SOL and DREGG, the requester.
+// 2. The prover's key (`pqtlsn notary key --new`, where `pqtlsn-sol` keeps it) and a relay that
+//    lists it (`pqtlsn relay`, WebTransport and wss); a pairing written where `ask` reads it, so the
+//    tab's fragment is known before `ask` starts.
+// 3. The page (`site/`, served by bridge.mjs) with ?chain=1&signer=throwaway: the tab makes its
 //    keys, a throwaway Ed25519 key airdrops itself SOL and creates the tab's seat account.
-// 3. The requester creates a self-proving request naming that seat (`pqtlsn-sol create-request --self`).
-// 4. The native prover listens over WebTransport (`pqtlsn notarize-2pc --notary-direct ... --sol-*`);
-//    the tab dials it, admits the request (it names the tab's seat), reads the chain from the
-//    validator itself, waits for the commitment, and sends its Release signed by the throwaway key.
-// 5. Anyone opens and settles; the buffer and request close; the tab closes its seat. The receipt
-//    is verified pinned to the tab's ML-DSA-87 key.
+// 4. The tab's seat goes into the profile, reached through the relay; `pqtlsn-sol ask --keep`
+//    creates the request naming it, and once it waits at the relay the tab is given the fragment and
+//    serves: it admits the request (it names the tab's seat), reads the chain from the validator
+//    itself, waits for the commitment, and sends its Release signed by the throwaway key.
+// 5. `ask` opens and settles; the receipt is verified against the request account and pinned to the
+//    tab's ML-DSA-87 key; the request closes; the tab closes its seat.
 //
 // Every process started here has a PID file in --dir and is stopped by it.
 import { spawn, execFileSync } from "node:child_process";
@@ -60,6 +60,7 @@ import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { homedir } from "node:os";
 import { freshKeypair, injectWallet, confirmSummaries } from "./node-key.mjs";
+import { relayArgs, pairing, relaySeat } from "./local-relay.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const argv = process.argv.slice(2);
@@ -81,8 +82,6 @@ const agave = opt("--agave", join(homedir(), "tools/agave-4.5/solana-release/bin
 const bin = opt("--bin", null);
 const P = bin ? join(bin, "pqtlsn") : join(here, "..", "target", "release", "pqtlsn");
 const S = bin ? join(bin, "pqtlsn-sol") : join(here, "..", "sol", "target", "release", "pqtlsn-sol");
-const SO = bin ? join(bin, "pqtlsn_sol_program.so") : join(here, "..", "sol", "target", "deploy", "pqtlsn_sol_program.so");
-const LA = bin ? join(bin, "local_accounts") : join(here, "..", "sol", "target", "release", "examples", "local_accounts");
 const engine = opt("--engine", "asymmetric");
 const check = opt("--check", "off");
 const row = browserRows.filter(drives).find((p) => p.check === check);
@@ -92,25 +91,21 @@ if (!row.engines.includes(engine)) {
 }
 const transport = opt("--transport", "webtransport");
 if (!["webtransport", "wss"].includes(transport)) throw new Error("--transport webtransport|wss");
-// Over wss the prover is `pqtlsn prove`, in the plain browser.
-const viaProve = transport === "wss";
-if (viaProve && (argv.includes("--other-seat") || (opt("--wallet", null) || "").startsWith("phantom:"))) {
-  throw new Error("--transport wss runs `pqtlsn prove` in the plain browser, without --other-seat");
-}
 // Only a run needs the browser (--list and a refused run do not).
 const { chromium } = await import(join(homedir(), "tools/playwright/node_modules/playwright/index.mjs"));
 const url = opt("--url", "https://api.kraken.com/0/public/Time");
 const pointer = opt("--pointer", "/result/unixtime");
-const group = opt("--group", "hybrid");
 const host = new URL(url).hostname;
 const otherSeat = argv.includes("--other-seat");
 const CHECK_FLAG = { tags: "tags", "tags+close": "tags-close" };
 const testWallet = opt("--wallet", null) === "test";
 const phantomExt = (opt("--wallet", "") || "").startsWith("phantom:") ? opt("--wallet", "").slice("phantom:".length) : null;
 
-const RPC_PORT = +opt("--rpc-port", "28899"), RPC = `http://127.0.0.1:${RPC_PORT}`, HTTP = 47971, DIRECT = 47961, WSS = 47962;
-const env = { ...process.env, PATH: `${agave}:${process.env.PATH}` };
-await mkdir(join(dir, "keys"), { recursive: true });
+const RPC_PORT = +opt("--rpc-port", "28899"), HTTP = 47971, RELAY_WT = 47961, RELAY_WSS = 47962, RELAY_PROVERS = 47972, OTHER = 47963;
+const home = join(dir, "home");
+const env = { ...process.env, PATH: `${agave}:${process.env.PATH}`, PQTLSN_SOL_HOME: home };
+delete env.PQTLSN_SOL_PROFILE;
+delete env.PQTLSN_SOL_PROFILES;
 await mkdir(join(dir, "logs"), { recursive: true });
 
 const steps = [];
@@ -150,30 +145,32 @@ const waitFor = async (f, ms, what) => {
   }
   throw new Error(`timed out: ${what}`);
 };
-const field = (out, key) => { const m = new RegExp(`^${key} (\\S+)`, "m").exec(out); if (!m) throw new Error(`no ${key} in:\n${out}`); return m[1]; };
+const json = (out) => JSON.parse(out.slice(out.indexOf("{")));
+const profiles = join(home, "profiles.toml");
 
-const result = { engine, url, steps, txs: null };
+const result = { engine, url, transport, steps };
 let browser = null;
 try {
-  // 1. validator, program, mint, requester key.
-  sh("keygen-payer", "solana-keygen", ["new", "--no-bip39-passphrase", "-so", "keys/payer.json"]);
-  sh("keygen-program", "solana-keygen", ["new", "--no-bip39-passphrase", "-so", "program.json"]);
-  const PAYER = sh("pubkey", "solana-keygen", ["pubkey", "keys/payer.json"]).trim();
-  const PROG = sh("pubkey", "solana-keygen", ["pubkey", "program.json"]).trim();
-  const flags = sh("local-accounts", LA, ["--out", "accounts", "--owner", PAYER]);
-  const TOK = /(\S+)\s+\S*token\.json/.exec(flags)?.[1] || flags.split("\n").find((l) => l.includes("token.json")).trim().split(/\s+/)[1];
-  const MINT = flags.split("\n").find((l) => l.includes("mint.json")).trim().split(/\s+/)[1];
-  const validator = await bg("validator", "solana-test-validator", [
-    "--ledger", "ledger", "--reset", "--quiet", "--rpc-port", String(RPC_PORT), "--faucet-port", "29900",
-    "--gossip-port", "28001", "--dynamic-port-range", "28100-28300",
-    "--bpf-program", PROG, SO, ...flags.trim().split(/\s+/),
-  ]);
-  await waitFor(() => { try { execFileSync("solana", ["-u", RPC, "cluster-version"], { env, stdio: "ignore" }); return true; } catch { return false; } }, 90000, "validator");
-  sh("airdrop-payer", "solana", ["-u", RPC, "airdrop", "10", "keys/payer.json"]);
-  Object.assign(result, { program: PROG, payer: PAYER, mint: MINT, requester_token: TOK });
+  // 1. validator, programs, the requester (the profile's payer).
+  const up = json(sh("local-up", S, ["--json", "local", "up", "--no-seat", "--rpc-port", String(RPC_PORT), "--validator", join(agave, "solana-test-validator"), ...(bin ? ["--programs", bin] : [])]));
+  procs.push({ name: "local", local: true });
+  const PROG = up.programs.base, RPC = up.rpc;
+  Object.assign(result, { program: PROG, payer: up.payer, requester_token: up.token });
 
-  // 2. the page; the tab creates its seat with a throwaway key.
-  const bridge = await bg("bridge", "node", [join(here, "bridge.mjs"), "--http", String(HTTP), "--prover-port", "47972", "--result-file", join(dir, "page-results.jsonl")]);
+  // 2. the prover's key, a relay that lists it, and the tab's pairing.
+  const keyFile = join(home, "local", "prover.seed");
+  const prover = json(sh("prover-key", P, ["--json", "notary", "key", "--seed-file", keyFile, "--new"]));
+  await writeFile(join(dir, "provers.list"), `${prover.pin}\n`);
+  sh("relay-cert", "openssl", ["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", "relay-key.pem", "-out", "relay-cert.pem",
+    "-days", "2", "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1"]);
+  await bg("relay", P, relayArgs({ wt: RELAY_WT, wss: RELAY_WSS, provers: RELAY_PROVERS, http: HTTP, cert: "relay-cert.pem", key: "relay-key.pem",
+    registration: "relay.hex", secret: "relay.secret", proversList: "provers.list" }));
+  const relayReg = await waitFor(async () => (await readFile(join(dir, "relay.hex"), "utf8").catch(() => "")).trim(), 30000, "the relay's registration");
+  const seatName = otherSeat ? "other" : "tab";
+  const { fragment, fragmentFile } = await pairing(home, "local", seatName, relayReg);
+
+  // 3. the page; the tab creates its seat with a throwaway key.
+  await bg("bridge", "node", [join(here, "bridge.mjs"), "--http", String(HTTP), "--result-file", join(dir, "page-results.jsonl")]);
   await new Promise((r) => setTimeout(r, 500));
   let page, phantom = null;
   if (phantomExt) {
@@ -186,11 +183,8 @@ try {
   } else {
     const args = [];
     if (transport === "wss") {
-      // The prover's wss certificate: self-signed for 127.0.0.1, P-256, its key PKCS#8.
-      sh("wss-cert", "openssl", ["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", "wss-key.pem", "-out", "wss-cert.pem",
-        "-days", "2", "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1"]);
       const { X509Certificate, createHash } = await import("node:crypto");
-      const spki = new X509Certificate(await readFile(join(dir, "wss-cert.pem"))).publicKey.export({ type: "spki", format: "der" });
+      const spki = new X509Certificate(await readFile(join(dir, "relay-cert.pem"))).publicKey.export({ type: "spki", format: "der" });
       args.push(`--ignore-certificate-errors-spki-list=${createHash("sha256").update(spki).digest("base64")}`);
     }
     browser = await chromium.launch({ headless: true, args });
@@ -201,7 +195,7 @@ try {
   await confirmSummaries(page);
   page.on("console", (m) => process.stderr.write(`[page] ${m.text()}\n`));
   page.on("pageerror", (e) => process.stderr.write(`[page error] ${e}\n`));
-  const pageUrl = `http://127.0.0.1:${HTTP}/sol/?chain=1${testWallet || phantomExt ? "" : "&signer=throwaway"}&report=1&rpc=127.0.0.1:${RPC_PORT}&engine=${engine}&server=${host}${transport === "wss" ? `&wss=${WSS}` : ""}&transport=${transport}`;
+  const pageUrl = `http://127.0.0.1:${HTTP}/sol/?chain=1${testWallet || phantomExt ? "" : "&signer=throwaway"}&report=1&rpc=127.0.0.1:${RPC_PORT}&engine=${engine}&server=${host}${transport === "wss" ? `&wss=${RELAY_WSS}` : ""}&transport=${transport}`;
   await page.goto(pageUrl);
   await page.waitForFunction(() => window.seatChain && window.seatChain.ready, null, { timeout: 120000 });
   // On a local cluster the page takes no endpoint or program id from the address: typed here, and
@@ -224,110 +218,71 @@ try {
   });
   Object.assign(result, seat);
   log(`tab seat ${seat.seat} owned by ${seat.owner}`);
-  // The seat owner's DREGG account, where settle pays the seat fee.
-  sh("seat-owner-ata", "spl-token", ["-u", RPC, "--program-2022", "create-account", MINT, "--owner", seat.owner, "--fee-payer", "keys/payer.json"]);
-  const STOK = /Associated token address: (\S+)/.exec(sh("seat-owner-ata-address", "spl-token", ["-u", RPC, "--program-2022", "address", "--token", MINT, "--owner", seat.owner, "--verbose"]))[1];
 
-  // 3. the request names the tab's seat (or, refuting, a seat of the requester's own).
+  // 4. the request names the tab's seat (or, refuting, a seat of the requester's own: its keys are
+  // nobody's this run reaches, and the relay carries the session to the tab).
   let named = seat.seat;
   if (otherSeat) {
-    sh("other-jorts-seed", "openssl", ["rand", "-hex", "-out", "other-jorts.seed", "32"]);
-    const pk = sh("other-jorts-pk", P, ["notary-key", "--seed-file", "other-jorts.seed", "--jorts"]).trim();
-    named = field(sh("create-other-seat", S, ["create-seat", "--rpc", RPC, "--program", PROG, "--keypair", "keys/payer.json", "--pk", pk,
-      // No process answers for this seat: its link key names nobody's.
-      "--link-key", "00".repeat(32)]), "seat");
+    named = /^seat (\S+) created/m.exec(sh("seat-create-other", S, ["seat", "create", "--name", "other", "--listen", `127.0.0.1:${OTHER}`, "--server", host]))[1];
     result.other_seat = named;
   }
-  result.combination = `${rowName(row)} | ${engine} | browser ${transport}`;
-  let REQ = null, prover;
-  if (viaProve) {
-    // 3+4. `pqtlsn prove` creates the request naming the tab's seat (the row's check with it),
-    // then listens; the tab dials and serves.
-    prover = await bg("prover", P, ["prove", "--rpc", `127.0.0.1:${RPC_PORT}`, "--program", PROG, "--keypair", join(dir, "keys/payer.json"), "--confirmed",
-      "--sol-client", S, "--url", url, "--pointer", pointer, "--type", "number", "--response-is-public",
-      ...(check === "off" ? [] : ["--check", CHECK_FLAG[check]]),
-      "--seat", named, "--token", TOK, "--seat-token", STOK, "--engine", engine, "--group", group,
-      "--seat-direct", `127.0.0.1:${DIRECT}`, "--registration-out", "registration.hex", "--work", "work",
-      "--seat-wss", `127.0.0.1:${WSS}`, "--seat-wss-cert", "wss-cert.pem", "--seat-wss-key", "wss-key.pem", "--seat-wss-origin", `http://127.0.0.1:${HTTP}`]);
-  } else {
-    const spki = /"server_key_spki_sha256": *"([0-9a-f]{64})"/.exec(sh("probe", P, ["probe", `${host}:443`]))[1];
-    sh("template", P, ["template", "--url", url, "--out", "tpl.bin"]);
-    const created = sh("create-request", S, ["create-request", "--rpc", RPC, "--program", PROG, "--keypair", "keys/payer.json", "--token", TOK, "--seat", named,
-      "--name", host, "--spki", spki, "--url", url, "--pointer", pointer, "--type", "number", "--template-file", "tpl.bin", "--self",
-      // The request demands the row's check (`pqtlsn-sol`'s names for the table's values); the
-      // prover and the tab run the check the account demands.
-      ...(check === "off" ? [] : ["--check", CHECK_FLAG[check]])]);
-    REQ = field(created, "request");
-    result.request = REQ;
-    log(`request ${REQ}`);
-
-    // 4. the prover listens; the tab dials and serves.
-    prover = await bg("prover", P, ["notarize-2pc", "--engine", engine, "--group", group, "--suite", "chacha20", "--url", url,
-      "--notary-direct", `127.0.0.1:${DIRECT}`, "--registration-out", "registration.hex", "--notary-direct-wait", "120",
-      "--sol-request", REQ, "--sol-rpc", `127.0.0.1:${RPC_PORT}`, "--sol-confirmed", "--sol-program", PROG, "--sol-session", join(dir, "sess"),
-      "--sol-keypair", join(dir, "keys/payer.json"),
-      "--sol-commit-cmd", `${S} commit --rpc ${RPC} --program ${PROG} --keypair ${join(dir, "keys/payer.json")} --request ${REQ} --session "$PQTLSN_SOL_SESSION"`,
-      "--out", "receipt.pqtlsn"]);
-  }
-  const reg = await waitFor(async () => (await readFile(join(dir, "registration.hex"), "utf8").catch(() => "")).trim(), 60000, "registration");
-  await page.fill("#registration", reg);
+  await relaySeat(profiles, "local", seatName, named, `127.0.0.1:${RELAY_PROVERS}`, join(dir, "relay.hex"));
+  result.combination = `${rowName(row)} | ${engine} | browser over ${transport} through a relay`;
+  const ask = await bg("ask", S, ["--yes", "--json", "ask", url, "--pointer", pointer, "--type", "number", "--seat", seatName, "--engine", engine,
+    ...(check === "off" ? [] : ["--check", CHECK_FLAG[check]]), "--keep"]);
+  // `ask` writes the tab's fragment once it waits at the relay: then the tab serves.
+  const written = await waitFor(async () => (await readFile(fragmentFile, "utf8").catch(() => "")).trim(), 120000, "ask at the relay");
+  if (written !== fragment) throw new Error(`ask wrote the fragment ${written}, not the one its pairing gives (${fragment})`);
+  await page.fill("#registration", `#${fragment}`);
   const t = Date.now();
   const served = tab("serve").then(() => null, (e) => e);
-  // A seat that failed leaves the prover waiting: stop it (by its PID file) rather than wait.
-  const first = await Promise.race([prover.done.then(() => "prover"), served.then((e) => (e ? "seat-failed" : "seat"))]);
-  if (first === "seat-failed" && prover.p.exitCode === null) {
-    const pid = +(await readFile(join(dir, "prover.pid"), "utf8"));
-    if (pid === prover.p.pid) prover.p.kill("SIGTERM");
-  }
-  const proverExit = await prover.done;
+  const askExit = await ask.done;
   const seatError = await served;
   result.session_wall_ms = Date.now() - t;
-  result.prover_exit = proverExit;
+  result.ask_exit = askExit;
   const tabState = await page.evaluate(() => ({ report: window.seatChain.report, releases: [...window.seatChain.releases.values()], txs: window.seatChain.txs, events: window.seatEvents }));
   Object.assign(result, { seat_report: tabState.report, releases: tabState.releases, txs: tabState.txs, events: tabState.events });
+  const asked = json((await ask.printed) || "{}");
+  result.asked = asked;
   if (otherSeat) {
-    // Refused at the hello, before any OT: nothing sent beyond the refusal, nothing committed.
+    // Refused at the hello, before any OT: nothing committed.
+    if (askExit === 0) throw new Error(`a request naming another seat was answered: ${JSON.stringify(asked)}`);
+    const req = asked.request || (/request ([1-9A-HJ-NP-Za-km-z]{32,44})/.exec(ask.lines.join("")) || [])[1];
     const r = tabState.report || {};
-    const show = sh("show", S, ["show", "--rpc", RPC, "--program", PROG, "--request", REQ]);
-    result.show = show;
-    result.refused = !!(r.ok === false && /the request's seat does not hold this notary's Jorts key and owner/.test(r.error || "") && proverExit !== 0 && /: CLAIMED/.test(show));
-    if (!result.refused) throw new Error(`the tab served a request naming another seat: ${JSON.stringify(r)}`);
+    result.refused = { tab: r.ok === false ? r.error : null, ask: asked.error || null };
+    if (req) {
+      const shown = json(sh("show", S, ["--json", "show", req]));
+      result.request = req;
+      result.request_state = shown.state;
+      if (!["OPEN", "CLAIMED"].includes(shown.state)) throw new Error(`the refused request is ${shown.state}: something was committed`);
+    }
+    if (r.signed) throw new Error("the tab signed for a request naming another seat");
     result.ok = true;
     throw null;
   }
   if (seatError) throw seatError;
-  if (proverExit !== 0) throw new Error("the prover failed");
+  if (askExit !== 0) throw new Error(`ask failed: ${asked.error || ask.lines.slice(-3).join("")}`);
   // What carried the session, as the tab opened it.
-  result.transport = ((tabState.events || []).find((e) => e.event === "transport-open") || {}).transport;
-  if (result.transport !== transport) throw new Error(`the session ran over ${result.transport}, not ${transport}`);
+  result.transport_opened = ((tabState.events || []).find((e) => e.event === "transport-open") || {}).transport;
+  if (result.transport_opened !== transport) throw new Error(`the session ran over ${result.transport_opened}, not ${transport}`);
 
-  if (viaProve) {
-    // 5. `pqtlsn prove` printed the account's outcome once it was opened, then settled and
-    // closed: an answer, settled.
-    const printed = await prover.printed;
-    const proved = JSON.parse(printed.slice(printed.indexOf("{")));
-    Object.assign(result, { request: proved.request, proved });
-    if (proved.state !== "FULFILLED" || proved.value === undefined) throw new Error(`the request was not answered: ${JSON.stringify(proved)}`);
-    if (proved.settled !== true) throw new Error("pqtlsn prove did not settle the request");
-  } else {
-    // 5. open, settle, close; the tab closes its seat; verify.
-    sh("open", S, ["open", "--rpc", RPC, "--program", PROG, "--keypair", "keys/payer.json", "--request", REQ, "--session", "sess", "--wait-s", "60"]);
-    result.show = sh("show", S, ["show", "--rpc", RPC, "--program", PROG, "--request", REQ]);
-    sh("settle", S, ["settle", "--rpc", RPC, "--program", PROG, "--keypair", "keys/payer.json", "--request", REQ, "--requester-token", TOK, "--prover-token", TOK, "--seat-token", STOK]);
-    sh("close-buffer", S, ["close-buffer", "--rpc", RPC, "--program", PROG, "--keypair", "keys/payer.json", "--request", REQ]);
-    sh("close-request", S, ["close-request", "--rpc", RPC, "--program", PROG, "--keypair", "keys/payer.json", "--request", REQ, "--token", TOK]);
-  }
+  // 5. ask answered and settled, keeping the account; the receipt against it, pinned to the tab's key.
+  result.request = asked.request;
+  if (asked.state !== "FULFILLED" || asked.value === undefined) throw new Error(`the request was not answered: ${JSON.stringify(asked)}`);
+  result.show = sh("show", S, ["show", asked.request]);
+  result.verify = sh("verify", S, ["verify", asked.receipt, "--request", asked.request, "--pin", seat.keys.mldsa87_sha3]);
+  sh("request-close", S, ["request", "close", asked.request]);
   await tab("closeSeat");
-  result.seat_owner_dregg = sh("seat-owner-balance", "spl-token", ["-u", RPC, "--program-2022", "balance", "--address", STOK]).trim();
-  result.verify = sh("verify", P, ["verify", viaProve ? "work/receipt.pqtlsn" : "receipt.pqtlsn", "--pin", seat.keys.mldsa87_sha3]);
   result.wallet_signed = await page.evaluate(() => window.__walletSigned);
   result.ok = true;
 } catch (e) {
   if (e !== null) result.error = String(e && e.stack || e);
 } finally {
   if (browser) await browser.close();
-  // Stop what this script started, by the PIDs in its PID files.
+  // Stop what this script started: its own processes by the PIDs in their PID files, the
+  // validator by `local down` (its PID file).
   for (const h of procs.reverse()) {
+    if (h.local) { try { execFileSync(S, ["local", "down"], { cwd: dir, env, stdio: "ignore" }); } catch {} continue; }
     const pid = +(await readFile(join(dir, `${h.name}.pid`), "utf8"));
     if (pid === h.p.pid && h.p.exitCode === null) { h.p.kill("SIGTERM"); await h.done; }
   }

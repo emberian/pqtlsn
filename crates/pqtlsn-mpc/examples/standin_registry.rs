@@ -7,7 +7,7 @@
 //!
 //! The PKI is made on the first run and kept in `DIR` (`root.der`, `leaf.der`, `leaf.key`), so the
 //! server's key is the same on every run; the leaf key's SPKI SHA-256 is printed (what a sentry
-//! pins) and `root.der` is what the seat (`"roots"`) and the prover (`pqtlsn prove --roots`) trust.
+//! pins) and `root.der` is what the seat (`"roots"`) and the prover (`pqtlsn-sol ask --roots`) trust.
 //!
 //! ```text
 //! cargo run --release -p pqtlsn-mpc --example standin_registry -- DIR [PORT] [NAME] [BIND]

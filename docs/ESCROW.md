@@ -6,7 +6,7 @@ through a seat in a browser tab and through the devnet prover). Not on mainnet.*
 the pqtlsn notary; the notary has no part in anything below.
 
 Two named parties stake DREGG on a value a web server returns. One of them proves the value
-(`pqtlsn prove`, or `pqtlsn notarize-2pc` for a chain-ordered session); the other holds a notary seat
+(`pqtlsn-sol ask`); the other holds a notary seat
 (a daemon, or a browser tab). Neither can fake the answer: a prover cannot forge a response its
 opponent's seat helped open, and a party's own seat never counts for that party. The chain settles
 on what it can attribute, and returns each stake where it cannot.
@@ -15,8 +15,8 @@ The program is `sol/escrow` (crate `pqtlsn-escrow`): its pure rules are `src/lib
 entrypoint `src/program.rs`. It holds no authority over the base program; it reads the base
 program's request accounts through `pqtlsn-sol-wire`. The client is `sol/client/src/escrow.rs`
 (`pqtlsn-sol escrow ...`). The DREGG mint is fixed at build (`SOL_PQTLSN_DREGG_MINT`, as for the base
-program), and so is the one sol-pqtlsn deployment the escrow reads (`PQTLSN_ESCROW_BASE_PROGRAM`, base58;
-an SBF build without it fails). A bet does not name a base program: no party can propose a bet whose
+program), and so is the one sol-pqtlsn deployment the escrow reads (`SOL_PQTLSN_BASE_PROGRAM`, base58,
+`pqtlsn_sol_wire::deployment::BASE_PROGRAM`, shared by every program built on sol-pqtlsn). A bet does not name a base program: no party can propose a bet whose
 seats and requests are accounts of a program it deployed itself, which would write whatever answer it
 liked.
 
@@ -111,29 +111,29 @@ escrow charges nothing on the stakes.
 ## What each party runs and checks
 
 **Party A (proposes, usually proves):**
-1. Its own seat (`pqtlsn-sol create-seat`; it need not serve), a DREGG account, SOL for rent.
+1. Its own seat (`pqtlsn-sol seat create`; it need not serve), a DREGG account, SOL for rent.
 2. Agrees with B, off-chain, on the question, the neutral seats, the stakes and the times. Reads the
-   server's key with `pqtlsn probe <host>:443` and the template with `pqtlsn template --url`.
+   server's key with `pqtlsn probe <host>` and the template with `pqtlsn template <URL>`.
 3. `pqtlsn-sol escrow propose ...`. The bet's rent (0.0037698 SOL for 1,336 bytes plus the vault's
    0.00075448 SOL at mainnet's rent of 2026-12-09 and 2026-12-10) comes back to A at `Close`.
-4. After `not_before`: `pqtlsn-sol escrow request --seat <B's seat>` (a self-proving request asking
-   exactly the bet's question), proves it (`pqtlsn notarize-2pc --sol-request ...` with B's seat
-   serving), opens it (`pqtlsn-sol open`), and submits it (`pqtlsn-sol escrow submit`) within
+4. After `not_before`: `pqtlsn-sol escrow ask --seat <B's seat> <bet>` asks exactly the bet's question
+   as its own prover with B's seat serving, and submits the answer (`escrow submit --request` submits one
+   answered elsewhere) within
    `max_skew_s` of the server's `Date`. If B's seat does not serve, the same with a neutral seat.
    When B's seat is a browser tab and A's prover has no public address (a laptop behind a home router), A
-   reaches the tab through a relay that both dial (`pqtlsn prove --seat-relay`, or `notarize-2pc
-   --notary-relay`) and hands B's tab the page fragment it prints (docs/RUNNING_A_PROVER.md, "The relay"). The
+   reaches the tab through a relay that both dial (B's seat entry in A's profile names the relay and its
+   registration) and hands B's tab the page fragment written beside the profile (docs/RUNNING_A_PROVER.md, "The relay"). The
    relay carries the sealed session unread, and A's prover runs only with the link key B's seat account names,
    so the relay cannot answer as B's seat.
 5. After the window: `pqtlsn-sol escrow settle` (or anyone does).
 
 **Party B (accepts, holds a seat):**
-1. Its own seat, run by B from an origin B controls: `pqtlsn notary-daemon`, or the seat page in a
+1. Its own seat, run by B from an origin B controls: `pqtlsn-sol seat run`, or the seat page in a
    tab B loaded from a copy of the page B checked (docs/PAGE.md). Its owner key is B's key.
-2. `pqtlsn-sol escrow show --bet ...` and reads every term: the question (is it the value agreed, at
+2. `pqtlsn-sol escrow show <bet>` and reads every term: the question (is it the value agreed, at
    the server agreed, under the key `pqtlsn probe` shows?), the rule and strike, its own seat's
    address, the neutral seats (are they seats B trusts, run by someone who is neither party?), `q`,
-   the stakes and the times. Then `pqtlsn-sol escrow accept --terms-hash <the hash it read>`.
+   the stakes and the times. Then `pqtlsn-sol escrow accept <bet> --terms-hash <the hash it read>`.
 3. Keeps its seat serving through the window, and answers any request that names it: its seat
    refusing to serve is its right, but then the neutral seats decide.
 4. If the value turns out against B, `pqtlsn-sol escrow concede` ends the bet at once.
@@ -179,7 +179,7 @@ escrow charges nothing on the stakes.
 - `cd sol && cargo test -p pqtlsn-escrow --lib`: the decimal reading, every rule, every row of the
   table, the terms hash, the window, and every evidence check against request bytes.
 - `cd sol && cargo test -p pqtlsn-sol-client --test escrow` (after `cargo-build-sbf --arch v3` in
-  `sol/program`, and in `sol/escrow` with `PQTLSN_ESCROW_BASE_PROGRAM=BcGQUH7bqpdZuDGgUuDFgSAmKw2bjynjj4e29g34JJdz
+  `sol/program`, and in `sol/escrow` with `SOL_PQTLSN_BASE_PROGRAM=BcGQUH7bqpdZuDGgUuDFgSAmKw2bjynjj4e29g34JJdz
   --sbf-out-dir ../target/deploy/litesvm`, the id the tests load the base program at): LiteSVM, both
   programs. Another program's copies of the real seats and its own FULFILLED request are refused
   (`a_bet_reads_only_the_base_program_it_was_built_for`), as is a query no request can carry. Every row of the table with payments; a

@@ -150,11 +150,10 @@ What the sentry does:
 - **User-Agent.** The template's `User-Agent: pqtlsn/0.1` names the application and nothing else. A deployment
   that wants to give crates.io a contact needs a request builder that takes its own User-Agent; that header
   then becomes part of every reading's template.
-- **One request per reading.** `pqtlsn-registry-sentry keep` sends exactly one API request per reading. It runs
-  `pqtlsn prove --group hybrid`, because with `--group auto` the prover would first probe the server with plain
-  `GET /` handshakes.
-- **Pacing.** It waits `--gap-s` (default 5 s, never less than 1) between sessions, and a session takes seconds
-  anyway.
+- **One request per reading.** `pqtlsn-sol sentry keep` sends one API request per reading. A reading pins the
+  sentry's own server key, so nothing probes the server for it.
+- **Pacing.** At least 1 s between one reading's end and the next one's start, and a session takes seconds anyway;
+  `--every-s` is the time between the starts of two rounds over the list (default an hour).
 
 Measured at crates.io, 2026-12-10:
 - The application answers every request: `X-Cache: MISS`, no `Cache-Control`.
@@ -165,31 +164,19 @@ Measured at crates.io, 2026-12-10:
 
 ## Run it
 
-Follow [`BUILDING.md`](BUILDING.md) steps 1 to 4 (toolchains, build, validator, a seat whose daemon lists
-`"servers": ["crates.io"]`, `"roots": "mozilla"`). Add the sentry to the build and to the validator:
+Follow [`BUILDING.md`](BUILDING.md) steps 1 to 3 (toolchains, build, `pqtlsn-sol local up`): `local up` deploys the
+sentry beside the base program, and its seat `mine` serves `crates.io` (`--server`, default api.kraken.com,
+api.npmjs.org and crates.io) under the Mozilla roots.
 
 ```sh
-(cd sol && cargo build --release -p pqtlsn-sol-client --bins)       # also builds pqtlsn-registry-sentry
-(cd sol/sentry && cargo-build-sbf --arch v3 -- --ignore-rust-version)
-solana-keygen new --no-bip39-passphrase -so sentry-program.json; SP=$(solana-keygen pubkey sentry-program.json)
-# add to the solana-test-validator line of step 3:
-#   --upgradeable-program "$SP" "$R/sol/target/deploy/pqtlsn_registry_sentry.so" "$PAYER"
-RS=$R/sol/target/release/pqtlsn-registry-sentry
-
 # The sentry: crates.io under the key it presents now, your seat. Then the versions to watch.
-$RS init --rpc $RPC --program $PROG --sentry-program $SP --keypair payer.json --name crates.io \
-  --spki 3a5b815e6fb9e56becc5a41c6fd3820c92dc9f1667e5cc07d9847f60c2871030 --seat $SEAT
+pqtlsn-sol sentry init --spki 3a5b815e6fb9e56becc5a41c6fd3820c92dc9f1667e5cc07d9847f60c2871030 --seat mine
 printf 'serde 1.0.215\nanyhow 1.0.93\nlog 0.4.10\n' > watch.list
-for c in serde:1.0.215 anyhow:1.0.93 log:0.4.10; do
-  $RS track --rpc $RPC --sentry-program $SP --keypair payer.json --crate ${c%%:*} --version ${c#*:}
-done
+for c in serde:1.0.215 anyhow:1.0.93 log:0.4.10; do pqtlsn-sol sentry track ${c%%:*} ${c#*:}; done
 
-# The keeper: per line, create a request, run `pqtlsn prove` with the seat, Record, settle, close.
-# One JSON line per reading.
-$RS keep --rpc $RPC --program $PROG --sentry-program $SP --keypair payer.json --list watch.list \
-  --seat $SEAT --seat-tcp 127.0.0.1:47910 --token $TOK --pqtlsn $P --sol-client $S --work sentry-work
-$RS show --rpc $RPC --sentry-program $SP --keypair payer.json --crate log --version 0.4.10
-#   "yanked": true, "alarm": "none", "first": {"checksum": "1b9ad466...", "created_ns": ..., "seat": ...}
+# The keeper: per line, create a request, run the session with the seat, Record, settle, close.
+pqtlsn-sol sentry keep --list watch.list --seat mine --rounds 1
+pqtlsn-sol sentry show log 0.4.10      # yanked, no alarm, the first reading's checksum, date and seat
 ```
 
 Make sure the key is still current before `init` with
@@ -198,15 +185,19 @@ Make sure the key is still current before `init` with
 ### The alarm paths, against a stand-in
 
 The real crates.io will not contradict itself on request. For the alarm paths, use a local stand-in instead:
-- the stand-in is `cargo run --release -p pqtlsn-mpc --example standin_registry -- DIR 8443 localhost`, a
-  TLS 1.3 server whose certificate chains to a root of its own;
+- the stand-in is `cargo run --release -p pqtlsn-mpc --example standin_registry -- DIR 443 registry.test 0.0.0.0`, a
+  TLS 1.3 server whose certificate chains to a root of its own. A reading's URL is
+  `https://<the sentry's name>/api/v1/crates/<crate>/<version>`, so the stand-in answers as that name on port 443
+  (an `/etc/hosts` line sends `registry.test` to it);
 - it answers every connection with `200`, the current `Date` and the JSON in `DIR/body.json`, read when the
   connection arrives;
-- a second sentry names `localhost` and the stand-in's key;
-- a second seat lists `"servers": ["localhost"]` and `"roots": ["DIR/root.der"]`;
-- the prover trusts that root with `pqtlsn prove --roots DIR/root.der`. Only the prover's own check changes:
-  the seat verifies the server under its own roots;
-- `pqtlsn-registry-sentry request` takes `--base https://localhost:8443`.
+- a second sentry, under another admin key, names it: `pqtlsn-sol --keypair standin-admin.json sentry init --name
+  registry.test --spki <the stand-in's key>`;
+- a second seat serves `registry.test` under that root (its `serve` table: `servers = ["registry.test"]`, `roots =
+  ["DIR/root.der"]`);
+- the prover trusts that root through the profile's `server_roots = ["DIR/root.der"]`. Only the prover's own
+  check changes: the seat verifies the server under its own roots;
+- `pqtlsn-sol sentry request <crate> <version> --admin <the stand-in admin> --seat <that seat>` makes a reading.
 
 Rewriting `body.json` between two readings gives:
 
@@ -232,7 +223,7 @@ Forgeries, each refused by the check named:
 
 Measured 2026-12-10 on a Mac, against a local `solana-test-validator` 4.5.0-rc.1. One reading each of serde
 1.0.215, anyhow 1.0.93 and log 0.4.10 from crates.io:
-- the session ran two-party with a `notary-daemon` seat in its own process, under the authenticated engine,
+- the session ran two-party with a seat daemon in its own process, under the authenticated engine,
   with X25519MLKEM768 and ChaCha20;
 - the response was 5 TLS records of 2,908 to 3,477 bytes: two tickets, the response and `close_notify`.
 

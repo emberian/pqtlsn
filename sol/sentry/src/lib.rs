@@ -16,12 +16,15 @@
 //! An alarm says one of the two readings is false or the registry's record of the version changed,
 //! never which, so no money moves on it. A yank is recorded as an event (it can be undone).
 //!
+//! Readings are requests of one base program, fixed at build
+//! ([`pqtlsn_sol_wire::deployment::BASE_PROGRAM`]).
+//!
 //! Instructions (`tag u8` first):
-//! * 0 `Init {sol_program (32), source u8, name_len u8, name, max_age_s u32, n_keys u8,
+//! * 0 `Init {source u8, name_len u8, name, max_age_s u32, n_keys u8,
 //!   n_keys x spki_sha256 (32), n_seats u8, n_seats x seat (32)}` `[creator s w, sentry w, system]`:
 //!   the sentry `["sentry", creator]`, the creator its admin, `name` the server;
 //! * 1 `SetTerms {max_age_s u32, n_keys u8, keys, n_seats u8, seats}` `[admin s, sentry w]`: the
-//!   program, the source and the server name never change;
+//!   source and the server name never change;
 //! * 2 `Track {crate_len u8, crate, version_len u8, version}` `[payer s w, sentry, artifact w,
 //!   system]`, anyone: the artifact `["artifact", sentry, Keccak(crate 0 version)]`;
 //! * 3 `Record {}` `[caller s, sentry, artifact w, request]` and optionally `[payer s w,
@@ -41,20 +44,19 @@ use pqtlsn_wire::Keccak;
 pub mod layout {
     /// The sentry: what it reads and whom it trusts.
     pub mod sentry {
-        pub const MAGIC: [u8; 8] = *b"PQRSNTR1";
-        pub const SOL_PROGRAM: usize = 8; // 32
-        pub const ADMIN: usize = 40; // 32
+        pub const MAGIC: [u8; 8] = *b"PQRSNTR2";
+        pub const ADMIN: usize = 8; // 32
         /// A reading's `Date` at most this many seconds before the chain clock at `Record`.
-        pub const MAX_AGE: usize = 72; // u32
+        pub const MAX_AGE: usize = 40; // u32
         /// [`crate::SOURCE_CRATES_IO`].
-        pub const SOURCE: usize = 76; // u8
-        pub const BUMP: usize = 77; // u8
-        pub const N_KEYS: usize = 78; // u8
-        pub const N_SEATS: usize = 79; // u8
-        pub const NAME_LEN: usize = 80; // u8
+        pub const SOURCE: usize = 44; // u8
+        pub const BUMP: usize = 45; // u8
+        pub const N_KEYS: usize = 46; // u8
+        pub const N_SEATS: usize = 47; // u8
+        pub const NAME_LEN: usize = 48; // u8
         /// `pqtlsn_wire::digest::server_id(name, key)` of each pinned key, computed at `Init`
         /// and `SetTerms`.
-        pub const SERVER_IDS: usize = 88; // MAX_KEYS x 32
+        pub const SERVER_IDS: usize = 56; // MAX_KEYS x 32
         /// The pinned keys themselves (SHA-256 of the SubjectPublicKeyInfo), for readers.
         pub const SPKIS: usize = SERVER_IDS + 32 * MAX_KEYS;
         pub const SEATS: usize = SPKIS + 32 * MAX_KEYS; // MAX_SEATS x 32

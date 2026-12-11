@@ -1,13 +1,14 @@
 #!/bin/bash
 # The reproducible build of the seat's boot image: a UKI (systemd-stub + kernel + initrd + cmdline) whose
-# initrd holds a static `pqtlsn` and the seat's configuration. The same bytes from the same tree on
+# initrd holds a static `pqtlsn-sol` and the seat's profiles file. The same bytes from the same tree on
 # any x86_64 Linux machine with python3, curl, ar, tar and xz. See README.md.
 #
-#   SEAT_DEPLOYMENT=<name> seat/image/build.sh   -> seat/image/target/out/<name>/{pqtlsn,initrd.cpio,seat.efi,SHA256SUMS,measure.*,inputs.txt}
+#   SEAT_DEPLOYMENT=<name> seat/image/build.sh   -> seat/image/target/out/<name>/{pqtlsn-sol,initrd.cpio,seat.efi,SHA256SUMS,measure.*,inputs.txt}
 #
-# <name> is a directory of deployments/: the seat's configuration (seat.json: the cluster, the
-# program, the RPC provider) and the roots its RPC provider's certificate must chain to
-# (rpc-roots/*.der). Both go into the measured initrd, so each deployment is its own image.
+# <name> is a directory of deployments/: the seat's profiles file (profiles.toml: the cluster, the
+# program, the RPC provider, and the seat entry `attested` the image boots) and the roots its RPC
+# provider's certificate must chain to (rpc-roots/*.der). Both go into the measured initrd
+# (/etc/pqtlsn-sol/), so each deployment is its own image.
 #
 # A published image is a COMMIT's: the release build (the default) exports ${SEAT_COMMIT:-HEAD} with
 # `git archive` and builds that export and nothing else: the Rust source, and this directory's
@@ -18,9 +19,9 @@
 # for trying a change before it is committed. Its inputs.txt names no commit and it is never
 # published (RELEASES.json takes commits only).
 #
-# SEAT_VARIANT=test (with SEAT_TEST_CONFIG=<the seat's JSON> and SEAT_TEST_ROOTFS=<a directory laid
+# SEAT_VARIANT=test (with SEAT_TEST_CONFIG=<the run's profiles.toml> and SEAT_TEST_ROOTFS=<a directory laid
 # over rootfs/>) builds the TEST image of the local end-to-end run (seat/image/e2e) into
-# target/out-test, from the working tree: `pqtlsn` with the cargo feature `test-quote-device`
+# target/out-test, from the working tree: `pqtlsn-sol` with the cargo feature `test-quote-device`
 # (quotes signed by a throwaway test PKI, accepted only by a program built with
 # `attest-test-root`), QEMU's fw_cfg module, and the run's own configuration and pinned RPC roots.
 # The published image is never that: a release build refuses a binary that holds the test quote
@@ -29,7 +30,7 @@
 # What makes it reproducible: every outside input is pinned by SHA-256 (pins.txt): the kernel, busybox,
 # systemd-stub and ukify are Debian packages from a fixed snapshot; the C compiler, binutils and musl are
 # one Bootlin toolchain; Rust is one release, installed into this build's own RUSTUP_HOME; crates are
-# the workspace's Cargo.lock (--locked). Every absolute path rustc or gcc could embed (this checkout,
+# the sol workspace's Cargo.lock (sol/Cargo.lock, --locked). Every absolute path rustc or gcc could embed (this checkout,
 # the cargo home, the target directory, the toolchains) is remapped to a fixed name. The release
 # profile is one codegen unit without debug information, stripped. The initrd is an uncompressed newc
 # cpio in path order with fixed owners, modes and times (mkcpio.py).
@@ -86,7 +87,7 @@ case "$VARIANT" in
   release | dev)
     dep="${SEAT_DEPLOYMENT:?name the deployment: SEAT_DEPLOYMENT=<a directory of seat/image/deployments>}"
     case "$dep" in *[!a-z0-9-]* | "") echo "SEAT_DEPLOYMENT: lowercase letters, digits and -" >&2; exit 2 ;; esac
-    [ -f "$img/deployments/$dep/seat.json" ] || { echo "no deployment $dep: $img/deployments/$dep/seat.json" >&2; exit 2; }
+    [ -f "$img/deployments/$dep/profiles.toml" ] || { echo "no deployment $dep: $img/deployments/$dep/profiles.toml" >&2; exit 2; }
     if [ "$VARIANT" = release ]; then out="$work/out/$dep"; else out="$work/out-dev/$dep"; fi
     mkdir -p "$out" ;;
   test)
@@ -163,7 +164,7 @@ fi
 
 # --- The seat binary -----------------------------------------------------------------------------
 cargo_home="$(cd "${CARGO_HOME:-$HOME/.cargo}" && pwd -P)"
-target_dir="${CARGO_TARGET_DIR:-$root/target}"
+target_dir="${CARGO_TARGET_DIR:-$root/sol/target}"
 mkdir -p "$target_dir"
 target_dir="$(cd "$target_dir" && pwd -P)"
 unset RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER CARGO_BUILD_RUSTFLAGS CARGO_ENCODED_RUSTFLAGS CARGO_BUILD_TARGET
@@ -180,23 +181,24 @@ export CC_x86_64_unknown_linux_musl="$ccbin/$CC_TRIPLE-gcc"
 export AR_x86_64_unknown_linux_musl="$ccbin/$CC_TRIPLE-ar"
 export CFLAGS_x86_64_unknown_linux_musl="$cmap"
 export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER="$ccbin/$CC_TRIPLE-gcc"
-log "cargo build pqtlsn ($TARGET)"
-(cd "$root" && "$rust_tc/bin/cargo" build --locked --release -p pqtlsn-cli --bin pqtlsn --target "$TARGET" \
+log "cargo build pqtlsn-sol ($TARGET)"
+(cd "$root" && "$rust_tc/bin/cargo" build --locked --release --manifest-path sol/Cargo.toml -p pqtlsn-sol-client --bin pqtlsn-sol --target "$TARGET" \
   --config 'profile.release.codegen-units=1' --config 'profile.release.debug=0' \
   --config 'profile.release.strip="symbols"' --config 'profile.release.incremental=false' ${FEATURES[@]+"${FEATURES[@]}"})
-cp "$target_dir/$TARGET/release/pqtlsn" "$out/pqtlsn.tmp"
-mv "$out/pqtlsn.tmp" "$out/pqtlsn"
-if "$ccbin/$CC_TRIPLE-readelf" -l "$out/pqtlsn" | grep -q INTERP; then
-  echo "$out/pqtlsn asks for a dynamic loader: not static" >&2
+bin="$out/pqtlsn-sol"
+cp "$target_dir/$TARGET/release/pqtlsn-sol" "$bin.tmp"
+mv "$bin.tmp" "$bin"
+if "$ccbin/$CC_TRIPLE-readelf" -l "$bin" | grep -q INTERP; then
+  echo "$bin asks for a dynamic loader: not static" >&2
   exit 1
 fi
-if grep -aqF "$TEST_DEVICE_MARK" "$out/pqtlsn"; then
+if grep -aqF "$TEST_DEVICE_MARK" "$bin"; then
   if [ "$VARIANT" != test ]; then
-    echo "$out/pqtlsn holds the test quote device (cargo feature test-quote-device): never a published image" >&2
+    echo "$bin holds the test quote device (cargo feature test-quote-device): never a published image" >&2
     exit 1
   fi
 elif [ "$VARIANT" = test ]; then
-  echo "$out/pqtlsn: the test variant lacks the test quote device" >&2
+  echo "$bin: the test variant lacks the test quote device" >&2
   exit 1
 fi
 
@@ -205,30 +207,32 @@ stage="$work/rootfs"
 rm -rf "$stage"
 mkdir -p "$stage"
 cp -R "$img/rootfs/." "$stage/"
+mkdir -p "$stage/etc/pqtlsn-sol"
 if [ "$VARIANT" = test ]; then
   cp -R "$SEAT_TEST_ROOTFS/." "$stage/"
-  cp "$SEAT_TEST_CONFIG" "$stage/etc/pqtlsn-seat.json"
+  cp "$SEAT_TEST_CONFIG" "$stage/etc/pqtlsn-sol/profiles.toml"
 else
-  # The deployment: the seat's configuration, and the roots its RPC provider's certificate chains to.
-  cp "$img/deployments/$dep/seat.json" "$stage/etc/pqtlsn-seat.json"
-  mkdir -p "$stage/etc/pqtlsn/rpc-roots"
+  # The deployment: the seat's profiles file, and the roots its RPC provider's certificate chains to.
+  cp "$img/deployments/$dep/profiles.toml" "$stage/etc/pqtlsn-sol/profiles.toml"
+  mkdir -p "$stage/etc/pqtlsn-sol/rpc-roots"
   for r in "$img/deployments/$dep/rpc-roots"/*.der; do
-    [ -f "$r" ] && cp "$r" "$stage/etc/pqtlsn/rpc-roots/"
+    [ -f "$r" ] && cp "$r" "$stage/etc/pqtlsn-sol/rpc-roots/"
   done
 fi
-# The daemon that goes into the image reads the image's own configuration (and the files it
-# names, under the staged root) and accepts it, or there is no image: one whose daemon stops at
-# its configuration powers off at boot (review A2). The line it prints (the program, the genesis,
-# the RPC hosts, the pinned roots' hashes) goes into inputs.txt.
-image_config="$("$out/pqtlsn" notary-daemon --config "$stage/etc/pqtlsn-seat.json" --check-image "$stage")" || {
-  echo "the image's daemon refuses the image's configuration: no image" >&2
+# The seat that goes into the image reads the image's own profiles file (and the files it names,
+# under the staged root) as its boot will, and accepts it, or there is no image: one whose seat
+# stops at its configuration powers off at boot (review A2). The line it prints (the program, the
+# genesis, the RPC hosts, the pinned roots' hashes) goes into inputs.txt.
+image_config="$(env -u PQTLSN_SOL_PROFILE -u PQTLSN_SOL_PROFILES -u PQTLSN_SOL_HOME \
+  "$bin" --profiles "$stage/etc/pqtlsn-sol/profiles.toml" seat run attested --check-image "$stage")" || {
+  echo "the image's seat refuses the image's profiles file: no image" >&2
   exit 1
 }
 mkdir -p "$stage/bin" "$stage/usr/bin" "$stage/proc" "$stage/sys" "$stage/dev" "$stage/run" "$stage/tmp" \
   "$stage/var/lib/pqtlsn-seat" "$stage/lib/modules/$KVER"
 cp "$busybox_d/usr/bin/busybox" "$stage/bin/busybox"
 ln -s busybox "$stage/bin/sh"
-cp "$out/pqtlsn" "$stage/usr/bin/pqtlsn"
+cp "$bin" "$stage/usr/bin/pqtlsn-sol"
 python3 - "$kernel_d/usr/lib/modules/$KVER/kernel" "$stage/lib/modules/$KVER" $MODULES <<'EOF'
 # Decompress each module (busybox insmod does not read .ko.xz) and check that whatever a module
 # depends on is loaded before it.
@@ -273,7 +277,7 @@ digest_of() { (cd "$1" && shift && find "$@" -name target -prune -o -type f -pri
   else
     echo "source a working tree, not a commit: never published"
   fi
-  echo "source tree (Cargo.toml Cargo.lock crates) $(digest_of "$root" Cargo.toml Cargo.lock crates)"
+  echo "source tree (crates sol) $(digest_of "$root" crates sol)"
   echo "seat/image recipe $(cd "$img" && digest_of . build.sh cmdline mkcpio.py measure.py pins.txt rootfs deployments)"
   echo "variant $VARIANT"
   [ -n "$dep" ] && echo "deployment $dep"
@@ -286,7 +290,7 @@ digest_of() { (cd "$1" && shift && find "$@" -name target -prune -o -type f -pri
   "$ccbin/$CC_TRIPLE-gcc" --version | head -1 | sed 's/^/cc: /'
   grep -v '^#' "$img/pins.txt" | awk 'NF { print "pin:", $1, $2 }'
 } > "$out/inputs.txt"
-(cd "$out" && sha256sum pqtlsn initrd.cpio vmlinuz seat.efi > SHA256SUMS)
+(cd "$out" && sha256sum pqtlsn-sol initrd.cpio vmlinuz seat.efi > SHA256SUMS)
 python3 "$img/measure.py" "$out/seat.efi" > "$out/measure.txt"
 python3 "$img/measure.py" "$out/seat.efi" --json > "$out/measure.json"
 cat "$out/inputs.txt" "$out/SHA256SUMS" "$out/measure.txt"

@@ -1,0 +1,461 @@
+//! Profiles: one file, `profiles.toml`, read by every `pqtlsn-sol` command, so the RPC, the
+//! programs, the keypair and the commitment are written once per cluster and never on a command
+//! line.
+//!
+//! The file is `$PQTLSN_SOL_HOME/profiles.toml` (default `~/.config/pqtlsn-sol/profiles.toml`), or
+//! the file `--profiles` names. The profile is the one `--profile` names, else `PQTLSN_SOL_PROFILE`,
+//! else the file's `default`. Every table refuses a key it does not know: a mistyped key is an
+//! error, never a silent default.
+//!
+//! ```toml
+//! default = "local"
+//! [local]
+//! cluster    = "local"
+//! rpc        = ["http://127.0.0.1:18899"]
+//! genesis    = "…"              # recorded by init; every command checks it against the endpoints
+//! commitment = "confirmed"      # the one level every command reads AND sends at
+//! keypair    = "~/.config/pqtlsn-sol/local.json"
+//! token      = "auto"           # the keypair's associated DREGG account, created by init
+//! mint = "…"; builder = "…"
+//! programs   = { base = "…", escrow = "…", lockfile = "…", sentry = "…", feeds = "…" }
+//! [local.seats.mine]
+//! account = "…"; tcp = "127.0.0.1:47910"; keys = "~/.config/pqtlsn-sol/local/seat-mine"
+//! [local.seats.mine.serve]      # the notary daemon's own configuration (`pqtlsn_cli::daemon::Config`)
+//! listen = "0.0.0.0:47910"
+//! [local.provers]
+//! mine = "…"
+//! ```
+
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+pub type Res<T> = Result<T, String>;
+
+/// Which cluster a profile speaks to: what `init` checks the endpoints' genesis hash against, and
+/// what decides whether the mainnet acknowledgement is needed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum ClusterName {
+    /// A validator on this machine (`pqtlsn-sol local up`).
+    Local,
+    Devnet,
+    Mainnet,
+}
+
+impl ClusterName {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Devnet => "devnet",
+            Self::Mainnet => "mainnet",
+        }
+    }
+}
+
+/// The commitment a profile reads and sends at: one level, so a command never reads at one level
+/// what it sent at another (the survey's J2: "not a request account" for an account sent at
+/// `confirmed` and read at `finalized`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum Commitment {
+    Confirmed,
+    Finalized,
+}
+
+impl Commitment {
+    #[must_use]
+    pub const fn chain(self) -> pqtlsn_sol_seat::chain::Commitment {
+        match self {
+            Self::Confirmed => pqtlsn_sol_seat::chain::Commitment::Confirmed,
+            Self::Finalized => pqtlsn_sol_seat::chain::Commitment::Finalized,
+        }
+    }
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Confirmed => "confirmed",
+            Self::Finalized => "finalized",
+        }
+    }
+}
+
+/// The programs a profile uses, base58. Only `base` is required; a command of an application
+/// whose program the profile does not name says so.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Programs {
+    pub base: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub escrow: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lockfile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sentry: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feeds: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consumer: Option<String>,
+}
+
+/// One seat in the address book: its account and how a prover reaches it. A seat this machine runs
+/// also has `keys` (the directory of its seeds) and `serve` (the notary daemon's configuration). A
+/// seat in a trust domain (the seat image) has `serve` and `attested` and no `account` or `keys`:
+/// it makes its keys and its account when it boots.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Seat {
+    /// The seat account (base58); absent only for an attested seat's own entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    /// `host:port` of the seat's daemon (TCP).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tcp: Option<String>,
+    /// The relay a browser seat is reached through (`pqtlsn relay`'s prover address).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay: Option<String>,
+    /// The relay's registration: the file `pqtlsn relay --registration-out` wrote (hex), read for
+    /// every session (it turns when the relay's certificates do). Needed with `relay`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_registration: Option<PathBuf>,
+    /// The directory holding this seat's seeds (`link.seed`, `release.seed`, the release key's
+    /// journal beside it): present for a seat this machine runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keys: Option<PathBuf>,
+    /// The least seat fee (DREGG base units) this seat works for.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub min_fee: u64,
+    /// The notary daemon's configuration for `seat run` (the same type `pqtlsn notary serve
+    /// --config` reads).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serve: Option<pqtlsn_cli::daemon::Config>,
+    /// Serve chain-ordered sessions only to these provers: the SHA3-256 (hex) of a prover's
+    /// ML-DSA-87 key (the pin `prover run` prints) to the Solana address (base58) it claims
+    /// requests with. Absent: any prover, for a request its own submitter signs for.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub prover_accounts: BTreeMap<String, String>,
+    /// How long a session waits for its request's commitment, and posts its release (seconds).
+    #[serde(default = "default_chain_timeout_s", skip_serializing_if = "is_default_chain_timeout_s")]
+    pub chain_timeout_s: u64,
+    /// The seat in an Intel TDX trust domain: what the image pins of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attested: Option<Attested>,
+}
+
+impl Default for Seat {
+    fn default() -> Self {
+        Self {
+            account: None,
+            tcp: None,
+            relay: None,
+            relay_registration: None,
+            keys: None,
+            min_fee: 0,
+            serve: None,
+            prover_accounts: BTreeMap::new(),
+            chain_timeout_s: default_chain_timeout_s(),
+            attested: None,
+        }
+    }
+}
+
+const fn default_chain_timeout_s() -> u64 {
+    300
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_default_chain_timeout_s(v: &u64) -> bool {
+    *v == default_chain_timeout_s()
+}
+
+/// A seat in an Intel TDX trust domain (`pqtlsn_sol_client::attested_seat`): at boot it makes its
+/// keys in guest memory, reads the chain itself from the profile's `rpc` under `rpc_roots`, takes
+/// its owner and fee payer from the host, and registers its quote before it serves. Everything here
+/// is in the measured image.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Attested {
+    /// DER root certificates the RPC endpoints' certificates must chain to (files in the image).
+    /// Required: never the general web roots.
+    pub rpc_roots: Vec<PathBuf>,
+    /// Where the host's input is read, the first that has it: `gce-metadata:<attribute>`,
+    /// `fw_cfg:<name>` or `file:<path>`.
+    #[serde(default = "default_host_input")]
+    pub host_input: Vec<String>,
+    /// The release key's journal: a tmpfs (guest memory), for this boot only.
+    #[serde(default = "default_journal_dir")]
+    pub journal_dir: PathBuf,
+    /// Where quotes come from: the platform (`tsm`), or a test platform's (`test`, only in a build
+    /// with the test quote device).
+    #[serde(default)]
+    pub quote_device: QuoteDeviceName,
+    /// The test platform's file of TD registers and knobs (default its fw_cfg file).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_td: Option<PathBuf>,
+    /// The seat key's lifetime in slots from boot.
+    #[serde(default = "default_attested_expiry")]
+    pub expiry_slots: u64,
+}
+
+/// [`Attested::quote_device`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum QuoteDeviceName {
+    #[default]
+    Tsm,
+    Test,
+}
+
+fn default_host_input() -> Vec<String> {
+    vec!["gce-metadata:pqtlsn-host".into(), "fw_cfg:opt/pqtlsn/host".into()]
+}
+
+fn default_journal_dir() -> PathBuf {
+    PathBuf::from("/var/lib/pqtlsn-seat")
+}
+
+const fn default_attested_expiry() -> u64 {
+    6_480_000
+}
+
+fn is_zero(v: &u64) -> bool {
+    *v == 0
+}
+
+/// `prover run`'s own section: which requests it answers and through which seats. Everything about
+/// the chain comes from the profile.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Prover {
+    /// The least prover fee (DREGG base units) it claims for.
+    #[serde(default)]
+    pub min_fee: u64,
+    /// The largest bond (DREGG base units) it posts at a claim.
+    #[serde(default)]
+    pub max_bond: u64,
+    /// Server names it answers for; absent: any the seats serve.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub servers: Option<Vec<String>>,
+    /// Seats (names in `seats`) it proves through; absent: every seat of the profile with a way to
+    /// reach it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub seats: Vec<String>,
+    /// Seconds between looks for open requests (`--every-s` overrides it).
+    #[serde(default = "default_poll_s")]
+    pub poll_s: u64,
+}
+
+impl Default for Prover {
+    fn default() -> Self {
+        Self { min_fee: 0, max_bond: 0, servers: None, seats: Vec::new(), poll_s: default_poll_s() }
+    }
+}
+
+fn default_poll_s() -> u64 {
+    5
+}
+
+/// What `local up` started, for `local down` and for the next `local up`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Local {
+    /// Where `local up` keeps the ledger, the logs and a PID file per process it started
+    /// (`validator.pid`, `seat-<name>.pid`): `local down` stops exactly those processes.
+    pub dir: PathBuf,
+    /// The validator's RPC port.
+    pub rpc_port: u16,
+}
+
+/// One profile.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Profile {
+    pub cluster: ClusterName,
+    /// JSON-RPC endpoints on distinct hosts (`https://…`, or `http://127.0.0.1:port` for a
+    /// validator on this machine); every read must agree across them.
+    pub rpc: Vec<String>,
+    /// The cluster's genesis hash (base58), recorded by `init`.
+    pub genesis: String,
+    pub commitment: Commitment,
+    /// The Solana keypair file (as `solana-keygen` writes it) that signs and pays. Absent only in
+    /// an attested seat's image, whose fee payer the host gives.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keypair: Option<PathBuf>,
+    /// The DREGG token account fees are paid from and to: `"auto"` (the keypair's associated
+    /// account) or an address.
+    #[serde(default = "auto")]
+    pub token: String,
+    /// The DREGG mint and the builders' wallet (base58).
+    pub mint: String,
+    pub builder: String,
+    pub programs: Programs,
+    /// Micro-lamports per compute unit on every transaction.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub priority_fee: u64,
+    /// Root certificates (DER or PEM files) this profile's sessions and server probes check web
+    /// servers under instead of the Mozilla roots: a stand-in server's own CA on a local cluster.
+    /// A seat checks under its own (`serve.roots`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub server_roots: Vec<PathBuf>,
+    /// Written only by `init --cluster mainnet` after it printed the notice.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub acknowledge_mainnet: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub seats: BTreeMap<String, Seat>,
+    /// Prover keys by name (base58), for a request only one prover may claim.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub provers: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prover: Option<Prover>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local: Option<Local>,
+}
+
+fn auto() -> String {
+    "auto".into()
+}
+
+/// The whole file: `default` and every profile by name.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Profiles {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<String>,
+    #[serde(flatten)]
+    pub profiles: BTreeMap<String, Profile>,
+}
+
+/// `$PQTLSN_SOL_HOME`, else `~/.config/pqtlsn-sol`.
+#[must_use]
+pub fn home() -> PathBuf {
+    if let Some(h) = std::env::var_os("PQTLSN_SOL_HOME") {
+        return PathBuf::from(h);
+    }
+    let user = std::env::var_os("HOME").map_or_else(|| PathBuf::from("."), PathBuf::from);
+    user.join(".config").join("pqtlsn-sol")
+}
+
+/// `~/x` and `$PQTLSN_SOL_HOME`-relative paths made absolute.
+#[must_use]
+pub fn expand(p: &Path) -> PathBuf {
+    match p.to_str().and_then(|s| s.strip_prefix("~/")) {
+        Some(rest) => std::env::var_os("HOME").map_or_else(|| p.to_path_buf(), |h| PathBuf::from(h).join(rest)),
+        None => p.to_path_buf(),
+    }
+}
+
+impl Profiles {
+    /// The file at `path`; an absent file is an empty set of profiles.
+    pub fn load(path: &Path) -> Res<Self> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => Self::parse(&text).map_err(|e| format!("{}: {e}", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(format!("{}: {e}", path.display())),
+        }
+    }
+
+    /// The profiles in `text`. Each profile is read on its own, so an error points at the line and
+    /// names the value it is about (read through the flattened map, every error would point at the
+    /// file's first line).
+    pub fn parse(text: &str) -> Res<Self> {
+        use serde::de::IntoDeserializer;
+        let doc = toml::de::DeTable::parse(text).map_err(|e| e.to_string())?;
+        let mut out = Self::default();
+        for (k, v) in doc.into_inner() {
+            let key = k.into_inner().into_owned();
+            if key == "default" {
+                let at = v.span();
+                match v.into_inner() {
+                    toml::de::DeValue::String(s) => out.default = Some(s.into_owned()),
+                    _ => return Err(format!("default (at byte {}): the name of a profile, a string", at.start)),
+                }
+                continue;
+            }
+            let p = Profile::deserialize(v.into_deserializer()).map_err(|mut e| {
+                e.set_input(Some(text));
+                format!("profile \"{key}\": {e}")
+            })?;
+            out.profiles.insert(key, p);
+        }
+        Ok(out)
+    }
+
+    /// Write the file (owner-only), replacing it whole through a temporary file beside it.
+    pub fn save(&self, path: &Path) -> Res<()> {
+        let text = toml::to_string_pretty(self).map_err(|e| format!("{}: {e}", path.display()))?;
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        }
+        let tmp = path.with_extension("toml.tmp");
+        crate::keys::write_private(&tmp, text.as_bytes())?;
+        std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))
+    }
+
+    /// The profile `name` names, else `PQTLSN_SOL_PROFILE`, else the file's default.
+    pub fn select(&self, name: Option<&str>, file: &Path) -> Res<(String, &Profile)> {
+        let env = std::env::var("PQTLSN_SOL_PROFILE").ok();
+        let chosen =
+            name.map(str::to_string).or(env).or_else(|| self.default.clone()).ok_or_else(|| {
+                format!("no profile chosen and {} names no default: run `pqtlsn-sol init` (or `pqtlsn-sol local up`)", file.display())
+            })?;
+        let p = self.profiles.get(&chosen).ok_or_else(|| {
+            let known: Vec<&str> = self.profiles.keys().map(String::as_str).collect();
+            format!("profile \"{chosen}\" is not in {} (it has: {})", file.display(), if known.is_empty() { "none".into() } else { known.join(", ") })
+        })?;
+        Ok((chosen, p))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ONE: &str = r#"
+default = "local"
+[local]
+cluster = "local"
+rpc = ["http://127.0.0.1:18899"]
+genesis = "4uhcVJyU9pJkvQyS88uRDiswHXSCkY3zQawwpjk2NsNY"
+commitment = "confirmed"
+keypair = "~/.config/pqtlsn-sol/local.json"
+mint = "XkeT"
+builder = "4BwR"
+programs = { base = "FRCM", escrow = "3xQe" }
+[local.seats.mine]
+account = "HjSg"
+tcp = "127.0.0.1:47910"
+[local.provers]
+mine = "FB5y"
+"#;
+
+    #[test]
+    fn a_profile_reads_and_writes_back_the_same() {
+        let p: Profiles = toml::from_str(ONE).unwrap();
+        let (name, local) = p.select(None, Path::new("x")).unwrap();
+        assert_eq!((name.as_str(), local.commitment, local.token.as_str()), ("local", Commitment::Confirmed, "auto"));
+        assert_eq!(local.seats["mine"].tcp.as_deref(), Some("127.0.0.1:47910"));
+        let again: Profiles = toml::from_str(&toml::to_string_pretty(&p).unwrap()).unwrap();
+        assert_eq!(again.profiles["local"].programs, local.programs);
+    }
+
+    #[test]
+    fn a_mistyped_key_is_refused_not_ignored() {
+        for (from, to) in [("commitment =", "comitment ="), ("account =", "acount ="), ("escrow =", "escrw =")] {
+            let bad = ONE.replacen(from, to, 1);
+            assert!(toml::from_str::<Profiles>(&bad).is_err(), "{to} accepted");
+        }
+        let bad = ONE.replacen("\"confirmed\"", "\"processed\"", 1);
+        assert!(toml::from_str::<Profiles>(&bad).is_err(), "an unknown commitment accepted");
+    }
+
+    /// A wrong value is reported at its own line, with the profile it is in.
+    #[test]
+    fn an_error_points_at_its_line() {
+        assert_eq!(Profiles::parse(ONE).unwrap().profiles["local"].seats["mine"].tcp.as_deref(), Some("127.0.0.1:47910"));
+        let e = Profiles::parse(&ONE.replacen("\"confirmed\"", "\"processed\"", 1)).unwrap_err();
+        assert!(e.contains("profile \"local\"") && e.contains("commitment = \"processed\"") && e.contains("line 7"), "{e}");
+        let e = Profiles::parse(&ONE.replacen("account =", "acount =", 1)).unwrap_err();
+        assert!(e.contains("acount"), "{e}");
+        assert!(Profiles::parse("default = 3").is_err());
+    }
+}

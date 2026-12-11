@@ -15,7 +15,7 @@
 // (another tab in front, a minimized window, a CDP freeze: measured 2026-12-10, the page stayed
 // "visible" with its timers on time), so background tabs are not testable here.
 //
-// --direct: the prover listens for the tab over WebTransport (`notarize-2pc --notary-direct`) on
+// --direct: the prover listens for the tab over WebTransport (`notarize --notary-webtransport`) on
 // this Mac or on bb2 (its binary built there beforehand, see BB2_PQTLSN below); the page dials it
 // from the registration the prover prints. Without it, the prover reaches the tab through the
 // bridge's WebSocket. The page is the built site (seat/site.mjs) either way. The receipt is
@@ -25,11 +25,11 @@
 //
 // --relay bb2: the prover (on this Mac, or on --prover-host, a PROVERS entry) has no public address
 // and reaches the tab through the relay (`pqtlsn relay`, already running on that host, see RELAYS)
-// with `notarize-2pc --notary-relay`; its key (--prover-key, a seed file on the prover host) must be
+// with `notarize --notary-relay`; its key (--prover-key, a seed file on the prover host) must be
 // one the relay lists. This script draws the pairing (session id and ticket) and opens the page
 // with its fragment (the relay's registration, then relay=<session id><ticket>), so the tab dials the
 // relay first, by WebTransport; the prover then starts with that pairing (`--notary-relay-pairing`)
-// and `--notary-pin` set to the tab's key, so the relay, which sees the ticket, cannot answer as the
+// and `--pin` set to the tab's key, so the relay, which sees the ticket, cannot answer as the
 // seat. The relay holds the tab's half for 30 s, which the prover must dial within.
 //
 // Playwright is the persistent install at ~/tools/playwright (never installed here).
@@ -193,12 +193,12 @@ function remoteStop(h, rdir) {
 async function directProver(receipt) {
   const h = PROVERS[direct];
   if (!h) throw new Error(`--direct ${direct}: one of ${Object.keys(PROVERS).join(", ")}`);
-  const common = ["notarize-2pc", "--engine", engine, "--group", group, "--url", url, "--notary-direct", h.bind, ...(h.public ? ["--notary-direct-public", h.public] : [])];
+  const common = ["notarize", url, "--engine", engine, "--group", group, "--notary-webtransport", h.bind, ...(h.public ? ["--notary-webtransport-public", h.public] : [])];
   let p;
   if (h.ssh) {
     const rdir = `${h.dir}/${out.split("/").pop()}`;
     // timeout(1) on the box: the prover ends there even if this ssh is cut.
-    const cmd = `mkdir -p ${rdir} && cd ${rdir} && echo $$ > prover.pid && exec timeout 900 /usr/bin/time -v ${h.bin} ${common.join(" ")} --out receipt.pqtlsn`;
+    const cmd = `mkdir -p ${rdir} && cd ${rdir} && echo $$ > prover.pid && exec timeout 900 /usr/bin/time -v ${h.bin} ${common.join(" ")} -o receipt.pqtlsn`;
     p = start("ssh", ["-o", "BatchMode=yes", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", h.ssh, cmd], "prover");
     p.stop = remoteStop(h, rdir);
     p.fetch = async () => {
@@ -206,7 +206,7 @@ async function directProver(receipt) {
       if ((await c.done) !== 0) throw new Error("could not fetch the receipt");
     };
   } else {
-    p = start("/usr/bin/time", ["-l", pqtlsn, ...common, "--out", receipt], "prover");
+    p = start("/usr/bin/time", ["-l", pqtlsn, ...common, "-o", receipt], "prover");
     p.fetch = async () => {};
   }
   for (const end = Date.now() + 120000; Date.now() < end; await new Promise((r) => setTimeout(r, 100))) {
@@ -235,13 +235,13 @@ async function relayProver(relay, keys, receipt) {
   const key = opt("--prover-key", null);
   if (!h) throw new Error(`--prover-host ${hostName}: one of ${Object.keys(PROVERS).join(", ")}`);
   if (!key) throw new Error("--relay needs --prover-key (a seed file on the prover host that the relay lists)");
-  const args = ["notarize-2pc", "--engine", engine, "--group", group, "--url", url, "--notary-relay", relay.at, "--notary-relay-registration", "relay.hex",
-    "--notary-relay-pairing", "relay.pairing", "--notary-pin", keys.mldsa87_sha3, "--prover-key", key];
+  const args = ["notarize", url, "--engine", engine, "--group", group, "--notary-relay", relay.at, "--notary-relay-registration", "relay.hex",
+    "--notary-relay-pairing", "relay.pairing", "--pin", keys.mldsa87_sha3, "--prover-key", key];
   let p;
   if (h.ssh) {
     const rdir = `${h.dir}/${out.split("/").pop()}`;
     const files = `umask 077 && printf '%s\\n' ${relay.registration} > relay.hex && printf '${relay.pairing.replace(/\n/g, "\\n")}' > relay.pairing`;
-    const cmd = `mkdir -p ${rdir} && cd ${rdir} && ${files} && echo $$ > prover.pid && exec timeout 900 /usr/bin/time -v ${h.bin} ${args.join(" ")} --out receipt.pqtlsn`;
+    const cmd = `mkdir -p ${rdir} && cd ${rdir} && ${files} && echo $$ > prover.pid && exec timeout 900 /usr/bin/time -v ${h.bin} ${args.join(" ")} -o receipt.pqtlsn`;
     p = start("ssh", ["-o", "BatchMode=yes", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", h.ssh, cmd], "prover");
     p.stop = remoteStop(h, rdir);
     p.fetch = async () => {
@@ -252,7 +252,7 @@ async function relayProver(relay, keys, receipt) {
     await writeFile(join(out, "relay.hex"), relay.registration + "\n", { mode: 0o600 });
     await writeFile(join(out, "relay.pairing"), relay.pairing, { mode: 0o600 });
     const local = args.map((a) => (a === "relay.hex" || a === "relay.pairing" ? join(out, a) : a));
-    p = start("/usr/bin/time", ["-l", pqtlsn, ...local, "--out", receipt], "prover");
+    p = start("/usr/bin/time", ["-l", pqtlsn, ...local, "-o", receipt], "prover");
     await writeFile(join(out, "prover.pid"), String(p.p.pid));
     p.fetch = async () => {};
   }
@@ -293,7 +293,7 @@ try {
   } else if (!direct && via) {
     const h = PROVERS[via];
     const rdir = `${h.dir}/${out.split("/").pop()}`;
-    const cmd = `mkdir -p ${rdir} && cd ${rdir} && echo $$ > prover.pid && exec timeout 900 /usr/bin/time -v ${h.bin} notarize-2pc --engine ${engine} --group ${group} --notary 127.0.0.1:${proverPort} --url ${url} --out receipt.pqtlsn`;
+    const cmd = `mkdir -p ${rdir} && cd ${rdir} && echo $$ > prover.pid && exec timeout 900 /usr/bin/time -v ${h.bin} notarize ${url} --engine ${engine} --group ${group} --notary 127.0.0.1:${proverPort} -o receipt.pqtlsn`;
     t = Date.now();
     prover = start("ssh", ["-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes", "-R", `${proverPort}:127.0.0.1:${proverPort}`, h.ssh, cmd], "prover");
     prover.stop = remoteStop(h, rdir);
@@ -304,7 +304,7 @@ try {
     result.transport = `tcp-over-ssh:${via}`;
   } else if (!direct) {
     t = Date.now();
-    prover = start("/usr/bin/time", ["-l", pqtlsn, "notarize-2pc", "--engine", engine, "--group", group, "--notary", `127.0.0.1:${proverPort}`, "--url", url, "--out", receipt], "prover");
+    prover = start("/usr/bin/time", ["-l", pqtlsn, "notarize", url, "--engine", engine, "--group", group, "--notary", `127.0.0.1:${proverPort}`, "-o", receipt], "prover");
   }
   const code = await prover.done;
   if (code === 0 && prover.fetch) await prover.fetch();

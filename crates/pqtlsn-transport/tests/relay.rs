@@ -202,9 +202,9 @@ fn a_session_through_a_named_relay_matches_tcp() {
 }
 
 /// The relay sees the ticket, so it can take the browser's place. A prover that pins its seat's key
-/// (`SeatKey`, as `pqtlsn prove` reads it from the seat account and `notarize-2pc --notary-pin`
-/// names it) refuses that far end at its hello, waits on, and runs the session with its seat when
-/// the seat dials, as over a direct transport (review V4).
+/// (`SeatKey`, as `pqtlsn notarize --pin` names it, or an application that knows its seat's key)
+/// refuses that far end at its hello, waits on, and runs the session with its seat when the seat
+/// dials, as over a direct transport (review V4).
 #[test]
 fn whoever_holds_the_ticket_is_not_the_seat_to_a_prover_that_pins_it() {
     use pqtlsn_mpc::remote::{connect_prover_first, SeatKey, NOT_THE_SEAT};
@@ -236,7 +236,7 @@ fn whoever_holds_the_ticket_is_not_the_seat_to_a_prover_that_pins_it() {
         }
         out
     });
-    // As `pqtlsn notarize-2pc --notary-relay` takes links: the relay's registration from a file,
+    // As `pqtlsn notarize --notary-relay` takes links: the relay's registration from a file,
     // one link at a time, the next dialed once the last was refused.
     let dir = std::env::temp_dir().join(format!("pqtlsn-relay-test-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

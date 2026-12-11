@@ -18,7 +18,7 @@ use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 /// marks not globally reachable: the IETF protocol assignments `2001::/23` (Teredo `2001::/32`,
 /// whose far end is obfuscated, benchmarking `2001:2::/48`, ORCHIDv2 `2001:20::/28`, ...) but for
 /// AMT `2001:3::/32` and AS112 `2001:4:112::/48`, and documentation `2001:db8::/32` and `3fff::/20`.
-pub(crate) fn non_public(ip: IpAddr) -> bool {
+pub fn non_public(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(a) => {
             let o = a.octets();
@@ -58,13 +58,13 @@ pub(crate) fn non_public(ip: IpAddr) -> bool {
 
 /// `host:port` resolved once: its addresses if there is one and every one is public. The caller
 /// connects to these and does not resolve `host` again.
-pub(crate) fn resolve_public(host: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
+pub fn resolve_public(host: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
     let addrs: Vec<SocketAddr> = (host, port).to_socket_addrs().map_err(|e| format!("{host}: {e}"))?.collect();
     checked(host, addrs)
 }
 
 /// [`resolve_public`] of `host:port` (`[v6]:port` for an IPv6 literal).
-pub(crate) fn resolve_public_addr(host_port: &str) -> Result<Vec<SocketAddr>, String> {
+pub fn resolve_public_addr(host_port: &str) -> Result<Vec<SocketAddr>, String> {
     let addrs: Vec<SocketAddr> = host_port.to_socket_addrs().map_err(|e| format!("{host_port}: {e}"))?.collect();
     checked(host_port, addrs)
 }

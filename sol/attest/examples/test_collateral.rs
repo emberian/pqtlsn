@@ -1,5 +1,5 @@
 //! The TEST PKI's collateral (`test_pki::make`) as dcap-qvl JSON, for posting to a program built
-//! with `attest-test-root` (`pqtlsn-sol tdx-collateral post --root test`): what the local
+//! with `attest-test-root` (`pqtlsn-sol seat attest collateral post --root test`): what the local
 //! end-to-end run (`seat/image/e2e`) posts, in each of the states it tests registration against.
 //!
 //!     cargo run -p pqtlsn-attest --example test_collateral -- --issued UNIX [--status OutOfDate] [--revoke-pck]

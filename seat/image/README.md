@@ -12,7 +12,7 @@ can rebuild it from this tree and get the same SHA-256.
 |---|---|
 | `.linux` | Debian 13 `linux-image-6.12.118+deb13-cloud-amd64-unsigned` (TDX guest built in; virtio-net, gVNIC, configfs-tsm and `tdx-guest` as modules) |
 | stub | Debian 13 `systemd-boot-efi` 257.13 (`linuxx64.efi.stub`), assembled by that release's `ukify` with Debian's `python3-pefile` |
-| `.initrd` | uncompressed newc cpio (`mkcpio.py`): `/init`, `/bin/busybox` (Debian `busybox-static` 1.37.0), `/usr/bin/pqtlsn`, `/etc/pqtlsn-seat.json` and `/etc/pqtlsn/rpc-roots/*.der` (the deployment), `/etc/udhcpc.script`, `/etc/hosts`, the modules |
+| `.initrd` | uncompressed newc cpio (`mkcpio.py`): `/init`, `/bin/busybox` (Debian `busybox-static` 1.37.0), `/usr/bin/pqtlsn-sol`, `/etc/pqtlsn-sol/profiles.toml` and `/etc/pqtlsn-sol/rpc-roots/*.der` (the deployment), `/etc/udhcpc.script`, `/etc/hosts`, the modules |
 | `.cmdline` | `cmdline`: `console=ttyS0,115200 random.trust_cpu=on random.trust_bootloader=off panic=0` |
 | `.uname` | the kernel's release string |
 | no `.osrel` | systemd-stub would pass it to the kernel as a second, generated cpio, and the initrd the kernel measures would no longer be `.initrd` alone |
@@ -21,39 +21,40 @@ can rebuild it from this tree and get the same SHA-256.
 Every outside input and its SHA-256 is in `pins.txt`. Two sets of TLS roots are in the image: the
 roots the seat's RPC provider must chain to are the deployment's DER files (pinned: a seat never
 reads the chain under the general web roots), and the roots for the servers it notarizes are
-compiled into `pqtlsn` (`webpki-roots`, pinned by `Cargo.lock`).
+compiled into `pqtlsn-sol` (`webpki-roots`, pinned by `Cargo.lock`).
 
 `/init` mounts proc, sysfs, devtmpfs and configfs, turns SysRq off, loads the modules, mounts tmpfs on
 `/var/lib/pqtlsn-seat` (the seat's journal and releases, guest memory only) and `/tmp`, takes a DHCP
 lease on the first interface that answers (busybox `udhcpc`, which stays to renew it), prints the clock
-and, if a TPM is present, its PCRs 4, 9, 11, 12 and 13, then runs `pqtlsn notary-daemon --config
-/etc/pqtlsn-seat.json`. When the daemon exits the VM powers off. There is no getty, no ssh, no shell on
-any console: busybox's shell runs `/init`, nothing else (the daemon posts its own releases).
+and, if a TPM is present, its PCRs 4, 9, 11, 12 and 13, then runs `pqtlsn-sol --profiles
+/etc/pqtlsn-sol/profiles.toml seat run attested`. When the seat exits the VM powers off. There is no getty, no
+ssh, no shell on any console: busybox's shell runs `/init`, nothing else (the seat posts its own releases).
 
 ## Build, and compare
 
     SEAT_DEPLOYMENT=<name> seat/image/build.sh
 
 on any x86_64 Linux machine with `git`, `python3`, `curl`, `ar`, `tar`, `xz` and `rustup` (no root, no
-container). `<name>` is a directory of `deployments/`: the seat's configuration and the roots its RPC
-provider's certificate must chain to, both in the measured initrd (`deployments/README.md`).
+container). `<name>` is a directory of `deployments/`: the seat's profile (`profiles.toml`, whose seat
+`attested` carries the daemon's `serve` table and the image's `attested` table) and the roots its RPC provider's
+certificate must chain to (`rpc-roots/*.der`), both in the measured initrd (`deployments/README.md`).
 
 **A release is a commit's.** The build exports `${SEAT_COMMIT:-HEAD}` with `git archive` into
 `target/src` and builds that and nothing else: the Rust source and this directory's recipe (`rootfs/`,
 `cmdline`, `pins.txt`, `deployments/`, the scripts). Uncommitted changes around it are not in the
 image, and it refuses to run unless the `build.sh` being run is that commit's own. `inputs.txt` names
 the commit. (An earlier recipe took its source from a hand-made archive, which went stale and gave an
-image whose daemon did not know its own configuration; there is no such archive any more.)
+image whose seat did not know its own configuration; there is no such archive any more.)
 
 After compiling, the build runs the binary it is about to put into the image over the image's own
-configuration (`pqtlsn notary-daemon --config … --check-image <staged rootfs>`): a daemon that would
+profile (`pqtlsn-sol --profiles <stage>/etc/pqtlsn-sol/profiles.toml seat run attested --check-image <stage>`): a seat that would
 refuse it at boot, a missing root file, or an RPC endpoint with a key written into it, and there is
 no image.
 
 It downloads the pins into `target/dl`, installs Rust into its own `target/rustup`, and writes
 `target/out/<name>/`:
 
-- `pqtlsn`, `initrd.cpio`, `vmlinuz`, `seat.efi`, and their `SHA256SUMS`;
+- `pqtlsn-sol`, `initrd.cpio`, `vmlinuz`, `seat.efi`, and their `SHA256SUMS`;
 - `inputs.txt`: the commit, a digest of the source tree and of the recipe, the deployment, what the
   image's configuration pins (program, genesis, RPC hosts, root hashes), `rustc -vV`, the C compiler
   and the pins;
@@ -124,4 +125,4 @@ equal `measure.py`'s, and PCR 12 must be zero (no command line but the UKI's).
 
 - `deployments/mainnet` has no program id until the program is deployed there; the build refuses it until then.
 - `RELEASES.json` lists no release yet: the attested seat is not in a commit.
-- The VM's clock is the host's (kvmclock/RTC); the daemon bounds it by chain time (120 s).
+- The VM's clock is the host's (kvmclock/RTC); the seat bounds it by chain time (120 s).
