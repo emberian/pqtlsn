@@ -8,12 +8,13 @@ use pinocchio::{
     instruction::{InstructionAccount, InstructionView},
     AccountView, Address, ProgramResult,
 };
+use pqtlsn_sol_wire::base58_32;
 
 /// Token-2022.
-pub const TOKEN_2022: Address = Address::new_from_array(five8_const_decode(b"TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"));
+pub const TOKEN_2022: Address = Address::new_from_array(base58_32(b"TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"));
 /// The DREGG mint the program pins: mainnet's, unless the build sets `SOL_PQTLSN_DREGG_MINT` (as
 /// the base program's build does: both must pin the same mint).
-pub const DREGG_MINT: Address = Address::new_from_array(five8_const_decode(match option_env!("SOL_PQTLSN_DREGG_MINT") {
+pub const DREGG_MINT: Address = Address::new_from_array(base58_32(match option_env!("SOL_PQTLSN_DREGG_MINT") {
     Some(s) => s.as_bytes(),
     None => b"XkeTXo1125vz5H9svJpGiw4JvLbN8VmMu9cmMvspump",
 }));
@@ -22,7 +23,7 @@ pub const DREGG_MINT: Address = Address::new_from_array(five8_const_decode(match
 /// (`PQTLSN_FEEDS_BASE_PROGRAM`, base58). An SBF build without it fails: there is no default, so
 /// a build never reads another deployment's accounts by accident. Host builds (checks, the
 /// client) get the system program, which owns no request.
-pub const BASE_PROGRAM: Address = Address::new_from_array(five8_const_decode(base_program_str().as_bytes()));
+pub const BASE_PROGRAM: Address = Address::new_from_array(base58_32(base_program_str().as_bytes()));
 
 #[cfg(target_os = "solana")]
 const fn base_program_str() -> &'static str {
@@ -39,7 +40,7 @@ const fn base_program_str() -> &'static str {
 /// The cluster's genesis hash, fixed at build (`PQTLSN_FEEDS_GENESIS`, base58): idea K's message
 /// carries it, so a source's signature for one cluster is worthless on another. The program has no
 /// other source for it.
-pub const GENESIS: [u8; 32] = five8_const_decode(genesis_str().as_bytes());
+pub const GENESIS: [u8; 32] = base58_32(genesis_str().as_bytes());
 
 #[cfg(target_os = "solana")]
 const fn genesis_str() -> &'static str {
@@ -55,36 +56,6 @@ const fn genesis_str() -> &'static str {
 
 /// Length of a Token-2022 account of a mint whose extensions require none on its accounts.
 pub const TOKEN_ACCOUNT_LEN: usize = 165;
-
-/// Base58 to 32 bytes at compile time (a malformed constant fails the build).
-pub const fn five8_const_decode(s: &[u8]) -> [u8; 32] {
-    const ALPHABET: &[u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
-    let mut out = [0u8; 32];
-    let mut i = 0;
-    while i < s.len() {
-        let mut v = 0usize;
-        let mut found = false;
-        while v < 58 {
-            if ALPHABET[v] == s[i] {
-                found = true;
-                break;
-            }
-            v += 1;
-        }
-        assert!(found, "not base58");
-        let mut carry = v as u32;
-        let mut j = 32;
-        while j > 0 {
-            j -= 1;
-            let x = out[j] as u32 * 58 + carry;
-            out[j] = x as u8;
-            carry = x >> 8;
-        }
-        assert!(carry == 0, "base58 value too large");
-        i += 1;
-    }
-    out
-}
 
 #[repr(C)]
 struct Slice {

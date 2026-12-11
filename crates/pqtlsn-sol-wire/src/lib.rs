@@ -29,6 +29,33 @@ pub mod jorts;
 pub mod release;
 pub mod statement;
 
+/// A Solana address from its base58 text, at compile time where it is a constant (a malformed one
+/// fails the build): the programs' fixed ids, mints and build settings.
+pub const fn base58_32(s: &[u8]) -> [u8; 32] {
+    const ALPHABET: &[u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+    let mut out = [0u8; 32];
+    let mut i = 0;
+    while i < s.len() {
+        let mut v = 0usize;
+        while v < 58 && ALPHABET[v] != s[i] {
+            v += 1;
+        }
+        assert!(v < 58, "not base58");
+        // out = out * 58 + v, big-endian.
+        let mut carry = v as u32;
+        let mut j = 32;
+        while j > 0 {
+            j -= 1;
+            let x = out[j] as u32 * 58 + carry;
+            out[j] = x as u8;
+            carry = x >> 8;
+        }
+        assert!(carry == 0, "base58 value too large");
+        i += 1;
+    }
+    out
+}
+
 #[cfg(test)]
 pub(crate) mod test_hash {
     /// The host's software Keccak-256, for the crate's own tests.

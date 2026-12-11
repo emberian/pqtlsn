@@ -37,6 +37,7 @@
 
 use pqtlsn_sol_extract::{Query, EXTRACT_JSON, TYPE_NUMBER, TYPE_RAW, TYPE_STRING};
 use pqtlsn_sol_wire::account::{self, request as rq};
+use pqtlsn_sol_wire::base58_32;
 use pqtlsn_wire::{digest, Keccak};
 
 /// The sol-pqtlsn program whose requests are evidence and whose seats a bet pins, fixed at build
@@ -44,32 +45,6 @@ use pqtlsn_wire::{digest, Keccak};
 /// build never reads another deployment's accounts by accident. Host builds (the client, the pure
 /// checks) get the system program, which owns no request.
 pub const BASE_PROGRAM: [u8; 32] = base58_32(base_program_str().as_bytes());
-
-/// Base58 to 32 bytes at compile time (a malformed constant fails the build).
-const fn base58_32(s: &[u8]) -> [u8; 32] {
-    const ALPHABET: &[u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
-    let mut out = [0u8; 32];
-    let mut i = 0;
-    while i < s.len() {
-        let mut v = 0usize;
-        while v < 58 && ALPHABET[v] != s[i] {
-            v += 1;
-        }
-        assert!(v < 58, "not base58");
-        // out = out * 58 + v, big-endian.
-        let mut carry = v as u32;
-        let mut j = 32;
-        while j > 0 {
-            j -= 1;
-            let x = out[j] as u32 * 58 + carry;
-            out[j] = x as u8;
-            carry = x >> 8;
-        }
-        assert!(carry == 0, "base58 value too large");
-        i += 1;
-    }
-    out
-}
 
 #[cfg(target_os = "solana")]
 const fn base_program_str() -> &'static str {

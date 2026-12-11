@@ -21,6 +21,7 @@ use pqtlsn_attest::{binding, precompile, P256};
 use pqtlsn_sbf_crypto::hkdf::Sha256 as _;
 use pqtlsn_sol_wire::account::seat as st;
 use pqtlsn_sol_wire::attest::{self as wa, attestation as at};
+use pqtlsn_sol_wire::base58_32;
 
 /// The root every DCAP chain must end at, and its hash, which every attestation records
 /// (`attestation::ROOT`). A build with `attest-test-root` pins the test PKI's root instead: it
@@ -41,7 +42,7 @@ const ROOT_ID: [u8; 32] = wa::TEST_ROOT;
 /// `PQTLSN_TEST_ROOT_PROGRAM` (how the id used to be chosen) does not compile, nor does one with
 /// mainnet's mint (`lib.rs`).
 #[cfg(feature = "attest-test-root")]
-const TEST_PROGRAM: [u8; 32] = crate::chain::five8_const_decode(pqtlsn_sol_wire::cluster::TEST_ROOT_PROGRAM.as_bytes());
+const TEST_PROGRAM: [u8; 32] = base58_32(pqtlsn_sol_wire::cluster::TEST_ROOT_PROGRAM.as_bytes());
 #[cfg(feature = "attest-test-root")]
 const _: () = {
     const fn same(a: &[u8], b: &[u8]) -> bool {

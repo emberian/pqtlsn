@@ -8,60 +8,30 @@ use pinocchio::{
     instruction::{InstructionAccount, InstructionView},
     AccountView, Address, ProgramResult,
 };
+use pqtlsn_sol_wire::base58_32;
 
 /// Token-2022.
-pub const TOKEN_2022: Address = Address::new_from_array(five8_const_decode(b"TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"));
+pub const TOKEN_2022: Address = Address::new_from_array(base58_32(b"TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"));
 /// The DREGG mint (Token-2022, 6 decimals, no mint or freeze authority) on mainnet.
 pub const DREGG_MINT_MAINNET: &str = "XkeTXo1125vz5H9svJpGiw4JvLbN8VmMu9cmMvspump";
 /// The mint the program pins: mainnet's, unless the build sets `SOL_PQTLSN_DREGG_MINT` (a test
 /// mint of the same shape on devnet or a local validator, where mainnet's does not exist).
-pub const DREGG_MINT: Address = Address::new_from_array(five8_const_decode(match option_env!("SOL_PQTLSN_DREGG_MINT") {
+pub const DREGG_MINT: Address = Address::new_from_array(base58_32(match option_env!("SOL_PQTLSN_DREGG_MINT") {
     Some(s) => s.as_bytes(),
     None => DREGG_MINT_MAINNET.as_bytes(),
 }));
 /// Length of a Token-2022 account of a mint whose extensions require none on its accounts.
 pub const TOKEN_ACCOUNT_LEN: usize = 165;
 /// The associated token account program.
-pub const ATA_PROGRAM: Address = Address::new_from_array(five8_const_decode(b"ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"));
+pub const ATA_PROGRAM: Address = Address::new_from_array(base58_32(b"ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"));
 /// The wallet whose associated token account for [`DREGG_MINT`] receives the builders' fee
 /// (`pqtlsn_sol_wire::account::request::BUILDER_BPS`): the mainnet builders', unless the build sets
 /// `SOL_PQTLSN_BUILDER` (devnet and local builds set the deployer's; a fork sets its own). Like the
 /// mint, a setting of the build and of nothing else: no account or instruction changes it.
-pub const BUILDER_OWNER: Address = Address::new_from_array(five8_const_decode(match option_env!("SOL_PQTLSN_BUILDER") {
+pub const BUILDER_OWNER: Address = Address::new_from_array(base58_32(match option_env!("SOL_PQTLSN_BUILDER") {
     Some(s) => s.as_bytes(),
     None => pqtlsn_sol_wire::account::request::BUILDER_OWNER_MAINNET.as_bytes(),
 }));
-
-/// Base58 to 32 bytes at compile time (a malformed constant fails the build).
-pub(crate) const fn five8_const_decode(s: &[u8]) -> [u8; 32] {
-    const ALPHABET: &[u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
-    let mut out = [0u8; 32];
-    let mut i = 0;
-    while i < s.len() {
-        let mut v = 0usize;
-        let mut found = false;
-        while v < 58 {
-            if ALPHABET[v] == s[i] {
-                found = true;
-                break;
-            }
-            v += 1;
-        }
-        assert!(found, "not base58");
-        // out = out * 58 + v, big-endian.
-        let mut carry = v as u32;
-        let mut j = 32;
-        while j > 0 {
-            j -= 1;
-            let x = out[j] as u32 * 58 + carry;
-            out[j] = x as u8;
-            carry = x >> 8;
-        }
-        assert!(carry == 0, "base58 value too large");
-        i += 1;
-    }
-    out
-}
 
 #[repr(C)]
 struct Slice {
