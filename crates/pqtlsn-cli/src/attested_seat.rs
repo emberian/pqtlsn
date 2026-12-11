@@ -1327,13 +1327,7 @@ impl Seat {
         let _ = std::thread::Builder::new().name("leaves".into()).spawn(move || {
             let mut told = false;
             loop {
-                if admission.finished() {
-                    say(
-                        "stopped",
-                        &[("why", "the key's last release landed or its window passed; a seat in a TD never rotates: boot a new one".into())],
-                    );
-                    std::process::exit(0);
-                }
+                // Told before stopped, even when the last release lands within one poll.
                 if !told && left() == 0 {
                     told = true;
                     say(
@@ -1343,6 +1337,13 @@ impl Seat {
                             ("action", "no session is admitted; the releases in flight finish, then this seat stops".into()),
                         ],
                     );
+                }
+                if admission.finished() {
+                    say(
+                        "stopped",
+                        &[("why", "the key's last release landed or its window passed; a seat in a TD never rotates: boot a new one".into())],
+                    );
+                    std::process::exit(0);
                 }
                 std::thread::sleep(Duration::from_secs(1));
             }
