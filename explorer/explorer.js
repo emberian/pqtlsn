@@ -2,7 +2,7 @@
 // words. Every DOM node is built with textContent (a server's bytes, a name in a request, a URL are
 // all someone else's), and nothing is fetched from another origin but the RPC endpoint.
 
-import { Layouts, hex, b58decode, b58encode, ascii, eq, isZero, decodeTemplate } from "./codec.js";
+import { Layouts, hex, b58decode, b58encode, ascii, eq, isZero, decodeTemplate, combination } from "./codec.js";
 import { keccak256 } from "./crypto.js";
 import { extractor } from "./extract.js";
 import { Rpc, programInstructions } from "./rpc.js";
@@ -381,6 +381,15 @@ function settlementView(g) {
     rows.length ? table(["to", "owner", "amount", "in"], rows) : h("p", { class: "dim" }, "No token moved at settlement (fees of zero, or everything returned to the escrow for CloseRequest)."));
 }
 
+// The request's policy in the table of combinations (`combination`, codec.js): what serves it, or
+// the rule that refuses it with the rule's message.
+function combinationWords(H, policy) {
+  const row = combination(ctx.C, H, policy);
+  if (!row) return h("span", { class: "warn" }, "a policy the table of combinations does not have: no session serves it");
+  if (row.refused) return h("span", { class: "warn" }, `refused by the table (${row.refused}): ${row.why}`);
+  return `${row.shape} request, check ${row.check}: served under the ${row.engines.join(" or ")} engine by a ${row.seats.join(", ")} seat`;
+}
+
 function requestFields(r) {
   const L = ctx.L, H = r.head, M = L.L.modes, TW = TYPE_WORDS(L.L);
   const resultRows = r.queries.map((qq, k) => {
@@ -400,6 +409,7 @@ function requestFields(r) {
     ["builders' share", `${tokens(H.BUILDER_ON_PROVER)} with the prover's fee, ${tokens(H.BUILDER_ON_SEAT)} with the seat's (${L.L.request_consts.BUILDER_BPS / 100}% of each fee paid); escrowed in all ${tokens(owed)}`],
     ["prover paid", H.PROVER_PAY === L.L.prover_pay.ON_MATCH ? "only when every query matched" : "on any answer"],
     ["policy", r.policy ? `fact: the value ${r.policy.predicate.toLowerCase().replace("_", " ")} ${ascii(r.policy.constant)}${r.policy.subject ? ", about the subject in query 1" : ""}` : "full disclosure: the response is released"],
+    ["combination", combinationWords(H, r.policy)],
     ["created", slotWhen(H.CREATED_SLOT)], ["deadline", slotWhen(H.DEADLINE_SLOT)], ["claimed", slotWhen(H.CLAIM_SLOT)], ["committed", slotWhen(H.COMMIT_SLOT)],
     ["concluded", slotWhen(H.RESULT_SLOT)], ["server's Date", H.RESULT_DATE ? when(Number(H.RESULT_DATE)) : "—"], ["settled", slotWhen(H.SETTLE_SLOT)],
     ["records", `${H.N_RECORDS} records, ${H.BUFFER_LEN} bytes in buffer `, plainKey(H.BUFFER)],
@@ -790,6 +800,7 @@ async function main() {
   const res = await fetch("layouts.json");
   ctx.L = new Layouts(await res.json());
   ctx.S = await (await fetch("layouts-sol.json")).json();
+  ctx.C = await (await fetch("combos.json")).json();
   ctx.X = await fetch("pqtlsn_extract.wasm").then((r) => (r.ok ? r.arrayBuffer() : Promise.reject(new Error(r.status)))).then(extractor).catch(() => null);
   addEventListener("hashchange", route);
   await route();

@@ -52,3 +52,8 @@ solana-account = "4.7"
 solana-address-lookup-table-interface = "3.2"
 solana-instruction-error = "~2.5.0"
 solana-transaction-error = "~3.4.0"
+# The matrix (`tests/matrix.rs`): the real session code and the stand-in TLS server of pqtlsn-mpc's
+# tests (`crates/pqtlsn-mpc/tests/common`, which makes its test PKI with rcgen) against the program.
+pqtlsn-mpc = { path = "../../crates/pqtlsn-mpc" }
+pqtlsn-tls = { path = "../../crates/pqtlsn-tls" }
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }

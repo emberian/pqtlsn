@@ -118,8 +118,8 @@ and no live migration (`--maintenance-policy TERMINATE`). Zones run out: on 2026
 asia-southeast1-a and asia-southeast1-b, and not in us-central1-a/-c/-f, us-east1-b/-c/-d or us-east4-a/-b (resource
 pool exhausted); `c3-standard-4` in us-central1-a and -b. Pick the shape first: it is part of the measurement.
 
-    seat/image/build.sh                                        # seat/image/target/out/seat.efi + measure.json
-    seat/image/mkdisk.py seat/image/target/out/seat.efi disk.raw --gpt-only gpt.bin
+    SEAT_DEPLOYMENT=<name> seat/image/build.sh                 # seat/image/target/out/<name>/seat.efi + measure.json
+    seat/image/mkdisk.py seat/image/target/out/<name>/seat.efi disk.raw --gpt-only gpt.bin
     tar --format=oldgnu -Sczf disk.tar.gz disk.raw
     gcloud storage cp disk.tar.gz gs://<bucket>/
     gcloud compute images create pqtlsn-seat --source-uri gs://<bucket>/disk.tar.gz \
@@ -139,7 +139,10 @@ can stop a seat from attesting; it cannot make other code attest as this one.
 
 ## The measurement
 
-`MEASUREMENT = SHA-256(MRTD ‖ RTMR0 ‖ RTMR1 ‖ RTMR2)`, stored in the attestation account. What each register holds
+`MEASUREMENT = SHA-256("pqtlsn/measurement/v2" ‖ MRTD ‖ RTMR0 ‖ RTMR1 ‖ RTMR2 ‖ RTMR3 ‖ MRCONFIGID ‖ MROWNERCONFIG ‖
+TDATTRIBUTES ‖ XFAM)` (version 2, `pqtlsn_attest::binding::measurement`), stored in the attestation account. RTMR3,
+MRCONFIGID, MROWNERCONFIG, TDATTRIBUTES and XFAM are the host's and the firmware's settings, the same for every boot of
+one platform; they are in the measurement so that no setting of them goes unpinned. What each register holds
 was settled on real hardware (next section), from the TD's own event log, which the seat prints at boot (the
 `event_log` line, the ACPI CCEL log; `seat/image/eventlog.py log boot.log --quote quote.bin` replays it into the
 registers and compares them with the quote):
@@ -150,6 +153,7 @@ registers and compares them with the quote):
 | RTMR0 | the firmware's configuration, the Secure Boot variables (PK, KEK, db, dbx), the ACPI tables, the UEFI boot variables | the machine type (ACPI: vCPUs, memory) and the firmware build; **not** the zone, nor the image | a real boot only |
 | RTMR1 | "Calling EFI Application", the GPT of the boot disk, the UKI's and the kernel's Authenticode, ExitBootServices | the disk (`mkdisk.py`) and the image | `eventlog.py rtmr1`, from the image and any one reference log |
 | RTMR2 | systemd-stub's measurements of the UKI's sections (`.linux`, `.cmdline`, `.initrd`, `.uname`, `.sbat`) | the image only | `measure.py` ("TD with vTPM" model) |
+| RTMR3, MRCONFIGID, MROWNERCONFIG, TDATTRIBUTES, XFAM | what runs after boot may extend (the seat extends nothing), and the host's launch settings (a debug TD is a TDATTRIBUTES bit; XFAM follows the processors) | the platform | a real boot only |
 
 So a consumer pins a **list**: one measurement per (firmware build, machine type) for each image. The image's part is
 computed from the file; the platform's part (MRTD, RTMR0) is published from real boots, with the quote and the
@@ -456,11 +460,13 @@ over its own keys, and printed its event log. The image: `seat/image/build.sh` (
 release's image differs (its configuration and daemon), so its list is computed with `eventlog.py predict` from the
 evidence below and confirmed by its first boot.
 
-| Machine type | Zones booted | MRTD | RTMR0 | Measurement of this image |
+| Machine type | Zones booted | MRTD | RTMR0 | Measurement of this image (version 2, from its quote) |
 |---|---|---|---|---|
-| c3-standard-4 | us-central1-a, us-central1-b | `f21e6b48…31e5d3` | `48ab35e1…2f9693` | `94da64a1…b9efd3` |
-| c4-standard-2 | us-central1-b, europe-west4-a, asia-southeast1-a | `f21e6b48…31e5d3` | `f02b427b…30eea4` | `75c49d67…c8ff3a` |
-| c4-standard-2 | us-east4-c, europe-west4-b | `8fd75eca…8912c5` (another TDVF build) | `d694f969…f1ed3b` | `696ccbf7…f4c6fe` |
+| c3-standard-4 | us-central1-a, us-central1-b | `f21e6b48…31e5d3` | `48ab35e1…2f9693` | `4ec337ff…e0d90d0` |
+| c4-standard-2 | us-central1-b, europe-west4-a, asia-southeast1-a | `f21e6b48…31e5d3` | `f02b427b…30eea4` | `c126c725…4bd8eb8` |
+| c4-standard-2 | us-east4-c, europe-west4-b | `8fd75eca…8912c5` (another TDVF build) | `d694f969…f1ed3b` | `3f64400d…56cd137` |
+
+On these quotes RTMR3, MRCONFIGID and MROWNERCONFIG are zero; TDATTRIBUTES and XFAM are in the quote files.
 
 Full values: the quotes and event logs in `seat/image/gcp-2026-12-10/`
 (`eventlog.py log <file>.ccel --quote <file>.quote`). In every boot RTMR1 was `be43d874…7474cdc`, which
@@ -479,12 +485,41 @@ What was checked with those quotes:
   collateral fetched from PCS that hour (both CAs, both CRLs, the QE identity, and the 7,798-byte TCB info through
   the buffer: 3 writes and 12 verifying transactions, 10.66M CU), then registered in one 3,579-byte transaction at
   59,865 CU. The attestation account holds status `UpToDate`, FMSPC `00806f050000`, TCB date 2025-08-13, Intel's
-  root, and the seat's key, link-key hash, measurement (`94da64a1…`) and quote digest exactly as the seat printed
+  root, and the seat's key, link-key hash, measurement (`94da64a1…`, version 1, as the program then defined it) and quote digest exactly as the seat printed
   them. The same quote offered for another key was refused before any transaction (the binding).
 - **The seat's own chain view inside the TD**: it read devnet over TLS (X25519MLKEM768) from inside, checked the
   genesis, and its clock guard saw 1 s of skew against chain time.
 
 The cost of these runs: about 0.9 instance-hours, under one dollar. Nothing of them is left running.
+
+## The first release on real TDX hardware (2026-12-11)
+
+The release images of commit `cd508ea` (`seat/image/RELEASES.json`): `devnet` (one provider, `devnet.helius-rpc.com`,
+ISRG Root X1 and X2 pinned, the key from the host), `seat.efi` `42b60edd…6512cb`, and `devnet-public` (two keyless
+providers), `seat.efi` `a987aca1…7d84867`. A second build of `devnet` by `verify.sh` (a fresh clone at the commit, a
+cold Cargo target, another path, hours later) gave the same `seat.efi`.
+
+Before any boot, `eventlog.py predict` gave each image's measurement on the three platforms above from their
+quotes and event logs:
+
+| Platform | `devnet` | `devnet-public` |
+|---|---|---|
+| c4-standard-2, MRTD `f21e6b48…` | `8e988dac…a5594210` | `b5efe134…7fb86b55` |
+| c3-standard-4, MRTD `f21e6b48…` | `61b0320e…31912cc0` | `25493ca9…b462a635` |
+| c4-standard-2, MRTD `8fd75eca…` | `4ec21916…053fb746` | `1199cc70…1c795baf` |
+
+Then `devnet-public` booted on a c4-standard-2 TDX VM in europe-west4-a from a disk `mkdisk.py` made, with a
+throwaway owner address and fee payer as its host input, and quoted `b5efe134…7fb86b55`, the predicted value.
+Its event log replays to the quote's RTMR0 to RTMR3, and Google's launch endorsement for its MRTD verifies under
+`GCE-cc-tcb-root_1` (`gcetcbendorsement verify`) and names that MRTD. The quote and log are in
+`seat/image/gcp-2026-12-11/`, and the platform is the first in `RELEASES.json`. The `devnet` image was not booted on
+hardware: it reads the chain only with an RPC key, and none was at hand. Its measurement is the prediction above,
+made the same way as the one this boot confirmed.
+
+A disk from `mkdisk.py` as it was before this run did not boot. Its FAT32 had 32,768 clusters, fewer than FAT32's
+minimum of 65,525, so TDVF read it as FAT16 and found no `BOOTX64.EFI`. `mkdisk.py` now uses one sector per cluster
+and refuses a FAT32 with too few clusters. The 2026-12-10 disks had been formatted another way. The run cost about
+0.6 instance-hours, and nothing of it is left.
 
 ## The test attestation root and the real one: what differs
 

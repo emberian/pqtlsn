@@ -838,6 +838,27 @@ pub struct Answer<'a> {
 /// The answer of a [`request::FULFILLED`] request (settled or not), in any layout
 /// [`request::layout`] knows (a request answered before an upgrade is still an answer); `None` for
 /// any other state or a malformed account.
+///
+/// # Seam contract: program to consumer
+///
+/// *The program guarantees* of a FULFILLED request: the value is what the request's query
+/// extracts from the response its submitter sealed and its seat's release opened (under a fact:
+/// the output of the request's predicate, released by the seat over the fact the submitter
+/// posted); and the policy fields are the ones fixed at `CreateRequest`, a policy the table of
+/// combinations takes ([`crate::combos::request`]), committed by a session that serves it
+/// ([`crate::combos::serve`]).
+///
+/// *It decides nothing for the consumer*, which checks for itself: that the account is the
+/// program's; the seat and the engine it trusts; the server and template it expects; the policy
+/// it accepts (the shape, the check, a fact's predicate and subject); how old an answer may be
+/// (`slot`, `date_unix`). What each policy means for whoever relies on the answer is
+/// [`crate::combos::TRUST`].
+///
+/// *A breach is caught by* `sol/client/tests/matrix.rs` `run`, which reads the answer of every
+/// supported policy through this function after a real session: the value and its kind (under a
+/// fact the output, the predicate, the date and the subject row), the policy read back
+/// ([`crate::combos::Request::read`]) equal to the one asked, the seat, the requester, and the
+/// engine byte of the session that ran.
 #[must_use]
 pub fn answer(data: &[u8]) -> Option<Answer<'_>> {
     use request::*;

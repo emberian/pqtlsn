@@ -1151,6 +1151,25 @@ fn notarize(
         cfg.response_check =
             pqtlsn_mpc::session::ResponseCheck::from_byte(reg.check).ok_or("the request demands a response check this prover does not know")?;
         cfg.check().map_err(|e| format!("chain-ordered release: {e}"))?;
+        // This session for this request, by the one table every component decides by
+        // (`pqtlsn_sol_wire::combos::serve`): what the seat's hello and the program's `Commit`
+        // refuse is refused here first, before anything is dialed, with the same message.
+        if let Some(why) = reg.refusal(&cfg) {
+            return Err(format!("the request's policy does not allow this session: {why}"));
+        }
+    }
+    // And the way this session reaches its seat (`combos::deploy`): a seat in a browser tab is
+    // reached directly or through a relay and serves less than a daemon, which is reached over
+    // TCP or runs in this process.
+    {
+        use pqtlsn_sol_wire::combos::{deploy, Deployment, SeatKind, Transport, TxFormat};
+        let (seat, transport) = match &remote {
+            Remote::InProcess => (SeatKind::Daemon, Transport::InProcess),
+            Remote::Pair(_) | Remote::Quorum(_) | Remote::Prepared(_) => (SeatKind::Daemon, Transport::Tcp),
+            Remote::Direct(_) => (SeatKind::Browser, Transport::WebRtcDirect),
+            Remote::Relay(_) => (SeatKind::Browser, Transport::Relay),
+        };
+        deploy(&cfg.axes(), &Deployment { seat, transport, tx: TxFormat::Legacy }).map_err(|rule| rule.why().to_string())?;
     }
     // Whom this prover runs with, when the notary is another process: on the chain path the seat
     // the request names, by the link key its seat account holds, read before anything is dialed

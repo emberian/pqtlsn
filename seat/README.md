@@ -18,7 +18,7 @@ proof checks. Its ML-DSA-87 and Jorts keys are made in the worker, used for one 
 | `build.sh` | the reproducible wasm build; prints the hash the page shows |
 | `rustc-canon.sh` | `build.sh`'s rustc wrapper: crate disambiguators that do not depend on the build host |
 | `run.mjs` | one session driven by Playwright (`~/tools/playwright`) or a stock browser (`--stock firefox:<bin>`): bridge, page, native prover against a live server, `pqtlsn verify --pin <the tab's key>`; `--direct local\|bb2` over WebRTC Direct, `--tcp-via bb2` the same path over TCP |
-| `run-chain.mjs` | a chain-ordered session with the seat in the tab on a local validator, end to end (`--other-seat`: the tab must refuse a request naming another seat) |
+| `run-chain.mjs` | a chain-ordered session with the seat in the tab on a local validator, end to end (`--other-seat`: the tab must refuse a request naming another seat). `--list` prints one run (`[--disclosure <d>] --check <c> --engine <e>`) for every request the table of combinations (`explorer/combos.json`) serves on a browser seat that the script can drive (a self-proving joint request, fully disclosed or a fact, which `pqtlsn prove --fact` proves and the tab concludes with its `FactRelease`): the browser subset of the matrix |
 | `node-seat.mjs` | the same wasm under Node, for profiling (`node --cpu-prof`) |
 | `wss-close.test.mjs` | Node, no dependencies: `web/wss.js` sends every queued byte before it closes the socket (`node seat/wss-close.test.mjs`) |
 | `solana-rpc-429.test.mjs` | Node, no dependencies: `web/solana.js`'s `rpc()` asks again after an HTTP 429, as api.devnet.solana.com sends under a confirmation poll (`node seat/solana-rpc-429.test.mjs`) |

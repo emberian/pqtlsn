@@ -75,7 +75,17 @@ from their crates' constants:
 cd sol && cargo run -q -p pqtlsn-sol-client --example explorer_layouts > ../explorer/layouts-sol.json
 ```
 
-An account whose magic is in neither is shown as an unknown layout, never decoded. CI diffs both files, and
+`explorer/combos.json` is the table of combinations (`docs/COMBINATIONS.md`), printed from the wire crate's
+`combos`:
+
+```sh
+cargo run -q -p pqtlsn-sol-wire --example combos -- --json > explorer/combos.json
+```
+
+A request's page finds its policy's row there by the policy's bytes (`combination` in `codec.js`) and says what
+serves it, or the rule that refuses it with the rule's message; the page has no rule of its own.
+
+An account whose magic is in neither layout file is shown as an unknown layout, never decoded. CI diffs the three files, and
 the decoder fixtures (`--example explorer_fixtures > explorer/test/fixtures.json`), against these commands.
 
 ## Tests

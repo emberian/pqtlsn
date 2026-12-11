@@ -417,8 +417,7 @@ fn create_request(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResul
     // (`combos::request`: the seat, the prover and the pages decide by the same function, and
     // every policy it takes has a session that can be committed). An unknown mode and the rules
     // about a mode are `MODE`; every other refusal is `POLICY`.
-    let subject = c.disclosure == rq::DISCLOSE_FACT && c.fact_policy[0] & pqtlsn_sol_wire::fact::SUBJECT_FLAG != 0;
-    let Some(policy) = combos::Request::of(c.mode, c.disclosure, subject, c.shape, c.check, c.prover_pay) else {
+    let Some(policy) = c.policy() else {
         return Err(e(if combos::Mode::from_byte(c.mode).is_none() { err::MODE } else { err::POLICY }));
     };
     match combos::request(&policy) {

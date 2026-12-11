@@ -912,6 +912,11 @@ fn create_request(a: &Args) -> Res<()> {
         url: a.get("url")?.as_bytes(),
         query: &q,
     };
+    // The policy asked, by the one table the program decides by (`pqtlsn_sol_wire::combos`):
+    // refused here with the table's message, before anything is signed.
+    if let Some(why) = terms.refusal() {
+        return Err(why.into());
+    }
     println!("{}", pqtlsn_sol_client::request_cost(terms.prover_fee, terms.seat_fee).ok_or("the fees overflow")?);
     if terms.check & rq::CHECK_TAGS != 0 && !own {
         let bond = terms.seat_fee + rq::builder_share(terms.seat_fee);

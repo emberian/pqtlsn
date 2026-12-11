@@ -583,6 +583,8 @@ rules! {
     BrowserTail: Seat @ Hello => "a browser seat serves joint requests: tail not served",
     BrowserSplitHybrid: Seat @ Hello => "a browser seat serves the shared key exchange: key exchange not served",
     BrowserConnection: Seat @ Hello => "a browser seat cannot hold the server connection: connection not held",
+    /// A tab holds no session that has no request yet (`NotaryLimits::prepared` is a daemon's).
+    BrowserPrepared: Seat @ Hello => "a browser seat holds no prepared sessions: prepare not served",
     BrowserOneSeat: Prover @ Hello => "a browser seat is a session's one seat",
     BrowserTransport: Prover @ Hello => "a browser seat is reached over WebRTC Direct, WebTransport, wss or a relay",
     NativeTransport: Prover @ Hello => "a daemon seat is reached over TCP (or runs in the prover's process)",
@@ -736,9 +738,10 @@ pub const fn serve(r: &Request, s: &Session) -> Result<(), Rule> {
 
 /// The verdict on a deployment carrying session `s` ([`session`] being satisfied). A daemon's
 /// operator may serve less than this (`NotaryLimits`: tails, the split key exchange and holding
-/// the connection are switches, off by default; engines and servers are lists); those are the
-/// operator's refusals, each with its own message at the hello, not combinations that do not
-/// exist. A browser seat has no switches: what it does not serve is in the table.
+/// the connection and holding prepared sessions are switches, off by default; engines and servers
+/// are lists); those are the operator's refusals, each with its own message at the hello, not
+/// combinations that do not exist. A browser seat has no switches: what it does not serve is in
+/// the table.
 pub const fn deploy(s: &Session, d: &Deployment) -> Result<(), Rule> {
     let two = matches!(s.parties, Parties::TwoParty);
     match d.seat {
@@ -754,6 +757,9 @@ pub const fn deploy(s: &Session, d: &Deployment) -> Result<(), Rule> {
             }
             if matches!(s.binding, Binding::Seat) {
                 return Err(Rule::BrowserConnection);
+            }
+            if matches!(s.bind, BindAt::Message) {
+                return Err(Rule::BrowserPrepared);
             }
             if matches!(d.transport, Transport::InProcess | Transport::Tcp) {
                 return Err(Rule::BrowserTransport);
@@ -804,6 +810,88 @@ pub const fn verdict(c: &Combination) -> Result<(), Rule> {
 pub fn servable_by(r: &Request, engine: Engine, seat: SeatKind) -> bool {
     Session::all().any(|s| s.engine == engine && serve(r, &s).is_ok() && Deployment::all().any(|d| d.seat == seat && deploy(&s, &d).is_ok()))
 }
+
+/// What a property of a combination means for whoever relies on its answer: whose collusion (or
+/// failure) a forged answer needs, and what else follows. `docs/DESIGN.md` section 7 is printed
+/// from [`TRUST`] (`--example combos -- --design`), each entry with the combinations the table has
+/// it in, so the document describes no configuration the table refuses, and a supported
+/// combination none of these describes fails this module's tests.
+#[derive(Clone, Copy)]
+pub struct Trust {
+    /// The property's name in the printed table.
+    pub name: &'static str,
+    /// Which combinations have it.
+    pub applies: fn(&Request, &Session, &Deployment) -> bool,
+    /// What a forged answer needs (`unchanged`: what the combination's other properties say).
+    pub forge: &'static str,
+    /// What else follows.
+    pub also: &'static str,
+}
+
+/// The trust statements, the two modes first: every supported combination has exactly one of
+/// those two, and each later entry changes or adds to what its mode says.
+pub const TRUST: &[Trust] = &[
+    Trust {
+        name: "Self-proving (mode A)",
+        applies: |r, _, _| matches!(r.mode, Mode::SelfProving),
+        forge: "the submitter (the requester) and the seat together",
+        also: "The requester is fooled by nobody but itself; consumers trust the pair.",
+    },
+    Trust {
+        name: "Pool (mode B)",
+        applies: |r, _, _| matches!(r.mode, Mode::Pool),
+        forge: "the claimant and the seat; a seat's operator can claim with a fresh key, so in effect the seat alone",
+        also: "A pool answer is as good as its seat. The prover sees every request byte. Extra prover keys add nothing.",
+    },
+    Trust {
+        name: "Authenticated engine",
+        applies: |_, s, _| matches!(s.engine, Engine::Authenticated),
+        forge: "unchanged",
+        also: "Nobody reads the response before it is committed.",
+    },
+    Trust {
+        name: "Asymmetric engine",
+        applies: |_, s, _| matches!(s.engine, Engine::Asymmetric),
+        forge: "unchanged",
+        also: "A deviating prover can read the response early, walk away and retry: rerolling is not prevented.",
+    },
+    Trust {
+        name: "Proved tail",
+        applies: |r, _, _| matches!(r.shape, Shape::ProvedTail),
+        forge: "the same pair; the seat alone if it is on the prover's network path",
+        also: "That seat can send another tail (every header after the credential's line, and the body, at any length) under the requester's credential and request line, unseen: a proved-tail answer is as good as its seat.",
+    },
+    Trust {
+        name: "Prover-held tail",
+        applies: |r, _, _| matches!(r.shape, Shape::ProverTail),
+        forge: "unchanged",
+        also: "The body is attested only by its length.",
+    },
+    Trust {
+        name: "Fact",
+        applies: |r, _, _| !matches!(r.disclosure, Disclosure::Full),
+        forge: "the submitter and the seat, with no on-chain check of the response",
+        also: "The seat sees all of the response but one field; the response is never public.",
+    },
+    Trust {
+        name: "Fact without a subject",
+        applies: |r, _, _| matches!(r.disclosure, Disclosure::Fact),
+        forge: "unchanged",
+        also: "The fact is about whoever's credential is in the template, not about the requester.",
+    },
+    Trust {
+        name: "Response check",
+        applies: |r, _, _| !matches!(r.check, Check::Off),
+        forge: "unchanged",
+        also: "Adds attribution (FAULTED) and, for a pool request, the claimant's bond.",
+    },
+    Trust {
+        name: "Attested seat (section 8)",
+        applies: |_, _, d| matches!(d.seat, SeatKind::Attested),
+        forge: "the submitter and a seat whose measured code misbehaves, or a broken TEE (Intel, the cloud's firmware, physical access, side channels)",
+        also: "Removes trust in the seat's operator, adds a vendor.",
+    },
+];
 
 /// Mixed-radix enumeration: the `k`-th value of an axis from a running index.
 fn pick<T: Copy>(all: &[T], i: &mut usize) -> T {
@@ -1086,6 +1174,12 @@ mod tests {
         // A browser seat carries a joint session over its four transports, in both formats.
         let s = Session::all().find(|s| serve(&joint, s).is_ok()).unwrap();
         assert_eq!(Deployment::all().filter(|d| d.seat == SeatKind::Browser && deploy(&s, d).is_ok()).count(), 4 * 2);
+        // The same session bound by a message: a daemon's or an attested seat's, never a tab's.
+        let late = Session { bind: BindAt::Message, ..s };
+        assert_eq!((s.bind, serve(&joint, &late)), (BindAt::Hello, Ok(())));
+        for d in Deployment::all().filter(|d| deploy(&s, d).is_ok()) {
+            assert_eq!(deploy(&late, &d), if d.seat == SeatKind::Browser { Err(Rule::BrowserPrepared) } else { Ok(()) }, "{d:?}");
+        }
     }
 
     /// A pool prover's daemon: it can serve a request only with an engine and a seat that some
@@ -1105,6 +1199,25 @@ mod tests {
         let tail = Request { disclosure: Disclosure::Full, ..tail };
         assert!(servable_by(&tail, Engine::Authenticated, SeatKind::Daemon));
         assert!(!servable_by(&tail, Engine::Authenticated, SeatKind::Browser));
+    }
+
+    /// The trust statements cover the table and nothing else: every supported combination has
+    /// its mode's statement (exactly one of the two) and its engine's, and every statement is
+    /// about some supported combination.
+    #[test]
+    fn every_supported_combination_has_its_trust_stated() {
+        let has = |c: &Combination, t: &Trust| (t.applies)(c.request.as_ref().unwrap(), &c.session, &c.deployment);
+        let mut used = [false; TRUST.len()];
+        for c in Combination::supported() {
+            assert_eq!(TRUST[..2].iter().filter(|t| has(&c, t)).count(), 1, "{c:?}: one mode's statement");
+            assert_eq!(TRUST[2..4].iter().filter(|t| has(&c, t)).count(), 1, "{c:?}: its engine's statement");
+            for (i, t) in TRUST.iter().enumerate() {
+                used[i] |= has(&c, t);
+            }
+        }
+        for (t, used) in TRUST.iter().zip(used) {
+            assert!(used, "{}: a trust statement about no supported combination", t.name);
+        }
     }
 
     /// The byte encodings the accounts and the statement use.

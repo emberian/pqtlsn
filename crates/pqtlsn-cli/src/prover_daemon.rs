@@ -88,6 +88,7 @@
 use crate::finish::{chore, Chore, Role};
 use pqtlsn_mpc::chain::{base58, base58_decode, base64_decode, ChainView, Endpoint};
 use pqtlsn_sol_wire::account::request as rq;
+use pqtlsn_sol_wire::combos;
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -101,6 +102,20 @@ enum Reach {
     /// Through the relay: the seat's own address, which names its pairing and fragment files.
     Relay([u8; 32]),
 }
+
+impl Reach {
+    /// What runs a seat reached this way, on the table's axis: a daemon (attested or not) over
+    /// TCP, a browser tab directly or through the relay.
+    const fn seat_kind(&self) -> combos::SeatKind {
+        match self {
+            Self::Tcp(_) => combos::SeatKind::Daemon,
+            Self::Direct | Self::Relay(_) => combos::SeatKind::Browser,
+        }
+    }
+}
+
+/// The engine of every session this daemon runs: `pqtlsn prove --engine` is given it by name.
+const ENGINE: combos::Engine = combos::Engine::Authenticated;
 
 #[derive(Debug)]
 struct Config {
@@ -230,6 +245,24 @@ fn url_of(d: &[u8]) -> Option<String> {
 }
 
 /// Why this daemon will not serve a request, or how it reaches the request's seat.
+///
+/// # Seam contract: daemon to chain
+///
+/// *The daemon guarantees:* it claims (and under a check bonds for) a request only after this
+/// function took it: a pool request, open or a lapsed claim, before its deadline, at a fee and a
+/// bond its operator accepts, whose policy the table of combinations takes
+/// ([`combos::request`]) and a session of this daemon's engine serves over the request's seat
+/// ([`combos::servable_by`]), whose template is the plain GET of its URL and whose server
+/// identity is that URL's host with the pinned key. After a claim it sends only the chores of
+/// `crate::finish` for requests it claimed.
+///
+/// *It assumes:* the view its endpoints agree on. A view that lies can make it claim a request
+/// it cannot then commit; what it commits is still only what its session with the seat produced.
+///
+/// *A breach is caught by* `tests::serves_only_what_it_is_configured_and_able_to` (every
+/// refusal, the table's among them, and every pool policy the program takes being servable);
+/// the pool policies themselves run end to end, claim and bond included, in
+/// `sol/client/tests/matrix.rs` `run`.
 fn servable(c: &Config, me: &[u8; 32], d: &[u8], slot: u64) -> Result<(String, Reach), String> {
     if d.get(..8) != Some(&rq::MAGIC[..]) {
         return Err("not a request of this layout".into());
@@ -237,6 +270,12 @@ fn servable(c: &Config, me: &[u8; 32], d: &[u8], slot: u64) -> Result<(String, R
     if d.len() < rq::HEAD_LEN || d[rq::MODE] != rq::MODE_POOL {
         return Err("not a pool request".into());
     }
+    // The request's policy, by the one table every component decides by
+    // (`pqtlsn_sol_wire::combos`): one the program takes. Whether the session this daemon runs
+    // serves it over the request's seat is asked below, once the seat is known; both before the
+    // claim, which under a check posts a bond.
+    let policy = combos::Request::read(d).ok_or("a policy this build does not know")?;
+    combos::request(&policy).map_err(|rule| rule.why().to_string())?;
     if slot >= u64_at(d, rq::DEADLINE_SLOT) {
         return Err("past its deadline".into());
     }
@@ -277,6 +316,9 @@ fn servable(c: &Config, me: &[u8; 32], d: &[u8], slot: u64) -> Result<(String, R
         return Err("its SERVER_ID is not its URL's host with its pinned key".into());
     }
     let reach = c.seats.get(&key_at(d, rq::SEAT)).cloned().ok_or("a seat this daemon cannot reach")?;
+    if !combos::servable_by(&policy, ENGINE, reach.seat_kind()) {
+        return Err(format!("no session of the {} engine serves its policy over this seat ({})", ENGINE.name(), reach.seat_kind().name()));
+    }
     Ok((url_text, reach))
 }
 
@@ -465,6 +507,7 @@ pub(crate) fn prover_daemon(path: &str) -> Result<(), String> {
                 let mut cmd = std::process::Command::new(&exe);
                 cmd.args(["prove", "--public-server", "--rpc", &c.rpc.join(","), "--program", &c.program, "--keypair"]).arg(&c.keypair);
                 cmd.args(["--request", &r, "--url", &url, "--timeout", &c.timeout_s.to_string(), "--work"]).arg(&work);
+                cmd.args(["--engine", ENGINE.name()]);
                 cmd.arg("--sol-client").arg(&sol_client);
                 if c.mainnet_ack {
                     cmd.arg("--mainnet-public-and-upgradeable");
@@ -769,6 +812,21 @@ mod tests {
         assert!(servable(&c, &me, &checked, 10).unwrap_err().contains("bond of 1050"), "max_bond defaults to 0");
         assert!(servable(&Config { max_bond: 1_049, ..config() }, &me, &checked, 10).is_err());
         assert!(servable(&Config { max_bond: 1_050, ..config() }, &me, &checked, 10).is_ok());
+        // The policy is the table's to judge (`pqtlsn_sol_wire::combos`), before any claim: a
+        // byte no axis has, a policy the program would not have created (here a pool request
+        // with a tail), and a policy no session of this daemon's engine serves over the seat.
+        let ok = request("https://api.kraken.com/0/public/Time");
+        let mut unknown = ok.clone();
+        unknown[rq::CHECK] = rq::CHECK_CLOSE;
+        assert!(servable(&c, &me, &unknown, 10).unwrap_err().contains("does not know"));
+        let mut tail = ok.clone();
+        tail[rq::REQUEST_SHAPE] = rq::SHAPE_PROVER_TAIL;
+        assert_eq!(servable(&c, &me, &tail, 10).unwrap_err(), combos::Rule::PoolTail.why());
+        for r in combos::Request::all().filter(|r| r.mode == combos::Mode::Pool && combos::request(r).is_ok()) {
+            for seat in [combos::SeatKind::Daemon, combos::SeatKind::Browser] {
+                assert!(combos::servable_by(&r, ENGINE, seat), "{r:?} over a {} seat: this daemon would never serve it", seat.name());
+            }
+        }
     }
 
     /// Review 2.1: a request this daemon failed on is tried again after `retry_s`, at most

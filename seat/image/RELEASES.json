@@ -1,5 +1,44 @@
 {
  "format": 1,
  "about": "Every released seat image: its commit, what a rebuild of that commit must give, and each measurement seen for it on real hardware with its evidence. seat/image/verify.sh checks a rebuild against it; seat/image/releases.py lint checks the file against itself. Nothing is listed that was not built from a commit by build.sh's release variant.",
- "releases": []
+ "releases": [
+  {
+   "deployment": "devnet",
+   "commit": "cd508eaa1394e18c67dd02107007ba056954a9a0",
+   "date": "2026-12-11",
+   "seat_efi_sha256": "42b60edd31e3f51f2a08cd9240c9b4c54142e681cd1aa34e6f9f55082b6512cb",
+   "rtmr1": "6d9b88f5fbcec914aab278136b75717c4d531527248ba7e24f13739f715f625563ec1bc4f62a2e49b1fabda232f3f364",
+   "rtmr2": "0f2f3165abec98b2c4d40892c24681a30410c03f5f32183042da4205b5c8a69ce457cd40026ceb9c0f36187f2de32040",
+   "platforms": []
+  },
+  {
+   "deployment": "devnet-public",
+   "commit": "cd508eaa1394e18c67dd02107007ba056954a9a0",
+   "date": "2026-12-11",
+   "seat_efi_sha256": "a987aca18a6e35f799f6175d8dec6df379b0320ac583cbdc4eb7164bf7d84867",
+   "rtmr1": "5b91640e1712e4bf0a8b2bf5b390f1544ea46ce5557d989f1fb9854e62afed78b190537c07052c285b0b5597b81359b4",
+   "rtmr2": "16fa5158a816630cb4e33e776337204358349a9e9afd888871887a52ba7c3c391ce51d3b6ddb69f14837bf5c25f7d16e",
+   "platforms": [
+    {
+     "name": "devnet-public/c4-standard-2/f21e6b48",
+     "machine_type": "c4-standard-2",
+     "zone": "europe-west4-a",
+     "first_seen": "2026-12-11",
+     "mrtd": "f21e6b48743fe14c2d090078ca1197f09ae4c99438677f2c79901ef80e2aeefe2f9a7eb6e3eb3b5047c4f1511731e5d3",
+     "rtmr0": "f02b427bdcb260ba393b2c4d76ceedb7c1fa2fa036ce5fefe370ebb0065356e8cc3d511931c94bb498236287db30eea4",
+     "rtmr3": "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+     "mrconfigid": "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+     "mrownerconfig": "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+     "td_attributes": "0000001000000000",
+     "xfam": "e702060000000000",
+     "measurement": "b5efe1344909b014d0429515a8e278fa1bfbba4a71665131453633dd7fb86b55",
+     "evidence": {
+      "quote": "gcp-2026-12-11/devnet-public.c4-standard-2.f21e6b48.quote",
+      "event_log": "gcp-2026-12-11/devnet-public.c4-standard-2.f21e6b48.ccel",
+      "launch_endorsement": "https://storage.googleapis.com/gce_tcb_integrity/ovmf_x64_csm/tdx/f21e6b48743fe14c2d090078ca1197f09ae4c99438677f2c79901ef80e2aeefe2f9a7eb6e3eb3b5047c4f1511731e5d3.binarypb"
+     }
+    }
+   ]
+  }
+ ]
 }

@@ -6,7 +6,8 @@ quote reports, and the RTMR1 a GCP TDX boot of a seat image will report, predict
         every event (register, type, SHA-384, description), then RTMR0..3 folded from the log; with --quote, each
         compared with the quote's register (exit status 1 on any difference)
     eventlog.py predict <quote.bin> <ccel.bin | serial.log> <gpt.bin> <measure.json>
-        the measurement SHA-256(MRTD || RTMR0 || RTMR1 || RTMR2) the image measure.json describes will report on the
+        the measurement (version 2: SHA-256("pqtlsn/measurement/v2" || MRTD || RTMR0 || RTMR1 || RTMR2 || RTMR3 ||
+        MRCONFIGID || MROWNERCONFIG || TDATTRIBUTES || XFAM)) the image measure.json describes will report on the
         host and shape that made the reference quote and log: MRTD from the quote, RTMR0 replayed from the log
         (firmware, shape, boot variables: none of it the image's), RTMR1 as `rtmr1` below, RTMR2 measure.py's
         model of a TD with a vTPM (GCP's TDX VMs have one: the Linux EFI stub's PCR 9 events then go to the vTPM only)
@@ -128,13 +129,18 @@ def cmd_rtmr1(argv):
 def cmd_predict(argv):
     q = open(argv[0], "rb").read()
     td = 48 if q[0] == 4 else 54
-    mrtd = q[td + 136:td + 184]
+    f = lambda at, n: q[td + at:td + at + n]  # noqa: E731  (offsets: crates/pqtlsn-attest/src/quote.rs, td::)
     evs = events(read_log(argv[1]))
     m = json.load(open(argv[3]))
-    regs = [mrtd, replay(evs)[0], predicted_rtmr1(evs, open(argv[2], "rb").read(), m), bytes.fromhex(m["rtmr2_model_with_vtpm"])]
-    for name, r in zip(["MRTD", "RTMR0", "RTMR1", "RTMR2"], regs):
-        print(f"{name:5} {r.hex()}")
-    print(f"measurement {hashlib.sha256(b''.join(regs)).hexdigest()}")
+    # The platform's part from the reference boot (RTMR0 replayed from its log, the rest as its quote
+    # reports them: set by the host and the firmware, none of it the image's), the image's part predicted.
+    regs = [("MRTD", f(136, 48)), ("RTMR0", replay(evs)[0]), ("RTMR1", predicted_rtmr1(evs, open(argv[2], "rb").read(), m)),
+            ("RTMR2", bytes.fromhex(m["rtmr2_model_with_vtpm"])), ("RTMR3", f(472, 48)), ("MRCONFIGID", f(184, 48)),
+            ("MROWNERCONFIG", f(280, 48)), ("TDATTRIBUTES", f(120, 8)), ("XFAM", f(128, 8))]
+    for name, r in regs:
+        print(f"{name:13} {r.hex()}")
+    # pqtlsn_attest::binding::measurement (version 2).
+    print(f"measurement {hashlib.sha256(b'pqtlsn/measurement/v2' + b''.join(r for _, r in regs)).hexdigest()}")
 
 
 if __name__ == "__main__":

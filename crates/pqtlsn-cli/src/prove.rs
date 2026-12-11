@@ -523,8 +523,37 @@ pub(crate) fn server_spki(url: &HttpsUrl, roots: &[std::path::PathBuf]) -> Resul
         .ok_or_else(|| format!("{}: no server key in the certificate chain", url.host))
 }
 
+/// The policy of the request [`create_request`] makes when no flag chooses another (`--fact`,
+/// `--subject-pointer`, `--check`): the requester proving for itself, one joint request, the
+/// response disclosed, no response check. The bridge's jobs ask exactly this.
+pub(crate) const DEFAULT_POLICY: pqtlsn_sol_wire::combos::Request = {
+    use pqtlsn_sol_wire::combos::{Check, Disclosure, Mode, ProverPay, Request, Shape};
+    Request { mode: Mode::SelfProving, disclosure: Disclosure::Full, shape: Shape::Joint, check: Check::Off, prover_pay: ProverPay::OnAnswer }
+};
+
 /// `CreateRequest` in mode A through the client; the new request's address.
 fn create_request(a: &ProveArgs, client: &SolClient, url: &HttpsUrl) -> Result<String, String> {
+    // The policy the flags ask, by the one table every component decides by
+    // (`pqtlsn_sol_wire::combos::request`, the program's own rule at `CreateRequest`): refused
+    // here with the table's message, before the client is run or anything is signed.
+    {
+        use pqtlsn_sol_wire::combos::{request, Check, Disclosure, Request};
+        let policy = Request {
+            disclosure: match (&a.fact, &a.subject_pointer) {
+                (None, _) => Disclosure::Full,
+                (Some(_), None) => Disclosure::Fact,
+                (Some(_), Some(_)) => Disclosure::FactWithSubject,
+            },
+            check: match a.check.as_deref() {
+                None | Some("none") => Check::Off,
+                Some("tags") => Check::Tags,
+                Some("tags-close") => Check::TagsAndClose,
+                Some(_) => return Err("--check: none, tags or tags-close".into()),
+            },
+            ..DEFAULT_POLICY
+        };
+        request(&policy).map_err(|rule| rule.why().to_string())?;
+    }
     if a.fact.is_some() {
         eprintln!(
             "pqtlsn prove: a fact request: the chain gets only the fact; the seat sees every byte of the response but the value{}",
@@ -736,9 +765,8 @@ pub(crate) fn prove(a: &ProveArgs) -> Result<(), String> {
     })?;
     let request_key = b58_32("--request", &request)?;
     let is_fact = view.account(&request_key).map_err(|e| e.to_string())?.and_then(|d| d.get(rq::DISCLOSURE).copied()) == Some(rq::DISCLOSE_FACT);
-    if is_fact && a.engine.engine() != Engine::Asymmetric {
-        return Err("a fact is proved under the asymmetric engine: --engine asymmetric".into());
-    }
+    // Whether the engine chosen serves the request's policy is the table's to say
+    // (`pqtlsn_sol_wire::combos::serve`, in `notarize`, before anything is dialed).
     if a.hold_fact && !is_fact {
         return Err("--hold-fact is for a fact request".into());
     }

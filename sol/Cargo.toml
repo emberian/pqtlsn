@@ -21,3 +21,12 @@ overflow-checks = true
 opt-level = 3
 [profile.test.package.pqtlsn-crypto]
 opt-level = 3
+# The matrix runs whole sessions (`client/tests/matrix.rs`): the session code is optimized there too.
+[profile.dev.package.pqtlsn-mpc]
+opt-level = 3
+[profile.test.package.pqtlsn-mpc]
+opt-level = 3
+[profile.dev.package.pqtlsn-tls]
+opt-level = 3
+[profile.test.package.pqtlsn-tls]
+opt-level = 3

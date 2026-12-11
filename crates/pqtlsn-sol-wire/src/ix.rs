@@ -207,6 +207,29 @@ pub struct CreateRequest<'a> {
 }
 
 impl<'a> CreateRequest<'a> {
+    /// The policy these terms ask for, on the axes of the table of combinations
+    /// ([`crate::combos::Request`]); `None` for a byte no axis has. The subject flag counts under
+    /// a fact only (elsewhere the fact policy must be zero, which the program checks beside this).
+    #[must_use]
+    pub const fn policy(&self) -> Option<crate::combos::Request> {
+        let subject = self.disclosure == crate::account::request::DISCLOSE_FACT && self.fact_policy[0] & crate::fact::SUBJECT_FLAG != 0;
+        crate::combos::Request::of(self.mode, self.disclosure, subject, self.shape, self.check, self.prover_pay)
+    }
+
+    /// Why the program refuses these terms' policy, if it does ([`crate::combos::request`], the
+    /// rule the program itself applies at `CreateRequest`), for a client or a page to say before
+    /// it signs or sends anything.
+    #[must_use]
+    pub const fn refusal(&self) -> Option<&'static str> {
+        match self.policy() {
+            None => Some("the request's policy holds a value this build does not know"),
+            Some(p) => match crate::combos::request(&p) {
+                Ok(()) => None,
+                Err(rule) => Some(rule.why()),
+            },
+        }
+    }
+
     /// Bytes [`Self::encode`] writes, the tag included.
     #[must_use]
     pub const fn len(&self) -> usize {

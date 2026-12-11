@@ -28,7 +28,7 @@ the bridge and the pages call it. `sol/client/tests/matrix.rs` runs every suppor
 | deployment | `TxFormat` | legacy, v1 |
 
 108 policies, 36288 session configurations, 36 deployments. `CreateRequest` takes 17 policies; the hello admits 682 session
-configurations (216 of them chain-ordered); 8568 combinations of a policy, a session and a deployment are supported.
+configurations (216 of them chain-ordered); 6552 combinations of a policy, a session and a deployment are supported.
 
 ## The policies `CreateRequest` takes, and what serves each
 
@@ -54,7 +54,8 @@ configurations (216 of them chain-ordered); 8568 combinations of a policy, a ses
 
 Every session for a request is chain-ordered, one seat, `TLS_CHACHA20_POLY1305_SHA256`, the key exchange shared, the prover holding
 the connection; it runs at least the request's check, is bound at the hello or by a message, and samples its key either way.
-A daemon's operator may serve less (tails, engines and servers are its switches); a browser seat serves what its row says.
+A daemon's operator may serve less (tails, prepared sessions, engines and servers are its switches); a browser seat serves what
+its row says, bound at the hello.
 
 ## Every refusal
 
@@ -95,6 +96,7 @@ A combination not above is refused by the first of these that applies, at the ea
 | `BrowserTail` | seat | hello | a browser seat serves joint requests: tail not served |
 | `BrowserSplitHybrid` | seat | hello | a browser seat serves the shared key exchange: key exchange not served |
 | `BrowserConnection` | seat | hello | a browser seat cannot hold the server connection: connection not held |
+| `BrowserPrepared` | seat | hello | a browser seat holds no prepared sessions: prepare not served |
 | `BrowserOneSeat` | prover | hello | a browser seat is a session's one seat |
 | `BrowserTransport` | prover | hello | a browser seat is reached over WebRTC Direct, WebTransport, wss or a relay |
 | `NativeTransport` | prover | hello | a daemon seat is reached over TCP (or runs in the prover's process) |

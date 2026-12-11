@@ -225,6 +225,23 @@ fn str_field<'a>(v: &'a serde_json::Value, k: &str) -> Option<&'a str> {
 
 impl Bridge {
     /// The `pqtlsn prove` arguments for a job body, checked against this bridge's limits.
+    ///
+    /// # Seam contract: page to bridge
+    ///
+    /// *The bridge guarantees:* a job is one `pqtlsn prove` with the arguments built here and
+    /// nothing else of the page's. The page chooses no policy and no engine: every job asks
+    /// `prove`'s default (`prove::DEFAULT_POLICY`: self-proving, joint, the response disclosed,
+    /// unchecked) under its default engine, a combination the table has over either seat the
+    /// page can name (a daemon by TCP, a browser tab by WebRTC Direct). What the page can make
+    /// this machine spend, reach or publish is the module's text above.
+    ///
+    /// *It assumes of the page:* that it holds the token, and nothing more: what a job may
+    /// reach and spend is bounded here whatever the page sends.
+    ///
+    /// *A breach is caught by* `tests::a_job_asks_the_one_policy_the_page_can_have` (no argument
+    /// of a job changes the policy or the engine, and the table serves that policy both ways);
+    /// the policy itself runs end to end in `sol/client/tests/matrix.rs` `run`, as
+    /// `self/full/joint/off/on-answer`.
     fn prove_args(&self, body: &serde_json::Value, work: &std::path::Path) -> Result<Vec<String>, String> {
         let a = &self.args;
         let url = str_field(body, "url").ok_or("url")?;
@@ -562,6 +579,26 @@ mod tests {
         let mut first = [0u8; 12];
         s.read_exact(&mut first).unwrap();
         assert_eq!(&first, b"HTTP/1.1 401");
+    }
+
+    /// The page has no say in the policy: no job carries a flag of `pqtlsn prove` that changes
+    /// the request's policy or the session's engine, whatever fields the page adds, and the one
+    /// policy a job then asks is in the table of combinations for both ways of reaching a seat.
+    #[test]
+    fn a_job_asks_the_one_policy_the_page_can_have() {
+        use pqtlsn_sol_wire::combos::{self, Engine, SeatKind};
+        let (b, _) = bridge_for_test();
+        let job = serde_json::json!({ "url": "https://1.1.1.1/", "seat": "S", "pointer": "/a", "seat_tcp": "1.2.3.4:5", "response_is_public": true,
+            "seat_fee": 300, "fact": "at-least:1", "check": "tags", "engine": "resumption", "subject_pointer": "/b", "data": "x", "proved_tail": true });
+        let argv = b.prove_args(&job, std::path::Path::new("w")).unwrap();
+        for flag in ["--fact", "--subject-pointer", "--subject-type", "--check", "--engine", "--data", "--hold-fact"] {
+            assert!(!argv.iter().any(|a| a == flag), "{flag} reaches prove from the page");
+        }
+        let policy = crate::prove::DEFAULT_POLICY;
+        assert_eq!(combos::request(&policy), Ok(()));
+        for seat in [SeatKind::Daemon, SeatKind::Browser] {
+            assert!(combos::servable_by(&policy, Engine::Authenticated, seat), "{}", seat.name());
+        }
     }
 
     #[test]

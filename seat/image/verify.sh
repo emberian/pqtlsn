@@ -4,14 +4,25 @@
 #   seat/image/verify.sh <deployment> <commit>
 #
 # Needs no cloud account: an x86_64 Linux machine with git, python3, curl, ar, tar, xz and rustup.
-# The build is build.sh's release variant: the commit's export and nothing else. Run it from a
-# checkout of that commit (a release is built by the commit's own recipe). Exit status 0: the same
-# image; 1: it differs; 2: that commit is not a listed release (the hashes built are printed).
+# Run it from a checkout of the newest main: the history read is this checkout's, which lists releases
+# made after it was written. The build is the commit's own: build.sh's release variant, run from a clone
+# of this repository checked out at that commit (seat/image/target/verify/<commit>), which builds the
+# commit's export and nothing else. Exit status 0: the same image; 1: it differs; 2: that commit is not
+# a listed release (the hashes built are printed).
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd -P)"
-[ $# = 2 ] || { sed -n '2,9p' "$0" >&2; exit 2; }
+[ $# = 2 ] || { sed -n '2,11p' "$0" >&2; exit 2; }
 dep="$1"
-commit="$(git -C "$here" rev-parse --verify --quiet "$2^{commit}")" || { echo "no commit $2 in this repository" >&2; exit 2; }
+root="$(cd "$here/../.." && pwd -P)"
+commit="$(git -C "$root" rev-parse --verify --quiet "$2^{commit}")" || { echo "no commit $2 in this repository" >&2; exit 2; }
 python3 "$here/releases.py" lint
-SEAT_VARIANT=release SEAT_DEPLOYMENT="$dep" SEAT_COMMIT="$commit" "$here/build.sh" >&2
-python3 "$here/releases.py" check "$dep" "$commit" "$here/target/out/$dep"
+clone="$here/target/verify/$commit"
+rm -rf "$clone"
+mkdir -p "$here/target/verify" "$here/target/dl"
+git clone -q --no-checkout "$root" "$clone"
+git -C "$clone" -c advice.detachedHead=false checkout -q --detach "$commit"
+# The downloads are shared: build.sh checks each against the commit's pins.txt before use.
+mkdir -p "$clone/seat/image/target"
+ln -s "$here/target/dl" "$clone/seat/image/target/dl"
+SEAT_VARIANT=release SEAT_DEPLOYMENT="$dep" SEAT_COMMIT="$commit" "$clone/seat/image/build.sh" >&2
+python3 "$here/releases.py" check "$dep" "$commit" "$clone/seat/image/target/out/$dep"

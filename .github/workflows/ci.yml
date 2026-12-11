@@ -71,6 +71,8 @@ jobs:
         run: |
           cargo run --locked -q -p pqtlsn-sol-wire --example combos | diff -u docs/COMBINATIONS.md -
           cargo run --locked -q -p pqtlsn-sol-wire --example combos -- --json | diff -u explorer/combos.json -
+          # docs/DESIGN.md's list of policies (section 6) and its trust table (section 7) are printed from the same table.
+          cargo run --locked -q -p pqtlsn-sol-wire --example combos -- --design docs/DESIGN.md | diff -u docs/DESIGN.md -
       - name: the explorer's layouts and fixtures are what the wire crate prints, and its tests
         # The page tests (Playwright) skip here; they run where Playwright is installed.
         run: |
@@ -79,7 +81,7 @@ jobs:
           node --test explorer/test/crypto.test.mjs explorer/test/decode.test.mjs explorer/test/sources.test.mjs explorer/test/page.test.mjs explorer/test/open.test.mjs
       - name: the seat page's scripts (no browser)
         # seat/prove.test.mjs drives a browser and runs where Playwright is installed.
-        run: node --test seat/solana-rpc-429.test.mjs seat/wss-close.test.mjs seat/release-open.test.mjs
+        run: node --test seat/solana-rpc-429.test.mjs seat/wss-close.test.mjs seat/release-open.test.mjs seat/run-chain.test.mjs
       - name: pqtlsn-cli
         run: |
           cargo build --locked -p pqtlsn-cli

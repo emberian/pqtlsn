@@ -5,11 +5,15 @@
 //! ```text
 //! cargo run -q -p pqtlsn-sol-wire --example combos > docs/COMBINATIONS.md
 //! cargo run -q -p pqtlsn-sol-wire --example combos -- --json > explorer/combos.json
+//! cargo run -q -p pqtlsn-sol-wire --example combos -- --design docs/DESIGN.md > /tmp/DESIGN.md && mv /tmp/DESIGN.md docs/DESIGN.md
 //! ```
 //!
-//! CI regenerates both and fails on any difference, so a change to the table is a diff of those
-//! files. The pages read the JSON (`seat/prove`, the explorer): their forms offer what the table
-//! supports and say the table's message for what it refuses.
+//! CI regenerates all three and fails on any difference, so a change to the table is a diff of
+//! those files. The pages read the JSON (`seat/prove`, the explorer): their forms offer what the
+//! table supports and say the table's message for what it refuses. `--design` prints the design
+//! document with its two generated parts (between `<!-- combos:policies -->` and
+//! `<!-- combos:trust -->` markers) written again from the table: which policies exist, and what
+//! each configuration means for whoever relies on an answer ([`TRUST`]).
 
 use pqtlsn_sol_wire::combos::*;
 use std::fmt::Write;
@@ -118,7 +122,8 @@ fn markdown() -> String {
     o.push_str(
         "\nEvery session for a request is chain-ordered, one seat, `TLS_CHACHA20_POLY1305_SHA256`, the key exchange shared, the prover holding\n\
          the connection; it runs at least the request's check, is bound at the hello or by a message, and samples its key either way.\n\
-         A daemon's operator may serve less (tails, engines and servers are its switches); a browser seat serves what its row says.\n\n",
+         A daemon's operator may serve less (tails, prepared sessions, engines and servers are its switches); a browser seat serves what\n\
+         its row says, bound at the hello.\n\n",
     );
     o.push_str("## Every refusal\n\nA combination not above is refused by the first of these that applies, at the earliest point where every axis the rule reads is known.\n\n");
     o.push_str("| rule | refused by | at | message |\n|---|---|---|---|\n");
@@ -155,8 +160,21 @@ fn json() -> String {
     o.push_str("\n],\n\"policies\":[\n");
     let all: Vec<String> = Request::all()
         .map(|r| {
+            // `key`: the policy as a request account holds it (mode, disclosure, the fact
+            // policy's subject flag, shape, check, prover pay, as bytes), for a page that reads
+            // an account to find its row without an encoding of its own.
+            let key = format!(
+                "{}.{}.{}.{}.{}.{}",
+                r.mode as u8,
+                r.disclosure.byte(),
+                u8::from(r.disclosure == Disclosure::FactWithSubject),
+                r.shape as u8,
+                r.check as u8,
+                r.prover_pay as u8
+            );
             let head = format!(
-                "{{\"mode\":{},\"disclosure\":{},\"shape\":{},\"check\":{},\"prover_pay\":{}",
+                "{{\"key\":{},\"mode\":{},\"disclosure\":{},\"shape\":{},\"check\":{},\"prover_pay\":{}",
+                js(&key),
                 js(r.mode.name()),
                 js(r.disclosure.name()),
                 js(r.shape.name()),
@@ -183,6 +201,91 @@ fn json() -> String {
     o
 }
 
+/// The supported policies, grouped by who proves, what is disclosed and the request's shape: one
+/// line each with what the table has for it.
+fn design_policies() -> String {
+    let rows = rows();
+    let mut o = String::new();
+    let mut seen: Vec<(Mode, Disclosure, Shape)> = Vec::new();
+    for Row { r, .. } in &rows {
+        let key = (r.mode, r.disclosure, r.shape);
+        if seen.contains(&key) {
+            continue;
+        }
+        seen.push(key);
+        let group: Vec<&Row> = rows.iter().filter(|x| (x.r.mode, x.r.disclosure, x.r.shape) == key).collect();
+        let sessions: Vec<Session> = group.iter().flat_map(|x| x.sessions.iter().copied()).collect();
+        let requests: Vec<Request> = group.iter().map(|x| x.r).collect();
+        let _ = writeln!(
+            o,
+            "- {}, {}, {}: engine {}; check {}; prover paid {}; seat {}.",
+            r.mode.name(),
+            r.disclosure.name(),
+            r.shape.name(),
+            set(Engine::ALL, &sessions, |s| s.engine, Engine::name).join(" or "),
+            set(Check::ALL, &requests, |r| r.check, Check::name).join(", "),
+            set(ProverPay::ALL, &requests, |r| r.prover_pay, ProverPay::name).join(" or "),
+            seats(&sessions).join(", "),
+        );
+    }
+    o
+}
+
+/// On which axes the combinations `some` take fewer values than `all` do, with those values: the
+/// combinations a trust statement is about, as the table has them.
+fn scope(some: &[Combination], all: &[Combination]) -> String {
+    let mut parts = Vec::new();
+    macro_rules! axis {
+        ($label:literal, $t:ident, $get:expr) => {
+            let (here, there) = (set($t::ALL, some, $get, $t::name), set($t::ALL, all, $get, $t::name));
+            if here.len() < there.len() {
+                parts.push(format!("{} {}", $label, here.join(", ")));
+            }
+        };
+    }
+    axis!("mode", Mode, |c: &Combination| c.request.unwrap().mode);
+    axis!("disclosure", Disclosure, |c: &Combination| c.request.unwrap().disclosure);
+    axis!("shape", Shape, |c: &Combination| c.request.unwrap().shape);
+    axis!("check", Check, |c: &Combination| c.request.unwrap().check);
+    axis!("engine", Engine, |c: &Combination| c.session.engine);
+    axis!("seat", SeatKind, |c: &Combination| c.deployment.seat);
+    if parts.is_empty() {
+        "any".into()
+    } else {
+        parts.join("; ")
+    }
+}
+
+/// [`TRUST`] as the design's table: each statement with the combinations it is about.
+fn design_trust() -> String {
+    let all: Vec<Combination> = Combination::supported().collect();
+    let mut o = String::from("| Configuration | Exists with | A forged answer needs | Also |\n|---|---|---|---|\n");
+    for t in TRUST {
+        let some: Vec<Combination> = all.iter().filter(|c| (t.applies)(c.request.as_ref().unwrap(), &c.session, &c.deployment)).copied().collect();
+        if some.is_empty() {
+            continue;
+        }
+        let _ = writeln!(o, "| {} | {} | {} | {} |", t.name, scope(&some, &all), t.forge, t.also);
+    }
+    o
+}
+
+/// `text` with what lies between `<!-- combos:NAME -->` and `<!-- /combos:NAME -->` replaced by
+/// `body`.
+fn fill(text: &str, name: &str, body: &str) -> String {
+    let (open, close) = (format!("<!-- combos:{name} -->\n"), format!("<!-- /combos:{name} -->"));
+    let start = text.find(&open).unwrap_or_else(|| panic!("no {open}")) + open.len();
+    let end = start + text[start..].find(&close).unwrap_or_else(|| panic!("no {close}"));
+    format!("{}{body}{}", &text[..start], &text[end..])
+}
+
 fn main() {
-    print!("{}", if std::env::args().any(|a| a == "--json") { json() } else { markdown() });
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(i) = args.iter().position(|a| a == "--design") {
+        let path = args.get(i + 1).expect("--design <docs/DESIGN.md>");
+        let text = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{path}: {e}"));
+        print!("{}", fill(&fill(&text, "policies", &design_policies()), "trust", &design_trust()));
+        return;
+    }
+    print!("{}", if args.iter().any(|a| a == "--json") { json() } else { markdown() });
 }

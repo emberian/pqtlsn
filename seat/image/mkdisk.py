@@ -11,7 +11,10 @@ This one is byte for byte the GPT `sgdisk -U 7071746c-736e-5345-4154-00000000000
 2026-12-10 booted (docs/RUNNING_AN_ATTESTED_SEAT.md). `eventlog.py rtmr1` predicts RTMR1 from `--gpt-only`'s output.
 
 The file system is not measured (only the UKI's Authenticode is): it is made with `mkfs.vfat` and filled with
-`mcopy` (dosfstools, mtools). Then, for Google Cloud: `tar --format=oldgnu -Sczf disk.tar.gz disk.raw`.
+`mcopy` (dosfstools, mtools). It must be a FAT32 that firmware reads as one: a FAT's type is decided by its number
+of clusters, and FAT32 needs at least 65,525, so on this 128 MiB partition a cluster is one sector (mkfs.vfat's
+default, 8 sectors, gives 32,768 clusters, which TDVF reads as FAT16 and finds no BOOTX64.EFI). The count is
+checked after formatting. Then, for Google Cloud: `tar --format=oldgnu -Sczf disk.tar.gz disk.raw`.
 """
 import os
 import struct
@@ -54,6 +57,17 @@ def gpt():
     return primary, backup
 
 
+def fat32_clusters(path, at):
+    """The number of data clusters of the FAT32 file system at byte `at` of `path` (its BPB)."""
+    with open(path, "rb") as f:
+        f.seek(at)
+        b = f.read(SECTOR)
+    per_sector, per_cluster, reserved, fats = struct.unpack_from("<HBHB", b, 11)
+    total = struct.unpack_from("<H", b, 19)[0] or struct.unpack_from("<I", b, 32)[0]
+    fat_size = struct.unpack_from("<I", b, 36)[0]
+    return (total - reserved - fats * fat_size) // per_cluster
+
+
 def main():
     if len(sys.argv) < 3:
         sys.exit(__doc__)
@@ -68,8 +82,11 @@ def main():
         f.seek((DISK_SECTORS - 33) * SECTOR)
         f.write(backup)
     blocks = (PART_LAST - PART_FIRST + 1) * SECTOR // 1024
-    subprocess.run(["mkfs.vfat", "-F", "32", "-i", "50515453", "-n", "SEATESP", "--offset", str(PART_FIRST), tmp, str(blocks)],
+    subprocess.run(["mkfs.vfat", "-F", "32", "-s", "1", "-i", "50515453", "-n", "SEATESP", "--offset", str(PART_FIRST), tmp, str(blocks)],
                    check=True, stdout=subprocess.DEVNULL)
+    n = fat32_clusters(tmp, PART_FIRST * SECTOR)
+    if n < 65525:
+        sys.exit(f"{tmp}: a FAT32 of {n} clusters, which firmware reads as FAT16 (FAT32 needs at least 65,525)")
     img = f"{tmp}@@{PART_FIRST * SECTOR}"
     for d in ("::/EFI", "::/EFI/BOOT"):
         subprocess.run(["mmd", "-i", img, d], check=True)

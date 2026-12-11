@@ -59,6 +59,19 @@ function u(b, at, len) {
 /** A request template as seats receive it (`pqtlsn_tls::request::encode_template`): `u32 len ‖
  *  text with private bytes zeroed ‖ u32 count ‖ count × (u32 start, u32 end)`, big-endian. Null
  *  unless `b` is exactly one such encoding with its private bytes zero (as `decode_template`). */
+/** The row of the table of combinations (`C`: combos.json, printed from the wire crate's `combos`,
+ * the one place a combination is supported or refused) for a request's policy: found by the
+ * policy's bytes as the account holds them (`H` its decoded head, `policy` its decoded fact
+ * policy; a retired layout without a field holds that field's zero). A supported row says what
+ * serves it (`engines`, `splits`, `seats`); a refused one names its rule (`refused`) and carries
+ * the rule's message (`why`). `null`: bytes no row has. */
+export function combination(C, H, policy) {
+  const key = [H.MODE, H.DISCLOSURE, policy && policy.subject ? 1 : 0, H.REQUEST_SHAPE, H.CHECK, H.PROVER_PAY].map((b) => Number(b ?? 0)).join(".");
+  const row = C.policies.find((p) => p.key === key);
+  if (!row) return null;
+  return row.refused ? { ...row, why: (C.rules.find((x) => x.name === row.refused) || {}).why || "" } : row;
+}
+
 export function decodeTemplate(b) {
   if (!b || b.length < 8) return null;
   const dv = new DataView(b.buffer, b.byteOffset, b.length);

@@ -2370,7 +2370,7 @@ fn create_with_queries(w: &mut World, nonce: u64, shape: u8, disclosure: u8, fac
 
 /// Item 3: the request's policy (how it is sent, what is disclosed) is fixed at creation, read
 /// back by `account::answer`, and checked at `Commit` against the statement: its split must be
-/// one the shape allows and the combination must be implemented (`request::policy_allows`). A
+/// one the shape allows and the combination one the table has (`pqtlsn_sol_wire::combos::serve`). A
 /// request that discloses only a fact never has its secret released. Under a tail shape a 408 is
 /// NO_ANSWER (the prover sends the last records itself and could provoke it); under the joint
 /// shape it stays UNANSWERED.
@@ -3672,7 +3672,7 @@ fn the_bond_returns_on_expiry_unopened_settlement_and_a_lapsed_claim() {
     assert_eq!((p1 - w.balance(&w.prover_token), w.balance(&escrow)), (BOND, ESCROWED + BOND));
 }
 
-/// The check's policy is fixed at creation and is one the program knows (`rq::check_allows`); a
+/// The check's policy is fixed at creation and is one the table takes (`combos::request`); a
 /// self-proving requester posts no bond, and a FAULTED request of its own pays as NO_ANSWER does:
 /// it faults only against itself.
 #[test]

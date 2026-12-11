@@ -87,6 +87,23 @@ pub trait ChainView: Send + Sync {
 /// write `records` (the response as received, whose [`crate::quorum::response_commitment`] is
 /// `resp_commit`) into the request's buffer and post `Seal` with `pad` and `salt`, which open the
 /// statement's [`crate::quorum::pad_commitment`]; return once the sealed commitment is seen.
+///
+/// # Seam contract: prover to chain
+///
+/// *The prover guarantees:* the statement it commits is the one its seat accepted, for a session
+/// the table of combinations has for the request's policy ([`combos::serve`], checked before it
+/// dialed); the buffer it seals is the response records as received; the pad and salt open the
+/// statement's pad commitment (both zero under a fact).
+///
+/// *The program assumes none of it:* at `Commit` it checks that the statement names this
+/// program, cluster, request, submitter, server and template, describes a session
+/// [`combos::serve`] takes for the request's policy, and is recent; `Seal` takes only the buffer
+/// whose commitment it is given.
+///
+/// *A breach is caught by* `sol/client/tests/matrix.rs`: `run` drives this trait onto the real
+/// program for every supported policy (`CreateBuffer` with `Commit`, the writes, `Seal`), after
+/// which the receipt verifies against the account; `backstop` sends the statement of each
+/// refused session and requires `Commit` to refuse it, the request left claimed with no buffer.
 pub trait Committer: Send + Sync {
     fn commit(
         &self,
@@ -108,6 +125,24 @@ pub trait Committer: Send + Sync {
 /// How a seat posts its release: `Release { masked, sig }` for request account `request`,
 /// returning once the transaction is confirmed (the program checks everything; a release that does
 /// not land is retried with the very same signature, [`crate::identity::JortsSeat::release`]).
+///
+/// # Seam contract: seat to chain
+///
+/// *The seat guarantees:* one release per request account and statement
+/// ([`crate::identity::JortsSeat`]), signed over the commitment it read itself after
+/// [`wait_committed`] showed the digest of the statement it accepted (under a fact: over the
+/// fact its submitter posted, and only if that is the fact it checked), and posted by itself.
+///
+/// *It assumes of its view of the chain:* liveness only. A view that lies makes it release early
+/// over a commitment that never lands; no signature of it opens another one.
+///
+/// *The program guarantees the seat:* a release counts only with its Jorts signature over the
+/// stored commitment, and `Settle` pays the seat fee for it.
+///
+/// *A breach is caught by* `sol/client/tests/matrix.rs` `run`: for every supported policy the
+/// session's release lands on the real program (one `release`, or under a fact one `post_fact`
+/// and one `fact_release`, and never both kinds), the account then holds the session's statement
+/// digest in RELEASED (FULFILLED under a fact), and `Settle` pays the seat exactly its fee.
 pub trait Releaser: Send + Sync {
     fn release(&self, request: &[u8; 32], masked: &[u8; 32], sig: &[u8]) -> Result<()>;
 

@@ -301,6 +301,23 @@ impl Receipt {
     /// `COMMITTED`), and the carried records are the sealed buffer
     /// ([`crate::quorum::chain_response_commitment`] equals its `RESP_COMMIT`). Then the response
     /// is bound and, with the disclosed secret, opened.
+    ///
+    /// # Seam contract: receipt to verifier
+    ///
+    /// *A receipt that verifies here guarantees:* the seat keys it carries are the ones its
+    /// statement names, and enough of them signed it; the request account the statement names
+    /// holds this statement's digest and is past COMMITTED (the seat released); the records it
+    /// carries are the buffer sealed there; and the response it discloses opens under the secret
+    /// it discloses.
+    ///
+    /// *It assumes:* that `view` reads the chain honestly (the verifier's own endpoints), and
+    /// that the verifier knows the seat's keys by other means ([`Verified::seat_key_digests`],
+    /// [`Receipt::verify_pinned`]): a receipt cannot vouch for its own signers.
+    ///
+    /// *A breach is caught by* `sol/client/tests/matrix.rs` `run`: the receipt of every
+    /// supported policy's session is verified by this function against the account the real
+    /// program wrote (the commitment the chain computes, not one computed beside it), and must
+    /// open to the response the server sent.
     pub fn verify_on_chain(&self, view: &dyn crate::chain::ChainView) -> Result<Verified> {
         use pqtlsn_sol_wire::account::request as rq;
         let m = SignedMessage::parse(&self.signed_message)?;
