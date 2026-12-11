@@ -197,7 +197,9 @@ try {
   if (otherSeat) {
     sh("other-jorts-seed", "openssl", ["rand", "-hex", "-out", "other-jorts.seed", "32"]);
     const pk = sh("other-jorts-pk", P, ["notary-key", "--seed-file", "other-jorts.seed", "--jorts"]).trim();
-    named = field(sh("create-other-seat", S, ["create-seat", "--rpc", RPC, "--program", PROG, "--keypair", "keys/payer.json", "--pk", pk]), "seat");
+    named = field(sh("create-other-seat", S, ["create-seat", "--rpc", RPC, "--program", PROG, "--keypair", "keys/payer.json", "--pk", pk,
+      // No process answers for this seat: its link key names nobody's.
+      "--link-key", "00".repeat(32)]), "seat");
     result.other_seat = named;
   }
   const spki = /"server_key_spki_sha256": *"([0-9a-f]{64})"/.exec(sh("probe", P, ["probe", `${host}:443`]))[1];

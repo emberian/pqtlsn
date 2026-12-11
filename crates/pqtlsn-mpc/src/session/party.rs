@@ -95,6 +95,11 @@ pub struct SessionParty {
     pub(crate) releaser: Option<(Arc<dyn crate::chain::Releaser>, [u8; 32])>,
     /// Seat, chain-ordered release: the least seat fee it works for ([`crate::chain::check_seat_fee`]).
     pub(crate) min_seat_fee: u64,
+    /// The session is bound to what it is for: from the start ([`BindAt::Hello`]), or since its
+    /// one [`SessionParty::bind`]. The handshake is refused before.
+    pub(crate) bound: bool,
+    /// The request template a [`Binding`] named: the one request this session encrypts.
+    pub(crate) bound_template: Option<[u8; 32]>,
 }
 
 /// Stages prepared before the `ClientHello`: the handshake stage built (authenticated engine), or
@@ -110,6 +115,12 @@ pub(super) struct Ahead {
     pub(super) application_id: Option<[u8; 32]>,
     /// The five stages of the opened-inner-state key schedule ([`crate::kschedule`]), garbled.
     pub(super) ks_ids: Option<[[u8; 32]; 5]>,
+    /// Asymmetric engine: the handles of the client write key and IV, which the application
+    /// stage garbled ahead will keep. A request stage can be garbled on them before it has run.
+    pub(super) key_iv: Option<Vec<Handle>>,
+    /// The request this party prepared for before the handshake ([`SessionParty::garble_request`]):
+    /// its template's digest and the server it was checked for. The session encrypts no other.
+    pub(super) request: Option<([u8; 32], String)>,
 }
 
 impl AsParty for SessionParty {
@@ -202,7 +213,63 @@ impl SessionParty {
             chain_poll: (Duration::from_millis(500), Duration::from_secs(300)),
             releaser: None,
             min_seat_fee: 0,
+            bound: cfg.bind == BindAt::Hello,
+            bound_template: None,
         }
+    }
+
+    /// Whether the session is bound to what it is for ([`BindAt`]).
+    #[must_use]
+    pub fn bound(&self) -> bool {
+        self.bound
+    }
+
+    /// The configuration [`SessionParty::bind`] would give this session for `b` and `policy`, or
+    /// why this party refuses the binding, by its own state alone (a prover asks before it sends
+    /// the bind).
+    pub(crate) fn bound_config(&self, b: &Binding, policy: &FlightPolicy) -> Result<Config> {
+        if self.bound {
+            return Err(MpcError::Refused("a session is bound once"));
+        }
+        if b.release != self.cfg.release {
+            return Err(MpcError::Refused("the release order is fixed when a session is prepared"));
+        }
+        if policy.server_name != b.server_name {
+            return Err(MpcError::Protocol("the policy is for another server than the binding names"));
+        }
+        if self.ahead.request.as_ref().is_some_and(|(t, name)| *t != b.template || *name != b.server_name) {
+            return Err(MpcError::Refused("the session prepared another request than the binding names"));
+        }
+        let mut cfg = self.cfg;
+        cfg.context = b.context;
+        cfg.response_check = b.response_check;
+        cfg.check().map_err(MpcError::Refused)?;
+        Ok(cfg)
+    }
+
+    /// Bind a prepared session ([`BindAt::Message`]) to `b`, once, before its handshake; `policy`
+    /// is this party's own policy for the server `b` names, at its clock now. From here the
+    /// session id is [`Binding::session_id`]: everything committed, relayed, signed or released
+    /// afterwards names the binding. What ran before (links, base OTs, preprocessing, key
+    /// generation, stages garbled ahead) took none of the bound values as input.
+    ///
+    /// A seat under chain-ordered release admits the request here ([`crate::chain::admit`]), as
+    /// [`SessionParty::link`] does for a session bound at its hello. A refused bind leaves the
+    /// session unbound; its caller ends it.
+    pub fn bind(&mut self, b: &Binding, policy: FlightPolicy) -> Result<()> {
+        let cfg = self.bound_config(b, &policy)?;
+        if self.party.me() != 0 && cfg.release == crate::quorum::ReleaseOrder::ChainOrdered {
+            let view = self.chain.as_deref().ok_or(MpcError::Refused("chain-ordered release without a chain to watch"))?;
+            let (_, owner) = self.releaser.as_ref().ok_or(MpcError::Refused("chain-ordered release without a way to post it"))?;
+            let pk = self.identity.jorts_public_key().ok_or(MpcError::Refused("this seat holds no Jorts key"))?;
+            crate::chain::admit(view, &cfg, &pk, owner, &self.identity.public_key(), self.min_seat_fee)?;
+        }
+        self.cfg = cfg;
+        self.policy = policy;
+        self.bound_template = Some(b.template);
+        self.party.sid = b.session_id(&self.party.sid);
+        self.bound = true;
+        Ok(())
     }
 
     /// Channels, base OTs, and all preprocessing. Nothing here depends on the TLS session.
@@ -210,11 +277,12 @@ impl SessionParty {
     /// A seat under chain-ordered release first admits the request ([`crate::chain::admit`]), before
     /// any work: a seat in this process has no hello where it would.
     pub fn link(&mut self) -> Result<()> {
-        if self.party.me() != 0 && self.cfg.release == crate::quorum::ReleaseOrder::ChainOrdered {
+        // A prepared session has no request yet: its seat admits one at the bind.
+        if self.bound && self.party.me() != 0 && self.cfg.release == crate::quorum::ReleaseOrder::ChainOrdered {
             let view = self.chain.as_deref().ok_or(MpcError::Refused("chain-ordered release without a chain to watch"))?;
             let (_, owner) = self.releaser.as_ref().ok_or(MpcError::Refused("chain-ordered release without a way to post it"))?;
             let pk = self.identity.jorts_public_key().ok_or(MpcError::Refused("this seat holds no Jorts key"))?;
-            crate::chain::admit(view, &self.cfg, &pk, owner, self.min_seat_fee)?;
+            crate::chain::admit(view, &self.cfg, &pk, owner, &self.identity.public_key(), self.min_seat_fee)?;
         }
         if self.cfg.seal_links {
             let sid = self.party.sid;
@@ -434,7 +502,8 @@ impl SessionParty {
                 let a1 = ks::a1_stage(&cfg, &k3);
                 let k4 = g.pregarble(&mut self.party, &a1)?;
                 let a2 = ks::a2_stage(&cfg, &k4[256..512]);
-                g.pregarble(&mut self.party, &a2)?;
+                // A2 keeps the client write key and IV (`ks_application_keys`).
+                self.ahead.key_iv = Some(g.pregarble(&mut self.party, &a2)?);
                 self.ahead.ks_ids = Some([h1.id, h2.id, ms.id, a1.id, a2.id]);
                 return self.garbling_acknowledged();
             }
@@ -448,7 +517,10 @@ impl SessionParty {
                 drop(stage);
                 let master = kept[16 * cfg.suite.hash().out_len()..].to_vec();
                 let app = application_stage(&cfg, &master);
-                g.pregarble(&mut self.party, &app)?;
+                // Kept: CATS_0, then the client write key and IV, then SATS_0 (`application_keys`).
+                let kept = g.pregarble(&mut self.party, &app)?;
+                let hl = 8 * cfg.suite.hash().out_len();
+                self.ahead.key_iv = Some(kept[hl..kept.len() - hl].to_vec());
                 self.ahead.application_id = Some(app.id);
                 self.garbling_acknowledged()?;
             }
@@ -476,6 +548,70 @@ impl SessionParty {
             self.party.net.send(0, Vec::new())?;
         }
         Ok(())
+    }
+
+    /// The first request record's inner plaintext and byte classes, as [`Self::encrypt_request`]
+    /// encrypts it: `plaintext` through the request split, then the content type.
+    fn first_record(
+        &self,
+        plaintext: &[u8],
+        template: &[u8],
+        private: &[Range<usize>],
+        server_name: &str,
+    ) -> Result<Option<(Vec<u8>, Vec<ByteClass>)>> {
+        let checked = pqtlsn_tls::request::check_request(template, private, server_name)
+            .map_err(|_| MpcError::Refused("the request template is outside the request grammar"))?;
+        let split = self.cfg.request_split.split(template, private, &checked.classes)?;
+        if split == 0 {
+            return Ok(None);
+        }
+        let mut inner = plaintext[..split].to_vec();
+        inner.push(pqtlsn_tls::wire::CONTENT_APPLICATION_DATA);
+        let mut classes = checked.classes[..split].to_vec();
+        classes.push(ByteClass::Public);
+        Ok(Some((inner, classes)))
+    }
+
+    /// Prepare for the one request of this session before its handshake, once: `plaintext` (zeros
+    /// in the `private` ranges at a seat) for the server `server_name`. Every party checks the
+    /// template against the request grammar and remembers its digest and the server: a bind
+    /// ([`SessionParty::bind`]) and the request ([`SessionParty::encrypt_request`]) that name
+    /// another are refused. The asymmetric engine garbles the first record's encryption stage now,
+    /// on the key and IV the application stage garbled ahead will keep: its circuit is fixed by the
+    /// template, so its tables leave the time between the client `Finished` and the request. (The
+    /// tag stage is not garbled: its circuit holds challenges drawn after the record exists,
+    /// [`crate::reqtag`].) The authenticated engine garbles nothing ahead.
+    pub fn garble_request(&mut self, server_name: &str, plaintext: &[u8], private: &[Range<usize>]) -> Result<()> {
+        if self.ahead.request.is_some() {
+            return Err(MpcError::Refused("the request was already prepared"));
+        }
+        if !self.key_generated || self.key.is_none() {
+            return Err(MpcError::Protocol("prepare the request after key generation and before the handshake"));
+        }
+        if self.bound && self.policy.server_name != server_name {
+            return Err(MpcError::Refused("the request is prepared for another server than the session's"));
+        }
+        let template = pqtlsn_tls::request::redact(plaintext, private);
+        let digest = pqtlsn_tls::request::template_digest(&pqtlsn_tls::request::encode_template(&template, private));
+        if self.bound_template.is_some_and(|t| t != digest) {
+            return Err(MpcError::Refused("the request is not the template the session was bound to"));
+        }
+        let first = self.first_record(plaintext, &template, private, server_name)?;
+        self.ahead.request = Some((digest, server_name.to_string()));
+        let (Some(key_iv), Some((inner, classes))) = (self.ahead.key_iv.clone(), first) else { return Ok(()) };
+        // A seat stores these tables before the request has run: only within what it admitted.
+        if inner.len() > self.cfg.max_request_len + 1 {
+            return Err(MpcError::Refused("the request is longer than the session was preprocessed for"));
+        }
+        let cfg = self.cfg;
+        let stage = match crate::aesgcm::key_bits(cfg.suite) {
+            None => request_stage(&cfg, &key_iv, 0, &inner, &classes),
+            Some(_) => crate::aesgcm::request_stage(&cfg, &key_iv, 0, &inner, &classes),
+        };
+        let Some(g) = self.gtp.as_mut() else { return Ok(()) };
+        // `Gtp::run_stage` finds the garbled copy by the stage's id when the request runs.
+        g.pregarble(&mut self.party, &stage)?;
+        self.garbling_acknowledged()
     }
 
     /// Stage `idx` of [`crate::kschedule`]: its garbled copy if the asymmetric engine garbled it
@@ -663,6 +799,10 @@ impl SessionParty {
     pub fn handshake(&mut self, hellos: Option<(&[u8], &[u8])>) -> Result<HandshakeSecrets> {
         if self.resumption.is_some() {
             return crate::resumption::handshake(self, hellos);
+        }
+        // A prepared session is for nothing until it is bound; the key share is left whole.
+        if !self.bound {
+            return Err(MpcError::Refused("bind the session to its request before the handshake"));
         }
         if !self.key_generated {
             return Err(MpcError::Protocol("generate the client key share first"));
@@ -971,6 +1111,13 @@ impl SessionParty {
         let checked = pqtlsn_tls::request::check_request(&template, private, &self.policy.server_name)
             .map_err(|_| MpcError::Refused("the request template is outside the request grammar"))?;
         let template_digest = pqtlsn_tls::request::template_digest(&pqtlsn_tls::request::encode_template(&template, private));
+        // The request a bind named, and the one prepared for before the handshake: no other.
+        if self.bound_template.is_some_and(|t| t != template_digest) {
+            return Err(MpcError::Refused("the request is not the template the session was bound to"));
+        }
+        if self.ahead.request.as_ref().is_some_and(|(t, _)| *t != template_digest) {
+            return Err(MpcError::Refused("the request is not the one the session prepared for"));
+        }
         // Chain-ordered: the request account names the template it was made for (and a pool
         // request carries its bytes); a session over any other request stops here, before a record
         // is made.

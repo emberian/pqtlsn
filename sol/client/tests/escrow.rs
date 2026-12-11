@@ -143,8 +143,8 @@ impl World {
 
     /// A seat of `owner` made by the base program's `CreateSeat`.
     fn seat(&mut self, owner: &Keypair, pk: &[u8; 40]) -> Address {
-        self.send("create_seat", &[self.ix.create_seat(owner.pubkey(), &GENESIS, pk, SEAT_EXPIRY)], owner).unwrap();
-        self.ix.pdas.seat(&owner.pubkey(), &GENESIS, pk, SEAT_EXPIRY)
+        self.send("create_seat", &[self.ix.create_seat(owner.pubkey(), &GENESIS, pk, SEAT_EXPIRY, &[0x1c; 32])], owner).unwrap();
+        self.ix.pdas.seat(&owner.pubkey(), &GENESIS, pk, SEAT_EXPIRY, &[0x1c; 32])
     }
 
     fn send(&mut self, label: &str, ixs: &[Instruction], payer: &Keypair) -> Result<u64, String> {

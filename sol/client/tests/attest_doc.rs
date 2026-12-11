@@ -56,9 +56,9 @@ impl W {
 
     fn seat(&mut self, owner: &Keypair, pk: &[u8; 40]) -> Address {
         let ix = Ix::new(self.program);
-        let create = ix.create_seat(owner.pubkey(), &GENESIS, pk, 1_000_000);
+        let create = ix.create_seat(owner.pubkey(), &GENESIS, pk, 1_000_000, &[0x1c; 32]);
         self.send(owner, &[create]).unwrap();
-        ix.pdas.seat(&owner.pubkey(), &GENESIS, pk, 1_000_000)
+        ix.pdas.seat(&owner.pubkey(), &GENESIS, pk, 1_000_000, &[0x1c; 32])
     }
 
     fn data(&self, a: &Address) -> Vec<u8> {
@@ -100,8 +100,9 @@ fn only_the_owner_writes_a_document_record_and_it_is_no_attestation() {
     let s = w.data(&seat);
     let claim = wd::claimed_document(seat.as_array(), &s, &r, 1_000).expect("a live claim");
     assert_eq!((claim.platform, claim.doc_digest, claim.uri), (wd::PLATFORM_NITRO, &digest, URI));
+    let now = w.svm.get_sysvar::<solana_clock::Clock>().unix_timestamp;
     for root in [wa::INTEL_ROOT, wa::TEST_ROOT] {
-        assert!(wa::attested_seat(seat.as_array(), &s, &r, 1_000, &root).is_none());
+        assert!(wa::attested_seat(seat.as_array(), &s, &r, 1_000, now, &root).is_none());
     }
     // Nor does the TDX attestation account exist for this seat.
     assert!(w.data(&pqtlsn_sol_client::attest::attestation_address(&w.program, &seat)).is_empty());

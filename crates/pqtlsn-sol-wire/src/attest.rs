@@ -8,12 +8,15 @@
 //! * Intel's collateral is posted by anyone, with nobody's permission: every byte of it is signed
 //!   by Intel and checked on-chain, and an item already held is replaced only by a strictly newer
 //!   one ([`POST_TDX_CA`], [`POST_TDX_CRL`], [`POST_TDX_TCB_INFO`], [`POST_TDX_QE_IDENTITY`]).
-//! * A seat's owner registers its quote ([`REGISTER_ATTESTED_SEAT`]). The program checks it
-//!   against the held collateral and writes the seat's [`attestation`] account.
+//! * A seat's owner registers its quote ([`REGISTER_ATTESTED_SEAT`]). The quote binds a recent
+//!   slot hash, so it was made within minutes of the registration. The program checks it against
+//!   the held collateral and writes the seat's [`attestation`] account, which counts for
+//!   `pqtlsn_attest::ATTESTATION_PERIOD_S` (two days): the seat registers a fresh quote before
+//!   then, or stops being attested.
 //! * A consumer reads the request's answer (`account::answer`, which names the seat), the seat
 //!   account and the attestation account, and calls [`attested_seat`]. Then it decides: a
-//!   measurement it accepts, a TCB date at least the one it requires, perhaps
-//!   `status == STATUS_UP_TO_DATE`.
+//!   measurement it accepts, a TCB date and evaluation number at least those it requires, perhaps
+//!   `status == STATUS_UP_TO_DATE`, no advisory it refuses, perhaps one platform or one instance.
 //!
 //! What an attested seat does not give (Intel and the cloud's firmware are trusted, physical
 //! attacks break it, the attestation signatures are classical, the host controls the network and
@@ -31,19 +34,27 @@ pub const POST_TDX_CRL: u8 = 38;
 /// `[payer s w, tcb w, tcb_signing_ca, root_crl, system, instructions]` `fmspc (6) ‖ signature (64) ‖ JSON`:
 /// Intel's TDX TCB info of one FMSPC (the signed `tcbInfo` body), checked under a held TCB Signing
 /// CA that the root CRL does not revoke, and current. It replaces a held one only if
-/// strictly newer, with an evaluation number not lower. The FMSPC up front names its account and
-/// must be the document's.
+/// strictly newer, with an evaluation number not lower (or if the held one's signer has since
+/// been revoked or has expired). The FMSPC up front names its account and must be the document's.
+/// The signer's certificate record is kept beside the document, and every registration checks it
+/// against the root CRL again.
 pub const POST_TDX_TCB_INFO: u8 = 39;
 /// `[payer s w, qe w, tcb_signing_ca, root_crl, system, instructions]` `signature (64) ‖ JSON`:
 /// Intel's TD QE identity, under the same rules.
 pub const POST_TDX_QE_IDENTITY: u8 = 40;
-/// `[owner s w, seat, attestation w, pck_ca, root_crl, pck_crl, tcb_info, qe_identity, system,
-/// instructions]` [`register`] data. The seat's owner registers a TDX quote whose `REPORTDATA`
-/// binds the seat's current Jorts key, the seat's genesis, this program and the seat's link key.
+/// `[owner s w, seat, attestation w, pck_ca, root_crl, pck_crl, tcb_info, qe_identity,
+/// slot_hashes, system, instructions]` [`register`] data. The seat's owner registers a TDX quote
+/// whose `REPORTDATA` binds the seat's current Jorts key, the seat's genesis, this program, the
+/// seat's link key and the hash of a slot the `SlotHashes` sysvar still holds (so the quote is at
+/// most about 3.4 minutes old). The same instruction renews a registration, with a fresh quote.
 /// The quote's three P-256 signatures are verified by the secp256r1 precompile instruction
 /// earlier in the same transaction, which must name exactly the bytes the check needs (see
-/// `pqtlsn-attest`'s `precompile`). Only the owner writes or rewrites the attestation, so a
-/// stranger cannot replace an honest seat's record with a worse one.
+/// `pqtlsn-attest`'s `precompile`). The first account is the seat's owner, who alone creates the
+/// attestation or changes what it says, so a stranger cannot replace an honest seat's record with
+/// a worse one (any TD can quote a seat's public key). Any signer may renew it: the same
+/// instruction with fresh evidence that yields the same measurement, platform (PPID, `MROWNER`),
+/// link key and endpoint as the record holds. So a seat renews itself with a key that holds no
+/// authority, and its owner's key stays offline.
 pub const REGISTER_ATTESTED_SEAT: u8 = 41;
 /// `[poster s w, buffer w, system]` `hash (32) ‖ len (u32) ‖ offset (u32) ‖ bytes`: the poster
 /// writes `bytes` at `offset` of a buffer holding an Intel-signed document of `len` bytes whose
@@ -125,57 +136,143 @@ pub mod buffer {
     pub const KIND_QE_IDENTITY: u8 = 4;
 }
 
-/// A held TCB info, PDA `[TCB_SEED, fmspc (6)]`: magic, then `pqtlsn-attest`'s `tcb_info` layout.
+/// A held TCB info, PDA `[TCB_SEED, fmspc (6)]`: magic, the `ca_record` of the TCB Signing
+/// certificate it was verified under, then `pqtlsn-attest`'s `tcb_info` layout.
 pub mod tcb {
-    pub const MAGIC: [u8; 8] = *b"PQSLTCB1";
-    pub const BODY: usize = 8;
+    pub const MAGIC: [u8; 8] = *b"PQSLTCB2";
+    pub const SIGNER: usize = 8; // ca::RECORD_LEN
+    pub const BODY: usize = SIGNER + super::ca::RECORD_LEN;
 }
 
-/// The held TD QE identity, PDA `[QE_SEED]`: magic, then `pqtlsn-attest`'s `qe_identity` layout.
+/// The held TD QE identity, PDA `[QE_SEED]`: magic, its signer's `ca_record`, then
+/// `pqtlsn-attest`'s `qe_identity` layout.
 pub mod qe {
-    pub const MAGIC: [u8; 8] = *b"PQSLQEI1";
-    pub const BODY: usize = 8;
+    pub const MAGIC: [u8; 8] = *b"PQSLQEI2";
+    pub const SIGNER: usize = 8;
+    pub const BODY: usize = SIGNER + super::ca::RECORD_LEN;
 }
 
-/// A seat's attestation, PDA `[ATTEST_SEED, seat]`.
+/// The `SlotHashes` sysvar (`SysvarS1otHashes111111111111111111111111111`): a count (u64), then
+/// `(slot u64, hash 32)` for the most recent 512 slots, newest first.
+pub const SLOT_HASHES: [u8; 32] =
+    [6, 167, 213, 23, 25, 47, 10, 175, 198, 242, 101, 227, 251, 119, 204, 122, 218, 130, 197, 41, 208, 190, 59, 19, 110, 45, 0, 85, 32, 0, 0, 0];
+
+/// The hash of `slot` in the `SlotHashes` sysvar's data, if it holds that slot.
+#[must_use]
+pub fn slot_hash(slot_hashes: &[u8], slot: u64) -> Option<&[u8; 32]> {
+    let n = usize::try_from(u64::from_le_bytes(slot_hashes.get(..8)?.try_into().ok()?)).ok()?;
+    let entries = slot_hashes.get(8..8usize.checked_add(n.checked_mul(40)?)?)?;
+    let slot_at = |i: usize| u64::from_le_bytes(entries[40 * i..40 * i + 8].try_into().expect("8"));
+    // Newest first: binary search over descending slots.
+    let (mut lo, mut hi) = (0, n);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        match slot_at(mid).cmp(&slot) {
+            core::cmp::Ordering::Equal => return entries[40 * mid + 8..40 * mid + 40].try_into().ok(),
+            core::cmp::Ordering::Greater => lo = mid + 1,
+            core::cmp::Ordering::Less => hi = mid,
+        }
+    }
+    None
+}
+
+/// The newest `(slot, hash)` of the `SlotHashes` sysvar's data: what a seat binds in a quote.
+#[must_use]
+pub fn newest_slot_hash(slot_hashes: &[u8]) -> Option<(u64, [u8; 32])> {
+    if u64::from_le_bytes(slot_hashes.get(..8)?.try_into().ok()?) == 0 {
+        return None;
+    }
+    Some((u64::from_le_bytes(slot_hashes.get(8..16)?.try_into().ok()?), slot_hashes.get(16..48)?.try_into().ok()?))
+}
+
+/// A seat's attestation, PDA `[ATTEST_SEED, seat]`: what the program found when it last checked
+/// a quote of the seat, and until when that counts.
 pub mod attestation {
-    pub const MAGIC: [u8; 8] = *b"PQSLATT1";
+    pub const MAGIC: [u8; 8] = *b"PQSLATT2";
     pub const SEAT: usize = 8; // 32
     /// [`super::PLATFORM_TDX`].
     pub const PLATFORM: usize = 40; // u8
-    /// Intel's merged TCB status (`pqtlsn_attest::STATUS_*`): 0 UpToDate, 1 SWHardeningNeeded.
-    pub const STATUS: usize = 41; // u8
+    /// The format of the evidence the program checked (`pqtlsn_attest::EVIDENCE_TDX_ECDSA_P256`),
+    /// and the signature algorithm of the chain that vouches for it
+    /// (`pqtlsn_attest::ALG_ECDSA_P256_SHA256`, classical). A later evidence format (Intel has
+    /// said TDX gets ML-DSA attestation on later hardware only) takes new numbers here and may
+    /// use [`RESERVED`]; no field of this layout moves.
+    pub const EVIDENCE: usize = 41; // u8
+    pub const ALGORITHM: usize = 42; // u8
+    /// Intel's converged TCB status (`pqtlsn_attest::STATUS_*`): 0 UpToDate, 1 SWHardeningNeeded.
+    pub const STATUS: usize = 43; // u8
+    /// The version of [`MEASUREMENT`]'s definition (`pqtlsn_attest::binding::MEASUREMENT_VERSION`).
+    pub const MEASUREMENT_VERSION: usize = 44; // u8
+    /// Which Intel CA issued the platform's PCK certificate: 1 Platform, 2 Processor.
+    pub const PCK_CA: usize = 45; // u8
+    /// The PCK certificate's SGX type and configuration flags (`pqtlsn_attest::x509::FLAG_*`: 1 a
+    /// dynamic platform, 2 cached keys, 4 SMT on, 0x80 the certificate states them at all).
+    pub const SGX_TYPE: usize = 46; // u8
+    pub const PLATFORM_FLAGS: usize = 47; // u8
     /// The Jorts key (seed ‖ root) the quote bound: the seat counts as attested only while this is
     /// its current key.
-    pub const PK: usize = 42; // 40
-    /// `SHA-256(MRTD ‖ RTMR0 ‖ RTMR1 ‖ RTMR2)`: firmware, machine shape and seat image together.
-    pub const MEASUREMENT: usize = 82; // 32
+    pub const PK: usize = 48; // 40
+    /// `pqtlsn_attest::binding::measurement`: firmware, machine shape, seat image and the launch
+    /// settings the host chose, together.
+    pub const MEASUREMENT: usize = 88; // 32
     /// Keccak-256 of the seat's ML-DSA-87 link key, which the quote bound: a prover checks the key
     /// its link presents against this.
-    pub const LINK_KEY_HASH: usize = 114; // 32
-    /// The earliest tcbDate of the matched platform, module and QE levels (Unix seconds).
-    pub const TCB_DATE: usize = 146; // i64
-    /// The smaller tcbEvaluationDataNumber of the TCB info and QE identity used.
-    pub const TCB_EVAL: usize = 154; // u32
-    /// Slot and Unix time of the registration.
-    pub const SLOT: usize = 158; // u64
-    pub const UNIX: usize = 166; // i64
-    /// SHA-256 of the quote's signed bytes (header and TD report): fetch the quote, compare.
-    pub const QUOTE_DIGEST: usize = 174; // 32
-    pub const FMSPC: usize = 206; // 6
-    /// A `host:port` hint the owner sets, zero-padded. Not attested: whoever answers there proves
-    /// itself with the link key [`LINK_KEY_HASH`] names.
-    pub const ENDPOINT: usize = 212; // 64
-    pub const BUMP: usize = 276; // u8
+    pub const LINK_KEY_HASH: usize = 120; // 32
     /// SHA-256 of the root key the quote's chain ended at: [`super::INTEL_ROOT`] for a program
     /// that pins Intel's SGX Root CA, [`super::TEST_ROOT`] for a `attest-test-root` build. A
     /// consumer names the root it accepts ([`super::attested_seat`]), so a record a test root
     /// verified is never read as Intel's.
-    pub const ROOT: usize = 277; // 32
-    pub const LEN: usize = 309;
+    pub const ROOT: usize = 152; // 32
+    /// The earliest tcbDate of the matched platform, module and QE levels (Unix seconds).
+    pub const TCB_DATE: usize = 184; // i64
+    /// The smaller tcbEvaluationDataNumber of the TCB info and QE identity used. Intel serves two
+    /// sets, `standard` (a year behind) and `early`; the program keeps whichever of the posted
+    /// ones has the higher number.
+    pub const TCB_EVAL: usize = 192; // u32
+    /// How many of [`ADVISORIES`] are set; [`ADVISORIES_INCOMPLETE`] if more apply than are
+    /// listed or one is not an `INTEL-SA` number.
+    pub const N_ADVISORIES: usize = 196; // u8
+    pub const ADVISORIES_INCOMPLETE: u8 = 0x80;
+    pub const BUMP: usize = 197; // u8
+    /// Slot and Unix time of the registration, and the Unix time after which it no longer counts
+    /// (`UNIX + pqtlsn_attest::ATTESTATION_PERIOD_S`).
+    pub const SLOT: usize = 200; // u64
+    pub const UNIX: usize = 208; // i64
+    pub const VALID_UNTIL: usize = 216; // i64
+    /// The slot whose hash the quote bound: the quote was made after it.
+    pub const QUOTE_SLOT: usize = 224; // u64
+    /// The oldest issue date of the collateral the quote was checked against (TCB info, QE
+    /// identity, PCK CRL): Intel's verdict as of then.
+    pub const COLLATERAL_ISSUED: usize = 232; // i64
+    /// SHA-256 of the quote's signed bytes (header and TD report): fetch the quote, compare.
+    pub const QUOTE_DIGEST: usize = 240; // 32
+    /// The platform's family, model, stepping and platform type, and the SHA-256 of its PPID
+    /// (one per platform): where the seat runs, for a consumer that pins it.
+    pub const FMSPC: usize = 272; // 6
+    pub const PPID_HASH: usize = 280; // 32
+    /// The TD report's `MROWNER`, which the host sets (Google Cloud sets one per instance) and
+    /// the measurement leaves out.
+    pub const MROWNER: usize = 312; // 48
+    /// The advisories Intel lists on the matched TCB levels: `n` for `INTEL-SA-n`, u16 each.
+    pub const ADVISORIES: usize = 360; // 16 × u16
+    pub const MAX_ADVISORIES: usize = 16;
+    /// A `host:port` hint the owner sets, zero-padded. Not attested: whoever answers there proves
+    /// itself with the link key [`LINK_KEY_HASH`] names.
+    pub const ENDPOINT: usize = 392; // 64
+    /// Zero.
+    pub const RESERVED: usize = 456; // 56
+    pub const LEN: usize = 512;
 }
 
 pub const PLATFORM_TDX: u8 = 1;
+
+/// The version of the measurement's definition a record holds today
+/// ([`attestation::MEASUREMENT_VERSION`]; `pqtlsn_attest::binding::MEASUREMENT_VERSION`, tied by a
+/// test): a consumer's list of accepted measurements is a list of this version's.
+pub const MEASUREMENT_VERSION: u8 = 2;
+/// [`attestation::ALGORITHM`] of a record whose chain is ECDSA P-256 with SHA-256
+/// (`pqtlsn_attest::ALG_ECDSA_P256_SHA256`): classical, the only one today.
+pub const ALG_ECDSA_P256_SHA256: u8 = 1;
 
 /// SHA-256 of Intel's SGX Root CA key (`pqtlsn_attest::INTEL_SGX_ROOT_CA_KEY`, x ‖ y): the root a
 /// consumer of real TDX seats accepts.
@@ -192,47 +289,103 @@ pub const TEST_ROOT: [u8; 32] = [
     0x4a, 0xee, 0x1e, 0x20, 0x04, 0x28, 0xe4, 0xe3,
 ];
 
-/// [`REGISTER_ATTESTED_SEAT`] data after the tag: link key hash (32), endpoint (64), PCK leaf
-/// length (u16), the PCK leaf certificate (DER), then the compact quote (`pqtlsn-attest`'s
-/// `Quote::write_compact`).
+/// [`REGISTER_ATTESTED_SEAT`] data after the tag: the evidence format (u8), then what that format
+/// carries. For `pqtlsn_attest::EVIDENCE_TDX_ECDSA_P256` (1), the only one: link key hash (32),
+/// endpoint (64), the slot whose hash the quote binds (u64), PCK leaf length (u16), the PCK leaf
+/// certificate (DER), then the compact quote (`pqtlsn-attest`'s `Quote::write_compact`). The
+/// program refuses a format it does not know, so a later one is added without touching this one.
 pub mod register {
-    pub const LINK_KEY_HASH: usize = 0;
-    pub const ENDPOINT: usize = 32;
-    pub const PCK_LEN: usize = 96;
-    pub const PCK: usize = 98;
+    pub const FORMAT: usize = 0;
+    pub const LINK_KEY_HASH: usize = 1;
+    pub const ENDPOINT: usize = 33;
+    pub const SLOT: usize = 97;
+    pub const PCK_LEN: usize = 105;
+    pub const PCK: usize = 107;
 }
 
-/// The parts of [`REGISTER_ATTESTED_SEAT`] data: (link key hash, endpoint, PCK leaf DER, compact quote).
+/// The parts of a TDX registration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RegisterParts<'a> {
+    pub link_key_hash: &'a [u8; 32],
+    pub endpoint: &'a [u8; 64],
+    pub slot: u64,
+    pub pck: &'a [u8],
+    pub compact_quote: &'a [u8],
+}
+
+/// The parts of [`REGISTER_ATTESTED_SEAT`] data whose format byte is TDX's (the caller has read
+/// `d[register::FORMAT]`).
 #[must_use]
-pub fn register_parts(d: &[u8]) -> Option<(&[u8; 32], &[u8; 64], &[u8], &[u8])> {
+pub fn register_parts(d: &[u8]) -> Option<RegisterParts<'_>> {
     let n = usize::from(u16::from_le_bytes(d.get(register::PCK_LEN..register::PCK)?.try_into().ok()?));
-    let pck = d.get(register::PCK..register::PCK + n)?;
-    Some((d[..32].try_into().ok()?, d[32..96].try_into().ok()?, pck, &d[register::PCK + n..]))
+    Some(RegisterParts {
+        link_key_hash: d[register::LINK_KEY_HASH..register::ENDPOINT].try_into().ok()?,
+        endpoint: d[register::ENDPOINT..register::SLOT].try_into().ok()?,
+        slot: u64::from_le_bytes(d[register::SLOT..register::PCK_LEN].try_into().ok()?),
+        pck: d.get(register::PCK..register::PCK + n)?,
+        compact_quote: &d[register::PCK + n..],
+    })
 }
 
 /// What a consumer reads of an attested seat ([`attested_seat`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Attested<'a> {
     pub platform: u8,
+    /// The evidence format and the signature algorithm of its chain ([`attestation::EVIDENCE`]).
+    pub evidence: u8,
+    pub algorithm: u8,
     pub status: u8,
+    pub measurement_version: u8,
     pub measurement: &'a [u8; 32],
     pub link_key_hash: &'a [u8; 32],
     pub tcb_date: i64,
     pub tcb_eval: u32,
+    /// The advisories Intel lists for the platform's TCB (`n` for `INTEL-SA-n`), and whether more
+    /// apply than are listed here.
+    pub advisories: &'a [u8],
+    pub advisories_incomplete: bool,
+    /// Registration: its slot and time, the time it stops counting, the slot the quote was made
+    /// after, and the oldest issue date of the collateral it was checked against.
     pub slot: u64,
     pub unix: i64,
+    pub valid_until: i64,
+    pub quote_slot: u64,
+    pub collateral_issued: i64,
+    /// Where it runs: Intel's platform family, the hash of the platform's PPID, the PCK CA, the
+    /// PCK certificate's flags, and the host-set `MROWNER`.
+    pub fmspc: &'a [u8; 6],
+    pub ppid_hash: &'a [u8; 32],
+    pub pck_ca: u8,
+    pub sgx_type: u8,
+    pub platform_flags: u8,
+    pub mrowner: &'a [u8; 48],
+}
+
+impl Attested<'_> {
+    /// The advisory numbers (`n` of `INTEL-SA-n`).
+    pub fn advisory_ids(&self) -> impl Iterator<Item = u16> + '_ {
+        self.advisories.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]]))
+    }
 }
 
 /// The attestation of `seat_address`, if `attestation_data` is the attestation of that seat,
 /// binds its current key, was verified under `root` ([`INTEL_ROOT`] for real TDX; [`TEST_ROOT`]
-/// only in a test of the plumbing), and the seat (`seat_data`) is live at `slot` (not past its
-/// expiry, not closed). The caller has checked that both accounts are owned by the program.
+/// only in a test of the plumbing), still counts at Unix time `now` (a registration counts for
+/// two days, [`attestation::VALID_UNTIL`]), and the seat (`seat_data`) is live at `slot` (not past
+/// its expiry, not closed). The caller has checked that both accounts are owned by the program.
 ///
-/// A consumer then decides: `measurement` one it accepts, `tcb_date` at least what it requires,
-/// `status` perhaps `0` (UpToDate) only. A rotation of the seat's key ends its attestation until
-/// a quote binding the new key is registered.
+/// A consumer then decides: `measurement` one it accepts, `tcb_date` and `tcb_eval` at least what
+/// it requires, `status` perhaps `0` (UpToDate) only, the advisories, the platform. A rotation of
+/// the seat's key ends its attestation until a quote binding the new key is registered.
 #[must_use]
-pub fn attested_seat<'a>(seat_address: &[u8; 32], seat_data: &[u8], attestation_data: &'a [u8], slot: u64, root: &[u8; 32]) -> Option<Attested<'a>> {
+pub fn attested_seat<'a>(
+    seat_address: &[u8; 32],
+    seat_data: &[u8],
+    attestation_data: &'a [u8],
+    slot: u64,
+    now: i64,
+    root: &[u8; 32],
+) -> Option<Attested<'a>> {
     use crate::account::seat as st;
     use attestation as at;
     if seat_data.get(..8)? != st::MAGIC || seat_data.len() != st::LEN || attestation_data.get(..8)? != at::MAGIC || attestation_data.len() != at::LEN
@@ -251,15 +404,35 @@ pub fn attested_seat<'a>(seat_address: &[u8; 32], seat_data: &[u8], attestation_
     }
     let a = attestation_data;
     let r8 = |at: usize| -> Option<[u8; 8]> { a.get(at..at + 8)?.try_into().ok() };
+    let (unix, valid_until) = (i64::from_le_bytes(r8(at::UNIX)?), i64::from_le_bytes(r8(at::VALID_UNTIL)?));
+    // Not yet registered by the caller's clock, or lapsed.
+    if now < unix || now > valid_until {
+        return None;
+    }
+    let n = usize::from(a[at::N_ADVISORIES] & !at::ADVISORIES_INCOMPLETE).min(at::MAX_ADVISORIES);
     Some(Attested {
         platform: a[at::PLATFORM],
+        evidence: a[at::EVIDENCE],
+        algorithm: a[at::ALGORITHM],
         status: a[at::STATUS],
+        measurement_version: a[at::MEASUREMENT_VERSION],
         measurement: a[at::MEASUREMENT..at::MEASUREMENT + 32].try_into().ok()?,
         link_key_hash: a[at::LINK_KEY_HASH..at::LINK_KEY_HASH + 32].try_into().ok()?,
         tcb_date: i64::from_le_bytes(r8(at::TCB_DATE)?),
         tcb_eval: u32::from_le_bytes(a[at::TCB_EVAL..at::TCB_EVAL + 4].try_into().ok()?),
+        advisories: &a[at::ADVISORIES..at::ADVISORIES + 2 * n],
+        advisories_incomplete: a[at::N_ADVISORIES] & at::ADVISORIES_INCOMPLETE != 0,
         slot: u64::from_le_bytes(r8(at::SLOT)?),
-        unix: i64::from_le_bytes(r8(at::UNIX)?),
+        unix,
+        valid_until,
+        quote_slot: u64::from_le_bytes(r8(at::QUOTE_SLOT)?),
+        collateral_issued: i64::from_le_bytes(r8(at::COLLATERAL_ISSUED)?),
+        fmspc: a[at::FMSPC..at::FMSPC + 6].try_into().ok()?,
+        ppid_hash: a[at::PPID_HASH..at::PPID_HASH + 32].try_into().ok()?,
+        pck_ca: a[at::PCK_CA],
+        sgx_type: a[at::SGX_TYPE],
+        platform_flags: a[at::PLATFORM_FLAGS],
+        mrowner: a[at::MROWNER..at::MROWNER + 48].try_into().ok()?,
     })
 }
 
@@ -269,7 +442,7 @@ mod tests {
     use crate::account::seat as st;
 
     #[test]
-    fn attested_only_while_the_key_and_seat_hold() {
+    fn attested_only_while_the_key_the_seat_and_the_registration_hold() {
         let seat_addr = [7u8; 32];
         let mut s = [0u8; st::LEN];
         s[..8].copy_from_slice(&st::MAGIC);
@@ -281,15 +454,88 @@ mod tests {
         a[attestation::PK..attestation::PK + 40].copy_from_slice(&[9u8; 40]);
         a[attestation::MEASUREMENT] = 0xab;
         a[attestation::ROOT..attestation::ROOT + 32].copy_from_slice(&INTEL_ROOT);
-        assert_eq!(attested_seat(&seat_addr, &s, &a, 100, &INTEL_ROOT).unwrap().measurement[0], 0xab);
-        assert!(attested_seat(&seat_addr, &s, &a, 100, &TEST_ROOT).is_none(), "an Intel record is not a test one");
-        assert!(attested_seat(&seat_addr, &s, &a, 101, &INTEL_ROOT).is_none(), "expired");
-        assert!(attested_seat(&[8u8; 32], &s, &a, 1, &INTEL_ROOT).is_none(), "another seat");
+        a[attestation::UNIX..attestation::UNIX + 8].copy_from_slice(&1_000i64.to_le_bytes());
+        a[attestation::VALID_UNTIL..attestation::VALID_UNTIL + 8].copy_from_slice(&2_000i64.to_le_bytes());
+        a[attestation::N_ADVISORIES] = 2 | attestation::ADVISORIES_INCOMPLETE;
+        a[attestation::ADVISORIES..attestation::ADVISORIES + 4].copy_from_slice(&[0x20, 0x05, 0x21, 0x05]);
+        let got = attested_seat(&seat_addr, &s, &a, 100, 1_500, &INTEL_ROOT).unwrap();
+        assert_eq!(got.measurement[0], 0xab);
+        assert!(got.advisory_ids().eq([1312u16, 1313]));
+        assert!(got.advisories_incomplete);
+        assert!(attested_seat(&seat_addr, &s, &a, 100, 2_000, &INTEL_ROOT).is_some(), "the last second");
+        assert!(attested_seat(&seat_addr, &s, &a, 100, 2_001, &INTEL_ROOT).is_none(), "a registration lapses");
+        assert!(attested_seat(&seat_addr, &s, &a, 100, 999, &INTEL_ROOT).is_none(), "registered in the caller's future");
+        assert!(attested_seat(&seat_addr, &s, &a, 100, 1_500, &TEST_ROOT).is_none(), "an Intel record is not a test one");
+        assert!(attested_seat(&seat_addr, &s, &a, 101, 1_500, &INTEL_ROOT).is_none(), "expired");
+        assert!(attested_seat(&[8u8; 32], &s, &a, 1, 1_500, &INTEL_ROOT).is_none(), "another seat");
         a[attestation::ROOT..attestation::ROOT + 32].copy_from_slice(&TEST_ROOT);
-        assert!(attested_seat(&seat_addr, &s, &a, 1, &INTEL_ROOT).is_none(), "a test-root record is never Intel's");
-        assert!(attested_seat(&seat_addr, &s, &a, 1, &TEST_ROOT).is_some());
+        assert!(attested_seat(&seat_addr, &s, &a, 1, 1_500, &INTEL_ROOT).is_none(), "a test-root record is never Intel's");
+        assert!(attested_seat(&seat_addr, &s, &a, 1, 1_500, &TEST_ROOT).is_some());
         s[st::PK_ROOT] ^= 1;
-        assert!(attested_seat(&seat_addr, &s, &a, 1, &TEST_ROOT).is_none(), "rotated");
+        assert!(attested_seat(&seat_addr, &s, &a, 1, 1_500, &TEST_ROOT).is_none(), "rotated");
+    }
+
+    /// The layout's fields do not overlap and end at its length.
+    #[test]
+    fn attestation_layout_is_tiled() {
+        use attestation::*;
+        let fields = [
+            (SEAT, 32),
+            (PLATFORM, 1),
+            (EVIDENCE, 1),
+            (ALGORITHM, 1),
+            (STATUS, 1),
+            (MEASUREMENT_VERSION, 1),
+            (PCK_CA, 1),
+            (SGX_TYPE, 1),
+            (PLATFORM_FLAGS, 1),
+            (PK, 40),
+            (MEASUREMENT, 32),
+            (LINK_KEY_HASH, 32),
+            (ROOT, 32),
+            (TCB_DATE, 8),
+            (TCB_EVAL, 4),
+            (N_ADVISORIES, 1),
+            (BUMP, 1),
+            (198, 2),
+            (SLOT, 8),
+            (UNIX, 8),
+            (VALID_UNTIL, 8),
+            (QUOTE_SLOT, 8),
+            (COLLATERAL_ISSUED, 8),
+            (QUOTE_DIGEST, 32),
+            (FMSPC, 6),
+            (278, 2),
+            (PPID_HASH, 32),
+            (MROWNER, 48),
+            (ADVISORIES, 2 * MAX_ADVISORIES),
+            (ENDPOINT, 64),
+            (RESERVED, 56),
+        ];
+        let mut at = 8;
+        for (off, len) in fields {
+            assert_eq!(off, at, "field at {off}");
+            at += len;
+        }
+        assert_eq!(at, LEN);
+    }
+
+    #[test]
+    fn slot_hashes_lookup() {
+        let mut d = [0u8; 8 + 3 * 40];
+        d[..8].copy_from_slice(&3u64.to_le_bytes());
+        for (i, (slot, h)) in [(90u64, 9u8), (88, 8), (85, 5)].into_iter().enumerate() {
+            d[8 + 40 * i..16 + 40 * i].copy_from_slice(&slot.to_le_bytes());
+            d[16 + 40 * i..48 + 40 * i].copy_from_slice(&[h; 32]);
+        }
+        assert_eq!(slot_hash(&d, 88), Some(&[8u8; 32]));
+        assert_eq!(slot_hash(&d, 90), Some(&[9u8; 32]));
+        assert_eq!(slot_hash(&d, 85), Some(&[5u8; 32]));
+        assert_eq!(slot_hash(&d, 89), None, "a skipped slot has no hash");
+        assert_eq!(slot_hash(&d, 91), None);
+        assert_eq!(slot_hash(&d, 84), None);
+        assert_eq!(newest_slot_hash(&d), Some((90, [9u8; 32])));
+        assert_eq!(slot_hash(&d[..d.len() - 1], 88), None, "truncated");
     }
 
     /// The root constants are the hashes of the keys the program pins.
@@ -299,11 +545,20 @@ mod tests {
         assert_eq!(pqtlsn_crypto::sha2::sha256(&pqtlsn_attest::TEST_ROOT_KEY), TEST_ROOT);
     }
 
+    /// The constants a consumer compares a record with are the checker's.
+    #[test]
+    fn consumer_constants_are_the_checkers() {
+        assert_eq!(MEASUREMENT_VERSION, pqtlsn_attest::binding::MEASUREMENT_VERSION);
+        assert_eq!(ALG_ECDSA_P256_SHA256, pqtlsn_attest::ALG_ECDSA_P256_SHA256);
+    }
+
     #[test]
     fn register_parts_split() {
-        let mut d = [0u8; 98 + 3 + 5];
-        d[96..98].copy_from_slice(&3u16.to_le_bytes());
-        let (_, _, pck, q) = register_parts(&d).unwrap();
-        assert_eq!((pck.len(), q.len()), (3, 5));
+        let mut d = [0u8; register::PCK + 3 + 5];
+        d[register::SLOT..register::SLOT + 8].copy_from_slice(&77u64.to_le_bytes());
+        d[register::PCK_LEN..register::PCK].copy_from_slice(&3u16.to_le_bytes());
+        let p = register_parts(&d).unwrap();
+        assert_eq!((p.slot, p.pck.len(), p.compact_quote.len()), (77, 3, 5));
+        assert!(register_parts(&d[..register::PCK + 2]).is_none());
     }
 }

@@ -196,8 +196,11 @@ pub fn hold(c: &CollateralV3, pck_ca_der: &[u8], now: i64, root_key: &[u8; 64]) 
     collateral::check_signed(c.qe_identity.as_bytes(), &c.qe_identity_signature, &ts.key(), &e)?;
     let mut qe_identity = Box::new([0u8; collateral::qe_identity::LEN]);
     collateral::parse_qe_identity(c.qe_identity.as_bytes(), &mut qe_identity)?;
-    TcbInfo::new(&tcb_info[..])?.current(now)?;
-    QeIdentity::new(&qe_identity[..])?.current(now)?;
+    let (t, q) = (TcbInfo::new(&tcb_info[..])?, QeIdentity::new(&qe_identity[..])?);
+    t.current(now)?;
+    t.bounded()?;
+    q.current(now)?;
+    q.bounded()?;
     Ok(Held { pck_ca, tcb_signing, root_crl: c.root_ca_crl.clone(), pck_crl: c.pck_crl.clone(), tcb_info, qe_identity })
 }
 
@@ -208,9 +211,21 @@ impl Held {
             root_crl: Crl::parse(&self.root_crl)?,
             pck_crl: Crl::parse(&self.pck_crl)?,
             tcb_info: TcbInfo::new(&self.tcb_info[..])?,
+            tcb_signer: Ca::new(&self.tcb_signing)?,
             qe_identity: QeIdentity::new(&self.qe_identity[..])?,
+            // `hold` took the QE identity only under the same TCB Signing key.
+            qe_signer: Ca::new(&self.tcb_signing)?,
         })
     }
+}
+
+/// The upper half of a full quote's `REPORTDATA`: the slot hash it binds
+/// ([`crate::binding::report_data`]). A reader that checks an archived quote cannot ask the
+/// cluster for a slot hash that old; it takes this one from the quote and relies on the program
+/// having found it in `SlotHashes` when the quote was registered (the attestation account's
+/// `QUOTE_SLOT`).
+pub fn slot_hash_of(quote: &[u8]) -> Result<[u8; 32]> {
+    Ok(Quote::parse(quote)?.report_data()[32..].try_into().expect("32"))
 }
 
 /// Check a full quote with its collateral at `now`, under the Intel root, requiring
@@ -253,9 +268,10 @@ fn offset_in(outer: &[u8], inner: &[u8]) -> Result<usize> {
 }
 
 /// The [`Registration`] of the full quote `quote` (its PCK chain ending at `root_key`), binding
-/// the link key hash `link_key_hash` and the owner's endpoint hint (at most 64 bytes, else refused),
-/// for a transaction whose program instruction is instruction `msg_ix`.
-pub fn registration(quote: &[u8], link_key_hash: &[u8; 32], endpoint: &[u8], root_key: &[u8; 64], msg_ix: u16) -> Result<Registration> {
+/// the link key hash `link_key_hash` and the hash of slot `slot` (as `SlotHashes` holds it), with
+/// the owner's endpoint hint (at most 64 bytes, else refused), for a transaction whose program
+/// instruction is instruction `msg_ix`.
+pub fn registration(quote: &[u8], link_key_hash: &[u8; 32], endpoint: &[u8], slot: u64, root_key: &[u8; 64], msg_ix: u16) -> Result<Registration> {
     use crate::precompile::{instruction_data, Sig};
     use pqtlsn_sol_wire::attest as wa;
     let q = Quote::parse(quote)?;
@@ -271,8 +287,10 @@ pub fn registration(quote: &[u8], link_key_hash: &[u8; 32], endpoint: &[u8], roo
     ep[..endpoint.len()].copy_from_slice(endpoint);
     let mut data = Vec::with_capacity(1 + wa::register::PCK + leaf.len() + q.compact_len());
     data.push(wa::REGISTER_ATTESTED_SEAT);
+    data.push(crate::EVIDENCE_TDX_ECDSA_P256);
     data.extend_from_slice(link_key_hash);
     data.extend_from_slice(&ep);
+    data.extend_from_slice(&slot.to_le_bytes());
     data.extend_from_slice(&leaf_len.to_le_bytes());
     data.extend_from_slice(&leaf);
     let quote_at = data.len();

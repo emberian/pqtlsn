@@ -2,7 +2,8 @@
 //!
 //! Vectors (copied from `tee-verify-core`'s tests): `tdx_quote` and `tdx_quote_outdated` with their
 //! collateral are Phala-Network/dcap-qvl's test vectors, for which `dcap-qvl` 0.5 reports
-//! `UpToDate` (FMSPC B0C06F000000) and `OutOfDate` (FMSPC 90C06F000000); `chutes_tdx_quote.bin` is a
+//! `UpToDate` (FMSPC B0C06F000000) and `OutOfDate` (FMSPC 90C06F000000; a version 5 quote with a
+//! TD 1.5 report whose current TCB differs from its launch TCB); `chutes_tdx_quote.bin` is a
 //! quote from Chutes' public evidence endpoint, without collateral. The Intel root is Intel's
 //! published certificate.
 
@@ -17,10 +18,10 @@ const OUTDATED_COLLATERAL: &str = include_str!("data/tdx_quote_outdated_collater
 const CHUTES: &[u8] = include_bytes!("data/chutes_tdx_quote.bin");
 const ROOT_PEM: &[u8] = include_bytes!("data/intel_sgx_root_ca.pem");
 
-/// 2025-07-01T00:00:00Z, inside the up-to-date quote's collateral and CRLs.
-const NOW_UPTODATE: i64 = 1_751_328_000;
-/// 2026-03-01T00:00:00Z, inside the outdated quote's.
-const NOW_OUTDATED: i64 = 1_772_323_200;
+/// 2025-06-21T00:00:00Z, two days after the up-to-date quote's collateral was issued (2025-06-19).
+const NOW_UPTODATE: i64 = 1_750_464_000;
+/// 2026-02-20T00:00:00Z, two days after the outdated quote's (2026-02-18).
+const NOW_OUTDATED: i64 = 1_771_545_600;
 
 fn own_report_data(q: &[u8]) -> [u8; 64] {
     Quote::parse(q).unwrap().report_data().try_into().unwrap()
@@ -46,6 +47,31 @@ fn up_to_date_quote_passes_with_its_collateral() {
     assert_eq!(a.quote_digest, HostSha.hashv(&[q.signed]));
     // The level's date (2024-03-13, the TDX module's and the platform's level here).
     assert_eq!(a.tcb_date, 1_710_288_000);
+    assert_eq!((a.evidence, a.algorithm), (pqtlsn_attest::EVIDENCE_TDX_ECDSA_P256, pqtlsn_attest::ALG_ECDSA_P256_SHA256));
+    // The oldest of its collateral: the PCK CRL, 2025-06-19T10:00:35Z.
+    assert_eq!(a.collateral_issued, 1_750_327_235);
+    assert_eq!(a.pck_ca, collateral::CA_PLATFORM);
+    assert!(a.advisories.ids().is_empty() && !a.advisories.incomplete, "Intel lists no advisory on an UpToDate level");
+    // The PPID is the PCK certificate's, hashed.
+    let (leaf, _) = host::pck_chain(&q, &pqtlsn_attest::INTEL_SGX_ROOT_CA_KEY).unwrap();
+    let pck = pqtlsn_attest::x509::Cert::parse(&leaf).unwrap();
+    let ext = pqtlsn_attest::x509::SgxExtension::from_extensions(pck.extensions.unwrap()).unwrap();
+    assert_eq!(a.ppid_hash, HostSha.hashv(&[&ext.ppid]));
+    assert_ne!(ext.ppid, [0; 16]);
+    assert_eq!((a.sgx_type, a.platform_flags), (ext.sgx_type, ext.flags));
+}
+
+/// Collateral more than seven days old is refused though Intel's `nextUpdate` (30 days) has not
+/// passed: here 12 days after issue.
+#[test]
+fn up_to_date_quote_refused_on_old_collateral() {
+    let c = CollateralV3::from_json(UPTODATE_COLLATERAL).unwrap();
+    let rd = own_report_data(UPTODATE);
+    assert_eq!(host::check_quote(UPTODATE, &c, 1_751_328_000, &rd), Err(Error::Expired("collateral older than the accepted age")));
+    // Seven days to the second after the oldest item passes; one second more does not.
+    let oldest = 1_750_327_235;
+    assert!(host::check_quote(UPTODATE, &c, oldest + pqtlsn_attest::MAX_COLLATERAL_AGE_S, &rd).is_ok());
+    assert!(host::check_quote(UPTODATE, &c, oldest + pqtlsn_attest::MAX_COLLATERAL_AGE_S + 1, &rd).is_err());
 }
 
 #[test]
@@ -91,8 +117,41 @@ fn tampered_collateral_is_refused() {
 #[test]
 fn outdated_quote_is_refused_for_its_tcb() {
     let c = CollateralV3::from_json(OUTDATED_COLLATERAL).unwrap();
-    assert_eq!(Quote::parse(OUTDATED).unwrap().version, 5);
+    let q = Quote::parse(OUTDATED).unwrap();
+    assert_eq!(q.version, 5);
+    // A TD 1.5 report after a TD-preserving update: the module's ISVSVN was 7 at launch, is 13 now.
+    assert_eq!((q.tee_tcb_svn()[..3].to_vec(), q.tee_tcb_svn2().unwrap()[..3].to_vec()), (vec![7, 1, 3], vec![13, 1, 3]));
     assert!(matches!(host::check_quote(OUTDATED, &c, NOW_OUTDATED, &own_report_data(OUTDATED)), Err(Error::Tcb(_))));
+}
+
+/// Intel's TCB info of 2026-12-10 for FMSPC B0C06F000000 (5.5 KB, as its PCS served it) in the
+/// held layout: four platform levels, the advisories of each, both TDX module identities.
+#[test]
+fn intels_current_tcb_info_parses_with_its_advisories() {
+    let served = include_str!("../../../sol/client/tests/data/pcs-2026-12-10/tcb.json");
+    let doc = served.strip_prefix("{\"tcbInfo\":").unwrap();
+    let doc = &doc[..doc.rfind(",\"signature\":\"").unwrap()];
+    let mut t = [0u8; collateral::tcb_info::LEN];
+    collateral::parse_tcb_info(doc.as_bytes(), &mut t).unwrap();
+    let t = collateral::TcbInfo::new(&t).unwrap();
+    t.bounded().unwrap();
+    assert_eq!((t.eval(), t.levels().count()), (20, 4));
+    assert_eq!(t.modules().map(|m| m.levels().count()).sum::<usize>(), 6);
+    assert!(t.modules().all(|m| m.levels().all(|(_, _, _, adv)| !adv.overflowed())));
+    let mut versions: Vec<u8> = t.modules().map(|m| m.version).collect();
+    versions.sort_unstable();
+    assert_eq!(versions, [1, 3]);
+    for l in t.levels() {
+        let n = l.advisories.ids().count();
+        match l.status {
+            pqtlsn_attest::STATUS_UP_TO_DATE => assert_eq!((n, l.advisories.overflowed()), (0, false)),
+            _ => assert!(n > 0 && l.advisories.ids().all(|id| id != collateral::ADVISORY_OTHER), "every one an INTEL-SA number"),
+        }
+    }
+    // Its oldest level lists 23 advisories: sixteen are kept, and the level says there were more.
+    let oldest = t.levels().last().unwrap();
+    assert_eq!((oldest.advisories.ids().count(), oldest.advisories.overflowed()), (16, true));
+    assert_eq!(t.levels().filter(|l| l.advisories.overflowed()).count(), 1);
 }
 
 #[test]

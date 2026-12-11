@@ -79,6 +79,8 @@ pub struct Admission {
     max_connections: usize,
     per_source: usize,
     conns: Mutex<Conns>,
+    /// [`Admission::bound_by_releases`]: how many more releases the seat's key can sign.
+    releases_left: std::sync::OnceLock<Box<dyn Fn() -> usize + Send + Sync>>,
 }
 
 #[derive(Default)]
@@ -144,7 +146,35 @@ impl Admission {
     /// [`Admission::new`] with explicit connection bounds.
     #[must_use]
     pub fn with_connections(max_sessions: usize, budget: usize, max_connections: usize, per_source: usize) -> Arc<Self> {
-        Arc::new(Self { max_sessions, budget, used: Mutex::new((0, 0)), max_connections, per_source, conns: Mutex::default() })
+        Arc::new(Self {
+            max_sessions,
+            budget,
+            used: Mutex::new((0, 0)),
+            max_connections,
+            per_source,
+            conns: Mutex::default(),
+            releases_left: std::sync::OnceLock::new(),
+        })
+    }
+
+    /// For a seat whose key is never replaced (a seat in a trust domain: its key signs a fixed
+    /// number of releases and the seat ends with it): admit a session only while the key has a
+    /// release left for it and for every session already admitted, each of which may still sign
+    /// one. `left` is the number of releases the key can still sign. So an admitted session never
+    /// finds the key spent, and once `left` is 0 nothing more is admitted: the seat is finished
+    /// when the sessions in flight have ended ([`Admission::finished`]). Set once.
+    pub fn bound_by_releases(&self, left: impl Fn() -> usize + Send + Sync + 'static) {
+        let _ = self.releases_left.set(Box::new(left));
+    }
+
+    /// Whether a seat bound by its key's releases ([`Admission::bound_by_releases`]) has signed
+    /// its last and no admitted session is left: nothing is in flight and nothing more is
+    /// admitted. Never true for a seat that is not so bound.
+    #[must_use]
+    pub fn finished(&self) -> bool {
+        // Under the lock `admit` takes: no session is admitted between the two readings.
+        let Ok(u) = self.used.lock() else { return false };
+        self.releases_left.get().is_some_and(|left| left() == 0) && u.0 == 0
     }
 
     /// Take a place for a connection just accepted from `peer`, whose hello must complete within
@@ -176,6 +206,9 @@ impl Admission {
         }
         if u.1 + bytes > self.budget {
             return Err("the notary's memory budget is spent");
+        }
+        if self.releases_left.get().is_some_and(|left| u.0 >= left()) {
+            return Err("the seat's key has no release left for another session");
         }
         u.0 += 1;
         u.1 += bytes;
@@ -405,6 +438,34 @@ mod tests {
     use super::*;
     use crate::session::Mode;
     use pqtlsn_crypto::tls13::{CipherSuite, NamedGroup};
+
+    /// A seat whose key signs a fixed number of releases (review A7): the session holding the
+    /// last release is never cut off, no session is admitted that the key could not sign for, and
+    /// the seat is finished only when that session has ended.
+    #[test]
+    fn a_seat_bound_by_its_releases_admits_what_it_can_sign_and_finishes_after_the_last() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let left = Arc::new(AtomicUsize::new(2));
+        let a = Admission::new(8, usize::MAX);
+        assert!(!a.finished(), "a seat not bound by releases never finishes");
+        let l = left.clone();
+        a.bound_by_releases(move || l.load(Ordering::SeqCst));
+        let s1 = a.admit(1).unwrap();
+        let s2 = a.admit(1).unwrap();
+        assert_eq!(a.admit(1).err(), Some("the seat's key has no release left for another session"), "two releases left, two sessions hold them");
+        // The first session ends without a release (its prover left): its place is free again.
+        drop(s1);
+        let s3 = a.admit(1).unwrap();
+        // Both sessions sign: the key is spent while both are still posting their releases.
+        left.store(0, Ordering::SeqCst);
+        assert!(a.admit(1).is_err(), "nothing is admitted once the key is spent");
+        assert!(!a.finished(), "two releases are in flight");
+        drop(s2);
+        assert!(!a.finished(), "one release is in flight");
+        drop(s3);
+        assert!(a.finished());
+        assert!(a.admit(1).is_err());
+    }
 
     #[test]
     fn admission_caps_sessions_and_memory_and_returns_both() {

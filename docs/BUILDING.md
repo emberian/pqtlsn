@@ -19,7 +19,7 @@ Everything below runs against a local validator; the same programs are on devnet
 ### How you will know a layout changed
 
 - Every program account opens with an 8-byte magic whose last character is its layout version (`PQSLREQC`
-  requests, `PQSLSEA1` seats, and the example consumer's `PQSLCON6`). The wire crate compares all eight bytes, so an old reader
+  requests, `PQSLSEA2` seats, and the example consumer's `PQSLCON6`). The wire crate compares all eight bytes, so an old reader
   refuses a new account instead of misreading it. Check the magic in your own code the same way (or use the
   crate's readers, which do).
 - The statement carries its version in its tag (`sol-pqtlsn/C/v6`), and each hash has a versioned domain.
@@ -79,7 +79,9 @@ solana -u $RPC airdrop 100 "$PAYER"
 # 4. The seat: an ML-DSA-87 link key, a Jorts Everyday80 release key, and a Solana owner key that creates
 #    its seat account and is paid its fees (here the payer, whose DREGG account settlement pays into).
 mkdir -p seat/rel && openssl rand -hex 32 > seat/mldsa.seed && openssl rand -hex 32 > seat/jorts.seed
-$S create-seat "${C[@]}" --pk "$($P notary-key --seed-file seat/jorts.seed --jorts)" | tee seat.log
+#    The seat account names the link key: the prover below runs only with a far end that holds it.
+$S create-seat "${C[@]}" --pk "$($P notary-key --seed-file seat/jorts.seed --jorts)" \
+  --link-key "$($P notary-key --seed-file seat/mldsa.seed 2>/dev/null)" | tee seat.log
 SEAT=$(awk '/^seat /{print $2}' seat.log)
 cat > seat/daemon.json <<EOF
 { "listen": "127.0.0.1:47910",

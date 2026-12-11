@@ -1,5 +1,8 @@
 //! An Intel TDX quote, DCAP version 4 or 5, with ECDSA P-256 attestation key and QE certification
-//! data (type 6) carrying the PCK chain (type 5).
+//! data (type 6) carrying the PCK chain (type 5). A version 5 quote's body is a TD 1.0 report
+//! (type 2) or a TD 1.5 report (type 3); the TD 1.5ex body (type 4, which adds a VM index and the
+//! service TD bindings of a partitioned or migratable TD) is refused: nothing a seat runs as makes
+//! one, and its added fields would be unpinned.
 //!
 //! A full quote (about 5 KB, most of it the PEM PCK chain) does not fit one Solana transaction. Its
 //! [compact form](Quote::write_compact) does: the signed header and TD report, the quote signature,
@@ -38,6 +41,9 @@ pub mod td {
     pub const RTMR2: usize = 424;
     pub const RTMR3: usize = 472;
     pub const REPORTDATA: usize = 520; // 64
+    /// The TD's current TCB, which differs from [`TEE_TCB_SVN`] (its TCB at launch) after a
+    /// TD-preserving update of the TDX module. TD 1.5 only.
+    pub const TEE_TCB_SVN2: usize = 584; // 16
     pub const MRSERVICETD: usize = 600; // 48, TD 1.5 only
 }
 
@@ -200,8 +206,26 @@ impl<'a> Quote<'a> {
         &self.td[td::REPORTDATA..td::REPORTDATA + 64]
     }
 
+    /// The TD's TCB when it was launched.
     #[must_use]
-    pub fn tee_tcb_svn(&self) -> &'a [u8] {
-        &self.td[td::TEE_TCB_SVN..td::TEE_TCB_SVN + 16]
+    pub fn tee_tcb_svn(&self) -> &'a [u8; 16] {
+        self.td[td::TEE_TCB_SVN..td::TEE_TCB_SVN + 16].try_into().expect("16")
+    }
+
+    /// The TD's current TCB (`TEE_TCB_SVN2`), which only a TD 1.5 report carries.
+    #[must_use]
+    pub fn tee_tcb_svn2(&self) -> Option<&'a [u8; 16]> {
+        (self.td.len() == TD15_LEN).then(|| self.td[td::TEE_TCB_SVN2..td::TEE_TCB_SVN2 + 16].try_into().expect("16"))
+    }
+
+    /// `TDATTRIBUTES` and `XFAM`, 8 bytes each.
+    #[must_use]
+    pub fn td_attributes(&self) -> &'a [u8] {
+        &self.td[td::TDATTRIBUTES..td::TDATTRIBUTES + 8]
+    }
+
+    #[must_use]
+    pub fn xfam(&self) -> &'a [u8] {
+        &self.td[td::XFAM..td::XFAM + 8]
     }
 }

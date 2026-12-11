@@ -52,9 +52,14 @@ fn u64_at(b: &[u8], at: usize) -> Option<u64> {
 ///
 /// Its owner creates it (`CreateSeat`, signed by the owner) and is paid its seat fees directly at
 /// settlement. Its address is the PDA of [`seat::digest`]: the owner, the cluster's genesis, the
-/// first key and its first expiry. A consumer that pins a seat's address pins those. Later keys
-/// come only from the seat itself (`RotateSeatRoot`, signed by its current key), and each key, the
-/// first included, only once in the program's life ([`key`]).
+/// first key, its first expiry and the seat's link key. A consumer that pins a seat's address pins
+/// those. Later keys come only from the seat itself (`RotateSeatRoot`, signed by its current key),
+/// and each key, the first included, only once in the program's life ([`key`]).
+///
+/// The link key ([`seat::LINK_KEY`]) is how a prover knows the party at the other end of its link
+/// is this seat: the seat's Jorts key signs only releases (a leaf each), so it cannot vouch for a
+/// link, and the ML-DSA-87 key that authenticates the link is named here instead, by the owner's
+/// signature on `CreateSeat`. It never changes: a seat with another link key is another seat.
 ///
 /// Its owner closes it whenever it chooses (`CloseSeat`; its rent, less a tombstone's, back to the
 /// owner): a request naming the seat holds nothing up, so nobody can keep a seat from retiring by
@@ -66,7 +71,13 @@ fn u64_at(b: &[u8], at: usize) -> Option<u64> {
 /// Jorts leaf is kept from a second signature by the seat's journal and by [`seat::LEAVES`], which
 /// the program checks on every release and clears only for a key no seat held before ([`key`]).
 pub mod seat {
-    pub const MAGIC: [u8; 8] = *b"PQSLSEA1";
+    pub const MAGIC: [u8; 8] = *b"PQSLSEA2";
+    /// A seat made before the link key was in the account ([`RETIRED_LEN`] bytes, the same fields
+    /// up to [`BUMP`]). No prover can tell who answers for it, so nothing takes it as a seat: no
+    /// request is created or released under it and it is not attested. Its owner is still read
+    /// ([`owner`]), for the fee of a release it made before, and still closes it.
+    pub const RETIRED_MAGIC: [u8; 8] = *b"PQSLSEA1";
+    pub const RETIRED_LEN: usize = 289;
     /// All a closed seat's account holds, for good: its address is never a seat again. The magic,
     /// then the owner ([`CLOSED_OWNER`]), who is still paid the seat fee of a request the seat
     /// released before it closed.
@@ -96,28 +107,71 @@ pub mod seat {
     /// One bit per leaf of the current root: set when the leaf signed on-chain.
     pub const LEAVES: usize = 160; // 128
     pub const BUMP: usize = 288; // u8
-    pub const LEN: usize = 289;
+    /// Keccak-256 of the seat's ML-DSA-87 link key ([`link_key_hash`]), set by `CreateSeat` and
+    /// never changed, a rotation included. A prover reads it from the seat its request names and
+    /// refuses a link whose far end presents any other key, before it signs the session id or
+    /// sends anything of the session; a seat serves only a seat account that names its own. An
+    /// attested seat's quote binds the same hash, and `RegisterAttestedSeat` refuses another.
+    pub const LINK_KEY: usize = 289; // 32
+    pub const LEN: usize = 321;
 
     /// Domain of [`digest`].
-    pub const DIGEST_DOMAIN: &[u8] = b"sol-pqtlsn/seat/v1";
-    /// What `CreateSeat` carries after the tag and [`digest`] hashes after the owner: genesis
-    /// (32), pk_seed (20), pk_root (20), expiry slot (8, LE).
-    pub const CREATE_LEN: usize = 80;
+    pub const DIGEST_DOMAIN: &[u8] = b"sol-pqtlsn/seat/v2";
+    /// What `CreateSeat` carries after the tag and [`digest`] hashes after the owner
+    /// ([`created`]): genesis (32), pk_seed (20), pk_root (20), expiry slot (8, LE), link key hash
+    /// (32).
+    pub const CREATE_LEN: usize = 112;
+    /// Where each part of those bytes starts.
+    pub const CREATE_PK: usize = 32; // 40
+    pub const CREATE_EXPIRY: usize = 72; // u64
+    pub const CREATE_LINK_KEY: usize = 80; // 32
 
-    /// The owner of a seat account's data, live or closed (its tombstone keeps the owner, who is
-    /// still paid for the releases it made); `None` for anything else.
+    /// The [`CREATE_LEN`] bytes `CreateSeat` carries after its tag, for a seat on the cluster of
+    /// `genesis` whose first Jorts key is `pk` (`pk_seed || pk_root`), expiring at slot `expiry`,
+    /// and whose ML-DSA-87 link key hashes to `link_key` ([`link_key_hash`]). Every party that
+    /// makes or derives a seat uses this one encoder.
+    #[must_use]
+    pub fn created(genesis: &[u8; 32], pk: &[u8; 40], expiry: u64, link_key: &[u8; 32]) -> [u8; CREATE_LEN] {
+        let mut d = [0u8; CREATE_LEN];
+        d[..CREATE_PK].copy_from_slice(genesis);
+        d[CREATE_PK..CREATE_EXPIRY].copy_from_slice(pk);
+        d[CREATE_EXPIRY..CREATE_LINK_KEY].copy_from_slice(&expiry.to_le_bytes());
+        d[CREATE_LINK_KEY..].copy_from_slice(link_key);
+        d
+    }
+
+    /// How the chain names an ML-DSA-87 link key: Keccak-256 of its encoding ([`LINK_KEY`], and
+    /// `attest::attestation::LINK_KEY_HASH`).
+    #[must_use]
+    pub fn link_key_hash<H: crate::Keccak>(h: &H, link_key: &[u8]) -> [u8; 32] {
+        h.hash(link_key)
+    }
+
+    /// [`LINK_KEY`] of a live seat account's data; `None` for anything else (a closed seat, a
+    /// retired one, another account).
+    #[must_use]
+    pub fn link_key(data: &[u8]) -> Option<[u8; 32]> {
+        if data.len() != LEN || data[..8] != MAGIC {
+            return None;
+        }
+        super::arr(data, LINK_KEY)
+    }
+
+    /// The owner of a seat account's data, live, retired or closed (its tombstone keeps the owner,
+    /// who is still paid for the releases it made); `None` for anything else.
     #[must_use]
     pub fn owner(data: &[u8]) -> Option<[u8; 32]> {
         match (data.get(..8)?, data.len()) {
             (m, LEN) if m == MAGIC => super::arr(data, OWNER),
+            (m, RETIRED_LEN) if m == RETIRED_MAGIC => super::arr(data, OWNER),
             (m, CLOSED_LEN) if m == CLOSED_MAGIC => super::arr(data, CLOSED_OWNER),
             _ => None,
         }
     }
 
-    /// `Keccak-256(domain || owner || genesis || pk_seed || pk_root || expiry (8, LE))`, `created`
-    /// being the [`CREATE_LEN`] bytes after the owner: the seed of the seat's address. `None`
-    /// unless `created` is that long.
+    /// `Keccak-256(domain || owner || genesis || pk_seed || pk_root || expiry (8, LE) || link key
+    /// hash)`, `created` being the [`CREATE_LEN`] bytes after the owner ([`created`]): the seed of
+    /// the seat's address. `None` unless `created` is that long.
     #[must_use]
     pub fn digest<H: crate::Keccak>(h: &H, owner: &[u8; 32], created: &[u8]) -> Option<[u8; 32]> {
         (created.len() == CREATE_LEN).then(|| h.hashv(&[DIGEST_DOMAIN, owner, created]))

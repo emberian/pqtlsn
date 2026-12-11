@@ -14,7 +14,7 @@ The seat and the request are PDAs of the program and open with an 8-byte magic w
 
 | account | magic | seeds |
 |---|---|---|
-| seat | `PQSLSEA1` (closed: `PQSLSEAX` and the owner, 40 bytes, for good) | `["seat", seat::digest(owner, genesis, pk_seed, pk_root, expiry)]` |
+| seat | `PQSLSEA2` (closed: `PQSLSEAX` and the owner, 40 bytes, for good) | `["seat", seat::digest(owner, genesis, pk_seed, pk_root, expiry, link_key)]` |
 | request | `PQSLREQC` | `["request", requester, nonce (u64)]` |
 | request escrow (Token-2022 account) | — | `["escrow", request]` |
 | Jorts key record: the magic alone, made when a seat is created with the key or rotates to it, never closed; a key with one is refused | `PQSLKEY1` | `["jorts-key", pk_seed, pk_root]` |
@@ -22,7 +22,7 @@ The seat and the request are PDAs of the program and open with an 8-byte magic w
 
 ### Seat
 
-`pqtlsn_sol_wire::account::seat`: who created it and is paid its fees, its Jorts Everyday80 key, and which leaves of that key signed on-chain.
+`pqtlsn_sol_wire::account::seat`: who created it and is paid its fees, its Jorts Everyday80 key, which leaves of that key signed on-chain, and the Keccak-256 of its ML-DSA-87 link key (the one key a prover of a request naming the seat runs its session with; fixed at `CreateSeat`). A seat of the layout before the link key (`PQSLSEA1`, 289 bytes) is retired: only its owner's `CloseSeat` and a settlement's read of its owner take it.
 
 | offset | bytes | field | type |
 |---:|---:|---|---|
@@ -37,8 +37,9 @@ The seat and the request are PDAs of the program and open with an 8-byte magic w
 | 152 | 8 | `EXPIRY` | u64 (slot) |
 | 160 | 128 | `LEAVES` | bitmap |
 | 288 | 1 | `BUMP` | u8 |
+| 289 | 32 | `LINK_KEY` | 32 (Keccak-256) |
 
-Length: 289 bytes.
+Length: 321 bytes.
 
 ### Request head
 

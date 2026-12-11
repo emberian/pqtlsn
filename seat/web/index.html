@@ -27,6 +27,30 @@ server's certificate itself, and signs the statement only if the prover's proof 
 here, used once and never stored.</p>
 <p>sol-pqtlsn is pqtlsn's application on Solana: a request for a notarized answer is an account, and a
 seat releases its key share only after the response is committed on-chain.</p>
+<h2>Two minutes on sol-pqtlsn</h2>
+<p><b>What this is.</b> A Solana program for notarized web answers. A request for a value from an HTTPS
+server is an account; a notary seat (this page can be one) shares the TLS session's keys with a prover, so
+the prover cannot read or forge the server's answer alone; the seat releases its share only after the
+encrypted response is committed on-chain, and then the chain decrypts it and checks it itself: the
+server's key, every record's tag, the value a program asked for.</p>
+<p><b>Three things you can do right now</b>, in this browser, on devnet:</p>
+<ol>
+<li><a href="watchtower/">The watchtower</a>: enter a Solana program id and see its <i>lockfile
+attestation</i>: each crates.io dependency, the checksum crates.io reported for it through a notarized
+session, which seat vouched, and flags for yanked versions and security advisories, all re-checked in your
+browser. Or attest your own program from its <code>Cargo.lock</code> with a wallet; the project's keeper
+fills it, and you get a link and a badge.</li>
+<li><a href="escrow/">The escrow</a>: bet someone on a public JSON value (a crate's download count, a
+server's clock); when the time comes the value is notarized, submitted, and the stakes go to whoever it
+favours.</li>
+<li><b>Hold a seat</b> for someone else's request, below; and read everything that happened in
+<a href="explorer/">the explorer</a>.</li>
+</ol>
+<p><b>The honest limits.</b> Every response a request reads becomes public on-chain. An answer is exactly as
+trustworthy as the seat that vouched for it: the chain checks the seat's signature and the server's TLS
+key, not the seat's honesty, and a seat whose operator also proves can forge alone. On devnet the seat, the
+prover and the keeper these pages use all run on one machine of the project's author, so the demo shows
+the mechanism, not independence. The programs are research code, not audited.</p>
 <p class="warn">A demo on Solana devnet. Its program id, its token and every account on it will change
 without notice, and nothing on devnet is worth money. Research code, not audited.</p>
 <p>An answer is as trustworthy as the seat that signed it. This page proves that the code in this tab is

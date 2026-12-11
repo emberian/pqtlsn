@@ -33,6 +33,9 @@ OVMF = os.environ.get("OVMF_DIR", "/usr/share/OVMF")
 RPC_PORT, FAUCET_PORT, GOSSIP_PORT, DYN = 38899, 39900, 38001, "38100-38300"
 FORK_RPC_PORT, FORK_FAUCET_PORT, FORK_GOSSIP_PORT, FORK_DYN = 48899, 49900, 48001, "48100-48300"
 PROXIES = [("rpc-a.pqtlsn.test", 18443), ("rpc-b.pqtlsn.test", 18444), ("rpc-c.pqtlsn.test", 18445)]
+# `--providers 1`: the image names ONE provider and its endpoint takes the provider's key from the
+# host (`{rpc_key}`), the shape of the mainnet seat. The provider refuses any call without the key.
+RPC_KEY = "e2e-Key_0123456789abcdef"
 SEAT_PORT = 47910
 URL, POINTER, SERVER = "https://api.kraken.com/0/public/Time", "/result/unixtime", "api.kraken.com"
 SHAPE = {"smp": 2, "mem": 4096}
@@ -126,13 +129,20 @@ def bins():
 # --- Preparation ---------------------------------------------------------------------------------
 
 
+TEST_ROOT_PROGRAM = "2R28yRKkPJYvzmhcDJ9QNURxy2Z4RMsMEpuZ4fRku7pL"
+
+
 def keys():
     os.makedirs(os.path.join(W, "keys"), exist_ok=True)
-    for k in ["payer", "program", "consumer", "owner", "seatpayer", "prover", "mint", "other-owner", "payertok"]:
+    for k in ["payer", "consumer", "owner", "seatpayer", "prover", "mint", "other-owner", "payertok"]:
         f = os.path.join(W, "keys", f"{k}.json")
         if not os.path.exists(f):
             sh("keygen", [f"{AGAVE}/solana-keygen", "new", "--no-bip39-passphrase", "-so", f])
         REPORT[k] = sh("pubkey", [f"{AGAVE}/solana-keygen", "pubkey", f]).strip()
+    # A program built with `attest-test-root` runs at one address only, which nobody holds a key for
+    # (pqtlsn_sol_wire::cluster::TEST_ROOT_PROGRAM): a validator started here loads it there
+    # (--bpf-program); it can be deployed on no cluster.
+    REPORT["program"] = TEST_ROOT_PROGRAM
 
 
 def ca():
@@ -171,7 +181,7 @@ def build_host():
 def build_sbf():
     out = os.path.join(W, "bin")
     os.makedirs(out, exist_ok=True)
-    e = {"PQTLSN_TEST_ROOT_PROGRAM": REPORT["program"], "SOL_PQTLSN_DREGG_MINT": REPORT["mint"], "SOL_PQTLSN_BUILDER": REPORT["payer"],
+    e = {"SOL_PQTLSN_DREGG_MINT": REPORT["mint"], "SOL_PQTLSN_BUILDER": REPORT["payer"],
          "CARGO_TARGET_DIR": os.path.join(W, "sbf-target")}
     sh("build-sbf-program", [SBF, "--manifest-path", "sol/program/Cargo.toml", "--sbf-out-dir", out, "--arch", "v3", "--features", "attest-test-root",
                              "--", "--ignore-rust-version"], cwd=REPO, extra_env=e)
@@ -223,7 +233,7 @@ def seat_config(genesis, rpc_names):
         "max_sessions": 2, "memory_budget_mb": 3000,
         "deadlines_s": {"hello": 30, "phase": 120, "idle": 120},
         "limits": {"puzzle_bits": 8},
-        "chain": {"rpc": [f"https://{h}:{p}" for h, p in rpc_names], "commitment": "finalized",
+        "chain": {"rpc": [f"https://{h}:{p}" + ("/?api-key={rpc_key}" if len(rpc_names) == 1 else "") for h, p in rpc_names], "commitment": "finalized",
                   "rpc_roots": ["/etc/pqtlsn/rpc-roots/test-ca.der"],
                   "program": REPORT["program"], "genesis": genesis, "min_seat_fee": 0, "seat_expiry_slots": 1_000_000},
         "log": "-",
@@ -265,7 +275,7 @@ def proxies():
                           "--cert", os.path.join(W, "ca", f"{host}.leaf.pem"), "--key", os.path.join(W, "ca", f"{host}.leaf.key"),
                           "--rogue-cert", os.path.join(W, "ca", f"{host}.rogue.pem"), "--rogue-key", os.path.join(W, "ca", f"{host}.rogue.key"),
                           "--upstream", REPORT["rpc"], "--control", ctl, "--log", os.path.join(W, "logs", f"proxy-{i}.jsonl"),
-                          "--pid-file", os.path.join(W, "pids", f"proxy-{i}.self.pid")])
+                          "--pid-file", os.path.join(W, "pids", f"proxy-{i}.self.pid")] + (["--api-key", RPC_KEY] if len(PROXIES) == 1 else []))
 
 
 PROVER_PROXY = 18446
@@ -278,6 +288,12 @@ def prover_proxy():
     bg("proxy-3", [sys.executable, os.path.join(HERE, "rpc_proxy.py"), "--plain", "--listen", f"127.0.0.1:{PROVER_PROXY}", "--cert", "-", "--key", "-",
                    "--upstream", REPORT["rpc"], "--control", os.path.join(W, "proxy-3.json"), "--log", os.path.join(W, "logs", "proxy-3.jsonl"),
                    "--pid-file", os.path.join(W, "pids", "proxy-3.self.pid")])
+
+
+def all_proxies():
+    """Every proxy's index: the seat's providers (0.., as many as the image names) and the prover's (3),
+    whatever the number of providers."""
+    return list(range(len(PROXIES))) + [3]
 
 
 def set_proxy(i, ctl):
@@ -351,12 +367,21 @@ def sigs_for(addr, url=None):
 
 
 class Vm:
-    def __init__(self, name, shape, test_td, host_input, rtc=None, port=SEAT_PORT):
+    def __init__(self, name, shape, test_td, host_input, rtc=None, port=SEAT_PORT, esp_extra=None, cmdline=None):
+        """`esp_extra`: files a hostile host adds to the ESP, {path under the ESP: bytes}. `cmdline`: a
+        hostile host starts the UKI with this command line in place of its own, as a boot option's
+        load options would: QEMU hands the firmware the UKI and the command line (`-kernel`,
+        `-append`), and systemd-stub, without Secure Boot, takes the one it is passed."""
         self.name, self.dir = name, os.path.join(W, "vm", name)
         shutil.rmtree(self.dir, ignore_errors=True)
         os.makedirs(os.path.join(self.dir, "esp", "EFI", "BOOT"))
         os.makedirs(os.path.join(self.dir, "tpm"))
         shutil.copy(os.path.join(W, "image", "seat.efi"), os.path.join(self.dir, "esp", "EFI", "BOOT", "BOOTX64.EFI"))
+        for rel, data in (esp_extra or {}).items():
+            p = os.path.join(self.dir, "esp", rel)
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "wb") as f:
+                f.write(data)
         shutil.copy(os.path.join(OVMF, "OVMF_VARS_4M.fd"), os.path.join(self.dir, "vars.fd"))
         hi = os.path.join(self.dir, "host.json")
         with open(hi, "w") as f:
@@ -378,6 +403,8 @@ class Vm:
         # sets (-rtc base=...), as a TD's host does.
         if rtc:
             args += ["-rtc", f"base={rtc}"]
+        if cmdline is not None:
+            args += ["-kernel", os.path.join(W, "image", "seat.efi"), "-append", cmdline]
         self.qemu = bg(f"qemu-{name}", args)
         self.port = port
 
@@ -397,6 +424,15 @@ class Vm:
         except OSError:
             pass
         return out
+
+    def pcrs(self):
+        """The vTPM's SHA-384 PCRs `/init` printed: what the firmware, systemd-stub and the kernel
+        measured of this boot."""
+        try:
+            text = open(self.serial, errors="replace").read()
+        except OSError:
+            return {}
+        return {int(p): h.lower() for p, h in re.findall(r"pqtlsn-seat: tpm pcr-sha384 (\d+) ([0-9A-Fa-f]{96})", text)}
 
     def event(self, ev, secs, pred=lambda e: True):
         def f():
@@ -497,19 +533,35 @@ def check_attestation(seat, vm_keys):
     d = account(att)
     if d is None:
         return None
-    return {"attestation": att, "magic": d[:8].decode(errors="replace"), "measurement": d[82:114].hex(), "link_key_hash": d[114:146].hex(),
-            "pk": d[42:82].hex(), "status": d[41], "root": d[277:309].hex(), "pk_is_seats": d[42:82].hex() == vm_keys["jorts_pk"],
-            "link_key_is_seats": d[114:146].hex() == vm_keys["link_key_keccak"]}
+    # pqtlsn_sol_wire::attest::attestation (PQSLATT2, 512 bytes).
+    if len(d) != 512 or d[:8] != b"PQSLATT2":
+        raise RuntimeError(f"{att}: not an attestation record ({len(d)} bytes, magic {d[:8]!r})")
+    i64 = lambda o: int.from_bytes(d[o:o + 8], "little", signed=True)  # noqa: E731
+    return {"attestation": att, "magic": d[:8].decode(), "status": d[43], "measurement_version": d[44], "pk": d[48:88].hex(),
+            "measurement": d[88:120].hex(), "link_key_hash": d[120:152].hex(), "root": d[152:184].hex(), "slot": i64(200), "unix": i64(208),
+            "valid_until": i64(216), "quote_slot": i64(224), "quote_digest": d[240:272].hex(),
+            "pk_is_seats": d[48:88].hex() == vm_keys["jorts_pk"], "link_key_is_seats": d[120:152].hex() == vm_keys["link_key_keccak"]}
 
 
 # --- The cases -----------------------------------------------------------------------------------
 
 
-def boot_seat(name, shape=SHAPE, issued=None, rtc=None, port=SEAT_PORT, test_td=None):
+def boot_seat(name, shape=SHAPE, issued=None, rtc=None, port=SEAT_PORT, test_td=None, td_attributes=None, host=None, **vm_args):
+    """`td_attributes` (hex, 8 bytes): the attributes the host launches the TD with (the test platform
+    reports them in its quotes). `host`: the host's input in place of the usual one."""
     issued = issued or REPORT["quote_issued"]
     td, regs = test_td or td_registers(shape, issued, f"{shape['smp']}x{shape['mem']}")
-    host = {"owner": keypair_bytes("owner"), "payer": keypair_bytes("seatpayer"), "endpoint": f"127.0.0.1:{port}"}
-    vm = Vm(name, shape, td, host, rtc=rtc, port=port)
+    if td_attributes:
+        with open(td) as f:
+            j = json.load(f)
+        j["td_attributes"] = td_attributes
+        td = os.path.join(W, f"test-td-{name}.json")
+        with open(td, "w") as f:
+            json.dump(j, f)
+    host = host or {"owner": keypair_bytes("owner"), "payer": keypair_bytes("seatpayer"), "endpoint": f"127.0.0.1:{port}"}
+    if len(PROXIES) == 1:
+        host.setdefault("rpc_key", RPC_KEY)
+    vm = Vm(name, shape, td, host, rtc=rtc, port=port, **vm_args)
     return vm, regs
 
 
@@ -534,11 +586,17 @@ def main():
     ap.add_argument("--dir", required=True)
     ap.add_argument("--cases", default="all")
     ap.add_argument("--skip-build", action="store_true")
+    ap.add_argument("--providers", type=int, default=len(PROXIES), help="how many RPC providers the image names (1: the key comes from the host)")
     a = ap.parse_args()
+    del PROXIES[max(1, a.providers):]
+    REPORT["providers"] = len(PROXIES)
     W = os.path.abspath(a.dir)
     for d in ["logs", "pids", "image", "vm"]:
         os.makedirs(os.path.join(W, d), exist_ok=True)
     open(os.path.join(W, "transcript.log"), "w").close()
+    # launch.sh's PID file stops the run: SIGTERM ends it through the cases' `finally`, which stops
+    # every VM, proxy and validator it started, each by its own PID file.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     import cases  # noqa: E402  (beside this file)
     cases.run(sys.modules[__name__], a)
 

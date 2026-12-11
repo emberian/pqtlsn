@@ -354,7 +354,8 @@ pub extern "C" fn seat_alloc(len: usize) -> *mut u8 {
     v.as_mut_ptr()
 }
 
-/// The `CreateSeat` data and address digest for this instance's Jorts key (see the crate docs).
+/// The `CreateSeat` data and address digest for this instance's Jorts key and ML-DSA-87 link key
+/// (see the crate docs).
 ///
 /// # Safety
 /// `owner` and `genesis` each point at 32 readable bytes.
@@ -363,12 +364,14 @@ pub unsafe extern "C" fn seat_create_seat(owner: *const u8, genesis: *const u8, 
     use pqtlsn_sol_wire::account::seat;
     let owner: [u8; 32] = std::slice::from_raw_parts(owner, 32).try_into().expect("32 bytes");
     let genesis = std::slice::from_raw_parts(genesis, 32);
+    let genesis: [u8; 32] = genesis.try_into().expect("32 bytes");
     let pk = keys().identity.jorts_public_key().expect("held");
+    // The seat account names this instance's link key, the key its hello presents: the prover
+    // of a request naming the seat runs with no other.
+    let link_key = seat::link_key_hash(&pqtlsn_crypto::keccak::Keccak256, &keys().identity.public_key());
     let mut data = Vec::with_capacity(1 + seat::CREATE_LEN);
     data.push(pqtlsn_sol_wire::ix::CREATE_SEAT);
-    data.extend_from_slice(genesis);
-    data.extend_from_slice(&pk);
-    data.extend_from_slice(&expiry_slot.to_le_bytes());
+    data.extend_from_slice(&seat::created(&genesis, &pk, expiry_slot, &link_key));
     let digest = seat::digest(&pqtlsn_crypto::keccak::Keccak256, &owner, &data[1..]).expect("CREATE_LEN bytes");
     set_report(format!("{{\"data\":\"{}\",\"digest\":\"{}\"}}", hex(&data), hex(&digest)))
 }

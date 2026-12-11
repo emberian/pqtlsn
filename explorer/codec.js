@@ -110,6 +110,9 @@ export class Layouts {
     const m = ascii(data.subarray(0, 8));
     const M = this.L.magic;
     if (m === M.seat && data.length === this.L.seat.len) return { kind: "seat", magic: m };
+    // The layout before the link key (PQSLSEA1): the same fields but LINK_KEY. The program still
+    // closes and pays such a seat, but it serves no new request.
+    if (M.seat_retired && m === M.seat_retired && data.length === this.L.seat_consts.RETIRED_LEN) return { kind: "seat", magic: m, retired: true };
     if (m === M.seat_closed) return { kind: "seat_closed", magic: m };
     const rl = this.requestLayout(data);
     if (rl) return { kind: "request", magic: m, layout: rl, version: m[7], current: rl.current };
@@ -121,8 +124,11 @@ export class Layouts {
     return { kind: "unknown", magic: m, family: null };
   }
 
+  /** A seat in the current layout, or the retired one (`LINK_KEY` null: it has none). */
   seat(data) {
-    return this.fields("seat", data);
+    const out = this.fields("seat", data);
+    for (const f of this.L.seat.fields) if (!(f.name in out)) out[f.name] = null;
+    return out;
   }
 
   seatClosed(data) {

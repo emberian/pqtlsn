@@ -39,7 +39,7 @@ const B: [u8; 32] = hex32(b"5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce
 const GX: [u8; 32] = hex32(b"6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296");
 const GY: [u8; 32] = hex32(b"4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5");
 /// `n` (the group order) and `p − n`, big-endian: `r + n < p` iff `r < p − n`.
-const P_MINUS_N: [u8; 32] = hex32(b"000000000000000000000000000000004319055258e8617b0c46353d039cdaae");
+const P_MINUS_N: [u8; 32] = hex32(b"000000000000000000000000000000004319055358e8617b0c46353d039cdaae");
 
 const fn nibble(c: u8) -> u8 {
     if c <= b'9' {
@@ -279,6 +279,36 @@ mod tests {
             })?;
         }
         verified(&st)
+    }
+
+    /// `P_MINUS_N` is `p − n` of the two published constants, and an `r` just below it whose
+    /// point has `x = r + n` verifies (review A9: the constant was 2^96 too small, so such an `r`
+    /// was refused).
+    #[test]
+    fn p_minus_n_is_exact_and_the_wrapped_x_verifies() {
+        let p = hex32(b"ffffffff00000001000000000000000000000000ffffffffffffffffffffffff");
+        let n = hex32(b"ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551");
+        let mut d = [0u8; 32];
+        let mut borrow = 0i16;
+        for i in (0..32).rev() {
+            let v = i16::from(p[i]) - i16::from(n[i]) - borrow;
+            d[i] = v.rem_euclid(256) as u8;
+            borrow = i16::from(v < 0);
+        }
+        assert_eq!(d, P_MINUS_N);
+        // r = p − n − 1: the largest r with r + n < p. A finished state at the affine point with
+        // x = r + n (any y: `verified` compares x alone).
+        let mut r = P_MINUS_N;
+        r[31] -= 1;
+        let mut st = [0u8; STATE_LEN];
+        st[at::STARTED] = 1;
+        st[at::SIG..at::SIG + 32].copy_from_slice(&r);
+        let x = fe(&r).unwrap() + fe(&n).unwrap();
+        Point { x, y: FieldElement::ONE, z: FieldElement::ONE }.write(&mut st[at::ACC..at::ACC + 96]);
+        assert_eq!(verified(&st), Ok(()));
+        // The same point for an r at or above p − n is not r's.
+        st[at::SIG..at::SIG + 32].copy_from_slice(&P_MINUS_N);
+        assert!(verified(&st).is_err());
     }
 
     #[test]

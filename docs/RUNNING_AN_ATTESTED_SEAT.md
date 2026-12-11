@@ -29,9 +29,10 @@ trust domain the daemon:
 4. asks the TD for a quote whose `REPORTDATA` binds the program, the genesis, its Jorts key, its link key and the
    hash of a slot a few seconds old (`pqtlsn_attest::binding::report_data`, through Linux's configfs-tsm);
 5. is registered in **one transaction**: `CreateSeat`, the secp256r1 precompile instruction carrying the quote's
-   three P-256 signatures, and `RegisterAttestedSeat`, signed by the owner key. The program takes a quote only
-   while its slot hash is among the cluster's last 512 (about 3.4 minutes), and an attestation lapses two days
-   after its registration, so the seat registers a fresh quote every 12 hours;
+   three P-256 signatures, and `RegisterAttestedSeat`, signed by the owner key. `CreateSeat` carries the hash of
+   the seat's link key, and the program registers only a quote that binds that same link key. The program takes a
+   quote only while its slot hash is among the cluster's last 512 (about 3.4 minutes), and an attestation lapses
+   two days after its registration, so the seat registers a fresh quote every 12 hours;
 6. prints the quote, the firmware's event log, the seat address, the measurement and each registration on the
    serial console;
 7. serves, and posts its own releases from inside. Its key signs 1,023 releases and is never rotated: a session is
@@ -69,9 +70,12 @@ The console names RPC hosts, never an endpoint's path.
 **The owner key.** With the keypair in the seat, the seat registers and re-registers itself; the keypair is then in
 your cloud project's instance metadata, readable by Google and by anyone with read access to the project. Make it a
 key for this seat alone that holds nothing else: all it can do is collect this seat's fees, close or expire this seat,
-and change its endpoint hint. With the address alone the keypair stays on your own machine: the seat prints each
-quote with the `pqtlsn-sol register-attested-seat` command for it, and you must run that within 150 s of each quote,
-at first boot and for every 12-hourly refresh, which only a script watching the serial console can do.
+and change its endpoint hint. With the address alone the keypair stays on your own machine: at first boot the seat
+prints its quote with the `pqtlsn-sol register-attested-seat` command for it, a new quote every 150 s until the
+attestation shows on chain, and you run that command within 150 s of the quote it names (a quote registers only
+while its slot hash is recent). That is the only time the owner signs: the program takes a renewal from any signer
+when the fresh quote gives what the record already holds (the same measurement, platform, link key, root and
+endpoint), so the seat renews every 12 hours with its fee payer alone.
 
 ## The steps
 
@@ -251,7 +255,9 @@ seat, and possibly the new firmware.
   `gce-tcb-verifier` under `GCE-cc-tcb-root_1.crt`), which shows the MRTD is a firmware Google built, for that RAM
   size. An MRTD with no endorsement is not added.
 - **Consumers add the entry** to their own list (a transaction by each consumer's authority; nobody can do it for
-  them). Until a consumer has, it does not accept seats on the new firmware: they go unused, never wrongly accepted.
+  them; for the example consumer, `pqtlsn-sol consumer-set-attested` with the old and the new measurement in
+  `--measurements` and every other flag given again: it replaces the whole policy, and a flag left out takes its
+  default). Until a consumer has, it does not accept seats on the new firmware: they go unused, never wrongly accepted.
 - **An unplanned restart onto unlisted firmware** therefore takes the public seat out of use for each consumer until
   that consumer adds the entry. Publish the entry the same day; say on the page that the seat is waiting.
 
@@ -261,8 +267,10 @@ When a break of TDX, of this image, or of a firmware build becomes public, **nob
 program has no registry and no key that removes a measurement, by design. The lever is each consumer's own list.
 
 - **A consumer** drops the affected measurements from its list, or raises its floor: require `UpToDate`, a later
-  least TCB date (once Intel has published the fixed level), a shorter greatest age. It is one transaction by the
-  consumer's authority (`pqtlsn-sol consumer-init-attested`, for the example consumer). A consumer that cannot move
+  least TCB date or evaluation number (once Intel has published the fixed level), the advisory's number refused, a
+  shorter greatest age. It is one transaction by the consumer's authority (for the example consumer, `pqtlsn-sol
+  consumer-set-attested` with `--measurements`, `--up-to-date-only`, `--min-tcb-date`, `--min-tcb-eval`,
+  `--refuse-advisories`, `--max-age-s`; the whole policy is replaced, so give every flag again). A consumer that cannot move
   quickly should not accept seats by measurement alone.
 - **We** mark the entries `withdrawn` in `seat/image/RELEASES.json` with the date and the reason, publish a
   security advisory on the repository, and put the same sentence at the top of the page (`sol/prove/`). Those three

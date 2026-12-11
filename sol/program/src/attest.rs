@@ -34,34 +34,40 @@ const ROOT: [u8; 64] = pqtlsn_attest::TEST_ROOT_KEY;
 #[cfg(feature = "attest-test-root")]
 const ROOT_ID: [u8; 32] = wa::TEST_ROOT;
 
-/// A test-root build serves attested-seat instructions at one program id only, named when it is
-/// built (`PQTLSN_TEST_ROOT_PROGRAM`, base58): deployed under any other id (a production one) it
-/// refuses them all. It must also pin a test mint (`SOL_PQTLSN_DREGG_MINT`), so a mainnet build
-/// (which pins mainnet's mint) cannot carry the test root, and its id may not be the devnet
-/// default program's. All three are checked when the program is compiled.
+/// A test-root build serves attested-seat instructions at one program id only,
+/// `pqtlsn_sol_wire::cluster::TEST_ROOT_PROGRAM`: an address nobody holds a key for, so the build
+/// can be loaded by LiteSVM or a local validator and deployed nowhere. Under any other id (a
+/// production one) it refuses them all. A build that names another id in
+/// `PQTLSN_TEST_ROOT_PROGRAM` (how the id used to be chosen) does not compile, nor does one with
+/// mainnet's mint (`lib.rs`).
 #[cfg(feature = "attest-test-root")]
-const TEST_PROGRAM: [u8; 32] = crate::chain::five8_const_decode(
-    env!(
-        "PQTLSN_TEST_ROOT_PROGRAM",
-        "a build with attest-test-root names the one program id it serves at: PQTLSN_TEST_ROOT_PROGRAM=<base58> (sol/DEPLOY.md)"
-    )
-    .as_bytes(),
-);
+const TEST_PROGRAM: [u8; 32] = crate::chain::five8_const_decode(pqtlsn_sol_wire::cluster::TEST_ROOT_PROGRAM.as_bytes());
 #[cfg(feature = "attest-test-root")]
 const _: () = {
-    assert!(option_env!("SOL_PQTLSN_DREGG_MINT").is_some(), "attest-test-root is never built with mainnet's mint: set SOL_PQTLSN_DREGG_MINT");
-    let devnet = crate::chain::five8_const_decode(DEVNET_PROGRAM.as_bytes());
+    const fn same(a: &[u8], b: &[u8]) -> bool {
+        let mut i = 0;
+        let mut same = a.len() == b.len();
+        while same && i < a.len() {
+            same = a[i] == b[i];
+            i += 1;
+        }
+        same
+    }
+    let test = pqtlsn_sol_wire::cluster::TEST_ROOT_PROGRAM.as_bytes();
+    if let Some(named) = option_env!("PQTLSN_TEST_ROOT_PROGRAM") {
+        assert!(
+            same(named.as_bytes(), test),
+            "attest-test-root serves at one id only, pqtlsn_sol_wire::cluster::TEST_ROOT_PROGRAM: unset PQTLSN_TEST_ROOT_PROGRAM"
+        );
+    }
     let mut i = 0;
-    let mut same = true;
-    while i < 32 {
-        same &= devnet[i] == TEST_PROGRAM[i];
+    while i < pqtlsn_sol_wire::cluster::CLUSTERS.len() {
+        if let Some(p) = pqtlsn_sol_wire::cluster::CLUSTERS[i].program {
+            assert!(!same(p.as_bytes(), test), "the test-root program id is a named cluster's program id");
+        }
         i += 1;
     }
-    assert!(!same, "attest-test-root may not be built for the devnet default program id");
 };
-/// The devnet default deployment (`seat/web/chain.js`, `explorer/clusters.js`): never a test root.
-#[cfg(feature = "attest-test-root")]
-const DEVNET_PROGRAM: &str = "6XuB9BsdVnwpGC8d8RdfE9yJ5n3ersiJExCHZDhQd55u";
 
 /// Attested-seat instructions are served at `id`: always for an Intel-root build; for a test-root
 /// build only at [`TEST_PROGRAM`].
@@ -241,16 +247,17 @@ fn crl_into(id: &Address, payer: &AccountView, crl: &mut AccountView, issuer: Op
     wr(&mut s, wa::crl::DER, d)
 }
 
-/// The TCB Signing CA of `ca`, usable at `t` under the root CRL `rc`: its key.
-fn tcb_signing(ca: &AccountView, rc: &AccountView, id: &Address, t: i64) -> Result<[u8; 64], ProgramError> {
+/// The TCB Signing CA of `ca`, usable at `t` under the root CRL `rc`: its record.
+fn tcb_signing(ca: &AccountView, rc: &AccountView, id: &Address, t: i64) -> Result<[u8; wa::ca::RECORD_LEN], ProgramError> {
     let r = held(ca, id, wa::ca::LEN, &wa::ca::MAGIC)?;
-    let ca = Ca::new(&r[wa::ca::RECORD..]).map_err(refused)?;
+    let record: [u8; wa::ca::RECORD_LEN] = r[wa::ca::RECORD..].try_into().map_err(|_| STATE)?;
+    let ca = Ca::new(&record).map_err(refused)?;
     if ca.kind() != col::CA_TCB_SIGNING {
         return Err(refused(pqtlsn_attest::Error::Mismatch("not TCB Signing")));
     }
     let rd = held_crl(rc, id, &wa::ROOT_ISSUER)?;
     ca.usable(t, &root_crl(&rd, t)?).map_err(refused)?;
-    Ok(ca.key())
+    Ok(record)
 }
 
 /// `POST_TDX_TCB_INFO` and `POST_TDX_QE_IDENTITY`: Intel's signed JSON, parsed into the held
@@ -288,30 +295,35 @@ fn json_into(
     ecdsa: &impl P256,
 ) -> ProgramResult {
     let (_, t) = now()?;
-    let key = tcb_signing(signing, rc, id, t)?;
-    col::check_signed(doc, sig, &key, ecdsa).map_err(refused)?;
-    let (magic, body, len) =
-        if tcb { (wa::tcb::MAGIC, wa::tcb::BODY, col::tcb_info::LEN) } else { (wa::qe::MAGIC, wa::qe::BODY, col::qe_identity::LEN) };
-    // (issue, evaluation number) of what is held, if anything.
+    let signer = tcb_signing(signing, rc, id, t)?;
+    col::check_signed(doc, sig, &Ca::new(&signer).map_err(refused)?.key(), ecdsa).map_err(refused)?;
+    let (magic, at_signer, body, len) = if tcb {
+        (wa::tcb::MAGIC, wa::tcb::SIGNER, wa::tcb::BODY, col::tcb_info::LEN)
+    } else {
+        (wa::qe::MAGIC, wa::qe::SIGNER, wa::qe::BODY, col::qe_identity::LEN)
+    };
+    // (issue, evaluation number, signer) of what is held, if anything.
     let prev = if acct.data_len() == 0 {
         let seeds: [&[u8]; 2] = if tcb { [wa::TCB_SEED, fmspc] } else { [wa::QE_SEED, &[]] };
         create_pda(id, payer, acct, &seeds[..if tcb { 2 } else { 1 }], body + len, id)?;
         None
     } else {
         let h = held(acct, id, body + len, &magic)?;
+        let held_signer: [u8; wa::ca::RECORD_LEN] = h[at_signer..body].try_into().map_err(|_| STATE)?;
         Some(if tcb {
             let i = TcbInfo::new(&h[body..]).map_err(refused)?;
             if i.fmspc() != fmspc[..] {
                 return Err(STATE);
             }
-            (i.issue(), i.eval())
+            (i.issue(), i.eval(), held_signer)
         } else {
             let i = QeIdentity::new(&h[body..]).map_err(refused)?;
-            (i.issue(), i.eval())
+            (i.issue(), i.eval(), held_signer)
         })
     };
     let mut s = acct.try_borrow_mut()?;
     wr(&mut s, 0, &magic)?;
+    wr(&mut s, at_signer, &signer)?;
     let out = &mut s[body..body + len];
     let (issue, eval, next) = if tcb {
         col::parse_tcb_info(doc, out.try_into().map_err(|_| STATE)?).map_err(refused)?;
@@ -319,42 +331,72 @@ fn json_into(
         if i.fmspc() != fmspc[..] {
             return Err(BAD);
         }
+        i.bounded().map_err(refused)?;
         (i.issue(), i.eval(), i.next_update())
     } else {
         col::parse_qe_identity(doc, out.try_into().map_err(|_| STATE)?).map_err(refused)?;
         let i = QeIdentity::new(out).map_err(refused)?;
+        i.bounded().map_err(refused)?;
         (i.issue(), i.eval(), i.next_update())
     };
     if t < issue || t > next {
         return Err(refused(pqtlsn_attest::Error::Expired("collateral")));
     }
-    if let Some((old_issue, old_eval)) = prev {
-        if issue <= old_issue || eval < old_eval {
+    if let Some((old_issue, old_eval, old_signer)) = prev {
+        // Strictly newer with a number not lower; or anything valid, once the held document's
+        // signer is revoked or expired (review A3).
+        let newer = issue > old_issue && eval >= old_eval;
+        let rd = held_crl(rc, id, &wa::ROOT_ISSUER)?;
+        if !col::replaces(newer, &Ca::new(&old_signer).map_err(refused)?, t, &root_crl(&rd, t)?) {
             return Err(refused(pqtlsn_attest::Error::Stale("collateral")));
         }
     }
     Ok(())
 }
 
-/// `REGISTER_ATTESTED_SEAT`: the seat's owner registers a TDX quote binding the seat's key.
+/// `REGISTER_ATTESTED_SEAT`: the seat's owner registers evidence binding the seat's key, or
+/// renews its registration with fresh evidence. The data's first byte names the evidence format;
+/// one is known.
 pub(super) fn register(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     deployment(id)?;
-    let [owner, seat, att, pck_ca, rc, pck_crl, tcb, qe, _system, ixs] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
+    match d.first() {
+        Some(&pqtlsn_attest::EVIDENCE_TDX_ECDSA_P256) => register_tdx(id, a, d),
+        _ => Err(refused(pqtlsn_attest::Error::Malformed("evidence format"))),
+    }
+}
+
+/// A TDX DCAP quote (ECDSA P-256), checked against the held collateral.
+fn register_tdx(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
+    let [owner, seat, att, pck_ca, rc, pck_crl, tcb, qe, slot_hashes, _system, ixs] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
     signer(owner)?;
     let (slot, t) = now()?;
-    let (genesis, pk) = {
+    let (genesis, pk, link_key, by_owner) = {
         let s = held(seat, id, st::LEN, &st::MAGIC)?;
-        if s[st::OWNER..st::OWNER + 32] != *owner.address().as_array() {
-            return Err(SIGNER);
-        }
+        let by_owner = s[st::OWNER..st::OWNER + 32] == *owner.address().as_array();
         super::seat_live(&s, slot)?;
         let g: [u8; 32] = s[st::GENESIS..st::GENESIS + 32].try_into().map_err(|_| STATE)?;
         let p: [u8; 40] = s[st::PK_SEED..st::PK_SEED + 40].try_into().map_err(|_| STATE)?;
-        (g, p)
+        let l: [u8; 32] = s[st::LINK_KEY..st::LINK_KEY + 32].try_into().map_err(|_| STATE)?;
+        (g, p, l, by_owner)
     };
-    let (link, endpoint, pck, compact) = wa::register_parts(d).ok_or(BAD)?;
-    let quote = Quote::parse_compact(compact).map_err(refused)?;
-    let rd = binding::report_data(&Sha, id.as_array(), &genesis, &pk, link);
+    let p = wa::register_parts(d).ok_or(BAD)?;
+    // The link key the quote binds is the one the seat account names, which a prover pins: an
+    // attested seat's owner cannot point provers at a key made outside the TD.
+    if *p.link_key_hash != link_key {
+        return Err(refused(pqtlsn_attest::Error::Mismatch("the link key is not the seat account's")));
+    }
+    let quote = Quote::parse_compact(p.compact_quote).map_err(refused)?;
+    // Freshness: the quote binds the hash of a slot the cluster still lists, so it was made
+    // after that slot and at most 512 slots ago.
+    if slot_hashes.address().as_array() != &wa::SLOT_HASHES {
+        return Err(BAD);
+    }
+    let rd = {
+        let sh = slot_hashes.try_borrow()?;
+        let hash =
+            wa::slot_hash(&sh, p.slot).ok_or_else(|| refused(pqtlsn_attest::Error::Expired("the quote's slot hash is not a recent slot's")))?;
+        binding::report_data(&Sha, id.as_array(), &genesis, &pk, p.link_key_hash, hash)
+    };
 
     let ixs = Instructions::try_from(&*ixs)?;
     let ca_d = held(pck_ca, id, wa::ca::LEN, &wa::ca::MAGIC)?;
@@ -367,17 +409,36 @@ pub(super) fn register(id: &Address, a: &mut [AccountView], d: &[u8]) -> Program
         root_crl: Crl::parse(crl_der(&rc_d)?).map_err(refused)?,
         pck_crl: Crl::parse(crl_der(&pc_d)?).map_err(refused)?,
         tcb_info: TcbInfo::new(&tcb_d[wa::tcb::BODY..]).map_err(refused)?,
+        tcb_signer: Ca::new(&tcb_d[wa::tcb::SIGNER..wa::tcb::BODY]).map_err(refused)?,
         qe_identity: QeIdentity::new(&qe_d[wa::qe::BODY..]).map_err(refused)?,
+        qe_signer: Ca::new(&qe_d[wa::qe::SIGNER..wa::qe::BODY]).map_err(refused)?,
     };
-    let r = verify::check(&quote, pck, &c, t, &rd, &Sha, &Precompiled { ixs: &ixs }).map_err(refused)?;
+    let r = verify::check(&quote, p.pck, &c, t, &rd, &Sha, &Precompiled { ixs: &ixs }).map_err(refused)?;
 
     let seat_addr = *seat.address().as_array();
     let bump = if att.data_len() == 0 {
+        if !by_owner {
+            return Err(SIGNER);
+        }
         create_pda(id, owner, att, &[wa::ATTEST_SEED, &seat_addr], at::LEN, id)?
     } else {
         let h = held(att, id, at::LEN, &at::MAGIC)?;
         if h[at::SEAT..at::SEAT + 32] != seat_addr {
             return Err(STATE);
+        }
+        // Anyone may renew a record with fresh evidence of the same TD: nothing in a renewal is
+        // the sender's to choose. Evidence that says anything else about the seat (another
+        // measurement or platform, another link key, another endpoint) is its owner's to register:
+        // any TD can quote a seat's public key, so a stranger's quote must not replace the record.
+        let same = h[at::PK..at::PK + 40] == pk
+            && h[at::MEASUREMENT..at::MEASUREMENT + 32] == r.measurement
+            && h[at::LINK_KEY_HASH..at::LINK_KEY_HASH + 32] == *p.link_key_hash
+            && h[at::ROOT..at::ROOT + 32] == ROOT_ID
+            && h[at::PPID_HASH..at::PPID_HASH + 32] == r.ppid_hash
+            && h[at::MROWNER..at::MROWNER + 48] == r.mrowner
+            && h[at::ENDPOINT..at::ENDPOINT + 64] == *p.endpoint;
+        if !by_owner && !same {
+            return Err(SIGNER);
         }
         h[at::BUMP]
     };
@@ -386,22 +447,39 @@ pub(super) fn register(id: &Address, a: &mut [AccountView], d: &[u8]) -> Program
     wr(&mut s, 0, &at::MAGIC)?;
     wr(&mut s, at::SEAT, &seat_addr)?;
     s[at::PLATFORM] = wa::PLATFORM_TDX;
+    s[at::EVIDENCE] = r.evidence;
+    s[at::ALGORITHM] = r.algorithm;
     s[at::STATUS] = r.status;
+    s[at::MEASUREMENT_VERSION] = binding::MEASUREMENT_VERSION;
+    s[at::PCK_CA] = r.pck_ca;
+    s[at::SGX_TYPE] = r.sgx_type;
+    s[at::PLATFORM_FLAGS] = r.platform_flags;
     wr(&mut s, at::PK, &pk)?;
     wr(&mut s, at::MEASUREMENT, &r.measurement)?;
-    wr(&mut s, at::LINK_KEY_HASH, link)?;
+    wr(&mut s, at::LINK_KEY_HASH, p.link_key_hash)?;
+    wr(&mut s, at::ROOT, &ROOT_ID)?;
     wr(&mut s, at::TCB_DATE, &r.tcb_date.to_le_bytes())?;
     wr(&mut s, at::TCB_EVAL, &r.tcb_eval.to_le_bytes())?;
+    s[at::N_ADVISORIES] = r.advisories.n | if r.advisories.incomplete { at::ADVISORIES_INCOMPLETE } else { 0 };
+    s[at::BUMP] = bump;
     wr(&mut s, at::SLOT, &slot.to_le_bytes())?;
     wr(&mut s, at::UNIX, &t.to_le_bytes())?;
+    wr(&mut s, at::VALID_UNTIL, &t.saturating_add(pqtlsn_attest::ATTESTATION_PERIOD_S).to_le_bytes())?;
+    wr(&mut s, at::QUOTE_SLOT, &p.slot.to_le_bytes())?;
+    wr(&mut s, at::COLLATERAL_ISSUED, &r.collateral_issued.to_le_bytes())?;
     wr(&mut s, at::QUOTE_DIGEST, &r.quote_digest)?;
     wr(&mut s, at::FMSPC, &r.fmspc)?;
-    wr(&mut s, at::ENDPOINT, endpoint)?;
-    wr(&mut s, at::ROOT, &ROOT_ID)?;
-    s[at::BUMP] = bump;
+    wr(&mut s, at::PPID_HASH, &r.ppid_hash)?;
+    wr(&mut s, at::MROWNER, &r.mrowner)?;
+    for (i, id) in r.advisories.ids().iter().enumerate() {
+        wr(&mut s, at::ADVISORIES + 2 * i, &id.to_le_bytes())?;
+    }
+    wr(&mut s, at::ENDPOINT, p.endpoint)?;
     chain::log_data(&[&b"attested"[..], &seat_addr, &r.measurement, &[r.status]]);
     Ok(())
 }
+
+const _: () = assert!(at::MAX_ADVISORIES == pqtlsn_attest::collateral::AdvisorySet::CAP);
 
 // --- Buffered posts: documents too large for the precompile ----------------------------------------
 
@@ -526,7 +604,7 @@ pub(super) fn buffer_post(id: &Address, a: &mut [AccountView], d: &[u8]) -> Prog
                 }
                 _ => {
                     let [_, signing, rc, ..] = others else { return Err(ProgramError::NotEnoughAccountKeys) };
-                    (tcb_signing(signing, rc, id, t)?, body, sig.ok_or(BAD)?)
+                    (Ca::new(&tcb_signing(signing, rc, id, t)?).map_err(refused)?.key(), body, sig.ok_or(BAD)?)
                 }
             };
             ladder::start(&mut state, &key, &Sha.hashv_one(msg), &sig, &w).map_err(refused)?;

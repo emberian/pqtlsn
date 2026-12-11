@@ -61,13 +61,14 @@ fn main() {
     let link = [0x1c; 32];
 
     // An attested seat's one transaction: CreateSeat, the precompile, RegisterAttestedSeat.
-    let rd = binding::report_data(&HostSha, &program.to_bytes(), &genesis, &pk, &link);
+    let (slot, slot_hash) = (77u64, [0x51u8; 32]);
+    let rd = binding::report_data(&HostSha, &program.to_bytes(), &genesis, &pk, &link, &slot_hash);
     let spec = test_pki::Spec { report_data: rd, ..test_pki::Spec::default() };
     let (quote, _) = test_pki::make(&spec);
     let create = attest::SeatArg::Create { genesis, pk, expiry: 1_000_000 };
     let (seat, register) =
-        attest::register_seat(&program, &owner, &create, &quote, &link, b"seat.example:47910", &pqtlsn_attest::TEST_ROOT_KEY).unwrap();
-    let alone = attest::register(&program, &owner, &seat, &quote, &link, b"seat.example:47910", &pqtlsn_attest::TEST_ROOT_KEY).unwrap();
+        attest::register_seat(&program, &owner, &create, &quote, &link, b"seat.example:47910", slot, &pqtlsn_attest::TEST_ROOT_KEY).unwrap();
+    let alone = attest::register(&program, &owner, &seat, &quote, &link, b"seat.example:47910", slot, &pqtlsn_attest::TEST_ROOT_KEY).unwrap();
 
     // Keys named several times with different flags, a read-only signer, a program also an account.
     let other = Address::new_from_array([0x01; 32]);

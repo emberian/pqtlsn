@@ -3,14 +3,28 @@
 # initrd holds a static `pqtlsn` and the seat's configuration. The same bytes from the same tree on
 # any x86_64 Linux machine with python3, curl, ar, tar and xz. See README.md.
 #
-#   seat/image/build.sh          -> seat/image/target/out/{pqtlsn,initrd.cpio,seat.efi,SHA256SUMS,measure.*}
+#   SEAT_DEPLOYMENT=<name> seat/image/build.sh   -> seat/image/target/out/<name>/{pqtlsn,initrd.cpio,seat.efi,SHA256SUMS,measure.*,inputs.txt}
+#
+# <name> is a directory of deployments/: the seat's configuration (seat.json: the cluster, the
+# program, the RPC provider) and the roots its RPC provider's certificate must chain to
+# (rpc-roots/*.der). Both go into the measured initrd, so each deployment is its own image.
+#
+# A published image is a COMMIT's: the release build (the default) exports ${SEAT_COMMIT:-HEAD} with
+# `git archive` and builds that export and nothing else: the Rust source, and this directory's
+# recipe (rootfs/, cmdline, pins.txt, deployments/, the scripts). Whatever the working tree around
+# it holds is not in the image. It refuses to run unless this very script is that commit's.
+#
+# SEAT_VARIANT=dev builds the same recipe from the working tree instead, into target/out-dev/<name>:
+# for trying a change before it is committed. Its inputs.txt names no commit and it is never
+# published (RELEASES.json takes commits only).
 #
 # SEAT_VARIANT=test (with SEAT_TEST_CONFIG=<the seat's JSON> and SEAT_TEST_ROOTFS=<a directory laid
 # over rootfs/>) builds the TEST image of the local end-to-end run (seat/image/e2e) into
-# target/out-test: `pqtlsn` with the cargo feature `test-quote-device` (quotes signed by a throwaway
-# test PKI, accepted only by a program built with `attest-test-root`), QEMU's fw_cfg module, and the
-# run's own configuration and pinned RPC roots. The published image is never that: a release build
-# refuses a binary that holds the test quote device.
+# target/out-test, from the working tree: `pqtlsn` with the cargo feature `test-quote-device`
+# (quotes signed by a throwaway test PKI, accepted only by a program built with
+# `attest-test-root`), QEMU's fw_cfg module, and the run's own configuration and pinned RPC roots.
+# The published image is never that: a release build refuses a binary that holds the test quote
+# device.
 #
 # What makes it reproducible: every outside input is pinned by SHA-256 (pins.txt): the kernel, busybox,
 # systemd-stub and ukify are Debian packages from a fixed snapshot; the C compiler, binutils and musl are
@@ -30,17 +44,32 @@ dl="$work/dl"
 out="$work/out"
 mkdir -p "$dl" "$out"
 work="$(cd "$work" && pwd -P)"
-# A published image is built from a commit, not from a working tree others are editing: with
-# seat/image/src.tar (`git archive -o seat/image/src.tar HEAD Cargo.toml Cargo.lock crates third_party
-# seat/wasm`, and the commit in seat/image/src.commit) the binary is built from that export instead.
-# -m: fresh mtimes, so Cargo never takes an earlier export's outputs at the same path as current.
-# The TEST variant (below) builds the tree under test, never an export.
-if [ -f "$here/src.tar" ] && [ "${SEAT_VARIANT:-release}" = release ]; then
-  rm -rf "$work/src"
-  mkdir -p "$work/src"
-  tar -xmf "$here/src.tar" -C "$work/src"
-  root="$work/src"
-fi
+VARIANT="${SEAT_VARIANT:-release}"
+# Where this build's recipe files are: this directory, or (release) the commit's export of it.
+img="$here"
+commit=""
+case "$VARIANT" in
+  release)
+    commit="$(git -C "$root" rev-parse --verify --quiet "${SEAT_COMMIT:-HEAD}^{commit}")" || {
+      echo "a release image is built from a commit of this repository: no commit ${SEAT_COMMIT:-HEAD} here (SEAT_VARIANT=dev builds a working tree)" >&2
+      exit 2
+    }
+    rm -rf "$work/src"
+    mkdir -p "$work/src"
+    # -m: fresh mtimes, so Cargo never takes an earlier export's outputs at the same path as current.
+    git -C "$root" archive --format=tar "$commit" | tar -xmf - -C "$work/src"
+    if ! cmp -s "$here/build.sh" "$work/src/seat/image/build.sh"; then
+      echo "this build.sh is not the one commit $commit holds: a release is built by the commit's own recipe" >&2
+      echo "  (git show $commit:seat/image/build.sh, or check that commit out)" >&2
+      exit 1
+    fi
+    root="$work/src"
+    img="$work/src/seat/image"
+    # Not under the export, which is made anew each time.
+    : "${CARGO_TARGET_DIR:=$work/cargo-target}" ;;
+  dev | test) ;;
+  *) echo "SEAT_VARIANT is release, dev or test" >&2; exit 2 ;;
+esac
 
 RUST_VERSION=1.99.1
 RUST_HOST=x86_64-unknown-linux-gnu
@@ -51,10 +80,15 @@ CC_TRIPLE=x86_64-buildroot-linux-musl
 # The modules the seat loads, in load order (each one's dependencies come before it): virtio-net for
 # KVM, gVNIC for GCP, and the TDX guest driver with configfs-tsm, through which a seat asks for a quote.
 MODULES="failover net_failover virtio_net gve configfs tsm tdx-guest"
-VARIANT="${SEAT_VARIANT:-release}"
 FEATURES=()
+dep=""
 case "$VARIANT" in
-  release) ;;
+  release | dev)
+    dep="${SEAT_DEPLOYMENT:?name the deployment: SEAT_DEPLOYMENT=<a directory of seat/image/deployments>}"
+    case "$dep" in *[!a-z0-9-]* | "") echo "SEAT_DEPLOYMENT: lowercase letters, digits and -" >&2; exit 2 ;; esac
+    [ -f "$img/deployments/$dep/seat.json" ] || { echo "no deployment $dep: $img/deployments/$dep/seat.json" >&2; exit 2; }
+    if [ "$VARIANT" = release ]; then out="$work/out/$dep"; else out="$work/out-dev/$dep"; fi
+    mkdir -p "$out" ;;
   test)
     : "${SEAT_TEST_CONFIG:?SEAT_VARIANT=test needs SEAT_TEST_CONFIG}" "${SEAT_TEST_ROOTFS:?SEAT_VARIANT=test needs SEAT_TEST_ROOTFS}"
     FEATURES=(--features test-quote-device)
@@ -62,7 +96,6 @@ case "$VARIANT" in
     MODULES="$MODULES qemu_fw_cfg"
     out="$work/out-test"
     mkdir -p "$out" ;;
-  *) echo "SEAT_VARIANT is release or test" >&2; exit 2 ;;
 esac
 # The string attested_seat::TestTd names itself by: no published image may hold it.
 TEST_DEVICE_MARK="test-quote-device (test_pki root"
@@ -70,7 +103,7 @@ TEST_DEVICE_MARK="test-quote-device (test_pki root"
 log() { echo "== $*" >&2; }
 sha() { sha256sum "$1" | cut -d' ' -f1; }
 
-pin() { awk -v n="$1" '$1 == n { print $2, $3 }' "$here/pins.txt"; }
+pin() { awk -v n="$1" '$1 == n { print $2, $3 }' "$img/pins.txt"; }
 fetch() { # name -> path of the verified download
   local want url f
   read -r want url < <(pin "$1")
@@ -158,7 +191,7 @@ if "$ccbin/$CC_TRIPLE-readelf" -l "$out/pqtlsn" | grep -q INTERP; then
   exit 1
 fi
 if grep -aqF "$TEST_DEVICE_MARK" "$out/pqtlsn"; then
-  if [ "$VARIANT" = release ]; then
+  if [ "$VARIANT" != test ]; then
     echo "$out/pqtlsn holds the test quote device (cargo feature test-quote-device): never a published image" >&2
     exit 1
   fi
@@ -168,16 +201,29 @@ elif [ "$VARIANT" = test ]; then
 fi
 
 # --- The initrd ----------------------------------------------------------------------------------
-python3 -c 'import json, sys; json.load(open(sys.argv[1]))' "$here/rootfs/etc/pqtlsn-seat.json"
 stage="$work/rootfs"
 rm -rf "$stage"
 mkdir -p "$stage"
-cp -R "$here/rootfs/." "$stage/"
+cp -R "$img/rootfs/." "$stage/"
 if [ "$VARIANT" = test ]; then
   cp -R "$SEAT_TEST_ROOTFS/." "$stage/"
-  python3 -c 'import json, sys; json.load(open(sys.argv[1]))' "$SEAT_TEST_CONFIG"
   cp "$SEAT_TEST_CONFIG" "$stage/etc/pqtlsn-seat.json"
+else
+  # The deployment: the seat's configuration, and the roots its RPC provider's certificate chains to.
+  cp "$img/deployments/$dep/seat.json" "$stage/etc/pqtlsn-seat.json"
+  mkdir -p "$stage/etc/pqtlsn/rpc-roots"
+  for r in "$img/deployments/$dep/rpc-roots"/*.der; do
+    [ -f "$r" ] && cp "$r" "$stage/etc/pqtlsn/rpc-roots/"
+  done
 fi
+# The daemon that goes into the image reads the image's own configuration (and the files it
+# names, under the staged root) and accepts it, or there is no image: one whose daemon stops at
+# its configuration powers off at boot (review A2). The line it prints (the program, the genesis,
+# the RPC hosts, the pinned roots' hashes) goes into inputs.txt.
+image_config="$("$out/pqtlsn" notary-daemon --config "$stage/etc/pqtlsn-seat.json" --check-image "$stage")" || {
+  echo "the image's daemon refuses the image's configuration: no image" >&2
+  exit 1
+}
 mkdir -p "$stage/bin" "$stage/usr/bin" "$stage/proc" "$stage/sys" "$stage/dev" "$stage/run" "$stage/tmp" \
   "$stage/var/lib/pqtlsn-seat" "$stage/lib/modules/$KVER"
 cp "$busybox_d/usr/bin/busybox" "$stage/bin/busybox"
@@ -205,7 +251,7 @@ for m in mods:
     open(os.path.join(dst, m + ".ko"), "wb").write(data)
 EOF
 printf '%s\n' $MODULES > "$stage/lib/modules/load-order"
-python3 "$here/mkcpio.py" "$stage" "$out/initrd.cpio"
+python3 "$img/mkcpio.py" "$stage" "$out/initrd.cpio"
 
 # --- The UKI -------------------------------------------------------------------------------------
 cp "$kernel_d/boot/vmlinuz-$KVER" "$out/vmlinuz"
@@ -215,26 +261,32 @@ rm -f "$out/seat.efi"
 # would no longer be the .initrd section alone.
 PYTHONPATH="$pefile_d/usr/lib/python3/dist-packages" python3 -S -B "$ukify_d/usr/bin/ukify" build \
   --linux="$out/vmlinuz" --initrd="$out/initrd.cpio" \
-  --cmdline=@"$here/cmdline" --os-release= --uname="$KVER" \
+  --cmdline=@"$img/cmdline" --os-release= --uname="$KVER" \
   --stub="$stub_d/usr/lib/systemd/boot/efi/linuxx64.efi.stub" --output="$out/seat.efi"
 
 # --- What was built, and from what ---------------------------------------------------------------
 digest_of() { (cd "$1" && shift && find "$@" -name target -prune -o -type f -print \
   | sort | while IFS= read -r f; do sha256sum "$f"; done | sha256sum | cut -d' ' -f1); }
 {
-  [ -f "$here/src.commit" ] && echo "source commit $(cat "$here/src.commit")"
+  if [ "$VARIANT" = release ]; then
+    echo "source commit $commit"
+  else
+    echo "source a working tree, not a commit: never published"
+  fi
   echo "source tree (Cargo.toml Cargo.lock crates third_party) $(digest_of "$root" Cargo.toml Cargo.lock crates third_party)"
-  echo "seat/image $(digest_of "$here" .)"
+  echo "seat/image recipe $(cd "$img" && digest_of . build.sh cmdline mkcpio.py measure.py pins.txt rootfs deployments)"
   echo "variant $VARIANT"
+  [ -n "$dep" ] && echo "deployment $dep"
+  echo "image config $image_config"
   if [ "$VARIANT" = test ]; then
     echo "test config $(sha "$SEAT_TEST_CONFIG")"
     echo "test rootfs $(digest_of "$SEAT_TEST_ROOTFS" .)"
   fi
   "$RUSTC" -vV | sed 's/^/rustc: /'
   "$ccbin/$CC_TRIPLE-gcc" --version | head -1 | sed 's/^/cc: /'
-  grep -v '^#' "$here/pins.txt" | awk 'NF { print "pin:", $1, $2 }'
+  grep -v '^#' "$img/pins.txt" | awk 'NF { print "pin:", $1, $2 }'
 } > "$out/inputs.txt"
 (cd "$out" && sha256sum pqtlsn initrd.cpio vmlinuz seat.efi > SHA256SUMS)
-python3 "$here/measure.py" "$out/seat.efi" > "$out/measure.txt"
-python3 "$here/measure.py" "$out/seat.efi" --json > "$out/measure.json"
+python3 "$img/measure.py" "$out/seat.efi" > "$out/measure.txt"
+python3 "$img/measure.py" "$out/seat.efi" --json > "$out/measure.json"
 cat "$out/inputs.txt" "$out/SHA256SUMS" "$out/measure.txt"

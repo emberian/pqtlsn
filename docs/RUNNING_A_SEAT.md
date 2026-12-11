@@ -35,7 +35,12 @@ answers.
 1. Make the two seeds (`openssl rand -hex 32 > mldsa.seed`, likewise `jorts.seed`), readable by the daemon's
    user only.
 2. Create the seat account with the owner's key: `pqtlsn-sol create-seat ... --pk "$(pqtlsn notary-key
-   --seed-file jorts.seed --jorts)" [--expiry-slots N]`. It prints the seat's address. The owner alone can
+   --seed-file jorts.seed --jorts)" --link-key "$(pqtlsn notary-key --seed-file mldsa.seed)"
+   [--expiry-slots N]`. It prints the seat's address. `--link-key` is the daemon's ML-DSA-87 key (or its
+   Keccak-256, which `notary-key` prints as `link key`): the account names it for the seat's life, a prover
+   runs a session for a request naming the seat only with a far end that holds it, and the daemon refuses a
+   request whose seat account names another. A wrong one makes a seat nobody can use; a new `mldsa.seed` is a
+   new seat. The owner alone can
    close it, whenever it chooses (requests others created naming it hold nothing up); a closed seat leaves a
    tombstone with its owner, so its address never names another key and releases made before the close are
    still paid.
@@ -94,6 +99,33 @@ The seat refuses, at the prover's hello and before any work, every request that 
   `window_s` seconds, and fewer than `failures` that ended without this seat's release. Under chain order the
   prover is its proven Solana key (the request's submitter), so a new key costs a claim on-chain first;
   otherwise its ML-DSA key.
+
+**Prepared sessions** (`limits.prepared`, off unless set). Most of a session does not depend on its request:
+links, base OTs, preprocessing, the joint key share and the garbled handshake stages (8.5 of 14.1 s under the
+asymmetric engine, 16.9 of 24 s under the authenticated one, measured between two data centers). With
+`"prepared": { "per_key": 1, "max": 2, "ttl_s": 600 }` your seat lets a prover make that part before its request
+exists and bind the session to the request in one message (`bind`) just before the handshake. At the bind the
+seat runs every check it runs at the hello of an ordinary session: the request is claimed and before its
+deadline, the submitter's signature (over the bound session id), your listed prover account, the shape and
+response check, your minimum fee, your seat account's key, owner and link key.
+- Who may prepare: a prover key you list (`limits.provers` or `limits.prover_accounts`). For keys you do not
+  list set `"puzzle_bits"` inside `prepared`; with neither, the configuration is refused.
+- What it costs you: each unbound session holds the memory of a whole session (it is admitted against
+  `memory_budget_mb` and `max_sessions` like any other) for a request that may never come. `per_key` bounds how
+  many sessions one prover key holds unbound at once, `max` how many all keys hold, and a session not bound
+  within `ttl_s` is dropped.
+- These are caps on what is held at one time, not on how many sessions a key prepares over time: a bound or
+  abandoned session frees its place at once. A listed prover can prepare, abandon and prepare again (drawing a
+  fresh joint key share each time), or bind several sessions to one request, as fast as your other limits allow.
+  If that rate matters to you, set `limits.per_prover`. It bounds a key's sessions per window (each prepare is
+  one), and counts as a failure of the key that prepared it a session never bound, or bound and ended without
+  a release. Under chain order a bound session counts against the request's submitter instead.
+- Your seat sees the server name and the redacted request of a prepared session before its bind, even if the
+  bind never comes (`docs/DESIGN.md` §7). Never the private bytes.
+- Nothing of a prepared session is written to disk, by the seat or by the prover: its key share and
+  correlations are used once. A restart drops every prepared session and the next request runs from the start.
+- `pqtlsn prove --seat-tcp` prepares its session while its `create_request` confirms and falls back to an
+  ordinary session if your seat refuses (`--cold` skips the attempt).
 
 **What a seat fee buys.** The seat fee is paid for a release that lands, never for a session: a prover can run
 a session with you and never seal, and the request then expires with both fees back to its requester. The chain

@@ -3,7 +3,9 @@
 //! no `pqtlsn-sol`), and read back as a consumer reads it (`docs/DESIGN.md`, "Attested seats").
 //!
 //! * `quote` (inside a TD): `REPORTDATA = binding::report_data(program, genesis, Jorts key,
-//!   Keccak-256(ML-DSA-87 link key))`, then a quote from configfs-tsm, written to `--out`.
+//!   Keccak-256(ML-DSA-87 link key), slot hash)`, then a quote from configfs-tsm, written to
+//!   `--out`. The slot hash is the cluster's newest (`--rpc`) or the one given (`--slot-hash`):
+//!   the program registers a quote only while the hash it binds is among the last 512 slots'.
 //! * `verify`: the full DCAP check (`pqtlsn_attest::host::check_quote[_under]`) against Intel's
 //!   collateral (dcap-qvl JSON, as `pqtlsn-sol tdx-collateral fetch` writes it) and the binding of
 //!   the seat's key; prints what passed, the measurement and the root, as JSON.
@@ -44,6 +46,13 @@ pub enum Cmd {
         /// The seat's Jorts seed file (hex), as the daemon's `identity.jorts_seed_file`.
         #[arg(long)]
         jorts_seed_file: Option<String>,
+        /// RPC endpoints (comma-separated, distinct hosts) to read the newest slot hash from; the
+        /// slot is printed, for `register --slot`. Or `--slot-hash`.
+        #[arg(long)]
+        rpc: Option<String>,
+        /// The slot hash the quote binds (32 bytes, base58 or hex), read elsewhere.
+        #[arg(long)]
+        slot_hash: Option<String>,
         #[arg(long)]
         out: String,
     },
@@ -71,6 +80,9 @@ pub enum Cmd {
         /// Keccak-256 of the seat's ML-DSA-87 link key (32 bytes hex).
         #[arg(long)]
         link_key_hash: String,
+        /// The slot whose hash the quote binds (what `quote --rpc` printed).
+        #[arg(long)]
+        slot: u64,
         /// The seat (base58), if it exists; else `--create`.
         #[arg(long)]
         seat: Option<String>,
@@ -150,8 +162,8 @@ pub enum Cmd {
 
 pub fn run(cmd: Cmd) -> Result<(), String> {
     match cmd {
-        Cmd::Quote { program, genesis, jorts_pk, link_key, seed_file, jorts_seed_file, out } => {
-            quote(&program, &genesis, jorts_pk, link_key, seed_file, jorts_seed_file, &out)
+        Cmd::Quote { program, genesis, jorts_pk, link_key, seed_file, jorts_seed_file, rpc, slot_hash, out } => {
+            quote(&program, &genesis, jorts_pk, link_key, seed_file, jorts_seed_file, rpc.as_deref(), slot_hash.as_deref(), &out)
         }
         Cmd::Register {
             rpc,
@@ -162,6 +174,7 @@ pub fn run(cmd: Cmd) -> Result<(), String> {
             endpoint,
             pk,
             link_key_hash,
+            slot,
             seat,
             create,
             expiry_slots,
@@ -170,7 +183,7 @@ pub fn run(cmd: Cmd) -> Result<(), String> {
             finalized,
             no_local_check,
         } => {
-            let r = Registration { endpoint, pk, link_key_hash, seat, create, expiry_slots, genesis, root, finalized, no_local_check };
+            let r = Registration { endpoint, pk, link_key_hash, slot, seat, create, expiry_slots, genesis, root, finalized, no_local_check };
             register(&rpc, &program, &quote, &owner, payer.as_deref(), &r)
         }
         Cmd::Verify { platform, quote, collateral, program, genesis, pk, link_key_hash, now, root, rpc, seat, off } => match platform.as_str() {
@@ -225,6 +238,12 @@ fn link_key_hash_of(link_key: &[u8]) -> [u8; 32] {
     pqtlsn_crypto::keccak::keccak256_parts(&[link_key])
 }
 
+/// The half of a quote's REPORTDATA that is the slot hash it binds.
+fn bound_slot_hash(q: &pqtlsn_attest::quote::Quote) -> [u8; 32] {
+    q.report_data()[32..].try_into().expect("32 of 64")
+}
+
+#[allow(clippy::too_many_arguments)]
 fn quote(
     program: &str,
     genesis: &str,
@@ -232,10 +251,20 @@ fn quote(
     link_key: Option<String>,
     seed_file: Option<String>,
     jorts_seed_file: Option<String>,
+    rpc: Option<&str>,
+    slot_hash: Option<&str>,
     out: &str,
 ) -> Result<(), String> {
     let program = b32("--program", program)?;
     let genesis = b32("--genesis", genesis)?;
+    let (slot, slot_hash) = match (rpc, slot_hash) {
+        (Some(rpc), None) => {
+            let (slot, h) = chain(rpc, program, Some(&hex::encode(genesis)), Commitment::Finalized)?.slot_hash().map_err(|e| e.to_string())?;
+            (Some(slot), h)
+        }
+        (None, Some(h)) => (None, b32("--slot-hash", h)?),
+        _ => return Err("give --rpc (the newest slot hash is read) or --slot-hash".into()),
+    };
     let pk: [u8; 40] = match (jorts_pk, jorts_seed_file) {
         (Some(h), None) => hex_n("--jorts-pk", &h)?,
         (None, Some(f)) => pqtlsn_mpc::identity::jorts_key_from_seed(&crate::read_seed(&f)?).public_key(),
@@ -247,14 +276,14 @@ fn quote(
         _ => return Err("give --link-key or --seed-file".into()),
     };
     let lkh = link_key_hash_of(&link);
-    let rd = pqtlsn_attest::binding::report_data(&HostSha, &program, &genesis, &pk, &lkh);
+    let rd = pqtlsn_attest::binding::report_data(&HostSha, &program, &genesis, &pk, &lkh, &slot_hash);
     let r = pqtlsn_attest::tsm::report(&rd).map_err(|e| format!("configfs-tsm: {e}"))?;
     let tmp = format!("{out}.tmp");
     std::fs::write(&tmp, &r.blob).and_then(|()| std::fs::rename(&tmp, out)).map_err(|e| format!("{out}: {e}"))?;
     println!(
         "{}",
         json!({"quote": out, "bytes": r.blob.len(), "provider": format!("{:?}", r.provider), "jorts_pk": hex::encode(pk),
-               "link_key_hash": hex::encode(lkh), "report_data": hex::encode(rd)})
+               "link_key_hash": hex::encode(lkh), "slot": slot, "slot_hash": hex::encode(slot_hash), "report_data": hex::encode(rd)})
     );
     Ok(())
 }
@@ -268,7 +297,10 @@ fn verify_tdx(quote: &str, collateral: &str, program: &str, genesis: &str, pk: &
     let (pk, lkh): ([u8; 40], [u8; 32]) = (hex_n("--pk", pk)?, hex_n("--link-key-hash", lkh)?);
     let (root_key, root_id) = root_of(root)?;
     let now = now.unwrap_or_else(|| pqtlsn_mpc::quorum::unix_now() as i64);
-    let rd = pqtlsn_attest::binding::report_data(&HostSha, &program, &genesis, &pk, &lkh);
+    // Off-chain the binding of the key is judged, not how recent the quote is: the slot hash is
+    // the quote's own, printed, and only the program sees whether it is among the last 512.
+    let slot_hash = bound_slot_hash(&pqtlsn_attest::quote::Quote::parse(&q).map_err(|e| format!("{quote}: {e:?}"))?);
+    let rd = pqtlsn_attest::binding::report_data(&HostSha, &program, &genesis, &pk, &lkh, &slot_hash);
     let a = pqtlsn_attest::host::check_quote_under(&q, &c, now, &rd, &root_key).map_err(|e| format!("refused: {e:?}"))?;
     println!(
         "{}",
@@ -287,6 +319,8 @@ fn verify_tdx(quote: &str, collateral: &str, program: &str, genesis: &str, pk: &
             "genesis": base58(&genesis),
             "jorts_pk": hex::encode(pk),
             "link_key_hash": hex::encode(lkh),
+            "slot_hash": hex::encode(slot_hash),
+            "freshness": "not judged here: the program takes a quote only while its slot hash is among the cluster's last 512",
         })
     );
     Ok(())
@@ -307,6 +341,7 @@ struct Registration {
     endpoint: String,
     pk: String,
     link_key_hash: String,
+    slot: u64,
     seat: Option<String>,
     create: bool,
     expiry_slots: u64,
@@ -326,7 +361,9 @@ fn register(rpc: &str, program: &str, quote: &str, owner: &str, payer: Option<&s
     let (root_key, _) = root_of(&r.root)?;
     // Refused here rather than on chain: the quote must bind this key on this cluster and program.
     let parsed = pqtlsn_attest::quote::Quote::parse(&q).map_err(|e| format!("{quote}: {e:?}"))?;
-    if !r.no_local_check && parsed.report_data() != pqtlsn_attest::binding::report_data(&HostSha, &program, &genesis, &pk, &lkh) {
+    if !r.no_local_check
+        && parsed.report_data() != pqtlsn_attest::binding::report_data(&HostSha, &program, &genesis, &pk, &lkh, &bound_slot_hash(&parsed))
+    {
         return Err("the quote's REPORTDATA is not the binding of --pk and --link-key-hash for this program and cluster".into());
     }
     let owner = Keypair::read(std::path::Path::new(owner)).map_err(|e| e.to_string())?;
@@ -335,11 +372,11 @@ fn register(rpc: &str, program: &str, quote: &str, owner: &str, payer: Option<&s
     let (seat, ixs) = match (&r.seat, r.create) {
         (Some(s), false) => {
             let seat = b32("--seat", s)?;
-            (seat, crate::attested_seat::register_instructions(&program, &o, &seat, &q, &lkh, r.endpoint.as_bytes(), &root_key, 1)?)
+            (seat, crate::attested_seat::register_instructions(&program, &o, &seat, &q, &lkh, r.endpoint.as_bytes(), r.slot, &root_key, 1)?)
         }
         (None, true) => {
             let expiry = view.slot().map_err(|e| e.to_string())? + r.expiry_slots;
-            crate::attested_seat::registration_instructions(&program, &genesis, &o, &pk, expiry, &q, &lkh, r.endpoint.as_bytes(), &root_key)?
+            crate::attested_seat::registration_instructions(&program, &genesis, &o, &pk, expiry, &q, &lkh, r.endpoint.as_bytes(), r.slot, &root_key)?
         }
         _ => return Err("name the seat (--seat) or create it (--create), not both".into()),
     };
@@ -363,12 +400,13 @@ fn show(rpc: &str, program: &str, seat: &str, genesis: Option<&str>) -> Result<(
         return Err("the attestation account is not an attestation".into());
     }
     let slot = view.slot().map_err(|e| e.to_string())?;
+    let now = pqtlsn_mpc::quorum::unix_now() as i64;
     let f = |o: usize, n: usize| &a[o..o + n];
     let i64_at = |o: usize| i64::from_le_bytes(f(o, 8).try_into().expect("8"));
     let root_id = f(at::ROOT, 32);
     let accepted = [("intel", wa::INTEL_ROOT), ("test", wa::TEST_ROOT)]
         .iter()
-        .find(|(_, r)| wa::attested_seat(&seat, &s, &a, slot, r).is_some())
+        .find(|(_, r)| wa::attested_seat(&seat, &s, &a, slot, now, r).is_some())
         .map(|(n, _)| *n);
     let endpoint = String::from_utf8_lossy(f(at::ENDPOINT, 64)).trim_end_matches('\0').to_string();
     println!(
@@ -391,6 +429,9 @@ fn show(rpc: &str, program: &str, seat: &str, genesis: Option<&str>) -> Result<(
             "tcb_eval": u32::from_le_bytes(f(at::TCB_EVAL, 4).try_into().expect("4")),
             "attested_slot": u64::from_le_bytes(f(at::SLOT, 8).try_into().expect("8")),
             "attested_unix": i64_at(at::UNIX),
+            "valid_until_unix": i64_at(at::VALID_UNTIL),
+            "checked_at_unix": now,
+            "quote_slot": u64::from_le_bytes(f(at::QUOTE_SLOT, 8).try_into().expect("8")),
             "quote_digest": hex::encode(f(at::QUOTE_DIGEST, 32)),
             "fmspc": hex::encode(f(at::FMSPC, 6)),
             "endpoint": endpoint,
@@ -408,9 +449,12 @@ mod tests {
     const GENESIS: [u8; 32] = [0x5e; 32];
     const PK: [u8; 40] = [7; 40];
     const LINK: [u8; 32] = [0x1c; 32];
+    /// The slot whose hash the quote binds, and that hash.
+    const SLOT: u64 = 77;
+    const SLOT_HASH: [u8; 32] = [0x51; 32];
 
     fn quote_and_collateral() -> (Vec<u8>, CollateralV3, test_pki::Spec) {
-        let rd = pqtlsn_attest::binding::report_data(&HostSha, &PROGRAM, &GENESIS, &PK, &LINK);
+        let rd = pqtlsn_attest::binding::report_data(&HostSha, &PROGRAM, &GENESIS, &PK, &LINK, &SLOT_HASH);
         let spec = test_pki::Spec { report_data: rd, ..test_pki::Spec::default() };
         let (q, c) = test_pki::make(&spec);
         (q, c, spec)
@@ -419,7 +463,7 @@ mod tests {
     /// The instructions this binary sends to register are the ones `sol/client` builds
     /// (`attest::register_seat`, `attest::register`), byte for byte: the fixture of
     /// `crates/pqtlsn-mpc/tests/data/soltx_fixture.json` holds them (same program, owner, quote,
-    /// link key hash and endpoint).
+    /// link key hash, endpoint and slot).
     #[test]
     fn registration_matches_sol_client() {
         let doc: serde_json::Value = serde_json::from_str(include_str!("../../pqtlsn-mpc/tests/data/soltx_fixture.json")).unwrap();
@@ -448,11 +492,21 @@ mod tests {
         let owner = Keypair::from_seed(&[0x11; 32]).address();
         let (q, _, _) = quote_and_collateral();
         let root = pqtlsn_attest::TEST_ROOT_KEY;
-        let (seat, created) =
-            crate::attested_seat::registration_instructions(&PROGRAM, &GENESIS, &owner, &PK, 1_000_000, &q, &LINK, b"seat.example:47910", &root)
-                .unwrap();
+        let (seat, created) = crate::attested_seat::registration_instructions(
+            &PROGRAM,
+            &GENESIS,
+            &owner,
+            &PK,
+            1_000_000,
+            &q,
+            &LINK,
+            b"seat.example:47910",
+            SLOT,
+            &root,
+        )
+        .unwrap();
         assert_eq!(created, ixs_of("create seat and register attested seat"));
-        let alone = crate::attested_seat::register_instructions(&PROGRAM, &owner, &seat, &q, &LINK, b"seat.example:47910", &root, 1).unwrap();
+        let alone = crate::attested_seat::register_instructions(&PROGRAM, &owner, &seat, &q, &LINK, b"seat.example:47910", SLOT, &root, 1).unwrap();
         assert_eq!(alone, ixs_of("register, another payer"));
     }
 

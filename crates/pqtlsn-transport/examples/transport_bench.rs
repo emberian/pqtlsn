@@ -41,7 +41,7 @@ fn arg(name: &str) -> Option<String> {
 fn main() {
     let mode = std::env::args().nth(1).unwrap_or_else(|| "echo".into());
     if mode == "speed-dial" {
-        // `speed-dial <registration hex> <bytes> <up|down> [webtransport|webrtc-direct]`: the
+        // `speed-dial <registration hex> <bytes> <up|down> [webtransport|webrtc-direct] [--rcvbuf N]`: the
         // browser's side of `speed` natively (quinn or str0m as the browser), to tell a browser's
         // own sender from the path.
         let a: Vec<String> = std::env::args().collect();
@@ -52,7 +52,14 @@ fn main() {
         let bind: SocketAddr = arg("--bind").unwrap_or_else(|| "0.0.0.0:0".into()).parse().unwrap();
         let t0 = Instant::now();
         let mut link = if a.get(5).map(String::as_str) == Some("webrtc-direct") {
-            pqtlsn_transport::rtc::dial_direct(&reg, bind, Duration::from_secs(10)).unwrap()
+            // --rcvbuf N: a receive buffer as small as Chromium's WebRTC socket (64 KB), as in `dial`.
+            let sock = std::net::UdpSocket::bind(bind).unwrap();
+            let udp = Udp::new(sock.try_clone().unwrap()).unwrap();
+            if let Some(n) = arg("--rcvbuf") {
+                rustix::net::sockopt::set_socket_recv_buffer_size(&sock, n.parse().unwrap()).unwrap();
+                println!("RCVBUF {}", rustix::net::sockopt::socket_recv_buffer_size(&sock).unwrap_or(0));
+            }
+            pqtlsn_transport::rtc::dial_direct_on(&reg, Box::new(udp), Duration::from_secs(10)).unwrap()
         } else {
             pqtlsn_transport::wt::dial(&reg, bind, Duration::from_secs(10)).unwrap()
         };

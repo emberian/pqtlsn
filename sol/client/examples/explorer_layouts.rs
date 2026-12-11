@@ -10,6 +10,8 @@
 //! `Reading`) is found field by field through its own encoder, as `docs/LAYOUTS.md` finds the
 //! statement's. CI checks the file is this output.
 
+use pqtlsn_escrow as esc;
+use pqtlsn_lockfile_attestation as la;
 use pqtlsn_registry_sentry as sentry;
 use sentry::layout::{artifact as art, seat_reading as srd, sentry as snt};
 use std::fmt::Write;
@@ -44,6 +46,26 @@ fn table(title: &str, magic: &[u8; 8], len: usize, mut fields: Vec<(&str, usize,
         .map(|(n, at, w, t)| format!("{{\"name\":{},\"at\":{at},\"len\":{w},\"ty\":{}}}", js(n), js(t)))
         .collect();
     format!("{{\"title\":{},\"magic\":{},\"len\":{len},\"fields\":[{}]}}", js(title), js(&String::from_utf8_lossy(magic)), f.join(","))
+}
+
+/// A record with no magic (a lockfile entry, a flag's evidence): `(name, offset, bytes, type)`,
+/// contiguous from 0 to `len`.
+fn record(title: &str, len: usize, mut fields: Vec<(&str, usize, usize, &str)>) -> String {
+    fields.sort_by_key(|f| f.1);
+    let mut end = 0;
+    for (n, at, w, _) in &fields {
+        assert_eq!(*at, end, "{title}: {n} does not follow the field before it");
+        end = at + w;
+    }
+    assert_eq!(end, len, "{title}: fields end at {end}, not at the length {len}");
+    let f: Vec<String> = fields.iter().map(|(n, at, w, t)| format!("{{\"name\":{},\"at\":{at},\"len\":{w},\"ty\":{}}}", js(n), js(t))).collect();
+    format!("{{\"title\":{},\"len\":{len},\"fields\":[{}]}}", js(title), f.join(","))
+}
+
+/// `{"NAME": value, ..}` of integer constants.
+fn consts(v: &[(&str, u64)]) -> String {
+    let m: Vec<String> = v.iter().map(|(k, x)| format!("{}:{x}", js(k))).collect();
+    format!("{{{}}}", m.join(","))
 }
 
 /// A struct's fields found through its encoder: each `(name, type, encoding with that field set)`
@@ -175,11 +197,230 @@ fn sentry_tables() -> Vec<(String, String)> {
     ]
 }
 
+fn lockfile_tables() -> Vec<(String, String)> {
+    use la::layout as L;
+    use L::{entry as E, flag as F};
+    let srl = srd::LEN;
+    vec![
+        (
+            "attestation".into(),
+            table(
+                "lockfile attestation (head; then N_ENTRIES entries of the entry table, then the names)",
+                &L::MAGIC,
+                L::HEAD_LEN,
+                vec![
+                    ("SUBJECT", L::SUBJECT, 32, "32 (address)"),
+                    ("PAYER", L::PAYER, 32, "32 (address)"),
+                    ("SENTRY", L::SENTRY, 32, "32 (address)"),
+                    ("SENTRY_PROGRAM", L::SENTRY_PROGRAM, 32, "32 (address)"),
+                    ("AUTHORITY", L::AUTHORITY, 32, "32 (address)"),
+                    ("DIGEST", L::DIGEST, 32, "32"),
+                    ("LOCKFILE_SHA256", L::LOCKFILE_SHA256, 32, "32"),
+                    ("FAIL_ADDRESS", L::FAIL_ADDRESS, 32, "32 (address)"),
+                    ("SEATS", L::SEATS, 32 * L::MAX_SEATS, "32 x N_SEATS (addresses)"),
+                    ("STATE", L::STATE, 1, "u8"),
+                    ("QUORUM", L::QUORUM, 1, "u8"),
+                    ("N_SEATS", L::N_SEATS, 1, "u8"),
+                    ("AUTHORITY_SIGNED", L::AUTHORITY_SIGNED, 1, "u8"),
+                    ("ESCROW_BUMP", L::ESCROW_BUMP, 1, "u8"),
+                    ("N_ENTRIES", L::N_ENTRIES, 2, "u16"),
+                    ("POSTED", L::POSTED, 2, "u16"),
+                    ("PRESENT", L::PRESENT, 2, "u16"),
+                    ("OTHERS", L::OTHERS, 2, "u16"),
+                    ("FAIL_ENTRY", L::FAIL_ENTRY, 4, "u32"),
+                    ("HEAP_LEN", L::HEAP_LEN, 4, "u32"),
+                    ("HEAP_USED", L::HEAP_USED, 4, "u32"),
+                    ("BOUNTY", L::BOUNTY, 8, "u64"),
+                    ("OWED", L::OWED, 8, "u64"),
+                    ("PAID", L::PAID, 8, "u64"),
+                    ("DEADLINE_SLOTS", L::DEADLINE_SLOTS, 8, "u64"),
+                    ("DEADLINE_SLOT", L::DEADLINE_SLOT, 8, "u64"),
+                    ("CREATED_SLOT", L::CREATED_SLOT, 8, "u64"),
+                    ("DEPLOY_SLOT", L::DEPLOY_SLOT, 8, "u64"),
+                    ("DONE_SLOT", L::DONE_SLOT, 8, "u64"),
+                    ("FAIL_READING", L::FAIL_READING, srl, "a seat reading (the sentry's seat_reading table)"),
+                    ("OSV_SENTRY", L::OSV_SENTRY, 32, "32 (address)"),
+                    ("FLAG_BOUNTY", L::FLAG_BOUNTY, 8, "u64"),
+                    ("WATCH_POOL", L::WATCH_POOL, 8, "u64"),
+                    ("WATCH_SLOTS", L::WATCH_SLOTS, 8, "u64"),
+                    ("WATCH_UNTIL", L::WATCH_UNTIL, 8, "u64"),
+                    ("FLAG_PAID", L::FLAG_PAID, 8, "u64"),
+                    ("N_FLAGS", L::N_FLAGS, 4, "u32"),
+                    ("N_CONFIRMED", L::N_CONFIRMED, 4, "u32"),
+                ],
+            ),
+        ),
+        (
+            "entry".into(),
+            record(
+                "lockfile entry (at HEAD_LEN + index x len)",
+                E::LEN,
+                vec![
+                    ("CHECKSUM", E::CHECKSUM, 32, "32 (SHA-256 of the .crate file)"),
+                    ("STATE", E::STATE, 1, "u8"),
+                    ("SEATS", E::SEATS, 1, "u8 (bit k: accepted seat k counted)"),
+                    ("CRATE_LEN", E::CRATE_LEN, 1, "u8"),
+                    ("VERSION_LEN", E::VERSION_LEN, 1, "u8"),
+                    ("NAME", E::NAME, 4, "u32 (offset in the names, after the entries)"),
+                ],
+            ),
+        ),
+        (
+            "flag".into(),
+            table(
+                "lockfile flag (a yank or an advisory)",
+                &F::MAGIC,
+                F::LEN,
+                vec![
+                    ("ATTESTATION", F::ATTESTATION, 32, "32 (address)"),
+                    ("INDEX", F::INDEX, 2, "u16"),
+                    ("KIND", F::KIND, 1, "u8"),
+                    ("BUMP", F::BUMP, 1, "u8"),
+                    ("STATE", F::STATE, 1, "u8"),
+                    ("SEATS", F::SEATS, 1, "u8 (bit k: accepted seat k showed it)"),
+                    ("ID_LEN", F::ID_LEN, 1, "u8"),
+                    ("LATEST_LISTED", F::LATEST_LISTED, 1, "u8"),
+                    ("CREATED_SLOT", F::CREATED_SLOT, 8, "u64"),
+                    ("CONFIRMED_SLOT", F::CONFIRMED_SLOT, 8, "u64"),
+                    ("LATEST_DATE", F::LATEST_DATE, 8, "u64 (unix s)"),
+                    ("LATEST_SLOT", F::LATEST_SLOT, 8, "u64"),
+                    ("PAID", F::PAID, 8, "u64"),
+                    ("ID", F::ID, sentry::MAX_ADVISORY_ID, "ID_LEN bytes"),
+                    ("LATEST_REQUEST", F::LATEST_REQUEST, 32, "32 (address)"),
+                    ("LATEST_SEAT", F::LATEST_SEAT, 32, "32 (address)"),
+                    ("EVIDENCE", F::EVIDENCE, la::layout::MAX_SEATS * F::EV_LEN, "MAX_SEATS x evidence"),
+                ],
+            ),
+        ),
+        (
+            "evidence".into(),
+            record(
+                "a flag's evidence from one seat",
+                F::EV_LEN,
+                vec![
+                    ("REQUEST", 0, 32, "32 (address)"),
+                    ("REQUESTER", 32, 32, "32 (address)"),
+                    ("DATE", 64, 8, "u64 (unix s)"),
+                    ("SLOT", 72, 8, "u64"),
+                ],
+            ),
+        ),
+        (
+            "consts".into(),
+            consts(&[
+                ("MAX_SEATS", L::MAX_SEATS as u64),
+                ("MAX_ENTRIES", L::MAX_ENTRIES as u64),
+                ("POSTING", u64::from(la::POSTING)),
+                ("OPEN", u64::from(la::OPEN)),
+                ("COMPLETE", u64::from(la::COMPLETE)),
+                ("FAILED", u64::from(la::FAILED)),
+                ("LAPSED", u64::from(la::LAPSED)),
+                ("WANTED", u64::from(la::WANTED)),
+                ("PRESENT", u64::from(la::PRESENT)),
+                ("MISMATCH", u64::from(la::MISMATCH)),
+                ("NONE", u64::from(la::NONE)),
+                ("YANKED", u64::from(la::YANKED)),
+                ("ADVISORY", u64::from(la::ADVISORY)),
+                ("PENDING", u64::from(la::PENDING)),
+                ("CONFIRMED", u64::from(la::CONFIRMED)),
+            ]),
+        ),
+    ]
+}
+
+fn escrow_tables() -> Vec<(String, String)> {
+    use esc::layout::bet as B;
+    vec![
+        (
+            "bet".into(),
+            table(
+                "escrow bet (TERMS..len never changes; TERMS_HASH is Keccak(TERMS_DOMAIN || those bytes))",
+                &B::MAGIC,
+                B::LEN,
+                vec![
+                    ("BUMP", B::BUMP, 1, "u8"),
+                    ("VAULT_BUMP", B::VAULT_BUMP, 1, "u8"),
+                    ("STATE", B::STATE, 1, "u8"),
+                    ("ROW", B::ROW, 1, "u8"),
+                    ("WINNER", B::WINNER, 1, "u8"),
+                    ("FOR_A", B::FOR_A, 2, "u16 (bit per seat index)"),
+                    ("FOR_B", B::FOR_B, 2, "u16 (bit per seat index)"),
+                    ("N_EVIDENCE", B::N_EVIDENCE, 2, "u16"),
+                    ("WINDOW_END_SLOT", B::WINDOW_END_SLOT, 8, "u64"),
+                    ("SETTLE_SLOT", B::SETTLE_SLOT, 8, "u64"),
+                    ("TERMS_HASH", B::TERMS_HASH, 32, "32"),
+                    ("PARTY_A", B::PARTY_A, 32, "32 (address)"),
+                    ("PARTY_B", B::PARTY_B, 32, "32 (address)"),
+                    ("ID", B::ID, 8, "u64"),
+                    ("STAKE_A", B::STAKE_A, 8, "u64"),
+                    ("STAKE_B", B::STAKE_B, 8, "u64"),
+                    ("NOT_BEFORE", B::NOT_BEFORE, 8, "u64 (unix s)"),
+                    ("ACCEPT_DEADLINE_SLOT", B::ACCEPT_DEADLINE_SLOT, 8, "u64"),
+                    ("WINDOW_SLOTS", B::WINDOW_SLOTS, 8, "u64"),
+                    ("EXPIRY_SLOT", B::EXPIRY_SLOT, 8, "u64"),
+                    ("MAX_SKEW_S", B::MAX_SKEW_S, 4, "u32"),
+                    ("RULE", B::RULE, 1, "u8"),
+                    ("Q", B::Q, 1, "u8"),
+                    ("N_NEUTRAL", B::N_NEUTRAL, 1, "u8"),
+                    ("N_KEYS", B::N_KEYS, 1, "u8"),
+                    ("NAME_ONLY", B::NAME_ONLY, 1, "u8"),
+                    ("STRIKE_KIND", B::STRIKE_KIND, 1, "u8"),
+                    ("STRIKE_LEN", B::STRIKE_LEN, 1, "u8"),
+                    ("QUERY_INDEX", B::QUERY_INDEX, 1, "u8"),
+                    ("NAME_LEN", B::NAME_LEN, 1, "u8"),
+                    ("BASE_PROGRAM", B::BASE_PROGRAM, 32, "32 (address)"),
+                    ("TOPIC_ID", B::TOPIC_ID, 32, "32"),
+                    ("TEMPLATE", B::TEMPLATE, 32, "32"),
+                    ("SEAT_A", B::SEAT_A, 32, "32 (address)"),
+                    ("SEAT_B", B::SEAT_B, 32, "32 (address)"),
+                    ("NEUTRAL", B::NEUTRAL, 32 * esc::MAX_NEUTRAL, "32 x N_NEUTRAL (addresses)"),
+                    ("KEYS", B::KEYS, 32 * esc::MAX_KEYS, "32 x N_KEYS (SPKI SHA-256)"),
+                    ("STRIKE", B::STRIKE, esc::MAX_STRIKE, "STRIKE_LEN bytes"),
+                    ("QUERY", B::QUERY, pqtlsn_sol_wire::account::request::QUERY_SIZE, "Query"),
+                    ("NAME", B::NAME, esc::MAX_NAME, "NAME_LEN bytes"),
+                ],
+            ),
+        ),
+        (
+            "consts".into(),
+            consts(&[
+                ("TERMS", B::TERMS as u64),
+                ("MAX_NEUTRAL", esc::MAX_NEUTRAL as u64),
+                ("MAX_KEYS", esc::MAX_KEYS as u64),
+                ("MAX_STRIKE", esc::MAX_STRIKE as u64),
+                ("MAX_NAME", esc::MAX_NAME as u64),
+                ("FUTURE_S", esc::FUTURE_S),
+                ("GE", u64::from(esc::rule::GE)),
+                ("GT", u64::from(esc::rule::GT)),
+                ("LE", u64::from(esc::rule::LE)),
+                ("LT", u64::from(esc::rule::LT)),
+                ("EQ", u64::from(esc::rule::EQ)),
+                ("PROPOSED", u64::from(esc::state::PROPOSED)),
+                ("ACTIVE", u64::from(esc::state::ACTIVE)),
+                ("WINDOW", u64::from(esc::state::WINDOW)),
+                ("SETTLED", u64::from(esc::state::SETTLED)),
+                ("REFUNDED", u64::from(esc::state::REFUNDED)),
+                ("WINNER_A", esc::Winner::A as u64),
+                ("WINNER_B", esc::Winner::B as u64),
+                ("WINNER_REFUND", esc::Winner::Refund as u64),
+            ]),
+        ),
+        (
+            "domains".into(),
+            format!(
+                "{{\"TERMS\":{},\"TOPIC\":{}}}",
+                js(&String::from_utf8_lossy(esc::TERMS_DOMAIN)),
+                js(&String::from_utf8_lossy(esc::TOPIC_DOMAIN))
+            ),
+        ),
+    ]
+}
+
 fn main() {
     let program = |name: &str, members: Vec<(String, String)>| {
         let m: Vec<String> = members.iter().map(|(k, v)| format!("{}:{v}", js(k))).collect();
         format!("{}:{{{}}}", js(name), m.join(",\n"))
     };
-    let programs = [program("sentry", sentry_tables())];
+    let programs = [program("sentry", sentry_tables()), program("lockfile", lockfile_tables()), program("escrow", escrow_tables())];
     println!("{{\"generator\":\"cd sol && cargo run -q -p pqtlsn-sol-client --example explorer_layouts\",\n{}}}", programs.join(",\n"));
 }

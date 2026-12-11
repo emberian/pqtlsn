@@ -9,7 +9,7 @@ only that, is the platform: the quote is signed by `pqtlsn_attest::test_pki` (a 
 root the program accepts only when built with `attest-test-root` for this one program id), and the
 measurement registers come from the host.
 
-    seat/image/e2e/launch.sh <scratch dir> [--cases all|setup|main,binding,measurement,lie,mitm,collude,clock,rollback] [--skip-build]
+    seat/image/e2e/launch.sh <scratch dir> [--cases all|setup|register,binding,main,measurement,lastleaf,retire,outside,cmdline,esp,debug,lie,mitm,collude,clock,rollback] [--skip-build] [--providers 1]
 
 on an x86_64 Linux machine with KVM, qemu, OVMF (`/usr/share/OVMF/OVMF_CODE_4M.fd`), swtpm,
 openssl 3.5+, python3, Agave 4.5 (`AGAVE=<dir with solana-test-validator>`, for 4,096-byte v1
@@ -60,13 +60,23 @@ itself is stopped by `<dir>.pid`.
 |---|---|---|
 | register | Collateral past its nextUpdate, then a revoked PCK, then an OutOfDate TCB level are posted in turn while the seat retries its registration; then good collateral | the program refuses each (its `attestation refused` log), no attestation account exists; then the seat's one transaction (CreateSeat + precompile + RegisterAttestedSeat) lands and the attestation names the seat's key, its link key hash and the harness's measurement |
 | main | The consumer is set to any seat with this measurement; it asks, a prover claims and runs a real session (api.kraken.com) with the seat, commits; the seat releases from inside; the prover opens; the consumer takes the answer | prover exit 0, the seat's release transaction, the request FULFILLED, `consumer-use-attested` succeeds, the receipt verifies pinned to the seat's link key |
-| binding | The host replays the seat's quote to register a seat of another key | the program refuses: REPORTDATA is not that seat's binding; no attestation |
-| measurement | The same image under another machine shape (4 vCPUs: RTMR0 differs) registers and serves | the consumer refuses the answer: `Custom(13)` (Measurement) |
+| binding | Straight after the registration (a quote registers only while the slot hash it binds is among the last 512), the host replays the registered quote, with its slot, for a seat of another Jorts key and the same link key | the program refuses: REPORTDATA is not that seat's binding; no attestation |
+| measurement | The same image under another machine shape (4 vCPUs: RTMR0 differs) registers and serves | the consumer refuses the answer: `Custom(13)` (Measurement). Then a request names the first seat while the prover is sent to this VM (the host answering in a seat's place): the prover, which read the first seat's link key hash from its account, leaves at the hello and nothing is committed. Then a firmware roll and disclosure day by the consumer's authority (`consumer-set-attested`): the prover's key setting the policy is refused; the other shape's measurement added beside the published one, the refused answer is taken; dropped again, a fresh answer from the same seat is refused `Custom(13)` |
+| lastleaf | A seat whose test platform gives it a budget of one release (`release_budget` in the host's test-td file; the feature is the test quote device's, which no published image has) serves one session; then a second request names it | the first request is released; the console shows `release_sent`, `last_release_signed`, then `stopped`, in that order, and the VM powers off; the second request's prover finds no seat and nothing is released for it |
+| retire | A seat answers once (the answer is not taken); its instance is stopped; the owner sends `expire-seat`, then `close-seat` (needs `main`: the consumer) | the consumer refuses the old answer `Custom(11)` (NotAttested); the seat account is a 40-byte tombstone; the attestation account stays |
+| outside | The host gives the seat the owner's address, not its keypair; the operator runs the `pqtlsn-sol register-attested-seat --create` command the seat prints, with the quote from the console, from outside; the test platform shortens the 12-hourly refresh to 60 s | the first registration is the owner's, from outside; the next is a renewal the seat's fee payer alone signed, and the record's quote slot moved forward |
+| cmdline | The host starts the UKI with another command line (the image's own with `mitigations=off`; QEMU `-kernel`/`-append`, as a boot option's load options) | systemd-stub measures it (PCR 12 is not zero; in a TD: RTMR2), and the measurement the seat quotes, if any, is not the published one |
+| esp | The host adds credential files beside the UKI on the ESP | the same |
+| debug | The host launches a debug TD (TDATTRIBUTES bit 0) | the program refuses the quote: the seat never registers |
 | lie | One provider forges the request's commitment once it is committed | endpoints disagree: no release transaction, the request stays COMMITTED |
 | mitm | Once the request is committed the host intercepts every provider with a certificate under another CA | TLS fails inside the TD: nothing released |
 | collude | The host owns every provider and runs its own validator with the same program, seat and request; the prover commits only there | the seat releases on the host's chain, and the real chain shows no commitment and no release. This is the residual trust, stated plainly: the seat trusts that its pinned providers do not all collude (Solana has no light client) |
 | clock | The VM's clock 10 minutes ahead; then 2 days behind | ahead: the seat's guard sees the skew against chain time and refuses every session (nothing released); behind: the providers' certificates are not yet valid by the seat's clock, so it cannot read the chain and never registers |
 | rollback | The host restarts the seat hoping to hand it back old state | the VM has no writable disk (the ESP is read-only and holds the UKI alone); the restarted seat has a new key and a new seat account, the old key is gone |
+
+`--providers 1` builds the image with ONE provider whose endpoint takes its key from the host
+(`/?api-key={rpc_key}`): the proxy answers 401 without the key the host's input carries. `lie`
+needs more than one provider; with one, `collude` is the whole statement of what the seat trusts.
 
 ## What this does not show
 

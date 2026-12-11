@@ -575,7 +575,7 @@ impl SessionParty {
         let view = self.chain.clone().ok_or(MpcError::Refused("chain-ordered release without a chain to watch"))?;
         let (releaser, owner) = self.releaser.clone().ok_or(MpcError::Refused("chain-ordered release without a way to post it"))?;
         let pk = self.identity.jorts_public_key().ok_or(MpcError::Refused("this seat holds no Jorts key"))?;
-        crate::chain::check_seat(&*view, reg, &pk, &owner)?;
+        crate::chain::check_seat(&*view, reg, &pk, &owner, &self.identity.public_key())?;
         // One seat: its share of `SATS_0 xor pad` is the whole of it (`Config::check`).
         let (masked, _) = self.sats_share.as_ref().ok_or(MpcError::Protocol("no secret to release"))?;
         let mut masked: [u8; MASKED_LEN] = masked.as_slice().try_into().map_err(|_| MpcError::Refused("the program opens SHA-256 suites only"))?;
@@ -1077,7 +1077,7 @@ mod tests {
     fn synthetic_chain_with(chain: &Arc<crate::chain::FakeChain>, id: &Arc<crate::identity::SeatIdentity>) -> (Session, Vec<u8>, [u8; 40]) {
         let (mut s, sats) = synthetic(1, 1, &[]);
         let jorts_pk = crate::identity::Identity::jorts_public_key(&**id).unwrap();
-        chain.add_seat(SEAT, OWNER, jorts_pk);
+        chain.add_seat(SEAT, OWNER, jorts_pk, &crate::identity::Identity::public_key(&**id));
         chain.register(ACCT, SUBMITTER, 1_000, TPL);
         let mut prg = Prg::new(&[0x44; 32], 0);
         let (pad, pad_salt) = (prg.bytes(32), prg.seed());
@@ -1177,15 +1177,25 @@ mod tests {
         assert_eq!(chain.releases.lock().unwrap().len(), 1, "another statement for the address");
     }
 
-    /// sol-review F7: a seat works only for a request whose seat holds its own key and owner.
+    /// sol-review F7: a seat works only for a request whose seat holds its own key and owner; and
+    /// only for a seat account that names its link key, the one key a prover of the request runs
+    /// with.
     #[test]
     fn a_seat_refuses_a_request_whose_seat_is_not_its_own_key_and_owner() {
-        let chain = Arc::new(crate::chain::FakeChain::default());
-        let (mut s, _, pk) = synthetic_chain(&chain);
-        // The same key, the owner replaced by the requester's own key.
-        chain.add_seat(SEAT, [0xee; 32], pk);
-        assert!(s.commit_and_release(&statement(&s, RESP)).is_err());
-        assert!(chain.releases.lock().unwrap().is_empty());
+        for other_owner in [true, false] {
+            let chain = Arc::new(crate::chain::FakeChain::default());
+            let (mut s, _, pk) = synthetic_chain(&chain);
+            let link = s.seat_keys().remove(0);
+            if other_owner {
+                // The same keys, the owner replaced by the requester's own key.
+                chain.add_seat(SEAT, [0xee; 32], pk, &link);
+            } else {
+                // Its Jorts key and owner, under another link key.
+                chain.add_seat(SEAT, OWNER, pk, b"another link key");
+            }
+            assert!(s.commit_and_release(&statement(&s, RESP)).is_err());
+            assert!(chain.releases.lock().unwrap().is_empty());
+        }
     }
 
     /// A8: a commitment that is posted but never finalized releases nothing; neither does a

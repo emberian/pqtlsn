@@ -71,6 +71,42 @@ explorer["explorer/moved.js"] = await readFile(join(here, "moved.js"));
 const proveJs = await readFile(join(here, "prove", "prove.js"));
 explorer["sol/prove/prove.js"] = proveJs;
 explorer["sol/prove/index.html"] = await fill(join(here, "prove", "index.html"), { PROVE_SRI: `sha384-${sha("sha384", proveJs).digest("base64")}` });
+// The demo pages (sol/apps/): the watchtower (sol/watchtower/) and the escrow (sol/escrow/), with
+// their shared modules in sol/lib/. They import the explorer's modules (sol/explorer/) and the seat
+// page's solana.js (sol/solana.js). Each page's index.html is its root of trust: an import map
+// pins every module it loads by subresource integrity (sha384), its entry script carries its own,
+// the import map itself is pinned in the Content-Security-Policy by hash, and its manifest lists
+// the SHA-256 of the generated layouts it reads (checked before they are used).
+const appsDir = join(root, "sol", "apps");
+const APP_LIB = ["chain.js", "lockfile.js", "escrow.js", "ui.js"];
+for (const n of APP_LIB) explorer[`sol/lib/${n}`] = await readFile(join(appsDir, "lib", n));
+const siteFile = (path) => explorer[path] ?? (path.startsWith("sol/") && files[path.slice(4)]) ?? null;
+/** Every module `entry` (a site path) imports, transitively, by its static `from "..."` clauses. */
+function closure(entry, seen = new Set()) {
+  if (seen.has(entry)) return seen;
+  const b = siteFile(entry);
+  if (!b) throw new Error(`${entry}: imported but not on the site`);
+  seen.add(entry);
+  for (const m of String(b).matchAll(/(?:^|\n)\s*(?:import|export)\s[^;]*?from\s+"(\.{1,2}\/[^"]+)"/g)) {
+    const to = new URL(m[1], `https://x/${entry}`).pathname.slice(1);
+    closure(to, seen);
+  }
+  return seen;
+}
+for (const app of ["watchtower", "escrow"]) {
+  const entry = `sol/${app}/${app}.js`;
+  explorer[entry] = await readFile(join(appsDir, app, `${app}.js`));
+  const mods = [...closure(entry)];
+  const rel = (p) => { const r = new URL(`https://x/${p}`).pathname; return r.startsWith(`/sol/${app}/`) ? `./${r.slice(`/sol/${app}/`.length)}` : `..${r.slice("/sol".length)}`; };
+  const importmap = JSON.stringify({ imports: {}, integrity: Object.fromEntries(mods.map((p) => [rel(p), `sha384-${sha("sha384", siteFile(p)).digest("base64")}`])) });
+  const appManifest = { commit: manifest.commit, files: Object.fromEntries(["sol/explorer/layouts.json", "sol/explorer/layouts-sol.json"].map((p) => [p, sha("sha256", explorer[p]).digest("hex")])) };
+  explorer[`sol/${app}/index.html`] = await fill(join(appsDir, app, "index.html"), {
+    MANIFEST: JSON.stringify(appManifest),
+    IMPORTMAP: importmap,
+    IMPORTMAP_HASH: `sha256-${sha("sha256", importmap).digest("base64")}`,
+    ENTRY_SRI: `sha384-${sha("sha384", explorer[entry]).digest("base64")}`,
+  });
+}
 const all = {
   "index.html": await fill(join(here, "home.html"), { COMMIT: manifest.commit }),
   "sol/index.html": seatHtml,
@@ -83,6 +119,7 @@ await mkdir(join(out, "sol"), { recursive: true });
 await mkdir(join(out, "sol", "explorer"), { recursive: true });
 await mkdir(join(out, "explorer"), { recursive: true });
 await mkdir(join(out, "sol", "prove"), { recursive: true });
+for (const d of ["lib", "watchtower", "escrow"]) await mkdir(join(out, "sol", d), { recursive: true });
 for (const [name, bytes] of Object.entries(all)) await writeFile(join(out, name), bytes);
 const sums = Object.keys(all).sort().map((n) => `${sha("sha256", all[n]).digest("hex")}  ${n}\n`).join("");
 await writeFile(join(out, "SHA256SUMS"), sums);

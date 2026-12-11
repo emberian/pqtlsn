@@ -1,3 +1,5 @@
-# The source export build.sh builds from (README: "Build, and compare").
+/target/
+__pycache__/
+# Left from an earlier recipe (an export the build took its source from); build.sh no longer reads them.
 /src.tar
 /src.commit

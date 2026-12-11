@@ -223,6 +223,8 @@ fn drive(
     .map_err(tls)?;
     write_plain_record(stream, CONTENT_HANDSHAKE, &client_hello).map_err(tls)?;
     let hello_sent = Instant::now();
+    // While the ServerHello is on its way: what of the request needs no key yet.
+    engine.prepare_request(server_name, request, private)?;
 
     let mut clear = HandshakeReassembler::default();
     let server_hello = loop {

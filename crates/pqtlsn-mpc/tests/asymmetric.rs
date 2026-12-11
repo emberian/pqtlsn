@@ -525,9 +525,14 @@ fn submitter() -> [u8; 32] {
 /// The notary's seat, and the Solana key that owns it.
 const SEAT: [u8; 32] = [0x5e; 32];
 const OWNER: [u8; 32] = [0x0e; 32];
+/// The seat's ML-DSA-87 link key, which its seat account names: the notary of every chain-ordered
+/// session here holds it, and a prover in another process accepts no other.
+fn seat_link() -> pqtlsn_crypto::mldsa::SigningKey {
+    pqtlsn_crypto::mldsa::SigningKey::from_seed(&[7; 32])
+}
 
 /// Request account [`ACCT`] for [`REQUEST`], claimed by [`submitter`], naming a seat that holds
-/// the notary's Jorts key `pk` with [`OWNER`].
+/// the notary's Jorts key `pk` with [`OWNER`] and names its link key ([`seat_link`]).
 fn register(chain: &FakeChain, pk: [u8; pqtlsn_sol_wire::jorts::PK_LEN]) {
     register_for(chain, pk, REQUEST);
 }
@@ -536,7 +541,7 @@ fn register(chain: &FakeChain, pk: [u8; pqtlsn_sol_wire::jorts::PK_LEN]) {
 fn register_for(chain: &FakeChain, pk: [u8; pqtlsn_sol_wire::jorts::PK_LEN], request: &[u8]) {
     use pqtlsn_tls::request::{encode_template, redact, template_digest};
     let private = [bearer_range()];
-    chain.add_seat(SEAT, OWNER, pk);
+    chain.add_seat(SEAT, OWNER, pk, &seat_link().public_key());
     chain.register(ACCT, submitter(), 1_000, template_digest(&encode_template(&redact(request, &private), &private)));
 }
 
@@ -594,7 +599,7 @@ fn chain_ordered_unprepared(
     let (pki, policy) = test_pki();
     let mut s = Session::unprepared(cfg, policy).unwrap();
     let jorts = JortsSeat::new(pqtlsn_crypto::jorts::JortsKey::generate([4; 32], [5; 20]), Some(journal)).unwrap();
-    let mldsa = pqtlsn_crypto::mldsa::SigningKey::generate(&mut Prg::from_os());
+    let mldsa = seat_link();
     s.set_identity(NOTARY, Arc::new(SeatIdentity { mldsa, jorts: Some(jorts) }));
     s.parties[PROVER].set_chain(chain.clone(), Some(posting));
     s.parties[NOTARY].set_chain(chain.clone(), None);
@@ -633,9 +638,9 @@ fn a_seat_refuses_a_request_below_its_minimum_seat_fee_or_naming_another_owners_
     };
     chain.set_seat_fee(ACCT, MIN);
     // A request whose seat holds this notary's key but is owned by another key.
-    chain.add_seat(SEAT, [0xee; 32], pk);
+    chain.add_seat(SEAT, [0xee; 32], pk, &seat_link().public_key());
     refused("the request's seat does not hold this seat's key and owner");
-    chain.add_seat(SEAT, OWNER, pk);
+    chain.add_seat(SEAT, OWNER, pk, &seat_link().public_key());
     // One base unit below the minimum.
     chain.set_seat_fee(ACCT, MIN - 1);
     refused("the request's seat fee is below this seat's minimum");
@@ -846,10 +851,7 @@ fn a_lying_view_makes_the_two_party_notary_release_early_and_nothing_releases_th
     cfg.context = ACCT;
     let (pki, policy) = test_pki();
     let mut session = Session::unprepared(cfg, policy).unwrap();
-    let id = Arc::new(SeatIdentity {
-        mldsa: pqtlsn_crypto::mldsa::SigningKey::generate(&mut Prg::from_os()),
-        jorts: Some(JortsSeat::new(key(), Some(&journal)).unwrap()),
-    });
+    let id = Arc::new(SeatIdentity { mldsa: seat_link(), jorts: Some(JortsSeat::new(key(), Some(&journal)).unwrap()) });
     session.set_identity(NOTARY, id.clone());
     session.parties[PROVER].set_chain(real.clone(), Some(lie.clone()));
     session.parties[NOTARY].set_chain(lying.clone(), None);
@@ -954,7 +956,7 @@ fn early_secret_forgery(deviate: bool) {
     cfg.context = ACCT;
     let (pki, policy) = test_pki();
     let mut session = Session::unprepared(cfg, policy).unwrap();
-    let mldsa = pqtlsn_crypto::mldsa::SigningKey::generate(&mut Prg::from_os());
+    let mldsa = seat_link();
     session.set_identity(NOTARY, Arc::new(SeatIdentity { mldsa, jorts: Some(JortsSeat::new(key(), Some(&journal)).unwrap()) }));
     session.parties[PROVER].set_chain(real.clone(), Some(forge.clone()));
     session.parties[NOTARY].set_chain(view.clone(), None);
@@ -1044,7 +1046,7 @@ fn an_honest_prover_holds_nothing_that_opens_the_response_before_the_release() {
     cfg.context = ACCT;
     let (pki, policy) = test_pki();
     let mut session = Session::unprepared(cfg, policy).unwrap();
-    let mldsa = pqtlsn_crypto::mldsa::SigningKey::generate(&mut Prg::from_os());
+    let mldsa = seat_link();
     let jorts = JortsSeat::new(pqtlsn_crypto::jorts::JortsKey::generate([4; 32], [5; 20]), Some(&journal)).unwrap();
     session.set_identity(NOTARY, Arc::new(SeatIdentity { mldsa, jorts: Some(jorts) }));
     session.parties[PROVER].set_chain(chain.clone(), Some(capture.clone()));
@@ -1107,7 +1109,8 @@ fn asymmetric_notary_opens_nothing_before_the_commitment_is_finalized() {
 fn remote_notary_serves_chain_order_only_for_an_open_request_it_can_watch() {
     use pqtlsn_mpc::chain::ChainSeat;
     use pqtlsn_mpc::remote::{serve_notary, NotaryConfig, NotaryLimits};
-    // Under chain order the prover proves the request's submitter key in the hello.
+    // Under chain order the prover proves the request's submitter key in the hello, and runs only
+    // with the link key the request's seat account names.
     let connect_prover = |cfg, policy, stream| {
         pqtlsn_mpc::remote::connect_prover_with(
             cfg,
@@ -1115,6 +1118,7 @@ fn remote_notary_serves_chain_order_only_for_an_open_request_it_can_watch() {
             stream,
             pqtlsn_crypto::mldsa::SigningKey::generate(&mut pqtlsn_crypto::rng::Prg::from_os()),
             Some(SUBMITTER_SEED),
+            pqtlsn_mpc::remote::SeatKey::OnChain(pqtlsn_mpc::chain::link_key_hash(&seat_link().public_key())),
         )
     };
     let _g = serial();
@@ -1140,7 +1144,7 @@ fn remote_notary_serves_chain_order_only_for_an_open_request_it_can_watch() {
         let notary = NotaryConfig {
             policy: Box::new(move |name| (name == common::HOST).then(|| notary_policy.clone())),
             engines: vec![SessionEngine::Asymmetric],
-            identity: Arc::new(SeatIdentity { mldsa: pqtlsn_crypto::mldsa::SigningKey::from_seed(&[7; 32]), jorts: Some(jorts) }),
+            identity: Arc::new(SeatIdentity { mldsa: seat_link(), jorts: Some(jorts) }),
             limits: NotaryLimits { chain, ..NotaryLimits::default() },
         };
         let t = std::thread::spawn(move || (0..sessions).map(|_| serve_notary(listener.accept().unwrap().0, &notary, |_| {})).collect::<Vec<_>>());
@@ -1170,12 +1174,12 @@ fn remote_notary_serves_chain_order_only_for_an_open_request_it_can_watch() {
     assert!(t.join().unwrap()[0].is_err());
     // sol-review-3 L7: a request whose seat has another owner is refused at the hello, before any
     // work.
-    chain.add_seat(SEAT, [0xee; 32], key().public_key());
+    chain.add_seat(SEAT, [0xee; 32], key().public_key(), &seat_link().public_key());
     let (addr, t) = serve(Some(watch.clone()), 1);
     let why = refused(connect_prover(cfg(ACCT), policy.clone(), std::net::TcpStream::connect(addr).unwrap()));
     assert!(why.starts_with("the request's seat does not hold"), "{why}");
     assert!(t.join().unwrap()[0].is_err());
-    chain.add_seat(SEAT, OWNER, key().public_key());
+    chain.add_seat(SEAT, OWNER, key().public_key(), &seat_link().public_key());
     // R6: a request paying one base unit less than the notary's minimum seat fee is refused at
     // the hello, with the reason sent to the prover.
     chain.set_seat_fee(ACCT, 1_000_000 - 1);
@@ -1223,7 +1227,7 @@ fn proved_tail_under_chain_order(
     req.extend_from_slice(&body);
     let chain = Arc::new(FakeChain::default());
     let pk = pqtlsn_crypto::jorts::JortsKey::generate([4; 32], [5; 20]).public_key();
-    chain.add_seat(SEAT, OWNER, pk);
+    chain.add_seat(SEAT, OWNER, pk, &seat_link().public_key());
     let private = [proved_tail_bearer(&req)];
     chain.register(ACCT, submitter(), 1_000, template_digest(&encode_template(&redact(&req, &private), &private)));
     chain.set_shape(ACCT, shape);
@@ -1237,7 +1241,7 @@ fn proved_tail_under_chain_order(
     let (pki, policy) = test_pki();
     let mut session = Session::unprepared(cfg, policy).unwrap();
     let jorts = JortsSeat::new(pqtlsn_crypto::jorts::JortsKey::generate([4; 32], [5; 20]), Some(&journal)).unwrap();
-    let mldsa = pqtlsn_crypto::mldsa::SigningKey::generate(&mut Prg::from_os());
+    let mldsa = seat_link();
     session.set_identity(NOTARY, Arc::new(SeatIdentity { mldsa, jorts: Some(jorts) }));
     session.parties[PROVER].set_chain(chain.clone(), Some(posting.clone()));
     session.parties[NOTARY].set_chain(chain.clone(), None);
@@ -1359,7 +1363,7 @@ fn fact_session(
     let (pki, policy_tls) = test_pki();
     let mut s = Session::unprepared(cfg, policy_tls).unwrap();
     let jorts = JortsSeat::new(pqtlsn_crypto::jorts::JortsKey::generate([4; 32], [5; 20]), Some(&journal)).unwrap();
-    let mldsa = pqtlsn_crypto::mldsa::SigningKey::generate(&mut Prg::from_os());
+    let mldsa = seat_link();
     s.set_identity(NOTARY, Arc::new(SeatIdentity { mldsa, jorts: Some(jorts) }));
     s.parties[PROVER].set_chain(chain.clone(), Some(Arc::new(FactPosting { chain: chain.clone(), lie_subject })));
     s.parties[NOTARY].set_chain(chain.clone(), None);

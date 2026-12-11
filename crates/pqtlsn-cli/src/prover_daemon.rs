@@ -64,8 +64,9 @@
 //! **What it exposes to the network.** Nothing at all with TCP seats only: it dials out (the RPC
 //! endpoints, the seats, the servers). With `direct`, one UDP port while a claimed session runs;
 //! it answers only a browser whose ICE ufrag carries the registration's ticket, so a stranger who
-//! finds the port gets no data channel (`pqtlsn_transport::registration`); the session's own link
-//! layer then authenticates the seat. Before any claim nothing listens, so the unclaimed-link pool
+//! finds the port gets no data channel (`pqtlsn_transport::registration`); whoever does get one is
+//! the seat only if it holds the link key the request's seat account names, which the session's
+//! hello and sealed link require (`pqtlsn_mpc::remote::SeatKey::OnChain`). Before any claim nothing listens, so the unclaimed-link pool
 //! of `pqtlsn_transport::admission` is never exposed to strangers by this daemon.
 //!
 //! ```json

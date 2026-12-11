@@ -140,11 +140,30 @@ pub struct SgxExtension {
     pub cpu_svn: [u8; 16],
     pub pce_svn: u16,
     pub fmspc: [u8; 6],
+    /// The Platform Provisioning ID: one per platform (a processor package set), the same in
+    /// every PCK certificate Intel issues it.
+    pub ppid: [u8; 16],
+    pub pce_id: [u8; 2],
+    /// 0 standard, 1 scalable, 2 scalable with integrity.
+    pub sgx_type: u8,
+    /// [`FLAG_DYNAMIC_PLATFORM`], [`FLAG_CACHED_KEYS`], [`FLAG_SMT`] where the certificate says
+    /// `TRUE`, and [`FLAGS_PRESENT`] if it has the configuration at all (a Processor CA's
+    /// certificate has none).
+    pub flags: u8,
 }
 
+/// The platform may gain processor packages after registration.
+pub const FLAG_DYNAMIC_PLATFORM: u8 = 1;
+/// The platform's root keys are cached by its registration service.
+pub const FLAG_CACHED_KEYS: u8 = 2;
+/// Simultaneous multithreading is on.
+pub const FLAG_SMT: u8 = 4;
+pub const FLAGS_PRESENT: u8 = 0x80;
+
 impl SgxExtension {
-    /// The SGX extension of a PCK certificate's extensions: CPUSVN (`…13.1.2.18`), PCESVN
-    /// (`…13.1.2.17`) and FMSPC (`…13.1.4`), each exactly once.
+    /// The SGX extension of a PCK certificate's extensions: PPID (`…13.1.1`), CPUSVN
+    /// (`…13.1.2.18`), PCESVN (`…13.1.2.17`), PCEID (`…13.1.3`), FMSPC (`…13.1.4`) and the SGX
+    /// type (`…13.1.5`), each exactly once, and the configuration flags (`…13.1.7`) at most once.
     pub fn from_extensions(exts: &[u8]) -> Result<Self> {
         let bad = Error::Malformed("SGX extension");
         let mut r = Reader::new(exts);
@@ -163,34 +182,70 @@ impl SgxExtension {
         }
         let mut outer = Reader::new(found.ok_or(bad)?);
         let mut items = outer.sequence()?;
-        let (mut cpu_svn, mut pce_svn, mut fmspc) = (None, None, None);
+        let (mut cpu_svn, mut pce_svn, mut fmspc, mut ppid, mut pce_id, mut sgx_type, mut flags) = (None, None, None, None, None, None, None);
         let sub = |oid: &[u8], n: &[u8]| oid.len() == SGX_EXT.len() + n.len() && oid.starts_with(SGX_EXT) && &oid[SGX_EXT.len()..] == n;
+        // One value per field: a second one is refused, whichever would have been read.
+        fn once<T>(slot: &mut Option<T>, v: T) -> Result<()> {
+            match slot.replace(v) {
+                None => Ok(()),
+                Some(_) => Err(Error::Malformed("SGX extension")),
+            }
+        }
         while !items.is_empty() {
             let mut item = items.sequence()?;
             let oid = item.expect(der::OID)?.value;
-            if sub(oid, &[4]) {
-                let v = item.expect(der::OCTET_STRING)?.value;
-                fmspc = Some(<[u8; 6]>::try_from(v).map_err(|_| bad)?);
+            if sub(oid, &[1]) {
+                once(&mut ppid, <[u8; 16]>::try_from(item.expect(der::OCTET_STRING)?.value).map_err(|_| bad)?)?;
+            } else if sub(oid, &[3]) {
+                once(&mut pce_id, <[u8; 2]>::try_from(item.expect(der::OCTET_STRING)?.value).map_err(|_| bad)?)?;
+            } else if sub(oid, &[4]) {
+                once(&mut fmspc, <[u8; 6]>::try_from(item.expect(der::OCTET_STRING)?.value).map_err(|_| bad)?)?;
+            } else if sub(oid, &[5]) {
+                once(&mut sgx_type, u8::try_from(der::small(item.expect(der::ENUMERATED)?.value)?).map_err(|_| bad)?)?;
+            } else if sub(oid, &[7]) {
+                let mut conf = item.sequence()?;
+                let mut f = FLAGS_PRESENT;
+                while !conf.is_empty() {
+                    let mut c = conf.sequence()?;
+                    let coid = c.expect(der::OID)?.value;
+                    let bit = if sub(coid, &[7, 1]) {
+                        FLAG_DYNAMIC_PLATFORM
+                    } else if sub(coid, &[7, 2]) {
+                        FLAG_CACHED_KEYS
+                    } else if sub(coid, &[7, 3]) {
+                        FLAG_SMT
+                    } else {
+                        continue;
+                    };
+                    match c.expect(der::BOOLEAN)?.value {
+                        [0] => {}
+                        [_] => f |= bit,
+                        _ => return Err(bad),
+                    }
+                }
+                once(&mut flags, f)?;
             } else if sub(oid, &[2]) {
                 let mut tcb = item.sequence()?;
                 while !tcb.is_empty() {
                     let mut c = tcb.sequence()?;
                     let coid = c.expect(der::OID)?.value;
                     if sub(coid, &[2, 17]) {
-                        let v = der::small(c.expect(der::INTEGER)?.value)?;
-                        if pce_svn.replace(u16::try_from(v).map_err(|_| bad)?).is_some() {
-                            return Err(bad);
-                        }
+                        once(&mut pce_svn, u16::try_from(der::small(c.expect(der::INTEGER)?.value)?).map_err(|_| bad)?)?;
                     } else if sub(coid, &[2, 18]) {
-                        let v = c.expect(der::OCTET_STRING)?.value;
-                        if cpu_svn.replace(<[u8; 16]>::try_from(v).map_err(|_| bad)?).is_some() {
-                            return Err(bad);
-                        }
+                        once(&mut cpu_svn, <[u8; 16]>::try_from(c.expect(der::OCTET_STRING)?.value).map_err(|_| bad)?)?;
                     }
                 }
             }
         }
-        Ok(Self { cpu_svn: cpu_svn.ok_or(bad)?, pce_svn: pce_svn.ok_or(bad)?, fmspc: fmspc.ok_or(bad)? })
+        Ok(Self {
+            cpu_svn: cpu_svn.ok_or(bad)?,
+            pce_svn: pce_svn.ok_or(bad)?,
+            fmspc: fmspc.ok_or(bad)?,
+            ppid: ppid.ok_or(bad)?,
+            pce_id: pce_id.ok_or(bad)?,
+            sgx_type: sgx_type.ok_or(bad)?,
+            flags: flags.unwrap_or(0),
+        })
     }
 }
 

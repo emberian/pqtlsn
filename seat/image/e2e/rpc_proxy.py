@@ -54,6 +54,7 @@ def main():
     ap.add_argument("--control", required=True)
     ap.add_argument("--log", required=True)
     ap.add_argument("--pid-file", required=True)
+    ap.add_argument("--api-key", help="answer 401 unless the request's path is /?api-key=<this>")
     a = ap.parse_args()
 
     def context(cert, key):
@@ -118,6 +119,11 @@ def main():
                 self.close_connection = True
                 return
             body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            if a.api_key and self.path != f"/?api-key={a.api_key}":
+                self.send_response(401)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
             try:
                 call = json.loads(body)
             except ValueError:

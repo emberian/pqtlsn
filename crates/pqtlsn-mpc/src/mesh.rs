@@ -396,7 +396,9 @@ pub fn serve_seat(stream: TcpStream, notary: &NotaryConfig, daemon: &DaemonConfi
     let mut sp = SessionParty::new(Party::new(net, sid), cfg, identity, keys, policy);
     let upstream = notary.limits.hold_connection.as_ref().map(|u| u.address(&server_name));
     let mut relay = |sp: &mut SessionParty| open_relay(sp, upstream.as_deref(), Some((local, prover)));
-    let phases = seat_loop(&mut sp, &stats, Some(daemon.deadlines), &mut hook, &mut relay)?;
+    // A quorum seat's session is bound at its hello (`Config::check`).
+    let mut bind = |_: &mut SessionParty, _: &[u8]| Err(MpcError::Refused("a quorum seat's session is bound at its hello"));
+    let phases = seat_loop(&mut sp, &stats, Some(daemon.deadlines), &mut hook, &mut relay, None, &mut bind)?;
     Ok(NotaryReport { cfg, phases, signed: sp.signed_statement().map(<[u8]>::to_vec) })
 }
 

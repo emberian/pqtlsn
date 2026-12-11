@@ -291,19 +291,68 @@ pub fn check_registered(view: &dyn ChainView, account: &[u8; 32]) -> Result<Regi
     Ok(r)
 }
 
-/// The request's seat (an account of the watched program) holds this seat's Jorts key `pk` and
-/// its owner `owner` (sol-review F7): a seat works only for a request that pays the seat fee to its
-/// own operator.
-pub fn check_seat(view: &dyn ChainView, reg: &Registration, pk: &[u8; pqtlsn_sol_wire::jorts::PK_LEN], owner: &[u8; 32]) -> Result<()> {
+/// How the chain names an ML-DSA-87 link key: Keccak-256 of its encoding
+/// ([`pqtlsn_sol_wire::account::seat::LINK_KEY`], and an attestation's `LINK_KEY_HASH`).
+#[must_use]
+pub fn link_key_hash(link_key: &[u8]) -> [u8; 32] {
+    pqtlsn_sol_wire::account::seat::link_key_hash(&pqtlsn_crypto::keccak::Keccak256, link_key)
+}
+
+/// The request's seat as the view shows it: a live seat account of the watched program.
+fn seat_account(view: &dyn ChainView, reg: &Registration) -> Result<Vec<u8>> {
+    seat_account_at(view, &reg.seat)
+}
+
+/// The link key the seat account at `seat` names ([`seat_link_key`], for a seat no request names
+/// yet): what a prover prepares a session with before its request exists
+/// ([`crate::remote::prepare_prover`]). The bind checks the request's own seat again.
+pub fn link_key_of_seat(view: &dyn ChainView, seat: &[u8; 32]) -> Result<[u8; 32]> {
     use pqtlsn_sol_wire::account::seat as st;
-    let seat = view.account(&reg.seat)?.ok_or(MpcError::Refused("the request's seat is not an account of the program"))?;
+    let seat = seat_account_at(view, seat)?;
+    Ok(seat[st::LINK_KEY..st::LINK_KEY + 32].try_into().expect("32 bytes"))
+}
+
+fn seat_account_at(view: &dyn ChainView, seat: &[u8; 32]) -> Result<Vec<u8>> {
+    use pqtlsn_sol_wire::account::seat as st;
+    let seat = view.account(seat)?.ok_or(MpcError::Refused("the request's seat is not an account of the program"))?;
     if seat.get(..8) != Some(&st::MAGIC[..]) || seat.len() != st::LEN {
         return Err(MpcError::Refused("the request's seat is not a seat"));
     }
+    Ok(seat)
+}
+
+/// The request's seat (an account of the watched program) holds this seat's Jorts key `pk` and
+/// its owner `owner` (sol-review F7): a seat works only for a request that pays the seat fee to its
+/// own operator. And it names this seat's ML-DSA-87 link key `link_key`: a prover runs a session
+/// only with the key the seat account names ([`seat_link_key`]), so a seat whose account names
+/// another refuses here instead of being refused by every prover.
+pub fn check_seat(
+    view: &dyn ChainView,
+    reg: &Registration,
+    pk: &[u8; pqtlsn_sol_wire::jorts::PK_LEN],
+    owner: &[u8; 32],
+    link_key: &[u8],
+) -> Result<()> {
+    use pqtlsn_sol_wire::account::seat as st;
+    let seat = seat_account(view, reg)?;
     if seat[st::PK_SEED..st::PK_SEED + pqtlsn_sol_wire::jorts::PK_LEN] != pk[..] || seat[st::OWNER..st::OWNER + 32] != owner[..] {
         return Err(MpcError::Refused("the request's seat does not hold this seat's key and owner"));
     }
+    if seat[st::LINK_KEY..st::LINK_KEY + 32] != link_key_hash(link_key) {
+        return Err(MpcError::Refused("the request's seat names another link key than this seat's"));
+    }
     Ok(())
+}
+
+/// The link key of the request's seat, as its account names it
+/// ([`pqtlsn_sol_wire::account::seat::LINK_KEY`], [`link_key_hash`] of an ML-DSA-87 key): the one
+/// key a prover of this request accepts at the far end of its link
+/// ([`crate::remote::SeatKey::OnChain`]). The seat account is the program's, made by the seat's
+/// owner and named by the request; the link key in it never changes.
+pub fn seat_link_key(view: &dyn ChainView, reg: &Registration) -> Result<[u8; 32]> {
+    use pqtlsn_sol_wire::account::seat as st;
+    let seat = seat_account(view, reg)?;
+    Ok(seat[st::LINK_KEY..st::LINK_KEY + 32].try_into().expect("32 bytes"))
 }
 
 /// The request pays the seat at least `min_seat_fee`, the least its operator works for (design
@@ -321,12 +370,13 @@ pub fn check_seat_fee(reg: &Registration, min_seat_fee: u64) -> Result<()> {
 /// checks one by one, [`crate::remote`], to name each refusal): it is claimed and open
 /// ([`check_registered`]), its policy allows `cfg` ([`Registration::allows`]), it pays at least
 /// `min_seat_fee` ([`check_seat_fee`]), and its seat holds this seat's Jorts key `pk` and is owned
-/// by `owner` ([`check_seat`]). Returns the request.
+/// by `owner` and names its link key `link_key` ([`check_seat`]). Returns the request.
 pub fn admit(
     view: &dyn ChainView,
     cfg: &crate::session::Config,
     pk: &[u8; pqtlsn_sol_wire::jorts::PK_LEN],
     owner: &[u8; 32],
+    link_key: &[u8],
     min_seat_fee: u64,
 ) -> Result<Registration> {
     let reg = check_registered(view, &cfg.context)?;
@@ -334,7 +384,7 @@ pub fn admit(
         return Err(MpcError::Refused(why));
     }
     check_seat_fee(&reg, min_seat_fee)?;
-    check_seat(view, &reg, pk, owner)?;
+    check_seat(view, &reg, pk, owner, link_key)?;
     Ok(reg)
 }
 
@@ -486,6 +536,11 @@ impl FakeChain {
     pub fn set_shape(&self, address: [u8; 32], shape: u8) {
         if let Some(b) = self.accounts.lock().unwrap().get_mut(&address) {
             b[request::REQUEST_SHAPE] = shape;
+            // As the program creates it: a request with a tail is its requester's own
+            // (`combos::Rule::PoolTail`).
+            if shape != request::SHAPE_JOINT {
+                b[request::MODE] = request::MODE_SELF;
+            }
         }
     }
 
@@ -493,6 +548,9 @@ impl FakeChain {
     /// (encoded, [`request::QUERY_SIZE`] each): the account grows to hold them.
     pub fn set_fact(&self, address: [u8; 32], policy: &pqtlsn_sol_wire::fact::FactPolicy, queries: &[&[u8]]) {
         if let Some(b) = self.accounts.lock().unwrap().get_mut(&address) {
+            // As the program creates it: a fact request is its requester's own
+            // (`combos::Rule::PoolFact`).
+            b[request::MODE] = request::MODE_SELF;
             b[request::DISCLOSURE] = request::DISCLOSE_FACT;
             b[request::FACT_POLICY..request::FACT_POLICY + request::FACT_POLICY_LEN].copy_from_slice(&policy.to_bytes());
             b[request::N_QUERIES] = queries.len() as u8;
@@ -519,14 +577,15 @@ impl FakeChain {
         *self.poster.lock().unwrap() = submitter;
     }
 
-    /// A seat at `address` owned by `owner` with the Jorts public key `pk`; the request accounts
-    /// registered afterwards name it.
-    pub fn add_seat(&self, address: [u8; 32], owner: [u8; 32], pk: [u8; pqtlsn_sol_wire::jorts::PK_LEN]) {
+    /// A seat at `address` owned by `owner` with the Jorts public key `pk` and the ML-DSA-87 link
+    /// key `link_key`; the request accounts registered afterwards name it.
+    pub fn add_seat(&self, address: [u8; 32], owner: [u8; 32], pk: [u8; pqtlsn_sol_wire::jorts::PK_LEN], link_key: &[u8]) {
         use pqtlsn_sol_wire::account::seat as st;
         let mut b = vec![0u8; st::LEN];
         b[..8].copy_from_slice(&st::MAGIC);
         b[st::OWNER..st::OWNER + 32].copy_from_slice(&owner);
         b[st::PK_SEED..st::PK_SEED + pk.len()].copy_from_slice(&pk);
+        b[st::LINK_KEY..st::LINK_KEY + 32].copy_from_slice(&link_key_hash(link_key));
         self.accounts.lock().unwrap().insert(address, b);
         *self.seat.lock().unwrap() = address;
     }
@@ -950,6 +1009,22 @@ impl RpcChain {
         }
     }
 
+    /// The newest `(slot, hash)` of the cluster's `SlotHashes` sysvar at the view's commitment, as
+    /// the first endpoint that answers gives it: what an attested seat binds in its quote so the
+    /// program can see the quote is recent. (An endpoint that invents one makes the registration
+    /// fail: liveness, no more.)
+    pub fn slot_hash(&self) -> Result<(u64, [u8; 32])> {
+        self.on_cluster()?;
+        let mut last = MpcError::Protocol("no RPC endpoint");
+        for e in &self.endpoints {
+            match e.owned_by(&pqtlsn_sol_wire::attest::SLOT_HASHES, &SYSVAR_OWNER, self.commitment) {
+                Ok(d) => return d.as_deref().and_then(pqtlsn_sol_wire::attest::newest_slot_hash).ok_or(MpcError::Malformed("the SlotHashes sysvar")),
+                Err(err) => last = err,
+            }
+        }
+        Err(last)
+    }
+
     /// `read` from every endpoint until all give the same value.
     fn agree<T: PartialEq>(&self, read: impl Fn(&Endpoint) -> Result<T>) -> Result<T> {
         for round in 0..AGREE_TRIES {
@@ -1324,7 +1399,7 @@ mod tests {
         }
         let key = pqtlsn_crypto::jorts::JortsKey::generate([5; 32], [6; 20]);
         let chain = FakeChain::default();
-        chain.add_seat([9; 32], [8; 32], key.public_key());
+        chain.add_seat([9; 32], [8; 32], key.public_key(), b"link key");
         let (acct, sub) = ([1; 32], [2; 32]);
         chain.register(acct, sub, 1_000, [0; 32]);
         assert!(chain.post_commitment(&acct, &sub, &[7; 32], &[4; 32], 1, &[0; 32]));
@@ -1345,7 +1420,7 @@ mod tests {
         assert!(posts.iter().all(|p| *p == sig), "the same journaled signature each time");
         // Never lands: refused once the view's slot is past the release window.
         let chain = FakeChain::default();
-        chain.add_seat([9; 32], [8; 32], key.public_key());
+        chain.add_seat([9; 32], [8; 32], key.public_key(), b"link key");
         chain.register(acct, sub, 1_000, [0; 32]);
         assert!(chain.post_commitment(&acct, &sub, &[7; 32], &[4; 32], 1, &[0; 32]));
         *chain.slot.lock().unwrap() = 1_001;

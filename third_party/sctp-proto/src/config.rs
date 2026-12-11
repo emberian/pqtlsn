@@ -65,24 +65,12 @@ pub struct TransportConfig {
     /// Default: [`DEFAULT_SCTP_PORT`]
     local_port: u16,
 
-    /// Tolerate reordering in fast retransmit: a DATA chunk reported missing by three SACKs
-    /// is fast-retransmitted (and the window reduced) only once it has been outstanding for
-    /// at least the smoothed RTT plus a quarter of it, the time after which its own SACK
-    /// would have arrived had it merely been overtaken. RACK's reordering window
-    /// (RFC 8985 sec. 6.2) applied to RFC 9260 sec. 7.2.4.
-    /// Default: true
-    reorder_tolerance: bool,
-
     /// Pace new DATA at twice cwnd per smoothed RTT in slow start and 1.25 times after it,
     /// with bursts of at most two packets or a millisecond of that rate, rather than sending
     /// what cwnd allows back to back whenever a SACK opens it: a receiver whose socket buffer
     /// holds a few dozen datagrams (Chromium's WebRTC UDP socket) loses the tail of every
     /// such burst. Default: true
     pacing: bool,
-
-    /// HyStart++ (RFC 9406) in the initial slow start: leave it when the minimum RTT of a round
-    /// rises, rather than at the first loss of the queue it has overfilled. Default: true
-    hystart: bool,
 
     /// SCTP destination port when this endpoint initiates the association.
     ///
@@ -105,9 +93,7 @@ impl Default for TransportConfig {
             rto_max_ms: RTO_MAX,
             local_port: DEFAULT_SCTP_PORT,
             remote_port: DEFAULT_SCTP_PORT,
-            reorder_tolerance: true,
             pacing: true,
-            hystart: true,
         }
     }
 }
@@ -204,19 +190,6 @@ impl TransportConfig {
         self
     }
 
-    /// Tolerate reordering in fast retransmit (default true); `false` is RFC 9260's plain
-    /// three-miss rule.
-    pub fn with_reorder_tolerance(mut self, value: bool) -> Self {
-        self.reorder_tolerance = value;
-        self
-    }
-
-    /// HyStart++ in the initial slow start (default true).
-    pub fn with_hystart(mut self, value: bool) -> Self {
-        self.hystart = value;
-        self
-    }
-
     /// Pace new DATA (default true); `false` sends what cwnd allows at once.
     pub fn with_pacing(mut self, value: bool) -> Self {
         self.pacing = value;
@@ -257,16 +230,8 @@ impl TransportConfig {
         self.rto_max_ms
     }
 
-    pub(crate) fn hystart(&self) -> bool {
-        self.hystart
-    }
-
     pub(crate) fn pacing(&self) -> bool {
         self.pacing
-    }
-
-    pub(crate) fn reorder_tolerance(&self) -> bool {
-        self.reorder_tolerance
     }
 
     pub(crate) fn local_port(&self) -> u16 {

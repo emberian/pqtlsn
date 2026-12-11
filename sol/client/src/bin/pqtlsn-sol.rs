@@ -8,7 +8,7 @@
 //! seat posts it itself.
 //!
 //! ```text
-//! pqtlsn-sol create-seat     --rpc URL --program ID --keypair FILE --pk PKHEX [--expiry-slots N | --expiry SLOT] [--genesis HEX]
+//! pqtlsn-sol create-seat     --rpc URL --program ID --keypair FILE --pk PKHEX --link-key HEX [--expiry-slots N | --expiry SLOT] [--genesis HEX]
 //!                            (the keypair is the seat's owner: it creates the seat and is paid its fees)
 //! pqtlsn-sol create-request  --rpc URL --program ID --keypair FILE --token ADDR --seat ADDR --name HOST --spki HEX
 //!                            --url URL (--pointer /a/b | --range OFFSET:LEN) (--template-file FILE | --self --template HEX)
@@ -60,9 +60,11 @@
 //!                            after a lapsed claim reopened the request, the orphaned upload of
 //!                            `--submitter`, by default the keypair, at once)
 //! pqtlsn-sol close-seat      --rpc URL --program ID --keypair FILE --seat ADDR   (its owner)
+//! pqtlsn-sol expire-seat     --rpc URL --program ID --keypair FILE --seat ADDR   (its owner: the seat's key ends now)
 //! pqtlsn-sol rotate          --rpc URL --program ID --keypair FILE --seat ADDR
 //!                            --new-pk HEX --expiry SLOT --sig HEX          (from `pqtlsn jorts-rotate`)
 //! pqtlsn-sol show            --rpc URL --program ID --request ADDR
+//! pqtlsn-sol show            --rpc URL --program ID --seat ADDR   (the seat's attestation record, every field)
 //!                            (`show` and `fact` print only an account the program owns at the
 //!                            request address of the requester and nonce it records)
 //! pqtlsn-sol local-accounts  --out DIR --owner PUBKEY          (account files for solana-test-validator)
@@ -79,7 +81,11 @@
 //! pqtlsn-sol consumer-use    --rpc URL --program ID --keypair FILE --consumer PROG --nonce N
 //! pqtlsn-sol consumer-init-attested --rpc URL --program ID --keypair FILE --consumer PROG --root intel|test
 //!                            --measurements HEX[,HEX..] [--min-tcb-date UNIX] [--up-to-date-only] [--max-age-s N]
+//!                            [--min-tcb-eval N] [--refuse-advisories N[,N..]] [--max-collateral-age-s N]
+//!                            [--fmspcs HEX[,HEX]] [--ppid-hashes HEX[,HEX]] [--mrowners HEX[,HEX]]
+//!                            [--classical-until UNIX]
 //!                            (after consumer-init --seat 11111111111111111111111111111111: any attested seat)
+//! pqtlsn-sol consumer-set-attested ...the same flags (the authority replaces the whole policy)
 //! pqtlsn-sol consumer-use-attested --rpc URL --program ID --keypair FILE --consumer PROG --nonce N --seat ADDR
 //! pqtlsn-sol consumer-close  --rpc URL --program ID --keypair FILE --consumer PROG --nonce N --token ADDR
 //!                            (its admin, once the request settled and the answer is used)
@@ -566,7 +572,22 @@ fn value_type(a: &Args, name: &str) -> Res<u8> {
     })
 }
 
-/// The keypair, the seat's owner, creates its seat with the Jorts key `--pk`.
+/// `--link-key`: a seat's ML-DSA-87 link key as its account names it, the key's Keccak-256. Given
+/// as that hash (32 bytes of hex, what `pqtlsn notary-key` prints as `link key`) or as the key
+/// itself (what it prints on stdout), which is hashed here.
+fn link_key_arg(a: &Args) -> Res<[u8; 32]> {
+    let v = unhex(a.get("link-key")?).ok_or("--link-key: hex")?;
+    match v.len() {
+        32 => Ok(v.try_into().expect("32 bytes")),
+        2592 => Ok(st::link_key_hash(&Keccak256, &v)),
+        n => Err(format!("--link-key: the Keccak-256 of the seat's ML-DSA-87 key (32 bytes) or the key (2592 bytes), not {n} bytes")),
+    }
+}
+
+/// The keypair, the seat's owner, creates its seat with the Jorts key `--pk` and the link key
+/// `--link-key`: the ML-DSA-87 key the seat's process answers provers with. A prover runs a
+/// session for a request naming this seat only with that key, so a wrong one makes a seat nobody
+/// can use, and it cannot be changed afterwards.
 fn create_seat(a: &Args) -> Res<()> {
     let c = Ctx::new(a)?;
     let genesis = if a.has("genesis") { a.hex32("genesis")? } else { c.rpc.genesis_hash()? };
@@ -575,9 +596,15 @@ fn create_seat(a: &Args) -> Res<()> {
     // copy of a seat, as the attested-seat e2e's hostile host makes, needs the very slot).
     let expiry = if a.has("expiry") { a.num("expiry", 0)? } else { slot + a.num("expiry-slots", 10_000_000)? };
     let pk: [u8; 40] = unhex(a.get("pk")?).and_then(|v| v.try_into().ok()).ok_or("--pk: a Jorts public key is 40 bytes of hex")?;
+    let link = link_key_arg(a)?;
     let me = c.payer.pubkey();
-    c.send("create_seat", &[c.ix.create_seat(me, &genesis, &pk, expiry)], "confirmed")?;
-    println!("seat {} (owner {me}, expiry slot {expiry}, genesis {})", c.ix.pdas.seat(&me, &genesis, &pk, expiry), hex(&genesis));
+    c.send("create_seat", &[c.ix.create_seat(me, &genesis, &pk, expiry, &link)], "confirmed")?;
+    println!(
+        "seat {} (owner {me}, expiry slot {expiry}, genesis {}, link key {})",
+        c.ix.pdas.seat(&me, &genesis, &pk, expiry, &link),
+        hex(&genesis),
+        hex(&link)
+    );
     Ok(())
 }
 
@@ -679,39 +706,85 @@ fn consumer_ask(a: &Args) -> Res<()> {
 
 /// `consumer-init-attested`, by the consumer program's upgrade authority, after a `consumer-init`
 /// with `--seat 11111111111111111111111111111111` (no seat: any may be asked): the attested policy
-/// (`sol/consumer/src/attested.rs`) at `["attested-policy"]`: the root (`--root intel|test`), the
-/// accepted measurements (`--measurements HEX[,HEX..]`, at most 4), `--min-tcb-date UNIX` (0),
-/// `--up-to-date-only`, `--max-age-s N` (registration age, 86,400).
-fn consumer_init_attested(a: &Args) -> Res<()> {
+/// (`sol/consumer/src/attested.rs`, `AttestWant`) at `["attested-policy"]`:
+/// * the root (`--root intel|test`) and the accepted measurements (`--measurements HEX[,HEX..]`,
+///   at most 4, of measurement version 2);
+/// * `--min-tcb-date UNIX` (0), `--up-to-date-only`, `--min-tcb-eval N` (0: any evaluation of
+///   Intel's);
+/// * `--refuse-advisories N[,N..]` (at most 8; `1312` for `INTEL-SA-01312`): a seat whose TCB
+///   levels list one is refused, and so is one whose advisory list is incomplete;
+/// * `--max-age-s N` (registration age, 86,400) and `--max-collateral-age-s N` (the age of
+///   Intel's verdict, 777,600: the 7 days the program allows at registration and the 2 a
+///   registration counts);
+/// * where a seat runs, at most 2 each: `--fmspcs HEX6[,..]`, `--ppid-hashes HEX32[,..]`,
+///   `--mrowners HEX48[,..]`;
+/// * `--classical-until UNIX`: seats attested by ECDSA P-256 and registered after it are refused
+///   (never, if absent).
+///
+/// `consumer-set-attested`, by the same authority, with the same flags: the whole policy replaced
+/// in one transaction (every flag given again; what is left out takes its default). A firmware roll:
+/// the new measurement added beside the old before the seat reboots; disclosure day: a measurement
+/// dropped, or `--min-tcb-date` raised.
+fn consumer_init_attested(a: &Args, set: bool) -> Res<()> {
+    use pqtlsn_sol_consumer::attested::AttestWant;
+    use pqtlsn_sol_consumer::attested_policy as P;
     let c = Ctx::new(a)?;
     let prog = a.addr("consumer")?;
-    let policy = Address::find_program_address(&[pqtlsn_sol_consumer::attested_policy::SEED], &prog).0;
+    let policy = Address::find_program_address(&[P::SEED], &prog).0;
     let root = match a.get("root")? {
         "intel" => pqtlsn_sol_wire::attest::INTEL_ROOT,
         "test" => pqtlsn_sol_wire::attest::TEST_ROOT,
         _ => return Err("--root intel|test".into()),
     };
-    let ms: Vec<[u8; 32]> = a
-        .get("measurements")?
-        .split(',')
-        .map(|m| unhex(m.trim()).and_then(|v| v.try_into().ok()).ok_or("--measurements: 32-byte hex values, comma-separated"))
-        .collect::<Result<_, _>>()?;
-    let mut d = vec![4u8];
-    d.extend(root);
-    d.extend((a.num("min-tcb-date", 0)? as i64).to_le_bytes());
-    d.push(u8::from(a.has("up-to-date-only")));
-    d.extend((a.num("max-age-s", 86_400)? as u32).to_le_bytes());
-    d.push(u8::try_from(ms.len()).map_err(|_| "--measurements: at most 4")?);
-    for m in &ms {
-        d.extend(m);
+    fn hexes<const N: usize>(a: &Args, k: &str) -> Res<Vec<[u8; N]>> {
+        let Some(v) = a.0.get(k) else { return Ok(Vec::new()) };
+        v.split(',').map(|m| unhex(m.trim()).and_then(|v| v.try_into().ok()).ok_or(format!("--{k}: {N}-byte hex values, comma-separated"))).collect()
     }
-    let accounts = vec![
+    let ms: Vec<[u8; 32]> = hexes(a, "measurements")?;
+    let advisories: Vec<u16> = match a.0.get("refuse-advisories") {
+        None => Vec::new(),
+        Some(v) => v
+            .split(',')
+            .map(|n| n.trim().parse().map_err(|_| "--refuse-advisories: INTEL-SA numbers, comma-separated".to_string()))
+            .collect::<Res<_>>()?,
+    };
+    let fmspcs: Vec<[u8; 6]> = hexes(a, "fmspcs")?;
+    let ppids: Vec<[u8; 32]> = hexes(a, "ppid-hashes")?;
+    let mrowners: Vec<[u8; 48]> = hexes(a, "mrowners")?;
+    let u32_of = |k: &str, default: u64| u32::try_from(a.num(k, default)?).map_err(|_| format!("--{k}: at most {}", u32::MAX));
+    let want = AttestWant {
+        root,
+        measurements: &ms,
+        min_tcb_date: a.num("min-tcb-date", 0)? as i64,
+        up_to_date_only: a.has("up-to-date-only"),
+        min_tcb_eval: u32_of("min-tcb-eval", 0)?,
+        refused_advisories: &advisories,
+        max_collateral_age_s: u32_of("max-collateral-age-s", 9 * 86_400)?,
+        fmspcs: &fmspcs,
+        ppid_hashes: &ppids,
+        mrowners: &mrowners,
+        classical_until: if a.has("classical-until") { a.num("classical-until", 0)? as i64 } else { i64::MAX },
+        max_age_s: u32_of("max-age-s", 86_400)?,
+    };
+    let mut body = [0u8; P::INIT_MAX];
+    let n = P::init_data(&want, &mut body).ok_or(format!(
+        "the policy holds 1 to {} measurements, at most {} advisories and at most {} each of FMSPCs, PPID hashes and MROWNERs",
+        P::MAX_MEASUREMENTS,
+        P::MAX_ADVISORIES,
+        P::MAX_PINS
+    ))?;
+    let d = [&[if set { 6u8 } else { 4 }][..], &body[..n]].concat();
+    let mut accounts = vec![
         solana_instruction::AccountMeta::new(c.payer.pubkey(), true),
         solana_instruction::AccountMeta::new(policy, false),
         solana_instruction::AccountMeta::new_readonly(pqtlsn_sol_client::SYSTEM, false),
         solana_instruction::AccountMeta::new_readonly(pqtlsn_sol_client::program_data(&prog), false),
     ];
-    c.send("consumer_init_attested", &[Instruction { program_id: prog, accounts, data: d }], "confirmed")?;
+    if set {
+        accounts.remove(2);
+    }
+    let what = if set { "consumer_set_attested" } else { "consumer_init_attested" };
+    c.send(what, &[Instruction { program_id: prog, accounts, data: d }], "confirmed")?;
     println!("policy {policy}");
     Ok(())
 }
@@ -975,6 +1048,14 @@ fn close_seat(a: &Args) -> Res<()> {
     Ok(())
 }
 
+/// `expire-seat`, by its owner: the seat's key is dead from this slot (`ExpireSeat`), so no
+/// consumer accepts it and no release of its lands; how an operator ends a seat at once.
+fn expire_seat(a: &Args) -> Res<()> {
+    let c = Ctx::new(a)?;
+    c.send("expire_seat", &[c.ix.expire_seat(c.payer.pubkey(), a.addr("seat")?)], "confirmed")?;
+    Ok(())
+}
+
 /// `consumer-close`, by its admin: the consumer closes request `(consumer, --nonce)` by CPI once it
 /// settled; escrow residue to `--token` (the consumer's), rent to the request's payer.
 fn consumer_close(a: &Args) -> Res<()> {
@@ -1055,8 +1136,10 @@ fn demo(a: &Args) -> Res<()> {
     let key = JortsKey::generate([1; 32], [0x40; 20]);
     let (slot, unix) = c.rpc.clock()?;
     let expiry = slot + 1_000_000;
-    c.send("create_seat", &[c.ix.create_seat(me, &genesis, &key.public_key(), expiry)], "confirmed")?;
-    let seat = c.ix.pdas.seat(&me, &genesis, &key.public_key(), expiry);
+    // No session runs here, so no process answers under the seat's link key: a name for it only.
+    let link = st::link_key_hash(&Keccak256, b"pqtlsn-sol demo: no link");
+    c.send("create_seat", &[c.ix.create_seat(me, &genesis, &key.public_key(), expiry, &link)], "confirmed")?;
+    let seat = c.ix.pdas.seat(&me, &genesis, &key.public_key(), expiry, &link);
     let q = Query::json(b"application/json", &[Seg::Key(b"data"), Seg::Key(b"price")], TYPE_NUMBER, 1 << 20, true).unwrap();
     let nonce = slot;
     let template = [0x7e; 32];
@@ -1162,15 +1245,20 @@ fn run(cmd: &str, opts: &[String]) -> Result<(), Fail> {
         "close-request" => close_request(&a),
         "close-buffer" => close_buffer(&a),
         "close-seat" => close_seat(&a),
+        "expire-seat" => expire_seat(&a),
         "consumer-close" => consumer_close(&a),
         "rotate" => rotate(&a),
+        "show" if a.has("seat") => {
+            (|| pqtlsn_sol_client::attest_cli::show_attested_seat(&Rpc::new(a.get("rpc")?), &a.addr("program")?, &a.addr("seat")?))()
+        }
         "show" => a.addr("request").and_then(|r| show_request(&Rpc::new(a.get("rpc")?), &Pdas { program: a.addr("program")? }, &r)),
         "local-accounts" => local_accounts(&a),
         "demo" => demo(&a),
         "consumer-init" => consumer_init(&a),
         "consumer-ask" => consumer_ask(&a),
         "consumer-use" => consumer_use(&a),
-        "consumer-init-attested" => consumer_init_attested(&a),
+        "consumer-init-attested" => consumer_init_attested(&a, false),
+        "consumer-set-attested" => consumer_init_attested(&a, true),
         "consumer-use-attested" => consumer_use_attested(&a),
         _ => Err("usage: see the module documentation of src/bin/pqtlsn-sol.rs".into()),
     })

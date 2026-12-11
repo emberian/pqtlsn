@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' '@IMPORTMAP_HASH@'; connect-src 'self' https: http://127.0.0.1:* http://localhost:*; style-src '@STYLE_HASH@'; img-src blob:; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<title>sol-pqtlsn watchtower: a program's crates.io dependencies, checked on-chain</title>
+<style>
+  :root { --fg: #1b1b1b; --dim: #666; --line: #ddd; --ok: #0a7a2f; --bad: #b3261e; --warn: #8a5a00; --bg2: #f6f6f4; }
+  @media (prefers-color-scheme: dark) { :root { --fg: #e6e6e6; --dim: #9a9a9a; --line: #333; --ok: #5fd07f; --bad: #ff7b72; --warn: #e3b341; --bg2: #1d1d1d; } body { background: #121212; } a { color: #8ab4f8; } }
+  body { font: 14px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color: var(--fg); margin: 0 auto; padding: 0.8em; max-width: 72em; }
+  h1 { font-size: 1.25em; margin: 0.2em 0; } h2 { font-size: 1.1em; margin-top: 1.6em; border-bottom: 1px solid var(--line); } h3 { font-size: 1em; margin-bottom: 0.3em; }
+  .bar { display: flex; flex-wrap: wrap; gap: 0.5em; align-items: end; margin: 0.5em 0; }
+  .bar label, .form label { display: flex; flex-direction: column; font-size: 0.85em; color: var(--dim); }
+  .form { display: grid; grid-template-columns: repeat(auto-fill, minmax(20em, 1fr)); gap: 0.5em 1em; margin: 0.5em 0; }
+  input, select, button, textarea { font: inherit; padding: 0.2em 0.4em; max-width: 100%; }
+  input.wide { width: 34em; } textarea { width: 100%; min-height: 6em; }
+  button.go { font-weight: bold; }
+  .notice { color: var(--dim); font-size: 0.9em; } .warnbox { border: 1px solid var(--warn); padding: 0.4em 0.8em; margin: 0.6em 0; }
+  .status { color: var(--dim); font-size: 0.85em; min-height: 1.3em; }
+  table { border-collapse: collapse; width: 100%; margin: 0.4em 0; }
+  td, th { border-bottom: 1px solid var(--line); padding: 0.2em 0.5em 0.2em 0; text-align: left; vertical-align: top; }
+  th { color: var(--dim); font-weight: normal; }
+  .kv td:first-child { color: var(--dim); white-space: nowrap; width: 14em; }
+  .addr, .hash, .wrap { word-break: break-all; }
+  .ok { color: var(--ok); } .bad { color: var(--bad); } .warn { color: var(--warn); } .dim { color: var(--dim); }
+  .trust { border-left: 3px solid var(--warn); padding: 0.3em 0.7em; background: var(--bg2); margin: 0.6em 0; font-size: 0.9em; }
+  .card { border: 1px solid var(--line); padding: 0.5em 0.8em; margin: 0.6em 0; }
+  .drop { border: 2px dashed var(--line); padding: 1em; text-align: center; color: var(--dim); }
+  .drop.over { border-color: var(--ok); }
+  pre { background: var(--bg2); padding: 0.6em; overflow-x: auto; white-space: pre-wrap; word-break: break-all; margin: 0.3em 0; }
+  .hidden { display: none; }
+  .log div { margin: 0.1em 0; }
+</style>
+</head>
+<body>
+<header>
+<h1>sol-pqtlsn watchtower</h1>
+<p class="notice">Which crates.io files does a Solana program depend on, and does the registry still stand behind them? A <b>lockfile attestation</b> lists a program's <code>Cargo.lock</code> entries on-chain; for each, notary seats the payer chose read crates.io's own record of that version through a TLS session the chain checked, and the attestation is COMPLETE when every checksum matched. Yanks and security advisories are flagged afterwards, with the reading that showed them. This page reads it all from the chain and checks it here in your browser. <a href="../">sol-pqtlsn</a> · <a href="../explorer/">explorer</a> · <a href="../escrow/">escrow</a> · <a href="https://github.com/emberian/pqtlsn/blob/main/docs/LOCKFILE_ATTESTATION.md">how it works</a></p>
+<p class="warnbox" id="cluster-notice"></p>
+<div class="bar">
+  <label>Solana program id (or an attestation's address)<input id="target" class="wide" spellcheck="false" autocomplete="off"></label>
+  <button id="look">Look up</button>
+  <label>RPC endpoint<input id="rpc" spellcheck="false" autocomplete="off"></label>
+</div>
+<div class="status" id="status"></div>
+</header>
+<main>
+<section id="view"></section>
+<section id="create">
+<h2>Attest a program</h2>
+<p class="notice">Post a program's dependencies and have them read. You need a Solana wallet in this browser (one that speaks the Wallet Standard, set to the cluster above) with a little SOL for rent and fees; the rent comes back when you close the attestation. The bounty pays whoever brings each missing reading; on devnet the project's keeper fills attestations that accept its seat for any bounty, zero included.</p>
+<div class="drop" id="drop">Drop a <code>Cargo.lock</code> here, or <input type="file" id="file" accept=".lock,text/plain"> or paste it:<textarea id="paste" spellcheck="false" placeholder="[[package]]&#10;name = &quot;...&quot;"></textarea></div>
+<div id="lock-summary"></div>
+<div class="form">
+  <label>The program it is about (program id)<input id="subject" spellcheck="false" autocomplete="off"></label>
+  <label>Accepted seats (comma-separated)<input id="seats" spellcheck="false" autocomplete="off"></label>
+  <label>Quorum (seats that must agree per entry)<input id="quorum" value="1" inputmode="numeric"></label>
+  <label>Bounty per missing reading (DREGG)<input id="bounty" value="0"></label>
+  <label>Deadline (slots after sealing; 216,000 ≈ 1 day)<input id="deadline" value="216000" inputmode="numeric"></label>
+  <label>OSV sentry for advisories (empty: no advisory flags)<input id="osv" spellcheck="false" autocomplete="off"></label>
+</div>
+<div id="subject-info"></div>
+<div class="bar"><select id="wallet-list"></select><button id="connect" disabled>Connect wallet</button><span id="wallet" class="dim">no wallet connected</span></div>
+<div class="bar"><button id="attest" class="go" disabled>Create the attestation</button></div>
+<div id="progress" class="log"></div>
+</section>
+</main>
+<script type="application/json" id="manifest">@MANIFEST@</script>
+<script type="importmap">@IMPORTMAP@</script>
+<script type="module" src="watchtower.js" integrity="@ENTRY_SRI@" crossorigin="anonymous"></script>
+</body>
+</html>

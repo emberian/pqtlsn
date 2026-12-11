@@ -25,13 +25,18 @@
 //!   it had one), the admin closes it by CPI with the consumer's PDA as the requester; what the
 //!   escrow still holds goes to the consumer's token account, the rent to `payer`, the account that
 //!   paid it when the request was asked.
-//! * 4 `InitAttested {root (32), min_tcb_date i64, up_to_date_only u8, max_age_s u32, n u8,
-//!   measurements (n × 32, n ≤ 4)}` `[authority s w, policy w, system, program_data]`: the upgrade
-//!   authority pins an attested-seat policy ([`attested`]) at the PDA [`attested_policy::SEED`].
+//! * 4 `InitAttested {`[`attested_policy::init_data`]`}` `[authority s w, policy w, system,
+//!   program_data]`: the upgrade authority pins an attested-seat policy ([`attested::AttestWant`]:
+//!   root, measurements, TCB date, status and evaluation number, refused advisories, the ages of
+//!   Intel's verdict and of the registration, platform pins, the end of classical attestation) at
+//!   the PDA [`attested_policy::SEED`].
 //!   With it, a consumer `Init`ed with an all-zero seat asks any seat its admin names, and
 //! * 5 `UseAttested {nonce u64}` `[consumer w, request, policy, seat, attestation]` takes the
 //!   answer only if its seat is attested under the policy (`attested::check_attested`), with every
 //!   other check of `Use`. A seat is then chosen by what it runs, not by its key.
+//! * 6 `SetAttested {`[`attested_policy::init_data`]`}` `[authority s, policy w, program_data]`:
+//!   the upgrade authority replaces the policy `InitAttested` pinned, whole, in one transaction
+//!   (a measurement added before a firmware roll reaches the seat, one dropped on disclosure day).
 #![cfg_attr(target_os = "solana", no_std)]
 
 /// The checks a consumer of a FACT answer makes (design v4 §3.4), as a function its `Use` calls.
@@ -40,18 +45,183 @@ pub mod fact;
 /// The checks a consumer accepting any attested seat makes, as a function its `UseAttested` calls.
 pub mod attested;
 
-/// The attested-seat policy account (`InitAttested`).
+/// The attested-seat policy account (`InitAttested`): an [`attested::AttestWant`] with small
+/// fixed maximum counts, so the account has one size.
 pub mod attested_policy {
-    pub const MAGIC: [u8; 8] = *b"PQSLCAP1";
+    use super::attested::AttestWant;
+
+    pub const MAGIC: [u8; 8] = *b"PQSLCAP2";
     pub const ROOT: usize = 8; // 32
     pub const MIN_TCB_DATE: usize = 40; // i64
-    pub const UP_TO_DATE_ONLY: usize = 48; // u8
-    pub const MAX_AGE: usize = 49; // u32
-    pub const N: usize = 53; // u8
-    pub const MEASUREMENTS: usize = 54; // MAX × 32
-    pub const MAX: usize = 4;
-    pub const LEN: usize = MEASUREMENTS + 32 * MAX;
+    pub const CLASSICAL_UNTIL: usize = 48; // i64
+    pub const MAX_AGE: usize = 56; // u32
+    pub const MAX_COLLATERAL_AGE: usize = 60; // u32
+    pub const MIN_TCB_EVAL: usize = 64; // u32
+    pub const UP_TO_DATE_ONLY: usize = 68; // u8
+    /// How many of each list are set.
+    pub const N_MEASUREMENTS: usize = 69; // u8
+    pub const N_ADVISORIES: usize = 70; // u8
+    pub const N_FMSPCS: usize = 71; // u8
+    pub const N_PPID_HASHES: usize = 72; // u8
+    pub const N_MROWNERS: usize = 73; // u8, then 6 bytes zero
+    pub const MEASUREMENTS: usize = 80; // MAX_MEASUREMENTS × 32
+    pub const ADVISORIES: usize = MEASUREMENTS + 32 * MAX_MEASUREMENTS; // MAX_ADVISORIES × u16
+    pub const FMSPCS: usize = ADVISORIES + 2 * MAX_ADVISORIES; // MAX_PINS × 6
+    pub const PPID_HASHES: usize = FMSPCS + 6 * MAX_PINS; // MAX_PINS × 32
+    pub const MROWNERS: usize = PPID_HASHES + 32 * MAX_PINS; // MAX_PINS × 48
+    pub const LEN: usize = MROWNERS + 48 * MAX_PINS;
+    pub const MAX_MEASUREMENTS: usize = 4;
+    pub const MAX_ADVISORIES: usize = 8;
+    /// The most FMSPCs, PPID hashes and `MROWNER`s a policy pins, each.
+    pub const MAX_PINS: usize = 2;
     pub const SEED: &[u8] = b"attested-policy";
+
+    /// The fixed part of `InitAttested`'s data: the account's bytes from [`ROOT`] to
+    /// [`MEASUREMENTS`]. The lists follow, each as long as its count says: measurements (32
+    /// each), advisories (u16 LE), FMSPCs (6), PPID hashes (32), `MROWNER`s (48).
+    pub const INIT_FIXED: usize = MEASUREMENTS - ROOT;
+    /// The longest `InitAttested` data.
+    pub const INIT_MAX: usize = LEN - ROOT;
+
+    /// `InitAttested`'s data after its tag for the policy `w`, written to `out`; its length.
+    /// `None` if a list is longer than the account holds, or no measurement is listed.
+    #[must_use]
+    pub fn init_data(w: &AttestWant<'_>, out: &mut [u8; INIT_MAX]) -> Option<usize> {
+        if w.measurements.is_empty()
+            || w.measurements.len() > MAX_MEASUREMENTS
+            || w.refused_advisories.len() > MAX_ADVISORIES
+            || w.fmspcs.len() > MAX_PINS
+            || w.ppid_hashes.len() > MAX_PINS
+            || w.mrowners.len() > MAX_PINS
+        {
+            return None;
+        }
+        out.fill(0);
+        let at = |o: usize| o - ROOT;
+        out[..32].copy_from_slice(&w.root);
+        out[at(MIN_TCB_DATE)..at(MIN_TCB_DATE) + 8].copy_from_slice(&w.min_tcb_date.to_le_bytes());
+        out[at(CLASSICAL_UNTIL)..at(CLASSICAL_UNTIL) + 8].copy_from_slice(&w.classical_until.to_le_bytes());
+        out[at(MAX_AGE)..at(MAX_AGE) + 4].copy_from_slice(&w.max_age_s.to_le_bytes());
+        out[at(MAX_COLLATERAL_AGE)..at(MAX_COLLATERAL_AGE) + 4].copy_from_slice(&w.max_collateral_age_s.to_le_bytes());
+        out[at(MIN_TCB_EVAL)..at(MIN_TCB_EVAL) + 4].copy_from_slice(&w.min_tcb_eval.to_le_bytes());
+        out[at(UP_TO_DATE_ONLY)] = u8::from(w.up_to_date_only);
+        out[at(N_MEASUREMENTS)] = w.measurements.len() as u8;
+        out[at(N_ADVISORIES)] = w.refused_advisories.len() as u8;
+        out[at(N_FMSPCS)] = w.fmspcs.len() as u8;
+        out[at(N_PPID_HASHES)] = w.ppid_hashes.len() as u8;
+        out[at(N_MROWNERS)] = w.mrowners.len() as u8;
+        let mut n = INIT_FIXED;
+        let mut put = |b: &[u8]| {
+            out[n..n + b.len()].copy_from_slice(b);
+            n += b.len();
+        };
+        w.measurements.iter().for_each(|m| put(m));
+        w.refused_advisories.iter().for_each(|a| put(&a.to_le_bytes()));
+        w.fmspcs.iter().for_each(|f| put(f));
+        w.ppid_hashes.iter().for_each(|h| put(h));
+        w.mrowners.iter().for_each(|o| put(o));
+        Some(n)
+    }
+
+    /// The policy account's bytes ([`LEN`]) for `InitAttested` data `d` ([`init_data`]). `None`
+    /// unless `d` is exactly its fixed part and the lists its counts name, each within its
+    /// maximum, with at least one measurement, a boolean that is 0 or 1 and zero padding.
+    #[must_use]
+    pub fn account(d: &[u8]) -> Option<[u8; LEN]> {
+        let at = |o: usize| o - ROOT;
+        let fixed = d.get(..INIT_FIXED)?;
+        let n = |o: usize, max: usize| Some(usize::from(fixed[at(o)])).filter(|&n| n <= max);
+        let (nm, na) = (n(N_MEASUREMENTS, MAX_MEASUREMENTS)?, n(N_ADVISORIES, MAX_ADVISORIES)?);
+        let (nf, np, no) = (n(N_FMSPCS, MAX_PINS)?, n(N_PPID_HASHES, MAX_PINS)?, n(N_MROWNERS, MAX_PINS)?);
+        if nm == 0 || fixed[at(UP_TO_DATE_ONLY)] > 1 || fixed[at(N_MROWNERS) + 1..].iter().any(|&b| b != 0) {
+            return None;
+        }
+        let lists = d.get(INIT_FIXED..)?;
+        if lists.len() != 32 * nm + 2 * na + 6 * nf + 32 * np + 48 * no {
+            return None;
+        }
+        let mut p = [0u8; LEN];
+        p[..8].copy_from_slice(&MAGIC);
+        p[ROOT..MEASUREMENTS].copy_from_slice(fixed);
+        let mut from = 0;
+        for (to, len) in [(MEASUREMENTS, 32 * nm), (ADVISORIES, 2 * na), (FMSPCS, 6 * nf), (PPID_HASHES, 32 * np), (MROWNERS, 48 * no)] {
+            p[to..to + len].copy_from_slice(&lists[from..from + len]);
+            from += len;
+        }
+        Some(p)
+    }
+
+    /// A policy account's lists, read out so an [`AttestWant`] can borrow them ([`Policy::want`]).
+    #[derive(Clone, Debug)]
+    pub struct Policy {
+        root: [u8; 32],
+        min_tcb_date: i64,
+        classical_until: i64,
+        max_age_s: u32,
+        max_collateral_age_s: u32,
+        min_tcb_eval: u32,
+        up_to_date_only: bool,
+        measurements: ([[u8; 32]; MAX_MEASUREMENTS], usize),
+        advisories: ([u16; MAX_ADVISORIES], usize),
+        fmspcs: ([[u8; 6]; MAX_PINS], usize),
+        ppid_hashes: ([[u8; 32]; MAX_PINS], usize),
+        mrowners: ([[u8; 48]; MAX_PINS], usize),
+    }
+
+    impl Policy {
+        /// The policy a policy account's data `p` holds; `None` unless it is one ([`MAGIC`],
+        /// [`LEN`], counts within their maxima).
+        #[must_use]
+        pub fn read(p: &[u8]) -> Option<Self> {
+            if p.len() != LEN || p[..8] != MAGIC {
+                return None;
+            }
+            fn list<const N: usize, const MAX: usize>(p: &[u8], at: usize, n: u8) -> Option<([[u8; N]; MAX], usize)> {
+                let n = Some(usize::from(n)).filter(|&n| n <= MAX)?;
+                let mut out = [[0u8; N]; MAX];
+                for (i, o) in out.iter_mut().enumerate().take(n) {
+                    o.copy_from_slice(&p[at + N * i..at + N * (i + 1)]);
+                }
+                Some((out, n))
+            }
+            let i64_at = |o: usize| Some(i64::from_le_bytes(p[o..o + 8].try_into().ok()?));
+            let u32_at = |o: usize| Some(u32::from_le_bytes(p[o..o + 4].try_into().ok()?));
+            let (adv, na) = list::<2, MAX_ADVISORIES>(p, ADVISORIES, p[N_ADVISORIES])?;
+            Some(Self {
+                root: p[ROOT..ROOT + 32].try_into().ok()?,
+                min_tcb_date: i64_at(MIN_TCB_DATE)?,
+                classical_until: i64_at(CLASSICAL_UNTIL)?,
+                max_age_s: u32_at(MAX_AGE)?,
+                max_collateral_age_s: u32_at(MAX_COLLATERAL_AGE)?,
+                min_tcb_eval: u32_at(MIN_TCB_EVAL)?,
+                up_to_date_only: p[UP_TO_DATE_ONLY] != 0,
+                measurements: list(p, MEASUREMENTS, p[N_MEASUREMENTS])?,
+                advisories: (adv.map(u16::from_le_bytes), na),
+                fmspcs: list(p, FMSPCS, p[N_FMSPCS])?,
+                ppid_hashes: list(p, PPID_HASHES, p[N_PPID_HASHES])?,
+                mrowners: list(p, MROWNERS, p[N_MROWNERS])?,
+            })
+        }
+
+        /// What [`super::attested::check_attested`] takes.
+        #[must_use]
+        pub fn want(&self) -> AttestWant<'_> {
+            AttestWant {
+                root: self.root,
+                measurements: &self.measurements.0[..self.measurements.1],
+                min_tcb_date: self.min_tcb_date,
+                up_to_date_only: self.up_to_date_only,
+                min_tcb_eval: self.min_tcb_eval,
+                refused_advisories: &self.advisories.0[..self.advisories.1],
+                max_collateral_age_s: self.max_collateral_age_s,
+                fmspcs: &self.fmspcs.0[..self.fmspcs.1],
+                ppid_hashes: &self.ppid_hashes.0[..self.ppid_hashes.1],
+                mrowners: &self.mrowners.0[..self.mrowners.1],
+                classical_until: self.classical_until,
+                max_age_s: self.max_age_s,
+            }
+        }
+    }
 }
 
 /// Consumer account layout.
@@ -158,6 +328,7 @@ mod program {
             3 => close(id, a, d),
             4 => init_attested(id, a, d),
             5 => use_attested(id, a, d),
+            6 => set_attested(id, a, d),
             _ => Err(BAD),
         }
     }
@@ -413,23 +584,8 @@ mod program {
         if policy.address() != &paddr || !policy.owned_by(id) || policy.data_len() != P::LEN {
             return Err(STATE);
         }
-        let p = policy.try_borrow()?;
-        if p[..8] != P::MAGIC {
-            return Err(STATE);
-        }
-        let mut ms = [[0u8; 32]; P::MAX];
-        let n = usize::from(p[P::N]).min(P::MAX);
-        for (i, m) in ms.iter_mut().enumerate().take(n) {
-            *m = arr(&p, P::MEASUREMENTS + 32 * i)?;
-        }
-        let want = super::attested::AttestWant {
-            root: arr(&p, P::ROOT)?,
-            measurements: &ms[..n],
-            min_tcb_date: i64::from_le_bytes(arr(&p, P::MIN_TCB_DATE)?),
-            up_to_date_only: p[P::UP_TO_DATE_ONLY] != 0,
-            max_age_s: u32::from_le_bytes(arr(&p, P::MAX_AGE)?),
-        };
-        drop(p);
+        let pinned = P::Policy::read(&policy.try_borrow()?).ok_or(STATE)?;
+        let want = pinned.want();
         let clock = Clock::get()?;
         take_answer(id, consumer, request, d, |c, ans_seat| {
             let sol = arr::<32>(c, L::SOL_PROGRAM)?;
@@ -458,10 +614,7 @@ mod program {
         use super::attested_policy as P;
         let [authority, policy, _system, program_data] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
         check_upgrade_authority(id, authority, program_data)?;
-        let n = usize::from(*d.get(45).ok_or(BAD)?);
-        if n == 0 || n > P::MAX || d.len() != 46 + 32 * n {
-            return Err(BAD);
-        }
+        let account = P::account(d).ok_or(BAD)?;
         let (addr, bump) = Address::find_program_address(&[P::SEED], id);
         if policy.address() != &addr || !policy.owned_by(&pinocchio_system::ID) || policy.data_len() != 0 || policy.lamports() != 0 {
             return Err(ProgramError::InvalidSeeds);
@@ -469,12 +622,23 @@ mod program {
         let b = [bump];
         let seeds = [Seed::from(P::SEED), Seed::from(&b)];
         CreateAccount::with_minimum_balance(authority, policy, P::LEN as u64, id, None)?.invoke_signed(&[Signer::from(&seeds)])?;
-        let mut p = policy.try_borrow_mut()?;
-        p[..8].copy_from_slice(&P::MAGIC);
-        // root (32), min_tcb_date (8), up_to_date_only (1), max_age_s (4), n (1), measurements.
-        p[P::ROOT..P::ROOT + 45].copy_from_slice(&d[..45]);
-        p[P::N] = n as u8;
-        p[P::MEASUREMENTS..P::MEASUREMENTS + 32 * n].copy_from_slice(&d[46..]);
+        policy.try_borrow_mut()?.copy_from_slice(&account);
+        Ok(())
+    }
+
+    /// `SetAttested`: the upgrade authority replaces the whole pinned policy in one transaction: a
+    /// measurement added before the seat reboots into new firmware, one dropped or the TCB date
+    /// raised on disclosure day.
+    fn set_attested(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
+        use super::attested_policy as P;
+        let [authority, policy, program_data] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
+        check_upgrade_authority(id, authority, program_data)?;
+        let account = P::account(d).ok_or(BAD)?;
+        let (addr, _) = Address::find_program_address(&[P::SEED], id);
+        if policy.address() != &addr || !policy.owned_by(id) || policy.data_len() != P::LEN {
+            return Err(ProgramError::InvalidSeeds);
+        }
+        policy.try_borrow_mut()?.copy_from_slice(&account);
         Ok(())
     }
 
@@ -544,6 +708,94 @@ mod program {
 
 #[cfg(test)]
 mod tests {
+    use super::attested::AttestWant;
+    use super::attested_policy as P;
+
+    fn full() -> AttestWant<'static> {
+        AttestWant {
+            root: [7; 32],
+            measurements: &[[1; 32], [2; 32], [3; 32], [4; 32]],
+            min_tcb_date: 1_710_288_000,
+            up_to_date_only: true,
+            min_tcb_eval: 20,
+            refused_advisories: &[1312, 42, 3, 4, 5, 6, 7, 65_535],
+            max_collateral_age_s: 9 * 86_400,
+            fmspcs: &[[0xb0, 0xc0, 0x6f, 0, 0, 0], [9; 6]],
+            ppid_hashes: &[[0x50; 32], [0x51; 32]],
+            mrowners: &[[0x60; 48], [0x61; 48]],
+            classical_until: 1_900_000_000,
+            max_age_s: 86_400,
+        }
+    }
+
+    /// What `InitAttested` stores is what `UseAttested` checks: every field of the policy comes
+    /// back from the account as it went into the instruction.
+    #[test]
+    fn the_stored_policy_is_the_one_given() {
+        let least = AttestWant {
+            measurements: &[[1; 32]],
+            refused_advisories: &[],
+            fmspcs: &[],
+            ppid_hashes: &[],
+            mrowners: &[],
+            up_to_date_only: false,
+            classical_until: i64::MAX,
+            ..full()
+        };
+        let one_each = AttestWant { refused_advisories: &[9], fmspcs: &[[1; 6]], ppid_hashes: &[[2; 32]], mrowners: &[[3; 48]], ..least };
+        for (w, len) in [(full(), P::INIT_MAX), (least, P::INIT_FIXED + 32), (one_each, P::INIT_FIXED + 32 + 2 + 6 + 32 + 48)] {
+            let mut d = [0u8; P::INIT_MAX];
+            let n = P::init_data(&w, &mut d).unwrap();
+            assert_eq!(n, len);
+            let account = P::account(&d[..n]).unwrap();
+            assert_eq!(account.len(), P::LEN);
+            assert_eq!(P::Policy::read(&account).unwrap().want(), w);
+        }
+        assert_eq!(P::LEN, 396);
+    }
+
+    #[test]
+    fn init_attested_data_is_exact() {
+        let mut d = [0u8; P::INIT_MAX];
+        let n = P::init_data(&full(), &mut d).unwrap();
+        assert!(P::account(&d[..n - 1]).is_none(), "a list cut short");
+        let at = |o: usize| o - P::ROOT;
+        for (count, max) in [
+            (P::N_MEASUREMENTS, P::MAX_MEASUREMENTS),
+            (P::N_ADVISORIES, P::MAX_ADVISORIES),
+            (P::N_FMSPCS, P::MAX_PINS),
+            (P::N_PPID_HASHES, P::MAX_PINS),
+            (P::N_MROWNERS, P::MAX_PINS),
+        ] {
+            let mut over = [0u8; P::INIT_MAX + 64];
+            over[..n].copy_from_slice(&d);
+            over[at(count)] = max as u8 + 1;
+            assert!((0..=64).all(|extra| P::account(&over[..n + extra]).is_none()), "count at {count} over its maximum");
+            let mut under = d;
+            under[at(count)] -= 1;
+            assert!(P::account(&under[..n]).is_none(), "bytes after the lists");
+        }
+        let mut none = d;
+        none[at(P::N_MEASUREMENTS)] = 0;
+        assert!(P::account(&none[..n - 4 * 32]).is_none(), "no measurement accepts nothing: refused at Init");
+        let mut flag = d;
+        flag[at(P::UP_TO_DATE_ONLY)] = 2;
+        assert!(P::account(&flag[..n]).is_none());
+        let mut pad = d;
+        pad[at(P::MEASUREMENTS) - 1] = 1;
+        assert!(P::account(&pad[..n]).is_none());
+        // Lists longer than the account holds are refused when the data is made.
+        let five = [[0u8; 32]; 5];
+        assert!(P::init_data(&AttestWant { measurements: &five, ..full() }, &mut d).is_none());
+        assert!(P::init_data(&AttestWant { measurements: &[], ..full() }, &mut d).is_none());
+        assert!(P::init_data(&AttestWant { fmspcs: &[[0; 6]; 3], ..full() }, &mut d).is_none());
+        // Another account is not a policy.
+        let mut account = P::account(&d[..n]).unwrap();
+        account[7] ^= 1;
+        assert!(P::Policy::read(&account).is_none());
+        assert!(P::Policy::read(&[0u8; P::LEN - 1]).is_none());
+    }
+
     #[test]
     fn parse_micro_is_strict() {
         assert_eq!(super::parse_micro(b"0.0421"), Some(42_100));

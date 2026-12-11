@@ -76,17 +76,8 @@ const _: () = {
         i += 1;
     }
     assert!(!same, "attest-test-root is never built with mainnet's mint: set SOL_PQTLSN_DREGG_MINT to a test mint");
-    // Nor for mainnet's program id, once it is known (review A4).
-    if let (Some(test), Some(prod)) = (option_env!("PQTLSN_TEST_ROOT_PROGRAM"), pqtlsn_sol_wire::cluster::MAINNET.program) {
-        let (t, p) = (test.as_bytes(), prod.as_bytes());
-        let mut same = t.len() == p.len();
-        let mut i = 0;
-        while same && i < t.len() {
-            same = t[i] == p[i];
-            i += 1;
-        }
-        assert!(!same, "attest-test-root may not be built for mainnet's program id");
-    }
+    // Nor does it serve at any id but `pqtlsn_sol_wire::cluster::TEST_ROOT_PROGRAM`, which has no
+    // private key (review A4; the check is beside the instructions, `attest.rs`).
 };
 
 // Host builds compile it for its tests (the syscalls are not called off-chain).

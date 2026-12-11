@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' '@IMPORTMAP_HASH@'; connect-src 'self' https: http://127.0.0.1:* http://localhost:*; style-src '@STYLE_HASH@'; img-src blob:; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<title>sol-pqtlsn escrow: a bet on a public web value, settled on-chain</title>
+<style>
+  :root { --fg: #1b1b1b; --dim: #666; --line: #ddd; --ok: #0a7a2f; --bad: #b3261e; --warn: #8a5a00; --bg2: #f6f6f4; }
+  @media (prefers-color-scheme: dark) { :root { --fg: #e6e6e6; --dim: #9a9a9a; --line: #333; --ok: #5fd07f; --bad: #ff7b72; --warn: #e3b341; --bg2: #1d1d1d; } body { background: #121212; } a { color: #8ab4f8; } }
+  body { font: 14px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color: var(--fg); margin: 0 auto; padding: 0.8em; max-width: 72em; }
+  h1 { font-size: 1.25em; margin: 0.2em 0; } h2 { font-size: 1.1em; margin-top: 1.6em; border-bottom: 1px solid var(--line); } h3 { font-size: 1em; margin-bottom: 0.3em; }
+  .bar { display: flex; flex-wrap: wrap; gap: 0.5em; align-items: end; margin: 0.5em 0; }
+  .bar label, .form label { display: flex; flex-direction: column; font-size: 0.85em; color: var(--dim); }
+  .form { display: grid; grid-template-columns: repeat(auto-fill, minmax(20em, 1fr)); gap: 0.5em 1em; margin: 0.5em 0; }
+  input, select, button, textarea { font: inherit; padding: 0.2em 0.4em; max-width: 100%; }
+  input.wide { width: 34em; } textarea { width: 100%; min-height: 6em; }
+  button.go { font-weight: bold; }
+  .notice { color: var(--dim); font-size: 0.9em; } .warnbox { border: 1px solid var(--warn); padding: 0.4em 0.8em; margin: 0.6em 0; }
+  .status { color: var(--dim); font-size: 0.85em; min-height: 1.3em; }
+  table { border-collapse: collapse; width: 100%; margin: 0.4em 0; }
+  td, th { border-bottom: 1px solid var(--line); padding: 0.2em 0.5em 0.2em 0; text-align: left; vertical-align: top; }
+  th { color: var(--dim); font-weight: normal; }
+  .kv td:first-child { color: var(--dim); white-space: nowrap; width: 14em; }
+  .addr, .hash, .wrap { word-break: break-all; }
+  .ok { color: var(--ok); } .bad { color: var(--bad); } .warn { color: var(--warn); } .dim { color: var(--dim); }
+  .trust { border-left: 3px solid var(--warn); padding: 0.3em 0.7em; background: var(--bg2); margin: 0.6em 0; font-size: 0.9em; }
+  .card { border: 1px solid var(--line); padding: 0.5em 0.8em; margin: 0.6em 0; }
+  .drop { border: 2px dashed var(--line); padding: 1em; text-align: center; color: var(--dim); }
+  .drop.over { border-color: var(--ok); }
+  pre { background: var(--bg2); padding: 0.6em; overflow-x: auto; white-space: pre-wrap; word-break: break-all; margin: 0.3em 0; }
+  .hidden { display: none; }
+  .log div { margin: 0.1em 0; }
+  .row { display: flex; flex-wrap: wrap; gap: 0.6em; align-items: center; }
+</style>
+</head>
+<body>
+<header>
+<h1>sol-pqtlsn escrow</h1>
+<p class="notice">Two people stake on a value a public web API returns at a time they agree on: a download count, a server's clock, a price. When the time comes, one of them has the value notarized by a seat (a pqtlsn session the chain checks), the reading is submitted, and the escrow pays whoever the value favours. Neither side can fake the answer alone: the prover cannot forge a response a seat helped open, and a party's own seat never counts for that party. <a href="../">sol-pqtlsn</a> · <a href="../explorer/">explorer</a> · <a href="../watchtower/">watchtower</a> · <a href="https://github.com/emberian/pqtlsn/blob/main/docs/ESCROW.md">how it works</a></p>
+<p class="warnbox" id="cluster-notice"></p>
+<div class="bar">
+  <select id="wallet-list"></select><button id="connect" disabled>Connect wallet</button><span id="wallet" class="dim">no wallet connected</span>
+  <label>RPC endpoint<input id="rpc" spellcheck="false" autocomplete="off"></label>
+</div>
+<div class="status" id="status"></div>
+</header>
+<main>
+<section id="view"></section>
+<section id="steps">
+<h2>1. Each of you: your own seat</h2>
+<p class="notice">A bet names one seat of each party (a party's own seat counts only against that party) and one or more neutral seats. Your own seat can be one you run (the <a href="../">seat page</a> in a tab you keep open, or <code>pqtlsn notary-daemon</code>): then it can testify if your opponent's own reading goes against them. Or make a placeholder here: a seat account whose key nobody holds, so it never testifies, and the neutral seats decide. Send your opponent your wallet address and your seat's address.</p>
+<div class="row"><button id="make-seat">Make a placeholder own seat</button><span id="my-seat" class="addr"></span></div>
+<h2>2. One of you: propose the bet</h2>
+<div class="form">
+  <label>Question<select id="preset">
+    <option value="crate">crates.io: how many times a crate version was downloaded</option>
+    <option value="kraken">Kraken: the server's clock (unix seconds)</option>
+    <option value="custom">another public JSON value</option>
+  </select></label>
+  <label>Crate<input id="crate" value="serde" spellcheck="false"></label>
+  <label>Version<input id="version" value="1.0.219" spellcheck="false"></label>
+  <label>URL (https, public, no secret in it)<input id="url" spellcheck="false" autocomplete="off"></label>
+  <label>JSON pointer to the value<input id="pointer" spellcheck="false" autocomplete="off"></label>
+  <label>Its type<select id="type"><option>number</option><option>string</option><option>bool</option></select></label>
+  <label>You win if the value is<select id="rule"><option value="ge">≥</option><option value="gt">&gt;</option><option value="le">≤</option><option value="lt">&lt;</option><option value="eq">exactly</option></select></label>
+  <label>…this strike<input id="strike" spellcheck="false"></label>
+  <label>Read no earlier than (your local time)<input id="not-before" type="datetime-local"></label>
+  <label>Server keys (SHA-256 of SPKI, hex, comma-separated)<input id="keys" spellcheck="false" autocomplete="off"></label>
+  <label><span><input id="name-only" type="checkbox"> any key the server's WebPKI certificate names (no pinned key)</span></label>
+  <label>Your opponent's wallet<input id="party-b" spellcheck="false" autocomplete="off"></label>
+  <label>Your own seat<input id="seat-a" spellcheck="false" autocomplete="off"></label>
+  <label>Your opponent's own seat<input id="seat-b" spellcheck="false" autocomplete="off"></label>
+  <label>Neutral seats (comma-separated)<input id="neutral" spellcheck="false" autocomplete="off"></label>
+  <label>Neutral seats a side needs (q)<input id="q" value="1" inputmode="numeric"></label>
+  <label>Your stake (DREGG)<input id="stake-a" value="0"></label>
+  <label>Their stake (DREGG)<input id="stake-b" value="0"></label>
+  <label>They must accept within (slots; 9,000 ≈ 1 hour)<input id="accept-slots" value="9000" inputmode="numeric"></label>
+</div>
+<div id="question-info" class="notice"></div>
+<div class="bar"><button id="propose" class="go" disabled>Propose</button></div>
+<div id="propose-log" class="log"></div>
+</section>
+</main>
+<script type="application/json" id="manifest">@MANIFEST@</script>
+<script type="importmap">@IMPORTMAP@</script>
+<script type="module" src="escrow.js" integrity="@ENTRY_SRI@" crossorigin="anonymous"></script>
+</body>
+</html>

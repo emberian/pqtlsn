@@ -98,26 +98,29 @@ client with the same `SOL_PQTLSN_DREGG_MINT` in its environment.
 
 `--features attest-test-root` builds a program that pins the test PKI's root (`pqtlsn_attest::TEST_ROOT_KEY`) in place
 of Intel's. Its private key is in this repository, so a seat it accepts **proves the plumbing, not a TEE**. Such a
-build is held apart three ways, each checked by the compiler or the program, not by this page:
+build is held apart two ways, each checked by the compiler or the program, not by this page:
 
-- it must name, at build time, the one program id it serves attested seats at (`PQTLSN_TEST_ROOT_PROGRAM`, base58);
-  deployed under any other id it refuses every attested-seat instruction (`Custom(30)`), so a test-root `.so`
-  uploaded to a production id accepts nothing;
-- it must pin a test mint (`SOL_PQTLSN_DREGG_MINT`): a build with mainnet's mint and the test root does not compile;
-- its id may not be the devnet default program's (`6XuB9BsdVnwpGC8d8RdfE9yJ5n3ersiJExCHZDhQd55u`): that does not
-  compile either.
+- it serves attested-seat instructions at one program id only, `pqtlsn_sol_wire::cluster::TEST_ROOT_PROGRAM`
+  (`2R28yRKkPJYvzmhcDJ9QNURxy2Z4RMsMEpuZ4fRku7pL`, the base58 of `SHA-256("pqtlsn/test-root-program/v1")`). Nobody
+  holds a private key for that address and a program is first deployed with its own account's signature, so the build
+  can be deployed on no cluster: LiteSVM loads it, and a local validator does with
+  `solana-test-validator --bpf-program 2R28yRKkPJYvzmhcDJ9QNURxy2Z4RMsMEpuZ4fRku7pL <file.so>`. Under any other id
+  (a production one) it refuses every attested-seat instruction (`Custom(30)`). A build that names another id in
+  `PQTLSN_TEST_ROOT_PROGRAM` (how the id used to be chosen) does not compile;
+- it must pin a test mint (`SOL_PQTLSN_DREGG_MINT`): a build with mainnet's mint, or with no mint named, and the test
+  root does not compile.
 
 Every attestation record holds the SHA-256 of the root that verified it (`attestation::ROOT`), and a consumer passes
 the root it accepts to `pqtlsn_sol_wire::attest::attested_seat` (`INTEL_ROOT` for real TDX), so a test-root record
 is never read as Intel's, whichever program wrote it.
 
 ```sh
-PQTLSN_TEST_ROOT_PROGRAM=<the test program's id> SOL_PQTLSN_DREGG_MINT=<test mint> \
+env -u PQTLSN_TEST_ROOT_PROGRAM SOL_PQTLSN_DREGG_MINT=<test mint> \
   cargo-build-sbf --manifest-path program/Cargo.toml --sbf-out-dir /tmp/attest-test --features attest-test-root -- --ignore-rust-version
 ```
 
 The LiteSVM tests load it from `SOL_PQTLSN_ATTEST_SO` (default `target/deploy/pqtlsn_sol_program_attest_test.so`) at
-the id in `PQTLSN_TEST_ROOT_PROGRAM`, which they read at run time too. Before deploying a production build, check
+that id. Before deploying a production build, check
 that the `.so` holds Intel's root and not the test one:
 
 ```sh
@@ -142,7 +145,7 @@ a byte; a local `solana-test-validator` charges 5,080):
   refunded to whoever paid them (`CreateRequest`'s payer, recorded in the request) by `CloseRequest`
   after settlement, which the requester may post at once (`pqtlsn-sol close-request`; the example
   consumer's `Close`) and anyone after `CLOSE_GRACE` (216,000 slots);
-- a seat (289 B; 1,073,775 lamports on mainnet): refunded to its owner by `CloseSeat`, less a 40-byte tombstone's
+- a seat (321 B; 1,156,175 lamports on mainnet, at the same 2,575 lamports a byte): refunded to its owner by `CloseSeat`, less a 40-byte tombstone's
   rent (432,600 lamports; magic and owner, `seat::CLOSED_LEN`) kept at the seat's address
   for good, so that the address never names another seat; seat fees are paid at settlement straight to a
   token account of the owner, so a seat holds no vault;
@@ -155,8 +158,9 @@ a byte; a local `solana-test-validator` charges 5,080):
   fronted by the prover at `Commit`, returned to it by `CloseBuffer` (anyone, after settlement).
 
 Then each seat's owner, from its own key:
-- `CreateSeat` with the seat's Jorts Everyday80 public key and expiry (`pqtlsn-sol create-seat`; a seat
-  holds no stake). The owner signs: nobody can make a seat in someone else's name.
+- `CreateSeat` with the seat's Jorts Everyday80 public key, its expiry and the hash of its ML-DSA-87 link key
+  (`pqtlsn-sol create-seat --pk ... --link-key ...`; a seat holds no stake). A prover runs a session only with
+  the link key the seat account names. The owner signs: nobody can make a seat in someone else's name.
 
 There is nothing else to configure: no admin, no configuration account and no server registry. Each
 request names its server (name and key; the program computes the pin), its fees as absolute amounts,
@@ -211,7 +215,14 @@ earlier build funded. Each build keeps this:
   Its own target directory for the export: a second tree built in the shared target can come out "Fresh" with the
   first tree's binary. Before a real upgrade, run them with `SOL_PQTLSN_PREV_SO` set to the `.so` the cluster runs
   (`solana program dump`).
-- **Seats** (`PQSLSEA1`) hold rent and no tokens, and their layout has not changed since v9 but for the tombstone:
+- **Seats** are `PQSLSEA2` (321 bytes) since the seat account names the seat's link key (`seat::LINK_KEY`,
+  DESIGN.md §2). A `PQSLSEA1` seat (289 bytes) names none and is retired by an upgrade to this layout: no request
+  is created, committed or released under it and it cannot be attested or rotated; `CloseSeat` returns its rent to
+  its owner, and `Settle` still reads its owner for a release it made before the upgrade. A request naming one
+  that is not yet released at the upgrade expires with every amount back. Each seat's owner creates its seat
+  again (`create-seat --link-key`), at a new address: whoever pinned the old address (a consumer, a feed's seat
+  list, an escrow) pins the new one.
+- **Seats before that** (`PQSLSEA1`) hold rent and no tokens, and their layout had not changed since v9 but for the tombstone:
   v9 and v10's `CloseSeat` left 8 bytes naming nobody, v11's 40 bytes naming the owner (`seat::owner`). An 8-byte
   tombstone is never named by an unsettled request (those builds closed a seat only when no unsettled request named
   it), so `Settle` never needs its owner. A future seat layout change keeps `CloseSeat` and `seat::owner` reading the
@@ -370,7 +381,7 @@ untried.
 | ProgramData (the 364,232-byte `.so` + 45) | 364,277 | 0.938342875 | the deploy's fee payer; back if the program is closed |
 | deploy (and upgrade) write buffer | 364,269 | 0.938322275 | the fee payer, during the deploy only |
 | program account | 36 | 0.000422300 | the fee payer, for good |
-| seat | 289 | 0.001073775 | its owner; back at `CloseSeat`, less the 40-byte tombstone kept at its address (0.000432600) |
+| seat | 321 | 0.001156175 | its owner; back at `CloseSeat`, less the 40-byte tombstone kept at its address (0.000432600) |
 | seat attestation record | 309 | 0.001125275 | the seat's owner |
 | PCK CA record (one: the Platform or Processor CA) | 110 | 0.000612850 | whoever posts the collateral first |
 | CRL record (Intel's root CA, the PCK CA) | 3,842 each | 0.010222750 each | the same |

@@ -69,8 +69,10 @@ struct Slice {
     len: u64,
 }
 
-/// The most parts one hash or log syscall here takes (the descriptors live on the stack).
-pub const MAX_PARTS: usize = 8;
+/// The most parts one hash or log syscall here takes (the descriptors live on the stack). The
+/// longest caller is an attested seat's measurement (`pqtlsn_attest::binding::measurement`): its
+/// domain and nine fields of the TD report.
+pub const MAX_PARTS: usize = 12;
 
 /// The syscall's slice descriptors for `parts`, and their count. More than [`MAX_PARTS`] parts abort
 /// the transaction: hashing or logging only a prefix would give a value of other bytes than the

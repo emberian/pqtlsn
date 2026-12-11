@@ -195,7 +195,7 @@ async function viewOverview(out, show, alive, only = null, at = 0) {
   show();
   const rm = requestMagics();
   const reqAddrs = all.filter((a) => rm.has(a.magic)).map((a) => a.address).sort();
-  const seatAddrs = all.filter((a) => a.magic === M.seat).map((a) => a.address).sort();
+  const seatAddrs = all.filter((a) => a.magic === M.seat || a.magic === M.seat_retired).map((a) => a.address).sort();
   if (only !== "seats") {
   status("reading requests");
   const ra = only === "requests" ? at : 0;
@@ -585,6 +585,8 @@ async function viewSeat(out, addr, show, alive, before = null) {
       out.append(kv([
         ["owner (paid its fees)", plainKey(s.OWNER)], ["Jorts key", h("span", { class: "hash" }, hex(s.PK_SEED), " ", hex(s.PK_ROOT))], ["epoch (rotations)", s.EPOCH],
         ["expiry", expiryWords(s.EXPIRY)], ["signatures made", `${popcount(s.LEAVES)} of ${L.L.limits["jorts::LEAVES"]} one-time leaves`], ["genesis", plainKey(s.GENESIS)],
+        ["link key", s.LINK_KEY ? [h("span", { class: "hash" }, hex(s.LINK_KEY)), h("span", { class: "dim" }, " (Keccak-256 of its ML-DSA-87 key: a prover talks to this seat only if the key in its hello hashes to this)")]
+          : h("span", { class: "warn" }, `none: a seat of the layout before the link key (${k.magic}); the program still closes and pays it, but serves no new request with it`)],
         ["attestation", h("span", { class: "dim" }, "none in this layout")],
       ]));
     } else if (k.kind === "seat_closed") {

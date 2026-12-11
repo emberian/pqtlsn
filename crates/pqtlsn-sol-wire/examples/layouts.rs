@@ -288,7 +288,7 @@ fn accounts(out: &mut String) {
         "## Accounts\n\nThe seat and the request are PDAs of the program and open with an 8-byte magic whose last character is the \
          layout's version: a reader compares all eight bytes and refuses anything else. Integers are little-endian.\n\n\
          | account | magic | seeds |\n|---|---|---|\n\
-         | seat | `{}` (closed: `{}` and the owner, {} bytes, for good) | `[\"{}\", seat::digest(owner, genesis, pk_seed, pk_root, expiry)]` |\n\
+         | seat | `{}` (closed: `{}` and the owner, {} bytes, for good) | `[\"{}\", seat::digest(owner, genesis, pk_seed, pk_root, expiry, link_key)]` |\n\
          | request | `{}` | `[\"{}\", requester, nonce (u64)]` |\n\
          | request escrow (Token-2022 account) | — | `[\"{}\", request]` |\n\
          | Jorts key record: the magic alone, made when a seat is created with the key or rotates to it, never closed; a key with one is refused | `{}` | `[\"{}\", pk_seed, pk_root]` |\n\
@@ -308,8 +308,11 @@ fn accounts(out: &mut String) {
     fixed(
         out,
         "Seat",
-        "`pqtlsn_sol_wire::account::seat`: who created it and is paid its fees, its Jorts Everyday80 key, and which \
-         leaves of that key signed on-chain.",
+        "`pqtlsn_sol_wire::account::seat`: who created it and is paid its fees, its Jorts Everyday80 key, which \
+         leaves of that key signed on-chain, and the Keccak-256 of its ML-DSA-87 link key (the one key a prover of a \
+         request naming the seat runs its session with; fixed at `CreateSeat`). A seat of the layout before the link \
+         key (`PQSLSEA1`, 289 bytes) is retired: only its owner's `CloseSeat` and a settlement's read of its owner \
+         take it.",
         vec![
             f("MAGIC", 0, 8, "8"),
             f("OWNER", st::OWNER, 32, "32"),
@@ -322,6 +325,7 @@ fn accounts(out: &mut String) {
             f("EXPIRY", st::EXPIRY, 8, "u64 (slot)"),
             f("LEAVES", st::LEAVES, jorts::LEAVES / 8, "bitmap"),
             f("BUMP", st::BUMP, 1, "u8"),
+            f("LINK_KEY", st::LINK_KEY, 32, "32 (Keccak-256)"),
         ],
         st::LEN,
     );
@@ -678,8 +682,9 @@ fn json_extra() {
     json_member(
         "magic",
         format!(
-            "{{\"seat\":{},\"seat_closed\":{},\"request\":{},\"key\":{}}}",
+            "{{\"seat\":{},\"seat_retired\":{},\"seat_closed\":{},\"request\":{},\"key\":{}}}",
             s8(&st::MAGIC),
+            s8(&st::RETIRED_MAGIC),
             s8(&st::CLOSED_MAGIC),
             s8(&rq::MAGIC),
             s8(&pqtlsn_sol_wire::account::key::MAGIC)
@@ -696,6 +701,7 @@ fn json_extra() {
         "seat_consts",
         json_ints(&[
             ("LEN", st::LEN),
+            ("RETIRED_LEN", st::RETIRED_LEN),
             ("CLOSED_LEN", st::CLOSED_LEN),
             ("CLOSED_OWNER", st::CLOSED_OWNER),
             ("KEY_LEN", pqtlsn_sol_wire::account::key::LEN),

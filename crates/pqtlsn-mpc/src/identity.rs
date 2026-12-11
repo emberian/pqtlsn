@@ -247,6 +247,12 @@ impl JortsSeat {
         self.state.lock().map_or(0, |s| jorts::LEAVES as u32 - s.next_leaf.min(jorts::LEAVES as u32))
     }
 
+    /// Releases this key can still sign: its leaves but the last, which no release takes.
+    #[must_use]
+    pub fn releases_left(&self) -> u32 {
+        self.remaining().saturating_sub(1)
+    }
+
     /// Sign `rel` with the next leaf, journaled first; the journaled signature again for the same
     /// release; refused for any other release for the same request account and statement digest
     /// (another response commitment, record count or masked secret), and when every leaf but the last,

@@ -50,6 +50,15 @@ pub const DEVNET: Cluster = Cluster {
     upgrade_authority: Some("4zrxtw5c4oPLpuTQbLYjRCXFUudvFCNNjzR9LqVQvEwP"),
 };
 
+/// The one program id at which a program built with `attest-test-root` (the test PKI's root in
+/// place of Intel's, whose private key is in this repository) serves attested-seat instructions:
+/// the base58 of `SHA-256("pqtlsn/test-root-program/v1")`. Nobody holds a private key for it, and
+/// a program is first deployed with its own account's signature, so such a build cannot be
+/// deployed on any cluster: only LiteSVM and a local validator started with
+/// `--bpf-program <this id> <file>` can load it. The build fails if it names another id
+/// (`sol/program/src/attest.rs`; review A4).
+pub const TEST_ROOT_PROGRAM: &str = "2R28yRKkPJYvzmhcDJ9QNURxy2Z4RMsMEpuZ4fRku7pL";
+
 /// Every named cluster.
 pub const CLUSTERS: [Cluster; 2] = [MAINNET, DEVNET];
 
@@ -72,6 +81,28 @@ forever. Use it at your own risk. Pass --mainnet-public-and-upgradeable to proce
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The test-root program id is the hash of its label (so nobody chose a key for it), and is
+    /// no named cluster's program.
+    #[test]
+    fn test_root_program_is_the_hash_of_its_label() {
+        const ALPHABET: &[u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+        let mut n = pqtlsn_crypto::sha2::sha256(b"pqtlsn/test-root-program/v1");
+        let (mut out, mut len) = ([0u8; 44], 0);
+        while n.iter().any(|&b| b != 0) {
+            let mut rem = 0u32;
+            for b in &mut n {
+                let v = (rem << 8) | u32::from(*b);
+                *b = (v / 58) as u8;
+                rem = v % 58;
+            }
+            out[len] = ALPHABET[rem as usize];
+            len += 1;
+        }
+        out[..len].reverse();
+        assert_eq!(core::str::from_utf8(&out[..len]).unwrap(), TEST_ROOT_PROGRAM, "no leading zero byte in this hash");
+        assert!(CLUSTERS.iter().all(|c| c.program != Some(TEST_ROOT_PROGRAM)));
+    }
 
     #[test]
     fn mainnet_is_the_pinned_mint_and_builders_and_has_no_program_yet() {

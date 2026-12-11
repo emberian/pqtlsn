@@ -126,13 +126,6 @@ fn rs(a: Address) -> AccountMeta {
     AccountMeta::new_readonly(a, true)
 }
 
-/// What `CreateSeat` carries after the tag ([`seat::CREATE_LEN`] bytes): the genesis, the first
-/// key and its expiry.
-#[must_use]
-pub fn seat_created(genesis: &[u8; 32], pk: &[u8; 40], expiry: u64) -> Vec<u8> {
-    [&genesis[..], pk, &expiry.to_le_bytes()].concat()
-}
-
 /// The program's PDAs.
 #[derive(Clone, Copy, Debug)]
 pub struct Pdas {
@@ -140,9 +133,10 @@ pub struct Pdas {
 }
 
 impl Pdas {
-    /// The seat `create_seat` with these arguments makes: its address is the digest of them.
-    pub fn seat(&self, owner: &Address, genesis: &[u8; 32], pk: &[u8; 40], expiry: u64) -> Address {
-        let digest = seat::digest(&Keccak256, owner.as_array(), &seat_created(genesis, pk, expiry)).expect("CREATE_LEN bytes");
+    /// The seat `create_seat` with these arguments makes: its address is the digest of them
+    /// ([`seat::created`]).
+    pub fn seat(&self, owner: &Address, genesis: &[u8; 32], pk: &[u8; 40], expiry: u64, link_key: &[u8; 32]) -> Address {
+        let digest = seat::digest(&Keccak256, owner.as_array(), &seat::created(genesis, pk, expiry, link_key)).expect("CREATE_LEN bytes");
         Address::find_program_address(&[SEAT_SEED, &digest], &self.program).0
     }
     /// The record of the Jorts key `pk` (`pk_seed || pk_root`), made by the seat creation or
@@ -209,11 +203,14 @@ impl Ix {
     }
 
     /// The owner creates its seat with its first Jorts key `pk` (`pk_seed || pk_root`), which
-    /// may attest until `expiry`. The seat is at [`Pdas::seat`] of the same arguments.
-    pub fn create_seat(&self, owner: Address, genesis: &[u8; 32], pk: &[u8; 40], expiry: u64) -> Instruction {
-        let seat = self.pdas.seat(&owner, genesis, pk, expiry);
+    /// may attest until `expiry`, and names its ML-DSA-87 link key by `link_key`, the key's
+    /// Keccak-256 ([`seat::link_key_hash`]): the one key a prover of a request naming this seat
+    /// runs its session with, for the seat's life. The seat is at [`Pdas::seat`] of the same
+    /// arguments.
+    pub fn create_seat(&self, owner: Address, genesis: &[u8; 32], pk: &[u8; 40], expiry: u64, link_key: &[u8; 32]) -> Instruction {
+        let seat = self.pdas.seat(&owner, genesis, pk, expiry, link_key);
         let mut d = vec![ix::CREATE_SEAT];
-        d.extend(seat_created(genesis, pk, expiry));
+        d.extend(seat::created(genesis, pk, expiry, link_key));
         self.ix(vec![ws(owner), w(seat), w(self.pdas.key(pk)), r(SYSTEM)], d)
     }
 

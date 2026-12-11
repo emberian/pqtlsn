@@ -7,14 +7,18 @@
 //!
 //! | what | URL | issuer chain header |
 //! |---|---|---|
-//! | TDX TCB info | `{PCS}/tdx/certification/v4/tcb?fmspc=…` | `TCB-Info-Issuer-Chain` |
-//! | TD QE identity | `{PCS}/tdx/certification/v4/qe/identity` | `SGX-Enclave-Identity-Issuer-Chain` |
+//! | TDX TCB info | `{PCS}/tdx/certification/v4/tcb?fmspc=…&update=early|standard` | `TCB-Info-Issuer-Chain` |
+//! | TD QE identity | `{PCS}/tdx/certification/v4/qe/identity?update=early|standard` | `SGX-Enclave-Identity-Issuer-Chain` |
 //! | PCK CRL | `{PCS}/sgx/certification/v4/pckcrl?ca=platform|processor&encoding=der` | `SGX-PCK-CRL-Issuer-Chain` |
 //! | root CA CRL | [`ROOT_CRL_URL`] | — |
 //!
 //! Intel signs the `tcbInfo` and `enclaveIdentity` values **as served**: [`cut_member`] cuts the
-//! value out of the response text, byte for byte, and nothing here ever re-serializes it. The
-//! result is `pqtlsn_attest::host::CollateralV3` (writable as `dcap-qvl`'s JSON with its
+//! value out of the response text, byte for byte, and nothing here ever re-serializes it.
+//!
+//! Intel serves two TCB evaluation sets; which one is asked for is [`TcbSet`], `early` unless the
+//! caller says otherwise.
+//!
+//! The result is `pqtlsn_attest::host::CollateralV3` (writable as `dcap-qvl`'s JSON with its
 //! `to_json`), and [`fetch`] runs `pqtlsn_attest::host::hold` on it, every check the program makes
 //! when the items are posted, before returning it.
 
@@ -52,6 +56,67 @@ impl CaType {
             _ => Err(format!("{s}: a PCK CA is platform or processor")),
         }
     }
+}
+
+/// Which of Intel's two TCB evaluation data sets to ask the PCS for (its `update` parameter on
+/// the TDX TCB info and TD QE identity URLs). With no parameter the PCS serves `standard`.
+///
+/// * `early` is the set of Intel's newest TCB recovery, published when the recovery is.
+/// * `standard` is the set of the recovery of about twelve months earlier: it calls a platform
+///   that is a year behind on microcode `UpToDate`.
+///
+/// The default is [`TcbSet::Early`]. The program keeps whichever posted document has the higher
+/// `tcbEvaluationDataNumber`, and anyone may post, so the chain converges on `early` as soon as
+/// one person posts it; a keeper that posted `standard` would only delay that, and until then
+/// seats would be appraised against a year-old bar.
+///
+/// What `early` costs: a platform its cloud has not yet patched to Intel's newest recovery is
+/// `OutOfDate` under it, so its registration is refused until the cloud patches it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TcbSet {
+    #[default]
+    Early,
+    Standard,
+}
+
+impl TcbSet {
+    /// The PCS `update` parameter.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Early => "early",
+            Self::Standard => "standard",
+        }
+    }
+
+    pub fn parse(s: &str) -> Res<Self> {
+        match s {
+            "early" => Ok(Self::Early),
+            "standard" => Ok(Self::Standard),
+            _ => Err(format!("{s}: a TCB evaluation set is early or standard")),
+        }
+    }
+}
+
+/// The URLs of the TDX TCB info of `fmspc` and of the TD QE identity, for the evaluation set `set`.
+#[must_use]
+pub fn tcb_urls(fmspc: &[u8; 6], set: TcbSet) -> (String, String) {
+    (
+        format!("{PCS}/tdx/certification/v4/tcb?fmspc={}&update={}", hex(fmspc), set.name()),
+        format!("{PCS}/tdx/certification/v4/qe/identity?update={}", set.name()),
+    )
+}
+
+/// The `tcbEvaluationDataNumber` of collateral `c`: the smaller of its TCB info's and its QE
+/// identity's, which is the number a registration against it records.
+pub fn tcb_eval(c: &CollateralV3) -> Res<u32> {
+    use pqtlsn_attest::collateral as col;
+    let mut t = Box::new([0u8; col::tcb_info::LEN]);
+    col::parse_tcb_info(c.tcb_info.as_bytes(), &mut t).map_err(|e| format!("TCB info: {e:?}"))?;
+    let mut q = Box::new([0u8; col::qe_identity::LEN]);
+    col::parse_qe_identity(c.qe_identity.as_bytes(), &mut q).map_err(|e| format!("QE identity: {e:?}"))?;
+    let (t, q) = (col::TcbInfo::new(&t[..]).map_err(|e| format!("{e:?}"))?, col::QeIdentity::new(&q[..]).map_err(|e| format!("{e:?}"))?);
+    Ok(t.eval().min(q.eval()))
 }
 
 /// The platform a full quote's PCK certificate names: its FMSPC (from the SGX extension) and the
@@ -288,30 +353,33 @@ fn get(url: &str, chain_header: Option<&str>) -> Res<Served> {
 
 use std::io::Read as _;
 
-/// The four PCS responses for platform `(fmspc, ca)`, live.
-pub fn fetch_responses(fmspc: &[u8; 6], ca: CaType) -> Res<Responses> {
+/// The four PCS responses for platform `(fmspc, ca)`, live, its TCB info and QE identity of the
+/// evaluation set `set`.
+pub fn fetch_responses(fmspc: &[u8; 6], ca: CaType, set: TcbSet) -> Res<Responses> {
+    let (tcb_url, qe_url) = tcb_urls(fmspc, set);
     Ok(Responses {
-        tcb_info: get(&format!("{PCS}/tdx/certification/v4/tcb?fmspc={}", hex(fmspc)), Some("TCB-Info-Issuer-Chain"))?,
-        qe_identity: get(&format!("{PCS}/tdx/certification/v4/qe/identity"), Some("SGX-Enclave-Identity-Issuer-Chain"))?,
+        tcb_info: get(&tcb_url, Some("TCB-Info-Issuer-Chain"))?,
+        qe_identity: get(&qe_url, Some("SGX-Enclave-Identity-Issuer-Chain"))?,
         pck_crl: get(&format!("{PCS}/sgx/certification/v4/pckcrl?ca={}&encoding=der", ca.name()), Some("SGX-PCK-CRL-Issuer-Chain"))?,
         root_crl: get(ROOT_CRL_URL, None)?.body,
     })
 }
 
-/// Fetch platform `(fmspc, ca)`'s collateral and [`hold`] it at `now` (Unix seconds) under the
-/// Intel root: what is returned passed every check the program makes when it is posted.
-pub fn fetch(fmspc: &[u8; 6], ca: CaType, now: i64) -> Res<CollateralV3> {
-    let c = assemble(&fetch_responses(fmspc, ca)?)?;
+/// Fetch platform `(fmspc, ca)`'s collateral of the evaluation set `set` and [`hold`] it at `now`
+/// (Unix seconds) under the Intel root: what is returned passed every check the program makes
+/// when it is posted.
+pub fn fetch(fmspc: &[u8; 6], ca: CaType, set: TcbSet, now: i64) -> Res<CollateralV3> {
+    let c = assemble(&fetch_responses(fmspc, ca, set)?)?;
     hold(&c, fmspc, ca, now, &pqtlsn_attest::INTEL_SGX_ROOT_CA_KEY)?;
     Ok(c)
 }
 
 /// [`fetch`] for the platform of a full quote, whose PCK CA must also be the one the fetched CRL
 /// names.
-pub fn fetch_for_quote(quote: &[u8], now: i64) -> Res<CollateralV3> {
+pub fn fetch_for_quote(quote: &[u8], set: TcbSet, now: i64) -> Res<CollateralV3> {
     let root = pqtlsn_attest::INTEL_SGX_ROOT_CA_KEY;
     let (fmspc, ca) = platform(quote, &root)?;
-    let c = fetch(&fmspc, ca, now)?;
+    let c = fetch(&fmspc, ca, set, now)?;
     let q = Quote::parse(quote).map_err(|e| format!("quote: {e:?}"))?;
     let (_, quote_ca) = host::pck_chain(&q, &root).map_err(|e| format!("{e:?}"))?;
     if pck_ca(&c)? != quote_ca {

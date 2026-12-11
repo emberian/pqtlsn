@@ -32,6 +32,7 @@ visitor on to `sol/explorer/` (`seat/moved.html`, `seat/moved.js`), and the seat
 | `pqtlsn_seat.wasm` | the seat (`seat/wasm`: the notary of `pqtlsn-mpc`) | `page.js`, against the manifest; its hash is shown on the page |
 | `rtc-direct.js` | WebRTC Direct to a prover from its 54- or 66-byte registration (address, certificate hash, ticket) | `page.js`, against the manifest |
 | `chain.js`, `solana.js` | the chain-ordered session: seat account, RPC reads, transactions, wallet | `page.js`, against the manifest |
+| `sol/watchtower/index.html`, `sol/escrow/index.html` | the demo pages ([below](#the-demo-pages-the-watchtower-and-the-escrow)); each pins every module it loads (`sol/lib/`, the explorer's, `solana.js`) in an import map with `sha384` integrity, the import map itself by hash in its Content-Security-Policy, its entry script by `integrity`, and the layouts' SHA-256 in its manifest | you, as `sol/index.html`; the browser refuses a module whose hash differs |
 | `SHA256SUMS` | the SHA-256 of every file served but itself, paths relative to the site's root (`index.html`, `sol/…`) | |
 
 The seat page loads only paths relative to `sol/`; files are as named above under `sol/`.
@@ -42,6 +43,48 @@ Content-Security-Policy allows scripts only from the page's origin and those `bl
 inline script, no style but the page's own (by hash), and network connections only to the page's
 origin, `https:`/`wss:` and loopback (a validator or bridge on your own machine). So everything the
 tab runs is pinned by `sol/index.html`: check it, and you have checked the page.
+
+## The demo pages: the watchtower and the escrow
+
+Two more pages of sol-pqtlsn, built from `sol/apps/` into the same site (`seat/site.mjs`): the
+**watchtower** (`/sol/watchtower/`) reads and creates lockfile attestations (`docs/LOCKFILE_ATTESTATION.md`),
+and the **escrow** (`/sol/escrow/`) proposes, accepts, proves, submits and settles bets (`docs/ESCROW.md`).
+Their shared modules are `sol/lib/` (`sol/apps/lib/`); they import the explorer's modules (codec, crypto,
+the gentle RPC client, the layouts) and the seat page's `solana.js` (transactions, Wallet Standard).
+
+| file | what | checked by |
+|---|---|---|
+| `sol/watchtower/index.html`, `sol/escrow/index.html` | each page's root of trust: an import map pinning every module it loads by `sha384` integrity, its entry script's own integrity, the import map's hash in the Content-Security-Policy, and a manifest of the SHA-256 of the generated layouts | you (as `sol/index.html`) |
+| `sol/lib/*.js`, the explorer's and `solana.js` | the modules | the import map (the browser refuses a module whose hash differs) |
+| `sol/explorer/layouts.json`, `layouts-sol.json` | every offset the pages read or write (the wire crate's and the program crates' generators) | the page, against its manifest, before use |
+
+Every instruction the pages build is checked byte for byte against the Rust clients
+(`sol/apps/test/encode.test.mjs`, fixtures from `sol/client/examples/apps_fixtures.rs`). Reads go through
+the explorer's queue (one call in flight, cached, HTTP 429 waited out): a watchtower lookup of a 12-entry
+attestation makes at most 9 calls (`sol/apps/test/pages.test.mjs`, replaying recorded devnet RPC, enforces
+it). Signing is a Wallet Standard wallet's (`standard:connect`, `solana:signTransaction`, several
+transactions per prompt); the one local key is the attestation account's own, made with WebCrypto, used
+once, never stored.
+
+**On devnet** the pages use services this project runs (`sol/apps/lib/chain.js`, `SERVICES`, and
+`sol/DEVNET.md`): the bb2 seat, the pool prover daemon, the keeper (`keep-wanted` and `watch` for every
+attestation that accepts the bb2 seat, any bounty), and a drip of test DREGG (`sol/apps/drip.mjs`; the escrow page offers it once its address is
+in `SERVICES`). They run
+on one machine of the project's author, so on devnet a reading is exactly as trustworthy as that machine;
+the pages say so where it matters.
+
+**Measured, 2026-12-11**, headless Chromium against api.devnet.solana.com with an injected Wallet Standard
+wallet (`APPS_LIVE_WRITE=1 node --test sol/apps/test/pages.test.mjs`): the watchtower attested the devnet
+subject `9JNNrMfs…` from a 13-entry `Cargo.lock` (its 12 entries, already read by the bb2 seat, and
+`itoa 1.0.19`): attestation `H298nfecCzxtnAjqv57rya49Z2pYpqRoEB4eM6sBoADt`, six transactions (create, one
+post, three counting the 12 recorded readings, seal), bounty 0, 0.00479 SOL of rent; the devnet keeper
+read the 13th and it was COMPLETE 76 s after the page opened.
+
+**By hand, with a real wallet** (Phantom, Solflare, Backpack: any that speaks the Wallet Standard): set it
+to devnet; fund it from <https://faucet.solana.com>; on the watchtower, paste a `Cargo.lock`, name a
+program deployed on devnet, connect, create; your wallet asks once per eight transactions. On the escrow,
+each party makes an own seat, one proposes (the link it prints goes to the other), the other accepts, and
+after the time either asks the devnet prover; anyone settles after the window.
 
 ## Checking a page you loaded
 
@@ -104,6 +147,30 @@ Chromium as `?chain=1&signer=throwaway&engine=asymmetric&server=api.kraken.com`,
   request closed, the tab's seat closed
   ([CloseSeat](https://explorer.solana.com/tx/2UjhrdcDkASLxBUDDy9NfXBSM3bLrzP25feWQNr16XZjBZN68ZQq6kwHosFZMqmfGZURJPRVNNEXCHvZKGWDwtu3?cluster=devnet));
 - the receipt verified pinned to the tab's ML-DSA-87 key, the certificate chain valid under Mozilla's roots.
+
+## Where a page names an attested seat
+
+The public seat of the mainnet demo runs in an Intel TDX VM and is accepted by its measurement
+(`docs/RUNNING_AN_ATTESTED_SEAT.md`). A page that offers it, or a consumer that accepts it, says these
+beside the seat's address, in the page's own text and not behind a link:
+
+- **What was checked, and by whom.** The program checked Intel's signatures over the seat's quote, Intel's
+  revocation lists and TCB data as posted, that the TD is not a debug TD, and that the quote binds this
+  program, this cluster and the seat's keys. It recorded the measurement and did not judge it: the page (or
+  the consumer program it calls) accepts the measurements on a list, shown with the commit each was built
+  from (`seat/image/RELEASES.json`) and the command that rebuilds it (`seat/image/verify.sh`).
+- **What was not.** Where the machine is and who can touch it (physical access forges quotes: the list names
+  the cloud and machine type a measurement belongs to, and that still trusts the cloud); that the seat's one
+  RPC provider tells it the truth about the chain; Intel's own keys and judgement.
+- **Admission is classical.** It rests on Intel's ECDSA P-256 signatures, which are not post-quantum and which
+  the NSA has retired for its own systems. What the seat signs afterwards (ML-DSA-87, Jorts) is post-quantum.
+- **For this seat the TEE is the whole answer** to whether it leaks or withholds its share: nobody's name
+  stands behind it but Intel's, the cloud's and the image's.
+- **Its date.** The attestation's registration time and when it lapses (two days later), read from the chain
+  when the page loads; a lapsed or missing attestation is shown as such and the seat is not offered.
+- The program is upgradeable by its author.
+
+The words "trustless", "permissionless" and "verified on-chain" do not appear without the list above.
 
 ## Using it
 

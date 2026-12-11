@@ -146,6 +146,10 @@ pub(crate) struct ProveArgs {
     /// The seat's daemon at `host:port` (TCP; `pqtlsn notary-daemon`).
     #[arg(long, conflicts_with = "seat_direct")]
     seat_tcp: Option<String>,
+    /// Do not prepare the session with the seat's daemon while the request is created: connect
+    /// only once the request exists, as a seat that holds no prepared sessions is always used.
+    #[arg(long)]
+    cold: bool,
     /// The URL's host must resolve to public addresses only, and is reached at the addresses that
     /// check returned, never resolved again (`pqtlsn bridge` and `pqtlsn prover-daemon` pass it:
     /// a stranger chose the URL).
@@ -678,11 +682,58 @@ pub(crate) fn prove(a: &ProveArgs) -> Result<(), String> {
         s => s.clone(),
     };
 
-    // 1. The request.
-    let request = match &a.request {
-        Some(r) => r.clone(),
-        None => create_request(a, &client, &url)?,
+    // 1. The request; and, with a seat's daemon, the session prepared meanwhile: everything of
+    // it that needs no request (links, base OTs, preprocessing, the key share, the stages garbled
+    // ahead, and this request's first record's stage), for a seat that holds prepared sessions for
+    // this prover's key (its `limits.prepared`). It lives in this process and the seat's only. A
+    // seat that refuses is used cold, as before.
+    let ahead = match (&a.request, &seat_tcp, &a.seat) {
+        (None, Some(addr), Some(seat)) if !a.cold => {
+            let plan = || -> Result<_, String> {
+                let link = pqtlsn_mpc::chain::link_key_of_seat(&*view, &b58_32("--seat", seat)?).map_err(|e| format!("--seat {seat}: {e}"))?;
+                let roots: Vec<Vec<u8>> =
+                    a.roots.iter().map(|p| std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()))).collect::<Result<_, _>>()?;
+                let (group, suite) = choose_group(&url, a.group, SuiteChoice::Chacha20, &roots)?;
+                let (plain, private) = request_of(&url, &a.headers, &a.redact_header, read_data(a)?.as_deref(), false)?;
+                let mut cfg = Config::new(group, suite, Mode::TwoParty);
+                cfg.max_request_len = plain.len();
+                cfg.engine = a.engine.engine();
+                cfg.release = pqtlsn_mpc::quorum::ReleaseOrder::ChainOrdered;
+                let identity = match a.prover_key.as_deref() {
+                    Some(f) => pqtlsn_crypto::mldsa::SigningKey::from_seed(&super::read_seed(&f.to_string_lossy())?),
+                    None => pqtlsn_crypto::mldsa::SigningKey::generate(&mut pqtlsn_crypto::rng::Prg::from_os()),
+                };
+                Ok((addr.clone(), cfg, identity, pqtlsn_mpc::remote::SeatKey::OnChain(link), plain, private))
+            };
+            Some(plan()?)
+        }
+        _ => None,
     };
+    let host = url.host.clone();
+    let (request, prepared) = std::thread::scope(|s| {
+        let preparing = ahead.map(|(addr, cfg, identity, seat, plain, private)| {
+            let host = &host;
+            s.spawn(move || {
+                let started = std::time::Instant::now();
+                let p = super::prepare_with_seat(&addr, cfg, identity, seat, timeout + Duration::from_secs(120), Some((host, &plain, &private)))?;
+                eprintln!("pqtlsn prove: session prepared with the seat in {:.2} s, before the request", started.elapsed().as_secs_f64());
+                Ok::<_, String>(p)
+            })
+        });
+        let request = match &a.request {
+            Some(r) => Ok(r.clone()),
+            None => create_request(a, &client, &url),
+        };
+        let prepared = preparing.and_then(|h| match h.join() {
+            Ok(Ok(p)) => Some(p),
+            Ok(Err(why)) => {
+                eprintln!("pqtlsn prove: no session prepared ahead ({why}); connecting to the seat now");
+                None
+            }
+            Err(_) => None,
+        });
+        request.map(|r| (r, prepared))
+    })?;
     let request_key = b58_32("--request", &request)?;
     let is_fact = view.account(&request_key).map_err(|e| e.to_string())?.and_then(|d| d.get(rq::DISCLOSURE).copied()) == Some(rq::DISCLOSE_FACT);
     if is_fact && a.engine.engine() != Engine::Asymmetric {
@@ -741,6 +792,7 @@ pub(crate) fn prove(a: &ProveArgs) -> Result<(), String> {
         wait: timeout,
     });
     let remote = match (&seat_tcp, &direct, &relay) {
+        (Some(_), _, _) if prepared.is_some() => Remote::Prepared(prepared.as_ref().expect("guarded")),
         (Some(addr), _, _) => Remote::Pair(addr),
         (None, Some(d), _) => Remote::Direct(d),
         (None, None, Some(r)) => Remote::Relay(r),
@@ -768,6 +820,8 @@ pub(crate) fn prove(a: &ProveArgs) -> Result<(), String> {
             roots: a.roots.iter().map(|p| std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()))).collect::<Result<_, _>>()?,
             server_addrs: url.pin.clone(),
             prover_seed: a.prover_key.as_deref().map(|f| super::read_seed(&f.to_string_lossy())).transpose()?,
+            // The seat is the request's: its link key is read from its account (`notarize`).
+            notary_pin: None,
         },
         &receipt_path.to_string_lossy(),
         Some(&sol),

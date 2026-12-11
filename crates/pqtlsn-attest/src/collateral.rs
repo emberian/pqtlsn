@@ -6,6 +6,12 @@
 //!
 //! Each layout starts with a layout version byte. Integers are little-endian. Dates are Unix
 //! seconds as `i64`.
+//!
+//! The bytes Intel signed are the bytes parsed: a caller checks the signature over `doc` and
+//! hands the same `doc` to the parser, which refuses a field given twice, so no second reading of
+//! a document exists for a policy to be taken from (`dcap-qvl` GHSA-hm75-537v-xx2c). Every TCB
+//! level has exactly 16 SGX and 16 TDX components here, checked when it is parsed, so no
+//! comparison runs over fewer (GHSA-6q6c-vvf9-fj3w).
 
 use crate::json::{self, Seg, Value};
 use crate::x509::{self, Cert};
@@ -22,6 +28,117 @@ pub fn check_signed(doc: &[u8], signature: &[u8; 64], tcb_signing_key: &[u8; 64]
 
 fn status(s: &[u8]) -> Result<u8> {
     crate::status_from_name(s).ok_or(Error::Malformed("TCB status"))
+}
+
+/// A TDX module level's status: Intel's QVL takes only these three there.
+fn module_status(s: &[u8]) -> Result<u8> {
+    match status(s)? {
+        v @ (crate::STATUS_UP_TO_DATE | crate::STATUS_OUT_OF_DATE | crate::STATUS_REVOKED) => Ok(v),
+        _ => Err(Error::Malformed("TDX module TCB status")),
+    }
+}
+
+/// A QE identity level's status: Intel's QVL takes only these five there.
+fn qe_status(s: &[u8]) -> Result<u8> {
+    match status(s)? {
+        v @ (crate::STATUS_UP_TO_DATE
+        | crate::STATUS_OUT_OF_DATE
+        | crate::STATUS_CONFIGURATION_NEEDED
+        | crate::STATUS_REVOKED
+        | crate::STATUS_OUT_OF_DATE_CONFIGURATION_NEEDED) => Ok(v),
+        _ => Err(Error::Malformed("QE identity TCB status")),
+    }
+}
+
+/// An advisory Intel lists on a TCB level, as a number: `n` for `INTEL-SA-n` (`n` below
+/// 65,535), [`ADVISORY_OTHER`] for any other name.
+pub const ADVISORY_OTHER: u16 = u16::MAX;
+
+fn advisory(s: &[u8]) -> u16 {
+    match s {
+        [b'I', b'N', b'T', b'E', b'L', b'-', b'S', b'A', b'-', digits @ ..]
+            if (1..=5).contains(&digits.len()) && digits.iter().all(u8::is_ascii_digit) =>
+        {
+            let n = digits.iter().fold(0u32, |a, d| a * 10 + u32::from(d - b'0'));
+            u16::try_from(n).unwrap_or(ADVISORY_OTHER)
+        }
+        _ => ADVISORY_OTHER,
+    }
+}
+
+/// Take advisory `k` of a level into its stored list `list` (a count byte, then `cap` numbers):
+/// they must come in order (so a second `advisoryIDs` of one level is refused), and those past
+/// `cap` set [`ADVISORIES_OVERFLOW`] in the count byte.
+fn take_advisory(list: &mut [u8], seen: &mut u16, k: usize, v: Value<'_>) -> Result<()> {
+    if k != usize::from(*seen) || *seen == u16::MAX {
+        return Err(Error::Malformed("advisory IDs"));
+    }
+    *seen += 1;
+    let cap = (list.len() - 1) / 2;
+    if k < cap {
+        put(list, 1 + 2 * k, &advisory(text(v)?).to_le_bytes());
+        list[0] = k as u8 + 1;
+    } else {
+        text(v)?;
+        list[0] |= ADVISORIES_OVERFLOW;
+    }
+    Ok(())
+}
+
+/// Set in a stored advisory list's count byte when Intel listed more than the list holds.
+pub const ADVISORIES_OVERFLOW: u8 = 0x80;
+
+/// The advisories of one stored level.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Advisories<'a>(&'a [u8]);
+
+impl Advisories<'_> {
+    pub fn ids(&self) -> impl Iterator<Item = u16> + '_ {
+        self.0[1..1 + 2 * usize::from(self.0[0] & !ADVISORIES_OVERFLOW)].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]]))
+    }
+
+    /// Intel listed more than are held here.
+    #[must_use]
+    pub fn overflowed(&self) -> bool {
+        self.0[0] & ADVISORIES_OVERFLOW != 0
+    }
+}
+
+/// The advisories of the levels one quote matched (platform, TDX module, QE; launch and current),
+/// each once, in the order met.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct AdvisorySet {
+    pub ids: [u16; AdvisorySet::CAP],
+    pub n: u8,
+    /// More advisories apply than `ids` holds, or one of them is not an `INTEL-SA` number: a
+    /// consumer that refuses seats by advisory refuses this one.
+    pub incomplete: bool,
+}
+
+impl AdvisorySet {
+    pub const CAP: usize = 16;
+
+    pub fn add(&mut self, a: &Advisories<'_>) {
+        self.incomplete |= a.overflowed();
+        for id in a.ids() {
+            if id == ADVISORY_OTHER {
+                self.incomplete = true;
+            } else if !self.ids[..usize::from(self.n)].contains(&id) {
+                match self.ids.get_mut(usize::from(self.n)) {
+                    Some(slot) => {
+                        *slot = id;
+                        self.n += 1;
+                    }
+                    None => self.incomplete = true,
+                }
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn ids(&self) -> &[u16] {
+        &self.ids[..usize::from(self.n)]
+    }
 }
 
 fn num<T: TryFrom<u64>>(v: Value<'_>) -> Result<T> {
@@ -49,7 +166,7 @@ fn once(seen: &mut u64, bit: u32) -> Result<()> {
 
 /// The TCB info of one FMSPC, for TDX (`id` `"TDX"`, version 3).
 pub mod tcb_info {
-    pub const LAYOUT: u8 = 1;
+    pub const LAYOUT: u8 = 2;
     pub const FMSPC: usize = 1; // 6
     pub const EVAL: usize = 7; // u32
     pub const ISSUE: usize = 11; // i64
@@ -61,13 +178,19 @@ pub mod tcb_info {
     pub const N_LEVELS: usize = 91; // u8
     pub const N_MODULES: usize = 92; // u8
     pub const LEVELS: usize = 93;
-    /// A level: 16 SGX component SVNs, PCE SVN (u16), 16 TDX component SVNs, tcbDate, status.
-    pub const LEVEL_LEN: usize = 43;
+    /// A level: 16 SGX component SVNs, PCE SVN (u16), 16 TDX component SVNs, tcbDate, status,
+    /// its advisories (a count byte, then [`MAX_ADVISORIES`] numbers, `super::advisory`).
+    pub const LEVEL_LEN: usize = L_ADVISORIES + 1 + 2 * MAX_ADVISORIES;
     pub const L_SGX: usize = 0;
     pub const L_PCESVN: usize = 16;
     pub const L_TDX: usize = 18;
     pub const L_DATE: usize = 34;
     pub const L_STATUS: usize = 42;
+    pub const L_ADVISORIES: usize = 43;
+    /// Intel's UpToDate and SWHardeningNeeded levels list few advisories (none to five as of
+    /// 2026-12; its oldest OutOfDate level lists 23). A level listing more keeps the first
+    /// sixteen and a flag.
+    pub const MAX_ADVISORIES: usize = 16;
     pub const MAX_LEVELS: usize = 24;
     pub const MODULES: usize = LEVELS + MAX_LEVELS * LEVEL_LEN;
     /// A TDX module identity (`TDX_<version>`): version, MRSIGNERSEAM, attributes, mask, levels.
@@ -78,8 +201,11 @@ pub mod tcb_info {
     pub const M_ATTRIBUTES_MASK: usize = 57;
     pub const M_N_LEVELS: usize = 65;
     pub const M_LEVELS: usize = 66;
-    /// A module level: ISVSVN (u8), tcbDate, status.
-    pub const MODULE_LEVEL_LEN: usize = 10;
+    /// A module level: ISVSVN (u8), tcbDate, status, its advisories (count, then
+    /// [`MAX_MODULE_ADVISORIES`] numbers).
+    pub const MODULE_LEVEL_LEN: usize = ML_ADVISORIES + 1 + 2 * MAX_MODULE_ADVISORIES;
+    pub const ML_ADVISORIES: usize = 10;
+    pub const MAX_MODULE_ADVISORIES: usize = 8;
     pub const MAX_MODULE_LEVELS: usize = 6;
     pub const MAX_MODULES: usize = 6;
     pub const LEN: usize = MODULES + MAX_MODULES * MODULE_LEN;
@@ -87,7 +213,7 @@ pub mod tcb_info {
 
 /// The TD QE identity (`id` `"TD_QE"`, version 2 or 3).
 pub mod qe_identity {
-    pub const LAYOUT: u8 = 1;
+    pub const LAYOUT: u8 = 2;
     pub const EVAL: usize = 1; // u32
     pub const ISSUE: usize = 5; // i64
     pub const NEXT_UPDATE: usize = 13; // i64
@@ -99,8 +225,11 @@ pub mod qe_identity {
     pub const ISVPRODID: usize = 93; // u16
     pub const N_LEVELS: usize = 95; // u8
     pub const LEVELS: usize = 96;
-    /// A level: ISVSVN (u16), tcbDate, status.
-    pub const LEVEL_LEN: usize = 11;
+    /// A level: ISVSVN (u16), tcbDate, status, its advisories (count, then [`MAX_ADVISORIES`]
+    /// numbers).
+    pub const LEVEL_LEN: usize = L_ADVISORIES + 1 + 2 * MAX_ADVISORIES;
+    pub const L_ADVISORIES: usize = 11;
+    pub const MAX_ADVISORIES: usize = 8;
     pub const MAX_LEVELS: usize = 8;
     pub const LEN: usize = LEVELS + MAX_LEVELS * LEVEL_LEN;
 }
@@ -130,6 +259,9 @@ pub fn parse_tcb_info(doc: &[u8], out: &mut [u8; tcb_info::LEN]) -> Result<()> {
     let mut module_seen = [0u8; MAX_MODULES];
     let mut module_levels = [0usize; MAX_MODULES];
     let mut mlevel_seen = [[0u8; MAX_MODULE_LEVELS]; MAX_MODULES];
+    // Advisories taken so far, per level and per module level.
+    let mut level_adv = [0u16; MAX_LEVELS];
+    let mut mlevel_adv = [[0u16; MAX_MODULE_LEVELS]; MAX_MODULES];
     let bad = Error::Malformed("TCB info");
     json::walk(doc, |p, v| {
         match p.segs() {
@@ -227,7 +359,10 @@ pub fn parse_tcb_info(doc: &[u8], out: &mut [u8; tcb_info::LEN]) -> Result<()> {
                             }
                             [Seg::Key(b"tcbStatus")] => {
                                 once_u8(s, 2)?;
-                                out[at + 9] = status(text(v)?)?;
+                                out[at + 9] = module_status(text(v)?)?;
+                            }
+                            [Seg::Key(b"advisoryIDs"), Seg::Idx(k)] => {
+                                take_advisory(&mut out[at + ML_ADVISORIES..at + MODULE_LEVEL_LEN], &mut mlevel_adv[m][j], *k, v)?;
                             }
                             _ => {}
                         }
@@ -266,6 +401,9 @@ pub fn parse_tcb_info(doc: &[u8], out: &mut [u8; tcb_info::LEN]) -> Result<()> {
                     [Seg::Key(b"tcbStatus")] => {
                         once(s, 34)?;
                         out[at + L_STATUS] = status(text(v)?)?;
+                    }
+                    [Seg::Key(b"advisoryIDs"), Seg::Idx(k)] => {
+                        take_advisory(&mut out[at + L_ADVISORIES..at + LEVEL_LEN], &mut level_adv[i], *k, v)?;
                     }
                     _ => {}
                 }
@@ -310,6 +448,16 @@ pub fn parse_tcb_info(doc: &[u8], out: &mut [u8; tcb_info::LEN]) -> Result<()> {
     Ok(())
 }
 
+fn bounded(issue: i64, next_update: i64, eval: u32) -> Result<()> {
+    if next_update < issue || next_update - issue > crate::MAX_COLLATERAL_VALIDITY_S {
+        return Err(Error::Malformed("collateral validity longer than Intel issues"));
+    }
+    if eval > crate::MAX_TCB_EVAL {
+        return Err(Error::Malformed("TCB evaluation number beyond what Intel issues"));
+    }
+    Ok(())
+}
+
 fn once_u8(seen: &mut u8, bit: u32) -> Result<()> {
     if *seen & (1 << bit) != 0 {
         return Err(Error::Malformed("duplicate field"));
@@ -334,6 +482,7 @@ pub struct Level<'a> {
     pub tdx: &'a [u8],
     pub date: i64,
     pub status: u8,
+    pub advisories: Advisories<'a>,
 }
 
 /// A TDX module identity of a [`TcbInfo`].
@@ -347,9 +496,9 @@ pub struct Module<'a> {
 }
 
 impl Module<'_> {
-    /// The module's levels, highest first as Intel lists them: (ISVSVN, date, status).
-    pub fn levels(&self) -> impl Iterator<Item = (u8, i64, u8)> + '_ {
-        self.levels.chunks_exact(tcb_info::MODULE_LEVEL_LEN).map(|l| (l[0], i64_at(l, 1), l[9]))
+    /// The module's levels, highest first as Intel lists them: (ISVSVN, date, status, advisories).
+    pub fn levels(&self) -> impl Iterator<Item = (u8, i64, u8, Advisories<'_>)> + '_ {
+        self.levels.chunks_exact(tcb_info::MODULE_LEVEL_LEN).map(|l| (l[0], i64_at(l, 1), l[9], Advisories(&l[tcb_info::ML_ADVISORIES..])))
     }
 }
 
@@ -394,6 +543,12 @@ impl<'a> TcbInfo<'a> {
         Ok(())
     }
 
+    /// Within what Intel issues: a validity of at most [`crate::MAX_COLLATERAL_VALIDITY_S`] and an
+    /// evaluation number of at most [`crate::MAX_TCB_EVAL`]. Checked when a document is taken.
+    pub fn bounded(&self) -> Result<()> {
+        bounded(self.issue(), self.next_update(), self.eval())
+    }
+
     #[must_use]
     pub fn base_module(&self) -> (&'a [u8], &'a [u8], &'a [u8]) {
         use tcb_info::*;
@@ -413,6 +568,7 @@ impl<'a> TcbInfo<'a> {
             tdx: &l[L_TDX..L_TDX + 16],
             date: i64_at(l, L_DATE),
             status: l[L_STATUS],
+            advisories: Advisories(&l[L_ADVISORIES..]),
         })
     }
 
@@ -429,7 +585,10 @@ impl<'a> TcbInfo<'a> {
     }
 
     /// Whether `self` may replace `old` (same FMSPC): strictly newer, and an evaluation number not
-    /// lower. Older collateral is never accepted once newer is held.
+    /// lower. Older collateral is never accepted once newer is held, and of Intel's two sets
+    /// (`standard`, which lags a year, and `early`) the one with the higher number stays: once
+    /// anyone has posted the `early` set, the `standard` one is refused. The order does not bind
+    /// when the held document's signer is no longer usable ([`replaces`]).
     #[must_use]
     pub fn supersedes(&self, old: &TcbInfo<'_>) -> bool {
         self.fmspc() == old.fmspc() && self.issue() > old.issue() && self.eval() >= old.eval()
@@ -449,6 +608,7 @@ pub fn parse_qe_identity(doc: &[u8], out: &mut [u8; qe_identity::LEN]) -> Result
     let mut seen = 0u64;
     let mut n_levels = 0usize;
     let mut level_seen = [0u8; MAX_LEVELS];
+    let mut level_adv = [0u16; MAX_LEVELS];
     json::walk(doc, |p, v| {
         match p.segs() {
             [Seg::Key(b"id")] => {
@@ -517,7 +677,10 @@ pub fn parse_qe_identity(doc: &[u8], out: &mut [u8; qe_identity::LEN]) -> Result
                     }
                     [Seg::Key(b"tcbStatus")] => {
                         once_u8(&mut level_seen[i], 2)?;
-                        out[at + 10] = status(text(v)?)?;
+                        out[at + 10] = qe_status(text(v)?)?;
+                    }
+                    [Seg::Key(b"advisoryIDs"), Seg::Idx(k)] => {
+                        take_advisory(&mut out[at + L_ADVISORIES..at + LEVEL_LEN], &mut level_adv[i], *k, v)?;
                     }
                     _ => {}
                 }
@@ -568,6 +731,11 @@ impl<'a> QeIdentity<'a> {
         Ok(())
     }
 
+    /// As [`TcbInfo::bounded`].
+    pub fn bounded(&self) -> Result<()> {
+        bounded(self.issue(), self.next_update(), self.eval())
+    }
+
     #[must_use]
     pub fn mrsigner(&self) -> &'a [u8] {
         self.field(qe_identity::MRSIGNER, 32)
@@ -589,19 +757,30 @@ impl<'a> QeIdentity<'a> {
         (self.field(qe_identity::ATTRIBUTES, 16), self.field(qe_identity::ATTRIBUTES_MASK, 16))
     }
 
-    /// (ISVSVN, date, status), highest first as Intel lists them.
-    pub fn levels(&self) -> impl Iterator<Item = (u16, i64, u8)> + 'a {
+    /// (ISVSVN, date, status, advisories), highest first as Intel lists them.
+    pub fn levels(&self) -> impl Iterator<Item = (u16, i64, u8, Advisories<'a>)> + 'a {
         use qe_identity::*;
         let b = self.0;
         b[LEVELS..LEVELS + usize::from(b[N_LEVELS]) * LEVEL_LEN]
             .chunks_exact(LEVEL_LEN)
-            .map(|l| (u16::from_le_bytes([l[0], l[1]]), i64_at(l, 2), l[10]))
+            .map(|l| (u16::from_le_bytes([l[0], l[1]]), i64_at(l, 2), l[10], Advisories(&l[L_ADVISORIES..])))
     }
 
     #[must_use]
     pub fn supersedes(&self, old: &QeIdentity<'_>) -> bool {
         self.issue() > old.issue() && self.eval() >= old.eval()
     }
+}
+
+/// Whether a document that [`TcbInfo::supersedes`] (or [`QeIdentity::supersedes`], `newer`)
+/// decides may replace a held one signed by `held_signer`, at `now` under the current root CRL:
+/// yes if it is newer, and yes whatever its date and number if the held one's signer is revoked
+/// or expired. A stolen TCB Signing key can post a document dated now with the highest number;
+/// once Intel revokes that key the document stops counting ([`crate::verify::check`] rechecks the
+/// signer) and, by this rule, stops blocking Intel's own (review A3).
+#[must_use]
+pub fn replaces(newer: bool, held_signer: &Ca<'_>, now: i64, root_crl: &x509::Crl<'_>) -> bool {
+    newer || held_signer.usable(now, root_crl).is_err()
 }
 
 /// What kind of Intel CA a [`CaRecord`] holds, from its subject CN.

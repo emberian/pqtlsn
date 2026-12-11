@@ -93,6 +93,7 @@ def run(E, a):
                     raise RuntimeError(f"an attestation exists after the {tag} refusal")
             E.post_collateral("good", now - 3600)
             reg = vm.event("registered", 180)
+            s1["registered"] = reg
             att = E.check_attestation(seat["seat"], keys)
             out.update(registration_signature=reg["signature"], tx_bytes=reg["tx_bytes"], attestation=att)
             out["ok"] = bool(att and att["pk_is_seats"] and att["link_key_is_seats"] and att["measurement"] == R["measurement"]
@@ -108,6 +109,30 @@ def run(E, a):
         def next_nonce():
             nonce[0] += 1
             return nonce[0]
+
+        # --- A quote replayed for another key: refused by the program (binding) --------------
+        # Straight after the registration: the program takes a quote only while the slot hash it
+        # binds is among the last 512, so the replayed quote is the one just registered, with its
+        # slot, and the other seat names the same link key: the refusal left is the binding's.
+        if on("binding"):
+            def binding():
+                qf = os.path.join(E.W, "s1-quote.bin")
+                open(qf, "wb").write(bytes.fromhex(s1["registered"].get("quote") or s1["quote"]["quote"]))
+                seed = os.path.join(E.W, "keys", "other-jorts.seed")
+                open(seed, "w").write(os.urandom(32).hex())
+                pk = E.sh("other-pk", [E.bins()["pqtlsn"], "notary-key", "--seed-file", seed, "--jorts"]).strip()
+                other = re.search(r"^seat (\S+)", E.sol("other-seat", "create-seat", "--keypair", E.kp("other-owner"), "--pk", pk,
+                                                         "--link-key", s1["keys"]["link_key_keccak"], "--genesis", R["genesis_hex"]), re.M).group(1)
+                # The host replays the seat's quote for a seat of its own key: only the program decides.
+                rc, out = E.sh("replay", [E.bins()["pqtlsn"], "seat-attestation", "register", "--rpc", R["rpc"], "--program", R["program"],
+                                          "--owner", E.kp("other-owner"), "--seat", other, "--quote", qf, "--root", "test", "--pk", pk,
+                                          "--link-key-hash", s1["keys"]["link_key_keccak"], "--endpoint", "127.0.0.1:1", "--genesis", R["genesis"],
+                                          "--slot", str(s1["registered"]["slot"]), "--no-local-check"], check=False)
+                why = program_data_lines(out)
+                return {"other_seat": other, "exit": rc, "program_log": why, "attestation": E.check_attestation(other, {"jorts_pk": pk, "link_key_keccak": ""}),
+                        "ok": rc != 0 and any("REPORTDATA" in l for l in why) and E.check_attestation(other, {"jorts_pk": pk, "link_key_keccak": ""}) is None}
+
+            E.case("binding", binding)
 
         # --- The main path: a real session, released, accepted by measurement ----------------
         if on("main"):
@@ -129,27 +154,6 @@ def run(E, a):
 
             E.case("main", main_case)
 
-        # --- A quote replayed for another key: refused by the program (binding) --------------
-        if on("binding"):
-            def binding():
-                qf = os.path.join(E.W, "s1-quote.bin")
-                open(qf, "wb").write(bytes.fromhex(s1["quote"]["quote"]))
-                seed = os.path.join(E.W, "keys", "other-jorts.seed")
-                open(seed, "w").write(os.urandom(32).hex())
-                pk = E.sh("other-pk", [E.bins()["pqtlsn"], "notary-key", "--seed-file", seed, "--jorts"]).strip()
-                other = re.search(r"^seat (\S+)", E.sol("other-seat", "create-seat", "--keypair", E.kp("other-owner"), "--pk", pk,
-                                                         "--genesis", R["genesis_hex"]), re.M).group(1)
-                # The host replays the seat's quote for a seat of its own key: only the program decides.
-                rc, out = E.sh("replay", [E.bins()["pqtlsn"], "seat-attestation", "register", "--rpc", R["rpc"], "--program", R["program"],
-                                          "--owner", E.kp("other-owner"), "--seat", other, "--quote", qf, "--root", "test", "--pk", pk,
-                                          "--link-key-hash", s1["keys"]["link_key_keccak"], "--endpoint", "127.0.0.1:1", "--genesis", R["genesis"],
-                                          "--no-local-check"], check=False)
-                why = program_data_lines(out)
-                return {"other_seat": other, "exit": rc, "program_log": why, "attestation": E.check_attestation(other, {"jorts_pk": pk, "link_key_keccak": ""}),
-                        "ok": rc != 0 and any("REPORTDATA" in l for l in why) and E.check_attestation(other, {"jorts_pk": pk, "link_key_keccak": ""}) is None}
-
-            E.case("binding", binding)
-
         # --- Another machine shape: another measurement, refused by the consumer ---------------
         if on("measurement"):
             def measurement():
@@ -160,17 +164,203 @@ def run(E, a):
                 vm.event("registered", 180)
                 req, rc, st, sess = E.session("other-shape", seat, E.SEAT_PORT + 1, next_nonce())
                 E.sol("open-other", "open", "--keypair", E.kp("prover"), "--request", req, "--session", sess, "--wait-s", "90")
-                rc2, use = E.sh("use-other", [E.bins()["sol"], "consumer-use-attested", "--rpc", R["rpc"], "--program", R["program"],
-                                               "--keypair", E.kp("payer"), "--consumer", R["consumer"], "--nonce", str(nonce[0]), "--seat", seat], check=False)
+                n_other = nonce[0]
+
+                def use_other(tag, n):
+                    rc, out = E.sh(tag, [E.bins()["sol"], "consumer-use-attested", "--rpc", R["rpc"], "--program", R["program"],
+                                         "--keypair", E.kp("payer"), "--consumer", R["consumer"], "--nonce", str(n), "--seat", seat], check=False)
+                    code = re.search(r"custom program error: (0x[0-9a-f]+)", out)
+                    return rc, out, int(code.group(1), 16) if code else None
+
+                def set_policy(tag, ms):
+                    E.sol(f"consumer-set-attested-{tag}", "consumer-set-attested", "--keypair", E.kp("payer"), "--consumer", R["consumer"],
+                          "--root", "test", "--max-age-s", "3600", "--measurements", ",".join(ms))
+
+                rc2, use, code = use_other("use-other", n_other)
+                # The host answers in another seat's place: a request names the first seat, and what
+                # listens where the prover is sent is this VM (an attested seat too, with its own
+                # keys). The prover holds the first seat's link key hash from its account and leaves
+                # at the hello.
+                req3, rc3, st3, _ = E.session("impostor", seat1, E.SEAT_PORT + 1, next_nonce())
+                plog = os.path.join(E.W, "logs", "prover-impostor.out")
+                said = os.path.exists(plog) and "another link key than the seat's" in open(plog, errors="replace").read()
+                # A firmware roll, as the guide's procedure has it: the consumer's authority adds the
+                # new measurement beside the published one in one transaction (SetAttested) and the
+                # answer it refused is taken; on disclosure day it drops it again, and a fresh answer
+                # from the same seat is refused. The policy ends as it began.
+                # Anyone else's SetAttested is refused (the prover's key is not the upgrade authority).
+                rc_bad, _ = E.sh("consumer-set-attested-not-authority", [E.bins()["sol"], "consumer-set-attested", "--rpc", R["rpc"], "--program", R["program"],
+                                 "--keypair", E.kp("prover"), "--consumer", R["consumer"], "--root", "test", "--max-age-s", "3600",
+                                 "--measurements", R["measurement_other_shape"]], check=False)
+                set_policy("roll-add", [R["measurement"], R["measurement_other_shape"]])
+                rc_add, use_add, _ = use_other("use-other-after-add", n_other)
+                req4, rc4, _, sess4 = E.session("other-shape-2", seat, E.SEAT_PORT + 1, next_nonce())
+                E.sol("open-other-2", "open", "--keypair", E.kp("prover"), "--request", req4, "--session", sess4, "--wait-s", "90")
+                set_policy("roll-drop", [R["measurement"]])
+                rc_drop, use_drop, code_drop = use_other("use-other-after-drop", nonce[0])
                 vm.stop()
-                code = re.search(r"custom program error: (0x[0-9a-f]+)", use)
-                code = int(code.group(1), 16) if code else None
-                return {"seat": seat, "measurement": q["measurement"], "request_state": E.STATES.get(E.request_state(req)), "consumer_exit": rc2,
+                roll = {"not_authority_refused": rc_bad != 0, "added_then_used": rc_add == 0, "dropped_then_refused": rc_drop != 0 and code_drop == 13,
+                        "after_drop": f"Custom({code_drop})" if code_drop is not None else use_drop[-300:]}
+                return {"roll": roll, "seat": seat, "measurement": q["measurement"], "request_state": E.STATES.get(E.request_state(req)), "consumer_exit": rc2,
                         "consumer_error": f"Custom({code}) = 10 + Refusal::Measurement" if code == 13 else use[-400:],
-                        "ok": q["measurement"] == R["measurement_other_shape"] and rc2 != 0 and code == 13}
+                        "impostor": {"request": req3, "prover_exit": rc3, "state": E.STATES.get(st3, st3), "prover_names_the_link_key": said},
+                        "ok": q["measurement"] == R["measurement_other_shape"] and rc2 != 0 and code == 13 and rc3 != 0 and st3 not in (2, 3, 4) and said
+                              and rc4 == 0 and roll["not_authority_refused"] and roll["added_then_used"] and roll["dropped_then_refused"]}
 
             E.case("measurement", measurement)
 
+        # --- The end of a key (review A7): after its last release the seat admits nothing, lets the
+        # release in flight land, and stops. The test platform gives this seat a budget of one.
+        if on("lastleaf"):
+            def lastleaf():
+                td, regs = E.td_registers(E.SHAPE, R["quote_issued"], "lastleaf")
+                with open(td) as f:
+                    j = json.load(f)
+                j["release_budget"] = 1
+                with open(td, "w") as f:
+                    json.dump(j, f)
+                port = E.SEAT_PORT + 4
+                vm, _ = E.boot_seat("lastleaf", port=port, test_td=(td, regs))
+                vms.append(vm)
+                seat = vm.event("seat", 240)["seat"]
+                vm.event("registered", 180)
+                req, rc, st, _ = E.session("lastleaf", seat, port, next_nonce())
+                E.wait_for(lambda: vm.qemu.poll() is not None, 240, "the seat to stop after its last release")
+                evs = vm.events()
+                names = [e.get("ev") for e in evs]
+                sent = [i for i, e in enumerate(evs) if e.get("ev") == "release_sent" and e.get("request") == req]
+                last = names.index("last_release_signed") if "last_release_signed" in names else None
+                stopped = names.index("stopped") if "stopped" in names else None
+                state = E.request_state(req)
+                # Nobody answers there now: a second request for this seat finds no seat.
+                req2, rc2, st2, _ = E.session("lastleaf-after", seat, port, next_nonce())
+                vm.stop()
+                return {"seat": seat, "request": req, "prover_exit": rc, "state": E.STATES.get(state, state), "events": names[-8:],
+                        "release_sent_before_stopped": bool(sent) and stopped is not None and sent[0] < stopped,
+                        "after": {"request": req2, "prover_exit": rc2, "state": E.STATES.get(st2, st2)},
+                        "ok": rc == 0 and state in (3, 4) and last is not None and stopped is not None and last < stopped
+                              and bool(sent) and sent[0] < stopped and rc2 != 0 and st2 not in (3, 4)}
+
+            E.case("lastleaf", lastleaf)
+
+        # --- Retiring a seat, as the guide's procedure has it: stop the instance (its keys go with its
+        # memory), ExpireSeat and CloseSeat by the owner. An answer it gave before, never taken, is
+        # then refused by the consumer (NotAttested); the seat account is a 40-byte tombstone; the
+        # attestation account stays (it has no close instruction). Needs `main` (the consumer).
+        if on("retire"):
+            def retire():
+                port = E.SEAT_PORT + 6
+                vm, _ = E.boot_seat("retire", port=port)
+                vms.append(vm)
+                keys = vm.event("keys", 240)
+                seat = vm.event("seat", 240)["seat"]
+                vm.event("registered", 180)
+                req, rc, st, sess = E.session("retire", seat, port, next_nonce())
+                E.sol("open-retire", "open", "--keypair", E.kp("prover"), "--request", req, "--session", sess, "--wait-s", "90")
+                n = nonce[0]
+                vm.stop()
+                E.sol("expire-retire", "expire-seat", "--keypair", E.kp("owner"), "--seat", seat)
+                rc_use, use = E.sh("use-retired", [E.bins()["sol"], "consumer-use-attested", "--rpc", R["rpc"], "--program", R["program"],
+                                                   "--keypair", E.kp("payer"), "--consumer", R["consumer"], "--nonce", str(n), "--seat", seat], check=False)
+                code = re.search(r"custom program error: (0x[0-9a-f]+)", use)
+                code = int(code.group(1), 16) if code else None
+                E.sol("close-retire", "close-seat", "--keypair", E.kp("owner"), "--seat", seat)
+                tomb = E.account(seat)
+                att = E.check_attestation(seat, keys)
+                return {"seat": seat, "request": req, "prover_exit": rc, "state": E.STATES.get(st, st),
+                        "consumer_after_expiry": f"Custom({code})" if code is not None else use[-300:],
+                        "seat_account_bytes": None if tomb is None else len(tomb), "attestation_kept": att is not None,
+                        "ok": rc == 0 and st in (3, 4) and rc_use != 0 and code == 11 and tomb is not None and len(tomb) == 40 and att is not None}
+
+            E.case("retire", retire)
+
+        # --- The owner's keypair outside the cloud: the host gives the seat the owner's ADDRESS; the
+        # operator registers the printed quote from its own machine, once; after that the seat
+        # renews with its fee payer alone (here every 60 s; a published seat every 12 hours).
+        if on("outside"):
+            def outside():
+                td, regs = E.td_registers(E.SHAPE, R["quote_issued"], "outside")
+                with open(td) as f:
+                    j = json.load(f)
+                j["refresh_s"] = 60
+                with open(td, "w") as f:
+                    json.dump(j, f)
+                port = E.SEAT_PORT + 5
+                endpoint = f"127.0.0.1:{port}"
+                host = {"owner": R["other-owner"], "payer": E.keypair_bytes("seatpayer"), "endpoint": endpoint}
+                vm, _ = E.boot_seat("outside", port=port, test_td=(td, regs), host=host)
+                vms.append(vm)
+                keys = vm.event("keys", 240)
+                seat = vm.event("seat", 240)
+                hi = vm.event("host_input", 5)
+                ask = vm.event("register_outside", 120)
+                q = [e for e in vm.events() if e.get("ev") == "quote"][-1]
+                qf = os.path.join(E.W, "outside-quote.bin")
+                open(qf, "wb").write(bytes.fromhex(q["quote"]))
+                # The operator's machine: the command the seat printed, with the owner's keypair.
+                out = E.sol("register-outside", "register-attested-seat", "--create", "--expiry", str(seat["expiry_slot"]), "--slot", str(q["slot"]),
+                            "--genesis", R["genesis_hex"], "--pk", keys["jorts_pk"], "--link-key-hash", keys["link_key_keccak"], "--quote", qf,
+                            "--owner", E.kp("other-owner"), "--endpoint", endpoint, "--root", "test")
+                first = vm.event("registered", 120)
+                att1 = E.check_attestation(seat["seat"], keys)
+                renewed = vm.event("registered", 240, lambda e: "renewal" in e.get("by", ""))
+                att2 = E.wait_for(lambda: (lambda a: a if a and a["quote_slot"] > att1["quote_slot"] else None)(E.check_attestation(seat["seat"], keys)),
+                                  60, "the renewed attestation")
+                vm.stop()
+                return {"seat": seat["seat"], "owner_key_in_the_seat": hi.get("owner_key_in_the_seat"), "command_printed": ask.get("command", "")[:200],
+                        "operator": out.strip().splitlines()[-1][:200], "first": {"by": first.get("by"), "quote_slot": att1 and att1["quote_slot"]},
+                        "renewal": {"by": renewed.get("by"), "signature": renewed.get("signature"), "quote_slot": att2["quote_slot"],
+                                    "valid_until": att2["valid_until"]},
+                        "ok": hi.get("owner_key_in_the_seat") == "no" and "outside" in first.get("by", "") and bool(att1) and att1["pk_is_seats"]
+                              and att2["quote_slot"] > att1["quote_slot"] and att2["valid_until"] >= att1["valid_until"]
+                              and att2["measurement"] == R["measurement"]}
+
+            E.case("outside", outside)
+
+        # --- The image: what a host changes around it does not attest as the published measurement
+        def not_the_published(name, expect_pcr12, **boot):
+            def run():
+                vm, _ = E.boot_seat(name, port=E.SEAT_PORT + 2, **boot)
+                vms.append(vm)
+                out = {"published_measurement": R["measurement"]}
+                try:
+                    q = vm.event("quote", 240)
+                    out["measurement"] = q["measurement"]
+                except Exception as e:  # the test platform refused to quote: nothing attests at all
+                    out["no_quote"] = str(e)[-300:]
+                pcrs = vm.pcrs()
+                out["pcrs"] = {k: pcrs.get(k) for k in (4, 9, 11, 12, 13)}
+                out["pcr12_zero"] = pcrs.get(12) == "0" * 96
+                vm.stop()
+                # What the real firmware and systemd-stub measured: the host's addition is in PCR 12
+                # (in a TD: RTMR2), and the measurement, if there is one, is not the published one.
+                out["ok"] = out.get("measurement") != R["measurement"] and (not expect_pcr12 or (12 in pcrs and not out["pcr12_zero"]))
+                return out
+            E.case(name, run)
+
+        if on("cmdline"):
+            # A command line passed in place of the UKI's own (here the image's with the CPU
+            # mitigations off; `rdinit=/bin/sh` for a shell on the console enters the same way):
+            # systemd-stub measures a passed command line into PCR 12.
+            own = open(os.path.join(E.REPO, "seat", "image", "cmdline")).read().strip()
+            not_the_published("cmdline", True, cmdline=own + " mitigations=off")
+        if on("esp"):
+            # Files beside the UKI on the ESP: systemd-stub hands credentials to the initrd and
+            # measures them into PCR 12.
+            not_the_published("esp", True, esp_extra={"EFI/BOOT/BOOTX64.EFI.extra.d/host.cred": b"a credential the host added\n",
+                                                      "loader/credentials/host.cred": b"a credential the host added\n"})
+        if on("debug"):
+            # A debug TD (its memory is the host's to read): the program refuses its quote, so the
+            # seat never registers, whatever it measures.
+            def debug():
+                vm, _ = E.boot_seat("debug", port=E.SEAT_PORT + 2, td_attributes="0100001000000000")
+                vms.append(vm)
+                seat = vm.event("seat", 240)["seat"]
+                refused = vm.event("register_refused", 120)
+                att = E.check_attestation(seat, vm.event("keys", 5))
+                vm.stop()
+                return {"seat": seat, "refusal": refused.get("error", "")[-400:], "attestation": att, "ok": att is None}
+            E.case("debug", debug)
         # --- The hostile host ------------------------------------------------------------------
         def no_release(tag, req, since):
             """Nothing released, observed on-chain: the request is not RELEASED and no transaction the
@@ -230,7 +420,8 @@ def run(E, a):
                 # seat and request: the seat is shown a commitment that exists only on B.
                 url_b, gen_b, _, tok_b = E.validator("fork", E.FORK_RPC_PORT, E.FORK_FAUCET_PORT, E.FORK_GOSSIP_PORT, E.FORK_DYN)
                 E.sh("fork-seat", [E.bins()["sol"], "create-seat", "--rpc", url_b, "--program", R["program"], "--keypair", E.kp("owner"),
-                                   "--pk", s1["keys"]["jorts_pk"], "--genesis", R["genesis_hex"], "--expiry", str(s1["expiry"])])
+                                   "--pk", s1["keys"]["jorts_pk"], "--link-key", s1["keys"]["link_key_keccak"], "--genesis", R["genesis_hex"],
+                                   "--expiry", str(s1["expiry"])])
                 n = next_nonce()
                 args = ["create-request", "--keypair", E.kp("payer"), "--token", None, "--seat", seat1, "--name", E.SERVER, "--spki", R["spki"],
                         "--url", E.URL, "--pointer", E.POINTER, "--type", "number", "--template-file", os.path.join(E.W, "tpl.bin"), "--self",
@@ -245,7 +436,7 @@ def run(E, a):
                 if reqs["fork"] != req:
                     raise RuntimeError(f"the fork's request {reqs['fork']} is not the real one's {req}")
                 t = time.time()
-                for i in range(len(E.PROXIES) + 1):
+                for i in E.all_proxies():
                     E.set_proxy(i, {"mode": "collude", "fork": url_b})
                 sess = os.path.join(E.W, "sess-collude")
                 commit = f"{E.bins()['sol']} commit --rpc {url_b} --program {R['program']} --keypair {E.kp('payer')} --request {req} --session \"$PQTLSN_SOL_SESSION\""
@@ -255,7 +446,7 @@ def run(E, a):
                                             "--sol-keypair", E.kp("payer"), "--sol-commit-cmd", commit, "--sol-timeout", "240",
                                             "--out", os.path.join(E.W, "receipt-collude.pqtlsn")])
                 rc = p.wait(timeout=600)
-                for i in range(len(E.PROXIES) + 1):
+                for i in E.all_proxies():
                     E.set_proxy(i, {"mode": "honest"})
                 fork_state = E.request_state(req, url_b)
                 r = no_release("collude", req, t)
@@ -324,7 +515,7 @@ def run(E, a):
     finally:
         for vm in vms:
             vm.stop()
-        for i in range(len(E.PROXIES) + 1):
+        for i in E.all_proxies():
             E.stop(f"proxy-{i}")
         E.stop("fork")
         E.stop("validator")

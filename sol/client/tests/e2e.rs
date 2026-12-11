@@ -50,6 +50,9 @@ const DEADLINE_IN: u64 = 2_000;
 const START_UNIX: i64 = 1_796_800_000;
 const CLAIM_WINDOW: u64 = 300;
 const SEAT_EXPIRY: u64 = 1_000_000;
+/// The seats' link key as their accounts name it (Keccak-256 of an ML-DSA-87 key; no session
+/// runs here, so no key is behind it).
+const LINK_KEY: [u8; 32] = [0x1c; 32];
 
 /// Lamports a transaction of `signatures` signatures costs its fee payer.
 const fn tx_fee(signatures: u64) -> u64 {
@@ -156,7 +159,7 @@ impl World {
         svm.set_account(builder_token, Account { lamports: 10_000_000, data: image, owner: token_2022(), executable: false, rent_epoch: 0 }).unwrap();
         let ix = Ix::new(program);
         let server_id = digest::server_id(&Keccak256, SERVER_NAME, &SPKI).unwrap();
-        let seat = ix.pdas.seat(&seat_owner.pubkey(), &GENESIS, &seat_key().public_key(), SEAT_EXPIRY);
+        let seat = ix.pdas.seat(&seat_owner.pubkey(), &GENESIS, &seat_key().public_key(), SEAT_EXPIRY, &LINK_KEY);
         World {
             svm,
             program,
@@ -187,7 +190,30 @@ impl World {
     fn new_from(so: PathBuf) -> Self {
         let mut w = Self::bare_from(so);
         let o = w.seat_owner.insecure_clone();
-        w.send("create_seat", &[w.ix.create_seat(o.pubkey(), &GENESIS, &seat_key().public_key(), SEAT_EXPIRY)], &[&o]).unwrap();
+        w.send("create_seat", &[w.ix.create_seat(o.pubkey(), &GENESIS, &seat_key().public_key(), SEAT_EXPIRY, &LINK_KEY)], &[&o]).unwrap();
+        w
+    }
+
+    /// [`World::new_from`] for a program built before the seat's link key (v11, 72b940e): its
+    /// `CreateSeat` carries the 80 bytes without the link key hash, and the seat's address is the
+    /// PDA of the `sol-pqtlsn/seat/v1` digest of them.
+    fn new_legacy_from(so: PathBuf) -> Self {
+        let mut w = Self::bare_from(so);
+        let o = w.seat_owner.insecure_clone();
+        let created = pqtlsn_sol_wire::account::seat::created(&GENESIS, &seat_key().public_key(), SEAT_EXPIRY, &LINK_KEY);
+        let created = &created[..pqtlsn_sol_wire::account::seat::CREATE_LINK_KEY];
+        let digest = pqtlsn_sol_wire::Keccak::hashv(&Keccak256, &[b"sol-pqtlsn/seat/v1", o.pubkey().as_ref(), created]);
+        w.seat = Address::find_program_address(&[pqtlsn_sol_wire::account::SEAT_SEED, &digest], &w.program).0;
+        let key = w.ix.pdas.key(&seat_key().public_key());
+        let mut data = vec![pqtlsn_sol_wire::ix::CREATE_SEAT];
+        data.extend_from_slice(created);
+        let accounts = vec![
+            AccountMeta::new(o.pubkey(), true),
+            AccountMeta::new(w.seat, false),
+            AccountMeta::new(key, false),
+            AccountMeta::new_readonly(Address::default(), false),
+        ];
+        w.send("create_seat", &[Instruction { program_id: w.program, accounts, data }], &[&o]).unwrap();
         w
     }
 
@@ -1379,6 +1405,7 @@ fn rotation_replaces_a_seats_root_and_logs_it() {
     assert_eq!(rot.accounts.iter().map(|m| m.pubkey).collect::<Vec<_>>(), [w.payer.pubkey(), w.seat, record, pqtlsn_sol_client::SYSTEM]);
     w.send("rotate", &[rot], &[]).unwrap();
     assert_eq!(w.data(&record), pqtlsn_sol_wire::account::key::MAGIC);
+    assert_eq!(pqtlsn_sol_wire::account::seat::link_key(&w.data(&w.seat)), Some(LINK_KEY), "a rotation keeps the link key");
     assert!(w.last_logs.iter().any(|l| l.starts_with("Program data: ")), "rotation event logged: {:?}", w.last_logs);
     // The replayed rotation is refused (the epoch moved).
     assert!(w.send("rotate", &[w.ix.rotate_seat_root(w.payer.pubkey(), w.seat, &new_pk, exp, &sig)], &[]).is_err());
@@ -1441,11 +1468,11 @@ fn a_key_is_accepted_once_so_a_leaf_never_signs_twice() {
     let owner = Keypair::new();
     w.svm.airdrop(&owner.pubkey(), 1_000_000_000).unwrap();
     for held in [pk, new_pk] {
-        let e = w.send("create_seat", &[w.ix.create_seat(owner.pubkey(), &GENESIS, &held, SEAT_EXPIRY)], &[&owner]).unwrap_err();
+        let e = w.send("create_seat", &[w.ix.create_seat(owner.pubkey(), &GENESIS, &held, SEAT_EXPIRY, &LINK_KEY)], &[&owner]).unwrap_err();
         assert!(e.contains(used), "{e}");
     }
     let fresh = other_key().public_key();
-    w.send("create_seat", &[w.ix.create_seat(owner.pubkey(), &GENESIS, &fresh, SEAT_EXPIRY)], &[&owner]).unwrap();
+    w.send("create_seat", &[w.ix.create_seat(owner.pubkey(), &GENESIS, &fresh, SEAT_EXPIRY, &LINK_KEY)], &[&owner]).unwrap();
 }
 
 /// Review K3 (Kimi, program): `ExpireSeat` ends the key in its own slot, so the expired key can
@@ -1974,6 +2001,42 @@ fn template_bytes_are_stored_under_the_digest_the_program_recomputes() {
     assert_eq!(d.len(), pqtlsn_sol_program::tail::len(1) + tpl.len(), "the account carries the bytes at its end");
 }
 
+/// The seat account names the seat's ML-DSA-87 link key, the one key a prover of a request naming
+/// the seat runs its session with (the whole-system read's F1: before, a prover took the key from
+/// the far end's hello). `CreateSeat` writes what its owner signed; another link key is another
+/// address; the bytes `CreateSeat` carried before the link key are refused. A seat of the layout
+/// before it names no link key: it is no seat to any instruction but its owner's close.
+#[test]
+fn a_seat_account_names_its_link_key_and_a_seat_without_one_only_closes() {
+    use pqtlsn_sol_wire::account::seat as st;
+    let mut w = World::new();
+    let owner = w.seat_owner.insecure_clone();
+    assert_eq!(w.data(&w.seat).len(), st::LEN);
+    assert_eq!(st::link_key(&w.data(&w.seat)), Some(LINK_KEY));
+    let other = [0x2d; 32];
+    assert_ne!(w.ix.pdas.seat(&owner.pubkey(), &GENESIS, &seat_key().public_key(), SEAT_EXPIRY, &other), w.seat, "another link key, another seat");
+    let mut short = w.ix.create_seat(owner.pubkey(), &GENESIS, &other_key().public_key(), SEAT_EXPIRY, &other);
+    short.data.truncate(1 + 80);
+    assert!(w.send("no_link_key", &[short], &[&owner]).is_err());
+    // The retired layout, as a program before this one left it.
+    let retired = Keypair::new().pubkey();
+    let mut old = vec![0u8; st::RETIRED_LEN];
+    old[..8].copy_from_slice(&st::RETIRED_MAGIC);
+    old[st::OWNER..st::OWNER + 32].copy_from_slice(owner.pubkey().as_ref());
+    old[st::EXPIRY..st::EXPIRY + 8].copy_from_slice(&SEAT_EXPIRY.to_le_bytes());
+    w.svm.set_account(retired, Account { lamports: 10_000_000, data: old, owner: w.program, executable: false, rent_epoch: 0 }).unwrap();
+    assert_eq!(st::link_key(&w.data(&retired)), None);
+    assert_eq!(st::owner(&w.data(&retired)), Some(owner.pubkey().to_bytes()));
+    assert!(w.send("expire_retired", &[w.ix.expire_seat(owner.pubkey(), retired)], &[&owner]).is_err(), "not a seat");
+    let stranger = Keypair::new();
+    w.svm.airdrop(&stranger.pubkey(), 1_000_000_000).unwrap();
+    assert!(w.send("close_by_stranger", &[w.ix.close_seat(stranger.pubkey(), retired)], &[&stranger]).is_err());
+    let before = w.lamports(&owner.pubkey());
+    w.send("close_retired", &[w.ix.close_seat(owner.pubkey(), retired)], &[&owner]).unwrap();
+    assert_eq!(w.data(&retired)[..8], st::CLOSED_MAGIC);
+    assert_eq!(w.lamports(&owner.pubkey()), before + 10_000_000 - w.lamports(&retired), "its rent, less the tombstone's, back");
+}
+
 /// A seat's address names its contents (public-data incentives study, 4.4): an owner that
 /// closes an idle seat cannot put another key behind the address a consumer pinned, nor bring the
 /// same contents back (which would undo its rotations); and nobody creates a seat in another's
@@ -1995,10 +2058,10 @@ fn a_closed_seat_cannot_come_back_at_its_address() {
     assert_eq!(w.lamports(&owner.pubkey()), before + rent - tomb);
     // Another key: another address, never the pinned one.
     let pk = other_key().public_key();
-    assert_ne!(w.ix.pdas.seat(&owner.pubkey(), &GENESIS, &pk, SEAT_EXPIRY), pinned);
-    w.send("create_seat", &[w.ix.create_seat(owner.pubkey(), &GENESIS, &pk, SEAT_EXPIRY)], &[&owner]).unwrap();
+    assert_ne!(w.ix.pdas.seat(&owner.pubkey(), &GENESIS, &pk, SEAT_EXPIRY, &LINK_KEY), pinned);
+    w.send("create_seat", &[w.ix.create_seat(owner.pubkey(), &GENESIS, &pk, SEAT_EXPIRY, &LINK_KEY)], &[&owner]).unwrap();
     // Another key under the pinned address, through the new tag or the retired ones: refused.
-    let mut forged = w.ix.create_seat(owner.pubkey(), &GENESIS, &pk, SEAT_EXPIRY + 1);
+    let mut forged = w.ix.create_seat(owner.pubkey(), &GENESIS, &pk, SEAT_EXPIRY + 1, &LINK_KEY);
     forged.accounts[1].pubkey = pinned;
     assert!(w.send("forged_address", &[forged.clone()], &[&owner]).is_err());
     for tag in [3u8, 27] {
@@ -2007,11 +2070,11 @@ fn a_closed_seat_cannot_come_back_at_its_address() {
         assert!(w.send("retired_tag", &[old], &[&owner]).is_err(), "tag {tag}");
     }
     // The same contents again: the address is taken by the tombstone.
-    let same = w.ix.create_seat(owner.pubkey(), &GENESIS, &seat_key().public_key(), SEAT_EXPIRY);
+    let same = w.ix.create_seat(owner.pubkey(), &GENESIS, &seat_key().public_key(), SEAT_EXPIRY, &LINK_KEY);
     assert!(w.send("same_contents", &[same], &[&owner]).is_err());
     assert_eq!(w.data(&pinned)[..8], st::CLOSED_MAGIC);
     // A seat in the owner's name, not signed by the owner: refused.
-    let mut unsigned = w.ix.create_seat(owner.pubkey(), &GENESIS, &pk, SEAT_EXPIRY + 2);
+    let mut unsigned = w.ix.create_seat(owner.pubkey(), &GENESIS, &pk, SEAT_EXPIRY + 2, &LINK_KEY);
     unsigned.accounts[0] = AccountMeta::new(owner.pubkey(), false);
     assert!(w.send("unsigned", &[unsigned], &[]).is_err());
     // A request naming the closed seat is refused.
@@ -3222,7 +3285,7 @@ fn upgrade_so(var: &str, file: &str) -> PathBuf {
 /// escrow ends empty and every rent goes back.
 #[test]
 fn requests_of_the_previous_layout_settle_and_close_after_an_in_place_upgrade() {
-    let mut w = World::new_from(upgrade_so("SOL_PQTLSN_PREV_SO", "pqtlsn_sol_program_v11.so"));
+    let mut w = World::new_legacy_from(upgrade_so("SOL_PQTLSN_PREV_SO", "pqtlsn_sol_program_v11.so"));
     w.legacy_create = true;
     let spec = canned::Spec::new(&http(&body_of(300)));
     let fulfilled = happy(&mut w, 1, &spec);

@@ -28,6 +28,8 @@ pub struct Session {
     pub(crate) relay: Option<std::net::SocketAddr>,
     /// Called after every phase (measurement: e.g. heap readings per phase).
     pub phase_hook: Option<Box<dyn FnMut(&Phase) + Send>>,
+    /// A prepared session with a remote seat: when the seat drops it if it is still unbound.
+    pub(crate) unbound_until: Option<pqtlsn_crypto::platform::Instant>,
 }
 
 impl Session {
@@ -57,7 +59,85 @@ impl Session {
             .zip(identities)
             .map(|(party, identity)| SessionParty::new(party, cfg, Arc::new(identity), roster.clone(), policy.clone()))
             .collect();
-        Ok(Self { parties, cfg, stats, phases: Vec::new(), last_errors: Vec::new(), remote: false, relay: None, phase_hook: None })
+        Ok(Self {
+            parties,
+            cfg,
+            stats,
+            phases: Vec::new(),
+            last_errors: Vec::new(),
+            remote: false,
+            relay: None,
+            phase_hook: None,
+            unbound_until: None,
+        })
+    }
+
+    /// Everything a session does before it needs to know its request: links, base OTs,
+    /// preprocessing, key generation and the stages garbled ahead. A session bound at its hello
+    /// runs the same phases, the last two on its way to the `ClientHello`
+    /// ([`HandshakeEngine::client_key_share`]); a prepared one ([`BindAt::Message`]) runs them here
+    /// and waits for [`Session::bind`].
+    pub fn prepare_ahead(&mut self) -> Result<()> {
+        self.prepare()?;
+        self.client_key_share().map(drop)
+    }
+
+    /// Bind a prepared session, every party of which is in this process, to `binding`
+    /// ([`SessionParty::bind`]); every party verifies the server against `policy`.
+    pub fn bind(&mut self, binding: &Binding, policy: FlightPolicy) -> Result<()> {
+        if self.remote {
+            return Err(MpcError::Protocol("a session with a remote seat is bound over its link (crate::remote::bind_prover)"));
+        }
+        self.bind_phase(&[], binding, policy)
+    }
+
+    /// The bind phase; with a remote seat `args` is what it checks before it binds
+    /// ([`crate::remote`]).
+    pub(crate) fn bind_phase(&mut self, args: &[u8], binding: &Binding, policy: FlightPolicy) -> Result<()> {
+        // What a party here refuses by its own state is refused before any message, so that it
+        // does not tear down a healthy session.
+        for p in &self.parties {
+            p.bound_config(binding, &policy)?;
+        }
+        self.phase_with("bind", args, |p| p.bind(binding, policy.clone()))?;
+        self.cfg = self.parties[0].cfg;
+        self.unbound_until = None;
+        Ok(())
+    }
+
+    /// Whether the session is bound to what it is for ([`BindAt`]).
+    #[must_use]
+    pub fn bound(&self) -> bool {
+        self.parties[0].bound
+    }
+
+    /// A prepared session with a remote seat: how much longer the seat holds it unbound.
+    #[must_use]
+    pub fn unbound_for(&self) -> Option<Duration> {
+        self.unbound_until.map(|u| u.saturating_duration_since(pqtlsn_crypto::platform::Instant::now()))
+    }
+
+    /// Prepare for the session's one request before the handshake
+    /// ([`SessionParty::garble_request`]); a second call for the same request does nothing.
+    pub fn garble_request(&mut self, server_name: &str, plaintext: &[u8], private: &[Range<usize>]) -> Result<()> {
+        if private.iter().any(|r| r.end > plaintext.len() || r.start > r.end) {
+            return Err(MpcError::Protocol("private range outside the plaintext"));
+        }
+        let redacted = pqtlsn_tls::request::redact(plaintext, private);
+        let template = pqtlsn_tls::request::encode_template(&redacted, private);
+        if let Some((digest, name)) = &self.parties[0].ahead.request {
+            return if *digest == pqtlsn_tls::request::template_digest(&template) && name == server_name {
+                Ok(())
+            } else {
+                Err(MpcError::Refused("the session prepared another request"))
+            };
+        }
+        let name = u8::try_from(server_name.len()).map_err(|_| MpcError::Protocol("server name too long"))?;
+        let mut args = vec![name];
+        args.extend_from_slice(server_name.as_bytes());
+        args.extend_from_slice(&template);
+        self.phase_with("garble-request", &args, |p| p.garble_request(server_name, if p.party.me() == 0 { plaintext } else { &redacted }, private))?;
+        Ok(())
     }
 
     /// Give party `i` the long-term identity `id` (a seat with a Jorts key,
@@ -141,7 +221,7 @@ impl Session {
         roster: Vec<Vec<u8>>,
     ) -> Self {
         let parties = vec![SessionParty::new(party, cfg, identity, roster, policy)];
-        Self { parties, cfg, stats, phases: Vec::new(), last_errors: Vec::new(), remote: true, relay: None, phase_hook: None }
+        Self { parties, cfg, stats, phases: Vec::new(), last_errors: Vec::new(), remote: true, relay: None, phase_hook: None, unbound_until: None }
     }
 
     /// Where the prover connects to reach the server: the relay of the remote seat that holds the
@@ -260,6 +340,12 @@ impl HandshakeEngine for Session {
     // does not tear down a healthy session; every party repeats the checks for itself.
 
     fn client_key_share(&mut self) -> Result<Vec<u8>> {
+        // A prepared session made its key share ahead ([`Session::prepare_ahead`]): it is the
+        // share of this session's one handshake, which has not run. Any other second call is misuse.
+        let p = &self.parties[0];
+        if p.key_generated && p.cfg.bind == BindAt::Message && p.key.is_some() && p.hellos.is_none() {
+            return Ok(p.client_share.clone());
+        }
         if self.parties[0].key_generated {
             return Err(MpcError::Protocol("the client key share was already generated"));
         }
@@ -329,6 +415,15 @@ impl HandshakeEngine for Session {
         let redacted = pqtlsn_tls::request::redact(plaintext, private);
         let args = pqtlsn_tls::request::encode_template(&redacted, private);
         Self::agree(self.phase_with("request", &args, |p| p.encrypt_request(if p.party.me() == 0 { plaintext } else { &redacted }, private))?)
+    }
+
+    fn prepare_request(&mut self, server_name: &str, plaintext: &[u8], private: &[Range<usize>]) -> Result<()> {
+        // Before a bind the server is not this session's to name: the caller prepares then
+        // ([`Session::garble_request`]) or not at all.
+        if !self.parties[0].bound || self.cfg.engine == Engine::Resumption {
+            return Ok(());
+        }
+        self.garble_request(server_name, plaintext, private)
     }
 
     fn chain_binding(&self) -> Result<(ReleaseOrder, crate::quorum::ChainBinding)> {

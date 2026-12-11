@@ -319,19 +319,38 @@ fn tcb_info_of(c: &CollateralV3) -> Result<(Box<[u8; col::tcb_info::LEN]>, [u8; 
 /// [`post_plan`]'s answer: the items to send, in order, and the skipped ones with the reason.
 pub type PostPlan = (Vec<Item>, Vec<(&'static str, String)>);
 
-/// What to post of `c` given what the program holds (`held(address)`: the account's data if it
-/// exists): an item is posted only if its account is missing or what `c` carries is newer (a CRL
-/// with a later thisUpdate; a TCB info or QE identity with a later issue date and an evaluation
-/// number not lower), since the program refuses anything else. Returns the items to send, in
-/// order, and the skipped ones with the reason.
+/// What to post of `c` at Unix time `now` given what the program holds (`held(address)`: the
+/// account's data if it exists): an item is posted only if its account is missing or what `c`
+/// carries is newer (a CRL with a later thisUpdate; a TCB info or QE identity with a later issue
+/// date and an evaluation number not lower), since the program refuses anything else. One
+/// exception, the program's own (`pqtlsn_attest::collateral::replaces`): a held TCB info or QE
+/// identity whose signer (the TCB Signing certificate recorded beside it) is revoked by the root
+/// CRL or has expired is replaced by any valid document, so it is posted then whatever its date
+/// and number. The root CRL consulted is the later of the held one and `c`'s, which is the one the
+/// program holds once the items before have landed. Returns the items to send, in order, and the
+/// skipped ones with the reason.
 pub fn post_plan(
     program: &Address,
     payer: &Address,
     c: &CollateralV3,
     root_key: &[u8; 64],
+    now: i64,
     held: impl Fn(&Address) -> Option<Vec<u8>>,
 ) -> Result<PostPlan, pqtlsn_attest::Error> {
     let items = collateral_items(program, payer, c, root_key)?;
+    // The root CRL the program will hold when the documents are posted.
+    let held_root = held(&items[2].held);
+    let held_root_der = held_root.as_deref().and_then(|d| {
+        let n = usize::from(u16::from_le_bytes([*d.get(wa::crl::DER_LEN)?, *d.get(wa::crl::DER_LEN + 1)?]));
+        d.get(wa::crl::DER..wa::crl::DER + n)
+    });
+    let new_root = Crl::parse(&c.root_ca_crl)?;
+    let root_crl = match held_root_der.and_then(|d| Crl::parse(d).ok()) {
+        Some(h) if h.this_update >= new_root.this_update => h,
+        _ => new_root,
+    };
+    // Whether the signer recorded beside a held document (`record`) no longer counts.
+    let signer_gone = |record: Option<&[u8]>| record.and_then(|r| col::Ca::new(r).ok()).is_some_and(|ca| ca.usable(now, &root_crl).is_err());
     let (tcb_new, _) = tcb_info_of(c)?;
     let mut qe_new = Box::new([0u8; col::qe_identity::LEN]);
     col::parse_qe_identity(c.qe_identity.as_bytes(), &mut qe_new)?;
@@ -351,13 +370,13 @@ pub fn post_plan(
                     }
                 }
                 4 => match d.get(wa::tcb::BODY..).and_then(|b| col::TcbInfo::new(b).ok()) {
-                    Some(o) if !col::TcbInfo::new(&tcb_new[..])?.supersedes(&o) => {
+                    Some(o) if !col::TcbInfo::new(&tcb_new[..])?.supersedes(&o) && !signer_gone(d.get(wa::tcb::SIGNER..wa::tcb::BODY)) => {
                         Some(format!("held TCB info is as new (issued {}, evaluation {})", o.issue(), o.eval()))
                     }
                     _ => None,
                 },
                 _ => match d.get(wa::qe::BODY..).and_then(|b| col::QeIdentity::new(b).ok()) {
-                    Some(o) if !col::QeIdentity::new(&qe_new[..])?.supersedes(&o) => {
+                    Some(o) if !col::QeIdentity::new(&qe_new[..])?.supersedes(&o) && !signer_gone(d.get(wa::qe::SIGNER..wa::qe::BODY)) => {
                         Some(format!("held QE identity is as new (issued {}, evaluation {})", o.issue(), o.eval()))
                     }
                     _ => None,
@@ -409,20 +428,30 @@ pub fn post_collateral(
         .collect()
 }
 
-/// `[precompile, REGISTER_ATTESTED_SEAT]`: `owner` registers the full quote `quote` for `seat`,
-/// with its link key's hash and an endpoint hint (at most 64 bytes). The data of both
-/// instructions is `pqtlsn_attest::host::registration`'s, which the seat's own transaction path in
-/// the main workspace builds too.
+/// `[precompile, REGISTER_ATTESTED_SEAT]`: `signer` registers the full quote `quote` for `seat`,
+/// with its link key's hash, an endpoint hint (at most 64 bytes) and `slot`, the slot whose hash
+/// the quote's `REPORTDATA` binds (the `SlotHashes` sysvar must still hold it when the transaction
+/// lands: 512 slots, about 3.4 minutes).
+///
+/// `signer` is the seat's owner for a first registration, and for one that changes what the
+/// record says (another measurement, platform, `MROWNER`, link key or endpoint). A renewal, fresh
+/// evidence that yields what the record already holds, may be signed by anyone: `signer` is then
+/// just the fee payer, so a seat renews itself with a key that holds no authority.
+///
+/// The data of both instructions is `pqtlsn_attest::host::registration`'s, which the seat's own
+/// transaction path in the main workspace builds too.
+#[allow(clippy::too_many_arguments)]
 pub fn register(
     program: &Address,
-    owner: &Address,
+    signer: &Address,
     seat: &Address,
     quote: &[u8],
     link_key_hash: &[u8; 32],
     endpoint: &[u8],
+    slot: u64,
     root_key: &[u8; 64],
 ) -> Result<Vec<Instruction>, pqtlsn_attest::Error> {
-    register_at(program, owner, seat, quote, link_key_hash, endpoint, root_key, 1)
+    register_at(program, signer, seat, quote, link_key_hash, endpoint, slot, root_key, 1)
 }
 
 /// [`register`] for a transaction where the program instruction is instruction `msg_ix` (the
@@ -430,22 +459,23 @@ pub fn register(
 #[allow(clippy::too_many_arguments)]
 fn register_at(
     program: &Address,
-    owner: &Address,
+    signer: &Address,
     seat: &Address,
     quote: &[u8],
     link_key_hash: &[u8; 32],
     endpoint: &[u8],
+    slot: u64,
     root_key: &[u8; 64],
     msg_ix: u16,
 ) -> Result<Vec<Instruction>, pqtlsn_attest::Error> {
-    let r = pqtlsn_attest::host::registration(quote, link_key_hash, endpoint, root_key, msg_ix)?;
+    let r = pqtlsn_attest::host::registration(quote, link_key_hash, endpoint, slot, root_key, msg_ix)?;
     let ca_acct = ca_address(program, &r.pck_ca_key);
     Ok(vec![
         precompile_ix_data(r.precompile),
         Instruction {
             program_id: *program,
             accounts: vec![
-                AccountMeta::new(*owner, true),
+                AccountMeta::new(*signer, true),
                 AccountMeta::new_readonly(*seat, false),
                 AccountMeta::new(attestation_address(program, seat), false),
                 AccountMeta::new_readonly(ca_acct, false),
@@ -453,6 +483,7 @@ fn register_at(
                 AccountMeta::new_readonly(crl_address(program, &ca_acct.to_bytes()), false),
                 AccountMeta::new_readonly(tcb_address(program, &r.fmspc), false),
                 AccountMeta::new_readonly(qe_address(program), false),
+                AccountMeta::new_readonly(Address::new_from_array(wa::SLOT_HASHES), false),
                 AccountMeta::new_readonly(crate::SYSTEM, false),
                 AccountMeta::new_readonly(INSTRUCTIONS_SYSVAR, false),
             ],
@@ -461,31 +492,49 @@ fn register_at(
     ])
 }
 
+/// The slot whose hash in the `SlotHashes` sysvar's data is `hash`, if it holds one: how a
+/// registrar finds the slot a quote binds from the hash in its `REPORTDATA`.
+#[must_use]
+pub fn slot_of_hash(slot_hashes: &[u8], hash: &[u8; 32]) -> Option<u64> {
+    let n = usize::try_from(u64::from_le_bytes(slot_hashes.get(..8)?.try_into().ok()?)).ok()?;
+    slot_hashes
+        .get(8..8usize.checked_add(n.checked_mul(40)?)?)?
+        .chunks_exact(40)
+        .find(|e| e[8..] == hash[..])
+        .map(|e| u64::from_le_bytes(e[..8].try_into().expect("8")))
+}
+
 /// The seat a registration names: one that exists, or one [`register_seat`] creates in the same
-/// transaction (`CreateSeat` with these arguments; its address follows from them).
+/// transaction (`CreateSeat` with these arguments and the registration's link key hash; its
+/// address follows from them).
 pub enum SeatArg {
     Existing(Address),
     Create { genesis: [u8; 32], pk: [u8; 40], expiry: u64 },
 }
 
-/// One transaction's instructions that register `quote` for a seat: `CreateSeat` first if asked,
-/// then `[precompile, REGISTER_ATTESTED_SEAT]` ([`register`]), and the seat's address. The
-/// precompile instruction's messages point into the instruction after it, wherever it sits.
+/// One transaction's instructions that register `quote` for a seat: `CreateSeat` first if asked
+/// (then `signer` is the seat's owner), then `[precompile, REGISTER_ATTESTED_SEAT]` ([`register`]),
+/// and the seat's address. The precompile instruction's messages point into the instruction after
+/// it, wherever it sits.
+#[allow(clippy::too_many_arguments)]
 pub fn register_seat(
     program: &Address,
-    owner: &Address,
+    signer: &Address,
     seat: &SeatArg,
     quote: &[u8],
     link_key_hash: &[u8; 32],
     endpoint: &[u8],
+    slot: u64,
     root_key: &[u8; 64],
 ) -> Result<(Address, Vec<Instruction>), pqtlsn_attest::Error> {
     let ix = crate::Ix::new(*program);
     let (addr, mut ixs) = match seat {
         SeatArg::Existing(a) => (*a, Vec::new()),
-        SeatArg::Create { genesis, pk, expiry } => (ix.pdas.seat(owner, genesis, pk, *expiry), vec![ix.create_seat(*owner, genesis, pk, *expiry)]),
+        SeatArg::Create { genesis, pk, expiry } => {
+            (ix.pdas.seat(signer, genesis, pk, *expiry, link_key_hash), vec![ix.create_seat(*signer, genesis, pk, *expiry, link_key_hash)])
+        }
     };
     let msg_ix = ixs.len() as u16 + 1;
-    ixs.extend(register_at(program, owner, &addr, quote, link_key_hash, endpoint, root_key, msg_ix)?);
+    ixs.extend(register_at(program, signer, &addr, quote, link_key_hash, endpoint, slot, root_key, msg_ix)?);
     Ok((addr, ixs))
 }

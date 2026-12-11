@@ -352,6 +352,14 @@ enum Commands {
         /// notary proves it). Default: a fresh key for the session.
         #[arg(long)]
         prover_key: Option<String>,
+        /// Run only with the notary whose ML-DSA-87 key has this SHA3-256 (hex; what `notary-key`
+        /// prints as `sha3-256` and `verify` as `seat_key_sha3_256`): a far end presenting another
+        /// key is refused before anything of the session is sent. Without it this prover runs
+        /// with whoever answers at the address, who then holds the notary's share of the session
+        /// and sees what a notary sees. Not for `--sol-*` sessions, whose notary is the request's
+        /// seat: its key is read from the seat account.
+        #[arg(long)]
+        notary_pin: Option<String>,
         /// Send a POST whose body is this file (the request grammar fixes it with an exact
         /// `Content-Length`). The `--header`s come first, so put the redacted one first.
         #[arg(long)]
@@ -413,6 +421,12 @@ enum Commands {
     NotaryDaemon {
         #[arg(long)]
         config: String,
+        /// Start nothing: check that `--config` is an attested (ephemeral) seat's configuration
+        /// this binary accepts, reading the files it names under this directory (the staged root
+        /// of an image being built), and print what the image pins. `seat/image/build.sh` runs
+        /// it with the binary it puts into the image.
+        #[arg(long, value_name = "ROOTFS")]
+        check_image: Option<String>,
     },
     /// Hold a notary's ML-DSA-87 key in its own process, serving `notary-daemon` over a Unix
     /// socket: it signs link transcripts and statements only, one statement per session id.
@@ -801,6 +815,9 @@ struct RequestOptions {
     /// The seed of this prover's long-term ML-DSA-87 key, for a seat that serves listed provers
     /// only (`limits.provers`, `limits.prover_accounts`); `None`: a fresh key for each session.
     prover_seed: Option<[u8; 32]>,
+    /// Off the chain path, the SHA3-256 of the one ML-DSA-87 key this prover accepts at the far
+    /// end of its link to a notary in another process (`--notary-pin`); `None`: whoever answers.
+    notary_pin: Option<[u8; 32]>,
 }
 
 /// Where the notary seats run.
@@ -812,6 +829,40 @@ enum Remote<'a> {
     /// The notary, a browser tab, reaches this prover through a relay this prover dials.
     Relay(&'a relay_cmd::RelayDial),
     Quorum(&'a pqtlsn_mpc::mesh::Roster),
+    /// A session prepared with the seat before the request existed ([`prepare_with_seat`]): it
+    /// is bound to the request here, and runs from its handshake.
+    Prepared(&'a PreparedSeat),
+}
+
+/// A session prepared with a seat daemon for no request yet: links, base OTs, preprocessing, the
+/// key share and the stages garbled ahead, in this process's memory and the seat's and nowhere
+/// else (`pqtlsn_mpc::remote::prepare_prover`).
+pub(crate) struct PreparedSeat {
+    session: std::sync::Mutex<Option<Session>>,
+    group: NamedGroup,
+    suite: CipherSuite,
+}
+
+/// Prepare a session with the seat daemon at `addr`, which this prover knows by `seat` (the link
+/// key of the seat account its requests name), under `cfg` (everything but the request). The
+/// seat must hold prepared sessions for this prover's key (its `limits.prepared`).
+pub(crate) fn prepare_with_seat(
+    addr: &str,
+    cfg: Config,
+    identity: pqtlsn_crypto::mldsa::SigningKey,
+    seat: pqtlsn_mpc::remote::SeatKey,
+    idle: Duration,
+    request: Option<(&str, &[u8], &[std::ops::Range<usize>])>,
+) -> Result<PreparedSeat, String> {
+    let link = connect_seat(addr)?;
+    let mut s = pqtlsn_mpc::remote::prepare_prover(cfg, link, identity, seat).map_err(|e| e.to_string())?;
+    s.parties[0].party.net.set_idle(Some(idle));
+    s.prepare_ahead().map_err(|e| format!("{e}\n{}", s.report()))?;
+    // A prover that already knows its request (not yet its account) prepares for it too.
+    if let Some((server, plain, private)) = request {
+        s.garble_request(server, plain, private).map_err(|e| format!("{e}\n{}", s.report()))?;
+    }
+    Ok(PreparedSeat { session: std::sync::Mutex::new(Some(s)), group: cfg.group, suite: cfg.suite })
 }
 
 /// How a browser tab seat reaches this prover (`notarize-2pc --notary-direct`, `prove
@@ -1054,6 +1105,11 @@ fn notarize(
 ) -> Result<serde_json::Value, String> {
     let url = HttpsUrl { pin: options.server_addrs.clone(), ..parse_https_url(url_text)? };
     let (group, suite) = match key_exchange {
+        // A prepared session made its key share for one group already.
+        KeyExchange::Shared if matches!(remote, Remote::Prepared(_)) => match &remote {
+            Remote::Prepared(p) => (p.group, p.suite),
+            _ => unreachable!("matched above"),
+        },
         KeyExchange::Shared => choose_group(&url, choice, suite_choice, &options.roots)?,
         KeyExchange::SplitHybrid if matches!(choice, GroupChoice::Pure) => {
             return Err("--split-hybrid needs the hybrid group X25519MLKEM768".into());
@@ -1096,6 +1152,32 @@ fn notarize(
             pqtlsn_mpc::session::ResponseCheck::from_byte(reg.check).ok_or("the request demands a response check this prover does not know")?;
         cfg.check().map_err(|e| format!("chain-ordered release: {e}"))?;
     }
+    // Whom this prover runs with, when the notary is another process: on the chain path the seat
+    // the request names, by the link key its seat account holds, read before anything is dialed
+    // or accepted; otherwise the key the operator pinned, or whoever answers.
+    let seat_key = match (sol, options.notary_pin) {
+        (Some(_), Some(_)) => return Err("--notary-pin is for sessions off the chain path: a request's seat is known by its seat account".into()),
+        (Some(sol), None) if matches!(remote, Remote::Pair(_) | Remote::Direct(_) | Remote::Relay(_) | Remote::Prepared(_)) => {
+            let reg = pqtlsn_mpc::chain::check_registered(&*sol.view, &sol.request).map_err(|e| e.to_string())?;
+            let key = pqtlsn_mpc::chain::seat_link_key(&*sol.view, &reg)
+                .map_err(|e| format!("the request's seat {}: {e}", pqtlsn_mpc::chain::base58(&reg.seat)))?;
+            eprintln!(
+                "the request's seat {} answers under the link key {} (keccak-256); no other far end is run with",
+                pqtlsn_mpc::chain::base58(&reg.seat),
+                hex::encode(key)
+            );
+            pqtlsn_mpc::remote::SeatKey::OnChain(key)
+        }
+        (None, Some(pin)) => pqtlsn_mpc::remote::SeatKey::Sha3(pin),
+        (_, None) => {
+            if matches!(remote, Remote::Pair(_) | Remote::Direct(_) | Remote::Relay(_) | Remote::Prepared(_)) {
+                eprintln!(
+                    "note: no --notary-pin given; this session runs with whoever answers at the notary's address, who holds the notary's share of it"
+                );
+            }
+            pqtlsn_mpc::remote::SeatKey::AsPresented
+        }
+    };
     let started = std::time::Instant::now();
     let mut policy = FlightPolicy::web(url.host.clone(), now_unix());
     if !options.roots.is_empty() {
@@ -1123,8 +1205,9 @@ fn notarize(
         }
         Remote::Pair(addr) => {
             let link = connect_seat(addr)?;
-            let mut s = pqtlsn_mpc::remote::connect_prover_with(cfg, policy, link, prover_identity(options), sol.and_then(|s| s.submitter_seed))
-                .map_err(|e| e.to_string())?;
+            let mut s =
+                pqtlsn_mpc::remote::connect_prover_with(cfg, policy, link, prover_identity(options), sol.and_then(|s| s.submitter_seed), seat_key)
+                    .map_err(|e| e.to_string())?;
             s.parties[0].party.net.set_idle(Some(seat_idle(sol)));
             s.prepare().map_err(|e| e.to_string())?;
             s
@@ -1133,8 +1216,15 @@ fn notarize(
             let (endpoint, link) = accept_direct(direct)?;
             // The endpoint's driver carries the link: it lives as long as the session.
             _direct_endpoint = Some(endpoint);
-            let mut s = pqtlsn_mpc::remote::connect_prover_link_with(cfg, policy, link, prover_identity(options), sol.and_then(|s| s.submitter_seed))
-                .map_err(|e| e.to_string())?;
+            let mut s = pqtlsn_mpc::remote::connect_prover_link_with(
+                cfg,
+                policy,
+                link,
+                prover_identity(options),
+                sol.and_then(|s| s.submitter_seed),
+                seat_key,
+            )
+            .map_err(|e| e.to_string())?;
             s.parties[0].party.net.set_idle(Some(seat_idle(sol)));
             s.prepare().map_err(|e| e.to_string())?;
             s
@@ -1144,8 +1234,15 @@ fn notarize(
             // its hello to the seat then proves too.
             let seed = options.prover_seed.ok_or("a relay serves the prover keys its operator listed: give this prover's (--prover-key)")?;
             let link = relay_cmd::accept_relay(dial, &pqtlsn_crypto::mldsa::SigningKey::from_seed(&seed))?;
-            let mut s = pqtlsn_mpc::remote::connect_prover_link_with(cfg, policy, link, prover_identity(options), sol.and_then(|s| s.submitter_seed))
-                .map_err(|e| e.to_string())?;
+            let mut s = pqtlsn_mpc::remote::connect_prover_link_with(
+                cfg,
+                policy,
+                link,
+                prover_identity(options),
+                sol.and_then(|s| s.submitter_seed),
+                seat_key,
+            )
+            .map_err(|e| e.to_string())?;
             s.parties[0].party.net.set_idle(Some(seat_idle(sol)));
             s.prepare().map_err(|e| e.to_string())?;
             s
@@ -1153,6 +1250,31 @@ fn notarize(
         Remote::Quorum(roster) => {
             let mut s = pqtlsn_mpc::mesh::connect_quorum(cfg, policy, roster).map_err(|e| e.to_string())?;
             s.prepare().map_err(|e| e.to_string())?;
+            s
+        }
+        Remote::Prepared(p) => {
+            let mut s = p.session.lock().ok().and_then(|mut s| s.take()).ok_or("the prepared session was already used")?;
+            // It is this request's session in everything but what the bind gives it.
+            let had = *s.config();
+            let mut want = cfg;
+            (want.bind, want.context, want.response_check) = (had.bind, had.context, had.response_check);
+            want.max_request_len = had.max_request_len.max(cfg.max_request_len);
+            if pqtlsn_mpc::remote::encode_config(&had) != pqtlsn_mpc::remote::encode_config(&want) {
+                return Err("the prepared session was made under another configuration than this request needs".into());
+            }
+            let template = pqtlsn_tls::request::template_digest(&pqtlsn_tls::request::encode_template(
+                &pqtlsn_tls::request::redact(&request, &private),
+                &private,
+            ));
+            let binding = pqtlsn_mpc::session::Binding {
+                context: cfg.context,
+                template,
+                release: cfg.release,
+                response_check: cfg.response_check,
+                server_name: url.host.clone(),
+            };
+            pqtlsn_mpc::remote::bind_prover(&mut s, &binding, policy, sol.and_then(|s| s.submitter_seed), seat_key).map_err(|e| e.to_string())?;
+            s.parties[0].party.net.set_idle(Some(seat_idle(sol)));
             s
         }
     };
@@ -1296,6 +1418,14 @@ fn read_seed(path: &str) -> Result<[u8; 32], String> {
     bytes.try_into().map_err(|_| format!("{path}: a seed is 32 bytes"))
 }
 
+/// `notary-daemon --check-image`: the configuration is an attested seat's and this binary accepts
+/// it, with the files it names read under `image`; prints what the image pins.
+/// `notary-daemon --check-image`: the whole of [`daemon`]'s reading of the configuration, as at
+/// boot, with nothing started: no key, no chain, no listener.
+fn check_image(config: &str, image: &str) -> Result<(), String> {
+    daemon(config, Some(std::path::Path::new(image)))
+}
+
 /// The daemon's configuration file (JSON):
 ///
 /// ```json
@@ -1339,6 +1469,12 @@ fn read_seed(path: &str) -> Result<[u8; 32], String> {
 /// `pqtlsn-sol settle ...`), and moves a request's release file to `release_dir/settled/` once
 /// nothing more is owed (`crate::finish::seat_settler`).
 fn notary_daemon(path: &str) -> Result<(), String> {
+    daemon(path, None)
+}
+
+/// `check_image`: read the configuration as an attested seat's image would at boot, the files it
+/// names under this staged root, and stop before anything is made or started (`--check-image`).
+fn daemon(path: &str, check_image: Option<&std::path::Path>) -> Result<(), String> {
     use pqtlsn_mpc::daemon::{run, Admission, DaemonConfig, Deadlines};
     use pqtlsn_mpc::remote::{NotaryConfig, NotaryLimits};
     use std::sync::Arc;
@@ -1351,9 +1487,20 @@ fn notary_daemon(path: &str) -> Result<(), String> {
     let id = c.get("identity").ok_or_else(|| bad("identity"))?;
     // `"identity": {"ephemeral": true}`: a seat in a trust domain, keys made here, registered
     // before it serves (`attested_seat`).
-    let attested = attested_seat::Seat::from_config(&c).map_err(|e| bad(&e))?;
+    let plan = match check_image {
+        None => None,
+        Some(image) => Some(
+            attested_seat::Plan::parse(&c, Some(image))
+                .map_err(|e| bad(&e))?
+                .ok_or_else(|| bad("not an attested seat's configuration (identity.ephemeral)"))?,
+        ),
+    };
+    let attested = if plan.is_some() { None } else { attested_seat::Seat::from_config(&c).map_err(|e| bad(&e))? };
     let identity: Arc<dyn pqtlsn_mpc::identity::Identity> = if let Some(a) = &attested {
         a.identity.clone()
+    } else if plan.is_some() {
+        // A check makes no seat: this key stands where the seat's would and signs nothing.
+        Arc::new(pqtlsn_crypto::mldsa::SigningKey::from_seed(&[0; 32]))
     } else if let Some(seed) = str_of(id, "seed_file") {
         let mldsa = pqtlsn_crypto::mldsa::SigningKey::from_seed(&read_seed(&seed)?);
         match str_of(id, "jorts_seed_file") {
@@ -1407,7 +1554,11 @@ fn notary_daemon(path: &str) -> Result<(), String> {
             v.as_array()
                 .ok_or_else(|| bad("roots"))?
                 .iter()
-                .map(|f| f.as_str().ok_or_else(|| bad("roots")).and_then(|f| std::fs::read(f).map_err(|e| format!("{f}: {e}"))))
+                .map(|f| {
+                    let f = f.as_str().ok_or_else(|| bad("roots"))?;
+                    let at = check_image.map_or_else(|| std::path::PathBuf::from(f), |i| i.join(f.trim_start_matches('/')));
+                    std::fs::read(&at).map_err(|e| format!("{}: {e}", at.display()))
+                })
                 .collect::<Result<_, _>>()?,
         ),
     };
@@ -1451,6 +1602,7 @@ fn notary_daemon(path: &str) -> Result<(), String> {
         }
     };
     let mut settler: Option<(Arc<dyn pqtlsn_mpc::chain::ChainView>, std::path::PathBuf, [u8; 32], String, Duration)> = None;
+    let lists_provers = provers.is_some() || prover_accounts.is_some();
     let limits = NotaryLimits {
         max_request_len: num(&l, "max_request_len", NotaryLimits::default().max_request_len as u64)? as usize,
         prover_accounts,
@@ -1459,6 +1611,26 @@ fn notary_daemon(path: &str) -> Result<(), String> {
         split_hybrid: l.get("split_hybrid").and_then(serde_json::Value::as_bool).unwrap_or(false),
         proved_tail: l.get("proved_tail").and_then(serde_json::Value::as_bool).unwrap_or(false),
         prover_tail: l.get("prover_tail").and_then(serde_json::Value::as_bool).unwrap_or(false),
+        // Prepared sessions: for listed prover keys, or strangers against `puzzle_bits`.
+        prepared: match l.get("prepared") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(p) => {
+                let puzzle_bits = u8::try_from(num(p, "puzzle_bits", 0)?).map_err(|_| bad("limits.prepared.puzzle_bits"))?;
+                if !lists_provers && puzzle_bits == 0 {
+                    return Err(bad(
+                        "limits.prepared (it needs limits.provers, limits.prover_accounts, or its own puzzle_bits for keys the seat does not list)",
+                    ));
+                }
+                Some(pqtlsn_mpc::remote::Prepared {
+                    puzzle_bits,
+                    ..pqtlsn_mpc::remote::Prepared::new(
+                        num(p, "per_key", 1)? as usize,
+                        num(p, "max", 2)? as usize,
+                        Duration::from_secs(num(p, "ttl_s", 600)?),
+                    )
+                })
+            }
+        },
         provers,
         hold_connection: match l.get("hold_connection_port") {
             None | Some(serde_json::Value::Null) => None,
@@ -1469,6 +1641,8 @@ fn notary_daemon(path: &str) -> Result<(), String> {
         chain: match c.get("chain") {
             None | Some(serde_json::Value::Null) => None,
             Some(ch) if attested.is_some() => Some(attested.as_ref().expect("guarded").chain_seat(ch).map_err(|e| bad(&e))?),
+            // A check: `Plan::parse` has read the chain's part, and no seat is made to serve it.
+            Some(_) if plan.is_some() => None,
             Some(ch) => {
                 // A comma-separated string or an array of endpoints.
                 let rpc = match ch.get("rpc") {
@@ -1518,6 +1692,9 @@ fn notary_daemon(path: &str) -> Result<(), String> {
         idle: Duration::from_secs(num(&d, "idle", 60)?),
     };
     let admission = Admission::new(num(&c, "max_sessions", 4)? as usize, (num(&c, "memory_budget_mb", 4096)? as usize) << 20);
+    if let Some(a) = &attested {
+        a.end_with_the_key(&admission);
+    }
     let policy_roots = roots.clone();
     // A seat in a TD judges the server's certificate by a clock its host sets: it serves only while
     // that clock agrees with chain time (`attested_seat::ClockGuard`).
@@ -1535,6 +1712,18 @@ fn notary_daemon(path: &str) -> Result<(), String> {
         identity,
         limits,
     });
+    if let Some(plan) = plan {
+        roots.check().map_err(|e| bad(&format!("roots: {e}")))?;
+        if str_of(&c, "log").is_some_and(|l| l != "-") {
+            return Err(bad("log: an image has no disk; an attested seat logs to its console (\"-\")"));
+        }
+        if c.get("roster_file").is_some() {
+            return Err(bad("roster_file: an attested seat is a session's one seat"));
+        }
+        drop(notary);
+        println!("{}", pqtlsn_mpc::daemon::log_line("image_config", &plan.chain_view_fields()));
+        return Ok(());
+    }
     let log: Arc<dyn Fn(&str) + Send + Sync> = match str_of(&c, "log").as_deref() {
         None | Some("-") => Arc::new(|l: &str| eprintln!("{l}")),
         Some(f) => {
@@ -1737,7 +1926,8 @@ fn main() {
         Commands::NotaryServe { listen, engine, serve_split_hybrid, serve_proved_tail, sessions, hold_connection } => {
             notary_serve(&listen, &engine, serve_split_hybrid, serve_proved_tail, hold_connection, sessions)
         }
-        Commands::NotaryDaemon { config } => notary_daemon(&config),
+        Commands::NotaryDaemon { config, check_image: Some(image) } => check_image(&config, &image),
+        Commands::NotaryDaemon { config, check_image: None } => notary_daemon(&config),
         #[cfg(unix)]
         Commands::NotarySigner { socket, seed_file, journal, server, allow_uid, jorts_seed_file, sol_rpc, sol_program } => notary_signer(
             &socket,
@@ -1767,6 +1957,7 @@ fn main() {
             notary_relay_registration,
             fragment_out,
             prover_key,
+            notary_pin,
             out,
             data,
             notary_holds_connection,
@@ -1806,6 +1997,14 @@ fn main() {
                     std::process::exit(1);
                 }
             };
+            let notary_pin = match notary_pin.as_deref().map(|h| hex::decode(h).ok().and_then(|v| <[u8; 32]>::try_from(v).ok()).ok_or(())).transpose()
+            {
+                Ok(p) => p,
+                Err(()) => {
+                    eprintln!("error: --notary-pin: the SHA3-256 of the notary's ML-DSA-87 key, 32 bytes of hex");
+                    std::process::exit(1);
+                }
+            };
             let prover_seed = match prover_key.as_deref().map(read_seed).transpose() {
                 Ok(s) => s,
                 Err(e) => {
@@ -1839,6 +2038,7 @@ fn main() {
                     roots: Vec::new(),
                     server_addrs: Vec::new(),
                     prover_seed,
+                    notary_pin,
                 },
                 &out,
                 sol.as_ref(),
@@ -1891,6 +2091,10 @@ fn main() {
             let pk = pqtlsn_crypto::mldsa::SigningKey::from_seed(&seed).public_key();
             println!("{}", hex::encode(&pk));
             eprintln!("sha3-256: {}", hex::encode(pqtlsn_crypto::keccak::sha3_256(&pk)));
+            eprintln!(
+                "link key: {} (keccak-256, what a seat account names: pqtlsn-sol create-seat --link-key)",
+                hex::encode(pqtlsn_mpc::chain::link_key_hash(&pk))
+            );
         }),
         Commands::Verify { receipt, pins, rpc, program } => verify(&receipt, &pins, rpc.as_deref(), program.as_deref()),
         Commands::SolSession { receipt, out } => sol_session(&receipt, &out),

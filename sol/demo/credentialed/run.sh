@@ -86,7 +86,8 @@ C=(--rpc "$RPC" --program "$PROG" --keypair payer.json)
 
 # 3. The seat (BUILDING.md step 4): it serves localhost and trusts the API's root, nothing else.
 mkdir -p seat/rel && openssl rand -hex 32 > seat/mldsa.seed && openssl rand -hex 32 > seat/jorts.seed
-"$S" create-seat "${C[@]}" --pk "$("$P" notary-key --seed-file seat/jorts.seed --jorts)" > seat/create.log 2>&1
+"$S" create-seat "${C[@]}" --pk "$("$P" notary-key --seed-file seat/jorts.seed --jorts)" \
+  --link-key "$("$P" notary-key --seed-file seat/mldsa.seed 2>/dev/null)" > seat/create.log 2>&1
 SEAT=$(awk '/^seat /{print $2}' seat/create.log)
 cat > seat/daemon.json <<EOF
 { "listen": "127.0.0.1:$SEAT_PORT",

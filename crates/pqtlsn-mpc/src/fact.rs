@@ -845,7 +845,7 @@ impl crate::session::SessionParty {
         let view = self.chain.clone().ok_or(MpcError::Refused("chain-ordered release without a chain to watch"))?;
         let (releaser, owner) = self.releaser.clone().ok_or(MpcError::Refused("chain-ordered release without a way to post it"))?;
         let pk = self.identity.jorts_public_key().ok_or(MpcError::Refused("this seat holds no Jorts key"))?;
-        crate::chain::check_seat(&*view, reg, &pk, &owner)?;
+        crate::chain::check_seat(&*view, reg, &pk, &owner, &self.identity.public_key())?;
         let end = pqtlsn_sol_wire::account::request::release_end(reg.deadline_slot, reg.commit_slot);
         let (poll, timeout) = self.chain_poll;
         let now = wait_fact_posted(&*view, &self.cfg.context, end, poll, timeout)?;

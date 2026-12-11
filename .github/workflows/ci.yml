@@ -142,8 +142,8 @@ jobs:
           done
           # The test-root build the attested-seat tests load (sol/client/tests/attest.rs; sol/DEPLOY.md,
           # "Attested seats: the test root"): the test PKI's root, a test mint, served only at
-          # PQTLSN_TEST_ROOT_PROGRAM (the test step reads the same id). Built after the default build, out of its way.
-          (cd program && PQTLSN_TEST_ROOT_PROGRAM=9F74TjpF9PEe23WvDSo6VoA4nNfZAkm3AnK47NU69eMF SOL_PQTLSN_DREGG_MINT=BZJ9BuNDntUS6Kg5pDkA9y2UDeuHyvMbw7YXsF9QMeBB \
+          # pqtlsn_sol_wire::cluster::TEST_ROOT_PROGRAM. Built after the default build, out of its way.
+          (cd program && env -u PQTLSN_TEST_ROOT_PROGRAM SOL_PQTLSN_DREGG_MINT=BZJ9BuNDntUS6Kg5pDkA9y2UDeuHyvMbw7YXsF9QMeBB \
             cargo-build-sbf --arch v3 --sbf-out-dir ../target/deploy/attest-test --features attest-test-root -- --locked --ignore-rust-version)
           mv target/deploy/attest-test/pqtlsn_sol_program.so target/deploy/pqtlsn_sol_program_attest_test.so
           # pqtlsn-feeds as its LiteSVM tests load it: reading the base program at [0x9d; 32] on a
@@ -157,11 +157,14 @@ jobs:
           cargo run --locked -q -p pqtlsn-sol-client --example explorer_layouts | diff -u ../explorer/layouts-sol.json -
           # The explorer's parity cases: what the program's own OpenState::open concludes.
           cargo run --locked -q -p pqtlsn-sol-client --example explorer_open_vectors | diff -q ../explorer/test/open-vectors.json -
+      - name: the demo pages' encoders build what the Rust clients build (sol/apps)
+        working-directory: sol
+        run: |
+          SOL_PQTLSN_DREGG_MINT=BZJ9BuNDntUS6Kg5pDkA9y2UDeuHyvMbw7YXsF9QMeBB SOL_PQTLSN_BUILDER=4zrxtw5c4oPLpuTQbLYjRCXFUudvFCNNjzR9LqVQvEwP \
+            cargo run --locked -q -p pqtlsn-sol-client --example apps_fixtures | diff -u apps/test/fixtures.json -
+          node --test apps/test/encode.test.mjs apps/test/pages.test.mjs
       - name: LiteSVM and host tests (every test target of the workspace)
         working-directory: sol
-        env:
-          # The id the attest-test-root build above was built for (sol/client/tests/attest.rs).
-          PQTLSN_TEST_ROOT_PROGRAM: 9F74TjpF9PEe23WvDSo6VoA4nNfZAkm3AnK47NU69eMF
         # `--tests` takes every test file: one added under sol/*/tests runs here without a list to
         # extend, and fails here if this job does not build the program it loads.
         run: cargo test --locked --workspace --lib --tests

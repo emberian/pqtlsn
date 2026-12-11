@@ -78,9 +78,8 @@ panic = "abort"
 debug = false
 strip = true
 
-# sctp-proto (str0m's SCTP) with reordering-tolerant fast retransmit: on a path that reorders
-# datagrams by a few milliseconds (measured Mac -> VPN -> bb2: no loss, 92 late arrivals per session),
-# the stock three-miss rule halves the window on every reordering and the 15.3 MB burst takes 40 s
-# instead of 2.4. The patch and its measurement: third_party/sctp-proto/PQTLSN-PATCH.md.
+# sctp-proto (str0m's SCTP) with three sender fixes: a fast retransmit's overflow goes as cwnd allows
+# (RFC 9260 7.2.4), RTT is measured from the newest chunk a SACK acknowledges (never across a repair),
+# and DATA is paced. The patch and its measurement on three paths: third_party/sctp-proto/PQTLSN-PATCH.md.
 [patch.crates-io]
 sctp-proto = { path = "third_party/sctp-proto" }

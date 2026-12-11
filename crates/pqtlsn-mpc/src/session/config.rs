@@ -176,6 +176,65 @@ impl BindAt {
     }
 }
 
+/// What a prepared session ([`BindAt::Message`]) is bound to, once, before its handshake. Both
+/// parties replace the session id by [`Binding::session_id`], so every commitment, relay digest
+/// and statement made after it names these values and the prepared session they were given to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Binding {
+    /// [`Config::context`]: under chain order the request account.
+    pub context: [u8; 32],
+    /// [`pqtlsn_tls::request::template_digest`] of the one request this session will encrypt.
+    pub template: [u8; 32],
+    /// The release order, which must be the one the session was prepared under.
+    pub release: ReleaseOrder,
+    /// [`Config::response_check`].
+    pub response_check: ResponseCheck,
+    pub server_name: String,
+}
+
+impl Binding {
+    /// Version of [`Binding::encode`].
+    pub const VERSION: u8 = 1;
+
+    /// `VERSION, context (32), template (32), release (1), response check (1), len (1), server name`.
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut v = vec![Self::VERSION];
+        v.extend_from_slice(&self.context);
+        v.extend_from_slice(&self.template);
+        v.push(self.release as u8);
+        v.push(self.response_check as u8);
+        v.push(u8::try_from(self.server_name.len()).unwrap_or(u8::MAX));
+        v.extend_from_slice(self.server_name.as_bytes());
+        v
+    }
+
+    /// [`Binding::encode`] read back: exactly those bytes, or `None`.
+    #[must_use]
+    pub fn decode(b: &[u8]) -> Option<Self> {
+        if b.len() < 68 || b[0] != Self::VERSION || b.len() != 68 + usize::from(b[67]) {
+            return None;
+        }
+        let server_name = String::from_utf8(b[68..].to_vec()).ok()?;
+        let this = Self {
+            context: b[1..33].try_into().ok()?,
+            template: b[33..65].try_into().ok()?,
+            release: ReleaseOrder::from_byte(b[65])?,
+            response_check: ResponseCheck::from_byte(b[66])?,
+            server_name,
+        };
+        (this.encode() == b).then_some(this)
+    }
+
+    /// The session id after the bind: a hash of the prepared session's id (which names the
+    /// configuration, both parties' keys and both nonces) and this binding.
+    #[must_use]
+    pub fn session_id(&self, prepared: &[u8; 32]) -> [u8; 32] {
+        let b = self.encode();
+        sha3_256_parts(&[b"pqtlsn/bind/v1", prepared, &(b.len() as u32).to_be_bytes(), &b])
+    }
+}
+
 /// The in-MPC response check a session runs ([`Config::response_check`]), as the request
 /// account's policy byte names it (bit 0: checked; bit 1: and a final `close_notify`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]

@@ -252,12 +252,13 @@ fn close_into(from: &mut AccountView, to: &mut AccountView) -> ProgramResult {
 
 /// The owner creates its seat. The address is the digest of the owner and everything the seat is
 /// created with: a seat closed and made again with another key lands elsewhere, and a closed
-/// seat's tombstone keeps even the same contents from coming back.
+/// seat's tombstone keeps even the same contents from coming back. The owner's signature is also
+/// what names the seat's link key ([`st::LINK_KEY`]): nothing changes it afterwards.
 fn create_seat(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     let [owner, seat, key_record, _system] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
     signer(owner)?;
     let digest = st::digest(&SolKeccak, owner.address().as_array(), d).ok_or(BAD)?;
-    let expiry = u64::from_le_bytes(ix_arr(d, 72)?);
+    let expiry = u64::from_le_bytes(ix_arr(d, st::CREATE_EXPIRY)?);
     let (slot, _) = chain::clock()?;
     if expiry <= slot {
         return Err(BAD);
@@ -265,16 +266,16 @@ fn create_seat(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     // The seat first: the same contents again meet the tombstone; another seat with this key
     // meets the key's record.
     let bump = create_pda(id, owner, seat, &[SEAT_SEED, &digest], st::LEN, id)?;
-    register_key(id, owner, key_record, &ix_arr(d, 32)?)?;
+    register_key(id, owner, key_record, &ix_arr(d, st::CREATE_PK)?)?;
     let seat_addr = Address::new_from_array(*seat.address().as_array());
     let mut s = seat.try_borrow_mut()?;
     s[..8].copy_from_slice(&st::MAGIC);
     s[st::OWNER..st::OWNER + 32].copy_from_slice(owner.address().as_ref());
     s[st::DIGEST..st::DIGEST + 32].copy_from_slice(&digest);
-    s[st::GENESIS..st::GENESIS + 32].copy_from_slice(&d[..32]);
-    s[st::PK_SEED..st::PK_SEED + 20].copy_from_slice(&d[32..52]);
-    s[st::PK_ROOT..st::PK_ROOT + 20].copy_from_slice(&d[52..72]);
-    s[st::EXPIRY..st::EXPIRY + 8].copy_from_slice(&d[72..80]);
+    s[st::GENESIS..st::GENESIS + 32].copy_from_slice(&d[..st::CREATE_PK]);
+    s[st::PK_SEED..st::PK_SEED + 40].copy_from_slice(&d[st::CREATE_PK..st::CREATE_EXPIRY]);
+    s[st::EXPIRY..st::EXPIRY + 8].copy_from_slice(&d[st::CREATE_EXPIRY..st::CREATE_LINK_KEY]);
+    s[st::LINK_KEY..st::LINK_KEY + 32].copy_from_slice(&d[st::CREATE_LINK_KEY..st::CREATE_LEN]);
     s[st::BUMP] = bump;
     seat_event(event::REGISTER, &seat_addr, &s)
 }
@@ -1242,10 +1243,11 @@ fn settle(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     Ok(())
 }
 
-/// The owner of the request's seat, live ([`st::MAGIC`]) or closed ([`st::CLOSED_MAGIC`], whose
+/// The owner of the request's seat, live ([`st::MAGIC`]), retired ([`st::RETIRED_MAGIC`]: it
+/// released before the layout that names the link key) or closed ([`st::CLOSED_MAGIC`], whose
 /// tombstone keeps it).
 fn seat_owner(id: &Address, seat: &AccountView) -> Result<[u8; 32], ProgramError> {
-    if check(seat, id, st::LEN, &st::MAGIC).is_ok() {
+    if check(seat, id, st::LEN, &st::MAGIC).is_ok() || check(seat, id, st::RETIRED_LEN, &st::RETIRED_MAGIC).is_ok() {
         return arr(&seat.try_borrow()?, st::OWNER);
     }
     check(seat, id, st::CLOSED_LEN, &st::CLOSED_MAGIC)?;
@@ -1355,7 +1357,10 @@ fn close_seat(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     if !d.is_empty() {
         return Err(BAD);
     }
-    check(seat, id, st::LEN, &st::MAGIC)?;
+    // A retired seat closes as a live one does: its owner's rent is not held by a layout change.
+    if check(seat, id, st::RETIRED_LEN, &st::RETIRED_MAGIC).is_err() {
+        check(seat, id, st::LEN, &st::MAGIC)?;
+    }
     if seat.try_borrow()?[st::OWNER..st::OWNER + 32] != *owner.address().as_array() {
         return Err(SIGNER);
     }

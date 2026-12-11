@@ -313,7 +313,8 @@ pub fn verify_seat(
         return Err(SeatRefusal::Digest { record: *claim.doc_digest, document: digest });
     }
     let genesis: [u8; 32] = seat_data[st::GENESIS..st::GENESIS + 32].try_into().map_err(|_| SeatRefusal::Record)?;
-    let expected = pqtlsn_attest::binding::report_data(&pqtlsn_attest::host::HostSha, program, &genesis, claim.pk, claim.link_key_hash);
+    // No slot hash: nothing on-chain checks an off-chain document, so its age is the record's.
+    let expected = pqtlsn_attest::binding::report_data(&pqtlsn_attest::host::HostSha, program, &genesis, claim.pk, claim.link_key_hash, &[0; 32]);
     match roots {
         None => verify_document(claim.platform, doc, &expected, pins, policy),
         Some(r) => verify_document_under(claim.platform, doc, &expected, pins, policy, r),
@@ -369,7 +370,7 @@ mod tests {
     const NOW: i64 = 1_765_000_000;
 
     fn binding(pk: &[u8; 40]) -> [u8; 64] {
-        pqtlsn_attest::binding::report_data(&pqtlsn_attest::host::HostSha, &PROGRAM, &GENESIS, pk, &LINK)
+        pqtlsn_attest::binding::report_data(&pqtlsn_attest::host::HostSha, &PROGRAM, &GENESIS, pk, &LINK, &[0; 32])
     }
 
     fn seat_account(pk: &[u8; 40]) -> Vec<u8> {

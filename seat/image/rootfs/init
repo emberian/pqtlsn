@@ -34,8 +34,10 @@ done
 [ -n "$got" ] && say "network up on $got: $($bb ip -4 -o addr show dev "$got" | $bb awk '{print $4}')" || say "no DHCP lease on any interface"
 say "clock $($bb date -u +%Y-%m-%dT%H:%M:%SZ) (from the host)"
 
-# Diagnostics only: the measured-boot registers a vTPM shows, if there is one.
-for p in 4 9 11 12; do
+# Diagnostics only: the measured-boot registers a vTPM shows, if there is one. 4: the UKI and the
+# kernel; 9: the command line and initrd the kernel was given; 11: the UKI's sections; 12 and 13:
+# zero unless the host passed a command line or put files beside the UKI on the ESP.
+for p in 4 9 11 12 13; do
   f=/sys/class/tpm/tpm0/pcr-sha384/$p
   [ -r "$f" ] && say "tpm pcr-sha384 $p $($bb cat "$f")"
 done

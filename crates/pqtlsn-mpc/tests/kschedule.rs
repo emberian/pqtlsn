@@ -92,10 +92,10 @@ fn chain_ordered(engine: Engine, tag: &str) -> (Session, common::server::TestPki
     let _ = std::fs::remove_file(&journal);
     let key = pqtlsn_crypto::jorts::JortsKey::generate([4; 32], [5; 20]);
     let chain = Arc::new(FakeChain::default());
-    chain.add_seat(SEAT, OWNER, key.public_key());
+    let mldsa = pqtlsn_crypto::mldsa::SigningKey::generate(&mut Prg::from_os());
+    chain.add_seat(SEAT, OWNER, key.public_key(), &mldsa.public_key());
     chain.register(ACCT, SUBMITTER, 1_000, template_digest(&encode_template(&redact(REQUEST, &[PRIVATE]), &[PRIVATE])));
     let mut s = Session::unprepared(c, policy).unwrap();
-    let mldsa = pqtlsn_crypto::mldsa::SigningKey::generate(&mut Prg::from_os());
     s.set_identity(NOTARY, Arc::new(SeatIdentity { mldsa, jorts: Some(JortsSeat::new(key, Some(&journal)).unwrap()) }));
     s.parties[PROVER].set_chain(chain.clone(), Some(chain.clone()));
     s.parties[NOTARY].set_chain(chain.clone(), None);

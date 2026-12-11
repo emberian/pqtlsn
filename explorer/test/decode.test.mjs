@@ -23,6 +23,19 @@ test("a seat decodes by its magic and the generated offsets", () => {
   assert.equal(hex(s.PK_SEED), F.seat.PK_SEED);
   assert.equal(s.EPOCH, F.seat.EPOCH);
   assert.equal(String(s.EXPIRY), F.seat.EXPIRY);
+  assert.equal(s.LINK_KEY.length, 32, "the current layout carries the link key's hash");
+});
+
+test("a seat of the layout before the link key decodes as a retired seat, with no link key", () => {
+  const d = unhex(F.seat.data).slice(0, L.L.seat_consts.RETIRED_LEN);
+  d.set(new TextEncoder().encode(L.L.magic.seat_retired), 0);
+  const k = L.kind(d);
+  assert.equal(k.kind, "seat");
+  assert.equal(k.retired, true);
+  const s = L.seat(d);
+  assert.equal(hex(s.OWNER), F.seat.OWNER);
+  assert.equal(String(s.EXPIRY), F.seat.EXPIRY);
+  assert.equal(s.LINK_KEY, null);
 });
 
 test("a request decodes: head, queries, result rows, template, policy", () => {
@@ -70,7 +83,7 @@ test("another version of a layout is unknown, never decoded", () => {
   assert.equal(k.family, "request");
   assert.equal(k.version, "Z");
   const s = unhex(F.seat.data);
-  s[7] = "2".charCodeAt(0);
+  s[7] = "9".charCodeAt(0);
   assert.equal(L.kind(s).kind, "unknown");
 });
 

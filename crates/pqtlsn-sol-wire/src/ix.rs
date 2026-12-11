@@ -18,9 +18,12 @@ use crate::statement::STATEMENT_LEN;
 // held in a set's vault, closing a set) are retired with them.
 
 /// `[owner s w, seat w, key w, system]` `genesis (32), pk_seed (20), pk_root (20), expiry_slot
-/// u64` ([`crate::account::seat::CREATE_LEN`] bytes): the owner creates its seat at the PDA of
+/// u64, link key hash (32)` ([`crate::account::seat::created`],
+/// [`crate::account::seat::CREATE_LEN`] bytes): the owner creates its seat at the PDA of
 /// [`crate::account::seat::digest`] of its key and these bytes, and the record of its Jorts key
-/// (`key`, [`crate::account::KEY_SEED`]; refused if the key has one), paying both rents.
+/// (`key`, [`crate::account::KEY_SEED`]; refused if the key has one), paying both rents. The link
+/// key hash names the seat's ML-DSA-87 link key for the seat's life
+/// ([`crate::account::seat::LINK_KEY`]).
 pub const CREATE_SEAT: u8 = 31;
 /// `[payer s w, seat w, key w, system]` `new_pk_seed (20), new_pk_root (20), new_expiry_slot u64,
 /// sig (868)`; anyone posts it, the signature is by the seat's current (unexpired) key, with a leaf

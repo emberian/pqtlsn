@@ -4,13 +4,14 @@
 # vTPM's PCR 4 and PCR 11 check measure.py's offline digests.
 #
 #   seat/image/boot-dev.sh [seat.efi]     -> seat/image/target/boot/serial.log
+#   (default: the release image of SEAT_DEPLOYMENT, target/out/<deployment>/seat.efi)
 #
 # Needs qemu-system-x86_64, OVMF (OVMF_CODE_4M.fd / OVMF_VARS_4M.fd), swtpm and /dev/kvm. The UKI
 # sits alone on a FAT disk as \EFI\BOOT\BOOTX64.EFI, the way a cloud image's ESP holds it; no boot
 # option passes a command line, so the stub uses the one in the UKI.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd -P)"
-uki="${1:-$here/target/out/seat.efi}"
+uki="${1:-$here/target/out/${SEAT_DEPLOYMENT:?name the image: a seat.efi as the argument, or SEAT_DEPLOYMENT for target/out/<deployment>/seat.efi}/seat.efi}"
 w="$here/target/boot"
 ovmf="${OVMF_DIR:-/usr/share/OVMF}"
 rm -rf "$w"
@@ -40,4 +41,5 @@ if [ -f "$w/swtpm.pid" ] && kill -0 "$(cat "$w/swtpm.pid")" 2>/dev/null; then
   pid="$(cat "$w/swtpm.pid")"
   if tr '\0' ' ' < "/proc/$pid/cmdline" | grep -q "$w/swtpm.sock"; then kill "$pid"; fi
 fi
-grep -a 'pqtlsn' "$w/serial.log" || true
+# The daemon's lines (JSON, one per event), without the firmware's event log.
+grep -a -o '{"t":[0-9]*,"ev":.*' "$w/serial.log" | grep -v '"ev":"event_log"' || true

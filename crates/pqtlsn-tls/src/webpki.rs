@@ -78,6 +78,20 @@ pub enum Roots {
     Custom(Vec<Vec<u8>>),
 }
 
+impl Roots {
+    /// Whether every explicit root is a certificate usable as a trust anchor: what a configuration
+    /// that names root files is checked for when it is read, not at the first handshake.
+    pub fn check(&self) -> Result<()> {
+        if let Roots::Custom(ders) = self {
+            for d in ders {
+                webpki::anchor_from_trusted_cert(&CertificateDer::from(d.as_slice()))
+                    .map_err(|e| Error::Certificate(format!("unusable trust anchor: {e:?}")))?;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Verify the server's exact transmitted chain to `roots`, its SAN for `hostname`, and its TLS 1.3
 /// `CertificateVerify` signature over `signed_content`.
 ///

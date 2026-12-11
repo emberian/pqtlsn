@@ -19,11 +19,20 @@
 //! ([`collateral`]) that the program stores in accounts and a reader keeps in memory, so both
 //! evaluate the same bytes.
 //!
-//! The algorithm follows Intel's DCAP quote verification as `dcap-qvl` 0.5 implements it (TCB
-//! levels ordered by SGX SVNs, PCE SVN, then TDX SVNs; the first level every SVN dominates; the TDX
-//! module identity `TDX_<TEE_TCB_SVN[1]>` overriding the module's expected signer and attributes
-//! and supplying the module's status; statuses merged by severity), tested against it on real
-//! quotes.
+//! The algorithm follows Intel's DCAP quote verification as `dcap-qvl` 0.7.1 implements it: TCB
+//! levels ordered by SGX SVNs, PCE SVN, then TDX SVNs; the first level every SVN meets, TDX
+//! components 0 and 1 left to the TDX module identity `TDX_<TEE_TCB_SVN[1]>` when the module's
+//! version is not 0; that identity overriding the module's expected signer and attributes and
+//! supplying the module's status; a QE or module status changing the platform's only when it is
+//! `OutOfDate` or `Revoked` ([`converge`]); a TD 1.5 report's current TCB (`TEE_TCB_SVN2`)
+//! appraised beside its launch TCB ([`relaunch`]). It is tested against the library's vectors.
+//! Where this checker is stricter than the library, [`verify`] says so.
+//!
+//! **Evidence formats.** A registration names its evidence format ([`EVIDENCE_TDX_ECDSA_P256`] is
+//! the only one) and a pass records the signature algorithm of the chain that admitted it
+//! ([`ALG_ECDSA_P256_SHA256`]). Intel has said TDX gets ML-DSA attestation on a later hardware
+//! generation only; a second format is a second checker beside [`verify::check`] under its own
+//! format number, and nothing recorded about seats admitted under this one changes.
 
 #![no_std]
 
@@ -66,7 +75,8 @@ pub enum Error {
     Mismatch(&'static str),
     /// No TCB level the platform reaches, or a status worse than accepted.
     Tcb(&'static str),
-    /// The TD's attributes refuse it (debug, reserved bits, no SEPT_VE_DISABLE, a service TD).
+    /// The TD's attributes refuse it (debug or profiling, reserved bits, migratable, no
+    /// SEPT_VE_DISABLE, a service TD).
     Attributes(&'static str),
     /// `REPORTDATA` is not the binding of the seat's key.
     Binding,
@@ -95,6 +105,82 @@ pub const STATUS_CONFIGURATION_AND_SW_HARDENING_NEEDED: u8 = 3;
 pub const STATUS_OUT_OF_DATE: u8 = 4;
 pub const STATUS_OUT_OF_DATE_CONFIGURATION_NEEDED: u8 = 5;
 pub const STATUS_REVOKED: u8 = 6;
+/// TD 1.5 only: the TD was launched on an out-of-date TCB and its current TCB (after a
+/// TD-preserving module update) is not out of date. Never in collateral; never accepted here (a
+/// seat keeps nothing across a boot, so relaunching costs it nothing).
+pub const STATUS_TD_RELAUNCH_ADVISED: u8 = 7;
+pub const STATUS_TD_RELAUNCH_ADVISED_CONFIGURATION_NEEDED: u8 = 8;
+
+/// Converge a platform status with the status of a component (the QE, or the TDX module), as
+/// Intel's QVL does (`convergeTcbStatuses`): only an `OutOfDate` or `Revoked` component changes it.
+#[must_use]
+pub const fn converge(platform: u8, component: u8) -> u8 {
+    match (component, platform) {
+        (STATUS_REVOKED, _) => STATUS_REVOKED,
+        (STATUS_OUT_OF_DATE, STATUS_UP_TO_DATE | STATUS_SW_HARDENING_NEEDED) => STATUS_OUT_OF_DATE,
+        (STATUS_OUT_OF_DATE, STATUS_CONFIGURATION_NEEDED | STATUS_CONFIGURATION_AND_SW_HARDENING_NEEDED) => STATUS_OUT_OF_DATE_CONFIGURATION_NEEDED,
+        _ => platform,
+    }
+}
+
+/// The status of a TD 1.5 from its launch status and its current one, as Intel's QVL does
+/// (`checkForRelaunch`): launched out of date, no longer out of date, is "relaunch advised".
+#[must_use]
+pub const fn relaunch(launch: u8, current: u8) -> u8 {
+    const fn needs_configuration(s: u8) -> bool {
+        matches!(
+            s,
+            STATUS_CONFIGURATION_NEEDED
+                | STATUS_OUT_OF_DATE_CONFIGURATION_NEEDED
+                | STATUS_CONFIGURATION_AND_SW_HARDENING_NEEDED
+                | STATUS_TD_RELAUNCH_ADVISED_CONFIGURATION_NEEDED
+        )
+    }
+    match (launch, current) {
+        (
+            STATUS_OUT_OF_DATE | STATUS_OUT_OF_DATE_CONFIGURATION_NEEDED,
+            STATUS_UP_TO_DATE | STATUS_SW_HARDENING_NEEDED | STATUS_CONFIGURATION_NEEDED | STATUS_CONFIGURATION_AND_SW_HARDENING_NEEDED,
+        ) => {
+            if needs_configuration(launch) || needs_configuration(current) {
+                STATUS_TD_RELAUNCH_ADVISED_CONFIGURATION_NEEDED
+            } else {
+                STATUS_TD_RELAUNCH_ADVISED
+            }
+        }
+        _ => launch,
+    }
+}
+
+/// The evidence format of an Intel TDX DCAP quote (version 4 or 5) with an ECDSA P-256
+/// attestation key and a PCK certificate chain: what [`verify::check`] checks.
+pub const EVIDENCE_TDX_ECDSA_P256: u8 = 1;
+/// The signature algorithm of every link of that chain (root, CA, PCK, QE, attestation key,
+/// collateral): ECDSA P-256 with SHA-256. Classical: a quantum adversary forges it.
+pub const ALG_ECDSA_P256_SHA256: u8 = 1;
+
+/// How old the collateral a quote is checked against may be, in seconds: the TCB info's and the
+/// QE identity's `issueDate` and the PCK CRL's `thisUpdate` (Intel's PCS makes all three anew for
+/// each request, so a fetch is seconds old). Intel's own bound is `nextUpdate`, 30 days after
+/// issue: for that long a stalled or hostile poster could keep a platform's old verdict alive
+/// after Intel changed it. Seven days is the bound NEAR adopted for the same reason
+/// (`near/mpc` issue 3042); it leaves a keeper that posts daily six days of outage. The root CRL
+/// is exempt: Intel issues it about once a year, and it is bounded by its `nextUpdate`.
+pub const MAX_COLLATERAL_AGE_S: i64 = 7 * 86_400;
+
+/// How long a registration counts, in seconds. A registration is a check of one quote against
+/// the collateral held that day; after this long the seat must present a fresh quote (bound to
+/// a recent slot hash) and be checked against the collateral held then. Two days is the
+/// shortest period a peer uses (NEAR's `verify_tee`; Switchboard re-verifies in 7 days, Oasis in
+/// epochs): with [`MAX_COLLATERAL_AGE_S`] a verdict Intel withdrew stops counting within 9 days
+/// at worst, against 30 days and never. It is not shorter because a seat re-registers itself
+/// daily and one missed day (its RPC provider down, the chain congested) must not end it.
+pub const ATTESTATION_PERIOD_S: i64 = 2 * 86_400;
+
+/// The longest `nextUpdate − issueDate` of a TCB info or QE identity (Intel's is 30 days), and
+/// the largest `tcbEvaluationDataNumber` (Intel's is 20 as of 2026-12 and rises by one per TCB
+/// recovery). Bounds on what a stolen TCB Signing key could post before Intel revokes it.
+pub const MAX_COLLATERAL_VALIDITY_S: i64 = 35 * 86_400;
+pub const MAX_TCB_EVAL: u32 = 4096;
 
 /// The worst merged status a pass accepts. `SWHardeningNeeded` means Intel knows of an attack the
 /// platform's microcode cannot close and software must mitigate; the status is stored, so a

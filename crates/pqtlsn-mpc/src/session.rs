@@ -205,6 +205,14 @@ pub trait HandshakeEngine {
     fn client_update_secret(&self) -> Option<Vec<u8>> {
         None
     }
+    /// Before the handshake, once the request is known: let the engine do what of the request's
+    /// encryption needs no key yet ([`SessionParty::garble_request`]: under the asymmetric engine
+    /// the first record's stage is garbled, so its tables cross the link while the `ServerHello`
+    /// is on its way and not between the client `Finished` and the request). The session then
+    /// encrypts this request and no other. Engines with nothing to prepare do nothing.
+    fn prepare_request(&mut self, _server_name: &str, _plaintext: &[u8], _private: &[Range<usize>]) -> Result<()> {
+        Ok(())
+    }
     /// The commitment to all request records so far, as the seats compute it.
     fn request_commitment(&self) -> [u8; 32];
     /// [`pqtlsn_tls::request::template_digest`] of the request every party checked; all zero

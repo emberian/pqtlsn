@@ -1,0 +1,130 @@
+// The demo pages' encoders against the Rust clients' bytes (fixtures.json, printed by
+// `cd sol && SOL_PQTLSN_DREGG_MINT=… SOL_PQTLSN_BUILDER=… cargo run -q -p pqtlsn-sol-client --example
+// apps_fixtures > apps/test/fixtures.json`): the Cargo.lock reading, the entries digest, every
+// lockfile-attestation instruction, the escrow's Propose (and the terms hash of the bet it makes),
+// its other instructions, a pool request's CreateRequest, and a placeholder seat's CreateSeat.
+// The modules are imported from the site as seat/site.mjs assembles it, so their relative imports
+// resolve as they do when published.
+//
+//   node --test sol/apps/test/encode.test.mjs
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, dirname } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const here = dirname(fileURLToPath(import.meta.url));
+const root = join(here, "..", "..", "..");
+const site = mkdtempSync(join(tmpdir(), "pqtlsn-apps-site-"));
+execFileSync("node", [join(root, "seat", "site.mjs"), "--no-build", "--out", site], { stdio: "ignore", env: { ...process.env, SEAT_COMMIT: "test" } });
+process.on("exit", () => rmSync(site, { recursive: true, force: true }));
+const mod = (p) => import(pathToFileURL(join(site, "sol", p)).href);
+
+const F = JSON.parse(readFileSync(join(here, "fixtures.json"), "utf8"));
+const L = JSON.parse(readFileSync(join(site, "sol", "explorer", "layouts.json"), "utf8"));
+const S = JSON.parse(readFileSync(join(site, "sol", "explorer", "layouts-sol.json"), "utf8"));
+const { b58encode, b58decode, hex, unhex, utf8 } = await mod("explorer/codec.js");
+const { findProgramAddress } = await mod("solana.js");
+const pda = (seeds, program) => findProgramAddress(seeds, typeof program === "string" ? b58decode(program) : program);
+const lf = await mod("lib/lockfile.js");
+const es = await mod("lib/escrow.js");
+
+/** An instruction as the fixtures print it. */
+const asJson = (ix) => ({ program: b58encode(ix.program), data: hex(ix.data), keys: ix.keys.map((k) => [b58encode(k.key), k.signer, k.writable]) });
+
+test("a Cargo.lock is read as the Rust client reads it", () => {
+  const lock = lf.parseLock(F.lockfile.text);
+  assert.deepEqual(lock.entries.map((e) => [e.crate, e.version, hex(e.checksum)]), F.lockfile.entries);
+  assert.deepEqual(lock.others, F.lockfile.others);
+  assert.deepEqual(lock.paths, F.lockfile.paths);
+  assert.equal(hex(lock.sha256), F.lockfile.sha256);
+  assert.equal(hex(lf.entriesDigest(lock.entries)), F.lockfile.digest);
+  assert.equal(lf.heapLen(lock.entries), F.lockfile.heap_len);
+  assert.equal(S.lockfile.attestation.len + lock.entries.length * S.lockfile.entry.len + lf.heapLen(lock.entries), F.lockfile.account_len);
+  assert.deepEqual(lf.postBatches(lock.entries, 60).map(hex), F.lockfile.post_batches_60);
+});
+
+test("a lockfile without a crates.io checksum, or with a name the sentry cannot read, is refused", () => {
+  assert.throws(() => lf.parseLock('[[package]]\nname = "a"\nversion = "1.0.0"\nsource = "registry+https://github.com/rust-lang/crates.io-index"\n'), /checksum/);
+  assert.throws(() => lf.parseLock(`[[package]]\nname = "1bad"\nversion = "1.0.0"\nsource = "sparse+https://index.crates.io/"\nchecksum = "${"ab".repeat(32)}"\n`), /sentry reads/);
+});
+
+test("every lockfile-attestation instruction is the Rust client's", async () => {
+  const X = F.lockfile;
+  const ix = new lf.AttIx({ program: X.program, mint: F.mint, pda });
+  const lock = lf.parseLock(X.text);
+  const t = { subject: X.subject, quorum: X.terms.quorum, seats: X.seats, bounty: BigInt(X.terms.bounty), deadlineSlots: BigInt(X.terms.deadline_slots),
+    flagBounty: BigInt(X.terms.flag_bounty), watchPool: BigInt(X.terms.watch_pool), watchSlots: BigInt(X.terms.watch_slots), osvSentry: X.osv_sentry };
+  assert.deepEqual(asJson(await ix.create(X.payer, X.attestation, X.sentry, t, lock, X.payer)), X.create);
+  assert.deepEqual(lf.postBatches(lock.entries, 900).map((b) => asJson(ix.post(X.payer, X.attestation, b))), X.post);
+  const payerToken = await ix.ata(X.payer);
+  assert.equal(b58encode(payerToken), F.ata);
+  assert.deepEqual(asJson(await ix.fill(X.attestation, X.seat_reading, payerToken, 1)), X.fill);
+  assert.deepEqual(asJson(await ix.seal(X.payer, X.attestation, payerToken)), X.seal);
+  assert.deepEqual(asJson(await ix.reclaim(X.attestation, payerToken)), X.reclaim);
+  assert.deepEqual(asJson(await ix.close(X.payer, X.attestation, payerToken)), X.close);
+  assert.deepEqual(asJson(await ix.createAta(X.payer, X.seats[1])), X.create_ata);
+  assert.equal(b58encode(await ix.escrow(X.attestation)), X.escrow);
+  assert.equal(b58encode(await ix.programData(X.subject)), X.program_data);
+  assert.equal(b58encode(await ix.flagAddress(X.attestation, 1, S.lockfile.consts.ADVISORY)), X.flag_address);
+  const e0 = lock.entries[0];
+  const art = await lf.artifactAddress(pda, X.sentry_program, X.sentry, e0.crate, e0.version);
+  assert.equal(b58encode(art), X.artifact);
+  assert.equal(b58encode(await lf.seatReadingAddress(pda, X.sentry_program, art, X.seats[0])), X.seat_reading);
+});
+
+test("a crates.io reading's request template is the sentry's", () => {
+  const X = F.lockfile.sentry_template;
+  const t = es.getTemplate(`https://crates.io/api/v1/crates/${X.crate}/${X.version}`);
+  assert.equal(hex(t.digest), X.crates_io);
+});
+
+test("the escrow's Propose, its terms hash and its other instructions are the Rust client's", async () => {
+  const X = F.escrow;
+  const eix = new es.EscrowIx({ program: X.program, mint: F.mint, pda });
+  assert.equal(hex(es.encodeQuery(L, { pointer: "/result/unixtime", type: "number" })), X.query_number);
+  assert.equal(hex(es.encodeQuery(L, { pointer: "/a/0/b-c", type: "string", maxBody: 4096, requireDate: true })), X.query_string);
+  const keys = [unhex(X.keys.slice(0, 64)), unhex(X.keys.slice(64))];
+  const p = { partyB: X.party_b, id: 77n, stakeA: 40_000_000n, stakeB: 60_000_000n, notBefore: 1_796_900_000, acceptDeadlineSlot: 1000n, windowSlots: 25n, expirySlot: 5000n,
+    maxSkewS: 600, rule: es.RULES.ge, q: 1, nNeutral: 2, nameOnly: false, keys, strikeKind: es.TYPES.number, strike: "1796899999.5", queryIndex: 0,
+    baseProgram: X.base, template: unhex(X.template), name: "api.kraken.com", query: unhex(X.query_number) };
+  const aToken = await pda([b58decode(X.party_a), b58decode("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"), b58decode(F.mint)], "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL");
+  const bToken = await pda([b58decode(X.party_b), b58decode("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"), b58decode(F.mint)], "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL");
+  assert.deepEqual(asJson(await eix.propose(X.party_a, aToken[0], X.seats, p)), X.propose);
+  const bet = await eix.bet(X.party_a, X.party_b, 77n);
+  assert.equal(b58encode(bet), X.bet_address);
+  assert.equal(b58encode(await eix.vault(bet)), X.vault);
+  // The bet the program writes from these terms, read back: its terms hash, recomputed here.
+  const d = new Uint8Array(S.escrow.bet.len);
+  d.set(utf8(S.escrow.bet.magic), 0);
+  d.set(unhex(X.bet_terms), S.escrow.consts.TERMS);
+  const b = es.decodeBet(d, S);
+  assert.equal(hex(b.termsHashComputed), X.terms_hash);
+  assert.equal(hex(b.topicId), X.topic_id);
+  assert.deepEqual([b.partyA, b.partyB, b.strike, b.name, b.seatA, b.seatB, b.neutral], [X.party_a, X.party_b, "1796899999.5", "api.kraken.com", ...X.seats.slice(0, 2), X.seats.slice(2)]);
+  assert.deepEqual(es.readQuery(L, b.query), { pointer: "/result/unixtime", type: "number", contentType: "application/json", maxBody: 65536, requireDate: false });
+  const th = unhex(X.terms_hash);
+  assert.deepEqual(asJson(await eix.accept(X.party_b, bet, bToken[0], th)), X.accept);
+  assert.deepEqual(asJson(eix.submit(X.party_b, bet, b58decode(F.escrow.submit.keys[2][0]))), X.submit);
+  assert.deepEqual(asJson(await eix.concede(X.party_b, bet, aToken[0])), X.concede);
+  assert.deepEqual(asJson(await eix.settle(X.party_b, bet, aToken[0], bToken[0])), X.settle);
+  assert.deepEqual(asJson(await eix.cancel(X.party_b, bet, aToken[0], X.party_a)), X.cancel);
+  assert.deepEqual(asJson(await eix.close(X.party_b, bet, aToken[0], X.party_a)), X.close);
+});
+
+test("a pool request asking a bet's question, and a placeholder seat, are the Rust client's", async () => {
+  const X = F.pool;
+  const reqTok = (await pda([b58decode(X.requester), b58decode("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"), b58decode(F.mint)], "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"))[0];
+  const { ix, request, escrow } = await es.poolRequestIx({ L, pda, program: X.program, mint: b58decode(F.mint), builderToken: b58decode(X.builder_token) }, b58decode(X.requester), reqTok, b58decode(X.seat),
+    { nonce: 123456789n, proverFee: 5n, seatFee: 6n, deadlineSlot: 999999n, claimWindow: 150n, prover: X.prover, spki: new Uint8Array(32).fill(0x33), name: "api.kraken.com",
+      templateBytes: Uint8Array.of(0, 0, 0, 1, 0x58, 0, 0, 0, 0), url: X.url, query: unhex(F.escrow.query_number) });
+  assert.deepEqual(asJson(ix), X.create_request);
+  assert.equal(b58encode(request), X.request);
+  assert.equal(b58encode(escrow), X.escrow);
+  const seat = await es.createSeatIx({ L, pda, program: X.program }, b58decode(X.requester), unhex(X.genesis), unhex(X.pk), BigInt(X.expiry), new Uint8Array(32).fill(0x66));
+  assert.deepEqual(asJson(seat.ix), X.create_seat);
+  assert.equal(b58encode(seat.seat), X.seat_address);
+});

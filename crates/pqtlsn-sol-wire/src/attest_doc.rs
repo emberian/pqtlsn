@@ -168,7 +168,7 @@ mod tests {
         let s = seat(9, 100);
         let r = rec(&a, 9, PLATFORM_SNP, b"https://example.org/doc");
         for root in [crate::attest::INTEL_ROOT, crate::attest::TEST_ROOT] {
-            assert!(crate::attest::attested_seat(&a, &s, &r, 0, &root).is_none());
+            assert!(crate::attest::attested_seat(&a, &s, &r, 0, 0, &root).is_none());
         }
     }
 

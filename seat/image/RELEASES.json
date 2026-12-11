@@ -1,0 +1,5 @@
+{
+ "format": 1,
+ "about": "Every released seat image: its commit, what a rebuild of that commit must give, and each measurement seen for it on real hardware with its evidence. seat/image/verify.sh checks a rebuild against it; seat/image/releases.py lint checks the file against itself. Nothing is listed that was not built from a commit by build.sh's release variant.",
+ "releases": []
+}

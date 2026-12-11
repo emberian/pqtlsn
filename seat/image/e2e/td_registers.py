@@ -18,11 +18,25 @@ How each register is emulated, beside what real TDX puts there:
   RTMR2  real: PCR 8-15 events: systemd-stub's sections (and, without a vTPM, the kernel's).
          here: measure.py's "TD with vTPM" model, = PCR 11, which the vTPM's PCR 11 must equal.
 
-measurement = SHA-256(MRTD || RTMR0 || RTMR1 || RTMR2), as pqtlsn_attest::binding::measurement.
+  RTMR3, MRCONFIGID, MROWNERCONFIG: zero, as the image leaves RTMR3 and as a host that sets nothing leaves the
+         other two. TDATTRIBUTES: SEPT_VE_DISABLE alone. XFAM: the test PKI's (pqtlsn_attest::test_pki::Spec).
+
+measurement = SHA-256("pqtlsn/measurement/v2" || MRTD || RTMR0 || RTMR1 || RTMR2 || RTMR3 || MRCONFIGID ||
+MROWNERCONFIG || TDATTRIBUTES || XFAM), as pqtlsn_attest::binding::measurement (version 2).
 """
 import argparse
 import hashlib
 import json
+
+
+# What pqtlsn_attest::test_pki::Spec::default() puts in a TD report beside the registers above.
+TD_ATTRIBUTES = bytes([0, 0, 0, 0x10, 0, 0, 0, 0])
+XFAM = bytes([0xE7, 0x02, 0x06, 0, 0, 0, 0, 0])
+
+
+def measurement(mrtd, rtmr0, rtmr1, rtmr2, td_attributes=TD_ATTRIBUTES):
+    zero = b"\0" * 48
+    return hashlib.sha256(b"pqtlsn/measurement/v2" + mrtd + rtmr0 + rtmr1 + rtmr2 + zero + zero + zero + td_attributes + XFAM).hexdigest()
 
 
 def extend(reg, data):
@@ -47,7 +61,7 @@ def main():
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
     mrtd, r0, r1, r2 = registers(json.load(open(a.measure)), a.ovmf, a.smp, a.mem)
-    m = hashlib.sha256(mrtd + r0 + r1 + r2).hexdigest()
+    m = measurement(mrtd, r0, r1, r2)
     with open(a.out, "w") as f:
         json.dump({"mrtd": mrtd.hex(), "rtmr": [r0.hex(), r1.hex(), r2.hex()], "issued": a.issued}, f)
     print(json.dumps({"measurement": m, "mrtd": mrtd.hex(), "rtmr0": r0.hex(), "rtmr1": r1.hex(), "rtmr2": r2.hex()}))

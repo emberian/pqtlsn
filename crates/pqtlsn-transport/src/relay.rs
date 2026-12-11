@@ -6,9 +6,12 @@
 //! **Who may use a relay.** Whom its [`ClaimCheck`] admits. The one built is [`Listed`], an
 //! operator's relay: it serves the provers whose ML-DSA-87 keys its operator listed (each proves
 //! its key over the relay's fresh challenge) and nobody else, whatever the session, so it needs no
-//! chain. A seat's link through it is no weaker than a direct one: the session's link is sealed
-//! end to end (ML-KEM-1024, then the prover's signed hello, `pqtlsn_mpc::remote`), and every seat
-//! refuses unsealed links, so the relay carries ciphertext it cannot read or alter unnoticed.
+//! chain. A seat's link through it is no weaker than a direct one, for a prover that names its
+//! seat (`pqtlsn_mpc::remote::SeatKey`: the link key the request's seat account holds): the far
+//! end must present that key in the hello and hold it in the sealed link (ML-KEM-1024 under both
+//! ML-DSA-87 keys), and every seat refuses unsealed links, so the relay carries ciphertext it
+//! cannot read or alter unnoticed and cannot answer as the seat. For a prover that takes the key
+//! as presented, the relay, which sees the ticket, can be the seat.
 //! A check could instead read a chain (a sol-pqtlsn request's claim naming its relay: the
 //! [`Claim::Claimed`] case). Then a session may run unclaimed for a while, under the same bounds
 //! as a prover's own endpoint (the browser link's admission permit: per source, pool size,

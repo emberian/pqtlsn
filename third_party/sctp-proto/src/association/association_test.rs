@@ -3433,156 +3433,6 @@ fn test_retransmission_does_not_send_buffered_reconfigs() {
     );
 }
 
-/// A chunk overtaken by later ones gets its third miss indication (and with it fast
-/// retransmit and the window reduction) only once srtt + srtt/4 has passed since it was sent;
-/// with the tolerance off, at once.
-/// Review S3 (Devin, transports): the minimum RTT that bounds pacing is a windowed minimum. A
-/// path whose round trip grows from 10 ms to 500 ms is paced at its new RTT once the window has
-/// passed, while a short-lived larger sample inside the window does not loosen the bound.
-#[test]
-fn test_pacing_min_rtt_ages_out_after_a_route_change() {
-    let now = Instant::now();
-    let mut a = create_association(TransportConfig::default().with_pacing(true));
-    a.rto_mgr.srtt = 500;
-    a.note_min_rtt(Duration::from_millis(10), now);
-    a.note_min_rtt(Duration::from_millis(500), now + Duration::from_secs(1));
-    let rate_at = |a: &Association| a.pacing_rate().unwrap() / f64::from(a.cwnd);
-    // Inside the window: twice the 10 ms minimum, not the 500 ms srtt.
-    let gain = if a.cwnd < a.ssthresh { 2.0 } else { 1.25 };
-    assert!((rate_at(&a) - gain / 0.020).abs() < 1e-6, "{}", rate_at(&a));
-    // Past the window, only 500 ms samples: the bound follows the path.
-    let later = now + MIN_RTT_WINDOW;
-    a.note_min_rtt(Duration::from_millis(500), later + Duration::from_secs(1));
-    a.note_min_rtt(Duration::from_millis(520), later + Duration::from_secs(2));
-    assert_eq!(a.min_rtt.map(|(m, _)| m), Some(Duration::from_millis(500)));
-    assert!((rate_at(&a) - gain / 0.500).abs() < 1e-6, "{}", rate_at(&a));
-}
-
-/// Review S2 (Devin, transports): while HyStart++ runs unpaced, one SACK grows cwnd by at most
-/// 8 * SMSS (RFC 9406 L = 8); paced, or once HyStart++ is over, by up to cwnd as before.
-#[test]
-fn test_hystart_caps_unpaced_slow_start_growth_per_sack() {
-    let config = |paced| {
-        TransportConfig::default()
-            .with_hystart(true)
-            .with_pacing(paced)
-    };
-    let mut unpaced = create_association(config(false));
-    unpaced.cwnd = 100 * unpaced.mtu;
-    let acked = 20 * unpaced.mtu;
-    assert_eq!(unpaced.slow_start_increase(acked), 8 * unpaced.mtu);
-    let mut paced = create_association(config(true));
-    paced.cwnd = 100 * paced.mtu;
-    assert_eq!(paced.slow_start_increase(acked), acked);
-    unpaced.hystart.done = true;
-    assert_eq!(unpaced.slow_start_increase(acked), acked);
-}
-
-#[test]
-fn test_fast_retransmit_waits_out_reordering() -> Result<()> {
-    let now = Instant::now();
-    for tolerance in [true, false] {
-        let cumulative_tsn = 10;
-        let mut a = association_with_inflight_data(cumulative_tsn, now);
-        a.reorder_tolerance = tolerance;
-        a.rto_mgr.srtt = 100;
-        let htna = cumulative_tsn.wrapping_add(3);
-        a.outbound_queue.mark_as_acked(htna);
-        for offset in [1, 2] {
-            a.outbound_queue
-                .get_mut(cumulative_tsn.wrapping_add(offset))
-                .unwrap()
-                .miss_indicator = 2;
-        }
-        let cwnd = a.cwnd;
-
-        // 60 ms after sending: inside the reordering window.
-        a.process_fast_retransmission(
-            cumulative_tsn,
-            htna,
-            false,
-            now + Duration::from_millis(60),
-        )?;
-        if tolerance {
-            assert!(!a.in_fast_recovery);
-            assert!(!a.will_retransmit_fast);
-            assert_eq!(a.cwnd, cwnd);
-            for offset in [1, 2] {
-                let c = a
-                    .outbound_queue
-                    .get(cumulative_tsn.wrapping_add(offset))
-                    .unwrap();
-                assert_eq!(c.miss_indicator, 2);
-            }
-            // 130 ms: past srtt + srtt/4 = 125 ms, so the next SACK reporting the gap counts.
-            a.process_fast_retransmission(
-                cumulative_tsn,
-                htna,
-                false,
-                now + Duration::from_millis(130),
-            )?;
-        }
-        assert!(a.in_fast_recovery);
-        assert!(a.will_retransmit_fast);
-        for offset in [1, 2] {
-            let c = a
-                .outbound_queue
-                .get(cumulative_tsn.wrapping_add(offset))
-                .unwrap();
-            assert_eq!(c.miss_indicator, 3);
-        }
-    }
-    Ok(())
-}
-
-/// Review S1 (Devin, transports): a third miss indication held back by the reordering window is
-/// counted by a timer when the window ends, not only by a later SACK: at the tail of a flight no
-/// later SACK comes, and the loss would otherwise wait for T3-rtx.
-#[test]
-fn test_held_back_third_miss_is_counted_when_its_window_ends() -> Result<()> {
-    let now = Instant::now();
-    let cumulative_tsn = 10;
-    let mut a = association_with_inflight_data(cumulative_tsn, now);
-    a.rto_mgr.srtt = 100;
-    let htna = cumulative_tsn.wrapping_add(3);
-    a.outbound_queue.mark_as_acked(htna);
-    for offset in [1, 2] {
-        a.outbound_queue
-            .get_mut(cumulative_tsn.wrapping_add(offset))
-            .unwrap()
-            .miss_indicator = 2;
-    }
-    let cwnd = a.cwnd;
-    // The third indication at 60 ms is held back; the timer is due at srtt + srtt/4 = 125 ms.
-    a.process_fast_retransmission(cumulative_tsn, htna, false, now + Duration::from_millis(60))?;
-    assert!(!a.in_fast_recovery);
-    assert_eq!(
-        a.reorder_wait.map(|(at, _)| at),
-        Some(now + Duration::from_millis(125))
-    );
-    assert!(
-        a.poll_timeout()
-            .is_some_and(|t| t <= now + Duration::from_millis(125))
-    );
-    // Before it is due: nothing.
-    a.handle_timeout(now + Duration::from_millis(100));
-    assert!(!a.in_fast_recovery);
-    assert_eq!(a.cwnd, cwnd);
-    // No further SACK; at 130 ms the timer counts both held-back chunks.
-    a.handle_timeout(now + Duration::from_millis(130));
-    assert!(a.in_fast_recovery);
-    assert!(a.will_retransmit_fast);
-    assert!(a.reorder_wait.is_none());
-    for offset in [1, 2] {
-        let c = a
-            .outbound_queue
-            .get(cumulative_tsn.wrapping_add(offset))
-            .unwrap();
-        assert_eq!(c.miss_indicator, 3);
-    }
-    Ok(())
-}
-
 fn association_with_inflight_data(cumulative_tsn_ack_point: u32, now: Instant) -> Association {
     let mut a = Association {
         state: AssociationState::Established,
@@ -3720,6 +3570,38 @@ fn test_fast_retransmission_wraps_tsn() -> Result<()> {
     Ok(())
 }
 
+/// Paced, DATA goes at gain * cwnd / srtt: after a burst of two packets the next chunk waits,
+/// and `poll_timeout` reports when it may go. Without an RTT sample nothing is paced.
+#[test]
+fn test_pacing_spaces_data_at_cwnd_per_srtt() {
+    let now = Instant::now();
+    let mut a = create_association(TransportConfig::default().with_pacing(true));
+    let len = a.mtu as usize - DATA_CHUNK_HEADER_SIZE as usize;
+    assert!(a.pace(len, now) && a.pace(len, now) && a.pace(len, now));
+    // Idle for a second before `now`.
+    a.pacing_next = Some(now - Duration::from_secs(1));
+    a.rto_mgr.srtt = 100;
+    a.cwnd = 10 * a.mtu;
+    a.ssthresh = a.cwnd;
+    // 1.25 * 10 packets per 100 ms: one packet per 8 ms, and the idle time is worth two more.
+    assert!(a.pace(len, now));
+    assert!(a.pace(len, now));
+    assert!(a.pace(len, now));
+    assert!(!a.pace(len, now));
+    assert!(a.pacing_blocked);
+    let next = a.pacing_next.unwrap();
+    assert!(
+        next > now && next <= now + Duration::from_millis(9),
+        "{:?}",
+        next - now
+    );
+    assert!(a.poll_timeout().is_some_and(|t| t <= next));
+    assert!(a.pace(len, next));
+    let mut unpaced = create_association(TransportConfig::default().with_pacing(false));
+    unpaced.rto_mgr.srtt = 100;
+    assert!((0..100).all(|_| unpaced.pace(len, now)));
+}
+
 /// Chunks marked by a fast retransmit that do not fit its one packet are retransmitted as
 /// cwnd allows (RFC 9260 sec. 7.2.4 step 5), not one packet per round trip, and are not
 /// fast-retransmitted again.
@@ -3763,6 +3645,52 @@ fn test_fast_retransmission_overflow_is_marked_for_retransmission() -> Result<()
     assert_eq!(tsns, vec![12, 13]);
     for tsn in lost {
         assert_eq!(a.outbound_queue.get(tsn).unwrap().nsent, 2);
+    }
+    Ok(())
+}
+
+/// A SACK's RTT measurement comes from the newly acknowledged chunk sent most recently, and
+/// none comes from a SACK that newly acknowledges a retransmitted chunk. 11-13 are sent at 0,
+/// 14 at 1000 ms, and one SACK at 1020 ms acknowledges all four: when 11 was retransmitted
+/// (12 and 13 waited on it at the receiver) there is no measurement; when it was not (their
+/// SACKs were lost), the measurement is 14's 20 ms, not 1020 ms. Before, either case took srtt
+/// to a second on a 20 ms path.
+#[test]
+fn test_rtt_is_measured_from_the_newest_chunk_a_sack_acknowledges() -> Result<()> {
+    let now = Instant::now();
+    for repaired in [true, false] {
+        let cumulative_tsn = 10;
+        let mut a = association_with_inflight_data(cumulative_tsn, now);
+        a.rto_mgr.set_new_rtt(20);
+        queue_inflight(
+            &mut a,
+            ChunkPayloadData {
+                tsn: 14,
+                stream_identifier: 1,
+                stream_sequence_number: 3,
+                beginning_fragment: true,
+                ending_fragment: true,
+                payload_type: PayloadProtocolIdentifier::Binary,
+                user_data: Bytes::from_static(b"payload"),
+                nsent: 1,
+                ..Default::default()
+            },
+        );
+        a.outbound_queue.get_mut(14).unwrap().since = Some(now + Duration::from_millis(1000));
+        a.my_next_tsn = 15;
+        if repaired {
+            a.outbound_queue.get_mut(11).unwrap().nsent = 2;
+        }
+        a.process_selective_ack(
+            &ChunkSelectiveAck {
+                cumulative_tsn_ack: 14,
+                advertised_receiver_window_credit: 1400,
+                ..Default::default()
+            },
+            now + Duration::from_millis(1020),
+        )?;
+        assert_eq!(a.rto_mgr.srtt, 20, "repaired {repaired}");
+        assert_eq!(a.min_tsn2measure_rtt, if repaired { 0 } else { 15 });
     }
     Ok(())
 }
@@ -3846,7 +3774,7 @@ fn test_fast_recovery_wraps_tsn() -> Result<()> {
                     .miss_indicator = 2;
             }
 
-            a.process_fast_retransmission(cumulative_tsn, htna, true, now)?;
+            a.process_fast_retransmission(cumulative_tsn, htna, true)?;
 
             assert!(a.in_fast_recovery);
             assert!(a.will_retransmit_fast);

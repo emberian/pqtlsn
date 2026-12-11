@@ -2,9 +2,13 @@
 //! 2026-12-10 for the FMSPC of Phala's quote (`tests/data/pcs-2026-12-10/FETCHED` says how): the
 //! cutter takes the signed documents out as served, and every check the program makes on a post
 //! (`pqtlsn_attest::host::hold`) accepts them at the fetch date and refuses a one-byte change.
+//!
+//! The recording was made with no `update` parameter on the TCB info and QE identity URLs, so it
+//! is Intel's `standard` evaluation set (`tcbEvaluationDataNumber` 20), not the `early` set the
+//! client asks for by default (`pcs::TcbSet`). Nothing here reads the network.
 
 use pqtlsn_attest::host::CollateralV3;
-use pqtlsn_sol_client::pcs::{self, CaType, Responses, Served};
+use pqtlsn_sol_client::pcs::{self, CaType, Responses, Served, TcbSet};
 
 const FMSPC: [u8; 6] = [0xb0, 0xc0, 0x6f, 0, 0, 0];
 /// 2026-12-10T21:32:12Z, the fetch.
@@ -75,4 +79,23 @@ fn the_cutter_refuses_lookalikes() {
     assert_eq!(pcs::cut_member(r#"{"a":"{\"tcbInfo\":1}","tcbInfo" : {"x":[1,"}"]} }"#, "tcbInfo").unwrap(), r#"{"x":[1,"}"]}"#);
     assert!(pcs::cut_member(r#"{"a":{"tcbInfo":{}}}"#, "tcbInfo").is_err());
     assert!(pcs::cut_member(r#"{"tcbInfo":{},"tcbInfo":{}}"#, "tcbInfo").is_err());
+}
+
+/// The recording is the `standard` set (no `update` parameter), number 20; the client's default
+/// is `early`, and both documents' URLs carry the set.
+#[test]
+fn the_recording_is_the_standard_set_and_the_default_is_early() {
+    let c = pcs::assemble(&responses()).unwrap();
+    assert_eq!(pcs::tcb_eval(&c), Ok(20));
+    assert_eq!(TcbSet::default(), TcbSet::Early);
+    assert_eq!(
+        pcs::tcb_urls(&FMSPC, TcbSet::default()),
+        (
+            "https://api.trustedservices.intel.com/tdx/certification/v4/tcb?fmspc=B0C06F000000&update=early".to_string(),
+            "https://api.trustedservices.intel.com/tdx/certification/v4/qe/identity?update=early".to_string()
+        )
+    );
+    assert!(pcs::tcb_urls(&FMSPC, TcbSet::Standard).0.ends_with("&update=standard"));
+    assert_eq!((TcbSet::parse("early"), TcbSet::parse("standard")), (Ok(TcbSet::Early), Ok(TcbSet::Standard)));
+    assert!(TcbSet::parse("").is_err());
 }

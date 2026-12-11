@@ -18,7 +18,7 @@ const AZURE_VCEK: &[u8] = include_bytes!("data/azure_snp_vcek_kds.der");
 const NOW: i64 = 1_796_860_800;
 
 fn seat_binding() -> [u8; 64] {
-    pqtlsn_attest::binding::report_data(&pqtlsn_attest::host::HostSha, &[0x50; 32], &[0x47; 32], &[0x4b; 40], &[0x1c; 32])
+    pqtlsn_attest::binding::report_data(&pqtlsn_attest::host::HostSha, &[0x50; 32], &[0x47; 32], &[0x4b; 40], &[0x1c; 32], &[0; 32])
 }
 
 /// The Azure SNP document in pqtlsn's form: the report (bytes 32..1216 of the HCL report), then

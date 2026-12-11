@@ -56,13 +56,19 @@ private: the seat never sees them and the request's template on-chain has a hole
 server sends back does not.
 
 **Reaching the seat.** Nothing on-chain carries a network address; the seat's operator tells you where it is.
+What is on-chain is who the seat is: the seat account your request names holds the hash of the seat's ML-DSA-87
+link key. The prover reads it before it dials or listens, says so on standard error, and ends the session at
+the hello if the far end presents any other key, before it has signed or sent anything of the session. So every
+way below of reaching the seat is only a carrier: whoever runs the network, the relay, or the machine a seat
+lives on cannot answer in the seat's place. Your RPC endpoints are what you trust for that account (give
+several: they must agree).
 - `--seat-tcp host:port`: a seat daemon (`pqtlsn notary-daemon`).
 - `--seat-direct ip:port`: a seat in a browser tab dials this prover over WebRTC Direct. The prover binds a
   UDP port there and prints a registration (its address, its DTLS certificate's hash and a 16-byte ticket
   derived from the certificate's key: 54 or 66 bytes, as hex); give it to the tab, and to nobody else. The
   prover answers only a browser whose ICE ufrag carries the ticket, so a stranger who finds the port gets no
-  data channel and cannot take the seat's place; the session's own ML-KEM-1024 / ML-DSA-87 link layer then
-  authenticates the seat. `--seat-direct-cert FILE` keeps the certificate, so the registration (ticket
+  data channel; a stranger who had the ticket would still not be the seat, whose link key the session's own
+  ML-KEM-1024 / ML-DSA-87 link layer requires. `--seat-direct-cert FILE` keeps the certificate, so the registration (ticket
   included) stays the same across runs; without it each run has a fresh one. If the prover is behind a NAT
   with a forwarded port, `--seat-direct-public` is the address the tab reaches.
 - `--seat-webtransport ip:port` (beside `--seat-direct`): a WebTransport (HTTP/3) endpoint on a second UDP
@@ -80,8 +86,9 @@ server sends back does not.
   `--seat-direct`): a `wss://` listener for a tab whose network blocks UDP; the tab opens the page with
   `link=wss://<ip>:<port>/`. Browsers accept only a WebPKI certificate here: one for the prover's IP
   address (Let's Encrypt's six-day `shortlived` profile, `crates/pqtlsn-transport/src/wss.rs` says how).
-  `--seat-wss-origin` (repeatable) limits which pages may dial it. It has no ticket: the admission bounds and
-  the session's own link layer are what stand between it and a stranger.
+  `--seat-wss-origin` (repeatable) limits which pages may dial it. It has no ticket: the admission bounds stand between it and a
+  stranger's connections, and a stranger that connects is refused at the hello for not holding the seat's link
+  key, which ends that attempt.
 
 The prover takes the first seat link to open on any of these, under one set of admission bounds.
 
