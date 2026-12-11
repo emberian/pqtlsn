@@ -49,15 +49,22 @@ async function httpPost(urlPtr, urlLen, bodyPtr, bodyLen) {
   } catch (e) { console.error(`${url}: ${e}`); return -1; }
 }
 const hex = (b) => Buffer.from(b).toString("hex");
+// The imports that wait suspend the instance (JSPI, WebAssembly.Suspending, which not every Node
+// has). --check makes keys only,
+// which waits on nothing, so there they are plain functions and any Node instantiates the module:
+// what is checked is that every import the module declares is supplied.
+const jspi = typeof WebAssembly.Suspending === "function";
+if (!jspi && !check) throw new Error("serving needs a Node with JSPI (WebAssembly.Suspending)");
+const suspending = (f) => (jspi ? new WebAssembly.Suspending(f) : f);
 const imports = { pqtlsn_host: {
   now_ms: () => performance.now(), unix_ms: () => Date.now(),
   random: (p, n) => { for (let o = 0; o < n; o += 65536) crypto.getRandomValues(view(p + o, Math.min(65536, n - o))); },
   link_send: (id, p, n) => { if (closed || !sock) return -1; sock.write(Buffer.from(view(p, n))); return 0; },
-  link_recv: new WebAssembly.Suspending(recv),
+  link_recv: suspending(recv),
   link_close: () => { closed = true; sock && sock.end(); },
   log: (p, n) => console.log(dec.decode(view(p, n))),
-  sleep_ms: new WebAssembly.Suspending((ms) => new Promise((res) => setTimeout(res, ms))),
-  http_post: new WebAssembly.Suspending(httpPost),
+  sleep_ms: suspending((ms) => new Promise((res) => setTimeout(res, ms))),
+  http_post: suspending(httpPost),
   http_take: (p, n) => { view(p, n).set(lastBody.subarray(0, n)); lastBody = null; },
   chain_release: (reqPtr, dataPtr, dataLen) =>
     console.log(JSON.stringify({ event: "release", request: hex(view(reqPtr, 32)), data: hex(view(dataPtr, dataLen)), sent: false })),

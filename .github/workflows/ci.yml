@@ -188,8 +188,6 @@ jobs:
           node --test apps/test/encode.test.mjs apps/test/links.test.mjs apps/test/pages.test.mjs apps/test/drip.test.mjs
       - name: the prover bridge's page (seat/prove.test.mjs, against a stand-in bridge)
         run: node --test seat/prove.test.mjs
-      - name: node runs the seat's wasm with every host import it declares (seat/node-seat.mjs --check)
-        run: node seat/node-seat.mjs --check
       - name: the seat's chain side (pqtlsn-sol-seat, with its test chain and fault injection)
         working-directory: sol
         run: cargo test --locked -p pqtlsn-sol-seat --features test-chain,fault-injection --lib --test soltx --test prepared_chain --test chain_asymmetric
@@ -199,6 +197,8 @@ jobs:
         # extend, and fails here if this job does not build the program it loads. --no-fail-fast: a red
         # binary must not hide the binaries after it.
         run: cargo test --locked --no-fail-fast --workspace --lib --tests
+      - name: node instantiates the seat's wasm with every host import it declares (seat/node-seat.mjs --check)
+        run: node seat/node-seat.mjs --check
 
   lean:
     runs-on: ubuntu-24.04
