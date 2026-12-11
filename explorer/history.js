@@ -125,10 +125,14 @@ export function openFromLedger(g, L, { account = null, program, request, seat = 
     const leaf = verify(seat.pk, digest, g.release.d.sig);
     jorts = { leaf, ok: leaf !== null, digest, epoch: seat.epoch };
   }
-  const opened = openRecords(checks.secret, t.records);
+  // The request's response check and shape decide parts of the outcome: from its account, or its
+  // CreateRequest once closed (a retired tag predates the check: 0).
+  const check = account ? account.head.CHECK ?? 0 : g.create?.d?.check ?? 0;
+  const shape = account ? account.head.REQUEST_SHAPE : g.create?.d?.shape ?? null;
+  const opened = openRecords(checks.secret, t.records, { check, faulted: L.L.faulted, checkBits: L.L.check });
   const http = splitHttp(opened.plaintext);
   const suiteOk = statement.suite === 0x1303;
   const nRecords = t.records.length;
   const accountOk = account ? { stmt: eq(statementDigest, account.head.STATEMENT_DIGEST), n: account.head.N_RECORDS === nRecords } : null;
-  return { stage: "released", statement, statementDigest, checks, buffer: buf, records: t.records, opened, http, suiteOk, nRecords, accountOk, jorts, program, request };
+  return { stage: "released", statement, statementDigest, checks, buffer: buf, records: t.records, opened, http, suiteOk, nRecords, accountOk, jorts, program, request, check, shape };
 }

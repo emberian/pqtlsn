@@ -32,13 +32,21 @@
 //!   submitter's own commit rule refuses ([`Outcome::Faulted`]): the prover checked every record
 //!   inside the computation before it committed (`pqtlsn_mpc::respcheck`), so it committed that one
 //!   knowingly. The rule ([`OpenState::rule`]) is judged on every record, after a fault of the TLS
-//!   layer too (records are still decrypted in order), under the first application secret only:
-//!   the check ran under it, and a record after a server's `KeyUpdate` is not the check's.
+//!   layer too (records are still decrypted in order). Under the check the chain reads every
+//!   record as the check read it: under the first application secret at the sequence number of its
+//!   position, never following a server's `KeyUpdate` (the check did not), so a record after one
+//!   fails its tag as it failed in the check, which the prover's rule refused; one whose tag holds
+//!   under the old key the server sealed against TLS, and it is nobody's answer
+//!   ([`fault::STALE_KEY`], NO_ANSWER) as it is without the check. Following the update
+//!   instead would judge a record the check never read: a server the requester runs could seal the
+//!   records after its `KeyUpdate` under the old key (the check passes them, an honest prover
+//!   commits) and fail them under the new one, and ChaCha20-Poly1305 does not bind a ciphertext to
+//!   one key.
 
 use pqtlsn_sbf_crypto::hkdf::{self, Sha256};
 use pqtlsn_sbf_crypto::record::RecordOpen;
 use pqtlsn_sol_extract::{Error as ExtractError, Extractor, Query};
-use pqtlsn_sol_wire::account::request::{rule_refusal, rule_step, rule_verdict};
+use pqtlsn_sol_wire::account::request::{rule_step, rule_verdict, CHECK_TAGS};
 
 /// Most queries one request asks of its response.
 pub const MAX_QUERIES: usize = pqtlsn_sol_wire::account::request::MAX_QUERIES;
@@ -86,6 +94,10 @@ pub mod fault {
     pub const AFTER_CLOSE: u32 = 5;
     pub const SPLIT_HANDSHAKE: u32 = 6;
     pub const TRUNCATED: u32 = 7;
+    /// Under the response check: a record after the server's `KeyUpdate` whose tag holds under the
+    /// key before it. RFC 8446 section 7.2 puts every record after the update under the next key,
+    /// so a TLS client would not have read this one; the server sealed it.
+    pub const STALE_KEY: u32 = 8;
 }
 
 /// A server alert other than `close_notify`, stored as `ALERT | level << 8 | description`; an HTTP
@@ -115,7 +127,8 @@ pub struct Framer {
     hdr: [u8; 4],
     hdr_len: u32,
     need: u32,
-    /// 1 when a `KeyUpdate` completed in the current record.
+    /// 1 when a `KeyUpdate` completed in the current record; under the response check it stays 1
+    /// in [`OpenState::framer`], the update not followed.
     key_update: u32,
     fault: u32,
 }
@@ -320,25 +333,22 @@ impl OpenState {
     /// The open record ended: check its tag, judge it by the commit rule, and keep what its content
     /// type says. After a fault the record counts for nothing but the rule, and the sequence number
     /// still advances, so the next record decrypts as the check decrypted it.
-    fn end_record<S: Sha256>(&mut self, sha: &S, x: &mut Readers<'_>) {
+    fn end_record<S: Sha256>(&mut self, sha: &S, x: &mut Readers<'_>, check: u8) {
         let tag = self.tag;
         let tag_ok = self.record.finish(&tag);
         self.judge(tag_ok);
         let seq = self.seq;
-        self.end_content(sha, x, tag_ok);
+        self.end_content(sha, x, tag_ok, check);
         if self.fault != 0 {
             self.seq = seq.wrapping_add(1);
         }
     }
 
     /// The commit rule on the record that just ended, read as the check read it (the tag, the last
-    /// inner-plaintext byte, whether it is a 3-byte alert with description 0), under the first
-    /// application secret only: the check ran under it, and after a server's `KeyUpdate` the
-    /// rule's view and the check's part.
+    /// inner-plaintext byte, whether it is a 3-byte alert with description 0). Under the check the
+    /// record was opened as the check opened it (`end_content` does not follow a `KeyUpdate`);
+    /// without it the rule's state is not read.
     fn judge(&mut self, tag_ok: bool) {
-        if self.secret != self.secret0 {
-            return;
-        }
         // The last plaintext byte: 0 if the record ended in padding.
         let last = if self.have_last != 0 && self.pending_zeros == 0 { self.pending_last } else { 0 };
         // With the type byte last, `alert_len` counts the bytes before it (up to 4): two of them
@@ -347,7 +357,7 @@ impl OpenState {
         self.rule = rule_step(self.rule, self.records, tag_ok, last, close_notify);
     }
 
-    fn end_content<S: Sha256>(&mut self, sha: &S, x: &mut Readers<'_>, tag_ok: bool) {
+    fn end_content<S: Sha256>(&mut self, sha: &S, x: &mut Readers<'_>, tag_ok: bool, check: u8) {
         if self.fault != 0 {
             return;
         }
@@ -357,6 +367,10 @@ impl OpenState {
         }
         if self.closed != 0 {
             self.fault = fault::AFTER_CLOSE;
+            return;
+        }
+        if self.framer.key_update != 0 {
+            self.fault = fault::STALE_KEY;
             return;
         }
         if self.have_last == 0 {
@@ -377,8 +391,13 @@ impl OpenState {
                 }
                 let ku = self.framer_spec.key_update != 0;
                 self.framer = self.framer_spec;
-                self.framer.key_update = 0;
-                if ku {
+                // Under the check the next records stay under the first secret, numbered on, and
+                // the update stays recorded: a record that passes its tag under the old key after it
+                // is the server's `STALE_KEY`, one that fails it the prover's (the rule's) fault.
+                if check & CHECK_TAGS == 0 {
+                    self.framer.key_update = 0;
+                }
+                if ku && check & CHECK_TAGS == 0 {
                     // RFC 8446 section 7.2: the next record is under the next secret, from 0.
                     self.secret = hkdf::next_traffic_secret(sha, &self.secret);
                     let (key, iv) = hkdf::traffic_key_iv(sha, &self.secret);
@@ -477,7 +496,7 @@ impl OpenState {
             left = left.saturating_sub(n);
             progressed = true;
             if self.offset == self.record_end {
-                self.end_record(sha, x);
+                self.end_record(sha, x, check);
                 self.offset += 16;
                 self.record_end = 0;
                 self.records += 1;
@@ -489,12 +508,9 @@ impl OpenState {
     }
 
     fn conclude(&mut self, x: &mut Readers<'_>, check: u8, mut put: impl FnMut(usize, QueryResult<'_>)) -> Outcome {
-        // A refusal stands; a missing `close_notify` only if the rule read every record (no
-        // `KeyUpdate` moved the stream off the first secret).
-        if rule_refusal(self.rule) != 0 || self.secret == self.secret0 {
-            if let Some(code) = rule_verdict(self.rule, self.records, check) {
-                return Outcome::Faulted(code);
-            }
+        // Under the check the rule read every record as the check did.
+        if let Some(code) = rule_verdict(self.rule, self.records, check) {
+            return Outcome::Faulted(code);
         }
         if self.fault != 0 {
             return Outcome::NoAnswer(0x100 | self.fault);

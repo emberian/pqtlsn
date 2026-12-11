@@ -3,7 +3,7 @@
 // (`sol/program/src/open.rs`, `mod fault` and `mod no_answer`; test/words.test.mjs reads that file
 // and checks these against it).
 
-export const FAULT = { BAD_TAG: 1, NO_CONTENT_TYPE: 2, BAD_CONTENT_TYPE: 3, BAD_HANDSHAKE: 4, AFTER_CLOSE: 5, SPLIT_HANDSHAKE: 6, TRUNCATED: 7 };
+export const FAULT = { BAD_TAG: 1, NO_CONTENT_TYPE: 2, BAD_CONTENT_TYPE: 3, BAD_HANDSHAKE: 4, AFTER_CLOSE: 5, SPLIT_HANDSHAKE: 6, TRUNCATED: 7, STALE_KEY: 8 };
 export const NO_ANSWER = { ALERT: 0x200, STATUS: 0x300 };
 const FAULT_WORDS = {
   BAD_TAG: "a record failed its tag",
@@ -13,6 +13,7 @@ const FAULT_WORDS = {
   AFTER_CLOSE: "a record after close_notify",
   SPLIT_HANDSHAKE: "a handshake message split across a KeyUpdate",
   TRUNCATED: "the records stop before the HTTP response ends",
+  STALE_KEY: "a record after the server's KeyUpdate, under the key before it",
 };
 
 /** A result code in words: 0, an extractor refusal, a TLS fault, an alert or an HTTP status. */

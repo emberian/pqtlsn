@@ -9,7 +9,10 @@
 //! * [`query_ptr`]: [`Query::SIZE`] bytes, the query as the request stores it;
 //! * [`input_ptr`], [`input_cap`]: the response's application data, as the records carried it;
 //! * [`extract`]`(len)`: 0 if the query matched, else the extractor's refusal code; the output is
-//!   then at [`output_ptr`]: `date_unix u64, body_len u64, kind u8, len u8, value [128]` (LE).
+//!   then at [`output_ptr`]: `date_unix u64, body_len u64, kind u8, len u8, value [128]` (LE),
+//!   and, whatever the code, `status u16, date u64` (LE): the HTTP status and the `Date` the
+//!   extractor read, which the program records beside an unanswered outcome (and a 408 under a
+//!   tail shape makes it no answer: `sol/program/src/process.rs`, `conclude`).
 #![cfg_attr(target_arch = "wasm32", no_std)]
 
 use core::cell::UnsafeCell;
@@ -17,8 +20,10 @@ use pqtlsn_sol_extract::{Extractor, Query, MAX_VALUE};
 
 /// The largest response a request's buffer holds, with room to spare.
 pub const INPUT_CAP: usize = 1 << 17;
-/// `date_unix (8) || body_len (8) || kind (1) || len (1) || value`.
-pub const OUTPUT_LEN: usize = 8 + 8 + 1 + 1 + MAX_VALUE;
+/// `date_unix (8) || body_len (8) || kind (1) || len (1) || value || status (2) || date (8)`.
+pub const OUTPUT_LEN: usize = 8 + 8 + 1 + 1 + MAX_VALUE + 2 + 8;
+/// Where `status` and the extractor's `Date` sit in the output.
+pub const STATUS_AT: usize = 18 + MAX_VALUE;
 
 struct Buf<const N: usize>(UnsafeCell<[u8; N]>);
 // SAFETY: the module is single-threaded (wasm32-unknown-unknown without threads); the page calls
@@ -69,20 +74,22 @@ pub fn run(query: &[u8; Query::SIZE], response: &[u8], out: &mut [u8; OUTPUT_LEN
         Ok(x) => x,
         Err(e) => return u32::from(e.code()),
     };
-    if let Err(e) = x.feed(&q, response) {
-        return u32::from(e.code());
-    }
-    match x.finish(&q) {
+    // As the program does (`open.rs`): a feed error is sticky, and `finish` returns it.
+    let _ = x.feed(&q, response);
+    let code = match x.finish(&q) {
         Ok(o) => {
             out[..8].copy_from_slice(&o.date_unix.to_le_bytes());
             out[8..16].copy_from_slice(&o.body_len.to_le_bytes());
             out[16] = o.kind;
             out[17] = o.len;
-            out[18..].copy_from_slice(&o.value);
+            out[18..STATUS_AT].copy_from_slice(&o.value);
             0
         }
         Err(e) => u32::from(e.code()),
-    }
+    };
+    out[STATUS_AT..STATUS_AT + 2].copy_from_slice(&x.status.to_le_bytes());
+    out[STATUS_AT + 2..].copy_from_slice(&x.date_unix.to_le_bytes());
+    code
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -107,7 +114,15 @@ mod tests {
         assert_eq!(u64::from_le_bytes(out[..8].try_into().unwrap()), 1_796_934_029);
         let mut cut = resp.to_vec();
         cut.truncate(resp.len() - 3);
+        assert_eq!(u16::from_le_bytes(out[STATUS_AT..STATUS_AT + 2].try_into().unwrap()), 200);
         assert_ne!(run(&q, &cut, &mut out), 0, "a response cut short is refused");
-        assert_eq!(out, [0; OUTPUT_LEN]);
+        assert_eq!(out[..STATUS_AT], [0; STATUS_AT], "no value on a refusal");
+        // The status and the Date the program records beside an unanswered outcome, either way.
+        assert_eq!(u16::from_le_bytes(out[STATUS_AT..STATUS_AT + 2].try_into().unwrap()), 200);
+        assert_eq!(u64::from_le_bytes(out[STATUS_AT + 2..].try_into().unwrap()), 1_796_934_029);
+        let timeout =
+            b"HTTP/1.1 408 Request Timeout\r\nDate: Thu, 10 Dec 2026 20:20:29 GMT\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}";
+        assert_ne!(run(&q, timeout, &mut out), 0);
+        assert_eq!(u16::from_le_bytes(out[STATUS_AT..STATUS_AT + 2].try_into().unwrap()), 408);
     }
 }

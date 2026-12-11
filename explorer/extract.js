@@ -3,7 +3,9 @@
 // by the same code, for requests whose stored result is gone with their account.
 
 /** Loads the module from its bytes; `run(query, response)` gives `{ code, dateUnix, bodyLen, kind,
- *  value }`, code 0 when the query matched (else the extractor's refusal code). */
+ *  value, status, date }`, code 0 when the query matched (else the extractor's refusal code);
+ *  `status` and `date` are the HTTP status and `Date` the extractor read, either way (what the
+ *  program records beside an unanswered outcome). */
 export async function extractor(bytes) {
   const { instance } = await WebAssembly.instantiate(bytes, {});
   const x = instance.exports;
@@ -15,9 +17,10 @@ export async function extractor(bytes) {
       mem().set(query, x.query_ptr());
       mem().set(response, x.input_ptr());
       const code = x.extract(response.length);
-      const o = mem().slice(x.output_ptr(), x.output_ptr() + 18 + 128);
+      const o = mem().slice(x.output_ptr(), x.output_ptr() + 18 + 128 + 2 + 8);
       const dv = new DataView(o.buffer);
-      return { code, dateUnix: dv.getBigUint64(0, true), bodyLen: dv.getBigUint64(8, true), kind: o[16], value: o.slice(18, 18 + o[17]) };
+      return { code, dateUnix: dv.getBigUint64(0, true), bodyLen: dv.getBigUint64(8, true), kind: o[16], value: o.slice(18, 18 + o[17]),
+        status: dv.getUint16(146, true), date: dv.getBigUint64(148, true) };
     },
   };
 }

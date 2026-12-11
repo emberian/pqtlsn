@@ -76,7 +76,18 @@ uncommitted changes names the commit with `-dirty`.
 
 ## A session from the live address
 
-2026-12-10, the page served from <https://emberian.github.io/pqtlsn/sol/> at commit `3adde9d` (live
+The latest, 2026-12-11, the page served from <https://emberian.github.io/pqtlsn/sol/> at commit `66a785c`
+(live `SHA256SUMS` `64f1ad67…`, equal to a rebuild of that commit on another machine), devnet's programs,
+seats and prover daemon on the same commit: the tab's throwaway key (`SAgaonDe…`, funded 0.05 SOL from the
+devnet deployer) created seat `4JSEms3kPfxg57RvfVniz6MXUWy482eyT9u5ZSH825Ej`
+([CreateSeat](https://explorer.solana.com/tx/61jptdYjusbxZjUWa1DS5QQ98uG6Zgw6bZLYsPnKKfebwi7Ee4AufwVrgimTJEtg77wp5Txa1reV6nbvsD6e5yAG?cluster=devnet),
+19,298 CU); a native prover served request `2G4QFMCUNwkyu4qmB9vNpPDD3Thc9WFi42bzJst5DyYR` with it (asymmetric
+engine, api.kraken.com `/0/public/Time`); the tab sent its
+[Release](https://explorer.solana.com/tx/41ootG1c1tNWsos1AjVhUDnPsakgmppZBKvzG3okHHUAZDDPB6oyb8BS3nasNGZ4F37FWYyHEwsGrGs1Q3k3FEza?cluster=devnet)
+(70,321 CU); FULFILLED, value `1796947572`, session 24.0 s, settled (the seat's owner +300 DREGG), closed; the
+receipt verified pinned to the tab's ML-DSA-87 key.
+
+The first, 2026-12-10, the page served from <https://emberian.github.io/pqtlsn/sol/> at commit `3adde9d` (live
 `SHA256SUMS` `388f1a13…`, equal to a rebuild of that commit on another machine), opened in headless
 Chromium as `?chain=1&signer=throwaway&engine=asymmetric&server=api.kraken.com`, on devnet:
 

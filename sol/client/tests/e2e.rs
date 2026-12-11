@@ -3442,7 +3442,8 @@ fn a_checked_request_faults_only_what_the_prover_committed_against_its_check() {
                 vec![seal(s, 0, &body[..20], 23, 0), seal(s, 1, &[24, 0, 0, 1, 0], 22, 0), seal(s, 2, &body[20..], 23, 0), seal(s, 3, &[1, 0], 21, 0)]
             },
             rq::NO_ANSWER,
-            0x100 | 1,
+            // `open::fault::STALE_KEY`: the server's, not the prover's.
+            0x100 | 8,
         ),
         (
             "a whole 404, paid only on a match",

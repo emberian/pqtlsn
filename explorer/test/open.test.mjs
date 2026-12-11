@@ -1,0 +1,108 @@
+// node --test explorer/test/open.test.mjs
+//
+// The explorer reaches the program's verdict on a released response (reviewer F1): tls.js's port of
+// sol/program/src/open.rs and chainOutcome, with the program's extractor in wasm, against
+//  - open-vectors.json: sealed buffers from sol/client/tests/open_concludes.rs's generator and what
+//    the program's own OpenState::open concludes for each (cargo run -q -p pqtlsn-sol-client
+//    --example explorer_open_vectors > ../explorer/test/open-vectors.json, from sol/);
+//  - records built here with node's ChaCha20-Poly1305: the reviewer's HTTP 200 followed by a fatal
+//    alert, application data after a close_notify, and the response check's rules.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync, existsSync } from "node:fs";
+import { createCipheriv } from "node:crypto";
+import { tile, openRecords, chainOutcome } from "../tls.js";
+import { trafficKeyIv } from "../crypto.js";
+import { extractor } from "../extract.js";
+
+const L = JSON.parse(readFileSync(new URL("../layouts.json", import.meta.url)));
+const WASM = new URL("../pqtlsn_extract.wasm", import.meta.url);
+const VECTORS = new URL("./open-vectors.json", import.meta.url);
+const unhex = (s) => Uint8Array.from(s.match(/../g) || [], (x) => parseInt(x, 16));
+const opts = (check) => ({ check, faulted: L.faulted, checkBits: L.check });
+
+function verdict(X, secret, buffer, check, queries, shape = L.shapes.JOINT) {
+  const t = tile(buffer);
+  assert.ok(!t.error, t.error);
+  const opened = openRecords(secret, t.records, opts(check));
+  const ran = opened.verdict ? [] : queries.map((q, k) => ({ k, x: X.run(q, opened.plaintext) }));
+  return { opened, outcome: chainOutcome(opened, ran, shape, L) };
+}
+
+test("the explorer reaches the program's own outcome on every generated buffer", { skip: (!existsSync(WASM) && "explorer/pqtlsn_extract.wasm not built (seat/build.sh)") || (!existsSync(VECTORS) && "no open-vectors.json") }, async () => {
+  const X = await extractor(readFileSync(WASM));
+  const cases = JSON.parse(readFileSync(VECTORS));
+  const seen = {};
+  for (const [i, c] of cases.entries()) {
+    const { outcome } = verdict(X, unhex(c.secret), Uint8Array.from(Buffer.from(c.buffer, "base64")), c.check, c.queries.map(unhex));
+    const want = c.outcome;
+    const got = { state: outcome.state, code: outcome.code, query: outcome.state === "UNANSWERED" ? outcome.query : null };
+    assert.deepEqual(got, { state: want.state, code: want.code, query: want.query ?? null }, `case ${i} (check ${c.check})`);
+    seen[want.state] = (seen[want.state] || 0) + 1;
+  }
+  // The vectors reach every kind of conclusion the program has.
+  for (const s of ["FULFILLED", "UNANSWERED", "NO_ANSWER", "FAULTED"]) assert.ok(seen[s] > 0, `no ${s} case among ${JSON.stringify(seen)}`);
+});
+
+// --- records built here ------------------------------------------------------------------------
+
+const SECRET = Uint8Array.from({ length: 32 }, (_, i) => i + 1);
+/** One TLS 1.3 record under `secret` at `seq`: content, its type, `pad` zeros. */
+function seal(secret, seq, content, type, pad = 0) {
+  const { key, iv } = trafficKeyIv(secret);
+  const nonce = Uint8Array.from(iv);
+  let s = BigInt(seq);
+  for (let i = 11; i >= 4; i--) { nonce[i] ^= Number(s & 0xffn); s >>= 8n; }
+  const inner = Buffer.concat([Buffer.from(content), Buffer.from([type]), Buffer.alloc(pad)]);
+  const header = Buffer.from([0x17, 0x03, 0x03, (inner.length + 16) >> 8, (inner.length + 16) & 0xff]);
+  const c = createCipheriv("chacha20-poly1305", Buffer.from(key), Buffer.from(nonce), { authTagLength: 16 });
+  c.setAAD(header, { plaintextLength: inner.length });
+  return Buffer.concat([header, c.update(inner), c.final(), c.getAuthTag()]);
+}
+const HTTP = Buffer.from("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nDate: Wed, 09 Dec 2026 12:00:00 GMT\r\n\r\n{}");
+const buf = (...recs) => Uint8Array.from(Buffer.concat(recs));
+const tls = (b, check = 0) => openRecords(SECRET, tile(b).records, opts(check));
+
+test("a fatal alert after a whole HTTP 200 is the program's NO_ANSWER with the alert's code (reviewer F1)", () => {
+  const o = tls(buf(seal(SECRET, 0, HTTP, 23), seal(SECRET, 1, [2, 40], 21)));
+  assert.deepEqual(o.verdict, { state: "NO_ANSWER", code: 0x200 | (2 << 8) | 40 });
+  assert.equal(o.records.every((r) => r.ok), true, "every tag verifies, and still no answer");
+  assert.equal(chainOutcome(o, [], L.shapes.JOINT, L).state, "NO_ANSWER", "no query is run, no value stands");
+});
+
+test("application data after a close_notify or a fatal alert is the program's AFTER_CLOSE", () => {
+  for (const alert of [[1, 0], [2, 40]]) {
+    const o = tls(buf(seal(SECRET, 0, HTTP.subarray(0, 40), 23), seal(SECRET, 1, alert, 21), seal(SECRET, 2, HTTP.subarray(40), 23)));
+    assert.deepEqual(o.verdict, { state: "NO_ANSWER", code: 0x100 | 5 }, `alert ${alert}`);
+  }
+});
+
+test("a whole response then a close_notify leaves the verdict to the extractor", () => {
+  const o = tls(buf(seal(SECRET, 0, HTTP, 23), seal(SECRET, 1, [1, 0], 21)));
+  assert.equal(o.verdict, null);
+  assert.equal(Buffer.from(o.plaintext).toString(), HTTP.toString());
+});
+
+test("under the response check: a padded record and a missing close_notify are FAULTED with the record's index", () => {
+  const padded = tls(buf(seal(SECRET, 0, HTTP, 23, 3), seal(SECRET, 1, [1, 0], 21)), L.check.TAGS);
+  assert.deepEqual(padded.verdict, { state: "FAULTED", code: L.faulted.PADDED | (0 << 8) });
+  assert.equal(tls(buf(seal(SECRET, 0, HTTP, 23, 3), seal(SECRET, 1, [1, 0], 21))).verdict, null, "padding is no fault without the check");
+  const noClose = tls(buf(seal(SECRET, 0, HTTP.subarray(0, 50), 23), seal(SECRET, 1, HTTP.subarray(50), 23)), L.check.TAGS | L.check.CLOSE);
+  assert.deepEqual(noClose.verdict, { state: "FAULTED", code: L.faulted.NO_CLOSE | (1 << 8) });
+  const alert = tls(buf(seal(SECRET, 0, HTTP, 23), seal(SECRET, 1, [2, 40], 21)), L.check.TAGS);
+  assert.deepEqual(alert.verdict, { state: "FAULTED", code: L.faulted.ALERT | (1 << 8) }, "under the check the rule speaks first");
+});
+
+test("under the check a record after a KeyUpdate, under the old key, is STALE_KEY; without the check it is read under the next key", () => {
+  const ku = seal(SECRET, 1, [24, 0, 0, 1, 0], 22);
+  const stale = buf(seal(SECRET, 0, HTTP.subarray(0, 40), 23), ku, seal(SECRET, 2, HTTP.subarray(40), 23));
+  assert.deepEqual(tls(stale, L.check.TAGS).verdict, { state: "NO_ANSWER", code: 0x100 | 8 });
+  assert.deepEqual(tls(stale).verdict, { state: "NO_ANSWER", code: 0x100 | 1 }, "without the check the next record is read under the next secret: its old-key tag fails");
+});
+
+test("a record under another key is BAD_TAG, and the records after it count for nothing", () => {
+  const other = Uint8Array.from({ length: 32 }, () => 7);
+  const o = tls(buf(seal(other, 0, HTTP, 23), seal(SECRET, 1, [1, 0], 21)));
+  assert.deepEqual(o.verdict, { state: "NO_ANSWER", code: 0x100 | 1 });
+  assert.equal(o.plaintext.length, 0);
+});

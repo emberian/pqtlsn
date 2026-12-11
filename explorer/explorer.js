@@ -7,7 +7,7 @@ import { keccak256 } from "./crypto.js";
 import { extractor } from "./extract.js";
 import { Rpc, programInstructions } from "./rpc.js";
 import { history, gather, openFromLedger } from "./history.js";
-import { findAll } from "./tls.js";
+import { findAll, chainOutcome } from "./tls.js";
 import { CLUSTERS, PROGRAMS } from "./clusters.js";
 import { codeWords, stateWords, TYPE_WORDS } from "./words.js";
 import { readSentry, fromNs } from "./sentry.js";
@@ -487,7 +487,7 @@ function responseView(o, r, g, seatAddr, kept = []) {
   if (o.error) return box;
   box.append(table(["record", "bytes", "tag", "inner content"], o.opened.records.map((x) => h("tr", {}, h("td", {}, x.i, x.epoch ? ` (key ${x.epoch})` : ""), h("td", {}, x.len),
     h("td", {}, yes(x.ok, x.ok ? "verifies" : "fails"), h("span", { class: "hash dim" }, " ", hex(x.tag))), h("td", {}, x.what || "—")))));
-  if (o.opened.fault) box.append(h("p", { class: "bad" }, `TLS layer: ${o.opened.fault}`));
+
 
   const http = o.http;
   const body = http.decoded;
@@ -496,29 +496,63 @@ function responseView(o, r, g, seatAddr, kept = []) {
   // The program's extractor, run here on the decrypted application data, for each query the
   // request asked (from its account, or from its CreateRequest once the account is closed).
   const qbytes = r ? r.queryBytes : g.create?.d?.queryBytes || [];
-  const ran = ctx.X && !o.opened.fault ? qbytes.map((q, k) => ({ k, x: ctx.X.run(q, o.opened.plaintext) })) : [];
+  // The program's verdict, reached here by its own rules (tls.js, a port of open.rs; the extractor
+  // is the program's, in wasm): the TLS layer and the commit rule first, the queries only if they
+  // leave it open. Values are shown as the answer only where the program lets them stand.
+  const ran = ctx.X && !o.opened.verdict ? qbytes.map((q, k) => ({ k, x: ctx.X.run(q, o.opened.plaintext) })) : [];
+  const outcome = chainOutcome(o.opened, ran, o.shape, L.L);
+  const valuesStand = outcome && (outcome.state === "FULFILLED" || outcome.state === "UNANSWERED");
+  box.append(verdictView(outcome, r, ran.length || qbytes.length));
   const stored = (k) => (r && r.results[k] && r.head.STATE !== L.L.states.EXPIRED ? r.results[k] : null);
   const ranView = ran.map(({ k, x }) => {
     const st = stored(k);
-    const agree = st ? st.code === x.code && eq(st.value, x.value) : null;
+    // The code, the value's bytes and its kind (a number and a string can share bytes); the Date is
+    // the outcome's, checked against RESULT_DATE in verdictView.
+    const agree = st ? st.code === x.code && eq(st.value, x.value) && (x.code !== 0 || st.kind === x.kind) : null;
     return h("p", {}, `query ${k}: `, x.code === 0 ? [h("mark", {}, ascii(x.value)), ` (${TW[x.kind] || "kind " + x.kind})`] : h("span", { class: "warn" }, codeWords(x.code, L.L)), " ",
       x.code === 0 ? (findAll(body, x.value).length ? yes(true, `at body byte ${findAll(body, x.value).join(", ")}`) : yes(false, "not verbatim in the body")) : "",
       st ? [" ", yes(agree, agree ? "is what the request account stores" : `differs from the request account's: ${st.code ? codeWords(st.code, L.L) : ascii(st.value)}`)] : "");
   });
-  const valueMarks = ran.filter(({ x }) => x.code === 0).flatMap(({ k, x }) => findAll(body, x.value).map((at) => ({ at, len: x.value.length, k })));
+  const valueMarks = (valuesStand ? ran : []).filter(({ x }) => x.code === 0).flatMap(({ k, x }) => findAll(body, x.value).map((at) => ({ at, len: x.value.length, k })));
   const keptMarks = kept.flatMap((x) => findAll(body, enc.encode(x.rd.checksum)).map((at) => ({ at, len: x.rd.checksum.length, k: "sentry" })));
   const marks = [...valueMarks, ...keptMarks];
   const keptView = kept.length ? h("div", {}, h("p", {}, "The registry sentry recorded from this response:"), kept.map((x) => h("p", {}, x.where, ": checksum ", h("mark", { class: "hash" }, x.rd.checksum), " ",
     findAll(body, enc.encode(x.rd.checksum)).length ? yes(true, "found in the decrypted body") : yes(false, "not in the decrypted body"), x.rd.yanked ? " · yanked" : "", " · ", link("sentry", "the sentry")))) : null;
   const chainSide = h("div", {}, h("h3", {}, "The value"),
-    ran.length ? [h("p", { class: "dim" }, "The program's own extractor (pqtlsn-sol-extract, built to wasm), run here on the decrypted response:"), ranView]
-      : h("p", { class: "dim" }, o.opened.fault ? "The records carry no whole response, so no query is answered." : !ctx.X ? "The extractor module did not load, so the queries are not run here." : "The queries this request asked are not in these layouts (its CreateRequest is of a retired tag), so they are not run here."),
+    valuesStand ? [h("p", { class: "dim" }, "The program's own extractor (pqtlsn-sol-extract, built to wasm), run here on the decrypted response:"), ranView]
+      : h("p", { class: outcome ? "bad" : "dim" }, outcome ? "The program concludes that these records carry no answer, so no value stands, and none is shown as one." : !ctx.X ? "The extractor module did not load, so the queries are not run here." : "The queries this request asked are not in these layouts, so they are not run here."),
     r ? null : h("p", { class: "dim" }, "The request account is closed, so the result the program stored is gone with it", ran.length ? "; the value above is the same code run on the same bytes." : "."),
     keptView,
     trustLine(seatAddr, null));
   const serverSide = h("div", {}, h("h3", {}, "The server's bytes, decrypted here"), h("pre", {}, http.status || "", "\n", http.headers.map(([k, v]) => `${k}: ${v}`).join("\n")),
     h("div", { class: "dim" }, `body (${body.length} bytes${http.decoded !== http.body ? ", de-chunked" : ""}):`), h("pre", {}, highlight(body, marks)));
   box.append(h("div", { class: "side" }, chainSide, serverSide));
+  return box;
+}
+
+/** The outcome this page reaches by the program's rules, beside the one the program recorded (while
+ *  the account exists); a disagreement is shown loudly: one of the two is wrong. */
+function verdictView(outcome, r, nQueries) {
+  const L = ctx.L.L, S = L.states;
+  const words = (state, code, query) => {
+    const head = { STATE: S[state], RESULT_CODE: code, MODE: -1 };
+    return [stateWords(head, L), state === "NO_ANSWER" || state === "UNANSWERED" ? ` (${codeWords(code, L)}${state === "UNANSWERED" ? `, query ${query}` : ""})` : ""];
+  };
+  const box = h("div", { class: "card" }, h("h3", {}, "The outcome"));
+  if (!outcome) { box.append(h("p", { class: "dim" }, nQueries ? "Not reached here: the queries could not be run." : "Not reached here: the request's queries are not readable.")); return box; }
+  box.append(h("p", {}, "By the program's rules, run here: ", h("b", {}, words(outcome.state, outcome.code, outcome.query))));
+  const concluded = r && [S.FULFILLED, S.UNANSWERED, S.NO_ANSWER, S.FAULTED].includes(r.head.STATE);
+  if (concluded) {
+    const name = Object.keys(S).find((k) => S[k] === r.head.STATE);
+    const dated = name === "FULFILLED" || name === "UNANSWERED";
+    const same = name === outcome.state && r.head.RESULT_CODE === outcome.code && (name !== "UNANSWERED" || r.head.RESULT_QUERY === outcome.query)
+      && (!dated || BigInt(r.head.RESULT_DATE) === BigInt(outcome.date));
+    box.append(same ? h("p", {}, yes(true, "is what the program recorded on-chain"))
+      : h("p", { class: "bad" }, "✗ DISAGREES with what the program recorded on-chain: ", h("b", {}, words(name, r.head.RESULT_CODE, r.head.RESULT_QUERY)),
+        dated ? ` (server's Date ${when(Number(r.head.RESULT_DATE))}; here ${when(Number(outcome.date))})` : "",
+        ". One of the two is wrong; the chain's is the one that settled. Please report this request."));
+  } else if (r) box.append(h("p", { class: "dim" }, "Not opened on-chain yet: this is what the program's Open will conclude from these bytes."));
+  else box.append(h("p", { class: "dim" }, "The request account is closed, so what the program recorded is gone with it; this is the program's rule run on the same bytes."));
   return box;
 }
 
@@ -657,11 +691,15 @@ async function viewContradictions(out, show, alive) {
       const g = gather(await history(ctx.rpc, L, P(), req), req);
       const o = openFromLedger(g, L, { program: P(), request: req });
       const qbytes = g.create?.d?.queryBytes;
-      if (o.stage !== "released" || o.error || o.opened.fault || !qbytes) continue;
+      if (o.stage !== "released" || o.error || o.opened.verdict || !qbytes) continue;
+      // Only values the program's own conclusion lets stand (tls.js chainOutcome).
+      const ran = qbytes.map((q, k) => ({ k, x: ctx.X.run(q, o.opened.plaintext) }));
+      const oc = chainOutcome(o.opened, ran, o.shape, L.L);
+      if (!oc || (oc.state !== "FULFILLED" && oc.state !== "UNANSWERED")) continue;
       opened++;
       const seat = L.roles("COMMIT", g.commit.accounts).seat;
-      qbytes.forEach((q, k) => {
-        const x = ctx.X.run(q, o.opened.plaintext);
+      ran.forEach(({ k, x }) => {
+        const q = qbytes[k];
         if (x.code === 0) add(o.statement.server_id, o.statement.template, q, ascii(g.create.d.url), g.create.d.queries[k],
           { address: req, seat, value: x.value, date: x.dateUnix, k, from: "the ledger, extracted here" });
       });
