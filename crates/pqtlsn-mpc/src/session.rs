@@ -395,6 +395,8 @@ mod tests {
         let chacha = CipherSuite::ChaCha20Poly1305Sha256;
         let two = base(NamedGroup::MlKem768, chacha, Mode::TwoParty);
         let q = |seats, threshold| base(NamedGroup::MlKem768, chacha, Mode::Quorum { seats, threshold });
+        let mut chain_aes = base(NamedGroup::MlKem768, CipherSuite::Aes128GcmSha256, Mode::TwoParty);
+        chain_aes.release = ReleaseOrder::ChainOrdered;
         let with = |mut c: Config, f: &dyn Fn(&mut Config)| {
             f(&mut c);
             c
@@ -428,6 +430,11 @@ mod tests {
             with(two, &|c| c.rho = 129),
             with(two, &|c| (c.engine, c.rho) = (Engine::Asymmetric, 64)),
             with(two, &|c| (c.engine, c.rho) = (Engine::Resumption, 64)),
+            // The response check runs in a chain-ordered ChaCha20-Poly1305 session only (its
+            // accepted neighbours below).
+            with(two, &|c| c.response_check = ResponseCheck::Tags),
+            with(two, &|c| c.response_check = ResponseCheck::TagsAndClose),
+            with(chain_aes, &|c| c.response_check = ResponseCheck::Tags),
         ];
         for c in refused {
             assert!(c.check().is_err(), "{c:?}");
@@ -445,10 +452,29 @@ mod tests {
             with(two, &|c| c.keygen = Keygen::SplitCbd1),
             with(two, &|c| c.rho = 128),
             with(two, &|c| c.engine = Engine::Asymmetric),
+            chain_aes,
+            with(two, &|c| (c.release, c.response_check) = (ReleaseOrder::ChainOrdered, ResponseCheck::Tags)),
+            with(two, &|c| (c.release, c.engine, c.response_check) = (ReleaseOrder::ChainOrdered, Engine::Asymmetric, ResponseCheck::TagsAndClose)),
         ];
         for c in accepted {
             assert_eq!(c.check(), Ok(()), "{c:?}");
         }
+    }
+
+    /// A second response check in a session is refused, whatever the first gave: a re-run would
+    /// draw fresh challenges against the same record keys, which the check's bound does not allow.
+    #[test]
+    fn the_response_check_runs_once_per_session() {
+        let mut cfg = Config::new(NamedGroup::X25519MlKem768, CipherSuite::ChaCha20Poly1305Sha256, Mode::TwoParty);
+        cfg.seal_links = false;
+        cfg.release = ReleaseOrder::ChainOrdered;
+        cfg.response_check = ResponseCheck::Tags;
+        let mut s = Session::unprepared(cfg, FlightPolicy::web("notary.test", 0)).unwrap();
+        let p = &mut s.parties[0];
+        p.sats_wires = Some(Vec::new());
+        // The prover without the records: the first call fails as soon as it has begun.
+        assert_eq!(p.check_response(None).unwrap_err(), MpcError::Protocol("the prover holds the response"));
+        assert_eq!(p.check_response(Some(&[])).unwrap_err(), MpcError::Refused("the response check runs once per session"));
     }
 
     /// The gate counts behind the report; `--nocapture` prints the table.

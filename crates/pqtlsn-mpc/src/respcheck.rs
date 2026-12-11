@@ -474,6 +474,12 @@ mod tests {
     /// Two parties with the server key and IV as kept wires (the prover inputs them here; in a
     /// session they come from `traffic_keys_sha256` on the kept `SATS_0`).
     fn run_check(asym: bool, records: Vec<Vec<u8>>, key: [u8; 32], iv: [u8; 12], dev: Deviation) -> (Vec<Vec<Verdict>>, u64) {
+        let (res, bytes) = run_check_each(asym, [records.clone(), records], key, iv, dev);
+        (all_ok(res).unwrap(), bytes)
+    }
+
+    /// [`run_check`] with each party's own records (the prover's first).
+    fn run_check_each(asym: bool, records: [Vec<Vec<u8>>; 2], key: [u8; 32], iv: [u8; 12], dev: Deviation) -> (Vec<Result<Vec<Verdict>>>, u64) {
         let (mut parties, stats) = local_parties(2);
         if asym {
             // The garble-then-prove garbler (the prover) keeps the offset with lsb 1.
@@ -490,18 +496,19 @@ mod tests {
             let mut kiv = key.to_vec();
             kiv.extend_from_slice(&iv);
             let mine = if p.me() == 0 { bits(&kiv) } else { Vec::new() };
+            let records = &records[p.me()];
             if asym {
                 let mut e = Asym(p, crate::gtp::Gtp::new());
                 let kept = e.run(&st, &mine)?.kept;
-                check_with(&mut e, &kept, &records, 0, &dev)
+                check_with(&mut e, &kept, records, 0, &dev)
             } else {
                 let mut e = Auth(p);
                 let kept = e.run(&st, &mine)?.kept;
-                check_with(&mut e, &kept, &records, 0, &dev)
+                check_with(&mut e, &kept, records, 0, &dev)
             }
         });
         let bytes = stats.snapshot().since(&before).bytes;
-        (all_ok(res).unwrap(), bytes)
+        (res, bytes)
     }
 
     fn key_iv(seed: u8) -> ([u8; 32], [u8; 12]) {
@@ -593,6 +600,26 @@ mod tests {
             recs[2][n - 1] ^= 0x80;
             let (v, _) = run_check(asym, recs, key, iv, Deviation::default());
             assert!(!v[0][2].pass && v[0][0].pass && v[0][1].pass, "asymmetric={asym}");
+        }
+    }
+
+    /// The received tags enter the verdict as public constants, which the engines' shape check does
+    /// not compare: a seat shown other tags than the prover holds (the same ciphertexts) is refused
+    /// at the first stage naming the whole records, before any verdict.
+    #[test]
+    fn parties_holding_records_that_differ_only_in_a_tag_are_refused_at_the_stage() {
+        use crate::error::Check;
+        for asym in [false, true] {
+            let (key, iv) = key_iv(4);
+            let recs = stream(&key, &iv);
+            let mut other = recs.clone();
+            let n = other[1].len();
+            other[1][n - 3] ^= 0x10;
+            let (res, _) = run_check_each(asym, [recs, other], key, iv, Deviation::default());
+            assert!(
+                matches!(all_ok(res), Err(MpcError::Cheat { check: Check::PublicInput, .. })),
+                "asymmetric={asym}: records differing in a tag were checked"
+            );
         }
     }
 
