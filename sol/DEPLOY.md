@@ -115,7 +115,7 @@ build is held apart two ways, each checked by the compiler or the program, not b
   root does not compile.
 
 Every attestation record holds the SHA-256 of the root that verified it (`attestation::ROOT`), and a consumer passes
-the root it accepts to `pqtlsn_sol_wire::attest::attested_seat` (`INTEL_ROOT` for real TDX), so a test-root record
+the root it accepts to `pqtlsn_sol_wire::attest::attested_answer` (`INTEL_ROOT` for real TDX), so a test-root record
 is never read as Intel's, whichever program wrote it.
 
 ```sh
@@ -419,7 +419,7 @@ untried.
 | deploy (and upgrade) write buffer | 405,965 | 1.045689475 | the fee payer, during the deploy only |
 | program account | 36 | 0.000422300 | the fee payer, for good |
 | seat | 369 | 0.001279775 | its owner; back at `CloseSeat`, less the 40-byte tombstone kept at its address (0.000432600) |
-| seat attestation record (`PQSLATT2`) | 512 | 0.001648000 | the seat's owner |
+| seat attestation record (`PQSLATT3`) | 512 | 0.001648000 | the seat's owner |
 | PCK CA record (one: the Platform or Processor CA) | 110 | 0.000612850 | whoever posts the collateral first |
 | CRL record (Intel's root CA, the PCK CA) | 3,842 each | 0.010222750 each | the same |
 | TCB info record (per FMSPC) | 3,395 | 0.009071725 | the same |

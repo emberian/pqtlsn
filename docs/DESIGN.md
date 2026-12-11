@@ -539,8 +539,8 @@ readers.
 - Keys are made inside at boot and nothing is sealed: a reboot is a new key and a new seat, so a host can never hand
   an old journal back to a live key. Nor can it copy a running seat: the checker refuses a TD whose `MIGRATABLE`
   attribute is set, and the TDX module exports a TD's state only for a migratable TD
-  (`docs/RUNNING_AN_ATTESTED_SEAT.md`, "One running copy"). TEE seats do not rotate; a rotation ends a seat's
-  attestation (`attested_seat` requires the attested key to be the seat's current one).
+  (`docs/RUNNING_AN_ATTESTED_SEAT.md`, "One running copy"). An attested seat does not rotate: the program refuses it
+  (`RotateSeatRoot`), so its key is the one its attestation names, for good.
 
 **Checked on-chain (Intel TDX)** (`sol/program/src/attest.rs`, the check in `crates/pqtlsn-attest`, the layouts in
 `pqtlsn_sol_wire::attest`):
@@ -565,15 +565,24 @@ readers.
   Measured in LiteSVM (2026-12-11): a registration is one transaction of 3,124 bytes and 31,621 CU for a test-PKI
   quote (3,277 bytes and 52,370 CU with `CreateSeat`; a renewal 28,214 CU); Phala's real quote on the production
   build runs to its last check, the binding, in 39,367 CU and 3,501 bytes.
-- The result is the seat's attestation account (`PQSLATT2`, 512 bytes): measurement and its version, status, TCB date
+- The result is the seat's attestation account (`PQSLATT3`, 512 bytes): measurement and its version, status, TCB date
   and evaluation number, Intel's advisory IDs for the matched TCB levels, the slot the quote was made after, the
   collateral's issue date, the platform (FMSPC, a hash of its PPID, its PCK certificate's flags, `MROWNER`), the
   evidence format and signature algorithm that admitted it, the root, link-key hash and endpoint hint.
-- A registration counts for 2 days (`VALID_UNTIL`). The seat registers a fresh quote before then, with a key that
-  holds no authority: anyone may renew a record with fresh evidence of the same TD (same measurement, platform, link
-  key and endpoint); only the owner creates a record or changes what it says. So a verdict Intel has withdrawn stops
-  counting within 9 days at worst (7 for the collateral, 2 for the registration).
-- A consumer reads the record with `attested_seat` beside the `Answer` (which refuses a lapsed registration) and
+- A registration counts for 2 days (`VALID_UNTIL`; the seat account holds the same time, `ATTESTED_UNTIL`), and an
+  attested seat lands a release only while one counts. The first registration is the owner's, and only of a seat
+  that never rotated and never released; from then on the seat never rotates. It registers a fresh quote before
+  the two days end, with a key that holds no authority: anyone may renew a record with fresh evidence of the same
+  TD. Which TD a record names (key, measurement, link key, root, platform, PPID hash, `MROWNER`) is fixed at its
+  creation for everyone, the owner included, and a renewal never makes its appraisal worse (status, TCB date,
+  evaluation number); only the owner moves the endpoint hint. So a seat on a platform Intel no longer accepts stops
+  releasing within 9 days at worst (7 for the collateral, 2 for the registration).
+- A consumer reads the record with `attested_answer` beside the `Answer`, with no seat account and no clock: by the
+  rules above every release of an attested seat is the recorded key's, landed while a registration counted, so
+  whether an answer is attested is fixed when its release lands. The seat's owner expiring or closing the seat
+  afterwards, or its registration lapsing, changes nothing, and an attested answer does not expire; what refuses a
+  past answer is the consumer's own policy (a measurement dropped, a floor raised). `attested_seat` answers the
+  other question, whether a seat is attested now, for whoever chooses one to ask. The consumer then
   decides: its measurements, a TCB date and evaluation number floor, advisories it refuses, the platforms it pins
   (FMSPC, PPID hash; `MROWNER` as a host-set label), and a date after which it no longer accepts a classically signed attestation (`sol/consumer/src/attested.rs`).
   A second evidence format (Intel has said TDX gets ML-DSA attestation on later hardware only) is a new format number
@@ -595,9 +604,10 @@ consumer check reads.
 - A measurement means only as much as the reproducible build behind it.
 - Two attested seats under one cloud account are one operator.
 - Freshness is bounded, not guaranteed: registration refuses collateral older than 7 days and a registration lapses
-  after 2, so for up to 9 days after Intel downgrades a platform or revokes a certificate a seat may still count, and
-  for as long as nobody posts the newer collateral a new registration is checked against the old. Someone has to
-  post: the operator's keeper does daily, and anyone else may.
+  after 2, so for up to 9 days after Intel downgrades a platform or revokes a certificate a seat may still release,
+  and for as long as nobody posts the newer collateral a new registration is checked against the old. Someone has
+  to post: the operator's keeper does daily, and anyone else may. An answer released before a platform was found
+  bad stays attested: no clock withdraws it, and a consumer's policy is what refuses it.
 - Attestation says what runs, not where: any genuine TDX platform, or one under a memory interposer, can register.
   The record carries the platform's FMSPC and PPID hash so a consumer can pin the machines it accepts; nothing in the
   program does.

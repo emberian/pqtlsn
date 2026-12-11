@@ -32,7 +32,8 @@ trust domain the daemon:
    three P-256 signatures, and `RegisterAttestedSeat`, signed by the owner key. `CreateSeat` carries the hash of
    the seat's link key, and the program registers only a quote that binds that same link key. The program takes a
    quote only while its slot hash is among the cluster's last 512 (about 3.4 minutes), and an attestation lapses
-   two days after its registration, so the seat registers a fresh quote every 12 hours;
+   two days after its registration, so the seat registers a fresh quote every 12 hours. An attested seat lands a
+   release only while a registration of it counts (the seat account's `ATTESTED_UNTIL`);
 6. prints the quote, the firmware's event log, the seat address, the measurement and each registration on the
    serial console;
 7. serves, and posts its own releases from inside. Its key signs 1,023 releases and is never rotated: a session is
@@ -54,7 +55,7 @@ Any other field is refused, so no configuration rides in beside them.
 
 | Input | A host that substitutes it can | Needed for the seat's safety? |
 |---|---|---|
-| `owner`: the owner's keypair, or its address alone | make another key the seat's owner: that key receives the seat's fees and may close or expire the seat | no: a consumer accepts a seat by its measurement and attested key, never by its owner |
+| `owner`: the owner's keypair, or its address alone | make another key the seat's owner: that key receives the seat's fees and may close or expire the seat, which stops its releases and leaves the answers it gave attested | no: a consumer accepts an answer by its seat's measurement and attested key, never by its owner |
 | `payer`: a keypair that pays transaction fees | pay from another account, or from an empty one: releases do not land (liveness) | no |
 | `rpc_key`: the RPC provider's API key, put where an endpoint in the image says `{rpc_key}` | use another account at the **same** provider (the host name and the roots are in the image; the key is letters, digits, `-` and `_`, in the path or query only), or a refused one: the seat reads nothing (liveness) | no |
 | `endpoint`: the `host:port` hint in the attestation account | advertise another address; whoever answers there must still hold the attested link key | no |
@@ -70,7 +71,8 @@ The console names RPC hosts, never an endpoint's path.
 **The owner key.** With the keypair in the seat, the seat registers and re-registers itself; the keypair is then in
 your cloud project's instance metadata, readable by Google and by anyone with read access to the project. Make it a
 key for this seat alone that holds nothing else: all it can do is collect this seat's fees, close or expire this seat,
-and change its endpoint hint. With the address alone the keypair stays on your own machine: at first boot the seat
+and change its endpoint hint. It cannot rotate the seat's key, make the seat's attestation name another TD, or undo
+the attestation of an answer the seat released. With the address alone the keypair stays on your own machine: at first boot the seat
 prints its quote with the `pqtlsn-sol register-attested-seat` command for it, a new quote every 150 s until the
 attestation shows on chain, and you run that command within 150 s of the quote it names (a quote registers only
 while its slot hash is recent). That is the only time the owner signs: the program takes a renewal from any signer
@@ -101,13 +103,15 @@ endpoint), so the seat renews every 12 hours with its fee payer alone.
        pqtlsn seat-attestation verify --quote quote.bin --collateral collateral.json \
            --program <program> --genesis <genesis> --pk <jorts key hex> --link-key-hash <hex>
 
-   `show` reads the seat and attestation accounts and runs the same check a consumer program runs; `verify` checks
+   `show` reads the seat and attestation accounts and says whether the seat is attested now (`attested_seat`, the
+   check of whoever chooses a seat to ask); `verify` checks
    the quote off-chain with the same checker the program uses (`pqtlsn-attest`).
-4. **Serve.** Requesters find attested seats with no registry: `getProgramAccounts(program, memcmp 0 = "PQSLATT2",
+4. **Serve.** Requesters find attested seats with no registry: `getProgramAccounts(program, memcmp 0 = "PQSLATT3",
    memcmp 88 = <measurement>)` (`pqtlsn_sol_wire::attest::attestation`: 512 bytes, the measurement at 88). Each attestation names its seat, its `host:port` hint (not attested) and the hash of
    its link key (attested): whoever answers at the hint proves itself with that key.
 - **A reboot is a new key, and so a new seat.** Register again; the old seat expires. A TEE seat never rotates its
-  key: after its 1,023 releases it stops, and you boot a new one.
+  key (the program refuses a rotation of an attested seat): after its 1,023 releases it stops, and you boot a new
+  one. The answers the old seat released stay attested.
 
 ### Google Cloud
 
@@ -210,7 +214,7 @@ Rehearse each on `seat/image/e2e` (QEMU, the test root) before doing it on a clo
 
 - **Who.** Anyone: every byte is Intel-signed and checked by the program, and an item is replaced only by a newer
   one. In practice the operator of each seat, for its own platform (its FMSPC), because a seat whose collateral
-  lapses stops being accepted. Run `pqtlsn-sol tdx-collateral keep` on a machine that is **not** the seat (the seat
+  lapses cannot renew and then releases nothing. Run `pqtlsn-sol tdx-collateral keep` on a machine that is **not** the seat (the seat
   has no Intel endpoint pinned and fetches nothing).
 - **How often.** At registration the program wants the TCB info, the QE identity and the PCK CRL issued within the
   last 7 days, and the seat registers every 12 hours, so post at least every few days; daily leaves margin. Intel's
@@ -220,11 +224,15 @@ Rehearse each on `seat/image/e2e` (QEMU, the test root) before doing it on a clo
   all; at 5,000 lamports a signature that is on the order of 0.0001 SOL a round. Rent is paid once per item. This
   has been measured in LiteSVM, not yet on a live cluster.
 - **When it lapses.** The seat's next registration is refused (`register_refused`, with the program's reason); two
-  days after its last good registration the attestation lapses and `attested_seat()` no longer returns the seat, so
-  every consumer program refuses it. From an hour plus twice `chain.timeout_s` before that, the seat admits no session
-  (a release that lands after the lapse would spend one of its key's 1,023 releases for nothing), and it admits again
-  once a registration lands: collateral posted, renewal retried every 20 s. Nothing a consumer accepted earlier is
-  undone.
+  days after its last good registration the attestation lapses: `attested_seat()` no longer returns the seat, so
+  whoever chooses a seat passes it by, and the program refuses its releases (a request that waits for one expires
+  with the seat silent and unpaid). From an hour plus twice `chain.timeout_s` before that, the seat admits no
+  session, and it admits again once a registration lands: collateral posted, renewal retried every 20 s. The
+  answers it released before the lapse stay attested, taken or not.
+- **A renewal never makes the record worse.** The program takes a renewal only from the TD the record names, and
+  only with an appraisal no worse than the record's (a status no higher, a TCB date and an evaluation number no
+  lower). If Intel comes to rate the platform worse while still accepting it, the running seat cannot renew: its
+  registration lapses, and you boot a new seat, whose own record says the new rating.
 
 ### A firmware roll by the cloud
 
@@ -258,23 +266,29 @@ When a break of TDX, of this image, or of a firmware build becomes public, **nob
 program has no registry and no key that removes a measurement, by design. The lever is each consumer's own list.
 
 - **A consumer** drops the affected measurements from its list, or raises its floor: require `UpToDate`, a later
-  least TCB date or evaluation number (once Intel has published the fixed level), the advisory's number refused, a
-  shorter greatest age. It is one transaction by the consumer's authority (for the example consumer, `pqtlsn-sol
+  least TCB date or evaluation number (once Intel has published the fixed level), the advisory's number refused.
+  It is one transaction by the consumer's authority (for the example consumer, `pqtlsn-sol
   consumer-set-attested` with `--measurements`, `--up-to-date-only`, `--min-tcb-date`, `--min-tcb-eval`,
-  `--refuse-advisories`, `--max-age-s`; the whole policy is replaced, so give every flag again). A consumer that cannot move
-  quickly should not accept seats by measurement alone.
+  `--refuse-advisories`; the whole policy is replaced, so give every flag again). The list and the floors judge the
+  answers a seat already released as well as new ones: they are the only thing that refuses a past answer. A
+  consumer that cannot move quickly should not accept seats by measurement alone.
 - **We** mark the entries `withdrawn` in `seat/image/RELEASES.json` with the date and the reason, publish a
   security advisory on the repository, and put the same sentence at the top of the page (`sol/prove/`). Those three
-  places are where a consumer looks. Our own seat is expired by its owner (`pqtlsn-sol expire-seat`), which ends it
-  for every consumer at once; other operators' seats under the same measurement are theirs to end.
+  places are where a consumer looks. We expire our own seat (`pqtlsn-sol expire-seat`), which stops it from
+  releasing anything more; other operators' seats under the same measurement are theirs to stop. Expiring a seat
+  does not un-accept the answers it already released: an answer is attested by its release, and afterwards only
+  a consumer's own list and floors refuse it.
 - **An attestation lapses by itself two days after its last registration**, and a registration needs collateral at
   most 7 days old, so once Intel's collateral names the fix and it is posted, seats on unfixed platforms stop
-  registering without anyone acting. Between the disclosure and Intel's collateral, only consumers' lists act.
+  registering without anyone acting, and two days later release nothing. Between the disclosure and Intel's
+  collateral, and for every answer released before the lapse, only consumers' lists act.
 
 ### Retiring a seat
 
 Stop the instance: its keys are gone with its memory, and nothing can sign as that seat again. Then, with the owner
-key, `pqtlsn-sol expire-seat` (if it should end before its expiry slot) and `pqtlsn-sol close-seat`. Closing returns
+key, `pqtlsn-sol expire-seat` (if it should end before its expiry slot) and `pqtlsn-sol close-seat`. Retiring a
+seat does not touch the answers it gave: a consumer that accepts by measurement reads the request and the seat's
+attestation account, which stays, and takes them as before. Closing returns
 the seat account's rent above a 40-byte tombstone. What stays for good: the tombstone, the key record (it is what
 stops a key from ever being registered twice) and the attestation account, which has no close instruction: about
 2.43 million lamports per retired seat at mainnet's rent on 2026-12-10 (tombstone 432,600, key record 350,200,
@@ -331,15 +345,22 @@ module's TCB level against Intel's TCB info, with the status and its date record
 that the quote binds this program, this cluster, this seat's key, its link key and a slot hash the cluster still
 holds; that the collateral is recent. It records the measurement; it does not judge it.
 
-**What a consumer program checks when it accepts a seat** (`sol/consumer/src/attested.rs`): that the seat's current
-key is the attested one, that the attestation has not lapsed and was made under Intel's root, and its own policy:
-the measurements it lists, the TCB status and least TCB date it wants.
+**What a consumer program checks when it accepts an answer** (`sol/consumer/src/attested.rs`,
+`pqtlsn_sol_wire::attest::attested_answer`): that the request was released, that the attestation account is the
+record of the request's seat, made under Intel's root, and its own policy: the measurements it lists, the TCB status
+and least TCB date it wants. It reads no seat account and no clock, because the program already made sure of the
+rest when the release landed: a seat is attested only if it never rotated and never released before, an attested
+seat never rotates, it releases only while a registration of it counts, and nobody, its owner included, makes its
+record name another TD. So the answer was signed by the key the record names, at most two days after a fresh quote
+of that TD was checked, and that stays true whatever becomes of the seat. Someone choosing a seat to ask checks
+instead that it is attested now (`attested_seat`).
 
 **What nobody checks on-chain:** that the measured image is right; where the machine is or who can touch it; that
 the RPC provider tells the seat the truth; that Intel's keys, firmware and judgement are sound.
 
-So an accepted attestation says: *Intel says a platform it considers current ran this measured image, which made
-this key, within the last two days.* Read these beside it:
+So an accepted answer says: *Intel said, at most two days before this answer was released, that a platform it
+considered current ran this measured image, which made the key that signed the release.* It is a fact about the
+release, so it does not expire and the seat's owner cannot take it back. Read these beside it:
 
 - **Admission is classical.** It rests on Intel's ECDSA P-256 signatures. P-256 is not post-quantum, and it is below
   what the NSA accepts for its own systems (its CNSA suite never included P-256, and CNSA 2.0 retires ECDSA
@@ -366,9 +387,10 @@ this key, within the last two days.* Read these beside it:
   try.
 - **The seat takes its view of the chain from its RPC provider** (above); a dishonest provider is outside what this
   design defends against.
-- **Freshness is bounded, not guaranteed.** A registration proves a quote made within minutes of it; an attestation
-  lasts two days; collateral may be 7 days old. A revocation Intel published and nobody posted is not seen until the
-  older collateral ages out.
+- **Freshness is bounded, not guaranteed.** A registration proves a quote made within minutes of it; a seat
+  releases for two days on one registration; collateral may be 7 days old. A revocation Intel published and nobody
+  posted is not seen until the older collateral ages out. And an answer released before a break was known stays
+  attested afterwards: a consumer's list and floors are what refuse it.
 - **A measurement pins bugs as faithfully as code**, and names configuration as well as code. It means something
   only because others can rebuild the image to the same hash ("Rebuild the image and compare").
 - **It does not make one operator into many.** Two attested seats in one cloud account are one cloud account, and
@@ -421,8 +443,8 @@ So the owner stores the document where anyone can fetch it and writes a record o
       link key hash, SHA-256 of the document, slot, URI (up to 128 bytes)
 
 Only the seat's owner writes it, and only while the seat is live. The program checks nothing in the document: the
-record is the owner's claim. It is a separate account type, so `attested_seat` never reads it, and a rotation of the
-seat's key ends it (the record names the old key). A reader checks it:
+record is the owner's claim. It is a separate account type, so `attested_answer` and `attested_seat` never read it,
+and a rotation of the seat's key ends it (the record names the old key). A reader checks it:
 
     pqtlsn seat-attestation verify --platform snp|nitro --rpc <E1,E2> --program <P> --seat <S> \
         --measurement <hex> [--pcr 0:<hex>] [--snp-min-tcb bl:tee:snp:ucode] [--amd-crl crl.der] [--doc F]
@@ -466,7 +488,7 @@ are other people's (an Azure SNP report, refused at the binding; a debug Nitro e
 `--features attest-test-root` builds the program with a **test** root in place of Intel's. Its private key is in this
 repository, so a seat it accepts proves the plumbing, never a TEE. Such a build serves attested seats at one program
 id named when it was built, records the test root in every attestation it writes (`attestation.ROOT`), and every
-consumer names the root it accepts (`attested_seat(..., &INTEL_ROOT)`), so its records can never be read as Intel's
+consumer names the root it accepts (`attested_answer(..., &INTEL_ROOT)`), so its records can never be read as Intel's
 (`sol/DEPLOY.md`). It is how the whole flow runs end to end without TDX hardware: `seat/image/e2e/`.
 
 ## Measured on real TDX hardware (Google Cloud, 2026-12-10)
