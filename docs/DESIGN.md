@@ -95,8 +95,8 @@ another link key is another seat at another address.
 - The Jorts key cannot vouch for a link: every signature spends one of its 1,024 leaves, so it signs releases and
   its own rotation, nothing per session and nothing per link key. The owner's signature on `CreateSeat` names the
   link key instead, once.
-- TCP, WebTransport and `wss://`, and the registration strings that carry their addresses, certificate hashes
-  and tickets, are carriers. None is trusted for who the far end is; each can still
+- TCP, WebTransport, `wss://` and the relay, and the registration strings and page fragments that carry their
+  addresses, certificate hashes and tickets, are carriers. None is trusted for who the far end is; each can still
   refuse or drop a link. A link that is not the seat does not end the attempt: the prover runs each opened link's
   hello on its own and waits on for its seat (`remote::connect_prover_first`). A pool daemon gives each seat its own
   registration, so one seat's ticket opens no link while another's request runs.
@@ -119,7 +119,7 @@ another link key is another seat at another address.
 
 *Before this change* (2026-12-10; finding F1 of a read of the whole system) the prover took the link key from the
 far end's hello, and nothing on its side read the chain's. Whoever answered was the seat for the whole
-computation: a party on the network path, the host of an attested seat. It could not release (it holds
+computation: a party on the network path, the relay, the host of an attested seat. It could not release (it holds
 no Jorts key), but it held the seat's share of the session. It held `SATS_0 ⊕ pad` and read the response once the pad was public at `Seal`, of a request
 that then expired unreleased. And an attested seat's host could answer in place of its own TD. No session run
 before the change had this guarantee, on any transport. Seat accounts made before it (`PQSLSEA1`, 289 bytes) name

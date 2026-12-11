@@ -551,6 +551,170 @@ pub fn dial_prover(
     }
 }
 
+/// What pairs a prover with its seat at a relay: the session id and the ticket (module
+/// documentation), handed to the seat in its page fragment ([`fragment`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Pairing {
+    pub session: RequestId,
+    pub ticket: Ticket,
+}
+
+impl Pairing {
+    /// A fresh session id and ticket from the operating system.
+    #[must_use]
+    pub fn fresh() -> Self {
+        let mut p = Self { session: [0; 32], ticket: [0; 32] };
+        pqtlsn_crypto::rng::os_random(&mut p.session);
+        pqtlsn_crypto::rng::os_random(&mut p.ticket);
+        p
+    }
+
+    /// The pairing kept in `path` (`session <hex>` and `ticket <hex>` lines, mode 0600), made on
+    /// first use: a seat whose fragment stays the same for every session (a prover daemon's).
+    pub fn kept(path: &std::path::Path) -> io::Result<Self> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => {
+                let field = |k: &str| {
+                    text.lines()
+                        .find_map(|l| l.strip_prefix(k))
+                        .and_then(|h| pqtlsn_crypto::parse_hex_array::<32>(h.trim()))
+                        .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, format!("{}: no `{k}` line of 32 bytes", path.display())))
+                };
+                Ok(Self { session: field("session ")?, ticket: field("ticket ")? })
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                let p = Self::fresh();
+                crate::registration::write_private(
+                    path,
+                    format!("session {}\nticket {}\n", pqtlsn_crypto::hex(&p.session), pqtlsn_crypto::hex(&p.ticket)).as_bytes(),
+                )?;
+                Ok(p)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The fragment a seat's page takes for this session through the relay whose registration is
+    /// `registration` (hex): `direct=<registration>&relay=<session id><ticket>`. A secret for that
+    /// seat, as a registration is.
+    #[must_use]
+    pub fn fragment(&self, registration: &str) -> String {
+        format!("direct={registration}&relay={}{}", pqtlsn_crypto::hex(&self.session), pqtlsn_crypto::hex(&self.ticket))
+    }
+}
+
+/// A relay's registration as `file` holds it (hex, as `pqtlsn relay --registration-out` writes it),
+/// checked, in lower case.
+pub fn read_registration(file: &std::path::Path) -> io::Result<String> {
+    let text = std::fs::read_to_string(file)?.trim().to_ascii_lowercase();
+    pqtlsn_crypto::parse_hex(&text)
+        .and_then(|b| crate::registration::Registration::decode(&b))
+        .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, format!("{}: not a registration in hex", file.display())))?;
+    Ok(text)
+}
+
+/// How a prover reaches a browser seat through a relay (`pqtlsn prove --seat-relay`,
+/// `pqtlsn notarize-2pc --notary-relay`).
+#[derive(Clone, Debug)]
+pub struct RelayDial {
+    /// The relay's prover port, `host:port`.
+    pub at: String,
+    /// A file holding the relay's registration (hex), read when the session starts.
+    pub registration: std::path::PathBuf,
+    /// Keeps the pairing ([`Pairing::kept`]), so the seat's fragment is the same on every run;
+    /// default a fresh one.
+    pub pairing: Option<std::path::PathBuf>,
+    /// Where to write the seat's fragment (one line, mode 0600).
+    pub fragment_out: Option<std::path::PathBuf>,
+    /// How long to wait for the seat.
+    pub wait: Duration,
+}
+
+/// The links a prover's session takes through a relay, one at a time, for
+/// `pqtlsn_mpc::remote::connect_prover_first`: the far end of each must prove the seat's key, and
+/// one that does not is that link's failure. The relay splices one browser to a session at a time,
+/// so the next link is dialed only once the last was refused ([`RelayLinks::refused`]), until the
+/// wait ends.
+pub struct RelayLinks {
+    connect: Box<dyn Fn() -> io::Result<std::net::TcpStream>>,
+    pairing: Pairing,
+    key: pqtlsn_crypto::mldsa::SigningKey,
+    /// Until when links are taken.
+    pub until: Instant,
+    /// The page fragment to hand the seat ([`Pairing::fragment`]).
+    pub fragment: String,
+    first: std::cell::RefCell<Option<Box<dyn Link>>>,
+    outstanding: std::cell::Cell<bool>,
+}
+
+impl RelayLinks {
+    /// Read the relay's registration and the pairing, and write the seat's fragment
+    /// (`d.fragment_out`); nothing is dialed yet. `connect` opens a TCP connection to `d.at`;
+    /// `key` is this prover's long-term key, one the relay's operator listed.
+    pub fn new(d: &RelayDial, key: pqtlsn_crypto::mldsa::SigningKey, connect: Box<dyn Fn() -> io::Result<std::net::TcpStream>>) -> io::Result<Self> {
+        let registration = read_registration(&d.registration)?;
+        let pairing = match &d.pairing {
+            Some(p) => Pairing::kept(p)?,
+            None => Pairing::fresh(),
+        };
+        let fragment = pairing.fragment(&registration);
+        if let Some(p) = &d.fragment_out {
+            crate::registration::write_private(p, format!("{fragment}\n").as_bytes())?;
+        }
+        Ok(Self {
+            connect,
+            pairing,
+            key,
+            until: Instant::now() + d.wait,
+            fragment,
+            first: std::cell::RefCell::new(None),
+            outstanding: std::cell::Cell::new(false),
+        })
+    }
+
+    fn dial(&self) -> io::Result<Box<dyn Link>> {
+        let prove = |challenge: &[u8; 32]| prover_proof(&self.key, &self.pairing.session, challenge);
+        dial_prover(&*self.connect, &self.pairing.session, &self.pairing.ticket, &prove, self.until)
+    }
+
+    /// Wait for the first browser that holds the ticket. A relay that refuses this prover (it does
+    /// not list its key), cannot be reached, or has no such browser before the wait ends, ends the
+    /// attempt here.
+    pub fn wait_first(&self) -> io::Result<()> {
+        let l = self.dial()?;
+        *self.first.borrow_mut() = Some(l);
+        Ok(())
+    }
+
+    /// The next link, if none is in its hello now (`connect_prover_first`'s `accept`). A dial
+    /// that fails is reported to `failed` and tried again on the next call.
+    pub fn next(&self, step: Duration, failed: impl FnOnce(&io::Error)) -> Option<(Box<dyn Link>, ())> {
+        if self.outstanding.get() {
+            std::thread::sleep(step);
+            return None;
+        }
+        let first = self.first.borrow_mut().take();
+        let l = match first {
+            Some(l) => l,
+            None => match self.dial() {
+                Ok(l) => l,
+                Err(e) => {
+                    failed(&e);
+                    std::thread::sleep(step);
+                    return None;
+                }
+            },
+        };
+        self.outstanding.set(true);
+        Some((l, ()))
+    }
+
+    /// The link last handed out was refused: the next call dials again.
+    pub fn refused(&self) {
+        self.outstanding.set(false);
+    }
+}
+
 /// The context of a prover's proof to a relay ([`prover_proof`]).
 const PROOF_CONTEXT: &[u8] = b"pqtlsn/relay/prover/v1";
 
@@ -818,6 +982,22 @@ mod tests {
         std::thread::sleep(Duration::from_millis(100));
         assert_eq!(admission.counts(), (0, 0, 0), "their slots are free again");
         stop.store(true, Ordering::Release);
+    }
+
+    /// A kept pairing is made once and read back the same, so a seat's fragment survives the
+    /// prover's restarts; the fragment carries the registration, then the session id and the ticket.
+    #[test]
+    fn a_kept_pairing_gives_the_same_fragment_on_every_run() {
+        let dir = std::env::temp_dir().join(format!("pqtlsn-relay-pairing-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("seat.pairing");
+        let first = Pairing::kept(&p).unwrap();
+        assert_eq!(Pairing::kept(&p).unwrap(), first);
+        assert_ne!(Pairing::fresh(), first);
+        assert_eq!(first.fragment("ab"), format!("direct=ab&relay={}{}", pqtlsn_crypto::hex(&first.session), pqtlsn_crypto::hex(&first.ticket)));
+        std::fs::write(&p, "session 00\nticket 00\n").unwrap();
+        assert!(Pairing::kept(&p).is_err(), "a damaged pairing is refused, not replaced");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Critique 5.2: request accounts are public, so a stranger who dials first as the request's

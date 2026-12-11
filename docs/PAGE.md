@@ -7,7 +7,8 @@ convenience, and the site keeps them apart): the seat page at `/sol/` and the ex
 
 The seat page runs a pqtlsn notary seat in a browser tab: the seat's key share, its certificate checks
 and (for a chain-ordered session) its on-chain release all happen in the tab, against a native
-prover on another machine, which the tab dials over WebTransport (or `wss://`). It is static files only, published by GitHub
+prover on another machine, which the tab dials over WebTransport (or `wss://`), directly or through a relay
+(`pqtlsn relay`) that both dial. It is static files only, published by GitHub
 Pages at **<https://emberian.github.io/pqtlsn/sol/>** (a plain index at
 <https://emberian.github.io/pqtlsn/>); nothing on the path is operated by the project.
 `.github/workflows/pages.yml` builds the site from a commit and deploys it; it runs only when
@@ -35,6 +36,7 @@ visitor on to `sol/explorer/` (`seat/moved.html`, `seat/moved.js`), and the seat
 | `pqtlsn_seat.wasm` | the seat (`seat/wasm`: the notary of `pqtlsn-mpc`) | `page.js`, against the manifest; its hash is shown on the page |
 | `wt.js` | WebTransport to a prover from its 86- or 98-byte registration (address, ticket, the current and next certificate hashes) | `page.js`, against the manifest |
 | `wss.js` | the `wss://` fallback for a network that blocks UDP (`?wss=<port>`, `prove --seat-wss`): the registration's address and ticket | `page.js`, against the manifest |
+| `relay.js` | with `#direct=` naming a relay and `&relay=` the session id and ticket of the prover behind it: the relay hello, after which the relay splices the stream to that prover (`prove --seat-relay`, docs/RUNNING_A_PROVER.md "The relay") | `page.js`, against the manifest |
 | `chain.js`, `solana.js` | the chain-ordered session: seat account, RPC reads, transactions, wallet | `page.js`, against the manifest |
 | `sol/watchtower/index.html`, `sol/escrow/index.html` | the demo pages ([below](#the-demo-pages-the-watchtower-and-the-escrow)); each pins every module it loads (`sol/lib/`, the explorer's, `solana.js`) in an import map with `sha384` integrity, the import map itself by hash in its Content-Security-Policy, its entry script by `integrity`, and the layouts' SHA-256 in its manifest | you, as `sol/index.html`; the browser refuses a module whose hash differs |
 | `SHA256SUMS` | the SHA-256 of every file served but itself, paths relative to the site's root (`index.html`, `sol/…`) | |

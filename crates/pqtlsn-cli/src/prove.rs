@@ -167,6 +167,25 @@ pub(crate) struct ProveArgs {
     /// request carrying no `Origin` is refused too.
     #[arg(long, requires = "seat_wss")]
     seat_wss_origin: Vec<String>,
+    /// A seat in a browser tab reaches this prover through a relay (`pqtlsn relay`) at this
+    /// `host:port` (its prover port): this prover dials out to it, so it needs no public address.
+    /// Needs `--seat-relay-registration` and `--prover-key` (a key the relay's operator listed).
+    /// Prints the page fragment to hand the tab (`--fragment-out`).
+    #[arg(long, conflicts_with_all = ["seat_tcp", "seat_direct"], requires_all = ["seat_relay_registration", "prover_key"])]
+    seat_relay: Option<String>,
+    /// The relay's registration: a file holding its hex (`pqtlsn relay --registration-out`), read
+    /// when the session starts.
+    #[arg(long, requires = "seat_relay")]
+    seat_relay_registration: Option<PathBuf>,
+    /// Keep the relay session id and ticket in this file (made on first use), so the fragment the
+    /// tab holds is the same on every run (what a prover daemon's relayed seats hold). Default:
+    /// fresh ones for each run.
+    #[arg(long, requires = "seat_relay")]
+    seat_relay_pairing: Option<PathBuf>,
+    /// Where `--seat-relay` writes the tab's page fragment (`direct=...&relay=...`, one line, mode
+    /// 0600): a secret for that tab.
+    #[arg(long, requires = "seat_relay")]
+    fragment_out: Option<PathBuf>,
     #[arg(long, default_value = "authenticated")]
     engine: EngineChoice,
     #[arg(long, default_value = "auto")]
@@ -600,8 +619,12 @@ pub(crate) fn prove(a: &ProveArgs) -> Result<(), String> {
     crate::refuse_unacknowledged_mainnet(&view, a.mainnet_public_and_upgradeable)?;
     let mut url = parse_https_url(&a.url)?;
     let timeout = Duration::from_secs(a.timeout);
-    if a.seat_tcp.is_none() && a.seat_direct.is_none() {
-        return Err("name how the seat is reached: --seat-tcp host:port (a daemon) or --seat-direct ip:port (a browser tab)".into());
+    if a.seat_tcp.is_none() && a.seat_direct.is_none() && a.seat_relay.is_none() {
+        return Err(
+            "name how the seat is reached: --seat-tcp host:port (a daemon), --seat-direct ip:port (a browser tab) or --seat-relay host:port \
+             (a browser tab, through a relay)"
+                .into(),
+        );
     }
     // Resolved and checked once, before anything is spent; every connection below dials these.
     if a.public_server {
@@ -704,11 +727,19 @@ pub(crate) fn prove(a: &ProveArgs) -> Result<(), String> {
             origins: a.seat_wss_origin.clone(),
         }),
     });
-    let remote = match (&seat_tcp, &direct) {
-        (Some(_), _) if prepared.is_some() => Remote::Prepared(prepared.as_ref().expect("guarded")),
-        (Some(addr), _) => Remote::Pair(addr),
-        (None, Some(d)) => Remote::Direct(d),
-        (None, None) => unreachable!("checked above"),
+    let relay = a.seat_relay.clone().map(|at| pqtlsn_transport::relay::RelayDial {
+        at,
+        registration: a.seat_relay_registration.clone().expect("required by clap"),
+        pairing: a.seat_relay_pairing.clone(),
+        fragment_out: a.fragment_out.clone(),
+        wait: timeout,
+    });
+    let remote = match (&seat_tcp, &direct, &relay) {
+        (Some(_), _, _) if prepared.is_some() => Remote::Prepared(prepared.as_ref().expect("guarded")),
+        (Some(addr), _, _) => Remote::Pair(addr),
+        (None, Some(d), _) => Remote::Direct(d),
+        (None, None, Some(r)) => Remote::Relay(r),
+        (None, None, None) => unreachable!("checked above"),
     };
     let receipt_path = work.join("receipt.pqtlsn");
     let receipt = notarize(

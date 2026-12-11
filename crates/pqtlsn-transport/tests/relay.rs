@@ -12,7 +12,9 @@ use pqtlsn_mpc::net::Link;
 use pqtlsn_mpc::remote::{connect_prover, connect_prover_link, serve_notary, serve_notary_link, NotaryConfig, NotaryLimits};
 use pqtlsn_mpc::session::{Config, Engine, Mode};
 use pqtlsn_transport::admission::{Admission, Bounds};
-use pqtlsn_transport::relay::{dial_prover, join, refusal_of, Claim, ClaimCheck, End, Refusal, Relay, RelayConfig, RequestId, TcpLink};
+use pqtlsn_transport::relay::{
+    join, refusal_of, Claim, ClaimCheck, End, Listed, Refusal, Relay, RelayConfig, RelayDial, RelayLinks, RequestId, TcpLink,
+};
 use pqtlsn_transport::wt::{dial, WtConfig, WtEndpoint};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -66,10 +68,15 @@ struct Setup {
 
 fn setup(claim: Claim, cap: u64) -> Setup {
     let chain = Arc::new(Chain(Mutex::new(claim)));
+    setup_with(chain.clone(), chain, cap)
+}
+
+/// A relay under `check`; `chain` is what [`setup`]'s tests script (unread by another check).
+fn setup_with(check: Arc<dyn ClaimCheck>, chain: Arc<Chain>, cap: u64) -> Setup {
     let mut cfg = RelayConfig::new(RELAY);
     cfg.session_cap = cap;
     cfg.recheck = Duration::from_millis(100);
-    let relay = Relay::new(cfg, chain.clone());
+    let relay = Relay::new(cfg, check);
     let browsers = Admission::new(Bounds::default());
     let wt = Arc::new(
         WtEndpoint::bind(WtConfig {
@@ -125,6 +132,11 @@ fn browser(s: &Setup, over: Over) -> std::io::Result<Box<dyn Link>> {
 fn prover_joins(s: &Setup) -> std::thread::JoinHandle<std::io::Result<Box<dyn Link>>> {
     let addr = s.prover_addr;
     std::thread::spawn(move || join(Box::new(TcpLink(std::net::TcpStream::connect(addr)?)), &REQ, &TICKET, Some(&prove), Duration::from_secs(10)))
+}
+
+/// The prover's long-term key, as `--prover-key` names it.
+fn prover_key() -> pqtlsn_crypto::mldsa::SigningKey {
+    pqtlsn_crypto::mldsa::SigningKey::from_seed(&[2; 32])
 }
 
 fn notary(seed: u8, policy: &pqtlsn_tls::flight::FlightPolicy) -> NotaryConfig {
@@ -200,17 +212,21 @@ fn whoever_holds_the_ticket_is_not_the_seat_to_a_prover_that_pins_it() {
     let (pki, policy) = common::test_pki();
     let (seat, impostor) = (notary(7, &policy), notary(8, &policy));
     let seat_key = seat.public_key();
-    let s = setup(Claim::Vouched, 64 << 20);
+    // The relay its operator runs: it serves this prover's key only.
+    let listed = Listed { provers: [pqtlsn_crypto::keccak::sha3_256(&prover_key().public_key())].into() };
+    let s = setup_with(Arc::new(listed), Arc::new(Chain(Mutex::new(Claim::Closed))), 64 << 20);
     // The impostor first (the relay itself, or anyone the fragment leaked to), then the seat, as
     // browsers that dial again while the relay still splices the last link.
     let wt = s.wt.clone();
+    let (pair_tx, pair_rx) = std::sync::mpsc::channel::<(RequestId, [u8; 32])>();
     let dialers = std::thread::spawn(move || {
+        let (session, ticket) = pair_rx.recv().unwrap();
         let mut out = Vec::new();
         for who in [impostor, seat] {
             let until = Instant::now() + Duration::from_secs(30);
             let l = loop {
                 let l = dial(&wt.registration().unwrap(), "127.0.0.1:0".parse().unwrap(), Duration::from_secs(10)).unwrap();
-                match join(l, &REQ, &TICKET, None, Duration::from_secs(10)) {
+                match join(l, &session, &ticket, None, Duration::from_secs(10)) {
                     Ok(l) => break l,
                     Err(e) if refusal_of(&e) == Some(Refusal::Busy as u8) && Instant::now() < until => std::thread::sleep(Duration::from_millis(200)),
                     Err(e) => panic!("{e}"),
@@ -220,30 +236,31 @@ fn whoever_holds_the_ticket_is_not_the_seat_to_a_prover_that_pins_it() {
         }
         out
     });
-    // As `pqtlsn notarize-2pc --notary-relay` takes links: one at a time, the next dialed once the
-    // last was refused.
-    let mut refusals = Vec::new();
-    let outstanding = std::cell::Cell::new(false);
+    // As `pqtlsn notarize-2pc --notary-relay` takes links: the relay's registration from a file,
+    // one link at a time, the next dialed once the last was refused.
+    let dir = std::env::temp_dir().join(format!("pqtlsn-relay-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let reg_file = dir.join("relay.hex");
+    std::fs::write(&reg_file, format!("{}\n", pqtlsn_crypto::hex(&s.wt.registration().unwrap().encode()))).unwrap();
     let addr = s.prover_addr;
-    let until = Instant::now() + Duration::from_secs(60);
+    let dial = RelayDial { at: addr.to_string(), registration: reg_file, pairing: None, fragment_out: None, wait: Duration::from_secs(60) };
+    let links = RelayLinks::new(&dial, prover_key(), Box::new(move || std::net::TcpStream::connect(addr))).unwrap();
+    // The page's half of the fragment: the session id and ticket the browsers join with.
+    let rest = links.fragment.split("&relay=").nth(1).unwrap();
+    let pairing = pqtlsn_crypto::parse_hex(rest).unwrap();
+    pair_tx.send((pairing[..32].try_into().unwrap(), pairing[32..].try_into().unwrap())).unwrap();
+    links.wait_first().unwrap();
+    let mut refusals = Vec::new();
     let (mut session, ()) = connect_prover_first(
         config(),
         policy,
-        |step| {
-            if outstanding.get() {
-                std::thread::sleep(step);
-                return None;
-            }
-            let l = dial_prover(&|| std::net::TcpStream::connect(addr), &REQ, &TICKET, &prove, until).ok()?;
-            outstanding.set(true);
-            Some((l, ()))
-        },
-        until,
-        || pqtlsn_crypto::mldsa::SigningKey::from_seed(&[2; 32]),
+        |step| links.next(step, |e| panic!("{e}")),
+        links.until,
+        prover_key,
         None,
         SeatKey::Sha3(pqtlsn_crypto::keccak::sha3_256(&seat_key)),
         |e| {
-            outstanding.set(false);
+            links.refused();
             refusals.push(e.clone());
         },
     )
@@ -256,6 +273,7 @@ fn whoever_holds_the_ticket_is_not_the_seat_to_a_prover_that_pins_it() {
     let out = dialers.join().unwrap();
     assert!(out[0].is_err(), "the impostor served nothing");
     assert!(out[1].is_ok(), "{:?}", out[1]);
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]

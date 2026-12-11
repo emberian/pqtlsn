@@ -120,6 +120,11 @@ escrow charges nothing on the stakes.
    exactly the bet's question), proves it (`pqtlsn notarize-2pc --sol-request ...` with B's seat
    serving), opens it (`pqtlsn-sol open`), and submits it (`pqtlsn-sol escrow submit`) within
    `max_skew_s` of the server's `Date`. If B's seat does not serve, the same with a neutral seat.
+   When B's seat is a browser tab and A's prover has no public address (a laptop behind a home router), A
+   reaches the tab through a relay that both dial (`pqtlsn prove --seat-relay`, or `notarize-2pc
+   --notary-relay`) and hands B's tab the page fragment it prints (docs/RUNNING_A_PROVER.md, "The relay"). The
+   relay carries the sealed session unread, and A's prover runs only with the link key B's seat account names,
+   so the relay cannot answer as B's seat.
 5. After the window: `pqtlsn-sol escrow settle` (or anyone does).
 
 **Party B (accepts, holds a seat):**

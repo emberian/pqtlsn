@@ -201,10 +201,14 @@ axis! {
         /// Both parties in one process (tests, demos, `notarize-2pc` without `--notary`).
         InProcess = 0 => "in-process",
         Tcp = 1 => "tcp",
+        /// A browser seat and a prover without a public address both dialing a relay, which
+        /// splices them (`pqtlsn_transport::relay`): the seat over WebTransport or wss, the prover
+        /// over TCP.
+        Relay = 2 => "relay",
         /// A browser seat dialing the prover's WebTransport endpoint (`pqtlsn_transport::wt`).
-        WebTransport = 2 => "webtransport",
+        WebTransport = 3 => "webtransport",
         /// A browser seat whose network blocks UDP, over WebSocket on TLS (`pqtlsn_transport::wss`).
-        Wss = 3 => "wss",
+        Wss = 4 => "wss",
     }
 }
 
@@ -476,7 +480,7 @@ rules! {
     /// A tab holds no session that has no request yet (`NotaryLimits::prepared` is a daemon's).
     BrowserPrepared: Seat @ Hello => "a browser seat holds no prepared sessions: prepare not served",
     BrowserOneSeat: Prover @ Hello => "a browser seat is a session's one seat",
-    BrowserTransport: Prover @ Hello => "a browser seat is reached over WebTransport or wss",
+    BrowserTransport: Prover @ Hello => "a browser seat is reached over WebTransport, wss or a relay",
     NativeTransport: Prover @ Hello => "a daemon seat is reached over TCP (or runs in the prover's process)",
     AttestedOneSeat: Seat @ Hello => "an attested seat is a session's one seat",
     AttestedTransport: Prover @ Hello => "an attested seat is reached over TCP",
@@ -988,9 +992,9 @@ mod tests {
         // A prover-held tail under a check: never asking the server.
         let tail = Request { shape: Shape::ProverTail, check: Check::Tags, ..joint };
         assert!(Session::all().filter(|s| serve(&tail, s).is_ok()).all(|s| s.split == Split::ProverTail));
-        // A browser seat carries a joint session over its two transports, in both formats.
+        // A browser seat carries a joint session over its three transports, in both formats.
         let s = Session::all().find(|s| serve(&joint, s).is_ok()).unwrap();
-        assert_eq!(Deployment::all().filter(|d| d.seat == SeatKind::Browser && deploy(&s, d).is_ok()).count(), 2 * 2);
+        assert_eq!(Deployment::all().filter(|d| d.seat == SeatKind::Browser && deploy(&s, d).is_ok()).count(), 3 * 2);
         // The same session bound by a message: a daemon's or an attested seat's, never a tab's.
         let late = Session { bind: BindAt::Message, ..s };
         assert_eq!((s.bind, serve(&joint, &late)), (BindAt::Hello, Ok(())));

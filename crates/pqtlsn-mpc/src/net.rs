@@ -872,7 +872,11 @@ mod tests {
         let times: Vec<u128> = lines.iter().map(|l| l[0].parse().unwrap()).collect();
         assert!(times.windows(2).all(|w| w[0] <= w[1]) && times[0] > 1_600_000_000_000_000, "unix microseconds, in order: {text}");
         let shape: Vec<String> = lines.iter().map(|l| l[1..l.len().min(5)].join(" ")).collect();
-        assert_eq!(shape, ["P one", "S 1 1 300", "R 0 1 300", "P two", "S 1 1 1", "R 0 1 1", "S 0 2 2", "R 1 2 2"], "{text}");
+        assert_eq!(shape[..6], ["P one", "S 1 1 300", "R 0 1 300", "P two", "S 1 1 1", "R 0 1 1"], "{text}");
+        // Party 1's send of the answer and party 0's receive of it are traced by two threads: either order.
+        let mut last = shape[6..].to_vec();
+        last.sort();
+        assert_eq!(last, ["R 1 2 2", "S 0 2 2"], "{text}");
         // The second receive of party 1 waited for the send that came 60 ms later.
         let waited: u64 = lines[5][5].parse().unwrap();
         assert!((40_000..5_000_000).contains(&waited), "{text}");

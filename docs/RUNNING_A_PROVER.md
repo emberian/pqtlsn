@@ -61,7 +61,7 @@ server sends back does not.
 What is on-chain is who the seat is: the seat account your request names holds the hash of the seat's ML-DSA-87
 link key. The prover reads it before it dials or listens, says so on standard error, and ends the session at
 the hello if the far end presents any other key, before it has signed or sent anything of the session. So every
-way below of reaching the seat is only a carrier: whoever runs the network or the machine a seat
+way below of reaching the seat is only a carrier: whoever runs the network, the relay, or the machine a seat
 lives on cannot answer in the seat's place. Your RPC endpoints are what you trust for that account (give
 several: they must agree).
 - `--seat-tcp host:port`: a seat daemon (`pqtlsn notary-daemon`).
@@ -86,6 +86,9 @@ several: they must agree).
   one for the prover's IP address (Let's Encrypt's six-day `shortlived` profile,
   `crates/pqtlsn-transport/src/wss.rs` says how). `--seat-wss-origin` (repeatable) limits which pages may dial
   it; with it, a request that carries no `Origin` (no page's) is refused too.
+- `--seat-relay host:port` with `--seat-relay-registration FILE` and `--prover-key FILE`: a seat in a browser
+  tab reaches this prover through someone else's relay, and this prover needs no public address
+  ([The relay](#the-relay), below).
 
 A link that opens on any of these is not yet the seat. Each runs its hello and sealed link on its own; the
 first whose far end proves the seat's link key is the session, and one that presents another key, refuses,
@@ -101,6 +104,7 @@ still delay one.
 | TCP seat daemon | `--seat-tcp` | nothing inbound (it dials out) |
 | WebTransport | `--seat-direct` | that UDP port |
 | `wss://` | `--seat-wss` | that TCP port (443 passes most filters), and TCP 80 or the same port for the certificate's ACME validation |
+| relay (`pqtlsn relay`, someone else's) | `--seat-relay` | nothing inbound: an outbound TCP connection to the relay |
 
 Every prover also dials out: TCP 443 to the server it notarizes, the RPC endpoints.
 
@@ -157,6 +161,7 @@ buffer's rent, a bond awaiting a reopening). Configuration (all fields: the top 
   "min_prover_fee": 1000000000, "min_prover_fee_on_match": 1500000000, "max_bond": 0, "servers": ["api.kraken.com"],
   "seats": { "<seat account>": "seat.example.org:47910", "<another seat>": "direct" },
   "direct": { "bind": "0.0.0.0:47920", "public": null, "secrets": "/var/lib/pqtlsn-prover/direct" },
+  "relay": { "at": "relay.example.org:47972", "registration": "/var/lib/pqtlsn-prover/relay.hex" },
   "poll_s": 10, "timeout_s": 300, "retry_s": 60, "max_attempts": 3, "forget_s": 3600,
   "prover_key": null, "work": "/var/lib/pqtlsn-prover", "log": "/var/log/pqtlsn-prover.log" }
 ```
@@ -198,3 +203,53 @@ rollback is dangerous: a session's pad, key share and records live in its workin
 request is closed, and a lost working directory costs that one request (it expires; its escrow returns to the
 requester). Keep the working directory on a disk that is not shared with other users: until `Seal` it holds
 the pad, and in mode A the request's private bytes are only ever in the process.
+
+## The relay
+
+A prover without a public address (behind a home router, no forwarded port) reaches a browser seat through a
+relay: `pqtlsn relay`, run by someone with a public address. The tab dials the relay (WebTransport, or `wss://`
+where UDP is blocked), the prover dials the relay out over TCP, and the relay splices the two, carrying the
+session's link unread: that link is sealed end to end between seat and prover (ML-KEM-1024, then the prover's
+signed hello), and every seat refuses an unsealed one. The relay sees the fragment's ticket, so it could open
+the tab's side itself; the prover runs only with the seat's link key (read from the seat account, or
+`--notary-pin` off the chain path), so such a link is refused at its hello and the prover dials the relay again
+for its seat. A relay can delay or drop a session, but not read it, alter it, or answer in the seat's place.
+The relay reads no chain; it serves the provers its operator lists.
+
+**Running a relay.**
+
+```sh
+pqtlsn relay --webtransport 0.0.0.0:47970 --secret /var/lib/pqtlsn-relay/relay.secret \
+    --registration-out /var/lib/pqtlsn-relay/registration.hex \
+    --provers-listen 0.0.0.0:47972 --provers /etc/pqtlsn-relay/provers
+```
+
+`--provers` lists one SHA3-256 (hex) of a prover's ML-DSA-87 public key per line: what `pqtlsn notary-key
+--seed-file FILE` prints for that prover's `--prover-key`. A prover proves its key over the relay's fresh
+challenge and the session id before it is paired; any other connection is refused. The relay needs the UDP port
+and the TCP port reachable (`--public` if it is behind a forwarded or 1:1-NATed address). The registration
+(`--registration-out`, logged too) is public within the relay's circle: its provers pass it to their seats. Its
+certificate hashes turn every six days and the relay rewrites the file when they do; `--secret` keeps the
+ticket the same across restarts. `--wss ip:port` with `--wss-cert` and `--wss-key` adds the `wss://` listener
+for tabs whose network blocks UDP (as `prove --seat-wss` does: a WebPKI certificate for the relay's IP address,
+re-read when its files change; the tab's page carries `?wss=<port>`). Bounds: 256 MiB per session (both ways;
+`--session-cap-mib`), 30 s for a half to meet its counterpart, the admission bounds of a prover's own endpoint
+on both sides. The relay logs one JSON line per splice (session, bytes each way, how it ended).
+
+**Proving through one.** `pqtlsn prove --seat-relay relay.example.org:47972 --seat-relay-registration
+registration.hex --prover-key prover.seed` (or `notarize-2pc --notary-relay ... --notary-relay-registration
+... --prover-key ... --notary-pin <the seat's key>`, which reads no chain) draws a session id and a ticket,
+prints the page fragment `#direct=<relay registration>&relay=<session id><ticket>` (and writes it to
+`--fragment-out`), and waits for the tab. The fragment is a secret for that tab: the relay pairs a browser
+with this prover only when the browser's ticket hashes to the prover's tag, so a stranger who knows the relay
+cannot take the tab's place. `--seat-relay-pairing FILE` (`--notary-relay-pairing`) keeps the session id and
+ticket, so the tab's fragment stays the same for every session (until the relay's registration turns), and can
+be handed to the tab before the prover starts.
+
+**From the daemon.** A seat mapped to `"relay"` in `pqtlsn prover-daemon`'s `seats`, with `"relay": {"at":
+"host:port", "registration": FILE}` and a `prover_key`, is reached that way: its pairing is kept in
+`<work>/relay-<seat>.pairing` and its fragment written to `<work>/relay-<seat>.fragment` at start and
+whenever the relay's registration changes.
+
+What a relay does not do: it is not paid (its operator serves the provers it lists for its own reasons), and
+it does not check a sol-pqtlsn claim (the claim names no relay).

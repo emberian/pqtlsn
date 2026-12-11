@@ -7,6 +7,7 @@
 //                     [--group pure|hybrid|auto] [--out <dir>] [--pqtlsn <path to the CLI>]
 //                     [--direct local|bb2|persvati] [--transport webtransport|wss]
 //                     [--tcp-via bb2] [--no-coi]
+//                     [--relay bb2 [--prover-host local|bb2|persvati] --prover-key <seed file on that host>]
 //                     [--device "<Playwright device>"]
 //
 // --device emulates a phone's viewport, user agent and touch (not its CPU, memory or network).
@@ -22,12 +23,22 @@
 // path, the prover on bb2 reaching the bridge through an ssh reverse tunnel (TCP over ssh).
 // --transport makes the page use only the one named.
 //
+// --relay bb2: the prover (on this Mac, or on --prover-host, a PROVERS entry) has no public address
+// and reaches the tab through the relay (`pqtlsn relay`, already running on that host, see RELAYS)
+// with `notarize-2pc --notary-relay`; its key (--prover-key, a seed file on the prover host) must be
+// one the relay lists. This script draws the pairing (session id and ticket) and opens the page
+// with its fragment (the relay's registration, then relay=<session id><ticket>), so the tab dials the
+// relay first, by WebTransport; the prover then starts with that pairing (`--notary-relay-pairing`)
+// and `--notary-pin` set to the tab's key, so the relay, which sees the ticket, cannot answer as the
+// seat. The relay holds the tab's half for 30 s, which the prover must dial within.
+//
 // Playwright is the persistent install at ~/tools/playwright (never installed here).
 import { spawn } from "node:child_process";
 import { mkdir, writeFile, readFile } from "node:fs/promises";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { homedir } from "node:os";
+import { randomBytes } from "node:crypto";
 
 const { chromium, firefox, webkit, devices } = await import(join(homedir(), "tools/playwright/node_modules/playwright/index.mjs"));
 const here = dirname(fileURLToPath(import.meta.url));
@@ -67,6 +78,17 @@ const PROVERS = {
   },
 };
 
+// Relays already running (`pqtlsn relay`): where provers dial them and where each keeps its
+// registration (--registration-out).
+const RELAYS = {
+  bb2: {
+    ssh: "bb2",
+    at: process.env.PQTLSN_RELAY_AT || "2.31.77.40:47972",
+    registration: process.env.PQTLSN_RELAY_REGISTRATION || "/home/build/pqtlsn-lanes/pqtlsn-relay-bin/registration.hex",
+  },
+};
+const relayName = opt("--relay", null);
+
 function start(cmd, args, logName) {
   const p = spawn(cmd, args, { stdio: ["ignore", "pipe", "pipe"] });
   const lines = [];
@@ -87,7 +109,7 @@ const bridge = start("node", [join(here, "bridge.mjs"), "--http", String(httpPor
 await new Promise((r) => setTimeout(r, 500));
 // The seat page is the site's sol/; a session through the bridge names its link (without one,
 // and without #direct=, the page offers a chain-ordered session).
-let pageUrl = `http://127.0.0.1:${httpPort}/sol/?mode=${mode}&engine=${engine}&report=1${direct ? "" : `&link=ws://127.0.0.1:${httpPort}/link`}`;
+let pageUrl = `http://127.0.0.1:${httpPort}/sol/?mode=${mode}&engine=${engine}&report=1${direct || relayName ? "" : `&link=ws://127.0.0.1:${httpPort}/link`}`;
 if (onlyTransport) pageUrl += `&transport=${onlyTransport}`;
 // --ff-pref name=value (repeatable): a Firefox preference, for comparing its WASM compilers.
 const ffPrefs = Object.fromEntries(argv.flatMap((a, i) => (a === "--ff-pref" ? [argv[i + 1].split("=")] : [])).map(([k, v]) => [k, v === "true" ? true : v === "false" ? false : v]));
@@ -194,6 +216,57 @@ async function directProver(receipt) {
   throw new Error("the prover printed no registration");
 }
 
+/** The relay's registration and a fresh pairing: the fragment the page opens with. */
+async function relayPairing() {
+  const r = RELAYS[relayName];
+  if (!r) throw new Error(`--relay ${relayName}: one of ${Object.keys(RELAYS).join(", ")}`);
+  const reg = start("ssh", ["-o", "BatchMode=yes", r.ssh, `cat ${r.registration}`], "relay-registration");
+  if ((await reg.done) !== 0) throw new Error("could not read the relay's registration");
+  const registration = reg.lines.join("").trim();
+  if (!/^[0-9a-f]+$/.test(registration)) throw new Error("the relay's registration is not hex");
+  const session = randomBytes(32).toString("hex"), ticket = randomBytes(32).toString("hex");
+  return { ...r, registration, pairing: `session ${session}\nticket ${ticket}\n`, fragment: `direct=${registration}&relay=${session}${ticket}` };
+}
+
+/** The prover behind the relay, pinned to the tab's key, with the pairing the tab already holds. */
+async function relayProver(relay, keys, receipt) {
+  const hostName = opt("--prover-host", "local");
+  const h = PROVERS[hostName];
+  const key = opt("--prover-key", null);
+  if (!h) throw new Error(`--prover-host ${hostName}: one of ${Object.keys(PROVERS).join(", ")}`);
+  if (!key) throw new Error("--relay needs --prover-key (a seed file on the prover host that the relay lists)");
+  const args = ["notarize-2pc", "--engine", engine, "--group", group, "--url", url, "--notary-relay", relay.at, "--notary-relay-registration", "relay.hex",
+    "--notary-relay-pairing", "relay.pairing", "--notary-pin", keys.mldsa87_sha3, "--prover-key", key];
+  let p;
+  if (h.ssh) {
+    const rdir = `${h.dir}/${out.split("/").pop()}`;
+    const files = `umask 077 && printf '%s\\n' ${relay.registration} > relay.hex && printf '${relay.pairing.replace(/\n/g, "\\n")}' > relay.pairing`;
+    const cmd = `mkdir -p ${rdir} && cd ${rdir} && ${files} && echo $$ > prover.pid && exec timeout 900 /usr/bin/time -v ${h.bin} ${args.join(" ")} --out receipt.pqtlsn`;
+    p = start("ssh", ["-o", "BatchMode=yes", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", h.ssh, cmd], "prover");
+    p.stop = remoteStop(h, rdir);
+    p.fetch = async () => {
+      const c = start("scp", ["-q", "-o", "BatchMode=yes", `${h.ssh}:${rdir}/receipt.pqtlsn`, receipt], "scp");
+      if ((await c.done) !== 0) throw new Error("could not fetch the receipt");
+    };
+  } else {
+    await writeFile(join(out, "relay.hex"), relay.registration + "\n", { mode: 0o600 });
+    await writeFile(join(out, "relay.pairing"), relay.pairing, { mode: 0o600 });
+    const local = args.map((a) => (a === "relay.hex" || a === "relay.pairing" ? join(out, a) : a));
+    p = start("/usr/bin/time", ["-l", pqtlsn, ...local, "--out", receipt], "prover");
+    await writeFile(join(out, "prover.pid"), String(p.p.pid));
+    p.fetch = async () => {};
+  }
+  for (const end = Date.now() + 60000; Date.now() < end; await new Promise((res) => setTimeout(res, 100))) {
+    const m = /relay fragment #(\S+)/.exec(p.lines.join(""));
+    if (m) {
+      if (m[1] !== relay.fragment) throw new Error("the prover printed another fragment than the tab's");
+      return p;
+    }
+    if (p.p.exitCode !== null) break;
+  }
+  throw new Error("the prover printed no relay fragment");
+}
+
 let result = { browser: stock || browserName, mode, engine, url, group, firefox_prefs: ffPrefs, transport: direct ? `${onlyTransport || "webtransport"}:${direct}` : "websocket-bridge" };
 let tab = null, prover = null;
 try {
@@ -206,10 +279,18 @@ try {
     result.registration = prover.registration;
     t = Date.now();
   }
+  const relay = relayName ? await relayPairing() : null;
+  if (relay) {
+    pageUrl += `#${relay.fragment}`;
+    result.transport = `relay:${relayName}<-${opt("--prover-host", "local")}`;
+  }
   tab = stock ? await stockTab() : await playwrightTab();
   const keys = await tab.keys();
   const via = opt("--tcp-via", null);
-  if (!direct && via) {
+  if (relay) {
+    t = Date.now();
+    prover = await relayProver(relay, keys, receipt);
+  } else if (!direct && via) {
     const h = PROVERS[via];
     const rdir = `${h.dir}/${out.split("/").pop()}`;
     const cmd = `mkdir -p ${rdir} && cd ${rdir} && echo $$ > prover.pid && exec timeout 900 /usr/bin/time -v ${h.bin} notarize-2pc --engine ${engine} --group ${group} --notary 127.0.0.1:${proverPort} --url ${url} --out receipt.pqtlsn`;

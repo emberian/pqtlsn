@@ -24,7 +24,7 @@ const out = opt("--out", join(root, "site"));
 
 // What the page loads, besides index.html and page.js; page.js checks each against the manifest,
 // and with each every module it imports (its closure, below: the explorer's codec and clusters too).
-const ENTRIES = ["worker.js", "wt.js", "wss.js", "chain.js", "pqtlsn_seat.wasm"];
+const ENTRIES = ["worker.js", "wt.js", "wss.js", "relay.js", "chain.js", "pqtlsn_seat.wasm"];
 
 if (!argv.includes("--no-build")) execFileSync(join(here, "build.sh"), { stdio: "inherit" });
 

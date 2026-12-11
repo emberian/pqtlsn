@@ -54,6 +54,15 @@
 //!   hashes rotate every six days (`pqtlsn_transport::wt::EPOCH_SECS`), so the daemon rewrites
 //!   the files when they change, and a seat's copy is good for at least six days after it was
 //!   written.
+//! - or `"relay"`: a browser tab that reaches this daemon through a relay (`pqtlsn relay`, run by
+//!   someone with a public address) at `relay.at`, its registration in the file `relay.registration`
+//!   (the relay's `--registration-out`, re-read for every session). The daemon dials the relay out
+//!   over TCP and proves its `prover_key` (needed: the relay serves the keys its operator listed).
+//!   Each such seat has its own session id and ticket, kept in `<work>/relay-<seat>.pairing`, and
+//!   its page fragment is written to `<work>/relay-<seat>.fragment` (mode 0600) at start and
+//!   whenever the relay's registration changes: the operator gives it to that seat, a secret as the
+//!   registration is. The seat's link key is read from its account as for any seat, so the relay,
+//!   which sees the ticket, cannot answer in its place.
 //!
 //! **What it exposes to the network.** Nothing at all with TCP seats only: it dials out (the RPC
 //! endpoints, the seats, the servers). With `direct`, one UDP port while a claimed session runs;
@@ -69,6 +78,7 @@
 //!   "min_prover_fee": 1000000000, "min_prover_fee_on_match": 1500000000, "max_bond": 0, "servers": ["api.kraken.com"],
 //!   "seats": { "<seat base58>": "seat.example.org:47910", "<seat base58>": "direct" },
 //!   "direct": { "bind": "0.0.0.0:47920", "public": null, "secrets": "/var/lib/pqtlsn-prover/direct" },
+//!   "relay": { "at": "relay.example.org:47972", "registration": "/var/lib/pqtlsn-prover/relay.hex" },
 //!   "poll_s": 10, "timeout_s": 300, "retry_s": 60, "max_attempts": 3, "forget_s": 3600,
 //!   "work": "/var/lib/pqtlsn-prover", "log": "-", "mainnet_public_and_upgradeable": false }
 //! ```
@@ -93,15 +103,17 @@ enum Reach {
     /// A browser tab that dials this prover: the seat's own address, which names its secret and
     /// registration files.
     Direct([u8; 32]),
+    /// Through the relay: the seat's own address, which names its pairing and fragment files.
+    Relay([u8; 32]),
 }
 
 impl Reach {
     /// What runs a seat reached this way, on the table's axis: a daemon (attested or not) over
-    /// TCP, a browser tab that dials this prover.
+    /// TCP, a browser tab that dials this prover or the relay.
     const fn seat_kind(&self) -> combos::SeatKind {
         match self {
             Self::Tcp(_) => combos::SeatKind::Daemon,
-            Self::Direct(_) => combos::SeatKind::Browser,
+            Self::Direct(_) | Self::Relay(_) => combos::SeatKind::Browser,
         }
     }
 }
@@ -126,6 +138,8 @@ struct Config {
     seats: HashMap<[u8; 32], Reach>,
     /// `direct.bind`, `direct.public`, `direct.secrets` (a directory).
     direct: Option<(std::net::SocketAddr, Option<std::net::SocketAddr>, PathBuf)>,
+    /// `relay.at` (the relay's prover port) and `relay.registration` (the file of its registration).
+    relay: Option<(String, PathBuf)>,
     poll: Duration,
     timeout_s: u64,
     retry: Duration,
@@ -147,12 +161,13 @@ fn parse_config(text: &str) -> Result<Config, String> {
         return Err("config: \"rpc\" lists no endpoint".into());
     }
     let mut seats = HashMap::new();
-    for (k, r) in v.get("seats").and_then(|m| m.as_object()).ok_or("config: \"seats\" (seat account -> \"host:port\" or \"direct\")")? {
+    for (k, r) in v.get("seats").and_then(|m| m.as_object()).ok_or("config: \"seats\" (seat account -> \"host:port\", \"direct\" or \"relay\")")? {
         let seat: [u8; 32] = base58_decode(k).and_then(|b| b.try_into().ok()).ok_or_else(|| format!("config: seat {k} is not a base58 address"))?;
         let reach = match r.as_str() {
             Some("direct") => Reach::Direct(seat),
+            Some("relay") => Reach::Relay(seat),
             Some(a) if a.contains(':') => Reach::Tcp(a.to_string()),
-            _ => return Err(format!("config: seat {k}: \"host:port\" or \"direct\"")),
+            _ => return Err(format!("config: seat {k}: \"host:port\", \"direct\" or \"relay\"")),
         };
         seats.insert(seat, reach);
     }
@@ -170,6 +185,21 @@ fn parse_config(text: &str) -> Result<Config, String> {
     };
     if direct.is_none() && seats.values().any(|r| matches!(r, Reach::Direct(_))) {
         return Err("config: a seat reached \"direct\" needs \"direct\": {\"bind\": ...}".into());
+    }
+    let relay = match v.get("relay") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(r) => {
+            let f = |k: &str| r.get(k).and_then(|x| x.as_str()).map(str::to_string).ok_or_else(|| format!("config: relay.{k}"));
+            Some((f("at")?, PathBuf::from(f("registration")?)))
+        }
+    };
+    if seats.values().any(|r| matches!(r, Reach::Relay(_))) {
+        if relay.is_none() {
+            return Err("config: a seat reached \"relay\" needs \"relay\": {\"at\": \"host:port\", \"registration\": FILE}".into());
+        }
+        if s("prover_key").is_none() {
+            return Err("config: a seat reached \"relay\" needs \"prover_key\" (the relay serves the prover keys its operator listed)".into());
+        }
     }
     let num = |k: &str, d: u64| v.get(k).map_or(Ok(d), |x| x.as_u64().ok_or_else(|| format!("config: \"{k}\" is a number")));
     let min_prover_fee = num("min_prover_fee", 0)?;
@@ -192,6 +222,7 @@ fn parse_config(text: &str) -> Result<Config, String> {
         },
         seats,
         direct,
+        relay,
         poll: Duration::from_secs(num("poll_s", 10)?.max(1)),
         timeout_s: num("timeout_s", 300)?,
         retry: Duration::from_secs(num("retry_s", 60)?),
@@ -381,6 +412,8 @@ pub(crate) fn prover_daemon(path: &str) -> Result<(), String> {
     log.line(serde_json::json!({ "event": "start", "prover": base58(&me), "program": c.program, "seats": c.seats.len() }));
     let mut registration = HashMap::new();
     write_registration(&c, &mut registration, &mut log)?;
+    let mut fragments = HashMap::new();
+    write_relay_fragments(&c, &mut fragments, &mut log)?;
     let program = base58_decode(&c.program).and_then(|b| <[u8; 32]>::try_from(b).ok()).ok_or("config: \"program\" is not a base58 address")?;
     let sol = Sol { exe: &sol_client, rpc: super::prove::rpc_url(&c.rpc[0]), program: &c.program, keypair: &c.keypair, mainnet_ack: c.mainnet_ack };
     let mut refused: HashMap<[u8; 32], String> = HashMap::new();
@@ -405,6 +438,9 @@ pub(crate) fn prover_daemon(path: &str) -> Result<(), String> {
         }
         if let Err(e) = write_registration(&c, &mut registration, &mut log) {
             log.line(serde_json::json!({ "event": "direct_registration_failed", "error": e }));
+        }
+        if let Err(e) = write_relay_fragments(&c, &mut fragments, &mut log) {
+            log.line(serde_json::json!({ "event": "relay_fragment_failed", "error": e }));
         }
         let slot = view.slot().unwrap_or(0);
         finish_mine(&mut mine, &view, &sol, &me, &program, slot, &mut log);
@@ -493,6 +529,12 @@ pub(crate) fn prover_daemon(path: &str) -> Result<(), String> {
                             cmd.args(["--seat-direct-public", &p.to_string()]);
                         }
                         cmd.arg("--seat-direct-secret").arg(direct_secret_file(&c, seat).expect("checked at load"));
+                    }
+                    Reach::Relay(seat) => {
+                        let (at, registration) = c.relay.clone().expect("checked at load");
+                        cmd.args(["--seat-relay", &at]).arg("--seat-relay-registration").arg(registration);
+                        cmd.arg("--seat-relay-pairing").arg(relay_file(&c, seat, "pairing"));
+                        cmd.arg("--fragment-out").arg(relay_file(&c, seat, "fragment"));
                     }
                 }
                 let out = cmd.stdin(std::process::Stdio::null()).output();
@@ -622,6 +664,30 @@ fn write_registration(c: &Config, last: &mut HashMap<[u8; 32], String>, log: &mu
                 "event": "direct_registration", "seat": base58(&seat), "file": out, "addr": reg.addr.to_string()
             }));
             last.insert(seat, text);
+        }
+    }
+    Ok(())
+}
+
+/// `<work>/relay-<seat>.<ext>`: a relayed seat's pairing or page fragment.
+fn relay_file(c: &Config, seat: &[u8; 32], ext: &str) -> PathBuf {
+    c.work.join(format!("relay-{}.{ext}", base58(seat)))
+}
+
+/// Each relayed seat's page fragment, written when it changes (the relay's registration turned):
+/// its kept pairing (made on first use) and the relay's registration now.
+fn write_relay_fragments(c: &Config, last: &mut HashMap<[u8; 32], String>, log: &mut Log) -> Result<(), String> {
+    use pqtlsn_transport::relay::{read_registration, Pairing};
+    let Some((_, registration)) = &c.relay else { return Ok(()) };
+    let reg = read_registration(registration).map_err(|e| format!("{}: {e}", registration.display()))?;
+    for seat in c.seats.values().filter_map(|r| if let Reach::Relay(s) = r { Some(*s) } else { None }) {
+        let file = relay_file(c, &seat, "pairing");
+        let frag = Pairing::kept(&file).map_err(|e| format!("{}: {e}", file.display()))?.fragment(&reg);
+        if last.get(&seat) != Some(&frag) {
+            let out = relay_file(c, &seat, "fragment");
+            super::write_private(&out, format!("{frag}\n").as_bytes())?;
+            log.line(serde_json::json!({ "event": "relay_fragment", "seat": base58(&seat), "file": out }));
+            last.insert(seat, frag);
         }
     }
     Ok(())
@@ -800,6 +866,37 @@ mod tests {
             base58(&SEAT)
         );
         assert!(parse_config(&text).unwrap_err().contains("direct.secrets"));
+    }
+
+    /// A relayed seat needs the relay and a long-term prover key; its fragment is written at start
+    /// from the kept pairing and the relay's registration, and stays the same on the next run.
+    #[test]
+    fn a_relayed_seat_gets_a_kept_fragment() {
+        let dir = std::env::temp_dir().join(format!("pqtlsn-daemon-relay-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let seats = format!(r#""seats": {{"{}": "relay"}}"#, base58(&SEAT));
+        let base = r#""rpc": ["127.0.0.1:1"], "program": "p", "keypair": "k""#;
+        assert!(parse_config(&format!("{{{base}, {seats}}}")).unwrap_err().contains("\"relay\""));
+        let reg_file = dir.join("relay.hex");
+        let relay = format!(r#""relay": {{"at": "relay.example:47972", "registration": "{}"}}"#, reg_file.display());
+        assert!(parse_config(&format!("{{{base}, {seats}, {relay}}}")).unwrap_err().contains("prover_key"));
+        let c = parse_config(&format!(r#"{{{base}, {seats}, {relay}, "prover_key": "pk", "work": "{}"}}"#, dir.display())).unwrap();
+        let reg = pqtlsn_transport::registration::Registration {
+            addr: "192.0.2.7:47970".parse().unwrap(),
+            ticket: [2; pqtlsn_transport::registration::TICKET_LEN],
+            certhashes: [[1; 32], [3; 32]],
+        };
+        let reg_hex = hex::encode(reg.encode());
+        std::fs::write(&reg_file, format!("{reg_hex}\n")).unwrap();
+        let mut log = Log(None);
+        let mut last = HashMap::new();
+        write_relay_fragments(&c, &mut last, &mut log).unwrap();
+        let frag = std::fs::read_to_string(relay_file(&c, &SEAT, "fragment")).unwrap();
+        assert!(frag.starts_with(&format!("direct={reg_hex}&relay=")) && frag.trim_end().len() == "direct=&relay=".len() + reg_hex.len() + 128);
+        let _ = std::fs::remove_file(relay_file(&c, &SEAT, "fragment"));
+        write_relay_fragments(&c, &mut HashMap::new(), &mut log).unwrap();
+        assert_eq!(std::fs::read_to_string(relay_file(&c, &SEAT, "fragment")).unwrap(), frag, "the same pairing on the next run");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Review V4: each seat reached directly has its own secret and so its own registration and

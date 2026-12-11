@@ -7,6 +7,10 @@
 // seat, crates/pqtlsn-transport/src/registration.rs):
 //   #direct=<hex>              the prover's registration (86 or 98 bytes): its WebTransport
 //                              endpoint's address, the ticket and the certificate hashes (wt.js).
+//   &relay=<hex>               with direct= naming a relay (`pqtlsn relay`): the session id (32
+//                              bytes) and ticket (32 bytes) of the prover behind it, which the
+//                              page sends the relay first (relay.js); the relay then splices this
+//                              stream to that prover. A secret for this seat as the registration is.
 // A direct= in the query is refused: the query goes to whoever serves the page.
 // Parameters in the query:
 //   chain=1                    a chain-ordered session (chain.js); this is also what the page
@@ -26,6 +30,7 @@ const q = new URLSearchParams(location.search);
 const fragment = new URLSearchParams(location.hash.slice(1));
 if (q.has("direct")) throw new Error("the registration goes in the fragment (#direct=...), never the query: the query reaches the page's server");
 const directParam = fragment.get("direct");
+const relayParam = fragment.get("relay");
 const $ = (id) => document.getElementById(id);
 window.seatEvents = [];
 window.seatDone = false;
@@ -228,7 +233,8 @@ async function makeSeat({ onEvent }) {
   worker.postMessage({ type: "init", mode, wasm }, [wasm]);
 
   // `direct`: the prover's registration (hex); default the fragment's direct=, else the bridge.
-  async function serve({ args, onEvent: ev, onRelease, direct = directParam }) {
+  // `relay`: the session id and ticket (hex) when `direct` names a relay; default the fragment's.
+  async function serve({ args, onEvent: ev, onRelease, direct = directParam, relay = relayParam }) {
     handlers.onEvent = ev || onEvent;
     handlers.onRelease = onRelease || null;
     $("config").textContent = `mode ${mode}, ${direct ? "the prover's registration" : "link " + defaultLink()}${args ? ", " + args.replace(/\n/g, ", ") : ""}`;
@@ -239,6 +245,14 @@ async function makeSeat({ onEvent }) {
       const t = performance.now();
       handlers.stream = await openStream(direct);
       window.seatEvents.push({ event: "transport-open", transport: handlers.stream.transport, ms: +(performance.now() - t).toFixed(1) });
+      if (relay) {
+        if (!direct) throw new Error("relay= needs direct= (the relay's registration)");
+        const b = registrationBytes(relay.trim());
+        if (b.length !== 64) throw new Error("relay= is the session id and the ticket: 64 bytes in hex");
+        const t2 = performance.now();
+        await (await load("relay.js")).joinRelay(handlers.stream, b.subarray(0, 32), b.subarray(32));
+        window.seatEvents.push({ event: "relay-joined", ms: +(performance.now() - t2).toFixed(1) });
+      }
     }
     const done = new Promise((resolve, reject) => { handlers.report = resolve; handlers.fail = reject; });
     worker.postMessage({ type: "serve", link: pageOwns ? null : defaultLink(), args, sab: r && r.sab });
