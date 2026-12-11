@@ -254,7 +254,20 @@ pub struct Pool {
 
 /// What a session holds of the [`Pool`]; dropping it gives it back.
 pub struct PoolHold {
-    _files: Vec<File>,
+    /// Its session place; none once it waits ([`PoolHold::keep`]).
+    session: Option<File>,
+    /// Its memory units.
+    units: Vec<File>,
+}
+
+impl PoolHold {
+    /// What a session that endorsed and now waits for its commitment still holds of the pool
+    /// (`pqtlsn_mpc::daemon::Admitted::wait`): no session place, as it holds none under its own
+    /// notary's cap either, and the units `bytes` of memory need. It never grows.
+    pub fn keep(&mut self, bytes: usize) {
+        self.session = None;
+        self.units.truncate(bytes.div_ceil(POOL_UNIT));
+    }
 }
 
 impl Pool {
@@ -309,20 +322,19 @@ impl Pool {
         let session = (0..self.sessions)
             .find_map(|i| self.try_take(&format!("session-{i}")))
             .ok_or("the image is at its session cap (every identity's sessions together)")?;
-        let mut files = Vec::with_capacity(1 + want);
-        files.push(session);
+        let mut units = Vec::with_capacity(want);
         for j in 0..self.units {
-            if files.len() > want {
+            if units.len() == want {
                 break;
             }
             if let Some(f) = self.try_take(&format!("mem-{j}")) {
-                files.push(f);
+                units.push(f);
             }
         }
-        if files.len() <= want {
+        if units.len() < want {
             return Err("the image's memory budget is spent (every identity's sessions together)");
         }
-        Ok(PoolHold { _files: files })
+        Ok(PoolHold { session: Some(session), units })
     }
 }
 
@@ -401,6 +413,21 @@ identities = 2
         let all = (0..3).map(|_| a.take(mb(64)).unwrap()).collect::<Vec<_>>();
         assert_eq!(all.len(), 3);
         drop(all);
+        // A session that waits for its commitment gives back its session place and the memory it
+        // no longer needs, and keeps the rest.
+        let mut w = a.take(mb(600)).unwrap();
+        let _two = (0..2).map(|_| b.take(mb(64)).unwrap()).collect::<Vec<_>>();
+        assert!(b.take(1).is_err(), "three places held");
+        w.keep(mb(100));
+        // 100 MiB kept is 2 units: of 16, 2 + 2 are held, 12 are free, and a session place.
+        let x = b.take(mb(64 * 12)).unwrap();
+        assert_eq!(b.take(1).err(), Some("the image is at its session cap (every identity's sessions together)"));
+        drop(x);
+        assert_eq!(b.take(mb(64 * 13)).err(), Some("the image's memory budget is spent (every identity's sessions together)"));
+        w.keep(mb(500));
+        assert!(b.take(mb(64 * 12)).is_ok(), "keeping never grows: still 2 units");
+        w.keep(0);
+        assert!(b.take(mb(64 * 14)).is_ok(), "keeping nothing gives everything back");
         assert!(Pool::open(&scratch("none"), &image).err().unwrap().contains("not made"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
