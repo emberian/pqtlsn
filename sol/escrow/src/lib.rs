@@ -8,6 +8,10 @@
 //! ones. A party's own seat never counts for that party, and the opponent's own seat outranks the
 //! neutral seats ([`outcome`]).
 //!
+//! The base program is the one sol-pqtlsn deployment this build reads ([`BASE_PROGRAM`], fixed at
+//! build): a bet does not name one, so no party can propose a bet whose "requests" and "seats" are
+//! accounts of a program it wrote itself.
+//!
 //! Nothing here holds authority over the base program, and nothing moves but the two stakes, under
 //! the terms both parties signed (party A by `Propose`, party B by `Accept`, which names the hash
 //! of those terms). An outcome the chain cannot attribute returns each party its stake.
@@ -31,9 +35,53 @@
 //!   to A's token account).
 #![cfg_attr(target_os = "solana", no_std)]
 
-use pqtlsn_sol_extract::{TYPE_NUMBER, TYPE_STRING};
+use pqtlsn_sol_extract::{Query, EXTRACT_JSON, TYPE_NUMBER, TYPE_RAW, TYPE_STRING};
 use pqtlsn_sol_wire::account::{self, request as rq};
-use pqtlsn_sol_wire::{digest, Keccak};
+use pqtlsn_wire::{digest, Keccak};
+
+/// The sol-pqtlsn program whose requests are evidence and whose seats a bet pins, fixed at build
+/// (`PQTLSN_ESCROW_BASE_PROGRAM`, base58). An SBF build without it fails: there is no default, so a
+/// build never reads another deployment's accounts by accident. Host builds (the client, the pure
+/// checks) get the system program, which owns no request.
+pub const BASE_PROGRAM: [u8; 32] = base58_32(base_program_str().as_bytes());
+
+/// Base58 to 32 bytes at compile time (a malformed constant fails the build).
+const fn base58_32(s: &[u8]) -> [u8; 32] {
+    const ALPHABET: &[u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+    let mut out = [0u8; 32];
+    let mut i = 0;
+    while i < s.len() {
+        let mut v = 0usize;
+        while v < 58 && ALPHABET[v] != s[i] {
+            v += 1;
+        }
+        assert!(v < 58, "not base58");
+        // out = out * 58 + v, big-endian.
+        let mut carry = v as u32;
+        let mut j = 32;
+        while j > 0 {
+            j -= 1;
+            let x = out[j] as u32 * 58 + carry;
+            out[j] = x as u8;
+            carry = x >> 8;
+        }
+        assert!(carry == 0, "base58 value too large");
+        i += 1;
+    }
+    out
+}
+
+#[cfg(target_os = "solana")]
+const fn base_program_str() -> &'static str {
+    env!("PQTLSN_ESCROW_BASE_PROGRAM")
+}
+#[cfg(not(target_os = "solana"))]
+const fn base_program_str() -> &'static str {
+    match option_env!("PQTLSN_ESCROW_BASE_PROGRAM") {
+        Some(s) => s,
+        None => "11111111111111111111111111111111",
+    }
+}
 
 /// A reading's `Date` at most this far ahead of the chain clock (FEEDS.md §0.1, R10).
 pub const FUTURE_S: u64 = 60;
@@ -99,7 +147,7 @@ pub mod layout {
     /// A bet. Its head ([`bet::TERMS`] bytes) changes; the terms after it never do, and
     /// [`bet::TERMS_HASH`] is [`crate::terms_hash`] of them, which `Accept` must name.
     pub mod bet {
-        pub const MAGIC: [u8; 8] = *b"PQESBET1";
+        pub const MAGIC: [u8; 8] = *b"PQESBET2";
         pub const SEED: &[u8] = b"bet";
         pub const BUMP: usize = 8; // u8
         pub const VAULT_BUMP: usize = 9; // u8
@@ -146,15 +194,14 @@ pub mod layout {
         /// Which of the request's queries is the question's.
         pub const QUERY_INDEX: usize = 203; // u8
         pub const NAME_LEN: usize = 204; // u8
-        /// The sol-pqtlsn program whose requests are evidence.
-        pub const BASE_PROGRAM: usize = 208; // 32
-        /// [`crate::topic_id`] of the question, for display and for a feeds topic of the same terms.
-        pub const TOPIC_ID: usize = 240; // 32
-        /// `pqtlsn_sol_wire::digest::template_digest` of the request the server is sent.
-        pub const TEMPLATE: usize = 272; // 32
-        pub const SEAT_A: usize = 304; // 32
-        pub const SEAT_B: usize = 336; // 32
-        pub const NEUTRAL: usize = 368; // MAX_NEUTRAL x 32
+        /// [`crate::topic_id`] of the question under [`crate::BASE_PROGRAM`], for display and for a
+        /// feeds topic of the same terms.
+        pub const TOPIC_ID: usize = 208; // 32
+        /// `pqtlsn_wire::digest::template_digest` of the request the server is sent.
+        pub const TEMPLATE: usize = 240; // 32
+        pub const SEAT_A: usize = 272; // 32
+        pub const SEAT_B: usize = 304; // 32
+        pub const NEUTRAL: usize = 336; // MAX_NEUTRAL x 32
         /// SHA-256 of the server keys' SubjectPublicKeyInfo.
         pub const KEYS: usize = NEUTRAL + 32 * crate::MAX_NEUTRAL; // MAX_KEYS x 32
         pub const STRIKE: usize = KEYS + 32 * crate::MAX_KEYS; // MAX_STRIKE
@@ -162,7 +209,7 @@ pub mod layout {
         pub const QUERY: usize = STRIKE + crate::MAX_STRIKE; // QUERY_SIZE
         pub const NAME: usize = QUERY + pqtlsn_sol_wire::account::request::QUERY_SIZE; // MAX_NAME
         pub const LEN: usize = (NAME + crate::MAX_NAME + 7) & !7;
-        const _: () = assert!(KEYS == 624 && STRIKE == 752 && QUERY == 880 && NAME == 1076 && LEN == 1336);
+        const _: () = assert!(KEYS == 592 && STRIKE == 720 && QUERY == 848 && NAME == 1044 && LEN == 1304);
     }
 
     /// The bet's DREGG account (Token-2022, the bet its authority).
@@ -179,16 +226,16 @@ pub mod refuse {
     pub const ACCOUNT: u32 = 2;
     /// The bet is not in a state that takes this instruction, or its time has not come or passed.
     pub const STATE: u32 = 3;
-    /// A seat is not a seat of the base program, or not owned by whom the bet says.
+    /// A seat is not a seat of [`crate::BASE_PROGRAM`], or not owned by whom the bet says.
     pub const SEAT: u32 = 4;
     /// `Accept` named other terms than the bet's.
     pub const TERMS_HASH: u32 = 5;
     /// The signer is not the party the instruction needs.
     pub const PARTY: u32 = 6;
-    /// The request account is not a request of the bet's base program at its own address.
+    /// The request account is not a request of [`crate::BASE_PROGRAM`] at its own address.
     pub const NOT_REQUEST: u32 = 10;
     pub const NOT_FULFILLED: u32 = 11;
-    /// Not a joint request with the response disclosed (R8).
+    /// Not a joint request (R8).
     pub const POLICY: u32 = 12;
     /// Another server name, or a key the bet does not pin (R3, keys).
     pub const SERVER: u32 = 13;
@@ -294,6 +341,17 @@ pub fn topic_id<H: Keccak>(
     let qi = [query_index];
     let skew = max_skew_s.to_le_bytes();
     h.hashv(&[TOPIC_DOMAIN, base_program, &n, name, template, &qi, query, &skew])
+}
+
+/// The kind of value a FULFILLED request's result row holds for query `q`: its JSON type, or
+/// [`TYPE_RAW`] for a byte range (`pqtlsn_sol_extract`).
+#[must_use]
+pub fn result_kind(q: &Query) -> u8 {
+    if q.extract_kind == EXTRACT_JSON {
+        q.expected_type
+    } else {
+        TYPE_RAW
+    }
 }
 
 /// `Keccak(TERMS_DOMAIN || bet[TERMS..LEN])`: what B's `Accept` names, so B's signature is on every
@@ -431,7 +489,7 @@ pub struct Evidence {
 
 /// Whether request account bytes `req` are a reading of the bet's question (FEEDS.md §0.1 R2 to
 /// R10, with the bet's terms), and what it is evidence of. The caller checked R1: the account is
-/// the bet's base program's, at the request address of the requester and nonce it records. The
+/// [`BASE_PROGRAM`]'s, at the request address of the requester and nonce it records. The
 /// seat is identified by its address alone (R6): the bet pinned it, after checking it was a seat
 /// of the base program owned by whom the bet says, and a seat's address never names another seat,
 /// so a seat closed since cannot void what it signed.
@@ -441,7 +499,7 @@ pub struct Evidence {
 pub fn evidence<H: Keccak>(h: &H, bet: &Bet<'_>, req: &[u8], now: u64) -> Result<Evidence, u32> {
     use layout::bet as B;
     let ans = account::answer(req).ok_or(refuse::NOT_FULFILLED)?;
-    if ans.shape != rq::SHAPE_JOINT || ans.disclosure != rq::DISCLOSE_FULL {
+    if ans.shape != rq::SHAPE_JOINT {
         return Err(refuse::POLICY);
     }
     let spki: [u8; 32] = req.get(rq::SPKI_SHA256..rq::SPKI_SHA256 + 32).and_then(|s| s.try_into().ok()).ok_or(refuse::NOT_REQUEST)?;
@@ -538,7 +596,6 @@ pub struct Propose<'a> {
     pub strike_kind: u8,
     pub strike: &'a [u8],
     pub query_index: u8,
-    pub base_program: [u8; 32],
     pub template: [u8; 32],
     pub name: &'a [u8],
     /// [`rq::QUERY_SIZE`] bytes.
@@ -570,7 +627,7 @@ impl<'a> Cursor<'a> {
 
 impl<'a> Propose<'a> {
     /// The most bytes [`Propose::encode`] writes.
-    pub const MAX_LEN: usize = 32 + 8 * 7 + 4 + 5 + 32 * MAX_KEYS + 2 + MAX_STRIKE + 1 + 64 + 1 + MAX_NAME + rq::QUERY_SIZE;
+    pub const MAX_LEN: usize = 32 + 8 * 7 + 4 + 5 + 32 * MAX_KEYS + 2 + MAX_STRIKE + 1 + 32 + 1 + MAX_NAME + rq::QUERY_SIZE;
 
     /// Parse; `None` for malformed data or bytes left over.
     #[must_use]
@@ -589,7 +646,7 @@ impl<'a> Propose<'a> {
         let n = usize::from(c.u8()?);
         let strike = c.take(n)?;
         let query_index = c.u8()?;
-        let (base_program, template) = (c.key()?, c.key()?);
+        let template = c.key()?;
         let n = usize::from(c.u8()?);
         let name = c.take(n)?;
         let query = c.take(rq::QUERY_SIZE)?;
@@ -614,7 +671,6 @@ impl<'a> Propose<'a> {
             strike_kind,
             strike,
             query_index,
-            base_program,
             template,
             name,
             query,
@@ -643,7 +699,6 @@ impl<'a> Propose<'a> {
         put(&[self.strike_kind, self.strike.len() as u8])?;
         put(self.strike)?;
         put(&[self.query_index])?;
-        put(&self.base_program)?;
         put(&self.template)?;
         put(&[self.name.len() as u8])?;
         put(self.name)?;
@@ -654,12 +709,15 @@ impl<'a> Propose<'a> {
     /// The checks on the terms alone (the seats are checked against their accounts by the
     /// program): two parties, a rule the strike fits, `1 <= q <= n_neutral <= 8` (at least one
     /// neutral seat), key pins or `name_only`, a server name, a query index a request can have, a
-    /// window, and an expiry after the accept deadline and a full window.
+    /// query the base program would take in a request (its own validator, [`Query::decode`]) whose
+    /// result is of the strike's kind, a window, and an expiry after the accept deadline and a
+    /// full window. A bet no request can ever answer is refused before it takes a stake.
     #[must_use]
     pub fn valid(&self, party_a: &[u8; 32]) -> bool {
         let n_keys = self.keys.len() / 32;
         *party_a != self.party_b
             && rule_valid(self.rule, self.strike_kind, self.strike)
+            && Query::decode(self.query).is_ok_and(|q| result_kind(&q) == self.strike_kind)
             && self.q >= 1
             && self.q <= self.n_neutral
             && usize::from(self.n_neutral) <= MAX_NEUTRAL
@@ -706,8 +764,7 @@ impl<'a> Propose<'a> {
                 self.name.len() as u8,
             ],
         )?;
-        put(bet, B::BASE_PROGRAM, &self.base_program)?;
-        put(bet, B::TOPIC_ID, &topic_id(h, &self.base_program, self.name, &self.template, self.query_index, self.query, self.max_skew_s))?;
+        put(bet, B::TOPIC_ID, &topic_id(h, &BASE_PROGRAM, self.name, &self.template, self.query_index, self.query, self.max_skew_s))?;
         put(bet, B::TEMPLATE, &self.template)?;
         let (own, neutral) = seats.split_at_checked(2)?;
         put(bet, B::SEAT_A, &own[0])?;

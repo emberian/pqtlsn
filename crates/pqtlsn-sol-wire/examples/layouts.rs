@@ -22,7 +22,8 @@
 use pqtlsn_sol_wire::account::{event, request as rq, seat as st};
 use pqtlsn_sol_wire::release::{SeatRelease, MASKED_LEN, RELEASE_BYTES, RELEASE_DOMAIN};
 use pqtlsn_sol_wire::statement::{Release, Statement, MAX_SEATS, STATEMENT_LEN, TAG};
-use pqtlsn_sol_wire::{digest, ix, jorts, records};
+use pqtlsn_sol_wire::{ix, jorts};
+use pqtlsn_wire::{digest, records};
 use std::cell::RefCell;
 use std::fmt::Write;
 
@@ -245,7 +246,7 @@ const STATES: [(&str, u8); 9] = [
 ];
 
 /// Every instruction tag, by name.
-const TAGS: [(&str, u8); 16] = [
+const TAGS: [(&str, u8); 14] = [
     ("CREATE_SEAT", ix::CREATE_SEAT),
     ("ROTATE_SEAT_ROOT", ix::ROTATE_SEAT_ROOT),
     ("CREATE_REQUEST", ix::CREATE_REQUEST),
@@ -260,8 +261,6 @@ const TAGS: [(&str, u8); 16] = [
     ("CLOSE_REQUEST", ix::CLOSE_REQUEST),
     ("EXPIRE_SEAT", ix::EXPIRE_SEAT),
     ("CLOSE_SEAT", ix::CLOSE_SEAT),
-    ("POST_FACT", pqtlsn_sol_wire::fact::POST_FACT),
-    ("FACT_RELEASE", pqtlsn_sol_wire::fact::FACT_RELEASE),
 ];
 
 /// The hash domains and what each is for.
@@ -277,7 +276,7 @@ const DOMAINS: [(&[u8], &str); 14] = [
     (records::REQUEST_DOMAIN, "request records commitment"),
     (records::HEADER_DOMAIN, "a record's header-and-tag leaf"),
     (records::CHUNK_DOMAIN, "a 64-byte ciphertext chunk leaf"),
-    (pqtlsn_sol_wire::merkle::NODE_DOMAIN, "a Merkle node"),
+    (pqtlsn_wire::merkle::NODE_DOMAIN, "a Merkle node"),
     (RELEASE_DOMAIN, "a seat's release"),
     (ix::ROTATION_DOMAIN, "a seat's key rotation"),
 ];
@@ -399,15 +398,11 @@ fn accounts(out: &mut String) {
             f("BUILDER_WALLET", rq::BUILDER_WALLET, 32, "32 (the builders' wallet whose account the shares are paid to)"),
             f("TEMPLATE_LEN", rq::TEMPLATE_LEN, 2, "u16"),
             f("REQUEST_SHAPE", rq::REQUEST_SHAPE, 1, "u8"),
-            f("DISCLOSURE", rq::DISCLOSURE, 1, "u8"),
-            f("FACT_POSTED", rq::FACT_POSTED, 1, "u8"),
             f("BUFFER_LEN", rq::BUFFER_LEN, 4, "u32"),
             f("RESULTS", rq::RESULTS, 4, "u32 (offset)"),
             f("PAYER", rq::PAYER, 32, "32"),
             f("PAD", rq::PAD, 32, "32"),
             f("BUFFER", rq::BUFFER, 32, "32 (address)"),
-            f("FACT_POLICY", rq::FACT_POLICY, rq::FACT_POLICY_LEN, "fact::FactPolicy"),
-            f("FACT_DIGEST", rq::FACT_DIGEST, 32, "32"),
         ],
         rq::HEAD_LEN,
     );
@@ -418,13 +413,12 @@ fn accounts(out: &mut String) {
     }
     let _ = writeln!(
         out,
-        "\n`RESULT_CODE` of an EXPIRED request: uncommitted {}, seat silent {}, fact never posted {}, a retired layout's request settled unconcluded after an upgrade {}. Of a FAULTED \
+        "\n`RESULT_CODE` of an EXPIRED request: uncommitted {}, seat silent {}, a retired layout's request settled unconcluded after an upgrade {}. Of a FAULTED \
          request: `record << 8 | kind`, kind bad tag {}, padded {}, content type {}, alert {}, after close_notify {}, no \
          close_notify {}.\n\n\
          | `MODE` | value |\n|---|---:|\n| pool (a prover claims it) | {} |\n| self (the requester is its own prover) | {} |\n",
         rq::EXPIRED_UNCOMMITTED,
         rq::EXPIRED_SEAT_SILENT,
-        rq::EXPIRED_FACT_UNPOSTED,
         rq::EXPIRED_RETIRED_LAYOUT,
         rq::faulted::BAD_TAG,
         rq::faulted::PADDED,
@@ -530,7 +524,6 @@ fn instructions(out: &mut String) {
         out,
         "### Data with no encoder in the crate\n\n| instruction | data after the tag |\n|---|---|\n\
          | `OPEN` | `budget u32` |\n| `CLAIM`, `SETTLE`, `CLOSE_REQUEST`, `CLOSE_BUFFER`, `EXPIRE_SEAT`, `CLOSE_SEAT` | none |\n\
-         | `POST_FACT` | `output u8, subject_kind u8, subject_len u8, date_unix u64, subject [subject_len]` |\n| `FACT_RELEASE` | `sig (jorts::SIG_LEN)` |\n\
          | `CREATE_SEAT`, `ROTATE_SEAT_ROOT` | in the doc comment of the tag (`ix.rs`) |\n"
     );
 
@@ -549,10 +542,8 @@ fn create_request(out: &mut String) {
         claim_window: 0,
         mode: 0,
         shape: pqtlsn_sol_wire::account::request::SHAPE_JOINT,
-        disclosure: pqtlsn_sol_wire::account::request::DISCLOSE_FULL,
         prover_pay: pqtlsn_sol_wire::account::request::PAY_ON_ANSWER,
         check: 0,
-        fact_policy: [0; pqtlsn_sol_wire::account::request::FACT_POLICY_LEN],
         prover: [0; 32],
         spki_sha256: [0; 32],
         server_name: name,
@@ -579,10 +570,8 @@ fn create_request(out: &mut String) {
         ("claim_window", "u64", enc(&ix::CreateRequest { claim_window: u64::MAX, ..c }), &[]),
         ("mode", "u8", enc(&ix::CreateRequest { mode: u8::MAX, ..c }), &[]),
         ("shape", "u8", enc(&ix::CreateRequest { shape: u8::MAX, ..c }), &[]),
-        ("disclosure", "u8", enc(&ix::CreateRequest { disclosure: u8::MAX, ..c }), &[]),
         ("prover_pay", "u8", enc(&ix::CreateRequest { prover_pay: u8::MAX, ..c }), &[]),
         ("check", "u8", enc(&ix::CreateRequest { check: u8::MAX, ..c }), &[]),
-        ("fact_policy", "34", enc(&ix::CreateRequest { fact_policy: [0xff; 34], ..c }), &[]),
         ("prover", "32", enc(&ix::CreateRequest { prover: [0xff; 32], ..c }), &[]),
         ("spki_sha256", "32", enc(&ix::CreateRequest { spki_sha256: [0xff; 32], ..c }), &[]),
         ("name_len", "u8", enc(&ix::CreateRequest { server_name: b"abcd", ..c }), &[]),
@@ -685,7 +674,6 @@ fn constants(out: &mut String) {
 /// query layout (`pqtlsn_sol_extract::Query`, by `offset_of!` on the struct itself).
 fn json_extra() {
     use pqtlsn_sol_extract::{Error, Query};
-    use pqtlsn_sol_wire::fact;
     let s8 = |m: &[u8; 8]| js(&String::from_utf8_lossy(m));
     json_member(
         "magic",
@@ -724,7 +712,6 @@ fn json_extra() {
             ("MAX_QUERIES", rq::MAX_QUERIES as u64),
             ("RESULT_ROW_LEN", rq::RESULT_ROW_LEN as u64),
             ("BUFFER_HEAD", rq::BUFFER_HEAD as u64),
-            ("FACT_POLICY_LEN", rq::FACT_POLICY_LEN as u64),
             ("RELEASE_WINDOW_SLOTS", rq::RELEASE_WINDOW_SLOTS),
             ("OPEN_GRACE", rq::OPEN_GRACE),
             ("CLOSE_GRACE", rq::CLOSE_GRACE),
@@ -732,17 +719,9 @@ fn json_extra() {
         ]),
     );
     json_member("states", json_ints(&STATES));
-    json_member(
-        "expired",
-        json_ints(&[
-            ("UNCOMMITTED", rq::EXPIRED_UNCOMMITTED),
-            ("SEAT_SILENT", rq::EXPIRED_SEAT_SILENT),
-            ("FACT_UNPOSTED", rq::EXPIRED_FACT_UNPOSTED),
-        ]),
-    );
+    json_member("expired", json_ints(&[("UNCOMMITTED", rq::EXPIRED_UNCOMMITTED), ("SEAT_SILENT", rq::EXPIRED_SEAT_SILENT)]));
     json_member("modes", json_ints(&[("POOL", rq::MODE_POOL), ("SELF", rq::MODE_SELF)]));
-    json_member("shapes", json_ints(&[("JOINT", rq::SHAPE_JOINT), ("PROVED_TAIL", rq::SHAPE_PROVED_TAIL), ("PROVER_TAIL", rq::SHAPE_PROVER_TAIL)]));
-    json_member("disclosure", json_ints(&[("FULL", rq::DISCLOSE_FULL), ("FACT", rq::DISCLOSE_FACT)]));
+    json_member("shapes", json_ints(&[("JOINT", rq::SHAPE_JOINT), ("PROVER_TAIL", rq::SHAPE_PROVER_TAIL)]));
     json_member("prover_pay", json_ints(&[("ON_ANSWER", rq::PAY_ON_ANSWER), ("ON_MATCH", rq::PAY_ON_MATCH)]));
     json_member("check", json_ints(&[("TAGS", rq::CHECK_TAGS), ("CLOSE", rq::CHECK_CLOSE)]));
     json_member(
@@ -766,8 +745,8 @@ fn json_extra() {
         ),
     );
     json_member("tags", json_ints(&TAGS));
-    // Each instruction's accounts, as the doc comment of its tag in `ix.rs` (or `fact.rs`) lists them.
-    let src = [include_str!("../src/ix.rs"), include_str!("../src/fact.rs")].concat();
+    // Each instruction's accounts, as the doc comment of its tag in `ix.rs` lists them.
+    let src = include_str!("../src/ix.rs");
     let lists: Vec<String> = TAGS
         .iter()
         .filter_map(|(n, _)| {
@@ -780,17 +759,6 @@ fn json_extra() {
         })
         .collect();
     json_member("accounts", format!("{{{}}}", lists.join(",")));
-    json_member(
-        "fact",
-        json_ints(&[
-            ("AT_LEAST", fact::AT_LEAST),
-            ("AT_MOST", fact::AT_MOST),
-            ("EQUALS", fact::EQUALS),
-            ("KECCAK256", fact::KECCAK256),
-            ("SUBJECT_FLAG", fact::SUBJECT_FLAG),
-            ("KIND_FACT", fact::KIND_FACT),
-        ]),
-    );
     json_member("limits", json_ints(&LIMITS.map(|(n, _, v)| (n, v))));
     let d: Vec<String> = DOMAINS.iter().map(|(d, w)| format!("{{\"domain\":{},\"use\":{}}}", js(&String::from_utf8_lossy(d)), js(w))).collect();
     json_member("domains", format!("[{}]", d.join(",")));

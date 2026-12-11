@@ -36,7 +36,7 @@ pub struct CertificateChainReport {
 }
 
 /// SHA-256 of the SubjectPublicKeyInfo of a DER certificate: the server key as a Solana consumer
-/// pins it (`pqtlsn_sol_wire::digest::server_id`). `None` if the certificate does not parse.
+/// pins it (`pqtlsn_wire::digest::server_id`). `None` if the certificate does not parse.
 #[must_use]
 pub fn leaf_spki_sha256(cert_der: &[u8]) -> Option<[u8; 32]> {
     let (_, cert) = x509_parser::certificate::X509Certificate::from_der(cert_der).ok()?;

@@ -4,7 +4,7 @@
 //! `PqTlsn.Circuit.Release.mask_eval`), instantiated in the application stage on `SATS_0` and the
 //! prover's pad (`session::sats_release`). The pad goes on-chain at the pad commitment the seat
 //! signed (`pad_commit_h32`, `PqTlsn.Circuit.Release.padCommit_eval`; the program checks it with
-//! `pqtlsn_sol_wire::digest::pad_commitment`), and the program's `Release` opens the masked secret
+//! `pqtlsn_wire::digest::pad_commitment`), and the program's `Release` opens the masked secret
 //! with `pqtlsn_sol_wire::release::open` against the statement's SATS commitment
 //! (`sol/program/src/process.rs`). Here the circuit's outputs go through exactly those functions:
 //! the circuit's release opens to `SATS_0`; one flipped bit in the release, or in the pad, opens
@@ -14,8 +14,8 @@ use pqtlsn_crypto::keccak::Keccak256;
 use pqtlsn_crypto::rng::Prg;
 use pqtlsn_mpc::circuit::bytes_to_bits;
 use pqtlsn_mpc::xorand::Program;
-use pqtlsn_sol_wire::digest::{pad_commitment, sats_commitment};
 use pqtlsn_sol_wire::release::{open, MASKED_LEN};
+use pqtlsn_wire::digest::{pad_commitment, sats_commitment};
 
 fn bits_to_bytes(b: &[bool]) -> Vec<u8> {
     b.chunks(8).map(|c| c.iter().enumerate().fold(0u8, |a, (i, x)| a | (u8::from(*x) << i))).collect()

@@ -428,7 +428,7 @@ impl OpenState {
     }
 
     /// Open the next `budget` ciphertext bytes of `buf`, the sealed buffer of `n_records` records
-    /// (`pqtlsn_sol_wire::records::tile` held at `Seal`), from where the last call stopped: whole
+    /// (`pqtlsn_wire::records::tile` held at `Seal`), from where the last call stopped: whole
     /// 64-byte chunks of the open record, at least one, each record's tag taken at its end;
     /// concludes after the last record. An error leaves nothing changed that the caller keeps (the
     /// transaction fails).

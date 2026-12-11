@@ -98,7 +98,7 @@ pub const MAX_PARTS: usize = 8;
 /// Keccak-256 (`sol_keccak256`). Off-chain it panics: host builds never run the program.
 pub struct SolKeccak;
 
-impl pqtlsn_sol_wire::Keccak for SolKeccak {
+impl pqtlsn_wire::Keccak for SolKeccak {
     #[inline(always)]
     fn hashv(&self, parts: &[&[u8]]) -> [u8; 32] {
         assert!(parts.len() <= MAX_PARTS, "more than MAX_PARTS parts for one syscall");

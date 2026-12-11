@@ -1,0 +1,17 @@
+[package]
+name = "pqtlsn-wire"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "The notary's byte layouts: the digests a session commits to, the record commitments and their Merkle tree. no_std, no allocation, no dependencies; the Keccak-256 is supplied by the caller."
+
+[dependencies]
+
+[dev-dependencies]
+# The host's software Keccak-256, for the crate's own tests (a free function, so the dev-dependency
+# cycle through pqtlsn-crypto's `impl Keccak` does not matter here).
+pqtlsn-crypto = { path = "../pqtlsn-crypto" }
+
+[lints]
+workspace = true

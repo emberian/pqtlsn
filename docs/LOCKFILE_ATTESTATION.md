@@ -273,7 +273,7 @@ evidence stays, so the history is never erased. A later yank again sets `listed`
 |---|---|
 | 19 `KIND` | the kind is YANKED or ADVISORY; for ADVISORY the attestation names an OSV sentry |
 | 8 `SENTRY` | `source_sentry` is the attestation's sentry (YANKED) or OSV sentry (ADVISORY): owned by its sentry program, under its magic, of that source |
-| 20 `EVIDENCE` | the request is a sol-pqtlsn request of that sentry's program at its own address, joint and fully disclosed, under one of the sentry's pinned keys, with the template recomputed for this entry and the source's queries, from an **accepted seat**, dated no later than 60 s past the chain clock; FULFILLED (yanked true or false; an advisory id), or for OSV the absent-id negative |
+| 20 `EVIDENCE` | the request is a sol-pqtlsn request of that sentry's program at its own address, joint, under one of the sentry's pinned keys, with the template recomputed for this entry and the source's queries, from an **accepted seat**, dated no later than 60 s past the chain clock; FULFILLED (yanked true or false; an advisory id), or for OSV the absent-id negative |
 | 7 `INDEX` | the entry exists |
 | 18 `NOTHING_NEW` | the reading adds a seat's evidence or is newer than the latest; a negative needs a flag to note |
 | 15 `TOKEN` | a paid account is a DREGG account of that reading's requester |

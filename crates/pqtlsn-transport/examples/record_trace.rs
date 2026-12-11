@@ -4,9 +4,8 @@
 //!
 //! `cargo run -p pqtlsn-transport --example record_trace -- <dir>`
 
-#[path = "../../pqtlsn-mpc/tests/common/mod.rs"]
 #[allow(unused_imports)]
-mod common;
+use pqtlsn_test_support as common;
 
 use common::server::ServerFault;
 use pqtlsn_crypto::tls13::{CipherSuite, NamedGroup};

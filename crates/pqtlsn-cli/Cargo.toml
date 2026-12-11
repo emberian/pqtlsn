@@ -9,6 +9,7 @@ repository.workspace = true
 pqtlsn-crypto = { path = "../pqtlsn-crypto" }
 pqtlsn-tls = { path = "../pqtlsn-tls" }
 pqtlsn-mpc = { path = "../pqtlsn-mpc" }
+pqtlsn-wire = { path = "../pqtlsn-wire" }
 pqtlsn-sol-wire = { path = "../pqtlsn-sol-wire" }
 # A seat in an Intel TDX trust domain (`attested_seat`): its quote, its binding, its registration.
 pqtlsn-attest = { path = "../pqtlsn-attest", features = ["host"] }
@@ -30,8 +31,8 @@ test-quote-device = ["pqtlsn-attest/test-pki"]
 [dev-dependencies]
 # `seat_attestation`'s tests: structurally real quotes and collateral under the test root.
 pqtlsn-attest = { path = "../pqtlsn-attest", features = ["host", "test-pki"] }
-# The end-to-end tests' TLS server (`pqtlsn-mpc/tests/common`), for the probe-under-roots test.
-rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
+# The end-to-end tests' TLS server, for the probe-under-roots test.
+pqtlsn-test-support = { path = "../pqtlsn-test-support" }
 
 [[bin]]
 name = "pqtlsn"

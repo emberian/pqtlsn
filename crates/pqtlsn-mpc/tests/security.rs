@@ -2,7 +2,7 @@
 //! party and not another, a server flight that does not verify, a second decapsulation, and a
 //! deviating co-party.
 
-mod common;
+use pqtlsn_test_support as common;
 
 use common::server::{self, ServerFault};
 use common::{run_against_test_server, serial, test_pki, HOST};

@@ -244,7 +244,7 @@ pub fn ms_stage(cfg: &Config, secrets_and_iv2_d: &[Handle]) -> Stage {
 /// `SATS_0 xor pad` (`session::sats_release`: itself with one seat, Shamir shares with more;
 /// outputs `0 .. seats`), the `SATS_0` commitment (output
 /// `seats`), `IV1(CATS_0)` (output `seats + 1`), the flag (output `seats + 2`); keeps
-/// `CATS_0 ‖ IV2(CATS_0) ‖ SATS_0` (`SATS_0` for a fact proved after the reveal, `crate::fact`, as
+/// `CATS_0 ‖ IV2(CATS_0) ‖ SATS_0` (`SATS_0` for the response check, as
 /// the application stage keeps it). Inputs after the digests: the prover's pad (and its salt under
 /// chain-ordered release), then the seats' Shamir coefficients, as the application stage.
 ///
@@ -541,7 +541,7 @@ mod tests {
                 let kept4: Vec<bool> = st.keep.iter().map(|b| Circuit::read(&w, *b)).collect();
                 assert_eq!(bits_to_bytes(&kept4[..256]), cats, "A1 keeps CATS_0");
                 assert_eq!(kept4[256..512], state_bits(&iv2_c)[..]);
-                assert_eq!(bits_to_bytes(&kept4[512..]), sats, "A1 keeps SATS_0 (for a fact)");
+                assert_eq!(bits_to_bytes(&kept4[512..]), sats, "A1 keeps SATS_0 (for the response check)");
 
                 // A2.
                 let st = a2_stage(&cfg, &[0; 256]);

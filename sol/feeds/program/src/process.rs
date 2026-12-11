@@ -15,7 +15,8 @@ use pqtlsn_feeds_read::layout::{latest as la, signed as sg, source_key as sk, sp
 use pqtlsn_feeds_read::{bounty, k, Pda, Terms, View, MAX_KEYS, MAX_SEATS, MAX_VALUE, QUERY_SIZE};
 use pqtlsn_sol_extract::Query;
 use pqtlsn_sol_wire::account::{request as rq, seat as st};
-use pqtlsn_sol_wire::{digest, jorts};
+use pqtlsn_sol_wire::jorts;
+use pqtlsn_wire::digest;
 
 fn e(code: u32) -> ProgramError {
     ProgramError::Custom(code)

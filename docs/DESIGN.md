@@ -14,7 +14,7 @@ code disagree, the code is right and the document is the bug.
 
 - **On `main`, with tests:** the program (`sol/program`), its client `pqtlsn-sol` (`sol/client`), the example
   consumer (`sol/consumer`), the seat and prover in `pqtlsn` (`notary-daemon`, `notarize-2pc --sol-*`, `prove`,
-  `prover-daemon`), facts, the proved and prover-held tails, the registry sentry, the lockfile attestation, the
+  `prover-daemon`), the proved and prover-held tails, the registry sentry, the lockfile attestation, the
   escrow and the feeds (§9), the response check with FAULTED and the pool prover's bond (§5, `d0badc0`), the seat's
   link key in its account, which the prover checks before it runs a session (§2, "Who a prover runs with"), and
   attested TDX seats (§8).
@@ -122,9 +122,7 @@ another link key is another seat at another address.
 *Before this change* (2026-12-10; finding F1 of a read of the whole system) the prover took the link key from the
 far end's hello, and nothing on its side read the chain's. Whoever answered was the seat for the whole
 computation: a party on the network path, the relay, the host of an attested seat. It could not release (it holds
-no Jorts key), but it held the seat's share of the session. Under a proved tail, if also on the server's path, it
-could replace the tail under the requester's credential. Under a fact it received the response but one field.
-Under full disclosure it held `SATS_0 ⊕ pad` and read the response once the pad was public at `Seal`, of a request
+no Jorts key), but it held the seat's share of the session. It held `SATS_0 ⊕ pad` and read the response once the pad was public at `Seal`, of a request
 that then expired unreleased. And an attested seat's host could answer in place of its own TD. No session run
 before the change had this guarantee, on any transport. Seat accounts made before it (`PQSLSEA1`, 289 bytes) name
 no link key and are retired: a seat is created again, at a new address.
@@ -136,8 +134,8 @@ request record.
 **Mode B (`MODE_POOL`): a pool prover serves a requester that cannot run one**, such as a program asking by CPI.
 - Public data only: the prover sees every request byte. The request stores the template's bytes and the program
   checks them against the digest.
-- Joint request and full disclosure only (`CreateRequest` refuses another): a tail would let a stranger, or the
-  seat on the path, choose the question's body, and a fact is about the credential that fetched it.
+- Joint request only (`CreateRequest` refuses another): a tail would let a stranger, or the seat on the path,
+  choose the question's body.
 - Any prover may `Claim` it, or only the one it names. A claim posts nothing, except under the response check (§5).
 - A claim that lapses with nothing sealed reopens the request: the next `Claim` takes it directly, or `Settle`
   reopens it. `pqtlsn prover-daemon` lists lapsed claims beside open requests.
@@ -182,7 +180,7 @@ UNANSWERED request with `RESULT_DATE ≠ 0`, `RESULT_CODE` 48 (pointer absent), 
 45 (not a scalar) at the query the consumer designates, and every other query matched. A non-200 status, a challenge
 page or a wrong content type never qualifies. A consumer checks what `account::answer` returns besides the value
 (the seat, the requester, the mode, the policy, the engine), since whoever creates a request chooses its seat. The
-example consumer pins a seat, asks only joint, fully disclosed requests, and refuses an answer no newer than the last
+example consumer pins a seat, asks only joint requests, and refuses an answer no newer than the last
 one it used.
 
 **The deadline.** `Seal` requires `slot < deadline`, and the seat refuses a commitment at `slot ≥ deadline`.
@@ -210,10 +208,7 @@ sends the transaction.
   (`pqtlsn_sol_wire::release::SeatRelease`). The program rebuilds the digest from the stored commitment, so a
   signature made for one commitment opens no other, and it takes the release only if `masked ⊕ pad` opens
   `sats_commit` (`release::open`); a release that does not lands nothing.
-- **Facts:** `FactRelease`, over the fact digest the submitter posted, in place of a share (§6).
-
-Under a share release the seat never sees, relays or vouches for the response and signs nothing about its content.
-Under a fact it sees all of the response but one field and signs the fact.
+The seat never sees, relays or vouches for the response and signs nothing about its content.
 
 The seat releases at most once per (request account, `D`), and journals each signature, synced, before it leaves,
 so a crash neither reuses a leaf nor signs twice and a retry posts the same signature. The journal is named by the
@@ -258,14 +253,14 @@ against it term by term on 2026-12-11; from the outside review of money across u
 
 | Outcome | Prover | Seat's owner | Builders | Requester | Sum |
 |---|---:|---:|---:|---:|---:|
-| FULFILLED, a signed fact included | `P + X` | `S` | `Bp + Bs` | 0 | `E + X` |
+| FULFILLED | `P + X` | `S` | `Bp + Bs` | 0 | `E + X` |
 | UNANSWERED, `PAY_ON_ANSWER` (default) | `P + X` | `S` | `Bp + Bs` | 0 | `E + X` |
 | UNANSWERED, `PAY_ON_MATCH` | `X` | `S` | `Bs` | `P + Bp` | `E + X` |
 | NO_ANSWER, under the response check | `X` | `S` | `Bs` | `P + Bp` | `E + X` |
 | NO_ANSWER, without it | 0 (`X` is 0) | 0 | 0 | `E` | `E` |
 | RELEASED, never opened, after `OPEN_GRACE` | `X` | `S` | `Bs` | `P + Bp` | `E + X` |
 | FAULTED | 0 | `S` | `Bs` | `P + Bp + X` | `E + X` |
-| EXPIRED (uncommitted, the seat silent, the fact unposted) | `X` | 0 | 0 | `E` | `E + X` |
+| EXPIRED (uncommitted, the seat silent) | `X` | 0 | 0 | `E` | `E + X` |
 | pool claim lapsed, nothing sealed | the lapsed claimant `X`; the request reopens, `E` stays escrowed | 0 | 0 | 0 | `X` |
 
 A builders' term the builders' account cannot take (closed, frozen, memo-gated) goes to the requester instead; a
@@ -378,12 +373,11 @@ seat checks and the statement binds names the port the requester meant (`pqtlsn_
 the name with or without a port); a prover that dials another port with those bytes is not caught. A requester whose
 server shares its key between services on several ports should ask a question only one of them answers.
 
-## 6. Policy: request shapes and disclosure
+## 6. Policy: request shapes
 
 A request names its policy at creation; the program refuses a value it does not know and `account::answer` returns
 it. No statement version is added for it: `H_C` names the request account, whose policy cannot change.
-- the request shape (`REQUEST_SHAPE`): one joint record, a proved tail, or a prover-held tail;
-- disclosure (`DISCLOSURE`): the full response, or a fact proved to the seat with its predicate (`FACT_POLICY`);
+- the request shape (`REQUEST_SHAPE`): one joint record, or a prover-held tail;
 - when the prover is paid (`PROVER_PAY`, §4);
 - the response check (`CHECK`, §5). The seat and the prover each refuse a session that runs less than the request
   demands.
@@ -396,61 +390,15 @@ whole; `sol/client/tests/matrix.rs` runs every supported policy end to end and a
 The policies it takes, printed from it (CI fails if this list is stale):
 
 <!-- combos:policies -->
-- pool, full, joint: engine authenticated or asymmetric; check off, tags, tags+close; prover paid on-answer or on-match; seat daemon, attested, browser.
-- self, full, joint: engine authenticated or asymmetric; check off, tags, tags+close; prover paid on-answer; seat daemon, attested, browser.
-- self, fact, joint: engine asymmetric; check off; prover paid on-answer; seat daemon, attested, browser.
-- self, fact+subject, joint: engine asymmetric; check off; prover paid on-answer; seat daemon, attested, browser.
-- self, full, proved-tail: engine asymmetric; check off, tags, tags+close; prover paid on-answer; seat daemon, attested.
-- self, full, prover-tail: engine authenticated or asymmetric; check off, tags, tags+close; prover paid on-answer; seat daemon, attested.
+- pool, joint: engine authenticated or asymmetric; check off, tags, tags+close; prover paid on-answer or on-match; seat daemon, attested, browser.
+- self, joint: engine authenticated or asymmetric; check off, tags, tags+close; prover paid on-answer; seat daemon, attested, browser.
+- self, prover-tail: engine authenticated or asymmetric; check off, tags, tags+close; prover paid on-answer; seat daemon, attested.
 <!-- /combos:policies -->
 
-A fact asks one query, or two with the subject flag (query 1 the subject). A share release for a fact request is
-refused.
-
 **Shapes.** A joint request is one TLS record made inside the computation, at most 16,383 bytes, at about 163 AND
-gates a byte. For larger requests, in mode A:
-- the *proved tail*: a client `KeyUpdate` ends a joint head; the seat seals the public tail under the next key and
-  proves its keystream to the prover in zero knowledge before the prover sends it (3.93 MB request phase at 10 kB,
-  9.95 MB at 100 kB). The head ends with the line holding the last private byte, so the tail is every later header
-  and the body, and nothing on the wire binds its length: a seat that is also on the network path can send another
-  tail of any length (its own headers, `Content-Length` and body) under the requester's credential and request line,
-  once per session, unseen; one always on the prover's path can do it every session. A proved tail with no private
-  byte would put the request line in the tail too, and is refused. The seat reveals its inputs
-  only after `Seal`, which keeps the tail key from the prover until then. A client KeyUpdate as a key boundary is in
-  *Proxying is Enough* (ePrint 2024/733, fn. 2).
-- the *prover-held tail*: a private body nobody attests but by its length.
+gates a byte. For larger requests, in mode A, the *prover-held tail*: a client `KeyUpdate` ends a joint head and
+the prover seals a private body alone under the next key; nobody attests it but by its length.
 Under a tail shape a 408 concludes NO_ANSWER, since the prover sends the last records itself and could provoke it.
-
-**Facts proved to the seat.** Mode A, two parties, the asymmetric engine, one joint record.
-1. The requester commits and uploads the ciphertext as usual, with no pad.
-2. It posts the fact (`PostFact`): the predicate's output, the subject under the subject flag, and the response's
-   `Date`.
-3. The seat checks the records against `R`, every tag under the keys the session fixed, runs the extractor over the
-   response with the one hidden field, and verifies the proof of the predicate.
-4. The seat signs `FactRelease` over the digest the submitter posted.
-5. The program concludes FULFILLED with `RESULT_KIND = KIND_FACT`, the output byte, `RESULT_DATE` = the response's
-   `Date`, and under the subject flag the subject as result row 1.
-
-No share is released, so the response is never public, but the chain checks nothing of it: the fact is the seat's
-word. The seat learns the whole response but one field (headers, every other key and value, the hole's position and
-length) and the output; the predicate and its constant are public. This is DECO's context integrity (§5.2) and
-Chainlink's "skeleton with redacted scalars" (DECO Research Series #3, 2023), in the "skeleton revealed" category of
-Malvai et al. (ePrint 2024/562): weaker in privacy than DECO's own.
-
-*The hole is the value at the pointer.* The seat runs the extractor a byte at a time over the skeleton and, at each
-hole position, feeds every byte of the hole's class from every state the hole can reach: each must move to a known
-next state and write only itself at its position; the rest of the response must bring all final states to one
-(`fact.rs` `hole_certificate`). `lean/PqTlsn/FactHole.lean` (`hole_is_value`) proves that these checks imply the
-property for every completion of the hole, over a model of the extractor as a control state and a write-only value
-buffer. That the real `Extractor::feed` writes `out` only while feeding is read off
-`pqtlsn-sol-extract/src/lib.rs` and checked at each visited state, not proved.
-
-*Binding a fact to the requester.* Without a subject, a fact is about whichever credential is in the template: anyone
-holding a rich credential can prove "balance at least X". With the subject flag (bit 7 of `FACT_POLICY`'s first byte)
-the request has a second query, a member of the same JSON object naming the account (`Query::same_object`). The seat
-reads the subject and the `Date` from the skeleton and signs only if the posted fact carries the same
-(`fact::fact_release`). A consumer checks the subject against the party it serves (`sol/consumer/src/fact.rs`
-`check_fact`).
 
 ## 7. Trust, per configuration
 
@@ -474,14 +422,11 @@ row that applies to it; "unchanged" means what its other rows say.
 | Configuration | Exists with | A forged answer needs | Also |
 |---|---|---|---|
 | Self-proving (mode A) | mode self | the submitter (the requester) and the seat together | The requester is fooled by nobody but itself; consumers trust the pair. |
-| Pool (mode B) | mode pool; disclosure full; shape joint | the claimant and the seat; a seat's operator can claim with a fresh key, so in effect the seat alone | A pool answer is as good as its seat. The prover sees every request byte. Extra prover keys add nothing. |
-| Authenticated engine | disclosure full; shape joint, prover-tail; engine authenticated | unchanged | Nobody reads the response before it is committed. |
+| Pool (mode B) | mode pool; shape joint | the claimant and the seat; a seat's operator can claim with a fresh key, so in effect the seat alone | A pool answer is as good as its seat. The prover sees every request byte. Extra prover keys add nothing. |
+| Authenticated engine | engine authenticated | unchanged | Nobody reads the response before it is committed. |
 | Asymmetric engine | engine asymmetric | unchanged | A deviating prover can read the response early, walk away and retry: rerolling is not prevented. |
-| Proved tail | mode self; disclosure full; shape proved-tail; engine asymmetric; seat daemon, attested | the same pair; the seat alone if it is on the prover's network path | That seat can send another tail (every header after the credential's line, and the body, at any length) under the requester's credential and request line, unseen: a proved-tail answer is as good as its seat. |
-| Prover-held tail | mode self; disclosure full; shape prover-tail; seat daemon, attested | unchanged | The body is attested only by its length. |
-| Fact | mode self; disclosure fact, fact+subject; shape joint; check off; engine asymmetric | the submitter and the seat, with no on-chain check of the response | The seat sees all of the response but one field; the response is never public. |
-| Fact without a subject | mode self; disclosure fact; shape joint; check off; engine asymmetric | unchanged | The fact is about whoever's credential is in the template, not about the requester. |
-| Response check | disclosure full; check tags, tags+close | unchanged | Adds attribution (FAULTED) and, for a pool request, the claimant's bond. |
+| Prover-held tail | mode self; shape prover-tail; seat daemon, attested | unchanged | The body is attested only by its length. |
+| Response check | check tags, tags+close | unchanged | Adds attribution (FAULTED) and, for a pool request, the claimant's bond. |
 | Attested seat (section 8) | seat attested | the submitter and a seat whose measured code misbehaves, or a broken TEE (Intel, the cloud's firmware, physical access, side channels) | Removes trust in the seat's operator, adds a vendor. |
 <!-- /combos:trust -->
 
@@ -493,8 +438,7 @@ fetches make honest seats disagree.
 explicit opt-in, exposed to anyone holding a WebPKI-valid key for the name.
 
 **Not claimed:** that the prover cannot learn the response before committing (asymmetric engine); when a session ran,
-beyond its time; that the response is private (share release); that a fact without the subject flag is about the
-requester.
+beyond its time; that the response is private (it is public once opened).
 
 **What the seat sees of a session that never completes.** The prover garbles its request's first record with the seat
 (the `garble-request` phase) as soon as its ClientHello is written, before the server's flight is read or checked,
@@ -692,16 +636,9 @@ are not listed. The programs built on the base state their own rules in their do
 | A seat closed and re-created at its address with another key | Content address and tombstone | §2; `a_closed_seat_cannot_come_back_at_its_address` |
 | A third party creates a seat account naming another's seat keys | A seat serves only seat accounts its owner made; a Jorts key is accepted once in the program's life | §2 |
 | A seat that spoils sessions is paid from NO_ANSWER | Without the check NO_ANSWER pays nobody | §4 |
-| A pool prover seals a private tail or a fact | The table takes a pool request only joint and fully disclosed (`PoolTail`, `PoolFact`) | §6, [`COMBINATIONS.md`](COMBINATIONS.md) |
+| A pool prover seals a private tail | The table takes a pool request only joint (`PoolTail`) | §6, [`COMBINATIONS.md`](COMBINATIONS.md) |
 | The seat is silent or posts a wrong release | EXPIRED, every amount back (one seat cannot be told from a silent one) | §4, §10; `committed_but_never_released_is_the_seats_silence_at_the_deadline` |
 | A path party flips, alerts or resets the response | NO_ANSWER moves nothing; under the check the prover does not commit | §4, §5 |
-| A fact accepted on the seat's word alone | The submitter posts the fact first and the release signs the posted digest; the chain checks nothing else of the response | §6; `a_fact_concludes_only_on_the_value_the_submitter_posted` |
-| A hidden field changes how the response parses | `hole_certificate`; `hole_is_value` proved over a model of the extractor | §6 |
-| A borrowed credential proves a fact about the requester | The subject flag binds the fact to a field naming the account; without it the fact is about the credential's holder | §6; `a_fact_with_a_subject_concludes_with_the_subject_as_row_1_and_the_date`, `tests/asymmetric.rs` `a_fact_posted_with_another_subject_gets_no_release` |
-| A flash balance proves a fact | Not prevented | §6 |
-| The seat learns the response but one field (fact) | Stated | §6, §7 |
-| The seat seals another proved tail | The tail proof, checked before the prover sends a byte | §6; `tests/proved_tail.rs` `a_substituted_tail_is_refused_before_anything_is_sent` |
-| A seat on the prover's network path replaces a proved tail | Not prevented: a proved-tail answer is as good as its seat; refused for pool requests | §6, §7 |
 | A second request after a prover-held tail | `Connection: close` and an exact `Content-Length` in the grammar | §6; `pqtlsn_tls::request` |
 
 ## 12. Parked designs

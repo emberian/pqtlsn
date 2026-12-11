@@ -8,7 +8,7 @@
 //! private reaches the server, while the template every seat checked and signed carries zeros
 //! there; the released `SATS_0` decrypts the response.
 
-mod common;
+use pqtlsn_test_support as common;
 
 use common::server::{ServerFault, RESPONSE};
 use common::{run_against_test_server, serial, test_pki};

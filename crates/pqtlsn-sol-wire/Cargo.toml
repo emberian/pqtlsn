@@ -4,9 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "The byte layouts sol-pqtlsn's notary seats, prover and Solana program share: the statement, the record commitments, the seat signature (Jorts Everyday80). no_std, no allocation, no dependencies."
+description = "The byte layouts sol-pqtlsn's notary seats, prover and Solana program share: the statement, the record commitments, the seat signature (Jorts Everyday80). no_std, no allocation; the notary's layouts are pqtlsn-wire's."
 
 [dependencies]
+pqtlsn-wire = { path = "../pqtlsn-wire" }
 
 [dev-dependencies]
 pqtlsn-crypto = { path = "../pqtlsn-crypto" }

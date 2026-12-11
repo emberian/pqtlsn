@@ -61,12 +61,12 @@ function u(b, at, len) {
  *  unless `b` is exactly one such encoding with its private bytes zero (as `decode_template`). */
 /** The row of the table of combinations (`C`: combos.json, printed from the wire crate's `combos`,
  * the one place a combination is supported or refused) for a request's policy: found by the
- * policy's bytes as the account holds them (`H` its decoded head, `policy` its decoded fact
- * policy; a retired layout without a field holds that field's zero). A supported row says what
+ * policy's bytes as the account holds them (`H` its decoded head; a retired layout without a
+ * field holds that field's zero). A supported row says what
  * serves it (`engines`, `splits`, `seats`); a refused one names its rule (`refused`) and carries
  * the rule's message (`why`). `null`: bytes no row has. */
-export function combination(C, H, policy) {
-  const key = [H.MODE, H.DISCLOSURE, policy && policy.subject ? 1 : 0, H.REQUEST_SHAPE, H.CHECK, H.PROVER_PAY].map((b) => Number(b ?? 0)).join(".");
+export function combination(C, H) {
+  const key = [H.MODE, H.REQUEST_SHAPE, H.CHECK, H.PROVER_PAY].map((b) => Number(b ?? 0)).join(".");
   const row = C.policies.find((p) => p.key === key);
   if (!row) return null;
   return row.refused ? { ...row, why: (C.rules.find((x) => x.name === row.refused) || {}).why || "" } : row;
@@ -188,7 +188,7 @@ export class Layouts {
     }
     const template = h.TEMPLATE_LEN ? data.slice(data.length - h.TEMPLATE_LEN) : null;
     const url = h.URL.slice(0, Math.min(h.URL_LEN, h.URL.length));
-    return { head: h, layout, queries, queryBytes, queryAt: Q, results, template, url, policy: this.policy(h.FACT_POLICY) };
+    return { head: h, layout, queries, queryBytes, queryAt: Q, results, template, url };
   }
 
   /** A `pqtlsn_sol_extract::Query`. */
@@ -216,16 +216,6 @@ export class Layouts {
       rangeLen: f.range_len,
       path,
     };
-  }
-
-  /** A FactPolicy's bytes, or null when the first byte is zero (no fact). */
-  policy(b) {
-    if (!b || b[0] === 0) return null;
-    const F = this.L.fact;
-    const pred = b[0] & ~F.SUBJECT_FLAG;
-    const name = Object.entries(F).find(([k, v]) => v === pred && !["SUBJECT_FLAG", "KIND_FACT"].includes(k));
-    const constant = b.slice(2, 2 + b[1]);
-    return { predicate: name ? name[0] : `predicate ${pred}`, subject: (b[0] & F.SUBJECT_FLAG) !== 0, constant };
   }
 
   statement(b) {
@@ -303,8 +293,8 @@ export class Layouts {
     // The generator names the variable fields as LAYOUTS.md prints them.
     return {
       nonce: c.nonce, prover_fee: c.prover_fee, seat_fee: c.seat_fee, deadline_slot: c.deadline_slot,
-      claim_window: c.claim_window, mode: c.mode, shape: c.shape, disclosure: c.disclosure, prover_pay: c.prover_pay,
-      fact_policy: c.fact_policy, prover: c.prover, spki_sha256: c.spki_sha256, server_name: c.name,
+      claim_window: c.claim_window, mode: c.mode, shape: c.shape, prover_pay: c.prover_pay,
+      prover: c.prover, spki_sha256: c.spki_sha256, server_name: c.name,
       template: c.template, template_bytes: c["template bytes"], url: c.url, queries: c.queries, queryBytes: c.queryBytes,
     };
   }

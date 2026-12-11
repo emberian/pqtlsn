@@ -3,7 +3,7 @@
 //! server, the template and the response check; the session then runs as any other and its
 //! statement carries the bound session id.
 
-mod common;
+use pqtlsn_test_support as common;
 
 use common::server::ServerFault;
 use common::{run_against_test_server, serial, test_pki};

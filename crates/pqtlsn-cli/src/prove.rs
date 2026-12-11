@@ -12,11 +12,6 @@
 //!
 //! Standard output carries one JSON object at the end (the answer); progress goes to standard
 //! error.
-//!
-//! With `--fact` the request discloses only a predicate of the value at `--pointer` (and, with
-//! `--subject-pointer`, whom it is about), never the response (`pqtlsn_mpc::fact`): the session
-//! commits the records with no pad, proves the fact to the seat, posts it (`pqtlsn-sol
-//! post-fact`), and the seat's own `FactRelease` concludes the request; nothing is opened on-chain.
 
 use super::*;
 use pqtlsn_mpc::chain::{wait_committed, ChainView, Committer, RpcChain};
@@ -115,20 +110,6 @@ pub(crate) struct ProveArgs {
     /// anything you would not publish.
     #[arg(long)]
     response_is_public: bool,
-    /// Disclose only a fact about the value at `--pointer`, never the response: `at-least:N`,
-    /// `at-most:N`, `equals:N` (a nonnegative decimal integer) or `keccak256:HEX` (a JSON string's
-    /// Keccak-256). The seat checks a proof of it and sees every response byte but the value; the
-    /// chain gets the one output. Under `--engine asymmetric`.
-    #[arg(long, requires = "pointer")]
-    fact: Option<String>,
-    /// With `--fact`: a member of the same JSON object naming whom the fact is about, disclosed as
-    /// result row 1 (`/data/owner` beside `/data/balance`). Without it the fact is about the holder
-    /// of the credential in the template, not about the requester.
-    #[arg(long, requires = "fact")]
-    subject_pointer: Option<String>,
-    /// The subject's type: string (default), number, bool or raw.
-    #[arg(long, requires = "subject_pointer")]
-    subject_type: Option<String>,
     /// The request demands the in-MPC response check (`rq::CHECK`): `tags` (every response record's
     /// tag and content type checked in the computation before this prover commits), or
     /// `tags-close` (and the response must end in the server's `close_notify`). A committed record
@@ -137,11 +118,6 @@ pub(crate) struct ProveArgs {
     /// request (default none); a `--request` is answered under the check it demands.
     #[arg(long, conflicts_with = "request")]
     check: Option<String>,
-    /// Under a fact: write the fact to post (`fact.bin` in the session directory) but do not post
-    /// it; someone else posts it meanwhile as the submitter (`pqtlsn-sol post-fact`), and the seat
-    /// releases only if that post is the fact it checked.
-    #[arg(long)]
-    hold_fact: bool,
 
     /// The seat's daemon at `host:port` (TCP; `pqtlsn notary-daemon`).
     #[arg(long, conflicts_with = "seat_direct")]
@@ -461,8 +437,6 @@ struct ClientCommitter {
     dir: PathBuf,
     view: Arc<RpcChain>,
     timeout: Duration,
-    /// `--hold-fact`: write the fact, post nothing.
-    hold_fact: bool,
 }
 
 impl Committer for ClientCommitter {
@@ -493,24 +467,6 @@ impl Committer for ClientCommitter {
         let digest = pqtlsn_mpc::quorum::statement_digest(statement).ok_or(MpcError::Malformed("statement"))?;
         wait_committed(&*self.view, &w.request_account, &digest, Duration::from_millis(500), self.timeout).map(|_| ())
     }
-
-    /// `fact.bin` in the session directory, posted by `pqtlsn-sol post-fact` (unless
-    /// `--hold-fact`); returns once this command's view shows a post.
-    fn post_fact(&self, request: &[u8; 32], post: &[u8]) -> pqtlsn_mpc::error::Result<()> {
-        use pqtlsn_mpc::error::MpcError;
-        let file = self.dir.join(pqtlsn_mpc::sol::FACT_FILE);
-        std::fs::write(&file, post).map_err(|_| MpcError::Protocol("session directory"))?;
-        if self.hold_fact {
-            eprintln!("pqtlsn prove: --hold-fact: the fact to post is {}; waiting for a post", file.display());
-        } else {
-            let args = [OsString::from("--request"), self.request.clone().into(), "--file".into(), file.into_os_string()];
-            self.client.run("post-fact", &args).map_err(|e| {
-                eprintln!("pqtlsn prove: {e}");
-                MpcError::Refused("pqtlsn-sol post-fact failed")
-            })?;
-        }
-        pqtlsn_mpc::fact::wait_fact_posted(&*self.view, request, u64::MAX, Duration::from_millis(500), self.timeout).map(|_| ())
-    }
 }
 
 /// The server key's SPKI digest as the server presents it now, through one plain TLS 1.3 GET, its
@@ -525,12 +481,12 @@ pub(crate) fn server_spki(url: &HttpsUrl, roots: &[std::path::PathBuf]) -> Resul
         .ok_or_else(|| format!("{}: no server key in the certificate chain", url.host))
 }
 
-/// The policy of the request [`create_request`] makes when no flag chooses another (`--fact`,
-/// `--subject-pointer`, `--check`): the requester proving for itself, one joint request, the
-/// response disclosed, no response check. The bridge's jobs ask exactly this.
+/// The policy of the request [`create_request`] makes when no flag chooses another (`--check`):
+/// the requester proving for itself, one joint request, no response check. The bridge's jobs ask
+/// exactly this.
 pub(crate) const DEFAULT_POLICY: pqtlsn_sol_wire::combos::Request = {
-    use pqtlsn_sol_wire::combos::{Check, Disclosure, Mode, ProverPay, Request, Shape};
-    Request { mode: Mode::SelfProving, disclosure: Disclosure::Full, shape: Shape::Joint, check: Check::Off, prover_pay: ProverPay::OnAnswer }
+    use pqtlsn_sol_wire::combos::{Check, Mode, ProverPay, Request, Shape};
+    Request { mode: Mode::SelfProving, shape: Shape::Joint, check: Check::Off, prover_pay: ProverPay::OnAnswer }
 };
 
 /// `CreateRequest` in mode A through the client; the new request's address.
@@ -539,13 +495,8 @@ fn create_request(a: &ProveArgs, client: &SolClient, url: &HttpsUrl) -> Result<S
     // (`pqtlsn_sol_wire::combos::request`, the program's own rule at `CreateRequest`): refused
     // here with the table's message, before the client is run or anything is signed.
     {
-        use pqtlsn_sol_wire::combos::{request, Check, Disclosure, Request};
+        use pqtlsn_sol_wire::combos::{request, Check, Request};
         let policy = Request {
-            disclosure: match (&a.fact, &a.subject_pointer) {
-                (None, _) => Disclosure::Full,
-                (Some(_), None) => Disclosure::Fact,
-                (Some(_), Some(_)) => Disclosure::FactWithSubject,
-            },
             check: match a.check.as_deref() {
                 None | Some("none") => Check::Off,
                 Some("tags") => Check::Tags,
@@ -556,12 +507,7 @@ fn create_request(a: &ProveArgs, client: &SolClient, url: &HttpsUrl) -> Result<S
         };
         request(&policy).map_err(|rule| rule.why().to_string())?;
     }
-    if a.fact.is_some() {
-        eprintln!(
-            "pqtlsn prove: a fact request: the chain gets only the fact; the seat sees every byte of the response but the value{}",
-            if a.subject_pointer.is_some() { " (the subject is disclosed)" } else { "" }
-        );
-    } else if !a.response_is_public {
+    if !a.response_is_public {
         return Err("creating a request publishes the server's whole response on-chain once the seat releases (docs/DESIGN.md §8): \
              pass --response-is-public to acknowledge it"
             .into());
@@ -608,10 +554,8 @@ fn create_request(a: &ProveArgs, client: &SolClient, url: &HttpsUrl) -> Result<S
     if let Some(d) = a.deadline_slots {
         args.extend(["--deadline-slots".into(), d.to_string().into()]);
     }
-    for (flag, v) in [("--fact", &a.fact), ("--subject-pointer", &a.subject_pointer), ("--subject-type", &a.subject_type), ("--check", &a.check)] {
-        if let Some(v) = v {
-            args.extend([flag.into(), v.into()]);
-        }
+    if let Some(v) = &a.check {
+        args.extend(["--check".into(), v.into()]);
     }
     let out = client.run("create-request", &args)?;
     // What the request escrows (the fees and the builders' share), as `pqtlsn-sol` printed it.
@@ -648,22 +592,6 @@ pub(crate) fn outcome(data: &[u8]) -> serde_json::Value {
         Ok(s) => serde_json::json!(s),
         Err(_) => serde_json::json!({ "hex": hex::encode(v) }),
     };
-    // A fact: what was asked and posted, and whether the seat's release made it an answer.
-    if let Some((policy, posted)) = pqtlsn_sol_wire::fact::posted(&pqtlsn_crypto::keccak::Keccak256, data) {
-        let released = state == rq::FULFILLED && data.get(rq::RESULT_KIND) == Some(&pqtlsn_sol_wire::fact::KIND_FACT);
-        out["fact"] = serde_json::json!({
-            "about": pqtlsn_sol_wire::fact::about(&policy),
-            "posted": posted.map(|b| b.to_string()),
-            "output": posted.map(|b| b.output == 1),
-            "subject": posted.filter(|_| policy.subject).map(|b| text(b.subject.value())),
-            "date_unix": posted.map(|b| b.date_unix),
-            "released_by_seat": released,
-        });
-        if let Some(code) = data.get(rq::RESULT_CODE..rq::RESULT_CODE + 4).filter(|_| !released && state >= rq::UNANSWERED) {
-            out["result_code"] = u32::from_le_bytes(code.try_into().expect("4 bytes")).into();
-        }
-        return out;
-    }
     if let Some(ans) = pqtlsn_sol_wire::account::answer(data) {
         out["value"] = text(ans.value);
         out["date_unix"] = ans.date_unix.into();
@@ -766,26 +694,15 @@ pub(crate) fn prove(a: &ProveArgs) -> Result<(), String> {
         request.map(|r| (r, prepared))
     })?;
     let request_key = b58_32("--request", &request)?;
-    let is_fact = view.account(&request_key).map_err(|e| e.to_string())?.and_then(|d| d.get(rq::DISCLOSURE).copied()) == Some(rq::DISCLOSE_FACT);
     // Whether the engine chosen serves the request's policy is the table's to say
     // (`pqtlsn_sol_wire::combos::serve`, in `notarize`, before anything is dialed).
-    if a.hold_fact && !is_fact {
-        return Err("--hold-fact is for a fact request".into());
-    }
     let work = a.work.clone().unwrap_or_else(|| PathBuf::from(format!("pqtlsn-prove-{request}")));
     let session_dir = work.join("session");
     std::fs::create_dir_all(&session_dir).map_err(|e| format!("{}: {e}", session_dir.display()))?;
     eprintln!("pqtlsn prove: request {request}; working directory {}", work.display());
 
     // 2. The session with the seat; the committer posts Commit, the records and Seal.
-    let committer = ClientCommitter {
-        client: client.clone(),
-        request: request.clone(),
-        dir: session_dir.clone(),
-        view: view.clone(),
-        timeout,
-        hold_fact: a.hold_fact,
-    };
+    let committer = ClientCommitter { client: client.clone(), request: request.clone(), dir: session_dir.clone(), view: view.clone(), timeout };
     let sol = Sol {
         request: request_key,
         view: view.clone(),
@@ -847,7 +764,6 @@ pub(crate) fn prove(a: &ProveArgs) -> Result<(), String> {
         &RequestOptions {
             data: read_data(a)?,
             notary_holds_connection: false,
-            proved_tail: false,
             redact_body: false,
             prover_tail: false,
             roots: a.roots.iter().map(|p| std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()))).collect::<Result<_, _>>()?,
@@ -860,23 +776,10 @@ pub(crate) fn prove(a: &ProveArgs) -> Result<(), String> {
         Some(&sol),
     )?;
 
-    // 3. The seat releases on its own; `open` waits for the release and opens the response. A
-    // fact is concluded by the seat's `FactRelease` itself (posted before the seat signed the
-    // statement): wait until this command's view shows it.
-    let data = if is_fact {
-        let start = std::time::Instant::now();
-        loop {
-            let d = view.account(&request_key).map_err(|e| e.to_string())?.ok_or("the request account is gone")?;
-            if d[rq::STATE] != rq::COMMITTED || start.elapsed() >= timeout {
-                break d;
-            }
-            std::thread::sleep(Duration::from_millis(500));
-        }
-    } else {
-        let sd = session_dir.clone().into_os_string();
-        client.run("open", &["--request".into(), request.clone().into(), "--session".into(), sd, "--wait-s".into(), a.timeout.to_string().into()])?;
-        view.account(&request_key).map_err(|e| e.to_string())?.ok_or("the request account is gone")?
-    };
+    // 3. The seat releases on its own; `open` waits for the release and opens the response.
+    let sd = session_dir.clone().into_os_string();
+    client.run("open", &["--request".into(), request.clone().into(), "--session".into(), sd, "--wait-s".into(), a.timeout.to_string().into()])?;
+    let data = view.account(&request_key).map_err(|e| e.to_string())?.ok_or("the request account is gone")?;
     let mut result = outcome(&data);
     result["request"] = request.clone().into();
     result["receipt"] = receipt;

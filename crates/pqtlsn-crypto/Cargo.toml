@@ -18,6 +18,7 @@ fips204 = { workspace = true }
 # constant-time bitsliced fallback. RustCrypto, no further dependencies of note.
 aes = "0.9"
 # The byte layouts shared with the Solana program; this crate supplies their host Keccak-256.
+pqtlsn-wire = { path = "../pqtlsn-wire" }
 pqtlsn-sol-wire = { path = "../pqtlsn-sol-wire" }
 
 # A seat in a browser tab: the clocks and randomness the host page supplies (src/platform.rs).

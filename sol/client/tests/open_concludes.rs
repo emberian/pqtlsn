@@ -18,7 +18,7 @@ use pqtlsn_sol_client::canned;
 use pqtlsn_sol_extract::{Extractor, Query, Seg, TYPE_NUMBER};
 use pqtlsn_sol_program::open::{fault, OpenState, Outcome, Progress, Readers};
 use pqtlsn_sol_wire::account::request::{rule_refusal, rule_step, rule_verdict, CHECK_CLOSE, CHECK_TAGS, RULE_CLOSED};
-use pqtlsn_sol_wire::records::{tile, MAX_PAYLOAD};
+use pqtlsn_wire::records::{tile, MAX_PAYLOAD};
 
 struct HostSha;
 impl hkdf::Sha256 for HostSha {

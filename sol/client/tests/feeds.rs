@@ -23,7 +23,7 @@ use pqtlsn_sol_client::feeds::{FeedsIx, Topic};
 use pqtlsn_sol_client::{dregg_mint, token, token_2022};
 use pqtlsn_sol_extract::{Query, Seg, TYPE_NUMBER, TYPE_STRING};
 use pqtlsn_sol_wire::account::{request as rq, seat as st};
-use pqtlsn_sol_wire::digest;
+use pqtlsn_wire::digest;
 use solana_account::Account;
 use solana_address::Address;
 use solana_compute_budget_interface::ComputeBudgetInstruction;
@@ -86,7 +86,6 @@ struct Req {
     queries: Vec<[u8; rq::QUERY_SIZE]>,
     state: u8,
     shape: u8,
-    disclosure: u8,
     kind: u8,
     value: Vec<u8>,
     date: u64,
@@ -109,7 +108,6 @@ impl Req {
         r[rq::SEAT..rq::SEAT + 32].copy_from_slice(self.seat.as_ref());
         r[rq::REQUESTER..rq::REQUESTER + 32].copy_from_slice(self.requester.as_ref());
         r[rq::REQUEST_SHAPE] = self.shape;
-        r[rq::DISCLOSURE] = self.disclosure;
         r[rq::RESULT_KIND] = self.kind;
         r[rq::RESULT_LEN] = self.value.len() as u8;
         r[rq::RESULT_VALUE..rq::RESULT_VALUE + self.value.len()].copy_from_slice(&self.value);
@@ -249,7 +247,6 @@ impl World {
             queries: vec![t.query],
             state: rq::FULFILLED,
             shape: rq::SHAPE_JOINT,
-            disclosure: rq::DISCLOSE_FULL,
             kind: TYPE_NUMBER,
             value: value.to_vec(),
             date: date as u64,
@@ -349,9 +346,7 @@ fn feeds_record_takes_a_reading_and_refuses_each_check_alone() {
     c("another template", &|r| r.template = [1; 32], nr(4));
     c("another query", &|r| r.queries[0][0] ^= 1, nr(5));
     c("the query at another index", &|r| r.queries.insert(0, [0; rq::QUERY_SIZE]), nr(5));
-    c("a proved tail", &|r| r.shape = rq::SHAPE_PROVED_TAIL, nr(8));
     c("a prover-held tail", &|r| r.shape = rq::SHAPE_PROVER_TAIL, nr(8));
-    c("a fact", &|r| r.disclosure = rq::DISCLOSE_FACT, nr(8));
     c("no Date", &|r| r.date = 0, nr(9));
     c("older than max_skew", &|r| r.date = (START - i64::from(SKEW) - 1) as u64, nr(10));
     c("more than FUTURE_S ahead", &|r| r.date = (START + 61) as u64, nr(10));

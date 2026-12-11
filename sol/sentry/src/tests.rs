@@ -84,7 +84,7 @@ const SPKI: [u8; 32] = [9; 32];
 const NOW: u64 = 1_796_930_728;
 
 fn sid() -> [u8; 32] {
-    pqtlsn_sol_wire::digest::server_id(&Keccak256, HOST, &SPKI).unwrap()
+    pqtlsn_wire::digest::server_id(&Keccak256, HOST, &SPKI).unwrap()
 }
 
 /// A FULFILLED request account as the sol-pqtlsn program leaves it, answering the queries with
@@ -165,7 +165,6 @@ fn every_term_of_a_reading_is_checked() {
     assert_eq!(edit(&|d| d[rq::STATE] = rq::UNANSWERED), Err(refuse::NOT_FULFILLED));
     assert_eq!(edit(&|d| d[..8].copy_from_slice(b"PQSLREQ8")), Err(refuse::NOT_FULFILLED));
     assert_eq!(edit(&|d| d[rq::REQUEST_SHAPE] = rq::SHAPE_PROVER_TAIL), Err(refuse::POLICY));
-    assert_eq!(edit(&|d| d[rq::DISCLOSURE] = rq::DISCLOSE_FACT), Err(refuse::POLICY));
     assert_eq!(edit(&|d| d[rq::SERVER_ID] ^= 1), Err(refuse::SERVER));
     assert_eq!(edit(&|d| d[rq::TEMPLATE] ^= 1), Err(refuse::TEMPLATE));
     assert_eq!(edit(&|d| d[rq::N_QUERIES] = 4), Err(refuse::QUERIES));
@@ -266,7 +265,7 @@ fn the_osv_template_is_the_clis_post() {
 }
 
 fn osv_sid() -> [u8; 32] {
-    pqtlsn_sol_wire::digest::server_id(&Keccak256, OSV, &SPKI).unwrap()
+    pqtlsn_wire::digest::server_id(&Keccak256, OSV, &SPKI).unwrap()
 }
 
 /// An OSV request account: FULFILLED with `id`, or (None) UNANSWERED with query 0 absent.
@@ -329,7 +328,6 @@ fn every_term_of_an_osv_reading_is_checked() {
     };
     assert_eq!(edit(&base, &|d| d[rq::STATE] = rq::RELEASED), Err(refuse::NOT_FULFILLED));
     assert_eq!(edit(&base, &|d| d[rq::REQUEST_SHAPE] = rq::SHAPE_PROVER_TAIL), Err(refuse::POLICY));
-    assert_eq!(edit(&base, &|d| d[rq::DISCLOSURE] = rq::DISCLOSE_FACT), Err(refuse::POLICY));
     assert_eq!(edit(&base, &|d| d[rq::SERVER_ID] ^= 1), Err(refuse::SERVER));
     assert_eq!(edit(&base, &|d| d[rq::TEMPLATE] ^= 1), Err(refuse::TEMPLATE), "another crate or version");
     assert_eq!(edit(&base, &|d| d[rq::QUERY + 4] ^= 1), Err(refuse::QUERIES));

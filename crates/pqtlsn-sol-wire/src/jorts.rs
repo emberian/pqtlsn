@@ -6,7 +6,7 @@
 //! `f76ab7226645fce9c2880fd01f734784ea7246bc` (2026-12-08; Apache-2.0 OR MIT): the profile
 //! constants, the address encoding (`encode_keccak_adrs`), the digit extraction
 //! (`extract_digits_ev80`) and the verifier (`verify_jorts_ev80_wire`), with the Keccak oracle
-//! replaced by [`crate::Keccak`] and the ping-pong chain buffers by a plain loop over the same
+//! replaced by [`pqtlsn_wire::Keccak`] and the ping-pong chain buffers by a plain loop over the same
 //! hash inputs. The Lean security analysis of the profile (`>= 159`-bit classical, `>= 80`-bit
 //! quantum) is qsag's (`lean/Qsag/Protocol/Signing/JortsKeccakProfiles.lean`), not repeated here.
 //! WOTS+C is Hülsing, Kudinov, Ronen and Yogev's (SPHINCS+C, IEEE S&P 2023, ePrint 2022/778). With
@@ -22,7 +22,7 @@
 //! Each leaf signs once. A notary seat keeps a journal of the leaves it used; the program keeps a
 //! bitmap per seat key, so two signatures under one leaf are a fault it can check itself.
 
-use crate::{ct_eq, Keccak};
+use pqtlsn_wire::{ct_eq, Keccak};
 
 /// Profile byte of Everyday80 in every address.
 pub const PROFILE_EV80: u8 = 1;

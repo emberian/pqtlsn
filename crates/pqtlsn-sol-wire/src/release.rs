@@ -13,7 +13,7 @@
 //! made for one response commitment `R` is worthless for another, whatever happens to the request
 //! account's commitment path later.
 
-use crate::Keccak;
+use pqtlsn_wire::Keccak;
 
 /// Domain of [`SeatRelease::digest`].
 pub const RELEASE_DOMAIN: &[u8] = b"sol-pqtlsn/release/v2";
@@ -86,13 +86,13 @@ impl SeatRelease {
 }
 
 /// What a release opens to, as the program's `Release` computes it: the secret `masked ⊕ pad`,
-/// if it opens the statement's SATS commitment ([`crate::digest::sats_commitment`]), else `None`
+/// if it opens the statement's SATS commitment ([`pqtlsn_wire::digest::sats_commitment`]), else `None`
 /// (and nothing lands).
 #[must_use]
 pub fn open<H: Keccak>(h: &H, masked: &[u8; MASKED_LEN], pad: &[u8; MASKED_LEN], sats_commit: &[u8; 32]) -> Option<[u8; MASKED_LEN]> {
     let mut secret = *masked;
     secret.iter_mut().zip(pad).for_each(|(s, p)| *s ^= p);
-    (crate::digest::sats_commitment(h, &secret) == *sats_commit).then_some(secret)
+    (pqtlsn_wire::digest::sats_commitment(h, &secret) == *sats_commit).then_some(secret)
 }
 
 #[cfg(test)]

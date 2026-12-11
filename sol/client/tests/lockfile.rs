@@ -233,7 +233,7 @@ impl World {
         d[rq::NONCE..rq::NONCE + 8].copy_from_slice(&nonce.to_le_bytes());
         d[rq::REQUESTER..rq::REQUESTER + 32].copy_from_slice(requester.as_ref());
         d[rq::SEAT..rq::SEAT + 32].copy_from_slice(self.seats[seat].as_ref());
-        let sid = pqtlsn_sol_wire::digest::server_id(&Keccak256, HOST, &SPKI).unwrap();
+        let sid = pqtlsn_wire::digest::server_id(&Keccak256, HOST, &SPKI).unwrap();
         d[rq::SERVER_ID..rq::SERVER_ID + 32].copy_from_slice(&sid);
         let t = rs::template_digest(&Keccak256, rs::SOURCE_CRATES_IO, HOST, krate.as_bytes(), version.as_bytes()).unwrap();
         d[rq::TEMPLATE..rq::TEMPLATE + 32].copy_from_slice(&t);
@@ -279,7 +279,7 @@ impl World {
         d[rq::NONCE..rq::NONCE + 8].copy_from_slice(&nonce.to_le_bytes());
         d[rq::REQUESTER..rq::REQUESTER + 32].copy_from_slice(requester.as_ref());
         d[rq::SEAT..rq::SEAT + 32].copy_from_slice(self.seats[seat].as_ref());
-        let sid = pqtlsn_sol_wire::digest::server_id(&Keccak256, OSV_HOST, &OSV_SPKI).unwrap();
+        let sid = pqtlsn_wire::digest::server_id(&Keccak256, OSV_HOST, &OSV_SPKI).unwrap();
         d[rq::SERVER_ID..rq::SERVER_ID + 32].copy_from_slice(&sid);
         let t = rs::template_digest(&Keccak256, rs::SOURCE_OSV, OSV_HOST, krate.as_bytes(), version.as_bytes()).unwrap();
         d[rq::TEMPLATE..rq::TEMPLATE + 32].copy_from_slice(&t);

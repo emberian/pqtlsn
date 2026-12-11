@@ -7,9 +7,8 @@
 //! target/release/examples/soak target/release/pqtlsn asymmetric 50 8 47960 /tmp/soak
 //! ```
 
-#[path = "../tests/common/mod.rs"]
 #[allow(unused_imports)]
-mod common;
+use pqtlsn_test_support as common;
 
 use common::server;
 use pqtlsn_crypto::tls13::{CipherSuite, NamedGroup};

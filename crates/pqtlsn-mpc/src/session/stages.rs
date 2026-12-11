@@ -237,8 +237,8 @@ pub fn application_stage(cfg: &Config, master: &[Handle]) -> Stage {
         let out = program.prog().instantiate(&mut b, &x);
         let mut keep = out[..s].to_vec();
         keep.extend_from_slice(&out[2 * s..2 * s + kv]);
-        // SATS_0 last: a fact proved after the reveal derives the server key from it
-        // (`crate::fact`); the session splits it off the client keys.
+        // SATS_0 last: the response check derives the server key from it
+        // (`crate::respcheck`); the session splits it off the client keys.
         keep.extend_from_slice(&out[s..2 * s]);
         (out[s..2 * s].to_vec(), keep, out[2 * s + kv..].to_vec())
     };

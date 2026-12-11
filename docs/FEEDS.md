@@ -22,7 +22,7 @@ readings (§4).
 
 **What it is written against.** The base layouts in `crates/pqtlsn-sol-wire`, through its constants and functions
 only (`account::request::MAGIC`, `HEAD_LEN`, `QUERY`, `account::result`, `account::seat::{MAGIC, LEN, OWNER}`):
-- the request account: the policy fields `REQUEST_SHAPE` and `DISCLOSURE`, up to eight queries, the builders' fee
+- the request account: the policy field `REQUEST_SHAPE`, up to eight queries, the builders' fee
   fields (not read here) and whatever else the base adds to its head;
 - the seat account `account::seat::MAGIC`: one seat, created by its own owner (`CreateSeat`), paid its seat fee
   directly at settlement, addressed by its contents, and a tombstone (`seat::CLOSED_MAGIC`) when closed.
@@ -101,7 +101,7 @@ may call it (the escrow, `sol/escrow`, makes its own checks).
 | R5 | `request.N_QUERIES > terms.query_index`, and the request's query bytes at `layout.query() + query_index × QUERY_STRIDE` equal `terms.query`, byte for byte | |
 | R6 | `request.SEAT == seat.address` | |
 | R7 | `seat` is owned by `BASE_PROGRAM`, of length `seat::LEN`, with `seat::MAGIC` (not the tombstone); `seat_owner = seat.OWNER` | seat account |
-| R8 | `request.REQUEST_SHAPE == SHAPE_JOINT` and `request.DISCLOSURE == DISCLOSE_FULL`. Topics refuse both tail shapes and facts. | request policy |
+| R8 | `request.REQUEST_SHAPE == SHAPE_JOINT`. Topics refuse both tail shapes. | request policy |
 | R9 | the value: `account::result(request, terms.query_index)` gives `kind` and `value`; `date = RESULT_DATE`, `date ≠ 0` | |
 | R10 | `now − date ≤ terms.max_skew_s`, and `date ≤ now + FUTURE_S` | Clock sysvar |
 

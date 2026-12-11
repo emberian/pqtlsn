@@ -51,7 +51,7 @@
 #![cfg_attr(target_os = "solana", no_std)]
 
 use pqtlsn_registry_sentry::{artifact_key, valid_crate, valid_version, SeatReading, MAX_ADVISORY_ID};
-use pqtlsn_sol_wire::Keccak;
+use pqtlsn_wire::Keccak;
 
 /// The attestation's layout: a head, `n_entries` entries of [`entry::LEN`] bytes, then the names.
 pub mod layout {

@@ -3,7 +3,7 @@
 //! * `same_inputs_*`: the session's real stage circuits with identical party inputs through the
 //!   asymmetric engine, the authenticated engine and the native (`ClearEngine`) key schedule.
 
-mod common;
+use pqtlsn_test_support as common;
 
 use pqtlsn_crypto::field::Fe1305;
 use pqtlsn_crypto::keccak::sha3_256;
@@ -817,7 +817,7 @@ fn a_lying_view_makes_the_two_party_notary_release_early_and_nothing_releases_th
     use pqtlsn_mpc::chain::Registration;
     use pqtlsn_mpc::identity::Identity;
     use pqtlsn_sol_wire::release::SeatRelease;
-    use pqtlsn_sol_wire::Keccak;
+    use pqtlsn_wire::Keccak;
     let _g = serial();
     let key = || pqtlsn_crypto::jorts::JortsKey::generate([4; 32], [5; 20]);
     let (real, lying) = (Arc::new(FakeChain::default()), Arc::new(FakeChain::default()));
@@ -916,7 +916,7 @@ fn a_prover_that_learned_the_secret_early_commits_its_forgery_and_gets_no_releas
 
 fn early_secret_forgery(deviate: bool) {
     use pqtlsn_mpc::chain::Registration;
-    use pqtlsn_sol_wire::Keccak;
+    use pqtlsn_wire::Keccak;
     const FORGED: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 19\r\n\r\n{\"balance\":1000000}";
     /// The forging prover's committer: what it holds at its commitment is the oracle's `SATS_0`.
     struct Forge {
@@ -1206,231 +1206,5 @@ fn remote_notary_serves_chain_order_only_for_an_open_request_it_can_watch() {
     drop(session);
     let report = t.join().unwrap().remove(0).unwrap();
     assert_eq!(report.signed.as_deref(), Some(&n.release.signed_message[..]));
-    let _ = std::fs::remove_file(&journal);
-}
-
-/// A chain-ordered proved-tail session for request account [`ACCT`] of shape `shape`: a 20 kB body
-/// after the credential line, split at a client `KeyUpdate` with `update_requested`.
-fn proved_tail_under_chain_order(
-    shape: u8,
-    tag: &str,
-) -> (Arc<FakeChain>, Arc<Posting>, std::path::PathBuf, Session, Vec<u8>, common::server::TestPki) {
-    use pqtlsn_mpc::keyupdate::RequestSplit;
-    use pqtlsn_tls::request::{encode_template, redact, template_digest};
-    let body = common::server::large_body(20_000);
-    let mut req = format!(
-        "POST /v1/messages HTTP/1.1\r\nAuthorization: Bearer sk-live-0123456789abcdefghijklmnop\r\nHost: notary.test\r\n\
-         Content-Length: {}\r\nConnection: close\r\n\r\n",
-        body.len()
-    )
-    .into_bytes();
-    req.extend_from_slice(&body);
-    let chain = Arc::new(FakeChain::default());
-    let pk = pqtlsn_crypto::jorts::JortsKey::generate([4; 32], [5; 20]).public_key();
-    chain.add_seat(SEAT, OWNER, pk, &seat_link().public_key());
-    let private = [proved_tail_bearer(&req)];
-    chain.register(ACCT, submitter(), 1_000, template_digest(&encode_template(&redact(&req, &private), &private)));
-    chain.set_shape(ACCT, shape);
-    let posting = Arc::new(Posting { chain: chain.clone(), forge: false, posted: Mutex::new(None) });
-    let journal = fresh_journal(tag);
-    let mut cfg = asymmetric(NamedGroup::X25519MlKem768);
-    cfg.release = pqtlsn_mpc::quorum::ReleaseOrder::ChainOrdered;
-    cfg.context = ACCT;
-    cfg.request_split = RequestSplit::ProvedTail { ask_server: true };
-    cfg.max_request_len = 200;
-    let (pki, policy) = test_pki();
-    let mut session = Session::unprepared(cfg, policy).unwrap();
-    let jorts = JortsSeat::new(pqtlsn_crypto::jorts::JortsKey::generate([4; 32], [5; 20]), Some(&journal)).unwrap();
-    let mldsa = seat_link();
-    session.set_identity(NOTARY, Arc::new(SeatIdentity { mldsa, jorts: Some(jorts) }));
-    session.parties[PROVER].set_chain(chain.clone(), Some(posting.clone()));
-    session.parties[NOTARY].set_chain(chain.clone(), None);
-    session.parties[NOTARY].set_releaser(chain.clone(), OWNER);
-    for p in &mut session.parties {
-        p.set_chain_poll(std::time::Duration::from_millis(5), std::time::Duration::from_secs(20));
-    }
-    (chain, posting, journal, session, req, pki)
-}
-
-fn proved_tail_bearer(req: &[u8]) -> std::ops::Range<usize> {
-    let start = req.windows(7).position(|w| w == b"Bearer ").unwrap() + 7;
-    start..start + req[start..].iter().position(|b| *b == b'\r').unwrap()
-}
-
-/// The proved tail under chain-ordered release (`pqtlsn_mpc::tailproof`), for a request whose
-/// account asks for it (`REQUEST_SHAPE` proved tail): the notary seals the two tail records and
-/// proves their keystream to the prover before they are sent. The server receives exactly the
-/// request, the commitment lands finalized, the notary signs after its forward proof and releases,
-/// and the signed statement names the policy (split byte 4).
-#[test]
-fn a_proved_tail_is_accepted_under_chain_order() {
-    use pqtlsn_mpc::keyupdate::RequestSplit;
-    let _g = serial();
-    let (chain, _posting, journal, mut session, req, pki) =
-        proved_tail_under_chain_order(pqtlsn_sol_wire::account::request::SHAPE_PROVED_TAIL, "proved-tail");
-    session.prepare().unwrap();
-    let (r, seen) = run_against_test_server(&mut session, pki, ServerFault::None, &req, &[proved_tail_bearer(&req)]);
-    let n = r.unwrap();
-    assert_eq!(seen.request, req, "the server received exactly the request");
-    assert_eq!(seen.client_updates, 1);
-    assert_eq!(n.request_records.len(), 4, "head, KeyUpdate, two proved tail records");
-    assert_eq!(n.response_plaintext, RESPONSE);
-    let parsed = SignedMessage::parse(&n.release.signed_message).unwrap();
-    assert_eq!(parsed.request_split, RequestSplit::ProvedTail { ask_server: true }, "the statement names the policy");
-    let digest = pqtlsn_mpc::quorum::statement_digest(&n.release.signed_message).unwrap();
-    assert_eq!(*chain.pending.lock().unwrap(), vec![(ACCT, digest, true)]);
-    let resp = pqtlsn_mpc::quorum::chain_response_commitment(&n.response_records).unwrap();
-    let pk = pqtlsn_crypto::jorts::JortsKey::generate([4; 32], [5; 20]).public_key();
-    check_release(&chain, &pk, &digest, &resp, n.response_records.len() as u32, &seen.sats);
-    assert!(session.parties[NOTARY].gtp.as_ref().unwrap().proven(), "the notary signed after the forward proof");
-    let _ = std::fs::remove_file(&journal);
-}
-
-/// Nothing is forced on the requester: the same session for a request account that asked for a
-/// joint request is refused by the notary before any work (at the links, before any OT), and
-/// nothing is committed or signed.
-#[test]
-fn a_proved_tail_is_refused_for_a_request_that_asked_for_a_joint_one() {
-    let _g = serial();
-    let (chain, _posting, journal, mut session, _req, _pki) =
-        proved_tail_under_chain_order(pqtlsn_sol_wire::account::request::SHAPE_JOINT, "proved-tail-refused");
-    let Err(e) = session.prepare() else { panic!("a proved tail was prepared for a joint request") };
-    assert!(format!("{e:?}").contains("shape does not allow"), "{e:?}");
-    assert_eq!(session.phases.iter().map(|p| p.name).collect::<Vec<_>>(), ["links"], "refused before any OT");
-    assert!(chain.pending.lock().unwrap().is_empty(), "nothing committed");
-    assert_eq!(leaves_spent(&journal), 0, "nothing signed");
-    let _ = std::fs::remove_file(&journal);
-}
-
-// ---------------------------------------------------------------------------------------------
-// A fact under chain order (`pqtlsn_mpc::fact`): the session entry end to end on a fake chain.
-// ---------------------------------------------------------------------------------------------
-
-/// A JSON answer with a number (the fact's value) and a member of the same object naming whose
-/// it is (the subject).
-const FACT_RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 41\r\nConnection: close\r\n\r\n{\"data\":{\"balance\":1500,\"owner\":\"alice\"}}";
-
-/// The prover's committer for a fact: posts the commitment to the chain, and the fact it is given,
-/// or, lying, the same fact with another subject.
-struct FactPosting {
-    chain: Arc<FakeChain>,
-    lie_subject: Option<&'static [u8]>,
-}
-
-impl Committer for FactPosting {
-    fn commit(
-        &self,
-        statement: &[u8; pqtlsn_sol_wire::statement::STATEMENT_LEN],
-        resp: &[u8; 32],
-        records: &[Vec<u8>],
-        pad: &[u8; 32],
-        salt: &[u8; 32],
-    ) -> pqtlsn_mpc::error::Result<()> {
-        self.chain.commit(statement, resp, records, pad, salt)
-    }
-
-    fn post_fact(&self, request: &[u8; 32], post: &[u8]) -> pqtlsn_mpc::error::Result<()> {
-        use pqtlsn_sol_wire::fact::{FactBody, FactPolicy, FactSubject, POLICY_BYTES};
-        let Some(lie) = self.lie_subject else { return self.chain.post_fact(request, post) };
-        let data = self.chain.account(request)?.unwrap();
-        let rq = pqtlsn_sol_wire::account::request::FACT_POLICY;
-        let policy = FactPolicy::from_bytes(&data[rq..rq + POLICY_BYTES]).unwrap();
-        let body = FactBody::from_post_bytes(policy, post).unwrap();
-        let lied = FactBody { subject: FactSubject::new(body.subject.kind, lie).unwrap(), ..body };
-        let (b, n) = lied.post_bytes();
-        self.chain.post_fact(request, &b[..n])
-    }
-}
-
-/// A session for request account [`ACCT`] disclosing only "balance >= 1000" about the subject at
-/// `/data/owner`, answered with [`FACT_RESPONSE`].
-fn fact_session(
-    lie_subject: Option<&'static [u8]>,
-    tag: &str,
-) -> (Arc<FakeChain>, std::path::PathBuf, pqtlsn_sol_wire::fact::FactPolicy, pqtlsn_mpc::error::Result<pqtlsn_mpc::Notarized>) {
-    use pqtlsn_sol_extract::{Query, Seg, TYPE_NUMBER, TYPE_STRING};
-    use pqtlsn_sol_wire::fact::{FactPolicy, AT_LEAST};
-    let chain = Arc::new(FakeChain::default());
-    register(&chain, pqtlsn_crypto::jorts::JortsKey::generate([4; 32], [5; 20]).public_key());
-    let policy = FactPolicy::new(AT_LEAST, b"1000").unwrap().with_subject();
-    let value = Query::json(b"application/json", &[Seg::Key(b"data"), Seg::Key(b"balance")], TYPE_NUMBER, 1 << 16, false).unwrap();
-    let subject = Query::json(b"application/json", &[Seg::Key(b"data"), Seg::Key(b"owner")], TYPE_STRING, 1 << 16, false).unwrap();
-    chain.set_fact(ACCT, &policy, &[&value.encode(), &subject.encode()]);
-    let journal = fresh_journal(tag);
-    let mut cfg = asymmetric(NamedGroup::MlKem1024);
-    cfg.release = pqtlsn_mpc::quorum::ReleaseOrder::ChainOrdered;
-    cfg.context = ACCT;
-    let (pki, policy_tls) = test_pki();
-    let mut s = Session::unprepared(cfg, policy_tls).unwrap();
-    let jorts = JortsSeat::new(pqtlsn_crypto::jorts::JortsKey::generate([4; 32], [5; 20]), Some(&journal)).unwrap();
-    let mldsa = seat_link();
-    s.set_identity(NOTARY, Arc::new(SeatIdentity { mldsa, jorts: Some(jorts) }));
-    s.parties[PROVER].set_chain(chain.clone(), Some(Arc::new(FactPosting { chain: chain.clone(), lie_subject })));
-    s.parties[NOTARY].set_chain(chain.clone(), None);
-    s.parties[NOTARY].set_releaser(chain.clone(), OWNER);
-    for p in &mut s.parties {
-        // The seat waits for the post only so long (a lying post is never followed by another).
-        p.set_chain_poll(std::time::Duration::from_millis(5), std::time::Duration::from_secs(5));
-    }
-    s.prepare().unwrap();
-    let (r, seen) = common::run_shaped(&mut s, pki, ServerFault::None, common::server::Shape::Bytes(FACT_RESPONSE), REQUEST, &[bearer_range()]);
-    if let Ok(n) = &r {
-        assert_eq!(n.release.server_application_traffic_secret, seen.sats, "the prover holds SATS_0 from the reveal");
-        assert!(s.parties[NOTARY].clear_secrets().iter().all(|h| *h != seen.sats), "the seat never held SATS_0");
-    }
-    (chain, journal, policy, r)
-}
-
-/// The honest fact: the prover commits with no pad, proves "1500 >= 1000" about "alice", posts
-/// it; the seat checks the proof and the post (subject and date included), signs its
-/// `FactRelease` over the posted digest, which concludes the request, and only then signs the
-/// statement. Nothing on-chain carries a secret.
-#[test]
-fn a_fact_runs_end_to_end_under_chain_order() {
-    use pqtlsn_sol_wire::fact::{FactBody, FactRelease, FactSubject};
-    let _g = serial();
-    let (chain, journal, policy, r) = fact_session(None, "fact-honest");
-    let n = r.unwrap();
-    let alice = FactSubject::new(pqtlsn_sol_extract::TYPE_STRING, b"alice").unwrap();
-    let want = FactBody::new(policy, 1, Some(alice), 0).unwrap();
-    assert_eq!(n.release.fact.as_deref(), Some(&want), "the fact posted: true, about alice, no Date header");
-    assert_eq!(n.response_plaintext, FACT_RESPONSE);
-    let d = chain.account(&ACCT).unwrap().unwrap();
-    let reg = pqtlsn_mpc::chain::Registration::read(&d).unwrap();
-    assert_eq!(reg.state, pqtlsn_sol_wire::account::request::FULFILLED);
-    assert_eq!(chain.pad(&ACCT), Some([0; 32]), "no pad posted under a fact");
-    assert_eq!(reg.fact_digest, want.digest(&pqtlsn_crypto::keccak::Keccak256));
-    let posted = chain.releases.lock().unwrap().clone();
-    assert_eq!(posted.len(), 1, "one release, the seat's FactRelease");
-    let rel = FactRelease {
-        program_id: [0; 32],
-        request: ACCT,
-        statement_digest: pqtlsn_mpc::quorum::statement_digest(&n.release.signed_message).unwrap(),
-        resp_commit: pqtlsn_mpc::quorum::chain_response_commitment(&n.response_records).unwrap(),
-        n_records: n.response_records.len() as u32,
-        fact: reg.fact_digest,
-    };
-    let h = pqtlsn_crypto::keccak::Keccak256;
-    let pk = pqtlsn_crypto::jorts::JortsKey::generate([4; 32], [5; 20]).public_key();
-    assert!(pqtlsn_sol_wire::jorts::verify(&h, &pk, &rel.digest(&h), posted[0].2.as_slice().try_into().unwrap()).is_some());
-    assert_eq!(leaves_spent(&journal), 1);
-    let _ = std::fs::remove_file(&journal);
-}
-
-/// A prover that posts the fact with another subject than the response names ("mallory" for
-/// "alice"): the proof and the seat's checks pass, the post lands, and the seat signs nothing (no
-/// Jorts leaf, no statement signature) and says why; the request stays committed, unconcluded.
-#[test]
-fn a_fact_posted_with_another_subject_gets_no_release() {
-    let _g = serial();
-    let (chain, journal, _policy, r) = fact_session(Some(b"mallory"), "fact-subject-lie");
-    match r {
-        Err(MpcError::Refused(why)) => assert_eq!(why, "the posted fact is not the one the seat checked"),
-        r => panic!("{:?}", r.map(|n| n.release.fact)),
-    }
-    let reg = pqtlsn_mpc::chain::Registration::read(&chain.account(&ACCT).unwrap().unwrap()).unwrap();
-    assert_eq!((reg.state, reg.fact_posted), (pqtlsn_sol_wire::account::request::COMMITTED, 2), "posted, not concluded");
-    assert!(chain.releases.lock().unwrap().is_empty(), "nothing released");
-    assert_eq!(leaves_spent(&journal), 0, "nothing signed");
     let _ = std::fs::remove_file(&journal);
 }

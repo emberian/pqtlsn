@@ -6,8 +6,7 @@
 //! cargo run --release -p pqtlsn-mpc --example notarize_offline [asymmetric|authenticated]
 //! ```
 
-#[path = "../tests/common/mod.rs"]
-mod common;
+use pqtlsn_test_support as common;
 
 use common::server::{serve, ServerFault};
 use pqtlsn_crypto::tls13::{CipherSuite, NamedGroup};

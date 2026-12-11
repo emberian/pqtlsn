@@ -4,7 +4,7 @@
 //! (at least the head for a Topic) and its magic matches. Integers are little-endian.
 
 use crate::QUERY_SIZE;
-use pqtlsn_sol_wire::Keccak;
+use pqtlsn_wire::Keccak;
 
 /// A question: a server name, a request template, one query of it and the oldest a reading may
 /// be. Seeds `["topic", topic_id]` ([`topic::id`]); its length is [`topic::HEAD`] plus the
@@ -24,7 +24,7 @@ pub mod topic {
     pub const QUERY_LEN: usize = 24; // u16, = QUERY_SIZE
     pub const TEMPLATE_LEN: usize = 26; // u16, 1..=MAX_TEMPLATE
     pub const BASE_PROGRAM: usize = 32;
-    /// `pqtlsn_sol_wire::digest::template_digest` of the template's bytes.
+    /// `pqtlsn_wire::digest::template_digest` of the template's bytes.
     pub const TEMPLATE_DIGEST: usize = 64;
     pub const TOPIC_ID: usize = 96;
     /// Who paid the rent, and gets it back.

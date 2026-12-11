@@ -433,7 +433,7 @@ fn facts<'a>(a: &'a [u8], root: &[u8; 32]) -> Option<Attested<'a>> {
 /// expiring or closing it, its registration lapsing, its instance stopping) changes the verdict
 /// on the answer, and an answer accepted once is accepted for as long as its request is there.
 /// That is sound because of what the program keeps for every record (`REGISTER_ATTESTED_SEAT`,
-/// `RotateSeatRoot`, `Release`, `FactRelease`; `account::seat::ATTESTED_UNTIL`):
+/// `RotateSeatRoot`, `Release`; `account::seat::ATTESTED_UNTIL`):
 ///
 /// * a record is made only for a seat that never rotated and never released, so no release of
 ///   the seat is older than its record;

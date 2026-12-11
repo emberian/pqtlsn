@@ -1085,8 +1085,8 @@ impl W {
             genesis: GENESIS,
             request_account: req.to_bytes(),
             submitter: self.owner.pubkey().to_bytes(),
-            server_id: pqtlsn_sol_wire::digest::server_id(&Keccak256, SERVER_NAME, &SPKI).unwrap(),
-            template: pqtlsn_sol_wire::digest::template_digest(&Keccak256, &template_bytes()),
+            server_id: pqtlsn_wire::digest::server_id(&Keccak256, SERVER_NAME, &SPKI).unwrap(),
+            template: pqtlsn_wire::digest::template_digest(&Keccak256, &template_bytes()),
             time_unix: self.now() as u64,
         };
         canned::session(&ctx, sats, sats, canned::records(&canned::Spec::new(&answer()), &sats))
@@ -1303,12 +1303,11 @@ fn test_pki_an_attested_seat_never_rotates() {
 }
 
 /// An attested seat releases only while a registration of it counts. After its two days it lands
-/// nothing, by a share release or a fact release: a request that waits for it expires with the
+/// nothing: a request that waits for it expires with the
 /// seat silent and unpaid, everything back with the requester. A fresh quote registered, it
 /// releases again. A seat that was never attested is held to no time.
 #[test]
 fn test_pki_a_lapsed_attested_seat_releases_nothing_and_is_not_paid() {
-    use pqtlsn_sol_wire::fact::{FactBody, FactPolicy, FactRelease, AT_LEAST};
     let (mut w, spec) = test_world();
     let m = measurement_of(&spec);
     let c = w.consumer(&[m]);
@@ -1318,59 +1317,13 @@ fn test_pki_a_lapsed_attested_seat_releases_nothing_and_is_not_paid() {
     let worker = Address::new_unique();
     w.put(worker, token::account(&test_mint(), &w.owner.pubkey(), 10 * SEAT_FEE));
 
-    // A request committed while the registration counts; a fact request of the owner's beside it.
+    // A request committed while the registration counts.
     let (req, s) = w.committed(&c, 1, &seat);
-    let policy = FactPolicy::new(AT_LEAST, b"1000").unwrap();
-    let (me, q, tpl) = (w.owner.pubkey(), price_query().encode(), template_bytes());
-    let terms = pqtlsn_sol_wire::ix::CreateRequest {
-        nonce: 9,
-        prover_fee: 0,
-        seat_fee: SEAT_FEE,
-        deadline_slot: SLOT + 10 * DEADLINE_IN,
-        claim_window: 0,
-        mode: rq::MODE_SELF,
-        shape: rq::SHAPE_JOINT,
-        disclosure: rq::DISCLOSE_FACT,
-        prover_pay: rq::PAY_ON_ANSWER,
-        check: 0,
-        fact_policy: policy.to_bytes(),
-        prover: [0; 32],
-        spki_sha256: SPKI,
-        server_name: SERVER_NAME,
-        template: pqtlsn_sol_wire::digest::template_digest(&Keccak256, &tpl),
-        template_bytes: &tpl,
-        url: b"https://api.example.com/v1/price?symbol=DREGG",
-        query: &q,
-    };
-    let ix = Ix::new(w.program);
-    w.send("CreateRequest (a fact)", &[for_test_mint(ix.create_request(me, me, worker, seat, &terms))]).unwrap_or_else(|(_, e)| panic!("{e}"));
-    let fact_req = ix.pdas.request(&me, 9);
-    let fs = w.session(fact_req, [0x70; 32]);
-    let statement = pqtlsn_sol_wire::statement::Statement { engine: pqtlsn_sol_wire::statement::ENGINE_ASYMMETRIC_SHARED, ..fs.statement };
-    let fs = canned::Session { pad: [0; 32], salt: [0; 32], statement, ..fs };
-    w.commit(fact_req, &seat, &fs);
-    let body = FactBody::new(policy, 1, None, ANSWER_DATE as u64).unwrap();
-    let (post, n) = body.post_bytes();
-    w.send("PostFact", &[ix.post_fact(me, fact_req, &post[..n])]).unwrap_or_else(|(_, e)| panic!("{e}"));
-    let d = w.data(&fact_req);
-    let fact = FactRelease {
-        program_id: w.program.to_bytes(),
-        request: fact_req.to_bytes(),
-        statement_digest: d[rq::STATEMENT_DIGEST..rq::STATEMENT_DIGEST + 32].try_into().unwrap(),
-        resp_commit: d[rq::RESP_COMMIT..rq::RESP_COMMIT + 32].try_into().unwrap(),
-        n_records: u32::from_le_bytes(d[rq::N_RECORDS..rq::N_RECORDS + 4].try_into().unwrap()),
-        fact: body.digest(&Keccak256),
-    };
-    let fact_release = |w: &mut W, leaf: u32| {
-        let sig = td_key().sign(leaf, &fact.digest(&Keccak256), &[3; 20]).unwrap();
-        w.send("FactRelease", &[Ix::new(w.program).fact_release(w.owner.pubkey(), fact_req, seat, &sig)])
-    };
 
     // The last second of the registration counts; the next does not.
     w.set_clock(SLOT, registered + 2 * DAY + 1);
     assert_custom(w.release(req, &seat, &s, td_key(), 1), 33, "a release after the registration lapsed");
-    assert_custom(fact_release(&mut w, 2), 33, "a fact release after the registration lapsed");
-    assert_eq!((w.data(&req)[rq::STATE], w.data(&fact_req)[rq::STATE]), (rq::COMMITTED, rq::COMMITTED));
+    assert_eq!(w.data(&req)[rq::STATE], rq::COMMITTED);
     assert_eq!(w.data(&seat)[st::LEAVES..st::BUMP], [0u8; 128], "no leaf was spent");
 
     // The request waits out its release window and expires with the seat silent: nothing to the
@@ -1391,9 +1344,6 @@ fn test_pki_a_lapsed_attested_seat_releases_nothing_and_is_not_paid() {
     // A fresh quote registered, the same seat releases again, and its answers are attested.
     w.renew(&seat, td_key(), &link, &spec).unwrap_or_else(|(_, e)| panic!("{e}"));
     assert_eq!(i64::from(w.attested_until(&seat)), registered + 4 * DAY + 1);
-    fact_release(&mut w, 2).unwrap_or_else(|(_, e)| panic!("{e}"));
-    assert_eq!(w.data(&fact_req)[rq::STATE], rq::FULFILLED);
-    assert_eq!(w.attested_answer(&fact_req, &seat), Some(m));
     let (req2, s2) = w.committed(&c, 2, &seat);
     w.set_clock(late, registered + 4 * DAY + 1);
     w.release(req2, &seat, &s2, td_key(), 3).unwrap_or_else(|(_, e)| panic!("{e}"));

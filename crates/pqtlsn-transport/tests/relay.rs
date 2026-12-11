@@ -2,8 +2,7 @@
 //! address (over outbound TCP) only for a request whose claim names it, carries a whole session
 //! byte for byte (the same per-phase bytes and rounds as TCP), and enforces its cap.
 
-#[path = "../../pqtlsn-mpc/tests/common/mod.rs"]
-mod common;
+use pqtlsn_test_support as common;
 
 use common::server::ServerFault;
 use pqtlsn_crypto::tls13::{CipherSuite, NamedGroup};

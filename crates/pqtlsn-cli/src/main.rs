@@ -374,14 +374,6 @@ enum Commands {
         /// (`notary-serve --hold-connection`).
         #[arg(long)]
         notary_holds_connection: bool,
-        /// Split the request at a client `KeyUpdate` after the last redacted header line; the
-        /// notary seals the rest and proves its keystream to this prover before it is sent
-        /// (`pqtlsn_mpc::tailproof`). The cost no longer grows with the body. Asymmetric engine,
-        /// ChaCha20-Poly1305. What it weakens: a notary that is also on the network path to the
-        /// server could replace the body (same length, same headers) once under your credential.
-        /// With `--notary`, the notary must serve it (`notary-serve --serve-proved-tail`).
-        #[arg(long)]
-        proved_tail: bool,
         /// Keep the POST body private: a hole in the template, any bytes of its length (needed by
         /// `--prover-tail`).
         #[arg(long, requires = "data")]
@@ -389,7 +381,7 @@ enum Commands {
         /// Split the request at a client `KeyUpdate` before the body; this prover seals the
         /// body alone (`RequestSplit::ProverTail`), so the receipt attests only its length. Needs
         /// `--redact-body`. With `--notary`, the notary must serve it (daemon `limits.prover_tail`).
-        #[arg(long, requires = "redact_body", conflicts_with = "proved_tail")]
+        #[arg(long, requires = "redact_body")]
         prover_tail: bool,
         #[command(flatten)]
         sol: SolArgs,
@@ -406,10 +398,6 @@ enum Commands {
         /// notary signs for it rests on X25519 not being broken by the prover during the session.
         #[arg(long)]
         serve_split_hybrid: bool,
-        /// Also serve the proved tail (`notarize-2pc --proved-tail`): seal the request after the
-        /// prover's `KeyUpdate` and prove its keystream to the prover.
-        #[arg(long)]
-        serve_proved_tail: bool,
         /// Stop after this many sessions.
         #[arg(long)]
         sessions: Option<usize>,
@@ -817,8 +805,6 @@ struct RequestOptions {
     /// A POST body (else a GET).
     data: Option<Vec<u8>>,
     notary_holds_connection: bool,
-    /// [`RequestSplit::ProvedTail`] with `update_requested`.
-    proved_tail: bool,
     /// The body is private (a template hole).
     redact_body: bool,
     /// [`RequestSplit::ProverTail`] with `update_requested`: this prover seals the private body.
@@ -1168,12 +1154,6 @@ fn notarize(
     let mode = if seats == 1 { Mode::TwoParty } else { Mode::Quorum { seats, threshold } };
     let mut cfg = Config::new(group, suite, mode);
     cfg.max_request_len = request.len();
-    if options.proved_tail {
-        cfg.request_split = pqtlsn_mpc::keyupdate::RequestSplit::ProvedTail { ask_server: true };
-        // The computation encrypts only through the last redacted line.
-        let split = pqtlsn_mpc::keyupdate::split_point(&pqtlsn_tls::request::redact(&request, &private), &private);
-        cfg.max_request_len = (split + 1).max(16);
-    }
     if options.prover_tail {
         cfg.request_split = pqtlsn_mpc::keyupdate::RequestSplit::ProverTail { ask_server: true };
         // The computation encrypts the head; the body (the last private range) is this prover's.
@@ -1365,8 +1345,6 @@ fn notarize(
                 dir: sol.dir.clone(),
                 view: sol.view.clone(),
                 submit: sol.commit_cmd.clone(),
-                // Under a fact the prover's `fact.bin` is posted by someone else meanwhile.
-                post_fact: None,
                 poll: Duration::from_millis(500),
                 timeout: sol.timeout,
             }),
@@ -1443,8 +1421,6 @@ fn render(v: &Verified) -> serde_json::Value {
         "request_split": match v.request_split {
             pqtlsn_mpc::keyupdate::RequestSplit::Joint => "none: every request record made by the computation",
             pqtlsn_mpc::keyupdate::RequestSplit::KeyUpdate { .. } => "at a client KeyUpdate; the seats sealed the rest",
-            pqtlsn_mpc::keyupdate::RequestSplit::ProvedTail { .. } =>
-                "at a client KeyUpdate; the notary sealed the rest and proved it to the prover before it was sent (a notary also on the network path could have replaced it once)",
             pqtlsn_mpc::keyupdate::RequestSplit::ProverTail { .. } => "at a client KeyUpdate; the prover sealed a private body alone, attested only by its length",
         },
         "seats": v.seats,
@@ -1517,7 +1493,7 @@ fn check_image(config: &str, image: &str) -> Result<(), String> {
 ///   "max_sessions": 8, "memory_budget_mb": 6000,
 ///   "deadlines_s": { "hello": 20, "phase": 60, "phase_rate": 250000, "idle": 60 },
 ///   "limits": { "max_request_len": 16383, "puzzle_bits": 18, "provers": null, "split_hybrid": false,
-///               "proved_tail": false, "prover_tail": false, "hold_connection_port": null,
+///               "prover_tail": false, "hold_connection_port": null,
 ///               "prover_accounts": null, "per_prover": { "sessions": 20, "failures": 3, "window_s": 3600 } },
 ///   "chain": { "rpc": ["127.0.0.1:8899", "https://rpc.example.org"], "program": "<base58>",
 ///              "genesis": "<base58>", "poll_ms": 500, "timeout_s": 300, "min_seat_fee": 0 },
@@ -1689,7 +1665,6 @@ fn daemon(path: &str, check_image: Option<&std::path::Path>) -> Result<(), Strin
         per_prover,
         puzzle_bits: u8::try_from(num(&l, "puzzle_bits", 0)?).map_err(|_| bad("limits.puzzle_bits"))?,
         split_hybrid: l.get("split_hybrid").and_then(serde_json::Value::as_bool).unwrap_or(false),
-        proved_tail: l.get("proved_tail").and_then(serde_json::Value::as_bool).unwrap_or(false),
         prover_tail: l.get("prover_tail").and_then(serde_json::Value::as_bool).unwrap_or(false),
         // Prepared sessions: for listed prover keys, or strangers against `puzzle_bits`.
         prepared: match l.get("prepared") {
@@ -1870,14 +1845,7 @@ fn notary_signer(
     serve_signer(&listener, &signer, &uids, 64).map_err(|e| e.to_string())
 }
 
-fn notary_serve(
-    listen: &str,
-    engines: &[EngineChoice],
-    split_hybrid: bool,
-    proved_tail: bool,
-    hold_connection: bool,
-    sessions: Option<usize>,
-) -> Result<(), String> {
+fn notary_serve(listen: &str, engines: &[EngineChoice], split_hybrid: bool, hold_connection: bool, sessions: Option<usize>) -> Result<(), String> {
     use pqtlsn_mpc::remote::{serve_notary, NotaryConfig};
     let engines: Vec<Engine> =
         if engines.is_empty() { vec![Engine::Authenticated, Engine::Asymmetric] } else { engines.iter().map(|e| e.engine()).collect() };
@@ -1889,7 +1857,6 @@ fn notary_serve(
         identity: std::sync::Arc::new(pqtlsn_crypto::mldsa::SigningKey::from_seed(&seed)),
         limits: pqtlsn_mpc::remote::NotaryLimits {
             split_hybrid,
-            proved_tail,
             hold_connection: hold_connection.then_some(pqtlsn_mpc::remote::Upstream::Port(443)),
             ..Default::default()
         },
@@ -2009,8 +1976,8 @@ fn main() {
             Ok(d) => template(&url, &headers, &redact_header, d.as_deref(), redact_body, out.as_deref()),
             Err(e) => Err(format!("--data: {e}")),
         },
-        Commands::NotaryServe { listen, engine, serve_split_hybrid, serve_proved_tail, sessions, hold_connection } => {
-            notary_serve(&listen, &engine, serve_split_hybrid, serve_proved_tail, hold_connection, sessions)
+        Commands::NotaryServe { listen, engine, serve_split_hybrid, sessions, hold_connection } => {
+            notary_serve(&listen, &engine, serve_split_hybrid, hold_connection, sessions)
         }
         Commands::NotaryDaemon { config, check_image: Some(image) } => check_image(&config, &image),
         Commands::NotaryDaemon { config, check_image: None } => notary_daemon(&config),
@@ -2047,7 +2014,6 @@ fn main() {
             out,
             data,
             notary_holds_connection,
-            proved_tail,
             redact_body,
             prover_tail,
             sol,
@@ -2118,7 +2084,6 @@ fn main() {
                 &RequestOptions {
                     data,
                     notary_holds_connection,
-                    proved_tail,
                     redact_body,
                     prover_tail,
                     roots: Vec::new(),
@@ -2197,8 +2162,7 @@ fn main() {
 
 /// The end-to-end tests' TLS server, for the probe test below.
 #[cfg(test)]
-#[path = "../../pqtlsn-mpc/tests/common/mod.rs"]
-mod test_common;
+use pqtlsn_test_support as test_common;
 
 #[cfg(test)]
 mod tests {

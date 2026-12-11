@@ -8,7 +8,7 @@ mod probe {
     use pqtlsn_sbf_crypto::{chacha20, hkdf, poly1305::Poly1305, record::RecordOpen};
     use pqtlsn_sol_extract::{Extractor, Query};
     use pqtlsn_sol_program::chain::{SolKeccak, SolSha};
-    use pqtlsn_sol_wire::records::RecordStream;
+    use pqtlsn_wire::records::RecordStream;
 
     pinocchio::no_allocator!();
     pinocchio::program_entrypoint!(process, 1);

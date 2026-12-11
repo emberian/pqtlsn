@@ -14,7 +14,7 @@
 
 use crate::keccak::Keccak256;
 use pqtlsn_sol_wire::jorts::{self, Role, HEIGHT, LEAVES, MAX_GRIND, N, PK_LEN, SIG_LEN, V, W_STEPS};
-use pqtlsn_sol_wire::Keccak;
+use pqtlsn_wire::Keccak;
 use zeroize::Zeroize;
 
 /// An Everyday80 key: the secret seed and the whole public tree (`2^11 - 1` nodes of 20 bytes).

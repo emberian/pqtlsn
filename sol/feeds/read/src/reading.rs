@@ -2,7 +2,7 @@
 //! `Record`, `Attest` and `PostSigned` apply it; so may any program that takes readings.
 
 use pqtlsn_sol_wire::account::{self, request as rq, seat as st};
-use pqtlsn_sol_wire::{ct_eq, digest, Keccak};
+use pqtlsn_wire::{ct_eq, digest, Keccak};
 
 /// A topic's question: the server's name, the template's digest, which query of the request and
 /// the bytes it must be, and the oldest a reading may be.
@@ -87,8 +87,8 @@ pub fn reading<'a, H: Keccak>(
         return Err(7);
     }
     let seat_owner: [u8; 32] = crate::arr(s, st::OWNER).ok_or(7)?;
-    // R8: a joint request, fully disclosed.
-    if r[rq::REQUEST_SHAPE] != rq::SHAPE_JOINT || r[rq::DISCLOSURE] != rq::DISCLOSE_FULL {
+    // R8: a joint request.
+    if r[rq::REQUEST_SHAPE] != rq::SHAPE_JOINT {
         return Err(8);
     }
     // R9: the value and its date.
@@ -186,15 +186,14 @@ pub(crate) mod tests {
             f(&mut r);
             r
         };
-        let cases: [(u8, std::vec::Vec<u8>); 9] = [
+        let cases: [(u8, std::vec::Vec<u8>); 8] = [
             (1, mutate(&|r| r[7] = b'Z').to_vec()),
             (2, mutate(&|r| r[rq::STATE] = rq::UNANSWERED).to_vec()),
             (3, mutate(&|r| r[rq::SERVER_ID] ^= 1).to_vec()),
             (4, mutate(&|r| r[rq::TEMPLATE] ^= 1).to_vec()),
             (5, mutate(&|r| r[rq::QUERY + 3] ^= 1).to_vec()),
             (6, mutate(&|r| r[rq::SEAT] ^= 1).to_vec()),
-            (8, mutate(&|r| r[rq::REQUEST_SHAPE] = rq::SHAPE_PROVED_TAIL).to_vec()),
-            (8, mutate(&|r| r[rq::DISCLOSURE] = rq::DISCLOSE_FACT).to_vec()),
+            (8, mutate(&|r| r[rq::REQUEST_SHAPE] = rq::SHAPE_PROVER_TAIL).to_vec()),
             (9, mutate(&|r| r[rq::RESULT_DATE..rq::RESULT_DATE + 8].fill(0)).to_vec()),
         ];
         for (want, r) in cases {

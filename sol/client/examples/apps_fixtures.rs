@@ -9,7 +9,7 @@ use pqtlsn_escrow::{rule, Propose};
 use pqtlsn_sol_client::escrow::{query, EscrowIx};
 use pqtlsn_sol_client::lockfile::{self as lf, AttIx};
 use pqtlsn_sol_client::{associated_token, Ix};
-use pqtlsn_sol_extract::{TYPE_NUMBER, TYPE_STRING};
+use pqtlsn_sol_extract::{Query, Seg, TYPE_NUMBER, TYPE_STRING};
 use pqtlsn_sol_wire::account::request as rq;
 use solana_address::Address;
 use solana_instruction::Instruction;
@@ -135,8 +135,18 @@ fn main() {
     let eseats = [addr(14), addr(15), addr(16), addr(17)];
     let q_num = query("/result/unixtime", TYPE_NUMBER, "application/json", 1 << 16, false).expect("query").encode();
     let q_str = query("/a/0/b-c", TYPE_STRING, "application/json", 4096, true).expect("query").encode();
+    // Typed segments no JSON-pointer text writes (review F2): a key with a slash, a key that is
+    // digits, and both beside an index.
+    let typed = |segs: &[Seg<'_>]| hex(&Query::json(b"application/json", segs, TYPE_NUMBER, 1 << 16, false).expect("query").encode());
+    let q_typed = serde_json::json!({
+        "key_slash": typed(&[Seg::Key(b"a/b")]),
+        "nested_a_b": typed(&[Seg::Key(b"a"), Seg::Key(b"b")]),
+        "key_zero": typed(&[Seg::Key(b"0")]),
+        "index_zero": typed(&[Seg::Index(0)]),
+        "mixed": typed(&[Seg::Key(b"data"), Seg::Index(0), Seg::Key(b"0"), Seg::Key(b"x/y")]),
+    });
     let keys = [[0x11u8; 32], [0x22u8; 32]].concat();
-    let template = pqtlsn_sol_wire::digest::template_digest(&Keccak256, b"\x00\x00\x00\x01X\x00\x00\x00\x00");
+    let template = pqtlsn_wire::digest::template_digest(&Keccak256, b"\x00\x00\x00\x01X\x00\x00\x00\x00");
     let p = Propose {
         party_b: party_b.to_bytes(),
         id: 77,
@@ -155,7 +165,6 @@ fn main() {
         strike_kind: TYPE_NUMBER,
         strike: b"1796899999.5",
         query_index: 0,
-        base_program: base.to_bytes(),
         template,
         name: b"api.kraken.com",
         query: &q_num,
@@ -169,10 +178,10 @@ fn main() {
     let b_token = associated_token(&party_b, &mint);
     let th = pqtlsn_escrow::terms_hash(&Keccak256, &bet).expect("terms hash");
     let escrow = serde_json::json!({
-        "program": eix.program.to_string(), "party_a": party_a.to_string(), "party_b": party_b.to_string(), "base": base.to_string(),
+        "program": eix.program.to_string(), "party_a": party_a.to_string(), "party_b": party_b.to_string(),
         "seats": eseats.iter().map(ToString::to_string).collect::<Vec<_>>(),
         "keys": hex(&keys), "template": hex(&template), "id": "77",
-        "query_number": hex(&q_num), "query_string": hex(&q_str),
+        "query_number": hex(&q_num), "query_string": hex(&q_str), "query_typed": q_typed,
         "propose": ix_json(&propose),
         "bet_address": bet_addr.to_string(), "vault": eix.vault(&bet_addr).to_string(),
         "bet_terms": hex(&bet[pqtlsn_escrow::layout::bet::TERMS..]),
@@ -199,10 +208,8 @@ fn main() {
         claim_window: 150,
         mode: rq::MODE_POOL,
         shape: rq::SHAPE_JOINT,
-        disclosure: rq::DISCLOSE_FULL,
         prover_pay: rq::PAY_ON_ANSWER,
         check: 0,
-        fact_policy: [0; rq::FACT_POLICY_LEN],
         prover: addr(21).to_bytes(),
         spki_sha256: [0x33; 32],
         server_name: b"api.kraken.com",
@@ -212,7 +219,22 @@ fn main() {
         query: &q_num,
     };
     let req_tok = associated_token(&requester, &mint);
+    // A settled request with an open buffer, closed by its requester and by a stranger.
+    let req = bix.pdas.request(&requester, 123_456_789);
+    let mut settled = vec![0u8; rq::HEAD_LEN];
+    settled[rq::BUFFER_LEN..rq::BUFFER_LEN + 4].copy_from_slice(&5u32.to_le_bytes());
+    for (at, a) in [(rq::BUFFER, addr(25)), (rq::SUBMITTER, addr(26)), (rq::REQUESTER, requester), (rq::PAYER, addr(27))] {
+        settled[at..at + 32].copy_from_slice(a.as_ref());
+    }
+    let finish = serde_json::json!({
+        "settle": ix_json(&bix.settle_to(req, seat, addr(22), req_tok, addr(23), addr(24))),
+        "prover_token": addr(22).to_string(), "owner_token": addr(23).to_string(), "builder_token": addr(24).to_string(),
+        "buffer": addr(25).to_string(), "submitter": addr(26).to_string(), "payer": addr(27).to_string(), "stranger": addr(28).to_string(),
+        "close_by_requester": bix.close_settled(requester, req, &settled, req_tok).expect("a request").iter().map(ix_json).collect::<Vec<_>>(),
+        "close_by_stranger": bix.close_settled(addr(28), req, &settled, req_tok).expect("a request").iter().map(ix_json).collect::<Vec<_>>(),
+    });
     let pool = serde_json::json!({
+        "finish": finish,
         "program": base.to_string(), "requester": requester.to_string(), "seat": seat.to_string(), "prover": addr(21).to_string(),
         "nonce": "123456789", "url": String::from_utf8_lossy(url),
         "request": bix.pdas.request(&requester, 123_456_789).to_string(),

@@ -325,7 +325,6 @@ impl HandshakeEngine for ClearEngine {
             signed_message: Vec::new(),
             rejected_seats: Vec::new(),
             corrected_seats: Vec::new(),
-            fact: None,
         })
     }
 }

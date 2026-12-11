@@ -75,7 +75,7 @@ Length: 369 bytes.
 | 344 | 32 | `PAYER` | 32 |
 | 376 | 32 | `PAD` | 32 |
 | 408 | 32 | `BUFFER` | 32 (address) |
-| 440 | 32 | `FACT_DIGEST` | 32 |
+| 440 | 32 | *unused* | |
 | 472 | 8 | `CREATED_SLOT` | u64 |
 | 480 | 8 | `DEADLINE_SLOT` | u64 |
 | 488 | 8 | `CLAIM_SLOT` | u64 |
@@ -93,12 +93,11 @@ Length: 369 bytes.
 | 568 | 2 | `TEMPLATE_LEN` | u16 |
 | 570 | 2 | `URL_LEN` | u16 |
 | 572 | 1 | `REQUEST_SHAPE` | u8 |
-| 573 | 1 | `DISCLOSURE` | u8 |
-| 574 | 1 | `FACT_POSTED` | u8 |
+| 573 | 2 | *unused* | |
 | 575 | 1 | `RESULT_KIND` | u8 |
 | 576 | 1 | `RESULT_LEN` | u8 |
 | 577 | 1 | `RESULT_QUERY` | u8 |
-| 578 | 34 | `FACT_POLICY` | fact::FactPolicy |
+| 578 | 34 | *unused* | |
 | 612 | 128 | `RESULT_VALUE` | bytes |
 | 740 | 32 | `PROVER` | 32 (pool: the only claimant, or zero) |
 | 772 | 32 | `PAD_COMMIT` | 32 |
@@ -126,7 +125,7 @@ Length: 1040 bytes.
 | EXPIRED | 7 |
 | FAULTED | 8 |
 
-`RESULT_CODE` of an EXPIRED request: uncommitted 1, seat silent 2, fact never posted 4, a retired layout's request settled unconcluded after an upgrade 5. Of a FAULTED request: `record << 8 | kind`, kind bad tag 1, padded 2, content type 3, alert 4, after close_notify 5, no close_notify 6.
+`RESULT_CODE` of an EXPIRED request: uncommitted 1, seat silent 2, a retired layout's request settled unconcluded after an upgrade 5. Of a FAULTED request: `record << 8 | kind`, kind bad tag 1, padded 2, content type 3, alert 4, after close_notify 5, no close_notify 6.
 
 | `MODE` | value |
 |---|---:|
@@ -201,13 +200,11 @@ The first data byte is the tag. Account lists are in the doc comment of each tag
 | `SEAL` | 24 |
 | `OPEN` | 25 |
 | `CLOSE_BUFFER` | 26 |
-| `POST_FACT` | 28 |
 | `CREATE_SEAT` | 31 |
 | `ROTATE_SEAT_ROOT` | 32 |
 | `RELEASE` | 33 |
 | `EXPIRE_SEAT` | 34 |
 | `CLOSE_SEAT` | 35 |
-| `FACT_RELEASE` | 36 |
 | `CREATE_REQUEST` | 47 |
 
 ### `COMMIT` data
@@ -265,8 +262,6 @@ Length: 901 bytes.
 |---|---|
 | `OPEN` | `budget u32` |
 | `CLAIM`, `SETTLE`, `CLOSE_REQUEST`, `CLOSE_BUFFER`, `EXPIRE_SEAT`, `CLOSE_SEAT` | none |
-| `POST_FACT` | `output u8, subject_kind u8, subject_len u8, date_unix u64, subject [subject_len]` |
-| `FACT_RELEASE` | `sig (jorts::SIG_LEN)` |
 | `CREATE_SEAT`, `ROTATE_SEAT_ROOT` | in the doc comment of the tag (`ix.rs`) |
 
 ### `CREATE_REQUEST` data
@@ -283,20 +278,18 @@ Length: 901 bytes.
 | 33 | 8 | `claim_window` | u64 |
 | 41 | 1 | `mode` | u8 |
 | 42 | 1 | `shape` | u8 |
-| 43 | 1 | `disclosure` | u8 |
-| 44 | 1 | `prover_pay` | u8 |
-| 45 | 1 | `check` | u8 |
-| 46 | 34 | `fact_policy` | 34 |
-| 80 | 32 | `prover` | 32 |
-| 112 | 32 | `spki_sha256` | 32 |
-| 144 | 1 | `name_len` | u8 |
-| 145 | name_len | `name` | name_len |
-| 145 + name_len | 32 | `template` | 32 |
-| 177 + name_len | 2 | `template_len` | u16 |
-| 179 + name_len | template_len | `template bytes` | template_len |
-| 179 + name_len + template_len | 2 | `url_len` | u16 |
-| 181 + name_len + template_len | url_len | `url` | url_len |
-| 181 + name_len + template_len + url_len | rest | `queries` | rest (1 to 8 `pqtlsn_sol_extract::Query`, 196 bytes each) |
+| 43 | 1 | `prover_pay` | u8 |
+| 44 | 1 | `check` | u8 |
+| 45 | 32 | `prover` | 32 |
+| 77 | 32 | `spki_sha256` | 32 |
+| 109 | 1 | `name_len` | u8 |
+| 110 | name_len | `name` | name_len |
+| 110 + name_len | 32 | `template` | 32 |
+| 142 + name_len | 2 | `template_len` | u16 |
+| 144 + name_len | template_len | `template bytes` | template_len |
+| 144 + name_len + template_len | 2 | `url_len` | u16 |
+| 146 + name_len + template_len | url_len | `url` | url_len |
+| 146 + name_len + template_len + url_len | rest | `queries` | rest (1 to 8 `pqtlsn_sol_extract::Query`, 196 bytes each) |
 
 ## Sizes, limits and hash domains
 

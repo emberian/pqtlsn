@@ -1,7 +1,7 @@
 //! Mode B: the prover and a `(t, N)` quorum of notary seats, end to end over a socket, with the
 //! release of the server traffic secret deferred until a quorum has signed the statement.
 
-mod common;
+use pqtlsn_test_support as common;
 
 use common::server::{ServerFault, RESPONSE};
 use common::{run_against_test_server, serial, test_pki};

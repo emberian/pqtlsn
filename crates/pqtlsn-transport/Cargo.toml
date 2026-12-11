@@ -39,8 +39,9 @@ time = { version = "0.3", default-features = false }
 rustix = { version = "1.1", default-features = false, features = ["std", "net", "event"] }
 
 [dev-dependencies]
-# tests/session.rs runs a whole notarized session over each transport with pqtlsn-mpc's own test
-# server and helpers (included by path), and compares it with the TCP run.
+# tests/session.rs runs a whole notarized session over each transport against the offline test
+# server, and compares it with the TCP run.
+pqtlsn-test-support = { path = "../pqtlsn-test-support" }
 pqtlsn-tls = { path = "../pqtlsn-tls" }
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
 # transport_bench --probe: sctp-proto's congestion log (it logs through `log`).

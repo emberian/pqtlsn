@@ -19,6 +19,7 @@ attest-test-root = []
 [dependencies]
 pinocchio = { version = "0.12", default-features = false, features = ["cpi", "account-resize"] }
 pinocchio-system = { version = "0.7.1", default-features = false }
+pqtlsn-wire = { path = "../../crates/pqtlsn-wire" }
 pqtlsn-sol-wire = { path = "../../crates/pqtlsn-sol-wire" }
 pqtlsn-sbf-crypto = { path = "../../crates/pqtlsn-sbf-crypto" }
 pqtlsn-sol-extract = { path = "../../crates/pqtlsn-sol-extract" }

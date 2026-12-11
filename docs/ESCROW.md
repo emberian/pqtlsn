@@ -15,7 +15,10 @@ The program is `sol/escrow` (crate `pqtlsn-escrow`): its pure rules are `src/lib
 entrypoint `src/program.rs`. It holds no authority over the base program; it reads the base
 program's request accounts through `pqtlsn-sol-wire`. The client is `sol/client/src/escrow.rs`
 (`pqtlsn-sol escrow ...`). The DREGG mint is fixed at build (`SOL_PQTLSN_DREGG_MINT`, as for the base
-program); the base program is a term of each bet.
+program), and so is the one sol-pqtlsn deployment the escrow reads (`PQTLSN_ESCROW_BASE_PROGRAM`, base58;
+an SBF build without it fails). A bet does not name a base program: no party can propose a bet whose
+seats and requests are accounts of a program it deployed itself, which would write whatever answer it
+liked.
 
 ## A bet
 
@@ -23,10 +26,11 @@ program); the base program is a term of each bet.
 vault `["bvault", bet]` (a Token-2022 account of the pinned DREGG mint, the bet its authority). The
 bet holds every term, and nothing changes them after `Propose`:
 
-- **the question**: the base program, the server's name, its pinned keys (SHA-256 of the
-  SubjectPublicKeyInfo, one to four, or `name_only`), the request template's digest, the query's
-  bytes and which of a request's queries it is, and `max_skew_s`. Its `topic_id` is FEEDS.md §1.1's,
-  so a feeds topic of the same terms has the same identifier; no Topic account is needed or read;
+- **the question**: the server's name, its pinned keys (SHA-256 of the SubjectPublicKeyInfo, one to
+  four, or `name_only`), the request template's digest, the query's bytes and which of a request's
+  queries it is, and `max_skew_s`. Its `topic_id` is FEEDS.md §1.1's under the base program the escrow
+  was built for, so a feeds topic of the same terms has the same identifier; no Topic account is
+  needed or read;
 - **`not_before`**: a reading's server `Date` must be at least this (unix seconds);
 - **the rule and strike**: GE, GT, LE, LT (an exact decimal comparison at scale 18) or EQ (the value's
   bytes); true favours A;
@@ -38,7 +42,9 @@ bet holds every term, and nothing changes them after `Propose`:
 `Propose` checks each seat against its account: a live seat of the base program, at the seat address
 of the digest it stores. A's own seat must be owned by A, B's by B, and every neutral seat by neither.
 No seat appears twice, `1 <= q <= neutral seats <= 8`, A is not B, the strike is one the rule reads,
-and the expiry leaves a full window after the accept deadline.
+the query is one the base program's own validator takes in a request (`Query::decode`) and its result
+is of the strike's kind, and the expiry leaves a full window after the accept deadline. A bet no request
+can ever answer is refused before it takes A's stake.
 
 `Accept` (party B, who deposits `stake_b`) names the bet's `terms_hash`
 (`Keccak("pqtlsn-escrow/terms/v1" || every term)`). B's signature is therefore on every term,
@@ -52,9 +58,9 @@ when (FEEDS.md §0.1, with the bet's own terms):
 
 | Check | Refusal |
 |---|---|
-| owned by the bet's base program, its request magic, at the request address of the requester and nonce it records | `NOT_REQUEST` (10) |
+| owned by the base program the escrow was built for, its request magic, at the request address of the requester and nonce it records | `NOT_REQUEST` (10) |
 | `FULFILLED` | `NOT_FULFILLED` (11) |
-| a joint request, the response disclosed | `POLICY` (12) |
+| a joint request | `POLICY` (12) |
 | `server_id(name, the request's key)` is the request's, and the key is pinned (unless `name_only`) | `SERVER` (13) |
 | the template digest | `TEMPLATE` (14) |
 | the query bytes at the bet's query index | `QUERY` (15) |
@@ -168,7 +174,10 @@ escrow charges nothing on the stakes.
 - `cd sol && cargo test -p pqtlsn-escrow --lib`: the decimal reading, every rule, every row of the
   table, the terms hash, the window, and every evidence check against request bytes.
 - `cd sol && cargo test -p pqtlsn-sol-client --test escrow` (after `cargo-build-sbf --arch v3` in
-  `sol/program` and `sol/escrow`): LiteSVM, both programs. Every row of the table with payments; a
+  `sol/program`, and in `sol/escrow` with `PQTLSN_ESCROW_BASE_PROGRAM=BcGQUH7bqpdZuDGgUuDFgSAmKw2bjynjj4e29g34JJdz
+  --sbf-out-dir ../target/deploy/litesvm`, the id the tests load the base program at): LiteSVM, both
+  programs. Another program's copies of the real seats and its own FULFILLED request are refused
+  (`a_bet_reads_only_the_base_program_it_was_built_for`), as is a query no request can carry. Every row of the table with payments; a
   party's own seat for itself; evidence after `expiry - window`; eleven readings from one seat then an
   opposing one; an old seat of the opponent (as evidence and as a "neutral" seat); a premature value;
   a seat neither party's nor neutral; a stonewalling loser decided by the neutral seat; contradictory

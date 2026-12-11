@@ -81,7 +81,7 @@ as well should:
 
 ## What a reading is
 
-A self request (the requester proves it, MODE_SELF). It is joint, fully disclosed, and its template is exactly
+A self request (the requester proves it, MODE_SELF). It is joint, and its template is exactly
 the GET the CLI builds:
 
 ```
@@ -106,7 +106,7 @@ refuses, each with its own code:
 | 1 `ACCOUNT` | the sentry or artifact account is not what it should be |
 | 2 `NOT_REQUEST` | the account is not a request of the pinned sol-pqtlsn program at its own address (the PDA of its requester, nonce and bump) |
 | 3 `NOT_FULFILLED` | the request is not FULFILLED |
-| 4 `POLICY` | the request is not joint with full disclosure |
+| 4 `POLICY` | the request is not joint |
 | 5 `SERVER` | the name and server key are not the sentry's name under a pinned key |
 | 6 `TEMPLATE` | the template is not this (crate, version)'s |
 | 7 `QUERIES` | the queries are not these five, byte for byte |

@@ -11,21 +11,21 @@
 //! | 146 | 2 | TLS `CipherSuite` |
 //! | 148 | 1 | engine and key exchange (`pqtlsn_mpc::split_hybrid::KeyExchange::engine_byte`) |
 //! | 149 | 1 | request binding: 0 the prover held the connection, `k` seat `k` held it |
-//! | 150 | 1 | request split (`pqtlsn_mpc::keyupdate::RequestSplit::id`): 0 joint; at a client key update, 1 or 2 the seats seal the rest, 3 or 4 the notary seals it and proves it to the prover (a proved tail), 5 or 6 the prover seals a private body alone; the odd value without, the even with `update_requested` |
+//! | 150 | 1 | request split (`pqtlsn_mpc::keyupdate::RequestSplit::id`): 0 joint; at a client key update, 1 or 2 the seats seal the rest, 5 or 6 the prover seals a private body alone; the odd value without, the even with `update_requested` |
 //! | 151 | 1 | seats `N` |
 //! | 152 | 1 | threshold `t` |
 //! | 153 | 1 | [`Release`] |
 //! | 154 | 8 | `time_unix`, the proposed time each signing seat checked against its clock |
-//! | 162 | 32 | `server_id` ([`crate::digest::server_id`]) |
-//! | 194 | 32 | `transcript_id` ([`crate::digest::transcript_id`]) |
-//! | 226 | 32 | `sats_commit` ([`crate::digest::sats_commitment`]) |
+//! | 162 | 32 | `server_id` ([`pqtlsn_wire::digest::server_id`]) |
+//! | 194 | 32 | `transcript_id` ([`pqtlsn_wire::digest::transcript_id`]) |
+//! | 226 | 32 | `sats_commit` ([`pqtlsn_wire::digest::sats_commitment`]) |
 //! | 258 | 32 | `template`: the request as every seat checked it (`pqtlsn_tls::request::template_digest`) |
-//! | 290 | 32 | `req_commit`: [`crate::records::commitment`] of the request records |
+//! | 290 | 32 | `req_commit`: [`pqtlsn_wire::records::commitment`] of the request records |
 //! | 322 | 32 | `resp_commit`: the response records' commitment under [`Release::Relayed`], zero under [`Release::ChainOrdered`] |
-//! | 354 | 32 | `share_root` ([`crate::digest::share_root`]) |
+//! | 354 | 32 | `share_root` ([`pqtlsn_wire::digest::share_root`]) |
 //! | 386 | 32 | `submitter`: the Solana key allowed to post the response commitment (zero off-chain) |
-//! | 418 | 32 | `pad_commit`: under [`Release::ChainOrdered`] `Keccak-256("pqtlsn/pad" ‖ pad ‖ salt)` of the prover's pad on the released secret ([`crate::digest::pad_commitment`]), computed in the MPC; zero under [`Release::Relayed`] |
-//! | 450 | 32 | `seat_keys` ([`crate::digest::seat_keys`]): the seats' ML-DSA-87 keys, by seat index, as each signing seat holds them |
+//! | 418 | 32 | `pad_commit`: under [`Release::ChainOrdered`] `Keccak-256("pqtlsn/pad" ‖ pad ‖ salt)` of the prover's pad on the released secret ([`pqtlsn_wire::digest::pad_commitment`]), computed in the MPC; zero under [`Release::Relayed`] |
+//! | 450 | 32 | `seat_keys` ([`pqtlsn_wire::digest::seat_keys`]): the seats' ML-DSA-87 keys, by seat index, as each signing seat holds them |
 //!
 //! The statement names no slot: when a session ran is not bound beyond `time_unix` (within 300 s
 //! of the chain's clock at `Commit`). Choosing the moment, or running again, is not something this
@@ -41,21 +41,16 @@
 //! [`STATEMENT_LEN`] = 482 bytes. The seats sign the bytes with ML-DSA-87 for verifiers
 //! off-chain and their Keccak-256, [`Statement::digest`], with Jorts Everyday80 for the program.
 
-use crate::Keccak;
+use pqtlsn_wire::Keccak;
 
 /// The statement's first 16 bytes.
 pub const TAG: [u8; 16] = *b"sol-pqtlsn/C/v6\0";
 /// The most seats a statement names: every seat computes with the prover, and at most five
 /// parties compute (`pqtlsn_mpc::session::MAX_SEATS`).
 pub const MAX_SEATS: u32 = 4;
-/// The split byte of a proved tail (`RequestSplit::ProvedTail`): the notary sealed the request after
-/// a client `KeyUpdate` and proved its keystream to the prover before it was sent; with `_ASK`, the
-/// `KeyUpdate` asked the server to update too. A notary also on the network path could have
-/// replaced that part once.
-pub const SPLIT_PROVED_TAIL: u8 = 3;
-pub const SPLIT_PROVED_TAIL_ASK: u8 = 4;
 /// The split byte of a prover-held tail (`RequestSplit::ProverTail`): after the `KeyUpdate`, a
-/// private body the prover sealed alone, attested only by its length.
+/// private body the prover sealed alone, attested only by its length; with `_ASK`, the `KeyUpdate`
+/// asked the server to update too.
 pub const SPLIT_PROVER_TAIL: u8 = 5;
 pub const SPLIT_PROVER_TAIL_ASK: u8 = 6;
 /// Length of an encoded statement.
@@ -229,11 +224,11 @@ impl Statement {
     /// session it describes is one the table of combinations admits on the chain path
     /// ([`crate::combos::session`]: one seat, the authenticated or the garble-then-prove engine
     /// with the key exchange shared, the prover holding the connection, the request made by the
-    /// computation or split into a proved or a prover-held tail, the suite the program opens; the
+    /// computation or split into a prover-held tail, the suite the program opens; the
     /// reason for each rule is with the rule); the named program and cluster (`genesis` as the
     /// caller has it: on-chain, the one the seat's owner declared, the program having no other);
     /// and the prover's pad committed (opened at `Seal` before the seat releases its masked
-    /// secret; under a fact, which releases no secret, never opened). Which sessions a request's
+    /// secret). Which sessions a request's
     /// policy takes is [`crate::combos::serve`], not this.
     pub fn check_chain_profile(&self, program_id: &[u8; 32], genesis: &[u8; 32]) -> Result<(), &'static str> {
         use crate::combos;
@@ -366,13 +361,11 @@ mod tests {
         assert!(Statement { binding: 1, ..s }.check_chain_profile(&[1; 32], &[2; 32]).is_err());
         assert!(Statement { split: 1, ..s }.check_chain_profile(&[1; 32], &[2; 32]).is_err());
         assert!(Statement { split: 2, ..s }.check_chain_profile(&[1; 32], &[2; 32]).is_err());
-        assert!(Statement { split: 7, ..s }.check_chain_profile(&[1; 32], &[2; 32]).is_err());
-        // A proved tail: the asymmetric engine only. A prover-held tail: either engine.
-        let asym = Statement { engine: 2, ..s };
-        for split in [SPLIT_PROVED_TAIL, SPLIT_PROVED_TAIL_ASK] {
+        for split in [3, 4, 7] {
             assert!(Statement { split, ..s }.check_chain_profile(&[1; 32], &[2; 32]).is_err(), "split {split}");
-            assert!(Statement { split, ..asym }.check_chain_profile(&[1; 32], &[2; 32]).is_ok(), "split {split}");
         }
+        // A prover-held tail: either engine.
+        let asym = Statement { engine: 2, ..s };
         for split in [SPLIT_PROVER_TAIL, SPLIT_PROVER_TAIL_ASK] {
             assert!(Statement { split, ..s }.check_chain_profile(&[1; 32], &[2; 32]).is_ok(), "split {split}");
             assert!(Statement { split, ..asym }.check_chain_profile(&[1; 32], &[2; 32]).is_ok(), "split {split}");

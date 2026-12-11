@@ -15,6 +15,7 @@ no-entrypoint = []
 [dependencies]
 pinocchio = { version = "0.12", default-features = false, features = ["cpi"] }
 pinocchio-system = { version = "0.7.1", default-features = false }
+pqtlsn-wire = { path = "../../crates/pqtlsn-wire" }
 pqtlsn-sol-wire = { path = "../../crates/pqtlsn-sol-wire" }
 pqtlsn-sol-extract = { path = "../../crates/pqtlsn-sol-extract" }
 # The base program's Token-2022 calls and its pinned DREGG mint (`SOL_PQTLSN_DREGG_MINT` at build).

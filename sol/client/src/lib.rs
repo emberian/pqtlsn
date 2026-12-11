@@ -335,10 +335,10 @@ impl Ix {
 
     /// The submitter seals the buffer as holding `records` (the session's, concatenated): the
     /// program refuses it unless `Keccak-256(buffer)` is theirs, `R`, whatever an RPC endpoint
-    /// reported of the writes; and the pad with the salt that open the statement's pad commitment
-    /// (both zero under a fact); the request committed.
+    /// reported of the writes; and the pad with the salt that open the statement's pad commitment;
+    /// the request committed.
     pub fn seal(&self, submitter: Address, req: Address, pad: &[u8; 32], salt: &[u8; 32], records: &[u8]) -> Instruction {
-        let commitment = pqtlsn_sol_wire::records::buffer_commitment(&Keccak256, &[records]);
+        let commitment = pqtlsn_wire::records::buffer_commitment(&Keccak256, &[records]);
         let mut d = vec![0u8; ix::SEAL_LEN];
         let n = ix::seal(&mut d, pad, salt, &commitment).expect("buffer is SEAL_LEN");
         d.truncate(n);
@@ -407,23 +407,6 @@ impl Ix {
         }
         let budget = open_budget_after_release(usize::from(*d.get(request::N_QUERIES)?));
         Some([self.release(payer, req, seat, masked, sig), self.open(payer, req, Address::new_from_array(buffer), budget)])
-    }
-
-    /// The submitter's `PostFact` (`pqtlsn_sol_wire::fact::POST_FACT`): the fact it claims,
-    /// `post` = `pqtlsn_sol_wire::fact::FactBody::post_bytes` (output, subject, the response's
-    /// `Date`).
-    pub fn post_fact(&self, submitter: Address, req: Address, post: &[u8]) -> Instruction {
-        let mut d = vec![pqtlsn_sol_wire::fact::POST_FACT];
-        d.extend_from_slice(post);
-        self.ix(vec![rs(submitter), w(req)], d)
-    }
-
-    /// The seat's `FactRelease`: its Everyday80 signature over
-    /// `pqtlsn_sol_wire::fact::FactRelease::digest` with the posted fact's digest.
-    pub fn fact_release(&self, payer: Address, req: Address, seat: Address, sig: &[u8; 868]) -> Instruction {
-        let mut d = vec![pqtlsn_sol_wire::fact::FACT_RELEASE];
-        d.extend_from_slice(sig);
-        self.ix(vec![rs(payer), w(req), w(seat)], d)
     }
 
     /// The seat fee, when paid, goes to `owner_token`, a token account of the seat's owner; the
@@ -708,10 +691,8 @@ mod tests {
                 claim_window: 0,
                 mode: 0,
                 shape: 0,
-                disclosure: 0,
                 prover_pay: 0,
                 check: 0,
-                fact_policy: [0; request::FACT_POLICY_LEN],
                 prover: [0; 32],
                 spki_sha256: [0; 32],
                 server_name: b"a",

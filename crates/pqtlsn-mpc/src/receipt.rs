@@ -51,9 +51,7 @@
 //! * the request records are the only records that can exist under the client application key
 //!   (made inside the computation, or, after a key-update split, by the seats), in order; what
 //!   holds after a split is what [`Verified::request_split`] names: the seats sealed the tail
-//!   ([`RequestSplit::KeyUpdate`]); the notary sealed it and proved it to the prover before it was
-//!   sent ([`RequestSplit::ProvedTail`]: exact, unless the notary was also on the network path,
-//!   where it could replace the tail once); or the prover sealed a private body alone
+//!   ([`RequestSplit::KeyUpdate`]); or the prover sealed a private body alone
 //!   ([`RequestSplit::ProverTail`]: of the tail only its length, which the head fixes, is
 //!   attested, and the tail records are the prover's report);
 //! * of what the server received, only what [`Verified::request_binding`] says: with

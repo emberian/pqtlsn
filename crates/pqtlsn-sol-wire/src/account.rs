@@ -108,7 +108,7 @@ pub mod seat {
     /// record), set by `RegisterAttestedSeat`, which takes a seat for the first time only if it
     /// never rotated and never released ([`EPOCH`] zero, no bit of [`LEAVES`] set). From then on
     /// the seat never rotates (`RotateSeatRoot` refuses it) and releases only until that time
-    /// (`Release` and `FactRelease` refuse it afterwards, until it registers a fresh quote). So
+    /// (`Release` refuses it afterwards, until it registers a fresh quote). So
     /// every release an attested seat lands is signed by the one key its record names, while a
     /// registration of it counted: what `crate::attest::attested_answer` rests on.
     ///
@@ -164,7 +164,7 @@ pub mod seat {
     /// How the chain names an ML-DSA-87 link key: Keccak-256 of its encoding ([`LINK_KEY`], and
     /// `attest::attestation::LINK_KEY_HASH`).
     #[must_use]
-    pub fn link_key_hash<H: crate::Keccak>(h: &H, link_key: &[u8]) -> [u8; 32] {
+    pub fn link_key_hash<H: pqtlsn_wire::Keccak>(h: &H, link_key: &[u8]) -> [u8; 32] {
         h.hash(link_key)
     }
 
@@ -210,7 +210,7 @@ pub mod seat {
     /// hash)`, `created` being the [`CREATE_LEN`] bytes after the owner ([`created`]): the seed of
     /// the seat's address. `None` unless `created` is that long.
     #[must_use]
-    pub fn digest<H: crate::Keccak>(h: &H, owner: &[u8; 32], created: &[u8]) -> Option<[u8; 32]> {
+    pub fn digest<H: pqtlsn_wire::Keccak>(h: &H, owner: &[u8; 32], created: &[u8]) -> Option<[u8; 32]> {
         (created.len() == CREATE_LEN).then(|| h.hashv(&[DIGEST_DOMAIN, owner, created]))
     }
 }
@@ -232,7 +232,7 @@ pub mod request {
 
     /// Mode B: any prover may claim the request ([`PROVER`] zero), or only the one it names.
     /// The request's shape is [`SHAPE_JOINT`]: a pool prover is a stranger, and a tail would let
-    /// it (or under a proved tail the seat) choose the body of the question.
+    /// it choose the body of the question.
     pub const MODE_POOL: u8 = 0;
     /// Mode A: the requester is its own prover. The request is [`CLAIMED`] by its creator at
     /// creation, with no claim window: only the requester commits, until the deadline.
@@ -279,9 +279,6 @@ pub mod request {
     ///   the requester.
     /// * [`EXPIRED_SEAT_SILENT`]: committed, but no release by [`release_end`]: fees to the
     ///   requester, and the seat logged as silent (`pqtlsn/silent`).
-    /// * [`EXPIRED_FACT_UNPOSTED`]: under [`DISCLOSE_FACT`], committed, but the submitter posted no
-    ///   fact by [`release_end`], so the seat had nothing to sign: the same payments, nobody
-    ///   logged.
     /// * [`EXPIRED_RETIRED_LAYOUT`]: a request of a [`RETIRED`] layout that had not concluded when
     ///   the program was upgraded past its layout, settled at once (no instruction but `Settle`
     ///   and the closes serves it any more): both fees to the requester, nobody logged.
@@ -301,7 +298,7 @@ pub mod request {
     pub const EXPIRED_UNCOMMITTED: u32 = 1;
     pub const EXPIRED_SEAT_SILENT: u32 = 2;
     // 3 retired (a released request not streamed in time: anyone opens the sealed buffer).
-    pub const EXPIRED_FACT_UNPOSTED: u32 = 4;
+    // 4 retired (a fact its submitter never posted).
     pub const EXPIRED_RETIRED_LAYOUT: u32 = 5;
 
     /// The kinds of a [`FAULTED`] outcome (the low byte of [`RESULT_CODE`]; the record's index
@@ -406,7 +403,7 @@ pub mod request {
     pub const MAX_DEADLINE_SLOTS: u64 = 365 * 216_000;
     /// Longest template ([`TEMPLATE_LEN`]) a request stores.
     pub const MAX_TEMPLATE: usize = 4096;
-    /// Longest server name ([`crate::digest::server_id`]).
+    /// Longest server name ([`pqtlsn_wire::digest::server_id`]).
     pub const MAX_SERVER_NAME: usize = 255;
 
     /// The last slot the seat's release can land for a commitment at `commit_slot`; a correct
@@ -441,9 +438,9 @@ pub mod request {
     pub const SEAT: usize = 56; // 32
     /// The SHA-256 of the key the server's certificate must certify, as the requester pinned it.
     pub const SPKI_SHA256: usize = 88; // 32
-    /// [`crate::digest::server_id`] of the name and key the requester gave, computed by the program.
+    /// [`pqtlsn_wire::digest::server_id`] of the name and key the requester gave, computed by the program.
     pub const SERVER_ID: usize = 120; // 32
-    /// [`crate::digest::template_digest`] of the request template the statement must carry; the
+    /// [`pqtlsn_wire::digest::template_digest`] of the request template the statement must carry; the
     /// program computed it from [`template_bytes`] when the request stores them.
     pub const TEMPLATE: usize = 152; // 32
     /// The key that alone may commit: zero until a pool prover claims; the requester in
@@ -467,9 +464,6 @@ pub mod request {
     /// `create_with_seed(submitter, buffer_seed(request), program)`, whose head `Commit` sets to
     /// this request's address; the records follow it.
     pub const BUFFER: usize = 408; // 32
-    /// Under [`DISCLOSE_FACT`], the digest of the fact the submitter posted
-    /// (`crate::fact::FactBody::digest`), which the seat's fact release must sign.
-    pub const FACT_DIGEST: usize = 440; // 32
     pub const CREATED_SLOT: usize = 472; // u64
     /// The last slot for a commitment.
     pub const DEADLINE_SLOT: usize = 480; // u64
@@ -507,15 +501,11 @@ pub mod request {
     pub const TEMPLATE_LEN: usize = 568; // u16
     pub const URL_LEN: usize = 570; // u16
     /// The request's POLICY, fixed at creation and returned by [`super::answer`]: how the request
-    /// is sent ([`REQUEST_SHAPE`]) and what of the response is disclosed ([`DISCLOSURE`], with
-    /// [`FACT_POLICY`] for a fact), with [`MODE`], [`CHECK`] and [`PROVER_PAY`]. Which policies
+    /// is sent ([`REQUEST_SHAPE`]), with [`MODE`], [`CHECK`] and [`PROVER_PAY`]. Which policies
     /// exist, and which sessions serve each, is one table (`crate::combos`: `request` at
     /// `CreateRequest`, `serve` at the seat's hello and at `Commit`), not a rule kept here. The
     /// statement names the request account, so it is bound to this policy too.
     pub const REQUEST_SHAPE: usize = 572; // u8
-    pub const DISCLOSURE: usize = 573; // u8
-    /// Under [`DISCLOSE_FACT`]: 0 until the submitter posts its fact, then 1 + the output.
-    pub const FACT_POSTED: usize = 574; // u8
     /// Query 0's result (queries 1.. are in the rows at [`RESULTS`]): its JSON type, or 0 for a
     /// byte range, its length and its bytes; set when it matched, in [`FULFILLED`] and
     /// [`UNANSWERED`] alike.
@@ -523,16 +513,11 @@ pub mod request {
     pub const RESULT_LEN: usize = 576; // u8
     /// In [`UNANSWERED`], the first query that did not match.
     pub const RESULT_QUERY: usize = 577; // u8
-    /// Under [`DISCLOSE_FACT`], the predicate and its constant
-    /// (`crate::fact::FactPolicy::to_bytes`); zero otherwise.
-    pub const FACT_POLICY: usize = 578; // 34
     pub const RESULT_VALUE: usize = 612; // 128
     /// In [`MODE_POOL`], the only key that may claim, or zero for any; zero in [`MODE_SELF`].
     pub const PROVER: usize = 740; // 32
-    /// The statement's pad commitment (`crate::digest::pad_commitment`), set at `Commit`; `Seal`
-    /// takes the pad and salt that open it ([`PAD`]). Under [`DISCLOSE_FACT`] it is never opened:
-    /// the seat releases no secret, only its signature on the posted fact, so `Seal` takes a zero
-    /// pad and salt and the commitment stays the session's, read by nothing on-chain (review Q2).
+    /// The statement's pad commitment (`pqtlsn_wire::digest::pad_commitment`), set at `Commit`; `Seal`
+    /// takes the pad and salt that open it ([`PAD`]).
     pub const PAD_COMMIT: usize = 772; // 32
     pub const URL: usize = 804; // up to MAX_URL
     pub const MAX_URL: usize = 180;
@@ -741,22 +726,13 @@ pub mod request {
             None => None,
         }
     }
-    pub const FACT_POLICY_LEN: usize = 34;
 
     /// [`REQUEST_SHAPE`]: one request record made inside the computation (statement `split` 0).
     pub const SHAPE_JOINT: u8 = 0;
-    /// A proved tail: after a client `KeyUpdate` the notary seals the rest of the request and
-    /// proves its keystream to the prover before it is sent (`split` 3, or 4 with the server asked
-    /// to update too; `crate::statement::SPLIT_PROVED_TAIL`).
-    pub const SHAPE_PROVED_TAIL: u8 = 1;
+    // 1 retired (the proved tail).
     /// A prover-held tail: after the `KeyUpdate`, a private body the prover seals alone, attested
     /// only by its length (`split` 5 or 6; `crate::statement::SPLIT_PROVER_TAIL`).
     pub const SHAPE_PROVER_TAIL: u8 = 2;
-    /// [`DISCLOSURE`]: the response is decrypted on-chain and the queries' values extracted.
-    pub const DISCLOSE_FULL: u8 = 0;
-    /// A fact: a predicate of one field, proved to the seat; no secret is released and nothing is
-    /// decrypted (`crate::fact`).
-    pub const DISCLOSE_FACT: u8 = 1;
 
     /// The buffer's head: the request it belongs to.
     pub const BUFFER_HEAD: usize = 32;
@@ -848,12 +824,8 @@ pub struct Answer<'a> {
     pub engine: u8,
     /// Who created (and paid for) the request.
     pub requester: [u8; 32],
-    /// The request's policy ([`request::REQUEST_SHAPE`], [`request::DISCLOSURE`],
-    /// [`request::FACT_POLICY`]): under [`request::DISCLOSE_FACT`] the value is the fact's one
-    /// output byte, about the predicate in `fact_policy`.
+    /// The request's policy: how it was sent ([`request::REQUEST_SHAPE`]).
     pub shape: u8,
-    pub disclosure: u8,
-    pub fact_policy: [u8; request::FACT_POLICY_LEN],
     /// [`request::PROVER_PAY`]: whether the requester would have paid the prover for an
     /// unmatched answer ([`request::PAY_ON_ANSWER`]) or only for this, a matched one
     /// ([`request::PAY_ON_MATCH`]).
@@ -879,21 +851,18 @@ pub struct Answer<'a> {
 /// # Seam contract: program to consumer
 ///
 /// *The program guarantees* of a FULFILLED request: the value is what the request's query
-/// extracts from the response its submitter sealed and its seat's release opened (under a fact:
-/// the output of the request's predicate, released by the seat over the fact the submitter
-/// posted); and the policy fields are the ones fixed at `CreateRequest`, a policy the table of
+/// extracts from the response its submitter sealed and its seat's release opened; and the policy fields are the ones fixed at `CreateRequest`, a policy the table of
 /// combinations takes ([`crate::combos::request`]), committed by a session that serves it
 /// ([`crate::combos::serve`]).
 ///
 /// *It decides nothing for the consumer*, which checks for itself: that the account is the
 /// program's; the seat and the engine it trusts; the server and template it expects; the policy
-/// it accepts (the shape, the check, a fact's predicate and subject); how old an answer may be
+/// it accepts (the shape, the check); how old an answer may be
 /// (`slot`, `date_unix`). What each policy means for whoever relies on the answer is
 /// [`crate::combos::TRUST`].
 ///
 /// *A breach is caught by* `sol/client/tests/matrix.rs` `run`, which reads the answer of every
-/// supported policy through this function after a real session: the value and its kind (under a
-/// fact the output, the predicate, the date and the subject row), the policy read back
+/// supported policy through this function after a real session: the value and its kind, the policy read back
 /// ([`crate::combos::Request::read`]) equal to the one asked, the seat, the requester, and the
 /// engine byte of the session that ran.
 #[must_use]
@@ -912,8 +881,6 @@ pub fn answer(data: &[u8]) -> Option<Answer<'_>> {
         engine: *data.get(ENGINE)?,
         requester: arr(data, REQUESTER)?,
         shape: *data.get(REQUEST_SHAPE)?,
-        disclosure: *data.get(DISCLOSURE)?,
-        fact_policy: arr(data, FACT_POLICY)?,
         prover_pay: prover_pay(data)?,
         check: check(data)?,
         query: data.get(l.query()..)?,
@@ -1120,8 +1087,6 @@ mod tests {
             (RESULT_CODE, 560),
             (RESULTS, 564),
             (TEMPLATE_LEN, 568),
-            (DISCLOSURE, 573),
-            (FACT_POSTED, 574),
             (RESULT_KIND, 575),
             (RESULT_LEN, 576),
             (RESULT_QUERY, 577),
@@ -1180,21 +1145,10 @@ mod tests {
         let mut v10 = [0u8; 1000];
         v10[..8].copy_from_slice(b"PQSLREQA");
         assert_eq!(check(&v10), Some(0));
-        // Which checks go with which disclosure is the table's (`crate::combos::request`).
-        use crate::combos::{request, Request, Rule};
-        for (c, disclosure, verdict) in [
-            (0, DISCLOSE_FACT, Some(Ok(()))),
-            (1, DISCLOSE_FULL, Some(Ok(()))),
-            (3, DISCLOSE_FULL, Some(Ok(()))),
-            (2, DISCLOSE_FULL, None),
-            (4, DISCLOSE_FULL, None),
-            (1, DISCLOSE_FACT, Some(Err(Rule::CheckedFact))),
-        ] {
-            assert_eq!(
-                Request::of(MODE_SELF, disclosure, false, SHAPE_JOINT, c, PAY_ON_ANSWER).map(|r| request(&r)),
-                verdict,
-                "check {c} disclosure {disclosure}"
-            );
+        // Which check bytes exist is the table's (`crate::combos::request`).
+        use crate::combos::{request, Request};
+        for (c, verdict) in [(0, Some(Ok(()))), (1, Some(Ok(()))), (3, Some(Ok(()))), (2, None), (4, None)] {
+            assert_eq!(Request::of(MODE_SELF, SHAPE_JOINT, c, PAY_ON_ANSWER).map(|r| request(&r)), verdict, "check {c}");
         }
         // A new state, after every state a reader knew.
         const { assert!(FAULTED > EXPIRED) };

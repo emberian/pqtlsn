@@ -9,7 +9,7 @@ import { Rpc } from "../explorer/rpc.js";
 import { b58encode, b58decode, b64encode, hex } from "../explorer/codec.js";
 import { sha256 } from "../explorer/crypto.js";
 import { findProgramAddress, legacyMessage, transaction, rpc as rawRpc, walletStandardWallets } from "../solana.js";
-import { h } from "./ui.js";
+import { h, money, tokens } from "./ui.js";
 
 /** The services this project runs on devnet for the demos (sol/DEVNET.md, "Seats and a prover that
  *  stay up", and the keeper). They change when devnet is redeployed; the page is republished then. */
@@ -81,7 +81,7 @@ export function clusterFromQuery(q, onWait = () => {}) {
   try { d = JSON.parse(customStore()?.getItem(CUSTOM_KEY) || "null"); } catch { d = null; }
   const programs = Object.fromEntries(Object.keys(CLUSTERS.devnet.programs).map((k) => [k, d?.programs?.[k] || null]));
   const url = d?.rpc || null;
-  return Object.freeze({ name: "custom", custom: true, label: "a custom deployment entered in this tab", genesis: null, decimals: 6, programs: Object.freeze(programs),
+  return Object.freeze({ name: "custom", custom: true, label: "a custom deployment entered in this tab", genesis: null, programs: Object.freeze(programs),
     services: Object.freeze({ wallet: d?.wallet || "solana:localnet" }), url, mint: d?.mint || null, rpc: url ? new Rpc(url, { onWait }) : null, ignored, entered: !!d });
 }
 
@@ -102,7 +102,7 @@ export function customSetup(box, cluster, need, h) {
     const d = { rpc: fields.rpc.value.trim(), programs: {}, mint: fields.mint.value.trim() };
     if (!/^https?:\/\/\S+$/.test(d.rpc)) throw new Error("the endpoint: an http(s) URL");
     for (const k of need) { const v = fields[k].value.trim(); if (!isKey(v)) throw new Error(`${k}: not an address`); d.programs[k] = v; }
-    if (d.mint && !isKey(d.mint)) throw new Error("the mint: not an address");
+    if (!isKey(d.mint)) throw new Error("the mint: an address (every amount is read at its decimals)");
     for (const [n, c] of Object.entries(CLUSTERS)) for (const [k, v] of Object.entries(d.programs)) if (v && c.programs[k] === v) throw new Error(`${k} ${v} is ${n}'s own program: open the page on ${n} instead (?cluster=${n})`);
     if (!ack.checked) throw new Error("confirm that these are not the project's programs");
     customStore()?.setItem(CUSTOM_KEY, JSON.stringify(d));
@@ -185,11 +185,25 @@ export async function summarize(cluster, payer, txIxs, spend, rent) {
   return { txs, lamports, tokens: BigInt(spend.tokens || 0), words: spend.words || "", custom: cluster.custom };
 }
 
-/** The summary in words, in a dialog; resolves when the visitor confirms, rejects when they do not. */
-export function confirmSigning(summary, h, decimals = 6) {
+/** The cluster's token mint, read: a Token-2022 mint account, and its decimals (byte 44), which
+ *  every amount a page parses, shows or summarises is read at (`ui.js` `money`). The programs read
+ *  the same byte and transfer with it (`TransferChecked`), so a page that assumed six would show a
+ *  zero-decimal stake of a million tokens as one. */
+export async function loadMint(cluster) {
+  if (!cluster.mint) throw new Error("no token mint on this cluster");
+  const [m] = await freshAccounts(cluster.rpc, [cluster.mint]);
+  if (!m || m.owner !== TOKEN_2022 || m.data.length < 82 || m.data[45] !== 1) throw new Error(`${cluster.mint} is not an initialized Token-2022 mint on this endpoint`);
+  money.decimals = m.data[44];
+  return m.data[44];
+}
+
+/** The summary in words, in a dialog; resolves when the visitor confirms, rejects when they do not
+ *  (Cancel, Escape, or the dialog closed any other way). */
+export function confirmSigning(summary, h) {
   const sol = (l) => `${(Number(l) / 1e9).toFixed(6)} SOL`;
-  const tok = (n) => { const s = n.toString().padStart(decimals + 1, "0"); return `${s.slice(0, -decimals)}.${s.slice(-decimals)}`.replace(/\.?0+$/, ""); };
   return new Promise((resolve, reject) => {
+    let done = false;
+    const end = (ok) => { if (done) return; done = true; if (d.open) d.close(); d.remove(); if (ok) resolve(); else reject(new Error("you declined: nothing was signed")); };
     const d = h("dialog", { id: "sign-summary", class: summary.custom ? "custom" : "" },
       h("h3", {}, `Your wallet will be asked to sign ${summary.txs.length} transaction${summary.txs.length > 1 ? "s" : ""}`),
       summary.custom ? h("p", { class: "bad" }, "CUSTOM DEPLOYMENT: these programs were entered in this tab and are not the project's. Whatever they do with your signature is theirs to decide.") : null,
@@ -197,9 +211,12 @@ export function confirmSigning(summary, h, decimals = 6) {
       summary.txs.map((t, i) => h("div", { class: "card" }, h("b", {}, `Transaction ${i + 1}`),
         h("div", {}, "programs: ", t.programs.map((p) => h("div", {}, h("span", { class: "addr" }, p.id), ` (${p.words})`))),
         h("div", {}, "your accounts it may change: ", t.writable.map((w) => h("div", {}, h("span", { class: "addr" }, w.address), ` (${w.words})`))))),
-      h("p", {}, h("b", {}, `The most that can leave you: ${summary.tokens ? `${tok(summary.tokens)} tokens and ` : ""}${sol(summary.lamports)}`), summary.custom ? " (as far as this page can tell: a program it does not know may take more)" : " (fees, rent and transfers counted from the instructions and the programs this page knows)"),
-      h("button", { id: "sign-ok", class: "go", onclick: () => { d.close(); d.remove(); resolve(); } }, "Ask my wallet to sign"), " ",
-      h("button", { id: "sign-cancel", onclick: () => { d.close(); d.remove(); reject(new Error("you declined: nothing was signed")); } }, "Cancel"));
+      h("p", {}, h("b", {}, `The most that can leave you: ${summary.tokens ? `${tokens(summary.tokens)} and ` : ""}${sol(summary.lamports)}`), summary.custom ? " (as far as this page can tell: a program it does not know may take more)" : " (fees, rent and transfers counted from the instructions and the programs this page knows)"),
+      h("button", { id: "sign-ok", class: "go", onclick: () => end(true) }, "Ask my wallet to sign"), " ",
+      h("button", { id: "sign-cancel", onclick: () => end(false) }, "Cancel"));
+    // Escape fires `cancel` and then closes the dialog: both are a refusal, never a pending action.
+    d.addEventListener("cancel", (e) => { e.preventDefault(); end(false); });
+    d.addEventListener("close", () => end(false));
     document.body.append(d);
     d.showModal();
   });
@@ -211,8 +228,9 @@ export async function loadLayouts(manifest) {
   const out = {};
   for (const [name, path] of [["L", "../explorer/layouts.json"], ["S", "../explorer/layouts-sol.json"]]) {
     const bytes = new Uint8Array(await (await fetch(path, { cache: "no-cache" })).arrayBuffer());
-    const want = manifest.files[path.replace("../", "sol/")];
-    if (want && hex(sha256(bytes)) !== want) throw new Error(`${path}: its SHA-256 is not the manifest's: refusing to decode with it`);
+    const want = manifest.files?.[path.replace("../", "sol/")];
+    if (!want) throw new Error(`${path}: the page's manifest lists no SHA-256 for it: refusing to decode with it`);
+    if (hex(sha256(bytes)) !== want) throw new Error(`${path}: its SHA-256 is not the manifest's: refusing to decode with it`);
     out[name] = JSON.parse(new TextDecoder().decode(bytes));
   }
   return out;
@@ -274,30 +292,51 @@ const keysOf = (message) => {
   return Array.from({ length: n }, (_, k) => b58encode(message.subarray(i + 32 * k, i + 32 * k + 32)));
 };
 
+/** A send whose outcome is known or not: `outcome` is "failed" (refused in preflight or on-chain:
+ *  nothing of it took effect), "expired" (its blockhash aged out with no status: it never will
+ *  land), or "unknown" (the endpoint could not say: it may have landed). `sig` is its signature,
+ *  known from the signed bytes before it was sent; `index` its place in the group. */
+export class SendError extends Error {
+  constructor(message, { sig, index, outcome }) {
+    super(message);
+    Object.assign(this, { sig, index, outcome });
+  }
+}
+
+/** The fee payer's signature of a signed transaction, base58: the transaction's id on-chain. */
+export const signatureOf = (tx) => { const { sigAt } = splitTx(tx); return b58encode(tx.subarray(sigAt, sigAt + 64)); };
+
 /**
  * Sign and send several transactions (each a list of instructions, the wallet paying), the wallet
  * asked once for all of them. First the visitor reads what they are (summarize: every program by
  * full id, their writable accounts, the most that can leave them, `spend` being what the page's
  * program instructions take) and confirms; a program this cluster does not know is refused before
  * that. `extra[i]` are local keys that also sign transaction i (they sign the message the wallet
- * returns, so a wallet that adds an instruction is still signed for). Each is sent and confirmed in
- * order; `onSent(i, signature)` reports each. Returns the signatures.
+ * returns, so a wallet that adds an instruction is still signed for).
+ *
+ * Every signature is known from the signed bytes before anything is sent: `onSigned(sigs,
+ * lastValidBlockHeight)` gets them first, so a page can keep them and reconcile later. Each is then
+ * sent and followed in order until it is confirmed, refused, or its blockhash ages out; a lost
+ * response or a slow endpoint is not taken for a failure (it is resent and asked again until the
+ * blockhash expires), and what cannot be settled is a SendError of outcome "unknown", never
+ * "stopped". `onConfirmed(i, signature)` reports each confirmation. Returns the signatures.
  */
-export async function sendAll(cluster, signer, txIxs, { spend, extra = [], onSent = () => {}, timeoutMs = 90000 } = {}) {
+export async function sendAll(cluster, signer, txIxs, { spend, extra = [], onSigned = () => {}, onConfirmed = () => {}, pollMs = 2000 } = {}) {
   const url = cluster.url;
   if (!spend) throw new Error("a page states what its instructions take before it asks a wallet to sign (spend)");
   const summary = await summarize(cluster, signer.publicKey, txIxs, spend, (n) => rawRpc(url, "getMinimumBalanceForRentExemption", [n]));
-  await confirmSigning(summary, h, cluster.decimals || 6);
+  await confirmSigning(summary, h);
   const { value } = await rawRpc(url, "getLatestBlockhash", [{ commitment: "confirmed" }]);
   const bh = b58decode(value.blockhash);
   const unsigned = txIxs.map((ixs) => {
     const { message, signers } = legacyMessage(signer.publicKey, ixs, bh);
     return transaction(message, signers.map(() => new Uint8Array(64)));
   });
-  const signed = await signer.signTransactions(unsigned);
-  const sigs = [];
-  for (let i = 0; i < signed.length; i++) {
-    let tx = signed[i];
+  const fromWallet = await signer.signTransactions(unsigned);
+  if (!Array.isArray(fromWallet) || fromWallet.length !== unsigned.length) throw new Error(`the wallet returned ${fromWallet?.length} transactions for ${unsigned.length}: nothing was sent`);
+  const signed = [];
+  for (let i = 0; i < fromWallet.length; i++) {
+    let tx = fromWallet[i];
     if (extra[i]?.length) {
       const { n, sigAt, message } = splitTx(tx);
       const keys = keysOf(message);
@@ -308,25 +347,78 @@ export async function sendAll(cluster, signer, txIxs, { spend, extra = [], onSen
         tx.set(await k.sign(message), sigAt + 64 * at);
       }
     }
-    if (tx.length > 1232) throw new Error(`transaction ${i} is ${tx.length} bytes, over 1232`);
-    const sig = await rawRpc(url, "sendTransaction", [b64encode(tx), { encoding: "base64", preflightCommitment: "confirmed" }]);
-    await confirm(url, sig, value.lastValidBlockHeight, timeoutMs);
-    sigs.push(sig);
-    onSent(i, sig);
+    if (tx.length > 1232) throw new Error(`transaction ${i} is ${tx.length} bytes, over 1232: nothing was sent`);
+    signed.push(tx);
+  }
+  const sigs = signed.map(signatureOf);
+  onSigned(sigs, value.lastValidBlockHeight);
+  for (let i = 0; i < signed.length; i++) {
+    await land(url, signed[i], sigs[i], i, value.lastValidBlockHeight, pollMs);
+    onConfirmed(i, sigs[i]);
   }
   return sigs;
 }
 
-async function confirm(url, sig, lastValid, timeoutMs) {
-  // Polled every 2 s (not the 0.4 s of a CLI): a public endpoint limits each address.
-  for (const end = Date.now() + timeoutMs; Date.now() < end; await new Promise((r) => setTimeout(r, 2000))) {
-    const st = (await rawRpc(url, "getSignatureStatuses", [[sig]])).value[0];
-    if (st && st.err) throw new Error(`${sig} failed: ${JSON.stringify(st.err)}${refusalWords(st.err)}`);
-    if (st && (st.confirmationStatus === "confirmed" || st.confirmationStatus === "finalized")) return st;
-    const h = await rawRpc(url, "getBlockHeight", [{ commitment: "confirmed" }]);
-    if (h > lastValid) throw new Error(`${sig} expired unconfirmed (the blockhash aged out: sign again)`);
+/** Send `tx` (signature `sig`) and follow it until confirmed; a SendError otherwise. A refusal in
+ *  preflight (a simulation that failed, an unknown blockhash) is "failed": nothing landed. Any other
+ *  error of the send is a lost answer, not a failure: the status decides. */
+async function land(url, tx, sig, index, lastValid, pollMs, giveUpMs = 180000) {
+  const b64 = b64encode(tx);
+  const sendOnce = async () => {
+    try { await rawRpc(url, "sendTransaction", [b64, { encoding: "base64", preflightCommitment: "confirmed" }]); return null; } catch (e) { return e; }
+  };
+  const first = await sendOnce();
+  if (first && /simulation failed|blockhash not found/i.test(first.message)) {
+    throw new SendError(`${sig} was refused before it could land: ${first.message}${refusalWords(simulatedErr(first))}`, { sig, index, outcome: "failed" });
   }
-  throw new Error(`${sig} not confirmed in ${timeoutMs / 1000} s`);
+  // Polled every 2 s (not the 0.4 s of a CLI): a public endpoint limits each address.
+  for (let t0 = Date.now(), k = 0; ; k++) {
+    await new Promise((r) => setTimeout(r, pollMs));
+    let st, height;
+    try {
+      st = (await rawRpc(url, "getSignatureStatuses", [[sig], { searchTransactionHistory: true }])).value[0];
+      if (st && (st.confirmationStatus === "confirmed" || st.confirmationStatus === "finalized" || st.err)) {
+        if (st.err) throw new SendError(`${sig} failed: ${JSON.stringify(st.err)}${refusalWords(st.err)}`, { sig, index, outcome: "failed" });
+        return st;
+      }
+      height = await rawRpc(url, "getBlockHeight", [{ commitment: "confirmed" }]);
+    } catch (e) {
+      if (e instanceof SendError) throw e;
+      if (Date.now() - t0 > giveUpMs) throw new SendError(`${sig}: the endpoint did not say whether it landed (${e.message}). Its outcome is unknown: this page reads it from the chain when you come back`, { sig, index, outcome: "unknown" });
+      continue;
+    }
+    if (height > lastValid) {
+      // One last look: a status can trail the height that expired it.
+      const late = (await rawRpc(url, "getSignatureStatuses", [[sig], { searchTransactionHistory: true }]).catch(() => null))?.value?.[0];
+      if (late && !late.err) return late;
+      throw new SendError(`${sig} expired unconfirmed (its blockhash aged out: it never landed)`, { sig, index, outcome: "expired" });
+    }
+    if (!st && k % 5 === 4) await sendOnce();
+    if (Date.now() - t0 > giveUpMs) throw new SendError(`${sig} is not confirmed yet and its blockhash is still valid: its outcome is unknown; this page reads it from the chain when you come back`, { sig, index, outcome: "unknown" });
+  }
+}
+
+/** The program error a preflight refusal names, when it names one (`custom program error: 0x..`). */
+function simulatedErr(e) {
+  const m = /custom program error: 0x([0-9a-f]+)/i.exec(String(e?.message || ""));
+  return m ? { InstructionError: [0, { Custom: parseInt(m[1], 16) }] } : null;
+}
+
+/** Where a page's multi-step flow stands, kept in this browser (localStorage) so a refresh or a
+ *  lost answer resumes it from the chain instead of starting it again. `key` names the flow. */
+export const pending = {
+  get(key) { try { return JSON.parse(globalThis.localStorage?.getItem(`pqtlsn-pending ${key}`) || "null"); } catch { return null; } },
+  set(key, v) { try { globalThis.localStorage?.setItem(`pqtlsn-pending ${key}`, JSON.stringify(v, (_, x) => (typeof x === "bigint" ? x.toString() : x))); } catch {} },
+  drop(key) { try { globalThis.localStorage?.removeItem(`pqtlsn-pending ${key}`); } catch {} },
+};
+
+/** What the chain says of a signature: "landed", "failed", "expired" (its blockhash aged out with no
+ *  status: it never will land) or "unknown" (it still may). */
+export async function signatureFate(url, sig, lastValid) {
+  const st = (await rawRpc(url, "getSignatureStatuses", [[sig], { searchTransactionHistory: true }])).value[0];
+  if (st) return st.err ? "failed" : "landed";
+  const height = await rawRpc(url, "getBlockHeight", [{ commitment: "confirmed" }]);
+  return height > lastValid ? "expired" : "unknown";
 }
 
 /** A program's refusal code, when a page has words for it (set by each page). */

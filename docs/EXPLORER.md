@@ -51,8 +51,7 @@ after the request's account is closed:
 8. the request template the seat checked (private ranges marked), whose Keccak-256 must be the request's
    template digest.
 
-A seat's page counts its releases and its silences. A silence is a response that was sealed (`Seal`, or
-`PostFact` under a fact) and that the seat never released; a request committed but never sealed did not
+A seat's page counts its releases and its silences. A silence is a response that was sealed (`Seal`) and that the seat never released; a request committed but never sealed did not
 ask the seat for anything. The contradictions page groups answers to the same server, template and query
 and shows those that differ, with the seat behind each: open request accounts at once, and, on request,
 recent released requests opened from the ledger.

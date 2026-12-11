@@ -23,7 +23,7 @@ const fn no(code: u32) -> ProgramError {
 /// Keccak-256 (`sol_keccak256`) over at most four parts.
 struct Kec;
 
-impl pqtlsn_sol_wire::Keccak for Kec {
+impl pqtlsn_wire::Keccak for Kec {
     fn hashv(&self, parts: &[&[u8]]) -> [u8; 32] {
         #[repr(C)]
         struct Slice {
@@ -157,7 +157,7 @@ fn put_terms(c: &mut [u8], name: &[u8], cur: &mut Cursor<'_>) -> ProgramResult {
     c[S::SERVER_IDS..S::SEATS + 32 * S::MAX_SEATS].fill(0);
     for (k, spki) in keys.chunks_exact(32).enumerate() {
         let spki: &[u8; 32] = spki.try_into().map_err(|_| no(refuse::TERMS))?;
-        let sid = pqtlsn_sol_wire::digest::server_id(&Kec, name, spki).ok_or(no(refuse::TERMS))?;
+        let sid = pqtlsn_wire::digest::server_id(&Kec, name, spki).ok_or(no(refuse::TERMS))?;
         c[S::SERVER_IDS + 32 * k..S::SERVER_IDS + 32 * (k + 1)].copy_from_slice(&sid);
         c[S::SPKIS + 32 * k..S::SPKIS + 32 * (k + 1)].copy_from_slice(spki);
     }

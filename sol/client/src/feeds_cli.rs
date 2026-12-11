@@ -519,10 +519,8 @@ fn keep_one(a: &Args, c: &Ctx, t: &Topic, topic: &Address, work: &Path) -> Res<s
         claim_window: 0,
         mode: rq::MODE_SELF,
         shape: rq::SHAPE_JOINT,
-        disclosure: rq::DISCLOSE_FULL,
         prover_pay: rq::PAY_ON_ANSWER,
         check: 0,
-        fact_policy: [0; rq::FACT_POLICY_LEN],
         prover: [0; 32],
         spki_sha256: spki,
         server_name: &t.name,
@@ -643,7 +641,7 @@ fn keep(a: &Args) -> Res<()> {
 /// `Keccak("pqtlsn-feeds/k/sk" ‖ secret ‖ i)` and the public seed, the first 20 bytes of
 /// `Keccak("pqtlsn-feeds/k/pk-seed" ‖ secret ‖ i)`. About a million Keccak calls.
 fn source_jorts_key(secret: &[u8; 32], i: u8) -> pqtlsn_crypto::jorts::JortsKey {
-    use pqtlsn_sol_wire::Keccak;
+    use pqtlsn_wire::Keccak;
     let h = pqtlsn_crypto::keccak::Keccak256;
     let sk = h.hashv(&[b"pqtlsn-feeds/k/sk", secret, &[i]]);
     let pk: [u8; 20] = h.hashv(&[b"pqtlsn-feeds/k/pk-seed", secret, &[i]])[..20].try_into().expect("20");
@@ -746,7 +744,7 @@ fn post_signed(a: &Args) -> Res<()> {
         value,
     );
     let salt: [u8; 20] = {
-        use pqtlsn_sol_wire::Keccak;
+        use pqtlsn_wire::Keccak;
         pqtlsn_crypto::keccak::Keccak256.hashv(&[b"pqtlsn-feeds/k/salt", &msg, &next.to_le_bytes()])[..20].try_into().expect("20")
     };
     let sig = key.sign(leaf, &msg, &salt).ok_or("no signature under this leaf (grinding bound)")?;

@@ -18,7 +18,7 @@
 //! (cd sol/program && cargo-build-sbf --arch v3 -- --ignore-rust-version)
 //! (cd sol && cargo test -p pqtlsn-sol-client --test matrix -- --test-threads=1)
 //! # one combination by itself (any part of the name the run prints):
-//! (cd sol && PQTLSN_MATRIX_ONLY='self/full/joint/tags+close/on-answer | authenticated' cargo test -p pqtlsn-sol-client --test matrix)
+//! (cd sol && PQTLSN_MATRIX_ONLY='self/joint/tags+close/on-answer | authenticated' cargo test -p pqtlsn-sol-client --test matrix)
 //! # the slow lane (every supported combination with a fixture, and what has none, by name):
 //! (cd sol && cargo test -p pqtlsn-sol-client --test matrix -- --ignored --test-threads=1 --nocapture)
 //! # the slow lane in n processes side by side (a session takes one core): process i of n runs
@@ -30,8 +30,7 @@
 //! combination this one cannot (a browser seat, a link over a socket), and the slow lane fails on
 //! a supported combination that nothing carries.
 
-#[path = "../../../crates/pqtlsn-mpc/tests/common/mod.rs"]
-mod common;
+use pqtlsn_test_support as common;
 
 use common::server::{ServerFault, Shape as ServerShape};
 use litesvm::LiteSVM;
@@ -43,10 +42,9 @@ use pqtlsn_mpc::gtp::{NOTARY, PROVER};
 use pqtlsn_mpc::identity::{JortsSeat, SeatIdentity};
 use pqtlsn_mpc::session::{Config, Mode as SessionMode, Session};
 use pqtlsn_sol_client::{dregg_mint, token, token_2022, writes, Ix, WRITE_BYTES, WRITE_BYTES_V1};
-use pqtlsn_sol_extract::{Query, Seg, TYPE_NUMBER, TYPE_STRING};
+use pqtlsn_sol_extract::{Query, Seg, TYPE_NUMBER};
 use pqtlsn_sol_wire::account::{self, request as rq};
 use pqtlsn_sol_wire::combos::{self, Combination, Deployment, Request, Rule};
-use pqtlsn_sol_wire::fact::{FactBody, FactPolicy, FactSubject, AT_LEAST, KIND_FACT};
 use solana_account::Account;
 use solana_address::Address;
 use solana_compute_budget_interface::ComputeBudgetInstruction;
@@ -66,13 +64,10 @@ const FUNDED: u64 = 1_000_000_000_000;
 const DEADLINE_IN: u64 = 2_000;
 
 /// What the stand-in server answers: a JSON number at `/data/price` and, in the same object, whose
-/// it is at `/data/owner` (a fact's subject), in one record, then `close_notify`.
+/// it is at `/data/owner`, in one record, then `close_notify`.
 const RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nDate: Wed, 09 Dec 2026 07:00:00 GMT\r\nContent-Type: application/json\r\nContent-Length: 40\r\nConnection: close\r\n\r\n{\"data\":{\"price\":12345,\"owner\":\"alice\"}}";
 const DATE: &[u8] = b"Wed, 09 Dec 2026 07:00:00 GMT";
 const PRICE: &[u8] = b"12345";
-const OWNER: &[u8] = b"alice";
-/// The fact a fact request asks: the price is at least this.
-const AT_LEAST_PRICE: &[u8] = b"1000";
 /// The body of a request with a tail, in bytes: one tail record.
 const TAIL_BODY: usize = 600;
 
@@ -90,13 +85,11 @@ fn query(member: &'static [u8], kind: u8) -> Query {
     Query::json(b"application/json", &[Seg::Key(b"data"), Seg::Key(member)], kind, 1 << 20, true).unwrap()
 }
 
-/// What a request of a policy is: the text sent, what of it is private, the fact asked (under a
-/// fact) and the queries. One per policy the table has, refused ones included (their
+/// What a request of a policy is: the text sent, what of it is private and the queries. One per policy the table has, refused ones included (their
 /// `CreateRequest` is well-formed, so the program refuses the policy and nothing else).
 struct Fixture {
     text: Vec<u8>,
     private: Vec<std::ops::Range<usize>>,
-    fact: Option<FactPolicy>,
     queries: Vec<Query>,
 }
 
@@ -105,9 +98,8 @@ fn fixture(r: &Request) -> Fixture {
         (combos::Mode::Pool, _) => (POOL_REQUEST.to_vec(), vec![]),
         (combos::Mode::SelfProving, combos::Shape::Joint) => (REQUEST.to_vec(), vec![bearer(REQUEST)]),
         // A tail: the credential on the line after the request line (the computation's part ends
-        // with it), then a body after a client `KeyUpdate`: public and proved by the seat, or
-        // private and the prover's alone.
-        (combos::Mode::SelfProving, shape) => {
+        // with it), then a private body after a client `KeyUpdate`, the prover's alone.
+        (combos::Mode::SelfProving, combos::Shape::ProverTail) => {
             let body = common::server::large_body(TAIL_BODY);
             let mut text = format!(
                 "POST /v1/price?symbol=DREGG HTTP/1.1\r\nAuthorization: Bearer sk-live-0123456789abcdefghijklmnop\r\nHost: notary.test\r\n\
@@ -117,28 +109,18 @@ fn fixture(r: &Request) -> Fixture {
             .into_bytes();
             let head = text.len();
             text.extend_from_slice(&body);
-            let mut private = vec![bearer(&text)];
-            if shape == combos::Shape::ProverTail {
-                private.push(head..text.len());
-            }
+            let private = vec![bearer(&text), head..text.len()];
             (text, private)
         }
     };
-    let fact = FactPolicy::new(AT_LEAST, AT_LEAST_PRICE).unwrap();
-    let (fact, queries) = match r.disclosure {
-        combos::Disclosure::Full => (None, vec![query(b"price", TYPE_NUMBER)]),
-        combos::Disclosure::Fact => (Some(fact), vec![query(b"price", TYPE_NUMBER)]),
-        combos::Disclosure::FactWithSubject => (Some(fact.with_subject()), vec![query(b"price", TYPE_NUMBER), query(b"owner", TYPE_STRING)]),
-    };
-    Fixture { text, private, fact, queries }
+    Fixture { text, private, queries: vec![query(b"price", TYPE_NUMBER)] }
 }
 
 /// How much of a request the computation encrypts, as the prover's client sets it
-/// (`pqtlsn-cli`'s `notarize`): all of a joint request, through the credential's line before a
-/// proved tail, up to the private body before a prover-held one.
+/// (`pqtlsn-cli`'s `notarize`): all of a joint request, up to the private body before a
+/// prover-held tail.
 fn head_len(f: &Fixture, split: combos::Split) -> usize {
     match split.shape() {
-        Some(combos::Shape::ProvedTail) => pqtlsn_mpc::keyupdate::split_point(&pqtlsn_tls::request::redact(&f.text, &f.private), &f.private) + 1,
         Some(combos::Shape::ProverTail) => f.private.last().map_or(f.text.len(), |r| r.start) + 1,
         _ => f.text.len().max(256),
     }
@@ -301,10 +283,8 @@ impl World {
             claim_window: if pool { 300 } else { 0 },
             mode: r.mode as u8,
             shape: r.shape as u8,
-            disclosure: r.disclosure.byte(),
             prover_pay: r.prover_pay as u8,
             check: r.check as u8,
-            fact_policy: f.fact.map_or([0; rq::FACT_POLICY_LEN], |p| p.to_bytes()),
             prover: [0; 32],
             spki_sha256: spki,
             server_name: common::HOST.as_bytes(),
@@ -394,15 +374,6 @@ impl Committer for Chain {
         }
         Ok(())
     }
-
-    fn post_fact(&self, request: &[u8; 32], post: &[u8]) -> MpcResult<()> {
-        let p = self.submitter.lock().unwrap().as_ref().expect("a submitter").insecure_clone();
-        let mut w = self.w.lock().unwrap();
-        let ix = w.ix.post_fact(p.pubkey(), Address::new_from_array(*request), post);
-        let sent = w.send("post_fact", &[ix], &p, &[]);
-        drop(w);
-        sent.map_err(|e| self.fail(e))
-    }
 }
 
 impl Releaser for Chain {
@@ -412,16 +383,6 @@ impl Releaser for Chain {
         let ix = w.ix.release(w.payer.pubkey(), Address::new_from_array(*request), w.seat, masked, sig);
         let payer = w.payer.insecure_clone();
         let sent = w.send("release", &[ix], &payer, &[]);
-        drop(w);
-        sent.map_err(|e| self.fail(e))
-    }
-
-    fn fact_release(&self, request: &[u8; 32], sig: &[u8]) -> MpcResult<()> {
-        let mut w = self.w.lock().unwrap();
-        let sig: &[u8; 868] = sig.try_into().map_err(|_| MpcError::Refused("a Jorts signature is 868 bytes"))?;
-        let ix = w.ix.fact_release(w.payer.pubkey(), Address::new_from_array(*request), w.seat, sig);
-        let payer = w.payer.insecure_clone();
-        let sent = w.send("fact_release", &[ix], &payer, &[]);
         drop(w);
         sent.map_err(|e| self.fail(e))
     }
@@ -464,7 +425,7 @@ fn carried(c: &Combination) -> Option<&'static str> {
     if d.seat == combos::SeatKind::Browser {
         // The headless page harness, the seat in a tab: one run per line of its `--list`, which
         // it reads from the same table (`explorer/combos.json`; `seat/run-chain.test.mjs`): the
-        // self-proving joint rows, fully disclosed and facts; it names the pool rows it leaves.
+        // self-proving joint rows; it names the pool rows it leaves.
         return Some("seat/run-chain.mjs");
     }
     if d.transport == combos::Transport::Tcp {
@@ -567,16 +528,11 @@ fn run(c: &Combination) -> Result<Ran, String> {
 
     let mut w = chain.w.lock().unwrap();
     let d = w.data(&req);
-    // The session ends with the seat's release on-chain: of the masked secret (then anyone
-    // opens), or under a fact of the fact its submitter posted, which concludes the request with
-    // no secret on-chain and nothing to open.
-    let fact = f.fact.is_some();
-    let ended = if fact { rq::FULFILLED } else { rq::RELEASED };
-    if d[rq::STATE] != ended || d[rq::STATEMENT_DIGEST..rq::STATEMENT_DIGEST + 32] != digest {
-        return Err(format!("after the session the request is in state {} ({ended} expected) or holds another statement", d[rq::STATE]));
+    // The session ends with the seat's release of the masked secret on-chain (then anyone opens).
+    if d[rq::STATE] != rq::RELEASED || d[rq::STATEMENT_DIGEST..rq::STATEMENT_DIGEST + 32] != digest {
+        return Err(format!("after the session the request is in state {} (RELEASED expected) or holds another statement", d[rq::STATE]));
     }
-    let releases = if fact { [0, 1, 1] } else { [1, 0, 0] };
-    if [w.posted("release"), w.posted("post_fact"), w.posted("fact_release")] != releases {
+    if w.posted("release") != 1 {
         return Err(format!("the session sent {:?}", w.sent));
     }
     let _ = verified;
@@ -605,34 +561,10 @@ fn run(c: &Combination) -> Result<Ran, String> {
     {
         return Err(format!("the answer is not to the request asked: {asked:?}, engine {}", a.engine));
     }
-    let answer = match f.fact {
-        None => {
-            if a.value != PRICE || a.kind != TYPE_NUMBER {
-                return Err(format!("the answer is {:?}", String::from_utf8_lossy(a.value)));
-            }
-            a.value.to_vec()
-        }
-        // A fact: one true bit about the predicate asked, dated by the response, with its subject
-        // as the second row; the prover's receipt holds the same fact; nothing was opened.
-        Some(policy) => {
-            let date = pqtlsn_sol_extract::parse_imf_fixdate(DATE).ok_or("the fixture's date")?;
-            let who = policy.subject.then(|| FactSubject::new(TYPE_STRING, OWNER).expect("a subject"));
-            let want = FactBody::new(policy, 1, who, date).ok_or("the fixture's fact")?;
-            if (a.kind, a.value, a.disclosure, a.fact_policy, a.date_unix) != (KIND_FACT, &[1u8][..], rq::DISCLOSE_FACT, policy.to_bytes(), date) {
-                return Err(format!("the fact's answer is kind {} value {:?} dated {}", a.kind, a.value, a.date_unix));
-            }
-            if n.release.fact.as_deref() != Some(&want) {
-                return Err(format!("the receipt holds another fact: {:?}", n.release.fact));
-            }
-            if policy.subject && account::result(&d, 1).map(|row| (row.code, row.kind, row.value)) != Some((0, TYPE_STRING, OWNER)) {
-                return Err("the fact's subject is not the answer's second row".into());
-            }
-            if w.posted("open") != 0 {
-                return Err("a fact was opened on-chain".into());
-            }
-            b"true".to_vec()
-        }
-    };
+    if a.value != PRICE || a.kind != TYPE_NUMBER {
+        return Err(format!("the answer is {:?}", String::from_utf8_lossy(a.value)));
+    }
+    let answer = a.value.to_vec();
     // Settle: the seat for its release, the prover by the request's rule (FULFILLED always pays).
     let settle = w.ix.settle(req, w.seat, w.prover_token, w.requester_token, w.seat_token);
     w.send("settle", &[settle], &payer, &[])?;
@@ -671,7 +603,7 @@ fn refuse(chain: &Chain, c: &Combination, rule: Rule) -> Result<&'static str, St
             // other rule about the policy `POLICY` (26); the fixture's request is well-formed, so
             // any other error is another refusal than the table's.
             let code = match rule {
-                Rule::SelfPaysNoProver | Rule::PoolTail | Rule::PoolFact => 24,
+                Rule::SelfPaysNoProver | Rule::PoolTail => 24,
                 _ => 26,
             };
             match w.create(&r, [0x5a; 32]) {
@@ -822,10 +754,9 @@ fn apply(cfg: &mut Config, s: &combos::Session) {
 
 fn name(c: &Combination) -> String {
     let (s, d) = (&c.session, &c.deployment);
-    let r = c.request.map_or_else(
-        || "off-chain".to_string(),
-        |r| format!("{}/{}/{}/{}/{}", r.mode.name(), r.disclosure.name(), r.shape.name(), r.check.name(), r.prover_pay.name()),
-    );
+    let r = c
+        .request
+        .map_or_else(|| "off-chain".to_string(), |r| format!("{}/{}/{}/{}", r.mode.name(), r.shape.name(), r.check.name(), r.prover_pay.name()));
     format!(
         "{r} | {} {} {} {} {} {} conn={} {} {} check={} bind={} | {} {} {}",
         s.engine.name(),
@@ -850,7 +781,7 @@ fn mine() -> Vec<Combination> {
     Combination::supported().filter(|c| carried(c) == Some("matrix")).collect()
 }
 
-/// The core subset: every policy the table takes (the joint ones, the two facts, each tail with
+/// The core subset: every policy the table takes (the joint ones, each tail with
 /// and without the ask of the server where the policy's check allows it), under the asymmetric
 /// engine, the session running exactly the request's check and bound at its hello; the
 /// authenticated engine, the other groups, the other key generation and v1 transactions once
@@ -882,15 +813,11 @@ fn core() -> Vec<Combination> {
             .copied(),
     );
     // A session may run more than its request demands (`Check::covers`): an unchecked request
-    // under a session that checks tags and the close, for a disclosed response, a fact and a tail.
-    for (disclosure, shape) in [
-        (combos::Disclosure::Full, combos::Shape::Joint),
-        (combos::Disclosure::Fact, combos::Shape::Joint),
-        (combos::Disclosure::Full, combos::Shape::ProverTail),
-    ] {
+    // under a session that checks tags and the close, for a joint request and a tail.
+    for shape in [combos::Shape::Joint, combos::Shape::ProverTail] {
         out.extend(pick_any(&all, &|c| {
             let r = c.request.unwrap();
-            (r.mode, r.disclosure, r.shape, r.check) == (combos::Mode::SelfProving, disclosure, shape, combos::Check::Off)
+            (r.mode, r.shape, r.check) == (combos::Mode::SelfProving, shape, combos::Check::Off)
                 && (c.session.check, c.session.engine, c.session.keygen) == (combos::Check::TagsAndClose, Engine::Asymmetric, Keygen::Exact)
                 && c.session.bind == BindAt::Hello
                 && c.session.group == Group::X25519MlKem768
@@ -899,19 +826,18 @@ fn core() -> Vec<Combination> {
     }
     // A session bound by a message (a prepared session), where a bind could differ from a hello
     // or a stage garbled ahead could be the wrong one: each engine, unchecked and with the check
-    // the bind turns on; a prover-held tail; a fact.
-    use combos::{Check, Disclosure, Shape};
-    for (engine, disclosure, shape, check) in [
-        (Engine::Asymmetric, Disclosure::Full, Shape::Joint, Check::Off),
-        (Engine::Authenticated, Disclosure::Full, Shape::Joint, Check::Off),
-        (Engine::Asymmetric, Disclosure::Full, Shape::Joint, Check::TagsAndClose),
-        (Engine::Authenticated, Disclosure::Full, Shape::Joint, Check::TagsAndClose),
-        (Engine::Asymmetric, Disclosure::Full, Shape::ProverTail, Check::Off),
-        (Engine::Asymmetric, Disclosure::Fact, Shape::Joint, Check::Off),
+    // the bind turns on; a prover-held tail.
+    use combos::{Check, Shape};
+    for (engine, shape, check) in [
+        (Engine::Asymmetric, Shape::Joint, Check::Off),
+        (Engine::Authenticated, Shape::Joint, Check::Off),
+        (Engine::Asymmetric, Shape::Joint, Check::TagsAndClose),
+        (Engine::Authenticated, Shape::Joint, Check::TagsAndClose),
+        (Engine::Asymmetric, Shape::ProverTail, Check::Off),
     ] {
         let bound_late = pick_any(&all, &|c| {
             let r = c.request.unwrap();
-            (r.mode, r.disclosure, r.shape, r.check) == (combos::Mode::SelfProving, disclosure, shape, check)
+            (r.mode, r.shape, r.check) == (combos::Mode::SelfProving, shape, check)
                 && (c.session.bind, c.session.engine, c.session.check, c.session.keygen) == (BindAt::Message, engine, check, Keygen::Exact)
                 && c.session.group == Group::X25519MlKem768
                 && c.deployment.tx == TxFormat::Legacy
@@ -1073,7 +999,7 @@ fn the_matrix_is_the_tables() {
 }
 
 /// The fixtures are what they say (cheap; no session): the response's length is its header's and
-/// carries the date the fact is checked against; each policy's request is one the request grammar
+/// carries a date; each policy's request is one the request grammar
 /// takes, its tail (if any) where the session's split puts it.
 #[test]
 fn the_fixtures_are_well_formed() {
@@ -1085,19 +1011,15 @@ fn the_fixtures_are_well_formed() {
         let f = fixture(&r);
         let template = pqtlsn_tls::request::redact(&f.text, &f.private);
         let checked = pqtlsn_tls::request::check_request(&template, &f.private, common::HOST).unwrap_or_else(|e| panic!("{r:?}: {e}"));
-        assert_eq!(f.queries.len(), usize::from(r.disclosure.queries().0), "{r:?}");
-        assert_eq!(f.fact.is_some(), r.disclosure != combos::Disclosure::Full);
         let split = match r.shape {
             combos::Shape::Joint => continue,
-            combos::Shape::ProvedTail => pqtlsn_mpc::keyupdate::RequestSplit::ProvedTail { ask_server: false },
             combos::Shape::ProverTail => pqtlsn_mpc::keyupdate::RequestSplit::ProverTail { ask_server: false },
         };
         if r.mode == combos::Mode::Pool {
             continue;
         }
         let at = split.split(&template, &f.private, &checked.classes).unwrap_or_else(|e| panic!("{r:?}: {e}"));
-        let s = if r.shape == combos::Shape::ProvedTail { combos::Split::ProvedTail } else { combos::Split::ProverTail };
-        assert_eq!(at + 1, head_len(&f, s), "{r:?}: the computation's part");
+        assert_eq!(at + 1, head_len(&f, combos::Split::ProverTail), "{r:?}: the computation's part");
         assert!(at < f.text.len() - TAIL_BODY + 1, "{r:?}: the body is the tail");
     }
 }

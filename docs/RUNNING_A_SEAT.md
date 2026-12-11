@@ -6,10 +6,7 @@ the daemon's `chain` block and the Jorts key below are sol-pqtlsn's, and a daemo
 off-chain only and refuses chain-ordered sessions.
 
 On-chain, a seat is the one party that runs a session with a prover and, once the prover has fixed the response's
-ciphertext on-chain, releases its key share. Under a full disclosure it never sees the response, and it
-signs nothing about its content. Under a fact (`DISCLOSE_FACT`, DESIGN.md) it does see the response: the
-prover opens the committed records to it, and the seat checks the fact over every byte of them but the
-value, then signs the fact (and the subject and date, when asked), not the response. This page is for whoever operates one with `pqtlsn notary-daemon`. A seat in a browser tab is the
+ciphertext on-chain, releases its key share. It never sees the response, and it signs nothing about its content. This page is for whoever operates one with `pqtlsn notary-daemon`. A seat in a browser tab is the
 page's (see the page's own notes); the rules on keys and the journal below hold for it too.
 
 What a seat is on-chain, the release message and the fee table are in [`DESIGN.md`](DESIGN.md).
@@ -83,7 +80,7 @@ The seat refuses, at the prover's hello and before any work, every request that 
   it, or the requester of a self-proving request). Nobody else gets a session for that request;
 - naming this seat (the seat account holds this daemon's Jorts key and `chain.owner` as its owner): a seat
   serves only seat accounts its owner created;
-- a policy (request shape, disclosure, engine, queries) this daemon implements;
+- a policy (request shape, engine, queries) this daemon implements;
 - a seat fee of at least `min_seat_fee` (DREGG base units; default 0). The fee is the requester's offer,
   fixed in the request; set the minimum to what a session costs you (CPU, memory, the release's
   transaction fee) plus what you want for it;

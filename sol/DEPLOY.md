@@ -29,6 +29,9 @@ cd sol/program
 cargo-build-sbf --arch v3 -- --ignore-rust-version          # mainnet DREGG mint and builders' wallet pinned
 SOL_PQTLSN_DREGG_MINT=<devnet test mint> SOL_PQTLSN_BUILDER=<deployer pubkey> \
     cargo-build-sbf --arch v3 -- --ignore-rust-version      # devnet
+# The escrow reads one sol-pqtlsn deployment, fixed at build (an SBF build without it fails), with the
+# same mint as the base program:
+cd ../escrow && PQTLSN_ESCROW_BASE_PROGRAM=<the base program id> cargo-build-sbf --arch v3 -- --ignore-rust-version
 ```
 
 ### The builders' fee destination

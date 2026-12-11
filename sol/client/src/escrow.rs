@@ -33,7 +33,7 @@ use pqtlsn_escrow::layout::{bet as B, vault as V};
 use pqtlsn_escrow::{rule, state, Bet, Propose};
 use pqtlsn_sol_extract::{Query, Seg, TYPE_BOOL, TYPE_NUMBER, TYPE_STRING};
 use pqtlsn_sol_wire::account::{request as rq, seat as st};
-use pqtlsn_sol_wire::digest;
+use pqtlsn_wire::digest;
 use solana_address::Address;
 use solana_compute_budget_interface::ComputeBudgetInstruction;
 use solana_instruction::{AccountMeta, Instruction};
@@ -197,7 +197,7 @@ pub fn describe(bet_addr: &Address, d: &[u8]) -> String {
         k.u64(B::NOT_BEFORE),
         u32::from_le_bytes(d[B::MAX_SKEW_S..B::MAX_SKEW_S + 4].try_into().unwrap())
     ));
-    line(format!("  base program {}  topic-id {}", a(B::BASE_PROGRAM), hex(&k.key(B::TOPIC_ID))));
+    line(format!("  topic-id {} (under the base program the escrow's build reads)", hex(&k.key(B::TOPIC_ID))));
     line(format!("  seat 0 (A's own) {}", a(B::SEAT_A)));
     line(format!("  seat 1 (B's own) {}", a(B::SEAT_B)));
     for j in 0..k.n_neutral() {
@@ -335,7 +335,8 @@ fn propose(a: &Args) -> Res<()> {
     let mut seats = vec![a.addr("seat-a")?, a.addr("seat-b")?];
     seats.extend(&neutral);
     // Each seat as the base program holds it: a party's own seat must be that party's, and a
-    // neutral one neither's (the program refuses otherwise; this says which).
+    // neutral one neither's (the program refuses otherwise; this says which). `--program` is the
+    // sol-pqtlsn deployment the escrow's build reads; a seat of any other is refused on-chain.
     let base = a.addr("program")?;
     for (j, s) in seats.iter().enumerate() {
         let (owner, d) = c.rpc.account(s)?.ok_or(format!("seat {s}: no such account"))?;
@@ -403,14 +404,13 @@ fn propose(a: &Args) -> Res<()> {
         strike_kind: ty(a)?,
         strike: a.get("strike")?.as_bytes(),
         query_index: 0,
-        base_program: base.to_bytes(),
         template,
         name: a.get("name")?.as_bytes(),
         query: &q,
     };
     if !p.valid(&me.to_bytes()) {
         return Err(
-            "the terms are refused: two parties, 1 <= q <= neutral seats <= 8, a key or --name-only, a strike the rule reads, a window".into()
+            "the terms are refused: two parties, 1 <= q <= neutral seats <= 8, a key or --name-only, a strike the rule reads, a query whose --type is the strike's, a window".into()
         );
     }
     let a_token = a.token_or_ata("token", &me)?;
@@ -449,8 +449,7 @@ fn request(a: &Args) -> Res<()> {
     if k.seat_index(&seat.to_bytes()).is_none() {
         return Err(format!("{seat} is none of the bet's seats"));
     }
-    let base = Address::new_from_array(k.key(B::BASE_PROGRAM));
-    let ix = Ix::new(base);
+    let ix = Ix::new(a.addr("program")?);
     let (slot, _) = c.rpc.clock()?;
     let me = c.me.pubkey();
     let nonce = a.num("nonce", slot)?;
@@ -462,10 +461,8 @@ fn request(a: &Args) -> Res<()> {
         claim_window: 0,
         mode: rq::MODE_SELF,
         shape: rq::SHAPE_JOINT,
-        disclosure: rq::DISCLOSE_FULL,
         prover_pay: rq::PAY_ON_ANSWER,
         check: 0,
-        fact_policy: [0; rq::FACT_POLICY_LEN],
         prover: [0; 32],
         spki_sha256: k.key(B::KEYS),
         server_name: k.name(),

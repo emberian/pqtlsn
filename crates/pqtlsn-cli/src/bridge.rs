@@ -21,7 +21,10 @@
 //! only to public addresses), the headers it sends (the bridge adds no credential of its own), the
 //! seat account and how to reach it (a TCP address that resolves only to public addresses, or
 //! WebRTC Direct), the JSON pointer and type,
-//! the seat fee up to the cap, the deadline. One job runs at a time, as a child `pqtlsn prove`.
+//! the seat fee up to the cap, the deadline, and whether the request stays open once answered
+//! (`no_settle`: a consumer such as the escrow page must read the answer before it is closed). One
+//! job runs at a time, as a child `pqtlsn prove`; `POST /v1/jobs/<n>/finish` then settles and closes
+//! the request job `n` left open, with this bridge's keypair (its requester), through `pqtlsn-sol`.
 //!
 //! **A hostile web page, without the token,** can find that something listens on the port (any page
 //! can time a fetch to localhost) and nothing else: every request without the token is refused
@@ -107,6 +110,10 @@ const LOG_LINES: usize = 400;
 
 #[derive(Default)]
 struct Job {
+    /// A `pqtlsn prove` (it may create a request: counted against `--max-requests`), not a finish.
+    proves: bool,
+    /// For a prove job: a finish of its request was started.
+    finishing: bool,
     running: bool,
     exit: Option<i32>,
     log: VecDeque<String>,
@@ -230,7 +237,7 @@ impl Bridge {
     ///
     /// *The bridge guarantees:* a job is one `pqtlsn prove` with the arguments built here and
     /// nothing else of the page's. The page chooses no policy and no engine: every job asks
-    /// `prove`'s default (`prove::DEFAULT_POLICY`: self-proving, joint, the response disclosed,
+    /// `prove`'s default (`prove::DEFAULT_POLICY`: self-proving, joint,
     /// unchecked) under its default engine, a combination the table has over either seat the
     /// page can name (a daemon by TCP, a browser tab by WebRTC Direct). What the page can make
     /// this machine spend, reach or publish is the module's text above.
@@ -289,6 +296,11 @@ impl Bridge {
                 }
             }
         }
+        // The request stays open once answered: whoever consumes the answer reads it first, then
+        // asks this bridge to finish it (`finish_steps`).
+        if body.get("no_settle") == Some(&serde_json::Value::Bool(true)) {
+            v.push("--no-settle".into());
+        }
         if let Some(t) = str_field(body, "seat_token") {
             v.extend(["--seat-token".into(), t.into()]);
         }
@@ -307,12 +319,84 @@ impl Bridge {
         Ok(v)
     }
 
+    /// The `pqtlsn-sol` commands that finish a request this bridge's keypair created and answered
+    /// and left open (`no_settle`): as its requester, settle it and close its buffer and itself in
+    /// one transaction; if it was settled meanwhile (the seat settles what it released), close the
+    /// buffer and the request.
+    fn finish_steps(&self, request: &str) -> Vec<Vec<String>> {
+        let a = &self.args;
+        let first = a.rpc.split(',').map(str::trim).find(|e| !e.is_empty()).unwrap_or_default();
+        let common = |cmd: &str| -> Vec<String> {
+            let mut v = vec![cmd.into(), "--rpc".into(), crate::prove::rpc_url(first), "--program".into(), a.program.clone()];
+            v.extend(["--keypair".into(), a.keypair.to_string_lossy().into_owned(), "--request".into(), request.into()]);
+            if a.mainnet_public_and_upgradeable {
+                v.push(format!("--{}", pqtlsn_sol_wire::cluster::MAINNET_ACK_FLAG));
+            }
+            v
+        };
+        let mut settle = common("settle");
+        settle.extend(["--close".into(), "--prover-token".into(), a.token.clone(), "--requester-token".into(), a.token.clone()]);
+        let mut close = common("close-request");
+        close.extend(["--token".into(), a.token.clone()]);
+        vec![settle, common("close-buffer"), close]
+    }
+
+    /// The `pqtlsn-sol` beside this executable, or `--sol-client`, or on the PATH (as `pqtlsn prove`
+    /// finds it).
+    fn sol_client(&self) -> PathBuf {
+        if let Some(p) = &self.args.sol_client {
+            return p.clone();
+        }
+        let name = if cfg!(windows) { "pqtlsn-sol.exe" } else { "pqtlsn-sol" };
+        match std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join(name))) {
+            Some(p) if p.is_file() => p,
+            _ => PathBuf::from(name),
+        }
+    }
+
+    /// Finish the request prove job `of` answered and left open: a job of its own.
+    fn finish_job(self: &Arc<Self>, of: usize) -> Result<usize, String> {
+        let mut jobs = self.jobs.lock().unwrap_or_else(PoisonError::into_inner);
+        if jobs.iter().any(|j| j.lock().unwrap_or_else(PoisonError::into_inner).running) {
+            return Err("a job is running; one at a time".into());
+        }
+        let request = {
+            let mut j = jobs.get(of).ok_or("no such job")?.lock().unwrap_or_else(PoisonError::into_inner);
+            let open = j.proves && !j.finishing && j.exit == Some(0) && j.result.as_ref().and_then(|r| r.get("settled")) == Some(&false.into());
+            let request = j.result.as_ref().and_then(|r| str_field(r, "request")).map(str::to_string);
+            let request = request.filter(|_| open).ok_or("that job left no request open to finish")?;
+            j.finishing = true;
+            request
+        };
+        let id = jobs.len();
+        let job = Arc::new(Mutex::new(Job { running: true, work: self.args.work.join(format!("job-{id}")), ..Job::default() }));
+        jobs.push(job.clone());
+        let (exe, steps) = (self.sol_client(), self.finish_steps(&request));
+        std::thread::spawn(move || {
+            let run = |argv: &[String], job: &Mutex<Job>| {
+                let out = std::process::Command::new(&exe).args(argv).stdin(std::process::Stdio::null()).output();
+                let mut j = job.lock().unwrap_or_else(PoisonError::into_inner);
+                let ok = out.as_ref().is_ok_and(|o| o.status.success());
+                let text = out.map_or_else(|e| e.to_string(), |o| String::from_utf8_lossy(&[o.stdout, o.stderr].concat()).into_owned());
+                j.log.push_back(format!("pqtlsn-sol {}: {}", argv[0], if ok { "ok" } else { "failed" }));
+                j.log.extend(text.lines().map(str::to_string).take(LOG_LINES / 4));
+                ok
+            };
+            let ok = run(&steps[0], &job) || (run(&steps[1], &job) && run(&steps[2], &job));
+            let mut j = job.lock().unwrap_or_else(PoisonError::into_inner);
+            j.running = false;
+            j.exit = Some(if ok { 0 } else { 1 });
+            j.result = Some(serde_json::json!({ "request": request, "closed": ok }));
+        });
+        Ok(id)
+    }
+
     fn start_job(self: &Arc<Self>, body: &serde_json::Value) -> Result<usize, String> {
         let mut jobs = self.jobs.lock().unwrap_or_else(PoisonError::into_inner);
         if jobs.iter().any(|j| j.lock().unwrap_or_else(PoisonError::into_inner).running) {
             return Err("a job is running; one at a time".into());
         }
-        if jobs.len() >= self.args.max_requests {
+        if jobs.iter().filter(|j| j.lock().unwrap_or_else(PoisonError::into_inner).proves).count() >= self.args.max_requests {
             return Err(format!("this bridge has run its {} jobs; restart it to allow more", self.args.max_requests));
         }
         let id = jobs.len();
@@ -327,7 +411,7 @@ impl Bridge {
             .stderr(std::process::Stdio::piped())
             .spawn()
             .map_err(|e| format!("starting pqtlsn prove: {e}"))?;
-        let job = Arc::new(Mutex::new(Job { running: true, work, ..Job::default() }));
+        let job = Arc::new(Mutex::new(Job { proves: true, running: true, work, ..Job::default() }));
         jobs.push(job.clone());
         let (stdout, stderr) = (child.stdout.take().expect("piped"), child.stderr.take().expect("piped"));
         let j2 = job.clone();
@@ -412,6 +496,16 @@ impl Bridge {
             ),
             ("POST", "/v1/prove") => {
                 match serde_json::from_slice::<serde_json::Value>(&body).map_err(|e| e.to_string()).and_then(|b| self.start_job(&b)) {
+                    Ok(id) => (200, serde_json::json!({ "job": id })),
+                    Err(e) => (409, serde_json::json!({ "error": e })),
+                }
+            }
+            ("POST", p) if p.starts_with("/v1/jobs/") && p.ends_with("/finish") => {
+                match p["/v1/jobs/".len()..p.len() - "/finish".len()]
+                    .parse()
+                    .map_err(|_| "no such job".to_string())
+                    .and_then(|of| self.finish_job(of))
+                {
                     Ok(id) => (200, serde_json::json!({ "job": id })),
                     Err(e) => (409, serde_json::json!({ "error": e })),
                 }
@@ -589,9 +683,9 @@ mod tests {
         use pqtlsn_sol_wire::combos::{self, Engine, SeatKind};
         let (b, _) = bridge_for_test();
         let job = serde_json::json!({ "url": "https://1.1.1.1/", "seat": "S", "pointer": "/a", "seat_tcp": "1.2.3.4:5", "response_is_public": true,
-            "seat_fee": 300, "fact": "at-least:1", "check": "tags", "engine": "resumption", "subject_pointer": "/b", "data": "x", "proved_tail": true });
+            "seat_fee": 300, "check": "tags", "engine": "resumption", "data": "x", "prover_tail": true });
         let argv = b.prove_args(&job, std::path::Path::new("w")).unwrap();
-        for flag in ["--fact", "--subject-pointer", "--subject-type", "--check", "--engine", "--data", "--hold-fact"] {
+        for flag in ["--check", "--engine", "--data"] {
             assert!(!argv.iter().any(|a| a == flag), "{flag} reaches prove from the page");
         }
         let policy = crate::prove::DEFAULT_POLICY;
@@ -638,5 +732,50 @@ mod tests {
         }
         let argv = b.prove_args(&job("1.2.3.4:5"), w).unwrap();
         assert!(argv.iter().any(|a| a == "--public-server") && argv.iter().any(|a| a == "--public-seat"), "{argv:?}");
+    }
+
+    /// Review F9: a job may leave its request open once answered (the escrow page submits it to a
+    /// bet first), and only a job that did so can be finished, once, with the bridge's keypair as
+    /// requester: settle and close at once, or close what a settlement by the seat left.
+    #[test]
+    fn a_job_left_open_is_finished_once_by_its_requester() {
+        let (b, _) = bridge_for_test();
+        let w = std::path::Path::new("w");
+        let mut job = serde_json::json!({ "url": "https://1.1.1.1/", "seat": "S", "pointer": "/a", "seat_tcp": "1.2.3.4:5", "response_is_public": true, "seat_fee": 0 });
+        assert!(!b.prove_args(&job, w).unwrap().iter().any(|a| a == "--no-settle"), "a job settles and closes by default");
+        job["no_settle"] = true.into();
+        assert!(b.prove_args(&job, w).unwrap().iter().any(|a| a == "--no-settle"));
+        let steps = b.finish_steps("R");
+        assert_eq!(steps.iter().map(|s| s[0].as_str()).collect::<Vec<_>>(), ["settle", "close-buffer", "close-request"]);
+        for s in &steps {
+            let at = |f: &str| s.iter().position(|a| a == f).map(|i| s[i + 1].as_str());
+            assert_eq!(
+                (at("--request"), at("--program"), at("--rpc")),
+                (Some("R"), Some("11111111111111111111111111111111"), Some("http://127.0.0.1:1"))
+            );
+        }
+        assert!(steps[0].iter().any(|a| a == "--close"), "the requester settles and closes in one transaction");
+        let done = |settled: bool| Job {
+            proves: true,
+            exit: Some(0),
+            result: Some(serde_json::json!({ "request": "R", "settled": settled })),
+            ..Job::default()
+        };
+        b.jobs.lock().unwrap().extend([Arc::new(Mutex::new(done(true))), Arc::new(Mutex::new(done(false)))]);
+        assert!(b.finish_job(0).unwrap_err().contains("no request open"), "settled by prove already");
+        assert!(b.finish_job(7).is_err());
+        let f = b.finish_job(1).unwrap();
+        let mut state = serde_json::Value::Null;
+        for _ in 0..200 {
+            state = b.job_json(f).unwrap();
+            if state["state"] != "running" {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(state["result"]["request"], "R", "{state}");
+        assert!(state["log"].as_array().unwrap().iter().any(|l| l.as_str().unwrap().starts_with("pqtlsn-sol settle")), "{state}");
+        assert!(b.finish_job(1).is_err(), "a request is finished once");
+        assert!(b.jobs.lock().unwrap().iter().filter(|j| j.lock().unwrap().proves).count() == 2, "a finish is not a request");
     }
 }

@@ -368,7 +368,6 @@ fn escrow_tables() -> Vec<(String, String)> {
                     ("STRIKE_LEN", B::STRIKE_LEN, 1, "u8"),
                     ("QUERY_INDEX", B::QUERY_INDEX, 1, "u8"),
                     ("NAME_LEN", B::NAME_LEN, 1, "u8"),
-                    ("BASE_PROGRAM", B::BASE_PROGRAM, 32, "32 (address)"),
                     ("TOPIC_ID", B::TOPIC_ID, 32, "32"),
                     ("TEMPLATE", B::TEMPLATE, 32, "32"),
                     ("SEAT_A", B::SEAT_A, 32, "32 (address)"),

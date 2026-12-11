@@ -101,7 +101,7 @@ test("the escrow's Propose, its terms hash and its other instructions are the Ru
   const keys = [unhex(X.keys.slice(0, 64)), unhex(X.keys.slice(64))];
   const p = { partyB: X.party_b, id: 77n, stakeA: 40_000_000n, stakeB: 60_000_000n, notBefore: 1_796_900_000, acceptDeadlineSlot: 1000n, windowSlots: 25n, expirySlot: 5000n,
     maxSkewS: 600, rule: es.RULES.ge, q: 1, nNeutral: 2, nameOnly: false, keys, strikeKind: es.TYPES.number, strike: "1796899999.5", queryIndex: 0,
-    baseProgram: X.base, template: unhex(X.template), name: "api.kraken.com", query: unhex(X.query_number) };
+    template: unhex(X.template), name: "api.kraken.com", query: unhex(X.query_number) };
   const aToken = await pda([b58decode(X.party_a), b58decode("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"), b58decode(F.mint)], "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL");
   const bToken = await pda([b58decode(X.party_b), b58decode("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"), b58decode(F.mint)], "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL");
   assert.deepEqual(asJson(await eix.propose(X.party_a, aToken[0], X.seats, p)), X.propose);
@@ -116,7 +116,10 @@ test("the escrow's Propose, its terms hash and its other instructions are the Ru
   assert.equal(hex(b.termsHashComputed), X.terms_hash);
   assert.equal(hex(b.topicId), X.topic_id);
   assert.deepEqual([b.partyA, b.partyB, b.strike, b.name, b.seatA, b.seatB, b.neutral], [X.party_a, X.party_b, "1796899999.5", "api.kraken.com", ...X.seats.slice(0, 2), X.seats.slice(2)]);
-  assert.deepEqual(es.readQuery(L, b.query), { pointer: "/result/unixtime", type: "number", contentType: "application/json", maxBody: 65536, requireDate: false });
+  const rq = es.readQuery(L, b.query);
+  assert.deepEqual(rq.segs.map(es.segWords), ['key "result"', 'key "unixtime"']);
+  assert.deepEqual([rq.type, rq.contentType, rq.maxBody, rq.requireDate], ["number", "application/json", 65536, false]);
+  assert.equal(es.acceptRefusal(L, b), null, "the page's own proposal is one its provers can answer");
   const th = unhex(X.terms_hash);
   assert.deepEqual(asJson(await eix.accept(X.party_b, bet, bToken[0], th)), X.accept);
   assert.deepEqual(asJson(eix.submit(X.party_b, bet, b58decode(F.escrow.submit.keys[2][0]))), X.submit);
@@ -138,4 +141,57 @@ test("a pool request asking a bet's question, and a placeholder seat, are the Ru
   const seat = await es.createSeatIx({ L, pda, program: X.program }, b58decode(X.requester), unhex(X.genesis), unhex(X.pk), BigInt(X.expiry), new Uint8Array(32).fill(0x66));
   assert.deepEqual(asJson(seat.ix), X.create_seat);
   assert.equal(b58encode(seat.seat), X.seat_address);
+});
+
+// Review F2 and F10: the query a bet signs is typed (a key and an index are different segments)
+// and has terms beyond its path. What the page shows and what it proves must be those bytes.
+test("a key holding '/' or digits is shown as one key, and the page's provers refuse what no pointer asks", async () => {
+  const T = F.escrow.query_typed;
+  const segs = (k) => es.readQuery(L, unhex(T[k])).segs.map(es.segWords);
+  assert.deepEqual(segs("key_slash"), ['key "a/b"']);
+  assert.deepEqual(segs("nested_a_b"), ['key "a"', 'key "b"']);
+  assert.deepEqual(segs("key_zero"), ['key "0"']);
+  assert.deepEqual(segs("index_zero"), ["index 0"]);
+  assert.deepEqual(segs("mixed"), ['key "data"', "index 0", 'key "0"', 'key "x/y"']);
+  // The bridge sends a pointer and a type: only the queries that text gives back exactly.
+  assert.deepEqual(es.nativeQuery(L, unhex(T.nested_a_b)), { pointer: "/a/b", type: "number" });
+  assert.deepEqual(es.nativeQuery(L, unhex(T.index_zero)), { pointer: "/0", type: "number" });
+  for (const k of ["key_slash", "key_zero", "mixed"]) assert.equal(es.nativeQuery(L, unhex(T[k])), null, k);
+  assert.equal(es.nativeQuery(L, unhex(F.escrow.query_string)), null, "a 4096-byte limit and a Date required: not the bridge's defaults");
+  // A bet asking each of those: Accept is refused, with the reason.
+  const bet = (query, queryIndex = 0) => {
+    const d = new Uint8Array(S.escrow.bet.len);
+    d.set(utf8(S.escrow.bet.magic), 0);
+    d.set(unhex(F.escrow.bet_terms), S.escrow.consts.TERMS);
+    const f = (n) => S.escrow.bet.fields.find((x) => x.name === n).at;
+    d.set(query, f("QUERY"));
+    d[f("QUERY_INDEX")] = queryIndex;
+    return es.decodeBet(d, S);
+  };
+  assert.equal(es.acceptRefusal(L, bet(unhex(T.nested_a_b))), null);
+  assert.match(es.acceptRefusal(L, bet(unhex(T.key_slash))), /a key holding '\/' or only digits/);
+  assert.match(es.acceptRefusal(L, bet(unhex(T.key_zero))), /a key holding '\/' or only digits/);
+  assert.match(es.acceptRefusal(L, bet(unhex(F.escrow.query_string))), /a body limit of 4096 bytes; a server Date required/);
+  assert.match(es.acceptRefusal(L, bet(unhex(T.nested_a_b), 1)), /query 1 of a request/);
+  // The page never proposes what the base program would refuse.
+  for (const k of ['a"b', "a\\b", "a\u0001b"]) assert.throws(() => es.encodeQuery(L, { pointer: `/${k}` }), /quote, a backslash or a control/, k);
+  assert.throws(() => es.encodeQuery(L, { pointer: "/a", contentType: "application/json; charset=utf-8" }), /content type/);
+});
+
+test("integers are encoded at their width or refused, never truncated", () => {
+  assert.deepEqual([...es.le(258, 2)], [2, 1]);
+  assert.deepEqual([...es.le((1n << 64n) - 1n, 8)], Array(8).fill(255));
+  for (const bad of [-1, 1n << 64n, 1.5, "x"]) assert.throws(() => es.le(bad, 8), undefined, String(bad));
+  assert.throws(() => es.le(65536, 2));
+});
+
+test("the escrow page's Settle and close of a request are the Rust client's", async () => {
+  const X = F.pool, Y = X.finish;
+  const ctx = { L, pda, program: X.program, mint: b58decode(F.mint) };
+  const req = b58decode(X.request);
+  const reqTok = (await pda([b58decode(X.requester), b58decode("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"), b58decode(F.mint)], "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"))[0];
+  assert.deepEqual(asJson(await es.settleIx(ctx, req, b58decode(X.seat), b58decode(Y.prover_token), reqTok, b58decode(Y.owner_token), b58decode(Y.builder_token))), Y.settle);
+  const head = { BUFFER_LEN: 5, BUFFER: b58decode(Y.buffer), SUBMITTER: b58decode(Y.submitter), REQUESTER: b58decode(X.requester), PAYER: b58decode(Y.payer) };
+  assert.deepEqual((await es.closeSettledIxs(ctx, b58decode(X.requester), req, head, reqTok)).map(asJson), Y.close_by_requester);
+  assert.deepEqual((await es.closeSettledIxs(ctx, b58decode(Y.stranger), req, head, reqTok)).map(asJson), Y.close_by_stranger);
 });

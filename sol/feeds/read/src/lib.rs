@@ -6,7 +6,7 @@
 //!
 //! The feeds program runs the same code on-chain, so a reader and the program cannot disagree on
 //! an offset or a check. Hashes and program addresses are supplied by the caller
-//! ([`pqtlsn_sol_wire::Keccak`], [`Pda`]): the syscalls on-chain, software off-chain.
+//! ([`pqtlsn_wire::Keccak`], [`Pda`]): the syscalls on-chain, software off-chain.
 
 #![no_std]
 
@@ -93,7 +93,7 @@ pub fn hex32(v: &[u8]) -> Option<[u8; 32]> {
 #[cfg(test)]
 pub(crate) mod test_support {
     pub struct H;
-    impl pqtlsn_sol_wire::Keccak for H {
+    impl pqtlsn_wire::Keccak for H {
         fn hashv(&self, parts: &[&[u8]]) -> [u8; 32] {
             pqtlsn_crypto::keccak::keccak256_parts(parts)
         }

@@ -26,7 +26,7 @@ receipts are checked by anyone with `pqtlsn verify` and the seats' keys. sol-pqt
 that ask an HTTPS API a question and decrypt the answer on-chain, is built on the notary and shares this
 repository for convenience. It has its own section below and its own documents (`docs/`, `sol/`). Its
 session-side code sits in four modules of `pqtlsn-mpc`: `chain` (an optional release order,
-`ReleaseOrder::ChainOrdered`, in which the seat reads a commitment on a cluster before it releases), `fact`,
+`ReleaseOrder::ChainOrdered`, in which the seat reads a commitment on a cluster before it releases),
 `sol` and `soltx`, with the seat's on-chain Jorts key held beside its ML-DSA identity (`identity`). A session
 that uses none of them reads and writes no chain.
 
@@ -87,9 +87,7 @@ with a joint ChaCha20 request), and only that every test passed if it keeps its 
 against it: up to about `log2` of its work in bits per stage, with a receipt. That is at most about 40 to 48
 bits of a 128-bit AES request key, about 48 of the 256 bits of the resumption secret `Sb(hs)`, fewer of the
 ChaCha20 key and of the notary's ML-KEM share, nothing of the handshake secret, and nothing that carries over
-to another session; proved-tail sessions also leaked up to about 56 bits of intermediate values behind
-`CATS_1` per session through the notary's reverse proof (`pqtlsn_mpc::gtp`'s module documentation has the
-details). The equality test costs one round trip and 64 bytes per test.
+to another session. The equality test costs one round trip and 64 bytes per test.
 
 ### Key exchange: shared, or split (`--split-hybrid`)
 
@@ -164,28 +162,12 @@ What it needs and what it gives:
   against the prover as against a verifier: a quorum runs the split only if its configuration names that seat
   (`Config::wire_seat`), and the receipt carries the name, so a verifier can refuse to trust one seat for the
   request. A prover that runs the split trusts that seat with its credential for that request.
-- **Proved tail** (`RequestSplit::ProvedTail`, `pqtlsn_mpc::tailproof`), two parties, asymmetric engine,
-  `TLS_CHACHA20_POLY1305_SHA256`, opt-in per request and signed in the statement's split byte (3 or 4). The same
-  split, with the one check the split lacked: the notary seals the rest of the request under the next client key
-  and, before the prover sends a byte of it, proves to the prover in zero knowledge that the keystream of every
-  record is the one that key gives (QuickSilver with the notary as prover, from its re-input of the key, whose
-  labels are abit MACs under the prover's garbling offset and which a zero-output stage ties to the computed key;
-  the circuits are the Lean programs
-  `traffic_keys_sha256` and `chacha20_block`). A notary that seals another body is refused before anything is
-  sent (`tests/proved_tail.rs`). Measured: 3.9 MB request phase at 10 kB, 10 MB at 100 kB (two parties, in
-  process), against 44 MB for 10 kB joint; live, `pq.cloudflareresearch.com` answered `200` to both sizes.
-  **What it weakens:** a notary that is also on the network path between the prover and the server can drop
-  the proved records and put another tail in their place: every header after the credential's line and the body,
-  at any length (only the head, the request line through the line holding the last private byte, is the
-  computation's), once per session, under the prover's credential, and the prover does not learn of it; a
-  proved-tail answer is as good as its notary if it is on the path, and one with nothing private is refused; a notary that is always on the prover's path can do it in every session. With the request encrypted jointly a seat on the path can only deny service. As with any request
-  in several records, the prover can withhold the last ones, so the server may answer an incomplete request.
 - **Prover-held tail** (`RequestSplit::ProverTail`, split byte 5 or 6), any mode and the two main engines: for a
   request that ends in one private body of class `Any`, the head is made by the computation and the body is
   sealed by the prover alone under the next client key, which no seat ever holds. The seats attest the head
   exactly and of the body only its length, which is what they attest of a private body encrypted jointly; the
   tail records in the receipt are the prover's report. The cost is the split's, at any length.
-- A notary serves either policy only if its operator enables it (`NotaryLimits::{proved_tail, prover_tail}`).
+- A notary serves it only if its operator enables it (`NotaryLimits::prover_tail`).
 
 ### Where the notary sits
 
@@ -265,15 +247,15 @@ above can require a session to be registered in advance.
   - Whole stages that are Lean programs, with a theorem about the stage's outputs: the handshake for the
     ML-KEM groups under SHA-256 and SHA-384 and for `X25519MLKEM768` under SHA-256, and the split key
     exchange's; the application stage; the gated key-schedule stages; the key update; the masked release and
-    pad commitment; the request tag; the response check's verdict stages; the traffic keys of the proved tail,
-    the response check and facts; the Ticket to Hide stages.
+    pad commitment; the request tag; the response check's verdict stages; the traffic keys of the response
+    check; the Ticket to Hide stages.
   - Stages composed in Rust from the emitted circuits, checked by tests and not by a theorem about the
     composition: the `X25519MLKEM768` handshake under SHA-384 (`session/stages.rs`, `handshake_stage`); key
     generation's noise into additive shares (`keygen_stage`); the ChaCha20 request record, that is its
     keystream, the XOR with the plaintext, the Poly1305 key and its split into shares, and the printable-byte
     check of private bytes (`request_stage`); the AES-GCM record stages, that is the counter blocks, the XOR
     and the order of the GHASH products (`aesgcm`); the response check's per-record key block
-    (`respcheck::key_block_stage`); the fact stage's keystream and skeleton (`fact::fact_stage`). The request
+    (`respcheck::key_block_stage`). The request
     record stage is the one the seats attest the request through, so a mistake there would change what a
     receipt says about the request.
 - `lean-games/` (Mathlib), about the scheme itself: `lean/PqTlsn/Spec/MlKem.lean` is FIPS 203 ML-KEM-768/1024,
@@ -396,8 +378,7 @@ and the Lean.
   Garble-then-Prove's theorem, under whose functionality a corrupted prover may learn `f'(x', y)` anyway (§4.1).
 - A client `KeyUpdate` as the line between a key that is handed over and one that is not is in *Proxying is
   Enough* (ePrint 2024/733, fn. 2); DiStefano prices KeyUpdate in two-party computation (ePrint 2023/1063,
-  Table 5). Ours is the direction of the proved tail, the next key going to the notary, and the notary's
-  zero-knowledge proof to the prover, checked before a byte is sent.
+  Table 5).
 - Combining independent one-notary sessions at the reader is TLSNotary's stated recommendation (2023, and its
   post of 2026-06-17), ACTS's (NDSS 2026) and Opacity's "proof by committee"; RedStone deploys
   consumer-chosen signer lists and thresholds.
@@ -419,7 +400,7 @@ MB online in two-party `MLKEM1024` against the stages that fix each label inside
 those stages.
 
 Not re-measured: the cross-machine quorum (below, still `40616fe`), and the request-mode figures quoted in "How the
-request is encrypted" (the key-update split, the proved tail, the joint 10 kB request), which are from before the
+request is encrypted" (the key-update split, the joint 10 kB request), which are from before the
 request-tag check.
 
 ### Two parties, `TLS_CHACHA20_POLY1305_SHA256`
@@ -540,9 +521,8 @@ the cluster and only then releases its masked share of the server's key (`SATS_0
 derives the keys, checks every record's ChaCha20-Poly1305 tag, parses the HTTP response and extracts the
 value itself. Fees are in the DREGG token, with 5% to the builders on each fee that is paid.
 
-- **What the seat signs.** Under a share release it never sees, relays or vouches for the response and signs
-  nothing about its content: it signs the release of its share over the commitment it read. Under a fact
-  (`DISCLOSURE` = fact) it sees all of the response but one field and signs the fact.
+- **What the seat signs.** It never sees, relays or vouches for the response and signs nothing about its
+  content: it signs the release of its share over the commitment it read.
 - **Trust.** One seat is one trust root: a forged answer needs the submitter and the seat, and those can be
   one operator. A consumer that needs more combines sessions on seats it believes have different operators.
 - **Status (2026-12-11).** Built on `main` with LiteSVM tests. Deployed to devnet (built from `c93de48`), upgradeable, with the
@@ -565,11 +545,6 @@ What sol-pqtlsn borrows:
   (CCS 2018), whose contract decrypts after the key is revealed on-chain; Shutter and Ferveo deploy
   ledger-ordered decryption. Ours is that pattern applied to TLS 1.3, with the program checking every
   record's ChaCha20-Poly1305 tag and parsing the response.
-- Facts: the seat's view of the response skeleton with one hidden, constrained value is DECO's context
-  integrity (§5.2) and Chainlink's "skeleton with redacted scalars" (DECO Research Series #3, 2023); in the
-  classification of Malvai et al. (ePrint 2024/562) it is the "skeleton revealed" kind, weaker in privacy
-  than DECO's own. Ours is `hole_is_value`, a machine-checked context-integrity result over a model of the
-  extractor the chain runs.
 - The seat's on-chain key, Jorts Everyday80, is WOTS+C (Hülsing, Kudinov, Ronen, Yogev, IEEE S&P 2023)
   under a 2^10-leaf Merkle tree, rated at least 80-bit quantum with 160-bit hashes: below the 192- and
   256-bit sets NIST SP 800-208 approves. The seat persists the leaf index before a signature leaves, as SP
@@ -628,7 +603,7 @@ explorer's layouts and fixtures are what the code prints.
 
 Not run by CI, run by hand on our own machines before a commit lands (and so only as good as that):
 the end-to-end MPC sessions (`pqtlsn-mpc`'s `two_party`, `quorum`, `asymmetric`, `suites`, `security`,
-`malice`, `aes_gcm`, `kschedule`, `proved_tail`, `realistic`, `resumption` and `split_hybrid`, 1 to 7 GB and
+`malice`, `aes_gcm`, `kschedule`, `realistic`, `resumption` and `split_hybrid`, 1 to 7 GB and
 minutes each, some with `--features fault-injection`) and `pqtlsn-transport`'s whole-session test; the
 browser tests (the explorer's page tests, `seat/prove.test.mjs`, the seat in a browser tab); the
 live-server tests; the cross-machine quorum; the devnet runs (`sol/DEVNET.md`); and the release builds

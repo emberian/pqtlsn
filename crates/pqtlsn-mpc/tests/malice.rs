@@ -1,7 +1,7 @@
 //! Attacks on the whole notary, each run end to end against a TLS 1.3 server over a real socket;
 //! each test asserts that its attack is refused.
 
-mod common;
+use pqtlsn_test_support as common;
 
 use common::server::ServerFault;
 use common::{run_against_test_server, serial, test_pki};

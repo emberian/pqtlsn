@@ -2380,6 +2380,7 @@ dependencies = [
  "getrandom 0.2.17",
  "pqtlsn-host",
  "pqtlsn-sol-wire",
+ "pqtlsn-wire",
  "zeroize",
 ]
 
@@ -2393,6 +2394,7 @@ dependencies = [
  "pqtlsn-sol-extract",
  "pqtlsn-sol-program",
  "pqtlsn-sol-wire",
+ "pqtlsn-wire",
 ]
 
 [[package]]
@@ -2404,6 +2406,7 @@ dependencies = [
  "pqtlsn-feeds-read",
  "pqtlsn-sol-extract",
  "pqtlsn-sol-wire",
+ "pqtlsn-wire",
  "solana-address 2.8.0",
 ]
 
@@ -2425,6 +2428,7 @@ dependencies = [
  "pqtlsn-crypto",
  "pqtlsn-sol-extract",
  "pqtlsn-sol-wire",
+ "pqtlsn-wire",
 ]
 
 [[package]]
@@ -2444,6 +2448,7 @@ dependencies = [
  "pqtlsn-registry-sentry",
  "pqtlsn-sol-program",
  "pqtlsn-sol-wire",
+ "pqtlsn-wire",
 ]
 
 [[package]]
@@ -2456,6 +2461,7 @@ dependencies = [
  "pqtlsn-sol-extract",
  "pqtlsn-sol-wire",
  "pqtlsn-tls",
+ "pqtlsn-wire",
  "rustix",
  "serde_json",
  "zeroize",
@@ -2471,6 +2477,7 @@ dependencies = [
  "pqtlsn-sol-extract",
  "pqtlsn-sol-program",
  "pqtlsn-sol-wire",
+ "pqtlsn-wire",
 ]
 
 [[package]]
@@ -2487,6 +2494,7 @@ dependencies = [
  "pqtlsn-sol-extract",
  "pqtlsn-sol-program",
  "pqtlsn-sol-wire",
+ "pqtlsn-wire",
 ]
 
 [[package]]
@@ -2508,8 +2516,9 @@ dependencies = [
  "pqtlsn-sol-extract",
  "pqtlsn-sol-program",
  "pqtlsn-sol-wire",
+ "pqtlsn-test-support",
  "pqtlsn-tls",
- "rcgen",
+ "pqtlsn-wire",
  "serde_json",
  "solana-account",
  "solana-address 2.8.0",
@@ -2535,6 +2544,7 @@ dependencies = [
  "pinocchio-system",
  "pqtlsn-sol-extract",
  "pqtlsn-sol-wire",
+ "pqtlsn-wire",
 ]
 
 [[package]]
@@ -2551,11 +2561,25 @@ dependencies = [
  "pqtlsn-sbf-crypto",
  "pqtlsn-sol-extract",
  "pqtlsn-sol-wire",
+ "pqtlsn-wire",
 ]
 
 [[package]]
 name = "pqtlsn-sol-wire"
 version = "0.1.0"
+dependencies = [
+ "pqtlsn-wire",
+]
+
+[[package]]
+name = "pqtlsn-test-support"
+version = "0.1.0"
+dependencies = [
+ "pqtlsn-crypto",
+ "pqtlsn-mpc",
+ "pqtlsn-tls",
+ "rcgen",
+]
 
 [[package]]
 name = "pqtlsn-tls"
@@ -2573,6 +2597,10 @@ dependencies = [
  "x509-parser",
  "zeroize",
 ]
+
+[[package]]
+name = "pqtlsn-wire"
+version = "0.1.0"
 
 [[package]]
 name = "primefield"

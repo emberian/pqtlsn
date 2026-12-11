@@ -52,7 +52,6 @@ fn axes() -> Vec<(&'static str, &'static str, Vec<&'static str>)> {
     }
     vec![
         ax!("policy", Mode),
-        ax!("policy", Disclosure),
         ax!("policy", Shape),
         ax!("policy", Check),
         ax!("policy", ProverPay),
@@ -114,13 +113,12 @@ fn markdown() -> String {
         Combination::supported().count(),
     );
     o.push_str("## The policies `CreateRequest` takes, and what serves each\n\n");
-    o.push_str("| mode | disclosure | shape | check | prover pay | engines | splits | groups | seats |\n|---|---|---|---|---|---|---|---|---|\n");
+    o.push_str("| mode | shape | check | prover pay | engines | splits | groups | seats |\n|---|---|---|---|---|---|---|---|\n");
     for Row { r, sessions } in &rows {
         let _ = writeln!(
             o,
-            "| {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+            "| {} | {} | {} | {} | {} | {} | {} | {} |",
             r.mode.name(),
-            r.disclosure.name(),
             r.shape.name(),
             r.check.name(),
             r.prover_pay.name(),
@@ -175,23 +173,14 @@ fn json() -> String {
     o.push_str("\n],\n\"policies\":[\n");
     let all: Vec<String> = Request::all()
         .map(|r| {
-            // `key`: the policy as a request account holds it (mode, disclosure, the fact
-            // policy's subject flag, shape, check, prover pay, as bytes), for a page that reads
-            // an account to find its row without an encoding of its own.
-            let key = format!(
-                "{}.{}.{}.{}.{}.{}",
-                r.mode as u8,
-                r.disclosure.byte(),
-                u8::from(r.disclosure == Disclosure::FactWithSubject),
-                r.shape as u8,
-                r.check as u8,
-                r.prover_pay as u8
-            );
+            // `key`: the policy as a request account holds it (mode, shape, check, prover pay, as
+            // bytes), for a page that reads an account to find its row without an encoding of
+            // its own.
+            let key = format!("{}.{}.{}.{}", r.mode as u8, r.shape as u8, r.check as u8, r.prover_pay as u8);
             let head = format!(
-                "{{\"key\":{},\"mode\":{},\"disclosure\":{},\"shape\":{},\"check\":{},\"prover_pay\":{}",
+                "{{\"key\":{},\"mode\":{},\"shape\":{},\"check\":{},\"prover_pay\":{}",
                 js(&key),
                 js(r.mode.name()),
-                js(r.disclosure.name()),
                 js(r.shape.name()),
                 js(r.check.name()),
                 js(r.prover_pay.name())
@@ -216,26 +205,25 @@ fn json() -> String {
     o
 }
 
-/// The supported policies, grouped by who proves, what is disclosed and the request's shape: one
+/// The supported policies, grouped by who proves and the request's shape: one
 /// line each with what the table has for it.
 fn design_policies() -> String {
     let rows = rows();
     let mut o = String::new();
-    let mut seen: Vec<(Mode, Disclosure, Shape)> = Vec::new();
+    let mut seen: Vec<(Mode, Shape)> = Vec::new();
     for Row { r, .. } in &rows {
-        let key = (r.mode, r.disclosure, r.shape);
+        let key = (r.mode, r.shape);
         if seen.contains(&key) {
             continue;
         }
         seen.push(key);
-        let group: Vec<&Row> = rows.iter().filter(|x| (x.r.mode, x.r.disclosure, x.r.shape) == key).collect();
+        let group: Vec<&Row> = rows.iter().filter(|x| (x.r.mode, x.r.shape) == key).collect();
         let sessions: Vec<Session> = group.iter().flat_map(|x| x.sessions.iter().copied()).collect();
         let requests: Vec<Request> = group.iter().map(|x| x.r).collect();
         let _ = writeln!(
             o,
-            "- {}, {}, {}: engine {}; check {}; prover paid {}; seat {}.",
+            "- {}, {}: engine {}; check {}; prover paid {}; seat {}.",
             r.mode.name(),
-            r.disclosure.name(),
             r.shape.name(),
             set(Engine::ALL, &sessions, |s| s.engine, Engine::name).join(" or "),
             set(Check::ALL, &requests, |r| r.check, Check::name).join(", "),
@@ -259,7 +247,6 @@ fn scope(some: &[Combination], all: &[Combination]) -> String {
         };
     }
     axis!("mode", Mode, |c: &Combination| c.request.unwrap().mode);
-    axis!("disclosure", Disclosure, |c: &Combination| c.request.unwrap().disclosure);
     axis!("shape", Shape, |c: &Combination| c.request.unwrap().shape);
     axis!("check", Check, |c: &Combination| c.request.unwrap().check);
     axis!("engine", Engine, |c: &Combination| c.session.engine);

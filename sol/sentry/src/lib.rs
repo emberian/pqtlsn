@@ -1,7 +1,7 @@
 //! A registry sentry, an example consumer of sol-pqtlsn (`docs/REGISTRY_SENTRY.md`).
 //!
 //! It keeps, per (crate, version), what the registry itself said in **readings**: FULFILLED
-//! sol-pqtlsn requests, joint and fully disclosed, whose response the chain decrypted and whose
+//! sol-pqtlsn joint requests whose response the chain decrypted and whose
 //! values ([`queries`]) it extracted, made under a server key and by a seat the sentry's creator
 //! listed. The source is a parameter of the sentry ([`SOURCE_CRATES_IO`] is the one built: the
 //! per-version document `GET /api/v1/crates/<crate>/<version>`). Two readings that cannot both be
@@ -34,7 +34,8 @@
 #![cfg_attr(target_os = "solana", no_std)]
 
 use pqtlsn_sol_extract::{Query, Seg, TYPE_BOOL, TYPE_STRING};
-use pqtlsn_sol_wire::{account, Keccak};
+use pqtlsn_sol_wire::account;
+use pqtlsn_wire::Keccak;
 
 /// Account layouts. Every account opens with an 8-byte magic whose last byte is its version.
 pub mod layout {
@@ -51,7 +52,7 @@ pub mod layout {
         pub const N_KEYS: usize = 78; // u8
         pub const N_SEATS: usize = 79; // u8
         pub const NAME_LEN: usize = 80; // u8
-        /// `pqtlsn_sol_wire::digest::server_id(name, key)` of each pinned key, computed at `Init`
+        /// `pqtlsn_wire::digest::server_id(name, key)` of each pinned key, computed at `Init`
         /// and `SetTerms`.
         pub const SERVER_IDS: usize = 88; // MAX_KEYS x 32
         /// The pinned keys themselves (SHA-256 of the SubjectPublicKeyInfo), for readers.
@@ -69,7 +70,7 @@ pub mod layout {
     pub mod artifact {
         pub const MAGIC: [u8; 8] = *b"PQRSART1";
         pub const SENTRY: usize = 8; // 32
-        /// `pqtlsn_sol_wire::digest::template_digest` of [`crate::encoded_template`], computed at
+        /// `pqtlsn_wire::digest::template_digest` of [`crate::encoded_template`], computed at
         /// `Track`.
         pub const TEMPLATE: usize = 40; // 32
         pub const BUMP: usize = 72; // u8
@@ -140,7 +141,7 @@ pub mod refuse {
     /// The request account is not a sol-pqtlsn request of the sentry's program at its own address.
     pub const NOT_REQUEST: u32 = 2;
     pub const NOT_FULFILLED: u32 = 3;
-    /// Not a joint request with the response disclosed.
+    /// Not a joint request.
     pub const POLICY: u32 = 4;
     /// The server is not the sentry's name under a pinned key.
     pub const SERVER: u32 = 5;
@@ -289,7 +290,7 @@ pub fn encoded_template(source: u8, host: &[u8], krate: &[u8], version: &[u8], o
 pub fn template_digest<H: Keccak>(h: &H, source: u8, host: &[u8], krate: &[u8], version: &[u8]) -> Option<[u8; 32]> {
     let mut buf = [0u8; MAX_REQUEST + 8];
     let n = encoded_template(source, host, krate, version, &mut buf)?;
-    Some(pqtlsn_sol_wire::digest::template_digest(h, &buf[..n]))
+    Some(pqtlsn_wire::digest::template_digest(h, &buf[..n]))
 }
 
 /// The seed of an artifact under its sentry: `Keccak(crate 0 version)`.
@@ -501,7 +502,7 @@ pub fn reading_of(data: &[u8], request: [u8; 32], t: &Terms<'_>, now: u64, max_a
         return Err(refuse::TERMS);
     }
     let ans = account::answer(data).ok_or(refuse::NOT_FULFILLED)?;
-    if ans.shape != account::request::SHAPE_JOINT || ans.disclosure != account::request::DISCLOSE_FULL {
+    if ans.shape != account::request::SHAPE_JOINT {
         return Err(refuse::POLICY);
     }
     if !t.server_ids.contains(&ans.server_id) {
@@ -606,7 +607,7 @@ pub fn advisory_of(data: &[u8], request: [u8; 32], t: &Terms<'_>, now: u64) -> R
     // Any request layout the base program still settles (`rq::RETIRED`): a reading from before its
     // upgrade is still a reading; its queries begin at its own head's end.
     let layout = rq::layout(data).ok_or(refuse::NOT_REQUEST)?;
-    if data[rq::REQUEST_SHAPE] != rq::SHAPE_JOINT || data[rq::DISCLOSURE] != rq::DISCLOSE_FULL {
+    if data[rq::REQUEST_SHAPE] != rq::SHAPE_JOINT {
         return Err(refuse::POLICY);
     }
     let server_id = arr32(data, rq::SERVER_ID).ok_or(refuse::NOT_REQUEST)?;

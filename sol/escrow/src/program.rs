@@ -18,6 +18,9 @@ pinocchio::no_allocator!();
 #[cfg(not(feature = "no-entrypoint"))]
 pinocchio::program_entrypoint!(process, 18);
 
+/// The sol-pqtlsn deployment whose seats a bet pins and whose requests are evidence.
+const BASE: Address = Address::new_from_array(crate::BASE_PROGRAM);
+
 const fn no(code: u32) -> ProgramError {
     ProgramError::Custom(code)
 }
@@ -135,17 +138,17 @@ fn amount(t: &AccountView) -> Result<u64, ProgramError> {
     Ok(u64::from_le_bytes(d.get(64..72).and_then(|s| s.try_into().ok()).ok_or(no(refuse::ACCOUNT))?))
 }
 
-/// The owner of a seat of `base`: owned by it, a live seat's length and magic, at the seat PDA of
+/// The owner of a seat of [`BASE`]: owned by it, a live seat's length and magic, at the seat PDA of
 /// the digest it stores.
-fn seat_owner(base: &Address, s: &AccountView) -> Result<[u8; 32], ProgramError> {
-    if !s.owned_by(base) || s.data_len() != st::LEN {
+fn seat_owner(s: &AccountView) -> Result<[u8; 32], ProgramError> {
+    if !s.owned_by(&BASE) || s.data_len() != st::LEN {
         return Err(no(refuse::SEAT));
     }
     let d = s.try_borrow()?;
     if d[..8] != st::MAGIC {
         return Err(no(refuse::SEAT));
     }
-    let at = Address::create_program_address(&[account::SEAT_SEED, &d[st::DIGEST..st::DIGEST + 32], &[d[st::BUMP]]], base)
+    let at = Address::create_program_address(&[account::SEAT_SEED, &d[st::DIGEST..st::DIGEST + 32], &[d[st::BUMP]]], &BASE)
         .map_err(|_| no(refuse::SEAT))?;
     if &at != s.address() {
         return Err(no(refuse::SEAT));
@@ -161,10 +164,9 @@ fn propose(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     if !p.valid(&pa) || seats.len() != 2 + usize::from(p.n_neutral) {
         return Err(no(refuse::TERMS));
     }
-    let base = Address::new_from_array(p.base_program);
     let mut pinned = [[0u8; 32]; 2 + crate::MAX_NEUTRAL];
     for (j, s) in seats.iter().enumerate() {
-        let owner = seat_owner(&base, s)?;
+        let owner = seat_owner(s)?;
         // Each party's own seat is owned by that party; a neutral seat by neither.
         let ok = match j {
             crate::SEAT_A => owner == pa,
@@ -232,10 +234,9 @@ fn submit(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     let e = {
         let b = bet.try_borrow()?;
         let k = Bet(&b);
-        let base = Address::new_from_array(k.key(B::BASE_PROGRAM));
-        // R1: a request of the bet's base program, at the request address of the requester and
-        // nonce it records, with the bump it stores: no other account of that program is taken.
-        if !request.owned_by(&base) {
+        // R1: a request of the base program, at the request address of the requester and nonce it
+        // records, with the bump it stores: no other account of that program is taken.
+        if !request.owned_by(&BASE) {
             return Err(no(refuse::NOT_REQUEST));
         }
         let r = request.try_borrow()?;
@@ -247,7 +248,7 @@ fn submit(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
         }
         let at = Address::create_program_address(
             &[account::REQUEST_SEED, &r[rq::REQUESTER..rq::REQUESTER + 32], &r[rq::NONCE..rq::NONCE + 8], &[r[rq::BUMP]]],
-            &base,
+            &BASE,
         )
         .map_err(|_| no(refuse::NOT_REQUEST))?;
         if &at != request.address() {

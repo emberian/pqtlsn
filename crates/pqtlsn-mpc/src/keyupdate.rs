@@ -58,8 +58,7 @@
 //! is compared only with the prover's digest of what the notary handed over, so the notary could
 //! send the server a body of its choice, and the prover would see it only when `CATS_1` is handed
 //! over, after the server answered. So the two-party mode refuses this split
-//! ([`crate::session::split_allowed`]); `tests/proved_tail.rs`,
-//! `the_split_as_built_lets_the_notary_choose_the_body`, runs the attack.
+//! ([`crate::session::split_allowed`]).
 //!
 //! In the quorum every seat holds `CATS_1`, so one corrupt seat could seal another tail. With the
 //! prover holding the connection, a prover colluding with that seat sends it; with seats relaying
@@ -73,22 +72,11 @@
 //! seat for the request refuses the receipt. The credential stays private and the response
 //! guarantees are unchanged.
 //!
-//! # Two parties: the proved tail, and the prover-held tail
+//! # Two parties: the prover-held tail
 //!
-//! [`RequestSplit::KeyUpdate`] stays refused with one notary. Two policies take its place, each
-//! opt-in per request and named in the signed statement's split byte, so a counterparty or
-//! consumer sees which one ran:
+//! [`RequestSplit::KeyUpdate`] stays refused with one notary. In its place, opt-in per request and
+//! named in the signed statement's split byte, so a counterparty or consumer sees it ran:
 //!
-//! * [`RequestSplit::ProvedTail`]: the notary seals the tail, and before the prover sends it, proves
-//!   that every record's keystream is the one `CATS_1` gives ([`crate::tailproof`]); the prover
-//!   compares the opened keystream with `ct xor template[split..]` and sends nothing otherwise. The
-//!   tail is then bound by (K) against the prover, as the head is. **It weakens one thing**: a
-//!   notary that is also on the network path between the prover and the server can drop the proved
-//!   records and send another tail, every header after the line holding the last private byte
-//!   and the body, at any length (only the head is the computation's; nothing binds the tail's
-//!   length on the wire), once, under the prover's credential, and the prover does not learn of
-//!   it. A proved tail with nothing private (an empty head) is refused: the request line would be
-//!   in the tail too ([`RequestSplit::split`]). With one joint record a seat on the path can only deny service.
 //! * [`RequestSplit::ProverTail`]: for a request ending in one private body of class `Any`, the
 //!   key-update stage gives `CATS_1` to the prover alone, which seals the body. No seat can write a
 //!   request byte. The seats attest the head exactly and of the body only its length, which is what
@@ -96,7 +84,7 @@
 //!   prover's report (the request commitment covers them as such), and a prover can send more after
 //!   them, which a server honouring the head's `Connection: close` does not process.
 //!
-//! Under either, the prover can withhold a suffix of the records, as with any request in several
+//! The prover can withhold a suffix of the records, as with any request in several
 //! records (the server then answers an incomplete request, if at all).
 //!
 //! # What the seats and a relying party learn
@@ -138,14 +126,6 @@ pub enum RequestSplit {
     /// the rest by the seats under `CATS_1` (module documentation). `ask_server` sets
     /// `update_requested`, so the server's response comes under `SATS_1`.
     KeyUpdate { ask_server: bool },
-    /// The proved tail, two parties under the asymmetric engine: as [`RequestSplit::KeyUpdate`],
-    /// and before the prover sends the tail the notary proves to it that the keystream of every
-    /// tail record is the one `CATS_1` gives ([`crate::tailproof`]), so the prover sends only the
-    /// tail it asked for. Weakening against the joint request: a notary that is also on the
-    /// network path between the prover and the server can replace the tail (at any length; the
-    /// head, which must hold a private byte, fixed) once, under the prover's credential, and the
-    /// prover does not learn of it.
-    ProvedTail { ask_server: bool },
     /// The prover-held tail: the request must end in one private range of class `Any` (a body
     /// nobody attests); the head through the start of that range is made by the computation, then
     /// the `KeyUpdate`, then the prover alone, holding `CATS_1`, seals the body. The seats attest
@@ -163,8 +143,7 @@ impl RequestSplit {
             Self::Joint => 0,
             Self::KeyUpdate { ask_server: false } => 1,
             Self::KeyUpdate { ask_server: true } => 2,
-            Self::ProvedTail { ask_server: false } => 3,
-            Self::ProvedTail { ask_server: true } => 4,
+            // 3 and 4 retired (the proved tail).
             Self::ProverTail { ask_server: false } => 5,
             Self::ProverTail { ask_server: true } => 6,
         }
@@ -176,8 +155,6 @@ impl RequestSplit {
             0 => Some(Self::Joint),
             1 => Some(Self::KeyUpdate { ask_server: false }),
             2 => Some(Self::KeyUpdate { ask_server: true }),
-            3 => Some(Self::ProvedTail { ask_server: false }),
-            4 => Some(Self::ProvedTail { ask_server: true }),
             5 => Some(Self::ProverTail { ask_server: false }),
             6 => Some(Self::ProverTail { ask_server: true }),
             _ => None,
@@ -189,25 +166,16 @@ impl RequestSplit {
     pub const fn ask_server(self) -> Option<bool> {
         match self {
             Self::Joint => None,
-            Self::KeyUpdate { ask_server } | Self::ProvedTail { ask_server } | Self::ProverTail { ask_server } => Some(ask_server),
+            Self::KeyUpdate { ask_server } | Self::ProverTail { ask_server } => Some(ask_server),
         }
     }
 
     /// Where the computation's part of the request ends: the whole request when joint;
     /// [`split_point`] when the seats seal the tail; [`prover_tail_point`] when the prover does.
-    /// A proved tail needs a private byte before it: with an empty head the notary would seal the
-    /// whole request, request line included, and a notary on the server path could send any
-    /// request of any length under the prover's connection (system read F2).
     pub fn split(self, template: &[u8], private: &[Range<usize>], classes: &[ByteClass]) -> crate::Result<usize> {
         match self {
             Self::Joint => Ok(template.len()),
             Self::KeyUpdate { .. } => Ok(split_point(template, private)),
-            Self::ProvedTail { .. } => match split_point(template, private) {
-                0 => Err(crate::MpcError::Refused(
-                    "a proved tail needs a private byte in the computation's part: with none the notary would seal the whole request",
-                )),
-                b => Ok(b),
-            },
             Self::ProverTail { .. } => prover_tail_point(template, private, classes)
                 .ok_or(crate::MpcError::Refused("a prover-held tail is one private body range of class Any that ends the request")),
         }
@@ -317,9 +285,7 @@ pub fn tail_digest(sid: &[u8; 32], records: &[Vec<u8>]) -> [u8; 32] {
 }
 
 /// From the kept `CATS_0`: `CATS_1`, one private output per seat, or (a prover-held tail) one
-/// output to the prover alone. Under [`RequestSplit::ProvedTail`] the stage also keeps `CATS_1`,
-/// for [`cats1_equality_stage`], whose notary-input labels are what [`crate::tailproof`] proves from. One HMAC:
-/// four compressions (two of them keying the HMAC).
+/// output to the prover alone. One HMAC: four compressions (two of them keying the HMAC).
 #[must_use]
 pub fn key_update_stage(cfg: &Config, cats: &[Handle]) -> Stage {
     let n = cfg.computing();
@@ -340,37 +306,11 @@ pub fn key_update_stage(cfg: &Config, cats: &[Handle]) -> Stage {
     } else {
         (1..n).map(|seat| Output { bits: next.clone(), to: vec![seat] }).collect()
     };
-    let keep = if matches!(cfg.request_split, RequestSplit::ProvedTail { .. }) { next } else { vec![] };
     Stage {
         id: sha3_256_parts(&[b"pqtlsn/stage/key-update", &cfg.suite.id().to_be_bytes(), &[n as u8, cfg.request_split.id()]]),
         circuit: b.finish(),
         carried: cats.to_vec(),
         outputs,
-        keep,
-    }
-}
-
-/// The proved tail's commitment to `CATS_1` (review F2/F3 (b), `PQTLSN_OPUS_GTP_LABEL_REVIEW.md`):
-/// the notary inputs the `CATS_1` it decoded, and the stage outputs `kept xor input` to both
-/// parties, which must be all zero. The reverse proof ([`crate::tailproof`]) then starts from the
-/// labels of these INPUT wires, which are the abit layer's MACs (malicious-secure: a garbler cannot
-/// skew them), not from the kept output labels, which a garbler can skew on terminal rows without
-/// changing a decoded value. The zero output binds the input to the true `CATS_1` against a
-/// malicious notary (garbling authenticity); what a skewed kept label can still tell the garbler is
-/// the equality test of this output's labels (one bit, with the engine's commit-then-compare). No AND
-/// gate.
-#[must_use]
-pub fn cats1_equality_stage(cfg: &Config, kept: &[Handle]) -> Stage {
-    let bits = 8 * cfg.suite.hash().out_len();
-    let mut b = Builder::new();
-    let carried = b.carried(bits);
-    let input = b.inputs(1, bits);
-    let zero = b.xor_many(&carried, &input);
-    Stage {
-        id: sha3_256_parts(&[b"pqtlsn/stage/cats1-equality", &cfg.suite.id().to_be_bytes()]),
-        circuit: b.finish(),
-        carried: kept.to_vec(),
-        outputs: vec![Output { bits: zero, to: vec![0, 1] }],
         keep: vec![],
     }
 }
@@ -396,24 +336,6 @@ mod tests {
         // A private body byte: the split is the end of the last private range.
         let body = REQ.len() - 1..REQ.len();
         assert_eq!(split_point(REQ, &[r, body]), REQ.len());
-    }
-
-    /// System read F2: a proved tail with nothing private would put the request line and every
-    /// header in the notary's tail; it is refused, and the same template with its credential
-    /// private splits after the credential's line.
-    #[test]
-    fn a_proved_tail_with_an_empty_head_is_refused() {
-        for ask_server in [false, true] {
-            let split = RequestSplit::ProvedTail { ask_server };
-            assert!(split.split(REQ, &[], &[]).is_err());
-            let r = range(b"SECRET");
-            assert_eq!(split.split(REQ, std::slice::from_ref(&r), &[]).unwrap(), split_point(REQ, std::slice::from_ref(&r)));
-            assert_eq!(
-                RequestSplit::KeyUpdate { ask_server }.split(REQ, &[], &[]).unwrap(),
-                0,
-                "the quorum's split names its wire seat for the whole request"
-            );
-        }
     }
 
     /// The KeyUpdate stage evaluated in the clear equals RFC 8446's `traffic upd` derivation, for

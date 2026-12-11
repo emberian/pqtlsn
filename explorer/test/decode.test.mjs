@@ -56,9 +56,6 @@ test("a request decodes: head, queries, result rows, template, policy", () => {
   assert.equal(ascii(r.results[0].value), F.request.value0);
   assert.equal(r.results[1].code, F.request.code1);
   assert.equal(hex(r.template), F.request.template);
-  assert.equal(r.policy.predicate, F.request.policy.predicate);
-  assert.equal(ascii(r.policy.constant), F.request.policy.constant);
-  assert.equal(r.policy.subject, F.request.policy.subject);
 });
 
 test("a request's policy is found in the table of combinations by its bytes, supported or refused with the rule's message", () => {
@@ -66,23 +63,20 @@ test("a request's policy is found in the table of combinations by its bytes, sup
   // Every row has its own key, and every refusal names a rule the table has.
   assert.equal(new Set(C.policies.map((p) => p.key)).size, C.policies.length);
   for (const p of C.policies) assert.ok(p.refused ? C.rules.some((r) => r.name === p.refused) : p.engines.length && p.seats.length, p.key);
-  // The fixture accounts (the current layout and a retired one) set every field at once, a subject
-  // flag under full disclosure among them: bytes no row has, as `combos::Request::read` reads
-  // none. The same heads without the stray flag are a pool request paid on a match.
+  // The fixture accounts (the current layout and a retired one): a pool request paid on a match.
   for (const data of [F.request.data, F.request_retired.data]) {
     const r = L.request(unhex(data));
-    assert.equal(combination(C, r.head, r.policy), null);
-    const row = combination(C, r.head, null);
+    const row = combination(C, r.head);
     assert.ok(row && !row.refused, JSON.stringify(row));
-    assert.deepEqual([row.mode, row.disclosure, row.shape, row.check, row.prover_pay], ["pool", "full", "joint", "off", "on-match"]);
+    assert.deepEqual([row.mode, row.shape, row.check, row.prover_pay], ["pool", "joint", "off", "on-match"]);
     assert.deepEqual(row.engines, ["authenticated", "asymmetric"]);
   }
   // A pool request with a tail: refused, with the message the program's refusal has in the table.
   const pool = L.request(unhex(F.request.data)).head;
-  const tail = combination(C, { ...pool, MODE: L.L.modes.POOL, DISCLOSURE: 0, REQUEST_SHAPE: 2, CHECK: 0, PROVER_PAY: 0 }, null);
+  const tail = combination(C, { ...pool, MODE: L.L.modes.POOL, REQUEST_SHAPE: 2, CHECK: 0, PROVER_PAY: 0 });
   assert.equal(tail.refused, "PoolTail");
   assert.match(tail.why, /a pool request is joint/);
-  assert.equal(combination(C, { ...pool, CHECK: 2 }, null), null, "a check byte no axis has");
+  assert.equal(combination(C, { ...pool, CHECK: 2 }), null, "a check byte no axis has");
 });
 
 test("a retired request layout the crate lists decodes to the same values, its queries after its own head", () => {

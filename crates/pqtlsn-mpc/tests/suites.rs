@@ -1,7 +1,7 @@
 //! The remaining group and suite: pure `MLKEM768`, the CNSA 2.0 suite's SHA-384 key schedule,
 //! and the clear engine on every combination.
 
-mod common;
+use pqtlsn_test_support as common;
 
 use common::server::{self, ServerFault, RESPONSE};
 use common::{run_against_test_server, serial, test_pki, HOST};

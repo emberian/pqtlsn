@@ -5,7 +5,7 @@
 // ../lib/lockfile.js, checked against the Rust client.
 
 import { $, h, kv, table, yes, addr, short, tokens, units, slotWhen, when, trust, statusLine, saveFile } from "../lib/ui.js";
-import { clusterFromQuery, clusterBanner, customSetup, loadLayouts, freshAccounts, checkGenesis, wallets, connect, localKey, sendAll, refusals, explorerLink, pda, ata } from "../lib/chain.js";
+import { clusterFromQuery, clusterBanner, customSetup, loadLayouts, loadMint, freshAccounts, checkGenesis, wallets, connect, localKey, sendAll, SendError, pending, signatureFate, refusals, explorerLink, pda, ata } from "../lib/chain.js";
 import { parseLock, entriesDigest, postBatches, heapLen, AttIx, artifactAddress, seatReadingAddress, decodeAttestation, decodeFlag, decodeProgramData, decodeProgramAccount, artifactKey } from "../lib/lockfile.js";
 import { decode, b58encode, b58decode, b64decode, hex, eq, ascii, utf8 } from "../explorer/codec.js";
 import { readingOf } from "../explorer/sentry.js";
@@ -13,7 +13,6 @@ import { rpc as rawRpc } from "../solana.js";
 
 const LOADER = "BPFLoaderUpgradeab1e11111111111111111111111";
 const q = new URLSearchParams(location.search);
-const frag = new URLSearchParams(location.hash.slice(1));
 const manifest = JSON.parse($("manifest").textContent);
 let st, C, L, S, ix, signer = null, lock = null;
 
@@ -39,6 +38,7 @@ async function main() {
   ({ L, S } = await loadLayouts(manifest));
   ix = new AttIx({ program: C.programs.lockfile, mint: C.mint, pda });
   await checkGenesis(C);
+  await loadMint(C);
   $("seats").value = C.services.seat || "";
   $("osv").value = C.services.osvSentry || "";
   $("look").onclick = () => { location.hash = `#program=${$("target").value.trim()}`; };
@@ -85,6 +85,17 @@ async function lookup(target) {
   st.set(`read ${list.length} attestation${list.length > 1 ? "s" : ""}`);
 }
 
+/** A seat's first reading of an artifact, only from an initialized seat reading of `program`
+ *  (owner, length, magic, a reading in it); null for anything else at that address. Anyone can
+ *  send lamports to an absent reading's address: that account is no reading, not an error. */
+function seatReading(acc, program) {
+  const T = S.sentry.seat_reading;
+  if (!acc || acc.owner !== program || acc.data.length !== T.len || ascii(acc.data.subarray(0, 8)) !== T.magic) return null;
+  const sr = decode(T, acc.data);
+  const rd = readingOf(sr.READING, S.sentry);
+  return rd ? { sr, rd } : null;
+}
+
 /** Every reader check and every entry of one attestation. */
 async function renderAttestation(address, data, slot) {
   const a = decodeAttestation(data, S);
@@ -114,10 +125,15 @@ async function renderAttestation(address, data, slot) {
 
   const D = entriesDigest(a.entries);
   const digestOk = a.posted === a.nEntries && eq(D, a.digest);
-  const alarms = arts.map((x, i) => (x ? { i, alarm: decode(S.sentry.artifact, x.data).ALARM } : null)).filter((x) => x && x.alarm);
+  const alarms = arts.map((x, i) => (x && x.owner === a.sentryProgram && x.data.length >= S.sentry.artifact.len && ascii(x.data.subarray(0, 8)) === S.sentry.artifact.magic ? { i, alarm: decode(S.sentry.artifact, x.data).ALARM } : null)).filter((x) => x && x.alarm);
   // Each check's verdict (true, false, or null: nothing to compare), shown below and summed up in
   // the badge: the badge is green only when the page is.
-  const sentryOk = knownSentry ? a.sentry === knownSentry && !!sentryAcc : null;
+  // The known sentry is the sentry program's account at ["sentry", admin]: only that program could
+  // write it, at its admin's Init, which fixed the sol-pqtlsn program it reads for good. The
+  // attestation's own sentry program (its creator's choice) must be that program too, or its
+  // seat readings are another program's.
+  const sentryBase = sentryAcc && sentryAcc.owner === C.programs.sentry && ascii(sentryAcc.data.subarray(0, 8)) === S.sentry.sentry.magic ? b58encode(decode(S.sentry.sentry, sentryAcc.data).SOL_PROGRAM) : null;
+  const sentryOk = knownSentry ? a.sentry === knownSentry && a.sentryProgram === C.programs.sentry && sentryBase === C.programs.sol : null;
   const authorityOk = a.authoritySigned && pd ? pd.authority === a.authority : null;
   const deployOk = pd ? pd.slot === a.deploySlot : a.deploySlot === 0n ? null : false;
   const verdict = { state: a.state, fails: [
@@ -128,7 +144,10 @@ async function renderAttestation(address, data, slot) {
   const checks = [
     L1("1. owner", yes(true, `an account of the lockfile attestation program ${C.programs.lockfile} (this cluster's)`)),
     L1("   subject", [yes(progOk, progOk ? "an upgradeable program, ProgramData its own" : "not an upgradeable program whose ProgramData is its own"), " ", addr(a.subject)]),
-    L1("2. sentry", [yes(sentryOk, knownSentry ? (a.sentry === knownSentry ? "the crates.io sentry this site knows" : "another sentry than the one this site knows") : "no sentry known here to compare"), " ", addr(a.sentry, explorerLink(C, "sentry")),
+    L1("2. sentry", [yes(sentryOk, knownSentry ? (a.sentry !== knownSentry ? "another sentry than the one this site knows"
+      : a.sentryProgram !== C.programs.sentry ? `the known sentry's address, but readings of another program (${a.sentryProgram})`
+      : sentryBase !== C.programs.sol ? `the crates.io sentry this site knows, but reading ${sentryBase ? `sol-pqtlsn ${sentryBase}` : "nothing this page can read"}, not this site's ${C.programs.sol}`
+      : `the crates.io sentry this site knows, reading sol-pqtlsn ${C.programs.sol}`) : "no sentry known here to compare"), " ", addr(a.sentry, explorerLink(C, "sentry")),
       sentryAcc ? h("span", { class: "dim" }, ` (${sentryWords(sentryAcc.data)})`) : h("span", { class: "bad" }, " (no such account)")]),
     L1("3. seats, quorum", [`${a.quorum} of ${a.seats.length} accepted seat${a.seats.length > 1 ? "s" : ""} must agree per entry: `, a.seats.map((s, k) => [k ? ", " : "", h("a", { href: explorerLink(C, `seat/${s}`), class: "addr" }, s), seatLabel()[s] ? ` (${seatLabel()[s]})` : "", seatAccs[k] ? "" : h("span", { class: "dim" }, " (closed)")])]),
     L1("4. state", h("b", { class: a.state === "COMPLETE" ? "ok" : a.state === "FAILED" ? "bad" : "warn" }, `${a.state}${a.state === "OPEN" ? `: ${a.present} of ${a.nEntries} entries present, waiting for keepers until ${slotWhen(a.deadlineSlot, slot)}` : ""}`)),
@@ -151,10 +170,9 @@ async function renderAttestation(address, data, slot) {
   ]);
   const rows = a.entries.map((e, i) => {
     const cells = a.seats.map((s, k) => {
-      const r = readings[i * a.seats.length + k];
-      if (!r) return h("div", { class: "dim" }, `${short(s)}: no reading`);
-      const sr = decode(S.sentry.seat_reading, r.data);
-      const rd = readingOf(sr.READING, S.sentry);
+      const got = seatReading(readings[i * a.seats.length + k], a.sentryProgram);
+      if (!got) return h("div", { class: "dim" }, `${short(s)}: no reading`);
+      const { rd } = got;
       const same = rd && hex(e.checksum) === rd.checksum;
       return h("div", {}, yes(same, `${short(s)} ${same ? "read this checksum" : `read ${rd ? rd.checksum.slice(0, 12) + "…" : "?"}`}`), " ",
         rd?.request ? h("a", { href: explorerLink(C, `request/${rd.request}`), title: "open the reading's response from the ledger, in the explorer" }, "evidence") : "",
@@ -314,6 +332,10 @@ function ready() {
   $("attest").title = why || "";
 }
 
+/** The local key an attestation's Create was signed with, kept while this tab lives: a retry of a
+ *  Create that never landed signs again for the same address. */
+const attKeys = new Map();
+
 async function attest() {
   $("attest").disabled = true;
   $("progress").replaceChildren();
@@ -321,67 +343,111 @@ async function attest() {
   if (!C.services.sentryAdmin) throw new Error("this page knows no crates.io sentry on this cluster: attest with pqtlsn-registry-sentry's CLI");
   const sentry = b58encode((await pda([utf8("sentry"), b58decode(C.services.sentryAdmin)], C.programs.sentry))[0]);
   const keeperServes = t.seats.includes(C.services.seat);
+  // One attestation per (program, lockfile, payer) in flight: a retry resumes it from the chain at
+  // its first missing step, and never creates a second one while the first may still land.
+  const key = `watchtower ${C.name} ${C.programs.lockfile} ${t.subject} ${hex(entriesDigest(lock.entries))} ${signer.address}`;
+  let prior = pending.get(key), now = null;
+  if (prior) {
+    const [acc] = await freshAccounts(C.rpc, [prior.attestation]);
+    now = acc && acc.owner === C.programs.lockfile ? decodeAttestation(acc.data, S) : null;
+    if (now && now.payer === signer.address) log(`resuming attestation ${prior.attestation} from the chain: ${now.state}, ${now.posted} of ${now.nEntries} entries posted`);
+    else {
+      const fate = prior.created ? "landed" : await signatureFate(C.url, prior.createSig, prior.lastValid);
+      if (fate === "unknown") throw new Error(`attestation ${prior.attestation}'s Create (${prior.createSig}) may still land: its outcome is known when its blockhash ages out, about a minute. Press Attest again then; nothing is created twice.`);
+      if (fate === "landed") { pending.drop(key); throw new Error(`attestation ${prior.attestation} was created and is gone (closed): attest again to make a new one`); }
+      log(`attestation ${prior.attestation} was never created (its Create ${fate}): creating it now`);
+      now = null;
+    }
+  }
+  if (now && now.state !== "POSTING") { pending.drop(key); log(`attestation ${prior.attestation} is ${now.state}: nothing left to send`, "ok"); return watch(prior.attestation); }
   // What is already recorded: each accepted seat's reading of each entry (counted for free while
   // POSTING). A reading that names another checksum would make the attestation FAILED at once.
   log(`checking which readings crates.io already gave (${lock.entries.length} entries × ${t.seats.length} seats)`);
-  const fillable = [];
   const addrs = [];
   for (let i = 0; i < lock.entries.length; i++) {
     const e = lock.entries[i];
     const art = await artifactAddress(pda, C.programs.sentry, sentry, e.crate, e.version);
-    for (const s of t.seats) addrs.push({ i, s, at: b58encode(await seatReadingAddress(pda, C.programs.sentry, art, s)) });
+    for (let k = 0; k < t.seats.length; k++) addrs.push({ i, k, s: t.seats[k], at: b58encode(await seatReadingAddress(pda, C.programs.sentry, art, t.seats[k])) });
   }
   const accs = await C.rpc.accounts(addrs.map((x) => x.at));
+  // Per entry, at most `quorum` readings counted: once an entry is PRESENT the program refuses
+  // another Fill of it (NOT_WANTED), and that refusal would undo the whole transaction it is in.
+  const counted = (i) => (now ? now.entries[i].seatBits : 0);
+  const fillable = [], per = new Map();
   for (let j = 0; j < addrs.length; j++) {
-    if (!accs[j]) continue;
-    const sr = decode(S.sentry.seat_reading, accs[j].data);
-    const rd = readingOf(sr.READING, S.sentry);
-    const e = lock.entries[addrs[j].i];
-    if (rd.checksum !== hex(e.checksum)) throw new Error(`seat ${addrs[j].s} already read ${e.crate} ${e.version} from crates.io with checksum ${rd.checksum}, and your lockfile says ${hex(e.checksum)}: this attestation would be FAILED at once. Check the lockfile (or crates.io: a republished version?)`);
-    fillable.push({ index: addrs[j].i, at: addrs[j].at, requester: b58encode(sr.REQUESTER) });
+    const got = seatReading(accs[j], C.programs.sentry);
+    if (!got) continue;
+    const { i, k } = addrs[j];
+    const e = lock.entries[i];
+    if (got.rd.checksum !== hex(e.checksum)) throw new Error(`seat ${addrs[j].s} already read ${e.crate} ${e.version} from crates.io with checksum ${got.rd.checksum}, and your lockfile says ${hex(e.checksum)}: this attestation would be FAILED at once. Check the lockfile (or crates.io: a republished version?)`);
+    const bits = counted(i);
+    const have = (per.get(i) ?? popcount(bits));
+    if (bits & (1 << k) || have >= t.quorum) continue;
+    per.set(i, have + 1);
+    fillable.push({ index: i, at: addrs[j].at, requester: b58encode(got.sr.REQUESTER) });
   }
-  const missing = lock.entries.length * t.quorum - countFilled(fillable, t.quorum);
+  const missing = lock.entries.reduce((n, _, i) => n + t.quorum - Math.min(t.quorum, per.get(i) ?? popcount(counted(i))), 0);
   const deposit = BigInt(missing) * t.bounty;
   const accountLen = S.lockfile.attestation.len + lock.entries.length * S.lockfile.entry.len + heapLen(lock.entries);
   const rent = await rawRpc(C.url, "getMinimumBalanceForRentExemption", [accountLen]);
-  log(`${fillable.length} readings already recorded; ${missing} missing. You deposit ${tokens(deposit)} (bounty ${tokens(t.bounty)} × ${missing}) and lock ${(rent / 1e9).toFixed(5)} SOL of rent for ${accountLen} bytes, returned when you close it.`);
+  log(`${fillable.length} readings to count now; ${missing} missing. You deposit ${tokens(deposit)} (bounty ${tokens(t.bounty)} × ${missing})${now ? "" : ` and lock ${(rent / 1e9).toFixed(5)} SOL of rent for ${accountLen} bytes, returned when you close it`}.`);
   if (!keeperServes && C.name === "devnet" && !C.custom) log(`None of your seats is the project's keeper's (${C.services.seat}): the devnet keeper will not fill this one. Someone running pqtlsn-registry-sentry keep-wanted for your seats must.`, "warn");
-  const att = await localKey();
+  let att = null, address = prior?.attestation;
+  if (!now) {
+    att = (address && attKeys.get(address)) || await localKey();
+    address = att.address;
+    attKeys.set(address, att);
+  }
   const authority = subject.authority === signer.address ? signer.address : null;
-  const create = await ix.create(signer.address, att.address, sentry, t, lock, authority);
-  const txs = [[ix.createAccount(signer.address, att.address, rent, accountLen), create]], labels = ["create"];
-  const extra = [[att]];
-  for (const b of postBatches(lock.entries, 900)) { txs.push([ix.post(signer.address, att.address, b)]); labels.push(`post ${b[0]} entries`); }
+  const txs = [], labels = [], extra = [];
+  if (!now) { txs.push([ix.createAccount(signer.address, address, rent, accountLen), await ix.create(signer.address, address, sentry, t, lock, authority)]); labels.push("create"); extra.push([att]); }
+  for (const b of postBatches(lock.entries.slice(now ? now.posted : 0), 900)) { txs.push([ix.post(signer.address, address, b)]); labels.push(`post ${b[0]} entries`); extra.push([]); }
   for (let k = 0; k < fillable.length; k += 5) {
     const group = [];
-    for (const f of fillable.slice(k, k + 5)) group.push(await ix.fill(att.address, f.at, await ata(f.requester, C.mint), f.index));
+    for (const f of fillable.slice(k, k + 5)) group.push(await ix.fill(address, f.at, await ata(f.requester, C.mint), f.index));
     txs.push(group);
     labels.push(`count ${group.length} recorded readings`);
+    extra.push([]);
   }
-  txs.push([await ix.createAta(signer.address, signer.address), await ix.seal(signer.address, att.address, await ata(signer.address, C.mint))]);
+  txs.push([await ix.createAta(signer.address, signer.address), await ix.seal(signer.address, address, await ata(signer.address, C.mint))]);
   labels.push("seal");
-  log(`attestation ${att.address}: ${txs.length} transactions (${labels.join(", ")}). Your wallet asks once per group of 8.`);
+  extra.push([]);
+  log(`attestation ${address}: ${txs.length} transactions (${labels.join(", ")}). Your wallet asks once per group of 8.`);
   // What leaves the wallet, per group: the account's rent (a System CreateAccount, counted from the
   // instruction) and the deposit escrow's at Create; the deposit at Seal, which the program computes
   // then and which is at most a bounty for every reading of every entry.
   const most = BigInt(lock.entries.length * t.quorum) * t.bounty;
+  const explorerTx = (sig) => h("a", { href: `https://explorer.solana.com/tx/${sig}?cluster=${C.name === "devnet" ? "devnet" : "custom"}` }, sig.slice(0, 16) + "…");
   for (let g = 0; g < txs.length; g += 8) {
-    const hasCreate = g === 0, hasSeal = g + 8 >= txs.length;
+    const hasCreate = g === 0 && !now, hasSeal = g + 8 >= txs.length;
     const spend = { tokens: hasSeal ? most : 0n, rentBytes: hasCreate ? [165] : [],
-      words: `${hasCreate ? `Create attestation ${att.address} about ${t.subject} (its account's rent, ${(rent / 1e9).toFixed(5)} SOL, and its deposit escrow's come back when you close it)` : `Continue attestation ${att.address}`}${hasSeal ? `; Seal it, which moves the deposit (${tokens(deposit)} now, at most ${tokens(most)} if readings vanish meanwhile) into its escrow` : ""}.` };
-    await sendAll(C, signer, txs.slice(g, g + 8), { spend, extra: extra.slice(g, g + 8), onSent: (i, sig) => log(h("span", {}, `✓ ${labels[g + i]} `, h("a", { href: `https://explorer.solana.com/tx/${sig}?cluster=${C.name === "devnet" ? "devnet" : "custom"}` }, sig.slice(0, 16) + "…"))) });
+      words: `${hasCreate ? `Create attestation ${address} about ${t.subject} (its account's rent, ${(rent / 1e9).toFixed(5)} SOL, and its deposit escrow's come back when you close it)` : `Continue attestation ${address}`}${hasSeal ? `; Seal it, which moves the deposit (${tokens(deposit)} now, at most ${tokens(most)} if readings vanish meanwhile) into its escrow` : ""}.` };
+    try {
+      await sendAll(C, signer, txs.slice(g, g + 8), { spend, extra: extra.slice(g, g + 8),
+        onSigned: (sigs, lastValid) => {
+          if (hasCreate) pending.set(key, { attestation: address, createSig: sigs[0], lastValid });
+          log(h("span", {}, `signed ${sigs.length} transaction${sigs.length > 1 ? "s" : ""}: `, sigs.map((x, i) => [i ? ", " : "", `${labels[g + i]} `, explorerTx(x)])));
+        },
+        onConfirmed: (i, sig) => {
+          if (hasCreate && i === 0) pending.set(key, { ...pending.get(key), created: true });
+          log(h("span", {}, `✓ ${labels[g + i]} `, explorerTx(sig)));
+        } });
+    } catch (e) {
+      if (e instanceof SendError) {
+        if (hasCreate && e.index === 0 && e.outcome !== "unknown") pending.drop(key);
+        throw new Error(`${e.outcome === "unknown" ? "outcome unknown" : e.outcome}: ${e.message}. Press Attest again: it reads attestation ${address} from the chain and sends only what is missing.`);
+      }
+      throw e;
+    }
   }
-  const link = shareLink(att.address);
+  pending.drop(key);
+  const link = shareLink(address);
   log(h("span", {}, "sealed. The link to share: ", h("a", { href: link }, link)), "ok");
   history.replaceState(null, "", link);
-  await watch(att.address);
+  await watch(address);
 }
 
-function countFilled(fillable, quorum) {
-  const per = new Map();
-  for (const f of fillable) per.set(f.index, Math.min(quorum, (per.get(f.index) || 0) + 1));
-  return [...per.values()].reduce((n, x) => n + x, 0);
-}
+const popcount = (x) => { let n = 0; for (let v = x; v; v &= v - 1) n++; return n; };
 
 /** Read the attestation every 20 s until it is no longer OPEN (each read is one call). */
 async function watch(address) {

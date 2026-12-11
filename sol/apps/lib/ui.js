@@ -25,20 +25,28 @@ export const yes = (ok, what) => h("span", { class: ok ? "ok" : ok === false ? "
 export const addr = (a, href) => (a ? (href ? h("a", { href, class: "addr" }, a) : h("span", { class: "addr" }, a)) : h("span", { class: "dim" }, "none"));
 export const short = (a) => (a ? `${a.slice(0, 4)}…${a.slice(-4)}` : "—");
 
-/** DREGG (or any 6-decimal token) base units in words. */
-export function tokens(n, decimals = 6, sym = "DREGG") {
+/** The token's decimals, as its mint says (`chain.js` `loadMint`, at the page's start). Until they
+ *  are read no amount is parsed, and none is shown as anything but base units. */
+export const money = { decimals: null };
+
+/** Base units of the cluster's token (DREGG, or a custom deployment's) in words. */
+export function tokens(n, decimals = money.decimals, sym = "DREGG") {
   if (n == null) return "—";
+  if (decimals == null) return `${BigInt(n)} base units (the mint's decimals are not read yet)`;
   const d = 10n ** BigInt(decimals), big = BigInt(n);
-  const frac = (big % d).toString().padStart(decimals, "0").replace(/0+$/, "");
+  const frac = decimals ? (big % d).toString().padStart(decimals, "0").replace(/0+$/, "") : "";
   return `${big / d}${frac ? "." + frac : ""} ${sym}`;
 }
-/** Whole DREGG (a decimal string) to base units. */
-export function units(s, decimals = 6) {
+/** Whole tokens (a decimal string) to base units, at the mint's decimals; refused past a u64. */
+export function units(s, decimals = money.decimals) {
+  if (decimals == null) throw new Error("the token's decimals are not known yet (its mint is not read)");
   const m = /^\s*([0-9]+)(?:\.([0-9]*))?\s*$/.exec(String(s));
   if (!m) throw new Error(`${s}: not an amount`);
+  if ((m[2] || "").length > decimals) throw new Error(`${s}: at most ${decimals} decimals`);
   const frac = (m[2] || "").padEnd(decimals, "0");
-  if (frac.length > decimals) throw new Error(`${s}: at most ${decimals} decimals`);
-  return BigInt(m[1]) * 10n ** BigInt(decimals) + BigInt(frac || "0");
+  const v = BigInt(m[1]) * 10n ** BigInt(decimals) + BigInt(frac || "0");
+  if (v >= 1n << 64n) throw new Error(`${s}: more than a u64 of base units`);
+  return v;
 }
 
 export const when = (t) => (t ? new Date(t * 1000).toISOString().replace("T", " ").replace(".000Z", " UTC") : "—");

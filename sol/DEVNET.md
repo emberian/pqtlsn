@@ -273,7 +273,7 @@ isolation headers) in headless Chromium, its throwaway key funded 0.02 SOL from 
 sessions, each a self request of `pqtlsn prove --cluster devnet --seat <the tab's seat> --seat-direct` from the Mac
 (asymmetric engine, api.kraken.com), every one FULFILLED, settled, its seat paid 300 DREGG and closed, and its receipt
 valid pinned to the tab's ML-DSA-87 key: the worker in `mode=jspi` over WebRTC Direct, WebTransport and `wss://`;
-`mode=sab` over WebRTC Direct and `wss://`; the default mode over WebRTC Direct; and a fact (`--fact at-least:1`) over
+`mode=sab` over WebRTC Direct and `wss://`; the default mode over WebRTC Direct; and one more over
 WebRTC Direct (sessions 26 to 92 s). The explorer read the unclosed request above in 9 RPC calls (its budget is 5 plus
 one per transaction: 4), with no HTTP 429. The published site is still `66a785c`'s, whose seat page does not read
 `PQSLSEA2` seats; it is republished once a head that builds only what is ready is gated.
@@ -637,26 +637,6 @@ valid pinned to the tab's ML-DSA-87 key, the tab's owner paid the 300 DREGG seat
 The tab's release is a legacy transaction (the page signs legacy only). On `f5051fe` the same run had failed
 twice on HTTP 429 (below); the second attempt's request `HfZ3YKLvhAHcHF1HsbhqSMAGR4WGpGmrJQ5uuef18xgW` was
 released by the tab before the prover died, and was opened by hand, FULFILLED.
-
-### A fact
-
-api.npmjs.org `/downloads/point/last-week/left-pad`, `--fact at-least:1000000 --subject-pointer /package`,
-asymmetric engine, the bb2 seat; on program `2d81db5`, binaries `f5051fe`. Request
-`5t7jVv3mz5EFSvQo6gkVbEAGZa5dnCcm78gRHtRLZCpM`, FULFILLED: true, subject `"left-pad"`, wall 37 s (session
-32.2 s: garble-ahead 9.7 s and 13.1 MB, release phase 10.5 s). `fact_consumer` took it: `TAKEN: left-pad
-at-least:1000000 is true (Date 1796934240, 33 s old)`.
-
-| step | CU | fee (lamports) | tx | transaction |
-|---|---:|---:|---|---|
-| create_request | 18,625 | 5,000 | v1 | [3GCYm5Y6GU…](https://explorer.solana.com/tx/3GCYm5Y6GURAgvANyY8B6yyefweqgpoELNNrWVDzhvrbr7CVuQuqGwcfQCgoQRqjfV6r5yHi9TWpiTL8bFaTGpFb?cluster=devnet) |
-| commit | 13,156 | 5,000 | legacy | [33DEGTYeiU…](https://explorer.solana.com/tx/33DEGTYeiU4HJVbDgKv4WVnhkhfnQABPTYq45LfTfm3oDpNMXP7s3UheDqnuLVWFUrHdZ6UwxxEYArioFNHdU2KR?cluster=devnet) |
-| write | 510 | 5,000 | v1 | [4cK5N3QW5A…](https://explorer.solana.com/tx/4cK5N3QW5ATjr4KtbNVvjf5Vk3ZzbRCHqxAmsD7fAzF1MUKGCZ5RqUKgXb9j61jnaJpm1SV2sszaUseo7CUKNYfC?cluster=devnet) |
-| seal | 2,004 | 5,000 | legacy | [2NRnQAJy9s…](https://explorer.solana.com/tx/2NRnQAJy9sUi2PgXoBEWGcXFpF2suhE1mVZYGLpRQ3FQNdQAdY8WswvA4Xid1Z6w2TB1g3uvuR4hFvaGtMNzWQPV?cluster=devnet) |
-| post_fact | 1,270 | 5,000 | legacy | [2xFNkFxmsV…](https://explorer.solana.com/tx/2xFNkFxmsVmAUs34iqaur5hukTJk2DuE82q7WxapY4YjjkJg1d32t7Q4qem5KnCxVDrsg8WG9qUSZKvCEGDD8oNv?cluster=devnet) |
-| fact_release | 63,532 | 5,000 | v1 | [5sACVjBE5e…](https://explorer.solana.com/tx/5sACVjBE5eGMgZyNNAdVaY1t3qRtTpbAdXTDvUi3dvnRzYe6ArYTAhGvtvnqETM14eryx8uDnqYWHRX1YhkyffuW?cluster=devnet) |
-| settle | 6,668 | 5,000 | legacy | [4NfZjkw8bc…](https://explorer.solana.com/tx/4NfZjkw8bc49JQQpK2Ch4vcppmez7HMKz73oyseVGnJQ3p6FWdwy3ymwyTAU5KKhaX2uL6djRcqwT6oYAXNvQEPv?cluster=devnet) |
-| close_buffer | 948 | 5,000 | legacy | [2m6qPSBSLZ…](https://explorer.solana.com/tx/2m6qPSBSLZbUyUknbA7mMAsSiJ3Ws1wmDNcGLQzdvqp1ZpQas2uTnUoy93mm5QioqQp342KemVMgNm2PspuF7gxB?cluster=devnet) |
-| close_request | 4,813 | 5,000 | legacy | [ioRdwJ3kVf…](https://explorer.solana.com/tx/ioRdwJ3kVfr5RjnZfptiiAcPzTVdnccuVQbMtSMTocyAyKnd3BAehQgRTRz2kEfY45Fei17X3ZyUDCvyaDCCCKy?cluster=devnet) |
 
 ### A pool request served by the prover daemon on bb2, naming its prover
 

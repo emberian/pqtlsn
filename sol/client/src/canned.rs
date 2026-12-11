@@ -5,9 +5,9 @@
 //! RFC 8446 key schedule, independently of the program's own code.
 
 use pqtlsn_crypto::{aead, kdf::HashAlg, keccak::Keccak256, tls13};
-use pqtlsn_sol_wire::digest;
-use pqtlsn_sol_wire::records::buffer_commitment;
 use pqtlsn_sol_wire::statement::{Release, Statement, ENGINE_AUTHENTICATED_SHARED};
+use pqtlsn_wire::digest;
+use pqtlsn_wire::records::buffer_commitment;
 
 /// What the server sends after the handshake.
 #[derive(Clone, Debug)]
@@ -115,7 +115,7 @@ pub struct Context {
 }
 
 pub fn session(ctx: &Context, sats: [u8; 32], sid: [u8; 32], records: Vec<Vec<u8>>) -> Session {
-    use pqtlsn_sol_wire::Keccak;
+    use pqtlsn_wire::Keccak;
     let resp_commit = buffer_commitment(&Keccak256, &records.iter().map(Vec::as_slice).collect::<Vec<_>>());
     let _ = sid;
     let pad = Keccak256.hashv(&[b"canned/pad", &sats]);

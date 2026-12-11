@@ -394,8 +394,8 @@ function settlementView(g) {
 
 // The request's policy in the table of combinations (`combination`, codec.js): what serves it, or
 // the rule that refuses it with the rule's message.
-function combinationWords(H, policy) {
-  const row = combination(ctx.C, H, policy);
+function combinationWords(H) {
+  const row = combination(ctx.C, H);
   if (!row) return h("span", { class: "warn" }, "a policy the table of combinations does not have: no session serves it");
   if (row.refused) return h("span", { class: "warn" }, `refused by the table (${row.refused}): ${row.why}`);
   return `${row.shape} request, check ${row.check}: served under the ${row.engines.join(" or ")} engine by a ${row.seats.join(", ")} seat`;
@@ -419,8 +419,7 @@ function requestFields(r) {
     ["fees", `prover ${tokens(H.PROVER_FEE)}, seat ${tokens(H.SEAT_FEE)}`],
     ["builders' share", `${tokens(H.BUILDER_ON_PROVER)} with the prover's fee, ${tokens(H.BUILDER_ON_SEAT)} with the seat's (${L.L.request_consts.BUILDER_BPS / 100}% of each fee paid); escrowed in all ${tokens(owed)}`],
     ["prover paid", H.PROVER_PAY === L.L.prover_pay.ON_MATCH ? "only when every query matched" : "on any answer"],
-    ["policy", r.policy ? `fact: the value ${r.policy.predicate.toLowerCase().replace("_", " ")} ${ascii(r.policy.constant)}${r.policy.subject ? ", about the subject in query 1" : ""}` : "full disclosure: the response is released"],
-    ["combination", combinationWords(H, r.policy)],
+    ["combination", combinationWords(H)],
     ["created", slotWhen(H.CREATED_SLOT)], ["deadline", slotWhen(H.DEADLINE_SLOT)], ["claimed", slotWhen(H.CLAIM_SLOT)], ["committed", slotWhen(H.COMMIT_SLOT)],
     ["concluded", slotWhen(H.RESULT_SLOT)], ["server's Date", H.RESULT_DATE ? when(Number(H.RESULT_DATE)) : "—"], ["settled", slotWhen(H.SETTLE_SLOT)],
     ["records", `${H.N_RECORDS} records, ${H.BUFFER_LEN} bytes in buffer `, plainKey(H.BUFFER)],
@@ -632,27 +631,25 @@ async function viewSeat(out, addr, show, alive, before = null) {
       per.set(roles.request, p);
     }
   }
-  // A seat is silent on a request only if the response was sealed (Seal, or PostFact under a fact)
-  // and it released nothing: read those requests' own transactions to tell (the seat is not named in
+  // A seat is silent on a request only if the response was sealed (Seal) and it released nothing: read those requests' own transactions to tell (the seat is not named in
   // Seal). A request committed but never sealed never asked the seat for anything.
   for (const p of per.values()) {
-    if (p.steps.includes("RELEASE") || p.steps.includes("FACT_RELEASE") || !p.steps.includes("COMMIT")) continue;
+    if (p.steps.includes("RELEASE") || !p.steps.includes("COMMIT")) continue;
     if (!alive()) return;
     status(`reading request ${p.request.slice(0, 8)}… to tell a silence from a request never sealed`);
     const g = gather(await history(ctx.rpc, L, P(), p.request), p.request);
-    p.sealed = !!g.seal || g.other.some((x) => x.d.name === "POST_FACT");
+    p.sealed = !!g.seal;
   }
   const verdict = (p) => {
     const st = p.steps;
     if (st.includes("RELEASE")) return h("span", { class: "ok" }, "released the key");
-    if (st.includes("FACT_RELEASE")) return h("span", { class: "ok" }, "released the fact");
     if (!st.includes("COMMIT")) return h("span", { class: "dim" }, "no response was committed");
     if (p.sealed) return h("span", { class: "bad" }, "silent: the response was sealed and the seat released nothing");
     return h("span", { class: "dim" }, "never asked: the response was committed but never sealed");
   };
   const list = [...per.values()].sort((a, b) => b.first - a.first);
-  const silent = list.filter((p) => p.sealed && !p.steps.includes("RELEASE") && !p.steps.includes("FACT_RELEASE")).length;
-  const released = list.filter((p) => p.steps.includes("RELEASE") || p.steps.includes("FACT_RELEASE")).length;
+  const silent = list.filter((p) => p.sealed && !p.steps.includes("RELEASE")).length;
+  const released = list.filter((p) => p.steps.includes("RELEASE")).length;
   out.append(h("p", {}, `${released} release${released === 1 ? "" : "s"}, ${silent} silence${silent === 1 ? "" : "s"}, in the transactions read.`));
   out.append(h("h2", {}, `Requests that named this seat (${list.length}, from ${before ? "an earlier page of " : "its latest "}${events.length} transactions)`),
     table(["request", "what the seat did", "instructions naming it"], list.map((p) => h("tr", {}, h("td", {}, addrLink("request", p.request)), h("td", {}, verdict(p)), h("td", {}, p.steps.join(", "))))),

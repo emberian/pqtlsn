@@ -3,7 +3,7 @@
 //! signed-message shape the seats use. Every check is shown to refuse a receipt that violates it.
 //! Also: the server flight is delimited by its `Finished`, however slowly it arrives.
 
-mod common;
+use pqtlsn_test_support as common;
 
 use common::server::{ServerFault, RESPONSE, SLOW_GAP};
 use common::{run_against_test_server, test_pki};

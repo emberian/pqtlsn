@@ -318,7 +318,7 @@ fn servable(c: &Config, me: &[u8; 32], d: &[u8], slot: u64) -> Result<(String, R
     }
     // The statement names the URL's host and the key the server presents; the program checks it
     // against SERVER_ID at Commit.
-    let id = pqtlsn_sol_wire::digest::server_id(&pqtlsn_crypto::keccak::Keccak256, url.host.as_bytes(), &key_at(d, rq::SPKI_SHA256));
+    let id = pqtlsn_wire::digest::server_id(&pqtlsn_crypto::keccak::Keccak256, url.host.as_bytes(), &key_at(d, rq::SPKI_SHA256));
     if id != Some(key_at(d, rq::SERVER_ID)) {
         return Err("its SERVER_ID is not its URL's host with its pinned key".into());
     }
@@ -731,7 +731,7 @@ mod tests {
         let (t, _) = super::super::template_encoded(&u, &[], &[], None, false).unwrap();
         d[rq::TEMPLATE..rq::TEMPLATE + 32].copy_from_slice(&pqtlsn_tls::request::template_digest(&t));
         d[rq::SPKI_SHA256..rq::SPKI_SHA256 + 32].copy_from_slice(&[0x5b; 32]);
-        let id = pqtlsn_sol_wire::digest::server_id(&pqtlsn_crypto::keccak::Keccak256, u.host.as_bytes(), &[0x5b; 32]).unwrap();
+        let id = pqtlsn_wire::digest::server_id(&pqtlsn_crypto::keccak::Keccak256, u.host.as_bytes(), &[0x5b; 32]).unwrap();
         d[rq::SERVER_ID..rq::SERVER_ID + 32].copy_from_slice(&id);
         d
     }

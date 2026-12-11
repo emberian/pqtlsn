@@ -10,7 +10,6 @@ use crate::error::{MpcError, Result};
 use pqtlsn_crypto::jorts::JortsKey;
 use pqtlsn_crypto::mldsa;
 use pqtlsn_crypto::rng::Prg;
-use pqtlsn_sol_wire::fact::FactRelease;
 use pqtlsn_sol_wire::jorts;
 use pqtlsn_sol_wire::release::SeatRelease;
 use std::collections::HashMap;
@@ -37,14 +36,6 @@ pub trait Identity: Send + Sync {
     /// A Jorts Everyday80 signature releasing this seat's masked secret ([`SeatRelease::digest`]) for the
     /// statement `message`, whose digest `rel` names; refused by a seat without such a key.
     fn release_jorts(&self, _message: &[u8], _rel: &SeatRelease) -> Result<Vec<u8>> {
-        Err(MpcError::Refused("this seat holds no Jorts key"))
-    }
-
-    /// A Jorts Everyday80 signature releasing a fact ([`FactRelease::digest`], `crate::fact`) under
-    /// the same once-per-request journal as [`Identity::release_jorts`]; refused by a seat without
-    /// such a key. `message` is the statement message it releases for, as for
-    /// [`Identity::release_jorts`].
-    fn release_fact_jorts(&self, _message: &[u8], _rel: &FactRelease) -> Result<Vec<u8>> {
         Err(MpcError::Refused("this seat holds no Jorts key"))
     }
 }
@@ -95,10 +86,6 @@ impl Identity for SeatIdentity {
     fn release_jorts(&self, _message: &[u8], rel: &SeatRelease) -> Result<Vec<u8>> {
         self.jorts.as_ref().ok_or(MpcError::Refused("this seat holds no Jorts key"))?.release(rel)
     }
-
-    fn release_fact_jorts(&self, _message: &[u8], rel: &FactRelease) -> Result<Vec<u8>> {
-        self.jorts.as_ref().ok_or(MpcError::Refused("this seat holds no Jorts key"))?.release_fact(rel)
-    }
 }
 
 /// A Jorts Everyday80 key ([`pqtlsn_crypto::jorts`]) with the journal that keeps it sound. The key
@@ -134,7 +121,7 @@ struct JortsState {
 /// seed)`, public seed the first 20 bytes of `Keccak-256("pqtlsn/jorts/pk" || seed)`.
 #[must_use]
 pub fn jorts_key_from_seed(seed: &[u8; 32]) -> JortsKey {
-    use pqtlsn_sol_wire::Keccak;
+    use pqtlsn_wire::Keccak;
     let h = pqtlsn_crypto::keccak::Keccak256;
     let pk = h.hashv(&[b"pqtlsn/jorts/pk", seed]);
     JortsKey::generate(h.hashv(&[b"pqtlsn/jorts/sk", seed]), pk[..jorts::N].try_into().expect("20 of 32"))
@@ -264,12 +251,6 @@ impl JortsSeat {
         self.release_digest(&rel.request, &rel.statement_digest, rel.digest(&pqtlsn_crypto::keccak::Keccak256))
     }
 
-    /// Sign a fact release ([`FactRelease`]) as [`JortsSeat::release`] signs a secret release: one
-    /// release (of either kind) per request account and statement, journaled first.
-    pub fn release_fact(&self, rel: &FactRelease) -> Result<Vec<u8>> {
-        self.release_digest(&rel.request, &rel.statement_digest, rel.digest(&pqtlsn_crypto::keccak::Keccak256))
-    }
-
     fn release_digest(&self, request: &[u8; 32], statement_digest: &[u8; 32], digest: [u8; 32]) -> Result<Vec<u8>> {
         let mut st = self.state.lock().map_err(|_| MpcError::Protocol("Jorts state"))?;
         if let Some(bound) = st.legacy.get(request) {
@@ -374,34 +355,6 @@ mod tests {
         assert!(seat.release(&b).is_err());
         assert_eq!(seat.release(&a).unwrap(), sa);
         assert_eq!(verify(&pk, &rel(3, 1), &seat.release(&rel(3, 1)).unwrap()), Some(2));
-        let _ = std::fs::remove_file(&path);
-    }
-
-    /// A fact release shares the secret release's journal: one release of either kind per request
-    /// account and statement; the same fact release again is the journaled signature; a fact
-    /// release for another output (another posted fact) is refused.
-    #[test]
-    fn a_fact_release_is_journaled_with_the_share_releases() {
-        let path = journal("fact");
-        let seat = JortsSeat::new(JortsKey::generate([7; 32], [8; jorts::N]), Some(&path)).unwrap();
-        let pk = seat.public_key();
-        let fact = |r: SeatRelease, f: u8| FactRelease {
-            program_id: r.program_id,
-            request: r.request,
-            statement_digest: r.statement_digest,
-            resp_commit: r.resp_commit,
-            n_records: r.n_records,
-            fact: [f; 32],
-        };
-        let (a, b) = (rel(1, 1), rel(2, 1));
-        let fa = fact(a, 1);
-        let sig = seat.release_fact(&fa).unwrap();
-        assert_eq!(jorts::verify(&Keccak256, &pk, &fa.digest(&Keccak256), sig.as_slice().try_into().unwrap()), Some(0));
-        assert_eq!(seat.release_fact(&fa).unwrap(), sig);
-        assert!(seat.release_fact(&fact(a, 2)).is_err(), "another fact for the same request and statement");
-        assert!(seat.release(&a).is_err(), "a secret release after a fact release");
-        seat.release(&b).unwrap();
-        assert!(seat.release_fact(&fact(b, 1)).is_err(), "a fact release after a secret release");
         let _ = std::fs::remove_file(&path);
     }
 

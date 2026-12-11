@@ -143,7 +143,7 @@ jobs:
             cargo-build-sbf --arch v3 --sbf-out-dir "$RUNNER_TEMP/prev-so" -- --locked --ignore-rust-version)
           cp "$RUNNER_TEMP/prev-so/pqtlsn_sol_program.so" target/deploy/upgrade/pqtlsn_sol_program_v11.so
           # This tree's programs, as deployed.
-          for c in program consumer bench escrow sentry lockfile; do
+          for c in program consumer bench sentry lockfile; do
             (cd "$c" && cargo-build-sbf --arch v3 -- --locked --ignore-rust-version)
           done
           # The test-root build the attested-seat tests load (sol/client/tests/attest.rs; sol/DEPLOY.md,
@@ -152,6 +152,10 @@ jobs:
           (cd program && env -u PQTLSN_TEST_ROOT_PROGRAM SOL_PQTLSN_DREGG_MINT=BZJ9BuNDntUS6Kg5pDkA9y2UDeuHyvMbw7YXsF9QMeBB \
             cargo-build-sbf --arch v3 --sbf-out-dir ../target/deploy/attest-test --features attest-test-root -- --locked --ignore-rust-version)
           mv target/deploy/attest-test/pqtlsn_sol_program.so target/deploy/pqtlsn_sol_program_attest_test.so
+          # The escrow as its LiteSVM tests load it: reading the base program at [0x9d; 32]
+          # (sol/client/tests/escrow.rs). It reads one deployment, fixed at build: no build without one.
+          (cd escrow && PQTLSN_ESCROW_BASE_PROGRAM=BcGQUH7bqpdZuDGgUuDFgSAmKw2bjynjj4e29g34JJdz \
+            cargo-build-sbf --arch v3 --sbf-out-dir ../target/deploy/litesvm -- --locked --ignore-rust-version)
           # pqtlsn-feeds as its LiteSVM tests load it: reading the base program at [0x9d; 32] on a
           # cluster of genesis [7; 32] (sol/client/tests/feeds.rs).
           (cd feeds/program && PQTLSN_FEEDS_BASE_PROGRAM=BcGQUH7bqpdZuDGgUuDFgSAmKw2bjynjj4e29g34JJdz \

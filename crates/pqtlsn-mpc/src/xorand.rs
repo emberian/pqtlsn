@@ -384,21 +384,10 @@ pub enum Artifact {
     GateL1024M1024,
     GateL2048M1280,
     GateL2048M352,
-    /// The decimal-digit class of a byte: input `j` is bit `j` of `v`, the output
-    /// `0x30 <= v <= 0x39`. Theorem `PqTlsn.Circuit.Fact.digit_circuit_eval` (all 256 bytes). 5 AND.
-    DigitClass,
-    /// The JSON string-content class of a byte: input `j` is bit `j` of `v`, the output
-    /// `0x20 <= v <= 0x7e`, `v != '"'`, `v != '\'`. Theorem
-    /// `PqTlsn.Circuit.Fact.strClass_circuit_eval` (all 256 bytes). 25 AND.
-    JsonStrClass,
-    /// One most-significant-first step of comparing two 4-bit digits: inputs `a` (bits 0..3), `b`
-    /// (4..7), `gt` (8), `eq` (9); outputs `gt xor (eq and a > b)`, `eq and a = b`. Theorem
-    /// `PqTlsn.Circuit.Fact.step_circuit_eval` (all 1024 inputs). 12 AND.
-    DecStep,
 }
 
 impl Artifact {
-    pub const ALL: [Self; 48] = [
+    pub const ALL: [Self; 45] = [
         Self::Sha256Compress,
         Self::Sha512Compress,
         Self::KeccakF1600,
@@ -444,9 +433,6 @@ impl Artifact {
         Self::GateL1024M1024,
         Self::GateL2048M1280,
         Self::GateL2048M352,
-        Self::DigitClass,
-        Self::JsonStrClass,
-        Self::DecStep,
     ];
 
     /// The decode circuit for `parties` shares rounded to `bits` bits, if one is emitted.
@@ -511,9 +497,6 @@ impl Artifact {
             Self::GateL1024M1024 => "gate_l1024_m1024",
             Self::GateL2048M1280 => "gate_l2048_m1280",
             Self::GateL2048M352 => "gate_l2048_m352",
-            Self::DigitClass => "digit_class",
-            Self::JsonStrClass => "json_str_class",
-            Self::DecStep => "dec_step",
         }
     }
 
@@ -566,9 +549,6 @@ impl Artifact {
             Self::GateL1024M1024 => include_str!("../artifacts/gate_l1024_m1024.xorand"),
             Self::GateL2048M1280 => include_str!("../artifacts/gate_l2048_m1280.xorand"),
             Self::GateL2048M352 => include_str!("../artifacts/gate_l2048_m352.xorand"),
-            Self::DigitClass => include_str!("../artifacts/digit_class.xorand"),
-            Self::JsonStrClass => include_str!("../artifacts/json_str_class.xorand"),
-            Self::DecStep => include_str!("../artifacts/dec_step.xorand"),
         }
     }
 
@@ -824,16 +804,6 @@ pub enum Program {
     KsMsGatedN5,
     KsA1GatedN5,
     KsA2GatedN5,
-    /// Twenty digit bytes `A` (input `8 j + b`) against twenty constant nibbles `B` (input
-    /// `160 + 4 j + b`), most significant first: output `j < 20` is the digit class of `A_j`,
-    /// output 20 is `value(A) > value(B)`, output 21 is `value(A) = value(B)` (on digits; the shorter
-    /// operand is padded with leading zeros by the caller). Theorems
-    /// `PqTlsn.Circuit.Fact.decCmp_eval`, `decCmp_numeric`. 340 AND.
-    DecCmp20,
-    /// Keccak-256 of a message of at most 134 bytes from its padded 136-byte block
-    /// (`m ‖ 0x01 ‖ 0 … ‖ 0x80`, input `8 i + b` bit `b` of block byte `i`); output `8 i + b` is
-    /// bit `b` of digest byte `i`. Theorem `PqTlsn.Circuit.Fact.fieldKeccak_eval`.
-    FieldKeccak256,
     /// The request record's Poly1305 tag for `n` computing parties (`crate::reqtag`), released only
     /// when the ladder checks: inputs `r` (0, 130 bits), `s` (130, 128), `λ1` (258), `λ2` (388),
     /// then party `i`'s block at `518 + (650 + 130 n) i`: `A_i, B_i, C_i, Δ_i, K_i` and its MAC
@@ -851,7 +821,7 @@ pub enum Program {
 }
 
 impl Program {
-    pub const ALL: [Self; 65] = [
+    pub const ALL: [Self; 63] = [
         Self::HandshakeN2K6,
         Self::HandshakeN2K7,
         Self::HandshakeN3K6,
@@ -911,8 +881,6 @@ impl Program {
         Self::KsMsGatedN5,
         Self::KsA1GatedN5,
         Self::KsA2GatedN5,
-        Self::DecCmp20,
-        Self::FieldKeccak256,
         Self::ReqTagN2,
         Self::ReqTagN3,
         Self::ReqTagN4,
@@ -1056,8 +1024,6 @@ impl Program {
             Self::KsMsGatedN5 => "ks_ms_gated_sha256_n5",
             Self::KsA1GatedN5 => "ks_a1_gated_sha256_n5",
             Self::KsA2GatedN5 => "ks_a2_gated_sha256_n5",
-            Self::DecCmp20 => "dec_cmp20",
-            Self::FieldKeccak256 => "field_keccak256",
             Self::ReqTagN2 => "req_tag_n2",
             Self::ReqTagN3 => "req_tag_n3",
             Self::ReqTagN4 => "req_tag_n4",
@@ -1127,8 +1093,6 @@ impl Program {
             Self::KsMsGatedN5 => include_str!("../artifacts/ks_ms_gated_sha256_n5.prog"),
             Self::KsA1GatedN5 => include_str!("../artifacts/ks_a1_gated_sha256_n5.prog"),
             Self::KsA2GatedN5 => include_str!("../artifacts/ks_a2_gated_sha256_n5.prog"),
-            Self::DecCmp20 => include_str!("../artifacts/dec_cmp20.prog"),
-            Self::FieldKeccak256 => include_str!("../artifacts/field_keccak256.prog"),
             Self::ReqTagN2 => include_str!("../artifacts/req_tag_n2.prog"),
             Self::ReqTagN3 => include_str!("../artifacts/req_tag_n3.prog"),
             Self::ReqTagN4 => include_str!("../artifacts/req_tag_n4.prog"),

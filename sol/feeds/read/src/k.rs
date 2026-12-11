@@ -8,7 +8,8 @@
 //! key's path to a root the Latests carry, and that the leaf was never used on-chain. One fetch
 //! covers `64 × 1,024 = 65,536` signed values.
 
-use pqtlsn_sol_wire::{jorts, Keccak};
+use pqtlsn_sol_wire::jorts;
+use pqtlsn_wire::Keccak;
 
 /// Keys under one root.
 pub const KEYS: usize = 64;

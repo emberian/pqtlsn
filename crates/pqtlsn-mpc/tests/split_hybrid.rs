@@ -5,7 +5,7 @@
 //!
 //! `cargo test -p pqtlsn-mpc --features fault-injection --test split_hybrid -- --test-threads=1`
 
-mod common;
+use pqtlsn_test_support as common;
 
 use common::server::{ServerFault, RESPONSE};
 use common::{key_schedule, run_against_test_server, serial, test_pki, HOST};

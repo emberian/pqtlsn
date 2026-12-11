@@ -9,9 +9,10 @@
 
 use pqtlsn_sol_extract::{Query, Seg, TYPE_NUMBER, TYPE_STRING};
 use pqtlsn_sol_wire::account::{request as rq, seat as st};
+use pqtlsn_sol_wire::ix;
 use pqtlsn_sol_wire::release::SeatRelease;
 use pqtlsn_sol_wire::statement::{Release, Statement};
-use pqtlsn_sol_wire::{digest, fact, ix, Keccak};
+use pqtlsn_wire::{digest, Keccak};
 
 struct H;
 impl Keccak for H {
@@ -85,11 +86,9 @@ fn main() {
     put(&mut r, rq::TEMPLATE_LEN, &(template.len() as u16).to_le_bytes());
     let tl = r.len() - template.len();
     put(&mut r, tl, template);
-    let policy = fact::FactPolicy::new(fact::AT_LEAST, b"1000").expect("policy").with_subject().to_bytes();
-    put(&mut r, rq::FACT_POLICY, &policy);
     out.push(format!(
         "\"request\":{{\"data\":\"{}\",\"STATE\":{},\"N_QUERIES\":2,\"PROVER_PAY\":{},\"PROVER_FEE\":\"2000000\",\"BUILDER_ON_PROVER\":\"{}\",\"url\":\"https://example.com/time\",\
-         \"value0\":\"1796934029\",\"code1\":48,\"template\":\"{}\",\"q0\":[\"result\",\"unixtime\"],\"q1\":[\"items\",2,\"name\"],\"policy\":{{\"predicate\":\"AT_LEAST\",\"constant\":\"1000\",\"subject\":true}}}}",
+         \"value0\":\"1796934029\",\"code1\":48,\"template\":\"{}\",\"q0\":[\"result\",\"unixtime\"],\"q1\":[\"items\",2,\"name\"]}}",
         hex(&r),
         rq::FULFILLED,
         rq::PAY_ON_MATCH,
@@ -121,10 +120,8 @@ fn main() {
         claim_window: 150,
         mode: rq::MODE_POOL,
         shape: rq::SHAPE_JOINT,
-        disclosure: rq::DISCLOSE_FULL,
         prover_pay: rq::PAY_ON_MATCH,
         check: 0,
-        fact_policy: [0; rq::FACT_POLICY_LEN],
         prover: [0; 32],
         spki_sha256: [0x66; 32],
         server_name: b"example.com",

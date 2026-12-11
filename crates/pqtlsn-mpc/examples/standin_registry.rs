@@ -17,8 +17,7 @@
 //! port 443 (the feeds keeper, `pqtlsn-sol feeds keep`) needs `0.0.0.0` with `PORT` 443 on macOS,
 //! which lets an unprivileged process take a low port on the wildcard address only.
 
-#[path = "../tests/common/mod.rs"]
-mod common;
+use pqtlsn_test_support as common;
 
 use common::server::{pki_from_der, pki_named, serve_forever_with};
 use pqtlsn_crypto::tls13::{CipherSuite, NamedGroup};

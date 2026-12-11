@@ -42,7 +42,7 @@ This runs a real session against a live API (api.kraken.com's public time endpoi
 in mode A (the requester is its own prover). The seat reads the local validator at `confirmed`.
 
 Needs: Rust (`rustup`), `curl`, `openssl`, a few GB of free memory (measured peaks: 1.39 GB for prover and notary together in one process under the authenticated engine (README, "Live servers"), 0.56 to 0.66 GB for the prover alone under the asymmetric engine ("Tails", below)),
-and network access to api.kraken.com (and api.npmjs.org for the fact, step 8).
+and network access to api.kraken.com.
 
 ```sh
 # 1. Toolchains. The repository builds with the pinned nightly. Agave 4.0.2 brings cargo-build-sbf; Agave 4.5
@@ -60,9 +60,9 @@ export PATH="$HOME/agave-4.5.0-rc.1/solana-release/bin:$HOME/agave-4.0.2/solana-
 
 # 2. Build: the prover and seats, the client, the program.
 cargo build --release -p pqtlsn-cli
-(cd sol && cargo build --release -p pqtlsn-sol-client --bins --example fact_consumer)
+(cd sol && cargo build --release -p pqtlsn-sol-client --bins)
 (cd sol/program && cargo-build-sbf --arch v3 -- --ignore-rust-version)
-P=$R/target/release/pqtlsn; S=$R/sol/target/release/pqtlsn-sol; FC=$R/sol/target/release/examples/fact_consumer
+P=$R/target/release/pqtlsn; S=$R/sol/target/release/pqtlsn-sol
 
 # 3. A validator with a DREGG-shaped mint and a funded token account for the payer.
 W=$(mktemp -d) && cd "$W"
@@ -120,29 +120,7 @@ $S close-buffer "${C[@]}" --request $REQ   # the buffer's rent to the prover; cl
 $S close-request "${C[@]}" --request $REQ --token $TOK
 $P verify receipt.pqtlsn                 # the same session as an off-chain receipt
 
-# 8. A fact instead of the response: "api.npmjs.org counted at least 1,000,000 downloads of left-pad last week",
-#    about the package named beside the count. The chain gets the fact and the package's name, never the
-#    response; the seat sees every response byte but the count. `pqtlsn prove` creates the request, runs the
-#    session with the seat (asymmetric engine), commits the records with no pad and posts the fact; the seat
-#    checks the proof and the post, and its own FactRelease concludes the request.
-NPM=https://api.npmjs.org/downloads/point/last-week/left-pad
-NSPKI=$($P probe api.npmjs.org:443 | grep -o '"server_key_spki_sha256": *"[0-9a-f]*"' | head -1 | grep -o '[0-9a-f]\{64\}')
-$P prove --rpc 127.0.0.1:18899 --confirmed --program $PROG --keypair payer.json --sol-client $S \
-  --seat $SEAT --seat-tcp 127.0.0.1:47910 --engine asymmetric --token $TOK --spki $NSPKI --url $NPM \
-  --pointer /downloads --fact at-least:1000000 --subject-pointer /package --no-settle --work fact > fact.json
-FREQ=$(grep -o '"request": *"[1-9A-HJ-NP-Za-km-z]*"' fact.json | grep -o '[1-9A-HJ-NP-Za-km-z]\{32,44\}')
-$S fact --rpc $RPC --program $PROG --request $FREQ   # FULFILLED; FACT value >= 1000000: true, ..., subject "left-pad"
-# A consumer takes the fact only once it has pinned every term itself: the program, the server's name and key,
-# the template, both queries, the predicate, the seat, the requester it serves, that party's subject, a recent Date.
-$FC --rpc $RPC --program $PROG --request $FREQ --name api.npmjs.org --spki $NSPKI \
-  --template "$($P template --url $NPM | grep -o '"template_digest": *"[0-9a-f]*"' | grep -o '[0-9a-f]\{64\}')" \
-  --fact at-least:1000000 --pointer /downloads --subject-pointer /package \
-  --seat $SEAT --requester $PAYER --subject left-pad     # TAKEN: left-pad at-least:1000000 is true
-$S settle "${C[@]}" --request $FREQ --prover-token $TOK --requester-token $TOK --seat-token $TOK
-$S close-buffer "${C[@]}" --request $FREQ
-$S close-request "${C[@]}" --request $FREQ --token $TOK
-
-# 9. Stop what you started, by PID file.
+# 8. Stop what you started, by PID file.
 for f in seat/daemon.pid validator.pid; do kill "$(cat $f)"; done
 ```
 
@@ -159,9 +137,9 @@ The shell above works in bash and zsh; `C` is an array so that `"${C[@]}"` passe
 `pqtlsn-sol commit` posts `Commit`, the `Write`s and `Seal` (the pad goes on-chain at `Seal`), reading `pad.bin`
 from the session directory. With `--range OFFSET:LEN` (and `--content-type`) instead of `--pointer`, a request
 asks for body bytes instead of a JSON value. For a POST, give `pqtlsn template` the same `--data` (and
-`--redact-body`) as the session; `notarize-2pc --proved-tail` or `--prover-tail` sends the body after a client
-`KeyUpdate` (the seat's daemon must allow it: `"limits": {"proved_tail": true, "prover_tail": true}`, engine
-`asymmetric`), and the request must be created with the same `--shape`.
+`--redact-body`) as the session; `notarize-2pc --prover-tail` sends the body after a client
+`KeyUpdate` (the seat's daemon must allow it: `"limits": {"prover_tail": true}`), and the request must be created
+with the same `--shape`.
 
 ### Measured on 2026-12-10, commit 81ccd9e
 
@@ -202,10 +180,9 @@ asymmetric engine, `--range 0:64 --content-type text/html`, self request:
 
 | | session wall | prover peak RSS | online | commit | write | open |
 |---|---|---|---|---|---|---|
-| proved tail (`--shape proved-tail`) | 5.38 s | 660 MB | 18.2 MB, 92 rounds | 43,814 CU | 4,096 + 3,265 B, v1 | 585,994 CU, 1 tx |
 | prover-held tail (`--shape prover-tail`) | 4.16 s | 559 MB | 18.5 MB, 90 rounds | 43,814 CU | 4,096 + 3,265 B, v1 | 585,996 CU, 1 tx |
 
-Both FULFILLED with the page's first 64 bytes; the receipts verify and name the split.
+FULFILLED with the page's first 64 bytes; the receipt verifies and names the split.
 
 **Failure paths**, each driven and settled (pool requests with a named prover unless marked self):
 
@@ -221,30 +198,6 @@ Both FULFILLED with the page's first 64 bytes; the receipts verify and name the 
 The last case needs about a day of slots. The validator was stopped, the ledger snapshotted at its finalized slot
 (`agave-ledger-tool -l ledger create-snapshot <slot> ledger`) and restarted without `--reset` with
 `--warp-slot <slot + 217,000>`; a warp without the snapshot restarts from genesis and loses every account.
-
-**A fact** (step 8; api.npmjs.org `/downloads/point/last-week/left-pad`, `{"downloads":1766340,...,"package":"left-pad"}`
-in three response records of about 1.75 kB; X25519MLKEM768, ChaCha20, asymmetric engine; self requests; the seat
-a `notary-daemon` in its own process):
-
-| step | who signs | CU | bytes | tx |
-|---|---|---|---|---|
-| create_request (two queries: the count and the subject) | requester | 18,439 to 21,439 | 1,055 | v1 |
-| session (2-party) | prover + seat | 3.95 to 4.19 s wall, prover peak 751 MB; the release phase (commit, upload, seal, reveal, fact proof, post, the seat's release) 2.67 to 2.94 s, 138.5 kB to the seat | | |
-| commit / write / seal (no pad) | prover | 13,213 / 510 / 2,008 | 958 / 2,007 / 341 | legacy / v1 / legacy |
-| post_fact (output, subject, Date) | prover | 1,270 | 263 | legacy |
-| fact_release (Jorts Everyday80 over the posted fact) | seat | 63,533 | 1,118 | v1 |
-| settle / close_buffer / close_request | anyone / anyone / requester | 6,037 / 948 / 4,718 | 410 / 277 / 377 | legacy |
-
-Nothing is opened on-chain; the request concludes FULFILLED at the seat's release, its value one byte (the
-output), the subject as result row 1, the response's `Date` as the answer's date.
-
-| case | how | outcome |
-|---|---|---|
-| a true fact with a subject | step 8 | FULFILLED, true, subject "left-pad"; the consumer example takes it |
-| a false fact, no subject | `--fact at-least:100000000`, no `--subject-pointer` | FULFILLED, false; `pqtlsn-sol fact` prints it as about the holder of the credential in the template, not bound to the requester |
-| a post naming another subject | `pqtlsn prove --hold-fact`, then `pqtlsn-sol post-fact --output 1 --subject right-pad --date <the fact's>` | the post lands; the seat refuses ("the posted fact is not the one the seat checked"), spends no Jorts leaf and signs no receipt; after the deadline EXPIRED, code 2 (seat silent): every fee back to the requester |
-| the field is not of the predicate's class | `--pointer /start --type string --fact at-least:1` (a date string under a decimal comparison) | the prover refuses before attesting anything; nothing posted; after the deadline EXPIRED, code 4 (fact unposted) |
-| a consumer pinning another term | the consumer example with another subject, constant, requester, seat, server key, query or program, or `--max-age-s 1` | refused by the check for that term |
 
 ## On devnet
 
@@ -321,7 +274,7 @@ time); then move the notary to another machine.
 **Exists.** `sol/consumer` is meant to be copied: its `Init` pins the sol-pqtlsn program, the server (name and key),
 the template's bytes, the query, the seat, a maximum age and the fee terms; `Ask` creates a
 pool request by CPI; `Use` reads the answer straight from the request account (owner, address, state, server,
-template, query, policy (joint, fully disclosed), seat, requester, type, freshness by the server's `Date`, and an answer no newer than
+template, query, policy (joint), seat, requester, type, freshness by the server's `Date`, and an answer no newer than
 the last one used is refused). An escrow replaces `Use` with "check the answer, then move the funds".
 **Missing:** the consumer asks in pool mode, so someone must run a prover for it: `pqtlsn
 prover-daemon` watches for open pool requests, claims what its configuration serves and answers it

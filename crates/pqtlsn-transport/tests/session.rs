@@ -3,8 +3,7 @@
 //! sends, phase by phase, exactly the bytes and rounds of the same session over TCP. In every
 //! session, each phase's bytes from the seat are the bytes the prover received in it.
 
-#[path = "../../pqtlsn-mpc/tests/common/mod.rs"]
-mod common;
+use pqtlsn_test_support as common;
 mod wsscommon;
 
 use common::server::ServerFault;

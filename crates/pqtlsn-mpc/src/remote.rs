@@ -210,7 +210,7 @@ const REFUSALS: &[(&[u8], &str)] = &[
     (b"other quorum", "the configuration names another quorum than the seat's roster"),
     (b"engine not served", "the notary does not serve this engine"),
     (b"key exchange not served", "the notary does not serve the split-hybrid key exchange"),
-    (b"tail not served", "the notary does not serve this request policy (a proved tail or a prover-held tail)"),
+    (b"tail not served", "the notary does not serve this request policy (a prover-held tail)"),
     (b"request too long", "the notary preprocesses fewer request bytes than the prover asked for"),
     (b"rho out of range", "the notary does not run this statistical parameter"),
     (b"links must be sealed", "the notary does not run unsealed links"),
@@ -485,8 +485,8 @@ fn session_id(cfg: &[u8], prover_key: &[u8], prover_nonce: &[u8], notary_key: &[
 /// prover connects. The far end of the link presents a key in its hello and proves it holds that
 /// key in the sealed link; this says which key is the seat's. Without it, whoever is on the path
 /// (the network, a relay, the host of an attested seat) answers with a key of its own and is the
-/// seat for the whole computation: it holds the seat's share of every key, and under a proved tail,
-/// a fact or full disclosure everything the request's policy shows its seat.
+/// seat for the whole computation: it holds the seat's share of every key, and everything the
+/// request's policy shows its seat.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SeatKey {
     /// The key the chain names: its Keccak-256 as the seat account of the session's request holds
@@ -505,8 +505,8 @@ impl SeatKey {
     /// Whether the far end's `key` is this seat's.
     fn admits(&self, key: &[u8]) -> bool {
         match self {
-            Self::OnChain(h) => pqtlsn_sol_wire::ct_eq(h, &crate::chain::link_key_hash(key)),
-            Self::Sha3(h) => pqtlsn_sol_wire::ct_eq(h, &pqtlsn_crypto::keccak::sha3_256(key)),
+            Self::OnChain(h) => pqtlsn_wire::ct_eq(h, &crate::chain::link_key_hash(key)),
+            Self::Sha3(h) => pqtlsn_wire::ct_eq(h, &pqtlsn_crypto::keccak::sha3_256(key)),
             Self::AsPresented => true,
         }
     }
@@ -968,10 +968,6 @@ pub struct NotaryLimits {
     /// commitment and from the endpoints its operator chose. Default: none, and chain-ordered
     /// sessions are refused.
     pub chain: Option<crate::chain::ChainSeat>,
-    /// Serve [`RequestSplit::ProvedTail`]: this notary holds `CATS_1`, seals the request after the
-    /// split and proves its keystream to the prover ([`crate::tailproof`], about 42 bytes and
-    /// 10,400 proved AND gates per 64 request bytes). Default: no.
-    pub proved_tail: bool,
     /// Serve [`RequestSplit::ProverTail`]: the request ends in a private body the prover seals
     /// alone, which this notary attests only by length. Default: no.
     pub prover_tail: bool,
@@ -1169,7 +1165,6 @@ impl Default for NotaryLimits {
             puzzle_bits: 0,
             hold_connection: None,
             chain: None,
-            proved_tail: false,
             prover_tail: false,
             prepared: None,
             kind: pqtlsn_sol_wire::combos::SeatKind::Daemon,
@@ -1218,7 +1213,6 @@ fn check_config(notary: &NotaryConfig, cfg: &Config, seat: usize, prover_key: &[
         return Err(b"key exchange not served");
     }
     let tail_served = match cfg.request_split {
-        RequestSplit::ProvedTail { .. } => notary.limits.proved_tail,
         RequestSplit::ProverTail { .. } => notary.limits.prover_tail,
         RequestSplit::Joint | RequestSplit::KeyUpdate { .. } => true,
     };
@@ -2028,8 +2022,6 @@ mod tests {
             with(&|c| c.key_exchange = KeyExchange::SplitHybrid),
             with(&|c| c.request_split = RequestSplit::KeyUpdate { ask_server: false }),
             with(&|c| c.request_split = RequestSplit::KeyUpdate { ask_server: true }),
-            with(&|c| c.request_split = RequestSplit::ProvedTail { ask_server: false }),
-            with(&|c| c.request_split = RequestSplit::ProvedTail { ask_server: true }),
             with(&|c| c.request_split = RequestSplit::ProverTail { ask_server: false }),
             with(&|c| c.request_split = RequestSplit::ProverTail { ask_server: true }),
             with(&|c| c.wire_seat = Some(1)),
@@ -2399,7 +2391,6 @@ mod tests {
         let limits = |kind| NotaryLimits {
             kind,
             split_hybrid: true,
-            proved_tail: true,
             prover_tail: true,
             hold_connection: Some(Upstream::Port(443)),
             prepared: Some(Prepared { puzzle_bits: 6, ..Prepared::new(1, 1, Duration::from_secs(30)) }),
@@ -2408,12 +2399,8 @@ mod tests {
         let (tab, daemon) = (served(limits(SeatKind::Browser)), served(limits(SeatKind::Daemon)));
         let base = Config::new(NamedGroup::X25519MlKem768, CipherSuite::ChaCha20Poly1305Sha256, Mode::TwoParty);
         assert!(check_hello(&tab, &base, 1, b"k", "a.test").is_ok());
-        let proved_tail = |c: &mut Config| {
-            c.engine = Engine::Asymmetric;
-            c.request_split = RequestSplit::ProvedTail { ask_server: true };
-        };
         let cases: [(&dyn Fn(&mut Config), Rule); 3] = [
-            (&proved_tail, Rule::BrowserTail),
+            (&|c| c.request_split = RequestSplit::ProverTail { ask_server: true }, Rule::BrowserTail),
             (&|c| c.key_exchange = KeyExchange::SplitHybrid, Rule::BrowserSplitHybrid),
             (&|c| c.wire_seat = Some(1), Rule::BrowserConnection),
         ];
@@ -2443,11 +2430,6 @@ mod tests {
         };
         assert_eq!(with(&|_| {}), None);
         assert_eq!(with(&|c| c.request_split = RequestSplit::KeyUpdate { ask_server: true }), Some(&b"SeatTailOneSeat"[..]));
-        let proved = |c: &mut Config| {
-            c.engine = Engine::Asymmetric;
-            c.request_split = RequestSplit::ProvedTail { ask_server: true };
-        };
-        assert_eq!(with(&proved), Some(&b"tail not served"[..]));
         assert_eq!(with(&|c| c.request_split = RequestSplit::ProverTail { ask_server: true }), Some(&b"tail not served"[..]));
         assert_eq!(with(&|c| c.engine = Engine::Resumption), Some(&b"engine not served"[..]));
         assert_eq!(with(&|c| c.key_exchange = KeyExchange::SplitHybrid), Some(&b"key exchange not served"[..]));

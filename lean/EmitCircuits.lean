@@ -22,7 +22,6 @@ import PqTlsn.Circuit.Stages384
 import PqTlsn.Circuit.HybridH1
 import PqTlsn.Circuit.Aes
 import PqTlsn.Circuit.Gf128
-import PqTlsn.Circuit.Fact
 
 open PqTlsn.Circuit.XorAnd PqTlsn.Circuit.Prog PqTlsn.Circuit.Text
 
@@ -73,10 +72,7 @@ def artifacts : List (String × Circuit × String) :=
    ("aes256_expand", PqTlsn.Circuit.Aes.expandCircuit 8 14, "PqTlsn.Circuit.Aes.expand_circuit_eval"),
    ("aes128_cipher", PqTlsn.Circuit.Aes.cipherCircuit 10, "PqTlsn.Circuit.Aes.cipher_circuit_eval"),
    ("aes256_cipher", PqTlsn.Circuit.Aes.cipherCircuit 14, "PqTlsn.Circuit.Aes.cipher_circuit_eval"),
-   ("gf128_mul", PqTlsn.Circuit.Gf128.mulCircuit, "PqTlsn.Circuit.Gf128.gf128_circuit_eval"),
-   ("digit_class", PqTlsn.Circuit.Fact.digitCircuit, "PqTlsn.Circuit.Fact.digit_circuit_eval"),
-   ("json_str_class", PqTlsn.Circuit.Fact.strClassCircuit, "PqTlsn.Circuit.Fact.strClass_circuit_eval"),
-   ("dec_step", PqTlsn.Circuit.Fact.stepCircuit, "PqTlsn.Circuit.Fact.step_circuit_eval")] ++
+   ("gf128_mul", PqTlsn.Circuit.Gf128.mulCircuit, "PqTlsn.Circuit.Gf128.gf128_circuit_eval")] ++
   -- The gates of the key-schedule stages gated on agreement, for one to four seats (one name
   -- per distinct size: Ms with three seats and H2 with one share a gate).
   ((([1, 2, 3, 4].flatMap fun c => [(c * 768, 1024), (c * 256, 1024), (c * 512, 1280), (c * 512, 352)]).eraseDups).map
@@ -103,9 +99,7 @@ def programs : List (String × Prog × String) :=
    ("ks_h2_sha256", PqTlsn.Circuit.KeySchedule.h2Prog, "PqTlsn.Circuit.KeySchedule.h2_eval"),
    ("ks_ms_sha256", PqTlsn.Circuit.KeySchedule.msProg, "PqTlsn.Circuit.KeySchedule.ms_eval"),
    ("ks_a1_sha256", PqTlsn.Circuit.KeySchedule.a1Prog, "PqTlsn.Circuit.KeySchedule.a1_eval"),
-   ("ks_a2_sha256", PqTlsn.Circuit.KeySchedule.a2Prog, "PqTlsn.Circuit.KeySchedule.a2_eval"),
-   ("dec_cmp20", PqTlsn.Circuit.Fact.decCmpProg 20, "PqTlsn.Circuit.Fact.decCmp_eval, decCmp_numeric"),
-   ("field_keccak256", PqTlsn.Circuit.Fact.fieldKeccakProg, "PqTlsn.Circuit.Fact.fieldKeccak_eval")] ++
+   ("ks_a2_sha256", PqTlsn.Circuit.KeySchedule.a2Prog, "PqTlsn.Circuit.KeySchedule.a2_eval")] ++
   -- The request record's tag, released only on a checked Poly1305 ladder, for two to five parties.
   ([2, 3, 4, 5].map fun n => (s!"req_tag_n{n}", PqTlsn.Circuit.RequestTag.reqProg n,
     "PqTlsn.Circuit.RequestTag.reqTag_eval")) ++

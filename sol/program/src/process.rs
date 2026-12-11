@@ -23,10 +23,8 @@ use pqtlsn_sol_wire::account::{request as rq, seat as st, *};
 use pqtlsn_sol_wire::combos;
 use pqtlsn_sol_wire::release::{self, SeatRelease, MASKED_LEN};
 use pqtlsn_sol_wire::statement::{Statement, STATEMENT_LEN};
-use pqtlsn_sol_wire::{digest, ix, jorts, Keccak};
-
-/// `PostFact` and `FactRelease`: a request whose disclosure is a fact.
-mod fact;
+use pqtlsn_sol_wire::{ix, jorts};
+use pqtlsn_wire::{digest, Keccak};
 
 const BAD: ProgramError = ProgramError::InvalidInstructionData;
 const STATE: ProgramError = ProgramError::InvalidAccountData;
@@ -56,8 +54,7 @@ pub mod err {
     pub const WINDOW: u32 = 18;
     pub const SEAT_EXPIRED: u32 = 19;
     // 20 retired (the statement's slot, design D7).
-    /// The pad and salt posted at `Seal` do not open the statement's pad commitment (under a fact:
-    /// are not zero).
+    /// The pad and salt posted at `Seal` do not open the statement's pad commitment.
     pub const PAD: u32 = 21;
     /// The account to close is still referred to (a request whose buffer is open).
     pub const IN_USE: u32 = 22;
@@ -65,15 +62,14 @@ pub mod err {
     pub const TEMPLATE: u32 = 23;
     /// The request's terms do not fit its mode (a self-proving request with a prover fee, a named
     /// prover, a claim window or a prover paid only on a match; a pool request with no claim window,
-    /// no template bytes, a shape other than joint, or a fact to disclose).
+    /// no template bytes, or a shape other than joint).
     pub const MODE: u32 = 24;
     /// The response buffer: a write past its end or after `Seal`, or a buffer that is not whole
     /// records with application-data headers at `Seal`.
     pub const BUFFER: u32 = 25;
-    /// The request's policy (`account::request::REQUEST_SHAPE`, `DISCLOSURE`, `FACT_POLICY`,
-    /// `PROVER_PAY`): one this program does not know at creation, or at `Commit` a statement whose split, engine,
-    /// or check the policy does not allow (`pqtlsn_sol_wire::combos::serve`); or a secret
-    /// released for a request that discloses only a fact.
+    /// The request's policy (`account::request::REQUEST_SHAPE`, `CHECK`, `PROVER_PAY`): one this
+    /// program does not know at creation, or at `Commit` a statement whose split, engine, or check
+    /// the policy does not allow (`pqtlsn_sol_wire::combos::serve`).
     pub const POLICY: u32 = 26;
     /// A claim by a key other than the prover the request names (`account::request::PROVER`).
     pub const NOT_NAMED: u32 = 27;
@@ -239,8 +235,6 @@ pub fn process(id: &Address, accounts: &mut [AccountView], data: &[u8]) -> Progr
         ix::CLOSE_REQUEST => close_request(id, accounts, d),
         ix::EXPIRE_SEAT => expire_seat(id, accounts, d),
         ix::CLOSE_SEAT => close_seat(id, accounts, d),
-        pqtlsn_sol_wire::fact::POST_FACT => fact::post_fact(id, accounts, d),
-        pqtlsn_sol_wire::fact::FACT_RELEASE => fact::fact_release(id, accounts, d),
         pqtlsn_sol_wire::attest::POST_TDX_CA => attest::post_ca(id, accounts, d),
         pqtlsn_sol_wire::attest::POST_TDX_CRL => attest::post_crl(id, accounts, d),
         pqtlsn_sol_wire::attest::POST_TDX_TCB_INFO => attest::post_tcb_info(id, accounts, d),
@@ -460,7 +454,7 @@ fn create_request(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResul
     };
     match combos::request(&policy) {
         Ok(()) => {}
-        Err(combos::Rule::SelfPaysNoProver | combos::Rule::PoolTail | combos::Rule::PoolFact) => return Err(e(err::MODE)),
+        Err(combos::Rule::SelfPaysNoProver | combos::Rule::PoolTail) => return Err(e(err::MODE)),
         Err(_) => return Err(e(err::POLICY)),
     }
     // The mode's parameters. The requester as its own prover: nobody to pay or name, nobody to
@@ -472,17 +466,6 @@ fn create_request(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResul
     if !terms_ok {
         return Err(e(err::MODE));
     }
-    // Under a fact a well-formed predicate asking the queries its disclosure does (with the
-    // subject flag two, the value and the subject; else one); nothing otherwise.
-    let fact_ok = match policy.disclosure {
-        combos::Disclosure::Full => c.fact_policy == [0; rq::FACT_POLICY_LEN],
-        combos::Disclosure::Fact | combos::Disclosure::FactWithSubject => {
-            pqtlsn_sol_wire::fact::FactPolicy::from_bytes(&c.fact_policy).is_some_and(|p| usize::from(p.n_queries()) == n_queries)
-        }
-    };
-    if !fact_ok {
-        return Err(e(err::POLICY));
-    }
     if !c.template_bytes.is_empty() && digest::template_digest(&SolKeccak, c.template_bytes) != c.template {
         return Err(e(err::TEMPLATE));
     }
@@ -492,18 +475,6 @@ fn create_request(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResul
         let mut qbuf = [0u64; rq::QUERY_SIZE.div_ceil(8)];
         if query_in(c.query, i, &mut qbuf)?.validate().is_err() {
             return Err(e(err::QUERY));
-        }
-    }
-    // A fact's queries are ones the fact protocol can serve: its value query selects the JSON
-    // type the predicate reads, its subject query a member of the same object. The seat refuses
-    // any other only after the session, and the escrow would wait for the deadline (Kimi F4).
-    if !matches!(policy.disclosure, combos::Disclosure::Full) {
-        let p = pqtlsn_sol_wire::fact::FactPolicy::from_bytes(&c.fact_policy).ok_or(e(err::POLICY))?;
-        let (mut b0, mut b1) = ([0u64; rq::QUERY_SIZE.div_ceil(8)], [0u64; rq::QUERY_SIZE.div_ceil(8)]);
-        let value = query_in(c.query, 0, &mut b0)?;
-        let subject = if p.subject { Some(query_in(c.query, 1, &mut b1)?) } else { None };
-        if !value.serves_fact(subject, p.value_type()) {
-            return Err(e(err::POLICY));
         }
     }
     let (slot, _) = chain::clock()?;
@@ -527,8 +498,6 @@ fn create_request(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResul
     r[rq::ESCROW_BUMP] = escrow_bump;
     r[rq::MODE] = c.mode;
     r[rq::REQUEST_SHAPE] = c.shape;
-    r[rq::DISCLOSURE] = c.disclosure;
-    wr(&mut r, rq::FACT_POLICY, &c.fact_policy)?;
     wr(&mut r, rq::NONCE, &nonce)?;
     wr(&mut r, rq::REQUESTER, requester.address().as_ref())?;
     wr(&mut r, rq::SEAT, seat.address().as_ref())?;
@@ -723,9 +692,8 @@ fn check_statement(id: &Address, req: &AccountView, r: &[u8], seat: &[u8], s: &S
     match combos::serve(&policy, &session) {
         Ok(()) => {}
         Err(rule) => {
-            use combos::Rule::{CheckAsksServer, CheckNotRun, FactEngine, ShapeMismatch};
-            let about_the_policy =
-                matches!(rule, ShapeMismatch | FactEngine | CheckNotRun | CheckAsksServer) || matches!(rule.at(), combos::At::Create);
+            use combos::Rule::{CheckAsksServer, CheckNotRun, ShapeMismatch};
+            let about_the_policy = matches!(rule, ShapeMismatch | CheckNotRun | CheckAsksServer) || matches!(rule.at(), combos::At::Create);
             return Err(if about_the_policy { e(err::POLICY) } else { bad() });
         }
     }
@@ -849,9 +817,7 @@ fn write(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
 /// before its pad left it (they are its session's, written at the commitment), so the records
 /// sealed later are the same; a submitter that seals records the seat made is a prover colluding
 /// with the seat, against which nothing here stands. A pad that does not open the statement's
-/// commitment is the prover's fault and lands nothing (sol-review-3 H1). Under a fact no pad is ever posted (with it,
-/// the seat's `SATS_0 xor pad` would give the secret, and the seat would read the response the
-/// fact keeps from it): both fields zero.
+/// commitment is the prover's fault and lands nothing (sol-review-3 H1).
 ///
 /// Strictly before the deadline slot: a seat refuses a commitment at the deadline, so a seal there
 /// would be a commitment nobody releases.
@@ -881,18 +847,14 @@ fn seal(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     if slot >= rd_u64(&r, rq::DEADLINE_SLOT)? {
         return Err(e(err::DEADLINE));
     }
-    if r[rq::DISCLOSURE] == rq::DISCLOSE_FACT {
-        if pad != [0; 32] || salt != [0; 32] {
-            return Err(e(err::PAD));
-        }
-    } else if digest::pad_commitment(&SolKeccak, &pad, &salt) != arr::<32>(&r, rq::PAD_COMMIT)? {
+    if digest::pad_commitment(&SolKeccak, &pad, &salt) != arr::<32>(&r, rq::PAD_COMMIT)? {
         return Err(e(err::PAD));
     }
     check_buffer(id, &req_addr, &r, buffer)?;
     let (n_records, resp) = {
         let b = buffer.try_borrow()?;
         let records = &b[rq::BUFFER_HEAD..];
-        (pqtlsn_sol_wire::records::tile(records).ok_or(e(err::BUFFER))?, SolKeccak.hashv(&[records]))
+        (pqtlsn_wire::records::tile(records).ok_or(e(err::BUFFER))?, SolKeccak.hashv(&[records]))
     };
     if resp != want {
         return Err(e(err::RESPONSE));
@@ -940,10 +902,6 @@ fn release(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
         }
         if r[rq::SEAT..rq::SEAT + 32] != *seat.address().as_array() {
             return Err(STATE);
-        }
-        // A request that discloses only a fact never has its secret released.
-        if r[rq::DISCLOSURE] != rq::DISCLOSE_FULL {
-            return Err(e(err::POLICY));
         }
         before_release_end(&r, slot)?;
         SeatRelease {
@@ -1105,7 +1063,7 @@ fn conclude(r: &mut [u8], outcome: Outcome, slot: u64) -> ProgramResult {
 /// | [`rq::NO_ANSWER`] without it | requester | **requester** | prover |
 /// | [`rq::FAULTED`] | requester | seat | **requester** |
 /// | [`rq::RELEASED`], unopened after [`rq::OPEN_GRACE`] | requester | seat | prover |
-/// | [`rq::EXPIRED_SEAT_SILENT`], [`rq::EXPIRED_FACT_UNPOSTED`] | requester | requester | prover |
+/// | [`rq::EXPIRED_SEAT_SILENT`] | requester | requester | prover |
 /// | [`rq::EXPIRED_UNCOMMITTED`], [`rq::EXPIRED_RETIRED_LAYOUT`] | requester | requester | prover |
 /// | a lapsed claim, reopened | (escrowed) | (escrowed) | prover |
 ///
@@ -1222,13 +1180,7 @@ fn settle(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
                 if slot <= rq::release_end(deadline, commit) {
                     return Err(e(err::TOO_EARLY));
                 }
-                // Under a fact the seat signs only what the submitter posted: with nothing posted,
-                // the seat was not silent.
-                expired = if r[rq::DISCLOSURE] == rq::DISCLOSE_FACT && r[rq::FACT_POSTED] == 0 {
-                    rq::EXPIRED_FACT_UNPOSTED
-                } else {
-                    rq::EXPIRED_SEAT_SILENT
-                };
+                expired = rq::EXPIRED_SEAT_SILENT;
             }
             // Released: anyone opens the sealed buffer to its conclusion first, for a grace.
             rq::RELEASED => {

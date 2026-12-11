@@ -1,6 +1,8 @@
-//! A TLS 1.3 server's key-exchange half, computed with the stock (non-MPC) primitives: the
-//! reference every MPC output is compared against.
-#![allow(dead_code)]
+//! The offline TLS 1.3 server the session tests run against ([`server`]), its key-exchange half
+//! and key schedule computed with the stock (non-MPC) primitives (the reference every MPC output is
+//! compared against), and the runners that notarize one request against it. A test crate of its own
+//! so that every test, example and other workspace links it as a dependency instead of reaching
+//! into `pqtlsn-mpc/tests` by `#[path]`.
 
 pub mod server;
 

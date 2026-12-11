@@ -113,10 +113,10 @@ pub const CLOSE_SEAT: u8 = 35;
 pub const WRITE: u8 = 23;
 /// `[submitter s, request w, buffer]` `pad (32), salt (32), R (32)`: every record header in the
 /// buffer is `17 03 03` with a length the program opens, the records tiling it
-/// ([`crate::records::tile`]), and `Keccak-256(buffer)` is the `R` the submitter signs here (so
+/// ([`pqtlsn_wire::records::tile`]), and `Keccak-256(buffer)` is the `R` the submitter signs here (so
 /// what the buffer holds is the submitter's, whatever an RPC endpoint reported of its writes);
 /// fixes `R` and the record count, takes the pad
-/// that opens the statement's pad commitment with the salt (both zero under a fact), and the
+/// that opens the statement's pad commitment with the salt, and the
 /// request is committed. Within the claim window and strictly before the deadline slot (a seat
 /// refuses a commitment at the deadline). Seats release only on a sealed buffer.
 pub const SEAL: u8 = 24;
@@ -148,7 +148,7 @@ impl Rotation {
     /// What the seat's current key signs: `Keccak-256(domain || program_id || seat || epoch (4,
     /// LE) || new_pk_seed || new_pk_root || new_expiry (8, LE))`.
     #[must_use]
-    pub fn digest<H: crate::Keccak>(&self, h: &H) -> [u8; 32] {
+    pub fn digest<H: pqtlsn_wire::Keccak>(&self, h: &H) -> [u8; 32] {
         h.hashv(&[
             ROTATION_DOMAIN,
             &self.program_id,
@@ -168,8 +168,7 @@ fn put(out: &mut [u8], at: &mut usize, b: &[u8]) -> Option<()> {
 }
 
 /// [`CREATE_REQUEST`] data after the tag: `nonce u64, prover_fee u64, seat_fee u64,
-/// deadline_slot u64, claim_window u64, mode u8, shape u8, disclosure u8, prover_pay u8, check u8,
-/// fact_policy (34), prover
+/// deadline_slot u64, claim_window u64, mode u8, shape u8, prover_pay u8, check u8, prover
 /// (32), spki_sha256 (32), name_len u8, name, template (32), template_len u16, template bytes,
 /// url_len u16, url, query` (the query's bytes are the rest: `pqtlsn_sol_extract::Query`).
 ///
@@ -177,10 +176,8 @@ fn put(out: &mut [u8], at: &mut usize, b: &[u8]) -> Option<()> {
 /// zero and `prover_pay` is [`crate::account::request::PAY_ON_ANSWER`] (the requester is its own
 /// prover) and the template's bytes may be left out; in [`crate::account::request::MODE_POOL`] the
 /// claim window is positive, the template's bytes are given, the shape is
-/// [`crate::account::request::SHAPE_JOINT`] and the disclosure is
-/// [`crate::account::request::DISCLOSE_FULL`] (a fact is self-proving only: its credential is the
-/// requester's). When given, the program
-/// recomputes [`crate::digest::template_digest`] from them and refuses a `template` that differs.
+/// [`crate::account::request::SHAPE_JOINT`]. When given, the program
+/// recomputes [`pqtlsn_wire::digest::template_digest`] from them and refuses a `template` that differs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CreateRequest<'a> {
     pub nonce: u64,
@@ -190,22 +187,18 @@ pub struct CreateRequest<'a> {
     pub deadline_slot: u64,
     pub claim_window: u64,
     pub mode: u8,
-    /// The request's policy (`crate::account::request::{REQUEST_SHAPE, DISCLOSURE,
-    /// FACT_POLICY}`): how it is sent, what is disclosed, and under a fact the predicate
-    /// (`crate::fact::FactPolicy` bytes, zero otherwise).
+    /// The request's policy (`crate::account::request::REQUEST_SHAPE`): how it is sent.
     pub shape: u8,
-    pub disclosure: u8,
     /// [`crate::account::request::PROVER_PAY`]: whether an [`crate::account::request::UNANSWERED`]
     /// outcome pays the prover.
     pub prover_pay: u8,
     /// [`crate::account::request::CHECK`]: the response check the request demands (0 none).
     pub check: u8,
-    pub fact_policy: [u8; crate::account::request::FACT_POLICY_LEN],
     /// In a pool request the only key that may claim it, or zero for any
     /// ([`crate::account::request::PROVER`]).
     pub prover: [u8; 32],
     /// The server: its DNS name and the SHA-256 of the key its certificate must certify; the
-    /// program pins [`crate::digest::server_id`] of the two.
+    /// program pins [`pqtlsn_wire::digest::server_id`] of the two.
     pub spki_sha256: [u8; 32],
     pub server_name: &'a [u8],
     pub template: [u8; 32],
@@ -216,12 +209,10 @@ pub struct CreateRequest<'a> {
 
 impl<'a> CreateRequest<'a> {
     /// The policy these terms ask for, on the axes of the table of combinations
-    /// ([`crate::combos::Request`]); `None` for a byte no axis has. The subject flag counts under
-    /// a fact only (elsewhere the fact policy must be zero, which the program checks beside this).
+    /// ([`crate::combos::Request`]); `None` for a byte no axis has.
     #[must_use]
     pub const fn policy(&self) -> Option<crate::combos::Request> {
-        let subject = self.disclosure == crate::account::request::DISCLOSE_FACT && self.fact_policy[0] & crate::fact::SUBJECT_FLAG != 0;
-        crate::combos::Request::of(self.mode, self.disclosure, subject, self.shape, self.check, self.prover_pay)
+        crate::combos::Request::of(self.mode, self.shape, self.check, self.prover_pay)
     }
 
     /// Why the program refuses these terms' policy, if it does ([`crate::combos::request`], the
@@ -241,20 +232,7 @@ impl<'a> CreateRequest<'a> {
     /// Bytes [`Self::encode`] writes, the tag included.
     #[must_use]
     pub const fn len(&self) -> usize {
-        1 + 5 * 8
-            + 1
-            + 4
-            + crate::account::request::FACT_POLICY_LEN
-            + 32
-            + 32
-            + 1
-            + self.server_name.len()
-            + 32
-            + 2
-            + self.template_bytes.len()
-            + 2
-            + self.url.len()
-            + self.query.len()
+        1 + 5 * 8 + 1 + 3 + 32 + 32 + 1 + self.server_name.len() + 32 + 2 + self.template_bytes.len() + 2 + self.url.len() + self.query.len()
     }
 
     /// Never empty: the tag at least.
@@ -272,8 +250,7 @@ impl<'a> CreateRequest<'a> {
         for v in [self.nonce, self.prover_fee, self.seat_fee, self.deadline_slot, self.claim_window] {
             put(out, &mut at, &v.to_le_bytes())?;
         }
-        put(out, &mut at, &[self.mode, self.shape, self.disclosure, self.prover_pay, self.check])?;
-        put(out, &mut at, &self.fact_policy)?;
+        put(out, &mut at, &[self.mode, self.shape, self.prover_pay, self.check])?;
         put(out, &mut at, &self.prover)?;
         put(out, &mut at, &self.spki_sha256)?;
         put(out, &mut at, &[u8::try_from(self.server_name.len()).ok()?])?;
@@ -302,10 +279,8 @@ impl<'a> CreateRequest<'a> {
         }
         let mode = take(1)?[0];
         let shape = take(1)?[0];
-        let disclosure = take(1)?[0];
         let prover_pay = take(1)?[0];
         let check = take(1)?[0];
-        let fact_policy = take(crate::account::request::FACT_POLICY_LEN)?.try_into().ok()?;
         let prover = take(32)?.try_into().ok()?;
         let spki_sha256 = take(32)?.try_into().ok()?;
         let n = usize::from(take(1)?[0]);
@@ -325,10 +300,8 @@ impl<'a> CreateRequest<'a> {
             claim_window,
             mode,
             shape,
-            disclosure,
             prover_pay,
             check,
-            fact_policy,
             prover,
             spki_sha256,
             server_name,
@@ -354,7 +327,7 @@ pub fn commit(out: &mut [u8], statement: &[u8; STATEMENT_LEN], buffer_len: u32) 
 
 /// [`SEAL`] data: `1 + 32 + 32 + 32` bytes: the prover's pad and the salt that open the
 /// statement's pad commitment, and the response commitment `R` the buffer must hash to
-/// ([`crate::records::buffer_commitment`] of the records the prover means to commit).
+/// ([`pqtlsn_wire::records::buffer_commitment`] of the records the prover means to commit).
 pub const SEAL_LEN: usize = 1 + 96;
 
 #[must_use]
@@ -452,10 +425,8 @@ mod tests {
             claim_window: 6,
             mode: crate::account::request::MODE_POOL,
             shape: crate::account::request::SHAPE_JOINT,
-            disclosure: crate::account::request::DISCLOSE_FULL,
             prover_pay: crate::account::request::PAY_ON_MATCH,
             check: crate::account::request::CHECK_TAGS | crate::account::request::CHECK_CLOSE,
-            fact_policy: [3; 34],
             prover: [4; 32],
             spki_sha256: [8; 32],
             server_name: b"api.example.com",
@@ -470,7 +441,7 @@ mod tests {
         assert_eq!(out[0], CREATE_REQUEST);
         assert_eq!(CreateRequest::parse(&out[1..n]), Some(c));
         // Cut inside the url: its length no longer fits.
-        let cut = 1 + 5 * 8 + 5 + 34 + 32 + 32 + 1 + 15 + 32 + 2 + 18 + 2 + 3;
+        let cut = 1 + 5 * 8 + 4 + 32 + 32 + 1 + 15 + 32 + 2 + 18 + 2 + 3;
         assert_eq!(CreateRequest::parse(&out[1..cut]), None);
         assert_eq!(c.encode(&mut out[..n - 1]), None);
     }

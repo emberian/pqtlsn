@@ -1,7 +1,7 @@
 //! Mode A: the prover and one notary, end to end against a TLS 1.3 server built from the stock
 //! primitives, over a real socket.
 
-mod common;
+use pqtlsn_test_support as common;
 
 use common::server::{ServerFault, RESPONSE};
 use common::{run_against_test_server, serial, test_pki};

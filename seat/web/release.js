@@ -29,8 +29,8 @@ const u32 = (v) => [v & 255, (v >>> 8) & 255, (v >>> 16) & 255, (v >>> 24) & 255
 /**
  * `[SetComputeUnitLimit(1.4M), Release, Open]` for the request whose account bytes are `account`,
  * `release` being the Release instruction (`{program, keys, data}`) the seat handed the page and
- * `payer` the key that signs; `null` when `release` is not a share release (a fact's FactRelease
- * concludes the request itself) or the account names no buffer.
+ * `payer` the key that signs; `null` when `release` is not a share release or the account names no
+ * buffer.
  */
 export function releaseAndOpen(release, payer, request, account) {
   if (release.data.length !== RELEASE_LEN || release.data[0] !== RELEASE) return null;

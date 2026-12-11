@@ -46,7 +46,7 @@ export function stateWords(h, L) {
     case S.NO_ANSWER: return "no answer: the records carry no HTTP response";
     case S.EXPIRED: {
       const c = h.RESULT_CODE;
-      const why = c === E.UNCOMMITTED ? "nobody committed a response in time" : c === E.SEAT_SILENT ? "the seat stayed silent: it never released" : c === E.FACT_UNPOSTED ? "the fact was never posted" : `code ${c}`;
+      const why = c === E.UNCOMMITTED ? "nobody committed a response in time" : c === E.SEAT_SILENT ? "the seat stayed silent: it never released" : `code ${c}`;
       return `expired: ${why}`;
     }
     case S.FAULTED: {
@@ -68,5 +68,5 @@ export function stateWords(h, L) {
 
 export const TYPE_WORDS = (L) => {
   const Q = L.query_consts;
-  return { [Q.TYPE_RAW]: "bytes", [Q.TYPE_STRING]: "JSON string", [Q.TYPE_NUMBER]: "JSON number", [Q.TYPE_BOOL]: "JSON boolean", [Q.TYPE_NULL]: "JSON null", [L.fact.KIND_FACT]: "fact output" };
+  return { [Q.TYPE_RAW]: "bytes", [Q.TYPE_STRING]: "JSON string", [Q.TYPE_NUMBER]: "JSON number", [Q.TYPE_BOOL]: "JSON boolean", [Q.TYPE_NULL]: "JSON null" };
 };

@@ -4,26 +4,18 @@
 //        spl-token>] [--bin <dir with pqtlsn, pqtlsn-sol, pqtlsn_sol_program.so>] [--engine asymmetric]
 //        [--url https://api.kraken.com/0/public/Time --pointer /result/unixtime --group hybrid]
 //        [--other-seat] [--wallet test|phantom:<unpacked extension dir>] [--rpc-port 28899]
-//        [--check off|tags|tags+close] [--disclosure full|fact|fact+subject]
-//        [--fact at-least:1 --subject-pointer /result/rfc1123]
-//        [--transport wss]
+//        [--check off|tags|tags+close] [--transport wss]
 //   node seat/run-chain.mjs --list
 //
 // Which combination a run is comes from the table of combinations (explorer/combos.json, printed
 // from the wire crate's `combos`; sol/client/tests/matrix.rs runs the same table with the seat in
-// process): a self-proving, joint request under --check, fully disclosed or (--disclosure) a
-// fact, the session under --engine, the seat a browser tab over WebRTC Direct. A run starts only
-// for a row the table has for a browser seat under that engine. --list prints the arguments of
-// every such row, one run per line (`[--disclosure <d>] --check <c> --engine <e>`): the browser
+// process): a self-proving, joint request under --check, the session under --engine, the seat a
+// browser tab over WebRTC Direct. A run starts only for a row the table has for a browser seat
+// under that engine. --list prints the arguments of every such row, one run per line
+// (`--check <c> --engine <e>`): the browser
 // subset of the matrix is one run of this script per line. The rows the table serves on a
 // browser seat that this script cannot drive (a pool request needs a claimant) are named on
 // stderr.
-//
-// A fact (--disclosure fact, or fact+subject): `pqtlsn prove --fact` is the requester and the
-// prover at once: it creates the request naming the tab's seat, runs the session, posts the fact
-// and waits; the tab concludes the request with its FactRelease (no secret on-chain, nothing to
-// open); `pqtlsn prove` settles and closes. The run passes only if the fact is true, concluded
-// by the tab's release, and the tab sent that one transaction and no Open.
 //
 // --wallet test: sign with a wallet the page finds through the Wallet Standard instead of the
 // throwaway key: a test wallet this script injects before the page loads ("pqtlsn test wallet",
@@ -35,14 +27,15 @@
 // --dir/phantom-profile: a new recovery-phrase wallet with a throwaway password, every connect and
 // signature approved in Phantom's own window (seat/wallet-ext.mjs). No one's real wallet.
 //
-// --transport wss (with --disclosure fact, whose prover is `pqtlsn prove`): the documented path
-// for a tab whose network blocks UDP (docs/RUNNING_A_PROVER.md): `prove --seat-direct ...
+// --transport wss: the documented path for a tab whose network blocks UDP
+// (docs/RUNNING_A_PROVER.md), with `pqtlsn prove` as the requester and the prover at once: it
+// creates the request naming the tab's seat, runs the session, opens, settles and closes. `prove --seat-direct ...
 // --seat-wss 127.0.0.1:<port> --seat-wss-cert --seat-wss-key --seat-wss-origin <the page's>`, the
 // page opened with `?chain=1&wss=<port>&transport=wss` and given the registration as always; the
 // tab dials wss://127.0.0.1:<port>/pqtlsn/<ticket> and nothing else. The certificate is a
 // self-signed one for 127.0.0.1 made for the run, which Chromium is told to trust by its key
 // (--ignore-certificate-errors-spki-list), as a WebPKI one would be. The run passes only if the
-// session ran over wss.
+// session ran over wss and `prove` settled the answered request.
 //
 // --other-seat: the refutation. The request names a seat the requester created (another key,
 // another owner) instead of the tab's; the tab must refuse the session before any work, and the
@@ -73,9 +66,9 @@ const opt = (n, d) => { const i = argv.indexOf(n); return i >= 0 ? argv[i + 1] :
 const COMBOS = JSON.parse(await readFile(join(here, "..", "explorer", "combos.json"), "utf8"));
 const browserRows = COMBOS.policies.filter((p) => !p.refused && p.seats.includes("browser"));
 const drives = (p) => p.mode === "self" && p.shape === "joint";
-const rowName = (p) => [p.mode, p.disclosure, p.shape, p.check, p.prover_pay].join("/");
+const rowName = (p) => [p.mode, p.shape, p.check, p.prover_pay].join("/");
 if (argv.includes("--list")) {
-  for (const p of browserRows.filter(drives)) for (const e of p.engines) console.log(`${p.disclosure === "full" ? "" : `--disclosure ${p.disclosure} `}--check ${p.check} --engine ${e}`);
+  for (const p of browserRows.filter(drives)) for (const e of p.engines) console.log(`--check ${p.check} --engine ${e}`);
   for (const p of browserRows.filter((p) => !drives(p))) console.error(`not driven by this script: ${rowName(p)}`);
   process.exit(0);
 }
@@ -88,17 +81,17 @@ const S = bin ? join(bin, "pqtlsn-sol") : join(here, "..", "sol", "target", "rel
 const SO = bin ? join(bin, "pqtlsn_sol_program.so") : join(here, "..", "sol", "target", "deploy", "pqtlsn_sol_program.so");
 const engine = opt("--engine", "asymmetric");
 const check = opt("--check", "off");
-const disclosure = opt("--disclosure", "full");
-const row = browserRows.filter(drives).find((p) => p.check === check && p.disclosure === disclosure);
-if (!row) throw new Error(`--disclosure ${disclosure} --check ${check}: the table of combinations has no such request for a browser seat (--list prints the runs it has)`);
+const row = browserRows.filter(drives).find((p) => p.check === check);
+if (!row) throw new Error(`--check ${check}: the table of combinations has no such request for a browser seat (--list prints the runs it has)`);
 if (!row.engines.includes(engine)) {
   throw new Error(`--engine ${engine}: the table of combinations serves ${rowName(row)} on a browser seat under ${row.engines.join(" or ")} only`);
 }
-if (disclosure !== "full" && argv.includes("--other-seat")) throw new Error("--other-seat is the refutation of the fully disclosed row");
 const transport = opt("--transport", "webrtc-direct");
 if (!["webrtc-direct", "wss"].includes(transport)) throw new Error("--transport webrtc-direct|wss");
-if (transport === "wss" && (disclosure === "full" || (opt("--wallet", null) || "").startsWith("phantom:"))) {
-  throw new Error("--transport wss runs `pqtlsn prove` (--disclosure fact or fact+subject) in the plain browser");
+// Over wss the prover is `pqtlsn prove`, in the plain browser.
+const viaProve = transport === "wss";
+if (viaProve && (argv.includes("--other-seat") || (opt("--wallet", null) || "").startsWith("phantom:"))) {
+  throw new Error("--transport wss runs `pqtlsn prove` in the plain browser, without --other-seat");
 }
 // Only a run needs the browser (--list and a refused run do not).
 const { chromium } = await import(join(homedir(), "tools/playwright/node_modules/playwright/index.mjs"));
@@ -107,11 +100,6 @@ const pointer = opt("--pointer", "/result/unixtime");
 const group = opt("--group", "hybrid");
 const host = new URL(url).hostname;
 const otherSeat = argv.includes("--other-seat");
-// A fact about the value at --pointer, and (fact+subject) whom it is about: a member of the same
-// JSON object. The defaults are true of the default --url's answer.
-const isFact = disclosure !== "full";
-const factAsked = opt("--fact", "at-least:1");
-const subjectPointer = opt("--subject-pointer", "/result/rfc1123");
 const CHECK_FLAG = { tags: "tags", "tags+close": "tags-close" };
 const testWallet = opt("--wallet", null) === "test";
 const phantomExt = (opt("--wallet", "") || "").startsWith("phantom:") ? opt("--wallet", "").slice("phantom:".length) : null;
@@ -287,18 +275,15 @@ try {
   }
   result.combination = `${rowName(row)} | ${engine} | browser ${transport}`;
   let REQ = null, prover;
-  if (isFact) {
-    // 3+4. `pqtlsn prove` creates the fact request naming the tab's seat (the row's check with
-    // it), then listens; the tab dials and serves.
+  if (viaProve) {
+    // 3+4. `pqtlsn prove` creates the request naming the tab's seat (the row's check with it),
+    // then listens; the tab dials and serves.
     prover = await bg("prover", P, ["prove", "--rpc", `127.0.0.1:${RPC_PORT}`, "--program", PROG, "--keypair", join(dir, "keys/payer.json"), "--confirmed",
-      "--sol-client", S, "--url", url, "--pointer", pointer, "--type", "number", "--fact", factAsked,
-      ...(disclosure === "fact+subject" ? ["--subject-pointer", subjectPointer, "--subject-type", "string"] : []),
+      "--sol-client", S, "--url", url, "--pointer", pointer, "--type", "number", "--response-is-public",
       ...(check === "off" ? [] : ["--check", CHECK_FLAG[check]]),
       "--seat", named, "--token", TOK, "--seat-token", STOK, "--engine", engine, "--group", group,
       "--seat-direct", `127.0.0.1:${DIRECT}`, "--registration-out", "registration.hex", "--work", "work",
-      ...(transport === "wss"
-        ? ["--seat-wss", `127.0.0.1:${WSS}`, "--seat-wss-cert", "wss-cert.pem", "--seat-wss-key", "wss-key.pem", "--seat-wss-origin", `http://127.0.0.1:${HTTP}`]
-        : [])]);
+      "--seat-wss", `127.0.0.1:${WSS}`, "--seat-wss-cert", "wss-cert.pem", "--seat-wss-key", "wss-key.pem", "--seat-wss-origin", `http://127.0.0.1:${HTTP}`]);
   } else {
     const spki = /"server_key_spki_sha256": *"([0-9a-f]{64})"/.exec(sh("probe", P, ["probe", `${host}:443`]))[1];
     sh("template", P, ["template", "--url", url, "--out", "tpl.bin"]);
@@ -351,20 +336,14 @@ try {
   result.transport = ((tabState.events || []).find((e) => e.event === "transport-open") || {}).transport;
   if (result.transport !== transport) throw new Error(`the session ran over ${result.transport}, not ${transport}`);
 
-  if (isFact) {
-    // 5. `pqtlsn prove` printed the account's outcome as it was concluded, then settled and
-    // closed: the fact is true, concluded by the tab's FactRelease, which is the one transaction
-    // the tab sent for the request (no Open: a fact puts no secret on-chain).
+  if (viaProve) {
+    // 5. `pqtlsn prove` printed the account's outcome once it was opened, then settled and
+    // closed: an answer, settled.
     const printed = await prover.printed;
     const proved = JSON.parse(printed.slice(printed.indexOf("{")));
     Object.assign(result, { request: proved.request, proved });
-    const f = proved.fact || {};
-    if (f.output !== true || f.released_by_seat !== true) throw new Error(`the fact was not concluded true by the tab's release: ${JSON.stringify(proved)}`);
-    if ((disclosure === "fact+subject") !== (typeof f.subject === "string" && f.subject.length > 0)) throw new Error(`the fact's subject is not the row's: ${JSON.stringify(f)}`);
+    if (proved.state !== "FULFILLED" || proved.value === undefined) throw new Error(`the request was not answered: ${JSON.stringify(proved)}`);
     if (proved.settled !== true) throw new Error("pqtlsn prove did not settle the request");
-    await page.waitForFunction(() => [...window.seatChain.releases.values()].every((r) => r.state !== "sending"), null, { timeout: 30000 });
-    const sent = (await page.evaluate(() => window.seatChain.txs)).map((t) => t.what).filter((w) => /^Release/.test(w));
-    if (sent.length !== 1 || sent[0] !== "Release") throw new Error(`the tab sent ${JSON.stringify(sent)} for a fact, not its one FactRelease`);
   } else {
     // 5. open, settle, close; the tab closes its seat; verify.
     sh("open", S, ["open", "--rpc", RPC, "--program", PROG, "--keypair", "keys/payer.json", "--request", REQ, "--session", "sess", "--wait-s", "60"]);
@@ -375,7 +354,7 @@ try {
   }
   await tab("closeSeat");
   result.seat_owner_dregg = sh("seat-owner-balance", "spl-token", ["-u", RPC, "--program-2022", "balance", "--address", STOK]).trim();
-  result.verify = sh("verify", P, ["verify", isFact ? "work/receipt.pqtlsn" : "receipt.pqtlsn", "--pin", seat.keys.mldsa87_sha3]);
+  result.verify = sh("verify", P, ["verify", viaProve ? "work/receipt.pqtlsn" : "receipt.pqtlsn", "--pin", seat.keys.mldsa87_sha3]);
   result.wallet_signed = await page.evaluate(() => window.__testWalletSigned);
   result.ok = true;
 } catch (e) {

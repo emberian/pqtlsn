@@ -10,7 +10,7 @@
 //! (each MPC test peaks at 1-3 GB; they run one at a time). `--ignored measure_` prints the
 //! per-mode cost tables.
 
-mod common;
+use pqtlsn_test_support as common;
 
 use common::server::{large_body, ServerFault, Shape};
 use common::{run_shaped, serial, test_pki};

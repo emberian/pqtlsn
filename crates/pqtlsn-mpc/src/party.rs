@@ -77,12 +77,6 @@ pub enum Fault {
     /// tail of its own under `CATS_1` in place of the agreed one, through its relay
     /// ([`crate::relay`]), and sign the agreed one.
     ForgeTail,
-    /// (Prover, proved tail) send the notary's tail records without checking its proof: the
-    /// key-update split as built, which review F2 found open to [`Fault::SubstituteTail`].
-    SkipTailProof,
-    /// (Notary, proved tail) re-input a `CATS_1` with one bit flipped into the equality stage, to
-    /// prove the tail's keystream from a key of its own choosing.
-    WrongTailKey,
     /// (Key-schedule stages, any party) input the inner digest of `derived` in H2's
     /// `c hs traffic` slot: review F1's attack ([`crate::kschedule::mislabeled_h2_digests`]).
     KsHandshakeLabel,

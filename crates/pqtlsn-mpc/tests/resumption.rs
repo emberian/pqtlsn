@@ -5,7 +5,7 @@
 //!
 //! Run as `cargo test -p pqtlsn-mpc --features fault-injection --test resumption -- --test-threads=1`.
 
-mod common;
+use pqtlsn_test_support as common;
 
 use common::server::{ResumeFault, RESPONSE};
 use common::{run_resumption, serial, test_pki};

@@ -189,7 +189,7 @@ pub fn keccak256_parts(parts: &[&[u8]]) -> [u8; 32] {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Keccak256;
 
-impl pqtlsn_sol_wire::Keccak for Keccak256 {
+impl pqtlsn_wire::Keccak for Keccak256 {
     fn hashv(&self, parts: &[&[u8]]) -> [u8; 32] {
         keccak256_parts(parts)
     }

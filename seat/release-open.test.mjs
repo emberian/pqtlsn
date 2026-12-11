@@ -29,7 +29,7 @@ test("the open budget beside a release is the wire crate's", () => {
   assert.equal(R.openAfterRelease(99), R.openAfterRelease(8));
 });
 
-test("release and open fit one legacy transaction; a fact release or no buffer gets none", () => {
+test("release and open fit one legacy transaction; no buffer gets none", () => {
   const key = (b) => new Uint8Array(32).fill(b);
   const [payer, request, seat, program] = [key(1), key(2), key(3), key(9)];
   const release = {
@@ -48,6 +48,4 @@ test("release and open fit one legacy transaction; a fact release or no buffer g
   assert.equal(signers.length, 1);
   // The same 1,221 bytes `pqtlsn-cli`'s attested seat builds for these instructions.
   assert.equal(sol.transaction(message, [new Uint8Array(64)]).length, 1221);
-  const fact = { ...release, data: Uint8Array.from([L.tags.FACT_RELEASE, ...new Uint8Array(868)]) };
-  assert.equal(R.releaseAndOpen(fact, payer, request, account), null, "a fact release concludes the request itself");
 });

@@ -1,7 +1,7 @@
 use super::*;
 use layout::bet as B;
 use pqtlsn_crypto::keccak::Keccak256;
-use pqtlsn_sol_extract::TYPE_BOOL;
+use pqtlsn_sol_extract::{Seg, TYPE_BOOL};
 
 const E18: i128 = 1_000_000_000_000_000_000;
 
@@ -95,7 +95,7 @@ fn every_row_of_the_settlement_table() {
 }
 
 fn query() -> [u8; rq::QUERY_SIZE] {
-    core::array::from_fn(|i| i as u8)
+    Query::json(b"application/json", &[Seg::Key(b"data"), Seg::Index(0), Seg::Key(b"price")], TYPE_NUMBER, 1 << 16, false).unwrap().encode()
 }
 
 fn propose<'a>(keys: &'a [u8], q: &'a [u8]) -> Propose<'a> {
@@ -117,7 +117,6 @@ fn propose<'a>(keys: &'a [u8], q: &'a [u8]) -> Propose<'a> {
         strike_kind: TYPE_NUMBER,
         strike: b"97000",
         query_index: 1,
-        base_program: [0x9d; 32],
         template: [0x7e; 32],
         name: b"api.example.com",
         query: q,
@@ -149,6 +148,19 @@ fn propose_round_trips_and_refuses_bad_terms() {
     assert!(!Propose { window_slots: 0, ..p }.valid(&a));
     assert!(!Propose { strike: b"1e5", ..p }.valid(&a));
     assert!(!Propose { name: b"", ..p }.valid(&a));
+    // A query the base program would refuse in a request, or one whose answer is never of the
+    // strike's kind: no request can ever answer the bet, so it is refused before it takes a stake.
+    let junk: [u8; rq::QUERY_SIZE] = core::array::from_fn(|i| i as u8);
+    assert!(!Propose { query: &junk, ..p }.valid(&a), "not a query");
+    let mut quote = q;
+    quote[100] = b'"';
+    assert!(!Propose { query: &quote, ..p }.valid(&a), "a key with a quote");
+    let mut slack = q;
+    slack[195] = 1;
+    assert!(!Propose { query: &slack, ..p }.valid(&a), "a nonzero unused byte");
+    assert!(!Propose { strike_kind: TYPE_STRING, ..p }.valid(&a), "a number query, a string strike");
+    let s = Query::json(b"application/json", &[Seg::Key(b"price")], TYPE_STRING, 1 << 16, false).unwrap().encode();
+    assert!(Propose { query: &s, strike_kind: TYPE_STRING, ..p }.valid(&a), "a decimal in a JSON string");
 }
 
 /// A bet written by [`Propose::write`], ACTIVE.
@@ -263,7 +275,6 @@ fn a_reading_is_evidence_only_of_the_bets_question_from_its_seats() {
     };
     assert_eq!(bent(&|r| r[rq::STATE] = rq::UNANSWERED), Err(refuse::NOT_FULFILLED));
     assert_eq!(bent(&|r| r[rq::REQUEST_SHAPE] = rq::SHAPE_PROVER_TAIL), Err(refuse::POLICY));
-    assert_eq!(bent(&|r| r[rq::DISCLOSURE] = rq::DISCLOSE_FACT), Err(refuse::POLICY));
     // An unpinned key, under its own correct server id.
     assert_eq!(
         bent(&|r| {

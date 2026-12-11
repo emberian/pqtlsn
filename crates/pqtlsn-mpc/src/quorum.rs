@@ -35,7 +35,7 @@ use pqtlsn_crypto::keccak::Keccak256;
 use pqtlsn_crypto::mldsa;
 use pqtlsn_crypto::tls13::{CipherSuite, NamedGroup};
 use pqtlsn_sol_wire::statement::{Statement as WireStatement, STATEMENT_LEN};
-use pqtlsn_sol_wire::Keccak;
+use pqtlsn_wire::Keccak;
 use zeroize::Zeroize;
 
 /// ML-DSA context string of statement signatures.
@@ -45,9 +45,9 @@ pub const STATEMENT_CONTEXT: &[u8] = b"pqtlsn/statement/v6";
 pub const STATEMENT_TIME_SKEW: u64 = 120;
 
 /// Domain of [`sats_commitment`].
-pub const SATS_COMMITMENT_DOMAIN: &[u8] = pqtlsn_sol_wire::digest::SATS_DOMAIN;
+pub const SATS_COMMITMENT_DOMAIN: &[u8] = pqtlsn_wire::digest::SATS_DOMAIN;
 
-/// `Keccak-256("pqtlsn/sats" || SATS_0)` ([`pqtlsn_sol_wire::digest::sats_commitment`], `0x01`
+/// `Keccak-256("pqtlsn/sats" || SATS_0)` ([`pqtlsn_wire::digest::sats_commitment`], `0x01`
 /// padding as Solana's `sol_keccak256` computes it): the commitment to
 /// `server_application_traffic_secret_0` that the application stage outputs to every party and
 /// the statement carries, so a disclosed secret is bound by the seats' signatures and a verifier
@@ -58,26 +58,26 @@ pub const SATS_COMMITMENT_DOMAIN: &[u8] = pqtlsn_sol_wire::digest::SATS_DOMAIN;
 /// random-oracle model.
 #[must_use]
 pub fn sats_commitment(sats: &[u8]) -> [u8; 32] {
-    pqtlsn_sol_wire::digest::sats_commitment(&pqtlsn_crypto::keccak::Keccak256, sats)
+    pqtlsn_wire::digest::sats_commitment(&pqtlsn_crypto::keccak::Keccak256, sats)
 }
 
-/// `Keccak-256("pqtlsn/pad" || pad || salt)` ([`pqtlsn_sol_wire::digest::pad_commitment`]): under
+/// `Keccak-256("pqtlsn/pad" || pad || salt)` ([`pqtlsn_wire::digest::pad_commitment`]): under
 /// chain-ordered release, the commitment to the prover's pad on `SATS_0`, which the application
 /// stage outputs to every party (`PqTlsn.Circuit.Release.padCommit_eval`) and the statement
 /// carries. The prover posts the pad and the salt with its response commitment and the program
 /// refuses them unless they open it.
 #[must_use]
 pub fn pad_commitment(pad: &[u8], salt: &[u8; 32]) -> [u8; 32] {
-    pqtlsn_sol_wire::digest::pad_commitment(&pqtlsn_crypto::keccak::Keccak256, pad, salt)
+    pqtlsn_wire::digest::pad_commitment(&pqtlsn_crypto::keccak::Keccak256, pad, salt)
 }
 
-/// [`pqtlsn_sol_wire::digest::seat_keys`] of `SHA3-256` of each key in `keys` (the seats' ML-DSA-87
+/// [`pqtlsn_wire::digest::seat_keys`] of `SHA3-256` of each key in `keys` (the seats' ML-DSA-87
 /// verification keys, by seat index): what a seat writes from its own roster and a receipt's
 /// carried keys must hash to (sol-review-2 G2).
 #[must_use]
 pub fn seat_keys_digest(keys: &[Vec<u8>]) -> [u8; 32] {
     let digests: Vec<[u8; 32]> = keys.iter().map(|k| pqtlsn_crypto::keccak::sha3_256(k)).collect();
-    pqtlsn_sol_wire::digest::seat_keys(&Keccak256, &digests)
+    pqtlsn_wire::digest::seat_keys(&Keccak256, &digests)
 }
 
 /// What the notary seats attest. Every field is a value each seat computed itself, or (the chain
@@ -107,7 +107,7 @@ pub struct Statement {
     pub server_handshake_traffic_secret: Vec<u8>,
     /// [`server_key_digest`] of the chain each seat verified itself: SHA-256 of the leaf
     /// certificate's SubjectPublicKeyInfo, the key a consumer pins on-chain together with the name
-    /// ([`pqtlsn_sol_wire::digest::server_id`]).
+    /// ([`pqtlsn_wire::digest::server_id`]).
     pub server_key: [u8; 32],
     /// [`request_commitment`] of the request records the session produced.
     pub req_commit: [u8; 32],
@@ -148,42 +148,42 @@ pub struct ChainBinding {
     pub submitter: [u8; 32],
 }
 
-/// The commitment over one direction's records ([`pqtlsn_sol_wire::records`]): a Merkle tree of
+/// The commitment over one direction's records ([`pqtlsn_wire::records`]): a Merkle tree of
 /// each record's header-and-tag and its 64-byte ciphertext chunks, so a Solana program can stream
 /// it from record 0. `None` if a record is not a protected TLS 1.3 record.
 #[must_use]
 pub fn records_commitment(domain: &[u8], sid: &[u8; 32], records: &[Vec<u8>]) -> Option<[u8; 32]> {
-    pqtlsn_sol_wire::records::commitment(&Keccak256, domain, sid, records.iter().map(Vec::as_slice)).ok()
+    pqtlsn_wire::records::commitment(&Keccak256, domain, sid, records.iter().map(Vec::as_slice)).ok()
 }
 
 /// [`records_commitment`] of the request records.
 #[must_use]
 pub fn request_commitment(sid: &[u8; 32], records: &[Vec<u8>]) -> Option<[u8; 32]> {
-    records_commitment(pqtlsn_sol_wire::records::REQUEST_DOMAIN, sid, records)
+    records_commitment(pqtlsn_wire::records::REQUEST_DOMAIN, sid, records)
 }
 
 /// [`records_commitment`] of the response records.
 #[must_use]
 pub fn response_commitment(sid: &[u8; 32], records: &[Vec<u8>]) -> Option<[u8; 32]> {
-    records_commitment(pqtlsn_sol_wire::records::RESPONSE_DOMAIN, sid, records)
+    records_commitment(pqtlsn_wire::records::RESPONSE_DOMAIN, sid, records)
 }
 
 /// Under chain-ordered release, the commitment the program fixes when the prover seals the
 /// uploaded response (design D11): `Keccak-256` of the records as the wire carried them,
-/// concatenated (`pqtlsn_sol_wire::records::buffer_commitment`). `None` unless the records are what
+/// concatenated (`pqtlsn_wire::records::buffer_commitment`). `None` unless the records are what
 /// `Seal` accepts: application-data headers of record lengths, tiling the buffer.
 #[must_use]
 pub fn chain_response_commitment(records: &[Vec<u8>]) -> Option<[u8; 32]> {
-    pqtlsn_sol_wire::records::tile(&records.concat())?;
-    Some(pqtlsn_sol_wire::records::buffer_commitment(&Keccak256, &records.iter().map(Vec::as_slice).collect::<Vec<_>>()))
+    pqtlsn_wire::records::tile(&records.concat())?;
+    Some(pqtlsn_wire::records::buffer_commitment(&Keccak256, &records.iter().map(Vec::as_slice).collect::<Vec<_>>()))
 }
 
 /// The root of record `i`'s own tree (its header-and-tag leaf and its chunk leaves): what a proof
 /// about one record's contents starts from. `None` if it is not a protected record.
 #[must_use]
 pub fn record_root(i: u32, record: &[u8]) -> Option<[u8; 32]> {
-    use pqtlsn_sol_wire::merkle::Frontier;
-    use pqtlsn_sol_wire::records::{chunk_leaf, header_leaf, split, CHUNK, RECORD_DEPTH};
+    use pqtlsn_wire::merkle::Frontier;
+    use pqtlsn_wire::records::{chunk_leaf, header_leaf, split, CHUNK, RECORD_DEPTH};
     let (header, ct, tag) = split(record)?;
     let mut f = Frontier::<RECORD_DEPTH>::new();
     let mut ok = f.push(&Keccak256, header_leaf(&Keccak256, i, &header, &tag));
@@ -288,14 +288,14 @@ pub fn signed_message(
         threshold: u8::try_from(threshold).expect("at most 199 seats"),
         release: st.release,
         time_unix: st.time_unix,
-        server_id: pqtlsn_sol_wire::digest::server_id(&h, st.server_name.as_bytes(), &st.server_key).expect("a DNS name is at most 253 bytes"),
-        transcript_id: pqtlsn_sol_wire::digest::transcript_id(&h, &st.hello_hash, &st.handshake_hash, &st.server_handshake_traffic_secret)
+        server_id: pqtlsn_wire::digest::server_id(&h, st.server_name.as_bytes(), &st.server_key).expect("a DNS name is at most 253 bytes"),
+        transcript_id: pqtlsn_wire::digest::transcript_id(&h, &st.hello_hash, &st.handshake_hash, &st.server_handshake_traffic_secret)
             .expect("the three transcript values have the suite's hash length"),
         sats_commit: st.sats_commitment,
         template: st.request_template,
         req_commit: st.req_commit,
         resp_commit: st.resp_ciphertext_commit,
-        share_root: pqtlsn_sol_wire::digest::share_root(&h, share_commitments),
+        share_root: pqtlsn_wire::digest::share_root(&h, share_commitments),
         submitter: st.chain.submitter,
         pad_commit: st.pad_commitment,
         seat_keys: st.seat_keys,
@@ -360,9 +360,9 @@ impl SignedMessage {
         let server_key: [u8; 32] = tail[k..k + 32].try_into().unwrap();
         let share_commitments: Vec<[u8; 32]> = tail[k + 32..].chunks_exact(32).map(|c| c.try_into().unwrap()).collect();
         let h = Keccak256;
-        if pqtlsn_sol_wire::digest::server_id(&h, server_name.as_bytes(), &server_key) != Some(w.server_id)
-            || pqtlsn_sol_wire::digest::transcript_id(&h, &hello_hash, &handshake_hash, &shts) != Some(w.transcript_id)
-            || pqtlsn_sol_wire::digest::share_root(&h, &share_commitments) != w.share_root
+        if pqtlsn_wire::digest::server_id(&h, server_name.as_bytes(), &server_key) != Some(w.server_id)
+            || pqtlsn_wire::digest::transcript_id(&h, &hello_hash, &handshake_hash, &shts) != Some(w.transcript_id)
+            || pqtlsn_wire::digest::share_root(&h, &share_commitments) != w.share_root
         {
             return Err(MpcError::Malformed("the signed statement's digests do not match the values carried"));
         }
@@ -476,8 +476,6 @@ pub struct Release {
     pub rejected_seats: Vec<usize>,
     /// Seats whose share matched its commitment but was wrong; corrected by Reed-Solomon decoding.
     pub corrected_seats: Vec<usize>,
-    /// Under a fact (`crate::fact`): the fact this prover posted, which the seat released.
-    pub fact: Option<Box<pqtlsn_sol_wire::fact::FactBody>>,
 }
 
 /// What one party did in the release protocol.
@@ -621,22 +619,14 @@ impl SessionParty {
                 self.party.net.send(seat, message.clone())?;
             }
             // Chain-ordered release: the seat waits for this commitment, as its view reads it,
-            // before it opens anything, signs or releases. Under a fact no pad is ever posted.
-            let fact = self.chain_fact()?;
+            // before it opens anything, signs or releases.
             if cfg.release == ReleaseOrder::ChainOrdered {
                 let (resp, records) = self.chain_response.as_ref().ok_or(MpcError::Protocol("the response is not committed"))?;
                 let committer = self.committer.clone().ok_or(MpcError::Refused("chain-ordered release without a way to commit"))?;
-                let (pad, salt) = if fact.is_some() {
-                    ([0; 32], [0; 32])
-                } else {
-                    let pad: [u8; 32] =
-                        self.sats_pad.as_deref().and_then(|p| p.try_into().ok()).ok_or(MpcError::Refused("the program opens SHA-256 suites only"))?;
-                    (pad, self.pad_salt.ok_or(MpcError::Protocol("no pad commitment"))?)
-                };
+                let pad: [u8; 32] =
+                    self.sats_pad.as_deref().and_then(|p| p.try_into().ok()).ok_or(MpcError::Refused("the program opens SHA-256 suites only"))?;
+                let salt = self.pad_salt.ok_or(MpcError::Protocol("no pad commitment"))?;
                 committer.commit(signed_part(&message).expect("a whole message"), resp, records, &pad, &salt)?;
-            }
-            if let Some((policy, queries)) = fact {
-                return self.prover_fact(&message, &policy, &queries);
             }
             // Asymmetric engine: the seat opens its inputs only for a statement it accepts, and
             // signs only after the proof of every garbled stage verifies.
@@ -746,7 +736,6 @@ impl SessionParty {
                 signed_message: message,
                 rejected_seats: rejected,
                 corrected_seats: corrected,
-                fact: None,
             }))
         } else {
             let stmt_bytes = self.party.net.recv(0)?;
@@ -772,18 +761,12 @@ impl SessionParty {
             // signed (`crate::chain`).
             let request_shape = match cfg.request_split {
                 RequestSplit::Joint => self.request_records.len() == 1,
-                RequestSplit::ProvedTail { .. } | RequestSplit::ProverTail { .. } => !self.request_records.is_empty(),
+                RequestSplit::ProverTail { .. } => !self.request_records.is_empty(),
                 RequestSplit::KeyUpdate { .. } => false,
             };
             let mut reg = None;
             let acceptable = acceptable
                 && (cfg.release != ReleaseOrder::ChainOrdered || request_shape && self.chain_committed(&stmt_bytes).map(|r| reg = Some(r)).is_ok());
-            // A fact: proved after the commitment, released by the seat's own `FactRelease`; no
-            // share is released.
-            if let Some((policy, queries)) = self.chain_fact()? {
-                let released = self.seat_fact(&stmt_bytes, acceptable, reg, &policy, &queries)?;
-                return Ok(ReleaseOutcome::Seat { signed: released, released });
-            }
             // The statement (or, under chain order, the commitment) fixes the response,
             // so the inputs can be opened now.
             let acceptable = match self.gtp.as_mut() {

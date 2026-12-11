@@ -12,7 +12,7 @@
 //! The quorum is a 2-of-3 under the authenticated engine (the multi-party path, built and tested
 //! by `tests/quorum.rs`; it is off the chain, which takes one seat).
 
-mod common;
+use pqtlsn_test_support as common;
 
 use common::server::ServerFault;
 use common::{run_against_test_server, serial, test_pki};

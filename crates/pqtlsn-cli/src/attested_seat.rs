@@ -471,7 +471,7 @@ impl ClockGuard {
 
 // --- Posting releases ----------------------------------------------------------------------------
 
-/// The seat's releases posted from this process (`Release` / `FactRelease`, paid by the host's fee
+/// The seat's releases posted from this process (`Release`, paid by the host's fee
 /// payer) through the same agreeing endpoints it reads: the image holds no `pqtlsn-sol`. It sends
 /// and returns; `pqtlsn_mpc::chain::post_until_seen` decides by the request account whether the
 /// release landed and posts the same signature again if not.
@@ -492,7 +492,7 @@ pub struct ChainReleaser {
 const RELEASE_CU_LIMIT: u32 = 200_000;
 
 /// A release transaction's instructions: the compute budget when `priority_fee` is set, then the
-/// program's `Release` or `FactRelease` (`data`) by `payer` for `request` at `seat`.
+/// program's `Release` (`data`) by `payer` for `request` at `seat`.
 fn release_ixs(program: [u8; 32], payer: [u8; 32], request: &[u8; 32], seat: [u8; 32], data: Vec<u8>, priority_fee: u64) -> Vec<Instruction> {
     let mut ixs = if priority_fee == 0 { Vec::new() } else { soltx::compute_budget(RELEASE_CU_LIMIT, priority_fee).to_vec() };
     ixs.push(Instruction {
@@ -585,15 +585,6 @@ impl pqtlsn_mpc::chain::Releaser for ChainReleaser {
         let n = pqtlsn_sol_wire::ix::release(&mut d, masked, sig).ok_or(pqtlsn_mpc::error::MpcError::Malformed("release"))?;
         d.truncate(n);
         self.post_with_open(request, d)
-    }
-
-    fn fact_release(&self, request: &[u8; 32], sig: &[u8]) -> pqtlsn_mpc::error::Result<()> {
-        if sig.len() != pqtlsn_sol_wire::jorts::SIG_LEN {
-            return Err(pqtlsn_mpc::error::MpcError::Malformed("release signature"));
-        }
-        let mut d = vec![pqtlsn_sol_wire::fact::FACT_RELEASE];
-        d.extend_from_slice(sig);
-        self.post(request, d)
     }
 }
 

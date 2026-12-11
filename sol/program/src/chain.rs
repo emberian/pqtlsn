@@ -90,7 +90,7 @@ fn slices(parts: &[&[u8]]) -> ([Slice; MAX_PARTS], usize) {
 /// Keccak-256 (`sol_keccak256`).
 pub struct SolKeccak;
 
-impl pqtlsn_sol_wire::Keccak for SolKeccak {
+impl pqtlsn_wire::Keccak for SolKeccak {
     #[inline(always)]
     fn hashv(&self, parts: &[&[u8]]) -> [u8; 32] {
         let (s, n) = slices(parts);
@@ -298,7 +298,7 @@ pub fn close_token_account(
 mod tests {
     use super::*;
     use pqtlsn_sbf_crypto::hkdf::Sha256;
-    use pqtlsn_sol_wire::Keccak;
+    use pqtlsn_wire::Keccak;
 
     #[test]
     fn as_many_parts_as_supported_are_taken() {

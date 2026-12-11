@@ -281,7 +281,7 @@ pub fn decode_template(b: &[u8]) -> Result<(Vec<u8>, Vec<Range<usize>>)> {
 /// `Keccak-256(domain || encoded)` (the legacy `0x01` padding, as `sol_keccak256` computes it) of
 /// an [`encode_template`] encoding: the request as every seat saw it, with its holes. The statement
 /// carries it, and the sol-pqtlsn program recomputes it from the template's bytes a request account
-/// stores (`pqtlsn_sol_wire::digest::template_digest`).
+/// stores (`pqtlsn_wire::digest::template_digest`).
 #[must_use]
 pub fn template_digest(encoded: &[u8]) -> [u8; 32] {
     keccak256_parts(&[TEMPLATE_DOMAIN, encoded])

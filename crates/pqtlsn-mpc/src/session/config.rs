@@ -124,8 +124,7 @@ pub struct Config {
     /// sizes only the part through the last private byte. The seats sealing the tail unchecked
     /// ([`RequestSplit::KeyUpdate`]) are refused in the two-party mode, and in a quorum unless
     /// [`Config::wire_seat`] names the seat it trusts for request binding ([`split_allowed`]); the
-    /// proved tail is two-party and asymmetric; the prover-held tail runs anywhere but the
-    /// resumption engine.
+    /// prover-held tail runs anywhere but the resumption engine.
     pub request_split: RequestSplit,
     /// The seat (party index, `1..=N`) that holds the TCP connection to the server: it forwards the
     /// prover's connection, logs it, and checks that exactly the agreed request records went up
@@ -428,9 +427,8 @@ impl Config {
     }
 }
 
-/// Whether the configuration may split a request at a key update. A proved tail
-/// ([`RequestSplit::ProvedTail`]: the notary proves the tail to the prover before it is sent) and a
-/// prover-held tail ([`RequestSplit::ProverTail`]: no seat holds `CATS_1`) may, subject to
+/// Whether the configuration may split a request at a key update. A prover-held tail
+/// ([`RequestSplit::ProverTail`]: no seat holds `CATS_1`) may, subject to
 /// [`Config::check`]'s other rules. The seats sealing the tail unchecked
 /// ([`RequestSplit::KeyUpdate`]) only in a quorum whose
 /// configuration names the seat holding the server connection ([`Config::wire_seat`]) and so

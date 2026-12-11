@@ -5,7 +5,8 @@ use pqtlsn_crypto::keccak::Keccak256;
 use pqtlsn_feeds_read::ix;
 use pqtlsn_feeds_read::layout::{latest as la, signed as sg, source_key as sk, sponsorship as sp, tally as ta, topic as tp};
 use pqtlsn_feeds_read::{k, Terms};
-use pqtlsn_sol_wire::{digest, jorts};
+use pqtlsn_sol_wire::jorts;
+use pqtlsn_wire::digest;
 use solana_address::Address;
 use solana_instruction::{AccountMeta, Instruction};
 

@@ -15,7 +15,7 @@ use pqtlsn_sbf_crypto::hkdf;
 use pqtlsn_sol_extract::{Extractor, Query, Seg, TYPE_NUMBER, TYPE_STRING};
 use pqtlsn_sol_program::open::{OpenState, Outcome, Progress, Readers};
 use pqtlsn_sol_wire::account::request::{CHECK_CLOSE, CHECK_TAGS};
-use pqtlsn_sol_wire::records::tile;
+use pqtlsn_wire::records::tile;
 
 struct HostSha;
 impl hkdf::Sha256 for HostSha {

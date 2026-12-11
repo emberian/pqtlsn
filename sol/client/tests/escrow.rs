@@ -1,6 +1,13 @@
-//! The two-sided escrow (`sol/escrow`) in LiteSVM, beside the base program: both built for SBF v3
-//! (`cargo-build-sbf --arch v3` in `sol/program` and `sol/escrow`, or `SOL_PQTLSN_SO` and
-//! `SOL_ESCROW_SO`). Seats are created by the base program's own `CreateSeat`. One test takes a
+//! The two-sided escrow (`sol/escrow`) in LiteSVM, beside the base program: both built for SBF v3,
+//! the escrow reading the base program at `[0x9d; 32]`, where these tests load it (or
+//! `SOL_PQTLSN_SO` and `SOL_ESCROW_SO`):
+//!
+//! ```sh
+//! (cd sol/program && cargo-build-sbf --arch v3 -- --ignore-rust-version)
+//! (cd sol/escrow && PQTLSN_ESCROW_BASE_PROGRAM=BcGQUH7bqpdZuDGgUuDFgSAmKw2bjynjj4e29g34JJdz \
+//!   cargo-build-sbf --arch v3 --sbf-out-dir ../target/deploy/litesvm -- --ignore-rust-version)
+//! ```
+//! Seats are created by the base program's own `CreateSeat`. One test takes a
 //! request the base program fulfilled itself (a canned TLS session sealed with real
 //! ChaCha20-Poly1305, released under a real Jorts Everyday80 key, opened on-chain); the others
 //! place FULFILLED request accounts owned by the base program at their request addresses, to
@@ -13,9 +20,9 @@ use pqtlsn_escrow::{refuse, rule, state, Propose};
 use pqtlsn_sol_client::escrow::EscrowIx;
 use pqtlsn_sol_client::{canned, dregg_mint, token, token_2022, writes, Ix, WRITE_BYTES};
 use pqtlsn_sol_extract::{Query, Seg, TYPE_NUMBER, TYPE_STRING};
-use pqtlsn_sol_wire::account::{request as rq, REQUEST_SEED};
-use pqtlsn_sol_wire::digest;
+use pqtlsn_sol_wire::account::{request as rq, seat as st, REQUEST_SEED};
 use pqtlsn_sol_wire::release::SeatRelease;
+use pqtlsn_wire::digest;
 use solana_account::Account;
 use solana_address::Address;
 use solana_compute_budget_interface::ComputeBudgetInstruction;
@@ -95,7 +102,7 @@ impl World {
         let base = Address::new_from_array([0x9d; 32]);
         let esc = Address::new_from_array([0xe5; 32]);
         svm.add_program_from_file(base, so("SOL_PQTLSN_SO", "pqtlsn_sol_program.so")).expect("the base program");
-        svm.add_program_from_file(esc, so("SOL_ESCROW_SO", "pqtlsn_escrow.so")).expect("the escrow program");
+        svm.add_program_from_file(esc, so("SOL_ESCROW_SO", "litesvm/pqtlsn_escrow.so")).expect("the escrow program: see this file's header");
         let mut clock: solana_clock::Clock = svm.get_sysvar();
         clock.slot = 1_000;
         clock.unix_timestamp = START_UNIX;
@@ -213,7 +220,6 @@ impl World {
             strike_kind: TYPE_NUMBER,
             strike: b"0.04",
             query_index: 0,
-            base_program: self.base.to_bytes(),
             template: template(),
             name: NAME,
             query,
@@ -511,7 +517,6 @@ fn a_reading_of_another_question_or_account_is_refused() {
         ("UNANSWERED", refuse::NOT_FULFILLED, Box::new(|d| d[rq::STATE] = rq::UNANSWERED)),
         ("RELEASED, not yet opened", refuse::NOT_FULFILLED, Box::new(|d| d[rq::STATE] = rq::RELEASED)),
         ("a prover-held tail", refuse::POLICY, Box::new(|d| d[rq::REQUEST_SHAPE] = rq::SHAPE_PROVER_TAIL)),
-        ("a fact", refuse::POLICY, Box::new(|d| d[rq::DISCLOSURE] = rq::DISCLOSE_FACT)),
         (
             "another server name",
             refuse::SERVER,
@@ -567,6 +572,59 @@ fn a_reading_of_another_question_or_account_is_refused() {
     w.submit(bet, old).unwrap();
 }
 
+/// Review F1: a proposer who deploys a program of its own cannot make it the bet's evidence. A bet
+/// names no base program (`Propose` has no such field); seats and requests are read only from
+/// the deployment the escrow was built for. Here the attacker's program holds byte-for-byte copies
+/// of the real seats at its own seat addresses, and a FULFILLED request saying A wins at its own
+/// request address: Propose refuses the seats, and Submit refuses the request.
+#[test]
+fn a_bet_reads_only_the_base_program_it_was_built_for() {
+    let mut w = World::new();
+    let x = Address::new_from_array([0x66; 32]);
+    let (qb, keys) = (price_query().encode(), SPKI);
+    let p = w.terms(1, 1, 1, &qb, &keys);
+    // Each seat, copied under the attacker's program at the seat address of its own digest there.
+    let fake: Vec<Address> = w
+        .seats(1)
+        .iter()
+        .map(|s| {
+            let mut acct = w.svm.get_account(s).unwrap();
+            let digest: [u8; 32] = acct.data[st::DIGEST..st::DIGEST + 32].try_into().unwrap();
+            let (at, bump) = Address::find_program_address(&[pqtlsn_sol_wire::account::SEAT_SEED, &digest], &x);
+            acct.data[st::BUMP] = bump;
+            acct.owner = x;
+            w.svm.set_account(at, acct).unwrap();
+            at
+        })
+        .collect();
+    assert!(custom(&w.propose_with(&p, &fake).unwrap_err(), refuse::SEAT), "the attacker's seats");
+    // The old `Propose` data, which named a base program after the query index: refused whole.
+    let mut d = w.esc.propose(w.a.pubkey(), w.a_token, &w.seats(1), &p).data;
+    let at = d.len() - rq::QUERY_SIZE - 1 - NAME.len() - 32;
+    d.splice(at..at, x.to_bytes());
+    let a = w.a.insecure_clone();
+    let mut ix = w.esc.propose(a.pubkey(), w.a_token, &w.seats(1), &p);
+    ix.data = d;
+    assert!(custom(&w.send("propose", &[ix], &a).unwrap_err(), refuse::TERMS), "a base program in the data");
+    // A genuine bet; the attacker's program holds a reading of its question at that program's
+    // request address, through a seat the bet pins, saying A wins.
+    let bet = w.active(2, 1, 1);
+    let n0 = w.neutral[0];
+    let good = w.reading(&n0, b"0.0421");
+    let mut acct = w.svm.get_account(&good).unwrap();
+    let requester = Address::new_unique();
+    let nonce = 9u64.to_le_bytes();
+    let (at, bump) = Address::find_program_address(&[REQUEST_SEED, requester.as_ref(), &nonce], &x);
+    acct.data[rq::REQUESTER..rq::REQUESTER + 32].copy_from_slice(requester.as_ref());
+    acct.data[rq::NONCE..rq::NONCE + 8].copy_from_slice(&nonce);
+    acct.data[rq::BUMP] = bump;
+    acct.owner = x;
+    w.svm.set_account(at, acct).unwrap();
+    assert!(custom(&w.submit(bet, at).unwrap_err(), refuse::NOT_REQUEST), "the attacker's request");
+    assert_eq!(w.data(&bet)[B::STATE], state::ACTIVE, "nothing recorded");
+    w.submit(bet, good).unwrap();
+}
+
 #[test]
 fn propose_refuses_terms_without_a_neutral_seat_or_out_of_shape() {
     let mut w = World::new();
@@ -585,6 +643,17 @@ fn propose_refuses_terms_without_a_neutral_seat_or_out_of_shape() {
     // A request account (not a seat) where a seat goes.
     let r = w.reading(&w.neutral[0].clone(), b"1");
     assert!(custom(&w.propose_with(&p, &[w.seat_a, w.seat_b, r]).unwrap_err(), refuse::SEAT), "not a seat");
+    // A query the base program would refuse in a request, or one whose answer is never the
+    // strike's kind: a bet no request can answer is refused before it takes A's stake.
+    let junk = [0x41u8; rq::QUERY_SIZE];
+    assert!(custom(&w.propose_with(&Propose { query: &junk, ..p }, &seats).unwrap_err(), refuse::TERMS), "not a query");
+    let quoted = Query::json(b"application/json", &[Seg::Key(b"a\"b")], TYPE_NUMBER, 1 << 20, true);
+    assert!(quoted.is_err(), "the base program's own constructor refuses a key with a quote");
+    let mut q2 = qb;
+    q2[100] = b'"';
+    assert!(custom(&w.propose_with(&Propose { query: &q2, ..p }, &seats).unwrap_err(), refuse::TERMS), "a key with a quote");
+    let qs = Query::json(b"application/json", &[Seg::Key(b"data"), Seg::Key(b"price")], TYPE_STRING, 1 << 20, true).unwrap().encode();
+    assert!(custom(&w.propose_with(&Propose { query: &qs, ..p }, &seats).unwrap_err(), refuse::TERMS), "a string query, a number strike");
     let ok = w.propose_with(&p, &seats).unwrap();
     assert_eq!(w.balance(&w.esc.vault(&ok)), STAKE_A);
     assert!(w.propose_with(&p, &seats).is_err(), "the same bet twice");
@@ -718,10 +787,8 @@ fn the_base_programs_own_reading_is_evidence_and_closing_its_accounts_changes_no
         claim_window: 0,
         mode: rq::MODE_SELF,
         shape: rq::SHAPE_JOINT,
-        disclosure: rq::DISCLOSE_FULL,
         prover_pay: rq::PAY_ON_ANSWER,
         check: 0,
-        fact_policy: [0; rq::FACT_POLICY_LEN],
         prover: [0; 32],
         spki_sha256: SPKI,
         server_name: NAME,

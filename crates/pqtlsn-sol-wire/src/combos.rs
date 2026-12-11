@@ -3,7 +3,7 @@
 //! A request varies on three groups of axes:
 //!
 //! * its POLICY, fixed in the request account at `CreateRequest` ([`Request`]): [`Mode`],
-//!   [`Disclosure`], [`Shape`], [`Check`], [`ProverPay`];
+//!   [`Shape`], [`Check`], [`ProverPay`];
 //! * the SESSION a prover and its seats run for it ([`Session`]): [`Engine`], [`KeyExchange`],
 //!   [`Suite`], [`Group`], [`Parties`], [`Split`], [`Binding`], [`Keygen`], [`Release`], the check
 //!   it runs, [`BindAt`];
@@ -26,12 +26,8 @@
 //! Two properties make the points agree, both checked by this module's tests over every
 //! combination: a policy [`request`] accepts has a session [`serve`] accepts (no policy that can
 //! be created is unservable), and a chain-ordered session [`session`] accepts serves some policy
-//! (no seat runs a session the program will refuse). Both are about these axes and nothing else.
-//! The table does not read a request's queries, fees or deadline, so a servable policy does not
-//! make a request one a session can conclude: a fact whose queries do not fit its predicate (a
-//! decimal bound over a string, a subject outside the value's object) has a servable policy. The
-//! program refuses that one at `CreateRequest` too, by the rule that reads its queries
-//! (`pqtlsn_sol_extract::Query::serves_fact`), not by this table.
+//! (no seat runs a session the program will refuse). Both are about these axes and nothing else:
+//! the table does not read a request's queries, fees or deadline.
 //!
 //! No component keeps a rule of its own about which combinations exist. The callers of this
 //! module: `pqtlsn_mpc::session::Config::check` ([`session`], both parties);
@@ -83,26 +79,11 @@ axis! {
 }
 
 axis! {
-    /// What of the response reaches the chain (`account::request::DISCLOSURE`, and under a fact
-    /// whether its policy has the subject flag; the number of queries follows from it).
-    Disclosure {
-        /// The seat releases the masked secret; the program decrypts and extracts every query.
-        Full = 0 => "full",
-        /// One predicate of one field, proved to the seat; nothing is decrypted (one query).
-        Fact = 1 => "fact",
-        /// A fact about a subject the response names (two queries: the value, the subject).
-        FactWithSubject = 2 => "fact+subject",
-    }
-}
-
-axis! {
     /// How the request may be sent (`account::request::REQUEST_SHAPE`).
     Shape {
         /// One request record made inside the computation.
         Joint = 0 => "joint",
-        /// After a client `KeyUpdate` the seat seals the rest and proves its keystream to the prover.
-        ProvedTail = 1 => "proved-tail",
-        /// After the `KeyUpdate`, a private body the prover seals alone.
+        /// After a client `KeyUpdate`, a private body the prover seals alone.
         ProverTail = 2 => "prover-tail",
     }
 }
@@ -178,8 +159,6 @@ axis! {
         Joint = 0 => "joint",
         SeatTail = 1 => "seat-tail",
         SeatTailAsk = 2 => "seat-tail+ask",
-        ProvedTail = 3 => "proved-tail",
-        ProvedTailAsk = 4 => "proved-tail+ask",
         ProverTail = 5 => "prover-tail",
         ProverTailAsk = 6 => "prover-tail+ask",
     }
@@ -255,36 +234,6 @@ axis! {
     }
 }
 
-impl Disclosure {
-    /// `account::request::DISCLOSURE` (0 full, 1 fact).
-    #[must_use]
-    pub const fn byte(self) -> u8 {
-        match self {
-            Self::Full => 0,
-            Self::Fact | Self::FactWithSubject => 1,
-        }
-    }
-    /// How many queries a request of this disclosure asks at least and at most.
-    #[must_use]
-    pub const fn queries(self) -> (u8, u8) {
-        match self {
-            Self::Full => (1, crate::account::request::MAX_QUERIES as u8),
-            Self::Fact => (1, 1),
-            Self::FactWithSubject => (2, 2),
-        }
-    }
-    /// From the account's disclosure byte and its fact policy's subject flag.
-    #[must_use]
-    pub const fn of(disclosure: u8, fact_subject: bool) -> Option<Self> {
-        match (disclosure, fact_subject) {
-            (0, false) => Some(Self::Full),
-            (1, false) => Some(Self::Fact),
-            (1, true) => Some(Self::FactWithSubject),
-            _ => None,
-        }
-    }
-}
-
 impl Check {
     /// Whether a session running `self` runs at least the check `demanded`.
     #[must_use]
@@ -340,14 +289,13 @@ impl Split {
         match self {
             Self::Joint => Some(Shape::Joint),
             Self::SeatTail | Self::SeatTailAsk => None,
-            Self::ProvedTail | Self::ProvedTailAsk => Some(Shape::ProvedTail),
             Self::ProverTail | Self::ProverTailAsk => Some(Shape::ProverTail),
         }
     }
     /// The client's `KeyUpdate` asks the server to update its keys.
     #[must_use]
     pub const fn asks(self) -> bool {
-        matches!(self, Self::SeatTailAsk | Self::ProvedTailAsk | Self::ProverTailAsk)
+        matches!(self, Self::SeatTailAsk | Self::ProverTailAsk)
     }
 }
 
@@ -379,7 +327,6 @@ pub const fn engine_of_byte(b: u8) -> Option<(Engine, KeyExchange)> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Request {
     pub mode: Mode,
-    pub disclosure: Disclosure,
     pub shape: Shape,
     pub check: Check,
     pub prover_pay: ProverPay,
@@ -388,15 +335,9 @@ pub struct Request {
 impl Request {
     /// From the bytes of a `CreateRequest` or a request account; `None` for a byte no axis has.
     #[must_use]
-    pub const fn of(mode: u8, disclosure: u8, fact_subject: bool, shape: u8, check: u8, prover_pay: u8) -> Option<Self> {
-        match (
-            Mode::from_byte(mode),
-            Disclosure::of(disclosure, fact_subject),
-            Shape::from_byte(shape),
-            Check::from_byte(check),
-            ProverPay::from_byte(prover_pay),
-        ) {
-            (Some(mode), Some(disclosure), Some(shape), Some(check), Some(prover_pay)) => Some(Self { mode, disclosure, shape, check, prover_pay }),
+    pub const fn of(mode: u8, shape: u8, check: u8, prover_pay: u8) -> Option<Self> {
+        match (Mode::from_byte(mode), Shape::from_byte(shape), Check::from_byte(check), ProverPay::from_byte(prover_pay)) {
+            (Some(mode), Some(shape), Some(check), Some(prover_pay)) => Some(Self { mode, shape, check, prover_pay }),
             _ => None,
         }
     }
@@ -409,8 +350,7 @@ impl Request {
         if account.len() < rq::HEAD_LEN {
             return None;
         }
-        let subject = account[rq::FACT_POLICY] & crate::fact::SUBJECT_FLAG != 0;
-        Self::of(account[rq::MODE], account[rq::DISCLOSURE], subject, account[rq::REQUEST_SHAPE], account[rq::CHECK], account[rq::PROVER_PAY])
+        Self::of(account[rq::MODE], account[rq::REQUEST_SHAPE], account[rq::CHECK], account[rq::PROVER_PAY])
     }
 }
 
@@ -549,22 +489,14 @@ macro_rules! rules {
 
 rules! {
     // The policy alone: `CreateRequest`.
-    /// A fact opens nothing on-chain, so no committed record could be judged.
-    CheckedFact: Program @ Create => "a response check needs the response disclosed: under a fact nothing is opened on-chain to judge",
     /// `MODE_SELF` has no prover fee.
     SelfPaysNoProver: Program @ Create => "a self-proving request has no prover to pay: its prover-pay rule is on-answer",
-    /// A pool prover is a stranger: a tail would let it (or, proved, the seat) choose the
-    /// question's body.
+    /// A pool prover is a stranger: a tail would let it choose the question's body.
     PoolTail: Program @ Create => "a pool request is joint: a tail would let a stranger choose the request's body",
-    /// A fact is about the credential that fetched it, which is the requester's own.
-    PoolFact: Program @ Create => "a pool request discloses the response: a fact is about the requester's own credential, so it is self-proving only",
-    /// The fact proof is built for a joint request.
-    FactTail: Program @ Create => "a fact is proved about a joint request",
 
     // The session alone: the hello.
     SeatTailOneSeat: Seat @ Hello => "a key-update split needs a quorum: with one notary, the notary alone seals the request after the split",
     SeatTailUnnamedSeat: Seat @ Hello => "a key-update split in a quorum needs the seat holding the server connection named",
-    ProvedTailProfile: Seat @ Hello => "a proved tail is two-party, under the asymmetric engine, TLS_CHACHA20_POLY1305_SHA256, the prover holding the connection",
     GarbleThenProveOneSeat: Seat @ Hello => "the garble-then-prove engines serve the two-party mode only",
     ResumptionProfile: Seat @ Hello => "the resumption engine runs TLS_CHACHA20_POLY1305_SHA256 with a joint request",
     ResumptionSplitHybrid: Seat @ Hello => "the resumption engine has no shared key exchange to split",
@@ -575,7 +507,7 @@ rules! {
     ChainOneSeat: Seat @ Hello => "chain-ordered release has one seat: Mode::TwoParty",
     ChainEngine: Seat @ Hello => "chain-ordered release needs the authenticated or the asymmetric engine",
     ChainKeyExchange: Seat @ Hello => "chain-ordered release needs the key exchange shared",
-    ChainBinding: Seat @ Hello => "chain-ordered release needs the request made by the computation, a proved tail, or a prover-held tail, sent by the prover",
+    ChainBinding: Seat @ Hello => "chain-ordered release needs the request made by the computation, or a prover-held tail, sent by the prover",
     /// The program opens records with ChaCha20-Poly1305 and nothing else.
     ChainSuite: Seat @ Hello => "chain-ordered release runs TLS_CHACHA20_POLY1305_SHA256: the program opens no other suite",
     CheckProfile: Seat @ Hello => "the response check runs in a chain-ordered TLS_CHACHA20_POLY1305_SHA256 session",
@@ -590,7 +522,6 @@ rules! {
     RequestNeedsChainOrder: Seat @ Hello => "a session for a request account is chain-ordered",
     ChainOrderNeedsRequest: Seat @ Hello => "a chain-ordered session is for a request account",
     ShapeMismatch: Seat @ Hello => "the request account's shape does not allow this request split",
-    FactEngine: Seat @ Hello => "a fact is proved under the asymmetric engine",
     CheckNotRun: Seat @ Hello => "the request account demands a response check this session does not run",
 
     // The deployment: the hello.
@@ -608,11 +539,6 @@ rules! {
 
 /// The verdict on a request's policy: what `CreateRequest` takes.
 pub const fn request(r: &Request) -> Result<(), Rule> {
-    let fact = !matches!(r.disclosure, Disclosure::Full);
-    let joint = matches!(r.shape, Shape::Joint);
-    if !matches!(r.check, Check::Off) && fact {
-        return Err(Rule::CheckedFact);
-    }
     match r.mode {
         Mode::SelfProving => {
             if !matches!(r.prover_pay, ProverPay::OnAnswer) {
@@ -620,16 +546,10 @@ pub const fn request(r: &Request) -> Result<(), Rule> {
             }
         }
         Mode::Pool => {
-            if !joint {
+            if !matches!(r.shape, Shape::Joint) {
                 return Err(Rule::PoolTail);
             }
-            if fact {
-                return Err(Rule::PoolFact);
-            }
         }
-    }
-    if fact && !joint {
-        return Err(Rule::FactTail);
     }
     Ok(())
 }
@@ -649,9 +569,6 @@ pub const fn session(s: &Session) -> Result<(), Rule> {
         if !seat_holds {
             return Err(Rule::SeatTailUnnamedSeat);
         }
-    }
-    if matches!(s.split, Split::ProvedTail | Split::ProvedTailAsk) && (!two || !matches!(s.engine, Engine::Asymmetric) || !chacha || seat_holds) {
-        return Err(Rule::ProvedTailProfile);
     }
     if !matches!(s.engine, Engine::Authenticated) && !two {
         return Err(Rule::GarbleThenProveOneSeat);
@@ -728,9 +645,6 @@ pub const fn serves(r: &Request, s: &Session) -> Result<(), Rule> {
     match s.split.shape() {
         Some(shape) if shape as u8 == r.shape as u8 => {}
         _ => return Err(Rule::ShapeMismatch),
-    }
-    if !matches!(r.disclosure, Disclosure::Full) && !matches!(s.engine, Engine::Asymmetric) {
-        return Err(Rule::FactEngine);
     }
     if !s.check.covers(r.check) {
         return Err(Rule::CheckNotRun);
@@ -882,28 +796,10 @@ pub const TRUST: &[Trust] = &[
         also: "A deviating prover can read the response early, walk away and retry: rerolling is not prevented.",
     },
     Trust {
-        name: "Proved tail",
-        applies: |r, _, _| matches!(r.shape, Shape::ProvedTail),
-        forge: "the same pair; the seat alone if it is on the prover's network path",
-        also: "That seat can send another tail (every header after the credential's line, and the body, at any length) under the requester's credential and request line, unseen: a proved-tail answer is as good as its seat.",
-    },
-    Trust {
         name: "Prover-held tail",
         applies: |r, _, _| matches!(r.shape, Shape::ProverTail),
         forge: "unchanged",
         also: "The body is attested only by its length.",
-    },
-    Trust {
-        name: "Fact",
-        applies: |r, _, _| !matches!(r.disclosure, Disclosure::Full),
-        forge: "the submitter and the seat, with no on-chain check of the response",
-        also: "The seat sees all of the response but one field; the response is never public.",
-    },
-    Trust {
-        name: "Fact without a subject",
-        applies: |r, _, _| matches!(r.disclosure, Disclosure::Fact),
-        forge: "unchanged",
-        also: "The fact is about whoever's credential is in the template, not about the requester.",
     },
     Trust {
         name: "Response check",
@@ -914,7 +810,8 @@ pub const TRUST: &[Trust] = &[
     Trust {
         name: "Attested seat (section 8)",
         applies: |_, _, d| matches!(d.seat, SeatKind::Attested),
-        forge: "the submitter and a seat whose measured code misbehaves, or a broken TEE (Intel, the cloud's firmware, physical access, side channels)",
+        forge:
+            "the submitter and a seat whose measured code misbehaves, or a broken TEE (Intel, the cloud's firmware, physical access, side channels)",
         also: "Removes trust in the seat's operator, adds a vendor.",
     },
 ];
@@ -928,13 +825,12 @@ fn pick<T: Copy>(all: &[T], i: &mut usize) -> T {
 
 impl Request {
     /// How many policies there are.
-    pub const COUNT: usize = Mode::ALL.len() * Disclosure::ALL.len() * Shape::ALL.len() * Check::ALL.len() * ProverPay::ALL.len();
+    pub const COUNT: usize = Mode::ALL.len() * Shape::ALL.len() * Check::ALL.len() * ProverPay::ALL.len();
 
     /// Every policy.
     pub fn all() -> impl Iterator<Item = Self> {
         (0..Self::COUNT).map(|mut i| Self {
             mode: pick(Mode::ALL, &mut i),
-            disclosure: pick(Disclosure::ALL, &mut i),
             shape: pick(Shape::ALL, &mut i),
             check: pick(Check::ALL, &mut i),
             prover_pay: pick(ProverPay::ALL, &mut i),
@@ -1007,11 +903,7 @@ impl Combination {
         let me = *self;
         let requests = Request::all().filter_map(move |r| {
             let m = me.request?;
-            let d = (r.mode != m.mode) as u8
-                + (r.disclosure != m.disclosure) as u8
-                + (r.shape != m.shape) as u8
-                + (r.check != m.check) as u8
-                + (r.prover_pay != m.prover_pay) as u8;
+            let d = (r.mode != m.mode) as u8 + (r.shape != m.shape) as u8 + (r.check != m.check) as u8 + (r.prover_pay != m.prover_pay) as u8;
             (d == 1).then_some(Self { request: Some(r), ..me })
         });
         let sessions = Session::all().filter_map(move |s| {
@@ -1057,9 +949,8 @@ mod tests {
                 "{r:?} can be created and never served"
             );
         }
-        // Pool: joint, full, three checks, two pay rules. Self: full in three shapes and three
-        // checks, and the two facts.
-        assert_eq!(taken, 6 + 9 + 2);
+        // Pool: joint, three checks, two pay rules. Self: two shapes and three checks.
+        assert_eq!(taken, 6 + 6);
     }
 
     /// No seat runs a session the program will refuse (reviews F4, F8, F10's family): a
@@ -1184,20 +1075,13 @@ mod tests {
         assert!(all.iter().all(|c| verdict(c).is_ok()));
         let policies = |f: &dyn Fn(&Request) -> bool| Request::all().filter(|r| request(r).is_ok() && f(r)).count();
         assert_eq!(policies(&|r| r.mode == Mode::Pool), 6);
-        assert_eq!(policies(&|r| r.disclosure != Disclosure::Full), 2);
-        // A joint, unchecked, fully disclosed request: both engines, any group, both key
-        // generations, bound at the hello or by a message, the session running any check.
-        let joint = Request {
-            mode: Mode::SelfProving,
-            disclosure: Disclosure::Full,
-            shape: Shape::Joint,
-            check: Check::Off,
-            prover_pay: ProverPay::OnAnswer,
-        };
+        // A joint, unchecked request: both engines, any group, both key generations, bound at the
+        // hello or by a message, the session running any check.
+        let joint = Request { mode: Mode::SelfProving, shape: Shape::Joint, check: Check::Off, prover_pay: ProverPay::OnAnswer };
         assert_eq!(Session::all().filter(|s| serve(&joint, s).is_ok()).count(), 2 * 3 * 2 * 2 * 3);
-        // A proved tail: the asymmetric engine; under a check, not asking the server.
-        let tail = Request { shape: Shape::ProvedTail, check: Check::Tags, ..joint };
-        assert!(Session::all().filter(|s| serve(&tail, s).is_ok()).all(|s| s.engine == Engine::Asymmetric && s.split == Split::ProvedTail));
+        // A prover-held tail under a check: never asking the server.
+        let tail = Request { shape: Shape::ProverTail, check: Check::Tags, ..joint };
+        assert!(Session::all().filter(|s| serve(&tail, s).is_ok()).all(|s| s.split == Split::ProverTail));
         // A browser seat carries a joint session over its four transports, in both formats.
         let s = Session::all().find(|s| serve(&joint, s).is_ok()).unwrap();
         assert_eq!(Deployment::all().filter(|d| d.seat == SeatKind::Browser && deploy(&s, d).is_ok()).count(), 4 * 2);
@@ -1244,17 +1128,11 @@ mod tests {
     /// supported combination has.
     #[test]
     fn servable_by_follows_the_table() {
-        let joint =
-            Request { mode: Mode::Pool, disclosure: Disclosure::Full, shape: Shape::Joint, check: Check::Tags, prover_pay: ProverPay::OnMatch };
+        let joint = Request { mode: Mode::Pool, shape: Shape::Joint, check: Check::Tags, prover_pay: ProverPay::OnMatch };
         assert!(servable_by(&joint, Engine::Asymmetric, SeatKind::Browser));
         assert!(servable_by(&joint, Engine::Authenticated, SeatKind::Daemon));
         assert!(!servable_by(&joint, Engine::Resumption, SeatKind::Daemon));
-        let fact = Request { mode: Mode::SelfProving, disclosure: Disclosure::Fact, check: Check::Off, prover_pay: ProverPay::OnAnswer, ..joint };
-        assert!(servable_by(&fact, Engine::Asymmetric, SeatKind::Daemon));
-        assert!(!servable_by(&fact, Engine::Authenticated, SeatKind::Daemon));
-        let tail = Request { shape: Shape::ProverTail, ..fact };
-        assert!(!servable_by(&tail, Engine::Asymmetric, SeatKind::Daemon), "a fact with a tail is not a policy");
-        let tail = Request { disclosure: Disclosure::Full, ..tail };
+        let tail = Request { mode: Mode::SelfProving, shape: Shape::ProverTail, check: Check::Off, prover_pay: ProverPay::OnAnswer };
         assert!(servable_by(&tail, Engine::Authenticated, SeatKind::Daemon));
         assert!(!servable_by(&tail, Engine::Authenticated, SeatKind::Browser));
     }
@@ -1283,17 +1161,9 @@ mod tests {
     fn bytes_round_trip() {
         use crate::account::request as rq;
         assert_eq!((Mode::Pool as u8, Mode::SelfProving as u8), (rq::MODE_POOL, rq::MODE_SELF));
-        assert_eq!(
-            (Shape::Joint as u8, Shape::ProvedTail as u8, Shape::ProverTail as u8),
-            (rq::SHAPE_JOINT, rq::SHAPE_PROVED_TAIL, rq::SHAPE_PROVER_TAIL)
-        );
-        assert_eq!((Disclosure::Full.byte(), Disclosure::Fact.byte()), (rq::DISCLOSE_FULL, rq::DISCLOSE_FACT));
+        assert_eq!((Shape::Joint as u8, Shape::ProverTail as u8), (rq::SHAPE_JOINT, rq::SHAPE_PROVER_TAIL));
         assert_eq!((Check::Tags as u8, Check::TagsAndClose as u8), (rq::CHECK_TAGS, rq::CHECK_TAGS | rq::CHECK_CLOSE));
         assert_eq!((ProverPay::OnAnswer as u8, ProverPay::OnMatch as u8), (rq::PAY_ON_ANSWER, rq::PAY_ON_MATCH));
-        assert_eq!(
-            (Split::ProvedTail as u8, Split::ProvedTailAsk as u8),
-            (crate::statement::SPLIT_PROVED_TAIL, crate::statement::SPLIT_PROVED_TAIL_ASK)
-        );
         assert_eq!(
             (Split::ProverTail as u8, Split::ProverTailAsk as u8),
             (crate::statement::SPLIT_PROVER_TAIL, crate::statement::SPLIT_PROVER_TAIL_ASK)
@@ -1310,7 +1180,6 @@ mod tests {
         for g in Group::ALL {
             assert_eq!(Group::from_id(g.id()), Some(*g));
         }
-        assert_eq!(Request::of(0, 0, true, 0, 0, 0), None, "a subject flag without a fact");
-        assert_eq!(Request::of(0, 0, false, 0, 2, 0), None, "close without tags");
+        assert_eq!(Request::of(0, 0, 2, 0), None, "close without tags");
     }
 }

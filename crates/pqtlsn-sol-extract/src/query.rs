@@ -255,30 +255,6 @@ impl Query {
         Ok(())
     }
 
-    /// Whether `self` and `other` select two members of the **same JSON object**: both JSON
-    /// queries of the same content type whose paths are equal but for the last segment, which is a
-    /// key in both and differs (`/account/balance` and `/account/owner`). The extractor refuses a
-    /// key seen twice on a path (`DuplicateKeyOnPath`), so in one response such a pair reads one
-    /// object, not two. A fact's subject query must be this to its value query
-    /// (`pqtlsn_sol_wire::fact`, [`Query::serves_fact`]).
-    pub fn same_object(&self, other: &Query) -> bool {
-        let n = usize::from(self.nseg);
-        let Some(last) = n.checked_sub(1) else { return false };
-        let both_json = self.extract_kind == EXTRACT_JSON && other.extract_kind == EXTRACT_JSON;
-        let prefix_equal = (0..last).all(|i| self.segment(i) == other.segment(i));
-        let last_keys_differ = matches!((self.segment(last), other.segment(last)), (Some(Seg::Key(a)), Some(Seg::Key(b))) if a != b);
-        both_json && self.nseg == other.nseg && self.content_type() == other.content_type() && prefix_equal && last_keys_differ
-    }
-
-    /// Whether `self`, as a fact's value query, and `subject`, its subject query if the fact has
-    /// one, are queries the fact protocol can serve: `self` a JSON query of `value_type` (the
-    /// type the predicate reads, `pqtlsn_sol_wire::fact::FactPolicy::value_type`), `subject` a
-    /// member of the same object ([`Query::same_object`]). The seat refuses any other after the
-    /// session, so `CreateRequest` and the stock client refuse them before anything is funded.
-    pub fn serves_fact(&self, subject: Option<&Query>, value_type: u8) -> bool {
-        self.extract_kind == EXTRACT_JSON && self.expected_type == value_type && subject.is_none_or(|s| self.same_object(s))
-    }
-
     /// The canonical little-endian encoding (layout in the type's documentation).
     pub fn encode(&self) -> [u8; Query::SIZE] {
         let mut out = [0u8; Query::SIZE];

@@ -1,0 +1,17 @@
+[package]
+name = "pqtlsn-test-support"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Tests only: the offline TLS 1.3 server and the runners every session test notarizes against."
+
+[dependencies]
+pqtlsn-crypto = { path = "../pqtlsn-crypto" }
+pqtlsn-tls = { path = "../pqtlsn-tls" }
+pqtlsn-mpc = { path = "../pqtlsn-mpc" }
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
+
+[lints]
+workspace = true
