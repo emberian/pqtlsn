@@ -103,7 +103,7 @@ impl TcbSet {
 #[must_use]
 pub fn tcb_urls(fmspc: &[u8; 6], set: TcbSet) -> (String, String) {
     (
-        format!("{PCS}/tdx/certification/v4/tcb?fmspc={}&update={}", hex(fmspc), set.name()),
+        format!("{PCS}/tdx/certification/v4/tcb?fmspc={}&update={}", hex(fmspc).to_uppercase(), set.name()),
         format!("{PCS}/tdx/certification/v4/qe/identity?update={}", set.name()),
     )
 }
@@ -332,7 +332,7 @@ pub fn hold(c: &CollateralV3, fmspc: &[u8; 6], ca: CaType, now: i64, root_key: &
     let held = host::hold(c, &ca_der, now, root_key).map_err(|e| format!("collateral refused: {e:?}"))?;
     let got = pqtlsn_attest::collateral::TcbInfo::new(&held.tcb_info[..]).map_err(|e| format!("{e:?}"))?.fmspc();
     if got != *fmspc {
-        return Err(format!("TCB info is for FMSPC {}, not {}", hex(&got), hex(fmspc)));
+        return Err(format!("TCB info is for FMSPC {}, not {}", hex(&got).to_uppercase(), hex(fmspc).to_uppercase()));
     }
     Ok(held)
 }
