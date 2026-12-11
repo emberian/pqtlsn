@@ -15,7 +15,10 @@ started by hand, and deploys only while the repository variable `PAGES_PUBLISH` 
 
 The published page is a demo on Solana devnet: it opens on devnet's program id and token
 (`seat/web/chain.js`, `CLUSTERS`, the ids of `sol/DEVNET.md`), which change when the devnet
-deployment moves. The page is rebuilt and republished from the commit that devnet runs.
+deployment moves. The page is rebuilt and republished from the commit that devnet runs. **Today (2026-12-11) it is
+not**: the live site is `66a785c`'s, devnet runs `c93de48` (`sol/DEVNET.md`). The live seat page was built before the
+seat layout `PQSLSEA2` and the `CreateSeat` that names a link key, so do not expect a chain-ordered session from it to
+work until the site is republished (not tried on the live page).
 
 ## What the page is made of
 

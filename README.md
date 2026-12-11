@@ -545,7 +545,7 @@ value itself. Fees are in the DREGG token, with 5% to the builders on each fee t
   (`DISCLOSURE` = fact) it sees all of the response but one field and signs the fact.
 - **Trust.** One seat is one trust root: a forged answer needs the submitter and the seat, and those can be
   one operator. A consumer that needs more combines sessions on seats it believes have different operators.
-- **Status (2026-12-10).** Built on `main` with LiteSVM tests. Deployed to devnet, upgradeable, with the
+- **Status (2026-12-11).** Built on `main` with LiteSVM tests. Deployed to devnet (built from `c93de48`), upgradeable, with the
   example consumer, the registry sentry, the lockfile attestation, the escrow and the feeds, and run there end
   to end ([`sol/DEVNET.md`](sol/DEVNET.md)). Not on mainnet ([`sol/DEPLOY.md`](sol/DEPLOY.md)).
 

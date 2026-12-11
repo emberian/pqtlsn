@@ -1,7 +1,7 @@
 # A lockfile attestation: a program's crates.io dependencies, checked against the registry
 
 **Status (2026-12-10): an example program of sol-pqtlsn. On `main`, with LiteSVM tests; run end to end on a local
-validator; deployed on devnet (upgradeable, program id not stable, built from `3adde9d`, `sol/DEVNET.md`), where an
+validator; deployed on devnet (upgradeable, program id not stable, built from `c93de48`, `sol/DEVNET.md`), where an
 attestation of a 12-entry lockfile was filled by a keeper and then flagged (a yank and an advisory). Not on
 mainnet.**
 

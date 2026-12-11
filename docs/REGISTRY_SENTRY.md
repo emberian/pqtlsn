@@ -1,8 +1,8 @@
 # A registry sentry: what crates.io said, checked on-chain
 
 **Status (2026-12-10): an example program of sol-pqtlsn. On `main`, with LiteSVM tests; run end to end on a
-local validator; deployed on devnet (upgradeable, program id not stable, built from `3adde9d`, `sol/DEVNET.md`),
-where the lockfile attestation's keeper recorded 12 crates.io readings through it. Not on mainnet.**
+local validator; deployed on devnet (upgradeable, program id not stable, built from `c93de48`, `sol/DEVNET.md`),
+where the lockfile attestation's keeper records crates.io readings through it. Not on mainnet.**
 
 The sentry is a Solana program built on sol-pqtlsn, which is itself a separate project built on the pqtlsn
 notary; the notary has no part in anything below.
@@ -255,7 +255,7 @@ Measured 2026-12-10 on a Mac, against a local `solana-test-validator` 4.5.0-rc.1
 | artifact | 1,056 B: 8,240,640 lamports on this validator (6,960 a byte with the 128-byte overhead), the tracker's, kept |
 | sentry | 920 B: 7,294,080 lamports, the creator's |
 | alarm paths | `Record` 16,048 to 16,237 CU, `Contradict` 30,203 CU, `Track` 5,873 to 7,398 CU |
-| program | 53,408 B (SBF v3) at the build measured; 61,608 B at `3adde9d`, which adds per-seat readings and the OSV source |
+| program | 53,408 B (SBF v3) at the build measured; 61,608 B at `3adde9d`, which adds per-seat readings and the OSV source; 62,104 B at `66a785c` and `c93de48` |
 
 The lamport amounts are this local validator's rent, not mainnet's. The table predates the builders' fee: `create_request`
 and `settle` now also derive the builders' account and `settle` makes one more transfer (a fulfilled pool request's

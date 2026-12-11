@@ -1,8 +1,8 @@
 # The two-sided escrow (`sol/escrow`)
 
 **Status (2026-12-10): an example program of sol-pqtlsn. On `main`, with LiteSVM tests; run end to end on a local
-validator and on devnet (deployed upgradeable from `3adde9d`, program id not stable, `sol/DEVNET.md`: one bet settled
-to A through B's seat in a browser tab). Not on mainnet.** It is built on sol-pqtlsn, a separate project built on
+validator and on devnet (upgradeable, built from `c93de48`, program id not stable, `sol/DEVNET.md`: bets settled
+through a seat in a browser tab and through the devnet prover). Not on mainnet.** It is built on sol-pqtlsn, a separate project built on
 the pqtlsn notary; the notary has no part in anything below.
 
 Two named parties stake DREGG on a value a web server returns. One of them proves the value

@@ -18,7 +18,7 @@ code disagree, the code is right and the document is the bug.
   escrow and the feeds (§9), the response check with FAULTED and the pool prover's bond (§5, `d0badc0`), the seat's
   link key in its account, which the prover checks before it runs a session (§2, "Who a prover runs with"), and
   attested TDX seats (§8).
-- **On devnet:** every program above, upgradeable by one devnet key, deployed from `3adde9d` (before the response check), with end-to-end runs
+- **On devnet:** every program above, upgradeable by one devnet key, built from `c93de48` (upgraded in place on 2026-12-11), with end-to-end runs
   recorded in [`sol/DEVNET.md`](../sol/DEVNET.md). Devnet program ids are not stable.
 - **Not on mainnet.** The procedure is [`sol/DEPLOY.md`](../sol/DEPLOY.md). Open: who holds the upgrade authority.
 - **Not built:** mode T (the seat releases the single-use ML-KEM decapsulation key and the chain re-derives the whole

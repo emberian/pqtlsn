@@ -252,7 +252,7 @@ output), the subject as result row 1, the response's `Date` as the answer's date
 [`sol/DEVNET.md`](../sol/DEVNET.md) for the ids in force, the commit they were built from, every run made there
 with its transactions, and how devnet differs from the local validator. Do not pin an id, and keep nothing there.
 
-As of 2026-12-10, built from `3adde9d` (`sol/DEVNET.md` has the hashes and the escrow, lockfile attestation and
+As of 2026-12-11, built from `c93de48` (`sol/DEVNET.md` has the hashes and the escrow, lockfile attestation and
 feeds programs deployed beside these):
 
 | | address |
@@ -262,29 +262,29 @@ feeds programs deployed beside these):
 | registry sentry | `6hQPZnJFR1kEtsKP57nxz5eFpiqvJ19TA1JNANKz4rit` |
 | DREGG (devnet test) mint, Token-2022 | `BZJ9BuNDntUS6Kg5pDkA9y2UDeuHyvMbw7YXsF9QMeBB` |
 | builders' wallet of these builds | `4zrxtw5c4oPLpuTQbLYjRCXFUudvFCNNjzR9LqVQvEwP` |
-| a demo seat you may use | `Gwsa2AeV6w6dp7HCH6MahKNZAFA9UeS36VXZWwMbg9S2` at `2.31.77.40:47910` (TCP) |
+| a demo seat you may use | `DKvRkbZz5sXGv9ofkndQGs6NyywznuBZnATbmzesA7NT` at `2.31.77.40:47910` (TCP) |
 
 The demo seat is a `notary-daemon` on one of our build machines. **There is no promise of uptime**: it may be
-stopped, moved or replaced by another seat at any time, and it serves only `api.kraken.com`, `api.npmjs.org`,
-`crates.io` and `pq.cloudflareresearch.com`, at most two sessions at once, for a seat fee of 0. Whatever it
-sees is what any seat sees (DESIGN.md); the response of a request you make becomes public on-chain.
+stopped, moved or replaced by another seat at any time (each seat layout change gives it a new address), and it
+serves only `api.kraken.com`, `api.npmjs.org`, `crates.io`, `pq.cloudflareresearch.com` and `api.osv.dev`, at most
+two sessions at once, for a seat fee of 0. Whatever it sees is what any seat sees (DESIGN.md); the response of a
+request you make becomes public on-chain.
 
-A self request against it, as a stranger to this project would make it (measured on 2026-12-10, at `ef21ac4`, from a fresh key
-holding 0.05 SOL and no DREGG: FULFILLED, settled and closed, 92 s, eight transactions of its own and 40,000
-lamports in fees, plus about 0.0008 SOL once for its token account):
+A self request against it, as a stranger to this project would make it (measured on 2026-12-11 from a fresh clone of
+`main` at `161f293`, built as in step 2, with a fresh key holding 0.05 SOL and no DREGG: FULFILLED, settled and closed,
+74 s, three transactions of its own and 15,000 lamports in fees, plus 0.00077 SOL once for its token account):
 
 ```sh
-# Binaries built from the commit the programs and the demo seat run (step 2 above, from an export of 3adde9d):
-# the seat's hello changes between commits, and a prover from another one may be refused.
+# Binaries built from main (step 2 above, which defines $P and $S). --cluster devnet fills the RPC endpoint and the
+# program id and checks the endpoint's genesis hash; pqtlsn prove sends its transactions through $S.
 export SOL_PQTLSN_DREGG_MINT=BZJ9BuNDntUS6Kg5pDkA9y2UDeuHyvMbw7YXsF9QMeBB      # without these two the client
 export SOL_PQTLSN_BUILDER=4zrxtw5c4oPLpuTQbLYjRCXFUudvFCNNjzR9LqVQvEwP          # uses mainnet's and is refused
-RPC=https://api.devnet.solana.com; PROG=6XuB9BsdVnwpGC8d8RdfE9yJ5n3ersiJExCHZDhQd55u
 solana-keygen new --no-bip39-passphrase -o me.json; ME=$(solana-keygen pubkey me.json)
-# Devnet SOL from https://faucet.solana.com (this RPC answers requestAirdrop with HTTP 410).
+# Devnet SOL from https://faucet.solana.com (api.devnet.solana.com answers requestAirdrop with HTTP 410).
 spl-token -ud --program-2022 --fee-payer me.json create-account BZJ9BuNDntUS6Kg5pDkA9y2UDeuHyvMbw7YXsF9QMeBB --owner $ME
 TOK=$(spl-token -ud --program-2022 address --token BZJ9BuNDntUS6Kg5pDkA9y2UDeuHyvMbw7YXsF9QMeBB --owner $ME --verbose | awk '/Associated token address/{print $NF}')
-$P prove --rpc $RPC --program $PROG --keypair me.json --url https://api.kraken.com/0/public/Time \
-  --pointer /result/unixtime --type number --seat Gwsa2AeV6w6dp7HCH6MahKNZAFA9UeS36VXZWwMbg9S2 \
+$P prove --cluster devnet --keypair me.json --sol-client $S --url https://api.kraken.com/0/public/Time \
+  --pointer /result/unixtime --type number --seat DKvRkbZz5sXGv9ofkndQGs6NyywznuBZnATbmzesA7NT \
   --seat-tcp 2.31.77.40:47910 --token $TOK --seat-fee 0 --response-is-public
 ```
 

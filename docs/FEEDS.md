@@ -1,8 +1,8 @@
 # pqtlsn-feeds
 
 **Status (2026-12-10).** On `main`, with tests (§6); run on a local validator and on devnet, where it is deployed
-upgradeable from `3adde9d` (program id not stable, `sol/DEVNET.md`: a topic, a sponsorship of two seats, one keeper round
-per seat paid its bounty, and a read with k = 2 through two RPC hosts). Not on mainnet, where it is meant to be deployed
+upgradeable, built from `c93de48` (program id not stable, `sol/DEVNET.md`: a topic, a sponsorship of two seats, one keeper
+round per seat paid its bounty, and a read with k = 2). Not on mainnet, where it is meant to be deployed
 immutable (below).
 
 pqtlsn-feeds is a Solana program built on sol-pqtlsn, a separate project built on the pqtlsn notary; the notary has no
