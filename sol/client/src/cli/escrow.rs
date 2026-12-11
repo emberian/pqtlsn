@@ -175,6 +175,11 @@ pub struct AskArgs {
     /// The seat to ask: one of the bet's (name in the profile, or address).
     #[arg(long)]
     pub seat: String,
+    /// The session's engine, as `ask`'s: `authenticated` (the prover cannot read the response
+    /// before the seat signs) or `asymmetric` (far less traffic, for a seat in a browser tab on a
+    /// home uplink; a prover that reads it early gets no receipt).
+    #[arg(long, value_enum, default_value = "authenticated")]
+    pub engine: pqtlsn_cli::notarize::EngineChoice,
     #[command(flatten)]
     pub url: UrlArgs,
 }
@@ -400,7 +405,7 @@ impl<'a> Escrow<'a> {
             out.push("transactions", l.json());
         }
         out.set("request", b58(&request));
-        let ans = answer::answer(self.ctx, &request, &q, out);
+        let ans = answer::answer_with(self.ctx, &request, &q, None, a.engine.engine(), out);
         let submitted = match &ans {
             Ok(x) if x.state == rq::FULFILLED => self.submit(&bet, &request, out),
             Ok(x) => Err(format!("request {} concluded {}: nothing to submit", b58(&request), x.state_name)),

@@ -455,14 +455,16 @@ pub type Then<'a> = dyn FnMut(&Address, &Answer, &Out) -> Res<Value> + 'a;
 /// reading (an OSV one is not: the sentry keeps no OSV history), `then` run, the request settled
 /// and closed. The row: `line` (prose), request, state, values, the record's outcome.
 pub fn read_one(ctx: &Ctx, s: &Sentry, krate: &str, version: &str, seat: &Address, then: &mut Then<'_>, out: &Out) -> Res<Value> {
-    let art = s.track(ctx, krate, version, out)?;
+    // An OSV sentry tracks nothing (the program refuses `Track` there): its readings flag advisories
+    // and are not recorded.
+    let osv = s.source() == reg::SOURCE_OSV;
+    let art = if osv { None } else { Some(s.track(ctx, krate, version, out)?) };
     let q = s.question(krate, version, seat)?;
     let made = answer::create(ctx, &q, out)?;
     let req = made.request;
     let worked = (|| -> Res<Value> {
         let ans = answer::answer(ctx, &req, &q, out)?;
-        let osv = s.source() == reg::SOURCE_OSV;
-        let recorded = if ans.state == rq::FULFILLED && !osv {
+        let recorded = if let (rq::FULFILLED, Some(art)) = (ans.state, art) {
             let me = ctx.keypair()?.address();
             send(ctx, "sentry_record", &[s.ix.record(me, s.at, art, req, Some(*seat))], out).map(|_| ())
         } else {
@@ -471,7 +473,7 @@ pub fn read_one(ctx: &Ctx, s: &Sentry, krate: &str, version: &str, seat: &Addres
         let then_v = if ans.state == rq::FULFILLED || ans.state == rq::UNANSWERED { then(&req, &ans, out)? } else { Value::Null };
         recorded.map_err(|e| format!("{} but its record was refused: {e}", ans.state_name))?;
         let values: Vec<Value> = ans.values.iter().map(|v| v.as_ref().map(|b| String::from_utf8_lossy(b).into_owned()).into()).collect();
-        let alarm = s.artifact_data(ctx, &art).ok().and_then(|d| d.get(A::ALARM).copied()).unwrap_or(0);
+        let alarm = art.and_then(|art| s.artifact_data(ctx, &art).ok()).and_then(|d| d.get(A::ALARM).copied()).unwrap_or(0);
         let mut line = format!("request {} {}", b58(&req), ans.state_name);
         if ans.state == rq::FULFILLED && !osv {
             line.push_str("  recorded");
