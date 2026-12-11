@@ -173,8 +173,9 @@ jobs:
       - name: LiteSVM and host tests (every test target of the workspace)
         working-directory: sol
         # `--tests` takes every test file: one added under sol/*/tests runs here without a list to
-        # extend, and fails here if this job does not build the program it loads.
-        run: cargo test --locked --workspace --lib --tests
+        # extend, and fails here if this job does not build the program it loads. --no-fail-fast: a red
+        # binary must not hide the binaries after it.
+        run: cargo test --locked --no-fail-fast --workspace --lib --tests
 
   lean:
     runs-on: ubuntu-24.04
