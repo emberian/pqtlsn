@@ -317,13 +317,19 @@ pub enum Artifact {
     /// [`Artifact::AddModP1305`]. Theorem `PqTlsn.Circuit.MulMod.mulMod_circuit_eval`.
     /// 34,594 rows.
     MulModP1305,
-    /// The verdict on one response record (`crate::respcheck`). Inputs, least significant bit first:
-    /// the shares `Ap` (0), `As` (130), `Bp` (260), `Bs` (390), `accp` (520), `accs` (650), `r` (780),
-    /// `s` (910, 128 bits), `T` (1038, 128), `λ1` (1166), `λ2` (1296), `Δ` (1426), `K` (1556),
-    /// `M` (1686), `last` (1816, 8), `alert` (1824, 16). Outputs `pass`, `pass · last`,
-    /// `pass · alert`, with `pass = (A = r B) ∧ ((acc + s) mod 2^128 = T) ∧ (Δ Zs + K = M)` mod
-    /// `2^130 - 5`. Theorem `PqTlsn.Circuit.RespCheck.respVerdict_eval`. 146,385 rows.
-    RespVerdict,
+    /// The response check's per-record stage: `ok = (A = r B) ∧ ((acc + s) mod 2^128 = T)` and
+    /// `Zs = As + λ1 Bs + λ2 accs` mod `2^130 - 5` (`crate::respcheck`). Theorem
+    /// `PqTlsn.Circuit.RespCheck.respRecord_eval`. 110,064 rows.
+    RespRecord,
+    /// One term of the response check's MAC batch, `(Z + Zi μ) mod (2^130 - 5)` (`μ` the multiplier
+    /// a public challenge folds). Theorem `PqTlsn.Circuit.RespCheck.respFold_eval`. 35,773 rows.
+    RespFold,
+    /// The response check's MAC check `Δ Z + K = M` mod `2^130 - 5`, once per session. Theorem
+    /// `PqTlsn.Circuit.RespCheck.respMac_eval`. 36,296 rows.
+    RespMac,
+    /// A checked record's outputs: `pass = ok ∧ mac`, `pass · last`, `pass · alert`. Theorem
+    /// `PqTlsn.Circuit.RespCheck.respGate_eval`. 25 rows.
+    RespGate,
     /// `X = Y` on 130 bits (`x` at 0, `y` at 130), one output. Theorem
     /// `PqTlsn.Circuit.RequestTag.eq_circuit_eval`. 130 AND.
     EqP1305,
@@ -392,7 +398,7 @@ pub enum Artifact {
 }
 
 impl Artifact {
-    pub const ALL: [Self; 45] = [
+    pub const ALL: [Self; 48] = [
         Self::Sha256Compress,
         Self::Sha512Compress,
         Self::KeccakF1600,
@@ -409,7 +415,10 @@ impl Artifact {
         Self::AddModQ,
         Self::Add2e128,
         Self::MulModP1305,
-        Self::RespVerdict,
+        Self::RespRecord,
+        Self::RespFold,
+        Self::RespMac,
+        Self::RespGate,
         Self::EqP1305,
         Self::And2,
         Self::Gate128,
@@ -473,7 +482,10 @@ impl Artifact {
             Self::AddModQ => "add_mod_q",
             Self::Add2e128 => "add_2e128",
             Self::MulModP1305 => "mul_mod_p1305",
-            Self::RespVerdict => "resp_verdict",
+            Self::RespRecord => "resp_record",
+            Self::RespFold => "resp_fold",
+            Self::RespMac => "resp_mac",
+            Self::RespGate => "resp_gate",
             Self::EqP1305 => "eq_p1305",
             Self::And2 => "and2",
             Self::Gate128 => "gate_128",
@@ -525,7 +537,10 @@ impl Artifact {
             Self::AddModQ => include_str!("../artifacts/add_mod_q.xorand"),
             Self::Add2e128 => include_str!("../artifacts/add_2e128.xorand"),
             Self::MulModP1305 => include_str!("../artifacts/mul_mod_p1305.xorand"),
-            Self::RespVerdict => include_str!("../artifacts/resp_verdict.xorand"),
+            Self::RespRecord => include_str!("../artifacts/resp_record.xorand"),
+            Self::RespFold => include_str!("../artifacts/resp_fold.xorand"),
+            Self::RespMac => include_str!("../artifacts/resp_mac.xorand"),
+            Self::RespGate => include_str!("../artifacts/resp_gate.xorand"),
             Self::EqP1305 => include_str!("../artifacts/eq_p1305.xorand"),
             Self::And2 => include_str!("../artifacts/and2.xorand"),
             Self::Gate128 => include_str!("../artifacts/gate_128.xorand"),

@@ -90,7 +90,7 @@ fn decode_request(b: &[u8]) -> Result<(Vec<u8>, Vec<Range<usize>>)> {
 }
 
 /// Version of the configuration bytes in a hello ([`encode_config`]).
-pub const CONFIG_VERSION: u8 = 8;
+pub const CONFIG_VERSION: u8 = 9;
 
 /// Length of [`encode_config`]'s output.
 pub const CONFIG_LEN: usize = 51;
@@ -189,6 +189,7 @@ const REFUSALS: &[(&[u8], &str)] = &[
     (b"key exchange not served", "the notary does not serve the split-hybrid key exchange"),
     (b"tail not served", "the notary does not serve this request policy (a proved tail or a prover-held tail)"),
     (b"request shape refused", "the request account's shape does not allow this request split or engine"),
+    (b"response check required", "the request account demands a response check this session does not run"),
     (b"request too long", "the notary preprocesses fewer request bytes than the prover asked for"),
     (b"rho out of range", "the notary does not run this statistical parameter"),
     (b"links must be sealed", "the notary does not run unsealed links"),
@@ -911,8 +912,11 @@ pub(crate) fn check_chain_for(
         }
         // The requester's policy: how the request may be sent (joint, a proved tail, a prover-held
         // tail), by the rule the program applies at Commit.
-        if !reg.allows(cfg) {
+        if !reg.allows_shape(cfg) {
             return Err(b"request shape refused");
+        }
+        if !reg.covers_check(cfg) {
+            return Err(b"response check required");
         }
         // The seat fee the request pays is at least the least this seat works for (R6).
         crate::chain::check_seat_fee(&reg, chain.min_seat_fee).map_err(|_| &b"seat fee too low"[..])?;

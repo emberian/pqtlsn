@@ -194,11 +194,33 @@ impl Registration {
     /// prover a request it would commit unchecked.
     #[must_use]
     pub fn allows(&self, cfg: &crate::session::Config) -> bool {
+        self.allows_shape(cfg) && self.covers_check(cfg)
+    }
+
+    /// The request's shape and policy allow the session's request split and engine.
+    #[must_use]
+    pub fn allows_shape(&self, cfg: &crate::session::Config) -> bool {
         let engine = cfg.key_exchange.engine_byte(cfg.engine);
-        let check = cfg.response_check as u8;
         request::shape_allows(self.shape, cfg.request_split.id())
             && request::policy_allows(self.shape, self.disclosure, engine, self.n_queries, self.fact_subject)
-            && check & self.check == self.check
+    }
+
+    /// The session runs at least the response check the request demands.
+    #[must_use]
+    pub fn covers_check(&self, cfg: &crate::session::Config) -> bool {
+        cfg.response_check as u8 & self.check == self.check
+    }
+
+    /// Why [`Self::allows`] refuses `cfg`, if it does.
+    #[must_use]
+    pub fn refusal(&self, cfg: &crate::session::Config) -> Option<&'static str> {
+        if !self.allows_shape(cfg) {
+            Some("the request account's shape does not allow this request split or engine")
+        } else if !self.covers_check(cfg) {
+            Some("the request account demands a response check this session does not run")
+        } else {
+            None
+        }
     }
 
     /// The seat's release is on-chain: it alone moves a committed request on (to RELEASED, or under
@@ -298,8 +320,8 @@ pub fn admit(
     min_seat_fee: u64,
 ) -> Result<Registration> {
     let reg = check_registered(view, &cfg.context)?;
-    if !reg.allows(cfg) {
-        return Err(MpcError::Refused("the request account's shape does not allow this request split"));
+    if let Some(why) = reg.refusal(cfg) {
+        return Err(MpcError::Refused(why));
     }
     check_seat_fee(&reg, min_seat_fee)?;
     check_seat(view, &reg, pk, owner)?;
@@ -1038,7 +1060,14 @@ mod tests {
         ] {
             let c = Config { response_check: run, ..cfg };
             assert_eq!(reg(check).allows(&c), ok, "request check {check}, session {run:?}");
+            // A refusal names the response check, not the shape the session does have.
+            assert_eq!(reg(check).refusal(&c).is_none(), ok);
+            assert!(reg(check).allows_shape(&c), "request check {check}, session {run:?}");
         }
+        assert_eq!(
+            reg(both).refusal(&Config { response_check: ResponseCheck::Tags, ..cfg }),
+            Some("the request account demands a response check this session does not run")
+        );
         let mut faulted = reg(both);
         faulted.state = request::FAULTED;
         assert!(faulted.released(), "a FAULTED request was released: the seat's work is done");

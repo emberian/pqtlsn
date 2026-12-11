@@ -19,13 +19,22 @@
 //!    `A = Σ_(j<k) ρ^j P_(j+1)`, `B = Σ_(j<k) ρ^j P_j` (`P_0 = 1`) and `acc = Σ_i c_i P_(k-i)`.
 //! 5. **Inputs fixed** (a stage with no gates keeps both parties' shares of `A`, `B`, `acc`), then
 //!    **challenge `λ1, λ2`** (a second coin toss).
-//! 6. **Verdict** (the Lean-emitted `resp_verdict`, theorem `PqTlsn.Circuit.RespCheck.respVerdict_eval`):
-//!    `pass = (A = r B) ∧ ((acc + s) mod 2^128 = T) ∧ (Δ Zs + K = M)` with
-//!    `Zs = As + λ1 Bs + λ2 accs`, and the gated bytes.
+//! 6. **Record** (the Lean-emitted `resp_record`, theorem `PqTlsn.Circuit.RespCheck.respRecord_eval`),
+//!    kept, not output: `ok = (A = r B) ∧ ((acc + s) mod 2^128 = T)` and the seat's
+//!    `Zs = As + λ1 Bs + λ2 accs`.
+//!
+//! Once per session:
+//! 7. **Challenges `μ_i`** (a third coin toss, after every `Zs_i` is kept; `μ_0 = 1`), and one MAC
+//!    check on carried wires: `Z = Σ μ_i Zs_i` (`resp_fold`, `respFold_eval`), then
+//!    `mac = (Δ Z + K = M)` with `K = Σ μ_i K_i`, `M = Σ μ_i M_i` each party's own (`resp_mac`,
+//!    `respMac_eval`). One `Δ` product per session instead of one per record (about 25k AND fewer
+//!    per record after the first: a public `μ` folds its multiplier).
+//! 8. **Verdicts** (`resp_gate`, `respGate_eval`): per record `pass = ok ∧ mac` and the gated bytes.
 //!
 //! Against a seat that deviates anywhere:
-//! - The MAC check binds its kept inputs `As, Bs, accs` (fixed before `λ`) to the committed shares,
-//!   except with probability about `2/p`.
+//! - The MAC check binds its kept inputs `As, Bs, accs` (fixed before `λ`) to the committed shares:
+//!   an error `e_i` in any record's `Zs_i` (fixed before `μ`) leaves `Σ μ_i e_i = 0` with
+//!   probability at most `1/p`, and otherwise passing needs `Δ`; about `3/p` in all.
 //! - The commitments fix the values `P̃_j` before `ρ`. Then `A = r B` gives
 //!   `Σ_j ρ^j (P̃_(j+1) − r P̃_j) = 0`, so `P̃_j = r^j` for every `j`, except with probability `k/p`.
 //! - So `acc` is the true Poly1305 accumulator and `pass` is the true tag check.
@@ -312,42 +321,80 @@ pub(crate) fn check_with<E: Engine>(e: &mut E, key_iv: &[Handle], records: &[Vec
     let fixed = e.run(&fixed, &mine)?.kept;
     let coins = coin_toss(e.party(), b"lambda")?;
     let (l1, l2) = (challenge(&coins, 1), challenge(&coins, 2));
-    // 6. The verdicts, one Lean-emitted circuit per record in one stage.
+    // 6. Per record (the Lean-emitted `resp_record`, in one stage): `ok = (A = r B) ∧ (tag = T)` and
+    //    the seat's `Zs = As + λ1 Bs + λ2 accs`, both kept; nothing is output yet.
     let mut b2 = Builder::new();
     let mut carried = Vec::new();
-    let delta_in = b2.inputs(0, 130);
-    let mut outs = Vec::new();
+    let mut keep2 = Vec::new();
     for (i, (_, tag)) in parsed.iter().enumerate() {
-        let shares = &fixed[780 * i..780 * (i + 1)];
         // Ap As Bp Bs accp accs: B1 declared them A_p A_s B_p B_s acc_p acc_s.
         let mut x = b2.carried(780);
-        carried.extend_from_slice(shares);
-        let rk = b2.carried(282);
-        carried.extend_from_slice(&kept[i]);
-        let (r, rest) = rk.split_at(130);
-        let (s, rest) = rest.split_at(128);
-        let (last, alert) = rest.split_at(8);
-        x.extend_from_slice(r);
-        x.extend_from_slice(s);
+        carried.extend_from_slice(&fixed[780 * i..780 * (i + 1)]);
+        // r (130) and s (128), the first kept wires of the key block.
+        x.extend(b2.carried(258));
+        carried.extend_from_slice(&kept[i][..258]);
         x.extend(const_bytes(tag));
         x.extend(fe_const(&l1));
         x.extend(fe_const(&l2));
-        x.extend_from_slice(&delta_in);
-        x.extend(b2.inputs(0, 130));
-        x.extend(b2.inputs(1, 130));
-        x.extend_from_slice(last);
-        x.extend_from_slice(alert);
-        outs.push(Output { bits: Artifact::RespVerdict.circuit().instantiate(&mut b2, &x), to: vec![0, 1] });
+        keep2.extend(Artifact::RespRecord.circuit().instantiate(&mut b2, &x));
     }
-    // Inputs in declaration order: the prover's delta, then per record its key K of
-    // Zs = As + l1 Bs + l2 accs; the seat's per record its MAC M of the same.
-    let mut my_inputs = if me == 0 { fe_bits(&delta) } else { Vec::new() };
-    for (_, [ta, tb, tacc]) in &lin {
-        my_inputs.extend(fe_bits(&ta.add(&l1.mul(tb)).add(&l2.mul(tacc))));
-    }
-    let verdict = Stage {
-        id: sha3_256_parts(&[&[b"pqtlsn/respcheck/verdict".as_slice(), coins.as_slice()], ids.as_slice()].concat()),
+    let record = Stage {
+        id: sha3_256_parts(&[&[b"pqtlsn/respcheck/record".as_slice(), coins.as_slice()], ids.as_slice()].concat()),
         circuit: b2.finish(),
+        carried,
+        outputs: vec![],
+        keep: keep2,
+    };
+    // Per record: `ok`, then `Zs` (130).
+    let oz = e.run(&record, &[])?.kept;
+    // 7. Challenges `μ_i` (a third coin toss, after every `Zs_i` is fixed), `μ_0 = 1`: one MAC check
+    //    for the session, on `Z = Σ μ_i Zs_i` formed from the kept `Zs_i` (`resp_fold`) and
+    //    `K = Σ μ_i K_i`, `M = Σ μ_i M_i`, which each party combines alone.
+    let mu_coins = coin_toss(e.party(), b"mu")?;
+    let mu: Vec<Fe1305> = (0..parsed.len()).map(|i| if i == 0 { Fe1305::ONE } else { challenge(&mu_coins, i as u8) }).collect();
+    let mut b3 = Builder::new();
+    let mut carried = Vec::new();
+    let mut gates = Vec::with_capacity(parsed.len());
+    let mut z: Option<Vec<Bit>> = None;
+    for (i, mu_i) in mu.iter().enumerate() {
+        let w = b3.carried(131);
+        carried.extend_from_slice(&oz[131 * i..131 * (i + 1)]);
+        // last (8) and alert (16), the rest of the key block's kept wires.
+        let la = b3.carried(24);
+        carried.extend_from_slice(&kept[i][258..282]);
+        let zi = w[1..].to_vec();
+        z = Some(match z {
+            None => zi,
+            Some(mut x) => {
+                x.extend(zi);
+                x.extend(fe_const(mu_i));
+                Artifact::RespFold.circuit().instantiate(&mut b3, &x)
+            }
+        });
+        gates.push((w[0], la));
+    }
+    // Declared in input order: the prover's `Δ` and `K`, the seat's `M`.
+    let mut x = b3.inputs(0, 130);
+    x.extend(z.unwrap_or_default());
+    x.extend(b3.inputs(0, 130));
+    x.extend(b3.inputs(1, 130));
+    let mac = Artifact::RespMac.circuit().instantiate(&mut b3, &x)[0];
+    // 8. Per record (`resp_gate`): `pass = ok ∧ mac` and the gated bytes, to both.
+    let outs = gates
+        .into_iter()
+        .map(|(ok, la)| {
+            let mut x = vec![ok, mac];
+            x.extend(la);
+            Output { bits: Artifact::RespGate.circuit().instantiate(&mut b3, &x), to: vec![0, 1] }
+        })
+        .collect();
+    // Each party's MAC side of `Zs_i` (the prover's key `K_i`, the seat's MAC `M_i`), batched by `μ`.
+    let batched = mu.iter().zip(&lin).fold(Fe1305::ZERO, |acc, (m, (_, [ta, tb, tacc]))| acc.add(&m.mul(&ta.add(&l1.mul(tb)).add(&l2.mul(tacc)))));
+    let mut my_inputs = if me == 0 { fe_bits(&delta) } else { Vec::new() };
+    my_inputs.extend(fe_bits(&batched));
+    let verdict = Stage {
+        id: sha3_256_parts(&[&[b"pqtlsn/respcheck/mac".as_slice(), coins.as_slice(), mu_coins.as_slice()], ids.as_slice()].concat()),
+        circuit: b3.finish(),
         carried,
         outputs: outs,
         keep: vec![],
@@ -665,20 +712,22 @@ mod tests {
     }
 
     /// The path changes only a tag; the seat moves its share of the accumulator by the same amount
-    /// (`F-B`: without the MAC that is a pass). The MAC on the committed shares catches it.
+    /// (`F-B`: without the MAC that is a pass). The session's one MAC check, over `Σ μ_i Zs_i`,
+    /// catches it in whichever record (`μ_0 = 1` or a random `μ_i`), and then no record passes.
     #[test]
     fn a_seat_that_shifts_its_accumulator_cannot_pass_a_changed_tag() {
         for asym in [false, true] {
-            let (key, iv) = key_iv(4);
-            let mut recs = stream(&key, &iv);
-            let n = recs[1].len();
-            let t = u128::from_le_bytes(recs[1][n - 16..].try_into().unwrap()).wrapping_add(1);
-            recs[1][n - 16..].copy_from_slice(&t.to_le_bytes());
-            let dev = Deviation { skew: vec![], compensate: false, acc_offset: Some((1, Fe1305::ONE)) };
-            let (v, _) = run_check(asym, recs, key, iv, dev);
-            for party in &v {
-                assert!(!party[1].pass, "asymmetric={asym}");
-                assert!(party[0].pass && party[2].pass, "asymmetric={asym}");
+            for at in 0..3 {
+                let (key, iv) = key_iv(4);
+                let mut recs = stream(&key, &iv);
+                let n = recs[at].len();
+                let t = u128::from_le_bytes(recs[at][n - 16..].try_into().unwrap()).wrapping_add(1);
+                recs[at][n - 16..].copy_from_slice(&t.to_le_bytes());
+                let dev = Deviation { skew: vec![], compensate: false, acc_offset: Some((at, Fe1305::ONE)) };
+                let (v, _) = run_check(asym, recs, key, iv, dev);
+                for party in &v {
+                    assert!(party.iter().all(|x| !x.pass), "asymmetric={asym}, record {at}");
+                }
             }
         }
     }
