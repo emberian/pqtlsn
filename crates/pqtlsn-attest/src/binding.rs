@@ -64,7 +64,8 @@ pub const MEASUREMENT_DOMAIN: &[u8] = b"pqtlsn/measurement/v2";
 /// * `MROWNER` is set by the host too, and Google Cloud sets a different one for every instance
 ///   (three instances, three values, 2026-12-10), so no published list could hold it. The TDX
 ///   module only reports it and the seat never reads it. It is recorded on its own
-///   ([`crate::verify::Attested::mrowner`]) for a consumer that wants one instance.
+///   ([`crate::verify::Attested::mrowner`]): a label the host chose, which a host can give
+///   another TD too, so not proof of one instance. The platform pin is the PPID hash.
 #[must_use]
 pub fn measurement(sha: &impl Sha256, q: &Quote<'_>) -> [u8; 32] {
     sha.hashv(&[

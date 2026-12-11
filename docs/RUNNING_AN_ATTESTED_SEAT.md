@@ -177,27 +177,12 @@ seats on the day of a roll, never accepts a wrong one.
 | close the seat, collect its fees, change its endpoint hint (the owner key) | make the seat sign for anything else, or move its attestation to another key |
 | boot other code, another command line, extra files on the ESP, a debug TD, another machine type | make any of them attest as this image: each reports another measurement or is refused (`seat/image/e2e`, cases `cmdline`, `esp`, `debug`, `measurement`) |
 
-### The seat's view of the chain is its RPC provider's word
+### The seat's view of the chain
 
-Solana has no light client, so a seat cannot check the chain; it reads it from the RPC provider its image names. The
-public mainnet seat names **one**: Helius (`mainnet.helius-rpc.com`), under Let's Encrypt's two ISRG roots. What
-follows, said plainly:
-
-- **Helius can show the seat a chain that is not the chain.** It can show a commitment nobody made; the seat then
-  signs its one release for that request over the response shown. That releases the seat's share early, for a
-  response that is not on-chain. The signature names the shown response, so it opens no other commitment, and the
-  seat signs no second release for that request, so the real request then expires unanswered. It can also lie about
-  fees, time and status, and it sees every release before the chain does.
-- **Whoever can obtain a certificate for `*.helius-rpc.com` from Let's Encrypt and sits on the seat's network path
-  is Helius, to the seat.** The cloud is on that path. Pinning the roots removes every other certificate authority
-  from this sentence; it does not remove Let's Encrypt.
-- **It cannot forge an answer on the real chain**: the program checks the release against the commitment the chain
-  holds.
-- An image that named several providers would need all of them to say the same. This image does not, and nothing in
-  the seat makes up for it.
-
-If the provider changes certificate authority, the seat can no longer read the chain and stops serving until a new
-image (a new measurement) pins the new roots.
+The seat reads the chain from the one RPC provider its image names; the public mainnet seat names Helius
+(`mainnet.helius-rpc.com`), under Let's Encrypt's two ISRG roots, so a host on its network path is believed only with
+a certificate for that name from those roots. If the provider changes certificate authority, the seat can no longer
+read the chain and stops serving until a new image (a new measurement) pins the new roots.
 
 ## The operator's procedures
 
@@ -236,8 +221,10 @@ Rehearse each on `seat/image/e2e` (QEMU, the test root) before doing it on a clo
   has been measured in LiteSVM, not yet on a live cluster.
 - **When it lapses.** The seat's next registration is refused (`register_refused`, with the program's reason); two
   days after its last good registration the attestation lapses and `attested_seat()` no longer returns the seat, so
-  every consumer program refuses it. The seat keeps running and resumes when collateral is posted and its next
-  registration lands. Nothing a consumer accepted earlier is undone.
+  every consumer program refuses it. From an hour plus twice `chain.timeout_s` before that, the seat admits no session
+  (a release that lands after the lapse would spend one of its key's 1,023 releases for nothing), and it admits again
+  once a registration lands: collateral posted, renewal retried every 20 s. Nothing a consumer accepted earlier is
+  undone.
 
 ### A firmware roll by the cloud
 
@@ -330,8 +317,8 @@ the seat account's above a tombstone ("Retiring a seat"); each release and settl
 (once per item; replacements reuse the account) and fees.
 
 **Earnings.** The seat fee of each request it releases (but a NO_ANSWER of a request without the response check,
-whose seat fee goes back to the requester; DESIGN.md §4), paid at `Settle` to the owner's DREGG account (README,
-"Fees"; you set the least fee you work for, `chain.min_seat_fee`). How many requests a seat gets depends on how many
+whose seat fee goes back to the requester; DESIGN.md §4), paid at `Settle` to the owner's DREGG account (DESIGN.md
+§4, "Outcomes and fees"; you set the least fee you work for, `chain.min_seat_fee`). How many requests a seat gets depends on how many
 consumers accept it, which nothing yet measures. On devnet the token is a test token and earns nothing.
 
 ## What is checked, and what is not
@@ -377,7 +364,8 @@ this key, within the last two days.* Read these beside it:
   measures everything after it. Intel's default TCB data can trail its newest by a year.
 - **Side channels.** Page-fault, interrupt and timing channels against non-constant-time code remain the host's to
   try.
-- **The seat's view of the chain is its RPC provider's word** (above).
+- **The seat takes its view of the chain from its RPC provider** (above); a dishonest provider is outside what this
+  design defends against.
 - **Freshness is bounded, not guaranteed.** A registration proves a quote made within minutes of it; an attestation
   lasts two days; collateral may be 7 days old. A revocation Intel published and nobody posted is not seen until the
   older collateral ages out.
@@ -386,6 +374,31 @@ this key, within the last two days.* Read these beside it:
 - **It does not make one operator into many.** Two attested seats in one cloud account are one cloud account, and
   every TDX seat anywhere shares one vendor.
 - **The program is upgradeable by its author** on mainnet, and an upgrade can change every check described here.
+
+### One running copy
+
+A Jorts key signs each of its leaves once. Two running copies of one seat would share its key and its leaf journal,
+and could sign two releases under one leaf. What keeps a seat to one copy:
+
+- Its keys and journal live only in the TD's private memory, which the TDX module encrypts and integrity-protects
+  with keys no software outside the TD holds; its CPU state is in control structures only the module reads (Intel,
+  *TDX Module Base Architecture Specification* 348549-006, April 2025, §2.5).
+- The only way the TDX module copies a running TD's state into another TD is migration (`TDH.EXPORT.*`,
+  `TDH.IMPORT.*`), for a TD created with `ATTRIBUTES.MIGRATABLE` set, and even then its commitment protocol keeps
+  the source and the destination from both running (Intel, *TDX Module Architecture Specification: TD Migration*
+  348550-003, November 2023, §2.5.6 and Table 2.2). The checker refuses a quote whose TD attributes set `MIGRATABLE`
+  (`crates/pqtlsn-attest/src/verify.rs`, `td_attributes`; test `td_attribute_bits`), so a registered seat is a TD
+  its module will not export.
+- Google Cloud offers no live migration on its TDX machine types and refuses to suspend a Confidential VM
+  (`UNSUPPORTED_OPERATION`): [supported configurations](https://docs.cloud.google.com/confidential-computing/confidential-vm/docs/supported-configurations),
+  [suspend and resume](https://docs.cloud.google.com/compute/docs/troubleshooting/troubleshooting-suspend-resume).
+  Disk snapshots and machine images hold no memory, and the seat keeps nothing on disk.
+
+What this rests on, then, is the TDX module and the CPU. TDX's memory integrity has no freshness, so an attacker on the
+memory bus could replay an old copy of the journal's memory (the interposers above), and a flaw in the TDX module
+(whose version Intel's TCB info appraises) would undo the second point. If one copy fails, two releases can be signed
+under one leaf: the program lets at most one land per leaf, and a release lands only with the masked share that opens
+the request's commitment (DESIGN.md §7), but that leaf's one-time unforgeability is gone.
 
 We do not call any of this trustless or permissionless. "Verified on-chain" means the first paragraph of this
 section, and nothing in the third.
@@ -439,7 +452,11 @@ What is trusted:
   built).
 - **SNP: AMD** (the VCEK chain to the ARK, and the TCB the VCEK certifies, against a floor you take from AMD's
   security bulletin; revocation only if you pass AMD's CRL), and whatever the launch digest names. AWS's SNP instances
-  sign with a VLEK, which this verifier refuses.
+  sign with a VLEK, which this verifier refuses. **An SNP document has no freshness**: the report binds no time, nonce
+  or slot hash, so it shows that a measured platform signed this binding once, not that the seat holds its key now,
+  and the record's slot (`record_slot`) is when the owner last wrote the record, which it may do again for the same
+  document. The verifier says so in its output (`freshness`). Real freshness needs the seat to report over a recent
+  slot hash as a TDX quote does, and the reader to refuse a document older than a bound; that is not built.
 
 Neither has been checked with our binding on real hardware: the real vectors in `crates/pqtlsn-tee-offchain/tests`
 are other people's (an Azure SNP report, refused at the binding; a debug Nitro enclave, refused as debug).

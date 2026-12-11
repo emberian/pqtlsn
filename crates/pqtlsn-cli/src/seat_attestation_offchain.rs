@@ -154,6 +154,13 @@ pub fn verify(view: &dyn ChainView, platform: u8, seat_b58: &str, now: Option<i6
         "jorts_pk": hex::encode(claim.pk),
         "tcb": format!("{:?}", v.tcb),
         "checked_at_unix": policy.time.now_unix,
+        // What the document says about time (review S3). `record_slot` is when the owner last
+        // wrote the record, which it may do again for the same document.
+        "freshness": if platform == PLATFORM_SNP {
+            "none: an SNP report binds no time, nonce or slot hash, so it shows that a measured platform signed this binding once, not that the seat holds its key now; record_slot is when the owner last wrote the record, not when the report was made"
+        } else {
+            "the document's timestamp, within --nitro-max-age-s of checked_at_unix (unchecked if 0)"
+        },
         "on_chain": false,
         "trust": if platform == PLATFORM_SNP {
             "AMD (VCEK chain to the pinned ARK) and whatever the launch measurement names: under measured direct boot the seat image, on a cloud that boots its own firmware only that firmware"

@@ -517,8 +517,9 @@ option a consumer chooses; §7's other rows do not depend on it.
 Prior work: on-chain verification of Intel's DCAP chain is Automata's (EVM, deployed on many chains; a Solana DCAP
 framework since 2025-02, using the same secp256r1 precompile with proofs for the certificate chain over several
 transactions), and Flashbots' Flashtestations registers a TDX-attested key on EVM, the same design as this one.
-Ours: the whole chain checked with the precompile alone, registration in one transaction, and the same `no_std`
-checker run on-chain and by readers.
+Ours: registration in one transaction whose signatures the precompile checks (a collateral document too large for
+one transaction is checked by the program in software, below), and the same `no_std` checker run on-chain and by
+readers.
 
 **What is attested.** The quote's `REPORTDATA` is
 `SHA-256("pqtlsn/seat-attest/v2" ‖ program ‖ genesis ‖ Jorts pk (40) ‖ Keccak-256(ML-DSA-87 link pk)) ‖ slot hash`
@@ -535,10 +536,13 @@ checker run on-chain and by readers.
   launch setting the host chooses, so one measurement is one configuration (version 1 left the last five out). The
   image carries the seat's configuration (RPC endpoints, roots), so a measurement pins those too. `MROWNER` is the one
   host-set field left out: Google Cloud sets a different value for every instance, so no published list could hold
-  it; it is recorded beside the measurement for a consumer that wants one instance.
+  it. It is recorded beside the measurement as a label the host chose, not as proof of one instance: a host can
+  launch another TD with the same value. The platform pin is the hash of the PPID (from Intel's PCK certificate).
 - Keys are made inside at boot and nothing is sealed: a reboot is a new key and a new seat, so a host can never hand
-  an old journal back to a live key. TEE seats do not rotate; a rotation ends a seat's attestation (`attested_seat`
-  requires the attested key to be the seat's current one).
+  an old journal back to a live key. Nor can it copy a running seat: the checker refuses a TD whose `MIGRATABLE`
+  attribute is set, and the TDX module exports a TD's state only for a migratable TD
+  (`docs/RUNNING_AN_ATTESTED_SEAT.md`, "One running copy"). TEE seats do not rotate; a rotation ends a seat's
+  attestation (`attested_seat` requires the attested key to be the seat's current one).
 
 **Checked on-chain (Intel TDX)** (`sol/program/src/attest.rs`, the check in `crates/pqtlsn-attest`, the layouts in
 `pqtlsn_sol_wire::attest`):
@@ -572,8 +576,8 @@ checker run on-chain and by readers.
   key and endpoint); only the owner creates a record or changes what it says. So a verdict Intel has withdrawn stops
   counting within 9 days at worst (7 for the collateral, 2 for the registration).
 - A consumer reads the record with `attested_seat` beside the `Answer` (which refuses a lapsed registration) and
-  decides: its measurements, a TCB date and evaluation number floor, advisories it refuses, a platform or instance it
-  pins, and a date after which it no longer accepts a classically signed attestation (`sol/consumer/src/attested.rs`).
+  decides: its measurements, a TCB date and evaluation number floor, advisories it refuses, the platforms it pins
+  (FMSPC, PPID hash; `MROWNER` as a host-set label), and a date after which it no longer accepts a classically signed attestation (`sol/consumer/src/attested.rs`).
   A second evidence format (Intel has said TDX gets ML-DSA attestation on later hardware only) is a new format number
   in the registration and the record; nothing recorded about seats admitted under this one moves.
 
@@ -587,9 +591,8 @@ consumer check reads.
 - Physical attacks break it: memory interposers (BadRAM, Battering RAM, TEE.fail, 2024–2025) broke SNP and TDX and
   extracted attestation keys. A cloud VM beats owner-held metal for that reason.
 - Side channels against non-constant-time code (garbling, the share arithmetic, ML-KEM) remain open to the host.
-- The host controls the network, the clock and scheduling: it can starve or cut the seat (liveness only), and it
-  controls the seat's view of the chain unless the seat reads it over TLS from inside; Solana has no light client, so
-  the RPC providers the image pins are trusted not to collude.
+- The host controls the network, the clock and scheduling: it can starve or cut the seat (liveness only). The seat
+  bounds its clock by the chain's and reads the chain over TLS from inside, under the roots its image pins.
 - The attestation signatures are ECDSA: the TEE part is classical.
 - A measurement means only as much as the reproducible build behind it.
 - Two attested seats under one cloud account are one operator.
@@ -605,8 +608,8 @@ consumer check reads.
 out-of-date, debug and unbound ones); the instructions, the consumer check and the client; the seat's in-TD key
 generation, quote and registration (`crates/pqtlsn-cli/src/attested_seat.rs`); Intel PCS collateral fetch and
 posting (`pqtlsn-sol tdx-collateral`); a local end-to-end run with our own keys and a hostile host
-(`seat/image/e2e/`). **Not built:** the published image's measurement list, which needs one real TDX boot
-(`docs/RUNNING_AN_ATTESTED_SEAT.md`).
+(`seat/image/e2e/`); the release list with real boots (`seat/image/RELEASES.json`,
+`docs/RUNNING_AN_ATTESTED_SEAT.md`).
 
 ## 9. Programs built on it
 

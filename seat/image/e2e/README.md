@@ -46,7 +46,9 @@ itself is stopped by `<dir>.pid`.
   Authenticode); RTMR2 = the systemd-stub PCR 11 model. The host passes them through fw_cfg
   (`opt/pqtlsn/test-td`); the seat's test device refuses them unless RTMR1 and RTMR2 equal the
   booted vTPM's PCR 4 and PCR 11, so the reported registers are those of the image that really booted.
-  `measurement = SHA-256(MRTD || RTMR0 || RTMR1 || RTMR2)`, as the program computes it.
+  The measurement is version 2, as the program computes it (`pqtlsn_attest::binding::measurement`):
+  `SHA-256("pqtlsn/measurement/v2" || MRTD || RTMR0 || RTMR1 || RTMR2 || RTMR3 || MRCONFIGID || MROWNERCONFIG ||
+  TDATTRIBUTES || XFAM)`.
 - **Host inputs**: the owner keypair, the fee payer and the endpoint hint, through fw_cfg
   (`opt/pqtlsn/host`). They are the only runtime inputs; see `crates/pqtlsn-cli/src/attested_seat.rs`
   for what an owner key lets the host do (close the seat, take its fees, set the endpoint hint) and

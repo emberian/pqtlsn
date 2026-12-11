@@ -247,11 +247,13 @@ pub mod attestation {
     /// SHA-256 of the quote's signed bytes (header and TD report): fetch the quote, compare.
     pub const QUOTE_DIGEST: usize = 240; // 32
     /// The platform's family, model, stepping and platform type, and the SHA-256 of its PPID
-    /// (one per platform): where the seat runs, for a consumer that pins it.
+    /// (one per platform, from the PCK certificate Intel issued for it): where the seat runs, for
+    /// a consumer that pins it. The PPID hash is the platform pin.
     pub const FMSPC: usize = 272; // 6
     pub const PPID_HASH: usize = 280; // 32
     /// The TD report's `MROWNER`, which the host sets (Google Cloud sets one per instance) and
-    /// the measurement leaves out.
+    /// the measurement leaves out: a label the host chose, authentic as reported, never proof of
+    /// one instance (a host can launch another TD with the same value).
     pub const MROWNER: usize = 312; // 48
     /// The advisories Intel lists on the matched TCB levels: `n` for `INTEL-SA-n`, u16 each.
     pub const ADVISORIES: usize = 360; // 16 × u16

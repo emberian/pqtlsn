@@ -49,8 +49,10 @@ pub struct AttestWant<'a> {
     /// count two days, so 9 days pass everything it admits; `u32::MAX`: any.
     pub max_collateral_age_s: u32,
     /// Pin where a seat runs. Each list: empty accepts any; otherwise the record's value must be
-    /// listed. The platform's family (FMSPC), the one machine (SHA-256 of its PPID), the one
-    /// instance (`MROWNER`, which the host sets: Google Cloud sets one per instance).
+    /// listed. The platform's family (FMSPC); the one machine (SHA-256 of its PPID, which Intel's
+    /// PCK certificate names: the platform pin); `MROWNER`, a label the host sets (Google Cloud
+    /// sets one per instance), which tells an honest cloud's instances apart but which a host can
+    /// give another TD it launches, so it is no proof of one instance.
     pub fmspcs: &'a [[u8; 6]],
     pub ppid_hashes: &'a [[u8; 32]],
     pub mrowners: &'a [[u8; 48]],
