@@ -33,7 +33,7 @@ pub const BUILDER_OWNER: Address = Address::new_from_array(five8_const_decode(ma
 }));
 
 /// Base58 to 32 bytes at compile time (a malformed constant fails the build).
-const fn five8_const_decode(s: &[u8]) -> [u8; 32] {
+pub(crate) const fn five8_const_decode(s: &[u8]) -> [u8; 32] {
     const ALPHABET: &[u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
     let mut out = [0u8; 32];
     let mut i = 0;

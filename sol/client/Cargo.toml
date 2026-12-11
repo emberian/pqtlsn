@@ -17,6 +17,7 @@ path = "src/bin/pqtlsn-registry-sentry.rs"
 [dependencies]
 pqtlsn-crypto = { path = "../../crates/pqtlsn-crypto" }
 pqtlsn-sol-wire = { path = "../../crates/pqtlsn-sol-wire" }
+pqtlsn-attest = { path = "../../crates/pqtlsn-attest", features = ["host"] }
 pqtlsn-sol-extract = { path = "../../crates/pqtlsn-sol-extract" }
 # pqtlsn-feeds' layouts, reading rule and reader calls, for `pqtlsn_sol_client::feeds` and `pqtlsn-sol feeds`.
 pqtlsn-feeds-read = { path = "../feeds/read" }
@@ -43,7 +44,8 @@ pqtlsn-lockfile-attestation = { path = "../lockfile", features = ["no-entrypoint
 base64 = "0.22"
 
 [dev-dependencies]
-litesvm = "0.18.3"
+litesvm = { version = "0.18.3", features = ["precompiles"] }
+pqtlsn-attest = { path = "../../crates/pqtlsn-attest", features = ["test-pki"] }
 pqtlsn-sbf-crypto = { path = "../../crates/pqtlsn-sbf-crypto" }
 solana-clock = "=3.2.1"
 solana-account = "4.7"

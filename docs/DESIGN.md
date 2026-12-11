@@ -427,3 +427,92 @@ address written in a field the account holder controls, or an id the consumer is
 - **The layer above** (FEEDS.md): built in `sol/feeds` (the program `pqtlsn-feeds`, deployed immutable; the reader
   library, the fetcher, the keeper `pqtlsn-sol feeds keep`), and the escrow example in `sol/escrow`.
 - **Deferred:** mode T, threshold signing, other suites on-chain.
+
+## 11. Attested seats (an option, not the default)
+
+A seat's promise not to share its key share cannot be proved cryptographically. A seat held inside attested hardware
+is the one open-membership answer: anyone with a TEE may serve, with no registry and nobody's permission, and a
+consumer may accept "any seat whose attestation names this measured seat code" without naming seat keys. It adds a
+trusted vendor, so it is **an option a consumer chooses**. The trust story of §5 does not depend on it.
+
+**What is attested.** The quote's `REPORTDATA` is
+`SHA-256("pqtlsn/seat-attest/v1" ‖ program ‖ genesis ‖ Jorts pk (40) ‖ Keccak-256(ML-DSA-87 link pk)) ‖ 0^32`
+(`pqtlsn_attest::binding`).
+- The Jorts key names the seat, because a key the program holds a record of is never taken by another seat.
+- The link key tells a prover it is running the session with the attested process.
+- The measurement is `SHA-256(MRTD ‖ RTMR0 ‖ RTMR1 ‖ RTMR2)`: the TD firmware, the machine shape and the seat image
+  together. MRTD must be in it, because the firmware writes RTMR1/2.
+- The image carries the seat's configuration (RPC endpoints, roots), so a measurement pins those too.
+- Keys are made inside at boot and nothing is sealed. A reboot is a new key and a new seat, so a host can never hand
+  an old journal back to a live key. TEE seats do not rotate.
+- A rotation ends a seat's attestation until a quote binding the new key is registered: `attested_seat` requires
+  the attested key to be the seat's current one.
+
+**Checked on-chain (Intel TDX).** Since September 2026 both clusters have the secp256r1 precompile and 4,096-byte
+transactions. So the program verifies a DCAP quote itself (`sol/program/src/attest.rs`, the check in
+`crates/pqtlsn-attest`, the layouts in `pqtlsn_sol_wire::attest`):
+- It pins the Intel SGX Root CA key.
+- Anyone may post Intel's collateral, and everything posted is checked under Intel's keys: the PCK CA and TCB
+  Signing certificates, the root and PCK CRLs, the TCB info per FMSPC, and the TD QE identity. An item is replaced
+  only by a strictly newer one.
+- A document too large for one transaction with the precompile is posted through a buffer. The precompile must
+  see its message inside its own transaction, and Intel's TDX TCB info for the Phala platform (FMSPC B0C06F000000)
+  was 5,524 bytes on 2026-12-10, up from 2,934 in June 2025, because its advisory lists grow. The poster writes the
+  document into a buffer account (`TDX_BUFFER_WRITE`), then sends `TDX_BUFFER_POST` again and again. Each call runs
+  22 bits of a software P-256 verification (`pqtlsn_attest::ladder`: Shamir's ladder over `p256`'s field, complete
+  formulas, the final `x(R) = r` compared projectively, `s⁻¹` supplied by the poster and checked). The call that
+  finishes runs the same checks and writes the same held account as the precompile path, then closes the buffer.
+  Measured in LiteSVM on the production build with that real TCB info at its fetch date: 2 writes and 12 posts, 14
+  transactions, 10.64M CU in all, at most 0.99M CU in one. A one-byte change is refused at the last post. The
+  precompile path stays for every item that fits; `pqtlsn-sol tdx-collateral post` picks the path by size. The PCK
+  platform CRL (3,355 B) still fits, with its post at 3,820 B.
+- A seat's owner registers its quote in one transaction: the precompile verifies three P-256 signatures (the PCK
+  leaf under its CA, the QE report under the PCK key, the TD report under the attestation key), and the program runs
+  the rest of DCAP. With `CreateSeat` in the same transaction it is 3,580 bytes for Phala's real quote with a
+  64-byte endpoint hint, and 3,086 bytes and 37K CU for a test-PKI quote. That covers CRLs, the QE identity, the TCB level as `dcap-qvl` matches it, the TDX module
+  identity, a merged status of at most SWHardeningNeeded, no debug TD, and the binding.
+- The result is the seat's attestation account: measurement, status, TCB date, link key hash, and an endpoint hint.
+- A consumer reads it with `attested_seat` beside the `Answer`, then checks the measurement against its list and the
+  TCB date against its floor.
+
+**Checked off-chain.** `pqtlsn_attest::host` runs the same checker with RustCrypto. AMD SEV-SNP and AWS Nitro sign
+with P-384, which Solana cannot verify (one P-384 verification in a program is about 43M CU, measured from a 5,275 CU
+field multiplication; a transaction may use 1.4M), so they are checked off-chain only, with
+`crates/pqtlsn-tee-offchain` (vendored from `tee-verify-core`). The owner records the document's SHA-256 and URI in a
+separate `PQSLDOC1` account that no consumer check reads (`docs/RUNNING_AN_ATTESTED_SEAT.md`).
+
+**What it does not give:**
+- Intel is trusted, and on a cloud so is the cloud's TD firmware (MRTD). TCB statuses are Intel's judgement.
+- Physical attacks break it. Memory interposers (BadRAM, Battering RAM, TEE.fail, 2024–2025) broke SNP and TDX and
+  extracted attestation keys. An operator with hands on the machine is not stopped. That is why a cloud VM beats
+  owner-held metal.
+- Side channels against non-constant-time code (garbling, the share arithmetic, ML-KEM) remain open to the host.
+- The host controls the network, the clock and scheduling. It can starve or cut the seat, which costs liveness only.
+- The host controls the seat's view of the chain unless the seat reads it from inside. The image pins TLS to several
+  providers on distinct hosts at `finalized`, but those providers are trusted not to collude: Solana has no light
+  client.
+- The attestation signatures are ECDSA, which is classical, so the TEE part is classical.
+- A measurement means only as much as the reproducible build behind it, and it pins the image's bugs as faithfully
+  as its code.
+- Two attested seats under one cloud account are one operator.
+- Collateral freshness is bounded, not guaranteed. Registration refuses collateral past its nextUpdate (about 30
+  days), but a downgrade nobody posts is missed until then. An existing attestation is not re-evaluated, so a
+  consumer may require a recent registration (`attestation::UNIX`).
+
+**Built:**
+- The checker. It accepts real Intel quotes with their collateral and refuses tampered, expired, out-of-date, debug
+  and unbound ones.
+- The program's instructions, the consumer check and the client.
+
+**Measured in LiteSVM** (`sol/client/tests/attest.rs`, v1 transactions), with Phala's real TDX quote and Intel's
+collateral on the production build:
+- `RegisterAttestedSeat` runs every check and refuses only the binding (Phala's REPORTDATA is not our seat's), at
+  35,277 CU and 3,459 B.
+- Posting the TCB info costs 106,930 CU and 3,502 B. The PCK CRL costs 15,853 CU and 3,128 B. The CAs and the QE
+  identity each cost 12–27K CU and about 1.1 KB.
+- On the test-root build, a bound quote registers at 26,508 CU and a consumer reads it.
+**Built since:** the seat's in-TD key generation, quote and one-transaction registration
+(`crates/pqtlsn-cli/src/attested_seat.rs`), Intel PCS collateral fetch and posting (`pqtlsn-sol tdx-collateral`), and
+a local end-to-end run with our own keys, a hostile host included (`seat/image/e2e/`). **Not built:** the published
+image's measurement list, which needs one real TDX boot (`docs/RUNNING_AN_ATTESTED_SEAT.md`, "What is not yet
+tested").

@@ -1,10 +1,13 @@
 #![forbid(unsafe_code)]
 
+mod attested_seat;
 mod bridge;
 mod finish;
 mod prove;
 mod prover_daemon;
 mod public;
+mod seat_attestation;
+mod seat_attestation_offchain;
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -226,6 +229,9 @@ enum Commands {
     /// Probe live TLS servers for pure MLKEM1024 and hybrid X25519MLKEM768 support, under each
     /// cipher suite.
     Probe { host_port: String },
+    /// An attested seat's TDX quote: make it (inside a TD), verify it, register it, show it.
+    #[command(subcommand)]
+    SeatAttestation(seat_attestation::Cmd),
     /// Print the request template digest `notarize` will put in the statement for this GET (or
     /// POST, with `--data`): what a sol-pqtlsn request account must carry (`pqtlsn-sol
     /// create-request --template`). Give the same `--header`, `--redact-header`, `--data` and
@@ -1270,7 +1276,12 @@ fn notary_daemon(path: &str) -> Result<(), String> {
     let num = |v: &serde_json::Value, k: &str, d: u64| v.get(k).map_or(Ok(d), |x| x.as_u64().ok_or_else(|| bad(k)));
     let listen = str_of(&c, "listen").ok_or_else(|| bad("listen"))?;
     let id = c.get("identity").ok_or_else(|| bad("identity"))?;
-    let identity: Arc<dyn pqtlsn_mpc::identity::Identity> = if let Some(seed) = str_of(id, "seed_file") {
+    // `"identity": {"ephemeral": true}`: a seat in a trust domain, keys made here, registered
+    // before it serves (`attested_seat`).
+    let attested = attested_seat::Seat::from_config(&c).map_err(|e| bad(&e))?;
+    let identity: Arc<dyn pqtlsn_mpc::identity::Identity> = if let Some(a) = &attested {
+        a.identity.clone()
+    } else if let Some(seed) = str_of(id, "seed_file") {
         let mldsa = pqtlsn_crypto::mldsa::SigningKey::from_seed(&read_seed(&seed)?);
         match str_of(id, "jorts_seed_file") {
             None => Arc::new(mldsa),
@@ -1384,6 +1395,7 @@ fn notary_daemon(path: &str) -> Result<(), String> {
         },
         chain: match c.get("chain") {
             None | Some(serde_json::Value::Null) => None,
+            Some(ch) if attested.is_some() => Some(attested.as_ref().expect("guarded").chain_seat(ch).map_err(|e| bad(&e))?),
             Some(ch) => {
                 // A comma-separated string or an array of endpoints.
                 let rpc = match ch.get("rpc") {
@@ -1401,7 +1413,8 @@ fn notary_daemon(path: &str) -> Result<(), String> {
                     Some(_) => return Err(bad("chain.commitment (finalized or confirmed)")),
                 };
                 let view =
-                    chain_view(&rpc, &str_of(ch, "program").ok_or_else(|| bad("chain.program"))?, str_of(ch, "genesis").as_deref(), commitment)?;
+                    chain_view(&rpc, &str_of(ch, "program").ok_or_else(|| bad("chain.program"))?, str_of(ch, "genesis").as_deref(), commitment)?
+                        .with_roots(&attested_seat::rpc_roots(ch).map_err(|e| bad(&e))?);
                 // No default: a shared temporary directory is one a stranger can make first.
                 let dir = str_of(ch, "release_dir").ok_or_else(|| bad("chain.release_dir (a directory only this seat's user writes)"))?;
                 let release_cmd = str_of(ch, "release_cmd").ok_or_else(|| bad("chain.release_cmd (the seat posts its own release)"))?;
@@ -1433,9 +1446,12 @@ fn notary_daemon(path: &str) -> Result<(), String> {
     };
     let admission = Admission::new(num(&c, "max_sessions", 4)? as usize, (num(&c, "memory_budget_mb", 4096)? as usize) << 20);
     let policy_roots = roots.clone();
+    // A seat in a TD judges the server's certificate by a clock its host sets: it serves only while
+    // that clock agrees with chain time (`attested_seat::ClockGuard`).
+    let clock = attested.as_ref().map(|a| a.clock.clone());
     let notary = Arc::new(NotaryConfig {
         policy: Box::new(move |name| {
-            if servers.as_ref().is_some_and(|s| !s.iter().any(|x| x == name)) {
+            if clock.as_ref().is_some_and(|g| !g.ok()) || servers.as_ref().is_some_and(|s| !s.iter().any(|x| x == name)) {
                 return None;
             }
             let mut p = FlightPolicy::web(name.to_string(), now_unix());
@@ -1620,6 +1636,7 @@ fn main() {
     let cli = Cli::parse();
     let result = match cli.command {
         Commands::Probe { host_port } => probe(&host_port),
+        Commands::SeatAttestation(cmd) => seat_attestation::run(cmd),
         Commands::Template { url, redact_header, headers, data, redact_body, out } => match data.as_deref().map(std::fs::read).transpose() {
             Ok(d) => template(&url, &headers, &redact_header, d.as_deref(), redact_body, out.as_deref()),
             Err(e) => Err(format!("--data: {e}")),

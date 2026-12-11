@@ -1,0 +1,32 @@
+[package]
+name = "pqtlsn-attest"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Checks an Intel TDX (DCAP v4/v5) quote for an attested pqtlsn seat: quote, PCK certificate, CRLs, Intel's TCB info and QE identity, the TCB level, and the seat's report-data binding. no_std, no allocation; the caller supplies SHA-256 and P-256 ECDSA (the Solana program checks the secp256r1 precompile's instruction, the host the `p256` crate), so program and readers run one checker."
+
+[features]
+default = []
+# The host's SHA-256 and ECDSA (the `p256` crate) and PEM decoding, for readers off-chain.
+host = ["dep:p256", "dep:sha2", "dep:serde_json", "dep:pqtlsn-sol-wire"]
+# P-256 ECDSA verification in resumable steps (`ladder`), for a program verifying a document too
+# large for the secp256r1 precompile.
+ladder = ["dep:p256", "p256/expose-field"]
+# A throwaway PKI that signs structurally real quotes and collateral, for tests: accepted only
+# under `TEST_ROOT_KEY`, never under Intel's root.
+test-pki = ["host"]
+
+[dependencies]
+p256 = { version = "0.13", default-features = false, features = ["ecdsa"], optional = true }
+sha2 = { version = "0.10", default-features = false, optional = true }
+serde_json = { version = "1.0.145", optional = true }
+# The REGISTER_ATTESTED_SEAT layout, for the shared instruction builder (`host::registration`).
+pqtlsn-sol-wire = { path = "../pqtlsn-sol-wire", optional = true }
+
+[dev-dependencies]
+pqtlsn-attest = { path = ".", features = ["host", "test-pki", "ladder"] }
+p256 = { version = "0.13", default-features = false, features = ["ecdsa"] }
+
+[lints]
+workspace = true

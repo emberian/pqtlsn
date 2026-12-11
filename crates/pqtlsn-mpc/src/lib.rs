@@ -77,6 +77,7 @@ pub mod shamir;
 #[cfg(unix)]
 pub mod signer;
 pub mod sol;
+pub mod soltx;
 pub mod split_hybrid;
 pub mod tailproof;
 pub mod threehalves;

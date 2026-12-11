@@ -12,6 +12,8 @@ description = "The byte layouts sol-pqtlsn's notary seats, prover and Solana pro
 pqtlsn-crypto = { path = "../pqtlsn-crypto" }
 # The query layout and the extractor's refusal codes, for `examples/layouts.rs --json`.
 pqtlsn-sol-extract = { path = "../pqtlsn-sol-extract" }
+# The root keys `attest::INTEL_ROOT` and `attest::TEST_ROOT` hash.
+pqtlsn-attest = { path = "../pqtlsn-attest" }
 
 [lints]
 workspace = true

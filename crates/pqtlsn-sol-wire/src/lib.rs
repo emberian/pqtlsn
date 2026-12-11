@@ -22,6 +22,8 @@
 #![no_std]
 
 pub mod account;
+pub mod attest;
+pub mod attest_doc;
 pub mod digest;
 pub mod fact;
 pub mod ix;

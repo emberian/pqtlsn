@@ -4,6 +4,11 @@
 use crate::chain::{self, SolKeccak, SolSha};
 use crate::open::{OpenError, OpenState, Outcome, Progress, QueryResult, Readers};
 use crate::tail;
+
+#[path = "attest.rs"]
+mod attest;
+#[path = "attest_doc.rs"]
+mod attest_doc;
 use pinocchio::sysvars::{rent::Rent, Sysvar};
 use pinocchio::Resize;
 use pinocchio::{
@@ -79,6 +84,9 @@ pub mod err {
     /// not exist or does not take a plain transfer (`chain::builder_account_takes`), so nothing is
     /// funded against it.
     pub const BUILDER: u32 = 29;
+    /// An attested-seat instruction refused (`attest`): the quote, the collateral or the binding
+    /// did not check; the log names why.
+    pub const ATTESTATION: u32 = 30;
 }
 
 fn e(code: u32) -> ProgramError {
@@ -215,6 +223,15 @@ pub fn process(id: &Address, accounts: &mut [AccountView], data: &[u8]) -> Progr
         ix::CLOSE_SEAT => close_seat(id, accounts, d),
         pqtlsn_sol_wire::fact::POST_FACT => fact::post_fact(id, accounts, d),
         pqtlsn_sol_wire::fact::FACT_RELEASE => fact::fact_release(id, accounts, d),
+        pqtlsn_sol_wire::attest::POST_TDX_CA => attest::post_ca(id, accounts, d),
+        pqtlsn_sol_wire::attest::POST_TDX_CRL => attest::post_crl(id, accounts, d),
+        pqtlsn_sol_wire::attest::POST_TDX_TCB_INFO => attest::post_tcb_info(id, accounts, d),
+        pqtlsn_sol_wire::attest::POST_TDX_QE_IDENTITY => attest::post_qe_identity(id, accounts, d),
+        pqtlsn_sol_wire::attest::REGISTER_ATTESTED_SEAT => attest::register(id, accounts, d),
+        pqtlsn_sol_wire::attest::TDX_BUFFER_WRITE => attest::buffer_write(id, accounts, d),
+        pqtlsn_sol_wire::attest::TDX_BUFFER_POST => attest::buffer_post(id, accounts, d),
+        pqtlsn_sol_wire::attest::TDX_BUFFER_CLOSE => attest::buffer_close(id, accounts, d),
+        pqtlsn_sol_wire::attest_doc::POST_ATTEST_DOC => attest_doc::post(id, accounts, d),
         _ => Err(BAD),
     }
 }

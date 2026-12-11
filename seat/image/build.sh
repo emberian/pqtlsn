@@ -5,6 +5,13 @@
 #
 #   seat/image/build.sh          -> seat/image/target/out/{pqtlsn,initrd.cpio,seat.efi,SHA256SUMS,measure.*}
 #
+# SEAT_VARIANT=test (with SEAT_TEST_CONFIG=<the seat's JSON> and SEAT_TEST_ROOTFS=<a directory laid
+# over rootfs/>) builds the TEST image of the local end-to-end run (seat/image/e2e) into
+# target/out-test: `pqtlsn` with the cargo feature `test-quote-device` (quotes signed by a throwaway
+# test PKI, accepted only by a program built with `attest-test-root`), QEMU's fw_cfg module, and the
+# run's own configuration and pinned RPC roots. The published image is never that: a release build
+# refuses a binary that holds the test quote device.
+#
 # What makes it reproducible: every outside input is pinned by SHA-256 (pins.txt): the kernel, busybox,
 # systemd-stub and ukify are Debian packages from a fixed snapshot; the C compiler, binutils and musl are
 # one Bootlin toolchain; Rust is one release, installed into this build's own RUSTUP_HOME; crates are
@@ -27,7 +34,8 @@ work="$(cd "$work" && pwd -P)"
 # seat/image/src.tar (`git archive -o seat/image/src.tar HEAD Cargo.toml Cargo.lock crates third_party
 # seat/wasm`, and the commit in seat/image/src.commit) the binary is built from that export instead.
 # -m: fresh mtimes, so Cargo never takes an earlier export's outputs at the same path as current.
-if [ -f "$here/src.tar" ]; then
+# The TEST variant (below) builds the tree under test, never an export.
+if [ -f "$here/src.tar" ] && [ "${SEAT_VARIANT:-release}" = release ]; then
   rm -rf "$work/src"
   mkdir -p "$work/src"
   tar -xmf "$here/src.tar" -C "$work/src"
@@ -43,6 +51,21 @@ CC_TRIPLE=x86_64-buildroot-linux-musl
 # The modules the seat loads, in load order (each one's dependencies come before it): virtio-net for
 # KVM, gVNIC for GCP, and the TDX guest driver with configfs-tsm, through which a seat asks for a quote.
 MODULES="failover net_failover virtio_net gve configfs tsm tdx-guest"
+VARIANT="${SEAT_VARIANT:-release}"
+FEATURES=()
+case "$VARIANT" in
+  release) ;;
+  test)
+    : "${SEAT_TEST_CONFIG:?SEAT_VARIANT=test needs SEAT_TEST_CONFIG}" "${SEAT_TEST_ROOTFS:?SEAT_VARIANT=test needs SEAT_TEST_ROOTFS}"
+    FEATURES=(--features test-quote-device)
+    # The test quote device reads the host's registers from fw_cfg (opt/pqtlsn/test-td).
+    MODULES="$MODULES qemu_fw_cfg"
+    out="$work/out-test"
+    mkdir -p "$out" ;;
+  *) echo "SEAT_VARIANT is release or test" >&2; exit 2 ;;
+esac
+# The string attested_seat::TestTd names itself by: no published image may hold it.
+TEST_DEVICE_MARK="test-quote-device (test_pki root"
 
 log() { echo "== $*" >&2; }
 sha() { sha256sum "$1" | cut -d' ' -f1; }
@@ -127,11 +150,20 @@ export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER="$ccbin/$CC_TRIPLE-gcc"
 log "cargo build pqtlsn ($TARGET)"
 (cd "$root" && "$rust_tc/bin/cargo" build --locked --release -p pqtlsn-cli --bin pqtlsn --target "$TARGET" \
   --config 'profile.release.codegen-units=1' --config 'profile.release.debug=0' \
-  --config 'profile.release.strip="symbols"' --config 'profile.release.incremental=false')
+  --config 'profile.release.strip="symbols"' --config 'profile.release.incremental=false' ${FEATURES[@]+"${FEATURES[@]}"})
 cp "$target_dir/$TARGET/release/pqtlsn" "$out/pqtlsn.tmp"
 mv "$out/pqtlsn.tmp" "$out/pqtlsn"
 if "$ccbin/$CC_TRIPLE-readelf" -l "$out/pqtlsn" | grep -q INTERP; then
   echo "$out/pqtlsn asks for a dynamic loader: not static" >&2
+  exit 1
+fi
+if grep -aqF "$TEST_DEVICE_MARK" "$out/pqtlsn"; then
+  if [ "$VARIANT" = release ]; then
+    echo "$out/pqtlsn holds the test quote device (cargo feature test-quote-device): never a published image" >&2
+    exit 1
+  fi
+elif [ "$VARIANT" = test ]; then
+  echo "$out/pqtlsn: the test variant lacks the test quote device" >&2
   exit 1
 fi
 
@@ -141,6 +173,11 @@ stage="$work/rootfs"
 rm -rf "$stage"
 mkdir -p "$stage"
 cp -R "$here/rootfs/." "$stage/"
+if [ "$VARIANT" = test ]; then
+  cp -R "$SEAT_TEST_ROOTFS/." "$stage/"
+  python3 -c 'import json, sys; json.load(open(sys.argv[1]))' "$SEAT_TEST_CONFIG"
+  cp "$SEAT_TEST_CONFIG" "$stage/etc/pqtlsn-seat.json"
+fi
 mkdir -p "$stage/bin" "$stage/usr/bin" "$stage/proc" "$stage/sys" "$stage/dev" "$stage/run" "$stage/tmp" \
   "$stage/var/lib/pqtlsn-seat" "$stage/lib/modules/$KVER"
 cp "$busybox_d/usr/bin/busybox" "$stage/bin/busybox"
@@ -188,6 +225,11 @@ digest_of() { (cd "$1" && shift && find "$@" -name target -prune -o -type f -pri
   [ -f "$here/src.commit" ] && echo "source commit $(cat "$here/src.commit")"
   echo "source tree (Cargo.toml Cargo.lock crates third_party) $(digest_of "$root" Cargo.toml Cargo.lock crates third_party)"
   echo "seat/image $(digest_of "$here" .)"
+  echo "variant $VARIANT"
+  if [ "$VARIANT" = test ]; then
+    echo "test config $(sha "$SEAT_TEST_CONFIG")"
+    echo "test rootfs $(digest_of "$SEAT_TEST_ROOTFS" .)"
+  fi
   "$RUSTC" -vV | sed 's/^/rustc: /'
   "$ccbin/$CC_TRIPLE-gcc" --version | head -1 | sed 's/^/cc: /'
   grep -v '^#' "$here/pins.txt" | awk 'NF { print "pin:", $1, $2 }'

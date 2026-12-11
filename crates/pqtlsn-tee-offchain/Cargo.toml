@@ -1,0 +1,38 @@
+[package]
+name = "pqtlsn-tee-offchain"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Off-chain check of an attested pqtlsn seat on AMD SEV-SNP or AWS Nitro Enclaves: the vendor's signature chain (vendored from tee-verify-core), the seat's report-data binding, the measurement a reader pins, and the on-chain document record's digest."
+
+[features]
+default = []
+# Synthetic X.509 PKI and evidence builders (rcgen), for tests of the steps after the vendor's
+# check. Evidence they make verifies only under its own generated root, never a vendor's.
+synthetic-pki = ["dep:rcgen"]
+
+[dependencies]
+pqtlsn-attest = { path = "../pqtlsn-attest", features = ["host"] }
+pqtlsn-sol-wire = { path = "../pqtlsn-sol-wire" }
+ciborium = "0.2"
+p384 = { version = "0.13", features = ["ecdsa", "pkcs8"] }
+rsa = { version = "0.9", features = ["sha2"] }
+serde = { version = "1", features = ["derive"] }
+serde_bytes = "0.11"
+sha2 = "0.10"
+thiserror = "2"
+x509-parser = "0.18.1"
+rcgen = { version = "0.14", optional = true }
+
+[dev-dependencies]
+pqtlsn-attest = { path = "../pqtlsn-attest", features = ["host"] }
+pqtlsn-sol-wire = { path = "../pqtlsn-sol-wire" }
+sha2 = "0.10"
+hex = "0.4.3"
+rand = "0.8"
+rcgen = "0.14"
+
+[lints]
+workspace = true

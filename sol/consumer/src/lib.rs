@@ -25,10 +25,34 @@
 //!   it had one), the admin closes it by CPI with the consumer's PDA as the requester; what the
 //!   escrow still holds goes to the consumer's token account, the rent to `payer`, the account that
 //!   paid it when the request was asked.
+//! * 4 `InitAttested {root (32), min_tcb_date i64, up_to_date_only u8, max_age_s u32, n u8,
+//!   measurements (n × 32, n ≤ 4)}` `[authority s w, policy w, system, program_data]`: the upgrade
+//!   authority pins an attested-seat policy ([`attested`]) at the PDA [`attested_policy::SEED`].
+//!   With it, a consumer `Init`ed with an all-zero seat asks any seat its admin names, and
+//! * 5 `UseAttested {nonce u64}` `[consumer w, request, policy, seat, attestation]` takes the
+//!   answer only if its seat is attested under the policy (`attested::check_attested`), with every
+//!   other check of `Use`. A seat is then chosen by what it runs, not by its key.
 #![cfg_attr(target_os = "solana", no_std)]
 
 /// The checks a consumer of a FACT answer makes (design v4 §3.4), as a function its `Use` calls.
 pub mod fact;
+
+/// The checks a consumer accepting any attested seat makes, as a function its `UseAttested` calls.
+pub mod attested;
+
+/// The attested-seat policy account (`InitAttested`).
+pub mod attested_policy {
+    pub const MAGIC: [u8; 8] = *b"PQSLCAP1";
+    pub const ROOT: usize = 8; // 32
+    pub const MIN_TCB_DATE: usize = 40; // i64
+    pub const UP_TO_DATE_ONLY: usize = 48; // u8
+    pub const MAX_AGE: usize = 49; // u32
+    pub const N: usize = 53; // u8
+    pub const MEASUREMENTS: usize = 54; // MAX × 32
+    pub const MAX: usize = 4;
+    pub const LEN: usize = MEASUREMENTS + 32 * MAX;
+    pub const SEED: &[u8] = b"attested-policy";
+}
 
 /// Consumer account layout.
 pub mod layout {
@@ -132,6 +156,8 @@ mod program {
             1 => ask(id, a, d),
             2 => use_answer(id, a, d),
             3 => close(id, a, d),
+            4 => init_attested(id, a, d),
+            5 => use_attested(id, a, d),
             _ => Err(BAD),
         }
     }
@@ -280,7 +306,10 @@ mod program {
             if sol.address().as_array() != &arr::<32>(&c, L::SOL_PROGRAM)? {
                 return Err(ProgramError::IncorrectProgramId);
             }
-            if seat.address().as_array() != &arr::<32>(&c, L::SEAT)? {
+            // An all-zero pinned seat: any seat the admin names, whose answer only `UseAttested`
+            // takes (`Use` compares the answer's seat with the pinned one, which no seat is).
+            let pinned = arr::<32>(&c, L::SEAT)?;
+            if pinned != [0; 32] && seat.address().as_array() != &pinned {
                 return Err(STATE);
             }
             let u64_at = |at: usize| arr::<8>(&c, at).map(u64::from_le_bytes);
@@ -373,6 +402,91 @@ mod program {
 
     fn use_answer(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
         let [consumer, request] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
+        take_answer(id, consumer, request, d, |c, ans_seat| if ans_seat == arr::<32>(c, L::SEAT)? { Ok(()) } else { Err(ProgramError::Custom(2)) })
+    }
+
+    /// `UseAttested`: the answer's seat is any seat attested under the policy.
+    fn use_attested(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
+        use super::attested_policy as P;
+        let [consumer, request, policy, seat, attestation] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
+        let (paddr, _) = Address::find_program_address(&[P::SEED], id);
+        if policy.address() != &paddr || !policy.owned_by(id) || policy.data_len() != P::LEN {
+            return Err(STATE);
+        }
+        let p = policy.try_borrow()?;
+        if p[..8] != P::MAGIC {
+            return Err(STATE);
+        }
+        let mut ms = [[0u8; 32]; P::MAX];
+        let n = usize::from(p[P::N]).min(P::MAX);
+        for (i, m) in ms.iter_mut().enumerate().take(n) {
+            *m = arr(&p, P::MEASUREMENTS + 32 * i)?;
+        }
+        let want = super::attested::AttestWant {
+            root: arr(&p, P::ROOT)?,
+            measurements: &ms[..n],
+            min_tcb_date: i64::from_le_bytes(arr(&p, P::MIN_TCB_DATE)?),
+            up_to_date_only: p[P::UP_TO_DATE_ONLY] != 0,
+            max_age_s: u32::from_le_bytes(arr(&p, P::MAX_AGE)?),
+        };
+        drop(p);
+        let clock = Clock::get()?;
+        take_answer(id, consumer, request, d, |c, ans_seat| {
+            let sol = arr::<32>(c, L::SOL_PROGRAM)?;
+            if seat.address().as_array() != &ans_seat {
+                return Err(ProgramError::Custom(2));
+            }
+            let (expected, _) = Address::find_program_address(&[pqtlsn_sol_wire::attest::ATTEST_SEED, &ans_seat], &Address::new_from_array(sol));
+            let (sd, ad) = (seat.try_borrow()?, attestation.try_borrow()?);
+            super::attested::check_attested(
+                &sol,
+                &ans_seat,
+                (seat.owner().as_array(), &sd),
+                (attestation.owner().as_array(), attestation.address().as_array(), &ad),
+                expected.as_array(),
+                clock.slot,
+                clock.unix_timestamp,
+                &want,
+            )
+            .map(|_| ())
+            .map_err(|r| ProgramError::Custom(10 + r as u32))
+        })
+    }
+
+    /// `InitAttested`: the upgrade authority pins the attested-seat policy, once.
+    fn init_attested(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
+        use super::attested_policy as P;
+        let [authority, policy, _system, program_data] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
+        check_upgrade_authority(id, authority, program_data)?;
+        let n = usize::from(*d.get(45).ok_or(BAD)?);
+        if n == 0 || n > P::MAX || d.len() != 46 + 32 * n {
+            return Err(BAD);
+        }
+        let (addr, bump) = Address::find_program_address(&[P::SEED], id);
+        if policy.address() != &addr || !policy.owned_by(&pinocchio_system::ID) || policy.data_len() != 0 || policy.lamports() != 0 {
+            return Err(ProgramError::InvalidSeeds);
+        }
+        let b = [bump];
+        let seeds = [Seed::from(P::SEED), Seed::from(&b)];
+        CreateAccount::with_minimum_balance(authority, policy, P::LEN as u64, id, None)?.invoke_signed(&[Signer::from(&seeds)])?;
+        let mut p = policy.try_borrow_mut()?;
+        p[..8].copy_from_slice(&P::MAGIC);
+        // root (32), min_tcb_date (8), up_to_date_only (1), max_age_s (4), n (1), measurements.
+        p[P::ROOT..P::ROOT + 45].copy_from_slice(&d[..45]);
+        p[P::N] = n as u8;
+        p[P::MEASUREMENTS..P::MEASUREMENTS + 32 * n].copy_from_slice(&d[46..]);
+        Ok(())
+    }
+
+    /// Every check of `Use` but the seat's, which `seat_ok(consumer data, the answer's seat)` makes,
+    /// then the price is stored.
+    fn take_answer(
+        id: &Address,
+        consumer: &mut AccountView,
+        request: &AccountView,
+        d: &[u8],
+        seat_ok: impl FnOnce(&[u8], [u8; 32]) -> ProgramResult,
+    ) -> ProgramResult {
         consumer_ok(id, consumer)?;
         let nonce: [u8; 8] = arr(d, 0)?;
         let c = consumer.try_borrow()?;
@@ -399,11 +513,11 @@ mod program {
             || ans.template != arr::<32>(&c, L::TEMPLATE)?
             || ans.query.get(..L::QUERY_LEN) != Some(&c[L::QUERY..L::QUERY + L::QUERY_LEN])
             || ans.kind != pqtlsn_sol_extract::TYPE_NUMBER
-            || ans.seat != arr::<32>(&c, L::SEAT)?
             || ans.requester != *consumer.address().as_array()
         {
             return Err(ProgramError::Custom(2));
         }
+        seat_ok(&c, ans.seat)?;
         // Never older than the price it holds (sol-review-3 L3): anyone may call this with any
         // fulfilled request of this consumer still inside the age limit.
         if ans.date_unix <= u64::from_le_bytes(arr(&c, L::PRICE_DATE)?) {

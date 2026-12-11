@@ -61,7 +61,9 @@ pub enum Commitment {
 }
 
 impl Commitment {
-    const fn rpc(self) -> &'static str {
+    /// The commitment's name in JSON-RPC.
+    #[must_use]
+    pub const fn rpc(self) -> &'static str {
         match self {
             Self::Finalized => "finalized",
             Self::Confirmed => "confirmed",
@@ -660,8 +662,9 @@ impl Releaser for FakeChain {
 /// One JSON-RPC endpoint a seat reads: plain HTTP to a loopback address (a validator on the seat's
 /// own host), or HTTPS (`https://host[:port][/path]`) through pqtlsn's own TLS 1.3 client
 /// ([`crate::clear::ClearEngine`]: `X25519MLKEM768`, `TLS_CHACHA20_POLY1305_SHA256`, the
-/// certificate checked under the Mozilla roots). Plain HTTP to anything else is refused: any
-/// party on the path would be a lying RPC (sol-review-3 L1).
+/// certificate checked under `roots`: the Mozilla roots unless the operator pins others,
+/// [`Endpoint::with_roots`]). Plain HTTP to anything else is refused: any party on the path would
+/// be a lying RPC (sol-review-3 L1).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Endpoint {
     /// `host:port` with `host` one of `127.0.0.1`, `[::1]`, `localhost`.
@@ -670,6 +673,10 @@ pub enum Endpoint {
         host: String,
         port: u16,
         path: String,
+        /// The anchors the endpoint's certificate must chain to. An attested seat pins them in
+        /// its measured image (`chain.rpc_roots`), so a host that intercepts its RPC traffic
+        /// needs a certificate under them.
+        roots: pqtlsn_tls::webpki::Roots,
     },
 }
 
@@ -695,7 +702,7 @@ impl Endpoint {
             if host.is_empty() {
                 return Err(MpcError::Refused("an RPC endpoint names no host"));
             }
-            return Ok(Self::Https { host: host.to_string(), port, path });
+            return Ok(Self::Https { host: host.to_string(), port, path, roots: pqtlsn_tls::webpki::Roots::Mozilla });
         }
         let rest = s.strip_prefix("http://").unwrap_or(s).trim_end_matches('/');
         let host = rest.rsplit_once(':').map(|(h, _)| h).ok_or(bad)?;
@@ -705,13 +712,24 @@ impl Endpoint {
         Ok(Self::Loopback(rest.to_string()))
     }
 
+    /// This endpoint with its certificate checked under `roots` (an HTTPS endpoint; a loopback one
+    /// has no certificate).
+    #[must_use]
+    pub fn with_roots(self, roots: &pqtlsn_tls::webpki::Roots) -> Self {
+        match self {
+            Self::Https { host, port, path, .. } => Self::Https { host, port, path, roots: roots.clone() },
+            e @ Self::Loopback(_) => e,
+        }
+    }
+
     /// One JSON-RPC call: `body` posted, the response body returned (status 200 only). For reads
     /// that need no agreement, such as a prover's discovery of open requests (`pqtlsn
     /// prover-daemon`), which only decides what to look at through an [`RpcChain`].
     ///
     /// A public endpoint that answers 429 (api.devnet.solana.com does, under a seat's or a
     /// prover's polling) is asked again after its `Retry-After`, else after 0.5 s doubling to 8 s,
-    /// for up to about 40 s: every call made here is a read.
+    /// for up to about 40 s: every call made here is a read, or a `sendTransaction`
+    /// ([`crate::soltx`]), which one signature makes safe to repeat.
     pub fn call(&self, body: &str) -> Result<String> {
         #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
         {
@@ -742,7 +760,7 @@ impl Endpoint {
     fn call_host(&self, body: &str) -> Result<String> {
         let url = match self {
             Self::Loopback(addr) => format!("http://{addr}/"),
-            Self::Https { host, port, path } => format!("https://{host}:{port}{path}"),
+            Self::Https { host, port, path, .. } => format!("https://{host}:{port}{path}"),
         };
         let n = pqtlsn_host::post(&url, body).ok_or(MpcError::Protocol("validator RPC"))?;
         let mut out = vec![0; n];
@@ -767,13 +785,16 @@ impl Endpoint {
                 s.read_to_end(&mut out).map_err(io)?;
                 out
             }
-            Self::Https { host, port, path } => {
+            Self::Https { host, port, path, roots } => {
                 use pqtlsn_crypto::tls13::{CipherSuite, NamedGroup};
                 let io = |_| MpcError::Protocol("validator RPC");
                 let headers = [("Content-Type".to_string(), "application/json".to_string())];
                 let request = pqtlsn_tls::http::build_post_request(host, path, &headers, body.as_bytes())
                     .map_err(|_| MpcError::Refused("the RPC request is outside the HTTP grammar"))?;
-                let policy = pqtlsn_tls::flight::FlightPolicy::web(host.as_str(), crate::quorum::unix_now());
+                // The certificate's validity is judged by this machine's clock. In a TD that clock
+                // is the host's; an attested seat bounds it by chain time ([`RpcChain::chain_time`]).
+                let mut policy = pqtlsn_tls::flight::FlightPolicy::web(host.as_str(), crate::quorum::unix_now());
+                policy.roots = roots.clone();
                 let mut engine = crate::clear::ClearEngine::new(NamedGroup::X25519MlKem768, CipherSuite::ChaCha20Poly1305Sha256, policy);
                 let mut stream = std::net::TcpStream::connect((host.as_str(), *port)).map_err(io)?;
                 stream.set_read_timeout(Some(Duration::from_secs(20))).map_err(io)?;
@@ -821,6 +842,15 @@ pub struct RpcChain {
     genesis_checked: OnceLock<()>,
 }
 
+/// The widest spread of the endpoints' Clock readings [`RpcChain::chain_time`] accepts, in seconds.
+pub const CHAIN_TIME_SPREAD: i64 = 10;
+
+/// `SysvarC1ock11111111111111111111111111111111`, and the owner of every sysvar.
+const CLOCK_SYSVAR: [u8; 32] =
+    [6, 167, 213, 23, 24, 199, 116, 201, 40, 86, 99, 152, 105, 29, 94, 182, 139, 94, 184, 163, 155, 75, 109, 92, 115, 85, 91, 33, 0, 0, 0, 0];
+const SYSVAR_OWNER: [u8; 32] =
+    [6, 167, 213, 23, 24, 117, 247, 41, 199, 61, 147, 64, 143, 33, 97, 32, 6, 126, 216, 140, 118, 224, 140, 40, 127, 193, 148, 96, 0, 0, 0, 0];
+
 /// Rounds an [`RpcChain`] read is retried while its endpoints disagree (they may be a slot or two
 /// apart at finalized commitment), 400 ms apart.
 pub const AGREE_TRIES: usize = 6;
@@ -854,6 +884,42 @@ impl RpcChain {
     #[must_use]
     pub fn endpoints(&self) -> &[Endpoint] {
         &self.endpoints
+    }
+
+    /// The commitment every read waits for.
+    #[must_use]
+    pub fn commitment(&self) -> Commitment {
+        self.commitment
+    }
+
+    /// Every HTTPS endpoint's certificate checked under `roots` instead of the Mozilla roots.
+    #[must_use]
+    pub fn with_roots(mut self, roots: &pqtlsn_tls::webpki::Roots) -> Self {
+        self.endpoints = self.endpoints.into_iter().map(|e| e.with_roots(roots)).collect();
+        self
+    }
+
+    /// The cluster's time (the Clock sysvar's `unix_timestamp`, the validators' stake-weighted
+    /// estimate) at the view's commitment, read from every endpoint: the earliest of their answers,
+    /// refused if they are more than [`CHAIN_TIME_SPREAD`] seconds apart (endpoints a slot or two
+    /// apart differ by a second or so; a further spread is a lying endpoint). What a TD uses to
+    /// bound the clock its host gives it.
+    pub fn chain_time(&self) -> Result<i64> {
+        self.on_cluster()?;
+        let t = self
+            .endpoints
+            .iter()
+            .map(|e| {
+                let d = e.owned_by(&CLOCK_SYSVAR, &SYSVAR_OWNER, self.commitment)?.ok_or(MpcError::Malformed("no Clock sysvar"))?;
+                d.get(32..40).map(|b| i64::from_le_bytes(b.try_into().expect("8 bytes"))).ok_or(MpcError::Malformed("the Clock sysvar"))
+            })
+            .collect::<Result<Vec<i64>>>()?;
+        let (lo, hi) = (t.iter().min().copied(), t.iter().max().copied());
+        match (lo, hi) {
+            (Some(lo), Some(hi)) if hi - lo <= CHAIN_TIME_SPREAD => Ok(lo),
+            (Some(_), Some(_)) => Err(MpcError::Refused("the RPC endpoints disagree about the chain's time")),
+            _ => Err(MpcError::Protocol("no RPC endpoint")),
+        }
     }
 
     /// `read` from every endpoint until all give the same value.
@@ -1107,7 +1173,7 @@ mod tests {
         assert_eq!(Endpoint::parse("http://localhost:8899/").unwrap(), Endpoint::Loopback("localhost:8899".into()));
         assert_eq!(
             Endpoint::parse("https://rpc.example.com/v1").unwrap(),
-            Endpoint::Https { host: "rpc.example.com".into(), port: 443, path: "/v1".into() }
+            Endpoint::Https { host: "rpc.example.com".into(), port: 443, path: "/v1".into(), roots: pqtlsn_tls::webpki::Roots::Mozilla }
         );
         assert!(Endpoint::parse("10.0.0.5:8899").is_err(), "plain HTTP off this host");
         assert!(Endpoint::parse("http://rpc.example.com:8899").is_err());

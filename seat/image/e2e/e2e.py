@@ -1,0 +1,548 @@
+#!/usr/bin/env python3
+"""The attested seat end to end, with our own keys: the TEST seat image under QEMU (OVMF + swtpm, no
+TDX), a local validator running the program built with `attest-test-root`, TLS RPC providers on
+distinct names with certificates from a test CA the image pins, test-PKI collateral, a real prover
+session against a real server, a consumer program that accepts the answer by measurement, and the
+refusals, the hostile host's among them. README.md beside this file says what each case shows.
+
+    seat/image/e2e/e2e.py --dir W [--cases all|main,binding,...]
+
+Run on x86_64 Linux with KVM (persvati: under swarm-build, through ~/tools/pqtlsn/pqtlsn-remote).
+Every process it starts has a PID file under W/pids and is stopped by it; W is its own scratch.
+"""
+import argparse
+import base64
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
+HOME = os.path.expanduser("~")
+AGAVE = os.environ.get("AGAVE", "/home/ember/mdpool/pqtlsn/tools/agave-4.5.0-rc.1/solana-release/bin")
+SBF = os.environ.get("CARGO_BUILD_SBF", f"{HOME}/.local/share/solana/install/active_release/bin/cargo-build-sbf")
+TARGET = os.environ.get("CARGO_TARGET_DIR", os.path.join(REPO, "target"))
+OVMF = os.environ.get("OVMF_DIR", "/usr/share/OVMF")
+
+RPC_PORT, FAUCET_PORT, GOSSIP_PORT, DYN = 38899, 39900, 38001, "38100-38300"
+FORK_RPC_PORT, FORK_FAUCET_PORT, FORK_GOSSIP_PORT, FORK_DYN = 48899, 49900, 48001, "48100-48300"
+PROXIES = [("rpc-a.pqtlsn.test", 18443), ("rpc-b.pqtlsn.test", 18444), ("rpc-c.pqtlsn.test", 18445)]
+SEAT_PORT = 47910
+URL, POINTER, SERVER = "https://api.kraken.com/0/public/Time", "/result/unixtime", "api.kraken.com"
+SHAPE = {"smp": 2, "mem": 4096}
+OTHER_SHAPE = {"smp": 4, "mem": 4096}
+SYSTEM = "11111111111111111111111111111111"
+
+W = None
+REPORT = {"cases": {}}
+
+
+def log(msg):
+    line = f"[e2e {time.strftime('%H:%M:%S')}] {msg}"
+    print(line, file=sys.stderr, flush=True)
+    with open(os.path.join(W, "transcript.log"), "a") as f:
+        f.write(line + "\n")
+
+
+def env():
+    e = dict(os.environ)
+    e["PATH"] = f"{AGAVE}:{os.path.dirname(SBF)}:{e['PATH']}"
+    e["SOL_PQTLSN_DREGG_MINT"] = REPORT["mint"]
+    e["SOL_PQTLSN_BUILDER"] = REPORT["payer"]
+    return e
+
+
+def sh(name, args, cwd=None, check=True, extra_env=None, timeout=3600):
+    e = env() if "mint" in REPORT else dict(os.environ, PATH=f"{AGAVE}:{os.environ['PATH']}")
+    if extra_env:
+        e.update(extra_env)
+    t = time.time()
+    p = subprocess.run(args, cwd=cwd or W, env=e, capture_output=True, text=True, timeout=timeout)
+    out = p.stdout + p.stderr
+    with open(os.path.join(W, "logs", f"{name}.log"), "a") as f:
+        f.write(f"$ {' '.join(args)}\n{out}\n[exit {p.returncode}, {time.time() - t:.1f} s]\n")
+    if check and p.returncode != 0:
+        raise RuntimeError(f"{name} failed ({p.returncode}):\n{out[-4000:]}")
+    return p.stdout if check else (p.returncode, out)
+
+
+def bg(name, args, cwd=None):
+    """A detached process with its PID file; stopped by stop(name)."""
+    out = open(os.path.join(W, "logs", f"{name}.out"), "a")
+    e = env() if "mint" in REPORT else dict(os.environ)
+    p = subprocess.Popen(args, cwd=cwd or W, env=e, stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
+    with open(os.path.join(W, "pids", f"{name}.pid"), "w") as f:
+        f.write(str(p.pid))
+    return p
+
+
+def stop(name):
+    pf = os.path.join(W, "pids", f"{name}.pid")
+    if not os.path.exists(pf):
+        return
+    pid = int(open(pf).read().strip() or 0)
+    try:
+        cmd = open(f"/proc/{pid}/cmdline", "rb").read().replace(b"\0", b" ").decode(errors="replace")
+    except OSError:
+        cmd = ""
+    # Ours only: its command line names our scratch directory or our binary.
+    if pid and cmd and (W in cmd or "rpc_proxy.py" in cmd or "solana-test-validator" in cmd):
+        os.kill(pid, signal.SIGTERM)
+        for _ in range(50):
+            if not os.path.exists(f"/proc/{pid}"):
+                break
+            try:
+                os.waitpid(pid, os.WNOHANG)
+            except ChildProcessError:
+                pass
+            time.sleep(0.1)
+    os.unlink(pf)
+
+
+def wait_for(f, secs, what):
+    end = time.time() + secs
+    while time.time() < end:
+        v = f()
+        if v:
+            return v
+        time.sleep(0.5)
+    raise RuntimeError(f"timed out after {secs} s: {what}")
+
+
+def bins():
+    return {
+        "pqtlsn": os.path.join(TARGET, "release", "pqtlsn"),
+        "sol": os.path.join(TARGET, "release", "pqtlsn-sol"),
+        "collateral": os.path.join(TARGET, "release", "examples", "test_collateral"),
+    }
+
+
+# --- Preparation ---------------------------------------------------------------------------------
+
+
+def keys():
+    os.makedirs(os.path.join(W, "keys"), exist_ok=True)
+    for k in ["payer", "program", "consumer", "owner", "seatpayer", "prover", "mint", "other-owner", "payertok"]:
+        f = os.path.join(W, "keys", f"{k}.json")
+        if not os.path.exists(f):
+            sh("keygen", [f"{AGAVE}/solana-keygen", "new", "--no-bip39-passphrase", "-so", f])
+        REPORT[k] = sh("pubkey", [f"{AGAVE}/solana-keygen", "pubkey", f]).strip()
+
+
+def ca():
+    """The test CA the image pins, a leaf per RPC name, and a rogue CA the seat does not pin."""
+    # Made afresh each run: the clock case relies on the certificates' notBefore being now.
+    d = os.path.join(W, "ca")
+    shutil.rmtree(d, ignore_errors=True)
+    os.makedirs(d)
+
+    def o(*a):
+        sh("openssl", ["openssl", *a], cwd=d)
+
+    for ca_name in ["test-ca", "rogue-ca"]:
+        o("req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-384", "-nodes", "-keyout", f"{ca_name}.key",
+          "-out", f"{ca_name}.pem", "-days", "365", "-subj", f"/CN=pqtlsn e2e {ca_name}",
+          "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign,cRLSign")
+    o("x509", "-in", "test-ca.pem", "-outform", "DER", "-out", "test-ca.der")
+    for host, _ in PROXIES:
+        for ca_name, tag in [("test-ca", "leaf"), ("rogue-ca", "rogue")]:
+            o("req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", f"{host}.{tag}.key",
+              "-out", f"{host}.{tag}.csr", "-subj", f"/CN={host}")
+            with open(os.path.join(d, f"{host}.ext"), "w") as f:
+                f.write(f"subjectAltName=DNS:{host}\nextendedKeyUsage=serverAuth\nbasicConstraints=CA:FALSE\n")
+            o("x509", "-req", "-in", f"{host}.{tag}.csr", "-CA", f"{ca_name}.pem", "-CAkey", f"{ca_name}.key", "-CAcreateserial",
+              "-out", f"{host}.{tag}.pem", "-days", "30", "-extfile", f"{host}.ext")
+
+
+def build_host():
+    e = {"CARGO_TARGET_DIR": TARGET}
+    sh("build-pqtlsn", ["cargo", "build", "--release", "-p", "pqtlsn-cli", "--bin", "pqtlsn"], cwd=REPO, extra_env=e)
+    sh("build-collateral", ["cargo", "build", "--release", "-p", "pqtlsn-attest", "--example", "test_collateral"], cwd=REPO, extra_env=e)
+    sh("build-pqtlsn-sol", ["cargo", "build", "--release", "--manifest-path", "sol/Cargo.toml", "-p", "pqtlsn-sol-client", "--bin", "pqtlsn-sol"],
+       cwd=REPO, extra_env=e)
+
+
+def build_sbf():
+    out = os.path.join(W, "bin")
+    os.makedirs(out, exist_ok=True)
+    e = {"PQTLSN_TEST_ROOT_PROGRAM": REPORT["program"], "SOL_PQTLSN_DREGG_MINT": REPORT["mint"], "SOL_PQTLSN_BUILDER": REPORT["payer"],
+         "CARGO_TARGET_DIR": os.path.join(W, "sbf-target")}
+    sh("build-sbf-program", [SBF, "--manifest-path", "sol/program/Cargo.toml", "--sbf-out-dir", out, "--arch", "v3", "--features", "attest-test-root",
+                             "--", "--ignore-rust-version"], cwd=REPO, extra_env=e)
+    sh("build-sbf-consumer", [SBF, "--manifest-path", "sol/consumer/Cargo.toml", "--sbf-out-dir", out, "--arch", "v3", "--", "--ignore-rust-version"],
+       cwd=REPO, extra_env=e)
+
+
+def validator(name, rpc, faucet, gossip, dyn):
+    """A fresh validator with the program, the consumer (upgradeable, the payer its authority), a
+    DREGG mint and the requester's DREGG account."""
+    B = bins()
+    # The consumer's DREGG account (it pays the fees of the requests it asks), the mint, the
+    # builders' account; and the payer's own DREGG account (a --self request's).
+    lines = []
+    for owner, keep in [(REPORT["consumer_pda"], None), (REPORT["payer"], "token.json")]:
+        out = sh("local-accounts", [B["sol"], "local-accounts", "--out", os.path.join(W, f"accounts-{name}-{owner[:8]}"), "--owner", owner])
+        got = [l.split() for l in out.splitlines() if l.startswith("--account") and (keep is None or l.endswith(keep))]
+        if keep:
+            # local-accounts puts every owner's DREGG account at one fixed address: load the
+            # payer's at an address of its own.
+            got = [[g[0], REPORT["payertok"], g[2]] for g in got]
+        lines += got
+    flags = [x for l in lines for x in l]
+    v = bg(name, [f"{AGAVE}/solana-test-validator", "--ledger", os.path.join(W, f"ledger-{name}"), "--reset", "--quiet",
+                  "--rpc-port", str(rpc), "--faucet-port", str(faucet), "--gossip-port", str(gossip), "--dynamic-port-range", dyn,
+                  "--bpf-program", REPORT["program"], os.path.join(W, "bin", "pqtlsn_sol_program.so"),
+                  "--upgradeable-program", REPORT["consumer"], os.path.join(W, "bin", "pqtlsn_sol_consumer.so"), os.path.join(W, "keys", "payer.json"),
+                  *flags])
+    url = f"http://127.0.0.1:{rpc}"
+
+    def up():
+        rc, _ = sh("cluster-version", [f"{AGAVE}/solana", "-u", url, "cluster-version"], check=False)
+        return rc == 0
+
+    wait_for(up, 120, f"validator {name}")
+    for k in ["payer", "owner", "seatpayer", "prover", "other-owner"]:
+        sh("airdrop", [f"{AGAVE}/solana", "-u", url, "airdrop", "100", os.path.join(W, "keys", f"{k}.json")])
+    genesis = sh("genesis", [f"{AGAVE}/solana", "-u", url, "genesis-hash"]).strip()
+    toks = [l[1] for l in lines if l[2].endswith("token.json")]
+    return url, genesis, toks[0], toks[1]
+
+
+def seat_config(genesis, rpc_names):
+    return {
+        "listen": f"0.0.0.0:{SEAT_PORT}",
+        "identity": {"ephemeral": True, "quote_device": "test", "journal_dir": "/var/lib/pqtlsn-seat", "host_input": ["fw_cfg:opt/pqtlsn/host"]},
+        "engines": ["authenticated", "asymmetric"],
+        "servers": [SERVER], "roots": "mozilla",
+        "max_sessions": 2, "memory_budget_mb": 3000,
+        "deadlines_s": {"hello": 30, "phase": 120, "idle": 120},
+        "limits": {"puzzle_bits": 8},
+        "chain": {"rpc": [f"https://{h}:{p}" for h, p in rpc_names], "commitment": "finalized",
+                  "rpc_roots": ["/etc/pqtlsn/rpc-roots/test-ca.der"],
+                  "program": REPORT["program"], "genesis": genesis, "min_seat_fee": 0, "seat_expiry_slots": 1_000_000},
+        "log": "-",
+    }
+
+
+def build_image(genesis):
+    cfg = os.path.join(W, "image", "seat.json")
+    overlay = os.path.join(W, "image", "rootfs")
+    shutil.rmtree(overlay, ignore_errors=True)
+    os.makedirs(os.path.join(overlay, "etc", "pqtlsn", "rpc-roots"))
+    shutil.copy(os.path.join(W, "ca", "test-ca.der"), os.path.join(overlay, "etc", "pqtlsn", "rpc-roots", "test-ca.der"))
+    # QEMU's user network: the host is 10.0.2.2. Three names, three "providers".
+    with open(os.path.join(overlay, "etc", "hosts"), "w") as f:
+        f.write("127.0.0.1 localhost\n::1 localhost\n" + "".join(f"10.0.2.2 {h}\n" for h, _ in PROXIES))
+    with open(cfg, "w") as f:
+        json.dump(seat_config(genesis, PROXIES), f, indent=1)
+    sh("build-image", [os.path.join(REPO, "seat", "image", "build.sh")], cwd=REPO,
+       extra_env={"SEAT_VARIANT": "test", "SEAT_TEST_CONFIG": cfg, "SEAT_TEST_ROOTFS": overlay, "CARGO_TARGET_DIR": TARGET})
+    out = os.path.join(REPO, "seat", "image", "target", "out-test")
+    for f in ["seat.efi", "measure.json", "SHA256SUMS", "inputs.txt"]:
+        shutil.copy(os.path.join(out, f), os.path.join(W, "image", f))
+    REPORT["image_sha256"] = hashlib.sha256(open(os.path.join(W, "image", "seat.efi"), "rb").read()).hexdigest()
+
+
+def td_registers(shape, issued, tag):
+    out = os.path.join(W, "image", f"test-td-{tag}.json")
+    r = json.loads(sh("td-registers", [sys.executable, os.path.join(HERE, "td_registers.py"), "--measure", os.path.join(W, "image", "measure.json"),
+                                       "--ovmf", os.path.join(OVMF, "OVMF_CODE_4M.fd"), "--smp", str(shape["smp"]), "--mem", str(shape["mem"]),
+                                       "--issued", str(issued), "--out", out]))
+    return out, r
+
+
+def proxies():
+    for i, (host, port) in enumerate(PROXIES):
+        ctl = os.path.join(W, f"proxy-{i}.json")
+        set_proxy(i, {"mode": "honest"})
+        bg(f"proxy-{i}", [sys.executable, os.path.join(HERE, "rpc_proxy.py"), "--listen", f"127.0.0.1:{port}",
+                          "--cert", os.path.join(W, "ca", f"{host}.leaf.pem"), "--key", os.path.join(W, "ca", f"{host}.leaf.key"),
+                          "--rogue-cert", os.path.join(W, "ca", f"{host}.rogue.pem"), "--rogue-key", os.path.join(W, "ca", f"{host}.rogue.key"),
+                          "--upstream", REPORT["rpc"], "--control", ctl, "--log", os.path.join(W, "logs", f"proxy-{i}.jsonl"),
+                          "--pid-file", os.path.join(W, "pids", f"proxy-{i}.self.pid")])
+
+
+PROVER_PROXY = 18446
+
+
+def prover_proxy():
+    """A plain loopback provider for the prover's own reads (index 3): the colluding prover reads
+    the host's false chain through it."""
+    set_proxy(3, {"mode": "honest"})
+    bg("proxy-3", [sys.executable, os.path.join(HERE, "rpc_proxy.py"), "--plain", "--listen", f"127.0.0.1:{PROVER_PROXY}", "--cert", "-", "--key", "-",
+                   "--upstream", REPORT["rpc"], "--control", os.path.join(W, "proxy-3.json"), "--log", os.path.join(W, "logs", "proxy-3.jsonl"),
+                   "--pid-file", os.path.join(W, "pids", "proxy-3.self.pid")])
+
+
+def set_proxy(i, ctl):
+    p = os.path.join(W, f"proxy-{i}.json")
+    with open(p + ".tmp", "w") as f:
+        json.dump(ctl, f)
+    os.replace(p + ".tmp", p)
+
+
+def proxy_log(i, since=0.0):
+    try:
+        return [x for x in (json.loads(l) for l in open(os.path.join(W, "logs", f"proxy-{i}.jsonl"))) if x["t"] >= since]
+    except OSError:
+        return []
+
+
+# --- The chain, as the harness reads it ----------------------------------------------------------
+
+
+def rpc(method, params, url=None):
+    import urllib.request
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode()
+    req = urllib.request.Request(url or REPORT["rpc"], data=body, headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=20) as r:
+        return json.loads(r.read())
+
+
+def chain_unix(url=None):
+    """The validator's clock: the block time of its last confirmed slot."""
+    return rpc("getBlockTime", [rpc("getSlot", [{"commitment": "confirmed"}], url)["result"]], url)["result"]
+
+
+B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+
+
+def b58decode(s):
+    n = 0
+    for c in s:
+        n = n * 58 + B58.index(c)
+    return n.to_bytes(32, "big")
+
+
+def account(addr, url=None, commitment="confirmed"):
+    v = rpc("getAccountInfo", [addr, {"encoding": "base64", "commitment": commitment}], url)["result"]["value"]
+    return None if v is None else base64.b64decode(v["data"][0])
+
+
+def request_state(addr, url=None):
+    d = account(addr, url)
+    return None if d is None else d[8]
+
+
+STATES = {0: "OPEN", 1: "CLAIMED", 2: "COMMITTED", 3: "RELEASED", 4: "FULFILLED", 5: "UNANSWERED", 6: "NO_ANSWER", 7: "EXPIRED"}
+
+
+def pda(program, *seeds):
+    args = [f"{AGAVE}/solana", "find-program-derived-address", program, *seeds, "--output", "json"]
+    return json.loads(sh("pda", args))["address"]
+
+
+def program_logs_of_signature(sig):
+    r = rpc("getTransaction", [sig, {"encoding": "json", "commitment": "confirmed", "maxSupportedTransactionVersion": 1}])["result"]
+    return None if r is None else r["meta"]["logMessages"]
+
+
+def sigs_for(addr, url=None):
+    return rpc("getSignaturesForAddress", [addr, {"commitment": "confirmed"}], url)["result"]
+
+
+# --- The seat VM ---------------------------------------------------------------------------------
+
+
+class Vm:
+    def __init__(self, name, shape, test_td, host_input, rtc=None, port=SEAT_PORT):
+        self.name, self.dir = name, os.path.join(W, "vm", name)
+        shutil.rmtree(self.dir, ignore_errors=True)
+        os.makedirs(os.path.join(self.dir, "esp", "EFI", "BOOT"))
+        os.makedirs(os.path.join(self.dir, "tpm"))
+        shutil.copy(os.path.join(W, "image", "seat.efi"), os.path.join(self.dir, "esp", "EFI", "BOOT", "BOOTX64.EFI"))
+        shutil.copy(os.path.join(OVMF, "OVMF_VARS_4M.fd"), os.path.join(self.dir, "vars.fd"))
+        hi = os.path.join(self.dir, "host.json")
+        with open(hi, "w") as f:
+            json.dump(host_input, f)
+        sock = os.path.join(self.dir, "swtpm.sock")
+        sh("swtpm", ["swtpm", "socket", "--tpm2", "--tpmstate", f"dir={self.dir}/tpm", "--ctrl", f"type=unixio,path={sock}",
+                     "--pid", f"file={W}/pids/swtpm-{name}.pid", "--log", f"file={self.dir}/swtpm.log", "--terminate", "--daemon"])
+        wait_for(lambda: os.path.exists(sock), 10, "swtpm")
+        self.serial = os.path.join(self.dir, "serial.log")
+        args = ["qemu-system-x86_64", "-machine", "q35,accel=kvm", "-cpu", "host,-kvmclock", "-smp", str(shape["smp"]), "-m", str(shape["mem"]),
+                "-drive", f"if=pflash,format=raw,unit=0,readonly=on,file={OVMF}/OVMF_CODE_4M.fd",
+                "-drive", f"if=pflash,format=raw,unit=1,file={self.dir}/vars.fd",
+                "-drive", f"if=none,id=esp,format=raw,readonly=on,file=fat:{self.dir}/esp", "-device", "virtio-blk-pci,drive=esp,bootindex=1",
+                "-netdev", f"user,id=n0,hostfwd=tcp:127.0.0.1:{port}-:{SEAT_PORT}", "-device", "virtio-net-pci,netdev=n0,romfile=",
+                "-chardev", f"socket,id=chrtpm,path={sock}", "-tpmdev", "emulator,id=tpm0,chardev=chrtpm", "-device", "tpm-tis,tpmdev=tpm0",
+                "-fw_cfg", f"name=opt/pqtlsn/test-td,file={test_td}", "-fw_cfg", f"name=opt/pqtlsn/host,file={hi}",
+                "-display", "none", "-monitor", "none", "-serial", f"file:{self.serial}", "-no-reboot"]
+        # No kvmclock (a TD has none to trust): the guest's wall clock is the RTC, which the host
+        # sets (-rtc base=...), as a TD's host does.
+        if rtc:
+            args += ["-rtc", f"base={rtc}"]
+        self.qemu = bg(f"qemu-{name}", args)
+        self.port = port
+
+    def events(self):
+        """The daemon's JSON lines on the console. The kernel's console messages share the serial
+        line and can land inside one (`...00[    1.646648] clocksource: ...\n00...`): cut them out."""
+        out = []
+        try:
+            text = re.sub(r"\[ *\d+\.\d+\] [^\r\n]*\r?\n", "", open(self.serial, errors="replace").read())
+            for line in text.splitlines():
+                i = line.find('{"t":')
+                if i >= 0:
+                    try:
+                        out.append(json.loads(line[i:].strip()))
+                    except ValueError:
+                        pass
+        except OSError:
+            pass
+        return out
+
+    def event(self, ev, secs, pred=lambda e: True):
+        def f():
+            if self.qemu.poll() is not None:
+                raise RuntimeError(f"vm {self.name} exited ({self.qemu.returncode}); serial tail:\n{self.tail()}")
+            return next((e for e in self.events() if e.get("ev") == ev and pred(e)), None)
+        return wait_for(f, secs, f"vm {self.name}: {ev}")
+
+    def tail(self, n=40):
+        try:
+            return "".join(open(self.serial, errors="replace").readlines()[-n:])
+        except OSError:
+            return ""
+
+    def stop(self):
+        stop(f"qemu-{self.name}")
+        try:
+            self.qemu.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            pass
+        stop(f"swtpm-{self.name}")
+
+
+def keypair_bytes(name):
+    return json.load(open(os.path.join(W, "keys", f"{name}.json")))
+
+
+# --- Collateral ----------------------------------------------------------------------------------
+
+
+def post_collateral(tag, issued, status="UpToDate", revoke=False):
+    B = bins()
+    f = os.path.join(W, "collateral", f"{tag}.json")
+    os.makedirs(os.path.dirname(f), exist_ok=True)
+    args = [B["collateral"], "--issued", str(issued), "--status", status] + (["--revoke-pck"] if revoke else [])
+    with open(f, "w") as o:
+        o.write(sh(f"collateral-{tag}", args))
+    out = sh(f"post-collateral-{tag}", [B["sol"], "tdx-collateral", "post", "--rpc", REPORT["rpc"], "--program", REPORT["program"],
+                                        "--keypair", os.path.join(W, "keys", "payer.json"), "--collateral", f, "--root", "test"])
+    log(f"collateral {tag}: issued {issued} status {status} revoke_pck {revoke}: {out.strip().splitlines()[-1] if out.strip() else 'posted'}")
+
+
+# --- The prover and the consumer -----------------------------------------------------------------
+
+SOL = lambda: [bins()["sol"]]  # noqa: E731
+
+
+def sol(name, *args, check=True):
+    return sh(name, [bins()["sol"], *args, "--rpc", REPORT["rpc"], "--program", REPORT["program"]], check=check)
+
+
+def consumer_init(measurements, tag):
+    """Init with no seat (any seat may be asked), then the attested policy: the test root and these
+    measurements."""
+    sol(f"consumer-init-{tag}", "consumer-init", "--keypair", kp("payer"), "--consumer", REPORT["consumer"], "--name", SERVER,
+        "--spki", REPORT["spki"], "--template-file", os.path.join(W, "tpl.bin"), "--seat", SYSTEM, "--url", URL, "--pointer", POINTER,
+        "--type", "number", "--seat-fee", "0", "--max-age-s", "3600")
+    sol(f"consumer-init-attested-{tag}", "consumer-init-attested", "--keypair", kp("payer"), "--consumer", REPORT["consumer"], "--root", "test",
+        "--max-age-s", "3600", "--measurements", ",".join(measurements))
+
+
+def kp(name):
+    return os.path.join(W, "keys", f"{name}.json")
+
+
+def session(tag, seat, port, nonce, during=None, pre_commit=None):
+    """consumer-ask naming `seat`, the prover claims and runs the session with the seat at `port`,
+    commits (after the shell command `pre_commit`, if any: the moment between the session and the
+    commitment); returns (request, prover exit, request state, session dir)."""
+    out = sol(f"ask-{tag}", "consumer-ask", "--keypair", kp("payer"), "--consumer", REPORT["consumer"], "--nonce", str(nonce), "--seat", seat,
+              "--token", REPORT["consumer_token"])
+    req = re.search(r"^request (\S+)", out, re.M).group(1)
+    sol(f"claim-{tag}", "claim", "--keypair", kp("prover"), "--request", req)
+    sess = os.path.join(W, f"sess-{tag}")
+    shutil.rmtree(sess, ignore_errors=True)
+    commit = f"{bins()['sol']} commit --rpc {REPORT['rpc']} --program {REPORT['program']} --keypair {kp('prover')} --request {req} --session \"$PQTLSN_SOL_SESSION\""
+    if pre_commit:
+        commit = f"{pre_commit} && {commit}"
+    t0 = time.time()
+    p = bg(f"prover-{tag}", [bins()["pqtlsn"], "notarize-2pc", "--engine", "asymmetric", "--group", "hybrid", "--suite", "chacha20", "--url", URL,
+                             "--notary", f"127.0.0.1:{port}", "--sol-request", req, "--sol-rpc", f"127.0.0.1:{RPC_PORT}", "--sol-program", REPORT["program"],
+                             "--sol-session", sess, "--sol-keypair", kp("prover"), "--sol-commit-cmd", commit, "--sol-timeout", "240", "--out", os.path.join(W, f"receipt-{tag}.pqtlsn")])
+    if during:
+        during(req)
+    try:
+        rc = p.wait(timeout=600)
+    except subprocess.TimeoutExpired:
+        stop(f"prover-{tag}")
+        rc = "timeout"
+    os.unlink(os.path.join(W, "pids", f"prover-{tag}.pid")) if os.path.exists(os.path.join(W, "pids", f"prover-{tag}.pid")) else None
+    st = request_state(req)
+    log(f"session {tag}: request {req} prover exit {rc} after {time.time() - t0:.0f} s, request {STATES.get(st, st)}")
+    return req, rc, st, sess
+
+
+def check_attestation(seat, vm_keys):
+    att = pda(REPORT["program"], "string:attest", f"pubkey:{seat}")
+    d = account(att)
+    if d is None:
+        return None
+    return {"attestation": att, "magic": d[:8].decode(errors="replace"), "measurement": d[82:114].hex(), "link_key_hash": d[114:146].hex(),
+            "pk": d[42:82].hex(), "status": d[41], "root": d[277:309].hex(), "pk_is_seats": d[42:82].hex() == vm_keys["jorts_pk"],
+            "link_key_is_seats": d[114:146].hex() == vm_keys["link_key_keccak"]}
+
+
+# --- The cases -----------------------------------------------------------------------------------
+
+
+def boot_seat(name, shape=SHAPE, issued=None, rtc=None, port=SEAT_PORT, test_td=None):
+    issued = issued or REPORT["quote_issued"]
+    td, regs = test_td or td_registers(shape, issued, f"{shape['smp']}x{shape['mem']}")
+    host = {"owner": keypair_bytes("owner"), "payer": keypair_bytes("seatpayer"), "endpoint": f"127.0.0.1:{port}"}
+    vm = Vm(name, shape, td, host, rtc=rtc, port=port)
+    return vm, regs
+
+
+def case(name, f):
+    log(f"=== case {name}")
+    t = time.time()
+    try:
+        r = f()
+        r["ok"] = r.get("ok", True)
+    except Exception as e:  # recorded, and the run goes on to the next case
+        r = {"ok": False, "error": str(e)[-3000:]}
+    r["s"] = round(time.time() - t)
+    REPORT["cases"][name] = r
+    log(f"=== case {name}: {'PASS' if r['ok'] else 'FAIL'} {json.dumps({k: v for k, v in r.items() if k not in ('ok',)})[:3000]}")
+    with open(os.path.join(W, "report.json"), "w") as f2:
+        json.dump(REPORT, f2, indent=1)
+
+
+def main():
+    global W
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--dir", required=True)
+    ap.add_argument("--cases", default="all")
+    ap.add_argument("--skip-build", action="store_true")
+    a = ap.parse_args()
+    W = os.path.abspath(a.dir)
+    for d in ["logs", "pids", "image", "vm"]:
+        os.makedirs(os.path.join(W, d), exist_ok=True)
+    open(os.path.join(W, "transcript.log"), "w").close()
+    import cases  # noqa: E402  (beside this file)
+    cases.run(sys.modules[__name__], a)
+
+
+if __name__ == "__main__":
+    sys.path.insert(0, HERE)
+    main()

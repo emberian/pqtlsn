@@ -89,6 +89,40 @@ Leave no freeze authority (the default above sets none), so the mint has the sam
 6 decimals, no mint or freeze authority, metadata-pointer and token-metadata extensions only. Run the
 client with the same `SOL_PQTLSN_DREGG_MINT` in its environment.
 
+
+### Attested seats: the test root
+
+`--features attest-test-root` builds a program that pins the test PKI's root (`pqtlsn_attest::TEST_ROOT_KEY`) in place
+of Intel's. Its private key is in this repository, so a seat it accepts **proves the plumbing, not a TEE**. Such a
+build is held apart three ways, each checked by the compiler or the program, not by this page:
+
+- it must name, at build time, the one program id it serves attested seats at (`PQTLSN_TEST_ROOT_PROGRAM`, base58);
+  deployed under any other id it refuses every attested-seat instruction (`Custom(30)`), so a test-root `.so`
+  uploaded to a production id accepts nothing;
+- it must pin a test mint (`SOL_PQTLSN_DREGG_MINT`): a build with mainnet's mint and the test root does not compile;
+- its id may not be the devnet default program's (`6XuB9BsdVnwpGC8d8RdfE9yJ5n3ersiJExCHZDhQd55u`): that does not
+  compile either.
+
+Every attestation record holds the SHA-256 of the root that verified it (`attestation::ROOT`), and a consumer passes
+the root it accepts to `pqtlsn_sol_wire::attest::attested_seat` (`INTEL_ROOT` for real TDX), so a test-root record
+is never read as Intel's, whichever program wrote it.
+
+```sh
+PQTLSN_TEST_ROOT_PROGRAM=<the test program's id> SOL_PQTLSN_DREGG_MINT=<test mint> \
+  cargo-build-sbf --manifest-path program/Cargo.toml --sbf-out-dir /tmp/attest-test --features attest-test-root -- --ignore-rust-version
+```
+
+The LiteSVM tests load it from `SOL_PQTLSN_ATTEST_SO` (default `target/deploy/pqtlsn_sol_program_attest_test.so`) at
+the id in `PQTLSN_TEST_ROOT_PROGRAM`, which they read at run time too. Before deploying a production build, check
+that the `.so` holds Intel's root and not the test one:
+
+```sh
+python3 -c "import sys; d=open(sys.argv[1],'rb').read(); \
+  i=bytes.fromhex('0ba9c4c0c0c86193a3fe23d6b02cda10a8bbd4e88e48b4458561a36e705525f5'); \
+  t=bytes.fromhex('0217e617f0b6443928278f96999e69a23a4f2c152bdf6d6cdf66e5b80282d4ed'); \
+  assert i in d and t not in d, 'wrong root'; print('Intel root')" target/deploy/pqtlsn_sol_program.so
+```
+
 ## Deploy
 
 ```sh

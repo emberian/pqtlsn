@@ -186,3 +186,10 @@ with `PQTLSN_SOL_REQUEST` set; a settled request's file moves to `release_dir/se
 hand (`pqtlsn-sol settle --request`) or leave it to the prover or requester. To retire a seat: stop accepting
 sessions and `pqtlsn-sol close-seat` with the owner's key, at any time; requests that name it are never released
 after that and expire, and the ones it released before still settle to the owner.
+
+## In a TEE: an attested seat (an option)
+
+Anyone with an Intel TDX confidential VM can serve as a seat a consumer accepts by measurement, with no registry and
+nobody's permission: the seat makes its keys inside the trust domain and registers a quote that binds them. The
+recipe, what it costs, what the operator can and cannot do and what it does not prove are in
+[`RUNNING_AN_ATTESTED_SEAT.md`](RUNNING_AN_ATTESTED_SEAT.md); the design in [`DESIGN.md`](DESIGN.md) §11.

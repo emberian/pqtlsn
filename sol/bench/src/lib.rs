@@ -20,8 +20,25 @@ mod probe {
     pub const MERKLE: u8 = 4;
     pub const HKDF: u8 = 5;
     pub const STREAM_RW: u8 = 6;
+    /// SHA-256 (`sol_sha256`) of account 0's data, then P-256 ECDSA of that digest in software
+    /// (`p256`): input `pk (x ‖ y, 64) ‖ sig (r ‖ s, 64)`; fails unless the signature verifies.
+    pub const P256: u8 = 7;
+    /// The SHA-256 of account 0's data alone.
+    pub const SHA_ACCOUNT: u8 = 8;
+    /// P-256 group operations (`p256`, projective): `n` doublings, `n` additions, `n` field
+    /// multiplications, `n` scalar inversions, `n` scalar multiplications (of the generator).
+    pub const P256_DOUBLE: u8 = 9;
+    pub const P256_ADD: u8 = 10;
+    pub const P256_FIELD_MUL: u8 = 11;
+    pub const P256_SCALAR_INV: u8 = 12;
+    pub const P256_SCALAR_MUL: u8 = 13;
+    /// A 256 × 256 → 512-bit product in 32-bit limbs (u64 accumulators), no reduction: what a field
+    /// multiplication written for SBF (which has 64-bit multiplies) costs before reduction.
+    pub const MUL256_U32: u8 = 14;
+    /// The same in 64-bit limbs with u128 products (what `p256`'s fiat-crypto field does).
+    pub const MUL256_U64: u8 = 15;
 
-    pub fn process(_id: &Address, _a: &mut [AccountView], d: &[u8]) -> ProgramResult {
+    pub fn process(_id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
         let bad = || ProgramError::InvalidInstructionData;
         let op = *d.first().ok_or_else(bad)?;
         let n = u16::from_le_bytes([*d.get(1).ok_or_else(bad)?, *d.get(2).ok_or_else(bad)?]) as usize;
@@ -88,6 +105,80 @@ mod probe {
                     s.write(&mut buf);
                 }
                 sink ^= buf[0];
+            }
+            P256 | SHA_ACCOUNT => {
+                use p256::ecdsa::signature::hazmat::PrehashVerifier;
+                use pqtlsn_sbf_crypto::hkdf::Sha256 as _;
+                let acct = a.first().ok_or_else(bad)?;
+                let msg = acct.try_borrow()?;
+                let mut sec1 = [4u8; 65];
+                sec1[1..].copy_from_slice(input.get(..64).ok_or_else(bad)?);
+                let vk = p256::ecdsa::VerifyingKey::from_sec1_bytes(&sec1).map_err(|_| bad())?;
+                let sig = p256::ecdsa::Signature::from_slice(input.get(64..128).ok_or_else(bad)?).map_err(|_| bad())?;
+                for _ in 0..n {
+                    let digest = SolSha.hashv(&[&msg]);
+                    if op == P256 {
+                        vk.verify_prehash(&digest, &sig).map_err(|_| ProgramError::Custom(7))?;
+                    }
+                    sink ^= digest[0];
+                }
+            }
+            P256_DOUBLE | P256_ADD | P256_FIELD_MUL | P256_SCALAR_INV | P256_SCALAR_MUL => {
+                use p256::elliptic_curve::ff::PrimeField;
+                use p256::elliptic_curve::group::{Curve as _, Group};
+                use p256::elliptic_curve::point::AffineCoordinates;
+                let g = p256::ProjectivePoint::GENERATOR;
+                let mut p = g.double();
+                let mut f = p256::FieldElement::from_u128(input.len() as u128 + 3);
+                let mut s = p256::Scalar::from_u128(0x1234_5678_9abc_def0_0fed_cba9_8765_4321 ^ input.len() as u128);
+                for _ in 0..n {
+                    match op {
+                        P256_DOUBLE => p = p.double(),
+                        P256_ADD => p += g,
+                        P256_FIELD_MUL => f = f * f + f,
+                        P256_SCALAR_INV => s = s.invert().unwrap_or(s) + p256::Scalar::ONE,
+                        _ => p = g * s + p,
+                    }
+                }
+                sink ^= p.to_affine().x()[0] ^ f.to_repr()[0] ^ s.to_repr()[0];
+            }
+            MUL256_U32 => {
+                let mut x = [0x9abc_def1u32 ^ input.len() as u32; 8];
+                for _ in 0..n {
+                    let mut t = [0u64; 16];
+                    for i in 0..8 {
+                        let mut carry = 0u64;
+                        for j in 0..8 {
+                            let v = u64::from(x[i]) * u64::from(x[j]) + (t[i + j] & 0xffff_ffff) + carry;
+                            t[i + j] = v & 0xffff_ffff;
+                            carry = v >> 32;
+                        }
+                        t[i + 8] = carry;
+                    }
+                    for i in 0..8 {
+                        x[i] = (t[i] ^ t[i + 8]) as u32 | 1;
+                    }
+                }
+                sink ^= x[0] as u8;
+            }
+            MUL256_U64 => {
+                let mut x = [0x9abc_def1_2345_6789u64 ^ input.len() as u64; 4];
+                for _ in 0..n {
+                    let mut t = [0u64; 8];
+                    for i in 0..4 {
+                        let mut carry = 0u128;
+                        for j in 0..4 {
+                            let v = u128::from(x[i]) * u128::from(x[j]) + u128::from(t[i + j]) + carry;
+                            t[i + j] = v as u64;
+                            carry = v >> 64;
+                        }
+                        t[i + 4] = carry as u64;
+                    }
+                    for i in 0..4 {
+                        x[i] = t[i] ^ t[i + 4] | 1;
+                    }
+                }
+                sink ^= x[0] as u8;
             }
             _ => return Err(bad()),
         }

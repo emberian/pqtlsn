@@ -12,6 +12,9 @@ crate-type = ["cdylib", "lib"]
 [features]
 # Link the program as a library (the compute-unit probes do) without its entrypoint.
 no-entrypoint = []
+# Pin the test PKI's root (`pqtlsn_attest::TEST_ROOT_KEY`) instead of Intel's, for LiteSVM tests of
+# attested seats. Never deployed: `sol/DEPLOY.md` refuses a program holding that key.
+attest-test-root = []
 
 [dependencies]
 pinocchio = { version = "0.12", default-features = false, features = ["cpi", "account-resize"] }
@@ -19,6 +22,7 @@ pinocchio-system = { version = "0.7.1", default-features = false }
 pqtlsn-sol-wire = { path = "../../crates/pqtlsn-sol-wire" }
 pqtlsn-sbf-crypto = { path = "../../crates/pqtlsn-sbf-crypto" }
 pqtlsn-sol-extract = { path = "../../crates/pqtlsn-sol-extract" }
+pqtlsn-attest = { path = "../../crates/pqtlsn-attest", features = ["ladder"] }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("solana"))'] }

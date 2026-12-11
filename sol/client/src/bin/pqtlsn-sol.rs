@@ -8,7 +8,7 @@
 //! seat posts it itself.
 //!
 //! ```text
-//! pqtlsn-sol create-seat     --rpc URL --program ID --keypair FILE --pk PKHEX [--expiry-slots N] [--genesis HEX]
+//! pqtlsn-sol create-seat     --rpc URL --program ID --keypair FILE --pk PKHEX [--expiry-slots N | --expiry SLOT] [--genesis HEX]
 //!                            (the keypair is the seat's owner: it creates the seat and is paid its fees)
 //! pqtlsn-sol create-request  --rpc URL --program ID --keypair FILE --token ADDR --seat ADDR --name HOST --spki HEX
 //!                            --url URL (--pointer /a/b | --range OFFSET:LEN) (--template-file FILE | --self --template HEX)
@@ -69,10 +69,16 @@
 //! pqtlsn-sol consumer-ask    --rpc URL --program ID --keypair FILE --consumer PROG --nonce N --seat ADDR
 //!                            --token ADDR
 //! pqtlsn-sol consumer-use    --rpc URL --program ID --keypair FILE --consumer PROG --nonce N
+//! pqtlsn-sol consumer-init-attested --rpc URL --program ID --keypair FILE --consumer PROG --root intel|test
+//!                            --measurements HEX[,HEX..] [--min-tcb-date UNIX] [--up-to-date-only] [--max-age-s N]
+//!                            (after consumer-init --seat 11111111111111111111111111111111: any attested seat)
+//! pqtlsn-sol consumer-use-attested --rpc URL --program ID --keypair FILE --consumer PROG --nonce N --seat ADDR
 //! pqtlsn-sol consumer-close  --rpc URL --program ID --keypair FILE --consumer PROG --nonce N --token ADDR
 //!                            (its admin, once the request settled and the answer is used)
 //! pqtlsn-sol demo            --rpc URL --program ID --keypair FILE --token ADDR [--size N]
 //! pqtlsn-sol escrow ...      the two-sided escrow (`sol/escrow`): `sol/client/src/escrow.rs`
+//! pqtlsn-sol tdx-collateral fetch|post|keep, pqtlsn-sol register-attested-seat
+//!                            attested seats (Intel TDX): `sol/client/src/attest_cli.rs`
 //! ```
 //!
 //! `open` and `release` send v1 transactions (SIMD-0385, up to 4,096 B) when the cluster has the
@@ -474,7 +480,9 @@ fn create_seat(a: &Args) -> Res<()> {
     let c = Ctx::new(a)?;
     let genesis = if a.has("genesis") { a.hex32("genesis")? } else { c.rpc.genesis_hash()? };
     let (slot, _) = c.rpc.clock()?;
-    let expiry = slot + a.num("expiry-slots", 10_000_000)?;
+    // `--expiry SLOT`: an absolute slot (the seat's address is a function of it, so another cluster's
+    // copy of a seat, as the attested-seat e2e's hostile host makes, needs the very slot).
+    let expiry = if a.has("expiry") { a.num("expiry", 0)? } else { slot + a.num("expiry-slots", 10_000_000)? };
     let pk: [u8; 40] = unhex(a.get("pk")?).and_then(|v| v.try_into().ok()).ok_or("--pk: a Jorts public key is 40 bytes of hex")?;
     let me = c.payer.pubkey();
     c.send("create_seat", &[c.ix.create_seat(me, &genesis, &pk, expiry)], "confirmed")?;
@@ -575,6 +583,72 @@ fn consumer_ask(a: &Args) -> Res<()> {
     let ask = Instruction { program_id: prog, accounts, data: [vec![1u8], nonce.to_le_bytes().to_vec()].concat() };
     c.send("consumer_ask", &pqtlsn_sol_client::with_builder_token(&c.rpc, c.payer.pubkey(), &[ask])?, "confirmed")?;
     println!("request {req}");
+    Ok(())
+}
+
+/// `consumer-init-attested`, by the consumer program's upgrade authority, after a `consumer-init`
+/// with `--seat 11111111111111111111111111111111` (no seat: any may be asked): the attested policy
+/// (`sol/consumer/src/attested.rs`) at `["attested-policy"]`: the root (`--root intel|test`), the
+/// accepted measurements (`--measurements HEX[,HEX..]`, at most 4), `--min-tcb-date UNIX` (0),
+/// `--up-to-date-only`, `--max-age-s N` (registration age, 86,400).
+fn consumer_init_attested(a: &Args) -> Res<()> {
+    let c = Ctx::new(a)?;
+    let prog = a.addr("consumer")?;
+    let policy = Address::find_program_address(&[pqtlsn_sol_consumer::attested_policy::SEED], &prog).0;
+    let root = match a.get("root")? {
+        "intel" => pqtlsn_sol_wire::attest::INTEL_ROOT,
+        "test" => pqtlsn_sol_wire::attest::TEST_ROOT,
+        _ => return Err("--root intel|test".into()),
+    };
+    let ms: Vec<[u8; 32]> = a
+        .get("measurements")?
+        .split(',')
+        .map(|m| unhex(m.trim()).and_then(|v| v.try_into().ok()).ok_or("--measurements: 32-byte hex values, comma-separated"))
+        .collect::<Result<_, _>>()?;
+    let mut d = vec![4u8];
+    d.extend(root);
+    d.extend((a.num("min-tcb-date", 0)? as i64).to_le_bytes());
+    d.push(u8::from(a.has("up-to-date-only")));
+    d.extend((a.num("max-age-s", 86_400)? as u32).to_le_bytes());
+    d.push(u8::try_from(ms.len()).map_err(|_| "--measurements: at most 4")?);
+    for m in &ms {
+        d.extend(m);
+    }
+    let accounts = vec![
+        solana_instruction::AccountMeta::new(c.payer.pubkey(), true),
+        solana_instruction::AccountMeta::new(policy, false),
+        solana_instruction::AccountMeta::new_readonly(pqtlsn_sol_client::SYSTEM, false),
+        solana_instruction::AccountMeta::new_readonly(pqtlsn_sol_client::program_data(&prog), false),
+    ];
+    c.send("consumer_init_attested", &[Instruction { program_id: prog, accounts, data: d }], "confirmed")?;
+    println!("policy {policy}");
+    Ok(())
+}
+
+/// `consumer-use-attested`, by anyone: the consumer takes request `(consumer, --nonce)`'s answer if
+/// its seat (`--seat`, the request's) is attested under the consumer's policy.
+fn consumer_use_attested(a: &Args) -> Res<()> {
+    use pqtlsn_sol_consumer::layout as L;
+    let c = Ctx::new(a)?;
+    let (prog, consumer) = consumer_account(a)?;
+    let nonce = a.num("nonce", 0)?;
+    let seat = a.addr("seat")?;
+    let policy = Address::find_program_address(&[pqtlsn_sol_consumer::attested_policy::SEED], &prog).0;
+    let accounts = vec![
+        solana_instruction::AccountMeta::new(consumer, false),
+        solana_instruction::AccountMeta::new_readonly(c.ix.pdas.request(&consumer, nonce), false),
+        solana_instruction::AccountMeta::new_readonly(policy, false),
+        solana_instruction::AccountMeta::new_readonly(seat, false),
+        solana_instruction::AccountMeta::new_readonly(pqtlsn_sol_client::attest::attestation_address(&c.ix.pdas.program, &seat), false),
+    ];
+    c.send(
+        "consumer_use_attested",
+        &[Instruction { program_id: prog, accounts, data: [vec![5u8], nonce.to_le_bytes().to_vec()].concat() }],
+        "confirmed",
+    )?;
+    let (_, d) = c.rpc.account(&consumer)?.ok_or("no consumer account")?;
+    let u = |at: usize| u64::from_le_bytes(d[at..at + 8].try_into().unwrap());
+    println!("consumer price {} micro, date {}, slot {}", u(L::PRICE_MICRO), u(L::PRICE_DATE), u(L::PRICE_SLOT));
     Ok(())
 }
 
@@ -956,6 +1030,17 @@ fn main() {
         }
         return;
     }
+    if let Some(r) = match v.get(1).map(String::as_str) {
+        Some("tdx-collateral") => Some(pqtlsn_sol_client::attest_cli::tdx_collateral(&v[2..])),
+        Some("register-attested-seat") => Some(pqtlsn_sol_client::attest_cli::register_attested_seat(&v[2..])),
+        _ => None,
+    } {
+        if let Err(e) = r {
+            eprintln!("error: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if v.get(1).map(String::as_str) == Some("escrow") {
         if let Err(e) = pqtlsn_sol_client::escrow::cli(&v[2..]) {
             eprintln!("error: {e}");
@@ -991,6 +1076,8 @@ fn main() {
         Some("consumer-init") => consumer_init(&a),
         Some("consumer-ask") => consumer_ask(&a),
         Some("consumer-use") => consumer_use(&a),
+        Some("consumer-init-attested") => consumer_init_attested(&a),
+        Some("consumer-use-attested") => consumer_use_attested(&a),
         _ => Err("usage: see the module documentation of src/bin/pqtlsn-sol.rs".into()),
     };
     if let Err(e) = r {

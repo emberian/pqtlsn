@@ -3,10 +3,14 @@
 //! (records sealed with real ChaCha20-Poly1305 under a known secret, a real statement, real Jorts
 //! Everyday80 seat signatures) to drive the program without a live server.
 
+pub mod attest;
+pub mod attest_cli;
+pub mod attest_doc;
 pub mod canned;
 pub mod escrow;
 pub mod feeds;
 pub mod lockfile;
+pub mod pcs;
 pub mod rpc;
 pub mod token;
 
