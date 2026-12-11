@@ -666,7 +666,10 @@ fn check_statement(id: &Address, req: &AccountView, r: &[u8], seat: &[u8], s: &S
     // shape, disclosure, engine and queries is one that is implemented.
     let (shape, disclosure, n_queries) = (r[rq::REQUEST_SHAPE], r[rq::DISCLOSURE], r[rq::N_QUERIES]);
     let fact_subject = r[rq::FACT_POLICY] & pqtlsn_sol_wire::fact::SUBJECT_FLAG != 0;
-    if !rq::shape_allows(shape, s.split) || !rq::policy_allows(shape, disclosure, s.engine, n_queries, fact_subject) {
+    if !rq::shape_allows(shape, s.split)
+        || !rq::policy_allows(shape, disclosure, s.engine, n_queries, fact_subject)
+        || !rq::check_allows_split(rq::check(&r).unwrap_or(0), s.split)
+    {
         return Err(e(err::POLICY));
     }
     let t = i64::try_from(s.time_unix).map_err(|_| bad())?;

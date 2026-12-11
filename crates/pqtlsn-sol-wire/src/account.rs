@@ -587,6 +587,17 @@ pub mod request {
         }
     }
 
+    /// Whether a session with statement `split` can serve a request under `check`: under
+    /// [`CHECK_TAGS`] not one that asks the server to update its keys
+    /// (`crate::statement::SPLIT_PROVED_TAIL_ASK`, `SPLIT_PROVER_TAIL_ASK`). The check reads every
+    /// record under the first application secret, as `Open` does under it; a server that honours
+    /// the request answers under the next, so no record would pass and an honest prover could never
+    /// commit. Refused at `Commit` and by the seat and the prover before any work.
+    #[must_use]
+    pub const fn check_allows_split(check: u8, split: u8) -> bool {
+        check & CHECK_TAGS == 0 || (split != crate::statement::SPLIT_PROVED_TAIL_ASK && split != crate::statement::SPLIT_PROVER_TAIL_ASK)
+    }
+
     /// The bond a pool prover posts at `Claim` of a request under [`CHECK_TAGS`]: what a
     /// [`FAULTED`] outcome costs the requester, the seat fee and its builders' share (both paid out
     /// for the seat's honest release). 0 for a request that takes none ([`MODE_SELF`], or no

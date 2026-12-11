@@ -3597,6 +3597,36 @@ fn a_check_is_a_known_policy_and_a_self_proving_requester_faults_against_itself(
         w.settle(req).unwrap();
     });
     assert_eq!(paid, [0, 0, SEAT_FEE, BUILDER_ON_SEAT], "as NO_ANSWER: the seat paid for its release");
+
+    // System-read F5: a split asking the server to update its keys is refused under the check
+    // (the server would answer under the next secret, which the check never reads); the same
+    // tail without the ask commits.
+    use pqtlsn_sol_wire::statement::{SPLIT_PROVER_TAIL, SPLIT_PROVER_TAIL_ASK};
+    for (nonce, split, ok) in [(604u64, SPLIT_PROVER_TAIL_ASK, false), (605, SPLIT_PROVER_TAIL, true)] {
+        let terms = pqtlsn_sol_wire::ix::CreateRequest {
+            prover_fee: 0,
+            claim_window: 0,
+            mode: rq::MODE_SELF,
+            shape: rq::SHAPE_PROVER_TAIL,
+            check: rq::CHECK_TAGS,
+            template_bytes: &[],
+            ..w.pool_terms(nonce, &q, &[], DEADLINE_IN, 0)
+        };
+        let req = w.create(&terms).unwrap();
+        let sats = [nonce as u8; 32];
+        let records = canned::records(&canned::Spec { close_notify: true, ..canned::Spec::new(&http("{\"data\":{\"price\":6}}")) }, &sats);
+        let mut ctx = w.context(req);
+        ctx.submitter = r.pubkey().to_bytes();
+        let mut s = canned::session(&ctx, sats, [nonce as u8; 32], records);
+        s.statement.split = split;
+        let got = w.commit_by(req, &s, &r);
+        if ok {
+            got.unwrap();
+        } else {
+            let e = got.unwrap_err();
+            assert!(e.contains("Custom(26)"), "split {split}: {e}");
+        }
+    }
 }
 
 /// Settlement conserves the escrow and the bond for any amounts: over random fees and outcomes

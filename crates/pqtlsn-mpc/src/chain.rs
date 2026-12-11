@@ -196,7 +196,7 @@ impl Registration {
     /// prover a request it would commit unchecked.
     #[must_use]
     pub fn allows(&self, cfg: &crate::session::Config) -> bool {
-        self.allows_shape(cfg) && self.covers_check(cfg)
+        self.allows_shape(cfg) && self.covers_check(cfg) && self.check_reads_split(cfg)
     }
 
     /// The request's shape and policy allow the session's request split and engine.
@@ -213,6 +213,14 @@ impl Registration {
         cfg.response_check as u8 & self.check == self.check
     }
 
+    /// The request's response check can read the session's response: under it, the request split
+    /// does not ask the server to update its keys ([`request::check_allows_split`]; the program
+    /// refuses it at `Commit`).
+    #[must_use]
+    pub fn check_reads_split(&self, cfg: &crate::session::Config) -> bool {
+        request::check_allows_split(self.check, cfg.request_split.id())
+    }
+
     /// Why [`Self::allows`] refuses `cfg`, if it does.
     #[must_use]
     pub fn refusal(&self, cfg: &crate::session::Config) -> Option<&'static str> {
@@ -220,6 +228,8 @@ impl Registration {
             Some("the request account's shape does not allow this request split or engine")
         } else if !self.covers_check(cfg) {
             Some("the request account demands a response check this session does not run")
+        } else if !self.check_reads_split(cfg) {
+            Some("the request account's response check cannot read a response after a server KeyUpdate this session asks for")
         } else {
             None
         }
@@ -1134,6 +1144,18 @@ mod tests {
             reg(both).refusal(&Config { response_check: ResponseCheck::Tags, ..cfg }),
             Some("the request account demands a response check this session does not run")
         );
+        // System-read F5: a split asking the server to update its keys can never pass the check
+        // (the server answers under the next secret, the check reads under the first).
+        let mut tail = reg(request::CHECK_TAGS);
+        tail.shape = request::SHAPE_PROVER_TAIL;
+        for (ask_server, ok) in [(false, true), (true, false)] {
+            let c = Config { response_check: ResponseCheck::Tags, request_split: crate::keyupdate::RequestSplit::ProverTail { ask_server }, ..cfg };
+            assert!(tail.allows_shape(&c) && tail.covers_check(&c), "ask_server {ask_server}");
+            assert_eq!(tail.allows(&c), ok, "ask_server {ask_server}");
+            let mut unchecked = tail;
+            unchecked.check = 0;
+            assert!(unchecked.allows(&Config { response_check: ResponseCheck::Off, ..c }), "without the check, ask_server {ask_server}");
+        }
         let mut faulted = reg(both);
         faulted.state = request::FAULTED;
         assert!(faulted.released(), "a FAULTED request was released: the seat's work is done");
