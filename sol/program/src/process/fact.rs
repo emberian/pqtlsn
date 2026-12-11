@@ -57,7 +57,8 @@ pub(super) fn post_fact(id: &Address, a: &mut [AccountView], d: &[u8]) -> Progra
 
 /// The seat releases the posted fact. Data: its Jorts signature over [`FactRelease::digest`] with
 /// the request's statement digest, response commitment, record count and posted fact digest as
-/// stored now. Taken once, until the release window ends; it concludes the request.
+/// stored now. Taken once, until the release window ends; it concludes the request. Refused for
+/// an attested seat whose registration has lapsed, as a `Release` is ([`attestation_counts`]).
 pub(super) fn fact_release(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     let [payer, req, seat] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
     signer(payer)?;
@@ -66,7 +67,7 @@ pub(super) fn fact_release(id: &Address, a: &mut [AccountView], d: &[u8]) -> Pro
     if d.len() != jorts::SIG_LEN {
         return Err(BAD);
     }
-    let (slot, _) = chain::clock()?;
+    let (slot, unix) = chain::clock()?;
     let msg = {
         let r = req.try_borrow()?;
         if r[rq::DISCLOSURE] != rq::DISCLOSE_FACT || r[rq::STATE] != rq::COMMITTED {
@@ -93,6 +94,7 @@ pub(super) fn fact_release(id: &Address, a: &mut [AccountView], d: &[u8]) -> Pro
     {
         let mut s = seat.try_borrow_mut()?;
         seat_live(&s, slot)?;
+        attestation_counts(&s, unix)?;
         sign_once(&mut s, &msg, d, true)?;
     }
     let mut r = req.try_borrow_mut()?;

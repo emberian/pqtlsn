@@ -38,10 +38,11 @@ fn main() {
     put(&mut seat, st::PK_SEED, &[0x22; 20]);
     put(&mut seat, st::PK_ROOT, &[0x33; 20]);
     put(&mut seat, st::EPOCH, &3u32.to_le_bytes());
+    put(&mut seat, st::ATTESTED_UNTIL, &1_800_000_000u32.to_le_bytes());
     put(&mut seat, st::EXPIRY, &123_456_789u64.to_le_bytes());
     seat[st::LEAVES] = 0b1011;
     out.push(format!(
-        "\"seat\":{{\"data\":\"{}\",\"OWNER\":\"{}\",\"PK_SEED\":\"{}\",\"EPOCH\":3,\"EXPIRY\":\"123456789\",\"signatures\":3}}",
+        "\"seat\":{{\"data\":\"{}\",\"OWNER\":\"{}\",\"PK_SEED\":\"{}\",\"EPOCH\":3,\"ATTESTED_UNTIL\":1800000000,\"EXPIRY\":\"123456789\",\"signatures\":3}}",
         hex(&seat),
         hex(&[0x11; 32]),
         hex(&[0x22; 20])

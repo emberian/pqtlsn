@@ -79,7 +79,7 @@ ACCOUNTS = [
     ("program account (loader)", 36, "once; held for good"),
     ("seat", 369, "per seat; back to its owner at CloseSeat less a 40-byte tombstone"),
     ("seat tombstone (kept at CloseSeat)", 40, "per closed seat; never refunded"),
-    ("seat attestation record", 512, "per attested seat (PQSLATT2)"),
+    ("seat attestation record", 512, "per attested seat (PQSLATT3)"),
     ("PCK CA record", 110, "once per PCK CA (Platform or Processor)"),
     ("CRL record", 3842, "once per issuer (Intel's root CA, the PCK CA)"),
     ("TCB info record", 110 + 3285, "once per FMSPC"),

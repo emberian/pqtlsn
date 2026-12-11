@@ -1,6 +1,7 @@
 //! Attested seats (Intel TDX), an option a consumer may choose: the accounts and instructions by
-//! which the program checks a seat's TDX quote, and [`attested_seat`], a consumer's check that
-//! a request's seat holds a key that measured code made inside a TD.
+//! which the program checks a seat's TDX quote, [`attested_answer`], a consumer's check that the
+//! seat which released a request's answer holds a key that measured code made inside a TD, and
+//! [`attested_seat`], the check of a seat that is attested now, for whoever chooses one.
 //!
 //! The quote check itself is `pqtlsn-attest` (`verify::check`), run by the program and by readers
 //! off-chain alike. Here are only the byte layouts the program, its client and consumers share.
@@ -12,11 +13,13 @@
 //!   slot hash, so it was made within minutes of the registration. The program checks it against
 //!   the held collateral and writes the seat's [`attestation`] account, which counts for
 //!   `pqtlsn_attest::ATTESTATION_PERIOD_S` (two days): the seat registers a fresh quote before
-//!   then, or stops being attested.
-//! * A consumer reads the request's answer (`account::answer`, which names the seat), the seat
-//!   account and the attestation account, and calls [`attested_seat`]. Then it decides: a
-//!   measurement it accepts, a TCB date and evaluation number at least those it requires, perhaps
-//!   `status == STATUS_UP_TO_DATE`, no advisory it refuses, perhaps one platform or one instance.
+//!   then, or releases nothing until it does (`account::seat::ATTESTED_UNTIL`).
+//! * A consumer reads the request's answer (`account::answer`, which names the seat) and that
+//!   seat's attestation account, and calls [`attested_answer`]. Then it decides: a measurement it
+//!   accepts, a TCB date and evaluation number at least those it requires, perhaps
+//!   `status == STATUS_UP_TO_DATE`, no advisory it refuses, perhaps one platform. The verdict on
+//!   an answer is fixed when its release lands: nothing the seat's owner does afterwards, and no
+//!   passing of time, changes it.
 //!
 //! What an attested seat does not give (Intel and the cloud's firmware are trusted, physical
 //! attacks break it, the attestation signatures are classical, the host controls the network and
@@ -42,19 +45,27 @@ pub const POST_TDX_TCB_INFO: u8 = 39;
 /// `[payer s w, qe w, tcb_signing_ca, root_crl, system, instructions]` `signature (64) ‖ JSON`:
 /// Intel's TD QE identity, under the same rules.
 pub const POST_TDX_QE_IDENTITY: u8 = 40;
-/// `[owner s w, seat, attestation w, pck_ca, root_crl, pck_crl, tcb_info, qe_identity,
+/// `[owner s w, seat w, attestation w, pck_ca, root_crl, pck_crl, tcb_info, qe_identity,
 /// slot_hashes, system, instructions]` [`register`] data. The seat's owner registers a TDX quote
-/// whose `REPORTDATA` binds the seat's current Jorts key, the seat's genesis, this program, the
-/// seat's link key and the hash of a slot the `SlotHashes` sysvar still holds (so the quote is at
-/// most about 3.4 minutes old). The same instruction renews a registration, with a fresh quote.
-/// The quote's three P-256 signatures are verified by the secp256r1 precompile instruction
-/// earlier in the same transaction, which must name exactly the bytes the check needs (see
-/// `pqtlsn-attest`'s `precompile`). The first account is the seat's owner, who alone creates the
-/// attestation or changes what it says, so a stranger cannot replace an honest seat's record with
-/// a worse one (any TD can quote a seat's public key). Any signer may renew it: the same
-/// instruction with fresh evidence that yields the same measurement, platform (PPID, `MROWNER`),
-/// link key and endpoint as the record holds. So a seat renews itself with a key that holds no
-/// authority, and its owner's key stays offline.
+/// whose `REPORTDATA` binds the seat's Jorts key, the seat's genesis, this program, the seat's
+/// link key and the hash of a slot the `SlotHashes` sysvar still holds (so the quote is at most
+/// about 3.4 minutes old). The quote's three P-256 signatures are verified by the secp256r1
+/// precompile instruction earlier in the same transaction, which must name exactly the bytes the
+/// check needs (see `pqtlsn-attest`'s `precompile`).
+///
+/// The first registration is the owner's (the first account), and only of a seat that never
+/// rotated and never released: it makes the seat's [`attestation`] record and sets the seat's
+/// `account::seat::ATTESTED_UNTIL`. What the record says of the TD (the key, the measurement and
+/// its version, the link key, the root, the platform, the PPID hash, `MROWNER`) is fixed then,
+/// for everyone: any TD can quote a seat's public key, and neither a stranger's quote nor the
+/// owner's own may make the record name another.
+///
+/// The same instruction renews a registration, with a fresh quote of the same TD, signed by
+/// anyone: a seat renews itself with a key that holds no authority, and its owner's key stays
+/// offline. A renewal moves the validity window and the appraisal, and the appraisal only to one
+/// no worse (a status no higher, a TCB date and an evaluation number no lower): a TD whose
+/// platform Intel now rates worse does not renew, and a new seat is registered for it. Only the
+/// owner's renewal may change the endpoint hint.
 pub const REGISTER_ATTESTED_SEAT: u8 = 41;
 /// `[poster s w, buffer w, system]` `hash (32) ‖ len (u32) ‖ offset (u32) ‖ bytes`: the poster
 /// writes `bytes` at `offset` of a buffer holding an Intel-signed document of `len` bytes whose
@@ -186,9 +197,14 @@ pub fn newest_slot_hash(slot_hashes: &[u8]) -> Option<(u64, [u8; 32])> {
 }
 
 /// A seat's attestation, PDA `[ATTEST_SEED, seat]`: what the program found when it last checked
-/// a quote of the seat, and until when that counts.
+/// a quote of the seat, and until when that counts. Made at the seat's first registration and
+/// never closed, so it is still there for the answers of a seat that expired or closed since.
+/// Which TD it names never changes (`REGISTER_ATTESTED_SEAT`).
 pub mod attestation {
-    pub const MAGIC: [u8; 8] = *b"PQSLATT2";
+    /// A record under the rules [`super::attested_answer`] rests on. A record of the layout's
+    /// earlier magic (`PQSLATT2`, the same fields) was made when a seat could be registered after
+    /// it had released or rotated, and its owner could replace what it said: nothing reads one.
+    pub const MAGIC: [u8; 8] = *b"PQSLATT3";
     pub const SEAT: usize = 8; // 32
     /// [`super::PLATFORM_TDX`].
     pub const PLATFORM: usize = 40; // u8
@@ -209,8 +225,8 @@ pub mod attestation {
     /// dynamic platform, 2 cached keys, 4 SMT on, 0x80 the certificate states them at all).
     pub const SGX_TYPE: usize = 46; // u8
     pub const PLATFORM_FLAGS: usize = 47; // u8
-    /// The Jorts key (seed ‖ root) the quote bound: the seat counts as attested only while this is
-    /// its current key.
+    /// The Jorts key (seed ‖ root) the quote bound: the seat's key, which an attested seat keeps
+    /// for good, so the key that signed every release the seat landed.
     pub const PK: usize = 48; // 40
     /// `pqtlsn_attest::binding::measurement`: firmware, machine shape, seat image and the launch
     /// settings the host chose, together.
@@ -220,7 +236,7 @@ pub mod attestation {
     pub const LINK_KEY_HASH: usize = 120; // 32
     /// SHA-256 of the root key the quote's chain ended at: [`super::INTEL_ROOT`] for a program
     /// that pins Intel's SGX Root CA, [`super::TEST_ROOT`] for a `attest-test-root` build. A
-    /// consumer names the root it accepts ([`super::attested_seat`]), so a record a test root
+    /// consumer names the root it accepts ([`super::attested_answer`]), so a record a test root
     /// verified is never read as Intel's.
     pub const ROOT: usize = 152; // 32
     /// The earliest tcbDate of the matched platform, module and QE levels (Unix seconds).
@@ -329,7 +345,8 @@ pub fn register_parts(d: &[u8]) -> Option<RegisterParts<'_>> {
     })
 }
 
-/// What a consumer reads of an attested seat ([`attested_seat`]).
+/// What an attestation record says: the facts a consumer applies its policy to
+/// ([`attested_answer`], [`attested_seat`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Attested<'a> {
     pub platform: u8,
@@ -346,8 +363,8 @@ pub struct Attested<'a> {
     /// apply than are listed here.
     pub advisories: &'a [u8],
     pub advisories_incomplete: bool,
-    /// Registration: its slot and time, the time it stops counting, the slot the quote was made
-    /// after, and the oldest issue date of the collateral it was checked against.
+    /// The seat's last registration: its slot and time, the time it stops counting, the slot the
+    /// quote was made after, and the oldest issue date of the collateral it was checked against.
     pub slot: u64,
     pub unix: i64,
     pub valid_until: i64,
@@ -370,47 +387,14 @@ impl Attested<'_> {
     }
 }
 
-/// The attestation of `seat_address`, if `attestation_data` is the attestation of that seat,
-/// binds its current key, was verified under `root` ([`INTEL_ROOT`] for real TDX; [`TEST_ROOT`]
-/// only in a test of the plumbing), still counts at Unix time `now` (a registration counts for
-/// two days, [`attestation::VALID_UNTIL`]), and the seat (`seat_data`) is live at `slot` (not past
-/// its expiry, not closed). The caller has checked that both accounts are owned by the program.
-///
-/// A consumer then decides: `measurement` one it accepts, `tcb_date` and `tcb_eval` at least what
-/// it requires, `status` perhaps `0` (UpToDate) only, the advisories, the platform. A rotation of
-/// the seat's key ends its attestation until a quote binding the new key is registered.
-#[must_use]
-pub fn attested_seat<'a>(
-    seat_address: &[u8; 32],
-    seat_data: &[u8],
-    attestation_data: &'a [u8],
-    slot: u64,
-    now: i64,
-    root: &[u8; 32],
-) -> Option<Attested<'a>> {
-    use crate::account::seat as st;
+/// The facts of the attestation record `a`, if it is one ([`attestation::MAGIC`],
+/// [`attestation::LEN`]) verified under `root`.
+fn facts<'a>(a: &'a [u8], root: &[u8; 32]) -> Option<Attested<'a>> {
     use attestation as at;
-    if seat_data.get(..8)? != st::MAGIC || seat_data.len() != st::LEN || attestation_data.get(..8)? != at::MAGIC || attestation_data.len() != at::LEN
-    {
+    if a.get(..8)? != at::MAGIC || a.len() != at::LEN || a[at::ROOT..at::ROOT + 32] != *root {
         return None;
     }
-    if attestation_data[at::SEAT..at::SEAT + 32] != *seat_address || attestation_data[at::PK..at::PK + 40] != seat_data[st::PK_SEED..st::PK_SEED + 40]
-    {
-        return None;
-    }
-    if attestation_data[at::ROOT..at::ROOT + 32] != *root {
-        return None;
-    }
-    if slot > u64::from_le_bytes(seat_data[st::EXPIRY..st::EXPIRY + 8].try_into().ok()?) {
-        return None;
-    }
-    let a = attestation_data;
     let r8 = |at: usize| -> Option<[u8; 8]> { a.get(at..at + 8)?.try_into().ok() };
-    let (unix, valid_until) = (i64::from_le_bytes(r8(at::UNIX)?), i64::from_le_bytes(r8(at::VALID_UNTIL)?));
-    // Not yet registered by the caller's clock, or lapsed.
-    if now < unix || now > valid_until {
-        return None;
-    }
     let n = usize::from(a[at::N_ADVISORIES] & !at::ADVISORIES_INCOMPLETE).min(at::MAX_ADVISORIES);
     Some(Attested {
         platform: a[at::PLATFORM],
@@ -425,8 +409,8 @@ pub fn attested_seat<'a>(
         advisories: &a[at::ADVISORIES..at::ADVISORIES + 2 * n],
         advisories_incomplete: a[at::N_ADVISORIES] & at::ADVISORIES_INCOMPLETE != 0,
         slot: u64::from_le_bytes(r8(at::SLOT)?),
-        unix,
-        valid_until,
+        unix: i64::from_le_bytes(r8(at::UNIX)?),
+        valid_until: i64::from_le_bytes(r8(at::VALID_UNTIL)?),
         quote_slot: u64::from_le_bytes(r8(at::QUOTE_SLOT)?),
         collateral_issued: i64::from_le_bytes(r8(at::COLLATERAL_ISSUED)?),
         fmspc: a[at::FMSPC..at::FMSPC + 6].try_into().ok()?,
@@ -436,6 +420,83 @@ pub fn attested_seat<'a>(
         platform_flags: a[at::PLATFORM_FLAGS],
         mrowner: a[at::MROWNER..at::MROWNER + 48].try_into().ok()?,
     })
+}
+
+/// What the seat that released `request_data`'s answer is attested as, if it is: the facts of
+/// its record `attestation_data`, verified under `root` ([`INTEL_ROOT`] for real TDX;
+/// [`TEST_ROOT`] only in a test of the plumbing). For a consumer that takes an answer by what its
+/// seat runs. The caller has checked that both accounts are owned by the program and that the
+/// attestation account is at the address of `[ATTEST_SEED, seat]` for the request's seat
+/// (`account::request::SEAT`, which [`crate::account::answer`] returns).
+///
+/// It reads no seat account and no clock: nothing that happens after a release (the seat's owner
+/// expiring or closing it, its registration lapsing, its instance stopping) changes the verdict
+/// on the answer, and an answer accepted once is accepted for as long as its request is there.
+/// That is sound because of what the program keeps for every record (`REGISTER_ATTESTED_SEAT`,
+/// `RotateSeatRoot`, `Release`, `FactRelease`; `account::seat::ATTESTED_UNTIL`):
+///
+/// * a record is made only for a seat that never rotated and never released, so no release of
+///   the seat is older than its record;
+/// * from then on the seat never rotates, so every release it lands is signed by the key the
+///   record names ([`attestation::PK`]), the key the quote bound;
+/// * it lands a release only while a registration of it counts, so each release came at most
+///   `pqtlsn_attest::ATTESTATION_PERIOD_S` after a fresh quote of the TD holding that key was
+///   checked against the collateral held then, and a seat that can no longer register (a platform
+///   Intel rates worse than accepted) releases nothing more;
+/// * which TD the record names never changes (key, measurement and its version, link key, root,
+///   platform, PPID hash, `MROWNER`), for its owner either, and a renewal never makes its
+///   appraisal worse (status, TCB date, evaluation number): what is read here of a past answer's
+///   seat is what was registered, or a later and no worse appraisal of the same TD.
+///
+/// So the request need only have been released: released or concluded, which only its seat's
+/// release brings about. The caller then decides by its own policy: `measurement` one it accepts
+/// (of `measurement_version` it knows), `tcb_date` and `tcb_eval` at least what it requires,
+/// `status` perhaps `0` (UpToDate) only, the advisories, the platform. That policy is also how a
+/// consumer stops taking the answers of a platform it no longer trusts, old ones included (a
+/// measurement dropped, a floor raised): no clock does that for it.
+#[must_use]
+pub fn attested_answer<'a>(request_data: &[u8], attestation_data: &'a [u8], root: &[u8; 32]) -> Option<Attested<'a>> {
+    use crate::account::request as rq;
+    rq::layout(request_data)?;
+    if !matches!(request_data[rq::STATE], rq::RELEASED | rq::FULFILLED | rq::UNANSWERED | rq::NO_ANSWER | rq::FAULTED) {
+        return None;
+    }
+    let a = facts(attestation_data, root)?;
+    (attestation_data[attestation::SEAT..attestation::SEAT + 32] == request_data[rq::SEAT..rq::SEAT + 32]).then_some(a)
+}
+
+/// The attestation of `seat_address` as it counts NOW, for whoever chooses a seat to ask: the
+/// facts of its record `attestation_data`, if that is the record of this seat and its key,
+/// verified under `root`, still counts at Unix time `now` (a registration counts for two days,
+/// [`attestation::VALID_UNTIL`]), and the seat (`seat_data`) is live at `slot` (not past its
+/// expiry, not closed). The caller has checked that both accounts are owned by the program.
+///
+/// A seat that passes can land a release now; whether an answer it gave is attested is
+/// [`attested_answer`]'s question, which no later state of the seat changes.
+#[must_use]
+pub fn attested_seat<'a>(
+    seat_address: &[u8; 32],
+    seat_data: &[u8],
+    attestation_data: &'a [u8],
+    slot: u64,
+    now: i64,
+    root: &[u8; 32],
+) -> Option<Attested<'a>> {
+    use crate::account::seat as st;
+    use attestation as at;
+    if seat_data.get(..8)? != st::MAGIC || seat_data.len() != st::LEN {
+        return None;
+    }
+    let a = facts(attestation_data, root)?;
+    if attestation_data[at::SEAT..at::SEAT + 32] != *seat_address || attestation_data[at::PK..at::PK + 40] != seat_data[st::PK_SEED..st::PK_SEED + 40]
+    {
+        return None;
+    }
+    if slot > u64::from_le_bytes(seat_data[st::EXPIRY..st::EXPIRY + 8].try_into().ok()?) {
+        return None;
+    }
+    // Not yet registered by the caller's clock, or lapsed.
+    (a.unix <= now && now <= a.valid_until).then_some(a)
 }
 
 #[cfg(test)]
@@ -475,6 +536,48 @@ mod tests {
         assert!(attested_seat(&seat_addr, &s, &a, 1, 1_500, &TEST_ROOT).is_some());
         s[st::PK_ROOT] ^= 1;
         assert!(attested_seat(&seat_addr, &s, &a, 1, 1_500, &TEST_ROOT).is_none(), "rotated");
+    }
+
+    /// An answer is attested by its seat's record alone, with no seat account and no clock: only
+    /// a request its seat released, only that seat's record, only under the root named, and never
+    /// a record of the earlier magic.
+    #[test]
+    fn an_answer_is_attested_by_its_seats_record_alone() {
+        use crate::account::request as rq;
+        let seat = [7u8; 32];
+        let mut r = [0u8; rq::HEAD_LEN];
+        r[..8].copy_from_slice(&rq::MAGIC);
+        r[rq::SEAT..rq::SEAT + 32].copy_from_slice(&seat);
+        let mut a = [0u8; attestation::LEN];
+        a[..8].copy_from_slice(&attestation::MAGIC);
+        a[attestation::SEAT..attestation::SEAT + 32].copy_from_slice(&seat);
+        a[attestation::MEASUREMENT] = 0xab;
+        a[attestation::ROOT..attestation::ROOT + 32].copy_from_slice(&INTEL_ROOT);
+        // A registration that lapsed long ago by any clock.
+        a[attestation::VALID_UNTIL..attestation::VALID_UNTIL + 8].copy_from_slice(&2_000i64.to_le_bytes());
+        for (state, released) in [
+            (rq::OPEN, false),
+            (rq::CLAIMED, false),
+            (rq::COMMITTED, false),
+            (rq::RELEASED, true),
+            (rq::FULFILLED, true),
+            (rq::UNANSWERED, true),
+            (rq::NO_ANSWER, true),
+            (rq::EXPIRED, false),
+            (rq::FAULTED, true),
+        ] {
+            r[rq::STATE] = state;
+            assert_eq!(attested_answer(&r, &a, &INTEL_ROOT).map(|f| f.measurement[0]), released.then_some(0xab), "state {state}");
+        }
+        r[rq::STATE] = rq::FULFILLED;
+        assert!(attested_answer(&r, &a, &TEST_ROOT).is_none(), "another root");
+        assert!(attested_answer(&r[..rq::HEAD_LEN - 1], &a, &INTEL_ROOT).is_none(), "not a request");
+        let mut other = a;
+        other[attestation::SEAT] ^= 1;
+        assert!(attested_answer(&r, &other, &INTEL_ROOT).is_none(), "another seat's record");
+        let mut earlier = a;
+        earlier[..8].copy_from_slice(b"PQSLATT2");
+        assert!(attested_answer(&r, &earlier, &INTEL_ROOT).is_none(), "a record made under the earlier rules");
     }
 
     /// The layout's fields do not overlap and end at its length.

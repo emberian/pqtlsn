@@ -80,8 +80,8 @@
 //!                            --token ADDR
 //! pqtlsn-sol consumer-use    --rpc URL --program ID --keypair FILE --consumer PROG --nonce N
 //! pqtlsn-sol consumer-init-attested --rpc URL --program ID --keypair FILE --consumer PROG --root intel|test
-//!                            --measurements HEX[,HEX..] [--min-tcb-date UNIX] [--up-to-date-only] [--max-age-s N]
-//!                            [--min-tcb-eval N] [--refuse-advisories N[,N..]] [--max-collateral-age-s N]
+//!                            --measurements HEX[,HEX..] [--min-tcb-date UNIX] [--up-to-date-only]
+//!                            [--min-tcb-eval N] [--refuse-advisories N[,N..]]
 //!                            [--fmspcs HEX[,HEX]] [--ppid-hashes HEX[,HEX]] [--mrowners HEX[,HEX]]
 //!                            [--classical-until UNIX]
 //!                            (after consumer-init --seat 11111111111111111111111111111111: any attested seat)
@@ -714,13 +714,14 @@ fn consumer_ask(a: &Args) -> Res<()> {
 ///   Intel's);
 /// * `--refuse-advisories N[,N..]` (at most 8; `1312` for `INTEL-SA-01312`): a seat whose TCB
 ///   levels list one is refused, and so is one whose advisory list is incomplete;
-/// * `--max-age-s N` (registration age, 86,400) and `--max-collateral-age-s N` (the age of
-///   Intel's verdict, 777,600: the 7 days the program allows at registration and the 2 a
-///   registration counts);
 /// * where a seat runs, at most 2 each: `--fmspcs HEX6[,..]`, `--ppid-hashes HEX32[,..]`,
 ///   `--mrowners HEX48[,..]`;
 /// * `--classical-until UNIX`: seats attested by ECDSA P-256 and registered after it are refused
 ///   (never, if absent).
+///
+/// The policy has no age: an answer is taken by what its seat was when it released, whatever the
+/// clock says since. An answer of a platform no longer trusted is refused by this policy (a
+/// measurement dropped, `--min-tcb-date` or `--min-tcb-eval` raised), old answers included.
 ///
 /// `consumer-set-attested`, by the same authority, with the same flags: the whole policy replaced
 /// in one transaction (every flag given again; what is left out takes its default). A firmware roll:
@@ -753,6 +754,10 @@ fn consumer_init_attested(a: &Args, set: bool) -> Res<()> {
     let ppids: Vec<[u8; 32]> = hexes(a, "ppid-hashes")?;
     let mrowners: Vec<[u8; 48]> = hexes(a, "mrowners")?;
     let u32_of = |k: &str, default: u64| u32::try_from(a.num(k, default)?).map_err(|_| format!("--{k}: at most {}", u32::MAX));
+    // The two ages an earlier build took: refused by name, not ignored.
+    if let Some(k) = ["max-age-s", "max-collateral-age-s"].into_iter().find(|k| a.has(k)) {
+        return Err(format!("--{k}: the attested policy has no age (an answer is judged by what its seat was when it released)"));
+    }
     let want = AttestWant {
         root,
         measurements: &ms,
@@ -760,12 +765,10 @@ fn consumer_init_attested(a: &Args, set: bool) -> Res<()> {
         up_to_date_only: a.has("up-to-date-only"),
         min_tcb_eval: u32_of("min-tcb-eval", 0)?,
         refused_advisories: &advisories,
-        max_collateral_age_s: u32_of("max-collateral-age-s", 9 * 86_400)?,
         fmspcs: &fmspcs,
         ppid_hashes: &ppids,
         mrowners: &mrowners,
         classical_until: if a.has("classical-until") { a.num("classical-until", 0)? as i64 } else { i64::MAX },
-        max_age_s: u32_of("max-age-s", 86_400)?,
     };
     let mut body = [0u8; P::INIT_MAX];
     let n = P::init_data(&want, &mut body).ok_or(format!(
@@ -791,7 +794,9 @@ fn consumer_init_attested(a: &Args, set: bool) -> Res<()> {
 }
 
 /// `consumer-use-attested`, by anyone: the consumer takes request `(consumer, --nonce)`'s answer if
-/// its seat (`--seat`, the request's) is attested under the consumer's policy.
+/// the seat that released it (`--seat`, the request's) is attested under the consumer's policy.
+/// The consumer reads that seat's attestation account, not the seat: the answer of a seat that
+/// has expired or closed since is taken all the same.
 fn consumer_use_attested(a: &Args) -> Res<()> {
     use pqtlsn_sol_consumer::layout as L;
     let c = Ctx::new(a)?;
@@ -803,7 +808,6 @@ fn consumer_use_attested(a: &Args) -> Res<()> {
         solana_instruction::AccountMeta::new(consumer, false),
         solana_instruction::AccountMeta::new_readonly(c.ix.pdas.request(&consumer, nonce), false),
         solana_instruction::AccountMeta::new_readonly(policy, false),
-        solana_instruction::AccountMeta::new_readonly(seat, false),
         solana_instruction::AccountMeta::new_readonly(pqtlsn_sol_client::attest::attestation_address(&c.ix.pdas.program, &seat), false),
     ];
     c.send(

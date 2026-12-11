@@ -174,7 +174,7 @@ def run(E, a):
 
                 def set_policy(tag, ms):
                     E.sol(f"consumer-set-attested-{tag}", "consumer-set-attested", "--keypair", E.kp("payer"), "--consumer", R["consumer"],
-                          "--root", "test", "--max-age-s", "3600", "--measurements", ",".join(ms))
+                          "--root", "test", "--measurements", ",".join(ms))
 
                 rc2, use, code = use_other("use-other", n_other)
                 # The host answers in another seat's place: a request names the first seat, and what
@@ -190,7 +190,7 @@ def run(E, a):
                 # from the same seat is refused. The policy ends as it began.
                 # Anyone else's SetAttested is refused (the prover's key is not the upgrade authority).
                 rc_bad, _ = E.sh("consumer-set-attested-not-authority", [E.bins()["sol"], "consumer-set-attested", "--rpc", R["rpc"], "--program", R["program"],
-                                 "--keypair", E.kp("prover"), "--consumer", R["consumer"], "--root", "test", "--max-age-s", "3600",
+                                 "--keypair", E.kp("prover"), "--consumer", R["consumer"], "--root", "test",
                                  "--measurements", R["measurement_other_shape"]], check=False)
                 set_policy("roll-add", [R["measurement"], R["measurement_other_shape"]])
                 rc_add, use_add, _ = use_other("use-other-after-add", n_other)
@@ -244,9 +244,10 @@ def run(E, a):
             E.case("lastleaf", lastleaf)
 
         # --- Retiring a seat, as the guide's procedure has it: stop the instance (its keys go with its
-        # memory), ExpireSeat and CloseSeat by the owner. An answer it gave before, never taken, is
-        # then refused by the consumer (NotAttested); the seat account is a 40-byte tombstone; the
-        # attestation account stays (it has no close instruction). Needs `main` (the consumer).
+        # memory), ExpireSeat and CloseSeat by the owner. The seat account is a 40-byte tombstone; the
+        # attestation account stays (it has no close instruction); and an answer the seat gave
+        # before, never taken, is still taken by the consumer afterwards: it is attested by its
+        # release, whatever became of the seat. Needs `main` (the consumer).
         if on("retire"):
             def retire():
                 port = E.SEAT_PORT + 6
@@ -260,17 +261,15 @@ def run(E, a):
                 n = nonce[0]
                 vm.stop()
                 E.sol("expire-retire", "expire-seat", "--keypair", E.kp("owner"), "--seat", seat)
-                rc_use, use = E.sh("use-retired", [E.bins()["sol"], "consumer-use-attested", "--rpc", R["rpc"], "--program", R["program"],
-                                                   "--keypair", E.kp("payer"), "--consumer", R["consumer"], "--nonce", str(n), "--seat", seat], check=False)
-                code = re.search(r"custom program error: (0x[0-9a-f]+)", use)
-                code = int(code.group(1), 16) if code else None
                 E.sol("close-retire", "close-seat", "--keypair", E.kp("owner"), "--seat", seat)
                 tomb = E.account(seat)
                 att = E.check_attestation(seat, keys)
+                rc_use, use = E.sh("use-retired", [E.bins()["sol"], "consumer-use-attested", "--rpc", R["rpc"], "--program", R["program"],
+                                                   "--keypair", E.kp("payer"), "--consumer", R["consumer"], "--nonce", str(n), "--seat", seat], check=False)
                 return {"seat": seat, "request": req, "prover_exit": rc, "state": E.STATES.get(st, st),
-                        "consumer_after_expiry": f"Custom({code})" if code is not None else use[-300:],
+                        "consumer_after_retirement": use.strip().splitlines()[-1] if rc_use == 0 else use[-300:],
                         "seat_account_bytes": None if tomb is None else len(tomb), "attestation_kept": att is not None,
-                        "ok": rc == 0 and st in (3, 4) and rc_use != 0 and code == 11 and tomb is not None and len(tomb) == 40 and att is not None}
+                        "ok": rc == 0 and st in (3, 4) and tomb is not None and len(tomb) == 40 and att is not None and rc_use == 0}
 
             E.case("retire", retire)
 

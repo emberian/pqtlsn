@@ -608,7 +608,8 @@ async function viewSeat(out, addr, show, alive, before = null) {
         ["expiry", expiryWords(s.EXPIRY)], ["signatures made", `${popcount(s.LEAVES)} of ${L.L.limits["jorts::LEAVES"]} one-time leaves`], ["genesis", plainKey(s.GENESIS)],
         ["link key", s.LINK_KEY ? [h("span", { class: "hash" }, hex(s.LINK_KEY)), h("span", { class: "dim" }, " (Keccak-256 of its ML-DSA-87 key: a prover talks to this seat only if the key in its hello hashes to this)")]
           : h("span", { class: "warn" }, `none: a seat of the layout before the link key (${k.magic}); the program still closes and pays it, but serves no new request with it`)],
-        ["attestation", h("span", { class: "dim" }, "none in this layout")],
+        ["attested", k.retired || !s.ATTESTED_UNTIL ? h("span", { class: "dim" }, "never: no attestation was registered for this seat")
+          : [`its registration counts until ${when(s.ATTESTED_UNTIL)}`, h("span", { class: "dim" }, " (an attested seat keeps its key for good and releases only until then, or after a fresh registration; its record is the account [\"attest\", seat])")]],
       ]));
     } else if (k.kind === "seat_closed") {
       const s = L.seatClosed(acct.data);

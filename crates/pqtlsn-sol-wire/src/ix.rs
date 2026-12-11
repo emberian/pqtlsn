@@ -29,6 +29,8 @@ pub const CREATE_SEAT: u8 = 31;
 /// sig (868)`; anyone posts it, the signature is by the seat's current (unexpired) key, with a leaf
 /// that signed no release, over [`Rotation::digest`]. `payer` pays the rent of the new key's record
 /// (`key`, [`crate::account::KEY_SEED`]): a key with a record, the seat's own included, is refused.
+/// So is an attested seat ([`crate::account::seat::ATTESTED_UNTIL`] not zero): its key is the one
+/// its attestation names, for good.
 pub const ROTATE_SEAT_ROOT: u8 = 32;
 /// `[payer s w, requester s, request w, escrow w, seat, requester_token w, mint,
 /// token_program, system, builder_token]` with [`CreateRequest`] data: the fields in order, the server name, template
@@ -69,7 +71,10 @@ pub const COMMIT: u8 = 8;
 /// (`SATS_0 xor pad`), signed over [`crate::release::SeatRelease::digest`] of the stored
 /// commitment, once, until [`crate::account::request::release_end`]; the payer is anyone, the
 /// signature is the seat's. Taken only if the masked secret xor the posted pad is the secret the
-/// statement commits to: the request is then released.
+/// statement commits to: the request is then released. An attested seat
+/// ([`crate::account::seat::ATTESTED_UNTIL`] not zero) releases only until that time: after it,
+/// until the seat registers a fresh quote, its release is refused, and a request that waits for
+/// it expires with the seat silent and unpaid.
 pub const RELEASE: u8 = 33;
 // Tag 11 (the Merkle-proved stream) is retired: the response is opened from the sealed buffer.
 /// `[request w, escrow w, seat, prover_token w, requester_token w, seat_owner_token w, mint,

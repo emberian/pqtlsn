@@ -22,6 +22,7 @@ test("a seat decodes by its magic and the generated offsets", () => {
   assert.equal(hex(s.OWNER), F.seat.OWNER);
   assert.equal(hex(s.PK_SEED), F.seat.PK_SEED);
   assert.equal(s.EPOCH, F.seat.EPOCH);
+  assert.equal(s.ATTESTED_UNTIL, F.seat.ATTESTED_UNTIL, "until when an attested seat's registration counts (0: never attested)");
   assert.equal(String(s.EXPIRY), F.seat.EXPIRY);
   assert.equal(s.LINK_KEY.length, 32, "the current layout carries the link key's hash");
 });

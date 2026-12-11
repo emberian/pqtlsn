@@ -53,7 +53,8 @@ pub const KIND_FACT: u8 = 0x10;
 /// output.
 pub const POST_FACT: u8 = 28;
 /// `[payer s, request w, seat w]` `sig (868)`: the seat's `FactRelease`, its Everyday80 signature
-/// over [`FactRelease::digest`].
+/// over [`FactRelease::digest`]. Refused, as a `Release` is, for an attested seat whose
+/// registration has lapsed (`crate::account::seat::ATTESTED_UNTIL`).
 pub const FACT_RELEASE: u8 = 36;
 
 /// Domains.

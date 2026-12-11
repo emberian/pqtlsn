@@ -24,7 +24,7 @@ The seat and the request are PDAs of the program and open with an 8-byte magic w
 
 ### Seat
 
-`pqtlsn_sol_wire::account::seat`: who created it and is paid its fees, its Jorts Everyday80 key, which leaves of that key signed on-chain, and the Keccak-256 of its ML-DSA-87 link key (the one key a prover of a request naming the seat runs its session with; fixed at `CreateSeat`), and the Jorts key and expiry it was created with (`FIRST_*`): with the owner, genesis and link key, everything its address was derived from, so the account opens its own address after any rotation (`seat::opening`). A seat of the layout before the link key (`PQSLSEA1`, 289 bytes) is retired: only its owner's `CloseSeat` and a settlement's read of its owner take it.
+`pqtlsn_sol_wire::account::seat`: who created it and is paid its fees, its Jorts Everyday80 key, which leaves of that key signed on-chain, and the Keccak-256 of its ML-DSA-87 link key (the one key a prover of a request naming the seat runs its session with; fixed at `CreateSeat`), and the Jorts key and expiry it was created with (`FIRST_*`): with the owner, genesis and link key, everything its address was derived from, so the account opens its own address after any rotation (`seat::opening`). `ATTESTED_UNTIL` is zero for a seat that was never attested; otherwise the time until which its last registered attestation counts: such a seat never rotates and releases only until then (`pqtlsn_sol_wire::attest::attested_answer`). A seat of the layout before the link key (`PQSLSEA1`, 289 bytes) is retired: only its owner's `CloseSeat` and a settlement's read of its owner take it.
 
 | offset | bytes | field | type |
 |---:|---:|---|---|
@@ -35,7 +35,7 @@ The seat and the request are PDAs of the program and open with an 8-byte magic w
 | 104 | 20 | `PK_SEED` | 20 |
 | 124 | 20 | `PK_ROOT` | 20 |
 | 144 | 4 | `EPOCH` | u32 |
-| 148 | 4 | `retired (zero)` | u32 |
+| 148 | 4 | `ATTESTED_UNTIL` | u32 (Unix seconds; 0: never attested) |
 | 152 | 8 | `EXPIRY` | u64 (slot) |
 | 160 | 128 | `LEAVES` | bitmap |
 | 288 | 1 | `BUMP` | u8 |

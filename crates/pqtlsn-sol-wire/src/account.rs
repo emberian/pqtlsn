@@ -57,7 +57,8 @@ fn u64_at(b: &[u8], at: usize) -> Option<u64> {
 /// [`seat::FIRST_EXPIRY`] beside the rest), so it opens its own address from its own bytes after
 /// any rotation or early expiry ([`seat::opening`]): a prover checks the link key it is given
 /// against the address it was given, not against whoever served the bytes. Later keys come only from the seat itself (`RotateSeatRoot`, signed by its current key),
-/// and each key, the first included, only once in the program's life ([`key`]).
+/// and each key, the first included, only once in the program's life ([`key`]). An attested seat
+/// ([`seat::ATTESTED_UNTIL`]) keeps its first key for good.
 ///
 /// The link key ([`seat::LINK_KEY`]) is how a prover knows the party at the other end of its link
 /// is this seat: the seat's Jorts key signs only releases (a leaf each), so it cannot vouch for a
@@ -102,8 +103,18 @@ pub mod seat {
     /// Bumped by every root rotation; part of the rotation message.
     pub const EPOCH: usize = 144; // u32
 
-    // 148..152 retired (a count of the unsettled requests naming the seat, which `CloseSeat` waited
-    // on): zero, written by nothing.
+    /// Zero for a seat that was never attested. Otherwise the Unix time (seconds) until which the
+    /// seat's last registered attestation counts (`crate::attest::attestation::VALID_UNTIL` of its
+    /// record), set by `RegisterAttestedSeat`, which takes a seat for the first time only if it
+    /// never rotated and never released ([`EPOCH`] zero, no bit of [`LEAVES`] set). From then on
+    /// the seat never rotates (`RotateSeatRoot` refuses it) and releases only until that time
+    /// (`Release` and `FactRelease` refuse it afterwards, until it registers a fresh quote). So
+    /// every release an attested seat lands is signed by the one key its record names, while a
+    /// registration of it counted: what `crate::attest::attested_answer` rests on.
+    ///
+    /// These bytes held a count of unsettled requests before any seat of this layout existed, and
+    /// nothing wrote them since: every seat created before this field reads zero.
+    pub const ATTESTED_UNTIL: usize = 148; // u32
     /// Last slot at which the seat's key may attest; set at creation and rotation, lowered by
     /// `ExpireSeat`.
     pub const EXPIRY: usize = 152; // u64

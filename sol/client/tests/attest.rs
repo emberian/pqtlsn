@@ -14,6 +14,10 @@
 //!   elsewhere. Build it without `PQTLSN_TEST_ROOT_PROGRAM` in the environment:
 //!   `SOL_PQTLSN_DREGG_MINT=<a test mint> cargo-build-sbf --manifest-path program/Cargo.toml
 //!   --sbf-out-dir <dir> --features attest-test-root`.
+//! * The tests of answers (requests, releases, the example consumer: `SOL_PQTLSN_CONSUMER_SO`,
+//!   default `target/deploy/pqtlsn_sol_consumer.so`) fund their requests in the mint that build
+//!   pins ([`test_mint`]: devnet's, as `.github/workflows/ci.yml` builds it, unless
+//!   `SOL_PQTLSN_DREGG_MINT` names the build's at run time).
 //!
 //! A quote binds the hash of a recent slot, which the program looks up in the `SlotHashes` sysvar.
 //! LiteSVM starts with one entry and only `warp_to_slot` adds more, so [`W::at`] writes the sysvar
@@ -25,13 +29,16 @@
 use litesvm::LiteSVM;
 use pqtlsn_attest::host::{CollateralV3, HostSha};
 use pqtlsn_attest::{binding, test_pki};
-use pqtlsn_sol_client::{attest, v1_transaction, Ix};
+use pqtlsn_crypto::{jorts::JortsKey, keccak::Keccak256};
+use pqtlsn_sol_client::{attest, canned, program_data, token, token_2022, v1_transaction, writes, Ix, WRITE_BYTES_V1};
+use pqtlsn_sol_wire::account::{request as rq, seat as st};
 use pqtlsn_sol_wire::attest::{self as wa, attestation as at};
 use solana_address::Address;
-use solana_instruction::Instruction;
+use solana_instruction::{AccountMeta, Instruction};
 use solana_keypair::Keypair;
 use solana_signer::Signer;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
 const REAL_QUOTE: &[u8] = include_bytes!("../../../crates/pqtlsn-attest/tests/data/tdx_quote");
 const REAL_COLLATERAL: &str = include_str!("../../../crates/pqtlsn-attest/tests/data/tdx_quote_collateral.json");
@@ -382,6 +389,8 @@ fn test_pki_seat_registers_and_a_consumer_reads_it() {
     assert_eq!((got.slot, got.unix, got.quote_slot), (SLOT, now, NEWEST_SLOT));
     assert_eq!(got.valid_until, now + pqtlsn_attest::ATTESTATION_PERIOD_S);
     assert_eq!(pqtlsn_attest::ATTESTATION_PERIOD_S, 2 * DAY);
+    // The seat account holds the same time: it releases until then.
+    assert_eq!(i64::from(w.attested_until(&seat)), got.valid_until);
 
     // Expiry: it counts from the registration for two days, and not one second more.
     let at_time = |t: i64| wa::attested_seat(&seat.to_bytes(), &s.data, &a, SLOT, t, &wa::TEST_ROOT).is_some();
@@ -545,9 +554,16 @@ fn test_pki_a_revoked_tcb_signer_ends_its_collateral() {
     // The QE identity is still the revoked signer's: no registration yet.
     assert_refused(w.send("Register (QE identity's signer revoked)", &register(&w)), "revoked");
     w.send("PostTdxQeIdentity (lower number, held signer revoked)", &qe2).unwrap_or_else(|(_, e)| panic!("{e}"));
-    // With both replaced the seat registers again, and its record carries the lower number.
-    w.send("Register (after the replacement)", &register(&w)).unwrap_or_else(|(_, e)| panic!("{e}"));
-    let a = w.attestation(&seat);
+    // With both replaced a seat registers again, and its record carries the lower number. Not the
+    // seat registered under the revoked signer's documents: its record holds their number, and a
+    // renewal never lowers it, so that seat ends with its registration and a new one is made.
+    assert_refused(w.send("Register (the earlier seat, under a lower number)", &register(&w)), "the appraisal is worse than the record's");
+    let pk2 = [0x63u8; 40];
+    let (quote3, _) = w.quote(&pk2, &link, NEWEST_SLOT, &second);
+    let seat2 = w.seat(&pk2, &link);
+    let ixs = w.register(&owner, &seat2, &quote3, &link, b"", NEWEST_SLOT);
+    w.send("Register (a new seat, after the replacement)", &ixs).unwrap_or_else(|(_, e)| panic!("{e}"));
+    let a = w.attestation(&seat2);
     assert_eq!(u32::from_le_bytes(a[at::TCB_EVAL..at::TCB_EVAL + 4].try_into().unwrap()), spec.eval - 1);
     // The exception ended with the revoked signer: the good one's documents are held to the order again.
     assert_refused(w.send("PostTdxTcbInfo (the same again)", &tcb2), "collateral");
@@ -619,10 +635,11 @@ fn test_pki_collateral_older_than_seven_days_is_refused() {
     w.print();
 }
 
-/// Renewal: anyone may send fresh evidence of the same TD for a seat that is registered; what the
-/// record says about the seat changes only by its owner's hand.
+/// Renewal: anyone may send fresh evidence of the same TD for a seat that is registered. Which TD
+/// the record names is fixed at its creation for everyone, its owner included, and a renewal does
+/// not make its appraisal worse; only the owner moves the endpoint hint.
 #[test]
-fn test_pki_anyone_renews_and_only_the_owner_changes_the_record() {
+fn test_pki_anyone_renews_and_nobody_changes_the_td_the_record_names() {
     let (mut w, spec) = test_world();
     let (pk, link) = ([0x91u8; 40], [0x92; 32]);
     let endpoint = b"seat.example:47910";
@@ -661,31 +678,58 @@ fn test_pki_anyone_renews_and_only_the_owner_changes_the_record() {
     assert!(wa::attested_seat(&seat.to_bytes(), &s, &first, SLOT, read_at, &wa::TEST_ROOT).is_none());
     assert!(wa::attested_seat(&seat.to_bytes(), &s, &renewed, SLOT, read_at, &wa::TEST_ROOT).is_some());
 
-    // The stranger's quote from another TD (another MRTD: another measurement) binding the same
-    // key: any TD can quote a seat's public key, and this must not replace the record.
+    assert_eq!(i64::from(w.attested_until(&seat)), first_time + DAY + pqtlsn_attest::ATTESTATION_PERIOD_S, "the seat releases until then");
+
+    // A quote from another TD (another MRTD: another measurement) binding the same key: any TD
+    // can quote a seat's public key. Nobody registers it, the owner neither: after a release it
+    // would change what a consumer reads of the answers the seat already gave.
+    const ANOTHER_TD: &str = "the evidence is not of the TD the record names";
     let other_td = test_pki::Spec { mrtd: [0xbd; 48], ..spec.clone() };
     let (other, _) = w.quote(&pk, &link, NEWEST_SLOT, &other_td);
     let by_stranger = w.register(&payer, &seat, &other, &link, endpoint, NEWEST_SLOT);
-    assert_not_the_owners(w.send_as("Register (a stranger, another measurement)", &by_stranger, &stranger));
-    // Nor a quote of the same TD on another instance (MROWNER), nor another endpoint.
+    assert_refused(w.send_as("Register (a stranger, another measurement)", &by_stranger, &stranger), ANOTHER_TD);
+    let by_owner = w.register(&owner, &seat, &other, &link, endpoint, NEWEST_SLOT);
+    assert_refused(w.send("Register (the owner, another measurement)", &by_owner), ANOTHER_TD);
+    // Nor a quote of the same image on another instance (MROWNER).
     let (moved_td, _) = w.quote(&pk, &link, NEWEST_SLOT, &test_pki::Spec { mrowner: [5; 48], ..spec.clone() });
-    let ixs = w.register(&payer, &seat, &moved_td, &link, endpoint, NEWEST_SLOT);
-    assert_not_the_owners(w.send_as("Register (a stranger, another MROWNER)", &ixs, &stranger));
-    let ixs = w.register(&payer, &seat, &fresh, &link, b"elsewhere.example:1", NEWEST_SLOT);
-    assert_not_the_owners(w.send_as("Register (a stranger, another endpoint)", &ixs, &stranger));
-    assert_eq!(w.attestation(&seat), renewed, "the record is as the renewal left it");
+    let ixs = w.register(&owner, &seat, &moved_td, &link, endpoint, NEWEST_SLOT);
+    assert_refused(w.send("Register (the owner, another MROWNER)", &ixs), ANOTHER_TD);
     // A stranger's renewal is checked like any registration: a debug TD's quote is refused.
     let (dbg, _) = w.quote(&pk, &link, NEWEST_SLOT, &test_pki::Spec { td_attributes: [1, 0, 0, 0x10, 0, 0, 0, 0], ..spec.clone() });
     let ixs = w.register(&payer, &seat, &dbg, &link, endpoint, NEWEST_SLOT);
     assert_refused(w.send_as("Renew (a stranger, debug TD)", &ixs, &stranger), "debug TD");
+    // The endpoint hint is the owner's: a stranger's renewal keeps it.
+    let ixs = w.register(&payer, &seat, &fresh, &link, b"elsewhere.example:1", NEWEST_SLOT);
+    assert_not_the_owners(w.send_as("Register (a stranger, another endpoint)", &ixs, &stranger));
+    assert_eq!(w.attestation(&seat), renewed, "the record is as the renewal left it");
+    let ixs = w.register(&owner, &seat, &fresh, &link, b"elsewhere.example:1", NEWEST_SLOT);
+    w.send("Renew (the owner, another endpoint)", &ixs).unwrap_or_else(|(_, e)| panic!("{e}"));
+    let moved = w.attestation(&seat);
+    assert_eq!(&moved[at::ENDPOINT..at::ENDPOINT + 19], b"elsewhere.example:1");
+    assert_eq!(moved[..at::SLOT], renewed[..at::SLOT], "what the record says of the TD is as it was");
 
-    // The owner may register the other TD's quote: the record then says the other measurement.
-    let by_owner = w.register(&owner, &seat, &other, &link, endpoint, NEWEST_SLOT);
-    w.send("Register (the owner, another measurement)", &by_owner).unwrap_or_else(|(_, e)| panic!("{e}"));
-    let changed = w.attestation(&seat);
-    let q = pqtlsn_attest::quote::Quote::parse(&other).unwrap();
-    assert_eq!(changed[at::MEASUREMENT..at::MEASUREMENT + 32], binding::measurement(&HostSha, &q));
-    assert_ne!(changed[at::MEASUREMENT..at::MEASUREMENT + 32], renewed[at::MEASUREMENT..at::MEASUREMENT + 32]);
+    // Intel's next evaluation, posted by anyone: the same TD renews under it, and the record says so.
+    const WORSE: &str = "the appraisal is worse than the record's";
+    let next = test_pki::Spec { eval: spec.eval + 1, issued: spec.issued + DAY + 3_600, ..spec.clone() };
+    let (q, c) = w.quote(&pk, &link, NEWEST_SLOT, &next);
+    w.post_all(&q, &c, &TEST_ROOT);
+    let ixs = w.register(&payer, &seat, &q, &link, b"elsewhere.example:1", NEWEST_SLOT);
+    w.send_as("Renew (a stranger, the next evaluation)", &ixs, &stranger).unwrap_or_else(|(_, e)| panic!("{e}"));
+    let under_next = w.attestation(&seat);
+    assert_eq!(u32::from_le_bytes(under_next[at::TCB_EVAL..at::TCB_EVAL + 4].try_into().unwrap()), spec.eval + 1);
+    // A renewal never makes the appraisal worse. The same TD matched to an older TCB level (as a
+    // host could have it quoted), and the same TD once Intel rates its level worse: neither
+    // renews, for the owner either, and the record stays as it was.
+    for (what, worse) in [
+        ("an older TCB date", test_pki::Spec { level_date: "2023-11-14T00:00:00Z", issued: next.issued + 3_600, ..next.clone() }),
+        ("a worse status", test_pki::Spec { status: "SWHardeningNeeded", issued: next.issued + 7_200, ..next.clone() }),
+    ] {
+        let (q, c) = w.quote(&pk, &link, NEWEST_SLOT, &worse);
+        w.post_all(&q, &c, &TEST_ROOT);
+        let ixs = w.register(&owner, &seat, &q, &link, b"elsewhere.example:1", NEWEST_SLOT);
+        assert_refused(w.send(&format!("Renew (the owner, {what})"), &ixs), WORSE);
+        assert_eq!(w.attestation(&seat), under_next, "{what}");
+    }
     w.print();
 }
 
@@ -833,4 +877,575 @@ fn test_pki_large_tcb_info_is_buffered_and_registers() {
     let s = w.svm.get_account(&seat).unwrap();
     let a = w.attestation(&seat);
     assert!(wa::attested_seat(&seat.to_bytes(), &s.data, &a, SLOT, w.now(), &wa::TEST_ROOT).is_some());
+}
+
+// --- Answers accepted by measurement: requests, releases and the example consumer -----------------
+
+const SERVER_NAME: &[u8] = b"api.example.com";
+const SPKI: [u8; 32] = [0x5a; 32];
+const PROVER_FEE: u64 = 1_000_000;
+const SEAT_FEE: u64 = 100_000;
+/// Slots from a request's creation to its deadline.
+const DEADLINE_IN: u64 = 2_000;
+/// The first expiry of [`W::seat`]'s seats.
+const SEAT_EXPIRY: u64 = 1_000_000;
+
+/// The mint the test-root build pins: the one this process's client names if it names a test mint
+/// (`SOL_PQTLSN_DREGG_MINT`), else devnet's, which `.github/workflows/ci.yml` builds it with.
+fn test_mint() -> Address {
+    let named = pqtlsn_sol_client::dregg_mint();
+    if named == Address::from_str_const(pqtlsn_sol_wire::cluster::MAINNET.mint) {
+        Address::from_str_const(pqtlsn_sol_wire::cluster::DEVNET.mint)
+    } else {
+        named
+    }
+}
+
+/// The builders' account for [`test_mint`].
+fn test_builder_token() -> Address {
+    pqtlsn_sol_client::associated_token(&pqtlsn_sol_client::builder_owner(), &test_mint())
+}
+
+/// The request a pool prover reads from the account: a GET with no private bytes.
+fn template_bytes() -> Vec<u8> {
+    let text = b"GET /v1/price?symbol=DREGG HTTP/1.1\r\nHost: api.example.com\r\nConnection: close\r\n\r\n";
+    [&(text.len() as u32).to_be_bytes()[..], text, &0u32.to_be_bytes()].concat()
+}
+
+fn price_query() -> pqtlsn_sol_extract::Query {
+    use pqtlsn_sol_extract::{Query, Seg, TYPE_NUMBER};
+    Query::json(b"application/json", &[Seg::Key(b"data"), Seg::Key(b"price")], TYPE_NUMBER, 1 << 20, true).unwrap()
+}
+
+/// The server's answer, dated 400 s before [`test_world`]'s clock (`Spec::default().issued + DAY`).
+const ANSWER_DATE: i64 = 1_750_086_000;
+fn answer() -> Vec<u8> {
+    let body = "{\"data\":{\"symbol\":\"DREGG\",\"price\":0.0421}}";
+    format!(
+        "HTTP/1.1 200 OK\r\nDate: Mon, 16 Jun 2025 15:00:00 GMT\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .into_bytes()
+}
+
+/// The measurement of the TD `spec` describes.
+fn measurement_of(spec: &test_pki::Spec) -> [u8; 32] {
+    let (quote, _) = test_pki::make(spec);
+    binding::measurement(&HostSha, &pqtlsn_attest::quote::Quote::parse(&quote).unwrap())
+}
+
+/// The Jorts key a TD of these tests made inside.
+fn td_key() -> &'static JortsKey {
+    static K: OnceLock<JortsKey> = OnceLock::new();
+    K.get_or_init(|| JortsKey::generate([0x7d; 32], [0x40; 20]))
+}
+
+/// A Jorts key its host made outside any TD.
+fn host_key() -> &'static JortsKey {
+    static K: OnceLock<JortsKey> = OnceLock::new();
+    K.get_or_init(|| JortsKey::generate([0x05; 32], [0x41; 20]))
+}
+
+/// Another key made outside any TD.
+fn other_key() -> &'static JortsKey {
+    static K: OnceLock<JortsKey> = OnceLock::new();
+    K.get_or_init(|| JortsKey::generate([0x06; 32], [0x42; 20]))
+}
+
+/// The example consumer (`sol/consumer`), set to ask any seat and to take an answer by
+/// measurement: the world's owner is its upgrade authority and its admin.
+struct Consumer {
+    program: Address,
+    account: Address,
+    token: Address,
+    policy: Address,
+}
+
+impl W {
+    fn data(&self, a: &Address) -> Vec<u8> {
+        self.svm.get_account(a).map(|a| a.data).unwrap_or_default()
+    }
+
+    fn balance(&self, token_account: &Address) -> u64 {
+        token::amount(&self.data(token_account))
+    }
+
+    fn put(&mut self, at: Address, data: Vec<u8>) {
+        self.svm
+            .set_account(at, solana_account::Account { lamports: 10_000_000, data, owner: token_2022(), executable: false, rent_epoch: 0 })
+            .unwrap();
+    }
+
+    /// Load the example consumer, pinned to no seat and accepting `measurements` under the test
+    /// root, with a token account that funds its requests; and place the mint and the builders'
+    /// account every request needs.
+    fn consumer(&mut self, measurements: &[[u8; 32]]) -> Consumer {
+        use pqtlsn_sol_consumer::{attested_policy as P, layout as L};
+        let (mint, me) = (test_mint(), self.owner.pubkey());
+        self.put(mint, token::mint(&mint, 10_000_000_000));
+        self.put(test_builder_token(), token::associated_account(&mint, &pqtlsn_sol_client::builder_owner(), 0));
+        let program = Address::new_from_array([0xc0; 32]);
+        self.svm.add_program_from_file(program, so("SOL_PQTLSN_CONSUMER_SO", "pqtlsn_sol_consumer.so")).expect("the example consumer's SBF build");
+        let pd = program_data(&program);
+        let mut a = self.svm.get_account(&pd).unwrap();
+        a.data[12] = 1;
+        a.data[13..45].copy_from_slice(&me.to_bytes());
+        self.svm.set_account(pd, a).unwrap();
+        let account = Address::find_program_address(&[L::SEED], &program).0;
+        let policy = Address::find_program_address(&[P::SEED], &program).0;
+        // Init: an answer may be 30 days old by the server's Date; any seat (the zero address).
+        let (tpl, url) = (template_bytes(), b"https://api.example.com/v1/price?symbol=DREGG");
+        let mut d = vec![0u8];
+        d.extend(self.program.as_ref());
+        d.extend((30 * DAY as u32).to_le_bytes());
+        d.extend(me.to_bytes());
+        for v in [PROVER_FEE, SEAT_FEE, DEADLINE_IN, 300] {
+            d.extend(v.to_le_bytes());
+        }
+        d.extend([0u8; 32]);
+        d.extend(SPKI);
+        d.push(SERVER_NAME.len() as u8);
+        d.extend(SERVER_NAME);
+        d.extend((tpl.len() as u16).to_le_bytes());
+        d.extend(&tpl);
+        d.extend((url.len() as u16).to_le_bytes());
+        d.extend(url);
+        d.extend(price_query().encode());
+        let authority = |extra: &[AccountMeta], target: Address| {
+            let mut m = vec![AccountMeta::new(me, true), AccountMeta::new(target, false)];
+            m.extend_from_slice(extra);
+            m.push(AccountMeta::new_readonly(pd, false));
+            m
+        };
+        let system = AccountMeta::new_readonly(pqtlsn_sol_client::SYSTEM, false);
+        let init = Instruction { program_id: program, accounts: authority(std::slice::from_ref(&system), account), data: d };
+        self.send("consumer Init", &[init]).unwrap_or_else(|(_, e)| panic!("{e}"));
+        let token = Address::new_unique();
+        self.put(token, token::account(&mint, &account, 100 * (PROVER_FEE + SEAT_FEE)));
+        let c = Consumer { program, account, token, policy };
+        self.set_policy(&c, measurements, false).unwrap_or_else(|(_, e)| panic!("{e}"));
+        c
+    }
+
+    /// The consumer's upgrade authority pins its attested policy (`InitAttested`), or with `set`
+    /// replaces it whole (`SetAttested`): `measurements` under the test root, nothing else asked.
+    fn set_policy(&mut self, c: &Consumer, measurements: &[[u8; 32]], set: bool) -> Result<u64, (u64, String)> {
+        use pqtlsn_sol_consumer::{attested::AttestWant, attested_policy as P};
+        let want = AttestWant {
+            root: wa::TEST_ROOT,
+            measurements,
+            min_tcb_date: 0,
+            up_to_date_only: false,
+            min_tcb_eval: 0,
+            refused_advisories: &[],
+            fmspcs: &[],
+            ppid_hashes: &[],
+            mrowners: &[],
+            classical_until: i64::MAX,
+        };
+        let mut body = [0u8; P::INIT_MAX];
+        let n = P::init_data(&want, &mut body).unwrap();
+        let mut accounts = vec![AccountMeta::new(self.owner.pubkey(), true), AccountMeta::new(c.policy, false)];
+        if !set {
+            accounts.push(AccountMeta::new_readonly(pqtlsn_sol_client::SYSTEM, false));
+        }
+        accounts.push(AccountMeta::new_readonly(program_data(&c.program), false));
+        let data = [&[if set { 6u8 } else { 4 }][..], &body[..n]].concat();
+        self.send(if set { "consumer SetAttested" } else { "consumer InitAttested" }, &[Instruction { program_id: c.program, accounts, data }])
+    }
+
+    /// The consumer asks request `nonce` of `seat`: a pool request, the consumer its requester.
+    fn ask(&mut self, c: &Consumer, nonce: u64, seat: &Address) -> Address {
+        let ix = Ix::new(self.program);
+        let req = ix.pdas.request(&c.account, nonce);
+        let m = |a: Address, w: bool| if w { AccountMeta::new(a, false) } else { AccountMeta::new_readonly(a, false) };
+        let accounts = vec![
+            AccountMeta::new(self.owner.pubkey(), true),
+            m(c.account, false),
+            m(req, true),
+            m(ix.pdas.escrow(&req), true),
+            m(*seat, false),
+            m(c.token, true),
+            m(test_mint(), false),
+            m(token_2022(), false),
+            m(pqtlsn_sol_client::SYSTEM, false),
+            m(self.program, false),
+            m(test_builder_token(), false),
+        ];
+        let ask = Instruction { program_id: c.program, accounts, data: [vec![1u8], nonce.to_le_bytes().to_vec()].concat() };
+        self.send("consumer Ask", &[ask]).unwrap_or_else(|(_, e)| panic!("{e}"));
+        req
+    }
+
+    /// The session whose statement the world's owner commits for `req`: the server's [`answer`]
+    /// sealed under `sats`.
+    fn session(&self, req: Address, sats: [u8; 32]) -> canned::Session {
+        let ctx = canned::Context {
+            program_id: self.program.to_bytes(),
+            genesis: GENESIS,
+            request_account: req.to_bytes(),
+            submitter: self.owner.pubkey().to_bytes(),
+            server_id: pqtlsn_sol_wire::digest::server_id(&Keccak256, SERVER_NAME, &SPKI).unwrap(),
+            template: pqtlsn_sol_wire::digest::template_digest(&Keccak256, &template_bytes()),
+            time_unix: self.now() as u64,
+        };
+        canned::session(&ctx, sats, sats, canned::records(&canned::Spec::new(&answer()), &sats))
+    }
+
+    /// The world's owner commits `s` for `req`, uploads its records and seals the buffer: the
+    /// request is committed.
+    fn commit(&mut self, req: Address, seat: &Address, s: &canned::Session) {
+        let (ix, me) = (Ix::new(self.program), self.owner.pubkey());
+        let buf = s.buffer();
+        let rent = self.svm.minimum_balance_for_rent_exemption(rq::BUFFER_HEAD + buf.len());
+        let mut ixs = ix.create_buffer(me, req, buf.len() as u32, rent);
+        ixs.push(ix.commit(me, req, *seat, &s.statement.to_bytes(), buf.len() as u32));
+        self.send("Commit", &ixs).unwrap_or_else(|(_, e)| panic!("{e}"));
+        for (offset, bytes) in writes(&buf, WRITE_BYTES_V1) {
+            self.send("Write", &[ix.write(me, req, offset, bytes)]).unwrap_or_else(|(_, e)| panic!("{e}"));
+        }
+        self.send("Seal", &[ix.seal(me, req, &s.pad, &s.salt, &buf)]).unwrap_or_else(|(_, e)| panic!("{e}"));
+        assert_eq!(self.data(&req)[rq::STATE], rq::COMMITTED);
+    }
+
+    /// The consumer's request `nonce` of `seat`, claimed and committed by the world's owner.
+    fn committed(&mut self, c: &Consumer, nonce: u64, seat: &Address) -> (Address, canned::Session) {
+        let req = self.ask(c, nonce, seat);
+        self.send("Claim", &[Ix::new(self.program).claim(self.owner.pubkey(), req)]).unwrap_or_else(|(_, e)| panic!("{e}"));
+        let s = self.session(req, [nonce as u8 ^ 0x66; 32]);
+        self.commit(req, seat, &s);
+        (req, s)
+    }
+
+    /// The release of `s` for `req`, signed by `key` with `leaf`, posted by the world's owner.
+    fn release(&mut self, req: Address, seat: &Address, s: &canned::Session, key: &JortsKey, leaf: u32) -> Result<u64, (u64, String)> {
+        let rel = pqtlsn_sol_wire::release::SeatRelease {
+            program_id: self.program.to_bytes(),
+            request: req.to_bytes(),
+            statement_digest: s.statement.digest(&Keccak256),
+            resp_commit: s.resp_commit,
+            n_records: s.records.len() as u32,
+            masked: s.masked(),
+        };
+        let sig = key.sign(leaf, &rel.digest(&Keccak256), &[leaf as u8; 20]).unwrap();
+        self.send("Release", &[Ix::new(self.program).release(self.owner.pubkey(), req, *seat, &rel.masked, &sig)])
+    }
+
+    /// Anyone opens the released `req` to its conclusion.
+    fn open(&mut self, req: Address) {
+        let ix = Ix::new(self.program);
+        while self.data(&req)[rq::STATE] == rq::RELEASED {
+            let d = self.data(&req);
+            let buffer = Address::new_from_array(d[rq::BUFFER..rq::BUFFER + 32].try_into().unwrap());
+            let budget = pqtlsn_sol_client::open_budget(usize::from(d[rq::N_QUERIES]));
+            self.send("Open", &[ix.open(self.owner.pubkey(), req, buffer, budget)]).unwrap_or_else(|(_, e)| panic!("{e}"));
+        }
+    }
+
+    /// The consumer's `UseAttested` of its request `nonce`, whose seat is `seat`: it is given the
+    /// request and that seat's attestation account, never the seat.
+    fn use_attested(&mut self, c: &Consumer, nonce: u64, seat: &Address) -> Result<u64, (u64, String)> {
+        let m = |a: Address| AccountMeta::new_readonly(a, false);
+        let accounts = vec![
+            AccountMeta::new(c.account, false),
+            m(Ix::new(self.program).pdas.request(&c.account, nonce)),
+            m(c.policy),
+            m(attest::attestation_address(&self.program, seat)),
+        ];
+        self.send(
+            "consumer UseAttested",
+            &[Instruction { program_id: c.program, accounts, data: [vec![5u8], nonce.to_le_bytes().to_vec()].concat() }],
+        )
+    }
+
+    /// The price the consumer holds (millionths) and the server's `Date` it took it at.
+    fn price(&self, c: &Consumer) -> (u64, u64) {
+        use pqtlsn_sol_consumer::layout as L;
+        let d = self.data(&c.account);
+        let u = |at: usize| u64::from_le_bytes(d[at..at + 8].try_into().unwrap());
+        (u(L::PRICE_MICRO), u(L::PRICE_DATE))
+    }
+
+    /// `Settle` of `req`, the seat fee (if paid) and anything the prover is owed to `worker`, a
+    /// token account of the world's owner; the rest back to `requester_token`.
+    fn settle(&mut self, req: Address, seat: &Address, worker: Address, requester_token: Address) -> Result<u64, (u64, String)> {
+        let ix = for_test_mint(Ix::new(self.program).settle(req, *seat, worker, requester_token, worker));
+        self.send("Settle", &[ix])
+    }
+
+    /// A seat of the world's owner whose first key is `key`, attested: `CreateSeat` and its first
+    /// registration in one transaction, with a quote of the TD `spec` describes (its collateral
+    /// posted first, if not held).
+    fn attested_seat(&mut self, key: &JortsKey, link: &[u8; 32], spec: &test_pki::Spec) -> Address {
+        let (pk, owner) = (key.public_key(), self.owner.pubkey());
+        let (quote, collateral) = self.quote(&pk, link, NEWEST_SLOT, spec);
+        self.post_all(&quote, &collateral, &TEST_ROOT);
+        let create = attest::SeatArg::Create { genesis: GENESIS, pk, expiry: SEAT_EXPIRY };
+        let (seat, ixs) =
+            attest::register_seat(&self.program, &owner, &create, &quote, link, b"seat.example:47910", NEWEST_SLOT, &TEST_ROOT).unwrap();
+        self.send("CreateSeat+RegisterAttestedSeat", &ixs).unwrap_or_else(|(_, e)| panic!("{e}"));
+        seat
+    }
+
+    /// A fresh quote of the same TD registered for `seat` by the world's owner: a renewal.
+    fn renew(&mut self, seat: &Address, key: &JortsKey, link: &[u8; 32], spec: &test_pki::Spec) -> Result<u64, (u64, String)> {
+        let (quote, _) = self.quote(&key.public_key(), link, NEWEST_SLOT, spec);
+        let ixs = self.register(&self.owner.pubkey(), seat, &quote, link, b"seat.example:47910", NEWEST_SLOT);
+        self.send("RegisterAttestedSeat (renewal)", &ixs)
+    }
+
+    /// [`st::ATTESTED_UNTIL`] of the seat account at `seat`.
+    fn attested_until(&self, seat: &Address) -> u32 {
+        u32::from_le_bytes(self.data(seat)[st::ATTESTED_UNTIL..st::ATTESTED_UNTIL + 4].try_into().unwrap())
+    }
+
+    /// What [`wa::attested_answer`] reads of `req` and its seat's record, as a consumer under the
+    /// test root would: the record's measurement.
+    fn attested_answer(&self, req: &Address, seat: &Address) -> Option<[u8; 32]> {
+        wa::attested_answer(&self.data(req), &self.attestation(seat), &wa::TEST_ROOT).map(|a| *a.measurement)
+    }
+}
+
+/// `ix` as the client builds it, for the test-root build's mint: its mint and builders' account.
+fn for_test_mint(mut ix: Instruction) -> Instruction {
+    for m in &mut ix.accounts {
+        if m.pubkey == pqtlsn_sol_client::dregg_mint() {
+            m.pubkey = test_mint();
+        } else if m.pubkey == pqtlsn_sol_client::builder_token() {
+            m.pubkey = test_builder_token();
+        }
+    }
+    ix
+}
+
+/// `r` is the program's refusal `Custom(code)`.
+#[track_caller]
+fn assert_custom(r: Result<u64, (u64, String)>, code: u32, why: &str) {
+    let (_, logs) = r.expect_err(why);
+    assert!(logs.contains(&format!("Custom({code})")), "{why}: expected Custom({code}): {logs}");
+}
+
+/// The rotation of `seat` from `key` (at epoch 0) to `to`, signed by `key`'s `leaf`.
+fn rotation(w: &W, seat: &Address, key: &JortsKey, leaf: u32, to: &[u8; 40]) -> Instruction {
+    let r = pqtlsn_sol_wire::ix::Rotation {
+        program_id: w.program.to_bytes(),
+        seat: seat.to_bytes(),
+        epoch: 0,
+        new_pk_seed: to[..20].try_into().unwrap(),
+        new_pk_root: to[20..].try_into().unwrap(),
+        new_expiry: SEAT_EXPIRY + 5,
+    };
+    let sig = key.sign(leaf, &r.digest(&Keccak256), &[1; 20]).unwrap();
+    Ix::new(w.program).rotate_seat_root(w.owner.pubkey(), *seat, to, SEAT_EXPIRY + 5, &sig)
+}
+
+const NOT_FRESH: &str = "a seat that rotated or released is not attested afterwards";
+
+/// A seat is attested only if it never rotated and never released. The first case is the forgery
+/// the read-time check took before this rule (it passed against main at 161f293): a host boots an
+/// honest TD and never registers it, creates a seat of its own key naming the TD's link key,
+/// lands an answer of its own making under its key, rotates the seat to the TD's key and
+/// registers the TD's quote for it, which binds the key and the link key but not the seat. The
+/// record would say the honest measurement for a seat whose earlier answer no TD signed.
+#[test]
+fn test_pki_a_seat_that_released_or_rotated_is_not_attested_afterwards() {
+    let (mut w, spec) = test_world();
+    let c = w.consumer(&[measurement_of(&spec)]);
+    let owner = w.owner.pubkey();
+    // The TD's key, its link key, and a quote it printed; Intel's collateral, which anyone posts.
+    let (k1, link) = (td_key().public_key(), [0x1c; 32]);
+    let (quote, collateral) = w.quote(&k1, &link, NEWEST_SLOT, &spec);
+    w.post_all(&quote, &collateral, &TEST_ROOT);
+    // The host's seat: its own key, the TD's link key hash. An answer released under its key.
+    let seat = w.seat(&host_key().public_key(), &link);
+    let (req, s) = w.committed(&c, 1, &seat);
+    w.release(req, &seat, &s, host_key(), 3).unwrap_or_else(|(_, e)| panic!("{e}"));
+    w.open(req);
+    assert_eq!(w.data(&req)[rq::STATE], rq::FULFILLED);
+    // Released, not rotated: a quote of the seat's own key (any TD can make one) is refused.
+    let (own, _) = w.quote(&host_key().public_key(), &link, NEWEST_SLOT, &spec);
+    let ixs = w.register(&owner, &seat, &own, &link, b"", NEWEST_SLOT);
+    assert_refused(w.send("Register (a seat that released)", &ixs), NOT_FRESH);
+    // It rotates to the TD's key, signed by the host's, and registers the TD's quote: refused.
+    let rotate = rotation(&w, &seat, host_key(), 5, &k1);
+    w.send("RotateSeatRoot", &[rotate]).unwrap_or_else(|(_, e)| panic!("{e}"));
+    assert_eq!(w.data(&seat)[st::PK_SEED..st::PK_SEED + 40], k1);
+    let ixs = w.register(&owner, &seat, &quote, &link, b"", NEWEST_SLOT);
+    assert_refused(w.send("Register (the TD's quote, for a seat rotated to its key)", &ixs), NOT_FRESH);
+    assert!(w.attestation(&seat).is_empty() && w.attested_until(&seat) == 0);
+    assert_eq!(w.attested_answer(&req, &seat), None);
+    assert_custom(w.use_attested(&c, 1, &seat), 10, "the answer the host signed is not an attested one");
+    // Rotated, never released under either key: refused all the same (the key the quote binds is
+    // not the one the seat was created with).
+    let other = w.seat(&other_key().public_key(), &link);
+    let rotate = rotation(&w, &other, other_key(), 5, &[0x33; 40]);
+    w.send("RotateSeatRoot", &[rotate]).unwrap_or_else(|(_, e)| panic!("{e}"));
+    let (q, _) = w.quote(&[0x33; 40], &link, NEWEST_SLOT, &spec);
+    let ixs = w.register(&owner, &other, &q, &link, b"", NEWEST_SLOT);
+    assert_refused(w.send("Register (a seat that rotated)", &ixs), NOT_FRESH);
+    w.print();
+}
+
+/// An attested seat keeps its key: `RotateSeatRoot` refuses it, while its registration counts
+/// and after it lapsed.
+#[test]
+fn test_pki_an_attested_seat_never_rotates() {
+    let (mut w, spec) = test_world();
+    let link = [0x1c; 32];
+    let seat = w.attested_seat(td_key(), &link, &spec);
+    assert_eq!(i64::from(w.attested_until(&seat)), w.now() + 2 * DAY);
+    let to = host_key().public_key();
+    let rotate = rotation(&w, &seat, td_key(), 5, &to);
+    assert_custom(w.send("RotateSeatRoot (attested)", std::slice::from_ref(&rotate)), 32, "an attested seat rotated");
+    w.set_clock(SLOT, w.now() + 3 * DAY);
+    assert_custom(w.send("RotateSeatRoot (attested, lapsed)", &[rotate]), 32, "a lapsed attested seat rotated");
+    assert_eq!(w.data(&seat)[st::PK_SEED..st::PK_SEED + 40], td_key().public_key());
+}
+
+/// An attested seat releases only while a registration of it counts. After its two days it lands
+/// nothing, by a share release or a fact release: a request that waits for it expires with the
+/// seat silent and unpaid, everything back with the requester. A fresh quote registered, it
+/// releases again. A seat that was never attested is held to no time.
+#[test]
+fn test_pki_a_lapsed_attested_seat_releases_nothing_and_is_not_paid() {
+    use pqtlsn_sol_wire::fact::{FactBody, FactPolicy, FactRelease, AT_LEAST};
+    let (mut w, spec) = test_world();
+    let m = measurement_of(&spec);
+    let c = w.consumer(&[m]);
+    let link = [0x1c; 32];
+    let seat = w.attested_seat(td_key(), &link, &spec);
+    let registered = w.now();
+    let worker = Address::new_unique();
+    w.put(worker, token::account(&test_mint(), &w.owner.pubkey(), 10 * SEAT_FEE));
+
+    // A request committed while the registration counts; a fact request of the owner's beside it.
+    let (req, s) = w.committed(&c, 1, &seat);
+    let policy = FactPolicy::new(AT_LEAST, b"1000").unwrap();
+    let (me, q, tpl) = (w.owner.pubkey(), price_query().encode(), template_bytes());
+    let terms = pqtlsn_sol_wire::ix::CreateRequest {
+        nonce: 9,
+        prover_fee: 0,
+        seat_fee: SEAT_FEE,
+        deadline_slot: SLOT + 10 * DEADLINE_IN,
+        claim_window: 0,
+        mode: rq::MODE_SELF,
+        shape: rq::SHAPE_JOINT,
+        disclosure: rq::DISCLOSE_FACT,
+        prover_pay: rq::PAY_ON_ANSWER,
+        check: 0,
+        fact_policy: policy.to_bytes(),
+        prover: [0; 32],
+        spki_sha256: SPKI,
+        server_name: SERVER_NAME,
+        template: pqtlsn_sol_wire::digest::template_digest(&Keccak256, &tpl),
+        template_bytes: &tpl,
+        url: b"https://api.example.com/v1/price?symbol=DREGG",
+        query: &q,
+    };
+    let ix = Ix::new(w.program);
+    w.send("CreateRequest (a fact)", &[for_test_mint(ix.create_request(me, me, worker, seat, &terms))]).unwrap_or_else(|(_, e)| panic!("{e}"));
+    let fact_req = ix.pdas.request(&me, 9);
+    let fs = w.session(fact_req, [0x70; 32]);
+    let statement = pqtlsn_sol_wire::statement::Statement { engine: pqtlsn_sol_wire::statement::ENGINE_ASYMMETRIC_SHARED, ..fs.statement };
+    let fs = canned::Session { pad: [0; 32], salt: [0; 32], statement, ..fs };
+    w.commit(fact_req, &seat, &fs);
+    let body = FactBody::new(policy, 1, None, ANSWER_DATE as u64).unwrap();
+    let (post, n) = body.post_bytes();
+    w.send("PostFact", &[ix.post_fact(me, fact_req, &post[..n])]).unwrap_or_else(|(_, e)| panic!("{e}"));
+    let d = w.data(&fact_req);
+    let fact = FactRelease {
+        program_id: w.program.to_bytes(),
+        request: fact_req.to_bytes(),
+        statement_digest: d[rq::STATEMENT_DIGEST..rq::STATEMENT_DIGEST + 32].try_into().unwrap(),
+        resp_commit: d[rq::RESP_COMMIT..rq::RESP_COMMIT + 32].try_into().unwrap(),
+        n_records: u32::from_le_bytes(d[rq::N_RECORDS..rq::N_RECORDS + 4].try_into().unwrap()),
+        fact: body.digest(&Keccak256),
+    };
+    let fact_release = |w: &mut W, leaf: u32| {
+        let sig = td_key().sign(leaf, &fact.digest(&Keccak256), &[3; 20]).unwrap();
+        w.send("FactRelease", &[Ix::new(w.program).fact_release(w.owner.pubkey(), fact_req, seat, &sig)])
+    };
+
+    // The last second of the registration counts; the next does not.
+    w.set_clock(SLOT, registered + 2 * DAY + 1);
+    assert_custom(w.release(req, &seat, &s, td_key(), 1), 33, "a release after the registration lapsed");
+    assert_custom(fact_release(&mut w, 2), 33, "a fact release after the registration lapsed");
+    assert_eq!((w.data(&req)[rq::STATE], w.data(&fact_req)[rq::STATE]), (rq::COMMITTED, rq::COMMITTED));
+    assert_eq!(w.data(&seat)[st::LEAVES..st::BUMP], [0u8; 128], "no leaf was spent");
+
+    // The request waits out its release window and expires with the seat silent: nothing to the
+    // seat's owner, everything back with the requester.
+    let (funds, earned) = (w.balance(&c.token), w.balance(&worker));
+    let late = SLOT + DEADLINE_IN + 1;
+    w.set_clock(late, registered + 2 * DAY + 1);
+    w.settle(req, &seat, worker, c.token).unwrap_or_else(|(_, e)| panic!("{e}"));
+    let d = w.data(&req);
+    assert_eq!(
+        (d[rq::STATE], u32::from_le_bytes(d[rq::RESULT_CODE..rq::RESULT_CODE + 4].try_into().unwrap())),
+        (rq::EXPIRED, rq::EXPIRED_SEAT_SILENT)
+    );
+    assert_eq!(w.balance(&worker), earned, "a lapsed seat is not paid");
+    assert_eq!(w.balance(&c.token) - funds, rq::escrow_total(PROVER_FEE, SEAT_FEE).unwrap(), "the requester has everything back");
+    assert_eq!(w.attested_answer(&req, &seat), None, "an expired request is no answer");
+
+    // A fresh quote registered, the same seat releases again, and its answers are attested.
+    w.renew(&seat, td_key(), &link, &spec).unwrap_or_else(|(_, e)| panic!("{e}"));
+    assert_eq!(i64::from(w.attested_until(&seat)), registered + 4 * DAY + 1);
+    fact_release(&mut w, 2).unwrap_or_else(|(_, e)| panic!("{e}"));
+    assert_eq!(w.data(&fact_req)[rq::STATE], rq::FULFILLED);
+    assert_eq!(w.attested_answer(&fact_req, &seat), Some(m));
+    let (req2, s2) = w.committed(&c, 2, &seat);
+    w.set_clock(late, registered + 4 * DAY + 1);
+    w.release(req2, &seat, &s2, td_key(), 3).unwrap_or_else(|(_, e)| panic!("{e}"));
+    assert_eq!(w.attested_answer(&req2, &seat), Some(m), "released: in the registration's last second");
+
+    // A seat that was never attested releases days after its request was committed, as before,
+    // and its answer is no attested one.
+    let plain = w.seat(&host_key().public_key(), &link);
+    let (req3, s3) = w.committed(&c, 3, &plain);
+    w.set_clock(late, registered + 30 * DAY);
+    w.release(req3, &plain, &s3, host_key(), 3).unwrap_or_else(|(_, e)| panic!("{e}"));
+    assert_eq!((w.data(&req3)[rq::STATE], w.attested_until(&plain)), (rq::RELEASED, 0));
+    assert_eq!(w.attested_answer(&req3, &plain), None);
+    w.open(req3);
+    assert_custom(w.use_attested(&c, 3, &plain), 10, "a plain seat's answer is not taken by measurement");
+    w.print();
+}
+
+/// An answer accepted by measurement stays accepted whatever becomes of its seat. Right after the
+/// release the seat's owner ends its key (`ExpireSeat`), or in a second run closes the seat; five
+/// days pass, and the seat's registration with them; the consumer takes the answer all the same,
+/// from the request and the seat's record alone. What refuses a past answer is the consumer's own
+/// policy: with the measurement dropped the answer is not taken, and with it listed again it is.
+#[test]
+fn test_pki_an_attested_answer_outlives_its_seat() {
+    for close in [false, true] {
+        let (mut w, spec) = test_world();
+        let m = measurement_of(&spec);
+        let c = w.consumer(&[m]);
+        let seat = w.attested_seat(td_key(), &[0x1c; 32], &spec);
+        let (req, s) = w.committed(&c, 1, &seat);
+        w.release(req, &seat, &s, td_key(), 1).unwrap_or_else(|(_, e)| panic!("{e}"));
+        w.open(req);
+        assert_eq!(w.data(&req)[rq::STATE], rq::FULFILLED);
+
+        let (ix, owner) = (Ix::new(w.program), w.owner.pubkey());
+        if close {
+            w.send("CloseSeat", &[ix.close_seat(owner, seat)]).unwrap_or_else(|(_, e)| panic!("{e}"));
+            assert_eq!(w.data(&seat).len(), st::CLOSED_LEN, "a tombstone");
+        } else {
+            w.send("ExpireSeat", &[ix.expire_seat(owner, seat)]).unwrap_or_else(|(_, e)| panic!("{e}"));
+            assert_eq!(u64::from_le_bytes(w.data(&seat)[st::EXPIRY..st::EXPIRY + 8].try_into().unwrap()), SLOT - 1, "its key is dead");
+        }
+        w.set_clock(SLOT + 1_000, w.now() + 5 * DAY);
+        let record = w.attestation(&seat);
+        assert!(w.now() > i64::from_le_bytes(record[at::VALID_UNTIL..at::VALID_UNTIL + 8].try_into().unwrap()), "the registration lapsed days ago");
+
+        w.set_policy(&c, &[[0xee; 32]], true).unwrap_or_else(|(_, e)| panic!("{e}"));
+        assert_custom(w.use_attested(&c, 1, &seat), 13, "a measurement the consumer no longer lists");
+        w.set_policy(&c, &[m], true).unwrap_or_else(|(_, e)| panic!("{e}"));
+        w.use_attested(&c, 1, &seat).unwrap_or_else(|(_, e)| panic!("{e}"));
+        assert_eq!(w.price(&c), (42_100, ANSWER_DATE as u64));
+        w.print();
+    }
 }

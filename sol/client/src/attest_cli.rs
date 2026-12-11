@@ -438,7 +438,7 @@ fn attestation_lines(seat: &Address, d: &[u8], now: i64, counts: bool) -> Res<Ve
     use pqtlsn_attest::x509;
     use pqtlsn_sol_wire::attest::{self as wa, attestation as at};
     if d.len() != at::LEN || d[..8] != at::MAGIC {
-        return Err("not an attestation account of this layout (PQSLATT2)".into());
+        return Err("not an attestation account of this layout (PQSLATT3)".into());
     }
     if d[at::SEAT..at::SEAT + 32] != seat.to_bytes() {
         return Err("the attestation account names another seat".into());
@@ -483,9 +483,9 @@ fn attestation_lines(seat: &Address, d: &[u8], now: i64, counts: bool) -> Res<Ve
     let verdict = if counts {
         format!("counts now, for {} s more", valid_until.saturating_sub(now))
     } else if now > valid_until {
-        "does NOT count: lapsed (the seat must register a fresh quote)".to_string()
+        "does NOT count: lapsed (the seat lands no release until it registers a fresh quote; the answers it gave stay attested)".to_string()
     } else {
-        "does NOT count: the seat's key is not the attested one, or the seat is expired or closed".to_string()
+        "does NOT count: the seat is expired or closed (the answers it gave stay attested)".to_string()
     };
     Ok(vec![
         format!("attested seat {seat}: {verdict}"),

@@ -312,9 +312,11 @@ fn accounts(out: &mut String) {
          leaves of that key signed on-chain, and the Keccak-256 of its ML-DSA-87 link key (the one key a prover of a \
          request naming the seat runs its session with; fixed at `CreateSeat`), and the Jorts key and expiry it was \
          created with (`FIRST_*`): with the owner, genesis and link key, everything its address was derived from, so \
-         the account opens its own address after any rotation (`seat::opening`). A seat of the layout before the link \
-         key (`PQSLSEA1`, 289 bytes) is retired: only its owner's `CloseSeat` and a settlement's read of its owner \
-         take it.",
+         the account opens its own address after any rotation (`seat::opening`). `ATTESTED_UNTIL` is zero for a seat \
+         that was never attested; otherwise the time until which its last registered attestation counts: such a \
+         seat never rotates and releases only until then (`pqtlsn_sol_wire::attest::attested_answer`). A seat of \
+         the layout before the link key (`PQSLSEA1`, 289 bytes) is retired: only its owner's `CloseSeat` and a \
+         settlement's read of its owner take it.",
         vec![
             f("MAGIC", 0, 8, "8"),
             f("OWNER", st::OWNER, 32, "32"),
@@ -323,7 +325,7 @@ fn accounts(out: &mut String) {
             f("PK_SEED", st::PK_SEED, jorts::N, "20"),
             f("PK_ROOT", st::PK_ROOT, jorts::N, "20"),
             f("EPOCH", st::EPOCH, 4, "u32"),
-            f("retired (zero)", 148, 4, "u32"),
+            f("ATTESTED_UNTIL", st::ATTESTED_UNTIL, 4, "u32 (Unix seconds; 0: never attested)"),
             f("EXPIRY", st::EXPIRY, 8, "u64 (slot)"),
             f("LEAVES", st::LEAVES, jorts::LEAVES / 8, "bitmap"),
             f("BUMP", st::BUMP, 1, "u8"),

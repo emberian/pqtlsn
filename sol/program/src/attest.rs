@@ -6,7 +6,7 @@
 //!
 //! A child module of `process`, for its account helpers.
 
-use super::{check, create_pda, e, err, signer, wr, BAD, SIGNER, STATE};
+use super::{check, create_pda, e, err, rd_u32, signer, wr, BAD, SIGNER, STATE};
 use crate::chain::{self, SolSha};
 use pinocchio::account::{AccountView, Ref};
 use pinocchio::address::Address;
@@ -354,9 +354,9 @@ fn json_into(
     Ok(())
 }
 
-/// `REGISTER_ATTESTED_SEAT`: the seat's owner registers evidence binding the seat's key, or
-/// renews its registration with fresh evidence. The data's first byte names the evidence format;
-/// one is known.
+/// `REGISTER_ATTESTED_SEAT`: the seat's owner registers evidence binding the seat's key, or anyone
+/// renews its registration with fresh evidence of the same TD. The data's first byte names the
+/// evidence format; one is known.
 pub(super) fn register(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     deployment(id)?;
     match d.first() {
@@ -370,14 +370,32 @@ fn register_tdx(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult 
     let [owner, seat, att, pck_ca, rc, pck_crl, tcb, qe, slot_hashes, _system, ixs] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
     signer(owner)?;
     let (slot, t) = now()?;
-    let (genesis, pk, link_key, by_owner) = {
+    // Until when this registration counts, as the seat account holds it: Unix seconds in a u32,
+    // never zero (zero is a seat that was never attested).
+    let valid_until = t.saturating_add(pqtlsn_attest::ATTESTATION_PERIOD_S);
+    let attested_until = u32::try_from(valid_until)
+        .ok()
+        .filter(|u| *u != 0)
+        .ok_or_else(|| refused(pqtlsn_attest::Error::Expired("the clock is outside a seat's range")))?;
+    let (genesis, pk, link_key, by_owner, first) = {
         let s = held(seat, id, st::LEN, &st::MAGIC)?;
         let by_owner = s[st::OWNER..st::OWNER + 32] == *owner.address().as_array();
         super::seat_live(&s, slot)?;
+        // A seat is taken for the first time only if it never rotated and never released: its key
+        // is then the one it was created with, and no release of it is older than its record. With
+        // no rotation afterwards (`RotateSeatRoot`) and no release while unregistered (`Release`),
+        // a record's existence says that every release of its seat is the recorded key's, landed
+        // while a registration counted (`pqtlsn_sol_wire::attest::attested_answer`). Otherwise a
+        // seat could land releases under a key of its owner's, rotate to a TD's key and register
+        // that TD's quote, which binds the key and the link key but not the seat.
+        let first = rd_u32(&s, st::ATTESTED_UNTIL)? == 0;
+        if first && (rd_u32(&s, st::EPOCH)? != 0 || s[st::LEAVES..st::BUMP].iter().any(|&b| b != 0)) {
+            return Err(refused(pqtlsn_attest::Error::Mismatch("a seat that rotated or released is not attested afterwards")));
+        }
         let g: [u8; 32] = s[st::GENESIS..st::GENESIS + 32].try_into().map_err(|_| STATE)?;
         let p: [u8; 40] = s[st::PK_SEED..st::PK_SEED + 40].try_into().map_err(|_| STATE)?;
         let l: [u8; 32] = s[st::LINK_KEY..st::LINK_KEY + 32].try_into().map_err(|_| STATE)?;
-        (g, p, l, by_owner)
+        (g, p, l, by_owner, first)
     };
     let p = wa::register_parts(d).ok_or(BAD)?;
     // The link key the quote binds is the one the seat account names, which a prover pins: an
@@ -416,7 +434,8 @@ fn register_tdx(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult 
     let r = verify::check(&quote, p.pck, &c, t, &rd, &Sha, &Precompiled { ixs: &ixs }).map_err(refused)?;
 
     let seat_addr = *seat.address().as_array();
-    let bump = if att.data_len() == 0 {
+    let bump = if first {
+        // The owner makes the record: it is the owner's seat that the record speaks of.
         if !by_owner {
             return Err(SIGNER);
         }
@@ -426,18 +445,30 @@ fn register_tdx(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult 
         if h[at::SEAT..at::SEAT + 32] != seat_addr {
             return Err(STATE);
         }
-        // Anyone may renew a record with fresh evidence of the same TD: nothing in a renewal is
-        // the sender's to choose. Evidence that says anything else about the seat (another
-        // measurement or platform, another link key, another endpoint) is its owner's to register:
-        // any TD can quote a seat's public key, so a stranger's quote must not replace the record.
-        let same = h[at::PK..at::PK + 40] == pk
+        // Which TD the record names is fixed at its creation, for the owner too. Any TD can quote
+        // a seat's public key: a quote of another one, registered after a release, would change
+        // what a consumer reads of the answers the seat already gave.
+        let same_td = h[at::PK..at::PK + 40] == pk
+            && h[at::MEASUREMENT_VERSION] == binding::MEASUREMENT_VERSION
             && h[at::MEASUREMENT..at::MEASUREMENT + 32] == r.measurement
             && h[at::LINK_KEY_HASH..at::LINK_KEY_HASH + 32] == *p.link_key_hash
             && h[at::ROOT..at::ROOT + 32] == ROOT_ID
+            && h[at::PLATFORM] == wa::PLATFORM_TDX
             && h[at::PPID_HASH..at::PPID_HASH + 32] == r.ppid_hash
-            && h[at::MROWNER..at::MROWNER + 48] == r.mrowner
-            && h[at::ENDPOINT..at::ENDPOINT + 64] == *p.endpoint;
-        if !by_owner && !same {
+            && h[at::MROWNER..at::MROWNER + 48] == r.mrowner;
+        if !same_td {
+            return Err(refused(pqtlsn_attest::Error::Mismatch("the evidence is not of the TD the record names")));
+        }
+        // Nor does a renewal make the appraisal worse: the same TD quoted under an older TCB
+        // level, or rated worse by newer collateral, does not renew (a new seat is registered for
+        // it), so the record of a past answer's seat never reads worse than when it was released.
+        let held_date = i64::from_le_bytes(h[at::TCB_DATE..at::TCB_DATE + 8].try_into().map_err(|_| STATE)?);
+        if r.status > h[at::STATUS] || r.tcb_date < held_date || r.tcb_eval < rd_u32(&h, at::TCB_EVAL)? {
+            return Err(refused(pqtlsn_attest::Error::Tcb("the appraisal is worse than the record's")));
+        }
+        // Anyone may renew: nothing in a renewal is the sender's to choose, but the endpoint
+        // hint, which is the owner's.
+        if !by_owner && h[at::ENDPOINT..at::ENDPOINT + 64] != *p.endpoint {
             return Err(SIGNER);
         }
         h[at::BUMP]
@@ -464,7 +495,7 @@ fn register_tdx(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult 
     s[at::BUMP] = bump;
     wr(&mut s, at::SLOT, &slot.to_le_bytes())?;
     wr(&mut s, at::UNIX, &t.to_le_bytes())?;
-    wr(&mut s, at::VALID_UNTIL, &t.saturating_add(pqtlsn_attest::ATTESTATION_PERIOD_S).to_le_bytes())?;
+    wr(&mut s, at::VALID_UNTIL, &valid_until.to_le_bytes())?;
     wr(&mut s, at::QUOTE_SLOT, &p.slot.to_le_bytes())?;
     wr(&mut s, at::COLLATERAL_ISSUED, &r.collateral_issued.to_le_bytes())?;
     wr(&mut s, at::QUOTE_DIGEST, &r.quote_digest)?;
@@ -475,6 +506,8 @@ fn register_tdx(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult 
         wr(&mut s, at::ADVISORIES + 2 * i, &id.to_le_bytes())?;
     }
     wr(&mut s, at::ENDPOINT, p.endpoint)?;
+    // The seat releases until then, and from its first registration never rotates.
+    wr(&mut seat.try_borrow_mut()?, st::ATTESTED_UNTIL, &attested_until.to_le_bytes())?;
     chain::log_data(&[&b"attested"[..], &seat_addr, &r.measurement, &[r.status]]);
     Ok(())
 }

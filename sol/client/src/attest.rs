@@ -433,10 +433,11 @@ pub fn post_collateral(
 /// the quote's `REPORTDATA` binds (the `SlotHashes` sysvar must still hold it when the transaction
 /// lands: 512 slots, about 3.4 minutes).
 ///
-/// `signer` is the seat's owner for a first registration, and for one that changes what the
-/// record says (another measurement, platform, `MROWNER`, link key or endpoint). A renewal, fresh
-/// evidence that yields what the record already holds, may be signed by anyone: `signer` is then
-/// just the fee payer, so a seat renews itself with a key that holds no authority.
+/// `signer` is the seat's owner for a first registration (of a seat that never rotated and never
+/// released), and for a renewal that changes the endpoint hint. Any other renewal, fresh evidence
+/// of the TD the record names with an appraisal no worse, may be signed by anyone: `signer` is
+/// then just the fee payer, so a seat renews itself with a key that holds no authority. Nobody
+/// registers evidence of another TD for a seat that has a record.
 ///
 /// The data of both instructions is `pqtlsn_attest::host::registration`'s, which the seat's own
 /// transaction path in the main workspace builds too.
@@ -476,7 +477,7 @@ fn register_at(
             program_id: *program,
             accounts: vec![
                 AccountMeta::new(*signer, true),
-                AccountMeta::new_readonly(*seat, false),
+                AccountMeta::new(*seat, false),
                 AccountMeta::new(attestation_address(program, seat), false),
                 AccountMeta::new_readonly(ca_acct, false),
                 AccountMeta::new_readonly(crl_address(program, &wa::ROOT_ISSUER), false),

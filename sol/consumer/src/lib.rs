@@ -27,13 +27,14 @@
 //!   paid it when the request was asked.
 //! * 4 `InitAttested {`[`attested_policy::init_data`]`}` `[authority s w, policy w, system,
 //!   program_data]`: the upgrade authority pins an attested-seat policy ([`attested::AttestWant`]:
-//!   root, measurements, TCB date, status and evaluation number, refused advisories, the ages of
-//!   Intel's verdict and of the registration, platform pins, the end of classical attestation) at
-//!   the PDA [`attested_policy::SEED`].
+//!   root, measurements, TCB date, status and evaluation number, refused advisories, platform
+//!   pins, the end of classical attestation) at the PDA [`attested_policy::SEED`].
 //!   With it, a consumer `Init`ed with an all-zero seat asks any seat its admin names, and
-//! * 5 `UseAttested {nonce u64}` `[consumer w, request, policy, seat, attestation]` takes the
-//!   answer only if its seat is attested under the policy (`attested::check_attested`), with every
-//!   other check of `Use`. A seat is then chosen by what it runs, not by its key.
+//! * 5 `UseAttested {nonce u64}` `[consumer w, request, policy, attestation]` takes the answer
+//!   only if the seat that released it is attested under the policy (`attested::check_attested`,
+//!   over the request and its seat's attestation account: no seat account, no clock), with every
+//!   other check of `Use`. A seat is then chosen by what it runs, not by its key, and what
+//!   becomes of the seat after its release does not change whether its answer is taken.
 //! * 6 `SetAttested {`[`attested_policy::init_data`]`}` `[authority s, policy w, program_data]`:
 //!   the upgrade authority replaces the policy `InitAttested` pinned, whole, in one transaction
 //!   (a measurement added before a firmware roll reaches the seat, one dropped on disclosure day).
@@ -54,8 +55,8 @@ pub mod attested_policy {
     pub const ROOT: usize = 8; // 32
     pub const MIN_TCB_DATE: usize = 40; // i64
     pub const CLASSICAL_UNTIL: usize = 48; // i64
-    pub const MAX_AGE: usize = 56; // u32
-    pub const MAX_COLLATERAL_AGE: usize = 60; // u32
+                                           // 56..64 retired (two ages measured against the clock, which an answer does not have): zero
+                                           // in a policy set by this build, and read by nothing.
     pub const MIN_TCB_EVAL: usize = 64; // u32
     pub const UP_TO_DATE_ONLY: usize = 68; // u8
     /// How many of each list are set.
@@ -101,8 +102,6 @@ pub mod attested_policy {
         out[..32].copy_from_slice(&w.root);
         out[at(MIN_TCB_DATE)..at(MIN_TCB_DATE) + 8].copy_from_slice(&w.min_tcb_date.to_le_bytes());
         out[at(CLASSICAL_UNTIL)..at(CLASSICAL_UNTIL) + 8].copy_from_slice(&w.classical_until.to_le_bytes());
-        out[at(MAX_AGE)..at(MAX_AGE) + 4].copy_from_slice(&w.max_age_s.to_le_bytes());
-        out[at(MAX_COLLATERAL_AGE)..at(MAX_COLLATERAL_AGE) + 4].copy_from_slice(&w.max_collateral_age_s.to_le_bytes());
         out[at(MIN_TCB_EVAL)..at(MIN_TCB_EVAL) + 4].copy_from_slice(&w.min_tcb_eval.to_le_bytes());
         out[at(UP_TO_DATE_ONLY)] = u8::from(w.up_to_date_only);
         out[at(N_MEASUREMENTS)] = w.measurements.len() as u8;
@@ -125,7 +124,8 @@ pub mod attested_policy {
 
     /// The policy account's bytes ([`LEN`]) for `InitAttested` data `d` ([`init_data`]). `None`
     /// unless `d` is exactly its fixed part and the lists its counts name, each within its
-    /// maximum, with at least one measurement, a boolean that is 0 or 1 and zero padding.
+    /// maximum, with at least one measurement, a boolean that is 0 or 1 and zero padding (the
+    /// retired bytes included).
     #[must_use]
     pub fn account(d: &[u8]) -> Option<[u8; LEN]> {
         let at = |o: usize| o - ROOT;
@@ -133,7 +133,8 @@ pub mod attested_policy {
         let n = |o: usize, max: usize| Some(usize::from(fixed[at(o)])).filter(|&n| n <= max);
         let (nm, na) = (n(N_MEASUREMENTS, MAX_MEASUREMENTS)?, n(N_ADVISORIES, MAX_ADVISORIES)?);
         let (nf, np, no) = (n(N_FMSPCS, MAX_PINS)?, n(N_PPID_HASHES, MAX_PINS)?, n(N_MROWNERS, MAX_PINS)?);
-        if nm == 0 || fixed[at(UP_TO_DATE_ONLY)] > 1 || fixed[at(N_MROWNERS) + 1..].iter().any(|&b| b != 0) {
+        let mut padding = fixed[at(CLASSICAL_UNTIL) + 8..at(MIN_TCB_EVAL)].iter().chain(&fixed[at(N_MROWNERS) + 1..]);
+        if nm == 0 || fixed[at(UP_TO_DATE_ONLY)] > 1 || padding.any(|&b| b != 0) {
             return None;
         }
         let lists = d.get(INIT_FIXED..)?;
@@ -157,8 +158,6 @@ pub mod attested_policy {
         root: [u8; 32],
         min_tcb_date: i64,
         classical_until: i64,
-        max_age_s: u32,
-        max_collateral_age_s: u32,
         min_tcb_eval: u32,
         up_to_date_only: bool,
         measurements: ([[u8; 32]; MAX_MEASUREMENTS], usize),
@@ -191,8 +190,6 @@ pub mod attested_policy {
                 root: p[ROOT..ROOT + 32].try_into().ok()?,
                 min_tcb_date: i64_at(MIN_TCB_DATE)?,
                 classical_until: i64_at(CLASSICAL_UNTIL)?,
-                max_age_s: u32_at(MAX_AGE)?,
-                max_collateral_age_s: u32_at(MAX_COLLATERAL_AGE)?,
                 min_tcb_eval: u32_at(MIN_TCB_EVAL)?,
                 up_to_date_only: p[UP_TO_DATE_ONLY] != 0,
                 measurements: list(p, MEASUREMENTS, p[N_MEASUREMENTS])?,
@@ -213,12 +210,10 @@ pub mod attested_policy {
                 up_to_date_only: self.up_to_date_only,
                 min_tcb_eval: self.min_tcb_eval,
                 refused_advisories: &self.advisories.0[..self.advisories.1],
-                max_collateral_age_s: self.max_collateral_age_s,
                 fmspcs: &self.fmspcs.0[..self.fmspcs.1],
                 ppid_hashes: &self.ppid_hashes.0[..self.ppid_hashes.1],
                 mrowners: &self.mrowners.0[..self.mrowners.1],
                 classical_until: self.classical_until,
-                max_age_s: self.max_age_s,
             }
         }
     }
@@ -573,35 +568,30 @@ mod program {
 
     fn use_answer(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
         let [consumer, request] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
-        take_answer(id, consumer, request, d, |c, ans_seat| if ans_seat == arr::<32>(c, L::SEAT)? { Ok(()) } else { Err(ProgramError::Custom(2)) })
+        take_answer(id, consumer, request, d, |c, _, ans_seat| if ans_seat == arr::<32>(c, L::SEAT)? { Ok(()) } else { Err(ProgramError::Custom(2)) })
     }
 
-    /// `UseAttested`: the answer's seat is any seat attested under the policy.
+    /// `UseAttested`: the answer was released by a seat attested under the policy, any such seat.
+    /// The seat's account is not read and no clock is: what became of the seat since its release
+    /// (expired, closed, its registration lapsed) does not change whether its answer is taken.
     fn use_attested(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
         use super::attested_policy as P;
-        let [consumer, request, policy, seat, attestation] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
+        let [consumer, request, policy, attestation] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
         let (paddr, _) = Address::find_program_address(&[P::SEED], id);
         if policy.address() != &paddr || !policy.owned_by(id) || policy.data_len() != P::LEN {
             return Err(STATE);
         }
         let pinned = P::Policy::read(&policy.try_borrow()?).ok_or(STATE)?;
         let want = pinned.want();
-        let clock = Clock::get()?;
-        take_answer(id, consumer, request, d, |c, ans_seat| {
+        take_answer(id, consumer, request, d, |c, r, ans_seat| {
             let sol = arr::<32>(c, L::SOL_PROGRAM)?;
-            if seat.address().as_array() != &ans_seat {
-                return Err(ProgramError::Custom(2));
-            }
             let (expected, _) = Address::find_program_address(&[pqtlsn_sol_wire::attest::ATTEST_SEED, &ans_seat], &Address::new_from_array(sol));
-            let (sd, ad) = (seat.try_borrow()?, attestation.try_borrow()?);
+            let ad = attestation.try_borrow()?;
             super::attested::check_attested(
                 &sol,
-                &ans_seat,
-                (seat.owner().as_array(), &sd),
+                r,
                 (attestation.owner().as_array(), attestation.address().as_array(), &ad),
                 expected.as_array(),
-                clock.slot,
-                clock.unix_timestamp,
                 &want,
             )
             .map(|_| ())
@@ -642,14 +632,14 @@ mod program {
         Ok(())
     }
 
-    /// Every check of `Use` but the seat's, which `seat_ok(consumer data, the answer's seat)` makes,
-    /// then the price is stored.
+    /// Every check of `Use` but the seat's, which `seat_ok(consumer data, request data, the
+    /// answer's seat)` makes, then the price is stored.
     fn take_answer(
         id: &Address,
         consumer: &mut AccountView,
         request: &AccountView,
         d: &[u8],
-        seat_ok: impl FnOnce(&[u8], [u8; 32]) -> ProgramResult,
+        seat_ok: impl FnOnce(&[u8], &[u8], [u8; 32]) -> ProgramResult,
     ) -> ProgramResult {
         consumer_ok(id, consumer)?;
         let nonce: [u8; 8] = arr(d, 0)?;
@@ -681,7 +671,7 @@ mod program {
         {
             return Err(ProgramError::Custom(2));
         }
-        seat_ok(&c, ans.seat)?;
+        seat_ok(&c, &r, ans.seat)?;
         // Never older than the price it holds (sol-review-3 L3): anyone may call this with any
         // fulfilled request of this consumer still inside the age limit.
         if ans.date_unix <= u64::from_le_bytes(arr(&c, L::PRICE_DATE)?) {
@@ -719,12 +709,10 @@ mod tests {
             up_to_date_only: true,
             min_tcb_eval: 20,
             refused_advisories: &[1312, 42, 3, 4, 5, 6, 7, 65_535],
-            max_collateral_age_s: 9 * 86_400,
             fmspcs: &[[0xb0, 0xc0, 0x6f, 0, 0, 0], [9; 6]],
             ppid_hashes: &[[0x50; 32], [0x51; 32]],
             mrowners: &[[0x60; 48], [0x61; 48]],
             classical_until: 1_900_000_000,
-            max_age_s: 86_400,
         }
     }
 
@@ -784,6 +772,10 @@ mod tests {
         let mut pad = d;
         pad[at(P::MEASUREMENTS) - 1] = 1;
         assert!(P::account(&pad[..n]).is_none());
+        // The retired ages: a policy that names one is another build's, refused.
+        let mut age = d;
+        age[at(P::CLASSICAL_UNTIL) + 8] = 1;
+        assert!(P::account(&age[..n]).is_none());
         // Lists longer than the account holds are refused when the data is made.
         let five = [[0u8; 32]; 5];
         assert!(P::init_data(&AttestWant { measurements: &five, ..full() }, &mut d).is_none());

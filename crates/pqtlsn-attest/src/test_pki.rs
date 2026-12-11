@@ -185,8 +185,9 @@ pub struct Spec {
     pub tee_tcb_svn: [u8; 16],
     /// `Some`: a version 5 quote with a TD 1.5 report whose current TCB (`TEE_TCB_SVN2`) is this.
     pub tee_tcb_svn2: Option<[u8; 16]>,
-    /// The TDX component SVNs the TCB info's top level asks for.
+    /// The TDX component SVNs the TCB info's top level asks for, and that level's `tcbDate`.
     pub level_tdx: [u8; 16],
+    pub level_date: &'static str,
     /// The TDX module identities the TCB info lists: (version, levels of (ISVSVN, status)).
     pub modules: Vec<(u8, Vec<(u8, &'static str)>)>,
     /// The QE identity's level status, and the advisories on it and on the TCB info's top level.
@@ -225,6 +226,7 @@ impl Default for Spec {
             tee_tcb_svn: [4, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
             tee_tcb_svn2: None,
             level_tdx: [0; 16],
+            level_date: "2024-03-13T00:00:00Z",
             modules: vec![(1, vec![(4, "UpToDate")])],
             qe_status: "UpToDate",
             qe_advisories: Vec::new(),
@@ -359,7 +361,7 @@ pub fn make(spec: &Spec) -> (Vec<u8>, CollateralV3) {
         "{{\"id\":\"TDX\",\"version\":3,\"issueDate\":\"{}\",\"nextUpdate\":\"{}\",\"fmspc\":\"{}\",\"pceId\":\"0000\",\"tcbType\":0,\"tcbEvaluationDataNumber\":{},\
 \"tdxModule\":{{\"mrsigner\":\"{}\",\"attributes\":\"0000000000000000\",\"attributesMask\":\"FFFFFFFFFFFFFFFF\"}},\
 \"tdxModuleIdentities\":[{}],\
-\"tcbLevels\":[{{\"tcb\":{{\"sgxtcbcomponents\":[{}],\"pcesvn\":11,\"tdxtcbcomponents\":[{}]}},\"tcbDate\":\"2024-03-13T00:00:00Z\",\"tcbStatus\":\"{}\"{}}},\
+\"tcbLevels\":[{{\"tcb\":{{\"sgxtcbcomponents\":[{}],\"pcesvn\":11,\"tdxtcbcomponents\":[{}]}},\"tcbDate\":\"{}\",\"tcbStatus\":\"{}\"{}}},\
 {{\"tcb\":{{\"sgxtcbcomponents\":[{}],\"pcesvn\":5,\"tdxtcbcomponents\":[{}]}},\"tcbDate\":\"2018-01-04T00:00:00Z\",\"tcbStatus\":\"OutOfDate\"{}}}]}}",
         iso(from),
         iso(to),
@@ -369,6 +371,7 @@ pub fn make(spec: &Spec) -> (Vec<u8>, CollateralV3) {
         modules,
         svns(2),
         tdx_svns,
+        spec.level_date,
         spec.status,
         adv(&spec.level_advisories),
         svns(1),

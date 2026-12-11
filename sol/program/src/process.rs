@@ -92,6 +92,12 @@ pub mod err {
     /// At `Seal`, the buffer does not hash to the response commitment the submitter seals: a write
     /// missing or not the submitter's (an RPC endpoint that reported a write it dropped).
     pub const RESPONSE: u32 = 31;
+    /// `RotateSeatRoot` of an attested seat (`account::seat::ATTESTED_UNTIL` not zero): its key is
+    /// the one its attestation names, for good.
+    pub const SEAT_ATTESTED: u32 = 32;
+    /// A release by an attested seat whose last registration no longer counts
+    /// (`account::seat::ATTESTED_UNTIL` before the clock): it registers a fresh quote first.
+    pub const ATTESTATION_LAPSED: u32 = 33;
 }
 
 fn e(code: u32) -> ProgramError {
@@ -310,6 +316,20 @@ fn seat_live(s: &[u8], slot: u64) -> ProgramResult {
     Ok(())
 }
 
+/// An attested seat ([`st::ATTESTED_UNTIL`] not zero) releases only while a registration of it
+/// counts: until that time, its last second included. With `RegisterAttestedSeat` taking only a
+/// seat that never released and `RotateSeatRoot` refusing an attested one, every release such a
+/// seat lands is its attested key's, at most `pqtlsn_attest::ATTESTATION_PERIOD_S` after a fresh
+/// quote of it was checked (`pqtlsn_sol_wire::attest::attested_answer`). A seat that was never
+/// attested is held to no time.
+fn attestation_counts(s: &[u8], unix: i64) -> ProgramResult {
+    let until = rd_u32(s, st::ATTESTED_UNTIL)?;
+    if until != 0 && unix > i64::from(until) {
+        return Err(e(err::ATTESTATION_LAPSED));
+    }
+    Ok(())
+}
+
 /// The seat's owner ends its key now (sol-review F8e: only the owner, so a requester cannot silence
 /// a seat a committed request is waiting on).
 fn expire_seat(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
@@ -380,6 +400,11 @@ fn rotate_seat_root(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramRes
     let (slot, _) = chain::clock()?;
     if new_expiry <= slot {
         return Err(BAD);
+    }
+    // An attested seat keeps the key its attestation names, for good: every release it lands is
+    // then that key's.
+    if rd_u32(&seat.try_borrow()?, st::ATTESTED_UNTIL)? != 0 {
+        return Err(e(err::SEAT_ATTESTED));
     }
     // The new key is one no seat held, this one's current key included: the bitmap cleared below
     // is then the new key's first (review K1).
@@ -896,6 +921,7 @@ fn before_release_end(r: &[u8], slot: u64) -> ProgramResult {
 /// release window ends, and only if the masked secret xor the pad the prover posted is the secret
 /// the statement commits to: the request is then released, and its open state keyed. A seat
 /// whose release is not that secret lands nothing, and the request expires with the seat silent.
+/// So does an attested seat whose registration has lapsed ([`attestation_counts`]).
 fn release(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     let [payer, req, seat] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
     signer(payer)?;
@@ -906,7 +932,7 @@ fn release(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     }
     let masked: [u8; MASKED_LEN] = ix_arr(d, 0)?;
     let sig = &d[MASKED_LEN..];
-    let (slot, _) = chain::clock()?;
+    let (slot, unix) = chain::clock()?;
     let msg = {
         let r = req.try_borrow()?;
         if r[rq::STATE] != rq::COMMITTED {
@@ -935,6 +961,7 @@ fn release(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     {
         let mut s = seat.try_borrow_mut()?;
         seat_live(&s, slot)?;
+        attestation_counts(&s, unix)?;
         sign_once(&mut s, &msg, sig, true)?;
     }
     r[rq::STATE] = rq::RELEASED;

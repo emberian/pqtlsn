@@ -44,11 +44,13 @@
 //! other than these four is refused.
 //!
 //! With the owner's keypair the host can: close the seat or end its key (`CloseSeat`,
-//! `ExpireSeat`); receive its seat fees (paid to the owner's token account at `Settle`);
-//! re-register its attestation with another endpoint hint. It can **not** sign a release, read or
-//! replace the seat's keys, or register a quote for another key: the Jorts and ML-DSA keys never
-//! leave the TD's memory, and only a quote that binds the seat's current Jorts key registers. An
-//! operator who gives the address only keeps the owner's keypair out of the cloud altogether.
+//! `ExpireSeat`), which stops its releases and leaves the answers it gave attested; receive its
+//! seat fees (paid to the owner's token account at `Settle`); renew its attestation with another
+//! endpoint hint. It can **not** sign a release, read or replace the seat's keys, rotate the
+//! seat to another key, or make the seat's attestation name another TD: the Jorts and ML-DSA keys
+//! never leave the TD's memory, an attested seat never rotates, and its record takes only a fresh
+//! quote of the TD it already names. An operator who gives the address only keeps the owner's
+//! keypair out of the cloud altogether.
 //!
 //! # The chain view
 //!
@@ -667,7 +669,7 @@ pub fn register_instructions(
         program: *program,
         accounts: vec![
             AccountMeta::writable_signer(*owner),
-            AccountMeta::readonly(seat),
+            AccountMeta::writable(seat),
             AccountMeta::writable(pda(&[wa::ATTEST_SEED, &seat], program)?),
             AccountMeta::readonly(ca),
             AccountMeta::readonly(pda(&[wa::CRL_SEED, &wa::ROOT_ISSUER], program)?),
@@ -1303,8 +1305,9 @@ impl Seat {
     /// session is admitted; the sessions in flight finish (each posts its release until the seat's
     /// chain view shows it, and answers its prover); then the process exits and the VM powers off.
     /// Nor is a session admitted while the seat's attestation would lapse before its release lands
-    /// ([`lapse_margin`], review S8): the key's releases are not spent on answers no attested
-    /// consumer accepts, and admission resumes when a renewal lands.
+    /// ([`lapse_margin`], review S8): the program refuses an attested seat's release after its
+    /// registration's `VALID_UNTIL` (the seat account's `ATTESTED_UNTIL` holds the same time), so
+    /// the session would be worked for nothing. Admission resumes when a renewal lands.
     pub fn end_with_the_key(&self, admission: &Arc<pqtlsn_mpc::daemon::Admission>) {
         let (valid_until, margin) = (self.valid_until.clone(), self.lapse_margin);
         admission.bound_by_attestation(move || {

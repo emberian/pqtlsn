@@ -491,7 +491,7 @@ def consumer_init(measurements, tag):
         "--spki", REPORT["spki"], "--template-file", os.path.join(W, "tpl.bin"), "--seat", SYSTEM, "--url", URL, "--pointer", POINTER,
         "--type", "number", "--seat-fee", "0", "--max-age-s", "3600")
     sol(f"consumer-init-attested-{tag}", "consumer-init-attested", "--keypair", kp("payer"), "--consumer", REPORT["consumer"], "--root", "test",
-        "--max-age-s", "3600", "--measurements", ",".join(measurements))
+        "--measurements", ",".join(measurements))
 
 
 def kp(name):
@@ -533,8 +533,8 @@ def check_attestation(seat, vm_keys):
     d = account(att)
     if d is None:
         return None
-    # pqtlsn_sol_wire::attest::attestation (PQSLATT2, 512 bytes).
-    if len(d) != 512 or d[:8] != b"PQSLATT2":
+    # pqtlsn_sol_wire::attest::attestation (PQSLATT3, 512 bytes).
+    if len(d) != 512 or d[:8] != b"PQSLATT3":
         raise RuntimeError(f"{att}: not an attestation record ({len(d)} bytes, magic {d[:8]!r})")
     i64 = lambda o: int.from_bytes(d[o:o + 8], "little", signed=True)  # noqa: E731
     return {"attestation": att, "magic": d[:8].decode(), "status": d[43], "measurement_version": d[44], "pk": d[48:88].hex(),
