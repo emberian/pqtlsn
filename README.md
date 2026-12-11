@@ -632,6 +632,25 @@ cd lean && lake build
 cd ../lean-games && lake exe cache get && lake build   # Mathlib; several GB
 ```
 
+### What CI checks
+
+[`ci`](https://github.com/emberian/pqtlsn/actions/workflows/ci.yml) runs on every push to `main`, from a
+clean runner: rustfmt and clippy on both workspaces; the unit tests and the fast integration tests, each
+named in the workflow (ML-KEM against the NIST vectors, TLS wire and signature algorithms, the MPC engine's units, receipts
+and masked release, the seat transports over loopback and a simulated network, the CLI's units, the
+on-chain crypto and extractor differentials); a two-party notarization against an offline server; every
+sol-pqtlsn program built for SBF and every LiteSVM test, including in-place upgrades from the previous
+request layout's build; `lake build` of `lean/`, and that re-emitted circuits are byte-identical to the
+committed ones; `lean-games/` with no `sorry` and only the standard axioms; and that `docs/LAYOUTS.md` and the
+explorer's layouts and fixtures are what the code prints.
+
+Not run by CI, run by hand on our own machines before a commit lands (and so only as good as that):
+the end-to-end MPC sessions (`pqtlsn-mpc`'s `two_party`, `quorum`, `asymmetric`, `suites`, `security`,
+`malice`, `aes_gcm`, `kschedule`, `proved_tail`, `realistic`, `resumption` and `split_hybrid`, 1 to 7 GB and
+minutes each, some with `--features fault-injection`) and `pqtlsn-transport`'s whole-session test; the
+browser tests (the explorer's page tests, `seat/prove.test.mjs`, the seat in a browser tab); the
+live-server tests; the cross-machine quorum; the devnet runs (`sol/DEVNET.md`); and the release builds
+(`release.yml`, started by hand).
 
 ## License
 

@@ -67,7 +67,8 @@ jobs:
         run: echo "AWS_LC_SYS_PREBUILT_NASM=1" >> "$GITHUB_ENV"
       - name: build
         run: |
-          export SOURCE_DATE_EPOCH=$(git -C a log -1 --format=%ct)
+          SOURCE_DATE_EPOCH=$(git -C a log -1 --format=%ct)
+          export SOURCE_DATE_EPOCH
           a/release/build.sh ${{ matrix.target }} "$RUNNER_TEMP/out-a"
       # The same commit from a second checkout path and a second target directory: any byte that
       # depends on where it was built shows up here. On Linux a difference fails the job; elsewhere it is
@@ -77,7 +78,8 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/second"
           cp -R a "$RUNNER_TEMP/second/checkout"
-          export SOURCE_DATE_EPOCH=$(git -C a log -1 --format=%ct)
+          SOURCE_DATE_EPOCH=$(git -C a log -1 --format=%ct)
+          export SOURCE_DATE_EPOCH
           CARGO_TARGET_DIR="$RUNNER_TEMP/second/target" "$RUNNER_TEMP/second/checkout/release/build.sh" ${{ matrix.target }} "$RUNNER_TEMP/out-b"
           same=true
           for f in "$RUNNER_TEMP"/out-a/*; do

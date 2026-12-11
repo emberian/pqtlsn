@@ -1,5 +1,14 @@
 name: ci
 
+# A push to main is not done until this workflow's run for that commit is green. The integrator's
+# own gates (bb2, persvati, the Mac) run more than this does (README, "What CI checks"), but this
+# run is what a stranger sees, and it must not drift from them. After pushing, wait for it:
+#   sha=$(git rev-parse HEAD); until id=$(gh run list -R emberian/pqtlsn -w ci -c $sha --json databaseId -q '.[0].databaseId') && [ -n "$id" ]; do sleep 15; done; gh run watch -R emberian/pqtlsn $id --exit-status >/dev/null && echo GREEN || echo RED; echo https://github.com/emberian/pqtlsn/actions/runs/$id
+# A red run is fixed forward before anything else lands.
+#
+# No build cache: every run is cold (about 10 minutes wall, the jobs in parallel), and nothing a
+# pull request writes can reach a run on main.
+
 on:
   push:
     branches: [main]
@@ -34,21 +43,24 @@ jobs:
         run: cargo fmt --all -- --check
       - name: clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
-      # The fast tests, by name. Not run here: the end-to-end binaries (two_party, quorum,
-      # asymmetric, suites, security, malice; 1-7 GB each, minutes),
-      # and the live-network tests (live, ignored by default). Those that inject faults need
-      # `--features fault-injection`.
+      # The fast tests, by name. Not run here: pqtlsn-mpc's end-to-end binaries (two_party, quorum,
+      # asymmetric, suites, security, malice, aes_gcm, kschedule, proved_tail, realistic,
+      # resumption, split_hybrid; 1-7 GB each, minutes; those that inject faults need
+      # `--features fault-injection`), pqtlsn-transport's whole-session test (session), and the
+      # live-network tests (live, live_llm; ignored by default).
       - name: pqtlsn-crypto
         run: cargo test --locked -p pqtlsn-crypto --lib --test mlkem_kat
       - name: pqtlsn-tls
         run: |
-          cargo test --locked -p pqtlsn-tls --lib --test wire
+          cargo test --locked -p pqtlsn-tls --lib --test wire --test sigalgs
           cargo test --locked -p pqtlsn-tls --doc
       - name: pqtlsn-mpc
         # The unit tests peak at about 2.4 GB single-threaded.
         run: |
           cargo test --locked -p pqtlsn-mpc --lib --test receipt -- --test-threads=2
           cargo test --locked -p pqtlsn-mpc --test release_masked
+      - name: pqtlsn-transport (the seat links, over loopback and the simulated network)
+        run: cargo test --locked -p pqtlsn-transport --lib --test direct --test ice --test relay --test webtransport --test wss
       - name: sol crates of this workspace (wire formats, on-chain crypto, extractor)
         run: cargo test --locked -p pqtlsn-sol-wire -p pqtlsn-sbf-crypto -p pqtlsn-sol-extract --lib --test differential --test rules --test split
       - name: docs/LAYOUTS.md is what the wire crate prints
@@ -59,13 +71,19 @@ jobs:
           cargo run --locked -q -p pqtlsn-sol-wire --example layouts -- --json | diff -u explorer/layouts.json -
           cargo run --locked -q -p pqtlsn-sol-wire --example explorer_fixtures | diff -u explorer/test/fixtures.json -
           node --test explorer/test/crypto.test.mjs explorer/test/decode.test.mjs explorer/test/sources.test.mjs explorer/test/page.test.mjs
+      - name: the seat page's scripts (no browser)
+        # seat/prove.test.mjs drives a browser and runs where Playwright is installed.
+        run: node --test seat/solana-rpc-429.test.mjs seat/wss-close.test.mjs
       - name: pqtlsn-cli
-        run: cargo build --locked -p pqtlsn-cli
+        run: |
+          cargo build --locked -p pqtlsn-cli
+          cargo test --locked -p pqtlsn-cli --bins
       - name: two-party notarization against the offline server (the crate-level example)
         run: cargo run --locked -p pqtlsn-mpc --example notarize_offline
 
-  # The Solana workspace (`sol/`): the program and the example consumer built for SBF v3 as
-  # deployed (sol/DEPLOY.md), then their tests in LiteSVM against those builds.
+  # The Solana workspace (`sol/`): every program built for SBF v3 as deployed (sol/DEPLOY.md), and
+  # the earlier builds the upgrade tests load, then every test of the workspace in LiteSVM against
+  # those builds.
   sol:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -73,6 +91,8 @@ jobs:
       # Agave's release, which carries cargo-build-sbf (it fetches platform-tools v1.53 itself).
       AGAVE_VERSION: v4.0.2
       AGAVE_SHA256: ec92ded45536d82c737b4df70404bbc052ec1711773ecb56a240c11d0d71937a
+      # The last commit of the previous request layout (v11 `PQSLREQB`), for the upgrade tests.
+      SOL_PREV_LAYOUT_COMMIT: 72b940e2c8dbc63a7dc1011da30c36b2d0e00cf0
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -93,10 +113,25 @@ jobs:
       - name: clippy
         working-directory: sol
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
-      - name: SBF builds (program, consumer, compute-unit probes, feeds)
+      - name: SBF builds (every program under sol/)
         working-directory: sol
         run: |
-          for c in program consumer bench; do
+          # The earlier builds the in-place upgrade tests load (sol/DEPLOY.md, "Upgrading in place"),
+          # first: the build with another SOL_PQTLSN_BUILDER, which the default build below replaces
+          # in the shared target.
+          (cd program && SOL_PQTLSN_BUILDER=D2ZcUbtpG5sKq7XLeB4YnpNnTGSptKCxTddoNeydzJQq \
+            cargo-build-sbf --arch v3 --sbf-out-dir ../target/deploy/upgrade/other -- --locked --ignore-rust-version)
+          mv target/deploy/upgrade/other/pqtlsn_sol_program.so target/deploy/upgrade/pqtlsn_sol_program_other_builder.so
+          # The previous request layout's program (v11), from a commit export in a target of its own:
+          # in the shared target it could come out "Fresh" with this tree's binary.
+          git -C .. fetch --no-tags --depth=1 origin "$SOL_PREV_LAYOUT_COMMIT"
+          mkdir "$RUNNER_TEMP/prev"
+          git -C .. archive "$SOL_PREV_LAYOUT_COMMIT" | tar -x -m -C "$RUNNER_TEMP/prev"
+          (cd "$RUNNER_TEMP/prev/sol/program" && CARGO_TARGET_DIR="$RUNNER_TEMP/prev-target" \
+            cargo-build-sbf --arch v3 --sbf-out-dir "$RUNNER_TEMP/prev-so" -- --locked --ignore-rust-version)
+          cp "$RUNNER_TEMP/prev-so/pqtlsn_sol_program.so" target/deploy/upgrade/pqtlsn_sol_program_v11.so
+          # This tree's programs, as deployed.
+          for c in program consumer bench escrow sentry lockfile; do
             (cd "$c" && cargo-build-sbf --arch v3 -- --locked --ignore-rust-version)
           done
           # pqtlsn-feeds as its LiteSVM tests load it: reading the base program at [0x9d; 32] on a
@@ -104,11 +139,14 @@ jobs:
           (cd feeds/program && PQTLSN_FEEDS_BASE_PROGRAM=BcGQUH7bqpdZuDGgUuDFgSAmKw2bjynjj4e29g34JJdz \
             PQTLSN_FEEDS_GENESIS=US517G5965aydkZ46HS38QLi7UQiSojurfbQfKCELFx \
             cargo-build-sbf --arch v3 --sbf-out-dir ../../target/deploy/litesvm -- --locked --ignore-rust-version)
-      - name: LiteSVM and host tests
+      - name: explorer/layouts-sol.json is what the program crates print
         working-directory: sol
-        run: |
-          cargo test --locked -p pqtlsn-sol-program -p pqtlsn-sol-consumer -p pqtlsn-sol-client --lib --test e2e --test probes --test feeds
-          cargo test --locked -p pqtlsn-feeds-read -p pqtlsn-feeds-fetch --lib
+        run: cargo run --locked -q -p pqtlsn-sol-client --example explorer_layouts | diff -u ../explorer/layouts-sol.json -
+      - name: LiteSVM and host tests (every test target of the workspace)
+        working-directory: sol
+        # `--tests` takes every test file: one added under sol/*/tests runs here without a list to
+        # extend, and fails here if this job does not build the program it loads.
+        run: cargo test --locked --workspace --lib --tests
 
   lean:
     runs-on: ubuntu-24.04
