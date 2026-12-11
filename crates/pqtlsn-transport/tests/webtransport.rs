@@ -1,4 +1,4 @@
-//! Tier 1c against the native dialer (quinn-proto in the browser's role, asking for the session
+//! The WebTransport endpoint against the native dialer (quinn-proto in the browser's role, asking for the session
 //! the way `seat/web/wt.js` does): the link carries bytes intact and in order both ways, a dialer
 //! without the ticket or with another certificate hash gets no link, and the admission bounds
 //! hold.
@@ -13,7 +13,8 @@ fn endpoint(bounds: Bounds, secret: &[u8]) -> (WtEndpoint, Registration) {
     let ep =
         WtEndpoint::bind(WtConfig { bind: "127.0.0.1:0".parse().unwrap(), public: None, secret: secret.to_vec(), admission: Admission::new(bounds) })
             .unwrap();
-    let reg = Registration { addr: ep.addr(), certhash: [0; 32], ticket: ep.ticket(), webtransport: Some(ep.offer().unwrap()) };
+    let reg = ep.registration().unwrap();
+    assert_eq!(reg.ticket, ep.ticket());
     (ep, reg)
 }
 
@@ -41,7 +42,7 @@ fn pattern(n: usize, seed: u8) -> Vec<u8> {
 #[test]
 fn webtransport_link_carries_megabytes_both_ways_in_order() {
     let (ep, reg) = endpoint(Bounds::default(), b"endpoint one");
-    assert_eq!(reg.encode().len(), 120);
+    assert_eq!(reg.encode().len(), pqtlsn_transport::registration::LEN_V4);
     let down = pattern(6 << 20, 3);
     let up = pattern(8 << 20, 11);
     let (d2, u2) = (down.clone(), up.clone());
@@ -95,14 +96,13 @@ fn a_dialer_without_the_ticket_gets_no_link_and_the_ticket_holder_does() {
 #[test]
 fn the_certificate_must_be_one_the_registration_names() {
     let (ep, reg) = endpoint(Bounds::default(), b"endpoint three");
-    let other = pqtlsn_transport::wt::offer(b"someone else", reg.webtransport.unwrap().port).unwrap();
-    let pinned_elsewhere = Registration { webtransport: Some(other), ..reg };
+    let other = pqtlsn_transport::wt::registration(b"someone else", reg.addr).unwrap();
+    let pinned_elsewhere = Registration { certhashes: other.certhashes, ..reg };
     assert!(dial(&pinned_elsewhere, here(), Duration::from_secs(3)).is_err());
     assert!(ep.accept(Duration::from_millis(200)).is_none());
     // The next epoch's hash alone is not the one served now.
-    let mut next_only = reg.webtransport.unwrap();
-    next_only.certhashes[0] = next_only.certhashes[1];
-    assert!(dial(&Registration { webtransport: Some(next_only), ..reg }, here(), Duration::from_secs(3)).is_err());
+    let next_only = Registration { certhashes: [reg.certhashes[1]; 2], ..reg };
+    assert!(dial(&next_only, here(), Duration::from_secs(3)).is_err());
 }
 
 #[test]

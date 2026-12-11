@@ -25,7 +25,6 @@ pub mod field;
 pub mod gcm;
 pub mod gf128;
 pub mod hmac_states;
-pub mod jorts;
 pub mod kdf;
 pub mod keccak;
 pub mod mldsa;
@@ -50,15 +49,84 @@ pub fn hex(bytes: &[u8]) -> String {
     s
 }
 
-/// Bytes of a hex string; panics on a malformed one (test vectors and constants only).
+/// Bytes of a hex string (either case), or `None` when it is not one: an odd length or a character
+/// that is not a hex digit. The parser for anything a user or a peer hands over.
+pub fn parse_hex(s: &str) -> Option<Vec<u8>> {
+    let s = s.as_bytes();
+    if !s.len().is_multiple_of(2) {
+        return None;
+    }
+    let v = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
+    s.chunks(2).map(|p| Some((v(p[0])? << 4) | v(p[1])?)).collect()
+}
+
+/// Exactly `N` bytes of hex ([`parse_hex`]), or `None`.
+pub fn parse_hex_array<const N: usize>(s: &str) -> Option<[u8; N]> {
+    parse_hex(s)?.try_into().ok()
+}
+
+/// Bytes of a hex test vector or constant, whitespace ignored; panics on a malformed one.
 pub fn unhex(s: &str) -> Vec<u8> {
-    let s: Vec<u8> = s.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-    assert!(s.len().is_multiple_of(2), "odd hex length");
-    let v = |c: u8| match c {
-        b'0'..=b'9' => c - b'0',
-        b'a'..=b'f' => c - b'a' + 10,
-        b'A'..=b'F' => c - b'A' + 10,
-        _ => panic!("not a hex digit"),
-    };
-    s.chunks(2).map(|p| (v(p[0]) << 4) | v(p[1])).collect()
+    let s: String = s.split_whitespace().collect();
+    parse_hex(&s).expect("not hex")
+}
+
+const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// Standard base64 with padding (RFC 4648 §4), as JSON-RPC takes a transaction.
+pub fn base64(b: &[u8]) -> String {
+    let mut s = String::with_capacity(b.len().div_ceil(3) * 4);
+    for c in b.chunks(3) {
+        let v = u32::from(c[0]) << 16 | u32::from(*c.get(1).unwrap_or(&0)) << 8 | u32::from(*c.get(2).unwrap_or(&0));
+        for i in 0..4 {
+            s.push(if i <= c.len() { BASE64[(v >> (18 - 6 * i) & 63) as usize] as char } else { '=' });
+        }
+    }
+    s
+}
+
+/// Bytes of standard base64 (RFC 4648 §4), ASCII whitespace ignored (a PEM body), padding optional
+/// but only at the end; `None` for anything else, a dangling sixth of a byte included.
+pub fn base64_decode(s: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(s.len() * 3 / 4);
+    let (mut acc, mut bits, mut pad) = (0u32, 0u32, 0usize);
+    for &c in s.iter().filter(|c| !c.is_ascii_whitespace()) {
+        if c == b'=' {
+            pad += 1;
+            continue;
+        }
+        if pad > 0 {
+            return None;
+        }
+        acc = (acc << 6) | BASE64.iter().position(|&a| a == c)? as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    (bits < 6 && pad <= 2).then_some(out)
+}
+
+#[cfg(test)]
+mod text_tests {
+    use super::*;
+
+    #[test]
+    fn hex_and_base64_round_trip_and_refuse_what_is_not_theirs() {
+        let b: Vec<u8> = (0..=255u8).collect();
+        assert_eq!(parse_hex(&hex(&b)), Some(b.clone()));
+        assert_eq!(parse_hex("0aFf"), Some(vec![10, 255]));
+        for bad in ["0", "0g", "+1", "0 1"] {
+            assert_eq!(parse_hex(bad), None, "{bad}");
+        }
+        for n in 0..8 {
+            assert_eq!(base64_decode(base64(&b[..n]).as_bytes()), Some(b[..n].to_vec()));
+        }
+        assert_eq!(base64(b"foobar"), "Zm9vYmFy");
+        assert_eq!(base64_decode(b"Zm9v\nYg=="), Some(b"foob".to_vec()));
+        assert_eq!(base64_decode(b"Zm9vY"), None, "a dangling sixth of a byte");
+        assert_eq!(base64_decode(b"Zm=9v"), None, "padding inside");
+        assert_eq!(base64_decode(b"Zm9v!"), None);
+    }
 }

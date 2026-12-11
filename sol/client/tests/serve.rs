@@ -51,7 +51,6 @@ fn null_endpoint() -> (String, std::thread::JoinHandle<(usize, usize)>) {
 #[test]
 fn serve_runs_commands_one_a_line_on_one_connection() {
     let (url, server) = null_endpoint();
-    let out = std::env::temp_dir().join(format!("pqtlsn-sol-serve-{}", std::process::id()));
     let mut child = Command::new(env!("CARGO_BIN_EXE_pqtlsn-sol"))
         .args(["serve", "--rpc", &url, "--program", "11111111111111111111111111111111"])
         .stdin(Stdio::piped())
@@ -77,11 +76,6 @@ fn serve_runs_commands_one_a_line_on_one_connection() {
     // Two commands that each read the request (and find none), on the one connection serve keeps.
     assert_eq!(ask(&format!("[\"show\",{req}]")).1, "pqtlsn-sol serve: error 1");
     assert_eq!(ask(&format!("[\"show\",{req}]")).1, "pqtlsn-sol serve: error 1");
-    // A command that succeeds, with what it prints; options given to serve come before its own.
-    let owner = "4vJ9JU1bJJE96FWSJKvHsmmFADCg4gpZQff4P3bkLKi";
-    let (printed, status) = ask(&format!("[\"local-accounts\",\"--out\",\"{}\",\"--owner\",\"{owner}\"]", out.display()));
-    assert_eq!(status, "pqtlsn-sol serve: ok");
-    assert!(!printed.is_empty() && printed.iter().all(|l| l.starts_with("--account ")), "{printed:?}");
     // `[]` runs nothing: how a client learns serve is there.
     assert_eq!(ask("[]"), (Vec::new(), "pqtlsn-sol serve: ok".to_string()));
     // Lines serve refuses, after which it serves on.
@@ -96,5 +90,4 @@ fn serve_runs_commands_one_a_line_on_one_connection() {
     assert!(err.contains("error: "), "each failure says why on standard error: {err}");
     let (conns, calls) = server.join().unwrap();
     assert_eq!((conns, calls), (1, 3), "three commands' reads on one connection");
-    let _ = std::fs::remove_dir_all(&out);
 }

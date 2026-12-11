@@ -1,7 +1,7 @@
-//! Tier 3: a prover with a public address relays for a prover without one. The browser reaches
-//! the relay (tier 1 or 1b), the NATed prover dials the relay outbound, and the relay splices the
-//! two links byte for byte: it never parses, decrypts or holds what it carries (pqtlsn's link
-//! layer seals it end to end between browser and prover).
+//! A relay for a prover without a public address. The browser seat dials the relay (WebTransport,
+//! or `wss://` where UDP is blocked: [`crate::wt`], [`crate::wss`]), the NATed prover dials the
+//! relay out over TCP, and the relay splices the two links byte for byte: it never parses, decrypts
+//! or holds what it carries (pqtlsn's link layer seals it end to end between browser and prover).
 //!
 //! **Who may use a relay.** Whom its [`ClaimCheck`] admits. The one built is [`Listed`], an
 //! operator's relay: it serves the provers whose ML-DSA-87 keys its operator listed (each proves
@@ -521,6 +521,34 @@ impl std::error::Error for Refused {}
 #[must_use]
 pub fn refusal_of(e: &io::Error) -> Option<u8> {
     e.get_ref().and_then(|r| r.downcast_ref::<Refused>()).map(|r| r.0)
+}
+
+/// The prover's side of [`join`], over TCP from `connect`: prove itself with `prove` and wait for the
+/// browser that holds `ticket`. A relay that had no such browser within its pairing timeout
+/// ([`Refusal::NoCounterpart`]), or still splices this session's last link ([`Refusal::Busy`]), is
+/// dialed again until `until`; any other refusal (the relay does not serve this prover) and a
+/// connection that fails end it.
+pub fn dial_prover(
+    connect: &dyn Fn() -> io::Result<std::net::TcpStream>,
+    request: &RequestId,
+    ticket: &Ticket,
+    prove: &dyn Fn(&[u8; 32]) -> Vec<u8>,
+    until: Instant,
+) -> io::Result<Box<dyn Link>> {
+    loop {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::Error::new(ErrorKind::TimedOut, "no browser joined through the relay in time"));
+        }
+        let s = connect()?;
+        let _ = s.set_nodelay(true);
+        match join(Box::new(TcpLink(s)), request, ticket, Some(prove), left) {
+            Err(e) if matches!(refusal_of(&e), Some(c) if c == Refusal::NoCounterpart as u8 || c == Refusal::Busy as u8) => {
+                std::thread::sleep(Duration::from_millis(500).min(until.saturating_duration_since(Instant::now())));
+            }
+            r => return r,
+        }
+    }
 }
 
 /// The context of a prover's proof to a relay ([`prover_proof`]).

@@ -1628,10 +1628,9 @@ pub(crate) fn seat_loop(
 mod tests {
     use super::*;
 
-    /// A prover's side of chain-ordered release over an empty fake chain.
-    fn fake_prover() -> Arc<dyn DeferredProver> {
-        let fake = Arc::new(crate::chain::FakeChain::default());
-        Arc::new(crate::chain::ChainProver { view: fake.clone(), committer: fake, submitter: [5; 32] })
+    /// A prover's side of deferred release over an empty in-memory application.
+    fn ledger_prover() -> Arc<dyn DeferredProver> {
+        crate::release::Ledger::new(Duration::ZERO).prover()
     }
 
     /// Review 2.2: one prover key's sessions are bounded per window, and so are those that ended
@@ -1665,97 +1664,74 @@ mod tests {
         assert_eq!(l.admit(other, &one, at(5)), Err(&b"prover over its failure budget"[..]));
     }
 
-    /// Item 6: under `prover_accounts` a chain-ordered session is served only to a listed prover
-    /// key, and only for a request whose submitter (the named prover, when the request names one)
-    /// is the Solana key its operator listed with it.
+    /// Item 6: a deferred session is admitted by the seat's application rule, which sees the
+    /// context, the session id, the prover's key and its admission block (here: only an open
+    /// context, only under the block for this session, only for a listed prover key). A
+    /// configuration the table refuses never reaches the rule: the hello refuses it with the
+    /// table's verdict, and the prover reports the table's message.
     #[test]
-    fn a_listed_prover_is_served_only_for_the_requests_it_claimed() {
-        let fake = Arc::new(crate::chain::FakeChain::default());
-        let (my_seed, their_seed) = ([5u8; 32], [6u8; 32]);
-        let solana = |seed: &[u8; 32]| ed25519_dalek::SigningKey::from_bytes(seed).verifying_key().to_bytes();
-        let (mine, theirs) = (solana(&my_seed), solana(&their_seed));
-        fake.register([9; 32], mine, 1_000, [0; 32]);
-        fake.register([8; 32], theirs, 1_000, [0; 32]);
+    fn a_deferred_session_is_admitted_by_the_seats_rule_after_the_table() {
+        use crate::release::{Ledger, LedgerSeat};
+        let ledger = Ledger::new(Duration::from_millis(10));
+        ledger.open([9; 32]);
         let key = [7u8; 32];
-        let seat = crate::chain::ChainSeat {
-            view: fake.clone(),
-            poll: Duration::from_millis(10),
-            timeout: Duration::from_millis(10),
-            releaser: fake.clone(),
-            owner: [0; 32],
-            min_seat_fee: 0,
-            signer: Arc::new(mldsa::SigningKey::from_seed(&[1; 32])),
-            prover_accounts: Some(vec![(key, mine)]),
-        };
+        let seat = LedgerSeat { ledger, provers: Some(vec![key]) };
         let notary = served(NotaryLimits { deferred: Some(Arc::new(seat)), ..NotaryLimits::default() });
         let mut cfg = Config::new(NamedGroup::X25519MlKem768, CipherSuite::ChaCha20Poly1305Sha256, Mode::TwoParty);
         cfg.release = crate::quorum::ReleaseOrder::ChainOrdered;
         let sid = [0x51; 32];
-        let check = |context: [u8; 32], prover: &[u8; 32]| {
+        let check = |context: [u8; 32], prover: &[u8; 32], proof: [u8; 32]| {
             let mut c = cfg;
             c.context = context;
-            // Each request proven by its own submitter: only the listing decides here.
-            let proof = crate::chain::submitter_proof(if context == [9; 32] { &my_seed } else { &their_seed }, &sid);
-            admit_deferred(&notary, &c, &sid, prover, &proof).map(|_| ())
+            admit_deferred(&notary, &c, &sid, prover, &proof).map(|a| a.is_some())
         };
-        let not_submitter: &[u8] = b"prover not the request's submitter";
-        assert_eq!(check([8; 32], &key), Err(not_submitter), "another key's claim");
-        assert_eq!(check([9; 32], &[3; 32]), Err(not_submitter), "an unlisted prover key");
-        // Its own claim passes this check (and meets the next: the seat holds no Jorts key here).
-        assert_ne!(check([9; 32], &key), Err(not_submitter));
-        assert!(crate::chain::VERDICTS.iter().any(|v| v.name.as_bytes() == not_submitter));
-        // System read F4: its own claim, in a suite the program never commits, is refused at the
-        // hello, before any work.
+        assert_eq!(check([8; 32], &key, Ledger::admission(&[8; 32], &sid)), Err(&b"context not open"[..]));
+        assert_eq!(check([9; 32], &key, Ledger::admission(&[9; 32], &[0x52; 32])), Err(&b"admission not proven"[..]), "another session's block");
+        assert_eq!(check([9; 32], &[3; 32], Ledger::admission(&[9; 32], &sid)), Err(&b"prover not listed"[..]));
+        assert_eq!(check([9; 32], &key, Ledger::admission(&[9; 32], &sid)), Ok(true));
+        assert_eq!(refusal_reason_with(b"prover not listed", crate::release::LEDGER_VERDICTS), crate::release::LEDGER_VERDICTS[2].why);
+        // A relayed session asks the rule nothing.
+        let relayed = Config { release: crate::quorum::ReleaseOrder::Relayed, ..cfg };
+        assert!(admit_deferred(&notary, &relayed, &sid, &[3; 32], &[]).is_ok_and(|a| a.is_none()));
+        // System read F4: a suite the table never defers is refused by the hello's own check.
         let mut aes = cfg;
         aes.context = [9; 32];
         aes.suite = CipherSuite::Aes128GcmSha256;
-        let proof = crate::chain::submitter_proof(&my_seed, &sid);
         let never = pqtlsn_sol_wire::combos::Rule::ChainSuite;
-        assert_eq!(admit_deferred(&notary, &aes, &sid, &key, &proof).map(|_| ()), Err(never.name().as_bytes()));
-        assert_eq!(refusal_reason(never.name().as_bytes()), never.why(), "the prover reports the table's message");
-        // And before the chain is read at all: the configuration by itself is the table's refusal.
         assert_eq!(check_hello(&notary, &aes, 1, b"k", "a.test").err(), Some(never.name().as_bytes()));
+        assert_eq!(refusal_reason(never.name().as_bytes()), never.why(), "the prover reports the table's message");
+        // A seat without a rule refuses every deferred session at the hello.
+        let plain = served(NotaryLimits::default());
+        assert_eq!(check_hello(&plain, &cfg, 1, b"k", "a.test").err(), Some(crate::release::NOT_SERVED.name.as_bytes()));
     }
 
-    /// Review K9 (Kimi, product path): the seat reads the chain for a hello only once the prover
-    /// has signed the session id and solved the puzzle; a hello with a bad signature, past every
-    /// check that needs no chain, costs the seat no read at all.
+    /// Review K9 (Kimi, product path): the seat asks its application about a hello only once the
+    /// prover has signed the session id and solved the puzzle; a hello with a bad signature, past
+    /// every check that needs no application, costs the application nothing. The admission block
+    /// reaches the rule as the prover sent it.
     #[test]
-    fn the_chain_is_read_only_after_the_provers_signature_and_puzzle() {
+    fn the_application_is_asked_only_after_the_provers_signature_and_puzzle() {
+        use crate::release::{Admission, Ledger, LedgerSeat, Verdict};
         use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
-        struct Counting(crate::chain::FakeChain, AtomicUsize);
-        impl crate::chain::ChainView for Counting {
-            fn cluster(&self) -> crate::chain::Cluster {
-                self.0.cluster()
-            }
-            fn account(&self, a: &[u8; 32]) -> Result<Option<Vec<u8>>> {
+        struct Counting(LedgerSeat, AtomicUsize);
+        impl DeferredSeat for Counting {
+            fn admit(&self, a: &Admission<'_>) -> std::result::Result<(Box<dyn SeatHold>, Option<[u8; 32]>), Verdict> {
                 self.1.fetch_add(1, SeqCst);
-                self.0.account(a)
+                self.0.admit(a)
             }
-            fn slot(&self) -> Result<u64> {
-                self.1.fetch_add(1, SeqCst);
-                self.0.slot()
+            fn prepares_for(&self, k: &[u8; 32]) -> Option<bool> {
+                self.0.prepares_for(k)
+            }
+            fn verdicts(&self) -> &'static [Verdict] {
+                self.0.verdicts()
             }
         }
-        let view = Arc::new(Counting(crate::chain::FakeChain::default(), AtomicUsize::new(0)));
-        let seat = crate::chain::ChainSeat {
-            view: view.clone(),
-            poll: Duration::from_millis(10),
-            timeout: Duration::from_millis(10),
-            releaser: Arc::new(crate::chain::FakeChain::default()),
-            owner: [0; 32],
-            min_seat_fee: 0,
-            signer: Arc::new(mldsa::SigningKey::from_seed(&[1; 32])),
-            prover_accounts: None,
-        };
-        let notary = Arc::new(served(NotaryLimits { deferred: Some(Arc::new(seat)), ..NotaryLimits::default() }));
+        let ledger = Ledger::new(Duration::from_millis(10));
+        let seat = Arc::new(Counting(LedgerSeat { ledger: ledger.clone(), provers: None }, AtomicUsize::new(0)));
+        let notary = Arc::new(served(NotaryLimits { deferred: Some(seat.clone()), ..NotaryLimits::default() }));
         let mut cfg = Config::new(NamedGroup::X25519MlKem768, CipherSuite::ChaCha20Poly1305Sha256, Mode::TwoParty);
         cfg.release = crate::quorum::ReleaseOrder::ChainOrdered;
         cfg.context = [9; 32];
-        // The request's submitter is a Solana (Ed25519) key; another key's signature, or none,
-        // gets no session for it.
-        let (claimant, stranger) = ([0x41u8; 32], [0x42u8; 32]);
-        let submitter = ed25519_dalek::SigningKey::from_bytes(&claimant).verifying_key().to_bytes();
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let at = l.local_addr().unwrap();
         let n2 = notary.clone();
@@ -1765,38 +1741,36 @@ mod tests {
             }
         });
         let id = mldsa::SigningKey::from_seed(&[2; 32]);
-        // `solana`: the Solana key that signs the session id after the puzzle (none: an empty block).
-        let hello_as = |good: bool, solana: Option<&[u8; 32]>| -> Vec<u8> {
+        // `proof`: the admission block, from the session id (none: an empty block).
+        let hello_as = |good: bool, proof: Option<&dyn Fn(&[u8; 32]) -> Vec<u8>>| -> Vec<u8> {
             let mut s = TcpStream::connect(at).unwrap();
             let cfg_bytes = encode_config(&cfg);
             let nonce = [3u8; 32];
             for b in [&MAGIC[..], &cfg_bytes, &id.public_key(), &nonce, b"a.test"] {
                 write_block(&mut s, b).unwrap();
             }
-            assert_eq!(read_block(&mut s, 256).unwrap(), b"ok", "past every check that needs no chain");
+            assert_eq!(read_block(&mut s, 256).unwrap(), b"ok", "past every check that needs no application");
             let (key, their_nonce) = (read_block(&mut s, 4096).unwrap(), read_block(&mut s, 32).unwrap());
             let bits = read_block(&mut s, 1).unwrap()[0];
             let sid = session_id(&cfg_bytes, &id.public_key(), &nonce, &key, &their_nonce, "a.test");
             let signed = if good { sid } else { [0; 32] };
             write_block(&mut s, &id.sign(&signed, HELLO_CONTEXT, &mut Prg::from_os())).unwrap();
             write_block(&mut s, &crate::daemon::solve_puzzle(&sid, bits).to_le_bytes()).unwrap();
-            write_block(&mut s, &solana.map_or_else(Vec::new, |k| crate::chain::submitter_proof(k, &sid).to_vec())).unwrap();
+            write_block(&mut s, &proof.map_or_else(Vec::new, |p| p(&sid))).unwrap();
             read_block(&mut s, 256).unwrap_or_default()
         };
-        let hello = |good: bool| hello_as(good, Some(&claimant));
-        let verdict = hello(false);
-        assert_eq!(verdict, b"bad signature");
-        assert_eq!(view.1.load(SeqCst), 0, "no chain read for an unauthenticated hello");
-        let verdict = hello(true);
-        assert_eq!(verdict, b"request not open", "the request is read once the prover proved itself");
-        assert!(view.1.load(SeqCst) > 0);
-        // Claimed by `claimant`: a hello without its Solana signature, or with another key's, is
-        // refused before admission; the claimant's passes to the checks after it (this seat holds
-        // no Jorts key, so it is not the request's seat).
-        view.0.register([9; 32], submitter, 1_000, [0; 32]);
-        assert_eq!(hello_as(true, None), b"submitter not proven", "no Solana signature");
-        assert_eq!(hello_as(true, Some(&stranger)), b"submitter not proven", "a stranger's");
-        assert_eq!(hello_as(true, Some(&claimant)), b"not the request's seat", "the claimant's: past the submitter check");
+        let ours = |sid: &[u8; 32]| Ledger::admission(&[9; 32], sid).to_vec();
+        let theirs = |sid: &[u8; 32]| Ledger::admission(&[8; 32], sid).to_vec();
+        assert_eq!(hello_as(false, Some(&ours)), b"bad signature");
+        assert_eq!(seat.1.load(SeqCst), 0, "the application is not asked about an unauthenticated hello");
+        assert_eq!(hello_as(true, Some(&ours)), b"context not open", "asked once the prover proved itself");
+        assert_eq!(seat.1.load(SeqCst), 1);
+        ledger.open([9; 32]);
+        assert_eq!(hello_as(true, None), b"admission not proven", "no admission block");
+        assert_eq!(hello_as(true, Some(&theirs)), b"admission not proven", "another context's block");
+        let admitted = hello_as(true, Some(&ours));
+        assert!(!crate::release::LEDGER_VERDICTS.iter().any(|v| v.name.as_bytes() == admitted), "admitted: {:?}", String::from_utf8_lossy(&admitted));
+        assert_eq!(seat.1.load(SeqCst), 4);
     }
 
     /// Review K8 (Kimi, product path): a seat that accepts the connection and never answers ends
@@ -1834,7 +1808,13 @@ mod tests {
     fn a_prover_refuses_a_far_end_that_is_not_its_seat_before_it_signs() {
         let seat = mldsa::SigningKey::from_seed(&[1; 32]);
         let impostor = mldsa::SigningKey::from_seed(&[0x66; 32]).public_key();
-        let (seat_chain, seat_sha3) = (crate::chain::link_key_hash(&seat.public_key()), pqtlsn_crypto::keccak::sha3_256(&seat.public_key()));
+        let (seat_chain, seat_sha3) = (
+            {
+                use pqtlsn_wire::Keccak;
+                pqtlsn_crypto::keccak::Keccak256.hash(&seat.public_key())
+            },
+            pqtlsn_crypto::keccak::sha3_256(&seat.public_key()),
+        );
         let mut cfg = Config::new(NamedGroup::X25519MlKem768, CipherSuite::ChaCha20Poly1305Sha256, Mode::TwoParty);
         cfg.release = crate::quorum::ReleaseOrder::ChainOrdered;
         cfg.context = [9; 32];
@@ -1864,7 +1844,7 @@ mod tests {
             let (at, t) = far_end(key);
             let id = mldsa::SigningKey::from_seed(&[2; 32]);
             let policy = FlightPolicy::web("a.test".to_string(), 0);
-            let r = connect_prover_within(cfg, policy, TcpStream::connect(at).unwrap(), id, Some(fake_prover()), pin, Duration::from_secs(1));
+            let r = connect_prover_within(cfg, policy, TcpStream::connect(at).unwrap(), id, Some(ledger_prover()), pin, Duration::from_secs(1));
             (r.err(), t.join().unwrap())
         };
         // Another key than the seat's, under the chain's name for it and under an operator's pin.
@@ -1986,7 +1966,8 @@ mod tests {
         };
         assert_eq!(with(0, 2), Some(&b"configuration version"[..]));
         assert_eq!(decode_config(&b[..CONFIG_LEN - 1]).err(), Some(&b"malformed configuration"[..]));
-        for (at, x) in [(5, 0), (10, 2), (44, 2), (45, 7), (48, 2)] {
+        // The engine (3 and 4 retired), seal_links, the split (7), a quorum of one with threshold 2.
+        for (at, x) in [(5, 0), (5, 3), (5, 4), (10, 2), (44, 7), (47, 2)] {
             assert_eq!(with(at, x), Some(&b"malformed configuration"[..]), "byte {at} = {x}");
         }
     }
@@ -2078,18 +2059,9 @@ mod tests {
         let p = || Prepared::new(1, 1, Duration::from_secs(30));
         let stranger = || mldsa::SigningKey::from_seed(&[3; 32]);
         let listed_other = Some(vec![[9u8; 32]]);
-        let paired = |pairs: Vec<([u8; 32], [u8; 32])>| -> Option<Arc<dyn DeferredSeat>> {
-            let fake = Arc::new(crate::chain::FakeChain::default());
-            Some(Arc::new(crate::chain::ChainSeat {
-                view: fake.clone(),
-                poll: Duration::from_millis(10),
-                timeout: Duration::from_millis(10),
-                releaser: fake,
-                owner: [0; 32],
-                min_seat_fee: 0,
-                signer: Arc::new(mldsa::SigningKey::from_seed(&[1; 32])),
-                prover_accounts: Some(pairs),
-            }))
+        let paired = |provers: Vec<[u8; 32]>| -> Option<Arc<dyn DeferredSeat>> {
+            let ledger = crate::release::Ledger::new(Duration::from_millis(10));
+            Some(Arc::new(crate::release::LedgerSeat { ledger, provers: Some(provers) }))
         };
         let digest = pqtlsn_crypto::keccak::sha3_256(&stranger().public_key());
         let cases: Vec<(NotaryLimits, Option<&str>)> = vec![
@@ -2098,17 +2070,10 @@ mod tests {
             (NotaryLimits { prepared: Some(p()), provers: listed_other, ..NotaryLimits::default() }, Some(refusal_reason(b"prover not served"))),
             (NotaryLimits { prepared: Some(Prepared { puzzle_bits: 6, ..p() }), ..NotaryLimits::default() }, None),
             (NotaryLimits { prepared: Some(p()), provers: Some(vec![digest]), ..NotaryLimits::default() }, None),
-            (NotaryLimits { prepared: Some(p()), deferred: paired(vec![(digest, [1; 32])]), ..NotaryLimits::default() }, None),
+            (NotaryLimits { prepared: Some(p()), deferred: paired(vec![digest]), ..NotaryLimits::default() }, None),
             // Paired keys only, where the operator paired keys: a stranger's puzzle buys nothing
             // (the pairing is read under deferred release, which this session does not ask for).
-            (
-                NotaryLimits {
-                    prepared: Some(Prepared { puzzle_bits: 6, ..p() }),
-                    deferred: paired(vec![([9; 32], [1; 32])]),
-                    ..NotaryLimits::default()
-                },
-                None,
-            ),
+            (NotaryLimits { prepared: Some(Prepared { puzzle_bits: 6, ..p() }), deferred: paired(vec![[9; 32]]), ..NotaryLimits::default() }, None),
         ];
         for (i, (limits, want)) in cases.into_iter().enumerate() {
             let (at, t) = seat(limits, 1);

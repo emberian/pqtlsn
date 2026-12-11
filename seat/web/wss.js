@@ -1,7 +1,7 @@
 // The fallback when UDP is blocked: a pqtlsn prover's wss://<ip>:<port>/pqtlsn/<ticket> listener
 // (its certificate is a short-lived WebPKI IP-address certificate; it opens a link only for the
 // path of its registration's ticket). Dependency-free; the prover's end
-// is crates/pqtlsn-transport/src/wss.rs. Same byte-stream shape as rtc-direct.js's byteStream:
+// is crates/pqtlsn-transport/src/wss.rs. Same byte-stream shape as wt.js's:
 //   send(Uint8Array) -> bool, onbytes = (Uint8Array) => {}, queue, onclose, close(), queued()
 // The TLS here is trusted for nothing: pqtlsn's link layer authenticates the prover by its ML-DSA
 // key and seals every byte.

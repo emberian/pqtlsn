@@ -64,9 +64,11 @@
 
 use crate::attest::{self, SeatArg};
 use crate::pcs::{self, CaType, TcbSet};
+use crate::read_keypair;
 use crate::rpc::{Res, Rpc};
 use crate::v1_transaction;
 use pqtlsn_attest::host::{CollateralV3, HostSha};
+use pqtlsn_crypto::{hex, parse_hex_array};
 use solana_address::Address;
 use solana_instruction::Instruction;
 use solana_keypair::Keypair;
@@ -101,7 +103,7 @@ impl Args {
         self.0.get(k).map_or(Ok(default), |v| v.parse().map_err(|_| format!("--{k}: not a number")))
     }
     fn hex<const N: usize>(&self, k: &str) -> Res<[u8; N]> {
-        unhex(self.get(k)?).and_then(|v| v.try_into().ok()).ok_or(format!("--{k}: not {N} bytes of hex"))
+        parse_hex_array(self.get(k)?).ok_or(format!("--{k}: not {N} bytes of hex"))
     }
     fn read(&self, k: &str) -> Res<Vec<u8>> {
         let p = self.get(k)?;
@@ -123,24 +125,6 @@ impl Args {
     fn now(&self) -> Res<i64> {
         Ok(self.0.get("now").map(|v| v.parse()).transpose().map_err(|_| "--now: Unix seconds")?.unwrap_or_else(pcs::unix_now))
     }
-}
-
-fn unhex(s: &str) -> Option<Vec<u8>> {
-    if !s.len().is_multiple_of(2) {
-        return None;
-    }
-    (0..s.len()).step_by(2).map(|i| s.get(i..i + 2).and_then(|h| u8::from_str_radix(h, 16).ok())).collect()
-}
-
-fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
-}
-
-fn keypair(path: &str) -> Res<Keypair> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
-    let bytes: Vec<u8> = serde_json::from_str(&text).map_err(|e| format!("{path}: {e}"))?;
-    let secret: [u8; 32] = bytes.get(..32).and_then(|s| s.try_into().ok()).ok_or(format!("{path}: not a keypair"))?;
-    Ok(Keypair::new_from_array(secret))
 }
 
 /// Sign `ixs` as one v1 transaction paid by `payer` (and signed by it alone), send and wait for
@@ -230,7 +214,7 @@ fn collateral_file(c: &CollateralV3, set: TcbSet) -> Res<String> {
 /// `HEX` or `HEX:platform|processor` (or the CA from `--ca`).
 fn fmspc_ca(s: &str, ca: Option<&str>) -> Res<([u8; 6], CaType)> {
     let (f, c) = s.split_once(':').map_or((s, ca), |(f, c)| (f, Some(c)));
-    let fmspc = unhex(f).and_then(|v| v.try_into().ok()).ok_or(format!("{f}: an FMSPC is 6 bytes of hex"))?;
+    let fmspc = parse_hex_array(f).ok_or(format!("{f}: an FMSPC is 6 bytes of hex"))?;
     Ok((fmspc, c.map_or(Ok(CaType::Platform), CaType::parse)?))
 }
 
@@ -283,7 +267,7 @@ fn post(a: &Args) -> Res<()> {
     let s = collateral(a, now)?;
     println!("{}", s.describe()?);
     let rpc = Rpc::new(a.get("rpc")?);
-    post_collateral(&rpc, &a.addr("program")?, &keypair(a.get("keypair")?)?, &s.c, &a.root()?, now).map(|_| ())
+    post_collateral(&rpc, &a.addr("program")?, &read_keypair(a.get("keypair")?)?, &s.c, &a.root()?, now).map(|_| ())
 }
 
 /// The longest interval `keep` takes: a registration is refused against collateral issued more
@@ -308,7 +292,7 @@ fn keep_interval(every_s: u64) -> Res<std::time::Duration> {
 
 fn keep(a: &Args) -> Res<()> {
     let rpc = Rpc::new(a.get("rpc")?);
-    let (program, payer) = (a.addr("program")?, keypair(a.get("keypair")?)?);
+    let (program, payer) = (a.addr("program")?, read_keypair(a.get("keypair")?)?);
     let platforms = a.get("fmspc")?.split(',').map(|s| fmspc_ca(s.trim(), None)).collect::<Res<Vec<_>>>()?;
     let every = keep_interval(a.num("every-s", KEEP_EVERY_S)?)?;
     let set = a.tcb_set()?;
@@ -370,7 +354,7 @@ pub fn register_attested_seat(v: &[String]) -> Res<()> {
     let a = Args::parse(v)?;
     let rpc = Rpc::new(a.get("rpc")?);
     let program = a.addr("program")?;
-    let owner = keypair(a.get("owner")?)?;
+    let owner = read_keypair(a.get("owner")?)?;
     let quote = a.read("quote")?;
     let root = a.root()?;
     let pk: [u8; 40] = a.hex("pk")?;

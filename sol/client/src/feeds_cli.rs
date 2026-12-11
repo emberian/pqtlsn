@@ -43,8 +43,10 @@
 //! line per round on standard output.
 
 use crate::feeds::{FeedsIx, HostPda, Topic};
+use crate::read_keypair;
 use crate::rpc::{Res, Rpc};
 use crate::{dregg_mint, v1_transaction, Ix, LEGACY_MAX};
+use pqtlsn_crypto::{hex, parse_hex_array};
 use pqtlsn_feeds_read::layout::{latest as la, sponsorship as sp, tally as ta, topic as tp};
 use pqtlsn_feeds_read::{agree, median, Account, Pins};
 use pqtlsn_sol_extract::{Query, Seg, TYPE_BOOL, TYPE_NUMBER, TYPE_RAW, TYPE_STRING};
@@ -97,24 +99,8 @@ impl Args {
         self.0.get(k).map_or(Ok(default), |v| v.parse().map_err(|_| format!("--{k}: not a number")))
     }
     fn hex32s(&self, k: &str) -> Res<Vec<[u8; 32]>> {
-        self.get(k)?.split(',').map(|s| unhex32(s.trim()).ok_or(format!("--{k}: not 32 bytes of hex"))).collect()
+        self.get(k)?.split(',').map(|s| parse_hex_array(s.trim()).ok_or(format!("--{k}: not 32 bytes of hex"))).collect()
     }
-}
-
-fn unhex32(s: &str) -> Option<[u8; 32]> {
-    let v: Option<Vec<u8>> = (0..s.len()).step_by(2).map(|i| s.get(i..i + 2).and_then(|h| u8::from_str_radix(h, 16).ok())).collect();
-    v?.try_into().ok()
-}
-
-fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
-}
-
-fn keypair(path: &str) -> Res<Keypair> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
-    let bytes: Vec<u8> = serde_json::from_str(&text).map_err(|e| format!("{path}: {e}"))?;
-    let secret: [u8; 32] = bytes.get(..32).and_then(|s| s.try_into().ok()).ok_or(format!("{path}: not a keypair"))?;
-    Ok(Keypair::new_from_array(secret))
 }
 
 /// A binary beside this one, else on `PATH`.
@@ -134,7 +120,7 @@ impl Ctx {
         Ok(Self {
             rpc: Rpc::new(a.get("rpc")?.split(',').next().unwrap_or_default()),
             f: FeedsIx { program: a.addr("feeds")?, base },
-            me: keypair(a.get("keypair")?)?,
+            me: read_keypair(a.get("keypair")?)?,
         })
     }
 
@@ -509,7 +495,7 @@ fn keep_one(a: &Args, c: &Ctx, t: &Topic, topic: &Address, work: &Path) -> Res<s
     let seat = a.addr("seat")?;
     let me = c.me.pubkey();
     let token = if a.has("token") { a.addr("token")? } else { crate::associated_token(&me, &dregg_mint()) };
-    let spki = unhex32(a.get("spki")?).ok_or("--spki: the server key's SHA-256, 32 bytes of hex")?;
+    let spki = parse_hex_array(a.get("spki")?).ok_or("--spki: the server key's SHA-256, 32 bytes of hex")?;
     let (slot, _) = c.rpc.clock()?;
     let terms = pqtlsn_sol_wire::ix::CreateRequest {
         nonce: slot,
@@ -640,17 +626,17 @@ fn keep(a: &Args) -> Res<()> {
 /// Key `i` of a source's tree from its 32-byte secret: the secret seed
 /// `Keccak("pqtlsn-feeds/k/sk" ‖ secret ‖ i)` and the public seed, the first 20 bytes of
 /// `Keccak("pqtlsn-feeds/k/pk-seed" ‖ secret ‖ i)`. About a million Keccak calls.
-fn source_jorts_key(secret: &[u8; 32], i: u8) -> pqtlsn_crypto::jorts::JortsKey {
+fn source_jorts_key(secret: &[u8; 32], i: u8) -> pqtlsn_sol_seat::jorts::JortsKey {
     use pqtlsn_wire::Keccak;
     let h = pqtlsn_crypto::keccak::Keccak256;
     let sk = h.hashv(&[b"pqtlsn-feeds/k/sk", secret, &[i]]);
     let pk: [u8; 20] = h.hashv(&[b"pqtlsn-feeds/k/pk-seed", secret, &[i]])[..20].try_into().expect("20");
-    pqtlsn_crypto::jorts::JortsKey::generate(sk, pk)
+    pqtlsn_sol_seat::jorts::JortsKey::generate(sk, pk)
 }
 
 fn read_secret(path: &str) -> Res<[u8; 32]> {
     let t = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
-    unhex32(t.trim()).ok_or(format!("{path}: 32 bytes of hex (openssl rand -hex 32)"))
+    parse_hex_array(t.trim()).ok_or(format!("{path}: 32 bytes of hex (openssl rand -hex 32)"))
 }
 
 /// The tree's 64 public keys, kept beside the secret (`<seed-file>.keys`, one hex key a line) so a

@@ -15,4 +15,7 @@ pqtlsn-mpc = { path = "../../crates/pqtlsn-mpc" }
 pqtlsn-tls = { path = "../../crates/pqtlsn-tls" }
 pqtlsn-host = { path = "../../crates/pqtlsn-host" }
 pqtlsn-sol-wire = { path = "../../crates/pqtlsn-sol-wire" }
+# The chain-ordered seat's rule and release key (sol-pqtlsn), until this crate joins the sol
+# workspace (split stage 1's directory moves).
+pqtlsn-sol-seat = { path = "../../sol/seat-lib" }
 zeroize = { workspace = true }

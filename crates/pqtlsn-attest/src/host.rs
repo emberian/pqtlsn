@@ -7,6 +7,7 @@ use crate::quote::Quote;
 use crate::verify::{self, Attested, Collateral};
 use crate::x509::{self, Cert, Crl};
 use crate::{Error, Result};
+use pqtlsn_crypto::hex;
 use std::boxed::Box;
 use std::string::String;
 use std::vec::Vec;
@@ -40,17 +41,6 @@ impl crate::P256 for HostP256 {
     }
 }
 
-fn b64(c: u8) -> Option<u32> {
-    Some(u32::from(match c {
-        b'A'..=b'Z' => c - b'A',
-        b'a'..=b'z' => c - b'a' + 26,
-        b'0'..=b'9' => c - b'0' + 52,
-        b'+' => 62,
-        b'/' => 63,
-        _ => return None,
-    }))
-}
-
 /// The DER certificates of a PEM chain, in order.
 pub fn pem_certs(pem: &[u8]) -> Result<Vec<Vec<u8>>> {
     const BEGIN: &[u8] = b"-----BEGIN CERTIFICATE-----";
@@ -63,25 +53,7 @@ pub fn pem_certs(pem: &[u8]) -> Result<Vec<Vec<u8>>> {
         let j = rest.windows(END.len()).position(|w| w == END).ok_or(bad)?;
         let (body, after) = rest.split_at(j);
         rest = &after[END.len()..];
-        let mut der = Vec::new();
-        let (mut acc, mut bits) = (0u32, 0u32);
-        let mut pad = 0;
-        for &c in body.iter().filter(|c| !c.is_ascii_whitespace()) {
-            if c == b'=' {
-                pad += 1;
-                continue;
-            }
-            if pad > 0 {
-                return Err(bad);
-            }
-            acc = (acc << 6) | b64(c).ok_or(bad)?;
-            bits += 6;
-            if bits >= 8 {
-                bits -= 8;
-                der.push((acc >> bits) as u8);
-            }
-        }
-        out.push(der);
+        out.push(pqtlsn_crypto::base64_decode(body).ok_or(bad)?);
     }
     if out.is_empty() {
         return Err(bad);
@@ -102,18 +74,12 @@ pub struct CollateralV3 {
     pub qe_identity_signature: [u8; 64],
 }
 
-fn unhex(s: &str) -> Result<Vec<u8>> {
-    if !s.len().is_multiple_of(2) {
-        return Err(Error::Malformed("hex"));
-    }
-    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).map_err(|_| Error::Malformed("hex"))).collect()
-}
-
 impl CollateralV3 {
     /// From `dcap-qvl`'s JSON (byte fields hex-encoded).
     pub fn from_json(text: &str) -> Result<Self> {
         let v: serde_json::Value = serde_json::from_str(text).map_err(|_| Error::Malformed("collateral JSON"))?;
         let s = |k: &str| v.get(k).and_then(|x| x.as_str()).map(String::from).ok_or(Error::Malformed("collateral field"));
+        let unhex = |t: &str| pqtlsn_crypto::parse_hex(t).ok_or(Error::Malformed("hex"));
         let sig = |k: &str| -> Result<[u8; 64]> { unhex(&s(k)?)?.try_into().map_err(|_| Error::Malformed("collateral signature")) };
         Ok(Self {
             pck_crl_issuer_chain: s("pck_crl_issuer_chain")?,
@@ -132,7 +98,6 @@ impl CollateralV3 {
     /// reads back exactly: the signed documents travel as the strings Intel served.
     #[must_use]
     pub fn to_json(&self) -> String {
-        let hex = |b: &[u8]| b.iter().map(|x| std::format!("{x:02x}")).collect::<String>();
         let v = serde_json::json!({
             "pck_crl_issuer_chain": self.pck_crl_issuer_chain,
             "root_ca_crl": hex(&self.root_ca_crl),

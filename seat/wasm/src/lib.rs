@@ -8,13 +8,13 @@
 //! and dropped with the instance; nothing is written to storage (the Jorts leaf state is in memory:
 //! the key dies with the tab, so no leaf can sign twice). The ML-DSA-87 key seals the link and
 //! signs the statement; the Jorts key signs this seat's chain-ordered release
-//! (`Identity::release_jorts`), which only a chain-ordered session makes.
+//! (`pqtlsn_sol_seat::release_key`), which only a chain-ordered session makes.
 //!
 //! **Chain-ordered** (the arguments name RPC endpoints): the page first creates this seat's
 //! account on-chain from the Jorts key [`seat_keygen`] reports, owned by the page's Solana key
 //! (`owner=`). The seat then serves only a session whose request account (in the prover's hello)
 //! is claimed, open, of the watched program, pays at least `min_seat_fee=`, and names a seat that
-//! holds this seat's Jorts key and owner (`pqtlsn_mpc::chain::admit`): a request that does not
+//! holds this seat's Jorts key and owner (`pqtlsn_sol_seat::chain::ChainSeat`): a request that does not
 //! name this tab's seat is refused before any work. It reads the chain itself from the endpoints
 //! the user chose (never from the prover), waits for the submitter's commitment, and hands the
 //! signed `Release` instruction to the page ([`HostReleaser`]), which signs the transaction with
@@ -46,17 +46,19 @@
 
 #![cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 
+use pqtlsn_crypto::hex;
 use pqtlsn_crypto::keccak::sha3_256;
 use pqtlsn_crypto::mldsa;
 use pqtlsn_crypto::platform::{Duration, Instant};
 use pqtlsn_crypto::rng::Prg;
-use pqtlsn_mpc::chain::{base58, base58_decode, ChainSeat, Cluster, Commitment, Releaser, RpcChain};
 use pqtlsn_mpc::daemon::Deadlines;
 use pqtlsn_mpc::error::{MpcError, Result as MpcResult};
-use pqtlsn_mpc::identity::{jorts_key_from_seed, Identity, JortsSeat, SeatIdentity};
+use pqtlsn_mpc::identity::Identity;
 use pqtlsn_mpc::net::Link;
 use pqtlsn_mpc::remote::{serve_notary_link_under, NotaryConfig, NotaryLimits};
 use pqtlsn_mpc::session::Engine;
+use pqtlsn_sol_seat::chain::{base58, base58_decode, ChainSeat, Cluster, Commitment, Releaser, RpcChain};
+use pqtlsn_sol_seat::release_key::{jorts_key_from_seed, JortsSeat};
 use pqtlsn_tls::flight::FlightPolicy;
 use std::fmt::Write as _;
 use std::sync::{Arc, Mutex};
@@ -85,10 +87,6 @@ impl Link for HostLink {
     fn close(&mut self) {
         pqtlsn_host::close(self.0);
     }
-}
-
-fn hex(b: &[u8]) -> String {
-    pqtlsn_crypto::hex(b)
 }
 
 fn ms(d: Duration) -> f64 {
@@ -181,7 +179,7 @@ fn parse_args(text: &str) -> Result<Args, String> {
 /// (`pqtlsn_sol_wire::ix::release`) for the request account, which the page puts in a transaction
 /// (`[payer s w, request w, seat w]`, the seat being the account the page created), signs with
 /// the user's wallet and sends. It returns once the page has it; what decides whether the release
-/// landed is the request account, which `pqtlsn_mpc::chain::post_until_seen` reads from the
+/// landed is the request account, which `pqtlsn_sol_seat::chain::post_until_seen` reads from the
 /// user's endpoints, handing the page the same signed release again until it shows (the page
 /// sends a repeat only once the earlier transaction has failed or expired).
 struct HostReleaser;
@@ -198,7 +196,8 @@ impl Releaser for HostReleaser {
 
 /// This instance's keys, made once.
 struct Keys {
-    identity: Arc<SeatIdentity>,
+    identity: Arc<mldsa::SigningKey>,
+    release_key: Arc<JortsSeat>,
     report: String,
 }
 
@@ -217,21 +216,21 @@ fn keys() -> Arc<Keys> {
     let jorts_key = jorts_key_from_seed(&seed);
     seed.zeroize();
     let jorts_ms = ms(t.elapsed());
-    let jorts = JortsSeat::new(jorts_key, None).expect("no journal: nothing to open");
-    let identity = Arc::new(SeatIdentity { mldsa: mldsa_key, jorts: Some(jorts) });
-    let key_sha3 = hex(&sha3_256(&identity.public_key()));
-    let jorts_pk = hex(&identity.jorts_public_key().expect("held"));
+    let release_key = Arc::new(JortsSeat::new(jorts_key, None).expect("no journal: nothing to open"));
+    let identity = Arc::new(mldsa_key);
+    let key_sha3 = hex(&sha3_256(&Identity::public_key(&*identity)));
+    let jorts_pk = hex(&release_key.public_key());
     let report = format!(
         "{{\"event\":\"keys\",\"mldsa87_sha3\":\"{key_sha3}\",\"mldsa87_keygen_ms\":{mldsa_ms:.1},\"jorts_pk\":\"{jorts_pk}\",\"jorts_keygen_ms\":{jorts_ms:.1}}}"
     );
     pqtlsn_host::log_line(&report);
-    let k = Arc::new(Keys { identity, report });
+    let k = Arc::new(Keys { identity, release_key, report });
     *held = Some(k.clone());
     k
 }
 
-/// The chain this seat reads, from the user's endpoints; its releases signed by `signer`.
-fn chain_seat(c: &ChainArgs, signer: Arc<dyn pqtlsn_mpc::identity::Identity>) -> MpcResult<ChainSeat> {
+/// The chain this seat reads, from the user's endpoints; its releases signed by `release_key`.
+fn chain_seat(c: &ChainArgs, release_key: Arc<JortsSeat>) -> MpcResult<ChainSeat> {
     let endpoints: Vec<&str> = c.rpc.iter().map(String::as_str).collect();
     let genesis = match c.genesis {
         Some(g) => g,
@@ -252,7 +251,7 @@ fn chain_seat(c: &ChainArgs, signer: Arc<dyn pqtlsn_mpc::identity::Identity>) ->
         releaser: Arc::new(HostReleaser),
         owner: c.owner,
         min_seat_fee: c.min_seat_fee,
-        signer,
+        release_key,
         prover_accounts: None,
     })
 }
@@ -265,9 +264,9 @@ fn serve(link: u32, args: &str) -> String {
     };
     let k = keys();
     let identity = k.identity.clone();
-    let key_sha3 = hex(&sha3_256(&identity.public_key()));
-    let jorts_pk = hex(&identity.jorts_public_key().expect("held"));
-    let deferred = match args.chain.as_ref().map(|c| chain_seat(c, identity.clone())).transpose() {
+    let key_sha3 = hex(&sha3_256(&Identity::public_key(&*identity)));
+    let jorts_pk = hex(&k.release_key.public_key());
+    let deferred = match args.chain.as_ref().map(|c| chain_seat(c, k.release_key.clone())).transpose() {
         Ok(c) => c.map(|c| Arc::new(c) as Arc<dyn pqtlsn_mpc::release::DeferredSeat>),
         Err(e) => return format!("{{\"ok\":false,\"error\":{}}}", json_str(&format!("chain: {e}"))),
     };
@@ -313,7 +312,7 @@ fn serve(link: u32, args: &str) -> String {
                 None => out.push_str(",\"signed\":false}"),
                 Some(m) => {
                     // The Jorts key signs only a chain-ordered release of this seat's share
-                    // (`Identity::release_jorts`); a relayed session releases over the link.
+                    // (`pqtlsn_sol_seat::release_key`); a relayed session releases over the link.
                     let _ = write!(
                         out,
                         ",\"signed\":true,\"statement_digest\":\"{}\",\"jorts_used\":{}}}",
@@ -359,10 +358,10 @@ pub unsafe extern "C" fn seat_create_seat(owner: *const u8, genesis: *const u8, 
     let owner: [u8; 32] = std::slice::from_raw_parts(owner, 32).try_into().expect("32 bytes");
     let genesis = std::slice::from_raw_parts(genesis, 32);
     let genesis: [u8; 32] = genesis.try_into().expect("32 bytes");
-    let pk = keys().identity.jorts_public_key().expect("held");
+    let pk = keys().release_key.public_key();
     // The seat account names this instance's link key, the key its hello presents: the prover
     // of a request naming the seat runs with no other.
-    let link_key = seat::link_key_hash(&pqtlsn_crypto::keccak::Keccak256, &keys().identity.public_key());
+    let link_key = seat::link_key_hash(&pqtlsn_crypto::keccak::Keccak256, &Identity::public_key(&*keys().identity));
     let mut data = Vec::with_capacity(1 + seat::CREATE_LEN);
     data.push(pqtlsn_sol_wire::ix::CREATE_SEAT);
     data.extend_from_slice(&seat::created(&genesis, &pk, expiry_slot, &link_key));

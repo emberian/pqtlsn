@@ -42,7 +42,7 @@ on-chain when the seat releases: never ask for a response carrying anything you 
 <label for="pointer">JSON pointer of the value<input id="pointer" value="/result/unixtime"></label>
 <label for="type">Its type<select id="type"><option>number</option><option>string</option><option>bool</option><option>raw</option></select></label>
 <label for="seat">The seat account (base58): the one seat that runs the session and releases the key<input id="seat"></label>
-<label for="reach">How the prover reaches it<select id="reach"><option value="direct">a seat in a browser tab (WebRTC Direct to this machine)</option><option value="tcp">a seat daemon at a TCP address</option></select></label>
+<label for="reach">How the prover reaches it<select id="reach"><option value="direct">a seat in a browser tab (WebTransport to this machine)</option><option value="tcp">a seat daemon at a TCP address</option></select></label>
 <label for="seat-tcp" id="seat-tcp-label" class="hidden">The seat daemon's address (host:port; it must resolve to public addresses)<input id="seat-tcp"></label>
 <label for="seat-fee">Seat fee (DREGG base units; at most this bridge's cap)<input id="seat-fee" value="300000000"></label>
 <label for="deadline">Deadline, in slots from now (empty: the client's default)<input id="deadline"></label>

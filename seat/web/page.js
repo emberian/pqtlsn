@@ -5,25 +5,18 @@
 //
 // In the fragment (never sent to any server; the registration is a secret: its ticket admits the
 // seat, crates/pqtlsn-transport/src/registration.rs):
-//   #direct=<hex>              the prover's registration: WebRTC Direct (54 or 66 bytes), and
-//                              WebTransport beside it (120 or 132 bytes). With the WebTransport
-//                              part the page dials that first where the browser has WebTransport
-//                              (wt.js; its upload runs at QUIC rates, WebRTC's SCTP far slower) and
-//                              falls back to WebRTC Direct if it does not open.
-//   &relay=<hex>               with direct= naming a relay (`pqtlsn relay`): the session id (32
-//                              bytes) and ticket (32 bytes) of the prover behind it, which the
-//                              page sends the relay first (relay.js); the relay then splices this
-//                              stream to that prover. A secret for this seat as the registration is.
+//   #direct=<hex>              the prover's registration (86 or 98 bytes): its WebTransport
+//                              endpoint's address, the ticket and the certificate hashes (wt.js).
 // A direct= in the query is refused: the query goes to whoever serves the page.
 // Parameters in the query:
 //   chain=1                    a chain-ordered session (chain.js); this is also what the page
-//                              offers when neither #direct= nor link= names a relayed session
-//   link=ws://host:port/link   a relayed session through a WebSocket bridge to the prover
+//                              offers when neither #direct= nor link= names a session
+//   link=ws://host:port/link   a session through a WebSocket bridge to the prover
 //   mode=jspi|sab              how the worker blocks (default: jspi where available)
-//   transport=webtransport|webrtc-direct|wss  only this transport for #direct= (no fallback)
+//   transport=webtransport|wss only this transport for #direct= (no fallback)
 //   wss=<port>                 the prover's wss listener (`prove --seat-wss`) on the registration's
 //                              address, for a network that blocks UDP: dialed with the registration's
-//                              ticket (wss.js) after WebRTC Direct fails, or alone under transport=wss
+//                              ticket (wss.js) after WebTransport fails, or alone under transport=wss
 //   server=<name>              a server name this seat attests (repeatable; default any)
 //   engine=asymmetric|authenticated (repeatable; default both)
 //   report=1                   POST what was measured to this origin's /result (the local runner)
@@ -33,7 +26,6 @@ const q = new URLSearchParams(location.search);
 const fragment = new URLSearchParams(location.hash.slice(1));
 if (q.has("direct")) throw new Error("the registration goes in the fragment (#direct=...), never the query: the query reaches the page's server");
 const directParam = fragment.get("direct");
-const relayParam = fragment.get("relay");
 const $ = (id) => document.getElementById(id);
 window.seatEvents = [];
 window.seatDone = false;
@@ -128,22 +120,10 @@ function registrationBytes(h) {
  * Resolves to the stream with `.transport` naming what carries it. */
 async function openStream(direct) {
   if (direct) {
-    const rtc = await load("rtc-direct.js");
-    const bytes = registrationBytes(direct.trim());
-    const reg = rtc.decodeRegistration(bytes);
+    const wt = await load("wt.js");
+    const reg = wt.decodeRegistration(registrationBytes(direct.trim()));
     const only = q.get("transport");
-    if (reg.webtransport && only !== "webrtc-direct" && only !== "wss") {
-      const wt = await load("wt.js");
-      if (wt.available() || only === "webtransport") {
-        try {
-          return Object.assign(await wt.dialWebTransport(reg), { transport: "webtransport" });
-        } catch (e) {
-          if (only === "webtransport") throw e;
-          window.seatEvents.push({ event: "webtransport-failed", error: String(e) });
-        }
-      }
-    }
-    if (only === "webtransport") throw new Error("transport=webtransport: the registration offers no WebTransport endpoint");
+    if (only && only !== "webtransport" && only !== "wss") throw new Error("transport= is webtransport or wss");
     const wssPort = Number(q.get("wss")) || 0;
     if (only === "wss" && !wssPort) throw new Error("transport=wss: the page needs wss=<port> (prove --seat-wss)");
     const overWss = async () => {
@@ -151,11 +131,12 @@ async function openStream(direct) {
       return Object.assign(await wss.dialWss(wss.wssTicketUrl(reg, wssPort)), { transport: "wss" });
     };
     if (only === "wss") return overWss();
+    if (!wt.available() && wssPort && !only) return overWss();
     try {
-      return Object.assign(await rtc.dialDirect(bytes), { transport: "webrtc-direct" });
+      return Object.assign(await wt.dialWebTransport(reg), { transport: "webtransport" });
     } catch (e) {
-      if (!wssPort || only === "webrtc-direct") throw e;
-      window.seatEvents.push({ event: "webrtc-direct-failed", error: String(e) });
+      if (!wssPort || only === "webtransport") throw e;
+      window.seatEvents.push({ event: "webtransport-failed", error: String(e) });
       return overWss();
     }
   }
@@ -200,18 +181,13 @@ function ring() {
   };
 }
 
-/** What the browser says about the WebRTC connection under `stream`, if there is one. */
-async function rtcStats(stream) {
-  if (!stream || !stream.pc) return null;
+/** What the browser says about the WebTransport session under `stream`, if there is one. */
+async function transportStats(stream) {
+  if (!stream || !stream.wt || typeof stream.wt.getStats !== "function") return null;
   try {
+    const st = await stream.wt.getStats();
     const out = {};
-    (await stream.pc.getStats()).forEach((r) => {
-      if (r.type === "candidate-pair" && r.nominated) {
-        Object.assign(out, { rtt_ms: r.currentRoundTripTime * 1000, pair_bytes_sent: r.bytesSent, pair_bytes_received: r.bytesReceived, pair_packets_sent: r.packetsSent, pair_packets_received: r.packetsReceived, requests_sent: r.requestsSent, responses_received: r.responsesReceived });
-      }
-      if (r.type === "transport") Object.assign(out, { transport_packets_sent: r.packetsSent, transport_packets_received: r.packetsReceived });
-      if (r.type === "data-channel") Object.assign(out, { channel_messages_sent: r.messagesSent, channel_messages_received: r.messagesReceived, channel_bytes_sent: r.bytesSent, channel_bytes_received: r.bytesReceived });
-    });
+    for (const k of ["bytesSent", "bytesReceived", "packetsSent", "packetsReceived", "packetsLost", "smoothedRtt", "minRtt"]) if (st[k] !== undefined) out[k] = st[k];
     return out;
   } catch (_) {
     return null;
@@ -243,7 +219,7 @@ async function makeSeat({ onEvent }) {
     else if (m.type === "send") h.stream && h.stream.send(new Uint8Array(m.bytes));
     else if (m.type === "close") {
       // What the connection carried, read before it hangs up.
-      if (h.stream) rtcStats(h.stream).then((st) => { if (st) window.seatEvents.push({ event: "rtc-stats", ...st }); h.stream.close(); });
+      if (h.stream) transportStats(h.stream).then((st) => { if (st) window.seatEvents.push({ event: "transport-stats", ...st }); h.stream.close(); });
     } else if (m.type === "event") h.onEvent(m.event);
     else if (m.type === "release") h.onRelease ? h.onRelease(m.request, m.data) : h.onEvent({ event: "log", line: "a release with nowhere to post it" });
     else if (m.type === "report") { worker.terminate(); h.report && h.report(m.report); }
@@ -252,8 +228,7 @@ async function makeSeat({ onEvent }) {
   worker.postMessage({ type: "init", mode, wasm }, [wasm]);
 
   // `direct`: the prover's registration (hex); default the fragment's direct=, else the bridge.
-  // `relay`: the session id and ticket (hex) when `direct` names a relay; default the fragment's.
-  async function serve({ args, onEvent: ev, onRelease, direct = directParam, relay = relayParam }) {
+  async function serve({ args, onEvent: ev, onRelease, direct = directParam }) {
     handlers.onEvent = ev || onEvent;
     handlers.onRelease = onRelease || null;
     $("config").textContent = `mode ${mode}, ${direct ? "the prover's registration" : "link " + defaultLink()}${args ? ", " + args.replace(/\n/g, ", ") : ""}`;
@@ -264,14 +239,6 @@ async function makeSeat({ onEvent }) {
       const t = performance.now();
       handlers.stream = await openStream(direct);
       window.seatEvents.push({ event: "transport-open", transport: handlers.stream.transport, ms: +(performance.now() - t).toFixed(1) });
-      if (relay) {
-        if (!direct) throw new Error("relay= needs direct= (the relay's registration)");
-        const b = registrationBytes(relay.trim());
-        if (b.length !== 64) throw new Error("relay= is the session id and the ticket: 64 bytes in hex");
-        const t2 = performance.now();
-        await (await load("relay.js")).joinRelay(handlers.stream, b.subarray(0, 32), b.subarray(32));
-        window.seatEvents.push({ event: "relay-joined", ms: +(performance.now() - t2).toFixed(1) });
-      }
     }
     const done = new Promise((resolve, reject) => { handlers.report = resolve; handlers.fail = reject; });
     worker.postMessage({ type: "serve", link: pageOwns ? null : defaultLink(), args, sab: r && r.sab });
@@ -306,8 +273,8 @@ function showEvent(ev) {
 async function main() {
   $("wasm-hash").textContent = manifest.files["pqtlsn_seat.wasm"];
   $("commit").textContent = manifest.commit;
-  // A chain-ordered session is started from its form (chain.js); a relayed one, named by its
-  // prover's registration (#direct=) or a bridge (link=), at once.
+  // A chain-ordered session is started from its form (chain.js); one named by its prover's
+  // registration (#direct=) or a bridge (link=), at once.
   if (q.get("chain") === "1" || (!directParam && !q.has("link"))) {
     const chain = await load("chain.js");
     return chain.start({ makeSeat, showEvent, status, finish, load, q, direct: directParam, $ });

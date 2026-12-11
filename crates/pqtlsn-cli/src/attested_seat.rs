@@ -75,9 +75,9 @@
 
 use pqtlsn_attest::host::HostSha;
 use pqtlsn_attest::quote::Quote;
-use pqtlsn_mpc::chain::{base58, ChainView, Commitment, RpcChain};
-use pqtlsn_mpc::identity::{jorts_key_from_seed, JortsSeat, SeatIdentity};
-use pqtlsn_mpc::soltx::{self, AccountMeta, Instruction, Keypair};
+use pqtlsn_sol_seat::chain::{base58, ChainView, Commitment, RpcChain};
+use pqtlsn_sol_seat::release_key::{jorts_key_from_seed, JortsSeat};
+use pqtlsn_sol_seat::soltx::{self, AccountMeta, Instruction, Keypair};
 use pqtlsn_sol_wire::account::{seat as st, KEY_SEED, SEAT_SEED};
 use pqtlsn_sol_wire::attest as wa;
 use std::path::{Path, PathBuf};
@@ -468,7 +468,7 @@ impl ClockGuard {
 
 /// The seat's releases posted from this process (`Release`, paid by the host's fee
 /// payer) through the same agreeing endpoints it reads: the image holds no `pqtlsn-sol`. It sends
-/// and returns; `pqtlsn_mpc::chain::post_until_seen` decides by the request account whether the
+/// and returns; `pqtlsn_sol_seat::chain::post_until_seen` decides by the request account whether the
 /// release landed and posts the same signature again if not.
 pub struct ChainReleaser {
     view: Arc<RpcChain>,
@@ -573,7 +573,7 @@ impl ChainReleaser {
     }
 }
 
-impl pqtlsn_mpc::chain::Releaser for ChainReleaser {
+impl pqtlsn_sol_seat::chain::Releaser for ChainReleaser {
     fn release(&self, request: &[u8; 32], masked: &[u8; 32], sig: &[u8]) -> pqtlsn_mpc::error::Result<()> {
         let sig: &[u8; pqtlsn_sol_wire::jorts::SIG_LEN] = sig.try_into().map_err(|_| pqtlsn_mpc::error::MpcError::Malformed("release signature"))?;
         let mut d = vec![0u8; pqtlsn_sol_wire::ix::RELEASE_LEN];
@@ -918,7 +918,10 @@ const INSTRUCTIONS_SYSVAR: [u8; 32] = [
 
 /// A seat started in a TD: what the daemon serves with.
 pub struct Seat {
-    pub identity: Arc<SeatIdentity>,
+    /// The seat's ML-DSA-87 key (its link key).
+    pub identity: Arc<pqtlsn_crypto::mldsa::SigningKey>,
+    /// Its release key, journaled in guest memory.
+    pub release_key: Arc<JortsSeat>,
     pub view: Arc<RpcChain>,
     pub owner: [u8; 32],
     pub clock: Arc<ClockGuard>,
@@ -1063,7 +1066,7 @@ impl Plan {
         // Distinct hosts, and each endpoint well formed whatever the key.
         endpoints(&rpc, Some("k")).and_then(|e| {
             RpcChain::new(
-                pqtlsn_mpc::chain::Cluster { program_id: program, genesis },
+                pqtlsn_sol_seat::chain::Cluster { program_id: program, genesis },
                 &e.iter().map(String::as_str).collect::<Vec<_>>(),
                 Commitment::Finalized,
             )
@@ -1165,9 +1168,9 @@ impl Seat {
         let jkey = jorts_key_from_seed(&jorts_seed);
         let pk = jkey.public_key();
         let journal = plan.journal_dir.join(format!("jorts-{}.journal", hex::encode(&pk[..16])));
-        let jorts = JortsSeat::new(jkey, Some(&journal)).map_err(|e| format!("{}: {e}", journal.display()))?;
-        let identity = Arc::new(SeatIdentity { mldsa, jorts: Some(jorts) });
-        let link_key = pqtlsn_mpc::identity::Identity::public_key(&*identity);
+        let release_key = Arc::new(JortsSeat::new(jkey, Some(&journal)).map_err(|e| format!("{}: {e}", journal.display()))?);
+        let identity = Arc::new(mldsa);
+        let link_key = identity.public_key();
         let link_key_hash = pqtlsn_crypto::keccak::keccak256_parts(&[&link_key]);
         say(
             "keys",
@@ -1205,7 +1208,7 @@ impl Seat {
         // 3. The chain, read from inside, at the cluster the image pins, under the roots it pins.
         let view = Arc::new(
             RpcChain::new(
-                pqtlsn_mpc::chain::Cluster { program_id: program, genesis },
+                pqtlsn_sol_seat::chain::Cluster { program_id: program, genesis },
                 &rpc.iter().map(String::as_str).collect::<Vec<_>>(),
                 plan.commitment,
             )
@@ -1275,6 +1278,7 @@ impl Seat {
             Arc::new(ChainReleaser { view: view.clone(), payer, seat, priority_fee: plan.priority_fee, sent_with_open: Default::default() });
         Ok(Some(Self {
             identity,
+            release_key,
             view,
             owner,
             clock,
@@ -1302,8 +1306,8 @@ impl Seat {
             counts_through(valid_until.load(Ordering::SeqCst), now, margin)
         });
         let left = {
-            let id = self.identity.clone();
-            let of_key = move || id.jorts.as_ref().map_or(0, |j| j.releases_left() as usize);
+            let key = self.release_key.clone();
+            let of_key = move || key.releases_left() as usize;
             // A test platform's budget: what is left of it after the releases signed since now.
             let (at_start, budget) = (of_key(), self.release_budget);
             move || {
@@ -1344,18 +1348,17 @@ impl Seat {
     pub fn chain_seat(
         &self,
         ch: &serde_json::Value,
-        signer: Arc<dyn pqtlsn_mpc::identity::Identity>,
         prover_accounts: Option<Vec<([u8; 32], [u8; 32])>>,
-    ) -> Result<pqtlsn_mpc::chain::ChainSeat, String> {
+    ) -> Result<pqtlsn_sol_seat::chain::ChainSeat, String> {
         let (poll, timeout, min_seat_fee) = chain_service(ch)?;
-        Ok(pqtlsn_mpc::chain::ChainSeat {
+        Ok(pqtlsn_sol_seat::chain::ChainSeat {
             view: self.view.clone() as Arc<dyn ChainView>,
             poll,
             timeout,
             releaser: self.releaser.clone(),
             owner: self.owner,
             min_seat_fee,
-            signer,
+            release_key: self.release_key.clone(),
             prover_accounts,
         })
     }
@@ -1603,7 +1606,7 @@ mod tests {
         // What the TLS client says of a server whose certificate does not chain to the roots.
         const NOT_VERIFIED: &str = "the server flight does not verify";
         let hears = |endpoint: &str, roots: Vec<Vec<u8>>| -> String {
-            let cluster = pqtlsn_mpc::chain::Cluster { program_id: [7; 32], genesis: [8; 32] };
+            let cluster = pqtlsn_sol_seat::chain::Cluster { program_id: [7; 32], genesis: [8; 32] };
             let view = RpcChain::new(cluster, &[endpoint], Commitment::Finalized).unwrap().with_roots(&pqtlsn_tls::webpki::Roots::Custom(roots));
             // Never Ok: the genesis is not the cluster's. What matters is how far it got.
             view.slot().map_or_else(|e| e.to_string(), |s| format!("slot {s}"))

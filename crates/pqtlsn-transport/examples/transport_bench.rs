@@ -1,33 +1,31 @@
-//! A tier 1 prover endpoint for browser tests, on loopback, optionally behind a userspace link
-//! emulator (one-way delay and a rate limit with a drop-tail queue, both directions).
+//! A WebTransport prover endpoint for browser tests, on loopback, optionally behind a userspace
+//! link emulator (one-way delay and a rate limit with a drop-tail queue, both directions).
 //!
 //! ```text
-//! transport_bench echo   [--delay-ms D] [--rate-mbit R] [--queue-kb Q] [--webtransport PORT]
+//! transport_bench echo   [--delay-ms D] [--rate-mbit R] [--queue-kb Q]
 //! transport_bench replay --trace prover.trace [--delay-ms D] [--rate-mbit R] [--queue-kb Q]
 //! transport_bench replay --trace prover.trace --bind 0.0.0.0:P --public A.B.C.D:P --probe out.txt
+//! transport_bench speed  [--bind A:P]
 //! transport_bench dial <registration hex> --trace notary.trace [--bind 0.0.0.0:0] [--probe out.txt]
+//! transport_bench speed-dial <registration hex> <bytes> <up|down> [--bind A:P]
+//! transport_bench wss    [--bind A:P]
 //! ```
 //!
-//! `--probe` records, for a measurement on a real path: every datagram this end sent and received
-//! (time, size, direction), and sctp-proto's congestion log (cwnd changes, fast retransmits,
-//! retransmission timeouts) when this end sends with it. Counting both ends' datagrams gives the
-//! path's loss in each direction without a packet capture.
+//! `--probe` records, for a measurement on a real path, every datagram this end sent and received
+//! (time, size, direction). Counting both ends' datagrams gives the path's loss in each direction
+//! without a packet capture.
 //!
-//! Prints `REG <hex>` (the 54-byte registration, ticket included; its address is the emulator's when one runs),
-//! then serves every browser that dials: `echo` sends back what it gets, `replay` plays the
+//! Prints `REG <hex>` (the registration, ticket included; its address is the emulator's when one
+//! runs), then serves every browser that dials: `echo` sends back what it gets, `replay` plays the
 //! prover's side of a recorded session (`record_trace`) and prints `RESULT {json}`. `D` is the
 //! one-way delay, so the round trip is `2 D`. The process exits when its stdin closes, so no
 //! listener outlives the test that started it.
-//!
-//! `--webtransport PORT` (echo and replay, without the emulator): also a WebTransport endpoint on
-//! the same IP at UDP `PORT` (0: any), with the same ticket; `REG` is then the 120-byte form and a
-//! browser picks either. `PEER` lines say which carried each link.
 
 use pqtlsn_transport::admission::{Admission, Bounds};
 use pqtlsn_transport::datagram::{Datagrams, Udp, Wake};
 use pqtlsn_transport::registration::Registration;
-use pqtlsn_transport::rtc::{generate_certificate, DirectConfig, DirectEndpoint};
 use pqtlsn_transport::trace::{replay, Trace};
+use pqtlsn_transport::wt::{WtConfig, WtEndpoint};
 use std::collections::{BinaryHeap, HashMap};
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::{Arc, Condvar, Mutex};
@@ -41,9 +39,8 @@ fn arg(name: &str) -> Option<String> {
 fn main() {
     let mode = std::env::args().nth(1).unwrap_or_else(|| "echo".into());
     if mode == "speed-dial" {
-        // `speed-dial <registration hex> <bytes> <up|down> [webtransport|webrtc-direct] [--rcvbuf N]`: the
-        // browser's side of `speed` natively (quinn or str0m as the browser), to tell a browser's
-        // own sender from the path.
+        // `speed-dial <registration hex> <bytes> <up|down>`: the browser's side of `speed` natively
+        // (quinn as the browser), to tell a browser's own sender from the path.
         let a: Vec<String> = std::env::args().collect();
         let bytes: Vec<u8> = (0..a[2].len()).step_by(2).map(|i| u8::from_str_radix(&a[2][i..i + 2], 16).unwrap()).collect();
         let reg = Registration::decode(&bytes).expect("a registration");
@@ -51,18 +48,7 @@ fn main() {
         let up = a[4] == "up";
         let bind: SocketAddr = arg("--bind").unwrap_or_else(|| "0.0.0.0:0".into()).parse().unwrap();
         let t0 = Instant::now();
-        let mut link = if a.get(5).map(String::as_str) == Some("webrtc-direct") {
-            // --rcvbuf N: a receive buffer as small as Chromium's WebRTC socket (64 KB), as in `dial`.
-            let sock = std::net::UdpSocket::bind(bind).unwrap();
-            let udp = Udp::new(sock.try_clone().unwrap()).unwrap();
-            if let Some(n) = arg("--rcvbuf") {
-                rustix::net::sockopt::set_socket_recv_buffer_size(&sock, n.parse().unwrap()).unwrap();
-                println!("RCVBUF {}", rustix::net::sockopt::socket_recv_buffer_size(&sock).unwrap_or(0));
-            }
-            pqtlsn_transport::rtc::dial_direct_on(&reg, Box::new(udp), Duration::from_secs(10)).unwrap()
-        } else {
-            pqtlsn_transport::wt::dial(&reg, bind, Duration::from_secs(10)).unwrap()
-        };
+        let mut link = pqtlsn_transport::wt::dial(&reg, bind, Duration::from_secs(10)).unwrap();
         let opened = t0.elapsed();
         let mut h = vec![u8::from(!up)];
         h.extend_from_slice(&n.to_be_bytes());
@@ -96,17 +82,16 @@ fn main() {
         return;
     }
     if mode == "dial" {
-        // The browser's side natively (str0m as the offerer): dial a registration and replay a
+        // The browser's side natively (quinn as the browser): dial a registration and replay a
         // trace (normally notary.trace).
         let hex = std::env::args().nth(2).expect("dial <registration hex>");
         let bytes: Vec<u8> = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect();
-        let reg = Registration::decode(&bytes).expect("a 54- or 66-byte registration");
+        let reg = Registration::decode(&bytes).expect("an 86- or 98-byte registration");
         let t = Trace::from_text(&std::fs::read_to_string(arg("--trace").expect("--trace")).unwrap()).unwrap();
         let bind: SocketAddr = arg("--bind").unwrap_or_else(|| "127.0.0.1:0".into()).parse().unwrap();
         let sock = std::net::UdpSocket::bind(bind).unwrap();
         let udp = Udp::new(sock.try_clone().unwrap()).unwrap();
-        // --rcvbuf N: a receive buffer as small as a browser's (Chromium's WebRTC socket), to
-        // tell its drops from the path's (set through a duplicate of the same socket, after
+        // --rcvbuf N: a receive buffer as small as a browser's, to tell its drops from the path's (set through a duplicate of the same socket, after
         // `Udp::new` widened it).
         if let Some(n) = arg("--rcvbuf") {
             rustix::net::sockopt::set_socket_recv_buffer_size(&sock, n.parse().unwrap()).unwrap();
@@ -114,7 +99,7 @@ fn main() {
         }
         let net = probed(udp);
         let t0 = Instant::now();
-        let mut link = pqtlsn_transport::rtc::dial_direct_on(&reg, net, Duration::from_secs(10)).unwrap();
+        let mut link = pqtlsn_transport::wt::dial_on(&reg, net, Duration::from_secs(10)).unwrap();
         let opened = t0.elapsed();
         let r = replay(link.as_mut(), &t, Duration::from_secs(120)).unwrap();
         println!(
@@ -133,9 +118,6 @@ fn main() {
     let delay = Duration::from_micros((arg("--delay-ms").map_or(0.0, |s| s.parse::<f64>().unwrap()) * 1e3) as u64);
     let rate = arg("--rate-mbit").map(|s| s.parse::<f64>().unwrap() * 1e6 / 8.0);
     let queue = arg("--queue-kb").map_or(1 << 20, |s| s.parse::<usize>().unwrap() * 1024);
-    if mode == "ice" {
-        return ice_answerer();
-    }
     if mode == "wss" {
         return wss_echo(arg("--bind").unwrap_or_else(|| "127.0.0.1:0".into()).parse().unwrap());
     }
@@ -143,34 +125,18 @@ fn main() {
     let shimmed = !delay.is_zero() || rate.is_some();
     let bounds = Bounds { max_per_source: 64, new_per_source: (1000, Duration::from_secs(60)), ..Bounds::default() };
     // With an emulator in front, the endpoint stays on loopback and `--bind` is the emulator's
-    // address (Firefox runs no ICE to loopback, so its tests bind a LAN address).
+    // address.
     let sock = if shimmed { "127.0.0.1:0".parse().unwrap() } else { bind };
     let public = arg("--public").map(|s| s.parse::<SocketAddr>().unwrap());
-    let cert = generate_certificate();
-    let ep_secret = cert.private_key.clone();
-    let ep = DirectEndpoint::bind_on(
-        DirectConfig { bind: sock, public, cert, admission: Admission::new(bounds.clone()) },
+    let ep = WtEndpoint::bind_on(
+        WtConfig { bind: sock, public, secret: pqtlsn_crypto::rng::os_seed().to_vec(), admission: Admission::new(bounds) },
         probed(Udp::bind(sock).unwrap()),
     )
     .unwrap();
-    let mut reg = ep.registration();
+    let mut reg = ep.registration().unwrap();
     if shimmed {
         reg = Registration { addr: emulator(bind, reg.addr, delay, rate, queue), ..reg };
     }
-    let wt = arg("--webtransport").map(|port| {
-        assert!(!shimmed, "--webtransport runs without the emulator");
-        let port: u16 = port.parse().expect("--webtransport PORT");
-        let wt = pqtlsn_transport::wt::WtEndpoint::bind(pqtlsn_transport::wt::WtConfig {
-            bind: SocketAddr::new(bind.ip(), port),
-            public: public.map(|p| SocketAddr::new(p.ip(), port)),
-            secret: ep_secret.clone(),
-            admission: Admission::new(bounds.clone()),
-        })
-        .unwrap();
-        reg.webtransport = Some(wt.offer().unwrap());
-        assert_eq!(wt.ticket(), reg.ticket);
-        wt
-    });
     println!("REG {}", reg.encode().iter().map(|b| format!("{b:02x}")).collect::<String>());
     std::thread::spawn(|| {
         // Exit when the parent closes our stdin.
@@ -178,15 +144,9 @@ fn main() {
         std::process::exit(0);
     });
     loop {
-        let (a, how) = match ep.accept(Duration::from_millis(50)) {
-            Some(a) => (a, "webrtc-direct"),
-            None => match wt.as_ref().and_then(|w| w.accept(Duration::from_millis(50))) {
-                Some(a) => (a, "webtransport"),
-                None => continue,
-            },
-        };
+        let Some(a) = ep.accept(Duration::from_millis(100)) else { continue };
         let _ = a.permit.claimed(Instant::now());
-        println!("PEER {} {how}", a.peer);
+        println!("PEER {}", a.peer);
         let mode = mode.clone();
         let trace = trace.clone();
         std::thread::spawn(move || {
@@ -268,8 +228,7 @@ fn main() {
     }
 }
 
-/// `--probe <file>`: what crossed the socket, one line per datagram (`<t_us> S|R <bytes>`), and
-/// sctp-proto's congestion log (`<t_us> L <message>`).
+/// `--probe <file>`: what crossed the socket, one line per datagram (`<t_us> S|R <bytes>`).
 struct Probe {
     t0: Instant,
     out: Mutex<std::io::BufWriter<std::fs::File>>,
@@ -309,15 +268,7 @@ impl Datagrams for Probed {
         let r = self.0.recv(buf, timeout)?;
         if let (Some((n, _)), Some(p)) = (r, PROBE.get()) {
             p.count(2, n);
-            // A DTLS 1.2 record header carries its epoch and sequence number in the clear: the
-            // order datagrams arrive in against the order they were sent.
-            let b = &buf[..n];
-            if n > 13 && b[1] == 0xfe && b[2] == 0xfd {
-                let seq = b[5..11].iter().fold(0u64, |a, &x| (a << 8) | u64::from(x));
-                p.line("R", format_args!("{n} {} {seq}", u16::from_be_bytes([b[3], b[4]])));
-            } else {
-                p.line("R", format_args!("{n} x{:02x}", b[0]));
-            }
+            p.line("R", format_args!("{n}"));
         }
         Ok(r)
     }
@@ -326,34 +277,11 @@ impl Datagrams for Probed {
     }
 }
 
-/// sctp-proto's congestion and retransmission log, into the probe file.
-struct SctpLog;
-
-impl log::Log for SctpLog {
-    fn enabled(&self, m: &log::Metadata<'_>) -> bool {
-        m.target().starts_with("sctp_proto")
-    }
-    fn log(&self, r: &log::Record<'_>) {
-        if !self.enabled(r.metadata()) {
-            return;
-        }
-        let msg = r.args().to_string();
-        let keep = ["cwnd", "T3-rtx", "fast retransmit", "retransmit", "RTO", "srtt", "a_rwnd"];
-        if let Some(p) = PROBE.get().filter(|_| keep.iter().any(|k| msg.contains(k))) {
-            p.line("L", format_args!("{msg}"));
-        }
-    }
-    fn flush(&self) {}
-}
-
 fn probed(u: Udp) -> Box<dyn Datagrams> {
     if let Some(path) = arg("--probe") {
         let f = std::fs::File::create(path).expect("probe file");
         let z = || std::sync::atomic::AtomicU64::new(0);
         let _ = PROBE.set(Probe { t0: Instant::now(), out: Mutex::new(std::io::BufWriter::new(f)), counts: [z(), z(), z(), z()] });
-        if log::set_logger(&SctpLog).is_ok() {
-            log::set_max_level(log::LevelFilter::Trace);
-        }
     }
     Box::new(Probed(u))
 }
@@ -553,58 +481,4 @@ fn base64(b: &[u8]) -> String {
         }
     }
     s
-}
-
-/// `ice` mode: a tier 2 prover (full ICE) on loopback with a STUN responder beside it. Prints
-/// `STUN <addr>`; for each `OFFER <hex>` line on stdin prints `ANSWER <hex>`, then echoes on the
-/// link that opens. Exits when stdin closes.
-fn ice_answerer() {
-    use pqtlsn_transport::ice::{Contact, IceEndpoint};
-    use std::io::BufRead;
-    let stun = UdpSocket::bind("127.0.0.1:0").unwrap();
-    let stun_addr = stun.local_addr().unwrap();
-    std::thread::spawn(move || {
-        let mut b = [0u8; 1500];
-        while let Ok((n, src)) = stun.recv_from(&mut b) {
-            if let Some(txid) = pqtlsn_transport::stun::plain_binding_request(&b[..n]) {
-                let _ = stun.send_to(&pqtlsn_transport::stun::binding_response(txid, src), src);
-            }
-        }
-    });
-    let bounds = Bounds { max_per_source: 64, new_per_source: (1000, Duration::from_secs(60)), ..Bounds::default() };
-    let ep = Arc::new(
-        IceEndpoint::new(
-            Box::new(pqtlsn_transport::datagram::Udp::bind("127.0.0.1:0".parse().unwrap()).unwrap()),
-            generate_certificate(),
-            Admission::new(bounds),
-            vec![stun_addr],
-        )
-        .unwrap(),
-    );
-    println!("STUN {stun_addr}");
-    println!("REG -");
-    let ep2 = ep.clone();
-    std::thread::spawn(move || loop {
-        let Some(a) = ep2.accept(Duration::from_secs(3600)) else { continue };
-        let _ = a.permit.claimed(Instant::now());
-        std::thread::spawn(move || {
-            let mut link = a.link;
-            let mut b = vec![0u8; 1 << 16];
-            while let Ok(n) = link.recv(&mut b, Duration::from_secs(600)) {
-                if n == 0 || link.send(&b[..n]).is_err() {
-                    break;
-                }
-            }
-        });
-    });
-    for line in std::io::stdin().lock().lines() {
-        let Ok(line) = line else { break };
-        let Some(hex) = line.strip_prefix("OFFER ") else { continue };
-        let bytes: Vec<u8> = (0..hex.len()).step_by(2).filter_map(|i| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok()).collect();
-        match Contact::decode(&bytes).map(|o| ep.answer(&o)) {
-            Some(Ok(a)) => println!("ANSWER {}", a.encode().unwrap().iter().map(|b| format!("{b:02x}")).collect::<String>()),
-            other => println!("ANSWER-ERROR {other:?}"),
-        }
-    }
-    std::process::exit(0);
 }

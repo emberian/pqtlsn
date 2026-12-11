@@ -17,9 +17,8 @@ fips204 = { workspace = true }
 # Fixed-key AES for the garbling hash (ot::aes_hash): ARMv8 / AES-NI instructions behind a safe API,
 # constant-time bitsliced fallback. RustCrypto, no further dependencies of note.
 aes = "0.9"
-# The byte layouts shared with the Solana program; this crate supplies their host Keccak-256.
+# The notary's byte layouts; this crate supplies their host Keccak-256.
 pqtlsn-wire = { path = "../pqtlsn-wire" }
-pqtlsn-sol-wire = { path = "../pqtlsn-sol-wire" }
 
 # A seat in a browser tab: the clocks and randomness the host page supplies (src/platform.rs).
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]

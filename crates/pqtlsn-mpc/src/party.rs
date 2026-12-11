@@ -77,12 +77,6 @@ pub enum Fault {
     /// tail of its own under `CATS_1` in place of the agreed one, through its relay
     /// ([`crate::relay`]), and sign the agreed one.
     ForgeTail,
-    /// (Key-schedule stages, any party) input the inner digest of `derived` in H2's
-    /// `c hs traffic` slot: review F1's attack ([`crate::kschedule::mislabeled_h2_digests`]).
-    KsHandshakeLabel,
-    /// (Key-schedule stages, any party) input the `c ap traffic` digest in A1's `s ap traffic`
-    /// slot: the attack's route through the release ([`crate::kschedule::mislabeled_a1_digests`]).
-    KsApplicationLabel,
 }
 
 pub struct Party {

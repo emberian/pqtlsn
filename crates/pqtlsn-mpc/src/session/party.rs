@@ -42,8 +42,7 @@ pub struct SessionParty {
     pub(crate) pad_salt: Option<[u8; 32]>,
     /// `CATS_0 || key || iv` (application stage), kept shared.
     pub(crate) client_keys: Option<Vec<Handle>>,
-    /// The wires of `SATS_0`, which [`super::application_stage`] (no gate) and the key schedule's
-    /// A1 ([`crate::kschedule::a1_stage`], gated) keep for the response check
+    /// The wires of `SATS_0`, which [`super::application_stage`] keeps for the response check
     /// ([`SessionParty::check_response`]). `None` under resumption.
     pub(crate) sats_wires: Option<Vec<Handle>>,
     /// The response check has run ([`SessionParty::check_response`]): it runs once per `SATS_0`.
@@ -75,10 +74,6 @@ pub struct SessionParty {
     pub(crate) resumption: Option<crate::resumption::PartyState>,
     /// Work done before the `ClientHello` ([`SessionParty::garble_ahead`]).
     pub(super) ahead: Ahead,
-    /// [`crate::kschedule`]: the opened `IV1(MS)` and the handles of the kept `IV2(MS)`.
-    pub(super) ks_ms: Option<([u32; 8], Vec<Handle>)>,
-    /// [`crate::kschedule`]: how many of its stages this party has run (accepted or not).
-    pub(super) ks_stages_run: usize,
     /// Prover under [`Fault::ForgeResponse`]: the commitment to the forged copy it relayed.
     pub(crate) forged_response: Option<[u8; 32]>,
     /// Seat in the prover's process, deferred release: the rule it admits a session by
@@ -111,8 +106,6 @@ pub(super) struct Ahead {
     pub(super) garbled: Option<crate::ywz::Garbled>,
     pub(super) handshake_id: Option<[u8; 32]>,
     pub(super) application_id: Option<[u8; 32]>,
-    /// The five stages of the opened-inner-state key schedule ([`crate::kschedule`]), garbled.
-    pub(super) ks_ids: Option<[[u8; 32]; 5]>,
     /// Asymmetric engine: the handles of the client write key and IV, which the application
     /// stage garbled ahead will keep. A request stage can be garbled on them before it has run.
     pub(super) key_iv: Option<Vec<Handle>>,
@@ -202,8 +195,6 @@ impl SessionParty {
             gtp: matches!(cfg.engine, Engine::Asymmetric | Engine::Resumption).then(crate::gtp::Gtp::new),
             resumption: (cfg.engine == Engine::Resumption).then(Default::default),
             ahead: Ahead::default(),
-            ks_ms: None,
-            ks_stages_run: 0,
             forged_response: None,
             deferred_seat: None,
             admission_proof: Vec::new(),
@@ -299,14 +290,6 @@ impl SessionParty {
     #[must_use]
     pub fn signed_statement(&self) -> Option<&[u8]> {
         self.signed_statement.as_deref()
-    }
-
-    /// How many stages of [`crate::kschedule`] this party has run, accepted or refused. For tests:
-    /// a stage whose flag is set is the last one run.
-    #[cfg(any(test, feature = "fault-injection"))]
-    #[must_use]
-    pub fn key_schedule_stages_run(&self) -> usize {
-        self.ks_stages_run
     }
 
     /// The request records this party made or agreed to, in wire order. For tests.
@@ -478,26 +461,6 @@ impl SessionParty {
             return Err(MpcError::Protocol("the handshake stage was already prepared"));
         }
         let cfg = self.cfg;
-        if crate::kschedule::applies(&cfg) {
-            // The authenticated engine builds the key-schedule stages as it runs them.
-            if let Some(g) = self.gtp.as_mut() {
-                use crate::kschedule as ks;
-                let h1 = ks::h1_stage(&cfg, &self.ek_hash);
-                let k1 = g.pregarble(&mut self.party, &h1)?;
-                let h2 = ks::h2_stage(&cfg, &k1);
-                let k2 = g.pregarble(&mut self.party, &h2)?;
-                let ms = ks::ms_stage(&cfg, &k2);
-                let k3 = g.pregarble(&mut self.party, &ms)?;
-                let a1 = ks::a1_stage(&cfg, &k3);
-                let k4 = g.pregarble(&mut self.party, &a1)?;
-                let a2 = ks::a2_stage(&cfg, &k4[256..512]);
-                // A2 keeps the client write key and IV (`ks_application_keys`).
-                self.ahead.key_iv = Some(g.pregarble(&mut self.party, &a2)?);
-                self.ahead.ks_ids = Some([h1.id, h2.id, ms.id, a1.id, a2.id]);
-                return self.garbling_acknowledged();
-            }
-            return Ok(());
-        }
         let stage = handshake_stage(&cfg, &self.ek_hash);
         match self.gtp.as_mut() {
             Some(g) => {
@@ -601,83 +564,6 @@ impl SessionParty {
         // `Gtp::run_stage` finds the garbled copy by the stage's id when the request runs.
         g.pregarble(&mut self.party, &stage)?;
         self.garbling_acknowledged()
-    }
-
-    /// Stage `idx` of [`crate::kschedule`]: its garbled copy if the asymmetric engine garbled it
-    /// ahead, else built now by `build` and run; then [`crate::kschedule::accept`]ed, so a stage
-    /// whose agreement flag is set returns nothing the next stage could use.
-    pub(super) fn ks_run(&mut self, idx: usize, build: impl FnOnce(&Config) -> Stage, inputs: &[u8]) -> Result<crate::kschedule::Accepted> {
-        self.ks_stages_run += 1;
-        let out = match (self.ahead.ks_ids.map(|ids| ids[idx]), self.gtp.as_mut()) {
-            (Some(id), Some(g)) => g.run_pregarbled(&mut self.party, &id, inputs),
-            _ => {
-                let stage = build(&self.cfg);
-                self.run_stage(&stage, inputs)
-            }
-        }?;
-        crate::kschedule::accept(idx, out)
-    }
-
-    /// [`Self::handshake`] under [`crate::kschedule`]: H1 opens `IV1(HS)`, every party computes the
-    /// inner digests, H2 opens `IV1(D)`, and Ms opens `CHTS ‖ SHTS` and `IV1(MS)`. `inputs` are this
-    /// party's handshake-stage inputs; a seat's transcript hash at their end is dropped (H1 takes
-    /// none: the hash enters H2 through the digests).
-    pub(super) fn ks_handshake(&mut self, mut inputs: Vec<u8>, hello_hash: Vec<u8>, transcript: Vec<u8>) -> Result<HandshakeSecrets> {
-        use crate::kschedule as ks;
-        let me = self.party.me();
-        if me != 0 {
-            inputs.truncate(inputs.len() - 8 * hello_hash.len());
-        }
-        let ek_hash = self.ek_hash;
-        let o1 = self.ks_run(0, |c| ks::h1_stage(c, &ek_hash), &inputs);
-        inputs.zeroize();
-        let o1 = o1?;
-        let iv1_hs = ks::state_from_bits(o1.public(0));
-        let digests = if self.party.fault == Fault::KsHandshakeLabel {
-            ks::mislabeled_h2_digests(&iv1_hs, &hello_hash)
-        } else {
-            ks::h2_digests(&iv1_hs, &hello_hash)
-        };
-        let o2 = self.ks_run(1, |c| ks::h2_stage(c, o1.kept()), &ks::digest_bits(&digests))?;
-        let iv1_d = ks::state_from_bits(o2.public(0));
-        // CHTS and SHTS open before the server flight is held: every party verifies the flight's
-        // CertificateVerify itself (`crate::notarize` states the argument).
-        let o3 = self.ks_run(2, |c| ks::ms_stage(c, o2.kept()), &ks::digest_bits(&ks::ms_digest(&iv1_d)))?;
-        self.ks_ms = Some((ks::state_from_bits(o3.public(1)), o3.kept().to_vec()));
-        let bytes = from_bits(o3.public(0));
-        let (chts, shts) = bytes.split_at(32);
-        let secrets = HandshakeSecrets { client: chts.to_vec(), server: shts.to_vec() };
-        self.handshake_secrets = Some(secrets.clone());
-        self.hello_hash = Some(hello_hash);
-        self.hellos = Some(transcript);
-        Ok(secrets)
-    }
-
-    /// [`Self::application_keys`] under [`crate::kschedule`]: A1 releases `SATS_0` as the
-    /// application stage does and opens `IV1(CATS_0)`; A2 gives the client write key and IV.
-    pub(super) fn ks_application_keys(&mut self, handshake_hash: &[u8]) -> Result<[u8; 32]> {
-        use crate::kschedule as ks;
-        let cfg = self.cfg;
-        let (me, seats, t) = (self.party.me(), cfg.mode.seats(), cfg.mode.threshold());
-        let (iv1_ms, iv2_ms) = self.ks_ms.take().ok_or(MpcError::Protocol("handshake secrets first"))?;
-        let mine = self.party.prg.bytes(if me == 0 { super::prover_release_len(&cfg) } else { (t - 1) * 32 });
-        let digests = if self.party.fault == Fault::KsApplicationLabel {
-            ks::mislabeled_a1_digests(&iv1_ms, handshake_hash)
-        } else {
-            ks::a1_digests(&iv1_ms, handshake_hash)
-        };
-        let mut inputs = ks::digest_bits(&digests);
-        inputs.extend(to_bits(&mine));
-        let o4 = self.ks_run(3, |c| ks::a1_stage(c, &iv2_ms), &inputs);
-        inputs.zeroize();
-        let o4 = o4?;
-        let iv1_c = ks::state_from_bits(o4.public(seats + 1));
-        let o5 = self.ks_run(4, |c| ks::a2_stage(c, &o4.kept()[256..512]), &ks::digest_bits(&ks::a2_digests(&iv1_c)))?;
-        // A1 keeps CATS_0 ‖ IV2(CATS_0) ‖ SATS_0; SATS_0 is for the response check.
-        self.sats_wires = Some(o4.kept()[512..768].to_vec());
-        let mut keys = o4.kept()[..256].to_vec();
-        keys.extend_from_slice(o5.kept());
-        self.finish_application(o4.result(), mine, keys)
     }
 
     /// The log a seat checks what the prover relays against: its own, if it forwards the
@@ -837,9 +723,6 @@ impl SessionParty {
         let hello_hash = cfg.suite.hash().hash(&transcript);
         let hl = cfg.suite.hash().out_len();
         let mut inputs = self.shared_inputs(key, &server_share, &hello_hash)?;
-        if crate::kschedule::applies(&cfg) {
-            return self.ks_handshake(inputs, hello_hash, transcript);
-        }
         let out = match (self.ahead.handshake_id.take(), self.gtp.as_mut()) {
             (Some(id), Some(g)) => g.run_pregarbled(&mut self.party, &id, &inputs),
             _ => {
@@ -997,9 +880,6 @@ impl SessionParty {
         let cfg = self.cfg;
         let hl = cfg.suite.hash().out_len();
         let handshake_hash = self.handshake_hash.clone().ok_or(MpcError::Protocol("verify the server flight first"))?;
-        if crate::kschedule::applies(&cfg) {
-            return self.ks_application_keys(&handshake_hash);
-        }
         let master = self.master.take().ok_or(MpcError::Protocol("handshake secrets first"))?;
         let (me, seats, t) = (self.party.me(), cfg.mode.seats(), cfg.mode.threshold());
         // A seat: its Shamir coefficients.

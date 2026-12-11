@@ -457,7 +457,7 @@ function provePanel(bet, b, url, ready) {
   // (b) Your own prover through the bridge.
   const link = h("input", { class: "wide", spellcheck: "false", placeholder: "the link pqtlsn bridge printed (…#bridge=127.0.0.1:PORT&token=…)" });
   const seatSel = h("select", {}, [b.seatB, b.seatA, ...b.neutral].map((s) => h("option", { value: s }, `${short(s)} ${seatWords(b)[s] || ""}`)));
-  const reach = h("select", {}, h("option", { value: "tcp" }, "TCP (a seat daemon)"), h("option", { value: "direct" }, "WebRTC Direct (a seat in a browser tab)"));
+  const reach = h("select", {}, h("option", { value: "tcp" }, "TCP (a seat daemon)"), h("option", { value: "direct" }, "WebTransport (a seat in a browser tab)"));
   const tcp = h("input", { value: svc.seatTcp || "", spellcheck: "false" });
   const cmd = h("pre", {});
   const showCmd = () => { cmd.textContent = `pqtlsn bridge --rpc ${C.url} --program ${C.programs.sol} --keypair <your keypair.json> --token <your DREGG token account> --max-seat-fee 0${reach.value === "direct" ? " --direct-bind <ip:port the seat's browser tab can reach>" : ""}`; };

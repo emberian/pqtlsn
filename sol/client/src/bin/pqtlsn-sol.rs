@@ -53,7 +53,6 @@
 //! pqtlsn-sol show            --rpc URL --program ID --seat ADDR   (the seat's attestation record, every field)
 //!                            (`show` prints only an account the program owns at the
 //!                            request address of the requester and nonce it records)
-//! pqtlsn-sol local-accounts  --out DIR --owner PUBKEY          (account files for solana-test-validator)
 //! pqtlsn-sol serve          [options given to every command]   (then one command a line on standard input,
 //!                            a JSON array: `["commit","--request","ADDR","--session","DIR"]`; after each
 //!                            `pqtlsn-sol serve: ok` or `pqtlsn-sol serve: error STATUS`; one process
@@ -75,7 +74,6 @@
 //! pqtlsn-sol consumer-use-attested --rpc URL --program ID --keypair FILE --consumer PROG --nonce N --seat ADDR
 //! pqtlsn-sol consumer-close  --rpc URL --program ID --keypair FILE --consumer PROG --nonce N --token ADDR
 //!                            (its admin, once the request settled and the answer is used)
-//! pqtlsn-sol demo            --rpc URL --program ID --keypair FILE --token ADDR [--size N]
 //! pqtlsn-sol escrow ...      the two-sided escrow (`sol/escrow`): `sol/client/src/escrow.rs`
 //! pqtlsn-sol tdx-collateral fetch|post|keep, pqtlsn-sol register-attested-seat
 //!                            attested seats (Intel TDX): `sol/client/src/attest_cli.rs`
@@ -106,16 +104,14 @@
 //! Every command prints the compute units and bytes of each transaction it lands, and the wall
 //! time from send to the commitment level it waited for.
 
-use pqtlsn_crypto::{jorts::JortsKey, keccak::Keccak256};
+use pqtlsn_crypto::keccak::Keccak256;
 use pqtlsn_sol_client::rpc::{Res, Rpc};
 use pqtlsn_sol_client::{
-    canned, dregg_mint, legacy_size, plan_upload, token, token_2022, v1_size, v1_transaction, Ix, Pdas, UploadTx, LEGACY_MAX, V1_MAX, WRITE_BYTES,
-    WRITE_BYTES_V1,
+    dregg_mint, legacy_size, plan_upload, token_2022, v1_size, v1_transaction, Ix, Pdas, UploadTx, LEGACY_MAX, V1_MAX, WRITE_BYTES, WRITE_BYTES_V1,
 };
 use pqtlsn_sol_extract::{Query, Seg, TYPE_BOOL, TYPE_NUMBER, TYPE_RAW, TYPE_STRING};
 use pqtlsn_sol_wire::account::request as rq;
 use pqtlsn_sol_wire::account::seat as st;
-use pqtlsn_sol_wire::release::SeatRelease;
 use pqtlsn_sol_wire::statement::Statement;
 use pqtlsn_wire::digest;
 use pqtlsn_wire::records::split;
@@ -954,143 +950,6 @@ fn consumer_close(a: &Args) -> Res<()> {
     Ok(())
 }
 
-/// Account files for `solana-test-validator --account ADDR FILE`: a DREGG-shaped mint at the mainnet
-/// mint address (never on mainnet itself), a token account of `--owner`, the builders' account, and
-/// with `--prover ADDR` that key's associated DREGG account (a pool prover's, for its bonds).
-fn local_accounts(a: &Args) -> Res<()> {
-    use base64::Engine;
-    let out = PathBuf::from(a.get("out")?);
-    std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
-    let owner = a.addr("owner")?;
-    let write = |name: &str, addr: &Address, data: Vec<u8>| -> Res<()> {
-        let j = serde_json::json!({
-            "pubkey": addr.to_string(),
-            "account": {
-                "lamports": 10_000_000u64,
-                "data": [base64::engine::general_purpose::STANDARD.encode(&data), "base64"],
-                "owner": token_2022().to_string(),
-                "executable": false,
-                "rentEpoch": 0,
-                "space": data.len(),
-            }
-        });
-        std::fs::write(out.join(name), j.to_string()).map_err(|e| e.to_string())?;
-        println!("--account {addr} {}", out.join(name).display());
-        Ok(())
-    };
-    let mint = dregg_mint();
-    write("mint.json", &mint, token::mint(&mint, 1_000_000_000_000))?;
-    // Fixed addresses (the validator only loads them locally).
-    let tok = Keypair::new_from_array([0x71; 32]).pubkey();
-    write("token.json", &tok, token::account(&mint, &owner, 500_000_000_000))?;
-    // The builders' account the program's build names (`SOL_PQTLSN_BUILDER`), which a request needs.
-    let builders = pqtlsn_sol_client::builder_token();
-    write("builders.json", &builders, token::associated_account(&mint, &pqtlsn_sol_client::builder_owner(), 0))?;
-    // A pool prover's associated account, which a checked request's claim posts its bond from.
-    if a.has("prover") {
-        let prover = a.addr("prover")?;
-        let ata = pqtlsn_sol_client::associated_token(&prover, &mint);
-        write("prover_token.json", &ata, token::associated_account(&mint, &prover, 500_000_000_000))?;
-    }
-    Ok(())
-}
-
-/// The whole flow against a validator with a canned session: a seat owned by the keypair, a
-/// request whose requester is its own prover, commit, the seat's release, open, settle (the seat
-/// fee to the keypair as the seat's owner), close.
-fn demo(a: &Args) -> Res<()> {
-    let c = Ctx::new(a)?;
-    let me = c.payer.pubkey();
-    let tok = a.addr("token")?;
-    let size: usize = a.0.get("size").map(|s| s.parse().unwrap_or(1024)).unwrap_or(1024);
-    let genesis = c.rpc.genesis_hash()?;
-    let (name, spki) = (b"api.example.com".as_slice(), [0x5a; 32]);
-    let server_id = digest::server_id(&Keccak256, name, &spki).unwrap();
-    eprintln!("generating the seat's Jorts Everyday80 key (about a million Keccak calls)...");
-    let key = JortsKey::generate([1; 32], [0x40; 20]);
-    let (slot, unix) = c.rpc.clock()?;
-    let expiry = slot + 1_000_000;
-    // No session runs here, so no process answers under the seat's link key: a name for it only.
-    let link = st::link_key_hash(&Keccak256, b"pqtlsn-sol demo: no link");
-    c.send("create_seat", &[c.ix.create_seat(me, &genesis, &key.public_key(), expiry, &link)], "confirmed")?;
-    let seat = c.ix.pdas.seat(&me, &genesis, &key.public_key(), expiry, &link);
-    let q = Query::json(b"application/json", &[Seg::Key(b"data"), Seg::Key(b"price")], TYPE_NUMBER, 1 << 20, true).unwrap();
-    let nonce = slot;
-    let template = [0x7e; 32];
-    let q = q.encode();
-    let terms = pqtlsn_sol_wire::ix::CreateRequest {
-        nonce,
-        prover_fee: 0,
-        seat_fee: 300_000,
-        deadline_slot: slot + 3_000,
-        claim_window: 0,
-        mode: rq::MODE_SELF,
-        shape: pqtlsn_sol_wire::account::request::SHAPE_JOINT,
-        prover_pay: rq::PAY_ON_ANSWER,
-        check: 0,
-        prover: [0; 32],
-        spki_sha256: spki,
-        server_name: name,
-        template,
-        template_bytes: &[],
-        url: b"https://api.example.com/v1/price?symbol=DREGG",
-        query: &q,
-    };
-    // The requester is its own prover: the request is claimed by it at creation.
-    println!("{}", pqtlsn_sol_client::request_cost(terms.prover_fee, terms.seat_fee).ok_or("the fees overflow")?);
-    let ixs = pqtlsn_sol_client::with_builder_token(&c.rpc, me, &[c.ix.create_request(me, me, tok, seat, &terms)])?;
-    c.send("create_request", &ixs, "finalized")?;
-    let req = c.ix.pdas.request(&me, nonce);
-    let mut body = String::from("{\"meta\":{\"note\":\"");
-    while body.len() + 60 < size {
-        body.push_str("filler ");
-    }
-    body.push_str("\"},\"data\":{\"symbol\":\"DREGG\",\"price\":0.0421}}");
-    let resp = format!(
-        "HTTP/1.1 200 OK\r\nDate: Wed, 09 Dec 2026 07:00:00 GMT\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
-        body.len()
-    );
-    let mut spec = canned::Spec::new(resp.as_bytes());
-    spec.tickets = 2;
-    spec.close_notify = true;
-    let sats = [0x5c; 32];
-    let ctx = canned::Context {
-        program_id: c.ix.pdas.program.to_bytes(),
-        genesis,
-        request_account: req.to_bytes(),
-        submitter: me.to_bytes(),
-        server_id,
-        template,
-        time_unix: unix as u64,
-    };
-    let s = canned::session(&ctx, sats, [nonce as u8; 32], canned::records(&spec, &sats));
-    // A seat whose operator waits for finality releases only then: wait for it as it would.
-    let mut ixs = c.ix.create_buffer(me, req, s.buffer().len() as u32, c.rpc.rent_exempt(rq::BUFFER_HEAD + s.buffer().len())?);
-    ixs.push(c.ix.commit(me, req, seat, &s.statement.to_bytes(), s.buffer().len() as u32));
-    c.send("commit", &ixs, "confirmed")?;
-    upload_and_seal(&c, &[], req, &s.buffer(), &s.pad, &s.salt, "finalized")?;
-    let rel = SeatRelease {
-        program_id: c.ix.pdas.program.to_bytes(),
-        request: req.to_bytes(),
-        statement_digest: s.statement.digest(&Keccak256),
-        resp_commit: s.resp_commit,
-        n_records: s.records.len() as u32,
-        masked: s.masked(),
-    };
-    let leaf = (slot % 1000) as u32;
-    let sig = key.sign(leaf, &rel.digest(&Keccak256), &[0; 20]).ok_or("sign")?;
-    c.send("release", &[c.ix.release(me, req, seat, &rel.masked, &sig)], "confirmed")?;
-    let (n, cu, max_b) = open_with(&c, req)?;
-    println!("response {} B in {} records: {n} open transactions, {cu} CU, at most {max_b} B each", resp.len(), s.records.len());
-    show_request(&c.rpc, &c.ix.pdas, &req)?;
-    // Concluded by the seat's release: it settles at once.
-    c.send("settle", &[c.ix.settle(req, seat, tok, tok, tok)], "confirmed")?;
-    // The buffer, then the request (review K5: `CloseRequest` refuses while the buffer is open).
-    let (_, d) = c.rpc.account(&req)?.ok_or("no such request")?;
-    c.send("close_request", &c.ix.close_settled(me, req, &d, tok).ok_or("not a request")?, "confirmed")?;
-    Ok(())
-}
-
 /// A command's failure: its exit status (2: its options do not parse) and what went wrong.
 type Fail = (i32, String);
 
@@ -1123,8 +982,6 @@ fn run(cmd: &str, opts: &[String]) -> Result<(), Fail> {
             (|| pqtlsn_sol_client::attest_cli::show_attested_seat(&Rpc::new(a.get("rpc")?), &a.addr("program")?, &a.addr("seat")?))()
         }
         "show" => a.addr("request").and_then(|r| show_request(&Rpc::new(a.get("rpc")?), &Pdas { program: a.addr("program")? }, &r)),
-        "local-accounts" => local_accounts(&a),
-        "demo" => demo(&a),
         "consumer-init" => consumer_init(&a),
         "consumer-ask" => consumer_ask(&a),
         "consumer-use" => consumer_use(&a),

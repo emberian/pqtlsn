@@ -5,6 +5,7 @@
 //! paid). The subject is this repository's example consumer, loaded as an upgradeable program.
 
 use litesvm::LiteSVM;
+use pqtlsn_crypto::hex;
 use pqtlsn_crypto::keccak::Keccak256;
 use pqtlsn_lockfile_attestation::{self as la, layout as L, View};
 use pqtlsn_registry_sentry as rs;
@@ -32,10 +33,6 @@ const OSV_SPKI: [u8; 32] = [0x05; 32];
 
 fn so(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("../target/deploy/{name}.so"))
-}
-
-fn hex(b: &[u8; 32]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
 fn token_acct(svm: &mut LiteSVM, owner: &Address, amount: u64) -> Address {

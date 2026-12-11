@@ -26,6 +26,7 @@ use crate::rpc::Res;
 use pqtlsn_attest::host::{self, CollateralV3};
 use pqtlsn_attest::quote::Quote;
 use pqtlsn_attest::x509::{self, Cert, SgxExtension};
+use pqtlsn_crypto::hex;
 
 /// Intel's PCS.
 pub const PCS: &str = "https://api.trustedservices.intel.com";
@@ -334,10 +335,6 @@ pub fn hold(c: &CollateralV3, fmspc: &[u8; 6], ca: CaType, now: i64, root_key: &
         return Err(format!("TCB info is for FMSPC {}, not {}", hex(&got), hex(fmspc)));
     }
     Ok(held)
-}
-
-fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02X}")).collect()
 }
 
 fn get(url: &str, chain_header: Option<&str>) -> Res<Served> {

@@ -53,7 +53,7 @@ wallet's associated account and no other: a build with another wallet pays only 
 
 `CreateRequest` refuses to fund a request until the account exists. `pqtlsn-sol create-request` creates it if missing
 (the associated token program's `CreateIdempotent`, the requester's payer paying its rent once for the cluster:
-170 bytes, 767,350 lamports at mainnet's 2026-12-09 rent); `pqtlsn-sol local-accounts` writes it for a local
+170 bytes, 767,350 lamports at mainnet's 2026-12-09 rent); `cargo run -p pqtlsn-sol-client --example local_accounts` writes it for a local
 validator. If the builders close it, or change it so it would refuse a plain transfer (a required memo, any extension
 but `ImmutableOwner`), settlements return their share to the requester until it is made again: it can never hold a
 settlement up, and keeping it open is the builders' business.
@@ -417,13 +417,11 @@ it, never once its window has passed.
 ```sh
 W=/tmp/pqtlsn-sol-validator; mkdir -p $W && cd $W
 solana-keygen new --no-bip39-passphrase -o payer.json; solana-keygen new --no-bip39-passphrase -o program.json
-pqtlsn-sol local-accounts --out accounts --owner $(solana-keygen pubkey payer.json) > accounts.flags
+../sol/target/release/examples/local_accounts --out accounts --owner $(solana-keygen pubkey payer.json) > accounts.flags
 nohup solana-test-validator --ledger ledger --reset --quiet --rpc-port 18899 --faucet-port 19900 \
   --bpf-program $(solana-keygen pubkey program.json) ../sol/target/deploy/pqtlsn_sol_program.so \
   $(tr '\n' ' ' < accounts.flags) > validator.out 2>&1 & echo $! > validator.pid
 solana -u http://127.0.0.1:18899 airdrop 100 $(solana-keygen pubkey payer.json)
-pqtlsn-sol demo --rpc http://127.0.0.1:18899 --program $(solana-keygen pubkey program.json) \
-  --keypair payer.json --token <token account from accounts.flags> --size 1024
 kill $(cat validator.pid)
 ```
 

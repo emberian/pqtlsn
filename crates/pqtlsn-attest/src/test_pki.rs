@@ -7,6 +7,7 @@
 use crate::host::CollateralV3;
 use crate::{quote, x509};
 use p256::ecdsa::{signature::Signer, Signature, SigningKey};
+use pqtlsn_crypto::hex;
 use std::format;
 use std::string::String;
 use std::vec;
@@ -151,10 +152,6 @@ fn pem(der: &[u8]) -> String {
     }
     s.push_str("\n-----END CERTIFICATE-----\n");
     s
-}
-
-fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
 /// What a test quote attests and how its platform stands.

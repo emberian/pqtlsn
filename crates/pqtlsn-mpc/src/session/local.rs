@@ -407,7 +407,7 @@ impl HandshakeEngine for Session {
 
     fn application_keys(&mut self) -> Result<[u8; 32]> {
         let resumed = self.cfg.engine == Engine::Resumption;
-        if self.parties[0].handshake_hash.is_none() || (!resumed && self.parties[0].master.is_none() && self.parties[0].ks_ms.is_none()) {
+        if self.parties[0].handshake_hash.is_none() || (!resumed && self.parties[0].master.is_none()) {
             return Err(MpcError::Protocol("verify the server flight first"));
         }
         Self::agree(self.phase("application-keys", SessionParty::application_keys)?)

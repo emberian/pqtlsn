@@ -1,4 +1,5 @@
 use super::*;
+use pqtlsn_crypto::hex;
 use pqtlsn_crypto::keccak::Keccak256;
 use pqtlsn_sol_wire::account::request as rq;
 
@@ -29,10 +30,6 @@ fn the_request_is_the_cli_get() {
 fn the_template_digest_is_the_clis() {
     let d = template_digest(&Keccak256, SRC, HOST, b"serde", b"1.0.215").unwrap();
     assert_eq!(hex(&d), "4e73e65bc3ed419c5f42e077791f46d3349beb5921ee6197aa7d6847e918137e");
-}
-
-fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
 #[test]

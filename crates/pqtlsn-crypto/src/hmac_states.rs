@@ -1,13 +1,10 @@
-//! HMAC-SHA-256 split at its keyed chaining values, for a key schedule that opens the inner state.
+//! HMAC-SHA-256 split at its keyed chaining values, as the resumption engine (Ticket to Hide,
+//! section 5.5) splits it between its parties.
 //!
 //! `HMAC(k, m) = f*(IV2(k), f*(IV1(k), m))`, where `IV1(k) = f(H0, kpad(k) xor ipad)` and
 //! `IV2(k) = f(H0, kpad(k) xor opad)` are the chaining values after the first block (RFC 2104;
 //! `f` the SHA-256 compression function, `f*` Merkle-Damgard continuation with the padding of a
-//! message whose first 64 bytes were the key block). The MPC engines open `IV1` of each secret key
-//! to every party and keep `IV2` inside the computation; every party then computes the inner hash
-//! [`inner`] locally, and the computation does only [`outer`]. Why that is safe, and what is
-//! assumed of SHA-256, is in `pqtlsn_mpc::session`'s key-schedule notes (random-oracle model for
-//! `f`, as Garble-then-Prove, ePrint 2023/964, §5 and App. E).
+//! message whose first 64 bytes were the key block): [`inner`] from `IV1`, [`outer`] from `IV2`.
 
 use crate::sha2::{compress256, sha256};
 use zeroize::Zeroize;

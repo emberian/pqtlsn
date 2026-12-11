@@ -1,4 +1,4 @@
-//! Tier 1b: the `wss://` listener on a bare IP carries link bytes intact, swaps its certificate
+//! The `wss://` listener on a bare IP carries link bytes intact, swaps its certificate
 //! while running, answers the ACME tls-alpn-01 challenge on the same port, and holds the
 //! admission bounds.
 

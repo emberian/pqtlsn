@@ -1,29 +1,26 @@
 //! The native prover's end of the transports a browser notary seat dials, with no server operated
 //! by anyone but the prover.
 //!
-//! | tier | transport | prover needs | module |
-//! |---|---|---|---|
-//! | 1 | WebRTC Direct: ICE-lite, certificate hash in the registration | a public UDP port | [`rtc`] |
-//! | 1c | WebTransport over HTTP/3, certificate hashes in the registration (browsers with `serverCertificateHashes`) | a public UDP port | [`wt`] |
-//! | 1b | WebSocket over TLS on a bare IP (short-lived IP-address certificate) | a public TCP port | [`wss`] |
-//! | 2 | full ICE with public STUN, compact offer and answer on-chain | outbound UDP | [`ice`] |
-//! | 3 | relay by another prover named in the on-chain claim | a relay prover | [`relay`] |
+//! | transport | prover needs | module |
+//! |---|---|---|
+//! | WebTransport over HTTP/3, certificate hashes in the registration (`serverCertificateHashes`) | a public UDP port | [`wt`] |
+//! | WebSocket over TLS on a bare IP (short-lived IP-address certificate), for networks that block UDP | a public TCP port | [`wss`] |
+//! | a relay that both dial, which splices the tab's link (either of the above) to the prover's outbound TCP | nothing inbound: someone else's relay | [`relay`] |
 //!
-//! Every tier yields a [`pqtlsn_mpc::net::Link`]: a reliable, ordered byte stream carrying exactly
-//! the bytes of a TCP link, which `pqtlsn_mpc::remote` turns into the session's mesh. pqtlsn's own
+//! Each yields a [`pqtlsn_mpc::net::Link`]: a reliable, ordered byte stream carrying exactly the
+//! bytes of a TCP link, which `pqtlsn_mpc::remote` turns into the session's mesh. pqtlsn's own
 //! ML-KEM-1024 / ML-DSA-87 link layer authenticates and seals everything; no transport's
-//! cryptography (DTLS, TLS, QUIC) is relied on. All tiers share one [`admission::Admission`], which
-//! bounds connections that arrive before their request is claimed.
+//! cryptography (TLS, QUIC) is relied on, and a relay carries that sealed link unread. A browser's
+//! two transports share one [`admission::Admission`], which bounds connections that arrive before
+//! their request is claimed, and one ticket ([`registration::ticket`]), which a dialer must name
+//! before it gets a link; a relay applies the same to the browsers that dial it, and pairs each
+//! with its prover by a second ticket of its own ([`relay::ticket_tag`]).
 
 pub mod admission;
 pub mod datagram;
-pub mod ice;
 pub mod pipe;
 pub mod registration;
 pub mod relay;
-pub mod rtc;
-pub mod sim;
-pub mod stun;
 pub mod trace;
 #[cfg(unix)]
 pub mod wss;
@@ -33,7 +30,7 @@ use admission::Permit;
 use pqtlsn_mpc::net::Link;
 use std::net::SocketAddr;
 
-/// A link a browser opened, from any tier.
+/// A link a browser opened, over either of its transports.
 pub struct Accepted {
     /// The connection as a byte stream; it holds `permit` while it lives.
     pub link: Box<dyn Link>,
@@ -42,6 +39,4 @@ pub struct Accepted {
     pub permit: Permit,
     /// The browser's address as this host saw it.
     pub peer: SocketAddr,
-    /// SHA-256 of the browser's DTLS certificate (WebRTC tiers).
-    pub remote_certhash: Option<Vec<u8>>,
 }

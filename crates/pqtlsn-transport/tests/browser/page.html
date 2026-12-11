@@ -2,21 +2,17 @@
 <meta charset="utf-8">
 <title>pqtlsn transport bench</title>
 <script type="module">
-import { dialDirect } from "/seat/rtc-direct.js";
 import { dialWss } from "/seat/wss.js";
-import { makeOffer, applyAnswer } from "/seat/rtc-ice.js";
-import { decodeRegistration } from "/seat/rtc-direct.js";
-import { dialWebTransport } from "/seat/wt.js";
+import { decodeRegistration, dialWebTransport } from "/seat/wt.js";
 
 function hex(s) { return new Uint8Array(s.match(/../g).map((h) => parseInt(h, 16))); }
 
-// Dial the registration over `transport` ("webrtc-direct" or "webtransport").
-const dial = (regHex, transport) => transport === "webtransport" ? dialWebTransport(decodeRegistration(hex(regHex))) : dialDirect(hex(regHex));
+const dial = (regHex) => dialWebTransport(decodeRegistration(hex(regHex)));
 
 // Echo `n` bytes of a pattern and check they come back intact and in order.
-async function echo(regHex, n, wssUrl, transport) {
+async function echo(regHex, n, wssUrl) {
   const t0 = performance.now();
-  const t = wssUrl ? await dialWss(wssUrl) : await dial(regHex, transport);
+  const t = wssUrl ? await dialWss(wssUrl) : await dial(regHex);
   const opened = performance.now() - t0;
   const sent = new Uint8Array(n);
   for (let i = 0; i < n; i++) sent[i] = (i * 2654435761) >>> 24;
@@ -38,10 +34,10 @@ async function echo(regHex, n, wssUrl, transport) {
 
 // Play the notary's side of a recorded session: send what it sent; before each later send, wait
 // for everything it had received by then.
-async function replay(regHex, traceText, transport) {
+async function replay(regHex, traceText) {
   const events = traceText.trim().split("\n").map((l) => { const [k, n] = l.split(" "); return [k, +n]; });
   const t0 = performance.now();
-  const t = await dial(regHex, transport);
+  const t = await dial(regHex);
   const opened = performance.now() - t0;
   let have = 0;
   let want = 0, wake = null;
@@ -63,28 +59,10 @@ async function replay(regHex, traceText, transport) {
   return { opened_ms: opened, wall_ms: wall, slowest_event: slowest[0], slowest_bytes: slowest[1], slowest_ms: slowest[2], received: have };
 }
 
-// Tier 2: gather and return the offer contact as hex; then apply the answer and echo.
-let iceState = null;
-async function iceOffer(stunUrl) {
-  iceState = await makeOffer({ iceServers: [{ urls: stunUrl }], includeHost: true });
-  return { hex: Array.from(iceState.contact, (x) => x.toString(16).padStart(2, "0")).join(""), bytes: iceState.contact.length };
-}
-async function iceAnswer(answerHex, n) {
-  const t0 = performance.now();
-  const t = await applyAnswer(iceState, hex(answerHex));
-  const opened = performance.now() - t0;
-  let got = 0;
-  const done = new Promise((resolve) => { t.onbytes = (b) => { got += b.length; if (got >= n) resolve(); }; });
-  t.send(new Uint8Array(n).fill(7));
-  await done;
-  t.close();
-  return { opened_ms: opened, total_ms: performance.now() - t0, bytes: got };
-}
-
 // One direction at a time (transport_bench speed): `dir` 0 uploads `n` bytes, 1 downloads them.
-async function speed(regHex, n, dir, transport) {
+async function speed(regHex, n, dir) {
   const t0 = performance.now();
-  const t = await dial(regHex, transport);
+  const t = await dial(regHex);
   const opened = performance.now() - t0;
   const h = new Uint8Array(9);
   h[0] = dir;
@@ -103,6 +81,6 @@ async function speed(regHex, n, dir, transport) {
   return { opened_ms: opened, ms, mb_s: n / 1e3 / ms, bytes: n, dir: dir === 0 ? "up" : "down", stats };
 }
 
-window.bench = { echo, replay, iceOffer, iceAnswer, speed };
+window.bench = { echo, replay, speed };
 window.ready = true;
 </script>

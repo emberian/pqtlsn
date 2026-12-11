@@ -446,18 +446,7 @@ pub fn preprocessing_budget(cfg: &Config) -> (usize, usize) {
     }
     let n = cfg.computing();
     let hl = cfg.suite.hash().out_len();
-    let mut stages = if crate::kschedule::applies(cfg) {
-        vec![
-            keygen_stage(cfg, &[0x5a; 32]),
-            crate::kschedule::h1_stage(cfg, &[0x5a; 32]),
-            crate::kschedule::h2_stage(cfg, &[0; 256]),
-            crate::kschedule::ms_stage(cfg, &[0; 768]),
-            crate::kschedule::a1_stage(cfg, &[0; 256]),
-            crate::kschedule::a2_stage(cfg, &[0; 256]),
-        ]
-    } else {
-        vec![keygen_stage(cfg, &[0x5a; 32]), handshake_stage(cfg, &[0x5a; 32]), application_stage(cfg, &vec![0; 8 * hl])]
-    };
+    let mut stages = vec![keygen_stage(cfg, &[0x5a; 32]), handshake_stage(cfg, &[0x5a; 32]), application_stage(cfg, &vec![0; 8 * hl])];
     stages.extend(record_stages(cfg, 0, &vec![0x5a; cfg.max_request_len + 1], &vec![ByteClass::Printable; cfg.max_request_len + 1]));
     let asymmetric = cfg.engine == Engine::Asymmetric;
     let (mut abits, mut triples) = (0usize, 0usize);

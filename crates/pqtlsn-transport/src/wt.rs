@@ -1,33 +1,31 @@
-//! Tier 1c: WebTransport over HTTP/3 on the prover's public UDP port, for browsers that have
-//! `serverCertificateHashes` (Chromium 100+, Firefox 125+, Safari 26.4+). Same trust model as
-//! WebRTC Direct: the certificate is self-signed and short-lived, its SHA-256 travels in the
-//! registration ([`crate::registration::WebTransport`]), and no name or certificate authority is
-//! involved. What it buys: the browser's upload runs on the browser's own QUIC stack (paced
-//! CUBIC/BBR) rather than its SCTP stack, which uploads at a fraction of TCP's rate on a real
-//! path (`seat/web/rtc-direct.js`; the authenticated engine's 37 to 52 MB seat upload missed its
-//! phase deadline over WebRTC Direct).
+//! WebTransport over HTTP/3 on the prover's public UDP port: how a browser seat reaches a prover
+//! (browsers with `serverCertificateHashes`: Chromium 100+, Firefox 125+, Safari 26.4+). The
+//! certificate is self-signed and short-lived, its SHA-256 travels in the registration
+//! ([`crate::registration`]), and no name or certificate authority is involved. The browser's
+//! upload runs on its own QUIC stack (paced CUBIC/BBR). A tab whose network blocks UDP takes
+//! [`crate::wss`] instead.
 //!
 //! **Stack.** `quinn-proto` (QUIC) and `wtransport-proto` (HTTP/3 frames, QPACK with the static
 //! table, WebTransport stream signals), both sans-IO: one driver thread owns the socket (the
-//! crate's [`Datagrams`], so a simulated network works as for WebRTC) and every session is a
-//! [`Pipe`] link, the blocking model of the other tiers, with no async runtime in the prover.
+//! crate's [`Datagrams`], so a test or benchmark can put a link emulator in front) and every session
+//! is a [`Pipe`] link, the blocking model of [`crate::wss`], with no async runtime in the prover.
 //!
 //! **Certificates.** ECDSA P-256, one per epoch of [`EPOCH_SECS`] (6 days), valid from a day
 //! before its epoch starts to [`VALID_SECS`] later (13 days; the W3C limit is 14). Each is a pure
 //! function of the endpoint's secret and the epoch number (the key is derived, the signature is
 //! RFC 6979 deterministic, every field fixed): a pool prover computes the registration's hashes
-//! from the secret without binding the endpoint ([`offer`]), and rotation needs no state. The
+//! from the secret without binding the endpoint ([`registration`]), and rotation needs no state. The
 //! endpoint serves the current epoch's certificate; the registration names the current and the
 //! next, so one handed out at any moment stays good for at least one more epoch.
 //!
 //! **Admission and the ticket.** A new QUIC connection costs a stateless Retry first (so a
 //! spoofed source cannot take another address's admission slot), then an admission permit
-//! ([`crate::admission`], shared with the other tiers) before any handshake work. The session
+//! ([`crate::admission`], shared with the wss listener) before any handshake work. The session
 //! request (extended CONNECT) must name the path `/pqtlsn/<ticket, hex>`, the registration's
-//! ticket (`crate::registration::ticket` of the same secret: with the WebRTC Direct endpoint's
-//! DTLS key, both share one ticket); anything else is refused and the connection closed. Unlike
-//! WebRTC Direct, a stranger who finds the port gets a QUIC handshake (one ECDSA signature) before
-//! the ticket is seen, within the admission's handshake bounds.
+//! ticket (`crate::registration::ticket` of the same secret, which the wss listener also
+//! admits); anything else is refused and the connection closed. A stranger who finds the port
+//! gets a QUIC handshake (one ECDSA signature) before the ticket is seen, within the admission's
+//! handshake bounds.
 //!
 //! **The stream.** Once the session is accepted the prover opens one bidirectional WebTransport
 //! stream (the browser takes it from `incomingBidirectionalStreams`) carrying the link's bytes
@@ -37,7 +35,7 @@
 use crate::admission::{Admission, Permit};
 use crate::datagram::{Datagrams, Udp};
 use crate::pipe::{Pipe, PipeLink};
-use crate::registration::{Registration, WebTransport, TICKET_LEN};
+use crate::registration::{Registration, TICKET_LEN};
 use crate::Accepted;
 use bytes::BytesMut;
 use pqtlsn_mpc::net::Link;
@@ -189,16 +187,20 @@ pub fn certificate(secret: &[u8], epoch: u64) -> io::Result<EpochCert> {
     Ok(EpochCert { der: cert.der().to_vec(), pkcs8 })
 }
 
-/// What a registration carries for an endpoint with this secret reached on `port`, at Unix time
-/// `unix_secs`: the hashes of the current and the next epoch's certificates.
-pub fn offer_at(secret: &[u8], port: u16, unix_secs: u64) -> io::Result<WebTransport> {
+/// The registration of an endpoint with this secret reached at `addr`, at Unix time `unix_secs`:
+/// its ticket and the hashes of the current and the next epoch's certificates.
+pub fn registration_at(secret: &[u8], addr: SocketAddr, unix_secs: u64) -> io::Result<Registration> {
     let e = epoch_at(unix_secs);
-    Ok(WebTransport { port, certhashes: [certificate(secret, e)?.hash(), certificate(secret, e + 1)?.hash()] })
+    Ok(Registration {
+        addr,
+        ticket: crate::registration::ticket(secret),
+        certhashes: [certificate(secret, e)?.hash(), certificate(secret, e + 1)?.hash()],
+    })
 }
 
-/// [`offer_at`] now.
-pub fn offer(secret: &[u8], port: u16) -> io::Result<WebTransport> {
-    offer_at(secret, port, unix_now())
+/// [`registration_at`] now.
+pub fn registration(secret: &[u8], addr: SocketAddr) -> io::Result<Registration> {
+    registration_at(secret, addr, unix_now())
 }
 
 /// The path a session to an endpoint with this ticket asks for.
@@ -397,9 +399,8 @@ pub struct WtConfig {
     pub bind: SocketAddr,
     /// The address browsers reach, if not the bound one (port forwarding, 1:1 NAT).
     pub public: Option<SocketAddr>,
-    /// The endpoint's long-term secret: its certificates and its ticket derive from it. The
-    /// WebRTC Direct endpoint's DTLS private key gives both endpoints one ticket, so one
-    /// registration offers both.
+    /// The endpoint's long-term secret: its certificates and its ticket derive from it (the wss
+    /// listener beside it takes the same ticket).
     pub secret: Vec<u8>,
     pub admission: Admission,
 }
@@ -436,15 +437,15 @@ impl WtEndpoint {
         self.running.local
     }
 
-    /// The session ticket (the WebRTC Direct endpoint's, given the same secret).
+    /// The session ticket.
     #[must_use]
     pub fn ticket(&self) -> [u8; TICKET_LEN] {
         self.ticket
     }
 
-    /// This endpoint's part of a registration, now.
-    pub fn offer(&self) -> io::Result<WebTransport> {
-        offer(&self.secret, self.running.local.port())
+    /// This endpoint's registration, now.
+    pub fn registration(&self) -> io::Result<Registration> {
+        registration(&self.secret, self.running.local)
     }
 
     /// The next opened link, waiting at most `timeout`.
@@ -461,13 +462,12 @@ pub fn dial(reg: &Registration, bind: SocketAddr, timeout: Duration) -> io::Resu
 
 /// [`dial`] from a datagram endpoint the caller made.
 pub fn dial_on(reg: &Registration, net: Box<dyn Datagrams>, timeout: Duration) -> io::Result<Box<dyn Link>> {
-    let wt = reg.webtransport.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "the registration offers no WebTransport endpoint"))?;
-    let target = SocketAddr::new(reg.addr.ip(), wt.port);
+    let target = reg.addr;
     let running = spawn(net, None, None)?;
     let (tx, rx) = mpsc::channel();
     running.send(Cmd::Dial(Dialing {
         target,
-        hashes: wt.certhashes.to_vec(),
+        hashes: reg.certhashes.to_vec(),
         path: path(&reg.ticket),
         reply: tx,
         deadline: Instant::now() + timeout,
@@ -808,7 +808,7 @@ impl Conn {
         }
         if let (Hand::Queue(tx), Some(permit)) = (std::mem::replace(&mut self.hand, Hand::Done), permit) {
             let link = PipeLink::new(self.pipe.clone(), Some(permit.clone()));
-            let a = Accepted { link: Box::new(link), permit, peer: self.peer, remote_certhash: None };
+            let a = Accepted { link: Box::new(link), permit, peer: self.peer };
             if tx.try_send(a).is_err() {
                 self.close(now, H3_REQUEST_REJECTED, "accept queue full");
             }
@@ -1164,7 +1164,8 @@ mod tests {
         assert_ne!(a.hash(), certificate(b"other", 1000).unwrap().hash());
         // rustls takes the pair (the key matches the certificate).
         assert!(server_config(b"secret", 1000).is_ok());
-        let o = offer_at(b"secret", 4434, 1000 * EPOCH_SECS + 5).unwrap();
+        let o = registration_at(b"secret", "198.51.100.7:4434".parse().unwrap(), 1000 * EPOCH_SECS + 5).unwrap();
+        assert_eq!(o.ticket, crate::registration::ticket(b"secret"));
         assert_eq!(o.certhashes, [a.hash(), certificate(b"secret", 1001).unwrap().hash()]);
     }
 

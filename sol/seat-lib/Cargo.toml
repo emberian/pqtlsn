@@ -1,0 +1,48 @@
+[package]
+name = "pqtlsn-sol-seat"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "sol-pqtlsn's side of a notary session: the chain a seat watches and the rule it admits and releases by, the release key, the transactions it sends. No Solana SDK crate."
+
+[features]
+# `chain::FakeChain`, the in-memory chain the session tests run against.
+test-chain = []
+# The notary's fault setters, for the tests that show a deviating party gets nothing.
+fault-injection = ["pqtlsn-mpc/fault-injection"]
+
+[dependencies]
+pqtlsn-crypto = { path = "../../crates/pqtlsn-crypto" }
+pqtlsn-mpc = { path = "../../crates/pqtlsn-mpc" }
+pqtlsn-tls = { path = "../../crates/pqtlsn-tls" }
+pqtlsn-wire = { path = "../../crates/pqtlsn-wire" }
+pqtlsn-sol-wire = { path = "../../crates/pqtlsn-sol-wire" }
+zeroize = { version = "1.8", default-features = false, features = ["alloc"] }
+# Solana transactions a seat signs and sends itself (`soltx`, the submitter proof): ed25519, and
+# the JSON-RPC answers.
+ed25519-dalek = { version = "2", default-features = false, features = ["fast"] }
+serde_json = "1.0.145"
+
+# A seat in a browser tab reads the chain through its host page (`chain::Endpoint::call`).
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+pqtlsn-host = { path = "../../crates/pqtlsn-host" }
+
+# The session directory's ownership check (`sol`): this process's uid, without unsafe code.
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", default-features = false, features = ["std", "process"] }
+
+[dev-dependencies]
+# The offline TLS server and the runners every session test notarizes against.
+pqtlsn-test-support = { path = "../../crates/pqtlsn-test-support" }
+
+[lints]
+workspace = true
+
+[[test]]
+name = "chain_asymmetric"
+required-features = ["test-chain", "fault-injection"]
+
+[[test]]
+name = "prepared_chain"
+required-features = ["test-chain"]

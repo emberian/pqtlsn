@@ -9,7 +9,7 @@
 //!
 //! | bound | what it stops | default |
 //! |---|---|---|
-//! | [`Bounds::max_handshaking`] | a flood of half-open handshakes (STUN, DTLS, TLS) | 32 |
+//! | [`Bounds::max_handshaking`] | a flood of half-open handshakes (QUIC, TLS) | 32 |
 //! | [`Bounds::handshake_timeout`] | a peer that starts a handshake and stalls | 10 s |
 //! | [`Bounds::max_unclaimed`] | prepared sessions nobody claims: memory and CPU | 4 |
 //! | [`Bounds::hello_timeout`] | an open link whose peer never completes the session hello | 10 s |

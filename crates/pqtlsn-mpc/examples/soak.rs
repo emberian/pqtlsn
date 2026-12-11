@@ -7,7 +7,6 @@
 //! target/release/examples/soak target/release/pqtlsn asymmetric 50 8 47960 /tmp/soak
 //! ```
 
-#[allow(unused_imports)]
 use pqtlsn_test_support as common;
 
 use common::server;

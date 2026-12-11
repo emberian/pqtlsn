@@ -13,18 +13,11 @@ fault-injection = ["pqtlsn-crypto/fault-injection"]
 [dependencies]
 pqtlsn-crypto = { path = "../pqtlsn-crypto" }
 pqtlsn-tls = { path = "../pqtlsn-tls" }
-# The statement and record layouts shared with the Solana program.
+# The notary's byte layouts (Keccak trait, records, Merkle).
 pqtlsn-wire = { path = "../pqtlsn-wire" }
+# The statement and the table of combinations, until they move into pqtlsn-wire (split stage 3).
 pqtlsn-sol-wire = { path = "../pqtlsn-sol-wire" }
-pqtlsn-sol-extract = { path = "../pqtlsn-sol-extract" }
 zeroize = { workspace = true }
-# Solana transactions a seat signs and sends itself (`soltx`): ed25519, and the JSON-RPC answers.
-ed25519-dalek = { version = "2", default-features = false, features = ["fast"] }
-serde_json = "1.0.145"
-
-# A seat in a browser tab reads the chain through its host page (`chain::Endpoint::call`).
-[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
-pqtlsn-host = { path = "../pqtlsn-host" }
 
 # The signer daemon (src/signer.rs): the connecting process's uid from the kernel (SO_PEERCRED)
 # and this process's uid, without unsafe code in this crate.
@@ -62,8 +55,4 @@ required-features = ["fault-injection"]
 
 [[test]]
 name = "resumption"
-required-features = ["fault-injection"]
-
-[[test]]
-name = "kschedule"
 required-features = ["fault-injection"]

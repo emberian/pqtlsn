@@ -1,19 +1,40 @@
-// WebTransport to a pqtlsn prover from its registration (the 120- or 132-byte form, decoded by
-// rtc-direct.js's decodeRegistration). Dependency-free; the prover's end is
-// crates/pqtlsn-transport/src/wt.rs. Same byte-stream shape as rtc-direct.js's byteStream:
+// WebTransport to a pqtlsn prover from its registration. Dependency-free; the prover's end is
+// crates/pqtlsn-transport/src/wt.rs, the registration's format
+// crates/pqtlsn-transport/src/registration.rs. A byte stream:
 //   send(Uint8Array) -> bool, onbytes = (Uint8Array) => {}, queue, onclose, close(), queued()
 //
 // The prover's certificate is self-signed, at most 13 days long, and named by its SHA-256 in the
 // registration (the current and the next one: serverCertificateHashes), so there is no domain and
-// no certificate authority, the trust model of WebRTC Direct. The session asks for the path
-// /pqtlsn/<ticket, hex>: the prover refuses any other (the registration is a secret). Once the
-// session is up the prover opens one bidirectional stream, which carries the link's bytes with no
-// framing of their own. QUIC's TLS is trusted for nothing: pqtlsn's link layer authenticates the
-// prover by its ML-DSA key and seals every byte.
-//
-// Why this transport: the browser's upload runs on the browser's own QUIC stack. Over WebRTC
-// Direct it runs on the browser's SCTP stack, which uploaded a 40 MB seat flight at 0.3 MB/s on a
-// real path where TCP did 5 MB/s.
+// no certificate authority. The session asks for the path /pqtlsn/<ticket, hex>: the prover
+// refuses any other (the registration is a secret). Once the session is up the prover opens one
+// bidirectional stream, which carries the link's bytes with no framing of their own. QUIC's TLS is
+// trusted for nothing: pqtlsn's link layer authenticates the prover by its ML-DSA key and seals
+// every byte.
+
+const TICKET_LEN = 16;
+const TAIL = 2 + TICKET_LEN + 32 + 32;
+export const LEN_V4 = 4 + TAIL; // 86
+export const LEN_V6 = 16 + TAIL; // 98
+
+/** `ip (4|16) || port u16 BE || ticket (16) || sha256(certificate now) || sha256(certificate
+ * next)`, decoded to {ip, port, family, ticket, certhashes}. Throws on any other length or port 0. */
+export function decodeRegistration(b) {
+  b = b instanceof Uint8Array ? b : new Uint8Array(b);
+  const ipLen = b.length === LEN_V4 ? 4 : b.length === LEN_V6 ? 16 : 0;
+  if (!ipLen) throw new Error(`a registration is ${LEN_V4} or ${LEN_V6} bytes, got ${b.length}`);
+  let ip;
+  if (ipLen === 4) {
+    ip = Array.from(b.subarray(0, 4)).join(".");
+  } else {
+    const g = [];
+    for (let i = 0; i < 16; i += 2) g.push(((b[i] << 8) | b[i + 1]).toString(16));
+    ip = g.join(":");
+  }
+  const t = b.subarray(ipLen);
+  const port = (t[0] << 8) | t[1];
+  if (port === 0) throw new Error("registration port is 0");
+  return { ip, port, family: ipLen === 4 ? 4 : 6, ticket: t.slice(2, 18), certhashes: [t.slice(18, 50), t.slice(50, 82)] };
+}
 
 const CLOSE_LINGER_MS = 30000; // a closing stream hangs up after this whatever is still queued
 
@@ -25,11 +46,10 @@ export function available() {
 
 const hex = (b) => Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
 
-/** https://<ip>:<port>/pqtlsn/<ticket> for a decoded registration with a WebTransport part. */
+/** https://<ip>:<port>/pqtlsn/<ticket> for a decoded registration. */
 export function sessionUrl(reg) {
-  if (!reg.webtransport) throw new Error("the registration offers no WebTransport endpoint");
   const host = reg.family === 6 ? `[${reg.ip}]` : reg.ip;
-  return `https://${host}:${reg.webtransport.port}/pqtlsn/${hex(reg.ticket)}`;
+  return `https://${host}:${reg.port}/pqtlsn/${hex(reg.ticket)}`;
 }
 
 function within(p, ms, what) {
@@ -42,7 +62,7 @@ function within(p, ms, what) {
 export async function dialWebTransport(reg, { timeoutMs = 10000 } = {}) {
   const url = sessionUrl(reg);
   const wt = new WebTransport(url, {
-    serverCertificateHashes: reg.webtransport.certhashes.map((value) => ({ algorithm: "sha-256", value })),
+    serverCertificateHashes: reg.certhashes.map((value) => ({ algorithm: "sha-256", value })),
     allowPooling: false,
     congestionControl: "throughput",
   });
@@ -50,7 +70,7 @@ export async function dialWebTransport(reg, { timeoutMs = 10000 } = {}) {
   wt.closed.catch(() => {});
   let stream;
   try {
-    await within(wt.ready, timeoutMs, `WebTransport to ${reg.ip}:${reg.webtransport.port} did not open`);
+    await within(wt.ready, timeoutMs, `WebTransport to ${reg.ip}:${reg.port} did not open`);
     const incoming = wt.incomingBidirectionalStreams.getReader();
     const r = await within(incoming.read(), timeoutMs, "the prover opened no stream");
     incoming.releaseLock();

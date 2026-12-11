@@ -651,6 +651,21 @@ pub fn template_room(ixs: &[Instruction], payer: &Address, template_len: usize) 
     (V1_MAX + template_len).saturating_sub(v1_size(ixs, payer))
 }
 
+/// The key in a Solana CLI keypair file (JSON, 64 bytes: the secret seed, then the public key);
+/// refused unless it is exactly that and the public half is the secret's.
+pub fn read_keypair(path: &str) -> Result<solana_keypair::Keypair, String> {
+    use solana_signer::Signer;
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+    let bytes: Vec<u8> = serde_json::from_str(&text).map_err(|e| format!("{path}: {e}"))?;
+    let b: [u8; 64] = bytes.as_slice().try_into().map_err(|_| format!("{path}: a keypair file holds 64 bytes, this one {}", bytes.len()))?;
+    let (secret, public) = b.split_at(32);
+    let kp = solana_keypair::Keypair::new_from_array(secret.try_into().expect("32 bytes"));
+    if kp.pubkey().as_ref() != public {
+        return Err(format!("{path}: its public key is not its secret's"));
+    }
+    Ok(kp)
+}
+
 pub fn v1_transaction(
     ixs: &[Instruction],
     signers: &[&solana_keypair::Keypair],

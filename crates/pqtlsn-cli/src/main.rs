@@ -6,7 +6,6 @@ mod finish;
 mod prove;
 mod prover_daemon;
 mod public;
-mod relay_cmd;
 mod seat_attestation;
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -96,7 +95,7 @@ impl EngineChoice {
     }
 }
 
-/// Chain-ordered release for a sol-pqtlsn request account (`pqtlsn_mpc::chain`), two parties: the
+/// Chain-ordered release for a sol-pqtlsn request account (`pqtlsn_sol_seat::chain`), two parties: the
 /// seat signs and releases only after the request's submitter has committed to the response on the
 /// chain; a Solana program then opens the response itself.
 #[derive(clap::Args, Clone, Default)]
@@ -160,11 +159,11 @@ struct SolArgs {
 /// [`SolArgs`] resolved: the chain the prover (and an in-process notary) read.
 struct Sol {
     request: [u8; 32],
-    view: std::sync::Arc<pqtlsn_mpc::chain::RpcChain>,
+    view: std::sync::Arc<pqtlsn_sol_seat::chain::RpcChain>,
     dir: std::path::PathBuf,
     commit_cmd: Option<String>,
-    /// Commits in place of a [`pqtlsn_mpc::sol::FileCommitter`] running `commit_cmd` (`pqtlsn prove`).
-    committer: Option<std::sync::Arc<dyn pqtlsn_mpc::chain::Committer>>,
+    /// Commits in place of a [`pqtlsn_sol_seat::sol::FileCommitter`] running `commit_cmd` (`pqtlsn prove`).
+    committer: Option<std::sync::Arc<dyn pqtlsn_sol_seat::chain::Committer>>,
     timeout: Duration,
     seat_seed: Option<(String, [u8; 32])>,
     seat_owner: Option<[u8; 32]>,
@@ -179,7 +178,7 @@ struct Sol {
 }
 
 fn b58_32(what: &str, s: &str) -> Result<[u8; 32], String> {
-    pqtlsn_mpc::chain::base58_decode(s).and_then(|v| v.try_into().ok()).ok_or_else(|| format!("{what}: expected a base58 32-byte address"))
+    pqtlsn_sol_seat::chain::base58_decode(s).and_then(|v| v.try_into().ok()).ok_or_else(|| format!("{what}: expected a base58 32-byte address"))
 }
 
 /// The cluster a chain-ordered party watches: the program and the genesis hash, given or asked of
@@ -189,15 +188,15 @@ fn chain_view(
     rpc: &str,
     program: &str,
     genesis: Option<&str>,
-    commitment: pqtlsn_mpc::chain::Commitment,
-) -> Result<pqtlsn_mpc::chain::RpcChain, String> {
+    commitment: pqtlsn_sol_seat::chain::Commitment,
+) -> Result<pqtlsn_sol_seat::chain::RpcChain, String> {
     let endpoints: Vec<&str> = rpc.split(',').map(str::trim).filter(|e| !e.is_empty()).collect();
     let genesis = match genesis {
         Some(g) => b58_32("genesis", g)?,
-        None => pqtlsn_mpc::chain::RpcChain::genesis_hash(&endpoints).map_err(|e| format!("{}: {e}", redact_rpc(rpc)))?,
+        None => pqtlsn_sol_seat::chain::RpcChain::genesis_hash(&endpoints).map_err(|e| format!("{}: {e}", redact_rpc(rpc)))?,
     };
-    let cluster = pqtlsn_mpc::chain::Cluster { program_id: b58_32("program", program)?, genesis };
-    pqtlsn_mpc::chain::RpcChain::new(cluster, &endpoints, commitment).map_err(|e| format!("{}: {e}", redact_rpc(rpc)))
+    let cluster = pqtlsn_sol_seat::chain::Cluster { program_id: b58_32("program", program)?, genesis };
+    pqtlsn_sol_seat::chain::RpcChain::new(cluster, &endpoints, commitment).map_err(|e| format!("{}: {e}", redact_rpc(rpc)))
 }
 
 /// `rpc` (comma-separated endpoints) with each endpoint cut to its scheme and host, for errors and
@@ -216,7 +215,7 @@ pub(crate) fn redact_rpc(rpc: &str) -> String {
 /// The genesis hash of Solana mainnet, which `pqtlsn prove`, `pqtlsn bridge` and `pqtlsn
 /// prover-daemon` refuse without the user's acknowledgement
 /// (`pqtlsn_sol_wire::cluster::MAINNET_NOTICE`).
-pub(crate) fn refuse_unacknowledged_mainnet(view: &pqtlsn_mpc::chain::RpcChain, acknowledged: bool) -> Result<(), String> {
+pub(crate) fn refuse_unacknowledged_mainnet(view: &pqtlsn_sol_seat::chain::RpcChain, acknowledged: bool) -> Result<(), String> {
     if view.cluster.genesis == b58_32("genesis", pqtlsn_sol_wire::cluster::MAINNET.genesis)? && !acknowledged {
         return Err(pqtlsn_sol_wire::cluster::MAINNET_NOTICE.into());
     }
@@ -228,7 +227,8 @@ impl SolArgs {
         let Some(request) = &self.sol_request else { return Ok(None) };
         let need = |v: &Option<String>, f: &str| v.clone().ok_or_else(|| format!("--sol-request needs --{f}"));
         let rpc = need(&self.sol_rpc, "sol-rpc")?;
-        let commitment = if self.sol_confirmed { pqtlsn_mpc::chain::Commitment::Confirmed } else { pqtlsn_mpc::chain::Commitment::Finalized };
+        let commitment =
+            if self.sol_confirmed { pqtlsn_sol_seat::chain::Commitment::Confirmed } else { pqtlsn_sol_seat::chain::Commitment::Finalized };
         let view = chain_view(&rpc, &need(&self.sol_program, "sol-program")?, self.sol_genesis.as_deref(), commitment)?;
         let seat_seed = self.sol_seat_jorts_seed.as_ref().map(|f| read_seed(f).map(|s| (f.clone(), s))).transpose()?;
         let seat_owner = self.sol_seat_owner.as_deref().map(|o| b58_32("--sol-seat-owner", o)).transpose()?;
@@ -311,18 +311,13 @@ enum Commands {
         /// this one.
         #[arg(long)]
         notary: Option<String>,
-        /// Let the notary dial this prover over WebRTC Direct (a browser tab seat,
-        /// `seat/web/rtc-direct.js`): bind a UDP endpoint at `ip:port`, write the 54- or 66-byte
-        /// registration (address, DTLS certificate hash and the ticket that admits the seat: a
-        /// secret for the seat alone) as hex to `--registration-out`, and wait
-        /// `--notary-direct-wait` seconds for the seat's data channel.
+        /// Let the notary, a browser tab seat (`seat/web/wt.js`), dial this prover over
+        /// WebTransport: bind a UDP endpoint at `ip:port`, write the 86- or 98-byte registration
+        /// (address, the ticket that admits the seat, the certificate hashes: a secret for the seat
+        /// alone) as hex to `--registration-out`, and wait `--notary-direct-wait` seconds for the
+        /// seat's link.
         #[arg(long, conflicts_with = "notary")]
         notary_direct: Option<std::net::SocketAddr>,
-        /// Beside `--notary-direct`, a WebTransport endpoint on this UDP `ip:port` (same ticket;
-        /// the registration grows to 120 or 132 bytes and carries its certificate hashes). A tab
-        /// whose browser has `serverCertificateHashes` dials it, others WebRTC Direct.
-        #[arg(long, requires = "notary_direct")]
-        notary_webtransport: Option<std::net::SocketAddr>,
         /// The address the seat reaches, if not the bound one (a forwarded or 1:1-NATed address).
         #[arg(long, requires = "notary_direct")]
         notary_direct_public: Option<std::net::SocketAddr>,
@@ -332,19 +327,6 @@ enum Commands {
         registration_out: Option<std::path::PathBuf>,
         #[arg(long, default_value_t = 600, requires = "notary_direct")]
         notary_direct_wait: u64,
-        /// Let the notary, a browser tab, reach this prover through a relay (`pqtlsn relay`) at
-        /// this `host:port` (its prover port): this prover dials it, so it needs no public
-        /// address. Needs `--notary-relay-registration` and `--prover-key` (a key the relay's
-        /// operator listed). Prints the page fragment to hand the seat (`--fragment-out`).
-        #[arg(long, conflicts_with_all = ["notary", "notary_direct"], requires_all = ["notary_relay_registration", "prover_key"])]
-        notary_relay: Option<String>,
-        /// The relay's registration: a file holding its hex (`pqtlsn relay --registration-out`).
-        #[arg(long, requires = "notary_relay")]
-        notary_relay_registration: Option<std::path::PathBuf>,
-        /// Where `--notary-relay` writes the seat's page fragment (`direct=...&relay=...`, one
-        /// line, mode 0600): a secret for that seat.
-        #[arg(long, requires = "notary_relay")]
-        fragment_out: Option<std::path::PathBuf>,
         /// A file holding the hex seed of this prover's long-term ML-DSA-87 key (its hello to the
         /// notary proves it). Default: a fresh key for the session.
         #[arg(long)]
@@ -428,7 +410,7 @@ enum Commands {
         /// Further uids allowed to connect (Linux checks the peer's uid; this user always may).
         #[arg(long)]
         allow_uid: Vec<u32>,
-        /// Also hold the seat's Jorts Everyday80 key (for a Solana program, `pqtlsn_mpc::chain`):
+        /// Also hold the seat's Jorts Everyday80 key (for a Solana program, `pqtlsn_sol_seat::chain`):
         /// its 32-byte seed as 64 hex digits. Its leaf journal is the key's, beside the seed
         /// (`jorts-<key>.journal`, read back at start, so no leaf is used twice).
         #[arg(long)]
@@ -530,10 +512,6 @@ enum Commands {
         #[arg(long)]
         config: String,
     },
-    /// Relay for provers without a public address: browser seats dial this host (WebRTC Direct,
-    /// WebTransport), the provers listed here dial out to it over TCP, and it splices each seat
-    /// to the prover holding its ticket, carrying the sealed session unread (`relay_cmd.rs`).
-    Relay(relay_cmd::RelayArgs),
     /// Write the sol-pqtlsn session directory of a chain-ordered receipt that discloses the
     /// secret (`statement.bin`, `resp_records.bin`, `seat-<k>.sig`, `sats.bin`), for the client
     /// (`pqtlsn-sol commit`, `attest`, `open`).
@@ -816,10 +794,8 @@ struct RequestOptions {
 enum Remote<'a> {
     InProcess,
     Pair(&'a str),
-    /// The notary dials this prover over WebRTC Direct.
+    /// The notary, a browser tab, dials this prover over WebTransport (or wss).
     Direct(&'a DirectArgs),
-    /// The notary, a browser tab, reaches this prover through a relay this prover dials.
-    Relay(&'a relay_cmd::RelayDial),
     Quorum(&'a pqtlsn_mpc::mesh::Roster),
     /// A session prepared with the seat before the request existed ([`prepare_with_seat`]): it
     /// is bound to the request here, and runs from its handshake.
@@ -858,21 +834,20 @@ pub(crate) fn prepare_with_seat(
 }
 
 /// How a browser tab seat reaches this prover (`notarize-2pc --notary-direct`, `prove
-/// --seat-direct`): WebRTC Direct always, and WebTransport and `wss://` beside it when asked for.
-/// The tab takes the first it can (`seat/web/page.js`); this prover takes the first link to open.
+/// --seat-direct`): WebTransport always, and `wss://` beside it when asked for. The tab takes the
+/// first it can (`seat/web/page.js`); this prover takes the first link to open.
 struct DirectArgs {
+    /// The WebTransport endpoint's UDP address.
     bind: std::net::SocketAddr,
     public: Option<std::net::SocketAddr>,
     registration_out: Option<std::path::PathBuf>,
     wait: Duration,
-    /// The DTLS certificate to keep across runs, so the registration stays the same (a pool prover
-    /// whose registration its seats hold): created there on first use. Default: a fresh one.
-    cert_file: Option<std::path::PathBuf>,
-    /// A WebTransport endpoint on this UDP address (`pqtlsn_transport::wt`), its secret the DTLS
-    /// key: one ticket, and the registration carries its certificate hashes. Reached at
-    /// `public`'s address (if given) on this port.
-    webtransport: Option<std::net::SocketAddr>,
-    /// A `wss://` listener (`pqtlsn_transport::wss`) for a tab whose network blocks UDP.
+    /// The endpoint's secret to keep across runs, so the registration's ticket stays the same and
+    /// its certificate hashes turn on schedule (a pool prover whose registration its seats hold):
+    /// created there on first use. Default: a fresh one.
+    secret_file: Option<std::path::PathBuf>,
+    /// A `wss://` listener (`pqtlsn_transport::wss`) for a tab whose network blocks UDP; it
+    /// admits the registration's ticket.
     wss: Option<WssArgs>,
 }
 
@@ -885,40 +860,35 @@ struct WssArgs {
     origins: Vec<String>,
 }
 
-/// The DTLS certificate kept in `path` (`cert <hex DER>` and `key <hex PKCS#8 DER>` lines,
-/// written with mode 0600 where the platform has modes), made on first use.
-fn direct_certificate(path: &std::path::Path) -> Result<(Vec<u8>, Vec<u8>), String> {
-    let at = |e: std::io::Error| format!("{}: {e}", path.display());
+/// The endpoint secret kept in `path` (a `secret <hex>` line, written with mode 0600 where the
+/// platform has modes), made on first use: 32 bytes from the operating system.
+fn direct_secret(path: &std::path::Path) -> Result<Vec<u8>, String> {
     match std::fs::read_to_string(path) {
-        Ok(text) => {
-            let field = |k: &str| {
-                text.lines()
-                    .find_map(|l| l.strip_prefix(k))
-                    .and_then(|h| hex::decode(h.trim()).ok())
-                    .ok_or_else(|| format!("{}: no `{k}` line", path.display()))
-            };
-            Ok((field("cert ")?, field("key ")?))
-        }
+        Ok(text) => text
+            .lines()
+            .find_map(|l| l.strip_prefix("secret "))
+            .and_then(|h| hex::decode(h.trim()).ok())
+            .filter(|k| k.len() >= 32)
+            .ok_or_else(|| format!("{}: no `secret` line of at least 32 bytes in hex", path.display())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let c = pqtlsn_transport::rtc::generate_certificate();
-            let text = format!("cert {}\nkey {}\n", hex::encode(&c.certificate), hex::encode(&c.private_key));
+            let secret = pqtlsn_crypto::rng::os_seed().to_vec();
+            let at = |e: std::io::Error| format!("{}: {e}", path.display());
             let tmp = path.with_extension("tmp");
             let mut o = std::fs::OpenOptions::new();
             o.write(true).create_new(true);
             #[cfg(unix)]
             std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
             let mut f = o.open(&tmp).map_err(at)?;
-            std::io::Write::write_all(&mut f, text.as_bytes()).and_then(|()| f.sync_all()).map_err(at)?;
+            std::io::Write::write_all(&mut f, format!("secret {}\n", hex::encode(&secret)).as_bytes()).and_then(|()| f.sync_all()).map_err(at)?;
             std::fs::rename(&tmp, path).map_err(at)?;
-            Ok((c.certificate, c.private_key))
+            Ok(secret)
         }
-        Err(e) => Err(at(e)),
+        Err(e) => Err(format!("{}: {e}", path.display())),
     }
 }
 
 /// Write `bytes` to `path` owner-only (mode 0600 where the platform has modes), whole or not at all
-/// (a temporary file, synced, then renamed): a WebRTC Direct registration, whose ticket admits a
-/// seat.
+/// (a temporary file, synced, then renamed): a registration, whose ticket admits a seat.
 fn write_private(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
     let at = |e: std::io::Error| format!("{}: {e}", path.display());
     let tmp = path.with_extension("tmp");
@@ -932,28 +902,18 @@ fn write_private(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
     std::fs::rename(&tmp, path).map_err(at)
 }
 
-/// The registration a WebRTC Direct endpoint with the certificate kept at `cert_file` will have at
+/// The registration a WebTransport endpoint with the secret kept at `secret_file` has now at
 /// `addr` (`--seat-direct-public`, else the bound address), without binding it: what a pool prover
-/// gives its tab seats ahead of any session.
-/// With `webtransport_port`, the registration also offers the WebTransport endpoint `prove
-/// --seat-webtransport` binds there with the same certificate file (its hashes now).
-fn direct_registration(
-    cert_file: &std::path::Path,
-    addr: std::net::SocketAddr,
-    webtransport_port: Option<u16>,
-) -> Result<pqtlsn_transport::registration::Registration, String> {
-    let (cert, key) = direct_certificate(cert_file)?;
-    let ticket = pqtlsn_transport::registration::ticket(&key);
-    let webtransport = webtransport_port.map(|port| pqtlsn_transport::wt::offer(&key, port)).transpose().map_err(|e| e.to_string())?;
-    let certhash = pqtlsn_transport::rtc::certhash(&pqtlsn_transport::rtc::certificate_from_der(cert, key));
-    Ok(pqtlsn_transport::registration::Registration { addr, certhash, ticket, webtransport })
+/// gives its tab seats ahead of any session (its certificate hashes turn every
+/// `pqtlsn_transport::wt::EPOCH_SECS`, so it is rewritten when they do).
+fn direct_registration(secret_file: &std::path::Path, addr: std::net::SocketAddr) -> Result<pqtlsn_transport::registration::Registration, String> {
+    pqtlsn_transport::wt::registration(&direct_secret(secret_file)?, addr).map_err(|e| e.to_string())
 }
 
 /// The endpoints a seat in a browser tab dials ([`bind_direct`]): they carry the link and must live
 /// as long as the session.
 struct DirectEndpoints {
-    rtc: pqtlsn_transport::rtc::DirectEndpoint,
-    wt: Option<pqtlsn_transport::wt::WtEndpoint>,
+    wt: pqtlsn_transport::wt::WtEndpoint,
     #[cfg(unix)]
     wss: Option<pqtlsn_transport::wss::WssListener>,
     /// Until when links are taken (`--seat-direct-wait`).
@@ -961,15 +921,12 @@ struct DirectEndpoints {
 }
 
 impl DirectEndpoints {
-    /// The next link any endpoint opened within about `step`, and its admission permit. Nothing
-    /// here claims a chain request, so the link is marked claimed at once (a chain-ordered
-    /// prover's request names its one seat; the seat admits only that request).
+    /// The next link either endpoint opened within about `step`, and its admission permit.
+    /// Nothing here claims a chain request, so the link is marked claimed at once (a
+    /// chain-ordered prover's request names its one seat; the seat admits only that request).
     fn accept(&self, step: Duration) -> Option<(Box<dyn pqtlsn_mpc::net::Link>, pqtlsn_transport::admission::Permit)> {
-        let step = step / 3;
-        let (a, how) = None
-            .or_else(|| self.rtc.accept(step).map(|a| (a, "WebRTC Direct")))
-            .or_else(|| self.wt.as_ref().and_then(|w| w.accept(step)).map(|a| (a, "WebTransport")))
-            .or_else(|| self.wss_accept(step))?;
+        let step = step / 2;
+        let (a, how) = None.or_else(|| self.wt.accept(step).map(|a| (a, "WebTransport"))).or_else(|| self.wss_accept(step))?;
         eprintln!("a link opened from {} over {how}", a.peer);
         a.permit.claimed(std::time::Instant::now()).ok()?;
         Some((a.link, a.permit))
@@ -986,43 +943,32 @@ impl DirectEndpoints {
     }
 }
 
-/// Bind a WebRTC Direct endpoint (and WebTransport and wss beside it if asked) and hand out its
-/// registration (a secret: its ticket is what admits a browser, `pqtlsn_transport::registration`;
-/// a dialer without it never gets a link on any of them). The session then takes the first link
-/// whose far end is its seat ([`pqtlsn_mpc::remote::connect_prover_first`]).
+/// Bind a WebTransport endpoint (and wss beside it if asked) and hand out its registration (a
+/// secret: its ticket is what admits a browser, `pqtlsn_transport::registration`; a dialer without
+/// it never gets a link on either). The session then takes the first link whose far end is its
+/// seat ([`pqtlsn_mpc::remote::connect_prover_first`]).
 ///
-/// Every endpoint shares one admission (the bounds are per prover, not per transport).
+/// Both endpoints share one admission (the bounds are per prover, not per transport).
 fn bind_direct(d: &DirectArgs) -> Result<DirectEndpoints, String> {
     use pqtlsn_transport::admission::{Admission, Bounds};
-    use pqtlsn_transport::rtc::{generate_certificate, DirectConfig, DirectEndpoint};
-    let cert = match &d.cert_file {
-        Some(p) => {
-            let (cert, key) = direct_certificate(p)?;
-            pqtlsn_transport::rtc::certificate_from_der(cert, key)
-        }
-        None => generate_certificate(),
+    let secret = match &d.secret_file {
+        Some(p) => direct_secret(p)?,
+        None => pqtlsn_crypto::rng::os_seed().to_vec(),
     };
     let admission = Admission::new(Bounds::default());
-    let secret = cert.private_key.clone();
-    let ep = DirectEndpoint::bind(DirectConfig { bind: d.bind, public: d.public, cert, admission: admission.clone() })
-        .map_err(|e| format!("WebRTC Direct {}: {e}", d.bind))?;
-    let mut reg = ep.registration();
-    let wt = match d.webtransport {
-        Some(bind) => {
-            let public = d.public.map(|p| std::net::SocketAddr::new(p.ip(), bind.port()));
-            let wt = pqtlsn_transport::wt::WtEndpoint::bind(pqtlsn_transport::wt::WtConfig { bind, public, secret, admission: admission.clone() })
-                .map_err(|e| format!("WebTransport {bind}: {e}"))?;
-            reg.webtransport = Some(wt.offer().map_err(|e| e.to_string())?);
-            eprintln!("WebTransport at {}", wt.addr());
-            Some(wt)
-        }
-        None => None,
-    };
-    // The wss tier is Unix-only (`pqtlsn_transport::wss` runs its I/O on poll(2)): elsewhere
+    let wt = pqtlsn_transport::wt::WtEndpoint::bind(pqtlsn_transport::wt::WtConfig {
+        bind: d.bind,
+        public: d.public,
+        secret,
+        admission: admission.clone(),
+    })
+    .map_err(|e| format!("WebTransport {}: {e}", d.bind))?;
+    let reg = wt.registration().map_err(|e| e.to_string())?;
+    // The wss listener is Unix-only (`pqtlsn_transport::wss` runs its I/O on poll(2)): elsewhere
     // `--seat-wss` is refused before anything listens.
     #[cfg(not(unix))]
     if d.wss.is_some() {
-        return Err("--seat-wss: the wss tier runs on Unix only; on this platform use --seat-direct (and --seat-webtransport)".into());
+        return Err("--seat-wss: wss runs on Unix only; on this platform the seat dials WebTransport".into());
     }
     #[cfg(not(unix))]
     let wss = ();
@@ -1052,14 +998,13 @@ fn bind_direct(d: &DirectArgs) -> Result<DirectEndpoints, String> {
         None => None,
     };
     let text = hex::encode(reg.encode());
-    eprintln!("registration {text} (WebRTC Direct at {}); waiting for the seat", reg.addr);
+    eprintln!("registration {text} (WebTransport at {}); waiting for the seat", reg.addr);
     if let Some(path) = &d.registration_out {
         write_private(path, format!("{text}\n").as_bytes())?;
     }
     #[cfg(not(unix))]
     let _ = wss;
     Ok(DirectEndpoints {
-        rtc: ep,
         wt,
         #[cfg(unix)]
         wss,
@@ -1152,7 +1097,7 @@ fn notarize(
         cfg.release = pqtlsn_mpc::quorum::ReleaseOrder::ChainOrdered;
         cfg.context = sol.request;
         // The request is claimed and open before anything runs.
-        let reg = pqtlsn_mpc::chain::check_registered(&*sol.view, &sol.request).map_err(|e| e.to_string())?;
+        let reg = pqtlsn_sol_seat::chain::check_registered(&*sol.view, &sol.request).map_err(|e| e.to_string())?;
         // The response check the request demands (`rq::CHECK`): this prover and its seat run it,
         // and this prover commits only what its commit rule admits, so the program's rule never
         // faults what it commits.
@@ -1166,16 +1111,15 @@ fn notarize(
             return Err(format!("the request's policy does not allow this session: {why}"));
         }
     }
-    // And the way this session reaches its seat (`combos::deploy`): a seat in a browser tab is
-    // reached directly or through a relay and serves less than a daemon, which is reached over
+    // And the way this session reaches its seat (`combos::deploy`): a seat in a browser tab dials
+    // this prover and serves less than a daemon, which is reached over
     // TCP or runs in this process.
     {
         use pqtlsn_sol_wire::combos::{deploy, Deployment, SeatKind, Transport, TxFormat};
         let (seat, transport) = match &remote {
             Remote::InProcess => (SeatKind::Daemon, Transport::InProcess),
             Remote::Pair(_) | Remote::Quorum(_) | Remote::Prepared(_) => (SeatKind::Daemon, Transport::Tcp),
-            Remote::Direct(_) => (SeatKind::Browser, Transport::WebRtcDirect),
-            Remote::Relay(_) => (SeatKind::Browser, Transport::Relay),
+            Remote::Direct(_) => (SeatKind::Browser, Transport::WebTransport),
         };
         deploy(&cfg.axes(), &Deployment { seat, transport, tx: TxFormat::Legacy }).map_err(|rule| rule.why().to_string())?;
     }
@@ -1184,28 +1128,28 @@ fn notarize(
     // or accepted; otherwise the key the operator pinned, or whoever answers.
     let seat_key = match (sol, options.notary_pin) {
         (Some(_), Some(_)) => return Err("--notary-pin is for sessions off the chain path: a request's seat is known by its seat account".into()),
-        (Some(sol), None) if matches!(remote, Remote::Pair(_) | Remote::Direct(_) | Remote::Relay(_) | Remote::Prepared(_)) => {
-            let reg = pqtlsn_mpc::chain::check_registered(&*sol.view, &sol.request).map_err(|e| e.to_string())?;
+        (Some(sol), None) if matches!(remote, Remote::Pair(_) | Remote::Direct(_) | Remote::Prepared(_)) => {
+            let reg = pqtlsn_sol_seat::chain::check_registered(&*sol.view, &sol.request).map_err(|e| e.to_string())?;
             // The seat this prover named, if it named one; its key is then the one that seat's
             // address opens to (`seat_link_key`), whatever else the view says.
             if sol.seat.is_some_and(|s| s != reg.seat) {
                 return Err(format!(
                     "the request names the seat {}, not the seat this prover was told to run with",
-                    pqtlsn_mpc::chain::base58(&reg.seat)
+                    pqtlsn_sol_seat::chain::base58(&reg.seat)
                 ));
             }
-            let key = pqtlsn_mpc::chain::seat_link_key(&*sol.view, &reg)
-                .map_err(|e| format!("the request's seat {}: {e}", pqtlsn_mpc::chain::base58(&reg.seat)))?;
+            let key = pqtlsn_sol_seat::chain::seat_link_key(&*sol.view, &reg)
+                .map_err(|e| format!("the request's seat {}: {e}", pqtlsn_sol_seat::chain::base58(&reg.seat)))?;
             eprintln!(
                 "the request's seat {} answers under the link key {} (keccak-256); no other far end is run with",
-                pqtlsn_mpc::chain::base58(&reg.seat),
+                pqtlsn_sol_seat::chain::base58(&reg.seat),
                 hex::encode(key)
             );
             pqtlsn_mpc::remote::SeatKey::Keccak256(key)
         }
         (None, Some(pin)) => pqtlsn_mpc::remote::SeatKey::Sha3(pin),
         (_, None) => {
-            if matches!(remote, Remote::Pair(_) | Remote::Direct(_) | Remote::Relay(_) | Remote::Prepared(_)) {
+            if matches!(remote, Remote::Pair(_) | Remote::Direct(_) | Remote::Prepared(_)) {
                 eprintln!(
                     "note: no --notary-pin given; this session runs with whoever answers at the notary's address, who holds the notary's share of it"
                 );
@@ -1224,9 +1168,9 @@ fn notarize(
     let deferred: Option<std::sync::Arc<dyn pqtlsn_mpc::release::DeferredProver>> = match sol {
         None => None,
         Some(sol) => {
-            let committer: std::sync::Arc<dyn pqtlsn_mpc::chain::Committer> = match &sol.committer {
+            let committer: std::sync::Arc<dyn pqtlsn_sol_seat::chain::Committer> = match &sol.committer {
                 Some(c) => c.clone(),
-                None => std::sync::Arc::new(pqtlsn_mpc::sol::FileCommitter {
+                None => std::sync::Arc::new(pqtlsn_sol_seat::sol::FileCommitter {
                     dir: sol.dir.clone(),
                     view: sol.view.clone(),
                     submit: sol.commit_cmd.clone(),
@@ -1235,7 +1179,7 @@ fn notarize(
                 }),
             };
             let submitter = sol.submitter_seed.ok_or("a chain-ordered session is run by the request's submitter: --sol-keypair")?;
-            Some(std::sync::Arc::new(pqtlsn_mpc::chain::ChainProver { view: sol.view.clone(), committer, submitter }))
+            Some(std::sync::Arc::new(pqtlsn_sol_seat::chain::ChainProver { view: sol.view.clone(), committer, submitter }))
         }
     };
     let mut session = match remote {
@@ -1285,17 +1229,6 @@ fn notarize(
             _direct_endpoint = Some(Box::new((endpoints, permit)) as Box<dyn std::any::Any>);
             s.parties[0].party.net.set_idle(Some(seat_idle(sol)));
             s.preprocess().map_err(|e| e.to_string())?;
-            s
-        }
-        Remote::Relay(dial) => {
-            // The relay serves the keys its operator listed: this prover's long-term key, which
-            // its hello to the seat then proves too.
-            let seed = options.prover_seed.ok_or("a relay serves the prover keys its operator listed: give this prover's (--prover-key)")?;
-            let link = relay_cmd::accept_relay(dial, &pqtlsn_crypto::mldsa::SigningKey::from_seed(&seed))?;
-            let mut s = pqtlsn_mpc::remote::connect_prover_link_with(cfg, policy, link, prover_identity(options), deferred.clone(), seat_key)
-                .map_err(|e| e.to_string())?;
-            s.parties[0].party.net.set_idle(Some(seat_idle(sol)));
-            s.prepare().map_err(|e| e.to_string())?;
             s
         }
         Remote::Quorum(roster) => {
@@ -1359,24 +1292,23 @@ fn notarize(
 /// Jorts key of `--sol-seat-jorts-seed` (journaled beside its seed file) and posts it with
 /// `--sol-release-cmd`, for a request whose seat lists it with `--sol-seat-owner`.
 fn in_process_seat_watch(s: &mut Session, sol: &Sol) -> Result<(), String> {
-    use pqtlsn_mpc::identity::{JortsSeat, SeatIdentity};
+    use pqtlsn_sol_seat::release_key::JortsSeat;
     let ((file, seed), owner) =
         sol.seat_seed.as_ref().zip(sol.seat_owner).ok_or("a chain-ordered notary in this process: --sol-seat-jorts-seed and --sol-seat-owner")?;
     let cmd = sol.release_cmd.clone().ok_or("a chain-ordered notary in this process posts its release: --sol-release-cmd")?;
-    let jorts = JortsSeat::beside(seed, std::path::Path::new(file)).map_err(|e| format!("{file}: {e}"))?;
+    let release_key = std::sync::Arc::new(JortsSeat::beside(seed, std::path::Path::new(file)).map_err(|e| format!("{file}: {e}"))?);
     let mldsa = pqtlsn_crypto::mldsa::SigningKey::generate(&mut pqtlsn_crypto::rng::Prg::from_os());
-    let identity = std::sync::Arc::new(SeatIdentity { mldsa, jorts: Some(jorts) });
-    s.set_identity(1, identity.clone());
-    let releaser: std::sync::Arc<dyn pqtlsn_mpc::chain::Releaser> =
-        std::sync::Arc::new(pqtlsn_mpc::sol::FileReleaser::new(sol.dir.clone(), cmd).map_err(|e| format!("{}: {e}", sol.dir.display()))?);
-    s.parties[1].set_deferred_seat(std::sync::Arc::new(pqtlsn_mpc::chain::ChainSeat {
+    s.set_identity(1, std::sync::Arc::new(mldsa));
+    let releaser: std::sync::Arc<dyn pqtlsn_sol_seat::chain::Releaser> =
+        std::sync::Arc::new(pqtlsn_sol_seat::sol::FileReleaser::new(sol.dir.clone(), cmd).map_err(|e| format!("{}: {e}", sol.dir.display()))?);
+    s.parties[1].set_deferred_seat(std::sync::Arc::new(pqtlsn_sol_seat::chain::ChainSeat {
         view: sol.view.clone(),
         poll: Duration::from_millis(500),
         timeout: sol.timeout,
         releaser,
         owner,
         min_seat_fee: sol.seat_min_fee,
-        signer: identity,
+        release_key,
         prover_accounts: None,
     }));
     Ok(())
@@ -1436,15 +1368,10 @@ fn prover_identity(options: &RequestOptions) -> pqtlsn_crypto::mldsa::SigningKey
     )
 }
 
-/// The secret seed (the first 32 of its 64 bytes) of a Solana keypair file, as `solana-keygen`
-/// writes it.
+/// The secret seed of a Solana keypair file, as `solana-keygen` writes it
+/// ([`pqtlsn_sol_seat::soltx::Keypair::read`]: its public half must be the seed's).
 fn solana_seed(path: &std::path::Path) -> Result<[u8; 32], String> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let bytes: Vec<u8> = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
-    if bytes.len() != 64 {
-        return Err(format!("{}: a keypair is 64 bytes", path.display()));
-    }
-    Ok(bytes[..32].try_into().expect("32 bytes"))
+    pqtlsn_sol_seat::soltx::Keypair::read(path).map(|k| k.seed()).map_err(|e| e.to_string())
 }
 
 fn read_seed(path: &str) -> Result<[u8; 32], String> {
@@ -1478,7 +1405,7 @@ fn check_image(config: &str, image: &str) -> Result<(), String> {
 ///   "log": "-" }
 /// ```
 ///
-/// `chain` (optional) serves chain-ordered release for sol-pqtlsn (`pqtlsn_mpc::chain`): the RPC
+/// `chain` (optional) serves chain-ordered release for sol-pqtlsn (`pqtlsn_sol_seat::chain`): the RPC
 /// endpoints this seat reads, on distinct hosts, which must agree (a validator on this host as
 /// `127.0.0.1:port`, or `https://`), at the `commitment` its operator chooses (default finalized), the program whose request accounts it reads, the
 /// cluster's genesis hash (default: the validator's answer), `owner`, the Solana key (base58) that
@@ -1530,21 +1457,25 @@ fn daemon(path: &str, check_image: Option<&std::path::Path>) -> Result<(), Strin
         ),
     };
     let attested = if plan.is_some() { None } else { attested_seat::Seat::from_config(&c).map_err(|e| bad(&e))? };
-    let identity: Arc<dyn pqtlsn_mpc::identity::Identity> = if let Some(a) = &attested {
-        a.identity.clone()
+    // The seat's ML-DSA-87 identity and, for chain-ordered release, the release key the seat
+    // account pins: both in this process, or both in the seat's signer process.
+    type ReleaseKey = Option<Arc<dyn pqtlsn_sol_seat::release_key::ReleaseKey>>;
+    let (identity, release_key): (Arc<dyn pqtlsn_mpc::identity::Identity>, ReleaseKey) = if let Some(a) = &attested {
+        (a.identity.clone(), Some(a.release_key.clone()))
     } else if plan.is_some() {
         // A check makes no seat: this key stands where the seat's would and signs nothing.
-        Arc::new(pqtlsn_crypto::mldsa::SigningKey::from_seed(&[0; 32]))
+        (Arc::new(pqtlsn_crypto::mldsa::SigningKey::from_seed(&[0; 32])), None)
     } else if let Some(seed) = str_of(id, "seed_file") {
         let mldsa = pqtlsn_crypto::mldsa::SigningKey::from_seed(&read_seed(&seed)?);
         match str_of(id, "jorts_seed_file") {
-            None => Arc::new(mldsa),
+            None => (Arc::new(mldsa), None),
             Some(j) => {
                 if id.get("jorts_journal").is_some() {
                     return Err(bad("identity.jorts_journal: the journal is the key's, beside its seed"));
                 }
-                let jorts = pqtlsn_mpc::identity::JortsSeat::beside(&read_seed(&j)?, std::path::Path::new(&j)).map_err(|e| format!("{j}: {e}"))?;
-                Arc::new(pqtlsn_mpc::identity::SeatIdentity { mldsa, jorts: Some(jorts) })
+                let jorts =
+                    pqtlsn_sol_seat::release_key::JortsSeat::beside(&read_seed(&j)?, std::path::Path::new(&j)).map_err(|e| format!("{j}: {e}"))?;
+                (Arc::new(mldsa), Some(Arc::new(jorts)))
             }
         }
     } else {
@@ -1555,7 +1486,9 @@ fn daemon(path: &str, check_image: Option<&std::path::Path>) -> Result<(), Strin
                 Some(u) => u32::try_from(u.as_u64().ok_or_else(|| bad("identity.signer_uid"))?).map_err(|_| bad("identity.signer_uid"))?,
                 None => pqtlsn_mpc::signer::my_uid(),
             };
-            Arc::new(pqtlsn_mpc::signer::RemoteSigner::connect(std::path::Path::new(&sock), uid).map_err(|e| format!("signer: {e:?}"))?)
+            let remote = Arc::new(pqtlsn_mpc::signer::RemoteSigner::connect(std::path::Path::new(&sock), uid).map_err(|e| format!("signer: {e:?}"))?);
+            let release_key = pqtlsn_sol_seat::signer::RemoteReleaseKey::of(remote.clone()).map_err(|e| format!("signer: {e:?}"))?;
+            (remote, release_key.map(|k| Arc::new(k) as Arc<dyn pqtlsn_sol_seat::release_key::ReleaseKey>))
         }
         #[cfg(not(unix))]
         return Err(bad("a signer socket needs a Unix system; use identity.seed_file"));
@@ -1635,7 +1568,7 @@ fn daemon(path: &str, check_image: Option<&std::path::Path>) -> Result<(), Strin
             Some((budget, Arc::new(pqtlsn_mpc::remote::ProverLedger::default())))
         }
     };
-    let mut settler: Option<(Arc<dyn pqtlsn_mpc::chain::ChainView>, std::path::PathBuf, [u8; 32], String, Duration)> = None;
+    let mut settler: Option<(Arc<dyn pqtlsn_sol_seat::chain::ChainView>, std::path::PathBuf, [u8; 32], String, Duration)> = None;
     let lists_provers = provers.is_some() || prover_accounts.is_some();
     let limits = NotaryLimits {
         max_request_len: num(&l, "max_request_len", NotaryLimits::default().max_request_len as u64)? as usize,
@@ -1672,7 +1605,7 @@ fn daemon(path: &str, check_image: Option<&std::path::Path>) -> Result<(), Strin
         deferred: match c.get("chain") {
             None | Some(serde_json::Value::Null) => None,
             Some(ch) if attested.is_some() => {
-                let seat = attested.as_ref().expect("guarded").chain_seat(ch, identity.clone(), prover_accounts).map_err(|e| bad(&e))?;
+                let seat = attested.as_ref().expect("guarded").chain_seat(ch, prover_accounts).map_err(|e| bad(&e))?;
                 Some(Arc::new(seat) as Arc<dyn pqtlsn_mpc::release::DeferredSeat>)
             }
             // A check: `Plan::parse` has read the chain's part, and no seat is made to serve it.
@@ -1689,8 +1622,8 @@ fn daemon(path: &str, check_image: Option<&std::path::Path>) -> Result<(), Strin
                 // "commitment": the operator's choice; the view is a liveness input to the
                 // session's one seat.
                 let commitment = match str_of(ch, "commitment").as_deref() {
-                    None | Some("finalized") => pqtlsn_mpc::chain::Commitment::Finalized,
-                    Some("confirmed") => pqtlsn_mpc::chain::Commitment::Confirmed,
+                    None | Some("finalized") => pqtlsn_sol_seat::chain::Commitment::Finalized,
+                    Some("confirmed") => pqtlsn_sol_seat::chain::Commitment::Confirmed,
                     Some(_) => return Err(bad("chain.commitment (finalized or confirmed)")),
                 };
                 let view =
@@ -1700,20 +1633,22 @@ fn daemon(path: &str, check_image: Option<&std::path::Path>) -> Result<(), Strin
                 let dir = str_of(ch, "release_dir").ok_or_else(|| bad("chain.release_dir (a directory only this seat's user writes)"))?;
                 let release_cmd = str_of(ch, "release_cmd").ok_or_else(|| bad("chain.release_cmd (the seat posts its own release)"))?;
                 let releaser =
-                    pqtlsn_mpc::sol::FileReleaser::new(dir.clone().into(), release_cmd).map_err(|e| format!("chain.release_dir {dir}: {e}"))?;
-                let view: Arc<dyn pqtlsn_mpc::chain::ChainView> = Arc::new(view);
+                    pqtlsn_sol_seat::sol::FileReleaser::new(dir.clone().into(), release_cmd).map_err(|e| format!("chain.release_dir {dir}: {e}"))?;
+                let view: Arc<dyn pqtlsn_sol_seat::chain::ChainView> = Arc::new(view);
                 let owner = b58_32("chain.owner", &str_of(ch, "owner").ok_or_else(|| bad("chain.owner (the Solana key owning this seat)"))?)?;
                 if let Some(cmd) = str_of(ch, "settle_cmd") {
                     settler = Some((view.clone(), dir.clone().into(), owner, cmd, Duration::from_secs(num(ch, "settle_poll_s", 60)?.max(1))));
                 }
-                Some(Arc::new(pqtlsn_mpc::chain::ChainSeat {
+                Some(Arc::new(pqtlsn_sol_seat::chain::ChainSeat {
                     view,
                     poll: Duration::from_millis(num(ch, "poll_ms", 500)?),
                     timeout: Duration::from_secs(num(ch, "timeout_s", 300)?),
                     releaser: Arc::new(releaser),
                     owner,
                     min_seat_fee: num(ch, "min_seat_fee", 0)?,
-                    signer: identity.clone(),
+                    release_key: release_key
+                        .clone()
+                        .ok_or_else(|| bad("chain: the seat's release key (identity.jorts_seed_file, or a signer holding one) signs its releases"))?,
                     prover_accounts,
                 }) as Arc<dyn pqtlsn_mpc::release::DeferredSeat>)
             }
@@ -1812,10 +1747,11 @@ fn notary_signer(
     let policy = SignerPolicy { servers: (!servers.is_empty()).then_some(servers), ..SignerPolicy::default() };
     let mut signer = Signer::new(key, policy, journal.map(std::path::Path::new)).map_err(|e| e.to_string())?;
     if let Some(seed) = jorts {
-        let j = pqtlsn_mpc::identity::JortsSeat::beside(&read_seed(seed)?, std::path::Path::new(seed)).map_err(|e| format!("{seed}: {e}"))?;
+        let j = pqtlsn_sol_seat::release_key::JortsSeat::beside(&read_seed(seed)?, std::path::Path::new(seed)).map_err(|e| format!("{seed}: {e}"))?;
         eprintln!("signer Jorts key: {} ({} leaves left)", hex::encode(j.public_key()), j.remaining());
         let (rpc, program) = chain.ok_or("a Jorts key in the signer needs --sol-rpc and --sol-program: it reads each commitment itself")?;
-        signer = signer.with_jorts(j, std::sync::Arc::new(chain_view(rpc, program, None, pqtlsn_mpc::chain::Commitment::Finalized)?));
+        let view = std::sync::Arc::new(chain_view(rpc, program, None, pqtlsn_sol_seat::chain::Commitment::Finalized)?);
+        signer = signer.with_extension(std::sync::Arc::new(pqtlsn_sol_seat::signer::JortsExtension::new(j, view)));
     }
     let signer = std::sync::Arc::new(signer);
     let listener = bind_socket(std::path::Path::new(socket)).map_err(|e| format!("{socket}: {e}"))?;
@@ -1897,17 +1833,17 @@ fn verify(path: &str, pinned: &[String], rpc: Option<&str>, program: Option<&str
                     return Err(format!("the receipt's statement names another program than {p}"));
                 }
             }
-            let cluster = pqtlsn_mpc::chain::Cluster { program_id: st.chain.program_id, genesis: st.chain.genesis };
+            let cluster = pqtlsn_sol_seat::chain::Cluster { program_id: st.chain.program_id, genesis: st.chain.genesis };
             let endpoints: Vec<&str> = rpc.split(',').map(str::trim).filter(|e| !e.is_empty()).collect();
             Some(
-                pqtlsn_mpc::chain::RpcChain::new(cluster, &endpoints, pqtlsn_mpc::chain::Commitment::Finalized)
+                pqtlsn_sol_seat::chain::RpcChain::new(cluster, &endpoints, pqtlsn_sol_seat::chain::Commitment::Finalized)
                     .map_err(|e| format!("{}: {e}", redact_rpc(rpc)))?,
             )
         }
         None => None,
     };
     let check = |r: &Receipt| match &chain {
-        Some(c) => r.verify_on_chain(c),
+        Some(c) => pqtlsn_sol_seat::receipt::verify_on_chain(r, c),
         None => r.verify(),
     };
     let verified = if pinned.is_empty() {
@@ -1940,7 +1876,7 @@ fn sol_session(path: &str, out: &str) -> Result<(), String> {
     let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
     let receipt = Receipt::from_bytes(&bytes).map_err(|e| e.to_string())?;
     receipt.verify().map_err(|e| e.to_string())?;
-    for p in pqtlsn_mpc::sol::write_session(std::path::Path::new(out), &receipt).map_err(|e| e.to_string())? {
+    for p in pqtlsn_sol_seat::sol::write_session(std::path::Path::new(out), &receipt).map_err(|e| e.to_string())? {
         println!("{}", p.display());
     }
     Ok(())
@@ -1978,13 +1914,9 @@ fn main() {
             engine,
             notary,
             notary_direct,
-            notary_webtransport,
             notary_direct_public,
             registration_out,
             notary_direct_wait,
-            notary_relay,
-            notary_relay_registration,
-            fragment_out,
             prover_key,
             notary_pin,
             out,
@@ -2006,16 +1938,8 @@ fn main() {
                 public: notary_direct_public,
                 registration_out,
                 wait: Duration::from_secs(notary_direct_wait),
-                cert_file: None,
-                webtransport: notary_webtransport,
+                secret_file: None,
                 wss: None,
-            });
-            let relay = notary_relay.map(|at| relay_cmd::RelayDial {
-                at,
-                registration: notary_relay_registration.expect("required by clap"),
-                pairing: None,
-                fragment_out,
-                wait: Duration::from_secs(notary_direct_wait),
             });
             let data = match data.as_deref().map(std::fs::read).transpose() {
                 Ok(d) => d,
@@ -2049,11 +1973,10 @@ fn main() {
                 suite,
                 disclose_response,
                 engine.engine(),
-                match (&notary, &direct, &relay) {
-                    (Some(addr), _, _) => Remote::Pair(addr),
-                    (None, Some(d), _) => Remote::Direct(d),
-                    (None, None, Some(r)) => Remote::Relay(r),
-                    (None, None, None) => Remote::InProcess,
+                match (&notary, &direct) {
+                    (Some(addr), _) => Remote::Pair(addr),
+                    (None, Some(d)) => Remote::Direct(d),
+                    (None, None) => Remote::InProcess,
                 },
                 &RequestOptions {
                     data,
@@ -2093,9 +2016,9 @@ fn main() {
             }
         }
         Commands::JortsRotate { seed_file, new_seed_file, program, seat, epoch, expiry } => (|| {
-            let cur = pqtlsn_mpc::identity::JortsSeat::beside(&read_seed(&seed_file)?, std::path::Path::new(&seed_file))
+            let cur = pqtlsn_sol_seat::release_key::JortsSeat::beside(&read_seed(&seed_file)?, std::path::Path::new(&seed_file))
                 .map_err(|e| format!("{seed_file}: {e}"))?;
-            let new_pk = pqtlsn_mpc::identity::jorts_key_from_seed(&read_seed(&new_seed_file)?).public_key();
+            let new_pk = pqtlsn_sol_seat::release_key::jorts_key_from_seed(&read_seed(&new_seed_file)?).public_key();
             let rotation = pqtlsn_sol_wire::ix::Rotation {
                 program_id: b58_32("--program", &program)?,
                 seat: b58_32("--seat", &seat)?,
@@ -2109,7 +2032,7 @@ fn main() {
             Ok(())
         })(),
         Commands::NotaryKey { seed_file, jorts: true } => {
-            read_seed(&seed_file).map(|seed| println!("{}", hex::encode(pqtlsn_mpc::identity::jorts_key_from_seed(&seed).public_key())))
+            read_seed(&seed_file).map(|seed| println!("{}", hex::encode(pqtlsn_sol_seat::release_key::jorts_key_from_seed(&seed).public_key())))
         }
         Commands::NotaryKey { seed_file, jorts: false } => read_seed(&seed_file).map(|seed| {
             let pk = pqtlsn_crypto::mldsa::SigningKey::from_seed(&seed).public_key();
@@ -2117,7 +2040,7 @@ fn main() {
             eprintln!("sha3-256: {}", hex::encode(pqtlsn_crypto::keccak::sha3_256(&pk)));
             eprintln!(
                 "link key: {} (keccak-256, what a seat account names: pqtlsn-sol create-seat --link-key)",
-                hex::encode(pqtlsn_mpc::chain::link_key_hash(&pk))
+                hex::encode(pqtlsn_sol_seat::chain::link_key_hash(&pk))
             );
         }),
         Commands::Verify { receipt, pins, rpc, program } => verify(&receipt, &pins, rpc.as_deref(), program.as_deref()),
@@ -2125,7 +2048,6 @@ fn main() {
         Commands::Prove(a) => prove::prove(&a),
         Commands::Bridge(a) => bridge::bridge(&a),
         Commands::ProverDaemon { config } => prover_daemon::prover_daemon(&config),
-        Commands::Relay(a) => relay_cmd::relay(&a),
     };
     if let Err(e) = result {
         eprintln!("error: {e}");

@@ -9,7 +9,7 @@ the prover before it dials; the requester's clients before they send a `CreateRe
 explorer shows a request's row of this table; the prove page asks for one policy, which a test of its bridge holds to the table.
 
 `sol/client/tests/matrix.rs` runs every policy below end to end against the program with the seat in the prover's process: each on
-every push, and in its slow lane under every session the table has for it (600 of the 2664 supported combinations); for every
+every push, and in its slow lane under every session the table has for it (600 of the 2232 supported combinations); for every
 combination one axis away from those that the table refuses, it asserts the refusal where the table says. With the seat in a browser
 tab, `seat/run-chain.mjs` drives the self-proving joint rows (one run per line of its `--list`) and names the rows it leaves; a seat
 in its own process over TCP is the local run of `docs/BUILDING.md`.
@@ -31,11 +31,11 @@ in its own process over TCP is the local run of `docs/BUILDING.md`.
 | session | `Release` | relayed, chain-ordered |
 | session | `BindAt` | hello, message |
 | deployment | `SeatKind` | daemon, attested, browser |
-| deployment | `Transport` | in-process, tcp, relay, webrtc-direct, webtransport, wss |
+| deployment | `Transport` | in-process, tcp, webtransport, wss |
 | deployment | `TxFormat` | legacy, v1 |
 
-24 policies, 6480 session configurations, 36 deployments. `CreateRequest` takes 12 policies; the hello admits 324 session
-configurations (84 of them chain-ordered); 2664 combinations of a policy, a session and a deployment are supported.
+24 policies, 6480 session configurations, 24 deployments. `CreateRequest` takes 12 policies; the hello admits 324 session
+configurations (84 of them chain-ordered); 2232 combinations of a policy, a session and a deployment are supported.
 
 ## The policies `CreateRequest` takes, and what serves each
 
@@ -88,7 +88,7 @@ A combination not above is refused by the first of these that applies, at the ea
 | `BrowserConnection` | seat | hello | a browser seat cannot hold the server connection: connection not held |
 | `BrowserPrepared` | seat | hello | a browser seat holds no prepared sessions: prepare not served |
 | `BrowserOneSeat` | prover | hello | a browser seat is a session's one seat |
-| `BrowserTransport` | prover | hello | a browser seat is reached over WebRTC Direct, WebTransport, wss or a relay |
+| `BrowserTransport` | prover | hello | a browser seat is reached over WebTransport or wss |
 | `NativeTransport` | prover | hello | a daemon seat is reached over TCP (or runs in the prover's process) |
 | `AttestedOneSeat` | seat | hello | an attested seat is a session's one seat |
 | `AttestedTransport` | prover | hello | an attested seat is reached over TCP |

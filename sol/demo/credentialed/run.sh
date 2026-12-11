@@ -73,7 +73,7 @@ echo "API with the token:    $(T=$DEMO_TOKEN status)"
 solana-keygen new --no-bip39-passphrase -so payer.json >/dev/null
 solana-keygen new --no-bip39-passphrase -so program.json >/dev/null
 PAYER=$(solana-keygen pubkey payer.json); PROG=$(solana-keygen pubkey program.json)
-"$S" local-accounts --out accounts --owner "$PAYER" > accounts.flags
+"${LA:-$R/sol/target/release/examples/local_accounts}" --out accounts --owner "$PAYER" > accounts.flags
 TOK=$(awk '/token.json/{print $2}' accounts.flags)
 # shellcheck disable=SC2046
 nohup solana-test-validator --ledger ledger --reset --quiet --rpc-port "$RPC_PORT" --faucet-port $((RPC_PORT + 1)) \

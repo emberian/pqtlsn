@@ -26,9 +26,11 @@
 //! Every token account omitted is its party's DREGG associated token account. Stakes are DREGG
 //! base units (6 decimals).
 
+use crate::read_keypair;
 use crate::rpc::{Res, Rpc};
 use crate::{dregg_mint, token_2022, Ix, SYSTEM};
 use pqtlsn_crypto::keccak::Keccak256;
+use pqtlsn_crypto::{hex, parse_hex, parse_hex_array};
 use pqtlsn_escrow::layout::{bet as B, vault as V};
 use pqtlsn_escrow::{rule, state, Bet, Propose};
 use pqtlsn_sol_extract::{Query, Seg, TYPE_BOOL, TYPE_NUMBER, TYPE_STRING};
@@ -150,15 +152,6 @@ pub fn state_name(s: u8) -> &'static str {
     ["PROPOSED", "ACTIVE", "WINDOW", "SETTLED", "REFUNDED"].get(usize::from(s)).copied().unwrap_or("?")
 }
 
-fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
-}
-
-fn unhex(s: &str) -> Option<Vec<u8>> {
-    s.len().is_multiple_of(2).then_some(())?;
-    (0..s.len()).step_by(2).map(|i| s.get(i..i + 2).and_then(|h| u8::from_str_radix(h, 16).ok())).collect()
-}
-
 /// A bet's terms and state, as a party reads them before signing and after.
 pub fn describe(bet_addr: &Address, d: &[u8]) -> String {
     let k = Bet(d);
@@ -252,7 +245,7 @@ impl Args {
         self.0.get(k).map_or(Ok(default), |v| v.parse().map_err(|_| format!("--{k}: not a number")))
     }
     fn hex32(&self, k: &str) -> Res<[u8; 32]> {
-        unhex(self.get(k)?).and_then(|v| v.try_into().ok()).ok_or(format!("--{k}: not 32 bytes of hex"))
+        parse_hex_array(self.get(k)?).ok_or(format!("--{k}: not 32 bytes of hex"))
     }
     /// `--k`, or the DREGG associated token account of `owner`.
     fn token_or_ata(&self, k: &str, owner: &Address) -> Res<Address> {
@@ -264,13 +257,6 @@ impl Args {
     }
 }
 
-fn keypair(path: &str) -> Res<Keypair> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
-    let bytes: Vec<u8> = serde_json::from_str(&text).map_err(|e| format!("{path}: {e}"))?;
-    let secret: [u8; 32] = bytes.get(..32).and_then(|s| s.try_into().ok()).ok_or(format!("{path}: not a keypair"))?;
-    Ok(Keypair::new_from_array(secret))
-}
-
 struct Ctx {
     rpc: Rpc,
     ix: EscrowIx,
@@ -279,7 +265,7 @@ struct Ctx {
 
 impl Ctx {
     fn new(a: &Args) -> Res<Self> {
-        Ok(Self { rpc: Rpc::new(a.get("rpc")?), ix: EscrowIx { program: a.addr("escrow")? }, me: keypair(a.get("keypair")?)? })
+        Ok(Self { rpc: Rpc::new(a.get("rpc")?), ix: EscrowIx { program: a.addr("escrow")? }, me: read_keypair(a.get("keypair")?)? })
     }
 
     fn send(&self, label: &str, ixs: &[Instruction]) -> Res<()> {
@@ -358,7 +344,7 @@ fn propose(a: &Args) -> Res<()> {
     } else {
         a.get("spki")?
             .split(',')
-            .map(|h| unhex(h).filter(|v| v.len() == 32).ok_or(format!("--spki {h}: 32 bytes of hex")))
+            .map(|h| parse_hex(h).filter(|v| v.len() == 32).ok_or(format!("--spki {h}: 32 bytes of hex")))
             .collect::<Res<Vec<_>>>()?
             .concat()
     };

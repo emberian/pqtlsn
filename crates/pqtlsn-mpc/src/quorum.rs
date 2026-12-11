@@ -549,13 +549,12 @@ impl SessionParty {
     /// ([`crate::release::SeatHold::release`]), its `SATS_0 xor pad`, the whole of it (one seat,
     /// `Config::check`).
     fn deferred_release(&mut self, message: &[u8]) -> Result<()> {
-        let statement = signed_part(message).ok_or(MpcError::Malformed("statement"))?;
         let mut masked = self.sats_share.as_ref().ok_or(MpcError::Protocol("no secret to release"))?.0.clone();
         if self.party.fault == Fault::WrongShareRelease {
             masked[0] ^= 1;
         }
         let hold = self.hold.as_mut().ok_or(MpcError::Refused(crate::release::NOT_SERVED.why))?;
-        hold.release(statement, &masked)?;
+        hold.release(message, &masked)?;
         self.released = true;
         Ok(())
     }
@@ -585,7 +584,7 @@ impl SessionParty {
                 let prover = self.prover.clone().ok_or(MpcError::Refused(crate::release::NOT_SERVED.why))?;
                 let pad = self.sats_pad.as_deref().ok_or(MpcError::Protocol("no pad"))?;
                 let salt = self.pad_salt.ok_or(MpcError::Protocol("no pad commitment"))?;
-                prover.commit(signed_part(&message).expect("a whole message"), records, pad, &salt)?;
+                prover.commit(&message, records, pad, &salt)?;
             }
             // Asymmetric engine: the seat opens its inputs only for a statement it accepts, and
             // signs only after the proof of every garbled stage verifies.
@@ -726,12 +725,7 @@ impl SessionParty {
             let acceptable = acceptable && (!deferred || request_shape);
             // Deferred release: the application fixes the commitment to the response for this
             // statement before anything is opened or signed.
-            let acceptable = acceptable
-                && (!deferred
-                    || match (self.hold.as_mut(), signed_part(&stmt_bytes)) {
-                        (Some(h), Some(st)) => h.committed(st).is_ok(),
-                        _ => false,
-                    });
+            let acceptable = acceptable && (!deferred || self.hold.as_mut().is_some_and(|h| h.committed(&stmt_bytes).is_ok()));
             // The statement (or, deferred, the commitment) fixes the response, so the inputs can
             // be opened now.
             let acceptable = match self.gtp.as_mut() {
@@ -997,31 +991,24 @@ mod tests {
         }
     }
 
-    // ---- Chain-ordered release (`crate::chain`): the plan's attacks A1, A3, A5, A8 run and refused.
+    // ---- Deferred release (`crate::release`), against the in-memory application
+    // (`crate::release::Ledger`): the order commitment -> open -> release -> sign, and the plan's
+    // attacks A3 and A8 refused. What a chain adds (finality, deadlines, the seat account, the
+    // release key) is `pqtlsn-sol-seat`'s to test.
 
     const ACCT: [u8; 32] = [0xac; 32];
-    const SUBMITTER: [u8; 32] = [0x5b; 32];
 
-    /// The seat of [`synthetic_chain`]: ML-DSA and Jorts keys.
-    fn chain_seat() -> Arc<crate::identity::SeatIdentity> {
-        use crate::identity::{JortsSeat, SeatIdentity};
-        let mut prg = Prg::new(&[0x33; 32], 0);
-        let key = pqtlsn_crypto::jorts::JortsKey::generate(prg.seed(), [1; 20]);
-        Arc::new(SeatIdentity { mldsa: mldsa::SigningKey::generate(&mut prg), jorts: Some(JortsSeat::new(key, None).unwrap()) })
+    fn new_ledger() -> Arc<crate::release::Ledger> {
+        crate::release::Ledger::new(std::time::Duration::from_millis(200))
     }
 
-    const SEAT: [u8; 32] = [0x5e; 32];
-    /// The Solana key owning the seat.
-    const OWNER: [u8; 32] = [0xa0; 32];
-
-    /// A two-party session under chain-ordered release for request account `ACCT`, whose seat is
-    /// `id`: the seat holds `SATS_0 xor pad`, the statement carries the pad's commitment, and the
-    /// seat posts its release to `chain`. The secret and the seat's Jorts public key.
-    fn synthetic_chain_with(chain: &Arc<crate::chain::FakeChain>, id: &Arc<crate::identity::SeatIdentity>) -> (Session, Vec<u8>, [u8; 40]) {
+    /// A two-party session under deferred release for context `ACCT`, served by `ledger`: the
+    /// seat holds `SATS_0 xor pad`, admitted by the ledger's seat; the statement carries the pad's
+    /// commitment. The secret.
+    fn synthetic_deferred(ledger: &Arc<crate::release::Ledger>) -> (Session, Vec<u8>) {
+        use crate::release::{Admission, DeferredSeat, Ledger, LedgerSeat};
         let (mut s, sats) = synthetic(1, 1, &[]);
-        let jorts_pk = crate::identity::Identity::jorts_public_key(&**id).unwrap();
-        chain.add_seat(SEAT, OWNER, jorts_pk, &crate::identity::Identity::public_key(&**id));
-        chain.register(ACCT, SUBMITTER, 1_000, TPL);
+        ledger.open(ACCT);
         let mut prg = Prg::new(&[0x44; 32], 0);
         let (pad, pad_salt) = (prg.bytes(32), prg.seed());
         let padded: Vec<u8> = sats.iter().zip(&pad).map(|(a, b)| a ^ b).collect();
@@ -1033,149 +1020,143 @@ mod tests {
         s.parties[0].pad_salt = Some(pad_salt);
         for p in &mut s.parties {
             p.pad_commitment = Some(pad_commitment(&pad, &pad_salt));
-            p.roster[1] = crate::identity::Identity::public_key(&**id);
-        }
-        s.parties[1].identity = id.clone();
-        for p in &mut s.parties {
             p.share_commitments = Some(coms.clone());
             p.cfg.release = ReleaseOrder::ChainOrdered;
             p.cfg.context = ACCT;
             p.resp_commit = Some([0; 32]);
         }
-        let seat = crate::chain::ChainSeat {
-            view: chain.clone(),
-            poll: std::time::Duration::from_millis(1),
-            timeout: std::time::Duration::from_millis(300),
-            releaser: chain.clone(),
-            owner: OWNER,
-            min_seat_fee: 0,
-            signer: id.clone(),
-            prover_accounts: None,
-        };
-        s.parties[1].set_hold(seat.hold_for(ACCT));
-        s.parties[0].set_deferred_prover(Arc::new(crate::chain::ChainProver {
-            view: chain.clone(),
-            committer: chain.clone(),
-            submitter: [0x5c; 32],
-        }));
+        let seat = LedgerSeat { ledger: ledger.clone(), provers: None };
+        let proof = Ledger::admission(&ACCT, &sid);
+        let a = Admission { cfg: &s.parties[1].cfg, sid: &sid, prover_key: &[0; 32], seat_key: &[], proof: &proof };
+        let (hold, _) = seat.admit(&a).unwrap();
+        s.parties[1].set_hold(hold);
+        s.parties[0].set_deferred_prover(ledger.prover());
         s.parties[0].deferred_response = Some(vec![rec(0, 40)]);
-        (s, sats, jorts_pk)
+        (s, sats)
     }
 
-    fn synthetic_chain(chain: &Arc<crate::chain::FakeChain>) -> (Session, Vec<u8>, [u8; 40]) {
-        synthetic_chain_with(chain, &chain_seat())
+    /// The statement message of `s` for `st`, as the prover sends it.
+    fn message_of(s: &Session, st: &Statement) -> Vec<u8> {
+        let p = &s.parties[0];
+        let cfg = p.cfg;
+        signed_message(&p.party.sid, 1, 1, cfg.engine, cfg.request_binding(), cfg.request_split, p.share_commitments.as_ref().unwrap(), st)
     }
 
-    /// Coordinator #9752 and sol-review F1/F2: after the commitment the seat posts its own
-    /// release, its Jorts signature over the commitment it read (statement digest, response
-    /// commitment, record count) and its masked secret, which with the posted pad is the committed
-    /// secret with nothing more from the prover.
+    /// Coordinator #9752 and sol-review F1/F2: the prover's commitment is fixed for the statement
+    /// the seat signs, then the seat releases its masked secret where the application holds it,
+    /// which with the committed pad is the secret with nothing more from the prover.
     #[test]
-    fn chain_ordered_release_after_the_finalized_commitment() {
-        use pqtlsn_sol_wire::release::SeatRelease;
-        let chain = Arc::new(crate::chain::FakeChain::default());
-        let (mut s, sats, jorts_pk) = synthetic_chain(&chain);
+    fn deferred_release_after_the_commitment() {
+        let ledger = new_ledger();
+        let (mut s, sats) = synthetic_deferred(&ledger);
         let st = statement(&s, RESP);
-        assert_eq!(st.chain.submitter, SUBMITTER);
         assert_eq!(st.resp_ciphertext_commit, [0; 32], "the statement names no response");
         let r = s.commit_and_release(&st).unwrap();
         assert_eq!(r.server_application_traffic_secret, sats);
-        // The commitment landed, finalized, carrying this statement's digest, before the release.
-        let digest = statement_digest(&r.signed_message).unwrap();
-        assert_eq!(*chain.pending.lock().unwrap(), vec![(ACCT, digest, true)]);
-        // The seat posted its own release over the commitment on-chain.
-        let posted = chain.releases.lock().unwrap().clone();
-        assert_eq!(posted.len(), 1);
-        for (req, masked, sig) in &posted {
-            let resp_commit = chain_response_commitment(&[rec(0, 40)]).unwrap();
-            let rel = SeatRelease { program_id: [0; 32], request: *req, statement_digest: digest, resp_commit, n_records: 1, masked: *masked };
-            let j: &[u8; pqtlsn_sol_wire::jorts::SIG_LEN] = sig.as_slice().try_into().unwrap();
-            assert!(pqtlsn_sol_wire::jorts::verify(&Keccak256, &jorts_pk, &rel.digest(&Keccak256), j).is_some());
-        }
-        // The posted masked secret xor the pad, which the commitment carried, is the secret.
-        let pad = chain.pad(&ACCT).expect("the commitment carried the pad");
-        let masked = posted[0].1;
-        assert_ne!(masked.to_vec(), sats, "the seat's release alone is not the secret");
-        assert_eq!(masked.iter().zip(&pad).map(|(a, b)| a ^ b).collect::<Vec<u8>>(), sats, "the posted masked secret xor the posted pad");
-        // Nothing Jorts went to the prover: the chain holds the releases.
+        let entry = ledger.entry(&ACCT).unwrap();
+        let (digest, records, pad) = entry.commitment.expect("committed");
+        assert_eq!(digest, statement_digest(&r.signed_message).unwrap(), "the commitment is the signed statement's");
+        assert_eq!(records, vec![rec(0, 40)]);
+        let masked = entry.release.expect("released");
+        assert_ne!(masked, sats, "the seat's release alone is not the secret");
+        assert_eq!(masked.iter().zip(&pad).map(|(a, b)| a ^ b).collect::<Vec<u8>>(), sats, "the released masked secret xor the committed pad");
+        // Nothing but the ML-DSA signature went to the prover.
         assert!(r.signatures.iter().all(|x| x.jorts.is_empty()));
-        // The statement passes the program's profile check for its program and cluster.
-        let w = WireStatement::from_bytes(signed_part(&r.signed_message).unwrap()).unwrap();
-        assert!(w.check_chain_profile(&[0; 32], &[0; 32]).is_ok());
     }
 
-    /// Coordinator #9752 and design D7: a seat releases at most once per request account and
-    /// statement. Asked for the same statement over another commitment, the seat refuses and
-    /// spends no leaf; another session (another statement) for the address, as after the account
-    /// was closed and created again, gets a release of its own.
+    /// The seam's three refusals, which the session relies on: a seat is admitted only for a
+    /// context the application serves, under the prover's admission block for this session; it
+    /// releases only for the statement whose commitment it saw, and once; and a context that holds
+    /// another statement's commitment serves no second session.
     #[test]
-    fn a_seat_releases_once_per_request_and_statement() {
-        use crate::identity::Identity;
-        use pqtlsn_sol_wire::release::SeatRelease;
-        let id = chain_seat();
-        let chain = Arc::new(crate::chain::FakeChain::default());
-        let (mut s, _, _) = synthetic_chain_with(&chain, &id);
-        let r = s.commit_and_release(&statement(&s, RESP)).unwrap();
-        let d = statement_digest(&r.signed_message).unwrap();
-        let posted = chain.releases.lock().unwrap().clone();
-        assert_eq!(posted.len(), 1);
-        for (_, masked, sig) in &posted {
-            let resp_commit = chain_response_commitment(&[rec(0, 40)]).unwrap();
-            let rel = SeatRelease { program_id: [0; 32], request: ACCT, statement_digest: d, resp_commit, n_records: 1, masked: *masked };
-            assert_eq!(id.release_jorts(&r.signed_message, &rel).unwrap(), *sig, "the journaled release");
-            assert!(id.release_jorts(&r.signed_message, &SeatRelease { resp_commit: [0x78; 32], ..rel }).is_err(), "another commitment");
-            assert_eq!(id.jorts.as_ref().unwrap().remaining(), 1024 - 1, "one leaf");
-        }
-        let chain = Arc::new(crate::chain::FakeChain::default());
-        let (mut s, _, _) = synthetic_chain_with(&chain, &id);
-        s.parties[0].deferred_response = Some(vec![rec(0, 41)]);
-        s.commit_and_release(&statement(&s, RESP)).unwrap();
-        assert_eq!(chain.releases.lock().unwrap().len(), 1, "another statement for the address");
+    fn a_seat_releases_once_and_only_for_the_committed_statement() {
+        use crate::release::{Admission, DeferredSeat, Ledger, LedgerSeat};
+        let ledger = new_ledger();
+        let (mut s, _) = synthetic_deferred(&ledger);
+        let st = statement(&s, RESP);
+        let other = message_of(&s, &Statement { time_unix: st.time_unix + 1, ..st.clone() });
+        let r = s.commit_and_release(&st).unwrap();
+        let seat = LedgerSeat { ledger: ledger.clone(), provers: None };
+        let sid = [0x51; 32];
+        let cfg = s.parties[1].cfg;
+        let admit = |context: [u8; 32], proof: &[u8]| {
+            let c = Config { context, ..cfg };
+            seat.admit(&Admission { cfg: &c, sid: &sid, prover_key: &[0; 32], seat_key: &[], proof }).map(|_| ()).map_err(|v| v.name)
+        };
+        assert_eq!(admit([0xad; 32], &Ledger::admission(&[0xad; 32], &sid)), Err("context not open"), "a wrong context");
+        assert_eq!(admit(ACCT, &Ledger::admission(&ACCT, &[0x52; 32])), Err("admission not proven"), "another session's block");
+        // A second hold on the released context: its commitment is the signed statement's, and
+        // the context already holds the one release.
+        let c = Config { context: ACCT, ..cfg };
+        let proof = Ledger::admission(&ACCT, &sid);
+        let (mut hold, _) = seat.admit(&Admission { cfg: &c, sid: &sid, prover_key: &[0; 32], seat_key: &[], proof: &proof }).unwrap();
+        assert!(hold.committed(&other).is_err(), "another statement than the committed one");
+        hold.committed(&r.signed_message).unwrap();
+        assert!(hold.release(&r.signed_message, &[1; 32]).is_err(), "a second release for the context");
+        // On a fresh context: a release for another statement than the one committed is refused,
+        // and a hold releases once.
+        let fresh = new_ledger();
+        let (mut s2, _) = synthetic_deferred(&fresh);
+        let st2 = statement(&s2, RESP);
+        let m2 = message_of(&s2, &st2);
+        let (pad, salt) = (s2.parties[0].sats_pad.clone().unwrap(), s2.parties[0].pad_salt.unwrap());
+        fresh.prover().commit(&m2, &[rec(0, 40)], &pad, &salt).unwrap();
+        let mut hold = s2.parties[1].hold.take().unwrap();
+        hold.committed(&m2).unwrap();
+        assert!(hold.release(&other, &[1; 32]).is_err(), "a statement other than the committed one");
+        let mut hold = LedgerSeat { ledger: fresh.clone(), provers: None }
+            .admit(&Admission { cfg: &c, sid: &sid, prover_key: &[0; 32], seat_key: &[], proof: &proof })
+            .unwrap()
+            .0;
+        hold.committed(&m2).unwrap();
+        hold.release(&m2, &[2; 32]).unwrap();
+        assert!(hold.release(&m2, &[2; 32]).is_err(), "once per session");
+        assert_eq!(fresh.entry(&ACCT).unwrap().release, Some(vec![2; 32]));
+        // The prover cannot commit another statement over the context's commitment, and a session
+        // for it gets nothing.
+        assert!(fresh.prover().commit(&other, &[rec(0, 40)], &pad, &salt).is_err());
+        let (mut s3, _) = synthetic_deferred(&ledger);
+        assert!(s3.commit_and_release(&statement(&s3, RESP)).is_err());
+        assert!(s3.parties[1..].iter().all(|p| !p.released && p.signed_statement.is_none()));
     }
 
-    /// sol-review F7: a seat works only for a request whose seat holds its own key and owner; and
-    /// only for a seat account that names its link key, the one key a prover of the request runs
-    /// with.
+    /// A8: without the commitment the seat opens, signs and releases nothing.
     #[test]
-    fn a_seat_refuses_a_request_whose_seat_is_not_its_own_key_and_owner() {
-        for other_owner in [true, false] {
-            let chain = Arc::new(crate::chain::FakeChain::default());
-            let (mut s, _, pk) = synthetic_chain(&chain);
-            let link = s.seat_keys().remove(0);
-            if other_owner {
-                // The same keys, the owner replaced by the requester's own key.
-                chain.add_seat(SEAT, [0xee; 32], pk, &link);
-            } else {
-                // Its Jorts key and owner, under another link key.
-                chain.add_seat(SEAT, OWNER, pk, b"another link key");
+    fn deferred_release_waits_for_the_commitment() {
+        struct Withholding;
+        impl crate::release::DeferredProver for Withholding {
+            fn admission(&self, _: &Config, _: &[u8; 32]) -> Result<Vec<u8>> {
+                Ok(Vec::new())
             }
-            assert!(s.commit_and_release(&statement(&s, RESP)).is_err());
-            assert!(chain.releases.lock().unwrap().is_empty());
+            fn request(&self, _: &Config, _: &[u8; 32]) -> Result<()> {
+                Ok(())
+            }
+            fn response_admissible(&self, _: &[Vec<u8>]) -> bool {
+                true
+            }
+            fn binding(&self, _: &Config) -> Result<[u8; 96]> {
+                Ok([0; 96])
+            }
+            fn commit(&self, _: &[u8], _: &[Vec<u8>], _: &[u8], _: &[u8; 32]) -> Result<()> {
+                Ok(())
+            }
+            fn verdicts(&self) -> &'static [crate::release::Verdict] {
+                &[]
+            }
         }
-    }
-
-    /// A8: a commitment that is posted but never finalized releases nothing; neither does a
-    /// request past its deadline.
-    #[test]
-    fn chain_ordered_release_waits_for_finality_and_the_deadline() {
-        let chain = Arc::new(crate::chain::FakeChain::default());
-        let (mut s, _, _) = synthetic_chain(&chain);
-        *chain.never_finalize.lock().unwrap() = true;
+        let ledger = new_ledger();
+        let (mut s, _) = synthetic_deferred(&ledger);
+        s.parties[0].set_deferred_prover(Arc::new(Withholding));
         assert!(s.commit_and_release(&statement(&s, RESP)).is_err());
         assert!(s.parties[1..].iter().all(|p| !p.released && p.signed_statement.is_none()));
-
-        let chain = Arc::new(crate::chain::FakeChain::default());
-        let (mut s, _, _) = synthetic_chain(&chain);
-        *chain.slot.lock().unwrap() = 1_000;
-        assert!(s.commit_and_release(&statement(&s, RESP)).is_err());
-        assert!(s.parties[1..].iter().all(|p| !p.released));
+        assert_eq!(ledger.entry(&ACCT).unwrap(), crate::release::Entry::default(), "nothing committed, nothing released");
     }
 
-    /// A3: under chain order a seat signs only a session that sent exactly one request record.
+    /// A3: under deferred release a seat signs only a session that sent exactly one request record.
     #[test]
-    fn chain_ordered_release_needs_exactly_one_request_record() {
-        let chain = Arc::new(crate::chain::FakeChain::default());
-        let (mut s, _, _) = synthetic_chain(&chain);
+    fn deferred_release_needs_exactly_one_request_record() {
+        let ledger = new_ledger();
+        let (mut s, _) = synthetic_deferred(&ledger);
         for p in &mut s.parties {
             p.request_records.push(rec(9, 10));
         }

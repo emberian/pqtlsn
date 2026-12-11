@@ -130,7 +130,7 @@ pub(crate) fn settles_from(d: &[u8]) -> Option<u64> {
 /// `view`; once it may settle, `cmd` runs (`sh -c`) with `PQTLSN_SOL_REQUEST` set to it; once
 /// nothing more is owed, its file moves to `dir/settled/`. Runs for the daemon's life.
 pub(crate) fn seat_settler(
-    view: &dyn pqtlsn_mpc::chain::ChainView,
+    view: &dyn pqtlsn_sol_seat::chain::ChainView,
     dir: &std::path::Path,
     owner: &[u8; 32],
     cmd: &str,
@@ -142,7 +142,7 @@ pub(crate) fn seat_settler(
             for e in entries.flatten() {
                 let name = e.file_name().to_string_lossy().into_owned();
                 let Some(b58) = name.strip_prefix("release-").and_then(|n| n.strip_suffix(".bin")) else { continue };
-                let Some(request) = pqtlsn_mpc::chain::base58_decode(b58).and_then(|b| <[u8; 32]>::try_from(b).ok()) else { continue };
+                let Some(request) = pqtlsn_sol_seat::chain::base58_decode(b58).and_then(|b| <[u8; 32]>::try_from(b).ok()) else { continue };
                 let Ok(d) = view.account(&request) else { continue };
                 match chore(Role::Seat, owner, d.as_deref(), slot, false) {
                     Chore::Settle => {

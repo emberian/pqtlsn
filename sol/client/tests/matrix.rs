@@ -34,15 +34,15 @@ use pqtlsn_test_support as common;
 
 use common::server::{ServerFault, Shape as ServerShape};
 use litesvm::LiteSVM;
-use pqtlsn_crypto::jorts::JortsKey;
 use pqtlsn_crypto::tls13::{CipherSuite, NamedGroup};
-use pqtlsn_mpc::chain::{ChainView, Cluster, Committer, Releaser};
 use pqtlsn_mpc::error::{MpcError, Result as MpcResult};
 use pqtlsn_mpc::gtp::{NOTARY, PROVER};
-use pqtlsn_mpc::identity::{JortsSeat, SeatIdentity};
 use pqtlsn_mpc::session::{Config, Mode as SessionMode, Session};
 use pqtlsn_sol_client::{dregg_mint, token, token_2022, writes, Ix, WRITE_BYTES, WRITE_BYTES_V1};
 use pqtlsn_sol_extract::{Query, Seg, TYPE_NUMBER};
+use pqtlsn_sol_seat::chain::{ChainView, Cluster, Committer, Releaser};
+use pqtlsn_sol_seat::jorts::JortsKey;
+use pqtlsn_sol_seat::release_key::JortsSeat;
 use pqtlsn_sol_wire::account::{self, request as rq};
 use pqtlsn_sol_wire::combos::{self, Combination, Deployment, Request, Rule};
 use solana_account::Account;
@@ -203,7 +203,7 @@ impl World {
         let image = token::associated_account(&mint, &pqtlsn_sol_client::builder_owner(), 0);
         svm.set_account(builder_token, Account { lamports: 10_000_000, data: image, owner: token_2022(), executable: false, rent_epoch: 0 }).unwrap();
         let ix = Ix::new(program);
-        let (pk, link) = (seat_jorts().public_key(), pqtlsn_mpc::chain::link_key_hash(&seat_link().public_key()));
+        let (pk, link) = (seat_jorts().public_key(), pqtlsn_sol_seat::chain::link_key_hash(&seat_link().public_key()));
         let seat = ix.pdas.seat(&seat_owner.pubkey(), &GENESIS, &pk, 1_000_000, &link);
         let mut w = Self {
             svm,
@@ -470,24 +470,23 @@ fn run(c: &Combination) -> Result<Ran, String> {
         (cfg, policy.clone())
     };
     let mut session = Session::unprepared(first, served).map_err(|e| e.to_string())?;
-    let jorts = JortsSeat::new(seat_jorts(), Some(&journal)).map_err(|e| e.to_string())?;
-    let identity = Arc::new(SeatIdentity { mldsa: seat_link(), jorts: Some(jorts) });
-    session.set_identity(NOTARY, identity.clone());
+    let release_key = Arc::new(JortsSeat::new(seat_jorts(), Some(&journal)).map_err(|e| e.to_string())?);
+    session.set_identity(NOTARY, Arc::new(seat_link()));
     let owner = chain.w.lock().unwrap().seat_owner.pubkey().to_bytes();
     let seed: [u8; 32] = submitter.to_bytes()[..32].try_into().expect("a keypair's seed");
-    session.parties[PROVER].set_deferred_prover(Arc::new(pqtlsn_mpc::chain::ChainProver {
+    session.parties[PROVER].set_deferred_prover(Arc::new(pqtlsn_sol_seat::chain::ChainProver {
         view: chain.clone(),
         committer: chain.clone(),
         submitter: seed,
     }));
-    session.parties[NOTARY].set_deferred_seat(Arc::new(pqtlsn_mpc::chain::ChainSeat {
+    session.parties[NOTARY].set_deferred_seat(Arc::new(pqtlsn_sol_seat::chain::ChainSeat {
         view: chain.clone(),
         poll: std::time::Duration::from_millis(5),
         timeout: std::time::Duration::from_secs(30),
         releaser: chain.clone(),
         owner,
         min_seat_fee: 0,
-        signer: identity,
+        release_key,
         prover_accounts: None,
     }));
     if late {
@@ -530,7 +529,8 @@ fn run(c: &Combination) -> Result<Ran, String> {
 
     // The receipt, off-chain, against the account as a verifier reads it.
     let receipt = pqtlsn_mpc::receipt::Receipt::new(&n, vec![seat_link().public_key()], true);
-    let verified = receipt.verify_on_chain(&*chain).map_err(|e| format!("the receipt does not verify against the chain: {e}"))?;
+    let verified =
+        pqtlsn_sol_seat::receipt::verify_on_chain(&receipt, &*chain).map_err(|e| format!("the receipt does not verify against the chain: {e}"))?;
     let digest = pqtlsn_mpc::quorum::statement_digest(&n.release.signed_message).ok_or("no statement")?;
     if n.response_plaintext != RESPONSE {
         return Err("the receipt opens another response".into());
@@ -652,7 +652,7 @@ fn refuse(chain: &Chain, c: &Combination, rule: Rule) -> Result<&'static str, St
             let mut cfg = Config::new(group_of(c.session.group), CipherSuite::ChaCha20Poly1305Sha256, SessionMode::TwoParty);
             apply(&mut cfg, &c.session);
             cfg.context = req.to_bytes();
-            let admitted = pqtlsn_mpc::chain::admit(chain, &cfg, &seat_jorts().public_key(), &owner, &seat_link().public_key(), 0);
+            let admitted = pqtlsn_sol_seat::chain::admit(chain, &cfg, &seat_jorts().public_key(), &owner, &seat_link().public_key(), 0);
             let sent = chain.w.lock().unwrap().sent.len();
             match admitted {
                 Err(MpcError::Refused(why)) if why == rule.why() && sent == 0 => Ok("the seat's admission (chain::admit)"),

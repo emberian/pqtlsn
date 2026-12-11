@@ -14,12 +14,13 @@
 //! reach every row of the settlement table and every refusal with chosen values, seats and dates.
 
 use litesvm::LiteSVM;
-use pqtlsn_crypto::{jorts::JortsKey, keccak::Keccak256};
+use pqtlsn_crypto::keccak::Keccak256;
 use pqtlsn_escrow::layout::bet as B;
 use pqtlsn_escrow::{refuse, rule, state, Propose};
 use pqtlsn_sol_client::escrow::EscrowIx;
 use pqtlsn_sol_client::{canned, dregg_mint, token, token_2022, writes, Ix, WRITE_BYTES};
 use pqtlsn_sol_extract::{Query, Seg, TYPE_NUMBER, TYPE_STRING};
+use pqtlsn_sol_seat::jorts::JortsKey;
 use pqtlsn_sol_wire::account::{request as rq, seat as st, REQUEST_SEED};
 use pqtlsn_sol_wire::release::SeatRelease;
 use pqtlsn_wire::digest;

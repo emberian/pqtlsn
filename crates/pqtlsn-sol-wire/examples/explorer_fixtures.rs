@@ -7,6 +7,7 @@
 //! cargo run -q -p pqtlsn-sol-wire --example explorer_fixtures > explorer/test/fixtures.json
 //! ```
 
+use pqtlsn_crypto::hex;
 use pqtlsn_sol_extract::{Query, Seg, TYPE_NUMBER, TYPE_STRING};
 use pqtlsn_sol_wire::account::{request as rq, seat as st};
 use pqtlsn_sol_wire::ix;
@@ -19,10 +20,6 @@ impl Keccak for H {
     fn hashv(&self, parts: &[&[u8]]) -> [u8; 32] {
         pqtlsn_crypto::keccak::keccak256_parts(parts)
     }
-}
-
-fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
 fn put(d: &mut [u8], at: usize, b: &[u8]) {
@@ -159,7 +156,7 @@ fn main() {
     let buffer = b"\x17\x03\x03\x00\x14any twenty bytes....";
     let rel =
         SeatRelease { program_id: [1; 32], request: [4; 32], statement_digest: s.digest(&H), resp_commit: H.hash(buffer), n_records: 1, masked };
-    let key = pqtlsn_crypto::jorts::JortsKey::generate([0x5a; 32], [0x3c; 20]);
+    let key = pqtlsn_sol_seat::jorts::JortsKey::generate([0x5a; 32], [0x3c; 20]);
     let rd = rel.digest(&H);
     let sig = key.sign(5, &rd, &[0x42; 20]).expect("leaf 5 signs");
     out.push(format!(

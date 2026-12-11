@@ -44,8 +44,8 @@ jobs:
       - name: clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       # The fast tests, by name. Not run here: pqtlsn-mpc's end-to-end binaries (two_party, quorum,
-      # asymmetric, suites, security, malice, aes_gcm, kschedule, proved_tail, realistic,
-      # resumption, split_hybrid; 1-7 GB each, minutes; those that inject faults need
+      # asymmetric, suites, security, malice, aes_gcm, realistic, resumption; 1-7 GB each,
+      # minutes; those that inject faults need
       # `--features fault-injection`), pqtlsn-transport's whole-session test (session), and the
       # live-network tests (live, live_llm; ignored by default).
       - name: pqtlsn-crypto
@@ -59,8 +59,8 @@ jobs:
         run: |
           cargo test --locked -p pqtlsn-mpc --lib --test receipt -- --test-threads=2
           cargo test --locked -p pqtlsn-mpc --test release_masked
-      - name: pqtlsn-transport (the seat links, over loopback and the simulated network)
-        run: cargo test --locked -p pqtlsn-transport --lib --test direct --test ice --test relay --test webtransport --test wss
+      - name: pqtlsn-transport (the seat links and the relay, over loopback)
+        run: cargo test --locked -p pqtlsn-transport --lib --test webtransport --test wss --test relay
       - name: attestation (the TDX quote check, real and test-PKI quotes)
         run: cargo test --locked -p pqtlsn-attest --lib --test real_quotes --test test_pki
       - name: sol crates of this workspace (wire formats, on-chain crypto, extractor)
@@ -175,6 +175,9 @@ jobs:
           # The tests read the site seat/site.mjs assembles, which carries the seat's wasm.
           sh ../seat/build.sh
           node --test apps/test/encode.test.mjs apps/test/links.test.mjs apps/test/pages.test.mjs
+      - name: the seat's chain side (pqtlsn-sol-seat, with its test chain and fault injection)
+        working-directory: sol
+        run: cargo test --locked -p pqtlsn-sol-seat --features test-chain,fault-injection --lib --test soltx --test prepared_chain --test chain_asymmetric
       - name: LiteSVM and host tests (every test target of the workspace)
         working-directory: sol
         # `--tests` takes every test file: one added under sol/*/tests runs here without a list to

@@ -5,9 +5,10 @@
 //! refutes the program on the plan's attacks.
 
 use litesvm::LiteSVM;
-use pqtlsn_crypto::{jorts::JortsKey, keccak::Keccak256};
+use pqtlsn_crypto::keccak::Keccak256;
 use pqtlsn_sol_client::{canned, dregg_mint, program_data, token, token_2022, writes, Ix, OPEN_BUDGET, V1_MAX, WRITE_BYTES, WRITE_BYTES_V1};
 use pqtlsn_sol_extract::{Query, Seg, TYPE_NUMBER};
+use pqtlsn_sol_seat::jorts::JortsKey;
 use pqtlsn_sol_wire::account::request as rq;
 use pqtlsn_sol_wire::release::SeatRelease;
 use pqtlsn_sol_wire::statement::{Statement, ENGINE_ASYMMETRIC};
@@ -1440,7 +1441,7 @@ fn a_key_is_accepted_once_so_a_leaf_never_signs_twice() {
 
 /// Whether the seat account's own bytes (`seat::opening`: genesis, first Jorts key and expiry, link
 /// key) and owner derive its address under the program: what a prover checks before it takes the
-/// link key (`pqtlsn_mpc::chain::opened_link_key`).
+/// link key (`pqtlsn_sol_seat::chain::opened_link_key`).
 fn opens_its_own_address(w: &World) -> bool {
     use pqtlsn_sol_wire::account::seat as st;
     let d = w.data(&w.seat);
@@ -2440,10 +2441,11 @@ fn a_seal_on_the_deadline_slot_is_refused() {
 fn a_pool_request_is_joint_and_only_its_named_prover_claims_it() {
     let mut w = World::new();
     let (q, tpl) = (price_query().encode(), template_bytes());
-    for shape in [1, rq::SHAPE_PROVER_TAIL] {
+    // A tail shape is the mode's refusal (MODE, 24); a shape no axis has, the policy's (POLICY, 26).
+    for (shape, code) in [(rq::SHAPE_PROVER_TAIL, "Custom(24)"), (1, "Custom(26)")] {
         let terms = pqtlsn_sol_wire::ix::CreateRequest { shape, ..w.pool_terms(200 + u64::from(shape), &q, &tpl, DEADLINE_IN, CLAIM_WINDOW) };
         let e = w.create(&terms).unwrap_err();
-        assert!(e.contains("Custom(24)"), "a pool request with tail shape {shape}: {e}");
+        assert!(e.contains(code), "a pool request of shape {shape}: {e}");
     }
     let named = Keypair::new();
     w.svm.airdrop(&named.pubkey(), 1_000_000_000).unwrap();

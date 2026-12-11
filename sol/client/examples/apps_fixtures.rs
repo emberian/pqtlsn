@@ -4,6 +4,7 @@
 //!
 //!   cd sol && cargo run -q -p pqtlsn-sol-client --example apps_fixtures > apps/test/fixtures.json
 
+use pqtlsn_crypto::hex;
 use pqtlsn_crypto::keccak::Keccak256;
 use pqtlsn_escrow::{rule, Propose};
 use pqtlsn_sol_client::escrow::{query, EscrowIx};
@@ -52,10 +53,6 @@ version = "0.4.10"
 source = "sparse+https://index.crates.io/"
 checksum = "51b9bbe6c47d51fc3e1a9b945965946b4c44142ab8792c50835a980d362c2710"
 "#;
-
-fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
-}
 
 fn addr(n: u8) -> Address {
     let mut b = [0u8; 32];

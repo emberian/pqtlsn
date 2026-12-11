@@ -39,10 +39,10 @@ The notary:
 | `pqtlsn-crypto` | ML-KEM-768/1024 (FIPS 203) with additive key-share helpers, ML-DSA-87 (via `fips204`), SHA-2, SHA-3, HKDF, the RFC 8446 key schedule, ChaCha20-Poly1305, AES-GCM, X25519 and Wei25519, Masny-Rindal base OT over ML-KEM-1024's K-PKE, OT extension |
 | `pqtlsn-mpc` | The shared TLS client: key generation, decapsulation and key schedule on shares, request encryption with prover-private bytes, the request-tag check (`reqtag`), the opt-in response check (`respcheck`), deferred release. The evaluation engines behind one trait, `HandshakeEngine` (below), including the Ticket to Hide resumption engine (`resumption`), and a one-party `ClearEngine` behind the same trait; the driver that runs any of them against a server over TCP (`notarize`); the prover and notary in separate processes (`remote`); receipts and their verifier (`receipt`) |
 | `pqtlsn-tls` | What every party checks about a TLS 1.3 handshake it helps complete: the hello binding, the encrypted server flight, WebPKI; records and handshake messages; the HTTP/1.1 request. It holds no key material |
-| `pqtlsn-transport`, `pqtlsn-host`, `seat/` | A two-party notary seat in a browser tab: the notary compiled to `wasm32-unknown-unknown` (`seat/wasm`), the host functions a Web Worker supplies (`pqtlsn-host`), and the prover's end of the transports a tab can dial (WebRTC Direct, WebSocket over TLS, ICE, a relay by another prover: `pqtlsn-transport`) |
+| `pqtlsn-transport`, `pqtlsn-host`, `seat/` | A two-party notary seat in a browser tab: the notary compiled to `wasm32-unknown-unknown` (`seat/wasm`), the host functions a Web Worker supplies (`pqtlsn-host`), and the prover's end of the transports a tab can dial (WebTransport, and WebSocket over TLS where UDP is blocked: `pqtlsn-transport`) |
 | `lean/` | Lean 4: circuits as XOR-AND rows with theorems that the emitted circuit computes its specification: SHA-256 and SHA-512 compression, Keccak-f[1600], the ChaCha20 block, AES, GF(2^128) multiplication, the rounded ML-KEM decode, the request-tag and response-check verdicts, and the handshake and application-key stages as whole programs that output what RFC 8446 specifies. The Rust side evaluates no gate outside the emitted, pinned artifacts; some stages are whole Lean programs, others are composed in Rust from the emitted circuits, with tests and no theorem about the composition (which are which: "Machine-checked", below) |
 | `lean-games/` | Lean 4 with Mathlib, separate from `lean/`: proofs about the FIPS 203 definitions in `lean/`. Computing on shares is ML-KEM; the decryption-failure probability on shares is bounded; the KEM without the Fujisaki-Okamoto re-encryption, with keys derived as TLS 1.3 derives them, is IND-1CCA in the random-oracle model for `G` and HMAC (`MlKem.tls_real_bound_sha256`: advantage at most `4 (q + 1) · Adv^{IND-CPA}` of an explicit reduction `+ 6 q (q + 1) / 2^256 +` twice a transcript-hash collision); the same with every Derive-Secret of the handshake secret but `"derived"` opened, as the session opens `CHTS` and `SHTS` (`MlKem.tls_open_real_bound_sha256`), and the master secret below it (`MlKem.ms_real_bound_sha256`); HKDF-Extract of `K ‖ ss` is split-key pseudorandom with the X25519 half the RFC 7748 function (`X25519.sk_le_x25519`); the one-query attack on the unbound KEM is an adversary in the same game (`lean-games/README.md`) |
-| `pqtlsn-cli` | The `pqtlsn` binary. Notary commands: `probe`, `notarize-2pc` (in-process or `--notary host:port`), `notary-serve`, `notarize-quorum`, `notary-daemon`, `notary-signer`, `notary-key`, `verify`, `relay` (for provers without a public address: browser seats dial it and it splices each to its prover, carrying the sealed session unread). It also carries sol-pqtlsn's commands (below) |
+| `pqtlsn-cli` | The `pqtlsn` binary. Notary commands: `probe`, `notarize-2pc` (in-process or `--notary host:port`), `notary-serve`, `notarize-quorum`, `notary-daemon`, `notary-signer`, `notary-key`, `verify`. It also carries sol-pqtlsn's commands (below) |
 
 sol-pqtlsn (a separate project, below):
 
@@ -277,10 +277,6 @@ above can require a session to be registered in advance.
     (`MlKem.tls_open_real_bound_sha256`), and so is the master secret `HKDF-Extract(dHS, 0)` and everything the
     key schedule computes from it (`MlKem.ms_real_bound_sha256`: `4 (q + 3) · Adv^{IND-CPA} + (6 (q + 1) (q + 3)
     + q + 3) / 2^256`).
-  - The gated key schedule's five stages chained by the session's own wiring (the output slices
-    `kschedule.rs` and `session/party.rs` take, from H1's program on the parties' shares) output RFC 8446's
-    handshake secrets, master secret, application secrets and client write key with every flag clear
-    (`lean/PqTlsn/Circuit/KeyScheduleWired.lean`, `schedule_wired`).
   - The checks the protocol runs inside the computation are Lean programs with evaluation theorems: the
     request tag's verdict (`PqTlsn.Circuit.RequestTag.reqTag_eval`: the outputs are the pass bit and the
     pass bit AND the tag, for two to five parties), the response check's stages (`PqTlsn.Circuit.RespCheck`:
@@ -299,8 +295,7 @@ Every gap in one place. A bound below "machine-checked" holds only under these.
 - **The random oracles are classical.** `G(· ‖ H(ek))` (SHA3-512) and HMAC are uniformly drawn functions, and
   the adversary is a classical oracle program with `q` queries. The quantum random-oracle bound (Jiang, Ma,
   Zhang, Theorem 4.2) is not proved, so an adversary that queries SHA-3 or HMAC in superposition is outside
-  every theorem. The argument that opening the inner HMAC states `IV1(k)` is safe (random-oracle model for the
-  SHA-256 compression function, `kschedule.rs`) is prose, not a theorem.
+  every theorem.
 - **X25519's CDH problem is assumed hard.** X25519 is specified and checked against RFC 7748; the bound for the
   hybrid group has the success of an explicit CDH solver as a term.
 - **The decryption-failure figures are proved only as worst cases.** `2^-75` (ML-KEM-768) and `2^-94`
@@ -339,19 +334,13 @@ and the Lean.
   withholding the server application key until the ciphertext is committed, follow DECO, TLSNotary,
   DiStefano and Garble-then-Prove. Garble-then-prove itself, three-halves garbling, QuickSilver, Ferret and
   authenticated garbling are used as published.
-- The key schedule opens each secret HMAC key's inner state to every party and keeps the outer one, as
-  Garble-then-Prove §5 does for TLS 1.2: 18 SHA-256 compressions inside the computation instead of 26 (19
-  instead of 27 for `X25519MLKEM768`), for 474,183 AND gates against 621,002 for two-party `MLKEM1024`
-  (`pqtlsn_mpc::kschedule`). Its first version was withdrawn for a soundness defect: each inner digest came
-  from one seat and nothing tied it to its label, so a two-party notary could put the digest of `derived` in
-  the slot of `c hs traffic`, be shown `D`, and derive the client write key, that is, read the prover's
-  request. Now every party, the prover included, inputs its own copy of each digest, and each stage (a Lean
-  program, `PqTlsn.Circuit.KeyScheduleGated`) zeroes every output and raises a flag unless all copies agree
-  with the prover's; every party stops at the flag. The gate costs 5,724 AND gates of the 152,543 saved. The
-  attack is shown against the ungated stage and refused through each engine and a quorum
-  (`kschedule::tests`, `tests/kschedule.rs`). It applies to the SHA-256 suites with a 32-byte key
-  (`TLS_CHACHA20_POLY1305_SHA256`) and the shared key exchange; the other rows run stages that fix each label
-  inside the circuit.
+- The key schedule runs whole inside the computation, every label fixed by the circuit (the handshake and
+  application stages, Lean programs with evaluation theorems): the secrets the game proofs are about, and no
+  inner HMAC state opened. Garble-then-Prove §5 opens each secret HMAC key's inner state to every party for
+  TLS 1.2, which saves about 145,000 AND gates a session here; an earlier version of ours did that, needed a
+  gate against a notary that relabels an inner digest (it could otherwise derive the client write key), and
+  rested on a random-oracle argument for the SHA-256 compression function that is not proved. It was removed
+  on 2026-12-11.
 - The resumption engine is *Ticket to Hide* (Little, Roche, Varia, ePrint 2026/540): the verifier alone holds
   the key exchange and a resumption secret, the prover alone holds the transcript hash, and no key exchange
   happens inside the computation (263K AND gates in their measurements). Ours are the post-quantum groups, the
@@ -380,10 +369,13 @@ of percent between runs; bytes, rounds and gate counts do not. Numbers from diff
 
 Against the previous measurement (`b0a88b0`), every `TLS_CHACHA20_POLY1305_SHA256` row moved by the request-tag
 stage (two-party `MLKEM1024`: 129,437 more AND gates online, 4.4 MB more online, 12 more rounds); the AES-GCM rows'
-bytes, rounds and gates are identical. The `TLS_CHACHA20_POLY1305_SHA256` rows with a shared key exchange run the
-opened-inner-state key schedule (above), which at `b0a88b0` saved 146,819 AND gates online, 15.0 MB offline and 4.8
-MB online in two-party `MLKEM1024` against the stages that fix each label inside the circuit; every other row runs
-those stages.
+bytes, rounds and gates are identical. The `TLS_CHACHA20_POLY1305_SHA256` rows were measured with the key schedule
+that opened inner HMAC states, since removed (above); every session now runs the stages that fix each label inside
+the circuit. The authenticated two-party `MLKEM1024` row is re-measured with them (2026-12-11, `tests/two_party.rs`
+`mlkem1024_pure_post_quantum_session`, on an Apple M-series laptop, both parties in one process: the times are that
+machine's): 145,388 more AND gates online than the same test with the opened schedule on the same machine (713,199 to
+858,587), 4.7 MB more online (24.3 to 29.0), 8 fewer online rounds (68 to 60) and 15.0 MB more offline (83.4 to
+98.4). The other `TLS_CHACHA20_POLY1305_SHA256` rows are not re-measured: expect each to move by about as much.
 
 Not re-measured: the cross-machine quorum (below, still `40616fe`), and the request-mode figures quoted in "How the
 request is encrypted" (the key-update split, the joint 10 kB request), which are from before the
@@ -394,7 +386,7 @@ request-tag check.
 | engine | group | key exchange | offline | online | online rounds | AND gates online |
 |---|---|---|---|---|---|---|
 | authenticated | `MLKEM768` | shared | 2.74 s, 77.1 MB | 1.14 s, 23.2 MB | 66 | 684,050 |
-| authenticated | `MLKEM1024` | shared | 2.89 s, 83.4 MB | 1.19 s, 24.4 MB | 68 | 713,980 |
+| authenticated | `MLKEM1024` | shared | 2.32 s, 98.4 MB | 1.12 s, 29.0 MB | 60 | 858,587 |
 | authenticated | `X25519MLKEM768` | shared | 2.82 s, 83.2 MB | 1.14 s, 24.2 MB | 74 | 711,417 |
 | asymmetric | `MLKEM1024` | shared | 0.87 s, 5.9 MB | 0.89 s, 18.1 MB | 72 | |
 | asymmetric | `MLKEM1024`, notary over TCP | shared | 0.85 s, 3.0 MB | 0.79 s, 18.0 MB | 76 | |
@@ -452,8 +444,8 @@ Two parties, prover and notary in one process on bb2 (32 cores), release build a
 A 2-of-3 quorum across machines, live against www.google.com (`MLKEM1024`, `TLS_CHACHA20_POLY1305_SHA256`):
 the prover and seat 1 on persvati, seats 2 and 3 as two `pqtlsn notary-daemon` processes on bb2 across the
 public internet, committee {1, 2} (seat 3 only checked and signed: a configuration since removed, every seat now
-computes), the prover holding the server connection, tree `40616fe`, which ran the first, ungated version of the
-opened-inner-state key schedule (not measured again with the gated one). The receipt
+computes), the prover holding the server connection, tree `40616fe`, which ran the first, ungated version of a
+key schedule that opened inner HMAC states (since removed; not measured again). The receipt
 verified with three signatures against the threshold of two. Bytes are those of the prover's own links; peak RSS is the prover's process.
 
 | seats, threshold, committee | offline | online | online rounds | AND gates online | prover wall | peak RSS |
@@ -587,7 +579,7 @@ explorer's layouts and fixtures are what the code prints.
 
 Not run by CI, run by hand on our own machines before a commit lands (and so only as good as that):
 the end-to-end MPC sessions (`pqtlsn-mpc`'s `two_party`, `quorum`, `asymmetric`, `suites`, `security`,
-`malice`, `aes_gcm`, `kschedule`, `realistic` and `resumption`, 1 to 7 GB and
+`malice`, `aes_gcm`, `realistic` and `resumption`, 1 to 7 GB and
 minutes each, some with `--features fault-injection`) and `pqtlsn-transport`'s whole-session test; the
 browser tests (the explorer's page tests, `seat/prove.test.mjs`, the seat in a browser tab); the
 live-server tests; the cross-machine quorum; the devnet runs (`sol/DEVNET.md`); and the release builds

@@ -15,13 +15,15 @@
 //! feeds program only reads them. `e2e.rs` records a request the base program itself fulfilled.
 
 use litesvm::LiteSVM;
-use pqtlsn_crypto::{jorts::JortsKey, keccak::Keccak256};
+use pqtlsn_crypto::hex;
+use pqtlsn_crypto::keccak::Keccak256;
 use pqtlsn_feeds_read::ix::err;
 use pqtlsn_feeds_read::layout::{latest as la, signed as sg, source_key as sk, sponsorship as sp, tally as ta, topic as tp};
 use pqtlsn_feeds_read::{bounty, k};
 use pqtlsn_sol_client::feeds::{FeedsIx, Topic};
 use pqtlsn_sol_client::{dregg_mint, token, token_2022};
 use pqtlsn_sol_extract::{Query, Seg, TYPE_NUMBER, TYPE_STRING};
+use pqtlsn_sol_seat::jorts::JortsKey;
 use pqtlsn_sol_wire::account::{request as rq, seat as st};
 use pqtlsn_wire::digest;
 use solana_account::Account;
@@ -994,10 +996,6 @@ fn source_tree(index: u8) -> ([u8; 32], [[u8; 32]; k::DEPTH]) {
     (root, paths[usize::from(index)])
 }
 
-fn hex(b: &[u8]) -> Vec<u8> {
-    b.iter().flat_map(|x| format!("{x:02x}").into_bytes()).collect()
-}
-
 struct Source {
     key_topic: Address,
     latests: Vec<Address>,
@@ -1016,7 +1014,7 @@ impl World {
         for i in 0..n {
             let seat = self.seat();
             let (_, now) = self.now();
-            let mut r = self.req(seat, Address::new_unique(), now - 5, &hex(&root));
+            let mut r = self.req(seat, Address::new_unique(), now - 5, &hex(&root).into_bytes());
             r.kind = TYPE_STRING;
             r.template = kt.template_digest();
             r.queries = vec![kt.query];
@@ -1151,7 +1149,7 @@ fn feeds_post_signed_refuses_latests_that_do_not_vouch_alike_and_non_key_topics(
     // A topic whose template is not at /.well-known/pqtlsn-key.
     let price = w.create_topic(&price_topic());
     let seat = w.seat();
-    let mut r = w.req(seat, Address::new_unique(), now - 5, &hex(&s3.root));
+    let mut r = w.req(seat, Address::new_unique(), now - 5, &hex(&s3.root).into_bytes());
     r.kind = TYPE_STRING;
     w.record(price, &r, Address::new_unique(), &[]).unwrap();
     let not_key = Source { key_topic: price, latests: vec![w.f.latest(&price, &seat)], root: s3.root, path: s3.path, index: 0 };

@@ -4,13 +4,13 @@
 //        spl-token>] [--bin <dir with pqtlsn, pqtlsn-sol, pqtlsn_sol_program.so>] [--engine asymmetric]
 //        [--url https://api.kraken.com/0/public/Time --pointer /result/unixtime --group hybrid]
 //        [--other-seat] [--wallet test|phantom:<unpacked extension dir>] [--rpc-port 28899]
-//        [--check off|tags|tags+close] [--transport wss]
+//        [--check off|tags|tags+close] [--transport webtransport|wss]
 //   node seat/run-chain.mjs --list
 //
 // Which combination a run is comes from the table of combinations (explorer/combos.json, printed
 // from the wire crate's `combos`; sol/client/tests/matrix.rs runs the same table with the seat in
 // process): a self-proving, joint request under --check, the session under --engine, the seat a
-// browser tab over WebRTC Direct. A run starts only for a row the table has for a browser seat
+// browser tab over --transport (default webtransport). A run starts only for a row the table has for a browser seat
 // under that engine. --list prints the arguments of every such row, one run per line
 // (`--check <c> --engine <e>`): the browser
 // subset of the matrix is one run of this script per line. The rows the table serves on a
@@ -42,11 +42,11 @@
 // run passes only if it did (the seat names another key and owner) and nothing was committed.
 //
 // 1. A fresh validator (ports 28899/29900, so it runs beside another lane's on 18899) with the
-//    program and a DREGG mint (`pqtlsn-sol local-accounts`); the requester's key `keys/payer.json`.
+//    program and a DREGG mint (`--example local_accounts` of `pqtlsn-sol-client`); the requester's key `keys/payer.json`.
 // 2. The page (`site/`, served by bridge.mjs) with ?chain=1&signer=throwaway: the tab makes its
 //    keys, a throwaway Ed25519 key airdrops itself SOL and creates the tab's seat account.
 // 3. The requester creates a self-proving request naming that seat (`pqtlsn-sol create-request --self`).
-// 4. The native prover listens over WebRTC Direct (`pqtlsn notarize-2pc --notary-direct ... --sol-*`);
+// 4. The native prover listens over WebTransport (`pqtlsn notarize-2pc --notary-direct ... --sol-*`);
 //    the tab dials it, admits the request (it names the tab's seat), reads the chain from the
 //    validator itself, waits for the commitment, and sends its Release signed by the throwaway key.
 // 5. Anyone opens and settles; the buffer and request close; the tab closes its seat. The receipt
@@ -80,6 +80,7 @@ const bin = opt("--bin", null);
 const P = bin ? join(bin, "pqtlsn") : join(here, "..", "target", "release", "pqtlsn");
 const S = bin ? join(bin, "pqtlsn-sol") : join(here, "..", "sol", "target", "release", "pqtlsn-sol");
 const SO = bin ? join(bin, "pqtlsn_sol_program.so") : join(here, "..", "sol", "target", "deploy", "pqtlsn_sol_program.so");
+const LA = bin ? join(bin, "local_accounts") : join(here, "..", "sol", "target", "release", "examples", "local_accounts");
 const engine = opt("--engine", "asymmetric");
 const check = opt("--check", "off");
 const row = browserRows.filter(drives).find((p) => p.check === check);
@@ -87,8 +88,8 @@ if (!row) throw new Error(`--check ${check}: the table of combinations has no su
 if (!row.engines.includes(engine)) {
   throw new Error(`--engine ${engine}: the table of combinations serves ${rowName(row)} on a browser seat under ${row.engines.join(" or ")} only`);
 }
-const transport = opt("--transport", "webrtc-direct");
-if (!["webrtc-direct", "wss"].includes(transport)) throw new Error("--transport webrtc-direct|wss");
+const transport = opt("--transport", "webtransport");
+if (!["webtransport", "wss"].includes(transport)) throw new Error("--transport webtransport|wss");
 // Over wss the prover is `pqtlsn prove`, in the plain browser.
 const viaProve = transport === "wss";
 if (viaProve && (argv.includes("--other-seat") || (opt("--wallet", null) || "").startsWith("phantom:"))) {
@@ -157,7 +158,7 @@ try {
   sh("keygen-program", "solana-keygen", ["new", "--no-bip39-passphrase", "-so", "program.json"]);
   const PAYER = sh("pubkey", "solana-keygen", ["pubkey", "keys/payer.json"]).trim();
   const PROG = sh("pubkey", "solana-keygen", ["pubkey", "program.json"]).trim();
-  const flags = sh("local-accounts", S, ["local-accounts", "--out", "accounts", "--owner", PAYER]);
+  const flags = sh("local-accounts", LA, ["--out", "accounts", "--owner", PAYER]);
   const TOK = /(\S+)\s+\S*token\.json/.exec(flags)?.[1] || flags.split("\n").find((l) => l.includes("token.json")).trim().split(/\s+/)[1];
   const MINT = flags.split("\n").find((l) => l.includes("mint.json")).trim().split(/\s+/)[1];
   const validator = await bg("validator", "solana-test-validator", [
@@ -175,13 +176,13 @@ try {
   let page, phantom = null;
   if (phantomExt) {
     const { phantomContext } = await import("./wallet-ext.mjs");
-    phantom = await phantomContext(chromium, { ext: phantomExt, profile: join(dir, "phantom-profile"), args: ["--allow-loopback-in-peer-connection"], log, shots: join(dir, "logs") });
+    phantom = await phantomContext(chromium, { ext: phantomExt, profile: join(dir, "phantom-profile"), log, shots: join(dir, "logs") });
     browser = phantom.context;
     page = await browser.newPage();
     result.wallet = "phantom";
     result.wallet_approvals = phantom.approvals;
   } else {
-    const args = ["--allow-loopback-in-peer-connection"];
+    const args = [];
     if (transport === "wss") {
       // The prover's wss certificate: self-signed for 127.0.0.1, P-256, its key PKCS#8.
       sh("wss-cert", "openssl", ["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", "wss-key.pem", "-out", "wss-cert.pem",
@@ -198,7 +199,7 @@ try {
   await confirmSummaries(page);
   page.on("console", (m) => process.stderr.write(`[page] ${m.text()}\n`));
   page.on("pageerror", (e) => process.stderr.write(`[page error] ${e}\n`));
-  const pageUrl = `http://127.0.0.1:${HTTP}/sol/?chain=1${testWallet || phantomExt ? "" : "&signer=throwaway"}&report=1&rpc=127.0.0.1:${RPC_PORT}&engine=${engine}&server=${host}${transport === "wss" ? `&wss=${WSS}&transport=wss` : ""}`;
+  const pageUrl = `http://127.0.0.1:${HTTP}/sol/?chain=1${testWallet || phantomExt ? "" : "&signer=throwaway"}&report=1&rpc=127.0.0.1:${RPC_PORT}&engine=${engine}&server=${host}${transport === "wss" ? `&wss=${WSS}` : ""}&transport=${transport}`;
   await page.goto(pageUrl);
   await page.waitForFunction(() => window.seatChain && window.seatChain.ready, null, { timeout: 120000 });
   // On a local cluster the page takes no endpoint or program id from the address: typed here, and

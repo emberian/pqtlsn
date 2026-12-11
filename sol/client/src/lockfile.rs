@@ -2,6 +2,7 @@
 //! reading a `Cargo.lock`, the instruction builders, the addresses.
 
 use pqtlsn_crypto::keccak::Keccak256;
+use pqtlsn_crypto::parse_hex_array;
 use pqtlsn_lockfile_attestation as la;
 use pqtlsn_registry_sentry::layout::seat_reading as SR;
 use solana_address::Address;
@@ -29,14 +30,6 @@ pub struct Lock {
     pub paths: Vec<String>,
     /// SHA-256 of the file's bytes.
     pub sha256: [u8; 32],
-}
-
-fn unhex32(s: &str) -> Option<[u8; 32]> {
-    if s.len() != 64 {
-        return None;
-    }
-    let v: Option<Vec<u8>> = (0..64).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok()).collect();
-    v?.try_into().ok()
 }
 
 /// A `key = "value"` line's value.
@@ -71,7 +64,8 @@ pub fn parse(text: &str) -> Result<Lock, String> {
         match source {
             None => lock.paths.push(name),
             Some(s) if CRATES_IO_SOURCES.contains(&s.as_str()) => {
-                let sum = checksum.as_deref().and_then(unhex32).ok_or(format!("{name} {version}: no crates.io checksum (Cargo.lock v1?)"))?;
+                let sum =
+                    checksum.as_deref().and_then(parse_hex_array::<32>).ok_or(format!("{name} {version}: no crates.io checksum (Cargo.lock v1?)"))?;
                 if !pqtlsn_registry_sentry::valid_crate(name.as_bytes()) || !pqtlsn_registry_sentry::valid_version(version.as_bytes()) {
                     return Err(format!("{name} {version}: not a name and version the sentry reads"));
                 }

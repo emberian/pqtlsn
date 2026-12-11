@@ -16,11 +16,11 @@
 //!
 //! **What the page chooses, and what it cannot.** Fixed at start, out of the page's reach: the
 //! keypair (which pays), the RPC endpoints, the program, the seat-fee cap (`--max-seat-fee`), how
-//! many requests this bridge will create in its life (`--max-requests`), the WebRTC bind address,
+//! many requests this bridge will create in its life (`--max-requests`), the WebTransport bind address,
 //! and the working directory. The page chooses, per job: the URL (an `https://` host that resolves
 //! only to public addresses), the headers it sends (the bridge adds no credential of its own), the
 //! seat account and how to reach it (a TCP address that resolves only to public addresses, or
-//! WebRTC Direct), the JSON pointer and type,
+//! a browser tab dialing this prover over WebTransport), the JSON pointer and type,
 //! the seat fee up to the cap, the deadline, and whether the request stays open once answered
 //! (`no_settle`: a consumer such as the escrow page must read the answer before it is closed). One
 //! job runs at a time, as a child `pqtlsn prove`; `POST /v1/jobs/<n>/finish` then settles and closes
@@ -88,7 +88,7 @@ pub(crate) struct BridgeArgs {
     /// How many requests this bridge creates before it refuses more.
     #[arg(long, default_value_t = 10)]
     max_requests: usize,
-    /// Where a seat in a browser tab reaches this prover over WebRTC Direct (`ip:port` to bind);
+    /// Where a seat in a browser tab reaches this prover over WebTransport (UDP `ip:port` to bind);
     /// without it, jobs may only name a seat daemon by TCP.
     #[arg(long)]
     direct_bind: Option<SocketAddr>,
@@ -239,7 +239,7 @@ impl Bridge {
     /// nothing else of the page's. The page chooses no policy and no engine: every job asks
     /// `prove`'s default (`prove::DEFAULT_POLICY`: self-proving, joint,
     /// unchecked) under its default engine, a combination the table has over either seat the
-    /// page can name (a daemon by TCP, a browser tab by WebRTC Direct). What the page can make
+    /// page can name (a daemon by TCP, a browser tab by WebTransport). What the page can make
     /// this machine spend, reach or publish is the module's text above.
     ///
     /// *It assumes of the page:* that it holds the token, and nothing more: what a job may
@@ -527,7 +527,7 @@ fn keypair_pubkey(path: &std::path::Path) -> Result<String, String> {
     if bytes.len() != 64 {
         return Err(format!("{}: a keypair is 64 bytes", path.display()));
     }
-    Ok(pqtlsn_mpc::chain::base58(&bytes[32..]))
+    Ok(pqtlsn_sol_seat::chain::base58(&bytes[32..]))
 }
 
 pub(crate) fn bridge(a: &BridgeArgs) -> Result<(), String> {

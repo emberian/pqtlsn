@@ -1,5 +1,5 @@
-//! What the WebRTC driver sends and receives datagrams through: a UDP socket, or a simulated
-//! network (`crate::sim`) for the NAT traversal tests.
+//! What the WebTransport driver (`crate::wt`) sends and receives datagrams through: a UDP socket,
+//! or anything a test or benchmark puts in front of one (`examples/transport_bench.rs`).
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
@@ -21,7 +21,7 @@ pub trait Datagrams: Send + 'static {
     fn waker(&self) -> Wake;
 }
 
-/// Socket buffers for a full SCTP window in each direction (the OS may cap them lower; that only
+/// Socket buffers for a full QUIC window in each direction (the OS may cap them lower; that only
 /// costs throughput).
 pub const SOCKET_BUFFER: usize = 8 << 20;
 
@@ -76,7 +76,7 @@ impl Datagrams for Udp {
 
     fn recv(&mut self, buf: &mut [u8], timeout: Duration) -> io::Result<Option<(usize, SocketAddr)>> {
         // Wait in poll(2), whose timeout is a high-resolution timer. SO_RCVTIMEO is counted in
-        // scheduler ticks on Linux (4 ms at HZ=250): a 1 ms wait for SCTP's next paced packet
+        // scheduler ticks on Linux (4 ms at HZ=250): a 1 ms wait for QUIC's next paced packet
         // became 4 to 8 ms, and paced sending ran at a few hundred packets a second.
         #[cfg(unix)]
         {

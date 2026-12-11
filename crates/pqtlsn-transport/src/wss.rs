@@ -1,5 +1,5 @@
-//! Tier 1b: WebSocket over TLS on the prover's bare IP address, for browsers whose network blocks
-//! UDP (where WebRTC Direct cannot run). Same host, same admission, same [`Link`].
+//! WebSocket over TLS on the prover's bare IP address, for browsers whose network blocks UDP
+//! (where WebTransport, `crate::wt`, cannot run). Same host, same admission, same [`Link`].
 //!
 //! A page served over https may open only `wss://` (mixed-content rules), and a browser accepts a
 //! `wss://203.0.113.7/` certificate only from the WebPKI: Let's Encrypt has issued IP-address
@@ -33,8 +33,8 @@
 //! must name the path `/pqtlsn/<ticket, hex>`, the ticket of the prover's registration
 //! (`crate::registration`): a stranger who finds the port gets a TLS handshake and a 404, never a
 //! link the prover would take (review V4, 2026-12-11; before, the first WebSocket anyone opened
-//! was the prover's seat link for that attempt). The ticket travels inside TLS here, so unlike
-//! WebRTC Direct's (in the clear in STUN) an observer of the path does not learn it. With an
+//! was the prover's seat link for that attempt). The ticket travels inside TLS, so an observer of
+//! the path does not learn it. With an
 //! [`Origins::Only`] list, a request without `Origin` is refused too: the list exists to keep
 //! pages other than the seat's from dialing, and a client that sends no `Origin` is not the
 //! seat's page.
@@ -45,7 +45,7 @@
 //! Messages are binary, at most [`MESSAGE`] bytes each way (the listener refuses larger ones, so
 //! a peer cannot make it buffer more), and carry the link's bytes with no meaning to their
 //! boundaries. Pings are answered by tungstenite. Each connection has one I/O thread that owns
-//! the socket; the protocol talks to it through the same [`Pipe`] the WebRTC links use.
+//! the socket; the protocol talks to it through the same [`Pipe`] the WebTransport links use.
 
 use crate::admission::{Admission, Permit};
 use crate::pipe::{Pipe, PipeLink};
@@ -288,7 +288,7 @@ fn handshake(sock: TcpStream, peer: SocketAddr, tls: &Arc<ServerConfig>, origins
     let Ok((wake_rx, wake)) = waker() else { return };
     let pipe = Pipe::new(wake);
     let link = PipeLink::new(pipe.clone(), Some(permit.clone()));
-    if tx.try_send(Accepted { link: Box::new(link), permit: permit.clone(), peer, remote_certhash: None }).is_ok() {
+    if tx.try_send(Accepted { link: Box::new(link), permit: permit.clone(), peer }).is_ok() {
         io_loop(ws, pipe, permit, wake_rx);
     }
 }

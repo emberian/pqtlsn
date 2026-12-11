@@ -163,7 +163,7 @@ impl Drop for Sealed {
 }
 
 /// A reliable, ordered byte stream to one peer that some host carries for this process: a
-/// browser tab's WebSocket or WebRTC data channel, or a test's pipe. It carries exactly the bytes a
+/// browser tab's WebTransport stream or WebSocket, or a test's pipe. It carries exactly the bytes a
 /// TCP link would (a remote hello's blocks, then frames), however the transport chunks them.
 pub trait Link: Send {
     /// Send all of `bytes`.

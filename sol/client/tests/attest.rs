@@ -29,8 +29,9 @@
 use litesvm::LiteSVM;
 use pqtlsn_attest::host::{CollateralV3, HostSha};
 use pqtlsn_attest::{binding, test_pki};
-use pqtlsn_crypto::{jorts::JortsKey, keccak::Keccak256};
+use pqtlsn_crypto::keccak::Keccak256;
 use pqtlsn_sol_client::{attest, canned, program_data, token, token_2022, v1_transaction, writes, Ix, WRITE_BYTES_V1};
+use pqtlsn_sol_seat::jorts::JortsKey;
 use pqtlsn_sol_wire::account::{request as rq, seat as st};
 use pqtlsn_sol_wire::attest::{self as wa, attestation as at};
 use solana_address::Address;

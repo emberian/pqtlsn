@@ -60,7 +60,7 @@
 //! hash; the optimization enlarges the prover's input domain.
 //!
 //! Here the proof additionally covers, for each joint Expand, `d = f(Sa, HkdfLabel(label, h) || 1 ||
-//! pad)` for the slot's fixed `label` and one committed `h` per stage ([`Gtp::attest`]: the gates are
+//! pad)` for the slot's fixed `label` and one committed `h` per stage ([`crate::gtp::Gtp::attest`]: the gates are
 //! proved, not garbled). The garbled circuit is unchanged (one compression per Expand); the proof
 //! grows by one compression per Expand, at one authenticated bit and one bit of traffic per AND gate.
 //!
@@ -160,8 +160,6 @@
 use crate::circuit::{const_bytes, Builder};
 use crate::error::{MpcError, Result};
 use crate::garble::{Handle, Output, Stage};
-#[allow(unused_imports)]
-use crate::gtp::Gtp;
 use crate::party::Party;
 use crate::quorum::server_key_digest;
 use crate::session::{stage_id, Config};
@@ -263,7 +261,7 @@ pub fn application_stage(cfg: &Config) -> Stage {
     }
 }
 
-/// The relation the proof adds to each joint Expand ([`Gtp::attest`]; proved, never garbled): the
+/// The relation the proof adds to each joint Expand ([`crate::gtp::Gtp::attest`]; proved, never garbled): the
 /// carried inner digests `d_0 || d_1` equal `inner_digest(Sa, labels[i], h)` for the prover's one
 /// committed transcript hash `h`. Outputs the 512 difference bits, each asserted zero. `sa` is the
 /// value the notary computed and sent, a constant of both parties' circuits.
@@ -1112,7 +1110,7 @@ mod tests {
 
     struct Two {
         party: Party,
-        gtp: Gtp,
+        gtp: crate::gtp::Gtp,
     }
 
     impl AsParty for Two {
@@ -1127,7 +1125,7 @@ mod tests {
             .into_iter()
             .map(|mut party| {
                 party.pre.delta |= u128::from(party.me() == PROVER);
-                Two { party, gtp: Gtp::new() }
+                Two { party, gtp: crate::gtp::Gtp::new() }
             })
             .collect();
         all_ok(run_all(&mut ps, |p| p.party.setup_ot())).unwrap();

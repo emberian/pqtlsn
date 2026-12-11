@@ -22,10 +22,10 @@
 //!   The link context is signed for any 32 to 64 byte transcript hash, so a compromised process can
 //!   also authenticate links as this seat while it is compromised.
 //!
-//! * A seat that signs for a Solana program ([`crate::chain`]) also keeps its Jorts Everyday80
-//!   key here ([`Signer::with_jorts`]): it signs the same statements, under the same policy, with
-//!   a one-time leaf journaled (and synced) before the signature leaves
-//!   ([`crate::identity::JortsSeat`]), so a crash never reuses a leaf.
+//! * An application that needs the seat to sign something of its own (a release under a key a
+//!   program pins) keeps that key here too ([`Signer::with_extension`]): requests whose opcode is
+//!   [`FIRST_EXTENSION_OP`] or above are the extension's, and it can hold the statement they name
+//!   to this signer's policy ([`Signer::admit_statement`]).
 //!
 //! Access to the socket: it is created `0600` inside a directory that must belong to the signer's
 //! user and must not be group- or world-writable. On Linux the signer also reads the connecting
@@ -38,6 +38,7 @@ use crate::quorum::{SignedMessage, STATEMENT_CONTEXT};
 use pqtlsn_crypto::keccak::sha3_256;
 use pqtlsn_crypto::mldsa;
 use pqtlsn_crypto::rng::Prg;
+use pqtlsn_crypto::{hex, parse_hex_array};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -66,23 +67,25 @@ impl Default for SignerPolicy {
     }
 }
 
-/// The signing key with its policy and journal, and the seat's Jorts key, with the chain it reads,
-/// if it has one.
+/// The signing key with its policy and journal, and the application's extension, if it has one.
 pub struct Signer {
     key: mldsa::SigningKey,
     policy: SignerPolicy,
     state: Mutex<SignerState>,
-    jorts: Option<(crate::identity::JortsSeat, std::sync::Arc<dyn crate::chain::ChainView>)>,
-    /// How long a release request waits for this signer's own view to show the commitment it
-    /// names ([`COMMIT_WAIT`]).
-    commit_wait: Duration,
+    extension: Option<Arc<dyn SignerExtension>>,
 }
 
-/// How long the signer waits for its own chain view to show what a release names: a serving seat
-/// that reads at `confirmed` asks before a `finalized` view shows it (finality is about 32 slots,
-/// some 13 s) (review K11). Below [`SIGNER_REPLY`], the serving process's wait for the answer.
-pub const COMMIT_WAIT: Duration = Duration::from_secs(40);
-/// How long the serving process waits for the signer's answer.
+/// What an application adds to the signer process: the requests whose opcode is
+/// [`FIRST_EXTENSION_OP`] or above ([`RemoteSigner::extension`] sends them).
+pub trait SignerExtension: Send + Sync {
+    /// The answer to request `op` with body `body`, or the refusal. `signer` is the signer that
+    /// holds this extension: [`Signer::admit_statement`] holds a statement the request names to
+    /// the signer's policy and to its one statement per session.
+    fn handle(&self, signer: &Signer, op: u8, body: &[u8]) -> Result<Vec<u8>>;
+}
+
+/// How long the serving process waits for the signer's answer (an extension that waits for
+/// something answers within it).
 pub const SIGNER_REPLY: Duration = Duration::from_secs(60);
 
 struct SignerState {
@@ -94,21 +97,6 @@ struct SignerState {
 
 fn unix_now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
-}
-
-fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
-}
-
-fn unhex32(s: &str) -> Option<[u8; 32]> {
-    if s.len() != 64 {
-        return None;
-    }
-    let mut out = [0u8; 32];
-    for (i, o) in out.iter_mut().enumerate() {
-        *o = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).ok()?;
-    }
-    Some(out)
 }
 
 impl Signer {
@@ -146,27 +134,18 @@ impl Signer {
                 for line in lines {
                     let f: Vec<&str> = line.split(' ').collect();
                     let [_, "statement", sid, digest] = f[..] else { return Err(bad()) };
-                    signed.insert(unhex32(sid).ok_or_else(bad)?, unhex32(digest).ok_or_else(bad)?);
+                    signed.insert(parse_hex_array::<32>(sid).ok_or_else(bad)?, parse_hex_array::<32>(digest).ok_or_else(bad)?);
                 }
                 Some(f)
             }
         };
-        Ok(Self { key, policy, state: Mutex::new(SignerState { signed, recent: Vec::new(), journal: file }), jorts: None, commit_wait: COMMIT_WAIT })
+        Ok(Self { key, policy, state: Mutex::new(SignerState { signed, recent: Vec::new(), journal: file }), extension: None })
     }
 
-    /// This signer with the seat's Jorts key, which signs releases for statements the policy
-    /// admits, and the chain it reads their commitments from itself (sol-review F8f: the order of
-    /// release rests on this process, not only on the serving one).
+    /// This signer answering the requests at [`FIRST_EXTENSION_OP`] and above with `extension`.
     #[must_use]
-    pub fn with_jorts(mut self, jorts: crate::identity::JortsSeat, chain: std::sync::Arc<dyn crate::chain::ChainView>) -> Self {
-        self.jorts = Some((jorts, chain));
-        self
-    }
-
-    /// This signer waiting at most `wait` for its view to show a release's commitment.
-    #[must_use]
-    pub fn with_commit_wait(mut self, wait: Duration) -> Self {
-        self.commit_wait = wait;
+    pub fn with_extension(mut self, extension: Arc<dyn SignerExtension>) -> Self {
+        self.extension = Some(extension);
         self
     }
 
@@ -190,39 +169,15 @@ impl Signer {
         Ok(self.key.sign(crate::identity::to_sign(message, ctx)?, ctx, &mut Prg::from_os()))
     }
 
-    /// A Jorts signature on `req` = a [`SeatRelease`](pqtlsn_sol_wire::release::SeatRelease)'s
-    /// bytes followed by the statement message it releases for, if the policy admits the statement
-    /// as for [`Signer::decide`], the release names that statement's digest, request account and
-    /// this signer's program, and it reads, itself, that the request account holds
-    /// exactly that statement and response commitment before its deadline.
-    pub fn decide_jorts(&self, req: &[u8]) -> Result<Vec<u8>> {
-        use pqtlsn_sol_wire::release::{SeatRelease, RELEASE_BYTES};
-        let (jorts, chain) = self.jorts.as_ref().ok_or(MpcError::Refused("this signer holds no Jorts key"))?;
-        let rel = req.get(..RELEASE_BYTES).and_then(SeatRelease::from_bytes).ok_or(MpcError::Malformed("release"))?;
-        let message = &req[RELEASE_BYTES..];
-        // The statement's time was checked against the chain's clock when the commitment landed
-        // (the program's `STATEMENT_SKEW`); a release comes after finality and, under the
-        // two-party engine, a proof, so the signer's clock now is not the test (sol-review-3 M2).
+    /// The policy on a statement message an extension acts on, as for a statement signature
+    /// ([`Signer::decide`]) but without this signer's clock (what the extension signs comes later
+    /// than the statement, and it judges the time itself): it parses, names a server the policy
+    /// lists, and is the first statement for its session (journaled) or that one. So an extension
+    /// that admits its statement here acts for at most one statement per session, the one this
+    /// signer signs.
+    pub fn admit_statement(&self, message: &[u8]) -> Result<SignedMessage> {
         self.admit(message, false)?;
-        let m = SignedMessage::parse(message).map_err(|_| MpcError::Refused("not a statement"))?;
-        if crate::quorum::statement_digest(message) != Some(rel.statement_digest)
-            || m.statement.context != rel.request
-            || chain.cluster().program_id != rel.program_id
-        {
-            return Err(MpcError::Refused("the release names another statement, request or program"));
-        }
-        // What this signer's own view shows, once it shows the commitment (review K11).
-        let reg = crate::chain::wait_committed(&**chain, &rel.request, &rel.statement_digest, Duration::from_millis(500), self.commit_wait)?;
-        if !crate::chain::takes_releases(&reg)
-            || reg.statement_digest != rel.statement_digest
-            || reg.resp_commit != rel.resp_commit
-            || reg.n_records != rel.n_records
-            || reg.commit_slot >= reg.deadline_slot
-            || chain.slot()? >= pqtlsn_sol_wire::account::request::release_end(reg.deadline_slot, reg.commit_slot)
-        {
-            return Err(MpcError::Refused("the request account does not hold this commitment inside its release window"));
-        }
-        jorts.release(&rel)
+        SignedMessage::parse(message).map_err(|_| MpcError::Refused("not a statement"))
     }
 
     /// The policy on a statement message: it parses, names a server the policy lists, carries a
@@ -270,8 +225,9 @@ impl Signer {
 pub const MAX_FRAME: usize = 1 << 20;
 const OP_PUBLIC_KEY: u8 = 1;
 const OP_SIGN: u8 = 2;
-const OP_JORTS_PUBLIC_KEY: u8 = 3;
-const OP_SIGN_JORTS: u8 = 4;
+/// The first opcode an extension answers ([`Signer::with_extension`]); every one below is the
+/// signer's own.
+pub const FIRST_EXTENSION_OP: u8 = 16;
 
 fn write_frame(s: &mut UnixStream, body: &[u8]) -> std::io::Result<()> {
     s.write_all(&(body.len() as u32).to_le_bytes())?;
@@ -376,10 +332,10 @@ fn handle(signer: &Signer, req: &[u8]) -> Vec<u8> {
             let (ctx, msg) = req[2..].split_at(usize::from(req[1]));
             signer.decide(msg, ctx)
         }
-        Some(&OP_JORTS_PUBLIC_KEY) if req.len() == 1 => {
-            signer.jorts.as_ref().map(|(j, _)| j.public_key().to_vec()).ok_or(MpcError::Refused("this signer holds no Jorts key"))
-        }
-        Some(&OP_SIGN_JORTS) => signer.decide_jorts(&req[1..]),
+        Some(&op) if op >= FIRST_EXTENSION_OP => match &signer.extension {
+            Some(ext) => ext.handle(signer, op, &req[1..]),
+            None => Err(MpcError::Refused("this signer holds no extension")),
+        },
         _ => Err(MpcError::Malformed("signer request")),
     };
     match r {
@@ -392,7 +348,6 @@ fn handle(signer: &Signer, req: &[u8]) -> Vec<u8> {
 pub struct RemoteSigner {
     path: PathBuf,
     public_key: Vec<u8>,
-    jorts_key: Option<[u8; pqtlsn_sol_wire::jorts::PK_LEN]>,
     signer_uid: u32,
 }
 
@@ -400,17 +355,21 @@ impl RemoteSigner {
     /// Connect to the signer at `path`, which must run as `signer_uid` (checked where the kernel
     /// reports it), and learn its public key.
     pub fn connect(path: &Path, signer_uid: u32) -> Result<Self> {
-        let mut r = Self { path: path.to_path_buf(), public_key: Vec::new(), jorts_key: None, signer_uid };
+        let mut r = Self { path: path.to_path_buf(), public_key: Vec::new(), signer_uid };
         r.public_key = r.request(&[OP_PUBLIC_KEY])?;
         if r.public_key.len() != mldsa::SigningKey::from_seed(&[0; 32]).public_key().len() {
             return Err(MpcError::Malformed("signer public key"));
         }
-        r.jorts_key = match r.request(&[OP_JORTS_PUBLIC_KEY]) {
-            Ok(pk) => Some(pk.try_into().map_err(|_| MpcError::Malformed("signer Jorts public key"))?),
-            Err(MpcError::Refused(_)) => None,
-            Err(e) => return Err(e),
-        };
         Ok(r)
+    }
+
+    /// Request `op` (at least [`FIRST_EXTENSION_OP`]) of the signer's extension with `body`: its
+    /// answer, or `Refused` (the signer refused, or holds no extension).
+    pub fn extension(&self, op: u8, body: &[u8]) -> Result<Vec<u8>> {
+        if op < FIRST_EXTENSION_OP {
+            return Err(MpcError::Protocol("an extension opcode is 16 or above"));
+        }
+        self.request(&[&[op][..], body].concat())
     }
 
     fn request(&self, req: &[u8]) -> Result<Vec<u8>> {
@@ -444,30 +403,12 @@ impl Identity for RemoteSigner {
         }
         Ok(sig)
     }
-
-    fn jorts_public_key(&self) -> Option<[u8; pqtlsn_sol_wire::jorts::PK_LEN]> {
-        self.jorts_key
-    }
-
-    fn release_jorts(&self, message: &[u8], rel: &pqtlsn_sol_wire::release::SeatRelease) -> Result<Vec<u8>> {
-        let pk = self.jorts_key.ok_or(MpcError::Refused("the signer holds no Jorts key"))?;
-        let sig = self.request(&[&[OP_SIGN_JORTS][..], &rel.to_bytes(), message].concat())?;
-        let digest = rel.digest(&pqtlsn_crypto::keccak::Keccak256);
-        let ok = <&[u8; pqtlsn_sol_wire::jorts::SIG_LEN]>::try_from(sig.as_slice())
-            .is_ok_and(|s| pqtlsn_sol_wire::jorts::verify(&pqtlsn_crypto::keccak::Keccak256, &pk, &digest, s).is_some());
-        if !ok {
-            return Err(MpcError::Malformed("Jorts signature from the signer"));
-        }
-        Ok(sig)
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// A signer's wait for its view in tests that expect a refusal.
-    const SHORT: Duration = Duration::from_millis(200);
     use crate::quorum::{signed_message, Statement};
     use crate::session::Engine;
     use pqtlsn_crypto::tls13::{CipherSuite, NamedGroup};
@@ -583,127 +524,40 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
-    /// The seat's Jorts key in the signer: its public key and signatures reach the serving
-    /// process over the socket and verify; a statement the policy refuses spends no leaf; a second
-    /// statement for the same request account is refused (A5); a restarted signer continues after
-    /// the journaled leaves (A14).
+    /// An extension answers the opcodes from [`FIRST_EXTENSION_OP`] up, over the socket, and can
+    /// hold a statement to the signer's policy: a statement for a server outside it, or a second
+    /// statement for a session the signer signed, is refused there too. Below 16 nothing reaches
+    /// it, and a signer without one refuses every such request.
     #[test]
-    fn the_signer_holds_the_jorts_key_under_the_same_policy() {
-        use crate::identity::JortsSeat;
-        use pqtlsn_crypto::jorts::JortsKey;
-        use pqtlsn_sol_wire::release::SeatRelease;
-        let d = dir("jorts");
+    fn an_extension_answers_its_opcodes_under_the_signers_policy() {
+        struct Echo;
+        impl SignerExtension for Echo {
+            fn handle(&self, signer: &Signer, op: u8, body: &[u8]) -> Result<Vec<u8>> {
+                if op == 17 {
+                    signer.admit_statement(body)?;
+                }
+                Ok([&[op][..], body].concat())
+            }
+        }
+        let d = dir("ext");
         let sock = d.join("signer.sock");
-        let jj = d.join("jorts-journal");
         let policy = SignerPolicy { servers: Some(vec!["a.test".into()]), ..SignerPolicy::default() };
-        // The chain the signer reads itself: request account [0; 32] (every test statement's
-        // context), committed for the first statement only.
-        let mut c = crate::chain::FakeChain::default();
-        c.cluster.program_id = [0x50; 32];
-        let chain = Arc::new(c);
-        *chain.slot.lock().unwrap() = 10;
-        chain.register([0; 32], [2; 32], 1_000, [0; 32]);
-        let seat = || JortsSeat::new(JortsKey::generate([8; 32], [9; pqtlsn_sol_wire::jorts::N]), Some(&jj)).unwrap();
-        let signer = Arc::new(
-            Signer::new(mldsa::SigningKey::from_seed(&[3; 32]), policy.clone(), None)
-                .unwrap()
-                .with_jorts(seat(), chain.clone())
-                .with_commit_wait(SHORT),
-        );
+        let signer = Arc::new(Signer::new(mldsa::SigningKey::from_seed(&[3; 32]), policy, None).unwrap().with_extension(Arc::new(Echo)));
         let listener = bind_socket(&sock).unwrap();
         let me = my_uid();
         let s2 = signer.clone();
         std::thread::spawn(move || serve_signer(&listener, &s2, &[me], 8));
         let remote = RemoteSigner::connect(&sock, me).unwrap();
-        let pk = remote.jorts_public_key().expect("the signer holds a Jorts key");
+        assert_eq!(remote.extension(16, b"xyz").unwrap(), b"\x10xyz");
+        assert!(remote.extension(OP_SIGN, b"xyz").is_err(), "the signer's own opcodes are not an extension's");
         let now = unix_now();
         let m1 = message(1, &statement("a.test", now, 6));
-        let d1 = crate::quorum::statement_digest(&m1).unwrap();
-        let rel =
-            SeatRelease { program_id: [0x50; 32], request: [0; 32], statement_digest: d1, resp_commit: [0x77; 32], n_records: 3, masked: [0x33; 32] };
-        let left = signer.jorts.as_ref().unwrap().0.remaining();
-        assert!(remote.release_jorts(&m1, &rel).is_err(), "nothing committed on-chain yet (sol-review F8f)");
-        assert!(chain.post_commitment(&[0; 32], &[2; 32], &d1, &[0x77; 32], 3, &[0; 32]));
-        assert!(remote.release_jorts(&m1, &SeatRelease { resp_commit: [0x78; 32], ..rel }).is_err(), "another response commitment than the chain's");
-        assert!(remote.release_jorts(&m1, &SeatRelease { n_records: 4, ..rel }).is_err(), "another record count");
-        assert!(remote.release_jorts(&m1, &SeatRelease { program_id: [0x51; 32], ..rel }).is_err(), "another program");
-        assert!(remote.release_jorts(&message(2, &statement("b.test", now, 6)), &rel).is_err(), "server outside the policy");
-        assert!(remote.release_jorts(&message(3, &statement("a.test", now - 3600, 6)), &rel).is_err(), "stale");
-        assert!(remote.release_jorts(b"not a statement", &rel).is_err());
-        assert_eq!(signer.jorts.as_ref().unwrap().0.remaining(), left, "a refused release spends no leaf");
-        let sig = remote.release_jorts(&m1, &rel).unwrap();
-        let digest = rel.digest(&pqtlsn_crypto::keccak::Keccak256);
-        assert_eq!(pqtlsn_sol_wire::jorts::verify(&pqtlsn_crypto::keccak::Keccak256, &pk, &digest, sig.as_slice().try_into().unwrap()), Some(0));
-        // The same release again (a retry): the journaled signature; another share: refused.
-        assert_eq!(remote.release_jorts(&m1, &rel).unwrap(), sig);
-        assert!(remote.release_jorts(&m1, &SeatRelease { masked: [0x34; 32], ..rel }).is_err(), "a second release for one request account");
-        // A signer without a Jorts key: the serving process sees none and signs none.
+        assert!(remote.extension(17, &m1).is_ok());
+        assert!(remote.extension(17, &message(2, &statement("b.test", now, 6))).is_err(), "a server outside the policy");
+        assert!(remote.extension(17, &message(1, &statement("a.test", now, 7))).is_err(), "a second statement for the session");
+        assert!(remote.sign(&message(1, &statement("a.test", now, 7)), STATEMENT_CONTEXT).is_err(), "nor signed by the key");
         let plain = Signer::new(mldsa::SigningKey::from_seed(&[3; 32]), SignerPolicy::default(), None).unwrap();
-        assert!(plain.decide_jorts(&[&rel.to_bytes()[..], &m1].concat()).is_err());
-        let _ = std::fs::remove_dir_all(&d);
-    }
-
-    /// Review K11 (Kimi, product path): a serving seat that reads at `confirmed` asks for a release
-    /// its signer's own (finalized) view does not show yet; the signer waits for its view to catch
-    /// up, within its wait, and signs then, still only what its own view shows.
-    #[test]
-    fn the_signer_waits_for_its_own_view_to_show_the_commitment() {
-        use pqtlsn_crypto::jorts::JortsKey;
-        use pqtlsn_sol_wire::release::SeatRelease;
-        let mut c = crate::chain::FakeChain::default();
-        c.cluster.program_id = [0x50; 32];
-        let chain = Arc::new(c);
-        *chain.slot.lock().unwrap() = 10;
-        chain.register([0; 32], [2; 32], 1_000, [0; 32]);
-        let policy = SignerPolicy { servers: Some(vec!["a.test".into()]), ..SignerPolicy::default() };
-        let seat = crate::identity::JortsSeat::new(JortsKey::generate([8; 32], [9; pqtlsn_sol_wire::jorts::N]), None).unwrap();
-        let signer = Signer::new(mldsa::SigningKey::from_seed(&[3; 32]), policy, None).unwrap().with_jorts(seat, chain.clone());
-        let m1 = message(1, &statement("a.test", unix_now(), 6));
-        let d1 = crate::quorum::statement_digest(&m1).unwrap();
-        let rel =
-            SeatRelease { program_id: [0x50; 32], request: [0; 32], statement_digest: d1, resp_commit: [0x77; 32], n_records: 3, masked: [0x33; 32] };
-        let c2 = chain.clone();
-        let late = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(300));
-            assert!(c2.post_commitment(&[0; 32], &[2; 32], &d1, &[0x77; 32], 3, &[0; 32]));
-        });
-        let sig = signer.decide_jorts(&[&rel.to_bytes()[..], &m1].concat());
-        late.join().unwrap();
-        assert!(sig.is_ok(), "{sig:?}");
-    }
-
-    /// sol-review-3 M2: a commitment that landed inside the program's skew and finalized after
-    /// the signer's own skew has passed still gets the release (the chain checked the time when it
-    /// landed); the same statement is still refused for an ML-DSA signature, which the clock
-    /// governs. Past the release window after the commitment it is refused.
-    #[test]
-    fn a_release_is_checked_against_the_commitment_not_the_signers_clock() {
-        use crate::identity::JortsSeat;
-        use pqtlsn_crypto::jorts::JortsKey;
-        use pqtlsn_sol_wire::release::SeatRelease;
-        let d = dir("jorts-late");
-        let mut c = crate::chain::FakeChain::default();
-        c.cluster.program_id = [0x50; 32];
-        let chain = Arc::new(c);
-        *chain.slot.lock().unwrap() = 10;
-        chain.register([0; 32], [2; 32], 1_000, [0; 32]);
-        let seat = JortsSeat::new(JortsKey::generate([8; 32], [9; pqtlsn_sol_wire::jorts::N]), Some(&d.join("j"))).unwrap();
-        let signer = Signer::new(mldsa::SigningKey::from_seed(&[3; 32]), SignerPolicy::default(), None)
-            .unwrap()
-            .with_jorts(seat, chain.clone())
-            .with_commit_wait(SHORT);
-        let late = message(1, &statement("a.test", unix_now() - 310, 6));
-        let dl = crate::quorum::statement_digest(&late).unwrap();
-        let rel =
-            SeatRelease { program_id: [0x50; 32], request: [0; 32], statement_digest: dl, resp_commit: [0x77; 32], n_records: 3, masked: [0x33; 32] };
-        assert!(chain.post_commitment(&[0; 32], &[2; 32], &dl, &[0x77; 32], 3, &[0; 32]));
-        assert!(signer.decide(&late, STATEMENT_CONTEXT).is_err(), "the clock still governs a statement signature");
-        let req = [&rel.to_bytes()[..], &late].concat();
-        // Past the release window after the commitment (committed at slot 10, deadline 1,000).
-        *chain.slot.lock().unwrap() = pqtlsn_sol_wire::account::request::release_end(1_000, 10);
-        assert!(signer.decide_jorts(&req).is_err(), "past the release window");
-        *chain.slot.lock().unwrap() = 999;
-        assert!(signer.decide_jorts(&req).is_ok(), "310 s after the statement, inside the release window");
+        assert!(handle(&plain, &[16, 1, 2]).starts_with(&[1]), "no extension: refused");
         let _ = std::fs::remove_dir_all(&d);
     }
 

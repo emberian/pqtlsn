@@ -14,7 +14,7 @@
 //! error.
 
 use super::*;
-use pqtlsn_mpc::chain::{wait_committed, ChainView, Committer, RpcChain};
+use pqtlsn_sol_seat::chain::{wait_committed, ChainView, Committer, RpcChain};
 use pqtlsn_sol_wire::account::request as rq;
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -134,7 +134,7 @@ pub(crate) struct ProveArgs {
     /// As `--public-server`, for `--seat-tcp`'s host (`pqtlsn bridge`: the page chose it).
     #[arg(long, requires = "seat_tcp")]
     public_seat: bool,
-    /// A seat in a browser tab dials this prover over WebRTC Direct: bind a UDP endpoint at
+    /// A seat in a browser tab dials this prover over WebTransport: bind a UDP endpoint at
     /// `ip:port` and print the registration to give the tab (a secret for that tab: its ticket is
     /// what admits a browser).
     #[arg(long)]
@@ -142,20 +142,14 @@ pub(crate) struct ProveArgs {
     /// The address the tab reaches, if not the bound one (a forwarded or 1:1-NATed address).
     #[arg(long, requires = "seat_direct")]
     seat_direct_public: Option<std::net::SocketAddr>,
-    /// Keep `--seat-direct`'s DTLS certificate in this file (made on first use), so the registration
-    /// (and its ticket, derived from the key) is the same on every run: what a pool prover's seats
-    /// hold. Default: a fresh certificate, so a fresh ticket.
+    /// Keep `--seat-direct`'s secret in this file (made on first use), so the registration's
+    /// ticket (derived from it) is the same on every run and its certificate hashes turn on
+    /// schedule: what a pool prover's seats hold. Default: a fresh secret, so a fresh ticket.
     #[arg(long, requires = "seat_direct")]
-    seat_direct_cert: Option<PathBuf>,
+    seat_direct_secret: Option<PathBuf>,
     /// Where `--seat-direct` writes its registration (hex, one line).
     #[arg(long, requires = "seat_direct")]
     registration_out: Option<PathBuf>,
-    /// Beside `--seat-direct`, a WebTransport endpoint on this UDP `ip:port`: same ticket, its
-    /// certificate hashes in the registration (120 or 132 bytes). A tab whose browser has
-    /// `serverCertificateHashes` dials it (QUIC carries the seat's upload at TCP-like rates),
-    /// others WebRTC Direct.
-    #[arg(long, requires = "seat_direct")]
-    seat_webtransport: Option<std::net::SocketAddr>,
     /// Beside `--seat-direct`, a `wss://` listener on this TCP `ip:port` for a tab whose network
     /// blocks UDP: the tab opens the seat page with `?chain=1&wss=<port>` and is given the
     /// registration as always, and dials `wss://<the registration's address>:<port>/pqtlsn/<its
@@ -173,25 +167,6 @@ pub(crate) struct ProveArgs {
     /// request carrying no `Origin` is refused too.
     #[arg(long, requires = "seat_wss")]
     seat_wss_origin: Vec<String>,
-    /// A seat in a browser tab reaches this prover through a relay (`pqtlsn relay`) at this
-    /// `host:port` (its prover port): this prover dials out to it, so it needs no public address.
-    /// Needs `--seat-relay-registration` and `--prover-key` (a key the relay's operator listed).
-    /// Prints the page fragment to hand the tab (`--fragment-out`).
-    #[arg(long, conflicts_with_all = ["seat_tcp", "seat_direct"], requires_all = ["seat_relay_registration", "prover_key"])]
-    seat_relay: Option<String>,
-    /// The relay's registration: a file holding its hex (`pqtlsn relay --registration-out`), read
-    /// when the session starts.
-    #[arg(long, requires = "seat_relay")]
-    seat_relay_registration: Option<PathBuf>,
-    /// Keep the relay session id and ticket in this file (made on first use), so the fragment the
-    /// tab holds is the same on every run (what a prover daemon's relayed seats hold). Default:
-    /// fresh ones for each run.
-    #[arg(long, requires = "seat_relay")]
-    seat_relay_pairing: Option<PathBuf>,
-    /// Where `--seat-relay` writes the tab's page fragment (`direct=...&relay=...`, one line, mode
-    /// 0600): a secret for that tab.
-    #[arg(long, requires = "seat_relay")]
-    fragment_out: Option<PathBuf>,
     #[arg(long, default_value = "authenticated")]
     engine: EngineChoice,
     #[arg(long, default_value = "auto")]
@@ -450,7 +425,7 @@ impl Committer for ClientCommitter {
     ) -> pqtlsn_mpc::error::Result<()> {
         use pqtlsn_mpc::error::MpcError;
         let w = pqtlsn_sol_wire::statement::Statement::from_bytes(statement).map_err(|_| MpcError::Malformed("statement"))?;
-        pqtlsn_mpc::sol::write_commit(&self.dir, statement, records, pad, salt)?;
+        pqtlsn_sol_seat::sol::write_commit(&self.dir, statement, records, pad, salt)?;
         let args = [OsString::from("--request"), self.request.clone().into(), "--session".into(), self.dir.clone().into_os_string()];
         // A failed run may have landed part or all of it (an RPC that lost its answers): never give
         // up a session whose seal may be on-chain. `pqtlsn-sol commit` resumes from the chain, so
@@ -617,7 +592,7 @@ pub(crate) fn prove(a: &ProveArgs) -> Result<(), String> {
     // One client for the whole request: the commitment's commands and the rest go through one
     // `pqtlsn-sol serve`.
     let client = Arc::new(SolClient::new(a)?);
-    let commitment = if a.confirmed { pqtlsn_mpc::chain::Commitment::Confirmed } else { pqtlsn_mpc::chain::Commitment::Finalized };
+    let commitment = if a.confirmed { pqtlsn_sol_seat::chain::Commitment::Confirmed } else { pqtlsn_sol_seat::chain::Commitment::Finalized };
     let genesis = a.cluster.as_deref().and_then(pqtlsn_sol_wire::cluster::named).map(|c| c.genesis);
     let view = Arc::new(chain_view(&a.rpc, &a.program, genesis, commitment)?);
     // Before anything is spent: the endpoints serve the named cluster, and mainnet is acknowledged.
@@ -625,12 +600,8 @@ pub(crate) fn prove(a: &ProveArgs) -> Result<(), String> {
     crate::refuse_unacknowledged_mainnet(&view, a.mainnet_public_and_upgradeable)?;
     let mut url = parse_https_url(&a.url)?;
     let timeout = Duration::from_secs(a.timeout);
-    if a.seat_tcp.is_none() && a.seat_direct.is_none() && a.seat_relay.is_none() {
-        return Err(
-            "name how the seat is reached: --seat-tcp host:port (a daemon), --seat-direct ip:port (a browser tab) or --seat-relay host:port \
-             (a browser tab, through a relay)"
-                .into(),
-        );
+    if a.seat_tcp.is_none() && a.seat_direct.is_none() {
+        return Err("name how the seat is reached: --seat-tcp host:port (a daemon) or --seat-direct ip:port (a browser tab)".into());
     }
     // Resolved and checked once, before anything is spent; every connection below dials these.
     if a.public_server {
@@ -649,7 +620,7 @@ pub(crate) fn prove(a: &ProveArgs) -> Result<(), String> {
     let ahead = match (&a.request, &seat_tcp, &a.seat) {
         (None, Some(addr), Some(seat)) if !a.cold => {
             let plan = || -> Result<_, String> {
-                let link = pqtlsn_mpc::chain::link_key_of_seat(&*view, &b58_32("--seat", seat)?).map_err(|e| format!("--seat {seat}: {e}"))?;
+                let link = pqtlsn_sol_seat::chain::link_key_of_seat(&*view, &b58_32("--seat", seat)?).map_err(|e| format!("--seat {seat}: {e}"))?;
                 let roots: Vec<Vec<u8>> =
                     a.roots.iter().map(|p| std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()))).collect::<Result<_, _>>()?;
                 let (group, suite) = choose_group(&url, a.group, SuiteChoice::Chacha20, &roots)?;
@@ -725,8 +696,7 @@ pub(crate) fn prove(a: &ProveArgs) -> Result<(), String> {
         public: a.seat_direct_public,
         registration_out: a.registration_out.clone(),
         wait: timeout,
-        cert_file: a.seat_direct_cert.clone(),
-        webtransport: a.seat_webtransport,
+        secret_file: a.seat_direct_secret.clone(),
         wss: a.seat_wss.map(|bind| super::WssArgs {
             bind,
             fullchain: a.seat_wss_cert.clone().expect("required by clap"),
@@ -734,19 +704,11 @@ pub(crate) fn prove(a: &ProveArgs) -> Result<(), String> {
             origins: a.seat_wss_origin.clone(),
         }),
     });
-    let relay = a.seat_relay.clone().map(|at| crate::relay_cmd::RelayDial {
-        at,
-        registration: a.seat_relay_registration.clone().expect("required by clap"),
-        pairing: a.seat_relay_pairing.clone(),
-        fragment_out: a.fragment_out.clone(),
-        wait: timeout,
-    });
-    let remote = match (&seat_tcp, &direct, &relay) {
-        (Some(_), _, _) if prepared.is_some() => Remote::Prepared(prepared.as_ref().expect("guarded")),
-        (Some(addr), _, _) => Remote::Pair(addr),
-        (None, Some(d), _) => Remote::Direct(d),
-        (None, None, Some(r)) => Remote::Relay(r),
-        (None, None, None) => unreachable!("checked above"),
+    let remote = match (&seat_tcp, &direct) {
+        (Some(_), _) if prepared.is_some() => Remote::Prepared(prepared.as_ref().expect("guarded")),
+        (Some(addr), _) => Remote::Pair(addr),
+        (None, Some(d)) => Remote::Direct(d),
+        (None, None) => unreachable!("checked above"),
     };
     let receipt_path = work.join("receipt.pqtlsn");
     let receipt = notarize(
@@ -895,8 +857,8 @@ mod tests {
     fn mainnet_needs_the_acknowledgement() {
         use pqtlsn_sol_wire::cluster::{DEVNET, MAINNET, MAINNET_NOTICE};
         let view = |g: &str| {
-            let cluster = pqtlsn_mpc::chain::Cluster { program_id: [1; 32], genesis: b58_32("g", g).unwrap() };
-            RpcChain::new(cluster, &["https://rpc.example.org/"], pqtlsn_mpc::chain::Commitment::Finalized).unwrap()
+            let cluster = pqtlsn_sol_seat::chain::Cluster { program_id: [1; 32], genesis: b58_32("g", g).unwrap() };
+            RpcChain::new(cluster, &["https://rpc.example.org/"], pqtlsn_sol_seat::chain::Commitment::Finalized).unwrap()
         };
         assert_eq!(crate::refuse_unacknowledged_mainnet(&view(MAINNET.genesis), false), Err(MAINNET_NOTICE.into()));
         assert_eq!(crate::refuse_unacknowledged_mainnet(&view(MAINNET.genesis), true), Ok(()));

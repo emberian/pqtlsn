@@ -645,6 +645,7 @@ pub fn verify_resumed_flight(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pqtlsn_crypto::unhex;
 
     const SHARE: [u8; 1568] = [7; 1568];
 
@@ -698,11 +699,6 @@ mod tests {
         m[ext_len_at..ext_len_at + 2].copy_from_slice(&((old + ext.len()) as u16).to_be_bytes());
         let body_len = m.len() - 4;
         m[1..4].copy_from_slice(&[(body_len >> 16) as u8, (body_len >> 8) as u8, body_len as u8]);
-    }
-
-    fn unhex(s: &str) -> Vec<u8> {
-        let s: String = s.split_whitespace().collect();
-        (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
     }
 
     /// RFC 8448 section 4: the published resumption `ClientHello` (512 octets), its 477-octet binder

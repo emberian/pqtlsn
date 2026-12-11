@@ -10,7 +10,7 @@
 //!   collateral (dcap-qvl JSON, as `pqtlsn-sol tdx-collateral fetch` writes it) and the binding of
 //!   the seat's key; prints what passed, the measurement and the root, as JSON.
 //! * `register`: one v1 transaction, `CreateSeat` (with `--create`) + the secp256r1 precompile
-//!   instruction + `RegisterAttestedSeat`, built and sent with `pqtlsn_mpc::soltx` through agreeing
+//!   instruction + `RegisterAttestedSeat`, built and sent with `pqtlsn_sol_seat::soltx` through agreeing
 //!   RPC endpoints. The collateral it is checked against must be on chain already
 //!   (`pqtlsn-sol tdx-collateral post`, permissionless).
 //! * `show`: the seat and its attestation account read through an `RpcChain`, decoded, and
@@ -18,8 +18,8 @@
 
 use clap::Subcommand;
 use pqtlsn_attest::host::{CollateralV3, HostSha};
-use pqtlsn_mpc::chain::{base58, base58_decode, ChainView, Cluster, Commitment, RpcChain};
-use pqtlsn_mpc::soltx::{self, Keypair};
+use pqtlsn_sol_seat::chain::{base58, base58_decode, ChainView, Cluster, Commitment, RpcChain};
+use pqtlsn_sol_seat::soltx::{self, Keypair};
 use pqtlsn_sol_wire::account::seat as st;
 use pqtlsn_sol_wire::attest::{self as wa, attestation as at};
 use serde_json::json;
@@ -244,7 +244,7 @@ fn quote(
     };
     let pk: [u8; 40] = match (jorts_pk, jorts_seed_file) {
         (Some(h), None) => hex_n("--jorts-pk", &h)?,
-        (None, Some(f)) => pqtlsn_mpc::identity::jorts_key_from_seed(&crate::read_seed(&f)?).public_key(),
+        (None, Some(f)) => pqtlsn_sol_seat::release_key::jorts_key_from_seed(&crate::read_seed(&f)?).public_key(),
         _ => return Err("give --jorts-pk or --jorts-seed-file".into()),
     };
     let link = match (link_key, seed_file) {
@@ -439,11 +439,11 @@ mod tests {
 
     /// The instructions this binary sends to register are the ones `sol/client` builds
     /// (`attest::register_seat`, `attest::register`), byte for byte: the fixture of
-    /// `crates/pqtlsn-mpc/tests/data/soltx_fixture.json` holds them (same program, owner, quote,
+    /// `sol/seat-lib/tests/data/soltx_fixture.json` holds them (same program, owner, quote,
     /// link key hash, endpoint and slot).
     #[test]
     fn registration_matches_sol_client() {
-        let doc: serde_json::Value = serde_json::from_str(include_str!("../../pqtlsn-mpc/tests/data/soltx_fixture.json")).unwrap();
+        let doc: serde_json::Value = serde_json::from_str(include_str!("../../../sol/seat-lib/tests/data/soltx_fixture.json")).unwrap();
         let ixs_of = |name: &str| -> Vec<soltx::Instruction> {
             let c = doc["cases"].as_array().unwrap().iter().find(|c| c["name"] == name).unwrap();
             c["instructions"]

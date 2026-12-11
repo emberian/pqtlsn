@@ -189,76 +189,29 @@ fn a_slow_split_flight_is_read_to_its_finished() {
     r.verify().unwrap();
 }
 
-/// The request account a chain-ordered receipt names, as the program leaves it: `state`, the
-/// statement digest it committed and the sealed buffer's `RESP_COMMIT`, in the cluster `cluster`.
-struct OneRequest {
-    cluster: pqtlsn_mpc::chain::Cluster,
-    address: [u8; 32],
-    data: Vec<u8>,
-}
-
-impl OneRequest {
-    fn new(cluster: pqtlsn_mpc::chain::Cluster, address: [u8; 32], state: u8, digest: [u8; 32], resp: [u8; 32]) -> Self {
-        use pqtlsn_sol_wire::account::request as rq;
-        let mut data = vec![0u8; rq::HEAD_LEN];
-        data[..8].copy_from_slice(&rq::MAGIC);
-        data[rq::STATE] = state;
-        data[rq::STATEMENT_DIGEST..rq::STATEMENT_DIGEST + 32].copy_from_slice(&digest);
-        data[rq::RESP_COMMIT..rq::RESP_COMMIT + 32].copy_from_slice(&resp);
-        Self { cluster, address, data }
-    }
-}
-
-impl pqtlsn_mpc::chain::ChainView for OneRequest {
-    fn cluster(&self) -> pqtlsn_mpc::chain::Cluster {
-        self.cluster
-    }
-    fn account(&self, address: &[u8; 32]) -> pqtlsn_mpc::error::Result<Option<Vec<u8>>> {
-        Ok((*address == self.address).then(|| self.data.clone()))
-    }
-    fn slot(&self) -> pqtlsn_mpc::error::Result<u64> {
-        Ok(0)
-    }
-}
-
-/// review-2 G1, system read F6: a chain-ordered statement names no response, so the carried
-/// records are bound only by the request account the statement names. Without reading it the
-/// receipt verifies but opens nothing; read, the honest records open against `RESP_COMMIT` as
-/// `Seal` computes it (the buffer's Keccak-256, not the record tree), and records sealed under
-/// the disclosed secret by anyone else are refused. So is an account that committed another
-/// statement, one the seat has not released, and a view of another program.
+/// review-2 G1, system read F6: a deferred statement names no response, so the carried records
+/// are bound only by the commitment the application fixed. Without it the receipt verifies but
+/// opens nothing; with it, the honest records open against it as the application computes it
+/// (the buffer's Keccak-256, not the record tree), and records sealed under the disclosed secret
+/// by anyone else are refused. (Where the commitment is read, and what else it must show, is the
+/// application's: `pqtlsn_sol_seat::receipt::verify_on_chain`.)
 #[test]
-fn a_chain_ordered_receipt_opens_only_records_bound_by_the_chains_commitment() {
-    use pqtlsn_mpc::quorum::{chain_response_commitment, response_commitment, statement_digest, ReleaseOrder};
-    use pqtlsn_sol_wire::account::request as rq;
+fn a_deferred_receipt_opens_only_records_bound_by_the_applications_commitment() {
+    use pqtlsn_mpc::quorum::{chain_response_commitment, response_commitment, ReleaseOrder};
     let mut n = session(ServerFault::None);
     n.statement.release = ReleaseOrder::ChainOrdered;
     n.statement.resp_ciphertext_commit = [0; 32];
     n.statement.context = [7; 32];
-    n.statement.chain.program_id = [8; 32];
-    n.statement.chain.genesis = [9; 32];
     let (r, _) = receipt(&n, Engine::Authenticated, true);
-    let cluster = pqtlsn_mpc::chain::Cluster { program_id: [8; 32], genesis: [9; 32] };
-    let digest = statement_digest(&r.signed_message).unwrap();
     let sealed = chain_response_commitment(&r.response_records).unwrap();
-    let chain = |state, digest, resp| OneRequest::new(cluster, [7; 32], state, digest, resp);
     let v = r.verify().unwrap();
     assert!(!v.response_bound && v.response_plaintext.is_none(), "unbound: nothing opened");
-    for state in [rq::RELEASED, rq::FULFILLED, rq::UNANSWERED, rq::NO_ANSWER, rq::FAULTED] {
-        let v = r.verify_on_chain(&chain(state, digest, sealed)).unwrap();
-        assert!(v.response_bound);
-        assert!(v.response_plaintext.unwrap().ends_with(RESPONSE.split(|b| *b == b'\n').next_back().unwrap()));
-    }
-    // The record tree's root is not what the chain holds.
+    let v = r.verify_committed(sealed).unwrap();
+    assert!(v.response_bound);
+    assert!(v.response_plaintext.unwrap().ends_with(RESPONSE.split(|b| *b == b'\n').next_back().unwrap()));
+    // The record tree's root is not the application's commitment.
     let tree = response_commitment(&pqtlsn_mpc::clear::CLEAR_SID, &r.response_records).unwrap();
-    assert!(r.verify_on_chain(&chain(rq::RELEASED, digest, tree)).is_err(), "the record tree is not RESP_COMMIT");
-    assert!(r.verify_on_chain(&chain(rq::COMMITTED, digest, sealed)).is_err(), "not released");
-    assert!(r.verify_on_chain(&chain(rq::EXPIRED, digest, sealed)).is_err(), "expired unreleased");
-    assert!(r.verify_on_chain(&chain(rq::RELEASED, [1; 32], sealed)).is_err(), "another statement");
-    let elsewhere = OneRequest::new(pqtlsn_mpc::chain::Cluster { program_id: [1; 32], genesis: [9; 32] }, [7; 32], rq::RELEASED, digest, sealed);
-    assert!(r.verify_on_chain(&elsewhere).is_err(), "another program");
-    let other_account = OneRequest::new(cluster, [6; 32], rq::RELEASED, digest, sealed);
-    assert!(r.verify_on_chain(&other_account).is_err(), "not the statement's request account");
+    assert!(r.verify_committed(tree).is_err(), "the record tree is not the commitment");
     // Records anyone holding the secret seals: refused against the chain's commitment, opened by
     // nothing without it.
     let sats = r.disclosed_sats.clone().unwrap();
@@ -270,7 +223,7 @@ fn a_chain_ordered_receipt_opens_only_records_bound_by_the_chains_commitment() {
     rec.extend(pqtlsn_crypto::aead::chacha20_poly1305_seal(&key.try_into().unwrap(), &pqtlsn_crypto::tls13::record_nonce(&iv, 0), &header, &inner));
     let mut forged = r.clone();
     forged.response_records = vec![rec];
-    assert!(forged.verify_on_chain(&chain(rq::RELEASED, digest, sealed)).is_err(), "not the sealed records");
+    assert!(forged.verify_committed(sealed).is_err(), "not the sealed records");
     let v = forged.verify().unwrap();
     assert!(!v.response_bound && v.response_plaintext.is_none(), "the forged plaintext is never returned");
 }

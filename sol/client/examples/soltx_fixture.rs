@@ -1,10 +1,10 @@
-//! Writes `crates/pqtlsn-mpc/tests/data/soltx_fixture.json`: transactions as `sol/client` builds
+//! Writes `sol/seat-lib/tests/data/soltx_fixture.json`: transactions as `sol/client` builds
 //! them (`solana-message`, `solana-transaction`), with the instructions, signer seeds and blockhash
-//! that made them, so the main workspace's `pqtlsn_mpc::soltx` is tested byte for byte against
-//! them (`cargo test -p pqtlsn-mpc --test soltx`).
+//! that made them, so `pqtlsn_sol_seat::soltx` is tested byte for byte against
+//! them (`cargo test -p pqtlsn-sol-seat --test soltx`).
 //!
 //! ```text
-//! cd sol && cargo run -p pqtlsn-sol-client --example soltx_fixture -- ../crates/pqtlsn-mpc/tests/data/soltx_fixture.json
+//! cd sol && cargo run -p pqtlsn-sol-client --example soltx_fixture -- seat-lib/tests/data/soltx_fixture.json
 //! ```
 //!
 //! Ed25519 signing is deterministic, so a rerun writes the same file.

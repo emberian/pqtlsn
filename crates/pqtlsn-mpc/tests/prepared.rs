@@ -9,10 +9,9 @@ use common::server::ServerFault;
 use common::{run_against_test_server, serial, test_pki};
 use pqtlsn_crypto::mldsa;
 use pqtlsn_crypto::tls13::{CipherSuite, NamedGroup};
-use pqtlsn_mpc::chain::{link_key_hash, ChainProver, ChainSeat, FakeChain};
 use pqtlsn_mpc::error::MpcError;
-use pqtlsn_mpc::identity::{JortsSeat, SeatIdentity};
 use pqtlsn_mpc::quorum::{statement_digest, verify_release, ReleaseOrder, SignedMessage};
+use pqtlsn_mpc::release::{DeferredProver, Ledger, LedgerSeat, Verdict, LEDGER_VERDICTS};
 use pqtlsn_mpc::remote::{bind_prover, prepare_prover, serve_notary, NotaryConfig, NotaryLimits, Prepared, SeatKey, NOT_THE_SEAT};
 use pqtlsn_mpc::session::{BindAt, Binding, Config, Engine, Mode, ResponseCheck, Session};
 use pqtlsn_tls::flight::FlightPolicy;
@@ -35,12 +34,30 @@ fn template_of(request: &[u8]) -> [u8; 32] {
 }
 
 const ACCT: [u8; 32] = [0xac; 32];
-const SUBMITTER_SEED: [u8; 32] = [0x5b; 32];
-const SEAT: [u8; 32] = [0x5e; 32];
-const OWNER: [u8; 32] = [0x0e; 32];
 
-fn solana(seed: &[u8; 32]) -> [u8; 32] {
-    ed25519_dalek::SigningKey::from_bytes(seed).verifying_key().to_bytes()
+/// A prover whose admission block is another context's: what a prover that cannot prove its
+/// place in the application sends.
+struct Stranger(Arc<dyn DeferredProver>);
+
+impl DeferredProver for Stranger {
+    fn admission(&self, _cfg: &Config, sid: &[u8; 32]) -> pqtlsn_mpc::error::Result<Vec<u8>> {
+        Ok(Ledger::admission(&[0x42; 32], sid).to_vec())
+    }
+    fn request(&self, cfg: &Config, template: &[u8; 32]) -> pqtlsn_mpc::error::Result<()> {
+        self.0.request(cfg, template)
+    }
+    fn response_admissible(&self, records: &[Vec<u8>]) -> bool {
+        self.0.response_admissible(records)
+    }
+    fn binding(&self, cfg: &Config) -> pqtlsn_mpc::error::Result<[u8; 96]> {
+        self.0.binding(cfg)
+    }
+    fn commit(&self, message: &[u8], records: &[Vec<u8>], pad: &[u8], salt: &[u8; 32]) -> pqtlsn_mpc::error::Result<()> {
+        self.0.commit(message, records, pad, salt)
+    }
+    fn verdicts(&self) -> &'static [Verdict] {
+        self.0.verdicts()
+    }
 }
 
 fn seat_link() -> mldsa::SigningKey {
@@ -66,33 +83,19 @@ fn refusal<T>(r: pqtlsn_mpc::error::Result<T>) -> &'static str {
     }
 }
 
-/// A seat that lists the prover prepares sessions for it while the request does not exist; a bind
-/// then gets exactly what a hello gets: refused for a request that is not claimed, for another
-/// key's submitter signature, never sent to a far end that is not the request's seat; and for the
-/// claimed request the session runs, the seat releases after the commitment, and the statement
-/// the seat signed carries the session id of the binding.
+/// A seat that lists the prover prepares sessions for it while the deferred session's context does
+/// not exist; a bind then gets exactly what a hello gets: refused for a context the application
+/// does not serve, for another admission block, never sent to a far end that is not the named
+/// seat; and for a served context the session runs, the seat releases after the commitment, and
+/// the statement the seat signed carries the session id of the binding.
 fn a_prepared_session_serves_a_request_made_after_it(engine: Engine) {
     let _g = serial();
     let (pki, policy) = test_pki();
-    let chain = Arc::new(FakeChain::default());
-    let jorts = || pqtlsn_crypto::jorts::JortsKey::generate([6; 32], [7; 20]);
-    let journal = std::env::temp_dir().join(format!("pqtlsn-prepared-{engine:?}-{}", std::process::id()));
-    let _ = std::fs::remove_file(&journal);
+    let ledger = Ledger::new(Duration::from_secs(30));
     let prover_digest = pqtlsn_crypto::keccak::sha3_256(&prover_key().public_key());
-    let identity: Arc<SeatIdentity> = Arc::new(SeatIdentity { mldsa: seat_link(), jorts: Some(JortsSeat::new(jorts(), Some(&journal)).unwrap()) });
-    let watch = ChainSeat {
-        view: chain.clone(),
-        poll: Duration::from_millis(5),
-        timeout: Duration::from_secs(30),
-        releaser: chain.clone(),
-        owner: OWNER,
-        min_seat_fee: 0,
-        signer: identity.clone(),
-        prover_accounts: Some(vec![(prover_digest, solana(&SUBMITTER_SEED))]),
-    };
-    let deferred = |seed: [u8; 32]| -> Option<Arc<dyn pqtlsn_mpc::release::DeferredProver>> {
-        Some(Arc::new(ChainProver { view: chain.clone(), committer: chain.clone(), submitter: seed }))
-    };
+    let identity = Arc::new(seat_link());
+    let watch = LedgerSeat { ledger: ledger.clone(), provers: Some(vec![prover_digest]) };
+    let deferred = || Some(ledger.prover());
     let prepared = Prepared::new(2, 2, Duration::from_secs(300));
     let held = prepared.held.clone();
     let notary_policy = policy.clone();
@@ -113,7 +116,10 @@ fn a_prepared_session_serves_a_request_made_after_it(engine: Engine) {
             }
         });
     });
-    let seat = SeatKey::Keccak256(link_key_hash(&seat_link().public_key()));
+    let seat = SeatKey::Keccak256({
+        use pqtlsn_wire::Keccak;
+        pqtlsn_crypto::keccak::Keccak256.hash(&seat_link().public_key())
+    });
     let prepare =
         || prepare_prover(config(engine, ReleaseOrder::ChainOrdered), std::net::TcpStream::connect(addr).unwrap(), prover_key(), seat).unwrap();
     let binding = Binding {
@@ -124,30 +130,30 @@ fn a_prepared_session_serves_a_request_made_after_it(engine: Engine) {
         server_name: common::HOST.into(),
     };
 
-    // Everything request-independent, with no request account on the chain at all.
+    // Everything request-independent, before the application serves the context at all.
     let mut session = prepare();
     assert!(!session.bound());
     session.prepare_ahead().unwrap();
     let prepared_sid = session.parties[0].party.sid;
     assert_eq!(held.held(), 1);
 
-    // A bind for a request that is not claimed: what the hello says of it, and the session is over.
+    // A bind for a context the application does not serve: what the hello says of it, and the
+    // session is over.
     let mut early = prepare();
     early.setup().unwrap();
-    let why = refusal(bind_prover(&mut early, &binding, policy.clone(), deferred(SUBMITTER_SEED), seat));
-    assert!(why.starts_with("the request account is not claimed"), "{why}");
+    let why = refusal(bind_prover(&mut early, &binding, policy.clone(), deferred(), seat));
+    assert_eq!(why, LEDGER_VERDICTS[0].why);
     assert!(results.recv().unwrap().is_err());
     drop(early);
 
-    // The request is created, claimed by the submitter, naming the seat.
-    chain.add_seat(SEAT, OWNER, jorts().public_key(), &seat_link().public_key());
-    chain.register(ACCT, solana(&SUBMITTER_SEED), 1_000, template_of(REQUEST));
+    // The application serves the context.
+    ledger.open(ACCT);
 
-    // Another key's signature on the bound session id is not the submitter's.
+    // Another context's admission block on the bound session id.
     let mut stranger = prepare();
     stranger.setup().unwrap();
-    let why = refusal(bind_prover(&mut stranger, &binding, policy.clone(), deferred([0x42; 32]), seat));
-    assert!(why.starts_with("the hello's Solana signature is missing or not by the request's submitter"), "{why}");
+    let why = refusal(bind_prover(&mut stranger, &binding, policy.clone(), Some(Arc::new(Stranger(ledger.prover()))), seat));
+    assert_eq!(why, LEDGER_VERDICTS[1].why);
     assert!(results.recv().unwrap().is_err());
     drop(stranger);
     assert_eq!(held.held(), 1, "the two refused sessions hold no place");
@@ -155,18 +161,15 @@ fn a_prepared_session_serves_a_request_made_after_it(engine: Engine) {
     // A request whose seat account names another link key than the far end's: nothing is sent,
     // and the session is still whole.
     let other_seat = SeatKey::Keccak256([0x99; 32]);
-    assert_eq!(
-        bind_prover(&mut session, &binding, policy.clone(), deferred(SUBMITTER_SEED), other_seat).err(),
-        Some(MpcError::Refused(NOT_THE_SEAT))
-    );
+    assert_eq!(bind_prover(&mut session, &binding, policy.clone(), deferred(), other_seat).err(), Some(MpcError::Refused(NOT_THE_SEAT)));
     // The request's first record is prepared for before the bind, then the bind names it.
     session.garble_request(common::HOST, REQUEST, &[bearer_range()]).unwrap();
     let other = Binding { template: template_of(&REQUEST.to_ascii_lowercase()), ..binding.clone() };
     assert_eq!(
-        bind_prover(&mut session, &other, policy.clone(), deferred(SUBMITTER_SEED), seat).err(),
+        bind_prover(&mut session, &other, policy.clone(), deferred(), seat).err(),
         Some(MpcError::Refused("the session prepared another request than the binding names"))
     );
-    bind_prover(&mut session, &binding, policy.clone(), deferred(SUBMITTER_SEED), seat).unwrap();
+    bind_prover(&mut session, &binding, policy.clone(), deferred(), seat).unwrap();
     assert!(session.bound());
     assert_eq!(held.held(), 0);
     assert_eq!(session.config().context, ACCT);
@@ -182,7 +185,9 @@ fn a_prepared_session_serves_a_request_made_after_it(engine: Engine) {
     assert_eq!(signed.statement.request_template, template_of(REQUEST));
     assert_eq!(signed.engine, engine);
     let digest = statement_digest(&n.release.signed_message).unwrap();
-    assert_eq!(*chain.pending.lock().unwrap(), vec![(ACCT, digest, true)], "one commitment, released");
+    let entry = ledger.entry(&ACCT).unwrap();
+    assert_eq!(entry.commitment.map(|c| c.0), Some(digest), "one commitment, of the signed statement");
+    assert!(entry.release.is_some(), "released");
     println!("prover\n{}", session.report());
     drop(session);
     let report = results.recv().unwrap().unwrap();
@@ -223,7 +228,6 @@ fn a_prepared_session_serves_a_request_made_after_it(engine: Engine) {
         let received = |name: &str| report.phases.iter().find(|p| p.name == name).unwrap().traffic.received;
         assert!(received("garble-request") > 100_000, "the request stage's tables crossed before the handshake");
     }
-    let _ = std::fs::remove_file(&journal);
 }
 
 #[test]

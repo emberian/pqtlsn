@@ -122,6 +122,7 @@ def bins():
     return {
         "pqtlsn": os.path.join(TARGET, "release", "pqtlsn"),
         "sol": os.path.join(TARGET, "release", "pqtlsn-sol"),
+        "local_accounts": os.path.join(TARGET, "release", "examples", "local_accounts"),
         "collateral": os.path.join(TARGET, "release", "examples", "test_collateral"),
     }
 
@@ -174,7 +175,7 @@ def build_host():
     e = {"CARGO_TARGET_DIR": TARGET}
     sh("build-pqtlsn", ["cargo", "build", "--release", "-p", "pqtlsn-cli", "--bin", "pqtlsn"], cwd=REPO, extra_env=e)
     sh("build-collateral", ["cargo", "build", "--release", "-p", "pqtlsn-attest", "--example", "test_collateral"], cwd=REPO, extra_env=e)
-    sh("build-pqtlsn-sol", ["cargo", "build", "--release", "--manifest-path", "sol/Cargo.toml", "-p", "pqtlsn-sol-client", "--bin", "pqtlsn-sol"],
+    sh("build-pqtlsn-sol", ["cargo", "build", "--release", "--manifest-path", "sol/Cargo.toml", "-p", "pqtlsn-sol-client", "--bin", "pqtlsn-sol", "--example", "local_accounts"],
        cwd=REPO, extra_env=e)
 
 
@@ -197,7 +198,7 @@ def validator(name, rpc, faucet, gossip, dyn):
     # builders' account; and the payer's own DREGG account (a --self request's).
     lines = []
     for owner, keep in [(REPORT["consumer_pda"], None), (REPORT["payer"], "token.json")]:
-        out = sh("local-accounts", [B["sol"], "local-accounts", "--out", os.path.join(W, f"accounts-{name}-{owner[:8]}"), "--owner", owner])
+        out = sh("local-accounts", [B["local_accounts"], "--out", os.path.join(W, f"accounts-{name}-{owner[:8]}"), "--owner", owner])
         got = [l.split() for l in out.splitlines() if l.startswith("--account") and (keep is None or l.endswith(keep))]
         if keep:
             # local-accounts puts every owner's DREGG account at one fixed address: load the

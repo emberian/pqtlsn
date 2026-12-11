@@ -11,6 +11,7 @@
 mod open_concludes;
 
 use base64::Engine as _;
+use pqtlsn_crypto::hex;
 use pqtlsn_sbf_crypto::hkdf;
 use pqtlsn_sol_extract::{Extractor, Query, Seg, TYPE_NUMBER, TYPE_STRING};
 use pqtlsn_sol_program::open::{OpenState, Outcome, Progress, Readers};
@@ -26,10 +27,6 @@ impl hkdf::Sha256 for HostSha {
         }
         s.finalize()
     }
-}
-
-fn hex(b: impl AsRef<[u8]>) -> String {
-    b.as_ref().iter().map(|x| format!("{x:02x}")).collect()
 }
 
 /// How many cases, and the largest buffer one may hold (the file stays small).
@@ -85,10 +82,10 @@ fn main() {
             Outcome::Faulted(code) => ("FAULTED", code, None),
         };
         out.push(serde_json::json!({
-            "secret": hex(secret),
+            "secret": hex(&secret),
             "buffer": b64.encode(&buf),
             "check": check,
-            "queries": qs.iter().map(|q| hex(q.encode())).collect::<Vec<_>>(),
+            "queries": qs.iter().map(|q| hex(&q.encode())).collect::<Vec<_>>(),
             "outcome": { "state": state, "code": code, "query": query },
         }));
     }

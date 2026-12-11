@@ -60,15 +60,15 @@ export PATH="$HOME/agave-4.5.0-rc.1/solana-release/bin:$HOME/agave-4.0.2/solana-
 
 # 2. Build: the prover and seats, the client, the program.
 cargo build --release -p pqtlsn-cli
-(cd sol && cargo build --release -p pqtlsn-sol-client --bins)
+(cd sol && cargo build --release -p pqtlsn-sol-client --bins --example local_accounts)
 (cd sol/program && cargo-build-sbf --arch v3 -- --ignore-rust-version)
-P=$R/target/release/pqtlsn; S=$R/sol/target/release/pqtlsn-sol
+P=$R/target/release/pqtlsn; S=$R/sol/target/release/pqtlsn-sol; LA=$R/sol/target/release/examples/local_accounts
 
 # 3. A validator with a DREGG-shaped mint and a funded token account for the payer.
 W=$(mktemp -d) && cd "$W"
 solana-keygen new --no-bip39-passphrase -so payer.json; solana-keygen new --no-bip39-passphrase -so program.json
 PAYER=$(solana-keygen pubkey payer.json); PROG=$(solana-keygen pubkey program.json)
-$S local-accounts --out accounts --owner "$PAYER" > accounts.flags
+$LA --out accounts --owner "$PAYER" > accounts.flags
 TOK=$(awk '/token.json/{print $2}' accounts.flags)
 nohup solana-test-validator --ledger ledger --reset --quiet --rpc-port 18899 --faucet-port 19900 \
   --bpf-program "$PROG" "$R/sol/target/deploy/pqtlsn_sol_program.so" $(cat accounts.flags) \
@@ -128,9 +128,7 @@ A request that carries a credential (a bearer token as a private part of the tem
 [`sol/demo/credentialed`](../sol/demo/credentialed/README.md) runs one against a local API that refuses it
 without the token, then checks the token is in no transaction, account, ledger file, seat file or seat memory.
 
-Every `pqtlsn-sol` command prints the compute units, bytes and wall time of each transaction it lands. For a
-look at the program without the network or the MPC, `pqtlsn-sol demo "${C[@]}" --token $TOK` runs the whole on-chain
-flow with a canned session.
+Every `pqtlsn-sol` command prints the compute units, bytes and wall time of each transaction it lands.
 
 The shell above works in bash and zsh; `C` is an array so that `"${C[@]}"` passes the common flags.
 

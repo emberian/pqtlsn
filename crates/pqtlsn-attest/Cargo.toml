@@ -9,7 +9,7 @@ description = "Checks an Intel TDX (DCAP v4/v5) quote for an attested pqtlsn sea
 [features]
 default = []
 # The host's SHA-256 and ECDSA (the `p256` crate) and PEM decoding, for readers off-chain.
-host = ["dep:p256", "dep:sha2", "dep:serde_json", "dep:pqtlsn-sol-wire"]
+host = ["dep:p256", "dep:sha2", "dep:serde_json", "dep:pqtlsn-sol-wire", "dep:pqtlsn-crypto"]
 # P-256 ECDSA verification in resumable steps (`ladder`), for a program verifying a document too
 # large for the secp256r1 precompile.
 ladder = ["dep:p256", "p256/expose-field"]
@@ -23,6 +23,8 @@ sha2 = { version = "0.10", default-features = false, optional = true }
 serde_json = { version = "1.0.145", optional = true }
 # The REGISTER_ATTESTED_SEAT layout, for the shared instruction builder (`host::registration`).
 pqtlsn-sol-wire = { path = "../pqtlsn-sol-wire", optional = true }
+# Hex and base64 (PEM, the collateral's JSON), already in a host build through pqtlsn-sol-wire.
+pqtlsn-crypto = { path = "../pqtlsn-crypto", optional = true }
 
 [dev-dependencies]
 pqtlsn-attest = { path = ".", features = ["host", "test-pki", "ladder"] }

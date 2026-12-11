@@ -273,7 +273,7 @@ digest_of() { (cd "$1" && shift && find "$@" -name target -prune -o -type f -pri
   else
     echo "source a working tree, not a commit: never published"
   fi
-  echo "source tree (Cargo.toml Cargo.lock crates third_party) $(digest_of "$root" Cargo.toml Cargo.lock crates third_party)"
+  echo "source tree (Cargo.toml Cargo.lock crates) $(digest_of "$root" Cargo.toml Cargo.lock crates)"
   echo "seat/image recipe $(cd "$img" && digest_of . build.sh cmdline mkcpio.py measure.py pins.txt rootfs deployments)"
   echo "variant $VARIANT"
   [ -n "$dep" ] && echo "deployment $dep"

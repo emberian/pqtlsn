@@ -2366,6 +2366,7 @@ name = "pqtlsn-attest"
 version = "0.1.0"
 dependencies = [
  "p256",
+ "pqtlsn-crypto",
  "pqtlsn-sol-wire",
  "serde_json",
  "sha2 0.10.9",
@@ -2379,7 +2380,6 @@ dependencies = [
  "fips204",
  "getrandom 0.2.17",
  "pqtlsn-host",
- "pqtlsn-sol-wire",
  "pqtlsn-wire",
  "zeroize",
 ]
@@ -2455,15 +2455,11 @@ dependencies = [
 name = "pqtlsn-mpc"
 version = "0.1.0"
 dependencies = [
- "ed25519-dalek 2.2.0",
  "pqtlsn-crypto",
- "pqtlsn-host",
- "pqtlsn-sol-extract",
  "pqtlsn-sol-wire",
  "pqtlsn-tls",
  "pqtlsn-wire",
  "rustix",
- "serde_json",
  "zeroize",
 ]
 
@@ -2515,6 +2511,7 @@ dependencies = [
  "pqtlsn-sol-consumer",
  "pqtlsn-sol-extract",
  "pqtlsn-sol-program",
+ "pqtlsn-sol-seat",
  "pqtlsn-sol-wire",
  "pqtlsn-test-support",
  "pqtlsn-tls",
@@ -2562,6 +2559,23 @@ dependencies = [
  "pqtlsn-sol-extract",
  "pqtlsn-sol-wire",
  "pqtlsn-wire",
+]
+
+[[package]]
+name = "pqtlsn-sol-seat"
+version = "0.1.0"
+dependencies = [
+ "ed25519-dalek 2.2.0",
+ "pqtlsn-crypto",
+ "pqtlsn-host",
+ "pqtlsn-mpc",
+ "pqtlsn-sol-wire",
+ "pqtlsn-test-support",
+ "pqtlsn-tls",
+ "pqtlsn-wire",
+ "rustix",
+ "serde_json",
+ "zeroize",
 ]
 
 [[package]]

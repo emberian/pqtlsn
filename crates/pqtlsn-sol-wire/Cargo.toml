@@ -15,6 +15,8 @@ pqtlsn-crypto = { path = "../pqtlsn-crypto" }
 pqtlsn-sol-extract = { path = "../pqtlsn-sol-extract" }
 # The root keys `attest::INTEL_ROOT` and `attest::TEST_ROOT` hash.
 pqtlsn-attest = { path = "../pqtlsn-attest" }
+# The release signature in `examples/explorer_fixtures.rs` (a Jorts key, as a seat signs).
+pqtlsn-sol-seat = { path = "../../sol/seat-lib" }
 
 [lints]
 workspace = true

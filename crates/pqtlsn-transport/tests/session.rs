@@ -1,5 +1,5 @@
 //! The report's test 3, natively: a whole asymmetric notarized session with the notary dialing the
-//! prover over WebRTC Direct, over `wss://` and over WebTransport (as the browser seat does),
+//! prover over WebTransport and over `wss://` (as the browser seat does),
 //! sends, phase by phase, exactly the bytes and rounds of the same session over TCP. In every
 //! session, each phase's bytes from the seat are the bytes the prover received in it.
 
@@ -9,12 +9,10 @@ mod wsscommon;
 use common::server::ServerFault;
 use common::{run_against_test_server, serial, test_pki};
 use pqtlsn_crypto::tls13::{CipherSuite, NamedGroup};
-use pqtlsn_mpc::net::Link;
 use pqtlsn_mpc::quorum::verify_release;
 use pqtlsn_mpc::remote::{connect_prover, connect_prover_link, serve_notary, serve_notary_link, NotaryConfig, NotaryLimits};
 use pqtlsn_mpc::session::{Config, Engine as SessionEngine, Mode, Phase};
 use pqtlsn_transport::admission::{Admission, Bounds};
-use pqtlsn_transport::rtc::{dial_direct, generate_certificate, DirectConfig, DirectEndpoint};
 use std::time::{Duration, Instant};
 
 const REQUEST: &[u8] =
@@ -29,7 +27,6 @@ fn bearer_range() -> std::ops::Range<usize> {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Transport {
     Tcp,
-    Direct,
     Wss,
     Wt,
 }
@@ -68,25 +65,6 @@ fn session_with(t: Transport, engine: SessionEngine) -> (Vec<Phase>, Duration) {
             let server = std::thread::spawn(move || serve_notary(listener.accept().unwrap().0, &notary, |_| {}));
             (connect_prover(cfg, policy, std::net::TcpStream::connect(addr).unwrap()).unwrap(), server, None)
         }
-        Transport::Direct => {
-            // The prover listens; the notary (the browser's role) dials it from the registration.
-            let ep = DirectEndpoint::bind(DirectConfig {
-                bind: "127.0.0.1:0".parse().unwrap(),
-                public: None,
-                cert: generate_certificate(),
-                admission: Admission::new(Bounds::default()),
-            })
-            .unwrap();
-            let reg = ep.registration();
-            let server = std::thread::spawn(move || {
-                let link: Box<dyn Link> = dial_direct(&reg, "127.0.0.1:0".parse().unwrap(), Duration::from_secs(10)).unwrap();
-                serve_notary_link(link, &notary, |_| {})
-            });
-            let a = ep.accept(Duration::from_secs(10)).expect("the notary's link");
-            // In the solo flow the claim lands after preprocessing; here nothing checks a chain.
-            a.permit.claimed(Instant::now()).unwrap();
-            (connect_prover_link(cfg, policy, a.link).unwrap(), server, Some(Box::new(ep) as Box<dyn std::any::Any>))
-        }
         Transport::Wss => {
             let pki = wsscommon::pki("127.0.0.1");
             let l = pqtlsn_transport::wss::WssListener::bind(pqtlsn_transport::wss::WssConfig {
@@ -106,7 +84,6 @@ fn session_with(t: Transport, engine: SessionEngine) -> (Vec<Phase>, Duration) {
             (connect_prover_link(cfg, policy, a.link).unwrap(), server, Some(Box::new(l) as Box<dyn std::any::Any>))
         }
         Transport::Wt => {
-            use pqtlsn_transport::registration::Registration;
             use pqtlsn_transport::wt::{dial, WtConfig, WtEndpoint};
             let ep = WtEndpoint::bind(WtConfig {
                 bind: "127.0.0.1:0".parse().unwrap(),
@@ -115,7 +92,7 @@ fn session_with(t: Transport, engine: SessionEngine) -> (Vec<Phase>, Duration) {
                 admission: Admission::new(Bounds::default()),
             })
             .unwrap();
-            let reg = Registration { addr: ep.addr(), certhash: [0; 32], ticket: ep.ticket(), webtransport: Some(ep.offer().unwrap()) };
+            let reg = ep.registration().unwrap();
             let server = std::thread::spawn(move || {
                 serve_notary_link(dial(&reg, "127.0.0.1:0".parse().unwrap(), Duration::from_secs(10)).unwrap(), &notary, |_| {})
             });
@@ -225,10 +202,8 @@ fn a_wrong_key_link_first_then_the_seat_and_the_session_completes() {
 }
 
 #[test]
-fn asymmetric_session_over_webrtc_direct_and_wss_matches_tcp() {
+fn asymmetric_session_over_wss_matches_tcp() {
     let (tcp, _) = session_on(Transport::Tcp);
-    let (direct, _) = session_on(Transport::Direct);
-    assert_eq!(direct, tcp, "WebRTC Direct");
     let (wss, _) = session_on(Transport::Wss);
     assert_eq!(wss, tcp, "wss");
 }
@@ -240,8 +215,7 @@ fn asymmetric_session_over_webtransport_matches_tcp() {
     assert_eq!(wt, tcp, "WebTransport");
 }
 
-/// The authenticated engine (the one whose 37 MB seat upload WebRTC Direct could not carry in a
-/// browser) over WebTransport: the same bytes and rounds as TCP in every phase but the request's.
+/// The authenticated engine (a 37 to 52 MB seat upload) over WebTransport: the same bytes and rounds as TCP in every phase but the request's.
 /// There the request tag's stage folds the session's fresh public coins into its circuit as
 /// constants (reqtag::checked_tag_with), so its size, and with it the phase's bytes, varies from
 /// one session to the next on any transport; the request phase compares by messages and rounds.

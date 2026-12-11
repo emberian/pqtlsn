@@ -4,7 +4,7 @@
 // 2. "Create seat": the user's Solana key (a Wallet Standard wallet, or a throwaway key made here
 //    for local testing) creates this tab's seat account with the program: owner = that key, the
 //    Jorts key, the cluster's genesis hash, an expiry slot. A requester then names that seat.
-// 3. "Serve": the page dials the prover (its WebRTC Direct registration) and the seat serves one
+// 3. "Serve": the page dials the prover (its registration: WebTransport, or wss) and the seat serves one
 //    session. It admits only a request account that is claimed and open and names this seat (key
 //    and owner), reads the chain itself from the RPC endpoints entered here (never from the
 //    prover), waits for the submitter's commitment, and hands the page its signed Release, which
@@ -81,7 +81,7 @@ export async function start({ makeSeat, showEvent, status, finish, q, direct, $ 
     "On this cluster the page knows no program: type the endpoints and the program id yourself, from someone you trust. ",
     el("label", {}, customAck, " I typed this program id myself; it is not the project's, and I trust its deployer with what my key signs to it."));
   box.append(customP);
-  const regIn = field("Prover's WebRTC Direct registration (hex, a secret)", "registration", direct);
+  const regIn = field("Prover's registration (hex, a secret)", "registration", direct);
   const feeIn = field("Least seat fee (DREGG base units)", "min-fee", q.get("min_seat_fee") || "0");
   const expiryIn = field("Seat key lifetime (slots)", "expiry", q.get("expiry_slots") || "216000", "about a day at 400 ms slots");
   const signerSel = el("select", { id: "signer" });
