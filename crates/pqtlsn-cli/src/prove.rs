@@ -5,7 +5,10 @@
 //! them, waits for the seat's release, opens the response on-chain, prints the answer, settles,
 //! and closes the buffer and the request. Every Solana transaction is sent by `pqtlsn-sol`, the
 //! client of the `sol/` workspace, which ships beside this binary: this command runs it with an
-//! argument vector (never through a shell) and reads the chain itself to check each step.
+//! argument vector (never through a shell) and reads the chain itself to check each step. The
+//! request's commands all go through one `pqtlsn-sol serve` (one process and one kept connection
+//! to the endpoint, the cluster checks asked once, where a process a command cost about 0.5 s
+//! each); a `pqtlsn-sol` without `serve` runs a process a command.
 //!
 //! Standard output carries one JSON object at the end (the answer); progress goes to standard
 //! error.
@@ -272,7 +275,10 @@ impl ProveArgs {
     }
 }
 
-/// The `pqtlsn-sol` client, run by argument vector.
+/// The `pqtlsn-sol` client, run by argument vector: every command of a request through one
+/// `pqtlsn-sol serve` (one process, one kept connection to the endpoint, the cluster checks asked
+/// once), else, from a `pqtlsn-sol` without `serve` or after that process ended, one process a
+/// command.
 struct SolClient {
     exe: PathBuf,
     rpc_url: String,
@@ -280,7 +286,82 @@ struct SolClient {
     keypair: PathBuf,
     /// `--cluster` and the mainnet acknowledgement, passed on.
     flags: Vec<OsString>,
+    /// The `serve` process while it serves; `None` once it is known not to (never started, a
+    /// client without it, or it ended).
+    serve: std::sync::Mutex<Option<Served>>,
 }
+
+/// A running `pqtlsn-sol serve`: its input, its output by lines, and the process.
+struct Served {
+    child: std::process::Child,
+    /// Taken (closed) when it is dropped.
+    input: Option<std::process::ChildStdin>,
+    output: std::io::Lines<std::io::BufReader<std::process::ChildStdout>>,
+}
+
+impl Served {
+    /// `pqtlsn-sol serve` with the options every command gets, if it answers `[]` (an older
+    /// client without `serve` fails and prints nothing).
+    fn start(exe: &std::path::Path, common: &[OsString]) -> Option<Self> {
+        use std::io::{BufRead, Write};
+        let mut child = std::process::Command::new(exe)
+            .arg("serve")
+            .args(common)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::inherit())
+            .spawn()
+            .ok()?;
+        let (Some(mut input), Some(out)) = (child.stdin.take(), child.stdout.take()) else {
+            let _ = child.wait();
+            return None;
+        };
+        let mut output = std::io::BufReader::new(out).lines();
+        let answered = writeln!(input, "[]").and_then(|()| input.flush()).is_ok() && matches!(output.next(), Some(Ok(l)) if l == SERVE_DONE);
+        if !answered {
+            drop(input);
+            let _ = child.wait();
+            return None;
+        }
+        Some(Self { child, input: Some(input), output })
+    }
+
+    /// One command; what it printed, and whether it succeeded (`Err` with its exit status). `None`
+    /// if the process ended before the command's status line: the command's fate is then unknown,
+    /// and it is not run again.
+    fn run(&mut self, cmd: &str, args: &[String]) -> Option<(String, Result<(), String>)> {
+        use std::io::Write;
+        let line = serde_json::to_string(&std::iter::once(cmd).chain(args.iter().map(String::as_str)).collect::<Vec<_>>()).ok()?;
+        let input = self.input.as_mut()?;
+        writeln!(input, "{line}").and_then(|()| input.flush()).ok()?;
+        let mut printed = String::new();
+        loop {
+            let l = self.output.next()?.ok()?;
+            if l == SERVE_DONE {
+                return Some((printed, Ok(())));
+            }
+            if let Some(status) = l.strip_prefix(SERVE_FAILED) {
+                return Some((printed, Err(format!("exit status:{status}"))));
+            }
+            eprintln!("  {l}");
+            printed.push_str(&l);
+            printed.push('\n');
+        }
+    }
+}
+
+impl Drop for Served {
+    /// The end of its input ends `serve`; this waits for it (the process this client started).
+    fn drop(&mut self) {
+        drop(self.input.take());
+        let _ = self.child.wait();
+    }
+}
+
+/// What `pqtlsn-sol serve` prints after a command that succeeded, and before the status of one
+/// that failed (`sol/client/src/bin/pqtlsn-sol.rs`).
+const SERVE_DONE: &str = "pqtlsn-sol serve: ok";
+const SERVE_FAILED: &str = "pqtlsn-sol serve: error";
 
 /// The JSON-RPC URL `pqtlsn-sol` takes for an endpoint as `chain_view` takes it.
 pub(crate) fn rpc_url(endpoint: &str) -> String {
@@ -305,12 +386,47 @@ impl SolClient {
             }
         };
         let first = a.rpc.split(',').map(str::trim).find(|e| !e.is_empty()).ok_or("--rpc: no endpoint")?;
-        Ok(Self { exe, rpc_url: rpc_url(first), program: a.program.clone(), keypair: a.keypair.clone(), flags: a.sol_flags() })
+        let mut c = Self {
+            exe,
+            rpc_url: rpc_url(first),
+            program: a.program.clone(),
+            keypair: a.keypair.clone(),
+            flags: a.sol_flags(),
+            serve: std::sync::Mutex::new(None),
+        };
+        let common: Vec<OsString> = [
+            "--rpc".into(),
+            c.rpc_url.clone().into(),
+            "--program".into(),
+            c.program.clone().into(),
+            "--keypair".into(),
+            c.keypair.clone().into_os_string(),
+        ]
+        .into_iter()
+        .chain(c.flags.iter().cloned())
+        .collect();
+        c.serve = std::sync::Mutex::new(Served::start(&c.exe, &common));
+        Ok(c)
     }
 
-    /// Run `pqtlsn-sol <cmd> --rpc .. --program .. --keypair .. <args>` (`show` without the keypair); its standard output is
+    /// Run `pqtlsn-sol <cmd> --rpc .. --program .. --keypair .. <args>`: through `serve` while it
+    /// serves, else as a process of its own (`show` without the keypair). Its standard output is
     /// echoed to standard error and returned.
     fn run(&self, cmd: &str, args: &[OsString]) -> Result<String, String> {
+        let utf8: Option<Vec<String>> = args.iter().map(|a| a.clone().into_string().ok()).collect();
+        if let (Ok(mut serve), Some(args)) = (self.serve.lock(), utf8) {
+            if let Some(s) = serve.as_mut() {
+                eprintln!("pqtlsn prove: pqtlsn-sol {cmd}");
+                match s.run(cmd, &args) {
+                    Some((printed, Ok(()))) => return Ok(printed),
+                    Some((_, Err(status))) => return Err(format!("pqtlsn-sol {cmd} failed ({status})")),
+                    None => {
+                        *serve = None;
+                        return Err(format!("pqtlsn-sol {cmd}: the serving process ended; its outcome is read from the chain"));
+                    }
+                }
+            }
+        }
         let mut c = std::process::Command::new(&self.exe);
         c.arg(cmd).arg("--rpc").arg(&self.rpc_url).arg("--program").arg(&self.program);
         if cmd != "show" {
@@ -334,7 +450,7 @@ impl SolClient {
 /// client post `Commit`, the records and `Seal`, and waits until this command's own view of the
 /// chain shows the commitment.
 struct ClientCommitter {
-    client: SolClient,
+    client: Arc<SolClient>,
     request: String,
     dir: PathBuf,
     view: Arc<RpcChain>,
@@ -535,7 +651,9 @@ fn read_data(a: &ProveArgs) -> Result<Option<Vec<u8>>, String> {
 
 pub(crate) fn prove(a: &ProveArgs) -> Result<(), String> {
     let a = &a.with_cluster()?;
-    let client = SolClient::new(a)?;
+    // One client for the whole request: the commitment's commands and the rest go through one
+    // `pqtlsn-sol serve`.
+    let client = Arc::new(SolClient::new(a)?);
     let commitment = if a.confirmed { pqtlsn_mpc::chain::Commitment::Confirmed } else { pqtlsn_mpc::chain::Commitment::Finalized };
     let genesis = a.cluster.as_deref().and_then(pqtlsn_sol_wire::cluster::named).map(|c| c.genesis);
     let view = Arc::new(chain_view(&a.rpc, &a.program, genesis, commitment)?);
@@ -580,7 +698,7 @@ pub(crate) fn prove(a: &ProveArgs) -> Result<(), String> {
 
     // 2. The session with the seat; the committer posts Commit, the records and Seal.
     let committer = ClientCommitter {
-        client: SolClient::new(a)?,
+        client: client.clone(),
         request: request.clone(),
         dir: session_dir.clone(),
         view: view.clone(),
@@ -705,16 +823,34 @@ pub(crate) fn prove(a: &ProveArgs) -> Result<(), String> {
         if let Some(seat_tok) = &a.seat_token {
             args.extend(["--seat-token".into(), seat_tok.into()]);
         }
-        client.run("settle", &args)?;
-        settled = true;
-        client.run("close-buffer", &["--request".into(), r()])?;
-        if data[rq::REQUESTER..rq::REQUESTER + 32] == me[..] {
-            let mut args = vec!["--request".into(), r()];
-            if let Some(tok) = &a.token {
-                args.extend(["--token".into(), tok.into()]);
+        // The requester (mode A) settles and closes its buffer and its request in one
+        // transaction: one wait for the cluster where the three commands take three. If that
+        // transaction is refused nothing of it landed, and the commands run one by one, which
+        // names the step that fails.
+        let mine = data[rq::REQUESTER..rq::REQUESTER + 32] == me[..];
+        let together = mine && {
+            let mut all = args.clone();
+            all.push("--close".into());
+            client.run("settle", &all).is_ok_and(|out| out.contains("settled and closed"))
+        };
+        if !together {
+            // Settled by the attempt above (a client without `--close` settles and no more), or not.
+            let now = view.account(&request_key).map_err(|e| e.to_string())?;
+            if now.as_deref().is_some_and(|d| d[rq::SETTLED] == 0) {
+                client.run("settle", &args)?;
             }
-            client.run("close-request", &args)?;
+            if view.account(&request_key).map_err(|e| e.to_string())?.is_some() {
+                client.run("close-buffer", &["--request".into(), r()])?;
+                if mine {
+                    let mut args = vec!["--request".into(), r()];
+                    if let Some(tok) = &a.token {
+                        args.extend(["--token".into(), tok.into()]);
+                    }
+                    client.run("close-request", &args)?;
+                }
+            }
         }
+        settled = true;
     }
     result["settled"] = settled.into();
     println!("{}", serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?);
@@ -780,6 +916,52 @@ mod tests {
             crate::redact_rpc("https://a.example/?api-key=K, https://b.example, 127.0.0.1:8899"),
             "https://a.example/…,https://b.example,127.0.0.1:8899"
         );
+    }
+
+    /// D4c: a request's commands go through one `pqtlsn-sol serve` (here a stand-in script that
+    /// speaks its protocol): each answered by what it printed and its status. A client without
+    /// `serve` runs a process a command; a `serve` that ends mid-command fails that command (its
+    /// fate unknown, never run again by the client) and the next ones run alone.
+    #[cfg(unix)]
+    #[test]
+    fn a_requests_commands_go_through_one_serving_client() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("pqtlsn-prove-serve-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = |name: &str, serve: &str| {
+            let p = dir.join(name);
+            let body = format!("#!/bin/sh\nif [ \"$1\" = serve ]; then\n{serve}\nfi\necho \"alone $1 $*\" | cut -c1-40\nexit 0\n");
+            std::fs::write(&p, body).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+        let serving = script(
+            "serving",
+            "case \"$*\" in *--keypair*) ;; *) exit 9;; esac\nwhile IFS= read -r l; do case \"$l\" in\n\
+             '[]') echo 'pqtlsn-sol serve: ok';;\n*fail*) echo printed; echo 'pqtlsn-sol serve: error 1';;\n*die*) exit 0;;\n\
+             *) echo \"got $l\"; echo 'pqtlsn-sol serve: ok';;\nesac; done; exit 0",
+        );
+        let older = script("older", "echo 'error: usage' >&2; exit 1");
+        let client = |exe: &std::path::Path| {
+            SolClient::new(
+                &parse(&["--cluster", "devnet", "--program", "11111111111111111111111111111111", "--sol-client", exe.to_str().unwrap()])
+                    .with_cluster()
+                    .unwrap(),
+            )
+            .unwrap()
+        };
+        let c = client(&serving);
+        assert!(c.serve.lock().unwrap().is_some(), "serving");
+        assert_eq!(c.run("open", &["--request".into(), "R".into()]).unwrap(), "got [\"open\",\"--request\",\"R\"]\n");
+        assert_eq!(c.run("settle", &["--fail".into()]).unwrap_err(), "pqtlsn-sol settle failed (exit status: 1)");
+        assert_eq!(c.run("show", &[]).unwrap(), "got [\"show\"]\n", "it serves on after a failure");
+        assert!(c.run("commit", &["--die".into()]).unwrap_err().contains("the serving process ended"));
+        assert!(c.serve.lock().unwrap().is_none());
+        assert!(c.run("open", &[]).unwrap().starts_with("alone open"), "then a process a command");
+        let c = client(&older);
+        assert!(c.serve.lock().unwrap().is_none(), "a client without serve");
+        assert!(c.run("open", &[]).unwrap().starts_with("alone open"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

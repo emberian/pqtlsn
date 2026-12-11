@@ -101,8 +101,9 @@ struct World {
     last_logs: Vec<String>,
     /// Send v1 transactions (SIMD-0385, up to 4,096 B) instead of legacy ones.
     v1: bool,
-    /// Encode `CreateRequest` as builds before the response check did (tag 42, no `check` byte):
-    /// for a program loaded from an earlier build.
+    /// Encode `CreateRequest` as builds before the response check did (tag 42, no `check` byte),
+    /// and `Seal` as builds before it named the response (the pad and salt only): for a program
+    /// loaded from an earlier build.
     legacy_create: bool,
 }
 
@@ -410,7 +411,11 @@ impl World {
 
     /// Seal `req`'s buffer as `p` with `s`'s pad and salt.
     fn seal(&mut self, req: Address, s: &canned::Session, p: &Keypair) -> Result<u64, String> {
-        let ix = self.ix.seal(p.pubkey(), req, &s.pad, &s.salt);
+        let mut ix = self.ix.seal(p.pubkey(), req, &s.pad, &s.salt, &s.buffer());
+        if self.legacy_create {
+            // An earlier build's `Seal`: the pad and salt, no response commitment.
+            ix.data.truncate(pqtlsn_sol_wire::ix::SEAL_LEN - 32);
+        }
         self.send("seal", &[ix], &[p])
     }
 
@@ -780,7 +785,8 @@ fn the_upload_is_the_commitment_sealed_once_whole_and_opened_by_anyone() {
     let mut bad = buf.clone();
     bad[s.records[0].len() + 2] = 0x01;
     w.upload(req, &bad, &p).unwrap();
-    assert!(w.seal(req, &s, &p).is_err(), "a second record header 17 03 01");
+    let e = w.send("seal", &[w.ix.seal(p.pubkey(), req, &s.pad, &s.salt, &bad)], &[&p]).unwrap_err();
+    assert!(e.contains("Custom(25)"), "a second record header 17 03 01, sealed as written: {e}");
     assert!(w.release(req, &s, 3).is_err(), "a release before the seal");
     let stranger = Keypair::new();
     w.svm.airdrop(&stranger.pubkey(), 1_000_000_000).unwrap();
@@ -832,8 +838,9 @@ fn the_upload_is_the_commitment_sealed_once_whole_and_opened_by_anyone() {
 
 /// Design row 4 (§2.4 NO_ANSWER): committed records that carry no HTTP response (a record with a
 /// flipped tag bit, a fatal alert, a body that stops short) cannot be told on-chain from an
-/// on-path party's doing, so they are nobody's fault: the prover fee goes back to the requester,
-/// and the seat, which released, is paid its fee.
+/// on-path party's doing, or from a seat's that spoiled the keys, so without the response check
+/// nobody is paid from them: both fees and their builders' shares go back to the requester (under
+/// the check the seat is paid: `a_checked_request_faults_only_what_the_prover_committed_against_its_check`).
 #[test]
 fn records_with_no_http_response_settle_as_no_answer() {
     let mut w = World::new();
@@ -867,9 +874,9 @@ fn records_with_no_http_response_settle_as_no_answer() {
         let (bp, br, e0, b0) = (w.balance(&w.prover_token), w.balance(&w.requester_token), w.earned(), w.built());
         w.settle_late(req).unwrap();
         assert_eq!(w.balance(&w.prover_token), bp, "{what}: no prover fee");
-        assert_eq!(w.balance(&w.requester_token) - br, PROVER_FEE + BUILDER_ON_PROVER, "{what}: the prover fee back, and its share");
-        assert_eq!(w.earned() - e0, SEAT_FEE, "{what}: a seat that released is paid");
-        assert_eq!(w.built() - b0, BUILDER_ON_SEAT, "{what}: the builders' share of the seat fee only");
+        assert_eq!(w.balance(&w.requester_token) - br, ESCROWED, "{what}: both fees back, and their shares");
+        assert_eq!(w.earned() - e0, 0, "{what}: unchecked, the seat is not paid from NO_ANSWER");
+        assert_eq!(w.built() - b0, 0, "{what}: nor the builders");
     }
 }
 
@@ -1030,7 +1037,7 @@ fn fees_are_the_requests_amounts_and_the_server_id_is_computed() {
     let ixs = [
         w.ix.commit(w.prover.pubkey(), req, w.seat, &s.statement.to_bytes(), s.buffer().len() as u32),
         w.ix.write(w.prover.pubkey(), req, 0, &[0; 8]),
-        w.ix.seal(w.prover.pubkey(), req, &s.pad, &s.salt),
+        w.ix.seal(w.prover.pubkey(), req, &s.pad, &s.salt, &s.buffer()),
         w.ix.open(w.payer.pubkey(), req, w.ix.pdas.buffer(&w.prover.pubkey(), &req), 64),
         w.ix.close_buffer(req, w.prover.pubkey()),
         w.ix.settle(req, w.seat, w.prover_token, w.requester_token, w.seat_token),
@@ -2978,7 +2985,7 @@ fn each_outcome_pays_the_builders_their_share_of_the_fees_paid_and_nothing_else(
     let pool: [(End, [u64; 4]); 5] = [
         (End::Fulfilled, [pf, sf, bp + bs, 0]),
         (End::Unanswered, [pf, sf, bp + bs, 0]),
-        (End::NoAnswer, [0, sf, bs, pf + bp]),
+        (End::NoAnswer, [0, 0, 0, ESCROWED]),
         (End::Uncommitted, [0, 0, 0, ESCROWED]),
         (End::SeatSilent, [0, 0, 0, ESCROWED]),
     ];
@@ -2993,7 +3000,7 @@ fn each_outcome_pays_the_builders_their_share_of_the_fees_paid_and_nothing_else(
     // all is escrowed or paid.
     for (nonce, seat_fee, end, want) in [
         (910u64, SEAT_FEE, End::Fulfilled, [0, sf, bs, 0]),
-        (911, SEAT_FEE, End::NoAnswer, [0, sf, bs, 0]),
+        (911, SEAT_FEE, End::NoAnswer, [0, 0, 0, sf + bs]),
         (912, SEAT_FEE, End::Uncommitted, [0, 0, 0, sf + bs]),
         (913, 0, End::Fulfilled, [0, 0, 0, 0]),
         (914, 19, End::Fulfilled, [0, 19, 0, 0]),
@@ -3146,7 +3153,7 @@ fn every_unit_escrowed_is_paid_out_for_random_fees() {
         let (bp, bs) = (pf * 500 / 10_000, sf * 500 / 10_000);
         let want = match end {
             End::Fulfilled | End::Unanswered => [pf, sf, bp + bs, 0],
-            End::NoAnswer => [0, sf, bs, pf + bp],
+            End::NoAnswer => [0, 0, 0, total],
             _ => [0, 0, 0, total],
         };
         assert_eq!(got, want, "fees ({pf}, {sf}), {end:?}");
@@ -3369,6 +3376,51 @@ impl World {
 
 fn result_code(d: &[u8]) -> u32 {
     u32::from_le_bytes(d[rq::RESULT_CODE..rq::RESULT_CODE + 4].try_into().unwrap())
+}
+
+/// System-read F3: `Seal` names `R`, so a write an RPC endpoint reported and dropped leaves a
+/// buffer the program refuses to seal, rather than one sealed, released and opened to a bad tag
+/// (under the check FAULTED, the bond forfeited, against a prover whose check passed every record
+/// it meant to commit). The missing write, then the same seal, commits and fulfils.
+#[test]
+fn a_seal_names_its_records_so_a_dropped_write_is_refused_not_sealed() {
+    let mut w = World::new();
+    let both = rq::CHECK_TAGS | rq::CHECK_CLOSE;
+    let mut spec = canned::Spec { close_notify: true, ..canned::Spec::new(&http(&body_of(4000))) };
+    spec.record_size = 3000;
+    let req = w.create_checked(600, &price_query(), both, rq::PAY_ON_ANSWER);
+    let sats = [0x61; 32];
+    let s = canned::session(&w.context(req), sats, [0x61; 32], canned::records(&spec, &sats));
+    let p = w.prover.insecure_clone();
+    let buf = s.buffer();
+    let ix = w.ix.commit(p.pubkey(), req, w.seat, &s.statement.to_bytes(), buf.len() as u32);
+    let create = w.create_buffer(req, buf.len(), &p);
+    w.send("commit", &[create, ix], &[&p]).unwrap();
+    let ws = writes(&buf, if w.v1 { WRITE_BYTES_V1 } else { WRITE_BYTES });
+    // A write inside a record: the buffer without it still tiles (only a tag fails), so nothing
+    // but `R` tells it from the records.
+    let dropped = (0..ws.len())
+        .find(|&i| {
+            let (off, bytes) = ws[i];
+            let mut holed = buf.clone();
+            holed[off as usize..off as usize + bytes.len()].fill(0);
+            pqtlsn_sol_wire::records::tile(&holed).is_some()
+        })
+        .expect("a write inside a record");
+    for (i, &(off, bytes)) in ws.iter().enumerate() {
+        if i != dropped {
+            w.send_paid("write", &[w.ix.write(p.pubkey(), req, off, bytes)], &p, &[]).unwrap();
+        }
+    }
+    let e = w.seal(req, &s, &p).unwrap_err();
+    assert!(e.contains("Custom(31)"), "a buffer missing a write: {e}");
+    assert_eq!(w.state(&req), rq::CLAIMED, "nothing sealed");
+    let (off, bytes) = ws[dropped];
+    w.send_paid("write", &[w.ix.write(p.pubkey(), req, off, bytes)], &p, &[]).unwrap();
+    w.seal(req, &s, &p).unwrap();
+    w.release(req, &s, 600).unwrap();
+    w.open(req).unwrap();
+    assert_eq!(w.state(&req), rq::FULFILLED);
 }
 
 /// Item 1 (response check, `rq::CHECK`): every outcome of a checked pool request, opened from
@@ -3705,4 +3757,120 @@ fn settlement_pays_out_exactly_the_escrow_and_the_bond_for_random_amounts() {
 /// then ends in `close_notify`.
 fn seal_bad_handshake(sats: &[u8; 32]) -> Vec<u8> {
     canned::seal(sats, 0, &[99, 0, 0, 1, 0], 22, 0)
+}
+
+/// What `pqtlsn-sol commit` and `pqtlsn-sol settle --close` send, against the program, as v1 and
+/// as legacy transactions. The upload plan ([`pqtlsn_sol_client::plan_upload`]): `Commit`, the
+/// response and `Seal` in one transaction when they fit, otherwise in three stages whose middle
+/// writes land in any order (here last first); either way the request ends committed to the very
+/// response, the seat's release lands and the answer opens. Then the requester's `Settle`,
+/// `CloseBuffer` and `CloseRequest` in one transaction: the prover and the seat are paid, and
+/// the request and its buffer are gone, their rent returned.
+#[test]
+fn the_planned_upload_and_the_one_transaction_close_do_what_the_separate_steps_do() {
+    use pqtlsn_sol_client::{legacy_size, plan_upload, v1_size};
+    for v1 in [true, false] {
+        let mut w = World::new();
+        w.v1 = v1;
+        for (i, size) in [200usize, 6 * 1024, 16 * 1024].into_iter().enumerate() {
+            let what = format!("v1 {v1}, a body of {size} B");
+            let nonce = 900 + i as u64;
+            let resp = http(&body_of(size));
+            let spec = canned::Spec::new(&resp);
+            let req = w.create_request(nonce, &price_query());
+            let sats = [nonce as u8 ^ 0x5c; 32];
+            let s = canned::session(&w.context(req), sats, [nonce as u8; 32], canned::records(&spec, &sats));
+            let (p, buf) = (w.prover.insecure_clone(), s.buffer());
+            let me = p.pubkey();
+            let head = vec![w.create_buffer(req, buf.len(), &p), w.ix.commit(me, req, w.seat, &s.statement.to_bytes(), buf.len() as u32)];
+            let seal = w.ix.seal(me, req, &s.pad, &s.salt, &buf);
+            let plan = {
+                let ix = &w.ix;
+                let fits = |ixs: &[Instruction]| if v1 { v1_size(ixs, &me) <= V1_MAX } else { legacy_size(ixs, &me) <= 1232 };
+                plan_upload(&head, &seal, &buf, if v1 { WRITE_BYTES_V1 } else { WRITE_BYTES }, |o, b| ix.write(me, req, o, b), fits)
+            };
+            // One transaction for the small response in a v1 transaction; the large one needs all
+            // three stages (head, middle writes, seal) in either kind.
+            match (v1, size) {
+                (true, 200) => assert_eq!(plan.len(), 1, "{what}: stages"),
+                (_, 16_384) => assert_eq!((plan.len(), plan[1].len() > 1), (3, true), "{what}: stages"),
+                _ => assert!(plan.len() <= 3, "{what}: stages"),
+            }
+            for stage in &plan {
+                for (label, ixs) in stage.iter().rev() {
+                    w.send_paid(label, ixs, &p, &[]).unwrap_or_else(|e| panic!("{what}: {e}"));
+                }
+            }
+            assert_eq!(w.state(&req), rq::COMMITTED, "{what}");
+            assert_eq!(w.data(&req)[rq::RESP_COMMIT..rq::RESP_COMMIT + 32], s.resp_commit, "{what}: the commitment is this response's");
+            w.release(req, &s, 10 + i as u32).unwrap();
+            w.open(req).unwrap();
+            assert_eq!(w.state(&req), rq::FULFILLED, "{what}");
+
+            let r = w.requester.insecure_clone();
+            let (d, buffer) = (w.data(&req), w.buffer_of(req));
+            let mut ixs = vec![w.ix.settle(req, w.seat, w.prover_token, w.requester_token, w.seat_token)];
+            ixs.extend(w.ix.close_settled(r.pubkey(), req, &d, w.requester_token).unwrap());
+            assert_eq!(ixs.len(), 3, "{what}: settle, close the buffer, close the request");
+            let (prover, seat) = (w.balance(&w.prover_token), w.balance(&w.seat_token));
+            let (rent, buffer_rent, submitter) = (w.lamports(&req), w.lamports(&buffer), w.lamports(&me));
+            assert!(rent > 0 && buffer_rent > 0);
+            w.send("settle+close", &ixs, &[&r]).unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert!(w.balance(&w.prover_token) > prover && w.balance(&w.seat_token) > seat, "{what}: the prover and the seat are paid");
+            assert_eq!((w.lamports(&req), w.lamports(&buffer)), (0, 0), "{what}: the request and its buffer are closed");
+            assert_eq!(w.lamports(&me), submitter + buffer_rent, "{what}: the buffer's rent back to its submitter");
+        }
+    }
+}
+
+/// The seat's release with the first `Open` in the same transaction (`Ix::release_and_open`, what
+/// `pqtlsn-sol release` sends): a response within `open_budget_after_release` is concluded by that
+/// one transaction; a larger one is left RELEASED with its first bytes opened (the room kept for
+/// the release is enough at the largest budget) and the usual opens conclude it. The outcome is
+/// the one the separate steps reach, and a release the program refuses lands nothing of the pair.
+#[test]
+fn the_release_carries_the_first_open() {
+    use pqtlsn_sol_client::{legacy_size, open_budget_after_release, v1_size};
+    let result = |d: &[u8]| {
+        (d[rq::STATE], d[rq::RESULT_KIND], d[rq::RESULT_CODE..rq::RESULT_CODE + 4].to_vec(), d[rq::RESULT_VALUE..rq::RESULT_VALUE + 128].to_vec())
+    };
+    for v1 in [true, false] {
+        let mut w = World::new();
+        w.v1 = v1;
+        for (i, size) in [200usize, 12 * 1024, 32 * 1024].into_iter().enumerate() {
+            let what = format!("v1 {v1}, a body of {size} B");
+            let nonce = 300 + i as u64;
+            let resp = http(&body_of(size));
+            let spec = canned::Spec::new(&resp);
+            let req = w.create_request(nonce, &price_query());
+            let sats = [nonce as u8 ^ 0x5c; 32];
+            let s = canned::session(&w.context(req), sats, [nonce as u8; 32], canned::records(&spec, &sats));
+            w.commit(req, &s).unwrap();
+            let rel = w.seat_release(req, &s);
+            let leaf = nonce as u32 * 2;
+            let sig = seat_key().sign(leaf, &rel.digest(&Keccak256), &[leaf as u8; 20]).unwrap();
+            let me = w.payer.pubkey();
+            let pair = |w: &World, masked: &[u8; 32]| {
+                w.ix.release_and_open(me, req, w.seat, masked, &sig, &w.data(&req)).expect("a committed request names its buffer")
+            };
+            let both = pair(&w, &rel.masked);
+            let fits = if v1 { v1_size(&both, &me) <= V1_MAX } else { legacy_size(&both, &me) <= 1232 };
+            assert!(fits, "{what}: the release and an open fit one transaction");
+            // Another masked secret under the same signature: the release is refused and the
+            // open with it, so the request stays committed.
+            let mut wrong = rel.masked;
+            wrong[0] ^= 1;
+            assert!(w.send("release+open", &pair(&w, &wrong), &[]).is_err(), "{what}: a wrong release");
+            assert_eq!(w.state(&req), rq::COMMITTED, "{what}: nothing of a refused pair landed");
+            let cu = w.send("release+open", &both, &[]).unwrap_or_else(|e| panic!("{what}: {e}"));
+            let whole = s.buffer().len() <= open_budget_after_release(1) as usize;
+            assert_eq!(w.state(&req), if whole { rq::FULFILLED } else { rq::RELEASED }, "{what}: {cu} CU");
+            assert_eq!(w.open(req).unwrap() == 0, whole, "{what}: opens after the seat's transaction");
+            // The same response through the separate steps, as another request.
+            let twin = happy(&mut w, nonce + 10, &spec);
+            assert_eq!(result(&w.data(&req)), result(&w.data(&twin)), "{what}: the outcome of the separate steps");
+            assert_eq!(w.state(&req), rq::FULFILLED, "{what}");
+            println!("{what}: release+open {cu} CU, buffer {} B", s.buffer().len());
+        }
+    }
 }

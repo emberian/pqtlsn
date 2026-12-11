@@ -42,6 +42,7 @@
 use crate::error::{MpcError, Result};
 use pqtlsn_crypto::platform::{sleep, Duration, Instant};
 use pqtlsn_sol_wire::account::request;
+use pqtlsn_sol_wire::combos;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
@@ -150,7 +151,15 @@ pub struct Registration {
     /// The response check the request demands ([`request::CHECK`]): a session for it must run at
     /// least that check ([`Registration::allows`]), and a committed record it refuses is FAULTED.
     pub check: u8,
+    /// Who commits ([`request::MODE`]) and when the prover is paid ([`request::PROVER_PAY`]): the
+    /// rest of the policy ([`Registration::policy`]).
+    pub mode: u8,
+    pub prover_pay: u8,
 }
+
+/// The verdict a seat sends, and the reason both sides give, for a request account whose policy
+/// bytes no axis of the table of combinations has (an account of another build of the program).
+pub const UNKNOWN_POLICY: (&str, &str) = ("UnknownPolicy", "the request account holds a policy this build does not know");
 
 fn at<const N: usize>(b: &[u8], i: usize) -> Option<[u8; N]> {
     b.get(i..i + N)?.try_into().ok()
@@ -182,57 +191,46 @@ impl Registration {
             fact_digest: at(b, request::FACT_DIGEST)?,
             seat_fee: u64::from_le_bytes(at(b, request::SEAT_FEE)?),
             check: request::check(b)?,
+            mode: *b.get(request::MODE)?,
+            prover_pay: request::prover_pay(b)?,
         })
     }
 
-    /// Whether the request's policy allows a session under `cfg`: its request split is the
-    /// request's shape (a joint request, a proved tail or a prover-held tail, each only where it is
-    /// implemented), by the rule the program applies at `Commit`
-    /// ([`request::shape_allows`], [`request::policy_allows`]); and the session runs at least the
-    /// response check the request demands ([`request::CHECK`]: under [`request::CHECK_TAGS`] the
-    /// records checked, under [`request::CHECK_CLOSE`] also the final `close_notify`), so the
-    /// prover's commit rule is never weaker than the rule `Open` faults by. Nothing is forced on
-    /// the requester: a seat refuses a split the request did not ask for, before any work, and a
-    /// prover a request it would commit unchecked.
+    /// The request's policy on the axes of the table of combinations
+    /// ([`pqtlsn_sol_wire::combos::Request`]); `None` for bytes no axis has, or a number of
+    /// queries its disclosure does not ask.
+    #[must_use]
+    pub fn policy(&self) -> Option<combos::Request> {
+        let p = combos::Request::of(self.mode, self.disclosure, self.fact_subject, self.shape, self.check, self.prover_pay)?;
+        let (least, most) = p.disclosure.queries();
+        (least..=most).contains(&self.n_queries).then_some(p)
+    }
+
+    /// The verdict on a session under `cfg` for this request, by the one table every component
+    /// shares ([`combos::serve`]: the program applies it to the statement at `Commit`, so a seat
+    /// that admits a session by it never works for a statement the program refuses): `Err` with
+    /// the name of the rule that refuses it (the verdict a seat's hello sends) and its message.
+    /// Nothing is forced on the requester: a seat refuses a split the request did not ask for,
+    /// before any work, and a prover a request it would commit unchecked.
+    ///
+    /// # Errors
+    ///
+    /// The rule's name and message ([`UNKNOWN_POLICY`] for a policy the table cannot read).
+    pub fn verdict(&self, cfg: &crate::session::Config) -> std::result::Result<(), (&'static str, &'static str)> {
+        let policy = self.policy().ok_or(UNKNOWN_POLICY)?;
+        combos::serve(&policy, &cfg.axes()).map_err(|rule| (rule.name(), rule.why()))
+    }
+
+    /// Whether the table of combinations has a session under `cfg` for this request.
     #[must_use]
     pub fn allows(&self, cfg: &crate::session::Config) -> bool {
-        self.allows_shape(cfg) && self.covers_check(cfg) && self.check_reads_split(cfg)
-    }
-
-    /// The request's shape and policy allow the session's request split and engine.
-    #[must_use]
-    pub fn allows_shape(&self, cfg: &crate::session::Config) -> bool {
-        let engine = cfg.key_exchange.engine_byte(cfg.engine);
-        request::shape_allows(self.shape, cfg.request_split.id())
-            && request::policy_allows(self.shape, self.disclosure, engine, self.n_queries, self.fact_subject)
-    }
-
-    /// The session runs at least the response check the request demands.
-    #[must_use]
-    pub fn covers_check(&self, cfg: &crate::session::Config) -> bool {
-        cfg.response_check as u8 & self.check == self.check
-    }
-
-    /// The request's response check can read the session's response: under it, the request split
-    /// does not ask the server to update its keys ([`request::check_allows_split`]; the program
-    /// refuses it at `Commit`).
-    #[must_use]
-    pub fn check_reads_split(&self, cfg: &crate::session::Config) -> bool {
-        request::check_allows_split(self.check, cfg.request_split.id())
+        self.verdict(cfg).is_ok()
     }
 
     /// Why [`Self::allows`] refuses `cfg`, if it does.
     #[must_use]
     pub fn refusal(&self, cfg: &crate::session::Config) -> Option<&'static str> {
-        if !self.allows_shape(cfg) {
-            Some("the request account's shape does not allow this request split or engine")
-        } else if !self.covers_check(cfg) {
-            Some("the request account demands a response check this session does not run")
-        } else if !self.check_reads_split(cfg) {
-            Some("the request account's response check cannot read a response after a server KeyUpdate this session asks for")
-        } else {
-            None
-        }
+        self.verdict(cfg).err().map(|(_, why)| why)
     }
 
     /// The seat's release is on-chain: it alone moves a committed request on (to RELEASED, or under
@@ -1130,7 +1128,8 @@ mod tests {
 
     /// A request's response check (`request::CHECK`) admits only a session running at least that
     /// check: a seat refuses at its hello, and a prover before its request record, a session whose
-    /// commit rule would be weaker than the rule the program faults by.
+    /// commit rule would be weaker than the rule the program faults by. The verdicts are the
+    /// table's ([`combos::serve`]); this pins the ones the reviews found missing.
     #[test]
     fn a_checked_request_allows_only_a_session_running_its_check() {
         use crate::session::{Config, Mode, ResponseCheck};
@@ -1144,6 +1143,7 @@ mod tests {
             a[request::CHECK] = check;
             Registration::read(&a).unwrap()
         };
+        let rule = |r: &Registration, c: &Config| r.verdict(c).err().map(|(name, _)| name);
         let both = request::CHECK_TAGS | request::CHECK_CLOSE;
         for (check, run, ok) in [
             (0, ResponseCheck::Off, true),
@@ -1157,8 +1157,11 @@ mod tests {
             let c = Config { response_check: run, ..cfg };
             assert_eq!(reg(check).allows(&c), ok, "request check {check}, session {run:?}");
             // A refusal names the response check, not the shape the session does have.
-            assert_eq!(reg(check).refusal(&c).is_none(), ok);
-            assert!(reg(check).allows_shape(&c), "request check {check}, session {run:?}");
+            assert_eq!(rule(&reg(check), &c), (!ok).then_some("CheckNotRun"));
+            // System read F4: the program opens only ChaCha20-Poly1305.
+            let aes = Config { suite: CipherSuite::Aes128GcmSha256, response_check: ResponseCheck::Off, ..c };
+            assert_eq!(rule(&reg(0), &aes), Some("ChainSuite"), "an AES session can never be committed");
+            assert_eq!(aes.check(), Err(combos::Rule::ChainSuite.why()), "and the prover refuses its own configuration before it dials");
         }
         assert_eq!(
             reg(both).refusal(&Config { response_check: ResponseCheck::Tags, ..cfg }),
@@ -1167,15 +1170,32 @@ mod tests {
         // System-read F5: a split asking the server to update its keys can never pass the check
         // (the server answers under the next secret, the check reads under the first).
         let mut tail = reg(request::CHECK_TAGS);
+        tail.mode = request::MODE_SELF;
         tail.shape = request::SHAPE_PROVER_TAIL;
         for (ask_server, ok) in [(false, true), (true, false)] {
             let c = Config { response_check: ResponseCheck::Tags, request_split: crate::keyupdate::RequestSplit::ProverTail { ask_server }, ..cfg };
-            assert!(tail.allows_shape(&c) && tail.covers_check(&c), "ask_server {ask_server}");
-            assert_eq!(tail.allows(&c), ok, "ask_server {ask_server}");
+            assert_eq!(rule(&tail, &c), (!ok).then_some("CheckAsksServer"), "ask_server {ask_server}");
             let mut unchecked = tail;
             unchecked.check = 0;
             assert!(unchecked.allows(&Config { response_check: ResponseCheck::Off, ..c }), "without the check, ask_server {ask_server}");
         }
+        // A pool request with a tail is not a policy the program makes; a seat works for none.
+        tail.mode = request::MODE_POOL;
+        assert_eq!(
+            rule(
+                &tail,
+                &Config {
+                    response_check: ResponseCheck::Tags,
+                    request_split: crate::keyupdate::RequestSplit::ProverTail { ask_server: false },
+                    ..cfg
+                }
+            ),
+            Some("PoolTail")
+        );
+        // Bytes no axis has: another build's account.
+        let mut unknown = reg(0);
+        unknown.shape = 9;
+        assert_eq!(unknown.verdict(&cfg), Err(UNKNOWN_POLICY));
         let mut faulted = reg(both);
         faulted.state = request::FAULTED;
         assert!(faulted.released(), "a FAULTED request was released: the seat's work is done");

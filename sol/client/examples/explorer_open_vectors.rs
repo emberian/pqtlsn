@@ -44,7 +44,7 @@ fn main() {
         Query::json(b"application/json", &[Seg::Key(b"nope")], TYPE_NUMBER, 1 << 20, true).unwrap(),
         Query::json(b"text/plain", &[Seg::Key(b"data")], TYPE_NUMBER, 1 << 20, false).unwrap(),
     ];
-    let mut gen = open_concludes::Rng(0x5eed_0f_ce11_0001);
+    let mut gen = open_concludes::Rng(0x5e_ed0f_ce11_0001);
     // This file's own choices (secret, check, queries), apart from the generator's stream.
     let mut s = 0x2545_f491_4f6c_dd1du64;
     let mut pick = move |n: u64| {

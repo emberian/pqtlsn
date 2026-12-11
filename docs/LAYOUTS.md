@@ -225,8 +225,9 @@ Length: 487 bytes.
 | 0 | 1 | `tag` | u8 |
 | 1 | 32 | `pad` | 32 |
 | 33 | 32 | `salt` | 32 |
+| 65 | 32 | `resp_commit` | 32 (R: the buffer's Keccak-256) |
 
-Length: 65 bytes.
+Length: 97 bytes.
 
 ### `WRITE` data
 

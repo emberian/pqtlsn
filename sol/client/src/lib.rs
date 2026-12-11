@@ -326,11 +326,14 @@ impl Ix {
         self.ix(vec![rs(submitter), r(req), w(self.pdas.buffer(&submitter, &req))], d)
     }
 
-    /// The submitter seals the buffer: `R = Keccak-256(buffer)`, and the pad with the salt that
-    /// open the statement's pad commitment (both zero under a fact); the request committed.
-    pub fn seal(&self, submitter: Address, req: Address, pad: &[u8; 32], salt: &[u8; 32]) -> Instruction {
+    /// The submitter seals the buffer as holding `records` (the session's, concatenated): the
+    /// program refuses it unless `Keccak-256(buffer)` is theirs, `R`, whatever an RPC endpoint
+    /// reported of the writes; and the pad with the salt that open the statement's pad commitment
+    /// (both zero under a fact); the request committed.
+    pub fn seal(&self, submitter: Address, req: Address, pad: &[u8; 32], salt: &[u8; 32], records: &[u8]) -> Instruction {
+        let commitment = pqtlsn_sol_wire::records::buffer_commitment(&Keccak256, &[records]);
         let mut d = vec![0u8; ix::SEAL_LEN];
-        let n = ix::seal(&mut d, pad, salt).expect("buffer is SEAL_LEN");
+        let n = ix::seal(&mut d, pad, salt, &commitment).expect("buffer is SEAL_LEN");
         d.truncate(n);
         self.ix(vec![rs(submitter), w(req), r(self.pdas.buffer(&submitter, &req))], d)
     }
@@ -373,6 +376,30 @@ impl Ix {
         let n = ix::release(&mut d, masked, sig).expect("buffer is RELEASE_LEN");
         d.truncate(n);
         self.ix(vec![rs(payer), w(req), w(seat)], d)
+    }
+
+    /// [`Ix::release`] and the first `Open` of the request whose account bytes are `d`, for one
+    /// transaction: the program opens the sealed buffer from the secret the release reveals, so
+    /// nothing waits for the release to be seen before the answer is read, and a response of up to
+    /// [`open_budget_after_release`] bytes is concluded by the seat's one transaction. `Open` is
+    /// anyone's and adds nothing the seat vouches for: it reads the buffer the submitter sealed.
+    /// `None` if `d` is not a request with a buffer.
+    #[must_use]
+    pub fn release_and_open(
+        &self,
+        payer: Address,
+        req: Address,
+        seat: Address,
+        masked: &[u8; 32],
+        sig: &[u8; 868],
+        d: &[u8],
+    ) -> Option<[Instruction; 2]> {
+        let buffer: [u8; 32] = d.get(request::BUFFER..request::BUFFER + 32)?.try_into().ok()?;
+        if buffer == [0; 32] {
+            return None;
+        }
+        let budget = open_budget_after_release(usize::from(*d.get(request::N_QUERIES)?));
+        Some([self.release(payer, req, seat, masked, sig), self.open(payer, req, Address::new_from_array(buffer), budget)])
     }
 
     /// The submitter's `PostFact` (`pqtlsn_sol_wire::fact::POST_FACT`): the fact it claims,
@@ -480,23 +507,102 @@ pub const WRITE_BYTES: usize = 950;
 /// instruction's header (4), its three account indices, and the write's tag and offset (5).
 pub const WRITE_BYTES_V1: usize = V1_MAX - 254;
 
-/// Ciphertext bytes one `Open` transaction asks for: about 91 CU a byte, within [`CU_LIMIT`].
-pub const OPEN_BUDGET: u32 = 14_336;
-
-/// [`OPEN_BUDGET`] for a request of `n_queries` queries, each fed every byte: opening costs about
-/// 72 CU a byte plus 17 a byte for each query (measured, LiteSVM, 16.5 kB fixture), so the bytes
-/// one transaction opens scale by `89 / (72 + 17 n)`, in whole 64-byte chunks.
-#[must_use]
-pub fn open_budget(n_queries: usize) -> u32 {
-    let n = n_queries.clamp(1, request::MAX_QUERIES) as u32;
-    (OPEN_BUDGET * 89 / (72 + 17 * n)) & !63
-}
+/// The open budgets, shared with the seat that posts from the main workspace
+/// (`pqtlsn-cli`'s attested seat) and defined beside the `Open` encoding.
+pub use pqtlsn_sol_wire::ix::{open_budget, open_budget_after_release, OPEN_BUDGET, RELEASE_ROOM};
 
 /// The writes that upload `buf` (the records as the wire carried them), at most `max` bytes each:
 /// `(offset, bytes)`, in any order.
 #[must_use]
 pub fn writes(buf: &[u8], max: usize) -> Vec<(u32, &[u8])> {
     buf.chunks(max).enumerate().map(|(i, c)| ((i * max) as u32, c)).collect()
+}
+
+/// One transaction of an upload plan: what it is called in the client's output, and its
+/// instructions.
+pub type UploadTx = (&'static str, Vec<Instruction>);
+
+/// The transactions that put a submitter's commitment on-chain, in stages: the transactions of
+/// one stage are independent and go out together, and a stage goes out once the one before it
+/// has landed. Every stage is a wait for the cluster (a slot or more), so the plan has as few as
+/// `fits` allows (whether one transaction carries these instructions: [`v1_size`] or
+/// [`legacy_size`] against the cluster's limit):
+///
+/// * everything in one transaction when it fits (in a v1 transaction a response of about 3 kB):
+///   `head`, one write of `buf`, `seal`;
+/// * otherwise `head` with the first bytes of `buf`; then the writes of the middle, at most
+///   `max_write` bytes each, together; then the last bytes with `seal`.
+///
+/// `head` is what must land before any write (the buffer's creation and `Commit`; empty when the
+/// request already holds this commitment), `seal` is `Seal`, and `write(offset, bytes)` builds a
+/// `Write`. The program takes `Commit`, `Write` and `Seal` in one transaction as it takes them in
+/// three: each requires the request claimed and unsealed, and only `Seal` changes that. The pad
+/// travels with `Seal` either way; a transaction that fails as a whole publishes it with nothing
+/// sealed, which is the case the program's `Seal` already answers (only the submitter writes and
+/// seals, and it seals the records it held before the pad left it).
+#[must_use]
+pub fn plan_upload(
+    head: &[Instruction],
+    seal: &Instruction,
+    buf: &[u8],
+    max_write: usize,
+    write: impl Fn(u32, &[u8]) -> Instruction,
+    fits: impl Fn(&[Instruction]) -> bool,
+) -> Vec<Vec<UploadTx>> {
+    // `before`, a write of the first `n` of `bytes` at `offset` (none for `n = 0`), `after`.
+    let tx = |before: &[Instruction], offset: usize, bytes: &[u8], n: usize, after: &[Instruction]| {
+        let mut v = before.to_vec();
+        if n > 0 {
+            v.push(write(offset as u32, &bytes[..n]));
+        }
+        v.extend_from_slice(after);
+        v
+    };
+    // The most leading bytes of `bytes` one transaction carries between `before` and `after`
+    // (a transaction's size depends on the write's length, not on its offset or content).
+    let room = |before: &[Instruction], bytes: &[u8], after: &[Instruction]| {
+        let (mut lo, mut hi) = (0, bytes.len().min(max_write));
+        if fits(&tx(before, 0, bytes, hi, after)) {
+            return hi;
+        }
+        while hi - lo > 1 {
+            let mid = lo + (hi - lo) / 2;
+            if fits(&tx(before, 0, bytes, mid, after)) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    };
+    let seal = std::slice::from_ref(seal);
+    if room(head, buf, seal) == buf.len() {
+        let label = if head.is_empty() { "write+seal" } else { "commit+write+seal" };
+        return vec![vec![(label, tx(head, 0, buf, buf.len(), seal))]];
+    }
+    let mut stages = Vec::new();
+    let first = if head.is_empty() { 0 } else { room(head, buf, &[]) };
+    if !head.is_empty() {
+        stages.push(vec![(if first > 0 { "commit+write" } else { "commit" }, tx(head, 0, buf, first, &[]))]);
+    }
+    let rest = &buf[first..];
+    let last = room(&[], rest, seal);
+    let middle = rest.len() - last;
+    if middle > 0 {
+        stages.push(rest[..middle].chunks(max_write).enumerate().map(|(i, c)| ("write", vec![write((first + i * max_write) as u32, c)])).collect());
+    }
+    stages.push(vec![(if last > 0 { "write+seal" } else { "seal" }, tx(&[], first + middle, &rest[middle..], last, seal))]);
+    stages
+}
+
+/// The size of a legacy transaction of `ixs` paid by `payer` alone, with the compute budget every
+/// legacy transaction of these clients carries ([`compute_budget`] of [`CU_LIMIT`]).
+#[must_use]
+pub fn legacy_size(ixs: &[Instruction], payer: &Address) -> usize {
+    let mut all = compute_budget(CU_LIMIT);
+    all.extend_from_slice(ixs);
+    let tx = solana_transaction::Transaction::new_unsigned(solana_message::Message::new(&all, Some(payer)));
+    wincode::serialized_size(&tx).map_or(usize::MAX, |n| n as usize)
 }
 
 /// The largest v1 transaction, serialized.
@@ -614,5 +720,59 @@ mod tests {
         assert_eq!(template_room(&ixs(request::MAX_TEMPLATE), &me, request::MAX_TEMPLATE), room);
         assert_eq!(v1_size(&ixs(room), &me), V1_MAX);
         assert!(v1_size(&ixs(room + 1), &me) > V1_MAX);
+    }
+
+    /// The upload plan ([`plan_upload`]), for v1 and legacy transactions, a first commitment and
+    /// one resumed after `Commit` landed: every transaction fits its limit; the head is the first
+    /// stage's one transaction and the seal ends the last stage's one transaction; the writes
+    /// cover the buffer exactly, each byte once; there are at most three stages, and a response of
+    /// 3,000 bytes (a small JSON answer with its headers) is one v1 transaction where it took
+    /// three in a row.
+    #[test]
+    fn an_upload_plan_covers_the_buffer_once_in_at_most_three_stages() {
+        let ix = Ix::new(Address::new_from_array([9; 32]));
+        let (me, req, seat) = (Address::new_from_array([1; 32]), Address::new_from_array([2; 32]), Address::new_from_array([3; 32]));
+        for v1 in [true, false] {
+            let max_write = if v1 { WRITE_BYTES_V1 } else { WRITE_BYTES };
+            let fits = |ixs: &[Instruction]| if v1 { v1_size(ixs, &me) <= V1_MAX } else { legacy_size(ixs, &me) <= LEGACY_MAX };
+            for len in [22usize, 200, 949, 950, 951, 1_600, 3_000, 3_100, 3_841, 3_842, 3_843, 5_000, 20_000, 100_000] {
+                let buf: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+                for committed in [false, true] {
+                    let head = if committed {
+                        Vec::new()
+                    } else {
+                        vec![
+                            ix.create_buffer(me, req, len as u32, 1),
+                            ix.commit(me, req, seat, &[7; pqtlsn_sol_wire::statement::STATEMENT_LEN], len as u32),
+                        ]
+                    };
+                    let seal = ix.seal(me, req, &[1; 32], &[2; 32], &buf);
+                    let plan = plan_upload(&head, &seal, &buf, max_write, |o, b| ix.write(me, req, o, b), fits);
+                    let what = format!("v1 {v1} len {len} committed {committed}");
+                    assert!((1..=3).contains(&plan.len()), "{what}: {} stages", plan.len());
+                    assert!(plan.iter().flatten().all(|(_, ixs)| fits(ixs)), "{what}: a transaction over the limit");
+                    assert_eq!(plan.last().unwrap().len(), 1, "{what}: the seal's stage is one transaction");
+                    assert!(committed || plan[0].len() == 1, "{what}: the head's stage is one transaction");
+                    let all: Vec<&Instruction> = plan.iter().flatten().flat_map(|(_, ixs)| ixs).collect();
+                    assert!(all[..head.len()].iter().zip(&head).all(|(a, b)| *a == b), "{what}: the head comes first");
+                    assert_eq!(*all.last().unwrap(), &seal, "{what}: the seal comes last");
+                    let mut seen = vec![0u8; len];
+                    let mut rebuilt = vec![0u8; len];
+                    for w in &all[head.len()..all.len() - 1] {
+                        assert_eq!(w.data[0], ix::WRITE, "{what}: only writes between the head and the seal");
+                        let at = u32::from_le_bytes(w.data[1..5].try_into().unwrap()) as usize;
+                        let bytes = &w.data[5..];
+                        assert!(!bytes.is_empty() && bytes.len() <= max_write, "{what}");
+                        rebuilt[at..at + bytes.len()].copy_from_slice(bytes);
+                        seen[at..at + bytes.len()].iter_mut().for_each(|s| *s += 1);
+                    }
+                    assert!(seen.iter().all(|s| *s == 1), "{what}: every byte written once");
+                    assert_eq!(rebuilt, buf, "{what}");
+                    if v1 && !committed {
+                        assert_eq!(plan.len() == 1, len <= 3_000, "{what}: one transaction when it fits");
+                    }
+                }
+            }
+        }
     }
 }

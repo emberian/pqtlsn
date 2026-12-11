@@ -37,8 +37,10 @@
 //!                            of the credential in the template)
 //! pqtlsn-sol claim           --rpc URL --program ID --keypair FILE --request ADDR
 //! pqtlsn-sol commit          --rpc URL --program ID --keypair FILE --request ADDR --session DIR [--finalized]
-//! pqtlsn-sol release         --rpc URL --program ID --keypair FILE --request ADDR --file FILE [--legacy]
-//!                            (a fact's release file is the signature alone, 868 B: `FactRelease`)
+//! pqtlsn-sol release         --rpc URL --program ID --keypair FILE --request ADDR --file FILE [--legacy] [--release-only]
+//!                            (a fact's release file is the signature alone, 868 B: `FactRelease`; a secret's
+//!                            release is sent with the first `Open` in the same transaction, so a small response
+//!                            is concluded by it, unless `--release-only` or the two do not fit one transaction)
 //! pqtlsn-sol post-fact       --rpc URL --program ID --keypair FILE --request ADDR
 //!                            (--file FILE | --output 0|1 [--subject TEXT] [--subject-type T] [--date UNIX])
 //!                            (the submitter's `PostFact`: `--file` as `pqtlsn prove` writes it, fact.bin)
@@ -46,8 +48,10 @@
 //!                            it is about, and whether the seat's release concluded it)
 //! pqtlsn-sol open            --rpc URL --program ID --keypair FILE --request ADDR --session DIR [--wait-s N] [--legacy]
 //! pqtlsn-sol settle          --rpc URL --program ID --keypair FILE --request ADDR [--prover-token ADDR]
-//!                            [--requester-token ADDR] [--seat-token ADDR] (a token account of the seat's owner;
-//!                            each omitted one is its party's DREGG associated token account)
+//!                            [--requester-token ADDR] [--seat-token ADDR] [--close] (a token account of the seat's owner;
+//!                            each omitted one is its party's DREGG associated token account;
+//!                            `--close`, by the requester: settle, close the buffer and close the
+//!                            request in one transaction)
 //! pqtlsn-sol close-request   --rpc URL --program ID --keypair FILE --request ADDR [--token ADDR]
 //!                            (the requester at once, anyone after CLOSE_GRACE: --token is then the
 //!                            requester's token account; the rent goes back to whoever paid it)
@@ -62,6 +66,10 @@
 //!                            (`show` and `fact` print only an account the program owns at the
 //!                            request address of the requester and nonce it records)
 //! pqtlsn-sol local-accounts  --out DIR --owner PUBKEY          (account files for solana-test-validator)
+//! pqtlsn-sol serve          [options given to every command]   (then one command a line on standard input,
+//!                            a JSON array: `["commit","--request","ADDR","--session","DIR"]`; after each
+//!                            `pqtlsn-sol serve: ok` or `pqtlsn-sol serve: error STATUS`; one process
+//!                            and one connection to each endpoint for all of them: `pqtlsn prove`'s)
 //! pqtlsn-sol consumer-init   --rpc URL --program ID --keypair FILE --consumer PROG --name HOST --spki HEX
 //!                            --template-file FILE --seat ADDR [--prover-fee N] [--seat-fee N]
 //!                            [--deadline-slots N] [--claim-window N] --url URL --pointer /a/b [--type ..]
@@ -108,7 +116,10 @@
 
 use pqtlsn_crypto::{jorts::JortsKey, keccak::Keccak256};
 use pqtlsn_sol_client::rpc::{Res, Rpc};
-use pqtlsn_sol_client::{canned, dregg_mint, token, token_2022, v1_transaction, Ix, Pdas, LEGACY_MAX, WRITE_BYTES, WRITE_BYTES_V1};
+use pqtlsn_sol_client::{
+    canned, dregg_mint, legacy_size, plan_upload, token, token_2022, v1_size, v1_transaction, Ix, Pdas, UploadTx, LEGACY_MAX, V1_MAX, WRITE_BYTES,
+    WRITE_BYTES_V1,
+};
 use pqtlsn_sol_extract::{Query, Seg, TYPE_BOOL, TYPE_NUMBER, TYPE_RAW, TYPE_STRING};
 use pqtlsn_sol_wire::account::request as rq;
 use pqtlsn_sol_wire::account::seat as st;
@@ -212,6 +223,33 @@ impl Ctx {
         self.submit(label, &bytes, commitment, "v1")
     }
 
+    /// Whether one transaction of the kind this cluster takes ([`Ctx::send_large`]) carries `ixs`.
+    fn fits(&self, ixs: &[Instruction]) -> bool {
+        let me = self.payer.pubkey();
+        if self.v1 {
+            v1_size(ixs, &me) <= V1_MAX
+        } else {
+            legacy_size(ixs, &me) <= LEGACY_MAX
+        }
+    }
+
+    /// Send the transactions of one stage of an upload ([`plan_upload`]: they are independent)
+    /// together, at most [`TOGETHER`] at a time, and wait for every one at `commitment`.
+    fn send_stage(&self, stage: &[UploadTx], commitment: &str) -> Res<()> {
+        for wave in stage.chunks(TOGETHER) {
+            if let [(label, ixs)] = wave {
+                self.send_large(label, ixs, commitment)?;
+                continue;
+            }
+            let sent: Vec<Res<(u64, usize)>> = std::thread::scope(|s| {
+                let running: Vec<_> = wave.iter().map(|(label, ixs)| s.spawn(move || self.send_large(label, ixs, commitment))).collect();
+                running.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("a sending thread panicked".into()))).collect()
+            });
+            sent.into_iter().collect::<Res<Vec<_>>>()?;
+        }
+        Ok(())
+    }
+
     fn submit(&self, label: &str, bytes: &[u8], commitment: &str, version: &str) -> Res<(u64, usize)> {
         let t = Instant::now();
         let cu = self.rpc.send(bytes, commitment).map_err(|e| format!("{label}: {e}"))?;
@@ -219,6 +257,10 @@ impl Ctx {
         Ok((cu, bytes.len()))
     }
 }
+
+/// Transactions of one upload stage in flight at once ([`Ctx::send_stage`]): each polls for its
+/// own confirmation, and a public endpoint limits a client's request rate.
+const TOGETHER: usize = 8;
 
 fn read(dir: &Path, name: &str) -> Res<Vec<u8>> {
     std::fs::read(dir.join(name)).map_err(|e| format!("{}: {e}", dir.join(name).display()))
@@ -266,22 +308,30 @@ fn commit(a: &Args) -> Res<()> {
         println!("commit: this statement is already committed and sealed");
         return Ok(());
     }
-    if ours {
+    let head = if ours {
         println!("commit: this statement is already committed; writing and sealing");
+        Vec::new()
     } else {
         let create = c.ix.create_buffer(me, req, buf.len() as u32, c.rpc.rent_exempt(rq::BUFFER_HEAD + buf.len())?);
-        c.send("commit", &[create, c.ix.commit(me, req, seat, &st, buf.len() as u32)], "confirmed")?;
-    }
-    upload_and_seal(&c, req, &buf, &pad, &salt, level)
+        vec![create, c.ix.commit(me, req, seat, &st, buf.len() as u32)]
+    };
+    upload_and_seal(&c, &head, req, &buf, &pad, &salt, level)
 }
 
-/// Write the response into the request's buffer (the writes are independent; sent one after the
-/// other here) and seal it at `level` with the pad: the seat releases on the sealed buffer.
-fn upload_and_seal(c: &Ctx, req: Address, buf: &[u8], pad: &[u8; 32], salt: &[u8; 32], level: &str) -> Res<()> {
-    for (offset, bytes) in pqtlsn_sol_client::writes(buf, if c.v1 { WRITE_BYTES_V1 } else { WRITE_BYTES }) {
-        c.send_large("write", &[c.ix.write(c.payer.pubkey(), req, offset, bytes)], "confirmed")?;
+/// After `head` (the buffer's creation and `Commit`, or nothing when they have landed), write the
+/// response into the request's buffer and seal it at `level` with the pad: the seat releases on
+/// the sealed buffer. In as few waits for the cluster as the transaction size allows
+/// ([`plan_upload`]): one transaction when everything fits, else the head with the first bytes,
+/// the middle writes together, and the last bytes with the seal.
+fn upload_and_seal(c: &Ctx, head: &[Instruction], req: Address, buf: &[u8], pad: &[u8; 32], salt: &[u8; 32], level: &str) -> Res<()> {
+    let me = c.payer.pubkey();
+    let seal = c.ix.seal(me, req, pad, salt, buf);
+    let max_write = if c.v1 { WRITE_BYTES_V1 } else { WRITE_BYTES };
+    let stages = plan_upload(head, &seal, buf, max_write, |offset, bytes| c.ix.write(me, req, offset, bytes), |ixs| c.fits(ixs));
+    let last = stages.len() - 1;
+    for (i, stage) in stages.iter().enumerate() {
+        c.send_stage(stage, if i == last { level } else { "confirmed" })?;
     }
-    c.send("seal", &[c.ix.seal(c.payer.pubkey(), req, pad, salt)], level)?;
     Ok(())
 }
 
@@ -307,7 +357,20 @@ fn release(a: &Args) -> Res<()> {
     }
     let masked: [u8; 32] = f[..32].try_into().unwrap();
     let sig: [u8; 868] = f[32..].try_into().unwrap();
-    c.send_large("release", &[c.ix.release(c.payer.pubkey(), req, seat, &masked, &sig)], "confirmed")?;
+    let me = c.payer.pubkey();
+    // The release and the first `Open` together (`Ix::release_and_open`): one wait for the cluster
+    // where the seat's release and then somebody's open took two. If that transaction is refused
+    // nothing of it landed, and the release goes alone: the release is what this seat owes.
+    if !a.has("release-only") {
+        let (_, d) = c.rpc.account(&req)?.ok_or("no such request")?;
+        if let Some(both) = c.ix.release_and_open(me, req, seat, &masked, &sig, &d).filter(|both| c.fits(both)) {
+            match c.send_large("release+open", &both, "confirmed") {
+                Ok(_) => return Ok(()),
+                Err(e) => eprintln!("pqtlsn-sol release: {e}; sending the release alone"),
+            }
+        }
+    }
+    c.send_large("release", &[c.ix.release(me, req, seat, &masked, &sig)], "confirmed")?;
     Ok(())
 }
 
@@ -329,7 +392,9 @@ fn open_with(c: &Ctx, req: Address) -> Res<(usize, u64, usize)> {
     }
 }
 
-/// Wait (up to `--wait-s`, default 120) for the request to be released, then open it.
+/// Wait (up to `--wait-s`, default 120) for the request to be released, then open it; a request
+/// somebody opened to its conclusion meanwhile (the seat's release carries the first `Open`,
+/// `pqtlsn-sol release`) is shown as it stands.
 fn open(a: &Args) -> Res<()> {
     let c = Ctx::new(a)?;
     let req = a.addr("request")?;
@@ -339,6 +404,10 @@ fn open(a: &Args) -> Res<()> {
         let (_, d) = c.rpc.account(&req)?.ok_or("no such request")?;
         match d[rq::STATE] {
             rq::RELEASED => break,
+            rq::FULFILLED | rq::UNANSWERED | rq::NO_ANSWER | rq::FAULTED => {
+                println!("released and opened after {:.2} s of waiting", t.elapsed().as_secs_f64());
+                return show_request(&c.rpc, &c.ix.pdas, &req);
+            }
             rq::COMMITTED if t.elapsed() < wait => std::thread::sleep(Duration::from_millis(400)),
             s => return Err(format!("request is {} , not released", state_name(s))),
         }
@@ -849,8 +918,23 @@ fn settle(a: &Args) -> Res<()> {
         token_or_ata(a, "seat-token", &owner)?,
         pqtlsn_sol_client::builder_token_of(&d),
     );
-    c.send("settle", &[ix], "confirmed")?;
-    show_request(&c.rpc, &c.ix.pdas, &req)
+    if !a.has("close") {
+        c.send("settle", &[ix], "confirmed")?;
+        return show_request(&c.rpc, &c.ix.pdas, &req);
+    }
+    // `--close`: the requester settles, closes the buffer and closes the request in one
+    // transaction (one wait for the cluster where three commands take three). The program takes
+    // `CloseBuffer` and the requester's `CloseRequest` as soon as the request is settled, so it
+    // takes them after `Settle` in the same transaction; if any of the three fails, none lands.
+    let me = c.payer.pubkey();
+    if at(rq::REQUESTER)? != me {
+        return Err("--close: only the requester closes a request at once; settle, and close it after CLOSE_GRACE".into());
+    }
+    let mut ixs = vec![ix];
+    ixs.extend(c.ix.close_settled(me, req, &d, token_or_ata(a, "requester-token", &me)?).ok_or("not a request")?);
+    c.send("settle+close", &ixs, "confirmed")?;
+    println!("request {req}: settled and closed");
+    Ok(())
 }
 
 /// The account a request recorded as the payer of its rent.
@@ -1028,7 +1112,7 @@ fn demo(a: &Args) -> Res<()> {
     // A seat whose operator waits for finality releases only then: wait for it as it would.
     let create = c.ix.create_buffer(me, req, s.buffer().len() as u32, c.rpc.rent_exempt(rq::BUFFER_HEAD + s.buffer().len())?);
     c.send("commit", &[create, c.ix.commit(me, req, seat, &s.statement.to_bytes(), s.buffer().len() as u32)], "confirmed")?;
-    upload_and_seal(&c, req, &s.buffer(), &s.pad, &s.salt, "finalized")?;
+    upload_and_seal(&c, &[], req, &s.buffer(), &s.pad, &s.salt, "finalized")?;
     let rel = SeatRelease {
         program_id: c.ix.pdas.program.to_bytes(),
         request: req.to_bytes(),
@@ -1051,6 +1135,92 @@ fn demo(a: &Args) -> Res<()> {
     Ok(())
 }
 
+/// A command's failure: its exit status (2: its options do not parse) and what went wrong.
+type Fail = (i32, String);
+
+/// Run `cmd` with its options `opts` (through [`pqtlsn_sol_client::cluster::prepare`] already).
+fn run(cmd: &str, opts: &[String]) -> Result<(), Fail> {
+    let status = |r: Res<()>| r.map_err(|e| (1, e));
+    match cmd {
+        "feeds" => return status(pqtlsn_sol_client::feeds::cli(opts)),
+        "tdx-collateral" => return status(pqtlsn_sol_client::attest_cli::tdx_collateral(opts)),
+        "register-attested-seat" => return status(pqtlsn_sol_client::attest_cli::register_attested_seat(opts)),
+        "escrow" => return status(pqtlsn_sol_client::escrow::cli(opts)),
+        _ => {}
+    }
+    let a = Args::parse(opts).map_err(|e| (2, e))?;
+    status(match cmd {
+        "create-seat" => create_seat(&a),
+        "create-request" => create_request(&a),
+        "claim" => claim(&a),
+        "commit" => commit(&a),
+        "release" => release(&a),
+        "post-fact" => post_fact(&a),
+        "fact" => show_fact(&a),
+        "open" => open(&a),
+        "settle" => settle(&a),
+        "close-request" => close_request(&a),
+        "close-buffer" => close_buffer(&a),
+        "close-seat" => close_seat(&a),
+        "consumer-close" => consumer_close(&a),
+        "rotate" => rotate(&a),
+        "show" => a.addr("request").and_then(|r| show_request(&Rpc::new(a.get("rpc")?), &Pdas { program: a.addr("program")? }, &r)),
+        "local-accounts" => local_accounts(&a),
+        "demo" => demo(&a),
+        "consumer-init" => consumer_init(&a),
+        "consumer-ask" => consumer_ask(&a),
+        "consumer-use" => consumer_use(&a),
+        "consumer-init-attested" => consumer_init_attested(&a),
+        "consumer-use-attested" => consumer_use_attested(&a),
+        _ => Err("usage: see the module documentation of src/bin/pqtlsn-sol.rs".into()),
+    })
+}
+
+/// What `serve` prints after a command that succeeded; after one that failed, this with ` error`
+/// and the status the command alone would exit with.
+const SERVE_DONE: &str = "pqtlsn-sol serve: ok";
+const SERVE_FAILED: &str = "pqtlsn-sol serve: error";
+
+/// `pqtlsn-sol serve [options]`: one command per line of standard input, a JSON array of strings
+/// (the command, then its own options), run with `options` before its own (its own win); each
+/// prints what it prints alone, then one line, [`SERVE_DONE`] or [`SERVE_FAILED`] and the status,
+/// its error on standard error as alone; `[]` runs nothing and prints [`SERVE_DONE`]. Until
+/// standard input ends. One process for many commands
+/// keeps its connection to each endpoint and asks once what does not change while it runs (the
+/// cluster check before the first transaction, whether the cluster takes v1 transactions):
+/// `pqtlsn prove` sends every command of a request through one. `--cluster`, `--priority-fee` and
+/// the mainnet acknowledgement are given to `serve`, never on a line.
+fn serve(common: &[String]) -> Result<(), Fail> {
+    use std::io::{BufRead, Write};
+    let process_wide = ["--cluster".to_string(), "--priority-fee".to_string(), format!("--{}", pqtlsn_sol_wire::cluster::MAINNET_ACK_FLAG)];
+    for line in std::io::stdin().lock().lines() {
+        let line = line.map_err(|e| (1, format!("standard input: {e}")))?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let r =
+            serde_json::from_str::<Vec<String>>(&line).map_err(|e| (2, format!("serve: a line is a JSON array of strings ({e})"))).and_then(|v| {
+                // `[]` runs nothing: what a client sends to learn that serve is there.
+                let Some((cmd, own)) = v.split_first() else { return Ok(()) };
+                if cmd == "serve" || own.iter().any(|o| process_wide.contains(o)) {
+                    return Err((2, format!("serve: {} are given to serve itself, and serve runs no serve", process_wide.join(", "))));
+                }
+                run(cmd, &common.iter().chain(own).cloned().collect::<Vec<_>>())
+            });
+        let mut out = std::io::stdout().lock();
+        match r {
+            Ok(()) => writeln!(out, "{SERVE_DONE}"),
+            Err((status, e)) => {
+                eprintln!("error: {e}");
+                writeln!(out, "{SERVE_FAILED} {status}")
+            }
+        }
+        .and_then(|()| out.flush())
+        .map_err(|e| (1, format!("standard output: {e}")))?;
+    }
+    Ok(())
+}
+
 fn main() {
     let mut v: Vec<String> = std::env::args().collect();
     let mut opts = v.split_off(2.min(v.len()));
@@ -1058,66 +1228,10 @@ fn main() {
         eprintln!("error: {e}");
         std::process::exit(2);
     }
-    v.extend(opts);
-    if v.get(1).map(String::as_str) == Some("feeds") {
-        if let Err(e) = pqtlsn_sol_client::feeds::cli(&v[2..]) {
-            eprintln!("error: {e}");
-            std::process::exit(1);
-        }
-        return;
-    }
-    if let Some(r) = match v.get(1).map(String::as_str) {
-        Some("tdx-collateral") => Some(pqtlsn_sol_client::attest_cli::tdx_collateral(&v[2..])),
-        Some("register-attested-seat") => Some(pqtlsn_sol_client::attest_cli::register_attested_seat(&v[2..])),
-        _ => None,
-    } {
-        if let Err(e) = r {
-            eprintln!("error: {e}");
-            std::process::exit(1);
-        }
-        return;
-    }
-    if v.get(1).map(String::as_str) == Some("escrow") {
-        if let Err(e) = pqtlsn_sol_client::escrow::cli(&v[2..]) {
-            eprintln!("error: {e}");
-            std::process::exit(1);
-        }
-        return;
-    }
-    let a = match Args::parse(&v[2.min(v.len())..]) {
-        Ok(a) => a,
-        Err(e) => {
-            eprintln!("error: {e}");
-            std::process::exit(2);
-        }
-    };
-    let r = match v.get(1).map(String::as_str) {
-        Some("create-seat") => create_seat(&a),
-        Some("create-request") => create_request(&a),
-        Some("claim") => claim(&a),
-        Some("commit") => commit(&a),
-        Some("release") => release(&a),
-        Some("post-fact") => post_fact(&a),
-        Some("fact") => show_fact(&a),
-        Some("open") => open(&a),
-        Some("settle") => settle(&a),
-        Some("close-request") => close_request(&a),
-        Some("close-buffer") => close_buffer(&a),
-        Some("close-seat") => close_seat(&a),
-        Some("consumer-close") => consumer_close(&a),
-        Some("rotate") => rotate(&a),
-        Some("show") => a.addr("request").and_then(|r| show_request(&Rpc::new(a.get("rpc")?), &Pdas { program: a.addr("program")? }, &r)),
-        Some("local-accounts") => local_accounts(&a),
-        Some("demo") => demo(&a),
-        Some("consumer-init") => consumer_init(&a),
-        Some("consumer-ask") => consumer_ask(&a),
-        Some("consumer-use") => consumer_use(&a),
-        Some("consumer-init-attested") => consumer_init_attested(&a),
-        Some("consumer-use-attested") => consumer_use_attested(&a),
-        _ => Err("usage: see the module documentation of src/bin/pqtlsn-sol.rs".into()),
-    };
-    if let Err(e) = r {
+    let cmd = v.get(1).map_or("", String::as_str);
+    let r = if cmd == "serve" { serve(&opts) } else { run(cmd, &opts) };
+    if let Err((status, e)) = r {
         eprintln!("error: {e}");
-        std::process::exit(1);
+        std::process::exit(status);
     }
 }

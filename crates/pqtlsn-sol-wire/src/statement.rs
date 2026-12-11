@@ -224,40 +224,27 @@ impl Statement {
         h.hash(&self.to_bytes())
     }
 
-    /// What a program that releases on chain order must require of a statement before it accepts
-    /// one, and what a seat requires of its own configuration before it runs one (plan attacks A1
-    /// and A3): chain-ordered release; one seat (a session on the chain path is two-party; several
-    /// seats are read as independent sessions); the key exchange shared, under the authenticated
-    /// engine or the garble-then-prove engine (the seat signs only after it reads the commitment,
-    /// and under the latter only after its proof verifies, so records forged after a peek are
-    /// never signed); not the resumption engine, whose seat signs a transcript it never held, nor
-    /// the split key exchange, whose integrity rests on X25519; the prover holding the connection
-    /// (no seat alone vouches for what the server received), with the request made by the
-    /// computation, or split at a client `KeyUpdate` with the rest proved to the prover by the
-    /// notary (two-party asymmetric) or a private body sealed by the prover (the split byte);
-    /// the named program and cluster (`genesis` as the caller has it: on-chain, the one the seat's
-    /// owner declared, the program having no other); and the prover's pad committed (opened at
-    /// `Seal` before the seat releases its masked secret; under a fact, which releases no secret,
-    /// never opened). Which of the two engines a request accepts is the request's rule, not this
-    /// one.
+    /// What a program that releases on chain order requires of a statement by itself, before it
+    /// looks at the request (plan attacks A1 and A3): that it is chain-ordered, and that the
+    /// session it describes is one the table of combinations admits on the chain path
+    /// ([`crate::combos::session`]: one seat, the authenticated or the garble-then-prove engine
+    /// with the key exchange shared, the prover holding the connection, the request made by the
+    /// computation or split into a proved or a prover-held tail, the suite the program opens; the
+    /// reason for each rule is with the rule); the named program and cluster (`genesis` as the
+    /// caller has it: on-chain, the one the seat's owner declared, the program having no other);
+    /// and the prover's pad committed (opened at `Seal` before the seat releases its masked
+    /// secret; under a fact, which releases no secret, never opened). Which sessions a request's
+    /// policy takes is [`crate::combos::serve`], not this.
     pub fn check_chain_profile(&self, program_id: &[u8; 32], genesis: &[u8; 32]) -> Result<(), &'static str> {
+        use crate::combos;
         if self.release != Release::ChainOrdered {
             return Err("the statement is not for chain-ordered release");
         }
-        if self.engine != ENGINE_AUTHENTICATED_SHARED && self.engine != ENGINE_ASYMMETRIC_SHARED {
-            return Err("chain-ordered release needs the authenticated or two-party asymmetric engine with the key exchange shared");
-        }
-        if (self.seats, self.threshold) != (1, 1) {
-            return Err("chain-ordered release has one seat");
-        }
-        if self.binding != 0 {
-            return Err("chain-ordered release needs the request sent by the prover");
-        }
-        match self.split {
-            0 | SPLIT_PROVER_TAIL | SPLIT_PROVER_TAIL_ASK => {}
-            SPLIT_PROVED_TAIL | SPLIT_PROVED_TAIL_ASK if self.engine == ENGINE_ASYMMETRIC_SHARED => {}
-            SPLIT_PROVED_TAIL | SPLIT_PROVED_TAIL_ASK => return Err("a proved tail is an asymmetric session"),
-            _ => return Err("chain-ordered release needs the request made by the computation, a proved tail or a prover-held tail"),
+        let Some(session) = combos::Session::of_statement(self, combos::Check::Off) else {
+            return Err("the statement names an engine, suite, group or split this build does not know");
+        };
+        if let Err(rule) = combos::session(&session) {
+            return Err(rule.why());
         }
         if self.program_id != *program_id || self.genesis != *genesis {
             return Err("the statement names another program or cluster");

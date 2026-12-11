@@ -54,6 +54,7 @@ export const CLUSTERS = {
 
 export async function start({ makeSeat, showEvent, status, finish, load, q, direct, $ }) {
   const sol = await load("solana.js");
+  const { releaseAndOpen } = await load("release.js");
   const box = $("chain");
   box.classList.remove("hidden");
   const el = (tag, props = {}, ...kids) => {
@@ -92,7 +93,7 @@ export async function start({ makeSeat, showEvent, status, finish, load, q, dire
   box.append(buttons);
   const btn = (text, f) => { const b = el("button", { textContent: text }); b.onclick = () => run(text, f); buttons.append(b, " "); return b; };
 
-  const state = { seat: null, seatAddress: null, signer: null, genesis: null, txs: [], releases: new Map(), report: null };
+  const state = { seat: null, seatAddress: null, signer: null, genesis: null, txs: [], releases: new Map(), withOpen: new Set(), report: null };
   window.seatChain = state;
   let airdropBtn = null;
   const note = (s) => { txP.append(el("div", {}, s)); };
@@ -232,17 +233,29 @@ export async function start({ makeSeat, showEvent, status, finish, load, q, dire
   }
 
   // The seat's Release: sent once; the same signed release again only after the last one failed.
+  // Its first post carries the request's first Open (web/release.js), so a small response is
+  // answered by this one transaction; a refused pair, and any later post, is the release alone.
   function onRelease(request, data) {
     const k = sol.hex(request) + sol.hex(data.subarray(0, 33));
     const prior = state.releases.get(k);
     if (prior && prior.state !== "failed") return;
     const rec = { state: "sending", request: sol.b58encode(request) };
     state.releases.set(k, rec);
-    sendTx("Release", [{
+    const release = {
       program: program(),
       keys: [{ key: state.signer.publicKey, signer: true, writable: true }, { key: request, signer: false, writable: true }, { key: state.seatAddress, signer: false, writable: true }],
       data,
-    }]).then((r) => { rec.state = "confirmed"; rec.signature = r.signature; }, (e) => { rec.state = "failed"; rec.error = String(e.message || e); note(`Release failed: ${rec.error}`); });
+    };
+    const alone = () => sendTx("Release", [release]);
+    const first = !state.withOpen.has(k);
+    state.withOpen.add(k);
+    const withOpen = async () => {
+      const acct = await sol.accountData(url(endpoints()[0]), request);
+      const ixs = acct && sol.b58encode(acct.owner) === sol.b58encode(program()) ? releaseAndOpen(release, state.signer.publicKey, request, acct.data) : null;
+      if (!ixs) return alone();
+      return sendTx("Release+Open", ixs).catch((e) => { note(`Release+Open refused (${e.message || e}): the release alone`); return alone(); });
+    };
+    (first ? withOpen() : alone()).then((r) => { rec.state = "confirmed"; rec.signature = r.signature; }, (e) => { rec.state = "failed"; rec.error = String(e.message || e); note(`Release failed: ${rec.error}`); });
   }
 
   async function serve() {

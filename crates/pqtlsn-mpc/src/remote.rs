@@ -177,19 +177,19 @@ pub(crate) fn decode_config(b: &[u8]) -> std::result::Result<Config, &'static [u
 }
 
 /// Every verdict a notary or seat sends in place of `ok` or `go`, with the reason both sides
-/// report for it.
+/// report for it, but for a combination the one table refuses: that verdict is the rule's name
+/// and its reason the rule's message ([`pqtlsn_sol_wire::combos::Rule`], [`refusal_reason`]).
 const REFUSALS: &[(&[u8], &str)] = &[
     (b"unknown hello", "the notary does not speak this hello"),
     (b"configuration version", "the notary reads another version of the configuration"),
     (b"malformed configuration", "the notary could not read the configuration"),
-    (b"invalid configuration", "the configuration is one Config::check refuses"),
+    (b"invalid configuration", "the configuration's parameters are ones Config::check_parameters refuses"),
+    (crate::chain::UNKNOWN_POLICY.0.as_bytes(), crate::chain::UNKNOWN_POLICY.1),
     (b"two parties only", "this notary serves the two-party mode; a quorum connects to its seats"),
     (b"other quorum", "the configuration names another quorum than the seat's roster"),
     (b"engine not served", "the notary does not serve this engine"),
     (b"key exchange not served", "the notary does not serve the split-hybrid key exchange"),
     (b"tail not served", "the notary does not serve this request policy (a proved tail or a prover-held tail)"),
-    (b"request shape refused", "the request account's shape does not allow this request split or engine"),
-    (b"response check required", "the request account demands a response check this session does not run"),
     (b"request too long", "the notary preprocesses fewer request bytes than the prover asked for"),
     (b"rho out of range", "the notary does not run this statistical parameter"),
     (b"links must be sealed", "the notary does not run unsealed links"),
@@ -223,6 +223,9 @@ const REFUSALS: &[(&[u8], &str)] = &[
 
 /// The reason for a refusal `verdict` ([`REFUSALS`]).
 pub(crate) fn refusal_reason(verdict: &[u8]) -> &'static str {
+    if let Some(rule) = pqtlsn_sol_wire::combos::Rule::ALL.iter().find(|r| r.name().as_bytes() == verdict) {
+        return rule.why();
+    }
     REFUSALS.iter().find(|(v, _)| *v == verdict).map_or("the notary refused with a verdict this prover does not know", |(_, why)| why)
 }
 
@@ -843,7 +846,10 @@ pub(crate) fn check_hello(
     prover_key: &[u8],
     server_name: &str,
 ) -> std::result::Result<FlightPolicy, &'static [u8]> {
-    cfg.check().map_err(|_| &b"invalid configuration"[..])?;
+    cfg.check_parameters().map_err(|_| &b"invalid configuration"[..])?;
+    if let Some(rule) = cfg.refused_by() {
+        return Err(rule.name().as_bytes());
+    }
     if !notary.engines.contains(&cfg.engine) {
         return Err(b"engine not served");
     }
@@ -910,13 +916,11 @@ pub(crate) fn check_chain_for(
                 return Err(b"prover not the request's submitter");
             }
         }
-        // The requester's policy: how the request may be sent (joint, a proved tail, a prover-held
-        // tail), by the rule the program applies at Commit.
-        if !reg.allows_shape(cfg) {
-            return Err(b"request shape refused");
-        }
-        if !reg.covers_check(cfg) {
-            return Err(b"response check required");
+        // The requester's policy and this session, by the one table every component shares
+        // (`pqtlsn_sol_wire::combos::serve`, which the program applies to the statement at
+        // `Commit`): the verdict is the name of the rule that refuses.
+        if let Err((rule, _)) = reg.verdict(cfg) {
+            return Err(rule.as_bytes());
         }
         // The seat fee the request pays is at least the least this seat works for (R6).
         crate::chain::check_seat_fee(&reg, chain.min_seat_fee).map_err(|_| &b"seat fee too low"[..])?;
@@ -1247,6 +1251,17 @@ mod tests {
         // Its own claim passes this check (and meets the next: the seat holds no Jorts key here).
         assert_ne!(check([9; 32], Some(&key)), Err(not_submitter));
         assert!(REFUSALS.iter().any(|(v, _)| *v == not_submitter));
+        // System read F4: its own claim, in a suite the program never commits, is refused at the
+        // hello, before any work.
+        let mut aes = cfg;
+        aes.context = [9; 32];
+        aes.suite = CipherSuite::Aes128GcmSha256;
+        let proof = submitter_proof(&my_seed, &sid);
+        let never = pqtlsn_sol_wire::combos::Rule::ChainSuite;
+        assert_eq!(check_chain_for(&notary, &aes, Some(&key), Some((&sid, &proof))), Err(never.name().as_bytes()));
+        assert_eq!(refusal_reason(never.name().as_bytes()), never.why(), "the prover reports the table's message");
+        // And before the chain is read at all: the configuration by itself is the table's refusal.
+        assert_eq!(check_hello(&notary, &aes, 1, b"k", "a.test").err(), Some(never.name().as_bytes()));
     }
 
     /// Review K9 (Kimi, product path): the seat reads the chain for a hello only once the prover
@@ -1380,9 +1395,10 @@ mod tests {
             wire_seat,
             release,
             response_check,
+            bind,
         } = c;
         format!(
-            "{group:?} {suite:?} {mode:?} {engine:?} {seal_links} {max_request_len} {keygen:?} {context:?} {rho} {key_exchange:?} {request_split:?} {wire_seat:?} {release:?} {response_check:?}"
+            "{group:?} {suite:?} {mode:?} {engine:?} {seal_links} {max_request_len} {keygen:?} {context:?} {rho} {key_exchange:?} {request_split:?} {wire_seat:?} {release:?} {response_check:?} {bind:?}"
         )
     }
 
@@ -1478,7 +1494,7 @@ mod tests {
             check_hello(&notary, &c, 1, b"k", "a.test").err()
         };
         assert_eq!(with(&|_| {}), None);
-        assert_eq!(with(&|c| c.request_split = RequestSplit::KeyUpdate { ask_server: true }), Some(&b"invalid configuration"[..]));
+        assert_eq!(with(&|c| c.request_split = RequestSplit::KeyUpdate { ask_server: true }), Some(&b"SeatTailOneSeat"[..]));
         let proved = |c: &mut Config| {
             c.engine = Engine::Asymmetric;
             c.request_split = RequestSplit::ProvedTail { ask_server: true };

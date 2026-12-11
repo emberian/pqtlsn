@@ -100,9 +100,11 @@ pub const CLOSE_SEAT: u8 = 35;
 /// `[submitter s, request, buffer w]` `offset u32, bytes`: the submitter writes `bytes` into the
 /// buffer at `offset`, in any order and in parallel, until [`SEAL`].
 pub const WRITE: u8 = 23;
-/// `[submitter s, request w, buffer]` `pad (32), salt (32)`: every record header in the buffer is
-/// `17 03 03` with a length the program opens, the records tiling it
-/// ([`crate::records::tile`]); fixes `R = Keccak-256(buffer)` and the record count, takes the pad
+/// `[submitter s, request w, buffer]` `pad (32), salt (32), R (32)`: every record header in the
+/// buffer is `17 03 03` with a length the program opens, the records tiling it
+/// ([`crate::records::tile`]), and `Keccak-256(buffer)` is the `R` the submitter signs here (so
+/// what the buffer holds is the submitter's, whatever an RPC endpoint reported of its writes);
+/// fixes `R` and the record count, takes the pad
 /// that opens the statement's pad commitment with the salt (both zero under a fact), and the
 /// request is committed. Within the claim window and strictly before the deadline slot (a seat
 /// refuses a commitment at the deadline). Seats release only on a sealed buffer.
@@ -316,16 +318,18 @@ pub fn commit(out: &mut [u8], statement: &[u8; STATEMENT_LEN], buffer_len: u32) 
     Some(at)
 }
 
-/// [`SEAL`] data: `1 + 32 + 32` bytes: the prover's pad and the salt that open the statement's
-/// pad commitment.
-pub const SEAL_LEN: usize = 1 + 64;
+/// [`SEAL`] data: `1 + 32 + 32 + 32` bytes: the prover's pad and the salt that open the
+/// statement's pad commitment, and the response commitment `R` the buffer must hash to
+/// ([`crate::records::buffer_commitment`] of the records the prover means to commit).
+pub const SEAL_LEN: usize = 1 + 96;
 
 #[must_use]
-pub fn seal(out: &mut [u8], pad: &[u8; 32], salt: &[u8; 32]) -> Option<usize> {
+pub fn seal(out: &mut [u8], pad: &[u8; 32], salt: &[u8; 32], resp_commit: &[u8; 32]) -> Option<usize> {
     let mut at = 0;
     put(out, &mut at, &[SEAL])?;
     put(out, &mut at, pad)?;
     put(out, &mut at, salt)?;
+    put(out, &mut at, resp_commit)?;
     Some(at)
 }
 
@@ -351,9 +355,57 @@ pub fn release(out: &mut [u8], masked: &[u8; crate::release::MASKED_LEN], sig: &
     Some(at)
 }
 
+/// [`OPEN`] data: the opcode and the bytes to open, `budget` (little-endian).
+#[must_use]
+pub fn open(budget: u32) -> [u8; 5] {
+    let b = budget.to_le_bytes();
+    [OPEN, b[0], b[1], b[2], b[3]]
+}
+
+/// Ciphertext bytes one `Open` transaction asks for: about 91 CU a byte, within the 1.4M
+/// compute units a transaction may ask for.
+pub const OPEN_BUDGET: u32 = 14_336;
+
+/// [`OPEN_BUDGET`] for a request of `n_queries` queries, each fed every byte: opening costs about
+/// 72 CU a byte plus 17 a byte for each query (measured, LiteSVM, 16.5 kB fixture), so the bytes
+/// one transaction opens scale by `89 / (72 + 17 n)`, in whole 64-byte chunks.
+#[must_use]
+pub fn open_budget(n_queries: usize) -> u32 {
+    let n = n_queries.clamp(1, crate::account::request::MAX_QUERIES) as u32;
+    (OPEN_BUDGET * 89 / (72 + 17 * n)) & !63
+}
+
+/// Compute units kept for the seat's `Release` when an `Open` follows it in the same transaction:
+/// a release takes about 70k (one Everyday80 verification, the secret's check and the open
+/// state's keying).
+pub const RELEASE_ROOM: u32 = 100_000;
+
+/// [`open_budget`] for the `Open` that shares its transaction with the `Release`: the bytes that
+/// fit beside [`RELEASE_ROOM`].
+#[must_use]
+pub fn open_budget_after_release(n_queries: usize) -> u32 {
+    let n = n_queries.clamp(1, crate::account::request::MAX_QUERIES) as u32;
+    ((OPEN_BUDGET * 89 - RELEASE_ROOM) / (72 + 17 * n)) & !63
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The bytes an `Open` opens beside a `Release` in one transaction, as the tab seat's page
+    /// computes them too (`seat/web/release.js`, `seat/release-open.test.mjs` pins the same
+    /// numbers); within `open_budget`, whose transaction has no release in it.
+    #[test]
+    fn the_open_budget_beside_a_release() {
+        assert_eq!((open_budget_after_release(1), open_budget_after_release(8)), (13_184, 5_632));
+        assert_eq!(open_budget_after_release(0), open_budget_after_release(1));
+        assert_eq!(open_budget_after_release(99), open_budget_after_release(8));
+        for n in 1..=crate::account::request::MAX_QUERIES {
+            assert!(open_budget_after_release(n) < open_budget(n));
+            assert_eq!(open_budget_after_release(n) % 64, 0);
+        }
+        assert_eq!(open(13_184), [OPEN, 0x80, 0x33, 0, 0]);
+    }
 
     #[test]
     fn create_request_round_trips_and_a_cut_encoding_does_not_parse() {

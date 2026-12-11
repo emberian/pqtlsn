@@ -3,13 +3,28 @@
 use base64::Engine;
 use serde_json::{json, Value};
 use solana_address::Address;
-use std::sync::OnceLock;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 pub struct Rpc {
     pub url: String,
+    shared: Arc<Endpoint>,
+}
+
+/// What this process keeps of one endpoint URL, shared by every [`Rpc`] made for it: the commands
+/// `pqtlsn-sol serve` runs one after another, and the several clients one command makes, ask the
+/// endpoint once for what does not change while it runs.
+struct Endpoint {
     /// Set once [`crate::cluster::check_send`] passed for this endpoint's genesis hash.
     send_checked: OnceLock<()>,
+    /// Every call goes through this agent, which keeps its connection to the endpoint open between
+    /// calls: a command makes five to ten calls for each transaction it lands, and a new TCP and
+    /// TLS handshake for each one cost more than the call (measured against
+    /// api.devnet.solana.com on 2026-12-10: 45 ms a call on a new connection, 12 ms on a kept one).
+    agent: ureq::Agent,
+    /// [`Rpc::tx_v1`], once read.
+    tx_v1: OnceLock<bool>,
 }
 
 pub type Res<T> = Result<T, String>;
@@ -23,7 +38,13 @@ fn b58(a: &Address) -> String {
 
 impl Rpc {
     pub fn new(url: &str) -> Self {
-        Self { url: url.to_string(), send_checked: OnceLock::new() }
+        static ENDPOINTS: OnceLock<Mutex<HashMap<String, Arc<Endpoint>>>> = OnceLock::new();
+        let fresh = || Arc::new(Endpoint { send_checked: OnceLock::new(), agent: ureq::AgentBuilder::new().build(), tx_v1: OnceLock::new() });
+        let shared = match ENDPOINTS.get_or_init(Default::default).lock() {
+            Ok(mut m) => m.entry(url.to_string()).or_insert_with(fresh).clone(),
+            Err(_) => fresh(),
+        };
+        Self { url: url.to_string(), shared }
     }
 
     /// One JSON-RPC call. A public endpoint that answers 429 (api.devnet.solana.com does, under
@@ -42,7 +63,14 @@ impl Rpc {
         let mut backoff = Duration::from_millis(500);
         let mut waited = Duration::ZERO;
         let resp = loop {
-            match ureq::post(&self.url).send_json(&body) {
+            // On the kept connection. A transport failure there may only mean the endpoint closed
+            // the connection while it sat idle, so the call goes once more on a new one (every call
+            // is safe to repeat); what that one gives is the answer.
+            let answer = match self.shared.agent.post(&self.url).send_json(&body) {
+                Err(ureq::Error::Transport(_)) => ureq::post(&self.url).send_json(&body),
+                r => r,
+            };
+            match answer {
                 Err(ureq::Error::Status(429, r)) if waited < Duration::from_secs(40) => {
                     let wait = r.header("retry-after").and_then(|s| s.trim().parse::<u64>().ok()).map_or(backoff, |s| Duration::from_secs(s.min(10)));
                     std::thread::sleep(wait);
@@ -107,9 +135,13 @@ impl Rpc {
     /// account `enable_tx_v1` records an activation slot. Validators before Agave 4.5 do not know
     /// the feature and refuse anything over 1,232 B at `sendTransaction`.
     pub fn tx_v1(&self) -> Res<bool> {
+        if let Some(v) = self.shared.tx_v1.get() {
+            return Ok(*v);
+        }
         let feature = Address::from_str_const("txv1aq4pp281K9um3tnPgkfX8UqtFT6wcVW3hNezGLL");
         let owner = Address::from_str_const("Feature111111111111111111111111111111111111");
-        Ok(self.account(&feature)?.is_some_and(|(o, d)| o == owner && d.first() == Some(&1)))
+        let v = self.account(&feature)?.is_some_and(|(o, d)| o == owner && d.first() == Some(&1));
+        Ok(*self.shared.tx_v1.get_or_init(|| v))
     }
 
     pub fn airdrop(&self, to: &Address, lamports: u64) -> Res<()> {
@@ -129,10 +161,10 @@ impl Rpc {
     /// transaction that landed is never reported as failed because a read about it failed. The
     /// compute units are read once it landed, best effort (0 when that read fails).
     pub fn send(&self, tx: &[u8], commitment: &str) -> Res<u64> {
-        if self.send_checked.get().is_none() {
+        if self.shared.send_checked.get().is_none() {
             let g = self.call("getGenesisHash", json!([]))?;
             crate::cluster::check_send(g.as_str().ok_or("genesis")?)?;
-            let _ = self.send_checked.set(());
+            let _ = self.shared.send_checked.set(());
         }
         let b64 = base64::engine::general_purpose::STANDARD.encode(tx);
         let ours = wincode::deserialize::<solana_transaction::versioned::VersionedTransaction>(tx)
@@ -235,9 +267,9 @@ mod tests {
     }
 
     /// The coordinator's devnet defect (request DYqLeySM…): a send whose `sendTransaction` and status
-    /// reads lose their answers (here: the connection is dropped) is still decided from the chain:
-    /// it is resent, seen, and reported as landed, with its compute units unknown (0) when that
-    /// read fails too.
+    /// reads lose their answers (here: the connection is dropped, and so is the one new connection
+    /// each call then tries) is still decided from the chain: it is resent, seen,
+    /// and reported as landed, with its compute units unknown (0) when that read fails too.
     #[test]
     fn a_send_is_decided_from_the_chain_not_from_a_lost_answer() {
         use solana_signer::Signer;
@@ -265,19 +297,20 @@ mod tests {
                     }
                 };
                 let method = body["method"].as_str().unwrap().to_string();
-                // Lost answers: the first send, the first status read, every getTransaction.
+                // Lost answers: the first send and the first status read (each on the kept connection
+                // and again on a new one), every getTransaction.
                 let result = match method.as_str() {
                     "getGenesisHash" => Some(json!("4uhcVJyU9pJkvQyS88uRDiswHXSCkY3zQawwpjk2NsNY")),
                     "sendTransaction" => {
                         sends += 1;
-                        (sends > 1).then(|| json!("ignored"))
+                        (sends > 2).then(|| json!("ignored"))
                     }
                     "getSignatureStatuses" => {
                         statuses += 1;
                         asked.push(body["params"][0][0].as_str().unwrap().to_string());
                         match (statuses, sends) {
-                            (1, _) => None,
-                            (_, 1) => Some(json!({"value": [null]})),
+                            (1 | 2, _) => None,
+                            (_, 2) => Some(json!({"value": [null]})),
                             _ => Some(json!({"value": [{"err": null, "confirmationStatus": "confirmed"}]})),
                         }
                     }
@@ -302,7 +335,7 @@ mod tests {
         });
         assert_eq!(Rpc::new(&url).send(&bytes, "confirmed").unwrap(), 0);
         let (sends, asked) = server.join().unwrap();
-        assert!(sends >= 2);
+        assert!(sends >= 3);
         assert!(asked.iter().all(|s| *s == sig), "{asked:?} {sig}");
     }
 
@@ -364,5 +397,96 @@ mod tests {
         });
         assert_eq!(Rpc::new(&url).call("getSlot", json!([])).unwrap(), json!(7));
         server.join().unwrap();
+    }
+
+    /// Read one HTTP request with a body from `s`; `false` when the peer closed or sent nothing
+    /// within the socket's read timeout.
+    fn read_request(s: &mut std::net::TcpStream) -> bool {
+        let mut req = Vec::new();
+        loop {
+            let mut buf = [0u8; 4096];
+            match s.read(&mut buf) {
+                Ok(n) if n > 0 => req.extend_from_slice(&buf[..n]),
+                _ => return false,
+            }
+            let text = String::from_utf8_lossy(&req).into_owned();
+            let Some(h) = text.find("\r\n\r\n") else { continue };
+            let len: usize =
+                text.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse().unwrap())).unwrap();
+            if req.len() >= h + 4 + len {
+                return true;
+            }
+        }
+    }
+
+    const KEPT: &str = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 35\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":7}";
+
+    /// One client's calls share one connection: an endpoint that accepts a single connection and
+    /// answers on it serves all three calls (a client that connected anew for each call would get
+    /// no second answer here).
+    #[test]
+    fn calls_share_one_connection() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", l.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut served = 0;
+            while served < 3 && read_request(&mut s) {
+                s.write_all(KEPT.as_bytes()).unwrap();
+                served += 1;
+            }
+            served
+        });
+        let rpc = Rpc::new(&url);
+        let got: Vec<Res<Value>> = (0..3).map(|_| rpc.call("getSlot", json!([]))).collect();
+        assert_eq!(server.join().unwrap(), 3, "three calls on the one connection: {got:?}");
+        assert!(got.iter().all(|r| r.as_ref().ok() == Some(&json!(7))), "{got:?}");
+    }
+
+    /// An endpoint that closes the kept connection after each answer (without saying so) costs a
+    /// call nothing: it goes again on a new connection.
+    #[test]
+    fn a_kept_connection_the_endpoint_closed_is_replaced() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", l.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut s, _) = l.accept().unwrap();
+                s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                assert!(read_request(&mut s));
+                s.write_all(KEPT.as_bytes()).unwrap();
+            }
+        });
+        let rpc = Rpc::new(&url);
+        for _ in 0..3 {
+            assert_eq!(rpc.call("getSlot", json!([])).unwrap(), json!(7));
+        }
+        server.join().unwrap();
+    }
+
+    /// Every client of one endpoint in a process (the commands `pqtlsn-sol serve` runs) shares its
+    /// connection and asks once whether the cluster takes v1 transactions: two clients, one
+    /// connection, one read of the feature account.
+    #[test]
+    fn clients_of_one_endpoint_share_what_they_learned() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", l.local_addr().unwrap());
+        let body = r#"{"jsonrpc":"2.0","id":1,"result":{"value":{"owner":"Feature111111111111111111111111111111111111","data":["AQ==","base64"]}}}"#;
+        let answer = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            s.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+            let mut served = 0;
+            while read_request(&mut s) {
+                s.write_all(answer.as_bytes()).unwrap();
+                served += 1;
+            }
+            served
+        });
+        assert!(Rpc::new(&url).tx_v1().unwrap());
+        assert!(Rpc::new(&url).tx_v1().unwrap());
+        assert_eq!(Rpc::new(&url).account(&Address::new_from_array([1; 32])).unwrap().map(|(_, d)| d), Some(vec![1]));
+        assert_eq!(server.join().unwrap(), 2, "one feature read, then the account, on one connection");
     }
 }

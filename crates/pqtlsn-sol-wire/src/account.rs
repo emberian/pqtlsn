@@ -415,11 +415,12 @@ pub mod request {
     /// only the digest is stored ([`MODE_SELF`] may keep its template to itself).
     pub const TEMPLATE_LEN: usize = 568; // u16
     pub const URL_LEN: usize = 570; // u16
-    /// The request's POLICY, fixed at creation, returned by [`super::answer`], and the rule
-    /// [`policy_allows`] that the program applies at `Commit` and the seat at its hello: how the
-    /// request is sent ([`REQUEST_SHAPE`]) and what of the response is disclosed ([`DISCLOSURE`],
-    /// with [`FACT_POLICY`] for a fact). The statement names the request account, so it is bound to
-    /// this policy too; its `split` byte must be one the shape allows.
+    /// The request's POLICY, fixed at creation and returned by [`super::answer`]: how the request
+    /// is sent ([`REQUEST_SHAPE`]) and what of the response is disclosed ([`DISCLOSURE`], with
+    /// [`FACT_POLICY`] for a fact), with [`MODE`], [`CHECK`] and [`PROVER_PAY`]. Which policies
+    /// exist, and which sessions serve each, is one table (`crate::combos`: `request` at
+    /// `CreateRequest`, `serve` at the seat's hello and at `Commit`), not a rule kept here. The
+    /// statement names the request account, so it is bound to this policy too.
     pub const REQUEST_SHAPE: usize = 572; // u8
     pub const DISCLOSURE: usize = 573; // u8
     /// Under [`DISCLOSE_FACT`]: 0 until the submitter posts its fact, then 1 + the output.
@@ -458,7 +459,7 @@ pub mod request {
     /// applied.
     pub const PROVER_PAY: usize = 1000; // u8
     /// The response check the request demands, part of its policy (returned by [`super::answer`]),
-    /// fixed at creation: 0, [`CHECK_TAGS`], or [`CHECK_TAGS`] | [`CHECK_CLOSE`] ([`check_allows`]).
+    /// fixed at creation: 0, [`CHECK_TAGS`], or [`CHECK_TAGS`] | [`CHECK_CLOSE`] (`crate::combos::Check`).
     /// Under [`CHECK_TAGS`] the prover and the seat check every response record's tag inside the
     /// computation before the prover commits (`pqtlsn_mpc::respcheck`), and the prover commits only
     /// what its commit rule admits (`respcheck::commit_rule`); `Open` applies the same rule to what
@@ -575,29 +576,6 @@ pub mod request {
         Some(if l.has(CHECK, 1) { data[CHECK] } else { 0 })
     }
 
-    /// Whether `check` is a [`CHECK`] value the program takes with `disclosure`: 0, or
-    /// [`CHECK_TAGS`] with or without [`CHECK_CLOSE`] under [`DISCLOSE_FULL`] (a fact opens
-    /// nothing on-chain, so nothing could be judged).
-    #[must_use]
-    pub const fn check_allows(check: u8, disclosure: u8) -> bool {
-        match check {
-            0 => true,
-            CHECK_TAGS | 3 => disclosure == DISCLOSE_FULL,
-            _ => false,
-        }
-    }
-
-    /// Whether a session with statement `split` can serve a request under `check`: under
-    /// [`CHECK_TAGS`] not one that asks the server to update its keys
-    /// (`crate::statement::SPLIT_PROVED_TAIL_ASK`, `SPLIT_PROVER_TAIL_ASK`). The check reads every
-    /// record under the first application secret, as `Open` does under it; a server that honours
-    /// the request answers under the next, so no record would pass and an honest prover could never
-    /// commit. Refused at `Commit` and by the seat and the prover before any work.
-    #[must_use]
-    pub const fn check_allows_split(check: u8, split: u8) -> bool {
-        check & CHECK_TAGS == 0 || (split != crate::statement::SPLIT_PROVED_TAIL_ASK && split != crate::statement::SPLIT_PROVER_TAIL_ASK)
-    }
-
     /// The bond a pool prover posts at `Claim` of a request under [`CHECK_TAGS`]: what a
     /// [`FAULTED`] outcome costs the requester, the seat fee and its builders' share (both paid out
     /// for the seat's honest release). 0 for a request that takes none ([`MODE_SELF`], or no
@@ -689,43 +667,6 @@ pub mod request {
     /// decrypted (`crate::fact`).
     pub const DISCLOSE_FACT: u8 = 1;
 
-    /// Whether statement `split` is one a request of `shape` allows.
-    #[must_use]
-    pub const fn shape_allows(shape: u8, split: u8) -> bool {
-        match shape {
-            SHAPE_JOINT => split == 0,
-            SHAPE_PROVED_TAIL => split == crate::statement::SPLIT_PROVED_TAIL || split == crate::statement::SPLIT_PROVED_TAIL_ASK,
-            SHAPE_PROVER_TAIL => split == crate::statement::SPLIT_PROVER_TAIL || split == crate::statement::SPLIT_PROVER_TAIL_ASK,
-            _ => false,
-        }
-    }
-
-    /// The combinations that are implemented: a request's `shape` and `disclosure` with the
-    /// statement's `engine` (`crate::statement::ENGINE_*`), its number of queries and, under a
-    /// fact, whether its policy has the subject flag (`crate::fact::FactPolicy::subject`); the session
-    /// is two-party (`crate::statement::Statement::check_chain_profile`). The program refuses at
-    /// `Commit`, and the seat at its hello, any other:
-    /// * joint, full disclosure: either engine;
-    /// * a proved tail: the asymmetric engine (the keystream is proved from the notary's garbled
-    ///   labels; an authenticated-engine version is designed, not built);
-    /// * a prover-held tail: either engine;
-    /// * a fact: joint, the asymmetric engine, one query, or two with the subject flag (query 1 is
-    ///   the subject).
-    #[must_use]
-    pub const fn policy_allows(shape: u8, disclosure: u8, engine: u8, n_queries: u8, fact_subject: bool) -> bool {
-        use crate::statement::{ENGINE_ASYMMETRIC_SHARED, ENGINE_AUTHENTICATED_SHARED};
-        let engine_ok = engine == ENGINE_AUTHENTICATED_SHARED || engine == ENGINE_ASYMMETRIC_SHARED;
-        let queries_ok = n_queries >= 1 && n_queries as usize <= MAX_QUERIES;
-        if !engine_ok || !queries_ok || (fact_subject && disclosure != DISCLOSE_FACT) {
-            return false;
-        }
-        match (shape, disclosure) {
-            (SHAPE_JOINT | SHAPE_PROVER_TAIL, DISCLOSE_FULL) => true,
-            (SHAPE_PROVED_TAIL, DISCLOSE_FULL) => engine == ENGINE_ASYMMETRIC_SHARED,
-            (SHAPE_JOINT, DISCLOSE_FACT) => engine == ENGINE_ASYMMETRIC_SHARED && n_queries == 1 + fact_subject as u8,
-            _ => false,
-        }
-    }
     /// The buffer's head: the request it belongs to.
     pub const BUFFER_HEAD: usize = 32;
 
@@ -1127,15 +1068,21 @@ mod tests {
         let mut v10 = [0u8; 1000];
         v10[..8].copy_from_slice(b"PQSLREQA");
         assert_eq!(check(&v10), Some(0));
-        for (c, disclosure, ok) in [
-            (0, DISCLOSE_FACT, true),
-            (1, DISCLOSE_FULL, true),
-            (3, DISCLOSE_FULL, true),
-            (2, DISCLOSE_FULL, false),
-            (4, DISCLOSE_FULL, false),
-            (1, DISCLOSE_FACT, false),
+        // Which checks go with which disclosure is the table's (`crate::combos::request`).
+        use crate::combos::{request, Request, Rule};
+        for (c, disclosure, verdict) in [
+            (0, DISCLOSE_FACT, Some(Ok(()))),
+            (1, DISCLOSE_FULL, Some(Ok(()))),
+            (3, DISCLOSE_FULL, Some(Ok(()))),
+            (2, DISCLOSE_FULL, None),
+            (4, DISCLOSE_FULL, None),
+            (1, DISCLOSE_FACT, Some(Err(Rule::CheckedFact))),
         ] {
-            assert_eq!(check_allows(c, disclosure), ok, "check {c} disclosure {disclosure}");
+            assert_eq!(
+                Request::of(MODE_SELF, disclosure, false, SHAPE_JOINT, c, PAY_ON_ANSWER).map(|r| request(&r)),
+                verdict,
+                "check {c} disclosure {disclosure}"
+            );
         }
         // A new state, after every state a reader knew.
         const { assert!(FAULTED > EXPIRED) };

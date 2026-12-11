@@ -1,7 +1,9 @@
 //! A session's configuration: who takes part ([`Mode`]), how the stages are
-//! evaluated ([`Engine`], [`Keygen`]), and [`Config::check`], the one place a combination is refused.
+//! evaluated ([`Engine`], [`Keygen`]), and [`Config::check`]: its parameters, and its combination of
+//! settings as the one table every component shares decides it ([`pqtlsn_sol_wire::combos`]).
 
 use super::*;
+use pqtlsn_sol_wire::combos;
 
 /// Who holds the client's secrets.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -143,6 +145,35 @@ pub struct Config {
     /// [`ResponseCheck::TagsAndClose`] a final `close_notify`. Chain-ordered, two parties,
     /// `TLS_CHACHA20_POLY1305_SHA256`. Default [`ResponseCheck::Off`]; a request account may require it.
     pub response_check: ResponseCheck,
+    /// When the session learns what it is for ([`BindAt`]). Default [`BindAt::Hello`].
+    pub bind: BindAt,
+}
+
+/// When a session is bound to what it is for: the application context (under chain order the
+/// request account), the server, the request template and the response check.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum BindAt {
+    /// Before anything runs: the configuration and the hello name them and the session id hashes
+    /// them. The cold path.
+    #[default]
+    Hello = 0,
+    /// By one [`Binding`] before the handshake ([`SessionParty::bind`]): links, base OTs,
+    /// preprocessing, key generation and the stages garbled ahead run first, for no request in
+    /// particular (a prepared session). None of them takes the context or the server as an input.
+    /// The release order is not among the late values: it shapes the application stage, which is
+    /// garbled ahead, so the configuration fixes it and the binding restates it.
+    Message = 1,
+}
+
+impl BindAt {
+    #[must_use]
+    pub const fn from_byte(b: u8) -> Option<Self> {
+        match b {
+            0 => Some(Self::Hello),
+            1 => Some(Self::Message),
+            _ => None,
+        }
+    }
 }
 
 /// The in-MPC response check a session runs ([`Config::response_check`]), as the request
@@ -203,6 +234,7 @@ impl Config {
             wire_seat: None,
             release: ReleaseOrder::Relayed,
             response_check: ResponseCheck::Off,
+            bind: BindAt::Hello,
         }
     }
 
@@ -212,13 +244,63 @@ impl Config {
         self.wire_seat.map_or(crate::relay::RequestBinding::Prover, crate::relay::RequestBinding::Seat)
     }
 
-    /// Every combination of settings that is refused, checked before anything runs by every
-    /// entry point ([`Session::unprepared`], [`crate::remote`] on both sides, [`crate::mesh`]).
+    /// The configuration on the axes of the one table of combinations
+    /// ([`pqtlsn_sol_wire::combos::Session`]).
+    #[must_use]
+    pub fn axes(&self) -> combos::Session {
+        combos::Session {
+            engine: match self.engine {
+                Engine::Authenticated => combos::Engine::Authenticated,
+                Engine::Asymmetric => combos::Engine::Asymmetric,
+                Engine::Resumption => combos::Engine::Resumption,
+            },
+            key_exchange: match self.key_exchange {
+                KeyExchange::Shared => combos::KeyExchange::Shared,
+                KeyExchange::SplitHybrid => combos::KeyExchange::SplitHybrid,
+            },
+            suite: match self.suite {
+                CipherSuite::Aes128GcmSha256 => combos::Suite::Aes128GcmSha256,
+                CipherSuite::Aes256GcmSha384 => combos::Suite::Aes256GcmSha384,
+                CipherSuite::ChaCha20Poly1305Sha256 => combos::Suite::ChaCha20Poly1305Sha256,
+            },
+            group: match self.group {
+                NamedGroup::MlKem768 => combos::Group::MlKem768,
+                NamedGroup::MlKem1024 => combos::Group::MlKem1024,
+                NamedGroup::X25519MlKem768 => combos::Group::X25519MlKem768,
+            },
+            parties: match self.mode {
+                Mode::TwoParty => combos::Parties::TwoParty,
+                Mode::Quorum { .. } => combos::Parties::Quorum,
+            },
+            split: combos::Split::from_byte(self.request_split.id()).expect("every request split has its byte in the table"),
+            binding: if self.wire_seat.is_some() { combos::Binding::Seat } else { combos::Binding::Prover },
+            keygen: match self.keygen {
+                Keygen::Exact => combos::Keygen::Exact,
+                Keygen::SplitCbd1 => combos::Keygen::SplitCbd1,
+            },
+            release: match self.release {
+                ReleaseOrder::Relayed => combos::Release::Relayed,
+                ReleaseOrder::ChainOrdered => combos::Release::ChainOrdered,
+            },
+            check: match self.response_check {
+                ResponseCheck::Off => combos::Check::Off,
+                ResponseCheck::Tags => combos::Check::Tags,
+                ResponseCheck::TagsAndClose => combos::Check::TagsAndClose,
+            },
+            bind: match self.bind {
+                BindAt::Hello => combos::BindAt::Hello,
+                BindAt::Message => combos::BindAt::Message,
+            },
+        }
+    }
+
+    /// The parameters a configuration is refused for, whatever it combines: the quorum's size and
+    /// threshold, the index of the seat holding the connection, `rho`.
     ///
     /// # Errors
     ///
-    /// Why the configuration is refused.
-    pub fn check(&self) -> std::result::Result<(), &'static str> {
+    /// Why the parameters are refused.
+    pub fn check_parameters(&self) -> std::result::Result<(), &'static str> {
         let (seats, t) = (self.mode.seats(), self.mode.threshold());
         if matches!(self.mode, Mode::Quorum { seats: 0 | 1, .. }) {
             return Err("a quorum has at least two seats; one notary is Mode::TwoParty");
@@ -239,49 +321,6 @@ impl Config {
         if self.wire_seat.is_some_and(|k| k == 0 || k > seats) {
             return Err("the seat holding the server connection is not a seat");
         }
-        if matches!(self.request_split, RequestSplit::KeyUpdate { .. }) && self.mode == Mode::TwoParty {
-            return Err("a key-update split needs a quorum: with one notary, the notary alone seals the request after the split");
-        }
-        if !split_allowed(self) {
-            return Err("a key-update split in a quorum needs the seat holding the server connection named");
-        }
-        // The proved tail: the notary's garbled labels of the kept `CATS_1` are the commitment its
-        // proof starts from (`crate::tailproof`), and its circuits are for SHA-256 and ChaCha20.
-        if matches!(self.request_split, RequestSplit::ProvedTail { .. })
-            && (self.mode != Mode::TwoParty
-                || self.engine != Engine::Asymmetric
-                || self.suite != CipherSuite::ChaCha20Poly1305Sha256
-                || self.wire_seat.is_some())
-        {
-            return Err("a proved tail is two-party, under the asymmetric engine, TLS_CHACHA20_POLY1305_SHA256, the prover holding the connection");
-        }
-        if matches!(self.engine, Engine::Asymmetric | Engine::Resumption) && self.mode != Mode::TwoParty {
-            return Err("the garble-then-prove engines serve the two-party mode only");
-        }
-        if self.engine == Engine::Resumption {
-            if self.suite != CipherSuite::ChaCha20Poly1305Sha256 || self.request_split != RequestSplit::Joint {
-                return Err("the resumption engine runs TLS_CHACHA20_POLY1305_SHA256 with a joint request");
-            }
-            if self.key_exchange == KeyExchange::SplitHybrid {
-                return Err("the resumption engine has no shared key exchange to split");
-            }
-        }
-        if self.key_exchange == KeyExchange::SplitHybrid {
-            if self.mode != Mode::TwoParty {
-                return Err("the split-hybrid key exchange is for two parties");
-            }
-            if self.group != NamedGroup::X25519MlKem768 {
-                return Err("the split-hybrid key exchange needs X25519MLKEM768");
-            }
-            if self.suite.hash() != pqtlsn_crypto::kdf::HashAlg::Sha256 {
-                return Err("the split-hybrid key exchange is implemented for SHA-256 suites");
-            }
-        }
-        if self.keygen == Keygen::SplitCbd1
-            && (self.mode != Mode::TwoParty || self.key_exchange != KeyExchange::Shared || self.engine == Engine::Resumption)
-        {
-            return Err("split CBD_1 key generation is for a key shared by two parties");
-        }
         if self.rho > 128 {
             return Err("rho above 128");
         }
@@ -290,39 +329,29 @@ impl Config {
         if self.engine != Engine::Authenticated && self.rho != crate::triple::RHO {
             return Err("rho is the authenticated engine's parameter: the garble-then-prove engines make no triples");
         }
-        // Chain-ordered release: the seat signs and releases after the commitment, never having
-        // seen the response. One seat: a session on the chain path is two-party (several seats
-        // are read as independent sessions; the t-of-n construction is parked). Only engines
-        // under which records fabricated after a peek get no signature (the authenticated engine;
-        // the garble-then-prove engine, whose notary signs only after its proof verifies, which it
-        // checks only after the commitment), the key exchange shared, and one joint request the
-        // prover sent (`crate::chain`).
-        if self.release == ReleaseOrder::ChainOrdered {
-            if self.mode != Mode::TwoParty {
-                return Err("chain-ordered release has one seat: Mode::TwoParty");
-            }
-            if !matches!(self.engine, Engine::Authenticated | Engine::Asymmetric) {
-                return Err("chain-ordered release needs the authenticated or the asymmetric engine");
-            }
-            if self.key_exchange != KeyExchange::Shared {
-                return Err("chain-ordered release needs the key exchange shared");
-            }
-            // Every request byte is either made by the computation, sealed by the notary and proved
-            // to the prover before it is sent, or (a prover-held tail) a private body the statement
-            // leaves unattested; never on the notary's socket. (The seat-sealed key-update split
-            // needs a quorum and is refused above.)
-            if self.wire_seat.is_some() {
-                return Err(
-                    "chain-ordered release needs the request made by the computation, a proved tail, or a prover-held tail, sent by the prover",
-                );
-            }
-        }
-        if self.response_check != ResponseCheck::Off
-            && (self.release != ReleaseOrder::ChainOrdered || self.suite != CipherSuite::ChaCha20Poly1305Sha256)
-        {
-            return Err("the response check runs in a chain-ordered TLS_CHACHA20_POLY1305_SHA256 session");
-        }
         Ok(())
+    }
+
+    /// The rule of the table of combinations that refuses this configuration, if one does
+    /// ([`combos::session`]): the seat's hello sends its name, so the prover reports the rule's
+    /// message.
+    #[must_use]
+    pub fn refused_by(&self) -> Option<combos::Rule> {
+        combos::session(&self.axes()).err()
+    }
+
+    /// Everything a configuration is refused for by itself, checked before anything runs by every
+    /// entry point ([`Session::unprepared`], [`crate::remote`] on both sides, [`crate::mesh`]):
+    /// its parameters ([`Config::check_parameters`]), then its combination of settings, which is
+    /// not decided here but by the one table every component shares ([`combos::session`]; the
+    /// reasons for each rule are with the rule there).
+    ///
+    /// # Errors
+    ///
+    /// Why the configuration is refused.
+    pub fn check(&self) -> std::result::Result<(), &'static str> {
+        self.check_parameters()?;
+        self.refused_by().map_or(Ok(()), |rule| Err(rule.why()))
     }
 
     /// The number of parties in the computation: the prover and every seat.
@@ -357,8 +386,5 @@ impl Config {
 /// credential (review F2; `tests/realistic.rs`, `a_two_party_split_is_refused`).
 #[must_use]
 pub fn split_allowed(cfg: &Config) -> bool {
-    match cfg.request_split {
-        RequestSplit::Joint | RequestSplit::ProvedTail { .. } | RequestSplit::ProverTail { .. } => true,
-        RequestSplit::KeyUpdate { .. } => cfg.mode != Mode::TwoParty && cfg.wire_seat.is_some(),
-    }
+    !matches!(cfg.refused_by(), Some(combos::Rule::SeatTailOneSeat | combos::Rule::SeatTailUnnamedSeat))
 }

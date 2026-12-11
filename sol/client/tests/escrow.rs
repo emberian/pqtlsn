@@ -758,7 +758,7 @@ fn the_base_programs_own_reading_is_evidence_and_closing_its_accounts_changes_no
     for (off, bytes) in writes(&buf, WRITE_BYTES) {
         w.send("write", &[w.ix.write(a.pubkey(), req, off, bytes)], &a).unwrap();
     }
-    w.send("seal", &[w.ix.seal(a.pubkey(), req, &s.pad, &s.salt)], &a).unwrap();
+    w.send("seal", &[w.ix.seal(a.pubkey(), req, &s.pad, &s.salt, &buf)], &a).unwrap();
     // B's seat releases: it saw the session, and its release is what makes the answer readable.
     let rel = SeatRelease {
         program_id: w.base.to_bytes(),

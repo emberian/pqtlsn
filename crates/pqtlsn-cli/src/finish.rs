@@ -72,6 +72,8 @@ pub(crate) fn chore(role: Role, me: &[u8; 32], d: Option<&[u8]>, slot: u64, my_b
     }
     match role {
         Role::Seat => match state {
+            // Without the response check NO_ANSWER pays the seat nothing (`sol/program`, `settle`).
+            rq::NO_ANSWER if rq::check(d).unwrap_or(0) & rq::CHECK_TAGS == 0 => Chore::Done,
             rq::FULFILLED | rq::UNANSWERED | rq::NO_ANSWER | rq::FAULTED => Chore::Settle,
             rq::RELEASED if slot > release_end.saturating_add(rq::OPEN_GRACE) => Chore::Settle,
             rq::RELEASED => Chore::Wait,
@@ -204,9 +206,14 @@ mod tests {
         let p = |state: u8, slot: u64, buf: bool| chore(Role::Prover, &ME, Some(&request(state)), slot, buf);
         let s = |state: u8, slot: u64| chore(Role::Seat, &ME, Some(&request(state)), slot, false);
         // Concluded: settle at once, both.
-        for st in [rq::FULFILLED, rq::UNANSWERED, rq::NO_ANSWER, rq::FAULTED] {
+        for st in [rq::FULFILLED, rq::UNANSWERED, rq::FAULTED] {
             assert_eq!((p(st, 500, true), s(st, 500)), (Settle, Settle));
         }
+        // NO_ANSWER pays the seat only under the response check.
+        assert_eq!((p(rq::NO_ANSWER, 500, true), s(rq::NO_ANSWER, 500)), (Settle, Done));
+        let mut checked = request(rq::NO_ANSWER);
+        checked[rq::CHECK] = rq::CHECK_TAGS;
+        assert_eq!(chore(Role::Seat, &ME, Some(&checked), 500, false), Settle);
         // Released: the prover opens; either settles after the open grace, not before.
         assert_eq!((p(rq::RELEASED, 500, true), s(rq::RELEASED, 500)), (Open, Wait));
         assert_eq!((p(rq::RELEASED, grace, true), s(rq::RELEASED, grace)), (Open, Wait));

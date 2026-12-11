@@ -435,6 +435,14 @@ mod tests {
             with(two, &|c| c.response_check = ResponseCheck::Tags),
             with(two, &|c| c.response_check = ResponseCheck::TagsAndClose),
             with(chain_aes, &|c| c.response_check = ResponseCheck::Tags),
+            // Chain order in a suite the program never opens (system read F4): no statement of
+            // such a session could be committed, so neither party starts one.
+            chain_aes,
+            // The response check with a split that asks the server to update its keys (F5).
+            with(two, &|c| {
+                (c.release, c.response_check, c.request_split) =
+                    (ReleaseOrder::ChainOrdered, ResponseCheck::Tags, RequestSplit::ProverTail { ask_server: true });
+            }),
         ];
         for c in refused {
             assert!(c.check().is_err(), "{c:?}");
@@ -452,7 +460,7 @@ mod tests {
             with(two, &|c| c.keygen = Keygen::SplitCbd1),
             with(two, &|c| c.rho = 128),
             with(two, &|c| c.engine = Engine::Asymmetric),
-            chain_aes,
+            with(two, &|c| c.release = ReleaseOrder::ChainOrdered),
             with(two, &|c| (c.release, c.response_check) = (ReleaseOrder::ChainOrdered, ResponseCheck::Tags)),
             with(two, &|c| (c.release, c.engine, c.response_check) = (ReleaseOrder::ChainOrdered, Engine::Asymmetric, ResponseCheck::TagsAndClose)),
         ];

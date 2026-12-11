@@ -475,14 +475,18 @@ fn instructions(out: &mut String) {
         &[("tag", 0, 1, "u8")],
     );
 
-    let base = enc(&|o| ix::seal(o, &z32, &z32));
+    let base = enc(&|o| ix::seal(o, &z32, &z32, &z32));
     assert_eq!(base.len(), ix::SEAL_LEN);
     derived(
         out,
         "`SEAL` data",
         "`ix::seal`.",
         &base,
-        &[("pad", "32", enc(&|o| ix::seal(o, &x32, &z32))), ("salt", "32", enc(&|o| ix::seal(o, &z32, &x32)))],
+        &[
+            ("pad", "32", enc(&|o| ix::seal(o, &x32, &z32, &z32))),
+            ("salt", "32", enc(&|o| ix::seal(o, &z32, &x32, &z32))),
+            ("resp_commit", "32 (R: the buffer's Keccak-256)", enc(&|o| ix::seal(o, &z32, &z32, &x32))),
+        ],
         &[("tag", 0, 1, "u8")],
     );
 

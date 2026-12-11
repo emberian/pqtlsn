@@ -69,7 +69,7 @@ test("devnet's program ids are sol/DEVNET.md's, and a program it does not list i
 
 test("every module the page imports is served, and nothing else in explorer/ is", () => {
   const dir = new URL("../", import.meta.url);
-  const seen = new Set(["index.html", "layouts.json", "layouts-sol.json", "pqtlsn_extract.wasm"]);
+  const seen = new Set(["index.html", "layouts.json", "layouts-sol.json", "combos.json", "pqtlsn_extract.wasm"]);
   const todo = ["explorer.js"];
   while (todo.length) {
     const f = todo.pop();

@@ -20,8 +20,9 @@ use pinocchio_system::instructions::{Allocate, Assign, CreateAccount, Transfer};
 use pqtlsn_sbf_crypto::hkdf::Sha256 as _;
 use pqtlsn_sol_extract::{Extractor, Query};
 use pqtlsn_sol_wire::account::{request as rq, seat as st, *};
+use pqtlsn_sol_wire::combos;
 use pqtlsn_sol_wire::release::{self, SeatRelease, MASKED_LEN};
-use pqtlsn_sol_wire::statement::{Release, Statement, ENGINE_ASYMMETRIC_SHARED, ENGINE_AUTHENTICATED_SHARED, STATEMENT_LEN};
+use pqtlsn_sol_wire::statement::{Statement, STATEMENT_LEN};
 use pqtlsn_sol_wire::{digest, ix, jorts, Keccak};
 
 /// `PostFact` and `FactRelease`: a request whose disclosure is a fact.
@@ -36,7 +37,8 @@ pub mod err {
     pub const WRONG_STATE: u32 = 1;
     pub const DEADLINE: u32 = 2;
     pub const STATEMENT: u32 = 3;
-    pub const ENGINE: u32 = 4;
+    // 4 (an engine the chain path does not take) is retired and not reused: the engine is one of
+    // the session rules of `pqtlsn_sol_wire::combos`, refused as `STATEMENT`.
     pub const SIGNATURE: u32 = 5;
     pub const LEAF_USED: u32 = 6;
     // 7 retired (a second release by a seat: the release concludes the request).
@@ -70,7 +72,7 @@ pub mod err {
     pub const BUFFER: u32 = 25;
     /// The request's policy (`account::request::REQUEST_SHAPE`, `DISCLOSURE`, `FACT_POLICY`,
     /// `PROVER_PAY`): one this program does not know at creation, or at `Commit` a statement whose split, engine,
-    /// or queries the policy does not allow (`account::request::policy_allows`); or a secret
+    /// or check the policy does not allow (`pqtlsn_sol_wire::combos::serve`); or a secret
     /// released for a request that discloses only a fact.
     pub const POLICY: u32 = 26;
     /// A claim by a key other than the prover the request names (`account::request::PROVER`).
@@ -87,14 +89,15 @@ pub mod err {
     /// An attested-seat instruction refused (`attest`): the quote, the collateral or the binding
     /// did not check; the log names why.
     pub const ATTESTATION: u32 = 30;
+    /// At `Seal`, the buffer does not hash to the response commitment the submitter seals: a write
+    /// missing or not the submitter's (an RPC endpoint that reported a write it dropped).
+    pub const RESPONSE: u32 = 31;
 }
 
 fn e(code: u32) -> ProgramError {
     ProgramError::Custom(code)
 }
 
-/// The TLS suite the program opens: `TLS_CHACHA20_POLY1305_SHA256`.
-pub const SUITE_CHACHA20_POLY1305_SHA256: u16 = 0x1303;
 /// Statement time against the clock at commit, seconds.
 pub const STATEMENT_SKEW: i64 = 300;
 
@@ -409,29 +412,37 @@ fn create_request(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResul
     {
         return Err(BAD);
     }
-    if c.prover_pay > rq::PAY_ON_MATCH || !rq::check_allows(c.check, c.disclosure) {
-        return Err(e(err::POLICY));
-    }
-    match c.mode {
-        // The requester is its own prover: nobody to pay or name, nobody to exclude.
-        rq::MODE_SELF if c.prover_fee == 0 && c.prover == [0; 32] && c.claim_window == 0 && c.prover_pay == rq::PAY_ON_ANSWER => {}
-        // A pool prover learns the request from the account: its bytes are required. It is a
-        // stranger, so the request is joint: a tail would let it (or, proved, the seat) choose the
-        // question's body. And it discloses the response: a fact is about the credential that
-        // fetched it, which is the requester's own (review 7.3), so a fact is self-proving only.
-        rq::MODE_POOL if c.claim_window > 0 && !c.template_bytes.is_empty() && c.shape == rq::SHAPE_JOINT && c.disclosure == rq::DISCLOSE_FULL => {}
-        _ => return Err(e(err::MODE)),
-    }
-    // The policy: a shape and a disclosure this program knows, and under a fact a well-formed
-    // predicate (nothing otherwise). Which engines each combination runs with is checked at
-    // `Commit` (`rq::policy_allows`).
-    let fact_ok = match c.disclosure {
-        rq::DISCLOSE_FULL => c.fact_policy == [0; rq::FACT_POLICY_LEN],
-        // With the subject flag the request asks two queries, the value and the subject; else one.
-        rq::DISCLOSE_FACT => pqtlsn_sol_wire::fact::FactPolicy::from_bytes(&c.fact_policy).is_some_and(|p| usize::from(p.n_queries()) == n_queries),
-        _ => false,
+    // The policy: one the table of combinations every component shares takes
+    // (`combos::request`: the seat, the prover and the pages decide by the same function, and
+    // every policy it takes has a session that can be committed). An unknown mode and the rules
+    // about a mode are `MODE`; every other refusal is `POLICY`.
+    let subject = c.disclosure == rq::DISCLOSE_FACT && c.fact_policy[0] & pqtlsn_sol_wire::fact::SUBJECT_FLAG != 0;
+    let Some(policy) = combos::Request::of(c.mode, c.disclosure, subject, c.shape, c.check, c.prover_pay) else {
+        return Err(e(if combos::Mode::from_byte(c.mode).is_none() { err::MODE } else { err::POLICY }));
     };
-    if c.shape > rq::SHAPE_PROVER_TAIL || !fact_ok {
+    match combos::request(&policy) {
+        Ok(()) => {}
+        Err(combos::Rule::SelfPaysNoProver | combos::Rule::PoolTail | combos::Rule::PoolFact) => return Err(e(err::MODE)),
+        Err(_) => return Err(e(err::POLICY)),
+    }
+    // The mode's parameters. The requester as its own prover: nobody to pay or name, nobody to
+    // exclude. A pool prover learns the request from the account: its bytes are required.
+    let terms_ok = match policy.mode {
+        combos::Mode::SelfProving => c.prover_fee == 0 && c.prover == [0; 32] && c.claim_window == 0,
+        combos::Mode::Pool => c.claim_window > 0 && !c.template_bytes.is_empty(),
+    };
+    if !terms_ok {
+        return Err(e(err::MODE));
+    }
+    // Under a fact a well-formed predicate asking the queries its disclosure does (with the
+    // subject flag two, the value and the subject; else one); nothing otherwise.
+    let fact_ok = match policy.disclosure {
+        combos::Disclosure::Full => c.fact_policy == [0; rq::FACT_POLICY_LEN],
+        combos::Disclosure::Fact | combos::Disclosure::FactWithSubject => {
+            pqtlsn_sol_wire::fact::FactPolicy::from_bytes(&c.fact_policy).is_some_and(|p| usize::from(p.n_queries()) == n_queries)
+        }
+    };
+    if !fact_ok {
         return Err(e(err::POLICY));
     }
     if !c.template_bytes.is_empty() && digest::template_digest(&SolKeccak, c.template_bytes) != c.template {
@@ -643,34 +654,32 @@ fn check_escrow_at(id: &Address, req: &Address, r: &[u8], escrow: &AccountView) 
 /// The statement as the request demands it (Mode C, chain-ordered release).
 fn check_statement(id: &Address, req: &AccountView, r: &[u8], seat: &[u8], s: &Statement, unix: i64) -> ProgramResult {
     let bad = || e(err::STATEMENT);
-    // One seat, threshold one (a session on the chain path is two-party), under either engine. The
-    // cluster is the genesis the seat's owner declared at `CreateSeat`: the program has no other.
+    // The statement is this request's, for this program and the cluster the seat's owner declared
+    // at `CreateSeat` (the program has no other), with the prover's pad committed.
     s.check_chain_profile(id.as_array(), &arr(seat, st::GENESIS)?).map_err(|_| bad())?;
     if s.request_account != *req.address().as_array()
         || s.submitter != arr::<32>(r, rq::SUBMITTER)?
         || s.server_id != arr::<32>(r, rq::SERVER_ID)?
         || s.template != arr::<32>(r, rq::TEMPLATE)?
-        || s.release != Release::ChainOrdered
         || s.resp_commit != [0; 32]
-        || s.binding != 0
-        || s.suite != SUITE_CHACHA20_POLY1305_SHA256
     {
         return Err(bad());
     }
-    // Either engine: a prover that reads the answer before committing forges nothing (its records
-    // open only under the secret the seats release after the commitment).
-    if s.engine != ENGINE_AUTHENTICATED_SHARED && s.engine != ENGINE_ASYMMETRIC_SHARED {
-        return Err(e(err::ENGINE));
-    }
-    // The request's policy: the statement's split is one its shape allows, and the combination of
-    // shape, disclosure, engine and queries is one that is implemented.
-    let (shape, disclosure, n_queries) = (r[rq::REQUEST_SHAPE], r[rq::DISCLOSURE], r[rq::N_QUERIES]);
-    let fact_subject = r[rq::FACT_POLICY] & pqtlsn_sol_wire::fact::SUBJECT_FLAG != 0;
-    if !rq::shape_allows(shape, s.split)
-        || !rq::policy_allows(shape, disclosure, s.engine, n_queries, fact_subject)
-        || !rq::check_allows_split(rq::check(&r).unwrap_or(0), s.split)
-    {
-        return Err(e(err::POLICY));
+    // The session the statement describes is one the table of combinations has for this
+    // request's policy (`combos::serve`): the function the seat admitted the session by at its
+    // hello, so nothing is first refused here. A rule about the request's policy is `POLICY`; a
+    // rule about the session by itself (one seat, the engines, the suite the program opens, the
+    // prover holding the connection) is `STATEMENT`.
+    let policy = combos::Request::read(r).ok_or(e(err::POLICY))?;
+    let session = combos::Session::of_statement(s, policy.check).ok_or_else(bad)?;
+    match combos::serve(&policy, &session) {
+        Ok(()) => {}
+        Err(rule) => {
+            use combos::Rule::{CheckAsksServer, CheckNotRun, FactEngine, ShapeMismatch};
+            let about_the_policy =
+                matches!(rule, ShapeMismatch | FactEngine | CheckNotRun | CheckAsksServer) || matches!(rule.at(), combos::At::Create);
+            return Err(if about_the_policy { e(err::POLICY) } else { bad() });
+        }
     }
     let t = i64::try_from(s.time_unix).map_err(|_| bad())?;
     // The session ran recently. When it ran relative to the claim is not bound (design D7): a
@@ -779,7 +788,10 @@ fn write(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
 
 /// The submitter seals the buffer: whole records with application-data headers, then
 /// `R = Keccak-256(buffer)` and the record count are the commitment the seat releases on, and the
-/// prover's pad is posted.
+/// prover's pad is posted. `R` must be the one the submitter names in the instruction: the writes
+/// went through an RPC endpoint that may report one landed that did not, and a buffer missing one
+/// would otherwise be sealed, released and opened to a bad tag, under the response check FAULTED
+/// against a prover that committed nothing its check refused ([`err::RESPONSE`]).
 ///
 /// The pad comes here and not at `Commit`: the seat holds `SATS_0 xor pad`, so with the pad
 /// public before `R` is fixed, the seat would hold the secret and could seal records of its own
@@ -800,11 +812,12 @@ fn seal(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     signer(submitter)?;
     load_request(id, req)?;
     let req_addr = Address::new_from_array(*req.address().as_array());
-    if d.len() != 64 {
+    if d.len() != 96 {
         return Err(BAD);
     }
     let pad: [u8; 32] = ix_arr(d, 0)?;
     let salt: [u8; 32] = ix_arr(d, 32)?;
+    let want: [u8; 32] = ix_arr(d, 64)?;
     let (slot, _) = chain::clock()?;
     let mut r = req.try_borrow_mut()?;
     if r[rq::STATE] != rq::CLAIMED
@@ -833,6 +846,9 @@ fn seal(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
         let records = &b[rq::BUFFER_HEAD..];
         (pqtlsn_sol_wire::records::tile(records).ok_or(e(err::BUFFER))?, SolKeccak.hashv(&[records]))
     };
+    if resp != want {
+        return Err(e(err::RESPONSE));
+    }
     wr(&mut r, rq::RESP_COMMIT, &resp)?;
     wr(&mut r, rq::N_RECORDS, &n_records.to_le_bytes())?;
     wr(&mut r, rq::COMMIT_SLOT, &slot.to_le_bytes())?;
@@ -1035,15 +1051,22 @@ fn conclude(r: &mut [u8], outcome: Outcome, slot: u64) -> ProgramResult {
 /// | [`rq::FULFILLED`] | prover | seat | prover |
 /// | [`rq::UNANSWERED`] under [`rq::PAY_ON_ANSWER`] | prover | seat | prover |
 /// | [`rq::UNANSWERED`] under [`rq::PAY_ON_MATCH`] | requester | seat | prover |
-/// | [`rq::NO_ANSWER`] | requester | seat | prover |
+/// | [`rq::NO_ANSWER`] under [`rq::CHECK_TAGS`] | requester | seat | prover |
+/// | [`rq::NO_ANSWER`] without it | requester | **requester** | prover |
 /// | [`rq::FAULTED`] | requester | seat | **requester** |
 /// | [`rq::RELEASED`], unopened after [`rq::OPEN_GRACE`] | requester | seat | prover |
 /// | [`rq::EXPIRED_SEAT_SILENT`], [`rq::EXPIRED_FACT_UNPOSTED`] | requester | requester | prover |
 /// | [`rq::EXPIRED_UNCOMMITTED`], [`rq::EXPIRED_RETIRED_LAYOUT`] | requester | requester | prover |
 /// | a lapsed claim, reopened | (escrowed) | (escrowed) | prover |
 ///
-/// The seat is paid whenever its release landed: that is its work, and the chain sees it. Which
-/// unmatched answers pay the prover is the requester's choice at creation ([`rq::PROVER_PAY`]).
+/// The seat is paid whenever its release landed: that is its work, and the chain sees it; except
+/// NO_ANSWER without the response check, the outcome the chain cannot attribute among the server,
+/// the path and the seat (a seat that inputs a wrong transcript hash makes every key wrong and the
+/// server alert, and the honest prover, unable to check, commits it), so nobody is paid from it. A
+/// requester that wants seats paid for a server's own failures chooses [`rq::CHECK_TAGS`], under
+/// which a spoiled key never reaches a commitment. A request of a [`rq::RETIRED`] layout settles as
+/// its own build did (the seat paid). Which unmatched answers pay the prover is the requester's
+/// choice at creation ([`rq::PROVER_PAY`]).
 ///
 /// The bond ([`rq::bond`]: the seat fee and its builders' share) is posted only by a pool prover
 /// at `Claim` of a request under [`rq::CHECK_TAGS`], and goes to the requester only on
@@ -1105,7 +1128,7 @@ fn settle(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     let dec = chain::dregg_decimals(mint)?;
     let (slot, _) = chain::clock()?;
     let req_addr = Address::new_from_array(*req.address().as_array());
-    let (state, expired, fees, bond, prover_pay, submitter, requester, nonce, bump) = {
+    let (state, expired, fees, bond, prover_pay, checked, submitter, requester, nonce, bump) = {
         let mut r = req.try_borrow_mut()?;
         if r[rq::SETTLED] != 0 {
             return Err(e(err::WRONG_STATE));
@@ -1176,7 +1199,8 @@ fn settle(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
         let (requester, nonce, bump) = request_signer_parts(&r)?;
         let share = |at| rq::u64_or_zero(&r, at).ok_or(STATE);
         let fees = [rd_u64(&r, rq::PROVER_FEE)?, rd_u64(&r, rq::SEAT_FEE)?, share(rq::BUILDER_ON_PROVER)?, share(rq::BUILDER_ON_SEAT)?];
-        (state, expired, fees, bond, rq::prover_pay(&r).ok_or(STATE)?, submitter, requester, nonce, bump)
+        let checked = rq::check(&r).ok_or(STATE)? & rq::CHECK_TAGS != 0;
+        (state, expired, fees, bond, rq::prover_pay(&r).ok_or(STATE)?, checked, submitter, requester, nonce, bump)
     };
     let seeds = [Seed::from(REQUEST_SEED), Seed::from(&requester), Seed::from(&nonce), Seed::from(&bump)];
     let sg = [Signer::from(&seeds)];
@@ -1187,8 +1211,8 @@ fn settle(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     let [prover_fee, seat_fee, builder_on_prover, builder_on_seat] = fees;
     let prover_paid = state == rq::FULFILLED || (state == rq::UNANSWERED && prover_pay == rq::PAY_ON_ANSWER);
     // Every concluded outcome, and a released request settled unopened, was reached by the seat's
-    // release.
-    let seat_paid = expired == 0;
+    // release; NO_ANSWER without the check pays nobody (the table above).
+    let seat_paid = expired == 0 && (state != rq::NO_ANSWER || checked || retired);
     // The bond back to the prover on every outcome but a fault; on a fault it is the requester's.
     let bond_back = if state == rq::FAULTED { 0 } else { bond };
     let to_prover = (if prover_paid { prover_fee } else { 0 }).checked_add(bond_back).ok_or(ProgramError::ArithmeticOverflow)?;
